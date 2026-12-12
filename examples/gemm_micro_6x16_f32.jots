@@ -1,0 +1,50 @@
+@unit gemm_micro_6x16_f32
+@cap.grant(none)
+@axiom spec(K:u64, A_panel:region<f32,6*K>, B_panel:region<f32,16*K>, C_tile:region_mut<f32,5*ldc+16>, ldc:u64, alpha:f32, beta:f32) -> void {
+  fp.mode(bounded_reassoc, ftz_daz=off)
+  axiom.grounding(dim: A_panel*B_panel -> C_tile, linearity: spec(K,A,B,C,ldc,a,b) == a*A*B + b*C, oracle: spec(0,A,B,C,ldc,a,0) == 0)
+  req region.disjoint(A_panel, B_panel)
+  req region.disjoint(A_panel, C_tile)
+  req region.disjoint(B_panel, C_tile)
+  req proof.align(A_panel, 32)
+  req proof.align(B_panel, 32)
+  req proof.align(C_tile, 32)
+  req proof.size(K <= u64_max / 64)
+  req proof.size(ldc >= 16)
+  ensures forall(r in 0..6, c in 0..16: abs(real(C'[r*ldc+c]) - (real(alpha) * sum_real(k in 0..K: real(A_panel[6*k+r]) * real(B_panel[16*k+c])) + real(beta) * real(C[r*ldc+c]))) <= gamma_f32(K + 2) * (abs(real(alpha)) * sum_real(k in 0..K: abs(real(A_panel[6*k+r]) * real(B_panel[16*k+c]))) + abs(real(beta) * real(C[r*ldc+c]))))
+  ensures beta_is_zero => reads(C_tile) == empty
+  ensures writes(C_tile) subset_of rows(C_tile, 6, 16, ldc)
+}
+@topology topo(K, A_panel, B_panel, C_tile) {
+  tier.residency(A_panel, l1_stream)
+  tier.residency(B_panel, l1_stream)
+  tier.residency(C_tile, l1_hot)
+  layout.synthesize(A_panel, packed_mr<6, align=32>)
+  layout.synthesize(B_panel, packed_nr<16, align=32>)
+  core.pin(pcore, efficiency_class > 0)
+}
+@wave pipe<W=8>(K, A_panel, B_panel, C_tile, ldc, alpha, beta) verifies_algebraic(spec) {
+  %acc[0..11]:v<W,f32> = splat(+0.0)
+  wave.loop iv(%k = 0 .. K step 1) {
+    proof.terminates(steps = K)
+    proof.affine_bounds(6*%k + 5 < 6*K)
+    proof.affine_bounds(16*%k + 15 < 16*K)
+    %acc[0..11]:v<W,f32> = fma_tile6x16(%acc[0..11], broadcast6(A_panel, 6*%k), load_tile2(B_panel, 16*%k))
+  }
+  %acc[0..11]:v<W,f32> = fmul(%acc[0..11], broadcast(alpha))
+  wave.if(beta_is_zero) {
+    store_tile6x16(C_tile, ldc, %acc[0..11])
+  }
+  wave.if(not beta_is_zero) {
+    store_tile6x16(C_tile, ldc, ffma(broadcast(beta), load_tile6x16(C_tile, ldc), %acc[0..11]))
+  }
+  wave.return_void
+}
+@silicon[x86_64.avx2_golden_cove] lowers(pipe<W=8>) verifies_hybrid(spec) {
+  abi.reg_graph in(ctx=>rcx) out(none) clobber(rax, rdx, r8, r9, r10, r11, ymm0..ymm5) save(rbx, rsi, rdi, ymm6..ymm15) preserve(win64_nonvolatile)
+  abi.spill_frame(save_gpr=[rbx, rsi, rdi], save_xmm=[xmm6..xmm15], scratch=0)
+  code.dsb_align(64)
+  uop.template(gemm_micro_6x16_f32.avx2_fma)
+  uop.port_bind(loop: 2 x load(P2|P3), 6 x vbroadcastss(P2|P3), 12 x fma(P0|P1), 2 x add(P0156), 1 x fused_dec_jnz(P06))
+  proof.hazard_free(no_syscall, no_rowhammer, no_evex, no_indirect_branch, vzeroupper_before_ret, wx_cfi)
+}

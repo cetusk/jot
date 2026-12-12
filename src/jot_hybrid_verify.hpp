@@ -46,6 +46,10 @@
 //               accesses in bounds and, for data-independent runs, every element of every region
 //               read or written (a skipped block is a coverage counterexample)
 //             * ret preceded by vzeroupper on every path when 256-bit state is used
+//   uop.template(gemm_micro_6x16_f32.avx2_fma) (Phase 1.2, spill-frame unit) runs dedicated
+//   obligations instead (frame == abi.spill_frame, accumulator depth K + 2 vs gamma_f32; ctx /
+//   panel / C-row bit-vector bounds; ranking + k partition + a bit-exact emulated fmaf oracle):
+//   see the "Phase 1.2" section below.
 #pragma once
 
 #include "jot_ir.hpp"
@@ -63,6 +67,7 @@
 #include <expected>
 #include <format>
 #include <functional>
+#include <limits>
 #include <map>
 #include <numeric>
 #include <optional>
@@ -70,6 +75,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -109,8 +115,8 @@ struct HybridVerifyReport {
 
 // Bumped whenever an obligation is added or changed: part of the proof-cache key.
 inline constexpr std::string_view kHybridVerifierSchema =
-    "JOT-HYBRID/2 tier1=depth+monoid+iso+asym-gamma tier2=aig-cdcl/2+access+combine tier3=cfg+rank-zf-itv+zt-ai+bounded-rw-cov/2 "
-    "report=bound(ir,code,cert)";
+    "JOT-HYBRID/3 tier1=depth+monoid+iso+asym-gamma tier2=aig-cdcl/2+access+combine tier3=cfg+rank-zf-itv+zt-ai+bounded-rw-cov/2 "
+    "gemm6x16=frame+acc-depth/bv-ctx-panel-crow/rank-partition+emu-oracle report=bound(ir,code,cert)";
 
 // Digest of a report's binding and contents (elapsed times are measurements, not proofs).
 inline Digest hybrid_report_digest(const HybridVerifyReport& r) {
@@ -567,6 +573,9 @@ struct UnitModel {
     std::vector<std::pair<std::string, unsigned>> reg_in;  // name => gpr index
     const Directive* wave = nullptr;
     int trip = -1;                       // index of the trip-count parameter (first u64)
+    bool spill = false;                  // abi.spill_frame(...) declared (Phase 1.2)
+    uint16_t spill_gprs = 0, spill_xmms = 0;
+    uint32_t spill_scratch = 0;
     bool ok = false;
     std::string error;
 
@@ -648,6 +657,17 @@ inline UnitModel build_model(const UnitIR& ir) {
     for (const Stmt& s : si->body) {
         if (s.head == "uop.lower(wave_ssa)") M.wave_ssa = true;
         if (auto c = parse_call(s.head); c && c->name == "uop.template" && c->args.size() == 1) M.uop_template = c->args[0];
+        if (s.head.starts_with("abi.spill_frame")) {
+            auto f = tcb_detail::parse_spill_frame(s.head);
+            if (!f || M.spill) {
+                M.error = f ? std::string("more than one abi.spill_frame") : f.error();
+                return M;
+            }
+            M.spill = true;
+            M.spill_gprs = f->gprs;
+            M.spill_xmms = f->xmms;
+            M.spill_scratch = f->scratch;
+        }
         if (s.head.starts_with("abi.reg_graph ")) {
             const size_t in = s.head.find(" in(");
             if (in != std::string::npos) {
@@ -1007,6 +1027,9 @@ inline bool decode_legacy(Cursor& c, XInst& x, uint8_t rex, bool o66, bool f3) {
                     x.target += int64_t(c.p);
                 } else if (op >= 0x91 && op <= 0x97) {
                     x.embedded = int((op & 7u) | (B << 3));
+                } else if (op >= 0x50 && op <= 0x5F) {  // push / pop r64 (abi.spill_frame prologue / epilogue only)
+                    x.embedded = int((op & 7u) | (B << 3));
+                    x.opsize = 64;
                 } else if (op >= 0xB0 && op <= 0xB7) {
                     x.embedded = int((op & 7u) | (B << 3));
                     imm = 1;
@@ -1119,6 +1142,7 @@ inline uint16_t gpr_defs(const XInst& x) {
         default: break;
     }
     if ((op >= 0x91 && op <= 0x97)) return uint16_t(bit(0) | bit(x.embedded));
+    if (op >= 0x58 && op <= 0x5F) return bit(x.embedded);  // pop r64
     if (op >= 0xB0 && op <= 0xBF) return bit(x.embedded);
     return 0;
 }
@@ -5153,9 +5177,851 @@ inline void verify_tier3(const UnitModel& M, std::span<const XInst> X, TierRepor
 }  // namespace hv
 
 // =====================================================================================
+// Phase 1.2: uop.template(gemm_micro_6x16_f32.avx2_fma) -- dedicated obligations for the 6x16
+// register-tiled spill-frame micro-kernel. Independent of the encoder: everything is re-derived
+// from the TCB listing (operand recovery) and the IR.
+//
+//   Tier 1  rounding depth: every accumulator ymm(4+2r+h) is zeroed once, receives exactly one
+//           vfmadd231ps per k step (A row r broadcast x B half h, k-ordered), then exactly one
+//           vmulps by alpha and, on the beta path, one vfmadd231ps by beta: D(K) = K + 2 per
+//           element, proven <= the affine gamma_f32 budget of @axiom for every K; the decoded
+//           canonical frame (pushes / sub rsp / xmm saves) equals the IR abi.spill_frame.
+//   Tier 2  QF_BV (AIG + CDCL): GemmMicroCtx field accesses (offset + width, rcx never written),
+//           A_panel / B_panel affine offsets on the unrolled and the cleanup loop for every 64-bit
+//           K <= u64_max / 64, vmovaps alignment of every B access, C row pointers recovered from
+//           the lea chain and every C access inside rows(C_tile) for all ldc >= 16, each
+//           (row, half) stored exactly once per beta path and read only on the beta != 0 path.
+//   Tier 3  ranking: dec rax; jnz latches entered through mov rax, r9; shr|and|test; jz past the
+//           loop (rax nonzero on entry, written only by the latch), trip partition
+//           U * (K >> s) + (K & (U - 1)) == K for every 64-bit K; concrete translation
+//           validation: an independent x86 subset emulator runs the exact bytes for
+//           K in {0, 1, 2, 3, 4, 5, 7, 8, 16, 33} x {beta_is_zero (NaN C), beta = 0.5} x
+//           ldc in {16, 21} and matches a bit-exact fmaf oracle, with zero reads of C when
+//           beta_is_zero, every C element written exactly once, padding untouched, nothing
+//           outside ctx / panels / C_tile / the frame accessed, callee-saved state restored.
+// =====================================================================================
+namespace hv {
+
+inline constexpr std::string_view kGemmMicroTemplateName = "gemm_micro_6x16_f32.avx2_fma";
+
+namespace gemm {
+
+enum : int { RAX = 0, RCX = 1, RDX = 2, RBX = 3, RSP = 4, RBP = 5, RSI = 6, RDI = 7, R8 = 8, R9 = 9, R10 = 10, R11 = 11 };
+inline constexpr int64_t kCtxA = 0, kCtxB = 8, kCtxC = 16, kCtxK = 24, kCtxLdc = 32, kCtxAlpha = 40, kCtxBeta = 44, kCtxFlags = 48;
+
+inline bool legacy(const XInst& x) { return !x.vex && !x.two_byte; }
+inline bool is_push(const XInst& x) { return legacy(x) && x.op >= 0x50 && x.op <= 0x57; }
+inline bool is_pop(const XInst& x) { return legacy(x) && x.op >= 0x58 && x.op <= 0x5F; }
+inline bool is_fma231ps(const XInst& x) { return is_vex_op(x, 2, 1, 0xB8) && !x.W && x.L; }
+inline bool is_bcast_mem(const XInst& x) { return is_vex_op(x, 2, 1, 0x18) && !x.W && x.mem; }
+inline bool is_prefetch(const XInst& x) { return !x.vex && x.two_byte && x.op2 == 0x18; }
+inline bool is_nop(const XInst& x) { return (!x.vex && x.two_byte && x.op2 == 0x1F) || (legacy(x) && x.op == 0x90 && x.embedded < 0 && !x.f3); }
+inline bool is_grp1_imm(const XInst& x, int digit, int reg, bool w) {
+    return legacy(x) && (x.op == 0x83 || x.op == 0x81) && x.W == w && x.digit == digit && !x.mem && x.rm == reg && x.has_imm;
+}
+inline bool plain_mem(const XInst& x, int base) { return x.mem && x.m.base == base && x.m.index < 0 && !x.m.vsib; }
+inline bool is_load64(const XInst& x, int base, int64_t disp) { return legacy(x) && x.op == 0x8B && x.W && plain_mem(x, base) && x.m.disp == disp; }
+inline std::string at(const XInst& x) { return std::format("pc=0x{:04x}", x.offset); }
+
+// ---- canonical frame, re-derived independently of the TCB's own frame verifier ------------
+struct Frame {
+    uint16_t gprs = 0, xmms = 0;
+    uint32_t bytes = 0;
+    size_t prologue_end = 0;
+    std::vector<size_t> epilogue_start;  // one per ret
+    std::string err;
+};
+
+inline Frame decode_frame(std::span<const XInst> X) {
+    Frame F;
+    size_t i = 0;
+    std::vector<int> pushed, saved;
+    while (i < X.size() && is_push(X[i])) pushed.push_back(X[i++].embedded);
+    if (i < X.size() && is_grp1_imm(X[i], 5, RSP, true)) F.bytes = uint32_t(X[i++].imm);
+    while (i < X.size() && is_vex_op(X[i], 1, 0, 0x29) && !X[i].L && plain_mem(X[i], RSP)) {
+        if (X[i].m.disp != int64_t(16 * saved.size())) F.err = std::format("{}: xmm save at [rsp+{}] is not slot {}", at(X[i]), X[i].m.disp, saved.size());
+        saved.push_back(X[i++].reg);
+    }
+    F.prologue_end = i;
+    for (int r : pushed) F.gprs = uint16_t(F.gprs | (1u << r));
+    for (int r : saved) F.xmms = uint16_t(F.xmms | (1u << r));
+    for (size_t k = 0; k < X.size(); ++k) {
+        if (X[k].flow != Flow::Ret) continue;
+        int64_t j = int64_t(k) - 1;
+        bool ok = true;
+        for (size_t t = 0; t < pushed.size() && ok; ++t, --j) ok = j >= 0 && is_pop(X[size_t(j)]) && X[size_t(j)].embedded == pushed[t];
+        if (ok && F.bytes) {
+            ok = j >= 0 && is_grp1_imm(X[size_t(j)], 0, RSP, true) && X[size_t(j)].imm == int64_t(F.bytes);
+            --j;
+        }
+        for (size_t t = saved.size(); t-- > 0 && ok; --j) {
+            const XInst* y = j >= 0 ? &X[size_t(j)] : nullptr;
+            ok = y && is_vex_op(*y, 1, 0, 0x28) && !y->L && plain_mem(*y, RSP) && y->reg == saved[t] && y->m.disp == int64_t(16 * t);
+        }
+        if (ok && j >= 0 && is_vex_op(X[size_t(j)], 1, 0, 0x77)) --j;  // vzeroupper
+        if (!ok) F.err = std::format("{}: ret lacks the canonical epilogue", at(X[k]));
+        F.epilogue_start.push_back(size_t(j + 1));
+    }
+    if (F.epilogue_start.empty()) F.err = "no ret";
+    return F;
+}
+
+// ---- k loops -------------------------------------------------------------------------------
+struct KLoop {
+    size_t head = 0, latch = 0;  // first body instruction, the jnz
+    unsigned steps = 0;          // k steps per trip (U)
+    int64_t a_inc = 0, b_inc = 0;
+    int64_t a_max = -1, b_max = -1;  // last byte offset touched per trip (relative to the cursor)
+    std::vector<int64_t> b_disps;    // vmovaps B loads (alignment obligations)
+    size_t fmas = 0, prefetches = 0;
+};
+
+struct Shape {
+    Frame frame;
+    std::vector<KLoop> loops;
+    std::string err;
+    size_t store = 0;  // first instruction after the last loop
+};
+
+inline bool analyze_loop(std::span<const XInst> X, KLoop& L, std::string& err) {
+    struct Val {
+        char kind = 0;  // 'A' broadcast of A_panel, 'B' 8-lane half of B_panel
+        int64_t disp = 0;
+    };
+    std::array<Val, 16> v{};
+    bool a_bumped = false, b_bumped = false;
+    std::set<std::array<int64_t, 3>> seen;  // (step u, row r, half h)
+    int64_t max_u = -1;
+    for (size_t i = L.head; i < L.latch; ++i) {
+        const XInst& x = X[i];
+        if (is_nop(x)) continue;
+        if (is_prefetch(x)) {  // non-faulting hint, never writes
+            ++L.prefetches;
+            continue;
+        }
+        if (is_vex_op(x, 1, 0, 0x28) && x.L && plain_mem(x, R8) && x.reg >= 0 && x.reg < 4) {
+            if (b_bumped) return err = at(x) + ": B access after the B cursor increment", false;
+            v[size_t(x.reg)] = Val{'B', x.m.disp};
+            L.b_disps.push_back(x.m.disp);
+            L.b_max = std::max(L.b_max, x.m.disp + 31);
+            continue;
+        }
+        if (is_bcast_mem(x) && x.L && plain_mem(x, RDX) && x.reg >= 0 && x.reg < 4) {
+            if (a_bumped) return err = at(x) + ": A access after the A cursor increment", false;
+            v[size_t(x.reg)] = Val{'A', x.m.disp};
+            L.a_max = std::max(L.a_max, x.m.disp + 3);
+            continue;
+        }
+        if (is_fma231ps(x) && !x.mem && x.vvvv >= 0 && x.vvvv < 4 && x.rm >= 0 && x.rm < 4) {
+            const Val p = v[size_t(x.vvvv)], q = v[size_t(x.rm)];
+            if (p.kind != 'A' || q.kind != 'B') return err = at(x) + ": vfmadd231ps operands are not (A broadcast, B half)", false;
+            if (p.disp < 0 || q.disp < 0 || p.disp % 4 || q.disp % 32) return err = at(x) + ": misaligned panel offset", false;
+            const int64_t ua = p.disp / 24, r = (p.disp % 24) / 4, ub = q.disp / 64, h = (q.disp % 64) / 32;
+            if (ua != ub) return err = std::format("{}: A step {} paired with B step {}", at(x), ua, ub), false;
+            if (x.reg != 4 + 2 * r + h) {
+                return err = std::format("{}: accumulator ymm{} != ymm{} for (row {}, half {})", at(x), x.reg, 4 + 2 * r + h, r, h), false;
+            }
+            if (!seen.insert({ua, r, h}).second) return err = std::format("{}: duplicate fma for (step {}, row {}, half {})", at(x), ua, r, h), false;
+            max_u = std::max(max_u, ua);
+            ++L.fmas;
+            continue;
+        }
+        if (is_grp1_imm(x, 0, RDX, true) && !a_bumped) {
+            a_bumped = true;
+            L.a_inc = x.imm;
+            continue;
+        }
+        if (is_grp1_imm(x, 0, R8, true) && !b_bumped) {
+            b_bumped = true;
+            L.b_inc = x.imm;
+            continue;
+        }
+        if (is_dec(x) && x.W && !x.mem && x.rm == RAX && i + 1 == L.latch) continue;
+        return err = std::format("{}: '{}' is outside the k-loop grammar", at(x), x.mnemonic), false;
+    }
+    if (L.latch == 0 || !(is_dec(X[L.latch - 1]) && X[L.latch - 1].W && X[L.latch - 1].rm == RAX)) return err = "k loop latch is not dec rax; jnz", false;
+    L.steps = unsigned(max_u + 1);
+    if (L.steps == 0 || L.steps > 64 || seen.size() != size_t(12) * L.steps) {
+        return err = std::format("k loop has {} distinct fmas for {} steps (need 12 per step)", seen.size(), L.steps), false;
+    }
+    if (L.a_inc != int64_t(24) * L.steps || L.b_inc != int64_t(64) * L.steps) {
+        return err = std::format("cursor increments ({}, {}) != (24*{}, 64*{})", L.a_inc, L.b_inc, L.steps, L.steps), false;
+    }
+    return true;
+}
+
+inline Shape analyze(std::span<const XInst> X) {
+    Shape S;
+    S.frame = decode_frame(X);
+    if (!S.frame.err.empty()) {
+        S.err = S.frame.err;
+        return S;
+    }
+    std::map<int64_t, size_t> idx;
+    for (size_t i = 0; i < X.size(); ++i) idx[int64_t(X[i].offset)] = i;
+    for (size_t i = 0; i < X.size(); ++i) {
+        const XInst& x = X[i];
+        if ((x.flow != Flow::Jcc && x.flow != Flow::Jmp) || x.target > int64_t(x.offset)) continue;
+        if (x.flow != Flow::Jcc || x.cc != 5 || !idx.count(x.target)) {
+            S.err = at(x) + ": backward branch is not a jnz k-loop latch";
+            return S;
+        }
+        KLoop L;
+        L.head = idx[x.target];
+        L.latch = i;
+        if (!S.loops.empty() && L.head <= S.loops.back().latch) {
+            S.err = at(x) + ": nested or overlapping k loops";
+            return S;
+        }
+        if (!analyze_loop(X, L, S.err)) return S;
+        S.loops.push_back(std::move(L));
+    }
+    if (S.loops.empty() || S.loops.size() > 2 || (S.loops.size() == 2 && (S.loops[1].steps != 1 || S.loops[0].steps == 1)) ||
+        !is_pow2(S.loops.front().steps)) {
+        S.err = std::format("expected one power-of-two unrolled k loop (+ one 1x cleanup loop), found {}", S.loops.size());
+        return S;
+    }
+    S.store = S.loops.back().latch + 1;
+    return S;
+}
+
+// ---- concrete x86 subset emulator (Tier 3 translation validation) --------------------------
+class Emu {
+public:
+    struct Region {
+        std::string name;
+        uint64_t base = 0;
+        std::vector<uint8_t> data;
+        bool writable = false;
+        uint64_t reads = 0;
+        std::vector<uint8_t> wcount;  // per-byte write count
+    };
+    std::vector<Region> regions;
+    uint64_t gpr[16]{};
+    uint32_t ymm[16][8]{};
+    bool zf = false;
+    std::string err;
+    uint64_t steps = 0;
+
+    Emu() { regions.reserve(8); }
+    size_t add(std::string name, uint64_t base, size_t bytes, bool writable) {
+        regions.push_back(Region{std::move(name), base, std::vector<uint8_t>(bytes), writable, 0, std::vector<uint8_t>(bytes)});
+        return regions.size() - 1;
+    }
+
+    bool run(std::span<const XInst> X, uint64_t ret_sentinel, uint64_t max_steps) {
+        std::map<int64_t, size_t> idx;
+        for (size_t i = 0; i < X.size(); ++i) idx[int64_t(X[i].offset)] = i;
+        size_t pc = 0;
+        while (true) {
+            if (pc >= X.size()) return fail("fell off the end of the unit");
+            if (++steps > max_steps) return fail("step budget exhausted (non-termination?)");
+            const XInst& x = X[pc];
+            size_t next = pc + 1;
+            if (x.flow == Flow::Ret) {
+                uint64_t ra = 0;
+                if (!load(gpr[RSP], 8, &ra, 8)) return false;
+                gpr[RSP] += 8;
+                if (ra != ret_sentinel) return fail("ret does not return to the caller's return address");
+                return true;
+            }
+            if (x.flow == Flow::Jcc || x.flow == Flow::Jmp) {
+                bool take = x.flow == Flow::Jmp;
+                if (x.flow == Flow::Jcc) {
+                    if (x.cc == 4) take = zf;
+                    else if (x.cc == 5) take = !zf;
+                    else return fail(std::format("{}: condition code {} outside the emulated subset", at(x), x.cc));
+                }
+                if (take) {
+                    auto it = idx.find(x.target);
+                    if (it == idx.end()) return fail(at(x) + ": branch target is not an instruction");
+                    next = it->second;
+                }
+                pc = next;
+                continue;
+            }
+            if (!exec(x)) return false;
+            pc = next;
+        }
+    }
+
+private:
+    bool fail(std::string m) {
+        if (err.empty()) err = std::move(m);
+        return false;
+    }
+    Region* find(uint64_t a, size_t n) {
+        for (Region& r : regions) {
+            if (a >= r.base && a + n >= a && a + n <= r.base + r.data.size()) return &r;
+        }
+        return nullptr;
+    }
+    bool load(uint64_t a, size_t n, void* out, size_t align) {
+        Region* r = find(a, n);
+        if (!r) return fail(std::format("read of {} B at 0x{:x} outside every declared region", n, a));
+        if (align > 1 && a % align) return fail(std::format("aligned read at 0x{:x} is not {}-byte aligned (#GP)", a, align));
+        std::memcpy(out, r->data.data() + (a - r->base), n);
+        ++r->reads;
+        return true;
+    }
+    bool store(uint64_t a, size_t n, const void* in, size_t align) {
+        Region* r = find(a, n);
+        if (!r || !r->writable) return fail(std::format("write of {} B at 0x{:x} outside every writable region", n, a));
+        if (align > 1 && a % align) return fail(std::format("aligned write at 0x{:x} is not {}-byte aligned (#GP)", a, align));
+        std::memcpy(r->data.data() + (a - r->base), in, n);
+        for (size_t i = 0; i < n; ++i) r->wcount[a - r->base + i] = uint8_t(std::min(255, r->wcount[a - r->base + i] + 1));
+        return true;
+    }
+    std::optional<uint64_t> ea(const XInst& x) const {
+        if (!x.mem || x.m.base < 0 || x.m.vsib) return std::nullopt;
+        uint64_t a = gpr[x.m.base] + uint64_t(x.m.disp);
+        if (x.m.index >= 0) a += gpr[x.m.index] * uint64_t(x.m.scale);
+        return a;
+    }
+    static float f(uint32_t b) { return std::bit_cast<float>(b); }
+    static uint32_t u(float v) { return std::bit_cast<uint32_t>(v); }
+    bool vsrc(const XInst& x, uint32_t out[8], size_t bytes, size_t align) {
+        if (!x.mem) {
+            std::memcpy(out, ymm[x.rm], 32);
+            return true;
+        }
+        auto a = ea(x);
+        if (!a) return fail(at(x) + ": unsupported memory operand");
+        std::memset(out, 0, 32);
+        return load(*a, bytes, out, align);
+    }
+
+    bool exec(const XInst& x) {
+        const std::string where = at(x) + " " + x.mnemonic;
+        if (x.vex) {
+            const int lanes = x.L ? 8 : 4;
+            const size_t vbytes = size_t(4 * lanes);
+            uint32_t s[8];
+            uint32_t d[8]{};
+            if (x.map == 1 && x.opc == 0x77 && !x.L) {  // vzeroupper
+                for (auto& r : ymm) std::fill(r + 4, r + 8, 0u);
+                return true;
+            }
+            if (x.map == 1 && x.pp == 0 && (x.opc == 0x28 || x.opc == 0x10)) {  // vmovaps / vmovups load
+                if (!vsrc(x, s, vbytes, x.opc == 0x28 ? vbytes : 1)) return false;
+                std::copy(s, s + lanes, d);
+                std::memcpy(ymm[x.reg], d, 32);
+                return true;
+            }
+            if (x.map == 1 && x.pp == 0 && (x.opc == 0x29 || x.opc == 0x11) && x.mem) {  // vmovaps / vmovups store
+                auto a = ea(x);
+                if (!a) return fail(where + ": unsupported memory operand");
+                return store(*a, vbytes, ymm[x.reg], x.opc == 0x29 ? vbytes : 1);
+            }
+            if (x.map == 1 && x.pp == 0 && (x.opc == 0x57 || x.opc == 0x59)) {  // vxorps / vmulps
+                if (!vsrc(x, s, vbytes, 1)) return false;
+                for (int l = 0; l < lanes; ++l) d[l] = x.opc == 0x57 ? (ymm[x.vvvv][l] ^ s[l]) : u(f(ymm[x.vvvv][l]) * f(s[l]));
+                std::memcpy(ymm[x.reg], d, 32);
+                return true;
+            }
+            if (x.map == 2 && x.pp == 1 && x.opc == 0x18 && !x.W) {  // vbroadcastss
+                if (!vsrc(x, s, 4, 1)) return false;
+                std::fill(d, d + lanes, s[0]);
+                std::memcpy(ymm[x.reg], d, 32);
+                return true;
+            }
+            if (x.map == 2 && x.pp == 1 && x.opc == 0xB8 && !x.W) {  // vfmadd231ps: reg = vvvv * src + reg (one rounding)
+                if (!vsrc(x, s, vbytes, 1)) return false;
+                for (int l = 0; l < lanes; ++l) d[l] = u(std::fma(f(ymm[x.vvvv][l]), f(s[l]), f(ymm[x.reg][l])));
+                std::memcpy(ymm[x.reg], d, 32);
+                return true;
+            }
+            return fail(where + ": outside the emulated AVX subset");
+        }
+        if (x.two_byte) {
+            if (x.op2 == 0x1F || x.op2 == 0x18) return true;  // nop / prefetch hint
+            return fail(where + ": outside the emulated subset");
+        }
+        const uint64_t wm = x.W ? ~uint64_t(0) : 0xFFFFFFFFull;
+        if (x.op >= 0x50 && x.op <= 0x57) {
+            gpr[RSP] -= 8;
+            return store(gpr[RSP], 8, &gpr[x.embedded], 1);
+        }
+        if (x.op >= 0x58 && x.op <= 0x5F) {
+            uint64_t v = 0;
+            if (!load(gpr[RSP], 8, &v, 1)) return false;
+            gpr[x.embedded] = v;
+            gpr[RSP] += 8;
+            return true;
+        }
+        if (x.op == 0x90) return true;
+        if ((x.o66 || x.f3) && x.op != 0x90) return fail(where + ": prefixed legacy op outside the subset");
+        switch (x.op) {
+            case 0x8B: {
+                if (!x.mem) {
+                    gpr[x.reg] = gpr[x.rm] & wm;
+                    return true;
+                }
+                auto a = ea(x);
+                uint64_t v = 0;
+                if (!a) return fail(where + ": unsupported memory operand");
+                if (!load(*a, x.W ? 8 : 4, &v, 1)) return false;
+                gpr[x.reg] = v;
+                return true;
+            }
+            case 0x89:
+                if (x.mem) return fail(where + ": GPR stores are outside the gemm grammar");
+                gpr[x.rm] = gpr[x.reg] & wm;
+                return true;
+            case 0x8D: {
+                auto a = ea(x);
+                if (!a) return fail(where + ": unsupported lea");
+                gpr[x.reg] = *a & wm;
+                return true;
+            }
+            case 0x81:
+            case 0x83: {
+                if (x.mem) return fail(where + ": memory ALU form");
+                uint64_t v = gpr[x.rm];
+                const uint64_t imm = uint64_t(x.imm);
+                if (x.digit == 0) v += imm;
+                else if (x.digit == 5) v -= imm;
+                else if (x.digit == 4) v &= imm;
+                else return fail(where + ": ALU op outside the subset");
+                v &= wm;
+                gpr[x.rm] = v;
+                zf = v == 0;
+                return true;
+            }
+            case 0xC1: {
+                if (x.mem || x.digit != 5 || !x.W) return fail(where + ": shift outside the subset");
+                const unsigned c = unsigned(x.imm) & 63u;
+                gpr[x.rm] >>= c;
+                if (c) zf = gpr[x.rm] == 0;
+                return true;
+            }
+            case 0x85:
+                if (x.mem) return fail(where + ": memory test");
+                zf = ((gpr[x.rm] & gpr[x.reg]) & wm) == 0;
+                return true;
+            case 0xF7:
+                if (x.mem || x.digit != 0) return fail(where + ": grp3 outside the subset");
+                zf = ((gpr[x.rm] & uint64_t(x.imm)) & wm) == 0;
+                return true;
+            case 0xFF:
+                if (x.mem || x.digit > 1) return fail(where + ": grp5 outside the subset");
+                gpr[x.rm] = (x.digit == 0 ? gpr[x.rm] + 1 : gpr[x.rm] - 1) & wm;
+                zf = gpr[x.rm] == 0;
+                return true;
+            default: break;
+        }
+        return fail(where + ": outside the emulated subset");
+    }
+};
+
+}  // namespace gemm
+
+// ---- Tier 1 ------------------------------------------------------------------------------
+inline void gemm_tier1(const UnitModel& M, std::span<const XInst> X, TierReport& R) {
+    if (M.fp_mode != "bounded_reassoc") {
+        fail(R, "tier1.fp_mode", "@axiom", "the 6x16 template contracts a*b+c into FMA and scales by alpha after the sum: fp.mode(bounded_reassoc) required");
+        return;
+    }
+    const gemm::Shape S = gemm::analyze(X);
+    if (!S.err.empty()) {
+        fail(R, "tier1.gemm_shape", "machine code", S.err);
+        return;
+    }
+    // (a) decoded frame == IR abi.spill_frame
+    const uint32_t want = M.spill ? spill_frame_bytes(M.spill_gprs, M.spill_xmms, M.spill_scratch) : 0;
+    if (!M.spill) {
+        fail(R, "tier1.spill_frame", "@silicon", "the template uses a callee-saved frame but the IR declares no abi.spill_frame");
+    } else if (S.frame.gprs != M.spill_gprs || S.frame.xmms != M.spill_xmms || S.frame.bytes != want) {
+        fail(R, "tier1.spill_frame", "@silicon: abi.spill_frame",
+             std::format("decoded frame (gprs=0x{:04x} xmms=0x{:04x} {} B) != IR (gprs=0x{:04x} xmms=0x{:04x} {} B)", S.frame.gprs, S.frame.xmms, S.frame.bytes,
+                         M.spill_gprs, M.spill_xmms, want));
+    } else {
+        R.proofs.push_back(std::format("abi.spill_frame: {} pushes + sub rsp, {} + {} xmm saves == IR contract; {} epilogue(s) restore in reverse order",
+                                       std::popcount(S.frame.gprs), S.frame.bytes, std::popcount(S.frame.xmms), S.frame.epilogue_start.size()));
+        ++R.obligations;
+    }
+    // (b) accumulator discipline over the whole unit
+    std::set<size_t> in_loop;
+    for (const auto& L : S.loops) {
+        for (size_t i = L.head; i <= L.latch; ++i) in_loop.insert(i);
+        R.proofs.push_back(std::format("k loop @0x{:04x}: {} k step(s) / trip; each of the 12 accumulators receives exactly one k-ordered vfmadd231ps per "
+                                       "step (A row r broadcast x B half h -> ymm(4+2r+h))",
+                                       X[L.head].offset, L.steps));
+        ++R.obligations;
+    }
+    const size_t first_loop = S.loops.front().head, last_latch = S.loops.back().latch;
+    const size_t epi = *std::min_element(S.frame.epilogue_start.begin(), S.frame.epilogue_start.end());
+    std::array<int, 16> zeroed{}, alpha_mul{}, beta_fma{}, other_def{};
+    std::array<size_t, 16> alpha_at{};
+    int alpha_reg = -1, beta_reg = -1;
+    for (size_t i = S.frame.prologue_end; i < epi; ++i) {
+        if (in_loop.count(i)) continue;
+        const XInst& x = X[i];
+        if (gemm::is_bcast_mem(x) && x.L && gemm::plain_mem(x, gemm::RCX)) {
+            if (x.m.disp == gemm::kCtxAlpha) alpha_reg = x.reg;
+            if (x.m.disp == gemm::kCtxBeta) beta_reg = x.reg;
+        }
+        if (!x.vex || x.reg < 4 || x.reg > 15) continue;
+        if (is_vex_op(x, 1, 0, 0x11) || is_vex_op(x, 1, 0, 0x29)) continue;  // stores read the accumulator
+        const size_t r = size_t(x.reg);
+        if (is_vex_op(x, 1, 0, 0x57) && !x.mem && x.vvvv == x.reg && x.rm == x.reg && i < first_loop) {
+            ++zeroed[r];
+        } else if (is_vex_op(x, 1, 0, 0x59) && x.L && !x.mem && x.vvvv == x.reg && alpha_reg >= 0 && x.rm == alpha_reg && i > last_latch) {
+            ++alpha_mul[r];
+            alpha_at[r] = i;
+        } else if (gemm::is_fma231ps(x) && x.mem && beta_reg >= 0 && x.vvvv == beta_reg && alpha_mul[r] == 1 && i > alpha_at[r]) {
+            ++beta_fma[r];
+        } else {
+            ++other_def[r];
+        }
+    }
+    for (size_t r = 4; r < 16; ++r) {
+        if (zeroed[r] != 1 || alpha_mul[r] != 1 || beta_fma[r] != 1 || other_def[r] != 0) {
+            fail(R, "tier1.gemm_accumulator", std::format("ymm{}", r),
+                 std::format("zeroed {}x, alpha-scaled {}x, beta-combined {}x, other writes {}x (need 1, 1, 1, 0)", zeroed[r], alpha_mul[r], beta_fma[r],
+                             other_def[r]));
+        }
+    }
+    if (!R.diagnostics.empty()) return;
+    R.proofs.push_back("accumulators ymm4..ymm15: zeroed once, then K k-ordered fmas, alpha-scaled once (vmulps), beta-combined once "
+                       "(vfmadd231ps [C]) => D_code(K) = K + 2 roundings per element (K + 1 when beta_is_zero)");
+    ++R.obligations;
+    // (c) D_code(K) = K + 2 <= D_axiom(K) for all K (D_axiom affine: + / * over K and literals)
+    const auto gamma = find_gamma(M.ensures);
+    const auto gex = gamma ? parse_ex(*gamma) : std::nullopt;
+    if (!gex) {
+        fail(R, "tier1.gamma_missing", "@axiom", "ensures must state a parsable gamma_f32(...) budget");
+        return;
+    }
+    const std::string Kn = M.trip_name();
+    std::function<bool(const Ex&)> polynomial = [&](const Ex& e) {
+        if (e.k == Ex::K::Num) return true;
+        if (e.k == Ex::K::Sym) return e.name == Kn;
+        if (e.k == Ex::K::Bin && (e.name == "+" || e.name == "*") && e.kids.size() == 2) return polynomial(e.kids[0]) && polynomial(e.kids[1]);
+        return false;
+    };
+    if (!polynomial(*gex)) {
+        fail(R, "tier1.gamma_nonaffine", "@axiom ensures", std::format("gamma_f32({}) must be built from {}, literals, + and *", *gamma, Kn));
+        return;
+    }
+    auto D = [&](int64_t k) { return eval_int(*gex, IntEnv{{Kn, k}}); };
+    const auto d0 = D(0), d1 = D(1);
+    if (!d0 || !d1) {
+        fail(R, "tier1.gamma_unparsable", "@axiom ensures", std::format("gamma_f32({}) is not evaluable", *gamma));
+        return;
+    }
+    const int64_t c0 = *d0, c1 = *d1 - *d0;
+    for (int64_t k : {int64_t(2), int64_t(3), int64_t(7), int64_t(64), int64_t(1000), int64_t(1) << 20, int64_t(1) << 40}) {
+        const auto dk = D(k);
+        if (!dk || *dk != c0 + c1 * k) {
+            fail(R, "tier1.gamma_nonaffine", "@axiom ensures", std::format("gamma_f32({}) is not affine in {}", *gamma, Kn));
+            return;
+        }
+    }
+    if (c1 < 1 || c0 < 2) {
+        fail(R, "tier1.gamma_budget_exceeded", "@axiom ensures",
+             std::format("D_code({0}) = {0} + 2 exceeds D_axiom({0}) = {1} + {2}*{0} for some {0}: @axiom promises an impossibly tight bound", Kn, c0, c1));
+        return;
+    }
+    R.proofs.push_back(std::format("Higham: D_code({0}) = {0} + 2 <= D_axiom({0}) = gamma_f32({1}) = {2} + {3}*{0} for every {0} >= 0", Kn, *gamma, c0, c1));
+    ++R.obligations;
+    R.summary = std::format("{} obligations: frame contract, 12 k-ordered accumulators, gamma_f32({}) budget", R.obligations, *gamma);
+}
+
+// ---- Tier 2 ------------------------------------------------------------------------------
+inline void gemm_tier2(const UnitModel&, std::span<const XInst> X, TierReport& R) {
+    const gemm::Shape S = gemm::analyze(X);
+    if (!S.err.empty()) {
+        fail(R, "tier2.gemm_shape", "machine code", S.err);
+        return;
+    }
+    uint64_t sat_calls = 0;
+    auto record = [&](const bv::ProofResult& pr, const std::string& what) {
+        ++sat_calls;
+        if (pr.proven) {
+            R.proofs.push_back(std::format("{}  [{}; {} CNF vars, {} conflicts, {:.0f} us]", what, pr.structural ? "UNSAT by AIG strash" : "UNSAT", pr.cnf_vars,
+                                           pr.sat.conflicts, pr.elapsed_us));
+            ++R.obligations;
+            return;
+        }
+        std::string cex;
+        for (const auto& [k, v] : pr.counterexample) cex += std::format(" {}={}", k, v);
+        fail(R, "tier2.access_bounds", what, std::format("{}:{}", pr.verdict(), cex.empty() ? " (no model)" : cex));
+    };
+    // (a) GemmMicroCtx: rcx is never written; every [rcx + d] is a field read of the right width.
+    size_t ctx_reads = 0;
+    for (const XInst& x : X) {
+        if (gpr_defs(x) & (1u << gemm::RCX)) fail(R, "tier2.ctx", gemm::at(x), "rcx (&GemmMicroCtx) is overwritten");
+        if (!x.mem || x.m.base != gemm::RCX) continue;
+        const int64_t d = x.m.disp;
+        const bool q64 = gemm::is_load64(x, gemm::RCX, d) && (d == gemm::kCtxA || d == gemm::kCtxB || d == gemm::kCtxC || d == gemm::kCtxK || d == gemm::kCtxLdc);
+        const bool d32 = gemm::legacy(x) && x.op == 0x8B && !x.W && !x.o66 && gemm::plain_mem(x, gemm::RCX) && d == gemm::kCtxFlags;
+        const bool f32 = gemm::is_bcast_mem(x) && gemm::plain_mem(x, gemm::RCX) && (d == gemm::kCtxAlpha || d == gemm::kCtxBeta);
+        if (!(q64 || d32 || f32)) {
+            fail(R, "tier2.ctx", gemm::at(x), std::format("[rcx+{}] is not a GemmMicroCtx field read of the right width", d));
+        } else {
+            ++ctx_reads;
+        }
+    }
+    R.proofs.push_back(std::format("GemmMicroCtx: {} reads, each a field at its exact offset and width; rcx never written; reserved never read", ctx_reads));
+    ++R.obligations;
+    // (b) panel affine offsets for every k loop, every 64-bit K <= u64_max / 64
+    const unsigned U = S.loops.front().steps, sh = unsigned(std::countr_zero(U));
+    bv::BvSolver s;
+    const bv::BV K = s.var("K", 64), t = s.var("t", 64);
+    const bv::ALit k_ok = s.ule(K, bv::BvSolver::constant(UINT64_MAX / 64, 64));
+    const bv::BV main_trips = s.lshr(K, sh);
+    for (size_t li = 0; li < S.loops.size(); ++li) {
+        const gemm::KLoop& L = S.loops[li];
+        const bool cleanup = li == 1;
+        const bv::BV trips = cleanup ? s.and_(K, bv::BvSolver::constant(U - 1, 64)) : main_trips;
+        for (const auto& [stride, max_off, name] : {std::tuple{int64_t(24), L.a_max, "A"}, std::tuple{int64_t(64), L.b_max, "B"}}) {
+            if (max_off < 0) continue;
+            bv::BV base = s.mul_const(t, uint64_t(stride) * L.steps);
+            if (cleanup) base = s.add(base, s.mul_const(main_trips, uint64_t(stride) * U));
+            const bv::BV last = s.add(base, bv::BvSolver::constant(uint64_t(max_off), 64));
+            s.clear_assumptions();
+            s.assume(k_ok);
+            s.assume(s.ult(t, trips));
+            record(s.prove(s.ult(last, s.mul_const(K, uint64_t(stride)))),
+                   std::format("{} loop @0x{:04x}: {}_panel byte offset {}*t{} + {} < {}*{} for every trip t, every K <= u64_max/64",
+                               cleanup ? "cleanup" : "main", X[L.head].offset, name, stride * L.steps,
+                               cleanup ? std::format(" + {}*(K >> {})", stride * U, sh) : std::string(), max_off, stride, "K"));
+        }
+        size_t misaligned = 0;
+        for (int64_t d : L.b_disps) misaligned += (d % 32) != 0;
+        if (misaligned || L.b_inc % 32) {
+            fail(R, "tier2.alignment", gemm::at(X[L.head]), "vmovaps B access is not 32-byte aligned relative to B_panel");
+        } else {
+            R.proofs.push_back(std::format("loop @0x{:04x}: {} vmovaps B loads at 32B multiples, cursor step {}: aligned under req proof.align(B_panel, 32)",
+                                           X[L.head].offset, L.b_disps.size(), L.b_inc));
+            ++R.obligations;
+        }
+    }
+    // (c) C rows: row pointers recovered from the lea chain (base = [rcx+16], stride = [rcx+32])
+    std::array<int, 16> coef;
+    coef.fill(-1);
+    int ldc_reg = -1;
+    std::map<std::pair<int, int64_t>, std::array<int, 2>> stores;  // (row, disp) -> {beta path, beta_zero path}
+    std::set<std::pair<int, int64_t>> reads;
+    int path = 0;  // 0 before the beta branch, 1 fall-through (beta != 0), 2 after the jmp (beta_is_zero)
+    for (size_t i = S.store; i < X.size(); ++i) {
+        const XInst& x = X[i];
+        if (gemm::is_load64(x, gemm::RCX, gemm::kCtxC)) {
+            coef[size_t(x.reg)] = 0;
+            if (x.reg == ldc_reg) ldc_reg = -1;
+            continue;
+        }
+        if (gemm::is_load64(x, gemm::RCX, gemm::kCtxLdc)) {
+            ldc_reg = x.reg;
+            coef[size_t(x.reg)] = -1;
+            continue;
+        }
+        if (gemm::legacy(x) && x.op == 0x8D && x.W && x.mem && x.m.base >= 0 && !x.m.vsib && coef[size_t(x.m.base)] >= 0 && ldc_reg >= 0 &&
+            x.m.index == ldc_reg && x.m.disp == 0 && x.reg != ldc_reg) {
+            coef[size_t(x.reg)] = coef[size_t(x.m.base)] + x.m.scale;
+            continue;
+        }
+        if (x.flow == Flow::Jcc && path == 0) {
+            path = 1;
+            continue;
+        }
+        if (x.flow == Flow::Jmp && path == 1) {
+            path = 2;
+            continue;
+        }
+        if (x.mem && x.m.base != gemm::RCX && x.m.base != gemm::RSP) {
+            const int c = x.m.base >= 0 ? coef[size_t(x.m.base)] : -1;
+            const bool st = is_vex_op(x, 1, 0, 0x11) && x.L;
+            const bool rd = gemm::is_fma231ps(x);
+            if (c < 0 || x.m.index >= 0 || x.m.vsib || (!st && !rd)) {
+                fail(R, "tier2.c_rows", gemm::at(x), "C is accessed only as vmovups / vfmadd231ps ymm through a recovered row pointer");
+                continue;
+            }
+            if (path == 0) fail(R, "tier2.c_rows", gemm::at(x), "C access before the beta_is_zero branch");
+            if (st && path >= 1) ++stores[{c, x.m.disp}][size_t(path - 1)];
+            if (rd) {
+                if (path != 1) fail(R, "tier2.c_rows", gemm::at(x), "C read outside the beta != 0 path");
+                reads.insert({c, x.m.disp});
+            }
+            continue;
+        }
+        const uint16_t defs = gpr_defs(x);
+        for (int r = 0; r < 16; ++r) {
+            if ((defs >> r) & 1u) {
+                coef[size_t(r)] = -1;
+                if (r == ldc_reg) ldc_reg = -1;
+            }
+        }
+    }
+    bool rows_ok = stores.size() == 12 && reads.size() == 12;
+    for (const auto& [key, cnt] : stores) rows_ok = rows_ok && key.first <= 5 && (key.second == 0 || key.second == 32) && cnt[0] == 1 && cnt[1] == 1;
+    if (!rows_ok) {
+        fail(R, "tier2.c_rows", "machine code",
+             std::format("each of the 6 rows x 2 halves must be stored exactly once per beta path ({} store sites, {} beta reads)", stores.size(), reads.size()));
+    } else {
+        R.proofs.push_back("C rows: 12 (row, half) sites C + r*ldc_bytes + 32h, each stored exactly once on the beta != 0 and the beta_is_zero path, "
+                           "read only on the beta != 0 path");
+        ++R.obligations;
+        const bv::BV ldc = s.var("ldc", 64);
+        s.clear_assumptions();
+        s.assume(s.uge(ldc, bv::BvSolver::constant(16, 64)));
+        s.assume(s.ule(ldc, bv::BvSolver::constant(uint64_t(1) << 56, 64)));
+        const bv::BV extent = s.shl(s.add(s.mul_const(ldc, 5), bv::BvSolver::constant(16, 64)), 2);
+        for (int r = 0; r <= 5; ++r) {
+            const bv::BV last = s.add(s.mul_const(s.shl(ldc, 2), uint64_t(r)), bv::BvSolver::constant(32 + 31, 64));
+            record(s.prove(s.ult(last, extent)), std::format("C row {}: {}*ldc_bytes + 32 + 31 < 4*(5*ldc + 16) = |C_tile| for every 16 <= ldc <= 2^56", r, r));
+        }
+    }
+    R.summary = std::format("{} obligations ({} SAT calls): ctx fields, panel affine bounds, B alignment, C row extents", R.obligations, sat_calls);
+}
+
+// ---- Tier 3 ------------------------------------------------------------------------------
+inline void gemm_tier3(const UnitModel&, std::span<const XInst> X, TierReport& R) {
+    const gemm::Shape S = gemm::analyze(X);
+    if (!S.err.empty()) {
+        fail(R, "tier3.gemm_shape", "machine code", S.err);
+        return;
+    }
+    // (a) ranking: rax is the only counter, written only by its guard and its dec; entered nonzero.
+    const unsigned U = S.loops.front().steps, sh = unsigned(std::countr_zero(U));
+    for (size_t li = 0; li < S.loops.size(); ++li) {
+        const gemm::KLoop& L = S.loops[li];
+        size_t g = L.head;
+        while (g > 0 && gemm::is_nop(X[g - 1])) --g;
+        bool ok = g >= 3;
+        if (ok) {
+            const XInst& jz = X[g - 1];
+            const XInst& op = X[g - 2];
+            const XInst& mv = X[g - 3];
+            const bool mov_k = gemm::legacy(mv) && mv.op == 0x89 && mv.W && !mv.mem && mv.rm == gemm::RAX && mv.reg == gemm::R9;
+            bool shape = false;
+            if (li == 1) shape = gemm::is_grp1_imm(op, 4, gemm::RAX, false) && op.imm == int64_t(U - 1);
+            else if (sh) shape = gemm::legacy(op) && op.op == 0xC1 && op.digit == 5 && op.W && !op.mem && op.rm == gemm::RAX && op.imm == int64_t(sh);
+            else shape = gemm::legacy(op) && op.op == 0x85 && op.W && !op.mem && op.rm == gemm::RAX && op.reg == gemm::RAX;
+            ok = mov_k && shape && jz.flow == Flow::Jcc && jz.cc == 4 && jz.target > int64_t(X[L.latch].offset);
+        }
+        for (size_t i = L.head; i < L.latch && ok; ++i) ok = !((gpr_defs(X[i]) >> gemm::RAX) & 1u) || i + 1 == L.latch;
+        if (!ok) {
+            fail(R, "tier3.ranking", gemm::at(X[L.head]), "k loop is not entered through mov rax, r9; shr|and|test; jz past the loop, or rax is written in the body");
+            continue;
+        }
+        R.proofs.push_back(std::format("loop @0x{:04x}: ranking counter rax = {} is nonzero on entry (ZF guard) and decremented once per trip -> terminates",
+                                       X[L.head].offset, li == 1 ? std::format("K & {}", U - 1) : sh ? std::format("K >> {}", sh) : std::string("K")));
+        ++R.obligations;
+    }
+    size_t k_writes = 0;
+    for (const XInst& x : X) k_writes += (gpr_defs(x) >> gemm::R9) & 1u;
+    if (k_writes != 1) fail(R, "tier3.ranking", "machine code", "r9 (K) must be written exactly once (from [rcx+24])");
+    {
+        bv::BvSolver s;
+        const bv::BV K = s.var("K", 64);
+        bv::BV total = s.shl(s.lshr(K, sh), sh);
+        if (S.loops.size() == 2) total = s.add(total, s.and_(K, bv::BvSolver::constant(U - 1, 64)));
+        const auto pr = s.prove(s.eq(total, K));
+        if (pr.proven) {
+            R.proofs.push_back(std::format("k partition: {}*(K >> {}){} == K for every 64-bit K  [UNSAT; {} conflicts]", U, sh,
+                                           S.loops.size() == 2 ? std::format(" + (K & {})", U - 1) : std::string(), pr.sat.conflicts));
+            ++R.obligations;
+        } else {
+            fail(R, "tier3.partition", "machine code", "the k steps of the main + cleanup loops do not sum to K");
+        }
+    }
+    // (b) concrete translation validation against the bit-exact fmaf oracle
+    uint64_t seed = 0x9E3779B97F4A7C15ull;
+    auto rnd = [&]() {
+        seed = seed * 6364136223846793005ull + 1442695040888963407ull;
+        return float(int64_t(seed >> 40) - (int64_t(1) << 23)) / float(1 << 23);  // [-1, 1), 24-bit mantissa
+    };
+    size_t runs = 0;
+    uint64_t emu_steps = 0;
+    constexpr uint64_t kCtx = 0x100000, kA = 0x200000, kB = 0x300000, kC = 0x400020, kStack = 0x7F0000, kSentinel = 0x5A5A5A5A12345678ull;
+    for (uint64_t K : {0ull, 1ull, 2ull, 3ull, 4ull, 5ull, 7ull, 8ull, 16ull, 33ull}) {
+        for (bool beta_zero : {true, false}) {
+            for (uint64_t ldc : {16ull, 21ull}) {
+                const std::string what = std::format("K={} ldc={} {}", K, ldc, beta_zero ? "beta_is_zero (NaN C)" : "beta=0.5");
+                gemm::Emu e;
+                const size_t ictx = e.add("ctx", kCtx, 64, false), iA = e.add("A_panel", kA, size_t(24 * K), false),
+                             iB = e.add("B_panel", kB, size_t(64 * K), false), iC = e.add("C_tile", kC, size_t(4 * (5 * ldc + 16)), true),
+                             iS = e.add("stack", kStack, 4096, true);
+                std::vector<float> a(size_t(6 * K)), b(size_t(16 * K)), c(size_t(5 * ldc + 16));
+                for (auto& v : a) v = rnd();
+                for (auto& v : b) v = rnd();
+                for (auto& v : c) v = beta_zero ? std::numeric_limits<float>::quiet_NaN() : rnd();
+                const float alpha = beta_zero ? 1.25f : -0.75f, beta = beta_zero ? 0.0f : 0.5f;
+                if (K) {
+                    std::memcpy(e.regions[iA].data.data(), a.data(), e.regions[iA].data.size());
+                    std::memcpy(e.regions[iB].data.data(), b.data(), e.regions[iB].data.size());
+                }
+                std::memcpy(e.regions[iC].data.data(), c.data(), e.regions[iC].data.size());
+                const uint64_t fields[8] = {kA, kB, kC, K, 4 * ldc,
+                                            uint64_t(std::bit_cast<uint32_t>(alpha)) | (uint64_t(std::bit_cast<uint32_t>(beta)) << 32),
+                                            beta_zero ? 1ull : 0ull, 0};
+                std::memcpy(e.regions[ictx].data.data(), fields, 64);
+                const uint64_t rsp0 = kStack + 4096 - 8;  // Win64 entry: rsp = 8 (mod 16), [rsp] = return address
+                std::memcpy(e.regions[iS].data.data() + 4096 - 8, &kSentinel, 8);
+                for (int r = 0; r < 16; ++r) {
+                    e.gpr[r] = 0xC0FFEE0000000000ull + uint64_t(r) * 0x1111;
+                    for (int l = 0; l < 8; ++l) e.ymm[r][l] = 0x7FC00000u + uint32_t(r * 8 + l);  // NaN garbage
+                }
+                e.gpr[gemm::RCX] = kCtx;
+                e.gpr[gemm::RSP] = rsp0;
+                uint64_t saved_g[16];
+                uint32_t saved_x[16][4];
+                std::memcpy(saved_g, e.gpr, sizeof(saved_g));
+                for (int r = 0; r < 16; ++r) std::memcpy(saved_x[r], e.ymm[r], 16);
+                if (!e.run(X, kSentinel, 4'000'000)) {
+                    fail(R, "tier3.emulation", what, e.err);
+                    continue;
+                }
+                emu_steps += e.steps;
+                ++runs;
+                bool abi_ok = e.gpr[gemm::RSP] == rsp0 + 8;
+                for (int r : {3, 5, 6, 7, 12, 13, 14, 15}) abi_ok = abi_ok && e.gpr[r] == saved_g[r];
+                for (int r = 6; r < 16; ++r) abi_ok = abi_ok && std::memcmp(saved_x[r], e.ymm[r], 16) == 0;
+                if (!abi_ok) fail(R, "tier3.abi", what, "rsp, a Win64 callee-saved GPR or xmm6..xmm15 is not restored at ret");
+                const gemm::Emu::Region& C = e.regions[iC];
+                if (beta_zero && C.reads != 0) fail(R, "tier3.beta_zero_read", what, std::format("{} reads of C_tile although beta_is_zero", C.reads));
+                // oracle: k-ordered fmaf chain, * alpha, then fmaf(beta, C, .) unless beta_is_zero
+                size_t bad = 0, wbad = 0;
+                std::vector<float> out(c.size());
+                std::memcpy(out.data(), C.data.data(), C.data.size());
+                for (size_t i = 0; i < c.size(); ++i) {
+                    const uint64_t row = i / ldc, col = i % ldc;
+                    const bool in_tile = row < 6 && col < 16;
+                    for (size_t byte = 0; byte < 4; ++byte) wbad += C.wcount[4 * i + byte] != (in_tile ? 1u : 0u);
+                    if (!in_tile) {
+                        bad += std::bit_cast<uint32_t>(out[i]) != std::bit_cast<uint32_t>(c[i]);
+                        continue;
+                    }
+                    float acc = 0.0f;
+                    for (uint64_t k = 0; k < K; ++k) acc = std::fma(a[size_t(6 * k + row)], b[size_t(16 * k + col)], acc);
+                    acc = acc * alpha;
+                    if (!beta_zero) acc = std::fma(beta, c[i], acc);
+                    bad += std::bit_cast<uint32_t>(out[i]) != std::bit_cast<uint32_t>(acc);
+                }
+                if (bad || wbad) {
+                    fail(R, "tier3.oracle", what, std::format("{} C elements differ from the bit-exact fmaf oracle; {} bytes not written exactly once", bad, wbad));
+                }
+            }
+        }
+    }
+    R.proofs.push_back(std::format("concrete translation validation: {} emulated runs ({} instructions), K in {{0,1,2,3,4,5,7,8,16,33}} x "
+                                   "{{beta_is_zero (NaN C), beta = 0.5}} x ldc in {{16, 21}}: bit-exact vs the k-ordered fmaf oracle, C never read when "
+                                   "beta_is_zero, each tile element written exactly once, padding untouched, no access outside ctx / panels / C_tile / "
+                                   "frame, callee-saved GPRs + xmm6..xmm15 restored, rsp balanced",
+                                   runs, emu_steps));
+    ++R.obligations;
+    R.summary = std::format("{} k loop(s) ranked, k partition proven, {} bit-exact emulated oracle runs", S.loops.size(), runs);
+}
+
+}  // namespace hv
+
+// =====================================================================================
 // Public entry points
 // =====================================================================================
 namespace hv {
+inline bool is_gemm_micro(const UnitModel& M) { return M.uop_template == kGemmMicroTemplateName; }
 inline bool preconditions(const UnitIR& ir, std::span<const uint8_t> code, const VerificationCertificate& cert, TierReport& R,
                           UnitModel& M, std::vector<XInst>& X) {
     if (!cert.verified || !certificate_intact(cert)) {
@@ -5201,17 +6067,20 @@ inline TierReport run_tier(const char* name, const UnitIR& ir, std::span<const u
 
 inline TierReport verify_tier1_algebra(const UnitIR& ir, std::span<const uint8_t> code, const VerificationCertificate& cert) {
     return hv::run_tier("tier1.algebra", ir, code, cert, [](const hv::UnitModel& M, std::span<const hv::XInst> X, TierReport& R) {
-        hv::verify_tier1(M, X, R);
+        if (hv::is_gemm_micro(M)) hv::gemm_tier1(M, X, R);
+        else hv::verify_tier1(M, X, R);
     });
 }
 inline TierReport verify_tier2_smt(const UnitIR& ir, std::span<const uint8_t> code, const VerificationCertificate& cert) {
     return hv::run_tier("tier2.smt", ir, code, cert, [](const hv::UnitModel& M, std::span<const hv::XInst> X, TierReport& R) {
-        hv::verify_tier2(M, X, R);
+        if (hv::is_gemm_micro(M)) hv::gemm_tier2(M, X, R);
+        else hv::verify_tier2(M, X, R);
     });
 }
 inline TierReport verify_tier3_loop(const UnitIR& ir, std::span<const uint8_t> code, const VerificationCertificate& cert) {
     return hv::run_tier("tier3.loop", ir, code, cert, [](const hv::UnitModel& M, std::span<const hv::XInst> X, TierReport& R) {
-        hv::verify_tier3(M, X, R);
+        if (hv::is_gemm_micro(M)) hv::gemm_tier3(M, X, R);
+        else hv::verify_tier3(M, X, R);
     });
 }
 

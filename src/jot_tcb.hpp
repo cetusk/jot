@@ -28,12 +28,28 @@
 //     be a branch target
 //   * empty code, or code whose final instruction is not ret
 //   * unknown, malformed, truncated, over-long (>15B) or #UD encodings
+//
+// Spill-frame units (Phase 1.2; IR declares abi.spill_frame(save_gpr=[..], save_xmm=[..],
+// scratch=N), verify_machine_code(..., allow_spill_frame = true)) relax exactly two leaf rules,
+// and only in a canonical, fully decoded form:
+//   * prologue  push r64 (callee-saved, ascending) ; sub rsp, F ; vmovaps [rsp+16t], xmm(6+..)
+//     epilogue  [vzeroupper] ; vmovaps xmmK, [rsp+16t] (reverse) ; add rsp, F ; pop (reverse) ; ret
+//     before EVERY ret, F = 16X + scratch + (P even ? 8 : 0) <= 4096 (keeps rsp 16B-aligned);
+//     no branch may target index 0, the prologue or the inside of an epilogue
+//   * the body may name a non-volatile register only if the frame saves it; rsp only as the base
+//     of [rsp + d] scratch accesses with d in [16X, F) (no index, no lea, no other rsp use);
+//     push / pop and every other stack instruction stay forbidden in the body
+// Units without a spill frame keep exactly the leaf policy above.
 #pragma once
 
 #include "jot_ir.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cstdint>
+#include <expected>
+#include <format>
+#include <map>
 #include <optional>
 #include <set>
 #include <span>
@@ -68,7 +84,29 @@ struct IrContract {
     std::vector<std::string> sealed_regions;  // req proof.sealed(<region>) witnesses
     uint16_t allowed_gprs = 0;       // bitmask of GPRs declared in abi.reg_graph
     uint16_t allowed_vecs = 0;       // bitmask of XMM/YMM regs declared in abi.reg_graph
+    // Phase 1.2 opt-in canonical structured frame: abi.spill_frame(save_gpr=[..], save_xmm=[..], scratch=N)
+    bool has_spill_frame = false;
+    uint16_t spill_save_gprs = 0;    // bitmask of saved Win64 callee-saved GPRs (rbx, rbp, rsi, rdi, r12..r15)
+    uint16_t spill_save_xmms = 0;    // bitmask of saved Win64 callee-saved XMMs (xmm6..xmm15)
+    uint32_t spill_scratch_bytes = 0;
 };
+
+// Win64 callee-saved GPRs a spill frame may save (rsp is never one of them).
+inline constexpr uint16_t kSpillSavableGprs = uint16_t((1u << 3) | (1u << 5) | (1u << 6) | (1u << 7) | (0xFu << 12));
+inline constexpr uint16_t kNonvolatileGprs = uint16_t(kSpillSavableGprs | (1u << 4));
+inline constexpr uint16_t kNonvolatileVecs = uint16_t(0xFFC0u);  // xmm6..xmm15
+inline constexpr uint32_t kSpillMaxScratch = 1024;
+inline constexpr uint32_t kSpillMaxFrame = 4096;  // < one 4 KiB guard page: __chkstk never required
+
+// Expected `sub rsp` size of a canonical spill frame saving P GPRs and X XMMs with `scratch` bytes.
+//   frame_bytes = 0                                     if X == 0 && scratch == 0
+//               = 16*X + scratch + (P even ? 8 : 0)     otherwise
+// so that (8 + 8*P + frame_bytes) % 16 == 0: every [rsp + 16*slot] is 16-byte aligned.
+inline uint32_t spill_frame_bytes(uint16_t save_gprs, uint16_t save_xmms, uint32_t scratch) {
+    const unsigned P = unsigned(std::popcount(save_gprs)), X = unsigned(std::popcount(save_xmms));
+    if (X == 0 && scratch == 0) return 0;
+    return 16u * X + scratch + ((P % 2 == 0) ? 8u : 0u);
+}
 
 struct IrCheckResult {
     bool ok = false;
@@ -214,6 +252,88 @@ inline void collect_declared_regs(std::string_view s, uint16_t& gprs, uint16_t& 
         if (auto g = parse_gpr_reg(tok)) gprs |= uint16_t(1u << *g);
         if (auto v = parse_vec_reg(tok)) vecs |= uint16_t(1u << *v);
     }
+}
+
+struct SpillFrameSpec {
+    uint16_t gprs = 0;
+    uint16_t xmms = 0;
+    uint32_t scratch = 0;
+};
+
+// Parses the argument list of abi.spill_frame(save_gpr=[...], save_xmm=[...], scratch=N).
+//   save_gpr : [] or a bracketed list of 64-bit Win64 callee-saved GPRs, strictly ascending index
+//   save_xmm : [] or a bracketed list of xmmK / xmmA..xmmB items, or a bare xmmA..xmmB range,
+//              xmm6..xmm15 only, strictly ascending
+//   scratch  : multiple of 16, <= 1024
+inline std::expected<SpillFrameSpec, std::string> parse_spill_frame(std::string_view head) {
+    auto c = parse_call(head);
+    if (!c || c->name != "abi.spill_frame" || c->args.size() != 3 || !starts_with(c->args[0], "save_gpr=") ||
+        !starts_with(c->args[1], "save_xmm=") || !starts_with(c->args[2], "scratch=")) {
+        return std::unexpected(std::string("expected abi.spill_frame(save_gpr=[...], save_xmm=[...], scratch=<N>)"));
+    }
+    SpillFrameSpec f;
+    static constexpr std::string_view kGpr64Names[16] = {"rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi",
+                                                         "r8",  "r9",  "r10", "r11", "r12", "r13", "r14", "r15"};
+    // ---- save_gpr ----
+    const std::string_view g = trim(std::string_view(c->args[0]).substr(9));
+    if (g.size() < 2 || g.front() != '[' || g.back() != ']') return std::unexpected(std::string("save_gpr must be a bracketed list"));
+    int last = -1;
+    for (const std::string& item : split_args(g.substr(1, g.size() - 2), false)) {
+        int idx = -1;
+        for (int i = 0; i < 16; ++i) {
+            if (item == kGpr64Names[i]) idx = i;
+        }
+        if (idx < 0) return std::unexpected(std::format("save_gpr: '{}' is not a 64-bit general-purpose register", item));
+        if (idx == 4) return std::unexpected(std::string("save_gpr: rsp can never be saved (it is the frame register)"));
+        if (!((kSpillSavableGprs >> idx) & 1u)) {
+            return std::unexpected(std::format("save_gpr: '{}' is Win64 volatile (only rbx, rbp, rsi, rdi, r12..r15 may be saved)", item));
+        }
+        if (idx <= last) return std::unexpected(std::format("save_gpr: '{}' breaks strictly ascending register order", item));
+        last = idx;
+        f.gprs |= uint16_t(1u << idx);
+    }
+    // ---- save_xmm ----
+    std::string_view x = trim(std::string_view(c->args[1]).substr(9));
+    std::vector<std::string> items;
+    if (x.size() >= 2 && x.front() == '[' && x.back() == ']') {
+        items = split_args(x.substr(1, x.size() - 2), false);
+    } else if (x.find("..") != std::string_view::npos) {
+        items.emplace_back(x);
+    } else {
+        return std::unexpected(std::string("save_xmm must be a bracketed list or an xmmA..xmmB range"));
+    }
+    auto xmm_index = [](std::string_view t) -> std::optional<unsigned> {
+        if (!starts_with(t, "xmm") || t.size() < 4 || t.size() > 5) return std::nullopt;
+        if (t.size() == 5 && t[3] == '0') return std::nullopt;  // no leading zeros
+        auto n = parse_uint(t.substr(3));
+        if (!n || *n > 15) return std::nullopt;
+        return unsigned(*n);
+    };
+    last = -1;
+    for (const std::string& item : items) {
+        const size_t dots = item.find("..");
+        const std::string_view lo_s = dots == std::string::npos ? std::string_view(item) : std::string_view(item).substr(0, dots);
+        const std::string_view hi_s = dots == std::string::npos ? std::string_view(item) : std::string_view(item).substr(dots + 2);
+        const auto lo = xmm_index(lo_s), hi = xmm_index(hi_s);
+        if (!lo || !hi) return std::unexpected(std::format("save_xmm: '{}' is not xmmK or xmmA..xmmB", item));
+        if (*lo < 6) return std::unexpected(std::format("save_xmm: '{}' includes a Win64 volatile register (only xmm6..xmm15)", item));
+        if (*hi < *lo) return std::unexpected(std::format("save_xmm: empty / descending range '{}'", item));
+        if (int(*lo) <= last) return std::unexpected(std::format("save_xmm: '{}' breaks strictly ascending register order", item));
+        for (unsigned r = *lo; r <= *hi; ++r) f.xmms |= uint16_t(1u << r);
+        last = int(*hi);
+    }
+    // ---- scratch ----
+    const auto s = parse_uint(std::string_view(c->args[2]).substr(8));
+    if (!s || *s % 16 != 0 || *s > kSpillMaxScratch) {
+        return std::unexpected(std::format("scratch must be a multiple of 16 in [0, {}]", kSpillMaxScratch));
+    }
+    f.scratch = uint32_t(*s);
+    const unsigned P = unsigned(std::popcount(f.gprs));
+    const uint32_t fb = spill_frame_bytes(f.gprs, f.xmms, f.scratch);
+    if (fb > kSpillMaxFrame || (fb != 0 && (8u + 8u * P + fb) % 16u != 0)) {
+        return std::unexpected(std::format("frame of {} bytes violates the 16-byte-aligned <= {} B frame invariant", fb, kSpillMaxFrame));
+    }
+    return f;
 }
 
 inline bool valid_affine_bounds_expr(std::string_view expr) {
@@ -568,16 +688,65 @@ inline IrCheckResult verify_ir(const UnitIR& ir) {
                 std::format("target '{}' is not this host ({})", si->target, kHostSiliconTarget));
         }
         if (!si->has_block) add("ir.silicon_block", "@silicon", "@silicon requires a block");
-        size_t reg_graph = 0, hazard = 0, tmpl = 0, lower = 0, align = 0;
+        size_t reg_graph = 0, hazard = 0, tmpl = 0, lower = 0, align = 0, spill = 0;
+        // Optional canonical structured frame (Phase 1.2). Parsed first: it decides which
+        // non-volatile registers abi.reg_graph may name, wherever it appears in the block.
+        for (const Stmt& s : si->body) {
+            if (!starts_with(s.head, "abi.spill_frame")) continue;
+            if (++spill > 1) {
+                add("ir.spill_frame", "@silicon", "at most one abi.spill_frame(...) is allowed");
+                continue;
+            }
+            if (auto f = parse_spill_frame(s.head)) {
+                res.contract.has_spill_frame = true;
+                res.contract.spill_save_gprs = f->gprs;
+                res.contract.spill_save_xmms = f->xmms;
+                res.contract.spill_scratch_bytes = f->scratch;
+            } else {
+                add("ir.spill_frame", "@silicon: abi.spill_frame", f.error());
+            }
+        }
+        const bool frame = res.contract.has_spill_frame;
         for (const Stmt& s : si->body) {
             if (starts_with(s.head, "abi.reg_graph ")) {
                 ++reg_graph;
                 collect_declared_regs(s.head, res.contract.allowed_gprs, res.contract.allowed_vecs);
+                uint16_t flagged_g = 0, flagged_v = 0;
                 for (const std::string& t : ident_tokens(s.head)) {
                     if (t == "win64_nonvolatile") continue;  // the preserve(...) set name
-                    if (is_win64_nonvolatile_name(t)) {
+                    if (!is_win64_nonvolatile_name(t)) continue;
+                    if (frame) {
+                        // Non-volatiles are permitted exactly when the frame saves them; rsp never.
+                        const auto g = parse_gpr_reg(t);
+                        const auto v = parse_vec_reg(t);
+                        if (g && *g != 4 && ((res.contract.spill_save_gprs >> *g) & 1u)) continue;
+                        if (v && ((res.contract.spill_save_xmms >> *v) & 1u)) continue;
+                        if (g) flagged_g |= uint16_t(1u << *g);
+                        if (v) flagged_v |= uint16_t(1u << *v);
+                        add("ir.abi_nonvolatile", "@silicon: abi.reg_graph",
+                            std::format("register '{}' is Win64 non-volatile and not saved by abi.spill_frame", t));
+                    } else {
                         add("ir.abi_nonvolatile", "@silicon: abi.reg_graph",
                             std::format("register '{}' is Win64 non-volatile; leaf units may only use volatiles", t));
+                    }
+                }
+                if (frame) {
+                    // Range-declared registers (e.g. ymm0..ymm15) are checked on the collected masks.
+                    const uint16_t bad_g = uint16_t(res.contract.allowed_gprs & kNonvolatileGprs &
+                                                    ~(res.contract.spill_save_gprs & kSpillSavableGprs) & ~flagged_g);
+                    const uint16_t bad_v = uint16_t(res.contract.allowed_vecs & kNonvolatileVecs & ~res.contract.spill_save_xmms &
+                                                    ~flagged_v);
+                    static constexpr const char* kNames[16] = {"rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi",
+                                                               "r8",  "r9",  "r10", "r11", "r12", "r13", "r14", "r15"};
+                    for (unsigned r = 0; r < 16; ++r) {
+                        if ((bad_g >> r) & 1u) {
+                            add("ir.abi_nonvolatile", "@silicon: abi.reg_graph",
+                                std::format("register '{}' is Win64 non-volatile and not saved by abi.spill_frame", kNames[r]));
+                        }
+                        if ((bad_v >> r) & 1u) {
+                            add("ir.abi_nonvolatile", "@silicon: abi.reg_graph",
+                                std::format("register xmm/ymm{} is Win64 non-volatile and not saved by abi.spill_frame", r));
+                        }
                     }
                 }
                 if (s.head.find("preserve(win64_nonvolatile)") == std::string::npos) {
@@ -651,6 +820,11 @@ struct VerificationCertificate {
     uint16_t used_gprs = 0;
     uint16_t used_vecs = 0;
     bool writes_memory = false;
+    // Phase 1.2 canonical structured frame (verify_machine_code(..., allow_spill_frame = true)).
+    bool uses_spill_frame = false;
+    uint16_t saved_gprs = 0;   // bitmask of callee-saved GPRs pushed by the canonical prologue
+    uint16_t saved_xmms = 0;   // bitmask of xmm6..xmm15 saved to [rsp + 16*slot]
+    uint32_t frame_bytes = 0;  // `sub rsp, frame_bytes` (0: no sub / add)
     bool verified = false;
     std::vector<Diagnostic> diagnostics;
     std::vector<DecodedInst> listing;  // the TCB's own decode (for provenance cross-check)
@@ -659,13 +833,16 @@ struct VerificationCertificate {
 
 inline Digest compute_cert_digest(const VerificationCertificate& c) {
     Sha256 h;
-    h.update("JOT-CERT/2");
+    h.update("JOT-CERT/3");
     h.update(c.sha256_code);
     h.update(c.sha256_ir);
     h.update_u64(c.code_size);
     h.update_u64(c.inst_count);
     h.update_u32(uint32_t(c.used_gprs) | (uint32_t(c.used_vecs) << 16));
     h.update_u8(c.writes_memory ? 1 : 0);
+    h.update_u8(c.uses_spill_frame ? 1 : 0);
+    h.update_u32(uint32_t(c.saved_gprs) | (uint32_t(c.saved_xmms) << 16));
+    h.update_u32(c.frame_bytes);
     h.update_u8(c.verified ? 1 : 0);
     h.update_u32(static_cast<uint32_t>(c.diagnostics.size()));
     for (const Diagnostic& d : c.diagnostics) {
@@ -859,11 +1036,40 @@ inline bool vec_nonvolatile(unsigned r) { return r >= 6; }
 inline constexpr const char* kGpr64[16] = {"rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi",
                                            "r8",  "r9",  "r10", "r11", "r12", "r13", "r14", "r15"};
 
+// Per-instruction operand facts recorded by the decoder (parallel to `insts`; never hashed:
+// the frame verifier re-derives everything it needs from the bytes through these).
+struct InstInfo {
+    uint16_t gprs = 0, vecs = 0;   // register operands (rsp as a memory BASE is not counted here)
+    bool writes_mem = false;
+    bool has_mem = false;
+    bool mem_rsp = false;          // memory operand whose base is rsp
+    bool mem_index = false;        // memory operand with an index (GPR or VSIB vector)
+    int64_t disp = 0;
+    uint32_t access_bytes = 0;     // conservative upper bound of the bytes a memory operand touches
+    bool rsp_reg = false;          // rsp named as a register (non-memory) operand
+    bool is_lea = false;
+    int8_t stack = 0;              // +1: push r64, -1: pop r64 (spill-frame mode only)
+    int8_t stack_reg = -1;
+    bool vex = false, L = false;
+    uint8_t map = 0, pp = 0, opc = 0;
+    int8_t modrm_reg = -1;         // ModRM.reg incl. REX.R / VEX.R
+    uint8_t op = 0;                // legacy primary opcode
+    bool two_byte = false, rex_w = false, o66 = false;
+    int8_t digit = -1;
+    int8_t rm_reg = -1;            // register-form r/m (incl. REX.B / VEX.B)
+    bool has_imm = false;
+    int64_t imm = 0;               // sign-extended immediate
+};
+
 class Decoder {
 public:
-    explicit Decoder(std::span<const uint8_t> code) : code_(code) {}
+    // spill = true: canonical structured-frame mode (verify_machine_code(..., true)). push/pop r64
+    // decode (their placement is checked by the frame verifier), and non-volatile register
+    // references are recorded per instruction instead of being rejected here.
+    explicit Decoder(std::span<const uint8_t> code, bool spill = false) : code_(code), spill_(spill) {}
 
     std::vector<DecodedInst> insts;
+    std::vector<InstInfo> info;
     std::vector<Diagnostic> diags;
     bool fatal = false;
     bool ymm_used = false;
@@ -885,10 +1091,12 @@ public:
 
 private:
     std::span<const uint8_t> code_;
+    bool spill_ = false;
 
     // Per-instruction scratch state.
     size_t off_ = 0, p_ = 0;
     DecodedInst cur_;
+    InstInfo ci_;
 
     void diag(std::string code, std::string msg) {
         diags.push_back(Diagnostic{std::move(code), std::format("pc=0x{:04x}", off_), std::move(msg)});
@@ -901,14 +1109,27 @@ private:
 
     void use_gpr(unsigned r) {
         used_gprs |= uint16_t(1u << (r & 15u));
-        if (gpr_nonvolatile(r)) {
+        ci_.gprs |= uint16_t(1u << (r & 15u));
+        if ((r & 15u) == 4) ci_.rsp_reg = true;
+        if (!spill_ && gpr_nonvolatile(r)) {
+            diag("abi.nonvolatile_reg",
+                 std::format("{}: references Win64 non-volatile register {}", cur_.mnemonic, kGpr64[r & 15]));
+        }
+    }
+    // Memory base register: rsp here is a frame access (checked by the frame verifier).
+    void use_base(unsigned r) {
+        used_gprs |= uint16_t(1u << (r & 15u));
+        if ((r & 15u) == 4) ci_.mem_rsp = true;
+        else ci_.gprs |= uint16_t(1u << (r & 15u));
+        if (!spill_ && gpr_nonvolatile(r)) {
             diag("abi.nonvolatile_reg",
                  std::format("{}: references Win64 non-volatile register {}", cur_.mnemonic, kGpr64[r & 15]));
         }
     }
     void use_vec(unsigned r) {
         used_vecs |= uint16_t(1u << (r & 15u));
-        if (vec_nonvolatile(r)) {
+        ci_.vecs |= uint16_t(1u << (r & 15u));
+        if (!spill_ && vec_nonvolatile(r)) {
             diag("abi.nonvolatile_reg",
                  std::format("{}: references Win64 non-volatile register xmm/ymm{}", cur_.mnemonic, r));
         }
@@ -931,30 +1152,44 @@ private:
         if (!m.is_mem) {
             if (req == RmReq::MemOnly) return reject_b("decode.ud", std::format("{}: register form is #UD", cur_.mnemonic));
             const unsigned r = m.rm | (B << 3);
+            ci_.rm_reg = int8_t(r);
             if (rm_kind == RK::Vec) use_vec(r);
             else use_gpr(r);
             return true;
         }
         if (req == RmReq::RegOnly) return reject_b("decode.ud", std::format("{}: memory form is #UD", cur_.mnemonic));
+        ci_.has_mem = true;
         size_t disp = (m.mod == 1) ? 1 : (m.mod == 2) ? 4 : 0;
         if (m.rm == 4) {
             if (!avail(1)) return reject_b("decode.truncated", "truncated SIB");
             const uint8_t sib = code_[p_++];
             const unsigned base = sib & 7u;
             const unsigned index = ((sib >> 3) & 7u) | (X << 3);
-            if (index != 4) use_gpr(index);  // index field 100b without REX.X means "no index"
+            if (index != 4) {  // index field 100b without REX.X means "no index"
+                use_gpr(index);
+                ci_.mem_index = true;
+            }
             if (base == 5 && m.mod == 0) disp = 4;  // [index*s + disp32], no base
-            else use_gpr(base | (B << 3));
+            else use_base(base | (B << 3));
         } else if (m.rm == 5 && m.mod == 0) {
             diag("decode.rip_relative",
                  std::format("{}: RIP-relative operand (data must never live inside a code unit)", cur_.mnemonic));
             disp = 4;
         } else {
-            use_gpr(m.rm | (B << 3));
+            use_base(m.rm | (B << 3));
         }
         if (!avail(disp)) return reject_b("decode.truncated", "truncated displacement");
+        ci_.disp = read_disp(disp);
         p_ += disp;
         return true;
+    }
+    int64_t read_disp(size_t n) const {
+        if (n == 1) return static_cast<int8_t>(code_[p_]);
+        if (n == 4) {
+            return static_cast<int32_t>(uint32_t(code_[p_]) | (uint32_t(code_[p_ + 1]) << 8) | (uint32_t(code_[p_ + 2]) << 16) |
+                                        (uint32_t(code_[p_ + 3]) << 24));
+        }
+        return 0;
     }
     bool reject_b(std::string code, std::string msg) {
         diag(std::move(code), std::move(msg));
@@ -982,14 +1217,17 @@ private:
         const uint8_t sib = code_[p_++];
         vsib_idx = ((sib >> 3) & 7u) | (X << 3);
         use_vec(vsib_idx);
+        ci_.has_mem = true;
+        ci_.mem_index = true;
         const unsigned base = sib & 7u;
         if (m.mod == 0 && base == 5) {
             return reject_b("decode.vsib_no_base",
                             std::format("{}: VSIB without a base register (absolute disp32) is outside the verified subset", cur_.mnemonic));
         }
-        use_gpr(base | (B << 3));
+        use_base(base | (B << 3));
         const size_t disp = (m.mod == 1) ? 1 : (m.mod == 2) ? 4 : 0;
         if (!avail(disp)) return reject_b("decode.truncated", "truncated displacement");
+        ci_.disp = read_disp(disp);
         p_ += disp;
         return true;
     }
@@ -1013,7 +1251,9 @@ private:
     size_t finish() {
         cur_.length = p_ - off_;
         if (cur_.length > 15) return reject("decode.too_long", "instruction exceeds 15 bytes");
+        if (ci_.has_mem) ci_.access_bytes = ci_.vex ? (ci_.L ? 32u : 16u) : 8u;  // conservative upper bound
         insts.push_back(cur_);
+        info.push_back(ci_);
         return cur_.length;
     }
 
@@ -1030,6 +1270,10 @@ private:
 
     bool skip_imm(size_t size) {
         if (!avail(size)) return reject_b("decode.truncated", "truncated immediate");
+        uint64_t v = 0;
+        for (size_t i = 0; i < size; ++i) v |= uint64_t(code_[p_ + i]) << (8 * i);
+        ci_.has_imm = true;
+        ci_.imm = size == 1 ? int64_t(int8_t(v)) : size == 2 ? int64_t(int16_t(v)) : size == 4 ? int64_t(int32_t(uint32_t(v))) : int64_t(v);
         p_ += size;
         return true;
     }
@@ -1038,6 +1282,7 @@ private:
         off_ = off;
         p_ = off;
         cur_ = DecodedInst{};
+        ci_ = InstInfo{};
         cur_.offset = off;
         bool o66 = false, f2 = false, f3 = false;
         size_t npfx = 0;
@@ -1116,6 +1361,11 @@ private:
         }
         const uint8_t opc = code_[p_++];
         cur_.vex_l = (L == 1);
+        ci_.vex = true;
+        ci_.L = (L == 1);
+        ci_.map = uint8_t(map);
+        ci_.pp = uint8_t(pp);
+        ci_.opc = opc;
         if (map == 1 && opc == 0x77) {
             if (pp != 0 || vvvv != 0) return reject("decode.ud", "#UD: vzeroupper/vzeroall with pp!=0 or vvvv!=1111b");
             if (L != 0) {
@@ -1151,9 +1401,11 @@ private:
             return reject("decode.ud", std::format("#UD: {} memory form requires VEX.vvvv=1111b", cur_.mnemonic));
         }
         // Track VEX memory stores (vmovups/d 0x11, vmovaps/d 0x29, vmovdqa/u 0x7F, vmovd/q 0x7E, vmaskmov* 0x2E/2F/8E)
+        ci_.modrm_reg = int8_t(m.reg);
         if (m.is_mem && ((map == 1 && (opc == 0x11 || opc == 0x29 || opc == 0x7E || opc == 0x7F)) ||
                          (map == 2 && (opc == 0x2E || opc == 0x2F || opc == 0x8E)))) {
             writes_mem = true;
+            ci_.writes_mem = true;
         }
         if (e->reg == RK::Ext) {
             const unsigned digit = m.reg & 7u;
@@ -1182,6 +1434,10 @@ private:
         const unsigned W = (rex >> 3) & 1u, R = (rex >> 2) & 1u, X = (rex >> 1) & 1u, B = rex & 1u;
         const size_t immz = (o66 && !W) ? 2 : 4;
         uint8_t op = code_[p_++];
+        ci_.op = op;
+        ci_.rex_w = W != 0;
+        ci_.o66 = o66;
+        ci_.two_byte = (op == 0x0F);
         // Description filled per opcode.
         bool has_modrm = false;
         RK reg_kind = RK::None;
@@ -1325,7 +1581,7 @@ private:
                 case 0x84: case 0x85: cur_.mnemonic = "test"; has_modrm = true; reg_kind = RK::Gpr; break;
                 case 0x86: case 0x87: cur_.mnemonic = "xchg"; has_modrm = true; reg_kind = RK::Gpr; rmreq = RmReq::RegOnly; break;
                 case 0x88: case 0x89: case 0x8A: case 0x8B: cur_.mnemonic = "mov"; has_modrm = true; reg_kind = RK::Gpr; break;
-                case 0x8D: cur_.mnemonic = "lea"; has_modrm = true; reg_kind = RK::Gpr; rmreq = RmReq::MemOnly; break;
+                case 0x8D: cur_.mnemonic = "lea"; has_modrm = true; reg_kind = RK::Gpr; rmreq = RmReq::MemOnly; ci_.is_lea = true; break;
                 case 0x90:
                     if (f3) { cur_.mnemonic = "pause"; allowF3 = true; }
                     else if (B) { cur_.mnemonic = "xchg"; embedded = 8; }
@@ -1367,6 +1623,14 @@ private:
                         cur_.mnemonic = "mov"; embedded = (op & 7) | int(B << 3); imm = 1;
                     } else if (op >= 0xB8 && op <= 0xBF) {
                         cur_.mnemonic = "mov"; embedded = (op & 7) | int(B << 3); imm = W ? 8 : immz;
+                    } else if (spill_ && op >= 0x50 && op <= 0x5F && (rex == 0 || rex == 0x41) && !o66 && !f2 && !f3) {
+                        // Spill-frame mode: push/pop r64 (50+r / 41 50+r, 58+r / 41 58+r). Placement
+                        // (canonical prologue / epilogue only) is enforced by the frame verifier.
+                        cur_.mnemonic = op < 0x58 ? "push" : "pop";
+                        embedded = (op & 7) | int(B << 3);
+                        ci_.stack = op < 0x58 ? int8_t(1) : int8_t(-1);
+                        ci_.stack_reg = int8_t(embedded);
+                        allow66 = false;
                     } else if ((op >= 0x50 && op <= 0x5F) || op == 0x68 || op == 0x6A || op == 0x9C || op == 0x9D ||
                                op == 0xC8 || op == 0xC9) {
                         return reject("abi.stack", std::format("stack instruction (opcode {:02x}) forbidden in a zero-spill leaf unit", op));
@@ -1394,8 +1658,11 @@ private:
                     (op == 0xF7 && (m.reg & 7u) >= 2u && (m.reg & 7u) <= 3u);
                 if (legacy_store && !(op == 0x80 || op == 0x81 || op == 0x83 ? (m.reg & 7u) == 7u : false)) {
                     writes_mem = true;
+                    ci_.writes_mem = true;
                 }
             }
+            ci_.modrm_reg = int8_t(m.reg);
+            ci_.digit = int8_t(m.reg & 7u);
             if (reg_kind == RK::Gpr) {
                 use_gpr(m.reg);
             } else if (reg_kind == RK::Ext) {
@@ -1423,14 +1690,209 @@ private:
 
 }  // namespace tcb_detail
 
-inline VerificationCertificate verify_machine_code(std::span<const uint8_t> code, const Digest& ir_hash = Digest{}) {
+namespace tcb_detail {
+
+// Canonical structured-frame verifier (Phase 1.2, PHASE_1_2_SPEC.md section 1.3). Runs on a
+// fully decoded, non-fatal listing in spill-frame mode and fills the certificate's frame
+// fields. Every instruction is classified as prologue, epilogue or body:
+//
+//   prologue  [0, prologue_end)        push r64 (callee-saved, strictly ascending)
+//                                       sub rsp, frame_bytes        (iff frame_bytes > 0)
+//                                       vmovaps [rsp + 16*slot], xmmK (xmm6..15 ascending)
+//   epilogue  [epilogue_start, ret]    (vzeroupper) vmovaps xmmK, [rsp + 16*slot] ascending
+//             before EVERY ret          add rsp, frame_bytes        (iff frame_bytes > 0)
+//                                       pop r64 strictly reverse; ret
+//   body      everything else          no stack instructions, rsp never a register operand,
+//                                       [rsp + disp] only inside the scratch area, and
+//                                       non-volatile registers only if saved by the frame
+inline void verify_spill_frame(const Decoder& dec, VerificationCertificate& cert, const std::set<int64_t>& targets) {
+    const auto& L = cert.listing;
+    const auto& I = dec.info;
+    const size_t n = L.size();
+    auto add = [&](std::string c, size_t k, std::string msg) {
+        cert.diagnostics.push_back(Diagnostic{std::move(c), std::format("pc=0x{:04x}", k < n ? L[k].offset : 0), std::move(msg)});
+    };
+    auto is_rsp_imm = [&](size_t k, unsigned digit) {  // REX.W 83 /digit ib | REX.W 81 /digit id, r/m = rsp
+        const InstInfo& x = I[k];
+        return !x.vex && !x.two_byte && (x.op == 0x83 || x.op == 0x81) && x.rex_w && !x.o66 && x.digit == int(digit) &&
+               x.rm_reg == 4 && !x.has_mem && x.has_imm;
+    };
+    // [rsp + disp] / xmmK with VEX.128.0F 29 (store) or 28 (load), no index.
+    auto is_xmm_frame_move = [&](size_t k, uint8_t opc) {
+        const InstInfo& x = I[k];
+        return x.vex && x.map == 1 && x.pp == 0 && x.opc == opc && !x.L && x.has_mem && x.mem_rsp && !x.mem_index &&
+               x.modrm_reg >= 0;
+    };
+
+    // ---- (1) canonical prologue at index 0 -------------------------------------------
+    size_t k = 0;
+    uint16_t gprs = 0, xmms = 0;
+    std::vector<int> pushed, saved_x;
+    while (k < n && I[k].stack == 1) {
+        const int r = I[k].stack_reg;
+        if (r < 0 || !((kSpillSavableGprs >> r) & 1u)) {
+            add("abi.spill_prologue", k, std::format("push {}: only Win64 callee-saved rbx, rbp, rsi, rdi, r12..r15 may be saved", kGpr64[r & 15]));
+        } else if (!pushed.empty() && r <= pushed.back()) {
+            add("abi.spill_prologue", k, std::format("push {}: callee-saved pushes must be distinct and strictly ascending", kGpr64[r & 15]));
+        } else {
+            gprs |= uint16_t(1u << r);
+        }
+        pushed.push_back(r);
+        ++k;
+    }
+    const unsigned P = unsigned(pushed.size());
+    uint32_t frame = 0;
+    if (k < n && is_rsp_imm(k, 5)) {
+        const int64_t fb = I[k].imm;
+        if (fb <= 0 || fb > int64_t(kSpillMaxFrame) || (8 + 8 * int64_t(P) + fb) % 16 != 0) {
+            add("abi.spill_prologue", k,
+                std::format("sub rsp, {}: frame must be in (0, {}] with (8 + 8*{} + frame) % 16 == 0", fb, kSpillMaxFrame, P));
+        } else {
+            frame = uint32_t(fb);
+        }
+        ++k;
+    }
+    while (k < n && is_xmm_frame_move(k, 0x29)) {
+        const int r = I[k].modrm_reg;
+        const int64_t slot = int64_t(saved_x.size());
+        if (r < 6 || r > 15 || (!saved_x.empty() && r <= saved_x.back())) {
+            add("abi.spill_prologue", k, std::format("vmovaps [rsp], xmm{}: saves must be distinct xmm6..xmm15 in strictly ascending order", r));
+        } else if (I[k].disp != 16 * slot || 16 * (slot + 1) > int64_t(frame)) {
+            add("abi.spill_prologue", k,
+                std::format("vmovaps [rsp+{}], xmm{}: save slot {} must be at [rsp+{}] inside the {}-byte frame", I[k].disp, r, slot, 16 * slot, frame));
+        } else {
+            xmms |= uint16_t(1u << r);
+        }
+        saved_x.push_back(r);
+        ++k;
+    }
+    const size_t prologue_end = k;
+    const unsigned X = unsigned(saved_x.size());
+    cert.saved_gprs = gprs;
+    cert.saved_xmms = xmms;
+    cert.frame_bytes = frame;
+
+    // ---- (2) canonical epilogue before EVERY ret ------------------------------------
+    std::vector<uint8_t> role(n, 0);  // 0 body, 1 prologue, 2 epilogue head, 3 epilogue interior
+    for (size_t i = 0; i < prologue_end; ++i) role[i] = 1;
+    for (size_t r = 0; r < n; ++r) {
+        if (L[r].flow != Flow::Ret) continue;
+        int64_t j = int64_t(r) - 1;
+        bool ok = true;
+        std::string why;
+        // pops in strictly reverse push order: walking back from ret meets pushed[0] first
+        for (unsigned t = 0; t < P && ok; ++t) {
+            if (j < 0 || I[size_t(j)].stack != -1 || I[size_t(j)].stack_reg != pushed[t]) {
+                ok = false;
+                why = std::format("expected pop {} (reverse of the prologue pushes)", kGpr64[pushed[t] & 15]);
+            }
+            --j;
+        }
+        if (ok && frame > 0) {
+            if (j < 0 || !is_rsp_imm(size_t(j), 0) || I[size_t(j)].imm != int64_t(frame)) {
+                ok = false;
+                why = std::format("expected add rsp, {} (matching the prologue)", frame);
+            }
+            --j;
+        }
+        for (unsigned t = X; t-- > 0 && ok;) {  // restores, ascending in address order
+            const size_t jj = size_t(j);
+            if (j < 0 || !is_xmm_frame_move(jj, 0x28) || I[jj].modrm_reg != saved_x[t] || I[jj].disp != 16 * int64_t(t)) {
+                ok = false;
+                why = std::format("expected vmovaps xmm{}, [rsp+{}]", saved_x[t], 16 * t);
+            }
+            --j;
+        }
+        if (ok) {
+            if (dec.ymm_used) {
+                if (j < 0 || !L[size_t(j)].clears_upper) {
+                    ok = false;
+                    why = "256-bit VEX state is live: the epilogue must start with vzeroupper (C5 F8 77)";
+                }
+                --j;
+            } else if (j >= 0 && L[size_t(j)].clears_upper) {
+                --j;
+            }
+        }
+        const size_t start = size_t(j + 1);
+        if (!ok) {
+            add("abi.spill_epilogue", r, std::format("ret is not preceded by the canonical epilogue: {}", why));
+            role[r] = 2;
+            continue;
+        }
+        if (start < prologue_end) {
+            add("abi.spill_epilogue", r, "epilogue overlaps the prologue");
+            role[r] = 2;
+            continue;
+        }
+        for (size_t e = start; e <= r; ++e) {
+            if (role[e] != 0) add("abi.spill_epilogue", e, "instruction belongs to two epilogues");
+            role[e] = e == start ? 2 : 3;
+        }
+    }
+
+    // ---- (3) control flow: never into the prologue or the interior of an epilogue ---
+    std::map<int64_t, size_t> index_of;
+    for (size_t i = 0; i < n; ++i) index_of[int64_t(L[i].offset)] = i;
+    for (int64_t t : targets) {
+        const auto it = index_of.find(t);
+        if (it == index_of.end()) continue;
+        const size_t ti = it->second;
+        if (ti == 0 || role[ti] == 1) {
+            add("cfi.spill_prologue_target", ti, "a branch targets the canonical prologue (frame would be pushed twice)");
+        } else if (role[ti] == 3) {
+            add("cfi.spill_epilogue_target", ti, "a branch targets the interior of an epilogue (registers restored partially)");
+        }
+    }
+
+    // ---- (4) body ------------------------------------------------------------------
+    bool body_writes = false;
+    const uint16_t allowed_nv_g = gprs, allowed_nv_v = xmms;
+    for (size_t i = 0; i < n; ++i) {
+        if (role[i] != 0) continue;
+        const InstInfo& x = I[i];
+        const std::string& mn = L[i].mnemonic;
+        body_writes = body_writes || x.writes_mem;
+        if (x.stack != 0) add("abi.stack", i, std::format("{}: push/pop outside the canonical prologue / epilogue", mn));
+        if (x.rsp_reg) add("abi.spill_rsp", i, std::format("{}: rsp may only appear as a frame memory base in the body", mn));
+        if (x.mem_rsp) {
+            if (x.is_lea) {
+                add("abi.spill_rsp", i, "lea from [rsp + disp] would leak a frame address");
+            } else if (x.mem_index) {
+                add("abi.spill_scratch", i, std::format("{}: indexed [rsp + ...] access is not statically bounded", mn));
+            } else if (x.disp < 16 * int64_t(X) || x.disp + int64_t(x.access_bytes) > int64_t(frame)) {
+                add("abi.spill_scratch", i,
+                    std::format("{}: [rsp+{}] ({} B) is outside the scratch area [{}, {})", mn, x.disp, x.access_bytes, 16 * X, frame));
+            }
+        }
+        const uint16_t bad_g = uint16_t(x.gprs & kNonvolatileGprs & ~allowed_nv_g & ~uint16_t(1u << 4));
+        const uint16_t bad_v = uint16_t(x.vecs & kNonvolatileVecs & ~allowed_nv_v);
+        for (unsigned r = 0; r < 16; ++r) {
+            if ((bad_g >> r) & 1u) {
+                add("abi.nonvolatile_reg", i, std::format("{}: references Win64 non-volatile register {} not saved by the frame", mn, kGpr64[r]));
+            }
+            if ((bad_v >> r) & 1u) {
+                add("abi.nonvolatile_reg", i, std::format("{}: references Win64 non-volatile register xmm/ymm{} not saved by the frame", mn, r));
+            }
+        }
+    }
+    cert.writes_memory = body_writes;
+}
+
+}  // namespace tcb_detail
+
+// allow_spill_frame = false: the zero-stack, volatile-only leaf policy (unchanged).
+// allow_spill_frame = true : the canonical structured frame grammar (verify_spill_frame above).
+inline VerificationCertificate verify_machine_code(std::span<const uint8_t> code, const Digest& ir_hash = Digest{},
+                                                   bool allow_spill_frame = false) {
     using namespace tcb_detail;
     VerificationCertificate cert;
     cert.sha256_code = sha256(code);
     cert.sha256_ir = ir_hash;
     cert.code_size = code.size();
+    cert.uses_spill_frame = allow_spill_frame;
 
-    Decoder dec(code);
+    Decoder dec(code, allow_spill_frame);
     dec.run();
     cert.diagnostics = std::move(dec.diags);
     cert.listing = std::move(dec.insts);
@@ -1464,7 +1926,9 @@ inline VerificationCertificate verify_machine_code(std::span<const uint8_t> code
             add("abi.no_ret", std::format("pc=0x{:04x}", cert.listing.back().offset),
                 "final instruction must be ret (no fall-through out of the unit)");
         }
-        if (dec.ymm_used) {
+        if (allow_spill_frame) {
+            verify_spill_frame(dec, cert, targets);
+        } else if (dec.ymm_used) {
             for (size_t k = 0; k < cert.listing.size(); ++k) {
                 const DecodedInst& i = cert.listing[k];
                 if (i.flow != Flow::Ret) continue;
@@ -1487,12 +1951,27 @@ inline VerificationCertificate verify_machine_code(std::span<const uint8_t> code
 // Combined certificate: IR obligations + machine code + IR/code ABI & mutability binding.
 inline VerificationCertificate certify_unit(const UnitIR& ir, std::span<const uint8_t> code) {
     const IrCheckResult irc = verify_ir(ir);
-    VerificationCertificate cert = verify_machine_code(code, merkle_root(ir));
+    const IrContract& ct = irc.contract;
+    VerificationCertificate cert = verify_machine_code(code, merkle_root(ir), ct.has_spill_frame);
     if (!irc.ok) {
         cert.diagnostics.insert(cert.diagnostics.begin(), irc.diagnostics.begin(), irc.diagnostics.end());
     } else {
+        // Bind the decoded frame to the IR's abi.spill_frame contract (exact equality).
+        if (ct.has_spill_frame) {
+            const uint32_t want = spill_frame_bytes(ct.spill_save_gprs, ct.spill_save_xmms, ct.spill_scratch_bytes);
+            if (!cert.uses_spill_frame || cert.saved_gprs != ct.spill_save_gprs || cert.saved_xmms != ct.spill_save_xmms ||
+                cert.frame_bytes != want) {
+                cert.diagnostics.push_back(Diagnostic{
+                    "abi.spill_frame_mismatch", "@silicon: abi.spill_frame",
+                    std::format("machine-code frame (gprs=0x{:04x}, xmms=0x{:04x}, frame={} B) != IR contract (gprs=0x{:04x}, "
+                                "xmms=0x{:04x}, frame={} B)",
+                                cert.saved_gprs, cert.saved_xmms, cert.frame_bytes, ct.spill_save_gprs, ct.spill_save_xmms, want)});
+            }
+        }
         // Bind machine code register usage & memory writes to the IR's declared contract.
-        const uint16_t extra_gprs = uint16_t(cert.used_gprs & ~irc.contract.allowed_gprs);
+        // rsp is frame-managed in a spill-frame unit (the frame verifier bounds every use).
+        const uint16_t frame_regs = ct.has_spill_frame ? uint16_t(1u << 4) : uint16_t(0);
+        const uint16_t extra_gprs = uint16_t(cert.used_gprs & ~irc.contract.allowed_gprs & ~frame_regs);
         if (extra_gprs != 0) {
             for (unsigned r = 0; r < 16; ++r) {
                 if ((extra_gprs >> r) & 1u) {

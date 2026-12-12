@@ -615,6 +615,33 @@ public:
         else throw std::logic_error("group-1 immediate exceeds imm32");
     }
 
+    // ---- Phase 1.2 canonical structured frame (abi.spill_frame) --------------------------
+    void push_r64(uint8_t r) {  // 50+r / 41 50+r
+        b_.inst(std::format("push {}", x64::kGp64[r]));
+        if (r >= 8) b_.u8(0x41);
+        b_.u8(uint8_t(0x50 + (r & 7)));
+    }
+    void pop_r64(uint8_t r) {  // 58+r / 41 58+r
+        b_.inst(std::format("pop {}", x64::kGp64[r]));
+        if (r >= 8) b_.u8(0x41);
+        b_.u8(uint8_t(0x58 + (r & 7)));
+    }
+    void sub_rsp_imm(uint32_t bytes) { grp1_imm(5, x64::RSP, int64_t(bytes), true); }  // 48 83 EC ib | 48 81 EC id
+    void add_rsp_imm(uint32_t bytes) { grp1_imm(0, x64::RSP, int64_t(bytes), true); }  // 48 83 C4 ib | 48 81 C4 id
+    void vmovaps_store_xmm128(Mem m, uint8_t s) {  // VEX.128.0F 29 /r (16B-aligned store)
+        b_.inst(std::format("vmovaps {}, xmm{}", x64::mem_text(m), s));
+        b_.vex(1, 0, false, false, 0x29, s, 0, RM::m(m));
+    }
+    void vmovaps_load_xmm128(uint8_t d, Mem m) {  // VEX.128.0F 28 /r (16B-aligned load, zeroes bits 255:128)
+        b_.inst(std::format("vmovaps xmm{}, {}", d, x64::mem_text(m)));
+        b_.vex(1, 0, false, false, 0x28, d, 0, RM::m(m));
+    }
+    void test_r64_imm32(uint8_t d, int32_t imm) {  // REX.W F7 /0 id
+        b_.inst(std::format("test {}, {}", x64::kGp64[d], imm));
+        b_.legacy(std::nullopt, true, {0xF7}, 0, RM::r(d));
+        b_.u32(uint32_t(imm));
+    }
+
 private:
     CodeBuffer& b_;
 };
@@ -1265,7 +1292,349 @@ inline CompiledKernel probe_add_chain() {
     return k;
 }
 
+
+// =====================================================================================
+// Phase 1.2: 6x16 register-tiled f32 GEMM micro-kernel (canonical abi.spill_frame unit)
+// =====================================================================================
+inline constexpr std::string_view kGemmMicroTemplate = "gemm_micro_6x16_f32.avx2_fma";
+inline constexpr std::string_view kGemmMicroAbi =
+    "abi.reg_graph in(ctx=>rcx) out(none) clobber(rax, rdx, r8, r9, r10, r11, ymm0..ymm5) "
+    "save(rbx, rsi, rdi, ymm6..ymm15) preserve(win64_nonvolatile)";
+inline constexpr std::string_view kGemmMicroFrame =
+    "abi.spill_frame(save_gpr=[rbx, rsi, rdi], save_xmm=[xmm6..xmm15], scratch=0)";
+inline constexpr uint32_t kGemmMicroFrameBytes = 160;  // 16 * 10 xmm slots, P = 3 (odd): no pad
+
+inline bool gemm_schedule_valid(const abi::GemmSchedule& s) {
+    return (s.k_unroll == 1 || s.k_unroll == 2 || s.k_unroll == 4) && (s.a_bcast_regs == 1 || s.a_bcast_regs == 2) &&
+           s.issue_order <= 2 && s.prefetch_a_bytes <= 4096 && s.prefetch_b_bytes <= 4096;
+}
+
+// gemm_micro_6x16_f32_raw(rcx = &abi::GemmMicroCtx) -> void
+//   C[r, c] = alpha * sum_k A_panel[6k + r] * B_panel[16k + c] + beta * C[r, c]   (r < 6, c < 16)
+//   (flags & 1: beta_is_zero -- C is never read, so NaN / uninitialised C is overwritten exactly)
+//
+//   frame : push rbx, rsi, rdi; sub rsp, 160; vmovaps [rsp + 16*i], xmm(6+i)  i = 0..9
+//   regs  : ymm4..ymm15 accumulators (row r -> ymm(4+2r) cols 0..7, ymm(5+2r) cols 8..15)
+//           ymm0, ymm1 B_panel[k, 0..7 | 8..15]; ymm2 (, ymm3) vbroadcastss A_panel[6k + r]
+//           rcx = &ctx (never written), rdx = A cursor, r8 = B cursor, r9 = K, rax = trip counter
+//   store : r10 = C, r11 = ldc_bytes; rows 1..5 = rax, rbx, rsi, rdi, rdx via lea (zero imul)
+inline CompiledKernel emit_gemm_micro_6x16_f32(const abi::GemmSchedule& sched = {}, size_t loop_align = 64) {
+    if (!gemm_schedule_valid(sched)) throw std::logic_error("invalid GemmSchedule");
+    if (loop_align == 0 || (loop_align & (loop_align - 1)) != 0 || loop_align > 64) throw std::logic_error("invalid loop alignment");
+    constexpr int32_t kA = 0, kB = 8, kC = 16, kK = 24, kLdc = 32, kAlpha = 40, kBeta = 44, kFlags = 48;
+    const unsigned U = sched.k_unroll;
+    const unsigned log2u = U == 4 ? 2u : U == 2 ? 1u : 0u;
+    CodeBuffer b;
+    Asm a(b);
+    auto acc = [](unsigned r, unsigned h) { return uint8_t(4 + 2 * r + h); };
+    auto bcast_reg = [&](unsigned r) { return uint8_t(sched.a_bcast_regs == 2 ? 2 + (r & 1u) : 2); };
+    auto loopU = b.new_label(), cleanup = b.new_label(), loop1 = b.new_label(), store = b.new_label(),
+         beta_zero = b.new_label(), done = b.new_label();
+
+    // ---- canonical prologue ------------------------------------------------------------
+    b.context("abi.spill_frame prologue", "abi.spill_frame(save_gpr=[rbx, rsi, rdi], save_xmm=[xmm6..xmm15], scratch=0)");
+    a.push_r64(RBX);
+    a.push_r64(RSI);
+    a.push_r64(RDI);
+    a.sub_rsp_imm(kGemmMicroFrameBytes);
+    for (uint8_t i = 0; i < 10; ++i) a.vmovaps_store_xmm128(Mem{RSP, -1, 1, 16 * i}, uint8_t(6 + i));
+
+    // ---- context + accumulators ------------------------------------------------------------
+    b.context("bind GemmMicroCtx {A_panel@0, B_panel@8, K@24}", "abi.reg_graph in(ctx=>rcx)");
+    a.mov_r64_mem(RDX, Mem{RCX, -1, 1, kA});
+    a.mov_r64_mem(R8, Mem{RCX, -1, 1, kB});
+    a.mov_r64_mem(R9, Mem{RCX, -1, 1, kK});
+    b.context("%acc[0..11] = 0", "fp.mode(bounded_reassoc): 12 independent 8-lane k-ordered fma chains");
+    for (uint8_t r = 4; r < 16; ++r) a.vxorps(r, r, r, false);  // VEX.128 zeroes bits 255:128 as well
+
+    // One k step: 2 B loads, 6 (or 12 for col-split) A broadcasts, 12 FMAs.
+    auto k_step = [&](unsigned u, bool prefetch) {
+        const int32_t ao = int32_t(24 * u), bo = int32_t(64 * u);
+        if (prefetch) {
+            b.context("hint.prefetch_t0(panels)", "prefetch is a non-faulting hint: no access obligation");
+            if (u == 0 && sched.prefetch_a_bytes) {
+                a.prefetcht0(Mem{RDX, -1, 1, int32_t(sched.prefetch_a_bytes)});
+                if (24 * U > 64) a.prefetcht0(Mem{RDX, -1, 1, int32_t(sched.prefetch_a_bytes) + 64});
+            }
+            if (sched.prefetch_b_bytes) a.prefetcht0(Mem{R8, -1, 1, int32_t(sched.prefetch_b_bytes) + bo});
+        }
+        b.context(std::format("wave.loop %k (+{}): %acc[r][h] = fma(broadcast(A_panel[6k+r]), B_panel[16k+8h..], %acc[r][h])", u),
+                  "proof.affine_bounds(6*%k + 5 < 6*K); proof.affine_bounds(16*%k + 15 < 16*K); req proof.align(B_panel, 32)");
+        auto load_b = [&](unsigned h) { a.vmovaps_load(uint8_t(h), Mem{R8, -1, 1, bo + int32_t(32 * h)}); };
+        auto bcast = [&](unsigned r) { a.vbroadcastss(bcast_reg(r), Mem{RDX, -1, 1, ao + int32_t(4 * r)}); };
+        auto fma = [&](unsigned r, unsigned h) { a.vfmadd231ps(acc(r, h), bcast_reg(r), RM::r(uint8_t(h))); };
+        if (sched.hoist_b_loads) {
+            load_b(0);
+            load_b(1);
+        }
+        bool b0 = sched.hoist_b_loads, b1 = sched.hoist_b_loads;
+        auto need = [&](unsigned h) {
+            bool& loaded = h == 0 ? b0 : b1;
+            if (!loaded) load_b(h);
+            loaded = true;
+        };
+        if (sched.issue_order == 1) {  // col-split: all rows x B0, then all rows x B1 (re-broadcast)
+            for (unsigned h = 0; h < 2; ++h) {
+                for (unsigned r = 0; r < 6; ++r) {
+                    bcast(r);
+                    need(h);
+                    fma(r, h);
+                }
+            }
+        } else if (sched.issue_order == 2 && sched.a_bcast_regs == 2) {  // paired-2row
+            for (unsigned p = 0; p < 3; ++p) {
+                bcast(2 * p);
+                bcast(2 * p + 1);
+                for (unsigned h = 0; h < 2; ++h) {
+                    need(h);
+                    fma(2 * p, h);
+                    fma(2 * p + 1, h);
+                }
+            }
+        } else {  // row-major (paired-2row with one broadcast register degenerates to this)
+            for (unsigned r = 0; r < 6; ++r) {
+                bcast(r);
+                for (unsigned h = 0; h < 2; ++h) {
+                    need(h);
+                    fma(r, h);
+                }
+            }
+        }
+    };
+
+    // ---- unrolled main loop: K / U trips --------------------------------------------------
+    b.context(std::format("wave.loop %k: steps = K / {}", U), "proof.terminates(steps = K)");
+    a.mov_rr64(RAX, R9);
+    if (log2u) {
+        a.shr_ri64(RAX, uint8_t(log2u));
+        b.jcc(Cond::Z, cleanup, false, "jz .cleanup");
+    } else {
+        a.test_rr64(RAX, RAX);
+        b.jcc(Cond::Z, store, false, "jz .store");
+    }
+    b.align(loop_align, "code.dsb_align: hot loop entry");
+    b.bind(loopU);
+    const size_t loop_start = b.bytes.size();
+    for (unsigned u = 0; u < U; ++u) k_step(u, true);
+    b.context(std::format("wave.loop %k: %k += {}", U), "proof.terminates(steps = K)");
+    a.grp1_imm(0, RDX, int64_t(24 * U), true);
+    a.grp1_imm(0, R8, int64_t(64 * U), true);
+    a.dec_r(RAX, true);
+    b.jcc_auto(Cond::NZ, loopU, "jnz .loopU");
+    const size_t loop_end = b.bytes.size();
+
+    // ---- 1x cleanup loop: K mod U trips -------------------------------------------------------
+    if (log2u) {
+        b.bind(cleanup);
+        b.context(std::format("wave.loop %k: steps = K mod {}", U), "proof.terminates(steps = K)");
+        a.mov_rr64(RAX, R9);
+        a.grp1_imm8(4, RAX, int8_t(U - 1), false);  // and eax, U-1 (zero-extends; ZF = (K mod U == 0))
+        b.jcc(Cond::Z, store, false, "jz .store");
+        b.bind(loop1);
+        k_step(0, false);
+        a.grp1_imm8(0, RDX, 24, true);
+        a.grp1_imm8(0, R8, 64, true);
+        a.dec_r(RAX, true);
+        b.jcc_auto(Cond::NZ, loop1, "jnz .loop1");
+    }
+
+    // ---- store epilogue: alpha scale, then beta == 0 / beta != 0 ------------------------------
+    b.bind(store);
+    b.context("%acc[0..11] = fmul(%acc, broadcast(alpha))", "ensures |err| <= gamma_f32(K + 2) * (|alpha| sum|A*B| + |beta C|)");
+    a.vbroadcastss(0, Mem{RCX, -1, 1, kAlpha});
+    for (uint8_t r = 4; r < 16; ++r) a.vmulps(r, r, RM::r(0), true);
+    b.context("C row pointers: C + r*ldc_bytes (lea, zero imul)", "req proof.size(ldc >= 16): rows of C_tile");
+    a.mov_r64_mem(R10, Mem{RCX, -1, 1, kC});
+    a.mov_r64_mem(R11, Mem{RCX, -1, 1, kLdc});
+    a.lea_r64(RAX, Mem{R10, R11, 1, 0});
+    a.lea_r64(RBX, Mem{R10, R11, 2, 0});
+    a.lea_r64(RSI, Mem{RAX, R11, 2, 0});
+    a.lea_r64(RDI, Mem{R10, R11, 4, 0});
+    a.lea_r64(RDX, Mem{RAX, R11, 4, 0});
+    const uint8_t rows[6] = {R10, RAX, RBX, RSI, RDI, RDX};
+    b.context("wave.if(flags & 1): beta_is_zero -> never read C_tile", "ensures beta == 0 => C' independent of C (NaN-safe)");
+    a.mov_r32_mem(R8, Mem{RCX, -1, 1, kFlags});
+    a.test_ri32(R8, 1);
+    b.jcc(Cond::NZ, beta_zero, false, "jnz .beta_zero");
+    b.context("store_tile6x16(C_tile, ldc, ffma(broadcast(beta), C_tile, %acc))", "ensures C' = alpha*A*B + beta*C (one rounding per fma)");
+    a.vbroadcastss(1, Mem{RCX, -1, 1, kBeta});
+    for (unsigned r = 0; r < 6; ++r) {
+        for (unsigned h = 0; h < 2; ++h) {
+            a.vfmadd231ps(acc(r, h), 1, RM::m(Mem{rows[r], -1, 1, int32_t(32 * h)}));
+            a.vmovups_store(Mem{rows[r], -1, 1, int32_t(32 * h)}, acc(r, h));
+        }
+    }
+    b.jmp(done, false, "jmp .done");
+    b.bind(beta_zero);
+    b.context("store_tile6x16(C_tile, ldc, %acc)", "ensures beta_is_zero => C' = alpha*A*B (C never read)");
+    for (unsigned r = 0; r < 6; ++r) {
+        for (unsigned h = 0; h < 2; ++h) a.vmovups_store(Mem{rows[r], -1, 1, int32_t(32 * h)}, acc(r, h));
+    }
+
+    // ---- canonical epilogue (single ret; both store paths join at vzeroupper) ---------------
+    b.bind(done);
+    b.context("abi.spill_frame epilogue", "proof.hazard_free(vzeroupper_before_ret); Win64 callee-saved state restored");
+    a.vzeroupper();
+    for (uint8_t i = 0; i < 10; ++i) a.vmovaps_load_xmm128(uint8_t(6 + i), Mem{RSP, -1, 1, 16 * i});
+    a.add_rsp_imm(kGemmMicroFrameBytes);
+    a.pop_r64(RDI);
+    a.pop_r64(RSI);
+    a.pop_r64(RBX);
+    a.ret();
+    b.finalize();
+
+    CompiledKernel k;
+    k.unit_name = "gemm_micro_6x16_f32";
+    k.template_name = std::string(kGemmMicroTemplate);
+    k.abi = abi::KernelAbi::GemmMicro6x16F32;
+    k.code = std::move(b.bytes);
+    k.provenance = std::move(b.provenance);
+    k.hot_loop_offset = loop_start;
+    k.hot_loop_bytes = loop_end - loop_start;
+    k.regime_plan = std::format("k_unroll={} a_bcast_regs={} issue_order={} hoist_b={} prefetch_a={} prefetch_b={}", sched.k_unroll,
+                                sched.a_bcast_regs, sched.issue_order, sched.hoist_b_loads ? 1 : 0, sched.prefetch_a_bytes,
+                                sched.prefetch_b_bytes);
+    return k;
+}
+
+// =====================================================================================
+// Phase 1.2 silicon micro-probes (runtime units: verified by verify_machine_code, no IR)
+// =====================================================================================
+// mov eax, 0x3f800000; vmovd xmm<d>, eax; vpbroadcastd ymm<d>, xmm<d>: all lanes = 1.0f, no rodata.
+inline void splat_one_f32(Asm& a, uint8_t d) {
+    a.mov_r32_imm32(RAX, 0x3F800000u);
+    a.vmovd_from_gp32(d, RAX);
+    a.vpbroadcastd(d, d);
+}
+
+// probe_fma_latency(rcx = iters) -> xmm0. Leaf unit: 8 dependent vfmadd231ps ymm0, ymm1, ymm0
+// per iteration (ymm1 = 0.0, ymm0 = 1.0 stays exactly 1.0): elapsed ~= 8 * iters * fma latency.
+inline CompiledKernel probe_fma_latency() {
+    CodeBuffer b;
+    Asm a(b);
+    auto loop = b.new_label(), done = b.new_label();
+    b.context("probe: ymm0 = 1.0, ymm1 = 0.0", "silicon.probe.fma_latency");
+    splat_one_f32(a, 0);
+    a.vxorps(1, 1, 1, false);
+    a.test_rr64(RCX, RCX);
+    b.jcc(Cond::Z, done, false, "jz .done");
+    b.align(32, "probe loop entry");
+    b.bind(loop);
+    const size_t loop_start = b.bytes.size();
+    b.context("probe: 8 x dependent vfmadd231ps (one chain)", "silicon.probe.fma_latency");
+    for (int i = 0; i < 8; ++i) a.vfmadd231ps(0, 1, RM::r(0));
+    a.dec_r(RCX, true);
+    b.jcc(Cond::NZ, loop, true, "jnz .loop");
+    const size_t loop_end = b.bytes.size();
+    b.bind(done);
+    b.context("return xmm0", "proof.hazard_free(vzeroupper_before_ret)");
+    a.vzeroupper();
+    a.ret();
+    b.finalize();
+    CompiledKernel k;
+    k.unit_name = "probe_fma_latency";
+    k.template_name = "runtime.probe_fma_latency";
+    k.abi = abi::KernelAbi::ProbeFmaLatency;
+    k.code = std::move(b.bytes);
+    k.provenance = std::move(b.provenance);
+    k.hot_loop_offset = loop_start;
+    k.hot_loop_bytes = loop_end - loop_start;
+    return k;
+}
+
+// probe_fma_throughput(rcx = iters) -> xmm0. Spill-frame unit saving xmm6..xmm10 (P = 0,
+// frame = 16*5 + 8 = 88 B): 10 independent chains vfmadd231ps ymmK, ymm10, ymm10 (K = 0..9),
+// ymm10 = 0.0, ymm0..9 = 1.0 (stay exactly 1.0): elapsed ~= 10 * iters / FMA issue rate.
+inline CompiledKernel probe_fma_throughput() {
+    CodeBuffer b;
+    Asm a(b);
+    auto loop = b.new_label(), done = b.new_label();
+    constexpr uint32_t kFrame = 88;
+    b.context("abi.spill_frame prologue", "abi.spill_frame(save_gpr=[], save_xmm=[xmm6..xmm10], scratch=0)");
+    a.sub_rsp_imm(kFrame);
+    for (uint8_t i = 0; i < 5; ++i) a.vmovaps_store_xmm128(Mem{RSP, -1, 1, 16 * i}, uint8_t(6 + i));
+    b.context("probe: ymm0..9 = 1.0, ymm10 = 0.0", "silicon.probe.fma_throughput");
+    splat_one_f32(a, 0);
+    for (uint8_t r = 1; r < 10; ++r) a.vmovaps_rr(r, 0, true);
+    a.vxorps(10, 10, 10, false);
+    a.test_rr64(RCX, RCX);
+    b.jcc(Cond::Z, done, false, "jz .done");
+    b.align(32, "probe loop entry");
+    b.bind(loop);
+    const size_t loop_start = b.bytes.size();
+    b.context("probe: 10 independent vfmadd231ps chains", "silicon.probe.fma_throughput");
+    for (uint8_t r = 0; r < 10; ++r) a.vfmadd231ps(r, 10, RM::r(10));
+    a.dec_r(RCX, true);
+    b.jcc(Cond::NZ, loop, true, "jnz .loop");
+    const size_t loop_end = b.bytes.size();
+    b.bind(done);
+    b.context("abi.spill_frame epilogue", "proof.hazard_free(vzeroupper_before_ret); xmm6..xmm10 restored");
+    a.vzeroupper();
+    for (uint8_t i = 0; i < 5; ++i) a.vmovaps_load_xmm128(uint8_t(6 + i), Mem{RSP, -1, 1, 16 * i});
+    a.add_rsp_imm(kFrame);
+    a.ret();
+    b.finalize();
+    CompiledKernel k;
+    k.unit_name = "probe_fma_throughput";
+    k.template_name = "runtime.probe_fma_throughput";
+    k.abi = abi::KernelAbi::ProbeFmaThroughput;
+    k.code = std::move(b.bytes);
+    k.provenance = std::move(b.provenance);
+    k.hot_loop_offset = loop_start;
+    k.hot_loop_bytes = loop_end - loop_start;
+    return k;
+}
+
+// probe_load_bw(rcx = buf (32B aligned), rdx = bytes, r8 = reps) -> xmm0. Leaf unit: reps x
+// sweep of floor(bytes / 128) blocks with 4 x vmovaps 32B loads each; reads only
+// [buf, buf + 128 * floor(bytes / 128)) and never writes memory.
+inline CompiledKernel probe_load_bw(size_t loop_align = 64) {
+    CodeBuffer b;
+    Asm a(b);
+    auto outer = b.new_label(), inner = b.new_label(), done = b.new_label();
+    b.context("probe: zero sinks", "silicon.probe.load_bw");
+    for (uint8_t r = 0; r < 5; ++r) a.vxorps(r, r, r, false);
+    a.test_rr64(R8, R8);
+    b.jcc(Cond::Z, done, false, "jz .done");
+    a.mov_rr64(RAX, RDX);
+    a.shr_ri64(RAX, 7);
+    b.jcc(Cond::Z, done, false, "jz .done");
+    b.bind(outer);
+    a.mov_rr64(R9, RCX);
+    a.mov_rr64(R10, RAX);
+    b.align(loop_align, "probe inner loop entry");
+    b.bind(inner);
+    const size_t loop_start = b.bytes.size();
+    b.context("probe: 4 x vmovaps 32B load per 128B block", "silicon.probe.load_bw: reads [buf, buf + 128*floor(bytes/128))");
+    for (uint8_t i = 0; i < 4; ++i) a.vmovaps_load(uint8_t(1 + i), Mem{R9, -1, 1, 32 * i});
+    a.grp1_imm(0, R9, 128, true);
+    a.dec_r(R10, true);
+    b.jcc_auto(Cond::NZ, inner, "jnz .inner");
+    const size_t loop_end = b.bytes.size();
+    a.dec_r(R8, true);
+    b.jcc_auto(Cond::NZ, outer, "jnz .outer");
+    b.bind(done);
+    b.context("return xmm0 = sum of the last loaded blocks", "proof.hazard_free(vzeroupper_before_ret)");
+    a.vaddps(0, 1, 2, true);
+    a.vaddps(0, 0, 3, true);
+    a.vaddps(0, 0, 4, true);
+    a.vzeroupper();
+    a.ret();
+    b.finalize();
+    CompiledKernel k;
+    k.unit_name = "probe_load_bw";
+    k.template_name = "runtime.probe_load_bw";
+    k.abi = abi::KernelAbi::ProbeLoadBw;
+    k.code = std::move(b.bytes);
+    k.provenance = std::move(b.provenance);
+    k.hot_loop_offset = loop_start;
+    k.hot_loop_bytes = loop_end - loop_start;
+    return k;
+}
+
 }  // namespace templates
+
+using templates::emit_gemm_micro_6x16_f32;
 
 // Generic @wave SSA compiler (src/jot_wave_compiler.hpp, included at the end of this file).
 inline std::expected<CompiledKernel, std::string> compile_wave(const UnitIR& ir);
@@ -1289,6 +1658,7 @@ inline std::expected<CompiledKernel, std::string> compile_unit(const UnitIR& ir)
         return compile_wave(ir);
     }
     std::string tmpl, reg_graph;
+    std::vector<std::string> spill_frames;
     size_t align = 0;
     for (const Stmt& s : si->body) {
         auto arg_of = [&](std::string_view prefix) -> std::optional<std::string> {
@@ -1300,6 +1670,7 @@ inline std::expected<CompiledKernel, std::string> compile_unit(const UnitIR& ir)
         if (auto t = arg_of("uop.template(")) tmpl = *t;
         if (auto t = arg_of("code.dsb_align(")) align = (*t == "64") ? 64 : (*t == "32") ? 32 : 0;
         if (s.head.starts_with("abi.reg_graph ")) reg_graph = s.head;
+        if (s.head.starts_with("abi.spill_frame")) spill_frames.push_back(s.head);
     }
     if (align == 0) return std::unexpected(std::string("code.dsb_align(32|64) missing"));
     // fp.mode must be one the template actually honours: templates never touch MXCSR
@@ -1320,6 +1691,16 @@ inline std::expected<CompiledKernel, std::string> compile_unit(const UnitIR& ir)
             }
             k = templates::dot_f32(align);
             expected_abi = templates::kDotAbi;
+        } else if (tmpl == templates::kGemmMicroTemplate) {
+            if (fp_mode != "fp.mode(bounded_reassoc, ftz_daz=off)") {
+                return std::unexpected(std::format("template '{}' contracts into FMA and leaves MXCSR untouched: "
+                                                   "requires fp.mode(bounded_reassoc, ftz_daz=off), IR has '{}'", tmpl, fp_mode));
+            }
+            if (spill_frames.size() != 1 || spill_frames[0] != templates::kGemmMicroFrame) {
+                return std::unexpected(std::format("template '{}' requires exactly '{}'", tmpl, templates::kGemmMicroFrame));
+            }
+            k = templates::emit_gemm_micro_6x16_f32({}, align);
+            expected_abi = templates::kGemmMicroAbi;
         } else if (auto fk = templates::filter_template(tmpl, align)) {
             if (fp_mode != "fp.mode(strict_ieee, ftz_daz=off)" && fp_mode != "fp.mode(bounded_reassoc, ftz_daz=off)") {
                 return std::unexpected(std::format("template '{}' leaves MXCSR untouched: requires ftz_daz=off, IR has '{}'",
@@ -1329,6 +1710,9 @@ inline std::expected<CompiledKernel, std::string> compile_unit(const UnitIR& ir)
             expected_abi = templates::kFilterAbi;
         } else {
             return std::unexpected(std::format("unknown uop.template '{}'", tmpl));
+        }
+        if (tmpl != templates::kGemmMicroTemplate && !spill_frames.empty()) {
+            return std::unexpected(std::format("template '{}' is a zero-stack leaf: abi.spill_frame is not allowed", tmpl));
         }
         if (reg_graph != expected_abi) {
             return std::unexpected(std::format("abi.reg_graph does not match template '{}':\n  ir:       {}\n  template: {}",

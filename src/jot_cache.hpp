@@ -68,7 +68,7 @@ inline constexpr uint64_t kProofCacheDefaultMaxBytes = 64ull << 20;
 inline constexpr uint64_t kProofCacheMinBytes = 4096;
 inline constexpr uint32_t kProofCacheIndexVersion = 1;
 inline constexpr uint32_t kProofCacheRecordSize = 64;
-inline constexpr uint32_t kProofCacheBlobVersion = 2;
+inline constexpr uint32_t kProofCacheBlobVersion = 3;
 inline constexpr std::string_view kProofCacheDefaultDir = ".jot-cache";
 
 // Digest of everything that defines "what was proven": the TCB certificate format, the
@@ -76,7 +76,7 @@ inline constexpr std::string_view kProofCacheDefaultDir = ".jot-cache";
 inline Digest verifier_build_digest() {
     Sha256 h;
     h.update("JOT-VERIFIER-BUILD/1");
-    h.update("JOT-CERT/2");
+    h.update("JOT-CERT/3");
     h.update(kHybridVerifierSchema);
     h.update("JOT-CACHE/2");
     return h.finish();
@@ -244,6 +244,9 @@ inline std::vector<uint8_t> encode_blob(const CacheEntry& e) {
     w.u64(c.inst_count);
     w.u32(uint32_t(c.used_gprs) | (uint32_t(c.used_vecs) << 16));
     w.u8(c.writes_memory ? 1 : 0);
+    w.u8(c.uses_spill_frame ? 1 : 0);
+    w.u32(uint32_t(c.saved_gprs) | (uint32_t(c.saved_xmms) << 16));
+    w.u32(c.frame_bytes);
     w.u8(c.verified ? 1 : 0);
     w.digest(c.cert_digest);
     // Hybrid verifier verdicts
@@ -308,6 +311,11 @@ inline std::optional<CacheEntry> decode_blob(std::span<const uint8_t> blob) {
     c.used_gprs = uint16_t(regs & 0xFFFFu);
     c.used_vecs = uint16_t(regs >> 16);
     c.writes_memory = r.u8() != 0;
+    c.uses_spill_frame = r.u8() != 0;
+    const uint32_t frame_regs = r.u32();
+    c.saved_gprs = uint16_t(frame_regs & 0xFFFFu);
+    c.saved_xmms = uint16_t(frame_regs >> 16);
+    c.frame_bytes = r.u32();
     c.verified = r.u8() != 0;
     c.cert_digest = r.digest();
     e.hybrid.tier1 = get_tier(r);
@@ -591,11 +599,13 @@ private:
         // listing, not stored in the blob) must equal the digest of the freshly derived certificate,
         // and every stored field must agree with the fresh one: certificate_intact() of the stored
         // certificate is thereby established against the re-derived listing.
-        VerificationCertificate fresh = verify_machine_code(e->code, expected_ir_root);
+        VerificationCertificate fresh = verify_machine_code(e->code, expected_ir_root, c.uses_spill_frame);
         if (!fresh.verified || !certificate_intact(fresh) || fresh.cert_digest != c.cert_digest) return std::nullopt;
         if (fresh.sha256_code != c.sha256_code || fresh.sha256_ir != c.sha256_ir || fresh.code_size != c.code_size ||
             fresh.inst_count != c.inst_count || fresh.used_gprs != c.used_gprs || fresh.used_vecs != c.used_vecs ||
-            fresh.writes_memory != c.writes_memory || fresh.code_size != e->code.size()) {
+            fresh.writes_memory != c.writes_memory || fresh.uses_spill_frame != c.uses_spill_frame ||
+            fresh.saved_gprs != c.saved_gprs || fresh.saved_xmms != c.saved_xmms || fresh.frame_bytes != c.frame_bytes ||
+            fresh.code_size != e->code.size()) {
             return std::nullopt;
         }
         e->cert = std::move(fresh);

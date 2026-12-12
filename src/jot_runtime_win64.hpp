@@ -35,6 +35,8 @@
 #include <expected>
 #include <format>
 #include <functional>
+#include <malloc.h>
+#include <optional>
 #include <span>
 #include <string>
 #include <utility>
@@ -77,11 +79,15 @@ public:
         if (cert.code_size != code.size()) return std::unexpected(std::string("certificate code_size mismatch"));
         if (sha256(code) != cert.sha256_code) return std::unexpected(std::string("sha256(code) != cert.sha256_code"));
         // Zero trust: the TCB re-decodes the exact bytes about to be mapped.
-        const VerificationCertificate again = verify_machine_code(code, cert.sha256_ir);
+        // Spill-frame units are re-verified under the canonical frame grammar the certificate
+        // claims (uses_spill_frame is digest-bound, so it cannot be flipped without detection).
+        const VerificationCertificate again = verify_machine_code(code, cert.sha256_ir, cert.uses_spill_frame);
         if (!again.verified || again.cert_digest != cert.cert_digest) {
             return std::unexpected(std::string("re-verification of code bytes does not reproduce the certificate"));
         }
-        if (kind != abi::KernelAbi::ProbeAddChain && !verify_rodata(abi::kRodata)) {
+        const bool rodata_free = kind == abi::KernelAbi::ProbeAddChain || kind == abi::KernelAbi::ProbeFmaLatency ||
+                                 kind == abi::KernelAbi::ProbeFmaThroughput || kind == abi::KernelAbi::ProbeLoadBw;
+        if (!rodata_free && !verify_rodata(abi::kRodata)) {
             return std::unexpected(std::string("kernel rodata pool failed verification"));
         }
         if (required_align < 32 || (required_align & (required_align - 1)) != 0) {
@@ -653,6 +659,273 @@ inline std::expected<void, std::string> ffi_call_spmv_csr_f32(const ExecutableUn
                               ffi_detail::ptr_bits(A.val()), ffi_detail::ptr_bits(X), ffi_detail::ptr_bits(Y)}};
     _mm_lfence();
     u.entry<SpmvRawFn>()(nrows, A.row_ptr(), A.col_idx(), &ctx);
+    return {};
+}
+
+// =====================================================================================
+// Phase 1.2: register-tiled gemm_f32 (6x16 micro-kernel + packed L1/L2 blocking)
+// =====================================================================================
+using GemmMicroRawFn = void (*)(const abi::GemmMicroCtx*);
+
+// Reusable 64B-aligned packing buffers (MR = 6 A micro-panels, NR = 16 B micro-panels). A
+// benchmark loop that passes the same workspace pays allocation / first-touch page faults once.
+class GemmWorkspace {
+public:
+    GemmWorkspace() = default;
+    GemmWorkspace(const GemmWorkspace&) = delete;
+    GemmWorkspace& operator=(const GemmWorkspace&) = delete;
+    ~GemmWorkspace() { release(); }
+
+    bool reserve(size_t a_floats, size_t b_floats) {
+        if (a_floats > a_cap_) {
+            float* p = alloc(a_floats);
+            if (!p) return false;
+            _aligned_free(a_);
+            a_ = p;
+            a_cap_ = a_floats;
+        }
+        if (b_floats > b_cap_) {
+            float* p = alloc(b_floats);
+            if (!p) return false;
+            _aligned_free(b_);
+            b_ = p;
+            b_cap_ = b_floats;
+        }
+        return true;
+    }
+    float* a() const noexcept { return a_; }
+    float* b() const noexcept { return b_; }
+    size_t a_capacity() const noexcept { return a_cap_; }
+    size_t b_capacity() const noexcept { return b_cap_; }
+
+private:
+    static float* alloc(size_t n) {
+        if (n == 0 || n > (SIZE_MAX - 64) / sizeof(float)) return nullptr;
+        auto* p = static_cast<float*>(_aligned_malloc(n * sizeof(float), 64));
+        if (p) std::memset(p, 0, n * sizeof(float));  // first touch now, never inside a timed call
+        return p;
+    }
+    void release() noexcept {
+        _aligned_free(a_);
+        _aligned_free(b_);
+        a_ = b_ = nullptr;
+        a_cap_ = b_cap_ = 0;
+    }
+    float* a_ = nullptr;
+    float* b_ = nullptr;
+    size_t a_cap_ = 0, b_cap_ = 0;
+};
+
+namespace ffi_detail {
+
+// a * b without wrapping, as an expected.
+inline std::optional<uint64_t> mul_u64(uint64_t a, uint64_t b) {
+    if (a != 0 && b > UINT64_MAX / a) return std::nullopt;
+    return a * b;
+}
+inline std::optional<uint64_t> add_u64(uint64_t a, uint64_t b) {
+    if (b > UINT64_MAX - a) return std::nullopt;
+    return a + b;
+}
+// Byte extent of a row-major rows x cols f32 matrix with leading dimension ld (rows, cols >= 1).
+inline std::optional<uint64_t> matrix_bytes(uint64_t rows, uint64_t cols, uint64_t ld) {
+    auto span = mul_u64(rows - 1, ld);
+    if (!span) return std::nullopt;
+    auto elems = add_u64(*span, cols);
+    if (!elems) return std::nullopt;
+    return mul_u64(*elems, 4);
+}
+inline bool range_ok(const void* p, uint64_t bytes) { return reinterpret_cast<uintptr_t>(p) <= UINTPTR_MAX - bytes; }
+
+}  // namespace ffi_detail
+
+// gemm_micro_6x16_f32_raw(&ctx): one 6x16 tile, C_tile = alpha * A_panel * B_panel + beta * C_tile.
+// Gate: the IR contract of examples/gemm_micro_6x16_f32.jots -- panels non-NULL and 32B aligned,
+// C_tile non-NULL and aligned to the unit's proof.align, ldc >= 16 floats, no wrap, C rows disjoint
+// from both panels, reserved == 0, flags in {0, 1}.
+inline std::expected<void, std::string> ffi_call_gemm_micro_6x16_f32(const ExecutableUnit& u, const abi::GemmMicroCtx& ctx) {
+    using namespace ffi_detail;
+    if (!u.loaded() || u.abi() != abi::KernelAbi::GemmMicro6x16F32) {
+        return std::unexpected(std::string("ffi.ingress_gate: unit is not a verified gemm_micro_6x16_f32 unit"));
+    }
+    if (ctx.reserved != 0 || (ctx.flags & ~uint64_t(1)) != 0) {
+        return std::unexpected(std::string("ffi.ingress_gate: GemmMicroCtx.reserved must be 0 and flags must be 0 or 1"));
+    }
+    if (ctx.K > UINT64_MAX / 64) return std::unexpected(std::string("ffi.ingress_gate: K > u64_max / 64"));
+    if (ctx.ldc_bytes < 64 || ctx.ldc_bytes % 4 != 0) {
+        return std::unexpected(std::string("ffi.ingress_gate: ldc_bytes must be a multiple of 4 and >= 64 (ldc >= 16)"));
+    }
+    const uint64_t a_bytes = ctx.K * 24, b_bytes = ctx.K * 64;
+    if (ctx.K > 0) {
+        if (!ctx.A_panel || !ctx.B_panel) return std::unexpected(std::string("ffi.ingress_gate: A_panel / B_panel is NULL"));
+        if (reinterpret_cast<uintptr_t>(ctx.A_panel) % 32 != 0 || reinterpret_cast<uintptr_t>(ctx.B_panel) % 32 != 0) {
+            return std::unexpected(std::string("ffi.ingress_gate: A_panel / B_panel violate proof.align(.., 32)"));
+        }
+        if (!range_ok(ctx.A_panel, a_bytes) || !range_ok(ctx.B_panel, b_bytes)) {
+            return std::unexpected(std::string("ffi.ingress_gate: panel extent wraps the address space"));
+        }
+    }
+    if (!ctx.C_tile) return std::unexpected(std::string("ffi.ingress_gate: C_tile is NULL"));
+    if (reinterpret_cast<uintptr_t>(ctx.C_tile) % u.required_align() != 0) {
+        return std::unexpected(std::format("ffi.ingress_gate: C_tile violates proof.align(C_tile, {})", u.required_align()));
+    }
+    const auto c_span = mul_u64(ctx.ldc_bytes, 5);
+    const auto c_bytes = c_span ? add_u64(*c_span, 64) : std::nullopt;
+    if (!c_bytes || !range_ok(ctx.C_tile, *c_bytes)) return std::unexpected(std::string("ffi.ingress_gate: C_tile extent wraps"));
+    if (ctx.K > 0 && (!disjoint_bytes(ctx.C_tile, *c_bytes, ctx.A_panel, a_bytes) || !disjoint_bytes(ctx.C_tile, *c_bytes, ctx.B_panel, b_bytes))) {
+        return std::unexpected(std::string("ffi.ingress_gate: C_tile overlaps A_panel / B_panel (region.disjoint)"));
+    }
+    _mm_lfence();
+    u.entry<GemmMicroRawFn>()(&ctx);
+    return {};
+}
+
+namespace ffi_detail {
+
+// Packs rows [0, mb) x cols [0, kb) of A (leading dimension lda) into ceil(mb/6) MR = 6 micro-panels
+// laid out k-major: panel p, step k -> 6 consecutive floats (rows 6p..6p+5, zero-padded past mb).
+inline void pack_a_panel(const float* A, size_t lda, size_t mb, size_t kb, float* out) {
+    for (size_t p = 0; p * 6 < mb; ++p) {
+        const size_t rows = std::min<size_t>(6, mb - p * 6);
+        float* dst = out + p * 6 * kb;
+        const float* src = A + p * 6 * lda;
+        if (rows == 6) {
+            for (size_t k = 0; k < kb; ++k) {
+                dst[6 * k + 0] = src[0 * lda + k];
+                dst[6 * k + 1] = src[1 * lda + k];
+                dst[6 * k + 2] = src[2 * lda + k];
+                dst[6 * k + 3] = src[3 * lda + k];
+                dst[6 * k + 4] = src[4 * lda + k];
+                dst[6 * k + 5] = src[5 * lda + k];
+            }
+        } else {
+            for (size_t k = 0; k < kb; ++k) {
+                for (size_t i = 0; i < 6; ++i) dst[6 * k + i] = i < rows ? src[i * lda + k] : 0.0f;
+            }
+        }
+    }
+}
+
+// Packs rows [0, kb) x cols [0, nb) of B (leading dimension ldb) into ceil(nb/16) NR = 16
+// micro-panels: panel q, step k -> 16 consecutive floats (cols 16q..16q+15, zero-padded past nb).
+inline void pack_b_panel(const float* B, size_t ldb, size_t kb, size_t nb, float* out) {
+    for (size_t q = 0; q * 16 < nb; ++q) {
+        const size_t cols = std::min<size_t>(16, nb - q * 16);
+        float* dst = out + q * 16 * kb;
+        const float* src = B + q * 16;
+        for (size_t k = 0; k < kb; ++k) {
+            std::memcpy(dst + 16 * k, src + k * ldb, cols * sizeof(float));
+            for (size_t j = cols; j < 16; ++j) dst[16 * k + j] = 0.0f;
+        }
+    }
+}
+
+}  // namespace ffi_detail
+
+// C[M x N] = alpha * A[M x K] * B[K x N] + beta * C   (row-major, leading dimensions lda / ldb / ldc)
+//   beta == 0: C is never read (NaN / uninitialised C is overwritten), BLAS convention.
+//   M == 0 || N == 0: no-op.  K == 0: C = beta * C (C = 0 when beta == 0).
+// Blocking (Goto): jc over N by nc, pc over K by kc (B panel packed once per (jc, pc)), ic over
+// M by mc (A panel packed per ic), then 6x16 micro-tiles. A tile goes straight to C when it is
+// full (6x16) and its C base satisfies the unit's proof.align(C_tile, 32); every other tile runs on
+// a 32B-aligned stack tile edge_c[6 * 16] whose valid [m_rem x n_rem] window alone is read from /
+// written back to C -- zero out-of-bounds access even against PAGE_NOACCESS guard pages.
+inline std::expected<void, std::string> ffi_call_gemm_f32(const ExecutableUnit& u, size_t M, size_t N, size_t K, float alpha,
+                                                          const float* A, size_t lda, const float* B, size_t ldb, float beta,
+                                                          float* C, size_t ldc, size_t mc = 72, size_t kc = 256, size_t nc = 192,
+                                                          GemmWorkspace* ws = nullptr) {
+    using namespace ffi_detail;
+    if (!u.loaded() || u.abi() != abi::KernelAbi::GemmMicro6x16F32) {
+        return std::unexpected(std::string("ffi.ingress_gate: unit is not a verified gemm_micro_6x16_f32 unit"));
+    }
+    if (mc < 6 || mc % 6 != 0 || mc > 6 * 1024 || nc < 16 || nc % 16 != 0 || nc > 16 * 1024 || kc < 1 || kc > 16384) {
+        return std::unexpected(std::string("ffi.ingress_gate: blocking needs mc = 6*i, nc = 16*j (i, j <= 1024), 1 <= kc <= 16384"));
+    }
+    if (M == 0 || N == 0) return {};
+    if (!C) return std::unexpected(std::string("ffi.ingress_gate: C is NULL"));
+    if (ldc < N) return std::unexpected(std::string("ffi.ingress_gate: ldc < N"));
+    const auto c_bytes = matrix_bytes(M, N, ldc);
+    if (!c_bytes || !range_ok(C, *c_bytes)) return std::unexpected(std::string("ffi.ingress_gate: C extent overflows / wraps"));
+    if (K > 0) {
+        if (!A || !B) return std::unexpected(std::string("ffi.ingress_gate: A / B is NULL"));
+        if (lda < K) return std::unexpected(std::string("ffi.ingress_gate: lda < K"));
+        if (ldb < N) return std::unexpected(std::string("ffi.ingress_gate: ldb < N"));
+        if (K > UINT64_MAX / 64) return std::unexpected(std::string("ffi.ingress_gate: K > u64_max / 64"));
+        const auto a_bytes = matrix_bytes(M, K, lda), b_bytes = matrix_bytes(K, N, ldb);
+        if (!a_bytes || !range_ok(A, *a_bytes)) return std::unexpected(std::string("ffi.ingress_gate: A extent overflows / wraps"));
+        if (!b_bytes || !range_ok(B, *b_bytes)) return std::unexpected(std::string("ffi.ingress_gate: B extent overflows / wraps"));
+        // A == B (A * A) is allowed: both are read-only. C must be disjoint from both.
+        if (!disjoint_bytes(C, *c_bytes, A, *a_bytes) || !disjoint_bytes(C, *c_bytes, B, *b_bytes)) {
+            return std::unexpected(std::string("ffi.ingress_gate: C overlaps A or B (region.disjoint)"));
+        }
+    }
+    if (K == 0) {  // C = beta * C, never reading C when beta == 0
+        for (size_t i = 0; i < M; ++i) {
+            float* row = C + i * ldc;
+            if (beta == 0.0f) {
+                std::fill(row, row + N, 0.0f);
+            } else {
+                for (size_t j = 0; j < N; ++j) row[j] *= beta;
+            }
+        }
+        return {};
+    }
+    static thread_local GemmWorkspace tls_ws;
+    GemmWorkspace& W = ws ? *ws : tls_ws;
+    const size_t mcb = std::min(mc, (M + 5) / 6 * 6), ncb = std::min(nc, (N + 15) / 16 * 16), kcb = std::min(kc, K);
+    if (!W.reserve(mcb * kcb, ncb * kcb)) return std::unexpected(std::string("ffi.gemm: workspace allocation failed"));
+    float* const Ap = W.a();
+    float* const Bp = W.b();
+    const GemmMicroRawFn kernel = u.entry<GemmMicroRawFn>();
+    const uint32_t c_align = u.required_align();
+    _mm_lfence();  // no speculative entry into the kernel with unchecked arguments
+
+    alignas(64) abi::GemmMicroCtx ctx{};
+    alignas(64) float edge_c[6 * 16];
+    for (size_t jc = 0; jc < N; jc += nc) {
+        const size_t nb = std::min(nc, N - jc);
+        for (size_t pc = 0; pc < K; pc += kc) {
+            const size_t kb = std::min(kc, K - pc);
+            pack_b_panel(B + pc * ldb + jc, ldb, kb, nb, Bp);
+            const float beta_eff = pc == 0 ? beta : 1.0f;
+            const uint64_t flags = beta_eff == 0.0f ? 1u : 0u;
+            for (size_t ic = 0; ic < M; ic += mc) {
+                const size_t mb = std::min(mc, M - ic);
+                pack_a_panel(A + ic * lda + pc, lda, mb, kb, Ap);
+                for (size_t jr = 0; jr * 16 < nb; ++jr) {
+                    const size_t n_rem = std::min<size_t>(16, nb - jr * 16);
+                    for (size_t ir = 0; ir * 6 < mb; ++ir) {
+                        const size_t m_rem = std::min<size_t>(6, mb - ir * 6);
+                        float* ct = C + (ic + ir * 6) * ldc + jc + jr * 16;
+                        ctx.A_panel = Ap + ir * 6 * kb;
+                        ctx.B_panel = Bp + jr * 16 * kb;
+                        ctx.K = kb;
+                        ctx.alpha = alpha;
+                        ctx.beta = beta_eff;
+                        ctx.flags = flags;
+                        ctx.reserved = 0;
+                        const bool direct = m_rem == 6 && n_rem == 16 && reinterpret_cast<uintptr_t>(ct) % c_align == 0;
+                        if (direct) {
+                            ctx.C_tile = ct;
+                            ctx.ldc_bytes = uint64_t(ldc) * 4;
+                            kernel(&ctx);
+                            continue;
+                        }
+                        // Edge / misaligned tile: run on the aligned stack tile, touch only the valid window of C.
+                        for (size_t i = 0; i < 6; ++i) {
+                            for (size_t j = 0; j < 16; ++j) {
+                                edge_c[i * 16 + j] = (flags == 0 && i < m_rem && j < n_rem) ? ct[i * ldc + j] : 0.0f;
+                            }
+                        }
+                        ctx.C_tile = edge_c;
+                        ctx.ldc_bytes = 64;
+                        kernel(&ctx);
+                        for (size_t i = 0; i < m_rem; ++i) std::memcpy(ct + i * ldc, edge_c + i * 16, n_rem * sizeof(float));
+                    }
+                }
+            }
+        }
+    }
     return {};
 }
 
