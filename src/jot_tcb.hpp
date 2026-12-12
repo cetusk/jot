@@ -53,6 +53,7 @@ struct Diagnostic {
 struct IrContract {
     std::string unit;
     std::vector<std::string> region_params;
+    bool has_mut_region = false;     // true iff any parameter is region_mut<...>
     uint32_t min_align = 0;          // minimum proof.align over all region params
     std::string fp_mode;             // strict_ieee | ftz_daz | bounded_reassoc
     std::string ftz_daz;             // on | off
@@ -61,6 +62,8 @@ struct IrContract {
     size_t wave_loops = 0;
     std::string silicon_target;
     std::string uop_template;
+    uint16_t allowed_gprs = 0;       // bitmask of GPRs declared in abi.reg_graph
+    uint16_t allowed_vecs = 0;       // bitmask of XMM/YMM regs declared in abi.reg_graph
 };
 
 struct IrCheckResult {
@@ -161,6 +164,101 @@ inline bool is_win64_nonvolatile_name(std::string_view t) {
     return false;
 }
 
+inline std::optional<unsigned> parse_gpr_reg(std::string_view t) {
+    static constexpr std::string_view kGpr64Names[16] = {"rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi",
+                                                         "r8",  "r9",  "r10", "r11", "r12", "r13", "r14", "r15"};
+    static constexpr std::string_view kGpr32Names[16] = {"eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi",
+                                                         "r8d", "r9d", "r10d", "r11d", "r12d", "r13d", "r14d", "r15d"};
+    for (unsigned i = 0; i < 16; ++i) {
+        if (t == kGpr64Names[i] || t == kGpr32Names[i]) return i;
+    }
+    return std::nullopt;
+}
+
+inline std::optional<unsigned> parse_vec_reg(std::string_view t) {
+    if ((starts_with(t, "xmm") || starts_with(t, "ymm")) && t.size() > 3) {
+        if (auto n = parse_uint(t.substr(3)); n && *n < 16) return static_cast<unsigned>(*n);
+    }
+    return std::nullopt;
+}
+
+// Parses register tokens including ranges like "ymm0..ymm5" from an abi.reg_graph header.
+inline void collect_declared_regs(std::string_view s, uint16_t& gprs, uint16_t& vecs) {
+    size_t i = 0;
+    while (i < s.size()) {
+        const auto is_id = [](char c) {
+            return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+        };
+        if (!is_id(s[i])) {
+            ++i;
+            continue;
+        }
+        const size_t start = i;
+        while (i < s.size() && is_id(s[i])) ++i;
+        const std::string_view tok = s.substr(start, i - start);
+        if (i + 2 < s.size() && s[i] == '.' && s[i + 1] == '.' && is_id(s[i + 2])) {
+            const size_t rstart = i + 2;
+            size_t rend = rstart;
+            while (rend < s.size() && is_id(s[rend])) ++rend;
+            const std::string_view tok2 = s.substr(rstart, rend - rstart);
+            if (auto v1 = parse_vec_reg(tok), v2 = parse_vec_reg(tok2); v1 && v2 && *v1 <= *v2) {
+                for (unsigned r = *v1; r <= *v2; ++r) vecs |= uint16_t(1u << r);
+                i = rend;
+                continue;
+            }
+        }
+        if (auto g = parse_gpr_reg(tok)) gprs |= uint16_t(1u << *g);
+        if (auto v = parse_vec_reg(tok)) vecs |= uint16_t(1u << *v);
+    }
+}
+
+inline bool valid_affine_bounds_expr(std::string_view expr) {
+    expr = trim(expr);
+    const size_t lt = expr.find('<');
+    if (lt == std::string_view::npos || expr.find('<', lt + 1) != std::string_view::npos) return false;
+    const std::string_view lhs = trim(expr.substr(0, lt));
+    const std::string_view rhs = trim(expr.substr(lt + 1));
+    if (lhs.empty() || rhs.empty()) return false;
+    const auto lhs_num = parse_uint(lhs);
+    const auto rhs_num = parse_uint(rhs);
+    if (lhs_num && rhs_num) return *lhs_num < *rhs_num;
+    // Symbolic upper bound (e.g. N) or positive constant, with a non-trivial variable expression on LHS.
+    if (rhs_num && *rhs_num == 0) return false;
+    if (rhs.front() == '-') return false;
+    const bool lhs_has_var = std::any_of(lhs.begin(), lhs.end(), [](char c) {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '%';
+    });
+    const bool rhs_has_var = std::any_of(rhs.begin(), rhs.end(), [](char c) {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+    });
+    return lhs_has_var && (rhs_has_var || (rhs_num && *rhs_num > 0));
+}
+
+inline bool valid_trip_count_expr(std::string_view expr) {
+    expr = trim(expr);
+    if (expr.empty() || expr.front() == '-') return false;
+    if (auto n = parse_uint(expr); n && *n == 0) return false;
+    int depth = 0;
+    for (size_t i = 0; i < expr.size(); ++i) {
+        const char c = expr[i];
+        if (c == '(') ++depth;
+        else if (c == ')' && --depth < 0) return false;
+        const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' ||
+                        c == '%' || c == ' ' || c == '+' || c == '-' || c == '*' || c == '/' || c == '(' || c == ')';
+        if (!ok) return false;
+        // Reject unary negative literals like "(-1)" or "+ -1"
+        if (c == '-' && i + 1 < expr.size() && (expr[i + 1] >= '0' && expr[i + 1] <= '9')) {
+            size_t prev = i;
+            while (prev > 0 && expr[prev - 1] == ' ') --prev;
+            if (prev == 0 || expr[prev - 1] == '(' || expr[prev - 1] == '+' || expr[prev - 1] == '*' ||
+                expr[prev - 1] == '/') {
+                return false;
+            }
+        }
+    }
+    return depth == 0;
+}
+
 }  // namespace tcb_detail
 
 inline constexpr std::string_view kHostSiliconTarget = "x86_64.avx2_golden_cove";
@@ -225,6 +323,7 @@ inline IrCheckResult verify_ir(const UnitIR& ir) {
                 }
                 const std::string_view type = trim(std::string_view(p).substr(colon + 1));
                 if (starts_with(type, "region<") || starts_with(type, "region_mut<")) {
+                    if (starts_with(type, "region_mut<")) res.contract.has_mut_region = true;
                     res.contract.region_params.emplace_back(trim(std::string_view(p).substr(0, colon)));
                 }
             }
@@ -273,9 +372,9 @@ inline IrCheckResult verify_ir(const UnitIR& ir) {
                     const auto k = c->args.size() == 2 ? parse_uint(c->args[1]) : std::nullopt;
                     if (c->args.size() != 2 || !is_region(c->args[0]) || !k) {
                         add("ir.align", where, "proof.align(<region>, <bytes>) expected");
-                    } else if (*k < 32 || (*k & (*k - 1)) != 0) {
+                    } else if (*k < 32 || *k > (1ull << 30) || (*k & (*k - 1)) != 0) {
                         add("ir.align_insufficient", where,
-                            std::format("alignment {} must be a power of two >= 32 (ymm vmovaps contract)", *k));
+                            std::format("alignment {} must be a power of two in [32, 2^30] (ymm vmovaps contract)", *k));
                     } else {
                         aligns.emplace_back(c->args[0], *k);
                     }
@@ -322,15 +421,16 @@ inline IrCheckResult verify_ir(const UnitIR& ir) {
             for (const Stmt& s : body) {
                 if (starts_with(s.head, "proof.affine_bounds(")) {
                     auto c = parse_call(s.head);
-                    if (!c || c->args.size() != 1 || c->args[0].find('<') == std::string::npos) {
-                        add("ir.affine_bounds", "@wave: " + s.head, "proof.affine_bounds(<expr> < <bound>) expected");
+                    if (!c || c->args.size() != 1 || !valid_affine_bounds_expr(c->args[0])) {
+                        add("ir.affine_bounds", "@wave: " + s.head, "valid proof.affine_bounds(<expr> < <bound>) expected");
                     } else {
                         ++res.contract.affine_bounds;
                     }
                 } else if (starts_with(s.head, "proof.terminates(")) {
                     auto c = parse_call(s.head);
-                    if (!c || c->args.size() != 1 || !starts_with(c->args[0], "steps = ")) {
-                        add("ir.terminates", "@wave: " + s.head, "proof.terminates(steps = <expr>) expected");
+                    if (!c || c->args.size() != 1 || !starts_with(c->args[0], "steps = ") ||
+                        !valid_trip_count_expr(std::string_view(c->args[0]).substr(8))) {
+                        add("ir.terminates", "@wave: " + s.head, "valid non-negative proof.terminates(steps = <expr>) expected");
                     } else {
                         ++res.contract.terminates;
                     }
@@ -370,6 +470,7 @@ inline IrCheckResult verify_ir(const UnitIR& ir) {
         for (const Stmt& s : si->body) {
             if (starts_with(s.head, "abi.reg_graph ")) {
                 ++reg_graph;
+                collect_declared_regs(s.head, res.contract.allowed_gprs, res.contract.allowed_vecs);
                 for (const std::string& t : ident_tokens(s.head)) {
                     if (t == "win64_nonvolatile") continue;  // the preserve(...) set name
                     if (is_win64_nonvolatile_name(t)) {
@@ -434,6 +535,9 @@ struct VerificationCertificate {
     Digest sha256_ir{};
     uint64_t code_size = 0;
     uint64_t inst_count = 0;
+    uint16_t used_gprs = 0;
+    uint16_t used_vecs = 0;
+    bool writes_memory = false;
     bool verified = false;
     std::vector<Diagnostic> diagnostics;
     std::vector<DecodedInst> listing;  // the TCB's own decode (for provenance cross-check)
@@ -442,11 +546,13 @@ struct VerificationCertificate {
 
 inline Digest compute_cert_digest(const VerificationCertificate& c) {
     Sha256 h;
-    h.update("JOT-CERT/1");
+    h.update("JOT-CERT/2");
     h.update(c.sha256_code);
     h.update(c.sha256_ir);
     h.update_u64(c.code_size);
     h.update_u64(c.inst_count);
+    h.update_u32(uint32_t(c.used_gprs) | (uint32_t(c.used_vecs) << 16));
+    h.update_u8(c.writes_memory ? 1 : 0);
     h.update_u8(c.verified ? 1 : 0);
     h.update_u32(static_cast<uint32_t>(c.diagnostics.size()));
     for (const Diagnostic& d : c.diagnostics) {
@@ -458,6 +564,10 @@ inline Digest compute_cert_digest(const VerificationCertificate& c) {
     for (const DecodedInst& i : c.listing) {
         h.update_u64(i.offset);
         h.update_u64(i.length);
+        ir_detail::hash_str(h, i.mnemonic);
+        h.update_u8((i.vex ? 1u : 0u) | (i.vex_l ? 2u : 0u) | (i.clears_upper ? 4u : 0u));
+        h.update_u8(static_cast<uint8_t>(i.flow));
+        h.update_u64(static_cast<uint64_t>(i.target));
     }
     return h.finish();
 }
@@ -640,6 +750,9 @@ public:
     std::vector<Diagnostic> diags;
     bool fatal = false;
     bool ymm_used = false;
+    bool writes_mem = false;
+    uint16_t used_gprs = 0;
+    uint16_t used_vecs = 0;
 
     void run() {
         size_t off = 0;
@@ -670,12 +783,14 @@ private:
     bool avail(size_t k) const { return p_ + k <= code_.size(); }
 
     void use_gpr(unsigned r) {
+        used_gprs |= uint16_t(1u << (r & 15u));
         if (gpr_nonvolatile(r)) {
             diag("abi.nonvolatile_reg",
                  std::format("{}: references Win64 non-volatile register {}", cur_.mnemonic, kGpr64[r & 15]));
         }
     }
     void use_vec(unsigned r) {
+        used_vecs |= uint16_t(1u << (r & 15u));
         if (vec_nonvolatile(r)) {
             diag("abi.nonvolatile_reg",
                  std::format("{}: references Win64 non-volatile register xmm/ymm{}", cur_.mnemonic, r));
@@ -837,7 +952,12 @@ private:
         cur_.vex_l = (L == 1);
         if (map == 1 && opc == 0x77) {
             if (pp != 0 || vvvv != 0) return reject("decode.ud", "#UD: vzeroupper/vzeroall with pp!=0 or vvvv!=1111b");
-            cur_.mnemonic = L ? "vzeroall" : "vzeroupper";
+            if (L != 0) {
+                cur_.mnemonic = "vzeroall";
+                return reject("abi.nonvolatile_reg",
+                              "vzeroall zeroes Win64 non-volatile xmm6..xmm15; only vzeroupper (VEX.L=0) is allowed");
+            }
+            cur_.mnemonic = "vzeroupper";
             cur_.clears_upper = true;
             cur_.vex_l = false;  // clears state; never dirties it
             return finish();
@@ -859,6 +979,11 @@ private:
         }
         ModRM m;
         if (!modrm(m, R, X, B, e->rm, e->rmreq)) return 0;
+        // Track VEX memory stores (vmovups/d 0x11, vmovaps/d 0x29, vmovdqa/u 0x7F, vmovd/q 0x7E, vmaskmov* 0x2E/2F/8E)
+        if (m.is_mem && ((map == 1 && (opc == 0x11 || opc == 0x29 || opc == 0x7E || opc == 0x7F)) ||
+                         (map == 2 && (opc == 0x2E || opc == 0x2F || opc == 0x8E)))) {
+            writes_mem = true;
+        }
         if (e->reg == RK::Ext) {
             const unsigned digit = m.reg & 7u;
             if (!((e->ext_mask >> digit) & 1u)) {
@@ -1005,7 +1130,7 @@ private:
                     } else if (op2 >= 0x90 && op2 <= 0x9F) {
                         cur_.mnemonic = "setcc"; has_modrm = true; reg_kind = RK::Ext; ext_mask = 1u; ext_names = kSetExt;
                     } else if (op2 >= 0xC8 && op2 <= 0xCF) {
-                        cur_.mnemonic = "bswap"; embedded = (op2 & 7) | int(B << 3);
+                        cur_.mnemonic = "bswap"; embedded = (op2 & 7) | int(B << 3); allow66 = false;
                     } else {
                         return reject("decode.unknown_opcode",
                                       std::format("opcode 0F {:02x} is outside the verified subset", op2));
@@ -1027,7 +1152,7 @@ private:
                 case 0x81: cur_.mnemonic = "grp1"; has_modrm = true; reg_kind = RK::Ext; ext_mask = 0xFF; ext_names = kAlu; imm = immz; break;
                 case 0x83: cur_.mnemonic = "grp1"; has_modrm = true; reg_kind = RK::Ext; ext_mask = 0xFF; ext_names = kAlu; imm = 1; break;
                 case 0x84: case 0x85: cur_.mnemonic = "test"; has_modrm = true; reg_kind = RK::Gpr; break;
-                case 0x86: case 0x87: cur_.mnemonic = "xchg"; has_modrm = true; reg_kind = RK::Gpr; break;
+                case 0x86: case 0x87: cur_.mnemonic = "xchg"; has_modrm = true; reg_kind = RK::Gpr; rmreq = RmReq::RegOnly; break;
                 case 0x88: case 0x89: case 0x8A: case 0x8B: cur_.mnemonic = "mov"; has_modrm = true; reg_kind = RK::Gpr; break;
                 case 0x8D: cur_.mnemonic = "lea"; has_modrm = true; reg_kind = RK::Gpr; rmreq = RmReq::MemOnly; break;
                 case 0x90:
@@ -1047,10 +1172,10 @@ private:
                 case 0xE9: cur_.mnemonic = "jmp"; rel = 4; cur_.flow = Flow::Jmp; allow66 = false; break;
                 case 0xEB: cur_.mnemonic = "jmp"; rel = 1; cur_.flow = Flow::Jmp; allow66 = false; break;
                 case 0xE8: cur_.mnemonic = "call"; rel = 4; allow66 = false; hazard("abi.call", "call (stack push) is forbidden in a zero-spill leaf unit"); break;
-                case 0xF6: cur_.mnemonic = "grp3"; has_modrm = true; reg_kind = RK::Ext; ext_mask = 0xFD; ext_names = kGrp3; imm_if_ext0 = 1; break;
-                case 0xF7: cur_.mnemonic = "grp3"; has_modrm = true; reg_kind = RK::Ext; ext_mask = 0xFD; ext_names = kGrp3; imm_if_ext0 = immz; break;
+                case 0xF6: cur_.mnemonic = "grp3"; has_modrm = true; reg_kind = RK::Ext; ext_mask = 0x3D; ext_names = kGrp3; imm_if_ext0 = 1; break;
+                case 0xF7: cur_.mnemonic = "grp3"; has_modrm = true; reg_kind = RK::Ext; ext_mask = 0x3D; ext_names = kGrp3; imm_if_ext0 = immz; break;
                 case 0xFE: cur_.mnemonic = "grp4"; has_modrm = true; reg_kind = RK::Ext; ext_mask = 0x03; ext_names = kGrp5; break;
-                case 0xFF: cur_.mnemonic = "grp5"; has_modrm = true; reg_kind = RK::Ext; ext_mask = 0xFF; ext_names = kGrp5; break;
+                case 0xFF: cur_.mnemonic = "grp5"; has_modrm = true; reg_kind = RK::Ext; ext_mask = 0x7F; ext_names = kGrp5; break;
                 // ---- hard hazards (length known: keep decoding to report everything) ----
                 case 0xCC: cur_.mnemonic = "int3"; hazard("hazard.int", "software interrupt int3"); break;
                 case 0xCD: cur_.mnemonic = "int"; imm = 1; hazard("hazard.int", "software interrupt int imm8"); break;
@@ -1089,6 +1214,17 @@ private:
         if (has_modrm) {
             ModRM m;
             if (!modrm(m, R, X, B, RK::Gpr, rmreq)) return 0;
+            if (m.is_mem) {
+                const bool legacy_store =
+                    (op < 0x40 && (op & 7u) <= 1u && (op >> 3) != 7u) ||  // ALU r/m, r (except cmp)
+                    op == 0x80 || op == 0x81 || op == 0x83 || op == 0x88 || op == 0x89 || op == 0xC0 || op == 0xC1 ||
+                    op == 0xC6 || op == 0xC7 || op == 0xD0 || op == 0xD1 || op == 0xD2 || op == 0xD3 || op == 0xFE ||
+                    op == 0xFF || (op == 0xF6 && (m.reg & 7u) >= 2u && (m.reg & 7u) <= 3u) ||
+                    (op == 0xF7 && (m.reg & 7u) >= 2u && (m.reg & 7u) <= 3u);
+                if (legacy_store && !(op == 0x80 || op == 0x81 || op == 0x83 ? (m.reg & 7u) == 7u : false)) {
+                    writes_mem = true;
+                }
+            }
             if (reg_kind == RK::Gpr) {
                 use_gpr(m.reg);
             } else if (reg_kind == RK::Ext) {
@@ -1128,6 +1264,9 @@ inline VerificationCertificate verify_machine_code(std::span<const uint8_t> code
     cert.diagnostics = std::move(dec.diags);
     cert.listing = std::move(dec.insts);
     cert.inst_count = cert.listing.size();
+    cert.used_gprs = dec.used_gprs;
+    cert.used_vecs = dec.used_vecs;
+    cert.writes_memory = dec.writes_mem;
     auto add = [&](std::string c, std::string where, std::string msg) {
         cert.diagnostics.push_back(Diagnostic{std::move(c), std::move(where), std::move(msg)});
     };
@@ -1174,15 +1313,48 @@ inline VerificationCertificate verify_machine_code(std::span<const uint8_t> code
     return cert;
 }
 
-// Combined certificate: IR obligations + machine code. sha256_ir is the IR Merkle root.
+// Combined certificate: IR obligations + machine code + IR/code ABI & mutability binding.
 inline VerificationCertificate certify_unit(const UnitIR& ir, std::span<const uint8_t> code) {
     const IrCheckResult irc = verify_ir(ir);
     VerificationCertificate cert = verify_machine_code(code, merkle_root(ir));
     if (!irc.ok) {
         cert.diagnostics.insert(cert.diagnostics.begin(), irc.diagnostics.begin(), irc.diagnostics.end());
-        cert.verified = false;
-        cert.cert_digest = compute_cert_digest(cert);
+    } else {
+        // Bind machine code register usage & memory writes to the IR's declared contract.
+        const uint16_t extra_gprs = uint16_t(cert.used_gprs & ~irc.contract.allowed_gprs);
+        if (extra_gprs != 0) {
+            for (unsigned r = 0; r < 16; ++r) {
+                if ((extra_gprs >> r) & 1u) {
+                    cert.diagnostics.push_back(
+                        Diagnostic{"abi.undeclared_reg", "@silicon: abi.reg_graph",
+                                   std::format("machine code uses {} which is not declared in abi.reg_graph",
+                                               tcb_detail::kGpr64[r])});
+                }
+            }
+        }
+        const uint16_t extra_vecs = uint16_t(cert.used_vecs & ~irc.contract.allowed_vecs);
+        if (extra_vecs != 0) {
+            for (unsigned r = 0; r < 16; ++r) {
+                if ((extra_vecs >> r) & 1u) {
+                    cert.diagnostics.push_back(
+                        Diagnostic{"abi.undeclared_reg", "@silicon: abi.reg_graph",
+                                   std::format("machine code uses xmm/ymm{} which is not declared in abi.reg_graph", r)});
+                }
+            }
+        }
+        if (cert.writes_memory && !irc.contract.has_mut_region) {
+            cert.diagnostics.push_back(
+                Diagnostic{"abi.write_to_readonly", "@axiom",
+                           "machine code stores to memory, but @axiom declares no region_mut<...> parameter"});
+        }
+        if (!cert.writes_memory && irc.contract.has_mut_region) {
+            cert.diagnostics.push_back(
+                Diagnostic{"abi.missing_mut_store", "@axiom",
+                           "@axiom declares region_mut<...>, but machine code performs no memory store"});
+        }
     }
+    cert.verified = cert.diagnostics.empty();
+    cert.cert_digest = compute_cert_digest(cert);
     return cert;
 }
 

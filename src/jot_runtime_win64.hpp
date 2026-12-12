@@ -218,10 +218,13 @@ public:
         return a;
     }
 
-    // Bump allocation (64B aligned by default). Returns nullptr when exhausted.
+    // Bump allocation (64B aligned by default). Returns nullptr when exhausted or invalid.
     template <class T>
     T* alloc(size_t count, size_t align = 64) {
-        const size_t start = (used_ + align - 1) / align * align;
+        if (align == 0 || (align & (align - 1)) != 0) return nullptr;
+        if (count > SIZE_MAX / sizeof(T)) return nullptr;
+        if (used_ > SIZE_MAX - (align - 1)) return nullptr;
+        const size_t start = (used_ + align - 1) & ~(align - 1);
         const size_t bytes = count * sizeof(T);
         if (start > size_ || bytes > size_ - start) return nullptr;
         used_ = start + bytes;
@@ -316,12 +319,13 @@ public:
         g.hybrid_ = max_eff > 0;
         for (const Core& c : cores) (c.eff == max_eff ? g.pcores_ : g.ecores_)++;
         if (!g.hybrid_) g.ecores_ = 0;
-        // Highest-numbered P-core: keeps clear of CPU 0 (interrupt / DPC affinity default).
+        // Highest-numbered core in the highest EfficiencyClass (P-cores on hybrid hosts;
+        // works uniformly on non-hybrid hosts where max_eff == 0). Keeps clear of CPU 0.
         const Core* best = nullptr;
         for (const Core& c : cores) {
-            if (c.eff == max_eff && max_eff > 0 && (!best || c.mask > best->mask)) best = &c;
+            if (c.eff == max_eff && (!best || c.mask > best->mask)) best = &c;
         }
-        if (!best) return std::unexpected(std::string("no P-core with EfficiencyClass > 0 found (non-hybrid host)"));
+        if (!best) return std::unexpected(std::string("no usable processor core found"));
         const KAFFINITY one = best->mask & (~best->mask + 1);  // lowest logical thread of the core
         unsigned long idx = 0;
         _BitScanForward64(&idx, one);

@@ -487,7 +487,7 @@ inline std::expected<void, std::string> validate_canonical(const UnitIR& ir) {
     using namespace ir_detail;
     if (ir.directives.empty()) return std::unexpected(std::string("empty unit"));
     auto check_body = [&](auto&& self, const std::vector<Stmt>& body, size_t depth) -> std::expected<void, std::string> {
-        if (depth > kMaxNesting) return std::unexpected(std::string("nesting depth exceeds limit"));
+        if (!body.empty() && depth > kMaxNesting) return std::unexpected(std::string("nesting depth exceeds limit"));
         for (const Stmt& s : body) {
             if (!is_canonical_text(s.head, false) || s.head.front() == '@') {
                 return std::unexpected(std::format("non-canonical statement head '{}'", s.head));
@@ -586,9 +586,9 @@ struct Reader {
         return true;
     }
     bool body(std::vector<Stmt>& v, size_t depth) {
-        if (depth > kMaxNesting) return fail("nesting depth exceeds limit");
         uint32_t n = 0;
         if (!u32(n)) return false;
+        if (n > 0 && depth > kMaxNesting) return fail("nesting depth exceeds limit");
         // Each statement needs at least 9 bytes: bounds the allocation by the input size.
         if (n > (in.size() - pos) / 9) return fail("statement count exceeds input");
         v.resize(n);
