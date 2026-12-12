@@ -70,7 +70,7 @@ struct PortRow {
     double cycles = 0;   // uops / ports
 };
 
-struct PortModel {
+struct ProjectorPortModel {
     std::string machine;
     size_t loop_offset = 0, loop_bytes = 0, loop_insts = 0;
     uint32_t fused_uops = 0;
@@ -109,7 +109,7 @@ struct ArchView {
     std::vector<std::string> hybrid_tiers;
     std::vector<LiveRange> live;
     size_t gprs_used = 0, simd_used = 0, peak_gpr = 0, peak_simd = 0, spills = 0;
-    PortModel ports;
+    ProjectorPortModel ports;
     std::vector<ProvRow> provenance;
     std::string emulator;  // parity status
 };
@@ -446,7 +446,7 @@ inline void finish_live(ArchView& v, std::map<std::string, RegUse>& regs, const 
     }
 }
 
-inline void finish_ports(PortModel& pm) {
+inline void finish_ports(ProjectorPortModel& pm) {
     double best = 0;
     for (PortRow& r : pm.rows) {
         r.cycles = r.ports ? double(r.uops) / double(r.ports) : 0.0;
@@ -614,7 +614,7 @@ inline void build_x86(const UnitIR& ir, const ProjectOptions& opt, ArchView& v) 
     finish_live(v, regs, pcs, k->code.size(), order);
     v.spills = rsp_stores > size_t(std::popcount(cert.saved_xmms)) ? rsp_stores - size_t(std::popcount(cert.saved_xmms)) : 0;
     // Hot loop.
-    PortModel& pm = v.ports;
+    ProjectorPortModel& pm = v.ports;
     pm.machine = "Golden Cove (P0/P1 FMA/Vec, P2/P3/P10 Load, P4/P7/P8/P9 Store, P0156 ALU/Branch; 6-wide rename)";
     pm.frontend_width = 6;
     size_t lo = k->hot_loop_offset, len = k->hot_loop_bytes;
@@ -758,7 +758,7 @@ inline void build_arm64(const UnitIR& ir, const ProjectOptions& opt, ArchView& v
     }
     finish_live(v, regs, pcs, k->code.size(), order);
     v.spills = 0;  // the TCB rejects every sp-based access: spills are impossible by construction
-    PortModel& pm = v.ports;
+    ProjectorPortModel& pm = v.ports;
     pm.machine = "Neoverse V2 (V0/V1 ASIMD, L0/L1 Load, S0/S1 Store, I0..I3 Int/Branch; 8-wide dispatch)";
     pm.frontend_width = 8;
     pm.loop_offset = k->hot_loop_offset;
@@ -1081,7 +1081,7 @@ inline std::string render_doc(const ProjectionReport& r, bool md) {
         o += std::format("\n  registers used: {} GPR + {} SIMD; peak simultaneously live: {} GPR / {} SIMD; spills = {}\n", v.gprs_used, v.simd_used,
                          v.peak_gpr, v.peak_simd, v.spills);
         h2(std::format("4. Execution-port utilisation & roofline ({})", v.target));
-        const PortModel& pm = v.ports;
+        const ProjectorPortModel& pm = v.ports;
         o += std::format("  machine: {}\n  hot loop: [0x{:04x}, 0x{:04x}) = {} bytes, {} instructions, {} fused uops/iter\n\n", pm.machine, pm.loop_offset,
                          pm.loop_offset + pm.loop_bytes, pm.loop_bytes, pm.loop_insts, pm.fused_uops);
         std::vector<std::vector<std::string>> prow;
