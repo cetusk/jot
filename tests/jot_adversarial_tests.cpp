@@ -1,4 +1,5 @@
-// Milestone 0.1, Win64 / AVX2. Only the two unmodified example kernels are run.
+// Milestone 0.1.1, Win64 / AVX2. Only the unmodified example kernels are run: dot_f32 and every
+// filter_gt_f32 lowering (v0.1 baseline, C1, A1 and the AOT-regime default).
 #include "jot_runtime_win64.hpp"
 #include "jot_x64_encoder.hpp"
 
@@ -14,6 +15,7 @@
 #include <fstream>
 #include <initializer_list>
 #include <iterator>
+#include <memory>
 #include <limits>
 #include <random>
 #include <source_location>
@@ -308,7 +310,8 @@ void test_bad_code() {
 
 void test_decoder_buffers() {
     Guarded buf(512);
-    for (const auto& kernel : {templates::dot_f32(64), templates::filter_gt_f32(64)}) {
+    for (const auto& kernel : {templates::dot_f32(64), templates::filter_gt_f32(64), templates::filter_gt_f32_c1(64),
+                               templates::filter_gt_f32_a1(64), templates::filter_gt_f32_aot(64)}) {
         for (size_t n = 0; n < kernel.code.size(); ++n) {
             const auto bytes = buf.copy(View(kernel.code).first(n));
             check(!verify_machine_code(bytes).verified, "accepted truncated kernel");
@@ -336,7 +339,8 @@ void test_decoder_buffers() {
 }
 
 struct Kernels {
-    ExecutableUnit dot, filter;
+    const ExecutableUnit& dot;
+    const ExecutableUnit& filter;
 };
 
 // 3. Boundary tests. Verify the matching prefix bit for bit, including signed
@@ -468,6 +472,65 @@ void test_guard_pages(const Kernels& k) {
     test_ffi(k);
 }
 
+// 6. AOT regime boundaries of the optimized lowerings. Every N that crosses a regime
+// threshold (2048 staging entry, 3056 = 2048 + 1008 second staging tile, 4096/7168
+// prefetch entry, 196608 prefetch -> large-N regime), with the output start at both
+// 64-byte phases (out % 64 == 0 and == 32), and with the output buffer ending exactly at
+// a PAGE_NOACCESS guard whenever the phase allows it (otherwise 8 canary floats sit in
+// between). Inputs also end at a guard page. Selectivity patterns 0/10/50/90/100%, plus
+// all-pass after three rejects: consecutive all-pass staging tiles then carry 5 floats.
+struct Pattern {
+    const char* name;
+    int percent;          // pass probability in percent
+    size_t leading_fail;  // the first elements are rejects
+};
+constexpr Pattern kPatterns[] = {{"0%", 0, 0},   {"10%", 10, 0},  {"50%", 50, 0},
+                                 {"90%", 90, 0}, {"100%", 100, 0}, {"100%+carry", 100, 3}};
+
+uint32_t mix32(uint64_t x) {
+    x ^= x >> 33;
+    x *= 0xff51afd7ed558ccdull;
+    x ^= x >> 33;
+    x *= 0xc4ceb9fe1a85ec53ull;
+    return uint32_t(x ^ (x >> 33));
+}
+
+void test_regime_boundaries(const ExecutableUnit& filter, std::string_view name) {
+    static constexpr size_t kSizes[] = {2047, 2048, 2049, 3055, 3056, 3057, 4096, 4097, 4103,
+                                        7168, 7169, 8192, 196608, 196609, 200007};
+    constexpr size_t kMax = 200008;  // rounded maximum N
+    Guarded ga(kMax * sizeof(float)), go((kMax + 8) * sizeof(float));
+    const float thr = 0.0f;
+    for (size_t n : kSizes) {
+        const size_t rounded = (n + 7) & ~size_t{7};
+        float* a = ga.floats(rounded);
+        check(reinterpret_cast<uintptr_t>(a) % 32 == 0, "regime input alignment");
+        std::fill_n(a + n, rounded - n, kNaN);  // poison: any read of it would also be a bug
+        for (size_t phase : {0, 32}) {
+            // out + capacity ends at the guard page, so out % 64 == (-4 * capacity) % 64.
+            size_t capacity = rounded;
+            if ((64 - (4 * capacity) % 64) % 64 != phase) capacity += 8;
+            float* out = go.floats(capacity);
+            check(reinterpret_cast<uintptr_t>(out) % 64 == phase, "regime output phase");
+            for (const Pattern& p : kPatterns) {
+                for (size_t i = 0; i < n; ++i) {
+                    const bool pass = i >= p.leading_fail && int(mix32(i * 0x9e37 + n) % 100) < p.percent;
+                    const float mag = float(i % 1000 + 1);
+                    a[i] = pass ? mag : (i % 7 == 0 ? kNaN : -mag);
+                }
+                fill_canary(out, capacity);
+                const auto got = ffi_call_filter_gt_f32(filter, n, a, out, thr);
+                check(got.has_value(), std::format("{} gate N={}", name, n));
+                try {
+                    check_filter(a, n, thr, out, *got, capacity);
+                } catch (const std::exception& e) {
+                    throw std::runtime_error(std::format("{} N={} out%64={} pattern={}: {}", name, n, phase, p.name, e.what()));
+                }
+            }
+        }
+    }
+}
+
 // 4. Independent numerical oracles. Products of two binary32 values are
 // exact in binary64. Use the sum of magnitudes, even when the sum is zero.
 void check_bound(const Kernels& k, const float* a, const float* b, size_t n, bool cancellation) {
@@ -567,15 +630,23 @@ struct MxcsrGuard {
 };
 
 void test_abi(const Kernels& k) {
-    alignas(64) float a[128]{}, b[128]{}, out[128]{};
-    std::fill_n(a, 128, 3.0f);
-    std::fill_n(b, 128, 4.0f);
+    struct alignas(64) Buffers {
+        float a[8192], b[8192], out[8192];
+    };
+    const auto buf = std::make_unique<Buffers>();
+    float* a = buf->a;
+    float* b = buf->b;
+    float* out = buf->out;
+    std::fill_n(a, 8192, 3.0f);
+    std::fill_n(b, 8192, 4.0f);
     const abi::FilterCtx ctx{2.0f, 0, &abi::kRodata};
     CONTEXT before{}, after{};
     // Exact operands avoid raising any new (volatile) sticky status flags.
     // Include a pre-set status bit to detect unconditional resets to default.
     for (unsigned mxcsr : {0x1f80u, 0x1fa0u}) {
-        for (size_t n : {0, 1, 8, 32, 63, 97}) {
+        // Includes every AOT regime entry of the filter lowerings (direct, prefetch, staging
+        // with one and two tiles). All partial dot sums are exact integers below 2^24.
+        for (size_t n : {0, 1, 8, 32, 63, 97, 2047, 2048, 3057, 4097, 7169, 8192}) {
             _mm_setcsr(mxcsr);
             const auto dot = snapshot_call(before, after, k.dot.entry<DotRawFn>(), n, a, b, &abi::kRodata);
             check_preserved(before, after);
@@ -593,7 +664,7 @@ void test_abi(const Kernels& k) {
 
 // Additional findings from the independent source review. Run with --review
 // to check them in one pass, without executing any candidate bytes.
-bool review_checks(const Example& dot, const Example& filter) {
+bool review_checks(const Example& dot, const Example& filter, std::span<const Example> lowerings) {
     unsigned failures = 0;
     auto expect = [&](bool ok, const char* what) {
         if (!ok) {
@@ -635,6 +706,62 @@ bool review_checks(const Example& dot, const Example& filter) {
         auto back = deserialize_jotb(serialize_jotb(*ir));
         expect(back && *back == *ir, "text/binary nesting limits disagree at the deepest leaf");
     }
+    // v0.1.1 encoder primitives: exact bytes, and the TCB's independent decode agrees.
+    struct Known {
+        void (*emit)(Asm&, CodeBuffer&);
+        Bytes bytes;
+        const char* mnemonic;
+    };
+    const Known known[] = {
+        {[](Asm& a, CodeBuffer&) { a.vmovaps_store(x64::Mem{x64::R8, -1, 1, 32}, 1); }, {0xc4, 0xc1, 0x7c, 0x29, 0x48, 0x20}, "vmovaps"},
+        {[](Asm& a, CodeBuffer&) { a.vmovq_from_gp64(4, x64::R8); }, {0xc4, 0xc1, 0xf9, 0x6e, 0xe0}, "vmovq"},
+        {[](Asm& a, CodeBuffer&) { a.vmovq_to_gp64(x64::RAX, 4); }, {0xc4, 0xe1, 0xf9, 0x7e, 0xe0}, "vmovq"},
+        {[](Asm& a, CodeBuffer&) { a.prefetcht0(x64::Mem{x64::R8, -1, 1, 256}); }, {0x41, 0x0f, 0x18, 0x88, 0x00, 0x01, 0x00, 0x00}, "prefetcht0"},
+        {[](Asm& a, CodeBuffer&) { a.grp1_imm32(7, x64::RCX, 196608, true); }, {0x48, 0x81, 0xf9, 0x00, 0x00, 0x03, 0x00}, "cmp"},
+        {[](Asm& a, CodeBuffer&) { a.grp1_imm32(5, x64::RCX, 1008, true); }, {0x48, 0x81, 0xe9, 0xf0, 0x03, 0x00, 0x00}, "sub"},
+        {[](Asm& a, CodeBuffer&) { a.mov_r32_imm32(x64::R11, 8); }, {0x41, 0xbb, 0x08, 0x00, 0x00, 0x00}, "mov"},
+        {[](Asm& a, CodeBuffer&) { a.mov_r32_imm32(x64::R9, 63); }, {0x41, 0xb9, 0x3f, 0x00, 0x00, 0x00}, "mov"},
+        {[](Asm& a, CodeBuffer&) { a.test_ri32(x64::RCX, 8); }, {0xf7, 0xc1, 0x08, 0x00, 0x00, 0x00}, "test"},
+        {[](Asm&, CodeBuffer& b) { auto l = b.new_label(); b.jmp(l, true, "jmp"); b.bind(l); b.finalize(); }, {0xeb, 0x00}, "jmp"},
+        {[](Asm&, CodeBuffer& b) { auto l = b.new_label(); b.jmp(l, false, "jmp"); b.bind(l); b.finalize(); }, {0xe9, 0, 0, 0, 0}, "jmp"},
+        {[](Asm&, CodeBuffer& b) { auto l = b.new_label(); b.jcc(x64::Cond::BE, l, true, "jbe"); b.bind(l); b.finalize(); }, {0x76, 0x00}, "jcc"},
+        {[](Asm&, CodeBuffer& b) { auto l = b.new_label(); b.jcc(x64::Cond::AE, l, false, "jae"); b.bind(l); b.finalize(); }, {0x0f, 0x83, 0, 0, 0, 0}, "jcc"},
+    };
+    for (const Known& k : known) {
+        CodeBuffer b;
+        Asm a(b);
+        k.emit(a, b);
+        expect(b.bytes == k.bytes, "v0.1.1 encoder primitive bytes");
+        Bytes unit = b.bytes;
+        for (int x : {0xc5, 0xf8, 0x77, 0xc3}) unit.push_back(static_cast<uint8_t>(x));
+        const auto unit_cert = verify_machine_code(unit);
+        expect(unit_cert.verified && !unit_cert.listing.empty() && unit_cert.listing.front().mnemonic == k.mnemonic,
+               "TCB decode of v0.1.1 encoder primitive");
+    }
+    // Every optimized lowering stays inside the declared volatile register contract and is
+    // rejected once r11 is removed from abi.reg_graph (the regime loops all count in r11).
+    for (const Example& e : lowerings) {
+        const auto k = require(compile_unit(e.ir));
+        const auto lcert = certify_unit(e.ir, k.code);
+        expect(lcert.verified && (lcert.used_gprs & ~0x0f07u) == 0 && (lcert.used_vecs & ~0x003fu) == 0,
+               "optimized lowering uses only rax, rcx, rdx, r8..r11, ymm0..ymm5");
+        auto text = e.source;
+        const auto pos = text.find("r10, r11, ");
+        if (pos == std::string::npos) {
+            expect(false, "lowering IR lacks the canonical clobber list");
+            continue;
+        }
+        text.replace(pos, 10, "r10, ");
+        expect(reports(certify_unit(parse(text), k.code), "abi.undeclared_reg"), "lowering certified without r11 declared");
+        expect(!certify_unit(e.ir, d.code).verified, "filter lowering IR paired with dot machine code");
+        expect(!certify_unit(dot.ir, k.code).verified, "dot IR paired with filter lowering machine code");
+    }
+    // The AOT default must be the regime plan the bake-off selected, and differ from v0.1.
+    const auto aot = templates::filter_gt_f32_aot(64);
+    expect(aot.regime_plan == "N=0..4096: direct_2x; N=4097..196608: direct_2x+prefetcht0[out+256]; N>=196609: direct_2x",
+           "AOT default regime plan");
+    expect(f.template_name == templates::kFilterAot, "examples/filter_gt_f32.jots selects the AOT default");
+
     auto arena = require(LockedArena::create(4096));
     expect(arena.alloc<float>(SIZE_MAX / sizeof(float) + 1) == nullptr, "arena allocation size wraps to zero");
     std::printf("[review] %u failures\n", failures);
@@ -654,23 +781,39 @@ int main(int argc, char** argv) {
         check(sha256_self_test(), "SHA-256 known answers");
         const auto dot = example("dot_f32.jots", KernelAbi::DotF32,
                                  "e6ced66548499d619a1719895a153ae4c11a9cad61d7bc50202e10db057eec63");
-        const auto filter = example("filter_gt_f32.jots", KernelAbi::FilterGtF32,
-                                    "1f14454a98dc78610f2c7f998bb3d16df243cbe63b151f6434aa641804ae10f4");
+        // filters[0] is the AOT default (examples/filter_gt_f32.jots); the rest are the
+        // v0.1 baseline and the two v0.1.1 candidates kept for A/B comparison.
+        const Example filters[] = {
+            example("filter_gt_f32.jots", KernelAbi::FilterGtF32,
+                    "7b7ec4dfe8abd4b475cc05e194eb2f4e088234143665f4cca2579018177b91be"),
+            example("filter_gt_f32_v01.jots", KernelAbi::FilterGtF32,
+                    "3fa1f46f801b96ca89d493dcc3489ceb34123f9f47580e4490ba17f981eba584"),
+            example("filter_gt_f32_c1.jots", KernelAbi::FilterGtF32,
+                    "4923c493e5dc32e9ff6c4418cff9122263b6f084c06e97c92ca02cb413f17737"),
+            example("filter_gt_f32_a1.jots", KernelAbi::FilterGtF32,
+                    "333fed91d1c0c2cd8da56d7946dd7dd3bb8aa0409fdf005fee2a3cfe95237b61"),
+        };
+        const Example& filter = filters[0];
         test_codec(dot);
-        test_codec(filter);
+        for (const Example& f : filters) test_codec(f);
         test_bad_binary();
-        std::puts("[1/5] PASS  IR codec, Merkle roots, SHA-256 and 4096 guarded decoder inputs");
+        std::puts("[1/6] PASS  IR codec, Merkle roots, SHA-256 and 4096 guarded decoder inputs");
         test_bad_code();
         test_decoder_buffers();
-        const Kernels k{test_unit(dot), test_unit(filter)};
-        std::puts("[2/5] PASS  validators, certificates, RX mappings and 8192 guarded decoder inputs");
-        test_guard_pages(k);
-        std::puts("[3/5] PASS  PAGE_NOACCESS, canaries, 510 vector and tail masks, FFI gates");
-        test_ieee(k);
-        std::puts("[4/5] PASS  IEEE-754, condition-scaled dot bounds and bit-exact stable filtering");
-        test_abi(k);
-        std::puts("[5/5] PASS  Win64 nonvolatile registers and MXCSR");
-        if (review && !review_checks(dot, filter)) return 1;
+        const ExecutableUnit dot_unit = test_unit(dot);
+        std::vector<ExecutableUnit> filter_units;
+        for (const Example& f : filters) filter_units.push_back(test_unit(f));
+        std::puts("[2/6] PASS  validators, certificates, RX mappings and 8192 guarded decoder inputs (4 filter lowerings)");
+        for (const auto& u : filter_units) test_guard_pages(Kernels{dot_unit, u});
+        std::puts("[3/6] PASS  PAGE_NOACCESS, canaries, 510 vector and tail masks, FFI gates");
+        for (const auto& u : filter_units) test_ieee(Kernels{dot_unit, u});
+        std::puts("[4/6] PASS  IEEE-754, condition-scaled dot bounds and bit-exact stable filtering");
+        for (const auto& u : filter_units) test_abi(Kernels{dot_unit, u});
+        std::puts("[5/6] PASS  Win64 nonvolatile registers and MXCSR (every AOT regime entry)");
+        static constexpr const char* kNames[] = {"aot_default", "v01", "c1", "a1"};
+        for (size_t i = 0; i < filter_units.size(); ++i) test_regime_boundaries(filter_units[i], kNames[i]);
+        std::puts("[6/6] PASS  AOT regime boundaries: 15 N x out%64 in {0,32} x 6 selectivity patterns, PAGE_NOACCESS");
+        if (review && !review_checks(dot, filter, std::span<const Example>(filters))) return 1;
         return 0;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "FAIL  %s\n", e.what());

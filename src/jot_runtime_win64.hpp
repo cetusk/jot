@@ -483,11 +483,17 @@ public:
     }
 
     // Block-interleaved measurement: ~50 rounds; in every round each candidate (rotating
-    // start index) gets one untimed warm-up call followed by `samples/rounds` consecutive
-    // timed calls. Slow drift (shared-L3 traffic, clock changes) is spread evenly over all
-    // candidates, while each timed call still sees its own warm steady state.
+    // start index) is re-warmed with untimed calls for at least `rewarm_us` microseconds
+    // (and at least one call), followed by `samples/rounds` consecutive timed calls. Slow
+    // drift (shared-L3 traffic, clock changes) is spread evenly over all candidates, while
+    // each timed call still sees its own warm steady state. The time-based re-warm matters:
+    // after a scalar predecessor the 256-bit execution units need tens of microseconds to
+    // leave their power-gated / reduced-throughput state, which a single short warm-up call
+    // does not cover (measured: the same verified unit was 25% slower at L2 when timed right
+    // after the scalar MSVC baseline than when timed after another AVX2 kernel).
     std::vector<TimingStats> measure_interleaved(std::span<const std::function<void()>> fns, size_t samples,
-                                                 size_t warmup) const {
+                                                 size_t warmup, double rewarm_us = 250.0) const {
+        const uint64_t rewarm_ticks = static_cast<uint64_t>(rewarm_us * 1e3 * tsc_ghz_);
         const size_t k = fns.size();
         for (size_t i = 0; i < warmup; ++i) {
             for (const auto& f : fns) f();
@@ -500,7 +506,12 @@ public:
         for (size_t r = 0; r < rounds; ++r) {
             for (size_t j = 0; j < k; ++j) {
                 const size_t idx = (r + j) % k;
-                fns[idx]();  // re-warm after the previous candidate
+                // Re-warm after the previous candidate (time-based, untimed).
+                unsigned aux = 0;
+                const uint64_t w0 = begin(aux);
+                do {
+                    fns[idx]();
+                } while (end(aux) - w0 < rewarm_ticks);
                 for (size_t b = 0; b < block; ++b) {
                     unsigned a0 = 0, a1 = 0;
                     const uint64_t t0 = begin(a0);

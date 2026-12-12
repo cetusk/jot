@@ -8,7 +8,11 @@
 //     for 32B/64B loop-entry alignment, and the Silicon Provenance Map side-car.
 //   * Kernel templates (pure Win64 volatile-only leaf functions, zero stack traffic):
 //       dot_f32_raw          (rcx=N, rdx=A, r8=B, r9=&rodata)   -> xmm0
-//       filter_gt_f32_raw    (rcx=N, rdx=A, r8=out, r9=&ctx)    -> rax
+//       filter_gt_f32_raw    (rcx=N, rdx=A, r8=out, r9=&ctx)    -> rax, four lowerings:
+//         filter_gt_f32.lut_vpermps.masked_tail          v0.1 baseline (1x 8-float loop)
+//         filter_gt_f32.lut_vpermps.c1_unroll2_prefetch  C1: 2x + bounded out-prefetch regimes
+//         filter_gt_f32.lut_vpermps.a1_l1d_staging       A1: 4 KiB out-suffix staging + vmovaps flush
+//         filter_gt_f32.lut_vpermps.aot_regime           v0.1.1 default: bake-off winner plan
 //       probe_add_chain      (rcx=iters, rdx=addend)            -> rax  (runtime clock probe)
 //   * compile_unit(UnitIR): selects the template named by `uop.template(...)` in the
 //     @silicon block, checks that the IR's abi.reg_graph matches the template exactly,
@@ -22,6 +26,7 @@
 #include <format>
 #include <initializer_list>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -39,7 +44,8 @@ struct ProvenanceEntry {
 namespace x64 {
 
 enum Gp : uint8_t { RAX = 0, RCX, RDX, RBX, RSP, RBP, RSI, RDI, R8, R9, R10, R11, R12, R13, R14, R15 };
-enum class Cond : uint8_t { Z = 0x4, NZ = 0x5 };
+// Unsigned conditions (B/AE/BE/A) drive the AOT regime dispatch on N.
+enum class Cond : uint8_t { B = 0x2, AE = 0x3, Z = 0x4, NZ = 0x5, BE = 0x6, A = 0x7 };
 
 struct Mem {
     uint8_t base;
@@ -191,6 +197,13 @@ public:
         }
     }
 
+    // Unconditional relative jump: EB cb (short) / E9 cd (near).
+    void jmp(Label target, bool short_form, std::string desc) {
+        inst(std::move(desc));
+        u8(short_form ? 0xEB : 0xE9);
+        add_fixup(target, short_form ? 1 : 4);
+    }
+
     // Pads with Intel-recommended multi-byte NOPs until bytes.size() % boundary == 0.
     void align(size_t boundary, const std::string& why) {
         static constexpr uint8_t kNops[9][9] = {
@@ -273,6 +286,10 @@ public:
         b_.inst(std::format("vmovaps ymm{}, {}", d, x64::mem_text(m)));
         b_.vex(1, 0, false, true, 0x28, d, 0, RM::m(m));
     }
+    void vmovaps_store(Mem m, uint8_t s) {  // VEX.256.0F 29 /r (32B-aligned store, #GP otherwise)
+        b_.inst(std::format("vmovaps {}, ymm{}", x64::mem_text(m), s));
+        b_.vex(1, 0, false, true, 0x29, s, 0, RM::m(m));
+    }
     void vmovups_store(Mem m, uint8_t s) {
         b_.inst(std::format("vmovups {}, ymm{}", x64::mem_text(m), s));
         b_.vex(1, 0, false, true, 0x11, s, 0, RM::m(m));
@@ -293,6 +310,14 @@ public:
     void vmovd_from_gp32(uint8_t xmm, uint8_t gp) {
         b_.inst(std::format("vmovd xmm{}, {}", xmm, x64::kGp32[gp]));
         b_.vex(1, 1, false, false, 0x6E, xmm, 0, RM::r(gp));
+    }
+    void vmovq_from_gp64(uint8_t xmm, uint8_t gp) {  // VEX.128.66.0F.W1 6E /r
+        b_.inst(std::format("vmovq xmm{}, {}", xmm, x64::kGp64[gp]));
+        b_.vex(1, 1, true, false, 0x6E, xmm, 0, RM::r(gp));
+    }
+    void vmovq_to_gp64(uint8_t gp, uint8_t xmm) {  // VEX.128.66.0F.W1 7E /r
+        b_.inst(std::format("vmovq {}, xmm{}", x64::kGp64[gp], xmm));
+        b_.vex(1, 1, true, false, 0x7E, xmm, 0, RM::r(gp));
     }
     void vpbroadcastd(uint8_t ymm, uint8_t xmm) {
         b_.inst(std::format("vpbroadcastd ymm{}, xmm{}", ymm, xmm));
@@ -365,6 +390,28 @@ public:
         b_.legacy(std::nullopt, w64, {0x83}, digit, RM::r(d));
         b_.u8(uint8_t(imm));
     }
+    // Group-1 with imm32 (81 /digit id; sign-extended to 64 bits when w64).
+    void grp1_imm32(uint8_t digit, uint8_t d, int32_t imm, bool w64) {
+        static constexpr const char* kN[8] = {"add", "or", "adc", "sbb", "and", "sub", "xor", "cmp"};
+        b_.inst(std::format("{} {}, {}", kN[digit], w64 ? x64::kGp64[d] : x64::kGp32[d], imm));
+        b_.legacy(std::nullopt, w64, {0x81}, digit, RM::r(d));
+        b_.u32(uint32_t(imm));
+    }
+    void mov_r32_imm32(uint8_t d, uint32_t imm) {  // B8+rd id (zero-extends into the 64-bit register)
+        b_.inst(std::format("mov {}, {}", x64::kGp32[d], imm));
+        if (d >= 8) b_.u8(0x41);
+        b_.u8(uint8_t(0xB8 + (d & 7)));
+        b_.u32(imm);
+    }
+    void test_ri32(uint8_t d, uint32_t imm) {  // F7 /0 id
+        b_.inst(std::format("test {}, {}", x64::kGp32[d], imm));
+        b_.legacy(std::nullopt, false, {0xF7}, 0, RM::r(d));
+        b_.u32(imm);
+    }
+    void prefetcht0(Mem m) {  // 0F 18 /1 (hint: never faults, never writes)
+        b_.inst(std::format("prefetcht0 {}", x64::mem_text(m)));
+        b_.legacy(std::nullopt, false, {0x0F, 0x18}, 1, RM::m(m));
+    }
     void shr_ri64(uint8_t d, uint8_t imm) {
         b_.inst(std::format("shr {}, {}", x64::kGp64[d], imm));
         b_.legacy(std::nullopt, true, {0xC1}, 5, RM::r(d));
@@ -402,6 +449,12 @@ private:
 // =====================================================================================
 // Compiled kernel + templates
 // =====================================================================================
+struct RegimeLoop {
+    std::string name;
+    size_t offset = 0;
+    size_t bytes = 0;
+};
+
 struct CompiledKernel {
     std::string unit_name;
     std::string template_name;
@@ -410,6 +463,8 @@ struct CompiledKernel {
     std::vector<ProvenanceEntry> provenance;
     size_t hot_loop_offset = 0;
     size_t hot_loop_bytes = 0;
+    std::vector<RegimeLoop> loops;  // every DSB-aligned loop of the unit (regime kernels)
+    std::string regime_plan;        // human-readable AOT regime table (regime kernels)
 };
 
 namespace templates {
@@ -616,6 +671,396 @@ inline CompiledKernel filter_gt_f32(size_t loop_align) {
     return k;
 }
 
+// =====================================================================================
+// filter_gt_f32 v0.1.1: AOT regime dispatch inside ONE verified unit
+// =====================================================================================
+// Same ABI and register contract as v0.1 (kFilterAbi): GP {rax, rcx, rdx, r8..r11},
+// vector {ymm0..ymm5}; volatile-only leaf, zero stack traffic, ends in vzeroupper; ret.
+//
+// The unit branches once on N (unsigned compares against AOT thresholds) into one of the
+// following regime strategies, all of which converge on a shared cleanup:
+//
+//   Direct        2x-unrolled 16-float LUT/vpermps loop, unaligned vmovups straight to out.
+//   Prefetch(D)   same body + prefetcht0 [r8 + D]; runs (N-128)/16 iterations, so the last
+//                 8 x 16 = 128 floats always go through the non-prefetch loop and the
+//                 prefetched address r8 + D (D <= 512 B = 128 floats) is strictly inside
+//                 out[0..N): cnt + D/4 <= i + 128 < N on every prefetching iteration.
+//   Staging      (A1) output-suffix L1D-hot staging: scratch = (out + 4N - 4096) & -64
+//                 lies inside out[0..N). Tiles of 1008 floats (63 x 16) are compacted into
+//                 scratch, then flushed to out with 32B-aligned vmovaps (4 x 32B bursts +
+//                 32B singles); the < 8 float remainder is carried to scratch[0..7]. Runs
+//                 while remaining >= 2048, so every flushed byte lies below the scratch:
+//                 flush_end <= cnt <= i <= N - 1040 < scratch index >= N - 1039.
+//
+//   shared cleanup: Direct loop over remaining/16, one 8-float chunk if (remaining & 8),
+//                   then the v0.1 vmaskmovps masked tail (1..7) -> rax = count.
+//
+// Register map: rcx = remaining floats (N mod 16 invariant: every regime consumes
+// multiples of 16), rdx = A cursor, r8 = out cursor, r10 = rodata, r11 = loop counter
+// (staging: scratch write cursor), r9 = 2nd mask (staging: tile counter), rax = mask.
+// out_start lives in xmm4 (vmovq) while the loops run; staging parks it in xmm3 and keeps
+// scratch_base in xmm4, restoring out_start to xmm4 before the shared cleanup.
+namespace filter_regime {
+
+enum class Strategy : uint8_t { Direct, Prefetch256, Prefetch512, Staging };
+
+struct Range {
+    uint64_t max_n;  // inclusive upper bound of N for this regime (last range: UINT64_MAX)
+    Strategy strategy;
+};
+
+inline constexpr uint64_t kStagingMinN = 2048;  // remaining >= 2048 keeps flushes below the scratch
+inline constexpr int32_t kStagingTile = 1008;   // 63 x 16 floats per staging tile
+inline constexpr uint32_t kStagingIters = 63;
+
+inline const char* strategy_name(Strategy s) {
+    switch (s) {
+        case Strategy::Direct: return "direct_2x";
+        case Strategy::Prefetch256: return "direct_2x+prefetcht0[out+256]";
+        case Strategy::Prefetch512: return "direct_2x+prefetcht0[out+512]";
+        case Strategy::Staging: return "l1d_suffix_staging+aligned_flush";
+    }
+    return "?";
+}
+
+}  // namespace filter_regime
+
+// Emits one 2x-unrolled 16-float block (pure Win64 volatile registers, ymm0..ymm3 work).
+inline void emit_filter_block16(CodeBuffer& b, Asm& a, int32_t prefetch_disp, CodeBuffer::Label loop) {
+    using namespace x64;
+    constexpr uint8_t kCmpGtOq = 0x1E;
+    const int32_t lut = abi::kLutOffset;
+    if (prefetch_disp != 0) {
+        b.context(std::format("hint.prefetch_t0(out, %cnt + {})", prefetch_disp / 4),
+                  "proof.affine_bounds(%cnt + D/4 < N): prefetch only while %i + 2*W + 128 <= N (never faults, never writes)");
+        a.prefetcht0(Mem{R8, -1, 1, prefetch_disp});
+    }
+    b.context("wave.loop %i: %m0,%m1 = ctrl.select(cmp_gt_oq(load(A,%i | %i+W), thr))",
+              "proof.affine_bounds(%i + 2*W - 1 < N); ensures result == count(A[i] > thr)");
+    a.vmovaps_load(0, Mem{RDX, -1, 1, 0});
+    a.vmovaps_load(1, Mem{RDX, -1, 1, 32});
+    a.vcmpps(2, 0, 5, kCmpGtOq);
+    a.vcmpps(3, 1, 5, kCmpGtOq);
+    a.vmovmskps(RAX, 2);
+    a.vmovmskps(R9, 3);
+    b.context("wave.loop %i: compress(load(A,%i | %i+W), %m0 | %m1) via 2KB L1D LUT + vpermps",
+              "ensures prefix(out, result) == stable_compact(A, A[i] > thr)");
+    a.vpmovzxbd(2, Mem{R10, RAX, 8, lut});
+    a.vpmovzxbd(3, Mem{R10, R9, 8, lut});
+    a.vpermps(0, 2, 0);
+    a.vpermps(1, 3, 1);
+    a.popcnt_r32(RAX, RAX);
+    a.popcnt_r32(R9, R9);
+    b.context("wave.loop %i: store(out, %cnt, ...); store(out, %cnt + popcnt(%m0), ...) unmasked 32B",
+              "proof.affine_bounds(%cnt + 2*W - 1 < N) from proof.invariant(%cnt <= %i)");
+    a.vmovups_store(Mem{R8, -1, 1, 0}, 0);
+    a.vmovups_store(Mem{R8, RAX, 4, 0}, 1);
+    b.context("wave.loop %i: %cnt += popcnt(%m0) + popcnt(%m1); %i += 2*W", "proof.terminates(steps = N / (2*W))");
+    a.add_rr64(RAX, R9);
+    a.lea_r64(R8, Mem{R8, RAX, 4, 0});
+    a.grp1_imm8(0, RDX, 64, true);
+    a.dec_r(R11, true);
+    b.jcc(Cond::NZ, loop, true, "jnz .loop16");
+}
+
+inline CompiledKernel filter_gt_f32_regime(size_t loop_align, std::span<const filter_regime::Range> plan) {
+    using namespace x64;
+    using filter_regime::Strategy;
+    if (plan.empty() || plan.back().max_n != UINT64_MAX) throw std::logic_error("regime plan must cover all N");
+    if (plan.front().strategy != Strategy::Direct) throw std::logic_error("first regime must be Direct");
+    for (size_t r = 1; r < plan.size(); ++r) {
+        const uint64_t lo = plan[r - 1].max_n + 1;
+        if (plan[r].max_n <= plan[r - 1].max_n) throw std::logic_error("regime bounds must increase");
+        if (plan[r - 1].max_n > 0x7FFFFFFFull) throw std::logic_error("regime bound exceeds imm32");
+        if (plan[r].strategy == Strategy::Staging && lo < filter_regime::kStagingMinN) {
+            throw std::logic_error("staging regime needs N >= 2048");
+        }
+        if ((plan[r].strategy == Strategy::Prefetch256 || plan[r].strategy == Strategy::Prefetch512) && lo < 256) {
+            throw std::logic_error("prefetch regime needs N >= 256");
+        }
+    }
+
+    CodeBuffer b;
+    Asm a(b);
+    constexpr uint8_t kCmpGtOq = 0x1E;
+    const int32_t lut = abi::kLutOffset;
+    std::vector<RegimeLoop> loops;
+    auto done = b.new_label(), direct_setup = b.new_label(), direct_loop = b.new_label(), odd8 = b.new_label(),
+         tail = b.new_label(), finish = b.new_label();
+    std::vector<CodeBuffer::Label> regime_entry;
+    for (const auto& r : plan) regime_entry.push_back(r.strategy == Strategy::Direct ? direct_setup : b.new_label());
+
+    // ---- prologue ---------------------------------------------------------------------
+    b.context("ret 0 when N == 0", "axiom.grounding oracle: spec(0,A,out,thr) == 0 (A, out untouched)");
+    a.xor_rr32(RAX, RAX);
+    a.test_rr64(RCX, RCX);
+    b.jcc(Cond::Z, done, false, "jz .done");
+    b.context("broadcast(thr); bind rodata; park out_start", "abi.reg_graph ctx=>r9 {thr@0, rodata@8}; out_start => xmm4");
+    a.vbroadcastss(5, Mem{R9, -1, 1, 0});
+    a.mov_r64_mem(R10, Mem{R9, -1, 1, 8});
+    a.vmovq_from_gp64(4, R8);
+
+    // ---- AOT regime dispatch (unsigned compares on N) -------------------------------------
+    b.context("regime.aot(N): select strategy by AOT-specialised N thresholds", "wave.regime: one verified unit, all paths converge");
+    for (size_t r = 0; r + 1 < plan.size(); ++r) {
+        a.grp1_imm32(7, RCX, int32_t(plan[r].max_n), true);
+        b.jcc(Cond::BE, regime_entry[r], false, std::format("jbe .regime{}", r));
+    }
+    // Non-direct regimes are emitted widest-first, so the last regime is the fall-through.
+    if (plan.back().strategy == Strategy::Direct) b.jmp(direct_setup, false, "jmp .direct_setup");
+
+    // ---- non-direct regimes ------------------------------------------------------------------
+    for (size_t r = plan.size() - 1; r >= 1; --r) {
+        const Strategy st = plan[r].strategy;
+        if (st == Strategy::Direct) continue;
+        if (st == Strategy::Prefetch256 || st == Strategy::Prefetch512) {
+            const int32_t disp = st == Strategy::Prefetch256 ? 256 : 512;
+            auto loop = b.new_label();
+            b.bind(regime_entry[r]);
+            b.context("wave.loop %i (prefetch window): steps = (N - 128) / (2*W)",
+                      "proof.terminates(steps = N / (2*W)); last 128 floats reserved for the non-prefetch loop");
+            a.lea_r64(R11, Mem{RCX, -1, 1, -128});
+            a.shr_ri64(R11, 4);
+            b.align(loop_align, "code.dsb_align: prefetch regime loop entry");
+            b.bind(loop);
+            const size_t start = b.bytes.size();
+            emit_filter_block16(b, a, disp, loop);
+            loops.push_back(RegimeLoop{std::format("loop16.prefetch{}", disp), start, b.bytes.size() - start});
+            b.context("wave.loop %i: remaining 8 x 2W floats without prefetch", "proof.terminates(steps = 8)");
+            a.mov_r32_imm32(R11, 8);
+            b.jmp(direct_loop, false, "jmp .direct_loop");
+            continue;
+        }
+        // ---- Staging (A1) -------------------------------------------------------------------
+        auto tile = b.new_label(), stage = b.new_label(), f128 = b.new_label(), f32 = b.new_label(),
+             f32loop = b.new_label(), carry = b.new_label();
+        b.bind(regime_entry[r]);
+        b.context("staging: scratch = align_down(out + 4N - 4096, 64)  (output suffix, L1D hot)",
+                  "proof.affine_bounds(scratch + 4096 - 1 < out + 4N): scratch is inside out[0..N); out_start => xmm3, scratch => xmm4");
+        a.vmovq_from_gp64(3, R8);
+        a.lea_r64(R11, Mem{R8, RCX, 4, -4096});
+        a.grp1_imm8(4, R11, -64, true);
+        a.vmovq_from_gp64(4, R11);
+        b.bind(tile);
+        b.context("staging tile: 63 x 2W floats compacted into scratch", "proof.terminates(steps = 63)");
+        a.mov_r32_imm32(R9, filter_regime::kStagingIters);
+        b.align(loop_align, "code.dsb_align: staging loop entry");
+        b.bind(stage);
+        const size_t start = b.bytes.size();
+        b.context("staging %i: compress(load(A,%i), %m0) -> scratch[%s]",
+                  "proof.affine_bounds(%s + W - 1 < 1015): scratch writes stay below scratch + 4060 B");
+        a.vmovaps_load(0, Mem{RDX, -1, 1, 0});
+        a.vmovaps_load(1, Mem{RDX, -1, 1, 32});
+        a.vcmpps(2, 0, 5, kCmpGtOq);
+        a.vmovmskps(RAX, 2);
+        a.vpmovzxbd(2, Mem{R10, RAX, 8, lut});
+        a.vpermps(0, 2, 0);
+        a.vmovups_store(Mem{R11, -1, 1, 0}, 0);
+        a.popcnt_r32(RAX, RAX);
+        a.lea_r64(R11, Mem{R11, RAX, 4, 0});
+        b.context("staging %i: compress(load(A,%i+W), %m1) -> scratch[%s]", "ensures prefix(out, result) == stable_compact(A, A[i] > thr)");
+        a.vcmpps(2, 1, 5, kCmpGtOq);
+        a.vmovmskps(RAX, 2);
+        a.vpmovzxbd(2, Mem{R10, RAX, 8, lut});
+        a.vpermps(1, 2, 1);
+        a.vmovups_store(Mem{R11, -1, 1, 0}, 1);
+        a.popcnt_r32(RAX, RAX);
+        a.lea_r64(R11, Mem{R11, RAX, 4, 0});
+        a.grp1_imm8(0, RDX, 64, true);
+        a.dec_r(R9, false);
+        b.jcc(Cond::NZ, stage, true, "jnz .stage");
+        loops.push_back(RegimeLoop{"loop16.staging", start, b.bytes.size() - start});
+
+        b.context("flush: 128B bursts scratch -> out (32B-aligned vmovaps)",
+                  "proof.align(out_cursor, 32): out_start 32B-aligned, advances by 32B multiples; flush_end <= %cnt <= %i < scratch");
+        a.vmovq_to_gp64(RAX, 4);
+        a.mov_rr64(R9, R11);
+        a.sub_rr64(R9, RAX);
+        a.shr_ri64(R9, 7);
+        b.jcc(Cond::Z, f32, true, "jz .flush32");
+        b.bind(f128);
+        a.vmovaps_load(0, Mem{RAX, -1, 1, 0});
+        a.vmovaps_store(Mem{R8, -1, 1, 0}, 0);
+        a.vmovaps_load(1, Mem{RAX, -1, 1, 32});
+        a.vmovaps_store(Mem{R8, -1, 1, 32}, 1);
+        a.vmovaps_load(2, Mem{RAX, -1, 1, 64});
+        a.vmovaps_store(Mem{R8, -1, 1, 64}, 2);
+        a.vmovaps_load(0, Mem{RAX, -1, 1, 96});
+        a.vmovaps_store(Mem{R8, -1, 1, 96}, 0);
+        a.grp1_imm8(5, RAX, -128, true);
+        a.grp1_imm8(5, R8, -128, true);
+        a.dec_r(R9, true);
+        b.jcc(Cond::NZ, f128, true, "jnz .flush128");
+        b.bind(f32);
+        b.context("flush: 32B singles scratch -> out (32B-aligned vmovaps)", "proof.align(out_cursor, 32)");
+        a.mov_rr64(R9, R11);
+        a.sub_rr64(R9, RAX);
+        a.shr_ri64(R9, 5);
+        b.jcc(Cond::Z, carry, true, "jz .carry");
+        b.bind(f32loop);
+        a.vmovaps_load(0, Mem{RAX, -1, 1, 0});
+        a.vmovaps_store(Mem{R8, -1, 1, 0}, 0);
+        a.grp1_imm8(0, RAX, 32, true);
+        a.grp1_imm8(0, R8, 32, true);
+        a.dec_r(R9, true);
+        b.jcc(Cond::NZ, f32loop, true, "jnz .flush32");
+        b.bind(carry);
+        b.context("carry: scratch[0..7] = scratch[flushed .. flushed + 8)  (< 8 live floats)",
+                  "proof.affine_bounds(flushed + W - 1 < 1023): carry read stays inside scratch");
+        a.vmovaps_load(0, Mem{RAX, -1, 1, 0});
+        a.vmovq_to_gp64(R9, 4);
+        a.vmovaps_store(Mem{R9, -1, 1, 0}, 0);
+        a.sub_rr64(R11, RAX);
+        a.add_rr64(R11, R9);
+        b.context("staging: remaining -= 1008; continue while remaining >= 2048",
+                  "proof.terminates(steps = N / 1008); proof.invariant(remaining mod 16 == N mod 16)");
+        a.grp1_imm32(5, RCX, filter_regime::kStagingTile, true);
+        a.grp1_imm32(7, RCX, int32_t(filter_regime::kStagingMinN), true);
+        b.jcc(Cond::AE, tile, false, "jae .tile");
+        b.context("drain carry: out[cursor .. cursor + 8) = scratch[0..7]; cursor += carry",
+                  "proof.affine_bounds(%cnt + W - 1 < N): cursor + 8 <= %cnt + 8 <= %i + 8 < N; scratch dead afterwards");
+        a.vmovq_to_gp64(R9, 4);
+        a.vmovaps_load(0, Mem{R9, -1, 1, 0});
+        a.vmovaps_store(Mem{R8, -1, 1, 0}, 0);
+        a.sub_rr64(R11, R9);
+        a.add_rr64(R8, R11);
+        b.context("staging -> direct cleanup: out_start => xmm4", "abi: out_start preserved for result");
+        a.vmovq_to_gp64(R11, 3);
+        a.vmovq_from_gp64(4, R11);
+        b.jmp(direct_setup, false, "jmp .direct_setup");
+    }
+
+    // ---- shared cleanup: direct 2x loop ---------------------------------------------------
+    b.bind(direct_setup);
+    b.context("wave.loop %i: steps = remaining / (2*W)", "proof.terminates(steps = N / (2*W))");
+    a.mov_rr64(R11, RCX);
+    a.shr_ri64(R11, 4);
+    b.jcc(Cond::Z, odd8, false, "jz .odd8");
+    b.align(loop_align, "code.dsb_align: direct loop entry");
+    b.bind(direct_loop);
+    const size_t dstart = b.bytes.size();
+    emit_filter_block16(b, a, 0, direct_loop);
+    loops.insert(loops.begin(), RegimeLoop{"loop16.direct", dstart, b.bytes.size() - dstart});
+
+    // ---- one 8-float chunk ---------------------------------------------------------------------
+    b.bind(odd8);
+    b.context("odd chunk: if (remaining & W) one W-float block", "proof.affine_bounds(align_down(N, 2*W) + W - 1 < N)");
+    a.test_ri32(RCX, 8);
+    b.jcc(Cond::Z, tail, true, "jz .tail");
+    a.vmovaps_load(0, Mem{RDX, -1, 1, 0});
+    a.vcmpps(1, 0, 5, kCmpGtOq);
+    a.vmovmskps(RAX, 1);
+    a.vpmovzxbd(2, Mem{R10, RAX, 8, lut});
+    a.vpermps(3, 2, 0);
+    a.vmovups_store(Mem{R8, -1, 1, 0}, 3);
+    a.popcnt_r32(RAX, RAX);
+    a.lea_r64(R8, Mem{R8, RAX, 4, 0});
+    a.grp1_imm8(0, RDX, 32, true);
+
+    // ---- v0.1 masked tail ------------------------------------------------------------------------
+    b.bind(tail);
+    b.context("%r = lane_lt(iota<W>, N mod W); restore out_start", "proof.affine_bounds(masked(%r, align_down(N,W)+lane) < N)");
+    a.vmovq_to_gp64(R11, 4);
+    a.grp1_imm8(4, RCX, 7, false);
+    b.jcc(Cond::Z, finish, true, "jz .finish");
+    a.vmovd_from_gp32(4, RCX);
+    a.vpbroadcastd(4, 4);
+    a.vpcmpgtd(4, 4, RM::m(Mem{R10, -1, 1, abi::kIotaOffset}));
+    b.context("masked_load(A, align_down(N,W), %r)  [fault-suppressed vmaskmovps]", "region<f32,N>: zero bytes read past A[N-1]");
+    a.vmaskmovps_load(0, 4, Mem{RDX, -1, 1, 0});
+    b.context("%m = and(%r, cmp_gt_oq(...))", "ensures result == count(A[i] > thr) (masked lanes excluded)");
+    a.vcmpps(1, 0, 5, kCmpGtOq);
+    a.vmovmskps(RAX, 1);
+    a.vmovmskps(R9, 4);
+    a.and_rr32(RAX, R9);
+    b.context("compress(masked A, %m)", "ensures prefix(out, result) == stable_compact(A, A[i] > thr)");
+    a.vpmovzxbd(2, Mem{R10, RAX, 8, lut});
+    a.vpermps(3, 2, 0);
+    a.popcnt_r32(RAX, RAX);
+    b.context("masked_store(out, %cnt, lane_lt(iota<W>, popcnt(%m)))",
+              "proof.affine_bounds(masked(..., %cnt + lane) < N): zero bytes written past out[cnt+k-1]");
+    a.vmovd_from_gp32(4, RAX);
+    a.vpbroadcastd(4, 4);
+    a.vpcmpgtd(4, 4, RM::m(Mem{R10, -1, 1, abi::kIotaOffset}));
+    a.vmaskmovps_store(Mem{R8, -1, 1, 0}, 4, 3);
+    a.lea_r64(R8, Mem{R8, RAX, 4, 0});
+
+    b.bind(finish);
+    b.context("return %cnt", "ensures result == count(i in 0..N: A[i] > thr)");
+    a.mov_rr64(RAX, R8);
+    a.sub_rr64(RAX, R11);
+    a.shr_ri64(RAX, 2);
+
+    b.bind(done);
+    b.context("return", "proof.hazard_free(vzeroupper_before_ret)");
+    a.vzeroupper();
+    a.ret();
+    b.finalize();
+
+    CompiledKernel k;
+    k.abi = abi::KernelAbi::FilterGtF32;
+    k.code = std::move(b.bytes);
+    k.provenance = std::move(b.provenance);
+    // Hot loop = the loop of the widest regime (last range); the direct loop when single-regime.
+    const RegimeLoop* hot = &loops.front();
+    for (const RegimeLoop& l : loops) {
+        if ((plan.back().strategy == Strategy::Staging && l.name == "loop16.staging") ||
+            (plan.back().strategy == Strategy::Prefetch512 && l.name == "loop16.prefetch512") ||
+            (plan.back().strategy == Strategy::Prefetch256 && l.name == "loop16.prefetch256")) {
+            hot = &l;
+        }
+    }
+    k.hot_loop_offset = hot->offset;
+    k.hot_loop_bytes = hot->bytes;
+    k.loops = std::move(loops);
+    uint64_t lo = 0;
+    for (const auto& r : plan) {
+        if (!k.regime_plan.empty()) k.regime_plan += "; ";
+        k.regime_plan += r.max_n == UINT64_MAX ? std::format("N>={}: {}", lo, filter_regime::strategy_name(r.strategy))
+                                               : std::format("N={}..{}: {}", lo, r.max_n, filter_regime::strategy_name(r.strategy));
+        lo = r.max_n + 1;
+    }
+    return k;
+}
+
+// Regime plans (AOT thresholds on N).
+namespace filter_plans {
+using filter_regime::Range;
+using filter_regime::Strategy;
+// C1: 2x unrolled direct + bounded output prefetch.
+inline constexpr Range kC1[] = {{7168, Strategy::Direct}, {196608, Strategy::Prefetch256}, {UINT64_MAX, Strategy::Prefetch512}};
+// A1: output-suffix 4 KiB L1D-hot staging + 128B/32B aligned vmovaps flush.
+inline constexpr Range kA1[] = {{2047, Strategy::Direct}, {UINT64_MAX, Strategy::Staging}};
+// AOT default (v0.1.1): the empirically fastest TCB-verified regime combination, measured
+// on Golden Cove (i7-12700K P-core: 48 KiB L1D, 1.25 MiB L2) with block-interleaved timing:
+//   N <= 4096      direct 2x        A + out fit L1D; prefetch measured neutral up to N = 5120
+//   N <= 196608    2x + prefetch256 out streams from L2: 1.5x faster than direct at 50%
+//                                   selectivity from N = 16K up; break-even (geomean over
+//                                   10/50/90%) at 196608, prefetch measured ahead from N = 6144
+//   N >  196608    direct 2x        L2 overflows: prefetcht0 competes with demand misses for
+//                                   L1D fill buffers (prefetch256/512 lose up to 1.24x at L3)
+// A1 staging never won outside L3 at 50% (where plain direct 2x is within 1%).
+inline constexpr Range kAot[] = {{4096, Strategy::Direct}, {196608, Strategy::Prefetch256}, {UINT64_MAX, Strategy::Direct}};
+}  // namespace filter_plans
+
+// Template registry for every filter_gt_f32 lowering (all share kFilterAbi).
+inline constexpr std::string_view kFilterV01 = "filter_gt_f32.lut_vpermps.masked_tail";
+inline constexpr std::string_view kFilterC1 = "filter_gt_f32.lut_vpermps.c1_unroll2_prefetch";
+inline constexpr std::string_view kFilterA1 = "filter_gt_f32.lut_vpermps.a1_l1d_staging";
+inline constexpr std::string_view kFilterAot = "filter_gt_f32.lut_vpermps.aot_regime";
+
+inline CompiledKernel filter_gt_f32_c1(size_t loop_align) { return filter_gt_f32_regime(loop_align, filter_plans::kC1); }
+inline CompiledKernel filter_gt_f32_a1(size_t loop_align) { return filter_gt_f32_regime(loop_align, filter_plans::kA1); }
+inline CompiledKernel filter_gt_f32_aot(size_t loop_align) { return filter_gt_f32_regime(loop_align, filter_plans::kAot); }
+
+inline std::optional<CompiledKernel> filter_template(std::string_view name, size_t loop_align) {
+    if (name == kFilterV01) return filter_gt_f32(loop_align);
+    if (name == kFilterC1) return filter_gt_f32_c1(loop_align);
+    if (name == kFilterA1) return filter_gt_f32_a1(loop_align);
+    if (name == kFilterAot) return filter_gt_f32_aot(loop_align);
+    return std::nullopt;
+}
+
 // probe_add_chain: rcx=iters (>0), rdx=addend -> rax. 32 dependent 1-cycle adds per
 // iteration: elapsed core cycles == 32 * iters (used by the runtime clock self-monitor).
 inline CompiledKernel probe_add_chain() {
@@ -686,12 +1131,12 @@ inline std::expected<CompiledKernel, std::string> compile_unit(const UnitIR& ir)
             }
             k = templates::dot_f32(align);
             expected_abi = templates::kDotAbi;
-        } else if (tmpl == "filter_gt_f32.lut_vpermps.masked_tail") {
+        } else if (auto fk = templates::filter_template(tmpl, align)) {
             if (fp_mode != "fp.mode(strict_ieee, ftz_daz=off)" && fp_mode != "fp.mode(bounded_reassoc, ftz_daz=off)") {
                 return std::unexpected(std::format("template '{}' leaves MXCSR untouched: requires ftz_daz=off, IR has '{}'",
                                                    tmpl, fp_mode));
             }
-            k = templates::filter_gt_f32(align);
+            k = std::move(*fk);
             expected_abi = templates::kFilterAbi;
         } else {
             return std::unexpected(std::format("unknown uop.template '{}'", tmpl));

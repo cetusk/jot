@@ -1,0 +1,65 @@
+@unit filter_gt_f32_c1
+@cap.grant(none)
+@axiom spec(N:u64, A:region<f32,N>, out:region_mut<f32,N>, thr:f32) -> u64 {
+  fp.mode(strict_ieee, ftz_daz=off)
+  axiom.grounding(dim: result -> elements, monotone: thr1 <= thr2 => spec(N,A,out,thr2) <= spec(N,A,out,thr1), oracle: spec(0,A,out,thr) == 0)
+  req region.disjoint(A, out)
+  req proof.align(A, 32)
+  req proof.align(out, 32)
+  req proof.size(N <= u64_max / 4)
+  ensures result == count(i in 0..N: A[i] > thr)
+  ensures prefix(out, result) == stable_compact(A, i in 0..N: A[i] > thr)
+  ensures writes(out) subset_of out[0 .. N)
+}
+@topology topo(N, A, out) {
+  tier.residency(A, l1_stream)
+  tier.residency(out, l1_stream)
+  tier.residency(compress_lut, l1_hot)
+  layout.synthesize(A, contiguous<align=32>)
+  layout.synthesize(out, contiguous<align=32>)
+  arena.rodata(compress_lut: u8[256][8], lane_iota: i32[8])
+  core.pin(pcore, efficiency_class > 0)
+}
+@wave pipe<W=8>(N, A, out, thr) verifies_algebraic(spec) {
+  %cnt:u64 = 0
+  regime.aot(N) {
+    regime(N <= 7168, direct)
+    regime(7168 < N <= 196608, prefetch_t0(out, %cnt + 64))
+    regime(196608 < N, prefetch_t0(out, %cnt + 128))
+  }
+  wave.loop iv(%i = 0 .. align_down(N, 2*W) step 2*W) unroll(2) {
+    proof.terminates(steps = N / (2*W))
+    proof.invariant(%cnt <= %i)
+    proof.affine_bounds(%i + 2*W - 1 < N)
+    proof.affine_bounds(%cnt + 2*W - 1 < N)
+    hint.prefetch_t0(out, %cnt + regime.distance) when(%i + 2*W + 128 <= N) {
+      proof.affine_bounds(%cnt + 128 < N)
+    }
+    %m0:mask<W> = ctrl.select(cmp_gt_oq(load(A, %i), broadcast(thr)))
+    %m1:mask<W> = ctrl.select(cmp_gt_oq(load(A, %i + W), broadcast(thr)))
+    store(out, %cnt, compress(load(A, %i), %m0))
+    store(out, %cnt + popcnt(%m0), compress(load(A, %i + W), %m1))
+    %cnt = %cnt + popcnt(%m0) + popcnt(%m1)
+  }
+  wave.if(N mod (2*W) >= W) {
+    proof.affine_bounds(align_down(N, 2*W) + W - 1 < N)
+    %m:mask<W> = ctrl.select(cmp_gt_oq(load(A, align_down(N, 2*W)), broadcast(thr)))
+    store(out, %cnt, compress(load(A, align_down(N, 2*W)), %m))
+    %cnt = %cnt + popcnt(%m)
+  }
+  %r:mask<W> = lane_lt(iota<W>, N mod W)
+  proof.affine_bounds(masked(%r, align_down(N, W) + lane) < N)
+  %m:mask<W> = and(%r, ctrl.select(cmp_gt_oq(masked_load(A, align_down(N, W), %r), broadcast(thr))))
+  %s:mask<W> = lane_lt(iota<W>, popcnt(%m))
+  proof.affine_bounds(masked(%s, %cnt + lane) < N)
+  masked_store(out, %cnt, %s, compress(masked_load(A, align_down(N, W), %r), %m))
+  return %cnt + popcnt(%m)
+}
+@silicon[x86_64.avx2_golden_cove] lowers(pipe<W=8>) verifies_hybrid(spec) {
+  abi.reg_graph in(N=>rcx, A=>rdx, out=>r8, ctx=>r9) out(count=>rax) clobber(rax, rcx, rdx, r8, r9, r10, r11, ymm0..ymm5) preserve(win64_nonvolatile)
+  code.dsb_align(64)
+  uop.template(filter_gt_f32.lut_vpermps.c1_unroll2_prefetch)
+  uop.regime_spill(out_start=>xmm4 via vmovq)
+  uop.port_bind(loop16: 2 x load(P2|P3), 2 x vcmpps(P01), 2 x vmovmskps(P0), 2 x lut_load(P2|P3), 2 x vpermps(P5), 2 x store(P4|P9, P7|P8), 2 x popcnt(P1), prefetcht0(P2|P3), add+lea(P15), fused_dec_jnz(P06))
+  proof.hazard_free(no_syscall, no_rowhammer, no_evex, no_indirect_branch, vzeroupper_before_ret, wx_cfi)
+}
