@@ -97,12 +97,13 @@ public:
             case K::ClampSumF32:
             case K::SpmvCsrF32:
             case K::WaveGeneric:
-                return !cert.uses_spill_frame && has_ir ? nullptr
-                                                        : "leaf ABI requires an IR-bound certificate without a spill frame";
+                if (cert.uses_spill_frame || !has_ir) return "leaf ABI requires an IR-bound certificate without a spill frame";
+                return abi_store_mismatch(cert, kind);
             case K::GemmMicro6x16F32:
-                return cert.uses_spill_frame && cert.writes_memory && has_ir
-                           ? nullptr
-                           : "GEMM ABI requires an IR-bound, memory-writing spill-frame certificate";
+                if (!(cert.uses_spill_frame && cert.writes_memory && has_ir)) {
+                    return "GEMM ABI requires an IR-bound, memory-writing spill-frame certificate";
+                }
+                return abi_store_mismatch(cert, kind);
         }
         return "unknown kernel ABI";
     }
@@ -301,6 +302,23 @@ private:
 };
 
 // =====================================================================================
+// ScopedFtzDazOff -- RAII fp.mode(ftz_daz=off) for the current thread
+// =====================================================================================
+// Saves this thread's MXCSR, clears FTZ (bit 15) and DAZ (bit 6), and restores the saved MXCSR
+// (sticky status flags included) on scope exit. Used on persistent worker threads, whose MXCSR is
+// whatever an earlier job left there, before entering an IR unit that declares ftz_daz=off.
+class ScopedFtzDazOff {
+public:
+    ScopedFtzDazOff() noexcept : saved_(_mm_getcsr()) { _mm_setcsr(saved_ & ~0x8040u); }
+    ~ScopedFtzDazOff() { _mm_setcsr(saved_); }
+    ScopedFtzDazOff(const ScopedFtzDazOff&) = delete;
+    ScopedFtzDazOff& operator=(const ScopedFtzDazOff&) = delete;
+
+private:
+    unsigned saved_;
+};
+
+// =====================================================================================
 // PcorePinGuard
 // =====================================================================================
 class PcorePinGuard {
@@ -426,6 +444,12 @@ inline std::expected<void, std::string> check_region(const char* name, const voi
     return {};
 }
 
+// fp.mode(.., ftz_daz=off): MXCSR.FTZ (bit 15) and MXCSR.DAZ (bit 6) must both be clear. Every IR
+// unit declares ftz_daz=off, so a caller thread with FTZ/DAZ set would silently flush subnormal
+// inputs / results the certificates prove exact (or bounded): the gates refuse such callers.
+inline bool mxcsr_ftz_daz_off() noexcept { return (_mm_getcsr() & 0x8040u) == 0; }
+inline constexpr const char* kFtzDazRejected = "ffi.ingress_gate: MXCSR FTZ/DAZ set (fp.mode ftz_daz=off)";
+
 inline bool disjoint(const void* x, const void* y, uint64_t n) {
     const uintptr_t a0 = reinterpret_cast<uintptr_t>(x), b0 = reinterpret_cast<uintptr_t>(y);
     const uintptr_t a1 = a0 + n * 4u, b1 = b0 + n * 4u;
@@ -441,6 +465,7 @@ inline std::expected<float, std::string> ffi_call_dot_f32(const ExecutableUnit& 
         return std::unexpected(std::string("ffi.ingress_gate: unit is not a verified dot_f32 unit"));
     }
     if (N > UINT64_MAX / 4) return std::unexpected(std::string("ffi.ingress_gate: N > UINT64_MAX/4"));
+    if (!ffi_detail::mxcsr_ftz_daz_off()) return std::unexpected(std::string(ffi_detail::kFtzDazRejected));
     if (N > 0) {
         if (auto r = ffi_detail::check_region("A", A, N, u.required_align()); !r) return std::unexpected(r.error());
         if (auto r = ffi_detail::check_region("B", B, N, u.required_align()); !r) return std::unexpected(r.error());
@@ -457,6 +482,7 @@ inline std::expected<uint64_t, std::string> ffi_call_filter_gt_f32(const Executa
         return std::unexpected(std::string("ffi.ingress_gate: unit is not a verified filter_gt_f32 unit"));
     }
     if (N > UINT64_MAX / 4) return std::unexpected(std::string("ffi.ingress_gate: N > UINT64_MAX/4"));
+    if (!ffi_detail::mxcsr_ftz_daz_off()) return std::unexpected(std::string(ffi_detail::kFtzDazRejected));
     if (N > 0) {
         if (auto r = ffi_detail::check_region("A", A, N, u.required_align()); !r) return std::unexpected(r.error());
         if (auto r = ffi_detail::check_region("out", out, N, u.required_align()); !r) return std::unexpected(r.error());
@@ -500,6 +526,7 @@ inline std::expected<void, std::string> ffi_call_axpy_f32(const ExecutableUnit& 
         return std::unexpected(std::string("ffi.ingress_gate: unit is not a verified axpy_f32 unit"));
     }
     if (N > UINT64_MAX / 4) return std::unexpected(std::string("ffi.ingress_gate: N > UINT64_MAX/4"));
+    if (!ffi_detail::mxcsr_ftz_daz_off()) return std::unexpected(std::string(ffi_detail::kFtzDazRejected));
     if (N > 0) {
         if (auto r = ffi_detail::check_region("X", X, N, u.required_align()); !r) return std::unexpected(r.error());
         if (auto r = ffi_detail::check_region("Y", Y, N, u.required_align()); !r) return std::unexpected(r.error());
@@ -519,6 +546,7 @@ inline std::expected<float, std::string> ffi_call_clamp_sum_f32(const Executable
         return std::unexpected(std::string("ffi.ingress_gate: unit is not a verified clamp_sum_f32 unit"));
     }
     if (N > UINT64_MAX / 4) return std::unexpected(std::string("ffi.ingress_gate: N > UINT64_MAX/4"));
+    if (!ffi_detail::mxcsr_ftz_daz_off()) return std::unexpected(std::string(ffi_detail::kFtzDazRejected));
     if (N > 0) {
         if (auto r = ffi_detail::check_region("A", A, N, u.required_align()); !r) return std::unexpected(r.error());
     }
@@ -676,6 +704,7 @@ inline std::expected<void, std::string> ffi_call_spmv_csr_f32(const ExecutableUn
         return std::unexpected(std::string("ffi.ingress_gate: unit is not a verified spmv_csr_f32 unit"));
     }
     if (!A.sealed()) return std::unexpected(std::string("ffi.ingress_gate: matrix is not sealed (SealedCsrMatrix::seal)"));
+    if (!ffi_detail::mxcsr_ftz_daz_off()) return std::unexpected(std::string(ffi_detail::kFtzDazRejected));
     if (ncols != A.ncols()) {
         return std::unexpected(std::format("ffi.ingress_gate: len(X) = {} != sealed NCols = {} (index<X> domain)", ncols, A.ncols()));
     }
@@ -777,8 +806,6 @@ inline bool range_ok(const void* p, uint64_t bytes) { return reinterpret_cast<ui
 // Domain of the certified Higham postcondition: gamma_f32(K + 2) needs (K + 2) * 2^-24 < 1; the
 // IR declares (and Tier 1/2 check) the safe half-range proof.size(K <= 2^23).
 inline constexpr uint64_t kGemmMaxK = 8388608;
-// fp.mode(.., ftz_daz=off): MXCSR.FTZ (bit 15) and MXCSR.DAZ (bit 6) must both be clear.
-inline bool mxcsr_ftz_daz_off() noexcept { return (_mm_getcsr() & 0x8040u) == 0; }
 // alpha is applied after the K-step reduction: an extreme alpha lets the unscaled A*B products
 // overflow / underflow although the scaled result is normal, outside the gamma_f32(K + 2) model.
 inline bool gemm_scalars_ok(float alpha, float beta) noexcept {

@@ -36,6 +36,7 @@
 #include <expected>
 #include <format>
 #include <memory>
+#include <mutex>
 #include <span>
 #include <string>
 #include <thread>
@@ -317,7 +318,16 @@ public:
     const std::vector<PhysicalCore>& cores() const noexcept { return cores_; }
     bool hybrid() const noexcept { return hybrid_; }
     double tsc_ghz() const noexcept { return tsc_ghz_; }
+    // The per-worker GEMM workspaces are mutable pool state (grown by GemmWorkspace::reserve inside a
+    // dispatch). Read them -- including their addresses / capacities for ingress overlap checks -- only
+    // while holding the dispatch lock (lock_dispatch()).
     GemmWorkspace& workspace(size_t w) { return workers_.at(w)->ws; }
+
+    // One dispatch at a time per pool (workers' inboxes are single-producer). The lock also guards the
+    // per-worker workspaces: a caller that must inspect them before dispatching takes the lock first and
+    // keeps it across dispatch_wave_locked().
+    using DispatchLock = std::unique_lock<std::mutex>;
+    [[nodiscard]] DispatchLock lock_dispatch() { return DispatchLock(dispatch_mu_); }
 
     // Runs fn(slot) for slot in [0, active_workers) with slot s on physical core s (slot 0 on the calling
     // thread, pinned to core 0 for the duration). With ramp.enabled, cores are activated in geometric
@@ -325,6 +335,17 @@ public:
     // Blocks until every slot completed. fn must be callable concurrently from distinct threads.
     template <class F>
     std::expected<void, std::string> dispatch_wave(size_t active_workers, const SoftRampConfig& ramp, F&& fn, MultiCoreTelemetry* tel = nullptr) {
+        const DispatchLock held = lock_dispatch();
+        return dispatch_wave_locked(held, active_workers, ramp, std::forward<F>(fn), tel);
+    }
+
+    // dispatch_wave() for a caller that already holds this pool's dispatch lock.
+    template <class F>
+    std::expected<void, std::string> dispatch_wave_locked(const DispatchLock& held, size_t active_workers, const SoftRampConfig& ramp, F&& fn,
+                                                          MultiCoreTelemetry* tel = nullptr) {
+        if (!held.owns_lock() || held.mutex() != &dispatch_mu_) {
+            return std::unexpected(std::string("multicore: dispatch_wave_locked requires this pool's dispatch lock"));
+        }
         using Fn = std::remove_reference_t<F>;
         return dispatch_raw(active_workers, ramp, [](void* user, size_t slot) { (*static_cast<Fn*>(user))(slot); },
                             const_cast<void*>(static_cast<const void*>(std::addressof(fn))), tel);
@@ -410,23 +431,14 @@ private:
         if (w.sleeping.load(std::memory_order_seq_cst)) SetEvent(w.wake);
     }
 
+    // Precondition: dispatch_mu_ is held by the caller (dispatch_wave / dispatch_wave_locked).
     std::expected<void, std::string> dispatch_raw(size_t active, const SoftRampConfig& ramp, Trampoline fn, void* user, MultiCoreTelemetry* tel) {
+        if (tel) tel->requested_cores = active;
         if (active == 0) return std::unexpected(std::string("multicore: active_workers must be >= 1"));
         if (active > workers_.size()) return std::unexpected(std::format("multicore: {} workers requested, pool has {}", active, workers_.size()));
         if (ramp.enabled && (!(ramp.step_us >= 0.0) || ramp.step_us > 10000.0 || ramp.initial_cores == 0)) {
             return std::unexpected(std::string("multicore: soft ramp needs 0 <= step_us <= 10000 and initial_cores >= 1"));
         }
-        // One dispatch at a time per pool (workers' inboxes are single-producer): lock-free try-acquire.
-        bool expected = false;
-        while (!busy_.compare_exchange_weak(expected, true, std::memory_order_acquire, std::memory_order_relaxed)) {
-            expected = false;
-            _mm_pause();
-        }
-        struct Release {
-            std::atomic<bool>& b;
-            ~Release() { b.store(false, std::memory_order_release); }
-        } release{busy_};
-
         // Pin the calling thread (worker 0) to physical core 0 for this dispatch.
         const DWORD_PTR prev = SetThreadAffinityMask(GetCurrentThread(), DWORD_PTR(1) << workers_[0]->cpu);
         if (prev == 0) return std::unexpected(win32_error("SetThreadAffinityMask(worker 0)"));
@@ -506,7 +518,7 @@ private:
     std::vector<PhysicalCore> cores_;
     std::vector<std::unique_ptr<WorkerState>> workers_;
     alignas(64) std::atomic<size_t> ready_{0};
-    alignas(64) std::atomic<bool> busy_{false};
+    std::mutex dispatch_mu_;  // one dispatch at a time; guards every worker's GemmWorkspace
     double tsc_ghz_ = 1.0;
     uint64_t spin_ticks_ = 0;
     bool hybrid_ = false;
@@ -583,12 +595,19 @@ inline std::expected<void, std::string> ffi_call_gemm_f32_mt(PcoreTopologyPool& 
         if (!disjoint_bytes(C, *c_bytes, A, *a_bytes) || !disjoint_bytes(C, *c_bytes, B, *b_bytes)) {
             return std::unexpected(std::string("ffi.ingress_gate: C overlaps A or B (region.disjoint)"));
         }
+    }
+    // The worker workspaces are mutable pool state: take the dispatch lock BEFORE reading them and hold it
+    // across the whole dispatch, so no concurrent dispatch can grow / move a workspace between the overlap
+    // check and the kernels that pack into it.
+    const PcoreTopologyPool::DispatchLock held = pool.lock_dispatch();
+    if (K > 0) {
+        const uint64_t a_bytes = *matrix_bytes(M, K, lda), b_bytes = *matrix_bytes(K, N, ldb);
         for (size_t w = 0; w < pool.size(); ++w) {
             const GemmWorkspace& ws = pool.workspace(w);
             const uint64_t wa = uint64_t(ws.a_capacity()) * sizeof(float), wb = uint64_t(ws.b_capacity()) * sizeof(float);
-            const bool a_ok = !ws.a() || (disjoint_bytes(ws.a(), wa, A, *a_bytes) && disjoint_bytes(ws.a(), wa, B, *b_bytes) &&
+            const bool a_ok = !ws.a() || (disjoint_bytes(ws.a(), wa, A, a_bytes) && disjoint_bytes(ws.a(), wa, B, b_bytes) &&
                                           disjoint_bytes(ws.a(), wa, C, *c_bytes));
-            const bool b_ok = !ws.b() || (disjoint_bytes(ws.b(), wb, A, *a_bytes) && disjoint_bytes(ws.b(), wb, B, *b_bytes) &&
+            const bool b_ok = !ws.b() || (disjoint_bytes(ws.b(), wb, A, a_bytes) && disjoint_bytes(ws.b(), wb, B, b_bytes) &&
                                           disjoint_bytes(ws.b(), wb, C, *c_bytes));
             if (!a_ok || !b_ok) return std::unexpected(std::string("ffi.ingress_gate: A, B or C overlaps a worker GemmWorkspace"));
         }
@@ -607,13 +626,18 @@ inline std::expected<void, std::string> ffi_call_gemm_f32_mt(PcoreTopologyPool& 
 
     std::vector<std::string> errs(spans.size());
     auto job = [&](size_t slot) {
+        // Persistent workers may carry a stale FTZ/DAZ MXCSR from an earlier job: run the kernel under the
+        // caller-verified fp.mode(ftz_daz=off) and restore the worker's MXCSR afterwards.
+        const ScopedFtzDazOff fp_mode;
         const OwnershipSpan& s = spans[slot];
         const size_t rows = s.item_hi - s.item_lo;
         auto r = ffi_call_gemm_f32(unit, rows, N, K, alpha, A ? A + s.item_lo * lda : nullptr, lda, B, ldb, beta, C + s.item_lo * ldc, ldc, mc,
                                    kc, nc, &pool.workspace(slot));
         if (!r) errs[slot] = r.error();
     };
-    if (auto d = pool.dispatch_wave(spans.size(), ramp, job, telemetry); !d) return d;
+    const auto d = pool.dispatch_wave_locked(held, spans.size(), ramp, job, telemetry);
+    if (telemetry) telemetry->requested_cores = threads;
+    if (!d) return d;
     for (size_t s = 0; s < errs.size(); ++s) {
         if (!errs[s].empty()) return std::unexpected(std::format("worker {}: {}", s, errs[s]));
     }
@@ -645,6 +669,7 @@ inline std::expected<void, std::string> ffi_call_spmv_csr_f32_mt(PcoreTopologyPo
     if (threads == 0) return std::unexpected(std::string("ffi.ingress_gate: threads must be >= 1"));
     if (!csr.sealed()) return std::unexpected(std::string("ffi.ingress_gate: matrix is not sealed (SealedCsrMatrix::seal)"));
     if (audit_digest && !csr.intact()) return std::unexpected(std::string("ffi.ingress_gate: sealed CSR image digest mismatch"));
+    if (!ffi_detail::mxcsr_ftz_daz_off()) return std::unexpected(std::string(ffi_detail::kFtzDazRejected));
     if (len_x != csr.ncols()) {
         return std::unexpected(std::format("ffi.ingress_gate: len(X) = {} != sealed NCols = {} (index<X> domain)", len_x, csr.ncols()));
     }
@@ -684,11 +709,14 @@ inline std::expected<void, std::string> ffi_call_spmv_csr_f32_mt(PcoreTopologyPo
     }
     const SpmvRawFn kernel = unit.entry<SpmvRawFn>();
     auto job = [&](size_t slot) {
+        // fp.mode(ftz_daz=off) on every worker, whatever MXCSR a previous job left on the persistent thread.
+        const ScopedFtzDazOff fp_mode;
         const OwnershipSpan& s = spans[slot];
         kernel(uint64_t(s.item_hi - s.item_lo), csr.row_ptr() + s.item_lo, csr.col_idx(), &ctx[slot]);
     };
-    if (auto d = pool.dispatch_wave(spans.size(), ramp, job, telemetry); !d) return d;
-    return {};
+    const auto d = pool.dispatch_wave(spans.size(), ramp, job, telemetry);
+    if (telemetry) telemetry->requested_cores = threads;
+    return d;
 }
 
 }  // namespace jot

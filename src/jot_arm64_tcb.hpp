@@ -9,8 +9,9 @@
 //      CFI filter, producing a SHA-256 bound Arm64Certificate ("JOT-ARM64-CERT/1").
 //   2. emulate_arm64() -- a deterministic architectural interpreter for exactly that subset
 //      (bounds- and permission-checked memory regions, AAPCS64 callee-saved canaries, exact
-//      IEEE-754 binary32 semantics incl. fused FMLA/FMADD and FMINNM/FMAXNM, AArch64 NaN
-//      propagation with FPCR = 0: round-to-nearest, no flush-to-zero, no default-NaN).
+//      IEEE-754 binary32 semantics incl. fused FMLA/FMADD, FMINNM/FMAXNM and NaN-propagating
+//      FMIN/FMAX, AArch64 NaN propagation with FPCR = 0: round-to-nearest, no flush-to-zero, no
+//      default-NaN). The host MXCSR is forced to FTZ = DAZ = 0 for the duration of emulation.
 //
 // Whitelisted subset (everything else is a hard reject):
 //   integer   movz/movn/movk, add/sub/adds/subs (imm12, shifted reg), and/orr/eor (bitmask imm,
@@ -20,8 +21,8 @@
 //   ld/st     ldr/str q (128b), s (32b FP), w (32b), x (64b) with a GPR base (never sp) and
 //             unsigned-imm offset, register offset (uxtw/lsl/sxtw/sxtx) or post-index
 //   NEON 4S   dup (element / general), eor 16b, orr 16b (mov), fadd, fsub, fmul, fmla, fminnm,
-//             fmaxnm, faddp (vector), faddp s (pairwise scalar), ins (general / element), umov
-//   scalar FP fadd, fsub, fmul, fmadd, fminnm, fmaxnm (s), fmov s<-s, s<-w, w<-s
+//             fmaxnm, fmin, fmax, faddp (vector), faddp s (pairwise scalar), ins (general / element), umov
+//   scalar FP fadd, fsub, fmul, fmadd, fminnm, fmaxnm, fmin, fmax (s), fmov s<-s, s<-w, w<-s
 //
 // Hard rejections (diagnostic code):
 //   svc / hvc / smc -> hazard.syscall          brk / hlt / udf -> hazard.trap
@@ -51,6 +52,7 @@
 #include <cstring>
 #include <expected>
 #include <format>
+#include <immintrin.h>
 #include <limits>
 #include <span>
 #include <string>
@@ -130,7 +132,7 @@ inline Digest compute_arm64_cert_digest(const Arm64Certificate& c) {
 inline bool arm64_certificate_intact(const Arm64Certificate& c) { return compute_arm64_cert_digest(c) == c.cert_digest; }
 
 // AAPCS64 register classes enforced by the TCB.
-inline constexpr uint32_t kArm64CalleeSavedGprs = 0x1FF80000u;  // x19..x28 + x29 (fp)
+inline constexpr uint32_t kArm64CalleeSavedGprs = 0x3FF80000u;  // x19..x28 + x29 (fp)
 inline constexpr uint32_t kArm64LinkReg = 1u << 30;             // x30 (lr)
 inline constexpr uint32_t kArm64PlatformReg = 1u << 18;         // x18
 inline constexpr uint32_t kArm64CalleeSavedVecs = 0x0000FF00u;  // v8..v15
@@ -144,9 +146,9 @@ enum class Op : uint8_t {
     MovWide, AddSubImm, AddSubReg, LogImm, LogReg, Ubfm, Csel, Nop, Prfm,
     B, Bcond, Cbz, Ret,
     LdSt,
-    DupElem, DupGen, Eor16b, Orr16b, Fadd4s, Fsub4s, Fmul4s, Fmla4s, Fminnm4s, Fmaxnm4s, Faddp4s, FaddpS,
+    DupElem, DupGen, Eor16b, Orr16b, Fadd4s, Fsub4s, Fmul4s, Fmla4s, Fminnm4s, Fmaxnm4s, Fmin4s, Fmax4s, Faddp4s, FaddpS,
     InsGen, InsElem, Umov,
-    FaddS, FsubS, FmulS, FmaddS, FminnmS, FmaxnmS, FmovSS, FmovSW, FmovWS,
+    FaddS, FsubS, FmulS, FmaddS, FminnmS, FmaxnmS, FminS, FmaxS, FmovSS, FmovSW, FmovWS,
 };
 
 enum class AddrMode : uint8_t { UImm, Reg, Post };
@@ -582,6 +584,7 @@ inline Inst decode(uint32_t w, int64_t pc) {
         {0x4E20D400u, Op::Fadd4s, "fadd", false},   {0x4EA0D400u, Op::Fsub4s, "fsub", false},
         {0x6E20DC00u, Op::Fmul4s, "fmul", false},   {0x4E20CC00u, Op::Fmla4s, "fmla", false},
         {0x4EA0C400u, Op::Fminnm4s, "fminnm", false}, {0x4E20C400u, Op::Fmaxnm4s, "fmaxnm", false},
+        {0x4EA0F400u, Op::Fmin4s, "fmin", false},     {0x4E20F400u, Op::Fmax4s, "fmax", false},
         {0x6E20D400u, Op::Faddp4s, "faddp", false}, {0x6E201C00u, Op::Eor16b, "eor", true},
         {0x4EA01C00u, Op::Orr16b, "orr", true},
     };
@@ -663,11 +666,13 @@ inline Inst decode(uint32_t w, int64_t pc) {
             case 0: I.op = Op::FmulS, nm = "fmul"; break;
             case 2: I.op = Op::FaddS, nm = "fadd"; break;
             case 3: I.op = Op::FsubS, nm = "fsub"; break;
+            case 4: I.op = Op::FmaxS, nm = "fmax"; break;
+            case 5: I.op = Op::FminS, nm = "fmin"; break;
             case 6: I.op = Op::FmaxnmS, nm = "fmaxnm"; break;
             case 7: I.op = Op::FminnmS, nm = "fminnm"; break;
             default:
                 I.op = Op::Invalid;
-                return D.reject("isa.unsupported", std::format("fp2 s (opcode={})", opcode), "fdiv/fmax/fmin/fnmul are outside the verified subset");
+                return D.reject("isa.unsupported", std::format("fp2 s (opcode={})", opcode), "fdiv/fnmul are outside the verified subset");
         }
         D.v(rd);
         D.v(rn);
@@ -881,6 +886,29 @@ inline uint32_t fp_minmaxnum(uint32_t a, uint32_t b, bool is_max) {
     return is_max ? (fa > fb ? a : b) : (fa < fb ? a : b);
 }
 
+// FPMin / FPMax (AArch64 FMIN / FMAX): any NaN operand propagates (signalling NaNs first, quietened);
+// otherwise the IEEE minimum / maximum with -0 < +0.
+inline uint32_t fp_minmax(uint32_t a, uint32_t b, bool is_max) {
+    uint32_t n;
+    if (process_nans(a, b, n)) return n;
+    const float fa = f32(a), fb = f32(b);
+    if (fa == fb) return is_max ? (a & b) : (a | b);
+    return is_max ? (fa > fb ? a : b) : (fa < fb ? a : b);
+}
+
+// AArch64 FPCR = 0 means no flush-to-zero; the host evaluates binary32 arithmetic with SSE, so the
+// emulator runs with MXCSR.FTZ = MXCSR.DAZ = 0 and restores the caller's MXCSR on every exit.
+class HostFpcrZeroGuard {
+public:
+    HostFpcrZeroGuard() noexcept : saved_(_mm_getcsr()) { _mm_setcsr(saved_ & ~0x8040u); }
+    ~HostFpcrZeroGuard() { _mm_setcsr(saved_); }
+    HostFpcrZeroGuard(const HostFpcrZeroGuard&) = delete;
+    HostFpcrZeroGuard& operator=(const HostFpcrZeroGuard&) = delete;
+
+private:
+    unsigned saved_;
+};
+
 inline bool cond_holds(const Arm64EmuState& s, unsigned cond) {
     bool r = false;
     switch (cond >> 1) {
@@ -906,6 +934,7 @@ inline std::expected<uint64_t, Diagnostic> emulate_arm64(std::span<const uint8_t
                                                          Arm64EmuState& state, std::vector<Arm64MemRegion>& mem,
                                                          uint64_t max_steps = 1'000'000) {
     using namespace arm64_detail;
+    const HostFpcrZeroGuard fpcr_zero;  // FPCR.FZ = 0: subnormals are never flushed by the host
     auto fail = [&](std::string c, uint64_t pc, std::string msg) -> std::unexpected<Diagnostic> {
         return std::unexpected(Diagnostic{std::move(c), std::format("pc=0x{:04x}", pc), std::move(msg)});
     };
@@ -1130,7 +1159,9 @@ inline std::expected<uint64_t, Diagnostic> emulate_arm64(std::span<const uint8_t
             case Op::Fmul4s:
             case Op::Fmla4s:
             case Op::Fminnm4s:
-            case Op::Fmaxnm4s: {
+            case Op::Fmaxnm4s:
+            case Op::Fmin4s:
+            case Op::Fmax4s: {
                 std::array<uint32_t, 4> r;
                 const auto& a = state.v[I.rn];
                 const auto& b = state.v[I.rm];
@@ -1142,6 +1173,8 @@ inline std::expected<uint64_t, Diagnostic> emulate_arm64(std::span<const uint8_t
                         case Op::Fmul4s: r[l] = fp_mul(a[l], b[l]); break;
                         case Op::Fmla4s: r[l] = fp_muladd(d[l], a[l], b[l]); break;
                         case Op::Fminnm4s: r[l] = fp_minmaxnum(a[l], b[l], false); break;
+                        case Op::Fmin4s: r[l] = fp_minmax(a[l], b[l], false); break;
+                        case Op::Fmax4s: r[l] = fp_minmax(a[l], b[l], true); break;
                         default: r[l] = fp_minmaxnum(a[l], b[l], true); break;
                     }
                 }
@@ -1168,6 +1201,8 @@ inline std::expected<uint64_t, Diagnostic> emulate_arm64(std::span<const uint8_t
             case Op::FmaddS: ws(I.rd, fp_muladd(state.v[I.ra][0], state.v[I.rn][0], state.v[I.rm][0])); break;
             case Op::FminnmS: ws(I.rd, fp_minmaxnum(state.v[I.rn][0], state.v[I.rm][0], false)); break;
             case Op::FmaxnmS: ws(I.rd, fp_minmaxnum(state.v[I.rn][0], state.v[I.rm][0], true)); break;
+            case Op::FminS: ws(I.rd, fp_minmax(state.v[I.rn][0], state.v[I.rm][0], false)); break;
+            case Op::FmaxS: ws(I.rd, fp_minmax(state.v[I.rn][0], state.v[I.rm][0], true)); break;
             case Op::FmovSS: ws(I.rd, state.v[I.rn][0]); break;
             case Op::FmovSW: ws(I.rd, uint32_t(rg(I.rn, false))); break;
             case Op::FmovWS: wg(I.rd, state.v[I.rn][0], false); break;

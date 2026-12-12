@@ -723,9 +723,11 @@ int cmd_view(const std::vector<std::string>& args, bool json) {
     const std::string out = render_projection(*rep, fmt);
     std::fwrite(out.data(), 1, out.size(), stdout);
     if (out.empty() || out.back() != '\n') std::fputc('\n', stdout);
+    // The rendered audit view is always printed; the exit status reflects the verdicts it shows:
+    // a rejected IR, TCB certificate or 3-tier hybrid proof is a failure (exit 1).
     bool ok = rep->ir_verdict == "VERIFIED";
-    for (const ArchView& v : rep->arches) ok &= !v.available || v.tcb_verified;
-    return ok ? 0 : 2;
+    for (const ArchView& v : rep->arches) ok &= !v.available || (v.tcb_verified && v.hybrid_verdict != "REJECTED");
+    return ok ? 0 : 1;
 }
 
 // =====================================================================================
@@ -2416,6 +2418,7 @@ int cmd_bench(const std::filesystem::path& examples, bool json) {
                                              .add("wall_ms", jnum(wall_ns / 1e6))
                                              .add("gflops", jnum(gflops))
                                              .add("scaling", jnum(scaling))
+                                             .add("scaling_efficiency", jnum(t > 0 ? scaling / double(t) : 0.0))
                                              .add("ramp_span_us", jnum(tel.ramp_span_us))
                                              .add("migrated_count", jnum(uint64_t(tel.migrated_count)))
                                              .add("no_race_verified", jbool(tel.no_race_verified))

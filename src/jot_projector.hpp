@@ -580,6 +580,13 @@ inline void build_x86(const UnitIR& ir, const ProjectOptions& opt, ArchView& v) 
     size_t rsp_stores = 0;
     for (const hv::XInst& x : *ops) {
         pcs.push_back(x.offset);
+        // Operand-free instructions: their ModRM / opcode fields name no register. lfence / mfence / sfence
+        // (0F AE E8 / F0 / F8) encode the fence kind in ModRM (rm = 0 is not rax), the multi-byte nop's
+        // memory operand (0F 1F /0) is never dereferenced, and vzeroupper / ret / nop take no operands.
+        const bool fence = !x.vex && x.two_byte && x.op2 == 0xAE && !x.mem && x.digit >= 5;
+        const bool nop = !x.vex && ((x.two_byte && x.op2 == 0x1F) || (!x.two_byte && x.op == 0x90 && !x.f3));
+        const bool vzu = x.vex && x.map == 1 && x.opc == 0x77;
+        if (fence || nop || vzu || x.flow == Flow::Ret) continue;
         if (x.mem) {
             use_g(x.m.base, x.offset);
             if (x.m.vsib) use_v(x.m.index, x.offset);
@@ -787,7 +794,7 @@ inline void build_arm64(const UnitIR& ir, const ProjectOptions& opt, ArchView& v
             ++vp.uops;  // ASIMD / FP pipe (incl. dup, ins/umov lane moves, eor/orr .16b)
             if (op == "fmla") pm.flops_per_iter += 8;
             else if (op == "fmadd") pm.flops_per_iter += 2;
-            else if ((op == "fadd" || op == "fsub" || op == "fmul" || op == "fminnm" || op == "fmaxnm" || op == "faddp")) pm.flops_per_iter += vec ? 4 : 1;
+            else if ((op == "fadd" || op == "fsub" || op == "fmul" || op == "fminnm" || op == "fmaxnm" || op == "fmin" || op == "fmax" || op == "faddp")) pm.flops_per_iter += vec ? 4 : 1;
         } else {
             ++ip.uops;
         }

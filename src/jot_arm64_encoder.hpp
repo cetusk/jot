@@ -41,7 +41,9 @@
 #include <cstring>
 #include <expected>
 #include <format>
+#include <map>
 #include <optional>
+#include <set>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -156,7 +158,8 @@ public:
     // ---- integer ------------------------------------------------------------------------
     void movz(unsigned rd, uint16_t imm16, unsigned hw = 0) {
         b_.emit(0xD2800000u | (uint32_t(hw & 3) << 21) | (uint32_t(imm16) << 5) | a64::R(rd),
-                std::format("movz {}, #0x{:x}", a64::gx(rd), imm16));
+                (hw & 3) != 0 ? std::format("movz {}, #0x{:x}, lsl #{}", a64::gx(rd), imm16, (hw & 3) * 16)
+                              : std::format("movz {}, #0x{:x}", a64::gx(rd), imm16));
     }
     void add_imm(unsigned rd, unsigned rn, uint32_t imm12, bool sf = true) { addsub_imm(false, false, rd, rn, imm12, sf); }
     void sub_imm(unsigned rd, unsigned rn, uint32_t imm12, bool sf = true) { addsub_imm(true, false, rd, rn, imm12, sf); }
@@ -227,6 +230,9 @@ public:
     void fmla4(unsigned d, unsigned n, unsigned m) { three(0x4E20CC00u, "fmla", d, n, m); }
     void fminnm4(unsigned d, unsigned n, unsigned m) { three(0x4EA0C400u, "fminnm", d, n, m); }
     void fmaxnm4(unsigned d, unsigned n, unsigned m) { three(0x4E20C400u, "fmaxnm", d, n, m); }
+    // NaN-propagating FMIN / FMAX (x86 vminps / vmaxps parity for a quiet NaN data operand).
+    void fmin4(unsigned d, unsigned n, unsigned m) { three(0x4EA0F400u, "fmin", d, n, m); }
+    void fmax4(unsigned d, unsigned n, unsigned m) { three(0x4E20F400u, "fmax", d, n, m); }
     void faddp4(unsigned d, unsigned n, unsigned m) { three(0x6E20D400u, "faddp", d, n, m); }
     void faddp_s(unsigned sd, unsigned vn) {
         b_.emit(0x7E30D800u | (a64::R(vn) << 5) | a64::R(sd), std::format("faddp s{}, v{}.2s", sd, vn));
@@ -241,6 +247,8 @@ public:
     void fadd_s(unsigned d, unsigned n, unsigned m) { fp2(0x2, "fadd", d, n, m); }
     void fminnm_s(unsigned d, unsigned n, unsigned m) { fp2(0x7, "fminnm", d, n, m); }
     void fmaxnm_s(unsigned d, unsigned n, unsigned m) { fp2(0x6, "fmaxnm", d, n, m); }
+    void fmin_s(unsigned d, unsigned n, unsigned m) { fp2(0x5, "fmin", d, n, m); }
+    void fmax_s(unsigned d, unsigned n, unsigned m) { fp2(0x4, "fmax", d, n, m); }
     // fmadd sd, sn, sm, sa :  sd = sa + sn * sm (single rounding)
     void fmadd_s(unsigned d, unsigned n, unsigned m, unsigned a) {
         b_.emit(0x1F000000u | (a64::R(m) << 16) | (a64::R(a) << 10) | (a64::R(n) << 5) | a64::R(d),
@@ -398,6 +406,7 @@ struct UnitView {
     Signature sig;
     std::string fp_mode;
     std::vector<std::string> ensures;
+    std::vector<std::string> reqs;  // @axiom `req ...` clauses (without the "req " prefix)
     std::vector<const Stmt*> wave;  // every @wave statement (pre-order)
     std::vector<std::string> topology;
     bool aot = false;
@@ -434,6 +443,7 @@ inline std::expected<UnitView, std::string> view_of(const UnitIR& ir) {
     for (const Stmt& s : ax->body) {
         if (s.head.starts_with("fp.mode(")) v.fp_mode = s.head;
         if (s.head.starts_with("ensures ")) v.ensures.push_back(s.head);
+        if (s.head.starts_with("req ")) v.reqs.emplace_back(trim(std::string_view(s.head).substr(4)));
     }
     if (const Directive* topo = ir.find("topology")) {
         for (const Stmt& s : topo->body) v.topology.push_back(s.head);
@@ -455,7 +465,9 @@ inline std::vector<std::string> param_types(const Signature& s) {
     return t;
 }
 
-// Parses gamma_f32(ceil_div(<n>, L) + c) from an ensures clause.
+// Parses gamma_f32(ceil_div(<n>, L) + c) from an ensures clause. Both numbers are parsed as
+// uint64_t with overflow detection; L must be a power of two in [4, 1024] and c <= 1024, so no
+// out-of-range divisor can wrap (e.g. 2^32 + 32 must never be read as 32).
 inline bool parse_higham(std::string_view e, uint32_t& L, uint32_t& c) {
     const size_t g = e.find("gamma_f32(ceil_div(");
     if (g == std::string_view::npos) return false;
@@ -463,20 +475,28 @@ inline bool parse_higham(std::string_view e, uint32_t& L, uint32_t& c) {
     if (p == std::string_view::npos) return false;
     ++p;
     while (p < e.size() && e[p] == ' ') ++p;
-    uint32_t l = 0, cc = 0;
+    auto number = [&](size_t& q, uint64_t& out) {
+        const size_t q0 = q;
+        out = 0;
+        while (q < e.size() && e[q] >= '0' && e[q] <= '9') {
+            const uint64_t d = uint64_t(e[q++] - '0');
+            if (out > (UINT64_MAX - d) / 10) return false;  // u64 overflow
+            out = out * 10 + d;
+        }
+        return q > q0 && q - q0 <= 19;
+    };
+    uint64_t l = 0, cc = 0;
     size_t q = p;
-    while (q < e.size() && e[q] >= '0' && e[q] <= '9') l = l * 10 + uint32_t(e[q++] - '0');
-    if (q == p || q >= e.size() || e[q] != ')') return false;
+    if (!number(q, l) || q >= e.size() || e[q] != ')') return false;
     ++q;
     while (q < e.size() && e[q] == ' ') ++q;
     if (q >= e.size() || e[q] != '+') return false;
     ++q;
     while (q < e.size() && e[q] == ' ') ++q;
-    const size_t c0 = q;
-    while (q < e.size() && e[q] >= '0' && e[q] <= '9') cc = cc * 10 + uint32_t(e[q++] - '0');
-    if (q == c0) return false;
-    L = l;
-    c = cc;
+    if (!number(q, cc)) return false;
+    if (l < 4 || l > 1024 || !std::has_single_bit(l) || cc > 1024) return false;
+    L = uint32_t(l);
+    c = uint32_t(cc);
     return true;
 }
 
@@ -484,7 +504,11 @@ inline bool parse_higham(std::string_view e, uint32_t& L, uint32_t& c) {
 // rounding depth  log2(K) + 4  fits under the IR's additive constant c.
 inline std::expected<uint32_t, std::string> accumulators_from_bound(const UnitView& v, uint32_t& L, uint32_t& c) {
     const std::string e = v.ensure_with("gamma_f32(");
-    if (!parse_higham(e, L, c)) return std::unexpected(std::format("arm64: no Higham bound gamma_f32(ceil_div(n, L) + c) in @axiom ensures of '{}'", v.name));
+    if (!parse_higham(e, L, c)) {
+        return std::unexpected(std::format(
+            "arm64: no admissible Higham bound gamma_f32(ceil_div(n, L) + c) (L a power of two in [4, 1024], c <= 1024) in @axiom ensures of '{}'",
+            v.name));
+    }
     if (L % 4 != 0 || L / 4 == 0 || L / 4 > 8 || !std::has_single_bit(L / 4)) {
         return std::unexpected(std::format("arm64: Higham lane divisor L={} needs L/4 in {{1,2,4,8}} NEON accumulators", L));
     }
@@ -494,6 +518,235 @@ inline std::expected<uint32_t, std::string> accumulators_from_bound(const UnitVi
         return std::unexpected(std::format("arm64: reduction depth log2({}) + 4 = {} exceeds the @axiom bound constant c = {}", K, depth, c));
     }
     return K;
+}
+
+// ---------------------------------------------------------------------------- IR semantics
+// The NEON lowerings are fixed kernel families. Before emitting one, the @axiom postcondition and
+// the @wave SSA dataflow are matched EXACTLY against that family's semantics (operand roles,
+// sources, masks and indices), so an IR that merely mentions the right operators is refused.
+struct CallExpr {
+    std::string name;
+    std::vector<std::string> args;
+};
+
+// "name(args...)" (the call must span the whole string, apart from a trailing " <suffix>").
+inline std::optional<CallExpr> parse_call_expr(std::string_view s, std::string_view* rest = nullptr) {
+    s = trim(s);
+    const size_t open = s.find('(');
+    if (open == std::string_view::npos || open == 0) return std::nullopt;
+    const std::string_view name = s.substr(0, open);
+    if (name.find(' ') != std::string_view::npos || name.front() == '%') return std::nullopt;
+    int depth = 0;
+    size_t close = std::string_view::npos;
+    for (size_t i = open; i < s.size(); ++i) {
+        if (s[i] == '(') ++depth;
+        if (s[i] == ')' && --depth == 0) {
+            close = i;
+            break;
+        }
+    }
+    if (close == std::string_view::npos) return std::nullopt;
+    const std::string_view tail = trim(s.substr(close + 1));
+    if (rest) *rest = tail;
+    else if (!tail.empty()) return std::nullopt;
+    return CallExpr{std::string(name), split_top(s.substr(open + 1, close - open - 1))};
+}
+
+class WaveSsa {
+public:
+    explicit WaveSsa(const UnitView& v) {
+        for (const Stmt* st : v.wave) {
+            const std::string& h = st->head;
+            const size_t eq = h.find(" = ");
+            if (!h.starts_with("%") || eq == std::string::npos) continue;
+            const size_t colon = h.find(':');
+            const size_t end = colon != std::string::npos && colon < eq ? colon : eq;
+            const std::string name(trim(std::string_view(h).substr(0, end)));
+            if (defs_.count(name)) multiply_defined_.insert(name);
+            defs_[name] = std::string(trim(std::string_view(h).substr(eq + 3)));
+        }
+    }
+    // The defining call of an SSA name (single static definition only), or the inline call itself.
+    std::optional<CallExpr> call(std::string_view expr) const {
+        const std::string e(trim(expr));
+        if (e.starts_with("%")) {
+            auto it = defs_.find(e);
+            if (it == defs_.end() || multiply_defined_.count(e)) return std::nullopt;
+            return parse_call_expr(it->second);
+        }
+        return parse_call_expr(e);
+    }
+
+private:
+    std::map<std::string, std::string, std::less<>> defs_;
+    std::set<std::string, std::less<>> multiply_defined_;
+};
+
+inline bool is_load_name(std::string_view n) {
+    return n.starts_with("load.vec<") || n.starts_with("load.masked<") || n == "load_tile4" || n == "load" || n == "masked_load";
+}
+inline bool is_masked_load_name(std::string_view n) { return n.starts_with("load.masked<") || n == "masked_load"; }
+
+// expr is a load of `region` at index `idx` (and under `mask` for the masked forms).
+inline bool loads_from(const WaveSsa& ssa, std::string_view expr, std::string_view region, std::string_view idx, std::string_view mask) {
+    const auto c = ssa.call(expr);
+    if (!c || !is_load_name(c->name) || c->args.size() < 2 || c->args[0] != region || c->args[1] != idx) return false;
+    if (is_masked_load_name(c->name)) return c->args.size() == 3 && !mask.empty() && c->args[2] == mask;
+    return mask.empty();
+}
+
+inline bool is_splat_of(const WaveSsa& ssa, std::string_view expr, std::string_view param) {
+    const auto c = ssa.call(expr);
+    return c && c->name.starts_with("splat") && c->args.size() == 1 && c->args[0] == param;
+}
+
+inline bool has_req(const UnitView& v, std::string_view clause) { return std::ranges::find(v.reqs, clause) != v.reqs.end(); }
+
+// axpy / axpy_aot: every store to Y is store(Y, d, ffma(splat(alpha), load(X, d), load(Y, d))) (same
+// load / store form, index and mask), with at least one full-vector and one masked store.
+inline std::expected<void, std::string> check_axpy_semantics(const UnitView& v) {
+    static constexpr std::string_view kPost = "ensures forall(i in 0..N: Y'[i] == fma(alpha, X[i], Y[i]))";
+    if (std::ranges::find(v.ensures, kPost) == v.ensures.end()) {
+        return std::unexpected(std::format("arm64: '{}' lacks the exact postcondition '{}'", v.name, kPost));
+    }
+    if (std::ranges::find(v.ensures, std::string_view("ensures writes(Y)")) == v.ensures.end()) {
+        return std::unexpected(std::format("arm64: '{}' lacks 'ensures writes(Y)'", v.name));
+    }
+    const WaveSsa ssa(v);
+    size_t full = 0, masked = 0;
+    for (const Stmt* st : v.wave) {
+        std::string_view rest;
+        const auto c = parse_call_expr(st->head, &rest);
+        if (!c) continue;
+        const std::string& n = c->name;
+        const bool store = n.starts_with("store.vec<") || n.starts_with("store.masked<") || n == "store_tile4" || n == "store" || n == "masked_store";
+        if (!store) {
+            if (n.starts_with("store")) return std::unexpected(std::format("arm64: '{}' store form '{}' is outside the axpy family", v.name, n));
+            continue;
+        }
+        const bool is_masked = n.starts_with("store.masked<") || n == "masked_store";
+        const size_t vi = is_masked ? 3 : 2;
+        if (c->args.size() <= vi || c->args[0] != "Y") return std::unexpected(std::format("arm64: '{}' stores outside Y: {}", v.name, st->head));
+        const std::string& idx = c->args[1];
+        const std::string mask = is_masked ? c->args[2] : std::string();
+        const auto f = ssa.call(c->args[vi]);
+        const bool ok = f && f->name == "ffma" && f->args.size() == 3 && is_splat_of(ssa, f->args[0], "alpha") &&
+                        loads_from(ssa, f->args[1], "X", idx, mask) && loads_from(ssa, f->args[2], "Y", idx, mask);
+        if (!ok) {
+            return std::unexpected(std::format("arm64: '{}' store is not store(Y, d, ffma(splat(alpha), load(X, d), load(Y, d))): {}", v.name, st->head));
+        }
+        (is_masked ? masked : full) += 1;
+    }
+    if (full == 0 || masked == 0) return std::unexpected(std::format("arm64: '{}' @wave lacks a full-vector and a masked-tail fma store to Y", v.name));
+    return {};
+}
+
+// clamp_sum: every accumulation fadd(acc, t) adds t = fmin(splat(hi), fmax(splat(lo), load(A, ..)))
+// (the masked tail through select(%m, t, zero)).
+inline std::expected<void, std::string> check_clamp_semantics(const UnitView& v) {
+    const WaveSsa ssa(v);
+    size_t adds = 0;
+    for (const Stmt* st : v.wave) {
+        const size_t eq = st->head.find(" = ");
+        if (!st->head.starts_with("%") || eq == std::string::npos) continue;
+        const auto c = parse_call_expr(std::string_view(st->head).substr(eq + 3));
+        if (!c || c->name != "fadd") continue;
+        if (c->args.size() != 2) return std::unexpected(std::format("arm64: '{}' malformed fadd: {}", v.name, st->head));
+        auto t = ssa.call(c->args[1]);
+        std::string mask;
+        if (t && t->name == "select" && t->args.size() == 3) {
+            mask = t->args[0];
+            t = ssa.call(t->args[1]);
+        }
+        const auto mx = t && t->name == "fmin" && t->args.size() == 2 && is_splat_of(ssa, t->args[0], "hi") ? ssa.call(t->args[1]) : std::nullopt;
+        const bool ok = mx && mx->name == "fmax" && mx->args.size() == 2 && is_splat_of(ssa, mx->args[0], "lo") && [&] {
+            const auto ld = ssa.call(mx->args[1]);
+            if (!ld || !is_load_name(ld->name) || ld->args.size() < 2 || ld->args[0] != "A") return false;
+            return is_masked_load_name(ld->name) ? ld->args.size() == 3 && ld->args[2] == mask : mask.empty();
+        }();
+        if (!ok) {
+            return std::unexpected(std::format("arm64: '{}' accumulates a term that is not fmin(splat(hi), fmax(splat(lo), load(A, i))): {}", v.name, st->head));
+        }
+        ++adds;
+    }
+    if (adds < 2) return std::unexpected(std::format("arm64: '{}' @wave lacks the main and masked-tail clamp accumulations", v.name));
+    return {};
+}
+
+// dot: every fma accumulates load(A, d) * load(B, d) (two distinct operands, same index and mask).
+inline std::expected<void, std::string> check_dot_semantics(const UnitView& v) {
+    const WaveSsa ssa(v);
+    size_t fmas = 0;
+    auto check = [&](const CallExpr& f, const std::string& where) -> std::expected<void, std::string> {
+        if (f.args.size() != 3) return std::unexpected(std::format("arm64: '{}' malformed fma: {}", v.name, where));
+        // ffma(a, b, acc) (wave SSA) / fma(acc, a, b), fma_tile4(acc, a, b) (template form)
+        const bool acc_first = f.name != "ffma";
+        const std::string& x = f.args[acc_first ? 1 : 0];
+        const std::string& y = f.args[acc_first ? 2 : 1];
+        const auto lx = ssa.call(x), ly = ssa.call(y);
+        bool ok = lx && ly && is_load_name(lx->name) && lx->name == ly->name && lx->args.size() >= 2 && ly->args.size() == lx->args.size() &&
+                  lx->args[1] == ly->args[1] && ((lx->args[0] == "A" && ly->args[0] == "B") || (lx->args[0] == "B" && ly->args[0] == "A"));
+        if (ok && is_masked_load_name(lx->name)) ok = lx->args.size() == 3 && lx->args[2] == ly->args[2];
+        if (!ok) return std::unexpected(std::format("arm64: '{}' fma does not multiply load(A, d) by load(B, d): {}", v.name, where));
+        ++fmas;
+        return {};
+    };
+    for (const Stmt* st : v.wave) {
+        const size_t eq = st->head.find(" = ");
+        if (!st->head.starts_with("%") || eq == std::string::npos) continue;
+        const auto c = parse_call_expr(std::string_view(st->head).substr(eq + 3));
+        if (!c || !(c->name == "ffma" || c->name == "fma" || c->name == "fma_tile4")) continue;
+        if (auto r = check(*c, st->head); !r) return r;
+    }
+    if (fmas == 0) return std::unexpected(std::format("arm64: '{}' @wave has no A*B fma accumulation", v.name));
+    return {};
+}
+
+// spmv: sealed CSR witnesses; every ffma is val[k] * gather(X, col_idx[k]) at one index k; every store
+// is store.scalar(Y, %r, reduce.add(<ffma accumulator>)).
+inline std::expected<void, std::string> check_spmv_semantics(const UnitView& v) {
+    for (std::string_view r : {"row_ptr", "col_idx", "val"}) {
+        if (!has_req(v, std::format("proof.sealed({})", r))) {
+            return std::unexpected(std::format("arm64: '{}' lacks the witness 'req proof.sealed({})' for its unchecked CSR accesses", v.name, r));
+        }
+    }
+    const WaveSsa ssa(v);
+    auto ffma_ok = [&](std::string_view expr) {
+        const auto f = ssa.call(expr);
+        if (!f || f->name != "ffma" || f->args.size() != 3) return false;
+        const auto vl = ssa.call(f->args[0]), g = ssa.call(f->args[1]);
+        if (!vl || !g || !is_load_name(vl->name) || vl->args.size() < 2 || vl->args[0] != "val") return false;
+        if (!g->name.starts_with("gather<") || g->args.size() != 3 || g->args[0] != "X") return false;
+        const auto ci = ssa.call(g->args[1]);
+        if (!ci || ci->name != vl->name || ci->args.size() != vl->args.size() || ci->args[0] != "col_idx" || ci->args[1] != vl->args[1]) return false;
+        if (is_masked_load_name(vl->name)) return vl->args.size() == 3 && ci->args[2] == vl->args[2] && g->args[2] == vl->args[2];
+        return true;
+    };
+    size_t fmas = 0, stores = 0;
+    for (const Stmt* st : v.wave) {
+        const size_t eq = st->head.find(" = ");
+        if (st->head.starts_with("%") && eq != std::string::npos) {
+            const auto c = parse_call_expr(std::string_view(st->head).substr(eq + 3));
+            if (c && c->name == "ffma") {
+                if (!ffma_ok(std::string_view(st->head).substr(eq + 3))) {
+                    return std::unexpected(std::format("arm64: '{}' ffma is not val[k] * X[col_idx[k]]: {}", v.name, st->head));
+                }
+                ++fmas;
+            }
+            continue;
+        }
+        const auto c = parse_call_expr(st->head);
+        if (!c || !c->name.starts_with("store")) continue;
+        bool ok = c->name == "store.scalar" && c->args.size() == 3 && c->args[0] == "Y" && c->args[1] == "%r";
+        if (ok) {
+            const auto red = ssa.call(c->args[2]);
+            ok = red && red->name == "reduce.add" && red->args.size() == 1 && ffma_ok(red->args[0]);
+        }
+        if (!ok) return std::unexpected(std::format("arm64: '{}' store is not store.scalar(Y, %r, reduce.add(<row dot>)): {}", v.name, st->head));
+        ++stores;
+    }
+    if (fmas < 2 || stores != 1) return std::unexpected(std::format("arm64: '{}' @wave is not one row-dot store per CSR row", v.name));
+    return {};
 }
 
 inline const std::string kAbiL0 = "abi.aapcs64 leaf: volatile x0..x17 / v0..v7, v16..v31 only, zero stack";
@@ -525,22 +778,26 @@ inline Arm64CompiledKernel emit_axpy(const UnitView& v, uint32_t U) {
     auto L_vec = cb.new_label(), L_tail = cb.new_label(), L_ret = cb.new_label();
     auto L_main = cb.new_label(), L_vloop = cb.new_label(), L_sloop = cb.new_label();
     a.cbz(rC, L_vec);
+    // Provenance of the unrolled main loop: U q-registers = FPI floats = 16*U bytes per iteration.
+    const std::string bounds_x = std::format("proof.affine_bounds(%i + {} < N): X[i..i+{}) in bounds", FPI - 1, FPI);
+    const std::string bounds_y = std::format("proof.affine_bounds(%i + {} < N): Y[i..i+{}) in bounds", FPI - 1, FPI);
+    const std::string cursor_step = std::format("pointer strength reduction (cursor += {} B)", 16 * U);
     auto main_body = [&](bool prefetch) {
-        cb.context(w_ldx, "proof.affine_bounds(%i + 15 < N): X[i..i+16) in bounds");
+        cb.context(w_ldx, bounds_x);
         if (prefetch) {
             cb.context("tier.residency(X/Y, l2_stream) AOT regime: prfm ahead", "@topology regime N > 4096: prefetch 512 B ahead");
             a.prfm(false, rX, 512);
             a.prfm(true, rY, 512);
         }
-        cb.context(w_ldx, "proof.affine_bounds(%i + 15 < N): X[i..i+16) in bounds");
+        cb.context(w_ldx, bounds_x);
         for (unsigned u = 0; u < U; ++u) a.ldr(T::Q, 16 + u, rX, 16 * u);
-        cb.context(w_ldy, "proof.affine_bounds(%i + 15 < N): Y[i..i+16) in bounds");
+        cb.context(w_ldy, bounds_y);
         for (unsigned u = 0; u < U; ++u) a.ldr(T::Q, 24 + u, rY, 16 * u);
         cb.context(w_fma, l0_fma);
         for (unsigned u = 0; u < U; ++u) a.fmla4(24 + u, 16 + u, vA);
         cb.context(w_st, "ensures writes(Y); " + l0_disj);
         for (unsigned u = 0; u < U; ++u) a.str(T::Q, 24 + u, rY, 16 * u);
-        cb.context(w_loop, "pointer strength reduction (cursor += 64 B)");
+        cb.context(w_loop, cursor_step);
         a.add_imm(rX, rX, 16 * U);
         a.add_imm(rY, rY, 16 * U);
         a.subs_imm(rC, rC, 1);
@@ -645,15 +902,15 @@ inline Arm64CompiledKernel emit_reduction(const UnitView& v, const RedSpec& rs) 
     const std::string w_red = v.wave_head("reduce", v.wave_head("tree_reduce", "reduce.add"));
     const std::string w_tail = v.wave_head("masked", "masked tail");
     const std::string w_ret = v.wave_head("return", "wave.return");
-    const std::string l0_clamp = "axiom.grounding clamp: c(x) == fmin(hi, fmax(lo, x)) (exact, IEEE minNum/maxNum)";
+    const std::string l0_clamp = "axiom.grounding clamp: c(x) == fmin(hi, fmax(lo, x)) (exact; NaN-propagating FMIN/FMAX = x86 vminps/vmaxps on a NaN datum)";
     const unsigned FPI = 4 * K;
     const unsigned log2fpi = unsigned(std::countr_zero(FPI));
 
     auto clamp_q = [&](unsigned q) {
         cb.context(w_max, l0_clamp);
-        a.fmaxnm4(q, vLo, q);
+        a.fmax4(q, vLo, q);
         cb.context(w_min, l0_clamp);
-        a.fminnm4(q, vHi, q);
+        a.fmin4(q, vHi, q);
     };
     if (rs.clamp) {
         cb.context(v.wave_head("splat<8,f32>(lo)", "%vlo = splat(lo)"), "@axiom lo:f32 (s0)");
@@ -734,9 +991,9 @@ inline Arm64CompiledKernel emit_reduction(const UnitView& v, const RedSpec& rs) 
     a.ldr_post(T::S, 24, rA, 4);
     if (rs.clamp) {
         cb.context(w_max, l0_clamp);
-        a.fmaxnm_s(24, 0, 24);
+        a.fmax_s(24, 0, 24);
         cb.context(w_min, l0_clamp);
-        a.fminnm_s(24, 1, 24);
+        a.fmin_s(24, 1, 24);
         cb.context(w_op, l0_bound);
         a.fadd_s(17, 17, 24);
     } else {
@@ -763,7 +1020,7 @@ inline Arm64CompiledKernel emit_reduction(const UnitView& v, const RedSpec& rs) 
     k.summary = std::format("{}: {} q-accumulators ({} floats/iter, K = L/4 from the @axiom Higham bound), remainder ladder "
                             "(<=1 block per accumulator), fadd tree + 2x faddp, <=3-element scalar tail chain merged once; "
                             "rounding depth ceil(N/{}) + {} <= bound",
-                            rs.clamp ? "clamp_sum (fmaxnm/fminnm clamp, fadd accumulate)" : "dot (fmla accumulate)", K, FPI, 4 * K,
+                            rs.clamp ? "clamp_sum (NaN-propagating fmax/fmin clamp, fadd accumulate)" : "dot (fmla accumulate)", K, FPI, 4 * K,
                             k.arm64_depth_extra);
     return k;
 }
@@ -922,9 +1179,7 @@ inline std::expected<Arm64CompiledKernel, std::string> compile_unit_arm64(const 
             if (!has("ffma(") || !(has("store.") || has("store_tile4(") || has("store(")) || !has("splat")) {
                 return std::unexpected(std::format("arm64: '{}' has an axpy signature but its @wave is not splat/ffma/store", v.name));
             }
-            if (v.ensure_with("fma(alpha, X[i], Y[i])").find("fma(alpha, X[i], Y[i])") == std::string::npos) {
-                return std::unexpected(std::format("arm64: '{}' lacks ensures Y'[i] == fma(alpha, X[i], Y[i])", v.name));
-            }
+            if (auto sem = check_axpy_semantics(v); !sem) return std::unexpected(sem.error());
             uint32_t U = 4;
             if (const Stmt* loop = v.find_wave("unroll(")) {
                 const size_t p = loop->head.find("unroll(") + 7;
@@ -944,6 +1199,7 @@ inline std::expected<Arm64CompiledKernel, std::string> compile_unit_arm64(const 
             if (!has("fmax(" + ssa(slo) + ",") || !has("fmin(" + ssa(shi) + ",")) {
                 return std::unexpected(std::format("arm64: '{}' clamp must be fmin({}, fmax({}, a))", v.name, ssa(shi), ssa(slo)));
             }
+            if (auto sem = check_clamp_semantics(v); !sem) return std::unexpected(sem.error());
             if (!reassoc) return std::unexpected(std::format("arm64: '{}' reduction needs fp.mode(bounded_reassoc, ...)", v.name));
             uint32_t L = 0, c = 0;
             auto K = accumulators_from_bound(v, L, c);
@@ -959,6 +1215,7 @@ inline std::expected<Arm64CompiledKernel, std::string> compile_unit_arm64(const 
             if (v.ensure_with("real(A[i]) * real(B[i])").find("real(A[i]) * real(B[i])") == std::string::npos) {
                 return std::unexpected(std::format("arm64: '{}' ensures is not the dot-product Higham contract", v.name));
             }
+            if (auto sem = check_dot_semantics(v); !sem) return std::unexpected(sem.error());
             if (!reassoc) return std::unexpected(std::format("arm64: '{}' reduction needs fp.mode(bounded_reassoc, ...)", v.name));
             uint32_t L = 0, c = 0;
             auto K = accumulators_from_bound(v, L, c);
@@ -971,6 +1228,7 @@ inline std::expected<Arm64CompiledKernel, std::string> compile_unit_arm64(const 
             if (!has("gather<") || !has("ffma(") || !has("store.scalar(") || !has("reduce.add(")) {
                 return std::unexpected(std::format("arm64: '{}' @wave is not the CSR gather / ffma / reduce / store graph", v.name));
             }
+            if (auto sem = check_spmv_semantics(v); !sem) return std::unexpected(sem.error());
             if (!reassoc) return std::unexpected(std::format("arm64: '{}' reduction needs fp.mode(bounded_reassoc, ...)", v.name));
             uint32_t L = 0, c = 0;
             auto K = accumulators_from_bound(v, L, c);
@@ -1064,11 +1322,12 @@ inline std::vector<float> floats_of(const std::vector<uint8_t>& b) {
 // Exact-sized regions at well separated bases (any 1-byte over-read / over-write faults).
 inline uint64_t region_base(unsigned i) { return 0x0000100000000000ull + uint64_t(i) * 0x0000000100000000ull; }
 
-inline float fmaxnm(float a, float b) {
-    return std::bit_cast<float>(arm64_detail::fp_minmaxnum(std::bit_cast<uint32_t>(a), std::bit_cast<uint32_t>(b), true));
+// AArch64 FMAX / FMIN (NaN-propagating), the clamp operators of the NEON clamp_sum lowering.
+inline float fmax_a64(float a, float b) {
+    return std::bit_cast<float>(arm64_detail::fp_minmax(std::bit_cast<uint32_t>(a), std::bit_cast<uint32_t>(b), true));
 }
-inline float fminnm(float a, float b) {
-    return std::bit_cast<float>(arm64_detail::fp_minmaxnum(std::bit_cast<uint32_t>(a), std::bit_cast<uint32_t>(b), false));
+inline float fmin_a64(float a, float b) {
+    return std::bit_cast<float>(arm64_detail::fp_minmax(std::bit_cast<uint32_t>(a), std::bit_cast<uint32_t>(b), false));
 }
 
 }  // namespace arm64_validate
@@ -1197,7 +1456,7 @@ inline std::expected<Arm64ValidationReport, std::string> validate_arm64_unit(con
                     const float res = std::bit_cast<float>(st.v[0][0]);
                     double exact = 0.0, absum = 0.0;
                     for (size_t i = 0; i < size_t(N); ++i) {
-                        const double t = clamp ? double(fminnm(hi, fmaxnm(lo, A[i]))) : double(A[i]) * double(B[i]);
+                        const double t = clamp ? double(fmin_a64(hi, fmax_a64(lo, A[i]))) : double(A[i]) * double(B[i]);
                         exact += t;
                         absum += std::fabs(t);
                     }

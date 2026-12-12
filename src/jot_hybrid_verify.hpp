@@ -640,6 +640,7 @@ struct UnitModel {
     std::vector<Param> params;
     std::string ret_type;
     std::string fp_mode;  // strict_ieee | bounded_reassoc | ftz_daz
+    std::string fp_ftz_daz;  // second fp.mode argument verbatim, e.g. "ftz_daz=off" (empty when absent)
     std::vector<std::string> ensures;
     std::vector<std::string> size_reqs;  // proof.size(...) arguments
     std::vector<std::string> sealed;     // proof.sealed(...) arguments
@@ -715,7 +716,10 @@ inline UnitModel build_model(const UnitIR& ir) {
         M.params.push_back(std::move(P));
     }
     for (const Stmt& s : ax->body) {
-        if (auto c = parse_call(s.head); c && c->name == "fp.mode" && !c->args.empty()) M.fp_mode = c->args[0];
+        if (auto c = parse_call(s.head); c && c->name == "fp.mode" && !c->args.empty()) {
+            M.fp_mode = c->args[0];
+            M.fp_ftz_daz = c->args.size() == 2 ? c->args[1] : std::string{};
+        }
         if (s.head.starts_with("ensures ")) M.ensures.push_back(s.head.substr(8));
         if (auto c = parse_call(s.head.starts_with("req ") ? std::string_view(s.head).substr(4) : std::string_view{});
             c && c->name == "proof.size" && c->args.size() == 1) {
@@ -6524,6 +6528,7 @@ inline constexpr std::string_view kWave =
     "wave.return_void\n";
 inline constexpr std::string_view kEnsuresFma = "forall(i in 0..N: Y'[i] == fma(alpha, X[i], Y[i]))";
 inline constexpr std::string_view kEnsuresFenced = "fenced(writes(Y)) before return";
+inline constexpr std::string_view kEnsuresWrites = "writes(Y)";
 
 // Regime table parsed from the IR: regime(N <= T1, ..), regime(T1 < N <= T2, ..), regime(T2 < N, nt_stream(Y)).
 struct RegimeTable {
@@ -6572,10 +6577,24 @@ inline void tier1(const UnitModel& M, std::span<const XInst> X, TierReport& R) {
                      M.params[3].name == "alpha" && M.params[3].f32 && M.ret_type == "void";
     if (!sig) bad("tier1.aot_contract", "@axiom", "signature must be spec(N:u64, X:region<f32,N>, Y:region_mut<f32,N>, alpha:f32) -> void");
     if (M.fp_mode != "strict_ieee") bad("tier1.aot_contract", "@axiom", "fp.mode must be strict_ieee (one rounding per element)");
+    // Subnormal X/Y/alpha are part of the strict_ieee contract: FTZ/DAZ would flush them silently.
+    if (M.fp_ftz_daz != "ftz_daz=off") bad("tier1.aot_contract", "@axiom", "fp.mode must declare ftz_daz=off (subnormals are preserved)");
     const bool has_fma = std::find(M.ensures.begin(), M.ensures.end(), kEnsuresFma) != M.ensures.end();
     const bool has_fence = std::find(M.ensures.begin(), M.ensures.end(), kEnsuresFenced) != M.ensures.end();
     if (!has_fma) bad("tier1.aot_contract", "@axiom", std::format("missing postcondition 'ensures {}'", kEnsuresFma));
     if (!has_fence) bad("tier1.aot_contract", "@axiom", std::format("missing postcondition 'ensures {}'", kEnsuresFenced));
+    // The postcondition set is exact: an extra clause (e.g. Y'[i] == 0.0) would contradict the fma postcondition
+    // and is not discharged by any proof below.
+    {
+        static constexpr std::string_view kExpected[] = {kEnsuresFma, kEnsuresWrites, kEnsuresFenced};
+        const bool exact = M.ensures.size() == std::size(kExpected) &&
+                           std::is_permutation(M.ensures.begin(), M.ensures.end(), std::begin(kExpected), std::end(kExpected));
+        if (!exact) {
+            bad("tier1.aot_contract", "@axiom",
+                std::format("postconditions must be exactly {{'{}', '{}', '{}'}} ({} declared)", kEnsuresFma, kEnsuresWrites, kEnsuresFenced,
+                            M.ensures.size()));
+        }
+    }
     if (M.oracle != "spec(0,X,Y,a) == Y") bad("tier1.aot_contract", "@axiom", "oracle must be spec(0,X,Y,a) == Y");
     std::string body;
     gemm::render_wave(M.wave->body, 0, [](const Stmt&) { return true; }, body);
@@ -6621,6 +6640,35 @@ inline void tier1(const UnitModel& M, std::span<const XInst> X, TierReport& R) {
                                    "never redefined; {} vector stores of which {} vmovntps",
                                    fmas, alpha_reg, vstores, nts));
     ++R.obligations;
+
+    // (b') DRAM loop store discipline: the loop that realises nt_when(regime == 2) streams the whole tile with
+    // vmovntps. A temporal vmovaps / vmaskmovps store in that loop would pull Y lines back into the cache
+    // hierarchy despite tier.residency(Y, nt_bypass), so every vector store in the loop body must be vmovntps
+    // (exactly one per tile vector: 4 per iteration).
+    {
+        size_t nt_loops = 0;
+        for (const XInst& j : X) {
+            if (j.flow != Flow::Jcc || j.target < 0 || size_t(j.target) > j.offset) continue;  // back-edges only
+            size_t loop_nt = 0, temporal = 0;
+            for (const XInst& x : X) {
+                if (x.offset < size_t(j.target) || x.offset >= j.offset) continue;
+                loop_nt += is_nt_store(x);
+                temporal += is_ymm_store(x) || is_mask_store(x);
+            }
+            if (loop_nt == 0) continue;
+            ++nt_loops;
+            if (temporal != 0 || loop_nt != 4) {
+                bad("tier1.aot_nt", at(j),
+                    std::format("nt_stream loop [0x{:04x}, 0x{:04x}] has {} vmovntps and {} temporal vector store(s): all 4 tile stores must be "
+                                "non-temporal",
+                                j.target, j.offset, loop_nt, temporal));
+            }
+        }
+        if (nt_loops != 1) bad("tier1.aot_nt", "machine code", std::format("{} loops contain vmovntps (exactly one nt_stream loop)", nt_loops));
+        if (!R.diagnostics.empty()) return;
+        R.proofs.push_back("nt_stream: the single DRAM loop stores all 4 tile vectors with vmovntps (no temporal store re-allocates Y lines)");
+        ++R.obligations;
+    }
 
     // (c) per-block dataflow isomorphism: every Y store is fma(alpha, X[d], Y[d]) at the same element offset d.
     std::set<int64_t> targets;
@@ -6776,6 +6824,29 @@ inline void tier2(const UnitModel& M, std::span<const XInst> X, TierReport& R) {
             else disps.insert(x.m.disp);
         }
     }
+    // (b') GPR width: N is a u64, so every legacy GPR operation (the N == 0 gate `test rcx, rcx`, the trip-count copies
+    // `mov rax, rcx`, lea / shifts / sub / cmp) must be 64-bit (REX.W). A 32-bit form truncates N (e.g. N = 2^32 would
+    // skip all work). The only exceptions are `and r32, imm` with imm >= 0 (the result <= imm, so zero-extension is
+    // exact) and a 32-bit inc / dec of a register whose last definition is such an `and`.
+    {
+        std::array<bool, 16> bounded{};
+        for (const XInst& x : X) {
+            if (!legacy(x) || x.flow != Flow::Seq || is_nop(x)) continue;
+            const uint16_t defs = gpr_defs(x);
+            if (!x.W && (x.op == 0x81 || x.op == 0x83) && x.digit == 4 && !x.mem && x.has_imm && x.imm >= 0 && x.rm >= 0) {
+                bounded[size_t(x.rm)] = true;
+                continue;
+            }
+            if (!x.W && x.op == 0xFF && !x.mem && x.digit <= 1 && x.rm >= 0 && bounded[size_t(x.rm)]) continue;
+            if (!x.W) {
+                bad("tier2.aot_width", at(x),
+                    std::format("{}: 32-bit GPR operation on the u64 trip-count path (REX.W required; it truncates N >= 2^32)", x.mnemonic));
+            }
+            for (unsigned r = 0; r < 16; ++r) {
+                if ((defs >> r) & 1u) bounded[r] = false;
+            }
+        }
+    }
     if (!R.diagnostics.empty()) return;
     R.proofs.push_back(std::format("KernelCtx: {} read(s) (rodata qword @0 -> r10, alpha dword @{} = arg[{}]) inside the 64-byte immutable context; "
                                    "{} rodata read(s) of lane_iota[0..8); r9 / r10 never redefined",
@@ -6831,6 +6902,10 @@ inline void tier2(const UnitModel& M, std::span<const XInst> X, TierReport& R) {
     for (const XInst& x : X) {
         if (legacy(x) && x.op == 0x8D && x.reg == RAX && plain(x, RCX) && x.m.disp < 0) slack = -x.m.disp;
         if (is_prefetch(x)) {
+            if (x.digit != 1) {
+                bad("tier2.aot_prefetch", at(x),
+                    std::format("{}: hint.prefetch_t0 requires prefetcht0 (0F 18 /1), not hint /{}", x.mnemonic, x.digit));
+            }
             if (!(plain(x, RDX) || plain(x, R8)) || (pdisp >= 0 && pdisp != x.m.disp)) {
                 bad("tier2.aot_prefetch", at(x), "prefetches must all be [rdx|r8 + D] with one D");
             }
@@ -7306,6 +7381,26 @@ inline bool preconditions(const UnitIR& ir, std::span<const uint8_t> code, const
         return false;
     }
     X = std::move(*xs);
+    // Non-temporal stores are licensed only by the IR itself (tier.residency(<region_mut>, nt_bypass)). Re-derive the
+    // obligation here so a machine-only certificate (verify_machine_code without certify_unit) cannot bypass it.
+    const bool nt_code = cert.uses_nt_stores || std::ranges::any_of(X, [](const XInst& x) { return axpy_aot::is_nt_store(x); });
+    if (nt_code || is_axpy_aot(M)) {
+        const IrCheckResult irc = verify_ir(ir);
+        const auto& regions = irc.contract.nt_bypass_regions;
+        if (!irc.ok) {
+            fail(R, "hybrid.nt_undeclared", "@topology", "verify_ir rejects the IR, so no nt_bypass residency is established");
+            return false;
+        }
+        if (regions.empty()) {
+            fail(R, "hybrid.nt_undeclared", "@topology",
+                 "machine code / template uses non-temporal stores, but @topology declares no tier.residency(<region_mut>, nt_bypass)");
+            return false;
+        }
+        if (is_axpy_aot(M) && std::ranges::find(regions, std::string("Y")) == regions.end()) {
+            fail(R, "hybrid.nt_undeclared", "@topology", "axpy_f32_aot streams Y with vmovntps: tier.residency(Y, nt_bypass) is required");
+            return false;
+        }
+    }
     return true;
 }
 

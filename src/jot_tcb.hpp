@@ -1106,6 +1106,21 @@ struct InstInfo {
     bool sfence = false;           // 0F AE F8 (store fence)
 };
 
+// Alignment-faulting VEX moves (#GP on a misaligned address): returns the required alignment, 0 otherwise.
+//   map 0F: 28/29 vmovaps|vmovapd (pp 0|1), 2B vmovntps|vmovntpd (pp 0|1), 6F/7F vmovdqa (pp 1), E7 vmovntdq (pp 1)
+//   map 0F38: 2A vmovntdqa (pp 1)
+inline uint32_t aligned_access_bytes(const InstInfo& x) {
+    if (!x.vex || !x.has_mem) return 0;
+    bool aligned = false;
+    if (x.map == 1) {
+        aligned = ((x.opc == 0x28 || x.opc == 0x29 || x.opc == 0x2B) && x.pp <= 1) ||
+                  ((x.opc == 0x6F || x.opc == 0x7F || x.opc == 0xE7) && x.pp == 1);
+    } else if (x.map == 2) {
+        aligned = x.opc == 0x2A && x.pp == 1;
+    }
+    return aligned ? (x.L ? 32u : 16u) : 0u;
+}
+
 class Decoder {
 public:
     // spill = true: canonical structured-frame mode (verify_machine_code(..., true)). push/pop r64
@@ -1983,6 +1998,18 @@ inline void verify_spill_frame(const Decoder& dec, VerificationCertificate& cert
                 add("abi.spill_scratch", i,
                     std::format("{}: [rsp+{}] ({} B) is outside the scratch area [{}, {})", mn, x.disp, x.access_bytes, 16 * X, frame));
             }
+            // Win64 only guarantees a 16-byte aligned rsp after the canonical prologue. An alignment-faulting
+            // access (vmovaps / vmovapd / vmovdqa / vmovntps / vmovntpd / vmovntdq / vmovntdqa) is therefore
+            // provably aligned only when it needs <= 16 bytes and its displacement is a multiple of that.
+            if (const uint32_t need = aligned_access_bytes(x); need != 0 && !x.is_lea) {
+                if (need > 16) {
+                    add("abi.spill_align", i,
+                        std::format("{}: [rsp+{}] requires {}-byte alignment, but rsp is only 16-byte aligned after the prologue", mn,
+                                    x.disp, need));
+                } else if (x.disp % int64_t(need) != 0) {
+                    add("abi.spill_align", i, std::format("{}: [rsp+{}] is never {}-byte aligned (#GP)", mn, x.disp, need));
+                }
+            }
         }
         const uint16_t bad_g = uint16_t(x.gprs & kNonvolatileGprs & ~allowed_nv_g & ~uint16_t(1u << 4));
         const uint16_t bad_v = uint16_t(x.vecs & kNonvolatileVecs & ~allowed_nv_v);
@@ -2158,6 +2185,35 @@ inline VerificationCertificate certify_unit(const UnitIR& ir, std::span<const ui
 
 // Certificate integrity: digest must match the fields it binds.
 inline bool certificate_intact(const VerificationCertificate& c) { return compute_cert_digest(c) == c.cert_digest; }
+
+// Memory-effect discipline of the IR-lowered calling conventions (shared by the loader and the proof
+// cache). The ABI tag selects how the caller passes and trusts its buffers, so the digest-bound store
+// facts of the certificate must agree with it:
+//   read-only ABIs (DotF32, ClampSumF32)        : no memory store at all (and hence no vmovntps);
+//   mutable-output ABIs (AxpyF32, FilterGtF32,  : at least one memory store (the output region);
+//     SpmvCsrF32, GemmMicro6x16F32)
+//   non-temporal stores                         : only AxpyF32 (tier.residency(Y, nt_bypass)) or WaveGeneric.
+// nullptr = consistent.
+inline const char* abi_store_mismatch(const VerificationCertificate& c, abi::KernelAbi kind) {
+    using K = abi::KernelAbi;
+    switch (kind) {
+        case K::DotF32:
+        case K::ClampSumF32:
+            if (c.writes_memory || c.uses_nt_stores) return "read-only ABI requires a certificate without memory stores";
+            return nullptr;
+        case K::AxpyF32:
+        case K::FilterGtF32:
+        case K::SpmvCsrF32:
+        case K::GemmMicro6x16F32:
+            if (!c.writes_memory) return "mutable-output ABI requires a memory-writing certificate";
+            if (c.uses_nt_stores && kind != K::AxpyF32) return "non-temporal stores are only licensed for the AXPY ABI";
+            return nullptr;
+        case K::WaveGeneric:
+            return nullptr;
+        default:
+            return c.uses_nt_stores ? "non-temporal stores are only licensed for the AXPY ABI" : nullptr;
+    }
+}
 
 // =====================================================================================
 // 3. Rodata checker: the LUT / iota pool handed to kernels must be exactly canonical.

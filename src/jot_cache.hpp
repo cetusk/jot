@@ -579,7 +579,8 @@ private:
     // Only IR-lowered units are cached (probes are runtime-only, never IR-bound), and the ABI tag
     // selects the entry convention, so it must agree with the digest-bound frame / store facts:
     // the GEMM micro-kernel is exactly the spill-frame, memory-writing unit; every other cached
-    // ABI is a leaf unit without a spill frame.
+    // ABI is a leaf unit without a spill frame. The store facts (writes_memory / uses_nt_stores)
+    // must match the ABI's memory effects exactly as the loader requires (abi_store_mismatch).
     static bool abi_matches_cert(uint32_t abi_tag, const VerificationCertificate& c) {
         using K = abi::KernelAbi;
         switch (abi_tag) {
@@ -589,9 +590,9 @@ private:
             case uint32_t(K::ClampSumF32):
             case uint32_t(K::SpmvCsrF32):
             case uint32_t(K::WaveGeneric):
-                return !c.uses_spill_frame;
+                return !c.uses_spill_frame && abi_store_mismatch(c, K(abi_tag)) == nullptr;
             case uint32_t(K::GemmMicro6x16F32):
-                return c.uses_spill_frame && c.writes_memory;
+                return c.uses_spill_frame && c.writes_memory && abi_store_mismatch(c, K(abi_tag)) == nullptr;
             default:  // probes (ProbeAddChain / ProbeFma* / ProbeLoadBw) and undefined tags
                 return false;
         }
