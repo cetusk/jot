@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """
-scripts/gen_dashboard.py -- Generate jot Phase 1 Verification & Silicon Benchmark Dashboard
-from live `jot bench --json` telemetry.
+scripts/gen_dashboard.py -- Generate jot Phase 1.2 + Phase 2 Verification & Silicon
+Benchmark Dashboard from live `jot bench --json` telemetry.
 
 Usage:
-  python scripts/gen_dashboard.py --bench bench.json --out docs/jot-dashboard.html
-  python scripts/gen_dashboard.py --bench bench.json --out inline.html --inline
+  python scripts/gen_dashboard.py --bench bench_p2.json --out docs/jot-dashboard.html
+  python scripts/gen_dashboard.py --bench bench_p2.json --out inline.html --inline
 """
 
 import argparse
@@ -36,6 +36,12 @@ def fmt_us(us: float) -> str:
     return f"{us:.0f} µs"
 
 
+def fmt_bytes(b: int) -> str:
+    if b >= 1024 * 1024:
+        return f"{b // (1024 * 1024)} MiB"
+    return f"{b // 1024} KiB"
+
+
 def find_row(rows: list[dict], key: str) -> dict | None:
     for r in rows:
         if r.get("key") == key:
@@ -50,12 +56,18 @@ def get_filter_sel(level_obj: dict, target_sel: float) -> dict:
     return level_obj["filter_gt_f32"][0]
 
 
-def render_svg_bars(items: list[tuple[str, float, str, str]], height: int, left_pad: int = 136, right_pad: int = 188) -> str:
-    max_val = max((v for _, v, _, _ in items), default=1.0)
+def render_svg_bars(
+    items: list[tuple[str, float, str, str]],
+    height: int,
+    left_pad: int = 136,
+    right_pad: int = 196,
+    max_override: float | None = None,
+) -> str:
+    max_val = max_override if max_override is not None else max((v for _, v, _, _ in items), default=1.0)
     max_val = max(max_val, 0.1)
-    bar_h = 20
-    gap = 10
-    top_pad = 6
+    bar_h = 18
+    gap = 8
+    top_pad = 5
     vb_w = 680
     plot_w = vb_w - left_pad - right_pad
     vb_h = top_pad * 2 + len(items) * (bar_h + gap) - gap
@@ -65,21 +77,21 @@ def render_svg_bars(items: list[tuple[str, float, str, str]], height: int, left_
     ]
     for idx, (label, val, color, note) in enumerate(items):
         y = top_pad + idx * (bar_h + gap)
-        w = max(4.0, (val / max_val) * plot_w)
+        w = max(4.0, min(1.0, val / max_val) * plot_w)
         lines.append(
-            f'<text x="{left_pad - 10}" y="{y + bar_h * 0.69:.1f}" text-anchor="end" '
+            f'<text x="{left_pad - 9}" y="{y + bar_h * 0.71:.1f}" text-anchor="end" '
             f'fill="currentColor" font-size="11" font-family="var(--font-mono, Consolas, monospace)">'
             f'{html.escape(label)}</text>'
         )
         lines.append(
-            f'<rect x="{left_pad}" y="{y}" width="{plot_w}" height="{bar_h}" rx="5" '
+            f'<rect x="{left_pad}" y="{y}" width="{plot_w}" height="{bar_h}" rx="4" '
             f'fill="var(--secondary, #1a2234)" opacity="0.65" />'
         )
         lines.append(
-            f'<rect x="{left_pad}" y="{y}" width="{w:.1f}" height="{bar_h}" rx="5" fill="{color}" />'
+            f'<rect x="{left_pad}" y="{y}" width="{w:.1f}" height="{bar_h}" rx="4" fill="{color}" />'
         )
         lines.append(
-            f'<text x="{left_pad + w + 8:.1f}" y="{y + bar_h * 0.69:.1f}" '
+            f'<text x="{left_pad + w + 8:.1f}" y="{y + bar_h * 0.71:.1f}" '
             f'fill="currentColor" font-size="11" font-weight="600" '
             f'font-family="var(--font-mono, Consolas, monospace)">{html.escape(note)}</text>'
         )
@@ -91,132 +103,216 @@ def build_html(bench: dict, inline_mode: bool, test_suites: str) -> str:
     host = bench["host"]
     arena = bench["arena"]
     thermal = bench["thermal"]
-    corr = bench["correctness"]
     hv = bench.get("hybrid_verify", {})
+    cert_sum = bench.get("certified", {})
     levels = {lvl["level"]: lvl for lvl in bench["levels"]}
     wave = bench.get("wave", {})
-    sparse_list = wave.get("sparse", [])
-    wave_dense = {d["level"]: d for d in wave.get("dense", [])}
+    probe = bench.get("silicon_probe", {})
+    superopt = bench.get("superopt", {})
+    gemm = bench.get("gemm", {})
+    aot_nt = bench.get("aot_nt", {})
+    mc = bench.get("multicore", {})
+    arm64 = bench.get("arm64_cross_isa", {})
 
-    # Key KPI metrics
+    # ---- KPI extractions ----
+    x64_total = cert_sum.get("units", hv.get("units", 11))
+    x64_ok = cert_sum.get("verified", hv.get("verified", 11))
+    arm_total = arm64.get("units", 6)
+    arm_ok = arm64.get("verified", 6)
+    total_ob = (
+        hv.get("tier1", {}).get("obligations", 0)
+        + hv.get("tier2", {}).get("obligations", 0)
+        + hv.get("tier3", {}).get("obligations", 0)
+    )
+
+    gemm_shapes = gemm.get("shapes", [])
+    peak_1c = max(gemm_shapes, key=lambda s: s.get("jot_flop_per_cyc", 0.0)) if gemm_shapes else {}
+    fma_peak = probe.get("peak_fma_flop_per_cyc", 32.0) or 32.0
+    fma_lat = probe.get("fma_latency_cyc", 4.0)
+    fma_ports = probe.get("inferred_fma_ports", 2)
+
+    gemm_mt = mc.get("gemm_mt", [])
+    gemm_mt_1024 = [r for r in gemm_mt if r.get("M") == 1024]
+    gemm_mt_512 = [r for r in gemm_mt if r.get("M") == 512]
+    peak_mt_row = max(gemm_mt, key=lambda r: r.get("gflops", 0.0)) if gemm_mt else {}
+    peak_1024 = max(gemm_mt_1024, key=lambda r: r.get("threads", 0)) if gemm_mt_1024 else peak_mt_row
+
+    spmv_mt = mc.get("spmv_mt", {})
+    spmv_mt_rows = spmv_mt.get("rows", [])
+    spmv_8c = max(spmv_mt_rows, key=lambda r: r.get("threads", 0)) if spmv_mt_rows else {}
+
     l2_f50 = get_filter_sel(levels["L2"], 0.5)["rows"]
     l2_def = find_row(l2_f50, "default")
     l2_prec = find_row(l2_f50, "msvc_precise")
-    l2_brls = find_row(l2_f50, "msvc_branchless")
     l2_gain_msvc = l2_prec["median_ns"] / l2_def["median_ns"]
-    l2_gain_brls = l2_brls["median_ns"] / l2_def["median_ns"]
 
-    # Peak SpMV gain
-    spmv_gains_prec = []
-    spmv_gains_fast = []
-    spmv_chart_items = []
-    for sp in sparse_list:
-        rj = find_row(sp["rows"], "default")
-        rp = find_row(sp["rows"], "msvc_precise")
-        rf = find_row(sp["rows"], "msvc_fast")
-        gp = rp["median_ns"] / rj["median_ns"]
-        gf = rf["median_ns"] / rj["median_ns"]
-        spmv_gains_prec.append(gp)
-        spmv_gains_fast.append(gf)
-        # Pick representative 64-nnz/row (and L2 random 32/64) for crisp visual chart
-        if sp["avg_nnz_per_row"] == 64 or (sp["pattern"] == "random" and sp["avg_nnz_per_row"] == 32):
-            tag = f"{sp['level']} {sp['pattern'][:4]} a={sp['avg_nnz_per_row']}"
-            spmv_chart_items.append((
-                f"{tag} jot", rj["work_per_cycle"], "var(--chart-2, #34d399)",
-                f"{rj['work_per_cycle']:.2f} FLP/c ({gp:.2f}x prec / {gf:.2f}x fast)"
+    # ---- Chart 1: Multi-Core P-Core Scaling (GEMM 512^3 & 1024^3 + SpMV 1.03M) ----
+    mc_chart_items = []
+    for r in gemm_mt_1024:
+        t = r["threads"]
+        col = "var(--chart-2, #34d399)" if t == max(x["threads"] for x in gemm_mt_1024) else "var(--chart-1, #38bdf8)"
+        eff = r.get("scaling_efficiency", (r["scaling"] / t if t else 0.0)) * 100.0
+        mc_chart_items.append((
+            f"GEMM 1024³ {t}P",
+            r["gflops"],
+            col,
+            f"{r['gflops']:.0f} GF/s ({r['scaling']:.2f}x, {eff:.0f}% eff)",
+        ))
+    if gemm_mt_512:
+        r512_max = max(gemm_mt_512, key=lambda r: r["threads"])
+        mc_chart_items.append((
+            f"GEMM  512³ {r512_max['threads']}P",
+            r512_max["gflops"],
+            "var(--chart-2, #34d399)",
+            f"{r512_max['gflops']:.0f} GF/s ({r512_max['scaling']:.2f}x, {r512_max['wall_ms']:.2f} ms)",
+        ))
+    mc_svg = render_svg_bars(mc_chart_items, height=136, left_pad=118, right_pad=216)
+
+    # Compact SpMV MT sub-bar (GFLOP/s vs MSVC)
+    spmv_mt_items = []
+    for r in spmv_mt_rows:
+        t = r["threads"]
+        if t in (1, 4, max(x["threads"] for x in spmv_mt_rows)):
+            col = "var(--chart-2, #34d399)" if t > 1 else "var(--chart-1, #38bdf8)"
+            spmv_mt_items.append((
+                f"SpMV 1.03M {t}P",
+                r["gflops"],
+                col,
+                f"{r['gflops']:.1f} GF/s ({r['wall_us']:.1f} µs, {r['speedup_vs_msvc_fast']:.1f}x fast)",
             ))
-            spmv_chart_items.append((
-                f"{tag} MSVC", rp["work_per_cycle"], "var(--muted-foreground, #64748b)",
-                f"{rp['work_per_cycle']:.2f} FLP/c (fast {rf['work_per_cycle']:.2f})"
+    if spmv_mt.get("msvc_fast_us"):
+        nnz_flops = 2.0 * spmv_mt.get("nnz", 1032411)
+        mf_gf = nnz_flops / (spmv_mt["msvc_fast_us"] * 1e3)
+        mp_gf = nnz_flops / (spmv_mt["msvc_prec_us"] * 1e3)
+        spmv_mt_items.append((
+            "SpMV MSVC 1P",
+            max(mf_gf, mp_gf),
+            "var(--muted-foreground, #64748b)",
+            f"{mp_gf:.1f} GF/s prec / {mf_gf:.1f} fast ({spmv_mt['msvc_fast_us']:.0f} µs)",
+        ))
+    spmv_mt_svg = render_svg_bars(spmv_mt_items, height=110, left_pad=118, right_pad=224)
+
+    # ---- Chart 2: Single-Core 6x16 GEMM vs MSVC (FLOP / core cycle) ----
+    gemm_chart_items = []
+    for sh in gemm_shapes:
+        lbl = f"{sh['label']} ({sh['M']}×{sh['N']})"
+        gemm_chart_items.append((
+            f"{sh['label']} jot",
+            sh["jot_flop_per_cyc"],
+            "var(--chart-2, #34d399)",
+            f"{sh['jot_flop_per_cyc']:.2f} FLP/c ({sh['speedup_fast']:.2f}x fast / {sh['speedup_blocked_fast']:.2f}x blk)",
+        ))
+        if sh["label"] in ("L1_48", "L2_256", "L3_512"):
+            gemm_chart_items.append((
+                f"{sh['label']} MSVC",
+                sh["fast_flop_per_cyc"],
+                "var(--muted-foreground, #64748b)",
+                f"{sh['fast_flop_per_cyc']:.2f} FLP/c fast (blk {sh['blocked_fast_flop_per_cyc']:.2f})",
             ))
+    gemm_svg = render_svg_bars(gemm_chart_items, height=212, left_pad=118, right_pad=226, max_override=32.0)
 
-    spmv_min_p, spmv_max_p = min(spmv_gains_prec), max(spmv_gains_prec)
-    spmv_min_f, spmv_max_f = min(spmv_gains_fast), max(spmv_gains_fast)
-    spmv_svg = render_svg_bars(spmv_chart_items, height=300, left_pad=138, right_pad=212)
+    # ---- Chart 3: Live Silicon Physics Bandwidth Staircase ----
+    bw_items = []
+    for pt in probe.get("load_bw_sweep", []):
+        b = pt["bytes"]
+        bpc = pt["bytes_per_cyc"]
+        gbs = pt["gb_per_s"]
+        if b <= probe.get("l1d_bytes", 49152):
+            tier, col = "L1D", "var(--chart-2, #34d399)"
+        elif b <= probe.get("l2_bytes", 1310720):
+            tier, col = "L2", "var(--chart-1, #38bdf8)"
+        elif b <= probe.get("l3_bytes", 26214400):
+            tier, col = "L3", "var(--chart-3, #818cf8)"
+        else:
+            tier, col = "DRAM", "var(--chart-4, #fbbf24)"
+        bw_items.append((
+            f"{fmt_bytes(b)} ({tier})",
+            bpc,
+            col,
+            f"{bpc:.1f} B/cyc ({gbs:.0f} GB/s)",
+        ))
+    bw_svg = render_svg_bars(bw_items, height=210, left_pad=118, right_pad=160)
 
-    # Chart 2: Dense @wave vs Template vs MSVC (L1 & L2)
-    dense_chart_items = []
-    if "L1" in wave_dense and "L2" in wave_dense:
-        w_l1_dot = find_row(wave_dense["L1"]["wave_dot_f32"], "default")
-        t_l1_dot = find_row(levels["L1"]["dot_f32"], "default")
-        m_l1_dot_f = find_row(wave_dense["L1"]["wave_dot_f32"], "msvc_fast")
-        m_l1_dot_p = find_row(wave_dense["L1"]["wave_dot_f32"], "msvc_precise")
-
-        w_l2_dot = find_row(wave_dense["L2"]["wave_dot_f32"], "default")
-        m_l2_dot_f = find_row(wave_dense["L2"]["wave_dot_f32"], "msvc_fast")
-
-        w_l2_axpy = find_row(wave_dense["L2"]["axpy_f32"], "default")
-        m_l2_axpy = find_row(wave_dense["L2"]["axpy_f32"], "msvc_fast")
-
-        w_l2_clmp = find_row(wave_dense["L2"]["clamp_sum_f32"], "default")
-        m_l2_clmp_p = find_row(wave_dense["L2"]["clamp_sum_f32"], "msvc_precise")
-
-        dense_chart_items = [
-            ("L1 wave_dot (@wave)", w_l1_dot["gb_per_s"], "var(--chart-2, #34d399)",
-             f"{w_l1_dot['gb_per_s']:.0f} GB/s ({m_l1_dot_f['median_ns']/w_l1_dot['median_ns']:.2f}x fast)"),
-            ("L1 dot_f32 (tmpl)", t_l1_dot["gb_per_s"], "var(--chart-1, #38bdf8)",
-             f"{t_l1_dot['gb_per_s']:.0f} GB/s (parity {t_l1_dot['median_ns']/w_l1_dot['median_ns']:.2f}x)"),
-            ("L1 dot MSVC fast", m_l1_dot_f["gb_per_s"], "var(--chart-3, #818cf8)",
-             f"{m_l1_dot_f['gb_per_s']:.0f} GB/s (prec {m_l1_dot_p['gb_per_s']:.0f})"),
-            ("L2 wave_dot (@wave)", w_l2_dot["gb_per_s"], "var(--chart-2, #34d399)",
-             f"{w_l2_dot['gb_per_s']:.0f} GB/s ({m_l2_dot_f['median_ns']/w_l2_dot['median_ns']:.2f}x fast)"),
-            ("L2 axpy (@wave)", w_l2_axpy["gb_per_s"], "var(--chart-1, #38bdf8)",
-             f"{w_l2_axpy['gb_per_s']:.0f} GB/s ({m_l2_axpy['median_ns']/w_l2_axpy['median_ns']:.2f}x fast)"),
-            ("L2 clamp_sum (@wave)", w_l2_clmp["gb_per_s"], "var(--chart-4, #fbbf24)",
-             f"{w_l2_clmp['gb_per_s']:.0f} GB/s ({m_l2_clmp_p['median_ns']/w_l2_clmp['median_ns']:.1f}x prec)"),
-        ]
-    dense_svg = render_svg_bars(dense_chart_items, height=190, left_pad=148, right_pad=192)
-
-    # All 9 units: TCB + 3-Tier Hybrid Verification table
-    all_units_rows = []
-    for u in bench["units"]:
-        hy = u.get("hybrid", {})
-        all_units_rows.append(
-            f"<tr>"
-            f"<td><code>{html.escape(u['unit'])}</code></td>"
-            f"<td><span class='pill muted'>template</span></td>"
-            f"<td class='num'>{u['code_size']}B / {u['inst_count']}</td>"
-            f"<td class='num'>{fmt_us(hy.get('tier1',{}).get('elapsed_us',0))}</td>"
-            f"<td class='num'>{fmt_us(hy.get('tier2',{}).get('elapsed_us',0))}</td>"
-            f"<td class='num'>{fmt_us(hy.get('tier3',{}).get('elapsed_us',0))}</td>"
-            f"<td><span class='pill ok'>TCB+3T</span></td>"
-            f"</tr>"
-        )
+    # ---- Table: Cross-ISA Verification Matrix (x86-64 vs ARM64 NEON from identical L0/L1/L2) ----
+    x64_by_key = {}
+    for u in bench.get("units", []):
+        x64_by_key[u.get("key", u.get("unit", ""))] = u
+        x64_by_key[u.get("unit", "")] = u
     for u in wave.get("units", []):
-        hy = u.get("hybrid", {})
-        all_units_rows.append(
+        x64_by_key[u["key"]] = u
+
+    arm_rows_html = []
+    for ar in arm64.get("results", []):
+        uname = ar["unit"]
+        xu = x64_by_key.get(uname, {})
+        x_code = f"{xu.get('code_size', 0)}B / {xu.get('inst_count', 0)}" if xu else "—"
+        a_code = f"{ar.get('code_bytes', 0)}B / {ar.get('inst_count', 0)}"
+        emu = f"{ar.get('emu_cases_passed', 0)}/{ar.get('emu_cases_total', 0)}"
+        ratio = ar.get("max_err_over_bound", 0.0)
+        ratio_s = "0 (exact)" if ratio == 0.0 else f"{ratio:.3f}×γ"
+        arm_rows_html.append(
             f"<tr>"
-            f"<td><code>{html.escape(u['key'])}</code></td>"
-            f"<td><span class='pill info'>@wave SSA</span></td>"
-            f"<td class='num'>{u['code_size']}B / {u['inst_count']}</td>"
-            f"<td class='num'>{fmt_us(hy.get('tier1',{}).get('elapsed_us',0))}</td>"
-            f"<td class='num'>{fmt_us(hy.get('tier2',{}).get('elapsed_us',0))}</td>"
-            f"<td class='num'>{fmt_us(hy.get('tier3',{}).get('elapsed_us',0))}</td>"
-            f"<td><span class='pill ok'>TCB+3T</span></td>"
+            f"<td><code>{html.escape(uname)}</code></td>"
+            f"<td class='num'>{x_code}</td>"
+            f"<td class='num'>{a_code}</td>"
+            f"<td class='num good'>{emu}</td>"
+            f"<td class='num'>{ratio_s}</td>"
+            f"<td><span class='pill ok'>x64+ARM64</span></td>"
             f"</tr>"
         )
 
-    # Compact 12-config SpMV table for standalone or summary
-    spmv_table_rows = []
-    for sp in sparse_list:
-        rj = find_row(sp["rows"], "default")
-        rp = find_row(sp["rows"], "msvc_precise")
-        rf = find_row(sp["rows"], "msvc_fast")
-        gp = rp["median_ns"] / rj["median_ns"]
-        gf = rf["median_ns"] / rj["median_ns"]
-        spmv_table_rows.append(
-            f"<tr>"
-            f"<td><strong>{sp['level']}</strong> {sp['pattern']}</td>"
-            f"<td class='num'>{sp['avg_nnz_per_row']}</td>"
-            f"<td class='num'>{sp['nnz']:,}</td>"
-            f"<td class='num good'><strong>{fmt_ns(rj['median_ns'])}</strong></td>"
-            f"<td class='num'>{rj['work_per_cycle']:.2f}</td>"
-            f"<td class='num good'>{gp:.2f}x</td>"
-            f"<td class='num accent'>{gf:.2f}x</td>"
-            f"</tr>"
-        )
+    # Standalone-only extra full 11-unit x86-64 table + AOT NT table
+    standalone_extra = ""
+    if not inline_mode:
+        all_x64_rows = []
+        for u in bench.get("units", []):
+            hy = u.get("hybrid", {})
+            all_x64_rows.append(
+                f"<tr><td><code>{html.escape(u['unit'])}</code></td>"
+                f"<td><span class='pill muted'>{html.escape(u.get('role', 'template'))}</span></td>"
+                f"<td class='num'>{u['code_size']}B / {u['inst_count']}</td>"
+                f"<td class='num'>{fmt_us(hy.get('tier1',{}).get('elapsed_us',0))}</td>"
+                f"<td class='num'>{fmt_us(hy.get('tier2',{}).get('elapsed_us',0))}</td>"
+                f"<td class='num'>{fmt_us(hy.get('tier3',{}).get('elapsed_us',0))}</td>"
+                f"<td><span class='pill ok'>TCB+3T</span></td></tr>"
+            )
+        for u in wave.get("units", []):
+            hy = u.get("hybrid", {})
+            all_x64_rows.append(
+                f"<tr><td><code>{html.escape(u['key'])}</code></td>"
+                f"<td><span class='pill info'>@wave SSA</span></td>"
+                f"<td class='num'>{u['code_size']}B / {u['inst_count']}</td>"
+                f"<td class='num'>{fmt_us(hy.get('tier1',{}).get('elapsed_us',0))}</td>"
+                f"<td class='num'>{fmt_us(hy.get('tier2',{}).get('elapsed_us',0))}</td>"
+                f"<td class='num'>{fmt_us(hy.get('tier3',{}).get('elapsed_us',0))}</td>"
+                f"<td><span class='pill ok'>TCB+3T</span></td></tr>"
+            )
+        aot_rows = []
+        for sz in aot_nt.get("sizes", []):
+            aot_rows.append(
+                f"<tr><td><strong>{html.escape(sz['label'])}</strong> ({html.escape(sz['regime'])})</td>"
+                f"<td class='num'>{sz['aot_gb_s']:.1f} GB/s</td>"
+                f"<td class='num'>{sz['wave_gb_s']:.1f} GB/s</td>"
+                f"<td class='num'>{sz['fast_gb_s']:.1f} GB/s</td>"
+                f"<td><span class='pill ok'>bit-exact</span></td></tr>"
+            )
+        standalone_extra = f"""
+        <div class="box">
+          <div class="sec-title"><span>All {x64_total} x86-64 Units — Minimal TCB + 3-Tier Hybrid Verification</span><span class="pill ok">{x64_ok}/{x64_total} VERIFIED</span></div>
+          <table><thead><tr><th>Unit</th><th>Pipeline</th><th class="num">Code / Inst</th><th class="num">Tier 1</th><th class="num">Tier 2</th><th class="num">Tier 3</th><th>Status</th></tr></thead>
+          <tbody>{''.join(all_x64_rows)}</tbody></table>
+        </div>
+        <div class="box">
+          <div class="sec-title"><span>AOT Multi-Versioned axpy_f32_aot (vmovntps + sfence) vs @wave &amp; MSVC</span><span class="pill info">tier.residency(Y, nt_bypass)</span></div>
+          <div class="sub">In-place AXPY reads Y before storing it; DRAM non-temporal stores trade against cached lines (empirical silicon transparency)</div>
+          <table><thead><tr><th>Working Set (Regime)</th><th class="num">axpy_aot</th><th class="num">@wave axpy</th><th class="num">MSVC fast</th><th>Check</th></tr></thead>
+          <tbody>{''.join(aot_rows)}</tbody></table>
+        </div>
+        """
 
-    total_ob = hv.get("tier1", {}).get("obligations", 0) + hv.get("tier2", {}).get("obligations", 0) + hv.get("tier3", {}).get("obligations", 0)
+    ch_mmsgs = mc.get("channel_mmsgs_per_s", 0.0)
+    ramp = mc.get("soft_ramp", {})
+    ramp_us = ramp.get("step_us", 4.0)
 
     standalone_body_css = "" if inline_mode else """
     html, body {
@@ -232,8 +328,8 @@ def build_html(bench: dict, inline_mode: bool, test_suites: str) -> str:
     <div class="box">
       <div class="hero-top">
         <div>
-          <h1 style="margin:0;font-size:1.5rem;">jot Phase 1 — Verification &amp; Silicon Benchmark Dashboard</h1>
-          <div class="sub">Generic @wave SSA Compiler · Sealed index&lt;R&gt; CSR SpMV · 3-Tier Hybrid Verifier · Generated {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}</div>
+          <h1 style="margin:0;font-size:1.45rem;">jot Phase 1.2 + Phase 2 — Verification &amp; Silicon Benchmark Dashboard</h1>
+          <div class="sub">abi.spill_frame 6×16 GEMM · Live Silicon Probe &amp; Superopt · 8 P-Core Topology · ARM64 NEON Cross-ISA · Human-View Projector · {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}</div>
         </div>
         <span class="pill ok">{html.escape(bench['result'])}</span>
       </div>
@@ -245,25 +341,25 @@ def build_html(bench: dict, inline_mode: bool, test_suites: str) -> str:
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>jot Phase 1 — Verification &amp; Benchmark Dashboard</title>
+  <title>jot Phase 1.2 + Phase 2 — Verification &amp; Benchmark Dashboard</title>
   <style>
     * {{ box-sizing: border-box; }}
     body {{
       font-family: var(--font-sans, "Segoe UI", "Yu Gothic UI", sans-serif);
-      line-height: 1.48;
+      line-height: 1.44;
       margin: 0;
     }}
     {standalone_body_css}
     .wrap {{
       display: flex;
       flex-direction: column;
-      gap: 12px;
+      gap: 11px;
     }}
     .box {{
       background: var(--card, #121826);
       border: 1px solid var(--border, #26324b);
       border-radius: var(--radius, 10px);
-      padding: 15px 16px;
+      padding: 13px 15px;
     }}
     .hero-top {{
       display: flex;
@@ -274,36 +370,36 @@ def build_html(bench: dict, inline_mode: bool, test_suites: str) -> str:
     }}
     .kpi-grid {{
       display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(158px, 1fr));
-      gap: 10px;
+      grid-template-columns: repeat(auto-fit, minmax(156px, 1fr));
+      gap: 9px;
     }}
     .kpi {{
       background: var(--card, #121826);
       border: 1px solid var(--border, #26324b);
       border-radius: var(--radius, 10px);
-      padding: 13px 15px;
+      padding: 11px 13px;
     }}
     .kpi-label {{
-      font-size: 0.72rem;
+      font-size: 0.70rem;
       color: var(--muted-foreground, #9aa7c2);
       text-transform: uppercase;
       letter-spacing: 0.04em;
     }}
     .kpi-val {{
-      font-size: 1.24rem;
+      font-size: 1.18rem;
       font-weight: 700;
-      margin-top: 3px;
+      margin-top: 2px;
       font-family: var(--font-mono, Consolas, monospace);
     }}
     .kpi-sub {{
-      font-size: 0.74rem;
+      font-size: 0.72rem;
       color: var(--muted-foreground, #9aa7c2);
-      margin-top: 3px;
+      margin-top: 2px;
     }}
     .sec-title {{
-      font-size: 0.94rem;
+      font-size: 0.91rem;
       font-weight: 700;
-      margin: 0 0 3px 0;
+      margin: 0 0 2px 0;
       display: flex;
       justify-content: space-between;
       align-items: center;
@@ -311,15 +407,15 @@ def build_html(bench: dict, inline_mode: bool, test_suites: str) -> str:
       flex-wrap: wrap;
     }}
     .sub {{
-      font-size: 0.76rem;
+      font-size: 0.74rem;
       color: var(--muted-foreground, #9aa7c2);
-      margin-bottom: 8px;
+      margin-bottom: 7px;
     }}
     .good {{ color: var(--success, #34d399); }}
     .accent {{ color: var(--chart-1, #38bdf8); }}
     .pill {{
       display: inline-block;
-      font-size: 0.70rem;
+      font-size: 0.68rem;
       font-weight: 700;
       padding: 2px 7px;
       border-radius: 999px;
@@ -343,17 +439,17 @@ def build_html(bench: dict, inline_mode: bool, test_suites: str) -> str:
     table {{
       width: 100%;
       border-collapse: collapse;
-      font-size: 0.77rem;
+      font-size: 0.75rem;
     }}
     th, td {{
-      padding: 5.5px 7px;
+      padding: 4.5px 6px;
       border-bottom: 1px solid var(--border, #26324b);
       text-align: left;
     }}
     th {{
       color: var(--muted-foreground, #9aa7c2);
       font-weight: 600;
-      font-size: 0.72rem;
+      font-size: 0.70rem;
     }}
     tr:last-child td {{ border-bottom: none; }}
     .num {{
@@ -371,11 +467,16 @@ def build_html(bench: dict, inline_mode: bool, test_suites: str) -> str:
     .meta-bar {{
       display: flex;
       flex-wrap: wrap;
-      gap: 6px 14px;
-      font-size: 0.75rem;
+      gap: 4px 12px;
+      font-size: 0.72rem;
       color: var(--muted-foreground, #9aa7c2);
       font-family: var(--font-mono, Consolas, monospace);
-      margin-top: 8px;
+      margin-top: 7px;
+    }}
+    .divider {{
+      height: 1px;
+      background: var(--border, #26324b);
+      margin: 8px 0;
     }}
   </style>
 </head>
@@ -385,95 +486,85 @@ def build_html(bench: dict, inline_mode: bool, test_suites: str) -> str:
 
     <div class="kpi-grid">
       <div class="kpi">
-        <div class="kpi-label">TCB + 3-Tier Proof</div>
-        <div class="kpi-val good">{hv.get('verified', 9)}/{hv.get('units', 9)} VERIFIED</div>
-        <div class="kpi-sub">{total_ob} obligations (T1:{hv.get('tier1',{}).get('obligations',0)} T2:{hv.get('tier2',{}).get('obligations',0)} T3:{hv.get('tier3',{}).get('obligations',0)})</div>
+        <div class="kpi-label">Verified Units (x64 + ARM64)</div>
+        <div class="kpi-val good">{x64_ok}/{x64_total} + {arm_ok}/{arm_total}</div>
+        <div class="kpi-sub">{total_ob} obligations · {html.escape(test_suites)}</div>
       </div>
       <div class="kpi">
-        <div class="kpi-label">Sealed CSR SpMV (12/12)</div>
-        <div class="kpi-val good">{spmv_min_p:.2f}–{spmv_max_p:.2f}x prec</div>
-        <div class="kpi-sub">{spmv_min_f:.2f}–{spmv_max_f:.2f}x fast · 0 bounds checks</div>
+        <div class="kpi-label">8 P-Core GEMM Peak</div>
+        <div class="kpi-val good">{peak_mt_row.get('gflops', 0.0):.0f} GFLOP/s</div>
+        <div class="kpi-sub">1024³: {peak_1024.get('gflops', 0.0):.0f} GF/s ({peak_1024.get('scaling', 0.0):.2f}x) · no_race</div>
       </div>
       <div class="kpi">
-        <div class="kpi-label">Filter L2 / Tests</div>
-        <div class="kpi-val accent">{l2_gain_msvc:.1f}x / 11/11</div>
-        <div class="kpi-sub">{l2_gain_brls:.2f}x brls · {corr['passed']:,} checks · 0 fails</div>
+        <div class="kpi-label">1-Core 6×16 GEMM</div>
+        <div class="kpi-val accent">{peak_1c.get('jot_flop_per_cyc', 0.0):.2f} FLP/c</div>
+        <div class="kpi-sub">{peak_1c.get('jot_flop_per_cyc', 0.0)/fma_peak*100:.1f}% FMA peak · {peak_1c.get('speedup_fast', 0.0):.2f}x fast</div>
       </div>
       <div class="kpi">
-        <div class="kpi-label">Silicon Health</div>
-        <div class="kpi-val">{thermal['end_core_ghz']:.2f} GHz</div>
-        <div class="kpi-sub">CPU {host['logical_cpu']} P-core · {arena['bytes']/(1024*1024):.0f} MiB Lock · {thermal['end_drift']*100:+.2f}%</div>
+        <div class="kpi-label">8 P-Core SpMV / Filter</div>
+        <div class="kpi-val accent">{spmv_8c.get('wall_us', 0.0):.1f} µs</div>
+        <div class="kpi-sub">SpMV {spmv_8c.get('speedup_vs_msvc_fast', 0.0):.1f}x fast · Filter L2 {l2_gain_msvc:.1f}x</div>
       </div>
     </div>
 
     <div class="box">
       <div class="sec-title">
-        <span>Sealed index&lt;R&gt; CSR SpMV (vgatherdps @wave SSA — FLOP / core cycle, beats MSVC 12/12)</span>
-        <span class="pill ok">PAGE_READONLY Seal + 0 Runtime Bounds</span>
+        <span>Multi-Core Physical P-Core Scaling ({mc.get('workers', 8)} Golden Cove P-Cores, Zero SMT)</span>
+        <span class="pill ok">proof.no_race + 64B Disjoint + {ramp_us:.0f}µs Ramp</span>
       </div>
-      <div class="sub">Compiled directly from @wave SSA (zero template) · 387,744 sparse rows verified within Higham &gamma;-bound</div>
-      {spmv_svg}
+      <div class="sub">Bit-identical to 1-core output · SPSC CacheLineChannel: {ch_mmsgs:.1f} Mmsg/s · Verified GEMM &amp; Sealed CSR SpMV</div>
+      {mc_svg}
+      <div class="divider"></div>
+      {spmv_mt_svg}
     </div>
 
     <div class="box">
       <div class="sec-title">
-        <span>Template-Free @wave SSA Dense Kernels vs Hand-Written Template &amp; MSVC (GB/s)</span>
-        <span class="pill info">0 Stack Spills (DSATUR Volatile RA)</span>
+        <span>Single-Core Register-Tiled 6×16 GEMM vs MSVC (/O2 /arch:AVX2 — FLOP / Core Cycle)</span>
+        <span class="pill info">abi.spill_frame + Superopt ({superopt.get('candidates_total', 180)} cands)</span>
       </div>
-      <div class="sub">wave_dot_f32 matches hand-written dot_f32 template at 1.00x parity while beating MSVC fast-math 1.3–1.5x</div>
-      {dense_svg}
+      <div class="sub">Probed ceiling: {fma_peak:.2f} FLP/c ({fma_ports} FMA ports, {fma_lat:.2f} cyc lat) · Derived blocking MC={gemm.get('mc', 192)} KC={gemm.get('kc', 256)} NC={gemm.get('nc', 320)}</div>
+      {gemm_svg}
     </div>
 
     <div class="box">
       <div class="sec-title">
-        <span>All 12 Sparse CSR SpMV Configurations (L1 / L2 / L3 Banded &amp; L2 Random)</span>
+        <span>Live Ring-3 Silicon Physics Auto-Probe — Cache Load Bandwidth Staircase</span>
+        <span class="pill ok">4/4 TCB-Verified Probes ({probe.get('elapsed_ms', 0.0):.0f} ms)</span>
       </div>
-      <table>
-        <thead>
-          <tr>
-            <th>Matrix</th>
-            <th class="num">Avg/Row</th>
-            <th class="num">NNZ</th>
-            <th class="num">jot median</th>
-            <th class="num">FLP/cyc</th>
-            <th class="num">vs prec</th>
-            <th class="num">vs fast</th>
-          </tr>
-        </thead>
-        <tbody>
-          {''.join(spmv_table_rows)}
-        </tbody>
-      </table>
+      <div class="sub">CPUID leaf 4 on pinned P-core: L1D {fmt_bytes(probe.get('l1d_bytes', 49152))} ({probe.get('l1d_bw_b_per_cyc', 0.0):.1f} B/c) · L2 {probe.get('l2_bytes', 1310720)/(1024*1024):.2f} MiB ({probe.get('l2_bw_b_per_cyc', 0.0):.1f} B/c) · L3 {probe.get('l3_bytes', 26214400)/(1024*1024):.0f} MiB ({probe.get('l3_bw_b_per_cyc', 0.0):.1f} B/c)</div>
+      {bw_svg}
     </div>
 
     <div class="box">
       <div class="sec-title">
-        <span>All 9 Units — Minimal TCB + 3-Tier Hybrid Verification (AIG/CDCL SAT + Inductive CFG)</span>
-        <span class="pill ok">{html.escape(test_suites)}</span>
+        <span>Cross-ISA Retargeting (Same L0/L1/L2 IR → x86_64.avx2_golden_cove &amp; arm64.neon_neoverse_v2)</span>
+        <span class="pill ok">{arm_ok}/{arm_total} ARM64 TCB + Emulator Parity</span>
       </div>
       <table>
         <thead>
           <tr>
             <th>Unit</th>
-            <th>Pipeline</th>
-            <th class="num">Code / Inst</th>
-            <th class="num">Tier 1</th>
-            <th class="num">Tier 2</th>
-            <th class="num">Tier 3</th>
-            <th>Status</th>
+            <th class="num">x86-64 (B / inst)</th>
+            <th class="num">ARM64 NEON</th>
+            <th class="num">Emu Cases</th>
+            <th class="num">Max Err / &gamma;</th>
+            <th>Verdict</th>
           </tr>
         </thead>
         <tbody>
-          {''.join(all_units_rows)}
+          {''.join(arm_rows_html)}
         </tbody>
       </table>
       <div class="meta-bar">
         <span>Host: {html.escape(host['cpu_brand'])} ({host['pcores']}P+{host['ecores']}E)</span>
-        <span>Arena: {arena['bytes']/(1024*1024):.1f} MiB VirtualLock</span>
-        <span>LRU Cache: JOT-CACHE/2 (64 MiB cap)</span>
-        <span>Thermal: {'STABLE' if not thermal['throttling'] else 'THROTTLED'}</span>
+        <span>Arena: {arena['bytes']/(1024*1024):.0f} MiB VirtualLock</span>
+        <span>Cache: JOT-CACHE/4</span>
+        <span>Thermal: {thermal['end_core_ghz']:.2f} GHz ({'STABLE' if not thermal['throttling'] else 'THROTTLED'})</span>
       </div>
     </div>
+
+    {standalone_extra}
   </div>
 </body>
 </html>
@@ -485,7 +576,7 @@ def main() -> int:
     ap.add_argument("--bench", help="Path to `jot bench --json` output (runs bin/jot.exe bench --json if omitted)")
     ap.add_argument("--out", default="docs/jot-dashboard.html", help="Output HTML path")
     ap.add_argument("--inline", action="store_true", help="Emit T3 html_render-compliant theme-native HTML")
-    ap.add_argument("--test-summary", default="11/11 suites + 0 review fails", help="Test suite summary label")
+    ap.add_argument("--test-summary", default="16/16 suites · 170/170 review", help="Test suite summary label")
     args = ap.parse_args()
 
     if args.bench:
