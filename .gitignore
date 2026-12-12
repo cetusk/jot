@@ -19,6 +19,7 @@ bin/
 *.ilk
 
 # Temporary & OS files
+.jot-cache/
 tmp/
 scratch/
 .DS_Store
