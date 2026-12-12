@@ -1,0 +1,1219 @@
+// jot_arm64_encoder.hpp -- 100% custom AArch64 (ARM64 NEON / ASIMD) cross-ISA compiler (namespace jot)
+//
+// UNTRUSTED candidate generator for the `arm64.neon_neoverse_v2` target. Zero LLVM, zero
+// external dependencies. Everything emitted here is re-decoded by the independent ARM64
+// Minimal TCB (jot_arm64_tcb.hpp) and executed only on its certified architectural emulator.
+//
+//   * Arm64CodeBuffer / Arm64Asm: little-endian 32-bit instruction emitter with labels,
+//     PC-relative fix-ups for b (imm26), b.cond / cbz / cbnz (imm19) with range checks, and a
+//     Silicon Provenance Map entry (L2 @wave statement + L0 @axiom obligation) per word.
+//   * compile_unit_arm64(UnitIR): retargets the ISA-independent Layer 0 (@axiom) + Layer 1
+//     (@topology) + Layer 2 (@wave) of an existing x86-64 `.jots` unit to AArch64 NEON
+//     (W = 4 f32 lanes per 128-bit q register). No ARM64-specific `.jots` is needed: the
+//     @silicon[x86_64...] block is ignored, the kernel family is recognised from the @axiom
+//     signature + @wave dataflow, and the lowering parameters are DERIVED from the IR:
+//       - elementwise units (axpy): unroll U from @wave `unroll(U)`   -> 4*U floats / iter
+//       - reductions (clamp_sum, dot, spmv): K = L / 4 accumulators, where L is the lane-chain
+//         divisor of the @axiom Higham bound gamma_f32(ceil_div(n, L) + c). The ARM64 rounding
+//         depth is  ceil(n/L) [main chains] + 1 [remainder ladder] + log2(K) [accumulator tree]
+//         + 2 [faddp 4->1] + 1 [scalar tail merge]  and the compiler refuses the unit unless
+//         log2(K) + 4 <= c, so the L0 bound holds for EVERY n, not just the tested ones.
+//     Every unit: main loop (4K or 4U floats / iter) -> remainder ladder of 4-wide blocks ->
+//     <= 3-element scalar tail. Zero over-reads: every access lies inside [base, base + n).
+//     AAPCS64 leaf, zero stack, volatile registers only (x0..x17, v0..v7, v16..v31).
+//       axpy_f32 / axpy_f32_aot  x0=N, x1=X, x2=Y, s0=alpha                       -> void
+//       clamp_sum_f32            x0=N, x1=A, s0=lo, s1=hi                         -> s0
+//       wave_dot_f32 / dot_f32   x0=N, x1=A, x2=B                                 -> s0
+//       spmv_csr_f32             x0=NRows, x1=row_ptr, x2=col_idx, x3=val, x4=X, x5=Y -> void
+//   * validate_arm64_unit(UnitIR): compile -> verify_arm64_machine_code -> emulate_arm64 over
+//     N in {0,1,2,3,4,5,7,8,15,16,33,65} (plus CSR matrices for spmv) with exact-sized memory
+//     regions, IEEE-exact / Higham-bounded oracles and AAPCS64 callee-saved canary checks.
+#pragma once
+
+#include "jot_arm64_tcb.hpp"
+#include "jot_ir.hpp"
+#include "jot_x64_encoder.hpp"  // ProvenanceEntry (shared Silicon Provenance Map record)
+
+#include <algorithm>
+#include <bit>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <expected>
+#include <format>
+#include <optional>
+#include <span>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace jot {
+
+inline constexpr std::string_view kArm64Target = "arm64.neon_neoverse_v2";
+
+namespace a64 {
+
+enum Cond : uint8_t { EQ = 0, NE, HS, LO, MI, PL, VS, VC, HI, LS, GE, LT, GT, LE, AL };
+inline constexpr uint8_t ZR = 31;
+
+inline const char* cond_name(Cond c) {
+    static const char* k[15] = {"eq", "ne", "hs", "lo", "mi", "pl", "vs", "vc", "hi", "ls", "ge", "lt", "gt", "le", "al"};
+    return k[c];
+}
+inline std::string gx(unsigned r) { return r == 31 ? "xzr" : std::format("x{}", r); }
+inline std::string gw(unsigned r) { return r == 31 ? "wzr" : std::format("w{}", r); }
+inline std::string g(unsigned r, bool sf) { return sf ? gx(r) : gw(r); }
+inline std::string v4(unsigned r) { return std::format("v{}.4s", r); }
+
+inline void need(bool ok, const char* what) {
+    if (!ok) throw std::logic_error(what);
+}
+inline uint32_t R(unsigned r) {
+    need(r < 32, "register index out of range");
+    return r;
+}
+
+}  // namespace a64
+
+class Arm64CodeBuffer {
+public:
+    struct Label {
+        int id = -1;
+    };
+    enum class Fix : uint8_t { Imm26, Imm19 };
+
+    std::vector<uint8_t> bytes;
+    std::vector<ProvenanceEntry> provenance;
+
+    Label new_label() {
+        labels_.push_back(-1);
+        return Label{static_cast<int>(labels_.size() - 1)};
+    }
+    void bind(Label l) {
+        if (labels_.at(size_t(l.id)) != -1) throw std::logic_error("label bound twice");
+        labels_[size_t(l.id)] = static_cast<int64_t>(bytes.size());
+    }
+    int64_t label_pos(Label l) const { return labels_.at(size_t(l.id)); }
+    size_t pc() const { return bytes.size(); }
+
+    void context(std::string layer2, std::string layer0) {
+        l2_ = std::move(layer2);
+        l0_ = std::move(layer0);
+    }
+
+    void emit(uint32_t word, std::string desc) {
+        provenance.push_back(ProvenanceEntry{bytes.size(), l2_, l0_, std::move(desc)});
+        for (int i = 0; i < 4; ++i) bytes.push_back(uint8_t(word >> (8 * i)));
+    }
+    void emit_fix(uint32_t word, Label l, Fix kind, std::string desc) {
+        fixups_.push_back(FixUp{bytes.size(), l.id, kind});
+        emit(word, std::move(desc));
+    }
+
+    // Resolves every PC-relative fix-up (range checked); call once after the last emit.
+    void finalize() {
+        for (const FixUp& f : fixups_) {
+            const int64_t tgt = labels_.at(size_t(f.label));
+            if (tgt < 0) throw std::logic_error("branch to unbound label");
+            const int64_t delta = tgt - static_cast<int64_t>(f.pos);
+            if (delta % 4 != 0) throw std::logic_error("misaligned branch delta");
+            const int64_t imm = delta / 4;
+            uint32_t w = uint32_t(bytes[f.pos]) | (uint32_t(bytes[f.pos + 1]) << 8) | (uint32_t(bytes[f.pos + 2]) << 16) |
+                         (uint32_t(bytes[f.pos + 3]) << 24);
+            if (f.kind == Fix::Imm26) {
+                if (imm < -(int64_t(1) << 25) || imm >= (int64_t(1) << 25)) throw std::logic_error("b target out of imm26 range");
+                w |= uint32_t(imm) & 0x03FFFFFFu;
+            } else {
+                if (imm < -(int64_t(1) << 18) || imm >= (int64_t(1) << 18)) throw std::logic_error("b.cond/cbz target out of imm19 range");
+                w |= (uint32_t(imm) & 0x7FFFFu) << 5;
+            }
+            for (int i = 0; i < 4; ++i) bytes[f.pos + size_t(i)] = uint8_t(w >> (8 * i));
+            for (ProvenanceEntry& p : provenance) {
+                if (p.pc_offset == f.pos) p.asm_desc += std::format(" 0x{:04x}", tgt);
+            }
+        }
+        fixups_.clear();
+    }
+
+private:
+    struct FixUp {
+        size_t pos;
+        int label;
+        Fix kind;
+    };
+    std::vector<int64_t> labels_;
+    std::vector<FixUp> fixups_;
+    std::string l2_, l0_;
+};
+
+// Typed AArch64 assembler over Arm64CodeBuffer. Only encodings in the TCB whitelist exist here.
+class Arm64Asm {
+public:
+    using Label = Arm64CodeBuffer::Label;
+    explicit Arm64Asm(Arm64CodeBuffer& b) : b_(b) {}
+
+    // ---- integer ------------------------------------------------------------------------
+    void movz(unsigned rd, uint16_t imm16, unsigned hw = 0) {
+        b_.emit(0xD2800000u | (uint32_t(hw & 3) << 21) | (uint32_t(imm16) << 5) | a64::R(rd),
+                std::format("movz {}, #0x{:x}", a64::gx(rd), imm16));
+    }
+    void add_imm(unsigned rd, unsigned rn, uint32_t imm12, bool sf = true) { addsub_imm(false, false, rd, rn, imm12, sf); }
+    void sub_imm(unsigned rd, unsigned rn, uint32_t imm12, bool sf = true) { addsub_imm(true, false, rd, rn, imm12, sf); }
+    void subs_imm(unsigned rd, unsigned rn, uint32_t imm12, bool sf = true) { addsub_imm(true, true, rd, rn, imm12, sf); }
+    void cmp_imm(unsigned rn, uint32_t imm12, bool lsl12 = false) {
+        a64::need(imm12 < 4096, "cmp imm12 out of range");
+        b_.emit(0xF100001Fu | (lsl12 ? (1u << 22) : 0u) | (imm12 << 10) | (a64::R(rn) << 5),
+                lsl12 ? std::format("cmp {}, #{}, lsl #12", a64::gx(rn), imm12) : std::format("cmp {}, #{}", a64::gx(rn), imm12));
+    }
+    void add_reg(unsigned rd, unsigned rn, unsigned rm, unsigned lsl = 0) { addsub_reg(false, rd, rn, rm, lsl); }
+    void sub_reg(unsigned rd, unsigned rn, unsigned rm, unsigned lsl = 0) { addsub_reg(true, rd, rn, rm, lsl); }
+    void mov(unsigned rd, unsigned rm) {  // orr xd, xzr, xm
+        b_.emit(0xAA0003E0u | (a64::R(rm) << 16) | a64::R(rd), std::format("mov {}, {}", a64::gx(rd), a64::gx(rm)));
+    }
+    // and xd, xn, #(2^k - 1)
+    void and_lowmask(unsigned rd, unsigned rn, unsigned k) {
+        a64::need(k >= 1 && k <= 63, "and mask width");
+        b_.emit(0x92400000u | (uint32_t(k - 1) << 10) | (a64::R(rn) << 5) | a64::R(rd),
+                std::format("and {}, {}, #0x{:x}", a64::gx(rd), a64::gx(rn), (uint64_t(1) << k) - 1));
+    }
+    void lsr_imm(unsigned rd, unsigned rn, unsigned sh) {  // ubfm xd, xn, #sh, #63
+        a64::need(sh < 64, "lsr amount");
+        b_.emit(0xD340FC00u | (uint32_t(sh) << 16) | (a64::R(rn) << 5) | a64::R(rd), std::format("lsr {}, {}, #{}", a64::gx(rd), a64::gx(rn), sh));
+    }
+    void ubfx(unsigned rd, unsigned rn, unsigned lsb, unsigned width) {  // ubfm xd, xn, #lsb, #lsb+width-1
+        a64::need(width >= 1 && lsb + width <= 64, "ubfx field");
+        b_.emit(0xD3400000u | (uint32_t(lsb) << 16) | (uint32_t(lsb + width - 1) << 10) | (a64::R(rn) << 5) | a64::R(rd),
+                std::format("ubfx {}, {}, #{}, #{}", a64::gx(rd), a64::gx(rn), lsb, width));
+    }
+    void nop() { b_.emit(0xD503201Fu, "nop"); }
+    // prfm pldl1keep / pstl1keep, [xn, #off]
+    void prfm(bool store, unsigned rn, uint32_t off) {
+        a64::need(off % 8 == 0 && off / 8 < 4096, "prfm offset");
+        const uint32_t op = store ? 0x10u : 0x00u;
+        b_.emit(0xF9800000u | ((off / 8) << 10) | (a64::R(rn) << 5) | op,
+                std::format("prfm {}l1keep, [{}, #{}]", store ? "pst" : "pld", a64::gx(rn), off));
+    }
+
+    // ---- branches -----------------------------------------------------------------------
+    void b(Label l) { b_.emit_fix(0x14000000u, l, Arm64CodeBuffer::Fix::Imm26, "b"); }
+    void b_cond(a64::Cond c, Label l) {
+        b_.emit_fix(0x54000000u | uint32_t(c), l, Arm64CodeBuffer::Fix::Imm19, std::format("b.{}", a64::cond_name(c)));
+    }
+    void cbz(unsigned rt, Label l) { b_.emit_fix(0xB4000000u | a64::R(rt), l, Arm64CodeBuffer::Fix::Imm19, std::format("cbz {},", a64::gx(rt))); }
+    void cbnz(unsigned rt, Label l) { b_.emit_fix(0xB5000000u | a64::R(rt), l, Arm64CodeBuffer::Fix::Imm19, std::format("cbnz {},", a64::gx(rt))); }
+    void ret() { b_.emit(0xD65F03C0u, "ret"); }
+
+    // ---- loads / stores -----------------------------------------------------------------
+    enum class T : uint8_t { Q, S, W, X };
+    void ldr(T t, unsigned rt, unsigned rn, uint32_t off = 0) { ldst_uimm(true, t, rt, rn, off); }
+    void str(T t, unsigned rt, unsigned rn, uint32_t off = 0) { ldst_uimm(false, t, rt, rn, off); }
+    void ldr_post(T t, unsigned rt, unsigned rn, int32_t inc) { ldst_post(true, t, rt, rn, inc); }
+    void str_post(T t, unsigned rt, unsigned rn, int32_t inc) { ldst_post(false, t, rt, rn, inc); }
+    // ldr s<t>, [xn, w<m>, uxtw #2]
+    void ldr_s_uxtw2(unsigned st, unsigned rn, unsigned wm) {
+        b_.emit(0xBC605800u | (a64::R(wm) << 16) | (a64::R(rn) << 5) | a64::R(st),
+                std::format("ldr s{}, [{}, {}, uxtw #2]", st, a64::gx(rn), a64::gw(wm)));
+    }
+
+    // ---- NEON 4S ------------------------------------------------------------------------
+    void dup_lane0(unsigned vd, unsigned vn) {
+        b_.emit(0x4E040400u | (a64::R(vn) << 5) | a64::R(vd), std::format("dup {}, v{}.s[0]", a64::v4(vd), vn));
+    }
+    void zero_q(unsigned vd) {
+        b_.emit(0x6E201C00u | (a64::R(vd) << 16) | (vd << 5) | vd, std::format("eor v{0}.16b, v{0}.16b, v{0}.16b", vd));
+    }
+    void fadd4(unsigned d, unsigned n, unsigned m) { three(0x4E20D400u, "fadd", d, n, m); }
+    void fmla4(unsigned d, unsigned n, unsigned m) { three(0x4E20CC00u, "fmla", d, n, m); }
+    void fminnm4(unsigned d, unsigned n, unsigned m) { three(0x4EA0C400u, "fminnm", d, n, m); }
+    void fmaxnm4(unsigned d, unsigned n, unsigned m) { three(0x4E20C400u, "fmaxnm", d, n, m); }
+    void faddp4(unsigned d, unsigned n, unsigned m) { three(0x6E20D400u, "faddp", d, n, m); }
+    void faddp_s(unsigned sd, unsigned vn) {
+        b_.emit(0x7E30D800u | (a64::R(vn) << 5) | a64::R(sd), std::format("faddp s{}, v{}.2s", sd, vn));
+    }
+    void ins_elem(unsigned vd, unsigned lane, unsigned vn, unsigned lane2) {
+        a64::need(lane < 4 && lane2 < 4, "ins lane");
+        b_.emit(0x6E000400u | (((lane << 3) | 4u) << 16) | ((lane2 << 2) << 11) | (a64::R(vn) << 5) | a64::R(vd),
+                std::format("mov v{}.s[{}], v{}.s[{}]", vd, lane, vn, lane2));
+    }
+
+    // ---- scalar FP ----------------------------------------------------------------------
+    void fadd_s(unsigned d, unsigned n, unsigned m) { fp2(0x2, "fadd", d, n, m); }
+    void fminnm_s(unsigned d, unsigned n, unsigned m) { fp2(0x7, "fminnm", d, n, m); }
+    void fmaxnm_s(unsigned d, unsigned n, unsigned m) { fp2(0x6, "fmaxnm", d, n, m); }
+    // fmadd sd, sn, sm, sa :  sd = sa + sn * sm (single rounding)
+    void fmadd_s(unsigned d, unsigned n, unsigned m, unsigned a) {
+        b_.emit(0x1F000000u | (a64::R(m) << 16) | (a64::R(a) << 10) | (a64::R(n) << 5) | a64::R(d),
+                std::format("fmadd s{}, s{}, s{}, s{}", d, n, m, a));
+    }
+    void fmov_s_wzr(unsigned d) { b_.emit(0x1E2703E0u | a64::R(d), std::format("fmov s{}, wzr", d)); }
+
+private:
+    void addsub_imm(bool sub, bool s, unsigned rd, unsigned rn, uint32_t imm12, bool sf) {
+        a64::need(imm12 < 4096, "add/sub imm12 out of range");
+        const uint32_t w = (sf ? 0x80000000u : 0u) | (sub ? 0x40000000u : 0u) | (s ? 0x20000000u : 0u) | 0x11000000u | (imm12 << 10) |
+                           (a64::R(rn) << 5) | a64::R(rd);
+        b_.emit(w, std::format("{}{} {}, {}, #{}", sub ? "sub" : "add", s ? "s" : "", a64::g(rd, sf), a64::g(rn, sf), imm12));
+    }
+    void addsub_reg(bool sub, unsigned rd, unsigned rn, unsigned rm, unsigned lsl) {
+        a64::need(lsl < 64, "shift amount");
+        const uint32_t w = 0x8B000000u | (sub ? 0x40000000u : 0u) | (a64::R(rm) << 16) | (uint32_t(lsl) << 10) | (a64::R(rn) << 5) | a64::R(rd);
+        b_.emit(w, lsl ? std::format("{} {}, {}, {}, lsl #{}", sub ? "sub" : "add", a64::gx(rd), a64::gx(rn), a64::gx(rm), lsl)
+                       : std::format("{} {}, {}, {}", sub ? "sub" : "add", a64::gx(rd), a64::gx(rn), a64::gx(rm)));
+    }
+    static uint32_t tbits(T t, bool load, unsigned& scale, char& rc) {
+        switch (t) {
+            case T::Q: scale = 4, rc = 'q'; return 0x04000000u | (load ? 0x00C00000u : 0x00800000u);
+            case T::S: scale = 2, rc = 's'; return 0x84000000u | (load ? 0x00400000u : 0u);
+            case T::W: scale = 2, rc = 'w'; return 0x80000000u | (load ? 0x00400000u : 0u);
+            case T::X: scale = 3, rc = 'x'; return 0xC0000000u | (load ? 0x00400000u : 0u);
+        }
+        return 0;
+    }
+    void ldst_uimm(bool load, T t, unsigned rt, unsigned rn, uint32_t off) {
+        unsigned scale = 0;
+        char rc = 0;
+        const uint32_t tb = tbits(t, load, scale, rc);
+        a64::need(rn != 31, "sp base is forbidden");
+        a64::need(off % (1u << scale) == 0 && (off >> scale) < 4096, "ldr/str unsigned offset out of range");
+        b_.emit(0x39000000u | tb | ((off >> scale) << 10) | (a64::R(rn) << 5) | a64::R(rt),
+                off ? std::format("{} {}{}, [{}, #{}]", load ? "ldr" : "str", rc, rt, a64::gx(rn), off)
+                    : std::format("{} {}{}, [{}]", load ? "ldr" : "str", rc, rt, a64::gx(rn)));
+    }
+    void ldst_post(bool load, T t, unsigned rt, unsigned rn, int32_t inc) {
+        unsigned scale = 0;
+        char rc = 0;
+        const uint32_t tb = tbits(t, load, scale, rc);
+        a64::need(rn != 31, "sp base is forbidden");
+        a64::need(inc >= -256 && inc <= 255, "post-index imm9 out of range");
+        a64::need(t == T::Q || t == T::S || rt != rn, "post-index Rt == Rn is unpredictable");
+        b_.emit(0x38000400u | tb | ((uint32_t(inc) & 0x1FFu) << 12) | (a64::R(rn) << 5) | a64::R(rt),
+                std::format("{} {}{}, [{}], #{}", load ? "ldr" : "str", rc, rt, a64::gx(rn), inc));
+    }
+    void three(uint32_t base, const char* nm, unsigned d, unsigned n, unsigned m) {
+        b_.emit(base | (a64::R(m) << 16) | (a64::R(n) << 5) | a64::R(d), std::format("{} {}, {}, {}", nm, a64::v4(d), a64::v4(n), a64::v4(m)));
+    }
+    void fp2(uint32_t opcode, const char* nm, unsigned d, unsigned n, unsigned m) {
+        b_.emit(0x1E200800u | (a64::R(m) << 16) | (opcode << 12) | (a64::R(n) << 5) | a64::R(d), std::format("{} s{}, s{}, s{}", nm, d, n, m));
+    }
+    Arm64CodeBuffer& b_;
+};
+
+// =====================================================================================
+// Compiled kernel
+// =====================================================================================
+enum class Arm64KernelAbi : uint8_t { AxpyF32 = 1, ClampSumF32 = 2, DotF32 = 3, SpmvCsrF32 = 4 };
+
+inline const char* arm64_abi_name(Arm64KernelAbi a) {
+    switch (a) {
+        case Arm64KernelAbi::AxpyF32: return "axpy_f32(x0=N, x1=X, x2=Y, s0=alpha) -> void";
+        case Arm64KernelAbi::ClampSumF32: return "clamp_sum_f32(x0=N, x1=A, s0=lo, s1=hi) -> s0";
+        case Arm64KernelAbi::DotF32: return "dot_f32(x0=N, x1=A, x2=B) -> s0";
+        case Arm64KernelAbi::SpmvCsrF32: return "spmv_csr_f32(x0=NRows, x1=row_ptr, x2=col_idx, x3=val, x4=X, x5=Y) -> void";
+    }
+    return "?";
+}
+
+struct Arm64CompiledKernel {
+    std::string unit_name;
+    std::string target = std::string(kArm64Target);
+    std::string lowering;              // e.g. "dot.neon4s.acc8.ladder.scalar_tail"
+    Arm64KernelAbi abi = Arm64KernelAbi::DotF32;
+    std::vector<uint8_t> code;
+    std::vector<ProvenanceEntry> provenance;
+    size_t hot_loop_offset = 0;
+    size_t hot_loop_bytes = 0;
+    uint32_t vector_width_f32 = 4;
+    uint32_t accumulators = 0;         // K (reductions) or 0 (elementwise)
+    uint32_t floats_per_iter = 0;      // main-loop elements per iteration
+    uint32_t higham_L = 0, higham_c = 0;  // parsed L0 bound gamma_f32(ceil_div(n, L) + c), 0 if none
+    uint32_t arm64_depth_extra = 0;    // rounding depth of the lowering beyond ceil(n/L)
+    std::string summary;               // human-readable lowering plan
+};
+
+namespace arm64_compile {
+
+using a64::ZR;
+using T = Arm64Asm::T;
+
+inline std::string_view trim(std::string_view s) {
+    while (!s.empty() && s.front() == ' ') s.remove_prefix(1);
+    while (!s.empty() && s.back() == ' ') s.remove_suffix(1);
+    return s;
+}
+
+// Top-level comma split that respects (), <> nesting.
+inline std::vector<std::string> split_top(std::string_view s) {
+    std::vector<std::string> out;
+    int depth = 0;
+    std::string cur;
+    for (char c : s) {
+        if (c == '(' || c == '<') ++depth;
+        if (c == ')' || c == '>') --depth;
+        if (c == ',' && depth == 0) {
+            out.emplace_back(trim(cur));
+            cur.clear();
+            continue;
+        }
+        cur.push_back(c);
+    }
+    if (!trim(cur).empty()) out.emplace_back(trim(cur));
+    return out;
+}
+
+struct Param {
+    std::string name, type;
+};
+
+struct Signature {
+    std::vector<Param> params;
+    std::string ret;
+};
+
+inline std::optional<Signature> parse_signature(const Directive& ax) {
+    const std::string& h = ax.header;
+    const size_t open = h.find('('), arrow = h.rfind("->");
+    if (open == std::string::npos || arrow == std::string::npos) return std::nullopt;
+    const size_t close = h.rfind(')', arrow);
+    if (close == std::string::npos || close < open) return std::nullopt;
+    Signature s;
+    for (const std::string& p : split_top(std::string_view(h).substr(open + 1, close - open - 1))) {
+        const size_t colon = p.find(':');
+        if (colon == std::string::npos) return std::nullopt;
+        s.params.push_back(Param{std::string(trim(std::string_view(p).substr(0, colon))), std::string(trim(std::string_view(p).substr(colon + 1)))});
+    }
+    s.ret = std::string(trim(std::string_view(h).substr(arrow + 2)));
+    return s;
+}
+
+inline void collect(const std::vector<Stmt>& body, std::vector<const Stmt*>& out) {
+    for (const Stmt& s : body) {
+        out.push_back(&s);
+        collect(s.body, out);
+    }
+}
+
+struct UnitView {
+    std::string name;
+    Signature sig;
+    std::string fp_mode;
+    std::vector<std::string> ensures;
+    std::vector<const Stmt*> wave;  // every @wave statement (pre-order)
+    std::vector<std::string> topology;
+    bool aot = false;
+
+    const Stmt* find_wave(std::string_view needle) const {
+        for (const Stmt* s : wave) {
+            if (s->head.find(needle) != std::string::npos) return s;
+        }
+        return nullptr;
+    }
+    std::string wave_head(std::string_view needle, std::string_view fallback) const {
+        const Stmt* s = find_wave(needle);
+        return s ? s->head : std::string(fallback);
+    }
+    std::string ensure_with(std::string_view needle) const {
+        for (const std::string& e : ensures) {
+            if (e.find(needle) != std::string::npos) return e;
+        }
+        return ensures.empty() ? std::string("ensures (none)") : ensures.front();
+    }
+};
+
+inline std::expected<UnitView, std::string> view_of(const UnitIR& ir) {
+    UnitView v;
+    const Directive* unit = ir.find("unit");
+    const Directive* ax = ir.find("axiom");
+    const Directive* wave = ir.find("wave");
+    if (!unit || !ax || !wave) return std::unexpected(std::string("arm64: unit lacks @unit, @axiom or @wave"));
+    if (ir.count("axiom") != 1 || ir.count("wave") != 1) return std::unexpected(std::string("arm64: expected exactly one @axiom and one @wave"));
+    v.name = unit->header;
+    auto sig = parse_signature(*ax);
+    if (!sig) return std::unexpected(std::format("arm64: cannot parse @axiom signature '{}'", ax->header));
+    v.sig = std::move(*sig);
+    for (const Stmt& s : ax->body) {
+        if (s.head.starts_with("fp.mode(")) v.fp_mode = s.head;
+        if (s.head.starts_with("ensures ")) v.ensures.push_back(s.head);
+    }
+    if (const Directive* topo = ir.find("topology")) {
+        for (const Stmt& s : topo->body) v.topology.push_back(s.head);
+    }
+    collect(wave->body, v.wave);
+    for (const Directive& d : ir.directives) {
+        if (d.name != "silicon") continue;
+        for (const Stmt& s : d.body) {
+            if (s.head.find("aot_regime") != std::string::npos) v.aot = true;
+        }
+    }
+    if (v.name.ends_with("_aot")) v.aot = true;
+    return v;
+}
+
+inline std::vector<std::string> param_types(const Signature& s) {
+    std::vector<std::string> t;
+    for (const Param& p : s.params) t.push_back(p.type);
+    return t;
+}
+
+// Parses gamma_f32(ceil_div(<n>, L) + c) from an ensures clause.
+inline bool parse_higham(std::string_view e, uint32_t& L, uint32_t& c) {
+    const size_t g = e.find("gamma_f32(ceil_div(");
+    if (g == std::string_view::npos) return false;
+    size_t p = e.find(',', g);
+    if (p == std::string_view::npos) return false;
+    ++p;
+    while (p < e.size() && e[p] == ' ') ++p;
+    uint32_t l = 0, cc = 0;
+    size_t q = p;
+    while (q < e.size() && e[q] >= '0' && e[q] <= '9') l = l * 10 + uint32_t(e[q++] - '0');
+    if (q == p || q >= e.size() || e[q] != ')') return false;
+    ++q;
+    while (q < e.size() && e[q] == ' ') ++q;
+    if (q >= e.size() || e[q] != '+') return false;
+    ++q;
+    while (q < e.size() && e[q] == ' ') ++q;
+    const size_t c0 = q;
+    while (q < e.size() && e[q] >= '0' && e[q] <= '9') cc = cc * 10 + uint32_t(e[q++] - '0');
+    if (q == c0) return false;
+    L = l;
+    c = cc;
+    return true;
+}
+
+// K accumulators (K = L/4) are admissible iff K is a power of two in [1, 8] and the lowering's
+// rounding depth  log2(K) + 4  fits under the IR's additive constant c.
+inline std::expected<uint32_t, std::string> accumulators_from_bound(const UnitView& v, uint32_t& L, uint32_t& c) {
+    const std::string e = v.ensure_with("gamma_f32(");
+    if (!parse_higham(e, L, c)) return std::unexpected(std::format("arm64: no Higham bound gamma_f32(ceil_div(n, L) + c) in @axiom ensures of '{}'", v.name));
+    if (L % 4 != 0 || L / 4 == 0 || L / 4 > 8 || !std::has_single_bit(L / 4)) {
+        return std::unexpected(std::format("arm64: Higham lane divisor L={} needs L/4 in {{1,2,4,8}} NEON accumulators", L));
+    }
+    const uint32_t K = L / 4;
+    const uint32_t depth = uint32_t(std::countr_zero(K)) + 4;
+    if (depth > c) {
+        return std::unexpected(std::format("arm64: reduction depth log2({}) + 4 = {} exceeds the @axiom bound constant c = {}", K, depth, c));
+    }
+    return K;
+}
+
+inline const std::string kAbiL0 = "abi.aapcs64 leaf: volatile x0..x17 / v0..v7, v16..v31 only, zero stack";
+
+// ---------------------------------------------------------------------------- axpy
+inline Arm64CompiledKernel emit_axpy(const UnitView& v, uint32_t U) {
+    Arm64CodeBuffer cb;
+    Arm64Asm a(cb);
+    Arm64CompiledKernel k;
+    const std::string l0_fma = v.ensure_with("fma(");
+    const std::string l0_disj = "req region.disjoint(X, Y)";
+    const std::string w_splat = v.wave_head("splat", "%va = splat(alpha)");
+    const std::string w_loop = v.wave_head("wave.for", "wave.for %i");
+    const std::string w_ldx = v.wave_head("load.vec<8>(X", "load X");
+    const std::string w_ldy = v.wave_head("load.vec<8>(Y", "load Y");
+    const std::string w_fma = v.wave_head("ffma(%va, %x, %y)", "ffma");
+    const std::string w_st = v.wave_head("store.vec", "store Y");
+    const std::string w_tail = v.wave_head("store.masked", "masked tail");
+    const std::string w_ret = v.wave_head("wave.return", "wave.return_void");
+    const unsigned rX = 1, rY = 2, rN = 0, rC = 3;
+    const unsigned vA = 1;  // splat(alpha)
+    const unsigned FPI = 4 * U;
+    const unsigned log2fpi = unsigned(std::countr_zero(FPI));
+
+    cb.context(w_splat, "@axiom alpha:f32 (s0) -> broadcast operand of fma(alpha, X[i], Y[i])");
+    a.dup_lane0(vA, 0);
+    cb.context(w_loop, std::format("proof.terminates: {} main iterations of {} floats", "N >> " + std::to_string(log2fpi), FPI));
+    a.lsr_imm(rC, rN, log2fpi);
+    auto L_vec = cb.new_label(), L_tail = cb.new_label(), L_ret = cb.new_label();
+    auto L_main = cb.new_label(), L_vloop = cb.new_label(), L_sloop = cb.new_label();
+    a.cbz(rC, L_vec);
+    auto main_body = [&](bool prefetch) {
+        cb.context(w_ldx, "proof.affine_bounds(%i + 15 < N): X[i..i+16) in bounds");
+        if (prefetch) {
+            cb.context("tier.residency(X/Y, l2_stream) AOT regime: prfm ahead", "@topology regime N > 4096: prefetch 512 B ahead");
+            a.prfm(false, rX, 512);
+            a.prfm(true, rY, 512);
+        }
+        cb.context(w_ldx, "proof.affine_bounds(%i + 15 < N): X[i..i+16) in bounds");
+        for (unsigned u = 0; u < U; ++u) a.ldr(T::Q, 16 + u, rX, 16 * u);
+        cb.context(w_ldy, "proof.affine_bounds(%i + 15 < N): Y[i..i+16) in bounds");
+        for (unsigned u = 0; u < U; ++u) a.ldr(T::Q, 24 + u, rY, 16 * u);
+        cb.context(w_fma, l0_fma);
+        for (unsigned u = 0; u < U; ++u) a.fmla4(24 + u, 16 + u, vA);
+        cb.context(w_st, "ensures writes(Y); " + l0_disj);
+        for (unsigned u = 0; u < U; ++u) a.str(T::Q, 24 + u, rY, 16 * u);
+        cb.context(w_loop, "pointer strength reduction (cursor += 64 B)");
+        a.add_imm(rX, rX, 16 * U);
+        a.add_imm(rY, rY, 16 * U);
+        a.subs_imm(rC, rC, 1);
+    };
+    if (v.aot) {
+        auto L_pf = cb.new_label(), L_pf_loop = cb.new_label();
+        cb.context("@topology AOT regime dispatch on N", "tier.residency: L1 (N <= 4096) vs L2/DRAM streaming (N > 4096)");
+        a.cmp_imm(rN, 1, true);  // cmp x0, #4096
+        a.b_cond(a64::HI, L_pf);
+        cb.bind(L_main);
+        k.hot_loop_offset = cb.pc();
+        main_body(false);
+        a.b_cond(a64::NE, L_main);
+        k.hot_loop_bytes = cb.pc() - k.hot_loop_offset;
+        a.b(L_vec);
+        cb.bind(L_pf);
+        cb.bind(L_pf_loop);
+        main_body(true);
+        a.b_cond(a64::NE, L_pf_loop);
+    } else {
+        cb.bind(L_main);
+        k.hot_loop_offset = cb.pc();
+        main_body(false);
+        a.b_cond(a64::NE, L_main);
+        k.hot_loop_bytes = cb.pc() - k.hot_loop_offset;
+    }
+    // 4-wide cleanup loop: (N >> 2) & (U - 1) vectors (elementwise: no accumulation depth)
+    cb.bind(L_vec);
+    cb.context(w_tail, "proof.affine_bounds: 4-wide remainder blocks lie below align_down(N, 4)");
+    if (U > 1) {
+        a.ubfx(rC, rN, 2, unsigned(std::countr_zero(U)));
+        a.cbz(rC, L_tail);
+        cb.bind(L_vloop);
+        a.ldr_post(T::Q, 16, rX, 16);
+        a.ldr(T::Q, 24, rY);
+        cb.context(w_fma, l0_fma);
+        a.fmla4(24, 16, vA);
+        cb.context(w_tail, "ensures writes(Y)");
+        a.str_post(T::Q, 24, rY, 16);
+        a.subs_imm(rC, rC, 1);
+        a.b_cond(a64::NE, L_vloop);
+    }
+    // scalar tail: N & 3 elements, exactly fma(alpha, X[i], Y[i]) (zero over-read)
+    cb.bind(L_tail);
+    cb.context(w_tail, "proof.affine_bounds(masked(%m, %n8 + lane) < N): scalar tail, zero over-read");
+    a.and_lowmask(rC, rN, 2);
+    a.cbz(rC, L_ret);
+    cb.bind(L_sloop);
+    a.ldr_post(T::S, 16, rX, 4);
+    a.ldr(T::S, 24, rY);
+    cb.context(w_fma, l0_fma);
+    a.fmadd_s(24, 0, 16, 24);
+    cb.context(w_tail, "ensures writes(Y)");
+    a.str_post(T::S, 24, rY, 4);
+    a.subs_imm(rC, rC, 1);
+    a.b_cond(a64::NE, L_sloop);
+    cb.bind(L_ret);
+    cb.context(w_ret, kAbiL0);
+    a.ret();
+    cb.finalize();
+    k.code = std::move(cb.bytes);
+    k.provenance = std::move(cb.provenance);
+    k.abi = Arm64KernelAbi::AxpyF32;
+    k.floats_per_iter = FPI;
+    k.lowering = std::format("axpy.neon4s.u{}{}.v4_cleanup.scalar_tail", U, v.aot ? ".aot_regime_prfm" : "");
+    k.summary = std::format("elementwise fma(alpha, X, Y): {}x unrolled q-register main loop ({} floats/iter){}, 4-wide cleanup loop, "
+                            "<=3 scalar fmadd tail; strict_ieee (one fused rounding per element, no reassociation)",
+                            U, FPI, v.aot ? ", AOT regime dispatch (N > 4096: prfm pldl1keep/pstl1keep +512 B)" : "");
+    return k;
+}
+
+// ---------------------------------------------------------------------------- reductions
+struct RedSpec {
+    bool clamp = false;  // clamp_sum: acc += clamp(A[i]); else dot: acc = fma(A[i], B[i], acc)
+    uint32_t K = 4;
+};
+
+// Tree-combines accumulator vectors v16..v16+K-1 into v16, then lanes into s16.
+inline void reduce_tree(Arm64CodeBuffer& cb, Arm64Asm& a, uint32_t K, const std::string& l2, const std::string& l0) {
+    cb.context(l2, l0);
+    for (uint32_t step = 1; step < K; step *= 2) {
+        for (uint32_t j = 0; j + step < K; j += 2 * step) a.fadd4(16 + j, 16 + j, 16 + j + step);
+    }
+    a.faddp4(16, 16, 16);
+    a.faddp_s(16, 16);
+}
+
+inline Arm64CompiledKernel emit_reduction(const UnitView& v, const RedSpec& rs) {
+    Arm64CodeBuffer cb;
+    Arm64Asm a(cb);
+    Arm64CompiledKernel k;
+    const uint32_t K = rs.K;
+    const unsigned rN = 0, rA = 1, rB = 2, rC = 3;
+    const unsigned vLo = 2, vHi = 3;
+    const std::string l0_bound = v.ensure_with("gamma_f32(");
+    const std::string w_loop = v.wave_head("wave.", "wave loop");
+    const std::string w_lda = rs.clamp ? v.wave_head("load.vec<8>(A", "load A") : v.wave_head("(A,", "load A");
+    const std::string w_ldb = v.wave_head("(B,", "load B");
+    const std::string w_op = rs.clamp ? v.wave_head("fadd(%acc", "fadd") : v.wave_head("fma", "ffma");
+    const std::string w_max = v.wave_head("fmax(", "fmax(lo, a)");
+    const std::string w_min = v.wave_head("fmin(", "fmin(hi, c0)");
+    const std::string w_red = v.wave_head("reduce", v.wave_head("tree_reduce", "reduce.add"));
+    const std::string w_tail = v.wave_head("masked", "masked tail");
+    const std::string w_ret = v.wave_head("return", "wave.return");
+    const std::string l0_clamp = "axiom.grounding clamp: c(x) == fmin(hi, fmax(lo, x)) (exact, IEEE minNum/maxNum)";
+    const unsigned FPI = 4 * K;
+    const unsigned log2fpi = unsigned(std::countr_zero(FPI));
+
+    auto clamp_q = [&](unsigned q) {
+        cb.context(w_max, l0_clamp);
+        a.fmaxnm4(q, vLo, q);
+        cb.context(w_min, l0_clamp);
+        a.fminnm4(q, vHi, q);
+    };
+    if (rs.clamp) {
+        cb.context(v.wave_head("splat<8,f32>(lo)", "%vlo = splat(lo)"), "@axiom lo:f32 (s0)");
+        a.dup_lane0(vLo, 0);
+        cb.context(v.wave_head("splat<8,f32>(hi)", "%vhi = splat(hi)"), "@axiom hi:f32 (s1)");
+        a.dup_lane0(vHi, 1);
+    }
+    cb.context(v.wave_head("splat", "%zv = splat(+0.0)"), std::format("{} partial sums (K = L/4 = {}) start at +0.0", K, K));
+    for (uint32_t j = 0; j < K; ++j) a.zero_q(16 + j);
+    cb.context(w_loop, std::format("proof.terminates: N >> {} main iterations of {} floats", log2fpi, FPI));
+    a.lsr_imm(rC, rN, log2fpi);
+    auto L_clean = cb.new_label(), L_red = cb.new_label(), L_main = cb.new_label();
+    a.cbz(rC, L_clean);
+    cb.bind(L_main);
+    k.hot_loop_offset = cb.pc();
+    // A -> v0..v7 (dot) / v24..v31 (clamp), B -> v24..v31 (dot)
+    for (uint32_t j = 0; j < K; ++j) {
+        cb.context(w_lda, "proof.affine_bounds(%i + 4K - 1 < N): A block in bounds");
+        a.ldr(T::Q, rs.clamp ? 24 + j : j, rA, 16 * j);
+        if (!rs.clamp) {
+            cb.context(w_ldb, "proof.affine_bounds(%i + 4K - 1 < N): B block in bounds; req region.disjoint(A, B)");
+            a.ldr(T::Q, 24 + j, rB, 16 * j);
+        }
+    }
+    for (uint32_t j = 0; j < K; ++j) {
+        if (rs.clamp) {
+            clamp_q(24 + j);
+            cb.context(w_op, l0_bound);
+            a.fadd4(16 + j, 16 + j, 24 + j);
+        } else {
+            cb.context(w_op, l0_bound);
+            a.fmla4(16 + j, j, 24 + j);
+        }
+    }
+    cb.context(w_loop, std::format("pointer strength reduction (cursor += {} B)", 16 * K));
+    a.add_imm(rA, rA, 16 * K);
+    if (!rs.clamp) a.add_imm(rB, rB, 16 * K);
+    a.subs_imm(rC, rC, 1);
+    a.b_cond(a64::NE, L_main);
+    k.hot_loop_bytes = cb.pc() - k.hot_loop_offset;
+    // Remainder ladder: (N >> 2) & (K-1) 4-wide blocks, block j into accumulator j (depth +1).
+    cb.bind(L_clean);
+    if (K > 1) {
+        cb.context(w_tail, "remainder ladder: each accumulator receives <= 1 extra block (Higham depth +1)");
+        a.ubfx(rC, rN, 2, unsigned(std::countr_zero(K)));
+        a.cbz(rC, L_red);
+        for (uint32_t j = 0; j + 1 < K; ++j) {
+            cb.context(w_lda, "proof.affine_bounds: block below align_down(N, 4)");
+            a.ldr_post(T::Q, 24, rA, 16);
+            if (!rs.clamp) {
+                cb.context(w_ldb, "proof.affine_bounds: block below align_down(N, 4)");
+                a.ldr_post(T::Q, 25, rB, 16);
+            }
+            if (rs.clamp) {
+                clamp_q(24);
+                cb.context(w_op, l0_bound);
+                a.fadd4(16 + j, 16 + j, 24);
+            } else {
+                cb.context(w_op, l0_bound);
+                a.fmla4(16 + j, 24, 25);
+            }
+            if (j + 2 < K) {
+                cb.context(w_tail, "remainder ladder");
+                a.subs_imm(rC, rC, 1);
+                a.b_cond(a64::EQ, L_red);
+            }
+        }
+    }
+    cb.bind(L_red);
+    reduce_tree(cb, a, K, w_red, std::format("{}: tree depth log2({}) + 2", l0_bound, K));
+    // Scalar tail: N & 3 elements into s17 (separate chain, depth <= 3), merged once.
+    auto L_fin = cb.new_label(), L_s = cb.new_label();
+    cb.context(w_tail, "proof.affine_bounds(masked(%m, align_down(N, W) + lane) < N): scalar tail, zero over-read");
+    a.fmov_s_wzr(17);
+    a.and_lowmask(rC, rN, 2);
+    a.cbz(rC, L_fin);
+    cb.bind(L_s);
+    a.ldr_post(T::S, 24, rA, 4);
+    if (rs.clamp) {
+        cb.context(w_max, l0_clamp);
+        a.fmaxnm_s(24, 0, 24);
+        cb.context(w_min, l0_clamp);
+        a.fminnm_s(24, 1, 24);
+        cb.context(w_op, l0_bound);
+        a.fadd_s(17, 17, 24);
+    } else {
+        a.ldr_post(T::S, 25, rB, 4);
+        cb.context(w_op, l0_bound);
+        a.fmadd_s(17, 24, 25, 17);
+    }
+    cb.context(w_tail, "scalar tail");
+    a.subs_imm(rC, rC, 1);
+    a.b_cond(a64::NE, L_s);
+    cb.bind(L_fin);
+    cb.context(w_red, l0_bound + " (final merge: depth +1)");
+    a.fadd_s(0, 16, 17);
+    cb.context(w_ret, kAbiL0 + "; result in s0");
+    a.ret();
+    cb.finalize();
+    k.code = std::move(cb.bytes);
+    k.provenance = std::move(cb.provenance);
+    k.abi = rs.clamp ? Arm64KernelAbi::ClampSumF32 : Arm64KernelAbi::DotF32;
+    k.accumulators = K;
+    k.floats_per_iter = FPI;
+    k.arm64_depth_extra = uint32_t(std::countr_zero(K)) + 4;
+    k.lowering = std::format("{}.neon4s.acc{}.ladder.scalar_tail", rs.clamp ? "clamp_sum" : "dot", K);
+    k.summary = std::format("{}: {} q-accumulators ({} floats/iter, K = L/4 from the @axiom Higham bound), remainder ladder "
+                            "(<=1 block per accumulator), fadd tree + 2x faddp, <=3-element scalar tail chain merged once; "
+                            "rounding depth ceil(N/{}) + {} <= bound",
+                            rs.clamp ? "clamp_sum (fmaxnm/fminnm clamp, fadd accumulate)" : "dot (fmla accumulate)", K, FPI, 4 * K,
+                            k.arm64_depth_extra);
+    return k;
+}
+
+// ---------------------------------------------------------------------------- spmv
+inline Arm64CompiledKernel emit_spmv(const UnitView& v, uint32_t K) {
+    Arm64CodeBuffer cb;
+    Arm64Asm a(cb);
+    Arm64CompiledKernel k;
+    // x0 NRows (row counter), x1 row_ptr cursor, x2 col_idx, x3 val, x4 X, x5 Y cursor
+    // x6 kb, x7 ke, x8 len, x9 &col_idx[k], x10 &val[k], x11 count, x12..x15 gathered indices
+    const unsigned rRows = 0, rRp = 1, rCi = 2, rVal = 3, rX = 4, rY = 5, rKb = 6, rKe = 7, rLen = 8, rPc = 9, rPv = 10, rCnt = 11;
+    const std::string l0_bound = v.ensure_with("gamma_f32(");
+    const std::string w_row = v.wave_head("wave.for %r", "wave.for %r = 0 to NRows");
+    const std::string w_k0 = v.wave_head("load.scalar<u32>(row_ptr, 0)", "%k0 = row_ptr[0]");
+    const std::string w_ke = v.wave_head("load.scalar<u32>(row_ptr, %r + 1)", "%ke = row_ptr[r+1]");
+    const std::string w_len = v.wave_head("isub(", "%len = ke - kb");
+    const std::string w_kloop = v.wave_head("wave.for %k", "wave.for %k");
+    const std::string w_ci = v.wave_head("load.vec<8>(col_idx", "load col_idx");
+    const std::string w_g = v.wave_head("gather<8>(X, %ci", "gather X");
+    const std::string w_vv = v.wave_head("load.vec<8>(val", "load val");
+    const std::string w_fma = v.wave_head("ffma(%vv", "ffma");
+    const std::string w_red = v.wave_head("reduce.add", "reduce.add");
+    const std::string w_st = v.wave_head("store.scalar(Y", "store Y[r]");
+    const std::string w_tail = v.wave_head("gather<8>(X, %ct", "masked gather tail");
+    const std::string w_yield = v.wave_head("wave.yield(%ke)", "wave.yield(%ke)");
+    const std::string l0_sealed = "req proof.sealed(row_ptr/col_idx/val): indices validated at seal time";
+    auto L_ret = cb.new_label(), L_row = cb.new_label(), L_clean = cb.new_label(), L_red = cb.new_label(), L_k = cb.new_label();
+    auto L_t = cb.new_label(), L_store = cb.new_label();
+
+    cb.context(w_row, "oracle: spec(0, ...) == Y (no row, no store)");
+    a.cbz(rRows, L_ret);
+    cb.context(w_k0, l0_sealed);
+    a.ldr_post(T::W, rKb, rRp, 4);
+    cb.bind(L_row);
+    cb.context(w_ke, "proof.affine_bounds(%r + 1 < NRows + 1)");
+    a.ldr_post(T::W, rKe, rRp, 4);
+    cb.context(w_len, l0_sealed + " (row_ptr monotone)");
+    a.sub_reg(rLen, rKe, rKb);
+    cb.context(w_kloop, "cursor = &col_idx[kb], &val[kb]");
+    a.add_reg(rPc, rCi, rKb, 2);
+    a.add_reg(rPv, rVal, rKb, 2);
+    cb.context(v.wave_head("iter(%acc = %zv)", "%acc = %zv"), std::format("{} partial sums (K = L/4 = {})", K, K));
+    for (uint32_t j = 0; j < K; ++j) a.zero_q(16 + j);
+    cb.context(w_kloop, std::format("proof.terminates(steps = row_len(r) / {})", 4 * K));
+    a.lsr_imm(rCnt, rLen, unsigned(std::countr_zero(4 * K)));
+    a.cbz(rCnt, L_clean);
+    auto gather_block = [&](unsigned acc, unsigned off, bool post) {
+        // 4 column indices -> 4 scalar gathers -> one q vector, then val block, fmla.
+        cb.context(w_ci, "proof.affine_bounds(%k + 3 < NNZ)");
+        if (post) {
+            for (unsigned l = 0; l < 4; ++l) a.ldr(T::W, 12 + l, rPc, 4 * l);
+        } else {
+            for (unsigned l = 0; l < 4; ++l) a.ldr(T::W, 12 + l, rPc, off + 4 * l);
+        }
+        cb.context(post ? w_tail : w_g, "col_idx: index<X> (sealed): X[col] in bounds");
+        for (unsigned l = 0; l < 4; ++l) a.ldr_s_uxtw2(24 + l, rX, 12 + l);
+        for (unsigned l = 1; l < 4; ++l) a.ins_elem(24, l, 24 + l, 0);
+        cb.context(w_vv, "proof.affine_bounds(%k + 3 < NNZ)");
+        if (post) {
+            a.ldr_post(T::Q, 28, rPv, 16);
+            cb.context(w_ci, "cursor += 16 B");
+            a.add_imm(rPc, rPc, 16);
+        } else {
+            a.ldr(T::Q, 28, rPv, off);
+        }
+        cb.context(w_fma, l0_bound);
+        a.fmla4(acc, 28, 24);
+    };
+    cb.bind(L_k);
+    k.hot_loop_offset = cb.pc();
+    for (uint32_t j = 0; j < K; ++j) gather_block(16 + j, 16 * j, false);
+    cb.context(w_kloop, std::format("pointer strength reduction (cursor += {} B)", 16 * K));
+    a.add_imm(rPc, rPc, 16 * K);
+    a.add_imm(rPv, rPv, 16 * K);
+    a.subs_imm(rCnt, rCnt, 1);
+    a.b_cond(a64::NE, L_k);
+    k.hot_loop_bytes = cb.pc() - k.hot_loop_offset;
+    cb.bind(L_clean);
+    if (K > 1) {
+        cb.context(w_tail, "remainder ladder: each accumulator receives <= 1 extra block (Higham depth +1)");
+        a.ubfx(rCnt, rLen, 2, unsigned(std::countr_zero(K)));
+        a.cbz(rCnt, L_red);
+        for (uint32_t j = 0; j + 1 < K; ++j) {
+            gather_block(16 + j, 0, true);
+            if (j + 2 < K) {
+                cb.context(w_tail, "remainder ladder");
+                a.subs_imm(rCnt, rCnt, 1);
+                a.b_cond(a64::EQ, L_red);
+            }
+        }
+    }
+    cb.bind(L_red);
+    reduce_tree(cb, a, K, w_red, std::format("{}: tree depth log2({}) + 2", l0_bound, K));
+    cb.context(w_tail, "proof.affine_bounds(masked(%m, %k8 + lane) < NNZ): scalar tail, zero over-read");
+    a.fmov_s_wzr(17);
+    a.and_lowmask(rCnt, rLen, 2);
+    a.cbz(rCnt, L_store);
+    cb.bind(L_t);
+    a.ldr_post(T::W, 12, rPc, 4);
+    a.ldr_s_uxtw2(24, rX, 12);
+    a.ldr_post(T::S, 28, rPv, 4);
+    cb.context(w_fma, l0_bound);
+    a.fmadd_s(17, 28, 24, 17);
+    cb.context(w_tail, "scalar tail");
+    a.subs_imm(rCnt, rCnt, 1);
+    a.b_cond(a64::NE, L_t);
+    cb.bind(L_store);
+    cb.context(w_red, l0_bound + " (final merge: depth +1)");
+    a.fadd_s(16, 16, 17);
+    cb.context(w_st, "ensures writes(Y); req region.disjoint(X, Y)");
+    a.str_post(T::S, 16, rY, 4);
+    cb.context(w_yield, "kb' = ke (CSR row chaining)");
+    a.mov(rKb, rKe);
+    cb.context(w_row, "proof.terminates(steps = NRows)");
+    a.subs_imm(rRows, rRows, 1);
+    a.b_cond(a64::NE, L_row);
+    cb.bind(L_ret);
+    cb.context(v.wave_head("wave.return_void", "wave.return_void"), kAbiL0);
+    a.ret();
+    cb.finalize();
+    k.code = std::move(cb.bytes);
+    k.provenance = std::move(cb.provenance);
+    k.abi = Arm64KernelAbi::SpmvCsrF32;
+    k.accumulators = K;
+    k.floats_per_iter = 4 * K;
+    k.arm64_depth_extra = uint32_t(std::countr_zero(K)) + 4;
+    k.lowering = std::format("spmv_csr.neon4s.acc{}.scalar_gather.ladder.scalar_tail", K);
+    k.summary = std::format("CSR SpMV: per row, {} q-accumulators over 4-wide blocks ({} nnz/iter) of scalar-gathered X[col_idx[k]] "
+                            "(ldr s, [X, w, uxtw #2] + ins), fmla with val; remainder ladder, <=3-element scalar fmadd tail; "
+                            "rounding depth ceil(row_len/{}) + {} <= bound",
+                            K, 4 * K, 4 * K, k.arm64_depth_extra);
+    return k;
+}
+
+}  // namespace arm64_compile
+
+// =====================================================================================
+// compile_unit_arm64
+// =====================================================================================
+inline std::expected<Arm64CompiledKernel, std::string> compile_unit_arm64(const UnitIR& ir) {
+    using namespace arm64_compile;
+    auto vw = view_of(ir);
+    if (!vw) return std::unexpected(vw.error());
+    const UnitView& v = *vw;
+    const std::vector<std::string> pt = param_types(v.sig);
+    auto has = [&](std::string_view needle) { return v.find_wave(needle) != nullptr; };
+    const bool reassoc = v.fp_mode.find("bounded_reassoc") != std::string::npos;
+    const bool ftz_off = v.fp_mode.find("ftz_daz=off") != std::string::npos;
+    if (!ftz_off) return std::unexpected(std::format("arm64: '{}' requires fp.mode(..., ftz_daz=off) (FPCR.FZ = 0)", v.name));
+    try {
+        Arm64CompiledKernel k;
+        if (pt == std::vector<std::string>{"u64", "region<f32,N>", "region_mut<f32,N>", "f32"} && v.sig.ret == "void") {
+            // axpy family: Y' = fma(alpha, X, Y) elementwise
+            if (!has("ffma(") || !has("store.") || !has("splat")) {
+                return std::unexpected(std::format("arm64: '{}' has an axpy signature but its @wave is not splat/ffma/store", v.name));
+            }
+            if (v.ensure_with("fma(alpha, X[i], Y[i])").find("fma(alpha, X[i], Y[i])") == std::string::npos) {
+                return std::unexpected(std::format("arm64: '{}' lacks ensures Y'[i] == fma(alpha, X[i], Y[i])", v.name));
+            }
+            uint32_t U = 4;
+            if (const Stmt* loop = v.find_wave("unroll(")) {
+                const size_t p = loop->head.find("unroll(") + 7;
+                U = 0;
+                for (size_t q = p; q < loop->head.size() && loop->head[q] >= '0' && loop->head[q] <= '9'; ++q) U = U * 10 + uint32_t(loop->head[q] - '0');
+            }
+            if (U == 0 || U > 8 || !std::has_single_bit(U)) return std::unexpected(std::format("arm64: unroll({}) must be 1, 2, 4 or 8", U));
+            k = emit_axpy(v, U);
+        } else if (pt == std::vector<std::string>{"u64", "region<f32,N>", "f32", "f32"} && v.sig.ret == "f32") {
+            // clamp_sum: sum fmin(hi, fmax(lo, A[i])); operand order verified against @wave
+            const Stmt* slo = v.find_wave("splat<8,f32>(lo)");
+            const Stmt* shi = v.find_wave("splat<8,f32>(hi)");
+            if (!slo || !shi || !has("fmax(") || !has("fmin(") || !has("fadd(") || !has("reduce.add(")) {
+                return std::unexpected(std::format("arm64: '{}' @wave is not the splat(lo/hi) / fmax / fmin / fadd / reduce.add clamp-sum graph", v.name));
+            }
+            auto ssa = [](const Stmt* s) { return s->head.substr(0, s->head.find(':')); };
+            if (!has("fmax(" + ssa(slo) + ",") || !has("fmin(" + ssa(shi) + ",")) {
+                return std::unexpected(std::format("arm64: '{}' clamp must be fmin({}, fmax({}, a))", v.name, ssa(shi), ssa(slo)));
+            }
+            if (!reassoc) return std::unexpected(std::format("arm64: '{}' reduction needs fp.mode(bounded_reassoc, ...)", v.name));
+            uint32_t L = 0, c = 0;
+            auto K = accumulators_from_bound(v, L, c);
+            if (!K) return std::unexpected(K.error());
+            k = emit_reduction(v, RedSpec{true, *K});
+            k.higham_L = L;
+            k.higham_c = c;
+        } else if (pt == std::vector<std::string>{"u64", "region<f32,N>", "region<f32,N>"} && v.sig.ret == "f32") {
+            // dot family: sum A[i] * B[i]
+            if (!(has("ffma(") || has("fma(") || has("fma_tile4(")) || !(has("reduce.add(") || has("tree_reduce("))) {
+                return std::unexpected(std::format("arm64: '{}' @wave is not an fma-accumulate / reduce graph", v.name));
+            }
+            if (v.ensure_with("real(A[i]) * real(B[i])").find("real(A[i]) * real(B[i])") == std::string::npos) {
+                return std::unexpected(std::format("arm64: '{}' ensures is not the dot-product Higham contract", v.name));
+            }
+            if (!reassoc) return std::unexpected(std::format("arm64: '{}' reduction needs fp.mode(bounded_reassoc, ...)", v.name));
+            uint32_t L = 0, c = 0;
+            auto K = accumulators_from_bound(v, L, c);
+            if (!K) return std::unexpected(K.error());
+            k = emit_reduction(v, RedSpec{false, *K});
+            k.higham_L = L;
+            k.higham_c = c;
+        } else if (pt.size() == 6 && pt[0] == "u64" && pt[1].starts_with("region<csr_ptr<") && pt[2].starts_with("region<index<") &&
+                   pt[3].starts_with("region<f32,") && pt[4].starts_with("region<f32,") && pt[5].starts_with("region_mut<f32,") && v.sig.ret == "void") {
+            if (!has("gather<") || !has("ffma(") || !has("store.scalar(") || !has("reduce.add(")) {
+                return std::unexpected(std::format("arm64: '{}' @wave is not the CSR gather / ffma / reduce / store graph", v.name));
+            }
+            if (!reassoc) return std::unexpected(std::format("arm64: '{}' reduction needs fp.mode(bounded_reassoc, ...)", v.name));
+            uint32_t L = 0, c = 0;
+            auto K = accumulators_from_bound(v, L, c);
+            if (!K) return std::unexpected(K.error());
+            k = emit_spmv(v, *K);
+            k.higham_L = L;
+            k.higham_c = c;
+        } else if (has("fma_tile6x16(")) {
+            return std::unexpected(std::format(
+                "arm64: no zero-spill {} lowering for '{}': a 6x16 f32 register tile at W=4 needs 24 q accumulators + 4 B + >=1 A "
+                "operand registers = 29 > 24 AAPCS64 volatile SIMD registers (v0..v7, v16..v31); v8..v15 are callee-saved and the "
+                "ARM64 TCB forbids sp, so the unit is refused rather than spilled",
+                kArm64Target, v.name));
+        } else {
+            std::string sig;
+            for (const std::string& t : pt) sig += (sig.empty() ? "" : ", ") + t;
+            return std::unexpected(std::format("arm64: no {} lowering for '{}' (signature ({}) -> {})", kArm64Target, v.name, sig, v.sig.ret));
+        }
+        k.unit_name = v.name;
+        return k;
+    } catch (const std::exception& e) {
+        return std::unexpected(std::format("arm64 encoder invariant violated: {}", e.what()));
+    }
+}
+
+// =====================================================================================
+// validate_arm64_unit: compile -> TCB -> emulator across edge sizes
+// =====================================================================================
+struct Arm64ValidationCase {
+    uint64_t n = 0;          // N (or NRows for spmv)
+    uint64_t nnz = 0;        // spmv only
+    bool ok = false;
+    double max_err = 0.0;    // max |result - exact|
+    double max_ratio = 0.0;  // max |err| / Higham bound (exact units: 0 when bit-identical)
+    uint64_t steps = 0;
+    std::string detail;
+};
+
+struct Arm64ValidationReport {
+    std::string unit;
+    std::string lowering;
+    size_t code_bytes = 0;
+    size_t inst_count = 0;
+    bool tcb_verified = false;
+    std::vector<Diagnostic> tcb_diagnostics;
+    std::string cert_digest_hex;
+    bool callee_saved_ok = false;
+    std::vector<Arm64ValidationCase> cases;
+    bool all_ok = false;
+
+    size_t passed() const {
+        return size_t(std::count_if(cases.begin(), cases.end(), [](const Arm64ValidationCase& c) { return c.ok; }));
+    }
+};
+
+inline constexpr uint64_t kArm64EdgeSizes[] = {0, 1, 2, 3, 4, 5, 7, 8, 15, 16, 33, 65};
+
+namespace arm64_validate {
+
+struct Lcg {
+    uint64_t s;
+    explicit Lcg(uint64_t seed) : s(seed * 0x9E3779B97F4A7C15ull + 1) {}
+    uint32_t next() {
+        s = s * 6364136223846793005ull + 1442695040888963407ull;
+        return uint32_t(s >> 33);
+    }
+    float unit() { return float(next() % 20001u) / 10000.0f - 1.0f; }  // [-1, 1] on a 1e-4 grid
+};
+
+inline double gamma_f32(double k) {
+    const double u = std::ldexp(1.0, -24);
+    return k * u / (1.0 - k * u);
+}
+
+inline std::vector<uint8_t> bytes_of(const std::vector<float>& v) {
+    std::vector<uint8_t> b(v.size() * 4);
+    if (!v.empty()) std::memcpy(b.data(), v.data(), b.size());
+    return b;
+}
+inline std::vector<uint8_t> bytes_of(const std::vector<uint32_t>& v) {
+    std::vector<uint8_t> b(v.size() * 4);
+    if (!v.empty()) std::memcpy(b.data(), v.data(), b.size());
+    return b;
+}
+inline std::vector<float> floats_of(const std::vector<uint8_t>& b) {
+    std::vector<float> v(b.size() / 4);
+    if (!v.empty()) std::memcpy(v.data(), b.data(), b.size());
+    return v;
+}
+
+// Exact-sized regions at well separated bases (any 1-byte over-read / over-write faults).
+inline uint64_t region_base(unsigned i) { return 0x0000100000000000ull + uint64_t(i) * 0x0000000100000000ull; }
+
+inline float fmaxnm(float a, float b) {
+    return std::bit_cast<float>(arm64_detail::fp_minmaxnum(std::bit_cast<uint32_t>(a), std::bit_cast<uint32_t>(b), true));
+}
+inline float fminnm(float a, float b) {
+    return std::bit_cast<float>(arm64_detail::fp_minmaxnum(std::bit_cast<uint32_t>(a), std::bit_cast<uint32_t>(b), false));
+}
+
+}  // namespace arm64_validate
+
+inline std::expected<Arm64ValidationReport, std::string> validate_arm64_unit(const UnitIR& ir) {
+    using namespace arm64_validate;
+    auto k = compile_unit_arm64(ir);
+    if (!k) return std::unexpected(k.error());
+    Arm64ValidationReport rep;
+    rep.unit = k->unit_name;
+    rep.lowering = k->lowering;
+    rep.code_bytes = k->code.size();
+    const Arm64Certificate cert = verify_arm64_machine_code(k->code, merkle_root(ir));
+    rep.inst_count = cert.inst_count;
+    rep.tcb_verified = cert.verified;
+    rep.tcb_diagnostics = cert.diagnostics;
+    rep.cert_digest_hex = to_hex(cert.cert_digest);
+    rep.callee_saved_ok = true;
+    if (!cert.verified) return rep;
+
+    auto run = [&](Arm64EmuState& st, std::vector<Arm64MemRegion>& mem, Arm64ValidationCase& c) -> bool {
+        auto r = emulate_arm64(k->code, cert, st, mem);
+        if (!r) {
+            c.detail = std::format("{} at {}: {}", r.error().code, r.error().where, r.error().message);
+            if (r.error().code == "emu.callee_saved_clobbered") rep.callee_saved_ok = false;
+            return false;
+        }
+        c.steps = *r;
+        return true;
+    };
+    const double L = double(k->higham_L), cc = double(k->higham_c);
+
+    if (k->abi == Arm64KernelAbi::SpmvCsrF32) {
+        for (uint64_t rows : kArm64EdgeSizes) {
+            Arm64ValidationCase c;
+            c.n = rows;
+            Lcg g(rows * 7 + 3);
+            const uint32_t ncols = 50;
+            std::vector<uint32_t> rp(size_t(rows) + 1, 0), ci;
+            std::vector<float> val, X(ncols), Y(size_t(rows), 0.0f);
+            for (uint64_t r = 0; r < rows; ++r) {
+                const uint32_t len = uint32_t((r * 7 + 3) % 37);  // 0..36 nnz per row: every remainder class
+                for (uint32_t t = 0; t < len; ++t) {
+                    ci.push_back(g.next() % ncols);
+                    val.push_back(g.unit());
+                }
+                rp[size_t(r) + 1] = uint32_t(ci.size());
+            }
+            for (float& x : X) x = g.unit();
+            for (float& y : Y) y = 123.0f;  // poison: every row must be overwritten
+            c.nnz = ci.size();
+            std::vector<Arm64MemRegion> mem = {{"row_ptr", region_base(0), bytes_of(rp), false},
+                                               {"col_idx", region_base(1), bytes_of(ci), false},
+                                               {"val", region_base(2), bytes_of(val), false},
+                                               {"X", region_base(3), bytes_of(X), false},
+                                               {"Y", region_base(4), bytes_of(Y), true}};
+            Arm64EmuState st;
+            st.x[0] = rows;
+            for (unsigned i = 0; i < 5; ++i) st.x[1 + i] = region_base(i);
+            if (run(st, mem, c)) {
+                const std::vector<float> out = floats_of(mem[4].data);
+                c.ok = true;
+                for (uint64_t r = 0; r < rows; ++r) {
+                    double exact = 0.0, absum = 0.0;
+                    const uint32_t len = rp[size_t(r) + 1] - rp[size_t(r)];
+                    for (uint32_t t = rp[size_t(r)]; t < rp[size_t(r) + 1]; ++t) {
+                        const double p = double(val[t]) * double(X[ci[t]]);
+                        exact += p;
+                        absum += std::fabs(p);
+                    }
+                    const double err = std::fabs(double(out[size_t(r)]) - exact);
+                    const double bound = gamma_f32(std::ceil(double(len) / L) + cc) * absum;
+                    c.max_err = std::max(c.max_err, err);
+                    if (bound > 0) c.max_ratio = std::max(c.max_ratio, err / bound);
+                    if (err > bound) {
+                        c.ok = false;
+                        c.detail = std::format("row {}: |err| {:.3e} > Higham bound {:.3e}", r, err, bound);
+                    }
+                }
+            }
+            rep.cases.push_back(std::move(c));
+        }
+    } else {
+        std::vector<uint64_t> sizes(std::begin(kArm64EdgeSizes), std::end(kArm64EdgeSizes));
+        if (k->lowering.find("aot_regime") != std::string::npos) {
+            sizes.push_back(4096);
+            sizes.push_back(4100);  // crosses the AOT regime threshold (prfm loop)
+        }
+        for (uint64_t N : sizes) {
+            Arm64ValidationCase c;
+            c.n = N;
+            Lcg g(N * 31 + 17);
+            std::vector<float> A(static_cast<size_t>(N)), B(static_cast<size_t>(N));
+            for (float& x : A) x = g.unit();
+            for (float& x : B) x = g.unit();
+            Arm64EmuState st;
+            st.x[0] = N;
+            st.x[1] = region_base(0);
+            st.x[2] = region_base(1);
+            if (k->abi == Arm64KernelAbi::AxpyF32) {
+                const float alpha = 0.7314f;
+                std::vector<Arm64MemRegion> mem = {{"X", region_base(0), bytes_of(A), false}, {"Y", region_base(1), bytes_of(B), true}};
+                st.v[0] = {std::bit_cast<uint32_t>(alpha), 0u, 0u, 0u};
+                if (run(st, mem, c)) {
+                    const std::vector<float> out = floats_of(mem[1].data);
+                    c.ok = true;
+                    for (size_t i = 0; i < size_t(N); ++i) {
+                        const float want = std::fma(alpha, A[i], B[i]);
+                        if (std::bit_cast<uint32_t>(out[i]) != std::bit_cast<uint32_t>(want)) {
+                            c.ok = false;
+                            c.max_err = std::max(c.max_err, std::fabs(double(out[i]) - double(want)));
+                            c.detail = std::format("Y[{}] = {} != fma(alpha, X, Y) = {} (strict_ieee requires bit equality)", i, out[i], want);
+                        }
+                    }
+                }
+            } else {
+                const bool clamp = k->abi == Arm64KernelAbi::ClampSumF32;
+                const float lo = -0.75f, hi = 0.875f;
+                std::vector<Arm64MemRegion> mem = {{"A", region_base(0), bytes_of(A), false}};
+                if (!clamp) mem.push_back({"B", region_base(1), bytes_of(B), false});
+                if (clamp) {
+                    st.v[0] = {std::bit_cast<uint32_t>(lo), 0u, 0u, 0u};
+                    st.v[1] = {std::bit_cast<uint32_t>(hi), 0u, 0u, 0u};
+                }
+                if (run(st, mem, c)) {
+                    const float res = std::bit_cast<float>(st.v[0][0]);
+                    double exact = 0.0, absum = 0.0;
+                    for (size_t i = 0; i < size_t(N); ++i) {
+                        const double t = clamp ? double(fminnm(hi, fmaxnm(lo, A[i]))) : double(A[i]) * double(B[i]);
+                        exact += t;
+                        absum += std::fabs(t);
+                    }
+                    const double err = std::fabs(double(res) - exact);
+                    const double bound = gamma_f32(std::ceil(double(N) / L) + cc) * absum;
+                    c.max_err = err;
+                    c.max_ratio = bound > 0 ? err / bound : 0.0;
+                    c.ok = err <= bound && (N != 0 || std::bit_cast<uint32_t>(res) == 0u);  // oracle: spec(0) == +0.0
+                    if (!c.ok) c.detail = std::format("result {} vs exact {:.9g}: |err| {:.3e} > bound {:.3e}", res, exact, err, bound);
+                }
+            }
+            rep.cases.push_back(std::move(c));
+        }
+    }
+    rep.all_ok = rep.tcb_verified && rep.callee_saved_ok && !rep.cases.empty() &&
+                 std::all_of(rep.cases.begin(), rep.cases.end(), [](const Arm64ValidationCase& c) { return c.ok; });
+    return rep;
+}
+
+}  // namespace jot
