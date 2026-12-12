@@ -21,9 +21,21 @@
 //   jot probe [--json]       Live Silicon Physics Auto-Prober on a pinned P-core: CPUID topology /
 //                            caches / ISA, verified FMA latency / throughput / load-bandwidth probes,
 //                            derived GEMM blocking (mc, kc, nc).
+//   jot view <file.jots> [--arch x86_64|arm64|both] [--format text|md|json] [--no-hybrid] [--no-emu]
+//                            Phase 2 Human-View Projector (one-way audit view, never consumed by the
+//                            build): badges, decompiled C++23, register live ranges, port / roofline
+//                            model, Silicon Provenance table, x86-64 vs ARM64 cross-ISA diff.
+//   Phase 2 (Slice 2C) bench extensions: axpy_f32_aot certified + hybrid-verified (11/11 units),
+//                            "aot_nt" (vmovntps DRAM streaming vs @wave axpy vs MSVC at L1 / L2 / DRAM
+//                            64 MiB), "multicore" (CacheLineChannel SPSC, gemm_f32_mt / spmv_csr_f32_mt
+//                            over physical P-cores with proof.no_race + dI/dt soft ramp) and
+//                            "arm64_cross_isa" (6 units -> arm64.neon_neoverse_v2, ARM64 TCB + emulator).
+#include "jot_arm64_encoder.hpp"
 #include "jot_cache.hpp"
 #include "jot_hybrid_verify.hpp"
 #include "jot_ir.hpp"
+#include "jot_multicore.hpp"
+#include "jot_projector.hpp"
 #include "jot_runtime_win64.hpp"
 #include "jot_silicon_probe.hpp"
 #include "jot_superopt.hpp"
@@ -32,6 +44,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -40,10 +53,12 @@
 #include <fstream>
 #include <limits>
 #include <map>
+#include <memory>
 #include <print>
 #include <set>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 // =====================================================================================
@@ -646,6 +661,74 @@ int cmd_verify(const std::filesystem::path& path, bool json, const CacheOptions&
 }
 
 // =====================================================================================
+// view (Phase 2 Human-View Projector)
+// =====================================================================================
+void print_usage(FILE* f) {
+    std::println(f, "usage: jot verify <file.jots> [--json] [--cache-dir <dir>] [--cache-max-bytes <n>] [--no-cache]");
+    std::println(f, "       jot probe [--json]");
+    std::println(f, "       jot view <file.jots> [--arch x86_64|arm64|both] [--format text|md|json] [--no-hybrid] [--no-emu]");
+    std::println(f, "       jot bench [examples-dir] [--json]");
+}
+
+// args[0] == "view". `--json` (already stripped by main) selects --format json unless --format is given.
+int cmd_view(const std::vector<std::string>& args, bool json) {
+    ProjectOptions opt;
+    ProjectFormat fmt = json ? ProjectFormat::Json : ProjectFormat::Text;
+    std::string file;
+    bool bad = false;
+    for (size_t i = 1; i < args.size() && !bad; ++i) {
+        const std::string& a = args[i];
+        if (a == "--arch" || a == "--format") {
+            if (i + 1 >= args.size()) {
+                bad = true;
+                break;
+            }
+            const std::string& v = args[++i];
+            if (a == "--arch") {
+                if (v == "x86_64" || v == "x86-64" || v == "x64") opt.arch = ProjectArch::X86_64;
+                else if (v == "arm64" || v == "aarch64") opt.arch = ProjectArch::Arm64;
+                else if (v == "both") opt.arch = ProjectArch::Both;
+                else bad = true;
+            } else {
+                if (v == "text") fmt = ProjectFormat::Text;
+                else if (v == "md" || v == "markdown") fmt = ProjectFormat::Markdown;
+                else if (v == "json") fmt = ProjectFormat::Json;
+                else bad = true;
+            }
+        } else if (a == "--no-hybrid") {
+            opt.run_hybrid = false;
+        } else if (a == "--no-emu") {
+            opt.run_emulator = false;
+        } else if (a.starts_with("--") || !file.empty()) {
+            bad = true;
+        } else {
+            file = a;
+        }
+    }
+    if (bad || file.empty()) {
+        print_usage(stderr);
+        return 1;
+    }
+    auto fail = [&](const std::string& why) {
+        if (fmt == ProjectFormat::Json) std::println("{}", JObj().add("result", jstr("ERROR")).add("error", jstr(why)).str());
+        else std::println(stderr, "jot view: {}", why);
+        return 2;
+    };
+    auto src = read_file(file);
+    if (!src) return fail(src.error());
+    auto ir = parse_jots(*src);
+    if (!ir) return fail(std::format("parse error: {}", ir.error().str()));
+    auto rep = project_unit(*ir, opt);
+    if (!rep) return fail(rep.error());
+    const std::string out = render_projection(*rep, fmt);
+    std::fwrite(out.data(), 1, out.size(), stdout);
+    if (out.empty() || out.back() != '\n') std::fputc('\n', stdout);
+    bool ok = rep->ir_verdict == "VERIFIED";
+    for (const ArchView& v : rep->arches) ok &= !v.available || v.tcb_verified;
+    return ok ? 0 : 2;
+}
+
+// =====================================================================================
 // bench
 // =====================================================================================
 // Human-readable progress goes to stdout normally, and to stderr under --json so that
@@ -1114,6 +1197,8 @@ int cmd_bench(const std::filesystem::path& examples, bool json) {
     WaveUnit& wsp = W[3];
     std::map<const Pipeline*, HybridVerifyReport> hybrid;
     Pipeline gemm;  // Phase 1.2: examples/gemm_micro_6x16_f32.jots (abi.spill_frame, shipped default schedule)
+    Pipeline aot;   // Phase 2: examples/axpy_f32_aot.jots (uop.template(axpy_f32.aot_regime_nt), vmovntps + sfence)
+    ExecutableUnit aot_u;
     {
         auto d = run_pipeline(examples / "dot_f32.jots");
         if (!d) return say("  dot_f32.jots: {}", d.error()), 2;
@@ -1123,6 +1208,12 @@ int cmd_bench(const std::filesystem::path& examples, bool json) {
         gemm = std::move(*g);
         if (gemm.kernel.abi != abi::KernelAbi::GemmMicro6x16F32 || !gemm.irc.contract.has_spill_frame) {
             return say("  gemm_micro_6x16_f32.jots: expected a GemmMicro6x16F32 abi.spill_frame unit"), 2;
+        }
+        auto ap = run_pipeline(examples / "axpy_f32_aot.jots");
+        if (!ap) return say("  axpy_f32_aot.jots: {}", ap.error()), 2;
+        aot = std::move(*ap);
+        if (aot.kernel.abi != abi::KernelAbi::AxpyF32 || aot.kernel.template_name != templates::kAxpyAotTemplate || !aot.cert.uses_nt_stores) {
+            return say("  axpy_f32_aot.jots: expected an AxpyF32 uop.template({}) unit with vmovntps (uses_nt_stores)", templates::kAxpyAotTemplate), 2;
         }
         for (auto& v : F) {
             auto f = run_pipeline(examples / v.file);
@@ -1144,6 +1235,7 @@ int cmd_bench(const std::filesystem::path& examples, bool json) {
         for (auto& v : F) all.push_back(&v.P);
         for (auto& w : W) all.push_back(&w.P);
         all.push_back(&gemm);
+        all.push_back(&aot);
         for (const Pipeline* P : all) {
             say("  [certify] {:<18} {}  code={:>4} B insts={:>3} sha256={}..  template={}", P->kernel.unit_name,
                 P->ok() ? "VERIFIED" : "REJECTED", P->cert.code_size, P->cert.inst_count,
@@ -1181,6 +1273,10 @@ int cmd_bench(const std::filesystem::path& examples, bool json) {
             if (!wu) return say("  load {}: {}", w.file, wu.error()), 2;
             w.u = std::move(*wu);
         }
+        auto au = load_verified(aot);
+        if (!au) return say("  load axpy_f32_aot: {}", au.error()), 2;
+        aot_u = std::move(*au);
+        say("  [regime]  axpy_f32_aot {} = {}", aot.kernel.template_name, aot.kernel.regime_plan);
         // Runtime clock probe: also generated by the untrusted encoder, also TCB-certified.
         const CompiledKernel probe = templates::probe_add_chain();
         const VerificationCertificate pc = verify_machine_code(probe.code);
@@ -1188,8 +1284,9 @@ int cmd_bench(const std::filesystem::path& examples, bool json) {
         auto pu = ExecutableUnit::load(probe.code, pc, abi::KernelAbi::ProbeAddChain, 32);
         if (!pu) return say("  load probe: {}", pu.error()), 2;
         probe_u = std::move(*pu);
-        say("  [load]    W^X mapped (RW -> RX): dot_f32 + {} filter_gt_f32 lowerings + {} template-free @wave units + clock probe",
-            std::size(F), std::size(W));
+        say("  [load]    W^X mapped (RW -> RX): dot_f32 + {} filter_gt_f32 lowerings + {} template-free @wave units + axpy_f32_aot + "
+            "clock probe ({} units certified + 3-tier hybrid VERIFIED)",
+            std::size(F), std::size(W), all.size());
     }
 
     auto pin = PcorePinGuard::pin();
@@ -1359,6 +1456,29 @@ int cmd_bench(const std::filesystem::path& examples, bool json) {
             expect(!ffi_call_axpy_f32(wax.u, 8, A, O[0] + 1, 1.0f).has_value(), "axpy gate rejects misaligned Y");
             expect(!ffi_call_axpy_f32(wax.u, 8, nullptr, O[0], 1.0f).has_value(), "axpy gate rejects NULL X");
             expect(!ffi_call_axpy_f32(dot_u, 8, A, O[0], 1.0f).has_value(), "axpy gate rejects ABI mismatch (dot unit)");
+
+            // axpy_f32_aot (Phase 2): same contract, AOT regimes L1 (N <= 4096) / prefetch (N <= 2097152); the
+            // DRAM vmovntps regime (N > 2097152) is checked bit-exact in the "aot_nt" benchmark section.
+            std::vector<uint64_t> asizes = wsizes;
+            for (uint64_t n : {4097ull, 4103ull, 4096ull + 31, 4096ull + 32, 8192ull + 7}) asizes.push_back(n);
+            for (float alpha : {0.75f, -1.5f, -0.0f}) {
+                for (uint64_t n : asizes) {
+                    for (uint64_t i = 0; i < n; ++i) Y0[i] = uniform_pm1();
+                    std::memcpy(Yj, Y0, n * 4);
+                    for (uint64_t i = n; i < n + kPad; ++i) std::memcpy(&Yj[i], &kCanary, 4);
+                    auto r = ffi_call_axpy_f32(aot_u, n, A, Yj, alpha);
+                    expect(r.has_value(), std::format("axpy_f32_aot gate N={}", n));
+                    bool exact = true;
+                    for (uint64_t i = 0; i < n; ++i) exact &= fbits(Yj[i]) == fbits(std::fma(alpha, A[i], Y0[i]));
+                    expect(exact, std::format("axpy_f32_aot bit-exact vs fma N={} alpha={}", n, alpha));
+                    bool canary_ok = true;
+                    for (uint64_t i = n; i < n + kPad; ++i) canary_ok &= std::memcmp(&Yj[i], &kCanary, 4) == 0;
+                    expect(canary_ok, std::format("axpy_f32_aot wrote past Y[N-1] N={}", n));
+                }
+            }
+            expect(ffi_call_axpy_f32(aot_u, 0, nullptr, nullptr, 1.0f).has_value(), "axpy_f32_aot N=0 with NULL");
+            expect(!ffi_call_axpy_f32(aot_u, 64, A, A + 32, 1.0f).has_value(), "axpy_f32_aot gate rejects overlapping X/Y");
+            expect(!ffi_call_axpy_f32(aot_u, 8, A, O[0] + 1, 1.0f).has_value(), "axpy_f32_aot gate rejects misaligned Y");
 
             // clamp_sum: condition-scaled bound gamma(ceil(N/16)+12) * sum|c(A[i])|; NaN propagates
             const std::pair<float, float> bounds[] = {{-0.5f, 0.25f}, {0.0f, 0.0f}, {-1.0f, 1.0f}, {0.3f, -0.3f}, {-0.0f, 0.75f}};
@@ -1966,6 +2086,468 @@ int cmd_bench(const std::filesystem::path& examples, bool json) {
             gemm_elems_checked);
     }
 
+    // ---------------- Phase 2: AOT non-temporal axpy_f32_aot vs @wave axpy_f32 vs MSVC ----------------
+    // Buffers live outside the LockedArena (the DRAM regime alone needs 2 x 32 MiB + a 32 MiB snapshot).
+    struct AlignedF32 {
+        float* base = nullptr;
+        float* p = nullptr;
+        AlignedF32(size_t n, size_t skew_bytes) {
+            base = static_cast<float*>(_aligned_malloc(n * sizeof(float) + skew_bytes, 64));
+            p = base ? base + skew_bytes / sizeof(float) : nullptr;
+        }
+        AlignedF32(const AlignedF32&) = delete;
+        AlignedF32& operator=(const AlignedF32&) = delete;
+        ~AlignedF32() { _aligned_free(base); }
+    };
+    JArr aot_json;
+    bool aot_all_ok = true;
+    {
+        struct AotSize {
+            const char* label;
+            uint64_t n;
+            size_t samples, warmup;
+        };
+        const AotSize kAot[] = {{"L1_4KiB", 1024, 4001, 50}, {"L2_256KiB", 65536, 801, 10}, {"DRAM_64MiB", 8388608, 21, 2}};
+        constexpr uint64_t kAotMaxN = 8388608;
+        // layout.synthesize: X, Y and the snapshot on distinct 4 KiB page offsets (no 4K aliasing).
+        AlignedF32 aX(kAotMaxN, 0), aY(kAotMaxN, 1024), aY0(kAotMaxN, 2048), aV(kAotMaxN, 3072);
+        if (!aX.p || !aY.p || !aY0.p || !aV.p) return say("  aot_nt: 4 x 32 MiB buffer allocation failed"), 2;
+        say("");
+        say("== aot_nt  axpy_f32_aot ({}) vs @wave axpy_f32 vs MSVC  (buffers: 64 B-aligned _aligned_malloc, outside the arena)",
+            aot.kernel.template_name);
+        say("   {:<11} {:>8} {:>10} {:<12}  {:>11} {:>7}  {:>11} {:>7}  {:>11} {:>7}  {:>11} {:>7}  {}", "set", "N", "bytes", "regime",
+            "aot ns", "GB/s", "wave ns", "GB/s", "prec ns", "GB/s", "fast ns", "GB/s", "check");
+        for (const AotSize& sz : kAot) {
+            const uint64_t n = sz.n;
+            const float alpha = 0.75f;
+            float* X = aX.p;
+            float* Y = aY.p;
+            float* Y0 = aY0.p;
+            float* V = aV.p;
+            for (uint64_t i = 0; i < n; ++i) {
+                X[i] = uniform_pm1();
+                Y0[i] = uniform_pm1();
+            }
+            const char* regime = n <= templates::kAxpyAotL1MaxN ? "l1_direct" : n <= templates::kAxpyAotL2MaxN ? "prefetch_t0" : "nt_stream";
+            // validation: every element, each implementation from the same Y0 snapshot
+            auto check = [&](auto&& fn, bool fused) {
+                std::memcpy(V, Y0, n * 4);
+                fn(V);
+                for (uint64_t i = 0; i < n; ++i) {
+                    if (fused) {
+                        if (fbits(V[i]) != fbits(std::fma(alpha, X[i], Y0[i]))) return false;
+                    } else {
+                        const double ax = double(alpha) * double(X[i]);
+                        const double err = std::abs(double(V[i]) - (ax + double(Y0[i])));
+                        if (!(err <= gamma_k(2) * (std::abs(ax) + std::abs(double(Y0[i]))) * (1 + 1e-9))) return false;
+                    }
+                }
+                return true;
+            };
+            auto f_aot = [&](float* y) { (void)ffi_call_axpy_f32(aot_u, n, X, y, alpha); };
+            auto f_wave = [&](float* y) { (void)ffi_call_axpy_f32(wax.u, n, X, y, alpha); };
+            auto f_prec = [&](float* y) { msvc_axpy_precise(n, X, y, alpha); };
+            auto f_fast = [&](float* y) { msvc_axpy_fast(n, X, y, alpha); };
+            const bool aot_gate = ffi_call_axpy_f32(aot_u, 0, nullptr, nullptr, alpha).has_value();
+            const bool aot_ok = aot_gate && check(f_aot, true);
+            const bool wave_ok = check(f_wave, true);
+            const bool base_ok = check(f_prec, false) && check(f_fast, false);
+            // timing: in place on ONE shared Y (identical page offsets), block-interleaved
+            std::memcpy(Y, Y0, n * 4);
+            std::vector<std::function<void()>> fns{[&] { f_aot(Y); }, [&] { f_wave(Y); }, [&] { f_prec(Y); }, [&] { f_fast(Y); }};
+            const auto st = timer.measure_interleaved(fns, sz.samples, sz.warmup);
+            const double bytes = 12.0 * double(n);
+            auto ns = [&](size_t j) { return std::max(st[j].median, 1.0) / timer.tsc_ghz(); };
+            const bool passed = aot_ok && wave_ok && base_ok;
+            aot_all_ok &= passed;
+            say("   {:<11} {:>8} {:>10} {:<12}  {:>11.0f} {:>7.1f}  {:>11.0f} {:>7.1f}  {:>11.0f} {:>7.1f}  {:>11.0f} {:>7.1f}  {} (aot {:.2f}x wave, "
+                "{:.2f}x prec, {:.2f}x fast)",
+                sz.label, n, 8 * n, regime, ns(0), bytes / ns(0), ns(1), bytes / ns(1), ns(2), bytes / ns(2), ns(3), bytes / ns(3),
+                passed ? "ok bit-exact fma" : "FAIL", ns(1) / ns(0), ns(2) / ns(0), ns(3) / ns(0));
+            aot_json.add(JObj()
+                             .add("label", jstr(sz.label))
+                             .add("N", jnum(n))
+                             .add("working_set_bytes", jnum(8 * n))
+                             .add("regime", jstr(regime))
+                             .add("samples", jnum(uint64_t(st[0].samples)))
+                             .add("aot_ns", jnum(ns(0)))
+                             .add("aot_gb_s", jnum(bytes / ns(0)))
+                             .add("wave_ns", jnum(ns(1)))
+                             .add("wave_gb_s", jnum(bytes / ns(1)))
+                             .add("prec_ns", jnum(ns(2)))
+                             .add("prec_gb_s", jnum(bytes / ns(2)))
+                             .add("fast_ns", jnum(ns(3)))
+                             .add("fast_gb_s", jnum(bytes / ns(3)))
+                             .add("speedup_vs_wave", jnum(ns(1) / ns(0)))
+                             .add("speedup_vs_prec", jnum(ns(2) / ns(0)))
+                             .add("speedup_vs_fast", jnum(ns(3) / ns(0)))
+                             .add("aot_bit_exact", jbool(aot_ok))
+                             .add("wave_bit_exact", jbool(wave_ok))
+                             .add("baselines_ok", jbool(base_ok))
+                             .add("passed", jbool(passed))
+                             .str());
+        }
+        say("   (bytes = 12 N per call: X read + Y read + Y write; aot / wave bit-exact vs std::fma, MSVC within gamma(2))");
+    }
+    all_ok &= aot_all_ok;
+
+    // ---------------- Phase 2: ARM64 NEON cross-ISA (compile -> ARM64 TCB -> emulator) ----------------
+    JArr arm_json;
+    size_t arm_verified = 0;
+    const std::pair<const char*, const Pipeline*> kArmUnits[] = {
+        {"axpy_f32", &wax.P}, {"axpy_f32_aot", &aot}, {"clamp_sum_f32", &wcs.P}, {"wave_dot_f32", &wdot.P}, {"dot_f32", &dot}, {"spmv_csr_f32", &wsp.P},
+    };
+    {
+        say("");
+        say("== arm64_cross_isa  same L0/L1/L2 IR -> {} (ARM64 Minimal TCB + AArch64 emulator, edge sizes N in {{0..65}})", kArm64Target);
+        for (const auto& [key, P] : kArmUnits) {
+            const auto t0 = std::chrono::steady_clock::now();
+            auto r = validate_arm64_unit(P->ir);
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            JObj o;
+            o.add("unit", jstr(key)).add("target", jstr(kArm64Target));
+            if (!r) {
+                say("   {:<14} ERROR {}", key, r.error());
+                o.add("error", jstr(r.error())).add("passed", jbool(false));
+                arm_json.add(o.str());
+                continue;
+            }
+            double worst = 0;
+            for (const Arm64ValidationCase& c : r->cases) worst = std::max(worst, c.max_ratio);
+            const bool passed = r->all_ok && r->tcb_verified && r->callee_saved_ok && !r->cases.empty() && r->passed() == r->cases.size();
+            arm_verified += passed ? 1 : 0;
+            say("   {:<14} {:<28} code={:>4} B insts={:>3}  TCB {}  emu {}/{}  max err/bound {:.2e}  callees {}  cert {}..  ({:.1f} ms)",
+                key, r->lowering, r->code_bytes, r->inst_count, r->tcb_verified ? "VERIFIED" : "REJECTED", r->passed(), r->cases.size(), worst,
+                r->callee_saved_ok ? "intact" : "CLOBBERED", r->cert_digest_hex.substr(0, 16), ms);
+            if (!passed) {
+                for (const auto& d : r->tcb_diagnostics) say("    ! {:<26} {:<14} {}", d.code, d.where, d.message);
+                for (const auto& c : r->cases) {
+                    if (!c.ok) say("    ! N={} {}", c.n, c.detail);
+                }
+            }
+            o.add("lowering", jstr(r->lowering))
+                .add("code_bytes", jnum(uint64_t(r->code_bytes)))
+                .add("inst_count", jnum(uint64_t(r->inst_count)))
+                .add("tcb_verified", jbool(r->tcb_verified))
+                .add("emu_cases_passed", jnum(uint64_t(r->passed())))
+                .add("emu_cases_total", jnum(uint64_t(r->cases.size())))
+                .add("max_err_over_bound", jnum(worst))
+                .add("callees_intact", jbool(r->callee_saved_ok))
+                .add("cert_digest", jstr(r->cert_digest_hex))
+                .add("validate_ms", jnum(ms))
+                .add("passed", jbool(passed));
+            arm_json.add(o.str());
+        }
+    }
+    all_ok &= arm_verified == std::size(kArmUnits);
+
+    // ---------------- Phase 2: multi-core P-core topology (channel, gemm_f32_mt, spmv_csr_f32_mt) ----------
+    JObj mc_json;
+    bool mc_ok = true;
+    {
+        say("");
+        auto px = PcoreTopologyPool::create();
+        if (!px) {
+            say("== multicore  PcoreTopologyPool::create failed: {}", px.error());
+            mc_ok = false;
+            mc_json.add("error", jstr(px.error()));
+        } else {
+            PcoreTopologyPool& pool = **px;
+            JArr cpus;
+            std::string cpu_list;
+            for (const PhysicalCore& c : pool.cores()) {
+                cpus.add(jnum(c.logical_cpu));
+                cpu_list += (cpu_list.empty() ? "" : ",") + std::to_string(c.logical_cpu);
+            }
+            say("== multicore  PcoreTopologyPool: {} physical P-cores (one logical thread each, SMT siblings idle): logical CPUs {{{}}}{}",
+                pool.size(), cpu_list, pool.hybrid() ? " (hybrid host: highest EfficiencyClass only)" : "");
+            const double ghz = timer.tsc_ghz();
+            auto tsc_now = [] {
+                _mm_lfence();
+                const uint64_t t = __rdtsc();
+                _mm_lfence();
+                return t;
+            };
+            auto median = [](std::vector<double> v) {
+                std::sort(v.begin(), v.end());
+                return v.empty() ? 0.0 : v[v.size() / 2];
+            };
+            std::vector<size_t> tcounts;
+            for (size_t t : {size_t(1), size_t(2), size_t(4), pool.size()}) {
+                if (t >= 1 && t <= pool.size() && std::find(tcounts.begin(), tcounts.end(), t) == tcounts.end()) tcounts.push_back(t);
+            }
+            const SoftRampConfig ramp{true, 4.0, 1};
+
+            // ---- CacheLineChannel<uint64_t, 64>: 2-core SPSC throughput + exact order ----
+            {
+                constexpr uint64_t kMsgs = 1'000'000;
+                auto ch = std::make_unique<CacheLineChannel<uint64_t, 64>>();
+                bool order_ok = true;
+                uint64_t received = 0;
+                auto producer = [&] {
+                    for (uint64_t i = 1; i <= kMsgs; ++i) {
+                        while (!ch->try_push(i)) _mm_pause();
+                    }
+                };
+                auto consumer = [&] {
+                    uint64_t want = 1, v = 0;
+                    while (want <= kMsgs) {
+                        if (ch->try_pop(v)) {
+                            order_ok &= v == want;
+                            ++want;
+                        } else {
+                            _mm_pause();
+                        }
+                    }
+                    received = want - 1;
+                };
+                const uint64_t t0 = tsc_now();
+                if (pool.size() >= 2) {
+                    auto d = pool.dispatch_wave(2, SoftRampConfig{false, 0.0, 1}, [&](size_t slot) { slot == 0 ? producer() : consumer(); });
+                    if (!d) {
+                        say("   channel: dispatch failed: {}", d.error());
+                        order_ok = false;
+                    }
+                } else {
+                    std::thread c(consumer);
+                    producer();
+                    c.join();
+                }
+                const double us = double(tsc_now() - t0) / (ghz * 1e3);
+                const bool ok = order_ok && received == kMsgs && ch->size_approx() == 0;
+                const double mmsgs = double(kMsgs) / std::max(us, 1e-3);
+                mc_ok &= ok;
+                say("   channel   CacheLineChannel<u64, 64> SPSC across 2 P-cores: {} msgs in {:.0f} us = {:.1f} Mmsg/s, exact order {}", kMsgs, us,
+                    mmsgs, ok ? "ok" : "FAIL");
+                mc_json.add("channel_messages", jnum(kMsgs))
+                    .add("channel_capacity", jnum(uint64_t(64)))
+                    .add("channel_us", jnum(us))
+                    .add("channel_mmsgs_per_s", jnum(mmsgs))
+                    .add("channel_ok", jbool(ok));
+            }
+
+            // ---- gemm_f32_mt: superopt winner over 1..P physical P-cores ----
+            JArr gemm_mt_json;
+            {
+                const size_t mc = prof->gemm_mc, kc = prof->gemm_kc, nc = prof->gemm_nc;
+                struct MtShape {
+                    const char* label;
+                    size_t n;
+                    size_t reps;
+                    size_t row_step;  // rows checked vs the binary64 reference: every row_step-th + the last
+                };
+                const MtShape kMt[] = {{"512x512x512", 512, 15, 1}, {"1024x1024x1024", 1024, 7, 8}};
+                say("   gemm_mt   C = A*B via ffi_call_gemm_f32_mt (winner {}, mc={} kc={} nc={}), soft ramp {{step 4 us, 1 -> 2 -> 4 -> 8}}",
+                    schedule_str(so->winner), mc, kc, nc);
+                say("   {:<15} {:>7} {:>6} {:>10} {:>9} {:>8} {:>9} {:>8} {:>8} {:>11} {}", "shape", "threads", "cores", "wall ms", "GFLOP/s",
+                    "scaling", "ramp us", "no_race", "cl_disj", "max rel err", "check");
+                for (const MtShape& sh : kMt) {
+                    const size_t M = sh.n, N = sh.n, K = sh.n;
+                    AlignedF32 mA(M * K, 0), mB(K * N, 1024), mC(M * N, 2048), mC1(M * N, 3072);
+                    if (!mA.p || !mB.p || !mC.p || !mC1.p) return say("  gemm_mt: buffer allocation failed"), 2;
+                    for (size_t i = 0; i < M * K; ++i) mA.p[i] = uniform_pm1();
+                    for (size_t i = 0; i < K * N; ++i) mB.p[i] = uniform_pm1();
+                    std::vector<size_t> rows;
+                    for (size_t r = 0; r < M; r += sh.row_step) rows.push_back(r);
+                    if (rows.back() != M - 1) rows.push_back(M - 1);
+                    std::vector<double> ref(rows.size() * N, 0.0), refabs(rows.size() * N, 0.0);
+                    for (size_t ri = 0; ri < rows.size(); ++ri) {
+                        double* rr = ref.data() + ri * N;
+                        double* ra = refabs.data() + ri * N;
+                        for (size_t k = 0; k < K; ++k) {
+                            const double a = mA.p[rows[ri] * K + k];
+                            const float* b = mB.p + k * N;
+                            for (size_t j = 0; j < N; ++j) {
+                                const double p = a * double(b[j]);
+                                rr[j] += p;
+                                ra[j] += std::abs(p);
+                            }
+                        }
+                    }
+                    const double g = gamma_k(double(K + 2));
+                    const double flops = 2.0 * double(M) * double(N) * double(K);
+                    double gflops1 = 0;
+                    for (size_t t : tcounts) {
+                        MultiCoreTelemetry tel;
+                        auto run = [&] {
+                            return ffi_call_gemm_f32_mt(pool, gemm_u, M, N, K, 1.0f, mA.p, K, mB.p, N, 0.0f, mC.p, N, mc, kc, nc, t, ramp, &tel);
+                        };
+                        std::fill(mC.p, mC.p + M * N, std::numeric_limits<float>::quiet_NaN());
+                        auto r = run();
+                        bool ok = r.has_value();
+                        if (!r) say("   gemm_mt {} threads={}: {}", sh.label, t, r.error());
+                        double worst = 0;
+                        for (size_t ri = 0; ok && ri < rows.size(); ++ri) {
+                            const float* c = mC.p + rows[ri] * N;
+                            for (size_t j = 0; j < N; ++j) {
+                                const double err = std::abs(double(c[j]) - ref[ri * N + j]), scale = refabs[ri * N + j];
+                                if (!(err <= g * scale * (1 + 1e-9) + 1e-300)) ok = false;  // NaN fails
+                                if (scale > 0) worst = std::max(worst, err / scale);
+                            }
+                        }
+                        gemm_elems_checked += rows.size() * N;
+                        bool same_as_1t = true;
+                        if (t == 1) std::memcpy(mC1.p, mC.p, M * N * 4);
+                        else same_as_1t = std::memcmp(mC1.p, mC.p, M * N * 4) == 0;
+                        (void)run();  // warm-up
+                        std::vector<double> ticks;
+                        for (size_t rep = 0; rep < sh.reps; ++rep) {
+                            const uint64_t t0 = tsc_now();
+                            (void)run();
+                            ticks.push_back(double(tsc_now() - t0));
+                        }
+                        const double wall_ns = std::max(median(ticks), 1.0) / ghz;
+                        const double gflops = flops / wall_ns;
+                        if (t == 1) gflops1 = gflops;
+                        const double scaling = gflops1 > 0 ? gflops / gflops1 : 0.0;
+                        ok = ok && tel.no_race_verified && tel.cache_line_disjoint;
+                        mc_ok &= ok;
+                        say("   {:<15} {:>7} {:>6} {:>10.3f} {:>9.1f} {:>7.2f}x {:>9.1f} {:>8} {:>8} {:>11.2e} {}{}", sh.label, t, tel.active_cores,
+                            wall_ns / 1e6, gflops, scaling, tel.ramp_span_us, tel.no_race_verified ? "yes" : "NO",
+                            tel.cache_line_disjoint ? "yes" : "NO", worst, ok ? "ok" : "FAIL", same_as_1t ? "" : " (differs from 1-thread bits)");
+                        gemm_mt_json.add(JObj()
+                                             .add("shape", jstr(sh.label))
+                                             .add("M", jnum(uint64_t(M)))
+                                             .add("N", jnum(uint64_t(N)))
+                                             .add("K", jnum(uint64_t(K)))
+                                             .add("threads", jnum(uint64_t(t)))
+                                             .add("active_cores", jnum(uint64_t(tel.active_cores)))
+                                             .add("reps", jnum(uint64_t(sh.reps)))
+                                             .add("wall_ms", jnum(wall_ns / 1e6))
+                                             .add("gflops", jnum(gflops))
+                                             .add("scaling", jnum(scaling))
+                                             .add("ramp_span_us", jnum(tel.ramp_span_us))
+                                             .add("migrated_count", jnum(uint64_t(tel.migrated_count)))
+                                             .add("no_race_verified", jbool(tel.no_race_verified))
+                                             .add("cache_line_disjoint", jbool(tel.cache_line_disjoint))
+                                             .add("rows_checked", jnum(uint64_t(rows.size())))
+                                             .add("max_rel_err", jnum(worst))
+                                             .add("higham_bound", jnum(g))
+                                             .add("bit_identical_to_1_thread", jbool(same_as_1t))
+                                             .add("passed", jbool(ok))
+                                             .str());
+                    }
+                }
+            }
+
+            // ---- spmv_csr_f32_mt: banded L3 CSR (16384 rows, avg 64 nnz/row) ----
+            JObj spmv_mt_json;
+            {
+                constexpr uint64_t kRows = 16384;
+                constexpr size_t kReps = 101;
+                const CsrHost h = make_csr(kRows, kRows, 64, true);
+                auto Mx = SealedCsrMatrix::seal(h.nrows, h.ncols, h.rp.data(), h.ci.data(), h.v.data());
+                if (!Mx) return say("  spmv_mt: {}", Mx.error()), 3;
+                const SealedCsrMatrix& Ms = *Mx;
+                AlignedF32 sX(kRows, 0), sY(kRows + kPad, 1024);
+                if (!sX.p || !sY.p) return say("  spmv_mt: buffer allocation failed"), 2;
+                for (uint64_t i = 0; i < kRows; ++i) sX.p[i] = uniform_pm1();
+                const bool intact = Ms.intact();  // audited once upfront; timed rounds pass audit_digest = false
+                const double flops = 2.0 * double(Ms.nnz());
+                auto time_us = [&](auto&& fn) {
+                    fn();
+                    std::vector<double> ticks;
+                    for (size_t rep = 0; rep < kReps; ++rep) {
+                        const uint64_t t0 = tsc_now();
+                        fn();
+                        ticks.push_back(double(tsc_now() - t0));
+                    }
+                    return median(ticks) / (ghz * 1e3);
+                };
+                // single-core MSVC baselines on the calling (pinned) thread
+                auto poison = [&] { std::fill(sY.p, sY.p + kRows, std::numeric_limits<float>::quiet_NaN()); };
+                poison();
+                msvc_spmv_precise(kRows, Ms.row_ptr(), Ms.col_idx(), Ms.val(), sX.p, sY.p);
+                bool base_ok = check_spmv_rows(Ms, sX.p, sY.p, false).failed == 0;
+                poison();
+                msvc_spmv_fast(kRows, Ms.row_ptr(), Ms.col_idx(), Ms.val(), sX.p, sY.p);
+                base_ok &= check_spmv_rows(Ms, sX.p, sY.p, false).failed == 0;
+                const double prec_us = time_us([&] { msvc_spmv_precise(kRows, Ms.row_ptr(), Ms.col_idx(), Ms.val(), sX.p, sY.p); });
+                const double fast_us = time_us([&] { msvc_spmv_fast(kRows, Ms.row_ptr(), Ms.col_idx(), Ms.val(), sX.p, sY.p); });
+                say("   spmv_mt   banded CSR {} x {}, NNZ={} ({:.1f} MiB val+col_idx), sealed digest intact {}; MSVC 1-core: precise {:.1f} us "
+                    "({:.2f} GFLOP/s), fast {:.1f} us ({:.2f} GFLOP/s) {}",
+                    kRows, kRows, Ms.nnz(), double(Ms.nnz()) * 8 / (1 << 20), intact ? "yes" : "NO", prec_us, flops / (prec_us * 1e3), fast_us,
+                    flops / (fast_us * 1e3), base_ok ? "ok" : "FAIL");
+                say("   {:<15} {:>7} {:>6} {:>10} {:>9} {:>8} {:>9} {:>8} {:>8} {}", "", "threads", "cores", "wall us", "GFLOP/s", "scaling",
+                    "ramp us", "no_race", "cl_disj", "check");
+                JArr srows;
+                double us1 = 0;
+                bool spmv_ok = intact && base_ok;
+                for (size_t t : tcounts) {
+                    MultiCoreTelemetry tel;
+                    auto run = [&] { return ffi_call_spmv_csr_f32_mt(pool, wsp.u, Ms, sX.p, kRows, sY.p, t, ramp, &tel, false); };
+                    poison();
+                    for (uint64_t i = kRows; i < kRows + kPad; ++i) sY.p[i] = -7.0f;
+                    auto r = run();
+                    bool ok = r.has_value();
+                    if (!r) say("   spmv_mt threads={}: {}", t, r.error());
+                    RowCheck rc{};
+                    if (ok) {
+                        rc = check_spmv_rows(Ms, sX.p, sY.p, true);
+                        ok = rc.failed == 0;
+                        for (uint64_t i = kRows; i < kRows + kPad; ++i) ok &= sY.p[i] == -7.0f;
+                    }
+                    const double us = time_us([&] { (void)run(); });
+                    if (t == 1) us1 = us;
+                    const double scaling = us1 > 0 ? us1 / us : 0.0;
+                    ok = ok && tel.no_race_verified && tel.cache_line_disjoint;
+                    spmv_ok &= ok;
+                    say("   {:<15} {:>7} {:>6} {:>10.1f} {:>9.2f} {:>7.2f}x {:>9.1f} {:>8} {:>8} {} ({}/{} rows in gamma(ceil(len/8)+8)){}", "", t,
+                        tel.active_cores, us, flops / (us * 1e3), scaling, tel.ramp_span_us, tel.no_race_verified ? "yes" : "NO",
+                        tel.cache_line_disjoint ? "yes" : "NO", ok ? "ok" : "FAIL", rc.rows - rc.failed, rc.rows,
+                        std::format("  {:.2f}x msvc_prec {:.2f}x msvc_fast", prec_us / us, fast_us / us));
+                    srows.add(JObj()
+                                  .add("threads", jnum(uint64_t(t)))
+                                  .add("active_cores", jnum(uint64_t(tel.active_cores)))
+                                  .add("wall_us", jnum(us))
+                                  .add("gflops", jnum(flops / (us * 1e3)))
+                                  .add("scaling", jnum(scaling))
+                                  .add("speedup_vs_msvc_prec", jnum(prec_us / us))
+                                  .add("speedup_vs_msvc_fast", jnum(fast_us / us))
+                                  .add("ramp_span_us", jnum(tel.ramp_span_us))
+                                  .add("no_race_verified", jbool(tel.no_race_verified))
+                                  .add("cache_line_disjoint", jbool(tel.cache_line_disjoint))
+                                  .add("rows_checked", jnum(rc.rows))
+                                  .add("passed", jbool(ok))
+                                  .str());
+                }
+                mc_ok &= spmv_ok;
+                spmv_mt_json.add("nrows", jnum(kRows))
+                    .add("ncols", jnum(kRows))
+                    .add("pattern", jstr("banded"))
+                    .add("avg_nnz_per_row", jnum(uint64_t(64)))
+                    .add("nnz", jnum(Ms.nnz()))
+                    .add("matrix_bytes", jnum(Ms.nnz() * 8))
+                    .add("sealed_sha256", jstr(to_hex(Ms.digest())))
+                    .add("digest_intact", jbool(intact))
+                    .add("audit_digest_in_timed_rounds", jbool(false))
+                    .add("reps", jnum(uint64_t(kReps)))
+                    .add("msvc_prec_us", jnum(prec_us))
+                    .add("msvc_fast_us", jnum(fast_us))
+                    .add("msvc_ok", jbool(base_ok))
+                    .add("rows", srows.str())
+                    .add("passed", jbool(spmv_ok));
+            }
+            mc_json.add("workers", jnum(uint64_t(pool.size())))
+                .add("logical_cpus", cpus.str())
+                .add("hybrid", jbool(pool.hybrid()))
+                .add("thread_counts", [&] {
+                    JArr a;
+                    for (size_t t : tcounts) a.add(jnum(uint64_t(t)));
+                    return a.str();
+                }())
+                .add("soft_ramp", JObj()
+                                      .add("enabled", jbool(ramp.enabled))
+                                      .add("step_us", jnum(ramp.step_us))
+                                      .add("initial_cores", jnum(uint64_t(ramp.initial_cores)))
+                                      .str())
+                .add("gemm_mt", gemm_mt_json.str())
+                .add("spmv_mt", spmv_mt_json.str());
+        }
+        mc_json.add("passed", jbool(mc_ok));
+    }
+    all_ok &= mc_ok;
+
     const auto end = thermal.sample();
     say("");
     say("  [thermal] end: core {:.3f} GHz (drift {:+.2f}% vs start), TSC/wall dev {:.3f}% -> {}", end.core_ghz, -end.drop * 100,
@@ -2042,10 +2624,14 @@ int cmd_bench(const std::filesystem::path& examples, bool json) {
             units.add(unit_json(v.P, v.key, role, v.label));
         }
         units.add(unit_json(gemm, "gemm_micro_6x16_f32", "gemm", "jot gemm_micro_6x16_f32 (6x16 AVX2/FMA, abi.spill_frame)"));
+        units.add(unit_json(aot, "axpy_f32_aot", "aot_nt", "jot axpy_f32_aot (AOT L1 / prefetch / vmovntps DRAM streaming + sfence)"));
+        uint64_t certified = 0;
+        for (const auto& [P, h] : hybrid) certified += P->ok() ? 1 : 0;
         JObj doc;
         doc.add("schema", jstr("jot.bench/1"))
             .add("tool", jstr("jot bench"))
             .add("milestone", jstr("0.1.1"))
+            .add("phase", jstr("2.2C"))
             .add("target", jstr(kHostSiliconTarget))
             .add("host", JObj()
                              .add("cpu_brand", jstr(cpu_brand()))
@@ -2088,6 +2674,11 @@ int cmd_bench(const std::filesystem::path& examples, bool json) {
                                        .add("regime_plan", jstr(def.P.kernel.regime_plan))
                                        .str())
             .add("units", units.str())
+            .add("certified", JObj()
+                                  .add("units", jnum(uint64_t(hybrid.size())))
+                                  .add("verified", jnum(certified))
+                                  .add("verdict", jstr(certified == hybrid.size() ? "VERIFIED" : "REJECTED"))
+                                  .str())
             .add("hybrid_verify", hybrid_summary_json(hybrid))
             .add("levels", levels_json.str())
             .add("wave", JObj()
@@ -2114,6 +2705,29 @@ int cmd_bench(const std::filesystem::path& examples, bool json) {
                                                     "blocked_fast = 64x64x64 cache-blocked ikj /fp:fast + fp_contract(on)"))
                              .add("shapes", gemm_shapes_json.str())
                              .str())
+            .add("aot_nt", JObj()
+                               .add("slice", jstr("phase2.2C"))
+                               .add("unit", jstr("axpy_f32_aot"))
+                               .add("template", jstr(aot.kernel.template_name))
+                               .add("regime_plan", jstr(aot.kernel.regime_plan))
+                               .add("uses_nt_stores", jbool(aot.cert.uses_nt_stores))
+                               .add("cert_digest", jstr(to_hex(aot.cert.cert_digest)))
+                               .add("hybrid_verdict", jstr(hybrid.at(&aot).verdict()))
+                               .add("l1_max_n", jnum(templates::kAxpyAotL1MaxN))
+                               .add("l2_max_n", jnum(templates::kAxpyAotL2MaxN))
+                               .add("allocation", jstr("64 B-aligned _aligned_malloc outside the LockedArena"))
+                               .add("baselines", jstr("wave = @wave axpy_f32 (uop.lower); msvc /O2 /Oi /arch:AVX2 precise / fast + fp_contract(on)"))
+                               .add("sizes", aot_json.str())
+                               .add("passed", jbool(aot_all_ok))
+                               .str())
+            .add("multicore", mc_json.str())
+            .add("arm64_cross_isa", JObj()
+                                        .add("target", jstr(kArm64Target))
+                                        .add("units", jnum(uint64_t(std::size(kArmUnits))))
+                                        .add("verified", jnum(uint64_t(arm_verified)))
+                                        .add("results", arm_json.str())
+                                        .add("passed", jbool(arm_verified == std::size(kArmUnits)))
+                                        .str())
             .add("result", jstr(all_ok ? "ALL CHECKS PASSED" : "CHECK FAILURES"));
         std::println("{}", doc.str());
     }
@@ -2160,6 +2774,7 @@ int main(int argc, char** argv) {
     }
     try {
         if (!bad_opt && args.size() == 2 && args[0] == "verify") return cmd_verify(args[1], json, copt);
+        if (!bad_opt && !args.empty() && args[0] == "view") return cmd_view(args, json);
         if (args.size() == 1 && args[0] == "probe") return cmd_probe(json);
         if (!args.empty() && args[0] == "bench" && args.size() <= 2) {
             return cmd_bench(args.size() == 2 ? std::filesystem::path(args[1]) : find_examples(), json);
@@ -2169,8 +2784,6 @@ int main(int argc, char** argv) {
         else std::println("fatal: {}", e.what());
         return 4;
     }
-    std::println("usage: jot verify <file.jots> [--json] [--cache-dir <dir>] [--cache-max-bytes <n>] [--no-cache]");
-    std::println("       jot bench [examples-dir] [--json]");
-    std::println("       jot probe [--json]");
+    print_usage(stdout);
     return 1;
 }

@@ -918,7 +918,8 @@ inline std::expected<Arm64CompiledKernel, std::string> compile_unit_arm64(const 
         Arm64CompiledKernel k;
         if (pt == std::vector<std::string>{"u64", "region<f32,N>", "region_mut<f32,N>", "f32"} && v.sig.ret == "void") {
             // axpy family: Y' = fma(alpha, X, Y) elementwise
-            if (!has("ffma(") || !has("store.") || !has("splat")) {
+            // store forms: store.vec / store.masked (@wave SSA) or store_tile4 / store / masked_store (AOT units)
+            if (!has("ffma(") || !(has("store.") || has("store_tile4(") || has("store(")) || !has("splat")) {
                 return std::unexpected(std::format("arm64: '{}' has an axpy signature but its @wave is not splat/ffma/store", v.name));
             }
             if (v.ensure_with("fma(alpha, X[i], Y[i])").find("fma(alpha, X[i], Y[i])") == std::string::npos) {
