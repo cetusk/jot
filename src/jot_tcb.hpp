@@ -1428,10 +1428,12 @@ private:
         if (scalar_move_mem && vvvv != 0) {
             return reject("decode.ud", std::format("#UD: {} memory form requires VEX.vvvv=1111b", cur_.mnemonic));
         }
-        // Track VEX memory stores (vmovups/d 0x11, vmovaps/d 0x29, vmovdqa/u 0x7F, vmovd/q 0x7E, vmaskmov* 0x2E/2F/8E)
+        // Track VEX memory stores (vmovups/d 0x11, vmovaps/d 0x29, vmovdqa/u 0x7F, vmovd/q 0x7E, vmaskmov* 0x2E/2F/8E,
+        // vextractf128/vextracti128 map 3 0x19/0x39).
         ci_.modrm_reg = int8_t(m.reg);
         if (m.is_mem && ((map == 1 && (opc == 0x11 || opc == 0x29 || opc == 0x7E || opc == 0x7F)) ||
-                         (map == 2 && (opc == 0x2E || opc == 0x2F || opc == 0x8E)))) {
+                         (map == 2 && (opc == 0x2E || opc == 0x2F || opc == 0x8E)) ||
+                         (map == 3 && (opc == 0x19 || opc == 0x39)))) {
             writes_mem = true;
             ci_.writes_mem = true;
         }
