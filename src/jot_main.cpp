@@ -1,7 +1,10 @@
 // jot_main.cpp -- Stage 0 CLI for Milestone 0.1
 //
-//   jot verify <file.jots> [--json]   parse -> bijective .jots/.jotb round trip + Merkle
-//                            hash -> encode -> Minimal TCB -> certificate + Silicon Provenance Map
+//   jot verify <file.jots> [--json] [--cache-dir <dir>] [--no-cache]
+//                            parse -> bijective .jots/.jotb round trip + Merkle hash -> encode ->
+//                            Minimal TCB -> certificate + Silicon Provenance Map -> 3-tier hybrid
+//                            verifier (tier1.algebra / tier2.smt / tier3.loop, Phase 1 Slice 1B),
+//                            memoised in the size-capped LRU Merkle proof cache (.jot-cache).
 //   jot bench [examples-dir] [--json]  compile + certify dot_f32 and every filter_gt_f32 lowering
 //                            (v0.1 baseline, C1, A1, v0.1.1 AOT default), pin to a P-core, lock
 //                            an arena, validate, and benchmark against MSVC /O2 /arch:AVX2
@@ -11,6 +14,8 @@
 //                            axpy_f32 / clamp_sum_f32 / wave_dot_f32 (dense, L1 / L2 / L3) and
 //                            spmv_csr_f32 over SealedCsrMatrix (banded L1 / L2 / L3 + random L2,
 //                            16 / 32 / 64 nnz/row, every row checked) -> JSON key "wave".
+#include "jot_cache.hpp"
+#include "jot_hybrid_verify.hpp"
 #include "jot_ir.hpp"
 #include "jot_runtime_win64.hpp"
 #include "jot_tcb.hpp"
@@ -25,6 +30,7 @@
 #include <functional>
 #include <fstream>
 #include <limits>
+#include <map>
 #include <print>
 #include <set>
 #include <sstream>
@@ -355,7 +361,107 @@ std::string loops_json(const CompiledKernel& k) {
     return a.str();
 }
 
-std::string pipeline_json(const Pipeline& P) {
+std::string tier_json(const TierReport& t) {
+    JArr proofs;
+    for (const auto& p : t.proofs) proofs.add(jstr(p));
+    return JObj()
+        .add("name", jstr(t.name))
+        .add("verdict", jstr(t.pass ? "VERIFIED" : "REJECTED"))
+        .add("elapsed_us", jnum(t.elapsed_us))
+        .add("obligations", jnum(t.obligations))
+        .add("summary", jstr(t.summary))
+        .add("proofs", proofs.str())
+        .add("diagnostics", diagnostics_json(t.diagnostics))
+        .str();
+}
+
+std::string hybrid_json(const HybridVerifyReport& h) {
+    return JObj()
+        .add("schema", jstr(kHybridVerifierSchema))
+        .add("tier1", tier_json(h.tier1))
+        .add("tier2", tier_json(h.tier2))
+        .add("tier3", tier_json(h.tier3))
+        .add("elapsed_us", jnum(h.elapsed_us))
+        .add("verdict", jstr(h.verdict()))
+        .str();
+}
+
+// Result of the hybrid verifier for one unit, possibly served by the proof cache.
+struct HybridRun {
+    HybridVerifyReport rep;
+    bool cache_enabled = false;
+    bool hit = false;
+    bool stored = false;
+    bool corrupt_evicted = false;  // a cached entry failed the zero-trust re-check and was evicted
+    uint64_t evictions = 0;
+    Digest key{};
+    uint64_t entry_bytes = 0;
+    uint64_t cache_bytes = 0;
+    uint64_t cache_entries = 0;
+    std::string cache_dir;
+};
+
+struct CacheOptions {
+    bool enabled = true;
+    std::filesystem::path dir = std::filesystem::path(kProofCacheDefaultDir);
+    uint64_t max_bytes = kProofCacheDefaultMaxBytes;
+};
+
+HybridRun run_hybrid(const Pipeline& P, const CacheOptions& opt) {
+    HybridRun h;
+    h.key = ProofCache::cache_key(P.merkle);
+    if (!opt.enabled || !P.ok()) {
+        h.rep = verify_hybrid(P.ir, P.kernel.code, P.cert);
+        return h;
+    }
+    ProofCache cache(opt.dir, opt.max_bytes);
+    h.cache_enabled = true;
+    h.cache_dir = cache.dir().string();
+    auto e = cache.get(h.key, P.merkle);
+    h.corrupt_evicted = cache.stats().corrupt_evictions > 0;
+    if (e && e->code == P.kernel.code && e->cert.cert_digest == P.cert.cert_digest) {
+        h.hit = true;
+        h.rep = std::move(e->hybrid);
+    } else {
+        h.rep = verify_hybrid(P.ir, P.kernel.code, P.cert);
+        if (h.rep.verified) {
+            CacheEntry ce;
+            ce.ir_root = P.merkle;
+            ce.unit_name = P.kernel.unit_name;
+            ce.template_name = P.kernel.template_name;
+            ce.abi = uint32_t(P.kernel.abi);
+            ce.code = P.kernel.code;
+            ce.cert = P.cert;
+            ce.hybrid = h.rep;
+            for (const auto& pe : P.kernel.provenance) ce.provenance.push_back({pe.pc_offset, pe.layer2_op, pe.layer0_axiom, pe.asm_desc});
+            h.stored = cache.put(std::move(ce));
+        }
+    }
+    for (const auto& r : cache.records()) {
+        if (r.key == h.key) h.entry_bytes = r.blob_size;
+    }
+    h.evictions = cache.stats().evictions;
+    h.cache_bytes = cache.total_bytes();
+    h.cache_entries = cache.size();
+    return h;
+}
+
+std::string cache_json(const HybridRun& h) {
+    return JObj()
+        .add("enabled", jbool(h.cache_enabled))
+        .add("hit", jbool(h.hit))
+        .add("key", jstr(to_hex(h.key)))
+        .add("bytes", jnum(h.entry_bytes))
+        .add("stored", jbool(h.hit || h.stored))
+        .add("corrupt_evicted", jbool(h.corrupt_evicted))
+        .add("evictions", jnum(h.evictions))
+        .add("dir", h.cache_enabled ? jstr(h.cache_dir) : std::string("null"))
+        .add("total_bytes", jnum(h.cache_bytes))
+        .add("entries", jnum(h.cache_entries))
+        .str();
+}
+
+std::string pipeline_json(const Pipeline& P, const HybridRun* H = nullptr) {
     std::vector<Diagnostic> diags = P.irc.diagnostics;
     if (P.irc.ok) diags.insert(diags.end(), P.cert.diagnostics.begin(), P.cert.diagnostics.end());
     JObj o;
@@ -383,12 +489,20 @@ std::string pipeline_json(const Pipeline& P) {
         .add("provenance_matches_tcb", jbool(P.provenance_ok))
         .add("mnemonic_agreement", jnum(uint64_t(P.mnemonic_agree)))
         .add("diagnostics_count", jnum(uint64_t(diags.size())))
-        .add("diagnostics", diagnostics_json(diags))
-        .add("verdict", jstr(P.ok() ? "VERIFIED" : "REJECTED"));
+        .add("diagnostics", diagnostics_json(diags));
+    if (H) o.add("hybrid_verify", hybrid_json(H->rep)).add("cache", cache_json(*H));
+    o.add("verdict", jstr(P.ok() && (!H || H->rep.verified) ? "VERIFIED" : "REJECTED"));
     return o.str();
 }
 
-int cmd_verify(const std::filesystem::path& path, bool json) {
+void print_tier(std::string_view tag, const TierReport& t, bool cached) {
+    std::println("  {:<14} {}  {}  ({:.1f} us{})", tag, t.pass ? "VERIFIED" : "REJECTED", t.summary, t.elapsed_us,
+                 cached ? ", cached proof" : "");
+    for (const auto& p : t.proofs) std::println("      - {}", p);
+    if (!t.diagnostics.empty()) print_diagnostics(t.diagnostics);
+}
+
+int cmd_verify(const std::filesystem::path& path, bool json, const CacheOptions& copt) {
     if (json) {
         auto P = run_pipeline(path);
         if (!P) {
@@ -400,8 +514,9 @@ int cmd_verify(const std::filesystem::path& path, bool json) {
                                    .str());
             return 2;
         }
-        std::println("{}", pipeline_json(*P));
-        return P->ok() ? 0 : 2;
+        const HybridRun H = run_hybrid(*P, copt);
+        std::println("{}", pipeline_json(*P, &H));
+        return P->ok() && H.rep.verified ? 0 : 2;
     }
     std::println("jot verify {}", path.string());
     auto P = run_pipeline(path);
@@ -419,8 +534,27 @@ int cmd_verify(const std::filesystem::path& path, bool json) {
     print_certificate(*P);
     print_provenance(*P);
     std::println("");
-    std::println("RESULT: {}  ({})", P->ok() ? "VERIFIED" : "REJECTED", P->kernel.unit_name);
-    return P->ok() ? 0 : 2;
+    std::println("Hybrid Verification  ({})", kHybridVerifierSchema);
+    const HybridRun H = run_hybrid(*P, copt);
+    print_tier("[tier1.algebra]", H.rep.tier1, H.hit);
+    print_tier("[tier2.smt]", H.rep.tier2, H.hit);
+    print_tier("[tier3.loop]", H.rep.tier3, H.hit);
+    std::println("  {:<14} {}  tiers 1/2/3 in {:.1f} us", "[hybrid]", H.rep.verdict(), H.rep.elapsed_us);
+    if (!H.cache_enabled) {
+        std::println("  {:<14} DISABLED{}", "[cache]", P->ok() ? "  (--no-cache)" : "  (TCB rejected the unit)");
+    } else {
+        std::println("  {:<14} {}  key={}  entry={} B  {}  ({} entries, {} B in {})", "[cache]", H.hit ? "HIT" : "MISS",
+                     to_hex(H.key).substr(0, 16), H.entry_bytes,
+                     H.hit ? "zero-trust re-check OK (blob SHA-256, sha256(code), TCB re-run, cert digest)"
+                           : std::format("{}{}{}", H.corrupt_evicted ? "corrupt entry evicted, re-verified, " : "",
+                                         H.stored ? "stored" : (H.rep.verified ? "not stored (quota)" : "not stored (REJECTED)"),
+                                         H.evictions ? std::format(", {} LRU eviction(s)", H.evictions) : ""),
+                     H.cache_entries, H.cache_bytes, H.cache_dir);
+    }
+    const bool ok = P->ok() && H.rep.verified;
+    std::println("");
+    std::println("RESULT: {}  ({})", ok ? "VERIFIED" : "REJECTED", P->kernel.unit_name);
+    return ok ? 0 : 2;
 }
 
 // =====================================================================================
@@ -639,6 +773,49 @@ std::string timing_json(const Row& r, double tsc_ghz, double core_per_tsc, doubl
         .str();
 }
 
+std::string hybrid_brief_json(const HybridVerifyReport& h) {
+    auto tier = [](const TierReport& t) {
+        return JObj()
+            .add("verdict", jstr(t.pass ? "VERIFIED" : "REJECTED"))
+            .add("elapsed_us", jnum(t.elapsed_us))
+            .add("obligations", jnum(t.obligations))
+            .add("summary", jstr(t.summary))
+            .str();
+    };
+    return JObj()
+        .add("tier1", tier(h.tier1))
+        .add("tier2", tier(h.tier2))
+        .add("tier3", tier(h.tier3))
+        .add("elapsed_us", jnum(h.elapsed_us))
+        .add("verdict", jstr(h.verdict()))
+        .str();
+}
+
+std::string hybrid_summary_json(const std::map<const Pipeline*, HybridVerifyReport>& m) {
+    uint64_t verified = 0, ob[3]{};
+    double us[3]{}, total = 0;
+    for (const auto& [p, h] : m) {
+        verified += h.verified ? 1 : 0;
+        const TierReport* t[3] = {&h.tier1, &h.tier2, &h.tier3};
+        for (int i = 0; i < 3; ++i) {
+            us[i] += t[i]->elapsed_us;
+            ob[i] += t[i]->obligations;
+        }
+        total += h.elapsed_us;
+    }
+    auto tier = [&](int i) { return JObj().add("total_us", jnum(us[i])).add("obligations", jnum(ob[i])).str(); };
+    return JObj()
+        .add("schema", jstr(kHybridVerifierSchema))
+        .add("units", jnum(uint64_t(m.size())))
+        .add("verified", jnum(verified))
+        .add("tier1", tier(0))
+        .add("tier2", tier(1))
+        .add("tier3", tier(2))
+        .add("total_us", jnum(total))
+        .add("verdict", jstr(verified == m.size() ? "VERIFIED" : "REJECTED"))
+        .str();
+}
+
 int cmd_bench(const std::filesystem::path& examples, bool json) {
     g_json = json;
     say("jot bench  (Stage 0 / Milestone 0.1.1, target x86_64.avx2_golden_cove)");
@@ -661,6 +838,7 @@ int cmd_bench(const std::filesystem::path& examples, bool json) {
     WaveUnit& wcs = W[1];
     WaveUnit& wdot = W[2];
     WaveUnit& wsp = W[3];
+    std::map<const Pipeline*, HybridVerifyReport> hybrid;
     {
         auto d = run_pipeline(examples / "dot_f32.jots");
         if (!d) return say("  dot_f32.jots: {}", d.error()), 2;
@@ -690,6 +868,19 @@ int cmd_bench(const std::filesystem::path& examples, bool json) {
                 to_hex(P->cert.sha256_code).substr(0, 16), P->kernel.template_name);
             if (!P->ok()) {
                 for (const auto& x : P->cert.diagnostics) say("    ! {:<26} {:<14} {}", x.code, x.where, x.message);
+                return 2;
+            }
+        }
+        for (const Pipeline* P : all) {
+            const HybridVerifyReport h = verify_hybrid(P->ir, P->kernel.code, P->cert);
+            say("  [hybrid]  {:<18} {}  tier1 {:>8.1f} us | tier2 {:>8.1f} us | tier3 {:>8.1f} us", P->kernel.unit_name, h.verdict(),
+                h.tier1.elapsed_us, h.tier2.elapsed_us, h.tier3.elapsed_us);
+            const bool ok = h.verified;
+            hybrid[P] = h;
+            if (!ok) {
+                for (const TierReport* t : {&h.tier1, &h.tier2, &h.tier3}) {
+                    for (const auto& x : t->diagnostics) say("    ! {:<26} {:<14} {}", x.code, x.where, x.message);
+                }
                 return 2;
             }
         }
@@ -1360,6 +1551,8 @@ int cmd_bench(const std::filesystem::path& examples, bool json) {
                 .add("hot_loop_bytes", jnum(uint64_t(P.kernel.hot_loop_bytes)))
                 .add("loops", loops_json(P.kernel))
                 .add("regime_plan", P.kernel.regime_plan.empty() ? std::string("null") : jstr(P.kernel.regime_plan))
+                .add("hybrid_verdict", jstr(hybrid.at(&P).verdict()))
+                .add("hybrid", hybrid_brief_json(hybrid.at(&P)))
                 .str();
         };
         units.add(unit_json(dot, "dot_f32", "default", "jot dot_f32"));
@@ -1380,6 +1573,8 @@ int cmd_bench(const std::filesystem::path& examples, bool json) {
                                .add("provenance_matches_tcb", jbool(w.P.provenance_ok))
                                .add("register_allocation", jstr(w.P.kernel.ra_summary))
                                .add("loops", loops_json(w.P.kernel))
+                               .add("hybrid_verdict", jstr(hybrid.at(&w.P).verdict()))
+                               .add("hybrid", hybrid_brief_json(hybrid.at(&w.P)))
                                .str());
         }
         for (const auto& v : F) {
@@ -1432,6 +1627,7 @@ int cmd_bench(const std::filesystem::path& examples, bool json) {
                                        .add("regime_plan", jstr(def.P.kernel.regime_plan))
                                        .str())
             .add("units", units.str())
+            .add("hybrid_verify", hybrid_summary_json(hybrid))
             .add("levels", levels_json.str())
             .add("wave", JObj()
                              .add("slice", jstr("phase1.1A"))
@@ -1462,8 +1658,29 @@ std::filesystem::path find_examples() {
 int main(int argc, char** argv) {
     std::vector<std::string> args(argv + 1, argv + argc);
     const bool json = std::erase(args, std::string("--json")) > 0;
+    CacheOptions copt;
+    copt.enabled = std::erase(args, std::string("--no-cache")) == 0;
+    bool bad_opt = false;
+    for (size_t i = 0; i < args.size();) {
+        if (args[i] == "--cache-dir" || args[i] == "--cache-max-bytes") {
+            if (i + 1 >= args.size()) {
+                bad_opt = true;
+                break;
+            }
+            if (args[i] == "--cache-dir") {
+                copt.dir = args[i + 1];
+            } else if (auto v = tcb_detail::parse_uint(args[i + 1])) {
+                copt.max_bytes = *v;
+            } else {
+                bad_opt = true;
+            }
+            args.erase(args.begin() + std::ptrdiff_t(i), args.begin() + std::ptrdiff_t(i + 2));
+        } else {
+            ++i;
+        }
+    }
     try {
-        if (args.size() == 2 && args[0] == "verify") return cmd_verify(args[1], json);
+        if (!bad_opt && args.size() == 2 && args[0] == "verify") return cmd_verify(args[1], json, copt);
         if (!args.empty() && args[0] == "bench" && args.size() <= 2) {
             return cmd_bench(args.size() == 2 ? std::filesystem::path(args[1]) : find_examples(), json);
         }
@@ -1472,7 +1689,7 @@ int main(int argc, char** argv) {
         else std::println("fatal: {}", e.what());
         return 4;
     }
-    std::println("usage: jot verify <file.jots> [--json]");
+    std::println("usage: jot verify <file.jots> [--json] [--cache-dir <dir>] [--cache-max-bytes <n>] [--no-cache]");
     std::println("       jot bench [examples-dir] [--json]");
     return 1;
 }

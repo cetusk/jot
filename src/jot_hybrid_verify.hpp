@@ -1,0 +1,4170 @@
+// jot_hybrid_verify.hpp -- Phase 1 / Slice 1B: 3-tier hybrid verification stack (namespace jot)
+//
+// Runs AFTER the Minimal TCB has certified a unit (it never replaces it) and re-derives
+// every obligation from the IR, the code bytes and the TCB's own instruction listing. Zero
+// external dependencies: the SAT / bit-vector core is src/jot_sat.hpp.
+//
+//   Tier 1  verify_tier1_algebra  symbolic algebra over the @wave SSA DAG and @axiom:
+//             * strict_ieee      : no reassociation (no unrolled fp accumulator, no tree
+//                                  reduction), FMA contraction only where @axiom states fma(),
+//                                  stored values tree-isomorphic to the ensures clause, and the
+//                                  machine code carries no vfmadd* unless allowed
+//             * bounded_reassoc  : Higham rounding depth d(v) over the SSA DAG
+//                                  (load/splat 0, fadd/fsub max+1, fmul a+b+1, ffma
+//                                  max(a+b, c)+1, fmin/fmax/select max, reduce.add +log2 W),
+//                                  loop chains under the partial-sum lowering contract
+//                                  (U partial sums, log2 U combine, (T mod U) cleanup), giving
+//                                  D_wave(N); gamma_f32(D_axiom(N)) is parsed from ensures and
+//                                  D_wave(N) <= D_axiom(N) is proven for ALL N (residues of the
+//                                  common period at t = 0..3 + increment comparison)
+//             * stream compaction: compact(s0) ++ compact(s1) == compact(s0 ++ s1) over all
+//                                  2^16 block-mask pairs, the masked tail, and the vcmpps
+//                                  predicate (cmp_gt_oq == imm8 0x1E) bound to the code
+//   Tier 2  verify_tier2_smt      bit-precise obligations, each discharged as UNSAT of its
+//                                 negation by the built-in AIG + CDCL core:
+//             * loop index partition identities (64-bit N / 32-bit CSR row lengths),
+//               bound to the shift / mask immediates found in the machine code
+//             * every affine_bounds witness in the supported fragment (loop domain + SSA
+//               index algebra + req proof.size / sealed CSR assumptions)
+//             * vpcmpgtd(broadcast(rem), iota) MSB == (lane < rem) for rem in 0..8, and
+//               masked-off lanes exactly 0 (symbolic + exhaustive against the real rodata)
+//             * all 256 rodata.compress_lut masks (stable ascending indices, popcnt length),
+//               bound to the vpmovzxbd [lut + mask*8 + 0x40] addressing in the code
+//             * straight-line congruence closure of every horizontal reduction window
+//               (vextractf128 / vaddps / vshufps / vaddss): hash-consed UF terms with fp add
+//               commutativity, equal to the specified reduce tree, every lane exactly once
+//   Tier 3  verify_tier3_loop     inductive translation validation on the TCB listing CFG:
+//             * reducible single-entry natural loops (every retreating edge is a dominator
+//               back-edge), no unreachable non-padding code, no dead cycles
+//             * ranking counters on every latch (dec;jnz / sub K;jae / add|inc;cmp;jb) matched
+//               against proof.terminates; dec;jnz counters proven nonzero on every entry edge
+//               (ZF facts + an unsigned interval domain over cmp/jcc refinements)
+//             * zero-trip base case: abstract interpretation at N = 0 (no out-of-extent region
+//               access, masks provably empty, the @axiom oracle value at every ret)
+//             * bounded translation validation: the same interpreter at concrete N (period
+//               boundaries + every cmp threshold in the code) with symbolic data -- known-offset
+//               accesses in bounds and, for data-independent runs, every element of every region
+//               read or written (a skipped block is a coverage counterexample)
+//             * ret preceded by vzeroupper on every path when 256-bit state is used
+#pragma once
+
+#include "jot_ir.hpp"
+#include "jot_sat.hpp"
+#include "jot_tcb.hpp"
+
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstddef>
+#include <cstring>
+#include <expected>
+#include <format>
+#include <functional>
+#include <map>
+#include <numeric>
+#include <optional>
+#include <set>
+#include <span>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+namespace jot {
+
+// Tier 2 decision procedures, exported for adversarial tests (feed FALSE identities, observe SAT).
+using bv::bv_prove_equal;
+using sat::sat_solve;
+
+// =====================================================================================
+// Report
+// =====================================================================================
+struct TierReport {
+    std::string name;                     // "tier1.algebra" | "tier2.smt" | "tier3.loop"
+    bool pass = false;
+    double elapsed_us = 0;
+    std::string summary;                  // one line
+    std::vector<std::string> proofs;      // discharged obligations (human readable)
+    std::vector<Diagnostic> diagnostics;  // failures
+    uint64_t obligations = 0;             // number of discharged obligations
+};
+
+struct HybridVerifyReport {
+    TierReport tier1, tier2, tier3;
+    double elapsed_us = 0;
+    bool verified = false;
+    const char* verdict() const { return verified ? "VERIFIED" : "REJECTED"; }
+};
+
+// Bumped whenever an obligation is added or changed: part of the proof-cache key.
+inline constexpr std::string_view kHybridVerifierSchema =
+    "JOT-HYBRID/1 tier1=depth+monoid+iso tier2=aig-cdcl/1 tier3=cfg+rank-itv+zt-ai+bounded-cov/1";
+
+namespace hv {
+
+// =====================================================================================
+// Small utilities
+// =====================================================================================
+using tcb_detail::parse_call;
+using tcb_detail::split_args;
+using tcb_detail::trim;
+
+inline bool is_ident_char(char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '%' ||
+           c == '\'';
+}
+
+inline bool is_pow2(uint64_t v) { return v != 0 && (v & (v - 1)) == 0; }
+inline unsigned log2u(uint64_t v) { return v == 0 ? 0u : unsigned(63 - std::countl_zero(v)); }
+inline int64_t ceil_log2(int64_t v) {
+    int64_t r = 0;
+    while ((int64_t(1) << r) < v) ++r;
+    return r;
+}
+
+struct Timer {
+    std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
+    double us() const { return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count(); }
+};
+
+// Walks a statement tree (pre-order) with the chain of enclosing statements.
+inline void walk(const std::vector<Stmt>& body, const std::function<void(const Stmt&, size_t)>& f, size_t depth = 0) {
+    for (const Stmt& s : body) {
+        f(s, depth);
+        walk(s.body, f, depth + 1);
+    }
+}
+
+// =====================================================================================
+// Expression AST (affine witnesses, loop bounds, gamma budgets)
+// =====================================================================================
+struct Ex {
+    enum class K : uint8_t { Num, Sym, Bin, Call, Neg };
+    K k = K::Num;
+    uint64_t num = 0;
+    std::string name;  // symbol / function / operator
+    std::vector<Ex> kids;
+};
+
+class ExParser {
+public:
+    explicit ExParser(std::string_view s) : s_(s) {}
+    std::optional<Ex> parse() {
+        auto e = cmp();
+        skip();
+        if (!e || p_ != s_.size()) return std::nullopt;
+        return e;
+    }
+
+private:
+    std::string_view s_;
+    size_t p_ = 0;
+
+    void skip() {
+        while (p_ < s_.size() && s_[p_] == ' ') ++p_;
+    }
+    bool eat(std::string_view t) {
+        skip();
+        if (s_.substr(p_, t.size()) == t) {
+            p_ += t.size();
+            return true;
+        }
+        return false;
+    }
+    bool eat_word(std::string_view w) {
+        skip();
+        if (s_.substr(p_, w.size()) != w) return false;
+        const size_t e = p_ + w.size();
+        if (e < s_.size() && is_ident_char(s_[e])) return false;
+        p_ = e;
+        return true;
+    }
+    static Ex bin(std::string op, Ex a, Ex b) {
+        Ex e;
+        e.k = Ex::K::Bin;
+        e.name = std::move(op);
+        e.kids.push_back(std::move(a));
+        e.kids.push_back(std::move(b));
+        return e;
+    }
+    std::optional<Ex> cmp() {
+        auto a = add();
+        if (!a) return a;
+        static constexpr std::string_view kOps[] = {"<=", ">=", "==", "<", ">"};
+        for (std::string_view op : kOps) {
+            if (eat(op)) {
+                auto b = add();
+                if (!b) return std::nullopt;
+                return bin(std::string(op), std::move(*a), std::move(*b));
+            }
+        }
+        return a;
+    }
+    std::optional<Ex> add() {
+        auto a = mul();
+        if (!a) return a;
+        for (;;) {
+            skip();
+            if (p_ < s_.size() && (s_[p_] == '+' || s_[p_] == '-')) {
+                const char op = s_[p_++];
+                auto b = mul();
+                if (!b) return std::nullopt;
+                a = bin(std::string(1, op), std::move(*a), std::move(*b));
+            } else {
+                return a;
+            }
+        }
+    }
+    std::optional<Ex> mul() {
+        auto a = unary();
+        if (!a) return a;
+        for (;;) {
+            skip();
+            if (p_ < s_.size() && (s_[p_] == '*' || s_[p_] == '/')) {
+                const char op = s_[p_++];
+                auto b = unary();
+                if (!b) return std::nullopt;
+                a = bin(std::string(1, op), std::move(*a), std::move(*b));
+            } else if (eat_word("mod")) {
+                auto b = unary();
+                if (!b) return std::nullopt;
+                a = bin("mod", std::move(*a), std::move(*b));
+            } else {
+                return a;
+            }
+        }
+    }
+    std::optional<Ex> unary() {
+        skip();
+        if (p_ < s_.size() && s_[p_] == '-') {
+            ++p_;
+            auto a = unary();
+            if (!a) return std::nullopt;
+            Ex e;
+            e.k = Ex::K::Neg;
+            e.kids.push_back(std::move(*a));
+            return e;
+        }
+        return primary();
+    }
+    std::optional<Ex> primary() {
+        skip();
+        if (p_ >= s_.size()) return std::nullopt;
+        if (s_[p_] == '(') {
+            ++p_;
+            auto e = cmp();
+            if (!e || !eat(")")) return std::nullopt;
+            return e;
+        }
+        if (s_[p_] >= '0' && s_[p_] <= '9') {
+            uint64_t v = 0;
+            size_t digits = 0;
+            while (p_ < s_.size() && s_[p_] >= '0' && s_[p_] <= '9') {
+                if (++digits > 18) return std::nullopt;
+                v = v * 10 + uint64_t(s_[p_++] - '0');
+            }
+            Ex e;
+            e.k = Ex::K::Num;
+            e.num = v;
+            return e;
+        }
+        const size_t start = p_;
+        while (p_ < s_.size() && is_ident_char(s_[p_])) ++p_;
+        if (p_ == start) return std::nullopt;
+        Ex e;
+        e.name = std::string(s_.substr(start, p_ - start));
+        if (p_ < s_.size() && s_[p_] == '(') {
+            ++p_;
+            e.k = Ex::K::Call;
+            skip();
+            if (p_ < s_.size() && s_[p_] == ')') {
+                ++p_;
+                return e;
+            }
+            for (;;) {
+                auto a = cmp();
+                if (!a) return std::nullopt;
+                e.kids.push_back(std::move(*a));
+                if (eat(",")) continue;
+                if (eat(")")) break;
+                return std::nullopt;
+            }
+            return e;
+        }
+        e.k = Ex::K::Sym;
+        return e;
+    }
+};
+
+inline std::optional<Ex> parse_ex(std::string_view s) { return ExParser(s).parse(); }
+
+// Integer evaluation (Tier 1 trip counts and gamma budgets).
+using IntEnv = std::map<std::string, int64_t, std::less<>>;
+
+inline std::optional<int64_t> eval_int(const Ex& e, const IntEnv& env) {
+    switch (e.k) {
+        case Ex::K::Num: return int64_t(e.num);
+        case Ex::K::Sym: {
+            auto it = env.find(e.name);
+            if (it == env.end()) return std::nullopt;
+            return it->second;
+        }
+        case Ex::K::Neg: {
+            auto a = eval_int(e.kids[0], env);
+            if (!a) return std::nullopt;
+            return -*a;
+        }
+        case Ex::K::Bin: {
+            auto a = eval_int(e.kids[0], env), b = eval_int(e.kids[1], env);
+            if (!a || !b) return std::nullopt;
+            if (e.name == "+") return *a + *b;
+            if (e.name == "-") return *a - *b;
+            if (e.name == "*") return *a * *b;
+            if (e.name == "/") return *b == 0 ? std::nullopt : std::optional<int64_t>(*a / *b);
+            if (e.name == "mod") return *b == 0 ? std::nullopt : std::optional<int64_t>(*a % *b);
+            if (e.name == "<") return int64_t(*a < *b);
+            if (e.name == "<=") return int64_t(*a <= *b);
+            if (e.name == ">") return int64_t(*a > *b);
+            if (e.name == ">=") return int64_t(*a >= *b);
+            if (e.name == "==") return int64_t(*a == *b);
+            return std::nullopt;
+        }
+        case Ex::K::Call: {
+            if (e.name == "row_len" || e.name == "len") {
+                auto it = env.find("row_len");
+                if (it == env.end()) return std::nullopt;
+                return it->second;
+            }
+            std::vector<int64_t> a;
+            for (const Ex& k : e.kids) {
+                auto v = eval_int(k, env);
+                if (!v) return std::nullopt;
+                a.push_back(*v);
+            }
+            if (e.name == "align_down" && a.size() == 2 && a[1] > 0) return a[0] - a[0] % a[1];
+            if (e.name == "ceil_div" && a.size() == 2 && a[1] > 0) return (a[0] + a[1] - 1) / a[1];
+            if (e.name == "max" && a.size() == 2) return std::max(a[0], a[1]);
+            if (e.name == "min" && a.size() == 2) return std::min(a[0], a[1]);
+            return std::nullopt;
+        }
+    }
+    return std::nullopt;
+}
+
+// Collects every divisor appearing in ceil_div / '/' / mod / align_down (period computation).
+inline void collect_divisors(const Ex& e, const IntEnv& env, std::vector<int64_t>& out) {
+    if (e.k == Ex::K::Bin && (e.name == "/" || e.name == "mod")) {
+        if (auto d = eval_int(e.kids[1], env); d && *d > 0) out.push_back(*d);
+    }
+    if (e.k == Ex::K::Call && (e.name == "ceil_div" || e.name == "align_down") && e.kids.size() == 2) {
+        if (auto d = eval_int(e.kids[1], env); d && *d > 0) out.push_back(*d);
+    }
+    for (const Ex& k : e.kids) collect_divisors(k, env, out);
+}
+
+inline std::string ex_str(const Ex& e) {
+    switch (e.k) {
+        case Ex::K::Num: return std::to_string(e.num);
+        case Ex::K::Sym: return e.name;
+        case Ex::K::Neg: return "-" + ex_str(e.kids[0]);
+        case Ex::K::Bin: return "(" + ex_str(e.kids[0]) + " " + e.name + " " + ex_str(e.kids[1]) + ")";
+        case Ex::K::Call: {
+            std::string s = e.name + "(";
+            for (size_t i = 0; i < e.kids.size(); ++i) s += (i ? ", " : "") + ex_str(e.kids[i]);
+            return s + ")";
+        }
+    }
+    return "?";
+}
+
+// =====================================================================================
+// Unit model: @axiom signature / fp.mode / ensures, @silicon register graph, @wave body
+// =====================================================================================
+struct Param {
+    std::string name;
+    std::string type;
+    bool region = false;
+    bool mut = false;
+    std::string elem;
+    std::string size_expr;
+    uint32_t elem_bytes = 4;
+    bool u64 = false;
+    bool f32 = false;
+};
+
+struct UnitModel {
+    std::string unit;
+    std::vector<Param> params;
+    std::string ret_type;
+    std::string fp_mode;  // strict_ieee | bounded_reassoc | ftz_daz
+    std::vector<std::string> ensures;
+    std::vector<std::string> size_reqs;  // proof.size(...) arguments
+    std::vector<std::string> sealed;     // proof.sealed(...) arguments
+    std::string oracle;                  // "spec(0,A,B) == +0.0" (from axiom.grounding)
+    bool wave_ssa = false;               // uop.lower(wave_ssa) vs uop.template(...)
+    std::string uop_template;
+    std::vector<std::pair<std::string, unsigned>> reg_in;  // name => gpr index
+    const Directive* wave = nullptr;
+    int trip = -1;                       // index of the trip-count parameter (first u64)
+    bool ok = false;
+    std::string error;
+
+    int param_index(std::string_view n) const {
+        for (size_t i = 0; i < params.size(); ++i) {
+            if (params[i].name == n) return int(i);
+        }
+        return -1;
+    }
+    std::string trip_name() const { return trip >= 0 ? params[size_t(trip)].name : std::string("N"); }
+};
+
+inline uint32_t elem_size(std::string_view t) {
+    if (t == "f64" || t == "u64" || t == "i64") return 8;
+    if (t == "u8" || t == "i8") return 1;
+    if (t == "u16" || t == "i16") return 2;
+    return 4;  // f32, u32, i32, csr_ptr<..>, index<..>
+}
+
+inline UnitModel build_model(const UnitIR& ir) {
+    UnitModel M;
+    if (const Directive* u = ir.find("unit")) M.unit = u->header;
+    const Directive* ax = ir.find("axiom");
+    const Directive* si = ir.find("silicon");
+    M.wave = ir.find("wave");
+    if (!ax || !si || !M.wave) {
+        M.error = "unit lacks @axiom, @wave or @silicon";
+        return M;
+    }
+    const std::string_view hdr = ax->header;
+    const size_t arrow = hdr.rfind(" -> ");
+    auto sig = arrow == std::string_view::npos ? std::nullopt : parse_call(hdr.substr(0, arrow), true);
+    if (!sig) {
+        M.error = "unparsable @axiom signature";
+        return M;
+    }
+    M.ret_type = std::string(trim(hdr.substr(arrow + 4)));
+    for (const std::string& p : sig->args) {
+        const size_t colon = p.find(':');
+        if (colon == std::string::npos) continue;
+        Param P;
+        P.name = std::string(trim(std::string_view(p).substr(0, colon)));
+        P.type = std::string(trim(std::string_view(p).substr(colon + 1)));
+        const bool reg = P.type.starts_with("region<"), regm = P.type.starts_with("region_mut<");
+        if ((reg || regm) && P.type.back() == '>') {
+            P.region = true;
+            P.mut = regm;
+            const size_t open = P.type.find('<');
+            const auto inner = split_args(std::string_view(P.type).substr(open + 1, P.type.size() - open - 2), true);
+            if (inner.size() == 2) {
+                P.elem = inner[0];
+                P.size_expr = inner[1];
+                P.elem_bytes = elem_size(P.elem);
+            }
+        } else {
+            P.u64 = P.type == "u64";
+            P.f32 = P.type == "f32";
+        }
+        if (P.u64 && M.trip < 0) M.trip = int(M.params.size());
+        M.params.push_back(std::move(P));
+    }
+    for (const Stmt& s : ax->body) {
+        if (auto c = parse_call(s.head); c && c->name == "fp.mode" && !c->args.empty()) M.fp_mode = c->args[0];
+        if (s.head.starts_with("ensures ")) M.ensures.push_back(s.head.substr(8));
+        if (auto c = parse_call(s.head.starts_with("req ") ? std::string_view(s.head).substr(4) : std::string_view{});
+            c && c->name == "proof.size" && c->args.size() == 1) {
+            M.size_reqs.push_back(c->args[0]);
+        }
+        if (auto c = parse_call(s.head.starts_with("req ") ? std::string_view(s.head).substr(4) : std::string_view{});
+            c && c->name == "proof.sealed" && c->args.size() == 1) {
+            M.sealed.push_back(c->args[0]);
+        }
+        if (auto c = parse_call(s.head); c && c->name == "axiom.grounding") {
+            for (const std::string& a : c->args) {
+                if (a.starts_with("oracle:")) M.oracle = std::string(trim(std::string_view(a).substr(7)));
+            }
+        }
+    }
+    for (const Stmt& s : si->body) {
+        if (s.head == "uop.lower(wave_ssa)") M.wave_ssa = true;
+        if (auto c = parse_call(s.head); c && c->name == "uop.template" && c->args.size() == 1) M.uop_template = c->args[0];
+        if (s.head.starts_with("abi.reg_graph ")) {
+            const size_t in = s.head.find(" in(");
+            if (in != std::string::npos) {
+                const size_t close = s.head.find(')', in);
+                if (close != std::string::npos) {
+                    for (const std::string& b : split_args(std::string_view(s.head).substr(in + 4, close - in - 4), false)) {
+                        const size_t arr = b.find("=>");
+                        if (arr == std::string::npos) continue;
+                        auto r = tcb_detail::parse_gpr_reg(trim(std::string_view(b).substr(arr + 2)));
+                        if (r) M.reg_in.emplace_back(std::string(trim(std::string_view(b).substr(0, arr))), *r);
+                    }
+                }
+            }
+        }
+    }
+    M.ok = true;
+    return M;
+}
+
+// ---- @wave statement shapes ---------------------------------------------------------
+struct Def {  // "%x:T = op<...>(args)" or template "%acc[0..3]:T = op(...)" or "%cnt = expr"
+    std::string lhs;   // "%x" / "%acc[0..3]" / "%cnt"
+    std::string type;  // may be empty
+    std::string rhs;   // full right-hand side
+    std::string op;    // call name without <...>, or "" when rhs is not a single call
+    std::vector<std::string> args;
+};
+
+inline std::optional<Def> parse_def(std::string_view head) {
+    if (head.empty() || head.front() != '%') return std::nullopt;
+    const size_t eq = head.find(" = ");
+    if (eq == std::string_view::npos) return std::nullopt;
+    Def d;
+    std::string_view lhs = head.substr(0, eq);
+    const size_t colon = lhs.find(':');
+    if (colon != std::string_view::npos) {
+        d.type = std::string(lhs.substr(colon + 1));
+        lhs = lhs.substr(0, colon);
+    }
+    d.lhs = std::string(lhs);
+    d.rhs = std::string(head.substr(eq + 3));
+    const size_t paren = d.rhs.find('(');
+    if (paren != std::string::npos && d.rhs.back() == ')') {
+        std::string name = d.rhs.substr(0, paren);
+        const size_t lt = name.find('<');
+        const std::string base = lt == std::string::npos ? name : name.substr(0, lt);
+        // A single call iff the matching ')' of the first '(' is the last character.
+        int depth = 0;
+        size_t close = std::string::npos;
+        for (size_t i = paren; i < d.rhs.size(); ++i) {
+            if (d.rhs[i] == '(') ++depth;
+            if (d.rhs[i] == ')' && --depth == 0) {
+                close = i;
+                break;
+            }
+        }
+        if (close == d.rhs.size() - 1 && base.find(' ') == std::string::npos) {
+            d.op = base;
+            d.args = split_args(std::string_view(d.rhs).substr(paren + 1, d.rhs.size() - paren - 2), true);
+        }
+    }
+    return d;
+}
+
+struct LoopHdr {
+    bool generic = false;  // wave.for (generic) vs wave.loop (template)
+    std::string iv, lb, ub, step = "1";
+    uint64_t unroll = 1;
+    bool while_form = false;  // wave.loop ... (%i = 0 .. while(cond) step S)
+    std::string while_cond;
+    std::vector<std::pair<std::string, std::string>> iters;  // (%acc, %init)
+    std::vector<std::string> results;
+};
+
+inline std::optional<LoopHdr> parse_loop(std::string_view h) {
+    LoopHdr L;
+    auto take_unroll = [&](std::string_view s) {
+        const size_t u = s.find(" unroll(");
+        if (u != std::string_view::npos) {
+            const size_t c = s.find(')', u);
+            if (auto v = tcb_detail::parse_uint(s.substr(u + 8, c - u - 8))) L.unroll = *v;
+        }
+    };
+    if (h.starts_with("wave.for ")) {
+        L.generic = true;
+        std::string_view rest = h.substr(9);
+        const size_t itr = rest.find(" iter(");
+        std::string_view head = itr == std::string_view::npos ? rest : rest.substr(0, itr);
+        take_unroll(head);
+        if (itr != std::string_view::npos) {
+            const std::string_view tail = rest.substr(itr + 6);
+            const size_t close = tail.find(')');
+            if (close == std::string_view::npos) return std::nullopt;
+            for (const std::string& a : split_args(tail.substr(0, close), false)) {
+                const size_t e = a.find(" = ");
+                if (e == std::string::npos) return std::nullopt;
+                L.iters.emplace_back(a.substr(0, e), a.substr(e + 3));
+            }
+            const size_t arr = tail.find("-> (", close);
+            if (arr != std::string_view::npos) {
+                const size_t rc = tail.find(')', arr);
+                for (const std::string& a : split_args(tail.substr(arr + 4, rc - arr - 4), false)) L.results.push_back(a);
+            }
+        }
+        // "%i = LB to UB step S [unroll(U)]"
+        const size_t eq = head.find(" = "), to = head.find(" to "), st = head.find(" step ");
+        if (eq == std::string_view::npos || to == std::string_view::npos || st == std::string_view::npos) return std::nullopt;
+        L.iv = std::string(head.substr(0, eq));
+        L.lb = std::string(head.substr(eq + 3, to - eq - 3));
+        L.ub = std::string(head.substr(to + 4, st - to - 4));
+        std::string_view step = head.substr(st + 6);
+        const size_t sp = step.find(' ');
+        L.step = std::string(sp == std::string_view::npos ? step : step.substr(0, sp));
+        return L;
+    }
+    if (h.starts_with("wave.loop ")) {
+        const size_t open = h.find('(');
+        if (open == std::string_view::npos) return std::nullopt;
+        int depth = 0;
+        size_t close = std::string_view::npos;
+        for (size_t i = open; i < h.size(); ++i) {
+            if (h[i] == '(') ++depth;
+            if (h[i] == ')' && --depth == 0) {
+                close = i;
+                break;
+            }
+        }
+        if (close == std::string_view::npos) return std::nullopt;
+        take_unroll(h.substr(close));
+        const std::string_view in = h.substr(open + 1, close - open - 1);
+        const size_t eq = in.find(" = "), dd = in.find(" .. ");
+        if (eq == std::string_view::npos || dd == std::string_view::npos) return std::nullopt;
+        L.iv = std::string(in.substr(0, eq));
+        L.lb = std::string(in.substr(eq + 3, dd - eq - 3));
+        std::string_view rest = in.substr(dd + 4);
+        const size_t st = rest.rfind(" step ");
+        std::string_view ub = st == std::string_view::npos ? rest : rest.substr(0, st);
+        if (st != std::string_view::npos) L.step = std::string(rest.substr(st + 6));
+        if (ub.starts_with("while(") && ub.back() == ')') {
+            L.while_form = true;
+            L.while_cond = std::string(ub.substr(6, ub.size() - 7));
+        } else {
+            L.ub = std::string(ub);
+        }
+        return L;
+    }
+    return std::nullopt;
+}
+
+// =====================================================================================
+// Operand recovery over the TCB listing (independent of the encoder; lengths cross-checked)
+// =====================================================================================
+struct MemOperand {
+    int base = -1;   // GPR, -1 none, -2 rip
+    int index = -1;  // GPR (or vector register when vsib), -1 none
+    int scale = 1;
+    int64_t disp = 0;
+    bool vsib = false;
+};
+
+struct XInst {
+    size_t offset = 0, length = 0;
+    std::string mnemonic;
+    Flow flow = Flow::Seq;
+    int64_t target = -1;
+    bool vex = false;
+    uint8_t map = 0, pp = 0, opc = 0;
+    bool W = false, L = false;
+    // legacy
+    uint8_t op = 0, op2 = 0;
+    bool two_byte = false, o66 = false, f3 = false;
+    int opsize = 32;  // operand size in bits (legacy)
+    bool has_modrm = false;
+    int reg = -1;    // ModRM.reg (with REX.R / VEX.R)
+    int digit = -1;  // ModRM.reg & 7
+    bool mem = false;
+    int rm = -1;  // register form r/m
+    MemOperand m;
+    int vvvv = -1;
+    bool has_imm = false;
+    int64_t imm = 0;
+    int is4 = -1;
+    int embedded = -1;
+    int cc = -1;  // jcc / cmovcc / setcc condition nibble
+};
+
+namespace xdec {
+
+struct Cursor {
+    std::span<const uint8_t> code;
+    size_t p = 0;
+    bool ok = true;
+    uint8_t u8() {
+        if (p >= code.size()) {
+            ok = false;
+            return 0;
+        }
+        return code[p++];
+    }
+    int64_t sdisp(size_t n) {
+        if (p + n > code.size()) {
+            ok = false;
+            return 0;
+        }
+        uint64_t v = 0;
+        for (size_t i = 0; i < n; ++i) v |= uint64_t(code[p + i]) << (8 * i);
+        p += n;
+        if (n == 1) return int8_t(v);
+        if (n == 2) return int16_t(v);
+        if (n == 4) return int32_t(uint32_t(v));
+        return int64_t(v);
+    }
+};
+
+inline void modrm(Cursor& c, XInst& x, unsigned R, unsigned X, unsigned B, bool vsib) {
+    const uint8_t b = c.u8();
+    const unsigned mod = b >> 6;
+    x.has_modrm = true;
+    x.reg = int(((b >> 3) & 7u) | (R << 3));
+    x.digit = int((b >> 3) & 7u);
+    const unsigned rm = b & 7u;
+    if (mod == 3) {
+        x.mem = false;
+        x.rm = int(rm | (B << 3));
+        return;
+    }
+    x.mem = true;
+    x.m.vsib = vsib;
+    size_t disp = mod == 1 ? 1 : mod == 2 ? 4 : 0;
+    if (rm == 4) {
+        const uint8_t sib = c.u8();
+        const unsigned base = sib & 7u, index = ((sib >> 3) & 7u) | (X << 3);
+        x.m.scale = 1 << (sib >> 6);
+        x.m.index = (!vsib && index == 4) ? -1 : int(index);
+        if (base == 5 && mod == 0) {
+            x.m.base = -1;
+            disp = 4;
+        } else {
+            x.m.base = int(base | (B << 3));
+        }
+    } else if (rm == 5 && mod == 0) {
+        x.m.base = -2;
+        disp = 4;
+    } else {
+        x.m.base = int(rm | (B << 3));
+    }
+    x.m.disp = c.sdisp(disp);
+}
+
+inline bool decode_vex(Cursor& c, XInst& x) {
+    const uint8_t esc = c.u8();
+    unsigned R = 0, X = 0, B = 0, W = 0, map = 1, vvvv = 0, L = 0, pp = 0;
+    if (esc == 0xC5) {
+        const uint8_t v1 = c.u8();
+        R = ((v1 >> 7) & 1u) ^ 1u;
+        vvvv = (~unsigned(v1) >> 3) & 15u;
+        L = (v1 >> 2) & 1u;
+        pp = v1 & 3u;
+    } else {
+        const uint8_t v1 = c.u8(), v2 = c.u8();
+        R = ((v1 >> 7) & 1u) ^ 1u;
+        X = ((v1 >> 6) & 1u) ^ 1u;
+        B = ((v1 >> 5) & 1u) ^ 1u;
+        map = v1 & 0x1Fu;
+        W = (v2 >> 7) & 1u;
+        vvvv = (~unsigned(v2) >> 3) & 15u;
+        L = (v2 >> 2) & 1u;
+        pp = v2 & 3u;
+    }
+    x.vex = true;
+    x.map = uint8_t(map);
+    x.pp = uint8_t(pp);
+    x.W = W != 0;
+    x.L = L != 0;
+    x.vvvv = int(vvvv);
+    x.opc = c.u8();
+    if (map == 1 && x.opc == 0x77) return c.ok;  // vzeroupper
+    if (map == 2 && pp == 1 && x.opc == 0x92) {
+        modrm(c, x, R, X, B, true);
+        return c.ok;
+    }
+    const tcb_detail::VexOp* e = tcb_detail::find_vex(uint8_t(map), uint8_t(pp), x.opc);
+    if (!e) return false;
+    modrm(c, x, R, X, B, false);
+    if (e->imm8) {
+        x.has_imm = true;
+        const uint8_t ib = c.u8();
+        x.imm = ib;
+        if (e->is4) x.is4 = int(ib >> 4);
+    }
+    return c.ok;
+}
+
+inline bool decode_legacy(Cursor& c, XInst& x, uint8_t rex, bool o66, bool f3) {
+    const unsigned W = (rex >> 3) & 1u, R = (rex >> 2) & 1u, X = (rex >> 1) & 1u, B = rex & 1u;
+    x.o66 = o66;
+    x.f3 = f3;
+    x.W = W != 0;
+    x.opsize = W ? 64 : o66 ? 16 : 32;
+    const size_t immz = (o66 && !W) ? 2 : 4;
+    const uint8_t op = c.u8();
+    x.op = op;
+    size_t imm = 0;
+    bool mrm = false;
+    if (op == 0x0F) {
+        x.two_byte = true;
+        const uint8_t op2 = c.u8();
+        x.op2 = op2;
+        if (op2 == 0x1F || op2 == 0x18 || op2 == 0xAF || op2 == 0xB6 || op2 == 0xB7 || op2 == 0xBE || op2 == 0xBF || op2 == 0xB8 ||
+            op2 == 0xBC || op2 == 0xBD || op2 == 0xAE || (op2 >= 0x40 && op2 <= 0x4F) || (op2 >= 0x90 && op2 <= 0x9F) ||
+            op2 == 0x00 || op2 == 0x01) {
+            mrm = true;
+        }
+        if (op2 >= 0x40 && op2 <= 0x4F) x.cc = op2 & 15;
+        if (op2 >= 0x90 && op2 <= 0x9F) x.cc = op2 & 15;
+        if (op2 >= 0x80 && op2 <= 0x8F) {
+            x.cc = op2 & 15;
+            const int64_t rel = c.sdisp(4);
+            x.target = int64_t(c.p) + rel;
+        }
+        if (op2 >= 0xC8 && op2 <= 0xCF) x.embedded = int((op2 & 7u) | (B << 3));
+        if (mrm) modrm(c, x, R, X, B, false);
+        return c.ok;
+    }
+    if (op < 0x40 && (op & 7u) <= 5u) {
+        if ((op & 7u) <= 3u) mrm = true;
+        else imm = (op & 7u) == 4u ? 1 : immz;
+        if ((op & 1u) == 0 && (op & 7u) != 5u && (op & 7u) != 3u) x.opsize = 8;  // byte forms 0,2,4
+    } else {
+        switch (op) {
+            case 0x63: mrm = true; break;
+            case 0x69: mrm = true; imm = immz; break;
+            case 0x6B: mrm = true; imm = 1; break;
+            case 0x80: mrm = true; imm = 1; x.opsize = 8; break;
+            case 0x81: mrm = true; imm = immz; break;
+            case 0x83: mrm = true; imm = 1; break;
+            case 0x84: case 0x86: case 0x88: case 0x8A: mrm = true; x.opsize = 8; break;
+            case 0x85: case 0x87: case 0x89: case 0x8B: case 0x8D: mrm = true; break;
+            case 0x90: if (B) x.embedded = 8; break;
+            case 0x98: case 0x99: case 0xC3: break;
+            case 0xA8: imm = 1; x.opsize = 8; break;
+            case 0xA9: imm = immz; break;
+            case 0xC0: mrm = true; imm = 1; x.opsize = 8; break;
+            case 0xC1: mrm = true; imm = 1; break;
+            case 0xD0: case 0xD2: mrm = true; x.opsize = 8; break;
+            case 0xD1: case 0xD3: mrm = true; break;
+            case 0xC6: mrm = true; imm = 1; x.opsize = 8; break;
+            case 0xC7: mrm = true; imm = immz; break;
+            case 0xE9: x.target = c.sdisp(4); x.target += int64_t(c.p); break;
+            case 0xEB: x.target = c.sdisp(1); x.target += int64_t(c.p); break;
+            case 0xF6: case 0xFE: mrm = true; x.opsize = 8; break;
+            case 0xF7: case 0xFF: mrm = true; break;
+            default:
+                if (op >= 0x70 && op <= 0x7F) {
+                    x.cc = op & 15;
+                    x.target = c.sdisp(1);
+                    x.target += int64_t(c.p);
+                } else if (op >= 0x91 && op <= 0x97) {
+                    x.embedded = int((op & 7u) | (B << 3));
+                } else if (op >= 0xB0 && op <= 0xB7) {
+                    x.embedded = int((op & 7u) | (B << 3));
+                    imm = 1;
+                    x.opsize = 8;
+                } else if (op >= 0xB8 && op <= 0xBF) {
+                    x.embedded = int((op & 7u) | (B << 3));
+                    imm = W ? 8 : immz;
+                } else {
+                    return false;
+                }
+        }
+    }
+    if (mrm) modrm(c, x, R, X, B, false);
+    if ((op == 0xF6 || op == 0xF7) && x.digit == 0) imm = op == 0xF6 ? 1 : immz;
+    if (imm) {
+        x.has_imm = true;
+        x.imm = c.sdisp(imm);
+    }
+    return c.ok;
+}
+
+}  // namespace xdec
+
+inline std::expected<std::vector<XInst>, std::string> recover_operands(std::span<const uint8_t> code,
+                                                                       const std::vector<DecodedInst>& listing) {
+    std::vector<XInst> out;
+    out.reserve(listing.size());
+    for (const DecodedInst& d : listing) {
+        XInst x;
+        x.offset = d.offset;
+        x.mnemonic = d.mnemonic;
+        x.flow = d.flow;
+        xdec::Cursor c{code, d.offset};
+        bool o66 = false, f3 = false;
+        while (c.p < code.size() && (code[c.p] == 0x66 || code[c.p] == 0xF2 || code[c.p] == 0xF3)) {
+            if (code[c.p] == 0x66) o66 = true;
+            if (code[c.p] == 0xF3) f3 = true;
+            ++c.p;
+        }
+        uint8_t rex = 0;
+        if (c.p < code.size() && (code[c.p] & 0xF0) == 0x40) rex = code[c.p++];
+        bool ok = false;
+        if (c.p < code.size() && (code[c.p] == 0xC4 || code[c.p] == 0xC5)) ok = xdec::decode_vex(c, x);
+        else ok = xdec::decode_legacy(c, x, rex, o66, f3);
+        x.length = c.p - d.offset;
+        if (!ok || x.length != d.length) {
+            return std::unexpected(std::format("operand recovery disagrees with the TCB at pc=0x{:04x} ({}: {} vs {} bytes)", d.offset,
+                                               d.mnemonic, x.length, d.length));
+        }
+        if ((x.flow == Flow::Jcc || x.flow == Flow::Jmp) && x.target != d.target) {
+            return std::unexpected(std::format("branch target disagrees with the TCB at pc=0x{:04x}", d.offset));
+        }
+        out.push_back(std::move(x));
+    }
+    return out;
+}
+
+inline const char* kGprNames[16] = {"rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi",
+                                    "r8",  "r9",  "r10", "r11", "r12", "r13", "r14", "r15"};
+
+inline std::string reg_name(int r, int bits = 64) {
+    if (r < 0 || r > 15) return "?";
+    if (bits == 64) return kGprNames[r];
+    if (r >= 8) return std::string(kGprNames[r]) + (bits == 32 ? "d" : bits == 16 ? "w" : "b");
+    static const char* k32[8] = {"eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi"};
+    return bits == 32 ? k32[r] : std::string(kGprNames[r]);
+}
+
+// GPRs written by an instruction (register-form destinations only; memory destinations excluded).
+inline uint16_t gpr_defs(const XInst& x) {
+    auto bit = [](int r) { return r >= 0 && r < 16 ? uint16_t(1u << r) : uint16_t(0); };
+    if (x.vex) {
+        const tcb_detail::VexOp* e = tcb_detail::find_vex(x.map, x.pp, x.opc);
+        if (e && e->reg == tcb_detail::RK::Gpr) return bit(x.reg);
+        if (x.map == 1 && x.pp == 1 && x.opc == 0x7E && !x.mem) return bit(x.rm);
+        return 0;
+    }
+    const uint8_t op = x.op;
+    if (x.two_byte) {
+        const uint8_t o2 = x.op2;
+        if (o2 == 0xAF || o2 == 0xB6 || o2 == 0xB7 || o2 == 0xBE || o2 == 0xBF || o2 == 0xB8 || o2 == 0xBC || o2 == 0xBD ||
+            (o2 >= 0x40 && o2 <= 0x4F)) {
+            return bit(x.reg);
+        }
+        if (o2 >= 0x90 && o2 <= 0x9F) return x.mem ? 0 : bit(x.rm);
+        if (o2 >= 0xC8 && o2 <= 0xCF) return bit(x.embedded);
+        return 0;
+    }
+    if (op < 0x40 && (op & 7u) <= 5u) {
+        if ((op >> 3) == 7) return 0;  // cmp
+        switch (op & 7u) {
+            case 0: case 1: return x.mem ? 0 : bit(x.rm);
+            case 2: case 3: return bit(x.reg);
+            default: return bit(0);
+        }
+    }
+    switch (op) {
+        case 0x80: case 0x81: case 0x83: return (x.digit == 7 || x.mem) ? 0 : bit(x.rm);
+        case 0x86: case 0x87: return uint16_t(bit(x.reg) | (x.mem ? 0 : bit(x.rm)));
+        case 0x88: case 0x89: case 0xC6: case 0xC7: return x.mem ? 0 : bit(x.rm);
+        case 0x8A: case 0x8B: case 0x8D: case 0x63: case 0x69: case 0x6B: return bit(x.reg);
+        case 0x98: return bit(0);
+        case 0x99: return bit(2);
+        case 0xC0: case 0xC1: case 0xD0: case 0xD1: case 0xD2: case 0xD3: return x.mem ? 0 : bit(x.rm);
+        case 0xF6: case 0xF7:
+            if (x.digit == 2 || x.digit == 3) return x.mem ? 0 : bit(x.rm);
+            if (x.digit >= 4) return uint16_t(bit(0) | bit(2));
+            return 0;
+        case 0xFE: case 0xFF: return (x.digit <= 1 && !x.mem) ? bit(x.rm) : 0;
+        default: break;
+    }
+    if ((op >= 0x91 && op <= 0x97)) return uint16_t(bit(0) | bit(x.embedded));
+    if (op >= 0xB0 && op <= 0xBF) return bit(x.embedded);
+    return 0;
+}
+
+inline bool writes_flags(const XInst& x) {
+    if (x.vex) return (x.map == 1 && x.pp == 0 && (x.opc == 0x2E || x.opc == 0x2F)) || (x.map == 2 && x.pp == 0 && (x.opc == 0xF2 || x.opc == 0xF5));
+    const uint8_t op = x.op;
+    if (x.two_byte) return x.op2 == 0xAF || x.op2 == 0xB8 || x.op2 == 0xBC || x.op2 == 0xBD;
+    if (op < 0x40 && (op & 7u) <= 5u) return true;
+    switch (op) {
+        case 0x69: case 0x6B: case 0x80: case 0x81: case 0x83: case 0x84: case 0x85: case 0xA8: case 0xA9:
+        case 0xC0: case 0xC1: case 0xD0: case 0xD1: case 0xD2: case 0xD3: return true;
+        case 0xF6: case 0xF7: return x.digit != 2;
+        case 0xFE: case 0xFF: return x.digit <= 1;
+        default: return false;
+    }
+}
+
+// ALU kind of a legacy instruction: 0 add 1 or 2 adc 3 sbb 4 and 5 sub 6 xor 7 cmp, -1 otherwise.
+inline int alu_kind(const XInst& x) {
+    if (x.vex || x.two_byte) return -1;
+    if (x.op < 0x40 && (x.op & 7u) <= 5u) return x.op >> 3;
+    if (x.op == 0x80 || x.op == 0x81 || x.op == 0x83) return x.digit;
+    return -1;
+}
+inline bool is_inc(const XInst& x) { return !x.vex && !x.two_byte && (x.op == 0xFE || x.op == 0xFF) && x.digit == 0; }
+inline bool is_dec(const XInst& x) { return !x.vex && !x.two_byte && (x.op == 0xFE || x.op == 0xFF) && x.digit == 1; }
+inline bool is_shift(const XInst& x) { return !x.vex && !x.two_byte && (x.op == 0xC0 || x.op == 0xC1 || x.op == 0xD0 || x.op == 0xD1 || x.op == 0xD2 || x.op == 0xD3); }
+inline bool is_test(const XInst& x) {
+    return !x.vex && !x.two_byte && (x.op == 0x84 || x.op == 0x85 || x.op == 0xA8 || x.op == 0xA9 || ((x.op == 0xF6 || x.op == 0xF7) && x.digit == 0));
+}
+inline bool is_vex_op(const XInst& x, uint8_t map, uint8_t pp, uint8_t opc) { return x.vex && x.map == map && x.pp == pp && x.opc == opc; }
+
+// =====================================================================================
+// TIER 1 -- symbolic algebra & Higham rounding-depth calculus
+// =====================================================================================
+inline void fail(TierReport& R, std::string code, std::string where, std::string msg) {
+    R.diagnostics.push_back(Diagnostic{std::move(code), std::move(where), std::move(msg)});
+}
+
+// Rounding-depth interpreter over the @wave statements for ONE concrete trip value n.
+// Generic (`wave.for`, SSA ops) and template (`wave.loop`, %acc[0..3], fma_tile4) forms.
+class DepthInterp {
+public:
+    DepthInterp(const UnitModel& M, bool row_mode) : M_(M), row_mode_(row_mode) {}
+
+    // Returns D_wave(n): the maximal number of roundings on any path into the result.
+    std::optional<int64_t> run(int64_t n) {
+        n_ = n;
+        result_.reset();
+        err_.clear();
+        Env env;
+        if (!exec(M_.wave->body, env, nullptr)) return std::nullopt;
+        if (!result_) {
+            err_ = "no wave.return / store.scalar result reached";
+            return std::nullopt;
+        }
+        return result_;
+    }
+    const std::string& error() const { return err_; }
+    std::vector<int64_t> periods;  // loop steps (x unroll) seen while interpreting
+
+private:
+    struct DVal {
+        bool fp = false;
+        int64_t d = 0;
+        std::optional<int64_t> i;
+    };
+    using Env = std::map<std::string, DVal, std::less<>>;
+    const UnitModel& M_;
+    bool row_mode_;
+    int64_t n_ = 0;
+    std::optional<int64_t> result_;
+    std::string err_;
+
+    bool err(std::string m) {
+        if (err_.empty()) err_ = std::move(m);
+        return false;
+    }
+
+    IntEnv int_env(const Env& env) const {
+        IntEnv ie;
+        ie["W"] = 8;
+        ie[M_.trip_name()] = n_;
+        ie["row_len"] = n_;
+        for (const auto& [k, v] : env) {
+            if (v.i) ie[k] = *v.i;
+        }
+        return ie;
+    }
+    std::optional<int64_t> int_of(std::string_view tok, const Env& env) const {
+        auto e = parse_ex(tok);
+        if (!e) return std::nullopt;
+        return eval_int(*e, int_env(env));
+    }
+    std::optional<DVal> val(std::string_view tok, const Env& env) const {
+        tok = trim(tok);
+        if (auto it = env.find(tok); it != env.end()) return it->second;
+        const int pi = M_.param_index(tok);
+        if (pi >= 0) {
+            const Param& p = M_.params[size_t(pi)];
+            if (p.f32) return DVal{true, 0, std::nullopt};
+            if (pi == M_.trip) return DVal{false, 0, n_};
+            return DVal{false, 0, std::nullopt};
+        }
+        if (auto v = int_of(tok, env)) return DVal{false, 0, v};
+        if (tok == "+0.0" || tok == "0.0") return DVal{true, 0, std::nullopt};
+        return std::nullopt;
+    }
+    std::optional<int64_t> dep(std::string_view tok, const Env& env) const {
+        auto v = val(tok, env);
+        if (!v) return std::nullopt;
+        return v->d;
+    }
+    // "%acc[0..3]" -> {"%acc[0]", ..., "%acc[3]"}; plain names -> {name}
+    static std::vector<std::string> expand(std::string_view lhs) {
+        const size_t lb = lhs.find('['), dd = lhs.find("..");
+        if (lb == std::string_view::npos || dd == std::string_view::npos || lhs.back() != ']') return {std::string(lhs)};
+        auto a = tcb_detail::parse_uint(lhs.substr(lb + 1, dd - lb - 1));
+        auto b = tcb_detail::parse_uint(lhs.substr(dd + 2, lhs.size() - dd - 3));
+        if (!a || !b || *b < *a || *b - *a > 64) return {std::string(lhs)};
+        std::vector<std::string> out;
+        for (uint64_t k = *a; k <= *b; ++k) out.push_back(std::format("{}[{}]", lhs.substr(0, lb), k));
+        return out;
+    }
+
+    bool def(const Def& d, Env& env) {
+        const auto& a = d.args;
+        auto need = [&](size_t k) { return a.size() >= k ? true : err(std::format("'{}': expected {} arguments", d.op, k)); };
+        const std::vector<std::string> lhs = expand(d.lhs);
+        auto set_all = [&](DVal v) {
+            for (const auto& l : lhs) env[l] = v;
+            return true;
+        };
+        if (d.op.empty()) {  // "%cnt = 0", "%cnt = %cnt + popcnt(..)" -> integer bookkeeping only
+            if (auto v = int_of(d.rhs, env)) return set_all(DVal{false, 0, v});
+            return set_all(DVal{false, 0, std::nullopt});
+        }
+        const std::string& op = d.op;
+        if (op == "const.f32" || op == "iota" || op == "mask.lt_u32" || op == "mask.all_true" || op == "lane_lt" ||
+            op == "load.vec" || op == "load.masked" || op == "gather" || op == "load" || op == "masked_load" ||
+            op == "broadcast" || op == "ctrl.select" || op == "and") {
+            return set_all(DVal{true, 0, std::nullopt});
+        }
+        if (op == "splat") {
+            if (!a.empty() && (a[0] == "+0.0" || a[0] == "0.0")) return set_all(DVal{true, 0, std::nullopt});
+            auto x = a.empty() ? std::nullopt : dep(a[0], env);
+            return set_all(DVal{true, x.value_or(0), std::nullopt});
+        }
+        if (op == "const.u64") {
+            return set_all(DVal{false, 0, a.empty() ? std::nullopt : int_of(a[0], env)});
+        }
+        if (op == "idx.align_down" || op == "idx.rem") {
+            if (!need(2)) return false;
+            auto x = int_of(a[0], env), k = int_of(a[1], env);
+            std::optional<int64_t> r;
+            if (x && k && *k > 0) r = op == "idx.rem" ? *x % *k : *x - *x % *k;
+            return set_all(DVal{false, 0, r});
+        }
+        if (op == "iadd" || op == "isub") {
+            if (!need(2)) return false;
+            auto x = int_of(a[0], env), y = int_of(a[1], env);
+            std::optional<int64_t> r;
+            if (x && y) r = op == "iadd" ? *x + *y : *x - *y;
+            return set_all(DVal{false, 0, r});
+        }
+        if (op == "load.scalar") {
+            // CSR row model (row mode): row_ptr[r] = 0, row_ptr[r+1] = L for the representative row r = 0.
+            std::optional<int64_t> r;
+            if (row_mode_ && a.size() >= 2) {
+                auto idx = int_of(a[1], env);
+                if (idx) r = *idx == 0 ? 0 : n_;
+            }
+            return set_all(DVal{false, 0, r});
+        }
+        if (op == "fadd" || op == "fsub") {
+            if (!need(2)) return false;
+            auto x = dep(a[0], env), y = dep(a[1], env);
+            if (!x || !y) return err(std::format("'{}': unknown operand", d.rhs));
+            return set_all(DVal{true, std::max(*x, *y) + 1, std::nullopt});
+        }
+        if (op == "fmul") {
+            if (!need(2)) return false;
+            auto x = dep(a[0], env), y = dep(a[1], env);
+            if (!x || !y) return err(std::format("'{}': unknown operand", d.rhs));
+            return set_all(DVal{true, *x + *y + 1, std::nullopt});
+        }
+        if (op == "ffma") {  // ffma(a, b, c) = a*b + c, one rounding
+            if (!need(3)) return false;
+            auto x = dep(a[0], env), y = dep(a[1], env), z = dep(a[2], env);
+            if (!x || !y || !z) return err(std::format("'{}': unknown operand", d.rhs));
+            return set_all(DVal{true, std::max(*x + *y, *z) + 1, std::nullopt});
+        }
+        if (op == "fma") {  // template: fma(acc, x, y) = acc + x*y
+            if (!need(3)) return false;
+            auto x = dep(a[0], env), y = dep(a[1], env), z = dep(a[2], env);
+            return set_all(DVal{true, std::max(x.value_or(0), y.value_or(0) + z.value_or(0)) + 1, std::nullopt});
+        }
+        if (op == "fma_tile4") {  // elementwise over the expanded lhs
+            if (!need(1)) return false;
+            const auto src = expand(a[0]);
+            if (src.size() != lhs.size()) return err("fma_tile4: accumulator arity mismatch");
+            for (size_t k = 0; k < lhs.size(); ++k) {
+                auto x = dep(src[k], env);
+                if (!x) return err("fma_tile4: unknown accumulator");
+                env[lhs[k]] = DVal{true, *x + 1, std::nullopt};
+            }
+            return true;
+        }
+        if (op == "fmin" || op == "fmax") {  // exact (no rounding)
+            if (!need(2)) return false;
+            auto x = dep(a[0], env), y = dep(a[1], env);
+            if (!x || !y) return err(std::format("'{}': unknown operand", d.rhs));
+            return set_all(DVal{true, std::max(*x, *y), std::nullopt});
+        }
+        if (op == "select") {
+            if (!need(3)) return false;
+            auto x = dep(a[1], env), y = dep(a[2], env);
+            if (!x || !y) return err(std::format("'{}': unknown operand", d.rhs));
+            return set_all(DVal{true, std::max(*x, *y), std::nullopt});
+        }
+        if (op == "reduce.add") {  // horizontal pairwise tree over W = 8 lanes
+            if (!need(1)) return false;
+            auto x = dep(a[0], env);
+            if (!x) return err("reduce.add: unknown operand");
+            return set_all(DVal{true, *x + 3, std::nullopt});
+        }
+        if (op == "tree_reduce") {  // over accumulators and then over W = 8 lanes
+            if (!need(1)) return false;
+            const auto src = expand(a[0]);
+            int64_t m = 0;
+            for (const auto& s : src) m = std::max(m, dep(s, env).value_or(0));
+            return set_all(DVal{true, m + ceil_log2(int64_t(src.size())) + 3, std::nullopt});
+        }
+        return err(std::format("Tier 1 has no rounding rule for @wave op '{}'", op));
+    }
+
+    bool loop(const Stmt& s, const LoopHdr& L, Env& env) {
+        const int64_t step = int_of(L.step, env).value_or(0);
+        if (step <= 0) return err(std::format("loop step '{}' is not a positive constant", L.step));
+        periods.push_back(step);
+        periods.push_back(step * int64_t(L.unroll));
+        if (L.while_form) return err("while-form wave.loop has no closed-form trip count for the depth calculus");
+        auto lbv = int_of(L.lb, env);
+        auto ubv = int_of(L.ub, env);
+        if (L.lb == L.iv) lbv = env.count(L.iv) && env[L.iv].i ? env[L.iv].i : lbv;
+        // CSR row mode: the outer `wave.for %r = 0 to NRows step 1` is interpreted for one representative row.
+        const bool row_loop = row_mode_ && L.generic && trim(L.ub) == M_.trip_name() && step == 1;
+        if (row_loop) {
+            Env body = env;
+            body[L.iv] = DVal{false, 0, int64_t(0)};
+            for (const auto& [it, init] : L.iters) {
+                auto v = val(init, env);
+                if (!v) return err(std::format("iter init '{}' unknown", init));
+                body[it] = *v;
+            }
+            std::vector<DVal> ys;
+            if (!exec(s.body, body, &ys)) return false;
+            for (size_t k = 0; k < L.results.size() && k < ys.size(); ++k) env[L.results[k]] = ys[k];
+            return true;
+        }
+        if (!lbv || !ubv) return err(std::format("loop bounds '{}' .. '{}' are not computable", L.lb, L.ub));
+        const int64_t T = *ubv > *lbv ? (*ubv - *lbv + step - 1) / step : 0;
+        const int64_t U = int64_t(L.unroll);
+        if (L.generic) {
+            // Generic SSA loop: iter chains evaluated at two probe depths -> affine slope.
+            auto probe = [&](int64_t x, std::vector<DVal>& ys) {
+                Env body = env;
+                body[L.iv] = DVal{false, 0, std::nullopt};
+                for (const auto& [it, init] : L.iters) {
+                    auto v = val(init, env);
+                    if (!v) return err(std::format("iter init '{}' unknown", init));
+                    body[it] = DVal{v->fp, v->fp ? x : 0, std::nullopt};
+                }
+                return exec(s.body, body, &ys);
+            };
+            std::vector<DVal> y0, y1;
+            if (!probe(0, y0) || !probe(1000, y1)) return false;
+            for (size_t k = 0; k < L.iters.size(); ++k) {
+                auto init = val(L.iters[k].second, env);
+                if (!init) return err("iter init unknown");
+                DVal out = *init;
+                if (init->fp) {
+                    if (k >= y0.size() || k >= y1.size()) return err("wave.yield arity mismatch");
+                    const int64_t delta = y0[k].d;
+                    int64_t fin = 0;
+                    if (y1[k].d == 1000 + delta) {  // accumulator chain: +delta per trip
+                        fin = U > 1 ? init->d + (T / U) * delta + ceil_log2(U) + (T % U) * delta : init->d + T * delta;
+                    } else if (y1[k].d == y0[k].d) {  // independent of the carried value
+                        fin = std::max(init->d, delta);
+                    } else {
+                        return err("non-affine accumulator chain");
+                    }
+                    out.d = fin;
+                } else {
+                    out.i.reset();
+                }
+                if (k < L.results.size()) env[L.results[k]] = out;
+            }
+            if (L.iters.empty()) {  // body evaluated once for completeness (stores have no depth)
+                std::vector<DVal> ys;
+                Env body = env;
+                body[L.iv] = DVal{false, 0, std::nullopt};
+                if (!exec(s.body, body, &ys)) return false;
+            }
+            return true;
+        }
+        // Template wave.loop: %acc updates are += delta per trip.
+        Env before = env;
+        Env body = env;
+        body[L.iv] = DVal{false, 0, std::nullopt};
+        if (!exec(s.body, body, nullptr)) return false;
+        for (auto& [k, v] : body) {
+            auto it = before.find(k);
+            if (it == before.end() || !v.fp) continue;
+            const int64_t delta = v.d - it->second.d;
+            env[k] = DVal{true, it->second.d + T * delta, std::nullopt};
+        }
+        return true;
+    }
+
+    bool exec(const std::vector<Stmt>& body, Env& env, std::vector<DVal>* yields) {
+        for (const Stmt& s : body) {
+            const std::string& h = s.head;
+            if (h.starts_with("proof.") || h.starts_with("hint.") || h.starts_with("regime") || h.starts_with("flush.") ||
+                h.starts_with("carry(") || h.starts_with("drain(")) {
+                continue;
+            }
+            if (auto L = parse_loop(h)) {
+                if (!loop(s, *L, env)) return false;
+                continue;
+            }
+            if (h.starts_with("wave.if(")) {
+                if (!exec(s.body, env, yields)) return false;
+                continue;
+            }
+            if (h.starts_with("wave.yield(")) {
+                if (yields) {
+                    auto c = parse_call(h);
+                    if (!c) return err("bad wave.yield");
+                    for (const auto& a : c->args) {
+                        auto v = val(a, env);
+                        yields->push_back(v.value_or(DVal{}));
+                    }
+                }
+                continue;
+            }
+            if (h.starts_with("wave.return(") || h.starts_with("return ")) {
+                std::string arg;
+                if (h.starts_with("return ")) {
+                    arg = h.substr(7);
+                } else {
+                    auto c = parse_call(h);
+                    if (c && c->args.size() == 1) arg = c->args[0];
+                }
+                if (auto d = parse_def("%__ret = " + arg)) {
+                    Env tmp = env;
+                    if (!d->op.empty()) {
+                        if (!def(*d, tmp)) return false;
+                        if (tmp["%__ret"].fp) result_ = std::max(result_.value_or(0), tmp["%__ret"].d);
+                        else result_ = std::max(result_.value_or(0), int64_t(0));
+                    } else if (auto v = val(arg, env)) {
+                        result_ = std::max(result_.value_or(0), v->fp ? v->d : 0);
+                    } else {
+                        result_ = std::max(result_.value_or(0), int64_t(0));  // integer result (e.g. %cnt + popcnt)
+                    }
+                }
+                continue;
+            }
+            if (h == "wave.return_void") {
+                result_ = std::max(result_.value_or(0), int64_t(0));
+                continue;
+            }
+            if (h.starts_with("store.scalar(")) {
+                auto c = parse_call(h, true);
+                if (c && c->args.size() == 3) {
+                    auto v = dep(c->args[2], env);
+                    result_ = std::max(result_.value_or(0), v.value_or(0));
+                }
+                continue;
+            }
+            if (h.starts_with("store") || h.starts_with("masked_store(")) continue;
+            if (auto d = parse_def(h)) {
+                if (!def(*d, env)) return false;
+                continue;
+            }
+            return err(std::format("Tier 1 cannot interpret @wave statement '{}'", h));
+        }
+        return true;
+    }
+};
+
+inline std::optional<std::string> find_gamma(const std::vector<std::string>& ensures) {
+    for (const std::string& e : ensures) {
+        const size_t g = e.find("gamma_f32(");
+        if (g == std::string::npos) continue;
+        int depth = 0;
+        for (size_t i = g + 9; i < e.size(); ++i) {
+            if (e[i] == '(') ++depth;
+            if (e[i] == ')' && --depth == 0) return e.substr(g + 10, i - g - 10);
+        }
+    }
+    return std::nullopt;
+}
+
+// Renders the expression tree of an SSA value in @axiom vocabulary (strict tree isomorphism).
+inline std::string render_value(const std::map<std::string, Def, std::less<>>& defs, const UnitModel& M, std::string_view v,
+                                int depth = 0) {
+    v = trim(v);
+    if (depth > 32) return "?";
+    if (M.param_index(v) >= 0) return std::string(v);
+    auto it = defs.find(v);
+    if (it == defs.end()) return std::string(v);
+    const Def& d = it->second;
+    if (d.op == "splat" && d.args.size() == 1) return render_value(defs, M, d.args[0], depth + 1);
+    if ((d.op == "load.vec" || d.op == "load.masked") && d.args.size() >= 2) return d.args[0] + "[i]";
+    if (d.op == "ffma" && d.args.size() == 3) {
+        return "fma(" + render_value(defs, M, d.args[0], depth + 1) + ", " + render_value(defs, M, d.args[1], depth + 1) + ", " +
+               render_value(defs, M, d.args[2], depth + 1) + ")";
+    }
+    static const std::map<std::string, std::string, std::less<>> kBin = {
+        {"fadd", "+"}, {"fsub", "-"}, {"fmul", "*"}};
+    if (auto b = kBin.find(d.op); b != kBin.end() && d.args.size() == 2) {
+        return "(" + render_value(defs, M, d.args[0], depth + 1) + " " + b->second + " " + render_value(defs, M, d.args[1], depth + 1) + ")";
+    }
+    if ((d.op == "fmin" || d.op == "fmax") && d.args.size() == 2) {
+        return d.op + "(" + render_value(defs, M, d.args[0], depth + 1) + ", " + render_value(defs, M, d.args[1], depth + 1) + ")";
+    }
+    return d.op + "(..)";
+}
+
+inline void tier1_compaction(TierReport& R) {
+    // Machine model of one 8-lane block: out[cnt + k] = s[lut[m][k]] for k < popcnt(m).
+    const auto& lut = abi::kRodata.compress_lut;
+    auto block = [&](uint32_t m, uint32_t lane_base, std::vector<uint32_t>& out) {
+        const int pc = std::popcount(m & 0xFFu);
+        for (int k = 0; k < pc; ++k) out.push_back(lane_base + (lut[m & 0xFFu][k] & 7u));
+    };
+    uint64_t checked = 0, bad = 0;
+    std::vector<uint32_t> streamed, whole;
+    for (uint32_t m0 = 0; m0 < 256; ++m0) {
+        for (uint32_t m1 = 0; m1 < 256; ++m1) {
+            streamed.clear();
+            whole.clear();
+            block(m0, 0, streamed);  // compact(s0) ++ compact(s1)
+            block(m1, 8, streamed);
+            const uint32_t m = m0 | (m1 << 8);  // compact(s0 ++ s1): ascending set lanes of the 16-lane mask
+            for (uint32_t l = 0; l < 16; ++l) {
+                if ((m >> l) & 1u) whole.push_back(l);
+            }
+            ++checked;
+            if (streamed != whole) ++bad;
+        }
+    }
+    // masked tail: lanes >= rem are excluded before compaction (m & lane_lt(iota, rem)).
+    uint64_t tail_checked = 0, tail_bad = 0;
+    for (uint32_t rem = 0; rem < 8; ++rem) {
+        for (uint32_t c = 0; c < 256; ++c) {
+            const uint32_t r = (1u << rem) - 1u;
+            streamed.clear();
+            whole.clear();
+            block(c & r, 0, streamed);
+            for (uint32_t l = 0; l < rem; ++l) {
+                if ((c >> l) & 1u) whole.push_back(l);
+            }
+            ++tail_checked;
+            if (streamed != whole) ++tail_bad;
+        }
+    }
+    if (bad || tail_bad) {
+        fail(R, "tier1.compaction_monoid", "rodata.compress_lut",
+             std::format("{} block pairs / {} tails break compact(s0) ++ compact(s1) == compact(s0 ++ s1)", bad, tail_bad));
+        return;
+    }
+    R.proofs.push_back(std::format("stream compaction is a monoid homomorphism: compact(s0) ++ compact(s1) == compact(s0 ++ s1) for all "
+                                   "{} 8+8-lane block-mask pairs (by induction the streamed loop == whole-stream compaction), "
+                                   "masked tail exact for {} (rem, mask) pairs",
+                                   checked, tail_checked));
+    R.obligations += 2;
+}
+
+inline void verify_tier1(const UnitModel& M, std::span<const XInst> X, TierReport& R) {
+    const std::string& mode = M.fp_mode;
+    std::map<std::string, Def, std::less<>> defs;
+    size_t n_ffma = 0, n_reduce = 0, n_cmp_gt = 0;
+    std::vector<std::string> unrolled_fp_acc;
+    walk(M.wave->body, [&](const Stmt& s, size_t) {
+        if (auto d = parse_def(s.head)) {
+            if (!d->op.empty()) defs[d->lhs] = *d;
+            if (d->op == "ffma" || d->op == "fma" || d->op == "fma_tile4") ++n_ffma;
+            if (d->op == "reduce.add" || d->op == "tree_reduce") ++n_reduce;
+        }
+        if (s.head.find("tree_reduce(") != std::string::npos && s.head.starts_with("return ")) ++n_reduce;
+        if (s.head.find("cmp_gt_oq(") != std::string::npos) ++n_cmp_gt;
+        if (auto L = parse_loop(s.head); L && L->unroll > 1) {
+            bool fp_acc = false;
+            for (const auto& [it, init] : L->iters) {
+                (void)it;
+                auto di = defs.find(init);
+                if (di != defs.end() && (di->second.type.find("f32") != std::string::npos)) fp_acc = true;
+            }
+            walk(s.body, [&](const Stmt& b, size_t) {
+                if (auto d = parse_def(b.head); d && (d->op == "fma" || d->op == "fma_tile4") && d->lhs.starts_with("%acc")) fp_acc = true;
+            });
+            if (fp_acc) unrolled_fp_acc.push_back(s.head);
+        }
+    });
+    bool fma_allowed = mode == "bounded_reassoc";
+    for (const auto& e : M.ensures) fma_allowed |= e.find("fma(") != std::string::npos;
+    size_t mc_fma = 0;
+    for (const XInst& x : X) mc_fma += x.mnemonic.starts_with("vfmadd") || x.mnemonic.starts_with("vfmsub") || x.mnemonic.starts_with("vfnmadd");
+
+    if (mode != "strict_ieee" && mode != "bounded_reassoc") {
+        fail(R, "tier1.fp_mode", "@axiom", std::format("fp.mode '{}' is outside the Tier 1 calculus", mode));
+        return;
+    }
+    if (n_ffma && !fma_allowed) {
+        fail(R, "tier1.strict_fma_contraction", "@wave", "ffma under fp.mode(strict_ieee) but @axiom's ensures never states fma()");
+    }
+    if (mc_fma && !fma_allowed) {
+        fail(R, "tier1.strict_fma_contraction", "machine code",
+             std::format("{} vfmadd* instruction(s) contract a*b+c under strict_ieee without an fma() axiom", mc_fma));
+    }
+    if (mode == "strict_ieee") {
+        if (n_reduce) fail(R, "tier1.strict_reassoc", "@wave", "tree reduction reassociates a sum under fp.mode(strict_ieee)");
+        for (const auto& h : unrolled_fp_acc) {
+            fail(R, "tier1.strict_unrolled_reduction", "@wave",
+                 std::format("unroll > 1 on an fp accumulator splits the chain into reassociated partial sums: '{}'", h));
+        }
+        if (R.diagnostics.empty()) {
+            R.proofs.push_back(std::format("fp.mode(strict_ieee): no reassociation (0 tree reductions, 0 unrolled fp accumulators); "
+                                           "FMA contraction {} ({} @wave ffma, {} vfmadd* in code)",
+                                           fma_allowed ? "only where @axiom states fma()" : "absent", n_ffma, mc_fma));
+            ++R.obligations;
+        }
+        // Stored values must be tree-isomorphic to the elementwise ensures clause.
+        for (const auto& e : M.ensures) {
+            if (!e.starts_with("forall(") || e.find(" == ") == std::string::npos || e.find("gamma_f32") != std::string::npos) continue;
+            const size_t colon = e.find(": ");
+            if (colon == std::string::npos || e.back() != ')') continue;
+            const std::string body = e.substr(colon + 2, e.size() - colon - 3);
+            const size_t eq = body.find(" == ");
+            const std::string want_lhs = body.substr(0, eq), want_rhs = body.substr(eq + 4);
+            size_t stores = 0, iso = 0;
+            walk(M.wave->body, [&](const Stmt& s, size_t) {
+                auto c = parse_call(s.head, true);
+                if (!c) return;
+                const std::string base = c->name.substr(0, c->name.find('<'));
+                std::string val, region;
+                if (base == "store.vec" && c->args.size() >= 3) {
+                    region = c->args[0];
+                    val = c->args[2];
+                } else if (base == "store.masked" && c->args.size() >= 4) {
+                    region = c->args[0];
+                    val = c->args[3];
+                } else {
+                    return;
+                }
+                ++stores;
+                if (region + "'[i]" == want_lhs && render_value(defs, M, val) == want_rhs) ++iso;
+                else {
+                    fail(R, "tier1.strict_tree_mismatch", s.head,
+                         std::format("stored value {}'[i] = {} is not tree-isomorphic to the ensures clause {} == {}", region,
+                                     render_value(defs, M, val), want_lhs, want_rhs));
+                }
+            });
+            if (stores && iso == stores) {
+                R.proofs.push_back(std::format("strict tree isomorphism: all {} stores realise exactly '{} == {}' (one IEEE rounding each)",
+                                               stores, want_lhs, want_rhs));
+                ++R.obligations;
+            }
+        }
+    }
+    // stream compaction units
+    bool compaction = false;
+    for (const auto& e : M.ensures) compaction |= e.find("stable_compact(") != std::string::npos;
+    if (compaction) tier1_compaction(R);
+    // predicate binding: cmp_gt_oq == vcmpps imm8 0x1E (GT_OQ: ordered, quiet, NaN -> false)
+    size_t vcmp = 0, vcmp_gt = 0;
+    for (const XInst& x : X) {
+        if (is_vex_op(x, 1, 0, 0xC2)) {
+            ++vcmp;
+            vcmp_gt += x.has_imm && x.imm == 0x1E;
+        }
+    }
+    if (vcmp && (n_cmp_gt == 0 || vcmp_gt != vcmp)) {
+        fail(R, "tier1.predicate_binding", "machine code",
+             std::format("{} vcmpps, {} with GT_OQ (0x1E); @wave cmp_gt_oq uses: {}", vcmp, vcmp_gt, n_cmp_gt));
+    } else if (vcmp) {
+        R.proofs.push_back(std::format("predicate binding: @wave cmp_gt_oq == all {} vcmpps imm8 0x1E (GT_OQ: NaN compares false)", vcmp));
+        ++R.obligations;
+    }
+
+    if (mode == "bounded_reassoc") {
+        auto gamma = find_gamma(M.ensures);
+        if (!gamma) {
+            fail(R, "tier1.gamma_missing", "@axiom", "fp.mode(bounded_reassoc) requires a gamma_f32(...) error budget in ensures");
+            return;
+        }
+        auto gex = parse_ex(*gamma);
+        if (!gex) {
+            fail(R, "tier1.gamma_unparsable", "@axiom", std::format("cannot parse gamma_f32({})", *gamma));
+            return;
+        }
+        bool row_mode = false;
+        for (const auto& e : M.ensures) row_mode |= e.starts_with("forall(") && e.find("row_len(") != std::string::npos;
+        DepthInterp DI(M, row_mode);
+        const std::string var = row_mode ? "L = row_len(r)" : M.trip_name();
+        auto d_ax = [&](int64_t n) {
+            IntEnv env{{"W", 8}, {M.trip_name(), n}, {"N", n}, {"row_len", n}};
+            return eval_int(*gex, env);
+        };
+        // common period of every divisor (loop steps x unroll, ceil_div / mod / align_down divisors)
+        auto first = DI.run(0);
+        if (!first) {
+            fail(R, "tier1.depth_interp", "@wave", DI.error());
+            return;
+        }
+        std::vector<int64_t> divs = DI.periods;
+        divs.push_back(8);
+        collect_divisors(*gex, IntEnv{{"W", 8}}, divs);
+        int64_t q = 1;
+        for (int64_t d : divs) {
+            if (d > 0) q = std::lcm(q, d);
+            if (q > 16384) break;
+        }
+        if (q > 16384) {
+            fail(R, "tier1.period", "@wave", std::format("common period {} exceeds the exhaustive residue bound", q));
+            return;
+        }
+        int64_t min_slack = INT64_MAX, dw_inc = 0, da_inc = 0;
+        for (int64_t r = 0; r < q; ++r) {
+            int64_t w[4], a[4];
+            for (int t = 0; t < 4; ++t) {
+                const int64_t n = r + t * q;
+                auto dw = DI.run(n);
+                auto da = d_ax(n);
+                if (!dw || !da) {
+                    fail(R, "tier1.depth_interp", "@wave", dw ? std::format("gamma_f32({}) not evaluable at {}={}", *gamma, var, n) : DI.error());
+                    return;
+                }
+                w[t] = *dw;
+                a[t] = *da;
+                if (w[t] > a[t]) {
+                    fail(R, "tier1.gamma_budget_exceeded", "@axiom ensures",
+                         std::format("D_wave({}={}) = {} roundings > D_axiom = gamma_f32({}) = {}: @axiom promises an impossibly tight bound",
+                                     var, n, w[t], *gamma, a[t]));
+                    return;
+                }
+                min_slack = std::min(min_slack, a[t] - w[t]);
+            }
+            const int64_t iw = w[1] - w[0], ia = a[1] - a[0];
+            if (w[2] - w[1] != iw || w[3] - w[2] != iw || a[2] - a[1] != ia || a[3] - a[2] != ia) {
+                fail(R, "tier1.depth_not_periodic", "@wave", std::format("rounding depth is not affine-periodic with period {} at residue {}", q, r));
+                return;
+            }
+            if (iw > ia) {
+                fail(R, "tier1.gamma_slope", "@axiom ensures",
+                     std::format("D_wave grows by {} per {} elements but gamma_f32({}) only by {}: violated for large {}", iw, q, *gamma, ia, var));
+                return;
+            }
+            dw_inc = iw;
+            da_inc = ia;
+        }
+        auto dw = [&](int64_t n) { return DI.run(n).value_or(-1); };
+        R.proofs.push_back(std::format(
+            "fp.mode(bounded_reassoc): Higham depth over the SSA DAG, D_wave({0}) <= D_axiom = {1} for ALL {0}: exhaustive over "
+            "{2} residues x 4 periods (period {2}), D_wave +{3} vs D_axiom +{4} per period; samples D_wave(0)={5} D_wave(1000)={6} "
+            "D_wave(4096)={7}, min slack {8}",
+            var, *gamma, q, dw_inc, da_inc, dw(0), dw(1000), dw(4096), min_slack));
+        ++R.obligations;
+    }
+}
+
+
+// =====================================================================================
+// TIER 2 -- bit-precise obligations on the built-in AIG + CDCL core
+// =====================================================================================
+struct Tier2 {
+    const UnitModel& M;
+    std::span<const XInst> X;
+    TierReport& R;
+    uint64_t sat_calls = 0, conflicts = 0, decisions = 0, propagations = 0, structural = 0;
+    size_t affine_proven = 0, affine_deferred = 0;
+    std::vector<std::string> deferred_notes;
+
+    void record(const bv::ProofResult& pr, const std::string& what) {
+        ++sat_calls;
+        conflicts += pr.sat.conflicts;
+        decisions += pr.sat.decisions;
+        propagations += pr.sat.propagations;
+        structural += pr.structural ? 1 : 0;
+        if (pr.proven) {
+            R.proofs.push_back(std::format("{}  [{}; {} CNF vars, {} clauses, {} conflicts, {:.0f} us]", what, pr.structural ? "UNSAT by AIG strash" : "UNSAT",
+                                           pr.cnf_vars, pr.cnf_clauses, pr.sat.conflicts, pr.elapsed_us));
+            ++R.obligations;
+            return;
+        }
+        std::string cex;
+        for (const auto& [k, v] : pr.counterexample) cex += std::format(" {}={}", k, v);
+        fail(R, "tier2.counterexample", what, std::format("{}:{}", pr.verdict(), cex.empty() ? " (no model)" : cex));
+    }
+
+    // ---- shift / mask immediates actually present in the code ------------------------
+    std::set<int64_t> shr_imms, and_imms, test_imms;
+    void scan_code() {
+        for (const XInst& x : X) {
+            if (is_shift(x) && x.digit == 5 && x.has_imm) shr_imms.insert(x.imm & 63);
+            if (alu_kind(x) == 4 && x.has_imm) and_imms.insert(x.imm);
+            if (is_test(x) && x.has_imm) test_imms.insert(x.imm);
+        }
+    }
+
+    // ---- (1) loop index partition identities ----------------------------------------
+    std::vector<std::vector<uint64_t>> chains;  // block sizes, descending powers of two
+    void collect_chains() {
+        std::map<std::string, Def, std::less<>> defs;
+        std::vector<uint64_t> tmpl;
+        const std::string N = M.trip_name();
+        for (const Stmt& s : M.wave->body) {
+            if (auto d = parse_def(s.head); d && !d->op.empty()) defs[d->lhs] = *d;
+            auto L = parse_loop(s.head);
+            if (L && L->generic) {
+                auto ub = defs.find(L->ub);
+                auto step = tcb_detail::parse_uint(L->step);
+                if (L->lb == "0" && ub != defs.end() && ub->second.op == "idx.align_down" && ub->second.args.size() == 2 &&
+                    ub->second.args[0] == N && step && is_pow2(*step) && tcb_detail::parse_uint(ub->second.args[1]) == step) {
+                    std::vector<uint64_t> c;
+                    if (L->unroll > 1) c.push_back(*step * L->unroll);
+                    c.push_back(*step);
+                    chains.push_back(c);
+                }
+            } else if (L && !L->while_form) {
+                IntEnv env{{"W", 8}};
+                auto st = parse_ex(L->step);
+                auto sv = st ? eval_int(*st, env) : std::nullopt;
+                if (sv && is_pow2(uint64_t(*sv)) && L->ub.starts_with("align_down(" + N + ", ")) tmpl.push_back(uint64_t(*sv));
+            } else if (s.head.starts_with("wave.if(" + N + " mod (")) {
+                // wave.if(N mod (2*W) >= W): one more W block
+                const size_t ge = s.head.find(">= ");
+                auto e = ge == std::string::npos ? std::nullopt : parse_ex(std::string_view(s.head).substr(ge + 3, s.head.size() - ge - 4));
+                auto v = e ? eval_int(*e, IntEnv{{"W", 8}}) : std::nullopt;
+                if (v && is_pow2(uint64_t(*v))) tmpl.push_back(uint64_t(*v));
+            }
+        }
+        if (!tmpl.empty()) chains.push_back(tmpl);
+    }
+
+    void prove_partition(const std::vector<uint64_t>& c) {
+        for (size_t k = 1; k < c.size(); ++k) {
+            if (c[k] >= c[k - 1] || c[k - 1] % c[k] != 0) {
+                fail(R, "tier2.partition_shape", "@wave", "loop block sizes are not a descending divisor chain");
+                return;
+            }
+        }
+        bv::BvSolver s;
+        const bv::BV n = s.var(M.trip_name(), 64);
+        bv::BV sum = s.mul_const(s.lshr(n, log2u(c[0])), c[0]);
+        std::string text = std::format("({} >> {})*{}", M.trip_name(), log2u(c[0]), c[0]);
+        bool bound = shr_imms.count(int64_t(log2u(c[0]))) != 0;
+        for (size_t k = 1; k < c.size(); ++k) {
+            const uint64_t mask = c[k - 1] / c[k] - 1;
+            sum = s.add(sum, s.mul_const(s.and_(s.lshr(n, log2u(c[k])), bv::BvSolver::constant(mask, 64)), c[k]));
+            text += std::format(" + (({} >> {}) & {})*{}", M.trip_name(), log2u(c[k]), mask, c[k]);
+            bound &= and_imms.count(int64_t(mask)) || test_imms.count(int64_t(c[k])) || mask == 0;
+        }
+        const uint64_t tail = c.back() - 1;
+        sum = s.add(sum, s.and_(n, bv::BvSolver::constant(tail, 64)));
+        text += std::format(" + ({} & {}) == {}", M.trip_name(), tail, M.trip_name());
+        bound &= and_imms.count(int64_t(tail)) || and_imms.count(-int64_t(c.back()));
+        if (!bound) {
+            fail(R, "tier2.partition_unbound", "machine code",
+                 std::format("the code lacks the shift/mask immediates of the decomposition {}", text));
+        }
+        record(bv::bv_prove_equal(s, sum, n, text), std::format("partition {} for all 2^64 {} (code-bound: shr/and/test immediates)", text, M.trip_name()));
+        // tail remainder is a valid lane count
+        bv::BvSolver t;
+        const bv::BV n2 = t.var(M.trip_name(), 64);
+        record(t.prove(t.ult(t.and_(n2, bv::BvSolver::constant(tail, 64)), bv::BvSolver::constant(c.back(), 64))),
+               std::format("tail remainder ({} & {}) < {}", M.trip_name(), tail, c.back()));
+    }
+
+    // CSR row decomposition: k_b + align_down(len, 8) + rem(len, 8) == k_e (u32 row pointers, sealed monotone)
+    void prove_csr_rows() {
+        bool csr = false;
+        walk(M.wave->body, [&](const Stmt& st, size_t) {
+            if (auto d = parse_def(st.head); d && d->op == "isub") csr = true;
+        });
+        if (!csr) return;
+        bv::BvSolver s;
+        const bv::BV kb = s.var("row_ptr[r]", 64), ke = s.var("row_ptr[r+1]", 64);
+        const bv::BV u32max = bv::BvSolver::constant(0xFFFFFFFFull, 64);
+        s.assume(s.ule(kb, ke));
+        s.assume(s.ule(ke, u32max));
+        const bv::BV len = s.sub(ke, kb);
+        const bv::BV len8 = s.and_(len, bv::BvSolver::constant(~uint64_t(7), 64));
+        const bv::BV rem = s.and_(len, bv::BvSolver::constant(7, 64));
+        record(s.prove(s.eq(s.add(s.add(kb, len8), rem), ke)),
+               "CSR row partition row_ptr[r] + align_down(len, 8) + (len & 7) == row_ptr[r+1] (len = row_ptr[r+1] - row_ptr[r], sealed 0 <= row_ptr[r] <= row_ptr[r+1] < 2^32)");
+        record(s.prove(s.ult(rem, bv::BvSolver::constant(8, 64))), "CSR tail k_rem = len & 7 < 8 (one masked vpmaskmovd/vgatherdps block)");
+        // the code computes the inner trip count as ((kb + len8) - kb) >> 3 with a jbe guard: equal to len >> 3
+        const bv::BV k8 = s.add(kb, len8);
+        record(s.prove(s.eq(s.lshr(s.sub(k8, kb), 3), s.lshr(len, 3))),
+               "CSR inner trip count ((k_b + len8) - k_b) >> 3 == len >> 3 (no wrap for sealed u32 row pointers)");
+    }
+
+    // ---- (2) affine_bounds witnesses ------------------------------------------------
+    struct Scope {
+        std::map<std::string, bv::BV, std::less<>> env;
+        std::vector<bv::ALit> assumptions;
+        std::set<std::string, std::less<>> opaque;  // loop-carried template counters without an invariant
+    };
+
+    std::optional<bv::BV> bv_eval(bv::BvSolver& s, const Ex& e, Scope& sc, std::string& why) {
+        auto c64 = [](uint64_t v) { return bv::BvSolver::constant(v, 64); };
+        switch (e.k) {
+            case Ex::K::Num: return c64(e.num);
+            case Ex::K::Sym: {
+                if (e.name == "W") return c64(8);
+                if (sc.opaque.count(e.name)) {
+                    why = std::format("'{}' is a loop-carried counter without an invariant in this scope", e.name);
+                    return std::nullopt;
+                }
+                if (auto it = sc.env.find(e.name); it != sc.env.end()) return it->second;
+                if (e.name == "u64_max") return c64(~uint64_t(0));
+                if (e.name == "u32_max") return c64(0xFFFFFFFFull);
+                if (!e.name.empty() && e.name[0] != '%' && M.param_index(e.name) < 0) {
+                    // free size symbol (e.g. NNZ): fresh u32-bounded variable
+                    bv::BV v = s.var(e.name, 64);
+                    sc.env[e.name] = v;
+                    sc.assumptions.push_back(s.ule(v, c64(0xFFFFFFFFull)));
+                    return v;
+                }
+                why = std::format("unknown symbol '{}'", e.name);
+                return std::nullopt;
+            }
+            case Ex::K::Neg: {
+                auto a = bv_eval(s, e.kids[0], sc, why);
+                if (!a) return std::nullopt;
+                return s.neg(*a);
+            }
+            case Ex::K::Bin: {
+                auto a = bv_eval(s, e.kids[0], sc, why);
+                auto b = bv_eval(s, e.kids[1], sc, why);
+                if (!a || !b) return std::nullopt;
+                if (e.name == "+") return s.add(*a, *b);
+                if (e.name == "-") return s.sub(*a, *b);
+                if (e.name == "*") return s.mul(*a, *b);
+                auto kc = eval_int(e.kids[1], IntEnv{{"W", 8}});
+                if ((e.name == "/" || e.name == "mod") && kc && *kc > 0 && is_pow2(uint64_t(*kc))) {
+                    return e.name == "/" ? s.lshr(*a, log2u(uint64_t(*kc))) : s.and_(*a, c64(uint64_t(*kc) - 1));
+                }
+                why = std::format("operator '{}' outside the QF_BV fragment", e.name);
+                return std::nullopt;
+            }
+            case Ex::K::Call: {
+                if (e.name == "align_down" && e.kids.size() == 2) {
+                    auto a = bv_eval(s, e.kids[0], sc, why);
+                    auto kc = eval_int(e.kids[1], IntEnv{{"W", 8}});
+                    if (a && kc && *kc > 0 && is_pow2(uint64_t(*kc))) return s.and_(*a, c64(~(uint64_t(*kc) - 1)));
+                }
+                why = std::format("call '{}' outside the QF_BV fragment", e.name);
+                return std::nullopt;
+            }
+        }
+        return std::nullopt;
+    }
+
+    std::optional<bv::ALit> bv_cond(bv::BvSolver& s, const Ex& e, Scope& sc, std::string& why) {
+        if (e.k != Ex::K::Bin) {
+            why = "not a comparison";
+            return std::nullopt;
+        }
+        auto a = bv_eval(s, e.kids[0], sc, why);
+        auto b = bv_eval(s, e.kids[1], sc, why);
+        if (!a || !b) return std::nullopt;
+        if (e.name == "<") return s.ult(*a, *b);
+        if (e.name == "<=") return s.ule(*a, *b);
+        if (e.name == ">") return s.ugt(*a, *b);
+        if (e.name == ">=") return s.uge(*a, *b);
+        if (e.name == "==") return s.eq(*a, *b);
+        why = "not a comparison";
+        return std::nullopt;
+    }
+
+    // lane-mask definitions: %m -> (bound expression text) for mask.lt_u32(%io, %rem) / lane_lt(iota<W>, X)
+    std::map<std::string, std::string, std::less<>> lane_masks;
+
+    void prove_witness(bv::BvSolver& s, Scope& sc, const std::string& text, const std::string& where) {
+        std::string why;
+        auto e = parse_ex(text);
+        if (!e) {
+            ++affine_deferred;
+            deferred_notes.push_back(std::format("{} (unparsable)", text));
+            return;
+        }
+        Scope local = sc;
+        // masked(%m, E) < B : for every lane l < 8 with l < rem(%m): E[lane := l] < B
+        if (e->k == Ex::K::Bin && e->kids[0].k == Ex::K::Call && e->kids[0].name == "masked" && e->kids[0].kids.size() == 2) {
+            const Ex& mref = e->kids[0].kids[0];
+            auto lm = lane_masks.find(mref.name);
+            if (mref.k != Ex::K::Sym || lm == lane_masks.end()) {
+                ++affine_deferred;
+                deferred_notes.push_back(std::format("{} (mask '{}' is not a lane_lt/mask.lt_u32 tail mask)", text, mref.name));
+                return;
+            }
+            auto remx = parse_ex(lm->second);
+            auto rem = remx ? bv_eval(s, *remx, local, why) : std::nullopt;
+            if (!rem) {
+                ++affine_deferred;
+                deferred_notes.push_back(std::format("{} ({})", text, why));
+                return;
+            }
+            const bv::BV lane = s.var("lane", 64);
+            local.env["lane"] = lane;
+            local.assumptions.push_back(s.ult(lane, bv::BvSolver::constant(8, 64)));
+            local.assumptions.push_back(s.ult(lane, *rem));
+            Ex cmp = *e;
+            cmp.kids[0] = e->kids[0].kids[1];
+            auto c = bv_cond(s, cmp, local, why);
+            if (!c) {
+                ++affine_deferred;
+                deferred_notes.push_back(std::format("{} ({})", text, why));
+                return;
+            }
+            s.clear_assumptions();
+            for (auto a : local.assumptions) s.assume(a);
+            ++affine_proven;
+            record(s.prove(*c), std::format("affine witness {}  @ {}", text, where));
+            return;
+        }
+        auto c = bv_cond(s, *e, local, why);
+        if (!c) {
+            ++affine_deferred;
+            deferred_notes.push_back(std::format("{} ({})", text, why));
+            return;
+        }
+        s.clear_assumptions();
+        for (auto a : local.assumptions) s.assume(a);
+        ++affine_proven;
+        record(s.prove(*c), std::format("affine witness {}  @ {}", text, where));
+    }
+
+    std::map<std::string, uint64_t, std::less<>> iv_align;  // induction variable -> power of two its final value is a multiple of
+
+    static std::set<std::string, std::less<>> reassigned_in(const std::vector<Stmt>& body) {
+        std::set<std::string, std::less<>> out;
+        walk(body, [&](const Stmt& b, size_t) {
+            if (auto d = parse_def(b.head); d && d->type.empty()) out.insert(d->lhs);
+        });
+        return out;
+    }
+
+    void affine_block(bv::BvSolver& s, const std::vector<Stmt>& body, Scope& sc, const std::string& where,
+                      const std::vector<std::pair<size_t, std::string>>* yield_to_iter) {
+        auto c64 = [](uint64_t v) { return bv::BvSolver::constant(v, 64); };
+        for (const Stmt& st : body) {
+            const std::string& h = st.head;
+            if (h.starts_with("proof.affine_bounds(") && h.back() == ')') {
+                prove_witness(s, sc, h.substr(20, h.size() - 21), where);
+                continue;
+            }
+            if (h.starts_with("proof.invariant(") && h.back() == ')') {
+                // a loop invariant witness constrains the loop-carried counters it names
+                std::string why;
+                if (auto e = parse_ex(std::string_view(h).substr(16, h.size() - 17))) {
+                    Scope probe = sc;
+                    for (const auto& name : tcb_detail::ident_tokens(h)) probe.opaque.erase("%" + name);
+                    if (auto c = bv_cond(s, *e, probe, why)) {
+                        probe.assumptions.push_back(*c);
+                        sc = probe;
+                    }
+                }
+                continue;
+            }
+            if (auto L = parse_loop(h)) {
+                Scope in = sc;
+                std::string why;
+                const std::string lw = std::format("{} loop {}", where.empty() ? "@wave" : where, L->iv);
+                bv::BV iv;
+                const bv::BV k = s.var(L->iv + ".k", 64);
+                auto stx = parse_ex(L->step);
+                auto stepv = stx ? eval_int(*stx, IntEnv{{"W", 8}}) : std::nullopt;
+                if (!stepv || *stepv <= 0) {
+                    affine_block_opaque(st, in);
+                    continue;
+                }
+                // loop-carried values: iter names / template counters become fresh symbols
+                std::vector<std::pair<size_t, std::string>> y2i;
+                for (size_t q = 0; q < L->iters.size(); ++q) {
+                    in.env[L->iters[q].first] = s.var(L->iters[q].first, 64);
+                    y2i.emplace_back(q, L->iters[q].first);
+                }
+                const auto carried = reassigned_in(st.body);
+                for (const auto& name : carried) {
+                    in.env[name] = s.var(name, 64);
+                    in.opaque.insert(name);
+                }
+                if (L->while_form) {
+                    // wave.loop %i = LB .. while(cond) step S: i = LB + S*k with i <= N maintained by cond >= S
+                    auto lbx = parse_ex(L->lb == L->iv ? "0" : L->lb);
+                    auto lb = lbx ? bv_eval(s, *lbx, in, why) : std::nullopt;
+                    if (!lb) {
+                        affine_block_opaque(st, in);
+                        continue;
+                    }
+                    iv = s.add(*lb, s.mul_const(k, uint64_t(*stepv)));
+                    in.env[L->iv] = iv;
+                    iv_align[L->iv] = uint64_t(*stepv) & (~uint64_t(*stepv) + 1);
+                    in.assumptions.push_back(s.ult(k, c64(uint64_t(1) << 40)));
+                    auto cx = parse_ex(L->while_cond);
+                    auto cond = cx ? bv_cond(s, *cx, in, why) : std::nullopt;
+                    if (!cond) {
+                        affine_block_opaque(st, in);
+                        continue;
+                    }
+                    const bv::BV n = in.env[M.trip_name()];
+                    in.assumptions.push_back(s.ule(iv, n));
+                    in.assumptions.push_back(*cond);
+                    // inductive obligation: the while condition keeps i <= N for the next tile
+                    {
+                        s.clear_assumptions();
+                        for (auto a : in.assumptions) s.assume(a);
+                        record(s.prove(s.ule(s.add(iv, c64(uint64_t(*stepv))), n)),
+                               std::format("while-loop induction {} <= {} ({} and step {}) @ {}", L->iv, M.trip_name(), L->while_cond, *stepv, lw));
+                    }
+                } else {
+                    auto lbx = parse_ex(L->lb == L->iv ? "0" : L->lb);
+                    auto ubx = parse_ex(L->ub);
+                    auto lb = lbx ? bv_eval(s, *lbx, in, why) : std::nullopt;
+                    auto ub = ubx ? bv_eval(s, *ubx, in, why) : std::nullopt;
+                    if (!ub || !is_pow2(uint64_t(*stepv))) {
+                        affine_block_opaque(st, in);
+                        continue;
+                    }
+                    if (L->lb == L->iv) {
+                        // continues a previous loop's induction variable: its exit value is a multiple of that loop's step
+                        lb = s.var(L->iv + ".entry", 64);
+                        auto al = iv_align.find(L->iv);
+                        if (al == iv_align.end() || al->second % uint64_t(*stepv) != 0) {
+                            affine_block_opaque(st, in);
+                            continue;
+                        }
+                        in.assumptions.push_back(s.eq(s.and_(*lb, c64(uint64_t(*stepv) - 1)), c64(0)));
+                    }
+                    if (!lb) {
+                        affine_block_opaque(st, in);
+                        continue;
+                    }
+                    if (L->lb == "0") iv_align[L->iv] = uint64_t(*stepv);
+                    // domain: lb <= ub, k < ceil((ub - lb) / step), iv = lb + step*k
+                    const unsigned sh = log2u(uint64_t(*stepv));
+                    const bv::BV trips = s.lshr(s.add(s.sub(*ub, *lb), c64(uint64_t(*stepv) - 1)), sh);
+                    in.assumptions.push_back(s.ule(*lb, *ub));
+                    in.assumptions.push_back(s.ult(s.sub(*ub, *lb), c64(~uint64_t(0) - uint64_t(*stepv))));
+                    in.assumptions.push_back(s.ult(k, trips));
+                    iv = s.add(*lb, s.shl(k, sh));
+                    in.env[L->iv] = iv;
+                }
+                affine_block(s, st.body, in, lw, &y2i);
+                // results of a generic loop and every counter it re-assigns are opaque after it
+                for (const auto& r : L->results) sc.env[r] = s.var(r, 64);
+                for (const auto& name : carried) {
+                    sc.env[name] = s.var(name, 64);
+                    sc.opaque.insert(name);
+                }
+                continue;
+            }
+            if (h.starts_with("wave.if(") && h.back() == ')') {
+                Scope in = sc;
+                std::string why;
+                if (auto e = parse_ex(std::string_view(h).substr(8, h.size() - 9))) {
+                    if (auto c = bv_cond(s, *e, in, why)) in.assumptions.push_back(*c);
+                }
+                affine_block(s, st.body, in, where + " / wave.if", nullptr);
+                for (const auto& name : reassigned_in(st.body)) {
+                    sc.env[name] = s.var(name, 64);
+                    sc.opaque.insert(name);
+                }
+                continue;
+            }
+            if (h.starts_with("hint.") || h.starts_with("flush.")) {
+                // conditional hint / flush blocks: their witnesses mention regime-specific counters
+                for (const Stmt& b : st.body) {
+                    if (b.head.starts_with("proof.affine_bounds(")) {
+                        ++affine_deferred;
+                        deferred_notes.push_back(std::format("{} (inside {})", b.head, h.substr(0, h.find('('))));
+                    }
+                }
+                continue;
+            }
+            if (h.starts_with("wave.yield(") && yield_to_iter) {
+                continue;
+            }
+            auto d = parse_def(h);
+            if (!d) continue;
+            const auto& a = d->args;
+            std::string why;
+            auto arg = [&](size_t i) -> std::optional<bv::BV> {
+                if (i >= a.size()) return std::nullopt;
+                auto e = parse_ex(a[i]);
+                return e ? bv_eval(s, *e, sc, why) : std::nullopt;
+            };
+            if (d->op == "mask.lt_u32" && a.size() == 2) {
+                lane_masks[d->lhs] = a[1];
+            } else if (d->op == "lane_lt" && a.size() == 2 && a[0].starts_with("iota<")) {
+                lane_masks[d->lhs] = a[1];
+            }
+            if (!d->type.empty() && d->type != "u64") continue;  // vector / fp values carry no index algebra
+            std::optional<bv::BV> v;
+            if (d->op == "idx.align_down" || d->op == "idx.rem") {
+                auto x = arg(0);
+                auto kc = a.size() > 1 ? tcb_detail::parse_uint(a[1]) : std::nullopt;
+                if (x && kc && is_pow2(*kc)) v = d->op == "idx.rem" ? s.and_(*x, c64(*kc - 1)) : s.and_(*x, c64(~(*kc - 1)));
+            } else if (d->op == "iadd" || d->op == "isub") {
+                auto x = arg(0), y = arg(1);
+                if (x && y) v = d->op == "iadd" ? s.add(*x, *y) : s.sub(*x, *y);
+            } else if (d->op == "load.scalar") {
+                // sealed csr_ptr<NNZ>: u32 row pointer, monotone, <= NNZ
+                bv::BV r = s.var(d->lhs, 64);
+                sc.assumptions.push_back(s.ule(r, c64(0xFFFFFFFFull)));
+                if (auto nnz = sc.env.find("NNZ"); nnz != sc.env.end()) sc.assumptions.push_back(s.ule(r, nnz->second));
+                else {
+                    bv::BV nn = s.var("NNZ", 64);
+                    sc.env["NNZ"] = nn;
+                    sc.assumptions.push_back(s.ule(nn, c64(0xFFFFFFFFull)));
+                    sc.assumptions.push_back(s.ule(r, nn));
+                }
+                // the loop yields this value as the next iteration's row start: row_ptr[r] <= row_ptr[r+1]
+                if (yield_to_iter) {
+                    for (const Stmt& st2 : body) {
+                        if (!st2.head.starts_with("wave.yield(")) continue;
+                        auto yc = parse_call(st2.head);
+                        if (!yc) continue;
+                        for (size_t q = 0; q < yc->args.size(); ++q) {
+                            if (yc->args[q] != d->lhs) continue;
+                            for (const auto& [qi, name] : *yield_to_iter) {
+                                if (qi != q) continue;
+                                const bv::BV prev = sc.env[name];
+                                sc.assumptions.push_back(s.ule(prev, r));
+                                sc.assumptions.push_back(s.ule(prev, c64(0xFFFFFFFFull)));
+                            }
+                        }
+                    }
+                }
+                v = r;
+            } else if (d->op.empty()) {
+                if (sc.opaque.count(d->lhs) == 0) {
+                    auto e = parse_ex(d->rhs);
+                    if (e) v = bv_eval(s, *e, sc, why);
+                }
+            } else if (d->op == "const.u64") {
+                v = arg(0);
+            }
+            if (v) sc.env[d->lhs] = *v;
+            else sc.env[d->lhs] = s.var(d->lhs, 64);
+        }
+    }
+    void affine_block_opaque(const Stmt& st, Scope&) {
+        walk(st.body, [&](const Stmt& b, size_t) {
+            if (b.head.starts_with("proof.affine_bounds(")) {
+                ++affine_deferred;
+                deferred_notes.push_back(std::format("{} (loop domain outside the fragment)", b.head));
+            }
+        });
+    }
+
+    void prove_affine() {
+        bv::BvSolver s;
+        Scope sc;
+        auto c64 = [](uint64_t v) { return bv::BvSolver::constant(v, 64); };
+        for (size_t i = 0; i < M.params.size(); ++i) {
+            const Param& p = M.params[i];
+            if (p.u64) sc.env[p.name] = s.var(p.name, 64);
+        }
+        // req proof.size(X <= u64_max / 4) / (X <= u32_max)
+        for (const std::string& req : M.size_reqs) {
+            std::string why;
+            if (auto e = parse_ex(req)) {
+                if (auto c = bv_cond(s, *e, sc, why)) sc.assumptions.push_back(*c);
+            }
+        }
+        if (M.trip >= 0 && !sc.env.count(M.trip_name())) sc.env[M.trip_name()] = s.var(M.trip_name(), 64);
+        (void)c64;
+        affine_block(s, M.wave->body, sc, "@wave", nullptr);
+    }
+
+    // ---- (3) SIMD tail-mask equivalence --------------------------------------------
+    void prove_tail_mask() {
+        bool uses = false;
+        walk(M.wave->body, [&](const Stmt& st, size_t) {
+            uses |= st.head.find("mask.lt_u32(") != std::string::npos || st.head.find("lane_lt(") != std::string::npos;
+        });
+        if (!uses) return;
+        size_t vpcmpgtd = 0;
+        for (const XInst& x : X) vpcmpgtd += is_vex_op(x, 1, 1, 0x66);
+        if (vpcmpgtd == 0) {
+            fail(R, "tier2.tail_mask_unbound", "machine code", "@wave builds a lane mask but the code has no vpcmpgtd");
+            return;
+        }
+        if (!verify_rodata(abi::kRodata)) {
+            fail(R, "tier2.rodata", "rodata", "rodata.lane_iota / compress_lut are not canonical");
+            return;
+        }
+        // symbolic: vpcmpgtd(broadcast(rem), iota)[l] = (int32)rem > (int32)l  <=>  l < rem   (rem in 0..8, l in 0..7)
+        bv::BvSolver s;
+        const bv::BV rem = s.var("rem", 32), lane = s.var("lane", 32);
+        s.assume(s.ule(rem, bv::BvSolver::constant(8, 32)));
+        s.assume(s.ult(lane, bv::BvSolver::constant(8, 32)));
+        const bv::ALit gt = s.slt(lane, rem);
+        const bv::BV mask_lane = s.ite(gt, bv::BvSolver::constant(0xFFFFFFFFull, 32), bv::BvSolver::constant(0, 32));
+        record(s.prove(s.eq(bv::BV{mask_lane.back()}, bv::BV{s.ult(lane, rem)})),
+               "tail mask: MSB(vpcmpgtd(broadcast(rem), iota))[lane] == (lane < rem) for all rem in 0..8, lane in 0..7");
+        record(s.prove(s.implies(a_not_(s.ult(lane, rem)), s.eq(mask_lane, bv::BvSolver::constant(0, 32)))),
+               "tail mask: masked-off lanes (lane >= rem) are exactly 0x00000000 (vmaskmovps / vpmaskmovd never touch them)");
+        // exhaustive against the real rodata.lane_iota
+        size_t bad = 0;
+        for (int32_t r = 0; r <= 8; ++r) {
+            for (int l = 0; l < 8; ++l) {
+                const int32_t io = abi::kRodata.lane_iota[l];
+                const uint32_t m = r > io ? 0xFFFFFFFFu : 0u;
+                if (((m >> 31) != 0) != (l < r) || (l >= r && m != 0)) ++bad;
+            }
+        }
+        if (bad) fail(R, "tier2.tail_mask", "rodata.lane_iota", std::format("{} (rem, lane) pairs disagree", bad));
+        else {
+            R.proofs.push_back(std::format("tail mask exhaustive: 9 x 8 (rem, lane) pairs against rodata.lane_iota, {} vpcmpgtd in code", vpcmpgtd));
+            ++R.obligations;
+        }
+    }
+    static bv::ALit a_not_(bv::ALit a) { return bv::a_not(a); }
+
+    // ---- (4) rodata.compress_lut: all 256 masks ------------------------------------
+    void prove_lut() {
+        size_t vpermps = 0, vpmovzx = 0, vpmovzx_bound = 0;
+        for (const XInst& x : X) {
+            vpermps += is_vex_op(x, 2, 1, 0x16);
+            if (is_vex_op(x, 2, 1, 0x31)) {
+                ++vpmovzx;
+                vpmovzx_bound += x.mem && x.m.scale == 8 && x.m.disp == abi::kLutOffset && x.m.index >= 0;
+            }
+        }
+        bool compaction = false;
+        for (const auto& e : M.ensures) compaction |= e.find("stable_compact(") != std::string::npos;
+        if (!compaction && vpermps == 0) return;
+        if (vpmovzx != vpmovzx_bound) {
+            fail(R, "tier2.lut_addressing", "machine code",
+                 std::format("{} of {} vpmovzxbd do not address rodata.compress_lut as [base + mask*8 + 0x{:x}]", vpmovzx - vpmovzx_bound,
+                             vpmovzx, abi::kLutOffset));
+        }
+        size_t bad = 0;
+        for (uint32_t m = 0; m < 256; ++m) {
+            const int pc = std::popcount(m);
+            std::array<uint32_t, 8> in{}, out{};
+            for (uint32_t l = 0; l < 8; ++l) in[l] = 100 + l;  // symbolic lane identities
+            for (int k = 0; k < 8; ++k) out[size_t(k)] = in[abi::kRodata.compress_lut[m][k] & 7u];  // vpermps by zero-extended LUT bytes
+            int k = 0;
+            for (uint32_t l = 0; l < 8; ++l) {
+                if ((m >> l) & 1u) {
+                    if (out[size_t(k)] != in[l] || abi::kRodata.compress_lut[m][k] != l) ++bad;
+                    ++k;
+                }
+            }
+            if (k != pc) ++bad;
+            for (; k < 8; ++k) bad += abi::kRodata.compress_lut[m][k] != 0;
+        }
+        if (bad) {
+            fail(R, "tier2.compress_lut", "rodata.compress_lut", std::format("{} lane mismatches over 256 masks", bad));
+            return;
+        }
+        R.proofs.push_back(std::format("rodata.compress_lut exhaustive: all 256 masks give stable ascending lane indices, exact popcnt length, "
+                                       "zero fill; {} vpermps, {} vpmovzxbd bound to [lut + mask*8 + 0x{:x}]",
+                                       vpermps, vpmovzx, abi::kLutOffset));
+        ++R.obligations;
+        // symbolic: the output cursor advance (lea out, [out + popcnt*4]) never exceeds one block
+        bv::BvSolver s;
+        const bv::BV m = s.var("mask", 8);
+        record(s.prove(s.ule(s.popcount(m, 8), bv::BvSolver::constant(8, 8))), "popcnt(mask) <= 8: the compaction cursor advances by at most one block");
+    }
+
+    // ---- (5) straight-line congruence closure of horizontal reductions -------------
+    struct Terms {
+        std::map<std::tuple<int, int, int>, int> table;
+        std::vector<std::tuple<int, int, int>> nodes;  // (op, a, b): op 0 leaf(a), 1 add, 2 opaque(a)
+        int mk(int op, int a, int b) {
+            if (op == 1 && a > b) std::swap(a, b);  // fp add is commutative (IEEE 754: a+b == b+a exactly)
+            const auto key = std::make_tuple(op, a, b);
+            if (auto it = table.find(key); it != table.end()) return it->second;
+            nodes.push_back(key);
+            const int id = int(nodes.size() - 1);
+            table.emplace(key, id);
+            return id;
+        }
+        void leaves(int t, std::array<int, 8>& cnt, int& foreign) const {
+            const auto [op, a, b] = nodes[size_t(t)];
+            if (op == 0) {
+                if (a >= 0 && a < 8) ++cnt[size_t(a)];
+                else ++foreign;
+            } else if (op == 1) {
+                leaves(a, cnt, foreign);
+                leaves(b, cnt, foreign);
+            } else {
+                ++foreign;
+            }
+        }
+    };
+
+    void prove_reductions() {
+        size_t reduce_ops = 0;
+        walk(M.wave->body, [&](const Stmt& st, size_t) {
+            reduce_ops += st.head.find("reduce.add(") != std::string::npos || st.head.find("tree_reduce(") != std::string::npos;
+        });
+        size_t windows = 0;
+        for (size_t i = 0; i < X.size(); ++i) {
+            const XInst& x0 = X[i];
+            if (!is_vex_op(x0, 3, 1, 0x19) || x0.mem || !x0.has_imm || (x0.imm & 1) != 1) continue;
+            Terms T;
+            int opaque_id = 1000;
+            std::array<std::array<int, 8>, 16> v{};
+            for (auto& r : v) {
+                for (auto& l : r) l = T.mk(2, opaque_id++, 0);
+            }
+            const int src = x0.reg;
+            for (int l = 0; l < 8; ++l) v[size_t(src)][size_t(l)] = T.mk(0, l, 0);
+            int result_reg = -1;
+            bool broken = false;
+            size_t j = i;
+            for (; j < X.size(); ++j) {
+                const XInst& x = X[j];
+                if (x.flow != Flow::Seq) break;
+                if (is_vex_op(x, 3, 1, 0x19) && !x.mem) {  // vextractf128 xmm(rm), ymm(reg), imm
+                    const int h = int(x.imm & 1);
+                    std::array<int, 8> d{};
+                    for (int l = 0; l < 4; ++l) d[size_t(l)] = v[size_t(x.reg)][size_t(4 * h + l)];
+                    for (int l = 4; l < 8; ++l) d[size_t(l)] = T.mk(2, opaque_id++, 0);
+                    v[size_t(x.rm)] = d;
+                } else if (is_vex_op(x, 1, 0, 0x58) && !x.mem && !x.L) {  // vaddps xmm
+                    std::array<int, 8> d{};
+                    for (int l = 0; l < 4; ++l) d[size_t(l)] = T.mk(1, v[size_t(x.vvvv)][size_t(l)], v[size_t(x.rm)][size_t(l)]);
+                    for (int l = 4; l < 8; ++l) d[size_t(l)] = T.mk(2, opaque_id++, 0);
+                    v[size_t(x.reg)] = d;
+                } else if (is_vex_op(x, 1, 0, 0xC6) && !x.mem && !x.L) {  // vshufps xmm
+                    const int im = int(x.imm);
+                    std::array<int, 8> d{};
+                    d[0] = v[size_t(x.vvvv)][size_t(im & 3)];
+                    d[1] = v[size_t(x.vvvv)][size_t((im >> 2) & 3)];
+                    d[2] = v[size_t(x.rm)][size_t((im >> 4) & 3)];
+                    d[3] = v[size_t(x.rm)][size_t((im >> 6) & 3)];
+                    for (int l = 4; l < 8; ++l) d[size_t(l)] = T.mk(2, opaque_id++, 0);
+                    v[size_t(x.reg)] = d;
+                } else if (is_vex_op(x, 1, 2, 0x58) && !x.mem) {  // vaddss: lane 0 sum, lanes 1..3 from vvvv
+                    std::array<int, 8> d = v[size_t(x.vvvv)];
+                    d[0] = T.mk(1, v[size_t(x.vvvv)][0], v[size_t(x.rm)][0]);
+                    for (int l = 4; l < 8; ++l) d[size_t(l)] = T.mk(2, opaque_id++, 0);
+                    v[size_t(x.reg)] = d;
+                    result_reg = x.reg;
+                    break;
+                } else {
+                    broken = true;
+                    break;
+                }
+            }
+            ++windows;
+            const std::string where = std::format("pc=0x{:04x}..0x{:04x}", x0.offset, j < X.size() ? X[j].offset : x0.offset);
+            if (broken || result_reg < 0) {
+                fail(R, "tier2.reduction_window", where, "horizontal reduction window is not a straight-line vextractf128/vaddps/vshufps/vaddss block");
+                continue;
+            }
+            // the specified reduce tree: ((v0+v4)+(v2+v6)) + ((v1+v5)+(v3+v7))
+            int h1[4], h2[2];
+            for (int l = 0; l < 4; ++l) h1[l] = T.mk(1, T.mk(0, l, 0), T.mk(0, l + 4, 0));
+            for (int l = 0; l < 2; ++l) h2[l] = T.mk(1, h1[l], h1[l + 2]);
+            const int want = T.mk(1, h2[0], h2[1]);
+            const int got = v[size_t(result_reg)][0];
+            std::array<int, 8> cnt{};
+            int foreign = 0;
+            T.leaves(got, cnt, foreign);
+            const bool once = foreign == 0 && std::all_of(cnt.begin(), cnt.end(), [](int c) { return c == 1; });
+            if (!once || got != want) {
+                fail(R, "tier2.reduction_congruence", where,
+                     std::format("xmm{}[0] is not the specified reduce tree (every lane exactly once: {})", result_reg, once ? "yes" : "NO"));
+                continue;
+            }
+            R.proofs.push_back(std::format("congruence closure {} (QF_UF, fp add commutative): ymm{} lanes 0..7 reduce into xmm{}[0] == "
+                                           "((v0+v4)+(v2+v6))+((v1+v5)+(v3+v7)), every lane exactly once ({} hash-consed terms)",
+                                           where, src, result_reg, T.nodes.size()));
+            ++R.obligations;
+        }
+        if (reduce_ops && windows == 0) {
+            fail(R, "tier2.reduction_missing", "machine code", "@wave reduces horizontally but no vextractf128 reduction window was found");
+        }
+    }
+};
+
+inline void verify_tier2(const UnitModel& M, std::span<const XInst> X, TierReport& R) {
+    Tier2 t{M, X, R};
+    t.scan_code();
+    t.collect_chains();
+    for (const auto& c : t.chains) t.prove_partition(c);
+    t.prove_csr_rows();
+    t.prove_affine();
+    t.prove_tail_mask();
+    t.prove_lut();
+    t.prove_reductions();
+    if (t.affine_proven + t.affine_deferred) {
+        R.proofs.push_back(std::format("affine_bounds witnesses: {} proven bit-precisely, {} outside the QF_BV fragment (kept as TCB-checked witnesses)",
+                                       t.affine_proven, t.affine_deferred));
+    }
+    for (const auto& d : t.deferred_notes) R.proofs.push_back("  deferred: " + d);
+    R.summary = std::format("{} obligations UNSAT ({} SAT calls, {} by AIG strash, {} conflicts, {} decisions, {} propagations)", R.obligations,
+                            t.sat_calls, t.structural, t.conflicts, t.decisions, t.propagations);
+}
+
+
+// =====================================================================================
+// TIER 3 -- inductive loop translation validation on the TCB listing CFG
+// =====================================================================================
+struct Cfg {
+    struct Block {
+        size_t first = 0, last = 0;  // instruction indices (inclusive)
+        std::vector<size_t> succ, pred;
+        bool reachable = false;
+        bool reaches_ret = false;
+    };
+    std::vector<Block> blocks;
+    std::vector<size_t> block_of;  // instruction index -> block
+    std::map<size_t, size_t> index_of_pc;
+    std::vector<std::vector<bool>> dom;  // dom[b][d]: d dominates b
+
+    bool build(std::span<const XInst> X, std::string& err) {
+        for (size_t i = 0; i < X.size(); ++i) index_of_pc[X[i].offset] = i;
+        std::set<size_t> leaders{0};
+        for (size_t i = 0; i < X.size(); ++i) {
+            const XInst& x = X[i];
+            if (x.flow == Flow::Jcc || x.flow == Flow::Jmp) {
+                auto it = index_of_pc.find(size_t(x.target));
+                if (it == index_of_pc.end()) {
+                    err = std::format("branch at pc=0x{:04x} targets a non-boundary", x.offset);
+                    return false;
+                }
+                leaders.insert(it->second);
+            }
+            if (x.flow != Flow::Seq && i + 1 < X.size()) leaders.insert(i + 1);
+        }
+        block_of.assign(X.size(), 0);
+        for (auto it = leaders.begin(); it != leaders.end(); ++it) {
+            auto nx = std::next(it);
+            Block b;
+            b.first = *it;
+            b.last = (nx == leaders.end() ? X.size() : *nx) - 1;
+            for (size_t i = b.first; i <= b.last; ++i) block_of[i] = blocks.size();
+            blocks.push_back(b);
+        }
+        for (size_t bi = 0; bi < blocks.size(); ++bi) {
+            const XInst& x = X[blocks[bi].last];
+            auto add = [&](size_t to) {
+                blocks[bi].succ.push_back(to);
+                blocks[to].pred.push_back(bi);
+            };
+            if (x.flow == Flow::Jcc || x.flow == Flow::Jmp) add(block_of[index_of_pc[size_t(x.target)]]);
+            if ((x.flow == Flow::Jcc || x.flow == Flow::Seq) && blocks[bi].last + 1 < X.size()) add(block_of[blocks[bi].last + 1]);
+            if ((x.flow == Flow::Jcc || x.flow == Flow::Seq) && blocks[bi].last + 1 >= X.size()) {
+                err = "control falls off the end of the unit";
+                return false;
+            }
+        }
+        // reachability
+        std::vector<size_t> stack{0};
+        blocks[0].reachable = true;
+        while (!stack.empty()) {
+            const size_t b = stack.back();
+            stack.pop_back();
+            for (size_t s : blocks[b].succ) {
+                if (!blocks[s].reachable) {
+                    blocks[s].reachable = true;
+                    stack.push_back(s);
+                }
+            }
+        }
+        // dominators (iterative data flow)
+        const size_t n = blocks.size();
+        dom.assign(n, std::vector<bool>(n, true));
+        dom[0].assign(n, false);
+        dom[0][0] = true;
+        for (bool changed = true; changed;) {
+            changed = false;
+            for (size_t b = 1; b < n; ++b) {
+                if (!blocks[b].reachable) continue;
+                std::vector<bool> nd(n, true);
+                bool any = false;
+                for (size_t p : blocks[b].pred) {
+                    if (!blocks[p].reachable) continue;
+                    any = true;
+                    for (size_t k = 0; k < n; ++k) nd[k] = nd[k] && dom[p][k];
+                }
+                if (!any) nd.assign(n, false);
+                nd[b] = true;
+                if (nd != dom[b]) {
+                    dom[b] = std::move(nd);
+                    changed = true;
+                }
+            }
+        }
+        return true;
+    }
+    bool dominates(size_t d, size_t b) const { return dom[b][d]; }
+};
+
+struct NaturalLoop {
+    size_t header = 0;
+    std::vector<size_t> latches;
+    std::set<size_t> body;
+};
+
+// ---- nonzero-on-entry facts (bit r: GPR r nonzero as 64-bit; bit 16+r: low 32 bits nonzero) ----
+inline uint32_t nz_bits(int r, int width) {
+    if (r < 0 || r > 15) return 0;
+    return width == 32 ? ((1u << r) | (1u << (16 + r))) : (1u << r);
+}
+
+// The register whose zero-ness decides ZF for the flag-setting instruction `f`, or -1.
+inline std::pair<int, int> zf_register(const XInst& f) {
+    const int ak = alu_kind(f);
+    if (is_test(f) && !f.mem && (f.op == 0x84 || f.op == 0x85) && f.reg == f.rm) return {f.rm, f.opsize};
+    if (ak >= 0 && ak != 2 && ak != 3 && ak != 7) {
+        if (f.op < 0x40) {
+            const unsigned form = f.op & 7u;
+            if ((form == 0 || form == 1) && !f.mem) return {f.rm, f.opsize};
+            if (form == 2 || form == 3) return {f.reg, f.opsize};
+            if (form == 4 || form == 5) return {0, f.opsize};
+            return {-1, 0};
+        }
+        if (!f.mem) return {f.rm, f.opsize};
+        return {-1, 0};
+    }
+    if (ak == 7 && f.has_imm && f.imm == 0 && !f.mem && f.op != 0x3C && f.op != 0x3D) return {f.rm, f.opsize};
+    if (is_shift(f) && !f.mem && (f.op == 0xD0 || f.op == 0xD1 || (f.has_imm && (f.imm & 63) != 0))) return {f.rm, f.opsize};
+    if ((is_dec(f) || is_inc(f)) && !f.mem) return {f.rm, f.opsize};
+    if (!f.vex && f.two_byte && f.op2 == 0xB8) return {f.reg, f.opsize};  // popcnt: ZF <=> source 0 <=> result 0
+    return {-1, 0};
+}
+
+inline uint32_t nz_transfer(const XInst& x, uint32_t in) {
+    const uint16_t d = gpr_defs(x);
+    for (int r = 0; r < 16; ++r) {
+        if ((d >> r) & 1u) in &= ~nz_bits(r, 32);
+    }
+    // mov r, imm != 0
+    if (!x.vex && !x.two_byte && x.op >= 0xB8 && x.op <= 0xBF && x.imm != 0) {
+        in |= x.W ? nz_bits(x.embedded, 64) | ((x.imm & 0xFFFFFFFFll) ? nz_bits(x.embedded, 32) : 0u) : nz_bits(x.embedded, 32);
+    }
+    if (!x.vex && !x.two_byte && x.op == 0xC7 && !x.mem && x.imm != 0) {
+        in |= x.W ? nz_bits(x.rm, 64) | ((x.imm & 0xFFFFFFFFll) ? nz_bits(x.rm, 32) : 0u) : nz_bits(x.rm, 32);
+    }
+    return in;
+}
+
+// ---- unsigned interval domain over the 16 GPRs (entry facts for ranking counters) ----
+struct Itv {
+    uint64_t lo = 0, hi = ~uint64_t(0);
+    bool operator==(const Itv&) const = default;
+    static Itv k(uint64_t v) { return Itv{v, v}; }
+    bool fits32() const { return hi <= 0xFFFFFFFFull; }
+};
+using IState = std::array<Itv, 16>;
+
+inline Itv itv_hull(const Itv& a, const Itv& b) { return Itv{std::min(a.lo, b.lo), std::max(a.hi, b.hi)}; }
+inline Itv itv_w(const Itv& v, int w) {  // the value of a w-bit result, zero-extended
+    if (w == 64) return v;
+    if (v.fits32()) return v;
+    return Itv{0, 0xFFFFFFFFull};
+}
+inline Itv itv_in(const Itv& v, int w) {  // the w-bit view of a register as an operand
+    if (w == 64 || v.fits32()) return v;
+    return Itv{0, 0xFFFFFFFFull};
+}
+inline Itv itv_add(const Itv& a, int64_t d, int w) {
+    const uint64_t lim = w == 64 ? ~uint64_t(0) : 0xFFFFFFFFull;
+    if (d >= 0) {
+        const uint64_t ud = uint64_t(d);
+        if (a.hi > lim - ud) return Itv{0, lim};
+        return Itv{a.lo + ud, a.hi + ud};
+    }
+    const uint64_t ud = uint64_t(-(d + 1)) + 1;
+    if (a.lo < ud) return Itv{0, lim};
+    return Itv{a.lo - ud, a.hi - ud};
+}
+
+inline void itv_transfer(const XInst& x, IState& s) {
+    const uint16_t defs = gpr_defs(x);
+    const int w = x.opsize;
+    std::optional<std::pair<int, Itv>> r;
+    if (!x.vex && !x.two_byte) {
+        const uint8_t op = x.op;
+        const int ak = alu_kind(x);
+        if (op >= 0xB8 && op <= 0xBF) {
+            r = {x.embedded, Itv::k(x.W ? uint64_t(x.imm) : uint64_t(x.imm) & 0xFFFFFFFFull)};
+        } else if (op == 0xC7 && !x.mem) {
+            r = {x.rm, Itv::k(x.W ? uint64_t(x.imm) : uint64_t(x.imm) & 0xFFFFFFFFull)};
+        } else if (op == 0x89 && !x.mem) {
+            r = {x.rm, itv_w(itv_in(s[size_t(x.reg)], w), w)};
+        } else if (op == 0x8B && !x.mem) {
+            r = {x.reg, itv_w(itv_in(s[size_t(x.rm)], w), w)};
+        } else if ((op == 0x31 || op == 0x33 || op == 0x29 || op == 0x2B) && !x.mem && x.reg == x.rm) {
+            r = {x.rm, Itv::k(0)};
+        } else if (op == 0x8D && x.m.base >= 0 && x.m.index < 0) {
+            r = {x.reg, itv_w(itv_add(itv_in(s[size_t(x.m.base)], w), x.m.disp, w), w)};
+        } else if (is_shift(x) && !x.mem && (x.digit == 5) && (op == 0xC1 || op == 0xD1)) {
+            const unsigned k = op == 0xD1 ? 1u : unsigned(x.imm & (w == 64 ? 63 : 31));
+            const Itv v = itv_in(s[size_t(x.rm)], w);
+            r = {x.rm, Itv{v.lo >> k, v.hi >> k}};
+        } else if (ak == 4 && x.has_imm && !x.mem && x.op >= 0x80) {
+            const Itv v = itv_in(s[size_t(x.rm)], w);
+            const uint64_t m = w == 64 ? uint64_t(x.imm) : uint64_t(x.imm) & 0xFFFFFFFFull;
+            if (x.imm >= 0) {
+                r = {x.rm, Itv{0, std::min(v.hi, m)}};
+            } else if (const uint64_t low = ~m & (w == 64 ? ~uint64_t(0) : 0xFFFFFFFFull); is_pow2(low + 1)) {
+                r = {x.rm, Itv{v.lo & m, v.hi & m}};  // clearing low bits is monotone
+            }
+        } else if ((ak == 0 || ak == 5) && x.has_imm && !x.mem && x.op >= 0x80) {
+            r = {x.rm, itv_add(itv_in(s[size_t(x.rm)], w), ak == 0 ? x.imm : -x.imm, w)};
+        } else if ((is_inc(x) || is_dec(x)) && !x.mem) {
+            r = {x.rm, itv_add(itv_in(s[size_t(x.rm)], w), is_inc(x) ? 1 : -1, w)};
+        } else if (x.two_byte == false && (op == 0x25 || op == 0x05 || op == 0x2D) && x.has_imm) {
+            const Itv v = itv_in(s[0], w);
+            if (op == 0x25 && x.imm >= 0) r = {0, Itv{0, std::min(v.hi, uint64_t(x.imm))}};
+            else if (op != 0x25) r = {0, itv_add(v, op == 0x05 ? x.imm : -x.imm, w)};
+        }
+    } else if (!x.vex && x.two_byte && x.op2 == 0xB8) {
+        r = {x.reg, Itv{0, uint64_t(w)}};  // popcnt
+    }
+    for (int q = 0; q < 16; ++q) {
+        if ((defs >> q) & 1u) s[size_t(q)] = Itv{};
+    }
+    if (r && r->first >= 0 && r->first < 16 && ((defs >> r->first) & 1u)) s[size_t(r->first)] = r->second;
+}
+
+// Refines the interval state at the end of block `b` for the edge taken (`taken`) / not taken.
+inline void itv_refine(std::span<const XInst> X, size_t first, size_t last, bool taken, IState& s) {
+    const XInst& j = X[last];
+    if (j.flow != Flow::Jcc) return;
+    size_t fi = SIZE_MAX;
+    for (size_t k = last; k-- > first;) {
+        if (writes_flags(X[k])) {
+            fi = k;
+            break;
+        }
+    }
+    if (fi == SIZE_MAX) return;
+    const XInst& f = X[fi];
+    auto clobbered = [&](int r) {
+        for (size_t q = fi + 1; q < last; ++q) {
+            if ((gpr_defs(X[q]) >> r) & 1u) return true;
+        }
+        return false;
+    };
+    const int w = f.opsize;
+    // cmp r, imm  (unsigned conditions + equality)
+    if (alu_kind(f) == 7 && f.has_imm && !f.mem && f.op >= 0x80 && !clobbered(f.rm)) {
+        Itv& v = s[size_t(f.rm)];
+        if (w == 32 && !v.fits32()) return;
+        const uint64_t c = w == 64 ? uint64_t(f.imm) : uint64_t(f.imm) & 0xFFFFFFFFull;
+        // normalise to "r < c" / "r <= c" / "r == c" holding on this edge
+        int cc = j.cc;
+        bool holds = taken;
+        if (cc == 3 || cc == 7 || cc == 5) {
+            cc ^= 1;
+            holds = !holds;
+        }
+        if (cc == 2) {  // r < c
+            if (holds) v.hi = c == 0 ? 0 : std::min(v.hi, c - 1);
+            else v.lo = std::max(v.lo, c);
+        } else if (cc == 6) {  // r <= c
+            if (holds) v.hi = std::min(v.hi, c);
+            else if (c != ~uint64_t(0)) v.lo = std::max(v.lo, c + 1);
+        } else if (cc == 4) {  // r == c
+            if (holds) v = Itv::k(c);
+            else if (v.lo == c && c != ~uint64_t(0)) ++v.lo;
+        }
+        if (v.lo > v.hi) v = Itv{v.hi, v.hi};  // infeasible edge: keep a sound singleton
+        return;
+    }
+    // ZF of a register-valued result
+    if (j.cc == 4 || j.cc == 5) {
+        const auto [r, rw] = zf_register(f);
+        if (r < 0 || clobbered(r)) return;
+        const bool zero = (j.cc == 4) == taken;
+        Itv& v = s[size_t(r)];
+        const bool exact = rw == 64 || v.fits32() || (writes_flags(f) && ((gpr_defs(f) >> r) & 1u));
+        if (!exact) return;
+        if (zero) v = Itv::k(0);
+        else v.lo = std::max<uint64_t>(v.lo, 1);
+    }
+}
+
+// ---- zero-trip abstract interpreter -------------------------------------------------
+struct GV {
+    enum K : uint8_t { Unk, Const, Ptr, Ctx, Rod };
+    K k = Unk;
+    uint64_t c = 0;
+    int region = -1;
+    int64_t off = 0;
+    bool unk_off = false;  // pointer into `region` at a data-dependent offset
+    bool operator==(const GV&) const = default;
+    bool pointer() const { return k == Ptr || k == Ctx || k == Rod; }
+    static GV C(uint64_t v) { return GV{Const, v, -1, 0, false}; }
+};
+struct VV {
+    std::array<int64_t, 8> lane{-1, -1, -1, -1, -1, -1, -1, -1};  // -1 unknown, else the 32-bit lane
+    std::optional<GV> gpr;                                         // value moved in by vmovq/vmovd (round trip)
+    bool operator==(const VV&) const = default;
+};
+struct Flags {
+    int8_t zf = -1, cf = -1, sf = -1, of = -1;
+    bool operator==(const Flags&) const = default;
+};
+struct AState {
+    std::array<GV, 16> g{};
+    std::array<VV, 16> v{};
+    Flags f;
+    bool operator==(const AState&) const = default;
+};
+
+inline uint64_t wmask(int w) { return w >= 64 ? ~uint64_t(0) : ((uint64_t(1) << w) - 1); }
+inline int8_t tv_not(int8_t a) { return a < 0 ? int8_t(-1) : int8_t(!a); }
+inline int8_t tv_or(int8_t a, int8_t b) { return (a == 1 || b == 1) ? int8_t(1) : (a == 0 && b == 0) ? int8_t(0) : int8_t(-1); }
+inline int8_t tv_and(int8_t a, int8_t b) { return (a == 0 || b == 0) ? int8_t(0) : (a == 1 && b == 1) ? int8_t(1) : int8_t(-1); }
+inline int8_t tv_ne(int8_t a, int8_t b) { return (a < 0 || b < 0) ? int8_t(-1) : int8_t(a != b); }
+
+inline int8_t eval_cc(int cc, const Flags& f) {
+    switch (cc) {
+        case 0x0: return f.of;
+        case 0x1: return tv_not(f.of);
+        case 0x2: return f.cf;
+        case 0x3: return tv_not(f.cf);
+        case 0x4: return f.zf;
+        case 0x5: return tv_not(f.zf);
+        case 0x6: return tv_or(f.cf, f.zf);
+        case 0x7: return tv_and(tv_not(f.cf), tv_not(f.zf));
+        case 0x8: return f.sf;
+        case 0x9: return tv_not(f.sf);
+        case 0xC: return tv_ne(f.sf, f.of);
+        case 0xD: return tv_not(tv_ne(f.sf, f.of));
+        case 0xE: return tv_or(f.zf, tv_ne(f.sf, f.of));
+        case 0xF: return tv_and(tv_not(f.zf), tv_not(tv_ne(f.sf, f.of)));
+        default: return -1;
+    }
+}
+
+// Abstract interpreter of the unit for ONE concrete trip count n with symbolic data.
+//   n == 0 : the zero-trip base case. Every access must be provably inside its N = 0 extent
+//            (or fully masked off), data-dependent addresses are rejected, the oracle is checked.
+//   n  > 0 : bounded translation validation. Accesses at known offsets must be in bounds, and
+//            (when control flow is data-independent) every byte of every region must be read or
+//            written at least once: a skipped block of elements is a coverage violation.
+//            Accesses at data-dependent offsets (compaction cursors, LUT rows) are counted and
+//            left to the Tier 2 witnesses / TCB.
+class TripRun {
+public:
+    TripRun(const UnitModel& M, std::span<const XInst> X, uint64_t n) : M_(M), X_(X), n_(n), concrete_(n > 0) {
+        for (size_t i = 0; i < X.size(); ++i) idx_[X[i].offset] = i;
+        ctx_bytes_ = M.wave_ssa ? int64_t(sizeof(abi::KernelCtx)) : int64_t(sizeof(abi::FilterCtx));
+        for (const Param& p : M.params) {
+            int64_t bytes = 0;
+            if (p.region) {
+                bytes = -1;
+                IntEnv env{{M.trip_name(), int64_t(n)}};
+                if (auto e = parse_ex(p.size_expr)) {
+                    if (auto v = eval_int(*e, env)) bytes = std::max<int64_t>(*v, 0) * int64_t(p.elem_bytes);
+                }
+                if (bytes < 0 && !concrete_) bytes = 0;  // unknown extent: nothing may be touched at N = 0
+                if (bytes < 0) extents_known_ = false;
+            }
+            region_bytes_.push_back(bytes);
+            cov_.emplace_back(bytes > 0 && concrete_ ? size_t(bytes) : 0, uint8_t(0));
+        }
+        region_stores_.assign(M.params.size(), 0);
+        dd_.assign(M.params.size(), false);
+    }
+
+    std::vector<std::string> violations;
+    uint64_t steps = 0, paths = 0, region_reads = 0, region_writes = 0, ctx_reads = 0, rodata_reads = 0, masked_off = 0, prefetches = 0;
+    uint64_t dd_accesses = 0, forks = 0;
+    bool truncated = false;
+    std::string oracle_note;
+    bool oracle_checked = false;
+    bool extents_known() const { return extents_known_; }
+
+    // Coverage after a concrete run: regions whose bytes were not all touched.
+    std::vector<std::string> coverage_gaps(std::vector<std::string>& covered) const {
+        std::vector<std::string> gaps;
+        if (!concrete_ || forks != 0 || !violations.empty()) return gaps;
+        for (size_t r = 0; r < M_.params.size(); ++r) {
+            if (!M_.params[r].region || region_bytes_[r] <= 0 || dd_[r]) continue;
+            const auto& c = cov_[r];
+            const auto it = std::find(c.begin(), c.end(), uint8_t(0));
+            if (it != c.end()) {
+                const size_t first = size_t(it - c.begin());
+                size_t untouched = size_t(std::count(c.begin(), c.end(), uint8_t(0)));
+                gaps.push_back(std::format("{} of {} bytes of {} are never read or written (first untouched byte {}, element {})",
+                                           untouched, c.size(), M_.params[r].name, first,
+                                           first / std::max<uint32_t>(M_.params[r].elem_bytes, 1)));
+            } else {
+                covered.push_back(M_.params[r].name);
+            }
+        }
+        return gaps;
+    }
+
+    void run() {
+        AState s0;
+        for (const auto& [name, reg] : M_.reg_in) {
+            GV v;
+            const int pi = M_.param_index(name);
+            if (pi >= 0) {
+                const Param& p = M_.params[size_t(pi)];
+                if (pi == M_.trip) v = GV::C(n_);
+                else if (p.region) v = GV{GV::Ptr, 0, pi, 0, false};
+            } else if (name == "rodata") {
+                v = GV{GV::Rod, 0, -1, 0, false};
+            } else if (name == "ctx") {
+                v = GV{GV::Ctx, 0, -1, 0, false};
+            }
+            s0.g[reg] = v;
+        }
+        std::vector<std::pair<size_t, AState>> work{{0, s0}};
+        std::map<size_t, std::vector<AState>> seen;
+        while (!work.empty()) {
+            auto [i, s] = std::move(work.back());
+            work.pop_back();
+            auto& vs = seen[i];
+            if (std::find(vs.begin(), vs.end(), s) != vs.end()) continue;
+            if (vs.size() >= (concrete_ ? 4096u : 64u)) {
+                violation(i, std::format("{} state explosion at one pc", run_name()));
+                return;
+            }
+            vs.push_back(s);
+            for (;;) {
+                if (++steps > (concrete_ ? 6'000'000u : 200'000u)) {
+                    violation(i, std::format("{} exploration budget exhausted{}", run_name(), concrete_ ? "" : " (loop entered at N = 0?)"));
+                    return;
+                }
+                const XInst& x = X_[i];
+                if (x.flow == Flow::Ret) {
+                    ++paths;
+                    if (!concrete_) check_oracle(i, s);
+                    break;
+                }
+                if (x.flow == Flow::Jmp) {
+                    i = idx_.at(size_t(x.target));
+                    continue;
+                }
+                if (x.flow == Flow::Jcc) {
+                    const int8_t c = eval_cc(x.cc, s.f);
+                    const size_t t = idx_.at(size_t(x.target));
+                    if (c == 1) {
+                        i = t;
+                        continue;
+                    }
+                    if (c == 0) {
+                        ++i;
+                        continue;
+                    }
+                    ++forks;
+                    if (concrete_) {  // data-dependent control flow: the bounded run ends here (no coverage claim)
+                        truncated = true;
+                        return;
+                    }
+                    work.emplace_back(t, s);  // zero-trip: explore both successors
+                    work.emplace_back(i + 1, s);
+                    break;
+                }
+                exec(i, x, s);
+                if (violations.size() >= 8) return;  // the first violations are the diagnostic; stop the run
+                ++i;
+                if (i >= X_.size()) {
+                    violation(i - 1, "falls off the end");
+                    return;
+                }
+            }
+        }
+    }
+
+private:
+    const UnitModel& M_;
+    std::span<const XInst> X_;
+    uint64_t n_ = 0;
+    bool concrete_ = false;
+    bool extents_known_ = true;
+    std::map<size_t, size_t> idx_;
+    int64_t ctx_bytes_ = 0;
+    std::vector<int64_t> region_bytes_;
+    std::vector<uint64_t> region_stores_;
+    std::vector<std::vector<uint8_t>> cov_;  // per region: byte touched (concrete runs)
+    std::vector<bool> dd_;                   // per region: accessed at a data-dependent offset
+
+    std::string run_name() const { return concrete_ ? std::format("{} = {} run:", M_.trip_name(), n_) : std::string("zero-trip"); }
+
+    void violation(size_t i, std::string m) {
+        violations.push_back(std::format("pc=0x{:04x}: {}", i < X_.size() ? X_[i].offset : 0, std::move(m)));
+    }
+
+    // ---- values ------------------------------------------------------------------
+    static GV rd(const AState& s, int r, int w) {
+        if (r < 0 || r > 15) return GV{};
+        const GV v = s.g[size_t(r)];
+        if (w == 64) return v;
+        if (v.k == GV::Const) return GV::C(v.c & wmask(w));
+        return GV{};
+    }
+    static void wr(AState& s, int r, GV v, int w) {
+        if (r < 0 || r > 15) return;
+        GV& d = s.g[size_t(r)];
+        if (w == 64) d = v;
+        else if (w == 32) d = v.k == GV::Const ? GV::C(v.c & 0xFFFFFFFFull) : GV{};
+        else if (d.k == GV::Const && v.k == GV::Const) d = GV::C((d.c & ~wmask(w)) | (v.c & wmask(w)));
+        else d = GV{};
+    }
+    static void set_flags_logic(AState& s, GV r, int w) {
+        if (r.k == GV::Const) {
+            s.f = Flags{int8_t((r.c & wmask(w)) == 0), 0, int8_t((r.c >> (w - 1)) & 1u), 0};
+        } else {
+            s.f = Flags{-1, 0, -1, 0};
+        }
+    }
+    static GV add_sub(AState& s, GV a, GV b, int w, bool sub, bool flags) {
+        GV r;
+        if (a.k == GV::Const && b.k == GV::Const) {
+            const uint64_t m = wmask(w), x = a.c & m, y = b.c & m;
+            const uint64_t res = (sub ? x - y : x + y) & m;
+            r = GV::C(res);
+            if (flags) {
+                const bool sx = (x >> (w - 1)) & 1u, sy = (y >> (w - 1)) & 1u, sr = (res >> (w - 1)) & 1u;
+                const bool cf = sub ? (x < y) : (res < x);
+                const bool of = sub ? (sx != sy && sr != sx) : (sx == sy && sr != sx);
+                s.f = Flags{int8_t(res == 0), int8_t(cf), int8_t(sr), int8_t(of)};
+            }
+            return r;
+        }
+        if (flags) s.f = Flags{};
+        if (w == 64) {
+            if (!sub && a.pointer() && b.k == GV::Const) {
+                a.off += int64_t(b.c);
+                return a;
+            }
+            if (!sub && b.pointer() && a.k == GV::Const) {
+                b.off += int64_t(a.c);
+                return b;
+            }
+            if (sub && a.pointer() && b.k == GV::Const) {
+                a.off -= int64_t(b.c);
+                return a;
+            }
+            if (sub && a.pointer() && b.pointer() && a.k == b.k && a.region == b.region && !a.unk_off && !b.unk_off) {
+                return GV::C(uint64_t(a.off - b.off));
+            }
+            if (a.pointer() && !b.pointer()) {  // pointer +/- data-dependent amount
+                a.unk_off = true;
+                return a;
+            }
+            if (!sub && b.pointer() && !a.pointer()) {
+                b.unk_off = true;
+                return b;
+            }
+        }
+        return GV{};
+    }
+
+    struct Addr {
+        GV base;
+        bool known = true;
+        int64_t off = 0;
+    };
+    static std::optional<Addr> address(const AState& s, const MemOperand& m) {
+        if (m.base < 0) return std::nullopt;
+        Addr a;
+        a.base = s.g[size_t(m.base)];
+        if (!a.base.pointer()) return std::nullopt;
+        a.off = a.base.off + m.disp;
+        if (a.base.unk_off) a.known = false;
+        if (m.index >= 0 && !m.vsib) {
+            const GV ix = s.g[size_t(m.index)];
+            if (ix.k == GV::Const) a.off += int64_t(ix.c) * m.scale;
+            else a.known = false;
+        }
+        return a;
+    }
+    std::string where_name(const Addr& a) const {
+        if (a.base.k == GV::Ctx) return "ctx";
+        if (a.base.k == GV::Rod) return "rodata";
+        if (a.base.region >= 0 && size_t(a.base.region) < M_.params.size()) return M_.params[size_t(a.base.region)].name;
+        return "?";
+    }
+
+    // Checks one memory access. lane_mask: optional per-lane activity (-1 unknown, 0 off, 1 on), 4-byte lanes.
+    bool access(size_t i, const AState& s, const MemOperand& m, int64_t width, bool write, const std::array<int8_t, 8>* lane_mask = nullptr) {
+        if (lane_mask) {
+            bool any = false;
+            for (int8_t b : *lane_mask) any |= b != 0;
+            if (!any) {
+                ++masked_off;
+                return true;  // fault-suppressed: no lane touches memory
+            }
+        }
+        auto a = address(s, m);
+        if (!a) {
+            violation(i, std::format("{} through an address that is not a region/ctx/rodata pointer ({})", write ? "store" : "load", run_name()));
+            return false;
+        }
+        if (!a->known) {
+            if (!concrete_) {
+                violation(i, std::format("{} {} at a data-dependent offset on the zero-trip path", write ? "store to" : "load from", where_name(*a)));
+                return false;
+            }
+            if (write && a->base.k != GV::Ptr) {
+                violation(i, std::format("store to {} at a data-dependent offset", where_name(*a)));
+                return false;
+            }
+            if (write && !M_.params[size_t(a->base.region)].mut) {
+                violation(i, std::format("store to read-only region {}", M_.params[size_t(a->base.region)].name));
+                return false;
+            }
+            if (a->base.k == GV::Ptr) dd_[size_t(a->base.region)] = true;
+            ++dd_accesses;
+            return true;  // bounds of data-dependent offsets: Tier 2 witnesses + TCB
+        }
+        auto in_extent = [&](int64_t lo, int64_t w, int64_t limit) { return lo >= 0 && lo + w <= limit; };
+        // Lanes whose mask is data-dependent: at N = 0 they must be in bounds like active lanes;
+        // in concrete runs they are left to the Tier 2 masked(...) witnesses (counted below).
+        bool dd_lanes = false;
+        if (lane_mask && concrete_) {
+            for (int l = 0; l < 8 && l * 4 < width; ++l) dd_lanes |= (*lane_mask)[size_t(l)] < 0;
+        }
+        auto check_lanes = [&](int64_t limit) {
+            if (!lane_mask) return in_extent(a->off, width, limit);
+            for (int l = 0; l < 8 && l * 4 < width; ++l) {
+                const int8_t act = (*lane_mask)[size_t(l)];
+                if ((act == 1 || (act < 0 && !concrete_)) && !in_extent(a->off + 4 * l, 4, limit)) return false;
+            }
+            return true;
+        };
+        if (dd_lanes) {
+            ++dd_accesses;
+            if (a->base.k == GV::Ptr) dd_[size_t(a->base.region)] = true;
+        }
+        switch (a->base.k) {
+            case GV::Ctx:
+                if (write || !check_lanes(ctx_bytes_)) {
+                    violation(i, std::format("{} ctx+{} ({} B) outside the immutable {}-byte context", write ? "store to" : "load from", a->off, width,
+                                             ctx_bytes_));
+                    return false;
+                }
+                ++ctx_reads;
+                return true;
+            case GV::Rod:
+                if (write || !check_lanes(int64_t(sizeof(abi::JotRodata)))) {
+                    violation(i, std::format("{} rodata+{} ({} B) outside the read-only pool", write ? "store to" : "load from", a->off, width));
+                    return false;
+                }
+                ++rodata_reads;
+                return true;
+            case GV::Ptr: {
+                const size_t r = size_t(a->base.region);
+                if (write && !M_.params[r].mut) {
+                    violation(i, std::format("store to read-only region {}", M_.params[r].name));
+                    return false;
+                }
+                if (!check_lanes(region_bytes_[r])) {
+                    violation(i, std::format("{} {}+{} ({} B) but {} has {} bytes at {} = {}", write ? "store to" : "load from", M_.params[r].name,
+                                             a->off, width, M_.params[r].name, region_bytes_[r], M_.trip_name(), n_));
+                    return false;
+                }
+                if (concrete_) {
+                    auto& c = cov_[r];
+                    for (int64_t b = 0; b < width; ++b) {
+                        const size_t lane = size_t(b / 4);
+                        const bool on = !lane_mask || (lane < 8 && (*lane_mask)[lane] == 1);
+                        const int64_t at = a->off + b;
+                        if (on && at >= 0 && at < int64_t(c.size())) c[size_t(at)] = 1;
+                    }
+                }
+                if (write) {
+                    ++region_writes;
+                    ++region_stores_[r];
+                } else {
+                    ++region_reads;
+                }
+                return true;
+            }
+            default: return false;
+        }
+    }
+
+    GV load_gpr(size_t i, const AState& s, const MemOperand& m, int w) {
+        if (!access(i, s, m, w / 8, false)) return GV{};
+        auto a = address(s, m);
+        if (!a || !a->known) return GV{};
+        if (a->base.k == GV::Ctx && w == 64) {
+            if (M_.wave_ssa) {
+                if (a->off == 0) return GV{GV::Rod, 0, -1, 0, false};
+                if (a->off >= abi::kCtxArgOffset && (a->off - abi::kCtxArgOffset) % 8 == 0) {
+                    const size_t pi = size_t((a->off - abi::kCtxArgOffset) / 8);
+                    if (pi < M_.params.size()) {
+                        if (int(pi) == M_.trip) return GV::C(n_);
+                        if (M_.params[pi].region) return GV{GV::Ptr, 0, int(pi), 0, false};
+                    }
+                }
+            } else if (a->off == int64_t(offsetof(abi::FilterCtx, rodata))) {
+                return GV{GV::Rod, 0, -1, 0, false};
+            }
+            return GV{};
+        }
+        if (a->base.k == GV::Rod) {
+            uint64_t v = 0;
+            std::memcpy(&v, reinterpret_cast<const uint8_t*>(&abi::kRodata) + a->off, size_t(w / 8));
+            return GV::C(v & wmask(w));
+        }
+        return GV{};
+    }
+    VV load_vec(size_t i, const AState& s, const MemOperand& m, int64_t width, bool upper_zero) {
+        VV out;
+        if (upper_zero) {
+            for (int l = 4; l < 8; ++l) out.lane[size_t(l)] = 0;
+        }
+        if (!access(i, s, m, width, false)) return out;
+        auto a = address(s, m);
+        if (a && a->known && a->base.k == GV::Rod) {
+            for (int l = 0; l * 4 < width && l < 8; ++l) {
+                uint32_t v = 0;
+                std::memcpy(&v, reinterpret_cast<const uint8_t*>(&abi::kRodata) + a->off + 4 * l, 4);
+                out.lane[size_t(l)] = v;
+            }
+        }
+        return out;
+    }
+
+    GV operand(size_t i, const AState& s, const XInst& x, bool use_rm, int w) {
+        if (use_rm) {
+            if (x.mem) return load_gpr(i, s, x.m, w);
+            return rd(s, x.rm, w);
+        }
+        return rd(s, x.reg, w);
+    }
+    void store_or_write(size_t i, AState& s, const XInst& x, GV v, int w) {
+        if (x.mem) access(i, s, x.m, w / 8, true);
+        else wr(s, x.rm, v, w);
+    }
+
+    static VV unknown_vec(bool l256) {
+        VV v;
+        if (!l256) {
+            for (int l = 4; l < 8; ++l) v.lane[size_t(l)] = 0;
+        }
+        return v;
+    }
+    static float lf(int64_t v) { return std::bit_cast<float>(uint32_t(v)); }
+    static int64_t lb(float f) { return int64_t(std::bit_cast<uint32_t>(f)); }
+
+    // ---- one instruction ---------------------------------------------------------
+    void exec(size_t i, const XInst& x, AState& s) {
+        if (x.vex) {
+            exec_vex(i, x, s);
+            return;
+        }
+        const int w = x.opsize;
+        if (x.two_byte) {
+            const uint8_t o2 = x.op2;
+            if (o2 == 0x1F || o2 == 0xAE) return;
+            if (o2 == 0x18) {
+                ++prefetches;  // non-faulting hint
+                return;
+            }
+            if (o2 == 0xB8) {  // popcnt
+                const GV src = operand(i, s, x, true, w);
+                if (src.k == GV::Const) {
+                    wr(s, x.reg, GV::C(uint64_t(std::popcount(src.c & wmask(w)))), w);
+                    s.f = Flags{int8_t((src.c & wmask(w)) == 0), 0, 0, 0};
+                } else {
+                    wr(s, x.reg, GV{}, w);
+                    s.f = Flags{-1, 0, 0, 0};
+                }
+                return;
+            }
+            if (o2 == 0xB6 || o2 == 0xB7) {
+                const GV src = operand(i, s, x, true, o2 == 0xB6 ? 8 : 16);
+                wr(s, x.reg, src, w);
+                return;
+            }
+            if (o2 >= 0x40 && o2 <= 0x4F) {
+                const int8_t c = eval_cc(x.cc, s.f);
+                const GV src = operand(i, s, x, true, w);
+                if (c == 1) wr(s, x.reg, src, w);
+                else if (c < 0 && !(src == rd(s, x.reg, w))) wr(s, x.reg, GV{}, w);
+                else if (c == 0 && w == 32) wr(s, x.reg, rd(s, x.reg, 32), 32);
+                return;
+            }
+            if (o2 >= 0x90 && o2 <= 0x9F) {
+                const int8_t c = eval_cc(x.cc, s.f);
+                if (x.mem) access(i, s, x.m, 1, true);
+                else wr(s, x.rm, c < 0 ? GV{} : GV::C(uint64_t(c)), 8);
+                return;
+            }
+            // imul / movsx / bsf / bsr / tzcnt / lzcnt / bswap: value unknown
+            if (x.mem) access(i, s, x.m, w / 8, false);
+            const uint16_t d = gpr_defs(x);
+            for (int r = 0; r < 16; ++r) {
+                if ((d >> r) & 1u) wr(s, r, GV{}, 64);
+            }
+            if (writes_flags(x)) s.f = Flags{};
+            return;
+        }
+        const uint8_t op = x.op;
+        const int ak = alu_kind(x);
+        if (ak >= 0) {
+            GV a, b;
+            bool dst_rm = true;
+            if (op < 0x40) {
+                const unsigned form = op & 7u;
+                if (form <= 1) {
+                    a = operand(i, s, x, true, w);
+                    b = rd(s, x.reg, w);
+                } else if (form <= 3) {
+                    a = rd(s, x.reg, w);
+                    b = operand(i, s, x, true, w);
+                    dst_rm = false;
+                } else {
+                    a = rd(s, 0, w);
+                    b = GV::C(uint64_t(x.imm));
+                }
+                if (form >= 4) {
+                    dst_rm = false;
+                }
+            } else {
+                a = operand(i, s, x, true, w);
+                b = GV::C(uint64_t(x.imm));
+            }
+            const bool same_reg = !x.mem && x.op < 0x40 && (op & 7u) <= 3u && x.reg == x.rm;
+            GV r;
+            switch (ak) {
+                case 0: r = add_sub(s, a, b, w, false, true); break;
+                case 5: case 7:
+                    r = same_reg ? GV::C(0) : add_sub(s, a, b, w, true, true);
+                    if (same_reg) s.f = Flags{1, 0, 0, 0};
+                    break;
+                case 4: case 1: case 6:
+                    if (ak == 6 && same_reg) r = GV::C(0);
+                    else if (a.k == GV::Const && b.k == GV::Const) r = GV::C(ak == 4 ? (a.c & b.c) : ak == 1 ? (a.c | b.c) : (a.c ^ b.c));
+                    else if (ak == 4 && b.k == GV::Const && (b.c & wmask(w)) == 0) r = GV::C(0);
+                    else if (ak == 4 && w == 64 && a.pointer() && b.k == GV::Const) {
+                        r = a;  // aligning a pointer: same region, offset depends on the (unknown) base address
+                        r.unk_off = true;
+                    }
+                    set_flags_logic(s, r, w);
+                    break;
+                default: s.f = Flags{}; break;  // adc / sbb
+            }
+            if (ak == 7) return;  // cmp: flags only
+            if (op < 0x40 && (op & 7u) >= 4u) {
+                wr(s, 0, r, w);
+                return;
+            }
+            if (dst_rm) store_or_write(i, s, x, r, w);
+            else wr(s, x.reg, r, w);
+            return;
+        }
+        if (is_test(x)) {
+            GV a, b;
+            if (op == 0xA8 || op == 0xA9) {
+                a = rd(s, 0, w);
+                b = GV::C(uint64_t(x.imm));
+            } else if (op == 0xF6 || op == 0xF7) {
+                a = operand(i, s, x, true, w);
+                b = GV::C(uint64_t(x.imm));
+            } else {
+                a = operand(i, s, x, true, w);
+                b = rd(s, x.reg, w);
+            }
+            GV r;
+            if (a.k == GV::Const && b.k == GV::Const) r = GV::C(a.c & b.c);
+            set_flags_logic(s, r, w);
+            return;
+        }
+        switch (op) {
+            case 0x88: case 0x89: store_or_write(i, s, x, rd(s, x.reg, w), w); return;
+            case 0x8A: case 0x8B: wr(s, x.reg, operand(i, s, x, true, w), w); return;
+            case 0xC6: case 0xC7: store_or_write(i, s, x, GV::C(uint64_t(x.imm) & wmask(w)), w); return;
+            case 0x8D: {  // lea: address arithmetic, no memory access
+                GV r;
+                if (x.m.base >= 0) {
+                    r = s.g[size_t(x.m.base)];
+                    if (x.m.index >= 0) {
+                        const GV ix = s.g[size_t(x.m.index)];
+                        if (ix.k == GV::Const) r = add_sub(s, r, GV::C(ix.c * uint64_t(x.m.scale)), 64, false, false);
+                        else r = add_sub(s, r, GV{}, 64, false, false);  // pointer + data-dependent index
+                    }
+                    r = add_sub(s, r, GV::C(uint64_t(x.m.disp)), 64, false, false);
+                }
+                wr(s, x.reg, r, w);
+                return;
+            }
+            case 0x63: {
+                const GV src = operand(i, s, x, true, 32);
+                wr(s, x.reg, src.k == GV::Const ? GV::C(uint64_t(int64_t(int32_t(uint32_t(src.c))))) : GV{}, w);
+                return;
+            }
+            case 0x90: case 0xC3: return;
+            case 0x98: {
+                const GV a = rd(s, 0, 32);
+                wr(s, 0, a.k == GV::Const ? GV::C(uint64_t(int64_t(int32_t(uint32_t(a.c))))) : GV{}, 64);
+                return;
+            }
+            case 0x99: wr(s, 2, GV{}, 64); return;
+            case 0xC0: case 0xC1: case 0xD0: case 0xD1: case 0xD2: case 0xD3: {
+                const GV a = operand(i, s, x, true, w);
+                int64_t cnt = -1;
+                if (op == 0xC0 || op == 0xC1) cnt = x.imm & (w == 64 ? 63 : 31);
+                else if (op == 0xD0 || op == 0xD1) cnt = 1;
+                else if (s.g[1].k == GV::Const) cnt = int64_t(s.g[1].c & (w == 64 ? 63u : 31u));
+                GV r;
+                if (cnt == 0) return;
+                if (a.k == GV::Const && cnt > 0) {
+                    const uint64_t v = a.c & wmask(w);
+                    uint64_t res = 0;
+                    int8_t cf = -1;
+                    if (x.digit == 4) {
+                        res = (v << cnt) & wmask(w);
+                        cf = int8_t((v >> (w - cnt)) & 1u);
+                    } else if (x.digit == 5) {
+                        res = v >> cnt;
+                        cf = int8_t((v >> (cnt - 1)) & 1u);
+                    } else if (x.digit == 7) {
+                        const int64_t sv = w == 64 ? int64_t(v) : int64_t(int32_t(uint32_t(v)));
+                        res = uint64_t(sv >> cnt) & wmask(w);
+                        cf = int8_t((v >> (cnt - 1)) & 1u);
+                    } else {
+                        r = GV{};
+                        s.f = Flags{};
+                        store_or_write(i, s, x, r, w);
+                        return;
+                    }
+                    r = GV::C(res);
+                    s.f = Flags{int8_t(res == 0), cf, int8_t((res >> (w - 1)) & 1u), -1};
+                } else {
+                    s.f = Flags{};
+                }
+                store_or_write(i, s, x, r, w);
+                return;
+            }
+            case 0xF6: case 0xF7: {
+                if (x.digit == 2 || x.digit == 3) {
+                    const GV a = operand(i, s, x, true, w);
+                    GV r;
+                    if (a.k == GV::Const) r = GV::C(x.digit == 2 ? ~a.c : (~a.c + 1));
+                    if (x.digit == 3) s.f = a.k == GV::Const ? Flags{int8_t((r.c & wmask(w)) == 0), int8_t((a.c & wmask(w)) != 0), -1, -1} : Flags{};
+                    store_or_write(i, s, x, r, w);
+                    return;
+                }
+                if (x.mem) access(i, s, x.m, w / 8, false);
+                wr(s, 0, GV{}, 64);
+                wr(s, 2, GV{}, 64);
+                s.f = Flags{};
+                return;
+            }
+            case 0xFE: case 0xFF: {
+                const GV a = operand(i, s, x, true, w);
+                const int8_t cf = s.f.cf;
+                GV r = add_sub(s, a, GV::C(1), w, x.digit == 1, true);
+                s.f.cf = cf;  // inc / dec preserve CF
+                store_or_write(i, s, x, r, w);
+                return;
+            }
+            case 0x69: case 0x6B: {
+                const GV a = operand(i, s, x, true, w);
+                wr(s, x.reg, a.k == GV::Const ? GV::C((a.c * uint64_t(x.imm)) & wmask(w)) : GV{}, w);
+                s.f = Flags{};
+                return;
+            }
+            case 0x86: case 0x87: {
+                const GV a = operand(i, s, x, true, w), b = rd(s, x.reg, w);
+                store_or_write(i, s, x, b, w);
+                wr(s, x.reg, a, w);
+                return;
+            }
+            default: break;
+        }
+        if (op >= 0xB0 && op <= 0xBF) {
+            wr(s, x.embedded, GV::C(uint64_t(x.imm) & wmask(op >= 0xB8 ? (x.W ? 64 : 32) : 8)), op >= 0xB8 ? (x.W ? 64 : 32) : 8);
+            return;
+        }
+        if (op >= 0x91 && op <= 0x97) {
+            std::swap(s.g[0], s.g[size_t(x.embedded)]);
+            if (!x.W) {
+                wr(s, 0, s.g[0], 32);
+                wr(s, x.embedded, s.g[size_t(x.embedded)], 32);
+            }
+            return;
+        }
+        violation(i, std::format("zero-trip interpreter has no semantics for '{}'", x.mnemonic));
+    }
+
+    std::array<int8_t, 8> lane_active(const VV& m) const {
+        std::array<int8_t, 8> a{};
+        for (int l = 0; l < 8; ++l) a[size_t(l)] = m.lane[size_t(l)] < 0 ? int8_t(-1) : int8_t((uint64_t(m.lane[size_t(l)]) >> 31) & 1u);
+        return a;
+    }
+
+    void exec_vex(size_t i, const XInst& x, AState& s) {
+        const bool L = x.L;
+        auto vreg = [&](int r) -> VV& { return s.v[size_t(r & 15)]; };
+        auto src_rm = [&](int64_t width) -> VV {
+            if (x.mem) return load_vec(i, s, x.m, width, !L);
+            VV v = vreg(x.rm);
+            if (!L) {
+                for (int l = 4; l < 8; ++l) v.lane[size_t(l)] = v.lane[size_t(l)] < 0 ? -1 : v.lane[size_t(l)];
+            }
+            return v;
+        };
+        auto finish = [&](VV v) {
+            if (!L) {
+                for (int l = 4; l < 8; ++l) v.lane[size_t(l)] = 0;
+            }
+            v.gpr.reset();
+            return v;
+        };
+        auto lanewise = [&](const VV& a, const VV& b, auto f) {
+            VV r;
+            for (int l = 0; l < 8; ++l) {
+                if (a.lane[size_t(l)] >= 0 && b.lane[size_t(l)] >= 0) r.lane[size_t(l)] = f(a.lane[size_t(l)], b.lane[size_t(l)]);
+            }
+            return finish(r);
+        };
+        const int64_t packed = L ? 32 : 16;
+        if (x.map == 1) {
+            const uint8_t o = x.opc;
+            if (o == 0x77) {  // vzeroupper
+                for (auto& v : s.v) {
+                    for (int l = 4; l < 8; ++l) v.lane[size_t(l)] = 0;
+                }
+                return;
+            }
+            const bool int_mov = (o == 0x6F || o == 0x7F) && x.pp >= 1;  // vmovdqa (66) / vmovdqu (F3)
+            const bool scalar = x.pp >= 2 && !int_mov;
+            const int64_t sw = x.pp == 3 ? 8 : 4;
+            if ((o == 0x10 || o == 0x28 || (o == 0x6F && int_mov)) && !scalar) {
+                vreg(x.reg) = finish(src_rm(packed));
+                return;
+            }
+            if ((o == 0x11 || o == 0x29 || (o == 0x7F && int_mov)) && !scalar) {
+                if (x.mem) access(i, s, x.m, packed, true);
+                else vreg(x.rm) = finish(vreg(x.reg));
+                return;
+            }
+            if ((o == 0x10 || o == 0x11) && scalar) {
+                if (o == 0x10 && x.mem) {
+                    VV v = load_vec(i, s, x.m, sw, true);
+                    for (int l = int(sw / 4); l < 8; ++l) v.lane[size_t(l)] = 0;
+                    vreg(x.reg) = v;
+                } else if (o == 0x11 && x.mem) {
+                    access(i, s, x.m, sw, true);
+                } else {
+                    const int dst = o == 0x10 ? x.reg : x.rm, src = o == 0x10 ? x.rm : x.reg;
+                    VV v = vreg(x.vvvv);
+                    v.lane[0] = vreg(src).lane[0];
+                    if (sw == 8) v.lane[1] = vreg(src).lane[1];
+                    vreg(dst) = finish(v);
+                }
+                return;
+            }
+            if (o == 0x6E && x.pp == 1) {  // vmovd/q xmm, r/m
+                const int w = x.W ? 64 : 32;
+                const GV g = x.mem ? load_gpr(i, s, x.m, w) : rd(s, x.rm, w);
+                VV v;
+                for (auto& l : v.lane) l = 0;
+                if (g.k == GV::Const) {
+                    v.lane[0] = int64_t(g.c & 0xFFFFFFFFull);
+                    if (w == 64) v.lane[1] = int64_t(g.c >> 32);
+                } else {
+                    v.lane[0] = -1;
+                    if (w == 64) v.lane[1] = -1;
+                }
+                v.gpr = g;
+                vreg(x.reg) = v;
+                return;
+            }
+            if (o == 0x7E && x.pp == 1) {  // vmovd/q r/m, xmm
+                const int w = x.W ? 64 : 32;
+                const VV& v = vreg(x.reg);
+                GV g;
+                if (v.gpr && w == 64) g = *v.gpr;
+                else if (v.lane[0] >= 0 && (w == 32 || v.lane[1] >= 0)) g = GV::C(uint64_t(v.lane[0]) | (w == 64 ? uint64_t(v.lane[1]) << 32 : 0));
+                if (x.mem) access(i, s, x.m, w / 8, true);
+                else wr(s, x.rm, g, w);
+                return;
+            }
+            if (o == 0x50) {  // vmovmskps
+                const VV& v = vreg(x.rm);
+                uint64_t m = 0;
+                bool known = true;
+                for (int l = 0; l < (L ? 8 : 4); ++l) {
+                    if (v.lane[size_t(l)] < 0) known = false;
+                    else m |= ((uint64_t(v.lane[size_t(l)]) >> 31) & 1u) << l;
+                }
+                wr(s, x.reg, known ? GV::C(m) : GV{}, 32);
+                return;
+            }
+            if ((o == 0x57 || o == 0xEF) && !x.mem && x.vvvv == x.rm) {  // xor self -> 0
+                VV v;
+                for (auto& l : v.lane) l = 0;
+                vreg(x.reg) = v;
+                return;
+            }
+            if (o == 0x76 && x.pp == 1 && !x.mem && x.vvvv == x.rm) {  // vpcmpeqd self -> all ones
+                VV v;
+                for (auto& l : v.lane) l = 0xFFFFFFFFll;
+                vreg(x.reg) = finish(v);
+                return;
+            }
+            if (x.opc == 0x2E || x.opc == 0x2F) {  // (u)comiss: flags only
+                if (x.mem) access(i, s, x.m, 4, false);
+                s.f = Flags{};
+                return;
+            }
+            const VV a = x.vvvv >= 0 ? vreg(x.vvvv) : VV{};
+            if (o == 0x58 || o == 0x59 || o == 0x5C || o == 0x5D || o == 0x5F || o == 0x54 || o == 0x56 || o == 0x57 || o == 0x66 ||
+                o == 0x76 || o == 0xFE || o == 0xFA || o == 0xDB || o == 0xEB || o == 0xEF || o == 0xC6) {
+                const VV b = src_rm(scalar ? sw : packed);
+                VV r;
+                if (o == 0xC6 && x.pp == 0) {
+                    const int im = int(x.imm);
+                    for (int h = 0; h < (L ? 2 : 1); ++h) {
+                        r.lane[size_t(4 * h + 0)] = a.lane[size_t(4 * h + (im & 3))];
+                        r.lane[size_t(4 * h + 1)] = a.lane[size_t(4 * h + ((im >> 2) & 3))];
+                        r.lane[size_t(4 * h + 2)] = b.lane[size_t(4 * h + ((im >> 4) & 3))];
+                        r.lane[size_t(4 * h + 3)] = b.lane[size_t(4 * h + ((im >> 6) & 3))];
+                    }
+                    vreg(x.reg) = finish(r);
+                    return;
+                }
+                auto fop = [&](int64_t p, int64_t q) -> int64_t {
+                    const float fp = lf(p), fq = lf(q);
+                    switch (o) {
+                        case 0x58: return lb(fp + fq);
+                        case 0x59: return lb(fp * fq);
+                        case 0x5C: return lb(fp - fq);
+                        case 0x5D: return lb(fp < fq ? fp : fq);
+                        case 0x5F: return lb(fp > fq ? fp : fq);
+                        case 0x54: case 0xDB: return p & q;
+                        case 0x56: case 0xEB: return p | q;
+                        case 0x57: case 0xEF: return p ^ q;
+                        case 0x66: return int32_t(uint32_t(p)) > int32_t(uint32_t(q)) ? 0xFFFFFFFFll : 0;
+                        case 0x76: return p == q ? 0xFFFFFFFFll : 0;
+                        case 0xFE: return int64_t(uint32_t(p + q));
+                        case 0xFA: return int64_t(uint32_t(p - q));
+                        default: return -1;
+                    }
+                };
+                if (scalar) {
+                    r = a;
+                    r.lane[0] = (a.lane[0] >= 0 && b.lane[0] >= 0) ? fop(a.lane[0], b.lane[0]) : -1;
+                    vreg(x.reg) = finish(r);
+                } else {
+                    vreg(x.reg) = lanewise(a, b, fop);
+                }
+                return;
+            }
+            // other map-1 ops (vcmpps, vsqrt*, conversions, unpck, vpshufd, shifts): unknown result
+            if (x.mem) access(i, s, x.m, scalar ? sw : packed, false);
+            if (x.reg >= 0 && o != 0x72) vreg(x.reg) = unknown_vec(L);
+            else if (o == 0x72 && x.vvvv >= 0) vreg(x.vvvv) = unknown_vec(L);
+            return;
+        }
+        if (x.map == 2) {
+            const uint8_t o = x.opc;
+            if (o == 0x92) {  // vgatherdps dst(reg), [base + vsib*scale + disp], mask(vvvv)
+                const auto act = lane_active(vreg(x.vvvv));
+                bool any = false;
+                for (int8_t b : act) any |= b != 0;
+                if (!any) {
+                    ++masked_off;
+                } else {
+                    violation(i, "vgatherdps with a possibly active mask on the zero-trip path");
+                }
+                VV z;
+                for (auto& l : z.lane) l = 0;
+                vreg(x.vvvv) = finish(z);  // the gather clears its mask
+                if (any) vreg(x.reg) = unknown_vec(L);
+                return;
+            }
+            if (o == 0x2C || o == 0x2D || o == 0x8C) {  // masked loads
+                const auto act = lane_active(vreg(x.vvvv));
+                access(i, s, x.m, packed, false, &act);
+                VV r;
+                for (int l = 0; l < 8; ++l) r.lane[size_t(l)] = act[size_t(l)] == 0 ? 0 : -1;
+                vreg(x.reg) = finish(r);
+                return;
+            }
+            if (o == 0x2E || o == 0x2F || o == 0x8E) {  // masked stores
+                const auto act = lane_active(vreg(x.vvvv));
+                access(i, s, x.m, packed, true, &act);
+                return;
+            }
+            if (o == 0x58 || o == 0x18) {  // vpbroadcastd / vbroadcastss
+                int64_t v0 = -1;
+                if (x.mem) v0 = load_vec(i, s, x.m, 4, true).lane[0];
+                else v0 = vreg(x.rm).lane[0];
+                VV r;
+                for (auto& l : r.lane) l = v0;
+                vreg(x.reg) = finish(r);
+                return;
+            }
+            if (o == 0x98 || o == 0xA8 || o == 0xB8) {  // packed FMA: only vfmadd231 dst += a*b is modelled exactly
+                const VV b = src_rm(packed);
+                const VV a = vreg(x.vvvv);
+                VV acc = vreg(x.reg);
+                VV r;
+                for (int l = 0; l < 8; ++l) {
+                    const int64_t p = a.lane[size_t(l)], q = b.lane[size_t(l)], c = acc.lane[size_t(l)];
+                    if (p < 0 || q < 0 || c < 0 || x.W) continue;
+                    if (o == 0xB8) r.lane[size_t(l)] = lb(std::fma(lf(p), lf(q), lf(c)));
+                    else if (o == 0xA8) r.lane[size_t(l)] = lb(std::fma(lf(c), lf(p), lf(q)));
+                    else r.lane[size_t(l)] = lb(std::fma(lf(c), lf(q), lf(p)));
+                }
+                vreg(x.reg) = finish(r);
+                return;
+            }
+            if (o == 0x16) {  // vpermps
+                const VV b = src_rm(packed);
+                const VV idx = vreg(x.vvvv);
+                VV r;
+                for (int l = 0; l < 8; ++l) {
+                    if (idx.lane[size_t(l)] >= 0) r.lane[size_t(l)] = b.lane[size_t(idx.lane[size_t(l)] & 7)];
+                }
+                vreg(x.reg) = finish(r);
+                return;
+            }
+            if (o == 0x31) {  // vpmovzxbd
+                if (x.mem) access(i, s, x.m, L ? 8 : 4, false);
+                vreg(x.reg) = unknown_vec(L);
+                return;
+            }
+            if (o == 0xF2 || o == 0xF5 || o == 0xF7) {  // BMI GPR ops
+                if (x.mem) access(i, s, x.m, x.W ? 8 : 4, false);
+                wr(s, x.reg, GV{}, x.W ? 64 : 32);
+                if (o != 0xF7) s.f = Flags{};
+                return;
+            }
+            if (x.mem) access(i, s, x.m, packed, false);
+            vreg(x.reg) = unknown_vec(L);
+            return;
+        }
+        // map 3
+        const uint8_t o = x.opc;
+        if (o == 0x19 || o == 0x39) {  // vextractf128 / vextracti128 r/m, ymm, imm
+            if (x.mem) {
+                access(i, s, x.m, 16, true);
+                return;
+            }
+            const VV src = vreg(x.reg);
+            VV r;
+            const int h = int(x.imm & 1);
+            for (int l = 0; l < 4; ++l) r.lane[size_t(l)] = src.lane[size_t(4 * h + l)];
+            for (int l = 4; l < 8; ++l) r.lane[size_t(l)] = 0;
+            vreg(x.rm) = r;
+            return;
+        }
+        if (o == 0x4A && x.is4 >= 0) {  // vblendvps dst, a(vvvv), b(rm), mask(is4)
+            const VV b = src_rm(packed);
+            const VV a = vreg(x.vvvv);
+            const auto act = lane_active(vreg(x.is4));
+            VV r;
+            for (int l = 0; l < 8; ++l) {
+                if (act[size_t(l)] == 1) r.lane[size_t(l)] = b.lane[size_t(l)];
+                else if (act[size_t(l)] == 0) r.lane[size_t(l)] = a.lane[size_t(l)];
+            }
+            vreg(x.reg) = finish(r);
+            return;
+        }
+        if (o == 0x0C) {  // vblendps imm
+            const VV b = src_rm(packed);
+            const VV a = vreg(x.vvvv);
+            VV r;
+            for (int l = 0; l < 8; ++l) r.lane[size_t(l)] = ((x.imm >> l) & 1) ? b.lane[size_t(l)] : a.lane[size_t(l)];
+            vreg(x.reg) = finish(r);
+            return;
+        }
+        if (x.mem) access(i, s, x.m, 16, false);
+        vreg(x.reg) = unknown_vec(L);
+    }
+
+    void check_oracle(size_t i, const AState& s) {
+        if (M_.oracle.empty()) return;
+        const size_t eq = M_.oracle.rfind("== ");
+        if (eq == std::string::npos) return;
+        const std::string want = M_.oracle.substr(eq + 3);
+        oracle_checked = true;
+        if (want == "+0.0" || want == "0.0") {
+            const int64_t l0 = s.v[0].lane[0];
+            if (l0 < 0) violation(i, std::format("oracle {}: xmm0[0] is not derivable at ret", M_.oracle));
+            else if (l0 != 0) violation(i, std::format("oracle {}: xmm0[0] = 0x{:08x} at ret (not +0.0)", M_.oracle, uint32_t(l0)));
+            else oracle_note = std::format("oracle {} holds bit-exactly (xmm0[0] = 0x00000000 at every ret)", M_.oracle);
+        } else if (auto v = tcb_detail::parse_uint(want)) {
+            const GV r = s.g[0];
+            if (r.k != GV::Const) violation(i, std::format("oracle {}: rax is not derivable at ret", M_.oracle));
+            else if (r.c != *v) violation(i, std::format("oracle {}: rax = {} at ret", M_.oracle, r.c));
+            else oracle_note = std::format("oracle {} holds (rax = {} at every ret)", M_.oracle, *v);
+        } else if (const int pi = M_.param_index(want); pi >= 0 && M_.params[size_t(pi)].region) {
+            if (region_stores_[size_t(pi)] != 0) violation(i, std::format("oracle {}: {} stores to {} at N = 0", M_.oracle, region_stores_[size_t(pi)], want));
+            else oracle_note = std::format("oracle {} holds (zero stores to {} on every zero-trip path)", M_.oracle, want);
+        } else {
+            oracle_checked = false;
+        }
+    }
+};
+
+inline void verify_tier3(const UnitModel& M, std::span<const XInst> X, TierReport& R) {
+    Cfg G;
+    std::string err;
+    if (!G.build(X, err)) {
+        fail(R, "tier3.cfg", "listing", err);
+        return;
+    }
+    const size_t nb = G.blocks.size();
+    // ---- (1) reducibility & natural loops ------------------------------------------
+    std::map<size_t, NaturalLoop> loops;
+    size_t edges = 0;
+    for (size_t u = 0; u < nb; ++u) {
+        if (!G.blocks[u].reachable) continue;
+        for (size_t h : G.blocks[u].succ) {
+            ++edges;
+            const bool retreating = X[G.blocks[h].first].offset <= X[G.blocks[u].last].offset;
+            if (!retreating) continue;
+            if (!G.dominates(h, u)) {
+                fail(R, "tier3.irreducible", std::format("pc=0x{:04x}", X[G.blocks[u].last].offset),
+                     std::format("retreating edge to 0x{:04x} whose target does not dominate its source (multi-entry loop)", X[G.blocks[h].first].offset));
+                continue;
+            }
+            NaturalLoop& L = loops[h];
+            L.header = h;
+            L.latches.push_back(u);
+            L.body.insert(h);
+            std::vector<size_t> st{u};
+            while (!st.empty()) {
+                const size_t b = st.back();
+                st.pop_back();
+                if (!L.body.insert(b).second && b != u) continue;
+                if (b == h) continue;
+                for (size_t p : G.blocks[b].pred) {
+                    if (G.blocks[p].reachable && !L.body.count(p)) st.push_back(p);
+                }
+            }
+        }
+    }
+    for (const auto& [h, L] : loops) {
+        for (size_t b : L.body) {
+            if (b == h) continue;
+            for (size_t p : G.blocks[b].pred) {
+                if (G.blocks[p].reachable && !L.body.count(p)) {
+                    fail(R, "tier3.multi_entry_loop", std::format("pc=0x{:04x}", X[G.blocks[b].first].offset),
+                         std::format("loop with header 0x{:04x} is entered at a non-header block", X[G.blocks[h].first].offset));
+                }
+            }
+        }
+    }
+    if (R.diagnostics.empty()) {
+        R.proofs.push_back(std::format("CFG: {} basic blocks, {} edges, {} natural loops; every retreating edge is a dominator back-edge "
+                                       "(reducible) and every loop is single-entry",
+                                       nb, edges, loops.size()));
+        ++R.obligations;
+    }
+
+    // ---- (3) ranking counters ----------------------------------------------------------
+    // nonzero-on-entry facts by forward data flow (meet = intersection)
+    std::vector<uint32_t> in(nb, 0xFFFFFFFFu);
+    in[0] = 0;
+    auto edge_out = [&](size_t b, size_t to) -> uint32_t {
+        uint32_t f = in[b];
+        for (size_t i = G.blocks[b].first; i <= G.blocks[b].last; ++i) f = nz_transfer(X[i], f);
+        const XInst& j = X[G.blocks[b].last];
+        if (j.flow == Flow::Jcc && (j.cc == 4 || j.cc == 5)) {
+            const bool taken = G.block_of[G.index_of_pc.at(size_t(j.target))] == to;
+            const bool fall = G.blocks[b].last + 1 < X.size() && G.block_of[G.blocks[b].last + 1] == to;
+            const bool nz_edge = (j.cc == 4 && fall && !taken) || (j.cc == 5 && taken && !fall);
+            if (nz_edge) {
+                for (size_t k = G.blocks[b].last; k-- > G.blocks[b].first;) {
+                    if (!writes_flags(X[k])) continue;
+                    const auto [r, w] = zf_register(X[k]);
+                    bool clobbered = false;
+                    for (size_t q = k + 1; q < G.blocks[b].last; ++q) clobbered |= r >= 0 && ((gpr_defs(X[q]) >> r) & 1u);
+                    if (r >= 0 && !clobbered) f |= nz_bits(r, w);
+                    break;
+                }
+            }
+        }
+        return f;
+    };
+    for (bool changed = true; changed;) {
+        changed = false;
+        for (size_t b = 1; b < nb; ++b) {
+            if (!G.blocks[b].reachable) continue;
+            uint32_t m = 0xFFFFFFFFu;
+            for (size_t p : G.blocks[b].pred) {
+                if (G.blocks[p].reachable) m &= edge_out(p, b);
+            }
+            if (m != in[b]) {
+                in[b] = m;
+                changed = true;
+            }
+        }
+    }
+    // unsigned intervals by forward data flow (join = hull, widened after 8 visits per block)
+    std::vector<std::optional<IState>> iin(nb);
+    iin[0] = IState{};
+    auto iedge_out = [&](size_t b, size_t to) -> std::optional<IState> {
+        if (!iin[b]) return std::nullopt;
+        IState s = *iin[b];
+        for (size_t i = G.blocks[b].first; i <= G.blocks[b].last; ++i) itv_transfer(X[i], s);
+        const XInst& j = X[G.blocks[b].last];
+        if (j.flow == Flow::Jcc) {
+            const bool taken = G.block_of[G.index_of_pc.at(size_t(j.target))] == to;
+            const bool fall = G.blocks[b].last + 1 < X.size() && G.block_of[G.blocks[b].last + 1] == to;
+            if (taken != fall) itv_refine(X, G.blocks[b].first, G.blocks[b].last, taken, s);
+        }
+        return s;
+    };
+    {
+        std::vector<unsigned> visits(nb, 0);
+        for (bool changed = true; changed;) {
+            changed = false;
+            for (size_t b = 1; b < nb; ++b) {
+                if (!G.blocks[b].reachable) continue;
+                std::optional<IState> m;
+                for (size_t p : G.blocks[b].pred) {
+                    if (!G.blocks[p].reachable) continue;
+                    auto e = iedge_out(p, b);
+                    if (!e) continue;
+                    if (!m) {
+                        m = *e;
+                    } else {
+                        for (size_t r = 0; r < 16; ++r) (*m)[r] = itv_hull((*m)[r], (*e)[r]);
+                    }
+                }
+                if (!m) continue;
+                if (iin[b]) {
+                    for (size_t r = 0; r < 16; ++r) (*m)[r] = itv_hull((*m)[r], (*iin[b])[r]);  // ascending chain
+                }
+                if (m == iin[b]) continue;
+                if (iin[b] && ++visits[b] > 8) {
+                    for (size_t r = 0; r < 16; ++r) {
+                        if ((*m)[r].lo < (*iin[b])[r].lo) (*m)[r].lo = 0;
+                        if ((*m)[r].hi > (*iin[b])[r].hi) (*m)[r].hi = ~uint64_t(0);
+                    }
+                }
+                if (m != iin[b]) {
+                    iin[b] = m;
+                    changed = true;
+                }
+            }
+        }
+    }
+    auto defs_in_loop = [&](const NaturalLoop& L, int r) {
+        std::vector<size_t> out;
+        for (size_t b : L.body) {
+            for (size_t i = G.blocks[b].first; i <= G.blocks[b].last; ++i) {
+                if ((gpr_defs(X[i]) >> r) & 1u) out.push_back(i);
+            }
+        }
+        return out;
+    };
+    std::string ctx_name;
+    int ctx_reg = -1;
+    for (const auto& [name, reg] : M.reg_in) {
+        if (name == "ctx" || name == "rodata") {
+            ctx_name = name;
+            ctx_reg = int(reg);
+        }
+    }
+    size_t ranked = 0;
+    for (const auto& [h, L] : loops) {
+        for (size_t u : L.latches) {
+            const XInst& j = X[G.blocks[u].last];
+            const std::string where = std::format("latch pc=0x{:04x}", j.offset);
+            if (j.flow != Flow::Jcc) {
+                fail(R, "tier3.latch_unconditional", where, "loop back-edge is not a conditional branch (no exit test on the latch)");
+                continue;
+            }
+            size_t fi = SIZE_MAX;
+            for (size_t k = G.blocks[u].last; k-- > G.blocks[u].first;) {
+                if (writes_flags(X[k])) {
+                    fi = k;
+                    break;
+                }
+            }
+            if (fi == SIZE_MAX) {
+                fail(R, "tier3.no_ranking", where, "no flag-setting instruction in the latch block");
+                continue;
+            }
+            const XInst& f = X[fi];
+            const int ak = alu_kind(f);
+            std::string proof;
+            // (a) dec r / sub r, K ; jnz / jae / ja / jg / jge
+            const bool dec_like = !f.mem && (is_dec(f) || (ak == 5 && f.has_imm && f.imm > 0 && f.op != 0x2C && f.op != 0x2D));
+            if (dec_like) {
+                const int r = f.rm;
+                const int64_t d = is_dec(f) ? 1 : f.imm;
+                const auto defs = defs_in_loop(L, r);
+                if (defs.size() != 1 || defs[0] != fi) {
+                    fail(R, "tier3.counter_redefined", where, std::format("counter {} is written {} times inside the loop", reg_name(r, f.opsize), defs.size()));
+                    continue;
+                }
+                if (j.cc == 5) {
+                    if (d != 1) {
+                        fail(R, "tier3.no_ranking", where, std::format("sub {}, {} ; jnz needs a divisibility proof", reg_name(r, f.opsize), d));
+                        continue;
+                    }
+                    bool guarded = true;
+                    uint64_t min_entry = ~uint64_t(0);
+                    for (size_t p : G.blocks[h].pred) {
+                        if (!G.blocks[p].reachable || L.body.count(p)) continue;
+                        const uint32_t facts = edge_out(p, h);
+                        const bool nz = (facts & nz_bits(r, f.opsize) & (f.opsize == 32 ? (1u << (16 + r)) : (1u << r))) != 0;
+                        const auto iv = iedge_out(p, h);
+                        const bool itv_nz = iv && (*iv)[size_t(r)].lo >= 1 && (f.opsize == 64 || (*iv)[size_t(r)].fits32());
+                        if (iv) min_entry = std::min(min_entry, itv_nz ? (*iv)[size_t(r)].lo : (nz ? 1 : 0));
+                        if (!nz && !itv_nz) guarded = false;
+                    }
+                    if (!guarded) {
+                        fail(R, "tier3.counter_zero_entry", where,
+                             std::format("{} may be 0 on loop entry: dec ; jnz would wrap and run 2^{} times", reg_name(r, f.opsize), f.opsize));
+                        continue;
+                    }
+                    proof = std::format("{}: ranking {} decreases by 1 to 0 (dec ; jnz), {} >= {} on every entry edge", where,
+                                        reg_name(r, f.opsize), reg_name(r, f.opsize), std::max<uint64_t>(min_entry, 1));
+                } else if (j.cc == 3 || j.cc == 7 || j.cc == 0xD || j.cc == 0xF) {
+                    proof = std::format("{}: ranking {} decreases by {} and the loop exits on borrow / sign (no wrap)", where, reg_name(r, f.opsize), d);
+                } else {
+                    fail(R, "tier3.no_ranking", where, "decrementing counter with an unsupported exit condition");
+                    continue;
+                }
+            } else if (ak == 7 && !f.mem) {
+                // (b) cmp iv, bound ; jcc with a single monotone update of iv dominating the latch
+                const int a = (f.op == 0x3B) ? f.reg : f.rm;
+                const int b = (f.op == 0x39) ? f.reg : (f.op == 0x3B ? f.rm : -1);
+                const auto defs = defs_in_loop(L, a);
+                if (defs.size() != 1) {
+                    fail(R, "tier3.no_ranking", where, std::format("induction variable {} has {} updates in the loop", reg_name(a), defs.size()));
+                    continue;
+                }
+                const XInst& upd = X[defs[0]];
+                if (!G.dominates(G.block_of[defs[0]], u)) {
+                    fail(R, "tier3.no_ranking", where, "the induction update does not execute on every iteration");
+                    continue;
+                }
+                int64_t step = 0;
+                if (is_inc(upd)) step = 1;
+                else if (is_dec(upd)) step = -1;
+                else if (alu_kind(upd) == 0 && upd.has_imm) step = upd.imm;
+                else if (alu_kind(upd) == 5 && upd.has_imm) step = -upd.imm;
+                if (step == 0 || upd.mem) {
+                    fail(R, "tier3.no_ranking", where, std::format("{} is not updated by a constant step", reg_name(a)));
+                    continue;
+                }
+                std::string bound;
+                bool invariant = false;
+                if (b < 0 && f.has_imm) {
+                    invariant = true;
+                    bound = std::to_string(f.imm);
+                } else if (b >= 0) {
+                    // The bound is invariant if it is never written in the loop, or if the definition
+                    // reaching the cmp (inside the latch block) is a 64-bit reload of the same slot of
+                    // the immutable context (whose base register is itself loop-invariant).
+                    size_t reach = SIZE_MAX;
+                    for (size_t q = G.blocks[u].first; q < fi; ++q) {
+                        if ((gpr_defs(X[q]) >> b) & 1u) reach = q;
+                    }
+                    if (reach == SIZE_MAX) {
+                        invariant = defs_in_loop(L, b).empty();
+                        bound = reg_name(b);
+                    } else {
+                        const XInst& ld = X[reach];
+                        invariant = ctx_reg >= 0 && !ld.vex && !ld.two_byte && ld.op == 0x8B && ld.W && ld.mem && ld.m.base == ctx_reg &&
+                                    ld.m.index < 0 && ld.reg == b && defs_in_loop(L, ctx_reg).empty();
+                        bound = std::format("{} (reloaded from immutable {}+0x{:x} before the compare)", reg_name(b), ctx_name, ld.m.disp);
+                    }
+                }
+                if (!invariant) {
+                    fail(R, "tier3.no_ranking", where, "loop bound is not invariant");
+                    continue;
+                }
+                const bool up_ok = step > 0 && (j.cc == 2 || j.cc == 6 || j.cc == 0xC || j.cc == 0xE || (j.cc == 5 && step == 1));
+                const bool down_ok = step < 0 && (j.cc == 3 || j.cc == 7 || j.cc == 0xD || j.cc == 0xF) && b < 0 && f.imm >= -step;
+                if (!up_ok && !down_ok) {
+                    fail(R, "tier3.no_ranking", where, "induction direction and exit condition do not form a ranking function");
+                    continue;
+                }
+                proof = up_ok ? std::format("{}: ranking {} - {} decreases by {} per iteration (cmp ; j{} with invariant bound)", where, bound,
+                                            reg_name(a), step, j.cc == 2 ? "b" : j.cc == 6 ? "be" : j.cc == 5 ? "ne" : "l")
+                              : std::format("{}: ranking {} - {} decreases by {} (bound {} >= step: no wrap)", where, reg_name(a), bound, -step, bound);
+            } else {
+                fail(R, "tier3.no_ranking", where, std::format("no ranking function recognised for latch '{}'", f.mnemonic));
+                continue;
+            }
+            R.proofs.push_back(proof);
+            ++ranked;
+            ++R.obligations;
+        }
+    }
+    size_t witnesses = 0;
+    walk(M.wave->body, [&](const Stmt& s, size_t) { witnesses += s.head.starts_with("proof.terminates("); });
+    if (!loops.empty() && witnesses == 0) {
+        fail(R, "tier3.terminates_missing", "@wave", "machine loops exist but @wave carries no proof.terminates witness");
+    } else {
+        R.proofs.push_back(std::format("termination: {} machine loop latches ranked against {} @wave proof.terminates witnesses", ranked, witnesses));
+    }
+
+    // ---- (2) zero-trip base case -----------------------------------------------------
+    if (M.trip < 0) {
+        fail(R, "tier3.zero_trip", "@axiom", "no u64 trip-count parameter");
+    } else {
+        TripRun zt(M, X, 0);
+        zt.run();
+        for (const auto& v : zt.violations) fail(R, "tier3.zero_trip", std::format("{} = 0", M.trip_name()), v);
+        if (zt.violations.empty()) {
+            R.proofs.push_back(std::format("zero-trip base case {} = 0: {} path(s), {} instructions interpreted; {} region access(es) all within the "
+                                           "{} = 0 extent, {} region stores, {} ctx / {} rodata reads, {} fully masked-off memory ops{}",
+                                           M.trip_name(), zt.paths, zt.steps, zt.region_reads + zt.region_writes, M.trip_name(), zt.region_writes,
+                                           zt.ctx_reads, zt.rodata_reads, zt.masked_off, zt.prefetches ? std::format(", {} prefetch hints", zt.prefetches) : ""));
+            ++R.obligations;
+            if (!zt.oracle_note.empty()) {
+                R.proofs.push_back("zero-trip " + zt.oracle_note);
+                ++R.obligations;
+            }
+        }
+
+        // ---- (2b) bounded translation validation at concrete trip counts --------------------
+        // Boundary values of every vector / unroll / tile period plus each `cmp r, imm` threshold
+        // in the code (regime boundaries) and its successor.
+        std::set<uint64_t> ns{1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 23, 24, 25, 31, 32, 33, 47, 48, 63, 64, 65, 95, 96, 97,
+                              127, 128, 129, 255, 256, 257, 1000, 1031, 1032, 1033, 2047, 2048, 2049, 3000};
+        for (const XInst& x : X) {
+            if (alu_kind(x) == 7 && x.has_imm && x.imm > 0 && x.imm < (int64_t(1) << 20)) {
+                ns.insert(uint64_t(x.imm));
+                ns.insert(uint64_t(x.imm) + 1);
+            }
+        }
+        bool bounded = true;
+        uint64_t runs = 0, total_steps = 0, dd = 0, max_n = 0;
+        std::set<std::string> covered_all;
+        size_t forked_runs = 0;
+        for (uint64_t n : ns) {
+            TripRun tr(M, X, n);
+            if (!tr.extents_known()) {
+                bounded = false;
+                break;
+            }
+            tr.run();
+            ++runs;
+            total_steps += tr.steps;
+            dd += tr.dd_accesses;
+            max_n = std::max(max_n, n);
+            for (const auto& v : tr.violations) fail(R, "tier3.bounded", std::format("{} = {}", M.trip_name(), n), v);
+            std::vector<std::string> covered;
+            const auto gaps = tr.coverage_gaps(covered);
+            for (const auto& g : gaps) fail(R, "tier3.coverage", std::format("{} = {}", M.trip_name(), n), g);
+            if (tr.truncated) ++forked_runs;
+            for (auto& c : covered) covered_all.insert(c);
+            if (!tr.violations.empty() || !gaps.empty()) break;  // first failing trip count is the counterexample
+        }
+        if (!bounded) {
+            R.proofs.push_back(std::format("bounded translation validation deferred: region extents of {} are not determined by {} alone "
+                                           "(data-dependent sizes are bound by the Tier 2 witnesses and the sealed runtime)",
+                                           M.unit, M.trip_name()));
+        } else {
+            std::string cov;
+            for (const auto& c : covered_all) cov += (cov.empty() ? "" : ", ") + c;
+            R.proofs.push_back(std::format("bounded translation validation: {} concrete trip counts {} in [1, {}] (incl. every cmp threshold), "
+                                           "{} instructions interpreted with symbolic data: every known-offset access in bounds; full element "
+                                           "coverage (data-independent runs) of {{{}}}{}{}",
+                                           runs, M.trip_name(), max_n, total_steps, cov,
+                                           dd ? std::format("; {} data-dependent-offset accesses left to Tier 2 / TCB", dd) : "",
+                                           forked_runs ? std::format("; {} run(s) stopped at a data-dependent branch (prefix checked, no coverage claim)", forked_runs) : ""));
+            ++R.obligations;
+        }
+    }
+
+    // ---- (4) epilog reachability ---------------------------------------------------------
+    bool ymm = false;
+    for (const XInst& x : X) ymm |= x.vex && x.L;
+    std::vector<size_t> st;
+    size_t rets = 0;
+    for (size_t b = 0; b < nb; ++b) {
+        const XInst& x = X[G.blocks[b].last];
+        if (x.flow != Flow::Ret || !G.blocks[b].reachable) continue;
+        ++rets;
+        G.blocks[b].reaches_ret = true;
+        st.push_back(b);
+        const size_t ri = G.blocks[b].last;
+        if (ymm && (ri == 0 || X[ri - 1].mnemonic != "vzeroupper" || G.block_of[ri - 1] != b)) {
+            fail(R, "tier3.epilog", std::format("pc=0x{:04x}", x.offset), "ret is not preceded by vzeroupper in its own block");
+        }
+    }
+    while (!st.empty()) {
+        const size_t b = st.back();
+        st.pop_back();
+        for (size_t p : G.blocks[b].pred) {
+            if (!G.blocks[p].reaches_ret) {
+                G.blocks[p].reaches_ret = true;
+                st.push_back(p);
+            }
+        }
+    }
+    size_t padding = 0;
+    for (size_t b = 0; b < nb; ++b) {
+        const auto& B = G.blocks[b];
+        if (B.reachable && !B.reaches_ret) {
+            fail(R, "tier3.dead_cycle", std::format("pc=0x{:04x}", X[B.first].offset), "reachable block cannot reach any ret (infinite cycle)");
+        }
+        if (!B.reachable) {
+            bool nops = true;
+            for (size_t i = B.first; i <= B.last; ++i) nops &= X[i].mnemonic == "nop";
+            if (!nops) fail(R, "tier3.dead_code", std::format("pc=0x{:04x}", X[B.first].offset), "unreachable non-padding code");
+            else ++padding;
+        }
+    }
+    if (rets == 0) fail(R, "tier3.epilog", "unit", "no reachable ret");
+    R.proofs.push_back(std::format("epilog: {} reachable ret{}, every reachable block reaches a ret (no dead cycles), {} unreachable nop-padding block(s)",
+                                   rets, ymm ? " each immediately preceded by vzeroupper" : "", padding));
+    ++R.obligations;
+    R.summary = std::format("{} blocks, {} loops ranked, zero-trip + bounded-N coverage + epilog proven", nb, ranked);
+}
+
+}  // namespace hv
+
+// =====================================================================================
+// Public entry points
+// =====================================================================================
+namespace hv {
+inline bool preconditions(const UnitIR& ir, std::span<const uint8_t> code, const VerificationCertificate& cert, TierReport& R,
+                          UnitModel& M, std::vector<XInst>& X) {
+    if (!cert.verified || !certificate_intact(cert)) {
+        fail(R, "hybrid.tcb_precondition", "certificate", "the Minimal TCB certificate is not VERIFIED / intact");
+        return false;
+    }
+    if (sha256(code) != cert.sha256_code || cert.sha256_ir != merkle_root(ir)) {
+        fail(R, "hybrid.binding", "certificate", "certificate does not bind these code bytes and this IR");
+        return false;
+    }
+    M = build_model(ir);
+    if (!M.ok) {
+        fail(R, "hybrid.model", "IR", M.error);
+        return false;
+    }
+    auto xs = recover_operands(code, cert.listing);
+    if (!xs) {
+        fail(R, "hybrid.operands", "listing", xs.error());
+        return false;
+    }
+    X = std::move(*xs);
+    return true;
+}
+
+template <class F>
+inline TierReport run_tier(const char* name, const UnitIR& ir, std::span<const uint8_t> code, const VerificationCertificate& cert, F body) {
+    TierReport R;
+    R.name = name;
+    const Timer t;
+    UnitModel M;
+    std::vector<XInst> X;
+    try {
+        if (preconditions(ir, code, cert, R, M, X)) body(M, std::span<const XInst>(X), R);
+    } catch (const std::exception& e) {
+        fail(R, "hybrid.internal", name, e.what());
+    }
+    R.pass = R.diagnostics.empty();
+    R.elapsed_us = t.us();
+    if (R.summary.empty()) R.summary = std::format("{} obligations discharged", R.obligations);
+    return R;
+}
+}  // namespace hv
+
+inline TierReport verify_tier1_algebra(const UnitIR& ir, std::span<const uint8_t> code, const VerificationCertificate& cert) {
+    return hv::run_tier("tier1.algebra", ir, code, cert, [](const hv::UnitModel& M, std::span<const hv::XInst> X, TierReport& R) {
+        hv::verify_tier1(M, X, R);
+    });
+}
+inline TierReport verify_tier2_smt(const UnitIR& ir, std::span<const uint8_t> code, const VerificationCertificate& cert) {
+    return hv::run_tier("tier2.smt", ir, code, cert, [](const hv::UnitModel& M, std::span<const hv::XInst> X, TierReport& R) {
+        hv::verify_tier2(M, X, R);
+    });
+}
+inline TierReport verify_tier3_loop(const UnitIR& ir, std::span<const uint8_t> code, const VerificationCertificate& cert) {
+    return hv::run_tier("tier3.loop", ir, code, cert, [](const hv::UnitModel& M, std::span<const hv::XInst> X, TierReport& R) {
+        hv::verify_tier3(M, X, R);
+    });
+}
+
+inline HybridVerifyReport verify_hybrid(const UnitIR& ir, std::span<const uint8_t> code, const VerificationCertificate& tcb_cert) {
+    const hv::Timer t;
+    HybridVerifyReport rep;
+    rep.tier1 = verify_tier1_algebra(ir, code, tcb_cert);
+    rep.tier2 = verify_tier2_smt(ir, code, tcb_cert);
+    rep.tier3 = verify_tier3_loop(ir, code, tcb_cert);
+    rep.verified = rep.tier1.pass && rep.tier2.pass && rep.tier3.pass;
+    rep.elapsed_us = t.us();
+    return rep;
+}
+
+}  // namespace jot

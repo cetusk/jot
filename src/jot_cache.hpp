@@ -1,0 +1,602 @@
+// jot_cache.hpp -- size-capped LRU Merkle proof cache (Phase 1, Slice 1B)
+//
+// A verified unit is keyed by
+//
+//     key = SHA-256( "JOT-CACHE/1" || merkle_root(ir) || kVerifierBuildDigest || kHostSiliconTarget )
+//
+// so any change to the IR, to the verifier's obligation set (TCB certificate format +
+// hybrid-verifier schema) or to the silicon target yields a different key.
+//
+// On-disk layout (default directory `.jot-cache`):
+//
+//   index.bin        64-byte header + N x 64-byte records + SHA-256 trailer, rewritten
+//                    atomically (temp file + MoveFileExW(REPLACE_EXISTING | WRITE_THROUGH)).
+//                      header : "JOTCIDX1" | u32 version | u32 record_size | u64 count |
+//                               u64 next_seq | 32 B verifier build digest
+//                      record : 32 B key | u64 last_access_seq | u32 blob_size | u32 flags | 16 B zero
+//   <hex_key>.jcert  one self-checking blob per entry ("JOTCERT1" ... SHA-256 trailer): code bytes,
+//                    VerificationCertificate fields + digest, Tier 1/2/3 verdicts / proofs /
+//                    timings, the Silicon Provenance Map (interned L2/L0 strings) and build provenance.
+//
+// Quota: when the cache exceeds max_bytes (default 64 MiB; any value >= 4 KiB, e.g. 8 KiB in
+// tests) the least-recently-used entries are evicted down to an 85 % watermark (the entry just
+// written is kept unless it alone exceeds max_bytes).
+//
+// Zero trust: get() never believes a blob. It re-checks the blob's own SHA-256, the key and
+// IR root binding, sha256(code) == cert.sha256_code, re-runs the Minimal TCB
+// (verify_machine_code(code, expected_ir_root)) and requires certificate_intact() plus an
+// identical certificate digest. Any failure evicts the entry and reports a miss.
+#pragma once
+
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+
+#include "jot_hybrid_verify.hpp"
+#include "jot_ir.hpp"
+#include "jot_tcb.hpp"
+
+#include <algorithm>
+#include <bit>
+#include <cstdint>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <system_error>
+#include <vector>
+
+namespace jot {
+
+inline constexpr uint64_t kProofCacheDefaultMaxBytes = 64ull << 20;
+inline constexpr uint64_t kProofCacheMinBytes = 4096;
+inline constexpr uint32_t kProofCacheIndexVersion = 1;
+inline constexpr uint32_t kProofCacheRecordSize = 64;
+inline constexpr uint32_t kProofCacheBlobVersion = 1;
+inline constexpr std::string_view kProofCacheDefaultDir = ".jot-cache";
+
+// Digest of everything that defines "what was proven": the TCB certificate format, the
+// hybrid verifier's obligation schema and the cache format itself.
+inline Digest verifier_build_digest() {
+    Sha256 h;
+    h.update("JOT-VERIFIER-BUILD/1");
+    h.update("JOT-CERT/2");
+    h.update(kHybridVerifierSchema);
+    h.update("JOT-CACHE/1");
+    return h.finish();
+}
+
+inline Digest proof_cache_key(const Digest& ir_root) {
+    Sha256 h;
+    h.update("JOT-CACHE/1");
+    h.update(ir_root);
+    h.update(verifier_build_digest());
+    h.update(kHostSiliconTarget);
+    return h.finish();
+}
+
+struct CachedProvenance {
+    uint64_t pc_offset = 0;
+    std::string layer2_op, layer0_axiom, asm_desc;
+};
+
+struct CacheEntry {
+    Digest key{};
+    Digest ir_root{};
+    std::string unit_name;
+    std::string template_name;
+    uint32_t abi = 0;
+    std::vector<uint8_t> code;
+    VerificationCertificate cert;  // on get(): the freshly re-derived TCB certificate (with listing)
+    HybridVerifyReport hybrid;
+    std::vector<CachedProvenance> provenance;
+    std::string build;  // build provenance: verifier schema | silicon target
+};
+
+namespace cache_detail {
+
+struct Writer {
+    std::vector<uint8_t> b;
+    void u8(uint8_t v) { b.push_back(v); }
+    void u32(uint32_t v) {
+        for (int i = 0; i < 4; ++i) b.push_back(uint8_t(v >> (8 * i)));
+    }
+    void u64(uint64_t v) {
+        for (int i = 0; i < 8; ++i) b.push_back(uint8_t(v >> (8 * i)));
+    }
+    void f64(double v) { u64(std::bit_cast<uint64_t>(v)); }
+    void raw(std::span<const uint8_t> s) { b.insert(b.end(), s.begin(), s.end()); }
+    void raw(std::string_view s) { b.insert(b.end(), s.begin(), s.end()); }
+    void str(std::string_view s) {
+        u32(uint32_t(s.size()));
+        raw(s);
+    }
+    void bytes(std::span<const uint8_t> s) {
+        u32(uint32_t(s.size()));
+        raw(s);
+    }
+    void digest(const Digest& d) { raw(std::span<const uint8_t>(d)); }
+};
+
+struct Reader {
+    std::span<const uint8_t> b;
+    size_t p = 0;
+    bool ok = true;
+    bool need(size_t n) {
+        if (!ok || b.size() - p < n) ok = false;
+        return ok;
+    }
+    uint8_t u8() { return need(1) ? b[p++] : uint8_t(0); }
+    uint32_t u32() {
+        if (!need(4)) return 0;
+        uint32_t v = 0;
+        for (int i = 0; i < 4; ++i) v |= uint32_t(b[p++]) << (8 * i);
+        return v;
+    }
+    uint64_t u64() {
+        if (!need(8)) return 0;
+        uint64_t v = 0;
+        for (int i = 0; i < 8; ++i) v |= uint64_t(b[p++]) << (8 * i);
+        return v;
+    }
+    double f64() { return std::bit_cast<double>(u64()); }
+    std::string str() {
+        const uint32_t n = u32();
+        if (!need(n)) return {};
+        std::string s(reinterpret_cast<const char*>(b.data() + p), n);
+        p += n;
+        return s;
+    }
+    std::vector<uint8_t> bytes() {
+        const uint32_t n = u32();
+        if (!need(n)) return {};
+        std::vector<uint8_t> v(b.begin() + std::ptrdiff_t(p), b.begin() + std::ptrdiff_t(p + n));
+        p += n;
+        return v;
+    }
+    Digest digest() {
+        Digest d{};
+        if (!need(32)) return d;
+        std::memcpy(d.data(), b.data() + p, 32);
+        p += 32;
+        return d;
+    }
+    // Bounded element count (each element needs at least `min_bytes`).
+    std::optional<uint32_t> count(size_t min_bytes) {
+        const uint32_t n = u32();
+        if (!ok || uint64_t(n) * min_bytes > b.size() - p) {
+            ok = false;
+            return std::nullopt;
+        }
+        return n;
+    }
+};
+
+inline void put_tier(Writer& w, const TierReport& t) {
+    w.str(t.name);
+    w.u8(t.pass ? 1 : 0);
+    w.f64(t.elapsed_us);
+    w.str(t.summary);
+    w.u64(t.obligations);
+    w.u32(uint32_t(t.proofs.size()));
+    for (const auto& p : t.proofs) w.str(p);
+    w.u32(uint32_t(t.diagnostics.size()));
+    for (const auto& d : t.diagnostics) {
+        w.str(d.code);
+        w.str(d.where);
+        w.str(d.message);
+    }
+}
+
+inline TierReport get_tier(Reader& r) {
+    TierReport t;
+    t.name = r.str();
+    t.pass = r.u8() != 0;
+    t.elapsed_us = r.f64();
+    t.summary = r.str();
+    t.obligations = r.u64();
+    if (auto n = r.count(4)) {
+        for (uint32_t i = 0; i < *n && r.ok; ++i) t.proofs.push_back(r.str());
+    }
+    if (auto n = r.count(12)) {
+        for (uint32_t i = 0; i < *n && r.ok; ++i) {
+            Diagnostic d;
+            d.code = r.str();
+            d.where = r.str();
+            d.message = r.str();
+            t.diagnostics.push_back(std::move(d));
+        }
+    }
+    return t;
+}
+
+inline std::vector<uint8_t> encode_blob(const CacheEntry& e) {
+    Writer w;
+    w.raw(std::string_view("JOTCERT1"));
+    w.u32(kProofCacheBlobVersion);
+    w.digest(e.key);
+    w.digest(e.ir_root);
+    w.str(e.unit_name);
+    w.str(e.template_name);
+    w.u32(e.abi);
+    w.bytes(e.code);
+    // VerificationCertificate (all digest-bound fields + the digest)
+    const VerificationCertificate& c = e.cert;
+    w.digest(c.sha256_code);
+    w.digest(c.sha256_ir);
+    w.u64(c.code_size);
+    w.u64(c.inst_count);
+    w.u32(uint32_t(c.used_gprs) | (uint32_t(c.used_vecs) << 16));
+    w.u8(c.writes_memory ? 1 : 0);
+    w.u8(c.verified ? 1 : 0);
+    w.digest(c.cert_digest);
+    // Hybrid verifier verdicts
+    put_tier(w, e.hybrid.tier1);
+    put_tier(w, e.hybrid.tier2);
+    put_tier(w, e.hybrid.tier3);
+    w.f64(e.hybrid.elapsed_us);
+    w.u8(e.hybrid.verified ? 1 : 0);
+    // Silicon Provenance Map (L2 / L0 strings interned: they repeat per instruction) + build provenance
+    std::vector<std::string_view> table;
+    auto intern = [&](std::string_view v) {
+        for (size_t i = 0; i < table.size(); ++i) {
+            if (table[i] == v) return uint32_t(i);
+        }
+        table.push_back(v);
+        return uint32_t(table.size() - 1);
+    };
+    std::vector<std::pair<uint32_t, uint32_t>> refs;
+    for (const auto& p : e.provenance) refs.emplace_back(intern(p.layer2_op), intern(p.layer0_axiom));
+    w.u32(uint32_t(table.size()));
+    for (std::string_view t : table) w.str(t);
+    w.u32(uint32_t(e.provenance.size()));
+    for (size_t i = 0; i < e.provenance.size(); ++i) {
+        w.u32(uint32_t(e.provenance[i].pc_offset));
+        w.u32(refs[i].first);
+        w.u32(refs[i].second);
+        w.str(e.provenance[i].asm_desc);
+    }
+    w.str(e.build);
+    const Digest t = sha256(std::span<const uint8_t>(w.b));
+    w.digest(t);
+    return std::move(w.b);
+}
+
+inline std::optional<CacheEntry> decode_blob(std::span<const uint8_t> blob) {
+    if (blob.size() < 8 + 4 + 32) return std::nullopt;
+    const auto body = blob.first(blob.size() - 32);
+    Digest trailer{};
+    std::memcpy(trailer.data(), blob.data() + body.size(), 32);
+    if (sha256(body) != trailer) return std::nullopt;
+    if (std::memcmp(body.data(), "JOTCERT1", 8) != 0) return std::nullopt;
+    Reader r{body, 8};
+    if (r.u32() != kProofCacheBlobVersion) return std::nullopt;
+    CacheEntry e;
+    e.key = r.digest();
+    e.ir_root = r.digest();
+    e.unit_name = r.str();
+    e.template_name = r.str();
+    e.abi = r.u32();
+    e.code = r.bytes();
+    VerificationCertificate& c = e.cert;
+    c.sha256_code = r.digest();
+    c.sha256_ir = r.digest();
+    c.code_size = r.u64();
+    c.inst_count = r.u64();
+    const uint32_t regs = r.u32();
+    c.used_gprs = uint16_t(regs & 0xFFFFu);
+    c.used_vecs = uint16_t(regs >> 16);
+    c.writes_memory = r.u8() != 0;
+    c.verified = r.u8() != 0;
+    c.cert_digest = r.digest();
+    e.hybrid.tier1 = get_tier(r);
+    e.hybrid.tier2 = get_tier(r);
+    e.hybrid.tier3 = get_tier(r);
+    e.hybrid.elapsed_us = r.f64();
+    e.hybrid.verified = r.u8() != 0;
+    std::vector<std::string> table;
+    if (auto n = r.count(4)) {
+        for (uint32_t i = 0; i < *n && r.ok; ++i) table.push_back(r.str());
+    }
+    if (auto n = r.count(16)) {
+        for (uint32_t i = 0; i < *n && r.ok; ++i) {
+            CachedProvenance p;
+            p.pc_offset = r.u32();
+            const uint32_t l2 = r.u32(), l0 = r.u32();
+            if (l2 >= table.size() || l0 >= table.size()) return std::nullopt;
+            p.layer2_op = table[l2];
+            p.layer0_axiom = table[l0];
+            p.asm_desc = r.str();
+            e.provenance.push_back(std::move(p));
+        }
+    }
+    e.build = r.str();
+    if (!r.ok || r.p != body.size()) return std::nullopt;
+    return e;
+}
+
+inline std::optional<std::vector<uint8_t>> read_all(const std::filesystem::path& p, uint64_t limit) {
+    std::error_code ec;
+    const auto sz = std::filesystem::file_size(p, ec);
+    if (ec || sz > limit) return std::nullopt;
+    std::ifstream f(p, std::ios::binary);
+    if (!f) return std::nullopt;
+    std::vector<uint8_t> b(static_cast<size_t>(sz));
+    if (sz != 0 && !f.read(reinterpret_cast<char*>(b.data()), std::streamsize(sz))) return std::nullopt;
+    return b;
+}
+
+// Atomic replace: write `<path>.tmp`, flush, then MoveFileExW(REPLACE_EXISTING | WRITE_THROUGH).
+inline bool write_atomic(const std::filesystem::path& p, std::span<const uint8_t> data) {
+    std::filesystem::path tmp = p;
+    tmp += ".tmp";
+    {
+        std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
+        if (!f) return false;
+        if (!data.empty()) f.write(reinterpret_cast<const char*>(data.data()), std::streamsize(data.size()));
+        f.flush();
+        if (!f) return false;
+    }
+    if (!MoveFileExW(tmp.c_str(), p.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        std::error_code ec;
+        std::filesystem::remove(tmp, ec);
+        return false;
+    }
+    return true;
+}
+
+}  // namespace cache_detail
+
+class ProofCache {
+public:
+    struct Record {
+        Digest key{};
+        uint64_t last_access_seq = 0;
+        uint32_t blob_size = 0;
+        uint32_t flags = 0;  // bit 0: all tiers VERIFIED
+    };
+    struct Stats {
+        uint64_t hits = 0, misses = 0, puts = 0, evictions = 0, corrupt_evictions = 0;
+    };
+
+    explicit ProofCache(std::filesystem::path dir = std::filesystem::path(kProofCacheDefaultDir),
+                        uint64_t max_bytes = kProofCacheDefaultMaxBytes)
+        : dir_(std::move(dir)), max_bytes_(std::max(max_bytes, kProofCacheMinBytes)) {
+        std::error_code ec;
+        std::filesystem::create_directories(dir_, ec);
+        load_index();
+        purge_orphans();
+    }
+
+    static Digest cache_key(const Digest& ir_root) { return proof_cache_key(ir_root); }
+
+    const std::filesystem::path& dir() const { return dir_; }
+    uint64_t max_bytes() const { return max_bytes_; }
+    uint64_t watermark_bytes() const { return max_bytes_ / 100 * 85 + (max_bytes_ % 100) * 85 / 100; }
+    size_t size() const { return recs_.size(); }
+    const std::vector<Record>& records() const { return recs_; }
+    const Stats& stats() const { return stats_; }
+    std::filesystem::path index_path() const { return dir_ / "index.bin"; }
+    std::filesystem::path blob_path(const Digest& key) const { return dir_ / (to_hex(key) + ".jcert"); }
+    bool contains(const Digest& key) const { return find(key) != nullptr; }
+
+    // Index + blob bytes currently accounted against the quota.
+    uint64_t total_bytes() const {
+        uint64_t t = index_bytes(recs_.size());
+        for (const auto& r : recs_) t += r.blob_size;
+        return t;
+    }
+
+    // Zero-trust lookup. Returns the entry with a freshly re-derived TCB certificate.
+    std::optional<CacheEntry> get(const Digest& key, const Digest& expected_ir_root) {
+        Record* rec = find(key);
+        if (!rec) {
+            ++stats_.misses;
+            return std::nullopt;
+        }
+        auto e = load_and_check(key, expected_ir_root, rec->blob_size);
+        if (!e) {
+            ++stats_.misses;
+            ++stats_.corrupt_evictions;
+            evict(key);
+            return std::nullopt;
+        }
+        rec->last_access_seq = next_seq_++;
+        write_index();
+        ++stats_.hits;
+        return e;
+    }
+
+    // Stores a VERIFIED entry. Returns true if it is still cached after quota enforcement.
+    bool put(CacheEntry e) {
+        if (!e.hybrid.verified || !e.cert.verified || !certificate_intact(e.cert)) return false;
+        e.key = cache_key(e.ir_root);
+        if (e.build.empty()) e.build = std::format("{} | {}", kHybridVerifierSchema, kHostSiliconTarget);
+        const std::vector<uint8_t> blob = cache_detail::encode_blob(e);
+        if (!cache_detail::write_atomic(blob_path(e.key), blob)) return false;
+        Record* rec = find(e.key);
+        if (!rec) {
+            recs_.push_back(Record{e.key, 0, 0, 0});
+            rec = &recs_.back();
+        }
+        rec->last_access_seq = next_seq_++;
+        rec->blob_size = uint32_t(blob.size());
+        rec->flags = 1u;
+        ++stats_.puts;
+        enforce_quota(e.key);
+        write_index();
+        return contains(e.key);
+    }
+
+    bool evict(const Digest& key) {
+        auto it = std::find_if(recs_.begin(), recs_.end(), [&](const Record& r) { return r.key == key; });
+        std::error_code ec;
+        std::filesystem::remove(blob_path(key), ec);
+        if (it == recs_.end()) return false;
+        recs_.erase(it);
+        ++stats_.evictions;
+        write_index();
+        return true;
+    }
+
+private:
+    std::filesystem::path dir_;
+    uint64_t max_bytes_;
+    uint64_t next_seq_ = 1;
+    std::vector<Record> recs_;
+    Stats stats_;
+
+    static uint64_t index_bytes(size_t n) { return 64 + uint64_t(n) * kProofCacheRecordSize + 32; }
+
+    Record* find(const Digest& key) {
+        for (auto& r : recs_) {
+            if (r.key == key) return &r;
+        }
+        return nullptr;
+    }
+    const Record* find(const Digest& key) const {
+        for (const auto& r : recs_) {
+            if (r.key == key) return &r;
+        }
+        return nullptr;
+    }
+
+    std::optional<CacheEntry> load_and_check(const Digest& key, const Digest& expected_ir_root, uint32_t blob_size) const {
+        auto raw = cache_detail::read_all(blob_path(key), uint64_t(blob_size));
+        if (!raw || raw->size() != blob_size) return std::nullopt;
+        auto e = cache_detail::decode_blob(*raw);
+        if (!e) return std::nullopt;
+        // Key / IR binding.
+        if (e->key != key || e->ir_root != expected_ir_root || cache_key(expected_ir_root) != key) return std::nullopt;
+        if (!e->hybrid.verified || !e->hybrid.tier1.pass || !e->hybrid.tier2.pass || !e->hybrid.tier3.pass) return std::nullopt;
+        // Stored certificate must bind these exact code bytes and this IR.
+        const VerificationCertificate& c = e->cert;
+        if (!c.verified || sha256(e->code) != c.sha256_code || c.sha256_ir != expected_ir_root) return std::nullopt;
+        // Re-run the Minimal TCB on the cached bytes. The stored digest (which also binds the TCB
+        // listing, not stored in the blob) must equal the digest of the freshly derived certificate,
+        // and every stored field must agree with the fresh one: certificate_intact() of the stored
+        // certificate is thereby established against the re-derived listing.
+        VerificationCertificate fresh = verify_machine_code(e->code, expected_ir_root);
+        if (!fresh.verified || !certificate_intact(fresh) || fresh.cert_digest != c.cert_digest) return std::nullopt;
+        if (fresh.sha256_code != c.sha256_code || fresh.sha256_ir != c.sha256_ir || fresh.code_size != c.code_size ||
+            fresh.inst_count != c.inst_count || fresh.used_gprs != c.used_gprs || fresh.used_vecs != c.used_vecs ||
+            fresh.writes_memory != c.writes_memory || fresh.code_size != e->code.size()) {
+            return std::nullopt;
+        }
+        e->cert = std::move(fresh);
+        return e;
+    }
+
+    // Over quota: evict least-recently-used entries down to the 85 % watermark. The entry just
+    // written (`newest`, the MRU) is only evicted if it alone still exceeds the hard cap.
+    void enforce_quota(const Digest& newest) {
+        if (total_bytes() <= max_bytes_) return;
+        std::sort(recs_.begin(), recs_.end(), [](const Record& a, const Record& b) { return a.last_access_seq < b.last_access_seq; });
+        const uint64_t target = watermark_bytes();
+        auto drop = [&](size_t i) {
+            std::error_code ec;
+            std::filesystem::remove(blob_path(recs_[i].key), ec);
+            recs_.erase(recs_.begin() + std::ptrdiff_t(i));
+            ++stats_.evictions;
+        };
+        size_t i = 0;
+        while (i < recs_.size() && total_bytes() > target) {
+            if (recs_[i].key == newest) {
+                ++i;
+                continue;
+            }
+            drop(i);
+        }
+        while (!recs_.empty() && total_bytes() > max_bytes_) drop(0);
+    }
+
+    void load_index() {
+        recs_.clear();
+        next_seq_ = 1;
+        auto raw = cache_detail::read_all(index_path(), 64ull << 20);
+        if (!raw || raw->size() < 64 + 32) return;
+        const auto body = std::span<const uint8_t>(*raw).first(raw->size() - 32);
+        Digest trailer{};
+        std::memcpy(trailer.data(), raw->data() + body.size(), 32);
+        if (sha256(body) != trailer || std::memcmp(body.data(), "JOTCIDX1", 8) != 0) return;
+        cache_detail::Reader r{body, 8};
+        if (r.u32() != kProofCacheIndexVersion || r.u32() != kProofCacheRecordSize) return;
+        const uint64_t n = r.u64();
+        const uint64_t seq = r.u64();
+        if (r.digest() != verifier_build_digest()) return;  // different verifier: start afresh
+        if (!r.ok || body.size() != 64 + n * kProofCacheRecordSize) return;
+        std::vector<Record> recs;
+        for (uint64_t i = 0; i < n; ++i) {
+            Record rec;
+            rec.key = r.digest();
+            rec.last_access_seq = r.u64();
+            rec.blob_size = r.u32();
+            rec.flags = r.u32();
+            r.p += 16;
+            recs.push_back(rec);
+        }
+        recs_ = std::move(recs);
+        next_seq_ = seq;
+        for (const auto& rec : recs_) next_seq_ = std::max(next_seq_, rec.last_access_seq + 1);
+    }
+
+    void write_index() const {
+        cache_detail::Writer w;
+        w.raw(std::string_view("JOTCIDX1"));
+        w.u32(kProofCacheIndexVersion);
+        w.u32(kProofCacheRecordSize);
+        w.u64(recs_.size());
+        w.u64(next_seq_);
+        w.digest(verifier_build_digest());
+        for (const auto& rec : recs_) {
+            w.digest(rec.key);
+            w.u64(rec.last_access_seq);
+            w.u32(rec.blob_size);
+            w.u32(rec.flags);
+            for (int i = 0; i < 16; ++i) w.u8(0);
+        }
+        const Digest t = sha256(std::span<const uint8_t>(w.b));
+        w.digest(t);
+        cache_detail::write_atomic(index_path(), w.b);
+    }
+
+    // Blobs not in the index, stale temp files and index records without a blob are dropped.
+    void purge_orphans() {
+        std::error_code ec;
+        bool dirty = false;
+        for (auto it = std::filesystem::directory_iterator(dir_, ec); !ec && it != std::filesystem::directory_iterator(); it.increment(ec)) {
+            const auto& p = it->path();
+            const auto ext = p.extension().string();
+            if (ext == ".tmp") {
+                std::error_code rm;
+                std::filesystem::remove(p, rm);
+            } else if (ext == ".jcert") {
+                const std::string stem = p.stem().string();
+                const bool known = std::any_of(recs_.begin(), recs_.end(), [&](const Record& r) { return to_hex(r.key) == stem; });
+                if (!known) {
+                    std::error_code rm;
+                    std::filesystem::remove(p, rm);
+                }
+            }
+        }
+        for (size_t i = recs_.size(); i-- > 0;) {
+            std::error_code fe;
+            const auto sz = std::filesystem::file_size(blob_path(recs_[i].key), fe);
+            if (fe || sz != recs_[i].blob_size) {
+                std::filesystem::remove(blob_path(recs_[i].key), fe);
+                recs_.erase(recs_.begin() + std::ptrdiff_t(i));
+                dirty = true;
+            }
+        }
+        if (dirty) write_index();
+    }
+};
+
+}  // namespace jot
