@@ -30,6 +30,7 @@
 #include "jot_tcb.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <expected>
@@ -71,6 +72,41 @@ public:
     }
     ~ExecutableUnit() { release(); }
 
+    // The ABI tag selects the calling convention the bytes are entered with, so it must be
+    // consistent with the (digest-bound) certificate: probes are IR-free, read-only runtime
+    // units with a fixed frame; IR-lowered leaf units never use a spill frame; the GEMM
+    // micro-kernel is the only spill-frame, memory-writing IR unit. nullptr = compatible.
+    static const char* abi_cert_mismatch(const VerificationCertificate& cert, abi::KernelAbi kind) {
+        using K = abi::KernelAbi;
+        const bool has_ir = cert.sha256_ir != Digest{};
+        switch (kind) {
+            case K::ProbeAddChain:
+            case K::ProbeFmaLatency:
+            case K::ProbeLoadBw:
+            case K::ProbeFmaThroughput: {
+                if (has_ir || cert.writes_memory) return "probe ABI requires an IR-free, read-only certificate";
+                const bool frame_ok = kind == K::ProbeFmaThroughput
+                                          ? cert.uses_spill_frame && cert.saved_gprs == 0 && cert.saved_xmms == 0x7c0 &&
+                                                cert.frame_bytes == 88
+                                          : !cert.uses_spill_frame;
+                return frame_ok ? nullptr : "probe ABI frame does not match the certificate";
+            }
+            case K::DotF32:
+            case K::FilterGtF32:
+            case K::AxpyF32:
+            case K::ClampSumF32:
+            case K::SpmvCsrF32:
+            case K::WaveGeneric:
+                return !cert.uses_spill_frame && has_ir ? nullptr
+                                                        : "leaf ABI requires an IR-bound certificate without a spill frame";
+            case K::GemmMicro6x16F32:
+                return cert.uses_spill_frame && cert.writes_memory && has_ir
+                           ? nullptr
+                           : "GEMM ABI requires an IR-bound, memory-writing spill-frame certificate";
+        }
+        return "unknown kernel ABI";
+    }
+
     static std::expected<ExecutableUnit, std::string> load(std::span<const uint8_t> code,
                                                            const VerificationCertificate& cert, abi::KernelAbi kind,
                                                            uint32_t required_align) {
@@ -78,6 +114,7 @@ public:
         if (!certificate_intact(cert)) return std::unexpected(std::string("certificate digest mismatch (tampered)"));
         if (cert.code_size != code.size()) return std::unexpected(std::string("certificate code_size mismatch"));
         if (sha256(code) != cert.sha256_code) return std::unexpected(std::string("sha256(code) != cert.sha256_code"));
+        if (auto why = abi_cert_mismatch(cert, kind)) return std::unexpected(std::string(why));
         // Zero trust: the TCB re-decodes the exact bytes about to be mapped.
         // Spill-frame units are re-verified under the canonical frame grammar the certificate
         // claims (uses_spill_frame is digest-bound, so it cannot be flipped without detection).
@@ -737,12 +774,29 @@ inline std::optional<uint64_t> matrix_bytes(uint64_t rows, uint64_t cols, uint64
 }
 inline bool range_ok(const void* p, uint64_t bytes) { return reinterpret_cast<uintptr_t>(p) <= UINTPTR_MAX - bytes; }
 
+// Domain of the certified Higham postcondition: gamma_f32(K + 2) needs (K + 2) * 2^-24 < 1; the
+// IR declares (and Tier 1/2 check) the safe half-range proof.size(K <= 2^23).
+inline constexpr uint64_t kGemmMaxK = 8388608;
+// fp.mode(.., ftz_daz=off): MXCSR.FTZ (bit 15) and MXCSR.DAZ (bit 6) must both be clear.
+inline bool mxcsr_ftz_daz_off() noexcept { return (_mm_getcsr() & 0x8040u) == 0; }
+// alpha is applied after the K-step reduction: an extreme alpha lets the unscaled A*B products
+// overflow / underflow although the scaled result is normal, outside the gamma_f32(K + 2) model.
+inline bool gemm_scalars_ok(float alpha, float beta) noexcept {
+    if (!std::isfinite(alpha) || !std::isfinite(beta)) return false;
+    const float a = std::fabs(alpha);
+    return alpha == 0.0f || (a >= 0x1p-60f && a <= 0x1p60f);
+}
+// The packed A micro-panel stride, rounded to 8 floats so every panel keeps proof.align(A_panel, 32).
+inline constexpr size_t a_panel_stride(size_t kb) noexcept { return (6 * kb + 7) & ~size_t(7); }
+
 }  // namespace ffi_detail
 
 // gemm_micro_6x16_f32_raw(&ctx): one 6x16 tile, C_tile = alpha * A_panel * B_panel + beta * C_tile.
 // Gate: the IR contract of examples/gemm_micro_6x16_f32.jots -- panels non-NULL and 32B aligned,
 // C_tile non-NULL and aligned to the unit's proof.align, ldc >= 16 floats, no wrap, C rows disjoint
-// from both panels, reserved == 0, flags in {0, 1}.
+// from both panels, A_panel disjoint from B_panel, reserved == 0, flags in {0, 1} with
+// flags == 1 exactly when beta == 0 (beta_is_zero), K <= 2^23, finite alpha / beta with alpha == 0
+// or 2^-60 <= |alpha| <= 2^60, and MXCSR with FTZ = DAZ = 0 (fp.mode ftz_daz=off).
 inline std::expected<void, std::string> ffi_call_gemm_micro_6x16_f32(const ExecutableUnit& u, const abi::GemmMicroCtx& ctx) {
     using namespace ffi_detail;
     if (!u.loaded() || u.abi() != abi::KernelAbi::GemmMicro6x16F32) {
@@ -751,7 +805,14 @@ inline std::expected<void, std::string> ffi_call_gemm_micro_6x16_f32(const Execu
     if (ctx.reserved != 0 || (ctx.flags & ~uint64_t(1)) != 0) {
         return std::unexpected(std::string("ffi.ingress_gate: GemmMicroCtx.reserved must be 0 and flags must be 0 or 1"));
     }
-    if (ctx.K > UINT64_MAX / 64) return std::unexpected(std::string("ffi.ingress_gate: K > u64_max / 64"));
+    if ((ctx.flags == 1) != (ctx.beta == 0.0f)) {
+        return std::unexpected(std::string("ffi.ingress_gate: GemmMicroCtx.flags must be 1 exactly when beta == 0"));
+    }
+    if (!gemm_scalars_ok(ctx.alpha, ctx.beta)) {
+        return std::unexpected(std::string("ffi.ingress_gate: alpha / beta must be finite, alpha 0 or within [2^-60, 2^60]"));
+    }
+    if (!mxcsr_ftz_daz_off()) return std::unexpected(std::string("ffi.ingress_gate: MXCSR FTZ/DAZ set (fp.mode ftz_daz=off)"));
+    if (ctx.K > kGemmMaxK) return std::unexpected(std::string("ffi.ingress_gate: K > 8388608 (proof.size)"));
     if (ctx.ldc_bytes < 64 || ctx.ldc_bytes % 4 != 0) {
         return std::unexpected(std::string("ffi.ingress_gate: ldc_bytes must be a multiple of 4 and >= 64 (ldc >= 16)"));
     }
@@ -763,6 +824,9 @@ inline std::expected<void, std::string> ffi_call_gemm_micro_6x16_f32(const Execu
         }
         if (!range_ok(ctx.A_panel, a_bytes) || !range_ok(ctx.B_panel, b_bytes)) {
             return std::unexpected(std::string("ffi.ingress_gate: panel extent wraps the address space"));
+        }
+        if (!disjoint_bytes(ctx.A_panel, a_bytes, ctx.B_panel, b_bytes)) {
+            return std::unexpected(std::string("ffi.ingress_gate: A_panel overlaps B_panel (region.disjoint)"));
         }
     }
     if (!ctx.C_tile) return std::unexpected(std::string("ffi.ingress_gate: C_tile is NULL"));
@@ -784,10 +848,12 @@ namespace ffi_detail {
 
 // Packs rows [0, mb) x cols [0, kb) of A (leading dimension lda) into ceil(mb/6) MR = 6 micro-panels
 // laid out k-major: panel p, step k -> 6 consecutive floats (rows 6p..6p+5, zero-padded past mb).
+// Panel p starts at out + p * a_panel_stride(kb), a multiple of 32 bytes (proof.align(A_panel, 32)).
 inline void pack_a_panel(const float* A, size_t lda, size_t mb, size_t kb, float* out) {
+    const size_t stride = a_panel_stride(kb);
     for (size_t p = 0; p * 6 < mb; ++p) {
         const size_t rows = std::min<size_t>(6, mb - p * 6);
-        float* dst = out + p * 6 * kb;
+        float* dst = out + p * stride;
         const float* src = A + p * 6 * lda;
         if (rows == 6) {
             for (size_t k = 0; k < kb; ++k) {
@@ -842,6 +908,10 @@ inline std::expected<void, std::string> ffi_call_gemm_f32(const ExecutableUnit& 
         return std::unexpected(std::string("ffi.ingress_gate: blocking needs mc = 6*i, nc = 16*j (i, j <= 1024), 1 <= kc <= 16384"));
     }
     if (M == 0 || N == 0) return {};
+    if (!gemm_scalars_ok(alpha, beta)) {
+        return std::unexpected(std::string("ffi.ingress_gate: alpha / beta must be finite, alpha 0 or within [2^-60, 2^60]"));
+    }
+    if (!mxcsr_ftz_daz_off()) return std::unexpected(std::string("ffi.ingress_gate: MXCSR FTZ/DAZ set (fp.mode ftz_daz=off)"));
     if (!C) return std::unexpected(std::string("ffi.ingress_gate: C is NULL"));
     if (ldc < N) return std::unexpected(std::string("ffi.ingress_gate: ldc < N"));
     const auto c_bytes = matrix_bytes(M, N, ldc);
@@ -858,6 +928,15 @@ inline std::expected<void, std::string> ffi_call_gemm_f32(const ExecutableUnit& 
         if (!disjoint_bytes(C, *c_bytes, A, *a_bytes) || !disjoint_bytes(C, *c_bytes, B, *b_bytes)) {
             return std::unexpected(std::string("ffi.ingress_gate: C overlaps A or B (region.disjoint)"));
         }
+        // A caller-supplied workspace is overwritten by packing: no operand may live inside it.
+        if (ws) {
+            const uint64_t wa = uint64_t(ws->a_capacity()) * sizeof(float), wb = uint64_t(ws->b_capacity()) * sizeof(float);
+            const bool a_ok = !ws->a() || (disjoint_bytes(ws->a(), wa, A, *a_bytes) && disjoint_bytes(ws->a(), wa, B, *b_bytes) &&
+                                           disjoint_bytes(ws->a(), wa, C, *c_bytes));
+            const bool b_ok = !ws->b() || (disjoint_bytes(ws->b(), wb, A, *a_bytes) && disjoint_bytes(ws->b(), wb, B, *b_bytes) &&
+                                           disjoint_bytes(ws->b(), wb, C, *c_bytes));
+            if (!a_ok || !b_ok) return std::unexpected(std::string("ffi.ingress_gate: A, B or C overlaps the GemmWorkspace"));
+        }
     }
     if (K == 0) {  // C = beta * C, never reading C when beta == 0
         for (size_t i = 0; i < M; ++i) {
@@ -873,7 +952,7 @@ inline std::expected<void, std::string> ffi_call_gemm_f32(const ExecutableUnit& 
     static thread_local GemmWorkspace tls_ws;
     GemmWorkspace& W = ws ? *ws : tls_ws;
     const size_t mcb = std::min(mc, (M + 5) / 6 * 6), ncb = std::min(nc, (N + 15) / 16 * 16), kcb = std::min(kc, K);
-    if (!W.reserve(mcb * kcb, ncb * kcb)) return std::unexpected(std::string("ffi.gemm: workspace allocation failed"));
+    if (!W.reserve(mcb / 6 * a_panel_stride(kcb), ncb * kcb)) return std::unexpected(std::string("ffi.gemm: workspace allocation failed"));
     float* const Ap = W.a();
     float* const Bp = W.b();
     const GemmMicroRawFn kernel = u.entry<GemmMicroRawFn>();
@@ -897,7 +976,7 @@ inline std::expected<void, std::string> ffi_call_gemm_f32(const ExecutableUnit& 
                     for (size_t ir = 0; ir * 6 < mb; ++ir) {
                         const size_t m_rem = std::min<size_t>(6, mb - ir * 6);
                         float* ct = C + (ic + ir * 6) * ldc + jc + jr * 16;
-                        ctx.A_panel = Ap + ir * 6 * kb;
+                        ctx.A_panel = Ap + ir * a_panel_stride(kb);
                         ctx.B_panel = Bp + jr * 16 * kb;
                         ctx.K = kb;
                         ctx.alpha = alpha;

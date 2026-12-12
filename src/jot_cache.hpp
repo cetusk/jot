@@ -34,7 +34,9 @@
 // (verify_machine_code(code, expected_ir_root)) and requires certificate_intact() plus an
 // identical certificate digest, and requires the hybrid report to be intact and bound to the
 // expected IR root, these code bytes and that certificate. Any failure evicts the entry and
-// reports a miss. put() refuses a report that is not bound to the entry it is stored with.
+// reports a miss. put() refuses a report that is not bound to the entry it is stored with or
+// that this process did not mint (HybridVerifyReport::mint_mac), and both directions refuse an
+// ABI tag that is a probe, undefined, or inconsistent with the certificate's frame / store facts.
 #pragma once
 
 #ifndef WIN32_LEAN_AND_MEAN
@@ -512,21 +514,29 @@ public:
         rec->last_access_seq = next_seq_++;  // recs_ is unchanged since find(): same lock, no eviction
         write_index();
         ++stats_.hits;
+        // The entry passed every zero-trust check above: this process vouches for the report, so
+        // it can be put() again (re-cached / migrated) like a freshly verified one.
+        mint_hybrid_report(e->hybrid);
         return e;
     }
 
     // Stores a VERIFIED entry. Returns true if it is still cached after quota enforcement.
     // The hybrid report must be the intact one verify_hybrid() bound to exactly this IR root,
     // these code bytes and this TCB certificate: a verdict is never transplanted to other IR.
+    // The report must also carry this process's mint_mac: a report whose fields were edited and
+    // whose report_digest was recomputed (e.g. transplanted to other IR) is refused. The ABI tag
+    // must be a cacheable IR-unit ABI consistent with the certificate (see abi_matches_cert).
     bool put(CacheEntry e) {
         if (!e.hybrid.verified || !e.cert.verified || !certificate_intact(e.cert)) return false;
         if (!e.hybrid.tier1.pass || !e.hybrid.tier2.pass || !e.hybrid.tier3.pass) return false;
+        if (!abi_matches_cert(e.abi, e.cert)) return false;
         const Digest code_hash = sha256(e.code);
         if (e.cert.sha256_ir != e.ir_root || e.cert.sha256_code != code_hash) return false;
         if (!hybrid_report_intact(e.hybrid) || e.hybrid.sha256_ir != e.ir_root || e.hybrid.sha256_code != code_hash ||
             e.hybrid.cert_digest != e.cert.cert_digest) {
             return false;
         }
+        if (!hybrid_report_minted(e.hybrid)) return false;
         e.key = cache_key(e.ir_root);
         if (e.build.empty()) e.build = std::format("{} | {}", kHybridVerifierSchema, kHostSiliconTarget);
         const std::vector<uint8_t> blob = cache_detail::encode_blob(e);
@@ -564,6 +574,27 @@ private:
 
     static uint64_t index_bytes(size_t n) { return 64 + uint64_t(n) * kProofCacheRecordSize + 32; }
 
+    // Only IR-lowered units are cached (probes are runtime-only, never IR-bound), and the ABI tag
+    // selects the entry convention, so it must agree with the digest-bound frame / store facts:
+    // the GEMM micro-kernel is exactly the spill-frame, memory-writing unit; every other cached
+    // ABI is a leaf unit without a spill frame.
+    static bool abi_matches_cert(uint32_t abi_tag, const VerificationCertificate& c) {
+        using K = abi::KernelAbi;
+        switch (abi_tag) {
+            case uint32_t(K::DotF32):
+            case uint32_t(K::FilterGtF32):
+            case uint32_t(K::AxpyF32):
+            case uint32_t(K::ClampSumF32):
+            case uint32_t(K::SpmvCsrF32):
+            case uint32_t(K::WaveGeneric):
+                return !c.uses_spill_frame;
+            case uint32_t(K::GemmMicro6x16F32):
+                return c.uses_spill_frame && c.writes_memory;
+            default:  // probes (ProbeAddChain / ProbeFma* / ProbeLoadBw) and undefined tags
+                return false;
+        }
+    }
+
     Record* find(const Digest& key) {
         for (auto& r : recs_) {
             if (r.key == key) return &r;
@@ -585,6 +616,7 @@ private:
         // Key / IR binding.
         if (e->key != key || e->ir_root != expected_ir_root || cache_key(expected_ir_root) != key) return std::nullopt;
         if (!e->hybrid.verified || !e->hybrid.tier1.pass || !e->hybrid.tier2.pass || !e->hybrid.tier3.pass) return std::nullopt;
+        if (!abi_matches_cert(e->abi, e->cert)) return std::nullopt;
         // Stored certificate must bind these exact code bytes and this IR.
         const VerificationCertificate& c = e->cert;
         const Digest code_hash = sha256(e->code);

@@ -1045,7 +1045,8 @@ struct InstInfo {
     bool mem_rsp = false;          // memory operand whose base is rsp
     bool mem_index = false;        // memory operand with an index (GPR or VSIB vector)
     int64_t disp = 0;
-    uint32_t access_bytes = 0;     // conservative upper bound of the bytes a memory operand touches
+    uint32_t access_bytes = 0;     // bytes the memory operand touches (exact for the scalar / GPR forms the
+                                   // decoder classifies, otherwise the full vector width: an upper bound)
     bool rsp_reg = false;          // rsp named as a register (non-memory) operand
     bool is_lea = false;
     int8_t stack = 0;              // +1: push r64, -1: pop r64 (spill-frame mode only)
@@ -1251,7 +1252,7 @@ private:
     size_t finish() {
         cur_.length = p_ - off_;
         if (cur_.length > 15) return reject("decode.too_long", "instruction exceeds 15 bytes");
-        if (ci_.has_mem) ci_.access_bytes = ci_.vex ? (ci_.L ? 32u : 16u) : 8u;  // conservative upper bound
+        if (ci_.has_mem && ci_.access_bytes == 0) ci_.access_bytes = ci_.vex ? (ci_.L ? 32u : 16u) : 8u;  // upper bound
         insts.push_back(cur_);
         info.push_back(ci_);
         return cur_.length;
@@ -1331,6 +1332,32 @@ private:
         return decode_legacy(rex, o66, f2, f3);
     }
 
+    // Memory operand width of a VEX instruction of the verified subset. Scalar (m32 / m64), GPR and
+    // broadcast-source forms are exact; every other form touches at most the full vector (16 / 32 B).
+    static uint32_t vex_access_bytes(unsigned map, unsigned pp, uint8_t opc, unsigned W, unsigned L) {
+        const uint32_t vec = L ? 32u : 16u;
+        if (map == 1) {
+            switch (opc) {
+                case 0x10: case 0x11: case 0x51: case 0x58: case 0x59: case 0x5C: case 0x5D: case 0x5E: case 0x5F: case 0xC2:
+                    return pp == 2 ? 4u : pp == 3 ? 8u : vec;  // F3: ss (m32), F2: sd (m64), LIG
+                case 0x2E: case 0x2F: return pp == 0 ? 4u : vec;  // vucomiss / vcomiss m32
+                case 0x6E: case 0x7E: return pp == 1 ? (W ? 8u : 4u) : vec;  // vmovd / vmovq
+                default: return vec;
+            }
+        }
+        if (map == 2 && pp == 1) {
+            switch (opc) {
+                case 0x18: case 0x58: return 4u;  // vbroadcastss / vpbroadcastd m32
+                case 0x19: return 8u;             // vbroadcastsd m64
+                case 0x99: case 0xA9: case 0xB9: return W ? 8u : 4u;  // scalar FMA
+                case 0x21: case 0x31: return L ? 8u : 4u;             // vpmov{s,z}xbd m32 / m64
+                default: return vec;
+            }
+        }
+        if (map == 2 && (opc == 0xF2 || opc == 0xF5 || opc == 0xF7)) return W ? 8u : 4u;  // BMI r/m32 / r/m64
+        return vec;
+    }
+
     // ------------------------------------------------------------------------------
     size_t decode_vex() {
         const uint8_t esc = code_[p_];
@@ -1396,6 +1423,7 @@ private:
         }
         ModRM m;
         if (!modrm(m, R, X, B, e->rm, e->rmreq)) return 0;
+        if (m.is_mem) ci_.access_bytes = vex_access_bytes(map, pp, opc, W, L);
         const bool scalar_move_mem = map == 1 && pp == 2 && (opc == 0x10 || opc == 0x11) && m.is_mem;
         if (scalar_move_mem && vvvv != 0) {
             return reject("decode.ud", std::format("#UD: {} memory form requires VEX.vvvv=1111b", cur_.mnemonic));
@@ -1429,11 +1457,29 @@ private:
         return finish();
     }
 
+    // Exact memory operand width of a legacy instruction: r/m8 forms 1, movzx/movsx r/m16 2,
+    // movsxd r/m32 4, otherwise operand size (REX.W 8, 66 2, default 4).
+    static uint32_t legacy_access_bytes(uint8_t op, uint8_t op2, unsigned W, bool o66) {
+        if (op == 0x0F) {
+            if (op2 == 0xB6 || op2 == 0xBE || (op2 >= 0x90 && op2 <= 0x9F)) return 1u;  // movzx/movsx r/m8, setcc
+            if (op2 == 0xB7 || op2 == 0xBF) return 2u;                                    // movzx/movsx r/m16
+        } else {
+            const bool byte_alu = op < 0x40 && (op & 7u) <= 2u && (op & 1u) == 0;  // ALU r/m8, r8 / r8, r/m8
+            if (byte_alu || op == 0x80 || op == 0x84 || op == 0x86 || op == 0x88 || op == 0x8A || op == 0xC0 ||
+                op == 0xC6 || op == 0xD0 || op == 0xD2 || op == 0xF6 || op == 0xFE) {
+                return 1u;
+            }
+            if (op == 0x63) return 4u;  // movsxd r64, r/m32
+        }
+        return W ? 8u : o66 ? 2u : 4u;
+    }
+
     // ------------------------------------------------------------------------------
     size_t decode_legacy(uint8_t rex, bool o66, bool f2, bool f3) {
         const unsigned W = (rex >> 3) & 1u, R = (rex >> 2) & 1u, X = (rex >> 1) & 1u, B = rex & 1u;
         const size_t immz = (o66 && !W) ? 2 : 4;
         uint8_t op = code_[p_++];
+        uint8_t op2 = 0;  // second opcode byte (0F xx)
         ci_.op = op;
         ci_.rex_w = W != 0;
         ci_.o66 = o66;
@@ -1468,7 +1514,7 @@ private:
 
         if (op == 0x0F) {
             if (!avail(1)) return reject("decode.truncated", "truncated two-byte opcode");
-            const uint8_t op2 = code_[p_++];
+            op2 = code_[p_++];
             switch (op2) {
                 case 0x05: cur_.mnemonic = "syscall"; hazard("hazard.syscall", "raw syscall forbidden by @cap.grant(none)"); break;
                 case 0x34: cur_.mnemonic = "sysenter"; hazard("hazard.syscall", "raw sysenter forbidden by @cap.grant(none)"); break;
@@ -1649,6 +1695,7 @@ private:
         if (has_modrm) {
             ModRM m;
             if (!modrm(m, R, X, B, RK::Gpr, rmreq)) return 0;
+            if (m.is_mem) ci_.access_bytes = legacy_access_bytes(op, op2, W, o66);
             if (m.is_mem) {
                 const bool legacy_store =
                     (op < 0x40 && (op & 7u) <= 1u && (op >> 3) != 7u) ||  // ALU r/m, r (except cmp)

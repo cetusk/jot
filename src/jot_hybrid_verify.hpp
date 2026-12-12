@@ -69,8 +69,10 @@
 #include <functional>
 #include <limits>
 #include <map>
+#include <memory>
 #include <numeric>
 #include <optional>
+#include <random>
 #include <set>
 #include <span>
 #include <string>
@@ -110,6 +112,12 @@ struct HybridVerifyReport {
     Digest sha256_code{};
     Digest cert_digest{};
     Digest report_digest{};
+    // Process-private authenticator (HMAC-SHA256 under a per-process random key) over the
+    // binding, report_digest and verdict, stamped only by verify_hybrid() and by a proof-cache
+    // lookup that re-validated the stored entry. Not part of report_digest and never persisted:
+    // a report whose fields were edited and rehashed (report_digest recomputed) carries no
+    // valid mint_mac, so ProofCache::put() refuses it. See hybrid_report_minted().
+    Digest mint_mac{};
     const char* verdict() const { return verified ? "VERIFIED" : "REJECTED"; }
 };
 
@@ -155,6 +163,69 @@ inline Digest hybrid_report_digest(const HybridVerifyReport& r) {
 
 // True iff the report is unmodified since verify_hybrid() bound it (digest recomputed).
 inline bool hybrid_report_intact(const HybridVerifyReport& r) { return r.report_digest == hybrid_report_digest(r); }
+
+namespace mint_detail {
+
+// 256-bit key drawn once per process: std::random_device (MSVC: rand_s / RtlGenRandom), mixed
+// with the TSC, the steady clock and stack / heap / code addresses (ASLR) through SHA-256.
+inline const Digest& process_key() {
+    static const Digest key = [] {
+        Sha256 h;
+        h.update("JOT-MINT-KEY/1");
+        std::random_device rd;
+        for (int i = 0; i < 16; ++i) h.update_u32(rd());
+        int stack_probe = 0;
+        const auto heap_probe = std::make_unique<int>(0);
+        h.update_u64(uint64_t(std::chrono::steady_clock::now().time_since_epoch().count()));
+        h.update_u64(uint64_t(std::chrono::system_clock::now().time_since_epoch().count()));
+        h.update_u64(uint64_t(reinterpret_cast<uintptr_t>(&stack_probe)));
+        h.update_u64(uint64_t(reinterpret_cast<uintptr_t>(heap_probe.get())));
+        h.update_u64(uint64_t(reinterpret_cast<uintptr_t>(&process_key)));
+        return h.finish();
+    }();
+    return key;
+}
+
+// HMAC-SHA256(process_key, "JOT-MINT/1" || ir || code || cert || report_digest || verified).
+inline Digest mint_mac(const Digest& ir, const Digest& code, const Digest& cert, const Digest& report, bool verified) {
+    std::array<uint8_t, 64> ipad{}, opad{};
+    const Digest& k = process_key();
+    for (size_t i = 0; i < 64; ++i) {
+        const uint8_t b = i < k.size() ? k[i] : 0;
+        ipad[i] = uint8_t(b ^ 0x36);
+        opad[i] = uint8_t(b ^ 0x5c);
+    }
+    Sha256 inner;
+    inner.update(ipad);
+    inner.update("JOT-MINT/1");
+    inner.update(ir);
+    inner.update(code);
+    inner.update(cert);
+    inner.update(report);
+    inner.update_u8(verified ? 1 : 0);
+    const Digest d = inner.finish();
+    Sha256 outer;
+    outer.update(opad);
+    outer.update(d);
+    return outer.finish();
+}
+
+}  // namespace mint_detail
+
+// Expected authenticator of a report bound to (ir, code, cert) in this process.
+inline Digest hybrid_report_mac(const HybridVerifyReport& r) {
+    return mint_detail::mint_mac(r.sha256_ir, r.sha256_code, r.cert_digest, r.report_digest, r.verified);
+}
+// Stamps a report this process derived (verify_hybrid) or re-validated (proof-cache lookup).
+inline void mint_hybrid_report(HybridVerifyReport& r) { r.mint_mac = hybrid_report_mac(r); }
+// True iff this process minted the report: intact AND its fields were never edited and rehashed.
+inline bool hybrid_report_minted(const HybridVerifyReport& r) {
+    if (!hybrid_report_intact(r)) return false;
+    const Digest want = hybrid_report_mac(r);
+    uint8_t diff = 0;
+    for (size_t i = 0; i < want.size(); ++i) diff = uint8_t(diff | (want[i] ^ r.mint_mac[i]));
+    return diff == 0;
+}
 
 namespace hv {
 
@@ -5183,19 +5254,25 @@ inline void verify_tier3(const UnitModel& M, std::span<const XInst> X, TierRepor
 //
 //   Tier 1  rounding depth: every accumulator ymm(4+2r+h) is zeroed once, receives exactly one
 //           vfmadd231ps per k step (A row r broadcast x B half h, k-ordered), then exactly one
-//           vmulps by alpha and, on the beta path, one vfmadd231ps by beta: D(K) = K + 2 per
-//           element, proven <= the affine gamma_f32 budget of @axiom for every K; the decoded
-//           canonical frame (pushes / sub rsp / xmm saves) equals the IR abi.spill_frame.
+//           vmulps by alpha (straight-line up to the only beta_is_zero branch: never skipped) and,
+//           on the beta path, one vfmadd231ps by beta: D(K) = K + 2 per element, proven <= the
+//           affine gamma_f32 budget of @axiom for every K, with the budget < 2^24 on the whole
+//           req proof.size(K <= K_max) domain (Higham needs d*u < 1); the @axiom postcondition and
+//           the @wave dataflow are the template's; the decoded canonical frame (pushes / sub rsp /
+//           xmm saves) equals the IR abi.spill_frame.
 //   Tier 2  QF_BV (AIG + CDCL): GemmMicroCtx field accesses (offset + width, rcx never written),
 //           A_panel / B_panel affine offsets on the unrolled and the cleanup loop for every 64-bit
-//           K <= u64_max / 64, vmovaps alignment of every B access, C row pointers recovered from
-//           the lea chain and every C access inside rows(C_tile) for all ldc >= 16, each
-//           (row, half) stored exactly once per beta path and read only on the beta != 0 path.
+//           K <= K_max against the IR-declared extents (req proof.size / region<f32, n>), the
+//           rdx / r8 cursors bound to [rcx+0] / [rcx+8], vmovaps alignment of every B access, C
+//           row pointers recovered from the lea chain and every C access inside the declared
+//           C_tile for all ldc >= ldc_min (rows disjoint), each (row, half) stored exactly once
+//           per beta path and read (only at those sites) only on the beta != 0 path.
 //   Tier 3  ranking: dec rax; jnz latches entered through mov rax, r9; shr|and|test; jz past the
 //           loop (rax nonzero on entry, written only by the latch), trip partition
-//           U * (K >> s) + (K & (U - 1)) == K for every 64-bit K; concrete translation
-//           validation: an independent x86 subset emulator runs the exact bytes for
-//           K in {0, 1, 2, 3, 4, 5, 7, 8, 16, 33} x {beta_is_zero (NaN C), beta = 0.5} x
+//           U * (K >> s) + (K & (U - 1)) == K for every 64-bit K, bound to the @wave witness
+//           proof.terminates(steps = K); concrete translation validation: an independent x86
+//           subset emulator runs the exact bytes for
+//           K in {0, 1, 2, 3, 4, 5, 7, 8, 16, 33, 64} x {beta_is_zero (NaN C), beta = 0.5} x
 //           ldc in {16, 21} and matches a bit-exact fmaf oracle, with zero reads of C when
 //           beta_is_zero, every C element written exactly once, padding untouched, nothing
 //           outside ctx / panels / C_tile / the frame accessed, callee-saved state restored.
@@ -5614,6 +5691,236 @@ private:
     }
 };
 
+// ---- IR contract of the template (re-derived from the IR, never from the encoder) ----------
+// Higham's gamma_f32(d) = d*u / (1 - d*u) (u = 2^-24) is a finite, positive bound only for
+// d*u < 1, i.e. d <= 2^24 - 1: every rounding depth the @axiom budget promises over the whole
+// declared size domain must stay below this.
+inline constexpr int64_t kGammaDepthLimit = (int64_t(1) << 24) - 1;
+inline constexpr uint64_t kKMaxLimit = 16777213;  // (K + 2) * 2^-24 < 1 for the code's K + 2 roundings
+inline constexpr int64_t kExtentCoefLimit = int64_t(1) << 30;
+
+// elems(v) = c0 + c1 * v of a region extent, proven affine on sample points (incl. 2^20, 2^40).
+struct AffineExtent {
+    int64_t c0 = 0, c1 = 0;
+};
+
+inline std::optional<AffineExtent> affine_extent(std::string_view expr, const std::string& var) {
+    const auto e = parse_ex(expr);
+    if (!e) return std::nullopt;
+    auto at = [&](int64_t v) { return eval_int(*e, IntEnv{{var, v}}); };
+    const auto e0 = at(0), e1 = at(1);
+    if (!e0 || !e1) return std::nullopt;
+    const AffineExtent a{*e0, *e1 - *e0};
+    for (int64_t v : {int64_t(2), int64_t(3), int64_t(7), int64_t(64), int64_t(1000), int64_t(1) << 20, int64_t(1) << 40}) {
+        const auto ev = at(v);
+        const auto want = mul_ck(a.c1, v);
+        if (!ev || !want || *ev != a.c0 + *want) return std::nullopt;
+    }
+    return a;
+}
+
+// The size domain and region extents the template's proofs are discharged under.
+struct IrContract {
+    uint64_t k_max = 0;    // req proof.size(K <= k_max)   (decimal literal)
+    uint64_t ldc_min = 0;  // req proof.size(ldc >= ldc_min) (decimal literal)
+    AffineExtent a, b, c;  // A_panel(K), B_panel(K), C_tile(ldc) element counts
+    std::string err;
+};
+
+inline std::optional<uint64_t> decimal(std::string_view s) {
+    uint64_t v = 0;
+    if (s.empty() || s.size() > 19) return std::nullopt;
+    for (char ch : s) {
+        if (ch < '0' || ch > '9') return std::nullopt;
+        v = v * 10 + uint64_t(ch - '0');
+    }
+    return v;
+}
+
+// Signature (names, order, types / mutability: the GemmMicroCtx field mapping), the two size
+// preconditions and the affine region extents. Anything else is outside the template's contract.
+inline IrContract ir_contract(const UnitModel& M) {
+    IrContract C;
+    static constexpr std::array<std::string_view, 7> names = {"K", "A_panel", "B_panel", "C_tile", "ldc", "alpha", "beta"};
+    if (M.params.size() != names.size()) {
+        C.err = std::format("@axiom signature has {} parameters; GemmMicroCtx binds exactly (K, A_panel, B_panel, C_tile, ldc, alpha, beta)",
+                            M.params.size());
+        return C;
+    }
+    for (size_t i = 0; i < names.size(); ++i) {
+        const Param& p = M.params[i];
+        bool ok = p.name == names[i];
+        if (i == 0 || i == 4) ok = ok && p.u64;
+        else if (i == 5 || i == 6) ok = ok && p.f32;
+        else ok = ok && p.region && p.elem == "f32" && p.mut == (i == 3);
+        if (!ok) {
+            C.err = std::format("@axiom parameter {} '{}:{}' does not match the GemmMicroCtx field '{}' ({})", i, p.name, p.type, names[i],
+                                i == 0 || i == 4 ? "u64" : i >= 5 ? "f32" : i == 3 ? "region_mut<f32, ..>" : "region<f32, ..>");
+            return C;
+        }
+    }
+    bool have_k = false, have_ldc = false;
+    for (const std::string& r : M.size_reqs) {
+        if (r.starts_with("K <= ") && !have_k) {
+            const auto v = decimal(std::string_view(r).substr(5));
+            if (!v) {
+                C.err = std::format("req proof.size({}): the K bound must be a decimal literal", r);
+                return C;
+            }
+            C.k_max = *v;
+            have_k = true;
+        } else if (r.starts_with("ldc >= ") && !have_ldc) {
+            const auto v = decimal(std::string_view(r).substr(7));
+            if (!v) {
+                C.err = std::format("req proof.size({}): the ldc bound must be a decimal literal", r);
+                return C;
+            }
+            C.ldc_min = *v;
+            have_ldc = true;
+        } else {
+            C.err = std::format("req proof.size({}) is outside the template contract (exactly one K <= n and one ldc >= n)", r);
+            return C;
+        }
+    }
+    if (!have_k || !have_ldc) {
+        C.err = "the IR must state req proof.size(K <= n) and req proof.size(ldc >= n)";
+        return C;
+    }
+    if (C.k_max > kKMaxLimit || C.k_max > UINT64_MAX / 64) {
+        C.err = std::format("req proof.size(K <= {}) admits K with (K + 2) * 2^-24 >= 1: gamma_f32(K + 2) is not a valid bound there "
+                            "(need K <= {})", C.k_max, kKMaxLimit);
+        return C;
+    }
+    const struct {
+        AffineExtent* out;
+        size_t param;
+        const char* var;
+        int64_t c1_limit;
+    } ext[3] = {{&C.a, 1, "K", kExtentCoefLimit}, {&C.b, 2, "K", kExtentCoefLimit}, {&C.c, 3, "ldc", 16}};
+    for (const auto& x : ext) {
+        const Param& p = M.params[x.param];
+        const auto a = affine_extent(p.size_expr, x.var);
+        if (!a || a->c0 < 0 || a->c1 < 0 || a->c0 > kExtentCoefLimit || a->c1 > x.c1_limit) {
+            C.err = std::format("{} extent '{}' is not a non-negative affine function of {} with bounded coefficients", p.name, p.size_expr, x.var);
+            return C;
+        }
+        *x.out = *a;
+    }
+    return C;
+}
+
+// The @wave program the template implements, rendered one statement per line ("{" / "}" mark
+// blocks). `keep` selects the statements a tier binds: Tier 1 the dataflow, Tier 2 / 3 the
+// loop witnesses.
+inline void render_wave(const std::vector<Stmt>& body, size_t depth, const std::function<bool(const Stmt&)>& keep, std::string& out) {
+    for (const Stmt& s : body) {
+        if (!keep(s)) continue;
+        out.append(depth * 2, ' ');
+        out += s.head;
+        if (s.has_block) {
+            out += " {\n";
+            render_wave(s.body, depth + 1, keep, out);
+            out.append(depth * 2, ' ');
+            out += '}';
+        }
+        out += '\n';
+    }
+}
+
+inline bool is_proof_stmt(const Stmt& s) { return s.head.starts_with("proof."); }
+
+inline constexpr std::string_view kWaveHeader = "pipe<W=8>(K, A_panel, B_panel, C_tile, ldc, alpha, beta) verifies_algebraic(spec)";
+// Dataflow (proof witnesses stripped): K k-ordered FMAs into 12 zeroed accumulators, ONE alpha
+// scale after the loop, then C' = acc (beta_is_zero) or fma(beta, C, acc).
+inline constexpr std::string_view kWaveDataflow =
+    "%acc[0..11]:v<W,f32> = splat(+0.0)\n"
+    "wave.loop iv(%k = 0 .. K step 1) {\n"
+    "  %acc[0..11]:v<W,f32> = fma_tile6x16(%acc[0..11], broadcast6(A_panel, 6*%k), load_tile2(B_panel, 16*%k))\n"
+    "}\n"
+    "%acc[0..11]:v<W,f32> = fmul(%acc[0..11], broadcast(alpha))\n"
+    "wave.if(beta_is_zero) {\n"
+    "  store_tile6x16(C_tile, ldc, %acc[0..11])\n"
+    "}\n"
+    "wave.if(not beta_is_zero) {\n"
+    "  store_tile6x16(C_tile, ldc, ffma(broadcast(beta), load_tile6x16(C_tile, ldc), %acc[0..11]))\n"
+    "}\n"
+    "wave.return_void\n";
+
+// Tier 1: @wave dataflow == the template's (alpha scale, beta combine, accumulator chain).
+inline std::string check_wave_dataflow(const UnitModel& M) {
+    if (!M.wave || M.wave->header != kWaveHeader) return std::format("@wave header must be '{}'", kWaveHeader);
+    std::string got;
+    render_wave(M.wave->body, 0, [](const Stmt& s) { return !is_proof_stmt(s); }, got);
+    if (got != kWaveDataflow) return "@wave dataflow differs from the 6x16 template (acc = sum_k fma(A, B); acc *= alpha; C' = acc | fma(beta, C, acc))";
+    return {};
+}
+
+// The single wave.loop of the @wave program (nullptr if absent or not unique).
+inline const Stmt* wave_loop(const UnitModel& M) {
+    if (!M.wave) return nullptr;
+    const Stmt* loop = nullptr;
+    for (const Stmt& s : M.wave->body) {
+        if (!s.head.starts_with("wave.loop")) continue;
+        if (loop) return nullptr;
+        loop = &s;
+    }
+    return loop;
+}
+
+// The canonical @axiom postcondition of the template, with the gamma_f32 budget as a hole.
+inline std::string canonical_postcondition(std::string_view budget) {
+    return std::format(
+        "forall(r in 0..6, c in 0..16: abs(real(C'[r*ldc+c]) - (real(alpha) * sum_real(k in 0..K: real(A_panel[6*k+r]) * "
+        "real(B_panel[16*k+c])) + real(beta) * real(C[r*ldc+c]))) <= gamma_f32({}) * (abs(real(alpha)) * sum_real(k in 0..K: "
+        "abs(real(A_panel[6*k+r]) * real(B_panel[16*k+c]))) + abs(real(beta) * real(C[r*ldc+c]))))",
+        budget);
+}
+inline constexpr std::string_view kEnsuresBetaZero = "beta_is_zero => reads(C_tile) == empty";
+inline constexpr std::string_view kEnsuresRows = "writes(C_tile) subset_of rows(C_tile, 6, 16, ldc)";
+
+// ---- control flow around the alpha scale -----------------------------------------------------
+// After the last k-loop latch the only branch before the C stores is the beta_is_zero test
+// (mov r8d, [rcx+48]; test r8d, 1; jnz), and no branch enters the block between the loop exit
+// and that test: every path from the loops to C passes every alpha vmulps exactly once.
+// Returns the index of the beta branch, or an error.
+inline std::expected<size_t, std::string> beta_branch(std::span<const XInst> X, const Shape& S) {
+    size_t j = S.store;
+    while (j < X.size() && X[j].flow != Flow::Jcc && X[j].flow != Flow::Jmp && X[j].flow != Flow::Ret) ++j;
+    if (j >= X.size() || j < S.store + 2) return std::unexpected(std::string("no beta_is_zero branch after the k loops"));
+    const XInst &br = X[j], &tst = X[j - 1], &mv = X[j - 2];
+    const bool is_test = legacy(tst) && tst.op == 0xF7 && tst.digit == 0 && !tst.mem && !tst.W && tst.rm == R8 && tst.has_imm && tst.imm == 1;
+    const bool is_mov = legacy(mv) && mv.op == 0x8B && !mv.W && !mv.o66 && plain_mem(mv, RCX) && mv.m.disp == kCtxFlags && mv.reg == R8;
+    if (br.flow != Flow::Jcc || br.cc != 5 || !is_test || !is_mov || br.target <= int64_t(br.offset)) {
+        return std::unexpected(std::format("{}: the first branch after the k loops is not 'mov r8d, [rcx+48]; test r8d, 1; jnz' "
+                                           "(alpha scaling must not be skippable)", at(br)));
+    }
+    for (const XInst& x : X) {
+        if (x.flow != Flow::Jcc && x.flow != Flow::Jmp) continue;
+        if (x.target > int64_t(X[S.store].offset) && x.target <= int64_t(br.offset)) {
+            return std::unexpected(std::format("{}: branch into the alpha-scaling block (target 0x{:04x})", at(x), x.target));
+        }
+    }
+    return j;
+}
+
+// rdx / r8 are the A / B cursors: each is written before the k loops only by its single
+// GemmMicroCtx load (A_panel @0, B_panel @8), and inside the loops only by the cursor add.
+inline std::string check_cursors(std::span<const XInst> X, const Shape& S) {
+    const size_t first = S.loops.front().head, last = S.loops.back().latch;
+    for (const auto& [reg, disp, name] : {std::tuple{int(RDX), kCtxA, "A_panel (rdx)"}, std::tuple{int(R8), kCtxB, "B_panel (r8)"}}) {
+        size_t loads = 0;
+        for (size_t i = 0; i <= last; ++i) {
+            if (!((gpr_defs(X[i]) >> reg) & 1u)) continue;
+            const bool in_loop = std::ranges::any_of(S.loops, [&](const KLoop& L) { return i >= L.head && i < L.latch; });
+            if (in_loop && is_grp1_imm(X[i], 0, reg, true)) continue;
+            if (i < first && is_load64(X[i], RCX, disp) && X[i].reg == reg && loads++ == 0) continue;
+            return std::format("{}: the {} cursor must be loaded once from [rcx+{}] and advanced only by the loop add", at(X[i]), name, disp);
+        }
+        if (loads != 1) return std::format("the {} cursor is not loaded from [rcx+{}]", name, disp);
+    }
+    return {};
+}
+
 }  // namespace gemm
 
 // ---- Tier 1 ------------------------------------------------------------------------------
@@ -5622,9 +5929,37 @@ inline void gemm_tier1(const UnitModel& M, std::span<const XInst> X, TierReport&
         fail(R, "tier1.fp_mode", "@axiom", "the 6x16 template contracts a*b+c into FMA and scales by alpha after the sum: fp.mode(bounded_reassoc) required");
         return;
     }
+    // (0) the IR states exactly the template's contract: canonical @wave dataflow (one alpha scale
+    // after the K-step chain, then the beta combine) and the canonical @axiom postcondition (the
+    // gamma_f32 budget is checked in (c)); the size domain is parsed for the Higham domain check.
+    if (const std::string why = gemm::check_wave_dataflow(M); !why.empty()) {
+        fail(R, "tier1.gemm_wave", "@wave", why);
+        return;
+    }
+    const auto budget = find_gamma(M.ensures);
+    const bool ens_ok = budget && M.ensures.size() == 3 && M.ensures[0] == gemm::canonical_postcondition(*budget) &&
+                        M.ensures[1] == gemm::kEnsuresBetaZero && M.ensures[2] == gemm::kEnsuresRows;
+    if (!ens_ok) {
+        fail(R, "tier1.gemm_postcondition", "@axiom ensures",
+             "the postcondition must be |C' - (alpha * sum_k A*B + beta * C)| <= gamma_f32(d) * (|alpha| * sum_k |A*B| + |beta * C|), "
+             "beta_is_zero => reads(C_tile) == empty, writes(C_tile) subset_of rows(C_tile, 6, 16, ldc)");
+        return;
+    }
+    const gemm::IrContract IC = gemm::ir_contract(M);
+    if (!IC.err.empty()) {
+        fail(R, "tier1.gemm_contract", "@axiom", IC.err);
+        return;
+    }
+    R.proofs.push_back("@wave dataflow and @axiom postcondition == the 6x16 template contract (alpha scales sum_k A*B once, beta scales C)");
+    ++R.obligations;
     const gemm::Shape S = gemm::analyze(X);
     if (!S.err.empty()) {
         fail(R, "tier1.gemm_shape", "machine code", S.err);
+        return;
+    }
+    const auto beta_br = gemm::beta_branch(X, S);
+    if (!beta_br) {
+        fail(R, "tier1.gemm_control", "machine code", beta_br.error());
         return;
     }
     // (a) decoded frame == IR abi.spill_frame
@@ -5658,7 +5993,7 @@ inline void gemm_tier1(const UnitModel& M, std::span<const XInst> X, TierReport&
         if (in_loop.count(i)) continue;
         const XInst& x = X[i];
         if (gemm::is_bcast_mem(x) && x.L && gemm::plain_mem(x, gemm::RCX)) {
-            if (x.m.disp == gemm::kCtxAlpha) alpha_reg = x.reg;
+            if (x.m.disp == gemm::kCtxAlpha && i > last_latch && i < *beta_br) alpha_reg = x.reg;
             if (x.m.disp == gemm::kCtxBeta) beta_reg = x.reg;
         }
         if (!x.vex || x.reg < 4 || x.reg > 15) continue;
@@ -5666,7 +6001,8 @@ inline void gemm_tier1(const UnitModel& M, std::span<const XInst> X, TierReport&
         const size_t r = size_t(x.reg);
         if (is_vex_op(x, 1, 0, 0x57) && !x.mem && x.vvvv == x.reg && x.rm == x.reg && i < first_loop) {
             ++zeroed[r];
-        } else if (is_vex_op(x, 1, 0, 0x59) && x.L && !x.mem && x.vvvv == x.reg && alpha_reg >= 0 && x.rm == alpha_reg && i > last_latch) {
+        } else if (is_vex_op(x, 1, 0, 0x59) && x.L && !x.mem && x.vvvv == x.reg && alpha_reg >= 0 && x.rm == alpha_reg && i > last_latch &&
+                   i < *beta_br) {
             ++alpha_mul[r];
             alpha_at[r] = i;
         } else if (gemm::is_fma231ps(x) && x.mem && beta_reg >= 0 && x.vvvv == beta_reg && alpha_mul[r] == 1 && i > alpha_at[r]) {
@@ -5683,7 +6019,8 @@ inline void gemm_tier1(const UnitModel& M, std::span<const XInst> X, TierReport&
         }
     }
     if (!R.diagnostics.empty()) return;
-    R.proofs.push_back("accumulators ymm4..ymm15: zeroed once, then K k-ordered fmas, alpha-scaled once (vmulps), beta-combined once "
+    R.proofs.push_back("accumulators ymm4..ymm15: zeroed once, then K k-ordered fmas, alpha-scaled once (vmulps) on the straight-line block "
+                       "between the last k-loop exit and the only beta_is_zero branch (no branch skips or enters it), beta-combined once "
                        "(vfmadd231ps [C]) => D_code(K) = K + 2 roundings per element (K + 1 when beta_is_zero)");
     ++R.obligations;
     // (c) D_code(K) = K + 2 <= D_axiom(K) for all K (D_axiom affine: + / * over K and literals)
@@ -5725,14 +6062,52 @@ inline void gemm_tier1(const UnitModel& M, std::span<const XInst> X, TierReport&
     }
     R.proofs.push_back(std::format("Higham: D_code({0}) = {0} + 2 <= D_axiom({0}) = gamma_f32({1}) = {2} + {3}*{0} for every {0} >= 0", Kn, *gamma, c0, c1));
     ++R.obligations;
+    // (d) Higham domain: gamma_f32(d) is a (finite, positive) bound only for d * 2^-24 < 1. The
+    // affine budget is largest at K = K_max, so it must stay below 2^24 there (this also gives
+    // (K_max + 2) * 2^-24 < 1 for the code's own depth).
+    const auto dmax = mul_ck(c1, int64_t(IC.k_max));
+    if (!dmax || *dmax > gemm::kGammaDepthLimit - c0 || IC.k_max + 2 > uint64_t(gemm::kGammaDepthLimit)) {
+        fail(R, "tier1.gamma_domain", "@axiom req proof.size",
+             std::format("D_axiom({0}) at {0} = {1} reaches 2^24: gamma_f32 is not a valid bound on the declared domain", Kn, IC.k_max));
+        return;
+    }
+    R.proofs.push_back(std::format("Higham domain: D_axiom({0}) <= {1} + {2}*{3} = {4} < 2^24 for every {0} <= {3} (req proof.size): gamma_f32 finite and "
+                                   "positive on the whole certified domain",
+                                   Kn, c0, c1, IC.k_max, c0 + *dmax));
+    ++R.obligations;
     R.summary = std::format("{} obligations: frame contract, 12 k-ordered accumulators, gamma_f32({}) budget", R.obligations, *gamma);
 }
 
 // ---- Tier 2 ------------------------------------------------------------------------------
-inline void gemm_tier2(const UnitModel&, std::span<const XInst> X, TierReport& R) {
+inline void gemm_tier2(const UnitModel& M, std::span<const XInst> X, TierReport& R) {
+    // The obligations below are discharged against the IR's own size domain and region extents
+    // (never against the template's assumptions about them).
+    const gemm::IrContract IC = gemm::ir_contract(M);
+    if (!IC.err.empty()) {
+        fail(R, "tier2.gemm_contract", "@axiom", IC.err);
+        return;
+    }
     const gemm::Shape S = gemm::analyze(X);
     if (!S.err.empty()) {
         fail(R, "tier2.gemm_shape", "machine code", S.err);
+        return;
+    }
+    {
+        const Stmt* loop = gemm::wave_loop(M);
+        std::string bounds;
+        if (loop) gemm::render_wave(loop->body, 0, [](const Stmt& st) { return st.head.starts_with("proof.affine_bounds("); }, bounds);
+        if (bounds != "proof.affine_bounds(6*%k + 5 < 6*K)\nproof.affine_bounds(16*%k + 15 < 16*K)\n") {
+            fail(R, "tier2.gemm_contract", "@wave", "the k loop must witness proof.affine_bounds(6*%k + 5 < 6*K) and (16*%k + 15 < 16*K)");
+            return;
+        }
+    }
+    if (const std::string why = gemm::check_cursors(X, S); !why.empty()) {
+        fail(R, "tier2.gemm_cursor", "machine code", why);
+        return;
+    }
+    const auto beta_br = gemm::beta_branch(X, S);
+    if (!beta_br) {
+        fail(R, "tier2.gemm_control", "machine code", beta_br.error());
         return;
     }
     uint64_t sat_calls = 0;
@@ -5765,28 +6140,35 @@ inline void gemm_tier2(const UnitModel&, std::span<const XInst> X, TierReport& R
     }
     R.proofs.push_back(std::format("GemmMicroCtx: {} reads, each a field at its exact offset and width; rcx never written; reserved never read", ctx_reads));
     ++R.obligations;
-    // (b) panel affine offsets for every k loop, every 64-bit K <= u64_max / 64
+    R.proofs.push_back("cursors: rdx = [rcx+0] (A_panel), r8 = [rcx+8] (B_panel), each loaded once before the k loops and advanced only by its loop add");
+    ++R.obligations;
+    // (b) panel affine offsets for every k loop, every 64-bit K <= K_max (req proof.size), against
+    // the declared extents |A_panel| = 4*(a0 + a1*K), |B_panel| = 4*(b0 + b1*K) bytes. Coefficients
+    // <= 2^30 and K <= 2^24 keep every term far below 2^64 (no wrap in the bit-vector model).
     const unsigned U = S.loops.front().steps, sh = unsigned(std::countr_zero(U));
     bv::BvSolver s;
     const bv::BV K = s.var("K", 64), t = s.var("t", 64);
-    const bv::ALit k_ok = s.ule(K, bv::BvSolver::constant(UINT64_MAX / 64, 64));
+    const bv::ALit k_ok = s.ule(K, bv::BvSolver::constant(IC.k_max, 64));
     const bv::BV main_trips = s.lshr(K, sh);
     for (size_t li = 0; li < S.loops.size(); ++li) {
         const gemm::KLoop& L = S.loops[li];
         const bool cleanup = li == 1;
         const bv::BV trips = cleanup ? s.and_(K, bv::BvSolver::constant(U - 1, 64)) : main_trips;
-        for (const auto& [stride, max_off, name] : {std::tuple{int64_t(24), L.a_max, "A"}, std::tuple{int64_t(64), L.b_max, "B"}}) {
+        for (const auto& [stride, max_off, name, ext] :
+             {std::tuple{int64_t(24), L.a_max, "A", IC.a}, std::tuple{int64_t(64), L.b_max, "B", IC.b}}) {
             if (max_off < 0) continue;
             bv::BV base = s.mul_const(t, uint64_t(stride) * L.steps);
             if (cleanup) base = s.add(base, s.mul_const(main_trips, uint64_t(stride) * U));
             const bv::BV last = s.add(base, bv::BvSolver::constant(uint64_t(max_off), 64));
+            const bv::BV extent = s.add(bv::BvSolver::constant(4 * uint64_t(ext.c0), 64), s.mul_const(K, 4 * uint64_t(ext.c1)));
             s.clear_assumptions();
             s.assume(k_ok);
             s.assume(s.ult(t, trips));
-            record(s.prove(s.ult(last, s.mul_const(K, uint64_t(stride)))),
-                   std::format("{} loop @0x{:04x}: {}_panel byte offset {}*t{} + {} < {}*{} for every trip t, every K <= u64_max/64",
+            record(s.prove(s.ult(last, extent)),
+                   std::format("{} loop @0x{:04x}: {}_panel byte offset {}*t{} + {} < 4*({} + {}*K) = |{}_panel| for every trip t, every K <= {}",
                                cleanup ? "cleanup" : "main", X[L.head].offset, name, stride * L.steps,
-                               cleanup ? std::format(" + {}*(K >> {})", stride * U, sh) : std::string(), max_off, stride, "K"));
+                               cleanup ? std::format(" + {}*(K >> {})", stride * U, sh) : std::string(), max_off, ext.c0, ext.c1, name,
+                               IC.k_max));
         }
         size_t misaligned = 0;
         for (int64_t d : L.b_disps) misaligned += (d % 32) != 0;
@@ -5822,7 +6204,7 @@ inline void gemm_tier2(const UnitModel&, std::span<const XInst> X, TierReport& R
             coef[size_t(x.reg)] = coef[size_t(x.m.base)] + x.m.scale;
             continue;
         }
-        if (x.flow == Flow::Jcc && path == 0) {
+        if (x.flow == Flow::Jcc && path == 0 && i == *beta_br) {
             path = 1;
             continue;
         }
@@ -5856,6 +6238,8 @@ inline void gemm_tier2(const UnitModel&, std::span<const XInst> X, TierReport& R
     }
     bool rows_ok = stores.size() == 12 && reads.size() == 12;
     for (const auto& [key, cnt] : stores) rows_ok = rows_ok && key.first <= 5 && (key.second == 0 || key.second == 32) && cnt[0] == 1 && cnt[1] == 1;
+    // Every beta read is one of the 12 (row, half) sites as well: distinct is not legal.
+    for (const auto& key : reads) rows_ok = rows_ok && key.first >= 0 && key.first <= 5 && (key.second == 0 || key.second == 32) && stores.count(key);
     if (!rows_ok) {
         fail(R, "tier2.c_rows", "machine code",
              std::format("each of the 6 rows x 2 halves must be stored exactly once per beta path ({} store sites, {} beta reads)", stores.size(), reads.size()));
@@ -5863,24 +6247,59 @@ inline void gemm_tier2(const UnitModel&, std::span<const XInst> X, TierReport& R
         R.proofs.push_back("C rows: 12 (row, half) sites C + r*ldc_bytes + 32h, each stored exactly once on the beta != 0 and the beta_is_zero path, "
                            "read only on the beta != 0 path");
         ++R.obligations;
+        // Declared |C_tile| = 4*(c0 + c1*ldc) bytes for every ldc_min <= ldc <= 2^56 (c1 <= 16, c0 <= 2^30: no wrap).
         const bv::BV ldc = s.var("ldc", 64);
         s.clear_assumptions();
-        s.assume(s.uge(ldc, bv::BvSolver::constant(16, 64)));
+        s.assume(s.uge(ldc, bv::BvSolver::constant(IC.ldc_min, 64)));
         s.assume(s.ule(ldc, bv::BvSolver::constant(uint64_t(1) << 56, 64)));
-        const bv::BV extent = s.shl(s.add(s.mul_const(ldc, 5), bv::BvSolver::constant(16, 64)), 2);
+        const bv::BV extent = s.shl(s.add(s.mul_const(ldc, uint64_t(IC.c.c1)), bv::BvSolver::constant(uint64_t(IC.c.c0), 64)), 2);
         for (int r = 0; r <= 5; ++r) {
             const bv::BV last = s.add(s.mul_const(s.shl(ldc, 2), uint64_t(r)), bv::BvSolver::constant(32 + 31, 64));
-            record(s.prove(s.ult(last, extent)), std::format("C row {}: {}*ldc_bytes + 32 + 31 < 4*(5*ldc + 16) = |C_tile| for every 16 <= ldc <= 2^56", r, r));
+            record(s.prove(s.ult(last, extent)), std::format("C row {}: {}*ldc_bytes + 32 + 31 < 4*({}*ldc + {}) = |C_tile| for every {} <= ldc <= 2^56",
+                                                             r, r, IC.c.c1, IC.c.c0, IC.ldc_min));
         }
+        // Rows are disjoint (each element is written once, and a beta read sees the caller's C):
+        // the 64-byte row window must not reach the next row, 64 <= ldc_bytes = 4*ldc.
+        record(s.prove(s.ule(bv::BvSolver::constant(64, 64), s.shl(ldc, 2))),
+               std::format("C rows disjoint: 16 floats <= ldc for every {} <= ldc <= 2^56", IC.ldc_min));
     }
     R.summary = std::format("{} obligations ({} SAT calls): ctx fields, panel affine bounds, B alignment, C row extents", R.obligations, sat_calls);
 }
 
 // ---- Tier 3 ------------------------------------------------------------------------------
-inline void gemm_tier3(const UnitModel&, std::span<const XInst> X, TierReport& R) {
+inline void gemm_tier3(const UnitModel& M, std::span<const XInst> X, TierReport& R) {
+    // (0) trip witness: the single @wave loop runs %k = 0 .. K step 1 and its termination witness
+    // is exactly steps = K (the trip parameter), the count the ranking / partition proofs establish.
+    {
+        const std::string Kn = M.trip_name();
+        const Stmt* loop = gemm::wave_loop(M);
+        std::vector<std::string> witness;
+        if (loop) {
+            for (const Stmt& st : loop->body) {
+                if (st.head.starts_with("proof.terminates(")) witness.push_back(st.head);
+            }
+        }
+        const auto steps = witness.size() == 1 && witness[0].starts_with("proof.terminates(steps = ") && witness[0].back() == ')'
+                               ? parse_ex(std::string_view(witness[0]).substr(25, witness[0].size() - 26))
+                               : std::nullopt;
+        if (!loop || loop->head != std::format("wave.loop iv(%k = 0 .. {} step 1)", Kn) || !steps || steps->k != Ex::K::Sym ||
+            steps->name != Kn) {
+            fail(R, "tier3.trip_witness", "@wave",
+                 std::format("the k loop must be 'wave.loop iv(%k = 0 .. {0} step 1)' with exactly proof.terminates(steps = {0})", Kn));
+            return;
+        }
+        R.proofs.push_back(std::format("trip witness: wave.loop %k = 0 .. {0} step 1, proof.terminates(steps = {0})", Kn));
+        ++R.obligations;
+    }
     const gemm::Shape S = gemm::analyze(X);
     if (!S.err.empty()) {
         fail(R, "tier3.gemm_shape", "machine code", S.err);
+        return;
+    }
+    // Control flow: the only exits of the k loops reach the alpha block, which is straight-line up
+    // to the single beta_is_zero branch and is entered by no other branch.
+    if (const auto br = gemm::beta_branch(X, S); !br) {
+        fail(R, "tier3.cfg", "machine code", br.error());
         return;
     }
     // (a) ranking: rax is the only counter, written only by its guard and its dec; entered nonzero.
@@ -5910,9 +6329,13 @@ inline void gemm_tier3(const UnitModel&, std::span<const XInst> X, TierReport& R
                                        X[L.head].offset, li == 1 ? std::format("K & {}", U - 1) : sh ? std::format("K >> {}", sh) : std::string("K")));
         ++R.obligations;
     }
-    size_t k_writes = 0;
-    for (const XInst& x : X) k_writes += (gpr_defs(x) >> gemm::R9) & 1u;
-    if (k_writes != 1) fail(R, "tier3.ranking", "machine code", "r9 (K) must be written exactly once (from [rcx+24])");
+    size_t k_writes = 0, k_loads = 0;
+    for (const XInst& x : X) {
+        const bool def = (gpr_defs(x) >> gemm::R9) & 1u;
+        k_writes += def;
+        k_loads += def && gemm::is_load64(x, gemm::RCX, gemm::kCtxK) && x.reg == gemm::R9 && x.offset < X[S.loops.front().head].offset;
+    }
+    if (k_writes != 1 || k_loads != 1) fail(R, "tier3.ranking", "machine code", "r9 (K) must be written exactly once, from [rcx+24], before the k loops");
     {
         bv::BvSolver s;
         const bv::BV K = s.var("K", 64);
@@ -5936,7 +6359,7 @@ inline void gemm_tier3(const UnitModel&, std::span<const XInst> X, TierReport& R
     size_t runs = 0;
     uint64_t emu_steps = 0;
     constexpr uint64_t kCtx = 0x100000, kA = 0x200000, kB = 0x300000, kC = 0x400020, kStack = 0x7F0000, kSentinel = 0x5A5A5A5A12345678ull;
-    for (uint64_t K : {0ull, 1ull, 2ull, 3ull, 4ull, 5ull, 7ull, 8ull, 16ull, 33ull}) {
+    for (uint64_t K : {0ull, 1ull, 2ull, 3ull, 4ull, 5ull, 7ull, 8ull, 16ull, 33ull, 64ull}) {
         for (bool beta_zero : {true, false}) {
             for (uint64_t ldc : {16ull, 21ull}) {
                 const std::string what = std::format("K={} ldc={} {}", K, ldc, beta_zero ? "beta_is_zero (NaN C)" : "beta=0.5");
@@ -6006,7 +6429,7 @@ inline void gemm_tier3(const UnitModel&, std::span<const XInst> X, TierReport& R
             }
         }
     }
-    R.proofs.push_back(std::format("concrete translation validation: {} emulated runs ({} instructions), K in {{0,1,2,3,4,5,7,8,16,33}} x "
+    R.proofs.push_back(std::format("concrete translation validation: {} emulated runs ({} instructions), K in {{0,1,2,3,4,5,7,8,16,33,64}} x "
                                    "{{beta_is_zero (NaN C), beta = 0.5}} x ldc in {{16, 21}}: bit-exact vs the k-ordered fmaf oracle, C never read when "
                                    "beta_is_zero, each tile element written exactly once, padding untouched, no access outside ctx / panels / C_tile / "
                                    "frame, callee-saved GPRs + xmm6..xmm15 restored, rsp balanced",
@@ -6096,6 +6519,7 @@ inline HybridVerifyReport verify_hybrid(const UnitIR& ir, std::span<const uint8_
     rep.sha256_code = sha256(code);
     rep.cert_digest = tcb_cert.cert_digest;
     rep.report_digest = hybrid_report_digest(rep);
+    mint_hybrid_report(rep);
     rep.elapsed_us = t.us();
     return rep;
 }

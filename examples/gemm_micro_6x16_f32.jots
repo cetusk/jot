@@ -9,7 +9,7 @@
   req proof.align(A_panel, 32)
   req proof.align(B_panel, 32)
   req proof.align(C_tile, 32)
-  req proof.size(K <= u64_max / 64)
+  req proof.size(K <= 8388608)
   req proof.size(ldc >= 16)
   ensures forall(r in 0..6, c in 0..16: abs(real(C'[r*ldc+c]) - (real(alpha) * sum_real(k in 0..K: real(A_panel[6*k+r]) * real(B_panel[16*k+c])) + real(beta) * real(C[r*ldc+c]))) <= gamma_f32(K + 2) * (abs(real(alpha)) * sum_real(k in 0..K: abs(real(A_panel[6*k+r]) * real(B_panel[16*k+c]))) + abs(real(beta) * real(C[r*ldc+c]))))
   ensures beta_is_zero => reads(C_tile) == empty

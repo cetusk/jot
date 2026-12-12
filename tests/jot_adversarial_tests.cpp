@@ -1886,7 +1886,7 @@ void review_gemm_verification(const GemmFixture& g, Expect expect) {
                "jot_hybrid_verify.hpp:5870  Tier 2 assumes a sixth C row absent from the declared region");
     changed_ir("proof.size(ldc >= 16)", "proof.size(ldc >= 8)",
                "jot_hybrid_verify.hpp:5868  Tier 2 assumes ldc >= 16 even when the IR allows overlapping rows");
-    changed_ir("proof.size(K <= u64_max / 64)", "proof.size(K <= u64_max / 32)",
+    changed_ir("proof.size(K <= 8388608)", "proof.size(K <= 16777216)",
                "jot_hybrid_verify.hpp:5772  Tier 2 assumes the stronger K bound without an IR witness");
     changed_ir("proof.terminates(steps = K)", "proof.terminates(steps = 1)",
                "jot_hybrid_verify.hpp:5919  loop partition ignores a contradictory trip witness");
@@ -1923,10 +1923,12 @@ void review_gemm_verification(const GemmFixture& g, Expect expect) {
     expect(!hybrid_accepts(ir, conditional),
            "jot_hybrid_verify.hpp:5657,5939  all tiers accept conditional omission of alpha at K=64");
 
-    // The Higham formula needs d*u < 1. This K is in the certified size domain.
-    constexpr uint64_t k = 1ull << 24;
+    // The Higham formula needs d*u < 1. The certified size domain must exclude K=2^24,
+    // and gamma(K+2) must be a finite, positive bound at its largest K.
+    constexpr uint64_t k = 1ull << 23;
     const double gamma = superopt_detail::gamma_f32(double(k + 2));
-    expect(!e.hybrid.verified || (gamma > 0 && std::isfinite(gamma)),
+    expect(!hybrid_accepts(mutate(g.input, "proof.size(K <= 8388608)", "proof.size(K <= u64_max / 64)")) &&
+               (!e.hybrid.verified || (gamma > 0 && std::isfinite(gamma))),
            "jot_hybrid_verify.hpp:5726  universal Higham claim includes K=2^24 with negative gamma(K+2)");
 }
 

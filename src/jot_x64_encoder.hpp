@@ -1303,6 +1303,41 @@ inline constexpr std::string_view kGemmMicroAbi =
 inline constexpr std::string_view kGemmMicroFrame =
     "abi.spill_frame(save_gpr=[rbx, rsi, rdi], save_xmm=[xmm6..xmm15], scratch=0)";
 inline constexpr uint32_t kGemmMicroFrameBytes = 160;  // 16 * 10 xmm slots, P = 3 (odd): no pad
+// The one @wave program this template implements (one statement per line, two-space nesting):
+// the K-step fma chain, ONE scale by alpha, then C' = acc (beta_is_zero) or fma(beta, C, acc).
+inline constexpr std::string_view kGemmMicroWaveHeader =
+    "pipe<W=8>(K, A_panel, B_panel, C_tile, ldc, alpha, beta) verifies_algebraic(spec)";
+inline constexpr std::string_view kGemmMicroWave =
+    "%acc[0..11]:v<W,f32> = splat(+0.0)\n"
+    "wave.loop iv(%k = 0 .. K step 1) {\n"
+    "  proof.terminates(steps = K)\n"
+    "  proof.affine_bounds(6*%k + 5 < 6*K)\n"
+    "  proof.affine_bounds(16*%k + 15 < 16*K)\n"
+    "  %acc[0..11]:v<W,f32> = fma_tile6x16(%acc[0..11], broadcast6(A_panel, 6*%k), load_tile2(B_panel, 16*%k))\n"
+    "}\n"
+    "%acc[0..11]:v<W,f32> = fmul(%acc[0..11], broadcast(alpha))\n"
+    "wave.if(beta_is_zero) {\n"
+    "  store_tile6x16(C_tile, ldc, %acc[0..11])\n"
+    "}\n"
+    "wave.if(not beta_is_zero) {\n"
+    "  store_tile6x16(C_tile, ldc, ffma(broadcast(beta), load_tile6x16(C_tile, ldc), %acc[0..11]))\n"
+    "}\n"
+    "wave.return_void\n";
+
+// Renders statements one per line in the kGemmMicroWave layout.
+inline void render_stmts(const std::vector<Stmt>& body, size_t depth, std::string& out) {
+    for (const Stmt& s : body) {
+        out.append(depth * 2, ' ');
+        out += s.head;
+        if (s.has_block) {
+            out += " {\n";
+            render_stmts(s.body, depth + 1, out);
+            out.append(depth * 2, ' ');
+            out += '}';
+        }
+        out += '\n';
+    }
+}
 
 inline bool gemm_schedule_valid(const abi::GemmSchedule& s) {
     return (s.k_unroll == 1 || s.k_unroll == 2 || s.k_unroll == 4) && (s.a_bcast_regs == 1 || s.a_bcast_regs == 2) &&
@@ -1698,6 +1733,16 @@ inline std::expected<CompiledKernel, std::string> compile_unit(const UnitIR& ir)
             }
             if (spill_frames.size() != 1 || spill_frames[0] != templates::kGemmMicroFrame) {
                 return std::unexpected(std::format("template '{}' requires exactly '{}'", tmpl, templates::kGemmMicroFrame));
+            }
+            // The template emits one fixed program: refuse any @wave it does not implement
+            // (e.g. scaling by beta instead of alpha, or a different trip witness).
+            const Directive* wave = ir.find("wave");
+            std::string body;
+            if (wave) templates::render_stmts(wave->body, 0, body);
+            if (ir.count("wave") != 1 || wave->header != templates::kGemmMicroWaveHeader || body != templates::kGemmMicroWave) {
+                return std::unexpected(std::format("template '{}' implements exactly the canonical 6x16 @wave program "
+                                                   "(fma chain, fmul by broadcast(alpha), beta_is_zero / ffma(broadcast(beta), C) stores)",
+                                                   tmpl));
             }
             k = templates::emit_gemm_micro_6x16_f32({}, align);
             expected_abi = templates::kGemmMicroAbi;

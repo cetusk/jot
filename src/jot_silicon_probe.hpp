@@ -281,8 +281,9 @@ inline void avx_warmup(FmaProbeFn thr, const CycleTimer& t, double us) {
 
 // Derived (mc, kc, nc) for the 6x16 micro-kernel from the probed cache hierarchy:
 //   kc: A (6 x kc) + B (kc x 16) micro-panels = 22 * kc * 4 B use <= 50% of L1D
-//       -> floor(0.50 * L1D / 88), rounded down to a multiple of 32 (hence also of 8), in [128, 384]
-//       (48 KiB L1D: 279 -> 256; 32 KiB: 186 -> 160)
+//       -> floor(0.50 * L1D / 88), rounded down to a multiple of 32 (hence also of 8), in [64, 384]
+//       (48 KiB L1D: 279 -> 256; 32 KiB: 186 -> 160; 16 KiB: 93 -> 64). Below 11 KiB L1D the
+//       floor of 64 no longer fits and the rationale says so instead of claiming <= 50% L1D.
 //   mc: the packed A block (mc x kc) uses <= 45% of L2 -> multiple of 6 in [48, 192]
 //   nc: the packed B block (kc x nc) uses <= 25% of L2 -> multiple of 16 in [96, 384]
 //       (B micro-panels are streamed from L2 / L3 once per ic block)
@@ -292,13 +293,16 @@ inline void derive_gemm_blocking(SiliconPhysicsProfile& p) {
     const double l2 = double(p.l2_bytes ? p.l2_bytes : 262144);
     p.gemm_mr = 6;
     p.gemm_nr = 16;
-    p.gemm_kc = clamp_mult(0.50 * l1 / (22.0 * 4.0), 32, 128, 384);
+    p.gemm_kc = clamp_mult(0.50 * l1 / (22.0 * 4.0), 32, 64, 384);
     p.gemm_mc = clamp_mult(0.45 * l2 / (double(p.gemm_kc) * 4.0), 6, 48, 192);
     p.gemm_nc = clamp_mult(0.25 * l2 / (double(p.gemm_kc) * 4.0), 16, 96, 384);
+    const size_t panel_bytes = 22 * 4 * p.gemm_kc;
+    const bool fits = double(panel_bytes) <= 0.50 * l1;
     p.blocking_rationale = std::format(
-        "kc = floor32(0.50*L1D/(22*4)) in [128,384] = {} (A+B micro-panels {} B <= 50% L1D); "
+        "kc = floor32(0.50*L1D/(22*4)) in [64,384] = {} (A+B micro-panels {} B {} = {} B); "
         "mc = floor6(0.45*L2/(kc*4)) in [48,192] = {} (A block {} KiB); nc = floor16(0.25*L2/(kc*4)) in [96,384] = {} (B block {} KiB)",
-        p.gemm_kc, 22 * 4 * p.gemm_kc, p.gemm_mc, p.gemm_mc * p.gemm_kc * 4 / 1024, p.gemm_nc, p.gemm_nc * p.gemm_kc * 4 / 1024);
+        p.gemm_kc, panel_bytes, fits ? "<= 50% L1D" : "exceed (kc at its floor of 64) 50% L1D", size_t(0.50 * l1), p.gemm_mc, p.gemm_mc * p.gemm_kc * 4 / 1024,
+        p.gemm_nc, p.gemm_nc * p.gemm_kc * 4 / 1024);
 }
 
 struct ProbeOptions {

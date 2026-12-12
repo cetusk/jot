@@ -286,8 +286,11 @@ inline bool same_sched(const abi::GemmSchedule& a, const abi::GemmSchedule& b) {
            a.hoist_b_loads == b.hoist_b_loads && a.prefetch_a_bytes == b.prefetch_a_bytes && a.prefetch_b_bytes == b.prefetch_b_bytes;
 }
 
+// Higham's gamma_k = k*u / (1 - k*u) for binary32 (u = 2^-24). It is a bound only for k*u < 1;
+// outside that domain no finite bound exists, so the result is +infinity (never negative).
 inline double gamma_f32(double k) {
     constexpr double u = 0x1.0p-24;
+    if (!(k * u < 1.0)) return std::numeric_limits<double>::infinity();
     return k * u / (1.0 - k * u);
 }
 
@@ -311,6 +314,11 @@ struct SuperoptOptions {
 inline std::expected<SuperoptReport, std::string> superopt_gemm_micro(const SiliconPhysicsProfile& prof, const UnitIR& gemm_ir,
                                                                       const SuperoptOptions& opt = {}) {
     using namespace superopt_detail;
+    if (opt.kc == 0 || opt.kc > ffi_detail::kGemmMaxK) {
+        return std::unexpected(std::format("superopt: kc must be in [1, {}] (got {})", ffi_detail::kGemmMaxK, opt.kc));
+    }
+    if (opt.calls_per_sample == 0) return std::unexpected(std::string("superopt: calls_per_sample must be > 0"));
+    if (opt.samples == 0) return std::unexpected(std::string("superopt: samples must be > 0"));
     SuperoptReport R;
     R.kc = opt.kc;
     R.live_k = opt.live_k;
@@ -518,6 +526,12 @@ inline std::expected<SuperoptReport, std::string> superopt_gemm_micro(const Sili
     }
     if (live.empty()) return std::unexpected(std::string("superopt: no candidate survived verification + numerics"));
     const auto st = T.measure_interleaved(fns, opt.samples, 20, 100.0);
+    if (st.size() != live.size()) return std::unexpected(std::string("superopt: timing returned no statistics"));
+    for (size_t j = 0; j < live.size(); ++j) {
+        if (st[j].samples == 0) {
+            return std::unexpected(std::format("superopt: candidate {} produced no timing samples ({} migrated)", live[j], st[j].migrated));
+        }
+    }
     for (size_t j = 0; j < live.size(); ++j) {
         SuperoptCandidate& c = pick[live[j]];
         const double core_cyc = std::max(st[j].median, 1.0) * core_per_tsc / double(opt.calls_per_sample);
