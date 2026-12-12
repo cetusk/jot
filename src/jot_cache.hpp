@@ -2,7 +2,7 @@
 //
 // A verified unit is keyed by
 //
-//     key = SHA-256( "JOT-CACHE/1" || merkle_root(ir) || kVerifierBuildDigest || kHostSiliconTarget )
+//     key = SHA-256( "JOT-CACHE/2" || merkle_root(ir) || kVerifierBuildDigest || kHostSiliconTarget )
 //
 // so any change to the IR, to the verifier's obligation set (TCB certificate format +
 // hybrid-verifier schema) or to the silicon target yields a different key.
@@ -16,16 +16,25 @@
 //                      record : 32 B key | u64 last_access_seq | u32 blob_size | u32 flags | 16 B zero
 //   <hex_key>.jcert  one self-checking blob per entry ("JOTCERT1" ... SHA-256 trailer): code bytes,
 //                    VerificationCertificate fields + digest, Tier 1/2/3 verdicts / proofs /
-//                    timings, the Silicon Provenance Map (interned L2/L0 strings) and build provenance.
+//                    timings, the report binding (IR root, code hash, certificate digest, report
+//                    digest), the Silicon Provenance Map (interned L2/L0 strings) and build provenance.
+//   .jot-*.tmp       in-flight atomic writes of this cache (the only temp files it ever deletes).
+//
+// Concurrency: every operation that reads-modifies-writes the index runs under a per-directory
+// named kernel mutex (no lock file) and first adopts the committed on-disk index, so concurrent
+// writers (threads, processes, several ProofCache objects) never lose each other's updates.
 //
 // Quota: when the cache exceeds max_bytes (default 64 MiB; any value >= 4 KiB, e.g. 8 KiB in
 // tests) the least-recently-used entries are evicted down to an 85 % watermark (the entry just
-// written is kept unless it alone exceeds max_bytes).
+// written is kept unless it alone exceeds max_bytes). The cap is also enforced on open, so a
+// cache reopened with a smaller max_bytes is trimmed immediately.
 //
 // Zero trust: get() never believes a blob. It re-checks the blob's own SHA-256, the key and
 // IR root binding, sha256(code) == cert.sha256_code, re-runs the Minimal TCB
 // (verify_machine_code(code, expected_ir_root)) and requires certificate_intact() plus an
-// identical certificate digest. Any failure evicts the entry and reports a miss.
+// identical certificate digest, and requires the hybrid report to be intact and bound to the
+// expected IR root, these code bytes and that certificate. Any failure evicts the entry and
+// reports a miss. put() refuses a report that is not bound to the entry it is stored with.
 #pragma once
 
 #ifndef WIN32_LEAN_AND_MEAN
@@ -59,7 +68,7 @@ inline constexpr uint64_t kProofCacheDefaultMaxBytes = 64ull << 20;
 inline constexpr uint64_t kProofCacheMinBytes = 4096;
 inline constexpr uint32_t kProofCacheIndexVersion = 1;
 inline constexpr uint32_t kProofCacheRecordSize = 64;
-inline constexpr uint32_t kProofCacheBlobVersion = 1;
+inline constexpr uint32_t kProofCacheBlobVersion = 2;
 inline constexpr std::string_view kProofCacheDefaultDir = ".jot-cache";
 
 // Digest of everything that defines "what was proven": the TCB certificate format, the
@@ -69,13 +78,13 @@ inline Digest verifier_build_digest() {
     h.update("JOT-VERIFIER-BUILD/1");
     h.update("JOT-CERT/2");
     h.update(kHybridVerifierSchema);
-    h.update("JOT-CACHE/1");
+    h.update("JOT-CACHE/2");
     return h.finish();
 }
 
 inline Digest proof_cache_key(const Digest& ir_root) {
     Sha256 h;
-    h.update("JOT-CACHE/1");
+    h.update("JOT-CACHE/2");
     h.update(ir_root);
     h.update(verifier_build_digest());
     h.update(kHostSiliconTarget);
@@ -243,6 +252,11 @@ inline std::vector<uint8_t> encode_blob(const CacheEntry& e) {
     put_tier(w, e.hybrid.tier3);
     w.f64(e.hybrid.elapsed_us);
     w.u8(e.hybrid.verified ? 1 : 0);
+    // Report binding: what the verdicts above were derived from (+ their digest)
+    w.digest(e.hybrid.sha256_ir);
+    w.digest(e.hybrid.sha256_code);
+    w.digest(e.hybrid.cert_digest);
+    w.digest(e.hybrid.report_digest);
     // Silicon Provenance Map (L2 / L0 strings interned: they repeat per instruction) + build provenance
     std::vector<std::string_view> table;
     auto intern = [&](std::string_view v) {
@@ -301,6 +315,10 @@ inline std::optional<CacheEntry> decode_blob(std::span<const uint8_t> blob) {
     e.hybrid.tier3 = get_tier(r);
     e.hybrid.elapsed_us = r.f64();
     e.hybrid.verified = r.u8() != 0;
+    e.hybrid.sha256_ir = r.digest();
+    e.hybrid.sha256_code = r.digest();
+    e.hybrid.cert_digest = r.digest();
+    e.hybrid.report_digest = r.digest();
     std::vector<std::string> table;
     if (auto n = r.count(4)) {
         for (uint32_t i = 0; i < *n && r.ok; ++i) table.push_back(r.str());
@@ -333,10 +351,28 @@ inline std::optional<std::vector<uint8_t>> read_all(const std::filesystem::path&
     return b;
 }
 
-// Atomic replace: write `<path>.tmp`, flush, then MoveFileExW(REPLACE_EXISTING | WRITE_THROUGH).
+// Temp files of this cache are `.jot-<target file name>.<pid>.tmp`: orphan recovery deletes
+// only names of exactly this shape, never an arbitrary *.tmp that happens to share the directory.
+inline constexpr std::wstring_view kTempPrefix = L".jot-";
+inline constexpr std::wstring_view kTempSuffix = L".tmp";
+
+inline std::filesystem::path temp_path_for(const std::filesystem::path& p) {
+    std::wstring name(kTempPrefix);
+    name += p.filename().wstring();
+    name += L'.';
+    name += std::to_wstring(GetCurrentProcessId());
+    name += kTempSuffix;
+    return p.parent_path() / name;
+}
+
+inline bool is_cache_temp(const std::filesystem::path& p) {
+    const std::wstring name = p.filename().wstring();
+    return name.size() > kTempPrefix.size() + kTempSuffix.size() && name.starts_with(kTempPrefix) && name.ends_with(kTempSuffix);
+}
+
+// Atomic replace: write `.jot-<name>.<pid>.tmp`, flush, then MoveFileExW(REPLACE_EXISTING | WRITE_THROUGH).
 inline bool write_atomic(const std::filesystem::path& p, std::span<const uint8_t> data) {
-    std::filesystem::path tmp = p;
-    tmp += ".tmp";
+    const std::filesystem::path tmp = temp_path_for(p);
     {
         std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
         if (!f) return false;
@@ -351,6 +387,49 @@ inline bool write_atomic(const std::filesystem::path& p, std::span<const uint8_t
     }
     return true;
 }
+
+// Cross-process mutual exclusion for one cache directory: a named kernel mutex derived from
+// the canonical directory path. No lock file is created, so the directory holds only the
+// index and blobs. The mutex is recursive per thread; an abandoned mutex (owner crashed)
+// is acquired normally -- every on-disk update is an atomic rename.
+class DirLock {
+public:
+    static constexpr DWORD kTimeoutMs = 30000;
+
+    explicit DirLock(const std::filesystem::path& dir) {
+        std::error_code ec;
+        std::filesystem::path abs = std::filesystem::absolute(dir, ec);
+        if (ec) abs = dir;
+        std::filesystem::path canon = std::filesystem::weakly_canonical(abs, ec);
+        if (ec) canon = abs;
+        std::wstring s = canon.wstring();
+        for (wchar_t& ch : s) {
+            if (ch >= L'A' && ch <= L'Z') ch = wchar_t(ch - L'A' + L'a');
+            if (ch == L'/') ch = L'\\';
+        }
+        while (s.size() > 3 && s.back() == L'\\') s.pop_back();
+        const Digest d = sha256(std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(s.data()), s.size() * sizeof(wchar_t)));
+        const std::string hex = to_hex(d);
+        std::wstring name = L"Local\\jot-proof-cache-";
+        name.append(hex.begin(), hex.end());
+        h_ = CreateMutexW(nullptr, FALSE, name.c_str());
+        if (h_ != nullptr) {
+            const DWORD w = WaitForSingleObject(h_, kTimeoutMs);
+            owned_ = w == WAIT_OBJECT_0 || w == WAIT_ABANDONED;
+        }
+    }
+    ~DirLock() {
+        if (owned_) ReleaseMutex(h_);
+        if (h_ != nullptr) CloseHandle(h_);
+    }
+    DirLock(const DirLock&) = delete;
+    DirLock& operator=(const DirLock&) = delete;
+    explicit operator bool() const { return owned_; }
+
+private:
+    HANDLE h_ = nullptr;
+    bool owned_ = false;
+};
 
 }  // namespace cache_detail
 
@@ -371,8 +450,16 @@ public:
         : dir_(std::move(dir)), max_bytes_(std::max(max_bytes, kProofCacheMinBytes)) {
         std::error_code ec;
         std::filesystem::create_directories(dir_, ec);
+        const cache_detail::DirLock lock(dir_);
         load_index();
+        if (!lock) return;  // directory lock unavailable: read-only snapshot, no repair
         purge_orphans();
+        // The cap applies to what is already on disk: a cache reopened with a smaller
+        // max_bytes is trimmed (LRU) now, not only on the next put().
+        if (total_bytes() > max_bytes_) {
+            enforce_quota(nullptr);
+            write_index();
+        }
     }
 
     static Digest cache_key(const Digest& ir_root) { return proof_cache_key(ir_root); }
@@ -396,6 +483,12 @@ public:
 
     // Zero-trust lookup. Returns the entry with a freshly re-derived TCB certificate.
     std::optional<CacheEntry> get(const Digest& key, const Digest& expected_ir_root) {
+        const cache_detail::DirLock lock(dir_);
+        if (!lock) {
+            ++stats_.misses;
+            return std::nullopt;
+        }
+        sync_index();
         Record* rec = find(key);
         if (!rec) {
             ++stats_.misses;
@@ -405,21 +498,33 @@ public:
         if (!e) {
             ++stats_.misses;
             ++stats_.corrupt_evictions;
-            evict(key);
+            evict_locked(key);
             return std::nullopt;
         }
-        rec->last_access_seq = next_seq_++;
+        rec->last_access_seq = next_seq_++;  // recs_ is unchanged since find(): same lock, no eviction
         write_index();
         ++stats_.hits;
         return e;
     }
 
     // Stores a VERIFIED entry. Returns true if it is still cached after quota enforcement.
+    // The hybrid report must be the intact one verify_hybrid() bound to exactly this IR root,
+    // these code bytes and this TCB certificate: a verdict is never transplanted to other IR.
     bool put(CacheEntry e) {
         if (!e.hybrid.verified || !e.cert.verified || !certificate_intact(e.cert)) return false;
+        if (!e.hybrid.tier1.pass || !e.hybrid.tier2.pass || !e.hybrid.tier3.pass) return false;
+        const Digest code_hash = sha256(e.code);
+        if (e.cert.sha256_ir != e.ir_root || e.cert.sha256_code != code_hash) return false;
+        if (!hybrid_report_intact(e.hybrid) || e.hybrid.sha256_ir != e.ir_root || e.hybrid.sha256_code != code_hash ||
+            e.hybrid.cert_digest != e.cert.cert_digest) {
+            return false;
+        }
         e.key = cache_key(e.ir_root);
         if (e.build.empty()) e.build = std::format("{} | {}", kHybridVerifierSchema, kHostSiliconTarget);
         const std::vector<uint8_t> blob = cache_detail::encode_blob(e);
+        const cache_detail::DirLock lock(dir_);
+        if (!lock) return false;
+        sync_index();  // adopt other writers' committed updates before changing anything
         if (!cache_detail::write_atomic(blob_path(e.key), blob)) return false;
         Record* rec = find(e.key);
         if (!rec) {
@@ -430,20 +535,16 @@ public:
         rec->blob_size = uint32_t(blob.size());
         rec->flags = 1u;
         ++stats_.puts;
-        enforce_quota(e.key);
+        enforce_quota(&e.key);
         write_index();
         return contains(e.key);
     }
 
     bool evict(const Digest& key) {
-        auto it = std::find_if(recs_.begin(), recs_.end(), [&](const Record& r) { return r.key == key; });
-        std::error_code ec;
-        std::filesystem::remove(blob_path(key), ec);
-        if (it == recs_.end()) return false;
-        recs_.erase(it);
-        ++stats_.evictions;
-        write_index();
-        return true;
+        const cache_detail::DirLock lock(dir_);
+        if (!lock) return false;
+        sync_index();
+        return evict_locked(key);
     }
 
 private:
@@ -478,7 +579,14 @@ private:
         if (!e->hybrid.verified || !e->hybrid.tier1.pass || !e->hybrid.tier2.pass || !e->hybrid.tier3.pass) return std::nullopt;
         // Stored certificate must bind these exact code bytes and this IR.
         const VerificationCertificate& c = e->cert;
-        if (!c.verified || sha256(e->code) != c.sha256_code || c.sha256_ir != expected_ir_root) return std::nullopt;
+        const Digest code_hash = sha256(e->code);
+        if (!c.verified || code_hash != c.sha256_code || c.sha256_ir != expected_ir_root) return std::nullopt;
+        // The hybrid report must be intact and derived from this IR, these bytes and this certificate.
+        const HybridVerifyReport& h = e->hybrid;
+        if (!hybrid_report_intact(h) || h.sha256_ir != expected_ir_root || h.sha256_code != code_hash ||
+            h.cert_digest != c.cert_digest) {
+            return std::nullopt;
+        }
         // Re-run the Minimal TCB on the cached bytes. The stored digest (which also binds the TCB
         // listing, not stored in the blob) must equal the digest of the freshly derived certificate,
         // and every stored field must agree with the fresh one: certificate_intact() of the stored
@@ -494,9 +602,21 @@ private:
         return e;
     }
 
+    // Caller holds the directory lock and has synced the index.
+    bool evict_locked(const Digest& key) {
+        auto it = std::find_if(recs_.begin(), recs_.end(), [&](const Record& r) { return r.key == key; });
+        std::error_code ec;
+        std::filesystem::remove(blob_path(key), ec);
+        if (it == recs_.end()) return false;
+        recs_.erase(it);
+        ++stats_.evictions;
+        write_index();
+        return true;
+    }
+
     // Over quota: evict least-recently-used entries down to the 85 % watermark. The entry just
-    // written (`newest`, the MRU) is only evicted if it alone still exceeds the hard cap.
-    void enforce_quota(const Digest& newest) {
+    // written (`keep`, the MRU; nullptr on open) is only evicted if it alone still exceeds the cap.
+    void enforce_quota(const Digest* keep) {
         if (total_bytes() <= max_bytes_) return;
         std::sort(recs_.begin(), recs_.end(), [](const Record& a, const Record& b) { return a.last_access_seq < b.last_access_seq; });
         const uint64_t target = watermark_bytes();
@@ -508,7 +628,7 @@ private:
         };
         size_t i = 0;
         while (i < recs_.size() && total_bytes() > target) {
-            if (recs_[i].key == newest) {
+            if (keep != nullptr && recs_[i].key == *keep) {
                 ++i;
                 continue;
             }
@@ -517,22 +637,22 @@ private:
         while (!recs_.empty() && total_bytes() > max_bytes_) drop(0);
     }
 
-    void load_index() {
-        recs_.clear();
-        next_seq_ = 1;
+    // Parses index.bin. False if it is missing, damaged or written by a different verifier build.
+    bool read_index(std::vector<Record>& out, uint64_t& next_seq) const {
         auto raw = cache_detail::read_all(index_path(), 64ull << 20);
-        if (!raw || raw->size() < 64 + 32) return;
+        if (!raw || raw->size() < 64 + 32) return false;
         const auto body = std::span<const uint8_t>(*raw).first(raw->size() - 32);
         Digest trailer{};
         std::memcpy(trailer.data(), raw->data() + body.size(), 32);
-        if (sha256(body) != trailer || std::memcmp(body.data(), "JOTCIDX1", 8) != 0) return;
+        if (sha256(body) != trailer || std::memcmp(body.data(), "JOTCIDX1", 8) != 0) return false;
         cache_detail::Reader r{body, 8};
-        if (r.u32() != kProofCacheIndexVersion || r.u32() != kProofCacheRecordSize) return;
+        if (r.u32() != kProofCacheIndexVersion || r.u32() != kProofCacheRecordSize) return false;
         const uint64_t n = r.u64();
         const uint64_t seq = r.u64();
-        if (r.digest() != verifier_build_digest()) return;  // different verifier: start afresh
-        if (!r.ok || body.size() != 64 + n * kProofCacheRecordSize) return;
+        if (r.digest() != verifier_build_digest()) return false;  // different verifier: start afresh
+        if (!r.ok || n > (body.size() - 64) / kProofCacheRecordSize || body.size() != 64 + n * kProofCacheRecordSize) return false;
         std::vector<Record> recs;
+        recs.reserve(size_t(n));
         for (uint64_t i = 0; i < n; ++i) {
             Record rec;
             rec.key = r.digest();
@@ -542,9 +662,40 @@ private:
             r.p += 16;
             recs.push_back(rec);
         }
-        recs_ = std::move(recs);
-        next_seq_ = seq;
-        for (const auto& rec : recs_) next_seq_ = std::max(next_seq_, rec.last_access_seq + 1);
+        next_seq = seq;
+        for (const auto& rec : recs) next_seq = std::max(next_seq, rec.last_access_seq + 1);
+        out = std::move(recs);
+        return true;
+    }
+
+    void load_index() {
+        recs_.clear();
+        next_seq_ = 1;
+        std::vector<Record> recs;
+        uint64_t seq = 1;
+        if (read_index(recs, seq)) {
+            recs_ = std::move(recs);
+            next_seq_ = seq;
+        }
+    }
+
+    // Under the directory lock, before any read-modify-write of the index: adopt the committed
+    // on-disk index, which already contains every other writer's puts, accesses and evictions
+    // (each of them committed under the same lock). If it is missing or unreadable, keep the
+    // records of this object whose blobs still exist with the recorded size.
+    void sync_index() {
+        std::vector<Record> recs;
+        uint64_t seq = 1;
+        if (read_index(recs, seq)) {
+            recs_ = std::move(recs);
+            next_seq_ = std::max(next_seq_, seq);
+            return;
+        }
+        std::erase_if(recs_, [&](const Record& r) {
+            std::error_code ec;
+            const auto sz = std::filesystem::file_size(blob_path(r.key), ec);
+            return ec || sz != r.blob_size;
+        });
     }
 
     void write_index() const {
@@ -567,20 +718,24 @@ private:
         cache_detail::write_atomic(index_path(), w.b);
     }
 
-    // Blobs not in the index, stale temp files and index records without a blob are dropped.
+    // Under the directory lock (so no writer is mid-flight): blobs not in the index, this cache's
+    // own stale temp files (.jot-*.tmp) and index records without a blob are dropped. Any other
+    // file in the directory -- including unrelated *.tmp files -- is left alone.
     void purge_orphans() {
         std::error_code ec;
         bool dirty = false;
+        std::vector<std::wstring> known;
+        known.reserve(recs_.size());
+        for (const auto& r : recs_) known.push_back(blob_path(r.key).filename().wstring());
         for (auto it = std::filesystem::directory_iterator(dir_, ec); !ec && it != std::filesystem::directory_iterator(); it.increment(ec)) {
             const auto& p = it->path();
-            const auto ext = p.extension().string();
-            if (ext == ".tmp") {
+            std::error_code st;
+            if (!it->is_regular_file(st) || st) continue;
+            if (cache_detail::is_cache_temp(p)) {
                 std::error_code rm;
                 std::filesystem::remove(p, rm);
-            } else if (ext == ".jcert") {
-                const std::string stem = p.stem().string();
-                const bool known = std::any_of(recs_.begin(), recs_.end(), [&](const Record& r) { return to_hex(r.key) == stem; });
-                if (!known) {
+            } else if (p.extension() == L".jcert") {
+                if (std::find(known.begin(), known.end(), p.filename().wstring()) == known.end()) {
                     std::error_code rm;
                     std::filesystem::remove(p, rm);
                 }

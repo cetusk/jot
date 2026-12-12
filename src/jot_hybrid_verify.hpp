@@ -96,12 +96,59 @@ struct HybridVerifyReport {
     TierReport tier1, tier2, tier3;
     double elapsed_us = 0;
     bool verified = false;
+    // Binding, set by verify_hybrid(): a verdict is only meaningful for exactly the IR, the
+    // code bytes and the Minimal TCB certificate it was derived from. report_digest covers
+    // the binding and every verdict / proof / diagnostic (timings excluded): see
+    // hybrid_report_intact(). The proof cache refuses to store or serve an unbound report.
+    Digest sha256_ir{};
+    Digest sha256_code{};
+    Digest cert_digest{};
+    Digest report_digest{};
     const char* verdict() const { return verified ? "VERIFIED" : "REJECTED"; }
 };
 
 // Bumped whenever an obligation is added or changed: part of the proof-cache key.
 inline constexpr std::string_view kHybridVerifierSchema =
-    "JOT-HYBRID/1 tier1=depth+monoid+iso tier2=aig-cdcl/1 tier3=cfg+rank-itv+zt-ai+bounded-cov/1";
+    "JOT-HYBRID/2 tier1=depth+monoid+iso+asym-gamma tier2=aig-cdcl/2+access+combine tier3=cfg+rank-zf-itv+zt-ai+bounded-rw-cov/2 "
+    "report=bound(ir,code,cert)";
+
+// Digest of a report's binding and contents (elapsed times are measurements, not proofs).
+inline Digest hybrid_report_digest(const HybridVerifyReport& r) {
+    Sha256 h;
+    auto u64 = [&](uint64_t v) {
+        uint8_t b[8];
+        for (int i = 0; i < 8; ++i) b[i] = uint8_t(v >> (8 * i));
+        h.update(std::span<const uint8_t>(b, 8));
+    };
+    auto str = [&](std::string_view s) {
+        u64(s.size());
+        h.update(s);
+    };
+    str("JOT-HYBRID-REPORT/1");
+    str(kHybridVerifierSchema);
+    h.update(r.sha256_ir);
+    h.update(r.sha256_code);
+    h.update(r.cert_digest);
+    for (const TierReport* t : {&r.tier1, &r.tier2, &r.tier3}) {
+        str(t->name);
+        u64(t->pass ? 1 : 0);
+        str(t->summary);
+        u64(t->obligations);
+        u64(t->proofs.size());
+        for (const auto& p : t->proofs) str(p);
+        u64(t->diagnostics.size());
+        for (const auto& d : t->diagnostics) {
+            str(d.code);
+            str(d.where);
+            str(d.message);
+        }
+    }
+    u64(r.verified ? 1 : 0);
+    return h.finish();
+}
+
+// True iff the report is unmodified since verify_hybrid() bound it (digest recomputed).
+inline bool hybrid_report_intact(const HybridVerifyReport& r) { return r.report_digest == hybrid_report_digest(r); }
 
 namespace hv {
 
@@ -301,8 +348,25 @@ private:
 
 inline std::optional<Ex> parse_ex(std::string_view s) { return ExParser(s).parse(); }
 
-// Integer evaluation (Tier 1 trip counts and gamma budgets).
+// Integer evaluation (Tier 1 trip counts and gamma budgets). Every operation is overflow
+// checked: an expression whose value leaves int64 is not evaluable (never wraps).
 using IntEnv = std::map<std::string, int64_t, std::less<>>;
+
+inline std::optional<int64_t> add_ck(int64_t a, int64_t b) {
+    if ((b > 0 && a > INT64_MAX - b) || (b < 0 && a < INT64_MIN - b)) return std::nullopt;
+    return a + b;
+}
+inline std::optional<int64_t> sub_ck(int64_t a, int64_t b) {
+    if ((b < 0 && a > INT64_MAX + b) || (b > 0 && a < INT64_MIN + b)) return std::nullopt;
+    return a - b;
+}
+inline std::optional<int64_t> mul_ck(int64_t a, int64_t b) {
+    if (a == 0 || b == 0) return int64_t(0);
+    if (a > 0 ? (b > 0 ? a > INT64_MAX / b : b < INT64_MIN / a) : (b > 0 ? a < INT64_MIN / b : b < INT64_MAX / a)) {
+        return std::nullopt;
+    }
+    return a * b;
+}
 
 inline std::optional<int64_t> eval_int(const Ex& e, const IntEnv& env) {
     switch (e.k) {
@@ -314,17 +378,19 @@ inline std::optional<int64_t> eval_int(const Ex& e, const IntEnv& env) {
         }
         case Ex::K::Neg: {
             auto a = eval_int(e.kids[0], env);
-            if (!a) return std::nullopt;
+            if (!a || *a == INT64_MIN) return std::nullopt;
             return -*a;
         }
         case Ex::K::Bin: {
             auto a = eval_int(e.kids[0], env), b = eval_int(e.kids[1], env);
             if (!a || !b) return std::nullopt;
-            if (e.name == "+") return *a + *b;
-            if (e.name == "-") return *a - *b;
-            if (e.name == "*") return *a * *b;
-            if (e.name == "/") return *b == 0 ? std::nullopt : std::optional<int64_t>(*a / *b);
-            if (e.name == "mod") return *b == 0 ? std::nullopt : std::optional<int64_t>(*a % *b);
+            if (e.name == "+") return add_ck(*a, *b);
+            if (e.name == "-") return sub_ck(*a, *b);
+            if (e.name == "*") return mul_ck(*a, *b);
+            if (e.name == "/" || e.name == "mod") {
+                if (*b == 0 || (*a == INT64_MIN && *b == -1)) return std::nullopt;
+                return e.name == "/" ? *a / *b : *a % *b;
+            }
             if (e.name == "<") return int64_t(*a < *b);
             if (e.name == "<=") return int64_t(*a <= *b);
             if (e.name == ">") return int64_t(*a > *b);
@@ -345,7 +411,11 @@ inline std::optional<int64_t> eval_int(const Ex& e, const IntEnv& env) {
                 a.push_back(*v);
             }
             if (e.name == "align_down" && a.size() == 2 && a[1] > 0) return a[0] - a[0] % a[1];
-            if (e.name == "ceil_div" && a.size() == 2 && a[1] > 0) return (a[0] + a[1] - 1) / a[1];
+            if (e.name == "ceil_div" && a.size() == 2 && a[1] > 0) {
+                auto s = add_ck(a[0], a[1] - 1);
+                if (!s) return std::nullopt;
+                return *s / a[1];
+            }
             if (e.name == "max" && a.size() == 2) return std::max(a[0], a[1]);
             if (e.name == "min" && a.size() == 2) return std::min(a[0], a[1]);
             return std::nullopt;
@@ -378,6 +448,94 @@ inline std::string ex_str(const Ex& e) {
         }
     }
     return "?";
+}
+
+// Quasi-affine fragment of a budget in one variable n: numerals, W, n itself (the trip
+// parameter / N / row_len(..)), combined by +, -, unary -, * with an n-free side, and
+// '/', mod, ceil_div, align_down by n-free positive divisors. No min / max / comparisons /
+// products of n-dependent terms / n-dependent divisors (those saturate or grow sublinearly).
+// A quasi-affine f is EXACTLY affine on every residue class n = r + t*q whenever `period`
+// divides q (period = lcm over all paths of the product of the nested divisors on the path),
+// so f(r + t*q) = f(r) + t*(f(r + q) - f(r)) for all t >= 0.
+struct QuasiAffine {
+    bool ok = true;
+    bool dep = false;    // depends on n
+    int64_t period = 1;  // see above
+    std::string why;     // first offending sub-term
+};
+
+inline QuasiAffine quasi_affine(const Ex& e, const std::vector<std::string>& vars, const IntEnv& consts) {
+    QuasiAffine q;
+    auto bad = [&](std::string why) {
+        q.ok = false;
+        if (q.why.empty()) q.why = std::move(why);
+        return q;
+    };
+    auto join = [&](const QuasiAffine& k) {
+        if (!k.ok) {
+            q.ok = false;
+            if (q.why.empty()) q.why = k.why;
+        }
+        q.dep = q.dep || k.dep;
+        if (q.period <= 16384 && k.period <= 16384) q.period = std::lcm(q.period, k.period);
+        else q.period = INT64_MAX;
+    };
+    auto divisor = [&](const Ex& d) -> std::optional<int64_t> {
+        const QuasiAffine qd = quasi_affine(d, vars, consts);
+        if (!qd.ok || qd.dep) return std::nullopt;
+        auto v = eval_int(d, consts);
+        if (!v || *v <= 0) return std::nullopt;
+        return v;
+    };
+    switch (e.k) {
+        case Ex::K::Num: return q;
+        case Ex::K::Sym:
+            if (std::find(vars.begin(), vars.end(), e.name) != vars.end()) {
+                q.dep = true;
+                return q;
+            }
+            if (consts.contains(e.name)) return q;
+            return bad(std::format("unknown symbol '{}'", e.name));
+        case Ex::K::Neg: join(quasi_affine(e.kids[0], vars, consts)); return q;
+        case Ex::K::Bin: {
+            const QuasiAffine a = quasi_affine(e.kids[0], vars, consts), b = quasi_affine(e.kids[1], vars, consts);
+            if (e.name == "+" || e.name == "-") {
+                join(a);
+                join(b);
+                return q;
+            }
+            if (e.name == "*") {
+                if (a.dep && b.dep) return bad(std::format("'{}' multiplies two terms that depend on the size", ex_str(e)));
+                join(a);
+                join(b);
+                return q;
+            }
+            if (e.name == "/" || e.name == "mod") {
+                auto d = divisor(e.kids[1]);
+                if (!d) return bad(std::format("'{}' divides by a non-constant or non-positive divisor", ex_str(e)));
+                join(a);
+                if (a.dep) q.period = (q.period > 16384 || *d > 16384) ? INT64_MAX : q.period * *d;
+                return q;
+            }
+            return bad(std::format("'{}' (comparison '{}') is not quasi-affine", ex_str(e), e.name));
+        }
+        case Ex::K::Call: {
+            if (e.name == "row_len" || e.name == "len") {
+                q.dep = true;
+                return q;
+            }
+            if ((e.name == "ceil_div" || e.name == "align_down") && e.kids.size() == 2) {
+                auto d = divisor(e.kids[1]);
+                if (!d) return bad(std::format("'{}' divides by a non-constant or non-positive divisor", ex_str(e)));
+                const QuasiAffine a = quasi_affine(e.kids[0], vars, consts);
+                join(a);
+                if (a.dep) q.period = (q.period > 16384 || *d > 16384) ? INT64_MAX : q.period * *d;
+                return q;
+            }
+            return bad(std::format("'{}' ({}) saturates or is not quasi-affine", ex_str(e), e.name));
+        }
+    }
+    return bad("unknown expression");
 }
 
 // =====================================================================================
@@ -1442,6 +1600,178 @@ inline void tier1_compaction(TierReport& R) {
     R.obligations += 2;
 }
 
+// Largest trip count admitted by the req proof.size(T <= B) / (T < B) preconditions on the trip
+// variable T (u64_max / u32_max / numerals, '/' and '-' by numerals); nullopt if a bound on T is
+// not of that shape (then no probe beyond the exhaustive range is in contract).
+inline std::optional<uint64_t> trip_cap(const UnitModel& M) {
+    std::function<std::optional<uint64_t>(const Ex&)> val = [&](const Ex& e) -> std::optional<uint64_t> {
+        if (e.k == Ex::K::Num) return uint64_t(e.num);
+        if (e.k == Ex::K::Sym && e.name == "u64_max") return ~uint64_t(0);
+        if (e.k == Ex::K::Sym && e.name == "u32_max") return uint64_t(0xFFFFFFFFull);
+        if (e.k == Ex::K::Bin && e.kids[1].k == Ex::K::Num) {
+            auto a = val(e.kids[0]);
+            const uint64_t b = uint64_t(e.kids[1].num);
+            if (!a) return std::nullopt;
+            if (e.name == "/" && b > 0) return *a / b;
+            if (e.name == "-") return *a >= b ? *a - b : 0;
+        }
+        return std::nullopt;
+    };
+    uint64_t cap = ~uint64_t(0);
+    for (const std::string& req : M.size_reqs) {
+        auto e = parse_ex(req);
+        if (!e || e->k != Ex::K::Bin || e->kids[0].k != Ex::K::Sym || e->kids[0].name != M.trip_name()) continue;
+        if (e->name != "<=" && e->name != "<") return std::nullopt;
+        auto b = val(e->kids[1]);
+        if (!b) return std::nullopt;
+        cap = std::min(cap, e->name == "<" ? (*b ? *b - 1 : 0) : *b);
+    }
+    return cap;
+}
+
+// True iff `rhs` mentions the SSA name `v` as a whole token.
+inline bool mentions(std::string_view rhs, std::string_view v) {
+    for (size_t p = rhs.find(v); p != std::string_view::npos; p = rhs.find(v, p + 1)) {
+        const bool lb = p == 0 || !is_ident_char(rhs[p - 1]);
+        const bool rb = p + v.size() >= rhs.size() || !is_ident_char(rhs[p + v.size()]);
+        if (lb && rb) return true;
+    }
+    return false;
+}
+
+// Under a sum_real(...) contract the returned / stored value must be an accumulation. Every
+// use of an accumulated value -- an fp loop-carried iter, a loop result, or anything summed
+// from one -- must be an addition with the accumulator as a summand: fadd (either operand),
+// ffma (addend only) or reduce.add; and each fp iter must be yielded as itself plus summands.
+// fsub / fmul / fmin / select / an ffma factor applied to an accumulator negates, scales or
+// replaces the sum. The Higham depth calculus charges fsub exactly like fadd, so the algebraic
+// shape is a separate obligation (tier1.sum_accumulator).
+inline void tier1_sum_shape(const UnitModel& M, const std::map<std::string, Def, std::less<>>& defs, TierReport& R) {
+    std::map<std::string, std::set<std::string>, std::less<>> acc;  // accumulated value -> fp iters it carries
+    size_t sum_ops = 0, chains = 0, sinks = 0;
+    bool bad = false;
+    auto is_fp_init = [&](std::string_view v) {
+        v = trim(v);
+        if (v == "+0.0" || v == "0.0" || v == "-0.0") return true;
+        if (const int pi = M.param_index(v); pi >= 0) return M.params[size_t(pi)].f32;
+        auto it = defs.find(v);
+        return it != defs.end() && it->second.type.find("f32") != std::string::npos;
+    };
+    auto refuse = [&](const std::string& where, std::string msg) {
+        bad = true;
+        fail(R, "tier1.sum_accumulator", where, std::move(msg));
+    };
+    auto accumulated = [&](std::string_view a) { return acc.find(trim(a)) != acc.end(); };
+    auto any_mention = [&](std::string_view text) -> std::string {
+        for (const auto& [v, roots] : acc) {
+            (void)roots;
+            if (mentions(text, v)) return v;
+        }
+        return {};
+    };
+    std::function<void(const std::vector<Stmt>&)> block = [&](const std::vector<Stmt>& body) {
+        for (const Stmt& s : body) {
+            const std::string& h = s.head;
+            if (h.starts_with("proof.") || h.starts_with("hint.")) continue;
+            if (auto L = parse_loop(h)) {
+                std::vector<char> fp(L->iters.size(), 0);
+                for (size_t k = 0; k < L->iters.size(); ++k) {
+                    if (!is_fp_init(L->iters[k].second)) continue;
+                    fp[k] = 1;
+                    acc[L->iters[k].first] = {L->iters[k].first};
+                }
+                block(s.body);
+                const Stmt* y = nullptr;
+                for (const Stmt& b : s.body) {
+                    if (b.head.starts_with("wave.yield(")) y = &b;
+                }
+                const auto yc = y ? parse_call(y->head) : std::nullopt;
+                for (size_t k = 0; k < L->iters.size(); ++k) {
+                    if (!fp[k]) continue;
+                    const std::string& it = L->iters[k].first;
+                    const std::string got = yc && k < yc->args.size() ? std::string(trim(yc->args[k])) : std::string("?");
+                    auto g = acc.find(got);
+                    if (g == acc.end() || !g->second.contains(it)) {
+                        refuse(h, std::format("fp loop-carried value '{}' is yielded as '{}', not as '{}' plus summands: the loop does not "
+                                              "accumulate a sum",
+                                              it, got, it));
+                    }
+                    ++chains;
+                    if (k < L->results.size()) acc[L->results[k]] = {};
+                }
+                continue;
+            }
+            if (h.starts_with("wave.if(")) {
+                block(s.body);
+                continue;
+            }
+            if (h.starts_with("wave.yield(") || h == "wave.return_void") continue;
+            if (h.starts_with("wave.return(") || h.starts_with("store.scalar(")) {
+                const auto c = parse_call(h, true);
+                std::string v;
+                if (c && h.starts_with("wave.return(") && c->args.size() == 1) v = c->args[0];
+                if (c && h.starts_with("store.scalar(") && c->args.size() == 3) v = c->args[2];
+                ++sinks;
+                if (!accumulated(v)) {
+                    refuse(h, std::format("the result '{}' of a sum_real(...) contract is not an accumulation of the loop's partial sums", v));
+                }
+                continue;
+            }
+            const auto d = parse_def(h);
+            if (!d || d->op.empty()) {
+                if (const std::string v = any_mention(d ? d->rhs : h); !v.empty()) {
+                    refuse(h, std::format("accumulated value '{}' is used outside fadd / ffma (addend) / reduce.add", v));
+                }
+                continue;
+            }
+            const auto& a = d->args;
+            std::set<std::string> roots;
+            bool sum = false;
+            auto take = [&](size_t i) {
+                if (i >= a.size() || !accumulated(a[i])) return;
+                sum = true;
+                const auto& r = acc.find(trim(a[i]))->second;
+                roots.insert(r.begin(), r.end());
+            };
+            if (d->op == "fadd" && a.size() == 2) {
+                take(0);
+                take(1);
+            } else if (d->op == "ffma" && a.size() == 3) {
+                for (size_t i = 0; i < 2; ++i) {
+                    if (accumulated(a[i])) {
+                        refuse(h, std::format("accumulated value '{}' is an ffma factor (scaled), not its addend", a[i]));
+                    }
+                }
+                take(2);
+            } else if (d->op == "reduce.add" && a.size() == 1) {
+                take(0);
+            } else {
+                for (const auto& x : a) {
+                    if (accumulated(x)) {
+                        refuse(h, std::format("'{}' applies {} to the accumulated value '{}': only fadd, ffma (addend) and reduce.add "
+                                              "preserve a sum_real(...) accumulation",
+                                              d->lhs, d->op, x));
+                    }
+                }
+            }
+            if (sum) {
+                acc[d->lhs] = std::move(roots);
+                ++sum_ops;
+            }
+        }
+    };
+    block(M.wave->body);
+    if (!bad && chains && sinks) {
+        R.proofs.push_back(std::format("sum_real(...) accumulation shape: {} fp loop chain(s) yield themselves plus summands, {} accumulating "
+                                       "op(s) are fadd / ffma(addend) / reduce.add, {} result sink(s) are accumulations (no fsub, "
+                                       "scaling or replacement of a partial sum)",
+                                       chains, sum_ops, sinks));
+        ++R.obligations;
+    } else if (!bad) {
+        fail(R, "tier1.sum_accumulator", "@wave", "a sum_real(...) contract needs an fp loop accumulation reaching the result");
+    }
+}
+
 inline void verify_tier1(const UnitModel& M, std::span<const XInst> X, TierReport& R) {
     const std::string& mode = M.fp_mode;
     std::map<std::string, Def, std::less<>> defs;
@@ -1553,6 +1883,10 @@ inline void verify_tier1(const UnitModel& M, std::span<const XInst> X, TierRepor
         R.proofs.push_back(std::format("predicate binding: @wave cmp_gt_oq == all {} vcmpps imm8 0x1E (GT_OQ: NaN compares false)", vcmp));
         ++R.obligations;
     }
+    // sum_real(...) contracts: the generic SSA must accumulate (fadd / ffma addend / reduce.add only)
+    bool sum_contract = false;
+    for (const auto& e : M.ensures) sum_contract |= e.find("sum_real(") != std::string::npos;
+    if (sum_contract && M.wave_ssa) tier1_sum_shape(M, defs, R);
 
     if (mode == "bounded_reassoc") {
         auto gamma = find_gamma(M.ensures);
@@ -1573,7 +1907,15 @@ inline void verify_tier1(const UnitModel& M, std::span<const XInst> X, TierRepor
             IntEnv env{{"W", 8}, {M.trip_name(), n}, {"N", n}, {"row_len", n}};
             return eval_int(*gex, env);
         };
-        // common period of every divisor (loop steps x unroll, ceil_div / mod / align_down divisors)
+        auto exceeded = [&](int64_t n, int64_t w, int64_t a) {
+            fail(R, "tier1.gamma_budget_exceeded", "@axiom ensures",
+                 std::format("D_wave({}={}) = {} roundings > D_axiom = gamma_f32({}) = {}: @axiom promises an impossibly tight bound", var,
+                             n, w, *gamma, a));
+        };
+        // The budget must be quasi-affine in the size (no min / max caps, comparisons, size-dependent
+        // products or divisors): only then is D_axiom exactly affine on every residue class.
+        const QuasiAffine qa = quasi_affine(*gex, {M.trip_name(), "N", "row_len"}, IntEnv{{"W", 8}});
+        // common period of every divisor (loop steps x unroll, nested ceil_div / mod / align_down divisors)
         auto first = DI.run(0);
         if (!first) {
             fail(R, "tier1.depth_interp", "@wave", DI.error());
@@ -1582,18 +1924,26 @@ inline void verify_tier1(const UnitModel& M, std::span<const XInst> X, TierRepor
         std::vector<int64_t> divs = DI.periods;
         divs.push_back(8);
         collect_divisors(*gex, IntEnv{{"W", 8}}, divs);
+        if (qa.ok) divs.push_back(qa.period);
         int64_t q = 1;
         for (int64_t d : divs) {
-            if (d > 0) q = std::lcm(q, d);
+            if (d <= 0 || d > 16384) {
+                q = INT64_MAX;
+                break;
+            }
+            q = std::lcm(q, d);
             if (q > 16384) break;
         }
         if (q > 16384) {
             fail(R, "tier1.period", "@wave", std::format("common period {} exceeds the exhaustive residue bound", q));
             return;
         }
+        // (1) the window: every residue r < q at t = 0..3 (catches small-size violations first)
+        std::vector<std::array<int64_t, 4>> win_w(static_cast<size_t>(q)), win_a(static_cast<size_t>(q));
         int64_t min_slack = INT64_MAX, dw_inc = 0, da_inc = 0;
         for (int64_t r = 0; r < q; ++r) {
-            int64_t w[4], a[4];
+            auto& w = win_w[size_t(r)];
+            auto& a = win_a[size_t(r)];
             for (int t = 0; t < 4; ++t) {
                 const int64_t n = r + t * q;
                 auto dw = DI.run(n);
@@ -1602,16 +1952,57 @@ inline void verify_tier1(const UnitModel& M, std::span<const XInst> X, TierRepor
                     fail(R, "tier1.depth_interp", "@wave", dw ? std::format("gamma_f32({}) not evaluable at {}={}", *gamma, var, n) : DI.error());
                     return;
                 }
-                w[t] = *dw;
-                a[t] = *da;
-                if (w[t] > a[t]) {
-                    fail(R, "tier1.gamma_budget_exceeded", "@axiom ensures",
-                         std::format("D_wave({}={}) = {} roundings > D_axiom = gamma_f32({}) = {}: @axiom promises an impossibly tight bound",
-                                     var, n, w[t], *gamma, a[t]));
+                w[size_t(t)] = *dw;
+                a[size_t(t)] = *da;
+                if (w[size_t(t)] > a[size_t(t)]) {
+                    exceeded(n, w[size_t(t)], a[size_t(t)]);
                     return;
                 }
-                min_slack = std::min(min_slack, a[t] - w[t]);
+                min_slack = std::min(min_slack, a[size_t(t)] - w[size_t(t)]);
             }
+        }
+        // Largest in-contract size: row_len <= 2^32 - 1 (sealed CSR, u32 row pointers); N as bounded by
+        // req proof.size (u64_max / 4 for the dense units), at most 2^62 (int64 depth arithmetic).
+        int64_t top = int64_t(1) << 62;
+        if (row_mode) top = 0xFFFFFFFFll;
+        else if (auto cap = trip_cap(M); cap && *cap < uint64_t(top)) top = int64_t(*cap);
+        // (2) far beyond the window: concrete large sizes, each a potential counterexample
+        //     (a budget that saturates after a few periods is caught here with a witness).
+        static constexpr int64_t kProbe[] = {4096, 65536, 1000000, int64_t(1) << 20, int64_t(1) << 24, int64_t(1) << 32, int64_t(1) << 40};
+        for (const int64_t n : kProbe) {
+            if (n > top) continue;
+            auto dw = DI.run(n);
+            auto da = d_ax(n);
+            if (!dw) {
+                fail(R, "tier1.depth_interp", "@wave", DI.error());
+                return;
+            }
+            if (!da) {
+                fail(R, "tier1.gamma_nonaffine", "@axiom ensures", std::format("gamma_f32({}) is not evaluable at {}={}", *gamma, var, n));
+                return;
+            }
+            if (*dw > *da) {
+                exceeded(n, *dw, *da);
+                return;
+            }
+        }
+        if (!qa.ok) {
+            fail(R, "tier1.gamma_nonaffine", "@axiom ensures",
+                 std::format("gamma_f32({}) is outside the quasi-affine budget fragment ({}): D_wave <= D_axiom cannot be proven for "
+                             "all {}",
+                             *gamma, qa.why, var));
+            return;
+        }
+        // (3) per residue class: D_axiom is exactly affine in t (quasi-affine, period | q). D_wave must
+        //     be the same affine function of t at t = 0..3, far out (t = 2^10, 2^16, 2^24) and at the
+        //     top of the contract range (the last two n <= top of the class), with slope <= D_axiom's.
+        //     The depth calculus composes max, + and T*delta with T = max(0, affine(t)) per class, so
+        //     D_wave is convex piecewise-linear in t: its slopes never decrease, so slope s on [0, 3]
+        //     and slope s again at the top make it affine on the WHOLE in-contract range, and then
+        //     D_axiom - D_wave is affine with value >= 0 at t = 0 and slope >= 0.
+        for (int64_t r = 0; r < q; ++r) {
+            const auto& w = win_w[size_t(r)];
+            const auto& a = win_a[size_t(r)];
             const int64_t iw = w[1] - w[0], ia = a[1] - a[0];
             if (w[2] - w[1] != iw || w[3] - w[2] != iw || a[2] - a[1] != ia || a[3] - a[2] != ia) {
                 fail(R, "tier1.depth_not_periodic", "@wave", std::format("rounding depth is not affine-periodic with period {} at residue {}", q, r));
@@ -1622,15 +2013,46 @@ inline void verify_tier1(const UnitModel& M, std::span<const XInst> X, TierRepor
                      std::format("D_wave grows by {} per {} elements but gamma_f32({}) only by {}: violated for large {}", iw, q, *gamma, ia, var));
                 return;
             }
+            const int64_t t_top = (top - r) / q;
+            const int64_t far_t[] = {int64_t(1) << 10, (int64_t(1) << 10) + 1, int64_t(1) << 16, (int64_t(1) << 16) + 1,
+                                     int64_t(1) << 24, (int64_t(1) << 24) + 1, t_top - 1, t_top};
+            for (const int64_t t : far_t) {
+                if (t < 4 || t > t_top) continue;
+                const int64_t n = r + t * q;
+                auto dw = DI.run(n);
+                auto da = d_ax(n);
+                if (!dw || !da) {
+                    fail(R, "tier1.depth_interp", "@wave",
+                         dw ? std::format("gamma_f32({}) not evaluable at {}={}", *gamma, var, n) : DI.error());
+                    return;
+                }
+                if (*dw > *da) {
+                    exceeded(n, *dw, *da);
+                    return;
+                }
+                if (*dw != w[0] + t * iw) {
+                    fail(R, "tier1.depth_not_periodic", "@wave",
+                         std::format("D_wave({}={}) = {} but the affine law of residue {} mod {} predicts {}: the rounding depth grows "
+                                     "non-linearly",
+                                     var, n, *dw, r, q, w[0] + t * iw));
+                    return;
+                }
+                if (*da != a[0] + t * ia) {
+                    fail(R, "tier1.gamma_nonaffine", "@axiom ensures",
+                         std::format("gamma_f32({}) at {}={} is {} but its affine law predicts {}", *gamma, var, n, *da, a[0] + t * ia));
+                    return;
+                }
+            }
             dw_inc = iw;
             da_inc = ia;
         }
         auto dw = [&](int64_t n) { return DI.run(n).value_or(-1); };
         R.proofs.push_back(std::format(
-            "fp.mode(bounded_reassoc): Higham depth over the SSA DAG, D_wave({0}) <= D_axiom = {1} for ALL {0}: exhaustive over "
-            "{2} residues x 4 periods (period {2}), D_wave +{3} vs D_axiom +{4} per period; samples D_wave(0)={5} D_wave(1000)={6} "
-            "D_wave(4096)={7}, min slack {8}",
-            var, *gamma, q, dw_inc, da_inc, dw(0), dw(1000), dw(4096), min_slack));
+            "fp.mode(bounded_reassoc): Higham depth over the SSA DAG, D_wave({0}) <= D_axiom = {1} for ALL {0}: gamma budget "
+            "quasi-affine (exactly affine per residue class, period {9}); exhaustive over {2} residues x 4 periods + t = 2^10, 2^16, "
+            "2^24 (+1) + the top two sizes <= {11} per residue (period {2}), D_wave +{3} vs D_axiom +{4} per period (affine on the "
+            "whole contract range by convexity); samples D_wave(0)={5} D_wave(1000)={6} D_wave(4096)={7} D_wave(2^20)={10}, min slack {8}",
+            var, *gamma, q, dw_inc, da_inc, dw(0), dw(1000), dw(4096), min_slack, qa.period, dw(int64_t(1) << 20), top));
         ++R.obligations;
     }
 }
@@ -1647,7 +2069,28 @@ struct Tier2 {
     size_t affine_proven = 0, affine_deferred = 0;
     std::vector<std::string> deferred_notes;
 
-    void record(const bv::ProofResult& pr, const std::string& what) {
+    void record(const bv::ProofResult& pr, const std::string& what) { record_as(pr, what, "tier2.counterexample"); }
+
+    // Goals already refuted on the prove_affine solver. The AIG is structurally hashed, so the same
+    // claim under the same assumptions is the same goal literal (assumptions AND NOT claim) and is
+    // not re-solved (e.g. load.vec(col_idx, %k) / load.vec(val, %k) / proof.affine_bounds(%k + 7 < NNZ)).
+    std::map<bv::ALit, bool> memo_;
+    bool prove_memo(bv::BvSolver& s, const std::vector<bv::ALit>& assumptions, bv::ALit claim, const std::string& what, const char* code) {
+        bv::ALit assumed = bv::kTrue;
+        for (bv::ALit a : assumptions) assumed = s.g.and_(assumed, a);
+        const bv::ALit goal = s.g.and_(assumed, bv::a_not(claim));
+        if (auto it = memo_.find(goal); it != memo_.end() && it->second) {
+            R.proofs.push_back(std::format("{}  [UNSAT: identical AIG goal already refuted]", what));
+            ++R.obligations;
+            return true;
+        }
+        s.clear_assumptions();
+        for (bv::ALit a : assumptions) s.assume(a);
+        const bool ok = record_as(s.prove(claim), what, code);
+        memo_[goal] = ok;
+        return ok;
+    }
+    bool record_as(const bv::ProofResult& pr, const std::string& what, const char* code) {
         ++sat_calls;
         conflicts += pr.sat.conflicts;
         decisions += pr.sat.decisions;
@@ -1657,19 +2100,48 @@ struct Tier2 {
             R.proofs.push_back(std::format("{}  [{}; {} CNF vars, {} clauses, {} conflicts, {:.0f} us]", what, pr.structural ? "UNSAT by AIG strash" : "UNSAT",
                                            pr.cnf_vars, pr.cnf_clauses, pr.sat.conflicts, pr.elapsed_us));
             ++R.obligations;
-            return;
+            return true;
         }
         std::string cex;
         for (const auto& [k, v] : pr.counterexample) cex += std::format(" {}={}", k, v);
-        fail(R, "tier2.counterexample", what, std::format("{}:{}", pr.verdict(), cex.empty() ? " (no model)" : cex));
+        fail(R, code, what, std::format("{}:{}", pr.verdict(), cex.empty() ? " (no model)" : cex));
+        return false;
     }
 
     // ---- shift / mask immediates actually present in the code ------------------------
+    // Only immediates applied at an operand width that preserves the trip variable bind a
+    // partition term: a 32-bit `shr r32, k` of a u64 trip count computes (N mod 2^32) >> k and
+    // a 32-bit `and r32, -8` clears the high word (both wrong once N >= 2^32), so for a u64 N
+    // shifts must be 64-bit (REX.W = 1) and masks are recorded with their effective 64-bit
+    // value (sign-extended at 64 bits, zero-extended at 32 bits; 8/16-bit forms keep the
+    // upper bits and mask nothing). 32-bit forms bind only when req proof.size bounds N to u32.
     std::set<int64_t> shr_imms, and_imms, test_imms;
+    std::vector<std::string> narrow_notes;
+    bool trip_fits_u32() const {
+        for (const std::string& req : M.size_reqs) {
+            auto e = parse_ex(req);
+            if (!e || e->k != Ex::K::Bin || (e->name != "<=" && e->name != "<") || e->kids[0].k != Ex::K::Sym ||
+                e->kids[0].name != M.trip_name()) {
+                continue;
+            }
+            const Ex& b = e->kids[1];
+            if (b.k == Ex::K::Sym && b.name == "u32_max") return true;
+            if (b.k == Ex::K::Num && b.num <= 0xFFFFFFFFull) return true;
+        }
+        return false;
+    }
     void scan_code() {
+        const bool n32 = trip_fits_u32();
         for (const XInst& x : X) {
-            if (is_shift(x) && x.digit == 5 && x.has_imm) shr_imms.insert(x.imm & 63);
-            if (alu_kind(x) == 4 && x.has_imm) and_imms.insert(x.imm);
+            const bool wide = x.opsize == 64 || (n32 && x.opsize == 32);
+            if (is_shift(x) && x.digit == 5 && x.has_imm && !x.mem) {
+                if (wide) shr_imms.insert(x.imm & 63);
+                else narrow_notes.push_back(std::format("pc=0x{:04x} {}-bit shr by {}", x.offset, x.opsize, x.imm & 31));
+            }
+            if (alu_kind(x) == 4 && x.has_imm && !x.mem && (x.opsize == 64 || x.opsize == 32)) {
+                const uint64_t m = x.opsize == 64 ? uint64_t(x.imm) : uint64_t(x.imm) & 0xFFFFFFFFull;
+                and_imms.insert(int64_t(m));
+            }
             if (is_test(x) && x.has_imm) test_imms.insert(x.imm);
         }
     }
@@ -1732,8 +2204,11 @@ struct Tier2 {
         text += std::format(" + ({} & {}) == {}", M.trip_name(), tail, M.trip_name());
         bound &= and_imms.count(int64_t(tail)) || and_imms.count(-int64_t(c.back()));
         if (!bound) {
+            std::string narrow;
+            for (const auto& note : narrow_notes) narrow += (narrow.empty() ? "; narrow (non-binding) shifts: " : ", ") + note;
             fail(R, "tier2.partition_unbound", "machine code",
-                 std::format("the code lacks the shift/mask immediates of the decomposition {}", text));
+                 std::format("the code lacks the full-width shift/mask immediates of the decomposition {} over u64 {}{}", text,
+                             M.trip_name(), narrow));
         }
         record(bv::bv_prove_equal(s, sum, n, text), std::format("partition {} for all 2^64 {} (code-bound: shr/and/test immediates)", text, M.trip_name()));
         // tail remainder is a valid lane count
@@ -1771,8 +2246,43 @@ struct Tier2 {
     struct Scope {
         std::map<std::string, bv::BV, std::less<>> env;
         std::vector<bv::ALit> assumptions;
-        std::set<std::string, std::less<>> opaque;  // loop-carried template counters without an invariant
+        std::set<std::string, std::less<>> opaque;   // loop-carried template counters without an invariant
+        std::set<std::string, std::less<>> defined;  // every SSA name in scope (any type)
     };
+
+    // SSA names (%x) mentioned by a witness / expression text.
+    static std::vector<std::string> ssa_refs(std::string_view text) {
+        std::vector<std::string> out;
+        for (size_t i = 0; i < text.size(); ++i) {
+            if (text[i] != '%') continue;
+            size_t j = i + 1;
+            while (j < text.size() && ((text[j] >= 'a' && text[j] <= 'z') || (text[j] >= 'A' && text[j] <= 'Z') ||
+                                       (text[j] >= '0' && text[j] <= '9') || text[j] == '_')) {
+                ++j;
+            }
+            if (j > i + 1) out.emplace_back(text.substr(i, j - i));
+            i = j - 1;
+        }
+        return out;
+    }
+    // A witness that names an SSA value which is not defined in its scope proves nothing about the
+    // code: it is a hard failure (never a deferral to the TCB).
+    bool witness_defined(std::string_view text, const std::set<std::string, std::less<>>& defined, const std::string& where,
+                         const char* code = "tier2.affine_undefined") {
+        for (const std::string& n : ssa_refs(text)) {
+            if (!defined.contains(n)) {
+                fail(R, code, where,
+                     std::format("'{}' names '{}', which is not defined in its scope: an undefined witness cannot be discharged", text, n));
+                return false;
+            }
+        }
+        return true;
+    }
+    // "%acc[0..3]" defines %acc[0..3] and the template family %acc
+    static void add_defined(std::set<std::string, std::less<>>& defined, std::string_view lhs) {
+        defined.emplace(lhs);
+        if (const size_t lb = lhs.find('['); lb != std::string_view::npos) defined.emplace(lhs.substr(0, lb));
+    }
 
     std::optional<bv::BV> bv_eval(bv::BvSolver& s, const Ex& e, Scope& sc, std::string& why) {
         auto c64 = [](uint64_t v) { return bv::BvSolver::constant(v, 64); };
@@ -1793,6 +2303,11 @@ struct Tier2 {
                     sc.env[e.name] = v;
                     sc.assumptions.push_back(s.ule(v, c64(0xFFFFFFFFull)));
                     return v;
+                }
+                if (!e.name.empty() && e.name[0] == '%') {
+                    nonindex_ = true;  // defined (checked first) but not a u64 index value
+                    why = std::format("'{}' is not a u64 index value in this scope", e.name);
+                    return std::nullopt;
                 }
                 why = std::format("unknown symbol '{}'", e.name);
                 return std::nullopt;
@@ -1822,6 +2337,10 @@ struct Tier2 {
                     auto kc = eval_int(e.kids[1], IntEnv{{"W", 8}});
                     if (a && kc && *kc > 0 && is_pow2(uint64_t(*kc))) return s.and_(*a, c64(~(uint64_t(*kc) - 1)));
                 }
+                if (e.name == "row_len" || e.name == "len") {
+                    // CSR row length row_ptr[r+1] - row_ptr[r], bound where the row loop computes it
+                    if (auto it = sc.env.find("row_len()"); it != sc.env.end()) return it->second;
+                }
                 why = std::format("call '{}' outside the QF_BV fragment", e.name);
                 return std::nullopt;
             }
@@ -1848,15 +2367,26 @@ struct Tier2 {
 
     // lane-mask definitions: %m -> (bound expression text) for mask.lt_u32(%io, %rem) / lane_lt(iota<W>, X)
     std::map<std::string, std::string, std::less<>> lane_masks;
+    bool nonindex_ = false;  // set by bv_eval: a defined SSA value that is not a u64 index
 
     void prove_witness(bv::BvSolver& s, Scope& sc, const std::string& text, const std::string& where) {
         std::string why;
+        if (!witness_defined(text, sc.defined, where)) return;
         auto e = parse_ex(text);
         if (!e) {
             ++affine_deferred;
             deferred_notes.push_back(std::format("{} (unparsable)", text));
             return;
         }
+        nonindex_ = false;
+        const auto deferred = [&](const std::string& reason) {
+            if (nonindex_) {
+                fail(R, "tier2.affine_undefined", where, std::format("witness '{}': {}", text, reason));
+                return;
+            }
+            ++affine_deferred;
+            deferred_notes.push_back(std::format("{} ({})", text, reason));
+        };
         Scope local = sc;
         // masked(%m, E) < B : for every lane l < 8 with l < rem(%m): E[lane := l] < B
         if (e->k == Ex::K::Bin && e->kids[0].k == Ex::K::Call && e->kids[0].name == "masked" && e->kids[0].kids.size() == 2) {
@@ -1870,11 +2400,10 @@ struct Tier2 {
             auto remx = parse_ex(lm->second);
             auto rem = remx ? bv_eval(s, *remx, local, why) : std::nullopt;
             if (!rem) {
-                ++affine_deferred;
-                deferred_notes.push_back(std::format("{} ({})", text, why));
+                deferred(why);
                 return;
             }
-            const bv::BV lane = s.var("lane", 64);
+            const bv::BV lane = lane_var(s);
             local.env["lane"] = lane;
             local.assumptions.push_back(s.ult(lane, bv::BvSolver::constant(8, 64)));
             local.assumptions.push_back(s.ult(lane, *rem));
@@ -1882,26 +2411,27 @@ struct Tier2 {
             cmp.kids[0] = e->kids[0].kids[1];
             auto c = bv_cond(s, cmp, local, why);
             if (!c) {
-                ++affine_deferred;
-                deferred_notes.push_back(std::format("{} ({})", text, why));
+                deferred(why);
                 return;
             }
-            s.clear_assumptions();
-            for (auto a : local.assumptions) s.assume(a);
             ++affine_proven;
-            record(s.prove(*c), std::format("affine witness {}  @ {}", text, where));
+            prove_memo(s, local.assumptions, *c, std::format("affine witness {}  @ {}", text, where), "tier2.counterexample");
             return;
         }
         auto c = bv_cond(s, *e, local, why);
         if (!c) {
-            ++affine_deferred;
-            deferred_notes.push_back(std::format("{} ({})", text, why));
+            deferred(why);
             return;
         }
-        s.clear_assumptions();
-        for (auto a : local.assumptions) s.assume(a);
         ++affine_proven;
-        record(s.prove(*c), std::format("affine witness {}  @ {}", text, where));
+        prove_memo(s, local.assumptions, *c, std::format("affine witness {}  @ {}", text, where), "tier2.counterexample");
+    }
+    // One universally quantified lane variable per solver: masked witnesses and masked accesses
+    // over the same mask then build identical goals.
+    std::optional<bv::BV> lane_;
+    const bv::BV& lane_var(bv::BvSolver& s) {
+        if (!lane_) lane_ = s.var("lane", 64);
+        return *lane_;
     }
 
     std::map<std::string, uint64_t, std::less<>> iv_align;  // induction variable -> power of two its final value is a multiple of
@@ -1912,6 +2442,161 @@ struct Tier2 {
             if (auto d = parse_def(b.head); d && d->type.empty()) out.insert(d->lhs);
         });
         return out;
+    }
+
+    // ---- (2b) termination witnesses -------------------------------------------------
+    // proof.terminates(steps = E) must bound the loop's actual trip count
+    //   T = (lb < ub) ? ceil((ub - lb) / step) : 0
+    // for every value of the free variables under the scope's assumptions (QF_BV). A witness
+    // that undercounts the loop (e.g. steps = 1 for an N/8-trip loop) is a hard failure.
+    size_t terminates_proven = 0, terminates_deferred = 0;
+    // A termination witness this tier cannot discharge: its shape and definedness are still checked.
+    void terminates_note(const std::string& h, const std::set<std::string, std::less<>>& defined, const std::string& where, std::string_view why) {
+        if (h.size() < 18 || h.back() != ')') {
+            fail(R, "tier2.terminates_witness", where, std::format("'{}' is not proof.terminates(steps = <bound>)", h));
+            return;
+        }
+        const std::string arg(trim(std::string_view(h).substr(17, h.size() - 18)));
+        if (!arg.starts_with("steps = ")) {
+            fail(R, "tier2.terminates_witness", where, std::format("'{}' does not state steps = <bound>", h));
+            return;
+        }
+        if (!witness_defined(arg.substr(8), defined, where, "tier2.terminates_witness")) return;
+        ++terminates_deferred;
+        deferred_notes.push_back(std::format("{} ({})", h, why));
+    }
+    void terminates_deferral(const Stmt& loop, const std::set<std::string, std::less<>>& defined, const std::string& where, std::string_view why) {
+        for (const Stmt& b : loop.body) {
+            if (b.head.starts_with("proof.terminates(")) terminates_note(b.head, defined, where, why);
+        }
+    }
+    void check_terminates(bv::BvSolver& s, const Stmt& loop, const LoopHdr& L, const Scope& in, const bv::BV& lb, const bv::BV& ub,
+                          uint64_t step, const std::string& where) {
+        auto c64 = [](uint64_t v) { return bv::BvSolver::constant(v, 64); };
+        for (const Stmt& b : loop.body) {
+            const std::string& h = b.head;
+            if (!h.starts_with("proof.terminates(")) continue;
+            if (h.back() != ')') {
+                terminates_note(h, in.defined, where, "");
+                continue;
+            }
+            const std::string arg(trim(std::string_view(h).substr(17, h.size() - 18)));
+            if (!arg.starts_with("steps = ")) {
+                fail(R, "tier2.terminates_witness", where, std::format("'{}' does not state steps = <bound>", h));
+                continue;
+            }
+            const std::string text = arg.substr(8);
+            if (!witness_defined(text, in.defined, where, "tier2.terminates_witness")) continue;
+            Scope local = in;
+            std::string why;
+            nonindex_ = false;
+            auto e = parse_ex(text);
+            auto bound = e ? bv_eval(s, *e, local, why) : std::nullopt;
+            if (!bound) {
+                if (nonindex_) {
+                    fail(R, "tier2.terminates_witness", where, std::format("proof.terminates(steps = {}): {}", text, why));
+                    continue;
+                }
+                ++terminates_deferred;
+                deferred_notes.push_back(std::format("proof.terminates(steps = {}) ({})", text, e ? why : "unparsable"));
+                continue;
+            }
+            const unsigned sh = log2u(step);
+            const bv::BV diff = s.sub(ub, lb);
+            const bv::BV up = s.ite(s.eq(s.and_(diff, c64(step - 1)), c64(0)), c64(0), c64(1));
+            const bv::BV trips = s.ite(s.ult(lb, ub), s.add(s.lshr(diff, sh), up), c64(0));
+            s.clear_assumptions();
+            for (auto a : local.assumptions) s.assume(a);
+            const std::string what = std::format("termination witness steps = {} >= trip count ceil(({} - {}) / {}) for all inputs @ {}", text,
+                                                 L.ub, L.generic ? L.lb : (L.lb == L.iv ? L.iv + ".entry" : L.lb), step, where);
+            if (record_as(s.prove(s.ule(trips, *bound)), what, "tier2.terminates_witness")) ++terminates_proven;
+        }
+    }
+
+    // ---- (2c) access obligations derived from the @wave memory operations -----------
+    // Every memory operation of a generic (wave_ssa) unit is checked against the extent of
+    // its region, independently of the proof.affine_bounds witnesses (which need not describe
+    // the access at all):
+    //   load/store.scalar(R, I)        I < len(R)
+    //   load/store.vec<W>(R, I, ..)    I + W - 1 < len(R), without wrap
+    //   load/store.masked<W>(R, I, m)  I + l < len(R) for every active lane l (l < rem for a tail
+    //                                  mask, every lane otherwise), without wrap
+    // gather<W>(X, idx, m) is bound by the sealed index<X> domain of idx (prove_gathers).
+    size_t access_proven = 0, access_deferred = 0;
+    std::map<std::string, Def, std::less<>> seen_defs;  // every @wave definition seen so far
+    void access_obligation(bv::BvSolver& s, Scope& sc, const std::string& h, const std::string& where) {
+        auto c64 = [](uint64_t v) { return bv::BvSolver::constant(v, 64); };
+        std::string call = h;
+        if (auto d = parse_def(h)) {
+            if (d->op.empty()) return;
+            call = d->rhs;
+        }
+        const auto c = parse_call(call, true);
+        if (!c || c->args.size() < 2) return;
+        const size_t lt = c->name.find('<');
+        const std::string base = c->name.substr(0, lt);
+        uint64_t lanes = 1;
+        bool masked = false;
+        if (base == "load.vec" || base == "store.vec" || base == "load.masked" || base == "store.masked") {
+            auto w = lt == std::string::npos ? std::nullopt : tcb_detail::parse_uint(std::string_view(c->name).substr(lt + 1, c->name.size() - lt - 2));
+            if (!w || *w == 0 || *w > 64) {
+                fail(R, "tier2.access_bounds", where, std::format("'{}': vector width not stated", h));
+                return;
+            }
+            lanes = *w;
+            masked = base == "load.masked" || base == "store.masked";
+        } else if (base != "load.scalar" && base != "store.scalar") {
+            return;
+        }
+        const std::string& region = c->args[0];
+        const int pi = M.param_index(region);
+        if (pi < 0 || !M.params[size_t(pi)].region) {
+            fail(R, "tier2.access_bounds", where, std::format("'{}' accesses '{}', which is not a region parameter", h, region));
+            return;
+        }
+        const std::string& itext = c->args[1];
+        if (!witness_defined(itext, sc.defined, where, "tier2.access_bounds")) return;
+        Scope local = sc;
+        std::string why;
+        nonindex_ = false;
+        auto ix = parse_ex(itext);
+        auto ex = parse_ex(M.params[size_t(pi)].size_expr);
+        auto idx = ix ? bv_eval(s, *ix, local, why) : std::nullopt;
+        auto ext = idx && ex ? bv_eval(s, *ex, local, why) : std::nullopt;
+        if (!idx || !ext) {
+            if (nonindex_) {
+                fail(R, "tier2.access_bounds", where, std::format("'{}': {}", h, why));
+                return;
+            }
+            ++access_deferred;
+            deferred_notes.push_back(std::format("access {}[{}] ({})", region, itext, why));
+            return;
+        }
+        bv::BV last = s.add(*idx, c64(lanes - 1));
+        std::string shape = lanes == 1 ? std::format("{} < len({}) = {}", itext, region, M.params[size_t(pi)].size_expr)
+                                       : std::format("{} + {} < len({}) = {}", itext, lanes - 1, region, M.params[size_t(pi)].size_expr);
+        if (masked && c->args.size() >= 3) {
+            if (auto lm = lane_masks.find(trim(c->args[2])); lm != lane_masks.end()) {
+                auto remx = parse_ex(lm->second);
+                auto rem = remx ? bv_eval(s, *remx, local, why) : std::nullopt;
+                if (rem) {
+                    const bv::BV lane = lane_var(s);
+                    local.assumptions.push_back(s.ult(lane, c64(lanes)));
+                    local.assumptions.push_back(s.ult(lane, *rem));
+                    last = s.add(*idx, lane);
+                    shape = std::format("{} + lane < len({}) = {} for every lane < {} (mask {})", itext, region,
+                                        M.params[size_t(pi)].size_expr, lm->second, c->args[2]);
+                }
+            }
+        }
+        // in bounds (last < len) and the lane offsets do not wrap (idx <= last): two goals, the first
+        // usually identical to the unit's own affine witness
+        bool ok = prove_memo(s, local.assumptions, s.ult(last, *ext), std::format("access {} {}  @ {}", base, shape, where), "tier2.access_bounds");
+        if (lanes > 1) {
+            ok &= prove_memo(s, local.assumptions, s.ule(*idx, last),
+                             std::format("access {} {}[{} ..] lane offsets do not wrap  @ {}", base, region, itext, where), "tier2.access_bounds");
+        }
+        if (ok) ++access_proven;
     }
 
     void affine_block(bv::BvSolver& s, const std::vector<Stmt>& body, Scope& sc, const std::string& where,
@@ -1937,95 +2622,23 @@ struct Tier2 {
                 continue;
             }
             if (auto L = parse_loop(h)) {
-                Scope in = sc;
-                std::string why;
-                const std::string lw = std::format("{} loop {}", where.empty() ? "@wave" : where, L->iv);
-                bv::BV iv;
-                const bv::BV k = s.var(L->iv + ".k", 64);
-                auto stx = parse_ex(L->step);
-                auto stepv = stx ? eval_int(*stx, IntEnv{{"W", 8}}) : std::nullopt;
-                if (!stepv || *stepv <= 0) {
-                    affine_block_opaque(st, in);
-                    continue;
-                }
-                // loop-carried values: iter names / template counters become fresh symbols
-                std::vector<std::pair<size_t, std::string>> y2i;
-                for (size_t q = 0; q < L->iters.size(); ++q) {
-                    in.env[L->iters[q].first] = s.var(L->iters[q].first, 64);
-                    y2i.emplace_back(q, L->iters[q].first);
-                }
                 const auto carried = reassigned_in(st.body);
-                for (const auto& name : carried) {
-                    in.env[name] = s.var(name, 64);
-                    in.opaque.insert(name);
+                loop_block(s, st, *L, sc, carried, where);
+                // results of a loop and every counter it re-assigns are opaque after it; a template
+                // induction variable stays visible (wave.loop iv(%i = %i .. ) continues it) but opaque
+                for (const auto& r : L->results) {
+                    sc.env[r] = s.var(r, 64);
+                    sc.defined.insert(r);
                 }
-                if (L->while_form) {
-                    // wave.loop %i = LB .. while(cond) step S: i = LB + S*k with i <= N maintained by cond >= S
-                    auto lbx = parse_ex(L->lb == L->iv ? "0" : L->lb);
-                    auto lb = lbx ? bv_eval(s, *lbx, in, why) : std::nullopt;
-                    if (!lb) {
-                        affine_block_opaque(st, in);
-                        continue;
-                    }
-                    iv = s.add(*lb, s.mul_const(k, uint64_t(*stepv)));
-                    in.env[L->iv] = iv;
-                    iv_align[L->iv] = uint64_t(*stepv) & (~uint64_t(*stepv) + 1);
-                    in.assumptions.push_back(s.ult(k, c64(uint64_t(1) << 40)));
-                    auto cx = parse_ex(L->while_cond);
-                    auto cond = cx ? bv_cond(s, *cx, in, why) : std::nullopt;
-                    if (!cond) {
-                        affine_block_opaque(st, in);
-                        continue;
-                    }
-                    const bv::BV n = in.env[M.trip_name()];
-                    in.assumptions.push_back(s.ule(iv, n));
-                    in.assumptions.push_back(*cond);
-                    // inductive obligation: the while condition keeps i <= N for the next tile
-                    {
-                        s.clear_assumptions();
-                        for (auto a : in.assumptions) s.assume(a);
-                        record(s.prove(s.ule(s.add(iv, c64(uint64_t(*stepv))), n)),
-                               std::format("while-loop induction {} <= {} ({} and step {}) @ {}", L->iv, M.trip_name(), L->while_cond, *stepv, lw));
-                    }
-                } else {
-                    auto lbx = parse_ex(L->lb == L->iv ? "0" : L->lb);
-                    auto ubx = parse_ex(L->ub);
-                    auto lb = lbx ? bv_eval(s, *lbx, in, why) : std::nullopt;
-                    auto ub = ubx ? bv_eval(s, *ubx, in, why) : std::nullopt;
-                    if (!ub || !is_pow2(uint64_t(*stepv))) {
-                        affine_block_opaque(st, in);
-                        continue;
-                    }
-                    if (L->lb == L->iv) {
-                        // continues a previous loop's induction variable: its exit value is a multiple of that loop's step
-                        lb = s.var(L->iv + ".entry", 64);
-                        auto al = iv_align.find(L->iv);
-                        if (al == iv_align.end() || al->second % uint64_t(*stepv) != 0) {
-                            affine_block_opaque(st, in);
-                            continue;
-                        }
-                        in.assumptions.push_back(s.eq(s.and_(*lb, c64(uint64_t(*stepv) - 1)), c64(0)));
-                    }
-                    if (!lb) {
-                        affine_block_opaque(st, in);
-                        continue;
-                    }
-                    if (L->lb == "0") iv_align[L->iv] = uint64_t(*stepv);
-                    // domain: lb <= ub, k < ceil((ub - lb) / step), iv = lb + step*k
-                    const unsigned sh = log2u(uint64_t(*stepv));
-                    const bv::BV trips = s.lshr(s.add(s.sub(*ub, *lb), c64(uint64_t(*stepv) - 1)), sh);
-                    in.assumptions.push_back(s.ule(*lb, *ub));
-                    in.assumptions.push_back(s.ult(s.sub(*ub, *lb), c64(~uint64_t(0) - uint64_t(*stepv))));
-                    in.assumptions.push_back(s.ult(k, trips));
-                    iv = s.add(*lb, s.shl(k, sh));
-                    in.env[L->iv] = iv;
-                }
-                affine_block(s, st.body, in, lw, &y2i);
-                // results of a generic loop and every counter it re-assigns are opaque after it
-                for (const auto& r : L->results) sc.env[r] = s.var(r, 64);
                 for (const auto& name : carried) {
                     sc.env[name] = s.var(name, 64);
                     sc.opaque.insert(name);
+                    sc.defined.insert(name);
+                }
+                if (!L->generic) {
+                    sc.env[L->iv] = s.var(L->iv + ".exit", 64);
+                    sc.opaque.insert(L->iv);
+                    sc.defined.insert(L->iv);
                 }
                 continue;
             }
@@ -2044,10 +2657,14 @@ struct Tier2 {
             }
             if (h.starts_with("hint.") || h.starts_with("flush.")) {
                 // conditional hint / flush blocks: their witnesses mention regime-specific counters
+                const std::string inside = std::format("inside {}", h.substr(0, h.find('(')));
                 for (const Stmt& b : st.body) {
-                    if (b.head.starts_with("proof.affine_bounds(")) {
+                    if (b.head.starts_with("proof.affine_bounds(") && b.head.back() == ')') {
+                        if (!witness_defined(b.head.substr(20, b.head.size() - 21), sc.defined, where)) continue;
                         ++affine_deferred;
-                        deferred_notes.push_back(std::format("{} (inside {})", b.head, h.substr(0, h.find('('))));
+                        deferred_notes.push_back(std::format("{} ({})", b.head, inside));
+                    } else if (b.head.starts_with("proof.terminates(")) {
+                        terminates_note(b.head, sc.defined, where, inside);
                     }
                 }
                 continue;
@@ -2055,8 +2672,11 @@ struct Tier2 {
             if (h.starts_with("wave.yield(") && yield_to_iter) {
                 continue;
             }
+            if (M.wave_ssa) access_obligation(s, sc, h, where);
             auto d = parse_def(h);
             if (!d) continue;
+            add_defined(sc.defined, d->lhs);
+            seen_defs[d->lhs] = *d;
             const auto& a = d->args;
             std::string why;
             auto arg = [&](size_t i) -> std::optional<bv::BV> {
@@ -2078,6 +2698,8 @@ struct Tier2 {
             } else if (d->op == "iadd" || d->op == "isub") {
                 auto x = arg(0), y = arg(1);
                 if (x && y) v = d->op == "iadd" ? s.add(*x, *y) : s.sub(*x, *y);
+                // CSR row length: isub(row_ptr[r+1], row_ptr[r]) binds row_len(r) for the inner loop's witnesses
+                if (v && d->op == "isub" && csr_ptr_load(a[0])) sc.env["row_len()"] = *v;
             } else if (d->op == "load.scalar") {
                 // sealed csr_ptr<NNZ>: u32 row pointer, monotone, <= NNZ
                 bv::BV r = s.var(d->lhs, 64);
@@ -2119,17 +2741,128 @@ struct Tier2 {
             else sc.env[d->lhs] = s.var(d->lhs, 64);
         }
     }
-    void affine_block_opaque(const Stmt& st, Scope&) {
-        walk(st.body, [&](const Stmt& b, size_t) {
-            if (b.head.starts_with("proof.affine_bounds(")) {
+    // Is %x a scalar load from a sealed csr_ptr<..> region (a CSR row pointer)?
+    bool csr_ptr_load(std::string_view name) const {
+        auto it = seen_defs.find(name);
+        if (it == seen_defs.end() || it->second.op != "load.scalar" || it->second.args.empty()) return false;
+        const int pi = M.param_index(it->second.args[0]);
+        return pi >= 0 && M.params[size_t(pi)].region && M.params[size_t(pi)].elem.starts_with("csr_ptr<");
+    }
+
+    // A loop whose domain is outside the QF_BV fragment: its witnesses are deferred, but every one
+    // must still name only values defined at its point (scoped walk, nested loops included).
+    void opaque_walk(const std::vector<Stmt>& body, std::set<std::string, std::less<>> defined, const std::string& where, std::string_view why) {
+        for (const Stmt& b : body) {
+            const std::string& h = b.head;
+            if (h.starts_with("proof.affine_bounds(") && h.back() == ')') {
+                if (!witness_defined(h.substr(20, h.size() - 21), defined, where)) continue;
                 ++affine_deferred;
-                deferred_notes.push_back(std::format("{} (loop domain outside the fragment)", b.head));
+                deferred_notes.push_back(std::format("{} ({})", h, why));
+                continue;
             }
-        });
+            if (h.starts_with("proof.terminates(")) {
+                terminates_note(h, defined, where, why);
+                continue;
+            }
+            if (auto L = parse_loop(h)) {
+                auto inner = defined;
+                inner.insert(L->iv);
+                for (const auto& it : L->iters) inner.insert(it.first);
+                for (const auto& name : reassigned_in(b.body)) inner.insert(name);
+                opaque_walk(b.body, std::move(inner), where, why);
+                for (const auto& r : L->results) defined.insert(r);
+                if (!L->generic) defined.insert(L->iv);
+                continue;
+            }
+            if (!b.body.empty()) {  // wave.if / hint / flush / regime blocks
+                opaque_walk(b.body, defined, where, why);
+                continue;
+            }
+            if (auto d = parse_def(h)) add_defined(defined, d->lhs);
+        }
+    }
+
+    // One loop: bind its induction variable over the exact iteration domain, validate its
+    // termination witness against the trip count, then descend into the body.
+    void loop_block(bv::BvSolver& s, const Stmt& st, const LoopHdr& L, const Scope& sc, const std::set<std::string, std::less<>>& carried,
+                    const std::string& where) {
+        auto c64 = [](uint64_t v) { return bv::BvSolver::constant(v, 64); };
+        Scope in = sc;
+        in.defined.insert(L.iv);
+        for (const auto& it : L.iters) in.defined.insert(it.first);
+        for (const auto& name : carried) in.defined.insert(name);
+        std::string why;
+        const std::string lw = std::format("{} loop {}", where.empty() ? "@wave" : where, L.iv);
+        const auto opaque = [&] { opaque_walk(st.body, in.defined, lw, "loop domain outside the fragment"); };
+        const bv::BV k = s.var(L.iv + ".k", 64);
+        auto stx = parse_ex(L.step);
+        auto stepv = stx ? eval_int(*stx, IntEnv{{"W", 8}}) : std::nullopt;
+        if (!stepv || *stepv <= 0) return opaque();
+        // loop-carried values: iter names / template counters become fresh symbols
+        std::vector<std::pair<size_t, std::string>> y2i;
+        for (size_t q = 0; q < L.iters.size(); ++q) {
+            in.env[L.iters[q].first] = s.var(L.iters[q].first, 64);
+            in.opaque.erase(L.iters[q].first);
+            y2i.emplace_back(q, L.iters[q].first);
+        }
+        for (const auto& name : carried) {
+            in.env[name] = s.var(name, 64);
+            in.opaque.insert(name);
+        }
+        if (L.while_form) {
+            // wave.loop %i = LB .. while(cond) step S: i = LB + S*k with i <= N maintained by cond >= S
+            auto lbx = parse_ex(L.lb == L.iv ? "0" : L.lb);
+            auto lb = lbx ? bv_eval(s, *lbx, in, why) : std::nullopt;
+            if (!lb) return opaque();
+            const bv::BV iv = s.add(*lb, s.mul_const(k, uint64_t(*stepv)));
+            in.env[L.iv] = iv;
+            in.opaque.erase(L.iv);
+            iv_align[L.iv] = uint64_t(*stepv) & (~uint64_t(*stepv) + 1);
+            in.assumptions.push_back(s.ult(k, c64(uint64_t(1) << 40)));
+            auto cx = parse_ex(L.while_cond);
+            auto cond = cx ? bv_cond(s, *cx, in, why) : std::nullopt;
+            if (!cond) return opaque();
+            const bv::BV n = in.env[M.trip_name()];
+            in.assumptions.push_back(s.ule(iv, n));
+            in.assumptions.push_back(*cond);
+            // inductive obligation: the while condition keeps i <= N for the next tile
+            s.clear_assumptions();
+            for (auto a : in.assumptions) s.assume(a);
+            record(s.prove(s.ule(s.add(iv, c64(uint64_t(*stepv))), n)),
+                   std::format("while-loop induction {} <= {} ({} and step {}) @ {}", L.iv, M.trip_name(), L.while_cond, *stepv, lw));
+            terminates_deferral(st, in.defined, lw, "while-form trip count, ranked by Tier 3");
+        } else {
+            auto lbx = parse_ex(L.lb == L.iv ? "0" : L.lb);
+            auto ubx = parse_ex(L.ub);
+            auto lb = lbx ? bv_eval(s, *lbx, in, why) : std::nullopt;
+            auto ub = ubx ? bv_eval(s, *ubx, in, why) : std::nullopt;
+            if (!ub || !is_pow2(uint64_t(*stepv))) return opaque();
+            if (L.lb == L.iv) {
+                // continues a previous loop's induction variable: its exit value is a multiple of that loop's step
+                lb = s.var(L.iv + ".entry", 64);
+                auto al = iv_align.find(L.iv);
+                if (al == iv_align.end() || al->second % uint64_t(*stepv) != 0) return opaque();
+                in.assumptions.push_back(s.eq(s.and_(*lb, c64(uint64_t(*stepv) - 1)), c64(0)));
+            }
+            if (!lb) return opaque();
+            if (L.lb == "0") iv_align[L.iv] = uint64_t(*stepv);
+            check_terminates(s, st, L, in, *lb, *ub, uint64_t(*stepv), lw);
+            // domain: lb <= ub, k < ceil((ub - lb) / step), iv = lb + step*k
+            const unsigned sh = log2u(uint64_t(*stepv));
+            const bv::BV trips = s.lshr(s.add(s.sub(*ub, *lb), c64(uint64_t(*stepv) - 1)), sh);
+            in.assumptions.push_back(s.ule(*lb, *ub));
+            in.assumptions.push_back(s.ult(s.sub(*ub, *lb), c64(~uint64_t(0) - uint64_t(*stepv))));
+            in.assumptions.push_back(s.ult(k, trips));
+            in.env[L.iv] = s.add(*lb, s.shl(k, sh));
+            in.opaque.erase(L.iv);
+        }
+        affine_block(s, st.body, in, lw, &y2i);
     }
 
     void prove_affine() {
         bv::BvSolver s;
+        memo_.clear();  // goal literals and the lane variable belong to this solver's AIG
+        lane_.reset();
         Scope sc;
         auto c64 = [](uint64_t v) { return bv::BvSolver::constant(v, 64); };
         for (size_t i = 0; i < M.params.size(); ++i) {
@@ -2353,6 +3086,207 @@ struct Tier2 {
             fail(R, "tier2.reduction_missing", "machine code", "@wave reduces horizontally but no vextractf128 reduction window was found");
         }
     }
+
+    // All @wave definitions (SSA names are unique in a generic unit), independent of the
+    // affine walk (which skips loop bodies whose domain is outside the fragment).
+    std::map<std::string, Def, std::less<>> all_defs() const {
+        std::map<std::string, Def, std::less<>> defs;
+        walk(M.wave->body, [&](const Stmt& st, size_t) {
+            if (auto d = parse_def(st.head); d && !d->op.empty()) defs[d->lhs] = *d;
+        });
+        return defs;
+    }
+
+    // ---- (6) gathers: sealed index domain (IR) and VSIB element scale (code) ----------
+    // gather<W>(X, %idx, %m) reads X[idx[l]] for active lanes. It is in bounds only because idx
+    // is loaded from a sealed index<X> region (every element < len(X), checked when sealed) and
+    // because the code scales each dword index by the 4-byte f32 element size of X: a VSIB
+    // scale of 8 (or a qword index form) reads X[2*idx[l]], outside the sealed domain.
+    void prove_gathers() {
+        if (!M.wave_ssa) return;
+        const auto defs = all_defs();
+        size_t ir_gathers = 0, ir_ok = 0;
+        for (const auto& [name, d] : defs) {
+            if (d.op != "gather") continue;
+            ++ir_gathers;
+            const std::string where = std::format("@wave {}", name);
+            if (d.args.size() != 3) {
+                fail(R, "tier2.gather_domain", where, "gather<W>(X, %idx, %mask) expects three operands");
+                continue;
+            }
+            const int xi = M.param_index(d.args[0]);
+            if (xi < 0 || !M.params[size_t(xi)].region || M.params[size_t(xi)].elem_bytes != 4) {
+                fail(R, "tier2.gather_domain", where, std::format("gather source '{}' is not a 4-byte element region", d.args[0]));
+                continue;
+            }
+            auto src = defs.find(d.args[1]);
+            const bool vec_load = src != defs.end() && (src->second.op == "load.vec" || src->second.op == "load.masked") && !src->second.args.empty();
+            const int ri = vec_load ? M.param_index(src->second.args[0]) : -1;
+            const std::string want = std::format("index<{}>", d.args[0]);
+            if (ri < 0 || !M.params[size_t(ri)].region || M.params[size_t(ri)].elem != want) {
+                fail(R, "tier2.gather_domain", where,
+                     std::format("gather index '{}' is not loaded from a region<{}, ..>: its lanes are not bound to len({})", d.args[1], want, d.args[0]));
+                continue;
+            }
+            if (std::ranges::find(M.sealed, M.params[size_t(ri)].name) == M.sealed.end()) {
+                fail(R, "tier2.gather_domain", where, std::format("index region '{}' is not req proof.sealed", M.params[size_t(ri)].name));
+                continue;
+            }
+            ++ir_ok;
+        }
+        size_t code_gathers = 0, code_ok = 0;
+        for (const XInst& x : X) {
+            // VEX.66.0F38 90..93: vpgatherdd/dq, vpgatherqd/qq, vgatherdps/dpd, vgatherqps/qpd
+            if (!x.vex || x.map != 2 || x.pp != 1 || x.opc < 0x90 || x.opc > 0x93) continue;
+            ++code_gathers;
+            const std::string where = std::format("pc=0x{:04x}", x.offset);
+            if (x.opc != 0x92 || x.W || !x.mem || !x.m.vsib) {
+                fail(R, "tier2.gather_scale", where,
+                     std::format("{}: only vgatherdps (dword indices, 4-byte elements) addresses a sealed index<X> f32 region", x.mnemonic));
+                continue;
+            }
+            if (x.m.scale != 4) {
+                fail(R, "tier2.gather_scale", where,
+                     std::format("vgatherdps with VSIB scale {}: 4-byte f32 elements of a sealed index<X> region need [base + idx*4]", x.m.scale));
+                continue;
+            }
+            ++code_ok;
+        }
+        if (ir_gathers && !code_gathers) fail(R, "tier2.gather_missing", "machine code", "@wave gathers but the code has no vgatherdps");
+        if (code_gathers && !ir_gathers) fail(R, "tier2.gather_unjustified", "machine code", "the code gathers but @wave has no gather");
+        if (ir_gathers || code_gathers) {
+            R.proofs.push_back(std::format("gathers: {}/{} @wave gathers index a sealed index<X> region of the gathered f32 region; "
+                                           "{}/{} vgatherdps use dword VSIB indices with scale 4 (X[idx[l]], idx[l] < len(X) by sealing)",
+                                           ir_ok, ir_gathers, code_ok, code_gathers));
+            ++R.obligations;
+        }
+    }
+
+    // ---- (7) partial-sum combine after an unrolled reduction loop ---------------------
+    // An unrolled sum loop keeps U independent vector partial sums (registers written only by
+    // vfmadd231ps / vaddps r, r, x inside the loop). The straight-line block after the latch must
+    // combine them with vaddps alone, and some register must end up holding an add tree over
+    // every partial exactly once (QF_UF congruence; fp add commutative, reassociation bounded
+    // by Tier 1). Anything else that writes a partial (e.g. vsubps) is rejected.
+    void prove_combines() {
+        if (!M.wave_ssa) return;
+        for (size_t li = 0; li < X.size(); ++li) {
+            const XInst& lat = X[li];
+            if (lat.flow != Flow::Jcc || lat.target < 0 || size_t(lat.target) > lat.offset) continue;
+            size_t head = li;
+            while (head > 0 && X[head - 1].offset >= size_t(lat.target)) --head;
+            // accumulators: written in the body only by an accumulating vfmadd231ps / vaddps
+            std::map<int, int> acc_writes, other_writes;
+            for (size_t j = head; j < li; ++j) {
+                const XInst& x = X[j];
+                if (!x.vex || !x.has_modrm || x.reg < 0) continue;
+                const bool fma231 = is_vex_op(x, 2, 1, 0xB8) && !x.W;
+                const bool addacc = is_vex_op(x, 1, 0, 0x58) && x.L && (x.vvvv == x.reg || (!x.mem && x.rm == x.reg));
+                const bool store_form = x.mem && (x.opc == 0x11 || x.opc == 0x29 || x.opc == 0x7F || x.opc == 0x2B || x.opc == 0xE7 ||
+                                                  (x.map == 2 && (x.opc == 0x2E || x.opc == 0x2F || x.opc == 0x8E)));
+                if (store_form) continue;
+                if (fma231 || addacc) ++acc_writes[x.reg];
+                else ++other_writes[x.reg];
+            }
+            std::vector<int> accs;
+            for (const auto& [r, n] : acc_writes) {
+                if (!other_writes.count(r)) accs.push_back(r);
+            }
+            if (accs.size() < 2) continue;
+            const std::string where = std::format("pc=0x{:04x} (after the latch at 0x{:04x})", li + 1 < X.size() ? X[li + 1].offset : lat.offset, lat.offset);
+            if (accs.size() > 8) {
+                fail(R, "tier2.combine_window", where, std::format("{} partial sums exceed the 8-term combine model", accs.size()));
+                continue;
+            }
+            Terms T;
+            int opaque_id = 1000;
+            std::array<int, 16> v{};
+            for (auto& t : v) t = T.mk(2, opaque_id++, 0);
+            for (size_t q = 0; q < accs.size(); ++q) v[size_t(accs[q])] = T.mk(0, int(q), 0);
+            std::set<int> holds(accs.begin(), accs.end());  // registers holding a combine term
+            bool broken = false;
+            size_t j = li + 1;
+            for (; j < X.size(); ++j) {
+                const XInst& x = X[j];
+                if (x.flow != Flow::Seq || !x.vex || !x.has_modrm) break;
+                const bool vaddps = is_vex_op(x, 1, 0, 0x58);
+                const bool vaddss = is_vex_op(x, 1, 2, 0x58);
+                // destination: ModRM.reg, except store/extract forms that write ModRM.rm
+                const bool rm_dst = (x.map == 1 && (x.opc == 0x11 || x.opc == 0x29 || x.opc == 0x7F || x.opc == 0xD6)) ||
+                                    (x.map == 3 && (x.opc == 0x19 || x.opc == 0x39 || x.opc == 0x17));
+                const int dst = rm_dst ? (x.mem ? -1 : x.rm) : x.reg;
+                if (vaddps || vaddss) {
+                    int t = T.mk(2, opaque_id++, 0);
+                    if (vaddps && x.L && !x.mem && x.vvvv >= 0 && x.vvvv < 16 && x.rm >= 0 && x.rm < 16) {
+                        t = T.mk(1, v[size_t(x.vvvv)], v[size_t(x.rm)]);
+                    }
+                    if (dst >= 0 && dst < 16) {
+                        v[size_t(dst)] = t;
+                        holds.insert(dst);
+                    }
+                    continue;
+                }
+                if (dst >= 0 && holds.count(dst)) {
+                    fail(R, "tier2.combine_window", std::format("pc=0x{:04x}", x.offset),
+                         std::format("{} writes a partial sum in the combine block: only vaddps / vaddss may combine the {} partial sums", x.mnemonic,
+                                     accs.size()));
+                    broken = true;
+                }
+                break;
+            }
+            if (broken) continue;
+            int best = -1;
+            for (int r : holds) {
+                std::array<int, 8> cnt{};
+                int foreign = 0;
+                T.leaves(v[size_t(r)], cnt, foreign);
+                bool once = foreign == 0;
+                for (size_t q = 0; q < 8; ++q) once &= cnt[q] == (q < accs.size() ? 1 : 0);
+                if (once) {
+                    best = r;
+                    break;
+                }
+            }
+            if (best < 0) {
+                fail(R, "tier2.combine_congruence", where,
+                     std::format("no register holds an add tree over all {} partial sums exactly once after the combine block", accs.size()));
+                continue;
+            }
+            std::string regs;
+            for (int r : accs) regs += std::format("{}ymm{}", regs.empty() ? "" : ", ", r);
+            R.proofs.push_back(std::format("combine {}: partial sums {{{}}} reduce into ymm{} by vaddps only, every partial exactly once "
+                                           "(QF_UF congruence, {} hash-consed terms)",
+                                           where, regs, best, T.nodes.size()));
+            ++R.obligations;
+        }
+    }
+
+    // ---- (8) fp operations must be justified by the @wave ops ------------------------
+    // The generic lowering maps fadd/ffma/reduce.add to vaddps/vfmadd231ps/vaddss; a
+    // subtraction-family instruction (vsub*, vfmsub*, vfnmadd*, vfnmsub*) in the code needs an
+    // fsub in @wave.
+    void prove_fp_ops() {
+        if (!M.wave_ssa) return;
+        bool ir_sub = false;
+        walk(M.wave->body, [&](const Stmt& st, size_t) {
+            if (auto d = parse_def(st.head); d && d->op == "fsub") ir_sub = true;
+        });
+        size_t subs = 0;
+        for (const XInst& x : X) {
+            const bool vsub = x.vex && x.map == 1 && x.opc == 0x5C;
+            const uint8_t lo = x.opc & 0x0F, hi = x.opc & 0xF0;
+            // 0F38 x6/x7 vfmaddsub/vfmsubadd, xA/xB vfmsub, xC/xD vfnmadd, xE/xF vfnmsub (x = 9, A, B)
+            const bool fms = x.vex && x.map == 2 && (hi == 0x90 || hi == 0xA0 || hi == 0xB0) && (lo == 0x06 || lo == 0x07 || lo >= 0x0A);
+            if (!vsub && !fms) continue;
+            ++subs;
+            if (!ir_sub) {
+                fail(R, "tier2.fp_op_unjustified", std::format("pc=0x{:04x}", x.offset),
+                     std::format("{} subtracts, but @wave has no fsub: the code does not implement the @wave sum", x.mnemonic));
+            }
+        }
+        R.proofs.push_back(std::format("fp ops: {} subtraction-family instructions, @wave fsub {}", subs, ir_sub ? "present" : "absent"));
+        ++R.obligations;
+    }
 };
 
 inline void verify_tier2(const UnitModel& M, std::span<const XInst> X, TierReport& R) {
@@ -2365,9 +3299,20 @@ inline void verify_tier2(const UnitModel& M, std::span<const XInst> X, TierRepor
     t.prove_tail_mask();
     t.prove_lut();
     t.prove_reductions();
+    t.prove_gathers();
+    t.prove_combines();
+    t.prove_fp_ops();
     if (t.affine_proven + t.affine_deferred) {
         R.proofs.push_back(std::format("affine_bounds witnesses: {} proven bit-precisely, {} outside the QF_BV fragment (kept as TCB-checked witnesses)",
                                        t.affine_proven, t.affine_deferred));
+    }
+    if (t.terminates_proven + t.terminates_deferred) {
+        R.proofs.push_back(std::format("proof.terminates witnesses: {} proven >= the exact trip count ceil((ub - lb) / step) for all inputs, {} deferred",
+                                       t.terminates_proven, t.terminates_deferred));
+    }
+    if (t.access_proven + t.access_deferred) {
+        R.proofs.push_back(std::format("@wave memory operations: {} proven within their region extents (every active lane, no wrap), {} deferred",
+                                       t.access_proven, t.access_deferred));
     }
     for (const auto& d : t.deferred_notes) R.proofs.push_back("  deferred: " + d);
     R.summary = std::format("{} obligations UNSAT ({} SAT calls, {} by AIG strash, {} conflicts, {} decisions, {} propagations)", R.obligations,
@@ -2710,17 +3655,67 @@ inline int8_t eval_cc(int cc, const Flags& f) {
     }
 }
 
+// Sparse byte coverage of one region: disjoint, non-adjacent half-open intervals [lo, hi).
+// Sequential accesses merge into one interval, so the set stays tiny even for regions of
+// 2^34 bytes (large-N probe runs).
+class Cover {
+public:
+    void add(int64_t lo, int64_t hi) {
+        if (lo >= hi) return;
+        auto it = m_.upper_bound(lo);
+        if (it != m_.begin()) {
+            auto p = std::prev(it);
+            if (p->second >= lo) {
+                lo = p->first;
+                hi = std::max(hi, p->second);
+                it = m_.erase(p);
+            }
+        }
+        while (it != m_.end() && it->first <= hi) {
+            hi = std::max(hi, it->second);
+            it = m_.erase(it);
+        }
+        m_.emplace(lo, hi);
+    }
+    // (first uncovered byte or -1, number of uncovered bytes) within [0, size)
+    std::pair<int64_t, int64_t> gaps(int64_t size) const {
+        int64_t first = -1, missing = 0, at = 0;
+        for (const auto& [lo, hi] : m_) {
+            if (lo >= size) break;
+            if (lo > at) {
+                if (first < 0) first = at;
+                missing += lo - at;
+            }
+            at = std::max(at, hi);
+        }
+        if (at < size) {
+            if (first < 0) first = at;
+            missing += size - at;
+        }
+        return {first, missing};
+    }
+
+private:
+    std::map<int64_t, int64_t> m_;
+};
+
 // Abstract interpreter of the unit for ONE concrete trip count n with symbolic data.
 //   n == 0 : the zero-trip base case. Every access must be provably inside its N = 0 extent
 //            (or fully masked off), data-dependent addresses are rejected, the oracle is checked.
 //   n  > 0 : bounded translation validation. Accesses at known offsets must be in bounds, and
-//            (when control flow is data-independent) every byte of every region must be read or
-//            written at least once: a skipped block of elements is a coverage violation.
+//            (when control flow is data-independent) every byte of every read-only region must be
+//            read and every byte of every region_mut region must be WRITTEN (a load of an output
+//            does not discharge its write obligation): a skipped block is a coverage violation.
 //            Accesses at data-dependent offsets (compaction cursors, LUT rows) are counted and
 //            left to the Tier 2 witnesses / TCB.
+//   probe : n far beyond the exhaustive range (e.g. 2^32 + 13) with a small step budget. A run that
+//            exceeds the budget is inconclusive (truncated); a run that finishes must still cover
+//            every region, so code that truncates the u64 trip count to 32 bits (and therefore
+//            finishes almost immediately) is caught.
 class TripRun {
 public:
-    TripRun(const UnitModel& M, std::span<const XInst> X, uint64_t n) : M_(M), X_(X), n_(n), concrete_(n > 0) {
+    TripRun(const UnitModel& M, std::span<const XInst> X, uint64_t n, uint64_t step_budget = 0)
+        : M_(M), X_(X), n_(n), concrete_(n > 0), probe_(step_budget != 0), budget_(step_budget) {
         for (size_t i = 0; i < X.size(); ++i) idx_[X[i].offset] = i;
         ctx_bytes_ = M.wave_ssa ? int64_t(sizeof(abi::KernelCtx)) : int64_t(sizeof(abi::FilterCtx));
         for (const Param& p : M.params) {
@@ -2729,14 +3724,17 @@ public:
                 bytes = -1;
                 IntEnv env{{M.trip_name(), int64_t(n)}};
                 if (auto e = parse_ex(p.size_expr)) {
-                    if (auto v = eval_int(*e, env)) bytes = std::max<int64_t>(*v, 0) * int64_t(p.elem_bytes);
+                    if (auto v = eval_int(*e, env); v && *v <= (int64_t(1) << 56) / int64_t(std::max<uint32_t>(p.elem_bytes, 1))) {
+                        bytes = std::max<int64_t>(*v, 0) * int64_t(p.elem_bytes);
+                    }
                 }
                 if (bytes < 0 && !concrete_) bytes = 0;  // unknown extent: nothing may be touched at N = 0
                 if (bytes < 0) extents_known_ = false;
             }
             region_bytes_.push_back(bytes);
-            cov_.emplace_back(bytes > 0 && concrete_ ? size_t(bytes) : 0, uint8_t(0));
         }
+        rcov_.assign(M.params.size(), Cover{});
+        wcov_.assign(M.params.size(), Cover{});
         region_stores_.assign(M.params.size(), 0);
         dd_.assign(M.params.size(), false);
     }
@@ -2749,22 +3747,28 @@ public:
     bool oracle_checked = false;
     bool extents_known() const { return extents_known_; }
 
-    // Coverage after a concrete run: regions whose bytes were not all touched.
+    // Coverage after a completed concrete run: read-only regions must be read in full and
+    // region_mut regions written in full (reads and writes are tracked separately).
     std::vector<std::string> coverage_gaps(std::vector<std::string>& covered) const {
         std::vector<std::string> gaps;
-        if (!concrete_ || forks != 0 || !violations.empty()) return gaps;
+        if (!concrete_ || forks != 0 || truncated || !violations.empty()) return gaps;
         for (size_t r = 0; r < M_.params.size(); ++r) {
-            if (!M_.params[r].region || region_bytes_[r] <= 0 || dd_[r]) continue;
-            const auto& c = cov_[r];
-            const auto it = std::find(c.begin(), c.end(), uint8_t(0));
-            if (it != c.end()) {
-                const size_t first = size_t(it - c.begin());
-                size_t untouched = size_t(std::count(c.begin(), c.end(), uint8_t(0)));
-                gaps.push_back(std::format("{} of {} bytes of {} are never read or written (first untouched byte {}, element {})",
-                                           untouched, c.size(), M_.params[r].name, first,
-                                           first / std::max<uint32_t>(M_.params[r].elem_bytes, 1)));
+            const Param& p = M_.params[r];
+            if (!p.region || region_bytes_[r] <= 0 || dd_[r]) continue;
+            const auto [first, missing] = (p.mut ? wcov_[r] : rcov_[r]).gaps(region_bytes_[r]);
+            if (missing == 0) {
+                covered.push_back(p.mut ? p.name + " (written)" : p.name);
+                continue;
+            }
+            const int64_t eb = int64_t(std::max<uint32_t>(p.elem_bytes, 1));
+            if (p.mut) {
+                gaps.push_back(std::format("{} of {} bytes of region_mut {} are never written (first unwritten byte {}, element {}; "
+                                           "{} bytes of it are read, and a load does not discharge the write obligation)",
+                                           missing, region_bytes_[r], p.name, first, first / eb,
+                                           region_bytes_[r] - rcov_[r].gaps(region_bytes_[r]).second));
             } else {
-                covered.push_back(M_.params[r].name);
+                gaps.push_back(std::format("{} of {} bytes of {} are never read (first unread byte {}, element {})", missing, region_bytes_[r],
+                                           p.name, first, first / eb));
             }
         }
         return gaps;
@@ -2794,12 +3798,20 @@ public:
             auto& vs = seen[i];
             if (std::find(vs.begin(), vs.end(), s) != vs.end()) continue;
             if (vs.size() >= (concrete_ ? 4096u : 64u)) {
+                if (probe_) {  // a probe only claims anything about runs that finish within its budget
+                    truncated = true;
+                    return;
+                }
                 violation(i, std::format("{} state explosion at one pc", run_name()));
                 return;
             }
             vs.push_back(s);
             for (;;) {
-                if (++steps > (concrete_ ? 6'000'000u : 200'000u)) {
+                if (++steps > (probe_ ? budget_ : concrete_ ? 6'000'000u : 200'000u)) {
+                    if (probe_) {
+                        truncated = true;
+                        return;
+                    }
                     violation(i, std::format("{} exploration budget exhausted{}", run_name(), concrete_ ? "" : " (loop entered at N = 0?)"));
                     return;
                 }
@@ -2849,13 +3861,15 @@ private:
     std::span<const XInst> X_;
     uint64_t n_ = 0;
     bool concrete_ = false;
+    bool probe_ = false;    // large-N probe: budget overrun = inconclusive, not a violation
+    uint64_t budget_ = 0;   // probe step budget
     bool extents_known_ = true;
     std::map<size_t, size_t> idx_;
     int64_t ctx_bytes_ = 0;
     std::vector<int64_t> region_bytes_;
     std::vector<uint64_t> region_stores_;
-    std::vector<std::vector<uint8_t>> cov_;  // per region: byte touched (concrete runs)
-    std::vector<bool> dd_;                   // per region: accessed at a data-dependent offset
+    std::vector<Cover> rcov_, wcov_;  // per region: bytes read / bytes written (concrete runs)
+    std::vector<bool> dd_;            // per region: accessed at a data-dependent offset
 
     std::string run_name() const { return concrete_ ? std::format("{} = {} run:", M_.trip_name(), n_) : std::string("zero-trip"); }
 
@@ -3034,12 +4048,17 @@ private:
                     return false;
                 }
                 if (concrete_) {
-                    auto& c = cov_[r];
-                    for (int64_t b = 0; b < width; ++b) {
-                        const size_t lane = size_t(b / 4);
-                        const bool on = !lane_mask || (lane < 8 && (*lane_mask)[lane] == 1);
-                        const int64_t at = a->off + b;
-                        if (on && at >= 0 && at < int64_t(c.size())) c[size_t(at)] = 1;
+                    // reads and writes are separate obligations: a load of Y never covers a store to Y
+                    Cover& c = write ? wcov_[r] : rcov_[r];
+                    const int64_t lim = region_bytes_[r];
+                    if (!lane_mask) {
+                        c.add(std::clamp<int64_t>(a->off, 0, lim), std::clamp<int64_t>(a->off + width, 0, lim));
+                    } else {
+                        for (int l = 0; l < 8 && l * 4 < width; ++l) {
+                            if ((*lane_mask)[size_t(l)] != 1) continue;
+                            const int64_t at = a->off + 4 * l;
+                            c.add(std::clamp<int64_t>(at, 0, lim), std::clamp<int64_t>(at + std::min<int64_t>(4, width - 4 * l), 0, lim));
+                        }
                     }
                 }
                 if (write) {
@@ -3893,8 +4912,16 @@ inline void verify_tier3(const UnitModel& M, std::span<const XInst> X, TierRepor
                     }
                     proof = std::format("{}: ranking {} decreases by 1 to 0 (dec ; jnz), {} >= {} on every entry edge", where,
                                         reg_name(r, f.opsize), reg_name(r, f.opsize), std::max<uint64_t>(min_entry, 1));
+                } else if (is_dec(f)) {
+                    // DEC writes ZF/SF/OF but preserves CF: a carry/borrow exit after dec tests whatever set
+                    // CF earlier (e.g. a pointer add), not the counter, so it ranks nothing.
+                    fail(R, "tier3.no_ranking", where,
+                         std::format("dec {} ; j{} -- dec preserves CF: only dec ; jnz ranks a decrementing counter", reg_name(r, f.opsize),
+                                     j.cc == 3 ? "ae" : j.cc == 7 ? "a" : j.cc == 0xD ? "ge" : j.cc == 0xF ? "g" : "cc"));
+                    continue;
                 } else if (j.cc == 3 || j.cc == 7 || j.cc == 0xD || j.cc == 0xF) {
-                    proof = std::format("{}: ranking {} decreases by {} and the loop exits on borrow / sign (no wrap)", where, reg_name(r, f.opsize), d);
+                    proof = std::format("{}: ranking {} decreases by {} and the loop exits on borrow / sign of the sub (no wrap)", where,
+                                        reg_name(r, f.opsize), d);
                 } else {
                     fail(R, "tier3.no_ranking", where, "decrementing counter with an unsupported exit condition");
                     continue;
@@ -3972,7 +4999,9 @@ inline void verify_tier3(const UnitModel& M, std::span<const XInst> X, TierRepor
     if (!loops.empty() && witnesses == 0) {
         fail(R, "tier3.terminates_missing", "@wave", "machine loops exist but @wave carries no proof.terminates witness");
     } else {
-        R.proofs.push_back(std::format("termination: {} machine loop latches ranked against {} @wave proof.terminates witnesses", ranked, witnesses));
+        R.proofs.push_back(std::format("termination: {} machine loop latches ranked; {} @wave proof.terminates witnesses (each validated by Tier 2 "
+                                       "against the exact trip count of its loop, or deferred there)",
+                                       ranked, witnesses));
     }
 
     // ---- (2) zero-trip base case -----------------------------------------------------
@@ -4028,11 +5057,41 @@ inline void verify_tier3(const UnitModel& M, std::span<const XInst> X, TierRepor
             for (auto& c : covered) covered_all.insert(c);
             if (!tr.violations.empty() || !gaps.empty()) break;  // first failing trip count is the counterexample
         }
+        // ---- (2c) large-N probes: 2^32 + 13 and 2^33 + 2^31 + 29 (when req proof.size allows) -------
+        // A kernel that derives a loop count from the low 32 bits of the u64 trip count finishes
+        // such a run almost at once and leaves most of every region untouched; the correct kernel
+        // runs past the step budget, which is inconclusive by design (no claim either way).
+        size_t probes_run = 0, probes_truncated = 0;
+        std::string probe_ns;
+        if (bounded && R.diagnostics.empty()) {
+            const auto cap = trip_cap(M);
+            for (const uint64_t n : {(uint64_t(1) << 32) + 13, (uint64_t(1) << 33) + (uint64_t(1) << 31) + 29}) {
+                if (!cap || n > *cap) continue;
+                TripRun pr(M, X, n, 20'000);
+                if (!pr.extents_known()) continue;
+                pr.run();
+                ++probes_run;
+                probes_truncated += pr.truncated;
+                total_steps += pr.steps;
+                probe_ns += std::format("{}{}", probe_ns.empty() ? "" : ", ", n);
+                for (const auto& v : pr.violations) fail(R, "tier3.bounded", std::format("{} = {} (large-N probe)", M.trip_name(), n), v);
+                std::vector<std::string> covered;
+                for (const auto& g : pr.coverage_gaps(covered)) {
+                    fail(R, "tier3.coverage", std::format("{} = {} (large-N probe)", M.trip_name(), n),
+                         g + std::format(" -- the run finished after {} instructions: the u64 trip count is truncated", pr.steps));
+                }
+            }
+        }
         if (!bounded) {
             R.proofs.push_back(std::format("bounded translation validation deferred: region extents of {} are not determined by {} alone "
                                            "(data-dependent sizes are bound by the Tier 2 witnesses and the sealed runtime)",
                                            M.unit, M.trip_name()));
         } else {
+            if (probes_run) {
+                R.proofs.push_back(std::format("large-N probes {} = {}: {} of {} run(s) exceed the 20000-instruction budget without a violation "
+                                               "(inconclusive by design), every finished probe covers all regions",
+                                               M.trip_name(), probe_ns, probes_truncated, probes_run));
+            }
             std::string cov;
             for (const auto& c : covered_all) cov += (cov.empty() ? "" : ", ") + c;
             R.proofs.push_back(std::format("bounded translation validation: {} concrete trip counts {} in [1, {}] (incl. every cmp threshold), "
@@ -4163,6 +5222,11 @@ inline HybridVerifyReport verify_hybrid(const UnitIR& ir, std::span<const uint8_
     rep.tier2 = verify_tier2_smt(ir, code, tcb_cert);
     rep.tier3 = verify_tier3_loop(ir, code, tcb_cert);
     rep.verified = rep.tier1.pass && rep.tier2.pass && rep.tier3.pass;
+    // Bind the verdict to what was actually verified (not to what the certificate claims).
+    rep.sha256_ir = merkle_root(ir);
+    rep.sha256_code = sha256(code);
+    rep.cert_digest = tcb_cert.cert_digest;
+    rep.report_digest = hybrid_report_digest(rep);
     rep.elapsed_us = t.us();
     return rep;
 }

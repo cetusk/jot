@@ -1839,6 +1839,8 @@ private:
                     m.m = MMem{ivr, -1, 1, int32_t(u * S)};
                     emit(std::move(m));
                 }
+                // direct SSA uses of the leaf iv (e.g. iadd(%i, k)) read this copy's register
+                val_vreg_[size_t(L.iv)] = c.iv_vreg;
             }
             for (size_t j = 0; j < nit; ++j) val_vreg_[size_t(L.iters[j])] = split[j] ? acc[j][u] : cur[j];
             lower_block(L.body, &c);
@@ -1878,6 +1880,7 @@ private:
             label(lclean);
             c.elem_off = 0;
             c.iv_vreg = ivr;
+            if (ivr >= 0) val_vreg_[size_t(L.iv)] = ivr;
             for (size_t j = 0; j < nit; ++j) val_vreg_[size_t(L.iters[j])] = acc[j][0];
             lower_block(L.body, &c);
             cur_prov_ = add_prov(L.text + "   [cleanup latch]", L.obligation);
@@ -1889,6 +1892,7 @@ private:
         }
         cur_loop_ = saved_loop;
         label(lexit);
+        val_vreg_[size_t(L.iv)] = -1;  // the iv is not in scope after its loop
         for (size_t j = 0; j < nit; ++j) val_vreg_[size_t(L.results[j])] = acc[j][0];
         // cursor continuation: final cursor == region + es * ub when (ub - lb) % step == 0
         if (divisible(L) && L.ub.k == Operand::K::Val) {
@@ -2321,8 +2325,10 @@ private:
     }
 
     // Emits the remat definition of `kind` into a fresh vreg (inserted at `pos`).
+    // `o` is a copy: every vr() below grows L.vregs, which would invalidate a
+    // reference into the old allocation (read again for provenance after it).
     int remat_at(std::vector<MInst>& code, size_t pos, int src, int loop, int prov) {
-        const VReg& o = L.vregs[size_t(src)];
+        const VReg o = L.vregs[size_t(src)];
         std::vector<MInst> seq;
         auto vr = [&](bool vec) {
             L.vregs.push_back(VReg{vec});

@@ -527,6 +527,12 @@ public:
         if (nrows > 0xFFFFFFFEull) return bad(std::format("NRows = {} exceeds u32_max - 1", nrows));
         if (ncols == 0 || ncols > kMaxCols) return bad(std::format("NCols = {} outside [1, 2^31 - 1]", ncols));
         if (row_ptr == nullptr) return bad("row_ptr is NULL");
+        // Natural alignment is checked before any pointer is dereferenced or copied: an
+        // unaligned u32/f32 pointer is not a valid object pointer of that type.
+        auto misaligned = [](const void* p, size_t a) { return p != nullptr && reinterpret_cast<uintptr_t>(p) % a != 0; };
+        if (misaligned(row_ptr, alignof(uint32_t))) return bad(std::format("row_ptr is not {}-byte aligned", alignof(uint32_t)));
+        if (misaligned(col_idx, alignof(uint32_t))) return bad(std::format("col_idx is not {}-byte aligned", alignof(uint32_t)));
+        if (misaligned(val, alignof(float))) return bad(std::format("val is not {}-byte aligned", alignof(float)));
         const uint64_t rp_bytes = (nrows + 1) * 4;
         const uintptr_t rp0 = reinterpret_cast<uintptr_t>(row_ptr);
         if (rp0 > UINTPTR_MAX - rp_bytes) return bad("row_ptr + 4*(NRows+1) wraps the address space");

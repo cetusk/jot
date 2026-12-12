@@ -363,6 +363,33 @@ inline IrCheckResult verify_ir(const UnitIR& ir) {
                         add("ir.index_domain", "@axiom",
                             std::format("index<{}> of '{}' must name another region parameter of this unit", inner, name));
                     }
+                } else {
+                    // csr_ptr<NNZ>: the row pointers index the unit's NNZ-long arrays, so NNZ must be
+                    // the length of every index<...> region and of at least one other region of this
+                    // unit. An identifier that sizes nothing (e.g. csr_ptr<Other>) bounds nothing.
+                    auto squash = [](std::string_view s) {
+                        std::string o;
+                        for (char ch : s) {
+                            if (ch != ' ') o.push_back(ch);
+                        }
+                        return o;
+                    };
+                    const std::string want = squash(inner);
+                    bool sizes_region = false, index_ok = true;
+                    for (const auto& [other, otype] : region_types) {
+                        if (other == name) continue;
+                        const size_t oo = otype.find('<');
+                        const auto oargs = split_args(std::string_view(otype).substr(oo + 1, otype.size() - oo - 2), true);
+                        if (oargs.size() != 2) continue;
+                        const bool same = squash(oargs[1]) == want;
+                        sizes_region = sizes_region || same;
+                        if (starts_with(oargs[0], "index<") && !same) index_ok = false;
+                    }
+                    if (!sizes_region || !index_ok) {
+                        add("ir.csr_domain", "@axiom",
+                            std::format("csr_ptr<{}> of '{}' must name the NNZ length of this unit's index<...> / value regions",
+                                        inner, name));
+                    }
                 }
             } else if (elem != "f32" && elem != "u32" && elem != "u64") {
                 add("ir.region_type", "@axiom", std::format("unsupported element type '{}' of '{}'", elem, name));
