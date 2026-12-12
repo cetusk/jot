@@ -753,6 +753,41 @@ static_assert(offsetof(KernelCtx, arg) == 8);
 inline constexpr size_t kKernelCtxMaxArgs = 7;
 inline constexpr int32_t kCtxArgOffset = 8;
 
+// Argument block for gemm_micro_6x16_f32_raw(rcx = &GemmMicroCtx) -> void (Phase 1.2).
+struct alignas(64) GemmMicroCtx {
+    const float* A_panel;   // offset 0:  packed MR=6 x K (stride 6 floats / k, 32B-aligned)
+    const float* B_panel;   // offset 8:  packed K x NR=16 (stride 16 floats / k, 32B-aligned)
+    float* C_tile;          // offset 16: C output tile (row-major, ldc_bytes row stride)
+    uint64_t K;             // offset 24: inner dimension (>= 1)
+    uint64_t ldc_bytes;     // offset 32: row stride of C in bytes (= ldc * 4)
+    float alpha;            // offset 40: scalar multiplier
+    float beta;             // offset 44: C accumulation weight
+    uint64_t flags;         // offset 48: bit 0 = beta_is_zero (do not read C_tile)
+    uint64_t reserved;      // offset 56: must be 0
+};
+static_assert(sizeof(GemmMicroCtx) == 64);
+static_assert(offsetof(GemmMicroCtx, A_panel) == 0);
+static_assert(offsetof(GemmMicroCtx, B_panel) == 8);
+static_assert(offsetof(GemmMicroCtx, C_tile) == 16);
+static_assert(offsetof(GemmMicroCtx, K) == 24);
+static_assert(offsetof(GemmMicroCtx, ldc_bytes) == 32);
+static_assert(offsetof(GemmMicroCtx, alpha) == 40);
+static_assert(offsetof(GemmMicroCtx, beta) == 44);
+static_assert(offsetof(GemmMicroCtx, flags) == 48);
+
+// Port-scheduled micro-kernel configuration emitted by jot_superopt.hpp and consumed by
+// emit_gemm_micro_6x16_f32().
+struct GemmSchedule {
+    uint8_t k_unroll = 4;             // 1, 2, or 4
+    uint8_t a_bcast_regs = 2;         // 1 (ymm2) or 2 (ping-pong ymm2/ymm3)
+    uint8_t issue_order = 0;          // 0 = row-major, 1 = col-split, 2 = paired-2row
+    uint16_t prefetch_a_bytes = 0;    // 0, 192, or 384 (prefetcht0 on A_panel)
+    uint16_t prefetch_b_bytes = 256;  // 0, 256, or 512 (prefetcht0 on B_panel)
+    bool hoist_b_loads = true;        // load B0/B1 before first A broadcast
+    double predicted_cyc_per_k = 0.0;
+    double predicted_flop_per_cyc = 0.0;
+};
+
 enum class KernelAbi : uint8_t {
     DotF32 = 1,
     FilterGtF32 = 2,
@@ -761,6 +796,10 @@ enum class KernelAbi : uint8_t {
     ClampSumF32 = 5,
     SpmvCsrF32 = 6,
     WaveGeneric = 7,  // template-free unit whose signature matches no gated FFI shape
+    GemmMicro6x16F32 = 8,
+    ProbeFmaLatency = 9,
+    ProbeFmaThroughput = 10,
+    ProbeLoadBw = 11,
 };
 
 inline const char* abi_name(KernelAbi a) {
@@ -773,6 +812,10 @@ inline const char* abi_name(KernelAbi a) {
         case KernelAbi::SpmvCsrF32:
             return "spmv_csr_f32_raw(rcx=NRows, rdx=row_ptr, r8=col_idx, r9=&KernelCtx{val, X, Y}) -> void";
         case KernelAbi::WaveGeneric: return "wave_generic_raw(abi.reg_graph, r9=&KernelCtx) (no gated FFI)";
+        case KernelAbi::GemmMicro6x16F32: return "gemm_micro_6x16_f32_raw(rcx=&GemmMicroCtx) -> void";
+        case KernelAbi::ProbeFmaLatency: return "probe_fma_latency(rcx=iters) -> xmm0";
+        case KernelAbi::ProbeFmaThroughput: return "probe_fma_throughput(rcx=iters) -> xmm0";
+        case KernelAbi::ProbeLoadBw: return "probe_load_bw(rcx=buf, rdx=bytes, r8=reps) -> xmm0";
     }
     return "?";
 }
