@@ -1,0 +1,619 @@
+// jot_runtime_win64.hpp -- safe Ring-3 runtime for verified units (namespace jot)
+//
+//   ExecutableUnit     strict W^X loader: certificate must be intact, verified, and bound to
+//                      the exact bytes (SHA-256); bytes are re-verified by the TCB, mapped
+//                      PAGE_READWRITE -> copied -> PAGE_EXECUTE_READ -> FlushInstructionCache.
+//                      PAGE_EXECUTE_READWRITE is never requested.
+//   LockedArena        quota-guarded pre-faulted VirtualLock'ed arena (<= 50% of available
+//                      physical RAM and always >= 2 GiB left for the OS).
+//   PcorePinGuard      pins the calling thread to one logical thread of a Golden Cove P-core
+//                      (EfficiencyClass > 0), restores the previous mask on destruction.
+//   ffi_call_*         verified FFI ingress gates: non-NULL, alignment, overflow, disjointness,
+//                      then lfence (Spectre v1 speculation barrier), then the verified unit.
+//   CycleTimer         lfence;rdtscp serialized timing, overhead-subtracted, migration-checked.
+//   ThermalSelfMonitor unprivileged clock self-check: a verified 1-cycle dependent-add chain
+//                      gives core cycles; TSC (invariant) gives wall time; their ratio is the
+//                      effective core clock. A drop indicates thermal / power throttling.
+#pragma once
+
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+
+#include <immintrin.h>
+#include <intrin.h>
+
+#include "jot_tcb.hpp"
+
+#include <algorithm>
+#include <cstdint>
+#include <cstring>
+#include <expected>
+#include <format>
+#include <functional>
+#include <span>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace jot {
+
+inline std::string win32_error(const char* what) {
+    return std::format("{} failed (GetLastError={})", what, GetLastError());
+}
+
+// =====================================================================================
+// ExecutableUnit
+// =====================================================================================
+class ExecutableUnit {
+public:
+    ExecutableUnit() = default;
+    ExecutableUnit(const ExecutableUnit&) = delete;
+    ExecutableUnit& operator=(const ExecutableUnit&) = delete;
+    ExecutableUnit(ExecutableUnit&& o) noexcept { *this = std::move(o); }
+    ExecutableUnit& operator=(ExecutableUnit&& o) noexcept {
+        if (this != &o) {
+            release();
+            mem_ = std::exchange(o.mem_, nullptr);
+            alloc_ = std::exchange(o.alloc_, 0);
+            size_ = std::exchange(o.size_, 0);
+            abi_ = o.abi_;
+            align_ = o.align_;
+            code_hash_ = o.code_hash_;
+        }
+        return *this;
+    }
+    ~ExecutableUnit() { release(); }
+
+    static std::expected<ExecutableUnit, std::string> load(std::span<const uint8_t> code,
+                                                           const VerificationCertificate& cert, abi::KernelAbi kind,
+                                                           uint32_t required_align) {
+        if (!cert.verified) return std::unexpected(std::string("certificate is not VERIFIED"));
+        if (!certificate_intact(cert)) return std::unexpected(std::string("certificate digest mismatch (tampered)"));
+        if (cert.code_size != code.size()) return std::unexpected(std::string("certificate code_size mismatch"));
+        if (sha256(code) != cert.sha256_code) return std::unexpected(std::string("sha256(code) != cert.sha256_code"));
+        // Zero trust: the TCB re-decodes the exact bytes about to be mapped.
+        const VerificationCertificate again = verify_machine_code(code, cert.sha256_ir);
+        if (!again.verified || again.cert_digest != cert.cert_digest) {
+            return std::unexpected(std::string("re-verification of code bytes does not reproduce the certificate"));
+        }
+        if (kind != abi::KernelAbi::ProbeAddChain && !verify_rodata(abi::kRodata)) {
+            return std::unexpected(std::string("kernel rodata pool failed verification"));
+        }
+        if (required_align < 32 || (required_align & (required_align - 1)) != 0) {
+            return std::unexpected(std::string("required alignment must be a power of two >= 32"));
+        }
+
+        SYSTEM_INFO si;
+        GetSystemInfo(&si);
+        const size_t page = si.dwPageSize;
+        const size_t alloc = (code.size() + page - 1) / page * page;
+        void* mem = VirtualAlloc(nullptr, alloc, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        if (!mem) return std::unexpected(win32_error("VirtualAlloc(PAGE_READWRITE)"));
+        std::memset(mem, 0xCC, alloc);  // slack after the unit: never reachable (TCB: ends with ret)
+        std::memcpy(mem, code.data(), code.size());
+        DWORD old = 0;
+        if (!VirtualProtect(mem, alloc, PAGE_EXECUTE_READ, &old)) {
+            const std::string err = win32_error("VirtualProtect(PAGE_EXECUTE_READ)");
+            VirtualFree(mem, 0, MEM_RELEASE);
+            return std::unexpected(err);
+        }
+        if (!FlushInstructionCache(GetCurrentProcess(), mem, code.size())) {
+            const std::string err = win32_error("FlushInstructionCache");
+            VirtualFree(mem, 0, MEM_RELEASE);
+            return std::unexpected(err);
+        }
+        MEMORY_BASIC_INFORMATION mbi{};
+        const bool rx = VirtualQuery(mem, &mbi, sizeof(mbi)) == sizeof(mbi) && mbi.Protect == PAGE_EXECUTE_READ;
+        const bool same = sha256(std::span<const uint8_t>(static_cast<const uint8_t*>(mem), code.size())) ==
+                          cert.sha256_code;
+        if (!rx || !same) {
+            VirtualFree(mem, 0, MEM_RELEASE);
+            return std::unexpected(std::string("post-map check failed (protection != RX or bytes differ)"));
+        }
+        ExecutableUnit u;
+        u.mem_ = mem;
+        u.alloc_ = alloc;
+        u.size_ = code.size();
+        u.abi_ = kind;
+        u.align_ = required_align;
+        u.code_hash_ = cert.sha256_code;
+        return u;
+    }
+
+    template <class Fn>
+    Fn entry() const noexcept {
+        return reinterpret_cast<Fn>(mem_);
+    }
+    bool loaded() const noexcept { return mem_ != nullptr; }
+    abi::KernelAbi abi() const noexcept { return abi_; }
+    uint32_t required_align() const noexcept { return align_; }
+    size_t size() const noexcept { return size_; }
+    const void* address() const noexcept { return mem_; }
+    const Digest& code_hash() const noexcept { return code_hash_; }
+
+private:
+    void release() noexcept {
+        if (mem_) VirtualFree(mem_, 0, MEM_RELEASE);
+        mem_ = nullptr;
+    }
+    void* mem_ = nullptr;
+    size_t alloc_ = 0;
+    size_t size_ = 0;
+    abi::KernelAbi abi_ = abi::KernelAbi::DotF32;
+    uint32_t align_ = 32;
+    Digest code_hash_{};
+};
+
+// =====================================================================================
+// LockedArena
+// =====================================================================================
+class LockedArena {
+public:
+    static constexpr uint64_t kOsReserve = 2ull << 30;  // always keep >= 2 GiB for the OS
+
+    LockedArena() = default;
+    LockedArena(const LockedArena&) = delete;
+    LockedArena& operator=(const LockedArena&) = delete;
+    LockedArena(LockedArena&& o) noexcept { *this = std::move(o); }
+    LockedArena& operator=(LockedArena&& o) noexcept {
+        if (this != &o) {
+            release();
+            base_ = std::exchange(o.base_, nullptr);
+            size_ = std::exchange(o.size_, 0);
+            used_ = std::exchange(o.used_, 0);
+            locked_ = std::exchange(o.locked_, false);
+            ws_changed_ = std::exchange(o.ws_changed_, false);
+            prev_min_ = o.prev_min_;
+            prev_max_ = o.prev_max_;
+            prev_flags_ = o.prev_flags_;
+            avail_phys_ = o.avail_phys_;
+            quota_ = o.quota_;
+        }
+        return *this;
+    }
+    ~LockedArena() { release(); }
+
+    static std::expected<LockedArena, std::string> create(size_t bytes) {
+        MEMORYSTATUSEX ms{};
+        ms.dwLength = sizeof(ms);
+        if (!GlobalMemoryStatusEx(&ms)) return std::unexpected(win32_error("GlobalMemoryStatusEx"));
+        const uint64_t avail = ms.ullAvailPhys;
+        const uint64_t half = avail / 2;
+        const uint64_t keep_os = avail > kOsReserve ? avail - kOsReserve : 0;
+        const uint64_t quota = std::min(half, keep_os);
+        if (bytes == 0 || bytes > quota) {
+            return std::unexpected(std::format("arena of {} bytes exceeds safe lock quota {} (avail phys {})", bytes,
+                                               quota, avail));
+        }
+        LockedArena a;
+        a.avail_phys_ = avail;
+        a.quota_ = quota;
+        SYSTEM_INFO si;
+        GetSystemInfo(&si);
+        const size_t page = si.dwPageSize;
+        a.size_ = (bytes + page - 1) / page * page;
+
+        HANDLE proc = GetCurrentProcess();
+        if (!GetProcessWorkingSetSizeEx(proc, &a.prev_min_, &a.prev_max_, &a.prev_flags_)) {
+            return std::unexpected(win32_error("GetProcessWorkingSetSizeEx"));
+        }
+        const SIZE_T slack = 8u << 20;
+        const SIZE_T new_min = a.prev_min_ + a.size_ + slack;
+        const SIZE_T new_max = std::max<SIZE_T>(a.prev_max_, new_min) + slack;
+        if (!SetProcessWorkingSetSizeEx(proc, new_min, new_max,
+                                        QUOTA_LIMITS_HARDWS_MIN_DISABLE | QUOTA_LIMITS_HARDWS_MAX_DISABLE)) {
+            return std::unexpected(win32_error("SetProcessWorkingSetSizeEx"));
+        }
+        a.ws_changed_ = true;
+        a.base_ = VirtualAlloc(nullptr, a.size_, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        if (!a.base_) return std::unexpected(win32_error("VirtualAlloc(arena)"));
+        std::memset(a.base_, 0, a.size_);  // pre-fault every page
+        if (!VirtualLock(a.base_, a.size_)) return std::unexpected(win32_error("VirtualLock"));
+        a.locked_ = true;
+        return a;
+    }
+
+    // Bump allocation (64B aligned by default). Returns nullptr when exhausted.
+    template <class T>
+    T* alloc(size_t count, size_t align = 64) {
+        const size_t start = (used_ + align - 1) / align * align;
+        const size_t bytes = count * sizeof(T);
+        if (start > size_ || bytes > size_ - start) return nullptr;
+        used_ = start + bytes;
+        return reinterpret_cast<T*>(static_cast<uint8_t*>(base_) + start);
+    }
+    void reset() noexcept { used_ = 0; }
+    size_t size() const noexcept { return size_; }
+    bool locked() const noexcept { return locked_; }
+    uint64_t avail_phys() const noexcept { return avail_phys_; }
+    uint64_t quota() const noexcept { return quota_; }
+
+private:
+    void release() noexcept {
+        if (base_) {
+            if (locked_) VirtualUnlock(base_, size_);
+            VirtualFree(base_, 0, MEM_RELEASE);
+        }
+        if (ws_changed_) SetProcessWorkingSetSizeEx(GetCurrentProcess(), prev_min_, prev_max_, prev_flags_);
+        base_ = nullptr;
+        locked_ = false;
+        ws_changed_ = false;
+    }
+    void* base_ = nullptr;
+    size_t size_ = 0;
+    size_t used_ = 0;
+    bool locked_ = false;
+    bool ws_changed_ = false;
+    SIZE_T prev_min_ = 0, prev_max_ = 0;
+    DWORD prev_flags_ = 0;
+    uint64_t avail_phys_ = 0, quota_ = 0;
+};
+
+// =====================================================================================
+// PcorePinGuard
+// =====================================================================================
+class PcorePinGuard {
+public:
+    PcorePinGuard() = default;
+    PcorePinGuard(const PcorePinGuard&) = delete;
+    PcorePinGuard& operator=(const PcorePinGuard&) = delete;
+    PcorePinGuard(PcorePinGuard&& o) noexcept { *this = std::move(o); }
+    PcorePinGuard& operator=(PcorePinGuard&& o) noexcept {
+        if (this != &o) {
+            restore();
+            prev_mask_ = std::exchange(o.prev_mask_, 0);
+            logical_ = o.logical_;
+            efficiency_class_ = o.efficiency_class_;
+            hybrid_ = o.hybrid_;
+            pcores_ = o.pcores_;
+            ecores_ = o.ecores_;
+            smt_ = o.smt_;
+        }
+        return *this;
+    }
+    ~PcorePinGuard() { restore(); }
+
+    static std::expected<PcorePinGuard, std::string> pin() {
+        DWORD len = 0;
+        GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &len);
+        if (GetLastError() != ERROR_INSUFFICIENT_BUFFER || len == 0) {
+            return std::unexpected(win32_error("GetLogicalProcessorInformationEx(size)"));
+        }
+        std::vector<uint8_t> buf(len);
+        auto* first = reinterpret_cast<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*>(buf.data());
+        if (!GetLogicalProcessorInformationEx(RelationProcessorCore, first, &len)) {
+            return std::unexpected(win32_error("GetLogicalProcessorInformationEx"));
+        }
+        DWORD_PTR proc_mask = 0, sys_mask = 0;
+        if (!GetProcessAffinityMask(GetCurrentProcess(), &proc_mask, &sys_mask)) {
+            return std::unexpected(win32_error("GetProcessAffinityMask"));
+        }
+        struct Core {
+            KAFFINITY mask;
+            BYTE eff;
+            bool smt;
+        };
+        std::vector<Core> cores;
+        BYTE max_eff = 0;
+        for (DWORD off = 0; off < len;) {
+            const auto* info = reinterpret_cast<const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*>(buf.data() + off);
+            off += info->Size;
+            if (info->Relationship != RelationProcessorCore || info->Size == 0) continue;
+            const PROCESSOR_RELATIONSHIP& pr = info->Processor;
+            if (pr.GroupCount < 1 || pr.GroupMask[0].Group != 0) continue;  // single-group host
+            const KAFFINITY m = pr.GroupMask[0].Mask & KAFFINITY(proc_mask);
+            if (m == 0) continue;
+            cores.push_back(Core{m, pr.EfficiencyClass, (pr.Flags & LTP_PC_SMT) != 0});
+            max_eff = std::max(max_eff, pr.EfficiencyClass);
+        }
+        if (cores.empty()) return std::unexpected(std::string("no usable processor cores in group 0"));
+        PcorePinGuard g;
+        g.hybrid_ = max_eff > 0;
+        for (const Core& c : cores) (c.eff == max_eff ? g.pcores_ : g.ecores_)++;
+        if (!g.hybrid_) g.ecores_ = 0;
+        // Highest-numbered P-core: keeps clear of CPU 0 (interrupt / DPC affinity default).
+        const Core* best = nullptr;
+        for (const Core& c : cores) {
+            if (c.eff == max_eff && max_eff > 0 && (!best || c.mask > best->mask)) best = &c;
+        }
+        if (!best) return std::unexpected(std::string("no P-core with EfficiencyClass > 0 found (non-hybrid host)"));
+        const KAFFINITY one = best->mask & (~best->mask + 1);  // lowest logical thread of the core
+        unsigned long idx = 0;
+        _BitScanForward64(&idx, one);
+        g.prev_mask_ = SetThreadAffinityMask(GetCurrentThread(), DWORD_PTR(one));
+        if (g.prev_mask_ == 0) return std::unexpected(win32_error("SetThreadAffinityMask"));
+        SwitchToThread();
+        g.logical_ = int(idx);
+        g.efficiency_class_ = best->eff;
+        g.smt_ = best->smt;
+        if (GetCurrentProcessorNumber() != idx) {
+            return std::unexpected(std::format("pinning did not take effect (on cpu {}, wanted {})",
+                                               GetCurrentProcessorNumber(), idx));
+        }
+        return g;
+    }
+
+    int logical_processor() const noexcept { return logical_; }
+    int efficiency_class() const noexcept { return efficiency_class_; }
+    bool hybrid() const noexcept { return hybrid_; }
+    int pcore_count() const noexcept { return pcores_; }
+    int ecore_count() const noexcept { return ecores_; }
+    bool smt() const noexcept { return smt_; }
+
+private:
+    void restore() noexcept {
+        if (prev_mask_) SetThreadAffinityMask(GetCurrentThread(), prev_mask_);
+        prev_mask_ = 0;
+    }
+    DWORD_PTR prev_mask_ = 0;
+    int logical_ = -1;
+    int efficiency_class_ = 0;
+    bool hybrid_ = false;
+    int pcores_ = 0, ecores_ = 0;
+    bool smt_ = false;
+};
+
+// =====================================================================================
+// Verified FFI ingress gates
+// =====================================================================================
+using DotRawFn = float (*)(uint64_t, const float*, const float*, const abi::JotRodata*);
+using FilterRawFn = uint64_t (*)(uint64_t, const float*, float*, const abi::FilterCtx*);
+using ProbeFn = uint64_t (*)(uint64_t, uint64_t);
+
+namespace ffi_detail {
+
+inline std::expected<void, std::string> check_region(const char* name, const void* p, uint64_t n, uint32_t align) {
+    if (n == 0) return {};
+    if (p == nullptr) return std::unexpected(std::format("ffi.ingress_gate: {} is NULL with N={}", name, n));
+    const uintptr_t a = reinterpret_cast<uintptr_t>(p);
+    if (a % align != 0) {
+        return std::unexpected(std::format("ffi.ingress_gate: {} = {} violates proof.align({}, {})", name, p, name, align));
+    }
+    const uint64_t bytes = n * 4u;  // caller guarantees n <= UINT64_MAX/4
+    if (a > UINTPTR_MAX - bytes) return std::unexpected(std::format("ffi.ingress_gate: {} + 4N wraps the address space", name));
+    return {};
+}
+
+inline bool disjoint(const void* x, const void* y, uint64_t n) {
+    const uintptr_t a0 = reinterpret_cast<uintptr_t>(x), b0 = reinterpret_cast<uintptr_t>(y);
+    const uintptr_t a1 = a0 + n * 4u, b1 = b0 + n * 4u;
+    return a1 <= b0 || b1 <= a0;
+}
+
+}  // namespace ffi_detail
+
+// float dot_f32(uint64_t N, const float* A, const float* B)
+inline std::expected<float, std::string> ffi_call_dot_f32(const ExecutableUnit& u, uint64_t N, const float* A,
+                                                          const float* B) {
+    if (!u.loaded() || u.abi() != abi::KernelAbi::DotF32) {
+        return std::unexpected(std::string("ffi.ingress_gate: unit is not a verified dot_f32 unit"));
+    }
+    if (N > UINT64_MAX / 4) return std::unexpected(std::string("ffi.ingress_gate: N > UINT64_MAX/4"));
+    if (N > 0) {
+        if (auto r = ffi_detail::check_region("A", A, N, u.required_align()); !r) return std::unexpected(r.error());
+        if (auto r = ffi_detail::check_region("B", B, N, u.required_align()); !r) return std::unexpected(r.error());
+        if (!ffi_detail::disjoint(A, B, N)) return std::unexpected(std::string("ffi.ingress_gate: region.disjoint(A, B) violated"));
+    }
+    _mm_lfence();  // no speculative entry into the kernel with unchecked arguments
+    return u.entry<DotRawFn>()(N, A, B, &abi::kRodata);
+}
+
+// uint64_t branchless_filter_gt_f32(uint64_t N, const float* A, float* out, float thr)
+inline std::expected<uint64_t, std::string> ffi_call_filter_gt_f32(const ExecutableUnit& u, uint64_t N, const float* A,
+                                                                   float* out, float thr) {
+    if (!u.loaded() || u.abi() != abi::KernelAbi::FilterGtF32) {
+        return std::unexpected(std::string("ffi.ingress_gate: unit is not a verified filter_gt_f32 unit"));
+    }
+    if (N > UINT64_MAX / 4) return std::unexpected(std::string("ffi.ingress_gate: N > UINT64_MAX/4"));
+    if (N > 0) {
+        if (auto r = ffi_detail::check_region("A", A, N, u.required_align()); !r) return std::unexpected(r.error());
+        if (auto r = ffi_detail::check_region("out", out, N, u.required_align()); !r) return std::unexpected(r.error());
+        if (!ffi_detail::disjoint(A, out, N)) {
+            return std::unexpected(std::string("ffi.ingress_gate: region.disjoint(A, out) violated"));
+        }
+    }
+    const abi::FilterCtx ctx{thr, 0u, &abi::kRodata};
+    _mm_lfence();
+    return u.entry<FilterRawFn>()(N, A, out, &ctx);
+}
+
+// =====================================================================================
+// CycleTimer
+// =====================================================================================
+struct TimingStats {
+    double median = 0, min = 0, p10 = 0, p90 = 0;  // TSC ticks, overhead subtracted
+    size_t samples = 0;
+    size_t migrated = 0;  // samples discarded because TSC_AUX (cpu id) changed
+};
+
+class CycleTimer {
+public:
+    CycleTimer() { calibrate(); }
+
+    static uint64_t begin(unsigned& aux) noexcept {
+        _mm_lfence();
+        const uint64_t t = __rdtscp(&aux);
+        _mm_lfence();
+        return t;
+    }
+    static uint64_t end(unsigned& aux) noexcept {
+        const uint64_t t = __rdtscp(&aux);
+        _mm_lfence();
+        return t;
+    }
+
+    double overhead() const noexcept { return overhead_; }
+    double tsc_ghz() const noexcept { return tsc_ghz_; }
+    double tsc_ghz_drift() const noexcept { return tsc_drift_; }  // relative difference of two calibrations
+
+    template <class F>
+    TimingStats measure(F&& f, size_t samples, size_t warmup) const {
+        for (size_t i = 0; i < warmup; ++i) f();
+        std::vector<double> v;
+        v.reserve(samples);
+        TimingStats st;
+        for (size_t s = 0; s < samples; ++s) {
+            unsigned a0 = 0, a1 = 0;
+            const uint64_t t0 = begin(a0);
+            f();
+            const uint64_t t1 = end(a1);
+            if (a0 != a1) {
+                ++st.migrated;
+                continue;
+            }
+            v.push_back(std::max(0.0, double(t1 - t0) - overhead_));
+        }
+        if (v.empty()) return st;
+        std::sort(v.begin(), v.end());
+        st.samples = v.size();
+        st.min = v.front();
+        st.median = v[v.size() / 2];
+        st.p10 = v[v.size() / 10];
+        st.p90 = v[v.size() * 9 / 10];
+        return st;
+    }
+
+    // Block-interleaved measurement: ~50 rounds; in every round each candidate (rotating
+    // start index) gets one untimed warm-up call followed by `samples/rounds` consecutive
+    // timed calls. Slow drift (shared-L3 traffic, clock changes) is spread evenly over all
+    // candidates, while each timed call still sees its own warm steady state.
+    std::vector<TimingStats> measure_interleaved(std::span<const std::function<void()>> fns, size_t samples,
+                                                 size_t warmup) const {
+        const size_t k = fns.size();
+        for (size_t i = 0; i < warmup; ++i) {
+            for (const auto& f : fns) f();
+        }
+        const size_t rounds = std::min<size_t>(50, std::max<size_t>(1, samples));
+        const size_t block = (samples + rounds - 1) / rounds;
+        std::vector<std::vector<double>> v(k);
+        std::vector<TimingStats> st(k);
+        for (auto& x : v) x.reserve(rounds * block);
+        for (size_t r = 0; r < rounds; ++r) {
+            for (size_t j = 0; j < k; ++j) {
+                const size_t idx = (r + j) % k;
+                fns[idx]();  // re-warm after the previous candidate
+                for (size_t b = 0; b < block; ++b) {
+                    unsigned a0 = 0, a1 = 0;
+                    const uint64_t t0 = begin(a0);
+                    fns[idx]();
+                    const uint64_t t1 = end(a1);
+                    if (a0 != a1) {
+                        ++st[idx].migrated;
+                        continue;
+                    }
+                    v[idx].push_back(std::max(0.0, double(t1 - t0) - overhead_));
+                }
+            }
+        }
+        for (size_t j = 0; j < k; ++j) {
+            auto& x = v[j];
+            if (x.empty()) continue;
+            std::sort(x.begin(), x.end());
+            st[j].samples = x.size();
+            st[j].min = x.front();
+            st[j].median = x[x.size() / 2];
+            st[j].p10 = x[x.size() / 10];
+            st[j].p90 = x[x.size() * 9 / 10];
+        }
+        return st;
+    }
+
+    // Measures TSC ticks per QPC second over ~`ms` milliseconds.
+    static double measure_tsc_ghz(int ms) {
+        LARGE_INTEGER f, q0, q1;
+        QueryPerformanceFrequency(&f);
+        unsigned aux = 0;
+        QueryPerformanceCounter(&q0);
+        const uint64_t t0 = begin(aux);
+        const double target = double(f.QuadPart) * ms / 1000.0;
+        do {
+            QueryPerformanceCounter(&q1);
+        } while (double(q1.QuadPart - q0.QuadPart) < target);
+        const uint64_t t1 = end(aux);
+        const double secs = double(q1.QuadPart - q0.QuadPart) / double(f.QuadPart);
+        return double(t1 - t0) / secs / 1e9;
+    }
+
+private:
+    void calibrate() {
+        std::vector<double> v;
+        v.reserve(4001);
+        for (int i = 0; i < 4001; ++i) {
+            unsigned a0 = 0, a1 = 0;
+            const uint64_t t0 = begin(a0);
+            const uint64_t t1 = end(a1);
+            v.push_back(double(t1 - t0));
+        }
+        std::sort(v.begin(), v.end());
+        overhead_ = v[v.size() / 2];
+        const double g1 = measure_tsc_ghz(60);
+        const double g2 = measure_tsc_ghz(60);
+        tsc_ghz_ = (g1 + g2) / 2;
+        tsc_drift_ = std::abs(g1 - g2) / tsc_ghz_;
+    }
+    double overhead_ = 0;
+    double tsc_ghz_ = 1;
+    double tsc_drift_ = 0;
+};
+
+// =====================================================================================
+// ThermalSelfMonitor
+// =====================================================================================
+class ThermalSelfMonitor {
+public:
+    struct Reading {
+        double core_ghz = 0;     // effective core clock from the verified add-chain probe
+        double tsc_ghz = 0;      // TSC rate vs QPC wall clock (must stay constant: invariant TSC)
+        double drop = 0;         // relative core-clock drop vs. baseline (>0 = slower)
+        double tsc_wall_dev = 0; // relative TSC/wall deviation vs. calibration
+        bool throttling = false;
+    };
+
+    ThermalSelfMonitor(const ExecutableUnit& probe, const CycleTimer& timer) : probe_(probe), timer_(timer) {
+        baseline_ = core_ghz();
+    }
+
+    double baseline_core_ghz() const noexcept { return baseline_; }
+
+    // Effective core GHz: 32 dependent 1-cycle adds per iteration => cycles = 32 * iters.
+    double core_ghz() const {
+        constexpr uint64_t kIters = 1u << 16;  // ~2.1M core cycles per probe
+        const ProbeFn fn = probe_.entry<ProbeFn>();
+        volatile uint64_t sink = 0;
+        std::vector<double> ghz;
+        for (int r = 0; r < 9; ++r) {
+            unsigned a0 = 0, a1 = 0;
+            const uint64_t t0 = CycleTimer::begin(a0);
+            sink = sink + fn(kIters, 1);
+            const uint64_t t1 = CycleTimer::end(a1);
+            if (a0 != a1) continue;
+            const double ns = double(t1 - t0) / timer_.tsc_ghz();
+            ghz.push_back(double(32 * kIters) / ns);
+        }
+        if (ghz.empty()) return 0;
+        std::sort(ghz.begin(), ghz.end());
+        return ghz[ghz.size() / 2];
+    }
+
+    Reading sample() const {
+        Reading r;
+        r.core_ghz = core_ghz();
+        r.tsc_ghz = CycleTimer::measure_tsc_ghz(20);
+        r.drop = baseline_ > 0 ? 1.0 - r.core_ghz / baseline_ : 0;
+        r.tsc_wall_dev = std::abs(r.tsc_ghz - timer_.tsc_ghz()) / timer_.tsc_ghz();
+        r.throttling = r.drop > 0.05 || r.tsc_wall_dev > 0.01;
+        return r;
+    }
+
+private:
+    const ExecutableUnit& probe_;
+    const CycleTimer& timer_;
+    double baseline_ = 0;
+};
+
+}  // namespace jot

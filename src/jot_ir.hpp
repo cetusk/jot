@@ -1,0 +1,751 @@
+// jot_ir.hpp -- Milestone 0.1 canonical protocol layer (namespace jot)
+//
+//   * Standalone SHA-256 (FIPS 180-4), zero external dependencies.
+//   * Canonical `.jots` parser  ->  structured UnitIR (directive / statement tree).
+//   * Canonical formatter       UnitIR -> `.jots`.
+//   * Bijective binary graph IR UnitIR <-> `.jotb` (std::vector<uint8_t>), strict decoder.
+//   * Deterministic Merkle hash over the IR graph (key for proof cache / certificates).
+//   * Shared kernel ABI vocabulary (read-only rodata layout, filter context) used by
+//     the encoder, the runtime and the TCB rodata checker.
+//
+// Canonical `.jots` grammar (line oriented, printable ASCII only, LF line endings):
+//
+//   unit       := directive+
+//   directive  := '@' NAME ( '[' TARGET ']' )? header? ( ' {' NL stmt* '}' )? NL
+//   stmt       := INDENT HEAD ( ' {' NL stmt* INDENT '}' )? NL
+//   NAME       := [a-z][a-z0-9_.]*         TARGET := [a-z0-9_.]+
+//   header     := ( '(' ... ) | ( ' ' TEXT )   -- no space only when it starts with '('
+//   HEAD/TEXT  := single-spaced printable ASCII without '{', '}' or "//"
+//   INDENT     := two spaces per nesting level
+//
+// The canonical form has no comments and no blank lines: the protocol is the source of
+// truth for AI agents; humans read it through the one-way Human-View Projector.
+#pragma once
+
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <expected>
+#include <format>
+#include <span>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+namespace jot {
+
+// =====================================================================================
+// SHA-256 (FIPS 180-4)
+// =====================================================================================
+using Digest = std::array<uint8_t, 32>;
+
+class Sha256 {
+public:
+    Sha256() noexcept { reset(); }
+
+    void reset() noexcept {
+        static constexpr uint32_t kInit[8] = {0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
+                                              0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u};
+        std::memcpy(h_, kInit, sizeof(h_));
+        buf_len_ = 0;
+        total_ = 0;
+    }
+
+    void update(std::span<const uint8_t> data) noexcept {
+        const uint8_t* p = data.data();
+        size_t n = data.size();
+        total_ += n;
+        if (buf_len_ != 0) {
+            const size_t take = std::min(n, size_t{64} - buf_len_);
+            std::memcpy(buf_ + buf_len_, p, take);
+            buf_len_ += take;
+            p += take;
+            n -= take;
+            if (buf_len_ == 64) {
+                compress(buf_);
+                buf_len_ = 0;
+            }
+        }
+        while (n >= 64) {
+            compress(p);
+            p += 64;
+            n -= 64;
+        }
+        if (n != 0) {
+            std::memcpy(buf_, p, n);
+            buf_len_ = n;
+        }
+    }
+
+    void update(std::string_view s) noexcept {
+        update(std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(s.data()), s.size()));
+    }
+
+    void update_u8(uint8_t v) noexcept { update(std::span<const uint8_t>(&v, 1)); }
+
+    void update_u32(uint32_t v) noexcept {
+        const uint8_t b[4] = {uint8_t(v), uint8_t(v >> 8), uint8_t(v >> 16), uint8_t(v >> 24)};
+        update(std::span<const uint8_t>(b, 4));
+    }
+
+    void update_u64(uint64_t v) noexcept {
+        update_u32(uint32_t(v));
+        update_u32(uint32_t(v >> 32));
+    }
+
+    Digest finish() noexcept {
+        const uint64_t bits = total_ * 8u;
+        uint8_t pad[72] = {0x80};
+        const size_t pad_len = (buf_len_ < 56) ? (56 - buf_len_) : (120 - buf_len_);
+        for (int i = 0; i < 8; ++i) pad[pad_len + size_t(i)] = uint8_t(bits >> (56 - 8 * i));
+        const uint64_t saved_total = total_;
+        update(std::span<const uint8_t>(pad, pad_len + 8));
+        total_ = saved_total;
+        Digest out{};
+        for (int i = 0; i < 8; ++i) {
+            out[size_t(4 * i + 0)] = uint8_t(h_[i] >> 24);
+            out[size_t(4 * i + 1)] = uint8_t(h_[i] >> 16);
+            out[size_t(4 * i + 2)] = uint8_t(h_[i] >> 8);
+            out[size_t(4 * i + 3)] = uint8_t(h_[i]);
+        }
+        reset();
+        return out;
+    }
+
+private:
+    static constexpr uint32_t kK[64] = {
+        0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
+        0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u, 0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
+        0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu, 0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
+        0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u, 0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
+        0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u, 0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
+        0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u, 0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
+        0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u, 0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
+        0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u, 0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u};
+
+    void compress(const uint8_t* p) noexcept {
+        uint32_t w[64];
+        for (int i = 0; i < 16; ++i) {
+            w[i] = (uint32_t(p[4 * i]) << 24) | (uint32_t(p[4 * i + 1]) << 16) | (uint32_t(p[4 * i + 2]) << 8) |
+                   uint32_t(p[4 * i + 3]);
+        }
+        for (int i = 16; i < 64; ++i) {
+            const uint32_t s0 = std::rotr(w[i - 15], 7) ^ std::rotr(w[i - 15], 18) ^ (w[i - 15] >> 3);
+            const uint32_t s1 = std::rotr(w[i - 2], 17) ^ std::rotr(w[i - 2], 19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+        }
+        uint32_t a = h_[0], b = h_[1], c = h_[2], d = h_[3], e = h_[4], f = h_[5], g = h_[6], h = h_[7];
+        for (int i = 0; i < 64; ++i) {
+            const uint32_t S1 = std::rotr(e, 6) ^ std::rotr(e, 11) ^ std::rotr(e, 25);
+            const uint32_t ch = (e & f) ^ (~e & g);
+            const uint32_t t1 = h + S1 + ch + kK[i] + w[i];
+            const uint32_t S0 = std::rotr(a, 2) ^ std::rotr(a, 13) ^ std::rotr(a, 22);
+            const uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+            const uint32_t t2 = S0 + maj;
+            h = g;
+            g = f;
+            f = e;
+            e = d + t1;
+            d = c;
+            c = b;
+            b = a;
+            a = t1 + t2;
+        }
+        h_[0] += a;
+        h_[1] += b;
+        h_[2] += c;
+        h_[3] += d;
+        h_[4] += e;
+        h_[5] += f;
+        h_[6] += g;
+        h_[7] += h;
+    }
+
+    uint32_t h_[8];
+    uint8_t buf_[64];
+    size_t buf_len_;
+    uint64_t total_;
+};
+
+inline Digest sha256(std::span<const uint8_t> data) noexcept {
+    Sha256 s;
+    s.update(data);
+    return s.finish();
+}
+
+inline Digest sha256(std::string_view data) noexcept {
+    Sha256 s;
+    s.update(data);
+    return s.finish();
+}
+
+inline std::string to_hex(std::span<const uint8_t> bytes) {
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string out;
+    out.reserve(bytes.size() * 2);
+    for (uint8_t b : bytes) {
+        out.push_back(kHex[b >> 4]);
+        out.push_back(kHex[b & 15]);
+    }
+    return out;
+}
+
+// FIPS 180-4 / NIST CAVS known-answer self test (run before any hash is trusted).
+inline bool sha256_self_test() {
+    struct Kat {
+        std::string_view msg;
+        std::string_view hex;
+    };
+    static constexpr Kat kKats[] = {
+        {"", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"},
+        {"abc", "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"},
+        {"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq",
+         "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"},
+    };
+    for (const Kat& k : kKats) {
+        if (to_hex(sha256(k.msg)) != k.hex) return false;
+    }
+    // One million 'a' fed in uneven chunks (exercises buffering paths).
+    Sha256 s;
+    const std::string chunk(997, 'a');
+    size_t left = 1'000'000;
+    while (left != 0) {
+        const size_t take = std::min(left, chunk.size());
+        s.update(std::string_view(chunk.data(), take));
+        left -= take;
+    }
+    return to_hex(s.finish()) == "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0";
+}
+
+// =====================================================================================
+// UnitIR -- structured directive / statement graph
+// =====================================================================================
+struct Stmt {
+    std::string head;  // canonical single-spaced text of the statement line
+    bool has_block = false;
+    std::vector<Stmt> body;
+    bool operator==(const Stmt&) const = default;
+};
+
+struct Directive {
+    std::string name;    // "unit", "cap.grant", "axiom", "topology", "wave", "silicon"
+    std::string target;  // "@silicon[<target>]" -> "x86_64.avx2_golden_cove", otherwise ""
+    std::string header;  // remainder of the directive line (without the trailing " {")
+    bool has_block = false;
+    std::vector<Stmt> body;
+    bool operator==(const Directive&) const = default;
+};
+
+struct UnitIR {
+    std::vector<Directive> directives;
+    bool operator==(const UnitIR&) const = default;
+
+    const Directive* find(std::string_view name) const {
+        for (const Directive& d : directives) {
+            if (d.name == name) return &d;
+        }
+        return nullptr;
+    }
+
+    size_t count(std::string_view name) const {
+        return size_t(std::count_if(directives.begin(), directives.end(),
+                                    [&](const Directive& d) { return d.name == name; }));
+    }
+
+    size_t statement_count() const {
+        size_t n = 0;
+        auto rec = [&](auto&& self, const std::vector<Stmt>& v) -> void {
+            for (const Stmt& s : v) {
+                ++n;
+                self(self, s.body);
+            }
+        };
+        for (const Directive& d : directives) rec(rec, d.body);
+        return n;
+    }
+};
+
+inline constexpr size_t kMaxNesting = 16;
+
+struct ParseError {
+    size_t line = 0;
+    std::string message;
+    std::string str() const { return std::format("line {}: {}", line, message); }
+};
+
+namespace ir_detail {
+
+inline bool is_name_start(char c) { return c >= 'a' && c <= 'z'; }
+inline bool is_name_char(char c) { return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '.'; }
+
+// Collapse whitespace runs to one space and trim. Returns false on a non printable byte.
+inline bool normalize_line(std::string_view raw, std::string& out) {
+    out.clear();
+    bool pending_space = false;
+    for (char c : raw) {
+        const unsigned char u = static_cast<unsigned char>(c);
+        if (c == ' ' || c == '\t') {
+            pending_space = !out.empty();
+            continue;
+        }
+        if (u < 0x20 || u > 0x7E) return false;
+        if (pending_space) out.push_back(' ');
+        pending_space = false;
+        out.push_back(c);
+    }
+    return true;
+}
+
+// A canonical text fragment: printable ASCII, single-spaced, trimmed, no braces, no "//".
+inline bool is_canonical_text(std::string_view s, bool allow_empty) {
+    if (s.empty()) return allow_empty;
+    if (s.front() == ' ' || s.back() == ' ') return false;
+    char prev = 0;
+    for (char c : s) {
+        const unsigned char u = static_cast<unsigned char>(c);
+        if (u < 0x20 || u > 0x7E) return false;
+        if (c == '{' || c == '}') return false;
+        if (c == ' ' && prev == ' ') return false;
+        if (c == '/' && prev == '/') return false;
+        prev = c;
+    }
+    return true;
+}
+
+inline bool is_canonical_name(std::string_view s) {
+    if (s.empty() || !is_name_start(s.front()) || s.back() == '.') return false;
+    return std::all_of(s.begin(), s.end(), is_name_char);
+}
+
+inline bool is_canonical_target(std::string_view s) {
+    if (s.empty()) return true;
+    return std::all_of(s.begin(), s.end(), is_name_char);
+}
+
+struct Lines {
+    std::vector<std::string_view> v;
+    explicit Lines(std::string_view src) {
+        size_t start = 0;
+        while (start <= src.size()) {
+            size_t nl = src.find('\n', start);
+            if (nl == std::string_view::npos) nl = src.size();
+            std::string_view line = src.substr(start, nl - start);
+            if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
+            v.push_back(line);
+            if (nl == src.size()) break;
+            start = nl + 1;
+        }
+    }
+};
+
+// Splits "text {" into ("text", true). Rejects stray braces anywhere else.
+inline std::expected<std::pair<std::string, bool>, std::string> split_block_opener(std::string line) {
+    bool block = false;
+    if (!line.empty() && line.back() == '{') {
+        block = true;
+        line.pop_back();
+        while (!line.empty() && line.back() == ' ') line.pop_back();
+    }
+    if (line.find('{') != std::string::npos || line.find('}') != std::string::npos) {
+        return std::unexpected(std::string("brace characters are only allowed as a trailing ' {' or a lone '}'"));
+    }
+    if (line.find("//") != std::string::npos) {
+        return std::unexpected(
+            std::string("comments are not part of canonical .jots (use the one-way Human-View Projector)"));
+    }
+    return std::pair<std::string, bool>{std::move(line), block};
+}
+
+// Parses statements until the matching '}' (returns true) or EOF (returns false).
+inline std::expected<bool, ParseError> parse_block(const Lines& lines, size_t& idx, size_t depth,
+                                                   std::vector<Stmt>& out) {
+    if (depth > kMaxNesting) return std::unexpected(ParseError{idx, "nesting depth exceeds limit"});
+    std::string norm;
+    while (idx < lines.v.size()) {
+        const size_t lineno = idx + 1;
+        if (!normalize_line(lines.v[idx++], norm)) {
+            return std::unexpected(ParseError{lineno, "non-printable or non-ASCII byte"});
+        }
+        if (norm.empty()) continue;
+        if (norm == "}") return true;
+        if (norm.front() == '@') return std::unexpected(ParseError{lineno, "directive inside a block"});
+        auto split = split_block_opener(norm);
+        if (!split) return std::unexpected(ParseError{lineno, split.error()});
+        Stmt s;
+        s.head = std::move(split->first);
+        s.has_block = split->second;
+        if (s.head.empty()) return std::unexpected(ParseError{lineno, "empty statement head"});
+        if (s.has_block) {
+            auto closed = parse_block(lines, idx, depth + 1, s.body);
+            if (!closed) return std::unexpected(closed.error());
+            if (!*closed) return std::unexpected(ParseError{lineno, "unterminated block"});
+        }
+        out.push_back(std::move(s));
+    }
+    return false;
+}
+
+}  // namespace ir_detail
+
+// -------------------------------------------------------------------------------------
+// .jots -> UnitIR
+// -------------------------------------------------------------------------------------
+inline std::expected<UnitIR, ParseError> parse_jots(std::string_view src) {
+    using namespace ir_detail;
+    const Lines lines(src);
+    UnitIR ir;
+    size_t idx = 0;
+    std::string norm;
+    while (idx < lines.v.size()) {
+        const size_t lineno = idx + 1;
+        if (!normalize_line(lines.v[idx++], norm)) {
+            return std::unexpected(ParseError{lineno, "non-printable or non-ASCII byte"});
+        }
+        if (norm.empty()) continue;
+        if (norm.front() != '@') {
+            return std::unexpected(ParseError{lineno, "expected a directive ('@name') at top level"});
+        }
+        Directive d;
+        size_t p = 1;
+        while (p < norm.size() && is_name_char(norm[p])) ++p;
+        d.name = norm.substr(1, p - 1);
+        if (!is_canonical_name(d.name)) {
+            return std::unexpected(ParseError{lineno, std::format("invalid directive name '{}'", d.name)});
+        }
+        if (p < norm.size() && norm[p] == '[') {
+            const size_t close = norm.find(']', p);
+            if (close == std::string::npos) return std::unexpected(ParseError{lineno, "unterminated '[' target"});
+            d.target = norm.substr(p + 1, close - p - 1);
+            if (d.target.empty() || !is_canonical_target(d.target)) {
+                return std::unexpected(ParseError{lineno, std::format("invalid target '{}'", d.target)});
+            }
+            p = close + 1;
+        }
+        std::string rest = norm.substr(p);
+        while (!rest.empty() && rest.front() == ' ') rest.erase(rest.begin());
+        auto split = split_block_opener(rest);
+        if (!split) return std::unexpected(ParseError{lineno, split.error()});
+        d.header = std::move(split->first);
+        d.has_block = split->second;
+        if (d.has_block) {
+            auto closed = parse_block(lines, idx, 1, d.body);
+            if (!closed) return std::unexpected(closed.error());
+            if (!*closed) return std::unexpected(ParseError{lineno, "unterminated directive block"});
+        }
+        ir.directives.push_back(std::move(d));
+    }
+    if (ir.directives.empty()) return std::unexpected(ParseError{0, "empty unit"});
+    return ir;
+}
+
+// -------------------------------------------------------------------------------------
+// UnitIR -> canonical .jots
+// -------------------------------------------------------------------------------------
+inline std::string format_jots(const UnitIR& ir) {
+    std::string out;
+    auto emit_body = [&](auto&& self, const std::vector<Stmt>& body, size_t depth) -> void {
+        for (const Stmt& s : body) {
+            out.append(depth * 2, ' ');
+            out += s.head;
+            if (s.has_block) {
+                out += " {\n";
+                self(self, s.body, depth + 1);
+                out.append(depth * 2, ' ');
+                out += "}";
+            }
+            out += '\n';
+        }
+    };
+    for (const Directive& d : ir.directives) {
+        out += '@';
+        out += d.name;
+        if (!d.target.empty()) {
+            out += '[';
+            out += d.target;
+            out += ']';
+        }
+        if (!d.header.empty()) {
+            if (d.header.front() != '(') out += ' ';
+            out += d.header;
+        }
+        if (d.has_block) {
+            out += " {\n";
+            emit_body(emit_body, d.body, 1);
+            out += '}';
+        }
+        out += '\n';
+    }
+    return out;
+}
+
+// Every IR accepted here formats to text that parses back to exactly the same IR.
+inline std::expected<void, std::string> validate_canonical(const UnitIR& ir) {
+    using namespace ir_detail;
+    if (ir.directives.empty()) return std::unexpected(std::string("empty unit"));
+    auto check_body = [&](auto&& self, const std::vector<Stmt>& body, size_t depth) -> std::expected<void, std::string> {
+        if (depth > kMaxNesting) return std::unexpected(std::string("nesting depth exceeds limit"));
+        for (const Stmt& s : body) {
+            if (!is_canonical_text(s.head, false) || s.head.front() == '@') {
+                return std::unexpected(std::format("non-canonical statement head '{}'", s.head));
+            }
+            if (!s.has_block && !s.body.empty()) return std::unexpected(std::string("block body without block flag"));
+            if (auto r = self(self, s.body, depth + 1); !r) return r;
+        }
+        return {};
+    };
+    for (const Directive& d : ir.directives) {
+        if (!is_canonical_name(d.name)) return std::unexpected(std::format("non-canonical directive name '{}'", d.name));
+        if (!is_canonical_target(d.target)) return std::unexpected(std::format("non-canonical target '{}'", d.target));
+        if (!is_canonical_text(d.header, true)) return std::unexpected(std::format("non-canonical header '{}'", d.header));
+        if (!d.has_block && !d.body.empty()) return std::unexpected(std::string("block body without block flag"));
+        if (auto r = check_body(check_body, d.body, 1); !r) return r;
+    }
+    return {};
+}
+
+// -------------------------------------------------------------------------------------
+// UnitIR <-> .jotb  (little endian; strict, canonical, bijective)
+//
+//   file  := "JOTB" u16 version(=1) u16 reserved(=0) u32 ndir dir*
+//   dir   := str name  str target  str header  u8 has_block  u32 n  stmt*n
+//   stmt  := str head  u8 has_block  u32 n  stmt*n
+//   str   := u32 len  byte*len
+// -------------------------------------------------------------------------------------
+inline constexpr uint16_t kJotbVersion = 1;
+
+namespace ir_detail {
+
+struct Writer {
+    std::vector<uint8_t>& out;
+    void u8(uint8_t v) { out.push_back(v); }
+    void u16(uint16_t v) {
+        u8(uint8_t(v));
+        u8(uint8_t(v >> 8));
+    }
+    void u32(uint32_t v) {
+        for (int i = 0; i < 4; ++i) u8(uint8_t(v >> (8 * i)));
+    }
+    void str(std::string_view s) {
+        u32(static_cast<uint32_t>(s.size()));
+        out.insert(out.end(), s.begin(), s.end());
+    }
+    void body(const std::vector<Stmt>& v) {
+        u32(static_cast<uint32_t>(v.size()));
+        for (const Stmt& s : v) {
+            str(s.head);
+            u8(s.has_block ? 1 : 0);
+            body(s.body);
+        }
+    }
+};
+
+struct Reader {
+    std::span<const uint8_t> in;
+    size_t pos = 0;
+    std::string err;
+
+    bool fail(std::string m) {
+        if (err.empty()) err = std::format("offset {}: {}", pos, m);
+        return false;
+    }
+    bool u8(uint8_t& v) {
+        if (pos + 1 > in.size()) return fail("truncated");
+        v = in[pos++];
+        return true;
+    }
+    bool u16(uint16_t& v) {
+        if (pos + 2 > in.size()) return fail("truncated");
+        v = uint16_t(in[pos] | (in[pos + 1] << 8));
+        pos += 2;
+        return true;
+    }
+    bool u32(uint32_t& v) {
+        if (pos + 4 > in.size()) return fail("truncated");
+        v = uint32_t(in[pos]) | (uint32_t(in[pos + 1]) << 8) | (uint32_t(in[pos + 2]) << 16) |
+            (uint32_t(in[pos + 3]) << 24);
+        pos += 4;
+        return true;
+    }
+    bool str(std::string& s) {
+        uint32_t n = 0;
+        if (!u32(n)) return false;
+        if (n > in.size() - pos) return fail("string length exceeds input");
+        s.assign(reinterpret_cast<const char*>(in.data() + pos), n);
+        pos += n;
+        return true;
+    }
+    bool flag(bool& b) {
+        uint8_t v = 0;
+        if (!u8(v)) return false;
+        if (v > 1) return fail("block flag must be 0 or 1");
+        b = (v == 1);
+        return true;
+    }
+    bool body(std::vector<Stmt>& v, size_t depth) {
+        if (depth > kMaxNesting) return fail("nesting depth exceeds limit");
+        uint32_t n = 0;
+        if (!u32(n)) return false;
+        // Each statement needs at least 9 bytes: bounds the allocation by the input size.
+        if (n > (in.size() - pos) / 9) return fail("statement count exceeds input");
+        v.resize(n);
+        for (Stmt& s : v) {
+            if (!str(s.head) || !flag(s.has_block) || !body(s.body, depth + 1)) return false;
+        }
+        return true;
+    }
+};
+
+}  // namespace ir_detail
+
+inline std::vector<uint8_t> serialize_jotb(const UnitIR& ir) {
+    std::vector<uint8_t> out;
+    ir_detail::Writer w{out};
+    w.u8('J');
+    w.u8('O');
+    w.u8('T');
+    w.u8('B');
+    w.u16(kJotbVersion);
+    w.u16(0);
+    w.u32(static_cast<uint32_t>(ir.directives.size()));
+    for (const Directive& d : ir.directives) {
+        w.str(d.name);
+        w.str(d.target);
+        w.str(d.header);
+        w.u8(d.has_block ? 1 : 0);
+        w.body(d.body);
+    }
+    return out;
+}
+
+inline std::expected<UnitIR, std::string> deserialize_jotb(std::span<const uint8_t> bytes) {
+    ir_detail::Reader r{bytes};
+    uint8_t m[4] = {};
+    for (uint8_t& c : m) {
+        if (!r.u8(c)) return std::unexpected(r.err);
+    }
+    if (m[0] != 'J' || m[1] != 'O' || m[2] != 'T' || m[3] != 'B') return std::unexpected(std::string("bad magic"));
+    uint16_t version = 0, reserved = 0;
+    if (!r.u16(version) || !r.u16(reserved)) return std::unexpected(r.err);
+    if (version != kJotbVersion) return std::unexpected(std::format("unsupported .jotb version {}", version));
+    if (reserved != 0) return std::unexpected(std::string("reserved field must be zero"));
+    uint32_t ndir = 0;
+    if (!r.u32(ndir)) return std::unexpected(r.err);
+    if (ndir > (bytes.size() - r.pos) / 17) return std::unexpected(std::string("directive count exceeds input"));
+    UnitIR ir;
+    ir.directives.resize(ndir);
+    for (Directive& d : ir.directives) {
+        if (!r.str(d.name) || !r.str(d.target) || !r.str(d.header) || !r.flag(d.has_block) || !r.body(d.body, 1)) {
+            return std::unexpected(r.err);
+        }
+    }
+    if (r.pos != bytes.size()) return std::unexpected(std::format("{} trailing bytes", bytes.size() - r.pos));
+    if (auto v = validate_canonical(ir); !v) return std::unexpected(v.error());
+    return ir;
+}
+
+// -------------------------------------------------------------------------------------
+// Merkle hash of the IR graph: H(stmt) = SHA256(0x01 | head | block | n | H(child)...)
+// -------------------------------------------------------------------------------------
+namespace ir_detail {
+inline void hash_str(Sha256& h, std::string_view s) {
+    h.update_u32(static_cast<uint32_t>(s.size()));
+    h.update(s);
+}
+inline Digest merkle_stmt(const Stmt& s) {
+    std::vector<Digest> kids;
+    kids.reserve(s.body.size());
+    for (const Stmt& c : s.body) kids.push_back(merkle_stmt(c));
+    Sha256 h;
+    h.update_u8(0x01);
+    hash_str(h, s.head);
+    h.update_u8(s.has_block ? 1 : 0);
+    h.update_u32(static_cast<uint32_t>(kids.size()));
+    for (const Digest& k : kids) h.update(k);
+    return h.finish();
+}
+}  // namespace ir_detail
+
+inline Digest merkle_directive(const Directive& d) {
+    std::vector<Digest> kids;
+    kids.reserve(d.body.size());
+    for (const Stmt& c : d.body) kids.push_back(ir_detail::merkle_stmt(c));
+    Sha256 h;
+    h.update_u8(0x02);
+    ir_detail::hash_str(h, d.name);
+    ir_detail::hash_str(h, d.target);
+    ir_detail::hash_str(h, d.header);
+    h.update_u8(d.has_block ? 1 : 0);
+    h.update_u32(static_cast<uint32_t>(kids.size()));
+    for (const Digest& k : kids) h.update(k);
+    return h.finish();
+}
+
+inline Digest merkle_root(const UnitIR& ir) {
+    Sha256 h;
+    h.update_u8(0x03);
+    h.update("JOTB/1");
+    h.update_u32(static_cast<uint32_t>(ir.directives.size()));
+    for (const Directive& d : ir.directives) h.update(merkle_directive(d));
+    return h.finish();
+}
+
+// =====================================================================================
+// Shared kernel ABI vocabulary (pure data layout; no code paths)
+// =====================================================================================
+namespace abi {
+
+// Read-only data pool handed to kernels in a register (never embedded in the
+// instruction stream, so 100% of a code unit is decodable instructions).
+struct alignas(64) JotRodata {
+    int32_t lane_iota[8];           // [0,1,...,7]   -> lane masks via vpcmpgtd
+    uint8_t reserved[32];           // zero
+    uint8_t compress_lut[256][8];   // mask m -> ascending indices of set bits, zero filled
+};
+static_assert(sizeof(JotRodata) == 2112);
+static_assert(offsetof(JotRodata, compress_lut) == 64);
+
+inline constexpr int32_t kIotaOffset = 0;
+inline constexpr int32_t kLutOffset = 64;
+
+inline constexpr JotRodata build_rodata() {
+    JotRodata r{};
+    for (int i = 0; i < 8; ++i) r.lane_iota[i] = i;
+    for (int m = 0; m < 256; ++m) {
+        int k = 0;
+        for (int b = 0; b < 8; ++b) {
+            if (m & (1 << b)) r.compress_lut[m][k++] = static_cast<uint8_t>(b);
+        }
+    }
+    return r;
+}
+
+inline constexpr JotRodata kRodata = build_rodata();
+
+// Argument block for filter_gt_f32_raw: keeps all four Win64 argument slots in GPRs
+// (rcx=N, rdx=A, r8=out, r9=&ctx) -- no stack argument reads, no float in slot 3.
+struct FilterCtx {
+    float thr;
+    uint32_t reserved;
+    const JotRodata* rodata;
+};
+static_assert(sizeof(FilterCtx) == 16);
+static_assert(offsetof(FilterCtx, thr) == 0);
+static_assert(offsetof(FilterCtx, rodata) == 8);
+
+enum class KernelAbi : uint8_t { DotF32 = 1, FilterGtF32 = 2, ProbeAddChain = 3 };
+
+inline const char* abi_name(KernelAbi a) {
+    switch (a) {
+        case KernelAbi::DotF32: return "dot_f32_raw(rcx=N, rdx=A, r8=B, r9=rodata) -> xmm0";
+        case KernelAbi::FilterGtF32: return "filter_gt_f32_raw(rcx=N, rdx=A, r8=out, r9=ctx) -> rax";
+        case KernelAbi::ProbeAddChain: return "probe_add_chain(rcx=iters, rdx=addend) -> rax";
+    }
+    return "?";
+}
+
+}  // namespace abi
+}  // namespace jot

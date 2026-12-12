@@ -1,0 +1,48 @@
+@unit filter_gt_f32
+@cap.grant(none)
+@axiom spec(N:u64, A:region<f32,N>, out:region_mut<f32,N>, thr:f32) -> u64 {
+  fp.mode(strict_ieee, ftz_daz=off)
+  axiom.grounding(dim: result -> elements, monotone: thr1 <= thr2 => spec(N,A,out,thr2) <= spec(N,A,out,thr1), oracle: spec(0,A,out,thr) == 0)
+  req region.disjoint(A, out)
+  req proof.align(A, 32)
+  req proof.align(out, 32)
+  req proof.size(N <= u64_max / 4)
+  ensures result == count(i in 0..N: A[i] > thr)
+  ensures prefix(out, result) == stable_compact(A, i in 0..N: A[i] > thr)
+  ensures writes(out) subset_of out[0 .. N)
+}
+@topology topo(N, A, out) {
+  tier.residency(A, l1_stream)
+  tier.residency(out, l1_stream)
+  tier.residency(compress_lut, l1_hot)
+  layout.synthesize(A, contiguous<align=32>)
+  layout.synthesize(out, contiguous<align=32>)
+  arena.rodata(compress_lut: u8[256][8], lane_iota: i32[8])
+  core.pin(pcore, efficiency_class > 0)
+}
+@wave pipe<W=8>(N, A, out, thr) verifies_algebraic(spec) {
+  %cnt:u64 = 0
+  wave.loop iv(%i = 0 .. align_down(N, W) step W) {
+    proof.terminates(steps = N / W)
+    proof.invariant(%cnt <= %i)
+    proof.affine_bounds(%i + W - 1 < N)
+    proof.affine_bounds(%cnt + W - 1 < N)
+    %m:mask<W> = ctrl.select(cmp_gt_oq(load(A, %i), broadcast(thr)))
+    store(out, %cnt, compress(load(A, %i), %m))
+    %cnt = %cnt + popcnt(%m)
+  }
+  %r:mask<W> = lane_lt(iota<W>, N mod W)
+  proof.affine_bounds(masked(%r, align_down(N, W) + lane) < N)
+  %m:mask<W> = and(%r, ctrl.select(cmp_gt_oq(masked_load(A, align_down(N, W), %r), broadcast(thr))))
+  %s:mask<W> = lane_lt(iota<W>, popcnt(%m))
+  proof.affine_bounds(masked(%s, %cnt + lane) < N)
+  masked_store(out, %cnt, %s, compress(masked_load(A, align_down(N, W), %r), %m))
+  return %cnt + popcnt(%m)
+}
+@silicon[x86_64.avx2_golden_cove] lowers(pipe<W=8>) verifies_hybrid(spec) {
+  abi.reg_graph in(N=>rcx, A=>rdx, out=>r8, ctx=>r9) out(count=>rax) clobber(rax, rcx, rdx, r8, r9, r10, r11, ymm0..ymm5) preserve(win64_nonvolatile)
+  code.dsb_align(64)
+  uop.template(filter_gt_f32.lut_vpermps.masked_tail)
+  uop.port_bind(loop: load(P2|P3), vcmpps(P01), vmovmskps(P0), lut_load(P2|P3), vpermps(P5), store(P4|P9, P7|P8), popcnt(P1), lea(P15))
+  proof.hazard_free(no_syscall, no_rowhammer, no_evex, no_indirect_branch, vzeroupper_before_ret, wx_cfi)
+}
