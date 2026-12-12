@@ -1,9 +1,10 @@
-// Milestone 0.1.1, Win64 / AVX2. Only the unmodified example kernels are run: dot_f32 and every
-// filter_gt_f32 lowering (v0.1 baseline, C1, A1 and the AOT-regime default).
+// Milestone 0.1.1 and Phase 1, Win64 / AVX2. Mutated machine code is for static checks only.
+#include "jot_cache.hpp"
 #include "jot_runtime_win64.hpp"
 #include "jot_x64_encoder.hpp"
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cmath>
 #include <cstdint>
@@ -24,6 +25,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -602,13 +604,22 @@ void test_ieee(const Kernels& k) {
 
 // 5. Capture machine state around the actual raw call. The volatile spill
 // prevents MSVC from saving the result in xmm6/rbx before the second snapshot.
-template <class Fn, class P, class C>
+template <class Fn, class A, class P, class C>
 __declspec(noinline) auto snapshot_call(CONTEXT& before, CONTEXT& after, Fn fn, uint64_t n,
-                                        const float* a, P second, const C* context) {
+                                        A a, P second, const C* context) {
     RtlCaptureContext(&before);
-    volatile auto result = fn(n, a, second, context);
-    RtlCaptureContext(&after);
-    return result;
+    if constexpr (std::is_void_v<decltype(fn(n, a, second, context))>) {
+        fn(n, a, second, context);
+        RtlCaptureContext(&after);
+        // Block MSVC's tail call to RtlCaptureContext, which would restore the
+        // wrapper's own saved registers and RSP before the second snapshot.
+        volatile DWORD flags = after.ContextFlags;
+        (void)flags;
+    } else {
+        volatile auto result = fn(n, a, second, context);
+        RtlCaptureContext(&after);
+        return result;
+    }
 }
 
 void check_preserved(const CONTEXT& x, const CONTEXT& y) {
@@ -668,16 +679,8 @@ constexpr std::string_view kClampSumRoot = "a288fbf16dae4ee7fb15e74a350a3e860333
 constexpr std::string_view kWaveDotRoot = "b98e60b9f329ab8fd99bf9a5780d43583b7358404c3038bf351139c15c7492dd";
 constexpr std::string_view kSpmvRoot = "81bd5913404aad9d96fd0f64932b4ab48db93c1a53bc2098847ef75d49299907";
 
-// Phase 1 / Slice 1A: VSIB decoding, template-free @wave units, sealed CSR. Returns the
-// number of failed expectations.
-unsigned phase1_review_checks() {
-    unsigned failures = 0;
-    auto expect = [&](bool ok, const std::string& what) {
-        if (!ok) {
-            ++failures;
-            std::printf("[review] FAIL  %s\n", what.c_str());
-        }
-    };
+// 7. Pure decoder checks. Even a complete, well-formed epilogue must not hide a bad VSIB.
+void test_vsib() {
     auto rejects_with = [](Bytes b, std::string_view code) {
         for (int x : {0xc5, 0xf8, 0x77, 0xc3}) b.push_back(static_cast<uint8_t>(x));
         return reports(verify_machine_code(b), code);
@@ -687,16 +690,16 @@ unsigned phase1_review_checks() {
         CodeBuffer b;
         Asm a(b);
         a.vgatherdps(5, x64::RCX, 3, 4, 0, 4, true);
-        expect(b.bytes == Bytes{0xc4, 0xe2, 0x5d, 0x92, 0x2c, 0x99}, "vgatherdps ymm5, [rcx+ymm3*4], ymm4 bytes");
+        check(b.bytes == Bytes{0xc4, 0xe2, 0x5d, 0x92, 0x2c, 0x99}, "vgatherdps ymm5, [rcx+ymm3*4], ymm4 bytes");
         CodeBuffer b2;
         Asm a2(b2);
         a2.vgatherdps(3, x64::RCX, 4, 4, 0, 5, true);  // VSIB index 100b is ymm4 (not "no index")
-        expect(b2.bytes == Bytes{0xc4, 0xe2, 0x55, 0x92, 0x1c, 0xa1}, "vgatherdps with ymm4 as VSIB index bytes");
+        check(b2.bytes == Bytes{0xc4, 0xe2, 0x55, 0x92, 0x1c, 0xa1}, "vgatherdps with ymm4 as VSIB index bytes");
         for (const Bytes* g : {&b.bytes, &b2.bytes}) {
             Bytes unit = *g;
             for (int x : {0xc5, 0xf8, 0x77, 0xc3}) unit.push_back(static_cast<uint8_t>(x));
             const auto c = verify_machine_code(unit);
-            expect(c.verified && c.listing.front().mnemonic == "vgatherdps" && !c.writes_memory, "TCB decodes vgatherdps (read-only)");
+            check(c.verified && c.listing.front().mnemonic == "vgatherdps" && !c.writes_memory, "TCB decodes vgatherdps (read-only)");
         }
         bool threw = false;
         try {
@@ -706,67 +709,624 @@ unsigned phase1_review_checks() {
         } catch (const std::logic_error&) {
             threw = true;
         }
-        expect(threw, "encoder refuses vgatherdps with dst == mask");
+        check(threw, "encoder refuses vgatherdps with dst == mask");
     }
-    expect(rejects_with({0xc4, 0xe2, 0x65, 0x92, 0x1c, 0x99}, "decode.ud"), "vgatherdps dst == mask is #UD");
-    expect(rejects_with({0xc4, 0xe2, 0x5d, 0x92, 0x1c, 0x99}, "decode.ud"), "vgatherdps dst == index is #UD");
-    expect(rejects_with({0xc4, 0xe2, 0x5d, 0x92, 0x2c, 0xa1}, "decode.ud"), "vgatherdps mask == index is #UD");
-    expect(rejects_with({0xc4, 0xe2, 0x5d, 0x92, 0xeb}, "decode.ud"), "vgatherdps register form (mod == 3) is #UD");
-    expect(rejects_with({0xc4, 0xe2, 0x5d, 0x92, 0x2a}, "decode.ud"), "vgatherdps without SIB (rm != 100b) is #UD");
-    expect(!verify_machine_code(Bytes{0xc4, 0xe2, 0x5d, 0x92, 0x2c, 0x9d, 0, 0, 0, 0, 0xc5, 0xf8, 0x77, 0xc3}).verified,
+    check(rejects_with({0xc4, 0xe2, 0x65, 0x92, 0x1c, 0x99}, "decode.ud"), "vgatherdps dst == mask is #UD");
+    check(rejects_with({0xc4, 0xe2, 0x5d, 0x92, 0x1c, 0x99}, "decode.ud"), "vgatherdps dst == index is #UD");
+    check(rejects_with({0xc4, 0xe2, 0x5d, 0x92, 0x2c, 0xa1}, "decode.ud"), "vgatherdps mask == index is #UD");
+    check(rejects_with({0xc4, 0xe2, 0x5d, 0x92, 0xec}, "decode.ud"), "vgatherdps register form (mod == 3) is #UD");
+    check(rejects_with({0xc4, 0xe2, 0x5d, 0x92, 0x2a}, "decode.ud"), "vgatherdps without SIB (rm != 100b) is #UD");
+    check(rejects_with({0xc4, 0xe2, 0x5d, 0x92, 0x2c, 0x9d, 0, 0, 0, 0}, "decode.vsib_no_base"),
            "vgatherdps [disp32 + ymm*4] (no base) is rejected");
-    expect(!verify_machine_code(Bytes{0xc4, 0xe2, 0xdd, 0x92, 0x2c, 0x99, 0xc5, 0xf8, 0x77, 0xc3}).verified,
+    check(!verify_machine_code(Bytes{0xc4, 0xe2, 0xdd, 0x92, 0x2c, 0x99, 0xc5, 0xf8, 0x77, 0xc3}).verified,
            "vgatherdpd (W1) is outside the verified subset");
-    expect(!verify_machine_code(Bytes{0xc4, 0xa2, 0x5d, 0x92, 0x2c, 0x99, 0xc5, 0xf8, 0x77, 0xc3}).verified,
+    check(!verify_machine_code(Bytes{0xc4, 0xa2, 0x5d, 0x92, 0x2c, 0x99, 0xc5, 0xf8, 0x77, 0xc3}).verified,
            "vgatherdps with VSIB index ymm11 (Win64 non-volatile) is rejected");
-    expect(rejects_with({0xc5, 0xf2, 0x10, 0x00}, "decode.ud"), "vmovss xmm, [mem] with vvvv != 1111b is #UD");
-    expect(verify_machine_code(Bytes{0xc5, 0xfa, 0x10, 0x00, 0xc5, 0xf8, 0x77, 0xc3}).verified, "vmovss xmm0, [rax] decodes");
+    check(rejects_with({0xc5, 0xf2, 0x10, 0x00}, "decode.ud"), "vmovss xmm, [mem] with vvvv != 1111b is #UD");
+    check(verify_machine_code(Bytes{0xc5, 0xfa, 0x10, 0x00, 0xc5, 0xf8, 0x77, 0xc3}).verified, "vmovss xmm0, [rax] decodes");
+    check(rejects_with({0xc4, 0xe2, 0x5d, 0x92, 0x2c, 0xb1}, "abi.nonvolatile_reg"), "VSIB index ymm6");
+    check(rejects_with({0xc4, 0xe2, 0x5d, 0x92, 0x2c, 0x9b}, "abi.nonvolatile_reg"), "VSIB base rbx");
+    check(rejects_with({0xc4, 0xc2, 0x5d, 0x92, 0x2c, 0x9c}, "abi.nonvolatile_reg"), "VSIB base r12");
+    const auto xmm = verify_machine_code(Bytes{0xc4, 0xe2, 0x51, 0x92, 0x1c, 0xa1, 0xc3});
+    check(xmm.verified && xmm.used_vecs == 0x38 && xmm.used_gprs == 2, "128-bit VSIB uses xmm3, xmm4, xmm5 and rcx");
+    check(rejects_with({0xc5, 0xf2, 0x11, 0x00}, "decode.ud"), "vmovss store with reserved vvvv");
+    const auto store = verify_machine_code(Bytes{0xc5, 0xfa, 0x11, 0x08, 0xc3});
+    check(store.verified && store.writes_memory && store.used_vecs == 2, "vmovss store classification");
+}
 
-    // ---- template-free units: certify, provenance, register contract, pinned IR roots ----
-    struct WaveExample {
-        const char* file;
-        KernelAbi kind;
-        std::string_view root;
-    };
-    const WaveExample wave_examples[] = {
-        {"axpy_f32.jots", KernelAbi::AxpyF32, kAxpyRoot},
-        {"clamp_sum_f32.jots", KernelAbi::ClampSumF32, kClampSumRoot},
-        {"wave_dot_f32.jots", KernelAbi::DotF32, kWaveDotRoot},
-        {"spmv_csr_f32.jots", KernelAbi::SpmvCsrF32, kSpmvRoot},
-    };
-    std::vector<Example> wx;
-    for (const WaveExample& w : wave_examples) {
-        Example e = example(w.file, w.kind, w.root);
-        expect(to_hex(merkle_root(e.ir)) == w.root, std::format("{}: IR Merkle root {}", w.file, to_hex(merkle_root(e.ir))));
-        expect(e.source.find("uop.template") == std::string::npos, std::format("{} contains no uop.template", w.file));
-        const auto irc = verify_ir(e.ir);
-        expect(irc.ok && irc.contract.lowering == "wave_ssa", std::format("{}: verify_ir accepts uop.lower(wave_ssa)", w.file));
-        auto k = compile_unit(e.ir);
-        expect(k.has_value(), std::format("{} compiles: {}", w.file, k ? "" : k.error()));
-        if (!k) continue;
-        expect(k->abi == w.kind, std::format("{}: ABI tag", w.file));
-        const auto c = certify_unit(e.ir, k->code);
-        expect(c.verified, std::format("{} certifies", w.file));
-        expect((c.used_gprs & ~0x0f07u) == 0 && (c.used_vecs & ~0x003fu) == 0, std::format("{}: volatile registers only", w.file));
-        std::vector<size_t> pcs, tcb;
-        for (const auto& p : k->provenance) pcs.push_back(p.pc_offset);
-        for (const auto& i : c.listing) tcb.push_back(i.offset);
-        expect(pcs == tcb, std::format("{}: provenance PCs == TCB instruction boundaries", w.file));
-        expect(std::all_of(k->provenance.begin(), k->provenance.end(),
-                           [](const ProvenanceEntry& p) { return !p.layer2_op.empty() && !p.layer0_axiom.empty(); }),
-               std::format("{}: every instruction has an SSA statement and an obligation", w.file));
-        wx.push_back(std::move(e));
+UnitIR mutate(const Example& e, std::string_view from, std::string_view to) {
+    std::string t = e.source;
+    const size_t p = t.find(from);
+    check(p != std::string::npos, std::format("mutation anchor '{}' missing", from));
+    t.replace(p, from.size(), to);
+    return parse(t);
+}
+
+struct WaveUnit {
+    Example input;
+    CacheEntry entry;
+    ExecutableUnit unit;
+
+    WaveUnit(const char* file, KernelAbi kind, std::string_view root) : input(example(file, kind, root)) {
+        const auto& ir = input.ir;
+        const auto irc = verify_ir(ir);
+        check(irc.ok && irc.contract.lowering == "wave_ssa" && !input.source.contains("uop.template"), file);
+        auto k = require(compile_unit(ir));
+        check(k.abi == kind, std::format("{} ABI tag", file));
+        entry.unit_name = k.unit_name;
+        entry.template_name = k.template_name;
+        entry.abi = uint32_t(k.abi);
+        entry.code = std::move(k.code);
+        entry.ir_root = merkle_root(ir);
+        entry.key = ProofCache::cache_key(entry.ir_root);
+        check(to_hex(entry.ir_root) == root, std::format("{} Merkle root", file));
+        entry.cert = certify_unit(ir, entry.code);
+        const auto& c = entry.cert;
+        check(c.verified && certificate_intact(c) && c.sha256_ir == entry.ir_root, std::format("{} certificate", file));
+        check((c.used_gprs & ~0x0f07u) == 0 && (c.used_vecs & ~0x003fu) == 0, "volatile registers only");
+        check(c.listing.size() == k.provenance.size(), "one provenance entry per instruction");
+        for (size_t i = 0; i < c.listing.size(); ++i) {
+            const auto& p = k.provenance[i];
+            check(p.pc_offset == c.listing[i].offset && !p.layer2_op.empty() && !p.layer0_axiom.empty(),
+                  "instruction boundary, SSA statement and obligation");
+            entry.provenance.push_back({p.pc_offset, p.layer2_op, p.layer0_axiom, p.asm_desc});
+        }
+        entry.hybrid = verify_hybrid(ir, entry.code, c);
+        const auto& h = entry.hybrid;
+        for (const auto* t : {&h.tier1, &h.tier2, &h.tier3}) {
+            check(t->pass && t->obligations && t->diagnostics.empty(),
+                  std::format("{} {}: {}", file, t->name, t->diagnostics.empty() ? t->summary : t->diagnostics[0].message));
+        }
+        check(h.verified, std::format("{} hybrid verdict", file));
+        // The CSR contract also includes 4-byte sealed inputs. X and Y require 32.
+        unit = require(ExecutableUnit::load(entry.code, c, k.abi, std::max(32u, irc.contract.min_align)));
+        check(unit.loaded() && unit.code_hash() == c.sha256_code, file);
     }
-    if (wx.size() != std::size(wave_examples)) return failures + 1;
+};
 
-    // ---- genuineness: the compiler lowers whatever SSA it is given ---------------------------
-    auto mutate = [](const Example& e, std::string_view from, std::string_view to) {
-        std::string t = e.source;
-        const size_t p = t.find(from);
-        if (p == std::string::npos) throw std::runtime_error(std::format("mutation anchor '{}' missing", from));
-        t.replace(p, from.size(), to);
-        return parse(t);
+struct WaveSuite {
+    WaveUnit axpy{"axpy_f32.jots", KernelAbi::AxpyF32, kAxpyRoot};
+    WaveUnit clamp{"clamp_sum_f32.jots", KernelAbi::ClampSumF32, kClampSumRoot};
+    WaveUnit dot{"wave_dot_f32.jots", KernelAbi::DotF32, kWaveDotRoot};
+    WaveUnit spmv{"spmv_csr_f32.jots", KernelAbi::SpmvCsrF32, kSpmvRoot};
+};
+
+// 8. The FFI requires aligned starts. For a partial vector, also call the verified
+// vmovups/masked kernels directly with no padding between element N and PAGE_NOACCESS.
+bool same_f32(float a, float b) {
+    return std::bit_cast<uint32_t>(a) == std::bit_cast<uint32_t>(b) || (std::isnan(a) && std::isnan(b));
+}
+
+void test_wave_dense(const WaveSuite& w) {
+    const MxcsrGuard restore;
+    constexpr size_t bytes = (kMaxN + 7) * sizeof(float);
+    Guarded gx(bytes), gy(bytes);
+    CONTEXT before{}, after{};
+    auto run = [&](size_t n) {
+        auto* x = gx.floats(n);
+        auto* y = gy.floats(n);
+        float dot = 0, clamp = 0;
+        constexpr float lo = 2, hi = 7, alpha = -3;
+        for (size_t i = 0; i < n; ++i) {
+            x[i] = float(int(i % 23) - 10);
+            y[i] = float(i % 13 + 1);
+            dot += x[i] * y[i];
+            clamp += std::clamp(x[i], lo, hi);  // clamp(0) != 0 exposes an unmasked tail
+        }
+        using ffi_detail::f32_bits;
+        using ffi_detail::ptr_bits;
+        const abi::KernelCtx cs{&abi::kRodata, {n, ptr_bits(x), f32_bits(lo), f32_bits(hi)}};
+        const abi::KernelCtx ax{&abi::kRodata, {n, ptr_bits(x), ptr_bits(y), f32_bits(alpha)}};
+        const unsigned mxcsr = (n & 1) ? 0x1fa0u : 0x1f80u;
+        _mm_setcsr(mxcsr);  // exact integer arithmetic, including all partial sums
+        const float d = snapshot_call(before, after, w.dot.unit.entry<DotRawFn>(), n, x, y, &abi::kRodata);
+        check_preserved(before, after);
+        check(before.MxCsr == mxcsr && same_f32(d, dot), std::format("raw wave_dot N={}", n));
+        const float c = snapshot_call(before, after, w.clamp.unit.entry<ClampSumRawFn>(), n, x, nullptr, &cs);
+        check_preserved(before, after);
+        check(before.MxCsr == mxcsr && same_f32(c, clamp), std::format("raw clamp_sum N={}", n));
+        snapshot_call(before, after, w.axpy.unit.entry<AxpyRawFn>(), n, x, y, &ax);
+        check_preserved(before, after);
+        check(before.MxCsr == mxcsr, "raw axpy MXCSR setup");
+        for (size_t i = 0; i < n; ++i) {
+            check(y[i] == alpha * x[i] + float(i % 13 + 1), std::format("raw axpy N={} i={}", n, i));
+        }
+
+        const size_t rounded = (n + 7) & ~size_t{7};
+        x = gx.floats(rounded);
+        y = gy.floats(rounded);
+        std::fill_n(x + n, rounded - n, kNaN);
+        fill_canary(y + n, rounded - n);
+        for (size_t i = 0; i < n; ++i) {
+            x[i] = float(int(i % 23) - 10);
+            y[i] = float(i % 13 + 1);
+        }
+        check(same_f32(require(ffi_call_dot_f32(w.dot.unit, n, x, y)), dot), "wave_dot FFI");
+        check(same_f32(require(ffi_call_clamp_sum_f32(w.clamp.unit, n, x, lo, hi)), clamp), "clamp_sum FFI");
+        check(ffi_call_axpy_f32(w.axpy.unit, n, x, y, alpha).has_value(), "axpy FFI");
+        check(_mm_getcsr() == mxcsr, "dense gates changed MXCSR");
+        for (size_t i = 0; i < n; ++i) check(y[i] == alpha * x[i] + float(i % 13 + 1), "axpy FFI result");
+
+        // Isolate each special value in the last active lane. Never let an earlier
+        // NaN hide a dropped subnormal, a wrong infinity sign or a missing FMA.
+        constexpr float tiny = std::numeric_limits<float>::denorm_min();
+        constexpr float a = 0x1.000002p0f;
+        std::fill_n(x, n, 0.0f);
+        for (float v : {kNaN, kInf, -kInf, -0.0f, tiny, -tiny, 0x1.fffffcp-1f}) {
+            if (n == 0) break;
+            x[n - 1] = v;
+            std::fill_n(y, n, 1.0f);
+            const float s = require(ffi_call_dot_f32(w.dot.unit, n, x, y));
+            const float t = require(ffi_call_clamp_sum_f32(w.clamp.unit, n, x, -1, 1));
+            check(same_f32(s, v + 0.0f), std::format("wave_dot IEEE N={} x={}", n, v));
+            check(same_f32(t, std::clamp(v, -1.0f, 1.0f) + 0.0f), std::format("clamp_sum IEEE N={} x={}", n, v));
+            y[n - 1] = v > 0.5f ? -1.0f : -0.0f;
+            const float want = std::fma(a, v, y[n - 1]);
+            check(ffi_call_axpy_f32(w.axpy.unit, n, x, y, a) && same_f32(y[n - 1], want),
+                  std::format("axpy IEEE N={} x={}", n, v));
+            check((_mm_getcsr() & ~0x3fu) == 0x1f80u, "dense IEEE changed MXCSR controls");
+        }
+        for (size_t i = n; i < rounded; ++i) check(std::bit_cast<uint32_t>(y[i]) == kCanary, "axpy tail store");
     };
+    for (size_t n = 0; n <= 70; ++n) run(n);
+    for (size_t n = 1023; n <= kMaxN; ++n) run(n);
+    auto* a = gx.floats(32);
+    check(!ffi_call_axpy_f32(w.axpy.unit, 9, a, a + 8, 1), "axpy partial overlap");
+    check(!ffi_call_axpy_f32(w.axpy.unit, 8, nullptr, a, 1), "axpy NULL");
+    check(!ffi_call_clamp_sum_f32(w.clamp.unit, 8, a + 1, 0, 1), "clamp_sum misalignment");
+    check(!ffi_call_clamp_sum_f32(w.clamp.unit, UINT64_MAX, a, 0, 1), "clamp_sum overflow");
+}
+
+// 9. Sealing must validate the shape and the signed gather domain before publishing a handle.
+void test_csr_rejections() {
+    const uint32_t rp[]{0, 1, 2}, first[]{1, 1, 2}, decreasing[]{0, 2, 1};
+    const uint32_t ci[]{0, 1}, bad_ci[]{0, 2};
+    const float val[]{1, 2};
+    auto reject = [](uint64_t cols, const uint32_t* rows, const uint32_t* indices, const float* v, std::string_view why) {
+        auto result = SealedCsrMatrix::seal(2, cols, rows, indices, v);
+        check(!result && result.error().contains(why), std::format("expected CSR rejection: {}", why));
+    };
+    reject(2, nullptr, ci, val, "row_ptr is NULL");
+    reject(2, rp, nullptr, val, "col_idx is NULL");
+    reject(2, rp, ci, nullptr, "val is NULL");
+    reject(2, first, ci, val, "row_ptr[0]");
+    reject(2, decreasing, ci, val, "not monotone");
+    reject(2, rp, bad_ci, val, "index<X>");
+    reject(uint64_t(INT32_MAX) + 1, rp, ci, val, "NCols");
+    reject(2, rp, rp + 1, val, "overlap");
+    reject(2, rp, ci, reinterpret_cast<const float*>(rp), "overlap");
+    reject(2, rp, ci, reinterpret_cast<const float*>(ci), "overlap");
+    check(SealedCsrMatrix::seal(2, INT32_MAX, rp, ci, val).has_value(), "largest legal gather domain");
+}
+
+void test_spmv(const ExecutableUnit& u) {
+    test_csr_rejections();
+    const MxcsrGuard restore;
+    constexpr uint32_t rows = 40, cols = 64;
+    Guarded gx(cols * sizeof(float)), gy(rows * sizeof(float));
+    float* x = gx.floats(cols);
+    float* y = gy.floats(rows);
+    const uint32_t zero[rows + 1]{};
+    auto empty = require(SealedCsrMatrix::seal(0, cols, zero, nullptr, nullptr));
+    check(ffi_call_spmv_csr_f32(u, empty, x, cols, gy.floats(0)).has_value(), "SpMV zero rows");
+    auto all_empty = require(SealedCsrMatrix::seal(rows, cols, zero, nullptr, nullptr));
+    fill_canary(y, rows);
+    check(ffi_call_spmv_csr_f32(u, all_empty, x, cols, y).has_value(), "SpMV NNZ=0");
+    for (size_t r = 0; r < rows; ++r) check(same_f32(y[r], 0.0f), "empty row must produce +0");
+
+    std::vector<uint32_t> rp{0}, ci;
+    std::vector<float> val;
+    uint32_t len = 0;
+    for (uint32_t r = 0; r < rows; ++r) {
+        if (r != 0 && r != 8 && r != 17 && r != 18 && r != rows - 1) {
+            ++len;
+            for (uint32_t k = 0; k < len; ++k) {
+                ci.push_back(k == len - 1 ? cols - 1 : mix32(r * 41 + k) % cols);
+                val.push_back(float(int(mix32(r * 71 + k) % 103) - 51) / 13.0f);
+            }
+        }
+        rp.push_back(uint32_t(ci.size()));
+    }
+    auto m = require(SealedCsrMatrix::seal(rows, cols, rp.data(), ci.data(), val.data()));
+    check(len == 35 && m.nnz() == 630 && m.nrows() == rows && m.ncols() == cols && m.intact(), "CSR dimensions");
+    MEMORY_BASIC_INFORMATION info{};
+    check(VirtualQuery(m.image(), &info, sizeof(info)) == sizeof(info) && info.Protect == PAGE_READONLY, "CSR protection");
+    for (uint32_t i = 0; i < cols; ++i) x[i] = float(int(mix32(i + 17) % 127) - 63) / 11.0f;
+    check(!ffi_call_spmv_csr_f32(u, m, x, cols - 1, y), "SpMV NCols mismatch");
+    check(!ffi_call_spmv_csr_f32(u, m, x, cols, x + 8), "SpMV X/Y overlap");
+    check(!ffi_call_spmv_csr_f32(u, m, x, cols, const_cast<float*>(m.val())), "SpMV Y overlaps sealed values");
+    check(!ffi_call_spmv_csr_f32(u, m, m.val(), cols, y), "SpMV X overlaps sealed values");
+    check(!ffi_call_spmv_csr_f32(u, m, x, cols, nullptr), "SpMV NULL Y");
+    check(!ffi_call_spmv_csr_f32(u, m, nullptr, cols, y), "SpMV NULL X");
+    check(!ffi_call_spmv_csr_f32(u, {}, x, cols, y), "SpMV unsealed handle");
+
+    fill_canary(y, rows);
+    check(ffi_call_spmv_csr_f32(u, m, x, cols, y).has_value(), "SpMV guarded FFI");
+    std::array<float, rows> original{};
+    for (size_t r = 0; r < rows; ++r) {
+        double sum = 0, mag = 0;
+        for (size_t k = rp[r]; k < rp[r + 1]; ++k) {
+            const double term = double(val[k]) * double(x[ci[k]]);
+            sum += term;
+            mag += std::abs(term);
+        }
+        const auto nnz = rp[r + 1] - rp[r];
+        const double ku = double((nnz + 7) / 8 + 8) * 0x1p-24;
+        const double bound = ku / (1.0 - ku) * mag;
+        check(std::abs(double(y[r]) - sum) <= bound && (nnz || same_f32(y[r], 0.0f)),
+              std::format("SpMV row {} len={} got {} expected {} +/- {}", r, nnz, y[r], sum, bound));
+        original[r] = y[r];
+    }
+    const auto digest = m.digest();
+    std::fill(rp.begin(), rp.end(), 0);
+    std::fill(ci.begin(), ci.end(), 0);
+    std::fill(val.begin(), val.end(), 0.0f);
+    check(m.intact() && m.digest() == digest && m.row_ptr()[rows] == 630 && m.col_idx()[0] == cols - 1,
+          "caller mutation changed the sealed image");
+    fill_canary(y, rows);
+    _mm_setcsr(0x1fbf);  // inexact operands: pre-set all volatile sticky flags
+    check(ffi_call_spmv_csr_f32(u, m, x, cols, y) && _mm_getcsr() == 0x1fbf, "SpMV FFI MXCSR");
+    check(std::ranges::equal(original, std::span(y, rows), same_f32), "SpMV changed after caller mutation");
+
+    using ffi_detail::ptr_bits;
+    const abi::KernelCtx ctx{&abi::kRodata, {rows, ptr_bits(m.row_ptr()), ptr_bits(m.col_idx()), ptr_bits(m.val()),
+                                             ptr_bits(x), ptr_bits(y)}};
+    fill_canary(y, rows);
+    CONTEXT before{}, after{};
+    snapshot_call(before, after, u.entry<SpmvRawFn>(), rows, m.row_ptr(), m.col_idx(), &ctx);
+    check_preserved(before, after);
+    check(before.MxCsr == 0x1fbf && std::ranges::equal(original, std::span(y, rows), same_f32), "SpMV raw ABI");
+}
+
+// 10. Validate returned assignments against the original clauses, independently
+// of the solver's literal encoding, watched lists and learned clauses.
+using Cnf = std::vector<std::vector<int32_t>>;
+
+Cnf pigeonhole(int pigeons, int holes) {
+    auto var = [holes](int p, int h) { return 1 + p * holes + h; };
+    Cnf clauses;
+    for (int p = 0; p < pigeons; ++p) {
+        std::vector<int32_t> row;
+        for (int h = 0; h < holes; ++h) {
+            row.push_back(var(p, h));
+            for (int q = 0; q < p; ++q) clauses.push_back({-var(p, h), -var(q, h)});
+        }
+        clauses.push_back(std::move(row));
+    }
+    return clauses;
+}
+
+void test_sat_bv() {
+    using sat::Result;
+    const auto square = pigeonhole(3, 3);
+    const auto sat = sat_solve(9, square);
+    check(sat.result == Result::Sat && sat.model.size() == 9, "PHP(3,3) SAT model");
+    for (const auto& clause : square) {
+        check(std::ranges::any_of(clause, [&](int x) { return sat.model[size_t(std::abs(x) - 1)] == (x > 0); }),
+              "SAT model falsifies a clause");
+    }
+    for (int h : {2, 3}) {
+        const auto php = pigeonhole(h + 1, h);
+        const auto unsat = sat_solve(h * (h + 1), php);
+        check(unsat.result == Result::Unsat && unsat.model.empty(), std::format("PHP({},{}) UNSAT", h + 1, h));
+    }
+    check(sat_solve(12, pigeonhole(4, 3), 1).result == Result::Unknown, "conflict budget must fail closed");
+    check(sat_solve(2, Cnf{{1, 3}}).result == Result::Unknown, "out-of-range DIMACS variable");
+    check(sat_solve(2, Cnf{{}}).result == Result::Unsat, "empty clause");
+    check(sat_solve(2, Cnf{{1, 1}, {-1, 2}, {-2, 2}}).result == Result::Sat, "duplicates and tautology");
+
+    bv::BvSolver s;
+    const auto n = s.var("N", 64);
+    auto c = [](uint64_t value) { return bv::BvSolver::constant(value, 64); };
+    auto partition = [&](uint64_t mask) {
+        const auto main = s.mul_const(s.lshr(n, 5), 32);
+        const auto cleanup = s.mul_const(s.and_(s.lshr(n, 3), c(mask)), 8);
+        return s.add(s.add(main, cleanup), s.and_(n, c(7)));
+    };
+    const auto good = bv_prove_equal(s, partition(3), n);
+    check(good.proven && !good.refuted && good.counterexample.empty(), "64-bit partition identity");
+    const auto carry = bv_prove_equal(s, s.sub(s.add(n, c(1)), c(1)), n);
+    check(carry.proven && !carry.refuted, "64-bit modular carry and borrow");
+    const auto bad = bv_prove_equal(s, partition(1), n);
+    check(!bad.proven && bad.refuted && bad.counterexample.size() == 1 && bad.counterexample[0].first == "N",
+          "missing SAT counterexample for wrong cleanup mask");
+    const uint64_t v = bad.counterexample[0].second;
+    check((v >> 5) * 32 + ((v >> 3) & 1) * 8 + (v & 7) != v, "counterexample does not replay");
+    s.assume(s.ult(n, c(16)));
+    check(bv_prove_equal(s, partition(1), n).proven, "wrong mask agrees below 16");
+    s.clear_assumptions();
+    s.assume(s.eq(n, c(16)));
+    const auto first = bv_prove_equal(s, partition(1), n);
+    check(first.refuted && first.counterexample.at(0).second == 16, "first invalid cleanup at N=16");
+}
+
+bool reports(const TierReport& t, std::string_view diagnostic) {
+    return !t.pass && std::ranges::any_of(t.diagnostics, [&](const Diagnostic& d) { return d.code == diagnostic; });
+}
+
+// Re-certify each negative fixture so a stale code/IR hash cannot satisfy a tier test.
+VerificationCertificate recertify(const UnitIR& ir, View code) {
+    auto c = certify_unit(ir, code);
+    check(c.verified && certificate_intact(c), "negative fixture did not reach hybrid verification");
+    return c;
+}
+
+void test_hybrid_rejections(const WaveSuite& w) {
+    auto algebra = [](const WaveUnit& u, std::string_view from, std::string_view to, std::string_view diag) {
+        const auto ir = mutate(u.input, from, to);
+        const auto& code = u.entry.code;
+        const auto r = verify_tier1_algebra(ir, code, recertify(ir, code));
+        check(reports(r, diag), std::format("{} must report {}", u.entry.unit_name, diag));
+    };
+    algebra(w.dot, "ceil_div(N, 32) + 12", "1", "tier1.gamma_budget_exceeded");
+    // Literal 1 removes the only row_len reference, so the verifier may lose
+    // its row model. Keep a second, equivalent bound to exercise the budget itself.
+    const auto tight = mutate(w.spmv.input, "ceil_div(row_len(r), 8) + 8", "1");
+    const auto& sp = w.spmv.entry.code;
+    const auto row = verify_tier1_algebra(tight, sp, recertify(tight, sp));
+    check(reports(row, "tier1.gamma_budget_exceeded") || reports(row, "tier1.depth_interp"), "SpMV gamma_f32(1)");
+    algebra(w.spmv, "ceil_div(row_len(r), 8) + 8", "1 + 0 * row_len(r)", "tier1.gamma_budget_exceeded");
+    algebra(w.clamp, "bounded_reassoc", "strict_ieee", "tier1.strict_unrolled_reduction");
+    algebra(w.axpy, "fma(alpha, X[i], Y[i])", "fma(alpha, Y[i], X[i])", "tier1.strict_tree_mismatch");
+
+    const auto& ir = w.dot.input.ir;
+    const auto& e = w.dot.entry;
+    const auto& inst = e.cert.listing;
+    auto mask = std::ranges::find_if(inst, [&](const DecodedInst& i) {
+        return i.mnemonic == "and" && i.length == 3 && e.code[i.offset] == 0x83 &&
+               e.code[i.offset + 1] == 0xe0 && e.code[i.offset + 2] == 3;
+    });
+    check(mask != inst.end(), "missing and eax, 3");
+    auto code = e.code;
+    code[mask->offset + 2] = 1;
+    const auto c = recertify(ir, code);
+    check(reports(verify_tier2_smt(ir, code, c), "tier2.partition_unbound"), "Tier 2 cleanup mask");
+    check(reports(verify_tier3_loop(ir, code, c), "tier3.coverage"), "Tier 3 missing cleanup elements");
+
+    const auto guard = std::ranges::find_if(inst, [](const auto& i) { return i.flow == Flow::Jcc; });
+    check(guard != inst.end() && guard->length == 6 && e.code[guard->offset] == 0x0f &&
+          e.code[guard->offset + 1] == 0x84, "missing jz guard before main loop");
+    code = e.code;
+    code[guard->offset + 1] ^= 1;  // jz -> jnz: skips both loops whenever N >= 8
+    const auto loop = verify_tier3_loop(ir, code, recertify(ir, code));
+    check(reports(loop, "tier3.coverage"), "Tier 3 inverted loop guard");
+
+    auto reject = [](const HybridVerifyReport& h, std::string_view why) {
+        check(!h.verified && reports(h.tier1, why) && reports(h.tier2, why) && reports(h.tier3, why), why);
+    };
+    auto unverified = e.cert;
+    unverified.verified = false;
+    unverified.cert_digest = compute_cert_digest(unverified);
+    reject(verify_hybrid(ir, e.code, unverified), "hybrid.tcb_precondition");
+    auto changed = e.cert;
+    changed.listing.front().mnemonic = "changed";
+    reject(verify_hybrid(ir, e.code, changed), "hybrid.tcb_precondition");
+    reject(verify_hybrid(ir, code, e.cert), "hybrid.binding");
+    reject(verify_hybrid(w.clamp.input.ir, e.code, e.cert), "hybrid.binding");
+}
+
+// 11. Each test process owns a fresh directory. Leave the user's cache untouched.
+namespace fs = std::filesystem;
+struct TempCache {
+    const fs::path path = fs::temp_directory_path() / std::format("jot_qa_{}_{}", GetCurrentProcessId(), GetTickCount64());
+    TempCache() { check(fs::create_directory(path), "could not create private cache directory"); }
+    TempCache(const TempCache&) = delete;
+    TempCache& operator=(const TempCache&) = delete;
+    ~TempCache() {
+        std::error_code ec;
+        fs::remove_all(path, ec);
+        if (ec) std::fprintf(stderr, "failed to remove test cache (error %d)\n", ec.value());
+    }
+};
+
+void flip_file_byte(const fs::path& path) {
+    const auto offset = std::streamoff(fs::file_size(path) / 2);
+    std::fstream file(path, std::ios::binary | std::ios::in | std::ios::out);
+    char value = 0;
+    check(bool(file.seekg(offset).get(value)), "read cache byte");
+    file.seekp(offset).put(char(value ^ 1));
+    file.close();
+    check(bool(file), "write cache byte");
+}
+
+void test_cache(const WaveSuite& w) {
+    const TempCache temp;
+    const auto& a = w.axpy.entry;
+    const auto& b = w.clamp.entry;
+    const auto& c = w.dot.entry;
+    uint64_t quota = 0;
+    {
+        ProofCache cache(temp.path / "roundtrip");
+        for (const auto* e : {&a, &b, &c, &w.spmv.entry}) {
+            check(!cache.get(e->key, e->ir_root), "new key must miss");
+            check(cache.put(*e), "verified entry must fit");
+            // Derive a small cap from real serialized sizes (including variable-length timings).
+            if (e == &c) quota = cache.total_bytes() - 1;
+        }
+        check(cache.stats().misses == 4 && cache.stats().puts == 4, "cache cold counts");
+    }
+    {
+        ProofCache cache(temp.path / "roundtrip");
+        for (const auto* e : {&a, &b, &c, &w.spmv.entry}) {
+            const auto hit = cache.get(e->key, e->ir_root);
+            check(hit && hit->code == e->code && hit->abi == e->abi && hit->cert.cert_digest == e->cert.cert_digest &&
+                  certificate_intact(hit->cert) && hit->hybrid.verified && hit->provenance.size() == e->provenance.size() &&
+                  hit->hybrid.tier2.proofs == e->hybrid.tier2.proofs, "cache round-trip contents");
+            auto rx = require(ExecutableUnit::load(hit->code, hit->cert, KernelAbi(hit->abi), 32));
+            check(rx.loaded() && rx.code_hash() == sha256(e->code), "cache hit RX recheck");
+        }
+        check(cache.stats().hits == 4, "reopened cache hit count");
+        const auto blob = cache.blob_path(a.key);
+        flip_file_byte(blob);
+        check(!cache.get(a.key, a.ir_root) && !cache.contains(a.key) && !fs::exists(blob) &&
+              cache.stats().corrupt_evictions == 1 && cache.stats().misses == 1, "damaged blob must miss and be evicted");
+        check(cache.get(b.key, b.ir_root).has_value(), "damage must be isolated");
+        flip_file_byte(cache.index_path());
+    }
+    {
+        ProofCache cache(temp.path / "roundtrip");
+        check(!cache.size() && !cache.get(b.key, b.ir_root) && !fs::exists(cache.blob_path(b.key)), "corrupt index recovery");
+        check(cache.put(b) && cache.get(b.key, b.ir_root), "recovered cache accepts new entries");
+    }
+    const auto path = temp.path / "lru";
+    {
+        ProofCache cache(path, quota);
+        check(cache.put(a) && cache.put(b) && cache.size() == 2, "two units fit before eviction");
+        check(cache.get(a.key, a.ir_root).has_value(), "refresh oldest unit");
+    }
+    ProofCache cache(path, quota);
+    check(cache.put(c) && cache.stats().evictions == 1, "third unit crosses quota");
+    check(cache.contains(a.key) && cache.contains(c.key) && !cache.contains(b.key) && !fs::exists(cache.blob_path(b.key)),
+          "persisted access order must retain the refreshed unit");
+    uint64_t bytes = 0;
+    for (const auto& file : fs::directory_iterator(path)) bytes += file.file_size();
+    check(bytes == cache.total_bytes() && bytes <= quota * 85 / 100, "LRU 85% watermark including index and files");
+}
+
+// Independent Phase 1 findings. An upstream rejection at any layer closes a
+// negative case. Do not load or run any of the altered machine-code fixtures.
+bool hybrid_accepts(const UnitIR& ir, View code) {
+    const auto cert = certify_unit(ir, code);
+    return cert.verified && verify_hybrid(ir, code, cert).verified;
+}
+
+bool hybrid_accepts(const UnitIR& ir) {
+    const auto k = compile_unit(ir);
+    return k && hybrid_accepts(ir, k->code);
+}
+
+Bytes replace_instruction(const CacheEntry& e, const Bytes& from, size_t byte, uint8_t value) {
+    const auto& listing = e.cert.listing;
+    const auto it = std::ranges::find_if(listing, [&](const DecodedInst& i) {
+        return std::ranges::equal(View(e.code).subspan(i.offset, i.length), from);
+    });
+    check(it != listing.end() && from.at(byte) != value, std::format("missing mutation target {}", to_hex(from)));
+    auto code = e.code;
+    code[it->offset + byte] = value;
+    return code;
+}
+
+template <class Expect>
+void review_translation(const WaveSuite& w, Expect expect) {
+    const auto& dot = w.dot.input;
+    const auto& csr = w.spmv.input;
+    // Tier 1 samples only N=0..127 for this loop. At N=4096 the original
+    // kernel has depth 134, but this budget saturates at just 16.
+    expect(!hybrid_accepts(mutate(dot, "ceil_div(N, 32) + 12", "min(ceil_div(N, 32) + 12, 16)")),
+           "Tier 1 accepts a gamma budget that stops growing after four periods");
+    expect(!hybrid_accepts(mutate(w.clamp.input, "fadd(%acc, %c1)", "fsub(%acc, %c1)")),
+           "Tier 1 accepts subtraction as a sum under bounded_reassoc");
+    expect(!hybrid_accepts(mutate(dot, "proof.affine_bounds(%i + 7 < N)", "proof.affine_bounds(%missing < N)")),
+           "Tier 2 defers an undefined affine witness and reports VERIFIED");
+    expect(!hybrid_accepts(mutate(dot, "steps = N / 8", "steps = 1")),
+           "Tier 3 counts a false trip-count witness as a termination proof");
+
+    // The immediate is still 5 but the 32-bit quotient drops the high word of N.
+    // At N=2^32 there are no cleanup or tail elements and no main iterations.
+    const auto narrow = replace_instruction(w.dot.entry, {0x49, 0xc1, 0xea, 5}, 0, 0x41);
+    expect(!hybrid_accepts(dot.ir, narrow), "Tier 2/3 accept shr r10d, 5 instead of the 64-bit loop count");
+    // A read of Y cannot discharge an obligation to update Y.
+    const auto no_store = replace_instruction(w.axpy.entry, {0xc4, 0xc1, 0x7c, 0x11, 0x08}, 3, 0x10);
+    expect(!hybrid_accepts(w.axpy.input.ir, no_store), "Tier 3 treats an AXPY load as coverage of a missing store");
+    // The horizontal tree is unchanged, but the first pair of partials is subtracted.
+    const auto sub = replace_instruction(w.dot.entry, {0xc5, 0xfc, 0x58, 0xc1}, 2, 0x5c);
+    expect(!hybrid_accepts(dot.ir, sub), "Tier 2 accepts vsubps in the dot partial-sum combine");
+
+    // All three use the original, true affine witnesses. They do not describe the new addresses.
+    expect(!hybrid_accepts(mutate(csr, "load.scalar<u32>(row_ptr, %r + 1)", "load.scalar<u32>(row_ptr, %r + 2)")),
+           "CSR translation accepts row_ptr[r+2] beyond the final row");
+    expect(!hybrid_accepts(mutate(csr, "store.scalar(Y, %r, %s)", "store.scalar(Y, %r + 1, %s)")),
+           "CSR translation accepts a shifted output store past Y[NRows-1]");
+    const auto scale = replace_instruction(w.spmv.entry, {0xc4, 0xe2, 0x5d, 0x92, 0x2c, 0x99}, 5, 0xd9);
+    expect(!hybrid_accepts(csr.ir, scale), "CSR translation accepts a gather scale of 8 for sealed f32 indices");
+    // DEC updates ZF but preserves CF. JAE therefore tests the preceding pointer
+    // addition, not the counter, and need not terminate when the counter reaches 0.
+    const auto carry = replace_instruction(w.spmv.entry, {0x75, 0xdb}, 0, 0x73);
+    expect(!hybrid_accepts(csr.ir, carry), "Tier 3 ranks dec; jae despite DEC preserving carry");
+
+    const auto mismatch = mutate(csr, "csr_ptr<NNZ>", "csr_ptr<Other>");
+    expect(!verify_ir(mismatch).ok, "TCB accepts csr_ptr<Other> unrelated to the NNZ domain");
+    const uint32_t rp[]{0, 1}, ci[]{0};
+    alignas(4) const uint8_t bytes[5]{};
+    expect(!SealedCsrMatrix::seal(1, 1, rp, ci, reinterpret_cast<const float*>(bytes + 1)),
+           "CSR seal accepts an unaligned input value buffer");
+
+    // Direct uses of a leaf induction variable must work as well as address uses.
+    const auto iv = mutate(dot, "    %a:v<8,f32>", "    %j:u64 = iadd(%i, 0)\n    %a:v<8,f32>");
+    const auto k = compile_unit(iv);
+    expect(k.has_value(), std::format("leaf iv as an SSA operand: {}", k ? "" : k.error()));
+
+    // Force the first rematerialization to grow vregs. With /fsanitize=address
+    // this also detects a reference into the old allocation surviving push_back.
+    const auto unrolled = mutate(w.clamp.input, "unroll(2)", "unroll(4)");
+    wave::Program program;
+    wave::Parser(program).parse(unrolled);
+    wave::Lowerer lower(program);
+    lower.lower();
+    lower.vregs.shrink_to_fit();
+    wave::Allocator allocator(lower, program.abi);
+    allocator.run();
+    const auto forced = wave::emit_kernel(program, lower, allocator);
+    expect(forced.code == require(compile_unit(unrolled)).code, "register allocation depends on vregs capacity");
+}
+
+template <class Expect>
+void review_cache(const WaveSuite& w, Expect expect) {
+    const TempCache temp;
+    const auto& a = w.axpy.entry;
+    const auto& b = w.dot.entry;
+    {
+        // Reuse a real report for a different IR with identical code and a
+        // valid TCB certificate but a known, independently rejected gamma bound.
+        const auto tight = mutate(w.dot.input, "ceil_div(N, 32) + 12", "1");
+        auto other = b;
+        other.ir_root = merkle_root(tight);
+        other.key = ProofCache::cache_key(other.ir_root);
+        const auto cert = certify_unit(tight, other.code);
+        if (cert.verified) {
+            other.cert = cert;
+            check(!verify_hybrid(tight, other.code, cert).verified, "cache review needs a rejected proof");
+            ProofCache cache(temp.path / "binding");
+            expect(!cache.put(other) || !cache.get(other.key, other.ir_root),
+                   "cache returns a VERIFIED hybrid report belonging to another IR");
+        }
+    }
+    {
+        const auto path = temp.path / "writers";
+        ProofCache first(path), second(path);
+        check(first.put(a) && second.put(b), "two cache writers");
+        ProofCache reopened(path);
+        expect(reopened.contains(a.key) && reopened.contains(b.key), "second cache writer loses the first writer's index update");
+    }
+    {
+        const auto path = temp.path / "quota";
+        ProofCache large(path);
+        check(large.put(a) && large.put(b), "seed quota review");
+        ProofCache small(path, kProofCacheMinBytes);
+        expect(small.total_bytes() <= small.max_bytes(), "reopening with a reduced quota leaves cache over cap");
+    }
+    {
+        const auto path = temp.path / "other-files";
+        check(fs::create_directory(path), "seed cache directory");
+        const auto unrelated = path / "unrelated.tmp";
+        std::ofstream(unrelated) << "not a cache write";
+        check(fs::exists(unrelated), "seed unrelated temporary file");
+        ProofCache cache(path);
+        expect(fs::exists(unrelated), "cache orphan recovery deletes unrelated .tmp files");
+    }
+}
+
+unsigned phase1_review_checks(const WaveSuite& w) {
+    unsigned failures = 0;
+    auto expect = [&](bool ok, const std::string& what) {
+        if (!ok) {
+            ++failures;
+            std::printf("[review] FAIL  %s\n", what.c_str());
+        }
+    };
+    // ---- genuineness: the compiler lowers whatever SSA it is given ---------------------------
+    review_translation(w, expect);
+    review_cache(w, expect);
     auto compile_certify = [&](const UnitIR& ir, const char* what) -> std::optional<CompiledKernel> {
         auto k = compile_unit(ir);
         expect(k.has_value(), std::format("{}: compiles ({})", what, k ? "" : k.error()));
@@ -777,7 +1337,7 @@ unsigned phase1_review_checks() {
     auto has_mnemonic = [](const CompiledKernel& k, std::string_view m) {
         return std::any_of(k.provenance.begin(), k.provenance.end(), [&](const ProvenanceEntry& p) { return p.asm_desc.starts_with(m); });
     };
-    const Example& clamp = wx[1];
+    const Example& clamp = w.clamp.input;
     const auto clamp_base = require(compile_unit(clamp.ir));
     {
         // fadd -> fsub in the accumulator: executed, must give -(sum of clamped values)
@@ -842,7 +1402,7 @@ unsigned phase1_review_checks() {
         }
     }
     // ---- compiler-side rejections ------------------------------------------------------------
-    const Example& spmv = wx[3];
+    const Example& spmv = w.spmv.input;
     expect(!compile_unit(mutate(spmv, "gather<8>(X, %ci, %all)", "gather<8>(val, %ci, %all)")).has_value(),
            "gather from a region that is not the sealed index domain is refused");
     expect(!compile_unit(mutate(spmv, "step 1 iter(%kb = %k0)", "step 1 unroll(2) iter(%kb = %k0)")).has_value(),
@@ -876,10 +1436,7 @@ unsigned phase1_review_checks() {
         const float v[] = {1, 2, 3, 1, 1, 1, 1, 1, 1, 1, 1, 2};
         auto M = SealedCsrMatrix::seal(3, 9, rp, ci, v);
         expect(M.has_value(), "seal small CSR");
-        const Example& sp = wx[3];
-        const auto k = require(compile_unit(sp.ir));
-        const auto cert = certify_unit(sp.ir, k.code);
-        auto u = require(ExecutableUnit::load(k.code, cert, k.abi, 32));
+        const auto& u = w.spmv.unit;
         Guarded gx(4096), gy(4096);
         float* x = gx.floats(16);  // ends at a PAGE_NOACCESS boundary (x[9..15] unused)
         for (int i = 0; i < 9; ++i) x[i] = float(i + 1);
@@ -899,7 +1456,7 @@ unsigned phase1_review_checks() {
 
 // Additional findings from the independent source review. Run with --review
 // to check them in one pass, without executing any candidate bytes.
-bool review_checks(const Example& dot, const Example& filter, std::span<const Example> lowerings) {
+bool review_checks(const Example& dot, const Example& filter, std::span<const Example> lowerings, const WaveSuite& w) {
     unsigned failures = 0;
     auto expect = [&](bool ok, const char* what) {
         if (!ok) {
@@ -999,7 +1556,7 @@ bool review_checks(const Example& dot, const Example& filter, std::span<const Ex
 
     auto arena = require(LockedArena::create(4096));
     expect(arena.alloc<float>(SIZE_MAX / sizeof(float) + 1) == nullptr, "arena allocation size wraps to zero");
-    failures += phase1_review_checks();
+    failures += phase1_review_checks(w);
     std::printf("[review] %u failures\n", failures);
     return failures == 0;
 }
@@ -1033,23 +1590,35 @@ int main(int argc, char** argv) {
         test_codec(dot);
         for (const Example& f : filters) test_codec(f);
         test_bad_binary();
-        std::puts("[1/6] PASS  IR codec, Merkle roots, SHA-256 and 4096 guarded decoder inputs");
+        std::puts("[1/11] PASS  IR codec, Merkle roots, SHA-256 and 4096 guarded decoder inputs");
         test_bad_code();
         test_decoder_buffers();
         const ExecutableUnit dot_unit = test_unit(dot);
         std::vector<ExecutableUnit> filter_units;
         for (const Example& f : filters) filter_units.push_back(test_unit(f));
-        std::puts("[2/6] PASS  validators, certificates, RX mappings and 8192 guarded decoder inputs (4 filter lowerings)");
+        std::puts("[2/11] PASS  validators, certificates, RX mappings and 8192 guarded decoder inputs (4 filter lowerings)");
         for (const auto& u : filter_units) test_guard_pages(Kernels{dot_unit, u});
-        std::puts("[3/6] PASS  PAGE_NOACCESS, canaries, 510 vector and tail masks, FFI gates");
+        std::puts("[3/11] PASS  PAGE_NOACCESS, canaries, 510 vector and tail masks, FFI gates");
         for (const auto& u : filter_units) test_ieee(Kernels{dot_unit, u});
-        std::puts("[4/6] PASS  IEEE-754, condition-scaled dot bounds and bit-exact stable filtering");
+        std::puts("[4/11] PASS  IEEE-754, condition-scaled dot bounds and bit-exact stable filtering");
         for (const auto& u : filter_units) test_abi(Kernels{dot_unit, u});
-        std::puts("[5/6] PASS  Win64 nonvolatile registers and MXCSR (every AOT regime entry)");
+        std::puts("[5/11] PASS  Win64 nonvolatile registers and MXCSR (every AOT regime entry)");
         static constexpr const char* kNames[] = {"aot_default", "v01", "c1", "a1"};
         for (size_t i = 0; i < filter_units.size(); ++i) test_regime_boundaries(filter_units[i], kNames[i]);
-        std::puts("[6/6] PASS  AOT regime boundaries: 15 N x out%64 in {0,32} x 6 selectivity patterns, PAGE_NOACCESS");
-        if (review && !review_checks(dot, filter, std::span<const Example>(filters))) return 1;
+        std::puts("[6/11] PASS  AOT regime boundaries: 15 N x out%64 in {0,32} x 6 selectivity patterns, PAGE_NOACCESS");
+        test_vsib();
+        const WaveSuite wave;
+        std::puts("[7/11] PASS  VSIB, four @wave examples, TCB, hybrid verification and RX loading");
+        test_wave_dense(wave);
+        std::puts("[8/11] PASS  dense @wave kernels, guard pages, IEEE-754, FFI, Win64 registers and MXCSR");
+        test_spmv(wave.spmv.unit);
+        std::puts("[9/11] PASS  sealed CSR, guarded SpMV rows 0..35, accuracy, immutability and ABI");
+        test_sat_bv();
+        test_hybrid_rejections(wave);
+        std::puts("[10/11] PASS  SAT models, pigeonholes, BV proofs and counterexamples, Tier 1/2/3 rejections");
+        test_cache(wave);
+        std::puts("[11/11] PASS  proof cache reload, corruption recovery and LRU quota");
+        if (review && !review_checks(dot, filter, filters, wave)) return 1;
         return 0;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "FAIL  %s\n", e.what());
