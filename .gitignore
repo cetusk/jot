@@ -1,0 +1,25 @@
+# Local human-view / browser handbooks (never pushed to remote)
+*.html
+docs/*.html
+
+# Build & binary outputs
+build/
+out/
+target/
+bin/
+*.exe
+*.dll
+*.so
+*.dylib
+*.obj
+*.o
+*.a
+*.lib
+*.pdb
+*.ilk
+
+# Temporary & OS files
+tmp/
+scratch/
+.DS_Store
+Thumbs.db
