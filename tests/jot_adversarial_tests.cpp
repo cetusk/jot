@@ -1,6 +1,7 @@
-// Milestone 0.1.1 and Phase 1, Win64 / AVX2. Mutated machine code is for static checks only.
+// Milestone 0.1.1 through Phase 1.2, Win64 / AVX2. Mutated machine code is for static checks only.
 #include "jot_cache.hpp"
 #include "jot_runtime_win64.hpp"
+#include "jot_superopt.hpp"
 #include "jot_x64_encoder.hpp"
 
 #include <algorithm>
@@ -1316,9 +1317,10 @@ void review_cache(const WaveSuite& w, Expect expect) {
     }
 }
 
-unsigned phase1_review_checks(const WaveSuite& w) {
+unsigned phase1_review_checks(const WaveSuite& w, unsigned& checks) {
     unsigned failures = 0;
     auto expect = [&](bool ok, const std::string& what) {
+        ++checks;
         if (!ok) {
             ++failures;
             std::printf("[review] FAIL  %s\n", what.c_str());
@@ -1454,11 +1456,599 @@ unsigned phase1_review_checks(const WaveSuite& w) {
     return failures;
 }
 
+// 12. Use a small independent frame so every negative case has a known-good
+// control. P=3, X=2, scratch=16. None of these bytes are mapped for execution.
+Bytes test_frame(const Bytes& body, uint32_t frame = 48) {
+    CodeBuffer b;
+    Asm a(b);
+    for (uint8_t r : {x64::RBX, x64::RSI, x64::RDI}) a.push_r64(r);
+    a.sub_rsp_imm(frame);
+    a.vmovaps_store_xmm128({x64::RSP, -1, 1, 0}, 6);
+    a.vmovaps_store_xmm128({x64::RSP, -1, 1, 16}, 7);
+    b.bytes.insert(b.bytes.end(), body.begin(), body.end());
+    a.vxorps(0, 0, 0, true);
+    a.vzeroupper();
+    a.vmovaps_load_xmm128(6, {x64::RSP, -1, 1, 0});
+    a.vmovaps_load_xmm128(7, {x64::RSP, -1, 1, 16});
+    a.add_rsp_imm(frame);
+    for (uint8_t r : {x64::RDI, x64::RSI, x64::RBX}) a.pop_r64(r);
+    a.ret();
+    b.finalize();
+    return b.bytes;
+}
+
+void test_frame_grammar() {
+    auto verify = [](const Bytes& b) { return verify_machine_code(b, {}, true); };
+    auto reject = [&](const Bytes& b, std::string_view diag) {
+        const auto c = verify(b);
+        check(!c.verified && std::ranges::any_of(c.diagnostics, [&](const auto& d) { return d.code == diag; }), diag);
+    };
+    const Bytes base = test_frame({0x75, 0});  // jnz to the following instruction
+    const auto c = verify(base);
+    check(c.verified && !c.writes_memory && c.frame_bytes == 48 && c.saved_gprs == 0xc8 && c.saved_xmms == 0xc0,
+          "canonical scratch frame");
+    const auto& ins = c.listing;
+    check(ins.size() == 16 && ins[6].flow == Flow::Jcc && ins[8].clears_upper, "frame fixture layout");
+    auto change = [&](size_t offset, uint8_t value, std::string_view diag) {
+        Bytes b = base;
+        b.at(offset) = value;
+        reject(b, diag);
+    };
+    Bytes unsorted = base;
+    std::swap(unsorted[0], unsorted[1]);
+    std::swap(unsorted[ins[13].offset], unsorted[ins[14].offset]);
+    reject(unsorted, "abi.spill_prologue");
+    for (uint8_t push : {uint8_t(0x56), uint8_t(0x50)}) {
+        Bytes b = base;
+        b.front() = push;  // duplicate or volatile
+        b[b.size() - 2] = uint8_t(push + 8);
+        reject(b, "abi.spill_prologue");
+    }
+    reject(test_frame({}, 40), "abi.spill_prologue");
+    reject(test_frame({}, 4112), "abi.spill_prologue");
+    change(ins[6].offset - 1, 32, "abi.spill_prologue");  // second save in scratch
+    Bytes reversed = base;
+    reversed[ins[5].offset - 2] = 0x3c;
+    reversed[ins[6].offset - 3] = 0x74;  // xmm7 then xmm6
+    reject(reversed, "abi.spill_prologue");
+    Bytes wide = base;
+    wide[ins[4].offset + ins[4].length - 4] |= 4;  // VEX.L
+    reject(wide, "abi.nonvolatile_reg");
+    const Bytes load{0x48, 0x8b, 0x44, 0x24, 40};
+    check(verify(test_frame(load)).verified, "last 8 bytes of scratch");
+    check(verify(test_frame({0x48, 0x89, 0x44, 0x24, 32})).writes_memory, "body store classification");
+    for (const uint8_t disp : {uint8_t(31), uint8_t(41), uint8_t(0xf8)}) {
+        Bytes bad = load;
+        bad.back() = disp;
+        reject(test_frame(bad), "abi.spill_scratch");
+    }
+    reject(test_frame({0x48, 0x8b, 0x44, 0x0c, 32}), "abi.spill_scratch");  // indexed
+    reject(test_frame({0x48, 0x83, 0xc4, 16}), "abi.spill_rsp");
+    reject(test_frame({0x48, 0x8d, 0x44, 0x24, 32}), "abi.spill_rsp");
+    reject(test_frame({0x48, 0x89, 0xe0}), "abi.spill_rsp");
+    reject(test_frame({0x53, 0x5b}), "abi.stack");
+    reject(test_frame({0x4c, 0x89, 0xe0}), "abi.nonvolatile_reg");  // r12
+    reject(test_frame({0xc4, 0x41, 0x38, 0x57, 0xc0}), "abi.nonvolatile_reg");  // xmm8
+    reject(test_frame({0xc4, 0x41, 0x04, 0x57, 0xff}), "abi.nonvolatile_reg");  // ymm15
+    for (size_t i = 0; i < ins.size(); ++i) {
+        Bytes branch = base;
+        branch[ins[6].offset + 1] = uint8_t(ins[i].offset - ins[7].offset);
+        if (i < 6) reject(branch, "cfi.spill_prologue_target");
+        else if (i > 8) reject(branch, "cfi.spill_epilogue_target");
+        else if (i == 8) check(verify(branch).verified, "branch to epilogue head");
+    }
+    change(ins[11].offset - 1, 32, "abi.spill_epilogue");  // wrong restore slot
+    change(ins[12].offset - 1, 32, "abi.spill_epilogue");  // add != sub
+    Bytes pops = base;
+    std::swap(pops[ins[12].offset], pops[ins[13].offset]);
+    reject(pops, "abi.spill_epilogue");
+    Bytes no_clear = base;
+    std::fill_n(no_clear.data() + ins[8].offset, ins[8].length, uint8_t(0x90));
+    reject(no_clear, "abi.spill_epilogue");
+    reject(test_frame({0xc3}), "abi.spill_epilogue");  // earlier ret, final one is valid
+}
+
+struct GemmFixture {
+    Example input = example("gemm_micro_6x16_f32.jots", KernelAbi::GemmMicro6x16F32, {});
+    CacheEntry entry;
+    ExecutableUnit unit;
+
+    GemmFixture() {
+        const auto& ir = input.ir;
+        check(format_jots(ir) == input.source && require(deserialize_jotb(serialize_jotb(ir))) == ir, "GEMM canonical IR");
+        const auto irc = verify_ir(ir);
+        check(irc.ok && irc.contract.has_spill_frame && irc.contract.spill_save_gprs == 0xc8 &&
+              irc.contract.spill_save_xmms == 0xffc0 && irc.contract.spill_scratch_bytes == 0, "GEMM IR frame");
+        auto k = require(compile_unit(ir));
+        check(k.abi == input.kind && k.code == emit_gemm_micro_6x16_f32().code, "default GEMM lowering");
+        entry.code = std::move(k.code);
+        entry.abi = uint32_t(k.abi);
+        entry.unit_name = k.unit_name;
+        entry.template_name = k.template_name;
+        entry.ir_root = merkle_root(ir);
+        entry.key = ProofCache::cache_key(entry.ir_root);
+        entry.cert = certify_unit(ir, entry.code);
+        const auto& c = entry.cert;
+        check(c.verified && certificate_intact(c) && c.writes_memory && c.uses_spill_frame &&
+              c.saved_gprs == 0xc8 && c.saved_xmms == 0xffc0 && c.frame_bytes == 160, "GEMM frame certificate");
+        check(!verify_machine_code(entry.code, entry.ir_root, false).verified, "leaf policy accepted GEMM");
+        entry.hybrid = verify_hybrid(ir, entry.code, c);
+        check(entry.hybrid.verified && hybrid_report_intact(entry.hybrid), "GEMM hybrid verification");
+        unit = require(ExecutableUnit::load(entry.code, c, k.abi, irc.contract.min_align));
+    }
+};
+
+void test_frame_binding(const GemmFixture& g) {
+    const auto& e = g.entry;
+    for (const char* regs : {"rsi, rbx, rdi", "rbx, rbx, rsi, rdi", "rax, rbx, rsi, rdi", "rbx, rsp, rsi, rdi", "rbx, rsi"})
+        check(!verify_ir(mutate(g.input, "save_gpr=[rbx, rsi, rdi]", std::format("save_gpr=[{}]", regs))).ok, regs);
+    for (const char* regs : {"xmm5..xmm15", "xmm15..xmm6", "xmm6..xmm8, xmm8..xmm15", "xmm6..xmm14", "xmm6..xmm16"})
+        check(!verify_ir(mutate(g.input, "[xmm6..xmm15]", std::format("[{}]", regs))).ok, regs);
+    for (const char* n : {"-16", "8", "1040"})
+        check(!verify_ir(mutate(g.input, "scratch=0", std::format("scratch={}", n))).ok, n);
+    check(!verify_ir(mutate(g.input, "clobber(rax", "clobber(rsp, rax")).ok, "rsp in reg_graph");
+    const auto extra = mutate(g.input, "scratch=0", "scratch=1024");
+    check(verify_ir(extra).ok && !certify_unit(extra, e.code).verified, "IR frame size mismatch");
+    const TempCache dir;
+    check(ProofCache(dir.path).put(e), "store v3 GEMM proof");
+    ProofCache cache(dir.path);
+    const auto hit = cache.get(e.key, e.ir_root);
+    check(hit && hit->code == e.code && hit->cert.cert_digest == e.cert.cert_digest && certificate_intact(hit->cert) &&
+          hit->hybrid.report_digest == e.hybrid.report_digest && certify_unit(g.input.ir, hit->code).verified, "reload GEMM proof");
+    for (int field = 0; field < 4; ++field) {
+        auto bad = *hit;
+        auto& c = bad.cert;
+        if (field == 0) c.uses_spill_frame = false;
+        if (field == 1) c.saved_gprs ^= 8;
+        if (field == 2) c.saved_xmms ^= 64;
+        if (field == 3) c.frame_bytes += 16;
+        auto loads = [&] { return ExecutableUnit::load(bad.code, c, g.input.kind, 32).has_value(); };
+        check(!certificate_intact(c) && !loads(), "frame field omitted from digest");
+        // Re-serialize with a valid blob checksum to exercise the independent decoder.
+        check(cache.put(*hit) && cache_detail::write_atomic(cache.blob_path(e.key), cache_detail::encode_blob(bad)),
+              "write altered frame metadata to private cache");
+        check(!cache.get(e.key, e.ir_root), "cache accepted altered frame metadata");
+        c.cert_digest = compute_cert_digest(c);
+        check(!loads(), "loader accepted rehashed frame metadata");
+    }
+}
+
+// Keep all argument preparation outside the snapshot. The GEMM bridge returns
+// a scalar so construction/destruction of std::expected is inside the call.
+template<class Fn, class... Args>
+__declspec(noinline) auto capture_scalar(CONTEXT& before, CONTEXT& after, Fn fn, Args... args) {
+    RtlCaptureContext(&before);
+    volatile auto result = fn(args...);
+    RtlCaptureContext(&after);
+    return result;
+}
+
+template<class Fn, class... Args>
+auto check_call(Fn fn, Args... args) {
+    CONTEXT before{}, after{};
+    const auto mxcsr = _mm_getcsr();
+    const auto result = capture_scalar(before, after, fn, args...);
+    check_preserved(before, after);
+    check(before.MxCsr == mxcsr, "MXCSR setup");
+    return result;
+}
+
+void test_probe_abi() {
+    const MxcsrGuard restore;
+    Guarded guard(256);
+    float* data = guard.floats(64);
+    for (size_t i = 0; i < 64; ++i) data[i] = float(i);
+    for (const auto& k : {templates::probe_fma_latency(), templates::probe_fma_throughput(), templates::probe_load_bw()}) {
+        const bool spill = k.abi == KernelAbi::ProbeFmaThroughput;
+        const auto c = verify_machine_code(k.code, {}, spill);
+        check(c.verified && certificate_intact(c) && !c.writes_memory && c.saved_gprs == 0 &&
+              c.saved_xmms == (spill ? 0x7c0 : 0) && c.frame_bytes == (spill ? 88u : 0u), k.unit_name);
+        if (spill) check(!verify_machine_code(k.code).verified, "throughput probe in leaf mode");
+        auto u = require(ExecutableUnit::load(k.code, c, k.abi, 32));
+        for (unsigned mode : {0x1f80u, 0x1fa0u}) {
+            _mm_setcsr(mode);
+            if (k.abi == KernelAbi::ProbeLoadBw) {
+                const auto fn = u.entry<probe_detail::LoadBwFn>();
+                for (uint64_t n : {0, 127, 128, 255, 256}) {
+                    for (uint64_t reps : {0, 1, 5}) {
+                        const float want = !reps || n < 128 ? 0.f : n < 256 ? 48.f : 176.f;
+                        check(check_call(fn, data, n, reps) == want, "load probe last block");
+                    }
+                }
+            } else {
+                for (uint64_t n : {0, 1, 257})
+                    check(check_call(u.entry<probe_detail::FmaProbeFn>(), n) == 1.f, k.unit_name);
+            }
+        }
+    }
+}
+
+// 13. Use small, exactly representable dyadic operands for the full Cartesian
+// product. Even with multiple K blocks all these results must be exact.
+void check_gemm_grid(const ExecutableUnit& unit) {
+    constexpr size_t dims[] = {0, 1, 5, 6, 7, 15, 16, 17, 19, 33, 73};
+    constexpr size_t bytes = 73 * 73 * sizeof(float);
+    Guarded ga(bytes), gb(bytes), gc(bytes);
+    GemmWorkspace ws;
+    auto run = [&](size_t m, size_t n, size_t k, bool square) {
+        float* a = ga.floats(m * k);
+        float* b = square ? a : gb.floats(k * n);
+        float* c = gc.floats(m * n);
+        for (size_t i = 0; i < m * k; ++i) a[i] = float(int((i * 13 + i / 7) % 23) - 11) / 8;
+        if (!square) {
+            for (size_t i = 0; i < k * n; ++i) b[i] = float(int((i * 17 + i / 3) % 31) - 15) / 16;
+        }
+        const std::vector<float> a0(a, a + m * k), b0(b, b + k * n);
+        std::vector<double> ref(m * n);
+        for (size_t i = 0; i < m; ++i)
+            for (size_t l = 0; l < k; ++l)
+                for (size_t j = 0; j < n; ++j) ref[i * n + j] += double(a0[i * k + l]) * b0[l * n + j];
+        const auto initial = [](size_t i) { return float(int(i % 19) - 9) / 4; };
+        for (const auto& [alpha, beta] : {std::pair{1.25f, 0.f}, std::pair{-0.75f, 0.5f}, std::pair{0.f, 0.5f}}) {
+            for (size_t i = 0; i < m * n; ++i) c[i] = beta ? initial(i) : std::numeric_limits<float>::quiet_NaN();
+            const auto ok = ffi_call_gemm_f32(unit, m, n, k, alpha, a, k, b, n, beta, c, n, 12, 8, 32, &ws);
+            if (!ok) throw std::runtime_error(ok.error());
+            for (size_t i = 0; i < ref.size(); ++i) {
+                const double want = alpha * ref[i] + beta * initial(i);
+                if (c[i] != want) {
+                    throw std::runtime_error(std::format("GEMM {}x{}x{} alpha={} beta={} C[{}]={}, expected {}",
+                                                         m, n, k, alpha, beta, i, c[i], want));
+                }
+            }
+            check(std::equal(a0.begin(), a0.end(), a) && std::equal(b0.begin(), b0.end(), b), "GEMM modified an input");
+        }
+    };
+    for (size_t m : dims)
+        for (size_t n : dims)
+            for (size_t k : dims) run(m, n, k, false);
+    for (size_t n : dims) run(n, n, n, true);
+    check(ws.a_capacity() >= 12 * 8 && ws.b_capacity() >= 32 * 8 && !ws.reserve(SIZE_MAX, 1), "GEMM workspace growth");
+}
+
+struct alignas(64) GemmBuffers {
+    alignas(64) float a[256], b[256], c[256];
+    GemmBuffers() {
+        std::fill_n(a, 256, 2.f);
+        std::fill_n(b, 256, 3.f);
+        std::fill_n(c, 256, 4.f);
+    }
+};
+
+__declspec(noinline) bool gemm_bridge(const ExecutableUnit* u, GemmBuffers* v) {
+    return ffi_call_gemm_f32(*u, 7, 17, 9, -0.5f, v->a, 11, v->b, 20, 0.5f, v->c, 19).has_value();
+}
+
+void test_gemm_gates(const ExecutableUnit& u) {
+    const MxcsrGuard restore;
+    for (unsigned mode : {0x1f80u, 0x1fa0u}) {
+        GemmBuffers v;
+        _mm_setcsr(mode);
+        check(check_call(gemm_bridge, &u, &v), "GEMM ABI");
+        for (size_t i = 0; i < 256; ++i)
+            check(v.c[i] == (i / 19 < 7 && i % 19 < 17 ? -25.f : 4.f), "GEMM padded stride or canary");
+    }
+    GemmBuffers v;
+    auto call = [&](float* out, size_t lda, size_t ldb, size_t ldc) {
+        return ffi_call_gemm_f32(u, 6, 16, 8, 1, v.a, lda, v.b, ldb, 0, out, ldc).has_value();
+    };
+    for (float* p : {v.a, v.a + 47, v.b, v.b + 127}) check(!call(p, 8, 16, 16), "GEMM overlap");
+    check(!call(nullptr, 8, 16, 16) && !call(v.c, 7, 16, 16) && !call(v.c, 8, 15, 16) &&
+          !call(v.c, 8, 16, 15) && !call(v.c, SIZE_MAX, 16, 16) && !call(v.c, 8, SIZE_MAX, 16) &&
+          !call(v.c, 8, 16, SIZE_MAX), "GEMM null, short or overflowing stride");
+    check(ffi_call_gemm_f32(u, 0, 17, 5, 1, nullptr, 0, nullptr, 0, 1, nullptr, 0).has_value(), "empty GEMM");
+    check(ffi_call_gemm_f32(u, 2, 3, 0, 1, nullptr, 0, nullptr, 0, 0.5f, v.c, 3) && v.c[5] == 2, "K=0 null panels");
+    const abi::GemmMicroCtx ctx{v.a, v.b, v.c, 8, 64, 1, 0, 1, 0};
+    check(ffi_call_gemm_micro_6x16_f32(u, ctx) && v.c[0] == 48 && v.c[95] == 48, "gated micro-tile");
+    auto bad = [&](auto member, auto value) {
+        auto x = ctx;
+        x.*member = value;
+        check(!ffi_call_gemm_micro_6x16_f32(u, x), "invalid GemmMicroCtx");
+    };
+    using Ctx = abi::GemmMicroCtx;
+    bad(&Ctx::A_panel, v.a + 1);
+    bad(&Ctx::B_panel, v.b + 1);
+    bad(&Ctx::C_tile, v.c + 1);
+    bad(&Ctx::C_tile, v.a);
+    bad(&Ctx::C_tile, v.b);
+    bad(&Ctx::K, UINT64_MAX);
+    bad(&Ctx::ldc_bytes, 60u);
+    bad(&Ctx::ldc_bytes, 65u);
+    bad(&Ctx::ldc_bytes, UINT64_MAX - 3);
+    bad(&Ctx::flags, 2u);
+    bad(&Ctx::reserved, 1u);
+}
+
+template<class Predicate>
+Bytes change_gemm_disp(const CacheEntry& e, Predicate match, uint8_t from, uint8_t to) {
+    const auto ops = require(hv::recover_operands(e.code, e.cert.listing));
+    const auto it = std::ranges::find_if(ops, match);
+    check(it != ops.end() && e.code[it->offset + it->length - 1] == from, "GEMM mutation anchor");
+    Bytes changed = e.code;
+    changed[it->offset + it->length - 1] = to;
+    return changed;
+}
+
+void test_gemm_hybrid(const GemmFixture& g) {
+    const auto& e = g.entry;
+    const auto& ir = g.input.ir;
+    auto test = [](const UnitIR& model, const Bytes& code) {
+        auto h = verify_hybrid(model, code, recertify(model, code));
+        check(!h.verified, "hybrid accepted invalid GEMM");
+        return h;
+    };
+    const auto tight = mutate(g.input, "gamma_f32(K + 2)", "gamma_f32(K + 1)");
+    check(reports(test(tight, e.code).tier1, "tier1.gamma_budget_exceeded"), "GEMM K+1 budget");
+    const auto strict = mutate(g.input, "bounded_reassoc", "strict_ieee");
+    check(!compile_unit(strict) && reports(test(strict, e.code).tier1, "tier1.fp_mode"), "strict GEMM reassociation");
+    auto code = replace_instruction(e, {0x48, 0x83, 0xc2, 24}, 3, 20);
+    check(reports(test(ir, code).tier2, "tier2.gemm_shape"), "wrong A panel step");
+    code = change_gemm_disp(e, [](const auto& x) { return x.vex && x.opc == 0x11 && x.m.disp == 32; }, 32, 64);
+    check(reports(test(ir, code).tier2, "tier2.c_rows"), "C row store past end");
+    code = replace_instruction(e, {0x83, 0xe0, 3}, 2, 1);
+    check(reports(test(ir, code).tier3, "tier3.ranking"), "wrong K cleanup mask");
+    for (uint8_t offset : {uint8_t(40), uint8_t(44)}) {
+        code = change_gemm_disp(e, [&](const auto& x) {
+            return hv::gemm::is_bcast_mem(x) && x.m.base == x64::RCX && x.m.disp == offset;
+        }, offset, uint8_t(offset ^ 4));
+        const auto h = test(ir, code);
+        check(reports(h.tier1, "tier1.gemm_accumulator") && reports(h.tier3, "tier3.oracle"), "missing alpha or beta");
+    }
+}
+
+void test_winner(const ExecutableUnit& u) {
+    constexpr size_t k = 259;
+    alignas(64) float a[6 * k], b[16 * k], c[96];
+    std::mt19937 rng(0x12616);
+    const auto random = [&] { return float(int(rng() % 20001) - 10000) / 10001.f; };
+    std::generate_n(a, 6 * k, random);
+    std::generate_n(b, 16 * k, random);
+    for (float beta : {0.f, 0.5f}) {
+        const float alpha = -0.875f;
+        std::fill_n(c, 96, beta ? 0.125f : std::numeric_limits<float>::quiet_NaN());
+        const abi::GemmMicroCtx ctx{a, b, c, k, 64, alpha, beta, beta ? 0ull : 1ull, 0};
+        check(ffi_call_gemm_micro_6x16_f32(u, ctx).has_value(), "winner micro-kernel call");
+        for (size_t i = 0; i < 96; ++i) {
+            double sum = 0, mag = 0;
+            float chain = 0;
+            for (size_t l = 0; l < k; ++l) {
+                const float x = a[l * 6 + i / 16], y = b[l * 16 + i % 16];
+                chain = std::fma(x, y, chain);
+                sum += double(x) * y;
+                mag += std::abs(double(x) * y);
+            }
+            chain *= alpha;
+            if (beta) chain = std::fma(beta, 0.125f, chain);
+            constexpr double ku = (k + 2) * 0x1p-24;
+            const double bound = ku / (1 - ku) * (std::abs(alpha) * mag + beta * 0.125);
+            check(same_f32(c[i], chain) && std::abs(c[i] - (alpha * sum + beta * 0.125)) <= bound, "winner FMA oracle and Higham bound");
+        }
+    }
+}
+
+SiliconPhysicsProfile test_silicon(const GemmFixture& g) {
+    auto p = require(probe_silicon());
+    check(p.l1d_bytes > 0 && p.l1d_bytes < p.l2_bytes && p.l2_bytes < p.l3_bytes &&
+          std::has_single_bit(p.cache_line_bytes), "cache topology");
+    check(p.p_cores > 0 && p.logical_cpus >= p.p_cores + p.e_cores && p.pinned_cpu >= 0, "core topology");
+    int cpu[4]{};
+    __cpuidex(cpu, 7, 0);
+    check(p.avx2 && p.fma3 && p.ymm_os_enabled && (p.xcr0 & 6) == 6 &&
+          p.bmi1 == bool(cpu[1] & 8) && p.bmi2 == bool(cpu[1] & 256) &&
+          p.avx512f_hw == bool(cpu[1] & 65536) && p.avx512_os_enabled == (p.avx512f_hw && (p.xcr0 & 0xe6) == 0xe6),
+          "CPUID and OS vector state");
+    check(p.fma_latency_cyc >= 2 && p.fma_latency_cyc <= 8 && p.peak_fma_flop_per_cyc > 8 &&
+          std::isfinite(p.peak_fma_flop_per_cyc), std::format("FMA latency {} peak {}", p.fma_latency_cyc, p.peak_fma_flop_per_cyc));
+    check(p.probe_units.size() == 4 && std::ranges::all_of(p.probe_units, [](const auto& q) {
+        return q.verified && q.inst_count && q.code_bytes && q.sha256_code.size() == 64;
+    }), "probe certificates");
+    check(p.load_bw_sweep.size() == 8 && std::ranges::all_of(p.load_bw_sweep, [](const auto& q) {
+        return q.bytes_per_cyc > 0 && q.gb_per_s > 0;
+    }), "bandwidth sweep");
+    check(p.gemm_mr == 6 && p.gemm_nr == 16 && p.gemm_mc && p.gemm_kc && p.gemm_nc &&
+          p.gemm_mc % 6 == 0 && p.gemm_nc % 16 == 0 && p.gemm_kc % 8 == 0, "GEMM blocking");
+    const auto pin = require(PcorePinGuard::pin());
+    const auto r = require(superopt_gemm_micro(p, g.input.ir));
+    check(r.candidates_total == 180 && r.candidates_evaluated + r.candidates_pruned == r.candidates_total &&
+          r.top_candidates.size() == r.live_k && size_t(r.winner_index) < r.top_candidates.size(), "superopt search coverage");
+    for (const auto& c : r.top_candidates)
+        check(c.live && c.verified && c.numerics_ok && c.sim_cyc_per_k >= c.lb_cyc_per_k &&
+              c.measured_flop_per_cyc > 0 && std::isfinite(c.measured_flop_per_cyc), "superopt validation");
+    const auto& w = r.top_candidates[size_t(r.winner_index)];
+    const auto& code = r.winner_kernel.code;
+    const auto cert = certify_unit(g.input.ir, code);
+    check(w.hybrid_checked && w.hybrid_verified && code == emit_gemm_micro_6x16_f32(r.winner).code &&
+          cert.verified && cert.cert_digest == r.winner_cert.cert_digest && verify_hybrid(g.input.ir, code, cert).verified,
+          "superopt winner binding");
+    test_winner(require(ExecutableUnit::load(code, cert, g.input.kind, 32)));
+    return p;
+}
+
+// Phase 1.2 review. Only the shipped kernel and the optimizer's normal
+// candidates run natively. All altered instruction streams stay in the verifiers.
+template<class Expect>
+void review_gemm_verification(const GemmFixture& g, Expect expect) {
+    const auto& e = g.entry;
+    const auto& ir = g.input.ir;
+    auto changed_ir = [&](std::string_view from, std::string_view to, const char* why) {
+        expect(!hybrid_accepts(mutate(g.input, from, to)), why);
+    };
+    changed_ir("real(alpha) * sum_real", "real(beta) * sum_real",
+               "jot_hybrid_verify.hpp:5690  Tier 1 accepts beta replacing alpha in the postcondition");
+    changed_ir("gamma_f32(K + 2) *", "gamma_f32(K + 2) * 0 *",
+               "jot_hybrid_verify.hpp:5690  Tier 1 accepts a zero error bound with a valid gamma factor");
+    changed_ir("fmul(%acc[0..11], broadcast(alpha))", "fmul(%acc[0..11], broadcast(beta))",
+               "jot_x64_encoder.hpp:1694  template and hybrid accept @wave scaling by beta instead of alpha");
+    changed_ir("A_panel:region<f32,6*K>", "A_panel:region<f32,5*K>",
+               "jot_hybrid_verify.hpp:5778  Tier 2 assumes 6*K A elements for a declared 5*K panel");
+    changed_ir("B_panel:region<f32,16*K>", "B_panel:region<f32,8*K>",
+               "jot_hybrid_verify.hpp:5778  Tier 2 assumes 16*K B elements for a declared 8*K panel");
+    changed_ir("C_tile:region_mut<f32,5*ldc+16>", "C_tile:region_mut<f32,4*ldc+16>",
+               "jot_hybrid_verify.hpp:5870  Tier 2 assumes a sixth C row absent from the declared region");
+    changed_ir("proof.size(ldc >= 16)", "proof.size(ldc >= 8)",
+               "jot_hybrid_verify.hpp:5868  Tier 2 assumes ldc >= 16 even when the IR allows overlapping rows");
+    changed_ir("proof.size(K <= u64_max / 64)", "proof.size(K <= u64_max / 32)",
+               "jot_hybrid_verify.hpp:5772  Tier 2 assumes the stronger K bound without an IR witness");
+    changed_ir("proof.terminates(steps = K)", "proof.terminates(steps = 1)",
+               "jot_hybrid_verify.hpp:5919  loop partition ignores a contradictory trip witness");
+
+    // Twelve distinct offsets alone do not imply twelve legal offsets.
+    const auto read = change_gemm_disp(e, [](const auto& x) {
+        return hv::gemm::is_fma231ps(x) && x.mem && x.reg == 15 && x.m.disp == 32;
+    }, 32, 64);
+    const auto panel = change_gemm_disp(e, [](const auto& x) {
+        return hv::gemm::is_load64(x, x64::RCX, 8) && x.reg == x64::R8;
+    }, 8, 0);
+    auto tier2 = [&](const Bytes& code, const char* why) {
+        const auto cert = certify_unit(ir, code);
+        if (!cert.verified) return expect(true, why);
+        const auto h = verify_hybrid(ir, code, cert);
+        check(!h.verified, "Tier 3 must also reject the invalid memory fixture");
+        expect(!h.tier2.pass, why);
+    };
+    tier2(read, "jot_hybrid_verify.hpp:5857  Tier 2 accepts a beta read past C row 5 (caught by Tier 3)");
+    tier2(panel, "jot_hybrid_verify.hpp:5757  Tier 2 accepts A as the B cursor (caught by Tier 3)");
+
+    // No oracle case exercises bit 6 of K. For K=64, all-ones panels,
+    // alpha=2, beta=0, the first half row would contain 64 instead of 128.
+    // The insertion is after the loop join and before either beta branch.
+    const auto& listing = e.cert.listing;
+    const auto mul = std::ranges::find_if(listing, [](const auto& i) { return i.mnemonic == "vmulps"; });
+    check(mul != listing.end() && mul->length < 128, "GEMM first alpha multiply");
+    CodeBuffer prefix;
+    Asm a(prefix);
+    a.test_ri32(x64::R9, 64);
+    prefix.bytes.insert(prefix.bytes.end(), {0x75, uint8_t(mul->length)});
+    auto conditional = e.code;
+    conditional.insert(conditional.begin() + std::ptrdiff_t(mul->offset), prefix.bytes.begin(), prefix.bytes.end());
+    expect(!hybrid_accepts(ir, conditional),
+           "jot_hybrid_verify.hpp:5657,5939  all tiers accept conditional omission of alpha at K=64");
+
+    // The Higham formula needs d*u < 1. This K is in the certified size domain.
+    constexpr uint64_t k = 1ull << 24;
+    const double gamma = superopt_detail::gamma_f32(double(k + 2));
+    expect(!e.hybrid.verified || (gamma > 0 && std::isfinite(gamma)),
+           "jot_hybrid_verify.hpp:5726  universal Higham claim includes K=2^24 with negative gamma(K+2)");
+}
+
+template<class Expect>
+void review_gemm_ffi(const GemmFixture& g, Expect expect) {
+    const MxcsrGuard guard;
+    _mm_setcsr(0x1f80);
+    const auto& u = g.unit;
+    GemmBuffers v;
+    abi::GemmMicroCtx ctx{v.a, v.b, v.c, 1, 64, 1, 0.5f, 1, 0};
+    auto micro = [&] { return ffi_call_gemm_micro_6x16_f32(u, ctx).has_value(); };
+    expect(!micro() || v.c[0] == 8.f,
+           "jot_runtime_win64.hpp:751  flags=1 silently drops beta=0.5 (6 instead of 8)");
+    ctx.flags = 0;
+    ctx.beta = 0;
+    v.c[0] = std::numeric_limits<float>::quiet_NaN();
+    expect(!micro() || v.c[0] == 6.f,
+           "jot_runtime_win64.hpp:751  flags=0 with beta=0 consumes NaN C");
+    ctx.flags = 1;
+    ctx.B_panel = ctx.A_panel;
+    expect(!micro(), "jot_runtime_win64.hpp:775  micro gate ignores the packed A/B disjointness requirement");
+    ctx.B_panel = v.b;
+    GemmWorkspace ws;
+    check(ws.reserve(96, 128), "workspace review allocation");
+    std::fill_n(ws.b(), 6, 2.f);
+    const auto alias = ffi_call_gemm_f32(u, 6, 16, 1, 1, ws.b(), 1, v.b, 16, 0, v.c, 16, 6, 1, 16, &ws);
+    expect(!alias || v.c[0] == 6.f,
+           "jot_runtime_win64.hpp:876,889  workspace B packing overwrites input A before use (9 instead of 6)");
+
+    // Verify the packed layout with a distinguishable second micro-panel.
+    // K=1 gives a six-float stride unless the packer inserts alignment padding.
+    std::fill_n(v.a + 6, 6, 7.f);
+    std::fill_n(ws.a(), 96, 0.f);
+    const auto packed = ffi_call_gemm_f32(u, 12, 16, 1, 1, v.a, 1, v.b, 16, 0, v.c, 16, 12, 8, 16, &ws);
+    check(packed && v.c[96] == 21.f, "second packed tile output");
+    const auto second = std::find(ws.a(), ws.a() + ws.a_capacity(), 7.f);
+    expect(second == ws.a() + ws.a_capacity() || uintptr_t(second) % 32 == 0,
+           "jot_runtime_win64.hpp:790,900  second K=1 A micro-panel starts at +24 despite proof.align(A_panel,32)");
+
+    // All operands are finite, and the exact, scaled answer is normal.
+    // Only the intermediate product is outside the binary32 normal range.
+    auto scaled = [&](float x, float alpha) {
+        v.a[0] = v.b[0] = x;
+        ctx.alpha = alpha;
+        const double ref = double(x) * x * alpha;
+        return !micro() || std::abs(double(v.c[0]) - ref) <= superopt_detail::gamma_f32(3) * ref;
+    };
+    expect(scaled(0x1p-80f, 0x1p80f),
+           "jot_hybrid_verify.hpp:5686  intermediate underflow violates gamma(3) for a normal 2^-80 result");
+    expect(scaled(0x1p80f, 0x1p-80f),
+           "jot_hybrid_verify.hpp:5686  intermediate overflow violates gamma(3) for a normal 2^80 result");
+
+    ctx.alpha = 1;
+    v.a[0] = std::numeric_limits<float>::denorm_min();
+    v.b[0] = 1;
+    _mm_setcsr(0x9fc0);
+    const bool ran = micro();
+    _mm_setcsr(0x1f80);
+    expect(!ran || std::bit_cast<uint32_t>(v.c[0]) == 1,
+           "jot_runtime_win64.hpp:746  micro gate accepts FTZ/DAZ despite ftz_daz=off, loses a subnormal");
+}
+
+template<class Expect>
+void review_frame_cache(const GemmFixture& g, Expect expect) {
+    // A 4-byte load at [44,48) is entirely within the 16-byte scratch area.
+    expect(verify_machine_code(test_frame({0x8b, 0x44, 0x24, 44}), {}, true).verified,
+           "jot_tcb.hpp:1254  a valid final dword in scratch is counted as an 8-byte access");
+    const auto& e = g.entry;
+    expect(!ExecutableUnit::load(e.code, e.cert, KernelAbi::ProbeFmaThroughput, 32),
+           "jot_runtime_win64.hpp:74  loader accepts the GEMM certificate under a probe ABI tag");
+    const TempCache temp;
+    ProofCache cache(temp.path);
+    auto wrong = e;
+    wrong.abi = uint32_t(KernelAbi::ProbeFmaThroughput);
+    const auto hit = cache.put(wrong) ? cache.get(wrong.key, wrong.ir_root) : std::nullopt;
+    expect(!hit || hit->abi == e.abi, "jot_cache.hpp:584  v3 cache returns GEMM code tagged as a probe");
+
+    // A freshly computed binding digest authenticates no proof. Keep the code
+    // identical and change only the IR to a budget independently rejected above.
+    const auto tight = mutate(g.input, "gamma_f32(K + 2)", "gamma_f32(K + 1)");
+    auto other = e;
+    other.ir_root = merkle_root(tight);
+    other.key = ProofCache::cache_key(other.ir_root);
+    other.cert = certify_unit(tight, e.code);
+    other.hybrid.sha256_ir = other.ir_root;
+    other.hybrid.cert_digest = other.cert.cert_digest;
+    other.hybrid.report_digest = hybrid_report_digest(other.hybrid);
+    const auto reused = cache.put(other) ? cache.get(other.key, other.ir_root) : std::nullopt;
+    expect(!reused || !reused->hybrid.verified || reused->cert.cert_digest != other.cert.cert_digest || reused->code != e.code,
+           "jot_cache.hpp:594 / jot_main.cpp:510  rehashed stale proof of K+1 survives cache and fresh TCB binding");
+}
+
+template<class Expect>
+void review_physics(const GemmFixture& g, const SiliconPhysicsProfile& profile, Expect expect) {
+    SiliconPhysicsProfile small;
+    small.l1d_bytes = 16 * 1024;
+    small.l2_bytes = 128 * 1024;
+    derive_gemm_blocking(small);
+    expect(small.gemm_kc * 88 <= small.l1d_bytes / 2 || !small.blocking_rationale.contains("<= 50% L1D"),
+           "jot_silicon_probe.hpp:295  16 KiB L1D yields 11264 bytes claimed to fit in 8192");
+    const CycleTimer timer;
+    SuperoptOptions opt;
+    opt.live_k = 1;
+    opt.timer = &timer;
+    opt.samples = 1;
+    opt.kc = 0;
+    expect(!superopt_gemm_micro(profile, g.input.ir, opt), "jot_superopt.hpp:524  kc=0 yields a winner with no K work");
+    opt.kc = 256;
+    opt.calls_per_sample = 0;
+    expect(!superopt_gemm_micro(profile, g.input.ir, opt), "jot_superopt.hpp:523  zero calls per sample yields a winner");
+    opt.calls_per_sample = 1;
+    opt.samples = 0;
+    expect(!superopt_gemm_micro(profile, g.input.ir, opt), "jot_superopt.hpp:520  zero timing samples yields a winner");
+}
+
 // Additional findings from the independent source review. Run with --review
 // to check them in one pass, without executing any candidate bytes.
-bool review_checks(const Example& dot, const Example& filter, std::span<const Example> lowerings, const WaveSuite& w) {
-    unsigned failures = 0;
+bool review_checks(const Example& dot, const Example& filter, std::span<const Example> lowerings, const WaveSuite& w,
+                   const GemmFixture& gemm, const SiliconPhysicsProfile& profile) {
+    unsigned failures = 0, checks = 0;
     auto expect = [&](bool ok, const char* what) {
+        ++checks;
         if (!ok) {
             ++failures;
             std::printf("[review] FAIL  %s\n", what);
@@ -1556,8 +2146,16 @@ bool review_checks(const Example& dot, const Example& filter, std::span<const Ex
 
     auto arena = require(LockedArena::create(4096));
     expect(arena.alloc<float>(SIZE_MAX / sizeof(float) + 1) == nullptr, "arena allocation size wraps to zero");
-    failures += phase1_review_checks(w);
-    std::printf("[review] %u failures\n", failures);
+    failures += phase1_review_checks(w, checks);
+    std::printf("[review] prior checks: %u passed, %u failed\n", checks - failures, failures);
+    const unsigned prior = checks, old_failures = failures;
+    review_frame_cache(gemm, expect);
+    review_gemm_verification(gemm, expect);
+    review_gemm_ffi(gemm, expect);
+    review_physics(gemm, profile, expect);
+    const auto failed = failures - old_failures;
+    std::printf("[review] Phase 1.2: %u passed, %u failed\n", checks - prior - failed, failed);
+    std::printf("[review] total: %u passed, %u failed\n", checks - failures, failures);
     return failures == 0;
 }
 }  // namespace
@@ -1590,35 +2188,45 @@ int main(int argc, char** argv) {
         test_codec(dot);
         for (const Example& f : filters) test_codec(f);
         test_bad_binary();
-        std::puts("[1/11] PASS  IR codec, Merkle roots, SHA-256 and 4096 guarded decoder inputs");
+        std::puts("[1/13] PASS  IR codec, Merkle roots, SHA-256 and 4096 guarded decoder inputs");
         test_bad_code();
         test_decoder_buffers();
         const ExecutableUnit dot_unit = test_unit(dot);
         std::vector<ExecutableUnit> filter_units;
         for (const Example& f : filters) filter_units.push_back(test_unit(f));
-        std::puts("[2/11] PASS  validators, certificates, RX mappings and 8192 guarded decoder inputs (4 filter lowerings)");
+        std::puts("[2/13] PASS  validators, certificates, RX mappings and 8192 guarded decoder inputs (4 filter lowerings)");
         for (const auto& u : filter_units) test_guard_pages(Kernels{dot_unit, u});
-        std::puts("[3/11] PASS  PAGE_NOACCESS, canaries, 510 vector and tail masks, FFI gates");
+        std::puts("[3/13] PASS  PAGE_NOACCESS, canaries, 510 vector and tail masks, FFI gates");
         for (const auto& u : filter_units) test_ieee(Kernels{dot_unit, u});
-        std::puts("[4/11] PASS  IEEE-754, condition-scaled dot bounds and bit-exact stable filtering");
+        std::puts("[4/13] PASS  IEEE-754, condition-scaled dot bounds and bit-exact stable filtering");
         for (const auto& u : filter_units) test_abi(Kernels{dot_unit, u});
-        std::puts("[5/11] PASS  Win64 nonvolatile registers and MXCSR (every AOT regime entry)");
+        std::puts("[5/13] PASS  Win64 nonvolatile registers and MXCSR (every AOT regime entry)");
         static constexpr const char* kNames[] = {"aot_default", "v01", "c1", "a1"};
         for (size_t i = 0; i < filter_units.size(); ++i) test_regime_boundaries(filter_units[i], kNames[i]);
-        std::puts("[6/11] PASS  AOT regime boundaries: 15 N x out%64 in {0,32} x 6 selectivity patterns, PAGE_NOACCESS");
+        std::puts("[6/13] PASS  AOT regime boundaries: 15 N x out%64 in {0,32} x 6 selectivity patterns, PAGE_NOACCESS");
         test_vsib();
         const WaveSuite wave;
-        std::puts("[7/11] PASS  VSIB, four @wave examples, TCB, hybrid verification and RX loading");
+        std::puts("[7/13] PASS  VSIB, four @wave examples, TCB, hybrid verification and RX loading");
         test_wave_dense(wave);
-        std::puts("[8/11] PASS  dense @wave kernels, guard pages, IEEE-754, FFI, Win64 registers and MXCSR");
+        std::puts("[8/13] PASS  dense @wave kernels, guard pages, IEEE-754, FFI, Win64 registers and MXCSR");
         test_spmv(wave.spmv.unit);
-        std::puts("[9/11] PASS  sealed CSR, guarded SpMV rows 0..35, accuracy, immutability and ABI");
+        std::puts("[9/13] PASS  sealed CSR, guarded SpMV rows 0..35, accuracy, immutability and ABI");
         test_sat_bv();
         test_hybrid_rejections(wave);
-        std::puts("[10/11] PASS  SAT models, pigeonholes, BV proofs and counterexamples, Tier 1/2/3 rejections");
+        std::puts("[10/13] PASS  SAT models, pigeonholes, BV proofs and counterexamples, Tier 1/2/3 rejections");
         test_cache(wave);
-        std::puts("[11/11] PASS  proof cache reload, corruption recovery and LRU quota");
-        if (review && !review_checks(dot, filter, filters, wave)) return 1;
+        std::puts("[11/13] PASS  proof cache reload, corruption recovery and LRU quota");
+        const GemmFixture gemm;
+        test_frame_grammar();
+        test_frame_binding(gemm);
+        test_probe_abi();
+        std::puts("[12/13] PASS  abi.spill_frame, certificate and cache binding, three Win64 probe ABIs");
+        check_gemm_grid(gemm.unit);
+        test_gemm_gates(gemm.unit);
+        test_gemm_hybrid(gemm);
+        const auto profile = test_silicon(gemm);
+        std::puts("[13/13] PASS  guarded GEMM, hybrid mutations, silicon probes and superopt winner");
+        if (review && !review_checks(dot, filter, filters, wave, gemm, profile)) return 1;
         return 0;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "FAIL  %s\n", e.what());
