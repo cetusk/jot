@@ -1,0 +1,53 @@
+@unit axpy_f32_aot
+@cap.grant(none)
+@axiom spec(N:u64, X:region<f32,N>, Y:region_mut<f32,N>, alpha:f32) -> void {
+  fp.mode(strict_ieee, ftz_daz=off)
+  axiom.grounding(dim: X -> Y, linearity: spec(N,X,Y,a) == a*X + Y, oracle: spec(0,X,Y,a) == Y)
+  req region.disjoint(X, Y)
+  req proof.align(X, 32)
+  req proof.align(Y, 32)
+  req proof.size(N <= u64_max / 4)
+  ensures forall(i in 0..N: Y'[i] == fma(alpha, X[i], Y[i]))
+  ensures writes(Y)
+  ensures fenced(writes(Y)) before return
+}
+@topology topo(N, X, Y, alpha) {
+  tier.residency(X, l1_stream)
+  tier.residency(Y, nt_bypass)
+  layout.synthesize(X, contiguous<align=32>)
+  layout.synthesize(Y, contiguous<align=32>)
+  core.pin(pcore, efficiency_class > 0)
+}
+@wave pipe<W=8>(N, X, Y, alpha) verifies_algebraic(spec) {
+  %va:v<8,f32> = splat<8,f32>(alpha)
+  regime.aot(N) {
+    regime(N <= 4096, l1_direct)
+    regime(4096 < N <= 2097152, prefetch_t0(X | Y, %i + 128))
+    regime(2097152 < N, nt_stream(Y))
+  }
+  wave.loop iv(%i = 0 .. align_down(N, 4*W) step 4*W) unroll(4) {
+    proof.terminates(steps = N / (4*W))
+    proof.affine_bounds(%i + 4*W - 1 < N)
+    hint.prefetch_t0(X | Y, %i + 128) when(regime == 1 and %i + 4*W + 144 <= N) {
+      proof.affine_bounds(%i + 143 < N)
+    }
+    store_tile4(Y, %i, ffma(%va, load_tile4(X, %i), load_tile4(Y, %i))) nt_when(regime == 2)
+  }
+  wave.loop iv(%j = align_down(N, 4*W) .. align_down(N, W) step W) {
+    proof.terminates(steps = (N mod (4*W)) / W)
+    proof.affine_bounds(%j + W - 1 < N)
+    store(Y, %j, ffma(%va, load(X, %j), load(Y, %j)))
+  }
+  %m:mask<W> = lane_lt(iota<W>, N mod W)
+  proof.affine_bounds(masked(%m, align_down(N, W) + lane) < N)
+  masked_store(Y, align_down(N, W), %m, ffma(%va, masked_load(X, align_down(N, W), %m), masked_load(Y, align_down(N, W), %m)))
+  fence.store(Y)
+  wave.return_void
+}
+@silicon[x86_64.avx2_golden_cove] lowers(pipe<W=8>) verifies_hybrid(spec) {
+  abi.reg_graph in(N=>rcx, X=>rdx, Y=>r8, ctx=>r9) out(none) clobber(rax, rcx, rdx, r8, r9, r10, r11, ymm0..ymm5) preserve(win64_nonvolatile)
+  code.dsb_align(64)
+  uop.template(axpy_f32.aot_regime_nt)
+  uop.port_bind(loop32: 4 x load(P2|P3), 4 x fma_load(P01 + P2|P3), 4 x store(P4|P9, P7|P8), prefetcht0 x2 in regime 1, vmovntps(WC buffers) in regime 2, sub+sub(P15), fused_dec_jnz(P06))
+  proof.hazard_free(no_syscall, no_rowhammer, no_evex, no_indirect_branch, vzeroupper_before_ret, wx_cfi, sfence_before_ret)
+}

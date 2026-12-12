@@ -27,6 +27,11 @@
 //     every ret must be immediately preceded by vzeroupper/vzeroall and must not itself
 //     be a branch target
 //   * empty code, or code whose final instruction is not ret
+//   * non-temporal stores (Phase 2, vmovntps m256, ymm only) are weakly ordered: when a unit
+//     contains one, every ret must be reached through `sfence; vzeroupper; ret` (leaf units) or
+//     an `sfence` immediately before the epilogue head (spill-frame units), and no branch may
+//     target an instruction after the sfence (abi.sfence_missing / abi.sfence_bypass). The
+//     IR must declare tier.residency(<region_mut>, nt_bypass) (abi.nt_undeclared otherwise).
 //   * unknown, malformed, truncated, over-long (>15B) or #UD encodings
 //
 // Spill-frame units (Phase 1.2; IR declares abi.spill_frame(save_gpr=[..], save_xmm=[..],
@@ -89,6 +94,8 @@ struct IrContract {
     uint16_t spill_save_gprs = 0;    // bitmask of saved Win64 callee-saved GPRs (rbx, rbp, rsi, rdi, r12..r15)
     uint16_t spill_save_xmms = 0;    // bitmask of saved Win64 callee-saved XMMs (xmm6..xmm15)
     uint32_t spill_scratch_bytes = 0;
+    // Phase 2: @topology tier.residency(<region_mut>, nt_bypass) witnesses (non-temporal stores)
+    std::vector<std::string> nt_bypass_regions;
 };
 
 // Win64 callee-saved GPRs a spill frame may save (rsp is never one of them).
@@ -631,6 +638,35 @@ inline IrCheckResult verify_ir(const UnitIR& ir) {
     // ---- @topology --------------------------------------------------------------------
     if (const Directive* t = ir.find("topology")) {
         if (!t->has_block || t->body.empty()) add("ir.topology", "@topology", "@topology requires a non-empty block");
+        // Phase 2: tier.residency(R, nt_bypass) licenses non-temporal (cache-bypassing) stores to R.
+        // R must be a writable region parameter of this unit.
+        for (const Stmt& s : t->body) {
+            auto c = parse_call(s.head);
+            if (!c || c->name != "tier.residency" || c->args.size() != 2 || c->args[1] != "nt_bypass") continue;
+            const Directive* ax = ir.find("axiom");
+            bool is_mut = false;
+            if (ax) {
+                const std::string_view hdr = ax->header;
+                const size_t arrow = hdr.rfind(" -> ");
+                if (auto sig = parse_call(arrow == std::string_view::npos ? hdr : hdr.substr(0, arrow), true)) {
+                    for (const std::string& p : sig->args) {
+                        const size_t colon = p.find(':');
+                        if (colon == std::string::npos) continue;
+                        if (trim(std::string_view(p).substr(0, colon)) == c->args[0] &&
+                            starts_with(trim(std::string_view(p).substr(colon + 1)), "region_mut<")) {
+                            is_mut = true;
+                        }
+                    }
+                }
+            }
+            if (!is_mut) {
+                add("ir.nt_bypass", "@topology: " + s.head.substr(0, 48),
+                    std::format("tier.residency({}, nt_bypass) must name a region_mut<...> parameter", c->args[0]));
+            } else if (std::find(res.contract.nt_bypass_regions.begin(), res.contract.nt_bypass_regions.end(), c->args[0]) ==
+                       res.contract.nt_bypass_regions.end()) {
+                res.contract.nt_bypass_regions.push_back(c->args[0]);
+            }
+        }
     }
 
     // ---- @wave: every wave.loop carries proof.terminates + proof.affine_bounds --------
@@ -825,6 +861,9 @@ struct VerificationCertificate {
     uint16_t saved_gprs = 0;   // bitmask of callee-saved GPRs pushed by the canonical prologue
     uint16_t saved_xmms = 0;   // bitmask of xmm6..xmm15 saved to [rsp + 16*slot]
     uint32_t frame_bytes = 0;  // `sub rsp, frame_bytes` (0: no sub / add)
+    // Phase 2: the unit contains weakly-ordered non-temporal stores (vmovntps); every exit is
+    // fenced by sfence (enforced by verify_machine_code).
+    bool uses_nt_stores = false;
     bool verified = false;
     std::vector<Diagnostic> diagnostics;
     std::vector<DecodedInst> listing;  // the TCB's own decode (for provenance cross-check)
@@ -833,7 +872,7 @@ struct VerificationCertificate {
 
 inline Digest compute_cert_digest(const VerificationCertificate& c) {
     Sha256 h;
-    h.update("JOT-CERT/3");
+    h.update("JOT-CERT/4");
     h.update(c.sha256_code);
     h.update(c.sha256_ir);
     h.update_u64(c.code_size);
@@ -843,6 +882,7 @@ inline Digest compute_cert_digest(const VerificationCertificate& c) {
     h.update_u8(c.uses_spill_frame ? 1 : 0);
     h.update_u32(uint32_t(c.saved_gprs) | (uint32_t(c.saved_xmms) << 16));
     h.update_u32(c.frame_bytes);
+    h.update_u8(c.uses_nt_stores ? 1 : 0);
     h.update_u8(c.verified ? 1 : 0);
     h.update_u32(static_cast<uint32_t>(c.diagnostics.size()));
     for (const Diagnostic& d : c.diagnostics) {
@@ -900,6 +940,9 @@ inline constexpr VexOp kVexOps[] = {
     {1, 1, 0x29, kLany, kWany, Vec, None, Vec, kAnyRm, false, false, 0, "vmovapd", nullptr},
     {1, 1, 0x6F, kLany, kWany, Vec, None, Vec, kAnyRm, false, false, 0, "vmovdqa", nullptr},
     {1, 1, 0x7F, kLany, kWany, Vec, None, Vec, kAnyRm, false, false, 0, "vmovdqa", nullptr},
+    // Phase 2: vmovntps m256, ymm (VEX.256.0F.WIG 2B /r; restricted to L=1, W=0, memory destination).
+    // Weakly ordered: the sfence-before-every-exit invariant is enforced by verify_machine_code().
+    {1, 0, 0x2B, kL1, kW0, Vec, None, Vec, kMemRm, false, false, 0, "vmovntps", nullptr},
     {1, 2, 0x6F, kLany, kWany, Vec, None, Vec, kAnyRm, false, false, 0, "vmovdqu", nullptr},
     {1, 2, 0x7F, kLany, kWany, Vec, None, Vec, kAnyRm, false, false, 0, "vmovdqu", nullptr},
     // vmovss (VEX.LIG.F3.0F.WIG 10/11): register form merges through VEX.vvvv; the memory
@@ -1060,6 +1103,7 @@ struct InstInfo {
     int8_t rm_reg = -1;            // register-form r/m (incl. REX.B / VEX.B)
     bool has_imm = false;
     int64_t imm = 0;               // sign-extended immediate
+    bool sfence = false;           // 0F AE F8 (store fence)
 };
 
 class Decoder {
@@ -1075,6 +1119,7 @@ public:
     bool fatal = false;
     bool ymm_used = false;
     bool writes_mem = false;
+    bool nt_stores_used = false;   // vmovntps decoded (weakly-ordered stores: sfence invariant applies)
     uint16_t used_gprs = 0;
     uint16_t used_vecs = 0;
 
@@ -1428,10 +1473,11 @@ private:
         if (scalar_move_mem && vvvv != 0) {
             return reject("decode.ud", std::format("#UD: {} memory form requires VEX.vvvv=1111b", cur_.mnemonic));
         }
-        // Track VEX memory stores (vmovups/d 0x11, vmovaps/d 0x29, vmovdqa/u 0x7F, vmovd/q 0x7E, vmaskmov* 0x2E/2F/8E,
+        // Track VEX memory stores (vmovups/d 0x11, vmovaps/d 0x29, vmovntps 0x2B, vmovdqa/u 0x7F, vmovd/q 0x7E, vmaskmov* 0x2E/2F/8E,
         // vextractf128/vextracti128 map 3 0x19/0x39).
         ci_.modrm_reg = int8_t(m.reg);
-        if (m.is_mem && ((map == 1 && (opc == 0x11 || opc == 0x29 || opc == 0x7E || opc == 0x7F)) ||
+        if (m.is_mem && map == 1 && opc == 0x2B) nt_stores_used = true;  // vmovntps (memory-only entry)
+        if (m.is_mem && ((map == 1 && (opc == 0x11 || opc == 0x29 || opc == 0x2B || opc == 0x7E || opc == 0x7F)) ||
                          (map == 2 && (opc == 0x2E || opc == 0x2F || opc == 0x8E)) ||
                          (map == 3 && (opc == 0x19 || opc == 0x39)))) {
             writes_mem = true;
@@ -1577,7 +1623,10 @@ private:
                         if (o66 || f2 || f3) return reject("decode.unknown_opcode", "prefixed 0F AE register form is outside the subset");
                         if (digit == 5) cur_.mnemonic = "lfence";
                         else if (digit == 6) cur_.mnemonic = "mfence";
-                        else if (digit == 7) cur_.mnemonic = "sfence";
+                        else if (digit == 7) {
+                            cur_.mnemonic = "sfence";
+                            ci_.sfence = (mb & 7u) == 0;  // canonical 0F AE F8 only counts as the fence
+                        }
                         else return reject("decode.unknown_opcode", std::format("0F AE /{} register form is outside the subset", digit));
                     } else if (digit == 7) {
                         cur_.mnemonic = o66 ? "clflushopt" : "clflush";
@@ -1824,6 +1873,7 @@ inline void verify_spill_frame(const Decoder& dec, VerificationCertificate& cert
     // ---- (2) canonical epilogue before EVERY ret ------------------------------------
     std::vector<uint8_t> role(n, 0);  // 0 body, 1 prologue, 2 epilogue head, 3 epilogue interior
     for (size_t i = 0; i < prologue_end; ++i) role[i] = 1;
+    std::vector<size_t> epilogue_heads;  // canonical epilogues (Phase 2 sfence invariant)
     for (size_t r = 0; r < n; ++r) {
         if (L[r].flow != Flow::Ret) continue;
         int64_t j = int64_t(r) - 1;
@@ -1878,11 +1928,31 @@ inline void verify_spill_frame(const Decoder& dec, VerificationCertificate& cert
             if (role[e] != 0) add("abi.spill_epilogue", e, "instruction belongs to two epilogues");
             role[e] = e == start ? 2 : 3;
         }
+        epilogue_heads.push_back(start);
+    }
+
+    // ---- (2b) Phase 2: weakly-ordered non-temporal stores need sfence before the epilogue ----
+    std::map<int64_t, size_t> index_of;
+    for (size_t i = 0; i < n; ++i) index_of[int64_t(L[i].offset)] = i;
+    if (dec.nt_stores_used) {
+        for (size_t h : epilogue_heads) {
+            if (h == 0 || h - 1 < prologue_end || !I[h - 1].sfence) {
+                add("abi.sfence_missing", h,
+                    "non-temporal stores are live: sfence (0F AE F8) must immediately precede the epilogue head");
+            }
+            if (targets.count(int64_t(L[h].offset))) {
+                add("abi.sfence_bypass", h, "a branch targets the epilogue head, bypassing the sfence before it");
+            }
+        }
+        for (int64_t t : targets) {  // nothing after an epilogue head may be a target either (role 3 below)
+            const auto it = index_of.find(t);
+            if (it != index_of.end() && role[it->second] == 3) {
+                add("abi.sfence_bypass", it->second, "a branch targets the interior of a fenced epilogue");
+            }
+        }
     }
 
     // ---- (3) control flow: never into the prologue or the interior of an epilogue ---
-    std::map<int64_t, size_t> index_of;
-    for (size_t i = 0; i < n; ++i) index_of[int64_t(L[i].offset)] = i;
     for (int64_t t : targets) {
         const auto it = index_of.find(t);
         if (it == index_of.end()) continue;
@@ -1943,6 +2013,7 @@ inline VerificationCertificate verify_machine_code(std::span<const uint8_t> code
 
     Decoder dec(code, allow_spill_frame);
     dec.run();
+    cert.uses_nt_stores = dec.nt_stores_used;
     cert.diagnostics = std::move(dec.diags);
     cert.listing = std::move(dec.insts);
     cert.inst_count = cert.listing.size();
@@ -1988,6 +2059,28 @@ inline VerificationCertificate verify_machine_code(std::span<const uint8_t> code
                 }
                 if (targets.count(static_cast<int64_t>(i.offset))) {
                     add("abi.vzeroupper_bypass", where, "a branch targets ret directly, bypassing vzeroupper");
+                }
+            }
+        }
+        // Phase 2: non-temporal stores are weakly ordered. Every exit must be the straight-line
+        // sequence `sfence; vzeroupper; ret` (`sfence; ret` without 256-bit state), and no branch
+        // may land after the sfence (on the vzeroupper or on the ret).
+        if (!allow_spill_frame && dec.nt_stores_used) {
+            const auto& L = cert.listing;
+            for (size_t k = 0; k < L.size(); ++k) {
+                if (L[k].flow != Flow::Ret) continue;
+                const std::string where = std::format("pc=0x{:04x}", L[k].offset);
+                const size_t gap = dec.ymm_used ? 2 : 1;  // instructions between sfence and ret
+                if (k < gap || !dec.info[k - gap].sfence || (gap == 2 && !L[k - 1].clears_upper)) {
+                    add("abi.sfence_missing", where,
+                        dec.ymm_used ? "non-temporal stores are live: ret must be preceded by sfence; vzeroupper"
+                                     : "non-temporal stores are live: ret must be immediately preceded by sfence");
+                }
+                for (size_t j = k + 1 - std::min(k + 1, gap); j <= k; ++j) {
+                    if (targets.count(static_cast<int64_t>(L[j].offset))) {
+                        add("abi.sfence_bypass", std::format("pc=0x{:04x}", L[j].offset),
+                            std::format("a branch targets {} after the sfence, bypassing the store fence", L[j].mnemonic));
+                    }
                 }
             }
         }
@@ -2040,6 +2133,12 @@ inline VerificationCertificate certify_unit(const UnitIR& ir, std::span<const ui
                                    std::format("machine code uses xmm/ymm{} which is not declared in abi.reg_graph", r)});
                 }
             }
+        }
+        if (cert.uses_nt_stores && irc.contract.nt_bypass_regions.empty()) {
+            cert.diagnostics.push_back(
+                Diagnostic{"abi.nt_undeclared", "@topology",
+                           "machine code uses non-temporal stores (vmovntps), but @topology declares no "
+                           "tier.residency(<region_mut>, nt_bypass)"});
         }
         if (cert.writes_memory && !irc.contract.has_mut_region) {
             cert.diagnostics.push_back(

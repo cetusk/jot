@@ -14,6 +14,8 @@
 //         filter_gt_f32.lut_vpermps.a1_l1d_staging       A1: 4 KiB out-suffix staging + vmovaps flush
 //         filter_gt_f32.lut_vpermps.aot_regime           v0.1.1 default: bake-off winner plan
 //       probe_add_chain      (rcx=iters, rdx=addend)            -> rax  (runtime clock probe)
+//       axpy_f32_aot         (rcx=N, rdx=X, r8=Y, r9=&KernelCtx) -> void  (Phase 2, three AOT cache
+//                            regimes incl. vmovntps DRAM streaming; exits through sfence; vzeroupper; ret)
 //   * compile_unit(UnitIR): selects the template named by `uop.template(...)` in the
 //     @silicon block, checks that the IR's abi.reg_graph matches the template exactly,
 //     and honours code.dsb_align(32|64).
@@ -352,6 +354,10 @@ public:
         b_.inst(std::format("vmovaps {}, ymm{}", x64::mem_text(m), s));
         b_.vex(1, 0, false, true, 0x29, s, 0, RM::m(m));
     }
+    void vmovntps_store(Mem m, uint8_t s) {  // VEX.256.0F 2B /r (32B-aligned non-temporal store, #GP otherwise)
+        b_.inst(std::format("vmovntps {}, ymm{}", x64::mem_text(m), s));
+        b_.vex(1, 0, false, true, 0x2B, s, 0, RM::m(m));
+    }
     void vmovups_store(Mem m, uint8_t s) {
         b_.inst(std::format("vmovups {}, ymm{}", x64::mem_text(m), s));
         b_.vex(1, 0, false, true, 0x11, s, 0, RM::m(m));
@@ -574,6 +580,12 @@ public:
     void ret() {
         b_.inst("ret");
         b_.u8(0xC3);
+    }
+    void sfence() {  // 0F AE F8: orders every earlier (incl. non-temporal) store before later stores
+        b_.inst("sfence");
+        b_.u8(0x0F);
+        b_.u8(0xAE);
+        b_.u8(0xF8);
     }
 
     // ---- Phase 1 generic @wave lowering helpers (GPR) ---------------------------------------
@@ -1667,6 +1679,225 @@ inline CompiledKernel probe_load_bw(size_t loop_align = 64) {
     return k;
 }
 
+// =====================================================================================
+// Phase 2: axpy_f32 AOT cache-regime multi-versioning with non-temporal streaming stores
+// =====================================================================================
+// Same ABI and register contract as the template-free axpy_f32 unit (kAxpyAotAbi):
+//   rcx = N, rdx = X (32B aligned), r8 = Y (32B aligned), r9 = &KernelCtx{rodata@0, N@8, X@16,
+//   Y@24, alpha@32}. Volatile-only leaf, zero stack traffic: GP {rax, rcx, rdx, r8..r11},
+//   vector {ymm0..ymm5}. Y[i] = fma(alpha, X[i], Y[i]) with ONE rounding per element
+//   (vfmadd231ps acc = Y, a = broadcast(alpha), src = X): bit-identical to std::fma.
+//
+// One unsigned compare chain on N selects the regime (AOT thresholds); every regime consumes
+// whole 32-float blocks, so rcx keeps N mod 32 invariant and all paths converge on a shared
+// 1x (8-float) cleanup and a vmaskmovps masked tail:
+//
+//   L1       N <= 4096              4x unrolled vmovaps load / vfmadd231ps / vmovaps store
+//   L2/L3    4096 < N <= 2097152    same + prefetcht0 [X + 512] / [Y + 512] for the first
+//                                   (N - 144) / 32 blocks: every prefetched line lies strictly
+//                                   inside X[0..N) / Y[0..N) (i + 32 + 144 <= N), the remaining
+//                                   blocks run through the L1 loop
+//   DRAM     N > 2097152            4x unrolled with vmovntps streaming stores to Y (RFO-free,
+//                                   tier.residency(Y, nt_bypass)); then the shared cleanup
+//
+// Exit: every path (including the N == 0 fast exit) enters `sfence; vzeroupper; ret` at the
+// sfence, so weakly-ordered non-temporal stores are globally visible before the caller resumes.
+inline constexpr std::string_view kAxpyAotTemplate = "axpy_f32.aot_regime_nt";
+inline constexpr std::string_view kAxpyAotAbi =
+    "abi.reg_graph in(N=>rcx, X=>rdx, Y=>r8, ctx=>r9) out(none) clobber(rax, rcx, rdx, r8, r9, r10, r11, ymm0..ymm5) "
+    "preserve(win64_nonvolatile)";
+inline constexpr uint64_t kAxpyAotL1MaxN = 4096;        // X + Y = 32 KiB fit the 48 KiB L1D
+inline constexpr uint64_t kAxpyAotL2MaxN = 2097152;     // 8 MiB per vector: above it, stream Y to DRAM
+inline constexpr int32_t kAxpyAotPrefetchBytes = 512;   // 128 floats ahead
+inline constexpr int32_t kAxpyAotPrefetchSlack = 144;   // floats kept out of the prefetch loop
+inline constexpr int32_t kAxpyAotAlphaOffset = abi::kCtxArgOffset + 3 * 8;  // KernelCtx.arg[3]
+inline constexpr std::string_view kAxpyAotWaveHeader = "pipe<W=8>(N, X, Y, alpha) verifies_algebraic(spec)";
+inline constexpr std::string_view kAxpyAotWave =
+    "%va:v<8,f32> = splat<8,f32>(alpha)\n"
+    "regime.aot(N) {\n"
+    "  regime(N <= 4096, l1_direct)\n"
+    "  regime(4096 < N <= 2097152, prefetch_t0(X | Y, %i + 128))\n"
+    "  regime(2097152 < N, nt_stream(Y))\n"
+    "}\n"
+    "wave.loop iv(%i = 0 .. align_down(N, 4*W) step 4*W) unroll(4) {\n"
+    "  proof.terminates(steps = N / (4*W))\n"
+    "  proof.affine_bounds(%i + 4*W - 1 < N)\n"
+    "  hint.prefetch_t0(X | Y, %i + 128) when(regime == 1 and %i + 4*W + 144 <= N) {\n"
+    "    proof.affine_bounds(%i + 143 < N)\n"
+    "  }\n"
+    "  store_tile4(Y, %i, ffma(%va, load_tile4(X, %i), load_tile4(Y, %i))) nt_when(regime == 2)\n"
+    "}\n"
+    "wave.loop iv(%j = align_down(N, 4*W) .. align_down(N, W) step W) {\n"
+    "  proof.terminates(steps = (N mod (4*W)) / W)\n"
+    "  proof.affine_bounds(%j + W - 1 < N)\n"
+    "  store(Y, %j, ffma(%va, load(X, %j), load(Y, %j)))\n"
+    "}\n"
+    "%m:mask<W> = lane_lt(iota<W>, N mod W)\n"
+    "proof.affine_bounds(masked(%m, align_down(N, W) + lane) < N)\n"
+    "masked_store(Y, align_down(N, W), %m, ffma(%va, masked_load(X, align_down(N, W), %m), masked_load(Y, align_down(N, W), %m)))\n"
+    "fence.store(Y)\n"
+    "wave.return_void\n";
+
+// One 32-float block: Y[i..i+32) = fma(alpha, X[i..i+32), Y[i..i+32)). nt: vmovntps stores.
+inline void emit_axpy_block32(CodeBuffer& b, Asm& a, bool nt, bool prefetch, CodeBuffer::Label loop) {
+    using namespace x64;
+    if (prefetch) {
+        b.context("hint.prefetch_t0(X | Y, %i + 128)",
+                  "proof.affine_bounds(%i + 143 < N): prefetch only while %i + 4*W + 144 <= N (never faults, never writes)");
+        a.prefetcht0(Mem{RDX, -1, 1, kAxpyAotPrefetchBytes});
+        a.prefetcht0(Mem{R8, -1, 1, kAxpyAotPrefetchBytes});
+    }
+    b.context("wave.loop %i: %y[0..3] = load_tile4(Y, %i)", "proof.affine_bounds(%i + 4*W - 1 < N); req proof.align(Y, 32)");
+    for (uint8_t t = 0; t < 4; ++t) a.vmovaps_load(t, Mem{R8, -1, 1, 32 * t});
+    b.context("wave.loop %i: %y[t] = ffma(%va, load(X, %i + 8t), %y[t])",
+              "ensures Y'[i] == fma(alpha, X[i], Y[i]) (one rounding); proof.affine_bounds(%i + 4*W - 1 < N)");
+    for (uint8_t t = 0; t < 4; ++t) a.vfmadd231ps(t, 5, RM::m(Mem{RDX, -1, 1, 32 * t}));
+    if (nt) {
+        b.context("wave.loop %i: store_tile4(Y, %i, %y) non-temporal (tier.residency(Y, nt_bypass))",
+                  "req proof.align(Y, 32); ensures writes(Y); fenced by sfence before ret");
+        for (uint8_t t = 0; t < 4; ++t) a.vmovntps_store(Mem{R8, -1, 1, 32 * t}, t);
+    } else {
+        b.context("wave.loop %i: store_tile4(Y, %i, %y)", "req proof.align(Y, 32); ensures writes(Y)");
+        for (uint8_t t = 0; t < 4; ++t) a.vmovaps_store(Mem{R8, -1, 1, 32 * t}, t);
+    }
+    b.context("wave.loop %i: %i += 4*W", "proof.terminates(steps = N / (4*W))");
+    a.grp1_imm8(5, RDX, -128, true);
+    a.grp1_imm8(5, R8, -128, true);
+    a.dec_r(RAX, true);
+    b.jcc_auto(Cond::NZ, loop, "jnz .loop32");
+}
+
+inline CompiledKernel axpy_f32_aot(size_t loop_align = 64) {
+    using namespace x64;
+    if (loop_align == 0 || (loop_align & (loop_align - 1)) != 0 || loop_align > 64) throw std::logic_error("invalid loop alignment");
+    CodeBuffer b;
+    Asm a(b);
+    std::vector<RegimeLoop> loops;
+    auto fenced_exit = b.new_label(), l1 = b.new_label(), l2 = b.new_label(), l1_loop = b.new_label(), l2_loop = b.new_label(),
+         nt_loop = b.new_label(), cleanup = b.new_label(), c1_loop = b.new_label(), tail = b.new_label();
+
+    // ---- prologue -------------------------------------------------------------------------
+    b.context("return when N == 0 (through the fenced exit)", "axiom.grounding oracle: spec(0,X,Y,a) == Y (X, Y untouched)");
+    a.test_rr64(RCX, RCX);
+    b.jcc(Cond::Z, fenced_exit, false, "jz .exit");
+    b.context("%va = splat<8,f32>(alpha); bind rodata", "abi.reg_graph ctx=>r9 {rodata@0, alpha@32}");
+    a.vbroadcastss(5, Mem{R9, -1, 1, kAxpyAotAlphaOffset});
+    a.mov_r64_mem(R10, Mem{R9, -1, 1, 0});
+
+    // ---- AOT regime dispatch (unsigned compares on N) ---------------------------------------
+    b.context("regime.aot(N): select the cache regime by AOT-specialised N thresholds", "wave.regime: one verified unit, all paths converge");
+    a.grp1_imm32(7, RCX, int32_t(kAxpyAotL1MaxN), true);
+    b.jcc(Cond::BE, l1, false, "jbe .l1");
+    a.grp1_imm32(7, RCX, int32_t(kAxpyAotL2MaxN), true);
+    b.jcc(Cond::BE, l2, false, "jbe .l2");
+
+    // ---- DRAM regime: vmovntps streaming ----------------------------------------------------------
+    b.context("regime(2097152 < N): wave.loop %i: steps = N / (4*W)", "proof.terminates(steps = N / (4*W)); N > 2097152 => steps > 0");
+    a.mov_rr64(RAX, RCX);
+    a.shr_ri64(RAX, 5);
+    b.align(loop_align, "code.dsb_align: nt_stream regime loop entry");
+    b.bind(nt_loop);
+    {
+        const size_t start = b.bytes.size();
+        emit_axpy_block32(b, a, true, false, nt_loop);
+        loops.push_back(RegimeLoop{"loop32.nt_stream", start, b.bytes.size() - start});
+    }
+    b.context("nt_stream -> shared cleanup (rcx = N: N mod 32 floats remain)", "proof.invariant(remaining mod 32 == N mod 32)");
+    b.jmp(cleanup, false, "jmp .cleanup");
+
+    // ---- L2/L3 regime: bounded prefetch window ---------------------------------------------------
+    b.bind(l2);
+    b.context("regime(4096 < N <= 2097152): wave.loop %i (prefetch window): steps = (N - 144) / (4*W)",
+              "proof.terminates(steps = N / (4*W)); last >= 144 floats reserved for the non-prefetch loop");
+    a.lea_r64(RAX, Mem{RCX, -1, 1, -kAxpyAotPrefetchSlack});
+    a.shr_ri64(RAX, 5);
+    a.mov_rr64(R11, RAX);
+    a.shl_ri64(R11, 5);
+    a.sub_rr64(RCX, R11);
+    b.align(loop_align, "code.dsb_align: prefetch regime loop entry");
+    b.bind(l2_loop);
+    {
+        const size_t start = b.bytes.size();
+        emit_axpy_block32(b, a, false, true, l2_loop);
+        loops.push_back(RegimeLoop{"loop32.prefetch512", start, b.bytes.size() - start});
+    }
+
+    // ---- L1 regime (also the remainder of the L2 regime) -------------------------------------------
+    b.bind(l1);
+    b.context("regime(N <= 4096): wave.loop %i: steps = remaining / (4*W)", "proof.terminates(steps = N / (4*W))");
+    a.mov_rr64(RAX, RCX);
+    a.shr_ri64(RAX, 5);
+    b.jcc(Cond::Z, cleanup, false, "jz .cleanup");
+    b.align(loop_align, "code.dsb_align: l1 regime loop entry");
+    b.bind(l1_loop);
+    {
+        const size_t start = b.bytes.size();
+        emit_axpy_block32(b, a, false, false, l1_loop);
+        loops.insert(loops.begin(), RegimeLoop{"loop32.l1", start, b.bytes.size() - start});
+    }
+
+    // ---- shared 1x cleanup: (N mod 32) / 8 blocks of W ---------------------------------------------
+    b.bind(cleanup);
+    b.context("wave.loop %j: steps = (N mod (4*W)) / W", "proof.terminates(steps = (N mod (4*W)) / W)");
+    a.mov_rr64(RAX, RCX);
+    a.shr_ri64(RAX, 3);
+    a.grp1_imm8(4, RAX, 3, false);
+    b.jcc(Cond::Z, tail, false, "jz .tail");
+    b.bind(c1_loop);
+    b.context("wave.loop %j: store(Y, %j, ffma(%va, load(X, %j), load(Y, %j)))",
+              "proof.affine_bounds(%j + W - 1 < N); req proof.align(X|Y, 32); ensures Y'[i] == fma(alpha, X[i], Y[i])");
+    a.vmovaps_load(0, Mem{R8, -1, 1, 0});
+    a.vfmadd231ps(0, 5, RM::m(Mem{RDX, -1, 1, 0}));
+    a.vmovaps_store(Mem{R8, -1, 1, 0}, 0);
+    a.grp1_imm8(0, RDX, 32, true);
+    a.grp1_imm8(0, R8, 32, true);
+    a.dec_r(RAX, false);
+    b.jcc_auto(Cond::NZ, c1_loop, "jnz .cleanup8");
+
+    // ---- masked tail ---------------------------------------------------------------------------------
+    b.bind(tail);
+    b.context("%m = lane_lt(iota<W>, N mod W)", "proof.affine_bounds(masked(%m, align_down(N, W) + lane) < N)");
+    a.grp1_imm8(4, RCX, 7, false);
+    b.jcc(Cond::Z, fenced_exit, false, "jz .exit");
+    a.vmovd_from_gp32(4, RCX);
+    a.vpbroadcastd(4, 4);
+    a.vpcmpgtd(4, 4, RM::m(Mem{R10, -1, 1, abi::kIotaOffset}));
+    b.context("masked_load(Y | X, align_down(N, W), %m)  [fault-suppressed vmaskmovps]",
+              "region<f32,N>: zero bytes read past X[N-1] / Y[N-1]");
+    a.vmaskmovps_load(0, 4, Mem{R8, -1, 1, 0});
+    a.vmaskmovps_load(1, 4, Mem{RDX, -1, 1, 0});
+    b.context("masked_store(Y, align_down(N, W), %m, ffma(%va, X, Y))",
+              "ensures Y'[i] == fma(alpha, X[i], Y[i]); zero bytes written past Y[N-1]");
+    a.vfmadd231ps(0, 5, RM::r(1));
+    a.vmaskmovps_store(Mem{R8, -1, 1, 0}, 4, 0);
+
+    // ---- fenced exit (single entry point: the sfence) --------------------------------------------------
+    b.bind(fenced_exit);
+    b.context("fence.store(Y): sfence; return", "abi.sfence_before_ret: non-temporal stores globally visible; vzeroupper_before_ret");
+    a.sfence();
+    a.vzeroupper();
+    a.ret();
+    b.finalize();
+
+    CompiledKernel k;
+    k.unit_name = "axpy_f32_aot";
+    k.template_name = std::string(kAxpyAotTemplate);
+    k.abi = abi::KernelAbi::AxpyF32;
+    k.code = std::move(b.bytes);
+    k.provenance = std::move(b.provenance);
+    const RegimeLoop* hot = &loops.front();
+    for (const RegimeLoop& l : loops) {
+        if (l.name == "loop32.nt_stream") hot = &l;
+    }
+    k.hot_loop_offset = hot->offset;
+    k.hot_loop_bytes = hot->bytes;
+    k.loops = std::move(loops);
+    k.regime_plan = std::format("N=0..{}: l1_direct_4x; N={}..{}: 4x+prefetcht0[X|Y+{}]; N>={}: 4x+vmovntps(Y) nt_stream; "
+                                "exit sfence;vzeroupper;ret",
+                                kAxpyAotL1MaxN, kAxpyAotL1MaxN + 1, kAxpyAotL2MaxN, kAxpyAotPrefetchBytes, kAxpyAotL2MaxN + 1);
+    return k;
+}
+
 }  // namespace templates
 
 using templates::emit_gemm_micro_6x16_f32;
@@ -1746,6 +1977,21 @@ inline std::expected<CompiledKernel, std::string> compile_unit(const UnitIR& ir)
             }
             k = templates::emit_gemm_micro_6x16_f32({}, align);
             expected_abi = templates::kGemmMicroAbi;
+        } else if (tmpl == templates::kAxpyAotTemplate) {
+            // One rounding per element (vfmadd231ps) and MXCSR untouched: strict_ieee, ftz_daz=off only.
+            if (fp_mode != "fp.mode(strict_ieee, ftz_daz=off)") {
+                return std::unexpected(std::format("template '{}' computes fma(alpha, X[i], Y[i]) exactly and leaves MXCSR "
+                                                   "untouched: requires fp.mode(strict_ieee, ftz_daz=off), IR has '{}'", tmpl, fp_mode));
+            }
+            const Directive* wave = ir.find("wave");
+            std::string body;
+            if (wave) templates::render_stmts(wave->body, 0, body);
+            if (ir.count("wave") != 1 || wave->header != templates::kAxpyAotWaveHeader || body != templates::kAxpyAotWave) {
+                return std::unexpected(std::format("template '{}' implements exactly the canonical three-regime axpy @wave program "
+                                                   "(l1_direct / prefetch_t0 / nt_stream, 1x cleanup, masked tail, fence.store)", tmpl));
+            }
+            k = templates::axpy_f32_aot(align);
+            expected_abi = templates::kAxpyAotAbi;
         } else if (auto fk = templates::filter_template(tmpl, align)) {
             if (fp_mode != "fp.mode(strict_ieee, ftz_daz=off)" && fp_mode != "fp.mode(bounded_reassoc, ftz_daz=off)") {
                 return std::unexpected(std::format("template '{}' leaves MXCSR untouched: requires ftz_daz=off, IR has '{}'",

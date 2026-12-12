@@ -50,6 +50,10 @@
 //   obligations instead (frame == abi.spill_frame, accumulator depth K + 2 vs gamma_f32; ctx /
 //   panel / C-row bit-vector bounds; ranking + k partition + a bit-exact emulated fmaf oracle):
 //   see the "Phase 1.2" section below.
+//   uop.template(axpy_f32.aot_regime_nt) (Phase 2, three AOT cache regimes with vmovntps streaming)
+//   runs the generic tiers plus dedicated obligations (IR contract + fma dataflow isomorphism +
+//   fenced exit; KernelCtx / cursor / 32B-alignment / regime-partition / prefetch-window bit-vector
+//   proofs; a bit-exact emulated fmaf oracle across all three regimes with sfence tracking).
 #pragma once
 
 #include "jot_ir.hpp"
@@ -123,8 +127,9 @@ struct HybridVerifyReport {
 
 // Bumped whenever an obligation is added or changed: part of the proof-cache key.
 inline constexpr std::string_view kHybridVerifierSchema =
-    "JOT-HYBRID/3 tier1=depth+monoid+iso+asym-gamma tier2=aig-cdcl/2+access+combine tier3=cfg+rank-zf-itv+zt-ai+bounded-rw-cov/2 "
-    "gemm6x16=frame+acc-depth/bv-ctx-panel-crow/rank-partition+emu-oracle report=bound(ir,code,cert)";
+    "JOT-HYBRID/4 tier1=depth+monoid+iso+asym-gamma tier2=aig-cdcl/2+access+combine tier3=cfg+rank-zf-itv+zt-ai+bounded-rw-cov/2 "
+    "gemm6x16=frame+acc-depth/bv-ctx-panel-crow/rank-partition+emu-oracle "
+    "axpy-aot-nt=contract+fma-iso+sfence/bv-ctx-cursor-align-regime-prefetch/emu-oracle-3regime+nt-fence report=bound(ir,code,cert)";
 
 // Digest of a report's binding and contents (elapsed times are measurements, not proofs).
 inline Digest hybrid_report_digest(const HybridVerifyReport& r) {
@@ -640,6 +645,7 @@ struct UnitModel {
     std::vector<std::string> sealed;     // proof.sealed(...) arguments
     std::string oracle;                  // "spec(0,A,B) == +0.0" (from axiom.grounding)
     bool wave_ssa = false;               // uop.lower(wave_ssa) vs uop.template(...)
+    bool kernel_ctx = false;             // r9 = &abi::KernelCtx (wave_ssa units and KernelCtx-ABI templates)
     std::string uop_template;
     std::vector<std::pair<std::string, unsigned>> reg_in;  // name => gpr index
     const Directive* wave = nullptr;
@@ -754,6 +760,8 @@ inline UnitModel build_model(const UnitIR& ir) {
             }
         }
     }
+    // Templates that share the generic KernelCtx ABI (Phase 2: axpy_f32.aot_regime_nt).
+    M.kernel_ctx = M.wave_ssa || M.uop_template == "axpy_f32.aot_regime_nt";
     M.ok = true;
     return M;
 }
@@ -3812,7 +3820,7 @@ public:
     TripRun(const UnitModel& M, std::span<const XInst> X, uint64_t n, uint64_t step_budget = 0)
         : M_(M), X_(X), n_(n), concrete_(n > 0), probe_(step_budget != 0), budget_(step_budget) {
         for (size_t i = 0; i < X.size(); ++i) idx_[X[i].offset] = i;
-        ctx_bytes_ = M.wave_ssa ? int64_t(sizeof(abi::KernelCtx)) : int64_t(sizeof(abi::FilterCtx));
+        ctx_bytes_ = M.kernel_ctx ? int64_t(sizeof(abi::KernelCtx)) : int64_t(sizeof(abi::FilterCtx));
         for (const Param& p : M.params) {
             int64_t bytes = 0;
             if (p.region) {
@@ -4173,7 +4181,7 @@ private:
         auto a = address(s, m);
         if (!a || !a->known) return GV{};
         if (a->base.k == GV::Ctx && w == 64) {
-            if (M_.wave_ssa) {
+            if (M_.kernel_ctx) {
                 if (a->off == 0) return GV{GV::Rod, 0, -1, 0, false};
                 if (a->off >= abi::kCtxArgOffset && (a->off - abi::kCtxArgOffset) % 8 == 0) {
                     const size_t pi = size_t((a->off - abi::kCtxArgOffset) / 8);
@@ -4520,6 +4528,10 @@ private:
             const int64_t sw = x.pp == 3 ? 8 : 4;
             if ((o == 0x10 || o == 0x28 || (o == 0x6F && int_mov)) && !scalar) {
                 vreg(x.reg) = finish(src_rm(packed));
+                return;
+            }
+            if (o == 0x2B && x.pp == 0 && x.mem) {  // vmovntps m256, ymm (non-temporal store)
+                access(i, s, x.m, packed, true);
                 return;
             }
             if ((o == 0x11 || o == 0x29 || (o == 0x7F && int_mov)) && !scalar) {
@@ -6440,11 +6452,839 @@ inline void gemm_tier3(const UnitModel& M, std::span<const XInst> X, TierReport&
 
 }  // namespace hv
 
+namespace hv {
+
+// =====================================================================================
+// Phase 2: uop.template(axpy_f32.aot_regime_nt) -- three AOT cache regimes + vmovntps streaming
+// =====================================================================================
+// The generic Tier 1 / 2 / 3 obligations run first (strict_ieee inventory, partition / affine /
+// tail-mask proofs, CFG + ranking + zero-trip + bounded translation validation up to 2^20). The
+// template-specific obligations below are re-derived from the IR and the TCB listing only:
+//   Tier 1  @axiom / @topology / @wave contract (exact signature, fma postcondition, fenced(writes(Y)),
+//           nt_bypass residency, canonical three-regime @wave), FP inventory (vfmadd231ps only, its
+//           multiplier = the single broadcast of KernelCtx.alpha), per-block dataflow isomorphism
+//           store(Y, d) <- fma(alpha, X[d], Y[d]) for every vmovaps / vmovntps / vmaskmovps store,
+//           and the fenced exit `sfence; vzeroupper; ret` with no branch past the sfence
+//   Tier 2  KernelCtx reads (rodata@0 qword, alpha@8+8*idx(alpha) dword, never written) inside the
+//           64-byte context, rodata reads inside lane_iota, lock-step X / Y cursors, and bit-vector
+//           proofs: 32B alignment of every vmovaps / vmovntps access, the regime thresholds bound to
+//           the @wave regime table, every regime's index partition and block bounds, and the
+//           prefetch window (every prefetched line inside X[0..N) / Y[0..N))
+//   Tier 3  bit-exact concrete emulation across all three regimes (incl. both thresholds and their
+//           successors, 2^21 + 1 .. ) against an fmaf oracle: exact-once writes of Y[0..N), X
+//           untouched, #GP alignment, region / guard bounds, prefetch lines, regime path taken,
+//           and no non-temporal store pending at ret (sfence executed after the last vmovntps)
+inline constexpr std::string_view kAxpyAotTemplateName = "axpy_f32.aot_regime_nt";
+
+namespace axpy_aot {
+
+enum : int { RAX = 0, RCX = 1, RDX = 2, RSP = 4, R8 = 8, R9 = 9, R10 = 10, R11 = 11 };
+
+inline std::string at(const XInst& x) { return std::format("pc=0x{:04x}", x.offset); }
+inline bool legacy(const XInst& x) { return !x.vex && !x.two_byte; }
+inline bool is_sfence(const XInst& x) { return !x.vex && x.two_byte && x.op2 == 0xAE && !x.mem && x.digit == 7 && x.rm == 0; }
+inline bool is_vzeroupper(const XInst& x) { return x.vex && x.map == 1 && x.opc == 0x77 && !x.L; }
+inline bool is_prefetch(const XInst& x) { return !x.vex && x.two_byte && x.op2 == 0x18; }
+inline bool is_nop(const XInst& x) { return (!x.vex && x.two_byte && x.op2 == 0x1F) || (legacy(x) && x.op == 0x90 && x.embedded < 0 && !x.f3); }
+inline bool is_ymm_load(const XInst& x) { return is_vex_op(x, 1, 0, 0x28) && x.L && x.mem; }
+inline bool is_ymm_store(const XInst& x) { return is_vex_op(x, 1, 0, 0x29) && x.L && x.mem; }
+inline bool is_nt_store(const XInst& x) { return is_vex_op(x, 1, 0, 0x2B) && x.L && x.mem && !x.W; }
+inline bool is_fma231(const XInst& x) { return is_vex_op(x, 2, 1, 0xB8) && x.L && !x.W; }
+inline bool is_mask_load(const XInst& x) { return is_vex_op(x, 2, 1, 0x2C) && x.L && x.mem && !x.W; }
+inline bool is_mask_store(const XInst& x) { return is_vex_op(x, 2, 1, 0x2E) && x.L && x.mem && !x.W; }
+inline bool is_bcast_mem(const XInst& x) { return is_vex_op(x, 2, 1, 0x18) && x.L && x.mem && !x.W; }
+inline bool plain(const XInst& x, int base) { return x.mem && x.m.base == base && x.m.index < 0 && !x.m.vsib; }
+
+// The @wave program the template implements (independent copy of the encoder's canonical text).
+inline constexpr std::string_view kWaveHeader = "pipe<W=8>(N, X, Y, alpha) verifies_algebraic(spec)";
+inline constexpr std::string_view kWave =
+    "%va:v<8,f32> = splat<8,f32>(alpha)\n"
+    "regime.aot(N) {\n"
+    "  regime(N <= 4096, l1_direct)\n"
+    "  regime(4096 < N <= 2097152, prefetch_t0(X | Y, %i + 128))\n"
+    "  regime(2097152 < N, nt_stream(Y))\n"
+    "}\n"
+    "wave.loop iv(%i = 0 .. align_down(N, 4*W) step 4*W) unroll(4) {\n"
+    "  proof.terminates(steps = N / (4*W))\n"
+    "  proof.affine_bounds(%i + 4*W - 1 < N)\n"
+    "  hint.prefetch_t0(X | Y, %i + 128) when(regime == 1 and %i + 4*W + 144 <= N) {\n"
+    "    proof.affine_bounds(%i + 143 < N)\n"
+    "  }\n"
+    "  store_tile4(Y, %i, ffma(%va, load_tile4(X, %i), load_tile4(Y, %i))) nt_when(regime == 2)\n"
+    "}\n"
+    "wave.loop iv(%j = align_down(N, 4*W) .. align_down(N, W) step W) {\n"
+    "  proof.terminates(steps = (N mod (4*W)) / W)\n"
+    "  proof.affine_bounds(%j + W - 1 < N)\n"
+    "  store(Y, %j, ffma(%va, load(X, %j), load(Y, %j)))\n"
+    "}\n"
+    "%m:mask<W> = lane_lt(iota<W>, N mod W)\n"
+    "proof.affine_bounds(masked(%m, align_down(N, W) + lane) < N)\n"
+    "masked_store(Y, align_down(N, W), %m, ffma(%va, masked_load(X, align_down(N, W), %m), masked_load(Y, align_down(N, W), %m)))\n"
+    "fence.store(Y)\n"
+    "wave.return_void\n";
+inline constexpr std::string_view kEnsuresFma = "forall(i in 0..N: Y'[i] == fma(alpha, X[i], Y[i]))";
+inline constexpr std::string_view kEnsuresFenced = "fenced(writes(Y)) before return";
+
+// Regime table parsed from the IR: regime(N <= T1, ..), regime(T1 < N <= T2, ..), regime(T2 < N, nt_stream(Y)).
+struct RegimeTable {
+    uint64_t t1 = 0, t2 = 0;
+    std::string err;
+};
+inline RegimeTable regime_table(const UnitModel& M) {
+    RegimeTable T;
+    const Stmt* reg = nullptr;
+    for (const Stmt& s : M.wave->body) {
+        if (s.head == "regime.aot(N) {" || s.head == "regime.aot(N)") reg = &s;
+    }
+    if (!reg || reg->body.size() != 3) {
+        T.err = "@wave must carry regime.aot(N) with exactly three regimes";
+        return T;
+    }
+    auto num = [](std::string_view s) { return tcb_detail::parse_uint(s); };
+    auto c0 = parse_call(reg->body[0].head), c1 = parse_call(reg->body[1].head), c2 = parse_call(reg->body[2].head);
+    if (!c0 || !c1 || !c2 || c0->args.size() != 2 || c1->args.size() != 2 || c2->args.size() != 2 || !c0->args[0].starts_with("N <= ") ||
+        c2->args[1] != "nt_stream(Y)") {
+        T.err = "regime.aot(N) is not (N <= T1, ..), (T1 < N <= T2, ..), (T2 < N, nt_stream(Y))";
+        return T;
+    }
+    const auto t1 = num(std::string_view(c0->args[0]).substr(5));
+    const std::string& mid = c1->args[0];
+    const size_t a = mid.find(" < N <= ");
+    const auto t1b = a == std::string::npos ? std::nullopt : num(std::string_view(mid).substr(0, a));
+    const auto t2 = a == std::string::npos ? std::nullopt : num(std::string_view(mid).substr(a + 8));
+    const auto t2b = c2->args[0].ends_with(" < N") ? num(std::string_view(c2->args[0]).substr(0, c2->args[0].size() - 4)) : std::nullopt;
+    if (!t1 || !t1b || !t2 || !t2b || *t1 != *t1b || *t2 != *t2b || *t1 >= *t2 || *t2 > 0x7FFFFFFFull || *t1 < 256) {
+        T.err = "regime thresholds must satisfy 256 <= T1 < T2 <= 2^31 - 1 and agree between neighbouring regimes";
+        return T;
+    }
+    T.t1 = *t1;
+    T.t2 = *t2;
+    return T;
+}
+
+// ---- Tier 1 ----------------------------------------------------------------------------------
+inline void tier1(const UnitModel& M, std::span<const XInst> X, TierReport& R) {
+    auto bad = [&](std::string code, std::string where, std::string msg) { fail(R, std::move(code), std::move(where), std::move(msg)); };
+    // (a) IR contract
+    const bool sig = M.params.size() == 4 && M.params[0].name == "N" && M.params[0].u64 && M.params[1].name == "X" && M.params[1].region &&
+                     !M.params[1].mut && M.params[1].elem == "f32" && M.params[1].size_expr == "N" && M.params[2].name == "Y" &&
+                     M.params[2].region && M.params[2].mut && M.params[2].elem == "f32" && M.params[2].size_expr == "N" &&
+                     M.params[3].name == "alpha" && M.params[3].f32 && M.ret_type == "void";
+    if (!sig) bad("tier1.aot_contract", "@axiom", "signature must be spec(N:u64, X:region<f32,N>, Y:region_mut<f32,N>, alpha:f32) -> void");
+    if (M.fp_mode != "strict_ieee") bad("tier1.aot_contract", "@axiom", "fp.mode must be strict_ieee (one rounding per element)");
+    const bool has_fma = std::find(M.ensures.begin(), M.ensures.end(), kEnsuresFma) != M.ensures.end();
+    const bool has_fence = std::find(M.ensures.begin(), M.ensures.end(), kEnsuresFenced) != M.ensures.end();
+    if (!has_fma) bad("tier1.aot_contract", "@axiom", std::format("missing postcondition 'ensures {}'", kEnsuresFma));
+    if (!has_fence) bad("tier1.aot_contract", "@axiom", std::format("missing postcondition 'ensures {}'", kEnsuresFenced));
+    if (M.oracle != "spec(0,X,Y,a) == Y") bad("tier1.aot_contract", "@axiom", "oracle must be spec(0,X,Y,a) == Y");
+    std::string body;
+    gemm::render_wave(M.wave->body, 0, [](const Stmt&) { return true; }, body);
+    if (M.wave->header != kWaveHeader || body != kWave) {
+        bad("tier1.aot_contract", "@wave", "the @wave program is not the canonical three-regime axpy (l1_direct / prefetch_t0 / nt_stream)");
+    }
+    if (!R.diagnostics.empty()) return;
+    R.proofs.push_back("contract: spec(N:u64, X:region<f32,N>, Y:region_mut<f32,N>, alpha:f32) -> void, strict_ieee, ensures fma per element + "
+                       "fenced(writes(Y)) before return, canonical three-regime @wave");
+    R.obligations += 2;
+
+    // (b) FP inventory: vfmadd231ps is the only arithmetic; its multiplier is the single alpha broadcast.
+    int alpha_reg = -1;
+    size_t bcasts = 0, fmas = 0, nts = 0, vstores = 0;
+    const int64_t alpha_off = abi::kCtxArgOffset + 8 * 3;
+    for (const XInst& x : X) {
+        if (!x.vex) continue;
+        const bool allowed = is_ymm_load(x) || is_ymm_store(x) || is_nt_store(x) || is_fma231(x) || is_mask_load(x) || is_mask_store(x) ||
+                             is_bcast_mem(x) || is_vzeroupper(x) || (is_vex_op(x, 1, 1, 0x6E) && !x.W && !x.L && !x.mem) ||
+                             (is_vex_op(x, 2, 1, 0x58) && x.L && !x.mem) || (is_vex_op(x, 1, 1, 0x66) && x.L);
+        if (!allowed) bad("tier1.aot_inventory", at(x), std::format("{}: outside the axpy_f32.aot_regime_nt vector inventory", x.mnemonic));
+        if (is_bcast_mem(x)) {
+            ++bcasts;
+            if (!plain(x, R9) || x.m.disp != alpha_off) bad("tier1.aot_alpha", at(x), "vbroadcastss must read KernelCtx.alpha ([r9+32])");
+            alpha_reg = x.reg;
+        }
+        nts += is_nt_store(x);
+        vstores += is_ymm_store(x) || is_nt_store(x) || is_mask_store(x);
+    }
+    if (bcasts != 1 || alpha_reg < 0) bad("tier1.aot_alpha", "machine code", "exactly one vbroadcastss of alpha is required");
+    for (const XInst& x : X) {
+        if (!x.vex || is_bcast_mem(x)) continue;
+        const bool defines = !(is_ymm_store(x) || is_nt_store(x) || is_mask_store(x) || is_vzeroupper(x));
+        if (defines && x.reg == alpha_reg) bad("tier1.aot_alpha", at(x), std::format("{} overwrites the alpha register ymm{}", x.mnemonic, alpha_reg));
+        if (is_fma231(x)) {
+            ++fmas;
+            if (x.vvvv != alpha_reg) bad("tier1.aot_fma", at(x), "vfmadd231ps multiplier is not the alpha broadcast");
+        }
+    }
+    if (nts == 0) bad("tier1.aot_nt", "machine code", "nt_stream regime emits no vmovntps (tier.residency(Y, nt_bypass) unrealised)");
+    if (!R.diagnostics.empty()) return;
+    R.proofs.push_back(std::format("inventory: {} vfmadd231ps (the only FP arithmetic: one rounding each), multiplier = ymm{} = broadcast(KernelCtx.alpha) "
+                                   "never redefined; {} vector stores of which {} vmovntps",
+                                   fmas, alpha_reg, vstores, nts));
+    ++R.obligations;
+
+    // (c) per-block dataflow isomorphism: every Y store is fma(alpha, X[d], Y[d]) at the same element offset d.
+    std::set<int64_t> targets;
+    for (const XInst& x : X) {
+        if (x.flow == Flow::Jcc || x.flow == Flow::Jmp) targets.insert(x.target);
+    }
+    struct Tag {
+        enum K : uint8_t { None, YLoad, XLoad, Fma } k = None;
+        int64_t d = 0;
+        int mask = -1;  // masked tail: the mask register of the loads (-1: full vector)
+    };
+    std::array<Tag, 16> tag{};
+    // A (re)definition of vector register r kills r's own tag and every tag whose mask is r.
+    auto kill = [&](int r) {
+        tag[size_t(r)] = Tag{};
+        for (Tag& t : tag) {
+            if (t.mask == r) t = Tag{};
+        }
+    };
+    size_t matched = 0;
+    for (const XInst& x : X) {
+        if (targets.count(int64_t(x.offset))) tag.fill(Tag{});
+        if (x.flow != Flow::Seq) {
+            tag.fill(Tag{});
+            continue;
+        }
+        if (!x.vex) {
+            if (gpr_defs(x) & ((1u << RDX) | (1u << R8))) tag.fill(Tag{});  // a cursor moved: element offsets restart
+            continue;
+        }
+        if (is_ymm_load(x) || is_mask_load(x)) {
+            kill(x.reg);
+            const int mask = is_mask_load(x) ? x.vvvv : -1;
+            if (plain(x, R8)) tag[size_t(x.reg)] = Tag{Tag::YLoad, x.m.disp, mask};
+            else if (plain(x, RDX)) tag[size_t(x.reg)] = Tag{Tag::XLoad, x.m.disp, mask};
+            else bad("tier1.aot_dataflow", at(x), "vector load is neither [rdx + d] (X) nor [r8 + d] (Y)");
+            continue;
+        }
+        if (is_fma231(x)) {
+            const Tag acc = tag[size_t(x.reg)];
+            Tag src{};
+            if (x.mem && plain(x, RDX)) src = Tag{Tag::XLoad, x.m.disp, -1};
+            else if (!x.mem) src = tag[size_t(x.rm)];
+            kill(x.reg);
+            if (acc.k != Tag::YLoad || src.k != Tag::XLoad || acc.d != src.d || acc.mask != src.mask) {
+                bad("tier1.aot_dataflow", at(x), "vfmadd231ps is not fma(alpha, X[d], Y[d]) with X and Y at the same element offset");
+                tag[size_t(x.reg)] = Tag{};
+            } else {
+                tag[size_t(x.reg)] = Tag{Tag::Fma, acc.d, acc.mask};
+            }
+            continue;
+        }
+        if (is_ymm_store(x) || is_nt_store(x) || is_mask_store(x)) {
+            const Tag v = tag[size_t(x.reg)];
+            const int mask = is_mask_store(x) ? x.vvvv : -1;
+            if (!plain(x, R8) || v.k != Tag::Fma || v.d != x.m.disp || v.mask != mask) {
+                bad("tier1.aot_dataflow", at(x), "vector store is not store(Y, d, fma(alpha, X[d], Y[d])) under the loads' mask");
+            } else {
+                ++matched;
+            }
+            continue;
+        }
+        if (is_vzeroupper(x)) {
+            tag.fill(Tag{});
+            continue;
+        }
+        kill(x.reg);
+    }
+    if (!R.diagnostics.empty()) return;
+    R.proofs.push_back(std::format("isomorphism: {} of {} vector stores are store(Y, d, fma(alpha, X[d], Y[d])) with matching element offset "
+                                   "and mask (== the ensures clause, one rounding, no reassociation)",
+                                   matched, vstores));
+    ++R.obligations;
+
+    // (d) fenced exit: every ret is `sfence; vzeroupper; ret`, no branch lands on the vzeroupper or the ret.
+    size_t rets = 0;
+    for (size_t k = 0; k < X.size(); ++k) {
+        if (X[k].flow != Flow::Ret) continue;
+        ++rets;
+        if (k < 2 || !is_vzeroupper(X[k - 1]) || !is_sfence(X[k - 2])) bad("tier1.aot_fence", at(X[k]), "ret is not preceded by sfence; vzeroupper");
+        if (k >= 1 && (targets.count(int64_t(X[k].offset)) || targets.count(int64_t(X[k - 1].offset)))) {
+            bad("tier1.aot_fence", at(X[k]), "a branch lands after the sfence (bypassing the store fence)");
+        }
+    }
+    if (rets == 0) bad("tier1.aot_fence", "machine code", "no ret");
+    if (!R.diagnostics.empty()) return;
+    R.proofs.push_back(std::format("fence: {} ret(s), each the tail of `sfence; vzeroupper; ret`, no branch target past the sfence "
+                                   "(vmovntps weak ordering closed before the caller resumes)",
+                                   rets));
+    ++R.obligations;
+}
+
+// ---- Tier 2 ----------------------------------------------------------------------------------
+inline void tier2(const UnitModel& M, std::span<const XInst> X, TierReport& R) {
+    auto bad = [&](std::string code, std::string where, std::string msg) { fail(R, std::move(code), std::move(where), std::move(msg)); };
+    const RegimeTable T = regime_table(M);
+    if (!T.err.empty()) {
+        bad("tier2.aot_regime", "@wave", T.err);
+        return;
+    }
+    const int alpha_idx = M.param_index("alpha");
+    const int64_t alpha_off = abi::kCtxArgOffset + 8 * int64_t(alpha_idx);
+    // (a) KernelCtx & rodata reads; r9 / r10 never redefined after their binding.
+    size_t ctx_reads = 0, rod_reads = 0;
+    bool r10_bound = false;
+    for (const XInst& x : X) {
+        const uint16_t defs = gpr_defs(x);
+        if (defs & (1u << R9)) bad("tier2.aot_ctx", at(x), "r9 (&KernelCtx) is overwritten");
+        if (x.mem && x.m.base == R9) {
+            const bool rod = legacy(x) && x.op == 0x8B && x.W && plain(x, R9) && x.m.disp == 0;
+            const bool alpha = is_bcast_mem(x) && plain(x, R9) && x.m.disp == alpha_off;
+            if (!(rod || alpha) || x.m.disp < 0 || x.m.disp + (rod ? 8 : 4) > int64_t(sizeof(abi::KernelCtx))) {
+                bad("tier2.aot_ctx", at(x), std::format("[r9+{}] is not a KernelCtx rodata (qword @0) / alpha (dword @{}) read", x.m.disp, alpha_off));
+            } else {
+                ++ctx_reads;
+                if (rod) {
+                    if (r10_bound || x.reg != R10) bad("tier2.aot_ctx", at(x), "rodata must be bound exactly once, to r10");
+                    r10_bound = true;
+                }
+            }
+            continue;
+        }
+        if ((defs & (1u << R10)) && !(legacy(x) && x.op == 0x8B && plain(x, R9))) bad("tier2.aot_ctx", at(x), "r10 (rodata) is overwritten");
+        if (x.mem && x.m.base == R10) {
+            if (!(is_vex_op(x, 1, 1, 0x66) && plain(x, R10) && x.m.disp == abi::kIotaOffset)) {
+                bad("tier2.aot_rodata", at(x), "rodata access other than vpcmpgtd [r10 + lane_iota] (32 B)");
+            } else {
+                ++rod_reads;
+            }
+        }
+    }
+    // (b) cursors: rdx (X) and r8 (Y) only move together, by equal multiples of 32 bytes.
+    std::set<int64_t> steps, disps;
+    for (size_t k = 0; k < X.size(); ++k) {
+        const XInst& x = X[k];
+        const uint16_t defs = gpr_defs(x);
+        if (defs & (1u << RDX)) {
+            const bool step = alu_kind(x) >= 0 && (alu_kind(x) == 0 || alu_kind(x) == 5) && x.has_imm && !x.mem && x.rm == RDX && x.W;
+            const int64_t delta = step ? (alu_kind(x) == 0 ? x.imm : -x.imm) : 0;
+            const bool paired = k + 1 < X.size() && alu_kind(X[k + 1]) == alu_kind(x) && X[k + 1].has_imm && X[k + 1].imm == x.imm &&
+                                !X[k + 1].mem && X[k + 1].rm == R8 && X[k + 1].W;
+            if (!step || !paired || delta <= 0 || delta % 32 != 0) {
+                bad("tier2.aot_cursor", at(x), "X cursor update is not `add/sub rdx, 32k` immediately followed by the same update of r8");
+            } else {
+                steps.insert(delta);
+            }
+        }
+        if ((defs & (1u << R8)) && !(k > 0 && (gpr_defs(X[k - 1]) & (1u << RDX)))) {
+            bad("tier2.aot_cursor", at(x), "Y cursor r8 moves without the X cursor");
+        }
+        if (is_ymm_load(x) || is_ymm_store(x) || is_nt_store(x)) {
+            if (!(plain(x, RDX) || plain(x, R8))) bad("tier2.aot_align", at(x), "aligned access is not [rdx|r8 + disp]");
+            else disps.insert(x.m.disp);
+        }
+    }
+    if (!R.diagnostics.empty()) return;
+    R.proofs.push_back(std::format("KernelCtx: {} read(s) (rodata qword @0 -> r10, alpha dword @{} = arg[{}]) inside the 64-byte immutable context; "
+                                   "{} rodata read(s) of lane_iota[0..8); r9 / r10 never redefined",
+                                   ctx_reads, alpha_off, alpha_idx, rod_reads));
+    R.proofs.push_back(std::format("cursors: rdx / r8 move only in lock-step by {{{}}} bytes", [&] {
+                                       std::string s;
+                                       for (int64_t v : steps) s += std::format("{}{}", s.empty() ? "" : ", ", v);
+                                       return s;
+                                   }()));
+    R.obligations += 2;
+
+    uint64_t sat_calls = 0;
+    auto record = [&](const bv::ProofResult& pr, const std::string& what) {
+        ++sat_calls;
+        if (pr.proven) {
+            R.proofs.push_back(std::format("{}  [{}; {} CNF vars, {} conflicts, {:.0f} us]", what, pr.structural ? "UNSAT by AIG strash" : "UNSAT",
+                                           pr.cnf_vars, pr.sat.conflicts, pr.elapsed_us));
+            ++R.obligations;
+            return;
+        }
+        std::string cex;
+        for (const auto& [k, v] : pr.counterexample) cex += std::format(" {}={}", k, v);
+        fail(R, "tier2.aot_bv", what, std::format("{}:{}", pr.verdict(), cex.empty() ? " (no model)" : cex));
+    };
+    auto c64 = [](uint64_t v) { return bv::BvSolver::constant(v, 64); };
+
+    // (c) 32-byte alignment of every vmovaps / vmovntps: base 32B aligned, any number of cursor steps.
+    for (int64_t d : disps) {
+        bv::BvSolver s;
+        const auto p = s.var("p", 64), a = s.var("k", 64);
+        auto e = s.add(p, c64(uint64_t(d)));
+        for (int64_t st : steps) e = s.add(e, s.mul_const(a, uint64_t(st)));
+        s.assume(s.eq(s.and_(p, c64(31)), c64(0)));
+        record(s.prove(s.eq(s.and_(e, c64(31)), c64(0))),
+               std::format("align: (p + {} + k*steps) mod 32 == 0 for every 32B-aligned base p and every cursor position k", d));
+    }
+
+    // (d) dispatch thresholds bound to the IR regime table: cmp rcx, T1; jbe | cmp rcx, T2; jbe.
+    std::vector<uint64_t> cmps;
+    for (size_t k = 0; k + 1 < X.size(); ++k) {
+        const XInst& x = X[k];
+        if (alu_kind(x) == 7 && x.has_imm && !x.mem && x.rm == RCX && x.W && X[k + 1].flow == Flow::Jcc && X[k + 1].cc == 6) cmps.push_back(uint64_t(x.imm));
+    }
+    if (cmps != std::vector<uint64_t>{T.t1, T.t2}) {
+        bad("tier2.aot_regime", "machine code", std::format("dispatch thresholds do not match the @wave regime table ({}, {})", T.t1, T.t2));
+        return;
+    }
+    R.proofs.push_back(std::format("dispatch: cmp rcx, {} ; jbe .l1 | cmp rcx, {} ; jbe .l2 == regime.aot(N) table", T.t1, T.t2));
+    ++R.obligations;
+
+    // Prefetch window parameters from the code: lea rax, [rcx - P]; prefetcht0 [rdx|r8 + D].
+    int64_t slack = -1, pdisp = -1;
+    for (const XInst& x : X) {
+        if (legacy(x) && x.op == 0x8D && x.reg == RAX && plain(x, RCX) && x.m.disp < 0) slack = -x.m.disp;
+        if (is_prefetch(x)) {
+            if (!(plain(x, RDX) || plain(x, R8)) || (pdisp >= 0 && pdisp != x.m.disp)) {
+                bad("tier2.aot_prefetch", at(x), "prefetches must all be [rdx|r8 + D] with one D");
+            }
+            pdisp = x.m.disp;
+        }
+    }
+    if (slack <= 0 || pdisp < 0 || pdisp % 4 != 0) {
+        bad("tier2.aot_prefetch", "machine code", "prefetch regime window (lea rax, [rcx - P]) / distance not found");
+        return;
+    }
+
+    // (e) regime partitions & block bounds (64-bit, all N in the regime, N <= u64_max / 4).
+    const uint64_t nmax = ~uint64_t(0) / 4;
+    auto part = [&](bv::BvSolver& s, const bv::BV& rem) {  // 32*(rem>>5) + 8*((rem>>3)&3) + (rem&7)
+        return s.add(s.add(s.shl(s.lshr(rem, 5), 5), s.shl(s.and_(s.lshr(rem, 3), c64(3)), 3)), s.and_(rem, c64(7)));
+    };
+    {
+        bv::BvSolver s;
+        const auto N = s.var("N", 64);
+        s.assume(s.ult(c64(0), N));
+        s.assume(s.ule(N, c64(T.t1)));
+        record(s.prove(s.eq(part(s, N), N)), std::format("l1 regime (0 < N <= {}): 32*(N>>5) + 8*((N>>3)&3) + (N&7) == N", T.t1));
+    }
+    {
+        bv::BvSolver s;
+        const auto N = s.var("N", 64);
+        s.assume(s.ult(c64(T.t1), N));
+        s.assume(s.ule(N, c64(T.t2)));
+        const auto Tp = s.lshr(s.sub(N, c64(uint64_t(slack))), 5);
+        const auto rem = s.sub(N, s.shl(Tp, 5));
+        const int64_t reach = pdisp / 4 + 16;  // floats covered by the prefetched 64 B starting at X + 4i + D
+        record(s.prove(s.all({s.ule(c64(1), Tp), s.ule(s.add(s.shl(Tp, 5), c64(uint64_t(reach - 32))), N), s.eq(s.add(s.shl(Tp, 5), part(s, rem)), N)})),
+               std::format("l2 regime ({} < N <= {}): Tp = (N - {}) >> 5 >= 1, prefetch reach 32*(Tp-1) + {} <= N (every prefetched 64 B inside "
+                           "X/Y[0..N)), 32*Tp + partition(N - 32*Tp) == N",
+                           T.t1, T.t2, slack, reach));
+    }
+    {
+        bv::BvSolver s;
+        const auto N = s.var("N", 64);
+        s.assume(s.ult(c64(T.t2), N));
+        s.assume(s.ule(N, c64(nmax)));
+        record(s.prove(s.all({s.ule(c64(1), s.lshr(N, 5)), s.eq(part(s, N), N)})),
+               std::format("nt regime ({} < N <= u64_max/4): N >> 5 >= 1 (dec;jnz entry) and 32*(N>>5) + 8*((N>>3)&3) + (N&7) == N", T.t2));
+    }
+    {
+        bv::BvSolver s;
+        const auto N = s.var("N", 64), t = s.var("t", 64), c = s.var("c", 64);
+        s.assume(s.ule(N, c64(nmax)));
+        s.assume(s.ult(t, s.lshr(N, 5)));
+        s.assume(s.ult(c, s.and_(s.lshr(N, 3), c64(3))));
+        const auto blk = s.ule(s.add(s.shl(t, 5), c64(32)), N);
+        const auto c8 = s.ule(s.add(s.add(s.shl(s.lshr(N, 5), 5), s.shl(c, 3)), c64(8)), N);
+        record(s.prove(s.all({blk, c8})), "block bounds: 32t + 32 <= N for t < N>>5 and 32*(N>>5) + 8c + 8 <= N for c < (N>>3)&3 (no wrap)");
+    }
+    R.summary += std::format("{}axpy_aot: {} BV proofs", R.summary.empty() ? "" : "; ", sat_calls);
+}
+
+// ---- Tier 3: concrete emulation ----------------------------------------------------------------
+class Emu {
+public:
+    struct Region {
+        std::string name;
+        uint64_t base = 0;
+        std::vector<uint8_t> data;
+        bool writable = false;
+        std::vector<uint8_t> wcount;
+    };
+    std::vector<Region> regions;
+    uint64_t gpr[16]{};
+    uint32_t ymm[16][8]{};
+    bool zf = false, cf = false;
+    std::string err;
+    uint64_t steps = 0, nt_stores = 0, prefetches = 0, sfences = 0;
+    bool nt_pending = false;
+
+    size_t add(std::string name, uint64_t base, size_t bytes, bool writable) {
+        regions.push_back(Region{std::move(name), base, std::vector<uint8_t>(bytes), writable, std::vector<uint8_t>(writable ? bytes : 0)});
+        return regions.size() - 1;
+    }
+
+    bool run(std::span<const XInst> X, uint64_t ret_sentinel, uint64_t max_steps) {
+        std::vector<int32_t> idx(X.empty() ? 0 : X.back().offset + X.back().length + 1, -1);
+        for (size_t i = 0; i < X.size(); ++i) idx[X[i].offset] = int32_t(i);
+        size_t pc = 0;
+        while (true) {
+            if (pc >= X.size()) return fail("fell off the end of the unit");
+            if (++steps > max_steps) return fail("step budget exhausted (non-termination?)");
+            const XInst& x = X[pc];
+            size_t next = pc + 1;
+            if (x.flow == Flow::Ret) {
+                if (nt_pending) return fail(at(x) + ": ret with a non-temporal store not yet fenced by sfence");
+                uint64_t ra = 0;
+                if (!load(gpr[RSP], 8, &ra, 1)) return false;
+                gpr[RSP] += 8;
+                if (ra != ret_sentinel) return fail("ret does not return to the caller's return address");
+                return true;
+            }
+            if (x.flow == Flow::Jcc || x.flow == Flow::Jmp) {
+                bool take = x.flow == Flow::Jmp;
+                if (x.flow == Flow::Jcc) {
+                    switch (x.cc) {
+                        case 2: take = cf; break;
+                        case 3: take = !cf; break;
+                        case 4: take = zf; break;
+                        case 5: take = !zf; break;
+                        case 6: take = cf || zf; break;
+                        case 7: take = !cf && !zf; break;
+                        default: return fail(std::format("{}: condition code {} outside the emulated subset", at(x), x.cc));
+                    }
+                }
+                if (take) {
+                    if (x.target < 0 || size_t(x.target) >= idx.size() || idx[size_t(x.target)] < 0) return fail(at(x) + ": bad branch target");
+                    next = size_t(idx[size_t(x.target)]);
+                }
+                pc = next;
+                continue;
+            }
+            if (!exec(x)) return false;
+            pc = next;
+        }
+    }
+
+private:
+    bool fail(std::string m) {
+        if (err.empty()) err = std::move(m);
+        return false;
+    }
+    Region* find(uint64_t a, size_t n) {
+        for (Region& r : regions) {
+            if (a >= r.base && a + n >= a && a + n <= r.base + r.data.size()) return &r;
+        }
+        return nullptr;
+    }
+    bool load(uint64_t a, size_t n, void* out, size_t align) {
+        Region* r = find(a, n);
+        if (!r) return fail(std::format("read of {} B at 0x{:x} outside every declared region", n, a));
+        if (align > 1 && a % align) return fail(std::format("aligned read at 0x{:x} is not {}-byte aligned (#GP)", a, align));
+        std::memcpy(out, r->data.data() + (a - r->base), n);
+        return true;
+    }
+    bool store(uint64_t a, size_t n, const void* in, size_t align, const uint8_t* byte_mask = nullptr) {
+        Region* r = find(a, n);
+        if (!r || !r->writable) return fail(std::format("write of {} B at 0x{:x} outside every writable region", n, a));
+        if (align > 1 && a % align) return fail(std::format("aligned write at 0x{:x} is not {}-byte aligned (#GP)", a, align));
+        for (size_t i = 0; i < n; ++i) {
+            if (byte_mask && !byte_mask[i]) continue;
+            r->data[a - r->base + i] = static_cast<const uint8_t*>(in)[i];
+            r->wcount[a - r->base + i] = uint8_t(std::min(255, r->wcount[a - r->base + i] + 1));
+        }
+        return true;
+    }
+    std::optional<uint64_t> ea(const XInst& x) const {
+        if (!x.mem || x.m.base < 0 || x.m.vsib) return std::nullopt;
+        uint64_t a = gpr[x.m.base] + uint64_t(x.m.disp);
+        if (x.m.index >= 0) a += gpr[x.m.index] * uint64_t(x.m.scale);
+        return a;
+    }
+    static float f(uint32_t b) { return std::bit_cast<float>(b); }
+    static uint32_t u(float v) { return std::bit_cast<uint32_t>(v); }
+
+    bool exec(const XInst& x) {
+        const auto where = [&] { return at(x) + " " + x.mnemonic; };
+        if (x.vex) {
+            uint32_t s[8]{};
+            if (is_vzeroupper(x)) {
+                for (auto& r : ymm) std::fill(r + 4, r + 8, 0u);
+                return true;
+            }
+            auto a = ea(x);
+            if (x.mem && !a) return fail(where() + ": unsupported memory operand");
+            if (is_ymm_load(x)) return load(*a, 32, ymm[x.reg], 32);
+            if (is_ymm_store(x)) return store(*a, 32, ymm[x.reg], 32);
+            if (is_nt_store(x)) {
+                ++nt_stores;
+                nt_pending = true;
+                return store(*a, 32, ymm[x.reg], 32);
+            }
+            if (is_bcast_mem(x)) {
+                if (!load(*a, 4, s, 1)) return false;
+                std::fill(ymm[x.reg], ymm[x.reg] + 8, s[0]);
+                return true;
+            }
+            if (is_fma231(x)) {
+                if (x.mem) {
+                    if (!load(*a, 32, s, 1)) return false;
+                } else {
+                    std::memcpy(s, ymm[x.rm], 32);
+                }
+                for (int l = 0; l < 8; ++l) ymm[x.reg][l] = u(std::fma(f(ymm[x.vvvv][l]), f(s[l]), f(ymm[x.reg][l])));
+                return true;
+            }
+            if (is_vex_op(x, 1, 1, 0x6E) && !x.mem && !x.W) {  // vmovd xmm, r32 (zeroes bits 32..255)
+                std::fill(ymm[x.reg], ymm[x.reg] + 8, 0u);
+                ymm[x.reg][0] = uint32_t(gpr[x.rm]);
+                return true;
+            }
+            if (is_vex_op(x, 2, 1, 0x58) && !x.mem && x.L) {  // vpbroadcastd ymm, xmm
+                const uint32_t v = ymm[x.rm][0];
+                std::fill(ymm[x.reg], ymm[x.reg] + 8, v);
+                return true;
+            }
+            if (is_vex_op(x, 1, 1, 0x66) && x.L) {  // vpcmpgtd
+                if (x.mem) {
+                    if (!load(*a, 32, s, 1)) return false;
+                } else {
+                    std::memcpy(s, ymm[x.rm], 32);
+                }
+                for (int l = 0; l < 8; ++l) ymm[x.reg][l] = int32_t(ymm[x.vvvv][l]) > int32_t(s[l]) ? 0xFFFFFFFFu : 0u;
+                return true;
+            }
+            if (is_mask_load(x) || is_mask_store(x)) {  // fault suppression: only active lanes are accessed
+                const uint32_t* m = ymm[x.vvvv];
+                uint32_t out[8]{};
+                for (int l = 0; l < 8; ++l) {
+                    if (!(m[l] >> 31)) continue;
+                    if (is_mask_load(x)) {
+                        if (!load(*a + 4u * unsigned(l), 4, &out[l], 1)) return false;
+                    } else if (!store(*a + 4u * unsigned(l), 4, &ymm[x.reg][l], 1)) {
+                        return false;
+                    }
+                }
+                if (is_mask_load(x)) std::memcpy(ymm[x.reg], out, 32);
+                return true;
+            }
+            return fail(where() + ": outside the emulated AVX subset");
+        }
+        if (x.two_byte) {
+            if (x.op2 == 0x1F) return true;
+            if (is_sfence(x)) {
+                ++sfences;
+                nt_pending = false;
+                return true;
+            }
+            if (x.op2 == 0x18 && x.mem) {  // prefetch hint: must only name lines that hold region bytes
+                ++prefetches;
+                auto a = ea(x);
+                if (!a) return fail(where() + ": unsupported prefetch operand");
+                const uint64_t line = *a & ~uint64_t(63);
+                for (const Region& r : regions) {
+                    if (!(r.name == "X" || r.name == "Y")) continue;
+                    if (*a >= r.base && *a < r.base + r.data.size() + 64) {
+                        if (line < (r.base & ~uint64_t(63)) || line + 64 > ((r.base + r.data.size() + 63) & ~uint64_t(63)) ||
+                            *a >= r.base + r.data.size()) {
+                            return fail(std::format("{}: prefetch of line 0x{:x} outside {}[0..N)", where(), line, r.name));
+                        }
+                        return true;
+                    }
+                }
+                return fail(std::format("{}: prefetch at 0x{:x} outside X / Y", where(), *a));
+            }
+            return fail(where() + ": outside the emulated subset");
+        }
+        const uint64_t wm = x.W ? ~uint64_t(0) : 0xFFFFFFFFull;
+        if (x.op == 0x90) return true;
+        if ((x.o66 || x.f3) && x.op != 0x90) return fail(where() + ": prefixed legacy op outside the subset");
+        switch (x.op) {
+            case 0x8B: {
+                if (!x.mem) {
+                    gpr[x.reg] = gpr[x.rm] & wm;
+                    return true;
+                }
+                auto a = ea(x);
+                uint64_t v = 0;
+                if (!a) return fail(where() + ": unsupported memory operand");
+                if (!load(*a, x.W ? 8 : 4, &v, 1)) return false;
+                gpr[x.reg] = v;
+                return true;
+            }
+            case 0x89:
+                if (x.mem) return fail(where() + ": GPR stores are outside the axpy grammar");
+                gpr[x.rm] = gpr[x.reg] & wm;
+                return true;
+            case 0x29: {  // sub r/m, r
+                if (x.mem) return fail(where() + ": memory ALU form");
+                const uint64_t a = gpr[x.rm] & wm, b = gpr[x.reg] & wm;
+                cf = a < b;
+                gpr[x.rm] = (a - b) & wm;
+                zf = gpr[x.rm] == 0;
+                return true;
+            }
+            case 0x85:
+                if (x.mem) return fail(where() + ": memory test");
+                zf = ((gpr[x.rm] & gpr[x.reg]) & wm) == 0;
+                cf = false;
+                return true;
+            case 0x8D: {
+                auto a = ea(x);
+                if (!a) return fail(where() + ": unsupported lea");
+                gpr[x.reg] = *a & wm;
+                return true;
+            }
+            case 0x81:
+            case 0x83: {
+                if (x.mem) return fail(where() + ": memory ALU form");
+                const uint64_t v = gpr[x.rm] & wm, imm = uint64_t(x.imm) & wm;
+                uint64_t r = 0;
+                if (x.digit == 0) {
+                    r = (v + imm) & wm;
+                    cf = r < v;
+                } else if (x.digit == 5 || x.digit == 7) {
+                    r = (v - imm) & wm;
+                    cf = v < imm;
+                } else if (x.digit == 4) {
+                    r = v & imm;
+                    cf = false;
+                } else {
+                    return fail(where() + ": ALU op outside the subset");
+                }
+                zf = r == 0;
+                if (x.digit != 7) gpr[x.rm] = r;
+                return true;
+            }
+            case 0xC1: {
+                if (x.mem || !x.W || (x.digit != 4 && x.digit != 5)) return fail(where() + ": shift outside the subset");
+                const unsigned c = unsigned(x.imm) & 63u;
+                gpr[x.rm] = x.digit == 5 ? gpr[x.rm] >> c : gpr[x.rm] << c;
+                if (c) zf = gpr[x.rm] == 0;
+                return true;
+            }
+            case 0xFF:
+                if (x.mem || x.digit > 1) return fail(where() + ": grp5 outside the subset");
+                gpr[x.rm] = (x.digit == 0 ? gpr[x.rm] + 1 : gpr[x.rm] - 1) & wm;
+                zf = gpr[x.rm] == 0;
+                return true;
+            default: break;
+        }
+        return fail(where() + ": outside the emulated subset");
+    }
+};
+
+inline void tier3(const UnitModel& M, std::span<const XInst> X, TierReport& R) {
+    const RegimeTable T = regime_table(M);
+    if (!T.err.empty()) {
+        fail(R, "tier3.aot_regime", "@wave", T.err);
+        return;
+    }
+    // Structural epilog (independent of Tier 1): sfence -> vzeroupper -> ret on every ret.
+    for (size_t k = 0; k < X.size(); ++k) {
+        if (X[k].flow == Flow::Ret && (k < 2 || !is_vzeroupper(X[k - 1]) || !is_sfence(X[k - 2]))) {
+            fail(R, "tier3.aot_fence", at(X[k]), "ret not preceded by sfence; vzeroupper");
+        }
+    }
+    if (!R.diagnostics.empty()) return;
+    const std::vector<uint64_t> ns{0, 1, 7, 8, 9, 31, 32, 33, 39, 40, 63, 64, 65, 100, 1000, T.t1 - 1, T.t1, T.t1 + 1, T.t1 + 39,
+                                   T.t1 + 177, 10007, 65536 + 13, T.t2 - 1, T.t2, T.t2 + 1, T.t2 + 32 + 8 + 3};
+    const float alphas[] = {1.5f, -0.75f, 0x1p-130f, 3.0e38f, 0.0f, -2.0f};
+    std::mt19937 rng(20261213u);
+    std::uniform_real_distribution<float> uni(-4.0f, 4.0f);
+    const uint32_t specials[] = {0x7FC00000u, 0x80000000u, 0x7F800000u, 0xFF800000u, 0x00000001u, 0x007FFFFFu, 0x7F7FFFFFu, 0x00800000u};
+    size_t runs = 0, l1 = 0, l2 = 0, nt = 0;
+    uint64_t total_steps = 0, total_nt = 0, total_pf = 0;
+    for (size_t ri = 0; ri < ns.size(); ++ri) {
+        const uint64_t n = ns[ri];
+        const float alpha = alphas[ri % std::size(alphas)];
+        const bool odd_base = (ri & 1) != 0;  // 32B-aligned but not 64B-aligned bases on odd runs
+        constexpr uint64_t kX = 0x100000000ull, kY = 0x300000000ull, kCtx = 0x10000ull, kRod = 0x20000ull, kStack = 0x30000ull;
+        const uint64_t xb = kX + (odd_base ? 32 : 0), yb = kY + (odd_base ? 32 : 0);
+        Emu e;
+        e.regions.reserve(6);
+        const size_t rx = e.add("X", xb, size_t(n) * 4, false);
+        const size_t ry = e.add("Y", yb, size_t(n) * 4, true);
+        const size_t rc = e.add("ctx", kCtx, sizeof(abi::KernelCtx), false);
+        const size_t rr = e.add("rodata", kRod, sizeof(abi::JotRodata), false);
+        const size_t rs = e.add("stack", kStack, 8, false);
+        std::vector<float> xin(static_cast<size_t>(n)), yin(static_cast<size_t>(n));
+        for (size_t i = 0; i < size_t(n); ++i) {
+            xin[i] = (i % 97 == 13) ? std::bit_cast<float>(specials[(i / 97) % 8]) : uni(rng);
+            yin[i] = (i % 89 == 7) ? std::bit_cast<float>(specials[(i / 89 + 3) % 8]) : uni(rng);
+        }
+        if (n) {
+            std::memcpy(e.regions[rx].data.data(), xin.data(), size_t(n) * 4);
+            std::memcpy(e.regions[ry].data.data(), yin.data(), size_t(n) * 4);
+        }
+        abi::KernelCtx ctx{};
+        ctx.arg[0] = n;
+        ctx.arg[1] = xb;
+        ctx.arg[2] = yb;
+        ctx.arg[3] = uint64_t(std::bit_cast<uint32_t>(alpha));
+        std::memcpy(e.regions[rc].data.data(), &ctx, sizeof(ctx));
+        const uint64_t rod_ptr = kRod;
+        std::memcpy(e.regions[rc].data.data(), &rod_ptr, 8);
+        std::memcpy(e.regions[rr].data.data(), &abi::kRodata, sizeof(abi::JotRodata));
+        constexpr uint64_t kSentinel = 0x5EED5EED5EED5EEDull;
+        std::memcpy(e.regions[rs].data.data(), &kSentinel, 8);
+        e.gpr[RCX] = n;
+        e.gpr[RDX] = xb;
+        e.gpr[R8] = yb;
+        e.gpr[R9] = kCtx;
+        e.gpr[RSP] = kStack;
+        const std::string where = std::format("N = {}", n);
+        if (!e.run(X, kSentinel, 64'000'000)) {
+            fail(R, "tier3.aot_emu", where, e.err);
+            return;
+        }
+        ++runs;
+        total_steps += e.steps;
+        total_nt += e.nt_stores;
+        total_pf += e.prefetches;
+        // Oracle: Y'[i] == fmaf(alpha, X[i], Y[i]) bit-exactly, each Y element written exactly once, X untouched.
+        const auto& Yd = e.regions[ry].data;
+        for (size_t i = 0; i < size_t(n); ++i) {
+            uint32_t got = 0;
+            std::memcpy(&got, Yd.data() + 4 * i, 4);
+            const uint32_t want = std::bit_cast<uint32_t>(std::fma(alpha, xin[i], yin[i]));
+            if (got != want) {
+                fail(R, "tier3.aot_oracle", where, std::format("Y'[{}] = 0x{:08x} != fma(alpha, X, Y) = 0x{:08x}", i, got, want));
+                return;
+            }
+            for (size_t b = 0; b < 4; ++b) {
+                if (e.regions[ry].wcount[4 * i + b] != 1) {
+                    fail(R, "tier3.aot_coverage", where, std::format("Y[{}] written {} times (must be exactly once)", i, int(e.regions[ry].wcount[4 * i + b])));
+                    return;
+                }
+            }
+        }
+        if (n && std::memcmp(e.regions[rx].data.data(), xin.data(), size_t(n) * 4) != 0) {
+            fail(R, "tier3.aot_readonly", where, "X was modified");
+            return;
+        }
+        // Regime path actually taken.
+        const bool want_nt = n > T.t2, want_pf = n > T.t1 && n <= T.t2;
+        if ((e.nt_stores > 0) != want_nt || (e.prefetches > 0) != want_pf) {
+            fail(R, "tier3.aot_regime", where,
+                 std::format("regime path mismatch: {} vmovntps / {} prefetches executed (expected nt={}, prefetch={})", e.nt_stores, e.prefetches,
+                             want_nt, want_pf));
+            return;
+        }
+        if (e.sfences != 1) {
+            fail(R, "tier3.aot_fence", where, std::format("{} sfence executions on the path (exactly one, at the exit)", e.sfences));
+            return;
+        }
+        l1 += n <= T.t1;
+        l2 += want_pf;
+        nt += want_nt;
+    }
+    R.proofs.push_back(std::format("emulated oracle: {} runs N in {{0 .. {}}} ({} l1 / {} l2-prefetch / {} nt-stream, both thresholds +/-1, 32B- and "
+                                   "64B-aligned bases), {} instructions: Y'[i] == fmaf(alpha, X[i], Y[i]) bit-exactly incl. NaN/Inf/-0/subnormal, "
+                                   "every Y element written exactly once, X untouched, no #GP, every access / prefetched line inside its region",
+                                   runs, ns.back(), l1, l2, nt, total_steps));
+    R.proofs.push_back(std::format("weak ordering: {} vmovntps executed across the nt runs, every path executes exactly one sfence after its last "
+                                   "non-temporal store and before ret; {} bounded prefetch hints", total_nt, total_pf));
+    R.obligations += 2;
+}
+
+}  // namespace axpy_aot
+
+}  // namespace hv
+
 // =====================================================================================
 // Public entry points
 // =====================================================================================
 namespace hv {
 inline bool is_gemm_micro(const UnitModel& M) { return M.uop_template == kGemmMicroTemplateName; }
+inline bool is_axpy_aot(const UnitModel& M) { return M.uop_template == kAxpyAotTemplateName; }
 inline bool preconditions(const UnitIR& ir, std::span<const uint8_t> code, const VerificationCertificate& cert, TierReport& R,
                           UnitModel& M, std::vector<XInst>& X) {
     if (!cert.verified || !certificate_intact(cert)) {
@@ -6490,20 +7330,32 @@ inline TierReport run_tier(const char* name, const UnitIR& ir, std::span<const u
 
 inline TierReport verify_tier1_algebra(const UnitIR& ir, std::span<const uint8_t> code, const VerificationCertificate& cert) {
     return hv::run_tier("tier1.algebra", ir, code, cert, [](const hv::UnitModel& M, std::span<const hv::XInst> X, TierReport& R) {
-        if (hv::is_gemm_micro(M)) hv::gemm_tier1(M, X, R);
-        else hv::verify_tier1(M, X, R);
+        if (hv::is_gemm_micro(M)) {
+            hv::gemm_tier1(M, X, R);
+        } else {
+            hv::verify_tier1(M, X, R);
+            if (hv::is_axpy_aot(M)) hv::axpy_aot::tier1(M, X, R);
+        }
     });
 }
 inline TierReport verify_tier2_smt(const UnitIR& ir, std::span<const uint8_t> code, const VerificationCertificate& cert) {
     return hv::run_tier("tier2.smt", ir, code, cert, [](const hv::UnitModel& M, std::span<const hv::XInst> X, TierReport& R) {
-        if (hv::is_gemm_micro(M)) hv::gemm_tier2(M, X, R);
-        else hv::verify_tier2(M, X, R);
+        if (hv::is_gemm_micro(M)) {
+            hv::gemm_tier2(M, X, R);
+        } else {
+            hv::verify_tier2(M, X, R);
+            if (hv::is_axpy_aot(M)) hv::axpy_aot::tier2(M, X, R);
+        }
     });
 }
 inline TierReport verify_tier3_loop(const UnitIR& ir, std::span<const uint8_t> code, const VerificationCertificate& cert) {
     return hv::run_tier("tier3.loop", ir, code, cert, [](const hv::UnitModel& M, std::span<const hv::XInst> X, TierReport& R) {
-        if (hv::is_gemm_micro(M)) hv::gemm_tier3(M, X, R);
-        else hv::verify_tier3(M, X, R);
+        if (hv::is_gemm_micro(M)) {
+            hv::gemm_tier3(M, X, R);
+        } else {
+            hv::verify_tier3(M, X, R);
+            if (hv::is_axpy_aot(M)) hv::axpy_aot::tier3(M, X, R);
+        }
     });
 }
 
