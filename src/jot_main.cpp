@@ -14,10 +14,19 @@
 //                            axpy_f32 / clamp_sum_f32 / wave_dot_f32 (dense, L1 / L2 / L3) and
 //                            spmv_csr_f32 over SealedCsrMatrix (banded L1 / L2 / L3 + random L2,
 //                            16 / 32 / 64 nnz/row, every row checked) -> JSON key "wave".
+//                            Phase 1.2 (Slice 1.2B): gemm_micro_6x16_f32 certified + hybrid-verified
+//                            (10/10 units), live silicon probe ("silicon_probe"), port-model
+//                            superoptimizer with live validation ("superopt"), and gemm_f32 vs three
+//                            MSVC baselines over 5 shapes with every element checked ("gemm").
+//   jot probe [--json]       Live Silicon Physics Auto-Prober on a pinned P-core: CPUID topology /
+//                            caches / ISA, verified FMA latency / throughput / load-bandwidth probes,
+//                            derived GEMM blocking (mc, kc, nc).
 #include "jot_cache.hpp"
 #include "jot_hybrid_verify.hpp"
 #include "jot_ir.hpp"
 #include "jot_runtime_win64.hpp"
+#include "jot_silicon_probe.hpp"
+#include "jot_superopt.hpp"
 #include "jot_tcb.hpp"
 #include "jot_x64_encoder.hpp"
 
@@ -85,6 +94,24 @@ __declspec(noinline) static void msvc_spmv_precise(uint64_t nrows, const uint32_
         y[r] = s;
     }
 }
+// Phase 1.2 baselines: C = alpha * A * B + beta * C, row-major, lda = K, ldb = ldc = N, ikj order
+// (the inner j loop is a unit-stride saxpy the auto-vectorizer handles without reassociation).
+__declspec(noinline) static void msvc_gemm_precise(size_t M, size_t N, size_t K, float alpha, const float* __restrict A,
+                                                   const float* __restrict B, float beta, float* __restrict C) {
+    for (size_t i = 0; i < M; ++i) {
+        float* __restrict c = C + i * N;
+        if (beta == 0.0f) {
+            for (size_t j = 0; j < N; ++j) c[j] = 0.0f;
+        } else {
+            for (size_t j = 0; j < N; ++j) c[j] *= beta;
+        }
+        for (size_t k = 0; k < K; ++k) {
+            const float a = alpha * A[i * K + k];
+            const float* __restrict b = B + k * N;
+            for (size_t j = 0; j < N; ++j) c[j] += a * b[j];
+        }
+    }
+}
 #pragma float_control(pop)
 
 #pragma float_control(precise, off, push)
@@ -119,6 +146,59 @@ __declspec(noinline) static void msvc_spmv_fast(uint64_t nrows, const uint32_t* 
         float s = 0.0f;
         for (uint32_t k = rp[r]; k < rp[r + 1]; ++k) s += v[k] * x[ci[k]];
         y[r] = s;
+    }
+}
+__declspec(noinline) static void msvc_gemm_fast(size_t M, size_t N, size_t K, float alpha, const float* __restrict A,
+                                                const float* __restrict B, float beta, float* __restrict C) {
+    for (size_t i = 0; i < M; ++i) {
+        float* __restrict c = C + i * N;
+        if (beta == 0.0f) {
+            for (size_t j = 0; j < N; ++j) c[j] = 0.0f;
+        } else {
+            for (size_t j = 0; j < N; ++j) c[j] *= beta;
+        }
+        for (size_t k = 0; k < K; ++k) {
+            const float a = alpha * A[i * K + k];
+            const float* __restrict b = B + k * N;
+            for (size_t j = 0; j < N; ++j) c[j] += a * b[j];
+        }
+    }
+}
+// 64 x 64 x 64 cache-blocked ikj (each 64 x 64 B block is reused across 64 rows of A / C). The
+// tile is a separate function: MSVC's auto-vectorizer gives up on the full 6-deep nest (C5002,
+// reason 1204) but vectorizes this 3-deep ikj tile exactly like msvc_gemm_fast's inner loop.
+__declspec(noinline) static void msvc_gemm_tile_fast(size_t ib, size_t kb, size_t jb, float alpha, const float* __restrict A,
+                                                     size_t lda, const float* __restrict B, size_t ldb, float* __restrict C,
+                                                     size_t ldc) {
+    for (size_t i = 0; i < ib; ++i) {
+        float* __restrict c = C + i * ldc;
+        for (size_t k = 0; k < kb; ++k) {
+            const float a = alpha * A[i * lda + k];
+            const float* __restrict b = B + k * ldb;
+            for (size_t j = 0; j < jb; ++j) c[j] += a * b[j];
+        }
+    }
+}
+__declspec(noinline) static void msvc_gemm_blocked_fast(size_t M, size_t N, size_t K, float alpha, const float* __restrict A,
+                                                        const float* __restrict B, float beta, float* __restrict C) {
+    constexpr size_t kBlk = 64;
+    for (size_t i = 0; i < M; ++i) {
+        float* __restrict c = C + i * N;
+        if (beta == 0.0f) {
+            for (size_t j = 0; j < N; ++j) c[j] = 0.0f;
+        } else {
+            for (size_t j = 0; j < N; ++j) c[j] *= beta;
+        }
+    }
+    for (size_t i0 = 0; i0 < M; i0 += kBlk) {
+        const size_t ib = i0 + kBlk < M ? kBlk : M - i0;
+        for (size_t k0 = 0; k0 < K; k0 += kBlk) {
+            const size_t kb = k0 + kBlk < K ? kBlk : K - k0;
+            for (size_t j0 = 0; j0 < N; j0 += kBlk) {
+                const size_t jb = j0 + kBlk < N ? kBlk : N - j0;
+                msvc_gemm_tile_fast(ib, kb, jb, alpha, A + i0 * K + k0, K, B + k0 * N + j0, N, C + i0 * N + j0, N);
+            }
+        }
     }
 }
 #pragma fp_contract(off)
@@ -419,7 +499,15 @@ HybridRun run_hybrid(const Pipeline& P, const CacheOptions& opt) {
     h.cache_dir = cache.dir().string();
     auto e = cache.get(h.key, P.merkle);
     h.corrupt_evicted = cache.stats().corrupt_evictions > 0;
-    if (e && e->code == P.kernel.code && e->cert.cert_digest == P.cert.cert_digest) {
+    // Frame-mode binding: the cache re-derives its certificate under the frame policy the blob
+    // itself claims. Re-certify the cached bytes against THIS IR (certify_unit: IR contract incl.
+    // abi.spill_frame, register / mutability binding) so a spill-frame blob can never stand in for
+    // a leaf IR unit (or vice versa), even if every digest inside the blob is self-consistent.
+    const bool cert_bound = e && [&] {
+        const VerificationCertificate fresh = certify_unit(P.ir, e->code);
+        return fresh.verified && fresh.cert_digest == e->cert.cert_digest;
+    }();
+    if (e && cert_bound && e->code == P.kernel.code && e->cert.cert_digest == P.cert.cert_digest) {
         h.hit = true;
         h.rep = std::move(e->hybrid);
     } else {
@@ -545,7 +633,7 @@ int cmd_verify(const std::filesystem::path& path, bool json, const CacheOptions&
     } else {
         std::println("  {:<14} {}  key={}  entry={} B  {}  ({} entries, {} B in {})", "[cache]", H.hit ? "HIT" : "MISS",
                      to_hex(H.key).substr(0, 16), H.entry_bytes,
-                     H.hit ? "zero-trust re-check OK (blob SHA-256, sha256(code), TCB re-run, cert digest)"
+                     H.hit ? "zero-trust re-check OK (blob SHA-256, sha256(code), TCB re-run, certify_unit IR re-bind, cert digest)"
                            : std::format("{}{}{}", H.corrupt_evicted ? "corrupt entry evicted, re-verified, " : "",
                                          H.stored ? "stored" : (H.rep.verified ? "not stored (quota)" : "not stored (REJECTED)"),
                                          H.evictions ? std::format(", {} LRU eviction(s)", H.evictions) : ""),
@@ -816,6 +904,192 @@ std::string hybrid_summary_json(const std::map<const Pipeline*, HybridVerifyRepo
         .str();
 }
 
+// =====================================================================================
+// Phase 1.2: silicon probe + superoptimizer telemetry
+// =====================================================================================
+std::string schedule_json(const abi::GemmSchedule& s) {
+    return JObj()
+        .add("k_unroll", jnum(int(s.k_unroll)))
+        .add("a_bcast_regs", jnum(int(s.a_bcast_regs)))
+        .add("issue_order", jnum(int(s.issue_order)))
+        .add("hoist_b_loads", jbool(s.hoist_b_loads))
+        .add("prefetch_a_bytes", jnum(int(s.prefetch_a_bytes)))
+        .add("prefetch_b_bytes", jnum(int(s.prefetch_b_bytes)))
+        .add("predicted_cyc_per_k", jnum(s.predicted_cyc_per_k))
+        .add("predicted_flop_per_cyc", jnum(s.predicted_flop_per_cyc))
+        .str();
+}
+
+std::string profile_json(const SiliconPhysicsProfile& p) {
+    JArr sweep;
+    for (const auto& pt : p.load_bw_sweep) {
+        sweep.add(JObj().add("bytes", jnum(pt.bytes)).add("bytes_per_cyc", jnum(pt.bytes_per_cyc)).add("gb_per_s", jnum(pt.gb_per_s)).str());
+    }
+    JArr probes;
+    for (const auto& u : p.probe_units) {
+        probes.add(JObj()
+                       .add("name", jstr(u.name))
+                       .add("code_bytes", jnum(u.code_bytes))
+                       .add("inst_count", jnum(u.inst_count))
+                       .add("spill_frame", jbool(u.spill_frame))
+                       .add("verdict", jstr(u.verified ? "VERIFIED" : "REJECTED"))
+                       .add("sha256_code", jstr(u.sha256_code))
+                       .str());
+    }
+    return JObj()
+        .add("schema", jstr("jot.silicon_probe/1"))
+        .add("vendor", jstr(p.vendor))
+        .add("brand", jstr(p.brand))
+        .add("p_cores", jnum(p.p_cores))
+        .add("e_cores", jnum(p.e_cores))
+        .add("logical_cpus", jnum(p.logical_cpus))
+        .add("hybrid", jbool(p.hybrid))
+        .add("pinned_cpu", jnum(p.pinned_cpu))
+        .add("pinned_efficiency_class", jnum(p.pinned_efficiency_class))
+        .add("cache_leaf", jstr(p.cache_leaf))
+        .add("l1d_bytes", jnum(p.l1d_bytes))
+        .add("l2_bytes", jnum(p.l2_bytes))
+        .add("l3_bytes", jnum(p.l3_bytes))
+        .add("cache_line_bytes", jnum(uint64_t(p.cache_line_bytes)))
+        .add("l1d_ways", jnum(uint64_t(p.l1d_ways)))
+        .add("l2_ways", jnum(uint64_t(p.l2_ways)))
+        .add("l3_ways", jnum(uint64_t(p.l3_ways)))
+        .add("isa", JObj()
+                        .add("avx2", jbool(p.avx2))
+                        .add("fma3", jbool(p.fma3))
+                        .add("bmi1", jbool(p.bmi1))
+                        .add("bmi2", jbool(p.bmi2))
+                        .add("avx512f_hw", jbool(p.avx512f_hw))
+                        .add("avx512_os_enabled", jbool(p.avx512_os_enabled))
+                        .add("ymm_os_enabled", jbool(p.ymm_os_enabled))
+                        .add("xcr0", jnum(p.xcr0))
+                        .str())
+        .add("tsc_ghz", jnum(p.tsc_ghz))
+        .add("core_ghz", jnum(p.core_ghz))
+        .add("fma_latency_cyc", jnum(p.fma_latency_cyc))
+        .add("peak_fma_flop_per_cyc", jnum(p.peak_fma_flop_per_cyc))
+        .add("inferred_fma_ports", jnum(p.inferred_fma_ports))
+        .add("load_bw_sweep", sweep.str())
+        .add("load_buffer_locked", jbool(p.load_buffer_locked))
+        .add("l1d_bw_b_per_cyc", jnum(p.l1d_bw_b_per_cyc))
+        .add("l2_bw_b_per_cyc", jnum(p.l2_bw_b_per_cyc))
+        .add("l3_bw_b_per_cyc", jnum(p.l3_bw_b_per_cyc))
+        .add("dram_bw_gb_s", jnum(p.dram_bw_gb_s))
+        .add("probe_units", probes.str())
+        .add("gemm_blocking", JObj()
+                                  .add("mr", jnum(uint64_t(p.gemm_mr)))
+                                  .add("nr", jnum(uint64_t(p.gemm_nr)))
+                                  .add("kc", jnum(uint64_t(p.gemm_kc)))
+                                  .add("mc", jnum(uint64_t(p.gemm_mc)))
+                                  .add("nc", jnum(uint64_t(p.gemm_nc)))
+                                  .add("rationale", jstr(p.blocking_rationale))
+                                  .str())
+        .add("elapsed_ms", jnum(p.elapsed_ms))
+        .str();
+}
+
+void print_profile(const SiliconPhysicsProfile& p) {
+    say("  [probe]   {} | {}  P-cores={} E-cores={} logical={} hybrid={}  pinned cpu {} (EfficiencyClass={})", p.vendor, p.brand,
+        p.p_cores, p.e_cores, p.logical_cpus, p.hybrid ? "yes" : "no", p.pinned_cpu, p.pinned_efficiency_class);
+    say("  [cache]   ({}) L1D {} KiB ({}-way, {} B lines) | L2 {:.2f} MiB ({}-way) | L3 {:.2f} MiB ({}-way)", p.cache_leaf,
+        p.l1d_bytes / 1024, p.l1d_ways, p.cache_line_bytes, double(p.l2_bytes) / (1 << 20), p.l2_ways, double(p.l3_bytes) / (1 << 20),
+        p.l3_ways);
+    say("  [isa]     avx2={} fma3={} bmi1={} bmi2={} avx512f_hw={} avx512_os_enabled={} (XCR0=0x{:x})", p.avx2, p.fma3, p.bmi1, p.bmi2,
+        p.avx512f_hw, p.avx512_os_enabled, p.xcr0);
+    for (const auto& u : p.probe_units) {
+        say("  [tcb]     {:<22} {}  code={:>4} B insts={:>3} spill_frame={} sha256={}..", u.name, u.verified ? "VERIFIED" : "REJECTED",
+            u.code_bytes, u.inst_count, u.spill_frame ? "yes" : "no", u.sha256_code.substr(0, 16));
+    }
+    say("  [physics] core {:.3f} GHz (TSC {:.4f} GHz) | FMA latency {:.2f} cyc | FMA peak {:.2f} FLOP/cyc -> {} FMA port(s)", p.core_ghz,
+        p.tsc_ghz, p.fma_latency_cyc, p.peak_fma_flop_per_cyc, p.inferred_fma_ports);
+    for (const auto& pt : p.load_bw_sweep) {
+        say("  [load_bw] {:>9} KiB  {:>7.2f} B/cyc  {:>8.1f} GB/s", pt.bytes / 1024, pt.bytes_per_cyc, pt.gb_per_s);
+    }
+    say("  [load_bw] summary: L1D {:.1f} B/cyc | L2 {:.1f} B/cyc | L3 {:.1f} B/cyc | DRAM {:.1f} GB/s (buffer {})", p.l1d_bw_b_per_cyc,
+        p.l2_bw_b_per_cyc, p.l3_bw_b_per_cyc, p.dram_bw_gb_s, p.load_buffer_locked ? "VirtualLock'ed" : "unlocked");
+    say("  [blocking] MR={} NR={} kc={} mc={} nc={}  ({})", p.gemm_mr, p.gemm_nr, p.gemm_kc, p.gemm_mc, p.gemm_nc, p.blocking_rationale);
+    say("  [probe]   elapsed {:.1f} ms", p.elapsed_ms);
+}
+
+int cmd_probe(bool json) {
+    g_json = json;
+    auto p = probe_silicon();
+    if (!p) {
+        if (json) {
+            std::println("{}", JObj().add("schema", jstr("jot.silicon_probe/1")).add("result", jstr("FAILED")).add("error", jstr(p.error())).str());
+        } else {
+            std::println("probe failed: {}", p.error());
+        }
+        return 2;
+    }
+    if (json) {
+        std::println("{}", profile_json(*p));
+    } else {
+        say("jot probe  (Phase 1.2 Live Silicon Physics Auto-Prober, unprivileged Ring 3)");
+        print_profile(*p);
+    }
+    return 0;
+}
+
+std::string superopt_json(const SuperoptReport& r, bool recertified, const HybridVerifyReport* wh) {
+    JArr cands;
+    for (size_t i = 0; i < r.top_candidates.size(); ++i) {
+        const SuperoptCandidate& c = r.top_candidates[i];
+        cands.add(JObj()
+                      .add("selected_as", jstr(c.selected_as))
+                      .add("schedule", schedule_json(c.sched))
+                      .add("code_bytes", jnum(c.code_bytes))
+                      .add("hot_loop_bytes", jnum(c.hot_loop_bytes))
+                      .add("uops_per_iter", jnum(uint64_t(c.uops_per_iter)))
+                      .add("lb_cyc_per_k", jnum(c.lb_cyc_per_k))
+                      .add("predicted_cyc_per_k", jnum(c.sim_cyc_per_k))
+                      .add("predicted_flop_per_cyc", jnum(c.predicted_flop_per_cyc))
+                      .add("measured_cyc_per_k", jnum(c.measured_cyc_per_k))
+                      .add("measured_flop_per_cyc", jnum(c.measured_flop_per_cyc))
+                      .add("max_rel_err", jnum(c.max_rel_err))
+                      .add("verified", jbool(c.verified))
+                      .add("numerics_ok", jbool(c.numerics_ok))
+                      .add("hybrid_checked", jbool(c.hybrid_checked))
+                      .add("hybrid_verified", jbool(c.hybrid_verified))
+                      .add("winner", jbool(int(i) == r.winner_index))
+                      .add("note", jstr(c.note))
+                      .str());
+    }
+    return JObj()
+        .add("schema", jstr("jot.superopt/1"))
+        .add("model", JObj()
+                          .add("fma_ports", jnum(r.model.fma_ports))
+                          .add("load_ports", jnum(r.model.load_ports))
+                          .add("alu_ports", jnum(r.model.alu_ports))
+                          .add("uop_width", jnum(r.model.uop_width))
+                          .add("fma_lat", jnum(r.model.fma_lat))
+                          .add("load_lat", jnum(r.model.load_lat))
+                          .add("window", jnum(r.model.window))
+                          .str())
+        .add("candidates_total", jnum(r.candidates_total))
+        .add("candidates_evaluated", jnum(r.candidates_evaluated))
+        .add("candidates_pruned", jnum(r.candidates_pruned))
+        .add("prune_factor", jnum(r.prune_factor))
+        .add("best_sim_cyc_per_k", jnum(r.best_sim_cyc_per_k))
+        .add("kc", jnum(uint64_t(r.kc)))
+        .add("live_k", jnum(uint64_t(r.live_k)))
+        .add("static_ms", jnum(r.static_ms))
+        .add("live_ms", jnum(r.live_ms))
+        .add("top_candidates", cands.str())
+        .add("winner", JObj()
+                           .add("schedule", schedule_json(r.winner))
+                           .add("plan", jstr(schedule_str(r.winner)))
+                           .add("code_size", jnum(uint64_t(r.winner_kernel.code.size())))
+                           .add("sha256_code", jstr(to_hex(r.winner_cert.sha256_code)))
+                           .add("cert_digest", jstr(to_hex(r.winner_cert.cert_digest)))
+                           .add("measured_flop_per_cyc",
+                                jnum(r.winner_index >= 0 ? r.top_candidates[size_t(r.winner_index)].measured_flop_per_cyc : 0.0))
+                           .add("recertified", jbool(recertified))
+                           .add("hybrid", wh ? hybrid_brief_json(*wh) : std::string("null"))
+                           .str())
+        .str();
+}
+
 int cmd_bench(const std::filesystem::path& examples, bool json) {
     g_json = json;
     say("jot bench  (Stage 0 / Milestone 0.1.1, target x86_64.avx2_golden_cove)");
@@ -839,10 +1113,17 @@ int cmd_bench(const std::filesystem::path& examples, bool json) {
     WaveUnit& wdot = W[2];
     WaveUnit& wsp = W[3];
     std::map<const Pipeline*, HybridVerifyReport> hybrid;
+    Pipeline gemm;  // Phase 1.2: examples/gemm_micro_6x16_f32.jots (abi.spill_frame, shipped default schedule)
     {
         auto d = run_pipeline(examples / "dot_f32.jots");
         if (!d) return say("  dot_f32.jots: {}", d.error()), 2;
         dot = std::move(*d);
+        auto g = run_pipeline(examples / "gemm_micro_6x16_f32.jots");
+        if (!g) return say("  gemm_micro_6x16_f32.jots: {}", g.error()), 2;
+        gemm = std::move(*g);
+        if (gemm.kernel.abi != abi::KernelAbi::GemmMicro6x16F32 || !gemm.irc.contract.has_spill_frame) {
+            return say("  gemm_micro_6x16_f32.jots: expected a GemmMicro6x16F32 abi.spill_frame unit"), 2;
+        }
         for (auto& v : F) {
             auto f = run_pipeline(examples / v.file);
             if (!f) return say("  {}: {}", v.file, f.error()), 2;
@@ -862,6 +1143,7 @@ int cmd_bench(const std::filesystem::path& examples, bool json) {
         std::vector<const Pipeline*> all{&dot};
         for (auto& v : F) all.push_back(&v.P);
         for (auto& w : W) all.push_back(&w.P);
+        all.push_back(&gemm);
         for (const Pipeline* P : all) {
             say("  [certify] {:<18} {}  code={:>4} B insts={:>3} sha256={}..  template={}", P->kernel.unit_name,
                 P->ok() ? "VERIFIED" : "REJECTED", P->cert.code_size, P->cert.inst_count,
@@ -922,6 +1204,42 @@ int cmd_bench(const std::filesystem::path& examples, bool json) {
     say("  [timer]   lfence;rdtscp overhead={:.0f} ticks  TSC={:.4f} GHz (2x60ms QPC calibration drift {:.4f}%)",
         timer.overhead(), timer.tsc_ghz(), timer.tsc_ghz_drift() * 100);
     say("  [thermal] effective P-core clock (verified add-chain probe) = {:.3f} GHz", thermal.baseline_core_ghz());
+
+    // ---------------- Phase 1.2: live silicon probe -> superoptimizer -> verified winner ----------
+    ProbeOptions popt;
+    popt.timer = &timer;
+    auto prof = probe_silicon(popt);
+    if (!prof) return say("  probe_silicon: {}", prof.error()), 2;
+    print_profile(*prof);
+    SuperoptOptions sopt;
+    sopt.timer = &timer;
+    auto so = superopt_gemm_micro(*prof, gemm.ir, sopt);
+    if (!so) return say("  superopt: {}", so.error()), 2;
+    say("  [superopt] {} candidates: {} simulated, {} pruned by the lower bound (> {:.2f} x best {:.3f} cyc/k); static {:.1f} ms, live {:.1f} ms",
+        so->candidates_total, so->candidates_evaluated, so->candidates_pruned, so->prune_factor, so->best_sim_cyc_per_k, so->static_ms,
+        so->live_ms);
+    for (size_t i = 0; i < so->top_candidates.size(); ++i) {
+        const SuperoptCandidate& c = so->top_candidates[i];
+        say("  [superopt] {} {:<20} {:<70} pred {:>5.2f} cyc/k {:>5.1f} FLOP/cyc | measured {:>5.2f} cyc/k {:>5.1f} FLOP/cyc | {} {}{}",
+            int(i) == so->winner_index ? "*" : " ", c.selected_as, schedule_str(c.sched), c.sim_cyc_per_k, c.predicted_flop_per_cyc,
+            c.measured_cyc_per_k, c.measured_flop_per_cyc,
+            !c.verified ? "REJECTED" : c.hybrid_verified ? "VERIFIED+hybrid" : c.hybrid_checked ? "hybrid REJECTED" : "VERIFIED",
+            c.numerics_ok ? std::format("err {:.1e}", c.max_rel_err) : std::string("numerics FAIL"), c.note.empty() ? "" : " (" + c.note + ")");
+    }
+    // Zero trust: the winner's bytes are re-certified from scratch against the IR (full
+    // certify_unit + 3-tier hybrid verifier) before they are mapped for the GEMM benchmark.
+    const VerificationCertificate winner_cert = certify_unit(gemm.ir, so->winner_kernel.code);
+    const bool recertified = winner_cert.verified && winner_cert.cert_digest == so->winner_cert.cert_digest;
+    if (!recertified) return say("  superopt winner failed re-certification"), 2;
+    const HybridVerifyReport winner_hybrid = verify_hybrid(gemm.ir, so->winner_kernel.code, winner_cert);
+    say("  [winner]  {}  code={} B  certify_unit {}  hybrid {}  tier1 {:.1f} us | tier2 {:.1f} us | tier3 {:.1f} us", schedule_str(so->winner),
+        so->winner_kernel.code.size(), recertified ? "VERIFIED" : "REJECTED", winner_hybrid.verdict(), winner_hybrid.tier1.elapsed_us,
+        winner_hybrid.tier2.elapsed_us, winner_hybrid.tier3.elapsed_us);
+    if (!winner_hybrid.verified) return say("  superopt winner failed 3-tier hybrid verification"), 2;
+    auto gu = ExecutableUnit::load(so->winner_kernel.code, winner_cert, abi::KernelAbi::GemmMicro6x16F32,
+                                   std::max<uint32_t>(32, gemm.irc.contract.min_align));
+    if (!gu) return say("  load gemm winner: {}", gu.error()), 2;
+    const ExecutableUnit gemm_u = std::move(*gu);
 
     constexpr uint64_t kMaxN = 1u << 20;
     constexpr uint64_t kPad = 64;  // canary floats after every output buffer
@@ -1506,6 +1824,148 @@ int cmd_bench(const std::filesystem::path& examples, bool json) {
         }
     }
 
+    // ---------------- Phase 1.2: register-tiled gemm_f32 vs MSVC ---------------------------------
+    JArr gemm_shapes_json;
+    uint64_t gemm_elems_checked = 0;
+    {
+        struct GemmShape {
+            const char* label;
+            size_t M, N, K;
+            size_t samples, warmup;
+        };
+        const GemmShape kShapes[] = {
+            {"L1_48", 48, 48, 48, 2001, 20},    {"edge_127", 127, 131, 113, 301, 5}, {"L2_192", 192, 192, 192, 201, 3},
+            {"L2_256", 256, 256, 256, 101, 2},  {"L3_512", 512, 512, 512, 51, 1},
+        };
+        const size_t mc = prof->gemm_mc, kc = prof->gemm_kc, nc = prof->gemm_nc;
+        GemmWorkspace ws;
+        if (!ws.reserve(mc * kc, nc * kc)) return say("  gemm workspace reservation failed"), 2;
+        constexpr size_t kMaxElems = 512 * 512;
+        struct AlignedBuf {
+            float* p = nullptr;
+            explicit AlignedBuf(size_t n) : p(static_cast<float*>(_aligned_malloc(n * sizeof(float), 64))) {
+                if (p) std::fill(p, p + n, 0.0f);
+            }
+            ~AlignedBuf() { _aligned_free(p); }
+        };
+        AlignedBuf gA(kMaxElems), gB(kMaxElems), gC(kMaxElems), gC0(kMaxElems), gV(kMaxElems);
+        if (!gA.p || !gB.p || !gC.p || !gC0.p || !gV.p) return say("  gemm buffers: allocation failed"), 2;
+        std::vector<double> ref(kMaxElems), refabs(kMaxElems);
+        say("");
+        say("== gemm_f32  C = alpha*A*B + beta*C  (jot: superopt winner {} via ffi_call_gemm_f32, mc={} kc={} nc={}, reused GemmWorkspace)",
+            schedule_str(so->winner), mc, kc, nc);
+        say("   {:<9} {:>13}  {:>11} {:>8} {:>8}  {:>11} {:>8}  {:>11} {:>8}  {:>11} {:>8}  {:>7} {:>7} {:>7}  {}", "shape", "M x N x K",
+            "jot ns", "FLOP/cyc", "GFLOP/s", "prec ns", "FLOP/cyc", "fast ns", "FLOP/cyc", "blk ns", "FLOP/cyc", "x prec", "x fast", "x blk",
+            "check");
+        for (const GemmShape& sh : kShapes) {
+            const size_t M = sh.M, N = sh.N, K = sh.K;
+            float* Ag = gA.p;
+            float* Bg = gB.p;
+            float* Cg = gC.p;
+            float* C0 = gC0.p;
+            float* V = gV.p;
+            for (size_t i = 0; i < M * K; ++i) Ag[i] = uniform_pm1();
+            for (size_t i = 0; i < K * N; ++i) Bg[i] = uniform_pm1();
+            for (size_t i = 0; i < M * N; ++i) C0[i] = uniform_pm1();
+            // double reference (products of binary32 are exact in binary64) + sum|a*b| per element
+            std::fill(ref.begin(), ref.begin() + std::ptrdiff_t(M * N), 0.0);
+            std::fill(refabs.begin(), refabs.begin() + std::ptrdiff_t(M * N), 0.0);
+            for (size_t i = 0; i < M; ++i) {
+                for (size_t k = 0; k < K; ++k) {
+                    const double a = Ag[i * K + k];
+                    for (size_t j = 0; j < N; ++j) {
+                        const double p = a * double(Bg[k * N + j]);
+                        ref[i * N + j] += p;
+                        refabs[i * N + j] += std::abs(p);
+                    }
+                }
+            }
+            const double g_jot = gamma_k(double(K + 2));       // Higham: one rounding per fma + alpha + beta
+            const double g_msvc = gamma_k(double(2 * K + 3));  // unfused mul + add per step (+ alpha, beta)
+            double worst_jot = 0;
+            bool jot_ok = true, base_ok = true;
+            // validate(fn, alpha, beta, bound): C <- NaN (beta == 0) or C0, run, check every element
+            auto validate = [&](auto&& fn, float alpha, float beta, double g, double* worst) {
+                for (size_t i = 0; i < M * N; ++i) V[i] = beta == 0.0f ? std::numeric_limits<float>::quiet_NaN() : C0[i];
+                if (!fn(alpha, beta, V)) return false;
+                bool ok = true;
+                for (size_t i = 0; i < M * N; ++i) {
+                    const double cin = beta == 0.0f ? 0.0 : double(C0[i]);
+                    const double want = double(alpha) * ref[i] + double(beta) * cin;
+                    const double scale = std::abs(double(alpha)) * refabs[i] + std::abs(double(beta) * cin);
+                    const double err = std::abs(double(V[i]) - want);
+                    if (!(err <= g * scale * (1 + 1e-9) + 1e-300)) ok = false;  // NaN fails
+                    if (worst && scale > 0) *worst = std::max(*worst, err / scale);
+                }
+                gemm_elems_checked += M * N;
+                return ok;
+            };
+            auto jot_fn = [&](float alpha, float beta, float* C) {
+                return ffi_call_gemm_f32(gemm_u, M, N, K, alpha, Ag, K, Bg, N, beta, C, N, mc, kc, nc, &ws).has_value();
+            };
+            auto prec_fn = [&](float alpha, float beta, float* C) { return msvc_gemm_precise(M, N, K, alpha, Ag, Bg, beta, C), true; };
+            auto fast_fn = [&](float alpha, float beta, float* C) { return msvc_gemm_fast(M, N, K, alpha, Ag, Bg, beta, C), true; };
+            auto blk_fn = [&](float alpha, float beta, float* C) { return msvc_gemm_blocked_fast(M, N, K, alpha, Ag, Bg, beta, C), true; };
+            for (const auto& [alpha, beta] : {std::pair{1.0f, 0.0f}, std::pair{0.75f, 0.5f}}) {
+                jot_ok &= validate(jot_fn, alpha, beta, g_jot, &worst_jot);
+                base_ok &= validate(prec_fn, alpha, beta, g_msvc, nullptr);
+                base_ok &= validate(fast_fn, alpha, beta, g_msvc, nullptr);
+                base_ok &= validate(blk_fn, alpha, beta, g_msvc, nullptr);
+            }
+            // gate negatives on this shape (no execution)
+            jot_ok &= !ffi_call_gemm_f32(gemm_u, M, N, K, 1.0f, Ag, K - 1, Bg, N, 0.0f, Cg, N, mc, kc, nc, &ws).has_value();
+            jot_ok &= !ffi_call_gemm_f32(gemm_u, M, N, K, 1.0f, Ag, K, Bg, N, 0.0f, Ag, N, mc, kc, nc, &ws).has_value();
+            jot_ok &= !ffi_call_gemm_f32(dot_u, M, N, K, 1.0f, Ag, K, Bg, N, 0.0f, Cg, N, mc, kc, nc, &ws).has_value();
+
+            // timing: alpha = 1, beta = 0 (idempotent), one shared C buffer, block-interleaved
+            std::vector<std::function<void()>> fns{
+                [&] { (void)ffi_call_gemm_f32(gemm_u, M, N, K, 1.0f, Ag, K, Bg, N, 0.0f, Cg, N, mc, kc, nc, &ws); },
+                [&] { msvc_gemm_precise(M, N, K, 1.0f, Ag, Bg, 0.0f, Cg); },
+                [&] { msvc_gemm_fast(M, N, K, 1.0f, Ag, Bg, 0.0f, Cg); },
+                [&] { msvc_gemm_blocked_fast(M, N, K, 1.0f, Ag, Bg, 0.0f, Cg); },
+            };
+            const auto reading = thermal.sample();
+            const double core_per_tsc = reading.core_ghz / timer.tsc_ghz();
+            const auto st = timer.measure_interleaved(fns, sh.samples, sh.warmup);
+            const double flops = 2.0 * double(M) * double(N) * double(K);
+            auto ns = [&](size_t j) { return std::max(st[j].median, 1.0) / timer.tsc_ghz(); };
+            auto fpc = [&](size_t j) { return flops / (std::max(st[j].median, 1.0) * core_per_tsc); };
+            const bool passed = jot_ok && base_ok;
+            all_ok &= passed;
+            say("   {:<9} {:>13}  {:>11.0f} {:>8.2f} {:>8.1f}  {:>11.0f} {:>8.2f}  {:>11.0f} {:>8.2f}  {:>11.0f} {:>8.2f}  {:>6.2f}x {:>6.2f}x {:>6.2f}x  {} "
+                "max|err|/scale={:.1e} (gamma(K+2)={:.1e})",
+                sh.label, std::format("{}x{}x{}", M, N, K), ns(0), fpc(0), flops / ns(0), ns(1), fpc(1), ns(2), fpc(2), ns(3), fpc(3),
+                ns(1) / ns(0), ns(2) / ns(0), ns(3) / ns(0), passed ? "ok" : "FAIL", worst_jot, g_jot);
+            gemm_shapes_json.add(JObj()
+                                     .add("label", jstr(sh.label))
+                                     .add("M", jnum(uint64_t(M)))
+                                     .add("N", jnum(uint64_t(N)))
+                                     .add("K", jnum(uint64_t(K)))
+                                     .add("samples", jnum(uint64_t(st[0].samples)))
+                                     .add("core_ghz", jnum(reading.core_ghz))
+                                     .add("jot_ns", jnum(ns(0)))
+                                     .add("jot_flop_per_cyc", jnum(fpc(0)))
+                                     .add("jot_gflops", jnum(flops / ns(0)))
+                                     .add("prec_ns", jnum(ns(1)))
+                                     .add("prec_flop_per_cyc", jnum(fpc(1)))
+                                     .add("fast_ns", jnum(ns(2)))
+                                     .add("fast_flop_per_cyc", jnum(fpc(2)))
+                                     .add("blocked_fast_ns", jnum(ns(3)))
+                                     .add("blocked_fast_flop_per_cyc", jnum(fpc(3)))
+                                     .add("speedup_prec", jnum(ns(1) / ns(0)))
+                                     .add("speedup_fast", jnum(ns(2) / ns(0)))
+                                     .add("speedup_blocked_fast", jnum(ns(3) / ns(0)))
+                                     .add("max_rel_err", jnum(worst_jot))
+                                     .add("higham_bound", jnum(g_jot))
+                                     .add("baselines_ok", jbool(base_ok))
+                                     .add("passed", jbool(passed))
+                                     .str());
+        }
+        say("   (every output element of every implementation checked vs a binary64 reference for (alpha, beta) = (1, 0) with");
+        say("    NaN-poisoned C and (0.75, 0.5): jot within gamma(K+2) * (|alpha| sum|ab| + |beta c|), MSVC within gamma(2K+3); {} elements)",
+            gemm_elems_checked);
+    }
+
     const auto end = thermal.sample();
     say("");
     say("  [thermal] end: core {:.3f} GHz (drift {:+.2f}% vs start), TSC/wall dev {:.3f}% -> {}", end.core_ghz, -end.drop * 100,
@@ -1581,6 +2041,7 @@ int cmd_bench(const std::filesystem::path& examples, bool json) {
             const std::string_view role = v.is_default ? "default" : std::string_view(v.key) == "v01" ? "baseline" : "candidate";
             units.add(unit_json(v.P, v.key, role, v.label));
         }
+        units.add(unit_json(gemm, "gemm_micro_6x16_f32", "gemm", "jot gemm_micro_6x16_f32 (6x16 AVX2/FMA, abi.spill_frame)"));
         JObj doc;
         doc.add("schema", jstr("jot.bench/1"))
             .add("tool", jstr("jot bench"))
@@ -1635,6 +2096,24 @@ int cmd_bench(const std::filesystem::path& examples, bool json) {
                              .add("dense", wave_dense_json.str())
                              .add("sparse", wave_sparse_json.str())
                              .str())
+            .add("silicon_probe", profile_json(*prof))
+            .add("superopt", superopt_json(*so, recertified, &winner_hybrid))
+            .add("gemm", JObj()
+                             .add("slice", jstr("phase1.2B"))
+                             .add("unit", jstr("gemm_micro_6x16_f32"))
+                             .add("schedule", schedule_json(so->winner))
+                             .add("plan", jstr(schedule_str(so->winner)))
+                             .add("sha256_code", jstr(to_hex(winner_cert.sha256_code)))
+                             .add("cert_digest", jstr(to_hex(winner_cert.cert_digest)))
+                             .add("hybrid_verdict", jstr(winner_hybrid.verdict()))
+                             .add("mc", jnum(uint64_t(prof->gemm_mc)))
+                             .add("kc", jnum(uint64_t(prof->gemm_kc)))
+                             .add("nc", jnum(uint64_t(prof->gemm_nc)))
+                             .add("elements_checked", jnum(gemm_elems_checked))
+                             .add("baselines", jstr("msvc /O2 /Oi /arch:AVX2: precise = ikj /fp:precise; fast = ikj /fp:fast + fp_contract(on); "
+                                                    "blocked_fast = 64x64x64 cache-blocked ikj /fp:fast + fp_contract(on)"))
+                             .add("shapes", gemm_shapes_json.str())
+                             .str())
             .add("result", jstr(all_ok ? "ALL CHECKS PASSED" : "CHECK FAILURES"));
         std::println("{}", doc.str());
     }
@@ -1681,6 +2160,7 @@ int main(int argc, char** argv) {
     }
     try {
         if (!bad_opt && args.size() == 2 && args[0] == "verify") return cmd_verify(args[1], json, copt);
+        if (args.size() == 1 && args[0] == "probe") return cmd_probe(json);
         if (!args.empty() && args[0] == "bench" && args.size() <= 2) {
             return cmd_bench(args.size() == 2 ? std::filesystem::path(args[1]) : find_examples(), json);
         }
@@ -1691,5 +2171,6 @@ int main(int argc, char** argv) {
     }
     std::println("usage: jot verify <file.jots> [--json] [--cache-dir <dir>] [--cache-max-bytes <n>] [--no-cache]");
     std::println("       jot bench [examples-dir] [--json]");
+    std::println("       jot probe [--json]");
     return 1;
 }
