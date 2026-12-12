@@ -3,10 +3,13 @@
 #include "jot_runtime_win64.hpp"
 #include "jot_superopt.hpp"
 #include "jot_x64_encoder.hpp"
+#include "jot_multicore.hpp"
+#include "jot_projector.hpp"
 
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -15,6 +18,7 @@
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <future>
 #include <initializer_list>
 #include <iterator>
 #include <memory>
@@ -26,6 +30,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -44,6 +49,10 @@ template <typename T>
 T require(std::expected<T, std::string> result) {
     if (!result) throw std::runtime_error(result.error());
     return std::move(*result);
+}
+
+void require(std::expected<void, std::string> result) {
+    if (!result) throw std::runtime_error(result.error());
 }
 
 UnitIR parse(std::string_view source) {
@@ -1458,7 +1467,7 @@ unsigned phase1_review_checks(const WaveSuite& w, unsigned& checks) {
 
 // 12. Use a small independent frame so every negative case has a known-good
 // control. P=3, X=2, scratch=16. None of these bytes are mapped for execution.
-Bytes test_frame(const Bytes& body, uint32_t frame = 48) {
+Bytes test_frame(const Bytes& body, uint32_t frame = 48, bool append_xor = true) {
     CodeBuffer b;
     Asm a(b);
     for (uint8_t r : {x64::RBX, x64::RSI, x64::RDI}) a.push_r64(r);
@@ -1466,7 +1475,7 @@ Bytes test_frame(const Bytes& body, uint32_t frame = 48) {
     a.vmovaps_store_xmm128({x64::RSP, -1, 1, 0}, 6);
     a.vmovaps_store_xmm128({x64::RSP, -1, 1, 16}, 7);
     b.bytes.insert(b.bytes.end(), body.begin(), body.end());
-    a.vxorps(0, 0, 0, true);
+    if (append_xor) a.vxorps(0, 0, 0, true);
     a.vzeroupper();
     a.vmovaps_load_xmm128(6, {x64::RSP, -1, 1, 0});
     a.vmovaps_load_xmm128(7, {x64::RSP, -1, 1, 16});
@@ -2044,10 +2053,823 @@ void review_physics(const GemmFixture& g, const SiliconPhysicsProfile& profile, 
     expect(!superopt_gemm_micro(profile, g.input.ir, opt), "jot_superopt.hpp:520  zero timing samples yields a winner");
 }
 
-// Additional findings from the independent source review. Run with --review
-// to check them in one pass, without executing any candidate bytes.
+// 14. Leaf and framed NT exits. These synthetic streams are verifier inputs only.
+void test_nt_exits() {
+    const Bytes nt{0xc4, 0xe1, 0x7c, 0x2b, 0x02};  // vmovntps [rdx], ymm0
+    for (bool frame : {false, true}) {
+        auto verify = [&](Bytes body, bool fence, int jump = -1) {
+            if (jump >= 0) body.insert(body.end(), {0xeb, uint8_t(jump)});
+            if (fence) body.insert(body.end(), {0x0f, 0xae, 0xf8});
+            if (frame) return verify_machine_code(test_frame(body, 48, false), {}, true);
+            body.insert(body.end(), {0xc5, 0xf8, 0x77, 0xc3});
+            return verify_machine_code(body);
+        };
+        auto c = verify(nt, true, 0);
+        check(c.verified && c.uses_nt_stores && c.writes_memory && certificate_intact(c), "branch to sfence");
+        c.uses_nt_stores = false;
+        check(!certificate_intact(c), "JOT-CERT/4 must bind uses_nt_stores");
+        check(reports(verify(nt, false), "abi.sfence_missing"), "unfenced NT exit");
+        for (int delta : {3, 6})
+            check(reports(verify(nt, true, delta), "abi.sfence_bypass"), "jump into fenced epilogue");
+        for (const auto [index, value] : {std::pair{2, 0x78}, {2, 0xfc}, {4, 0xc0}}) {
+            auto bad = nt;
+            bad[index] = uint8_t(value);
+            check(!verify(bad, true).verified, "vmovntps requires L=1 W=0 and memory destination");
+        }
+    }
+}
+
+struct AotFixture {
+    Example input = example("axpy_f32_aot.jots", KernelAbi::AxpyF32, "460df2edcedb9f4794d23a061095d24fd7ab76847bfafad0f5d081a4cec3fd5f");
+    CacheEntry entry;
+    ExecutableUnit unit;
+
+    AotFixture() {
+        test_codec(input);
+        const auto& ir = input.ir;
+        auto k = require(compile_unit(ir));
+        check(k.abi == input.kind && k.template_name == templates::kAxpyAotTemplate, "AXPY AOT lowering");
+        entry.unit_name = k.unit_name;
+        entry.template_name = k.template_name;
+        entry.abi = uint32_t(k.abi);
+        entry.ir_root = merkle_root(ir);
+        entry.key = ProofCache::cache_key(entry.ir_root);
+        entry.code = std::move(k.code);
+        for (const auto& p : k.provenance)
+            entry.provenance.push_back({p.pc_offset, p.layer2_op, p.layer0_axiom, p.asm_desc});
+        entry.cert = certify_unit(ir, entry.code);
+        const auto& c = entry.cert;
+        check(c.verified && certificate_intact(c) && c.uses_nt_stores && c.writes_memory && !c.uses_spill_frame &&
+              std::ranges::count(c.listing, "vmovntps", &DecodedInst::mnemonic) == 4, "AOT NT certificate");
+        const auto undeclared = mutate(input, "  tier.residency(Y, nt_bypass)\n", "");
+        check(reports(certify_unit(undeclared, entry.code), "abi.nt_undeclared"), "NT residency is mandatory");
+        check(!verify_ir(mutate(input, "Y, nt_bypass", "X, nt_bypass")).ok, "NT residency on read-only input");
+        entry.hybrid = verify_hybrid(ir, entry.code, c);
+        const auto& h = entry.hybrid;
+        check(h.verified && hybrid_report_intact(h), "AOT hybrid report");
+        for (const auto* t : {&h.tier1, &h.tier2, &h.tier3})
+            check(t->pass && t->obligations && t->diagnostics.empty(), t->name);
+        const TempCache temp;
+        check(kProofCacheBlobVersion == 4 && ProofCache(temp.path).put(entry), "put NT cache v4");
+        ProofCache cache(temp.path);
+        const auto hit = cache.get(entry.key, entry.ir_root);
+        check(hit && hit->code == entry.code && hit->cert.uses_nt_stores && hit->cert.cert_digest == c.cert_digest &&
+              certificate_intact(hit->cert) && hit->hybrid.report_digest == h.report_digest && hybrid_report_intact(hit->hybrid),
+              "v4 NT certificate and three tiers survive reopen");
+        auto stale = *hit;
+        stale.cert.uses_nt_stores = false;
+        const auto blob = cache_detail::encode_blob(stale);
+        check(blob.size() == fs::file_size(cache.blob_path(entry.key)) &&
+              cache_detail::write_atomic(cache.blob_path(entry.key), blob) &&
+              !cache.get(entry.key, entry.ir_root), "rehashing blob must not hide stale NT flag");
+        unit = require(ExecutableUnit::load(entry.code, c, k.abi, 32));
+    }
+};
+
+void test_nt_axpy(const ExecutableUnit& u) {
+    constexpr size_t max_n = 2097200;
+    Guarded gx(max_n * 4), gy(max_n * 4);
+    constexpr float alpha = -0.7314f;
+    for (size_t n : {0, 1, 7, 31, 32, 33, 1000, 4096, 4097, 5000, 2097152, 2097153, 2097200}) {
+        const size_t padded = (n + 7) & ~size_t(7);
+        float* x = gx.floats(padded);
+        float* y = gy.floats(padded);
+        auto input = [](size_t i) { return float(int(mix32(uint32_t(i)) % 1031) - 515) / 113.f; };
+        for (size_t i = 0; i < padded; ++i) {
+            x[i] = input(i);
+            y[i] = input(i + max_n);
+        }
+        require(ffi_call_axpy_f32(u, n, x, y, alpha));
+        for (size_t i = 0; i < padded; ++i) {
+            const float before = input(i + max_n);
+            const float want = i < n ? std::fma(alpha, input(i), before) : before;
+            if (!same_f32(x[i], input(i)) || !same_f32(y[i], want))
+                throw std::runtime_error(std::format("AXPY AOT N={} element {}", n, i));
+        }
+    }
+}
+
+void test_channel_partition() {
+    CacheLineChannel<uint64_t, 64> q;
+    uint64_t x = 0;
+    check(!q.try_pop(x) && q.capacity() == 64 && alignof(decltype(q)) >= 64, "empty SPSC channel");
+    for (uint64_t i = 0; i < q.capacity(); ++i) check(q.try_push(i), "fill SPSC");
+    check(!q.try_push(64) && q.size_approx() == 64, "full SPSC must reject push");
+    constexpr uint64_t count = 250003;
+    const auto deadline = GetTickCount64() + 15000;
+    std::jthread producer([&](std::stop_token stop) {
+        for (uint64_t i = q.capacity(); i < count; ++i)
+            while (!q.try_push(i)) {
+                if (stop.stop_requested()) return;
+                _mm_pause();
+            }
+    });
+    for (uint64_t i = 0; i < count; ++i) {
+        while (!q.try_pop(x)) {
+            check(GetTickCount64() < deadline, "SPSC stalled");
+            _mm_pause();
+        }
+        check(x == i, "SPSC reorder, duplicate or lost value at wraparound");
+    }
+    producer.join();
+    check(!q.try_pop(x) && q.size_approx() == 0, "drained SPSC");
+    auto proof = [](OwnershipSpan b) {
+        const OwnershipSpan s[] = {{0, 0, 8, 64, 96}, b};
+        return verify_no_race_partition(s);
+    };
+    const auto ok = proof({1, 8, 16, 128, 160});
+    check(ok.disjoint_bytes && ok.cache_line_clean && ok.active_workers == 2 && ok.why.empty(), "separate lines");
+    const auto shared = proof({1, 8, 16, 96, 128});
+    check(shared.disjoint_bytes && !shared.cache_line_clean && !shared.why.empty(), "false sharing");
+    for (const auto& bad : {OwnershipSpan{1, 8, 16, 92, 128}, {1, 8, 16, 0, 32}, {0, 8, 16, 128, 160},
+                            {1, 8, 8, 128, 160}, {1, 8, 16, 128, 128}, {1, 7, 16, 128, 160}}) {
+        const auto p = proof(bad);
+        check(!p.disjoint_bytes && !p.cache_line_clean && !p.why.empty(), "invalid partition");
+    }
+}
+
+void test_topology(PcoreTopologyPool& pool) {
+    DWORD length = 0;
+    GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &length);
+    Bytes buf(length);
+    DWORD_PTR allowed = 0, system = 0;
+    check(length && GetLogicalProcessorInformationEx(RelationProcessorCore,
+          reinterpret_cast<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*>(buf.data()), &length) &&
+          GetProcessAffinityMask(GetCurrentProcess(), &allowed, &system), "physical topology");
+    unsigned highest = 0;
+    DWORD_PTR expected = 0;
+    for (size_t off = 0; off < length;) {
+        const auto* info = reinterpret_cast<const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*>(buf.data() + off);
+        check(info->Size && info->Size <= length - off, "processor record length");
+        off += info->Size;
+        const auto& p = info->Processor;
+        if (!p.GroupCount || p.GroupMask[0].Group != 0) continue;
+        const auto mask = allowed & p.GroupMask[0].Mask;
+        if (!mask || p.EfficiencyClass < highest) continue;
+        if (p.EfficiencyClass > highest) {
+            expected = 0;
+            highest = p.EfficiencyClass;
+        }
+        expected |= DWORD_PTR(1) << std::countr_zero(mask);
+    }
+    check(expected && pool.size() == size_t(std::popcount(expected)), "one worker per physical P-core");
+    for (const auto& c : pool.cores()) {
+        check(c.logical_cpu >= 0 && c.logical_cpu < 64 && c.efficiency_class == highest, "P-core class");
+        const auto bit = DWORD_PTR(1) << c.logical_cpu;
+        check((expected & bit) != 0, "duplicate or SMT sibling selected");
+        expected &= ~bit;
+    }
+    check(!expected, "missing physical core");
+    const auto noop = [](size_t) {};
+    check(!pool.dispatch_wave(0, {}, noop) && !pool.dispatch_wave(pool.size() + 1, {}, noop), "worker bounds");
+    for (const auto& bad : {SoftRampConfig{true, -1, 1}, {true, 1, 0}, {true, kNaN, 1}, {true, 10001, 1}})
+        check(!pool.dispatch_wave(1, bad, noop), "invalid soft ramp");
+    check(!pool.dispatch_wave(pool.size(), {}, [](size_t) { throw std::runtime_error("worker"); }), "lost worker error");
+    MultiCoreTelemetry tel;
+    require(pool.dispatch_wave(pool.size(), {}, noop, &tel));
+    check(tel.workers.size() == pool.size() && !tel.migrated_count, "pinned workers after exception");
+    for (size_t i = 0; i < pool.size(); ++i)
+        check(tel.workers[i].logical_cpu == pool.cores()[i].logical_cpu, "actual worker CPU");
+}
+
+void check_dispatch(const PcoreTopologyPool& pool, const MultiCoreTelemetry& t, size_t threads, bool ramp, size_t active) {
+    check(t.no_race_verified && t.cache_line_disjoint && t.requested_cores == threads && t.active_cores == active &&
+          t.workers.size() == active && !t.migrated_count, "partition telemetry");
+    if (!active) return;
+    check(t.ramp_enabled == ramp && t.wall_us >= t.ramp_span_us &&
+          (ramp && active > 1 ? t.ramp_span_us > 0 : t.ramp_span_us == 0), "wave timing");
+    for (size_t i = 0; i < active; ++i) {
+        const auto& w = t.workers[i];
+        check(w.worker_id == i && w.logical_cpu == pool.cores()[i].logical_cpu && !w.migrated &&
+              w.start_offset_us >= 0 && w.exec_us >= 0, "worker telemetry");
+    }
+}
+
+void test_mt_gemm(PcoreTopologyPool& pool, const ExecutableUnit& u) {
+    struct Shape { size_t m, n, k, ldc; };
+    const Shape shapes[] = {{0, 3, 7, 3}, {5, 0, 7, 1}, {19, 17, 0, 32}, {1, 1, 1, 1}, {5, 15, 1, 15},
+                            {6, 16, 8, 16}, {7, 17, 9, 32}, {73, 19, 23, 19}, {97, 33, 17, 48}};
+    alignas(64) float a[97 * 23], b[23 * 33], ref[97 * 48 + 16], out[97 * 48 + 16];
+    uint32_t seed = 42;
+    auto next = [&] { return float(int(mix32(++seed) % 127) - 63) / 17.f; };
+    std::ranges::generate(a, next);
+    std::ranges::generate(b, next);
+    for (const auto& [m, n, k, ldc] : shapes) {
+        for (float beta : {0.f, 0.5f}) {
+            std::ranges::fill(ref, -123.f);
+            for (size_t i = 0; i < m; ++i)
+                for (size_t j = 0; j < n; ++j) ref[i * ldc + j] = beta ? next() : kNaN;
+            const std::vector<float> initial(std::begin(ref), std::end(ref));
+            require(ffi_call_gemm_f32(u, m, n, k, -1.25f, a, k, b, n, beta, ref, ldc, 12, 8, 32));
+            for (size_t i = 0; i < m; ++i)
+                for (size_t j = 0; j < n; ++j) check(std::isfinite(ref[i * ldc + j]), "GEMM NaN poison");
+            for (size_t threads : {size_t(1), size_t(2), size_t(4), pool.size()}) {
+                const auto spans = plan_gemm_partition(m, n, out, ldc, std::min(threads, pool.size()));
+                for (bool ramp : {true, false}) {
+                    std::ranges::copy(initial, out);
+                    MultiCoreTelemetry t;
+                    require(ffi_call_gemm_f32_mt(pool, u, m, n, k, -1.25f, a, k, b, n, beta, out, ldc, 12, 8, 32,
+                                                 threads, {ramp}, &t));
+                    check_dispatch(pool, t, threads, ramp, m && n ? spans.size() : 0);
+                    check(!std::memcmp(ref, out, sizeof(ref)), std::format("MT GEMM {}x{}x{} beta={} threads={}", m, n, k, beta, threads));
+                }
+            }
+        }
+    }
+    check(!ffi_call_gemm_f32_mt(pool, u, 1, 1, 1, 1, a, 1, b, 1, 0, a, 1, 6, 8, 16, 2), "MT GEMM C/A overlap");
+    check(!ffi_call_gemm_f32_mt(pool, u, 1, 1, 1, 1, a, 1, b, 1, 0, out, 1, 6, 8, 16, 0), "MT GEMM zero threads");
+}
+
+struct CsrInput {
+    float x[64]{};
+    std::vector<uint32_t> rp{0}, ci;
+    std::vector<float> val;
+
+    explicit CsrInput(size_t rows) {
+        for (size_t i = 0; i < 64; ++i) x[i] = float(int(mix32(i) % 83) - 41) / 7.f;
+        for (size_t r = 0; r < rows; ++r) {
+            for (size_t i = 0; i < (r * 13 + 9) % 37; ++i) {
+                ci.push_back(mix32(i + r * 37) % 64);
+                val.push_back(float(int(mix32(i + 11 * r) % 97) - 48) / 13.f);
+            }
+            rp.push_back(uint32_t(ci.size()));
+        }
+    }
+    SealedCsrMatrix seal() const {
+        return require(SealedCsrMatrix::seal(uint32_t(rp.size() - 1), 64, rp.data(), ci.data(), val.data()));
+    }
+};
+
+void test_mt_spmv(PcoreTopologyPool& pool, const ExecutableUnit& u) {
+    alignas(64) float ref[288], out[288];
+    for (size_t rows : {0, 1, 7, 8, 15, 16, 17, 31, 32, 33, 65, 257}) {
+        alignas(64) const CsrInput data(rows);
+        const auto csr = data.seal();
+        for (size_t shift : {0, 8}) {
+            std::ranges::fill(ref, -123.f);
+            require(ffi_call_spmv_csr_f32(u, csr, data.x, 64, ref + shift));
+            for (size_t threads : {size_t(1), size_t(2), size_t(4), pool.size()}) {
+                const auto spans = plan_spmv_partition(rows, out + shift, 32, std::min(threads, pool.size()));
+                for (bool audit : {true, false}) {
+                    MultiCoreTelemetry t;
+                    std::ranges::fill(out, -123.f);
+                    std::fill_n(out + shift, rows, kNaN);
+                    require(ffi_call_spmv_csr_f32_mt(pool, u, csr, data.x, 64, out + shift, threads, {audit}, &t, audit));
+                    check_dispatch(pool, t, threads, audit, spans.size());
+                    check(!std::memcmp(ref, out, sizeof(ref)), "MT SpMV absolute CSR offsets, padding and row bits");
+                }
+            }
+        }
+        check(csr.intact() && !ffi_call_spmv_csr_f32_mt(pool, u, csr, data.x, 63, out, 1), "MT SpMV sealed ingress");
+    }
+}
+
+// 15. Only compiler output from the unmodified examples reaches the emulator.
+void test_arm_rejections() {
+    constexpr uint32_t ret = 0xd65f03c0u;
+    auto reject = [](View code, std::string_view reason) {
+        const auto c = verify_arm64_machine_code(code);
+        check(!c.verified && std::ranges::any_of(c.diagnostics, [&](const auto& d) { return d.code == reason; }),
+              std::format("ARM64 {} expected for {}", reason, to_hex(code)));
+    };
+    reject({}, "abi.empty");
+    reject(Bytes{0xc0, 3, 0x5f}, "decode.truncated");
+    reject(Bytes{0x1f, 0x20, 3, 0xd5}, "abi.no_ret");
+    auto word = [&](uint32_t op, std::string_view reason) {
+        const uint32_t pair[] = {op, ret};
+        reject({reinterpret_cast<const uint8_t*>(pair), sizeof(pair)}, reason);
+    };
+    for (auto op : {0xd4000001u, 0xd4000002u, 0xd4000003u}) word(op, "hazard.syscall");
+    for (auto op : {0u, 0xd4200000u, 0xd4400000u}) word(op, "hazard.trap");
+    for (auto op : {0xd53b4200u, 0xd51b4200u, 0xd508871fu, 0xd50b7520u}) word(op, "hazard.privileged");
+    for (auto op : {0xd50b7e20u, 0xd50b7420u}) word(op, "hazard.rowhammer");
+    for (auto op : {0xd61f0000u, 0xd65f0000u, 0xd65f0bffu, 0xd65f0fffu}) word(op, "hazard.indirect_branch");
+    for (auto op : {0x94000001u, 0xd63f0000u}) word(op, "abi.call");
+    for (auto op : {0x10000000u, 0x90000000u, 0x58000000u, 0x9c000000u}) word(op, "abi.pc_relative");
+    for (auto op : {0x14000002u, 0x17ffffffu, 0x54000040u, 0xb4ffffe0u}) word(op, "cfi.branch_out_of_bounds");
+    for (auto op : {0x910003e0u, 0x9100001fu, 0xf94003e0u, 0x3d8003e0u, 0xa9bf7bfdu}) word(op, "abi.stack");
+    word(0xf8408400u, "decode.unpredictable");
+    for (unsigned r = 18; r <= 30; ++r) {
+        const auto reason = r == 18 ? "abi.platform_reg" : "abi.nonvolatile_reg";
+        word(0xd2800000u | r, reason);         // movz destination
+        word(0xf9400000u | (r << 5), reason);  // ldr base
+    }
+    for (unsigned r = 8; r <= 15; ++r) {
+        word(0x4e20cc00u | r, "abi.nonvolatile_reg");          // FMLA destination
+        word(0x1f000000u | (r << 10), "abi.nonvolatile_reg");  // FMADD addend
+    }
+}
+
+template<class T>
+Bytes arm_bytes(const T* src, size_t count) {
+    Bytes b(count * sizeof(T));
+    if (!b.empty()) std::memcpy(b.data(), src, b.size());
+    return b;
+}
+
+void test_arm_guards(const Arm64CompiledKernel& k, const Arm64Certificate& c, const UnitIR& other) {
+    auto reject = [&](const Arm64Certificate& cert, size_t nx, size_t ny, bool writable, uint64_t limit, std::string_view reason) {
+        Arm64EmuState s;
+        s.x[0] = 1;
+        s.x[1] = 0x1000;
+        s.x[2] = 0x2000;
+        std::vector<Arm64MemRegion> mem{{"X", s.x[1], Bytes(nx), false}, {"Y", s.x[2], Bytes(ny), writable}};
+        const auto result = emulate_arm64(k.code, cert, s, mem, limit);
+        check(!result && result.error().code == reason, reason);
+    };
+    auto bad = c;
+    bad.verified = false;
+    bad.cert_digest = compute_arm64_cert_digest(bad);
+    reject(bad, 4, 4, true, 100, "emu.unverified");
+    bad = c;
+    bad.listing.front().word ^= 1;
+    check(!arm64_certificate_intact(bad), "ARM64 listing bound to digest");
+    reject(bad, 4, 4, true, 100, "emu.cert_tampered");
+    bad = c;
+    bad.cert_digest[0] ^= 1;
+    reject(bad, 4, 4, true, 100, "emu.cert_tampered");
+    const auto different = require(compile_unit_arm64(other));
+    reject(verify_arm64_machine_code(different.code, merkle_root(other)), 4, 4, true, 100, "emu.code_mismatch");
+    reject(c, 3, 4, true, 100, "emu.oob_read");
+    reject(c, 4, 4, false, 100, "emu.readonly_write");
+    reject(c, 4, 4, true, 1, "emu.step_limit");
+}
+
+void check_higham(float native, float arm, double sum, double mag, size_t terms, size_t lanes, size_t extra) {
+    const double ku = double((terms + lanes - 1) / lanes + extra) * 0x1p-24;
+    const double bound = ku / (1.0 - ku) * mag;
+    check(std::abs(double(native) - sum) <= bound && std::abs(double(arm) - sum) <= bound &&
+          std::abs(double(native) - arm) <= 2 * bound, "native and NEON results outside Higham envelope");
+}
+
+void arm_parity(const Arm64CompiledKernel& k, const Arm64Certificate& c, const ExecutableUnit& u, size_t n) {
+    Arm64EmuState s;
+    s.x[0] = n;
+    std::vector<Arm64MemRegion> mem;
+    auto map = [&](const char* name, Bytes bytes, bool writable = false) {
+        const uint64_t base = (mem.size() + 1) * 0x10000;
+        s.x[mem.size() + 1] = base;
+        mem.push_back({name, base, std::move(bytes), writable});
+    };
+    auto run = [&] {
+        const auto r = emulate_arm64(k.code, c, s, mem);
+        if (!r) throw std::runtime_error(r.error().message);
+        check(*r && s.sp == kArm64SpCanary && s.x[30] == kArm64LrCanary, "AAPCS64 SP and LR");
+    };
+    auto output = [&](size_t i) {
+        float result;
+        const auto& bytes = mem.back().data;
+        check((i + 1) * 4 <= bytes.size(), "NEON output index");
+        std::memcpy(&result, bytes.data() + 4 * i, 4);
+        return result;
+    };
+    if (u.abi() == KernelAbi::SpmvCsrF32) {
+        alignas(64) const CsrInput data(n);
+        const auto csr = data.seal();
+        alignas(64) float y[65]{};
+        check(n <= std::size(y), "CSR edge capacity");
+        map("row_ptr", arm_bytes(data.rp.data(), n + 1));
+        map("col_idx", arm_bytes(data.ci.data(), data.ci.size()));
+        map("val", arm_bytes(data.val.data(), data.val.size()));
+        map("X", arm_bytes(data.x, 64));
+        map("Y", Bytes(n * 4, 0xff), true);
+        require(ffi_call_spmv_csr_f32(u, csr, data.x, 64, y));
+        if (n == 1) {
+            mem.back().data.pop_back();
+            const auto r = emulate_arm64(k.code, c, s, mem);
+            check(!r && r.error().code == "emu.oob_write", "one-byte short SpMV output");
+            mem.back().data.push_back(0xff);
+            s = {};
+            s.x[0] = n;
+            for (size_t i = 0; i < mem.size(); ++i) s.x[i + 1] = mem[i].base;
+        }
+        run();
+        for (size_t i = 0; i < n; ++i) {
+            double sum = 0, mag = 0;
+            for (size_t j = data.rp[i]; j < data.rp[i + 1]; ++j) {
+                const double term = double(data.val[j]) * data.x[data.ci[j]];
+                sum += term;
+                mag += std::abs(term);
+            }
+            check_higham(y[i], output(i), sum, mag, data.rp[i + 1] - data.rp[i], 8, 8);
+        }
+        return;
+    }
+    alignas(64) float a[4100], b[4100];
+    check(n <= std::size(a), "dense edge capacity");
+    for (size_t i = 0; i < n; ++i) {
+        a[i] = float(int(mix32(i + 23) % 101) - 50) / 17.f;
+        b[i] = float(int(mix32(i + 71) % 103) - 51) / 11.f;
+    }
+    map("A", arm_bytes(a, n));
+    if (u.abi() == KernelAbi::AxpyF32) {
+        constexpr float alpha = 0.3123f;
+        map("Y", arm_bytes(b, n), true);
+        s.v[0][0] = std::bit_cast<uint32_t>(alpha);
+        run();
+        require(ffi_call_axpy_f32(u, n, a, b, alpha));
+        for (size_t i = 0; i < n; ++i) check(same_f32(output(i), b[i]), "NEON vs native strict AXPY");
+        return;
+    }
+    const bool clamp = u.abi() == KernelAbi::ClampSumF32;
+    constexpr float lo = -0.625f, hi = 0.9375f;
+    if (clamp) {
+        s.v[0][0] = std::bit_cast<uint32_t>(lo);
+        s.v[1][0] = std::bit_cast<uint32_t>(hi);
+    } else {
+        map("B", arm_bytes(b, n));
+    }
+    run();
+    const float native = clamp ? require(ffi_call_clamp_sum_f32(u, n, a, lo, hi)) : require(ffi_call_dot_f32(u, n, a, b));
+    double sum = 0, mag = 0;
+    for (size_t i = 0; i < n; ++i) {
+        const double term = clamp ? double(std::clamp(a[i], lo, hi)) : double(a[i]) * b[i];
+        sum += term;
+        mag += std::abs(term);
+    }
+    check_higham(native, std::bit_cast<float>(s.v[0][0]), sum, mag, n, clamp ? 16 : 32, k.unit_name == "dot_f32" ? 8 : 12);
+}
+
+void test_arm_unit(const Example& input, const ExecutableUnit& u, const UnitIR& dot) {
+    const auto& ir = input.ir;
+    const auto k = require(compile_unit_arm64(ir));
+    const auto c = verify_arm64_machine_code(k.code, merkle_root(ir));
+    check(c.verified && arm64_certificate_intact(c) && c.sha256_ir == merkle_root(ir) && c.sha256_code == sha256(k.code) &&
+          c.listing.size() == k.provenance.size() && 4 * c.listing.size() == k.code.size() &&
+          !(c.used_gprs & ~0x3ffffu) && !(c.used_vecs & 0xff00u), "NEON volatile-only certificate");
+    for (size_t i = 0; i < c.listing.size(); ++i) {
+        const auto& d = c.listing[i];
+        const auto& p = k.provenance[i];
+        check(d.offset == 4 * i && d.offset == p.pc_offset && d.mnemonic == p.asm_desc &&
+              !p.layer0_axiom.empty() && !p.layer2_op.empty() && !(d.used_gprs & ~0x3ffffu) && !(d.used_vecs & 0xff00u),
+              std::format("{} pc {}: {} vs {}", k.unit_name, d.offset, d.mnemonic, p.asm_desc));
+    }
+    const auto report = require(validate_arm64_unit(ir));
+    check(report.all_ok && report.tcb_verified && report.callee_saved_ok && report.cert_digest_hex == to_hex(c.cert_digest) &&
+          report.passed() == report.cases.size(), "NEON validation");
+    for (size_t n : {0, 1, 2, 3, 4, 5, 7, 8, 15, 16, 33, 65}) {
+        const auto it = std::ranges::find(report.cases, n, &Arm64ValidationCase::n);
+        check(it != report.cases.end() && it->ok && it->steps && it->max_ratio <= 1, "NEON edge coverage");
+        arm_parity(k, c, u, n);
+    }
+    if (k.unit_name == "axpy_f32") test_arm_guards(k, c, dot);
+    if (k.unit_name == "axpy_f32_aot")
+        for (size_t n : {4096, 4097, 4100}) arm_parity(k, c, u, n);
+}
+
+// 16. Parse the whole document, including nested objects, escapes and numbers.
+// Delimiter counting alone misses trailing commas, unescaped controls and NaN.
+struct ProjectionJson {
+    std::string_view s;
+    void space() { s.remove_prefix(std::min(s.size(), s.find_first_not_of(" \t\n\r"))); }
+    bool take(char ch) {
+        if (s.empty() || s.front() != ch) return false;
+        s.remove_prefix(1);
+        return true;
+    }
+    bool string() {
+        if (!take('"')) return false;
+        while (!s.empty()) {
+            if (take('"')) return true;
+            if (take('\\')) {
+                if (take('u')) {
+                    if (s.size() < 4 || s.substr(0, 4).find_first_not_of("0123456789abcdefABCDEF") != s.npos) return false;
+                    s.remove_prefix(4);
+                    continue;
+                }
+                if (s.empty() || !std::string_view("\"\\/bfnrt").contains(s.front())) return false;
+            } else if (uint8_t(s.front()) < 32) return false;
+            s.remove_prefix(1);
+        }
+        return false;
+    }
+    bool digits() {
+        const size_t n = std::min(s.size(), s.find_first_not_of("0123456789"));
+        s.remove_prefix(n);
+        return n > 0;
+    }
+    bool value(unsigned depth) {
+        space();
+        if (s.empty() || depth > 32) return false;
+        if (s.front() == '"') return string();
+        const bool obj = take('{');
+        if (obj || take('[')) {
+            const char end = obj ? '}' : ']';
+            space();
+            if (take(end)) return true;
+            do {
+                space();
+                if (obj) {
+                    if (!string()) return false;
+                    space();
+                    if (!take(':')) return false;
+                }
+                if (!value(depth + 1)) return false;
+                space();
+            } while (take(','));
+            return take(end);
+        }
+        for (std::string_view literal : {"true", "false", "null"}) {
+            if (s.starts_with(literal)) {
+                s.remove_prefix(literal.size());
+                return true;
+            }
+        }
+        take('-');
+        if (!take('0') && !digits()) return false;
+        if (take('.') && !digits()) return false;
+        if (take('e') || take('E')) {
+            if (!take('+')) take('-');
+            return digits();
+        }
+        return true;
+    }
+    bool valid() {
+        space();
+        if (!s.starts_with('{') || !value(0)) return false;
+        space();
+        return s.empty();
+    }
+};
+
+void test_projection(const Example& e) {
+    for (auto arch : {ProjectArch::X86_64, ProjectArch::Arm64, ProjectArch::Both}) {
+        const auto r = require(project_unit(e.ir, {arch}));
+        const bool both = arch == ProjectArch::Both;
+        check(r.ir_verdict == "VERIFIED" && r.merkle_root == to_hex(merkle_root(e.ir)) && r.unit == e.ir.find("unit")->header &&
+              r.pseudocode.contains(r.unit) && r.pseudocode.contains("__restrict") && !r.fp_mode.empty() &&
+              r.arches.size() == (both ? 2u : 1u) && !r.cross.empty() == both, "projector badges and pseudocode");
+        for (size_t i = 0; i < r.arches.size(); ++i) {
+            const auto& v = r.arches[i];
+            const bool arm = arch == ProjectArch::Arm64 || i == 1;
+            check(v.arch == (arm ? "arm64" : "x86_64"), "architecture selection");
+            if (arm && e.kind == KernelAbi::GemmMicro6x16F32) {
+                check(!v.available && !v.tcb_verified && v.unavailable_reason.contains("zero-spill") &&
+                      v.live.empty() && v.provenance.empty() && v.ports.rows.empty(), "unavailable ARM64 GEMM");
+                continue;
+            }
+            check(v.available && v.unavailable_reason.empty() && v.tcb_verified && v.cert_digest.size() == 64 &&
+                  (arm ? v.emulator.starts_with("PASS") : v.hybrid_verdict == "VERIFIED" && v.hybrid_tiers.size() == 3),
+                  std::format("{} {} verification badges", r.unit, v.arch));
+            check(!v.live.empty() && v.peak_gpr && v.peak_simd && !v.ports.rows.empty() && v.ports.loop_insts &&
+                  v.ports.ii_cycles > 0 && !v.ports.bottleneck.empty(), "live registers and port model");
+            for (const auto& l : v.live)
+                check(l.uses && l.first_pc <= l.last_pc && l.last_pc < v.code_bytes && !l.bar.empty(), "live interval");
+            check(v.inst_count && v.provenance.size() == v.inst_count, "complete provenance");
+            for (const auto& p : v.provenance)
+                check(p.pc < v.code_bytes && !p.bytes.empty() && !p.disasm.empty() && !p.l2.empty() && !p.l0.empty(),
+                      std::format("{} {} provenance at {}", r.unit, v.arch, p.pc));
+        }
+        for (auto fmt : {ProjectFormat::Text, ProjectFormat::Markdown, ProjectFormat::Json}) {
+            const auto text = render_projection(r, fmt);
+            check(text == render_projection(r, fmt) && text.contains(r.unit) && text.contains(r.merkle_root), "stable projection");
+            for (const auto& v : r.arches)
+                check(text.contains(v.target) && (v.available || text.contains("zero-spill")), "render target and refusal");
+            if (fmt == ProjectFormat::Json) {
+                check(ProjectionJson{text}.valid() && text.contains("\"schema\": \"jot.projection/1\"") &&
+                      text.contains("\"arches\": [") && text.contains("\"live_ranges\": [") && text.contains("\"ports\": {") &&
+                      text.contains("\"provenance\": [") && text.contains("\"cross_isa\": ["), "projection JSON syntax and schema");
+            } else {
+                check(text.contains("```cpp") == (fmt == ProjectFormat::Markdown), "Markdown code fence");
+            }
+        }
+    }
+}
+
+// Additional findings from the independent source review. Every expectation
+// describes the desired behavior. A failing check is a reproducible open issue.
+template<class Expect>
+void review_nt(const AotFixture& a, Expect expect) {
+    const auto& e = a.entry;
+    // These retain all instruction boundaries. No altered stream is ever loaded.
+    auto rejects = [&](const Bytes& from, size_t byte, uint8_t replacement) {
+        return !hybrid_accepts(a.input.ir, replace_instruction(e, from, byte, replacement));
+    };
+    expect(rejects({0x48, 0x85, 0xc9}, 0, 0x40),
+           "src/jot_hybrid_verify.hpp:6845  test ecx,ecx skips all work at N=2^32");
+    expect(rejects({0x48, 0x89, 0xc8}, 0, 0x40),
+           "src/jot_hybrid_verify.hpp:6876  mov eax,ecx truncates the DRAM trip count before shr rax,5");
+    expect(rejects({0xc4, 0xc1, 0x7c, 0x2b, 0}, 3, 0x29),
+           "src/jot_hybrid_verify.hpp:7255  one of four DRAM stores can be temporal despite nt_when");
+    expect(rejects({0x0f, 0x18, 0x8a, 0, 2, 0, 0}, 2, 0x82),
+           "src/jot_hybrid_verify.hpp:6833  prefetchnta passes as the requested prefetcht0");
+    const auto ftz = mutate(a.input, "ftz_daz=off", "ftz_daz=on");
+    expect(!hybrid_accepts(ftz, e.code), "src/jot_hybrid_verify.hpp:6574  AOT proof accepts ftz_daz=on");
+    const auto undeclared = mutate(a.input, "  tier.residency(Y, nt_bypass)\n", "");
+    const auto machine_only = verify_machine_code(e.code, merkle_root(undeclared));
+    check(machine_only.verified && !certify_unit(undeclared, e.code).verified, "distinct machine and IR checks");
+    expect(!verify_hybrid(undeclared, e.code, machine_only).verified,
+           "src/jot_hybrid_verify.hpp:7290  machine-only certificate bypasses the IR nt_bypass obligation");
+    const auto extra = mutate(a.input, "ensures writes(Y)", "ensures writes(Y)\n  ensures forall(i in 0..N: Y'[i] == 0.0)");
+    expect(!hybrid_accepts(extra, e.code), "src/jot_hybrid_verify.hpp:6575  contradictory AOT postcondition ignored");
+
+    // RSP after the prologue is 16-byte aligned. [rsp+36] cannot be 32-byte
+    // aligned on ANY call, yet the entire 32-byte operand is within scratch.
+    const auto scratch = test_frame({0xc4, 0xe1, 0x7c, 0x2b, 0x44, 0x24, 36, 0x0f, 0xae, 0xf8}, 80, false);
+    expect(!verify_machine_code(scratch, {}, true).verified,
+           "src/jot_tcb.hpp:1982  frame verifier accepts necessarily misaligned vmovntps [rsp+36]");
+    const TempCache temp;
+    ProofCache cache(temp.path);
+    auto wrong = e;
+    wrong.abi = uint32_t(KernelAbi::DotF32);
+    const auto hit = cache.put(wrong) ? cache.get(e.key, e.ir_root) : std::nullopt;
+    expect(!hit || hit->abi == e.abi, "src/jot_cache.hpp:586  NT-writing AXPY cached as read-only dot");
+    expect(ExecutableUnit::abi_cert_mismatch(e.cert, KernelAbi::DotF32) != nullptr,
+           "src/jot_runtime_win64.hpp:94  leaf ABI check allows NT-writing AXPY under the dot calling convention");
+
+    const auto r = require(project_unit(a.input.ir, {ProjectArch::X86_64, false}));
+    const auto& v = r.arches.front();
+    const auto ra = std::ranges::find(v.live, "rax", &LiveRange::reg);
+    const auto fence = std::ranges::find(e.cert.listing, "sfence", &DecodedInst::mnemonic);
+    check(ra != v.live.end() && fence != e.cert.listing.end(), "AOT live range fixture");
+    expect(ra->last_pc < fence->offset, "src/jot_projector.hpp:610  sfence ModRM extends the rax live range");
+}
+
+template<class Expect>
+void review_arm(const WaveSuite& w, const AotFixture& a, Expect expect) {
+    expect(kArm64CalleeSavedGprs == 0x3ff80000u, "src/jot_arm64_tcb.hpp:133  callee-saved GPR mask omits x29");
+    // Check dataflow recognition without emulating any edited program.
+    auto changed = [](const Example& input, std::string_view from, std::string_view to) {
+        const auto altered = compile_unit_arm64(mutate(input, from, to));
+        return !altered || altered->code != require(compile_unit_arm64(input.ir)).code;
+    };
+    expect(changed(w.axpy.input, "ffma(%va, %x, %y)", "ffma(%va, %y, %x)"),
+           "src/jot_arm64_encoder.hpp:922  AXPY ignores swapped X/Y in the main FMA");
+    expect(changed(a.input, "load_tile4(X, %i)", "load_tile4(Y, %i)"),
+           "src/jot_arm64_encoder.hpp:922  AOT ignores a changed tile source");
+    expect(changed(w.clamp.input, "fmin(%vhi, %c0)", "fmin(%vhi, %a)"),
+           "src/jot_arm64_encoder.hpp:944  clamp accepts a disconnected lower bound");
+    expect(changed(w.dot.input, "ffma(%a, %b, %acc)", "ffma(%a, %a, %acc)"),
+           "src/jot_arm64_encoder.hpp:956  dot silently substitutes A*B for A*A");
+    expect(changed(w.spmv.input, "store.scalar(Y, %r, %s)", "store.scalar(Y, %r, %z)"),
+           "src/jot_arm64_encoder.hpp:971  CSR ignores the stored SSA value");
+    expect(!compile_unit_arm64(mutate(w.spmv.input, "  req proof.sealed(col_idx)\n", "")),
+           "src/jot_arm64_encoder.hpp:793  CSR claims a missing sealed-index witness");
+    expect(!compile_unit_arm64(mutate(w.dot.input, "ceil_div(N, 32)", "ceil_div(N, 4294967328)")),
+           "src/jot_arm64_encoder.hpp:468  oversized Higham divisor wraps to 32");
+    expect(!compile_unit_arm64(mutate(w.axpy.input, "Y'[i] == fma", "Y'[i] != fma")),
+           "src/jot_arm64_encoder.hpp:925  inverted AXPY postcondition matches by substring");
+    const auto unrolled = compile_unit_arm64(mutate(w.axpy.input, "unroll(4)", "unroll(8)"));
+    expect(!unrolled || !std::ranges::any_of(unrolled->provenance, [](const auto& p) {
+        return p.layer0_axiom.contains("%i + 15 < N") || p.layer0_axiom.contains("cursor += 64 B");
+    }), "src/jot_arm64_encoder.hpp:535  unroll(8) still claims 16 floats and a 64-byte cursor step");
+
+    Arm64CodeBuffer cb;
+    Arm64Asm assembler(cb);
+    assembler.movz(0, 1, 1);
+    assembler.ret();
+    cb.finalize();
+    const auto cert = verify_arm64_machine_code(cb.bytes);
+    check(cert.verified, "shifted MOVZ control");
+    expect(cb.provenance.front().asm_desc == cert.listing.front().mnemonic,
+           "src/jot_arm64_encoder.hpp:159  shifted movz loses its shift in provenance");
+
+    const auto k = require(compile_unit_arm64(w.clamp.input.ir));
+    const auto c = verify_arm64_machine_code(k.code, merkle_root(w.clamp.input.ir));
+    for (size_t n : {1, 16}) {
+        alignas(64) float input[16]{};
+        input[0] = kNaN;
+        const float native = require(ffi_call_clamp_sum_f32(w.clamp.unit, n, input, -1, 1));
+        Arm64EmuState s;
+        s.x[0] = n;
+        s.x[1] = 0x1000;
+        s.v[0][0] = std::bit_cast<uint32_t>(-1.f);
+        s.v[1][0] = std::bit_cast<uint32_t>(1.f);
+        std::vector<Arm64MemRegion> mem{{"A", s.x[1], arm_bytes(input, n), false}};
+        check(emulate_arm64(k.code, c, s, mem).has_value(), "NEON clamp NaN control");
+        expect(same_f32(native, std::bit_cast<float>(s.v[0][0])),
+               n == 1 ? "src/jot_arm64_encoder.hpp:737  scalar clamp drops a quiet NaN propagated by x86"
+                      : "src/jot_arm64_encoder.hpp:654  NEON clamp drops a quiet NaN propagated by x86");
+    }
+}
+
+template<class Expect>
+void review_fp_dispatch(const WaveSuite& w, const AotFixture& a, const GemmFixture& g, Expect expect) {
+    const MxcsrGuard restore;
+    alignas(64) float x[16]{std::numeric_limits<float>::denorm_min()}, y[32]{};
+    const auto k = require(compile_unit_arm64(a.input.ir));
+    const auto c = verify_arm64_machine_code(k.code, merkle_root(a.input.ir));
+    Arm64EmuState s;
+    s.x[0] = 1;
+    s.x[1] = 0x1000;
+    s.x[2] = 0x2000;
+    s.v[0][0] = std::bit_cast<uint32_t>(1.f);
+    std::vector<Arm64MemRegion> mem{{"X", s.x[1], arm_bytes(x, 1), false}, {"Y", s.x[2], Bytes(4), true}};
+    auto pool = require(PcoreTopologyPool::create(2));
+    uint32_t rp[33]{}, ci[32]{};
+    float val[32]{};
+    for (uint32_t i = 0; i < 32; ++i) {
+        rp[i + 1] = i + 1;
+        val[i] = 1;
+    }
+    const auto csr = require(SealedCsrMatrix::seal(32, 16, rp, ci, val));
+    auto correct = [&] { return std::ranges::all_of(y, [](float v) { return std::bit_cast<uint32_t>(v) == 1; }); };
+    auto spmv = [&] { return ffi_call_spmv_csr_f32_mt(*pool, w.spmv.unit, csr, x, 16, y, pool->size()); };
+    check(spmv() && correct(), "subnormal SpMV control");
+    std::ranges::fill(y, 0.f);
+    _mm_setcsr(0x9fc0);
+    const bool ran = ffi_call_axpy_f32(a.unit, 1, x, y, 1.f).has_value();
+    const bool emulated = emulate_arm64(k.code, c, s, mem).has_value();
+    expect(!ran || std::bit_cast<uint32_t>(y[0]) == 1,
+           "src/jot_runtime_win64.hpp:503  AOT ingress silently loses subnormals under FTZ/DAZ");
+    expect(!emulated || mem[1].data == arm_bytes(x, 1),
+           "src/jot_arm64_tcb.hpp:868  emulator FMA inherits host FTZ/DAZ despite FPCR.FZ=0");
+    expect(!spmv() || correct(), "src/jot_multicore.hpp:652  SpMV accepts caller FTZ/DAZ and corrupts subnormal rows");
+    _mm_setcsr(0x1f80);
+    if (pool->size() == 2) {
+        MultiCoreTelemetry raw;
+        require(pool->dispatch_wave(2, {}, [](size_t) {}, &raw));
+        expect(raw.requested_cores == 2, "src/jot_multicore.hpp:477  direct dispatch omits requested_cores");
+        require(pool->dispatch_wave(2, {}, [](size_t slot) { if (slot) _mm_setcsr(0x9fc0); }));
+        std::ranges::fill(y, 0.f);
+        const bool ok = !spmv() || correct();
+        alignas(64) float out[12 * 16]{};
+        std::ranges::fill(out, -1.f);
+        const auto gemm = ffi_call_gemm_f32_mt(*pool, g.unit, 12, 16, 0, 1, nullptr, 0, nullptr, 0, 0,
+                                              out, 16, 6, 8, 16, 2);
+        require(pool->dispatch_wave(2, {}, [](size_t) { _mm_setcsr(0x1f80); }));
+        expect(ok, "src/jot_multicore.hpp:688  persistent worker FTZ/DAZ leaks into the next SpMV dispatch");
+        expect(std::ranges::all_of(out, [&](float v) { return v == (gemm ? 0.f : -1.f); }),
+               "src/jot_multicore.hpp:612  worker FTZ/DAZ causes GEMM to fail after partially writing C");
+    }
+}
+
+template<class Expect>
+void review_workspace_gate(const GemmFixture& g, Expect expect) {
+    auto pool = require(PcoreTopologyPool::create(1));
+    check(pool->workspace(0).reserve(64, 64), "reserve ingress fixture");
+    const float* panel = pool->workspace(0).a();
+    float b = 1, out = 0;
+    // Hold the dispatch lock while a second caller attempts ingress. An alias
+    // diagnostic before release proves the second caller read the pool's private
+    // workspace while its owner could be growing it. Keep the allocation stable
+    // throughout this test so the test itself never races a read against reserve.
+    std::future<std::expected<void, std::string>> pending;
+    bool early = false;
+    require(pool->dispatch_wave(1, {}, [&](size_t) {
+        pending = std::async(std::launch::async, [&] {
+            return ffi_call_gemm_f32_mt(*pool, g.unit, 1, 1, 1, 1, panel, 1, &b, 1, 0, &out, 1, 6, 8, 16, 1);
+        });
+        early = pending.wait_for(std::chrono::milliseconds(500)) == std::future_status::ready;
+    }));
+    const auto result = pending.get();
+    expect(!result && !(early && result.error().contains("overlaps a worker GemmWorkspace")),
+           "src/jot_multicore.hpp:586  GEMM reads mutable workspace metadata outside the pool dispatch lock");
+}
+
+// Invoke the sibling binary without a shell. Keep CLI inputs, JSON and any
+// benchmark artifacts under the same private temporary directory as cache QA.
+std::pair<DWORD, std::string> review_cli_json(const fs::path& dir, std::wstring command) {
+    const auto exe = fs::path(__FILE__).parent_path().parent_path() / "bin" / "jot.exe";
+    const auto path = dir / "result.json";
+    SECURITY_ATTRIBUTES sa{sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE};
+    HANDLE output = CreateFileW(path.c_str(), GENERIC_WRITE, 0, &sa, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    check(output != INVALID_HANDLE_VALUE, "open CLI output");
+    HANDLE sink = CreateFileW(L"NUL", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa,
+                              OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdInput = si.hStdError = sink;
+    si.hStdOutput = output;
+    PROCESS_INFORMATION pi{};
+    const BOOL started = sink != INVALID_HANDLE_VALUE &&
+        CreateProcessW(exe.c_str(), command.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, dir.c_str(), &si, &pi);
+    CloseHandle(output);
+    if (sink != INVALID_HANDLE_VALUE) CloseHandle(sink);
+    check(started != FALSE, "start jot.exe");
+    CloseHandle(pi.hThread);
+    DWORD status = 0;
+    const bool done = WaitForSingleObject(pi.hProcess, INFINITE) == WAIT_OBJECT_0 && GetExitCodeProcess(pi.hProcess, &status);
+    CloseHandle(pi.hProcess);
+    check(done, "read jot.exe exit status");
+    std::ifstream in(path, std::ios::binary);
+    return {status, std::string(std::istreambuf_iterator<char>{in}, {})};
+}
+
+template<class Expect>
+void review_cli(const AotFixture& a, Expect expect) {
+    const TempCache temp;
+    // Same AOT bytes, but the fenced-return postcondition is absent.
+    const auto weak = mutate(a.input, "  ensures fenced(writes(Y)) before return\n", "");
+    std::ofstream(temp.path / "weak.jots", std::ios::binary) << format_jots(weak);
+    const auto [status, view] = review_cli_json(temp.path, L"jot.exe view weak.jots --arch x86_64 --format json");
+    check(ProjectionJson{view}.valid(), "CLI review JSON");
+    expect(status != 0 && view.contains("REJECTED"), "src/jot_main.cpp:727  view exits successfully with a rejected hybrid proof");
+
+    const auto [rc, bench] = review_cli_json(temp.path, L"jot.exe bench --json");
+    expect(rc == 0 && ProjectionJson{bench}.valid() && bench.contains("\"aot_nt\":{") && bench.contains("\"uses_nt_stores\":true") &&
+           bench.contains("\"arm64_cross_isa\":{") && bench.contains("\"units\":6,\"verified\":6") &&
+           bench.contains("\"multicore\":{") && bench.contains("\"spmv_mt\":{") && bench.contains("\"gemm_mt\":["),
+           "src/jot_main.cpp:2708  bench JSON must contain all Phase 2 sections and six validated NEON units");
+    const auto begin = bench.find("\"gemm_mt\":[");
+    const auto end = bench.find("\"spmv_mt\":", begin);
+    const auto rows = begin < end ? std::string_view(bench).substr(begin, end - begin) : std::string_view{};
+    expect(rows.contains("efficiency"), "src/jot_main.cpp:2418  gemm_mt reports speedup but omits scaling efficiency");
+}
+
 bool review_checks(const Example& dot, const Example& filter, std::span<const Example> lowerings, const WaveSuite& w,
-                   const GemmFixture& gemm, const SiliconPhysicsProfile& profile) {
+                   const GemmFixture& gemm, const SiliconPhysicsProfile& profile, const AotFixture& nt) {
     unsigned failures = 0, checks = 0;
     auto expect = [&](bool ok, const char* what) {
         ++checks;
@@ -2157,6 +2979,14 @@ bool review_checks(const Example& dot, const Example& filter, std::span<const Ex
     review_physics(gemm, profile, expect);
     const auto failed = failures - old_failures;
     std::printf("[review] Phase 1.2: %u passed, %u failed\n", checks - prior - failed, failed);
+    const unsigned previous = checks, previous_failures = failures;
+    review_nt(nt, expect);
+    review_arm(w, nt, expect);
+    review_fp_dispatch(w, nt, gemm, expect);
+    review_workspace_gate(gemm, expect);
+    review_cli(nt, expect);
+    const unsigned phase2_failures = failures - previous_failures;
+    std::printf("[review] Phase 2: %u passed, %u failed\n", checks - previous - phase2_failures, phase2_failures);
     std::printf("[review] total: %u passed, %u failed\n", checks - failures, failures);
     return failures == 0;
 }
@@ -2190,45 +3020,64 @@ int main(int argc, char** argv) {
         test_codec(dot);
         for (const Example& f : filters) test_codec(f);
         test_bad_binary();
-        std::puts("[1/13] PASS  IR codec, Merkle roots, SHA-256 and 4096 guarded decoder inputs");
+        std::puts("[1/16] PASS  IR codec, Merkle roots, SHA-256 and 4096 guarded decoder inputs");
         test_bad_code();
         test_decoder_buffers();
         const ExecutableUnit dot_unit = test_unit(dot);
         std::vector<ExecutableUnit> filter_units;
         for (const Example& f : filters) filter_units.push_back(test_unit(f));
-        std::puts("[2/13] PASS  validators, certificates, RX mappings and 8192 guarded decoder inputs (4 filter lowerings)");
+        std::puts("[2/16] PASS  validators, certificates, RX mappings and 8192 guarded decoder inputs (4 filter lowerings)");
         for (const auto& u : filter_units) test_guard_pages(Kernels{dot_unit, u});
-        std::puts("[3/13] PASS  PAGE_NOACCESS, canaries, 510 vector and tail masks, FFI gates");
+        std::puts("[3/16] PASS  PAGE_NOACCESS, canaries, 510 vector and tail masks, FFI gates");
         for (const auto& u : filter_units) test_ieee(Kernels{dot_unit, u});
-        std::puts("[4/13] PASS  IEEE-754, condition-scaled dot bounds and bit-exact stable filtering");
+        std::puts("[4/16] PASS  IEEE-754, condition-scaled dot bounds and bit-exact stable filtering");
         for (const auto& u : filter_units) test_abi(Kernels{dot_unit, u});
-        std::puts("[5/13] PASS  Win64 nonvolatile registers and MXCSR (every AOT regime entry)");
+        std::puts("[5/16] PASS  Win64 nonvolatile registers and MXCSR (every AOT regime entry)");
         static constexpr const char* kNames[] = {"aot_default", "v01", "c1", "a1"};
         for (size_t i = 0; i < filter_units.size(); ++i) test_regime_boundaries(filter_units[i], kNames[i]);
-        std::puts("[6/13] PASS  AOT regime boundaries: 15 N x out%64 in {0,32} x 6 selectivity patterns, PAGE_NOACCESS");
+        std::puts("[6/16] PASS  AOT regime boundaries: 15 N x out%64 in {0,32} x 6 selectivity patterns, PAGE_NOACCESS");
         test_vsib();
         const WaveSuite wave;
-        std::puts("[7/13] PASS  VSIB, four @wave examples, TCB, hybrid verification and RX loading");
+        std::puts("[7/16] PASS  VSIB, four @wave examples, TCB, hybrid verification and RX loading");
         test_wave_dense(wave);
-        std::puts("[8/13] PASS  dense @wave kernels, guard pages, IEEE-754, FFI, Win64 registers and MXCSR");
+        std::puts("[8/16] PASS  dense @wave kernels, guard pages, IEEE-754, FFI, Win64 registers and MXCSR");
         test_spmv(wave.spmv.unit);
-        std::puts("[9/13] PASS  sealed CSR, guarded SpMV rows 0..35, accuracy, immutability and ABI");
+        std::puts("[9/16] PASS  sealed CSR, guarded SpMV rows 0..35, accuracy, immutability and ABI");
         test_sat_bv();
         test_hybrid_rejections(wave);
-        std::puts("[10/13] PASS  SAT models, pigeonholes, BV proofs and counterexamples, Tier 1/2/3 rejections");
+        std::puts("[10/16] PASS  SAT models, pigeonholes, BV proofs and counterexamples, Tier 1/2/3 rejections");
         test_cache(wave);
-        std::puts("[11/13] PASS  proof cache reload, corruption recovery and LRU quota");
+        std::puts("[11/16] PASS  proof cache reload, corruption recovery and LRU quota");
         const GemmFixture gemm;
         test_frame_grammar();
         test_frame_binding(gemm);
         test_probe_abi();
-        std::puts("[12/13] PASS  abi.spill_frame, certificate and cache binding, three Win64 probe ABIs");
+        std::puts("[12/16] PASS  abi.spill_frame, certificate and cache binding, three Win64 probe ABIs");
         check_gemm_grid(gemm.unit);
         test_gemm_gates(gemm.unit);
         test_gemm_hybrid(gemm);
         const auto profile = test_silicon(gemm);
-        std::puts("[13/13] PASS  guarded GEMM, hybrid mutations, silicon probes and superopt winner");
-        if (review && !review_checks(dot, filter, filters, wave, gemm, profile)) return 1;
+        std::puts("[13/16] PASS  guarded GEMM, hybrid mutations, silicon probes and superopt winner");
+        const AotFixture nt;
+        test_nt_exits();
+        test_nt_axpy(nt.unit);
+        test_channel_partition();
+        {
+            auto pool = require(PcoreTopologyPool::create());
+            test_topology(*pool);
+            test_mt_gemm(*pool, gemm.unit);
+            test_mt_spmv(*pool, wave.spmv.unit);
+        }
+        std::puts("[14/16] PASS  AOT NT exits, cache v4, guarded AXPY, SPSC, P-cores, GEMM and CSR partitions");
+        test_arm_rejections();
+        for (const auto* w : {&wave.axpy, &wave.clamp, &wave.dot, &wave.spmv})
+            test_arm_unit(w->input, w->unit, dot.ir);
+        test_arm_unit(dot, dot_unit, dot.ir);
+        test_arm_unit(nt.input, nt.unit, dot.ir);
+        std::puts("[15/16] PASS  ARM64 TCB, AAPCS64, emulator guards and six native cross-ISA comparisons");
+        for (const auto* e : {&dot, &wave.dot.input, &wave.spmv.input, &nt.input, &gemm.input}) test_projection(*e);
+        std::puts("[16/16] PASS  projector, three architectures, text, Markdown, JSON and unavailable GEMM");
+        if (review && !review_checks(dot, filter, filters, wave, gemm, profile, nt)) return 1;
         return 0;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "FAIL  %s\n", e.what());
