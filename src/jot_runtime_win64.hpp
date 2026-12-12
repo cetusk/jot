@@ -427,6 +427,230 @@ inline std::expected<uint64_t, std::string> ffi_call_filter_gt_f32(const Executa
 }
 
 // =====================================================================================
+// Phase 1 gates: template-free `uop.lower(wave_ssa)` units (generic KernelCtx ABI)
+// =====================================================================================
+// rcx, rdx, r8 carry the first @axiom parameters bound by abi.reg_graph in(...); r9 = &ctx.
+// Every parameter is also mirrored in the KernelCtx (signature order) so the generic
+// compiler can rematerialize instead of spilling; the context is immutable to the unit.
+using AxpyRawFn = void (*)(uint64_t, const float*, float*, const abi::KernelCtx*);
+using ClampSumRawFn = float (*)(uint64_t, const float*, const void*, const abi::KernelCtx*);
+using SpmvRawFn = void (*)(uint64_t, const uint32_t*, const uint32_t*, const abi::KernelCtx*);
+
+namespace ffi_detail {
+
+inline uint64_t f32_bits(float f) { return uint64_t(std::bit_cast<uint32_t>(f)); }
+inline uint64_t ptr_bits(const void* p) { return uint64_t(reinterpret_cast<uintptr_t>(p)); }
+
+// [a, a + abytes) and [b, b + bbytes) do not intersect (empty ranges never intersect).
+inline bool disjoint_bytes(const void* a, uint64_t abytes, const void* b, uint64_t bbytes) {
+    if (abytes == 0 || bbytes == 0) return true;
+    const uintptr_t a0 = reinterpret_cast<uintptr_t>(a), b0 = reinterpret_cast<uintptr_t>(b);
+    return a0 + abytes <= b0 || b0 + bbytes <= a0;
+}
+
+}  // namespace ffi_detail
+
+// void axpy_f32(uint64_t N, const float* X, float* Y, float alpha): Y[i] = fma(alpha, X[i], Y[i])
+inline std::expected<void, std::string> ffi_call_axpy_f32(const ExecutableUnit& u, uint64_t N, const float* X, float* Y,
+                                                          float alpha) {
+    if (!u.loaded() || u.abi() != abi::KernelAbi::AxpyF32) {
+        return std::unexpected(std::string("ffi.ingress_gate: unit is not a verified axpy_f32 unit"));
+    }
+    if (N > UINT64_MAX / 4) return std::unexpected(std::string("ffi.ingress_gate: N > UINT64_MAX/4"));
+    if (N > 0) {
+        if (auto r = ffi_detail::check_region("X", X, N, u.required_align()); !r) return std::unexpected(r.error());
+        if (auto r = ffi_detail::check_region("Y", Y, N, u.required_align()); !r) return std::unexpected(r.error());
+        if (!ffi_detail::disjoint(X, Y, N)) return std::unexpected(std::string("ffi.ingress_gate: region.disjoint(X, Y) violated"));
+    }
+    const abi::KernelCtx ctx{&abi::kRodata, {N, ffi_detail::ptr_bits(X), ffi_detail::ptr_bits(Y), ffi_detail::f32_bits(alpha)}};
+    _mm_lfence();
+    u.entry<AxpyRawFn>()(N, X, Y, &ctx);
+    return {};
+}
+
+// float clamp_sum_f32(uint64_t N, const float* A, float lo, float hi) = sum fmin(hi, fmax(lo, A[i]))
+//   fmax(x, y) := x > y ? x : y, fmin(x, y) := x < y ? x : y   (x86 maxps/minps operand order)
+inline std::expected<float, std::string> ffi_call_clamp_sum_f32(const ExecutableUnit& u, uint64_t N, const float* A, float lo,
+                                                                float hi) {
+    if (!u.loaded() || u.abi() != abi::KernelAbi::ClampSumF32) {
+        return std::unexpected(std::string("ffi.ingress_gate: unit is not a verified clamp_sum_f32 unit"));
+    }
+    if (N > UINT64_MAX / 4) return std::unexpected(std::string("ffi.ingress_gate: N > UINT64_MAX/4"));
+    if (N > 0) {
+        if (auto r = ffi_detail::check_region("A", A, N, u.required_align()); !r) return std::unexpected(r.error());
+    }
+    const abi::KernelCtx ctx{&abi::kRodata, {N, ffi_detail::ptr_bits(A), ffi_detail::f32_bits(lo), ffi_detail::f32_bits(hi)}};
+    _mm_lfence();
+    return u.entry<ClampSumRawFn>()(N, A, nullptr, &ctx);
+}
+
+// =====================================================================================
+// SealedCsrMatrix -- validate once (O(NRows + NNZ)), then immutable
+// =====================================================================================
+// seal() copies the caller's arrays into private memory FIRST and validates the copy (no
+// time-of-check/time-of-use window), then flips the pages to PAGE_READONLY and records a
+// SHA-256 over the sealed image. The witnesses the TCB accepted for the unit --
+// req proof.sealed(row_ptr | col_idx | val), region<csr_ptr<NNZ>, NRows+1>,
+// region<index<X>, NNZ> -- are discharged here:
+//   row_ptr[0] == 0, row_ptr monotone, row_ptr[NRows] == NNZ          (csr_ptr<NNZ>)
+//   col_idx[k] < NCols <= INT32_MAX for every k                       (index<X>; vgatherdps
+//                                                                      sign-extends dword lanes)
+// so ffi_call_spmv_csr_f32 needs only O(1) checks per call.
+class SealedCsrMatrix {
+public:
+    SealedCsrMatrix() = default;
+    SealedCsrMatrix(const SealedCsrMatrix&) = delete;
+    SealedCsrMatrix& operator=(const SealedCsrMatrix&) = delete;
+    SealedCsrMatrix(SealedCsrMatrix&& o) noexcept { *this = std::move(o); }
+    SealedCsrMatrix& operator=(SealedCsrMatrix&& o) noexcept {
+        if (this != &o) {
+            release();
+            mem_ = std::exchange(o.mem_, nullptr);
+            bytes_ = std::exchange(o.bytes_, 0);
+            nrows_ = o.nrows_;
+            ncols_ = o.ncols_;
+            nnz_ = o.nnz_;
+            row_ptr_ = o.row_ptr_;
+            col_idx_ = o.col_idx_;
+            val_ = o.val_;
+            digest_ = o.digest_;
+        }
+        return *this;
+    }
+    ~SealedCsrMatrix() { release(); }
+
+    static constexpr uint64_t kMaxCols = 0x7FFFFFFFull;  // dword gather lanes are signed
+
+    static std::expected<SealedCsrMatrix, std::string> seal(uint64_t nrows, uint64_t ncols, const uint32_t* row_ptr,
+                                                            const uint32_t* col_idx, const float* val) {
+        auto bad = [](std::string m) { return std::unexpected(std::format("csr.seal: {}", std::move(m))); };
+        if (nrows > 0xFFFFFFFEull) return bad(std::format("NRows = {} exceeds u32_max - 1", nrows));
+        if (ncols == 0 || ncols > kMaxCols) return bad(std::format("NCols = {} outside [1, 2^31 - 1]", ncols));
+        if (row_ptr == nullptr) return bad("row_ptr is NULL");
+        const uint64_t rp_bytes = (nrows + 1) * 4;
+        const uintptr_t rp0 = reinterpret_cast<uintptr_t>(row_ptr);
+        if (rp0 > UINTPTR_MAX - rp_bytes) return bad("row_ptr + 4*(NRows+1) wraps the address space");
+        // Read the CSR shape once (copy), then validate only the copy.
+        const uint64_t nnz_claim = row_ptr[nrows];
+        const uint64_t ci_bytes = nnz_claim * 4, v_bytes = nnz_claim * 4;
+        if (nnz_claim > 0) {
+            if (col_idx == nullptr) return bad(std::format("col_idx is NULL with NNZ = {}", nnz_claim));
+            if (val == nullptr) return bad(std::format("val is NULL with NNZ = {}", nnz_claim));
+            if (reinterpret_cast<uintptr_t>(col_idx) > UINTPTR_MAX - ci_bytes) return bad("col_idx + 4*NNZ wraps the address space");
+            if (reinterpret_cast<uintptr_t>(val) > UINTPTR_MAX - v_bytes) return bad("val + 4*NNZ wraps the address space");
+            if (!ffi_detail::disjoint_bytes(row_ptr, rp_bytes, col_idx, ci_bytes) ||
+                !ffi_detail::disjoint_bytes(row_ptr, rp_bytes, val, v_bytes) ||
+                !ffi_detail::disjoint_bytes(col_idx, ci_bytes, val, v_bytes)) {
+                return bad("row_ptr / col_idx / val overlap (region.disjoint)");
+            }
+        }
+        auto align64 = [](uint64_t x) { return (x + 63) & ~uint64_t(63); };
+        const uint64_t off_ci = align64(rp_bytes), off_v = off_ci + align64(ci_bytes);
+        const uint64_t total = std::max<uint64_t>(off_v + align64(v_bytes), 64);
+        SealedCsrMatrix m;
+        m.mem_ = VirtualAlloc(nullptr, size_t(total), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        if (!m.mem_) return std::unexpected(win32_error("csr.seal: VirtualAlloc"));
+        m.bytes_ = size_t(total);
+        auto* base = static_cast<uint8_t*>(m.mem_);
+        auto* rp = reinterpret_cast<uint32_t*>(base);
+        auto* ci = reinterpret_cast<uint32_t*>(base + off_ci);
+        auto* v = reinterpret_cast<float*>(base + off_v);
+        std::memcpy(rp, row_ptr, size_t(rp_bytes));
+        if (nnz_claim > 0) {
+            std::memcpy(ci, col_idx, size_t(ci_bytes));
+            std::memcpy(v, val, size_t(v_bytes));
+        }
+        // ---- validate the private copy -------------------------------------------------------
+        if (rp[0] != 0) return bad(std::format("row_ptr[0] = {} (must be 0)", rp[0]));
+        for (uint64_t r = 0; r < nrows; ++r) {
+            if (rp[r + 1] < rp[r]) {
+                return bad(std::format("row_ptr not monotone: row_ptr[{}] = {} > row_ptr[{}] = {}", r, rp[r], r + 1, rp[r + 1]));
+            }
+        }
+        if (rp[nrows] != nnz_claim) return bad("row_ptr[NRows] changed while sealing (concurrent writer)");
+        for (uint64_t k = 0; k < nnz_claim; ++k) {
+            if (ci[k] >= ncols) return bad(std::format("col_idx[{}] = {} >= NCols = {} (index<X> domain)", k, ci[k], ncols));
+        }
+        DWORD old = 0;
+        if (!VirtualProtect(m.mem_, m.bytes_, PAGE_READONLY, &old)) return std::unexpected(win32_error("csr.seal: VirtualProtect(PAGE_READONLY)"));
+        m.nrows_ = nrows;
+        m.ncols_ = ncols;
+        m.nnz_ = nnz_claim;
+        m.row_ptr_ = rp;
+        m.col_idx_ = ci;
+        m.val_ = v;
+        m.digest_ = m.compute_digest();
+        return m;
+    }
+
+    bool sealed() const noexcept { return mem_ != nullptr; }
+    uint64_t nrows() const noexcept { return nrows_; }
+    uint64_t ncols() const noexcept { return ncols_; }
+    uint64_t nnz() const noexcept { return nnz_; }
+    const uint32_t* row_ptr() const noexcept { return row_ptr_; }
+    const uint32_t* col_idx() const noexcept { return col_idx_; }
+    const float* val() const noexcept { return val_; }
+    const void* image() const noexcept { return mem_; }
+    size_t image_bytes() const noexcept { return bytes_; }
+    const Digest& digest() const noexcept { return digest_; }
+    // O(NNZ) re-hash of the sealed image (audit only; never needed on the call path).
+    bool intact() const { return sealed() && compute_digest() == digest_; }
+
+private:
+    Digest compute_digest() const {
+        Sha256 h;
+        const uint64_t hdr[3] = {nrows_, ncols_, nnz_};
+        h.update(std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(hdr), sizeof(hdr)));
+        h.update(std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(row_ptr_), size_t(nrows_ + 1) * 4));
+        h.update(std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(col_idx_), size_t(nnz_) * 4));
+        h.update(std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(val_), size_t(nnz_) * 4));
+        return h.finish();
+    }
+    void release() noexcept {
+        if (mem_) VirtualFree(mem_, 0, MEM_RELEASE);
+        mem_ = nullptr;
+    }
+    void* mem_ = nullptr;
+    size_t bytes_ = 0;
+    uint64_t nrows_ = 0, ncols_ = 0, nnz_ = 0;
+    const uint32_t* row_ptr_ = nullptr;
+    const uint32_t* col_idx_ = nullptr;
+    const float* val_ = nullptr;
+    Digest digest_{};
+};
+
+// void spmv_csr_f32(sealed A, const float* X, uint64_t ncols, float* Y): Y = A * X
+// O(1) checks only: the matrix was validated by SealedCsrMatrix::seal().
+inline std::expected<void, std::string> ffi_call_spmv_csr_f32(const ExecutableUnit& u, const SealedCsrMatrix& A,
+                                                              const float* X, uint64_t ncols, float* Y) {
+    if (!u.loaded() || u.abi() != abi::KernelAbi::SpmvCsrF32) {
+        return std::unexpected(std::string("ffi.ingress_gate: unit is not a verified spmv_csr_f32 unit"));
+    }
+    if (!A.sealed()) return std::unexpected(std::string("ffi.ingress_gate: matrix is not sealed (SealedCsrMatrix::seal)"));
+    if (ncols != A.ncols()) {
+        return std::unexpected(std::format("ffi.ingress_gate: len(X) = {} != sealed NCols = {} (index<X> domain)", ncols, A.ncols()));
+    }
+    const uint64_t nrows = A.nrows();
+    if (auto r = ffi_detail::check_region("X", X, ncols, u.required_align()); !r) return std::unexpected(r.error());
+    if (nrows > 0) {
+        if (auto r = ffi_detail::check_region("Y", Y, nrows, u.required_align()); !r) return std::unexpected(r.error());
+    }
+    if (!ffi_detail::disjoint_bytes(X, ncols * 4, Y, nrows * 4)) {
+        return std::unexpected(std::string("ffi.ingress_gate: region.disjoint(X, Y) violated"));
+    }
+    if (!ffi_detail::disjoint_bytes(Y, nrows * 4, A.image(), A.image_bytes()) ||
+        !ffi_detail::disjoint_bytes(X, ncols * 4, A.image(), A.image_bytes())) {
+        return std::unexpected(std::string("ffi.ingress_gate: X / Y overlap the sealed CSR image"));
+    }
+    const abi::KernelCtx ctx{&abi::kRodata,
+                             {nrows, ffi_detail::ptr_bits(A.row_ptr()), ffi_detail::ptr_bits(A.col_idx()),
+                              ffi_detail::ptr_bits(A.val()), ffi_detail::ptr_bits(X), ffi_detail::ptr_bits(Y)}};
+    _mm_lfence();
+    u.entry<SpmvRawFn>()(nrows, A.row_ptr(), A.col_idx(), &ctx);
+    return {};
+}
+
+// =====================================================================================
 // CycleTimer
 // =====================================================================================
 struct TimingStats {

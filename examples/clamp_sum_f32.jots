@@ -1,0 +1,48 @@
+@unit clamp_sum_f32
+@cap.grant(none)
+@axiom spec(N:u64, A:region<f32,N>, lo:f32, hi:f32) -> f32 {
+  fp.mode(bounded_reassoc, ftz_daz=off)
+  axiom.grounding(dim: A -> scalar, clamp: c(x) == fmin(hi, fmax(lo, x)), oracle: spec(0,A,lo,hi) == +0.0)
+  req proof.align(A, 32)
+  req proof.size(N <= u64_max / 4)
+  ensures abs(real(result) - sum_real(i in 0..N: real(c(A[i])))) <= gamma_f32(ceil_div(N, 16) + 12) * sum_real(i in 0..N: abs(real(c(A[i]))))
+}
+@topology topo(N, A, lo, hi) {
+  tier.residency(A, l1_stream)
+  tier.residency(lane_iota, l1_hot)
+  layout.synthesize(A, contiguous<align=32>)
+  core.pin(pcore, efficiency_class > 0)
+}
+@wave pipe<W=8>(N, A, lo, hi) verifies_algebraic(spec) {
+  %vlo:v<8,f32> = splat<8,f32>(lo)
+  %vhi:v<8,f32> = splat<8,f32>(hi)
+  %z:f32 = const.f32(0.0)
+  %zv:v<8,f32> = splat<8,f32>(%z)
+  %n8:u64 = idx.align_down(N, 8)
+  wave.for %i = 0 to %n8 step 8 unroll(2) iter(%acc = %zv) -> (%acc1) {
+    proof.terminates(steps = N / 8)
+    proof.affine_bounds(%i + 7 < N)
+    %a:v<8,f32> = load.vec<8>(A, %i, align=32)
+    %c0:v<8,f32> = fmax(%vlo, %a)
+    %c1:v<8,f32> = fmin(%vhi, %c0)
+    %acc2:v<8,f32> = fadd(%acc, %c1)
+    wave.yield(%acc2)
+  }
+  %io:v<8,u32> = iota<8>()
+  %rem:u64 = idx.rem(N, 8)
+  %m:mask<8> = mask.lt_u32(%io, %rem)
+  proof.affine_bounds(masked(%m, %n8 + lane) < N)
+  %at:v<8,f32> = load.masked<8>(A, %n8, %m)
+  %ct0:v<8,f32> = fmax(%vlo, %at)
+  %ct1:v<8,f32> = fmin(%vhi, %ct0)
+  %ctz:v<8,f32> = select(%m, %ct1, %zv)
+  %acc3:v<8,f32> = fadd(%acc1, %ctz)
+  %s:f32 = reduce.add(%acc3)
+  wave.return(%s)
+}
+@silicon[x86_64.avx2_golden_cove] lowers(pipe<W=8>) verifies_hybrid(spec) {
+  abi.reg_graph in(N=>rcx, A=>rdx, ctx=>r9) out(result=>xmm0) clobber(rax, rcx, rdx, r8, r9, r10, r11, ymm0..ymm5) preserve(win64_nonvolatile)
+  code.dsb_align(64)
+  uop.lower(wave_ssa)
+  proof.hazard_free(no_syscall, no_rowhammer, no_evex, no_indirect_branch, vzeroupper_before_ret, wx_cfi)
+}

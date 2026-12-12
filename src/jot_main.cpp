@@ -7,12 +7,17 @@
 //                            an arena, validate, and benchmark against MSVC /O2 /arch:AVX2
 //                            (/fp:precise, fast-math, branchless) at L1 / L2 / L3 sizes and
 //                            10% / 50% / 90% selectivity. --json: one JSON document on stdout.
+//                            Phase 1 (Slice 1A): the template-free `uop.lower(wave_ssa)` units
+//                            axpy_f32 / clamp_sum_f32 / wave_dot_f32 (dense, L1 / L2 / L3) and
+//                            spmv_csr_f32 over SealedCsrMatrix (banded L1 / L2 / L3 + random L2,
+//                            16 / 32 / 64 nnz/row, every row checked) -> JSON key "wave".
 #include "jot_ir.hpp"
 #include "jot_runtime_win64.hpp"
 #include "jot_tcb.hpp"
 #include "jot_x64_encoder.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -54,6 +59,26 @@ __declspec(noinline) static uint64_t msvc_filter_branchless(uint64_t n, const fl
     }
     return c;
 }
+// Phase 1 baselines (same source shape as the @wave SSA they are compared against).
+__declspec(noinline) static void msvc_axpy_precise(uint64_t n, const float* __restrict x, float* __restrict y, float a) {
+    for (uint64_t i = 0; i < n; ++i) y[i] = a * x[i] + y[i];
+}
+__declspec(noinline) static float msvc_clamp_sum_precise(uint64_t n, const float* __restrict a, float lo, float hi) {
+    float s = 0.0f;
+    for (uint64_t i = 0; i < n; ++i) {
+        const float m = lo > a[i] ? lo : a[i];
+        s += hi < m ? hi : m;
+    }
+    return s;
+}
+__declspec(noinline) static void msvc_spmv_precise(uint64_t nrows, const uint32_t* __restrict rp, const uint32_t* __restrict ci,
+                                                   const float* __restrict v, const float* __restrict x, float* __restrict y) {
+    for (uint64_t r = 0; r < nrows; ++r) {
+        float s = 0.0f;
+        for (uint32_t k = rp[r]; k < rp[r + 1]; ++k) s += v[k] * x[ci[k]];
+        y[r] = s;
+    }
+}
 #pragma float_control(pop)
 
 #pragma float_control(precise, off, push)
@@ -70,6 +95,25 @@ __declspec(noinline) static uint64_t msvc_filter_fast(uint64_t n, const float* _
         if (a[i] > thr) out[c++] = a[i];
     }
     return c;
+}
+__declspec(noinline) static void msvc_axpy_fast(uint64_t n, const float* __restrict x, float* __restrict y, float a) {
+    for (uint64_t i = 0; i < n; ++i) y[i] = a * x[i] + y[i];
+}
+__declspec(noinline) static float msvc_clamp_sum_fast(uint64_t n, const float* __restrict a, float lo, float hi) {
+    float s = 0.0f;
+    for (uint64_t i = 0; i < n; ++i) {
+        const float m = lo > a[i] ? lo : a[i];
+        s += hi < m ? hi : m;
+    }
+    return s;
+}
+__declspec(noinline) static void msvc_spmv_fast(uint64_t nrows, const uint32_t* __restrict rp, const uint32_t* __restrict ci,
+                                                const float* __restrict v, const float* __restrict x, float* __restrict y) {
+    for (uint64_t r = 0; r < nrows; ++r) {
+        float s = 0.0f;
+        for (uint32_t k = rp[r]; k < rp[r + 1]; ++k) s += v[k] * x[ci[k]];
+        y[r] = s;
+    }
 }
 #pragma fp_contract(off)
 #pragma float_control(pop)
@@ -459,6 +503,104 @@ struct FilterVariant {
     bool is_default = false;
 };
 
+// One template-free `uop.lower(wave_ssa)` unit (Phase 1, Slice 1A).
+struct WaveUnit {
+    const char* file;
+    const char* key;
+    abi::KernelAbi want;
+    Pipeline P;
+    ExecutableUnit u;
+};
+
+uint32_t fbits(float f) { return std::bit_cast<uint32_t>(f); }
+
+float clamp_ref(float a, float lo, float hi) {  // fmin(hi, fmax(lo, a)) with x86 operand order
+    const float m = lo > a ? lo : a;
+    return hi < m ? hi : m;
+}
+
+Exact exact_clamp_sum(uint64_t n, const float* a, float lo, float hi) {
+    double s = 0, c = 0, as = 0;
+    for (uint64_t i = 0; i < n; ++i) {
+        const double p = clamp_ref(a[i], lo, hi);
+        const double t = s + p;
+        c += (std::abs(s) >= std::abs(p)) ? (s - t) + p : (p - t) + s;
+        s = t;
+        as += std::abs(p);
+    }
+    return {s + c, as};
+}
+
+// Host-side CSR source (what a caller hands to SealedCsrMatrix::seal).
+struct CsrHost {
+    uint64_t nrows = 0, ncols = 0;
+    std::vector<uint32_t> rp, ci;
+    std::vector<float> v;
+};
+
+// Jittered row lengths: avg/2 + U[0, avg] (mean avg), ~1/64 empty rows. banded: contiguous
+// columns around the diagonal; otherwise uniformly random (sorted) columns.
+CsrHost make_csr(uint64_t nrows, uint64_t ncols, uint32_t avg, bool banded) {
+    CsrHost h;
+    h.nrows = nrows;
+    h.ncols = ncols;
+    h.rp.reserve(nrows + 1);
+    h.rp.push_back(0);
+    std::vector<uint32_t> cols;
+    for (uint64_t r = 0; r < nrows; ++r) {
+        uint64_t len = avg / 2 + splitmix64() % (uint64_t(avg) + 1);
+        if (splitmix64() % 64 == 0) len = 0;
+        len = std::min(len, ncols);
+        cols.clear();
+        if (banded) {
+            const uint64_t center = r * ncols / std::max<uint64_t>(nrows, 1);
+            const uint64_t lo = center > len / 2 ? center - len / 2 : 0;
+            const uint64_t start = std::min(lo, ncols - len);
+            for (uint64_t j = 0; j < len; ++j) cols.push_back(uint32_t(start + j));
+        } else {
+            for (uint64_t j = 0; j < len; ++j) cols.push_back(uint32_t(splitmix64() % ncols));
+            std::sort(cols.begin(), cols.end());
+        }
+        for (uint32_t c : cols) {
+            h.ci.push_back(c);
+            h.v.push_back(uniform_pm1());
+        }
+        h.rp.push_back(uint32_t(h.ci.size()));
+    }
+    return h;
+}
+
+Exact exact_row(const SealedCsrMatrix& M, const float* x, uint64_t r) {
+    double s = 0, c = 0, as = 0;
+    for (uint32_t k = M.row_ptr()[r]; k < M.row_ptr()[r + 1]; ++k) {
+        const double p = double(M.val()[k]) * double(x[M.col_idx()[k]]);
+        const double t = s + p;
+        c += (std::abs(s) >= std::abs(p)) ? (s - t) + p : (p - t) + s;
+        s = t;
+        as += std::abs(p);
+    }
+    return {s + c, as};
+}
+
+// Every row of y must meet its own condition-scaled bound gamma_k(row) * sum|v*x|.
+// jot: k = ceil(len/8) + 8 (8 lane partial sums, masked tail, 3-level tree); msvc: k = len.
+struct RowCheck {
+    uint64_t rows = 0, failed = 0;
+    double worst = 0;  // max |err| / sum|v*x| over rows
+};
+RowCheck check_spmv_rows(const SealedCsrMatrix& M, const float* x, const float* y, bool jot_bound) {
+    RowCheck rc;
+    for (uint64_t r = 0; r < M.nrows(); ++r) {
+        const uint64_t len = M.row_ptr()[r + 1] - M.row_ptr()[r];
+        const Exact e = exact_row(M, x, r);
+        const double k = jot_bound ? double((len + 7) / 8 + 8) : double(std::max<uint64_t>(len, 1));
+        ++rc.rows;
+        if (!within_bound(double(y[r]), e, k)) ++rc.failed;
+        if (e.abs_sum > 0) rc.worst = std::max(rc.worst, std::abs(double(y[r]) - e.value) / e.abs_sum);
+    }
+    return rc;
+}
+
 std::string cpu_brand() {
     int r[4]{};
     __cpuid(r, int(0x80000000));
@@ -509,6 +651,16 @@ int cmd_bench(const std::filesystem::path& examples, bool json) {
         {"filter_gt_f32.jots", "default", "jot v0.1.1 default (aot_regime)", {}, {}, true},
     };
     const FilterVariant& def = F[3];
+    WaveUnit W[] = {
+        {"axpy_f32.jots", "axpy_f32", abi::KernelAbi::AxpyF32, {}, {}},
+        {"clamp_sum_f32.jots", "clamp_sum_f32", abi::KernelAbi::ClampSumF32, {}, {}},
+        {"wave_dot_f32.jots", "wave_dot_f32", abi::KernelAbi::DotF32, {}, {}},
+        {"spmv_csr_f32.jots", "spmv_csr_f32", abi::KernelAbi::SpmvCsrF32, {}, {}},
+    };
+    WaveUnit& wax = W[0];
+    WaveUnit& wcs = W[1];
+    WaveUnit& wdot = W[2];
+    WaveUnit& wsp = W[3];
     {
         auto d = run_pipeline(examples / "dot_f32.jots");
         if (!d) return say("  dot_f32.jots: {}", d.error()), 2;
@@ -518,8 +670,20 @@ int cmd_bench(const std::filesystem::path& examples, bool json) {
             if (!f) return say("  {}: {}", v.file, f.error()), 2;
             v.P = std::move(*f);
         }
+        for (auto& w : W) {
+            auto f = run_pipeline(examples / w.file);
+            if (!f) return say("  {}: {}", w.file, f.error()), 2;
+            w.P = std::move(*f);
+            if (w.P.irc.contract.lowering != "wave_ssa" || !w.P.irc.contract.uop_template.empty()) {
+                return say("  {}: expected a template-free uop.lower(wave_ssa) unit", w.file), 2;
+            }
+            if (w.P.kernel.abi != w.want) {
+                return say("  {}: compiled ABI '{}' != expected '{}'", w.file, abi::abi_name(w.P.kernel.abi), abi::abi_name(w.want)), 2;
+            }
+        }
         std::vector<const Pipeline*> all{&dot};
         for (auto& v : F) all.push_back(&v.P);
+        for (auto& w : W) all.push_back(&w.P);
         for (const Pipeline* P : all) {
             say("  [certify] {:<18} {}  code={:>4} B insts={:>3} sha256={}..  template={}", P->kernel.unit_name,
                 P->ok() ? "VERIFIED" : "REJECTED", P->cert.code_size, P->cert.inst_count,
@@ -530,6 +694,7 @@ int cmd_bench(const std::filesystem::path& examples, bool json) {
             }
         }
         say("  [regime]  default {} = {}", def.P.kernel.template_name, def.P.kernel.regime_plan);
+        for (const auto& w : W) say("  [wave.ra] {:<18} {}", w.key, w.P.kernel.ra_summary);
         auto du = load_verified(dot);
         if (!du) return say("  load dot_f32: {}", du.error()), 2;
         dot_u = std::move(*du);
@@ -538,6 +703,11 @@ int cmd_bench(const std::filesystem::path& examples, bool json) {
             if (!fu) return say("  load {}: {}", v.file, fu.error()), 2;
             v.u = std::move(*fu);
         }
+        for (auto& w : W) {
+            auto wu = load_verified(w.P);
+            if (!wu) return say("  load {}: {}", w.file, wu.error()), 2;
+            w.u = std::move(*wu);
+        }
         // Runtime clock probe: also generated by the untrusted encoder, also TCB-certified.
         const CompiledKernel probe = templates::probe_add_chain();
         const VerificationCertificate pc = verify_machine_code(probe.code);
@@ -545,7 +715,8 @@ int cmd_bench(const std::filesystem::path& examples, bool json) {
         auto pu = ExecutableUnit::load(probe.code, pc, abi::KernelAbi::ProbeAddChain, 32);
         if (!pu) return say("  load probe: {}", pu.error()), 2;
         probe_u = std::move(*pu);
-        say("  [load]    W^X mapped (RW -> RX): dot_f32 + {} filter_gt_f32 lowerings + clock probe", std::size(F));
+        say("  [load]    W^X mapped (RW -> RX): dot_f32 + {} filter_gt_f32 lowerings + {} template-free @wave units + clock probe",
+            std::size(F), std::size(W));
     }
 
     auto pin = PcorePinGuard::pin();
@@ -563,7 +734,7 @@ int cmd_bench(const std::filesystem::path& examples, bool json) {
 
     constexpr uint64_t kMaxN = 1u << 20;
     constexpr uint64_t kPad = 64;  // canary floats after every output buffer
-    const size_t arena_bytes = (2 * kMaxN + 4 * (kMaxN + kPad)) * sizeof(float) + (2u << 20);
+    const size_t arena_bytes = (2 * kMaxN + 5 * (kMaxN + kPad)) * sizeof(float) + (4u << 20);
     auto arena = LockedArena::create(arena_bytes);
     if (!arena) return say("  arena: {}", arena.error()), 2;
     say("  [arena]   {:.1f} MiB pre-faulted + VirtualLock'ed (quota {:.0f} MiB = min(50% avail, avail-2GiB); avail {:.0f} MiB)",
@@ -576,13 +747,14 @@ int cmd_bench(const std::filesystem::path& examples, bool json) {
     };
     float* A = alloc_skewed(kMaxN, 0);
     float* B = alloc_skewed(kMaxN, 1024);
-    float* O[4];
-    for (int i = 0; i < 4; ++i) O[i] = alloc_skewed(kMaxN + kPad, 2048 + 512 * uint64_t(i));
-    if (!A || !B || !O[3]) return say("  arena exhausted"), 2;
+    float* O[5];  // O[4]: Phase 1 axpy initial-Y snapshot
+    for (int i = 0; i < 5; ++i) O[i] = alloc_skewed(kMaxN + kPad, 2048 + 512 * uint64_t(i));
+    if (!A || !B || !O[4]) return say("  arena exhausted"), 2;
 
     // ---------------- correctness sweep ---------------------------------------------------
     size_t checks = 0, fails = 0;
     {
+        constexpr uint32_t kCanary = 0xDEADBEEF;
         auto expect = [&](bool cond, const std::string& what) {
             ++checks;
             if (!cond) {
@@ -627,7 +799,6 @@ int cmd_bench(const std::filesystem::path& examples, bool json) {
             sizes.push_back(n);
         }
         const float thresholds[] = {0.0f, -0.0f, 0.5f, -inf, inf, qnan, -sub};
-        constexpr uint32_t kCanary = 0xDEADBEEF;
         for (auto& v : F) {
             for (uint64_t n : sizes) {
                 for (float thr : thresholds) {
@@ -646,9 +817,133 @@ int cmd_bench(const std::filesystem::path& examples, bool json) {
             expect(!ffi_call_filter_gt_f32(v.u, 64, A, A + 8, 0.0f).has_value(), "gate rejects overlapping A/out");
             expect(!ffi_call_filter_gt_f32(v.u, 8, A, O[0] + 1, 0.0f).has_value(), "gate rejects misaligned out");
         }
+        // ---------------- Phase 1: template-free @wave units ----------------------------------
+        const size_t wave_checks_start = checks;
+        {
+            std::vector<uint64_t> wsizes;
+            for (uint64_t n = 0; n <= 320; ++n) wsizes.push_back(n);
+            for (uint64_t n : {1023ull, 1024ull, 1025ull, 4093ull, 4095ull, 4096ull, 65536ull + 13}) wsizes.push_back(n);
+            for (uint64_t i = 0; i < 65536 + 64; ++i) {
+                A[i] = uniform_pm1();
+                B[i] = uniform_pm1();
+            }
+            // axpy: strict_ieee + ffma == one rounding: bit-identical to std::fma; canaries after Y[N-1]
+            float* Y0 = O[1];
+            float* Yj = O[0];
+            for (float alpha : {0.75f, -1.5f, 0.0f, -0.0f}) {
+                for (uint64_t n : wsizes) {
+                    for (uint64_t i = 0; i < n; ++i) Y0[i] = uniform_pm1();
+                    std::memcpy(Yj, Y0, n * 4);
+                    for (uint64_t i = n; i < n + kPad; ++i) std::memcpy(&Yj[i], &kCanary, 4);
+                    auto r = ffi_call_axpy_f32(wax.u, n, A, Yj, alpha);
+                    expect(r.has_value(), std::format("axpy gate N={}", n));
+                    bool exact = true;
+                    for (uint64_t i = 0; i < n; ++i) exact &= fbits(Yj[i]) == fbits(std::fma(alpha, A[i], Y0[i]));
+                    expect(exact, std::format("axpy bit-exact vs fma N={} alpha={}", n, alpha));
+                    bool canary_ok = true;
+                    for (uint64_t i = n; i < n + kPad; ++i) canary_ok &= std::memcmp(&Yj[i], &kCanary, 4) == 0;
+                    expect(canary_ok, std::format("axpy wrote past Y[N-1] N={}", n));
+                }
+            }
+            expect(ffi_call_axpy_f32(wax.u, 0, nullptr, nullptr, 1.0f).has_value(), "axpy N=0 with NULL");
+            expect(!ffi_call_axpy_f32(wax.u, 64, A, A + 32, 1.0f).has_value(), "axpy gate rejects overlapping X/Y");
+            expect(!ffi_call_axpy_f32(wax.u, 8, A, O[0] + 1, 1.0f).has_value(), "axpy gate rejects misaligned Y");
+            expect(!ffi_call_axpy_f32(wax.u, 8, nullptr, O[0], 1.0f).has_value(), "axpy gate rejects NULL X");
+            expect(!ffi_call_axpy_f32(dot_u, 8, A, O[0], 1.0f).has_value(), "axpy gate rejects ABI mismatch (dot unit)");
+
+            // clamp_sum: condition-scaled bound gamma(ceil(N/16)+12) * sum|c(A[i])|; NaN propagates
+            const std::pair<float, float> bounds[] = {{-0.5f, 0.25f}, {0.0f, 0.0f}, {-1.0f, 1.0f}, {0.3f, -0.3f}, {-0.0f, 0.75f}};
+            for (const auto& [lo, hi] : bounds) {
+                for (uint64_t n : wsizes) {
+                    auto r = ffi_call_clamp_sum_f32(wcs.u, n, A, lo, hi);
+                    expect(r.has_value(), std::format("clamp_sum gate N={}", n));
+                    if (!r) continue;
+                    const Exact e = exact_clamp_sum(n, A, lo, hi);
+                    expect(within_bound(*r, e, double((n + 15) / 16 + 12)),
+                           std::format("clamp_sum bound N={} lo={} hi={} got={} exact={}", n, lo, hi, *r, e.value));
+                    if (n == 0) expect(fbits(*r) == 0u, "clamp_sum N=0 must be +0.0f");
+                }
+            }
+            {
+                const float keep = A[37];
+                A[37] = std::numeric_limits<float>::quiet_NaN();
+                auto r = ffi_call_clamp_sum_f32(wcs.u, 100, A, -0.5f, 0.5f);
+                expect(r.has_value() && std::isnan(*r), "clamp_sum propagates NaN (maxps/minps return the A operand)");
+                A[37] = keep;
+            }
+            expect(!ffi_call_clamp_sum_f32(wcs.u, 8, A + 1, 0.0f, 1.0f).has_value(), "clamp_sum gate rejects misaligned A");
+            expect(!ffi_call_clamp_sum_f32(wax.u, 8, A, 0.0f, 1.0f).has_value(), "clamp_sum gate rejects ABI mismatch");
+
+            // wave_dot: same DotF32 ABI/gate as the template unit, bound k = ceil(N/32)+12
+            for (uint64_t n : wsizes) {
+                auto r = ffi_call_dot_f32(wdot.u, n, A, B);
+                expect(r.has_value(), std::format("wave_dot gate N={}", n));
+                if (!r) continue;
+                const Exact e = exact_dot(n, A, B);
+                expect(within_bound(*r, e, double((n + 31) / 32 + 12)), std::format("wave_dot bound N={} got={} exact={}", n, *r, e.value));
+                if (n == 0) expect(fbits(*r) == 0u, "wave_dot N=0 must be +0.0f");
+            }
+
+            // spmv: SealedCsrMatrix validation + every-row bounds on random jittered matrices
+            {
+                const uint32_t rp_bad0[] = {1, 2};
+                const uint32_t rp_nonmono[] = {0, 3, 2, 4};
+                const uint32_t rp_ok[] = {0, 2, 3, 4};
+                const uint32_t ci_ok[] = {0, 5, 2, 9};
+                const uint32_t ci_oob[] = {0, 5, 10, 9};
+                const float vv[] = {1, 2, 3, 4};
+                expect(!SealedCsrMatrix::seal(1, 10, rp_bad0, ci_ok, vv).has_value(), "seal rejects row_ptr[0] != 0");
+                expect(!SealedCsrMatrix::seal(3, 10, rp_nonmono, ci_ok, vv).has_value(), "seal rejects non-monotone row_ptr");
+                expect(!SealedCsrMatrix::seal(3, 10, rp_ok, ci_oob, vv).has_value(), "seal rejects col_idx >= NCols");
+                expect(!SealedCsrMatrix::seal(3, 10, rp_ok, nullptr, vv).has_value(), "seal rejects NULL col_idx with NNZ > 0");
+                expect(!SealedCsrMatrix::seal(3, 10, rp_ok, ci_ok, nullptr).has_value(), "seal rejects NULL val with NNZ > 0");
+                expect(!SealedCsrMatrix::seal(3, 10, nullptr, ci_ok, vv).has_value(), "seal rejects NULL row_ptr");
+                expect(!SealedCsrMatrix::seal(3, 0, rp_ok, ci_ok, vv).has_value(), "seal rejects NCols = 0");
+                expect(!SealedCsrMatrix::seal(3, 0x80000000ull, rp_ok, ci_ok, vv).has_value(), "seal rejects NCols > INT32_MAX");
+                expect(!SealedCsrMatrix::seal(3, 10, rp_ok, ci_ok, reinterpret_cast<const float*>(ci_ok + 1)).has_value(),
+                       "seal rejects overlapping col_idx / val");
+                auto M = SealedCsrMatrix::seal(3, 10, rp_ok, ci_ok, vv);
+                expect(M.has_value(), "seal accepts a valid 3x10 CSR");
+                if (M) {
+                    MEMORY_BASIC_INFORMATION mbi{};
+                    expect(VirtualQuery(M->image(), &mbi, sizeof(mbi)) == sizeof(mbi) && mbi.Protect == PAGE_READONLY,
+                           "sealed CSR image is PAGE_READONLY");
+                    expect(!ffi_call_spmv_csr_f32(wsp.u, SealedCsrMatrix{}, B, 10, O[2]).has_value(), "spmv gate rejects unsealed matrix");
+                    expect(!ffi_call_spmv_csr_f32(wsp.u, *M, B, 11, O[2]).has_value(), "spmv gate rejects len(X) != NCols");
+                    expect(!ffi_call_spmv_csr_f32(wsp.u, *M, B + 1, 10, O[2]).has_value(), "spmv gate rejects misaligned X");
+                    expect(!ffi_call_spmv_csr_f32(wsp.u, *M, B, 10, B).has_value(), "spmv gate rejects overlapping X/Y");
+                    expect(!ffi_call_spmv_csr_f32(wsp.u, *M, B, 10, nullptr).has_value(), "spmv gate rejects NULL Y");
+                    expect(!ffi_call_spmv_csr_f32(wsp.u, *M, nullptr, 10, O[2]).has_value(), "spmv gate rejects NULL X");
+                    expect(!ffi_call_spmv_csr_f32(wax.u, *M, B, 10, O[2]).has_value(), "spmv gate rejects ABI mismatch");
+                }
+                static constexpr uint32_t kAvg[] = {1, 3, 7, 8, 9, 16, 33, 64};
+                for (int trial = 0; trial < 40; ++trial) {
+                    const uint64_t nrows = trial == 0 ? 0 : 1 + splitmix64() % 400;
+                    const uint64_t ncols = 1 + splitmix64() % 6000;
+                    const CsrHost h = make_csr(nrows, ncols, kAvg[trial % 8], trial % 2 == 0);
+                    auto Mt = SealedCsrMatrix::seal(h.nrows, h.ncols, h.rp.data(), h.ci.data(), h.v.data());
+                    expect(Mt.has_value(), std::format("seal random CSR trial {}: {}", trial, Mt ? "" : Mt.error()));
+                    if (!Mt) continue;
+                    for (uint64_t i = 0; i < ncols; ++i) B[i] = uniform_pm1();
+                    float* Ys = O[2];
+                    for (uint64_t i = 0; i < nrows + kPad; ++i) std::memcpy(&Ys[i], &kCanary, 4);
+                    auto r = ffi_call_spmv_csr_f32(wsp.u, *Mt, B, ncols, Ys);
+                    expect(r.has_value(), std::format("spmv gate trial {}", trial));
+                    if (!r) continue;
+                    const RowCheck rc = check_spmv_rows(*Mt, B, Ys, true);
+                    expect(rc.failed == 0, std::format("spmv trial {}: {}/{} rows outside gamma(ceil(len/8)+8) bound", trial, rc.failed, rc.rows));
+                    bool canary_ok = true;
+                    for (uint64_t i = nrows; i < nrows + kPad; ++i) canary_ok &= std::memcmp(&Ys[i], &kCanary, 4) == 0;
+                    expect(canary_ok, std::format("spmv wrote past Y[NRows-1] trial {}", trial));
+                    expect(Mt->intact(), std::format("sealed CSR digest unchanged after the call (trial {})", trial));
+                }
+            }
+        }
+        const size_t wave_checks = checks - wave_checks_start;
         say("  [check]   correctness sweep: {}/{} passed ({} filter lowerings; N=0..320 + regime boundaries up to 196609; "
-            "NaN/Inf/-0/subnormal; canaries; gate rejections)",
-            checks - fails, checks, std::size(F));
+            "NaN/Inf/-0/subnormal; canaries; gate rejections; {} template-free @wave checks: axpy bit-exact vs fma, "
+            "clamp_sum gamma(ceil(N/16)+12) / wave_dot gamma(ceil(N/32)+12) bounds, 40 sealed CSR matrices row-by-row, seal/gate negatives)",
+            checks - fails, checks, std::size(F), wave_checks);
         if (fails) {
             if (json) {
                 std::println("{}", JObj()
@@ -685,6 +980,19 @@ int cmd_bench(const std::filesystem::path& examples, bool json) {
         std::vector<std::pair<std::string, double>> ns;
     };
     std::vector<Summary> summary;
+    JArr wave_dense_json, wave_sparse_json;
+    // Generic table printer for the Phase 1 rows (first row = reference).
+    auto print_table = [&](const std::vector<Row>& rows, double bytes, double work, const char* unit, double core_per_tsc) {
+        const double ref_ticks = rows.front().st.median;
+        for (const Row& r : rows) {
+            const double ns = r.st.median / timer.tsc_ghz();
+            const double core_cyc = r.st.median * core_per_tsc;
+            say("   {:<14} {:<38} {:>11.1f} {:>11.0f} {:>8.1f} {:>6.2f} {:<3} {:>8}  {}{}", &r == &rows.front() ? r.kernel : "", r.impl,
+                ns, core_cyc, bytes / ns, work / std::max(core_cyc, 1.0), unit,
+                &r == &rows.front() ? std::string("--") : std::format("{:.2f}x", r.st.median / std::max(ref_ticks, 1.0)), r.check,
+                r.st.migrated ? std::format(" [{} migrated samples dropped]", r.st.migrated) : "");
+        }
+    };
     for (const Size& sz : kSizes) {
         const uint64_t n = sz.n;
         for (uint64_t i = 0; i < n; ++i) {
@@ -792,6 +1100,121 @@ int cmd_bench(const std::filesystem::path& examples, bool json) {
                               .add("rows", rows_json.str())
                               .str());
         }
+        // ---- Phase 1: template-free @wave units (dense) ----------------------------------------
+        JObj wlevel;
+        wlevel.add("level", jstr(sz.level)).add("n", jnum(n)).add("kib_per_array", jnum(n * 4 / 1024));
+        {
+            // axpy: Y = fma(alpha, X, Y) in place. Validate each implementation into a private
+            // buffer, then time all of them on ONE shared Y buffer (identical page offsets).
+            const float alpha = 0.75f;
+            float* Y0 = O[4];
+            for (uint64_t i = 0; i < n; ++i) Y0[i] = uniform_pm1();
+            std::vector<Row> rows;
+            std::vector<std::function<void()>> fns;
+            auto axpy_row = [&](const char* impl, const char* key, bool is_jot, auto fn, float* y, bool fused) {
+                Row r{"axpy_f32", impl, key};
+                r.is_jot = is_jot;
+                r.is_default = is_jot;
+                std::memcpy(y, Y0, n * 4);
+                fn(y);
+                uint64_t bad = 0;
+                double worst = 0;
+                for (uint64_t i = 0; i < n; ++i) {
+                    const double ax = double(alpha) * double(A[i]);
+                    const double exact = ax + double(Y0[i]);
+                    const double err = std::abs(double(y[i]) - exact), mag = std::abs(ax) + std::abs(double(Y0[i]));
+                    if (mag > 0) worst = std::max(worst, err / mag);
+                    if (fused ? fbits(y[i]) != fbits(std::fma(alpha, A[i], Y0[i])) : err > gamma_k(2) * mag * (1 + 1e-9)) ++bad;
+                }
+                r.ok = bad == 0;
+                r.check = std::format("{} {} max|err|/(|ax|+|y|)={:.1e}", r.ok ? "ok" : "FAIL", fused ? "bit-exact fma" : "gamma2", worst);
+                rows.push_back(r);
+                fns.push_back([fn, shared = O[0]] { fn(shared); });
+            };
+            std::memcpy(O[0], Y0, n * 4);
+            axpy_row("jot @wave (uop.lower, FFI-gated)", "default", true,
+                     [&](float* y) { (void)ffi_call_axpy_f32(wax.u, n, A, y, alpha); }, O[1], true);
+            axpy_row("msvc /O2 /arch:AVX2 /fp:precise", "msvc_precise", false, [&](float* y) { msvc_axpy_precise(n, A, y, alpha); },
+                     O[2], false);
+            axpy_row("msvc /O2 /arch:AVX2 fast-math", "msvc_fast", false, [&](float* y) { msvc_axpy_fast(n, A, y, alpha); }, O[3],
+                     false);
+            const auto st = timer.measure_interleaved(fns, sz.samples, sz.warmup);
+            for (size_t j = 0; j < st.size(); ++j) rows[j].st = st[j];
+            say("   -- axpy_f32 (template-free @wave, strict_ieee, unroll 4)");
+            const double bytes = 12.0 * double(n), work = 2.0 * double(n);
+            print_table(rows, bytes, work, "FLP", core_per_tsc);
+            JArr j;
+            for (const Row& r : rows) {
+                all_ok &= r.ok;
+                j.add(timing_json(r, timer.tsc_ghz(), core_per_tsc, bytes, work));
+            }
+            wlevel.add("axpy_f32", j.str());
+        }
+        {
+            const float lo = -0.5f, hi = 0.25f;
+            const Exact e = exact_clamp_sum(n, A, lo, hi);
+            std::vector<Row> rows;
+            std::vector<std::function<void()>> fns;
+            auto cs_row = [&](const char* impl, const char* key, bool is_jot, auto fn, double k) {
+                Row r{"clamp_sum_f32", impl, key};
+                r.is_jot = is_jot;
+                r.is_default = is_jot;
+                const float v = fn();
+                r.ok = within_bound(v, e, k);
+                r.check = std::format("{} |err|/sum|c|={:.1e}", r.ok ? "ok" : "FAIL", std::abs(double(v) - e.value) / std::max(e.abs_sum, 1e-300));
+                rows.push_back(r);
+                fns.push_back([fn] { g_sink_f = fn(); });
+            };
+            cs_row("jot @wave (uop.lower, FFI-gated)", "default", true, [&] { return *ffi_call_clamp_sum_f32(wcs.u, n, A, lo, hi); },
+                   double((n + 15) / 16 + 12));
+            cs_row("msvc /O2 /arch:AVX2 /fp:precise", "msvc_precise", false, [&] { return msvc_clamp_sum_precise(n, A, lo, hi); },
+                   double(n));
+            cs_row("msvc /O2 /arch:AVX2 fast-math", "msvc_fast", false, [&] { return msvc_clamp_sum_fast(n, A, lo, hi); }, double(n));
+            const auto st = timer.measure_interleaved(fns, sz.samples, sz.warmup);
+            for (size_t j = 0; j < st.size(); ++j) rows[j].st = st[j];
+            say("   -- clamp_sum_f32 (template-free @wave, bounded_reassoc, unroll 2 partial sums, select-masked tail)");
+            const double bytes = 4.0 * double(n), work = double(n);
+            print_table(rows, bytes, work, "elt", core_per_tsc);
+            JArr j;
+            for (const Row& r : rows) {
+                all_ok &= r.ok;
+                j.add(timing_json(r, timer.tsc_ghz(), core_per_tsc, bytes, work));
+            }
+            wlevel.add("clamp_sum_f32", j.str());
+        }
+        {
+            std::vector<Row> rows;
+            std::vector<std::function<void()>> fns;
+            auto wd_row = [&](const char* impl, const char* key, bool is_jot, auto fn, double k) {
+                Row r{"wave_dot_f32", impl, key};
+                r.is_jot = is_jot;
+                r.is_default = std::string_view(key) == "default";
+                const float v = fn();
+                r.ok = within_bound(v, ex, k);
+                r.check = std::format("{} |err|/sum|ab|={:.1e}", r.ok ? "ok" : "FAIL", std::abs(double(v) - ex.value) / std::max(ex.abs_sum, 1e-300));
+                rows.push_back(r);
+                fns.push_back([fn] { g_sink_f = fn(); });
+            };
+            wd_row("jot @wave (uop.lower, FFI-gated)", "default", true, [&] { return *ffi_call_dot_f32(wdot.u, n, A, B); },
+                   double((n + 31) / 32 + 12));
+            wd_row("jot v0.1 template dot_f32.fma4x8", "template", true, [&] { return *ffi_call_dot_f32(dot_u, n, A, B); },
+                   double((n + 31) / 32 + 8));
+            wd_row("msvc /O2 /arch:AVX2 /fp:precise", "msvc_precise", false, [&] { return msvc_dot_precise(n, A, B); }, double(n));
+            wd_row("msvc /O2 /arch:AVX2 fast-math", "msvc_fast", false, [&] { return msvc_dot_fast(n, A, B); }, double(n));
+            const auto st = timer.measure_interleaved(fns, sz.samples, sz.warmup);
+            for (size_t j = 0; j < st.size(); ++j) rows[j].st = st[j];
+            say("   -- wave_dot_f32 (template-free @wave vs the hand-written v0.1 template)");
+            const double bytes = 8.0 * double(n), work = 2.0 * double(n);
+            print_table(rows, bytes, work, "FLP", core_per_tsc);
+            JArr j;
+            for (const Row& r : rows) {
+                all_ok &= r.ok;
+                j.add(timing_json(r, timer.tsc_ghz(), core_per_tsc, bytes, work));
+            }
+            wlevel.add("wave_dot_f32", j.str());
+        }
+        wave_dense_json.add(wlevel.str());
+
         levels_json.add(JObj()
                             .add("level", jstr(sz.level))
                             .add("n", jnum(n))
@@ -805,6 +1228,93 @@ int cmd_bench(const std::filesystem::path& examples, bool json) {
                             .add("filter_gt_f32", filt_json.str())
                             .str());
     }
+    // ---------------- Phase 1: sealed CSR SpMV (gather) -------------------------------------
+    {
+        struct SpCfg {
+            const char* level;
+            const char* pattern;
+            uint64_t nnz;      // target non-zeros (val + col_idx = 8 B each)
+            uint32_t avg;      // mean non-zeros per row (jittered +-avg/2, ~1/64 empty rows)
+            uint64_t ncols;    // 0: square (ncols = max(nrows, 256))
+            size_t samples, warmup;
+        };
+        std::vector<SpCfg> cfgs;
+        for (uint32_t avg : {16u, 32u, 64u}) {
+            cfgs.push_back({"L1", "banded", 2048, avg, 0, 4001, 50});
+            cfgs.push_back({"L2", "banded", 65536, avg, 0, 801, 10});
+            cfgs.push_back({"L3", "banded", 1u << 20, avg, 0, 151, 3});
+            cfgs.push_back({"L2", "random", 65536, avg, 65536, 801, 10});
+        }
+        std::stable_sort(cfgs.begin(), cfgs.end(), [](const SpCfg& a, const SpCfg& b) {
+            return std::string_view(a.pattern) < std::string_view(b.pattern) ||
+                   (std::string_view(a.pattern) == b.pattern && std::string_view(a.level) < b.level);
+        });
+        for (const SpCfg& cfg : cfgs) {
+            const uint64_t nrows = cfg.nnz / cfg.avg;
+            const uint64_t ncols = cfg.ncols ? cfg.ncols : std::max<uint64_t>(nrows, 256);
+            const CsrHost h = make_csr(nrows, ncols, cfg.avg, std::string_view(cfg.pattern) == "banded");
+            auto M = SealedCsrMatrix::seal(h.nrows, h.ncols, h.rp.data(), h.ci.data(), h.v.data());
+            if (!M) return say("  {}", M.error()), 3;
+            float* X = B;
+            for (uint64_t i = 0; i < ncols; ++i) X[i] = uniform_pm1();
+            const auto reading = thermal.sample();
+            const double core_per_tsc = reading.core_ghz / timer.tsc_ghz();
+            say("");
+            say("== spmv_csr_f32  {} {}  avg {} nnz/row  NRows={} NCols={} NNZ={} ({} KiB val+col_idx)   core {:.3f} GHz", cfg.level,
+                cfg.pattern, cfg.avg, nrows, ncols, M->nnz(), M->nnz() * 8 / 1024, reading.core_ghz);
+            std::vector<Row> rows;
+            std::vector<std::function<void()>> fns;
+            uint64_t rows_checked = 0;
+            auto sp_row = [&](const char* impl, const char* key, bool is_jot, auto fn, float* y) {
+                Row r{"spmv_csr_f32", impl, key};
+                r.is_jot = is_jot;
+                r.is_default = is_jot;
+                for (uint64_t i = 0; i < nrows; ++i) y[i] = std::numeric_limits<float>::quiet_NaN();
+                fn(y);
+                const RowCheck rc = check_spmv_rows(*M, X, y, is_jot);
+                rows_checked += rc.rows;
+                r.ok = rc.failed == 0;
+                r.check = std::format("{} {}/{} rows in bound, worst |err|/sum|vx|={:.1e}", r.ok ? "ok" : "FAIL", rc.rows - rc.failed,
+                                      rc.rows, rc.worst);
+                rows.push_back(r);
+                fns.push_back([fn, shared = O[3]] { fn(shared); });
+            };
+            const SealedCsrMatrix& Mr = *M;
+            sp_row("jot @wave (vgatherdps, sealed CSR)", "default", true,
+                   [&](float* y) { (void)ffi_call_spmv_csr_f32(wsp.u, Mr, X, ncols, y); }, O[0]);
+            sp_row("msvc /O2 /arch:AVX2 /fp:precise", "msvc_precise", false,
+                   [&](float* y) { msvc_spmv_precise(nrows, Mr.row_ptr(), Mr.col_idx(), Mr.val(), X, y); }, O[1]);
+            sp_row("msvc /O2 /arch:AVX2 fast-math", "msvc_fast", false,
+                   [&](float* y) { msvc_spmv_fast(nrows, Mr.row_ptr(), Mr.col_idx(), Mr.val(), X, y); }, O[2]);
+            const auto st = timer.measure_interleaved(fns, cfg.samples, cfg.warmup);
+            for (size_t j = 0; j < st.size(); ++j) rows[j].st = st[j];
+            say("   {:<14} {:<38} {:>11} {:>11} {:>8} {:>10} {:>9}  {}", "kernel", "implementation", "median ns", "core cyc", "GB/s",
+                "work/cyc", "vs dflt", "check");
+            // bytes: val + col_idx + gathered X (4 B per nnz) + row_ptr + Y
+            const double bytes = 12.0 * double(M->nnz()) + 8.0 * double(nrows), work = 2.0 * double(M->nnz());
+            print_table(rows, bytes, work, "FLP", core_per_tsc);
+            JArr j;
+            for (const Row& r : rows) {
+                all_ok &= r.ok;
+                j.add(timing_json(r, timer.tsc_ghz(), core_per_tsc, bytes, work));
+            }
+            wave_sparse_json.add(JObj()
+                                     .add("level", jstr(cfg.level))
+                                     .add("pattern", jstr(cfg.pattern))
+                                     .add("avg_nnz_per_row", jnum(uint64_t(cfg.avg)))
+                                     .add("nrows", jnum(nrows))
+                                     .add("ncols", jnum(ncols))
+                                     .add("nnz", jnum(M->nnz()))
+                                     .add("matrix_kib", jnum(M->nnz() * 8 / 1024))
+                                     .add("sealed_sha256", jstr(to_hex(M->digest())))
+                                     .add("rows_checked", jnum(rows_checked))
+                                     .add("core_ghz", jnum(reading.core_ghz))
+                                     .add("throttling", jbool(reading.throttling))
+                                     .add("rows", j.str())
+                                     .str());
+        }
+    }
+
     const auto end = thermal.sample();
     say("");
     say("  [thermal] end: core {:.3f} GHz (drift {:+.2f}% vs start), TSC/wall dev {:.3f}% -> {}", end.core_ghz, -end.drop * 100,
@@ -853,6 +1363,25 @@ int cmd_bench(const std::filesystem::path& examples, bool json) {
                 .str();
         };
         units.add(unit_json(dot, "dot_f32", "default", "jot dot_f32"));
+        JArr wave_units;
+        for (const auto& w : W) {
+            wave_units.add(JObj()
+                               .add("key", jstr(w.key))
+                               .add("file", jstr(w.P.path))
+                               .add("lowering", jstr(w.P.irc.contract.lowering))
+                               .add("abi", jstr(abi::abi_name(w.P.kernel.abi)))
+                               .add("verdict", jstr(w.P.ok() ? "VERIFIED" : "REJECTED"))
+                               .add("code_size", jnum(w.P.cert.code_size))
+                               .add("inst_count", jnum(w.P.cert.inst_count))
+                               .add("sha256_code", jstr(to_hex(w.P.cert.sha256_code)))
+                               .add("cert_digest", jstr(to_hex(w.P.cert.cert_digest)))
+                               .add("ir_merkle_root", jstr(to_hex(w.P.merkle)))
+                               .add("provenance_count", jnum(uint64_t(w.P.kernel.provenance.size())))
+                               .add("provenance_matches_tcb", jbool(w.P.provenance_ok))
+                               .add("register_allocation", jstr(w.P.kernel.ra_summary))
+                               .add("loops", loops_json(w.P.kernel))
+                               .str());
+        }
         for (const auto& v : F) {
             const std::string_view role = v.is_default ? "default" : std::string_view(v.key) == "v01" ? "baseline" : "candidate";
             units.add(unit_json(v.P, v.key, role, v.label));
@@ -904,6 +1433,12 @@ int cmd_bench(const std::filesystem::path& examples, bool json) {
                                        .str())
             .add("units", units.str())
             .add("levels", levels_json.str())
+            .add("wave", JObj()
+                             .add("slice", jstr("phase1.1A"))
+                             .add("units", wave_units.str())
+                             .add("dense", wave_dense_json.str())
+                             .add("sparse", wave_sparse_json.str())
+                             .str())
             .add("result", jstr(all_ok ? "ALL CHECKS PASSED" : "CHECK FAILURES"));
         std::println("{}", doc.str());
     }

@@ -21,6 +21,8 @@
 //   * RIP-relative operands                                         -- no data inside code
 //   * ldmxcsr / stmxcsr (MXCSR control bits are Win64 non-volatile)  -- fp.mode leak to caller
 //   * relative branch targets outside [0, size) or not on a decoded instruction start
+//   * vgatherdps outside the strict VSIB form (register/no-SIB ModRM, no-base disp32, any two
+//     of dst / mask / index equal (#UD), W=1) -- decoded by a dedicated modrm_vsib()
 //   * ret reachable with dirty upper-ymm state: if any VEX.L=1 instruction is present,
 //     every ret must be immediately preceded by vzeroupper/vzeroall and must not itself
 //     be a branch target
@@ -61,7 +63,9 @@ struct IrContract {
     size_t terminates = 0;           // number of proof.terminates witnesses
     size_t wave_loops = 0;
     std::string silicon_target;
-    std::string uop_template;
+    std::string uop_template;        // uop.template(<name>) (hand-written template units), or ""
+    std::string lowering;            // uop.lower(wave_ssa) (generic @wave SSA compiler units), or ""
+    std::vector<std::string> sealed_regions;  // req proof.sealed(<region>) witnesses
     uint16_t allowed_gprs = 0;       // bitmask of GPRs declared in abi.reg_graph
     uint16_t allowed_vecs = 0;       // bitmask of XMM/YMM regs declared in abi.reg_graph
 };
@@ -308,6 +312,8 @@ inline IrCheckResult verify_ir(const UnitIR& ir) {
     // ---- @axiom -----------------------------------------------------------------------
     if (const Directive* ax = ir.find("axiom")) {
         if (!ax->has_block) add("ir.axiom_block", "@axiom", "@axiom requires a block");
+        std::vector<std::pair<std::string, std::string>> region_types;  // (name, full type text)
+        std::vector<std::string> needs_seal;
         // signature: spec(N:u64, A:region<f32,N>, ...) -> T
         const std::string_view hdr = ax->header;
         const size_t arrow = hdr.rfind(" -> ");
@@ -325,12 +331,72 @@ inline IrCheckResult verify_ir(const UnitIR& ir) {
                 if (starts_with(type, "region<") || starts_with(type, "region_mut<")) {
                     if (starts_with(type, "region_mut<")) res.contract.has_mut_region = true;
                     res.contract.region_params.emplace_back(trim(std::string_view(p).substr(0, colon)));
+                    region_types.emplace_back(res.contract.region_params.back(), std::string(type));
                 }
+            }
+        }
+        // Sealed domain-proven element types (Phase 1):
+        //   region<index<X>, NNZ>        every element is proven < len(X); X must be a region parameter
+        //   region<csr_ptr<NNZ>, R+1>    monotone CSR row pointers bounded by NNZ
+        // Both are only meaningful when the region is sealed (validated once, then immutable).
+        for (const auto& [name, type] : region_types) {
+            const size_t open = type.find('<');
+            auto targs = split_args(std::string_view(type).substr(open + 1, type.size() - open - 2), true);
+            const std::string_view elem = targs.empty() ? std::string_view() : std::string_view(targs[0]);
+            if (targs.size() != 2 || elem.empty() || targs[1].empty()) {
+                add("ir.region_type", "@axiom", std::format("region '{}' expects region<elem, len>", name));
+                continue;
+            }
+            if (starts_with(elem, "index<") || starts_with(elem, "csr_ptr<")) {
+                if (type.starts_with("region_mut<")) {
+                    add("ir.sealed_mut", "@axiom", std::format("sealed index region '{}' cannot be region_mut", name));
+                }
+                needs_seal.push_back(name);
+                const size_t o = elem.find('<');
+                const std::string_view inner = trim(elem.substr(o + 1, elem.size() - o - 2));
+                if (elem.back() != '>' || inner.empty()) {
+                    add("ir.region_type", "@axiom", std::format("malformed element type '{}' of '{}'", elem, name));
+                } else if (starts_with(elem, "index<")) {
+                    const bool is_region = std::any_of(region_types.begin(), region_types.end(),
+                                                       [&](const auto& rt) { return rt.first == inner; });
+                    if (!is_region || inner == name) {
+                        add("ir.index_domain", "@axiom",
+                            std::format("index<{}> of '{}' must name another region parameter of this unit", inner, name));
+                    }
+                }
+            } else if (elem != "f32" && elem != "u32" && elem != "u64") {
+                add("ir.region_type", "@axiom", std::format("unsupported element type '{}' of '{}'", elem, name));
             }
         }
         size_t fp_count = 0, grounding = 0, ensures = 0;
         std::set<std::pair<std::string, std::string>> disjoint;
         std::vector<std::pair<std::string, uint64_t>> aligns;
+        for (const Stmt& s : ax->body) {
+            // proof.sealed witnesses first: they relax the alignment floor of sealed regions.
+            if (!starts_with(s.head, "req proof.sealed(")) continue;
+            auto c = parse_call(std::string_view(s.head).substr(4));
+            const bool is_region = c && c->args.size() == 1 &&
+                                   std::find(res.contract.region_params.begin(), res.contract.region_params.end(),
+                                             c->args[0]) != res.contract.region_params.end();
+            const bool is_mut = is_region && std::any_of(region_types.begin(), region_types.end(), [&](const auto& rt) {
+                                    return rt.first == c->args[0] && rt.second.starts_with("region_mut<");
+                                });
+            if (!is_region || is_mut) {
+                add("ir.sealed", "@axiom: " + s.head.substr(0, 48), "proof.sealed(<read-only region parameter>) expected");
+            } else if (std::find(res.contract.sealed_regions.begin(), res.contract.sealed_regions.end(), c->args[0]) ==
+                       res.contract.sealed_regions.end()) {
+                res.contract.sealed_regions.push_back(c->args[0]);
+            }
+        }
+        auto is_sealed = [&](const std::string& n) {
+            return std::find(res.contract.sealed_regions.begin(), res.contract.sealed_regions.end(), n) !=
+                   res.contract.sealed_regions.end();
+        };
+        for (const std::string& n : needs_seal) {
+            if (!is_sealed(n)) {
+                add("ir.sealed_missing", "@axiom", std::format("missing witness: req proof.sealed({}) (index/csr_ptr region)", n));
+            }
+        }
         for (const Stmt& s : ax->body) {
             const std::string where = "@axiom: " + s.head.substr(0, 48);
             if (starts_with(s.head, "fp.mode(")) {
@@ -372,9 +438,14 @@ inline IrCheckResult verify_ir(const UnitIR& ir) {
                     const auto k = c->args.size() == 2 ? parse_uint(c->args[1]) : std::nullopt;
                     if (c->args.size() != 2 || !is_region(c->args[0]) || !k) {
                         add("ir.align", where, "proof.align(<region>, <bytes>) expected");
-                    } else if (*k < 32 || *k > (1ull << 30) || (*k & (*k - 1)) != 0) {
+                    } else if (*k > (1ull << 30) || (*k & (*k - 1)) != 0 || *k < (is_sealed(c->args[0]) ? 4u : 32u)) {
+                        // Dense regions keep the ymm contract (>= 32). Sealed CSR regions (row_ptr,
+                        // col_idx, per-row val slices) are element-aligned only: their kernels may use
+                        // unaligned / masked / gathered accesses exclusively.
                         add("ir.align_insufficient", where,
-                            std::format("alignment {} must be a power of two in [32, 2^30] (ymm vmovaps contract)", *k));
+                            is_sealed(c->args[0])
+                                ? std::format("alignment {} of sealed region must be a power of two in [4, 2^30]", *k)
+                                : std::format("alignment {} must be a power of two in [32, 2^30] (ymm vmovaps contract)", *k));
                     } else {
                         aligns.emplace_back(c->args[0], *k);
                     }
@@ -401,7 +472,8 @@ inline IrCheckResult verify_ir(const UnitIR& ir) {
                 if (n == r) best = std::max(best, k);
             }
             if (best == 0) {
-                add("ir.align_missing", "@axiom", std::format("missing witness: req proof.align({}, >=32)", r));
+                add("ir.align_missing", "@axiom",
+                    std::format("missing witness: req proof.align({}, >={})", r, is_sealed(r) ? 4 : 32));
             } else {
                 min_align = (min_align == 0) ? uint32_t(best) : std::min(min_align, uint32_t(best));
             }
@@ -435,7 +507,10 @@ inline IrCheckResult verify_ir(const UnitIR& ir) {
                         ++res.contract.terminates;
                     }
                 }
-                if (starts_with(s.head, "wave.loop ")) {
+                // Counted loops: template units use `wave.loop`, generic @wave SSA units `wave.for`.
+                const bool counted = starts_with(s.head, "wave.loop ") || starts_with(s.head, "wave.for ");
+                if (counted) {
+                    const std::string_view kw = starts_with(s.head, "wave.for ") ? "wave.for" : "wave.loop";
                     ++res.contract.wave_loops;
                     bool term = false, aff = false;
                     for (const Stmt& c : s.body) {
@@ -443,17 +518,17 @@ inline IrCheckResult verify_ir(const UnitIR& ir) {
                         aff = aff || starts_with(c.head, "proof.affine_bounds(");
                     }
                     if (!s.has_block || !term) {
-                        add("ir.loop_terminates_missing", "@wave: " + s.head, "wave.loop lacks proof.terminates witness");
+                        add("ir.loop_terminates_missing", "@wave: " + s.head, std::format("{} lacks proof.terminates witness", kw));
                     }
                     if (!s.has_block || !aff) {
-                        add("ir.loop_affine_missing", "@wave: " + s.head, "wave.loop lacks proof.affine_bounds witness");
+                        add("ir.loop_affine_missing", "@wave: " + s.head, std::format("{} lacks proof.affine_bounds witness", kw));
                     }
                 }
                 self(self, s.body);
             }
         };
         walk(walk, w->body);
-        if (res.contract.wave_loops == 0) add("ir.wave_loop_missing", "@wave", "no wave.loop found");
+        if (res.contract.wave_loops == 0) add("ir.wave_loop_missing", "@wave", "no wave.loop / wave.for found");
         if (res.contract.affine_bounds == 0) add("ir.affine_missing", "@wave", "no proof.affine_bounds witness");
         if (res.contract.terminates == 0) add("ir.terminates_missing", "@wave", "no proof.terminates witness");
     }
@@ -466,7 +541,7 @@ inline IrCheckResult verify_ir(const UnitIR& ir) {
                 std::format("target '{}' is not this host ({})", si->target, kHostSiliconTarget));
         }
         if (!si->has_block) add("ir.silicon_block", "@silicon", "@silicon requires a block");
-        size_t reg_graph = 0, hazard = 0, tmpl = 0, align = 0;
+        size_t reg_graph = 0, hazard = 0, tmpl = 0, lower = 0, align = 0;
         for (const Stmt& s : si->body) {
             if (starts_with(s.head, "abi.reg_graph ")) {
                 ++reg_graph;
@@ -497,6 +572,13 @@ inline IrCheckResult verify_ir(const UnitIR& ir) {
                 ++tmpl;
                 if (auto c = parse_call(s.head); c && c->args.size() == 1) res.contract.uop_template = c->args[0];
                 else add("ir.uop_template", "@silicon", "uop.template(<name>) expected");
+            } else if (starts_with(s.head, "uop.lower(")) {
+                ++lower;
+                if (auto c = parse_call(s.head); c && c->args.size() == 1 && c->args[0] == "wave_ssa") {
+                    res.contract.lowering = c->args[0];
+                } else {
+                    add("ir.uop_lower", "@silicon", "uop.lower(wave_ssa) expected");
+                }
             } else if (starts_with(s.head, "code.dsb_align(")) {
                 ++align;
                 auto c = parse_call(s.head);
@@ -506,7 +588,11 @@ inline IrCheckResult verify_ir(const UnitIR& ir) {
         }
         if (reg_graph != 1) add("ir.abi_reg_graph", "@silicon", "exactly one abi.reg_graph is required");
         if (hazard != 1) add("ir.hazard_free_missing", "@silicon", "exactly one proof.hazard_free(...) is required");
-        if (tmpl != 1) add("ir.uop_template_missing", "@silicon", "exactly one uop.template(...) is required");
+        // Exactly one lowering: a hand-written template OR the generic @wave SSA compiler.
+        if (tmpl + lower != 1) {
+            add("ir.uop_template_missing", "@silicon",
+                "exactly one of uop.template(<name>) or uop.lower(wave_ssa) is required");
+        }
         if (align != 1) add("ir.dsb_align_missing", "@silicon", "exactly one code.dsb_align(...) is required");
     }
 
@@ -612,6 +698,10 @@ inline constexpr VexOp kVexOps[] = {
     {1, 1, 0x7F, kLany, kWany, Vec, None, Vec, kAnyRm, false, false, 0, "vmovdqa", nullptr},
     {1, 2, 0x6F, kLany, kWany, Vec, None, Vec, kAnyRm, false, false, 0, "vmovdqu", nullptr},
     {1, 2, 0x7F, kLany, kWany, Vec, None, Vec, kAnyRm, false, false, 0, "vmovdqu", nullptr},
+    // vmovss (VEX.LIG.F3.0F.WIG 10/11): register form merges through VEX.vvvv; the memory
+    // forms require vvvv=1111b (#UD otherwise) -- enforced in decode_vex().
+    {1, 2, 0x10, kLany, kWany, Vec, Vec, Vec, kAnyRm, false, false, 0, "vmovss", nullptr},
+    {1, 2, 0x11, kLany, kWany, Vec, Vec, Vec, kAnyRm, false, false, 0, "vmovss", nullptr},
     {1, 1, 0x6E, kL0, kWany, Vec, None, Gpr, kAnyRm, false, false, 0, "vmovd", "vmovq"},
     {1, 1, 0x7E, kL0, kWany, Vec, None, Gpr, kAnyRm, false, false, 0, "vmovd", "vmovq"},
     {1, 0, 0x50, kLany, kWany, Gpr, None, Vec, kRegRm, false, false, 0, "vmovmskps", nullptr},
@@ -844,6 +934,55 @@ private:
         return false;
     }
 
+    // VSIB ModRM/SIB/displacement (vgatherdps). Separate from modrm(): here SIB.index names a
+    // VECTOR register (index 100b is xmm4/ymm4, never "no index"), and every form is checked:
+    //   * ModRM.mod != 3 and ModRM.rm == 100b (a SIB byte is mandatory)        else #UD
+    //   * vsib = SIB.index | VEX.X << 3 is always a vector-register use (>= 6: Win64 non-volatile)
+    //   * mod == 0 with SIB.base == 101b (no base, absolute disp32) is rejected: every gather
+    //     must be relative to a verified base GPR
+    bool modrm_vsib(ModRM& m, unsigned R, unsigned X, unsigned B, unsigned& vsib_idx) {
+        if (!avail(1)) return reject_b("decode.truncated", "truncated ModRM");
+        const uint8_t b = code_[p_++];
+        m.mod = uint8_t(b >> 6);
+        m.reg = uint8_t(((b >> 3) & 7) | (R << 3));
+        m.rm = uint8_t(b & 7);
+        m.is_mem = (m.mod != 3);
+        if (m.mod == 3 || m.rm != 4) {
+            return reject_b("decode.ud",
+                            std::format("#UD: {} requires a VSIB memory operand (ModRM.mod != 11b, ModRM.rm == 100b)", cur_.mnemonic));
+        }
+        if (!avail(1)) return reject_b("decode.truncated", "truncated VSIB byte");
+        const uint8_t sib = code_[p_++];
+        vsib_idx = ((sib >> 3) & 7u) | (X << 3);
+        use_vec(vsib_idx);
+        const unsigned base = sib & 7u;
+        if (m.mod == 0 && base == 5) {
+            return reject_b("decode.vsib_no_base",
+                            std::format("{}: VSIB without a base register (absolute disp32) is outside the verified subset", cur_.mnemonic));
+        }
+        use_gpr(base | (B << 3));
+        const size_t disp = (m.mod == 1) ? 1 : (m.mod == 2) ? 4 : 0;
+        if (!avail(disp)) return reject_b("decode.truncated", "truncated displacement");
+        p_ += disp;
+        return true;
+    }
+
+    // vgatherdps (VEX.128/256.66.0F38.W0 92 /r): dst = ModRM.reg, mask = VEX.vvvv, index = VSIB.
+    size_t decode_vgatherdps(unsigned R, unsigned X, unsigned B, unsigned W, unsigned vvvv) {
+        cur_.mnemonic = "vgatherdps";
+        if (W) return reject("decode.vex_unknown", "VEX.W=1 (vgatherdpd) is outside the verified AVX2 subset");
+        ModRM m;
+        unsigned vsib = 0;
+        if (!modrm_vsib(m, R, X, B, vsib)) return 0;
+        if (m.reg == vvvv || m.reg == vsib || vvvv == vsib) {
+            return reject("decode.ud", "#UD: vgatherdps requires dst != mask != index");
+        }
+        use_vec(m.reg);
+        use_vec(vvvv);
+        if (cur_.vex_l) ymm_used = true;
+        return finish();
+    }
+
     size_t finish() {
         cur_.length = p_ - off_;
         if (cur_.length > 15) return reject("decode.too_long", "instruction exceeds 15 bytes");
@@ -962,6 +1101,7 @@ private:
             cur_.vex_l = false;  // clears state; never dirties it
             return finish();
         }
+        if (map == 2 && pp == 1 && opc == 0x92) return decode_vgatherdps(R, X, B, W, vvvv);
         const VexOp* e = find_vex(uint8_t(map), uint8_t(pp), opc);
         if (!e) {
             return reject("decode.vex_unknown",
@@ -979,6 +1119,10 @@ private:
         }
         ModRM m;
         if (!modrm(m, R, X, B, e->rm, e->rmreq)) return 0;
+        const bool scalar_move_mem = map == 1 && pp == 2 && (opc == 0x10 || opc == 0x11) && m.is_mem;
+        if (scalar_move_mem && vvvv != 0) {
+            return reject("decode.ud", std::format("#UD: {} memory form requires VEX.vvvv=1111b", cur_.mnemonic));
+        }
         // Track VEX memory stores (vmovups/d 0x11, vmovaps/d 0x29, vmovdqa/u 0x7F, vmovd/q 0x7E, vmaskmov* 0x2E/2F/8E)
         if (m.is_mem && ((map == 1 && (opc == 0x11 || opc == 0x29 || opc == 0x7E || opc == 0x7F)) ||
                          (map == 2 && (opc == 0x2E || opc == 0x2F || opc == 0x8E)))) {
@@ -995,7 +1139,7 @@ private:
         } else {
             use_gpr(m.reg);
         }
-        if (e->vvvv == RK::Vec) use_vec(vvvv);
+        if (e->vvvv == RK::Vec && !scalar_move_mem) use_vec(vvvv);
         if (e->vvvv == RK::Gpr) use_gpr(vvvv);
         if (e->imm8) {
             if (!avail(1)) return reject("decode.truncated", "truncated imm8");

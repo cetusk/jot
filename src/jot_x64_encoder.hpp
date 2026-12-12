@@ -44,8 +44,27 @@ struct ProvenanceEntry {
 namespace x64 {
 
 enum Gp : uint8_t { RAX = 0, RCX, RDX, RBX, RSP, RBP, RSI, RDI, R8, R9, R10, R11, R12, R13, R14, R15 };
-// Unsigned conditions (B/AE/BE/A) drive the AOT regime dispatch on N.
-enum class Cond : uint8_t { B = 0x2, AE = 0x3, Z = 0x4, NZ = 0x5, BE = 0x6, A = 0x7 };
+// Unsigned conditions (B/AE/BE/A) drive the AOT regime dispatch on N; signed conditions
+// (L/GE/LE/G) guard generic @wave loops whose limit may be negative (ub - (step - 1)).
+enum class Cond : uint8_t {
+    B = 0x2, AE = 0x3, Z = 0x4, NZ = 0x5, BE = 0x6, A = 0x7, L = 0xC, GE = 0xD, LE = 0xE, G = 0xF
+};
+
+inline const char* cond_name(Cond c) {
+    switch (c) {
+        case Cond::B: return "b";
+        case Cond::AE: return "ae";
+        case Cond::Z: return "z";
+        case Cond::NZ: return "nz";
+        case Cond::BE: return "be";
+        case Cond::A: return "a";
+        case Cond::L: return "l";
+        case Cond::GE: return "ge";
+        case Cond::LE: return "le";
+        case Cond::G: return "g";
+    }
+    return "?";
+}
 
 struct Mem {
     uint8_t base;
@@ -149,6 +168,49 @@ public:
         }
         if (mod == 1) u8(uint8_t(int8_t(m.disp)));
         if (mod == 2) u32(uint32_t(m.disp));
+    }
+
+    // VSIB ModRM + SIB + displacement: SIB.index names VECTOR register `vsib_vec_idx` (index
+    // 100b is ymm4 -- unlike modrm(), where it would mean "no index"). The base must be a GPR;
+    // the no-base [disp32] form is never produced (and rejected by the TCB).
+    void modrm_vsib(uint8_t reg, uint8_t base_gpr, uint8_t vsib_vec_idx, uint8_t scale, int32_t disp) {
+        uint8_t ss = 0;
+        switch (scale) {
+            case 1: ss = 0; break;
+            case 2: ss = 1; break;
+            case 4: ss = 2; break;
+            case 8: ss = 3; break;
+            default: throw std::logic_error("invalid VSIB scale");
+        }
+        const uint8_t base = base_gpr & 7u;
+        uint8_t mod = 0;
+        if (disp != 0 || base == 5) mod = (disp >= -128 && disp <= 127) ? 1 : 2;
+        u8(uint8_t((mod << 6) | ((reg & 7u) << 3) | 4u));
+        u8(uint8_t((ss << 6) | ((vsib_vec_idx & 7u) << 3) | base));
+        if (mod == 1) u8(uint8_t(int8_t(disp)));
+        if (mod == 2) u32(uint32_t(disp));
+    }
+
+    // VEX3 + VSIB operand (gathers live in map 0F38, so VEX2 is never applicable).
+    void vex_vsib(uint8_t map, uint8_t pp, bool w, bool l, uint8_t opcode, uint8_t reg, uint8_t vvvv, uint8_t base_gpr,
+                  uint8_t vsib_vec_idx, uint8_t scale, int32_t disp) {
+        const uint8_t R = (reg >> 3) & 1u, X = (vsib_vec_idx >> 3) & 1u, B = (base_gpr >> 3) & 1u;
+        u8(0xC4);
+        u8(uint8_t(((R ^ 1u) << 7) | ((X ^ 1u) << 6) | ((B ^ 1u) << 5) | (map & 0x1Fu)));
+        u8(uint8_t((w ? 0x80u : 0u) | (((~vvvv) & 15u) << 3) | (l ? 4u : 0u) | (pp & 3u)));
+        u8(opcode);
+        modrm_vsib(reg, base_gpr, vsib_vec_idx, scale, disp);
+    }
+
+    // Backward branches pick rel8 when the (already bound) target is in range; forward
+    // branches always use rel32 (their distance is unknown at emission time).
+    void jcc_auto(x64::Cond c, Label target, std::string desc) {
+        const int64_t t = labels_.at(size_t(target.id));
+        jcc(c, target, t >= 0 && static_cast<int64_t>(bytes.size()) + 2 - t <= 128, std::move(desc));
+    }
+    void jmp_auto(Label target, std::string desc) {
+        const int64_t t = labels_.at(size_t(target.id));
+        jmp(target, t >= 0 && static_cast<int64_t>(bytes.size()) + 2 - t <= 128, std::move(desc));
     }
 
     // VEX-encoded instruction. map: 1=0F 2=0F38 3=0F3A; pp: 0=none 1=66 2=F3 3=F2.
@@ -362,6 +424,78 @@ public:
         b_.u8(0x77);
     }
 
+    // ---- Phase 1 generic @wave lowering helpers ------------------------------------------
+    static std::string rm_text(const RM& r, bool l) { return r.is_mem ? x64::mem_text(r.mem) : x64::vname(r.reg, l); }
+
+    // Packed single binary op (map 0F, pp none): vaddps 58, vmulps 59, vsubps 5C, vminps 5D, vmaxps 5F.
+    void vps_op(const char* name, uint8_t opcode, uint8_t d, uint8_t a, RM c, bool l) {
+        b_.inst(std::format("{} {}, {}, {}", name, x64::vname(d, l), x64::vname(a, l), rm_text(c, l)));
+        b_.vex(1, 0, false, l, opcode, d, a, c);
+    }
+    void vaddps(uint8_t d, uint8_t a, RM c, bool l) { vps_op("vaddps", 0x58, d, a, c, l); }
+    void vmulps(uint8_t d, uint8_t a, RM c, bool l) { vps_op("vmulps", 0x59, d, a, c, l); }
+    void vsubps(uint8_t d, uint8_t a, RM c, bool l) { vps_op("vsubps", 0x5C, d, a, c, l); }
+    void vminps(uint8_t d, uint8_t a, RM c, bool l) { vps_op("vminps", 0x5D, d, a, c, l); }
+    void vmaxps(uint8_t d, uint8_t a, RM c, bool l) { vps_op("vmaxps", 0x5F, d, a, c, l); }
+    // Scalar single binary op (map 0F, pp F3): vaddss 58, vmulss 59, vsubss 5C, vminss 5D, vmaxss 5F.
+    void vss_op(const char* name, uint8_t opcode, uint8_t d, uint8_t a, RM c) {
+        b_.inst(std::format("{} xmm{}, xmm{}, {}", name, d, a, c.is_mem ? "dword " + x64::mem_text(c.mem) : x64::vname(c.reg, false)));
+        b_.vex(1, 2, false, false, opcode, d, a, c);
+    }
+    // vfmadd231ps/ss: acc = a * src3 + acc (one rounding).
+    void vfmadd231(uint8_t acc, uint8_t a, RM src3, bool packed, bool l) {
+        b_.inst(std::format("{} {}, {}, {}", packed ? "vfmadd231ps" : "vfmadd231ss", x64::vname(acc, l), x64::vname(a, l),
+                            rm_text(src3, l)));
+        b_.vex(2, 1, false, packed && l, uint8_t(packed ? 0xB8 : 0xB9), acc, a, src3);
+    }
+    void vmovups_load(uint8_t d, Mem m, bool l = true) {  // VEX.256.0F 10 /r (no alignment requirement)
+        b_.inst(std::format("vmovups {}, {}", x64::vname(d, l), x64::mem_text(m)));
+        b_.vex(1, 0, false, l, 0x10, d, 0, RM::m(m));
+    }
+    void vmovdqu_load(uint8_t d, Mem m) {  // VEX.256.F3.0F 6F /r
+        b_.inst(std::format("vmovdqu ymm{}, {}", d, x64::mem_text(m)));
+        b_.vex(1, 2, false, true, 0x6F, d, 0, RM::m(m));
+    }
+    void vmovaps_rr(uint8_t d, uint8_t s, bool l) {  // register copy (move elimination)
+        b_.inst(std::format("vmovaps {}, {}", x64::vname(d, l), x64::vname(s, l)));
+        b_.vex(1, 0, false, l, 0x28, d, 0, RM::r(s));
+    }
+    void vmovss_load(uint8_t d, Mem m) {  // VEX.LIG.F3.0F 10 /r (vvvv = 1111b), zeroes bits 32..255
+        b_.inst(std::format("vmovss xmm{}, dword {}", d, x64::mem_text(m)));
+        b_.vex(1, 2, false, false, 0x10, d, 0, RM::m(m));
+    }
+    void vmovss_store(Mem m, uint8_t s) {  // VEX.LIG.F3.0F 11 /r (vvvv = 1111b)
+        b_.inst(std::format("vmovss dword {}, xmm{}", x64::mem_text(m), s));
+        b_.vex(1, 2, false, false, 0x11, s, 0, RM::m(m));
+    }
+    void vbroadcastss_rr(uint8_t d, uint8_t s) {  // AVX2 VEX.256.66.0F38.W0 18 /r (register source)
+        b_.inst(std::format("vbroadcastss ymm{}, xmm{}", d, s));
+        b_.vex(2, 1, false, true, 0x18, d, 0, RM::r(s));
+    }
+    void vpcmpeqd(uint8_t d, uint8_t a, uint8_t c) {  // vpcmpeqd d, d, d == all-ones idiom
+        b_.inst(std::format("vpcmpeqd ymm{}, ymm{}, ymm{}", d, a, c));
+        b_.vex(1, 1, false, true, 0x76, d, a, RM::r(c));
+    }
+    void vpcmpeqd_allones(uint8_t d) { vpcmpeqd(d, d, d); }
+    void vpmaskmovd_load(uint8_t d, uint8_t mask, Mem m) {  // VEX.256.66.0F38.W0 8C /r (fault-suppressed)
+        b_.inst(std::format("vpmaskmovd ymm{}, ymm{}, {}", d, mask, x64::mem_text(m)));
+        b_.vex(2, 1, false, true, 0x8C, d, mask, RM::m(m));
+    }
+    void vblendvps(uint8_t d, uint8_t a, RM c, uint8_t mask) {  // d = mask ? c : a
+        b_.inst(std::format("vblendvps ymm{}, ymm{}, {}, ymm{}", d, a, rm_text(c, true), mask));
+        b_.vex(3, 1, false, true, 0x4A, d, a, c, uint8_t(mask << 4));
+    }
+    // vgatherdps dst, [base + vidx*scale + disp], mask  (VEX.128/256.66.0F38.W0 92 /r).
+    // Hardware: dst, mask and vidx must be pairwise distinct (#UD); mask is zeroed on completion.
+    void vgatherdps(uint8_t dst, uint8_t base_gpr, uint8_t vsib_idx, uint8_t scale, int32_t disp, uint8_t mask, bool l) {
+        if (dst == mask || dst == vsib_idx || mask == vsib_idx) throw std::logic_error("vgatherdps: dst/mask/index must differ");
+        std::string addr = std::format("[{}+{}*{}", x64::kGp64[base_gpr], x64::vname(vsib_idx, l), scale);
+        if (disp > 0) addr += std::format("+0x{:x}", disp);
+        if (disp < 0) addr += std::format("-0x{:x}", -int64_t(disp));
+        b_.inst(std::format("vgatherdps {}, {}], {}", x64::vname(dst, l), addr, x64::vname(mask, l)));
+        b_.vex_vsib(2, 1, false, l, 0x92, dst, mask, base_gpr, vsib_idx, scale, disp);
+    }
+
     // ---- general purpose --------------------------------------------------------------
     void test_rr64(uint8_t a, uint8_t c) {
         b_.inst(std::format("test {}, {}", x64::kGp64[a], x64::kGp64[c]));
@@ -442,6 +576,45 @@ public:
         b_.u8(0xC3);
     }
 
+    // ---- Phase 1 generic @wave lowering helpers (GPR) ---------------------------------------
+    void mov_r32_mem(uint8_t d, Mem m) {  // 8B /r: zero-extends the dword into the 64-bit register
+        b_.inst(std::format("mov {}, dword {}", x64::kGp32[d], x64::mem_text(m)));
+        b_.legacy(std::nullopt, false, {0x8B}, d, RM::m(m));
+    }
+    void mov_mem_r(Mem m, uint8_t s, bool w64) {  // 89 /r store
+        b_.inst(std::format("mov {} {}, {}", w64 ? "qword" : "dword", x64::mem_text(m), w64 ? x64::kGp64[s] : x64::kGp32[s]));
+        b_.legacy(std::nullopt, w64, {0x89}, s, RM::m(m));
+    }
+    void mov_r64_imm64(uint8_t d, uint64_t imm) {  // REX.W B8+rd io
+        b_.inst(std::format("mov {}, 0x{:x}", x64::kGp64[d], imm));
+        b_.u8(uint8_t(0x48 | ((d >> 3) & 1u)));
+        b_.u8(uint8_t(0xB8 + (d & 7)));
+        for (int i = 0; i < 8; ++i) b_.u8(uint8_t(imm >> (8 * i)));
+    }
+    void alu_rr(uint8_t opc, const char* name, uint8_t d, uint8_t s, bool w64) {
+        b_.inst(std::format("{} {}, {}", name, w64 ? x64::kGp64[d] : x64::kGp32[d], w64 ? x64::kGp64[s] : x64::kGp32[s]));
+        b_.legacy(std::nullopt, w64, {opc}, s, RM::r(d));
+    }
+    void add_rr32(uint8_t d, uint8_t s) { alu_rr(0x01, "add", d, s, false); }
+    void sub_rr32(uint8_t d, uint8_t s) { alu_rr(0x29, "sub", d, s, false); }
+    void cmp_rr64(uint8_t a, uint8_t c) { alu_rr(0x39, "cmp", a, c, true); }
+    void cmp_rr32(uint8_t a, uint8_t c) { alu_rr(0x39, "cmp", a, c, false); }
+    void shl_ri64(uint8_t d, uint8_t imm) {
+        b_.inst(std::format("shl {}, {}", x64::kGp64[d], imm));
+        b_.legacy(std::nullopt, true, {0xC1}, 4, RM::r(d));
+        b_.u8(imm);
+    }
+    void inc_r(uint8_t d, bool w64) {
+        b_.inst(std::format("inc {}", w64 ? x64::kGp64[d] : x64::kGp32[d]));
+        b_.legacy(std::nullopt, w64, {0xFF}, 0, RM::r(d));
+    }
+    // Group-1 op with the shortest immediate form (imm8 sign-extended, else imm32).
+    void grp1_imm(uint8_t digit, uint8_t d, int64_t imm, bool w64) {
+        if (imm >= -128 && imm <= 127) grp1_imm8(digit, d, int8_t(imm), w64);
+        else if (imm >= INT32_MIN && imm <= INT32_MAX) grp1_imm32(digit, d, int32_t(imm), w64);
+        else throw std::logic_error("group-1 immediate exceeds imm32");
+    }
+
 private:
     CodeBuffer& b_;
 };
@@ -465,6 +638,7 @@ struct CompiledKernel {
     size_t hot_loop_bytes = 0;
     std::vector<RegimeLoop> loops;  // every DSB-aligned loop of the unit (regime kernels)
     std::string regime_plan;        // human-readable AOT regime table (regime kernels)
+    std::string ra_summary;         // register-allocation report (generic @wave lowering)
 };
 
 namespace templates {
@@ -1093,12 +1267,27 @@ inline CompiledKernel probe_add_chain() {
 
 }  // namespace templates
 
-// Selects and instantiates the template named by the IR. The TCB still re-verifies the
-// result: a bug or a malicious template here can only cause a rejection, never execution.
+// Generic @wave SSA compiler (src/jot_wave_compiler.hpp, included at the end of this file).
+inline std::expected<CompiledKernel, std::string> compile_wave(const UnitIR& ir);
+
+// Selects and instantiates the template named by the IR -- or, for `uop.lower(wave_ssa)`,
+// compiles the unit's @wave SSA graph directly. The TCB still re-verifies the result: a bug
+// or a malicious template / compiler here can only cause a rejection, never execution.
 inline std::expected<CompiledKernel, std::string> compile_unit(const UnitIR& ir) {
     const Directive* unit = ir.find("unit");
     const Directive* si = ir.find("silicon");
     if (!unit || !si) return std::unexpected(std::string("IR lacks @unit or @silicon"));
+    size_t n_tmpl = 0, n_lower = 0;
+    for (const Stmt& s : si->body) {
+        n_tmpl += s.head.starts_with("uop.template(");
+        n_lower += s.head.starts_with("uop.lower(");
+    }
+    if (n_lower != 0) {
+        if (n_tmpl != 0 || n_lower != 1) {
+            return std::unexpected(std::string("@silicon must declare exactly one of uop.template(...) / uop.lower(wave_ssa)"));
+        }
+        return compile_wave(ir);
+    }
     std::string tmpl, reg_graph;
     size_t align = 0;
     for (const Stmt& s : si->body) {
@@ -1154,3 +1343,5 @@ inline std::expected<CompiledKernel, std::string> compile_unit(const UnitIR& ir)
 }
 
 }  // namespace jot
+
+#include "jot_wave_compiler.hpp"

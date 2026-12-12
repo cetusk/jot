@@ -1,0 +1,46 @@
+@unit axpy_f32
+@cap.grant(none)
+@axiom spec(N:u64, X:region<f32,N>, Y:region_mut<f32,N>, alpha:f32) -> void {
+  fp.mode(strict_ieee, ftz_daz=off)
+  axiom.grounding(dim: X -> Y, linearity: spec(N,X,Y,a) == a*X + Y, oracle: spec(0,X,Y,a) == Y)
+  req region.disjoint(X, Y)
+  req proof.align(X, 32)
+  req proof.align(Y, 32)
+  req proof.size(N <= u64_max / 4)
+  ensures forall(i in 0..N: Y'[i] == fma(alpha, X[i], Y[i]))
+  ensures writes(Y)
+}
+@topology topo(N, X, Y, alpha) {
+  tier.residency(X, l1_stream)
+  tier.residency(Y, l1_stream)
+  layout.synthesize(X, contiguous<align=32>)
+  layout.synthesize(Y, contiguous<align=32>)
+  core.pin(pcore, efficiency_class > 0)
+}
+@wave pipe<W=8>(N, X, Y, alpha) verifies_algebraic(spec) {
+  %va:v<8,f32> = splat<8,f32>(alpha)
+  %n8:u64 = idx.align_down(N, 8)
+  wave.for %i = 0 to %n8 step 8 unroll(4) {
+    proof.terminates(steps = N / 8)
+    proof.affine_bounds(%i + 7 < N)
+    %x:v<8,f32> = load.vec<8>(X, %i, align=32)
+    %y:v<8,f32> = load.vec<8>(Y, %i, align=32)
+    %r:v<8,f32> = ffma(%va, %x, %y)
+    store.vec<8>(Y, %i, %r, align=32)
+  }
+  %io:v<8,u32> = iota<8>()
+  %rem:u64 = idx.rem(N, 8)
+  %m:mask<8> = mask.lt_u32(%io, %rem)
+  proof.affine_bounds(masked(%m, %n8 + lane) < N)
+  %xt:v<8,f32> = load.masked<8>(X, %n8, %m)
+  %yt:v<8,f32> = load.masked<8>(Y, %n8, %m)
+  %rt:v<8,f32> = ffma(%va, %xt, %yt)
+  store.masked<8>(Y, %n8, %m, %rt)
+  wave.return_void
+}
+@silicon[x86_64.avx2_golden_cove] lowers(pipe<W=8>) verifies_hybrid(spec) {
+  abi.reg_graph in(N=>rcx, X=>rdx, Y=>r8, ctx=>r9) out(none) clobber(rax, rcx, rdx, r8, r9, r10, r11, ymm0..ymm5) preserve(win64_nonvolatile)
+  code.dsb_align(64)
+  uop.lower(wave_ssa)
+  proof.hazard_free(no_syscall, no_rowhammer, no_evex, no_indirect_branch, vzeroupper_before_ret, wx_cfi)
+}

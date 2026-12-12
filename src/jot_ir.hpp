@@ -736,13 +736,43 @@ static_assert(sizeof(FilterCtx) == 16);
 static_assert(offsetof(FilterCtx, thr) == 0);
 static_assert(offsetof(FilterCtx, rodata) == 8);
 
-enum class KernelAbi : uint8_t { DotF32 = 1, FilterGtF32 = 2, ProbeAddChain = 3 };
+// Generic argument block for template-free `uop.lower(wave_ssa)` units (Phase 1). The
+// four Win64 argument slots stay in volatile GPRs (rcx, rdx, r8, r9 = &ctx); EVERY @wave
+// parameter is additionally mirrored here in @axiom signature order, so the generic
+// compiler can rematerialize any parameter from immutable caller memory instead of
+// spilling (the unit never stores to the context: it is not a region_mut).
+//   offset 0          rodata (lane_iota / compress_lut pool)
+//   offset 8 + 8*i    parameter i (u64 value, pointer, or f32 bit pattern in the low dword)
+struct alignas(64) KernelCtx {
+    const JotRodata* rodata;
+    uint64_t arg[7];
+};
+static_assert(sizeof(KernelCtx) == 64);
+static_assert(offsetof(KernelCtx, rodata) == 0);
+static_assert(offsetof(KernelCtx, arg) == 8);
+inline constexpr size_t kKernelCtxMaxArgs = 7;
+inline constexpr int32_t kCtxArgOffset = 8;
+
+enum class KernelAbi : uint8_t {
+    DotF32 = 1,
+    FilterGtF32 = 2,
+    ProbeAddChain = 3,
+    AxpyF32 = 4,
+    ClampSumF32 = 5,
+    SpmvCsrF32 = 6,
+    WaveGeneric = 7,  // template-free unit whose signature matches no gated FFI shape
+};
 
 inline const char* abi_name(KernelAbi a) {
     switch (a) {
         case KernelAbi::DotF32: return "dot_f32_raw(rcx=N, rdx=A, r8=B, r9=rodata) -> xmm0";
         case KernelAbi::FilterGtF32: return "filter_gt_f32_raw(rcx=N, rdx=A, r8=out, r9=ctx) -> rax";
         case KernelAbi::ProbeAddChain: return "probe_add_chain(rcx=iters, rdx=addend) -> rax";
+        case KernelAbi::AxpyF32: return "axpy_f32_raw(rcx=N, rdx=X, r8=Y, r9=&KernelCtx{alpha}) -> void";
+        case KernelAbi::ClampSumF32: return "clamp_sum_f32_raw(rcx=N, rdx=A, r9=&KernelCtx{lo, hi}) -> xmm0";
+        case KernelAbi::SpmvCsrF32:
+            return "spmv_csr_f32_raw(rcx=NRows, rdx=row_ptr, r8=col_idx, r9=&KernelCtx{val, X, Y}) -> void";
+        case KernelAbi::WaveGeneric: return "wave_generic_raw(abi.reg_graph, r9=&KernelCtx) (no gated FFI)";
     }
     return "?";
 }

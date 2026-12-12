@@ -662,6 +662,241 @@ void test_abi(const Kernels& k) {
     }
 }
 
+// Pinned IR Merkle roots of the template-free Phase 1 examples.
+constexpr std::string_view kAxpyRoot = "4d322b3386eab02b329d027c746842a5c3699c15c83dbf4031f39b01a948146f";
+constexpr std::string_view kClampSumRoot = "a288fbf16dae4ee7fb15e74a350a3e86033372de4a20b06602d14c6f3efd3a97";
+constexpr std::string_view kWaveDotRoot = "b98e60b9f329ab8fd99bf9a5780d43583b7358404c3038bf351139c15c7492dd";
+constexpr std::string_view kSpmvRoot = "81bd5913404aad9d96fd0f64932b4ab48db93c1a53bc2098847ef75d49299907";
+
+// Phase 1 / Slice 1A: VSIB decoding, template-free @wave units, sealed CSR. Returns the
+// number of failed expectations.
+unsigned phase1_review_checks() {
+    unsigned failures = 0;
+    auto expect = [&](bool ok, const std::string& what) {
+        if (!ok) {
+            ++failures;
+            std::printf("[review] FAIL  %s\n", what.c_str());
+        }
+    };
+    auto rejects_with = [](Bytes b, std::string_view code) {
+        for (int x : {0xc5, 0xf8, 0x77, 0xc3}) b.push_back(static_cast<uint8_t>(x));
+        return reports(verify_machine_code(b), code);
+    };
+    // ---- VSIB: vgatherdps (VEX.256.66.0F38.W0 92 /r) ------------------------------------
+    {
+        CodeBuffer b;
+        Asm a(b);
+        a.vgatherdps(5, x64::RCX, 3, 4, 0, 4, true);
+        expect(b.bytes == Bytes{0xc4, 0xe2, 0x5d, 0x92, 0x2c, 0x99}, "vgatherdps ymm5, [rcx+ymm3*4], ymm4 bytes");
+        CodeBuffer b2;
+        Asm a2(b2);
+        a2.vgatherdps(3, x64::RCX, 4, 4, 0, 5, true);  // VSIB index 100b is ymm4 (not "no index")
+        expect(b2.bytes == Bytes{0xc4, 0xe2, 0x55, 0x92, 0x1c, 0xa1}, "vgatherdps with ymm4 as VSIB index bytes");
+        for (const Bytes* g : {&b.bytes, &b2.bytes}) {
+            Bytes unit = *g;
+            for (int x : {0xc5, 0xf8, 0x77, 0xc3}) unit.push_back(static_cast<uint8_t>(x));
+            const auto c = verify_machine_code(unit);
+            expect(c.verified && c.listing.front().mnemonic == "vgatherdps" && !c.writes_memory, "TCB decodes vgatherdps (read-only)");
+        }
+        bool threw = false;
+        try {
+            CodeBuffer bx;
+            Asm ax(bx);
+            ax.vgatherdps(4, x64::RCX, 3, 4, 0, 4, true);
+        } catch (const std::logic_error&) {
+            threw = true;
+        }
+        expect(threw, "encoder refuses vgatherdps with dst == mask");
+    }
+    expect(rejects_with({0xc4, 0xe2, 0x65, 0x92, 0x1c, 0x99}, "decode.ud"), "vgatherdps dst == mask is #UD");
+    expect(rejects_with({0xc4, 0xe2, 0x5d, 0x92, 0x1c, 0x99}, "decode.ud"), "vgatherdps dst == index is #UD");
+    expect(rejects_with({0xc4, 0xe2, 0x5d, 0x92, 0x2c, 0xa1}, "decode.ud"), "vgatherdps mask == index is #UD");
+    expect(rejects_with({0xc4, 0xe2, 0x5d, 0x92, 0xeb}, "decode.ud"), "vgatherdps register form (mod == 3) is #UD");
+    expect(rejects_with({0xc4, 0xe2, 0x5d, 0x92, 0x2a}, "decode.ud"), "vgatherdps without SIB (rm != 100b) is #UD");
+    expect(!verify_machine_code(Bytes{0xc4, 0xe2, 0x5d, 0x92, 0x2c, 0x9d, 0, 0, 0, 0, 0xc5, 0xf8, 0x77, 0xc3}).verified,
+           "vgatherdps [disp32 + ymm*4] (no base) is rejected");
+    expect(!verify_machine_code(Bytes{0xc4, 0xe2, 0xdd, 0x92, 0x2c, 0x99, 0xc5, 0xf8, 0x77, 0xc3}).verified,
+           "vgatherdpd (W1) is outside the verified subset");
+    expect(!verify_machine_code(Bytes{0xc4, 0xa2, 0x5d, 0x92, 0x2c, 0x99, 0xc5, 0xf8, 0x77, 0xc3}).verified,
+           "vgatherdps with VSIB index ymm11 (Win64 non-volatile) is rejected");
+    expect(rejects_with({0xc5, 0xf2, 0x10, 0x00}, "decode.ud"), "vmovss xmm, [mem] with vvvv != 1111b is #UD");
+    expect(verify_machine_code(Bytes{0xc5, 0xfa, 0x10, 0x00, 0xc5, 0xf8, 0x77, 0xc3}).verified, "vmovss xmm0, [rax] decodes");
+
+    // ---- template-free units: certify, provenance, register contract, pinned IR roots ----
+    struct WaveExample {
+        const char* file;
+        KernelAbi kind;
+        std::string_view root;
+    };
+    const WaveExample wave_examples[] = {
+        {"axpy_f32.jots", KernelAbi::AxpyF32, kAxpyRoot},
+        {"clamp_sum_f32.jots", KernelAbi::ClampSumF32, kClampSumRoot},
+        {"wave_dot_f32.jots", KernelAbi::DotF32, kWaveDotRoot},
+        {"spmv_csr_f32.jots", KernelAbi::SpmvCsrF32, kSpmvRoot},
+    };
+    std::vector<Example> wx;
+    for (const WaveExample& w : wave_examples) {
+        Example e = example(w.file, w.kind, w.root);
+        expect(to_hex(merkle_root(e.ir)) == w.root, std::format("{}: IR Merkle root {}", w.file, to_hex(merkle_root(e.ir))));
+        expect(e.source.find("uop.template") == std::string::npos, std::format("{} contains no uop.template", w.file));
+        const auto irc = verify_ir(e.ir);
+        expect(irc.ok && irc.contract.lowering == "wave_ssa", std::format("{}: verify_ir accepts uop.lower(wave_ssa)", w.file));
+        auto k = compile_unit(e.ir);
+        expect(k.has_value(), std::format("{} compiles: {}", w.file, k ? "" : k.error()));
+        if (!k) continue;
+        expect(k->abi == w.kind, std::format("{}: ABI tag", w.file));
+        const auto c = certify_unit(e.ir, k->code);
+        expect(c.verified, std::format("{} certifies", w.file));
+        expect((c.used_gprs & ~0x0f07u) == 0 && (c.used_vecs & ~0x003fu) == 0, std::format("{}: volatile registers only", w.file));
+        std::vector<size_t> pcs, tcb;
+        for (const auto& p : k->provenance) pcs.push_back(p.pc_offset);
+        for (const auto& i : c.listing) tcb.push_back(i.offset);
+        expect(pcs == tcb, std::format("{}: provenance PCs == TCB instruction boundaries", w.file));
+        expect(std::all_of(k->provenance.begin(), k->provenance.end(),
+                           [](const ProvenanceEntry& p) { return !p.layer2_op.empty() && !p.layer0_axiom.empty(); }),
+               std::format("{}: every instruction has an SSA statement and an obligation", w.file));
+        wx.push_back(std::move(e));
+    }
+    if (wx.size() != std::size(wave_examples)) return failures + 1;
+
+    // ---- genuineness: the compiler lowers whatever SSA it is given ---------------------------
+    auto mutate = [](const Example& e, std::string_view from, std::string_view to) {
+        std::string t = e.source;
+        const size_t p = t.find(from);
+        if (p == std::string::npos) throw std::runtime_error(std::format("mutation anchor '{}' missing", from));
+        t.replace(p, from.size(), to);
+        return parse(t);
+    };
+    auto compile_certify = [&](const UnitIR& ir, const char* what) -> std::optional<CompiledKernel> {
+        auto k = compile_unit(ir);
+        expect(k.has_value(), std::format("{}: compiles ({})", what, k ? "" : k.error()));
+        if (!k) return std::nullopt;
+        expect(certify_unit(ir, k->code).verified, std::format("{}: certifies", what));
+        return std::move(*k);
+    };
+    auto has_mnemonic = [](const CompiledKernel& k, std::string_view m) {
+        return std::any_of(k.provenance.begin(), k.provenance.end(), [&](const ProvenanceEntry& p) { return p.asm_desc.starts_with(m); });
+    };
+    const Example& clamp = wx[1];
+    const auto clamp_base = require(compile_unit(clamp.ir));
+    {
+        // fadd -> fsub in the accumulator: executed, must give -(sum of clamped values)
+        const UnitIR ir = mutate(clamp, "%acc2:v<8,f32> = fadd(%acc, %c1)", "%acc2:v<8,f32> = fsub(%acc, %c1)");
+        if (auto k = compile_certify(ir, "clamp_sum fadd->fsub")) {
+            expect(k->code != clamp_base.code && has_mnemonic(*k, "vsubps"), "clamp_sum fadd->fsub changes the machine code");
+            const auto cert = certify_unit(ir, k->code);
+            auto u = require(ExecutableUnit::load(k->code, cert, k->abi, 32));
+            Guarded g(4096 * sizeof(float));
+            float* a = g.floats(1000);
+            double want = 0;
+            for (int i = 0; i < 1000; ++i) {
+                a[i] = float((i * 37) % 41 - 20) / 16.0f;  // exact sums in binary32
+                want -= std::min(0.75, std::max(-0.5, double(a[i])));
+            }
+            const auto got = ffi_call_clamp_sum_f32(u, 1000, a, -0.5f, 0.75f);
+            expect(got && double(*got) == want, "executed fsub variant returns -(sum of clamped values)");
+        }
+    }
+    {
+        const UnitIR ir = mutate(clamp, "unroll(2)", "unroll(4)");
+        if (auto k = compile_certify(ir, "clamp_sum unroll(4) (6 YMM -> remat of one splat)")) {
+            expect(k->code != clamp_base.code && k->ra_summary.find("0 stack spills") != std::string::npos,
+                   "unroll(4) changes the machine code, still zero spills");
+        }
+        // 8 split accumulators cannot share 6 YMM without a stack spill: refused, never spilled.
+        const auto k8 = compile_unit(mutate(clamp, "unroll(2)", "unroll(8)"));
+        expect(!k8.has_value() && k8.error().find("wave.ra") != std::string::npos,
+               "clamp_sum unroll(8) is refused by the zero-spill allocator with a wave.ra diagnostic");
+    }
+    {
+        UnitIR ir = mutate(clamp, "%c0:v<8,f32> = fmax(%vlo, %a)", "%c0:v<8,f32> = fmin(%vhi, %a)");
+        std::string t = format_jots(ir);
+        t.replace(t.find("%c1:v<8,f32> = fmin(%vhi, %c0)"), 30, "%c1:v<8,f32> = fmax(%vlo, %c0)");
+        if (auto k = compile_certify(parse(t), "clamp_sum fmin/fmax order swapped")) {
+            expect(k->code != clamp_base.code, "swapping fmin/fmax order changes the machine code");
+        }
+    }
+    {
+        // a brand-new kernel no template has ever seen: Y = (X - c) * s, strict, unroll 2
+        const std::string scale =
+            "@unit scale_shift_f32\n@cap.grant(none)\n@axiom spec(N:u64, X:region<f32,N>, Y:region_mut<f32,N>, c:f32, s:f32) -> void {\n"
+            "  fp.mode(strict_ieee, ftz_daz=off)\n  axiom.grounding(dim: X -> Y, oracle: spec(0,X,Y,c,s) == Y)\n"
+            "  req region.disjoint(X, Y)\n  req proof.align(X, 32)\n  req proof.align(Y, 32)\n  req proof.size(N <= u64_max / 4)\n"
+            "  ensures forall(i in 0..N: Y'[i] == (X[i] - c) * s)\n}\n@topology topo(N, X, Y, c, s) {\n  core.pin(pcore, efficiency_class > 0)\n}\n"
+            "@wave pipe<W=8>(N, X, Y, c, s) verifies_algebraic(spec) {\n  %vc:v<8,f32> = splat<8,f32>(c)\n  %vs:v<8,f32> = splat<8,f32>(s)\n"
+            "  %n8:u64 = idx.align_down(N, 8)\n  wave.for %i = 0 to %n8 step 8 unroll(2) {\n    proof.terminates(steps = N / 8)\n"
+            "    proof.affine_bounds(%i + 7 < N)\n    %x:v<8,f32> = load.vec<8>(X, %i, align=32)\n    %d:v<8,f32> = fsub(%x, %vc)\n"
+            "    %y:v<8,f32> = fmul(%d, %vs)\n    store.vec<8>(Y, %i, %y, align=32)\n  }\n  %io:v<8,u32> = iota<8>()\n"
+            "  %rem:u64 = idx.rem(N, 8)\n  %m:mask<8> = mask.lt_u32(%io, %rem)\n  proof.affine_bounds(masked(%m, %n8 + lane) < N)\n"
+            "  %xt:v<8,f32> = load.masked<8>(X, %n8, %m)\n  %dt:v<8,f32> = fsub(%xt, %vc)\n  %yt:v<8,f32> = fmul(%dt, %vs)\n"
+            "  store.masked<8>(Y, %n8, %m, %yt)\n  wave.return_void\n}\n"
+            "@silicon[x86_64.avx2_golden_cove] lowers(pipe<W=8>) verifies_hybrid(spec) {\n"
+            "  abi.reg_graph in(N=>rcx, X=>rdx, Y=>r8, ctx=>r9) out(none) clobber(rax, rcx, rdx, r8, r9, r10, r11, ymm0..ymm5) preserve(win64_nonvolatile)\n"
+            "  code.dsb_align(64)\n  uop.lower(wave_ssa)\n"
+            "  proof.hazard_free(no_syscall, no_rowhammer, no_evex, no_indirect_branch, vzeroupper_before_ret, wx_cfi)\n}\n";
+        const UnitIR ir = parse(scale);
+        expect(verify_ir(ir).ok, "brand-new scale_shift_f32 passes verify_ir");
+        if (auto k = compile_certify(ir, "brand-new scale_shift_f32")) {
+            expect(k->abi == KernelAbi::WaveGeneric && has_mnemonic(*k, "vsubps") && has_mnemonic(*k, "vmulps"),
+                   "brand-new kernel: generic ABI, vsubps + vmulps emitted");
+        }
+    }
+    // ---- compiler-side rejections ------------------------------------------------------------
+    const Example& spmv = wx[3];
+    expect(!compile_unit(mutate(spmv, "gather<8>(X, %ci, %all)", "gather<8>(val, %ci, %all)")).has_value(),
+           "gather from a region that is not the sealed index domain is refused");
+    expect(!compile_unit(mutate(spmv, "step 1 iter(%kb = %k0)", "step 1 unroll(2) iter(%kb = %k0)")).has_value(),
+           "unroll on a non-innermost wave.for is refused");
+    expect(!compile_unit(mutate(clamp, "%acc2:v<8,f32> = fadd(%acc, %c1)", "%acc2:v<8,f32> = fadd(%acc, %nope)")).has_value(),
+           "undefined SSA value is refused");
+    expect(!compile_unit(mutate(clamp, "%c1:v<8,f32> = fmin(%vhi, %c0)", "%c1:f32 = fmin(%vhi, %c0)")).has_value(),
+           "SSA type mismatch is refused");
+    // ---- TCB IR obligations for sealed CSR --------------------------------------------------
+    auto ir_reports = [](const UnitIR& ir, std::string_view code) {
+        const auto r = verify_ir(ir);
+        return std::any_of(r.diagnostics.begin(), r.diagnostics.end(), [&](const Diagnostic& d) { return d.code == code; });
+    };
+    expect(ir_reports(mutate(spmv, "  req proof.sealed(col_idx)\n", ""), "ir.sealed_missing"), "index<X> region without proof.sealed");
+    expect(ir_reports(mutate(spmv, "req proof.align(X, 32)", "req proof.align(X, 4)"), "ir.align_insufficient"),
+           "dense region keeps the >= 32 alignment floor");
+    expect(ir_reports(mutate(spmv, "col_idx:region<index<X>, NNZ>", "col_idx:region<index<Q>, NNZ>"), "ir.index_domain"),
+           "index<Q> must name a region parameter");
+    expect(ir_reports(mutate(spmv, "col_idx:region<index<X>, NNZ>", "col_idx:region_mut<index<X>, NNZ>"), "ir.sealed_mut"),
+           "sealed index region cannot be region_mut");
+    expect(ir_reports(mutate(spmv, "  uop.lower(wave_ssa)\n", "  uop.lower(wave_ssa)\n  uop.template(dot_f32.fma4x8.masked_tail)\n"),
+                      "ir.uop_template_missing"),
+           "uop.template and uop.lower together");
+    expect(ir_reports(mutate(spmv, "uop.lower(wave_ssa)", "uop.lower(magic)"), "ir.uop_lower"), "unknown lowering");
+    expect(ir_reports(mutate(spmv, "    proof.terminates(steps = row_len(r) / 8)\n", ""), "ir.loop_terminates_missing"),
+           "wave.for without proof.terminates");
+    // ---- SealedCsrMatrix + gate, exact small case ---------------------------------------------
+    {
+        const uint32_t rp[] = {0, 0, 3, 12};  // empty row, 3-element row, 9-element row (8-wide body + tail)
+        const uint32_t ci[] = {1, 4, 2, 0, 1, 2, 3, 4, 5, 6, 7, 8};
+        const float v[] = {1, 2, 3, 1, 1, 1, 1, 1, 1, 1, 1, 2};
+        auto M = SealedCsrMatrix::seal(3, 9, rp, ci, v);
+        expect(M.has_value(), "seal small CSR");
+        const Example& sp = wx[3];
+        const auto k = require(compile_unit(sp.ir));
+        const auto cert = certify_unit(sp.ir, k.code);
+        auto u = require(ExecutableUnit::load(k.code, cert, k.abi, 32));
+        Guarded gx(4096), gy(4096);
+        float* x = gx.floats(16);  // ends at a PAGE_NOACCESS boundary (x[9..15] unused)
+        for (int i = 0; i < 9; ++i) x[i] = float(i + 1);
+        float* y = gy.floats(8);
+        if (M) {
+            const bool aligned = reinterpret_cast<uintptr_t>(x) % 32 == 0 && reinterpret_cast<uintptr_t>(y) % 32 == 0;
+            expect(aligned, "guarded buffers are 32B aligned");
+            auto r = ffi_call_spmv_csr_f32(u, *M, x, 9, y);
+            expect(r.has_value() && y[0] == 0.0f && y[1] == 2 + 10 + 3 * 3 && y[2] == 1 + 2 + 3 + 4 + 5 + 6 + 7 + 8 + 2 * 9,
+                   "spmv exact small case (empty row, tail-only row, body + tail row)");
+            expect(!ffi_call_spmv_csr_f32(u, *M, x, 8, y).has_value(), "spmv gate: len(X) != NCols");
+            expect(M->intact(), "sealed digest stable");
+        }
+    }
+    return failures;
+}
+
 // Additional findings from the independent source review. Run with --review
 // to check them in one pass, without executing any candidate bytes.
 bool review_checks(const Example& dot, const Example& filter, std::span<const Example> lowerings) {
@@ -764,6 +999,7 @@ bool review_checks(const Example& dot, const Example& filter, std::span<const Ex
 
     auto arena = require(LockedArena::create(4096));
     expect(arena.alloc<float>(SIZE_MAX / sizeof(float) + 1) == nullptr, "arena allocation size wraps to zero");
+    failures += phase1_review_checks();
     std::printf("[review] %u failures\n", failures);
     return failures == 0;
 }
