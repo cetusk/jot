@@ -126,6 +126,10 @@ struct ProjectionReport {
     std::string ir_verdict;
     std::vector<Diagnostic> ir_diagnostics;
     std::string pseudocode;
+    // Phase 2.1: @type struct / enum layouts (parse_and_verify_types) -- byte-exact, shared by every arch
+    bool types_ok = true;
+    TypeRegistry types;
+    std::vector<TypeDiagnostic> type_diagnostics;
     std::vector<ArchView> arches;
     std::vector<CrossIsaRow> cross;
 };
@@ -167,9 +171,14 @@ inline std::string cppize(std::string s) {
 
 inline std::string cpp_type(std::string_view t) {
     t = trim(t);
-    if (t == "u64") return "uint64_t";
-    if (t == "u32") return "uint32_t";
-    if (t == "f32") return "float";
+    // Phase 2.1 scalar set (jot_types.hpp): bool, i8..i64, u8..u64, f32, f64
+    static constexpr std::pair<std::string_view, std::string_view> kScalars[] = {
+        {"bool", "bool"},     {"i8", "int8_t"},     {"i16", "int16_t"},   {"i32", "int32_t"}, {"i64", "int64_t"}, {"u8", "uint8_t"},
+        {"u16", "uint16_t"}, {"u32", "uint32_t"}, {"u64", "uint64_t"}, {"f32", "float"},   {"f64", "double"}};
+    for (const auto& [j, c] : kScalars) {
+        if (t == j) return std::string(c);
+    }
+    if (t.starts_with("mask<") && t.ends_with(">")) return std::format("mask<{}>", trim(t.substr(5, t.size() - 6)));  // lane mask (MSB per lane)
     if (t.starts_with("v<") && t.ends_with(">")) {
         const std::string_view in = t.substr(2, t.size() - 3);
         const size_t comma = in.find(',');
@@ -203,6 +212,154 @@ inline std::string region_cpp(const std::string& type, bool restrict_ptr, std::s
         note = std::format("[{}]", extent);
     }
     return std::format("{}{}*{}", mut ? "" : "const ", ctype, restrict_ptr ? " __restrict" : "");
+}
+
+// ---- Phase 2.1: @type struct / enum projected as C++23 aggregates with layout static_asserts ----------
+inline std::string project_types(const TypeRegistry& reg) {
+    std::string o;
+    auto pad = [&](size_t& cur, size_t to, size_t& n, size_t depth) {
+        if (to > cur) {
+            o += std::string(depth * 4, ' ') + std::format("std::byte _pad{}[{}];\n", n++, to - cur);
+            cur = to;
+        }
+    };
+    for (const StructDecl& sd : reg.structs) {
+        o += std::format("struct alignas({}) {} {{\n", sd.align, sd.name);
+        std::vector<const StructField*> fs;
+        for (const StructField& f : sd.fields) fs.push_back(&f);
+        std::ranges::sort(fs, {}, [](const StructField* f) { return f->offset; });
+        size_t cur = 0, np = 0;
+        for (const StructField* f : fs) {
+            pad(cur, f->offset, np, 1);
+            o += std::format("    {} {};  // @offset({}), {} B\n", cpp_type(f->type_name), f->name, f->offset, f->size);
+            cur = f->offset + f->size;
+        }
+        if ((cur + sd.align - 1) / sd.align * sd.align != sd.size) pad(cur, sd.size, np, 1);
+        o += "};\n";
+        std::string offs;
+        for (const StructField& f : sd.fields) offs += std::format("{}offsetof({}, {}) == {}", offs.empty() ? "" : " && ", sd.name, f.name, f.offset);
+        o += std::format("static_assert(sizeof({0}) == {1} && alignof({0}) == {2});  // layout size={1} align={2}\n", sd.name, sd.size, sd.align);
+        if (!offs.empty()) o += std::format("static_assert({});\n", offs);
+    }
+    for (const EnumDecl& ed : reg.enums) {
+        const std::string tag_t = cpp_type(scalar_name(ed.tag_type));
+        bool payload = false;
+        for (const EnumVariant& v : ed.variants) payload |= !v.fields.empty();
+        o += std::format("struct alignas({}) {} {{  // tagged union (@type enum)\n", ed.align, ed.name);
+        std::string tags;
+        for (const EnumVariant& v : ed.variants) tags += std::format("{}{} = {}", tags.empty() ? "" : ", ", v.name, v.tag);
+        o += std::format("    enum class Tag : {} {{ {} }};\n", tag_t, tags);
+        // members in offset order: tag at tag_offset, payload union at payload_offset
+        struct Mem {
+            size_t off, size;
+            std::string text;
+        };
+        std::vector<Mem> mem{{ed.tag_offset, scalar_size(ed.tag_type), std::format("    Tag tag;  // @tag_offset({}), {} B\n", ed.tag_offset, scalar_size(ed.tag_type))}};
+        if (payload) {
+            size_t psize = 0;
+            std::string u = "    union Payload {\n";
+            for (const EnumVariant& v : ed.variants) {
+                if (v.fields.empty()) {
+                    u += std::format("        // {} @tag({}): no payload\n", v.name, v.tag);
+                    continue;
+                }
+                u += std::format("        struct {{  // {} @tag({})\n", v.name, v.tag);
+                std::vector<const EnumVariantField*> fs;
+                for (const EnumVariantField& f : v.fields) fs.push_back(&f);
+                std::ranges::sort(fs, {}, [](const EnumVariantField* f) { return f->offset; });
+                size_t cur = 0, np = 0;
+                for (const EnumVariantField* f : fs) {
+                    if (f->offset > cur) u += std::format("            std::byte _pad{}[{}];\n", np++, f->offset - cur);
+                    u += std::format("            {} {};  // payload+{}, {} B\n", cpp_type(f->type_name), f->name, f->offset, f->size);
+                    cur = f->offset + f->size;
+                }
+                u += std::format("        }} {};\n", v.name);
+                psize = std::max(psize, v.payload_size);
+            }
+            u += std::format("    }} payload;  // @payload_offset({})\n", ed.payload_offset);
+            mem.push_back({ed.payload_offset, psize, u});
+        }
+        std::ranges::sort(mem, {}, &Mem::off);
+        size_t cur = 0, np = 0;
+        for (const Mem& m : mem) {
+            pad(cur, m.off, np, 1);
+            o += m.text;
+            cur = m.off + m.size;
+        }
+        if ((cur + ed.align - 1) / ed.align * ed.align != ed.size) pad(cur, ed.size, np, 1);
+        o += "};\n";
+        o += std::format("static_assert(sizeof({0}) == {1} && alignof({0}) == {2});  // layout size={1} align={2}\n", ed.name, ed.size, ed.align);
+        o += std::format("static_assert(offsetof({0}, tag) == {1}{2});  // tag_offset={1}{3}\n", ed.name, ed.tag_offset,
+                         payload ? std::format(" && offsetof({}, payload) == {}", ed.name, ed.payload_offset) : std::string(),
+                         std::format(" payload_offset={}", ed.payload_offset));
+    }
+    return o;
+}
+
+// Readable C++ for the Phase 2.1 @wave ops (struct / enum field access, integer / bitwise / compare / select /
+// cast ops). `regions` maps region parameter -> element type; nullopt: keep the generic op-call rendering.
+inline std::optional<std::string> render_wave_op(std::string_view rhs, std::string_view def_type, const std::map<std::string, std::string>& regions) {
+    rhs = trim(rhs);
+    const size_t open = rhs.find('(');
+    if (open == std::string_view::npos || rhs.back() != ')') return std::nullopt;
+    const std::string name(rhs.substr(0, open));
+    const std::string base = name.substr(0, name.find('<'));
+    std::vector<std::string> a;
+    for (const std::string& x : arm64_compile::split_top(rhs.substr(open + 1, rhs.size() - open - 2))) a.push_back(cppize(std::string(trim(x))));
+    auto n = [&](size_t k) { return a.size() == k; };
+    const std::string t = cpp_type(def_type);
+    static const std::map<std::string, std::string, std::less<>> kBin = {
+        {"iadd", "+"},   {"isub", "-"},   {"imul", "*"},   {"bit.and", "&"}, {"bit.or", "|"},  {"bit.xor", "^"}, {"bit.shl", "<<"},
+        {"bit.shr", ">>"}, {"bit.sar", ">>"}, {"cmp.eq", "=="}, {"cmp.ne", "!="}, {"cmp.lt", "<"},  {"cmp.le", "<="}, {"cmp.gt", ">"},
+        {"cmp.ge", ">="}, {"fdiv", "/"}};
+    if (auto b = kBin.find(base); b != kBin.end() && n(2) && !def_type.starts_with("v<") && !def_type.starts_with("mask<")) {
+        return std::format("{} {} {}", a[0], b->second, a[1]);
+    }
+    if (base == "const.f64" && n(1)) return a[0];
+    if (base == "const.f32" && n(1)) return a[0] + (a[0].find('.') != std::string::npos ? "f" : ".0f");
+    if (base == "const.u64" && n(1)) return std::format("UINT64_C({})", a[0]);
+    if (base == "const.bool" && n(1)) return a[0];
+    if (base.starts_with("const.") && n(1)) return std::format("{}({})", t, a[0]);
+    if (base == "struct.load_field" && n(3)) return std::format("{}[{}].{}", a[0], a[1], a[2]);
+    if (base == "enum.tag" && n(2)) return std::format("std::to_underlying({}[{}].tag)", a[0], a[1]);
+    if (base == "enum.payload" && n(4)) return std::format("{}[{}].payload.{}.{}", a[0], a[1], a[2], a[3]);
+    if (base == "select.scalar" && n(3)) return std::format("{} ? {} : {}", a[0], a[1], a[2]);
+    if (base == "bit.not" && n(1)) return "~" + a[0];
+    if (base == "ineg" && n(1)) return "-" + a[0];
+    if (base == "fneg" && n(1)) return "-" + a[0];
+    if (base == "fsqrt" && n(1)) return std::format("std::sqrt({})", a[0]);
+    if (base == "fabs" && n(1)) return std::format("std::fabs({})", a[0]);
+    if ((base == "bit.popcnt" || base == "bit.ctz" || base == "bit.clz") && n(1)) {
+        return std::format("{}({})", base == "bit.popcnt" ? "std::popcount" : base == "bit.ctz" ? "std::countr_zero" : "std::countl_zero", a[0]);
+    }
+    if (base == "bit.bswap" && n(1)) return std::format("std::byteswap({})", a[0]);
+    if ((base == "cast.zext" || base == "cast.sext" || base == "cast.trunc") && n(1)) return std::format("{}({})", t, a[0]);
+    if (base.starts_with("cast.") && n(1)) return std::format("static_cast<{}>({})", t, a[0]);
+    if (base.starts_with("bitcast.") && n(1)) return std::format("std::bit_cast<{}>({})", t, a[0]);
+    if (base == "load.scalar" && n(2)) return std::format("{}[{}]", a[0], a[1]);
+    (void)regions;
+    return std::nullopt;
+}
+
+// struct.store_field(V, %i, f, %v) / enum.store(E, %i, Variant[, %v...]) as C++ statements.
+inline std::optional<std::string> render_wave_store(std::string_view h, const std::map<std::string, std::string>& regions) {
+    h = trim(h);
+    const size_t open = h.find('(');
+    if (open == std::string_view::npos || h.back() != ')') return std::nullopt;
+    const std::string_view name = h.substr(0, open);
+    std::vector<std::string> a;
+    for (const std::string& x : arm64_compile::split_top(h.substr(open + 1, h.size() - open - 2))) a.push_back(cppize(std::string(trim(x))));
+    if (name == "struct.store_field" && a.size() == 4) return std::format("{}[{}].{} = {};", a[0], a[1], a[2], a[3]);
+    if (name == "enum.store" && a.size() >= 3) {
+        auto it = regions.find(a[0]);
+        const std::string en = it == regions.end() ? std::string("?") : it->second;
+        std::string vals;
+        for (size_t k = 3; k < a.size(); ++k) vals += (k > 3 ? ", " : "") + a[k];
+        std::string out = std::format("{}[{}].tag = {}::Tag::{};", a[0], a[1], en, a[2]);
+        if (a.size() > 3) out += std::format(" {}[{}].payload.{} = {{{}}};", a[0], a[1], a[2], vals);
+        return out;
+    }
+    return std::nullopt;
 }
 
 inline std::string decompile(const UnitIR& ir) {
@@ -249,6 +406,15 @@ inline std::string decompile(const UnitIR& ir) {
         if (auto a = args_of("proof.align("); a.size() == 2) align[a[0]] = a[1];
         if (auto a = args_of("proof.sealed("); a.size() == 1) sealed.insert(a[0]);
     }
+    // Phase 2.1: @type declarations (layout-verified by parse_and_verify_types) as C++23 aggregates.
+    const TypeCheckResult types = parse_and_verify_types(ir);
+    if (!types.registry.structs.empty() || !types.registry.enums.empty()) {
+        line(0, std::format("// ---- @type layouts ({}; projected with static_asserts on size / align / offsets) ----",
+                            types.ok ? "verified by parse_and_verify_types" : "REJECTED by parse_and_verify_types"));
+        o += project_types(types.registry);
+        for (const TypeDiagnostic& d : types.diagnostics) line(0, std::format("// ! {} {}: {}", d.code, d.where, d.message));
+    }
+    std::map<std::string, std::string> region_elem;  // region parameter -> element type
     std::vector<ParamInfo> ps;
     std::string ret = "void";
     if (sig) {
@@ -256,6 +422,10 @@ inline std::string decompile(const UnitIR& ir) {
         for (const auto& p : sig->params) {
             ParamInfo pi{p.name, p.type, "", ""};
             if (p.type.starts_with("region")) {
+                if (const size_t lt = p.type.find('<'); lt != std::string::npos) {
+                    const auto parts = arm64_compile::split_top(std::string_view(p.type).substr(lt + 1, p.type.size() - lt - 2));
+                    if (!parts.empty()) region_elem[p.name] = parts[0];
+                }
                 const bool restrict_ptr = restrict_set.count(p.name) != 0 || p.type.starts_with("region_mut<");
                 pi.cpp = region_cpp(p.type, restrict_ptr, pi.note);
                 if (align.count(p.name)) pi.note += std::format(", alignas({})", align[p.name]);
@@ -289,7 +459,18 @@ inline std::string decompile(const UnitIR& ir) {
             line(1, std::format("// req {}", r));
         }
     }
-    line(1, "// ---- L0 postconditions (@axiom ensures; Higham: gamma_f32(k) = k*u / (1 - k*u), u = 2^-24) ----");
+    {
+        bool g32 = false, g64 = false;
+        for (const std::string& e : ensures) {
+            g32 |= e.find("gamma_f32(") != std::string::npos;
+            g64 |= e.find("gamma_f64(") != std::string::npos;
+        }
+        std::string higham = "exact: no rounding budget";
+        if (g32 && g64) higham = "Higham: gamma_f32(k) = k*u / (1 - k*u), u = 2^-24; gamma_f64(k) with u = 2^-53";
+        else if (g64) higham = "Higham: gamma_f64(k) = k*u / (1 - k*u), u = 2^-53";
+        else if (g32) higham = "Higham: gamma_f32(k) = k*u / (1 - k*u), u = 2^-24";
+        line(1, std::format("// ---- L0 postconditions (@axiom ensures; {}) ----", higham));
+    }
     for (const std::string& e : ensures) line(1, "// post: " + e);
     if (topo) {
         line(1, std::format("// ---- L1 placement (@topology {}) ----", topo->header));
@@ -373,11 +554,18 @@ inline std::string decompile(const UnitIR& ir) {
                     line(depth, "return;");
                 } else if (h.starts_with("return ")) {
                     line(depth, cppize(h) + ";");
+                } else if (auto st = render_wave_store(h, region_elem)) {
+                    line(depth, *st + "  // " + h.substr(0, h.find('(')));
                 } else {
                     const size_t colon = h.find(':'), eq = h.find(" = ");
                     if (h.starts_with("%") && colon != std::string::npos && eq != std::string::npos && colon < eq) {
-                        line(depth, std::format("{} {} = {};", cpp_type(h.substr(colon + 1, eq - colon - 1)), cppize(h.substr(0, colon)),
-                                                cppize(h.substr(eq + 3))));
+                        const std::string ty = h.substr(colon + 1, eq - colon - 1);
+                        const std::string rhs = h.substr(eq + 3);
+                        if (auto r = render_wave_op(rhs, ty, region_elem)) {
+                            line(depth, std::format("{} {} = {};  // {}", cpp_type(ty), cppize(h.substr(0, colon)), *r, rhs.substr(0, rhs.find('('))));
+                        } else {
+                            line(depth, std::format("{} {} = {};", cpp_type(ty), cppize(h.substr(0, colon)), cppize(rhs)));
+                        }
                     } else {
                         line(depth, cppize(h) + ";");
                     }
@@ -486,6 +674,9 @@ inline bool x86_is_store(const hv::XInst& x) {
 
 inline uint32_t x86_mem_width(const hv::XInst& x) {
     const std::string& m = x.mnemonic;
+    if (!x.vex && x.two_byte && (x.op2 == 0xB6 || x.op2 == 0xBE)) return 1;  // movzx / movsx r, m8
+    if (!x.vex && x.two_byte && (x.op2 == 0xB7 || x.op2 == 0xBF)) return 2;  // movzx / movsx r, m16
+    if (!x.vex && x.two_byte && x.op2 >= 0x90 && x.op2 <= 0x9F) return 1;   // setcc m8
     if (m == "vbroadcastss" || m == "vpbroadcastd" || m == "vmovd" || m.ends_with("ss")) return 4;
     if (m == "vmovq" || m == "vbroadcastsd" || m.ends_with("sd")) return 8;
     if (m == "vgatherdps") return 32;
@@ -498,7 +689,8 @@ inline double x86_flops(const hv::XInst& x) {
     const std::string& m = x.mnemonic;
     const double lanes = m.ends_with("ss") ? 1.0 : m.ends_with("sd") ? 1.0 : m.ends_with("pd") ? (x.L ? 4.0 : 2.0) : (x.L ? 8.0 : 4.0);
     if (m.starts_with("vfmadd") || m.starts_with("vfmsub") || m.starts_with("vfnmadd")) return 2.0 * lanes;
-    for (const char* p : {"vaddp", "vsubp", "vmulp", "vmaxp", "vminp", "vaddss", "vsubss", "vmulss", "vmaxss", "vminss", "vdivp", "vdivss"}) {
+    for (const char* p : {"vaddp", "vsubp", "vmulp", "vmaxp", "vminp", "vaddss", "vsubss", "vmulss", "vmaxss", "vminss", "vdivp", "vdivss",
+                          "vaddsd", "vsubsd", "vmulsd", "vmaxsd", "vminsd", "vdivsd", "vsqrt"}) {
         if (m.starts_with(p)) return lanes;
     }
     return 0.0;
@@ -610,7 +802,8 @@ inline void build_x86(const UnitIR& ir, const ProjectOptions& opt, ArchView& v) 
             }
         } else {
             const uint8_t op = x.op;
-            const bool ext = x.two_byte ? (x.op2 == 0x18 || x.op2 == 0xAE || x.op2 == 0x1F)
+            // opcode-extension forms name no register in ModRM.reg (setcc 0F 90..9F: reg is ignored)
+            const bool ext = x.two_byte ? (x.op2 == 0x18 || x.op2 == 0xAE || x.op2 == 0x1F || (x.op2 >= 0x90 && x.op2 <= 0x9F))
                                         : ((op >= 0x80 && op <= 0x83) || op == 0xC0 || op == 0xC1 || (op >= 0xD0 && op <= 0xD3) || op == 0xF6 ||
                                            op == 0xF7 || op == 0xFE || op == 0xFF || op == 0xC6 || op == 0xC7);
             if (x.has_modrm && !ext) use_g(x.reg, x.offset);
@@ -675,10 +868,13 @@ inline void build_x86(const UnitIR& ir, const ProjectOptions& opt, ArchView& v) 
                 ++ld.uops;
                 pm.bytes_per_iter += x86_mem_width(x);
             }
+            // pure loads (no P0/P1 / ALU uop): vector moves + broadcasts of f32 / f64 / integers, GPR mov / movzx / movsx
             const bool pure_move = (m == "vmovaps" || m == "vmovups" || m == "vmovss" || m == "vbroadcastss" || m == "vmovdqa" ||
-                                    m == "vmovdqu" || m == "vpbroadcastd") && x.mem;
+                                    m == "vmovdqu" || m == "vpbroadcastd" || m == "vmovapd" || m == "vmovupd" || m == "vmovsd" ||
+                                    m == "vmovq" || m == "vbroadcastsd" || m == "vpbroadcastq") && x.mem;
+            const bool gpr_load = !x.vex && x.mem && (x.op == 0x8B || x.op == 0x8A || (x.two_byte && (x.op2 == 0xB6 || x.op2 == 0xB7 || x.op2 == 0xBE || x.op2 == 0xBF)));
             if (x.vex && !pure_move) ++vec.uops;
-            else if (!x.vex && !(x.mem && (x.op == 0x8B || x.op == 0x8A))) ++alu.uops;
+            else if (!x.vex && !gpr_load) ++alu.uops;
         }
         pm.flops_per_iter += x86_flops(x);
         pm.fused_uops += fused;
@@ -832,6 +1028,12 @@ inline std::expected<ProjectionReport, std::string> project_unit(const UnitIR& i
     rep.ir_verdict = irc.ok ? "VERIFIED" : "REJECTED";
     rep.ir_diagnostics = irc.diagnostics;
     rep.pseudocode = decompile(ir);
+    {
+        TypeCheckResult tc = parse_and_verify_types(ir);
+        rep.types_ok = tc.ok;
+        rep.types = std::move(tc.registry);
+        rep.type_diagnostics = std::move(tc.diagnostics);
+    }
     if (opt.arch == ProjectArch::X86_64 || opt.arch == ProjectArch::Both) {
         ArchView v;
         build_x86(ir, opt, v);
@@ -958,6 +1160,40 @@ inline std::string render_json(const ProjectionReport& r) {
     kv("ir_verdict", json_str(r.ir_verdict));
     kv("ir_diagnostics", diags(r.ir_diagnostics));
     kv("pseudocode", json_str(r.pseudocode));
+    {
+        // Phase 2.1 @type layouts: every field's byte offset / size, enum tag + payload placement
+        std::string t = "[";
+        size_t n = 0;
+        auto field = [](const std::string& name, const std::string& type, size_t off, size_t size) {
+            return std::format("{{\"name\": {}, \"type\": {}, \"offset\": {}, \"size\": {}}}", json_str(name), json_str(type), off, size);
+        };
+        for (const StructDecl& sd : r.types.structs) {
+            std::string fs;
+            for (const StructField& f : sd.fields) fs += (fs.empty() ? "" : ", ") + field(f.name, f.type_name, f.offset, f.size);
+            t += std::format("{}\n    {{\"kind\": \"struct\", \"name\": {}, \"size\": {}, \"align\": {}, \"fields\": [{}]}}", n++ ? "," : "",
+                             json_str(sd.name), sd.size, sd.align, fs);
+        }
+        for (const EnumDecl& ed : r.types.enums) {
+            std::string vs;
+            for (const EnumVariant& v : ed.variants) {
+                std::string fs;
+                for (const EnumVariantField& f : v.fields) fs += (fs.empty() ? "" : ", ") + field(f.name, f.type_name, ed.payload_offset + f.offset, f.size);
+                vs += std::format("{}{{\"name\": {}, \"tag\": {}, \"payload_size\": {}, \"fields\": [{}]}}", vs.empty() ? "" : ", ", json_str(v.name),
+                                  v.tag, v.payload_size, fs);
+            }
+            t += std::format("{}\n    {{\"kind\": \"enum\", \"name\": {}, \"size\": {}, \"align\": {}, \"tag_type\": {}, \"tag_offset\": {}, "
+                             "\"payload_offset\": {}, \"variants\": [{}]}}",
+                             n++ ? "," : "", json_str(ed.name), ed.size, ed.align, json_str(scalar_name(ed.tag_type)), ed.tag_offset, ed.payload_offset, vs);
+        }
+        kv("types", t + (n ? "\n  ]" : "]"));
+        std::string td = "[";
+        for (size_t i = 0; i < r.type_diagnostics.size(); ++i) {
+            const TypeDiagnostic& d = r.type_diagnostics[i];
+            td += std::format("{}{{\"code\": {}, \"where\": {}, \"message\": {}}}", i ? ", " : "", json_str(d.code), json_str(d.where), json_str(d.message));
+        }
+        kv("types_verified", r.types_ok ? "true" : "false");
+        kv("type_diagnostics", td + "]");
+    }
     o += "  \"arches\": [\n";
     for (size_t ai = 0; ai < r.arches.size(); ++ai) {
         const ArchView& v = r.arches[ai];
@@ -1075,6 +1311,31 @@ inline std::string render_doc(const ProjectionReport& r, bool md) {
         for (const std::string& t : v.hybrid_tiers) o += std::format("  - [{}] {}\n", v.arch, t);
     }
     h2("2. Decompiled C++23 / mathematical audit view");
+    if (!r.types.structs.empty() || !r.types.enums.empty()) {
+        // Phase 2.1: byte-exact @type layouts (the C++ projection below static_asserts the same numbers)
+        std::vector<std::vector<std::string>> rows;
+        for (const StructDecl& sd : r.types.structs) {
+            for (const StructField& f : sd.fields) {
+                rows.push_back({sd.name, "struct", f.name, f.type_name, std::to_string(f.offset), std::to_string(f.size),
+                                std::format("size={} align={}", sd.size, sd.align)});
+            }
+        }
+        for (const EnumDecl& ed : r.types.enums) {
+            rows.push_back({ed.name, "enum tag", "tag", scalar_name(ed.tag_type), std::to_string(ed.tag_offset), std::to_string(scalar_size(ed.tag_type)),
+                            std::format("size={} align={} payload_offset={}", ed.size, ed.align, ed.payload_offset)});
+            for (const EnumVariant& v : ed.variants) {
+                if (v.fields.empty()) rows.push_back({ed.name, std::format("{} @tag({})", v.name, v.tag), "-", "-", "-", "0", "unit variant"});
+                for (const EnumVariantField& f : v.fields) {
+                    rows.push_back({ed.name, std::format("{} @tag({})", v.name, v.tag), f.name, f.type_name, std::to_string(ed.payload_offset + f.offset),
+                                    std::to_string(f.size), std::format("payload+{}", f.offset)});
+                }
+            }
+        }
+        o += std::format("  @type layouts: {}\n\n", r.types_ok ? "VERIFIED (parse_and_verify_types)" : "REJECTED");
+        o += table({"type", "kind / variant", "field", "type", "offset", "size", "layout"}, rows, md);
+        for (const TypeDiagnostic& d : r.type_diagnostics) o += std::format("  ! {} {}: {}\n", d.code, d.where, d.message);
+        o += "\n";
+    }
     code(r.pseudocode, "cpp");
     for (const ArchView& v : r.arches) {
         if (!v.available) continue;

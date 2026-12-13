@@ -30,6 +30,10 @@
 //                            64 MiB), "multicore" (CacheLineChannel SPSC, gemm_f32_mt / spmv_csr_f32_mt
 //                            over physical P-cores with proof.no_race + dI/dt soft ramp) and
 //                            "arm64_cross_isa" (6 units -> arm64.neon_neoverse_v2, ARM64 TCB + emulator).
+//   Phase 2.1 (Slice 2.1C) bench extensions: dot_f64 / norm_l2_f64 / vec3_scale_aos (@type struct) /
+//                            fnv1a_hash_u8 / result_sum_enum (@type enum) certified + hybrid-verified
+//                            (16/16 units, schema JOT-HYBRID/5), executed through ffi_call_wave_generic
+//                            over edge sizes + gate negatives, and timed vs MSVC precise / fast ("phase2_1").
 #include "jot_arm64_encoder.hpp"
 #include "jot_cache.hpp"
 #include "jot_hybrid_verify.hpp"
@@ -46,6 +50,7 @@
 #include <bit>
 #include <chrono>
 #include <cmath>
+#include <cstddef>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -65,7 +70,57 @@
 // MSVC baselines (same translation unit, /O2 /Oi /arch:AVX2). __declspec(noinline) keeps
 // them opaque; __restrict gives the auto-vectorizer every aliasing guarantee jot has.
 // =====================================================================================
+// Phase 2.1 host mirrors of the verified @type layouts (examples/vec3_scale_aos.jots,
+// examples/result_sum_enum.jots); the static_asserts pin them to the IR-declared layouts.
+struct HostVec3 {
+    float x, y, z;
+};
+static_assert(sizeof(HostVec3) == 12 && alignof(HostVec3) == 4 && offsetof(HostVec3, y) == 4 && offsetof(HostVec3, z) == 8);
+struct HostEvalItem {
+    uint8_t tag;  // 0 = Ok(val), 1 = Skip
+    uint8_t pad[7];
+    double val;  // Ok.val payload (garbage / NaN for Skip)
+};
+static_assert(sizeof(HostEvalItem) == 16 && alignof(HostEvalItem) == 8 && offsetof(HostEvalItem, val) == 8);
+// The @wave vec3 dot uses fused multiply-adds (ffma); the baselines use the same single-rounding
+// fma through the AVX2/FMA intrinsic (std::fma may be an out-of-line CRT call under /fp:precise).
+static __forceinline float fma_ss(float a, float b, float c) {
+    return _mm_cvtss_f32(_mm_fmadd_ss(_mm_set_ss(a), _mm_set_ss(b), _mm_set_ss(c)));
+}
+
 #pragma float_control(precise, on, push)
+// Phase 2.1 baselines (/fp:precise: strict left-to-right evaluation, no contraction).
+__declspec(noinline) static double msvc_dot_f64_precise(uint64_t n, const double* __restrict a, const double* __restrict b) {
+    double s = 0.0;
+    for (uint64_t i = 0; i < n; ++i) s += a[i] * b[i];
+    return s;
+}
+__declspec(noinline) static double msvc_norm_l2_f64_precise(uint64_t n, const double* __restrict a) {
+    double s = 0.0;
+    for (uint64_t i = 0; i < n; ++i) s += a[i] * a[i];
+    return std::sqrt(s);
+}
+__declspec(noinline) static uint64_t msvc_fnv1a_u8(uint64_t n, const uint8_t* __restrict b) {
+    uint64_t h = 14695981039346656037ull;
+    for (uint64_t i = 0; i < n; ++i) h = (h ^ uint64_t(b[i])) * 1099511628211ull;
+    return h;
+}
+__declspec(noinline) static float msvc_vec3_scale_aos(uint64_t n, HostVec3* __restrict v, float s, float ax, float ay, float az) {
+    float acc = 0.0f;
+    for (uint64_t i = 0; i < n; ++i) {
+        const float x = v[i].x * s, y = v[i].y * s, z = v[i].z * s;
+        v[i].x = x;
+        v[i].y = y;
+        v[i].z = z;
+        acc += fma_ss(z, az, fma_ss(y, ay, x * ax));
+    }
+    return acc;
+}
+__declspec(noinline) static double msvc_result_sum_enum(uint64_t n, const HostEvalItem* __restrict e) {
+    double s = 0.0;
+    for (uint64_t i = 0; i < n; ++i) s += e[i].tag == 0 ? e[i].val : 0.0;
+    return s;
+}
 __declspec(noinline) static float msvc_dot_precise(uint64_t n, const float* __restrict a, const float* __restrict b) {
     float s = 0.0f;
     for (uint64_t i = 0; i < n; ++i) s += a[i] * b[i];
@@ -131,6 +186,33 @@ __declspec(noinline) static void msvc_gemm_precise(size_t M, size_t N, size_t K,
 
 #pragma float_control(precise, off, push)
 #pragma fp_contract(on)
+// Phase 2.1 fast-math baselines (reassociation + contraction allowed: MSVC may vectorize / unroll).
+__declspec(noinline) static double msvc_dot_f64_fast(uint64_t n, const double* __restrict a, const double* __restrict b) {
+    double s = 0.0;
+    for (uint64_t i = 0; i < n; ++i) s += a[i] * b[i];
+    return s;
+}
+__declspec(noinline) static double msvc_norm_l2_f64_fast(uint64_t n, const double* __restrict a) {
+    double s = 0.0;
+    for (uint64_t i = 0; i < n; ++i) s += a[i] * a[i];
+    return std::sqrt(s);
+}
+__declspec(noinline) static float msvc_vec3_scale_aos_fast(uint64_t n, HostVec3* __restrict v, float s, float ax, float ay, float az) {
+    float acc = 0.0f;
+    for (uint64_t i = 0; i < n; ++i) {
+        const float x = v[i].x * s, y = v[i].y * s, z = v[i].z * s;
+        v[i].x = x;
+        v[i].y = y;
+        v[i].z = z;
+        acc += x * ax + y * ay + z * az;
+    }
+    return acc;
+}
+__declspec(noinline) static double msvc_result_sum_enum_fast(uint64_t n, const HostEvalItem* __restrict e) {
+    double s = 0.0;
+    for (uint64_t i = 0; i < n; ++i) s += e[i].tag == 0 ? e[i].val : 0.0;
+    return s;
+}
 __declspec(noinline) static float msvc_dot_fast(uint64_t n, const float* __restrict a, const float* __restrict b) {
     float s = 0.0f;
     for (uint64_t i = 0; i < n; ++i) s += a[i] * b[i];
@@ -775,6 +857,47 @@ bool within_bound(double got, const Exact& e, double k) {
     return std::abs(got - e.value) <= bound * (1 + 1e-9);
 }
 
+// ---- Phase 2.1 binary64 references -------------------------------------------------------
+constexpr double kU64 = 0x1.0p-53;  // unit roundoff of binary64
+double gamma64(double k) { return k * kU64 / (1.0 - k * kU64); }
+// Full 53-bit uniform in [-1, 1): products are NOT exact in binary64, so rounding is exercised.
+double uniform_pm1_d() { return double(splitmix64() >> 11) * 0x1.0p-53 * 2.0 - 1.0; }
+// Double-double accumulator (TwoSum + TwoProduct via fma): the reference is accurate to
+// O(n u^2) sum|terms|, far below every gamma64 bound it is compared against.
+struct DD {
+    double hi = 0, lo = 0;
+    void add(double x) {
+        const double s = hi + x;
+        const double bp = s - hi;
+        const double e = (hi - (s - bp)) + (x - bp);
+        lo += e;
+        hi = s;
+    }
+    void add_product(double a, double b) {
+        const double p = a * b;
+        add(p);
+        lo += std::fma(a, b, -p);
+    }
+};
+struct ExactF64 {
+    double hi, lo;   // reference value = hi + lo
+    double abs_sum;  // sum |a_i b_i|
+};
+ExactF64 exact_dot_f64(uint64_t n, const double* a, const double* b) {
+    DD s;
+    double as = 0;
+    for (uint64_t i = 0; i < n; ++i) {
+        s.add_product(a[i], b[i]);
+        as += std::abs(a[i] * b[i]);
+    }
+    return {s.hi, s.lo, as};
+}
+// |got - (hi + lo)| <= bound (the difference is formed in two exact-ish steps, not via hi + lo).
+bool within_f64(double got, double hi, double lo, double bound) {
+    const double d = (got - hi) - lo;
+    return std::abs(d) <= bound * (1 + 1e-9) + 1e-300;
+}
+
 uint64_t ref_filter(uint64_t n, const float* a, float* out, float thr) {
     uint64_t c = 0;
     for (uint64_t i = 0; i < n; ++i) {
@@ -1201,6 +1324,26 @@ int cmd_bench(const std::filesystem::path& examples, bool json) {
     Pipeline gemm;  // Phase 1.2: examples/gemm_micro_6x16_f32.jots (abi.spill_frame, shipped default schedule)
     Pipeline aot;   // Phase 2: examples/axpy_f32_aot.jots (uop.template(axpy_f32.aot_regime_nt), vmovntps + sfence)
     ExecutableUnit aot_u;
+    // Phase 2.1: generic @wave units over the shared type system (f64, u8 / u64, @type struct / enum),
+    // all executed through the generic verified FFI gate (ffi_call_wave_generic).
+    struct P21Unit {
+        const char* file;
+        const char* key;
+        Pipeline P;
+        ExecutableUnit u;
+    };
+    P21Unit N21[] = {
+        {"dot_f64.jots", "dot_f64", {}, {}},
+        {"norm_l2_f64.jots", "norm_l2_f64", {}, {}},
+        {"vec3_scale_aos.jots", "vec3_scale_aos", {}, {}},
+        {"fnv1a_hash_u8.jots", "fnv1a_hash_u8", {}, {}},
+        {"result_sum_enum.jots", "result_sum_enum", {}, {}},
+    };
+    P21Unit& p_dot64 = N21[0];
+    P21Unit& p_norm = N21[1];
+    P21Unit& p_vec3 = N21[2];
+    P21Unit& p_fnv = N21[3];
+    P21Unit& p_enum = N21[4];
     {
         auto d = run_pipeline(examples / "dot_f32.jots");
         if (!d) return say("  dot_f32.jots: {}", d.error()), 2;
@@ -1233,11 +1376,23 @@ int cmd_bench(const std::filesystem::path& examples, bool json) {
                 return say("  {}: compiled ABI '{}' != expected '{}'", w.file, abi::abi_name(w.P.kernel.abi), abi::abi_name(w.want)), 2;
             }
         }
+        for (auto& q : N21) {
+            auto f = run_pipeline(examples / q.file);
+            if (!f) return say("  {}: {}", q.file, f.error()), 2;
+            q.P = std::move(*f);
+            if (q.P.irc.contract.lowering != "wave_ssa" || !q.P.irc.contract.uop_template.empty() ||
+                q.P.kernel.abi != abi::KernelAbi::WaveGeneric) {
+                return say("  {}: expected a template-free uop.lower(wave_ssa) WaveGeneric unit (got ABI '{}')", q.file,
+                           abi::abi_name(q.P.kernel.abi)),
+                       2;
+            }
+        }
         std::vector<const Pipeline*> all{&dot};
         for (auto& v : F) all.push_back(&v.P);
         for (auto& w : W) all.push_back(&w.P);
         all.push_back(&gemm);
         all.push_back(&aot);
+        for (auto& q : N21) all.push_back(&q.P);
         for (const Pipeline* P : all) {
             say("  [certify] {:<18} {}  code={:>4} B insts={:>3} sha256={}..  template={}", P->kernel.unit_name,
                 P->ok() ? "VERIFIED" : "REJECTED", P->cert.code_size, P->cert.inst_count,
@@ -1278,6 +1433,11 @@ int cmd_bench(const std::filesystem::path& examples, bool json) {
         auto au = load_verified(aot);
         if (!au) return say("  load axpy_f32_aot: {}", au.error()), 2;
         aot_u = std::move(*au);
+        for (auto& q : N21) {
+            auto qu = load_verified(q.P);
+            if (!qu) return say("  load {}: {}", q.file, qu.error()), 2;
+            q.u = std::move(*qu);
+        }
         say("  [regime]  axpy_f32_aot {} = {}", aot.kernel.template_name, aot.kernel.regime_plan);
         // Runtime clock probe: also generated by the untrusted encoder, also TCB-certified.
         const CompiledKernel probe = templates::probe_add_chain();
@@ -1287,8 +1447,8 @@ int cmd_bench(const std::filesystem::path& examples, bool json) {
         if (!pu) return say("  load probe: {}", pu.error()), 2;
         probe_u = std::move(*pu);
         say("  [load]    W^X mapped (RW -> RX): dot_f32 + {} filter_gt_f32 lowerings + {} template-free @wave units + axpy_f32_aot + "
-            "clock probe ({} units certified + 3-tier hybrid VERIFIED)",
-            std::size(F), std::size(W), all.size());
+            "{} Phase 2.1 generic units + clock probe ({} units certified + 3-tier hybrid VERIFIED)",
+            std::size(F), std::size(W), std::size(N21), all.size());
     }
 
     auto pin = PcorePinGuard::pin();
@@ -2193,6 +2353,443 @@ int cmd_bench(const std::filesystem::path& examples, bool json) {
     }
     all_ok &= aot_all_ok;
 
+    // ---------------- Phase 2.1: generic @wave units (f64 / u8 / u64 / @type struct / enum) ----------------
+    // Every call goes through ffi_call_wave_generic (IrContract-derived ingress gate: arity, kinds,
+    // element sizes vs the verified @type layouts, alignment, region lengths, disjointness, FTZ/DAZ).
+    JArr p21_units_json, p21_bench_json;
+    bool p21_ok = true;
+    size_t p21_checks_total = 0, p21_fails_total = 0;
+    {
+        struct AlignedBytes {
+            unsigned char* base = nullptr;
+            unsigned char* p = nullptr;
+            AlignedBytes(size_t bytes, size_t skew) {
+                base = static_cast<unsigned char*>(_aligned_malloc(bytes + skew, 64));
+                p = base ? base + skew : nullptr;
+            }
+            AlignedBytes(const AlignedBytes&) = delete;
+            AlignedBytes& operator=(const AlignedBytes&) = delete;
+            ~AlignedBytes() { _aligned_free(base); }
+        };
+        constexpr size_t kBuf = (512u << 10) + 4096;  // 512 KiB working sets + canary room
+        AlignedBytes bA(kBuf, 0), bB(kBuf, 1024), bV(kBuf, 2048), bV0(kBuf, 3072), bE(kBuf, 1536), bU8(kBuf, 2560);
+        if (!bA.p || !bB.p || !bV.p || !bV0.p || !bE.p || !bU8.p) return say("  phase2_1: buffer allocation failed"), 2;
+        double* const A64 = reinterpret_cast<double*>(bA.p);
+        double* const B64 = reinterpret_cast<double*>(bB.p);
+        HostVec3* const V = reinterpret_cast<HostVec3*>(bV.p);
+        HostVec3* const V0 = reinterpret_cast<HostVec3*>(bV0.p);
+        HostEvalItem* const E = reinterpret_cast<HostEvalItem*>(bE.p);
+        uint8_t* const U8 = bU8.p;
+
+        using GA = GenericArg;
+        auto gcall = [](const P21Unit& g, std::initializer_list<GA> a) {
+            return ffi_call_wave_generic(g.u, g.P.irc.contract, std::span<const GA>(a.begin(), a.size()));
+        };
+        auto f64_of = [](const GenericResult& r) { return std::bit_cast<double>(r.xmm0_bits); };
+        auto f32_of = [](const GenericResult& r) { return std::bit_cast<float>(uint32_t(r.xmm0_bits)); };
+        auto dbits = [](double d) { return std::bit_cast<uint64_t>(d); };
+        auto same_f = [](float a, float b) { return (std::isnan(a) && std::isnan(b)) || fbits(a) == fbits(b); };
+
+        struct UnitStat {
+            size_t checks = 0, fails = 0, sizes = 0, negatives = 0;
+        };
+        UnitStat st21[std::size(N21)];
+        auto expect = [&](size_t u, bool cond, const std::string& what) {
+            ++st21[u].checks;
+            if (!cond) {
+                ++st21[u].fails;
+                if (st21[u].fails <= 5) say("    FAIL [{}]: {}", N21[u].key, what);
+            }
+        };
+        auto reject = [&](size_t u, const std::expected<GenericResult, std::string>& r, const char* what) {
+            ++st21[u].negatives;
+            expect(u, !r.has_value(), std::format("gate must reject: {}", what));
+        };
+
+        std::vector<uint64_t> sizes;
+        for (uint64_t n = 0; n <= 72; ++n) sizes.push_back(n);
+        for (uint64_t n : {127ull, 128ull, 129ull, 255ull, 256ull, 257ull, 1023ull, 1024ull, 1025ull, 4093ull, 4096ull, 4097ull}) sizes.push_back(n);
+        constexpr uint64_t kCheckMax = 4097;
+        const double* nulld = nullptr;
+
+        // ---- correctness: dot_f64 (gamma_f64(ceil(N/16) + 8) vs a double-double reference) ----
+        for (uint64_t i = 0; i < kCheckMax + 8; ++i) {
+            A64[i] = uniform_pm1_d();
+            B64[i] = uniform_pm1_d() * std::ldexp(1.0, int(splitmix64() % 21) - 10);  // 2^-10 .. 2^10 dynamic range
+        }
+        for (uint64_t n : sizes) {
+            ++st21[0].sizes;
+            auto r = gcall(p_dot64, {GA::u64(n), GA::region(A64, n, 32), GA::region(B64, n, 32)});
+            expect(0, r.has_value(), std::format("dot_f64 gate N={}: {}", n, r ? "" : r.error()));
+            if (!r) continue;
+            const double got = f64_of(*r);
+            const ExactF64 e = exact_dot_f64(n, A64, B64);
+            expect(0, within_f64(got, e.hi, e.lo, gamma64(double((n + 15) / 16 + 8)) * e.abs_sum),
+                   std::format("dot_f64 bound N={} got={:a} ref={:a}", n, got, e.hi));
+            if (n == 0) expect(0, dbits(got) == 0, "dot_f64 N=0 must be +0.0");
+        }
+        {
+            auto r = gcall(p_dot64, {GA::u64(0), GA::region(nulld, 0, 32), GA::region(nulld, 0, 32)});
+            expect(0, r && dbits(f64_of(*r)) == 0, "dot_f64 N=0 with NULL regions is +0.0");
+            reject(0, gcall(p_dot64, {GA::u64(8), GA::region(A64 + 1, 8, 8), GA::region(B64, 8, 32)}), "dot_f64 A not 32-byte aligned");
+            reject(0, gcall(p_dot64, {GA::u64(16), GA::region(A64, 16, 32), GA::region(A64 + 4, 16, 32)}), "dot_f64 overlapping A / B");
+            reject(0, gcall(p_dot64, {GA::u64(16), GA::region(reinterpret_cast<const float*>(A64), 32, 32), GA::region(B64, 16, 32)}),
+                   "dot_f64 f32 elements for region<f64>");
+            reject(0, gcall(p_dot64, {GA::u64(8), GA::region(A64, 7, 32), GA::region(B64, 8, 32)}), "dot_f64 A shorter than N");
+            reject(0, gcall(p_dot64, {GA::f64(8.0), GA::region(A64, 8, 32), GA::region(B64, 8, 32)}), "dot_f64 N passed as f64");
+            reject(0, gcall(p_dot64, {GA::u64(8), GA::region(A64, 8, 32)}), "dot_f64 arity 2 for 3 parameters");
+        }
+
+        // ---- correctness: norm_l2_f64 (gamma_f64(ceil(N/16) + 9) * ||A64||, exact power-of-two scaling) ----
+        for (uint64_t n : sizes) {
+            ++st21[1].sizes;
+            auto r = gcall(p_norm, {GA::u64(n), GA::region(A64, n, 32)});
+            expect(1, r.has_value(), std::format("norm gate N={}", n));
+            if (!r) continue;
+            const double got = f64_of(*r);
+            DD s;
+            for (uint64_t i = 0; i < n; ++i) s.add_product(A64[i], A64[i]);
+            const double rh = std::sqrt(s.hi);
+            const double rl = rh > 0 ? (std::fma(-rh, rh, s.hi) + s.lo) / (2 * rh) : 0.0;
+            expect(1, within_f64(got, rh, rl, gamma64(double((n + 15) / 16 + 9)) * rh),
+                   std::format("norm bound N={} got={:a} ref={:a}", n, got, rh));
+            if (n == 0) expect(1, dbits(got) == 0, "norm N=0 must be +0.0");
+            if (n == 37 || n == 1025) {  // axiom.grounding scaling: spec(N, 2A) == 2 spec(N, A64), exact in binary64
+                for (uint64_t i = 0; i < n; ++i) B64[i] = 2.0 * A64[i];
+                auto r2 = gcall(p_norm, {GA::u64(n), GA::region(B64, n, 32)});
+                expect(1, r2 && dbits(f64_of(*r2)) == dbits(2.0 * got), std::format("norm scaling N={}", n));
+            }
+        }
+        for (uint64_t i = 0; i < kCheckMax + 8; ++i) B64[i] = uniform_pm1_d();
+        {
+            auto r = gcall(p_norm, {GA::u64(0), GA::region(nulld, 0, 32)});
+            expect(1, r && dbits(f64_of(*r)) == 0, "norm N=0 with NULL region is +0.0");
+            reject(1, gcall(p_norm, {GA::u64(8), GA::region(A64 + 2, 8, 16)}), "norm A not 32-byte aligned");
+            reject(1, gcall(p_norm, {GA::u64(8), GA::region_mut(A64, 8, 32)}), "norm mutable region for read-only A");
+            reject(1, gcall(p_norm, {GA::u64(9), GA::region(A64, 8, 32)}), "norm A shorter than N");
+        }
+
+        // ---- correctness: vec3_scale_aos (strict_ieee: V and result bit-exact, canaries intact) ----
+        auto fill_vec3 = [&](uint64_t count, bool specials) {
+            for (uint64_t i = 0; i < count; ++i) V0[i] = {uniform_pm1(), uniform_pm1(), uniform_pm1()};
+            if (specials && count > 40) {
+                const float sp[] = {std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity(), -0.0f,
+                                    std::numeric_limits<float>::denorm_min(), -std::numeric_limits<float>::infinity(), 0x1.0p-130f};
+                for (size_t k = 0; k < std::size(sp); ++k) {
+                    V0[3 + 5 * k].x = sp[k];
+                    V0[4 + 5 * k].y = sp[k];
+                    V0[5 + 5 * k].z = sp[k];
+                }
+            }
+        };
+        auto vec3_ref = [&](uint64_t n, float s, float ax, float ay, float az, std::vector<HostVec3>& out) {
+            out.assign(V0, V0 + n);
+            float acc = 0.0f;
+            for (auto& v : out) {
+                v.x *= s;
+                v.y *= s;
+                v.z *= s;
+                acc = acc + fma_ss(v.z, az, fma_ss(v.y, ay, v.x * ax));
+            }
+            return acc;
+        };
+        std::vector<HostVec3> vref;
+        for (int pass = 0; pass < 2; ++pass) {
+            fill_vec3(kCheckMax + 8, pass == 1);
+            const float s = pass ? -1.5f : 0.75f, ax = uniform_pm1(), ay = uniform_pm1(), az = uniform_pm1();
+            for (uint64_t n : sizes) {
+                if (pass == 1 && n < 41) continue;
+                ++st21[2].sizes;
+                std::memcpy(V, V0, (n + 4) * sizeof(HostVec3));
+                auto r = gcall(p_vec3, {GA::u64(n), GA::region_mut(V, n, 4), GA::f32(s), GA::f32(ax), GA::f32(ay), GA::f32(az)});
+                expect(2, r.has_value(), std::format("vec3 gate N={}", n));
+                if (!r) continue;
+                const float want = vec3_ref(n, s, ax, ay, az, vref);
+                bool v_ok = true;
+                for (uint64_t i = 0; i < n; ++i) v_ok &= same_f(V[i].x, vref[i].x) && same_f(V[i].y, vref[i].y) && same_f(V[i].z, vref[i].z);
+                const bool canary = std::memcmp(V + n, V0 + n, 4 * sizeof(HostVec3)) == 0;
+                expect(2, same_f(f32_of(*r), want), std::format("vec3 result bit-exact N={} pass={} got={:a} want={:a}", n, pass, f32_of(*r), want));
+                expect(2, v_ok, std::format("vec3 V' == s*V bit-exact N={} pass={}", n, pass));
+                expect(2, canary, std::format("vec3 writes stay inside V[0..N) N={}", n));
+                if (n == 0) expect(2, fbits(f32_of(*r)) == 0, "vec3 N=0 must be +0.0f");
+            }
+        }
+        {
+            auto r = gcall(p_vec3, {GA::u64(0), GA::region_mut(static_cast<HostVec3*>(nullptr), 0, 4), GA::f32(1), GA::f32(1), GA::f32(1), GA::f32(1)});
+            expect(2, r && fbits(f32_of(*r)) == 0, "vec3 N=0 with NULL region is +0.0f");
+            reject(2, gcall(p_vec3, {GA::u64(4), GA::region(static_cast<const HostVec3*>(V), 4, 4), GA::f32(1), GA::f32(1), GA::f32(1), GA::f32(1)}),
+                   "vec3 read-only region for region_mut<Vec3>");
+            reject(2, gcall(p_vec3, {GA::u64(4), GA::region_bytes(V, 16, 4, true, 4), GA::f32(1), GA::f32(1), GA::f32(1), GA::f32(1)}),
+                   "vec3 16-byte elements for the 12-byte Vec3 layout");
+            reject(2, gcall(p_vec3, {GA::u64(4), GA::region_bytes(bV.p + 2, 12, 4, true, 1), GA::f32(1), GA::f32(1), GA::f32(1), GA::f32(1)}),
+                   "vec3 V not 4-byte aligned");
+            reject(2, gcall(p_vec3, {GA::u64(4), GA::region_mut(V, 4, 4), GA::f64(1), GA::f32(1), GA::f32(1), GA::f32(1)}), "vec3 s passed as f64");
+        }
+
+        // ---- correctness: fnv1a_hash_u8 (exact u64 arithmetic mod 2^64) ----
+        for (uint64_t i = 0; i < kBuf - 64; ++i) U8[i] = uint8_t(splitmix64());
+        for (uint64_t n : sizes) {
+            ++st21[3].sizes;
+            for (uint64_t off : {0ull, 1ull}) {  // proof.align(B64, 1): any byte address is legal
+                auto r = gcall(p_fnv, {GA::u64(n), GA::region(U8 + off, n, 1)});
+                expect(3, r.has_value(), std::format("fnv gate N={} off={}", n, off));
+                if (r) expect(3, r->gpr_bits == msvc_fnv1a_u8(n, U8 + off), std::format("fnv exact N={} off={}", n, off));
+            }
+        }
+        {
+            auto r = gcall(p_fnv, {GA::u64(0), GA::region(static_cast<const uint8_t*>(nullptr), 0, 1)});
+            expect(3, r && r->gpr_bits == 14695981039346656037ull, "fnv N=0 oracle 14695981039346656037 (NULL region)");
+            reject(3, gcall(p_fnv, {GA::u64(8), GA::region(reinterpret_cast<const uint16_t*>(U8), 8, 2)}), "fnv u16 elements for region<u8>");
+            reject(3, gcall(p_fnv, {GA::u64(64), GA::region(U8, 63, 1)}), "fnv B shorter than N");
+            reject(3, gcall(p_fnv, {GA::i64(8), GA::region(U8, 8, 1)}), "fnv N passed as i64");
+        }
+
+        // ---- correctness: result_sum_enum (strict_ieee: bit-exact sequential sum, NaN Skip payloads ignored) ----
+        auto fill_enum = [&](uint64_t count, bool nan_skips) {
+            for (uint64_t i = 0; i < count; ++i) {
+                HostEvalItem& e = E[i];
+                e.tag = splitmix64() % 10 < 7 ? 0 : 1;
+                for (auto& b : e.pad) b = uint8_t(splitmix64());
+                e.val = e.tag == 0 ? uniform_pm1_d() * std::ldexp(1.0, int(splitmix64() % 9) - 4)
+                        : nan_skips ? std::bit_cast<double>(0x7FF8000000000000ull | (splitmix64() >> 13))
+                                    : uniform_pm1_d() * 1e6;
+            }
+        };
+        auto enum_ref = [&](uint64_t n) {
+            double s = 0.0;
+            for (uint64_t i = 0; i < n; ++i) s = s + (E[i].tag == 0 ? E[i].val : 0.0);
+            return s;
+        };
+        fill_enum(kCheckMax + 8, true);
+        for (uint64_t n : sizes) {
+            ++st21[4].sizes;
+            auto r = gcall(p_enum, {GA::u64(n), GA::region(static_cast<const HostEvalItem*>(E), n, 8)});
+            expect(4, r.has_value(), std::format("enum gate N={}", n));
+            if (!r) continue;
+            const double want = enum_ref(n);
+            expect(4, dbits(f64_of(*r)) == dbits(want), std::format("enum bit-exact N={} got={:a} want={:a}", n, f64_of(*r), want));
+            if (n == 0) expect(4, dbits(f64_of(*r)) == 0, "enum N=0 must be +0.0");
+        }
+        {
+            auto r = gcall(p_enum, {GA::u64(0), GA::region(static_cast<const HostEvalItem*>(nullptr), 0, 8)});
+            expect(4, r && dbits(f64_of(*r)) == 0, "enum N=0 with NULL region is +0.0");
+            reject(4, gcall(p_enum, {GA::u64(4), GA::region_bytes(bE.p + 4, 16, 4, false, 4)}), "enum E not 8-byte aligned");
+            reject(4, gcall(p_enum, {GA::u64(4), GA::region_bytes(E, 12, 4, false, 8)}), "enum 12-byte elements for the 16-byte EvalItem layout");
+            reject(4, gcall(p_enum, {GA::u64(4), GA::region_mut(E, 4, 8)}), "enum mutable region for read-only E");
+        }
+
+        for (size_t u = 0; u < std::size(N21); ++u) {
+            p21_checks_total += st21[u].checks;
+            p21_fails_total += st21[u].fails;
+        }
+        checks += p21_checks_total;
+        fails += p21_fails_total;
+        p21_ok &= p21_fails_total == 0;
+        say("");
+        say("== phase2_1  generic @wave units (f64 / u8 / u64 / @type struct + enum) via ffi_call_wave_generic");
+        for (size_t u = 0; u < std::size(N21); ++u) {
+            const P21Unit& g = N21[u];
+            const HybridVerifyReport& h = hybrid.at(&g.P);
+            say("   {:<16} code={:>4} B insts={:>3}  TCB {}  hybrid {}  FFI {}/{} checks ({} edge sizes, {} gate negatives)", g.key, g.P.cert.code_size,
+                g.P.cert.inst_count, g.P.ok() ? "VERIFIED" : "REJECTED", h.verdict(), st21[u].checks - st21[u].fails, st21[u].checks, st21[u].sizes,
+                st21[u].negatives);
+            p21_units_json.add(JObj()
+                                   .add("key", jstr(g.key))
+                                   .add("file", jstr(g.P.path))
+                                   .add("lowering", jstr(g.P.irc.contract.lowering))
+                                   .add("abi", jstr(abi::abi_name(g.P.kernel.abi)))
+                                   .add("ret_type", jstr(g.P.irc.contract.ret_type))
+                                   .add("code_size", jnum(g.P.cert.code_size))
+                                   .add("inst_count", jnum(g.P.cert.inst_count))
+                                   .add("sha256_code", jstr(to_hex(g.P.cert.sha256_code)))
+                                   .add("cert_digest", jstr(to_hex(g.P.cert.cert_digest)))
+                                   .add("ir_merkle_root", jstr(to_hex(g.P.merkle)))
+                                   .add("tcb_verdict", jstr(g.P.ok() ? "VERIFIED" : "REJECTED"))
+                                   .add("hybrid_verdict", jstr(h.verdict()))
+                                   .add("hybrid", hybrid_brief_json(h))
+                                   .add("ffi", JObj()
+                                                   .add("gate", jstr("ffi_call_wave_generic"))
+                                                   .add("checks", jnum(uint64_t(st21[u].checks)))
+                                                   .add("passed", jnum(uint64_t(st21[u].checks - st21[u].fails)))
+                                                   .add("failed", jnum(uint64_t(st21[u].fails)))
+                                                   .add("edge_sizes", jnum(uint64_t(st21[u].sizes)))
+                                                   .add("gate_negatives", jnum(uint64_t(st21[u].negatives)))
+                                                   .add("max_n", jnum(kCheckMax))
+                                                   .str())
+                                   .add("passed", jbool(g.P.ok() && h.verified && st21[u].fails == 0))
+                                   .str());
+        }
+        say("   (dot_f64 / norm_l2_f64 within the ensures gamma_f64 bound vs a double-double reference; vec3_scale_aos / result_sum_enum");
+        say("    bit-exact incl. NaN / Inf / -0 / subnormal fields and NaN Skip payloads; fnv1a_hash_u8 exact; N=0 oracles with NULL regions)");
+
+        // ---- benchmarks: jot (through the gate) vs MSVC precise / fast, block-interleaved ----
+        const auto reading = thermal.sample();
+        const double core_per_tsc = reading.core_ghz / timer.tsc_ghz();
+        say("");
+        say("== phase2_1 benchmarks  core {:.3f} GHz  (jot = every call through ffi_call_wave_generic; gate = the same gate + call at N=0 on the same mapped regions)",
+            reading.core_ghz);
+        say("   {:<16} {:<10} {:>6}  {:>10} {:>10} {:>10} {:>8}  {:>7} {:>7}  {:>8}  {}", "unit", "set", "N", "jot ns", "prec ns", "fast ns", "gate ns",
+            "x prec", "x fast", "work/cyc", "check");
+        struct BenchCase {
+            const char* key;
+            const char* set;
+            uint64_t n;
+            double bytes;     // bytes moved per call
+            double work;      // FLOP (dot / norm) or elements per call
+            const char* unit;
+            size_t samples, warmup;
+            std::function<void()> jot, prec, fast, gate0;
+            bool jot_ok, prec_ok, fast_ok;
+            std::string check;
+        };
+        auto run_case = [&](BenchCase c) {
+            std::vector<std::function<void()>> fns{c.jot, c.prec};
+            if (c.fast) fns.push_back(c.fast);
+            fns.push_back(c.gate0);
+            const auto stt = timer.measure_interleaved(fns, c.samples, c.warmup);
+            auto ns = [&](size_t j) { return std::max(stt[j].median, 1.0) / timer.tsc_ghz(); };
+            const double jot_ns = ns(0), prec_ns = ns(1), fast_ns = c.fast ? ns(2) : 0.0, gate_ns = ns(fns.size() - 1);
+            const double core_cyc = stt[0].median * core_per_tsc;
+            const bool passed = c.jot_ok && c.prec_ok && c.fast_ok;
+            p21_ok &= passed;
+            say("   {:<16} {:<10} {:>6}  {:>10.1f} {:>10.1f} {:>10} {:>8.1f}  {:>6.2f}x {:>7}  {:>5.2f} {:<3}  {}", c.key, c.set, c.n, jot_ns, prec_ns,
+                c.fast ? std::format("{:.1f}", fast_ns) : std::string("--"), gate_ns, prec_ns / jot_ns,
+                c.fast ? std::format("{:.2f}x", fast_ns / jot_ns) : std::string("--"), c.work / std::max(core_cyc, 1.0), c.unit,
+                passed ? c.check : "FAIL " + c.check);
+            p21_bench_json.add(JObj()
+                                   .add("unit", jstr(c.key))
+                                   .add("set", jstr(c.set))
+                                   .add("N", jnum(c.n))
+                                   .add("bytes_per_call", jnum(c.bytes))
+                                   .add("samples", jnum(uint64_t(stt[0].samples)))
+                                   .add("migrated", jnum(uint64_t(stt[0].migrated)))
+                                   .add("jot_ns", jnum(jot_ns))
+                                   .add("jot_p10_ns", jnum(std::max(stt[0].p10, 1.0) / timer.tsc_ghz()))
+                                   .add("jot_p90_ns", jnum(std::max(stt[0].p90, 1.0) / timer.tsc_ghz()))
+                                   .add("jot_gb_s", jnum(c.bytes / jot_ns))
+                                   .add("gate_n0_ns", jnum(gate_ns))
+                                   .add("jot_minus_gate_ns", jnum(std::max(jot_ns - gate_ns, 0.0)))
+                                   .add("msvc_precise_ns", jnum(prec_ns))
+                                   .add("msvc_fast_ns", c.fast ? jnum(fast_ns) : std::string("null"))
+                                   .add("speedup_vs_precise", jnum(prec_ns / jot_ns))
+                                   .add("speedup_vs_fast", c.fast ? jnum(fast_ns / jot_ns) : std::string("null"))
+                                   .add("work_per_core_cycle", jnum(c.work / std::max(core_cyc, 1.0)))
+                                   .add("work_unit", jstr(std::string_view(c.unit) == "FLP" ? "flop" : "element"))
+                                   .add("jot_ok", jbool(c.jot_ok))
+                                   .add("msvc_precise_ok", jbool(c.prec_ok))
+                                   .add("msvc_fast_ok", jbool(c.fast_ok))
+                                   .add("check", jstr(c.check))
+                                   .add("passed", jbool(passed))
+                                   .str());
+        };
+
+        // dot_f64: L1 16 KiB (N = 1024) and L2 256 KiB (N = 16384) working sets (A64 + B64)
+        for (const auto& [set, n, samples, warmup] : {std::tuple{"L1_16KiB", uint64_t(1024), size_t(4001), size_t(50)},
+                                                      std::tuple{"L2_256KiB", uint64_t(16384), size_t(801), size_t(10)}}) {
+            for (uint64_t i = 0; i < n; ++i) {
+                A64[i] = uniform_pm1_d();
+                B64[i] = uniform_pm1_d();
+            }
+            const ExactF64 e = exact_dot_f64(n, A64, B64);
+            auto r = gcall(p_dot64, {GA::u64(n), GA::region(A64, n, 32), GA::region(B64, n, 32)});
+            const bool jok = r && within_f64(f64_of(*r), e.hi, e.lo, gamma64(double((n + 15) / 16 + 8)) * e.abs_sum);
+            const bool pok = within_f64(msvc_dot_f64_precise(n, A64, B64), e.hi, e.lo, gamma64(double(n)) * e.abs_sum);
+            const bool fok = within_f64(msvc_dot_f64_fast(n, A64, B64), e.hi, e.lo, gamma64(double(n)) * e.abs_sum);
+            run_case({"dot_f64", set, n, 16.0 * double(n), 2.0 * double(n), "FLP", samples, warmup,
+                      [&, n] { g_sink_f = float(f64_of(gcall(p_dot64, {GA::u64(n), GA::region(A64, n, 32), GA::region(B64, n, 32)}).value_or(GenericResult{}))); },
+                      [&, n] { g_sink_f = float(msvc_dot_f64_precise(n, A64, B64)); }, [&, n] { g_sink_f = float(msvc_dot_f64_fast(n, A64, B64)); },
+                      [&] { g_sink_f = float(f64_of(gcall(p_dot64, {GA::u64(0), GA::region(A64, 0, 32), GA::region(B64, 0, 32)}).value_or(GenericResult{}))); },
+                      jok, pok, fok, "jot gamma_f64(N/16+8), msvc gamma_f64(N)"});
+        }
+        // norm_l2_f64: L2 256 KiB (N = 32768)
+        {
+            const uint64_t n = 32768;
+            for (uint64_t i = 0; i < n; ++i) A64[i] = uniform_pm1_d();
+            DD s;
+            for (uint64_t i = 0; i < n; ++i) s.add_product(A64[i], A64[i]);
+            const double rh = std::sqrt(s.hi), rl = (std::fma(-rh, rh, s.hi) + s.lo) / (2 * rh);
+            auto r = gcall(p_norm, {GA::u64(n), GA::region(A64, n, 32)});
+            const bool jok = r && within_f64(f64_of(*r), rh, rl, gamma64(double((n + 15) / 16 + 9)) * rh);
+            const bool pok = within_f64(msvc_norm_l2_f64_precise(n, A64), rh, rl, gamma64(double(n + 2)) * rh);
+            const bool fok = within_f64(msvc_norm_l2_f64_fast(n, A64), rh, rl, gamma64(double(n + 2)) * rh);
+            run_case({"norm_l2_f64", "L2_256KiB", n, 8.0 * double(n), 2.0 * double(n), "FLP", 801, 10,
+                      [&, n] { g_sink_f = float(f64_of(gcall(p_norm, {GA::u64(n), GA::region(A64, n, 32)}).value_or(GenericResult{}))); },
+                      [&, n] { g_sink_f = float(msvc_norm_l2_f64_precise(n, A64)); }, [&, n] { g_sink_f = float(msvc_norm_l2_f64_fast(n, A64)); },
+                      [&] { g_sink_f = float(f64_of(gcall(p_norm, {GA::u64(0), GA::region(A64, 0, 32)}).value_or(GenericResult{}))); }, jok, pok,
+                      fok, "jot gamma_f64(N/16+9), msvc gamma_f64(N+2)"});
+        }
+        // vec3_scale_aos: L2 256 KiB (N = 21845 x 12 B64), in place; timed with s = -1 (exact sign flip, no drift)
+        {
+            const uint64_t n = 21845;
+            fill_vec3(n, false);
+            const float s = 0.75f, ax = 0.5f, ay = -0.25f, az = 0.125f;
+            const float want = vec3_ref(n, s, ax, ay, az, vref);
+            auto v_exact = [&] {
+                for (uint64_t i = 0; i < n; ++i) {
+                    if (fbits(V[i].x) != fbits(vref[i].x) || fbits(V[i].y) != fbits(vref[i].y) || fbits(V[i].z) != fbits(vref[i].z)) return false;
+                }
+                return true;
+            };
+            std::memcpy(V, V0, n * sizeof(HostVec3));
+            auto r = gcall(p_vec3, {GA::u64(n), GA::region_mut(V, n, 4), GA::f32(s), GA::f32(ax), GA::f32(ay), GA::f32(az)});
+            const bool jok = r && fbits(f32_of(*r)) == fbits(want) && v_exact();
+            std::memcpy(V, V0, n * sizeof(HostVec3));
+            const bool pok = fbits(msvc_vec3_scale_aos(n, V, s, ax, ay, az)) == fbits(want) && v_exact();
+            std::memcpy(V, V0, n * sizeof(HostVec3));
+            const float fast = msvc_vec3_scale_aos_fast(n, V, s, ax, ay, az);
+            double asum = 0;
+            for (const auto& v : vref) asum += std::abs(double(v.x) * ax) + std::abs(double(v.y) * ay) + std::abs(double(v.z) * az);
+            const bool fok = v_exact() && std::abs(double(fast) - double(want)) <= 2 * gamma_k(double(n + 3)) * asum;
+            std::memcpy(V, V0, n * sizeof(HostVec3));
+            run_case({"vec3_scale_aos", "L2_256KiB", n, 24.0 * double(n), double(n), "elt", 801, 10,
+                      [&, n] {
+                          g_sink_f = f32_of(gcall(p_vec3, {GA::u64(n), GA::region_mut(V, n, 4), GA::f32(-1.0f), GA::f32(ax), GA::f32(ay), GA::f32(az)})
+                                                 .value_or(GenericResult{}));
+                      },
+                      [&, n] { g_sink_f = msvc_vec3_scale_aos(n, V, -1.0f, ax, ay, az); },
+                      [&, n] { g_sink_f = msvc_vec3_scale_aos_fast(n, V, -1.0f, ax, ay, az); },
+                      [&] {
+                          g_sink_f = f32_of(gcall(p_vec3, {GA::u64(0), GA::region_mut(V, 0, 4), GA::f32(-1.0f), GA::f32(ax),
+                                                            GA::f32(ay), GA::f32(az)})
+                                                 .value_or(GenericResult{}));
+                      },
+                      jok, pok, fok, "jot + msvc_prec bit-exact (fma order), V' bit-exact; fast within 2 gamma(N+3)"});
+        }
+        // fnv1a_hash_u8: L1 4 KiB (N = 4096); integer, so precise == fast (one MSVC baseline)
+        {
+            const uint64_t n = 4096;
+            const uint64_t want = msvc_fnv1a_u8(n, U8);
+            auto r = gcall(p_fnv, {GA::u64(n), GA::region(U8, n, 1)});
+            const bool jok = r && r->gpr_bits == want;
+            run_case({"fnv1a_hash_u8", "L1_4KiB", n, double(n), double(n), "elt", 4001, 50,
+                      [&, n] { g_sink_u = gcall(p_fnv, {GA::u64(n), GA::region(U8, n, 1)}).value_or(GenericResult{}).gpr_bits; },
+                      [&, n] { g_sink_u = msvc_fnv1a_u8(n, U8); }, {},
+                      [&] { g_sink_u = gcall(p_fnv, {GA::u64(0), GA::region(U8, 0, 1)}).value_or(GenericResult{}).gpr_bits; },
+                      jok, true, true, "exact u64 (mod 2^64)"});
+        }
+        // result_sum_enum: L2 256 KiB (N = 16384 x 16 B64); finite garbage in Skip payloads (fast-math safe)
+        {
+            const uint64_t n = 16384;
+            fill_enum(n, false);
+            const double want = enum_ref(n);
+            double asum = 0;
+            for (uint64_t i = 0; i < n; ++i) asum += E[i].tag == 0 ? std::abs(E[i].val) : 0.0;
+            const HostEvalItem* Ec = E;
+            auto r = gcall(p_enum, {GA::u64(n), GA::region(Ec, n, 8)});
+            const bool jok = r && dbits(f64_of(*r)) == dbits(want);
+            const bool pok = dbits(msvc_result_sum_enum(n, Ec)) == dbits(want);
+            const bool fok = std::abs(msvc_result_sum_enum_fast(n, Ec) - want) <= gamma64(double(n)) * asum * (1 + 1e-9);
+            run_case({"result_sum_enum", "L2_256KiB", n, 16.0 * double(n), double(n), "elt", 801, 10,
+                      [&, n] { g_sink_f = float(f64_of(gcall(p_enum, {GA::u64(n), GA::region(Ec, n, 8)}).value_or(GenericResult{}))); },
+                      [&, n] { g_sink_f = float(msvc_result_sum_enum(n, Ec)); }, [&, n] { g_sink_f = float(msvc_result_sum_enum_fast(n, Ec)); },
+                      [&] { g_sink_f = float(f64_of(gcall(p_enum, {GA::u64(0), GA::region(Ec, 0, 8)}).value_or(GenericResult{}))); },
+                      jok, pok, fok, "jot + msvc_prec bit-exact (sequential), fast gamma_f64(N)"});
+        }
+        say("   (x prec / x fast = MSVC median / jot median, > 1 means jot is faster; work/cyc = jot FLOP or elements per core cycle;");
+        say("    MSVC /O2 /Oi /arch:AVX2: prec = /fp:precise, fast = /fp:fast + fp_contract(on); vec3 baselines use the same fma as @wave)");
+    }
+    all_ok &= p21_ok;
+
     // ---------------- Phase 2: ARM64 NEON cross-ISA (compile -> ARM64 TCB -> emulator) ----------------
     JArr arm_json;
     size_t arm_verified = 0;
@@ -2628,13 +3225,14 @@ int cmd_bench(const std::filesystem::path& examples, bool json) {
         }
         units.add(unit_json(gemm, "gemm_micro_6x16_f32", "gemm", "jot gemm_micro_6x16_f32 (6x16 AVX2/FMA, abi.spill_frame)"));
         units.add(unit_json(aot, "axpy_f32_aot", "aot_nt", "jot axpy_f32_aot (AOT L1 / prefetch / vmovntps DRAM streaming + sfence)"));
+        for (const auto& g : N21) units.add(unit_json(g.P, g.key, "phase2_1", std::format("jot {} (generic @wave, ffi_call_wave_generic)", g.key)));
         uint64_t certified = 0;
         for (const auto& [P, h] : hybrid) certified += P->ok() ? 1 : 0;
         JObj doc;
         doc.add("schema", jstr("jot.bench/1"))
             .add("tool", jstr("jot bench"))
             .add("milestone", jstr("0.1.1"))
-            .add("phase", jstr("2.2C"))
+            .add("phase", jstr("2.1C"))
             .add("target", jstr(kHostSiliconTarget))
             .add("host", JObj()
                              .add("cpu_brand", jstr(cpu_brand()))
@@ -2723,6 +3321,21 @@ int cmd_bench(const std::filesystem::path& examples, bool json) {
                                .add("sizes", aot_json.str())
                                .add("passed", jbool(aot_all_ok))
                                .str())
+            .add("phase2_1", JObj()
+                                 .add("slice", jstr("phase2.1C"))
+                                 .add("type_system", jstr("@type struct / enum layouts (jot_types.hpp), f64 / u8 / u64 scalars, v<4,f64>"))
+                                 .add("gate", jstr("ffi_call_wave_generic (IrContract-derived: arity, kinds, layout elem sizes, align, lengths, disjoint, FTZ/DAZ)"))
+                                 .add("hybrid_schema", jstr(kHybridVerifierSchema))
+                                 .add("units", p21_units_json.str())
+                                 .add("checks", jnum(uint64_t(p21_checks_total)))
+                                 .add("failed", jnum(uint64_t(p21_fails_total)))
+                                 .add("baselines", jstr("msvc /O2 /Oi /arch:AVX2: precise = /fp:precise (strict sequential); fast = /fp:fast + "
+                                                        "fp_contract(on); fnv1a is integer-only (one baseline); vec3 uses the @wave fma order"))
+                                 .add("timing", jstr("block-interleaved lfence;rdtscp medians; jot timed through the gate on every call, "
+                                                     "gate_n0_ns = gate + call at N=0 on the same (mapped) regions; NULL N=0 calls are only checked, not timed: masked-off vmaskmovpd lanes at an unmapped address take a fault-suppression microcode assist"))
+                                 .add("benchmarks", p21_bench_json.str())
+                                 .add("passed", jbool(p21_ok))
+                                 .str())
             .add("multicore", mc_json.str())
             .add("arm64_cross_isa", JObj()
                                         .add("target", jstr(kArm64Target))

@@ -35,7 +35,7 @@ $Obj = Join-Path $env:TEMP ("jot_build_" + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Force $Obj | Out-Null
 
 $CommonFlags = @('/nologo', '/std:c++latest', '/O2', '/Oi', '/arch:AVX2', '/EHsc', '/W4', '/WX',
-                 '/permissive-', '/utf-8', '/Zc:__cplusplus', "/Fo$Obj\", "/I$(Join-Path $Root 'src')")
+                 '/permissive-', '/utf-8', '/Zc:__cplusplus', '/bigobj', "/Fo$Obj\", "/I$(Join-Path $Root 'src')")
 $LinkFlags   = @('/link', '/INCREMENTAL:NO', '/DEBUG:NONE', '/NOLOGO')
 
 function Invoke-Build([string]$Source, [string]$Exe) {
