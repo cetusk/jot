@@ -21,7 +21,7 @@
 //   jot probe [--json]       Live Silicon Physics Auto-Prober on a pinned P-core: CPUID topology /
 //                            caches / ISA, verified FMA latency / throughput / load-bandwidth probes,
 //                            derived GEMM blocking (mc, kc, nc).
-//   jot view <file.jots> [--arch x86_64|arm64|both] [--format text|md|json] [--no-hybrid] [--no-emu]
+//   jot view <file.jots> [--markdown|--json] [--arch x86_64|arm64|both] [--format text|md|json] [--no-hybrid] [--no-emu]
 //                            Phase 2 Human-View Projector (one-way audit view, never consumed by the
 //                            build): badges, decompiled C++23, register live ranges, port / roofline
 //                            model, Silicon Provenance table, x86-64 vs ARM64 cross-ISA diff.
@@ -34,6 +34,11 @@
 //                            fnv1a_hash_u8 / result_sum_enum (@type enum) certified + hybrid-verified
 //                            (16/16 units, schema JOT-HYBRID/5), executed through ffi_call_wave_generic
 //                            over edge sizes + gate negatives, and timed vs MSVC precise / fast ("phase2_1").
+//   Phase 2.2 (Slice 2.2C) bench extensions: binary_search_u64 (wave.while / wave.if), eval_bytecode_switch
+//                            (wave.switch + checked sdiv / srem), multi_acc_spill_f64 (abi.spill_frame(auto)) and
+//                            modular_hash_pipeline (@module + @fn + call.direct) certified (JOT-CERT/5) + hybrid-verified
+//                            (20/20 units, schema JOT-HYBRID/6), W^X loaded, edge-case checked through ffi_call_wave_generic
+//                            and timed block-interleaved vs MSVC exact C++ reference semantics ("phase2_2").
 #include "jot_arm64_encoder.hpp"
 #include "jot_cache.hpp"
 #include "jot_hybrid_verify.hpp"
@@ -181,6 +186,90 @@ __declspec(noinline) static void msvc_gemm_precise(size_t M, size_t N, size_t K,
             for (size_t j = 0; j < N; ++j) c[j] += a * b[j];
         }
     }
+}
+#pragma float_control(pop)
+
+// Phase 2.2 host mirrors of the verified @type layouts (examples/eval_bytecode_switch.jots ByteOp,
+// examples/modular_hash_pipeline.jots Packet).
+struct HostByteOp {
+    uint32_t op;
+    uint32_t pad;
+    int64_t arg;
+};
+static_assert(sizeof(HostByteOp) == 16 && alignof(HostByteOp) == 8 && offsetof(HostByteOp, pad) == 4 && offsetof(HostByteOp, arg) == 8);
+struct HostPacket {
+    uint32_t id;
+    uint32_t len;
+    uint64_t payload;
+};
+static_assert(sizeof(HostPacket) == 16 && alignof(HostPacket) == 8 && offsetof(HostPacket, len) == 4 && offsetof(HostPacket, payload) == 8);
+static __forceinline double fma_sd(double a, double b, double c) {
+    return _mm_cvtsd_f64(_mm_fmadd_sd(_mm_set_sd(a), _mm_set_sd(b), _mm_set_sd(c)));
+}
+inline constexpr double kMomentCoef[10] = {1.0, 0.5, 0.25, 2.0, -1.0, 0.75, 1.5, -0.5, 3.0, 0.125};
+
+#pragma float_control(precise, on, push)
+// Phase 2.2 baselines: the exact C++ reference semantics of each contract (MSVC /O2 /Oi /arch:AVX2, /fp:precise).
+// Lower-bound binary search: first index of key in a sorted array, u64_max when absent.
+__declspec(noinline) static uint64_t msvc_binary_search_u64(uint64_t n, const uint64_t* __restrict a, uint64_t key) {
+    uint64_t lo = 0, hi = n;
+    while (lo < hi) {
+        const uint64_t mid = lo + ((hi - lo) >> 1);
+        if (a[mid] < key) lo = mid + 1;
+        else hi = mid;
+    }
+    return lo < n && a[lo] == key ? lo : ~uint64_t(0);
+}
+// Bytecode interpreter: switch dispatch with #DE-free checked signed division (fallbacks acc / 0).
+__declspec(noinline) static int64_t msvc_eval_bytecode(uint64_t n, const HostByteOp* __restrict ops, int64_t seed) {
+    uint64_t acc = uint64_t(seed);
+    for (uint64_t i = 0; i < n; ++i) {
+        const uint64_t arg = uint64_t(ops[i].arg);
+        const int64_t a = int64_t(acc), b = ops[i].arg;
+        const bool div_ok = b != 0 && !(a == std::numeric_limits<int64_t>::min() && b == -1);
+        switch (ops[i].op) {
+            case 0: acc += arg; break;
+            case 1: acc -= arg; break;
+            case 2: acc *= arg; break;
+            case 3: acc = div_ok ? uint64_t(a / b) : acc; break;
+            case 4: acc = div_ok ? uint64_t(a % b) : 0; break;
+            default: acc ^= arg; break;
+        }
+    }
+    return int64_t(acc);
+}
+static __forceinline uint64_t mix_u64_ref(uint64_t x, uint64_t k) {
+    const uint64_t b = (x ^ k) * 11400714819323198485ull;
+    return b ^ (b >> 29);
+}
+// Modular hash: h ^= mix(mix(payload, seed), id | len << 32) over every packet.
+__declspec(noinline) static uint64_t msvc_modular_hash(uint64_t n, const HostPacket* __restrict p, uint64_t seed) {
+    uint64_t h = 0;
+    for (uint64_t i = 0; i < n; ++i) h ^= mix_u64_ref(mix_u64_ref(p[i].payload, seed), uint64_t(p[i].id) | (uint64_t(p[i].len) << 32));
+    return h;
+}
+// 10 weighted moments Out[k] = sum(c[k] * S[k mod 4][i]) in the @wave evaluation order (4 lanes per moment, fused
+// multiply-adds, zero-filled tail lanes, (l0 + l2) + (l1 + l3) lane reduction, left-to-right moment sum).
+__declspec(noinline) static double msvc_multi_acc_f64(uint64_t n, const double* __restrict x, const double* __restrict y, const double* __restrict z,
+                                                      const double* __restrict w, double* __restrict out) {
+    const double* s[4] = {x, y, z, w};
+    double acc[10][4] = {};
+    const uint64_t n4 = n & ~uint64_t(3);
+    for (uint64_t i = 0; i < n4; i += 4) {
+        for (int k = 0; k < 10; ++k) {
+            for (int l = 0; l < 4; ++l) acc[k][l] = fma_sd(s[k & 3][i + uint64_t(l)], kMomentCoef[k], acc[k][l]);
+        }
+    }
+    for (int k = 0; k < 10; ++k) {
+        for (int l = 0; l < 4; ++l) acc[k][l] = fma_sd(n4 + uint64_t(l) < n ? s[k & 3][n4 + uint64_t(l)] : 0.0, kMomentCoef[k], acc[k][l]);
+    }
+    double r = 0.0;
+    for (int k = 0; k < 10; ++k) {
+        const double sk = (acc[k][0] + acc[k][2]) + (acc[k][1] + acc[k][3]);
+        out[k] = sk;
+        r = k == 0 ? sk : r + sk;
+    }
+    return r;
 }
 #pragma float_control(pop)
 
@@ -332,6 +421,12 @@ struct Pipeline {
     Digest merkle{};
     IrCheckResult irc;
     CompiledKernel kernel;
+    // Phase 2.2: the verified function layout of an @module (entry + @fn spans) and per-function frame / stack
+    // statistics, as emitted by the untrusted wave compiler. certify_unit re-verifies every span; an empty list
+    // is a single-function unit.
+    std::vector<FunctionSpan> fn_spans;
+    std::vector<wave::FnStats> fns;
+    uint32_t call_depth = 0, call_stack_bytes = 0;
     VerificationCertificate cert;
     size_t provenance_matched = 0;
     size_t mnemonic_agree = 0;
@@ -402,17 +497,45 @@ std::expected<Pipeline, std::string> run_pipeline(const std::filesystem::path& p
     }
 
     // ---- untrusted encoder -------------------------------------------------------------
-    auto k = compile_unit(P.ir);
-    if (!k) return std::unexpected(std::format("encoder: {}", k.error()));
-    P.kernel = std::move(*k);
+    // uop.lower(wave_ssa) units go straight to the wave compiler, which also reports the function spans of an
+    // @module (passed to certify_unit, the hybrid verifier and the proof cache); everything else (templates,
+    // malformed @silicon) goes through compile_unit.
+    size_t n_lower = 0, n_tmpl = 0;
+    if (const Directive* si = P.ir.find("silicon")) {
+        for (const Stmt& s : si->body) {
+            n_lower += s.head.starts_with("uop.lower(");
+            n_tmpl += s.head.starts_with("uop.template(");
+        }
+    }
+    if (n_lower == 1 && n_tmpl == 0 && P.ir.find("unit")) {
+        auto cu = compile_wave_unit(P.ir);
+        if (!cu) return std::unexpected(std::format("encoder: wave compiler: {}", cu.error()));
+        P.kernel = std::move(cu->kernel);
+        P.fn_spans = std::move(cu->fn_spans);
+        P.fns = std::move(cu->fns);
+        P.call_depth = cu->call_depth;
+        P.call_stack_bytes = cu->call_stack_bytes;
+    } else {
+        auto k = compile_unit(P.ir);
+        if (!k) return std::unexpected(std::format("encoder: {}", k.error()));
+        P.kernel = std::move(*k);
+    }
     P.steps.push_back(std::format("[encode]      template={}  code={} B  hot loop @0x{:04x} ({} B, {}B-aligned: {})",
                                   P.kernel.template_name, P.kernel.code.size(), P.kernel.hot_loop_offset,
                                   P.kernel.hot_loop_bytes, 64, P.kernel.hot_loop_offset % 64 == 0 ? "yes" : "no"));
 
     // ---- Minimal TCB: machine code -------------------------------------------------------
-    P.cert = certify_unit(P.ir, P.kernel.code);
+    P.cert = certify_unit(P.ir, P.kernel.code, P.fn_spans);
     P.steps.push_back(std::format("[tcb.x64]     {}  insts={}  diagnostics={}", P.cert.verified ? "VERIFIED" : "REJECTED",
                                   P.cert.inst_count, P.cert.diagnostics.size()));
+    if (P.fn_spans.size() > 1 || P.cert.uses_spill_frame) {
+        std::string spans;
+        for (const FunctionSpan& sp : P.cert.fn_spans) spans += std::format(" {}@0x{:04x}+{}", sp.name, sp.offset, sp.size);
+        P.steps.push_back(std::format("[tcb.frame]   spill_frame={} saved_gprs=0x{:04x} saved_xmms=0x{:04x} frame={} B | call_graph depth={} max_stack={} B |"
+                                      " spans:{}",
+                                      P.cert.uses_spill_frame ? "yes" : "no", P.cert.saved_gprs, P.cert.saved_xmms, P.cert.frame_bytes,
+                                      P.cert.call_graph_depth, P.cert.call_graph_max_stack, spans.empty() ? " (entry only)" : spans));
+    }
 
     // ---- provenance cross-check: encoder PCs == independently decoded boundaries ----------
     std::set<size_t> tcb_pcs, prov_pcs;
@@ -601,7 +724,7 @@ HybridRun run_hybrid(const Pipeline& P, const CacheOptions& opt) {
     // abi.spill_frame, register / mutability binding) so a spill-frame blob can never stand in for
     // a leaf IR unit (or vice versa), even if every digest inside the blob is self-consistent.
     const bool cert_bound = e && [&] {
-        const VerificationCertificate fresh = certify_unit(P.ir, e->code);
+        const VerificationCertificate fresh = certify_unit(P.ir, e->code, P.fn_spans);
         return fresh.verified && fresh.cert_digest == e->cert.cert_digest;
     }();
     if (e && cert_bound && e->code == P.kernel.code && e->cert.cert_digest == P.cert.cert_digest) {
@@ -748,7 +871,7 @@ int cmd_verify(const std::filesystem::path& path, bool json, const CacheOptions&
 void print_usage(FILE* f) {
     std::println(f, "usage: jot verify <file.jots> [--json] [--cache-dir <dir>] [--cache-max-bytes <n>] [--no-cache]");
     std::println(f, "       jot probe [--json]");
-    std::println(f, "       jot view <file.jots> [--arch x86_64|arm64|both] [--format text|md|json] [--no-hybrid] [--no-emu]");
+    std::println(f, "       jot view <file.jots> [--markdown | --json] [--arch x86_64|arm64|both] [--format text|md|json] [--no-hybrid] [--no-emu]");
     std::println(f, "       jot bench [examples-dir] [--json]");
 }
 
@@ -777,6 +900,8 @@ int cmd_view(const std::vector<std::string>& args, bool json) {
                 else if (v == "json") fmt = ProjectFormat::Json;
                 else bad = true;
             }
+        } else if (a == "--markdown" || a == "--md") {
+            fmt = ProjectFormat::Markdown;
         } else if (a == "--no-hybrid") {
             opt.run_hybrid = false;
         } else if (a == "--no-emu") {
@@ -1344,6 +1469,24 @@ int cmd_bench(const std::filesystem::path& examples, bool json) {
     P21Unit& p_vec3 = N21[2];
     P21Unit& p_fnv = N21[3];
     P21Unit& p_enum = N21[4];
+    // Phase 2.2: structured control flow, checked division, automatic spill frames and @module units.
+    struct P22Unit {
+        const char* file;
+        const char* key;
+        const char* construct;
+        Pipeline P;
+        ExecutableUnit u;
+    };
+    P22Unit N22[] = {
+        {"binary_search_u64.jots", "binary_search_u64", "wave.while + wave.if / wave.else", {}, {}},
+        {"eval_bytecode_switch.jots", "eval_bytecode_switch", "wave.switch + sdiv.checked / srem.checked", {}, {}},
+        {"multi_acc_spill_f64.jots", "multi_acc_spill_f64", "abi.spill_frame(auto) + YMM scratch spills", {}, {}},
+        {"modular_hash_pipeline.jots", "modular_hash_pipeline", "@module + @fn + call.direct", {}, {}},
+    };
+    P22Unit& p_bs = N22[0];
+    P22Unit& p_sw = N22[1];
+    P22Unit& p_ma = N22[2];
+    P22Unit& p_mh = N22[3];
     {
         auto d = run_pipeline(examples / "dot_f32.jots");
         if (!d) return say("  dot_f32.jots: {}", d.error()), 2;
@@ -1387,12 +1530,24 @@ int cmd_bench(const std::filesystem::path& examples, bool json) {
                        2;
             }
         }
+        for (auto& q : N22) {
+            auto f = run_pipeline(examples / q.file);
+            if (!f) return say("  {}: {}", q.file, f.error()), 2;
+            q.P = std::move(*f);
+            if (q.P.irc.contract.lowering != "wave_ssa" || !q.P.irc.contract.uop_template.empty() ||
+                q.P.kernel.abi != abi::KernelAbi::WaveGeneric) {
+                return say("  {}: expected a template-free uop.lower(wave_ssa) WaveGeneric unit (got ABI '{}')", q.file,
+                           abi::abi_name(q.P.kernel.abi)),
+                       2;
+            }
+        }
         std::vector<const Pipeline*> all{&dot};
         for (auto& v : F) all.push_back(&v.P);
         for (auto& w : W) all.push_back(&w.P);
         all.push_back(&gemm);
         all.push_back(&aot);
         for (auto& q : N21) all.push_back(&q.P);
+        for (auto& q : N22) all.push_back(&q.P);
         for (const Pipeline* P : all) {
             say("  [certify] {:<18} {}  code={:>4} B insts={:>3} sha256={}..  template={}", P->kernel.unit_name,
                 P->ok() ? "VERIFIED" : "REJECTED", P->cert.code_size, P->cert.inst_count,
@@ -1438,6 +1593,11 @@ int cmd_bench(const std::filesystem::path& examples, bool json) {
             if (!qu) return say("  load {}: {}", q.file, qu.error()), 2;
             q.u = std::move(*qu);
         }
+        for (auto& q : N22) {
+            auto qu = load_verified(q.P);
+            if (!qu) return say("  load {}: {}", q.file, qu.error()), 2;
+            q.u = std::move(*qu);
+        }
         say("  [regime]  axpy_f32_aot {} = {}", aot.kernel.template_name, aot.kernel.regime_plan);
         // Runtime clock probe: also generated by the untrusted encoder, also TCB-certified.
         const CompiledKernel probe = templates::probe_add_chain();
@@ -1447,8 +1607,8 @@ int cmd_bench(const std::filesystem::path& examples, bool json) {
         if (!pu) return say("  load probe: {}", pu.error()), 2;
         probe_u = std::move(*pu);
         say("  [load]    W^X mapped (RW -> RX): dot_f32 + {} filter_gt_f32 lowerings + {} template-free @wave units + axpy_f32_aot + "
-            "{} Phase 2.1 generic units + clock probe ({} units certified + 3-tier hybrid VERIFIED)",
-            std::size(F), std::size(W), std::size(N21), all.size());
+            "{} Phase 2.1 generic units + {} Phase 2.2 units + clock probe ({} units certified (JOT-CERT/5) + 3-tier hybrid VERIFIED ({}))",
+            std::size(F), std::size(W), std::size(N21), std::size(N22), all.size(), kHybridVerifierSchema.substr(0, kHybridVerifierSchema.find(' ')));
     }
 
     auto pin = PcorePinGuard::pin();
@@ -2790,6 +2950,457 @@ int cmd_bench(const std::filesystem::path& examples, bool json) {
     }
     all_ok &= p21_ok;
 
+    // ---------------- Phase 2.2: wave.while / wave.if / wave.switch, checked division, auto spill frames, @module ----------------
+    // Every call goes through ffi_call_wave_generic (spill-frame / call-graph units share the KernelCtx entry; the gate
+    // re-checks the certificate's frame and function count against the authenticated IrContract).
+    JArr p22_units_json, p22_bench_json;
+    bool p22_ok = true;
+    size_t p22_checks_total = 0, p22_fails_total = 0;
+    {
+        struct AlignedBytes {
+            unsigned char* base = nullptr;
+            unsigned char* p = nullptr;
+            AlignedBytes(size_t bytes, size_t skew) {
+                base = static_cast<unsigned char*>(_aligned_malloc(bytes + skew, 64));
+                p = base ? base + skew : nullptr;
+            }
+            AlignedBytes(const AlignedBytes&) = delete;
+            AlignedBytes& operator=(const AlignedBytes&) = delete;
+            ~AlignedBytes() { _aligned_free(base); }
+        };
+        constexpr uint64_t kMaxN22 = 1u << 16;
+        constexpr size_t kBytes = size_t(kMaxN22 + 64) * 16;
+        AlignedBytes bA(kBytes, 0), bOps(kBytes, 1024), bPk(kBytes, 2048), bX(kBytes, 0), bY(kBytes, 64), bZ(kBytes, 128), bW(kBytes, 192), bOut(4096, 320);
+        if (!bA.p || !bOps.p || !bPk.p || !bX.p || !bY.p || !bZ.p || !bW.p || !bOut.p) return say("  phase2_2: buffer allocation failed"), 2;
+        uint64_t* const A22 = reinterpret_cast<uint64_t*>(bA.p);
+        HostByteOp* const Ops = reinterpret_cast<HostByteOp*>(bOps.p);
+        HostPacket* const Pk = reinterpret_cast<HostPacket*>(bPk.p);
+        double* const X = reinterpret_cast<double*>(bX.p);
+        double* const Y = reinterpret_cast<double*>(bY.p);
+        double* const Z = reinterpret_cast<double*>(bZ.p);
+        double* const Wd = reinterpret_cast<double*>(bW.p);
+        double* const Out = reinterpret_cast<double*>(bOut.p);
+
+        using GA = GenericArg;
+        auto gcall = [](const P22Unit& g, std::initializer_list<GA> a) {
+            return ffi_call_wave_generic(g.u, g.P.irc.contract, std::span<const GA>(a.begin(), a.size()));
+        };
+        auto f64_of = [](const GenericResult& r) { return std::bit_cast<double>(r.xmm0_bits); };
+        auto dbits = [](double d) { return std::bit_cast<uint64_t>(d); };
+        auto bs_call = [&](uint64_t n, const uint64_t* a, uint64_t key) { return gcall(p_bs, {GA::u64(n), GA::region(a, n, 8), GA::u64(key)}); };
+        auto sw_call = [&](uint64_t n, const HostByteOp* o, int64_t seed) {
+            return gcall(p_sw, {GA::u64(n), GA::region_bytes(o, sizeof(HostByteOp), n, false, 8), GA::i64(seed)});
+        };
+        auto ma_call = [&](uint64_t n, double* out) {
+            return gcall(p_ma, {GA::u64(n), GA::region(static_cast<const double*>(X), n, 32), GA::region(static_cast<const double*>(Y), n, 32),
+                                GA::region(static_cast<const double*>(Z), n, 32), GA::region(static_cast<const double*>(Wd), n, 32), GA::region_mut(out, 10, 8)});
+        };
+        auto mh_call = [&](uint64_t n, const HostPacket* p, uint64_t seed) {
+            return gcall(p_mh, {GA::u64(n), GA::region_bytes(p, sizeof(HostPacket), n, false, 8), GA::u64(seed)});
+        };
+
+        struct UnitStat {
+            size_t checks = 0, fails = 0, sizes = 0, negatives = 0, edges = 0;
+        };
+        UnitStat st22[std::size(N22)];
+        auto expect = [&](size_t u, bool cond, const std::string& what) {
+            ++st22[u].checks;
+            if (!cond) {
+                ++st22[u].fails;
+                if (st22[u].fails <= 5) say("    FAIL [{}]: {}", N22[u].key, what);
+            }
+        };
+        auto reject = [&](size_t u, const std::expected<GenericResult, std::string>& r, const char* what) {
+            ++st22[u].negatives;
+            expect(u, !r.has_value(), std::format("gate must reject: {}", what));
+        };
+        std::vector<uint64_t> sizes;
+        for (uint64_t n = 0; n <= 72; ++n) sizes.push_back(n);
+        for (uint64_t n : {127ull, 128ull, 129ull, 255ull, 256ull, 257ull, 1023ull, 1024ull, 1025ull, 4093ull, 4096ull, 4097ull}) sizes.push_back(n);
+        constexpr int64_t kMin = std::numeric_limits<int64_t>::min(), kMax = std::numeric_limits<int64_t>::max();
+
+        // ---- binary_search_u64: sorted arrays with duplicates / gaps, present + absent + extreme keys ----
+        auto fill_sorted = [&](uint64_t n, bool top) {
+            uint64_t v = splitmix64() % 4;
+            for (uint64_t i = 0; i < n; ++i) {
+                v += splitmix64() % 3 == 0 ? 0 : 1 + splitmix64() % 3;  // duplicates and gaps
+                A22[i] = v;
+            }
+            if (top && n) A22[n - 1] = ~uint64_t(0);
+        };
+        auto bs_contract = [&](uint64_t n, uint64_t key, uint64_t r) {  // the @axiom ensures on a sorted array
+            if (r == ~uint64_t(0)) {
+                for (uint64_t i = 0; i < n; ++i) {
+                    if (A22[i] == key) return false;
+                }
+                return true;
+            }
+            if (r >= n || A22[r] != key) return false;
+            return r == 0 || A22[r - 1] < key;
+        };
+        for (int pass = 0; pass < 2; ++pass) {
+            for (uint64_t n : sizes) {
+                ++st22[0].sizes;
+                fill_sorted(n, pass == 1);
+                std::vector<uint64_t> keys{0, 1, ~uint64_t(0), ~uint64_t(0) - 1, splitmix64()};
+                if (n) {
+                    for (uint64_t j : {uint64_t(0), n / 3, n / 2, n - 1, splitmix64() % n}) {
+                        keys.push_back(A22[j]);
+                        keys.push_back(A22[j] + 1);
+                        keys.push_back(A22[j] - 1);
+                    }
+                }
+                for (uint64_t key : keys) {
+                    auto r = bs_call(n, A22, key);
+                    expect(0, r.has_value(), std::format("binary_search gate N={}: {}", n, r ? "" : r.error()));
+                    if (!r) continue;
+                    const uint64_t want = msvc_binary_search_u64(n, A22, key);
+                    expect(0, r->gpr_bits == want, std::format("binary_search N={} key={} got={} want={}", n, key, r->gpr_bits, want));
+                    expect(0, bs_contract(n, key, r->gpr_bits), std::format("binary_search contract N={} key={} got={}", n, key, r->gpr_bits));
+                    ++st22[0].edges;
+                }
+            }
+        }
+        {
+            auto r = bs_call(0, static_cast<const uint64_t*>(nullptr), 5);
+            expect(0, r && r->gpr_bits == ~uint64_t(0), "binary_search N=0 oracle u64_max (NULL region)");
+            fill_sorted(64, false);
+            reject(0, gcall(p_bs, {GA::u64(8), GA::region_bytes(bA.p + 4, 8, 8, false, 4), GA::u64(1)}), "binary_search A22 not 8-byte aligned");
+            reject(0, gcall(p_bs, {GA::u64(9), GA::region(static_cast<const uint64_t*>(A22), 8, 8), GA::u64(1)}), "binary_search A22 shorter than N");
+            reject(0, gcall(p_bs, {GA::u64(8), GA::region(reinterpret_cast<const uint32_t*>(A22), 16, 8), GA::u64(1)}), "binary_search u32 elements for region<u64>");
+            reject(0, gcall(p_bs, {GA::u64(8), GA::region(static_cast<const uint64_t*>(A22), 8, 8)}), "binary_search arity 2 for 3 parameters");
+            reject(0, gcall(p_bs, {GA::f64(8.0), GA::region(static_cast<const uint64_t*>(A22), 8, 8), GA::u64(1)}), "binary_search N passed as f64");
+        }
+
+        // ---- eval_bytecode_switch: every arm, division by zero and INT64_MIN / -1 at every position ----
+        auto fill_ops = [&](uint64_t n, int mode) {
+            static constexpr int64_t kArgs[] = {0, 1, -1, 2, -2, 3, 7, -7, kMin, kMax, kMin + 1};
+            for (uint64_t i = 0; i < n; ++i) {
+                HostByteOp& o = Ops[i];
+                o.op = mode == 0 ? uint32_t(splitmix64() % 8) : splitmix64() % 16 == 0 ? uint32_t(splitmix64()) : uint32_t(splitmix64() % 6);
+                o.pad = uint32_t(splitmix64());
+                const uint64_t r = splitmix64();
+                o.arg = mode == 2 || r % 4 == 0 ? kArgs[splitmix64() % std::size(kArgs)] : int64_t(r) >> (r % 61);
+            }
+        };
+        for (int mode = 0; mode < 3; ++mode) {
+            for (uint64_t n : sizes) {
+                ++st22[1].sizes;
+                fill_ops(n, mode);
+                for (int64_t seed : {int64_t(0), kMin, int64_t(-1), int64_t(splitmix64())}) {
+                    auto r = sw_call(n, Ops, seed);
+                    expect(1, r.has_value(), std::format("switch gate N={}: {}", n, r ? "" : r.error()));
+                    if (!r) continue;
+                    const int64_t want = msvc_eval_bytecode(n, Ops, seed);
+                    expect(1, int64_t(r->gpr_bits) == want, std::format("switch N={} mode={} seed={} got={} want={}", n, mode, seed, int64_t(r->gpr_bits), want));
+                }
+            }
+        }
+        {  // hand-checked edge programs: (op, arg) on seed -> expected
+            struct Edge {
+                uint32_t op;
+                int64_t arg, seed, want;
+            };
+            const Edge edges[] = {
+                {3, 0, 7, 7},         {4, 0, 7, 0},          {3, -1, kMin, kMin},  {4, -1, kMin, 0},    {3, -1, 5, -5},       {4, 3, -7, -1},
+                {3, 2, -7, -3},       {0, kMax, 1, kMin},    {1, 1, kMin, kMax},   {2, kMin, -1, kMin}, {5, -1, 0x0F, ~int64_t(0x0F)},
+                {0xFFFFFFFFu, 1, 2, 3}, {4, kMin, kMin, 0},  {3, kMin, kMin, 1},   {4, 1, kMin, 0},     {3, 1, kMin, kMin},
+            };
+            for (const Edge& e : edges) {
+                Ops[0] = HostByteOp{e.op, 0, e.arg};
+                auto r = sw_call(1, Ops, e.seed);
+                expect(1, r && int64_t(r->gpr_bits) == e.want && msvc_eval_bytecode(1, Ops, e.seed) == e.want,
+                       std::format("switch edge op={} arg={} seed={} want={} got={}", e.op, e.arg, e.seed, e.want, r ? int64_t(r->gpr_bits) : 0));
+                ++st22[1].edges;
+            }
+            auto r = sw_call(0, static_cast<const HostByteOp*>(nullptr), -42);
+            expect(1, r && int64_t(r->gpr_bits) == -42, "switch N=0 oracle seed (NULL region)");
+            fill_ops(16, 0);
+            reject(1, gcall(p_sw, {GA::u64(8), GA::region_bytes(Ops, 12, 8, false, 8), GA::i64(0)}), "switch 12-byte elements for the 16-byte ByteOp layout");
+            reject(1, gcall(p_sw, {GA::u64(9), GA::region_bytes(Ops, 16, 8, false, 8), GA::i64(0)}), "switch Ops shorter than N");
+            reject(1, gcall(p_sw, {GA::u64(4), GA::region_bytes(bOps.p + 4, 16, 4, false, 4), GA::i64(0)}), "switch Ops not 8-byte aligned");
+            reject(1, gcall(p_sw, {GA::u64(4), GA::region_bytes(Ops, 16, 4, false, 8)}), "switch arity 2 for 3 parameters");
+        }
+
+        // ---- multi_acc_spill_f64: 10 moments bit-exact (Out and result), Out canaries, N = 0 oracle ----
+        auto fill_f64 = [&](uint64_t n, bool specials) {
+            for (uint64_t i = 0; i < n + 8; ++i) {
+                X[i] = uniform_pm1_d();
+                Y[i] = uniform_pm1_d() * 4.0;
+                Z[i] = uniform_pm1_d() * 0.25;
+                Wd[i] = uniform_pm1_d() * std::ldexp(1.0, int(splitmix64() % 21) - 10);
+            }
+            if (specials && n > 8) {
+                X[1] = -0.0;
+                Y[2] = std::numeric_limits<double>::denorm_min();
+                Z[3] = -std::numeric_limits<double>::denorm_min();
+                Wd[4] = 0.0;
+                X[n - 1] = 1e300;
+                Y[n - 2] = -1e-300;
+            }
+        };
+        double ref_out[10];
+        for (int pass = 0; pass < 2; ++pass) {
+            for (uint64_t n : sizes) {
+                ++st22[2].sizes;
+                fill_f64(n, pass == 1);
+                for (int k = 0; k < 16; ++k) Out[k] = std::bit_cast<double>(0x7FF4DEADBEEF0000ull + uint64_t(k));  // canaries
+                auto r = ma_call(n, Out);
+                expect(2, r.has_value(), std::format("multi_acc gate N={}: {}", n, r ? "" : r.error()));
+                if (!r) continue;
+                const double want = msvc_multi_acc_f64(n, X, Y, Z, Wd, ref_out);
+                bool out_ok = true;
+                for (int k = 0; k < 10; ++k) out_ok &= dbits(Out[k]) == dbits(ref_out[k]);
+                bool canary = true;
+                for (int k = 10; k < 16; ++k) canary &= dbits(Out[k]) == 0x7FF4DEADBEEF0000ull + uint64_t(k);
+                expect(2, dbits(f64_of(*r)) == dbits(want), std::format("multi_acc result bit-exact N={} got={:a} want={:a}", n, f64_of(*r), want));
+                expect(2, out_ok, std::format("multi_acc Out[0..9] bit-exact N={}", n));
+                expect(2, canary, std::format("multi_acc writes stay inside Out[0..10) N={}", n));
+                if (n == 0) expect(2, dbits(f64_of(*r)) == 0, "multi_acc N=0 oracle +0.0");
+            }
+        }
+        {
+            auto r = gcall(p_ma, {GA::u64(0), GA::region(static_cast<const double*>(nullptr), 0, 32), GA::region(static_cast<const double*>(nullptr), 0, 32),
+                                  GA::region(static_cast<const double*>(nullptr), 0, 32), GA::region(static_cast<const double*>(nullptr), 0, 32),
+                                  GA::region_mut(Out, 10, 8)});
+            expect(2, r && dbits(f64_of(*r)) == 0, "multi_acc N=0 with NULL inputs is +0.0");
+            const double* Xc = X;
+            reject(2, gcall(p_ma, {GA::u64(16), GA::region(Xc, 16, 32), GA::region(Xc, 16, 32), GA::region(static_cast<const double*>(Z), 16, 32),
+                                   GA::region(static_cast<const double*>(Wd), 16, 32), GA::region_mut(Out, 10, 8)}),
+                   "multi_acc overlapping X / Y");
+            reject(2, gcall(p_ma, {GA::u64(16), GA::region(Xc + 1, 16, 8), GA::region(static_cast<const double*>(Y), 16, 32),
+                                   GA::region(static_cast<const double*>(Z), 16, 32), GA::region(static_cast<const double*>(Wd), 16, 32), GA::region_mut(Out, 10, 8)}),
+                   "multi_acc X not 32-byte aligned");
+            reject(2, gcall(p_ma, {GA::u64(16), GA::region(Xc, 16, 32), GA::region(static_cast<const double*>(Y), 16, 32), GA::region(static_cast<const double*>(Z), 16, 32),
+                                   GA::region(static_cast<const double*>(Wd), 16, 32), GA::region_mut(Out, 9, 8)}),
+                   "multi_acc Out shorter than 10 moments");
+            reject(2, gcall(p_ma, {GA::u64(16), GA::region(Xc, 16, 32), GA::region(static_cast<const double*>(Y), 16, 32), GA::region(static_cast<const double*>(Z), 16, 32),
+                                   GA::region(static_cast<const double*>(Wd), 16, 32), GA::region(static_cast<const double*>(Out), 10, 8)}),
+                   "multi_acc read-only region for region_mut Out");
+        }
+
+        // ---- modular_hash_pipeline: @fn mix_u64 / score_packet through direct calls, exact u64 ----
+        auto fill_packets = [&](uint64_t n, bool edge) {
+            for (uint64_t i = 0; i < n; ++i) {
+                Pk[i].id = edge && i % 3 == 0 ? 0xFFFFFFFFu : uint32_t(splitmix64());
+                Pk[i].len = edge && i % 5 == 0 ? 0 : uint32_t(splitmix64());
+                Pk[i].payload = edge && i % 7 == 0 ? ~uint64_t(0) : splitmix64();
+            }
+        };
+        for (int pass = 0; pass < 2; ++pass) {
+            for (uint64_t n : sizes) {
+                ++st22[3].sizes;
+                fill_packets(n, pass == 1);
+                for (uint64_t seed : {uint64_t(0), ~uint64_t(0), splitmix64()}) {
+                    auto r = mh_call(n, Pk, seed);
+                    expect(3, r.has_value(), std::format("modular gate N={}: {}", n, r ? "" : r.error()));
+                    if (!r) continue;
+                    const uint64_t want = msvc_modular_hash(n, Pk, seed);
+                    expect(3, r->gpr_bits == want, std::format("modular N={} seed={} got=0x{:x} want=0x{:x}", n, seed, r->gpr_bits, want));
+                }
+            }
+        }
+        {
+            auto r = mh_call(0, static_cast<const HostPacket*>(nullptr), 7);
+            expect(3, r && r->gpr_bits == 0, "modular N=0 oracle 0 (NULL region)");
+            fill_packets(16, false);
+            reject(3, gcall(p_mh, {GA::u64(9), GA::region_bytes(Pk, 16, 8, false, 8), GA::u64(1)}), "modular P shorter than N");
+            reject(3, gcall(p_mh, {GA::u64(4), GA::region_bytes(bPk.p + 4, 16, 4, false, 4), GA::u64(1)}), "modular P not 8-byte aligned");
+            reject(3, gcall(p_mh, {GA::u64(4), GA::region_bytes(Pk, 8, 4, false, 8), GA::u64(1)}), "modular 8-byte elements for the 16-byte Packet layout");
+            reject(3, gcall(p_mh, {GA::u64(4), GA::region_bytes(Pk, 16, 4, true, 8), GA::u64(1)}), "modular mutable region for read-only P");
+        }
+
+        for (size_t u = 0; u < std::size(N22); ++u) {
+            p22_checks_total += st22[u].checks;
+            p22_fails_total += st22[u].fails;
+        }
+        checks += p22_checks_total;
+        fails += p22_fails_total;
+        p22_ok &= p22_fails_total == 0;
+        say("");
+        say("== phase2_2  control flow / checked division / auto spill frames / @module via ffi_call_wave_generic");
+        for (size_t u = 0; u < std::size(N22); ++u) {
+            const P22Unit& g = N22[u];
+            const HybridVerifyReport& h = hybrid.at(&g.P);
+            std::string spans;
+            for (const FunctionSpan& sp : g.P.cert.fn_spans) spans += std::format("{}{}@0x{:x}+{}", spans.empty() ? "" : " ", sp.name, sp.offset, sp.size);
+            say("   {:<22} code={:>4} B insts={:>3}  TCB {}  hybrid {}  FFI {}/{} checks ({} edge sizes, {} edge cases, {} gate negatives)", g.key,
+                g.P.cert.code_size, g.P.cert.inst_count, g.P.ok() ? "VERIFIED" : "REJECTED", h.verdict(), st22[u].checks - st22[u].fails, st22[u].checks,
+                st22[u].sizes, st22[u].edges, st22[u].negatives);
+            say("   {:<22} frame: spill={} saved_gprs=0x{:04x} saved_xmms=0x{:04x} frame={} B | calls: depth={} max_stack={} B{}", "",
+                g.P.cert.uses_spill_frame ? "auto" : "none", g.P.cert.saved_gprs, g.P.cert.saved_xmms, g.P.cert.frame_bytes, g.P.cert.call_graph_depth,
+                g.P.cert.call_graph_max_stack, spans.empty() ? "" : " | spans: " + spans);
+            JArr spans_json;
+            for (const FunctionSpan& sp : g.P.cert.fn_spans) {
+                spans_json.add(JObj().add("name", jstr(sp.name)).add("offset", jnum(uint64_t(sp.offset))).add("size", jnum(uint64_t(sp.size))).str());
+            }
+            p22_units_json.add(JObj()
+                                   .add("key", jstr(g.key))
+                                   .add("construct", jstr(g.construct))
+                                   .add("file", jstr(g.P.path))
+                                   .add("lowering", jstr(g.P.irc.contract.lowering))
+                                   .add("abi", jstr(abi::abi_name(g.P.kernel.abi)))
+                                   .add("ret_type", jstr(g.P.irc.contract.ret_type))
+                                   .add("code_size", jnum(g.P.cert.code_size))
+                                   .add("inst_count", jnum(g.P.cert.inst_count))
+                                   .add("sha256_code", jstr(to_hex(g.P.cert.sha256_code)))
+                                   .add("cert_digest", jstr(to_hex(g.P.cert.cert_digest)))
+                                   .add("ir_merkle_root", jstr(to_hex(g.P.merkle)))
+                                   .add("cert_schema", jstr("JOT-CERT/5"))
+                                   .add("tcb_verdict", jstr(g.P.ok() ? "VERIFIED" : "REJECTED"))
+                                   .add("hybrid_verdict", jstr(h.verdict()))
+                                   .add("hybrid", hybrid_brief_json(h))
+                                   .add("frame", JObj()
+                                                     .add("uses_spill_frame", jbool(g.P.cert.uses_spill_frame))
+                                                     .add("saved_gprs", jnum(uint64_t(g.P.cert.saved_gprs)))
+                                                     .add("saved_xmms", jnum(uint64_t(g.P.cert.saved_xmms)))
+                                                     .add("frame_bytes", jnum(uint64_t(g.P.cert.frame_bytes)))
+                                                     .str())
+                                   .add("call_graph", JObj()
+                                                          .add("fn_count", jnum(uint64_t(g.P.cert.fn_count)))
+                                                          .add("depth", jnum(uint64_t(g.P.cert.call_graph_depth)))
+                                                          .add("max_stack_bytes", jnum(uint64_t(g.P.cert.call_graph_max_stack)))
+                                                          .add("spans", spans_json.str())
+                                                          .str())
+                                   .add("ffi", JObj()
+                                                   .add("gate", jstr("ffi_call_wave_generic"))
+                                                   .add("checks", jnum(uint64_t(st22[u].checks)))
+                                                   .add("passed", jnum(uint64_t(st22[u].checks - st22[u].fails)))
+                                                   .add("failed", jnum(uint64_t(st22[u].fails)))
+                                                   .add("edge_sizes", jnum(uint64_t(st22[u].sizes)))
+                                                   .add("edge_cases", jnum(uint64_t(st22[u].edges)))
+                                                   .add("gate_negatives", jnum(uint64_t(st22[u].negatives)))
+                                                   .str())
+                                   .add("passed", jbool(g.P.ok() && h.verified && st22[u].fails == 0))
+                                   .str());
+        }
+        say("   (binary_search_u64 exact + lower-bound contract on sorted arrays with duplicates / gaps / u64_max; eval_bytecode_switch exact incl.");
+        say("    division by zero and INT64_MIN / -1 in sdiv / srem arms; multi_acc_spill_f64 Out[0..9] + result bit-exact with Out canaries;");
+        say("    modular_hash_pipeline exact through @fn direct calls; N=0 oracles with NULL regions; gate negatives on layout / align / length / arity)");
+
+        // ---- benchmarks: jot (through the gate) vs MSVC exact C++ reference semantics, block-interleaved ----
+        const auto reading = thermal.sample();
+        const double core_per_tsc = reading.core_ghz / timer.tsc_ghz();
+        say("");
+        say("== phase2_2 benchmarks  core {:.3f} GHz  (jot = every call through ffi_call_wave_generic; gate = the same gate + call at N=0)", reading.core_ghz);
+        say("   {:<22} {:<10} {:>6}  {:>10} {:>10} {:>8}  {:>7}  {:>8}  {}", "unit", "set", "N", "jot ns", "msvc ns", "gate ns", "x msvc", "work/cyc", "check");
+        struct BenchCase {
+            const char* key;
+            const char* set;
+            uint64_t n;
+            double bytes, work;
+            const char* unit;
+            size_t samples, warmup;
+            std::function<void()> jot, msvc, gate0;
+            bool jot_ok, msvc_ok;
+            std::string check;
+        };
+        auto run_case = [&](BenchCase c) {
+            const std::vector<std::function<void()>> fns{c.jot, c.msvc, c.gate0};
+            const auto stt = timer.measure_interleaved(fns, c.samples, c.warmup);
+            auto ns = [&](size_t j) { return std::max(stt[j].median, 1.0) / timer.tsc_ghz(); };
+            const double jot_ns = ns(0), msvc_ns = ns(1), gate_ns = ns(2);
+            const double core_cyc = stt[0].median * core_per_tsc;
+            const bool passed = c.jot_ok && c.msvc_ok;
+            p22_ok &= passed;
+            say("   {:<22} {:<10} {:>6}  {:>10.1f} {:>10.1f} {:>8.1f}  {:>6.2f}x  {:>5.2f} {:<3}  {}", c.key, c.set, c.n, jot_ns, msvc_ns, gate_ns, msvc_ns / jot_ns,
+                c.work / std::max(core_cyc, 1.0), c.unit, passed ? c.check : "FAIL " + c.check);
+            p22_bench_json.add(JObj()
+                                   .add("unit", jstr(c.key))
+                                   .add("set", jstr(c.set))
+                                   .add("N", jnum(c.n))
+                                   .add("bytes_per_call", jnum(c.bytes))
+                                   .add("samples", jnum(uint64_t(stt[0].samples)))
+                                   .add("migrated", jnum(uint64_t(stt[0].migrated)))
+                                   .add("jot_ns", jnum(jot_ns))
+                                   .add("jot_p10_ns", jnum(std::max(stt[0].p10, 1.0) / timer.tsc_ghz()))
+                                   .add("jot_p90_ns", jnum(std::max(stt[0].p90, 1.0) / timer.tsc_ghz()))
+                                   .add("gate_n0_ns", jnum(gate_ns))
+                                   .add("jot_minus_gate_ns", jnum(std::max(jot_ns - gate_ns, 0.0)))
+                                   .add("msvc_ns", jnum(msvc_ns))
+                                   .add("speedup_vs_msvc", jnum(msvc_ns / jot_ns))
+                                   .add("work_per_core_cycle", jnum(c.work / std::max(core_cyc, 1.0)))
+                                   .add("work_unit", jstr(c.unit))
+                                   .add("jot_ok", jbool(c.jot_ok))
+                                   .add("msvc_ok", jbool(c.msvc_ok))
+                                   .add("check", jstr(c.check))
+                                   .add("passed", jbool(passed))
+                                   .str());
+        };
+        // binary_search_u64: 512 KiB sorted array (N = 65536), 64 lookups per timed call (half present, half absent)
+        {
+            const uint64_t n = kMaxN22;
+            fill_sorted(n, false);
+            std::vector<uint64_t> keys(64);
+            for (size_t k = 0; k < keys.size(); ++k) keys[k] = A22[splitmix64() % n] + (k % 2);
+            bool jok = true, mok = true;
+            for (uint64_t key : keys) {
+                auto r = bs_call(n, A22, key);
+                const uint64_t want = msvc_binary_search_u64(n, A22, key);
+                jok &= r && r->gpr_bits == want && bs_contract(n, key, r->gpr_bits);
+                mok &= bs_contract(n, key, want);
+            }
+            run_case({"binary_search_u64", "L2_512KiB", n, 64.0 * 17 * 8, 64.0, "lkp", 2001, 20,
+                      [&, n] {
+                          uint64_t s = 0;
+                          for (uint64_t key : keys) s += bs_call(n, A22, key).value_or(GenericResult{}).gpr_bits;
+                          g_sink_u = s;
+                      },
+                      [&, n] {
+                          uint64_t s = 0;
+                          for (uint64_t key : keys) s += msvc_binary_search_u64(n, A22, key);
+                          g_sink_u = s;
+                      },
+                      [&] {
+                          uint64_t s = 0;
+                          for (uint64_t key : keys) s += bs_call(0, A22, key).value_or(GenericResult{}).gpr_bits;
+                          g_sink_u = s;
+                      },
+                      jok, mok, "64 lookups / call: exact == msvc + lower-bound contract"});
+        }
+        // eval_bytecode_switch: 32 KiB program (N = 2048 ops, all six arms incl. checked sdiv / srem)
+        {
+            const uint64_t n = 2048;
+            fill_ops(n, 1);
+            const int64_t want = msvc_eval_bytecode(n, Ops, 12345);
+            auto r = sw_call(n, Ops, 12345);
+            run_case({"eval_bytecode_switch", "L1_32KiB", n, 16.0 * double(n), double(n), "op", 4001, 50,
+                      [&, n] { g_sink_u = sw_call(n, Ops, 12345).value_or(GenericResult{}).gpr_bits; },
+                      [&, n] { g_sink_u = uint64_t(msvc_eval_bytecode(n, Ops, 12345)); },
+                      [&] { g_sink_u = sw_call(0, Ops, 12345).value_or(GenericResult{}).gpr_bits; },
+                      r && int64_t(r->gpr_bits) == want, true, "exact i64 (mod 2^64), #DE-free checked division"});
+        }
+        // multi_acc_spill_f64: 4 x 64 KiB inputs (N = 8192), 10 moments = 20 FLOP per element
+        {
+            const uint64_t n = 8192;
+            fill_f64(n, false);
+            const double want = msvc_multi_acc_f64(n, X, Y, Z, Wd, ref_out);
+            auto r = ma_call(n, Out);
+            bool jok = r && dbits(f64_of(*r)) == dbits(want);
+            for (int k = 0; k < 10; ++k) jok &= dbits(Out[k]) == dbits(ref_out[k]);
+            run_case({"multi_acc_spill_f64", "L2_256KiB", n, 32.0 * double(n), 20.0 * double(n), "FLP", 801, 10,
+                      [&, n] { g_sink_f = float(f64_of(ma_call(n, Out).value_or(GenericResult{}))); },
+                      [&, n] { g_sink_f = float(msvc_multi_acc_f64(n, X, Y, Z, Wd, ref_out)); },
+                      [&] { g_sink_f = float(f64_of(ma_call(0, Out).value_or(GenericResult{}))); }, jok, true,
+                      "Out[0..9] + result bit-exact (same fma / reduction order)"});
+        }
+        // modular_hash_pipeline: 32 KiB packets (N = 2048), 2 nested direct calls per packet
+        {
+            const uint64_t n = 2048;
+            fill_packets(n, false);
+            const uint64_t want = msvc_modular_hash(n, Pk, 0x9E3779B97F4A7C15ull);
+            auto r = mh_call(n, Pk, 0x9E3779B97F4A7C15ull);
+            run_case({"modular_hash_pipeline", "L1_32KiB", n, 16.0 * double(n), double(n), "pkt", 4001, 50,
+                      [&, n] { g_sink_u = mh_call(n, Pk, 0x9E3779B97F4A7C15ull).value_or(GenericResult{}).gpr_bits; },
+                      [&, n] { g_sink_u = msvc_modular_hash(n, Pk, 0x9E3779B97F4A7C15ull); },
+                      [&] { g_sink_u = mh_call(0, Pk, 0x9E3779B97F4A7C15ull).value_or(GenericResult{}).gpr_bits; },
+                      r && r->gpr_bits == want, true, "exact u64 through @fn calls"});
+        }
+        say("   (x msvc = MSVC median / jot median, > 1 means jot is faster; work/cyc = jot lookups / ops / FLOP / packets per core cycle;");
+        say("    MSVC /O2 /Oi /arch:AVX2 /fp:precise, exact C++ reference semantics of each @axiom contract)");
+    }
+    all_ok &= p22_ok;
+
     // ---------------- Phase 2: ARM64 NEON cross-ISA (compile -> ARM64 TCB -> emulator) ----------------
     JArr arm_json;
     size_t arm_verified = 0;
@@ -3226,6 +3837,7 @@ int cmd_bench(const std::filesystem::path& examples, bool json) {
         units.add(unit_json(gemm, "gemm_micro_6x16_f32", "gemm", "jot gemm_micro_6x16_f32 (6x16 AVX2/FMA, abi.spill_frame)"));
         units.add(unit_json(aot, "axpy_f32_aot", "aot_nt", "jot axpy_f32_aot (AOT L1 / prefetch / vmovntps DRAM streaming + sfence)"));
         for (const auto& g : N21) units.add(unit_json(g.P, g.key, "phase2_1", std::format("jot {} (generic @wave, ffi_call_wave_generic)", g.key)));
+        for (const auto& g : N22) units.add(unit_json(g.P, g.key, "phase2_2", std::format("jot {} ({}, ffi_call_wave_generic)", g.key, g.construct)));
         uint64_t certified = 0;
         for (const auto& [P, h] : hybrid) certified += P->ok() ? 1 : 0;
         JObj doc;
@@ -3335,6 +3947,24 @@ int cmd_bench(const std::filesystem::path& examples, bool json) {
                                                      "gate_n0_ns = gate + call at N=0 on the same (mapped) regions; NULL N=0 calls are only checked, not timed: masked-off vmaskmovpd lanes at an unmapped address take a fault-suppression microcode assist"))
                                  .add("benchmarks", p21_bench_json.str())
                                  .add("passed", jbool(p21_ok))
+                                 .str())
+            .add("phase2_2", JObj()
+                                 .add("slice", jstr("phase2.2C"))
+                                 .add("constructs", jstr("wave.while + proof.terminates(max_steps), wave.if / wave.else, wave.switch / case / default, "
+                                                         "udiv / urem / sdiv / srem.checked, abi.spill_frame(auto), @module + @fn + call.direct"))
+                                 .add("gate", jstr("ffi_call_wave_generic (IrContract-derived; spill-frame / call-graph certificates bound to the contract)"))
+                                 .add("cert_schema", jstr("JOT-CERT/5"))
+                                 .add("hybrid_schema", jstr(kHybridVerifierSchema))
+                                 .add("units", p22_units_json.str())
+                                 .add("checks", jnum(uint64_t(p22_checks_total)))
+                                 .add("failed", jnum(uint64_t(p22_fails_total)))
+                                 .add("baselines", jstr("msvc /O2 /Oi /arch:AVX2 /fp:precise: exact C++ reference semantics of each @axiom contract "
+                                                        "(lower-bound search, switch interpreter with checked division, @wave-order fma moments, "
+                                                        "mix_u64 hash pipeline)"))
+                                 .add("timing", jstr("block-interleaved lfence;rdtscp medians; jot timed through the gate on every call, "
+                                                     "gate_n0_ns = gate + call at N=0 on the same regions"))
+                                 .add("benchmarks", p22_bench_json.str())
+                                 .add("passed", jbool(p22_ok))
                                  .str())
             .add("multicore", mc_json.str())
             .add("arm64_cross_isa", JObj()

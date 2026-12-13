@@ -21,6 +21,14 @@
 //   5. Bidirectional Silicon Provenance Map: PC | Bytes | TCB Disasm | L2 @wave | L0 @axiom.
 //   6. Cross-ISA comparison (ProjectArch::Both): x86_64.avx2_golden_cove vs
 //      arm64.neon_neoverse_v2, both synthesised from the identical L0/L1/L2 IR.
+//
+// Phase 2.2 (docs/PHASE_2_2_SPEC.md): wave.if / wave.else -> if / else, wave.switch -> switch / case / break /
+// default, wave.while -> `for (uint64_t _step = 0; _step < max_steps; ++_step) { if (!(cond)) break; ... }`,
+// udiv / urem / sdiv / srem.checked -> explicit zero (and INT_MIN / -1) fallback expressions, @module @fn helpers
+// as C++23 functions before the entry, an abi.spill_frame header badge (saved GPRs / XMMs, frame, scratch,
+// spills) and a "Static Call Graph & Stack Bound" table (text / Markdown / JSON). uop.lower(wave_ssa) units are
+// compiled with compile_wave_unit() so the TCB certifies the @module FunctionSpans. ARM64 reports Phase 2.2
+// units as unavailable (x86-64 only), like the Phase 2.1 generic units.
 #pragma once
 
 #include "jot_arm64_encoder.hpp"
@@ -93,6 +101,19 @@ struct ProvRow {
     std::string l0;
 };
 
+struct CallGraphRow {
+    std::string name;
+    bool entry = false;
+    uint32_t offset = 0, size = 0;
+    uint32_t frame_bytes = 0, scratch_bytes = 0;
+    uint16_t saved_gprs = 0, saved_xmms = 0;
+    int spills = 0;
+    uint32_t stack_bytes = 0;  // transitive worst case below the return address
+    std::string stack_bound;   // proof.stack_bound(B) ("-" for the entry)
+    uint32_t depth = 0;
+    std::vector<std::string> callees;
+};
+
 struct ArchView {
     std::string arch;    // "x86_64" | "arm64"
     std::string target;  // "x86_64.avx2_golden_cove" | "arm64.neon_neoverse_v2"
@@ -113,6 +134,18 @@ struct ArchView {
     ProjectorPortModel ports;
     std::vector<ProvRow> provenance;
     std::string emulator;  // parity status
+    // Phase 2.2 (x86-64 uop.lower(wave_ssa) units): abi.spill_frame summary (TCB certificate) and the
+    // static call graph (compiler per-function frames; depth / max stack re-derived by the TCB).
+    std::string spill_decl;  // abi.spill_frame(..) as declared, "" if none
+    bool spill_frame = false;
+    uint16_t saved_gprs = 0, saved_xmms = 0;
+    uint32_t frame_bytes = 0, scratch_bytes = 0;
+    int spill_count = 0;
+    bool call_graph = false;  // Static Call Graph & Stack Bound section present
+    std::string call_graph_decl;  // abi.call_graph(..) as declared, "" if none
+    uint32_t cg_depth = 0, cg_max_stack = 0;            // TCB-certified (cert.call_graph_*)
+    uint32_t cg_entry_depth = 0, cg_entry_stack = 0;    // compiler's static bound for the entry
+    std::vector<CallGraphRow> cg_rows;
 };
 
 struct CrossIsaRow {
@@ -370,6 +403,19 @@ inline std::optional<std::string> render_wave_op(std::string_view rhs, std::stri
     if (base.starts_with("cast.") && n(1)) return std::format("static_cast<{}>({})", t, a[0]);
     if (base.starts_with("bitcast.") && n(1)) return std::format("std::bit_cast<{}>({})", t, a[0]);
     if (base == "load.scalar" && n(2)) return std::format("{}[{}]", a[0], a[1]);
+    // Phase 2.2 #DE-free division: the fallback operand on a zero divisor (and on INT_MIN / -1 for the signed ops)
+    if ((base == "udiv.checked" || base == "urem.checked") && n(3)) {
+        return std::format("({1} != 0) ? {0} {3} {1} : {2}", a[0], a[1], a[2], base == "udiv.checked" ? "/" : "%");
+    }
+    if ((base == "sdiv.checked" || base == "srem.checked") && n(3)) {
+        return std::format("({1} == 0 || ({0} == std::numeric_limits<{4}>::min() && {1} == -1)) ? {2} : {0} {3} {1}", a[0], a[1], a[2],
+                           base == "sdiv.checked" ? "/" : "%", t);
+    }
+    if (base == "call.direct" && !a.empty()) {
+        std::string args;
+        for (size_t k = 1; k < a.size(); ++k) args += (k > 1 ? ", " : "") + a[k];
+        return std::format("{}({})", a[0], args);
+    }
     (void)regions;
     return std::nullopt;
 }
@@ -470,6 +516,266 @@ inline std::string decompile(const UnitIR& ir) {
             ps.push_back(std::move(pi));
         }
     }
+    // ---- L2 statement emitter, shared by the entry @wave and every @module @fn ----
+    // Phase 2.2: wave.while -> a step-budget for loop (the hardware counter of proof.terminates(max_steps = K)),
+    // wave.cond -> `if (!(c)) break;`, wave.if / wave.else and wave.switch / wave.case / wave.default with typed
+    // structured results, multi-value wave.yield (parallel copy), call.direct, #DE-free checked division.
+    auto paren_arg = [](const std::string& h, size_t open) -> std::string {
+        int d = 0;
+        for (size_t i = open; i < h.size(); ++i) {
+            if (h[i] == '(') ++d;
+            else if (h[i] == ')' && --d == 0) return h.substr(open + 1, i - open - 1);
+        }
+        return open + 1 <= h.size() ? h.substr(open + 1) : std::string();
+    };
+    struct IterSpec {
+        std::vector<std::pair<std::string, std::string>> carried;  // name, init
+        std::vector<std::string> outs;
+    };
+    auto parse_iter = [&](const std::string& h) {
+        IterSpec r;
+        const size_t it = h.find("iter(");
+        if (it == std::string::npos) return r;
+        const std::string inner = paren_arg(h, it + 4);
+        for (const std::string& d : arm64_compile::split_top(inner)) {
+            const size_t eq = d.find(" = ");
+            if (eq == std::string::npos) continue;
+            r.carried.emplace_back(cppize(std::string(trim(std::string_view(d).substr(0, eq)))), cppize(std::string(trim(std::string_view(d).substr(eq + 3)))));
+        }
+        const size_t arrow = h.find("-> (", it + 5 + inner.size());
+        if (arrow != std::string::npos) {
+            for (const std::string& x : arm64_compile::split_top(paren_arg(h, arrow + 3))) r.outs.push_back(cppize(std::string(trim(x))));
+        }
+        return r;
+    };
+    std::vector<std::vector<std::string>> yield_targets;  // innermost loop-carried values / structured results
+    auto yield_to = [&](size_t depth, const std::string& args) {
+        std::vector<std::string> vals;
+        for (const std::string& x : arm64_compile::split_top(args)) vals.push_back(cppize(std::string(trim(x))));
+        if (yield_targets.empty() || yield_targets.back().empty() || yield_targets.back().size() != vals.size()) {
+            line(depth, std::format("yield({});", cppize(args)));
+            return;
+        }
+        const std::vector<std::string>& tg = yield_targets.back();
+        if (tg.size() == 1) {
+            line(depth, std::format("{} = {};  // yield", tg[0], vals[0]));
+            return;
+        }
+        bool overlap = false;  // a value read after its target was already assigned: needs a parallel copy
+        for (size_t i = 0; i < vals.size(); ++i) {
+            for (size_t j = 0; j < i; ++j) overlap |= vals[i] == tg[j];
+        }
+        std::string lhs, rhs, seq;
+        for (size_t i = 0; i < tg.size(); ++i) {
+            lhs += (i ? ", " : "") + tg[i];
+            rhs += (i ? ", " : "") + vals[i];
+            seq += std::format("{}{} = {};", i ? " " : "", tg[i], vals[i]);
+        }
+        line(depth, overlap ? std::format("std::tie({}) = std::tuple{{{}}};  // yield (parallel copy)", lhs, rhs) : seq + "  // yield");
+    };
+    // "-> (%r:T, %s:U)" of a wave.if / wave.switch: declared before the construct, assigned by every arm's wave.yield
+    auto declare_results = [&](size_t depth, const std::string& h) {
+        std::vector<std::string> names;
+        const size_t arrow = h.rfind("-> (");
+        if (arrow == std::string::npos) return names;
+        for (const std::string& rr : arm64_compile::split_top(paren_arg(h, arrow + 3))) {
+            const std::string r(trim(rr));
+            const size_t c = r.find(':');
+            names.push_back(cppize(r.substr(0, c)));
+            line(depth, std::format("{} {};  // structured result", c == std::string::npos ? std::string("uint64_t") : cpp_type(r.substr(c + 1)), names.back()));
+        }
+        return names;
+    };
+    std::function<void(const std::vector<Stmt>&, size_t, const std::map<std::string, std::string>&)> emit_body;
+    emit_body = [&](const std::vector<Stmt>& body, size_t depth, const std::map<std::string, std::string>& regions) {
+        for (size_t si = 0; si < body.size(); ++si) {
+            const Stmt& s = body[si];
+            const std::string& h = s.head;
+            if (h.starts_with("proof.")) {
+                line(depth, "// proof: " + h.substr(6));
+            } else if (h.starts_with("wave.for ")) {
+                // wave.for %i = a to b step s [unroll(u)] [iter(%acc = %init, ...) -> (%out, ...)]
+                const std::string rest = cppize(h.substr(9));
+                std::string var, lo, hi, step = "1", extra;
+                const size_t eq = rest.find(" = "), to = rest.find(" to "), st = rest.find(" step ");
+                if (eq != std::string::npos && to != std::string::npos) {
+                    var = rest.substr(0, eq);
+                    lo = rest.substr(eq + 3, to - eq - 3);
+                    const size_t hi_end = st != std::string::npos ? st : rest.find(' ', to + 4);
+                    hi = rest.substr(to + 4, hi_end == std::string::npos ? std::string::npos : hi_end - to - 4);
+                    if (st != std::string::npos) {
+                        const size_t se = rest.find(' ', st + 6);
+                        step = rest.substr(st + 6, se == std::string::npos ? std::string::npos : se - st - 6);
+                        if (se != std::string::npos) extra = rest.substr(se + 1);
+                    }
+                }
+                const IterSpec is = parse_iter(h);
+                std::vector<std::string> carried;
+                for (const auto& [cv, init] : is.carried) {
+                    line(depth, std::format("auto {} = {};  // loop-carried (iter)", cv, init));
+                    carried.push_back(cv);
+                }
+                const size_t un = extra.find("unroll(");
+                const std::string note = un != std::string::npos ? std::format("  // {}", extra.substr(un, extra.find(')', un) - un + 1)) : "";
+                line(depth, std::format("for (uint64_t {0} = {1}; {0} < {2}; {0} += {3}) {{{4}", var, lo, hi, step, note));
+                yield_targets.push_back(carried);
+                emit_body(s.body, depth + 1, regions);
+                yield_targets.pop_back();
+                line(depth, "}");
+                for (size_t i = 0; i < is.outs.size() && i < carried.size(); ++i) line(depth, std::format("const auto {} = {};  // loop result", is.outs[i], carried[i]));
+            } else if (h.starts_with("wave.loop iv(")) {
+                const std::string inner = cppize(h.substr(13, h.rfind(')') - 13));
+                const size_t eq = inner.find(" = "), dots = inner.find(" .. "), st = inner.find(" step ");
+                if (eq != std::string::npos && dots != std::string::npos && st != std::string::npos) {
+                    const std::string var = inner.substr(0, eq);
+                    line(depth, std::format("for (uint64_t {0} = {1}; {0} < {2}; {0} += {3}) {{", var, inner.substr(eq + 3, dots - eq - 3),
+                                            inner.substr(dots + 4, st - dots - 4), inner.substr(st + 6)));
+                } else {
+                    line(depth, std::format("for ({}) {{", inner));
+                }
+                yield_targets.emplace_back();
+                emit_body(s.body, depth + 1, regions);
+                yield_targets.pop_back();
+                line(depth, "}");
+            } else if (h == "wave.while" || h.starts_with("wave.while ")) {
+                // wave.while iter(%x = %init, ...) -> (%out, ...) { proof.terminates(max_steps = K) ... wave.cond(%c) ... wave.yield(...) }
+                const IterSpec is = parse_iter(h);
+                std::vector<std::string> carried;
+                for (const auto& [cv, init] : is.carried) {
+                    line(depth, std::format("auto {} = {};  // loop-carried (iter)", cv, init));
+                    carried.push_back(cv);
+                }
+                std::string max_steps = "0 /* no proof.terminates(max_steps = ..) */";
+                for (const Stmt& b : s.body) {
+                    const size_t p = b.head.find("max_steps = ");
+                    if (b.head.starts_with("proof.terminates(") && p != std::string::npos) {
+                        const size_t e = b.head.find_first_of(",)", p);
+                        max_steps = b.head.substr(p + 12, e == std::string::npos ? std::string::npos : e - p - 12);
+                    }
+                }
+                line(depth, std::format("for (uint64_t _step = 0; _step < {}; ++_step) {{  // wave.while: hardware step budget "
+                                        "(exits when the budget is exhausted or wave.cond is false)",
+                                        max_steps));
+                yield_targets.push_back(carried);
+                emit_body(s.body, depth + 1, regions);
+                yield_targets.pop_back();
+                line(depth, "}");
+                for (size_t i = 0; i < is.outs.size() && i < carried.size(); ++i) line(depth, std::format("const auto {} = {};  // loop result", is.outs[i], carried[i]));
+            } else if (h.starts_with("wave.cond(")) {
+                line(depth, std::format("if (!({})) break;  // wave.cond", cppize(paren_arg(h, 9))));
+            } else if (h.starts_with("wave.if(") || h.starts_with("wave.if ")) {
+                const std::vector<std::string> res = declare_results(depth, h);
+                line(depth, std::format("if ({}) {{", cppize(paren_arg(h, h.find('(')))));
+                if (!res.empty()) yield_targets.push_back(res);
+                emit_body(s.body, depth + 1, regions);
+                if (si + 1 < body.size() && body[si + 1].head == "wave.else") {
+                    line(depth, "} else {");
+                    emit_body(body[si + 1].body, depth + 1, regions);
+                    ++si;
+                }
+                if (!res.empty()) yield_targets.pop_back();
+                line(depth, "}");
+            } else if (h.starts_with("wave.switch")) {
+                // wave.switch (%x) -> (%r:T) { wave.case K { .. } ... wave.default { .. } }: cmp / je chain, no jump table
+                const std::vector<std::string> res = declare_results(depth, h);
+                line(depth, std::format("switch ({}) {{", cppize(paren_arg(h, h.find('(')))));
+                if (!res.empty()) yield_targets.push_back(res);
+                for (const Stmt& c : s.body) {
+                    if (c.head.starts_with("wave.case ")) line(depth + 1, std::format("case {}: {{", c.head.substr(10)));
+                    else if (c.head == "wave.default") line(depth + 1, "default: {");
+                    else {
+                        line(depth + 1, "// " + c.head);
+                        continue;
+                    }
+                    emit_body(c.body, depth + 2, regions);
+                    line(depth + 2, "break;");
+                    line(depth + 1, "}");
+                }
+                if (!res.empty()) yield_targets.pop_back();
+                line(depth, "}");
+            } else if (h.starts_with("wave.yield(")) {
+                yield_to(depth, h.substr(11, h.size() - 12));
+            } else if (h.starts_with("wave.return(")) {
+                line(depth, std::format("return {};", cppize(h.substr(12, h.size() - 13))));
+            } else if (h == "wave.return_void") {
+                line(depth, "return;");
+            } else if (h.starts_with("return ")) {
+                line(depth, cppize(h) + ";");
+            } else if (auto stv = render_wave_store(h, regions)) {
+                line(depth, *stv + "  // " + h.substr(0, h.find('(')));
+            } else {
+                const size_t colon = h.find(':'), eq = h.find(" = ");
+                if (h.starts_with("%") && colon != std::string::npos && eq != std::string::npos && colon < eq) {
+                    const std::string ty = h.substr(colon + 1, eq - colon - 1);
+                    const std::string rhs = h.substr(eq + 3);
+                    if (auto r = render_wave_op(rhs, ty, regions)) {
+                        line(depth, std::format("{} {} = {};  // {}", cpp_type(ty), cppize(h.substr(0, colon)), *r, rhs.substr(0, rhs.find('('))));
+                    } else {
+                        line(depth, std::format("{} {} = {};", cpp_type(ty), cppize(h.substr(0, colon)), cppize(rhs)));
+                    }
+                } else {
+                    line(depth, cppize(h) + ";");
+                }
+                if (s.has_block) {
+                    line(depth, "{");
+                    emit_body(s.body, depth + 1, regions);
+                    line(depth, "}");
+                }
+            }
+        }
+    };
+    // Phase 2.2 @module: every @fn helper as a C++23 function before the entry (internal direct-call convention).
+    {
+        const Directive* mod = ir.find("module");
+        std::vector<const Directive*> fns;
+        for (const Directive& d : ir.directives) {
+            if (d.name == "fn") fns.push_back(&d);
+        }
+        if (mod || !fns.empty()) {
+            line(0, std::format("// ---- @module {}: {} @fn helper(s); call.direct = `call rel32`, k-th integer / pointer argument in "
+                                "rcx, rdx, r8, r9, k-th f32 / f64 in xmm0..xmm3, result in rax / xmm0 ----",
+                                mod ? mod->header : std::string("?"), fns.size()));
+        }
+        for (const Directive* f : fns) {
+            const std::string& fh = f->header;
+            const size_t open = fh.find('(');
+            if (open == std::string::npos) {
+                line(0, "// @fn " + fh);
+                continue;
+            }
+            const std::string name = std::string(trim(std::string_view(fh).substr(0, open)));
+            const std::string params = paren_arg(fh, open);
+            const size_t arrow = fh.find("->", open + params.size());
+            const std::string fret = arrow == std::string::npos ? std::string("void") : std::string(trim(std::string_view(fh).substr(arrow + 2)));
+            std::map<std::string, std::string> fregions;
+            std::string fsig;
+            for (const std::string& pp : arm64_compile::split_top(params)) {
+                const std::string p(trim(pp));
+                const size_t c = p.find(':');
+                const std::string pn = p.substr(0, c), pt = c == std::string::npos ? std::string("u64") : std::string(trim(std::string_view(p).substr(c + 1)));
+                std::string cpp;
+                if (pt.starts_with("region")) {
+                    if (const size_t lt = pt.find('<'); lt != std::string::npos) {
+                        const auto parts = arm64_compile::split_top(std::string_view(pt).substr(lt + 1, pt.size() - lt - 2));
+                        if (!parts.empty()) fregions[pn] = parts[0];
+                    }
+                    std::string note;
+                    cpp = region_cpp(pt, false, note) + " " + pn + " /* " + note + " */";
+                } else {
+                    cpp = cpp_type(pt) + " " + pn;
+                }
+                fsig += (fsig.empty() ? "" : ", ") + cpp;
+            }
+            std::string bound;
+            for (const Stmt& s : f->body) {
+                if (s.head.starts_with("proof.stack_bound(")) bound = s.head;
+            }
+            line(0, std::format("[[nodiscard]] static {} {}({}) {{{}", fret == "void" ? std::string("void") : cpp_type(fret), name, fsig,
+                                bound.empty() ? std::string() : "  // " + bound + " B below the return address"));
+            emit_body(f->body, 1, fregions);
+            line(0, "}");
+        }
+    }
     const std::string fname = unit ? unit->header : "unit";
     o += std::format("[[nodiscard]] {} {}(", ret, fname);
     if (ps.empty()) o += ")\n";
@@ -511,106 +817,7 @@ inline std::string decompile(const UnitIR& ir) {
     }
     if (wave) {
         line(1, std::format("// ---- L2 dataflow (@wave {}) ----", wave->header));
-        std::vector<std::string> iter_stack;
-        auto emit = [&](auto&& self, const std::vector<Stmt>& body, size_t depth) -> void {
-            for (const Stmt& s : body) {
-                const std::string& h = s.head;
-                std::string after;
-                if (h.starts_with("proof.")) {
-                    line(depth, "// proof: " + h.substr(6));
-                } else if (h.starts_with("wave.for ")) {
-                    // wave.for %i = a to b step s [unroll(u)] [iter(%acc = %init) -> (%out)]
-                    const std::string rest = cppize(h.substr(9));
-                    std::string var, lo, hi, step = "1", extra;
-                    const size_t eq = rest.find(" = "), to = rest.find(" to "), st = rest.find(" step ");
-                    if (eq != std::string::npos && to != std::string::npos) {
-                        var = rest.substr(0, eq);
-                        lo = rest.substr(eq + 3, to - eq - 3);
-                        const size_t hi_end = st != std::string::npos ? st : rest.find(' ', to + 4);
-                        hi = rest.substr(to + 4, hi_end == std::string::npos ? std::string::npos : hi_end - to - 4);
-                        if (st != std::string::npos) {
-                            const size_t se = rest.find(' ', st + 6);
-                            step = rest.substr(st + 6, se == std::string::npos ? std::string::npos : se - st - 6);
-                            if (se != std::string::npos) extra = rest.substr(se + 1);
-                        }
-                    }
-                    std::string carried;
-                    const size_t it = extra.find("iter(");
-                    if (it != std::string::npos) {
-                        const size_t close = extra.find(')', it);
-                        const std::string decl = extra.substr(it + 5, close - it - 5);  // acc = init
-                        const size_t e2 = decl.find(" = ");
-                        carried = decl.substr(0, e2);
-                        line(depth, std::format("auto {};  // loop-carried (iter)", decl));
-                        const size_t arrow = extra.find("-> (", close);
-                        if (arrow != std::string::npos) {
-                            const std::string outv = extra.substr(arrow + 4, extra.find(')', arrow) - arrow - 4);
-                            after = std::format("const auto {} = {};  // loop result", outv, carried);
-                        }
-                    }
-                    iter_stack.push_back(carried);
-                    const size_t un = extra.find("unroll(");
-                    const std::string note = un != std::string::npos ? std::format("  // {}", extra.substr(un, extra.find(')', un) - un + 1)) : "";
-                    line(depth, std::format("for (uint64_t {0} = {1}; {0} < {2}; {0} += {3}) {{{4}", var, lo, hi, step, note));
-                    self(self, s.body, depth + 1);
-                    iter_stack.pop_back();
-                    line(depth, "}");
-                    if (!after.empty()) line(depth, after);
-                    continue;
-                } else if (h.starts_with("wave.loop iv(")) {
-                    const std::string inner = cppize(h.substr(13, h.rfind(')') - 13));
-                    const size_t eq = inner.find(" = "), dots = inner.find(" .. "), st = inner.find(" step ");
-                    if (eq != std::string::npos && dots != std::string::npos && st != std::string::npos) {
-                        const std::string var = inner.substr(0, eq);
-                        line(depth, std::format("for (uint64_t {0} = {1}; {0} < {2}; {0} += {3}) {{", var, inner.substr(eq + 3, dots - eq - 3),
-                                                inner.substr(dots + 4, st - dots - 4), inner.substr(st + 6)));
-                    } else {
-                        line(depth, std::format("for ({}) {{", inner));
-                    }
-                    iter_stack.push_back("");
-                    self(self, s.body, depth + 1);
-                    iter_stack.pop_back();
-                    line(depth, "}");
-                    continue;
-                } else if (h.starts_with("wave.if(")) {
-                    line(depth, std::format("if ({}) {{", cppize(h.substr(8, h.rfind(')') - 8))));
-                    self(self, s.body, depth + 1);
-                    line(depth, "}");
-                    continue;
-                } else if (h.starts_with("wave.yield(")) {
-                    const std::string v = cppize(h.substr(11, h.size() - 12));
-                    const std::string tgt = iter_stack.empty() ? "" : iter_stack.back();
-                    line(depth, tgt.empty() ? std::format("yield({});", v) : std::format("{} = {};  // yield", tgt, v));
-                } else if (h.starts_with("wave.return(")) {
-                    line(depth, std::format("return {};", cppize(h.substr(12, h.size() - 13))));
-                } else if (h == "wave.return_void") {
-                    line(depth, "return;");
-                } else if (h.starts_with("return ")) {
-                    line(depth, cppize(h) + ";");
-                } else if (auto st = render_wave_store(h, region_elem)) {
-                    line(depth, *st + "  // " + h.substr(0, h.find('(')));
-                } else {
-                    const size_t colon = h.find(':'), eq = h.find(" = ");
-                    if (h.starts_with("%") && colon != std::string::npos && eq != std::string::npos && colon < eq) {
-                        const std::string ty = h.substr(colon + 1, eq - colon - 1);
-                        const std::string rhs = h.substr(eq + 3);
-                        if (auto r = render_wave_op(rhs, ty, region_elem)) {
-                            line(depth, std::format("{} {} = {};  // {}", cpp_type(ty), cppize(h.substr(0, colon)), *r, rhs.substr(0, rhs.find('('))));
-                        } else {
-                            line(depth, std::format("{} {} = {};", cpp_type(ty), cppize(h.substr(0, colon)), cppize(rhs)));
-                        }
-                    } else {
-                        line(depth, cppize(h) + ";");
-                    }
-                }
-                if (s.has_block) {
-                    line(depth, "{");
-                    self(self, s.body, depth + 1);
-                    line(depth, "}");
-                }
-            }
-        };
-        emit(emit, wave->body, 1);
+        emit_body(wave->body, 1, region_elem);
     }
     o += "}\n";
     return o;
@@ -742,11 +949,67 @@ inline double x86_flops(const hv::XInst& x) {
     return 0.0;
 }
 
+// Phase 2.2 constructs used by a unit ("" if none): wave.while / wave.if results / wave.switch / checked division /
+// call.direct / @module @fn / abi.spill_frame(auto, ..) / abi.call_graph(..).
+inline std::string phase22_constructs(const UnitIR& ir) {
+    std::set<std::string> used;
+    std::function<void(const std::vector<Stmt>&)> walk = [&](const std::vector<Stmt>& body) {
+        for (const Stmt& s : body) {
+            const std::string& h = s.head;
+            if (h == "wave.while" || h.starts_with("wave.while ")) used.insert("wave.while");
+            if (h.starts_with("wave.if ")) used.insert("wave.if");
+            if (h.starts_with("wave.switch")) used.insert("wave.switch");
+            if (h.find(".checked(") != std::string::npos) used.insert("checked division");
+            if (h.find("call.direct(") != std::string::npos) used.insert("call.direct");
+            if (h.starts_with("abi.spill_frame(auto")) used.insert("abi.spill_frame(auto)");
+            if (h.starts_with("abi.call_graph(")) used.insert("abi.call_graph");
+            walk(s.body);
+        }
+    };
+    for (const Directive& d : ir.directives) {
+        if (d.name == "module") used.insert("@module");
+        if (d.name == "fn") used.insert("@fn");
+        walk(d.body);
+    }
+    std::string s;
+    for (const std::string& u : used) s += (s.empty() ? "" : ", ") + u;
+    return s;
+}
+
 inline void build_x86(const UnitIR& ir, const ProjectOptions& opt, ArchView& v) {
     v.arch = "x86_64";
     v.target = "x86_64.avx2_golden_cove";
     v.vector_width_f32 = 8;
-    auto k = compile_unit(ir);
+    // uop.lower(wave_ssa) units go through compile_wave_unit(): it also returns the @module FunctionSpans the TCB
+    // must certify, and the per-function frames for the static call-graph table (Phase 2.2).
+    const Directive* si = ir.find("silicon");
+    size_t n_tmpl = 0, n_lower = 0;
+    if (si) {
+        for (const Stmt& s : si->body) {
+            n_tmpl += s.head.starts_with("uop.template(");
+            n_lower += s.head.starts_with("uop.lower(");
+            if (s.head.starts_with("abi.spill_frame(")) v.spill_decl = s.head;
+            if (s.head.starts_with("abi.call_graph(")) v.call_graph_decl = s.head;
+        }
+    }
+    std::vector<FunctionSpan> spans;
+    std::vector<wave::FnStats> fns;
+    uint32_t entry_depth = 0, entry_stack = 0;
+    std::expected<CompiledKernel, std::string> k = std::unexpected(std::string("not compiled"));
+    if (si && ir.find("unit") && n_lower == 1 && n_tmpl == 0) {
+        auto u = compile_wave_unit(ir);
+        if (!u) {
+            v.unavailable_reason = u.error();
+            return;
+        }
+        k = std::move(u->kernel);
+        spans = std::move(u->fn_spans);
+        fns = std::move(u->fns);
+        entry_depth = u->call_depth;
+        entry_stack = u->call_stack_bytes;
+    } else {
+        k = compile_unit(ir);
+    }
     if (!k) {
         v.unavailable_reason = k.error();
         return;
@@ -755,7 +1018,40 @@ inline void build_x86(const UnitIR& ir, const ProjectOptions& opt, ArchView& v) 
     v.lowering = k->template_name.empty() ? std::string("uop.lower(wave_ssa)") : k->template_name;
     v.abi = abi::abi_name(k->abi);
     v.code_bytes = k->code.size();
-    const VerificationCertificate cert = certify_unit(ir, k->code);
+    const VerificationCertificate cert = certify_unit(ir, k->code, spans);
+    v.spill_frame = cert.uses_spill_frame;
+    v.saved_gprs = cert.saved_gprs;
+    v.saved_xmms = cert.saved_xmms;
+    v.frame_bytes = cert.frame_bytes;
+    if (!fns.empty()) {
+        v.scratch_bytes = fns.front().slot_bytes;
+        for (const wave::FnStats& f : fns) v.spill_count += f.spills;
+    }
+    v.cg_depth = cert.call_graph_depth;
+    v.cg_max_stack = cert.call_graph_max_stack;
+    v.cg_entry_depth = entry_depth;
+    v.cg_entry_stack = entry_stack;
+    v.call_graph = fns.size() > 1 || !spans.empty() || !v.call_graph_decl.empty() || (!fns.empty() && cert.uses_spill_frame);
+    if (v.call_graph) {
+        for (size_t i = 0; i < fns.size(); ++i) {
+            const wave::FnStats& f = fns[i];
+            CallGraphRow row;
+            row.name = f.name;
+            row.entry = i == 0;
+            row.offset = f.offset;
+            row.size = f.size;
+            row.frame_bytes = f.frame_bytes;
+            row.scratch_bytes = f.slot_bytes;
+            row.saved_gprs = f.save_gprs;
+            row.saved_xmms = f.save_xmms;
+            row.spills = f.spills;
+            row.stack_bytes = f.stack_bytes;
+            row.stack_bound = f.stack_bound == UINT32_MAX ? std::string("-") : std::to_string(f.stack_bound);
+            row.depth = f.depth;
+            for (int c : f.callees) row.callees.push_back(c >= 0 && size_t(c) < fns.size() ? fns[size_t(c)].name : std::format("#{}", c));
+            v.cg_rows.push_back(std::move(row));
+        }
+    }
     v.inst_count = cert.inst_count;
     v.tcb_verified = cert.verified;
     v.tcb_diagnostics = cert.diagnostics;
@@ -763,6 +1059,9 @@ inline void build_x86(const UnitIR& ir, const ProjectOptions& opt, ArchView& v) 
     v.frame_mode = cert.uses_spill_frame
                        ? std::format("abi.spill_frame (saved gprs=0x{:04x}, xmms=0x{:04x}, frame={} B)", cert.saved_gprs, cert.saved_xmms, cert.frame_bytes)
                        : std::string("leaf (zero-stack, Win64 volatile-only)");
+    if (cert.uses_spill_frame && !fns.empty()) {
+        v.frame_mode += std::format(", scratch={} B, {} spill(s)", v.scratch_bytes, v.spill_count);
+    }
     if (opt.run_hybrid && cert.verified) {
         const HybridVerifyReport h = verify_hybrid(ir, k->code, cert);
         v.hybrid_verdict = h.verdict();
@@ -941,6 +1240,12 @@ inline void build_arm64(const UnitIR& ir, const ProjectOptions& opt, ArchView& v
     v.arch = "arm64";
     v.target = std::string(kArm64Target);
     v.vector_width_f32 = 4;
+    if (const std::string p22 = phase22_constructs(ir); !p22.empty()) {
+        // Phase 2.2 is x86-64 only (docs/PHASE_2_2_SPEC.md), exactly like the Phase 2.1 generic units.
+        v.unavailable_reason = std::format("arm64: no {} lowering for Phase 2.2 unit '{}' (uses {}; Phase 2.2 targets x86_64.avx2_golden_cove only)",
+                                           kArm64Target, ir.find("unit") ? ir.find("unit")->header : std::string("?"), p22);
+        return;
+    }
     auto k = compile_unit_arm64(ir);
     if (!k) {
         v.unavailable_reason = k.error();
@@ -1186,6 +1491,24 @@ inline std::string table(const std::vector<std::string>& head, const std::vector
     return o;
 }
 
+// Win64 register names of a saved-GPR / saved-XMM bitmask (bit i = register i).
+inline std::string gpr_mask_names(uint16_t m) {
+    static constexpr std::string_view kG[16] = {"rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi",
+                                                "r8",  "r9",  "r10", "r11", "r12", "r13", "r14", "r15"};
+    std::string s;
+    for (int i = 0; i < 16; ++i) {
+        if (m >> i & 1) s += std::format("{}{}", s.empty() ? "" : ", ", kG[i]);
+    }
+    return s.empty() ? std::string("none") : s;
+}
+inline std::string xmm_mask_names(uint16_t m) {
+    std::string s;
+    for (int i = 0; i < 16; ++i) {
+        if (m >> i & 1) s += std::format("{}xmm{}", s.empty() ? "" : ", ", i);
+    }
+    return s.empty() ? std::string("none") : s;
+}
+
 inline std::string render_json(const ProjectionReport& r) {
     std::string o = "{\n";
     auto kv = [&](std::string_view k, const std::string& v, bool comma = true) { o += std::format("  {}: {}{}\n", json_str(k), v, comma ? "," : ""); };
@@ -1265,6 +1588,31 @@ inline std::string render_json(const ProjectionReport& r) {
         for (size_t i = 0; i < v.hybrid_tiers.size(); ++i) tiers += (i ? ", " : "") + json_str(v.hybrid_tiers[i]);
         f("hybrid_tiers", tiers + "]");
         f("emulator", json_str(v.emulator));
+        // Phase 2.2: abi.spill_frame summary + Static Call Graph & Stack Bound
+        f("spill_frame", std::format("{{\"declared\": {}, \"uses_spill_frame\": {}, \"saved_gprs\": {}, \"saved_gpr_mask\": {}, "
+                                     "\"saved_xmms\": {}, \"saved_xmm_mask\": {}, \"frame_bytes\": {}, \"scratch_bytes\": {}, \"spill_count\": {}}}",
+                                     json_str(v.spill_decl), v.spill_frame ? "true" : "false", json_str(gpr_mask_names(v.saved_gprs)),
+                                     json_str(std::format("0x{:04x}", v.saved_gprs)), json_str(xmm_mask_names(v.saved_xmms)),
+                                     json_str(std::format("0x{:04x}", v.saved_xmms)), v.frame_bytes, v.scratch_bytes, v.spill_count));
+        {
+            std::string fs = "[";
+            for (size_t i = 0; i < v.cg_rows.size(); ++i) {
+                const CallGraphRow& c = v.cg_rows[i];
+                std::string callees = "[";
+                for (size_t j = 0; j < c.callees.size(); ++j) callees += (j ? ", " : "") + json_str(c.callees[j]);
+                fs += std::format("{}\n          {{\"name\": {}, \"entry\": {}, \"offset\": {}, \"size\": {}, \"frame_bytes\": {}, \"scratch_bytes\": {}, "
+                                  "\"saved_gprs\": {}, \"saved_xmms\": {}, \"spills\": {}, \"stack_bytes\": {}, \"stack_bound\": {}, \"depth\": {}, "
+                                  "\"callees\": {}]}}",
+                                  i ? "," : "", json_str(c.name), c.entry ? "true" : "false", c.offset, c.size, c.frame_bytes, c.scratch_bytes,
+                                  json_str(gpr_mask_names(c.saved_gprs)), json_str(xmm_mask_names(c.saved_xmms)), c.spills, c.stack_bytes,
+                                  c.stack_bound == "-" ? std::string("null") : c.stack_bound, c.depth, callees);
+            }
+            fs += v.cg_rows.empty() ? "]" : "\n        ]";
+            f("call_graph", std::format("{{\"present\": {}, \"declared\": {}, \"tcb_depth\": {}, \"tcb_max_stack_bytes\": {}, "
+                                        "\"static_depth\": {}, \"static_max_stack_bytes\": {}, \"functions\": {}}}",
+                                        v.call_graph ? "true" : "false", json_str(v.call_graph_decl), v.cg_depth, v.cg_max_stack, v.cg_entry_depth,
+                                        v.cg_entry_stack, fs));
+        }
         std::string live = "[";
         for (size_t i = 0; i < v.live.size(); ++i) {
             const LiveRange& l = v.live[i];
@@ -1345,6 +1693,22 @@ inline std::string render_doc(const ProjectionReport& r, bool md) {
         badges.push_back({p + "lowering", v.lowering});
         badges.push_back({p + "abi", v.abi});
         badges.push_back({p + "frame mode", v.frame_mode});
+        if (v.call_graph && (v.spill_frame || !v.spill_decl.empty())) {
+            // Phase 2.2 abi.spill_frame summary (TCB certificate values; scratch / spills from the allocator)
+            badges.push_back({p + "abi.spill_frame",
+                              std::format("{}: saved GPRs [{}], saved XMMs [{}], frame {} B, scratch {} B, {} spill(s)",
+                                          v.spill_decl.empty() ? std::string("explicit") : v.spill_decl, gpr_mask_names(v.saved_gprs),
+                                          xmm_mask_names(v.saved_xmms), v.frame_bytes, v.scratch_bytes, v.spill_count)});
+        }
+        if (v.call_graph && (!v.call_graph_decl.empty() || v.cg_rows.size() > 1)) {
+            badges.push_back({p + "call graph", std::format("depth {}, max stack {} B below the entry return address (TCB-certified){}", v.cg_depth,
+                                                            v.cg_max_stack, v.call_graph_decl.empty() ? std::string() : "; declared " + v.call_graph_decl)});
+        } else if (v.call_graph) {
+            badges.push_back({p + "call graph", std::format("leaf (no call.direct): stack {} B below the return address = frame {} B + {} pushed GPR(s) "
+                                                            "(TCB-certified frame)",
+                                                            v.frame_bytes + 8u * uint32_t(std::popcount(v.saved_gprs)), v.frame_bytes,
+                                                            std::popcount(v.saved_gprs))});
+        }
         badges.push_back({p + "Minimal TCB", std::format("{} (cert {}...)", v.tcb_verified ? "VERIFIED" : "REJECTED", v.cert_digest.substr(0, 16))});
         badges.push_back({p + "3-Tier Hybrid", v.hybrid_verdict});
         badges.push_back({p + "code", std::format("{} bytes, {} instructions", v.code_bytes, v.inst_count)});
@@ -1383,6 +1747,32 @@ inline std::string render_doc(const ProjectionReport& r, bool md) {
         o += "\n";
     }
     code(r.pseudocode, "cpp");
+    for (const ArchView& v : r.arches) {
+        if (!v.available || !v.call_graph) continue;
+        // Phase 2.2: per-function frames from the allocator; depth / max stack re-derived from the bytes by the TCB
+        h2(std::format("Static Call Graph & Stack Bound ({})", v.target));
+        if (!v.call_graph_decl.empty() || v.cg_rows.size() > 1) {
+            o += std::format("  call depth: {} (TCB) / {} (static); max stack below the entry return address: {} B (TCB) / {} B (static){}\n\n", v.cg_depth,
+                             v.cg_entry_depth, v.cg_max_stack, v.cg_entry_stack, v.call_graph_decl.empty() ? std::string() : "; declared " + v.call_graph_decl);
+        } else {
+            o += std::format("  leaf unit (no call.direct, no abi.call_graph): call depth 0; max stack below the return address: {} B (static) = "
+                             "TCB-certified frame {} B + {} pushed GPR(s)\n\n",
+                             v.cg_entry_stack, v.frame_bytes, std::popcount(v.saved_gprs));
+        }
+        std::vector<std::vector<std::string>> rows;
+        for (const CallGraphRow& c : v.cg_rows) {
+            std::string callees;
+            for (const std::string& x : c.callees) callees += (callees.empty() ? "" : ", ") + x;
+            rows.push_back({c.entry ? c.name + " (entry)" : "@fn " + c.name, std::format("0x{:04x}", c.offset), std::to_string(c.size),
+                            std::to_string(c.frame_bytes), std::to_string(c.scratch_bytes), gpr_mask_names(c.saved_gprs), xmm_mask_names(c.saved_xmms),
+                            std::to_string(c.spills), std::to_string(c.depth), std::to_string(c.stack_bytes), c.stack_bound,
+                            callees.empty() ? std::string("-") : callees});
+        }
+        o += table({"function", "offset", "size", "frame B", "scratch B", "saved GPRs", "saved XMMs", "spills", "depth", "stack B", "stack_bound",
+                    "calls"},
+                   rows, md);
+        o += "\n  stack B = frame + 8 x pushed GPRs + max over callees (8 B return address + callee stack B); every @fn within its proof.stack_bound.\n";
+    }
     for (const ArchView& v : r.arches) {
         if (!v.available) continue;
         h2(std::format("3. Register live-range timeline ({})", v.target));

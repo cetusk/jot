@@ -3198,7 +3198,7 @@ struct Sum21 {
 
 void test_examples21(const Phase21& p) {
     const TempCache dir;
-    check(kHybridVerifierSchema.starts_with("JOT-HYBRID/5 "), "hybrid verifier schema");
+    check(kHybridVerifierSchema.starts_with("JOT-HYBRID/6 "), "hybrid verifier schema");
     {
         ProofCache cache(dir.path);
         for (auto w : p.all()) {
@@ -3681,7 +3681,7 @@ void review_phase21(const Phase21& p, std::string_view bench, Expect expect) {
     const auto begin = bench.find("\"phase2_1\":{");
     const auto end = bench.find("\"multicore\":", begin);
     const auto phase = begin < end ? bench.substr(begin, end - begin) : std::string_view{};
-    expect(phase.contains("\"hybrid_schema\":\"JOT-HYBRID/5 ") && phase.contains("\"benchmarks\":[") &&
+    expect(phase.contains("\"hybrid_schema\":\"JOT-HYBRID/6 ") && phase.contains("\"benchmarks\":[") &&
                phase.contains("\"gate_n0_ns\":") && phase.contains("\"passed\":true") && !phase.contains("\"passed\":false") &&
                phase.contains("\"failed\":0,\"baselines\""),
            "src/jot_main.cpp:3324  missing or unsuccessful Phase 2.1 benchmark section");
