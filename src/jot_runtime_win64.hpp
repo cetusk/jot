@@ -74,6 +74,11 @@ public:
             spill_frame_ = o.spill_frame_;
             call_graph_ = o.call_graph_;
             fn_count_ = o.fn_count_;
+            scratch_bytes_ = o.scratch_bytes_;
+            call_depth_ = o.call_depth_;
+            call_stack_ = o.call_stack_;
+            fn_spans_ = std::move(o.fn_spans_);
+            fn_stack_ = std::move(o.fn_stack_);
         }
         return *this;
     }
@@ -122,6 +127,11 @@ public:
             case K::GemmMicro6x16F32:
                 if (!(cert.uses_spill_frame && cert.writes_memory && has_ir)) {
                     return "GEMM ABI requires an IR-bound, memory-writing spill-frame certificate";
+                }
+                // The GemmMicroCtx entry is licensed only for the gemm_micro_6x16_f32 certificate shape; any other
+                // memory-writing spill-frame unit (e.g. a generic @wave reduction) is not GEMM code.
+                if (!gemm_abi_identity(cert)) {
+                    return "GEMM ABI requires the gemm_micro_6x16_f32 frame (rbx/rsi/rdi + xmm6..15, 160 B, no scratch, one function)";
                 }
                 return abi_store_mismatch(cert, kind);
         }
@@ -195,6 +205,11 @@ public:
         u.spill_frame_ = cert.uses_spill_frame;
         u.call_graph_ = cert.uses_call_graph;
         u.fn_count_ = std::max<uint32_t>(1u, cert.fn_count);
+        u.scratch_bytes_ = again.scratch_bytes;
+        u.call_depth_ = again.call_graph_depth;
+        u.call_stack_ = again.call_graph_max_stack;
+        u.fn_spans_ = again.fn_spans;
+        u.fn_stack_ = again.fn_stack_bytes;
         return u;
     }
 
@@ -214,6 +229,14 @@ public:
     bool uses_spill_frame() const noexcept { return spill_frame_; }
     bool uses_call_graph() const noexcept { return call_graph_; }
     uint32_t fn_count() const noexcept { return fn_count_; }
+    // Measured facts of the re-verified certificate (bound per call by ffi_call_wave_generic): the entry
+    // frame's actual scratch, the call graph's worst-case depth / stack, and every span with its
+    // transitive worst-case stack.
+    uint32_t scratch_bytes() const noexcept { return scratch_bytes_; }
+    uint32_t call_graph_depth() const noexcept { return call_depth_; }
+    uint32_t call_graph_max_stack() const noexcept { return call_stack_; }
+    const std::vector<FunctionSpan>& fn_spans() const noexcept { return fn_spans_; }
+    const std::vector<uint32_t>& fn_stack_bytes() const noexcept { return fn_stack_; }
 
 private:
     void release() noexcept {
@@ -230,6 +253,11 @@ private:
     bool spill_frame_ = false;
     bool call_graph_ = false;
     uint32_t fn_count_ = 1;
+    uint32_t scratch_bytes_ = 0;
+    uint32_t call_depth_ = 0;
+    uint32_t call_stack_ = 0;
+    std::vector<FunctionSpan> fn_spans_;
+    std::vector<uint32_t> fn_stack_;
 };
 
 // =====================================================================================
@@ -1363,6 +1391,43 @@ inline std::expected<GenericResult, std::string> ffi_call_wave_generic(const Exe
     }
     if (kind != abi::KernelAbi::WaveGeneric && (contract.has_spill_frame || contract.has_call_graph)) {
         return fail("spill-frame / call-graph units are entered through the WaveGeneric ABI only");
+    }
+    // The certificate's measured frame and call graph must lie within the limits this contract declares
+    // (the unit may have been certified under a looser IR that shares the same bytes).
+    if (contract.has_spill_frame) {
+        const uint32_t limit = contract.spill_auto ? contract.spill_max_scratch : contract.spill_scratch_bytes;
+        if (unit.scratch_bytes() > limit) {
+            return fail(std::format("certified frame uses {} B of scratch, above the IR's abi.spill_frame {}={}", unit.scratch_bytes(),
+                                    contract.spill_auto ? "max_scratch" : "scratch", limit));
+        }
+    }
+    if (contract.has_call_graph) {
+        if (unit.call_graph_depth() > contract.call_max_depth) {
+            return fail(std::format("certified call depth {} exceeds abi.call_graph(max_depth={})", unit.call_graph_depth(),
+                                    contract.call_max_depth));
+        }
+        if (unit.call_graph_max_stack() > std::min(contract.call_max_stack_bytes, kCallGraphMaxStack)) {
+            return fail(std::format("certified worst-case stack {} B exceeds abi.call_graph(max_stack_bytes={})", unit.call_graph_max_stack(),
+                                    contract.call_max_stack_bytes));
+        }
+    }
+    if (!contract.fns.empty()) {
+        const auto& spans = unit.fn_spans();
+        const auto& stack = unit.fn_stack_bytes();
+        if (spans.size() != 1 + contract.fns.size() || stack.size() != spans.size()) {
+            return fail("certificate does not carry one verified span and stack bound per function");
+        }
+        for (size_t i = 0; i < contract.fns.size(); ++i) {
+            const auto& f = contract.fns[i];
+            const FunctionSpan& h = spans[i + 1];
+            if (h.name != f.name || !h.has_spill_frame || !h.spill_auto || h.max_scratch != fn_span_max_scratch(f.stack_bound)) {
+                return fail(std::format("certified span '{}' is not @fn {} under its proof.stack_bound({}) frame policy", h.name, f.name,
+                                        f.stack_bound));
+            }
+            if (stack[i + 1] > f.stack_bound) {
+                return fail(std::format("@fn {} needs {} B of stack, above its proof.stack_bound({})", f.name, stack[i + 1], f.stack_bound));
+            }
+        }
     }
     const bool ret_void = plan->ret_void;
     const auto ret_scalar = plan->ret_scalar;

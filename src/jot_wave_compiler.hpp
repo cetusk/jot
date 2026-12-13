@@ -4335,7 +4335,9 @@ private:
     // (spill everywhere: a reload before every use, a store after every definition, each through a fresh
     // short-lived temporary). The frame (callee-saved pushes actually used, xmm6..15 saves, scratch) is
     // derived from the final coloring.
-    uint32_t scratch_limit() const { return A.spill_auto ? (A.max_scratch & ~15u) : A.max_scratch; }
+    // Scratch bytes the frame may carry: auto K (a multiple of 8; the 0 / 8 alignment pad is not scratch)
+    // or the declared explicit scratch.
+    uint32_t scratch_limit() const { return A.max_scratch; }
 
     void run_spill() {
         for (int round = 0; round < 2048; ++round) {
@@ -4398,7 +4400,7 @@ private:
         const uint32_t size = kind == 2 ? 32u : 8u;
         const uint32_t off = (slot_bytes + size - 1) / size * size;
         slot_bytes = off + size;
-        const uint32_t need = (slot_bytes + 15u) & ~15u;
+        const uint32_t need = (slot_bytes + 7u) & ~7u;
         if (need > scratch_limit()) {
             fail(std::format("wave.ra: {} B of spill slots exceed abi.spill_frame {}={} (raise it or lower the register pressure)", need,
                              A.spill_auto ? "max_scratch" : "scratch", A.max_scratch));
@@ -4451,10 +4453,10 @@ private:
     }
 
     // Canonical frame of the final coloring (jot_tcb.hpp verify_spill_frame):
-    //   auto      P = used callee-saved GPRs, X = used xmm6..15, scratch = spill slots (16-byte rounded)
+    //   auto      P = used callee-saved GPRs, X = used xmm6..15, scratch = spill slots (8-byte rounded)
     //   explicit  exactly the declared save_gpr / save_xmm / scratch
-    //   frame = 16X + scratch + (P even ? 8 : 0), or 0 without xmm saves and scratch -- then 8 when a call
-    //   needs (8 + 8P + frame) % 16 == 0 at the call site (P even).
+    //   frame = 16X + scratch + pad with pad = (8 + 8P + scratch) % 16 (spill_frame_bytes), or 0 without xmm
+    //   saves and scratch -- then 8 when a call needs (8 + 8P + frame) % 16 == 0 at the call site (P even).
     void finish_frame() {
         uint16_t used_g = 0, used_v = 0;
         for (size_t v = 0; v < L.vregs.size(); ++v) {
@@ -4463,7 +4465,7 @@ private:
             else used_g |= uint16_t(1u << phys[v]);
         }
         has_call = std::any_of(L.code.begin(), L.code.end(), [](const MInst& m) { return m.op == MOp::Call; });
-        const uint32_t slots = (slot_bytes + 15u) & ~15u;
+        const uint32_t slots = (slot_bytes + 7u) & ~7u;
         if (A.spill_auto) {
             save_gprs = uint16_t(used_g & kSpillSavableGprs);
             save_xmms = uint16_t(used_v & kNonvolatileVecs);
@@ -4475,7 +4477,7 @@ private:
         }
         const unsigned P = unsigned(std::popcount(save_gprs)), X = unsigned(std::popcount(save_xmms));
         if (X == 0 && scratch == 0) frame_bytes = (A.spill_auto && has_call && P % 2 == 0) ? 8u : 0u;
-        else frame_bytes = 16u * X + scratch + (P % 2 == 0 ? 8u : 0u);
+        else frame_bytes = spill_frame_bytes(save_gprs, save_xmms, scratch);
         if (frame_bytes > kSpillMaxFrame) fail(std::format("wave.ra: frame of {} B exceeds {} B", frame_bytes, kSpillMaxFrame));
         if (has_call && (8u + 8u * P + frame_bytes) % 16u != 0) {
             fail("call.direct needs rsp 16-byte aligned at the call site: the explicit abi.spill_frame saves an even number of "
@@ -5139,17 +5141,8 @@ inline std::expected<CompiledUnit, std::string> compile_wave_unit(const UnitIR& 
                 wave::fail(std::format("@fn {}: {}", progs[i]->unit, e.what()));
             }
         }
-        // The TCB classifies every body store -- [rsp + disp] spill slots included -- as a memory write
-        // (writes_memory), which @axiom must license with a region_mut<...> parameter.
-        bool has_mut = false;
-        for (const wave::WParam& w : E.params) has_mut = has_mut || (w.k == wave::WParam::K::Region && w.mut);
-        for (size_t i = 0; i < progs.size(); ++i) {
-            if (ras[i]->spills > 0 && !has_mut) {
-                wave::fail(std::format("{}: {} stack spill(s) in a unit without a region_mut<...> parameter (the TCB counts [rsp] spill "
-                                       "stores as memory writes: abi.write_to_readonly); lower the register pressure",
-                                       i == 0 ? std::string("@wave") : "@fn " + progs[i]->unit, ras[i]->spills));
-            }
-        }
+        // [rsp + disp] spill stores land in the function's own verified scratch area: the TCB keeps them out of
+        // writes_memory (caller-region stores only), so a read-only unit may spill like any other.
         // static call graph (the TCB re-derives it from the bytes): acyclic, depth, transitive stack
         std::vector<wave::FnStats> st(progs.size());
         for (size_t i = 0; i < progs.size(); ++i) {

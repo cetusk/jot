@@ -256,6 +256,7 @@ inline std::vector<uint8_t> encode_blob(const CacheEntry& e) {
     w.u8(c.uses_spill_frame ? 1 : 0);
     w.u32(uint32_t(c.saved_gprs) | (uint32_t(c.saved_xmms) << 16));
     w.u32(c.frame_bytes);
+    w.u32(c.scratch_bytes);
     w.u8(c.uses_nt_stores ? 1 : 0);
     // JOT-CERT/5: multi-function buffer + static call graph
     w.u8(c.uses_call_graph ? 1 : 0);
@@ -271,6 +272,8 @@ inline std::vector<uint8_t> encode_blob(const CacheEntry& e) {
         w.u32(s.max_scratch);
         w.u32(uint32_t(s.expected_gprs) | (uint32_t(s.expected_xmms) << 16));
     }
+    w.u32(uint32_t(c.fn_stack_bytes.size()));
+    for (uint32_t b : c.fn_stack_bytes) w.u32(b);
     w.u8(c.verified ? 1 : 0);
     w.digest(c.cert_digest);
     // Hybrid verifier verdicts
@@ -340,6 +343,7 @@ inline std::optional<CacheEntry> decode_blob(std::span<const uint8_t> blob) {
     c.saved_gprs = uint16_t(frame_regs & 0xFFFFu);
     c.saved_xmms = uint16_t(frame_regs >> 16);
     c.frame_bytes = r.u32();
+    c.scratch_bytes = r.u32();
     c.uses_nt_stores = r.u8() != 0;
     c.uses_call_graph = r.u8() != 0;
     c.fn_count = r.u32();
@@ -362,6 +366,10 @@ inline std::optional<CacheEntry> decode_blob(std::span<const uint8_t> blob) {
             s.expected_xmms = uint16_t(masks >> 16);
             c.fn_spans.push_back(std::move(s));
         }
+    }
+    if (auto n = r.count(4)) {
+        if (*n > kMaxFunctionSpans) return std::nullopt;
+        for (uint32_t i = 0; i < *n && r.ok; ++i) c.fn_stack_bytes.push_back(r.u32());
     }
     c.verified = r.u8() != 0;
     c.cert_digest = r.digest();
@@ -643,7 +651,9 @@ private:
                 if (c.fn_spans.empty() && c.fn_count > 1) return false;
                 return abi_store_mismatch(c, K(abi_tag)) == nullptr;
             case uint32_t(K::GemmMicro6x16F32):
-                return c.uses_spill_frame && c.writes_memory && abi_store_mismatch(c, K(abi_tag)) == nullptr;
+                // Exactly the gemm_micro_6x16_f32 certificate shape (gemm_abi_identity): a generic spill-frame
+                // unit that also writes memory is never cached under the GEMM entry convention.
+                return gemm_abi_identity(c) && abi_store_mismatch(c, K(abi_tag)) == nullptr;
             default:  // probes (ProbeAddChain / ProbeFma* / ProbeLoadBw) and undefined tags
                 return false;
         }
@@ -691,6 +701,7 @@ private:
             fresh.inst_count != c.inst_count || fresh.used_gprs != c.used_gprs || fresh.used_vecs != c.used_vecs ||
             fresh.writes_memory != c.writes_memory || fresh.uses_spill_frame != c.uses_spill_frame ||
             fresh.saved_gprs != c.saved_gprs || fresh.saved_xmms != c.saved_xmms || fresh.frame_bytes != c.frame_bytes ||
+            fresh.scratch_bytes != c.scratch_bytes || fresh.fn_stack_bytes != c.fn_stack_bytes ||
             fresh.uses_nt_stores != c.uses_nt_stores || fresh.uses_call_graph != c.uses_call_graph ||
             fresh.fn_count != c.fn_count || fresh.call_graph_depth != c.call_graph_depth ||
             fresh.call_graph_max_stack != c.call_graph_max_stack || fresh.fn_spans != c.fn_spans ||

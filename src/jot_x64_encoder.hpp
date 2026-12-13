@@ -1094,11 +1094,13 @@ public:
 
     // Canonical Win64 frame (jot_tcb.hpp verify_spill_frame): pushes of the saved callee-saved GPRs in
     // ascending register order, sub rsp, F (iff F > 0), then vmovaps [rsp + 16t], xmm(6..15 ascending).
-    // F = 16*X + scratch + (P even ? 8 : 0) unless X == scratch == 0 (then 0), so rsp is 16-byte aligned.
+    // F = 16*X + scratch + pad unless X == scratch == 0 (then 0), with pad = (8 + 8*P + scratch) % 16 for a
+    // scratch that is a multiple of 8, so (8 + 8*P + F) % 16 == 0: rsp is 16-byte aligned after the prologue
+    // (an 8-byte scratch request with P even needs no pad; with P odd it needs 8).
     static uint32_t frame_bytes(uint16_t gprs, uint16_t xmms, uint32_t scratch) {
         const unsigned P = unsigned(std::popcount(gprs)), X = unsigned(std::popcount(xmms));
         if (X == 0 && scratch == 0) return 0;
-        return 16u * X + scratch + ((P % 2 == 0) ? 8u : 0u);
+        return 16u * X + scratch + (8u + 8u * P + scratch) % 16u;
     }
     void spill_prologue(uint16_t gprs, uint16_t xmms, uint32_t frame) {
         for (uint8_t r = 0; r < 16; ++r) {

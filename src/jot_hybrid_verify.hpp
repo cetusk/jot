@@ -280,6 +280,7 @@ namespace hv {
 using tcb_detail::parse_call;
 using tcb_detail::split_args;
 using tcb_detail::trim;
+using tcb_detail::eval_size_bound;
 
 inline bool is_ident_char(char c) {
     return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '%' ||
@@ -9975,6 +9976,15 @@ private:
             const Stmt& s = body[j];
             const std::string& h = s.head;
             if (h.starts_with("proof.")) continue;
+            if (h == "wave.return_void") {  // a void @fn: no value (the caller discards it)
+                ret_ = IVal{IVal::Int, 0, {}, -1};
+                return St::Returned;
+            }
+            if (h.starts_with("call.direct(")) {  // a standalone (void) helper call: effects only
+                auto c = parse_call(h);
+                if (!c || c->args.empty() || !call_fn(c->args, F)) return St::Error;
+                continue;
+            }
             if (h.starts_with("wave.return(")) {
                 auto c = parse_call(h);
                 if (!c || c->args.size() != 1) return bad("malformed wave.return"), St::Error;
@@ -10112,25 +10122,21 @@ private:
                 if (*ub - i < *st) break;  // i + step would wrap past ub
             }
         } else {
-            // wave.while: proof.terminates(max_steps = E) budget; header cond; at most E body executions.
-            uint64_t budget = 0;
+            // wave.while: proof.terminates(max_steps = E) budget; header cond; at most E body executions. E is a
+            // constant, a u64 parameter, or parameter + / * constant, evaluated exactly in u64 (a budget of 0, e.g.
+            // max_steps = N at N = 0, runs no iteration; an overflowing budget saturates like the hardware counter).
+            std::optional<uint64_t> budget;
             for (const Stmt& b : s.body) {
                 auto c = parse_call(b.head);
                 if (!c || c->name != "proof.terminates" || c->args.size() != 1) continue;
                 const std::string a(trim(c->args[0]));
                 if (!a.starts_with("max_steps = ")) continue;
                 const std::string e = a.substr(12);
-                auto ex = parse_ex(e);
-                IntEnv env;
-                for (const auto& [k, v] : F.env) {
-                    if (v.k == IVal::Int && !k.empty() && k[0] != '%') env[k] = int64_t(std::min<uint64_t>(v.u, uint64_t(INT64_MAX)));
-                }
-                auto bv = ex ? eval_int(*ex, env) : std::nullopt;
-                if (!bv || *bv < 1) return bad(std::format("wave.while max_steps '{}' is not a positive evaluable bound", e));
-                budget = uint64_t(*bv);
+                budget = step_budget(e, F);
+                if (!budget) return bad(std::format("wave.while max_steps '{}' is not an evaluable u64 budget", e));
             }
-            if (budget == 0) return bad("wave.while without proof.terminates(max_steps = ..)");
-            for (uint64_t rem = budget; rem > 0; --rem) {
+            if (!budget) return bad("wave.while without proof.terminates(max_steps = ..)");
+            for (uint64_t rem = *budget; rem > 0; --rem) {
                 bool stop = false;
                 if (!body_once(stop)) return false;
                 if (stop) break;
@@ -10140,6 +10146,52 @@ private:
         if (ch.results.size() != it.size()) return bad("loop result arity != iter arity");
         for (size_t k = 0; k < it.size(); ++k) F.env[ch.results[k].first] = it[k];
         return true;
+    }
+
+    // max_steps = K | P | P + K | P * K over the u64 value of parameter P (saturating at 2^64 - 1).
+    std::optional<uint64_t> step_budget(std::string_view e, Frame& F) {
+        e = trim(e);
+        if (auto k = parse_lit(e)) return *k;
+        for (const char op : {'+', '*'}) {
+            const size_t p = e.find(op);
+            if (p == std::string_view::npos) continue;
+            auto it = F.env.find(trim(e.substr(0, p)));
+            auto k = parse_lit(trim(e.substr(p + 1)));
+            if (it == F.env.end() || it->second.k != IVal::Int || !k) return std::nullopt;
+            const uint64_t v = it->second.u;
+            if (op == '+') return v > UINT64_MAX - *k ? UINT64_MAX : v + *k;
+            return *k != 0 && v > UINT64_MAX / *k ? UINT64_MAX : v * *k;
+        }
+        auto it = F.env.find(e);
+        if (it == F.env.end() || it->second.k != IVal::Int) return std::nullopt;
+        return it->second.u;
+    }
+
+    // call.direct(fn, args...): binds the callee parameters and runs its body in a fresh frame.
+    std::optional<IVal> call_fn(const std::vector<std::string>& a, Frame& F) {
+        const UnitModel::Fn* fn = M_.find_fn(trim(a[0]));
+        if (!fn || fn->params.size() + 1 != a.size()) {
+            bad(std::format("call.direct to unknown @fn / wrong arity '{}'", a[0]));
+            return std::nullopt;
+        }
+        if (F.depth >= 16) {
+            bad("call depth exceeds 16 (recursion?)");
+            return std::nullopt;
+        }
+        Frame G;
+        G.depth = F.depth + 1;
+        G.types = value_types(fn->params, fn->dir->body);
+        for (size_t k = 0; k < fn->params.size(); ++k) {
+            auto v = val(F, a[k + 1]);
+            if (!v) return std::nullopt;
+            G.env[fn->params[k].name] = *v;
+        }
+        const auto saved_ret = ret_;
+        const auto saved_y = yield_;
+        auto r = run_body(fn->dir->body, G);
+        ret_ = saved_ret;
+        yield_ = saved_y;
+        return r;
     }
 
     bool def(const Def& d, Frame& F) {
@@ -10262,22 +10314,7 @@ private:
             return puti(v);
         }
         if (op == "call.direct" && !a.empty()) {
-            const UnitModel::Fn* fn = M_.find_fn(trim(a[0]));
-            if (!fn || fn->params.size() + 1 != a.size()) return bad(std::format("call.direct to unknown @fn / wrong arity '{}'", a[0]));
-            if (F.depth >= 16) return bad("call depth exceeds 16 (recursion?)");
-            Frame G;
-            G.depth = F.depth + 1;
-            G.types = value_types(fn->params, fn->dir->body);
-            for (size_t k = 0; k < fn->params.size(); ++k) {
-                auto v = val(F, a[k + 1]);
-                if (!v) return false;
-                G.env[fn->params[k].name] = *v;
-            }
-            const auto saved_ret = ret_;
-            const auto saved_y = yield_;
-            auto r = run_body(fn->dir->body, G);
-            ret_ = saved_ret;
-            yield_ = saved_y;
+            auto r = call_fn(a, F);
             if (!r) return false;
             return put(*r);
         }
@@ -11411,6 +11448,70 @@ inline size_t yield_arity(const std::vector<Stmt>& b) {
     return c && c->name == "wave.yield" ? c->args.size() : SIZE_MAX;
 }
 
+// An SSA definition, or a standalone `call.direct(fn, args...)` statement (a void helper call, typed "void").
+inline std::optional<Def> call_or_def(std::string_view head) {
+    if (auto d = parse_def(head)) return d;
+    if (!trim(head).starts_with("call.direct(")) return std::nullopt;
+    auto c = parse_call(head);
+    if (!c || c->name != "call.direct") return std::nullopt;
+    Def d;
+    d.type = "void";
+    d.rhs = std::string(trim(head));
+    d.op = "call.direct";
+    d.args = c->args;
+    return d;
+}
+
+// Inclusive req proof.size(P <= B) / (P < B) upper bound of an @axiom parameter (nullopt: unbounded).
+inline std::optional<uint64_t> size_bound_of(const UnitModel& M, std::string_view p) {
+    std::optional<uint64_t> best;
+    for (const std::string& q : M.size_reqs) {
+        const size_t lt = q.find('<');
+        if (lt == std::string::npos || trim(std::string_view(q).substr(0, lt)) != p) continue;
+        const bool incl = lt + 1 < q.size() && q[lt + 1] == '=';
+        auto b = eval_size_bound(std::string_view(q).substr(lt + (incl ? 2 : 1)));
+        if (!b || (!incl && *b == 0)) continue;
+        const uint64_t v = incl ? *b : *b - 1;
+        best = best ? std::min(*best, v) : v;
+    }
+    return best;
+}
+
+// A legal wave.while step budget (PHASE_2_2_SPEC 2.1): a constant K in [1, 2^24], a u64 parameter of the enclosing
+// body, or parameter + K / parameter * K whose req proof.size bound excludes a 64-bit overflow. Returns the
+// constant for the constant form (0 for the parameterized forms), nullopt for an illegal budget.
+inline std::optional<uint64_t> while_budget(const UnitModel& M, const std::vector<Param>& params, bool entry, std::string_view e) {
+    e = trim(e);
+    auto konst = [](std::string_view t) -> std::optional<uint64_t> {
+        t = trim(t);
+        if (t.empty() || (t.size() > 1 && t.front() == '0')) return std::nullopt;
+        auto v = parse_lit(t);
+        if (!v || *v < 1 || *v > kWhileMaxSteps) return std::nullopt;
+        return *v;
+    };
+    auto u64_param = [&](std::string_view n) {
+        n = trim(n);
+        return std::ranges::any_of(params, [&](const Param& q) { return !q.region && q.name == n && q.type == "u64"; });
+    };
+    if (e.find_first_of("+*") == std::string_view::npos) {
+        if (auto k = konst(e)) return *k;
+        if (u64_param(e)) return uint64_t(0);
+        return std::nullopt;
+    }
+    for (const char op : {'+', '*'}) {
+        const size_t p = e.find(op);
+        if (p == std::string_view::npos) continue;
+        if (e.find_first_of("+*", p + 1) != std::string_view::npos) return std::nullopt;
+        const std::string_view lhs = trim(e.substr(0, p));
+        const auto k = konst(e.substr(p + 1));
+        if (!k || !u64_param(lhs) || !entry) return std::nullopt;
+        const auto b = size_bound_of(M, lhs);
+        if (!b || (op == '+' ? *b > UINT64_MAX - *k : *b > UINT64_MAX / *k)) return std::nullopt;
+        return uint64_t(0);
+    }
+    return std::nullopt;
+}
+
 inline void wf_body(const UnitModel& M, const std::vector<Param>& params, const std::vector<Stmt>& top, const std::string& where,
                     TierReport& R, WfCounts& W) {
     const auto types = value_types(params, top);
@@ -11427,15 +11528,17 @@ inline void wf_body(const UnitModel& M, const std::vector<Param>& params, const 
                 const CfHead ch = parse_cf_head(h);
                 const Stmt* first = s.body.empty() ? nullptr : &s.body.front();
                 auto pt = first ? parse_call(first->head) : std::nullopt;
-                std::optional<int64_t> steps;
+                std::optional<uint64_t> steps;
                 if (pt && pt->name == "proof.terminates" && pt->args.size() == 1 && trim(pt->args[0]).starts_with("max_steps = ")) {
-                    if (auto ex = parse_ex(trim(pt->args[0]).substr(12))) steps = eval_int(*ex, IntEnv{});
+                    steps = while_budget(M, params, where == "@wave", trim(pt->args[0]).substr(12));
                 }
-                if (!steps || *steps < 1 || *steps > 4096) {
+                if (!steps) {
                     fail(R, "tier1.p22_while", where,
-                         std::format("'{}': the first statement must be proof.terminates(max_steps = K), K a constant in [1, 4096]", h));
+                         std::format("'{}': the first statement must be proof.terminates(max_steps = E): E a constant in [1, {}], a u64 "
+                                     "parameter, or parameter + / * constant without 64-bit overflow under req proof.size",
+                                     h, kWhileMaxSteps));
                 } else {
-                    W.max_steps.push_back(uint64_t(*steps));
+                    W.max_steps.push_back(*steps);
                 }
                 size_t conds = 0;
                 for (const Stmt& b : s.body) {
@@ -11503,8 +11606,14 @@ inline void wf_body(const UnitModel& M, const std::vector<Param>& params, const 
                         fail(R, "tier1.p22_switch", where, std::format("'{}' must end in wave.yield of {} values", c.head, ch.results.size()));
                     }
                 }
-                if (defaults != 1) fail(R, "tier1.p22_switch", where, std::format("'{}': exactly one wave.default required (exhaustiveness)", h));
-            } else if (auto d = parse_def(h)) {
+                // A value-producing switch (-> (...)) must be exhaustive (exactly one wave.default); a switch without
+                // results may omit it (an unmatched tag executes no arm).
+                if (!ch.results.empty() && defaults != 1) {
+                    fail(R, "tier1.p22_switch", where, std::format("'{}': exactly one wave.default required (exhaustiveness)", h));
+                } else if (defaults > 1) {
+                    fail(R, "tier1.p22_switch", where, std::format("'{}': at most one wave.default", h));
+                }
+            } else if (auto d = call_or_def(h)) {
                 if (d->op.ends_with(".checked")) {
                     ++W.checked;
                     const bool sg = d->op[0] == 's';
@@ -11557,7 +11666,7 @@ inline void wf_body(const UnitModel& M, const std::vector<Param>& params, const 
 
 inline void collect_callees(const std::vector<Stmt>& body, std::vector<std::string>& out) {
     walk(body, [&](const Stmt& s, size_t) {
-        if (auto d = parse_def(s.head); d && d->op == "call.direct" && !d->args.empty()) out.emplace_back(trim(d->args[0]));
+        if (auto d = call_or_def(s.head); d && d->op == "call.direct" && !d->args.empty()) out.emplace_back(trim(d->args[0]));
     });
 }
 
@@ -11567,7 +11676,11 @@ inline void tier1_structure(const UnitModel& M, TierReport& R, WfCounts& W) {
     for (const UnitModel::Fn& f : M.fns) {
         if (!f.has_stack_bound) fail(R, "tier1.p22_call", "@fn " + f.name, "every @fn must state proof.stack_bound(B)");
         const Stmt* l = last_stmt(f.dir->body);
-        if (!l || !l->head.starts_with("wave.return(")) fail(R, "tier1.p22_call", "@fn " + f.name, "the body must end in wave.return");
+        const bool ends = l && (f.ret_type == "void" ? l->head == "wave.return_void" : l->head.starts_with("wave.return("));
+        if (!ends) {
+            fail(R, "tier1.p22_call", "@fn " + f.name,
+                 f.ret_type == "void" ? "a void @fn body must end in wave.return_void" : "the body must end in wave.return(<value>)");
+        }
         wf_body(M, f.params, f.dir->body, "@fn " + f.name, R, W);
     }
     // the IR call graph: acyclic, depth within abi.call_graph(max_depth)
@@ -11661,6 +11774,80 @@ inline void tier1_midpoint(const UnitModel& M, TierReport& R) {
     }
 }
 
+// Constant provenance: every constant a flag-producing comparison of the machine code tests against (cmp r, imm /
+// test r, imm / `mov t, imm ; cmp r, t`) must come from the IR -- an integer literal of the @wave / @fn text (case
+// literals, step budgets, const.*, compared literals) in any of its 8/16/32/64-bit two's-complement forms -- or be
+// one of the compiler's own guard constants (0, 1, -1, INT32_MIN, INT64_MIN). Sampled differential runs cannot hit
+// a branch keyed on one foreign 64-bit value (e.g. `cmp rax, 123456789 ; cmove rax, rcx` before ret), so such a
+// comparison is rejected structurally, whatever the inputs.
+inline void tier1_constants(const UnitModel& M, std::span<const XInst> X0, TierReport& R) {
+    std::set<uint64_t> ok;
+    auto add = [&](uint64_t v) {
+        for (int bits : {8, 16, 32, 64}) {
+            const uint64_t t = trunc_to(v, bits);
+            ok.insert(t);
+            ok.insert(uint64_t(sext_from(t, bits)));
+        }
+    };
+    for (uint64_t v : {uint64_t(0), uint64_t(1), ~uint64_t(0), uint64_t(1) << 31, uint64_t(1) << 63}) add(v);
+    auto scan = [&](std::string_view t) {
+        for (size_t i = 0; i < t.size(); ++i) {
+            if (t[i] < '0' || t[i] > '9') continue;
+            const char p = i ? t[i - 1] : ' ';
+            size_t j = i;
+            while (j < t.size() && ((t[j] >= '0' && t[j] <= '9') || t[j] == 'x' || (t[j] >= 'a' && t[j] <= 'f') || (t[j] >= 'A' && t[j] <= 'F'))) ++j;
+            const bool word = (p >= 'a' && p <= 'z') || (p >= 'A' && p <= 'Z') || p == '_' || p == '%' || p == '.' || (p >= '0' && p <= '9');
+            if (!word) {
+                if (auto v = parse_lit(t.substr(i, j - i))) {
+                    add(*v);
+                    if (p == '-') add(~*v + 1);
+                }
+            }
+            i = j;
+        }
+    };
+    auto scan_dir = [&](const Directive* d) {
+        if (!d) return;
+        scan(d->header);
+        walk(d->body, [&](const Stmt& st, size_t) { scan(st.head); });
+    };
+    scan_dir(M.wave);
+    for (const UnitModel::Fn& f : M.fns) scan_dir(f.dir);
+    std::string foreign;
+    size_t checked = 0;
+    for (const SpanView& sv : span_views(M, X0)) {
+        for (size_t i = 0; i < sv.X.size(); ++i) {
+            const XInst& c = sv.X[i];
+            std::optional<uint64_t> k;
+            if (c.vex || c.two_byte) continue;
+            if (alu_kind(c) == 7 && c.has_imm && c.op >= 0x80) {
+                k = uint64_t(c.imm);
+            } else if (is_test(c) && c.has_imm) {
+                k = uint64_t(c.imm);
+            } else if (alu_kind(c) == 7 && !c.has_imm && !c.mem && (c.op == 0x39 || c.op == 0x3B) && i > 0) {
+                const XInst& mv = sv.X[i - 1];
+                if (!mv.vex && !mv.two_byte && mv.op >= 0xB8 && mv.op <= 0xBF && mv.has_imm && (mv.embedded == c.rm || mv.embedded == c.reg)) {
+                    k = mv.W ? uint64_t(mv.imm) : uint64_t(uint32_t(mv.imm));
+                }
+            }
+            if (!k) continue;
+            ++checked;
+            if (!ok.count(*k) && !ok.count(trunc_to(*k, c.opsize > 0 && c.opsize < 64 ? c.opsize : 64))) {
+                if (foreign.size() < 200) foreign += std::format(" {}@0x{:x}", int64_t(*k), c.offset);
+            }
+        }
+    }
+    if (!foreign.empty()) {
+        fail(R, "tier1.p22_const_binding", "machine code",
+             std::format("comparison constant(s){} are neither IR literals nor compiler guard constants: a branch / select keyed on a "
+                         "foreign value is not a lowering of the IR", foreign));
+    } else if (checked) {
+        R.proofs.push_back(std::format("constant provenance: all {} machine comparison constants are IR literals or guard constants (0, 1, -1, "
+                                       "INT32_MIN, INT64_MIN)", checked));
+        ++R.obligations;
+    }
+}
+
 // Machine dispatch binding: switch compare chains, guarded div / idiv with quotient / remainder selection, and the
 // E8 call sequence of every span against the IR callee sequence of the corresponding body.
 inline void tier1_dispatch(const UnitModel& M, std::span<const XInst> X0, TierReport& R, const WfCounts& W) {
@@ -11671,7 +11858,18 @@ inline void tier1_dispatch(const UnitModel& M, std::span<const XInst> X0, TierRe
             for (size_t i = 0; i + 1 < sv.X.size(); ++i) {
                 const XInst& c = sv.X[i];
                 const XInst& j = sv.X[i + 1];
-                if (alu_kind(c) == 7 && c.has_imm && !c.mem && c.op >= 0x80 && j.flow == Flow::Jcc && j.cc == 4) code_lits.insert(c.imm);
+                if (j.flow != Flow::Jcc || j.cc != 4 || alu_kind(c) != 7 || c.mem) continue;
+                if (c.has_imm && c.op >= 0x80) {
+                    code_lits.insert(c.imm);
+                } else if (!c.has_imm && (c.op == 0x39 || c.op == 0x3B) && i > 0 &&
+                           !(i + 2 < sv.X.size() && !sv.X[i + 2].vex && !sv.X[i + 2].two_byte && sv.X[i + 2].op == 0x99)) {
+                    // a literal outside the sign-extended imm32 range: `mov t, imm ; cmp tag, t ; je case` (not the
+                    // INT_MIN test of a guarded idiv, whose je falls through into cqo / cdq)
+                    const XInst& mv = sv.X[i - 1];
+                    if (!mv.vex && !mv.two_byte && mv.op >= 0xB8 && mv.op <= 0xBF && mv.has_imm && (mv.embedded == c.rm || mv.embedded == c.reg)) {
+                        code_lits.insert(int64_t(mv.W ? uint64_t(mv.imm) : uint64_t(uint32_t(mv.imm))));
+                    }
+                }
             }
         }
         if (code_lits != W.case_lits) {
@@ -11707,7 +11905,9 @@ inline void tier1_dispatch(const UnitModel& M, std::span<const XInst> X0, TierRe
             if (x.vex || x.two_byte || x.op != 0xF7 || (x.digit != 6 && x.digit != 7)) continue;
             const size_t sg = x.digit == 7 ? 1 : 0;
             const XInst* nx = i + 1 < sv.X.size() ? &sv.X[i + 1] : nullptr;
-            const bool mov_from = nx && !nx->vex && !nx->two_byte && nx->op == 0x89 && !nx->mem && nx->opsize == x.opsize;
+            // the quotient / remainder is copied out at (at least) the division width (a 32-bit result may be moved as 64 bits
+            // and then re-extended to its declared type)
+            const bool mov_from = nx && !nx->vex && !nx->two_byte && nx->op == 0x89 && !nx->mem && nx->opsize >= x.opsize && nx->opsize >= 32;
             if (mov_from && nx->reg == 0) ++mc_q[sg];
             else if (mov_from && nx->reg == 2) ++mc_r[sg];
             else ++mc_other;
@@ -11968,6 +12168,7 @@ inline void tier1(const UnitModel& M, std::span<const XInst> X0, TierReport& R) 
     for (const std::string& e : M.ensures) sum_contract |= e.find("sum_reassoc(") != std::string::npos;
     if (sum_contract) tier1_sum_reassoc(M, R);
     tier1_dispatch(M, X0, R, W);
+    tier1_constants(M, X0, R);
     DiffStats S;
     differential(M, X0, R, S, SC);
 }
@@ -11982,7 +12183,7 @@ class SymWalk {
 public:
     SymWalk(const UnitModel& M, TierReport& R) : M_(M), R_(R) {}
     bv::BvSolver S;
-    size_t proven = 0, accesses = 0, invariants = 0, ranked = 0, budgets = 0, calls = 0;
+    size_t proven = 0, accesses = 0, invariants = 0, ranked = 0, budgets = 0, calls = 0, bounded = 0;
     uint64_t sat_calls = 0;
     bool failed = false;
 
@@ -12374,7 +12575,24 @@ private:
             }
         }
         const std::string where = std::format("'{}'", s.head);
-        if (!ab || y.size() != n || y[ab->first].k != SymV::Bv || y[ab->second].k != SymV::Bv || !all_bv) {
+        bool has_rank = ab && y.size() == n && y[ab->first].k == SymV::Bv && y[ab->second].k == SymV::Bv && all_bv;
+        // A halving rank (binary search) is required only where the lower-bound search contract relies on the loop
+        // leaving through wave.cond. Any other wave.while terminates by its hardware step budget alone: the counter
+        // (max_steps, a constant or u64 parameter) is decremented on every back edge and exits at 0 (the IR semantics
+        // include the same budget), so no ranking function is needed.
+        bool search = false;
+        for (const std::string& e : M_.ensures) search = search || e.find("sorted_ascending(") != std::string::npos;
+        if (has_rank && !search) {
+            const auto [ia, ib] = *ab;
+            const bv::BV rank = S.sub(v_entry[ib], v_entry[ia]);
+            const bv::BV next = S.sub(y[ib].b, y[ia].b);
+            const bool order = std::ranges::any_of(cands, [&](const Cand& c) { return !c.vs_init && c.i == ia && c.j == ib; });
+            has_rank = order && holds(S.ult(next, rank)) && holds(S.ule(next, S.lshr(rank, 1)));
+        }
+        if (!has_rank && !search) {
+            path_.resize(mark);
+            ++bounded;
+        } else if (!has_rank) {
             if (emit_) {
                 failed = true;
                 fail(R_, "tier2.p22_while_rank", where, "no ranking function: wave.cond must be cmp.lt(a, b) over two integer iter values");
@@ -12395,12 +12613,12 @@ private:
             ++ranked;
             // budget: rank0 >> max_steps == 0 (each iteration halves the rank, so the loop exits through wave.cond)
             const bv::BV rank0 = S.sub(init[ib], init[ia]);
-            if (max_steps == 0) {
+            if (max_steps == 0 && search) {
                 if (emit_) {
                     failed = true;
-                    fail(R_, "tier2.p22_while_budget", where, "no proof.terminates(max_steps)");
+                    fail(R_, "tier2.p22_while_budget", where, "the search loop needs a constant proof.terminates(max_steps = K)");
                 }
-            } else if (max_steps < 64) {
+            } else if (max_steps < 64 && search) {
                 oblige(S.eq(S.lshr(rank0, size_t(max_steps)), c64(0)),
                        where + std::format(": step budget sufficiency (initial rank >> {} == 0 under the size requirements)", max_steps));
                 ++budgets;
@@ -12661,18 +12879,23 @@ inline void tier2_machine(const UnitModel& M, std::span<const XInst> X0, TierRep
             if (dv.vex || dv.two_byte || dv.op != 0xF7 || (dv.digit != 6 && dv.digit != 7)) continue;
             const bool sg = dv.digit == 7;
             const std::string where = at(dv);
-            if (dv.mem || dv.opsize != 64 || dv.rm == 0 || dv.rm == 2) {
-                fail(R, "tier2.p22_div_guard", where, "divisor must be a 64-bit register other than rax / rdx");
+            // 64-bit (rdx:rax / r64) and 32-bit (edx:eax / r32, i32 / u32 checked ops) forms share one window model;
+            // every flag / register fact of a 32-bit instruction is taken over its low 32 bits.
+            const int w = dv.opsize;
+            if (dv.mem || (w != 64 && w != 32) || dv.rm == 0 || dv.rm == 2) {
+                fail(R, "tier2.p22_div_guard", where, "divisor must be a 64- or 32-bit register other than rax / rdx");
                 continue;
             }
+            const uint64_t wmask = w == 64 ? ~uint64_t(0) : 0xFFFFFFFFull;
+            auto lo = [&](const bv::BV& v) { return w == 64 ? v : S.and_(v, c64(wmask)); };
             size_t st = k;
             while (st > 0 && k - st < 12) {
                 --st;
                 const XInst& t = X[st];
-                if (is_test(t) && !t.mem && (t.op == 0x85) && t.reg == dv.rm && t.rm == dv.rm && t.opsize == 64) break;
+                if (is_test(t) && !t.mem && (t.op == 0x85) && t.reg == dv.rm && t.rm == dv.rm && t.opsize == w) break;
             }
             const XInst& t0 = X[st];
-            if (!(is_test(t0) && !t0.mem && t0.op == 0x85 && t0.reg == dv.rm && t0.rm == dv.rm)) {
+            if (!(is_test(t0) && !t0.mem && t0.op == 0x85 && t0.reg == dv.rm && t0.rm == dv.rm && t0.opsize == w)) {
                 fail(R, "tier2.p22_div_guard", where, "no `test d, d` zero guard dominating the division");
                 continue;
             }
@@ -12728,24 +12951,30 @@ inline void tier2_machine(const UnitModel& M, std::span<const XInst> X0, TierRep
                         if (x.flow == Flow::Jmp) p.pc = bv::kFalse;  // leaves the window
                         break;
                     }
-                    if (is_test(x) && !x.mem && x.op == 0x85 && x.opsize == 64) {
-                        p.zf = S.eq(S.and_(p.r[size_t(x.rm)], p.r[size_t(x.reg)]), c64(0));
-                    } else if (alu_kind(x) == 7 && !x.mem && x.opsize == 64 && x.has_imm && x.op >= 0x80) {
-                        p.zf = S.eq(p.r[size_t(x.rm)], c64(uint64_t(x.imm)));
-                    } else if (alu_kind(x) == 7 && !x.mem && x.opsize == 64 && (x.op == 0x39 || x.op == 0x3B)) {
-                        p.zf = S.eq(p.r[size_t(x.rm)], p.r[size_t(x.reg)]);
+                    // 32-bit operand forms compare / define the low 32 bits (register writes zero-extend).
+                    auto lo32 = [&](const bv::BV& v) { return S.and_(v, c64(0xFFFFFFFFull)); };
+                    auto part = [&](const XInst& q, const bv::BV& v) { return q.opsize == 32 ? lo32(v) : v; };
+                    const bool w_ok = x.opsize == 64 || x.opsize == 32;
+                    if (is_test(x) && !x.mem && x.op == 0x85 && w_ok) {
+                        p.zf = S.eq(part(x, S.and_(p.r[size_t(x.rm)], p.r[size_t(x.reg)])), c64(0));
+                    } else if (alu_kind(x) == 7 && !x.mem && w_ok && x.has_imm && x.op >= 0x80) {
+                        p.zf = S.eq(part(x, p.r[size_t(x.rm)]), part(x, c64(uint64_t(x.imm))));
+                    } else if (alu_kind(x) == 7 && !x.mem && w_ok && (x.op == 0x39 || x.op == 0x3B)) {
+                        p.zf = S.eq(part(x, p.r[size_t(x.rm)]), part(x, p.r[size_t(x.reg)]));
                     } else if (!x.two_byte && x.op >= 0xB8 && x.op <= 0xBF && x.has_imm) {
                         p.r[size_t(x.embedded)] = c64(x.W ? uint64_t(x.imm) : uint64_t(uint32_t(x.imm)));
                     } else if (!x.two_byte && x.op == 0xC7 && !x.mem && x.has_imm) {
                         p.r[size_t(x.rm)] = c64(x.opsize == 64 ? uint64_t(x.imm) : uint64_t(uint32_t(x.imm)));
-                    } else if (!x.two_byte && (x.op == 0x89 || x.op == 0x8B) && !x.mem && x.opsize == 64) {
-                        if (x.op == 0x89) p.r[size_t(x.rm)] = p.r[size_t(x.reg)];
-                        else p.r[size_t(x.reg)] = p.r[size_t(x.rm)];
+                    } else if (!x.two_byte && (x.op == 0x89 || x.op == 0x8B) && !x.mem && w_ok) {
+                        if (x.op == 0x89) p.r[size_t(x.rm)] = part(x, p.r[size_t(x.reg)]);
+                        else p.r[size_t(x.reg)] = part(x, p.r[size_t(x.rm)]);
                     } else if (alu_kind(x) == 6 && !x.mem && x.op == 0x31 && x.reg == x.rm) {
                         p.r[size_t(x.rm)] = c64(0);
                         p.zf = bv::kTrue;
                     } else if (!x.two_byte && x.op == 0x99 && x.W) {
                         p.r[2] = S.ite(p.r[0].back(), c64(~uint64_t(0)), c64(0));
+                    } else if (!x.two_byte && x.op == 0x99 && !x.W && !x.o66) {  // cdq: edx = sign of eax (upper half zeroed)
+                        p.r[2] = S.ite(S.ne(S.and_(p.r[0], c64(0x80000000ull)), c64(0)), c64(0xFFFFFFFFull), c64(0));
                     } else if (x.mnemonic == "nop" || (x.two_byte && x.op2 == 0x1F)) {
                     } else {
                         unsupported = true;
@@ -12755,11 +12984,12 @@ inline void tier2_machine(const UnitModel& M, std::span<const XInst> X0, TierRep
                 }
                 if (unsupported || p.i != k) continue;
                 ++paths;
-                const bv::BV& d = p.r[size_t(dv.rm)];
-                const bv::BV& a = p.r[0];
+                const bv::BV d = lo(p.r[size_t(dv.rm)]);
+                const bv::BV a = lo(p.r[0]);
+                const uint64_t int_min = w == 64 ? uint64_t(1) << 63 : uint64_t(1) << 31;
                 bv::ALit bad = S.eq(d, c64(0));
-                if (sg) bad = S.g.or_(bad, S.g.and_(S.eq(a, c64(uint64_t(1) << 63)), S.eq(d, c64(~uint64_t(0)))));
-                else bad = S.g.or_(bad, S.ne(p.r[2], c64(0)));
+                if (sg) bad = S.g.or_(bad, S.g.and_(S.eq(a, c64(int_min)), S.eq(d, c64(wmask))));
+                else bad = S.g.or_(bad, S.ne(lo(p.r[2]), c64(0)));
                 reach_bad = S.g.or_(reach_bad, S.g.and_(p.pc, bad));
             }
             if (unsupported) {
@@ -12768,7 +12998,9 @@ inline void tier2_machine(const UnitModel& M, std::span<const XInst> X0, TierRep
             }
             if (prove(bv::a_not(reach_bad), {}, "tier2.p22_div_guard", where,
                       std::format("{}: every path reaching it has divisor != 0{} ({} paths)", dv.mnemonic,
-                                  sg ? " and !(rax == INT64_MIN and divisor == -1)" : " and rdx == 0", paths))) {
+                                  sg ? (w == 64 ? " and !(rax == INT64_MIN and divisor == -1)" : " and !(eax == INT32_MIN and divisor == -1)")
+                                     : (w == 64 ? " and rdx == 0" : " and edx == 0"),
+                                  paths))) {
                 ++guards;
             }
         }
@@ -12853,9 +13085,9 @@ inline void tier2(const UnitModel& M, std::span<const XInst> X0, TierReport& R) 
     W.run();
     if (!W.failed) {
         R.proofs.push_back(std::format("Phase 2.2 IR bounds: {} region accesses (incl. {} inlined call.direct bodies) proven in bounds under their "
-                                       "path conditions; {} wave.while: {} Houdini invariants, halving ranking, {} step-budget sufficiency proofs "
-                                       "({} SAT obligations, {} solver calls)",
-                                       W.accesses, W.calls, W.ranked, W.invariants, W.budgets, W.proven, W.sat_calls));
+                                       "path conditions; {} wave.while: {} Houdini invariants, halving ranking, {} step-budget sufficiency proofs; "
+                                       "{} wave.while bounded by the hardware step budget alone ({} SAT obligations, {} solver calls)",
+                                       W.accesses, W.calls, W.ranked, W.invariants, W.budgets, W.bounded, W.proven, W.sat_calls));
         ++R.obligations;
     }
     tier2_machine(M, X0, R);
@@ -12864,10 +13096,80 @@ inline void tier2(const UnitModel& M, std::span<const XInst> X0, TierReport& R) 
 // =====================================================================================
 // Tier 3: per-span CFG, SESE reconvergence, step budget, call graph and frame restoration
 // =====================================================================================
+// A hardware counted loop `dec r ; jnz header`; `sole`: the counter r is written nowhere else in the loop body. Its
+// initial value is a `mov r, imm` constant (`konst`), or traced through register copies to an @axiom parameter
+// (`param`: its entry register or its KernelCtx argument slot), or computed (`derived`: e.g. a saturating P + K / P * K).
+struct CounterLoop {
+    size_t jnz = 0;  // instruction index of the back-edge jnz
+    bool sole = false;
+    std::optional<uint64_t> konst;
+    std::string param;
+    bool derived = false;
+};
+inline std::vector<CounterLoop> counter_loops(const UnitModel& M, std::span<const XInst> X, bool entry) {
+    std::vector<CounterLoop> out;
+    for (size_t i = 1; i < X.size(); ++i) {
+        const XInst& j = X[i];
+        if (j.flow != Flow::Jcc || j.cc != 5 || j.target > int64_t(j.offset) || !is_dec(X[i - 1]) || X[i - 1].mem) continue;
+        const int r = X[i - 1].rm;
+        size_t h = 0;
+        while (h < X.size() && int64_t(X[h].offset) != j.target) ++h;
+        if (h >= i) continue;
+        CounterLoop L;
+        L.jnz = i;
+        L.sole = true;
+        for (size_t q = h; q + 1 < i; ++q) L.sole = L.sole && !((gpr_defs(X[q]) >> r) & 1u);
+        int reg = r;
+        size_t from = h;
+        for (int hop = 0; hop < 8; ++hop) {
+            std::optional<size_t> d;
+            for (size_t q = from; q-- > 0;) {
+                if ((gpr_defs(X[q]) >> reg) & 1u) {
+                    d = q;
+                    break;
+                }
+            }
+            if (!d) {  // the entry value of reg: a register-passed @axiom parameter
+                if (entry) {
+                    for (const auto& [name, g] : M.reg_in) {
+                        if (int(g) == reg && M.param_index(name) >= 0) L.param = name;
+                    }
+                }
+                break;
+            }
+            const XInst& x = X[*d];
+            if (!x.two_byte && !x.vex && x.op >= 0xB8 && x.op <= 0xBF && x.has_imm) {
+                L.konst = x.W ? uint64_t(x.imm) : uint64_t(uint32_t(x.imm));
+                break;
+            }
+            if (!x.two_byte && !x.vex && (x.op == 0x89 || x.op == 0x8B) && !x.mem && x.opsize == 64) {
+                reg = x.op == 0x89 ? x.reg : x.rm;
+                from = *d;
+                continue;
+            }
+            if (entry && !x.two_byte && !x.vex && x.op == 0x8B && x.mem && x.opsize == 64 && x.m.index < 0 && x.m.disp >= abi::kCtxArgOffset &&
+                (x.m.disp - abi::kCtxArgOffset) % 8 == 0) {
+                const size_t pi = size_t((x.m.disp - abi::kCtxArgOffset) / 8);
+                bool ctx = false;
+                for (const auto& [name, g] : M.reg_in) ctx = ctx || (name == "ctx" && int(g) == x.m.base);
+                if (ctx && pi < M.params.size()) L.param = M.params[pi].name;
+                break;
+            }
+            L.derived = true;
+            break;
+        }
+        if (!L.konst && L.param.empty()) L.derived = true;
+        out.push_back(L);
+    }
+    return out;
+}
+
 inline void tier3(const UnitModel& M, std::span<const XInst> X0, TierReport& R) {
     const auto spans = span_views(M, X0);
     size_t diamonds = 0, budget_loops = 0, blocks = 0;
     std::vector<uint64_t> mc_budgets;
+    std::map<std::string, size_t> mc_param_budgets;  // register-initialized counters by @axiom parameter
+    size_t mc_derived = 0;
     std::vector<FrameShape> shapes;
     std::vector<std::vector<size_t>> callees(spans.size());
     for (size_t si = 0; si < spans.size(); ++si) {
@@ -12903,19 +13205,29 @@ inline void tier3(const UnitModel& M, std::span<const XInst> X0, TierReport& R) 
         }
         std::vector<std::vector<size_t>> fwd(nb);
         size_t back = 0;
+        const std::vector<CounterLoop> counted = counter_loops(M, X, si == 0);
         for (size_t b = 0; b < nb; ++b) {
             if (!G.blocks[b].reachable) continue;
             if (!rr[b]) fail(R, "tier3.p22_cfg", at(X[G.blocks[b].first]), std::format("{}: block cannot reach ret", sv.name));
             for (size_t s : G.blocks[b].succ) {
                 if (G.dominates(s, b)) {
                     ++back;
+                    // An @fn helper may loop only through a hardware step-budget counter (`dec r ; jnz header`, r written
+                    // nowhere else in the loop, initialized from a constant): each helper wave.while is then bounded by
+                    // its proof.terminates(max_steps = K), bound to the IR below like every entry budget.
+                    const size_t last = G.blocks[b].last;
+                    const bool budgeted = std::ranges::any_of(counted, [&](const CounterLoop& c) { return c.jnz == last && c.sole && c.konst; });
+                    if (si > 0 && !budgeted) {
+                        fail(R, "tier3.p22_cfg", at(X[last]),
+                             std::format("{}: a loop inside an @fn helper must be a hardware step-budget loop (dec r ; jnz with a constant "
+                                         "max_steps counter)", sv.name));
+                    }
                     continue;
                 }
                 if (G.blocks[s].first <= G.blocks[b].first) fail(R, "tier3.p22_cfg", at(X[G.blocks[b].last]), std::format("{}: irreducible edge", sv.name));
                 fwd[b].push_back(s);
             }
         }
-        if (si > 0 && back) fail(R, "tier3.p22_cfg", sv.name, "loops inside an @fn helper are outside the verified subset");
         // postdominators on the forward graph with a virtual exit
         const size_t EXIT = nb;
         std::vector<std::vector<bool>> pdom(nb + 1, std::vector<bool>(nb + 1, true));
@@ -13013,29 +13325,26 @@ inline void tier3(const UnitModel& M, std::span<const XInst> X0, TierReport& R) 
             }
             if (j == 0 || !is_vex_op(X[j - 1], 1, 0, 0x77)) fail(R, "tier3.p22_frame", at(X[i]), std::format("{}: no vzeroupper before the epilogue", sv.name));
         }
-        // step-budget counters: mov r, K in the preheader; dec r ; jnz header the only update in the loop
-        for (size_t i = 1; i < X.size(); ++i) {
-            const XInst& j = X[i];
-            if (j.flow != Flow::Jcc || j.cc != 5 || j.target > int64_t(j.offset) || !is_dec(X[i - 1]) || X[i - 1].mem) continue;
-            const int r = X[i - 1].rm;
-            size_t h = 0;
-            while (h < X.size() && int64_t(X[h].offset) != j.target) ++h;
-            if (h >= i) continue;
-            bool sole = true;
-            for (size_t q = h; q + 1 < i; ++q) sole = sole && !((gpr_defs(X[q]) >> r) & 1u);
-            std::optional<uint64_t> init;
-            for (size_t q = h; q-- > 0;) {
-                if (!((gpr_defs(X[q]) >> r) & 1u)) continue;
-                if (!X[q].two_byte && !X[q].vex && X[q].op >= 0xB8 && X[q].op <= 0xBF && X[q].has_imm) init = uint64_t(uint32_t(X[q].imm));
-                break;
-            }
-            if (!init) continue;  // a data-dependent trip counter (wave.for), ranked by the generic Tier 3
-            if (!sole) {
-                fail(R, "tier3.p22_budget", at(j), std::format("{}: step-budget counter {} written inside the loop", sv.name, reg_name(r)));
+        // step-budget counters: mov r, K (or a parameter, possibly through register copies / its KernelCtx slot) in the
+        // preheader; dec r ; jnz header the only update in the loop. A register-initialized counter may also be a
+        // wave.for trip counter (ranked by the generic Tier 3), so parameter budgets are matched by count below.
+        for (const CounterLoop& c : counted) {
+            if (!c.sole) {
+                // a constant step budget must be the counter's only update; any other rewritten counter is no budget
+                if (c.konst) {
+                    fail(R, "tier3.p22_budget", at(X[c.jnz]),
+                         std::format("{}: step-budget counter {} written inside the loop", sv.name, reg_name(X[c.jnz - 1].rm)));
+                }
                 continue;
             }
-            mc_budgets.push_back(*init);
-            ++budget_loops;
+            if (c.konst) {
+                mc_budgets.push_back(*c.konst);
+                ++budget_loops;
+            } else if (!c.param.empty()) {
+                ++mc_param_budgets[c.param];
+            } else {
+                ++mc_derived;
+            }
         }
         for (const XInst& x : X) {
             if (!x.call) continue;
@@ -13044,13 +13353,20 @@ inline void tier3(const UnitModel& M, std::span<const XInst> X0, TierReport& R) 
             }
         }
     }
-    // the IR step budgets, in any order
+    // the IR step budgets, in any order: constants exactly (multiset), a plain u64 parameter budget P by a counter loop
+    // initialized from P, and P + K / P * K by a computed (saturating) counter initialization
     std::vector<uint64_t> ir_budgets;
+    std::map<std::string, size_t> ir_param_budgets;
+    size_t ir_derived = 0;
     auto collect = [&](const std::vector<Stmt>& b) {
         walk(b, [&](const Stmt& s, size_t) {
             if (!s.head.starts_with("wave.while ") || s.body.empty()) return;
             auto c = parse_call(s.body.front().head);
-            if (c && c->args.size() == 1 && trim(c->args[0]).starts_with("max_steps = ")) ir_budgets.push_back(parse_lit(trim(c->args[0]).substr(12)).value_or(0));
+            if (!c || c->args.size() != 1 || !trim(c->args[0]).starts_with("max_steps = ")) return;
+            const std::string_view e = trim(trim(c->args[0]).substr(12));
+            if (auto k = parse_lit(e)) ir_budgets.push_back(*k);
+            else if (e.find_first_of("+*") == std::string_view::npos) ++ir_param_budgets[std::string(e)];
+            else ++ir_derived;
         });
     };
     collect(M.wave->body);
@@ -13058,8 +13374,24 @@ inline void tier3(const UnitModel& M, std::span<const XInst> X0, TierReport& R) 
     std::ranges::sort(ir_budgets);
     std::ranges::sort(mc_budgets);
     if (ir_budgets != mc_budgets) {
-        fail(R, "tier3.p22_budget", "machine code", std::format("{} hardware step-budget loops for {} wave.while (budgets must match proof.terminates(max_steps))",
+        fail(R, "tier3.p22_budget", "machine code", std::format("{} constant hardware step-budget loops for {} constant wave.while budgets "
+                                                                "(budgets must match proof.terminates(max_steps))",
                                                                 mc_budgets.size(), ir_budgets.size()));
+    }
+    for (const auto& [p, n] : ir_param_budgets) {
+        const size_t have = mc_param_budgets.count(p) ? mc_param_budgets.at(p) : 0;
+        if (have < n) {
+            fail(R, "tier3.p22_budget", "machine code",
+                 std::format("{} wave.while budget(s) max_steps = {} but only {} hardware counter loop(s) initialized from {}", n, p, have, p));
+        } else {
+            budget_loops += n;
+        }
+    }
+    if (mc_derived < ir_derived) {
+        fail(R, "tier3.p22_budget", "machine code",
+             std::format("{} wave.while budget(s) of the form P + K / P * K but {} computed hardware counter loop(s)", ir_derived, mc_derived));
+    } else {
+        budget_loops += ir_derived;
     }
     // static call graph from the machine code: acyclic, depth, worst-case stack, per-@fn stack bounds
     const size_t n = spans.size();

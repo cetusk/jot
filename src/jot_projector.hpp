@@ -376,6 +376,12 @@ inline std::optional<std::string> render_wave_op(std::string_view rhs, std::stri
         {"cmp.eq", "=="}, {"cmp.ne", "!="}, {"cmp.lt", "<"},  {"cmp.le", "<="}, {"cmp.gt", ">"},
         {"cmp.ge", ">="}, {"fdiv", "/"}};
     if (auto b = kBin.find(base); b != kBin.end() && n(2) && !def_type.starts_with("v<") && !def_type.starts_with("mask<")) {
+        // Bytecode iadd / isub / imul wrap modulo 2^N. Signed C++ overflow is UB and narrow unsigned operands promote
+        // to int, so every integer type except u32 / u64 computes in uint64_t and converts back (modular since C++20).
+        const bool wrap_int = (base == "iadd" || base == "isub" || base == "imul") &&
+                              (def_type == "i8" || def_type == "i16" || def_type == "i32" || def_type == "i64" || def_type == "u8" ||
+                               def_type == "u16");
+        if (wrap_int) return std::format("{}(static_cast<uint64_t>({}) {} static_cast<uint64_t>({}))", t, a[0], b->second, a[1]);
         return std::format("{} {} {}", a[0], b->second, a[1]);
     }
     if (base == "const.f64" && n(1)) return a[0];
@@ -713,6 +719,10 @@ inline std::string decompile(const UnitIR& ir) {
                     } else {
                         line(depth, std::format("{} {} = {};", cpp_type(ty), cppize(h.substr(0, colon)), cppize(rhs)));
                     }
+                } else if (h.starts_with("call.direct(")) {
+                    // standalone (void) helper call: `fn(args);`
+                    const auto r = render_wave_op(h, "void", regions);
+                    line(depth, (r ? *r : cppize(h)) + ";  // call.direct");
                 } else {
                     line(depth, cppize(h) + ";");
                 }
@@ -727,10 +737,39 @@ inline std::string decompile(const UnitIR& ir) {
     // Phase 2.2 @module: every @fn helper as a C++23 function before the entry (internal direct-call convention).
     {
         const Directive* mod = ir.find("module");
-        std::vector<const Directive*> fns;
+        std::vector<const Directive*> decl;
         for (const Directive& d : ir.directives) {
-            if (d.name == "fn") fns.push_back(&d);
+            if (d.name == "fn") decl.push_back(&d);
         }
+        // Topological order (callee before caller) so no helper calls a function declared after it; the verified
+        // call graph is acyclic, a cycle (rejected upstream) falls back to declaration order.
+        auto fn_name = [](const Directive* d) {
+            const size_t open = d->header.find('(');
+            return std::string(trim(std::string_view(d->header).substr(0, open)));
+        };
+        std::vector<const Directive*> fns;
+        std::set<const Directive*> placed, active;
+        std::function<void(const Directive*)> place = [&](const Directive* d) {
+            if (placed.contains(d) || active.contains(d)) return;
+            active.insert(d);
+            std::function<void(const std::vector<Stmt>&)> scan = [&](const std::vector<Stmt>& body) {
+                for (const Stmt& st : body) {
+                    for (size_t at = st.head.find("call.direct("); at != std::string::npos; at = st.head.find("call.direct(", at + 1)) {
+                        const size_t b = at + 12, e = st.head.find_first_of(",)", b);
+                        const std::string callee(trim(std::string_view(st.head).substr(b, e == std::string::npos ? std::string::npos : e - b)));
+                        for (const Directive* c : decl) {
+                            if (c != d && fn_name(c) == callee) place(c);
+                        }
+                    }
+                    scan(st.body);
+                }
+            };
+            scan(d->body);
+            active.erase(d);
+            placed.insert(d);
+            fns.push_back(d);
+        };
+        for (const Directive* d : decl) place(d);
         if (mod || !fns.empty()) {
             line(0, std::format("// ---- @module {}: {} @fn helper(s); call.direct = `call rel32`, k-th integer / pointer argument in "
                                 "rcx, rdx, r8, r9, k-th f32 / f64 in xmm0..xmm3, result in rax / xmm0 ----",
@@ -770,7 +809,7 @@ inline std::string decompile(const UnitIR& ir) {
             for (const Stmt& s : f->body) {
                 if (s.head.starts_with("proof.stack_bound(")) bound = s.head;
             }
-            line(0, std::format("[[nodiscard]] static {} {}({}) {{{}", fret == "void" ? std::string("void") : cpp_type(fret), name, fsig,
+            line(0, std::format("{}static {} {}({}) {{{}", fret == "void" ? "" : "[[nodiscard]] ", fret == "void" ? std::string("void") : cpp_type(fret), name, fsig,
                                 bound.empty() ? std::string() : "  // " + bound + " B below the return address"));
             emit_body(f->body, 1, fregions);
             line(0, "}");

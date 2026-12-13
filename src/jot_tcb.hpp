@@ -179,23 +179,31 @@ inline constexpr uint32_t kFnStackBoundMax = 4096;       // @fn proof.stack_boun
 inline constexpr uint64_t kWhileMaxSteps = 16777216;     // wave.while proof.terminates(max_steps = <const>)
 inline constexpr size_t kMaxFunctionSpans = 64;          // functions per verified code buffer
 
-// Actual scratch bytes of a canonical frame: frame_bytes - 16*X - pad, where pad = 8 iff P is even
-// (the alignment slot that keeps (8 + 8*P + frame_bytes) % 16 == 0). 0 for an empty frame.
-inline uint32_t spill_scratch_used(uint16_t saved_gprs, uint16_t saved_xmms, uint32_t frame_bytes) {
-    if (frame_bytes == 0) return 0;
-    const unsigned P = unsigned(std::popcount(saved_gprs)), X = unsigned(std::popcount(saved_xmms));
-    const uint32_t fixed = 16u * X + ((P % 2 == 0) ? 8u : 0u);
-    return frame_bytes > fixed ? frame_bytes - fixed : 0u;
+// Alignment pad of a canonical frame with P pushes and `scratch` (a multiple of 8) scratch bytes: the
+// 0 or 8 bytes that make (8 + 8*P + 16*X + scratch + pad) % 16 == 0.
+inline uint32_t spill_frame_pad(unsigned P, uint32_t scratch) { return (8u + 8u * P + scratch) % 16u; }
+
+// Actual scratch bytes of a verified canonical frame. The frame alone cannot say whether its last 8
+// bytes are scratch or the alignment pad, so the TCB measures the extent of the body's [rsp + disp]
+// accesses above the xmm save slots (`accessed`, bytes from 16*X) and reports the smallest scratch
+// consistent with both: every accessed byte is scratch, and at most 8 non-accessed bytes are pad.
+// 0 for an empty frame (or a pure 8-byte alignment frame).
+inline uint32_t spill_scratch_used(uint16_t saved_xmms, uint32_t frame_bytes, uint32_t accessed) {
+    const uint32_t X = uint32_t(std::popcount(saved_xmms));
+    const uint32_t rem = frame_bytes > 16u * X ? frame_bytes - 16u * X : 0u;
+    const uint32_t extent = std::min(rem, (accessed + 7u) & ~7u);
+    return std::max(extent, rem > 8u ? rem - 8u : 0u);
 }
 
-// Expected `sub rsp` size of a canonical spill frame saving P GPRs and X XMMs with `scratch` bytes.
+// Expected `sub rsp` size of a canonical spill frame saving P GPRs and X XMMs with `scratch` bytes
+// (a multiple of 8):
 //   frame_bytes = 0                                     if X == 0 && scratch == 0
-//               = 16*X + scratch + (P even ? 8 : 0)     otherwise
+//               = 16*X + scratch + pad                  otherwise, pad = (8 + 8*P + scratch) % 16
 // so that (8 + 8*P + frame_bytes) % 16 == 0: every [rsp + 16*slot] is 16-byte aligned.
 inline uint32_t spill_frame_bytes(uint16_t save_gprs, uint16_t save_xmms, uint32_t scratch) {
     const unsigned P = unsigned(std::popcount(save_gprs)), X = unsigned(std::popcount(save_xmms));
     if (X == 0 && scratch == 0) return 0;
-    return 16u * X + scratch + ((P % 2 == 0) ? 8u : 0u);
+    return 16u * X + scratch + spill_frame_pad(P, scratch);
 }
 
 struct IrCheckResult {
@@ -753,11 +761,72 @@ inline bool is_ident(std::string_view s, bool lower_only) {
     return std::all_of(s.begin() + 1, s.end(), rest);
 }
 
+// Largest value of a closed proof.size bound: a numeral, u64_max or u32_max, followed by any number of
+// `/ k`, `- k`, `+ k`, `* k` (k a numeral), evaluated left to right without wrap. nullopt otherwise.
+inline std::optional<uint64_t> eval_size_bound(std::string_view e) {
+    e = trim(e);
+    std::optional<uint64_t> acc;
+    size_t i = 0;
+    auto token = [&]() -> std::string_view {
+        while (i < e.size() && e[i] == ' ') ++i;
+        const size_t b = i;
+        if (i < e.size() && std::string_view("/-+*").find(e[i]) != std::string_view::npos) return e.substr(i++, 1);
+        while (i < e.size() && e[i] != ' ' && std::string_view("/-+*").find(e[i]) == std::string_view::npos) ++i;
+        return e.substr(b, i - b);
+    };
+    auto value = [](std::string_view t) -> std::optional<uint64_t> {
+        if (t == "u64_max") return UINT64_MAX;
+        if (t == "u32_max") return uint64_t(UINT32_MAX);
+        return parse_uint(t);
+    };
+    acc = value(token());
+    while (acc && i < e.size()) {
+        const std::string_view op = token();
+        if (op.empty()) break;
+        const auto k = parse_uint(token());
+        if (!k || op.size() != 1) return std::nullopt;
+        switch (op[0]) {
+            case '/': if (*k == 0) return std::nullopt; acc = *acc / *k; break;
+            case '-': if (*k > *acc) return std::nullopt; acc = *acc - *k; break;
+            case '+': if (*k > UINT64_MAX - *acc) return std::nullopt; acc = *acc + *k; break;
+            case '*': if (*k != 0 && *acc > UINT64_MAX / *k) return std::nullopt; acc = *acc * *k; break;
+            default: return std::nullopt;
+        }
+    }
+    return acc;
+}
+
+// Tightest inclusive upper bound `req proof.size(name <= B)` / `(name < B)` of an @axiom (nullopt: unbounded).
+inline std::optional<uint64_t> axiom_size_bound(const UnitIR& ir, std::string_view name) {
+    std::optional<uint64_t> best;
+    const Directive* ax = ir.find("axiom");
+    if (!ax) return best;
+    for (const Stmt& st : ax->body) {
+        std::string_view h = trim(st.head);
+        if (!starts_with(h, "req ")) continue;
+        h = trim(h.substr(4));
+        if (!starts_with(h, "proof.size(") || h.back() != ')') continue;
+        const std::string_view a = trim(h.substr(11, h.size() - 12));
+        const size_t le = a.find("<=");
+        const size_t lt = a.find('<');
+        if (lt == std::string_view::npos) continue;
+        const bool incl = le == lt;
+        if (trim(a.substr(0, lt)) != name) continue;
+        auto b = eval_size_bound(a.substr(lt + (incl ? 2 : 1)));
+        if (!b || (!incl && *b == 0)) continue;
+        const uint64_t v = incl ? *b : *b - 1;
+        best = best ? std::min(*best, v) : v;
+    }
+    return best;
+}
+
 // wave.while proof.terminates(max_steps = <expr>): a positive integer constant in [1, 2^24], a u64
 // parameter name, or `param + const` / `param * const` (const in [1, 2^24]). `u64_param` decides
-// which names are u64 parameters of the enclosing @axiom / @fn.
-template <class IsU64Param>
-inline bool valid_max_steps_expr(std::string_view e, IsU64Param&& u64_param) {
+// which names are u64 parameters of the enclosing @axiom / @fn; `param_bound` gives the inclusive
+// req proof.size upper bound of such a parameter (nullopt: none), which must prove that the budget
+// `param + const` / `param * const` never overflows 64 bits (no silent saturation of the budget).
+template <class IsU64Param, class ParamBound>
+inline bool valid_max_steps_expr(std::string_view e, IsU64Param&& u64_param, ParamBound&& param_bound) {
     e = trim(e);
     auto konst = [](std::string_view t) {
         t = trim(t);
@@ -771,7 +840,10 @@ inline bool valid_max_steps_expr(std::string_view e, IsU64Param&& u64_param) {
         if (p == std::string_view::npos) continue;
         if (e.find_first_of("+*", p + 1) != std::string_view::npos) return false;
         const std::string_view lhs = trim(e.substr(0, p)), rhs = trim(e.substr(p + 1));
-        return is_ident(lhs, false) && u64_param(lhs) && konst(rhs);
+        if (!is_ident(lhs, false) || !u64_param(lhs) || !konst(rhs)) return false;
+        const std::optional<uint64_t> b = param_bound(lhs);
+        const uint64_t c = *parse_uint(rhs);
+        return b && (op == '+' ? *b <= UINT64_MAX - c : *b <= UINT64_MAX / c);
     }
     return is_ident(e, false) && u64_param(e);
 }
@@ -1238,7 +1310,7 @@ inline IrCheckResult verify_ir(const UnitIR& ir) {
     //   wave.case / wave.default only directly inside wave.switch; wave.cond only directly inside wave.while
     enum class Cf : uint8_t { Top, Loop, While, If, Else, Switch, Case };
     auto check_body = [&](auto&& self, const std::vector<Stmt>& body, Cf parent, const std::string& where0, bool count,
-                          const auto& u64_param) -> void {
+                          const auto& u64_param, const auto& param_bound) -> void {
         for (size_t i = 0; i < body.size(); ++i) {
             const Stmt& s = body[i];
             const std::string where = where0 + ": " + s.head;
@@ -1253,10 +1325,11 @@ inline IrCheckResult verify_ir(const UnitIR& ir) {
             } else if (starts_with(h, "proof.terminates(")) {
                 auto c = parse_call(h);
                 if (c && c->args.size() == 1 && starts_with(c->args[0], "max_steps = ")) {
-                    if (parent != Cf::While || i != 0 || !valid_max_steps_expr(std::string_view(c->args[0]).substr(12), u64_param)) {
+                    if (parent != Cf::While || i != 0 || !valid_max_steps_expr(std::string_view(c->args[0]).substr(12), u64_param, param_bound)) {
                         add("ir.terminates", where,
                             "proof.terminates(max_steps = <1..2^24 | u64 parameter | parameter + const | parameter * const>) "
-                            "must be the first statement of a wave.while");
+                            "must be the first statement of a wave.while (parameter + / * const needs a req proof.size bound "
+                            "that proves the budget does not overflow 64 bits)");
                     } else if (count) {
                         ++res.contract.terminates;
                     }
@@ -1287,8 +1360,11 @@ inline IrCheckResult verify_ir(const UnitIR& ir) {
                 if (!s.has_block || s.body.empty() || !starts_with(s.body.front().head, "proof.terminates(max_steps = ")) {
                     add("ir.while_terminates_missing", where, "wave.while must begin with proof.terminates(max_steps = <expr>)");
                 }
-                const bool has_cond = std::any_of(s.body.begin(), s.body.end(), [](const Stmt& c) { return starts_with(c.head, "wave.cond("); });
-                if (!s.has_block || !has_cond) add("ir.while_cond_missing", where, "wave.while must contain wave.cond(%b)");
+                const auto conds = std::count_if(s.body.begin(), s.body.end(), [](const Stmt& c) {
+                    return starts_with(c.head, "wave.cond(") || c.head == "wave.cond";
+                });
+                if (!s.has_block || conds == 0) add("ir.while_cond_missing", where, "wave.while must contain wave.cond(%b)");
+                else if (conds > 1) add("ir.control_flow", where, "wave.while must contain exactly one wave.cond(%b) (one condition split)");
             } else if (starts_with(h, "wave.cond(") || h == "wave.cond") {
                 auto c = parse_call(h);
                 if (parent != Cf::While || !c || c->args.size() != 1 || c->args[0].size() < 2 || c->args[0].front() != '%' || s.has_block) {
@@ -1347,7 +1423,7 @@ inline IrCheckResult verify_ir(const UnitIR& ir) {
                 kind = Cf::Case;
                 if (parent != Cf::Switch) add("ir.control_flow", where, "wave.case / wave.default must appear directly inside wave.switch");
             }
-            self(self, s.body, kind, where0, count, u64_param);
+            self(self, s.body, kind, where0, count, u64_param, param_bound);
         }
     };
     if (const Directive* w = ir.find("wave")) {
@@ -1356,7 +1432,8 @@ inline IrCheckResult verify_ir(const UnitIR& ir) {
             return std::any_of(res.contract.params.begin(), res.contract.params.end(),
                                [&](const auto& p) { return p.name == n && !p.is_region && p.scalar == ScalarTy::U64; });
         };
-        check_body(check_body, w->body, Cf::Top, std::string("@wave"), true, axiom_u64);
+        const auto axiom_bound = [&](std::string_view n) { return axiom_size_bound(ir, n); };
+        check_body(check_body, w->body, Cf::Top, std::string("@wave"), true, axiom_u64, axiom_bound);
         const IrContract& c = res.contract;
         if (c.wave_loops == 0 && c.while_loops == 0) add("ir.wave_loop_missing", "@wave", "no wave.loop / wave.for found");
         if (c.affine_bounds == 0 && (c.wave_loops > 0 || c.while_loops == 0)) add("ir.affine_missing", "@wave", "no proof.affine_bounds witness");
@@ -1455,7 +1532,9 @@ inline IrCheckResult verify_ir(const UnitIR& ir) {
                 return std::any_of(f.params.begin(), f.params.end(),
                                    [&](const auto& p) { return p.name == n && !p.is_region && p.scalar == ScalarTy::U64; });
             };
-            check_body(check_body, d.body, Cf::Top, where, false, fn_u64);
+            // @fn parameters carry no req proof.size: a helper budget is a constant or a plain parameter.
+            const auto fn_bound = [](std::string_view) { return std::optional<uint64_t>{}; };
+            check_body(check_body, d.body, Cf::Top, where, false, fn_u64, fn_bound);
             res.contract.fns.push_back(std::move(f));
         }
     }
@@ -1633,6 +1712,34 @@ inline IrCheckResult verify_ir(const UnitIR& ir) {
         for (const auto& p : c.params) {
             c.fp_unit = c.fp_unit || (p.is_region ? c.types.has_float(p.elem_type) : scalar_is_float(p.scalar));
         }
+        // MXCSR governs every floating-point instruction the unit can execute, not only its signature: any
+        // @wave / @fn statement that names an f32 / f64 type or value (an SSA type, const.f64, bitcast.u64_f64,
+        // v<W,f32>, ...) and any @fn helper with a float parameter, region element or result makes it an FP unit.
+        auto names_float = [](std::string_view t) {
+            auto alnum = [](char ch) { return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9'); };
+            for (std::string_view f : {std::string_view("f32"), std::string_view("f64")}) {
+                for (size_t p = t.find(f); p != std::string_view::npos; p = t.find(f, p + 1)) {
+                    if ((p == 0 || !alnum(t[p - 1])) && (p + 3 >= t.size() || !alnum(t[p + 3]))) return true;
+                }
+            }
+            return false;
+        };
+        auto scan = [&](auto&& self, const std::vector<Stmt>& body) -> bool {
+            for (const Stmt& st : body) {
+                if (names_float(st.head) || self(self, st.body)) return true;
+            }
+            return false;
+        };
+        for (const Directive& d : ir.directives) {
+            if (d.name == "wave" || d.name == "fn") c.fp_unit = c.fp_unit || scan(scan, d.body);
+        }
+        for (const auto& f : c.fns) {
+            const auto fr = parse_scalar(f.ret_type);
+            c.fp_unit = c.fp_unit || (fr && scalar_is_float(*fr));
+            for (const auto& p : f.params) {
+                c.fp_unit = c.fp_unit || (p.is_region ? c.types.has_float(p.elem_type) : scalar_is_float(p.scalar));
+            }
+        }
     }
     res.ok = D.empty();
     if (res.ok) mint_contract(res.contract);
@@ -1686,6 +1793,9 @@ struct VerificationCertificate {
     uint16_t saved_gprs = 0;   // bitmask of callee-saved GPRs pushed by the canonical prologue
     uint16_t saved_xmms = 0;   // bitmask of xmm6..xmm15 saved to [rsp + 16*slot]
     uint32_t frame_bytes = 0;  // `sub rsp, frame_bytes` (0: no sub / add)
+    // Phase 2.2: measured scratch of the (entry) frame (spill_scratch_used): the body's [rsp + disp]
+    // accesses above the xmm save slots, at least frame_bytes - 16*X - 8. Never counts the 8-byte pad.
+    uint32_t scratch_bytes = 0;
     // Phase 2: the unit contains weakly-ordered non-temporal stores (vmovntps); every exit is
     // fenced by sfence (enforced by verify_machine_code).
     bool uses_nt_stores = false;
@@ -1696,6 +1806,9 @@ struct VerificationCertificate {
     uint32_t call_graph_depth = 0;     // worst-case call depth from the entry
     uint32_t call_graph_max_stack = 0; // worst-case stack bytes below the entry's return address
     std::vector<FunctionSpan> fn_spans;  // the verified spans (verifier input, digest-bound)
+    // Measured transitive worst-case stack of each span (stack[i] of the call graph, same order as
+    // fn_spans; empty for a single-function unit). Bound per call against each @fn proof.stack_bound.
+    std::vector<uint32_t> fn_stack_bytes;
     bool verified = false;
     std::vector<Diagnostic> diagnostics;
     std::vector<DecodedInst> listing;  // the TCB's own decode (for provenance cross-check)
@@ -1716,6 +1829,7 @@ inline Digest compute_cert_digest(const VerificationCertificate& c) {
     h.update_u8(c.uses_spill_frame ? 1 : 0);
     h.update_u32(uint32_t(c.saved_gprs) | (uint32_t(c.saved_xmms) << 16));
     h.update_u32(c.frame_bytes);
+    h.update_u32(c.scratch_bytes);
     h.update_u8(c.uses_nt_stores ? 1 : 0);
     h.update_u8(c.uses_call_graph ? 1 : 0);
     h.update_u32(c.fn_count);
@@ -1730,6 +1844,8 @@ inline Digest compute_cert_digest(const VerificationCertificate& c) {
         h.update_u32(s.max_scratch);
         h.update_u32(uint32_t(s.expected_gprs) | (uint32_t(s.expected_xmms) << 16));
     }
+    h.update_u32(static_cast<uint32_t>(c.fn_stack_bytes.size()));
+    for (uint32_t b : c.fn_stack_bytes) h.update_u32(b);
     h.update_u8(c.verified ? 1 : 0);
     h.update_u32(static_cast<uint32_t>(c.diagnostics.size()));
     for (const Diagnostic& d : c.diagnostics) {
@@ -2578,8 +2694,9 @@ private:
                     else if (B) { cur_.mnemonic = "xchg"; embedded = 8; }
                     else cur_.mnemonic = "nop";
                     break;
-                case 0x98: cur_.mnemonic = W ? "cdqe" : "cwde"; break;
-                case 0x99: cur_.mnemonic = W ? "cqo" : "cdq"; break;
+                // 66 98 / 66 99 (operand-size prefix, no REX.W) are the 16-bit cbw / cwd forms.
+                case 0x98: cur_.mnemonic = W ? "cdqe" : o66 ? "cbw" : "cwde"; break;
+                case 0x99: cur_.mnemonic = W ? "cqo" : o66 ? "cwd" : "cdq"; break;
                 case 0xA8: cur_.mnemonic = "test"; imm = 1; break;
                 case 0xA9: cur_.mnemonic = "test"; imm = immz; break;
                 case 0xC0: case 0xC1: cur_.mnemonic = "shift"; has_modrm = true; reg_kind = RK::Ext; ext_mask = 0xBF; ext_names = kShift; imm = 1; break;
@@ -2713,7 +2830,11 @@ namespace tcb_detail {
 //   body      everything else          no stack instructions, rsp never a register operand,
 //                                       [rsp + disp] only inside the scratch area, and
 //                                       non-volatile registers only if saved by the frame
-inline void verify_spill_frame(const Decoder& dec, VerificationCertificate& cert, const std::set<int64_t>& targets) {
+// private_scratch (abi.spill_frame(auto, ..) and every @fn helper frame): body stores to the verified scratch
+// area are the function's own spill slots, not caller-memory writes, so they stay out of writes_memory. The
+// explicit Phase 1.2 frame keeps its original classification (every body store is a memory write).
+inline void verify_spill_frame(const Decoder& dec, VerificationCertificate& cert, const std::set<int64_t>& targets,
+                               bool private_scratch = false) {
     const auto& L = cert.listing;
     const auto& I = dec.info;
     const size_t n = L.size();
@@ -2875,13 +2996,16 @@ inline void verify_spill_frame(const Decoder& dec, VerificationCertificate& cert
     }
 
     // ---- (4) body ------------------------------------------------------------------
+    // private_scratch: stores to the verified scratch area ([rsp + disp] inside the frame) are not caller-memory
+    // writes; writes_memory then reports only stores through other bases (the caller's regions).
     bool body_writes = false;
+    uint32_t accessed = 0;  // extent of [rsp + disp] accesses above the xmm save slots
     const uint16_t allowed_nv_g = gprs, allowed_nv_v = xmms;
     for (size_t i = 0; i < n; ++i) {
         if (role[i] != 0) continue;
         const InstInfo& x = I[i];
         const std::string& mn = L[i].mnemonic;
-        body_writes = body_writes || x.writes_mem;
+        body_writes = body_writes || (x.writes_mem && !(private_scratch && x.mem_rsp));
         if (x.stack != 0) add("abi.stack", i, std::format("{}: push/pop outside the canonical prologue / epilogue", mn));
         if (x.rsp_reg) add("abi.spill_rsp", i, std::format("{}: rsp may only appear as a frame memory base in the body", mn));
         if (x.mem_rsp) {
@@ -2892,6 +3016,8 @@ inline void verify_spill_frame(const Decoder& dec, VerificationCertificate& cert
             } else if (x.disp < 16 * int64_t(X) || x.disp + int64_t(x.access_bytes) > int64_t(frame)) {
                 add("abi.spill_scratch", i,
                     std::format("{}: [rsp+{}] ({} B) is outside the scratch area [{}, {})", mn, x.disp, x.access_bytes, 16 * X, frame));
+            } else {
+                accessed = std::max(accessed, uint32_t(x.disp + int64_t(x.access_bytes) - 16 * int64_t(X)));
             }
             // Win64 only guarantees a 16-byte aligned rsp after the canonical prologue. An alignment-faulting
             // access (vmovaps / vmovapd / vmovdqa / vmovntps / vmovntpd / vmovntdq / vmovntdqa) is therefore
@@ -2918,6 +3044,7 @@ inline void verify_spill_frame(const Decoder& dec, VerificationCertificate& cert
         }
     }
     cert.writes_memory = body_writes;
+    cert.scratch_bytes = spill_scratch_used(xmms, frame, accessed);
 }
 
 // ---- Phase 2.2 helpers ---------------------------------------------------------------------
@@ -3079,7 +3206,7 @@ struct X64Policy {
     uint32_t max_depth = kCallGraphMaxDepth;
     uint32_t max_stack_bytes = kCallGraphMaxStack;
     // Phase 2.2 per-function proof.stack_bound(B), one entry per FunctionSpan (UINT32_MAX: unbounded, the
-    // entry unit is bounded by max_stack_bytes). Checked only when the size equals the span count:
+    // entry unit is bounded by max_stack_bytes). A non-empty vector must hold exactly one bound per span:
     //   stack[i] <= fn_stack_bounds[i]
     // with stack[i] = frame_bytes[i] + 8*P_i + max_{i -> j} (8 + stack[j]) -- the transitive worst-case
     // bytes function i (with every callee it can reach) occupies below its own return address.
@@ -3137,9 +3264,9 @@ inline VerificationCertificate verify_x64_single(std::span<const uint8_t> code, 
                 "final instruction must be ret (no fall-through out of the unit)");
         }
         if (pol.spill_frame) {
-            verify_spill_frame(dec, cert, targets);
+            verify_spill_frame(dec, cert, targets, pol.spill_auto);
             if (pol.spill_auto) {
-                const uint32_t used = spill_scratch_used(cert.saved_gprs, cert.saved_xmms, cert.frame_bytes);
+                const uint32_t used = cert.scratch_bytes;
                 if (used > pol.max_scratch) {
                     add("abi.spill_scratch_exceeded", "@silicon: abi.spill_frame(auto)",
                         std::format("frame of {} B carries {} B of scratch (P={}, X={}), above max_scratch={}", cert.frame_bytes, used,
@@ -3200,6 +3327,7 @@ inline VerificationCertificate verify_x64_multi(std::span<const uint8_t> code, c
             if (i == 0 && s.offset != 0) layout = "the entry function (spans[0]) must start at offset 0";
             else if (s.size == 0) layout = std::format("function '{}' is empty", s.name);
             else if (i > 0 && s.offset < end) layout = std::format("function '{}' overlaps or precedes its predecessor", s.name);
+            else if (i > 0 && s.offset % 64 != 0) layout = std::format("helper function '{}' at offset {} is not 64-byte aligned", s.name, s.offset);
             else if (uint64_t(s.offset) + s.size > code.size()) layout = std::format("function '{}' lies outside the buffer", s.name);
             else if (s.name.empty() || !names.insert(s.name).second) layout = std::format("function name '{}' is empty or not unique", s.name);
             else if (s.spill_auto && (!s.has_spill_frame || s.max_scratch > kSpillAutoMaxScratch || s.max_scratch % 8 != 0)) {
@@ -3269,16 +3397,17 @@ inline VerificationCertificate verify_x64_multi(std::span<const uint8_t> code, c
                      std::format("final instruction of function '{}' must be ret (no fall-through)", sp.name));
             }
             if (sp.has_spill_frame) {
-                verify_spill_frame(dec, fc, targets);
+                verify_spill_frame(dec, fc, targets, sp.spill_auto);
                 if (sp.spill_auto) {
-                    const uint32_t used = spill_scratch_used(fc.saved_gprs, fc.saved_xmms, fc.frame_bytes);
+                    const uint32_t used = fc.scratch_bytes;
                     if (used > sp.max_scratch) {
                         fadd("abi.spill_scratch_exceeded", at(sp.offset),
                              std::format("function '{}': frame of {} B carries {} B of scratch, above max_scratch={}", sp.name,
                                          fc.frame_bytes, used, sp.max_scratch));
                     }
                 } else if (fc.saved_gprs != sp.expected_gprs || fc.saved_xmms != sp.expected_xmms ||
-                           fc.frame_bytes != spill_frame_bytes(sp.expected_gprs, sp.expected_xmms, sp.max_scratch)) {
+                           fc.frame_bytes != spill_frame_bytes(sp.expected_gprs, sp.expected_xmms, sp.max_scratch) ||
+                           fc.scratch_bytes > sp.max_scratch) {
                     fadd("abi.spill_frame_mismatch", at(sp.offset),
                          std::format("function '{}': frame (gprs=0x{:04x}, xmms=0x{:04x}, {} B) != declared (gprs=0x{:04x}, xmms=0x{:04x}, {} B)",
                                      sp.name, fc.saved_gprs, fc.saved_xmms, fc.frame_bytes, sp.expected_gprs, sp.expected_xmms,
@@ -3319,6 +3448,7 @@ inline VerificationCertificate verify_x64_multi(std::span<const uint8_t> code, c
             cert.saved_gprs = fc.saved_gprs;
             cert.saved_xmms = fc.saved_xmms;
             cert.frame_bytes = fc.frame_bytes;
+            cert.scratch_bytes = fc.scratch_bytes;
         }
         cert.used_gprs |= dec.used_gprs;
         cert.used_vecs |= dec.used_vecs;
@@ -3358,6 +3488,7 @@ inline VerificationCertificate verify_x64_multi(std::span<const uint8_t> code, c
     } else {
         cert.call_graph_depth = uint32_t(std::min<uint64_t>(depth[0], UINT32_MAX));
         cert.call_graph_max_stack = uint32_t(std::min<uint64_t>(stack[0], UINT32_MAX));
+        for (size_t i = 0; i < n; ++i) cert.fn_stack_bytes.push_back(uint32_t(std::min<uint64_t>(stack[i], UINT32_MAX)));
         if (pol.call_graph && depth[0] > pol.max_depth) {
             add("abi.call_depth_exceeded", "call graph",
                 std::format("worst-case call depth {} exceeds abi.call_graph(max_depth={})", depth[0], pol.max_depth));
@@ -3368,7 +3499,11 @@ inline VerificationCertificate verify_x64_multi(std::span<const uint8_t> code, c
                 std::format("worst-case stack of {} B exceeds the bound of {} B (max_stack_bytes, one 4 KiB guard page)", stack[0], limit));
         }
         // Phase 2.2 @fn proof.stack_bound(B): transitive worst-case stack of each helper (see X64Policy).
-        if (pol.fn_stack_bounds.size() == n) {
+        if (!pol.fn_stack_bounds.empty() && pol.fn_stack_bounds.size() != n) {
+            add("abi.fn_stack_bound_exceeded", "call graph",
+                std::format("{} proof.stack_bound values for {} functions: every function needs exactly one bound",
+                            pol.fn_stack_bounds.size(), n));
+        } else if (!pol.fn_stack_bounds.empty()) {
             for (size_t i = 0; i < n; ++i) {
                 if (stack[i] > pol.fn_stack_bounds[i]) {
                     add("abi.fn_stack_bound_exceeded", std::format("@fn {}", spans[i].name),
@@ -3507,7 +3642,7 @@ inline VerificationCertificate certify_unit(const UnitIR& ir, std::span<const ui
         if (ct.has_spill_frame && !ct.spill_auto) {
             const uint32_t want = spill_frame_bytes(ct.spill_save_gprs, ct.spill_save_xmms, ct.spill_scratch_bytes);
             if (!cert.uses_spill_frame || cert.saved_gprs != ct.spill_save_gprs || cert.saved_xmms != ct.spill_save_xmms ||
-                cert.frame_bytes != want) {
+                cert.frame_bytes != want || cert.scratch_bytes > ct.spill_scratch_bytes) {
                 cert.diagnostics.push_back(Diagnostic{
                     "abi.spill_frame_mismatch", "@silicon: abi.spill_frame",
                     std::format("machine-code frame (gprs=0x{:04x}, xmms=0x{:04x}, frame={} B) != IR contract (gprs=0x{:04x}, "
@@ -3625,6 +3760,20 @@ inline const char* abi_store_mismatch(const VerificationCertificate& c, abi::Ker
         default:
             return c.uses_nt_stores ? "non-temporal stores are only licensed for the AXPY ABI" : nullptr;
     }
+}
+
+// The GemmMicro6x16F32 ABI is entered with a GemmMicroCtx, so only the one certificate shape of the
+// gemm_micro_6x16_f32 unit may carry that tag: a single function, no call graph, the canonical
+// abi.spill_frame(save_gpr=[rbx, rsi, rdi], save_xmm=[xmm6..xmm15], scratch=0) frame (160 B, no scratch
+// access), memory-writing (C_tile) without non-temporal stores. Any other spill-frame unit (e.g. a generic
+// @wave reduction with a region_mut) is not GEMM code, whatever tag a caller attaches to it.
+inline constexpr uint16_t kGemmSavedGprs = uint16_t((1u << 3) | (1u << 6) | (1u << 7));  // rbx, rsi, rdi
+inline constexpr uint16_t kGemmSavedXmms = uint16_t(0xFFC0u);                           // xmm6..xmm15
+inline constexpr uint32_t kGemmFrameBytes = 160;
+inline bool gemm_abi_identity(const VerificationCertificate& c) {
+    return c.uses_spill_frame && !c.uses_call_graph && c.fn_count <= 1 && c.fn_spans.empty() && c.fn_stack_bytes.empty() &&
+           c.saved_gprs == kGemmSavedGprs && c.saved_xmms == kGemmSavedXmms && c.frame_bytes == kGemmFrameBytes &&
+           c.scratch_bytes == 0 && c.writes_memory && !c.uses_nt_stores;
 }
 
 // =====================================================================================
