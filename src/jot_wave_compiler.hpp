@@ -44,8 +44,29 @@
 // counts are precolored to rcx (cl) and reduced modulo the width; ctz / clz of a zero w-bit
 // value return w. Float compares are ordered (vucomis + seta / setae; eq = ZF & !PF, ne = !ZF |
 // PF); select.scalar is cmov (integers) or a 64-bit-lane vblendvpd (f32 / f64).
+//
+// Phase 2.2 (docs/PHASE_2_2_SPEC.md):
+//   * structured control flow: wave.if / wave.else (test; jz), wave.switch (cmp r, imm; je chains, zero
+//     jump tables), wave.while with a hardware step-budget counter (proof.terminates(max_steps = ..)):
+//     the loop exits when the budget is exhausted or wave.cond is false; the budget is decremented on
+//     every backedge after the parallel copy of wave.yield into the iter values
+//   * #DE-free division: udiv / urem / sdiv / srem.checked lower to one DivGuard pseudo-instruction that
+//     emits exactly the TCB's canonical guard idiom (Asm::div_guarded / idiv_guarded) and yields the
+//     fallback operand on a zero divisor or INT_MIN / -1
+//   * spill-frame units (abi.spill_frame(auto, max_scratch=K) or the explicit form): the allocator adds
+//     the Win64 callee-saved GPRs (rbx, rsi, rdi, rbp, r12..r15) and xmm6..xmm15, spills to typed
+//     [rsp + disp] scratch slots (8 B GPR / scalar f32 / f64, 32 B unaligned vmovups YMM) and emits the
+//     minimal canonical prologue / epilogue. Units without a frame keep the volatile-only zero-spill
+//     allocator unchanged (byte-identical code).
+//   * @module: the entry @unit at offset 0 and every @fn (64-byte aligned, canonical nop padding) in one
+//     buffer; call.direct is `call rel32` with the internal convention: k-th GPR-class argument (integer,
+//     bool, region pointer) in rcx, rdx, r8, r9; k-th f32 / f64 argument in xmm0..xmm3; result in rax /
+//     xmm0. Values live across a call are kept in callee-saved registers (scalars) or scratch slots
+//     (256-bit values: the callee's vzeroupper clears every upper lane). compile_wave_unit() returns the
+//     FunctionSpan list certify_unit() verifies.
 #pragma once
 
+#include "jot_tcb.hpp"  // FunctionSpan, spill-frame / call-graph IR helpers (the TCB never includes this file)
 #include "jot_types.hpp"
 #include "jot_x64_encoder.hpp"
 
@@ -269,7 +290,11 @@ enum class Op : uint8_t {
     // Phase 2.1
     ConstInt, ConstF64, Iota4, MaskLt64, IMul, INeg, BitAnd, BitOr, BitXor, BitNot, Shl, Shr, Sar,
     Popcnt, Ctz, Clz, Bswap, Cmp, SelectScalar, FDiv, FSqrt, FAbs, FNeg, Cast, EnumStore,
+    // Phase 2.2
+    If, Switch, While, Call, DivChk,
 };
+
+enum class DivK : uint8_t { UDiv, URem, SDiv, SRem };
 
 enum class CmpK : uint8_t { Eq, Ne, Lt, Le, Gt, Ge };
 enum class CastK : uint8_t { Zext, Sext, Trunc, I32F32, I64F64, I32F64, F32F64, F64F32, F32I32, F64I64, BitF32U32, BitU32F32, BitF64U64, BitU64F64 };
@@ -308,6 +333,16 @@ struct SStmt {
     std::vector<Operand> inits;
     std::vector<int> body;
     std::string text, obligation;
+    // Phase 2.2: wave.if / wave.switch / wave.while / call.direct
+    std::vector<int> body2;                                   // wave.else / wave.default arm; wave.while body after wave.cond
+    std::vector<std::pair<int64_t, std::vector<int>>> cases;  // wave.switch arms (normalized literal, body)
+    bool has_else = false;                                    // wave.else / wave.default present
+    Operand cond;                                             // wave.while: wave.cond(%b)
+    uint8_t steps_kind = 0;                                   // max_steps: 0 const, 1 param, 2 param + c, 3 param * c
+    int steps_param = -1;
+    uint64_t steps_const = 0;
+    int callee = -1;                                          // call.direct: module function index (>= 1)
+    std::vector<char> arg_region;                             // call.direct: argument i is a region base pointer
 };
 
 struct WParam {
@@ -330,6 +365,25 @@ struct WParam {
     int in_reg = -1;         // abi.reg_graph in(name=>reg)
     bool used = false;       // referenced by the @wave body
     bool scalar_use = false; // f32 / f64 parameter used as a register operand
+    int fp_reg = -1;         // @fn: f32 / f64 parameter arrives in xmm<fp_reg>
+    std::string elem_text;   // region element type text (call.direct argument compatibility)
+    std::string len_text;    // region length expression (call.direct length binding)
+};
+
+// Signature of one @fn of a @module (call.direct type checking).
+struct FnSig {
+    struct Param {
+        std::string name;
+        bool region = false, mut = false;
+        Ty ty = Ty::U64;        // scalar parameter type
+        std::string elem;       // region element type text
+        std::string len;        // region length expression (over this @fn's parameter names)
+    };
+    std::string name, ret_type;
+    Ty ret_ty = Ty::U64;
+    bool void_ret = false;
+    std::vector<Param> params;
+    uint32_t stack_bound = 0;
 };
 
 struct WValue {
@@ -346,8 +400,16 @@ struct AbiSpec {
     std::vector<std::pair<std::string, int>> in;  // param name -> gpr
     int out_reg = -1;
     bool out_vec = false;
-    uint16_t gprs = 0, vecs = 0;  // allocatable (declared & Win64 volatile)
+    uint16_t gprs = 0, vecs = 0;  // allocatable (declared & Win64 volatile; + callee-saved in spill-frame mode)
     std::string text;
+    // Phase 2.2 canonical spill frame (abi.spill_frame): callee-saved registers + [rsp + disp] scratch slots
+    bool spill = false;
+    bool spill_auto = false;          // abi.spill_frame(auto, max_scratch=K)
+    uint16_t save_gprs = 0, save_xmms = 0;  // explicit form: exactly these registers are saved
+    uint32_t max_scratch = 0;         // auto: K; explicit: the declared scratch bytes
+    bool call_graph = false;          // abi.call_graph(...) declared
+    uint32_t call_max_depth = 0, call_max_stack = 0;  // abi.call_graph(max_depth = D, max_stack_bytes = S)
+    uint16_t decl_gprs = 0, decl_vecs = 0;  // every register abi.reg_graph names (module-wide register file)
 };
 
 struct Program {
@@ -363,6 +425,12 @@ struct Program {
     std::string fp_text, size_text, writes_text, first_ensures, sig_text;
     AbiSpec abi;
     size_t dsb_align = 64;
+    // Phase 2.2 modules
+    bool is_fn = false;        // @fn helper: arguments in registers, no KernelCtx / rodata
+    int fn_index = 0;          // 0: entry @unit, i >= 1: the i-th @fn of the module
+    std::vector<FnSig> fns;    // module @fn signatures (fns[i - 1] is function i)
+    bool has_calls = false;    // call.direct present
+    uint32_t stack_bound = 0;  // @fn proof.stack_bound(B)
     int param_index(std::string_view n) const {
         for (size_t i = 0; i < params.size(); ++i) {
             if (params[i].name == n) return int(i);
@@ -396,17 +464,88 @@ public:
         parse_axiom(*ax);
         parse_silicon(*si);
         parse_wave_header(w->header);
-        scopes_.emplace_back();
-        parse_block(w->body, P.top, nullptr);
-        if (P.top.empty()) fail("@wave body is empty");
-        const SStmt& last = P.stmts[size_t(P.top.back())];
-        const bool void_ret = P.ret_type == "void";
-        if (void_ret && last.op != Op::ReturnVoid) fail("@wave of a '-> void' unit must end with wave.return_void");
-        if (!void_ret && last.op != Op::Return) fail("@wave must end with wave.return(%value)");
-        for (size_t i = 0; i + 1 < P.top.size(); ++i) {
-            const Op o = P.stmts[size_t(P.top[i])].op;
-            if (o == Op::Return || o == Op::ReturnVoid) fail("wave.return must be the last statement");
+        parse_fn_sigs(ir);
+        parse_body(w->body, "@wave");
+    }
+
+    // Phase 2.2: the index-th (1-based) @fn helper of a @module whose entry @unit was parsed into `entry`.
+    // Internal convention: the k-th GPR-class parameter (integer, bool, region pointer) arrives in rcx, rdx,
+    // r8, r9; the k-th f32 / f64 parameter in xmm0..xmm3; the result leaves in rax / xmm0. Every helper is
+    // an automatic spill-frame function (its scratch bounded by fn_span_max_scratch(proof.stack_bound(B))).
+    void parse_fn(const UnitIR& ir, const Program& entry, int index) {
+        const Directive* d = nullptr;
+        int k = 0;
+        for (const Directive& x : ir.directives) {
+            if (x.name == "fn" && ++k == index) d = &x;
         }
+        if (!d || index < 1 || size_t(index) > entry.fns.size()) fail("internal: @fn index out of range");
+        {
+            TypeCheckResult tc = parse_and_verify_types(ir);
+            if (!tc.ok) {
+                const TypeDiagnostic& td = tc.diagnostics.front();
+                fail(std::format("{}: {} ({})", td.where, td.message, td.code));
+            }
+            P.types = std::move(tc.registry);
+        }
+        P.is_fn = true;
+        P.fn_index = index;
+        P.fns = entry.fns;
+        const FnSig& f = P.fns[size_t(index - 1)];
+        P.unit = f.name;
+        P.ret_type = f.ret_type;
+        P.ret_ty = f.ret_ty;
+        P.stack_bound = f.stack_bound;
+        P.fp_text = entry.fp_text;
+        P.reassoc = entry.reassoc;
+        P.size_text = entry.size_text;
+        P.writes_text = entry.writes_text;
+        P.first_ensures = std::format("@fn {}: proof.stack_bound({})", f.name, f.stack_bound);
+        P.sig_text = d->header;
+        P.dsb_align = entry.dsb_align;
+        AbiSpec& A = P.abi;
+        A.text = std::format("@fn {}: internal convention (rcx, rdx, r8, r9 | xmm0..xmm3 -> rax | xmm0)", f.name);
+        A.decl_gprs = entry.abi.decl_gprs;
+        A.decl_vecs = entry.abi.decl_vecs;
+        A.spill = true;
+        A.spill_auto = true;
+        A.max_scratch = fn_span_max_scratch(f.stack_bound);
+        A.call_graph = entry.abi.call_graph;
+        A.gprs = uint16_t(A.decl_gprs & (kVolatileGprMask | kSpillSavableGprs));
+        A.vecs = A.decl_vecs;
+        A.out_reg = f.void_ret ? -1 : 0;
+        A.out_vec = !f.void_ret && is_fscalar(f.ret_ty);
+        static constexpr int kArgG[4] = {x64::RCX, x64::RDX, x64::R8, x64::R9};
+        int ng = 0, nf = 0;
+        for (const FnSig::Param& fp : f.params) {
+            WParam wp;
+            wp.name = fp.name;
+            wp.slot = int(P.params.size());
+            if (fp.region) {
+                wp.type_text = std::format("{}<{}, {}>", fp.mut ? "region_mut" : "region", fp.elem, fp.len);
+                region_elem(wp, fp.elem);
+                wp.k = WParam::K::Region;
+                wp.mut = fp.mut;
+                wp.len_text = fp.len;
+                if (wp.is_index || wp.type_text.find("csr_ptr<") != std::string::npos) {
+                    fail(std::format("@fn {}: sealed index / csr_ptr regions are entry-only parameters", f.name));
+                }
+                wp.req_align = wp.sdecl ? uint32_t(wp.sdecl->align) : wp.edecl ? uint32_t(wp.edecl->align) : wp.es;
+            } else {
+                wp.type_text = std::string(ty_name(fp.ty));
+                wp.ty = fp.ty;
+                wp.k = is_fscalar(fp.ty) ? WParam::K::Fp : WParam::K::Gpr;
+            }
+            if (wp.k == WParam::K::Fp) {
+                if (nf >= 4) fail(std::format("@fn {}: more than 4 f32 / f64 arguments (xmm0..xmm3)", f.name));
+                wp.fp_reg = nf++;
+            } else {
+                if (ng >= 4) fail(std::format("@fn {}: more than 4 GPR arguments (rcx, rdx, r8, r9)", f.name));
+                wp.in_reg = kArgG[ng++];
+            }
+            if (P.param_index(wp.name) >= 0) fail(std::format("@fn {}: duplicate parameter '{}'", f.name, wp.name));
+            P.params.push_back(std::move(wp));
+        }
+        parse_body(d->body, std::format("@fn {}", f.name));
     }
 
 private:
@@ -414,6 +553,100 @@ private:
     std::map<std::string, int> names_;
     std::vector<std::vector<int>> scopes_;
     std::vector<char> visible_;
+
+    static constexpr uint16_t kVolatileGprMask = (1u << 0) | (1u << 1) | (1u << 2) | (1u << 8) | (1u << 9) | (1u << 10) | (1u << 11);
+
+    // A body (entry @wave or @fn) is a block ending in its single top-level wave.return(_void).
+    void parse_body(const std::vector<Stmt>& body, std::string_view where) {
+        scopes_.emplace_back();
+        parse_block(body, P.top, nullptr);
+        if (P.top.empty()) fail(std::format("{} body is empty", where));
+        const SStmt& last = P.stmts[size_t(P.top.back())];
+        const bool void_ret = P.ret_type == "void";
+        if (void_ret && last.op != Op::ReturnVoid) fail(std::format("{} of a '-> void' function must end with wave.return_void", where));
+        if (!void_ret && last.op != Op::Return) fail(std::format("{} must end with wave.return(%value)", where));
+        for (size_t i = 0; i + 1 < P.top.size(); ++i) {
+            const Op o = P.stmts[size_t(P.top[i])].op;
+            if (o == Op::Return || o == Op::ReturnVoid) fail("wave.return must be the last statement");
+        }
+    }
+
+    // ---- @fn signatures of a @module (call.direct type checking) ----------------------------
+    void parse_fn_sigs(const UnitIR& ir) {
+        for (const Directive& d : ir.directives) {
+            if (d.name != "fn") continue;
+            const std::string_view hdr = d.header;
+            const size_t arrow = hdr.rfind(" -> ");
+            auto sig = arrow == std::string_view::npos ? std::nullopt : split_call(hdr.substr(0, arrow), true);
+            if (!sig || !is_ident(sig->first)) fail(std::format("@fn {}: expected '<name>(p:T, ...) -> RetType'", d.header));
+            FnSig f;
+            f.name = sig->first;
+            f.ret_type = std::string(trim(hdr.substr(arrow + 4)));
+            if (f.ret_type == "void") {
+                f.void_ret = true;
+            } else if (const auto rs = parse_scalar(f.ret_type)) {
+                f.ret_ty = ty_of(*rs);
+            } else {
+                fail(std::format("@fn {}: unsupported result type '{}'", f.name, f.ret_type));
+            }
+            for (const std::string& p : sig->second) {
+                const size_t colon = p.find(':');
+                if (colon == std::string::npos) fail(std::format("@fn {}: parameter '{}' lacks a type", f.name, p));
+                FnSig::Param q;
+                q.name = std::string(trim(std::string_view(p).substr(0, colon)));
+                const std::string_view t = trim(std::string_view(p).substr(colon + 1));
+                if ((t.starts_with("region<") || t.starts_with("region_mut<")) && t.back() == '>') {
+                    q.region = true;
+                    q.mut = t.starts_with("region_mut<");
+                    const size_t o = t.find('<');
+                    const auto targs = split_top(t.substr(o + 1, t.size() - o - 2), true);
+                    if (targs.size() != 2) fail(std::format("@fn {}: region '{}' expects region<elem, len>", f.name, q.name));
+                    q.elem = targs[0];
+                    q.len = targs[1];
+                } else if (const auto st = parse_scalar(t)) {
+                    q.ty = ty_of(*st);
+                } else {
+                    fail(std::format("@fn {}: unsupported parameter type '{}'", f.name, t));
+                }
+                f.params.push_back(std::move(q));
+            }
+            if (d.body.empty()) fail(std::format("@fn {}: missing proof.stack_bound(<B>)", f.name));
+            auto sb = split_call(d.body.front().head, false);
+            const auto b = (sb && sb->first == "proof.stack_bound" && sb->second.size() == 1) ? parse_int(sb->second[0]) : std::nullopt;
+            if (!b || *b < 0 || *b > int64_t(kFnStackBoundMax)) {
+                fail(std::format("@fn {}: the first statement must be proof.stack_bound(<B>), 0 <= B <= {}", f.name, kFnStackBoundMax));
+            }
+            f.stack_bound = uint32_t(*b);
+            for (const FnSig& g : P.fns) {
+                if (g.name == f.name) fail(std::format("duplicate @fn '{}'", f.name));
+            }
+            P.fns.push_back(std::move(f));
+        }
+    }
+
+    // Region element type of a parameter: scalar, index<X>, csr_ptr<NNZ> or a declared @type.
+    void region_elem(WParam& wp, std::string_view e) {
+        wp.elem_text = std::string(e);
+        if (e.starts_with("csr_ptr<")) {
+            wp.elem = Ty::U32;
+        } else if (e.starts_with("index<") && e.back() == '>') {
+            wp.is_index = true;
+            wp.elem = Ty::U32;
+            wp.index_domain = -2;  // resolved by parse_axiom
+        } else if (const auto es = parse_scalar(e)) {
+            wp.elem = ty_of(*es);
+            wp.es = uint32_t(scalar_size(*es));
+            wp.elem_f32 = *es == ScalarTy::F32;
+        } else if (const StructDecl* sd = P.types.find_struct(e)) {
+            wp.sdecl = sd;
+            wp.es = uint32_t(sd->size);
+        } else if (const EnumDecl* ed = P.types.find_enum(e)) {
+            wp.edecl = ed;
+            wp.es = uint32_t(ed->size);
+        } else {
+            fail(std::format("unsupported region element '{}' (scalar, index<R>, csr_ptr<NNZ> or declared @type)", e));
+        }
+    }
 
     // ---- @axiom ------------------------------------------------------------------------
     void parse_axiom(const Directive& ax) {
@@ -446,26 +679,8 @@ private:
                 const size_t o = t.find('<');
                 auto targs = split_top(t.substr(o + 1, t.size() - o - 2), true);
                 if (targs.size() != 2) fail(std::format("region '{}' expects region<elem, len>", wp.name));
-                const std::string_view e = targs[0];
-                if (e.starts_with("csr_ptr<")) {
-                    wp.elem = Ty::U32;
-                } else if (e.starts_with("index<") && e.back() == '>') {
-                    wp.is_index = true;
-                    wp.elem = Ty::U32;
-                    wp.index_domain = -2;  // resolved below
-                } else if (const auto es = parse_scalar(e)) {
-                    wp.elem = ty_of(*es);
-                    wp.es = uint32_t(scalar_size(*es));
-                    wp.elem_f32 = *es == ScalarTy::F32;
-                } else if (const StructDecl* sd = P.types.find_struct(e)) {
-                    wp.sdecl = sd;
-                    wp.es = uint32_t(sd->size);
-                } else if (const EnumDecl* ed = P.types.find_enum(e)) {
-                    wp.edecl = ed;
-                    wp.es = uint32_t(ed->size);
-                } else {
-                    fail(std::format("unsupported region element '{}' (scalar, index<R>, csr_ptr<NNZ> or declared @type)", e));
-                }
+                region_elem(wp, targs[0]);
+                wp.len_text = targs[1];
             } else {
                 fail(std::format("unsupported parameter type '{}'", t));
             }
@@ -528,6 +743,30 @@ private:
                 P.dsb_align = s.head == "code.dsb_align(32)" ? 32 : s.head == "code.dsb_align(64)" ? 64 : 0;
                 if (P.dsb_align == 0) fail("code.dsb_align(32|64) expected");
             }
+            // Phase 2.2: canonical spill frame (explicit Phase 1.2 form or compiler-synthesized auto form)
+            if (s.head.starts_with("abi.spill_frame")) {
+                if (P.abi.spill) fail("at most one abi.spill_frame(...)");
+                P.abi.spill = true;
+                if (tcb_detail::is_spill_frame_auto(s.head)) {
+                    auto k = tcb_detail::parse_spill_frame_auto(s.head);
+                    if (!k) fail(std::format("abi.spill_frame: {}", k.error()));
+                    P.abi.spill_auto = true;
+                    P.abi.max_scratch = *k;
+                } else {
+                    auto f = tcb_detail::parse_spill_frame(s.head);
+                    if (!f) fail(std::format("abi.spill_frame: {}", f.error()));
+                    P.abi.save_gprs = f->gprs;
+                    P.abi.save_xmms = f->xmms;
+                    P.abi.max_scratch = f->scratch;
+                }
+            }
+            if (s.head.starts_with("abi.call_graph")) {
+                auto g = tcb_detail::parse_call_graph(s.head);
+                if (!g) fail(std::format("abi.call_graph: {}", g.error()));
+                P.abi.call_graph = true;
+                P.abi.call_max_depth = g->first;
+                P.abi.call_max_stack = g->second;
+            }
             if (!s.head.starts_with("abi.reg_graph ")) continue;
             AbiSpec& A = P.abi;
             A.text = s.head;
@@ -574,7 +813,10 @@ private:
                     declare(reg);
                 }
             }
-            if (auto cl = group(" clobber(")) {
+            // clobber(...) and (spill-frame units) save(...): every register the code may use
+            for (const std::string_view key : {std::string_view(" clobber("), std::string_view(" save(")}) {
+                const auto cl = group(key);
+                if (!cl) continue;
                 for (const std::string& e : split_top(*cl, false)) {
                     const size_t dots = e.find("..");
                     if (dots != std::string::npos) {
@@ -591,8 +833,19 @@ private:
             constexpr uint16_t kVolatileVec = 0x003F;
             A.gprs = uint16_t(declared_g & kVolatileGpr);
             A.vecs = uint16_t(declared_v & kVolatileVec);
+            A.decl_gprs = declared_g;
+            A.decl_vecs = declared_v;
         }
         if (P.abi.text.empty()) fail("@silicon lacks abi.reg_graph");
+        if (P.abi.spill) {
+            // Spill-frame units also allocate the Win64 callee-saved registers abi.reg_graph declares: any of
+            // rbx, rbp, rsi, rdi, r12..r15 / xmm6..xmm15 (auto frame), or exactly the saved ones (explicit frame).
+            AbiSpec& A = P.abi;
+            const uint16_t sg = A.spill_auto ? kSpillSavableGprs : A.save_gprs;
+            const uint16_t sv = A.spill_auto ? kNonvolatileVecs : A.save_xmms;
+            A.gprs = uint16_t(A.decl_gprs & (kVolatileGprMask | sg));
+            A.vecs = uint16_t(A.decl_vecs & (0x003Fu | sv));
+        }
         for (const auto& [name, reg] : P.abi.in) {
             const int pi = P.param_index(name);
             if (pi < 0) fail(std::format("abi.reg_graph in(): '{}' is not a parameter", name));
@@ -758,14 +1011,22 @@ private:
     }
 
     // ---- statements --------------------------------------------------------------------
+    // Innermost enclosing block context: a wave.for / wave.while body or a wave.if / wave.switch arm.
+    // wave.yield always targets it (loop iter values / arm results); it must be the block's last statement.
     struct LoopCtx {
+        enum class K : uint8_t { For, While, Arm };
         int stmt;
         std::string affine, terminates;
         bool yielded = false;
+        K kind = K::For;
+        std::vector<Ty> ytys;             // wave.yield operand types (exact)
+        bool cond_seen = false;           // wave.while: wave.cond(%b) parsed
+        std::vector<int>* after = nullptr;  // wave.while: statements after wave.cond go here
     };
 
-    void parse_block(const std::vector<Stmt>& src, std::vector<int>& out, LoopCtx* loop) {
+    void parse_block(const std::vector<Stmt>& src, std::vector<int>& out0, LoopCtx* loop) {
         std::string last_affine = loop ? loop->affine : std::string();
+        std::vector<int>* out = &out0;
         for (size_t si = 0; si < src.size(); ++si) {
             const Stmt& s = src[si];
             const std::string_view h = s.head;
@@ -774,10 +1035,38 @@ private:
                 if (s.has_block) fail("proof statements take no block");
                 continue;
             }
-            if (loop && loop->yielded) fail("wave.yield must be the last statement of a wave.for body");
+            if (loop && loop->yielded) {
+                fail(loop->kind == LoopCtx::K::Arm ? "wave.yield must be the last statement of a wave.if / wave.switch arm"
+                                                   : "wave.yield must be the last statement of a loop body");
+            }
             if (h.starts_with("wave.for ")) {
                 if (!s.has_block) fail("wave.for requires a block");
-                out.push_back(parse_for(s));
+                out->push_back(parse_for(s));
+                continue;
+            }
+            if (h.starts_with("wave.if ") || h == "wave.if") {
+                out->push_back(parse_if(src, si, last_affine));
+                continue;
+            }
+            if (h == "wave.else") fail("wave.else must immediately follow a wave.if block");
+            if (h.starts_with("wave.switch ") || h == "wave.switch") {
+                out->push_back(parse_switch(s, last_affine));
+                continue;
+            }
+            if (h.starts_with("wave.case ") || h == "wave.default") fail(std::format("'{}' outside a wave.switch", h));
+            if (h.starts_with("wave.while ") || h == "wave.while") {
+                out->push_back(parse_while(s, last_affine));
+                continue;
+            }
+            if (h.starts_with("wave.cond(")) {
+                if (!loop || loop->kind != LoopCtx::K::While || loop->cond_seen || s.has_block) {
+                    fail("wave.cond(%b) must appear exactly once, directly inside a wave.while body");
+                }
+                auto c = split_call(h, false);
+                if (!c || c->second.size() != 1) fail("wave.cond(%b) expected");
+                P.stmts[size_t(loop->stmt)].cond = typed(c->second[0], Ty::Bool, "wave.cond");
+                loop->cond_seen = true;
+                out = loop->after;
                 continue;
             }
             if (s.has_block) fail(std::format("unexpected block on '{}'", s.head));
@@ -785,11 +1074,238 @@ private:
             P.stmts.emplace_back();
             P.stmts[size_t(id)].text = s.head;
             parse_simple(id, h, loop, last_affine);
-            out.push_back(id);
+            out->push_back(id);
         }
-        if (loop && !loop->yielded && !P.stmts[size_t(loop->stmt)].iters.empty()) {
-            fail("wave.for with iter(...) must end with wave.yield(...)");
+        if (loop && !loop->yielded && !loop->ytys.empty()) {
+            fail(loop->kind == LoopCtx::K::For   ? "wave.for with iter(...) must end with wave.yield(...)"
+                 : loop->kind == LoopCtx::K::While ? "wave.while with iter(...) must end with wave.yield(...)"
+                                                   : "a value-producing wave.if / wave.switch arm must end with wave.yield(...)");
         }
+    }
+
+    // "-> (%r0:T0, %r1:T1)" (types mandatory: an arm result has no init to infer it from)
+    std::vector<std::pair<std::string, Ty>> typed_results(std::string_view rest, std::string_view what) {
+        std::vector<std::pair<std::string, Ty>> out;
+        rest = trim(rest);
+        if (rest.empty()) return out;
+        if (!rest.starts_with("-> (") || rest.back() != ')') fail(std::format("{}: expected '-> (%r:T, ...)'", what));
+        for (const std::string& r : split_top(rest.substr(4, rest.size() - 5), true)) {
+            const size_t colon = r.find(':');
+            if (colon == std::string::npos) fail(std::format("{}: result '{}' needs a type (%r:T)", what, r));
+            const auto t = parse_ty(std::string_view(r).substr(colon + 1));
+            if (!t) fail(std::format("{}: unknown result type in '{}'", what, r));
+            out.emplace_back(r.substr(0, colon), *t);
+        }
+        if (out.empty()) fail(std::format("{}: empty result list", what));
+        return out;
+    }
+
+    // One arm of a wave.if / wave.switch: its own scope; yields exactly `ytys`.
+    std::vector<int> parse_arm(const Stmt& src, int id, const std::vector<Ty>& ytys, const std::string& affine) {
+        if (!src.has_block) fail(std::format("'{}' requires a block", src.head));
+        LoopCtx arm{id, affine, src.head, false, LoopCtx::K::Arm, ytys};
+        std::vector<int> body;
+        scopes_.emplace_back();
+        parse_block(src.body, body, &arm);
+        for (int v : scopes_.back()) visible_[size_t(v)] = 0;
+        scopes_.pop_back();
+        return body;
+    }
+
+    // wave.if (%c) [-> (%r:T, ...)] { ... } [wave.else { ... }]   (consumes the sibling wave.else)
+    int parse_if(const std::vector<Stmt>& src, size_t& si, const std::string& affine) {
+        const Stmt& s = src[si];
+        const std::string_view h = s.head;
+        const size_t close = h.find(')');
+        if (!h.starts_with("wave.if (") || close == std::string_view::npos || !s.has_block) {
+            fail(std::format("'{}': expected 'wave.if (%cond) [-> (...)] {{ ... }}'", h));
+        }
+        const int id = int(P.stmts.size());
+        P.stmts.emplace_back();
+        P.stmts[size_t(id)].op = Op::If;
+        P.stmts[size_t(id)].text = s.head;
+        P.stmts[size_t(id)].obligation = "structured wave.if (reconverges at the join)";
+        const Operand c = typed(h.substr(9, close - 9), Ty::Bool, "wave.if");
+        P.stmts[size_t(id)].args.push_back(c);
+        const auto res = typed_results(h.substr(close + 1), "wave.if");
+        std::vector<Ty> ytys;
+        for (const auto& r : res) ytys.push_back(r.second);
+        std::vector<int> then_body = parse_arm(s, id, ytys, affine);
+        P.stmts[size_t(id)].body = std::move(then_body);
+        if (si + 1 < src.size() && src[si + 1].head == "wave.else") {
+            ++si;
+            std::vector<int> else_body = parse_arm(src[si], id, ytys, affine);
+            P.stmts[size_t(id)].body2 = std::move(else_body);
+            P.stmts[size_t(id)].has_else = true;
+        } else if (!res.empty()) {
+            fail(std::format("'{}': a value-producing wave.if requires a wave.else block", h));
+        }
+        for (const auto& [name, t] : res) {
+            const int r = define(name, t, -1);
+            P.stmts[size_t(id)].results.push_back(r);
+        }
+        return id;
+    }
+
+    // wave.switch (%t) [-> (%r:T, ...)] { wave.case <lit> { .. } ... [wave.default { .. }] }
+    int parse_switch(const Stmt& s, const std::string& affine) {
+        const std::string_view h = s.head;
+        const size_t close = h.find(')');
+        if (!h.starts_with("wave.switch (") || close == std::string_view::npos || !s.has_block) {
+            fail(std::format("'{}': expected 'wave.switch (%tag) [-> (...)] {{ wave.case .. }}'", h));
+        }
+        const int id = int(P.stmts.size());
+        P.stmts.emplace_back();
+        P.stmts[size_t(id)].op = Op::Switch;
+        P.stmts[size_t(id)].text = s.head;
+        P.stmts[size_t(id)].obligation = "structured wave.switch: cmp / je chain (zero jump tables)";
+        const Operand t = typed_any(h.substr(13, close - 13), is_int, "wave.switch", "an integer scalar (u8..u64, i8..i64)");
+        const Ty tt = operand_ty(t);
+        P.stmts[size_t(id)].args.push_back(t);
+        P.stmts[size_t(id)].from_ty = tt;
+        const auto res = typed_results(h.substr(close + 1), "wave.switch");
+        std::vector<Ty> ytys;
+        for (const auto& r : res) ytys.push_back(r.second);
+        std::set<uint64_t> lits;
+        for (size_t k = 0; k < s.body.size(); ++k) {
+            const Stmt& arm = s.body[k];
+            if (arm.head == "wave.default") {
+                if (k + 1 != s.body.size()) fail("wave.default must be the last wave.switch arm");
+                std::vector<int> b = parse_arm(arm, id, ytys, affine);
+                P.stmts[size_t(id)].body2 = std::move(b);
+                P.stmts[size_t(id)].has_else = true;
+            } else if (arm.head.starts_with("wave.case ")) {
+                const uint64_t v = int_literal(std::string_view(arm.head).substr(10), tt, "wave.case");
+                if (!lits.insert(v).second) fail(std::format("'{}': duplicate wave.case literal", arm.head));
+                std::vector<int> b = parse_arm(arm, id, ytys, affine);
+                P.stmts[size_t(id)].cases.emplace_back(int64_t(v), std::move(b));
+            } else {
+                fail(std::format("'{}': only wave.case <lit> / wave.default may appear in wave.switch", arm.head));
+            }
+        }
+        if (!res.empty() && !P.stmts[size_t(id)].has_else) fail(std::format("'{}': a value-producing wave.switch requires wave.default", h));
+        if (P.stmts[size_t(id)].cases.empty() && !P.stmts[size_t(id)].has_else) fail("wave.switch without arms");
+        for (const auto& [name, ty] : res) {
+            const int r = define(name, ty, -1);
+            P.stmts[size_t(id)].results.push_back(r);
+        }
+        return id;
+    }
+
+    // proof.terminates(max_steps = <const 1..2^24 | u64 param | param + const | param * const>)
+    void parse_max_steps(SStmt& W, std::string_view e) {
+        e = trim(e);
+        auto konst = [](std::string_view t) -> std::optional<uint64_t> {
+            t = trim(t);
+            if (t.empty() || (t.size() > 1 && t.front() == '0')) return std::nullopt;
+            const auto v = parse_int(t);
+            if (!v || *v < 1 || uint64_t(*v) > kWhileMaxSteps) return std::nullopt;
+            return uint64_t(*v);
+        };
+        auto u64_param = [&](std::string_view n) -> int {
+            const int pi = P.param_index(trim(n));
+            if (pi < 0 || P.params[size_t(pi)].k != WParam::K::Gpr || P.params[size_t(pi)].ty != Ty::U64) return -1;
+            P.params[size_t(pi)].used = true;
+            return pi;
+        };
+        if (const auto c = konst(e)) {
+            W.steps_kind = 0;
+            W.steps_const = *c;
+            return;
+        }
+        for (const char op : {'+', '*'}) {
+            const size_t p = e.find(op);
+            if (p == std::string_view::npos) continue;
+            const int pi = u64_param(e.substr(0, p));
+            const auto c = konst(e.substr(p + 1));
+            if (pi < 0 || !c) break;
+            W.steps_kind = op == '+' ? 2 : 3;
+            W.steps_param = pi;
+            W.steps_const = *c;
+            return;
+        }
+        if (const int pi = u64_param(e); pi >= 0 && e.find_first_of("+*") == std::string_view::npos) {
+            W.steps_kind = 1;
+            W.steps_param = pi;
+            return;
+        }
+        fail(std::format("proof.terminates(max_steps = {}): expected a constant in [1, 2^24], a u64 parameter, "
+                         "or parameter + / * constant", e));
+    }
+
+    // wave.while [iter(%a = %x, ...) -> (%r, ...)] { proof.terminates(max_steps = E) ; header ; wave.cond(%b) ; body ; wave.yield(..) }
+    int parse_while(const Stmt& src, const std::string& affine) {
+        if (!src.has_block) fail("wave.while requires a block");
+        const int id = int(P.stmts.size());
+        P.stmts.emplace_back();
+        P.stmts[size_t(id)].op = Op::While;
+        P.stmts[size_t(id)].text = src.head;
+        std::string_view h = trim(std::string_view(src.head).substr(10));
+        std::vector<std::pair<std::string, std::string>> iters;
+        std::vector<std::string> results;
+        if (h.starts_with("iter(")) {
+            const size_t arrow = h.find(" -> (");
+            if (arrow == std::string_view::npos || h.back() != ')') fail("wave.while: iter(...) -> (...) expected");
+            for (const std::string& e : split_top(h.substr(5, arrow - 6), false)) {
+                const size_t eq = e.find(" = ");
+                if (eq == std::string::npos) fail("wave.while: iter(%a = %init) expected");
+                iters.emplace_back(e.substr(0, eq), e.substr(eq + 3));
+            }
+            for (const std::string& r : split_top(h.substr(arrow + 5, h.size() - arrow - 6), false)) results.push_back(r);
+            if (results.size() != iters.size()) fail("wave.while: result count != iter count");
+        } else if (!h.empty()) {
+            fail(std::format("wave.while: unexpected '{}'", h));
+        }
+        if (src.body.empty() || !src.body.front().head.starts_with("proof.terminates(max_steps = ")) {
+            fail("wave.while must begin with proof.terminates(max_steps = <expr>)");
+        }
+        {
+            auto c = split_call(src.body.front().head, false);
+            if (!c || c->second.size() != 1) fail("malformed proof.terminates(max_steps = <expr>)");
+            parse_max_steps(P.stmts[size_t(id)], std::string_view(c->second[0]).substr(12));
+            P.stmts[size_t(id)].obligation = src.body.front().head;
+        }
+        std::vector<Operand> inits;
+        for (const auto& it : iters) {
+            inits.push_back(operand(it.second));
+            const Operand& o = inits.back();
+            if (o.k == Operand::K::Param && P.params[size_t(o.id)].k == WParam::K::Fp) P.params[size_t(o.id)].scalar_use = true;
+        }
+        scopes_.emplace_back();
+        std::vector<int> iv;
+        std::vector<Ty> tys;
+        for (size_t i = 0; i < iters.size(); ++i) {
+            const size_t colon = iters[i].first.find(':');
+            Ty t = operand_ty(inits[i]);
+            std::string nm = iters[i].first;
+            if (colon != std::string::npos) {
+                auto dt = parse_ty(std::string_view(nm).substr(colon + 1));
+                if (dt && inits[i].k == Operand::K::Imm && imm_fits(inits[i].imm, *dt)) t = *dt;
+                if (!dt || *dt != t) fail(std::format("iter '{}' type does not match its init", nm));
+                nm = nm.substr(0, colon);
+            }
+            iv.push_back(define(nm, t, -1));
+            tys.push_back(t);
+        }
+        {
+            SStmt& W = P.stmts[size_t(id)];
+            W.inits = inits;
+            W.iters = iv;
+        }
+        std::vector<int> head, body;
+        LoopCtx lc{id, affine, P.stmts[size_t(id)].obligation, false, LoopCtx::K::While, tys};
+        lc.after = &body;
+        parse_block(src.body, head, &lc);
+        if (!lc.cond_seen) fail("wave.while must contain wave.cond(%b)");
+        P.stmts[size_t(id)].body = std::move(head);
+        P.stmts[size_t(id)].body2 = std::move(body);
+        for (int v : scopes_.back()) visible_[size_t(v)] = 0;
+        scopes_.pop_back();
+        for (size_t i = 0; i < results.size(); ++i) {
+            const int r = define(results[i], tys[i], -1);
+            P.stmts[size_t(id)].results.push_back(r);
+        }
+        return id;
     }
 
     std::string mem_obligation(int region, const std::string& affine) const {
@@ -838,13 +1354,13 @@ private:
         auto st = [&]() -> SStmt& { return P.stmts[size_t(id)]; };
         // ---- non-defining statements --------------------------------------------------
         if (h == "wave.return_void") {
-            if (loop) fail("wave.return inside a loop");
+            if (loop) fail("wave.return inside a loop or a wave.if / wave.switch arm");
             st().op = Op::ReturnVoid;
             st().obligation = P.first_ensures;
             return;
         }
         if (h.starts_with("wave.return(")) {
-            if (loop) fail("wave.return inside a loop");
+            if (loop) fail("wave.return inside a loop or a wave.if / wave.switch arm");
             auto c = split_call(h, false);
             if (!c || c->second.size() != 1) fail("wave.return(%v) expected");
             if (P.ret_type == "void") fail("wave.return(%v) in a '-> void' unit (use wave.return_void)");
@@ -854,18 +1370,28 @@ private:
             return;
         }
         if (h.starts_with("wave.yield(")) {
-            if (!loop) fail("wave.yield outside a wave.for");
+            if (!loop) fail("wave.yield outside a wave.for / wave.while body or a wave.if / wave.switch arm");
             auto c = split_call(h, false);
-            SStmt& L = P.stmts[size_t(loop->stmt)];
-            if (!c || c->second.size() != L.iters.size()) fail("wave.yield arity does not match iter(...)");
+            if (loop->kind == LoopCtx::K::Arm && loop->ytys.empty()) fail("wave.yield in a wave.if / wave.switch without results");
+            if (loop->kind == LoopCtx::K::While && !loop->cond_seen) fail("wave.yield before wave.cond in a wave.while");
+            if (!c || c->second.size() != loop->ytys.size()) {
+                fail(loop->kind == LoopCtx::K::Arm ? "wave.yield arity does not match the -> (...) results"
+                                                   : "wave.yield arity does not match iter(...)");
+            }
             std::vector<Operand> ys;
             for (size_t i = 0; i < c->second.size(); ++i) {
-                ys.push_back(typed(c->second[i], P.values[size_t(L.iters[i])].ty, "wave.yield"));
+                ys.push_back(typed(c->second[i], loop->ytys[i], "wave.yield"));
             }
             st().op = Op::Yield;
             st().args = std::move(ys);
             st().obligation = loop->terminates;
             loop->yielded = true;
+            return;
+        }
+        if (h.starts_with("call.direct(")) {  // void form
+            auto c = split_call(h, true);
+            if (!c || c->first != "call.direct") fail(std::format("malformed '{}'", h));
+            parse_call_direct(st(), c->second, std::nullopt);
             return;
         }
         if (h.starts_with("store.vec<8>(") || h.starts_with("store.vec<4>(") || h.starts_with("store.masked<8>(") ||
@@ -1262,6 +1788,19 @@ private:
             s.obligation = mem_obligation(s.region, affine) +
                            std::format("; {}::{}.{} @offset({}) (inside the {}-byte element)", r.edecl->name, v.name, f->name,
                                        s.field_off, r.edecl->size);
+        } else if (op == "udiv.checked" || op == "urem.checked" || op == "sdiv.checked" || op == "srem.checked") {
+            expect_args(a, 3, op);
+            const bool sg = op[0] == 's';
+            if (sg ? (*ty != Ty::I32 && *ty != Ty::I64) : (*ty != Ty::U32 && *ty != Ty::U64)) {
+                fail(std::format("{} is defined on {} (declared {})", op, sg ? "i32 / i64" : "u32 / u64", ty_name(*ty)));
+            }
+            s.op = Op::DivChk;
+            s.kind = uint8_t(op == "udiv.checked" ? DivK::UDiv : op == "urem.checked" ? DivK::URem : op == "sdiv.checked" ? DivK::SDiv : DivK::SRem);
+            for (int i = 0; i < 3; ++i) s.args.push_back(typed(a[size_t(i)], *ty, op));
+            s.obligation = sg ? "#DE-free: divisor == 0 or (INT_MIN, -1) -> fallback (test / cmp -1 / INT_MIN guard)"
+                              : "#DE-free: divisor == 0 -> fallback (test; jz guard, xor edx, edx)";
+        } else if (op == "call.direct") {
+            parse_call_direct(s, a, *ty);
         } else if (op.starts_with("cast.zext<") || op.starts_with("cast.sext<") || op.starts_with("cast.trunc<")) {
             expect_args(a, 1, op);
             const size_t lt = op.find('<');
@@ -1312,6 +1851,82 @@ private:
         if (s.op == Op::ConstF64 && s.uimm == 0) v.zero_const = true;
         if (s.op == Op::Splat && s.args[0].k == Operand::K::Val && P.values[size_t(s.args[0].id)].zero_const) v.zero_const = true;
         if (s.op == Op::MaskAllTrue) v.ones_const = true;
+    }
+
+    // call.direct(<fn>, a0, a1, ...): a @fn of this @module. Scalar arguments are typed exactly by the
+    // callee signature; a region argument names a region parameter of the caller with the same element
+    // type, compatible mutability (region_mut is needed for a region_mut parameter) and the same length
+    // once the callee's parameter names in its length expression are bound to the call's arguments.
+    void parse_call_direct(SStmt& s, const std::vector<std::string>& a, std::optional<Ty> result) {
+        if (a.empty()) fail("call.direct(<fn>, args...) expected");
+        const std::string callee(trim(a[0]));
+        int fi = -1;
+        for (size_t i = 0; i < P.fns.size(); ++i) {
+            if (P.fns[i].name == callee) fi = int(i);
+        }
+        if (fi < 0) fail(std::format("call.direct: '{}' is not a @fn of this @module", callee));
+        const FnSig& f = P.fns[size_t(fi)];
+        if (a.size() - 1 != f.params.size()) {
+            fail(std::format("call.direct({}): {} arguments for {} parameters", callee, a.size() - 1, f.params.size()));
+        }
+        auto squash = [](std::string_view x) {
+            std::string o;
+            for (char ch : x) {
+                if (ch != ' ') o.push_back(ch);
+            }
+            return o;
+        };
+        auto ident_char = [](char ch) { return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_'; };
+        s.op = Op::Call;
+        s.callee = fi + 1;
+        for (size_t i = 0; i < f.params.size(); ++i) {
+            const FnSig::Param& q = f.params[i];
+            const std::string_view arg = trim(a[i + 1]);
+            if (q.region) {
+                const int pi = region(arg);
+                const WParam& r = P.params[size_t(pi)];
+                if (squash(r.elem_text) != squash(q.elem)) {
+                    fail(std::format("call.direct({}): region '{}' has element {}, parameter '{}' expects {}", callee, arg, r.elem_text, q.name, q.elem));
+                }
+                if (q.mut && !r.mut) fail(std::format("call.direct({}): parameter '{}' is region_mut, '{}' is read-only", callee, q.name, arg));
+                // bind the callee's length expression to the call's arguments
+                std::string bound;
+                for (size_t c = 0; c < q.len.size();) {
+                    if (ident_char(q.len[c]) && !(q.len[c] >= '0' && q.len[c] <= '9')) {
+                        size_t e = c;
+                        while (e < q.len.size() && ident_char(q.len[e])) ++e;
+                        const std::string id = q.len.substr(c, e - c);
+                        bool sub = false;
+                        for (size_t j = 0; j < f.params.size(); ++j) {
+                            if (f.params[j].name == id) {
+                                bound += std::string(trim(a[j + 1]));
+                                sub = true;
+                            }
+                        }
+                        if (!sub) bound += id;
+                        c = e;
+                    } else {
+                        bound.push_back(q.len[c++]);
+                    }
+                }
+                if (squash(bound) != squash(r.len_text)) {
+                    fail(std::format("call.direct({}): region '{}' has length {}, parameter '{}' is bound to length {}", callee, arg,
+                                     r.len_text, q.name, bound));
+                }
+                s.args.push_back(Operand{Operand::K::Param, pi});
+                s.arg_region.push_back(1);
+            } else {
+                s.args.push_back(typed(arg, q.ty, "call.direct"));
+                s.arg_region.push_back(0);
+            }
+        }
+        if (result) {
+            if (f.void_ret) fail(std::format("call.direct({}): '{}' returns void", callee, callee));
+            if (*result != f.ret_ty) fail(std::format("call.direct({}) returns {}, declared {}", callee, ty_name(f.ret_ty), ty_name(*result)));
+        }
+        P.has_calls = true;
+        s.obligation = std::format("call.direct {} (abi.call_graph: acyclic, depth / stack bounded; @fn proof.stack_bound({}))", f.name,
+                                   f.stack_bound);
     }
 
     // wave.for %iv = LB to UB step S [unroll(U)] [iter(%a = %x, ...) -> (%r, ...)]
@@ -1390,6 +2005,7 @@ private:
             tmp.iters.push_back(define(nm, t, -1));
         }
         LoopCtx lc{id, {}, {}, false};
+        for (int v : tmp.iters) lc.ytys.push_back(P.values[size_t(v)].ty);
         for (const Stmt& b : src.body) {
             if (b.head.starts_with("proof.terminates(") && lc.terminates.empty()) lc.terminates = b.head;
             if (b.head.starts_with("proof.affine_bounds(") && lc.affine.empty()) lc.affine = b.head;
@@ -1442,6 +2058,12 @@ enum class MOp : uint8_t {
     // Phase 2.1 (vector / FP)
     VMovQ, VMovToGp, VLoadSD, VStoreSD, VBcastMemSD, VBcastRegSD, VPBcastQ, VPCmpGtQ, VPMovSxDQ,
     VLoadPD, VStorePD, VMaskLoadPD, VMaskStorePD, VSqrt, VCvtSI, VCvtF, VCvtT, VPInt, Ucomis,
+    // Phase 2.2
+    Call,        // call rel32 to @fn imm (1-based); ex: fixed argument registers; def: fixed rax / xmm0 result (or -1)
+    DivGuard,    // u0: dividend (fixed rax), u1: divisor; def: quotient (rax) / remainder (rdx); defs_extra: the other
+                 // of rax / rdx (+ the INT_MIN scratch, signed); sub: signed; l: 64-bit; label: skip (fallback path)
+    SpillLoad,   // def <- [rsp + 16*X + imm]; sub: 0 GPR (8 B), 1 scalar f32 / f64 (8 B, vmovsd), 2 YMM (32 B, vmovups)
+    SpillStore,  // [rsp + 16*X + imm] <- u0; sub as SpillLoad
 };
 
 enum class ExtK : uint8_t { ZX8, SX8, ZX16, SX16, ZX32, SX32, Q64 };
@@ -1455,6 +2077,10 @@ struct VReg {
     int32_t off = 0;   // KernelCtx offset (Ctx*) ; Imm: see imm
     int64_t imm = 0;
     int level = 0;     // remat split level already applied
+    // Phase 2.2
+    bool narrow = false;    // scalar f32 / f64 value: only the low 64 bits are live (xmm6..15 survive a call)
+    uint16_t forbid = 0;    // physical registers this vreg may never occupy (e.g. a divisor: rax, rdx)
+    bool no_spill = false;  // spill temporary (never spilled again)
 };
 
 struct MMem {
@@ -1481,6 +2107,7 @@ struct MInst {
     int tag = -1;      // loop record: Label (start) / back-edge Jcc (end)
     std::vector<int> defs_extra;  // Entry: fixed parameter registers
     bool dbl = false;  // f64 / v<4,f64> form (pd / sd) of an FP instruction
+    std::vector<int> ex;  // Phase 2.2: additional uses (call.direct argument registers)
 };
 
 struct MLoop {
@@ -1507,13 +2134,15 @@ public:
     std::vector<std::string> loop_names;  // per loop tag
     int n_labels = 0;
     int ctx = -1, rodata = -1;
+    int ctx_fixed = -1, rodata_fixed = -1;  // the precolored r9 entry vregs ctx / rodata are copied from
 
     void lower() {
         val_vreg_.assign(P.values.size(), -1);
         fold_.assign(P.values.size(), -1);
         param_vreg_.assign(P.params.size(), -1);
         // ---- entry: fixed ABI registers -> virtual registers ------------------------------
-        cur_prov_ = add_prov(P.abi.text, "abi.reg_graph: Win64 volatile leaf (zero stack traffic)");
+        cur_prov_ = add_prov(P.abi.text, P.abi.spill ? "abi.spill_frame: canonical Win64 prologue (callee-saved pushes, sub rsp, xmm saves)"
+                                                     : "abi.reg_graph: Win64 volatile leaf (zero stack traffic)");
         MInst e;
         e.op = MOp::Entry;
         std::vector<std::pair<int, int>> moves;  // (vreg, fixed)
@@ -1528,11 +2157,21 @@ public:
         if (P.abi.rodata_reg >= 0) frod = fixed_gpr(P.abi.rodata_reg);
         std::vector<int> fparam(P.params.size(), -1);
         for (size_t i = 0; i < P.params.size(); ++i) {
-            if (P.params[i].in_reg >= 0) fparam[i] = fixed_gpr(P.params[i].in_reg);
+            if (P.params[i].in_reg >= 0) {
+                fparam[i] = fixed_gpr(P.params[i].in_reg);
+            } else if (P.params[i].fp_reg >= 0) {  // @fn f32 / f64 argument register
+                const int f = new_vreg(true);
+                vregs[size_t(f)].fixed = P.params[i].fp_reg;
+                vregs[size_t(f)].narrow = true;
+                e.defs_extra.push_back(f);
+                fparam[i] = f;
+            }
         }
         emit(std::move(e));
         if (fctx >= 0) ctx = mov_from(fctx);
         if (frod >= 0) rodata = mov_from(frod);
+        ctx_fixed = fctx;
+        rodata_fixed = frod;
         for (size_t i = 0; i < P.params.size(); ++i) {
             const WParam& wp = P.params[i];
             if (!wp.used) continue;
@@ -1541,7 +2180,8 @@ public:
                                  fparam[i] >= 0 ? P.abi.text : std::format("abi.reg_graph ctx: immutable KernelCtx.arg[{}]", wp.slot));
             if (fparam[i] >= 0) {
                 const int v = mov_from(fparam[i]);
-                if (ctx >= 0) set_remat(v, Remat::CtxQword, off);
+                if (wp.k == WParam::K::Fp) vregs[size_t(v)].narrow = true;
+                else if (ctx >= 0) set_remat(v, Remat::CtxQword, off);
                 param_vreg_[i] = v;
             } else if (wp.k == WParam::K::Fp) {
                 if (!wp.scalar_use) continue;  // splats broadcast straight from the KernelCtx
@@ -1553,6 +2193,7 @@ public:
                 m.m = MMem{ctx, -1, 1, off};
                 emit(std::move(m));
                 set_remat(v, d ? Remat::CtxF64 : Remat::CtxF32, off);
+                vregs[size_t(v)].narrow = true;
                 param_vreg_[i] = v;
             } else {
                 if (ctx < 0) fail(std::format("parameter '{}' is neither in a register nor in a KernelCtx", wp.name));
@@ -1587,6 +2228,7 @@ private:
     int cur_prov_ = -1;
     int cur_loop_ = -1;
     int ret_vreg_ = -1;
+    std::vector<int>* yield_sink_ = nullptr;  // wave.while body / wave.if / wave.switch arm: where wave.yield goes
 
     struct Copy {
         int iv_val = -1;
@@ -1640,6 +2282,11 @@ private:
         m.label = l;
         m.align = align;
         m.tag = tag;
+        emit(std::move(m));
+    }
+    void jmp(int l) {
+        MInst m{.op = MOp::Jmp};
+        m.label = l;
         emit(std::move(m));
     }
     void jcc(Cond c, int l, int tag = -1) {
@@ -1783,7 +2430,8 @@ private:
                 bool found = false;
                 for (size_t k = 0; k < us.args.size(); ++k) found |= us.args[k].is_val(ld.dst);
                 if (!found) {
-                    if (us.op == Op::For) break;
+                    // a nested block may store to the region (or use the load): never fold across it
+                    if (us.op == Op::For || us.op == Op::If || us.op == Op::Switch || us.op == Op::While) break;
                     continue;
                 }
                 bool other_folded = false;
@@ -1909,11 +2557,22 @@ private:
             lower_for(id, c);
             return;
         }
+        if (s.op == Op::If || s.op == Op::Switch) {
+            lower_branch(id, c);
+            return;
+        }
+        if (s.op == Op::While) {
+            lower_while(id, c);
+            return;
+        }
         std::string l2 = s.text;
         if (c && c->leaf && c->elem_off != 0) l2 += std::format("   [unrolled copy +{}]", c->elem_off);
         cur_prov_ = add_prov(std::move(l2), s.obligation);
-        auto def_g = [&](int r) { val_vreg_[size_t(s.dst)] = r; };
         const Ty dty = s.dst >= 0 ? P.values[size_t(s.dst)].ty : Ty::U64;
+        auto def_g = [&](int r) {
+            val_vreg_[size_t(s.dst)] = r;
+            if (is_fscalar(dty)) vregs[size_t(r)].narrow = true;
+        };
         switch (s.op) {
             case Op::ConstF32: {
                 if (s.fbits == 0) return;  // zero_const: re-materialized at every use
@@ -1940,7 +2599,7 @@ private:
                     MInst bc{.op = MOp::VPBcastD, .def = y};
                     bc.u[0] = vmov_from_gpr(gpr_of(s.args[0]), false);
                     emit(std::move(bc));
-                } else if (s.args[0].k == Operand::K::Param) {
+                } else if (s.args[0].k == Operand::K::Param && ctx >= 0) {
                     const int32_t off = abi::kCtxArgOffset + 8 * P.params[size_t(s.args[0].id)].slot;
                     if (ctx < 0) fail("splat of a parameter needs a KernelCtx");
                     const bool d = dty == Ty::V4F64;
@@ -2540,12 +3199,16 @@ private:
                 return;
             }
             case Op::Yield: {
-                if (!c) fail("internal: yield outside a loop");
-                c->yields.clear();
+                std::vector<int>* ys = yield_sink_;
+                if (!ys) {
+                    if (!c) fail("internal: yield outside a loop");
+                    ys = &c->yields;
+                }
+                ys->clear();
                 for (const Operand& o : s.args) {
                     const bool vec = (o.k == Operand::K::Val && vec_class(P.values[size_t(o.id)].ty)) ||
                                      (o.k == Operand::K::Param && P.params[size_t(o.id)].k == WParam::K::Fp);
-                    c->yields.push_back(vec ? vec_of(o) : gpr_of(o));
+                    ys->push_back(vec ? vec_of(o) : gpr_of(o));
                 }
                 return;
             }
@@ -2553,11 +3216,230 @@ private:
                 const bool f = is_fscalar(P.ret_ty);
                 ret_vreg_ = new_vreg(f);
                 vregs[size_t(ret_vreg_)].fixed = P.abi.out_reg;
+                vregs[size_t(ret_vreg_)].narrow = f;
                 copy_into(ret_vreg_, f ? vec_of(s.args[0]) : gpr_of(s.args[0]));
                 return;
             }
             case Op::ReturnVoid: return;
             case Op::For: return;
+            case Op::If:
+            case Op::Switch:
+            case Op::While: return;  // dispatched above
+            case Op::Call: {
+                // Internal convention: k-th GPR-class argument in rcx, rdx, r8, r9; k-th f32 / f64 in xmm0..xmm3.
+                // All argument values are computed first, then copied into their fixed registers right before
+                // the call (each fixed register lives only up to the call).
+                static constexpr int kArgG[4] = {x64::RCX, x64::RDX, x64::R8, x64::R9};
+                const FnSig& f = P.fns[size_t(s.callee - 1)];
+                std::vector<std::pair<int, int>> moves;  // (src vreg, fixed register)
+                int ng = 0, nf = 0;
+                for (size_t i = 0; i < s.args.size(); ++i) {
+                    const Operand& o = s.args[i];
+                    if (s.arg_region[i]) moves.emplace_back(region_base(o.id), -1 - kArgG[ng++]);
+                    else if (is_fscalar(f.params[i].ty)) moves.emplace_back(vec_of(o), nf++);
+                    else moves.emplace_back(gpr_of(o), -1 - kArgG[ng++]);
+                }
+                MInst m{.op = MOp::Call, .imm = s.callee};
+                for (const auto& [src, reg] : moves) {
+                    const bool vec = reg >= 0;
+                    const int fv = new_vreg(vec);
+                    vregs[size_t(fv)].fixed = vec ? reg : -1 - reg;
+                    vregs[size_t(fv)].narrow = vec;
+                    copy_into(fv, src);
+                    m.ex.push_back(fv);
+                }
+                int res = -1;
+                if (!f.void_ret) {
+                    res = new_vreg(is_fscalar(f.ret_ty));
+                    vregs[size_t(res)].fixed = 0;  // rax / xmm0
+                    vregs[size_t(res)].narrow = is_fscalar(f.ret_ty);
+                    m.def = res;
+                }
+                emit(std::move(m));
+                if (s.dst >= 0) def_g(mov_from(res));
+                return;
+            }
+            case Op::DivChk: {
+                // r = fallback ; rax = a ; d = b (never rax / rdx) ; guarded div / idiv (jz / je -> skip) ; r = rax | rdx ; skip:
+                const DivK k = DivK(s.kind);
+                const bool sg = k == DivK::SDiv || k == DivK::SRem, rem = k == DivK::URem || k == DivK::SRem;
+                const bool w64 = int_bits(dty) == 64;
+                const uint16_t kRaxRdx = uint16_t((1u << x64::RAX) | (1u << x64::RDX));
+                const int r = gpr_copy(s.args[2]);
+                const int dv = new_vreg(false);
+                vregs[size_t(dv)].fixed = x64::RAX;
+                copy_into(dv, gpr_of(s.args[0]));
+                const int d = gpr_copy(s.args[1]);
+                vregs[size_t(d)].forbid = kRaxRdx;
+                const int q = new_vreg(false), rr = new_vreg(false);
+                vregs[size_t(q)].fixed = x64::RAX;
+                vregs[size_t(rr)].fixed = x64::RDX;
+                const int skip = new_label();
+                MInst m{.op = MOp::DivGuard, .def = rem ? rr : q, .sub = uint8_t(sg ? 1 : 0), .l = w64};
+                m.label = skip;
+                m.u[0] = dv;
+                m.u[1] = d;
+                m.defs_extra.push_back(rem ? q : rr);
+                if (sg) {
+                    const int t = new_vreg(false);
+                    vregs[size_t(t)].forbid = kRaxRdx;
+                    m.defs_extra.push_back(t);
+                }
+                emit(std::move(m));
+                copy_into(r, rem ? rr : q);
+                label(skip);
+                if (sg && !w64) normalize(r, dty);  // idiv r32 leaves eax / edx zero-extended: re-sign-extend
+                def_g(r);
+                return;
+            }
+        }
+    }
+
+    // ---- Phase 2.2 structured control flow ------------------------------------------------------
+    // One arm of a wave.if / wave.switch: its wave.yield values are copied into the shared result
+    // registers `res` (each arm defines every result, so the values reconverge at the join).
+    void lower_arm(const std::vector<int>& body, Copy* c, const std::vector<int>& res) {
+        std::vector<int>* saved_sink = yield_sink_;
+        const auto saved_cont = cont_;  // cursor continuations established inside an arm are arm-local
+        std::vector<int> ys;
+        yield_sink_ = &ys;
+        lower_block(body, c);
+        yield_sink_ = saved_sink;
+        cont_ = saved_cont;
+        if (ys.size() != res.size()) fail("internal: arm yield arity");
+        for (size_t j = 0; j < res.size(); ++j) copy_into(res[j], ys[j]);
+    }
+
+    std::vector<int> result_regs(const SStmt& s) {
+        std::vector<int> res;
+        for (int v : s.results) {
+            const Ty t = P.values[size_t(v)].ty;
+            const int r = new_vreg(vec_class(t));
+            vregs[size_t(r)].narrow = is_fscalar(t);
+            res.push_back(r);
+        }
+        return res;
+    }
+
+    //   wave.if      test c, c ; jz else ; <then> ; jmp join ; else: <else> ; join:
+    //   wave.switch  cmp t, lit_k ; je case_k ... ; <default> ; jmp join ; case_k: <arm> ; jmp join ... join:
+    void lower_branch(int id, Copy* c) {
+        const SStmt& s = P.stmts[size_t(id)];
+        cur_prov_ = add_prov(s.text, s.obligation);
+        const std::vector<int> res = result_regs(s);
+        const int ljoin = new_label();
+        if (s.op == Op::If) {
+            const int cond = gpr_of(s.args[0]);
+            const int lelse = s.has_else ? new_label() : ljoin;
+            test(cond);
+            jcc(Cond::Z, lelse);
+            lower_arm(s.body, c, res);
+            if (s.has_else) {
+                cur_prov_ = add_prov(s.text + "   [wave.else]", s.obligation);
+                jmp(ljoin);
+                label(lelse);
+                lower_arm(s.body2, c, res);
+            }
+        } else {
+            const int t = gpr_of(s.args[0]);
+            std::vector<int> lcase;
+            for (const auto& [lit, body] : s.cases) {
+                (void)body;
+                lcase.push_back(new_label());
+                int64_t k = lit;
+                if (k >= INT32_MIN && k <= INT32_MAX) {
+                    MInst cm{.op = MOp::AluI, .imm = k, .sub = 7};
+                    cm.u[0] = t;
+                    emit(std::move(cm));
+                } else {
+                    cmp(t, mov_imm(k));
+                }
+                jcc(Cond::Z, lcase.back());
+            }
+            if (s.has_else) {
+                cur_prov_ = add_prov(s.text + "   [wave.default]", s.obligation);
+                lower_arm(s.body2, c, res);
+            }
+            for (size_t k = 0; k < s.cases.size(); ++k) {
+                jmp(ljoin);
+                cur_prov_ = add_prov(std::format("{}   [wave.case {}]", s.text, int64_t(s.cases[k].first)), s.obligation);
+                label(lcase[k]);
+                lower_arm(s.cases[k].second, c, res);
+            }
+        }
+        label(ljoin);
+        for (size_t j = 0; j < res.size(); ++j) val_vreg_[size_t(s.results[j])] = res[j];
+    }
+
+    //   rem = max_steps ; [test rem ; jz exit] ; head: <header> ; test b ; jz exit ; <body> ;
+    //   iters := yields (parallel copy) ; dec rem ; jnz head ; exit:
+    // Every completed iteration consumes one unit of the hardware step budget: header and body run at most
+    // max_steps times, and the loop exits with the current iter values when %b is false or the budget is 0.
+    void lower_while(int id, Copy* c) {
+        const SStmt& W = P.stmts[size_t(id)];
+        cur_prov_ = add_prov(W.text + "   [preheader: iter values, step budget]", W.obligation);
+        const size_t nit = W.iters.size();
+        std::vector<int> it(nit);
+        for (size_t j = 0; j < nit; ++j) it[j] = init_value(W.inits[j], P.values[size_t(W.iters[j])].ty);
+        const int rem = new_vreg(false);
+        const int lexit = new_label(), lhead = new_label();
+        if (W.steps_kind == 0) {
+            emit(MInst{.op = MOp::MovImm, .def = rem, .imm = int64_t(W.steps_const)});
+        } else {
+            const int pv = param_vreg_[size_t(W.steps_param)];
+            if (pv < 0) fail("internal: max_steps parameter not materialized");
+            if (W.steps_kind == 1) {
+                copy_into(rem, pv);
+            } else {
+                // saturating param + c / param * c (an overflowing budget clamps to 2^64 - 1)
+                const int sat = new_vreg(false);
+                emit(MInst{.op = MOp::MovImm, .def = sat, .imm = -1});
+                if (W.steps_kind == 2) {
+                    copy_into(rem, pv);
+                    alu_i(0, rem, int64_t(W.steps_const));
+                } else {
+                    MInst m{.op = MOp::ImulI, .def = rem, .imm = int64_t(W.steps_const)};
+                    m.u[0] = pv;
+                    emit(std::move(m));
+                }
+                MInst cm{.op = MOp::Cmov, .def = rem, .rmw = true, .sub = uint8_t(W.steps_kind == 2 ? Cond::B : Cond::O)};
+                cm.u[0] = sat;
+                emit(std::move(cm));
+            }
+            test(rem);
+            jcc(Cond::Z, lexit);
+        }
+        const int loop = new_loop(false, W.text);
+        const int saved_loop = cur_loop_;
+        cur_loop_ = loop;
+        emit(MInst{.op = MOp::LoopMark, .imm = loop});
+        const int tag = int(loop_names.size());
+        loop_names.push_back(std::format("{} [step budget]", W.text.substr(0, W.text.find(" -> "))));
+        label(lhead, true, tag);
+        for (size_t j = 0; j < nit; ++j) val_vreg_[size_t(W.iters[j])] = it[j];
+        std::vector<int>* saved_sink = yield_sink_;
+        const auto saved_cont = cont_;
+        std::vector<int> ys;
+        yield_sink_ = &ys;
+        lower_block(W.body, c);
+        cur_prov_ = add_prov(W.text + "   [wave.cond: exit when false]", W.obligation);
+        test(gpr_of(W.cond));
+        jcc(Cond::Z, lexit);
+        lower_block(W.body2, c);
+        yield_sink_ = saved_sink;
+        cont_ = saved_cont;
+        cur_prov_ = add_prov(W.text + "   [latch: parallel copy of wave.yield, dec budget; jnz]", W.obligation);
+        if (nit) {
+            if (ys.size() != nit) fail("internal: wave.while yield arity");
+            parallel_copy(it, ys);
+        }
+        emit(MInst{.op = MOp::Dec, .def = rem, .rmw = true});
+        jcc(Cond::NZ, lhead, tag);
+        cur_loop_ = saved_loop;
+        label(lexit);
+        for (size_t j = 0; j < nit; ++j) {
+            val_vreg_[size_t(W.iters[j])] = -1;
+            val_vreg_[size_t(W.results[j])] = it[j];
         }
     }
 
@@ -2597,9 +3479,17 @@ private:
     }
 
     // ---- loops ----------------------------------------------------------------------------
+    // Any loop (wave.for / wave.while) nested anywhere inside `body` (through wave.if / wave.switch arms).
     bool contains_for(const std::vector<int>& body) const {
         for (int id : body) {
-            if (P.stmts[size_t(id)].op == Op::For) return true;
+            const SStmt& s = P.stmts[size_t(id)];
+            if (s.op == Op::For || s.op == Op::While) return true;
+            if (s.op == Op::If || s.op == Op::Switch) {
+                if (contains_for(s.body) || contains_for(s.body2)) return true;
+                for (const auto& cs : s.cases) {
+                    if (contains_for(cs.second)) return true;
+                }
+            }
         }
         return false;
     }
@@ -2651,15 +3541,23 @@ private:
 
     void iv_uses(const SStmt& L, std::set<int>& regions, int& value_uses) const {
         int addr = 0;
-        for (int id : L.body) {
-            const SStmt& s = P.stmts[size_t(id)];
-            const bool memop = s.op == Op::LoadScalar || s.op == Op::StoreScalar || s.op == Op::LoadVec ||
-                               s.op == Op::StoreVec || s.op == Op::LoadMasked || s.op == Op::StoreMasked || s.op == Op::EnumStore;
-            if (memop && s.index.base.is_val(L.iv)) {
-                regions.insert(s.region);
-                ++addr;
+        auto walk = [&](auto&& self, const std::vector<int>& body) -> void {
+            for (int id : body) {
+                const SStmt& s = P.stmts[size_t(id)];
+                const bool memop = s.op == Op::LoadScalar || s.op == Op::StoreScalar || s.op == Op::LoadVec ||
+                                   s.op == Op::StoreVec || s.op == Op::LoadMasked || s.op == Op::StoreMasked || s.op == Op::EnumStore;
+                if (memop && s.index.base.is_val(L.iv)) {
+                    regions.insert(s.region);
+                    ++addr;
+                }
+                if (s.op == Op::If || s.op == Op::Switch) {  // arms of a leaf loop share its cursors
+                    self(self, s.body);
+                    self(self, s.body2);
+                    for (const auto& cs : s.cases) self(self, cs.second);
+                }
             }
-        }
+        };
+        walk(walk, L.body);
         value_uses = P.values[size_t(L.iv)].uses - addr;
     }
 
@@ -2728,6 +3626,7 @@ private:
             return d;
         }
         const int d = new_vreg(true);
+        vregs[size_t(d)].narrow = is_fscalar(t);
         if (o.k == Operand::K::Val && P.values[size_t(o.id)].zero_const) emit(MInst{.op = MOp::VZero, .def = d});
         else copy_into(d, vec_of(o));
         return d;
@@ -2828,7 +3727,9 @@ private:
                 val_vreg_[size_t(L.iv)] = c.iv_vreg;
             }
             for (size_t j = 0; j < nit; ++j) val_vreg_[size_t(L.iters[j])] = split[j] ? acc[j][u] : cur[j];
+            std::vector<int>* saved_sink = std::exchange(yield_sink_, nullptr);
             lower_block(L.body, &c);
+            yield_sink_ = saved_sink;
             cur_prov_ = add_prov(L.text + "   [wave.yield]", L.obligation);
             {
                 std::vector<int> pd, ps;
@@ -2884,7 +3785,9 @@ private:
             c.iv_vreg = ivr;
             if (ivr >= 0) val_vreg_[size_t(L.iv)] = ivr;
             for (size_t j = 0; j < nit; ++j) val_vreg_[size_t(L.iters[j])] = acc[j][0];
+            std::vector<int>* saved_sink = std::exchange(yield_sink_, nullptr);
             lower_block(L.body, &c);
+            yield_sink_ = saved_sink;
             cur_prov_ = add_prov(L.text + "   [cleanup latch]", L.obligation);
             {
                 std::vector<int> pd;
@@ -2952,7 +3855,11 @@ private:
         c.iv_val = L.iv;
         val_vreg_[size_t(L.iv)] = ivr;
         for (size_t j = 0; j < nit; ++j) val_vreg_[size_t(L.iters[j])] = it[j];
+        std::vector<int>* saved_sink = std::exchange(yield_sink_, nullptr);
+        const auto saved_cont = cont_;  // continuations of inner loops are only valid inside this body
         lower_block(L.body, &c);
+        yield_sink_ = saved_sink;
+        cont_ = saved_cont;
         cur_prov_ = add_prov(L.text + "   [wave.yield + latch: iv += step; cmp iv, lim; jb]", L.obligation);
         if (nit) yield_parallel_copy(it, c.yields);
         if (S == 1) emit(MInst{.op = MOp::Inc, .def = ivr, .rmw = true});
@@ -2969,8 +3876,54 @@ private:
 
 // =====================================================================================
 // 3. register allocation: liveness, interference bitsets, coalescing, exact coloring,
-//    rematerialization splitting (zero stack spills)
+//    rematerialization splitting (leaf units: zero stack spills) and, in spill-frame units,
+//    callee-saved registers + [rsp + disp] spill slots
 // =====================================================================================
+// Fixed-capacity bitset over class-local node indices (iteration in ascending index order, exactly as
+// the single uint64_t of the Phase 1 .. 2.1 allocator: leaf units keep their 64-node limit).
+struct NodeSet {
+    static constexpr int kWords = 8;
+    std::array<uint64_t, kWords> w{};
+    void set(int i) { w[size_t(i >> 6)] |= uint64_t(1) << (i & 63); }
+    void reset(int i) { w[size_t(i >> 6)] &= ~(uint64_t(1) << (i & 63)); }
+    bool test(int i) const { return ((w[size_t(i >> 6)] >> (i & 63)) & 1u) != 0; }
+    int count() const {
+        int n = 0;
+        for (uint64_t x : w) n += std::popcount(x);
+        return n;
+    }
+    NodeSet& operator|=(const NodeSet& o) {
+        for (int k = 0; k < kWords; ++k) w[size_t(k)] |= o.w[size_t(k)];
+        return *this;
+    }
+    NodeSet operator|(const NodeSet& o) const {
+        NodeSet r = *this;
+        return r |= o;
+    }
+    NodeSet operator&(const NodeSet& o) const {
+        NodeSet r;
+        for (int k = 0; k < kWords; ++k) r.w[size_t(k)] = w[size_t(k)] & o.w[size_t(k)];
+        return r;
+    }
+    NodeSet minus(const NodeSet& o) const {
+        NodeSet r;
+        for (int k = 0; k < kWords; ++k) r.w[size_t(k)] = w[size_t(k)] & ~o.w[size_t(k)];
+        return r;
+    }
+    bool operator==(const NodeSet&) const = default;
+    template <class F>
+    void each(F&& f) const {
+        for (int k = 0; k < kWords; ++k) {
+            uint64_t x = w[size_t(k)];
+            while (x) {
+                const int b = std::countr_zero(x);
+                x &= x - 1;
+                f(k * 64 + b);
+            }
+        }
+    }
+};
+
 class Allocator {
 public:
     Allocator(Lowerer& lw, const AbiSpec& abi) : L(lw), A(abi) {}
@@ -2978,8 +3931,19 @@ public:
     std::vector<int> phys;  // vreg -> physical register
     int remat_splits = 0;
     std::string ra_summary;
+    // Phase 2.2 spill-frame results (A.spill): canonical frame of this function
+    int spills = 0;               // virtual registers moved to [rsp + disp] slots
+    uint32_t slot_bytes = 0;      // bytes of spill slots in use
+    uint32_t scratch = 0;         // scratch area (16-byte multiple; explicit frame: the declared scratch)
+    uint16_t save_gprs = 0, save_xmms = 0;
+    uint32_t frame_bytes = 0;     // `sub rsp, frame_bytes`
+    bool has_call = false;
 
     void run() {
+        if (A.spill) {
+            run_spill();
+            return;
+        }
         for (int round = 0; round < 96; ++round) {
             dce();
             build();
@@ -2988,7 +3952,7 @@ public:
                                          nv_[0], nv_[1], coalesced_, remat_splits);
                 return;
             }
-            if (!split_one()) {
+            if (!split_one(true)) {
                 fail(std::format("wave.ra: register pressure exceeds the declared Win64 volatile file ({} GPR + {} YMM) "
                                  "with zero spills and no rematerializable value left",
                                  std::popcount(A.gprs), std::popcount(A.vecs)));
@@ -2997,6 +3961,9 @@ public:
         fail("wave.ra: allocation did not converge");
     }
 
+    // Total stack bytes of the frame below the return address: pushes + sub rsp.
+    uint32_t stack_bytes() const { return frame_bytes + 8u * uint32_t(std::popcount(save_gprs)); }
+
 private:
     Lowerer& L;
     const AbiSpec& A;
@@ -3004,10 +3971,13 @@ private:
     std::array<int, 2> nv_{};
     std::vector<int> local_;                 // vreg -> class-local index (-1 if unused)
     std::array<std::vector<int>, 2> global_; // class-local -> vreg
-    std::array<std::array<uint64_t, 64>, 2> adj_{};
+    std::array<std::vector<NodeSet>, 2> adj_;
     std::vector<int> range_len_;
+    std::vector<uint16_t> cross_;            // vreg -> registers clobbered by a call.direct it is live across
     std::vector<std::pair<int, int>> copies_[2];
     int coalesced_ = 0;
+
+    static constexpr uint16_t kVolatileGprs = (1u << 0) | (1u << 1) | (1u << 2) | (1u << 8) | (1u << 9) | (1u << 10) | (1u << 11);
 
     int cls(int v) const { return L.vregs[size_t(v)].vec ? 1 : 0; }
 
@@ -3022,6 +3992,7 @@ private:
             if (m.m.index >= 0) f(m.m.index);
         }
         if (m.clob >= 0) f(m.clob);
+        for (int x : m.ex) f(x);
     }
     template <class F>
     void for_defs(const MInst& m, F&& f) const {
@@ -3041,7 +4012,7 @@ private:
             case MOp::Bswap: case MOp::ShiftI: case MOp::ShiftCL: case MOp::Imul: case MOp::ImulI: case MOp::BitUn:
             case MOp::VMovQ: case MOp::VMovToGp: case MOp::VLoadSD: case MOp::VBcastMemSD: case MOp::VBcastRegSD:
             case MOp::VPBcastQ: case MOp::VPCmpGtQ: case MOp::VPMovSxDQ: case MOp::VLoadPD: case MOp::VMaskLoadPD:
-            case MOp::VSqrt: case MOp::VCvtSI: case MOp::VCvtF: case MOp::VCvtT: case MOp::VPInt:
+            case MOp::VSqrt: case MOp::VCvtSI: case MOp::VCvtF: case MOp::VCvtT: case MOp::VPInt: case MOp::SpillLoad:
                 return m.def >= 0;
             default: return false;
         }
@@ -3071,16 +4042,26 @@ private:
     }
 
     // ---- liveness + interference --------------------------------------------------------
+    // A block ends after a branch (jcc / jmp / ret) and after the guarded-division pseudo-instruction
+    // (its jz / je to the fallback label is a conditional branch).
+    static bool ends_block(const MInst& m) { return m.op == MOp::Jcc || m.op == MOp::Jmp || m.op == MOp::Ret || m.op == MOp::DivGuard; }
+
     void build() {
         local_.assign(L.vregs.size(), -1);
         nv_ = {0, 0};
         global_[0].clear();
         global_[1].clear();
+        const int cap = A.spill ? NodeSet::kWords * 64 : 64;
         auto touch = [&](int v) {
             if (local_[size_t(v)] >= 0) return;
             const int c = cls(v);
-            if (nv_[size_t(c)] >= 64) fail(std::format("wave.ra: more than 64 virtual {} registers (exact uint64_t[64] interference "
-                                                          "bitsets); lower the unroll factor", c ? "vector" : "general-purpose"));
+            if (nv_[size_t(c)] >= cap) {
+                if (!A.spill) {
+                    fail(std::format("wave.ra: more than 64 virtual {} registers (exact uint64_t[64] interference "
+                                     "bitsets); lower the unroll factor", c ? "vector" : "general-purpose"));
+                }
+                fail(std::format("wave.ra: more than {} virtual {} registers in one function", cap, c ? "vector" : "general-purpose"));
+            }
             local_[size_t(v)] = nv_[size_t(c)]++;
             global_[size_t(c)].push_back(v);
         };
@@ -3095,8 +4076,7 @@ private:
         std::map<int, int> label_block;
         for (size_t i = 0; i < n; ++i) {
             const MInst& m = L.code[i];
-            const bool start = i == 0 || m.op == MOp::Label ||
-                               (i > 0 && (L.code[i - 1].op == MOp::Jcc || L.code[i - 1].op == MOp::Jmp || L.code[i - 1].op == MOp::Ret));
+            const bool start = i == 0 || m.op == MOp::Label || (i > 0 && ends_block(L.code[i - 1]));
             if (start) starts.push_back(i);
             block_of[i] = int(starts.size() - 1);
             if (m.op == MOp::Label) label_block[m.label] = block_of[i];
@@ -3106,20 +4086,20 @@ private:
         for (size_t b = 0; b < nb; ++b) {
             const size_t end = b + 1 < nb ? starts[b + 1] : n;
             const MInst& last = L.code[end - 1];
-            if (last.op == MOp::Jcc || last.op == MOp::Jmp) succ[b].push_back(label_block.at(last.label));
+            if (last.op == MOp::Jcc || last.op == MOp::Jmp || last.op == MOp::DivGuard) succ[b].push_back(label_block.at(last.label));
             if (last.op != MOp::Jmp && last.op != MOp::Ret && b + 1 < nb) succ[b].push_back(int(b + 1));
         }
-        using Bits = std::array<uint64_t, 2>;
-        auto bit = [&](int v) { return uint64_t(1) << local_[size_t(v)]; };
+        using Bits = std::array<NodeSet, 2>;
+        auto lidx = [&](int v) { return local_[size_t(v)]; };
         std::vector<Bits> gen(nb, Bits{}), kill(nb, Bits{}), in(nb, Bits{}), out(nb, Bits{});
         for (size_t b = 0; b < nb; ++b) {
             const size_t end = b + 1 < nb ? starts[b + 1] : n;
             for (size_t i = starts[b]; i < end; ++i) {
                 const MInst& m = L.code[i];
                 for_uses(m, [&](int v) {
-                    if (!(kill[b][size_t(cls(v))] & bit(v))) gen[b][size_t(cls(v))] |= bit(v);
+                    if (!kill[b][size_t(cls(v))].test(lidx(v))) gen[b][size_t(cls(v))].set(lidx(v));
                 });
-                for_defs(m, [&](int v) { kill[b][size_t(cls(v))] |= bit(v); });
+                for_defs(m, [&](int v) { kill[b][size_t(cls(v))].set(lidx(v)); });
             }
         }
         for (bool changed = true; changed;) {
@@ -3130,7 +4110,7 @@ private:
                     o[0] |= in[size_t(s)][0];
                     o[1] |= in[size_t(s)][1];
                 }
-                Bits ni{(o[0] & ~kill[bi][0]) | gen[bi][0], (o[1] & ~kill[bi][1]) | gen[bi][1]};
+                Bits ni{o[0].minus(kill[bi][0]) | gen[bi][0], o[1].minus(kill[bi][1]) | gen[bi][1]};
                 if (ni != in[bi] || o != out[bi]) {
                     in[bi] = ni;
                     out[bi] = o;
@@ -3138,15 +4118,16 @@ private:
                 }
             }
         }
-        for (auto& a : adj_) a.fill(0);
+        for (int c = 0; c < 2; ++c) adj_[size_t(c)].assign(size_t(nv_[size_t(c)]), NodeSet{});
         range_len_.assign(L.vregs.size(), 0);
+        cross_.assign(L.vregs.size(), 0);
         copies_[0].clear();
         copies_[1].clear();
         auto edge = [&](int a, int b) {
             if (a == b || cls(a) != cls(b)) return;
             const int c = cls(a);
-            adj_[size_t(c)][size_t(local_[size_t(a)])] |= bit(b);
-            adj_[size_t(c)][size_t(local_[size_t(b)])] |= bit(a);
+            adj_[size_t(c)][size_t(lidx(a))].set(lidx(b));
+            adj_[size_t(c)][size_t(lidx(b))].set(lidx(a));
         };
         for (size_t b = 0; b < nb; ++b) {
             const size_t end = b + 1 < nb ? starts[b + 1] : n;
@@ -3154,15 +4135,23 @@ private:
             for (size_t i = end; i-- > starts[b];) {
                 const MInst& m = L.code[i];
                 const bool is_copy = m.op == MOp::Mov || m.op == MOp::VCopy;
+                if (m.op == MOp::Call) {
+                    // Win64 call clobbers: every volatile GPR / xmm0..5, and the upper 128 bits of every ymm
+                    // (the callee's vzeroupper). Values live across the call avoid them.
+                    for (int c = 0; c < 2; ++c) {
+                        live[size_t(c)].each([&](int k) {
+                            const int v = global_[size_t(c)][size_t(k)];
+                            if (v == m.def) return;
+                            const VReg& r = L.vregs[size_t(v)];
+                            cross_[size_t(v)] |= !r.vec ? kVolatileGprs : r.narrow ? uint16_t(0x003F) : uint16_t(0xFFFF);
+                        });
+                    }
+                }
                 for_defs(m, [&](int d) {
                     const int c = cls(d);
-                    uint64_t lv = live[size_t(c)];
-                    if (is_copy && m.u[0] >= 0) lv &= ~bit(m.u[0]);
-                    while (lv) {
-                        const int k = std::countr_zero(lv);
-                        lv &= lv - 1;
-                        edge(d, global_[size_t(c)][size_t(k)]);
-                    }
+                    NodeSet lv = live[size_t(c)];
+                    if (is_copy && m.u[0] >= 0) lv.reset(lidx(m.u[0]));
+                    lv.each([&](int k) { edge(d, global_[size_t(c)][size_t(k)]); });
                 });
                 // all defs of one instruction are written together
                 std::vector<int> ds;
@@ -3175,16 +4164,12 @@ private:
                     edge(m.def, m.clob);
                     edge(m.u[0], m.clob);
                 }
+                if (m.op == MOp::DivGuard && m.sub) edge(m.defs_extra.back(), m.u[1]);  // INT_MIN scratch != divisor
                 if (is_copy && m.u[0] >= 0 && cls(m.def) == cls(m.u[0])) copies_[size_t(cls(m.def))].emplace_back(m.def, m.u[0]);
-                for_defs(m, [&](int d) { live[size_t(cls(d))] &= ~bit(d); });
-                for_uses(m, [&](int v) { live[size_t(cls(v))] |= bit(v); });
+                for_defs(m, [&](int d) { live[size_t(cls(d))].reset(lidx(d)); });
+                for_uses(m, [&](int v) { live[size_t(cls(v))].set(lidx(v)); });
                 for (int c = 0; c < 2; ++c) {
-                    uint64_t lv = live[size_t(c)];
-                    while (lv) {
-                        const int k = std::countr_zero(lv);
-                        lv &= lv - 1;
-                        ++range_len_[size_t(global_[size_t(c)][size_t(k)])];
-                    }
+                    live[size_t(c)].each([&](int k) { ++range_len_[size_t(global_[size_t(c)][size_t(k)])]; });
                 }
             }
         }
@@ -3205,23 +4190,37 @@ private:
         return true;
     }
 
+    // Allocation order: registers that need no REX prefix first; callee-saved registers (spill-frame
+    // units only) last, so a push / pop pair is paid only when the volatile file is exhausted.
+    std::vector<int> reg_order(int c) const {
+        static constexpr int kOrderG[] = {0, 1, 2, 8, 9, 10, 11};
+        static constexpr int kOrderV[] = {0, 1, 2, 3, 4, 5};
+        static constexpr int kSpillG[] = {0, 1, 2, 8, 9, 10, 11, 3, 6, 7, 5, 12, 13, 14, 15};
+        static constexpr int kSpillV[] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
+        const uint16_t avail = c ? A.vecs : A.gprs;
+        std::vector<int> regs;
+        auto take = [&](const auto& order) {
+            for (int r : order) {
+                if (avail & (1u << r)) regs.push_back(r);
+            }
+        };
+        if (A.spill) {
+            if (c == 0) take(kSpillG);
+            else take(kSpillV);
+        } else {
+            if (c == 0) take(kOrderG);
+            else take(kOrderV);
+        }
+        return regs;
+    }
+
     bool color_class(int c, bool conservative) {
         const int nv = nv_[size_t(c)];
         if (nv == 0) return true;
-        std::vector<int> regs;
         const uint16_t avail = c ? A.vecs : A.gprs;
-        // prefer registers that need no REX prefix
-        static constexpr int kOrderG[] = {0, 1, 2, 8, 9, 10, 11};
-        static constexpr int kOrderV[] = {0, 1, 2, 3, 4, 5};
-        if (c == 0) {
-            for (int r : kOrderG) {
-                if (avail & (1u << r)) regs.push_back(r);
-            }
-        } else {
-            for (int r : kOrderV) {
-                if (avail & (1u << r)) regs.push_back(r);
-            }
-        }
+        const std::vector<int> regs = reg_order(c);
+        uint32_t regmask = 0;
+        for (int r : regs) regmask |= 1u << r;
         const int K = int(regs.size());
         std::vector<int> parent(static_cast<size_t>(nv));
         for (int i = 0; i < nv; ++i) parent[size_t(i)] = i;
@@ -3229,59 +4228,55 @@ private:
             while (parent[size_t(x)] != x) x = parent[size_t(x)];
             return x;
         };
-        std::array<uint64_t, 64> g = adj_[size_t(c)];
+        std::vector<NodeSet> g = adj_[size_t(c)];
         std::vector<int> fixed(size_t(nv), -1);
+        std::vector<uint32_t> forbid(size_t(nv), 0);
         for (int i = 0; i < nv; ++i) {
-            const int f = L.vregs[size_t(global_[size_t(c)][size_t(i)])].fixed;
+            const int gv = global_[size_t(c)][size_t(i)];
+            const int f = L.vregs[size_t(gv)].fixed;
             if (f >= 0) {
                 if (!(avail & (1u << f))) fail(std::format("wave.ra: ABI register {} is not declared in abi.reg_graph", f));
                 fixed[size_t(i)] = f;
             }
+            forbid[size_t(i)] = uint32_t(L.vregs[size_t(gv)].forbid) | uint32_t(cross_[size_t(gv)]);
         }
         // copies inside loops first (deeper loops weigh more)
         auto& cps = copies_[size_t(c)];
         std::vector<std::pair<int, int>> order;
         for (const auto& [d, s] : cps) order.emplace_back(local_[size_t(d)], local_[size_t(s)]);
-        uint64_t alive = (nv == 64) ? ~uint64_t(0) : ((uint64_t(1) << nv) - 1);
+        NodeSet alive;
+        for (int i = 0; i < nv; ++i) alive.set(i);
         for (const auto& [a0, b0] : order) {
             const int a = find(a0), b = find(b0);
             if (a == b) continue;
-            if (g[size_t(a)] & (uint64_t(1) << b)) continue;
+            if (g[size_t(a)].test(b)) continue;
             const int fa = fixed[size_t(a)], fb = fixed[size_t(b)];
             if (fa >= 0 && fb >= 0 && fa != fb) continue;
             const int fc = fa >= 0 ? fa : fb;
+            const uint32_t fm = forbid[size_t(a)] | forbid[size_t(b)];
+            if (fc >= 0 && ((fm >> fc) & 1u)) continue;  // the merged value could not keep its ABI register
+            if ((regmask & ~fm) == 0) continue;          // ... or any register at all
             if (fc >= 0) {
                 bool clash = false;
-                uint64_t nb = g[size_t(a)] | g[size_t(b)];
-                while (nb) {
-                    const int k = std::countr_zero(nb);
-                    nb &= nb - 1;
-                    clash |= fixed[size_t(k)] == fc;
-                }
+                (g[size_t(a)] | g[size_t(b)]).each([&](int k) { clash |= fixed[size_t(k)] == fc; });
                 if (clash) continue;
             }
             if (conservative) {  // Briggs: fewer than K significant-degree neighbours
-                uint64_t nb = g[size_t(a)] | g[size_t(b)];
                 int sig = 0;
-                while (nb) {
-                    const int k = std::countr_zero(nb);
-                    nb &= nb - 1;
-                    sig += std::popcount(g[size_t(k)] & alive) >= K;
-                }
+                (g[size_t(a)] | g[size_t(b)]).each([&](int k) { sig += (g[size_t(k)] & alive).count() >= K; });
                 if (sig >= K) continue;
             }
             // merge b into a
             parent[size_t(b)] = a;
             g[size_t(a)] |= g[size_t(b)];
-            uint64_t nb = g[size_t(b)];
-            while (nb) {
-                const int k = std::countr_zero(nb);
-                nb &= nb - 1;
-                g[size_t(k)] = (g[size_t(k)] & ~(uint64_t(1) << b)) | (uint64_t(1) << a);
-            }
-            g[size_t(b)] = 0;
-            alive &= ~(uint64_t(1) << b);
+            g[size_t(b)].each([&](int k) {
+                g[size_t(k)].reset(b);
+                g[size_t(k)].set(a);
+            });
+            g[size_t(b)] = NodeSet{};
+            alive.reset(b);
             fixed[size_t(a)] = fc;
+            forbid[size_t(a)] = fm;
             ++coalesced_;
         }
         // exact DSATUR with backtracking over the representatives
@@ -3293,27 +4288,27 @@ private:
         for (int i : nodes) col[size_t(i)] = fixed[size_t(i)];
         for (int i : nodes) {
             if (col[size_t(i)] < 0) continue;
-            uint64_t nb = g[size_t(i)];
-            while (nb) {
-                const int k = std::countr_zero(nb);
-                nb &= nb - 1;
-                if (col[size_t(k)] == col[size_t(i)]) return false;
-            }
+            if ((forbid[size_t(i)] >> col[size_t(i)]) & 1u) return false;
+            bool clash = false;
+            g[size_t(i)].each([&](int k) { clash |= col[size_t(k)] == col[size_t(i)]; });
+            if (clash) return false;
         }
         long steps = 0;
+        const long step_limit = A.spill ? 50000 : 200000;
+        auto used_of = [&](int i) {
+            uint32_t used = 0;
+            g[size_t(i)].each([&](int k) {
+                if (col[size_t(k)] >= 0) used |= 1u << col[size_t(k)];
+            });
+            return used;
+        };
         std::function<bool()> solve = [&]() -> bool {
-            if (++steps > 200000) return false;
+            if (++steps > step_limit) return false;
             int best = -1, best_sat = -1, best_deg = -1;
             for (int i : nodes) {
                 if (col[size_t(i)] >= 0) continue;
-                uint32_t used = 0;
-                uint64_t nb = g[size_t(i)];
-                while (nb) {
-                    const int k = std::countr_zero(nb);
-                    nb &= nb - 1;
-                    if (col[size_t(k)] >= 0) used |= 1u << col[size_t(k)];
-                }
-                const int sat = std::popcount(used), deg = std::popcount(g[size_t(i)]);
+                const uint32_t used = used_of(i);
+                const int sat = std::popcount(used | (forbid[size_t(i)] & regmask)), deg = g[size_t(i)].count();
                 if (sat > best_sat || (sat == best_sat && deg > best_deg)) {
                     best = i;
                     best_sat = sat;
@@ -3321,15 +4316,9 @@ private:
                 }
             }
             if (best < 0) return true;
-            uint32_t used = 0;
-            uint64_t nb = g[size_t(best)];
-            while (nb) {
-                const int k = std::countr_zero(nb);
-                nb &= nb - 1;
-                if (col[size_t(k)] >= 0) used |= 1u << col[size_t(k)];
-            }
+            const uint32_t blocked = used_of(best) | forbid[size_t(best)];
             for (int r : regs) {
-                if (used & (1u << r)) continue;
+                if (blocked & (1u << r)) continue;
                 col[size_t(best)] = r;
                 if (solve()) return true;
                 col[size_t(best)] = -1;
@@ -3339,6 +4328,159 @@ private:
         if (!solve()) return false;
         for (int i = 0; i < nv; ++i) phys[size_t(global_[size_t(c)][size_t(i)])] = col[size_t(find(i))];
         return true;
+    }
+
+    // ---- Phase 2.2: spill-frame allocation ------------------------------------------------
+    // Rounds of: color; else rematerialize one value; else move one value to a typed [rsp + disp] slot
+    // (spill everywhere: a reload before every use, a store after every definition, each through a fresh
+    // short-lived temporary). The frame (callee-saved pushes actually used, xmm6..15 saves, scratch) is
+    // derived from the final coloring.
+    uint32_t scratch_limit() const { return A.spill_auto ? (A.max_scratch & ~15u) : A.max_scratch; }
+
+    void run_spill() {
+        for (int round = 0; round < 2048; ++round) {
+            dce();
+            build();
+            if (color_all(false) || color_all(true)) {
+                finish_frame();
+                ra_summary = std::format("{} GPR + {} YMM vregs, {} copies coalesced, {} remat splits, {} stack spills ({} B spill slots); "
+                                         "frame: {} callee-saved pushes, {} xmm saves, sub rsp, {}",
+                                         nv_[0], nv_[1], coalesced_, remat_splits, spills, slot_bytes, std::popcount(save_gprs),
+                                         std::popcount(save_xmms), frame_bytes);
+                return;
+            }
+            // Re-deriving an immutable value (KernelCtx / rodata / immediate) needs no frame slot and no
+            // memory store: rematerialize first, spill to [rsp + disp] only when nothing is left to re-derive.
+            if (split_one(false)) continue;
+            if (spill_one()) continue;
+            fail(std::format("wave.ra: register pressure exceeds the declared register file ({} GPR + {} YMM incl. callee-saved) "
+                             "and no spillable or rematerializable value is left",
+                             std::popcount(A.gprs), std::popcount(A.vecs)));
+        }
+        fail("wave.ra: spill-frame allocation did not converge");
+    }
+
+    bool spill_one() {
+        const int c = failed_class_ < 0 ? 0 : failed_class_;
+        const uint32_t avail = c ? A.vecs : A.gprs;
+        std::vector<int> occ(L.vregs.size(), 0);
+        for (const MInst& m : L.code) {
+            for_uses(m, [&](int v) { ++occ[size_t(v)]; });
+            for_defs(m, [&](int v) { ++occ[size_t(v)]; });
+        }
+        std::vector<char> extra(L.vregs.size(), 0);  // written as a side effect (division scratch): never spilled
+        for (const MInst& m : L.code) {
+            for (int x : m.defs_extra) extra[size_t(x)] = 1;
+        }
+        int best = -1;
+        double best_score = -1;
+        bool best_forced = false;
+        for (size_t v = 0; v < L.vregs.size(); ++v) {
+            const VReg& r = L.vregs[v];
+            if (local_.size() <= v || local_[v] < 0 || cls(int(v)) != c || r.fixed >= 0 || r.no_spill || extra[v]) continue;
+            // a value no register can hold (e.g. a 256-bit value live across a call) must live in memory
+            const bool forced = (avail & ~(uint32_t(r.forbid) | uint32_t(cross_[v]))) == 0;
+            const double score = double(range_len_[v]) / double(1 + occ[v]);
+            if ((forced && !best_forced) || ((forced == best_forced) && score > best_score)) {
+                best = int(v);
+                best_score = score;
+                best_forced = forced;
+            }
+        }
+        if (best < 0) return false;
+        spill_vreg(best);
+        return true;
+    }
+
+    void spill_vreg(int v) {
+        const VReg o = L.vregs[size_t(v)];
+        const uint8_t kind = !o.vec ? 0 : o.narrow ? 1 : 2;
+        const uint32_t size = kind == 2 ? 32u : 8u;
+        const uint32_t off = (slot_bytes + size - 1) / size * size;
+        slot_bytes = off + size;
+        const uint32_t need = (slot_bytes + 15u) & ~15u;
+        if (need > scratch_limit()) {
+            fail(std::format("wave.ra: {} B of spill slots exceed abi.spill_frame {}={} (raise it or lower the register pressure)", need,
+                             A.spill_auto ? "max_scratch" : "scratch", A.max_scratch));
+        }
+        std::vector<MInst> out;
+        out.reserve(L.code.size() + 16);
+        for (MInst& m : L.code) {
+            bool used = false;
+            for_uses(m, [&](int x) { used |= x == v; });
+            const bool defd = m.def == v || m.clob == v;
+            if (!used && !defd) {
+                out.push_back(std::move(m));
+                continue;
+            }
+            L.vregs.push_back(VReg{o.vec});
+            const int t = int(L.vregs.size() - 1);
+            L.vregs.back().narrow = o.narrow;
+            L.vregs.back().forbid = o.forbid;
+            L.vregs.back().no_spill = true;
+            const int prov = m.prov, loop = m.loop;
+            if (used) {
+                MInst ld{.op = MOp::SpillLoad, .def = t, .imm = int64_t(off), .sub = kind};
+                ld.prov = prov;
+                ld.loop = loop;
+                out.push_back(std::move(ld));
+            }
+            if (m.def == v) m.def = t;
+            if (m.clob == v) m.clob = t;
+            for (int& x : m.u) {
+                if (x == v) x = t;
+            }
+            for (int& x : m.ex) {
+                if (x == v) x = t;
+            }
+            if (m.has_mem) {
+                if (m.m.base == v) m.m.base = t;
+                if (m.m.index == v) m.m.index = t;
+            }
+            out.push_back(std::move(m));
+            if (defd) {
+                MInst st{.op = MOp::SpillStore, .imm = int64_t(off), .sub = kind};
+                st.u[0] = t;
+                st.prov = prov;
+                st.loop = loop;
+                out.push_back(std::move(st));
+            }
+        }
+        L.code = std::move(out);
+        ++spills;
+    }
+
+    // Canonical frame of the final coloring (jot_tcb.hpp verify_spill_frame):
+    //   auto      P = used callee-saved GPRs, X = used xmm6..15, scratch = spill slots (16-byte rounded)
+    //   explicit  exactly the declared save_gpr / save_xmm / scratch
+    //   frame = 16X + scratch + (P even ? 8 : 0), or 0 without xmm saves and scratch -- then 8 when a call
+    //   needs (8 + 8P + frame) % 16 == 0 at the call site (P even).
+    void finish_frame() {
+        uint16_t used_g = 0, used_v = 0;
+        for (size_t v = 0; v < L.vregs.size(); ++v) {
+            if (local_.size() <= v || local_[v] < 0 || phys[v] < 0) continue;
+            if (cls(int(v))) used_v |= uint16_t(1u << phys[v]);
+            else used_g |= uint16_t(1u << phys[v]);
+        }
+        has_call = std::any_of(L.code.begin(), L.code.end(), [](const MInst& m) { return m.op == MOp::Call; });
+        const uint32_t slots = (slot_bytes + 15u) & ~15u;
+        if (A.spill_auto) {
+            save_gprs = uint16_t(used_g & kSpillSavableGprs);
+            save_xmms = uint16_t(used_v & kNonvolatileVecs);
+            scratch = slots;
+        } else {
+            save_gprs = A.save_gprs;
+            save_xmms = A.save_xmms;
+            scratch = A.max_scratch;
+        }
+        const unsigned P = unsigned(std::popcount(save_gprs)), X = unsigned(std::popcount(save_xmms));
+        if (X == 0 && scratch == 0) frame_bytes = (A.spill_auto && has_call && P % 2 == 0) ? 8u : 0u;
+        else frame_bytes = 16u * X + scratch + (P % 2 == 0 ? 8u : 0u);
+        if (frame_bytes > kSpillMaxFrame) fail(std::format("wave.ra: frame of {} B exceeds {} B", frame_bytes, kSpillMaxFrame));
+        if (has_call && (8u + 8u * P + frame_bytes) % 16u != 0) {
+            fail("call.direct needs rsp 16-byte aligned at the call site: the explicit abi.spill_frame saves an even number of "
+                 "GPRs with no xmm saves and no scratch (use abi.spill_frame(auto, ..))");
+        }
     }
 
     // ---- rematerialization splitting ------------------------------------------------------
@@ -3354,6 +4496,8 @@ private:
         std::vector<MInst> seq;
         auto vr = [&](bool vec) {
             L.vregs.push_back(VReg{vec});
+            L.vregs.back().narrow = o.narrow;
+            L.vregs.back().forbid = o.forbid;
             L.vregs.back().remat = o.remat;
             L.vregs.back().off = o.off;
             L.vregs.back().imm = o.imm;
@@ -3439,7 +4583,7 @@ private:
         return nv;
     }
 
-    bool split_one() {
+    bool split_one(bool speculative) {
         // candidates: rematerializable, used, longest live range first
         std::vector<int> cand;
         for (size_t v = 0; v < L.vregs.size(); ++v) {
@@ -3470,6 +4614,7 @@ private:
             remat_splits = splits0;
         };
         for (int v : cand) {
+            if (!speculative) break;
             if (split(v, vregs0[size_t(v)].level + 1)) {
                 dce();
                 build();
@@ -3487,7 +4632,33 @@ private:
 
     // level 1: uses inside a leaf loop share one remat in that loop's preheader; other uses
     //          get a remat right before them.  level 2: every use gets its own remat.
+    // A remat re-reads the KernelCtx (or rodata) base register. Its entry copy `base <- r9` is deleted by
+    // dce() while nothing else reads it; restore it right after Entry before the first remat uses it.
+    void ensure_base_def(int base, int fixed) {
+        if (base < 0 || fixed < 0) return;
+        for (const MInst& m : L.code) {
+            if (m.def == base) return;
+        }
+        size_t at = 0;
+        while (at < L.code.size() && L.code[at].op != MOp::Entry) ++at;
+        if (at == L.code.size()) fail("internal: entry instruction missing");
+        MInst m{.op = MOp::Mov, .def = base};
+        m.u[0] = fixed;
+        m.prov = L.code[at].prov;
+        m.loop = L.code[at].loop;
+        L.code.insert(L.code.begin() + std::ptrdiff_t(at + 1), m);
+    }
+
     bool split(int v, int level) {
+        {
+            const Remat rk = L.vregs[size_t(v)].remat;
+            if (rk == Remat::Iota || rk == Remat::Iota4) {
+                if (L.rodata >= 0) ensure_base_def(L.rodata, L.rodata_fixed);
+                else ensure_base_def(L.ctx, L.ctx_fixed);
+            } else if (rk != Remat::Imm && rk != Remat::None) {
+                ensure_base_def(L.ctx, L.ctx_fixed);
+            }
+        }
         std::vector<MInst>& code = L.code;
         // locate the (single) definition and the uses
         std::vector<size_t> uses;
@@ -3552,6 +4723,9 @@ private:
                     if (m.m.index == v) m.m.index = nv;
                 }
                 if (m.clob == v) m.clob = nv;
+                for (int& x : m.ex) {
+                    if (x == v) x = nv;
+                }
             }
             L.vregs[size_t(nv)].level = level;
         }
@@ -3580,6 +4754,9 @@ inline constexpr AbiShape kShapes[] = {
 };
 
 inline abi::KernelAbi resolve_abi(const Program& P) {
+    // Phase 2.2: spill-frame units and modules are only reachable through the generic gate (the gated
+    // leaf ABIs reject any certificate with a frame, a call graph or more than one function).
+    if (P.abi.spill || P.abi.call_graph || !P.fns.empty()) return abi::KernelAbi::WaveGeneric;
     std::string sig, regs;
     for (size_t i = 0; i < P.params.size(); ++i) {
         const WParam& w = P.params[i];
@@ -3633,9 +4810,13 @@ inline const char* vpint_name(uint8_t map, uint8_t opc) {
     fail("internal: unknown SIMD integer opcode");
 }
 
-inline CompiledKernel emit_kernel(const Program& P, Lowerer& L, const Allocator& RA) {
+// Emits one function (the entry @unit or one @fn helper) into `b`. Leaf units (no abi.spill_frame) are
+// emitted exactly as in Phase 2.1; spill-frame functions get the canonical prologue at Entry and the
+// canonical epilogue at Ret (jot_tcb.hpp verify_spill_frame), [rsp + 16X + off] slot moves, direct calls
+// to `fn_labels[callee]` and the TCB's guarded div / idiv idioms.
+inline void emit_function(CodeBuffer& b, const Program& P, Lowerer& L, const Allocator& RA,
+                          const std::vector<CodeBuffer::Label>& fn_labels, std::vector<RegimeLoop>& loops) {
     using namespace x64;
-    CodeBuffer b;
     Asm a(b);
     std::vector<CodeBuffer::Label> labels;
     for (int i = 0; i < L.n_labels; ++i) labels.push_back(b.new_label());
@@ -3654,13 +4835,15 @@ inline CompiledKernel emit_kernel(const Program& P, Lowerer& L, const Allocator&
         return x;
     };
     auto rm = [&](const MInst& m, int ui) { return m.has_mem ? RM::m(M(m.m)) : RM::r(R(m.u[size_t(ui)])); };
-    std::vector<RegimeLoop> loops;
+    const int32_t slot_base = 16 * std::popcount(RA.save_xmms);  // spill slots start above the xmm save area
     std::map<int, size_t> loop_start;
     for (const MInst& m : L.code) {
         const Prov& pv = L.prov[size_t(m.prov)];
         b.context(pv.l2, pv.l0);
         switch (m.op) {
             case MOp::Entry:
+                if (P.abi.spill) a.spill_prologue(RA.save_gprs, RA.save_xmms, RA.frame_bytes);
+                break;
             case MOp::LoopMark: break;
             case MOp::Label:
                 if (m.align) b.align(P.dsb_align, "code.dsb_align: wave.for main loop entry");
@@ -3678,8 +4861,32 @@ inline CompiledKernel emit_kernel(const Program& P, Lowerer& L, const Allocator&
                 break;
             }
             case MOp::Ret:
-                a.vzeroupper();
-                a.ret();
+                if (P.abi.spill) {
+                    a.spill_epilogue(RA.save_gprs, RA.save_xmms, RA.frame_bytes, true);
+                } else {
+                    a.vzeroupper();
+                    a.ret();
+                }
+                break;
+            // ---- Phase 2.2 -----------------------------------------------------------------
+            case MOp::Call:
+                if (m.imm < 1 || size_t(m.imm) >= fn_labels.size()) fail("internal: call.direct target out of range");
+                a.call_rel32(fn_labels[size_t(m.imm)]);
+                break;
+            case MOp::DivGuard:
+                if (R(m.u[0]) != RAX) fail("internal: guarded division dividend not in rax");
+                if (m.sub) a.idiv_guarded(R(m.u[1]), R(m.defs_extra.back()), m.l, labels[size_t(m.label)]);
+                else a.div_guarded(R(m.u[1]), m.l, labels[size_t(m.label)]);
+                break;
+            case MOp::SpillLoad:
+                if (m.sub == 0) a.mov_load_r64_rsp(R(m.def), slot_base + int32_t(m.imm));
+                else if (m.sub == 1) a.vmovsd_load_rsp(R(m.def), slot_base + int32_t(m.imm));
+                else a.vmovups_load_rsp(R(m.def), slot_base + int32_t(m.imm));
+                break;
+            case MOp::SpillStore:
+                if (m.sub == 0) a.mov_store_rsp_r64(slot_base + int32_t(m.imm), R(m.u[0]));
+                else if (m.sub == 1) a.vmovsd_store_rsp(slot_base + int32_t(m.imm), R(m.u[0]));
+                else a.vmovups_store_rsp(slot_base + int32_t(m.imm), R(m.u[0]));
                 break;
             case MOp::Mov:
                 if (R(m.def) != R(m.u[0])) a.mov_rr64(R(m.def), R(m.u[0]));
@@ -3854,6 +5061,12 @@ inline CompiledKernel emit_kernel(const Program& P, Lowerer& L, const Allocator&
                 break;
         }
     }
+}
+
+inline CompiledKernel emit_kernel(const Program& P, Lowerer& L, const Allocator& RA) {
+    CodeBuffer b;
+    std::vector<RegimeLoop> loops;
+    emit_function(b, P, L, RA, {}, loops);
     b.finalize();
     CompiledKernel k;
     k.code = std::move(b.bytes);
@@ -3866,26 +5079,183 @@ inline CompiledKernel emit_kernel(const Program& P, Lowerer& L, const Allocator&
     return k;
 }
 
+// ---- Phase 2.2 module driver ---------------------------------------------------------------
+// Per-function telemetry of a compiled unit (entry first, then every @fn in declaration order).
+struct FnStats {
+    std::string name;
+    uint32_t offset = 0, size = 0;
+    int spills = 0, remat_splits = 0;
+    uint32_t slot_bytes = 0, frame_bytes = 0;
+    uint16_t save_gprs = 0, save_xmms = 0;
+    uint32_t stack_bytes = 0;      // transitive worst case below the return address (frame + pushes + callees)
+    uint32_t stack_bound = 0;      // @fn proof.stack_bound(B) (UINT32_MAX for the entry unit)
+    uint32_t depth = 0;            // worst-case call depth below this function
+    std::vector<int> callees;      // direct callees (1-based @fn indices)
+    std::string ra_summary;
+};
+
 }  // namespace wave
 
-inline std::expected<CompiledKernel, std::string> compile_wave(const UnitIR& ir) {
+// A compiled @wave unit or @module: the code buffer (entry function at offset 0, every @fn 64-byte aligned
+// behind it with canonical nop padding) plus the FunctionSpan list certify_unit verifies it under.
+struct CompiledUnit {
+    CompiledKernel kernel;
+    std::vector<FunctionSpan> fn_spans;  // empty: single-function unit without abi.call_graph
+    std::vector<wave::FnStats> fns;
+    uint32_t call_depth = 0;             // worst-case call depth from the entry
+    uint32_t call_stack_bytes = 0;       // worst-case stack below the entry's return address
+};
+
+inline std::expected<CompiledUnit, std::string> compile_wave_unit(const UnitIR& ir) {
     try {
-        wave::Program P;
-        wave::Parser(P).parse(ir);
-        wave::Lowerer L(P);
-        L.lower();
-        wave::Allocator RA(L, P.abi);
-        RA.run();
-        CompiledKernel k = wave::emit_kernel(P, L, RA);
-        k.unit_name = P.unit;
+        // Programs / lowerers / allocators are heap-pinned: Lowerer and Allocator keep references into them
+        // (and the Program's TypeRegistry hands out stable StructDecl pointers).
+        std::vector<std::unique_ptr<wave::Program>> progs;
+        progs.push_back(std::make_unique<wave::Program>());
+        wave::Parser(*progs.front()).parse(ir);
+        const wave::Program& E = *progs.front();
+        const size_t n = E.fns.size();
+        for (size_t i = 1; i <= n; ++i) {
+            progs.push_back(std::make_unique<wave::Program>());
+            wave::Parser(*progs.back()).parse_fn(ir, E, int(i));
+        }
+        const bool module = n > 0;
+        bool any_call = false;
+        for (const auto& p : progs) any_call = any_call || p->has_calls;
+        if (any_call && !E.abi.call_graph) wave::fail("call.direct requires abi.call_graph(max_depth = D, max_stack_bytes = S, acyclic = true)");
+        if (E.has_calls && !E.abi.spill) {
+            wave::fail("call.direct in the entry unit requires abi.spill_frame (the call needs a 16-byte aligned rsp)");
+        }
+        std::vector<std::unique_ptr<wave::Lowerer>> lows;
+        std::vector<std::unique_ptr<wave::Allocator>> ras;
+        for (size_t i = 0; i < progs.size(); ++i) {
+            lows.push_back(std::make_unique<wave::Lowerer>(*progs[i]));
+            lows.back()->lower();
+            ras.push_back(std::make_unique<wave::Allocator>(*lows.back(), progs[i]->abi));
+            try {
+                ras.back()->run();
+            } catch (const std::exception& e) {
+                if (i == 0) throw;
+                wave::fail(std::format("@fn {}: {}", progs[i]->unit, e.what()));
+            }
+        }
+        // The TCB classifies every body store -- [rsp + disp] spill slots included -- as a memory write
+        // (writes_memory), which @axiom must license with a region_mut<...> parameter.
+        bool has_mut = false;
+        for (const wave::WParam& w : E.params) has_mut = has_mut || (w.k == wave::WParam::K::Region && w.mut);
+        for (size_t i = 0; i < progs.size(); ++i) {
+            if (ras[i]->spills > 0 && !has_mut) {
+                wave::fail(std::format("{}: {} stack spill(s) in a unit without a region_mut<...> parameter (the TCB counts [rsp] spill "
+                                       "stores as memory writes: abi.write_to_readonly); lower the register pressure",
+                                       i == 0 ? std::string("@wave") : "@fn " + progs[i]->unit, ras[i]->spills));
+            }
+        }
+        // static call graph (the TCB re-derives it from the bytes): acyclic, depth, transitive stack
+        std::vector<wave::FnStats> st(progs.size());
+        for (size_t i = 0; i < progs.size(); ++i) {
+            wave::FnStats& f = st[i];
+            const wave::Allocator& RA = *ras[i];
+            f.name = progs[i]->unit;
+            f.spills = RA.spills;
+            f.remat_splits = RA.remat_splits;
+            f.slot_bytes = RA.slot_bytes;
+            f.frame_bytes = RA.frame_bytes;
+            f.save_gprs = RA.save_gprs;
+            f.save_xmms = RA.save_xmms;
+            f.stack_bound = i == 0 ? UINT32_MAX : progs[i]->stack_bound;
+            f.ra_summary = RA.ra_summary;
+            for (const wave::MInst& m : lows[i]->code) {
+                if (m.op == wave::MOp::Call && std::find(f.callees.begin(), f.callees.end(), int(m.imm)) == f.callees.end()) {
+                    f.callees.push_back(int(m.imm));
+                }
+            }
+        }
+        std::vector<uint8_t> color(progs.size(), 0);
+        auto dfs = [&](auto&& self, size_t i) -> void {
+            color[i] = 1;
+            uint64_t smax = 0, dmax = 0;
+            for (int j : st[i].callees) {
+                if (color[size_t(j)] == 1) wave::fail(std::format("call graph cycle: '{}' -> '{}' (recursion is never verified)", st[i].name, st[size_t(j)].name));
+                if (color[size_t(j)] == 0) self(self, size_t(j));
+                smax = std::max<uint64_t>(smax, 8u + st[size_t(j)].stack_bytes);
+                dmax = std::max<uint64_t>(dmax, 1u + st[size_t(j)].depth);
+            }
+            st[i].stack_bytes = uint32_t(std::min<uint64_t>(ras[i]->stack_bytes() + smax, UINT32_MAX));
+            st[i].depth = uint32_t(dmax);
+            color[i] = 2;
+        };
+        for (size_t i = 0; i < progs.size(); ++i) {
+            if (color[i] == 0) dfs(dfs, i);
+        }
+        for (size_t i = 1; i < progs.size(); ++i) {
+            if (st[i].stack_bytes > st[i].stack_bound) {
+                wave::fail(std::format("@fn {}: needs {} B of stack below its return address (frame {} B + {} pushes + deepest callee chain), "
+                                 "above its proof.stack_bound({})",
+                                 st[i].name, st[i].stack_bytes, st[i].frame_bytes, std::popcount(st[i].save_gprs), st[i].stack_bound));
+            }
+        }
+        if (E.abi.call_graph) {
+            if (st[0].depth > E.abi.call_max_depth) {
+                wave::fail(std::format("worst-case call depth {} exceeds abi.call_graph(max_depth={})", st[0].depth, E.abi.call_max_depth));
+            }
+            if (st[0].stack_bytes > E.abi.call_max_stack) {
+                wave::fail(std::format("worst-case stack of {} B exceeds abi.call_graph(max_stack_bytes={})", st[0].stack_bytes, E.abi.call_max_stack));
+            }
+        }
+        // emission: entry at offset 0, then each @fn on a 64-byte boundary (canonical nop padding)
+        CodeBuffer b;
+        std::vector<CodeBuffer::Label> fn_labels;
+        fn_labels.push_back(b.new_label());  // index 0: the entry (never a call target)
+        for (size_t i = 1; i < progs.size(); ++i) fn_labels.push_back(b.new_label());
+        std::vector<RegimeLoop> loops;
+        for (size_t i = 0; i < progs.size(); ++i) {
+            if (i > 0) {
+                b.context(std::format("@module: @fn {} entry", st[i].name), "code.align(64): canonical multi-byte nop padding between functions");
+                b.align(64, std::format("@module: @fn {} 64-byte aligned", st[i].name));
+            }
+            st[i].offset = uint32_t(b.bytes.size());
+            b.bind(fn_labels[i]);
+            wave::emit_function(b, *progs[i], *lows[i], *ras[i], fn_labels, loops);
+            st[i].size = uint32_t(b.bytes.size()) - st[i].offset;
+        }
+        b.finalize();
+        CompiledUnit u;
+        CompiledKernel& k = u.kernel;
+        k.code = std::move(b.bytes);
+        k.provenance = std::move(b.provenance);
+        if (!loops.empty()) {
+            k.hot_loop_offset = loops.front().offset;
+            k.hot_loop_bytes = loops.front().bytes;
+        }
+        k.loops = std::move(loops);
+        k.unit_name = E.unit;
         k.template_name = "uop.lower(wave_ssa)";
-        k.abi = wave::resolve_abi(P);
+        k.abi = wave::resolve_abi(E);
         k.regime_plan.clear();
-        k.ra_summary = RA.ra_summary;
-        return k;
+        k.ra_summary = ras[0]->ra_summary;
+        for (size_t i = 1; i < progs.size(); ++i) k.ra_summary += std::format("; @fn {}: {}", st[i].name, st[i].ra_summary);
+        if (module || E.abi.call_graph) {
+            const wave::AbiSpec& A = E.abi;
+            u.fn_spans.push_back(FunctionSpan{E.unit, 0, st[0].size, A.spill, A.spill_auto, A.max_scratch,
+                                              A.save_gprs, A.save_xmms});
+            for (size_t i = 1; i < progs.size(); ++i) {
+                u.fn_spans.push_back(FunctionSpan{st[i].name, st[i].offset, st[i].size, true, true,
+                                                  fn_span_max_scratch(st[i].stack_bound), 0, 0});
+            }
+        }
+        u.call_depth = st[0].depth;
+        u.call_stack_bytes = st[0].stack_bytes;
+        u.fns = std::move(st);
+        return u;
     } catch (const std::exception& e) {
         return std::unexpected(std::format("wave compiler: {}", e.what()));
     }
+}
+
+inline std::expected<CompiledKernel, std::string> compile_wave(const UnitIR& ir) {
+    auto u = compile_wave_unit(ir);
+    if (!u) return std::unexpected(std::move(u.error()));
+    return std::move(u->kernel);
 }
 
 }  // namespace jot

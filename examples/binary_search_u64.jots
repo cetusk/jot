@@ -1,0 +1,55 @@
+@unit binary_search_u64
+@cap.grant(none)
+@axiom spec(N:u64, A:region<u64,N>, key:u64) -> u64 {
+  fp.mode(strict_ieee, ftz_daz=off)
+  axiom.grounding(dim: A -> scalar, search: A[result] == key, oracle: spec(0,A,key) == 18446744073709551615)
+  req proof.align(A, 8)
+  req proof.size(N <= u64_max / 8)
+  ensures sorted_ascending(A) implies ((result < N and A[result] == key and forall(i in 0..result: A[i] < key)) or (result == 18446744073709551615 and forall(i in 0..N: A[i] != key)))
+}
+@topology topo(N, A, key) {
+  tier.residency(A, l1_stream)
+  layout.synthesize(A, contiguous<align=8>)
+  core.pin(pcore, efficiency_class > 0)
+}
+@wave pipe<W=1>(N, A, key) verifies_algebraic(spec) {
+  %z:u64 = const.u64(0)
+  %none:u64 = const.u64(18446744073709551615)
+  wave.while iter(%lo = %z, %hi = N) -> (%lo1, %hi1) {
+    proof.terminates(max_steps = 64)
+    %c:bool = cmp.lt(%lo, %hi)
+    wave.cond(%c)
+    %d:u64 = isub(%hi, %lo)
+    %h:u64 = bit.shr(%d, 1)
+    %mid:u64 = iadd(%lo, %h)
+    proof.affine_bounds(%mid < N)
+    %v:u64 = load.scalar<u64>(A, %mid)
+    %lt:bool = cmp.lt(%v, key)
+    wave.if (%lt) -> (%lo2:u64, %hi2:u64) {
+      %m1:u64 = iadd(%mid, 1)
+      wave.yield(%m1, %hi)
+    }
+    wave.else {
+      wave.yield(%lo, %mid)
+    }
+    wave.yield(%lo2, %hi2)
+  }
+  %inb:bool = cmp.lt(%lo1, N)
+  wave.if (%inb) -> (%r:u64) {
+    proof.affine_bounds(%lo1 < N)
+    %v1:u64 = load.scalar<u64>(A, %lo1)
+    %eq:bool = cmp.eq(%v1, key)
+    %r1:u64 = select.scalar(%eq, %lo1, %none)
+    wave.yield(%r1)
+  }
+  wave.else {
+    wave.yield(%none)
+  }
+  wave.return(%r)
+}
+@silicon[x86_64.avx2_golden_cove] lowers(pipe<W=1>) verifies_hybrid(spec) {
+  abi.reg_graph in(N=>rcx, A=>rdx, key=>r8, ctx=>r9) out(result=>rax) clobber(rax, rcx, rdx, r8, r9, r10, r11, ymm0..ymm5) preserve(win64_nonvolatile)
+  code.dsb_align(64)
+  uop.lower(wave_ssa)
+  proof.hazard_free(no_syscall, no_rowhammer, no_evex, no_indirect_branch, vzeroupper_before_ret, wx_cfi)
+}

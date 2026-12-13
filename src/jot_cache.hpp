@@ -632,8 +632,16 @@ private:
             case uint32_t(K::AxpyF32):
             case uint32_t(K::ClampSumF32):
             case uint32_t(K::SpmvCsrF32):
+                return !c.uses_spill_frame && !c.uses_call_graph && c.fn_count <= 1 && abi_store_mismatch(c, K(abi_tag)) == nullptr;
             case uint32_t(K::WaveGeneric):
-                return !c.uses_spill_frame && abi_store_mismatch(c, K(abi_tag)) == nullptr;
+                // Phase 2.2: spill-frame and multi-function (@module) template-free units, with a self-consistent
+                // certificate (entry span frame == certificate frame; spans cover every function). The IR's
+                // abi.spill_frame / abi.call_graph are bound per call by ffi_call_wave_generic.
+                if (!c.fn_spans.empty() && (c.fn_spans.front().has_spill_frame != c.uses_spill_frame || c.fn_spans.size() != c.fn_count)) {
+                    return false;
+                }
+                if (c.fn_spans.empty() && c.fn_count > 1) return false;
+                return abi_store_mismatch(c, K(abi_tag)) == nullptr;
             case uint32_t(K::GemmMicro6x16F32):
                 return c.uses_spill_frame && c.writes_memory && abi_store_mismatch(c, K(abi_tag)) == nullptr;
             default:  // probes (ProbeAddChain / ProbeFma* / ProbeLoadBw) and undefined tags

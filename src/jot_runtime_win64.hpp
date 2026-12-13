@@ -71,6 +71,9 @@ public:
             align_ = o.align_;
             code_hash_ = o.code_hash_;
             ir_hash_ = o.ir_hash_;
+            spill_frame_ = o.spill_frame_;
+            call_graph_ = o.call_graph_;
+            fn_count_ = o.fn_count_;
         }
         return *this;
     }
@@ -100,8 +103,21 @@ public:
             case K::AxpyF32:
             case K::ClampSumF32:
             case K::SpmvCsrF32:
+                if (cert.uses_spill_frame || cert.uses_call_graph || cert.fn_count > 1 || !has_ir) {
+                    return "leaf ABI requires an IR-bound single-function certificate without a spill frame";
+                }
+                return abi_store_mismatch(cert, kind);
             case K::WaveGeneric:
-                if (cert.uses_spill_frame || !has_ir) return "leaf ABI requires an IR-bound certificate without a spill frame";
+                // Phase 2.2: a template-free unit may be a canonical spill-frame unit and / or a multi-function
+                // @module buffer. The certificate's digest-bound frame facts must be self-consistent: the entry
+                // span (fn_spans[0], when present) carries exactly the certificate's frame policy. The IR side
+                // (contract.has_spill_frame / has_call_graph / fns) is matched per call by ffi_call_wave_generic.
+                if (!has_ir) return "WaveGeneric ABI requires an IR-bound certificate";
+                if (!cert.fn_spans.empty() &&
+                    (cert.fn_spans.front().has_spill_frame != cert.uses_spill_frame || cert.fn_spans.size() != cert.fn_count)) {
+                    return "WaveGeneric certificate: entry span frame policy != certificate frame";
+                }
+                if (cert.fn_spans.empty() && cert.fn_count > 1) return "WaveGeneric certificate: multi-function buffer without spans";
                 return abi_store_mismatch(cert, kind);
             case K::GemmMicro6x16F32:
                 if (!(cert.uses_spill_frame && cert.writes_memory && has_ir)) {
@@ -176,6 +192,9 @@ public:
         u.align_ = required_align;
         u.code_hash_ = cert.sha256_code;
         u.ir_hash_ = cert.sha256_ir;
+        u.spill_frame_ = cert.uses_spill_frame;
+        u.call_graph_ = cert.uses_call_graph;
+        u.fn_count_ = std::max<uint32_t>(1u, cert.fn_count);
         return u;
     }
 
@@ -191,6 +210,10 @@ public:
     const Digest& code_hash() const noexcept { return code_hash_; }
     // merkle_root of the IR the (digest-bound, re-verified) certificate was issued for.
     const Digest& ir_hash() const noexcept { return ir_hash_; }
+    // Phase 2.2 digest-bound frame facts of the (re-verified) certificate the unit was loaded under.
+    bool uses_spill_frame() const noexcept { return spill_frame_; }
+    bool uses_call_graph() const noexcept { return call_graph_; }
+    uint32_t fn_count() const noexcept { return fn_count_; }
 
 private:
     void release() noexcept {
@@ -204,6 +227,9 @@ private:
     uint32_t align_ = 32;
     Digest code_hash_{};
     Digest ir_hash_{};
+    bool spill_frame_ = false;
+    bool call_graph_ = false;
+    uint32_t fn_count_ = 1;
 };
 
 // =====================================================================================
@@ -1324,7 +1350,20 @@ inline std::expected<GenericResult, std::string> ffi_call_wave_generic(const Exe
     if (!plan) return fail("IrContract MAC does not authenticate its fields (not minted by verify_ir)");
     // (string-valued fields are pre-decoded in the authenticated plan, equal to the presented contract)
     if (!plan->wave_ssa) return fail("only template-free uop.lower(wave_ssa) units use the generic KernelCtx ABI");
-    if (contract.has_spill_frame) return fail("spill-frame units have a dedicated context ABI");
+    // Phase 2.2: spill-frame / @module units share the KernelCtx entry (code + 0). The authenticated contract
+    // and the unit's digest-bound, re-verified certificate must agree exactly on the frame, the call graph
+    // and the function count: a leaf certificate never runs under a spill-frame contract or vice versa.
+    if (contract.has_spill_frame != unit.uses_spill_frame()) {
+        return fail(contract.has_spill_frame ? "IR declares abi.spill_frame but the certificate is a leaf (no spill frame)"
+                                             : "certificate has a spill frame but the IR declares a volatile-only leaf");
+    }
+    if (contract.has_call_graph != unit.uses_call_graph() || unit.fn_count() != 1 + contract.fns.size()) {
+        return fail(std::format("IR module ({} @fn, call graph {}) != certificate ({} functions, call graph {})", contract.fns.size(),
+                                contract.has_call_graph ? "on" : "off", unit.fn_count(), unit.uses_call_graph() ? "on" : "off"));
+    }
+    if (kind != abi::KernelAbi::WaveGeneric && (contract.has_spill_frame || contract.has_call_graph)) {
+        return fail("spill-frame / call-graph units are entered through the WaveGeneric ABI only");
+    }
     const bool ret_void = plan->ret_void;
     const auto ret_scalar = plan->ret_scalar;
     if (!ret_void && !ret_scalar) return fail(std::format("unsupported result type '{}'", contract.ret_type));

@@ -1,0 +1,63 @@
+@unit eval_bytecode_switch
+@cap.grant(none)
+@type struct ByteOp {
+  field op:u32 @offset(0)
+  field pad:u32 @offset(4)
+  field arg:i64 @offset(8)
+  layout size=16 align=8
+}
+@axiom spec(N:u64, Ops:region<ByteOp,N>, seed:i64) -> i64 {
+  fp.mode(strict_ieee, ftz_daz=off)
+  axiom.grounding(dim: Ops -> scalar, step: acc(i+1) == eval(Ops[i].op, acc(i), Ops[i].arg), oracle: spec(0,Ops,seed) == seed)
+  req proof.align(Ops, 8)
+  req proof.size(N <= u64_max / 16)
+  ensures result == fold_seq(i in 0..N, seed: switch(Ops[i].op; 0: acc + Ops[i].arg; 1: acc - Ops[i].arg; 2: acc * Ops[i].arg; 3: sdiv_or(acc, Ops[i].arg, acc); 4: srem_or(acc, Ops[i].arg, 0); default: acc xor Ops[i].arg) mod 2^64)
+}
+@topology topo(N, Ops, seed) {
+  tier.residency(Ops, l1_stream)
+  layout.synthesize(Ops, aos<ByteOp, align=8>)
+  core.pin(pcore, efficiency_class > 0)
+}
+@wave pipe<W=1>(N, Ops, seed) verifies_algebraic(spec) {
+  %zero:i64 = const.i64(0)
+  wave.for %i = 0 to N step 1 unroll(1) iter(%acc = seed) -> (%acc1) {
+    proof.terminates(steps = N)
+    proof.affine_bounds(%i < N)
+    %op:u32 = struct.load_field(Ops, %i, op)
+    %arg:i64 = struct.load_field(Ops, %i, arg)
+    wave.switch (%op) -> (%acc2:i64) {
+      wave.case 0 {
+        %a0:i64 = iadd(%acc, %arg)
+        wave.yield(%a0)
+      }
+      wave.case 1 {
+        %a1:i64 = isub(%acc, %arg)
+        wave.yield(%a1)
+      }
+      wave.case 2 {
+        %a2:i64 = imul(%acc, %arg)
+        wave.yield(%a2)
+      }
+      wave.case 3 {
+        %a3:i64 = sdiv.checked(%acc, %arg, %acc)
+        wave.yield(%a3)
+      }
+      wave.case 4 {
+        %a4:i64 = srem.checked(%acc, %arg, %zero)
+        wave.yield(%a4)
+      }
+      wave.default {
+        %a5:i64 = bit.xor(%acc, %arg)
+        wave.yield(%a5)
+      }
+    }
+    wave.yield(%acc2)
+  }
+  wave.return(%acc1)
+}
+@silicon[x86_64.avx2_golden_cove] lowers(pipe<W=1>) verifies_hybrid(spec) {
+  abi.reg_graph in(N=>rcx, Ops=>rdx, seed=>r8, ctx=>r9) out(result=>rax) clobber(rax, rcx, rdx, r8, r9, r10, r11, ymm0..ymm5) preserve(win64_nonvolatile)
+  code.dsb_align(64)
+  uop.lower(wave_ssa)
+  proof.hazard_free(no_syscall, no_rowhammer, no_evex, no_indirect_branch, vzeroupper_before_ret, wx_cfi)
+}

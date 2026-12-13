@@ -3078,7 +3078,18 @@ struct X64Policy {
     bool call_graph = false;       // abi.call_graph: admit E8 rel32 to helper entries, bound depth / stack
     uint32_t max_depth = kCallGraphMaxDepth;
     uint32_t max_stack_bytes = kCallGraphMaxStack;
+    // Phase 2.2 per-function proof.stack_bound(B), one entry per FunctionSpan (UINT32_MAX: unbounded, the
+    // entry unit is bounded by max_stack_bytes). Checked only when the size equals the span count:
+    //   stack[i] <= fn_stack_bounds[i]
+    // with stack[i] = frame_bytes[i] + 8*P_i + max_{i -> j} (8 + stack[j]) -- the transitive worst-case
+    // bytes function i (with every callee it can reach) occupies below its own return address.
+    std::vector<uint32_t> fn_stack_bounds;
 };
+
+// Phase 2.2: the frame policy of a @fn helper span. Every helper is verified as an automatic canonical
+// spill frame (a frameless helper is the empty frame: no push, no sub, `[vzeroupper;] ret`) whose actual
+// scratch is bounded by its own proof.stack_bound(B): max_scratch = min(4096, B rounded down to 8).
+inline uint32_t fn_span_max_scratch(uint32_t stack_bound) { return std::min(kSpillAutoMaxScratch, stack_bound & ~7u); }
 
 namespace tcb_detail {
 
@@ -3356,6 +3367,17 @@ inline VerificationCertificate verify_x64_multi(std::span<const uint8_t> code, c
             add("abi.stack_bound_exceeded", "call graph",
                 std::format("worst-case stack of {} B exceeds the bound of {} B (max_stack_bytes, one 4 KiB guard page)", stack[0], limit));
         }
+        // Phase 2.2 @fn proof.stack_bound(B): transitive worst-case stack of each helper (see X64Policy).
+        if (pol.fn_stack_bounds.size() == n) {
+            for (size_t i = 0; i < n; ++i) {
+                if (stack[i] > pol.fn_stack_bounds[i]) {
+                    add("abi.fn_stack_bound_exceeded", std::format("@fn {}", spans[i].name),
+                        std::format("function '{}' needs {} B of stack below its return address (frame {} B + {} pushes + "
+                                    "deepest callee chain), above its proof.stack_bound({})",
+                                    spans[i].name, stack[i], fns[i].frame, std::popcount(fns[i].gprs), pol.fn_stack_bounds[i]));
+                }
+            }
+        }
     }
     return finish();
 }
@@ -3384,7 +3406,48 @@ inline X64Policy x64_policy(const IrContract& ct) {
         p.max_depth = ct.call_max_depth;
         p.max_stack_bytes = ct.call_max_stack_bytes;
     }
+    if (!ct.fns.empty()) {
+        p.fn_stack_bounds.push_back(UINT32_MAX);  // entry unit: bounded by abi.call_graph(max_stack_bytes)
+        for (const auto& f : ct.fns) p.fn_stack_bounds.push_back(f.stack_bound);
+    }
     return p;
+}
+
+// Phase 2.2: the FunctionSpan list of a @module buffer, derived from the IR and the bytes alone (used by
+// certify_unit when the caller passes no spans). Policies come from the IR: the entry span carries the
+// unit's abi.spill_frame, every @fn span the automatic helper frame (fn_span_max_scratch). Boundaries:
+// a linear decode of the whole buffer; a function ends at a `ret` whose following bytes are canonical nop
+// padding up to the next 64-byte boundary, where the next function begins. Fails closed (nullopt) unless
+// exactly 1 + fns.size() functions result -- every derived span is then fully verified by verify_x64.
+inline std::optional<std::vector<FunctionSpan>> derive_module_spans(const IrContract& ct, std::span<const uint8_t> code) {
+    if (ct.fns.empty() || code.empty() || code.size() >= UINT32_MAX) return std::nullopt;
+    tcb_detail::Decoder dec(code, true, 0, true);
+    dec.run();
+    if (dec.fatal) return std::nullopt;
+    const auto& L = dec.insts;
+    std::vector<std::pair<uint32_t, uint32_t>> bounds;  // (offset, size)
+    uint32_t start = 0;
+    for (size_t k = 0; k < L.size(); ++k) {
+        if (L[k].flow != Flow::Ret) continue;
+        const uint32_t end = uint32_t(L[k].offset + L[k].length);
+        size_t j = k + 1;
+        while (j < L.size() && L[j].offset % 64 != 0 && tcb_detail::canonical_nop(code.subspan(L[j].offset, L[j].length))) ++j;
+        const bool last = j >= L.size();
+        if (!last && L[j].offset % 64 != 0) continue;  // a ret inside a function (more code follows)
+        bounds.emplace_back(start, end - start);
+        if (last) break;
+        start = uint32_t(L[j].offset);
+        k = j - 1;
+    }
+    if (bounds.size() != 1 + ct.fns.size() || uint64_t(bounds.back().first) + bounds.back().second != code.size()) return std::nullopt;
+    std::vector<FunctionSpan> spans;
+    spans.push_back(FunctionSpan{ct.unit, 0, bounds[0].second, ct.has_spill_frame, ct.spill_auto,
+                                 ct.spill_auto ? ct.spill_max_scratch : ct.spill_scratch_bytes, ct.spill_save_gprs, ct.spill_save_xmms});
+    for (size_t i = 0; i < ct.fns.size(); ++i) {
+        spans.push_back(FunctionSpan{ct.fns[i].name, bounds[i + 1].first, bounds[i + 1].second, true, true,
+                                     fn_span_max_scratch(ct.fns[i].stack_bound), 0, 0});
+    }
+    return spans;
 }
 
 inline VerificationCertificate verify_x64(std::span<const uint8_t> code, const Digest& ir_hash, const IrContract& ct,
@@ -3420,12 +3483,23 @@ inline VerificationCertificate certify_unit(const UnitIR& ir, std::span<const ui
     const IrContract& ct = irc.contract;
     const X64Policy pol = x64_policy(ct);
     std::vector<FunctionSpan> synth;
-    if (spans.empty() && ct.has_call_graph) {
+    bool derive_failed = false;
+    if (spans.empty() && !ct.fns.empty()) {  // Phase 2.2 @module: spans derived from the IR + bytes
+        if (auto d = derive_module_spans(ct, code)) synth = std::move(*d);
+        else derive_failed = true;
+    }
+    if (spans.empty() && synth.empty() && ct.has_call_graph) {
         synth.push_back(FunctionSpan{ct.unit.empty() ? std::string("entry") : ct.unit, 0, uint32_t(std::min<size_t>(code.size(), UINT32_MAX)),
                                      ct.has_spill_frame, ct.spill_auto, pol.max_scratch, ct.spill_save_gprs, ct.spill_save_xmms});
-        spans = synth;
     }
+    if (!synth.empty()) spans = synth;
     VerificationCertificate cert = verify_x64(code, merkle_root(ir), pol, spans);
+    if (derive_failed) {
+        cert.diagnostics.push_back(Diagnostic{"abi.fn_span_mismatch", "@module",
+                                              std::format("the code buffer does not split into the entry @unit + {} @fn helpers "
+                                                          "(ret + canonical nop padding to a 64-byte boundary between functions)",
+                                                          ct.fns.size())});
+    }
     if (!irc.ok) {
         cert.diagnostics.insert(cert.diagnostics.begin(), irc.diagnostics.begin(), irc.diagnostics.end());
     } else {
@@ -3460,7 +3534,13 @@ inline VerificationCertificate certify_unit(const UnitIR& ir, std::span<const ui
                                                       std::format("entry function span '{}' frame policy != IR abi.spill_frame", e.name)});
             }
             bool names_ok = cert.fn_spans.size() == 1 + ct.fns.size() && e.name == ct.unit;
-            for (size_t i = 0; names_ok && i < ct.fns.size(); ++i) names_ok = cert.fn_spans[i + 1].name == ct.fns[i].name;
+            for (size_t i = 0; names_ok && i < ct.fns.size(); ++i) {
+                // Phase 2.2: each helper is verified under the IR-derived helper policy (automatic frame,
+                // scratch bounded by its proof.stack_bound) -- never a weaker caller-chosen policy.
+                const FunctionSpan& h = cert.fn_spans[i + 1];
+                names_ok = h.name == ct.fns[i].name && h.has_spill_frame && h.spill_auto &&
+                           h.max_scratch == fn_span_max_scratch(ct.fns[i].stack_bound) && h.expected_gprs == 0 && h.expected_xmms == 0;
+            }
             if (!names_ok) {
                 cert.diagnostics.push_back(Diagnostic{"abi.fn_span_mismatch", "@module",
                                                       std::format("{} verified function spans != entry @unit '{}' + {} @fn helpers (in order)",
