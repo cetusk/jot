@@ -214,6 +214,26 @@ struct TypeRegistry {
     }
     bool is_composite(std::string_view n) const { return find_struct(n) != nullptr || find_enum(n) != nullptr; }
 
+    // True iff a value of type n contains an f32 / f64 (scalar, SIMD lane or nested @type field).
+    bool has_float(std::string_view n, unsigned depth = 0) const {
+        if (depth > 64) return false;  // cyclic declarations are rejected separately
+        if (auto s = parse_scalar(n)) return scalar_is_float(*s);
+        if (auto v = parse_vec(n)) return scalar_is_float(vec_elem(*v));
+        if (const StructDecl* s = find_struct(n)) {
+            for (const auto& f : s->fields) {
+                if (has_float(f.type_name, depth + 1)) return true;
+            }
+        }
+        if (const EnumDecl* e = find_enum(n)) {
+            for (const auto& v : e->variants) {
+                for (const auto& f : v.fields) {
+                    if (has_float(f.type_name, depth + 1)) return true;
+                }
+            }
+        }
+        return false;
+    }
+
     // Byte size of any value type: scalar, SIMD / mask, or declared struct / enum.
     std::optional<size_t> sizeof_type(std::string_view n) const {
         if (auto s = parse_scalar(n)) return scalar_size(*s);
@@ -542,6 +562,13 @@ inline TypeCheckResult parse_and_verify_types(const UnitIR& ir) {
                 continue;
             }
             if (fi.composite) edges[sd.name].push_back(f.type_name);
+            if (!is_pow2(fi.align) || fi.align > 64) {
+                // The nested declaration failed its own layout check (align=0 or not a power
+                // of two). Never divide by, or align to, its alignment.
+                add("ir.type_align", name, std::format("field '{}': nested type '{}' has invalid align={}", f.name, f.type_name, fi.align));
+                fields_ok = false;
+                continue;
+            }
             f.size = fi.size;
             f.align = fi.align;
             max_align = std::max(max_align, f.align);
@@ -603,6 +630,12 @@ inline TypeCheckResult parse_and_verify_types(const UnitIR& ir) {
                     continue;
                 }
                 if (fi.composite) edges[ed.name].push_back(f.type_name);
+                if (!is_pow2(fi.align) || fi.align > 64) {
+                    add("ir.type_align", name,
+                        std::format("variant {}: field '{}' nested type '{}' has invalid align={}", v.name, f.name, f.type_name, fi.align));
+                    fields_ok = false;
+                    continue;
+                }
                 f.size = fi.size;
                 f.align = fi.align;
                 f.offset = align_up(cur, f.align);

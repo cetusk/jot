@@ -2205,6 +2205,16 @@ private:
                 m.has_mem = true;
                 m.m = mm;
                 emit(std::move(m));
+                if (t == Ty::Bool) {
+                    // A bool region byte is untrusted memory: canonicalize any non-zero byte to 1
+                    // (test r, r ; setnz r8 ; movzx r64, r8) so no value other than 0 / 1 escapes.
+                    const int b = new_vreg(false);
+                    test(d);
+                    setcc(Cond::NZ, b);
+                    ext(b, ExtK::ZX8);
+                    def_g(b);
+                    return;
+                }
                 def_g(d);
                 return;
             }
@@ -2666,6 +2676,7 @@ private:
         else lower_outer(id, outer);
     }
 
+    // Outer-loop latch: every source is first copied to a fresh temporary (always simultaneous).
     void yield_parallel_copy(const std::vector<int>& dst, const std::vector<int>& src) {
         if (dst.size() == 1) {
             copy_into(dst[0], src[0]);
@@ -2674,6 +2685,39 @@ private:
         std::vector<int> tmp;
         for (int s : src) tmp.push_back(mov_from(s));
         for (size_t i = 0; i < dst.size(); ++i) copy_into(dst[i], tmp[i]);
+    }
+    // Simultaneous assignment dst[i] := src[i] (all sources read before any destination is written),
+    // e.g. wave.yield(%b, %a) for iter(%a, %b). Acyclic copies are emitted in reverse topological
+    // order (a destination is written only once no pending copy still reads it); each remaining cycle
+    // is broken by saving one destination into a fresh scratch register (GPR or XMM by class).
+    void parallel_copy(const std::vector<int>& dst, const std::vector<int>& src) {
+        if (dst.size() == 1) {
+            copy_into(dst[0], src[0]);
+            return;
+        }
+        std::vector<std::pair<int, int>> pend;  // (dst, src)
+        for (size_t i = 0; i < dst.size(); ++i) {
+            if (dst[i] != src[i]) pend.emplace_back(dst[i], src[i]);
+        }
+        while (!pend.empty()) {
+            bool progressed = false;
+            for (size_t i = 0; i < pend.size(); ++i) {
+                const int d = pend[i].first;
+                const bool read = std::any_of(pend.begin(), pend.end(), [&](const auto& q) { return q.second == d; });
+                if (read) continue;
+                copy_into(d, pend[i].second);
+                pend.erase(pend.begin() + std::ptrdiff_t(i));
+                progressed = true;
+                break;
+            }
+            if (progressed) continue;
+            // Every pending destination is still read: a cycle. Save one destination's old value.
+            const int d = pend.front().first;
+            const int t = mov_from(d);
+            for (auto& q : pend) {
+                if (q.second == d) q.second = t;
+            }
+        }
     }
 
     int init_value(const Operand& o, Ty t) {
@@ -2786,14 +2830,30 @@ private:
             for (size_t j = 0; j < nit; ++j) val_vreg_[size_t(L.iters[j])] = split[j] ? acc[j][u] : cur[j];
             lower_block(L.body, &c);
             cur_prov_ = add_prov(L.text + "   [wave.yield]", L.obligation);
-            for (size_t j = 0; j < nit; ++j) {
-                if (split[j]) copy_into(acc[j][u], c.yields[j]);
-                else cur[j] = c.yields[j];
+            {
+                std::vector<int> pd, ps;
+                for (size_t j = 0; j < nit; ++j) {
+                    if (split[j]) {
+                        pd.push_back(acc[j][u]);
+                        ps.push_back(c.yields[j]);
+                    }
+                }
+                parallel_copy(pd, ps);
+                for (size_t j = 0; j < nit; ++j) {
+                    if (!split[j]) cur[j] = c.yields[j];
+                }
             }
         }
         cur_prov_ = add_prov(L.text + "   [latch: cursors += step*unroll, dec; jnz]", L.obligation);
-        for (size_t j = 0; j < nit; ++j) {
-            if (!split[j]) copy_into(acc[j][0], cur[j]);
+        {
+            std::vector<int> pd, ps;
+            for (size_t j = 0; j < nit; ++j) {
+                if (!split[j]) {
+                    pd.push_back(acc[j][0]);
+                    ps.push_back(cur[j]);
+                }
+            }
+            parallel_copy(pd, ps);
         }
         for (const auto& [r, p] : c.cursor) alu_i(0, p, int64_t(S) * U * P.params[size_t(r)].es);
         if (ivr >= 0) alu_i(0, ivr, int64_t(S) * U);
@@ -2826,7 +2886,11 @@ private:
             for (size_t j = 0; j < nit; ++j) val_vreg_[size_t(L.iters[j])] = acc[j][0];
             lower_block(L.body, &c);
             cur_prov_ = add_prov(L.text + "   [cleanup latch]", L.obligation);
-            for (size_t j = 0; j < nit; ++j) copy_into(acc[j][0], c.yields[j]);
+            {
+                std::vector<int> pd;
+                for (size_t j = 0; j < nit; ++j) pd.push_back(acc[j][0]);
+                parallel_copy(pd, c.yields);
+            }
             for (const auto& [r, p] : c.cursor) alu_i(0, p, int64_t(S) * P.params[size_t(r)].es);
             if (ivr >= 0) alu_i(0, ivr, int64_t(S));
             emit(MInst{.op = MOp::Dec, .def = c2, .rmw = true});
@@ -2836,8 +2900,19 @@ private:
         label(lexit);
         val_vreg_[size_t(L.iv)] = -1;  // the iv is not in scope after its loop
         for (size_t j = 0; j < nit; ++j) val_vreg_[size_t(L.results[j])] = acc[j][0];
-        // cursor continuation: final cursor == region + es * ub when (ub - lb) % step == 0
-        if (divisible(L) && L.ub.k == Operand::K::Val) {
+        // cursor continuation: final cursor == region + es * ub when (ub - lb) % step == 0 AND the loop
+        // cannot be zero-trip with ub < lb (a zero-trip loop leaves the cursor at region + es * lb).
+        // lb <= ub is static for lb == 0 (every index is u64) and for ub = iadd(lb, d) (ub - lb == d: the CSR row form
+        // %k8 = iadd(%kb, %len8), monotone by the sealed row_ptr invariant). Never for a constant lb > 0 (e.g. lb = 1, ub = 0).
+        const bool lb_le_ub = [&] {
+            if (L.lb.k == Operand::K::Imm) return L.lb.imm == 0;
+            if (L.ub.k != Operand::K::Val || L.lb.k != Operand::K::Val) return false;
+            const WValue& u = P.values[size_t(L.ub.id)];
+            if (u.def < 0) return false;
+            const SStmt& d = P.stmts[size_t(u.def)];
+            return d.op == Op::IAdd && !d.args.empty() && d.args[0].k == Operand::K::Val && d.args[0].id == L.lb.id;
+        }();
+        if (divisible(L) && L.ub.k == Operand::K::Val && lb_le_ub) {
             for (const auto& [r, p] : c.cursor) cont_[{r, L.ub.id}] = p;
         }
         (void)outer;

@@ -30,6 +30,7 @@
 #include "jot_tcb.hpp"
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cmath>
 #include <cstdint>
@@ -37,6 +38,7 @@
 #include <expected>
 #include <format>
 #include <functional>
+#include <limits>
 #include <malloc.h>
 #include <optional>
 #include <span>
@@ -1200,18 +1202,24 @@ private:
 // =====================================================================================
 // Calls ANY template-free `uop.lower(wave_ssa)` unit from C++ without a bespoke wrapper. The gate is
 // driven by the unit's own IrContract (verify_ir of the exact IR the certificate is bound to):
-//   0. unit loaded; contract.ir_hash == unit.ir_hash() (the contract describes THIS unit); lowering is
-//      wave_ssa (no hand-written template ABI), no spill frame, no sealed index / csr_ptr regions
-//      (those are only constructible through SealedCsrMatrix and its dedicated gate)
+//   0. unit loaded; contract.ir_hash == unit.ir_hash() (the contract describes THIS unit); contract_mac
+//      authenticates every field the gate trusts (HMAC-SHA256 under a per-process key, minted only by
+//      verify_ir: an edited len_expr / disjoint_pairs / ... copy is refused); lowering is wave_ssa (no
+//      hand-written template ABI), no spill frame, no sealed index / csr_ptr regions (those are only
+//      constructible through SealedCsrMatrix and its dedicated gate)
 //   1. args.size() == contract.params.size() <= 7; every arg kind matches its @axiom type (scalar class
 //      and value range for the declared width, read-only vs mutable region, element byte size)
 //   2. every non-empty region: non-NULL, address % proof.align == 0 (and % the caller's claimed
 //      alignment), count >= the evaluated region<T, Len> length, elem_size * count without 64-bit
 //      overflow or address-space wrap
 //   3. pairwise byte-disjointness of every req region.disjoint(a, b) pair
-//   4. MXCSR FTZ = DAZ = 0 when fp.mode(.., ftz_daz=off)
+//   4. MXCSR FTZ = DAZ = 0 when fp.mode(.., ftz_daz=off); FP units (f32 / f64 result, parameter or region
+//      element) also need round-to-nearest-even and all six SIMD exceptions masked
 //   5. KernelCtx{&kRodata, arg[i] = raw}, rcx / rdx / r8 from abi.reg_graph in(...), r9 = &ctx (or
 //      &kRodata for in(rodata=>r9) units), lfence, call through the trampoline of contract.ret_type.
+//   6. egress (ffi.egress_gate): a gamma_f32 / gamma_f64 relative-error postcondition holds only without
+//      overflow / underflow: a non-finite or subnormal result is refused in O(1); a zero l2 norm is
+//      accepted only if every input element is zero (cold-path scan).
 struct GenericArg {
     enum class Kind : uint8_t { ScalarU64, ScalarI64, ScalarF32, ScalarF64, ScalarBool, RegionRO, RegionMut };
     Kind kind = Kind::ScalarU64;
@@ -1251,57 +1259,28 @@ using GenericGprFn = uint64_t (*)(uint64_t, uint64_t, uint64_t, const void*);
 using GenericF32Fn = float (*)(uint64_t, uint64_t, uint64_t, const void*);
 using GenericF64Fn = double (*)(uint64_t, uint64_t, uint64_t, const void*);
 
-// Evaluates a region length expression over the unit's scalar arguments: a '+'-sum of terms, each a
-// '*'-product of canonical decimal literals and unsigned / non-negative integer parameters. Anything
-// else (unknown identifiers, '-', '/', parentheses) is not evaluable: the gate fails closed.
-inline std::optional<uint64_t> eval_len(std::string_view e, const IrContract& c, std::span<const GenericArg> args) {
-    auto trim = [](std::string_view s) {
-        while (!s.empty() && s.front() == ' ') s.remove_prefix(1);
-        while (!s.empty() && s.back() == ' ') s.remove_suffix(1);
-        return s;
-    };
-    auto atom = [&](std::string_view a) -> std::optional<uint64_t> {
-        a = trim(a);
-        if (a.empty()) return std::nullopt;
-        if (a.front() >= '0' && a.front() <= '9') {
-            if (a.size() > 18 || (a.size() > 1 && a.front() == '0')) return std::nullopt;
-            uint64_t v = 0;
-            for (char ch : a) {
-                if (ch < '0' || ch > '9') return std::nullopt;
-                v = v * 10 + uint64_t(ch - '0');
-            }
-            return v;
-        }
-        for (size_t i = 0; i < c.params.size(); ++i) {
-            const auto& p = c.params[i];
-            if (p.name != a || p.is_region || !scalar_is_int(p.scalar)) continue;
-            if (scalar_signed(p.scalar) && int64_t(args[i].raw) < 0) return std::nullopt;
-            return args[i].raw;
-        }
-        return std::nullopt;
-    };
+// Evaluates a region length expression: a '+'-sum of terms, each a '*'-product of canonical decimal literals
+// and unsigned / non-negative integer parameters, precompiled once per authenticated contract (ContractPlan).
+// Anything else (unknown identifiers, '-', '/', parentheses), a negative signed parameter or a 64-bit
+// overflow (left-to-right products) is not evaluable: the gate fails closed.
+inline std::optional<uint64_t> eval_plan_len(const ContractPlan::Len& L, std::span<const GenericArg> args) {
+    if (!L.ok) return std::nullopt;
     uint64_t sum = 0;
-    size_t pos = 0;
-    while (pos <= e.size()) {
-        size_t plus = e.find('+', pos);
-        if (plus == std::string_view::npos) plus = e.size();
-        const std::string_view term = e.substr(pos, plus - pos);
+    for (const auto& term : L.terms) {
         uint64_t prod = 1;
-        size_t tp = 0;
-        while (tp <= term.size()) {
-            size_t star = term.find('*', tp);
-            if (star == std::string_view::npos) star = term.size();
-            auto v = atom(term.substr(tp, star - tp));
-            if (!v) return std::nullopt;
-            auto m = mul_u64(prod, *v);
+        for (const ContractPlan::Atom& a : term) {
+            uint64_t v = a.lit;
+            if (a.arg >= 0) {
+                v = args[size_t(a.arg)].raw;
+                if (a.sgn && int64_t(v) < 0) return std::nullopt;
+            }
+            auto m = mul_u64(prod, v);
             if (!m) return std::nullopt;
             prod = *m;
-            tp = star + 1;
         }
         auto s2 = add_u64(sum, prod);
         if (!s2) return std::nullopt;
         sum = *s2;
-        pos = plus + 1;
     }
     return sum;
 }
@@ -1338,12 +1317,15 @@ inline std::expected<GenericResult, std::string> ffi_call_wave_generic(const Exe
     if (unit.ir_hash() == Digest{} || contract.ir_hash != unit.ir_hash()) {
         return fail("IrContract is not derived from the IR this unit's certificate is bound to");
     }
-    if (contract.lowering != "wave_ssa" || !contract.uop_template.empty()) {
-        return fail("only template-free uop.lower(wave_ssa) units use the generic KernelCtx ABI");
-    }
+    // Every field below (params, lengths, disjointness, fp.mode, result type, register binding) is
+    // trusted only if verify_ir() in this process minted exactly these values.
+    const ContractPlan* plan = contract_minted(contract);
+    if (!plan) return fail("IrContract MAC does not authenticate its fields (not minted by verify_ir)");
+    // (string-valued fields are pre-decoded in the authenticated plan, equal to the presented contract)
+    if (!plan->wave_ssa) return fail("only template-free uop.lower(wave_ssa) units use the generic KernelCtx ABI");
     if (contract.has_spill_frame) return fail("spill-frame units have a dedicated context ABI");
-    const bool ret_void = contract.ret_type == "void";
-    const auto ret_scalar = parse_scalar(contract.ret_type);
+    const bool ret_void = plan->ret_void;
+    const auto ret_scalar = plan->ret_scalar;
     if (!ret_void && !ret_scalar) return fail(std::format("unsupported result type '{}'", contract.ret_type));
 
     // ---- 1. arity and per-argument kind / width ------------------------------------------
@@ -1392,13 +1374,14 @@ inline std::expected<GenericResult, std::string> ffi_call_wave_generic(const Exe
     }
 
     // ---- 2. regions: non-NULL, alignment, length, no overflow / wrap ------------------------
-    std::vector<uint64_t> bytes(args.size(), 0);
+    std::array<uint64_t, abi::kKernelCtxMaxArgs> bytes{}, lens{};  // arity <= 7 checked above: no heap allocation
     for (size_t i = 0; i < args.size(); ++i) {
         const auto& p = contract.params[i];
         if (!p.is_region) continue;
         const GenericArg& a = args[i];
-        const auto len = eval_len(p.len_expr, contract, args);
+        const auto len = eval_plan_len(plan->len[i], args);
         if (!len) return fail(std::format("length '{}' of '{}' is not evaluable from the scalar arguments", p.len_expr, p.name));
+        lens[i] = *len;
         if (a.count < *len) return fail(std::format("'{}' has {} elements, but the unit accesses {}", p.name, a.count, *len));
         const auto nb = mul_u64(a.elem_size, a.count);
         if (!nb) return fail(std::format("'{}': elem_size * count overflows 64 bits", p.name));
@@ -1413,20 +1396,24 @@ inline std::expected<GenericResult, std::string> ffi_call_wave_generic(const Exe
     }
 
     // ---- 3. req region.disjoint(a, b) ------------------------------------------------------
-    for (const auto& [x, y] : contract.disjoint_pairs) {
-        size_t ix = args.size(), iy = args.size();
-        for (size_t i = 0; i < args.size(); ++i) {
-            if (contract.params[i].name == x) ix = i;
-            if (contract.params[i].name == y) iy = i;
-        }
-        if (ix == args.size() || iy == args.size()) return fail(std::format("region.disjoint({}, {}) names no parameter", x, y));
+    for (size_t d = 0; d < plan->disjoint.size(); ++d) {
+        const auto [jx, jy] = plan->disjoint[d];
+        const auto& [x, y] = plan->disjoint_names[d];
+        if (jx < 0 || jy < 0) return fail(std::format("region.disjoint({}, {}) names no parameter", x, y));
+        const size_t ix = size_t(jx), iy = size_t(jy);
         const void* px = reinterpret_cast<const void*>(uintptr_t(args[ix].raw));
         const void* py = reinterpret_cast<const void*>(uintptr_t(args[iy].raw));
         if (!disjoint_bytes(px, bytes[ix], py, bytes[iy])) return fail(std::format("region.disjoint({}, {}) violated", x, y));
     }
 
-    // ---- 4. fp.mode ftz_daz=off -------------------------------------------------------------
-    if (contract.ftz_daz == "off" && !mxcsr_ftz_daz_off()) return std::unexpected(std::string(kFtzDazRejected));
+    // ---- 4. MXCSR: fp.mode ftz_daz=off; FP units also need round-to-nearest-even and every SIMD
+    //         exception masked (the IEEE-754 / gamma error model of the proofs, no #XM traps) -------
+    const unsigned csr = _mm_getcsr();
+    if (plan->ftz_daz_off && (csr & 0x8040u) != 0) return std::unexpected(std::string(kFtzDazRejected));
+    if (contract.fp_unit) {
+        if ((csr & 0x6000u) != 0) return fail(std::format("MXCSR rounding control {} is not round-to-nearest-even", (csr >> 13) & 3u));
+        if ((csr & 0x1F80u) != 0x1F80u) return fail(std::format("MXCSR exception masks 0x{:x} leave SIMD FP exceptions unmasked", (csr >> 7) & 0x3Fu));
+    }
 
     // ---- 5. registers + context, lfence, call ---------------------------------------------------
     if (contract.ctx_gpr >= 0 && contract.ctx_gpr != 9) return fail("abi.reg_graph binds ctx to a register other than r9");
@@ -1459,6 +1446,36 @@ inline std::expected<GenericResult, std::string> ffi_call_wave_generic(const Exe
         out.xmm0_bits = std::bit_cast<uint64_t>(unit.entry<GenericF64Fn>()(reg[0], reg[1], reg[2], r9));
     } else {
         out.gpr_bits = normalize_gpr(unit.entry<GenericGprFn>()(reg[0], reg[1], reg[2], r9), *ret_scalar);
+    }
+
+    // ---- 6. egress: a Higham gamma_f32 / gamma_f64 relative-error postcondition holds only inside
+    //         the no-overflow / no-underflow domain of the standard model. O(1) on the result; the
+    //         input scan runs only on the rare zero-norm cold path. ----------------------------------
+    if (contract.has_higham_gamma && ret_scalar && scalar_is_float(*ret_scalar)) {
+        const bool f64 = *ret_scalar == ScalarTy::F64;
+        const double res = f64 ? std::bit_cast<double>(out.xmm0_bits) : double(std::bit_cast<float>(uint32_t(out.xmm0_bits)));
+        const double tiny = f64 ? std::numeric_limits<double>::min() : double(std::numeric_limits<float>::min());
+        if (!std::isfinite(res)) return std::unexpected(std::string("ffi.egress_gate: non-finite result outside Higham domain"));
+        if (res != 0.0 && std::abs(res) < tiny) {
+            return std::unexpected(std::string("ffi.egress_gate: subnormal result outside Higham relative-error domain"));
+        }
+        if (res == 0.0 && contract.is_norm_l2) [[unlikely]] {
+            // A zero l2 norm is exact only if every input element is zero: otherwise a square underflowed.
+            for (size_t i = 0; i < args.size(); ++i) {
+                const auto& p = contract.params[i];
+                if (!p.is_region || lens[i] == 0) continue;
+                const void* base = reinterpret_cast<const void*>(uintptr_t(args[i].raw));
+                bool nonzero = false;
+                if (p.elem_type == "f64") {
+                    const double* v = static_cast<const double*>(base);
+                    for (uint64_t j = 0; j < lens[i] && !nonzero; ++j) nonzero = v[j] != 0.0;
+                } else if (p.elem_type == "f32") {
+                    const float* v = static_cast<const float*>(base);
+                    for (uint64_t j = 0; j < lens[i] && !nonzero; ++j) nonzero = v[j] != 0.0f;
+                }
+                if (nonzero) return std::unexpected(std::string("ffi.egress_gate: intermediate underflow in norm_l2"));
+            }
+        }
     }
     return out;
 }

@@ -52,12 +52,17 @@
 #include "jot_types.hpp"
 
 #include <algorithm>
+#include <array>
 #include <bit>
+#include <chrono>
 #include <cstdint>
+#include <cstring>
 #include <expected>
 #include <format>
 #include <map>
+#include <memory>
 #include <optional>
+#include <random>
 #include <set>
 #include <span>
 #include <string>
@@ -121,6 +126,14 @@ struct IrContract {
     int8_t ctx_gpr = -1;             // abi.reg_graph in(ctx=>reg)
     int8_t rodata_gpr = -1;          // abi.reg_graph in(rodata=>reg)
     Digest ir_hash{};                // merkle_root of the IR this contract was derived from
+    // ---- Phase 2.1 egress: Higham relative-error postconditions --------------------------------
+    bool has_higham_gamma = false;   // an ensures clause carries a gamma_f32 / gamma_f64 relative bound
+    bool is_norm_l2 = false;         // ... over sqrt_real(sum_real(.. * ..)) (an l2 norm: sum of squares)
+    bool fp_unit = false;            // f32 / f64 result, parameter or region element (MXCSR-sensitive)
+    // Process-private authenticator (HMAC-SHA256 under a per-process random key) over every field
+    // ffi_call_wave_generic trusts. Minted only by verify_ir() for a contract that passed; a copied
+    // contract whose params / disjoint_pairs / ... were edited carries no valid contract_mac.
+    Digest contract_mac{};
 };
 
 // Win64 callee-saved GPRs a spill frame may save (rsp is never one of them).
@@ -145,6 +158,240 @@ struct IrCheckResult {
     IrContract contract;
     std::vector<Diagnostic> diagnostics;
 };
+
+namespace contract_detail {
+
+// 256-bit key drawn once per process (std::random_device mixed with clocks and ASLR addresses).
+inline const Digest& contract_key() {
+    static const Digest key = [] {
+        Sha256 h;
+        h.update("JOT-CONTRACT-KEY/1");
+        std::random_device rd;
+        for (int i = 0; i < 16; ++i) h.update_u32(rd());
+        int stack_probe = 0;
+        const auto heap_probe = std::make_unique<int>(0);
+        h.update_u64(uint64_t(std::chrono::steady_clock::now().time_since_epoch().count()));
+        h.update_u64(uint64_t(std::chrono::system_clock::now().time_since_epoch().count()));
+        h.update_u64(uint64_t(reinterpret_cast<uintptr_t>(&stack_probe)));
+        h.update_u64(uint64_t(reinterpret_cast<uintptr_t>(heap_probe.get())));
+        h.update_u64(uint64_t(reinterpret_cast<uintptr_t>(&contract_key)));
+        return h.finish();
+    }();
+    return key;
+}
+
+// Every field the generic FFI gate trusts, length-prefixed (unambiguous).
+inline void absorb_contract(Sha256& h, const IrContract& c) {
+    auto str = [&](std::string_view v) {
+        h.update_u64(v.size());
+        h.update(v);
+    };
+    str("JOT-CONTRACT/1");
+    h.update(c.ir_hash);
+    str(c.ret_type);
+    str(c.ftz_daz);
+    str(c.fp_mode);
+    str(c.lowering);
+    str(c.uop_template);
+    h.update_u8(c.has_spill_frame ? 1 : 0);
+    h.update_u8(uint8_t(c.ctx_gpr));
+    h.update_u8(uint8_t(c.rodata_gpr));
+    h.update_u64(c.params.size());
+    for (const auto& p : c.params) {
+        str(p.name);
+        h.update_u8(uint8_t((p.is_region ? 1 : 0) | (p.is_mut ? 2 : 0) | (p.is_sealed ? 4 : 0) | (p.is_index ? 8 : 0)));
+        h.update_u8(uint8_t(p.scalar));
+        str(p.elem_type);
+        h.update_u64(p.elem_size);
+        h.update_u64(p.elem_align);
+        h.update_u32(p.req_align);
+        str(p.len_expr);
+        h.update_u8(uint8_t(p.in_gpr));
+    }
+    h.update_u64(c.disjoint_pairs.size());
+    for (const auto& [a, b] : c.disjoint_pairs) {
+        str(a);
+        str(b);
+    }
+    h.update_u8(uint8_t((c.has_higham_gamma ? 1 : 0) | (c.is_norm_l2 ? 2 : 0) | (c.fp_unit ? 4 : 0)));
+}
+
+// HMAC-SHA256(contract_key, absorb_contract(c)).
+inline Digest compute_mac(const IrContract& c) {
+    std::array<uint8_t, 64> ipad{}, opad{};
+    const Digest& k = contract_key();
+    for (size_t i = 0; i < 64; ++i) {
+        const uint8_t b = i < k.size() ? k[i] : 0;
+        ipad[i] = uint8_t(b ^ 0x36);
+        opad[i] = uint8_t(b ^ 0x5c);
+    }
+    Sha256 inner;
+    inner.update(ipad);
+    absorb_contract(inner, c);
+    const Digest d = inner.finish();
+    Sha256 outer;
+    outer.update(opad);
+    outer.update(d);
+    return outer.finish();
+}
+
+// Field-wise equality over exactly the fields absorb_contract() authenticates (hot path of the generic gate:
+// scalar fields first, short strings compared size-first without a call for the empty ones).
+inline bool same_str(const std::string& a, const std::string& b) noexcept {
+    const size_t n = a.size();
+    return n == b.size() && (n == 0 || std::memcmp(a.data(), b.data(), n) == 0);
+}
+inline bool same_authenticated_fields(const IrContract& a, const IrContract& b) {
+    if (a.ir_hash != b.ir_hash || a.params.size() != b.params.size() || a.has_spill_frame != b.has_spill_frame ||
+        a.ctx_gpr != b.ctx_gpr || a.rodata_gpr != b.rodata_gpr || a.has_higham_gamma != b.has_higham_gamma ||
+        a.is_norm_l2 != b.is_norm_l2 || a.fp_unit != b.fp_unit || a.disjoint_pairs.size() != b.disjoint_pairs.size()) {
+        return false;
+    }
+    for (size_t i = 0; i < a.params.size(); ++i) {
+        const auto &p = a.params[i], &q = b.params[i];
+        if (p.is_region != q.is_region || p.is_mut != q.is_mut || p.is_sealed != q.is_sealed || p.is_index != q.is_index ||
+            p.scalar != q.scalar || p.elem_size != q.elem_size || p.elem_align != q.elem_align || p.req_align != q.req_align ||
+            p.in_gpr != q.in_gpr || !same_str(p.name, q.name) || !same_str(p.elem_type, q.elem_type) || !same_str(p.len_expr, q.len_expr)) {
+            return false;
+        }
+    }
+    if (!same_str(a.ret_type, b.ret_type) || !same_str(a.ftz_daz, b.ftz_daz) || !same_str(a.fp_mode, b.fp_mode) ||
+        !same_str(a.lowering, b.lowering) || !same_str(a.uop_template, b.uop_template)) {
+        return false;
+    }
+    for (auto x = a.disjoint_pairs.begin(), y = b.disjoint_pairs.begin(); x != a.disjoint_pairs.end(); ++x, ++y) {
+        if (!same_str(x->first, y->first) || !same_str(x->second, y->second)) return false;
+    }
+    return true;
+}
+
+}  // namespace contract_detail
+
+// Stamps a contract derived by verify_ir() in this process.
+inline void mint_contract(IrContract& c) { c.contract_mac = contract_detail::compute_mac(c); }
+
+// Gate plan of an authenticated contract, precompiled once when its MAC is first verified: every region
+// length expression as a '+'-sum of '*'-products of literals / scalar argument indices (the grammar the
+// generic gate evaluates), and every req region.disjoint pair as parameter indices.
+struct ContractPlan {
+    struct Atom {
+        uint64_t lit = 0;
+        int8_t arg = -1;       // >= 0: the scalar argument with this index (non-negative integer parameter)
+        bool sgn = false;      // signed parameter: a negative value is not a length
+    };
+    struct Len {
+        bool ok = false;                       // false: not evaluable from the scalar arguments
+        std::vector<std::vector<Atom>> terms;  // sum of products
+    };
+    std::vector<Len> len;                      // per parameter (regions only)
+    std::vector<std::pair<int, int>> disjoint; // parameter indices (-1: names no parameter)
+    std::vector<std::pair<std::string, std::string>> disjoint_names;
+    bool wave_ssa = false;                // lowering == wave_ssa and no uop.template
+    bool ret_void = false;                // ret_type == void
+    std::optional<ScalarTy> ret_scalar;   // parse_scalar(ret_type)
+    bool ftz_daz_off = false;             // fp.mode(.., ftz_daz=off)
+};
+
+namespace contract_detail {
+
+inline ContractPlan make_plan(const IrContract& c) {
+    ContractPlan P;
+    auto trim = [](std::string_view s) {
+        while (!s.empty() && s.front() == ' ') s.remove_prefix(1);
+        while (!s.empty() && s.back() == ' ') s.remove_suffix(1);
+        return s;
+    };
+    auto atom = [&](std::string_view a) -> std::optional<ContractPlan::Atom> {
+        a = trim(a);
+        if (a.empty()) return std::nullopt;
+        if (a.front() >= '0' && a.front() <= '9') {
+            if (a.size() > 18 || (a.size() > 1 && a.front() == '0')) return std::nullopt;
+            uint64_t v = 0;
+            for (char ch : a) {
+                if (ch < '0' || ch > '9') return std::nullopt;
+                v = v * 10 + uint64_t(ch - '0');
+            }
+            return ContractPlan::Atom{v, -1, false};
+        }
+        for (size_t i = 0; i < c.params.size(); ++i) {
+            const auto& p = c.params[i];
+            if (p.name != a || p.is_region || !scalar_is_int(p.scalar)) continue;
+            return ContractPlan::Atom{0, int8_t(i), scalar_signed(p.scalar)};
+        }
+        return std::nullopt;
+    };
+    P.len.resize(c.params.size());
+    for (size_t i = 0; i < c.params.size(); ++i) {
+        if (!c.params[i].is_region) continue;
+        const std::string_view e = c.params[i].len_expr;
+        ContractPlan::Len L;
+        L.ok = true;
+        size_t pos = 0;
+        while (L.ok && pos <= e.size()) {
+            size_t plus = e.find('+', pos);
+            if (plus == std::string_view::npos) plus = e.size();
+            const std::string_view term = e.substr(pos, plus - pos);
+            std::vector<ContractPlan::Atom> prod;
+            size_t tp = 0;
+            while (tp <= term.size()) {
+                size_t star = term.find('*', tp);
+                if (star == std::string_view::npos) star = term.size();
+                auto v = atom(term.substr(tp, star - tp));
+                if (!v) {
+                    L.ok = false;
+                    break;
+                }
+                prod.push_back(*v);
+                tp = star + 1;
+            }
+            L.terms.push_back(std::move(prod));
+            pos = plus + 1;
+        }
+        P.len[i] = std::move(L);
+    }
+    for (const auto& [x, y] : c.disjoint_pairs) {
+        int ix = -1, iy = -1;
+        for (size_t i = 0; i < c.params.size(); ++i) {
+            if (c.params[i].name == x) ix = int(i);
+            if (c.params[i].name == y) iy = int(i);
+        }
+        P.disjoint.emplace_back(ix, iy);
+        P.disjoint_names.emplace_back(x, y);
+    }
+    P.wave_ssa = c.lowering == "wave_ssa" && c.uop_template.empty();
+    P.ret_void = c.ret_type == "void";
+    P.ret_scalar = parse_scalar(c.ret_type);
+    P.ftz_daz_off = c.ftz_daz == "off";
+    return P;
+}
+
+}  // namespace contract_detail
+
+// Returns the gate plan iff verify_ir() in this process minted exactly these authenticated fields (nullptr
+// otherwise). A small per-thread memo of contracts whose MAC was recomputed keeps the generic gate's hot
+// path free of SHA-256: a hit requires the presented MAC AND every authenticated field to equal an entry
+// that passed the full HMAC check (so any edit falls through to the recomputation and fails).
+inline const ContractPlan* contract_minted(const IrContract& c) {
+    struct Memo {
+        Digest mac{};
+        std::unique_ptr<IrContract> snapshot;
+        ContractPlan plan;
+    };
+    thread_local std::array<Memo, 8> memo{};
+    thread_local size_t next = 0;
+    for (const Memo& m : memo) {
+        if (m.snapshot && m.mac == c.contract_mac && contract_detail::same_authenticated_fields(*m.snapshot, c)) return &m.plan;
+    }
+    const Digest want = contract_detail::compute_mac(c);
+    uint8_t diff = 0;
+    for (size_t i = 0; i < want.size(); ++i) diff = uint8_t(diff | (want[i] ^ c.contract_mac[i]));
+    if (diff != 0) return nullptr;
+    Memo& slot = memo[next++ % memo.size()];
+    slot.mac = want;
+    slot.snapshot = std::make_unique<IrContract>(c);
+    slot.plan = contract_detail::make_plan(c);
+    return &slot.plan;
+}
 
 namespace tcb_detail {
 
@@ -635,10 +882,43 @@ inline IrCheckResult verify_ir(const UnitIR& ir) {
         for (auto& ps : PS) ps.is_sealed = ps.is_region && is_sealed(ps.name);
         // Generalized alignment floor (PHASE_2_1_SPEC 1.3): unsealed dense f32 regions keep the ymm
         // vmovaps contract (>= 32); every other region needs a power of two >= alignof(element).
+        // A uop.lower(wave_ssa) unit that touches an f32 region ONLY through exact-width scalar
+        // accesses (load.scalar / store.scalar) needs just the natural 4-byte alignment. Any other
+        // use (load.vec, store.vec, masked, gather, tiles, templates, ...) keeps the ymm floor.
+        const bool wave_ssa_unit = [&] {
+            const Directive* si = ir.find("silicon");
+            if (!si) return false;
+            return std::any_of(si->body.begin(), si->body.end(), [](const Stmt& s) { return s.head == "uop.lower(wave_ssa)"; });
+        }();
+        auto scalar_only = [&](const std::string& n) {
+            const Directive* w = ir.find("wave");
+            if (!wave_ssa_unit || !w) return false;
+            auto ident = [](char ch) { return std::isalnum(static_cast<unsigned char>(ch)) || ch == '_' || ch == '%'; };
+            bool ok = true, used = false;
+            auto walk = [&](auto&& self, const std::vector<Stmt>& body) -> void {
+                for (const Stmt& s : body) {
+                    const std::string& h = s.head;
+                    for (size_t p = h.find(n); p != std::string::npos; p = h.find(n, p + 1)) {
+                        if ((p > 0 && ident(h[p - 1])) || (p + n.size() < h.size() && ident(h[p + n.size()]))) continue;
+                        used = true;
+                        // The occurrence must be the first argument of load.scalar<..>( / store.scalar<..>( / store.scalar(.
+                        const size_t open = p > 0 ? p - 1 : std::string::npos;
+                        if (open == std::string::npos || h[open] != '(') { ok = false; continue; }
+                        size_t b = open;
+                        while (b > 0 && (ident(h[b - 1]) || h[b - 1] == '.' || h[b - 1] == '<' || h[b - 1] == '>' || h[b - 1] == ',')) --b;
+                        const std::string_view op = std::string_view(h).substr(b, open - b);
+                        if (!(op.starts_with("load.scalar<") || op.starts_with("store.scalar<") || op == "store.scalar")) ok = false;
+                    }
+                    if (s.has_block) self(self, s.body);
+                }
+            };
+            walk(walk, w->body);
+            return ok && used;
+        };
         auto align_floor = [&](const std::string& n) -> uint64_t {
             const IrContract::IrParamSpec* ps = param_of(n);
             if (!ps) return 32;
-            if (ps->elem_type == "f32" && !ps->is_sealed) return 32;
+            if (ps->elem_type == "f32" && !ps->is_sealed) return scalar_only(n) ? 4 : 32;
             return std::max<uint64_t>(1, ps->elem_align);
         };
         for (const std::string& n : needs_seal) {
@@ -666,6 +946,10 @@ inline IrCheckResult verify_ir(const UnitIR& ir) {
             } else if (starts_with(s.head, "ensures ")) {
                 if (trim(std::string_view(s.head).substr(8)).empty()) add("ir.ensures", where, "empty postcondition");
                 else ++ensures;
+                if (s.head.find("gamma_f64(") != std::string::npos || s.head.find("gamma_f32(") != std::string::npos) {
+                    res.contract.has_higham_gamma = true;
+                    if (s.head.find("sqrt_real(sum_real(") != std::string::npos) res.contract.is_norm_l2 = true;
+                }
             } else if (starts_with(s.head, "req ")) {
                 auto c = parse_call(std::string_view(s.head).substr(4));
                 if (!c) {
@@ -947,7 +1231,16 @@ inline IrCheckResult verify_ir(const UnitIR& ir) {
         if (align != 1) add("ir.dsb_align_missing", "@silicon", "exactly one code.dsb_align(...) is required");
     }
 
+    {
+        IrContract& c = res.contract;
+        const auto rs = parse_scalar(c.ret_type);
+        c.fp_unit = c.has_higham_gamma || (rs && scalar_is_float(*rs));
+        for (const auto& p : c.params) {
+            c.fp_unit = c.fp_unit || (p.is_region ? c.types.has_float(p.elem_type) : scalar_is_float(p.scalar));
+        }
+    }
     res.ok = D.empty();
+    if (res.ok) mint_contract(res.contract);
     return res;
 }
 

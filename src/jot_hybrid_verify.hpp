@@ -63,8 +63,14 @@
 //       roundoff does not match the unit's arithmetic); depth rules for f64 / v<4,f64> (reduce.add +2),
 //       fsqrt / fdiv / casts / select.scalar, exact integer ops (0 roundings); sqrt_real(sum_real(..))
 //       sinks; strict_ieee scalar accumulators under unroll(U) proven ONE serial machine chain; strict
-//       fold_seq / struct-field forall contracts proven by canonical term isomorphism (iso::).
-//     * Tier 2: qword tail masks (vpmovsxdq + vpbroadcastq + vpcmpgtq; lane < rem for rem 0..4), v<4,f64>
+//       fold_seq / struct-field forall contracts proven by canonical term isomorphism (iso::), only in the exact
+//       `result == fold_seq(..)` shape; gamma budgets bound to the unit's pipe<W=..>, with k u < 1 (Higham's
+//       positive denominator) and no literal zero factor; sum_real contracts restate their summand on the error
+//       side and every @wave summand is the contract's P x Q product (summand isomorphism); a machine-code
+//       dataflow binding checks FMA multiplicands (P load x Q load), struct field stores (own fields only),
+//       setcc predicates, GPR xor / or and vsqrt against the @wave program.
+//     * Tier 2: qword tail masks (vpmovsxdq + vpbroadcastq + vpcmpgtq; lane < rem for rem 0..4, operands bound to
+//       vpbroadcastq(rem) > a distinct vpmovsxdq(iota) register), v<4,f64>
 //       reduction windows ((v0+v2)+(v1+v3)) and vaddpd partial-sum combines, step-1 unroll partitions,
 //       composite accesses idx*es + off + w <= len*es without wrap for any element size.
 //     * Tier 3: binary64 lane semantics (pd / sd arithmetic, vsqrtsd, vshufpd, FMA pd / sd, vblendvpd,
@@ -142,8 +148,9 @@ struct HybridVerifyReport {
 
 // Bumped whenever an obligation is added or changed: part of the proof-cache key.
 inline constexpr std::string_view kHybridVerifierSchema =
-    "JOT-HYBRID/5 types=layout(struct,enum) tier1=depth+monoid+iso+asym-gamma(f32,f64)+fold-iso+serial-chain "
-    "tier2=aig-cdcl/2+access(field-bytes)+combine(ps,pd)+mask(d,q)+reduce(ps,pd) "
+    "JOT-HYBRID/5 types=layout(struct,enum) tier1=depth+monoid+iso+asym-gamma(f32,f64,pipe-W,ku<1,no-zero-factor)+fold-iso(exact)"
+    "+summand-iso+mc-binding(fma,field-store,setcc,xor-or,vsqrt)+serial-chain "
+    "tier2=aig-cdcl/2+access(field-bytes)+combine(ps,pd)+mask(d,q,operands)+reduce(ps,pd) "
     "tier3=cfg+rank-zf-itv+zt-ai(f64,q-mask)+bounded-rw-cov/3(padding) "
     "gemm6x16=frame+acc-depth/bv-ctx-panel-crow/rank-partition+emu-oracle "
     "axpy-aot-nt=contract+fma-iso+sfence/bv-ctx-cursor-align-regime-prefetch/emu-oracle-3regime+nt-fence report=bound(ir,code,cert)";
@@ -2075,6 +2082,129 @@ inline void tier1_sum_shape(const UnitModel& M, const std::map<std::string, Def,
     }
 }
 
+// ---- Phase 2.1: sum_real contract shape + summand isomorphism (dot / norm units) ---------------------------------
+// `abs(real(result) - sum_real(i in 0..N: S)) <= gamma(D) * sum_real(i in 0..N: abs(S))` or
+// `abs(real(result) - sqrt_real(sum_real(i in 0..N: S))) <= gamma(D) * sqrt_real(sum_real(i in 0..N: S))`:
+// the error side must restate the SAME summand S (abs(S) / the same norm), and for a product summand
+// S = real(P[i]) * real(Q[i]) every @wave summand (ffma factors on an accumulation, or fadd addends) must be
+// exactly a P x Q product of region loads.
+inline void tier1_summand_iso(const UnitModel& M, const std::map<std::string, Def, std::less<>>& defs, TierReport& R) {
+    auto closing = [](std::string_view e, size_t open) -> size_t {  // index of the ')' matching e[open] == '('
+        int depth = 0;
+        for (size_t i = open; i < e.size(); ++i) {
+            if (e[i] == '(') ++depth;
+            if (e[i] == ')' && --depth == 0) return i;
+        }
+        return std::string_view::npos;
+    };
+    for (const std::string& e : M.ensures) {
+        if (!e.starts_with("abs(real(result) - ") || e.find("gamma_f") == std::string::npos) continue;
+        auto bad = [&](std::string msg) { fail(R, "tier1.contract_shape", "@axiom ensures", std::move(msg)); };
+        const size_t abs_end = closing(e, 3);
+        if (abs_end == std::string::npos || !std::string_view(e).substr(abs_end).starts_with(") <= gamma_f")) {
+            bad(std::format("'{}' is not 'abs(real(result) - X) <= gamma_fNN(D) * Y'", e));
+            continue;
+        }
+        const std::string X = e.substr(19, abs_end - 19);
+        const size_t gopen = abs_end + 14;  // '(' of gamma_fNN(
+        const size_t gend = gopen < e.size() && e[gopen] == '(' ? closing(e, gopen) : std::string::npos;
+        if (gend == std::string::npos || !std::string_view(e).substr(gend).starts_with(") * ")) {
+            bad(std::format("'{}': the error bound must be gamma_fNN(D) * Y", e));
+            continue;
+        }
+        const std::string Y = e.substr(gend + 4);
+        const bool sqrt_form = X.starts_with("sqrt_real(");
+        const std::string sum = sqrt_form ? (X.ends_with(")") ? X.substr(10, X.size() - 11) : std::string{}) : X;
+        const std::string pre = "sum_real(i in 0.." + M.trip_name() + ": ";
+        if (!sum.starts_with(pre) || !sum.ends_with(")") || closing(sum, 8) != sum.size() - 1) {
+            bad(std::format("'{}' is not sum_real(i in 0..{}: S)", sum, M.trip_name()));
+            continue;
+        }
+        const std::string S = sum.substr(pre.size(), sum.size() - pre.size() - 1);
+        const std::string want_y = sqrt_form ? X : pre + "abs(" + S + "))";
+        if (Y != want_y) {
+            bad(std::format("error side '{}' does not restate the summand of '{}' (expected '{}')", Y, X, want_y));
+            continue;
+        }
+        // product summand real(P[i]) * real(Q[i])
+        const size_t mul = S.find(") * real(");
+        if (!S.starts_with("real(") || mul == std::string::npos || !S.ends_with("[i])")) continue;  // other summands: shape only
+        const std::string P = S.substr(5, mul + 1 - 5), Q = S.substr(mul + 9, S.size() - mul - 10);
+        auto region_of = [](const std::string& t) -> std::string {
+            return t.size() > 3 && t.ends_with("[i]") ? t.substr(0, t.size() - 3) : std::string{};
+        };
+        const std::string rp = region_of(P), rq = region_of(Q);
+        if (rp.empty() || rq.empty() || M.param_index(rp) < 0 || M.param_index(rq) < 0) continue;
+        if (sqrt_form && rp != rq) {
+            bad(std::format("sqrt_real(sum_real(..)) norm contract with a non-square summand '{}'", S));
+            continue;
+        }
+        // accumulation chains: fp loop iters / results and values derived through fadd / ffma(addend) / reduce.add
+        std::set<std::string> accd;
+        auto load_region = [&](std::string_view v) -> std::string {
+            auto it = defs.find(trim(v));
+            if (it == defs.end()) return {};
+            const Def& d = it->second;
+            if ((d.op == "load.vec" || d.op == "load.masked" || d.op == "load.scalar") && !d.args.empty()) return std::string(trim(d.args[0]));
+            return {};
+        };
+        auto product = [&](std::string_view x, std::string_view y) {
+            std::string a = load_region(x), b = load_region(y);
+            if (a.empty() || b.empty()) return std::string("?");
+            if (b < a) std::swap(a, b);
+            return a + "*" + b;
+        };
+        std::string want = rp < rq ? rp + "*" + rq : rq + "*" + rp;
+        size_t summands = 0;
+        bool ok = true;
+        walk(M.wave->body, [&](const Stmt& st, size_t) {
+            if (auto L = parse_loop(st.head)) {
+                for (const auto& [it, init] : L->iters) {
+                    (void)init;
+                    accd.insert(it);
+                }
+                for (const auto& r : L->results) accd.insert(r);
+                return;
+            }
+            const auto d = parse_def(st.head);
+            if (!d) return;
+            const auto& a = d->args;
+            auto is_acc = [&](size_t i) { return i < a.size() && accd.contains(std::string(trim(a[i]))); };
+            std::string got;
+            if (d->op == "ffma" && a.size() == 3 && is_acc(2)) {
+                got = product(a[0], a[1]);
+            } else if (d->op == "fadd" && a.size() == 2 && (is_acc(0) || is_acc(1))) {
+                if (!(is_acc(0) && is_acc(1))) {
+                    const std::string& o = is_acc(0) ? a[1] : a[0];
+                    auto od = defs.find(trim(o));
+                    got = od != defs.end() && od->second.op == "fmul" && od->second.args.size() == 2
+                              ? product(od->second.args[0], od->second.args[1])
+                              : std::string("?");
+                }
+            } else if (d->op == "reduce.add" && a.size() == 1 && is_acc(0)) {
+            } else {
+                return;
+            }
+            accd.insert(d->lhs);
+            if (got.empty()) return;  // a combine of two partial sums
+            ++summands;
+            if (got != want) {
+                ok = false;
+                fail(R, "tier1.strict_tree_mismatch", st.head,
+                     std::format("@wave summand {} is not the contract summand {} = real({}[i]) * real({}[i])", got, S, rp, rq));
+            }
+        });
+        if (ok && summands) {
+            R.proofs.push_back(std::format("summand isomorphism: all {} @wave accumulation summand(s) are {} x {} region-load products == "
+                                           "the contract summand {} (error side restates it{})",
+                                           summands, rp, rq, S, sqrt_form ? " as the same norm" : " under abs"));
+            ++R.obligations;
+        } else if (ok) {
+            fail(R, "tier1.strict_tree_mismatch", "@wave", std::format("no @wave accumulation realises the contract summand {}", S));
+        }
+    }
+}
+
 // ---- Phase 2.1: canonical term isomorphism for fold_seq(...) / struct-field forall(...) contracts ----------------
 // A small expression parser over the @axiom vocabulary (ternary, and / or, comparisons, + - xor, * / mod, ^, unary
 // + / - / not, calls, X[i], X.f, X'). Terms are compared in canonical form: the two operands of a commutative node
@@ -2317,6 +2447,7 @@ inline std::optional<Fold> parse_fold(std::string_view e) {
         const char c = in[i];
         if (c == '(' || c == '[') ++depth;
         if (c == ')' || c == ']') --depth;
+        if (depth < 0) return std::nullopt;  // fold_seq( closes before the end: trailing text after it
         if (depth == 0 && c == ',' && comma == std::string_view::npos) comma = i;
         if (depth == 0 && c == ':' && comma != std::string_view::npos && colon == std::string_view::npos &&
             i + 1 < in.size() && in[i + 1] == ' ') {
@@ -2399,8 +2530,13 @@ inline std::function<std::optional<std::string>(std::string_view)> iso_atoms(con
     return [&M, bound = std::move(bound)](std::string_view a) -> std::optional<std::string> {
         if (a == bound) return std::string("i");
         if (M.param_index(a) >= 0 || a == "acc") return std::nullopt;
-        for (const EnumDecl& e : M.types.enums) {
-            if (const EnumVariant* v = e.find_variant(a)) return std::to_string(v->tag);
+        // Variant names resolve ONLY through the @type enum of a region parameter (E:region<EvalItem,N>):
+        // an unrelated declaration (@type enum Other { variant Ok .. }) can never shadow EvalItem::Ok.
+        for (const Param& p : M.params) {
+            if (!p.region) continue;
+            if (const EnumDecl* e = M.types.find_enum(p.elem)) {
+                if (const EnumVariant* v = e->find_variant(a)) return std::to_string(v->tag);
+            }
         }
         return std::nullopt;
     };
@@ -2438,6 +2574,14 @@ inline void tier1_fold_iso(const UnitModel& M, const std::map<std::string, Def, 
         });
     }
     for (const std::string& e : M.ensures) {
+        // A fold_seq(..) postcondition is proven only in the exact shape `result == fold_seq(..)`: any other
+        // clause mentioning fold_seq (a contradictory prefix `result == 0 and result == fold_seq(..)`, a
+        // conjunction, a sum of folds, ..) would otherwise silently skip the fold proof.
+        if (e.find("fold_seq(") != std::string::npos &&
+            (!e.starts_with("result == fold_seq(") || e.find("fold_seq(", 19) != std::string::npos)) {
+            mismatch("@axiom ensures", std::format("'{}' is not exactly 'result == fold_seq(..)'", e));
+            continue;
+        }
         // ---- result == fold_seq(..) ----
         if (e.starts_with("result == fold_seq(")) {
             auto F = iso::parse_fold(std::string_view(e).substr(10));
@@ -2606,6 +2750,345 @@ inline std::expected<int, std::string> scalar_serial_chain(std::span<const XInst
     return *dst.begin();
 }
 
+// ---- Phase 2.1: machine-code dataflow binding of the generic @wave units ---------------------------------------
+// A linear forward pass over the TCB listing (vector facts reset at every branch target, so only facts established
+// inside the current straight-line block are used) binds the machine code to the IR, independently of provenance:
+//   * region pointers: abi.reg_graph in(R=>gpr), kept through add / sub imm, mov and lea copies; any other write clears
+//   * product summands (sum_real(..: real(P[i]) * real(Q[i]))): every vfmadd231 / vmul multiplies one P load by one
+//     Q load (a tail FMA of A x A, or A x 0, is refused)
+//   * struct.store_field(R, %i, f, v): the register stored at field offset f carries exactly the loaded fields of
+//     R that v's @wave expression tree reads (scaled x stored into y is refused)
+//   * setcc conditions == the IR's cmp.* predicates (+ setnz of a bool load canonicalization)
+//   * GPR xor / or present iff the IR has bit.xor / bit.or (and the compiler's own documented uses)
+//   * fsqrt <-> vsqrtsd / vsqrtss; a sqrt_real(..) result reaches xmm0 through a vsqrt (no vaddsd replacement)
+// Does this VEX instruction read VEX.vvvv as a register operand? Forms whose vvvv is reserved (encoded 1111b, decoded
+// as register 0) must not be counted as a use of xmm0 / ymm0.
+inline bool vex_uses_vvvv(const XInst& x) {
+    if (!x.vex || x.vvvv < 0) return false;
+    if (x.map == 1) {
+        switch (x.opc) {
+            case 0x10: case 0x11: return !x.mem && (x.pp == 2 || x.pp == 3);  // vmovss / vmovsd: reg-reg merge only
+            case 0x12: case 0x16: return true;   // vmovlps / vmovhps loads merge into vvvv
+            case 0x13: case 0x17: return false;  // vmovlps / vmovhps stores
+            case 0x28: case 0x29: case 0x2B: case 0x2E: case 0x2F: case 0x50: case 0x2C: case 0x2D: case 0x6E: case 0x6F: case 0x7E:
+            case 0x7F: case 0xD6: case 0xD7: case 0xE6: case 0xE7: case 0x5B: case 0x77: case 0xC5: return false;
+            case 0x51: case 0x52: case 0x53: return x.pp == 2 || x.pp == 3;  // vsqrtss / vsqrtsd merge; packed forms are unary
+            case 0x5A: return x.pp == 2 || x.pp == 3;                        // vcvtss2sd / vcvtsd2ss merge
+            case 0x2A: return true;                                           // vcvtsi2ss / sd merge
+            case 0x70: return false;                                          // vpshufd imm
+            default: return true;
+        }
+    }
+    if (x.map == 2) {
+        switch (x.opc) {
+            case 0x18: case 0x19: case 0x1A: case 0x58: case 0x59: case 0x5A: case 0x78: case 0x79: case 0x17: return false;
+            default: return !((x.opc >= 0x20 && x.opc <= 0x25) || (x.opc >= 0x30 && x.opc <= 0x35));  // vpmovsx / vpmovzx
+        }
+    }
+    if (x.map == 3) {
+        switch (x.opc) {
+            case 0x00: case 0x01: case 0x04: case 0x05: case 0x08: case 0x09: case 0x14: case 0x15: case 0x16: case 0x17: case 0x19:
+            case 0x1D: case 0x39: return false;
+            default: return true;
+        }
+    }
+    return true;
+}
+
+inline int x86_vec_dst(const XInst& x) {
+    if (!x.vex) return -1;
+    if (x.map == 1) {
+        switch (x.opc) {
+            case 0x77: case 0x2E: case 0x2F: case 0x50: case 0x2C: case 0x2D: case 0xD7: case 0xC5: return -1;
+            case 0x7E: return x.pp == 1 ? -1 : x.reg;  // vmovd / vmovq r/m, xmm (66 0F 7E) writes a GPR / memory
+            case 0x11: case 0x29: case 0x2B: case 0x7F: case 0xE7: case 0x13: case 0x17: case 0xD6: return x.mem ? -1 : x.rm;
+            default: return x.reg;
+        }
+    }
+    if (x.map == 2 && (x.opc == 0x2E || x.opc == 0x2F || x.opc == 0x8E)) return -1;  // masked stores
+    if (x.map == 3 && (x.opc == 0x19 || x.opc == 0x39 || x.opc == 0x14 || x.opc == 0x15 || x.opc == 0x16 || x.opc == 0x17 ||
+                       x.opc == 0x1D)) {
+        return x.mem || x.opc == 0x14 || x.opc == 0x15 || x.opc == 0x16 || x.opc == 0x17 ? -1 : x.rm;
+    }
+    return x.reg;
+}
+
+inline void tier1_machine_binding(const UnitModel& M, const std::map<std::string, Def, std::less<>>& defs, std::span<const XInst> X,
+                                  TierReport& R) {
+    if (!M.wave_ssa || !M.wave) return;
+    size_t before = R.diagnostics.size();
+    auto bad = [&](const XInst& x, std::string code, std::string msg) {
+        fail(R, std::move(code), std::format("pc=0x{:04x}", x.offset), std::move(msg));
+    };
+    // ---- IR facts ----
+    std::optional<std::pair<std::string, std::string>> product;  // (P, Q) of a real(P[i]) * real(Q[i]) summand
+    for (const std::string& e : M.ensures) {
+        if (!e.starts_with("abs(real(result) - ") || e.find("gamma_f") == std::string::npos) continue;
+        const std::string pre = "sum_real(i in 0.." + M.trip_name() + ": real(";
+        const size_t a = e.find(pre);
+        if (a == std::string::npos) continue;
+        const size_t p0 = a + pre.size();
+        const size_t p1 = e.find("[i]) * real(", p0);
+        const size_t q1 = p1 == std::string::npos ? std::string::npos : e.find("[i])", p1 + 12);
+        if (p1 == std::string::npos || q1 == std::string::npos) continue;
+        const std::string P = e.substr(p0, p1 - p0), Q = e.substr(p1 + 12, q1 - p1 - 12);
+        if (M.param_index(P) >= 0 && M.param_index(Q) >= 0) product = std::make_pair(P, Q);
+        break;
+    }
+    std::set<int> want_cc;
+    size_t n_xor = 0, n_or = 0, ok_xor = 0, ok_or = 0, n_sqrt = 0;
+    bool any_cmp = false;
+    auto type_of = [&](std::string_view v) -> std::string {
+        v = trim(v);
+        if (const int pi = M.param_index(v); pi >= 0) return M.params[size_t(pi)].type;
+        if (auto it = defs.find(v); it != defs.end()) return it->second.type;
+        return {};
+    };
+    std::map<std::pair<std::string, int64_t>, std::set<std::pair<std::string, int64_t>>> want_store;  // (R, off) -> loaded fields
+    std::function<void(std::string_view, std::set<std::pair<std::string, int64_t>>&, int)> fields_of =
+        [&](std::string_view v, std::set<std::pair<std::string, int64_t>>& out, int depth) {
+            auto it = defs.find(trim(v));
+            if (it == defs.end() || depth > 48) return;
+            const Def& d = it->second;
+            if (d.op == "struct.load_field" && d.args.size() == 3) {
+                const std::string rg(trim(d.args[0]));
+                if (const StructDecl* sd = M.struct_of(rg)) {
+                    for (const auto& f : sd->fields) {
+                        if (f.name == trim(d.args[2])) out.insert({rg, int64_t(f.offset)});
+                    }
+                }
+                return;
+            }
+            for (const auto& a : d.args) fields_of(a, out, depth + 1);
+        };
+    walk(M.wave->body, [&](const Stmt& st, size_t) {
+        if (auto c = parse_call(st.head, true); c && c->name == "struct.store_field" && c->args.size() == 4) {
+            const std::string rg(trim(c->args[0]));
+            if (const StructDecl* sd = M.struct_of(rg)) {
+                for (const auto& f : sd->fields) {
+                    if (f.name != trim(c->args[2]) || (f.type_name != "f32" && f.type_name != "f64")) continue;
+                    std::set<std::pair<std::string, int64_t>> fs;
+                    fields_of(c->args[3], fs, 0);
+                    want_store[{rg, int64_t(f.offset)}] = fs;
+                }
+            }
+        }
+        const auto d = parse_def(st.head);
+        if (!d) return;
+        const bool vec = d->type.starts_with("v<") || d->type.starts_with("mask<");
+        if (d->op.starts_with("cmp.") && d->args.size() == 2) {
+            any_cmp = true;
+            const std::string k = d->op.substr(4);
+            const std::string t = type_of(d->args[0]);
+            const bool fp = t == "f32" || t == "f64";
+            const bool sg = !t.empty() && t[0] == 'i';
+            const bool known = !t.empty();
+            if (fp) {
+                if (k == "gt" || k == "lt") want_cc.insert(0x7);
+                if (k == "ge" || k == "le") want_cc.insert(0x3);
+                if (k == "eq") want_cc.insert({0x4, 0xB});
+                if (k == "ne") want_cc.insert({0x5, 0xA});
+                if (k == "ne") ++ok_or;
+            } else {
+                static const std::map<std::string, std::pair<int, int>, std::less<>> kCc = {
+                    {"eq", {0x4, 0x4}}, {"ne", {0x5, 0x5}}, {"lt", {0x2, 0xC}}, {"le", {0x6, 0xE}}, {"gt", {0x7, 0xF}}, {"ge", {0x3, 0xD}}};
+                if (auto it = kCc.find(k); it != kCc.end()) {
+                    if (!known || !sg) want_cc.insert(it->second.first);
+                    if (!known || sg) want_cc.insert(it->second.second);
+                }
+            }
+        }
+        if (d->op == "load.scalar" && d->type == "bool") want_cc.insert(0x5);
+        if (d->op == "bit.xor" && !vec) ++n_xor;
+        if (d->op == "bit.or" && !vec) ++n_or;
+        if (d->op == "bit.not" && d->type == "bool") ++ok_xor;
+        if ((d->op == "bit.ctz" || d->op == "bit.clz") && !vec) ++ok_or;
+        if (d->op == "fsqrt") ++n_sqrt;
+    });
+    // ---- machine facts ----
+    std::array<std::string, 16> gtag{};
+    for (const auto& [name, reg] : M.reg_in) {
+        if (const int pi = M.param_index(name); pi >= 0 && M.params[size_t(pi)].region && reg < 16) gtag[reg] = name;
+    }
+    struct VT {
+        std::string load;                                 // pure load of this region ("" otherwise)
+        std::set<std::pair<std::string, int64_t>> fields;  // (region, field offset) loads feeding the value
+    };
+    std::array<VT, 16> vt{};
+    std::set<int64_t> targets;
+    for (const XInst& x : X) {
+        if (x.target >= 0) targets.insert(x.target);
+    }
+    auto es_of = [&](const std::string& rg) -> int64_t {
+        const int pi = M.param_index(rg);
+        return pi >= 0 ? std::max<int64_t>(1, M.params[size_t(pi)].elem_bytes) : 1;
+    };
+    auto mem_vt = [&](const XInst& x) {
+        VT v;
+        if (x.mem && x.m.base >= 0 && x.m.base < 16 && !gtag[size_t(x.m.base)].empty() && !x.m.vsib) {
+            const std::string& rg = gtag[size_t(x.m.base)];
+            const int64_t es = es_of(rg);
+            v.load = rg;
+            if (x.m.index < 0) v.fields.insert({rg, ((x.m.disp % es) + es) % es});
+        }
+        return v;
+    };
+    size_t code_sqrt = 0, code_xor = 0, code_or = 0, fma_checked = 0, stores_checked = 0;
+    std::set<int> code_cc;
+    int last_xmm0_writer = -1;  // index into X
+    for (size_t i = 0; i < X.size(); ++i) {
+        const XInst& x = X[i];
+        if (targets.contains(int64_t(x.offset))) vt.fill(VT{});
+        if (x.flow == Flow::Ret) {
+            if (n_sqrt && M.ret_type.starts_with("f")) {
+                const bool sq = last_xmm0_writer >= 0 && X[size_t(last_xmm0_writer)].vex && X[size_t(last_xmm0_writer)].map == 1 &&
+                                X[size_t(last_xmm0_writer)].opc == 0x51;
+                bool sqrt_ret = false;
+                walk(M.wave->body, [&](const Stmt& st, size_t) {
+                    if (auto c = parse_call(st.head); c && c->name == "wave.return" && c->args.size() == 1) {
+                        auto it = defs.find(trim(c->args[0]));
+                        sqrt_ret |= it != defs.end() && it->second.op == "fsqrt";
+                    }
+                });
+                if (sqrt_ret && !sq) bad(x, "tier1.machine_binding", "@wave returns fsqrt(..) but xmm0 is not written by a vsqrt before ret");
+            }
+            continue;
+        }
+        if (!x.vex) {
+            // ---- legacy: GPR region tags, setcc, xor / or ----
+            const bool zero_idiom = !x.mem && x.reg == x.rm;
+            if (!x.two_byte) {
+                const uint8_t op = x.op;
+                const bool alu_rr = op < 0x40 && (op & 7u) <= 3u;
+                const bool alu_ia = op < 0x40 && ((op & 7u) == 4u || (op & 7u) == 5u);
+                const int alu = alu_rr || alu_ia ? int(op >> 3) : (op == 0x81 || op == 0x83 || op == 0x80) ? x.digit : -1;
+                if (alu == 6 && !(alu_rr && zero_idiom)) ++code_xor;
+                if (alu == 1) ++code_or;
+                if (op == 0x89 && !x.mem && x.rm >= 0 && x.reg >= 0) {
+                    gtag[size_t(x.rm)] = gtag[size_t(x.reg)];
+                } else if (op == 0x8B && x.reg >= 0) {
+                    gtag[size_t(x.reg)] = x.mem ? std::string{} : gtag[size_t(x.rm)];
+                } else if (op == 0x8D && x.reg >= 0) {
+                    gtag[size_t(x.reg)] = x.m.base >= 0 && x.m.base < 16 ? gtag[size_t(x.m.base)] : std::string{};
+                } else if ((op == 0x81 || op == 0x83) && (x.digit == 0 || x.digit == 5 || x.digit == 7) && !x.mem) {
+                    // add / sub imm keep a cursor in its region; cmp writes nothing
+                } else if (op == 0x85 || op == 0x84 || op == 0x39 || op == 0x3B || op == 0x38 || op == 0x3A || op == 0x3C || op == 0x3D ||
+                           op == 0xA8 || op == 0xA9 || op == 0xC3 || op == 0x90 || ((op == 0xF7 || op == 0xF6) && x.digit <= 1) ||
+                           ((op == 0x88 || op == 0x89 || op == 0xC6 || op == 0xC7) && x.mem) || (op >= 0x70 && op <= 0x7F) || op == 0xE9 ||
+                           op == 0xEB || (alu == 7)) {
+                } else {
+                    if (x.reg >= 0 && x.reg < 16) gtag[size_t(x.reg)].clear();
+                    if (!x.mem && x.rm >= 0 && x.rm < 16) gtag[size_t(x.rm)].clear();
+                    if (x.embedded >= 0 && x.embedded < 16) gtag[size_t(x.embedded)].clear();
+                    if ((op == 0xF7 || op == 0xF6) && x.digit >= 4) gtag[0].clear(), gtag[2].clear();
+                }
+            } else {
+                const uint8_t op2 = x.op2;
+                if (op2 >= 0x90 && op2 <= 0x9F) code_cc.insert(op2 & 15);
+                if ((op2 >= 0x80 && op2 <= 0x8F) || op2 == 0x1F || op2 == 0x18) {
+                } else {
+                    if (x.reg >= 0 && x.reg < 16 && op2 != 0xAE) gtag[size_t(x.reg)].clear();
+                    if (!x.mem && x.rm >= 0 && x.rm < 16) gtag[size_t(x.rm)].clear();
+                    if (x.embedded >= 0 && x.embedded < 16) gtag[size_t(x.embedded)].clear();
+                }
+            }
+            continue;
+        }
+        // ---- VEX ----
+        if (x.map == 1 && x.pp == 1 && x.opc == 0x7E && !x.mem && x.rm >= 0 && x.rm < 16) gtag[size_t(x.rm)].clear();
+        if (x.map == 1 && (x.opc == 0x50 || x.opc == 0x2C || x.opc == 0x2D || x.opc == 0xD7 || x.opc == 0xC5) && x.reg >= 0 && x.reg < 16) {
+            gtag[size_t(x.reg)].clear();
+        }
+        if (x.map == 1 && x.opc == 0x51) ++code_sqrt;
+        const VT mv = mem_vt(x);
+        auto src_rm = [&]() -> VT { return x.mem ? mv : (x.rm >= 0 && x.rm < 16 ? vt[size_t(x.rm)] : VT{}); };
+        // product-summand units: FMA / vmul multiplicands are one P load and one Q load
+        const bool fma = x.map == 2 && x.pp == 1 && x.opc >= 0x96 && x.opc <= 0xBF;
+        const bool vmul = x.map == 1 && x.opc == 0x59;
+        if (product && (fma || vmul)) {
+            ++fma_checked;
+            const bool f231 = fma && (x.opc == 0xB8 || x.opc == 0xB9);
+            std::string a = x.vvvv >= 0 && x.vvvv < 16 ? vt[size_t(x.vvvv)].load : std::string{}, b = src_rm().load;
+            if (b < a) std::swap(a, b);
+            std::string p = product->first, q = product->second;
+            if (q < p) std::swap(p, q);
+            if (fma && !f231) {
+                bad(x, "tier1.machine_binding", std::format("'{}': only vfmadd231 accumulates a sum_real summand", x.mnemonic));
+            } else if (a != p || b != q) {
+                bad(x, "tier1.machine_binding",
+                    std::format("'{}' multiplies {} x {}, but the contract summand is real({}[i]) * real({}[i])", x.mnemonic,
+                                a.empty() ? "(not a region load)" : a, b.empty() ? "(not a region load)" : b, product->first, product->second));
+            }
+        }
+        // struct field stores (vmovss / vmovsd m, xmm)
+        if (x.map == 1 && x.opc == 0x11 && x.mem && !mv.load.empty() && !want_store.empty()) {
+            const int64_t es = es_of(mv.load);
+            const std::pair<std::string, int64_t> key{mv.load, ((x.m.disp % es) + es) % es};
+            if (auto it = want_store.find(key); it != want_store.end() && x.m.index < 0) {
+                ++stores_checked;
+                const auto& got = x.reg >= 0 && x.reg < 16 ? vt[size_t(x.reg)].fields : std::set<std::pair<std::string, int64_t>>{};
+                if (got != it->second) {
+                    auto show = [](const std::set<std::pair<std::string, int64_t>>& f) {
+                        std::string o;
+                        for (const auto& [r, off] : f) o += std::format("{}{}@{}", o.empty() ? "" : ", ", r, off);
+                        return "{" + o + "}";
+                    };
+                    bad(x, "tier1.machine_binding",
+                        std::format("store to {}@{} holds a value derived from fields {}, but the @wave stores one derived from {}", key.first,
+                                    key.second, show(got), show(it->second)));
+                }
+            }
+        }
+        const int d = x86_vec_dst(x);
+        if (d < 0 || d >= 16) continue;
+        if (d == 0) last_xmm0_writer = int(i);
+        VT nv;
+        const bool pure_load = x.mem && ((x.map == 1 && (x.opc == 0x10 || x.opc == 0x28 || x.opc == 0x6F)) ||
+                                         (x.map == 2 && (x.opc == 0x2C || x.opc == 0x2D || x.opc == 0x8C || x.opc == 0x18 ||
+                                                         x.opc == 0x19 || x.opc == 0x58 || x.opc == 0x59)));
+        const bool zeroing = !x.mem && (x.map == 1 && (x.opc == 0x57 || x.opc == 0xEF)) && x.vvvv == x.rm;
+        const bool reg_move = !x.mem && x.map == 1 && (x.opc == 0x28 || x.opc == 0x6F);
+        if (pure_load) {
+            nv = mv;
+        } else if (zeroing) {
+        } else if (reg_move) {
+            nv = src_rm();
+        } else {
+            auto add = [&](const VT& v) { nv.fields.insert(v.fields.begin(), v.fields.end()); };
+            if (vex_uses_vvvv(x) && x.vvvv < 16) add(vt[size_t(x.vvvv)]);
+            add(src_rm());
+            if (fma) add(vt[size_t(d)]);
+            if (x.map == 3 && x.opc == 0x4B && x.is4 >= 0 && x.is4 < 16) add(vt[size_t(x.is4)]);
+        }
+        vt[size_t(d)] = std::move(nv);
+    }
+    // ---- totals ----
+    if (any_cmp || !want_cc.empty() || !code_cc.empty()) {
+        if (code_cc != want_cc) {
+            std::string g, w;
+            for (int c : code_cc) g += std::format(" {:x}", c);
+            for (int c : want_cc) w += std::format(" {:x}", c);
+            fail(R, "tier1.machine_binding", "machine code",
+                 std::format("setcc conditions {{{} }} differ from the @wave cmp.* / bool predicates {{{} }}", g, w));
+        }
+    }
+    if (code_xor && !(n_xor || ok_xor)) fail(R, "tier1.machine_binding", "machine code", "GPR xor in the code, but no bit.xor in @wave");
+    if (n_xor && !code_xor) fail(R, "tier1.machine_binding", "machine code", "@wave bit.xor has no GPR xor in the code");
+    if (code_or && !(n_or || ok_or)) fail(R, "tier1.machine_binding", "machine code", "GPR or in the code, but no bit.or in @wave");
+    if (n_or && !code_or) fail(R, "tier1.machine_binding", "machine code", "@wave bit.or has no GPR or in the code");
+    if ((n_sqrt != 0) != (code_sqrt != 0)) {
+        fail(R, "tier1.machine_binding", "machine code", std::format("{} @wave fsqrt vs {} vsqrt instruction(s)", n_sqrt, code_sqrt));
+    }
+    if (product && fma_checked == 0) fail(R, "tier1.machine_binding", "machine code", "no FMA / vmul realises the contract summand");
+    if (R.diagnostics.size() == before) {
+        R.proofs.push_back(std::format("machine binding: {} FMA / vmul multiplicand pair(s) are {}; {} struct field store(s) carry their own "
+                                       "fields; setcc / xor / or / vsqrt match the @wave predicates and bit ops",
+                                       fma_checked, product ? product->first + " x " + product->second + " region loads" : std::string("n/a"),
+                                       stores_checked));
+        ++R.obligations;
+    }
+}
+
 inline void verify_tier1(const UnitModel& M, std::span<const XInst> X, TierReport& R) {
     const std::string& mode = M.fp_mode;
     std::map<std::string, Def, std::less<>> defs;
@@ -2741,7 +3224,11 @@ inline void verify_tier1(const UnitModel& M, std::span<const XInst> X, TierRepor
     // sum_real(...) contracts: the generic SSA must accumulate (fadd / ffma addend / reduce.add only)
     bool sum_contract = false;
     for (const auto& e : M.ensures) sum_contract |= e.find("sum_real(") != std::string::npos;
-    if (sum_contract && M.wave_ssa) tier1_sum_shape(M, defs, R);
+    if (sum_contract && M.wave_ssa) {
+        tier1_sum_shape(M, defs, R);
+        tier1_summand_iso(M, defs, R);
+    }
+    tier1_machine_binding(M, defs, X, R);
 
     if (mode == "bounded_reassoc") {
         auto gamma = find_gamma_any(M.ensures);
@@ -2762,6 +3249,60 @@ inline void verify_tier1(const UnitModel& M, std::span<const XInst> X, TierRepor
             return;
         }
         const std::string_view uname = gamma->fn == "gamma_f64" ? "u = 2^-53" : "u = 2^-24";
+        // The error budget must not be annihilated: no literal zero factor anywhere in a gamma ensures
+        // clause (`0 * gamma_f64(..)`, `gamma_f64(..) * 0 * ..`, `* 0.0`).
+        for (const std::string& full : M.ensures) {
+            if (full.find("gamma_f") == std::string::npos) continue;
+            // the depth argument D of gamma_fNN(D) is checked by the depth calculus, not here: blank it out
+            std::string e = full;
+            for (size_t g = e.find("gamma_f"); g != std::string::npos; g = e.find("gamma_f", g + 1)) {
+                const size_t open = e.find('(', g);
+                if (open == std::string::npos) break;
+                int depth = 0;
+                for (size_t k = open; k < e.size(); ++k) {
+                    if (e[k] == '(') ++depth;
+                    if (e[k] == ')' && --depth == 0) {
+                        for (size_t z = open + 1; z < k; ++z) e[z] = 'D';
+                        break;
+                    }
+                }
+            }
+            for (size_t i = 0; i < e.size(); ++i) {
+                if (!std::isdigit(static_cast<unsigned char>(e[i])) || (i > 0 && (std::isalnum(static_cast<unsigned char>(e[i - 1])) ||
+                                                                                  e[i - 1] == '_' || e[i - 1] == '.'))) {
+                    continue;
+                }
+                size_t j = i;
+                bool zero = true;
+                while (j < e.size() && (std::isdigit(static_cast<unsigned char>(e[j])) || e[j] == '.')) {
+                    if (e[j] != '0' && e[j] != '.') zero = false;
+                    ++j;
+                }
+                if (j < e.size() && (std::isalpha(static_cast<unsigned char>(e[j])) || e[j] == '_')) zero = false;  // e.g. 0x.., 2^..
+                size_t b = i;
+                while (b > 0 && e[b - 1] == ' ') --b;
+                size_t f = j;
+                while (f < e.size() && e[f] == ' ') ++f;
+                const bool factor = (b > 0 && e[b - 1] == '*') || (f < e.size() && e[f] == '*');
+                if (zero && factor && !(j + 1 < e.size() && e[j] == '.' && e[j + 1] == '.')) {
+                    fail(R, "tier1.gamma_zero_factor", "@axiom ensures",
+                         std::format("'{}': a literal zero factor annihilates the {} error budget", full, gamma->fn));
+                    return;
+                }
+                i = j;
+            }
+        }
+        // W in the budget is the @wave pipe<W=..> width of THIS unit (v<4,f64>: 4, v<8,f32>: 8).
+        int64_t wv = 8;
+        if (M.wave) {
+            const std::string& hd = M.wave->header;
+            if (const size_t wp = hd.find("<W="); wp != std::string::npos) {
+                int64_t v = 0;
+                size_t k = wp + 3;
+                while (k < hd.size() && std::isdigit(static_cast<unsigned char>(hd[k]))) v = v * 10 + (hd[k++] - '0');
+                if (v > 0 && v <= 64 && k < hd.size() && (hd[k] == '>' || hd[k] == ',')) wv = v;
+            }
+        }
         auto gex = parse_ex(gamma->arg);
         if (!gex) {
             fail(R, "tier1.gamma_unparsable", "@axiom", std::format("cannot parse {}", gname));
@@ -2772,7 +3313,7 @@ inline void verify_tier1(const UnitModel& M, std::span<const XInst> X, TierRepor
         DepthInterp DI(M, row_mode);
         const std::string var = row_mode ? "L = row_len(r)" : M.trip_name();
         auto d_ax = [&](int64_t n) {
-            IntEnv env{{"W", 8}, {M.trip_name(), n}, {"N", n}, {"row_len", n}};
+            IntEnv env{{"W", wv}, {M.trip_name(), n}, {"N", n}, {"row_len", n}};
             return eval_int(*gex, env);
         };
         auto exceeded = [&](int64_t n, int64_t w, int64_t a) {
@@ -2782,7 +3323,7 @@ inline void verify_tier1(const UnitModel& M, std::span<const XInst> X, TierRepor
         };
         // The budget must be quasi-affine in the size (no min / max caps, comparisons, size-dependent
         // products or divisors): only then is D_axiom exactly affine on every residue class.
-        const QuasiAffine qa = quasi_affine(*gex, {M.trip_name(), "N", "row_len"}, IntEnv{{"W", 8}});
+        const QuasiAffine qa = quasi_affine(*gex, {M.trip_name(), "N", "row_len"}, IntEnv{{"W", wv}});
         // common period of every divisor (loop steps x unroll, nested ceil_div / mod / align_down divisors)
         auto first = DI.run(0);
         if (!first) {
@@ -2790,8 +3331,8 @@ inline void verify_tier1(const UnitModel& M, std::span<const XInst> X, TierRepor
             return;
         }
         std::vector<int64_t> divs = DI.periods;
-        divs.push_back(8);
-        collect_divisors(*gex, IntEnv{{"W", 8}}, divs);
+        divs.push_back(wv);
+        collect_divisors(*gex, IntEnv{{"W", wv}}, divs);
         if (qa.ok) divs.push_back(qa.period);
         int64_t q = 1;
         for (int64_t d : divs) {
@@ -2822,6 +3363,14 @@ inline void verify_tier1(const UnitModel& M, std::span<const XInst> X, TierRepor
                 }
                 w[size_t(t)] = *dw;
                 a[size_t(t)] = *da;
+                // Higham's gamma_k = k u / (1 - k u) needs k u < 1 (positive denominator): k < 2^53 (f64) / 2^24 (f32).
+                const int64_t kmax = gamma->fn == "gamma_f64" ? (int64_t(1) << 53) : (int64_t(1) << 24);
+                if (a[size_t(t)] >= kmax) {
+                    fail(R, "tier1.gamma_denominator", "@axiom ensures",
+                         std::format("{} at {}={} has depth {} >= {}: k u >= 1, the Higham bound gamma_k = k u / (1 - k u) is undefined",
+                                     gname, var, n, a[size_t(t)], kmax));
+                    return;
+                }
                 if (w[size_t(t)] > a[size_t(t)]) {
                     exceeded(n, w[size_t(t)], a[size_t(t)]);
                     return;
@@ -3931,6 +4480,31 @@ struct Tier2 {
         if (!verify_rodata(abi::kRodata)) {
             fail(R, "tier2.rodata", "rodata", "rodata.lane_iota / compress_lut are not canonical");
             return;
+        }
+        // Operand binding: the proof below is about vpcmpgtq(broadcast(rem), iota). Every vpcmpgtq must compare the
+        // vpbroadcastq register (VEX.vvvv, first source) against a DISTINCT vpmovsxdq(rodata.lane_iota) register (r/m).
+        for (size_t k = 0; k < X.size(); ++k) {
+            const XInst& x = X[k];
+            if (!is_vex_op(x, 2, 1, 0x37)) continue;
+            auto writer = [&](int r) -> const XInst* {
+                for (size_t j = k; j-- > 0;) {
+                    if (x86_vec_dst(X[j]) == r) return &X[j];
+                }
+                return nullptr;
+            };
+            const XInst* wa = writer(x.vvvv);
+            const XInst* wb = x.mem ? nullptr : writer(x.rm);
+            const bool bcast = wa && is_vex_op(*wa, 2, 1, 0x59);
+            const bool iota = wb && is_vex_op(*wb, 2, 1, 0x25) && wb->mem;
+            if (x.mem || x.vvvv == x.rm || !bcast || !iota) {
+                fail(R, "tier2.tail_mask_operands", std::format("pc=0x{:04x}", x.offset),
+                     std::format("vpcmpgtq compares {} against {}: expected vpbroadcastq(rem) > vpmovsxdq(rodata.lane_iota) in distinct "
+                                 "registers",
+                                 bcast ? "vpbroadcastq(rem)" : std::format("ymm{} (not a vpbroadcastq)", x.vvvv),
+                                 x.mem ? std::string("memory") : iota && x.vvvv != x.rm ? std::string("vpmovsxdq(iota)")
+                                                                                         : std::format("ymm{} (not a distinct vpmovsxdq(iota))", x.rm)));
+                return;
+            }
         }
         bv::BvSolver s;
         const bv::BV rem = s.var("rem", 64), lane = s.var("lane", 64);

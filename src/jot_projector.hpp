@@ -35,6 +35,7 @@
 #include <cstdint>
 #include <expected>
 #include <format>
+#include <functional>
 #include <map>
 #include <optional>
 #include <set>
@@ -223,7 +224,7 @@ inline std::string project_types(const TypeRegistry& reg) {
             cur = to;
         }
     };
-    for (const StructDecl& sd : reg.structs) {
+    auto emit_struct = [&](const StructDecl& sd) {
         o += std::format("struct alignas({}) {} {{\n", sd.align, sd.name);
         std::vector<const StructField*> fs;
         for (const StructField& f : sd.fields) fs.push_back(&f);
@@ -240,8 +241,8 @@ inline std::string project_types(const TypeRegistry& reg) {
         for (const StructField& f : sd.fields) offs += std::format("{}offsetof({}, {}) == {}", offs.empty() ? "" : " && ", sd.name, f.name, f.offset);
         o += std::format("static_assert(sizeof({0}) == {1} && alignof({0}) == {2});  // layout size={1} align={2}\n", sd.name, sd.size, sd.align);
         if (!offs.empty()) o += std::format("static_assert({});\n", offs);
-    }
-    for (const EnumDecl& ed : reg.enums) {
+    };
+    auto emit_enum = [&](const EnumDecl& ed) {
         const std::string tag_t = cpp_type(scalar_name(ed.tag_type));
         bool payload = false;
         for (const EnumVariant& v : ed.variants) payload |= !v.fields.empty();
@@ -256,7 +257,7 @@ inline std::string project_types(const TypeRegistry& reg) {
         };
         std::vector<Mem> mem{{ed.tag_offset, scalar_size(ed.tag_type), std::format("    Tag tag;  // @tag_offset({}), {} B\n", ed.tag_offset, scalar_size(ed.tag_type))}};
         if (payload) {
-            size_t psize = 0;
+            size_t psize = 0, palign = 1;
             std::string u = "    union Payload {\n";
             for (const EnumVariant& v : ed.variants) {
                 if (v.fields.empty()) {
@@ -273,11 +274,14 @@ inline std::string project_types(const TypeRegistry& reg) {
                     u += std::format("            {} {};  // payload+{}, {} B\n", cpp_type(f->type_name), f->name, f->offset, f->size);
                     cur = f->offset + f->size;
                 }
+                // a C++ struct is padded to its alignment: the union member occupies align_up(size, align) bytes
+                const size_t va = std::max<size_t>(1, v.payload_align);
                 u += std::format("        }} {};\n", v.name);
-                psize = std::max(psize, v.payload_size);
+                psize = std::max(psize, (v.payload_size + va - 1) / va * va);
+                palign = std::max(palign, va);
             }
             u += std::format("    }} payload;  // @payload_offset({})\n", ed.payload_offset);
-            mem.push_back({ed.payload_offset, psize, u});
+            mem.push_back({ed.payload_offset, (psize + palign - 1) / palign * palign, u});
         }
         std::ranges::sort(mem, {}, &Mem::off);
         size_t cur = 0, np = 0;
@@ -292,7 +296,26 @@ inline std::string project_types(const TypeRegistry& reg) {
         o += std::format("static_assert(offsetof({0}, tag) == {1}{2});  // tag_offset={1}{3}\n", ed.name, ed.tag_offset,
                          payload ? std::format(" && offsetof({}, payload) == {}", ed.name, ed.payload_offset) : std::string(),
                          std::format(" payload_offset={}", ed.payload_offset));
-    }
+    };
+    // Topological order: a by-value member type is complete (emitted) before every type that contains it.
+    std::set<std::string> done, active;
+    std::function<void(const std::string&)> visit = [&](const std::string& name) {
+        if (done.contains(name) || active.contains(name)) return;  // cycles were rejected by the type verifier
+        active.insert(name);
+        if (const StructDecl* sd = reg.find_struct(name)) {
+            for (const StructField& f : sd->fields) visit(f.type_name);
+            emit_struct(*sd);
+        } else if (const EnumDecl* ed = reg.find_enum(name)) {
+            for (const EnumVariant& v : ed->variants) {
+                for (const EnumVariantField& f : v.fields) visit(f.type_name);
+            }
+            emit_enum(*ed);
+        }
+        active.erase(name);
+        if (reg.is_composite(name)) done.insert(name);
+    };
+    for (const StructDecl& sd : reg.structs) visit(sd.name);
+    for (const EnumDecl& ed : reg.enums) visit(ed.name);
     return o;
 }
 
@@ -308,9 +331,16 @@ inline std::optional<std::string> render_wave_op(std::string_view rhs, std::stri
     for (const std::string& x : arm64_compile::split_top(rhs.substr(open + 1, rhs.size() - open - 2))) a.push_back(cppize(std::string(trim(x))));
     auto n = [&](size_t k) { return a.size() == k; };
     const std::string t = cpp_type(def_type);
+    const bool scalar_def = !def_type.starts_with("v<") && !def_type.starts_with("mask<");
+    // bit.shr is a LOGICAL shift and bit.sar an ARITHMETIC one, whatever the signedness of the type.
+    if ((base == "bit.shr" || base == "bit.sar") && n(2) && scalar_def) {
+        const bool sgn = !def_type.empty() && def_type.front() == 'i';
+        if ((base == "bit.sar") == sgn) return std::format("{} >> {}", a[0], a[1]);
+        return std::format("{}(static_cast<std::make_{}_t<{}>>({}) >> {})", t, base == "bit.sar" ? "signed" : "unsigned", t, a[0], a[1]);
+    }
     static const std::map<std::string, std::string, std::less<>> kBin = {
         {"iadd", "+"},   {"isub", "-"},   {"imul", "*"},   {"bit.and", "&"}, {"bit.or", "|"},  {"bit.xor", "^"}, {"bit.shl", "<<"},
-        {"bit.shr", ">>"}, {"bit.sar", ">>"}, {"cmp.eq", "=="}, {"cmp.ne", "!="}, {"cmp.lt", "<"},  {"cmp.le", "<="}, {"cmp.gt", ">"},
+        {"cmp.eq", "=="}, {"cmp.ne", "!="}, {"cmp.lt", "<"},  {"cmp.le", "<="}, {"cmp.gt", ">"},
         {"cmp.ge", ">="}, {"fdiv", "/"}};
     if (auto b = kBin.find(base); b != kBin.end() && n(2) && !def_type.starts_with("v<") && !def_type.starts_with("mask<")) {
         return std::format("{} {} {}", a[0], b->second, a[1]);
@@ -324,7 +354,7 @@ inline std::optional<std::string> render_wave_op(std::string_view rhs, std::stri
     if (base == "enum.tag" && n(2)) return std::format("std::to_underlying({}[{}].tag)", a[0], a[1]);
     if (base == "enum.payload" && n(4)) return std::format("{}[{}].payload.{}.{}", a[0], a[1], a[2], a[3]);
     if (base == "select.scalar" && n(3)) return std::format("{} ? {} : {}", a[0], a[1], a[2]);
-    if (base == "bit.not" && n(1)) return "~" + a[0];
+    if (base == "bit.not" && n(1)) return (def_type == "bool" ? "!" : "~") + a[0];
     if (base == "ineg" && n(1)) return "-" + a[0];
     if (base == "fneg" && n(1)) return "-" + a[0];
     if (base == "fsqrt" && n(1)) return std::format("std::sqrt({})", a[0]);
@@ -333,7 +363,10 @@ inline std::optional<std::string> render_wave_op(std::string_view rhs, std::stri
         return std::format("{}({})", base == "bit.popcnt" ? "std::popcount" : base == "bit.ctz" ? "std::countr_zero" : "std::countl_zero", a[0]);
     }
     if (base == "bit.bswap" && n(1)) return std::format("std::byteswap({})", a[0]);
-    if ((base == "cast.zext" || base == "cast.sext" || base == "cast.trunc") && n(1)) return std::format("{}({})", t, a[0]);
+    // zext reinterprets the narrow source as unsigned first, sext as signed: they differ on negative narrow values.
+    if (base == "cast.zext" && n(1)) return std::format("{}(static_cast<std::make_unsigned_t<decltype({})>>({}))", t, a[0], a[0]);
+    if (base == "cast.sext" && n(1)) return std::format("{}(static_cast<std::make_signed_t<decltype({})>>({}))", t, a[0], a[0]);
+    if (base == "cast.trunc" && n(1)) return std::format("{}({})", t, a[0]);
     if (base.starts_with("cast.") && n(1)) return std::format("static_cast<{}>({})", t, a[0]);
     if (base.starts_with("bitcast.") && n(1)) return std::format("std::bit_cast<{}>({})", t, a[0]);
     if (base == "load.scalar" && n(2)) return std::format("{}[{}]", a[0], a[1]);
@@ -674,6 +707,19 @@ inline bool x86_is_store(const hv::XInst& x) {
 
 inline uint32_t x86_mem_width(const hv::XInst& x) {
     const std::string& m = x.mnemonic;
+    if (x.vex && x.map == 2 && x.pp == 1) {  // broadcast / widening loads read less than the destination width
+        switch (x.opc) {
+            case 0x78: return 1;                          // vpbroadcastb m8
+            case 0x79: return 2;                          // vpbroadcastw m16
+            case 0x18: case 0x58: return 4;               // vbroadcastss / vpbroadcastd m32
+            case 0x19: case 0x59: return 8;               // vbroadcastsd / vpbroadcastq m64
+            case 0x1A: case 0x5A: return 16;              // vbroadcastf128 / vbroadcasti128 m128
+            case 0x20: case 0x23: case 0x25: case 0x30: case 0x33: case 0x35: return x.L ? 16 : 8;  // vpmovsx/zx bw, wd, dq
+            case 0x21: case 0x24: case 0x31: case 0x34: return x.L ? 8 : 4;                         // bd, wq
+            case 0x22: case 0x32: return x.L ? 4 : 2;                                               // bq
+            default: break;
+        }
+    }
     if (!x.vex && x.two_byte && (x.op2 == 0xB6 || x.op2 == 0xBE)) return 1;  // movzx / movsx r, m8
     if (!x.vex && x.two_byte && (x.op2 == 0xB7 || x.op2 == 0xBF)) return 2;  // movzx / movsx r, m16
     if (!x.vex && x.two_byte && x.op2 >= 0x90 && x.op2 <= 0x9F) return 1;   // setcc m8
@@ -793,7 +839,7 @@ inline void build_x86(const UnitIR& ir, const ProjectOptions& opt, ArchView& v) 
             };
             if (e) {
                 by_kind(e->reg, x.reg);
-                by_kind(e->vvvv, x.vvvv);
+                if (hv::vex_uses_vvvv(x)) by_kind(e->vvvv, x.vvvv);  // reserved vvvv (1111b) names no register
                 if (!x.mem) by_kind(e->rm, x.rm);
                 if (e->is4) use_v(x.is4, x.offset);
             } else if (x.mnemonic == "vgatherdps") {

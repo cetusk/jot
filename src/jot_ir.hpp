@@ -795,7 +795,7 @@ enum class KernelAbi : uint8_t {
     AxpyF32 = 4,
     ClampSumF32 = 5,
     SpmvCsrF32 = 6,
-    WaveGeneric = 7,  // template-free unit whose signature matches no gated FFI shape
+    WaveGeneric = 7,  // template-free unit called through the generic gate ffi_call_wave_generic
     GemmMicro6x16F32 = 8,
     ProbeFmaLatency = 9,
     ProbeFmaThroughput = 10,
@@ -811,7 +811,7 @@ inline const char* abi_name(KernelAbi a) {
         case KernelAbi::ClampSumF32: return "clamp_sum_f32_raw(rcx=N, rdx=A, r9=&KernelCtx{lo, hi}) -> xmm0";
         case KernelAbi::SpmvCsrF32:
             return "spmv_csr_f32_raw(rcx=NRows, rdx=row_ptr, r8=col_idx, r9=&KernelCtx{val, X, Y}) -> void";
-        case KernelAbi::WaveGeneric: return "wave_generic_raw(abi.reg_graph, r9=&KernelCtx) (no gated FFI)";
+        case KernelAbi::WaveGeneric: return "wave_generic_raw(abi.reg_graph, r9=&KernelCtx) (ffi_call_wave_generic)";
         case KernelAbi::GemmMicro6x16F32: return "gemm_micro_6x16_f32_raw(rcx=&GemmMicroCtx) -> void";
         case KernelAbi::ProbeFmaLatency: return "probe_fma_latency(rcx=iters) -> xmm0";
         case KernelAbi::ProbeFmaThroughput: return "probe_fma_throughput(rcx=iters) -> xmm0";
