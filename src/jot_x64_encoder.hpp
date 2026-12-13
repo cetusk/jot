@@ -16,6 +16,9 @@
 //       probe_add_chain      (rcx=iters, rdx=addend)            -> rax  (runtime clock probe)
 //       axpy_f32_aot         (rcx=N, rdx=X, r8=Y, r9=&KernelCtx) -> void  (Phase 2, three AOT cache
 //                            regimes incl. vmovntps DRAM streaming; exits through sfence; vzeroupper; ret)
+//   * Phase 2.2 primitives: call rel32 (E8) to helper entries, the canonical #DE-free div / idiv
+//     guards (div_guarded / idiv_guarded), cqo / cdq, and canonical spill-frame prologue / epilogue
+//     plus [rsp + disp] GPR / f32 / f64 / 32B-vector scratch slot moves.
 //   * compile_unit(UnitIR): selects the template named by `uop.template(...)` in the
 //     @silicon block, checks that the IR's abi.reg_graph matches the template exactly,
 //     and honours code.dsb_align(32|64).
@@ -23,6 +26,7 @@
 
 #include "jot_ir.hpp"
 
+#include <bit>
 #include <cstdint>
 #include <expected>
 #include <format>
@@ -281,6 +285,13 @@ public:
         inst(std::move(desc));
         u8(short_form ? 0xEB : 0xE9);
         add_fixup(target, short_form ? 1 : 4);
+    }
+
+    // Phase 2.2 direct call: E8 cd (canonical 5-byte form) to a label bound at a helper function entry.
+    void call(Label target, std::string desc) {
+        inst(std::move(desc));
+        u8(0xE8);
+        add_fixup(target, 4);
     }
 
     // Pads with Intel-recommended multi-byte NOPs until bytes.size() % boundary == 0.
@@ -978,6 +989,139 @@ public:
     void cmovcc_rr64(x64::Cond c, uint8_t d, uint8_t s) {  // REX.W 0F 40+cc /r: d = cc ? s : d (branchless)
         b_.inst(std::format("cmovcc {}, {} ; cmov{}", x64::kGp64[d], x64::kGp64[s], x64::cond_name(c)));
         b_.legacy(std::nullopt, true, {0x0F, uint8_t(0x40 | uint8_t(c))}, d, RM::r(s));
+    }
+
+    // =====================================================================================
+    // Phase 2.2 primitives (PHASE_2_2_SPEC 2-4). Provenance text starts with the TCB's mnemonic.
+    // =====================================================================================
+    // ---- direct calls ---------------------------------------------------------------------
+    // E8 rel32 to a label bound at the entry of a helper function in the same buffer.
+    void call_rel32(const CodeBuffer::Label& target) { b_.call(target, std::format("call fn_L{}", target.id)); }
+
+    // ---- integer division (raw: the TCB admits them only behind the canonical #DE guard) ----
+    void div_r64(uint8_t r) {  // REX.W F7 /6: rdx:rax / r -> rax (quotient), rdx (remainder)
+        b_.inst(std::format("div {}", x64::kGp64[r]));
+        b_.legacy(std::nullopt, true, {0xF7}, 6, RM::r(r));
+    }
+    void div_r32(uint8_t r) {  // F7 /6: edx:eax / r32
+        b_.inst(std::format("div {}", x64::kGp32[r]));
+        b_.legacy(std::nullopt, false, {0xF7}, 6, RM::r(r));
+    }
+    void idiv_r64(uint8_t r) {  // REX.W F7 /7
+        b_.inst(std::format("idiv {}", x64::kGp64[r]));
+        b_.legacy(std::nullopt, true, {0xF7}, 7, RM::r(r));
+    }
+    void idiv_r32(uint8_t r) {  // F7 /7
+        b_.inst(std::format("idiv {}", x64::kGp32[r]));
+        b_.legacy(std::nullopt, false, {0xF7}, 7, RM::r(r));
+    }
+    void cqo() {  // REX.W 99: rdx = sign(rax)
+        b_.inst("cqo");
+        b_.u8(0x48);
+        b_.u8(0x99);
+    }
+    void cdq() {  // 99: edx = sign(eax)
+        b_.inst("cdq");
+        b_.u8(0x99);
+    }
+    void test_rr32(uint8_t a, uint8_t c) {  // 85 /r
+        b_.inst(std::format("test {}, {}", x64::kGp32[a], x64::kGp32[c]));
+        b_.legacy(std::nullopt, false, {0x85}, c, RM::r(a));
+    }
+    // The TCB's canonical #DE-free guards (jot_tcb.hpp check_div_guards). `skip` is bound by the caller
+    // strictly after the division (the fallback path); rax / eax holds the dividend.
+    //   test r, r ; jz skip ; xor edx, edx ; div r
+    void div_guarded(uint8_t r, bool w64, CodeBuffer::Label skip) {
+        if (r == x64::RAX || r == x64::RDX || r == x64::RSP) throw std::logic_error("div_guarded: divisor must not be rax / rdx / rsp");
+        if (w64) test_rr64(r, r);
+        else test_rr32(r, r);
+        b_.jcc(x64::Cond::Z, skip, false, "jz div.skip");
+        xor_rr32(x64::RDX, x64::RDX);
+        if (w64) div_r64(r);
+        else div_r32(r);
+    }
+    //   test r, r ; jz skip ; cmp r, -1 ; jne do ; mov t, INT_MIN ; cmp rax, t ; je skip ; do: cqo|cdq ; idiv r
+    void idiv_guarded(uint8_t r, uint8_t tmp, bool w64, CodeBuffer::Label skip) {
+        if (r == x64::RAX || r == x64::RDX || r == x64::RSP || tmp == x64::RAX || tmp == x64::RDX || tmp == x64::RSP || tmp == r) {
+            throw std::logic_error("idiv_guarded: divisor / scratch must be distinct and not rax / rdx / rsp");
+        }
+        const CodeBuffer::Label do_div = b_.new_label();
+        if (w64) test_rr64(r, r);
+        else test_rr32(r, r);
+        b_.jcc(x64::Cond::Z, skip, false, "jz idiv.skip");
+        grp1_imm8(7, r, -1, w64);
+        b_.jcc(x64::Cond::NZ, do_div, true, "jne idiv.do");
+        if (w64) {
+            mov_r64_imm64(tmp, 0x8000000000000000ull);
+            cmp_rr64(x64::RAX, tmp);
+        } else {
+            mov_r32_imm32(tmp, 0x80000000u);
+            cmp_rr32(x64::RAX, tmp);
+        }
+        b_.jcc(x64::Cond::Z, skip, false, "je idiv.skip");
+        b_.bind(do_div);
+        if (w64) {
+            cqo();
+            idiv_r64(r);
+        } else {
+            cdq();
+            idiv_r32(r);
+        }
+    }
+
+    // ---- canonical spill frame: prologue / epilogue and [rsp + disp] scratch slots ------------
+    void sub_rsp_imm32(uint32_t bytes) { grp1_imm32(5, x64::RSP, int32_t(bytes), true); }  // REX.W 81 /5 id
+    void add_rsp_imm32(uint32_t bytes) { grp1_imm32(0, x64::RSP, int32_t(bytes), true); }  // REX.W 81 /0 id
+    static Mem rsp_mem(int32_t disp) { return Mem{x64::RSP, -1, 1, disp}; }
+    void vmovaps_store_rsp(int32_t disp, uint8_t xmm) { vmovaps_store_xmm128(rsp_mem(disp), xmm); }  // 16B-aligned slot
+    void vmovaps_load_rsp(uint8_t xmm, int32_t disp) { vmovaps_load_xmm128(xmm, rsp_mem(disp)); }
+    void mov_store_rsp_r64(int32_t disp, uint8_t r) { mov_mem_r(rsp_mem(disp), r, true); }  // 8B GPR slot
+    void mov_load_r64_rsp(uint8_t r, int32_t disp) { mov_r64_mem(r, rsp_mem(disp)); }
+    void vmovsd_store_rsp(int32_t disp, uint8_t xmm) { vmovsd_store(rsp_mem(disp), xmm); }  // 8B f64 slot
+    void vmovsd_load_rsp(uint8_t xmm, int32_t disp) { vmovsd_load(xmm, rsp_mem(disp)); }
+    void vmovss_store_rsp(int32_t disp, uint8_t xmm) { vmovss_store(rsp_mem(disp), xmm); }  // 4B f32 (8B slot)
+    void vmovss_load_rsp(uint8_t xmm, int32_t disp) { vmovss_load(xmm, rsp_mem(disp)); }
+    // 32B unaligned vector slots (safe on the 16-byte-aligned rsp of a canonical frame).
+    void vmovupd_store_rsp(int32_t disp, uint8_t ymm) { vmovupd_store(rsp_mem(disp), ymm, true); }
+    void vmovupd_load_rsp(uint8_t ymm, int32_t disp) { vmovupd_load(ymm, rsp_mem(disp), true); }
+    void vmovups_store_rsp(int32_t disp, uint8_t ymm) { vmovups_store(rsp_mem(disp), ymm); }
+    void vmovups_load_rsp(uint8_t ymm, int32_t disp) { vmovups_load(ymm, rsp_mem(disp), true); }
+    void vmovdqu_store_rsp(int32_t disp, uint8_t ymm) {  // VEX.256.F3.0F 7F /r
+        b_.inst(std::format("vmovdqu {}, ymm{}", x64::mem_text(rsp_mem(disp)), ymm));
+        b_.vex(1, 2, false, true, 0x7F, ymm, 0, RM::m(rsp_mem(disp)));
+    }
+    void vmovdqu_load_rsp(uint8_t ymm, int32_t disp) { vmovdqu_load(ymm, rsp_mem(disp)); }
+
+    // Canonical Win64 frame (jot_tcb.hpp verify_spill_frame): pushes of the saved callee-saved GPRs in
+    // ascending register order, sub rsp, F (iff F > 0), then vmovaps [rsp + 16t], xmm(6..15 ascending).
+    // F = 16*X + scratch + (P even ? 8 : 0) unless X == scratch == 0 (then 0), so rsp is 16-byte aligned.
+    static uint32_t frame_bytes(uint16_t gprs, uint16_t xmms, uint32_t scratch) {
+        const unsigned P = unsigned(std::popcount(gprs)), X = unsigned(std::popcount(xmms));
+        if (X == 0 && scratch == 0) return 0;
+        return 16u * X + scratch + ((P % 2 == 0) ? 8u : 0u);
+    }
+    void spill_prologue(uint16_t gprs, uint16_t xmms, uint32_t frame) {
+        for (uint8_t r = 0; r < 16; ++r) {
+            if ((gprs >> r) & 1u) push_r64(r);
+        }
+        if (frame) sub_rsp_imm(frame);
+        int32_t slot = 0;
+        for (uint8_t x = 6; x < 16; ++x) {
+            if ((xmms >> x) & 1u) vmovaps_store_rsp(16 * slot++, x);
+        }
+    }
+    // Emitted before EVERY ret: [vzeroupper] ; vmovaps restores ; add rsp, F ; pops (reverse) ; ret.
+    void spill_epilogue(uint16_t gprs, uint16_t xmms, uint32_t frame, bool vzeroupper_first) {
+        if (vzeroupper_first) vzeroupper();
+        int32_t slot = 0;
+        for (uint8_t x = 6; x < 16; ++x) {
+            if ((xmms >> x) & 1u) vmovaps_load_rsp(x, 16 * slot++);
+        }
+        if (frame) add_rsp_imm(frame);
+        for (int r = 15; r >= 0; --r) {
+            if ((gprs >> r) & 1u) pop_r64(uint8_t(r));
+        }
+        ret();
     }
 
 private:

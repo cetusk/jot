@@ -123,7 +123,8 @@ public:
         // Zero trust: the TCB re-decodes the exact bytes about to be mapped.
         // Spill-frame units are re-verified under the canonical frame grammar the certificate
         // claims (uses_spill_frame is digest-bound, so it cannot be flipped without detection).
-        const VerificationCertificate again = verify_machine_code(code, cert.sha256_ir, cert.uses_spill_frame);
+        // Phase 2.2: multi-function / call-graph certificates re-verify under their digest-bound fn_spans.
+        const VerificationCertificate again = reverify_machine_code(code, cert);
         if (!again.verified || again.cert_digest != cert.cert_digest) {
             return std::unexpected(std::string("re-verification of code bytes does not reproduce the certificate"));
         }

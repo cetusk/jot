@@ -2,7 +2,7 @@
 //
 // A verified unit is keyed by
 //
-//     key = SHA-256( "JOT-CACHE/2" || merkle_root(ir) || kVerifierBuildDigest || kHostSiliconTarget )
+//     key = SHA-256( "JOT-CACHE/5" || merkle_root(ir) || kVerifierBuildDigest || kHostSiliconTarget )
 //
 // so any change to the IR, to the verifier's obligation set (TCB certificate format +
 // hybrid-verifier schema) or to the silicon target yields a different key.
@@ -14,8 +14,9 @@
 //                      header : "JOTCIDX1" | u32 version | u32 record_size | u64 count |
 //                               u64 next_seq | 32 B verifier build digest
 //                      record : 32 B key | u64 last_access_seq | u32 blob_size | u32 flags | 16 B zero
-//   <hex_key>.jcert  one self-checking blob per entry ("JOTCERT1" ... SHA-256 trailer): code bytes,
-//                    VerificationCertificate fields + digest, Tier 1/2/3 verdicts / proofs /
+//   <hex_key>.jcert  one self-checking blob per entry ("JOTCERT1" | u32 blob version | "JOT-CACHE/5" ...
+//                    SHA-256 trailer): code bytes, VerificationCertificate fields + digest (JOT-CERT/5:
+//                    incl. uses_call_graph, fn_count, call_graph_depth, call_graph_max_stack, fn_spans), Tier 1/2/3 verdicts / proofs /
 //                    timings, the report binding (IR root, code hash, certificate digest, report
 //                    digest), the Silicon Provenance Map (interned L2/L0 strings) and build provenance.
 //   .jot-*.tmp       in-flight atomic writes of this cache (the only temp files it ever deletes).
@@ -31,7 +32,8 @@
 //
 // Zero trust: get() never believes a blob. It re-checks the blob's own SHA-256, the key and
 // IR root binding, sha256(code) == cert.sha256_code, re-runs the Minimal TCB
-// (verify_machine_code(code, expected_ir_root)) and requires certificate_intact() plus an
+// (reverify_machine_code: the certificate's own frame / call-graph / function-span policy) and requires
+// certificate_intact() plus an
 // identical certificate digest, and requires the hybrid report to be intact and bound to the
 // expected IR root, these code bytes and that certificate. Any failure evicts the entry and
 // reports a miss. put() refuses a report that is not bound to the entry it is stored with or
@@ -72,21 +74,25 @@ inline constexpr uint32_t kProofCacheIndexVersion = 1;
 inline constexpr uint32_t kProofCacheRecordSize = 64;
 inline constexpr uint32_t kProofCacheBlobVersion = 4;
 inline constexpr std::string_view kProofCacheDefaultDir = ".jot-cache";
+// Phase 2.2 cache schema. The numeric blob container version stays 4 (the blob framing is unchanged); the
+// schema tag written right after it, the cache key and the verifier build digest all name JOT-CACHE/5, so
+// an entry written by an earlier build is never looked up (different key) nor decoded (schema mismatch).
+inline constexpr std::string_view kProofCacheSchema = "JOT-CACHE/5";
 
 // Digest of everything that defines "what was proven": the TCB certificate format, the
 // hybrid verifier's obligation schema and the cache format itself.
 inline Digest verifier_build_digest() {
     Sha256 h;
     h.update("JOT-VERIFIER-BUILD/1");
-    h.update("JOT-CERT/4");
+    h.update(kCertSchema);
     h.update(kHybridVerifierSchema);
-    h.update("JOT-CACHE/2");
+    h.update(kProofCacheSchema);
     return h.finish();
 }
 
 inline Digest proof_cache_key(const Digest& ir_root) {
     Sha256 h;
-    h.update("JOT-CACHE/2");
+    h.update(kProofCacheSchema);
     h.update(ir_root);
     h.update(verifier_build_digest());
     h.update(kHostSiliconTarget);
@@ -232,6 +238,7 @@ inline std::vector<uint8_t> encode_blob(const CacheEntry& e) {
     Writer w;
     w.raw(std::string_view("JOTCERT1"));
     w.u32(kProofCacheBlobVersion);
+    w.str(kProofCacheSchema);
     w.digest(e.key);
     w.digest(e.ir_root);
     w.str(e.unit_name);
@@ -250,6 +257,20 @@ inline std::vector<uint8_t> encode_blob(const CacheEntry& e) {
     w.u32(uint32_t(c.saved_gprs) | (uint32_t(c.saved_xmms) << 16));
     w.u32(c.frame_bytes);
     w.u8(c.uses_nt_stores ? 1 : 0);
+    // JOT-CERT/5: multi-function buffer + static call graph
+    w.u8(c.uses_call_graph ? 1 : 0);
+    w.u32(c.fn_count);
+    w.u32(c.call_graph_depth);
+    w.u32(c.call_graph_max_stack);
+    w.u32(uint32_t(c.fn_spans.size()));
+    for (const FunctionSpan& s : c.fn_spans) {
+        w.str(s.name);
+        w.u32(s.offset);
+        w.u32(s.size);
+        w.u8(uint8_t((s.has_spill_frame ? 1u : 0u) | (s.spill_auto ? 2u : 0u)));
+        w.u32(s.max_scratch);
+        w.u32(uint32_t(s.expected_gprs) | (uint32_t(s.expected_xmms) << 16));
+    }
     w.u8(c.verified ? 1 : 0);
     w.digest(c.cert_digest);
     // Hybrid verifier verdicts
@@ -297,7 +318,7 @@ inline std::optional<CacheEntry> decode_blob(std::span<const uint8_t> blob) {
     if (sha256(body) != trailer) return std::nullopt;
     if (std::memcmp(body.data(), "JOTCERT1", 8) != 0) return std::nullopt;
     Reader r{body, 8};
-    if (r.u32() != kProofCacheBlobVersion) return std::nullopt;
+    if (r.u32() != kProofCacheBlobVersion || r.str() != kProofCacheSchema || !r.ok) return std::nullopt;
     CacheEntry e;
     e.key = r.digest();
     e.ir_root = r.digest();
@@ -320,6 +341,28 @@ inline std::optional<CacheEntry> decode_blob(std::span<const uint8_t> blob) {
     c.saved_xmms = uint16_t(frame_regs >> 16);
     c.frame_bytes = r.u32();
     c.uses_nt_stores = r.u8() != 0;
+    c.uses_call_graph = r.u8() != 0;
+    c.fn_count = r.u32();
+    c.call_graph_depth = r.u32();
+    c.call_graph_max_stack = r.u32();
+    if (auto n = r.count(4 + 4 + 4 + 1 + 4 + 4)) {
+        if (*n > kMaxFunctionSpans) return std::nullopt;
+        for (uint32_t i = 0; i < *n && r.ok; ++i) {
+            FunctionSpan s;
+            s.name = r.str();
+            s.offset = r.u32();
+            s.size = r.u32();
+            const uint8_t flags = r.u8();
+            if (flags > 3) return std::nullopt;
+            s.has_spill_frame = (flags & 1u) != 0;
+            s.spill_auto = (flags & 2u) != 0;
+            s.max_scratch = r.u32();
+            const uint32_t masks = r.u32();
+            s.expected_gprs = uint16_t(masks & 0xFFFFu);
+            s.expected_xmms = uint16_t(masks >> 16);
+            c.fn_spans.push_back(std::move(s));
+        }
+    }
     c.verified = r.u8() != 0;
     c.cert_digest = r.digest();
     e.hybrid.tier1 = get_tier(r);
@@ -634,13 +677,15 @@ private:
         // listing, not stored in the blob) must equal the digest of the freshly derived certificate,
         // and every stored field must agree with the fresh one: certificate_intact() of the stored
         // certificate is thereby established against the re-derived listing.
-        VerificationCertificate fresh = verify_machine_code(e->code, expected_ir_root, c.uses_spill_frame);
+        VerificationCertificate fresh = reverify_machine_code(e->code, c);
         if (!fresh.verified || !certificate_intact(fresh) || fresh.cert_digest != c.cert_digest) return std::nullopt;
         if (fresh.sha256_code != c.sha256_code || fresh.sha256_ir != c.sha256_ir || fresh.code_size != c.code_size ||
             fresh.inst_count != c.inst_count || fresh.used_gprs != c.used_gprs || fresh.used_vecs != c.used_vecs ||
             fresh.writes_memory != c.writes_memory || fresh.uses_spill_frame != c.uses_spill_frame ||
             fresh.saved_gprs != c.saved_gprs || fresh.saved_xmms != c.saved_xmms || fresh.frame_bytes != c.frame_bytes ||
-            fresh.uses_nt_stores != c.uses_nt_stores ||
+            fresh.uses_nt_stores != c.uses_nt_stores || fresh.uses_call_graph != c.uses_call_graph ||
+            fresh.fn_count != c.fn_count || fresh.call_graph_depth != c.call_graph_depth ||
+            fresh.call_graph_max_stack != c.call_graph_max_stack || fresh.fn_spans != c.fn_spans ||
             fresh.code_size != e->code.size()) {
             return std::nullopt;
         }
