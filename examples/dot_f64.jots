@@ -1,0 +1,47 @@
+@unit dot_f64
+@cap.grant(none)
+@axiom spec(N:u64, A:region<f64,N>, B:region<f64,N>) -> f64 {
+  fp.mode(bounded_reassoc, ftz_daz=off)
+  axiom.grounding(dim: A*B -> scalar, symmetry: spec(N,A,B) == spec(N,B,A), oracle: spec(0,A,B) == +0.0)
+  req region.disjoint(A, B)
+  req proof.align(A, 32)
+  req proof.align(B, 32)
+  req proof.size(N <= u64_max / 8)
+  ensures abs(real(result) - sum_real(i in 0..N: real(A[i]) * real(B[i]))) <= gamma_f64(ceil_div(N, 16) + 8) * sum_real(i in 0..N: abs(real(A[i]) * real(B[i])))
+}
+@topology topo(N, A, B) {
+  tier.residency(A, l1_stream)
+  tier.residency(B, l1_stream)
+  tier.residency(lane_iota, l1_hot)
+  layout.synthesize(A, contiguous<align=32>)
+  layout.synthesize(B, contiguous<align=32>)
+  core.pin(pcore, efficiency_class > 0)
+}
+@wave pipe<W=4>(N, A, B) verifies_algebraic(spec) {
+  %z:f64 = const.f64(0.0)
+  %zv:v<4,f64> = splat<4,f64>(%z)
+  %n4:u64 = idx.align_down(N, 4)
+  wave.for %i = 0 to %n4 step 4 unroll(4) iter(%acc = %zv) -> (%acc1) {
+    proof.terminates(steps = N / 4)
+    proof.affine_bounds(%i + 3 < N)
+    %a:v<4,f64> = load.vec<4>(A, %i, align=32)
+    %b:v<4,f64> = load.vec<4>(B, %i, align=32)
+    %acc2:v<4,f64> = ffma(%a, %b, %acc)
+    wave.yield(%acc2)
+  }
+  %io:v<4,u64> = iota<4>()
+  %rem:u64 = idx.rem(N, 4)
+  %m:mask<4> = mask.lt_u64(%io, %rem)
+  proof.affine_bounds(masked(%m, %n4 + lane) < N)
+  %at:v<4,f64> = load.masked<4>(A, %n4, %m)
+  %bt:v<4,f64> = load.masked<4>(B, %n4, %m)
+  %acc3:v<4,f64> = ffma(%at, %bt, %acc1)
+  %s:f64 = reduce.add(%acc3)
+  wave.return(%s)
+}
+@silicon[x86_64.avx2_golden_cove] lowers(pipe<W=4>) verifies_hybrid(spec) {
+  abi.reg_graph in(N=>rcx, A=>rdx, B=>r8, rodata=>r9) out(result=>xmm0) clobber(rax, rcx, rdx, r8, r9, r10, r11, ymm0..ymm5) preserve(win64_nonvolatile)
+  code.dsb_align(64)
+  uop.lower(wave_ssa)
+  proof.hazard_free(no_syscall, no_rowhammer, no_evex, no_indirect_branch, vzeroupper_before_ret, wx_cfi)
+}

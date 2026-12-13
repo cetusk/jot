@@ -882,6 +882,25 @@ public:
         b_.inst(std::format("movzx {}, {}", x64::kGp64[d], x64::kGp8[s]));
         b_.legacy(std::nullopt, true, {0x0F, 0xB6}, d, RM::r(s));
     }
+    void movzx_r64_r16(uint8_t d, uint8_t s) {  // REX.W 0F B7 /r (register form)
+        b_.inst(std::format("movzx {}, {}", x64::kGp64[d], x64::kGp16[s]));
+        b_.legacy(std::nullopt, true, {0x0F, 0xB7}, d, RM::r(s));
+    }
+    void movsx_r64_r8(uint8_t d, uint8_t s) {  // REX.W 0F BE /r (register form)
+        b_.inst(std::format("movsx {}, {}", x64::kGp64[d], x64::kGp8[s]));
+        b_.legacy(std::nullopt, true, {0x0F, 0xBE}, d, RM::r(s));
+    }
+    void movsx_r64_r16(uint8_t d, uint8_t s) {  // REX.W 0F BF /r (register form)
+        b_.inst(std::format("movsx {}, {}", x64::kGp64[d], x64::kGp16[s]));
+        b_.legacy(std::nullopt, true, {0x0F, 0xBF}, d, RM::r(s));
+    }
+    void mov_rr32(uint8_t d, uint8_t s) {  // 89 /r (W0): zero-extends the dword (never elided, even if d == s)
+        alu_rr(0x89, "mov", d, s, false);
+    }
+    void vmovd_to_gp32(uint8_t gp, uint8_t xmm) {  // VEX.128.66.0F.W0 7E /r
+        b_.inst(std::format("vmovd {}, xmm{}", x64::kGp32[gp], xmm));
+        b_.vex(1, 1, false, false, 0x7E, xmm, 0, RM::r(gp));
+    }
     void movsx_r64_m8(uint8_t d, Mem m) {  // REX.W 0F BE /r
         b_.inst(std::format("movsx {}, byte {}", x64::kGp64[d], x64::mem_text(m)));
         b_.legacy(std::nullopt, true, {0x0F, 0xBE}, d, RM::m(m));

@@ -1,0 +1,40 @@
+@unit result_sum_enum
+@cap.grant(none)
+@type enum EvalItem {
+  tag_type u8
+  variant Ok(val:f64) @tag(0)
+  variant Skip @tag(1)
+  layout tag_offset=0 payload_offset=8 size=16 align=8
+}
+@axiom spec(N:u64, E:region<EvalItem,N>) -> f64 {
+  fp.mode(strict_ieee, ftz_daz=off)
+  axiom.grounding(dim: E -> scalar, filter: spec(N,E) == sum(i in 0..N where tag(E[i]) == Ok: E[i].Ok.val), oracle: spec(0,E) == +0.0)
+  req proof.align(E, 8)
+  req proof.size(N <= u64_max / 16)
+  ensures result == fold_seq(i in 0..N, +0.0: acc + (tag(E[i]) == Ok ? E[i].Ok.val : +0.0))
+}
+@topology topo(N, E) {
+  tier.residency(E, l1_stream)
+  layout.synthesize(E, aos<EvalItem, align=8>)
+  core.pin(pcore, efficiency_class > 0)
+}
+@wave pipe<W=1>(N, E) verifies_algebraic(spec) {
+  %z:f64 = const.f64(0.0)
+  wave.for %i = 0 to N step 1 unroll(2) iter(%acc = %z) -> (%acc1) {
+    proof.terminates(steps = N)
+    proof.affine_bounds(%i < N)
+    %t:u8 = enum.tag(E, %i)
+    %isok:bool = cmp.eq(%t, 0)
+    %v:f64 = enum.payload(E, %i, Ok, val)
+    %c:f64 = select.scalar(%isok, %v, %z)
+    %acc2:f64 = fadd(%acc, %c)
+    wave.yield(%acc2)
+  }
+  wave.return(%acc1)
+}
+@silicon[x86_64.avx2_golden_cove] lowers(pipe<W=1>) verifies_hybrid(spec) {
+  abi.reg_graph in(N=>rcx, E=>rdx, ctx=>r9) out(result=>xmm0) clobber(rax, rcx, rdx, r8, r9, r10, r11, ymm0..ymm5) preserve(win64_nonvolatile)
+  code.dsb_align(64)
+  uop.lower(wave_ssa)
+  proof.hazard_free(no_syscall, no_rowhammer, no_evex, no_indirect_branch, vzeroupper_before_ret, wx_cfi)
+}

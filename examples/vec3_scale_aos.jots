@@ -1,0 +1,50 @@
+@unit vec3_scale_aos
+@cap.grant(none)
+@type struct Vec3 {
+  field x:f32 @offset(0)
+  field y:f32 @offset(4)
+  field z:f32 @offset(8)
+  layout size=12 align=4
+}
+@axiom spec(N:u64, V:region_mut<Vec3,N>, s:f32, ax:f32, ay:f32, az:f32) -> f32 {
+  fp.mode(strict_ieee, ftz_daz=off)
+  axiom.grounding(dim: V -> V, scale: V'[i] == s*V[i], oracle: spec(0,V,s,ax,ay,az) == +0.0)
+  req proof.align(V, 4)
+  req proof.size(N <= u64_max / 12)
+  ensures forall(i in 0..N: V'[i].x == s * V[i].x and V'[i].y == s * V[i].y and V'[i].z == s * V[i].z)
+  ensures result == fold_seq(i in 0..N, +0.0: acc + fma(V'[i].z, az, fma(V'[i].y, ay, V'[i].x * ax)))
+  ensures writes(V)
+}
+@topology topo(N, V, s, ax, ay, az) {
+  tier.residency(V, l1_stream)
+  layout.synthesize(V, aos<Vec3, align=4>)
+  core.pin(pcore, efficiency_class > 0)
+}
+@wave pipe<W=1>(N, V, s, ax, ay, az) verifies_algebraic(spec) {
+  %z:f32 = const.f32(0.0)
+  wave.for %i = 0 to N step 1 unroll(2) iter(%acc = %z) -> (%acc1) {
+    proof.terminates(steps = N)
+    proof.affine_bounds(%i < N)
+    %x:f32 = struct.load_field(V, %i, x)
+    %y:f32 = struct.load_field(V, %i, y)
+    %w:f32 = struct.load_field(V, %i, z)
+    %x1:f32 = fmul(%x, s)
+    %y1:f32 = fmul(%y, s)
+    %w1:f32 = fmul(%w, s)
+    struct.store_field(V, %i, x, %x1)
+    struct.store_field(V, %i, y, %y1)
+    struct.store_field(V, %i, z, %w1)
+    %d0:f32 = fmul(%x1, ax)
+    %d1:f32 = ffma(%y1, ay, %d0)
+    %d2:f32 = ffma(%w1, az, %d1)
+    %acc2:f32 = fadd(%acc, %d2)
+    wave.yield(%acc2)
+  }
+  wave.return(%acc1)
+}
+@silicon[x86_64.avx2_golden_cove] lowers(pipe<W=1>) verifies_hybrid(spec) {
+  abi.reg_graph in(N=>rcx, V=>rdx, ctx=>r9) out(result=>xmm0) clobber(rax, rcx, rdx, r8, r9, r10, r11, ymm0..ymm5) preserve(win64_nonvolatile)
+  code.dsb_align(64)
+  uop.lower(wave_ssa)
+  proof.hazard_free(no_syscall, no_rowhammer, no_evex, no_indirect_branch, vzeroupper_before_ret, wx_cfi)
+}
