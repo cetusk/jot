@@ -30,6 +30,7 @@
 #include "jot_tcb.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -67,6 +68,7 @@ public:
             abi_ = o.abi_;
             align_ = o.align_;
             code_hash_ = o.code_hash_;
+            ir_hash_ = o.ir_hash_;
         }
         return *this;
     }
@@ -128,8 +130,12 @@ public:
         if (!rodata_free && !verify_rodata(abi::kRodata)) {
             return std::unexpected(std::string("kernel rodata pool failed verification"));
         }
-        if (required_align < 32 || (required_align & (required_align - 1)) != 0) {
-            return std::unexpected(std::string("required alignment must be a power of two >= 32"));
+        // Dense AVX2 ABIs keep the ymm vmovaps contract (>= 32); the sealed CSR ABI is element-aligned
+        // (>= 4); template-free WaveGeneric units carry their exact per-region proof.align contract
+        // (any power of two, enforced per argument by ffi_call_wave_generic).
+        const uint32_t min_required = kind == abi::KernelAbi::WaveGeneric ? 1u : kind == abi::KernelAbi::SpmvCsrF32 ? 4u : 32u;
+        if (required_align < min_required || (required_align & (required_align - 1)) != 0) {
+            return std::unexpected(std::format("required alignment must be a power of two >= {}", min_required));
         }
 
         SYSTEM_INFO si;
@@ -166,6 +172,7 @@ public:
         u.abi_ = kind;
         u.align_ = required_align;
         u.code_hash_ = cert.sha256_code;
+        u.ir_hash_ = cert.sha256_ir;
         return u;
     }
 
@@ -179,6 +186,8 @@ public:
     size_t size() const noexcept { return size_; }
     const void* address() const noexcept { return mem_; }
     const Digest& code_hash() const noexcept { return code_hash_; }
+    // merkle_root of the IR the (digest-bound, re-verified) certificate was issued for.
+    const Digest& ir_hash() const noexcept { return ir_hash_; }
 
 private:
     void release() noexcept {
@@ -191,6 +200,7 @@ private:
     abi::KernelAbi abi_ = abi::KernelAbi::DotF32;
     uint32_t align_ = 32;
     Digest code_hash_{};
+    Digest ir_hash_{};
 };
 
 // =====================================================================================
@@ -1184,6 +1194,274 @@ private:
     double tsc_ghz_ = 1;
     double tsc_drift_ = 0;
 };
+
+// =====================================================================================
+// Phase 2.1: generic verified FFI ingress gate (PHASE_2_1_SPEC.md section 4)
+// =====================================================================================
+// Calls ANY template-free `uop.lower(wave_ssa)` unit from C++ without a bespoke wrapper. The gate is
+// driven by the unit's own IrContract (verify_ir of the exact IR the certificate is bound to):
+//   0. unit loaded; contract.ir_hash == unit.ir_hash() (the contract describes THIS unit); lowering is
+//      wave_ssa (no hand-written template ABI), no spill frame, no sealed index / csr_ptr regions
+//      (those are only constructible through SealedCsrMatrix and its dedicated gate)
+//   1. args.size() == contract.params.size() <= 7; every arg kind matches its @axiom type (scalar class
+//      and value range for the declared width, read-only vs mutable region, element byte size)
+//   2. every non-empty region: non-NULL, address % proof.align == 0 (and % the caller's claimed
+//      alignment), count >= the evaluated region<T, Len> length, elem_size * count without 64-bit
+//      overflow or address-space wrap
+//   3. pairwise byte-disjointness of every req region.disjoint(a, b) pair
+//   4. MXCSR FTZ = DAZ = 0 when fp.mode(.., ftz_daz=off)
+//   5. KernelCtx{&kRodata, arg[i] = raw}, rcx / rdx / r8 from abi.reg_graph in(...), r9 = &ctx (or
+//      &kRodata for in(rodata=>r9) units), lfence, call through the trampoline of contract.ret_type.
+struct GenericArg {
+    enum class Kind : uint8_t { ScalarU64, ScalarI64, ScalarF32, ScalarF64, ScalarBool, RegionRO, RegionMut };
+    Kind kind = Kind::ScalarU64;
+    uint64_t raw = 0;      // scalar bits (zero- / sign-extended to 64 bits, f32 in the low dword) or pointer address
+    size_t elem_size = 0;  // region element byte size (0 for scalars)
+    size_t count = 0;      // region element count (0 for scalars)
+    uint32_t align = 1;    // caller-guaranteed alignment (power of two; checked against the actual address)
+
+    static GenericArg u64(uint64_t v) { return GenericArg{Kind::ScalarU64, v, 0, 0, 1}; }
+    static GenericArg i64(int64_t v) { return GenericArg{Kind::ScalarI64, uint64_t(v), 0, 0, 1}; }
+    static GenericArg f32(float v) { return GenericArg{Kind::ScalarF32, uint64_t(std::bit_cast<uint32_t>(v)), 0, 0, 1}; }
+    static GenericArg f64(double v) { return GenericArg{Kind::ScalarF64, std::bit_cast<uint64_t>(v), 0, 0, 1}; }
+    static GenericArg boolean(bool v) { return GenericArg{Kind::ScalarBool, v ? 1u : 0u, 0, 0, 1}; }
+    template <class T>
+    static GenericArg region(const T* p, size_t n, uint32_t align = 1) {
+        return GenericArg{Kind::RegionRO, uint64_t(reinterpret_cast<uintptr_t>(p)), sizeof(T), n, align};
+    }
+    template <class T>
+    static GenericArg region_mut(T* p, size_t n, uint32_t align = 1) {
+        return GenericArg{Kind::RegionMut, uint64_t(reinterpret_cast<uintptr_t>(p)), sizeof(T), n, align};
+    }
+    // Untyped region (e.g. an array of a @type struct): elem_size must equal the declared layout size.
+    static GenericArg region_bytes(const void* p, size_t elem_size, size_t n, bool mut, uint32_t align = 1) {
+        return GenericArg{mut ? Kind::RegionMut : Kind::RegionRO, uint64_t(reinterpret_cast<uintptr_t>(p)), elem_size, n, align};
+    }
+};
+
+struct GenericResult {
+    uint64_t gpr_bits = 0;   // rax (bool / i* / u*), normalized to the declared width (zero / sign extension)
+    uint64_t xmm0_bits = 0;  // low 32 bits = f32, 64 bits = f64
+};
+
+namespace ffi_detail {
+
+using GenericVoidFn = void (*)(uint64_t, uint64_t, uint64_t, const void*);
+using GenericGprFn = uint64_t (*)(uint64_t, uint64_t, uint64_t, const void*);
+using GenericF32Fn = float (*)(uint64_t, uint64_t, uint64_t, const void*);
+using GenericF64Fn = double (*)(uint64_t, uint64_t, uint64_t, const void*);
+
+// Evaluates a region length expression over the unit's scalar arguments: a '+'-sum of terms, each a
+// '*'-product of canonical decimal literals and unsigned / non-negative integer parameters. Anything
+// else (unknown identifiers, '-', '/', parentheses) is not evaluable: the gate fails closed.
+inline std::optional<uint64_t> eval_len(std::string_view e, const IrContract& c, std::span<const GenericArg> args) {
+    auto trim = [](std::string_view s) {
+        while (!s.empty() && s.front() == ' ') s.remove_prefix(1);
+        while (!s.empty() && s.back() == ' ') s.remove_suffix(1);
+        return s;
+    };
+    auto atom = [&](std::string_view a) -> std::optional<uint64_t> {
+        a = trim(a);
+        if (a.empty()) return std::nullopt;
+        if (a.front() >= '0' && a.front() <= '9') {
+            if (a.size() > 18 || (a.size() > 1 && a.front() == '0')) return std::nullopt;
+            uint64_t v = 0;
+            for (char ch : a) {
+                if (ch < '0' || ch > '9') return std::nullopt;
+                v = v * 10 + uint64_t(ch - '0');
+            }
+            return v;
+        }
+        for (size_t i = 0; i < c.params.size(); ++i) {
+            const auto& p = c.params[i];
+            if (p.name != a || p.is_region || !scalar_is_int(p.scalar)) continue;
+            if (scalar_signed(p.scalar) && int64_t(args[i].raw) < 0) return std::nullopt;
+            return args[i].raw;
+        }
+        return std::nullopt;
+    };
+    uint64_t sum = 0;
+    size_t pos = 0;
+    while (pos <= e.size()) {
+        size_t plus = e.find('+', pos);
+        if (plus == std::string_view::npos) plus = e.size();
+        const std::string_view term = e.substr(pos, plus - pos);
+        uint64_t prod = 1;
+        size_t tp = 0;
+        while (tp <= term.size()) {
+            size_t star = term.find('*', tp);
+            if (star == std::string_view::npos) star = term.size();
+            auto v = atom(term.substr(tp, star - tp));
+            if (!v) return std::nullopt;
+            auto m = mul_u64(prod, *v);
+            if (!m) return std::nullopt;
+            prod = *m;
+            tp = star + 1;
+        }
+        auto s2 = add_u64(sum, prod);
+        if (!s2) return std::nullopt;
+        sum = *s2;
+        pos = plus + 1;
+    }
+    return sum;
+}
+
+// Normalizes rax to the declared integer result width (Win64 leaves bits above the width undefined).
+inline uint64_t normalize_gpr(uint64_t v, ScalarTy t) {
+    switch (t) {
+        case ScalarTy::Bool: return v & 0xFFu;
+        case ScalarTy::U8: return v & 0xFFu;
+        case ScalarTy::U16: return v & 0xFFFFu;
+        case ScalarTy::U32: return v & 0xFFFFFFFFu;
+        case ScalarTy::I8: return uint64_t(int64_t(int8_t(uint8_t(v))));
+        case ScalarTy::I16: return uint64_t(int64_t(int16_t(uint16_t(v))));
+        case ScalarTy::I32: return uint64_t(int64_t(int32_t(uint32_t(v))));
+        default: return v;
+    }
+}
+
+}  // namespace ffi_detail
+
+inline std::expected<GenericResult, std::string> ffi_call_wave_generic(const ExecutableUnit& unit, const IrContract& contract,
+                                                                        std::span<const GenericArg> args) {
+    using namespace ffi_detail;
+    using K = GenericArg::Kind;
+    auto fail = [](std::string m) { return std::unexpected(std::format("ffi.ingress_gate: {}", m)); };
+
+    // ---- 0. the contract describes exactly this verified, template-free unit ---------------
+    if (!unit.loaded()) return fail("unit is not loaded");
+    const abi::KernelAbi kind = unit.abi();
+    if (kind != abi::KernelAbi::WaveGeneric && kind != abi::KernelAbi::DotF32 && kind != abi::KernelAbi::AxpyF32 &&
+        kind != abi::KernelAbi::ClampSumF32) {
+        return fail(std::format("kernel ABI '{}' has no generic KernelCtx entry", abi::abi_name(kind)));
+    }
+    if (unit.ir_hash() == Digest{} || contract.ir_hash != unit.ir_hash()) {
+        return fail("IrContract is not derived from the IR this unit's certificate is bound to");
+    }
+    if (contract.lowering != "wave_ssa" || !contract.uop_template.empty()) {
+        return fail("only template-free uop.lower(wave_ssa) units use the generic KernelCtx ABI");
+    }
+    if (contract.has_spill_frame) return fail("spill-frame units have a dedicated context ABI");
+    const bool ret_void = contract.ret_type == "void";
+    const auto ret_scalar = parse_scalar(contract.ret_type);
+    if (!ret_void && !ret_scalar) return fail(std::format("unsupported result type '{}'", contract.ret_type));
+
+    // ---- 1. arity and per-argument kind / width ------------------------------------------
+    if (args.size() != contract.params.size()) {
+        return fail(std::format("{} arguments for {} @axiom parameters", args.size(), contract.params.size()));
+    }
+    if (args.size() > abi::kKernelCtxMaxArgs) return fail("more than 7 parameters do not fit the KernelCtx");
+    for (size_t i = 0; i < args.size(); ++i) {
+        const GenericArg& a = args[i];
+        const auto& p = contract.params[i];
+        if (p.is_region) {
+            if (p.is_sealed || p.is_index) {
+                return fail(std::format("'{}' is a sealed index region (use the SealedCsrMatrix gate)", p.name));
+            }
+            const K want = p.is_mut ? K::RegionMut : K::RegionRO;
+            if (a.kind != want) {
+                return fail(std::format("'{}' expects a {} region", p.name, p.is_mut ? "mutable" : "read-only"));
+            }
+            if (p.elem_size == 0 || a.elem_size != p.elem_size) {
+                return fail(std::format("'{}' element size {} != declared {} ({})", p.name, a.elem_size, p.elem_size, p.elem_type));
+            }
+            continue;
+        }
+        const ScalarTy t = p.scalar;
+        const K want = t == ScalarTy::Bool ? K::ScalarBool
+                       : t == ScalarTy::F32 ? K::ScalarF32
+                       : t == ScalarTy::F64 ? K::ScalarF64
+                       : scalar_signed(t)   ? K::ScalarI64
+                                            : K::ScalarU64;
+        if (a.kind != want || a.elem_size != 0 || a.count != 0) {
+            return fail(std::format("'{}' expects a scalar {} argument", p.name, scalar_name(t)));
+        }
+        const unsigned bits = unsigned(scalar_size(t)) * 8u;
+        bool in_range = true;
+        if (t == ScalarTy::Bool) {
+            in_range = a.raw <= 1;
+        } else if (bits < 64 && t != ScalarTy::F64) {
+            if (scalar_signed(t)) {
+                const int64_t v = int64_t(a.raw), lim = int64_t(1) << (bits - 1);
+                in_range = v >= -lim && v < lim;
+            } else {
+                in_range = (a.raw >> bits) == 0;  // u8 / u16 / u32 zero-extended, f32 bits in the low dword
+            }
+        }
+        if (!in_range) return fail(std::format("'{}' value 0x{:x} does not fit {}", p.name, a.raw, scalar_name(t)));
+    }
+
+    // ---- 2. regions: non-NULL, alignment, length, no overflow / wrap ------------------------
+    std::vector<uint64_t> bytes(args.size(), 0);
+    for (size_t i = 0; i < args.size(); ++i) {
+        const auto& p = contract.params[i];
+        if (!p.is_region) continue;
+        const GenericArg& a = args[i];
+        const auto len = eval_len(p.len_expr, contract, args);
+        if (!len) return fail(std::format("length '{}' of '{}' is not evaluable from the scalar arguments", p.len_expr, p.name));
+        if (a.count < *len) return fail(std::format("'{}' has {} elements, but the unit accesses {}", p.name, a.count, *len));
+        const auto nb = mul_u64(a.elem_size, a.count);
+        if (!nb) return fail(std::format("'{}': elem_size * count overflows 64 bits", p.name));
+        bytes[i] = *nb;
+        if (a.count == 0) continue;
+        const void* ptr = reinterpret_cast<const void*>(uintptr_t(a.raw));
+        if (ptr == nullptr) return fail(std::format("'{}' is NULL with {} elements", p.name, a.count));
+        if (a.align == 0 || (a.align & (a.align - 1)) != 0) return fail(std::format("'{}': claimed alignment {} is not a power of two", p.name, a.align));
+        if (a.raw % p.req_align != 0) return fail(std::format("'{}' = {} violates proof.align({}, {})", p.name, ptr, p.name, p.req_align));
+        if (a.raw % a.align != 0) return fail(std::format("'{}' = {} violates the caller-claimed alignment {}", p.name, ptr, a.align));
+        if (!range_ok(ptr, *nb)) return fail(std::format("'{}' + {} bytes wraps the address space", p.name, *nb));
+    }
+
+    // ---- 3. req region.disjoint(a, b) ------------------------------------------------------
+    for (const auto& [x, y] : contract.disjoint_pairs) {
+        size_t ix = args.size(), iy = args.size();
+        for (size_t i = 0; i < args.size(); ++i) {
+            if (contract.params[i].name == x) ix = i;
+            if (contract.params[i].name == y) iy = i;
+        }
+        if (ix == args.size() || iy == args.size()) return fail(std::format("region.disjoint({}, {}) names no parameter", x, y));
+        const void* px = reinterpret_cast<const void*>(uintptr_t(args[ix].raw));
+        const void* py = reinterpret_cast<const void*>(uintptr_t(args[iy].raw));
+        if (!disjoint_bytes(px, bytes[ix], py, bytes[iy])) return fail(std::format("region.disjoint({}, {}) violated", x, y));
+    }
+
+    // ---- 4. fp.mode ftz_daz=off -------------------------------------------------------------
+    if (contract.ftz_daz == "off" && !mxcsr_ftz_daz_off()) return std::unexpected(std::string(kFtzDazRejected));
+
+    // ---- 5. registers + context, lfence, call ---------------------------------------------------
+    if (contract.ctx_gpr >= 0 && contract.ctx_gpr != 9) return fail("abi.reg_graph binds ctx to a register other than r9");
+    if (contract.rodata_gpr >= 0 && contract.rodata_gpr != 9) return fail("abi.reg_graph binds rodata to a register other than r9");
+    if (contract.ctx_gpr == 9 && contract.rodata_gpr == 9) return fail("abi.reg_graph binds both ctx and rodata to r9");
+    alignas(64) abi::KernelCtx ctx{};
+    ctx.rodata = &abi::kRodata;
+    uint64_t reg[3] = {0, 0, 0};  // rcx, rdx, r8
+    bool bound[3] = {false, false, false};
+    for (size_t i = 0; i < args.size(); ++i) {
+        ctx.arg[i] = args[i].raw;
+        const int g = contract.params[i].in_gpr;
+        if (g < 0) continue;
+        const int slot = g == 1 ? 0 : g == 2 ? 1 : g == 8 ? 2 : -1;
+        if (slot < 0 || bound[slot]) {
+            return fail(std::format("abi.reg_graph in({}=>...) is not one distinct Win64 argument register rcx / rdx / r8",
+                                    contract.params[i].name));
+        }
+        bound[slot] = true;
+        reg[slot] = args[i].raw;
+    }
+    const void* r9 = contract.rodata_gpr == 9 ? static_cast<const void*>(&abi::kRodata) : static_cast<const void*>(&ctx);
+    GenericResult out;
+    _mm_lfence();  // no speculative entry into the unit with unchecked arguments
+    if (ret_void) {
+        unit.entry<GenericVoidFn>()(reg[0], reg[1], reg[2], r9);
+    } else if (*ret_scalar == ScalarTy::F32) {
+        out.xmm0_bits = uint64_t(std::bit_cast<uint32_t>(unit.entry<GenericF32Fn>()(reg[0], reg[1], reg[2], r9)));
+    } else if (*ret_scalar == ScalarTy::F64) {
+        out.xmm0_bits = std::bit_cast<uint64_t>(unit.entry<GenericF64Fn>()(reg[0], reg[1], reg[2], r9));
+    } else {
+        out.gpr_bits = normalize_gpr(unit.entry<GenericGprFn>()(reg[0], reg[1], reg[2], r9), *ret_scalar);
+    }
+    return out;
+}
 
 // =====================================================================================
 // ThermalSelfMonitor

@@ -15,6 +15,7 @@
 //     system groups 0F 00 / 0F 01, invd/wbinvd, clts   -- privileged or OS entry
 //   * clflush / clflushopt / clwb (0F AE /7, 66 0F AE /6,/7)        -- Rowhammer primitive
 //   * indirect call/jmp (FF /2,/3,/4,/5)                             -- Spectre v2 / CFI
+//   * raw div / idiv (F6 /6,/7, F7 /6,/7)                            -- #DE trap (hazard.div_trap)
 //   * any stack instruction (push/pop/call/enter/leave/pushf/popf)   -- zero-spill leaf contract
 //   * any reference to a Win64 non-volatile register (rbx, rbp, rsp, rsi, rdi, r12-r15,
 //     xmm6-xmm15)                                                     -- volatile-only leaf
@@ -48,6 +49,7 @@
 #pragma once
 
 #include "jot_ir.hpp"
+#include "jot_types.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -96,6 +98,29 @@ struct IrContract {
     uint32_t spill_scratch_bytes = 0;
     // Phase 2: @topology tier.residency(<region_mut>, nt_bypass) witnesses (non-temporal stores)
     std::vector<std::string> nt_bypass_regions;
+    // ---- Phase 2.1: typed signature (consumed by ffi_call_wave_generic) ----------------------
+    TypeRegistry types;              // verified @type struct / enum declarations
+    std::string ret_type;            // void | bool | i8..i64 | u8..u64 | f32 | f64
+    struct IrParamSpec {
+        std::string name;
+        std::string type_text;       // exact @axiom type text, e.g. "u64", "region_mut<f64, N>"
+        bool is_region = false;      // region<T, Len> or region_mut<T, Len>
+        bool is_mut = false;         // region_mut<T, Len>
+        bool is_sealed = false;      // req proof.sealed(<name>)
+        bool is_index = false;       // region element is a sealed domain type: index<R> / csr_ptr<NNZ>
+        ScalarTy scalar = ScalarTy::U64;  // scalar parameter type, or the region's scalar element type
+        std::string elem_type;       // region element type text: scalar name, index<..>, csr_ptr<..> or @type name
+        size_t elem_size = 0;        // region element byte size
+        size_t elem_align = 1;       // region element natural alignment
+        uint32_t req_align = 1;      // strongest req proof.align(<name>, k) (1 for scalars)
+        std::string len_expr;        // region length expression (second region<..> argument)
+        int8_t in_gpr = -1;          // abi.reg_graph in(<name>=>reg) GPR index, -1: KernelCtx only
+    };
+    std::vector<IrParamSpec> params;  // @axiom signature order (== KernelCtx::arg order)
+    std::set<std::pair<std::string, std::string>> disjoint_pairs;  // req region.disjoint(a, b), (min, max)
+    int8_t ctx_gpr = -1;             // abi.reg_graph in(ctx=>reg)
+    int8_t rodata_gpr = -1;          // abi.reg_graph in(rodata=>reg)
+    Digest ir_hash{};                // merkle_root of the IR this contract was derived from
 };
 
 // Win64 callee-saved GPRs a spill frame may save (rsp is never one of them).
@@ -406,10 +431,22 @@ inline IrCheckResult verify_ir(const UnitIR& ir) {
 
     // ---- directive inventory -------------------------------------------------------
     static constexpr std::string_view kKnown[] = {"unit", "cap.grant", "axiom", "topology", "wave", "silicon"};
+    res.contract.ir_hash = merkle_root(ir);
+    bool axiom_seen = false;
     for (const Directive& d : ir.directives) {
+        if (d.name == "type") {  // Phase 2.1: zero or more @type struct / enum declarations before @axiom
+            if (axiom_seen) add("ir.type_order", "@type " + d.header, "@type declarations must precede @axiom");
+            continue;
+        }
+        axiom_seen = axiom_seen || d.name == "axiom";
         if (std::find(std::begin(kKnown), std::end(kKnown), d.name) == std::end(kKnown)) {
             add("ir.unknown_directive", "@" + d.name, "directive is not part of the Milestone 0.1 protocol");
         }
+    }
+    {
+        TypeCheckResult tc = parse_and_verify_types(ir);
+        for (TypeDiagnostic& t : tc.diagnostics) add(std::move(t.code), std::move(t.where), std::move(t.message));
+        res.contract.types = std::move(tc.registry);
     }
     for (auto name : kKnown) {
         const size_t n = ir.count(name);
@@ -445,9 +482,22 @@ inline IrCheckResult verify_ir(const UnitIR& ir) {
         const std::string_view hdr = ax->header;
         const size_t arrow = hdr.rfind(" -> ");
         auto sig = parse_call(arrow == std::string_view::npos ? hdr : hdr.substr(0, arrow), true);
+        auto& PS = res.contract.params;
+        auto param_of = [&](std::string_view n) -> IrContract::IrParamSpec* {
+            for (auto& ps : PS) {
+                if (ps.name == n) return &ps;
+            }
+            return nullptr;
+        };
         if (!sig || arrow == std::string_view::npos) {
             add("ir.axiom_signature", "@axiom", "expected 'name(params) -> type'");
         } else {
+            // Phase 2.1 result types: void, bool, i8..i64, u8..u64, f32, f64 (rax / xmm0).
+            res.contract.ret_type = std::string(trim(hdr.substr(arrow + 4)));
+            if (res.contract.ret_type != "void" && !parse_scalar(res.contract.ret_type)) {
+                add("ir.ret_type", "@axiom",
+                    std::format("result type '{}' must be void or a scalar (bool, i8..i64, u8..u64, f32, f64)", res.contract.ret_type));
+            }
             for (const std::string& p : sig->args) {
                 const size_t colon = p.find(':');
                 if (colon == std::string::npos) {
@@ -455,11 +505,24 @@ inline IrCheckResult verify_ir(const UnitIR& ir) {
                     continue;
                 }
                 const std::string_view type = trim(std::string_view(p).substr(colon + 1));
+                IrContract::IrParamSpec ps;
+                ps.name = std::string(trim(std::string_view(p).substr(0, colon)));
+                ps.type_text = std::string(type);
                 if (starts_with(type, "region<") || starts_with(type, "region_mut<")) {
-                    if (starts_with(type, "region_mut<")) res.contract.has_mut_region = true;
-                    res.contract.region_params.emplace_back(trim(std::string_view(p).substr(0, colon)));
-                    region_types.emplace_back(res.contract.region_params.back(), std::string(type));
+                    ps.is_region = true;
+                    ps.is_mut = starts_with(type, "region_mut<");
+                    if (ps.is_mut) res.contract.has_mut_region = true;
+                    res.contract.region_params.push_back(ps.name);
+                    region_types.emplace_back(ps.name, std::string(type));
+                } else if (auto st = parse_scalar(type)) {
+                    ps.scalar = *st;
+                } else {
+                    add("ir.param_type", "@axiom",
+                        std::format("parameter '{}' has unsupported type '{}' (scalar, region<T, Len> or region_mut<T, Len>)",
+                                    ps.name, type));
                 }
+                if (param_of(ps.name)) add("ir.axiom_signature", "@axiom", std::format("duplicate parameter '{}'", ps.name));
+                PS.push_back(std::move(ps));
             }
         }
         // Sealed domain-proven element types (Phase 1):
@@ -474,7 +537,18 @@ inline IrCheckResult verify_ir(const UnitIR& ir) {
                 add("ir.region_type", "@axiom", std::format("region '{}' expects region<elem, len>", name));
                 continue;
             }
+            IrContract::IrParamSpec* rp = param_of(name);
+            if (rp) {
+                rp->elem_type = std::string(elem);
+                rp->len_expr = targs[1];
+            }
             if (starts_with(elem, "index<") || starts_with(elem, "csr_ptr<")) {
+                if (rp) {  // sealed domain elements are u32 (bounded index / CSR row pointer)
+                    rp->is_index = true;
+                    rp->scalar = ScalarTy::U32;
+                    rp->elem_size = 4;
+                    rp->elem_align = 4;
+                }
                 if (type.starts_with("region_mut<")) {
                     add("ir.sealed_mut", "@axiom", std::format("sealed index region '{}' cannot be region_mut", name));
                 }
@@ -518,8 +592,20 @@ inline IrCheckResult verify_ir(const UnitIR& ir) {
                                         inner, name));
                     }
                 }
-            } else if (elem != "f32" && elem != "u32" && elem != "u64") {
-                add("ir.region_type", "@axiom", std::format("unsupported element type '{}' of '{}'", elem, name));
+            } else if (auto st = parse_scalar(elem)) {
+                if (rp) {
+                    rp->scalar = *st;
+                    rp->elem_size = scalar_size(*st);
+                    rp->elem_align = scalar_align(*st);
+                }
+            } else if (res.contract.types.is_composite(elem)) {
+                if (rp) {
+                    rp->elem_size = *res.contract.types.sizeof_type(elem);
+                    rp->elem_align = std::max<size_t>(1, *res.contract.types.alignof_type(elem));
+                }
+            } else {
+                add("ir.region_type", "@axiom",
+                    std::format("unsupported element type '{}' of '{}' (scalar, index<R>, csr_ptr<NNZ> or declared @type)", elem, name));
             }
         }
         size_t fp_count = 0, grounding = 0, ensures = 0;
@@ -545,6 +631,15 @@ inline IrCheckResult verify_ir(const UnitIR& ir) {
         auto is_sealed = [&](const std::string& n) {
             return std::find(res.contract.sealed_regions.begin(), res.contract.sealed_regions.end(), n) !=
                    res.contract.sealed_regions.end();
+        };
+        for (auto& ps : PS) ps.is_sealed = ps.is_region && is_sealed(ps.name);
+        // Generalized alignment floor (PHASE_2_1_SPEC 1.3): unsealed dense f32 regions keep the ymm
+        // vmovaps contract (>= 32); every other region needs a power of two >= alignof(element).
+        auto align_floor = [&](const std::string& n) -> uint64_t {
+            const IrContract::IrParamSpec* ps = param_of(n);
+            if (!ps) return 32;
+            if (ps->elem_type == "f32" && !ps->is_sealed) return 32;
+            return std::max<uint64_t>(1, ps->elem_align);
         };
         for (const std::string& n : needs_seal) {
             if (!is_sealed(n)) {
@@ -592,14 +687,16 @@ inline IrCheckResult verify_ir(const UnitIR& ir) {
                     const auto k = c->args.size() == 2 ? parse_uint(c->args[1]) : std::nullopt;
                     if (c->args.size() != 2 || !is_region(c->args[0]) || !k) {
                         add("ir.align", where, "proof.align(<region>, <bytes>) expected");
-                    } else if (*k > (1ull << 30) || (*k & (*k - 1)) != 0 || *k < (is_sealed(c->args[0]) ? 4u : 32u)) {
-                        // Dense regions keep the ymm contract (>= 32). Sealed CSR regions (row_ptr,
-                        // col_idx, per-row val slices) are element-aligned only: their kernels may use
-                        // unaligned / masked / gathered accesses exclusively.
+                    } else if (*k > (1ull << 30) || (*k & (*k - 1)) != 0 || *k < align_floor(c->args[0])) {
+                        // Dense unsealed f32 regions keep the ymm contract (>= 32). Sealed CSR regions
+                        // (row_ptr, col_idx, per-row val slices), non-f32 scalar regions and @type
+                        // regions are element-aligned only: their kernels use exact-width scalar,
+                        // unaligned, masked or gathered accesses.
+                        const uint64_t floor = align_floor(c->args[0]);
                         add("ir.align_insufficient", where,
-                            is_sealed(c->args[0])
-                                ? std::format("alignment {} of sealed region must be a power of two in [4, 2^30]", *k)
-                                : std::format("alignment {} must be a power of two in [32, 2^30] (ymm vmovaps contract)", *k));
+                            floor == 32 ? std::format("alignment {} must be a power of two in [32, 2^30] (ymm vmovaps contract)", *k)
+                                        : std::format("alignment {} of region '{}' must be a power of two in [{}, 2^30]", *k,
+                                                      c->args[0], floor));
                     } else {
                         aligns.emplace_back(c->args[0], *k);
                     }
@@ -626,13 +723,14 @@ inline IrCheckResult verify_ir(const UnitIR& ir) {
                 if (n == r) best = std::max(best, k);
             }
             if (best == 0) {
-                add("ir.align_missing", "@axiom",
-                    std::format("missing witness: req proof.align({}, >={})", r, is_sealed(r) ? 4 : 32));
+                add("ir.align_missing", "@axiom", std::format("missing witness: req proof.align({}, >={})", r, align_floor(r)));
             } else {
                 min_align = (min_align == 0) ? uint32_t(best) : std::min(min_align, uint32_t(best));
+                if (auto* ps = param_of(r)) ps->req_align = std::max(ps->req_align, uint32_t(best));
             }
         }
         res.contract.min_align = min_align;
+        res.contract.disjoint_pairs = disjoint;
     }
 
     // ---- @topology --------------------------------------------------------------------
@@ -747,6 +845,27 @@ inline IrCheckResult verify_ir(const UnitIR& ir) {
             if (starts_with(s.head, "abi.reg_graph ")) {
                 ++reg_graph;
                 collect_declared_regs(s.head, res.contract.allowed_gprs, res.contract.allowed_vecs);
+                // in(name=>gpr, ...): which @axiom parameters arrive in Win64 argument registers.
+                if (const size_t in = s.head.find(" in("); in != std::string::npos) {
+                    const size_t close = s.head.find(')', in);
+                    const std::string_view list = close == std::string::npos
+                                                      ? std::string_view()
+                                                      : std::string_view(s.head).substr(in + 4, close - in - 4);
+                    for (const std::string& e : split_args(list, false)) {
+                        const size_t arrow = e.find("=>");
+                        if (arrow == std::string::npos) continue;
+                        const std::string nm(trim(std::string_view(e).substr(0, arrow)));
+                        const auto g = parse_gpr_reg(trim(std::string_view(e).substr(arrow + 2)));
+                        if (!g) continue;
+                        if (nm == "ctx") res.contract.ctx_gpr = int8_t(*g);
+                        else if (nm == "rodata") res.contract.rodata_gpr = int8_t(*g);
+                        else {
+                            for (auto& ps : res.contract.params) {
+                                if (ps.name == nm) ps.in_gpr = int8_t(*g);
+                            }
+                        }
+                    }
+                }
                 uint16_t flagged_g = 0, flagged_v = 0;
                 for (const std::string& t : ident_tokens(s.head)) {
                     if (t == "win64_nonvolatile") continue;  // the preserve(...) set name
@@ -949,6 +1068,9 @@ inline constexpr VexOp kVexOps[] = {
     // forms require vvvv=1111b (#UD otherwise) -- enforced in decode_vex().
     {1, 2, 0x10, kLany, kWany, Vec, Vec, Vec, kAnyRm, false, false, 0, "vmovss", nullptr},
     {1, 2, 0x11, kLany, kWany, Vec, Vec, Vec, kAnyRm, false, false, 0, "vmovss", nullptr},
+    // Phase 2.1: vmovsd (VEX.LIG.F2.0F.WIG 10/11), same register-merge / memory vvvv=1111b rule as vmovss.
+    {1, 3, 0x10, kLany, kWany, Vec, Vec, Vec, kAnyRm, false, false, 0, "vmovsd", nullptr},
+    {1, 3, 0x11, kLany, kWany, Vec, Vec, Vec, kAnyRm, false, false, 0, "vmovsd", nullptr},
     {1, 1, 0x6E, kL0, kWany, Vec, None, Gpr, kAnyRm, false, false, 0, "vmovd", "vmovq"},
     {1, 1, 0x7E, kL0, kWany, Vec, None, Gpr, kAnyRm, false, false, 0, "vmovd", "vmovq"},
     {1, 0, 0x50, kLany, kWany, Gpr, None, Vec, kRegRm, false, false, 0, "vmovmskps", nullptr},
@@ -995,7 +1117,8 @@ inline constexpr VexOp kVexOps[] = {
     {1, 2, 0x5B, kLany, kWany, Vec, None, Vec, kAnyRm, false, false, 0, "vcvttps2dq", nullptr},
     {1, 0, 0x14, kLany, kWany, Vec, Vec, Vec, kAnyRm, false, false, 0, "vunpcklps", nullptr},
     {1, 0, 0x15, kLany, kWany, Vec, Vec, Vec, kAnyRm, false, false, 0, "vunpckhps", nullptr},
-    {1, 0, 0x2E, kLany, kWany, Vec, None, Vec, kAnyRm, false, false, 0, "vucomiss", nullptr},
+    {1, 0, 0x2E, kL0, kW0, Vec, None, Vec, kAnyRm, false, false, 0, "vucomiss", nullptr},
+    {1, 1, 0x2E, kL0, kW0, Vec, None, Vec, kAnyRm, false, false, 0, "vucomisd", nullptr},
     {1, 0, 0x2F, kLany, kWany, Vec, None, Vec, kAnyRm, false, false, 0, "vcomiss", nullptr},
     {1, 0, 0xC2, kLany, kWany, Vec, Vec, Vec, kAnyRm, true, false, 0, "vcmpps", nullptr},
     {1, 1, 0xC2, kLany, kWany, Vec, Vec, Vec, kAnyRm, true, false, 0, "vcmppd", nullptr},
@@ -1003,6 +1126,17 @@ inline constexpr VexOp kVexOps[] = {
     {1, 3, 0xC2, kLany, kWany, Vec, Vec, Vec, kAnyRm, true, false, 0, "vcmpsd", nullptr},
     {1, 0, 0xC6, kLany, kWany, Vec, Vec, Vec, kAnyRm, true, false, 0, "vshufps", nullptr},
     {1, 1, 0xC6, kLany, kWany, Vec, Vec, Vec, kAnyRm, true, false, 0, "vshufpd", nullptr},
+    {1, 1, 0x7C, kLany, kWany, Vec, Vec, Vec, kAnyRm, false, false, 0, "vhaddpd", nullptr},
+    // ---- map 0F: Phase 2.1 scalar conversions (VEX.LIG, restricted to L=0) ---------------
+    //   vcvtsi2ss/sd xmm, xmm, r/m32|r/m64 (W selects the GPR / memory width)
+    //   vcvtss2sd / vcvtsd2ss xmm, xmm, xmm/m32|m64 (WIG)
+    //   vcvttss2si/sd2si r32|r64, xmm/m32|m64 (W selects the destination GPR width)
+    {1, 2, 0x2A, kL0, kWany, Vec, Vec, Gpr, kAnyRm, false, false, 0, "vcvtsi2ss", nullptr},
+    {1, 3, 0x2A, kL0, kWany, Vec, Vec, Gpr, kAnyRm, false, false, 0, "vcvtsi2sd", nullptr},
+    {1, 2, 0x5A, kL0, kWany, Vec, Vec, Vec, kAnyRm, false, false, 0, "vcvtss2sd", nullptr},
+    {1, 3, 0x5A, kL0, kWany, Vec, Vec, Vec, kAnyRm, false, false, 0, "vcvtsd2ss", nullptr},
+    {1, 2, 0x2C, kL0, kWany, Gpr, None, Vec, kAnyRm, false, false, 0, "vcvttss2si", nullptr},
+    {1, 3, 0x2C, kL0, kWany, Gpr, None, Vec, kAnyRm, false, false, 0, "vcvttsd2si", nullptr},
     // ---- map 0F: packed integer --------------------------------------------------------
     {1, 1, 0x70, kLany, kWany, Vec, None, Vec, kAnyRm, true, false, 0, "vpshufd", nullptr},
     {1, 1, 0x72, kLany, kWany, Ext, Vec, Vec, kRegRm, true, false, (1u << 2) | (1u << 4) | (1u << 6), "vpsrld/vpsrad/vpslld", nullptr},
@@ -1029,6 +1163,9 @@ inline constexpr VexOp kVexOps[] = {
     {2, 1, 0x8E, kLany, kWany, Vec, Vec, Vec, kMemRm, false, false, 0, "vpmaskmovd", "vpmaskmovq"},
     {2, 1, 0x31, kLany, kWany, Vec, None, Vec, kAnyRm, false, false, 0, "vpmovzxbd", nullptr},
     {2, 1, 0x21, kLany, kWany, Vec, None, Vec, kAnyRm, false, false, 0, "vpmovsxbd", nullptr},
+    {2, 1, 0x25, kLany, kWany, Vec, None, Vec, kAnyRm, false, false, 0, "vpmovsxdq", nullptr},
+    {2, 1, 0x37, kLany, kWany, Vec, Vec, Vec, kAnyRm, false, false, 0, "vpcmpgtq", nullptr},
+    {2, 1, 0x59, kLany, kW0, Vec, None, Vec, kAnyRm, false, false, 0, "vpbroadcastq", nullptr},
     {2, 1, 0x40, kLany, kWany, Vec, Vec, Vec, kAnyRm, false, false, 0, "vpmulld", nullptr},
     {2, 1, 0x1E, kLany, kWany, Vec, None, Vec, kAnyRm, false, false, 0, "vpabsd", nullptr},
     {2, 1, 0x98, kLany, kWany, Vec, Vec, Vec, kAnyRm, false, false, 0, "vfmadd132ps", "vfmadd132pd"},
@@ -1399,8 +1536,10 @@ private:
         if (map == 1) {
             switch (opc) {
                 case 0x10: case 0x11: case 0x51: case 0x58: case 0x59: case 0x5C: case 0x5D: case 0x5E: case 0x5F: case 0xC2:
+                case 0x2C: case 0x5A:  // vcvttss2si / vcvtss2sd m32, vcvttsd2si / vcvtsd2ss m64
                     return pp == 2 ? 4u : pp == 3 ? 8u : vec;  // F3: ss (m32), F2: sd (m64), LIG
-                case 0x2E: case 0x2F: return pp == 0 ? 4u : vec;  // vucomiss / vcomiss m32
+                case 0x2A: return (pp == 2 || pp == 3) ? (W ? 8u : 4u) : vec;  // vcvtsi2ss/sd r/m32 | r/m64
+                case 0x2E: case 0x2F: return pp == 0 ? 4u : pp == 1 ? 8u : vec;  // vucomiss m32 / vucomisd m64
                 case 0x6E: case 0x7E: return pp == 1 ? (W ? 8u : 4u) : vec;  // vmovd / vmovq
                 default: return vec;
             }
@@ -1408,7 +1547,8 @@ private:
         if (map == 2 && pp == 1) {
             switch (opc) {
                 case 0x18: case 0x58: return 4u;  // vbroadcastss / vpbroadcastd m32
-                case 0x19: return 8u;             // vbroadcastsd m64
+                case 0x19: case 0x59: return 8u;  // vbroadcastsd / vpbroadcastq m64
+                case 0x25: return L ? 16u : 8u;   // vpmovsxdq m128 / m64
                 case 0x99: case 0xA9: case 0xB9: return W ? 8u : 4u;  // scalar FMA
                 case 0x21: case 0x31: return L ? 8u : 4u;             // vpmov{s,z}xbd m32 / m64
                 default: return vec;
@@ -1484,7 +1624,7 @@ private:
         ModRM m;
         if (!modrm(m, R, X, B, e->rm, e->rmreq)) return 0;
         if (m.is_mem) ci_.access_bytes = vex_access_bytes(map, pp, opc, W, L);
-        const bool scalar_move_mem = map == 1 && pp == 2 && (opc == 0x10 || opc == 0x11) && m.is_mem;
+        const bool scalar_move_mem = map == 1 && (pp == 2 || pp == 3) && (opc == 0x10 || opc == 0x11) && m.is_mem;
         if (scalar_move_mem && vvvv != 0) {
             return reject("decode.ud", std::format("#UD: {} memory form requires VEX.vvvv=1111b", cur_.mnemonic));
         }
@@ -1711,8 +1851,9 @@ private:
                 case 0xE9: cur_.mnemonic = "jmp"; rel = 4; cur_.flow = Flow::Jmp; allow66 = false; break;
                 case 0xEB: cur_.mnemonic = "jmp"; rel = 1; cur_.flow = Flow::Jmp; allow66 = false; break;
                 case 0xE8: cur_.mnemonic = "call"; rel = 4; allow66 = false; hazard("abi.call", "call (stack push) is forbidden in a zero-spill leaf unit"); break;
-                case 0xF6: cur_.mnemonic = "grp3"; has_modrm = true; reg_kind = RK::Ext; ext_mask = 0x3D; ext_names = kGrp3; imm_if_ext0 = 1; break;
-                case 0xF7: cur_.mnemonic = "grp3"; has_modrm = true; reg_kind = RK::Ext; ext_mask = 0x3D; ext_names = kGrp3; imm_if_ext0 = immz; break;
+                // F6/F7 /6,/7 (div / idiv) decode (their length is known) only to be reported as hazard.div_trap.
+                case 0xF6: cur_.mnemonic = "grp3"; has_modrm = true; reg_kind = RK::Ext; ext_mask = 0xFD; ext_names = kGrp3; imm_if_ext0 = 1; break;
+                case 0xF7: cur_.mnemonic = "grp3"; has_modrm = true; reg_kind = RK::Ext; ext_mask = 0xFD; ext_names = kGrp3; imm_if_ext0 = immz; break;
                 case 0xFE: cur_.mnemonic = "grp4"; has_modrm = true; reg_kind = RK::Ext; ext_mask = 0x03; ext_names = kGrp5; break;
                 case 0xFF: cur_.mnemonic = "grp5"; has_modrm = true; reg_kind = RK::Ext; ext_mask = 0x7F; ext_names = kGrp5; break;
                 // ---- hard hazards (length known: keep decoding to report everything) ----
@@ -1768,7 +1909,8 @@ private:
                     op == 0x80 || op == 0x81 || op == 0x83 || op == 0x88 || op == 0x89 || op == 0xC0 || op == 0xC1 ||
                     op == 0xC6 || op == 0xC7 || op == 0xD0 || op == 0xD1 || op == 0xD2 || op == 0xD3 || op == 0xFE ||
                     op == 0xFF || (op == 0xF6 && (m.reg & 7u) >= 2u && (m.reg & 7u) <= 3u) ||
-                    (op == 0xF7 && (m.reg & 7u) >= 2u && (m.reg & 7u) <= 3u);
+                    (op == 0xF7 && (m.reg & 7u) >= 2u && (m.reg & 7u) <= 3u) ||
+                    (op == 0x0F && op2 >= 0x90 && op2 <= 0x9F);  // setcc m8
                 if (legacy_store && !(op == 0x80 || op == 0x81 || op == 0x83 ? (m.reg & 7u) == 7u : false)) {
                     writes_mem = true;
                     ci_.writes_mem = true;
@@ -1790,6 +1932,8 @@ private:
                     hazard("hazard.indirect_branch", "indirect jmp (Spectre v2 / CFI): forbidden");
                 } else if (op == 0xFF && digit == 6) {
                     hazard("abi.stack", "push forbidden in a zero-spill leaf unit");
+                } else if ((op == 0xF6 || op == 0xF7) && (digit == 6 || digit == 7)) {
+                    hazard("hazard.div_trap", "raw div / idiv can raise #DE (divide by zero / quotient overflow): forbidden");
                 }
                 if (imm_if_ext0 && digit == 0) imm = imm_if_ext0;
             }

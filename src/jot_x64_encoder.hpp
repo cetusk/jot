@@ -48,12 +48,20 @@ namespace x64 {
 enum Gp : uint8_t { RAX = 0, RCX, RDX, RBX, RSP, RBP, RSI, RDI, R8, R9, R10, R11, R12, R13, R14, R15 };
 // Unsigned conditions (B/AE/BE/A) drive the AOT regime dispatch on N; signed conditions
 // (L/GE/LE/G) guard generic @wave loops whose limit may be negative (ub - (step - 1)).
+// Phase 2.1 adds O/NO/S/NS/P/NP (setcc / cmovcc on vucomiss/vucomisd flags: PF = unordered).
 enum class Cond : uint8_t {
-    B = 0x2, AE = 0x3, Z = 0x4, NZ = 0x5, BE = 0x6, A = 0x7, L = 0xC, GE = 0xD, LE = 0xE, G = 0xF
+    O = 0x0, NO = 0x1, B = 0x2, AE = 0x3, Z = 0x4, NZ = 0x5, BE = 0x6, A = 0x7,
+    S = 0x8, NS = 0x9, P = 0xA, NP = 0xB, L = 0xC, GE = 0xD, LE = 0xE, G = 0xF
 };
 
 inline const char* cond_name(Cond c) {
     switch (c) {
+        case Cond::O: return "o";
+        case Cond::NO: return "no";
+        case Cond::S: return "s";
+        case Cond::NS: return "ns";
+        case Cond::P: return "p";
+        case Cond::NP: return "np";
         case Cond::B: return "b";
         case Cond::AE: return "ae";
         case Cond::Z: return "z";
@@ -88,6 +96,12 @@ inline constexpr const char* kGp64[16] = {"rax", "rcx", "rdx", "rbx", "rsp", "rb
                                           "r8",  "r9",  "r10", "r11", "r12", "r13", "r14", "r15"};
 inline constexpr const char* kGp32[16] = {"eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi",
                                           "r8d", "r9d", "r10d", "r11d", "r12d", "r13d", "r14d", "r15d"};
+inline constexpr const char* kGp16[16] = {"ax",  "cx",  "dx",   "bx",   "sp",   "bp",   "si",   "di",
+                                          "r8w", "r9w", "r10w", "r11w", "r12w", "r13w", "r14w", "r15w"};
+// Byte registers as encoded WITH a REX prefix (4..7 = spl..dil, never ah..bh): the encoder always
+// emits REX for byte operands 4..7 so the encoding is unambiguous.
+inline constexpr const char* kGp8[16] = {"al",  "cl",  "dl",   "bl",   "spl",  "bpl",  "sil",  "dil",
+                                         "r8b", "r9b", "r10b", "r11b", "r12b", "r13b", "r14b", "r15b"};
 
 inline std::string vname(uint8_t r, bool l) { return std::format("{}{}", l ? "ymm" : "xmm", r); }
 
@@ -235,15 +249,16 @@ public:
         if (imm) u8(*imm);
     }
 
-    // Legacy-encoded instruction with optional mandatory prefix and REX.
+    // Legacy-encoded instruction with optional mandatory prefix and REX. force_rex emits a bare
+    // REX (0x40) as well, so byte-register operands 4..7 name spl..dil instead of ah..bh.
     void legacy(std::optional<uint8_t> prefix, bool w, std::initializer_list<uint8_t> opcode, uint8_t reg,
-                const x64::RM& rm) {
+                const x64::RM& rm, bool force_rex = false) {
         if (prefix) u8(*prefix);
         const uint8_t R = (reg >> 3) & 1u;
         const uint8_t X = (rm.is_mem && rm.mem.index >= 0) ? uint8_t((rm.mem.index >> 3) & 1) : uint8_t(0);
         const uint8_t B = rm.is_mem ? uint8_t((rm.mem.base >> 3) & 1u) : uint8_t((rm.reg >> 3) & 1u);
         const uint8_t rex = uint8_t(0x40u | (w ? 8u : 0u) | (R << 2) | (X << 1) | B);
-        if (rex != 0x40) u8(rex);
+        if (rex != 0x40 || force_rex) u8(rex);
         for (uint8_t b : opcode) u8(b);
         modrm(reg, rm);
     }
@@ -652,6 +667,298 @@ public:
         b_.inst(std::format("test {}, {}", x64::kGp64[d], imm));
         b_.legacy(std::nullopt, true, {0xF7}, 0, RM::r(d));
         b_.u32(uint32_t(imm));
+    }
+
+    // =====================================================================================
+    // Phase 2.1 primitives (PHASE_2_1_SPEC 2.1). Every provenance string starts with the exact
+    // mnemonic the Minimal TCB decoder assigns (setcc / cmovcc carry the condition after ';').
+    // =====================================================================================
+    static std::string rm_text_w(const RM& r, bool l, const char* width) {
+        return r.is_mem ? std::format("{} {}", width, x64::mem_text(r.mem)) : x64::vname(r.reg, l);
+    }
+    static std::string gp_text(const RM& r, bool w64, const char* mw) {
+        return r.is_mem ? std::format("{} {}", mw, x64::mem_text(r.mem)) : (w64 ? x64::kGp64[r.reg] : x64::kGp32[r.reg]);
+    }
+
+    // ---- f64 / f32 moves ------------------------------------------------------------------
+    void vmovapd_load(uint8_t d, Mem m, bool l = true) {  // VEX.66.0F 28 /r (aligned: #GP otherwise)
+        b_.inst(std::format("vmovapd {}, {}", x64::vname(d, l), x64::mem_text(m)));
+        b_.vex(1, 1, false, l, 0x28, d, 0, RM::m(m));
+    }
+    void vmovapd_store(Mem m, uint8_t s, bool l = true) {  // VEX.66.0F 29 /r
+        b_.inst(std::format("vmovapd {}, {}", x64::mem_text(m), x64::vname(s, l)));
+        b_.vex(1, 1, false, l, 0x29, s, 0, RM::m(m));
+    }
+    void vmovupd_load(uint8_t d, Mem m, bool l = true) {  // VEX.66.0F 10 /r
+        b_.inst(std::format("vmovupd {}, {}", x64::vname(d, l), x64::mem_text(m)));
+        b_.vex(1, 1, false, l, 0x10, d, 0, RM::m(m));
+    }
+    void vmovupd_store(Mem m, uint8_t s, bool l = true) {  // VEX.66.0F 11 /r
+        b_.inst(std::format("vmovupd {}, {}", x64::mem_text(m), x64::vname(s, l)));
+        b_.vex(1, 1, false, l, 0x11, s, 0, RM::m(m));
+    }
+    void vmovsd_load(uint8_t d, Mem m) {  // VEX.LIG.F2.0F 10 /r (vvvv = 1111b), zeroes bits 64..255
+        b_.inst(std::format("vmovsd xmm{}, qword {}", d, x64::mem_text(m)));
+        b_.vex(1, 3, false, false, 0x10, d, 0, RM::m(m));
+    }
+    void vmovsd_store(Mem m, uint8_t s) {  // VEX.LIG.F2.0F 11 /r (vvvv = 1111b), writes 8 bytes
+        b_.inst(std::format("vmovsd qword {}, xmm{}", x64::mem_text(m), s));
+        b_.vex(1, 3, false, false, 0x11, s, 0, RM::m(m));
+    }
+    void vmovsd_rr(uint8_t d, uint8_t a, uint8_t c) {  // d = {c[63:0], a[127:64]}
+        b_.inst(std::format("vmovsd xmm{}, xmm{}, xmm{}", d, a, c));
+        b_.vex(1, 3, false, false, 0x10, d, a, RM::r(c));
+    }
+    void vmovss_rr(uint8_t d, uint8_t a, uint8_t c) {  // d = {c[31:0], a[127:32]}
+        b_.inst(std::format("vmovss xmm{}, xmm{}, xmm{}", d, a, c));
+        b_.vex(1, 2, false, false, 0x10, d, a, RM::r(c));
+    }
+
+    // ---- packed / scalar FP arithmetic --------------------------------------------------
+    // Packed double binary op (map 0F, pp 66).
+    void vpd_op(const char* name, uint8_t opcode, uint8_t d, uint8_t a, RM c, bool l) {
+        b_.inst(std::format("{} {}, {}, {}", name, x64::vname(d, l), x64::vname(a, l), rm_text(c, l)));
+        b_.vex(1, 1, false, l, opcode, d, a, c);
+    }
+    // Scalar double binary op (map 0F, pp F2, L=0).
+    void vsd_op(const char* name, uint8_t opcode, uint8_t d, uint8_t a, RM c) {
+        b_.inst(std::format("{} xmm{}, xmm{}, {}", name, d, a, rm_text_w(c, false, "qword")));
+        b_.vex(1, 3, false, false, opcode, d, a, c);
+    }
+    void vaddpd(uint8_t d, uint8_t a, RM c, bool l) { vpd_op("vaddpd", 0x58, d, a, c, l); }
+    void vsubpd(uint8_t d, uint8_t a, RM c, bool l) { vpd_op("vsubpd", 0x5C, d, a, c, l); }
+    void vmulpd(uint8_t d, uint8_t a, RM c, bool l) { vpd_op("vmulpd", 0x59, d, a, c, l); }
+    void vdivpd(uint8_t d, uint8_t a, RM c, bool l) { vpd_op("vdivpd", 0x5E, d, a, c, l); }
+    void vminpd(uint8_t d, uint8_t a, RM c, bool l) { vpd_op("vminpd", 0x5D, d, a, c, l); }
+    void vmaxpd(uint8_t d, uint8_t a, RM c, bool l) { vpd_op("vmaxpd", 0x5F, d, a, c, l); }
+    void vxorpd(uint8_t d, uint8_t a, RM c, bool l) { vpd_op("vxorpd", 0x57, d, a, c, l); }
+    void vandpd(uint8_t d, uint8_t a, RM c, bool l) { vpd_op("vandpd", 0x54, d, a, c, l); }
+    void vandnpd(uint8_t d, uint8_t a, RM c, bool l) { vpd_op("vandnpd", 0x55, d, a, c, l); }
+    void vhaddpd(uint8_t d, uint8_t a, RM c, bool l) { vpd_op("vhaddpd", 0x7C, d, a, c, l); }
+    void vaddsd(uint8_t d, uint8_t a, RM c) { vsd_op("vaddsd", 0x58, d, a, c); }
+    void vsubsd(uint8_t d, uint8_t a, RM c) { vsd_op("vsubsd", 0x5C, d, a, c); }
+    void vmulsd(uint8_t d, uint8_t a, RM c) { vsd_op("vmulsd", 0x59, d, a, c); }
+    void vdivsd(uint8_t d, uint8_t a, RM c) { vsd_op("vdivsd", 0x5E, d, a, c); }
+    void vminsd(uint8_t d, uint8_t a, RM c) { vsd_op("vminsd", 0x5D, d, a, c); }
+    void vmaxsd(uint8_t d, uint8_t a, RM c) { vsd_op("vmaxsd", 0x5F, d, a, c); }
+    void vsqrtsd(uint8_t d, uint8_t a, RM c) { vsd_op("vsqrtsd", 0x51, d, a, c); }  // d = {sqrt(c[63:0]), a[127:64]}
+    void vsubss(uint8_t d, uint8_t a, RM c) { vss_op("vsubss", 0x5C, d, a, c); }
+    void vmulss(uint8_t d, uint8_t a, RM c) { vss_op("vmulss", 0x59, d, a, c); }
+    void vdivss(uint8_t d, uint8_t a, RM c) { vss_op("vdivss", 0x5E, d, a, c); }
+    void vminss(uint8_t d, uint8_t a, RM c) { vss_op("vminss", 0x5D, d, a, c); }
+    void vmaxss(uint8_t d, uint8_t a, RM c) { vss_op("vmaxss", 0x5F, d, a, c); }
+    void vsqrtss(uint8_t d, uint8_t a, RM c) { vss_op("vsqrtss", 0x51, d, a, c); }
+    void vdivps(uint8_t d, uint8_t a, RM c, bool l) { vps_op("vdivps", 0x5E, d, a, c, l); }
+    void vsqrtps(uint8_t d, RM c, bool l) {  // VEX.0F 51 /r (vvvv = 1111b)
+        b_.inst(std::format("vsqrtps {}, {}", x64::vname(d, l), rm_text(c, l)));
+        b_.vex(1, 0, false, l, 0x51, d, 0, c);
+    }
+    void vsqrtpd(uint8_t d, RM c, bool l) {  // VEX.66.0F 51 /r (vvvv = 1111b)
+        b_.inst(std::format("vsqrtpd {}, {}", x64::vname(d, l), rm_text(c, l)));
+        b_.vex(1, 1, false, l, 0x51, d, 0, c);
+    }
+    void vblendvpd(uint8_t d, uint8_t a, RM c, uint8_t mask, bool l = true) {  // d = mask(MSB/lane) ? c : a
+        b_.inst(std::format("vblendvpd {}, {}, {}, {}", x64::vname(d, l), x64::vname(a, l), rm_text(c, l), x64::vname(mask, l)));
+        b_.vex(3, 1, false, l, 0x4B, d, a, c, uint8_t(mask << 4));
+    }
+    void vfmadd231pd(uint8_t acc, uint8_t a, RM src3, bool l = true) {  // VEX.66.0F38.W1 B8: acc = a * src3 + acc
+        b_.inst(std::format("vfmadd231pd {}, {}, {}", x64::vname(acc, l), x64::vname(a, l), rm_text(src3, l)));
+        b_.vex(2, 1, true, l, 0xB8, acc, a, src3);
+    }
+    void vfmadd231sd(uint8_t acc, uint8_t a, RM src3) {  // VEX.LIG.66.0F38.W1 B9
+        b_.inst(std::format("vfmadd231sd xmm{}, xmm{}, {}", acc, a, rm_text_w(src3, false, "qword")));
+        b_.vex(2, 1, true, false, 0xB9, acc, a, src3);
+    }
+    void vfmadd231ss(uint8_t acc, uint8_t a, RM src3) {  // VEX.LIG.66.0F38.W0 B9
+        b_.inst(std::format("vfmadd231ss xmm{}, xmm{}, {}", acc, a, rm_text_w(src3, false, "dword")));
+        b_.vex(2, 1, false, false, 0xB9, acc, a, src3);
+    }
+    void vbroadcastsd(uint8_t d, RM src) {  // VEX.256.66.0F38.W0 19 /r (m64 or xmm source)
+        b_.inst(std::format("vbroadcastsd ymm{}, {}", d, rm_text_w(src, false, "qword")));
+        b_.vex(2, 1, false, true, 0x19, d, 0, src);
+    }
+    void vmaskmovpd_load(uint8_t d, uint8_t mask, Mem m, bool l = true) {  // VEX.66.0F38.W0 2D (fault-suppressed)
+        b_.inst(std::format("vmaskmovpd {}, {}, {}", x64::vname(d, l), x64::vname(mask, l), x64::mem_text(m)));
+        b_.vex(2, 1, false, l, 0x2D, d, mask, RM::m(m));
+    }
+    void vmaskmovpd_store(Mem m, uint8_t mask, uint8_t s, bool l = true) {  // VEX.66.0F38.W0 2F
+        b_.inst(std::format("vmaskmovpd {}, {}, {}", x64::mem_text(m), x64::vname(mask, l), x64::vname(s, l)));
+        b_.vex(2, 1, false, l, 0x2F, s, mask, RM::m(m));
+    }
+    void vucomiss(uint8_t a, RM c) {  // VEX.LIG.0F.WIG 2E (flags only; encoded L=0, W=0)
+        b_.inst(std::format("vucomiss xmm{}, {}", a, rm_text_w(c, false, "dword")));
+        b_.vex(1, 0, false, false, 0x2E, a, 0, c);
+    }
+    void vucomisd(uint8_t a, RM c) {  // VEX.LIG.66.0F.WIG 2E
+        b_.inst(std::format("vucomisd xmm{}, {}", a, rm_text_w(c, false, "qword")));
+        b_.vex(1, 1, false, false, 0x2E, a, 0, c);
+    }
+    void vcmppd(uint8_t d, uint8_t a, RM c, uint8_t pred, bool l) {  // VEX.66.0F C2 /r ib
+        b_.inst(std::format("vcmppd {}, {}, {}, 0x{:02x}", x64::vname(d, l), x64::vname(a, l), rm_text(c, l), pred));
+        b_.vex(1, 1, false, l, 0xC2, d, a, c, pred);
+    }
+    void vshufpd(uint8_t d, uint8_t a, RM c, uint8_t imm, bool l) {  // VEX.66.0F C6 /r ib
+        b_.inst(std::format("vshufpd {}, {}, {}, 0x{:02x}", x64::vname(d, l), x64::vname(a, l), rm_text(c, l), imm));
+        b_.vex(1, 1, false, l, 0xC6, d, a, c, imm);
+    }
+
+    // ---- conversions (VEX.LIG, encoded L=0) ------------------------------------------------
+    void vcvtsi2ss(uint8_t d, uint8_t a, RM src, bool w64) {  // VEX.F3.0F.W0|W1 2A
+        b_.inst(std::format("vcvtsi2ss xmm{}, xmm{}, {}", d, a, gp_text(src, w64, w64 ? "qword" : "dword")));
+        b_.vex(1, 2, w64, false, 0x2A, d, a, src);
+    }
+    void vcvtsi2sd(uint8_t d, uint8_t a, RM src, bool w64) {  // VEX.F2.0F.W0|W1 2A
+        b_.inst(std::format("vcvtsi2sd xmm{}, xmm{}, {}", d, a, gp_text(src, w64, w64 ? "qword" : "dword")));
+        b_.vex(1, 3, w64, false, 0x2A, d, a, src);
+    }
+    void vcvtss2sd(uint8_t d, uint8_t a, RM c) {  // VEX.F3.0F 5A
+        b_.inst(std::format("vcvtss2sd xmm{}, xmm{}, {}", d, a, rm_text_w(c, false, "dword")));
+        b_.vex(1, 2, false, false, 0x5A, d, a, c);
+    }
+    void vcvtsd2ss(uint8_t d, uint8_t a, RM c) {  // VEX.F2.0F 5A
+        b_.inst(std::format("vcvtsd2ss xmm{}, xmm{}, {}", d, a, rm_text_w(c, false, "qword")));
+        b_.vex(1, 3, false, false, 0x5A, d, a, c);
+    }
+    void vcvttss2si(uint8_t gp, RM c, bool w64) {  // VEX.F3.0F.W0|W1 2C (truncating; NaN / overflow -> INT_MIN)
+        b_.inst(std::format("vcvttss2si {}, {}", w64 ? x64::kGp64[gp] : x64::kGp32[gp], rm_text_w(c, false, "dword")));
+        b_.vex(1, 2, w64, false, 0x2C, gp, 0, c);
+    }
+    void vcvttsd2si(uint8_t gp, RM c, bool w64) {  // VEX.F2.0F.W0|W1 2C
+        b_.inst(std::format("vcvttsd2si {}, {}", w64 ? x64::kGp64[gp] : x64::kGp32[gp], rm_text_w(c, false, "qword")));
+        b_.vex(1, 3, w64, false, 0x2C, gp, 0, c);
+    }
+
+    // ---- SIMD integer / mask<4> -----------------------------------------------------------
+    void vpi_op(const char* name, uint8_t map, uint8_t opcode, uint8_t d, uint8_t a, RM c, bool l) {
+        b_.inst(std::format("{} {}, {}, {}", name, x64::vname(d, l), x64::vname(a, l), rm_text(c, l)));
+        b_.vex(map, 1, false, l, opcode, d, a, c);
+    }
+    void vpaddd(uint8_t d, uint8_t a, RM c, bool l = true) { vpi_op("vpaddd", 1, 0xFE, d, a, c, l); }
+    void vpsubd(uint8_t d, uint8_t a, RM c, bool l = true) { vpi_op("vpsubd", 1, 0xFA, d, a, c, l); }
+    void vpand(uint8_t d, uint8_t a, RM c, bool l = true) { vpi_op("vpand", 1, 0xDB, d, a, c, l); }
+    void vpor(uint8_t d, uint8_t a, RM c, bool l = true) { vpi_op("vpor", 1, 0xEB, d, a, c, l); }
+    void vpxor(uint8_t d, uint8_t a, RM c, bool l = true) { vpi_op("vpxor", 1, 0xEF, d, a, c, l); }
+    void vpmulld(uint8_t d, uint8_t a, RM c, bool l = true) { vpi_op("vpmulld", 2, 0x40, d, a, c, l); }
+    void vpcmpgtq(uint8_t d, uint8_t a, RM c, bool l = true) { vpi_op("vpcmpgtq", 2, 0x37, d, a, c, l); }
+    void vpmovsxbd(uint8_t d, RM src, bool l = true) {  // VEX.66.0F38 21: m32 (xmm) / m64 (ymm)
+        b_.inst(std::format("vpmovsxbd {}, {}", x64::vname(d, l), rm_text_w(src, false, l ? "qword" : "dword")));
+        b_.vex(2, 1, false, l, 0x21, d, 0, src);
+    }
+    void vpmovsxdq(uint8_t d, RM src, bool l = true) {  // VEX.66.0F38 25: m64 (xmm) / m128 (ymm)
+        b_.inst(std::format("vpmovsxdq {}, {}", x64::vname(d, l), rm_text_w(src, false, l ? "xmmword" : "qword")));
+        b_.vex(2, 1, false, l, 0x25, d, 0, src);
+    }
+    void vpbroadcastq(uint8_t d, RM src, bool l = true) {  // VEX.66.0F38.W0 59 (m64 or xmm source)
+        b_.inst(std::format("vpbroadcastq {}, {}", x64::vname(d, l), rm_text_w(src, false, "qword")));
+        b_.vex(2, 1, false, l, 0x59, d, 0, src);
+    }
+
+    // ---- legacy integer: byte / word / sign- & zero-extension ----------------------------
+    void mov_r8_mem(uint8_t d, Mem m) {  // 8A /r (byte load; upper 56 bits of d unchanged)
+        b_.inst(std::format("mov {}, byte {}", x64::kGp8[d], x64::mem_text(m)));
+        b_.legacy(std::nullopt, false, {0x8A}, d, RM::m(m), d >= 4 && d < 8);
+    }
+    void mov_mem_r8(Mem m, uint8_t s) {  // 88 /r (byte store)
+        b_.inst(std::format("mov byte {}, {}", x64::mem_text(m), x64::kGp8[s]));
+        b_.legacy(std::nullopt, false, {0x88}, s, RM::m(m), s >= 4 && s < 8);
+    }
+    void mov_r16_mem(uint8_t d, Mem m) {  // 66 8B /r
+        b_.inst(std::format("mov {}, word {}", x64::kGp16[d], x64::mem_text(m)));
+        b_.legacy(uint8_t(0x66), false, {0x8B}, d, RM::m(m));
+    }
+    void mov_mem_r16(Mem m, uint8_t s) {  // 66 89 /r
+        b_.inst(std::format("mov word {}, {}", x64::mem_text(m), x64::kGp16[s]));
+        b_.legacy(uint8_t(0x66), false, {0x89}, s, RM::m(m));
+    }
+    void movzx_r64_m8(uint8_t d, Mem m) {  // REX.W 0F B6 /r
+        b_.inst(std::format("movzx {}, byte {}", x64::kGp64[d], x64::mem_text(m)));
+        b_.legacy(std::nullopt, true, {0x0F, 0xB6}, d, RM::m(m));
+    }
+    void movzx_r64_m16(uint8_t d, Mem m) {  // REX.W 0F B7 /r
+        b_.inst(std::format("movzx {}, word {}", x64::kGp64[d], x64::mem_text(m)));
+        b_.legacy(std::nullopt, true, {0x0F, 0xB7}, d, RM::m(m));
+    }
+    void movzx_r64_r8(uint8_t d, uint8_t s) {  // REX.W 0F B6 /r (register form; REX present: 4..7 = spl..dil)
+        b_.inst(std::format("movzx {}, {}", x64::kGp64[d], x64::kGp8[s]));
+        b_.legacy(std::nullopt, true, {0x0F, 0xB6}, d, RM::r(s));
+    }
+    void movsx_r64_m8(uint8_t d, Mem m) {  // REX.W 0F BE /r
+        b_.inst(std::format("movsx {}, byte {}", x64::kGp64[d], x64::mem_text(m)));
+        b_.legacy(std::nullopt, true, {0x0F, 0xBE}, d, RM::m(m));
+    }
+    void movsx_r64_m16(uint8_t d, Mem m) {  // REX.W 0F BF /r
+        b_.inst(std::format("movsx {}, word {}", x64::kGp64[d], x64::mem_text(m)));
+        b_.legacy(std::nullopt, true, {0x0F, 0xBF}, d, RM::m(m));
+    }
+    void movsxd_r64_rm32(uint8_t d, RM src) {  // REX.W 63 /r
+        b_.inst(std::format("movsxd {}, {}", x64::kGp64[d], gp_text(src, false, "dword")));
+        b_.legacy(std::nullopt, true, {0x63}, d, src);
+    }
+
+    // ---- legacy integer arithmetic / bit ops (64-bit) -----------------------------------
+    void imul_rr64(uint8_t d, uint8_t s) {  // REX.W 0F AF /r: d = d * s (low 64 bits)
+        b_.inst(std::format("imul {}, {}", x64::kGp64[d], x64::kGp64[s]));
+        b_.legacy(std::nullopt, true, {0x0F, 0xAF}, d, RM::r(s));
+    }
+    void imul_rri64(uint8_t d, uint8_t s, int32_t imm) {  // REX.W 6B /r ib | REX.W 69 /r id: d = s * imm
+        b_.inst(std::format("imul {}, {}, {}", x64::kGp64[d], x64::kGp64[s], imm));
+        if (imm >= -128 && imm <= 127) {
+            b_.legacy(std::nullopt, true, {0x6B}, d, RM::r(s));
+            b_.u8(uint8_t(int8_t(imm)));
+        } else {
+            b_.legacy(std::nullopt, true, {0x69}, d, RM::r(s));
+            b_.u32(uint32_t(imm));
+        }
+    }
+    void neg_r64(uint8_t d) {  // REX.W F7 /3
+        b_.inst(std::format("neg {}", x64::kGp64[d]));
+        b_.legacy(std::nullopt, true, {0xF7}, 3, RM::r(d));
+    }
+    void not_r64(uint8_t d) {  // REX.W F7 /2
+        b_.inst(std::format("not {}", x64::kGp64[d]));
+        b_.legacy(std::nullopt, true, {0xF7}, 2, RM::r(d));
+    }
+    // Shift by cl (REX.W D3 /digit): the count register is rcx (masked to 6 bits by hardware).
+    void shift_cl64(uint8_t digit, const char* name, uint8_t d) {
+        b_.inst(std::format("{} {}, cl", name, x64::kGp64[d]));
+        b_.legacy(std::nullopt, true, {0xD3}, digit, RM::r(d));
+    }
+    void shl_rcx(uint8_t d) { shift_cl64(4, "shl", d); }
+    void shr_rcx(uint8_t d) { shift_cl64(5, "shr", d); }
+    void sar_rcx(uint8_t d) { shift_cl64(7, "sar", d); }
+    void shift_ri64(uint8_t digit, const char* name, uint8_t d, uint8_t imm) {  // REX.W C1 /digit ib
+        b_.inst(std::format("{} {}, {}", name, x64::kGp64[d], imm));
+        b_.legacy(std::nullopt, true, {0xC1}, digit, RM::r(d));
+        b_.u8(imm);
+    }
+    void sar_ri64(uint8_t d, uint8_t imm) { shift_ri64(7, "sar", d, imm); }
+    void rol_ri64(uint8_t d, uint8_t imm) { shift_ri64(0, "rol", d, imm); }
+    void ror_ri64(uint8_t d, uint8_t imm) { shift_ri64(1, "ror", d, imm); }
+    void tzcnt_r64(uint8_t d, uint8_t s) {  // F3 REX.W 0F BC (BMI1)
+        b_.inst(std::format("tzcnt {}, {}", x64::kGp64[d], x64::kGp64[s]));
+        b_.legacy(uint8_t(0xF3), true, {0x0F, 0xBC}, d, RM::r(s));
+    }
+    void lzcnt_r64(uint8_t d, uint8_t s) {  // F3 REX.W 0F BD (LZCNT)
+        b_.inst(std::format("lzcnt {}, {}", x64::kGp64[d], x64::kGp64[s]));
+        b_.legacy(uint8_t(0xF3), true, {0x0F, 0xBD}, d, RM::r(s));
+    }
+    void popcnt_r64(uint8_t d, uint8_t s) {  // F3 REX.W 0F B8
+        b_.inst(std::format("popcnt {}, {}", x64::kGp64[d], x64::kGp64[s]));
+        b_.legacy(uint8_t(0xF3), true, {0x0F, 0xB8}, d, RM::r(s));
+    }
+    void bswap_r64(uint8_t d) {  // REX.W 0F C8+rd
+        b_.inst(std::format("bswap {}", x64::kGp64[d]));
+        b_.u8(uint8_t(0x48 | ((d >> 3) & 1u)));
+        b_.u8(0x0F);
+        b_.u8(uint8_t(0xC8 + (d & 7)));
+    }
+    void setcc_r8(x64::Cond c, uint8_t d) {  // 0F 90+cc /0 (writes the low byte only)
+        b_.inst(std::format("setcc {} ; set{}", x64::kGp8[d], x64::cond_name(c)));
+        b_.legacy(std::nullopt, false, {0x0F, uint8_t(0x90 | uint8_t(c))}, 0, RM::r(d), d >= 4 && d < 8);
+    }
+    void cmovcc_rr64(x64::Cond c, uint8_t d, uint8_t s) {  // REX.W 0F 40+cc /r: d = cc ? s : d (branchless)
+        b_.inst(std::format("cmovcc {}, {} ; cmov{}", x64::kGp64[d], x64::kGp64[s], x64::cond_name(c)));
+        b_.legacy(std::nullopt, true, {0x0F, uint8_t(0x40 | uint8_t(c))}, d, RM::r(s));
     }
 
 private:
