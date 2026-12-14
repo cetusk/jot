@@ -1,0 +1,1715 @@
+// jot_aot_emit.hpp -- Phase 2.5 Slice 2.5A: standalone zero-dependency AOT native emitter (namespace jot::aot)
+//
+// Turns ONE verified pure unit (its verified machine code + certificate digests) into a native artifact that plain
+// C / C++ / Rust code loads or links with zero jot runtime, zero LLVM and zero external assembler / linker:
+//
+//   Format::CoffObj  Windows x86-64 relocatable COFF .obj   (IMAGE_FILE_MACHINE_AMD64)      -> link.exe / cl.exe / lld-link
+//   Format::PeDll    Windows x86-64 PE32+ .dll              (LoadLibraryW + GetProcAddress)   -> no linker at all
+//   Format::ElfObj   Linux ELF64 ET_REL .o                  (EM_X86_64 or EM_AARCH64)         -> gcc / clang / ld
+//   Format::ElfSo    Linux ELF64 ET_DYN .so                 (EM_X86_64, dlopen + dlsym)       -> no linker at all
+//
+// plus emit_c_header() (C23 / C++23) and emit_rust_ffi() (Rust 2024 `unsafe extern "C"`) bindings whose @type layouts
+// are re-derived from parse_and_verify_types() and pinned with static assertions on size, alignment and every offset.
+//
+// ---- the AOT C-ABI wrapper thunk (x86-64) ----------------------------------------------------------------------------
+// A verified pure unit is entered exactly like ffi_call_wave_generic enters it: the @axiom parameters bound by
+// abi.reg_graph in(<p>=>rcx|rdx|r8) in those registers (raw 64-bit argument bits: zero-extended unsigned / bool,
+// sign-extended signed, f32 bits in the low dword, f64 bits), every parameter mirrored in KernelCtx::arg[i],
+// r9 = &KernelCtx (or &kRodata for `rodata=>r9`), KernelCtx::rodata = &kRodata, KernelCtx::watchdog_flag = a read-only
+// zero qword, rsp 16-byte aligned with 32 bytes of Win64 shadow space. The public symbol jot_<unit> is a tiny
+// deterministic thunk at .text offset 0 (offset 16 in a .dll, after DllMain) that builds exactly that state from the
+// platform C ABI and calls the byte-identical verified body __jot_body_<unit> (64-byte aligned right after it):
+//
+//     push rbp ; mov rbp, rsp ; sub rsp, 384 ; and rsp, -64       64-byte aligned frame: [rsp+0,32) shadow space,
+//                                                                 [rsp+64,384) alignas(64) KernelCtx (320 B)
+//     vxorps xmmZ ; 10 x vmovaps [rsp+64+32k], ymmZ               KernelCtx{} (Z = 4 on Win64, 8 on SysV: never an
+//                                                                 argument register, never a Win64 non-volatile)
+//     lea rax, [rip+kRodata]   ; mov [rsp+64], rax                ctx.rodata         (RIP-relative: PIC, no fixups)
+//     lea rax, [rip+zero_qword]; mov [rsp+128], rax               ctx.watchdog_flag
+//     per parameter i: rax <- C-ABI location, normalized to the  ctx.arg[i]         (movzx / movsx / movsxd / mov r32,
+//       declared width ; mov [rsp+72+8i], rax                                         vmovd / vmovq for f32 / f64)
+//     mov rcx|rdx|r8, [rsp+72+8i] (bound) / xor (unbound)         abi.reg_graph registers
+//     lea r9, [rsp+64]  |  lea r9, [rip+kRodata]                  ctx=>r9 | rodata=>r9
+//     call __jot_body_<unit> ; <normalize rax to the result width> ; vzeroupper ; mov rsp, rbp ; pop rbp ; ret
+//
+//   Win64 (CoffObj, PeDll): positional slots: p0..p3 in rcx/rdx/r8/r9 or xmm0..xmm3, p4..p6 at [entry rsp+40+8(k-4)].
+//   SysV  (ElfObj, ElfSo):  integer / pointer class in rdi rsi rdx rcx r8 r9 then the stack, f32 / f64 class in
+//                           xmm0..xmm7 (independent counters). The verified body preserves every Win64 non-volatile,
+//                           a superset of the SysV callee-saved set (rbx rbp r12..r15); the thunk itself touches only
+//                           SysV-volatile registers plus rbp (pushed), so plain Linux C calls jot_<unit> with no ms_abi.
+// The thunk never writes outside its own frame; the KernelCtx it hands the unit is fresh for every call (reentrant,
+// thread-safe). The caller owns the IR preconditions the generic gate checks at run time (region lengths / alignment /
+// disjointness, fp.mode MXCSR state): emit_c_header() / emit_rust_ffi() list them next to the prototype.
+//
+// ---- ARM64 (ElfObj only) -----------------------------------------------------------------------------------------
+// Verified ARM64 units are AAPCS64 leaves (x0..x7 integer / pointer, s0..s7 / d0..d7 floating point, in @axiom order with
+// independent counters), so jot_<unit> IS the 64-byte aligned verified code: no thunk, no relocation.
+//
+// ---- provenance ----------------------------------------------------------------------------------------------------
+// Every artifact embeds a deterministic ASCII record (".jotcert" on PE / COFF, SHT_NOTE ".note.jot.cert" owner "JOT"
+// on ELF) carrying the schemas, unit, symbol, arch, format, ir_root, sha256_code, cert_digest, code size and the record's
+// own SHA-256, and exports the 32-byte digests as jot_<unit>_cert_digest / jot_<unit>_ir_root. The emitter refuses an
+// unverified unit (aot.unverified_unit), any @cap.grant capability (aot.requires_pure_unit) and code whose SHA-256 is
+// not the certified sha256_code (aot.code_digest_mismatch). Output is a pure function of the input (zero timestamps).
+#pragma once
+
+#include "jot_tcb.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <expected>
+#include <format>
+#include <map>
+#include <optional>
+#include <set>
+#include <span>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace jot::aot {
+
+enum class Format : uint8_t { CoffObj, PeDll, ElfObj, ElfSo };
+enum class Arch : uint8_t { X86_64, Arm64 };
+
+inline constexpr const char* format_name(Format f) noexcept {
+    switch (f) {
+        case Format::CoffObj: return "coff";
+        case Format::PeDll: return "dll";
+        case Format::ElfObj: return "elf-obj";
+        case Format::ElfSo: return "elf-so";
+    }
+    return "?";
+}
+inline constexpr const char* arch_name(Arch a) noexcept { return a == Arch::Arm64 ? "arm64" : "x86_64"; }
+
+inline std::optional<Format> parse_format(std::string_view s) noexcept {
+    for (Format f : {Format::CoffObj, Format::PeDll, Format::ElfObj, Format::ElfSo}) {
+        if (s == format_name(f)) return f;
+    }
+    return std::nullopt;
+}
+inline std::optional<Arch> parse_arch(std::string_view s) noexcept {
+    if (s == "x86_64" || s == "x64" || s == "amd64") return Arch::X86_64;
+    if (s == "arm64" || s == "aarch64") return Arch::Arm64;
+    return std::nullopt;
+}
+
+inline constexpr std::string_view kAotRecordSchema = "JOT-AOT/1";
+
+struct EmitInput {
+    Arch arch = Arch::X86_64;
+    std::string unit_name;             // public C symbol: "jot_" + unit_name
+    const UnitIR* ir = nullptr;        // the verified IR (required by the headers; Merkle-checked when present)
+    IrContract contract;               // verify_ir(*ir).contract
+    std::span<const uint8_t> code;     // the verified machine code (x86-64 Win64-ABI unit or AAPCS64 ARM64 unit)
+    Digest ir_root{};                  // merkle_root(*ir) == certificate sha256_ir
+    Digest sha256_code{};              // certificate sha256_code (re-checked against `code`)
+    Digest cert_digest{};              // certificate cert_digest
+    std::string cert_schema;           // e.g. "JOT-CERT/6" or "JOT-ARM64-TCB/1"
+    std::string hybrid_schema;         // optional, e.g. "JOT-HYBRID/8"
+    bool verified = false;             // the caller's verdict: every required verifier passed for exactly these bytes
+};
+
+struct EmitResult {
+    std::vector<uint8_t> bytes;
+    std::string symbol_name;           // "jot_<unit>"
+    std::vector<std::string> exports;  // jot_<unit>, jot_<unit>_cert_digest, jot_<unit>_ir_root
+    size_t text_bytes = 0;             // .text (thunk + body [+ DllMain])
+    size_t rodata_bytes = 0;           // .rdata / .rodata (kRodata, zero qword, digests [, export directory])
+    size_t cert_bytes = 0;             // .jotcert / .note.jot.cert section bytes
+};
+
+namespace detail {
+
+inline constexpr size_t align_up(size_t v, size_t a) noexcept { return (v + a - 1) / a * a; }
+
+// Little-endian byte builder.
+struct Bytes {
+    std::vector<uint8_t> v;
+    size_t size() const noexcept { return v.size(); }
+    void u8(uint64_t x) { v.push_back(uint8_t(x & 0xFFu)); }
+    void u16(uint64_t x) {
+        u8(x);
+        u8(x >> 8);
+    }
+    void u32(uint64_t x) {
+        for (unsigned i = 0; i < 4; ++i) u8(x >> (8 * i));
+    }
+    void u64(uint64_t x) {
+        for (unsigned i = 0; i < 8; ++i) u8(x >> (8 * i));
+    }
+    void raw(std::span<const uint8_t> s) { v.insert(v.end(), s.begin(), s.end()); }
+    void raw(std::initializer_list<uint8_t> s) { v.insert(v.end(), s.begin(), s.end()); }
+    void str(std::string_view s) {
+        for (char c : s) v.push_back(uint8_t(c));
+    }
+    void zeros(size_t n) { v.insert(v.end(), n, uint8_t(0)); }
+    void pad_to(size_t off, uint8_t fill = 0) {
+        if (v.size() < off) v.insert(v.end(), off - v.size(), fill);
+    }
+    void align(size_t a, uint8_t fill = 0) { pad_to(align_up(v.size(), a), fill); }
+    void put16(size_t at, uint64_t x) {
+        for (unsigned i = 0; i < 2; ++i) v[at + i] = uint8_t((x >> (8 * i)) & 0xFFu);
+    }
+    void put32(size_t at, uint64_t x) {
+        for (unsigned i = 0; i < 4; ++i) v[at + i] = uint8_t((x >> (8 * i)) & 0xFFu);
+    }
+    void put64(size_t at, uint64_t x) {
+        for (unsigned i = 0; i < 8; ++i) v[at + i] = uint8_t((x >> (8 * i)) & 0xFFu);
+    }
+};
+
+// String table with deduplication (ELF .strtab / .dynstr / .shstrtab: leading NUL; COFF: 4-byte size prefix).
+struct StrTab {
+    std::string data;
+    std::map<std::string, uint32_t, std::less<>> index;
+    explicit StrTab(size_t prefix) : data(prefix, '\0') {}
+    uint32_t add(std::string_view s) {
+        if (auto it = index.find(s); it != index.end()) return it->second;
+        const uint32_t off = uint32_t(data.size());
+        data.append(s);
+        data.push_back('\0');
+        index.emplace(std::string(s), off);
+        return off;
+    }
+};
+
+inline bool is_c_ident(std::string_view s) noexcept {
+    if (s.empty() || s.size() > 200) return false;
+    for (size_t i = 0; i < s.size(); ++i) {
+        const char c = s[i];
+        const bool alpha = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
+        if (!alpha && !(i > 0 && c >= '0' && c <= '9')) return false;
+    }
+    return true;
+}
+
+// ---- the validated calling plan ---------------------------------------------------------------------------------------
+enum class PClass : uint8_t { Int, F32, F64 };
+
+struct ParamPlan {
+    std::string name;
+    std::string type_text;
+    PClass cls = PClass::Int;
+    ScalarTy norm = ScalarTy::U64;  // width / signedness of the raw argument bits (regions: 64-bit pointer)
+    bool is_region = false;
+    bool is_mut = false;
+    std::string elem_type;          // region element type text
+    int8_t in_gpr = -1;             // Win64 entry register (1 rcx, 2 rdx, 8 r8) or -1 (KernelCtx only)
+};
+
+struct Plan {
+    std::string sym, body_sym, cert_sym, root_sym, rodata_sym, zero_sym;
+    std::vector<ParamPlan> params;
+    bool ret_void = true;
+    ScalarTy ret = ScalarTy::U64;
+    bool r9_rodata = false;         // abi.reg_graph in(rodata=>r9): r9 = &kRodata instead of &KernelCtx
+};
+
+template <class... A>
+inline std::unexpected<std::string> err(std::string_view code, std::format_string<A...> f, A&&... a) {
+    return std::unexpected(std::format("{}: {}", code, std::format(f, std::forward<A>(a)...)));
+}
+
+// Templates whose abi.reg_graph is the generic KernelCtx entry (rcx / rdx / r8 + ctx|rodata => r9): the thunk enters
+// them exactly like a uop.lower(wave_ssa) unit. Every other template (FilterCtx, GemmMicroCtx, probes) is refused.
+inline bool kernel_ctx_template(std::string_view t) noexcept {
+    return t == "dot_f32.fma4x8.masked_tail" || t == "axpy_f32.aot_regime_nt";
+}
+
+inline std::expected<Plan, std::string> make_plan(const EmitInput& in, bool need_ir) {
+    const IrContract& c = in.contract;
+    if (!in.verified) return err("aot.unverified_unit", "'{}' is not a verified unit: refusing to emit an artifact", in.unit_name);
+    if (c.granted_caps != 0) {
+        return err("aot.requires_pure_unit", "'{}' is @cap.grant({}): standalone AOT artifacts carry pure @cap.grant(none) units only",
+                   in.unit_name, cap_mask_text(c.granted_caps));
+    }
+    if (!is_c_ident(in.unit_name)) return err("aot.bad_unit_name", "'{}' is not a C identifier", in.unit_name);
+    if (!c.unit.empty() && c.unit != in.unit_name) {
+        return err("aot.unit_mismatch", "unit_name '{}' != verified @unit '{}'", in.unit_name, c.unit);
+    }
+    if (in.code.empty()) return err("aot.empty_code", "'{}' has no machine code", in.unit_name);
+    if (in.code.size() > (size_t(1) << 26)) return err("aot.code_too_large", "{} B of code", in.code.size());
+    if (sha256(in.code) != in.sha256_code) {
+        return err("aot.code_digest_mismatch", "SHA-256 of the {} code bytes {} != certified sha256_code {}", in.code.size(),
+                   to_hex(sha256(in.code)), to_hex(in.sha256_code));
+    }
+    if (in.ir_root == Digest{}) return err("aot.missing_ir_root", "ir_root is all-zero");
+    if (in.cert_digest == Digest{}) return err("aot.missing_cert_digest", "cert_digest is all-zero");
+    if (c.ir_hash != Digest{} && c.ir_hash != in.ir_root) {
+        return err("aot.ir_root_mismatch", "IrContract was derived from IR {} != ir_root {}", to_hex(c.ir_hash), to_hex(in.ir_root));
+    }
+    if (in.ir != nullptr && merkle_root(*in.ir) != in.ir_root) {
+        return err("aot.ir_root_mismatch", "merkle_root(ir) {} != ir_root {}", to_hex(merkle_root(*in.ir)), to_hex(in.ir_root));
+    }
+    if (need_ir && in.ir == nullptr) return err("aot.missing_ir", "the FFI header generators need the unit's IR");
+    if (in.cert_schema.empty()) return err("aot.missing_cert_schema", "cert_schema is empty");
+    for (char ch : in.cert_schema + in.hybrid_schema) {
+        if (ch == '\n' || ch == '\r' || ch == '\0') return err("aot.bad_schema", "schema strings are single-line");
+    }
+    if (c.params.size() > abi::kKernelCtxMaxArgs) {
+        return err("aot.too_many_params", "{} parameters (KernelCtx carries at most {})", c.params.size(), abi::kKernelCtxMaxArgs);
+    }
+
+    Plan P;
+    P.sym = "jot_" + in.unit_name;
+    P.body_sym = "__jot_body_" + in.unit_name;
+    P.cert_sym = P.sym + "_cert_digest";
+    P.root_sym = P.sym + "_ir_root";
+    P.rodata_sym = "__jot_rodata_" + in.unit_name;
+    P.zero_sym = "__jot_zero_qword_" + in.unit_name;
+    if (c.ret_type == "void") {
+        P.ret_void = true;
+    } else if (auto r = parse_scalar(c.ret_type)) {
+        P.ret_void = false;
+        P.ret = *r;
+    } else {
+        return err("aot.unsupported_abi", "result type '{}' is neither void nor a scalar", c.ret_type);
+    }
+    std::set<std::string> names;
+    for (const auto& p : c.params) {
+        if (!is_c_ident(p.name) || !names.insert(p.name).second) return err("aot.bad_param", "parameter '{}' is not a unique C identifier", p.name);
+        ParamPlan q;
+        q.name = p.name;
+        q.type_text = p.type_text;
+        q.in_gpr = p.in_gpr;
+        if (p.is_region) {
+            if (p.is_sealed || p.is_index) {
+                return err("aot.unsupported_abi", "'{}' is a sealed index region: it is only entered through the host's sealed-matrix gate",
+                           p.name);
+            }
+            q.is_region = true;
+            q.is_mut = p.is_mut;
+            q.elem_type = p.elem_type;
+            q.cls = PClass::Int;
+            q.norm = ScalarTy::U64;
+        } else {
+            q.norm = p.scalar;
+            q.cls = p.scalar == ScalarTy::F32 ? PClass::F32 : p.scalar == ScalarTy::F64 ? PClass::F64 : PClass::Int;
+        }
+        P.params.push_back(std::move(q));
+    }
+
+    if (in.arch == Arch::X86_64) {
+        if (!c.uop_template.empty()) {
+            if (!kernel_ctx_template(c.uop_template)) {
+                return err("aot.unsupported_abi", "uop.template({}) has no generic KernelCtx entry (only uop.lower(wave_ssa) units and the "
+                           "KernelCtx-ABI templates dot_f32.fma4x8.masked_tail / axpy_f32.aot_regime_nt are emitted)", c.uop_template);
+            }
+        } else if (c.lowering != "wave_ssa") {
+            return err("aot.unsupported_abi", "'{}' is neither uop.lower(wave_ssa) nor a KernelCtx-ABI template", in.unit_name);
+        }
+        if (c.ctx_gpr >= 0 && c.ctx_gpr != 9) return err("aot.unsupported_abi", "abi.reg_graph binds ctx to a register other than r9");
+        if (c.rodata_gpr >= 0 && c.rodata_gpr != 9) return err("aot.unsupported_abi", "abi.reg_graph binds rodata to a register other than r9");
+        if (c.ctx_gpr == 9 && c.rodata_gpr == 9) return err("aot.unsupported_abi", "abi.reg_graph binds both ctx and rodata to r9");
+        P.r9_rodata = c.rodata_gpr == 9;
+        bool used[16] = {};
+        for (const auto& q : P.params) {
+            if (q.in_gpr < 0) continue;
+            if ((q.in_gpr != 1 && q.in_gpr != 2 && q.in_gpr != 8) || used[size_t(q.in_gpr)]) {
+                return err("aot.unsupported_abi", "abi.reg_graph in({}=>..) is not one distinct Win64 argument register rcx / rdx / r8", q.name);
+            }
+            used[size_t(q.in_gpr)] = true;
+        }
+    } else {
+        if (in.code.size() % 4 != 0) return err("aot.bad_code", "ARM64 code size {} is not a multiple of 4", in.code.size());
+        size_t ni = 0, nf = 0;
+        for (const auto& q : P.params) (q.cls == PClass::Int ? ni : nf) += 1;
+        if (ni > 8 || nf > 8) return err("aot.unsupported_abi", "AAPCS64 register arguments exhausted ({} integer, {} FP)", ni, nf);
+    }
+    return P;
+}
+
+// ---- x86-64 thunk encoder ---------------------------------------------------------------------------------------------
+enum Gpr : int { RAX = 0, RCX = 1, RDX = 2, RBX = 3, RSP = 4, RBP = 5, RSI = 6, RDI = 7, R8 = 8, R9 = 9 };
+enum class RoTarget : uint8_t { Rodata, Zero };
+
+struct RipFixup {
+    size_t at = 0;  // offset of the disp32 field inside .text (the next instruction starts at at + 4)
+    RoTarget target = RoTarget::Rodata;
+};
+
+struct TextImage {
+    std::vector<uint8_t> bytes;
+    size_t thunk_off = 0, thunk_size = 0, body_off = 0;
+    std::vector<RipFixup> fixups;
+};
+
+inline constexpr int32_t kCtxOff = 64;            // KernelCtx at [rsp + 64] (rsp 64-byte aligned)
+inline constexpr uint32_t kThunkFrame = 384;      // sub rsp, 384 ; and rsp, -64  =>  ctx end <= rbp
+static_assert(kCtxOff + sizeof(abi::KernelCtx) <= kThunkFrame);
+static_assert(sizeof(abi::KernelCtx) % 32 == 0);
+
+struct X64 {
+    Bytes& b;
+    void rex(bool w, int reg, int rm, bool force) {
+        const uint8_t r = uint8_t(0x40u | (w ? 8u : 0u) | ((reg & 8) ? 4u : 0u) | ((rm & 8) ? 1u : 0u));
+        if (r != 0x40u || force) b.u8(r);
+    }
+    void modrm_rr(int reg, int rm) { b.u8(0xC0u | (unsigned(reg & 7) << 3) | unsigned(rm & 7)); }
+    // rax <- src register, normalized to the raw argument / result bits of `t`.
+    void rax_from(ScalarTy t, int src) {
+        switch (t) {
+            case ScalarTy::Bool:
+            case ScalarTy::U8:  // movzx eax, src8 (REX for spl..dil)
+                rex(false, RAX, src, src >= 4);
+                b.raw({0x0F, 0xB6});
+                modrm_rr(RAX, src);
+                break;
+            case ScalarTy::U16:  // movzx eax, src16
+                rex(false, RAX, src, false);
+                b.raw({0x0F, 0xB7});
+                modrm_rr(RAX, src);
+                break;
+            case ScalarTy::U32:
+            case ScalarTy::F32:  // mov eax, src32 (zero-extends)
+                rex(false, RAX, src, false);
+                b.u8(0x8B);
+                modrm_rr(RAX, src);
+                break;
+            case ScalarTy::I8:  // movsx rax, src8
+                rex(true, RAX, src, false);
+                b.raw({0x0F, 0xBE});
+                modrm_rr(RAX, src);
+                break;
+            case ScalarTy::I16:  // movsx rax, src16
+                rex(true, RAX, src, false);
+                b.raw({0x0F, 0xBF});
+                modrm_rr(RAX, src);
+                break;
+            case ScalarTy::I32:  // movsxd rax, src32
+                rex(true, RAX, src, false);
+                b.u8(0x63);
+                modrm_rr(RAX, src);
+                break;
+            case ScalarTy::I64:
+            case ScalarTy::U64:
+            case ScalarTy::F64:  // mov rax, src
+                if (src != RAX) {
+                    rex(true, RAX, src, false);
+                    b.u8(0x8B);
+                    modrm_rr(RAX, src);
+                }
+                break;
+        }
+    }
+    void store_rsp_rax(int32_t d) {  // mov [rsp + d32], rax
+        b.raw({0x48, 0x89, 0x84, 0x24});
+        b.u32(uint32_t(d));
+    }
+    void load_reg_rsp(int r, int32_t d) {  // mov r64, [rsp + d32]
+        rex(true, r, RSP, false);
+        b.u8(0x8B);
+        b.u8(0x84u | (unsigned(r & 7) << 3));
+        b.u8(0x24);
+        b.u32(uint32_t(d));
+    }
+    void load_rax_rbp(int32_t d8) {  // mov rax, [rbp + d8]
+        b.raw({0x48, 0x8B, 0x45});
+        b.u8(uint64_t(uint32_t(d8)));
+    }
+    void xor_r32(int r) {  // xor r32, r32 (zero-extends)
+        rex(false, r, r, false);
+        b.u8(0x31);
+        modrm_rr(r, r);
+    }
+    void vmovd_eax_xmm(int x) { b.raw({0xC5, 0xF9, 0x7E, uint8_t(0xC0u | (unsigned(x & 7) << 3))}); }        // vmovd eax, xmmX
+    void vmovq_rax_xmm(int x) { b.raw({0xC4, 0xE1, 0xF9, 0x7E, uint8_t(0xC0u | (unsigned(x & 7) << 3))}); }  // vmovq rax, xmmX
+    size_t lea_rip(int r) {  // lea r64, [rip + disp32]; returns the disp32 offset
+        rex(true, r, 0, false);
+        b.u8(0x8D);
+        b.u8(0x05u | (unsigned(r & 7) << 3));
+        const size_t at = b.size();
+        b.u32(0);
+        return at;
+    }
+};
+
+// Builds the whole x86-64 .text: [DllMain] + jot_<unit> thunk + int3 padding + 64B-aligned verified body.
+inline TextImage build_text_x64(const Plan& P, std::span<const uint8_t> code, bool sysv, bool with_dllmain) {
+    TextImage T;
+    Bytes b;
+    X64 x{b};
+    if (with_dllmain) {
+        b.raw({0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3});  // DllMain: mov eax, 1 ; ret  (TRUE for every reason)
+        b.align(16, 0xCC);
+    }
+    T.thunk_off = b.size();
+    auto fix = [&](size_t at, RoTarget t) { T.fixups.push_back(RipFixup{at, t}); };
+
+    // prologue: 64-byte aligned frame
+    b.raw({0x55});                                    // push rbp
+    b.raw({0x48, 0x89, 0xE5});                        // mov rbp, rsp
+    b.raw({0x48, 0x81, 0xEC});                        // sub rsp, imm32
+    b.u32(kThunkFrame);
+    b.raw({0x48, 0x83, 0xE4, 0xC0});                  // and rsp, -64
+    // KernelCtx{} : 10 x 32-byte stores of a zero ymm that is neither an argument register nor a Win64 non-volatile
+    if (sysv) {
+        b.raw({0xC4, 0x41, 0x38, 0x57, 0xC0});        // vxorps xmm8, xmm8, xmm8
+    } else {
+        b.raw({0xC5, 0xD8, 0x57, 0xE4});              // vxorps xmm4, xmm4, xmm4
+    }
+    for (int32_t k = 0; k < int32_t(sizeof(abi::KernelCtx) / 32); ++k) {
+        b.raw({0xC5, uint8_t(sysv ? 0x7C : 0xFC), 0x29, uint8_t(sysv ? 0x84 : 0xA4), 0x24});  // vmovaps [rsp + d32], ymm8 | ymm4
+        b.u32(uint32_t(kCtxOff + 32 * k));
+    }
+    fix(x.lea_rip(RAX), RoTarget::Rodata);           // ctx.rodata = &kRodata
+    x.store_rsp_rax(kCtxOff + int32_t(offsetof(abi::KernelCtx, rodata)));
+    fix(x.lea_rip(RAX), RoTarget::Zero);             // ctx.watchdog_flag = &zero_qword
+    x.store_rsp_rax(kCtxOff + abi::kCtxWatchdogFlagOffset);
+
+    // ctx.arg[i] <- C ABI argument i, normalized
+    static constexpr int kWinGpr[4] = {RCX, RDX, R8, R9};
+    static constexpr int kSysvGpr[6] = {RDI, RSI, RDX, RCX, R8, R9};
+    size_t ni = 0, nf = 0, nstack = 0;
+    for (size_t i = 0; i < P.params.size(); ++i) {
+        const ParamPlan& q = P.params[i];
+        enum { InGpr, InXmm, InStack } where = InGpr;
+        int reg = 0;
+        int32_t sdisp = 0;
+        if (!sysv) {
+            if (i < 4) {
+                where = q.cls == PClass::Int ? InGpr : InXmm;
+                reg = q.cls == PClass::Int ? kWinGpr[i] : int(i);
+            } else {
+                where = InStack;
+                sdisp = int32_t(16 + 32 + 8 * (i - 4));  // [entry rsp + 40 + 8(k-4)] == [rbp + 48 + 8(k-4)]
+            }
+        } else if (q.cls == PClass::Int) {
+            if (ni < 6) {
+                where = InGpr;
+                reg = kSysvGpr[ni];
+            } else {
+                where = InStack;
+                sdisp = int32_t(16 + 8 * nstack++);    // [entry rsp + 8 + 8j] == [rbp + 16 + 8j]
+            }
+            ++ni;
+        } else {
+            if (nf < 8) {
+                where = InXmm;
+                reg = int(nf);
+            } else {
+                where = InStack;
+                sdisp = int32_t(16 + 8 * nstack++);
+            }
+            ++nf;
+        }
+        if (where == InGpr) {
+            x.rax_from(q.norm, reg);
+        } else if (where == InXmm) {
+            if (q.cls == PClass::F32) x.vmovd_eax_xmm(reg);
+            else x.vmovq_rax_xmm(reg);
+        } else {
+            x.load_rax_rbp(sdisp);
+            x.rax_from(q.norm, RAX);
+        }
+        x.store_rsp_rax(kCtxOff + abi::kCtxArgOffset + int32_t(8 * i));
+    }
+    // abi.reg_graph registers (unbound slots are zero, exactly like ffi_call_wave_generic)
+    for (int r : {RCX, RDX, R8}) {
+        int bound = -1;
+        for (size_t i = 0; i < P.params.size(); ++i) {
+            if (P.params[i].in_gpr == r) bound = int(i);
+        }
+        if (bound >= 0) x.load_reg_rsp(r, kCtxOff + abi::kCtxArgOffset + 8 * bound);
+        else x.xor_r32(r);
+    }
+    if (P.r9_rodata) {
+        fix(x.lea_rip(R9), RoTarget::Rodata);       // lea r9, [rip + kRodata]
+    } else {
+        b.raw({0x4C, 0x8D, 0x4C, 0x24, uint8_t(kCtxOff)});  // lea r9, [rsp + 64]
+    }
+    b.u8(0xE8);                                       // call __jot_body_<unit>
+    const size_t call_at = b.size();
+    b.u32(0);
+    if (!P.ret_void && !scalar_is_float(P.ret)) x.rax_from(P.ret, RAX);  // result bits normalized to the declared width
+    b.raw({0xC5, 0xF8, 0x77});                        // vzeroupper
+    b.raw({0x48, 0x89, 0xEC});                        // mov rsp, rbp
+    b.raw({0x5D, 0xC3});                              // pop rbp ; ret
+    T.thunk_size = b.size() - T.thunk_off;
+    b.align(64, 0xCC);
+    T.body_off = b.size();
+    b.put32(call_at, uint32_t(int64_t(T.body_off) - int64_t(call_at + 4)));
+    b.raw(code);
+    T.bytes = std::move(b.v);
+    return T;
+}
+
+// ---- .rodata layout (x86-64) ----------------------------------------------------------------------------------------
+struct RoLayout {
+    size_t rodata = 0, zero = 0, cert = 0, root = 0, end = 0;
+};
+inline RoLayout ro_layout(Arch a) {
+    RoLayout L;
+    if (a == Arch::X86_64) {
+        L.rodata = 0;
+        L.zero = sizeof(abi::JotRodata);  // 2112 (64-byte multiple)
+        L.cert = L.zero + 8;
+        L.root = L.cert + 32;
+        L.end = L.root + 32;
+    } else {
+        L.cert = 0;
+        L.root = 32;
+        L.end = 64;
+    }
+    return L;
+}
+inline std::vector<uint8_t> ro_bytes(const EmitInput& in, const RoLayout& L) {
+    std::vector<uint8_t> r(L.end, 0);
+    if (in.arch == Arch::X86_64) std::memcpy(r.data() + L.rodata, &abi::kRodata, sizeof(abi::JotRodata));
+    std::memcpy(r.data() + L.cert, in.cert_digest.data(), 32);
+    std::memcpy(r.data() + L.root, in.ir_root.data(), 32);
+    return r;
+}
+inline size_t ro_offset(const RoLayout& L, RoTarget t) { return t == RoTarget::Rodata ? L.rodata : L.zero; }
+
+// ---- provenance record ----------------------------------------------------------------------------------------------
+inline const char* abi_tag(Arch a, Format f) {
+    if (a == Arch::Arm64) return "aapcs64";
+    return (f == Format::CoffObj || f == Format::PeDll) ? "win64" : "sysv-amd64";
+}
+
+inline std::string cert_record(const EmitInput& in, Format f) {
+    std::string s;
+    s += std::format("{}\n", kAotRecordSchema);
+    s += std::format("unit={}\n", in.unit_name);
+    s += std::format("symbol=jot_{}\n", in.unit_name);
+    s += std::format("arch={}\n", arch_name(in.arch));
+    s += std::format("format={}\n", format_name(f));
+    s += std::format("c_abi={}\n", abi_tag(in.arch, f));
+    s += std::format("cert_schema={}\n", in.cert_schema);
+    s += std::format("hybrid_schema={}\n", in.hybrid_schema.empty() ? "none" : in.hybrid_schema);
+    s += std::format("ir_root={}\n", to_hex(in.ir_root));
+    s += std::format("sha256_code={}\n", to_hex(in.sha256_code));
+    s += std::format("cert_digest={}\n", to_hex(in.cert_digest));
+    s += std::format("code_bytes={}\n", in.code.size());
+    s += std::format("record_sha256={}\n", to_hex(sha256(std::string_view(s))));
+    return s;
+}
+
+// =====================================================================================================================
+// COFF (.obj)
+// =====================================================================================================================
+inline constexpr uint16_t kMachineAmd64 = 0x8664;
+inline constexpr uint32_t kScnCode = 0x00000020, kScnData = 0x00000040, kScnAlign8 = 0x00400000, kScnAlign64 = 0x00700000,
+                          kScnExec = 0x20000000, kScnRead = 0x40000000;
+inline constexpr uint16_t kRelAmd64Rel32 = 0x0004;
+
+struct CoffSym {
+    std::string name;
+    uint32_t value = 0;
+    int16_t section = 0;
+    uint16_t type = 0;
+    uint8_t sclass = 0;
+    bool section_aux = false;  // + one IMAGE_AUX_SYMBOL (section definition)
+    uint32_t aux_len = 0;
+    uint16_t aux_nreloc = 0;
+};
+
+inline std::expected<EmitResult, std::string> write_coff(const EmitInput& in, const Plan& P) {
+    const TextImage T = build_text_x64(P, in.code, /*sysv=*/false, /*with_dllmain=*/false);
+    const RoLayout L = ro_layout(in.arch);
+    const std::vector<uint8_t> ro = ro_bytes(in, L);
+    const std::string rec = cert_record(in, Format::CoffObj);
+
+    std::vector<CoffSym> syms;
+    syms.push_back({".text", 0, 1, 0, 3, true, uint32_t(T.bytes.size()), uint16_t(T.fixups.size())});
+    syms.push_back({".rdata", 0, 2, 0, 3, true, uint32_t(ro.size()), 0});
+    syms.push_back({".jotcert", 0, 3, 0, 3, true, uint32_t(rec.size()), 0});
+    const size_t first_named = syms.size();
+    syms.push_back({P.body_sym, uint32_t(T.body_off), 1, 0x20, 3, false, 0, 0});
+    syms.push_back({P.rodata_sym, uint32_t(L.rodata), 2, 0, 3, false, 0, 0});
+    syms.push_back({P.zero_sym, uint32_t(L.zero), 2, 0, 3, false, 0, 0});
+    syms.push_back({P.sym, uint32_t(T.thunk_off), 1, 0x20, 2, false, 0, 0});
+    syms.push_back({P.cert_sym, uint32_t(L.cert), 2, 0, 2, false, 0, 0});
+    syms.push_back({P.root_sym, uint32_t(L.root), 2, 0, 2, false, 0, 0});
+    // symbol-table indices (each section symbol occupies two slots: itself + its aux record)
+    std::vector<uint32_t> index(syms.size());
+    uint32_t nrec = 0;
+    for (size_t i = 0; i < syms.size(); ++i) {
+        index[i] = nrec;
+        nrec += syms[i].section_aux ? 2u : 1u;
+    }
+    const uint32_t rodata_idx = index[first_named + 1], zero_idx = index[first_named + 2];
+
+    Bytes f;
+    const size_t hdr = 20 + 3 * 40;
+    const size_t text_off = align_up(hdr, 16);
+    const size_t rel_off = align_up(text_off + T.bytes.size(), 4);
+    const size_t ro_off = align_up(rel_off + 10 * T.fixups.size(), 16);
+    const size_t cert_off = align_up(ro_off + ro.size(), 8);
+    const size_t sym_off = align_up(cert_off + rec.size(), 4);
+
+    f.u16(kMachineAmd64);
+    f.u16(3);           // NumberOfSections
+    f.u32(0);           // TimeDateStamp (deterministic)
+    f.u32(sym_off);     // PointerToSymbolTable
+    f.u32(nrec);        // NumberOfSymbols
+    f.u16(0);           // SizeOfOptionalHeader
+    f.u16(0);           // Characteristics
+    auto section = [&](std::string_view name, size_t size, size_t off, size_t reloff, size_t nrel, uint32_t ch) {
+        char nm[8] = {};
+        std::memcpy(nm, name.data(), std::min<size_t>(8, name.size()));
+        for (char c : nm) f.u8(uint8_t(c));
+        f.u32(0);  // VirtualSize
+        f.u32(0);  // VirtualAddress
+        f.u32(size);
+        f.u32(off);
+        f.u32(reloff);
+        f.u32(0);  // PointerToLinenumbers
+        f.u16(nrel);
+        f.u16(0);
+        f.u32(ch);
+    };
+    section(".text", T.bytes.size(), text_off, T.fixups.empty() ? 0 : rel_off, T.fixups.size(), kScnCode | kScnAlign64 | kScnExec | kScnRead);
+    section(".rdata", ro.size(), ro_off, 0, 0, kScnData | kScnAlign64 | kScnRead);
+    section(".jotcert", rec.size(), cert_off, 0, 0, kScnData | kScnAlign8 | kScnRead);
+    f.pad_to(text_off);
+    f.raw(T.bytes);
+    f.pad_to(rel_off);
+    for (const RipFixup& r : T.fixups) {  // IMAGE_REL_AMD64_REL32: S + A - (P + 4), in-place addend 0
+        f.u32(r.at);
+        f.u32(r.target == RoTarget::Rodata ? rodata_idx : zero_idx);
+        f.u16(kRelAmd64Rel32);
+    }
+    f.pad_to(ro_off);
+    f.raw(ro);
+    f.pad_to(cert_off);
+    f.str(rec);
+    f.pad_to(sym_off);
+    StrTab st(4);
+    for (const CoffSym& s : syms) {
+        if (s.name.size() <= 8) {
+            char nm[8] = {};
+            std::memcpy(nm, s.name.data(), s.name.size());
+            for (char c : nm) f.u8(uint8_t(c));
+        } else {
+            f.u32(0);
+            f.u32(st.add(s.name));
+        }
+        f.u32(s.value);
+        f.u16(uint16_t(s.section));
+        f.u16(s.type);
+        f.u8(s.sclass);
+        f.u8(s.section_aux ? 1 : 0);
+        if (s.section_aux) {  // IMAGE_AUX_SYMBOL section definition (format 5)
+            f.u32(s.aux_len);
+            f.u16(s.aux_nreloc);
+            f.u16(0);  // NumberOfLinenumbers
+            f.u32(0);  // CheckSum
+            f.u16(0);  // Number (COMDAT only)
+            f.u8(0);   // Selection
+            f.zeros(3);
+        }
+    }
+    f.u32(st.data.size());  // string table: total size including this field
+    f.str(std::string_view(st.data).substr(4));
+
+    EmitResult R;
+    R.bytes = std::move(f.v);
+    R.symbol_name = P.sym;
+    R.exports = {P.sym, P.cert_sym, P.root_sym};
+    R.text_bytes = T.bytes.size();
+    R.rodata_bytes = ro.size();
+    R.cert_bytes = rec.size();
+    return R;
+}
+
+// =====================================================================================================================
+// PE32+ (.dll)
+// =====================================================================================================================
+inline uint32_t pe_checksum(std::span<const uint8_t> b, size_t checksum_off) {
+    uint64_t sum = 0;
+    for (size_t i = 0; i < b.size(); i += 2) {
+        if (i == checksum_off || i == checksum_off + 2) continue;
+        const uint32_t w = uint32_t(b[i]) | (i + 1 < b.size() ? uint32_t(b[i + 1]) << 8 : 0u);
+        sum += w;
+        sum = (sum & 0xFFFFu) + (sum >> 16);
+    }
+    sum = (sum & 0xFFFFu) + (sum >> 16);
+    return uint32_t(sum + b.size());
+}
+
+inline std::expected<EmitResult, std::string> write_pe_dll(const EmitInput& in, const Plan& P) {
+    constexpr uint64_t kImageBase = 0x180000000ull;
+    constexpr size_t kSectAlign = 0x1000, kFileAlign = 0x200, kHeaders = 0x200, kLfanew = 0x80;
+    const TextImage T = build_text_x64(P, in.code, /*sysv=*/false, /*with_dllmain=*/true);
+    const RoLayout L = ro_layout(in.arch);
+    const std::string rec = cert_record(in, Format::PeDll);
+
+    const size_t text_rva = kSectAlign;
+    const size_t ro_rva = align_up(text_rva + T.bytes.size(), kSectAlign);
+
+    // .rdata: kRodata | zero qword | cert_digest | ir_root | export directory | base-relocation block
+    Bytes ro;
+    ro.raw(ro_bytes(in, L));
+    ro.align(8);
+    const size_t exp_off = ro.size();
+    struct Exp {
+        std::string name;
+        size_t rva;
+    };
+    std::vector<Exp> ex = {{P.sym, text_rva + T.thunk_off}, {P.cert_sym, ro_rva + L.cert}, {P.root_sym, ro_rva + L.root}};
+    std::sort(ex.begin(), ex.end(), [](const Exp& a, const Exp& b) { return a.name < b.name; });  // GetProcAddress binary search
+    const std::string dll_name = P.sym + ".dll";
+    const size_t n = ex.size();
+    const size_t eat = exp_off + 40, npt = eat + 4 * n, eot = npt + 4 * n, names = align_up(eot + 2 * n, 2);
+    ro.zeros(40);  // IMAGE_EXPORT_DIRECTORY, filled below
+    for (const Exp& e : ex) ro.u32(e.rva);                 // Export Address Table (ordinal order == sorted order)
+    std::vector<size_t> name_pos(n);
+    ro.zeros(4 * n);                                       // Export Name Pointer Table (filled below)
+    for (size_t i = 0; i < n; ++i) ro.u16(i);              // Export Ordinal Table (biased: index into the EAT)
+    ro.pad_to(names);
+    const size_t dll_name_off = ro.size();
+    ro.str(dll_name);
+    ro.u8(0);
+    for (size_t i = 0; i < n; ++i) {
+        name_pos[i] = ro.size();
+        ro.str(ex[i].name);
+        ro.u8(0);
+    }
+    const size_t exp_end = ro.size();
+    for (size_t i = 0; i < n; ++i) ro.put32(npt + 4 * i, ro_rva + name_pos[i]);
+    ro.put32(exp_off + 0, 0);                              // Characteristics
+    ro.put32(exp_off + 4, 0);                              // TimeDateStamp
+    ro.put32(exp_off + 8, 0);                              // Major / MinorVersion
+    ro.put32(exp_off + 12, ro_rva + dll_name_off);         // Name
+    ro.put32(exp_off + 16, 1);                             // Base
+    ro.put32(exp_off + 20, n);                             // NumberOfFunctions
+    ro.put32(exp_off + 24, n);                             // NumberOfNames
+    ro.put32(exp_off + 28, ro_rva + eat);                  // AddressOfFunctions
+    ro.put32(exp_off + 32, ro_rva + npt);                  // AddressOfNames
+    ro.put32(exp_off + 36, ro_rva + eot);                  // AddressOfNameOrdinals
+    // One empty base-relocation block (two IMAGE_REL_BASED_ABSOLUTE pad entries): the image is 100% RIP-relative, so
+    // the loader may place it anywhere (DYNAMIC_BASE / HIGH_ENTROPY_VA) with nothing to fix up.
+    ro.align(4);
+    const size_t reloc_off = ro.size();
+    ro.u32(text_rva);
+    ro.u32(12);
+    ro.u16(0);
+    ro.u16(0);
+    const size_t reloc_size = ro.size() - reloc_off;
+    const size_t ro_vsize = ro.size();
+    const size_t cert_rva = align_up(ro_rva + ro_vsize, kSectAlign);
+    const size_t image_size = align_up(cert_rva + rec.size(), kSectAlign);
+    if (image_size > 0x7FFFFFFFu) return err("aot.image_too_large", "{} B image", image_size);
+
+    const size_t text_raw = align_up(T.bytes.size(), kFileAlign), ro_raw = align_up(ro_vsize, kFileAlign),
+                 cert_raw = align_up(rec.size(), kFileAlign);
+    const size_t text_fo = kHeaders, ro_fo = text_fo + text_raw, cert_fo = ro_fo + ro_raw;
+
+    Bytes f;
+    // DOS header + classic stub
+    f.raw({'M', 'Z', 0x90, 0x00, 0x03, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0x00, 0x00,
+           0xB8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00});
+    f.pad_to(0x3C);
+    f.u32(kLfanew);
+    f.raw({0x0E, 0x1F, 0xBA, 0x0E, 0x00, 0xB4, 0x09, 0xCD, 0x21, 0xB8, 0x01, 0x4C, 0xCD, 0x21});
+    f.str("This program cannot be run in DOS mode.\r\r\n$");
+    f.pad_to(kLfanew);
+    f.str(std::string_view("PE\0\0", 4));
+    // COFF file header
+    f.u16(kMachineAmd64);
+    f.u16(3);
+    f.u32(0);       // TimeDateStamp (deterministic)
+    f.u32(0);
+    f.u32(0);
+    f.u16(240);     // SizeOfOptionalHeader (PE32+)
+    f.u16(0x0002 | 0x0020 | 0x2000);  // EXECUTABLE_IMAGE | LARGE_ADDRESS_AWARE | DLL
+    // Optional header (PE32+)
+    f.u16(0x20B);
+    f.u8(14);       // MajorLinkerVersion
+    f.u8(0);
+    f.u32(text_raw);                 // SizeOfCode
+    f.u32(ro_raw + cert_raw);        // SizeOfInitializedData
+    f.u32(0);                        // SizeOfUninitializedData
+    f.u32(text_rva);                 // AddressOfEntryPoint = DllMain (.text + 0)
+    f.u32(text_rva);                 // BaseOfCode
+    f.u64(kImageBase);
+    f.u32(kSectAlign);
+    f.u32(kFileAlign);
+    f.u16(6);
+    f.u16(0);       // OperatingSystemVersion 6.0
+    f.u16(0);
+    f.u16(0);       // ImageVersion
+    f.u16(6);
+    f.u16(0);       // SubsystemVersion 6.0
+    f.u32(0);       // Win32VersionValue
+    f.u32(image_size);
+    f.u32(kHeaders);
+    const size_t checksum_at = f.size();
+    f.u32(0);       // CheckSum (patched below)
+    f.u16(2);       // Subsystem: WINDOWS_GUI
+    f.u16(0x0020 | 0x0040 | 0x0100);  // HIGH_ENTROPY_VA | DYNAMIC_BASE | NX_COMPAT
+    f.u64(0x100000);  // SizeOfStackReserve
+    f.u64(0x1000);    // SizeOfStackCommit
+    f.u64(0x100000);  // SizeOfHeapReserve
+    f.u64(0x1000);    // SizeOfHeapCommit
+    f.u32(0);         // LoaderFlags
+    f.u32(16);        // NumberOfRvaAndSizes
+    for (uint32_t d = 0; d < 16; ++d) {
+        if (d == 0) {         // export directory
+            f.u32(ro_rva + exp_off);
+            f.u32(exp_end - exp_off);
+        } else if (d == 5) {  // base relocation directory
+            f.u32(ro_rva + reloc_off);
+            f.u32(reloc_size);
+        } else {
+            f.u64(0);
+        }
+    }
+    auto section = [&](std::string_view name, size_t vsize, size_t rva, size_t raw, size_t fo, uint32_t ch) {
+        char nm[8] = {};
+        std::memcpy(nm, name.data(), std::min<size_t>(8, name.size()));
+        for (char c : nm) f.u8(uint8_t(c));
+        f.u32(vsize);
+        f.u32(rva);
+        f.u32(raw);
+        f.u32(fo);
+        f.u32(0);
+        f.u32(0);
+        f.u16(0);
+        f.u16(0);
+        f.u32(ch);
+    };
+    section(".text", T.bytes.size(), text_rva, text_raw, text_fo, kScnCode | kScnExec | kScnRead);
+    section(".rdata", ro_vsize, ro_rva, ro_raw, ro_fo, kScnData | kScnRead);
+    section(".jotcert", rec.size(), cert_rva, cert_raw, cert_fo, kScnData | kScnRead);
+    if (f.size() > kHeaders) return err("aot.internal", "PE headers overflow 0x{:x}", f.size());
+    f.pad_to(text_fo);
+    // .text with RIP-relative displacements resolved against the final RVAs
+    std::vector<uint8_t> text = T.bytes;
+    {
+        Bytes tb{std::move(text)};
+        for (const RipFixup& r : T.fixups) {
+            const int64_t target = int64_t(ro_rva + ro_offset(L, r.target));
+            const int64_t next = int64_t(text_rva + r.at + 4);
+            tb.put32(r.at, uint32_t(target - next));
+        }
+        text = std::move(tb.v);
+    }
+    f.raw(text);
+    f.pad_to(ro_fo, 0);
+    f.raw(ro.v);
+    f.pad_to(cert_fo);
+    f.str(rec);
+    f.pad_to(cert_fo + cert_raw);
+    f.put32(checksum_at, pe_checksum(f.v, checksum_at));
+
+    EmitResult R;
+    R.bytes = std::move(f.v);
+    R.symbol_name = P.sym;
+    R.exports = {P.sym, P.cert_sym, P.root_sym};
+    R.text_bytes = T.bytes.size();
+    R.rodata_bytes = ro_vsize;
+    R.cert_bytes = rec.size();
+    return R;
+}
+
+// =====================================================================================================================
+// ELF64
+// =====================================================================================================================
+inline constexpr uint16_t kEmX86_64 = 62, kEmAarch64 = 183;
+inline constexpr uint32_t kShtProgbits = 1, kShtSymtab = 2, kShtStrtab = 3, kShtRela = 4, kShtHash = 5, kShtDynamic = 6,
+                          kShtNote = 7, kShtDynsym = 11;
+inline constexpr uint64_t kShfWrite = 1, kShfAlloc = 2, kShfExec = 4, kShfInfoLink = 0x40;
+inline constexpr uint8_t kStbLocal = 0, kStbGlobal = 1, kSttNotype = 0, kSttObject = 1, kSttFunc = 2, kSttSection = 3;
+inline constexpr uint32_t kRX86_64Pc32 = 2;
+inline constexpr uint32_t kNoteJotCert = 0x4A4F5401u;  // "JOT" owner, type 1: the JOT-AOT/1 provenance record
+
+struct ElfShdr {
+    uint32_t name = 0, type = 0;
+    uint64_t flags = 0, addr = 0, offset = 0, size = 0;
+    uint32_t link = 0, info = 0;
+    uint64_t align = 1, entsize = 0;
+};
+struct ElfSym {
+    uint32_t name = 0;
+    uint8_t info = 0;
+    uint16_t shndx = 0;
+    uint64_t value = 0, size = 0;
+};
+
+inline void elf_ehdr(Bytes& f, uint16_t type, uint16_t machine, uint64_t phoff, uint16_t phnum, uint64_t shoff, uint16_t shnum,
+                     uint16_t shstrndx) {
+    f.raw({0x7F, 'E', 'L', 'F', 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0});
+    f.u16(type);
+    f.u16(machine);
+    f.u32(1);
+    f.u64(0);  // e_entry
+    f.u64(phoff);
+    f.u64(shoff);
+    f.u32(0);  // e_flags
+    f.u16(64);
+    f.u16(phnum ? 56 : 0);
+    f.u16(phnum);
+    f.u16(64);
+    f.u16(shnum);
+    f.u16(shstrndx);
+}
+inline void elf_shdr(Bytes& f, const ElfShdr& s) {
+    f.u32(s.name);
+    f.u32(s.type);
+    f.u64(s.flags);
+    f.u64(s.addr);
+    f.u64(s.offset);
+    f.u64(s.size);
+    f.u32(s.link);
+    f.u32(s.info);
+    f.u64(s.align);
+    f.u64(s.entsize);
+}
+inline void elf_sym(Bytes& f, const ElfSym& s) {
+    f.u32(s.name);
+    f.u8(s.info);
+    f.u8(0);  // STV_DEFAULT
+    f.u16(s.shndx);
+    f.u64(s.value);
+    f.u64(s.size);
+}
+inline uint8_t st_info(uint8_t bind, uint8_t type) { return uint8_t((bind << 4) | type); }
+
+inline std::vector<uint8_t> elf_note(std::string_view rec) {
+    Bytes n;
+    n.u32(4);  // namesz "JOT\0"
+    n.u32(rec.size());
+    n.u32(kNoteJotCert);
+    n.str(std::string_view("JOT\0", 4));
+    n.str(rec);
+    n.align(4);
+    return std::move(n.v);
+}
+
+inline std::expected<EmitResult, std::string> write_elf_obj(const EmitInput& in, const Plan& P) {
+    const bool x64 = in.arch == Arch::X86_64;
+    TextImage T;
+    if (x64) {
+        T = build_text_x64(P, in.code, /*sysv=*/true, /*with_dllmain=*/false);
+    } else {
+        T.bytes.assign(in.code.begin(), in.code.end());  // AAPCS64 leaf: jot_<unit> is the verified code itself
+        T.thunk_off = 0;
+        T.thunk_size = in.code.size();
+        T.body_off = 0;
+    }
+    const RoLayout L = ro_layout(in.arch);
+    const std::vector<uint8_t> ro = ro_bytes(in, L);
+    const std::string rec = cert_record(in, Format::ElfObj);
+    const std::vector<uint8_t> note = elf_note(rec);
+
+    // section indices
+    enum : uint16_t { kNull = 0, kText = 1 };
+    const bool has_rela = !T.fixups.empty();
+    const uint16_t sRela = has_rela ? 2 : 0;
+    const uint16_t sRo = uint16_t(has_rela ? 3 : 2), sNote = uint16_t(sRo + 1), sStack = uint16_t(sRo + 2), sSymtab = uint16_t(sRo + 3),
+                   sStrtab = uint16_t(sRo + 4), sShstr = uint16_t(sRo + 5), nsec = uint16_t(sRo + 6);
+
+    StrTab strtab(1), shstr(1);
+    std::vector<ElfSym> syms(1);
+    syms.push_back({0, st_info(kStbLocal, kSttSection), kText, 0, 0});
+    syms.push_back({0, st_info(kStbLocal, kSttSection), sRo, 0, 0});
+    syms.push_back({strtab.add(P.body_sym), st_info(kStbLocal, kSttFunc), kText, T.body_off, in.code.size()});
+    uint32_t rodata_sym = 0, zero_sym = 0;
+    if (x64) {
+        rodata_sym = uint32_t(syms.size());
+        syms.push_back({strtab.add(P.rodata_sym), st_info(kStbLocal, kSttObject), sRo, L.rodata, sizeof(abi::JotRodata)});
+        zero_sym = uint32_t(syms.size());
+        syms.push_back({strtab.add(P.zero_sym), st_info(kStbLocal, kSttObject), sRo, L.zero, 8});
+    }
+    const uint32_t first_global = uint32_t(syms.size());
+    syms.push_back({strtab.add(P.sym), st_info(kStbGlobal, kSttFunc), kText, T.thunk_off, T.thunk_size});
+    syms.push_back({strtab.add(P.cert_sym), st_info(kStbGlobal, kSttObject), sRo, L.cert, 32});
+    syms.push_back({strtab.add(P.root_sym), st_info(kStbGlobal, kSttObject), sRo, L.root, 32});
+
+    Bytes f;
+    f.zeros(64);
+    std::vector<ElfShdr> sh(nsec);
+    auto place = [&](uint16_t idx, std::string_view name, uint32_t type, uint64_t flags, std::span<const uint8_t> data, uint64_t align) {
+        f.align(size_t(align));
+        sh[idx].name = shstr.add(name);
+        sh[idx].type = type;
+        sh[idx].flags = flags;
+        sh[idx].offset = f.size();
+        sh[idx].size = data.size();
+        sh[idx].align = align;
+        f.raw(data);
+    };
+    place(kText, ".text", kShtProgbits, kShfAlloc | kShfExec, T.bytes, 64);
+    if (has_rela) {
+        Bytes r;
+        for (const RipFixup& x : T.fixups) {  // R_X86_64_PC32: S + A - P with A = -4 (disp32 measured from the next instruction)
+            r.u64(x.at);
+            r.u64((uint64_t(x.target == RoTarget::Rodata ? rodata_sym : zero_sym) << 32) | kRX86_64Pc32);
+            r.u64(uint64_t(int64_t(-4)));
+        }
+        place(sRela, ".rela.text", kShtRela, kShfInfoLink, r.v, 8);
+        sh[sRela].link = sSymtab;
+        sh[sRela].info = kText;
+        sh[sRela].entsize = 24;
+    }
+    place(sRo, ".rodata", kShtProgbits, kShfAlloc, ro, 64);
+    place(sNote, ".note.jot.cert", kShtNote, kShfAlloc, note, 4);
+    place(sStack, ".note.GNU-stack", kShtProgbits, 0, {}, 1);
+    {
+        Bytes s;
+        for (const ElfSym& y : syms) elf_sym(s, y);
+        place(sSymtab, ".symtab", kShtSymtab, 0, s.v, 8);
+        sh[sSymtab].link = sStrtab;
+        sh[sSymtab].info = first_global;
+        sh[sSymtab].entsize = 24;
+    }
+    place(sStrtab, ".strtab", kShtStrtab, 0, std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(strtab.data.data()), strtab.data.size()), 1);
+    sh[sShstr].name = shstr.add(".shstrtab");
+    place(sShstr, ".shstrtab", kShtStrtab, 0, std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(shstr.data.data()), shstr.data.size()), 1);
+    f.align(8);
+    const size_t shoff = f.size();
+    for (const ElfShdr& s : sh) elf_shdr(f, s);
+    Bytes h;
+    elf_ehdr(h, 1 /*ET_REL*/, x64 ? kEmX86_64 : kEmAarch64, 0, 0, shoff, nsec, sShstr);
+    std::copy(h.v.begin(), h.v.end(), f.v.begin());
+
+    EmitResult R;
+    R.bytes = std::move(f.v);
+    R.symbol_name = P.sym;
+    R.exports = {P.sym, P.cert_sym, P.root_sym};
+    R.text_bytes = T.bytes.size();
+    R.rodata_bytes = ro.size();
+    R.cert_bytes = note.size();
+    return R;
+}
+
+inline uint32_t elf_hash(std::string_view s) noexcept {
+    uint32_t h = 0;
+    for (char ch : s) {
+        h = (h << 4) + uint8_t(ch);
+        const uint32_t g = h & 0xF0000000u;
+        if (g != 0) h ^= g >> 24;
+        h &= ~g;
+    }
+    return h;
+}
+
+inline std::expected<EmitResult, std::string> write_elf_so(const EmitInput& in, const Plan& P) {
+    constexpr size_t kPage = 0x1000;
+    constexpr uint16_t kPhnum = 6;
+    const TextImage T = build_text_x64(P, in.code, /*sysv=*/true, /*with_dllmain=*/false);
+    const RoLayout L = ro_layout(in.arch);
+    const std::vector<uint8_t> ro = ro_bytes(in, L);
+    const std::string rec = cert_record(in, Format::ElfSo);
+    const std::vector<uint8_t> note = elf_note(rec);
+    const std::string soname = "lib" + in.unit_name + ".so";
+
+    // section indices
+    enum : uint16_t { sNull, sHash, sDynsym, sDynstr, sRo, sNote, sText, sDyn, sShstr, kNsec };
+    StrTab dynstr(1), shstr(1);
+    struct Ex {
+        std::string name;
+        uint8_t type;
+        uint16_t shndx;
+        uint64_t off, size;  // offset inside its section
+    };
+    const std::vector<Ex> ex = {{P.sym, kSttFunc, sText, T.thunk_off, T.thunk_size},
+                                {P.cert_sym, kSttObject, sRo, L.cert, 32},
+                                {P.root_sym, kSttObject, sRo, L.root, 32}};
+    std::vector<uint32_t> ex_name;
+    for (const Ex& e : ex) ex_name.push_back(dynstr.add(e.name));
+    const uint32_t soname_off = dynstr.add(soname);
+    const uint32_t nsym = uint32_t(1 + ex.size());
+
+    // layout: [R] ehdr phdrs .hash .dynsym .dynstr .rodata .note | [RX] .text | [RW] .dynamic | .shstrtab shdrs
+    const size_t phoff = 64;
+    size_t off = phoff + 56 * kPhnum;
+    const size_t hash_off = align_up(off, 8);
+    const uint32_t nbucket = 3;
+    const size_t hash_size = 4 * (2 + nbucket + nsym);
+    const size_t dynsym_off = align_up(hash_off + hash_size, 8);
+    const size_t dynstr_off = dynsym_off + 24 * nsym;
+    const size_t ro_off = align_up(dynstr_off + dynstr.data.size(), 64);
+    const size_t note_off = align_up(ro_off + ro.size(), 4);
+    const size_t seg1_end = note_off + note.size();
+    const size_t text_off = align_up(seg1_end, kPage);
+    const size_t text_end = text_off + T.bytes.size();
+    const size_t dyn_off = align_up(text_end, kPage);
+    constexpr size_t kNdyn = 7;
+    const size_t dyn_size = 16 * kNdyn;
+    const size_t dyn_end = dyn_off + dyn_size;
+    auto sec_addr = [&](uint16_t s) -> uint64_t { return s == sText ? text_off : ro_off; };
+
+    Bytes f;
+    f.zeros(64);
+    // program headers
+    auto phdr = [&](uint32_t type, uint32_t flags, uint64_t o, uint64_t sz, uint64_t align) {
+        f.u32(type);
+        f.u32(flags);
+        f.u64(o);
+        f.u64(o);  // p_vaddr == p_offset
+        f.u64(o);  // p_paddr
+        f.u64(sz);
+        f.u64(sz);
+        f.u64(align);
+    };
+    phdr(1 /*PT_LOAD*/, 4 /*R*/, 0, seg1_end, kPage);
+    phdr(1, 5 /*R|X*/, text_off, T.bytes.size(), kPage);
+    phdr(1, 6 /*R|W*/, dyn_off, dyn_size, kPage);
+    phdr(2 /*PT_DYNAMIC*/, 6, dyn_off, dyn_size, 8);
+    phdr(4 /*PT_NOTE*/, 4, note_off, note.size(), 4);
+    phdr(0x6474E551 /*PT_GNU_STACK*/, 6, 0, 0, 16);
+    // .hash (SysV ELF hash)
+    f.pad_to(hash_off);
+    {
+        std::vector<uint32_t> bucket(nbucket, 0), chain(nsym, 0);
+        for (uint32_t i = 1; i < nsym; ++i) {
+            const uint32_t b = elf_hash(ex[i - 1].name) % nbucket;
+            chain[i] = bucket[b];
+            bucket[b] = i;
+        }
+        f.u32(nbucket);
+        f.u32(nsym);
+        for (uint32_t v : bucket) f.u32(v);
+        for (uint32_t v : chain) f.u32(v);
+    }
+    // .dynsym
+    f.pad_to(dynsym_off);
+    elf_sym(f, ElfSym{});
+    for (size_t i = 0; i < ex.size(); ++i) {
+        elf_sym(f, ElfSym{ex_name[i], st_info(kStbGlobal, ex[i].type), ex[i].shndx, sec_addr(ex[i].shndx) + ex[i].off, ex[i].size});
+    }
+    f.pad_to(dynstr_off);
+    f.str(dynstr.data);
+    f.pad_to(ro_off);
+    f.raw(ro);
+    f.pad_to(note_off);
+    f.raw(note);
+    // .text with RIP-relative displacements resolved against the final virtual addresses
+    f.pad_to(text_off, 0);
+    {
+        Bytes tb{T.bytes};
+        for (const RipFixup& r : T.fixups) {
+            const int64_t target = int64_t(ro_off + ro_offset(L, r.target));
+            const int64_t next = int64_t(text_off + r.at + 4);
+            tb.put32(r.at, uint32_t(target - next));
+        }
+        f.raw(tb.v);
+    }
+    // .dynamic
+    f.pad_to(dyn_off);
+    auto dyn = [&](int64_t tag, uint64_t val) {
+        f.u64(uint64_t(tag));
+        f.u64(val);
+    };
+    dyn(4 /*DT_HASH*/, hash_off);
+    dyn(5 /*DT_STRTAB*/, dynstr_off);
+    dyn(6 /*DT_SYMTAB*/, dynsym_off);
+    dyn(10 /*DT_STRSZ*/, dynstr.data.size());
+    dyn(11 /*DT_SYMENT*/, 24);
+    dyn(14 /*DT_SONAME*/, soname_off);
+    dyn(0 /*DT_NULL*/, 0);
+    if (f.size() != dyn_end) return err("aot.internal", ".dynamic size mismatch");
+    // section headers (for readelf / objdump; the loader needs only the program headers)
+    std::vector<ElfShdr> sh(kNsec);
+    auto set = [&](uint16_t i, std::string_view nm, uint32_t type, uint64_t flags, uint64_t o, uint64_t sz, uint64_t align, uint64_t ent,
+                   uint32_t link, uint32_t info, bool alloc) {
+        sh[i] = ElfShdr{shstr.add(nm), type, flags, alloc ? o : 0, o, sz, link, info, align, ent};
+    };
+    set(sHash, ".hash", kShtHash, kShfAlloc, hash_off, hash_size, 8, 4, sDynsym, 0, true);
+    set(sDynsym, ".dynsym", kShtDynsym, kShfAlloc, dynsym_off, 24 * nsym, 8, 24, sDynstr, 1, true);
+    set(sDynstr, ".dynstr", kShtStrtab, kShfAlloc, dynstr_off, dynstr.data.size(), 1, 0, 0, 0, true);
+    set(sRo, ".rodata", kShtProgbits, kShfAlloc, ro_off, ro.size(), 64, 0, 0, 0, true);
+    set(sNote, ".note.jot.cert", kShtNote, kShfAlloc, note_off, note.size(), 4, 0, 0, 0, true);
+    set(sText, ".text", kShtProgbits, kShfAlloc | kShfExec, text_off, T.bytes.size(), 64, 0, 0, 0, true);
+    set(sDyn, ".dynamic", kShtDynamic, kShfAlloc | kShfWrite, dyn_off, dyn_size, 8, 16, sDynstr, 0, true);
+    const uint32_t shstr_name = shstr.add(".shstrtab");
+    const size_t shstr_off = f.size();
+    f.str(shstr.data);
+    sh[sShstr] = ElfShdr{shstr_name, kShtStrtab, 0, 0, shstr_off, shstr.data.size(), 0, 0, 1, 0};
+    f.align(8);
+    const size_t shoff = f.size();
+    for (const ElfShdr& s : sh) elf_shdr(f, s);
+    Bytes h;
+    elf_ehdr(h, 3 /*ET_DYN*/, kEmX86_64, phoff, kPhnum, shoff, kNsec, sShstr);
+    std::copy(h.v.begin(), h.v.end(), f.v.begin());
+
+    EmitResult R;
+    R.bytes = std::move(f.v);
+    R.symbol_name = P.sym;
+    R.exports = {P.sym, P.cert_sym, P.root_sym};
+    R.text_bytes = T.bytes.size();
+    R.rodata_bytes = ro.size();
+    R.cert_bytes = note.size();
+    return R;
+}
+
+// =====================================================================================================================
+// FFI header generation
+// =====================================================================================================================
+inline const char* c_scalar(ScalarTy t) {
+    switch (t) {
+        case ScalarTy::Bool: return "bool";
+        case ScalarTy::I8: return "int8_t";
+        case ScalarTy::I16: return "int16_t";
+        case ScalarTy::I32: return "int32_t";
+        case ScalarTy::I64: return "int64_t";
+        case ScalarTy::U8: return "uint8_t";
+        case ScalarTy::U16: return "uint16_t";
+        case ScalarTy::U32: return "uint32_t";
+        case ScalarTy::U64: return "uint64_t";
+        case ScalarTy::F32: return "float";
+        case ScalarTy::F64: return "double";
+    }
+    return "?";
+}
+inline const char* rs_scalar(ScalarTy t) {
+    switch (t) {
+        case ScalarTy::Bool: return "bool";
+        case ScalarTy::I8: return "i8";
+        case ScalarTy::I16: return "i16";
+        case ScalarTy::I32: return "i32";
+        case ScalarTy::I64: return "i64";
+        case ScalarTy::U8: return "u8";
+        case ScalarTy::U16: return "u16";
+        case ScalarTy::U32: return "u32";
+        case ScalarTy::U64: return "u64";
+        case ScalarTy::F32: return "f32";
+        case ScalarTy::F64: return "f64";
+    }
+    return "?";
+}
+
+// A field / element type: scalar, SIMD (lane array) or declared @type.
+struct FieldTy {
+    std::string c, rs;
+    size_t count = 0;  // 0: not an array
+};
+inline std::optional<FieldTy> field_ty(const TypeRegistry& R, std::string_view t) {
+    if (auto s = parse_scalar(t)) return FieldTy{c_scalar(*s), rs_scalar(*s), 0};
+    if (auto v = parse_vec(t)) return FieldTy{c_scalar(vec_elem(*v)), rs_scalar(vec_elem(*v)), vec_lanes(*v)};
+    if (R.is_composite(t)) return FieldTy{std::string(t), std::string(t), 0};
+    return std::nullopt;
+}
+
+inline bool is_reserved_word(std::string_view s) {
+    static constexpr std::string_view kWords[] = {
+        "auto", "break", "case", "char", "const", "continue", "default", "do", "double", "else", "enum", "extern", "float", "for",
+        "goto", "if", "inline", "int", "long", "register", "restrict", "return", "short", "signed", "sizeof", "static", "struct",
+        "switch", "typedef", "union", "unsigned", "void", "volatile", "while", "bool", "true", "false", "alignas", "alignof",
+        "static_assert", "thread_local", "nullptr", "constexpr", "typeof", "class", "new", "delete", "this", "template",
+        "typename", "namespace", "using", "operator", "private", "public", "protected", "virtual", "friend", "explicit",
+        "mutable", "export", "try", "catch", "throw", "noexcept", "decltype", "concept", "requires", "and", "or", "not",
+        "xor", "as", "async", "await", "crate", "dyn", "fn", "impl", "in", "let", "loop", "match", "mod", "move", "mut", "pub",
+        "ref", "self", "Self", "super", "trait", "type", "unsafe", "use", "where", "abstract", "become", "box", "final", "macro",
+        "override", "priv", "unsized", "yield", "gen", "uint8_t", "uint16_t", "uint32_t", "uint64_t", "int8_t", "int16_t",
+        "int32_t", "int64_t", "size_t"};
+    for (std::string_view w : kWords) {
+        if (s == w) return true;
+    }
+    return false;
+}
+inline std::string ident(std::string_view s) { return is_reserved_word(s) ? std::string(s) + "_" : std::string(s); }
+
+// One emitted @type, in dependency (topological) order.
+struct TypeItem {
+    bool is_enum = false;
+    const StructDecl* s = nullptr;
+    const EnumDecl* e = nullptr;
+    const std::string& name() const { return is_enum ? e->name : s->name; }
+};
+
+inline std::expected<std::vector<TypeItem>, std::string> topo_types(const TypeRegistry& R) {
+    std::vector<TypeItem> all, out;
+    for (const StructDecl& s : R.structs) all.push_back(TypeItem{false, &s, nullptr});
+    for (const EnumDecl& e : R.enums) all.push_back(TypeItem{true, nullptr, &e});
+    std::map<std::string, int, std::less<>> state;  // 0 new, 1 visiting, 2 done
+    auto deps = [&](const TypeItem& t) {
+        std::vector<std::string> d;
+        if (!t.is_enum) {
+            for (const auto& fl : t.s->fields) d.push_back(fl.type_name);
+        } else {
+            for (const auto& v : t.e->variants)
+                for (const auto& fl : v.fields) d.push_back(fl.type_name);
+        }
+        return d;
+    };
+    auto find = [&](std::string_view n) -> const TypeItem* {
+        for (const TypeItem& t : all) {
+            if (t.name() == n) return &t;
+        }
+        return nullptr;
+    };
+    std::string cycle;
+    auto visit = [&](auto&& self, const TypeItem& t, unsigned depth) -> bool {
+        int& st = state[t.name()];
+        if (st == 2) return true;
+        if (st == 1 || depth > 64) {
+            cycle = t.name();
+            return false;
+        }
+        st = 1;
+        for (const std::string& d : deps(t)) {
+            if (const TypeItem* u = find(d)) {
+                if (!self(self, *u, depth + 1)) return false;
+            }
+        }
+        state[t.name()] = 2;
+        out.push_back(t);
+        return true;
+    };
+    for (const TypeItem& t : all) {
+        if (!visit(visit, t, 0)) return err("aot.type_cycle", "@type {} is part of a cycle", cycle);
+    }
+    return out;
+}
+
+struct HeaderModel {
+    Plan plan;
+    TypeRegistry reg;
+    std::vector<TypeItem> types;
+};
+
+inline std::expected<HeaderModel, std::string> header_model(const EmitInput& in) {
+    auto P = make_plan(in, /*need_ir=*/true);
+    if (!P) return std::unexpected(P.error());
+    HeaderModel M;
+    M.plan = std::move(*P);
+    TypeCheckResult tc = parse_and_verify_types(*in.ir);
+    if (!tc.ok) {
+        const std::string first = tc.diagnostics.empty() ? std::string("?") : tc.diagnostics.front().code + " " + tc.diagnostics.front().message;
+        return err("aot.type_layout", "@type declarations do not verify: {}", first);
+    }
+    M.reg = std::move(tc.registry);
+    auto order = topo_types(M.reg);
+    if (!order) return std::unexpected(order.error());
+    M.types = std::move(*order);
+    for (const ParamPlan& q : M.plan.params) {
+        if (q.is_region && !field_ty(M.reg, q.elem_type)) {
+            return err("aot.unsupported_abi", "region '{}' element type '{}' has no C / Rust spelling", q.name, q.elem_type);
+        }
+    }
+    return M;
+}
+
+// A laid-out member list: fields sorted by offset with explicit padding arrays in every gap.
+struct Member {
+    std::string name;
+    FieldTy ty;
+    size_t offset = 0, size = 0;
+    bool pad = false;
+};
+template <class F>
+inline std::expected<std::vector<Member>, std::string> lay_out(const TypeRegistry& R, const std::vector<F>& fields, size_t base,
+                                                               size_t total, std::string_view owner) {
+    std::vector<const F*> fs;
+    for (const F& x : fields) fs.push_back(&x);
+    std::stable_sort(fs.begin(), fs.end(), [](const F* a, const F* b) { return a->offset < b->offset; });
+    std::vector<Member> m;
+    size_t at = base, npad = 0;
+    for (const F* x : fs) {
+        auto t = field_ty(R, x->type_name);
+        if (!t) return err("aot.unsupported_abi", "{}.{}: type '{}' has no C / Rust spelling", owner, x->name, x->type_name);
+        const size_t o = base + x->offset;
+        if (o < at) return err("aot.type_layout", "{}.{} overlaps the previous field", owner, x->name);
+        if (o > at) m.push_back(Member{std::format("_jot_pad{}", npad++), FieldTy{"uint8_t", "u8", o - at}, at, o - at, true});
+        m.push_back(Member{ident(x->name), *t, o, x->size, false});
+        at = o + x->size;
+    }
+    if (total > at) m.push_back(Member{std::format("_jot_pad{}", npad++), FieldTy{"uint8_t", "u8", total - at}, at, total - at, true});
+    return m;
+}
+
+inline std::string c_decl(const Member& m, bool first, size_t align) {
+    std::string s = "    ";
+    if (first) s += std::format("JOT_ALIGNAS({}) ", align);
+    s += m.ty.c + " " + m.name;
+    if (m.ty.count) s += std::format("[{}]", m.ty.count);
+    return s + ";\n";
+}
+inline std::string rs_decl(const Member& m) {
+    if (m.ty.count) return std::format("    pub {}: [{}; {}],\n", m.name, m.ty.rs, m.ty.count);
+    return std::format("    pub {}: {},\n", m.name, m.ty.rs);
+}
+
+inline std::string c_param_type(const TypeRegistry& R, const ParamPlan& q) {
+    if (q.is_region) return std::format("{}{}*", q.is_mut ? "" : "const ", field_ty(R, q.elem_type)->c);
+    return c_scalar(q.norm);
+}
+inline std::string rs_param_type(const TypeRegistry& R, const ParamPlan& q) {
+    if (q.is_region) return std::format("*{} {}", q.is_mut ? "mut" : "const", field_ty(R, q.elem_type)->rs);
+    return rs_scalar(q.norm);
+}
+
+inline std::string upper(std::string_view s) {
+    std::string o(s);
+    for (char& c : o) {
+        if (c >= 'a' && c <= 'z') c = char(c - 'a' + 'A');
+    }
+    return o;
+}
+
+// Comment lines: provenance + the caller-side preconditions (the runtime gate's checks, which the thunk does not repeat).
+inline std::vector<std::string> doc_lines(const EmitInput& in, const Plan& P) {
+    const IrContract& c = in.contract;
+    std::vector<std::string> d;
+    d.push_back(std::format("jot AOT FFI binding ({}) -- generated by jot build; do not edit.", kAotRecordSchema));
+    d.push_back(std::format("unit           {}", in.unit_name));
+    d.push_back(std::format("symbol         {}  (x86-64: Win64 C ABI in coff/dll, SysV AMD64 C ABI in elf-obj/elf-so; ARM64: AAPCS64)",
+                            P.sym));
+    d.push_back(std::format("sha256_ir      {}", to_hex(in.ir_root)));
+    d.push_back(std::format("sha256_code    {}", to_hex(in.sha256_code)));
+    d.push_back(std::format("cert_digest    {}", to_hex(in.cert_digest)));
+    d.push_back(std::format("cert_schema    {}", in.cert_schema));
+    d.push_back(std::format("hybrid_schema  {}", in.hybrid_schema.empty() ? "none" : in.hybrid_schema));
+    d.push_back(std::format("fp.mode        {} (ftz_daz={}): call with the default FP environment (round-to-nearest, no FTZ/DAZ,",
+                            c.fp_mode.empty() ? "?" : c.fp_mode, c.ftz_daz.empty() ? "?" : c.ftz_daz));
+    d.push_back("               exceptions masked)");
+    d.push_back("caller preconditions (verified by the jot runtime gate; the standalone thunk trusts the caller):");
+    for (const auto& p : c.params) {
+        if (!p.is_region) continue;
+        d.push_back(std::format("  {}: {} -> {} elements readable{}, non-NULL unless empty, aligned to {} B", p.name, p.type_text,
+                                p.len_expr, p.is_mut ? " and writable" : "", p.req_align));
+    }
+    for (const auto& [a, b] : c.disjoint_pairs) d.push_back(std::format("  region.disjoint({}, {})", a, b));
+    for (uint8_t i : c.pow2_params) {
+        if (i < c.params.size()) d.push_back(std::format("  proof.pow2({}): a power of two", c.params[i].name));
+    }
+    for (const auto& r : c.borrow_reqs) {
+        if (r.exclusive && r.param_index < c.params.size()) {
+            d.push_back(std::format("  proof.borrow({}, exclusive): byte-disjoint from every other region", c.params[r.param_index].name));
+        }
+    }
+    for (const auto& r : c.arena_reqs) {
+        if (r.param_index < c.params.size()) {
+            d.push_back(std::format("  arena.reserve_va({}, max_bytes = {}, align = {})", c.params[r.param_index].name, r.max_bytes, r.align));
+        }
+    }
+    return d;
+}
+
+}  // namespace detail
+
+// =====================================================================================================================
+// Public API
+// =====================================================================================================================
+inline std::expected<EmitResult, std::string> emit_binary(const EmitInput& in, Format fmt) {
+    if (in.arch == Arch::Arm64 && fmt != Format::ElfObj) {
+        return detail::err("aot.unsupported_format", "--format {} is x86-64 only (ARM64 emits elf-obj)", format_name(fmt));
+    }
+    auto P = detail::make_plan(in, /*need_ir=*/false);
+    if (!P) return std::unexpected(P.error());
+    switch (fmt) {
+        case Format::CoffObj: return detail::write_coff(in, *P);
+        case Format::PeDll: return detail::write_pe_dll(in, *P);
+        case Format::ElfObj: return detail::write_elf_obj(in, *P);
+        case Format::ElfSo: return detail::write_elf_so(in, *P);
+    }
+    return detail::err("aot.unsupported_format", "unknown format");
+}
+
+inline std::expected<std::string, std::string> emit_c_header(const EmitInput& in) {
+    using namespace detail;
+    auto M = header_model(in);
+    if (!M) return std::unexpected(M.error());
+    const Plan& P = M->plan;
+    const std::string guard = "JOT_AOT_" + upper(in.unit_name) + "_H";
+    std::string h;
+    h += "/*\n";
+    for (const std::string& l : doc_lines(in, P)) h += " * " + l + "\n";
+    h += " */\n";
+    h += std::format("#ifndef {0}\n#define {0}\n\n", guard);
+    h += "#include <stdint.h>\n#include <stddef.h>\n#include <stdbool.h>\n\n";
+    h += "#ifndef JOT_AOT_COMPAT_DEFINED\n#define JOT_AOT_COMPAT_DEFINED 1\n";
+    h += "#if defined(__cplusplus)\n";
+    h += "#define JOT_ALIGNAS(a) alignas(a)\n#define JOT_ALIGNOF(t) alignof(t)\n#define JOT_STATIC_ASSERT(c, m) static_assert(c, m)\n";
+    h += "#else\n";
+    h += "#define JOT_ALIGNAS(a) _Alignas(a)\n#define JOT_ALIGNOF(t) _Alignof(t)\n#define JOT_STATIC_ASSERT(c, m) _Static_assert(c, m)\n";
+    h += "#endif\n#endif\n\n";
+    h += "#ifdef __cplusplus\nextern \"C\" {\n#endif\n\n";
+    for (const TypeItem& t : M->types) {
+        if (!t.is_enum) {
+            const StructDecl& s = *t.s;
+            auto mem = lay_out(M->reg, s.fields, 0, s.size, s.name);
+            if (!mem) return std::unexpected(mem.error());
+            h += std::format("/* @type struct {}: size={} align={} */\n", s.name, s.size, s.align);
+            h += std::format("typedef struct {} {{\n", s.name);
+            for (size_t i = 0; i < mem->size(); ++i) h += c_decl((*mem)[i], i == 0, s.align);
+            h += std::format("}} {};\n", s.name);
+            h += std::format("JOT_STATIC_ASSERT(sizeof({0}) == {1}, \"{0}: size\");\n", s.name, s.size);
+            h += std::format("JOT_STATIC_ASSERT(JOT_ALIGNOF({0}) == {1}, \"{0}: align\");\n", s.name, s.align);
+            for (const Member& m : *mem) {
+                if (!m.pad) h += std::format("JOT_STATIC_ASSERT(offsetof({0}, {1}) == {2}, \"{0}.{1}: offset\");\n", s.name, m.name, m.offset);
+            }
+            h += "\n";
+            continue;
+        }
+        const EnumDecl& e = *t.e;
+        h += std::format("/* @type enum {}: tag_type={} tag_offset={} payload_offset={} size={} align={} */\n", e.name, scalar_name(e.tag_type),
+                         e.tag_offset, e.payload_offset, e.size, e.align);
+        for (const EnumVariant& v : e.variants) {
+            h += std::format("#define {}_TAG_{} (({}){}u)\n", e.name, v.name, c_scalar(e.tag_type), v.tag);
+        }
+        size_t union_size = 0, union_align = 1;
+        std::vector<const EnumVariant*> payload;
+        for (const EnumVariant& v : e.variants) {
+            if (v.fields.empty()) continue;
+            payload.push_back(&v);
+            union_align = std::max(union_align, v.payload_align);
+        }
+        for (const EnumVariant* v : payload) {
+            const size_t vsize = align_up(v->payload_size, v->payload_align);
+            union_size = std::max(union_size, vsize);
+            auto mem = lay_out(M->reg, v->fields, 0, vsize, e.name + "." + v->name);
+            if (!mem) return std::unexpected(mem.error());
+            const std::string vn = e.name + "_" + v->name;
+            h += std::format("typedef struct {} {{\n", vn);
+            for (size_t i = 0; i < mem->size(); ++i) h += c_decl((*mem)[i], i == 0, v->payload_align);
+            h += std::format("}} {};\n", vn);
+            for (const Member& m : *mem) {
+                if (!m.pad) h += std::format("JOT_STATIC_ASSERT(offsetof({0}, {1}) == {2}, \"{0}.{1}: offset\");\n", vn, m.name, m.offset);
+            }
+        }
+        union_size = align_up(union_size, union_align);
+        if (!payload.empty()) {
+            h += std::format("typedef union {}_Payload {{\n", e.name);
+            for (const EnumVariant* v : payload) h += std::format("    {}_{} {};\n", e.name, v->name, ident(v->name));
+            h += std::format("}} {}_Payload;\n", e.name);
+            h += std::format("JOT_STATIC_ASSERT(sizeof({0}_Payload) == {1}, \"{0}_Payload: size\");\n", e.name, union_size);
+        }
+        // the enum itself: [pad] tag [pad] payload [pad]
+        h += std::format("typedef struct {} {{\n", e.name);
+        std::vector<Member> mem;
+        size_t at = 0, npad = 0;
+        auto pad = [&](size_t to) {
+            if (to > at) mem.push_back(Member{std::format("_jot_pad{}", npad++), FieldTy{"uint8_t", "u8", to - at}, at, to - at, true});
+            at = std::max(at, to);
+        };
+        pad(e.tag_offset);
+        mem.push_back(Member{"tag", FieldTy{c_scalar(e.tag_type), rs_scalar(e.tag_type), 0}, e.tag_offset, scalar_size(e.tag_type), false});
+        at = e.tag_offset + scalar_size(e.tag_type);
+        if (!payload.empty()) {
+            pad(e.payload_offset);
+            mem.push_back(Member{"payload", FieldTy{e.name + "_Payload", e.name + "_Payload", 0}, e.payload_offset, union_size, false});
+            at = e.payload_offset + union_size;
+        }
+        pad(e.size);
+        if (at != e.size) return err("aot.type_layout", "enum {} payload exceeds its size", e.name);
+        for (size_t i = 0; i < mem.size(); ++i) h += c_decl(mem[i], i == 0, e.align);
+        h += std::format("}} {};\n", e.name);
+        h += std::format("JOT_STATIC_ASSERT(sizeof({0}) == {1}, \"{0}: size\");\n", e.name, e.size);
+        h += std::format("JOT_STATIC_ASSERT(JOT_ALIGNOF({0}) == {1}, \"{0}: align\");\n", e.name, e.align);
+        for (const Member& m : mem) {
+            if (!m.pad) h += std::format("JOT_STATIC_ASSERT(offsetof({0}, {1}) == {2}, \"{0}.{1}: offset\");\n", e.name, m.name, m.offset);
+        }
+        h += "\n";
+    }
+    std::string params;
+    for (const ParamPlan& q : P.params) {
+        if (!params.empty()) params += ", ";
+        params += c_param_type(M->reg, q) + " " + ident(q.name);
+    }
+    if (params.empty()) params = "void";
+    h += std::format("{} {}({});\n", P.ret_void ? "void" : c_scalar(P.ret), P.sym, params);
+    h += std::format("extern const uint8_t {}[32];\n", P.cert_sym);
+    h += std::format("extern const uint8_t {}[32];\n\n", P.root_sym);
+    h += "#ifdef __cplusplus\n}  /* extern \"C\" */\n#endif\n\n";
+    h += std::format("#endif /* {} */\n", guard);
+    return h;
+}
+
+inline std::expected<std::string, std::string> emit_rust_ffi(const EmitInput& in) {
+    using namespace detail;
+    auto M = header_model(in);
+    if (!M) return std::unexpected(M.error());
+    const Plan& P = M->plan;
+    constexpr std::string_view kAllow = "#[allow(non_camel_case_types, non_snake_case, non_upper_case_globals, dead_code)]\n";
+    std::string r;
+    for (const std::string& l : doc_lines(in, P)) r += "// " + l + "\n";
+    r += "\n";
+    auto asserts = [&](std::string_view ty, size_t size, size_t align, const std::vector<Member>& mem) {
+        r += std::format("const _: () = assert!(core::mem::size_of::<{}>() == {});\n", ty, size);
+        if (align) r += std::format("const _: () = assert!(core::mem::align_of::<{}>() == {});\n", ty, align);
+        for (const Member& m : mem) {
+            if (!m.pad) r += std::format("const _: () = assert!(core::mem::offset_of!({}, {}) == {});\n", ty, m.name, m.offset);
+        }
+    };
+    for (const TypeItem& t : M->types) {
+        if (!t.is_enum) {
+            const StructDecl& s = *t.s;
+            auto mem = lay_out(M->reg, s.fields, 0, s.size, s.name);
+            if (!mem) return std::unexpected(mem.error());
+            r += std::format("/// @type struct {}: size={} align={}\n", s.name, s.size, s.align);
+            r += std::format("#[repr(C, align({}))]\n#[derive(Clone, Copy)]\n{}pub struct {} {{\n", s.align, kAllow, s.name);
+            for (const Member& m : *mem) r += rs_decl(m);
+            r += "}\n";
+            asserts(s.name, s.size, s.align, *mem);
+            r += "\n";
+            continue;
+        }
+        const EnumDecl& e = *t.e;
+        r += std::format("/// @type enum {}: tag_type={} tag_offset={} payload_offset={} size={} align={}\n", e.name, scalar_name(e.tag_type),
+                         e.tag_offset, e.payload_offset, e.size, e.align);
+        for (const EnumVariant& v : e.variants) {
+            r += std::format("{}pub const {}_TAG_{}: {} = {};\n", kAllow, e.name, v.name, rs_scalar(e.tag_type), v.tag);
+        }
+        size_t union_size = 0, union_align = 1;
+        std::vector<const EnumVariant*> payload;
+        for (const EnumVariant& v : e.variants) {
+            if (v.fields.empty()) continue;
+            payload.push_back(&v);
+            union_align = std::max(union_align, v.payload_align);
+        }
+        for (const EnumVariant* v : payload) {
+            const size_t vsize = align_up(v->payload_size, v->payload_align);
+            union_size = std::max(union_size, vsize);
+            auto mem = lay_out(M->reg, v->fields, 0, vsize, e.name + "." + v->name);
+            if (!mem) return std::unexpected(mem.error());
+            const std::string vn = e.name + "_" + v->name;
+            r += std::format("#[repr(C, align({}))]\n#[derive(Clone, Copy)]\n{}pub struct {} {{\n", v->payload_align, kAllow, vn);
+            for (const Member& m : *mem) r += rs_decl(m);
+            r += "}\n";
+            asserts(vn, vsize, 0, *mem);
+        }
+        union_size = align_up(union_size, union_align);
+        if (!payload.empty()) {
+            r += std::format("#[repr(C)]\n#[derive(Clone, Copy)]\n{}pub union {}_Payload {{\n", kAllow, e.name);
+            for (const EnumVariant* v : payload) r += std::format("    pub {}: {}_{},\n", ident(v->name), e.name, v->name);
+            r += "}\n";
+            r += std::format("const _: () = assert!(core::mem::size_of::<{}_Payload>() == {});\n", e.name, union_size);
+        }
+        std::vector<Member> mem;
+        size_t at = 0, npad = 0;
+        auto pad = [&](size_t to) {
+            if (to > at) mem.push_back(Member{std::format("_jot_pad{}", npad++), FieldTy{"uint8_t", "u8", to - at}, at, to - at, true});
+            at = std::max(at, to);
+        };
+        pad(e.tag_offset);
+        mem.push_back(Member{"tag", FieldTy{c_scalar(e.tag_type), rs_scalar(e.tag_type), 0}, e.tag_offset, scalar_size(e.tag_type), false});
+        at = e.tag_offset + scalar_size(e.tag_type);
+        if (!payload.empty()) {
+            pad(e.payload_offset);
+            mem.push_back(Member{"payload", FieldTy{e.name + "_Payload", e.name + "_Payload", 0}, e.payload_offset, union_size, false});
+            at = e.payload_offset + union_size;
+        }
+        pad(e.size);
+        if (at != e.size) return err("aot.type_layout", "enum {} payload exceeds its size", e.name);
+        r += std::format("#[repr(C, align({}))]\n#[derive(Clone, Copy)]\n{}pub struct {} {{\n", e.align, kAllow, e.name);
+        for (const Member& m : mem) r += rs_decl(m);
+        r += "}\n";
+        asserts(e.name, e.size, e.align, mem);
+        r += "\n";
+    }
+    std::string params;
+    for (const ParamPlan& q : P.params) {
+        if (!params.empty()) params += ", ";
+        params += ident(q.name) + ": " + rs_param_type(M->reg, q);
+    }
+    r += kAllow;
+    r += "unsafe extern \"C\" {\n";
+    r += std::format("    pub fn {}({}){};\n", P.sym, params, P.ret_void ? std::string() : std::string(" -> ") + rs_scalar(P.ret));
+    r += std::format("    pub static {}: [u8; 32];\n", P.cert_sym);
+    r += std::format("    pub static {}: [u8; 32];\n", P.root_sym);
+    r += "}\n";
+    return r;
+}
+
+}  // namespace jot::aot
