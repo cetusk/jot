@@ -5,40 +5,66 @@
 // jot_ir.hpp (SHA-256, Digest) and jot_tcb.hpp (Diagnostic). It consists of:
 //
 //   1. verify_arm64_machine_code() -- an independent decoder for fixed 32-bit little-endian
-//      AArch64 words that accepts ONLY a small whitelisted subset and runs the hazard / ABI /
-//      CFI filter, producing a SHA-256 bound Arm64Certificate ("JOT-ARM64-CERT/1").
+//      AArch64 words that accepts ONLY a whitelisted subset and runs the hazard / ABI / CFI
+//      filter, producing a SHA-256 bound Arm64Certificate. The default policy is the zero-stack
+//      AAPCS64 leaf ("JOT-ARM64-CERT/1", unchanged); an Arm64VerifyPolicy opts into verified
+//      structured spill frames and a static multi-function call graph ("JOT-ARM64-CERT/2").
 //   2. emulate_arm64() -- a deterministic architectural interpreter for exactly that subset
-//      (bounds- and permission-checked memory regions, AAPCS64 callee-saved canaries, exact
-//      IEEE-754 binary32 semantics incl. fused FMLA/FMADD, FMINNM/FMAXNM and NaN-propagating
-//      FMIN/FMAX, AArch64 NaN propagation with FPCR = 0: round-to-nearest, no flush-to-zero, no
-//      default-NaN). The host MXCSR is forced to FTZ = DAZ = 0 for the duration of emulation.
+//      (bounds- and permission-checked memory regions, a private guard-checked stack, a shadow
+//      call stack, AAPCS64 callee-saved canaries checked on EVERY return, exact IEEE-754 binary32 /
+//      binary64 semantics incl. fused FMLA/FMADD, FMINNM/FMAXNM, NaN-propagating FMIN/FMAX,
+//      FCMP/FCSEL, SCVTF/FCVTZS/FCVT; FPCR = 0: round-to-nearest, no flush-to-zero, no default-NaN).
+//      The host MXCSR is forced to FTZ = DAZ = 0 for the duration of emulation.
 //
 // Whitelisted subset (everything else is a hard reject):
-//   integer   movz/movn/movk, add/sub/adds/subs (imm12, shifted reg), and/orr/eor (bitmask imm,
-//             shifted reg; `mov` = orr Xd, xzr, Xm), ubfm (lsl/lsr/ubfx), cmp, csel, nop,
-//             prfm (unsigned imm offset)
-//   branches  b, b.cond (EQ..AL), cbz, cbnz, ret (0xD65F03C0 exactly)
-//   ld/st     ldr/str q (128b), s (32b FP), w (32b), x (64b) with a GPR base (never sp) and
-//             unsigned-imm offset, register offset (uxtw/lsl/sxtw/sxtx) or post-index
-//   NEON 4S   dup (element / general), eor 16b, orr 16b (mov), fadd, fsub, fmul, fmla, fminnm,
-//             fmaxnm, fmin, fmax, faddp (vector), faddp s (pairwise scalar), ins (general / element), umov
-//   scalar FP fadd, fsub, fmul, fmadd, fminnm, fmaxnm, fmin, fmax (s), fmov s<-s, s<-w, w<-s
+//   integer   movz/movn/movk, add/sub/adds/subs (imm12, shifted reg), and/orr/eor/orn(mvn) (bitmask imm,
+//             shifted reg; `mov` = orr Xd, xzr, Xm), ubfm (lsl/lsr/ubfx/uxtb/uxth), sbfm (asr/sxtb/sxth/sxtw),
+//             cmp/cmn, csel, csinc (cset/cinc), udiv/sdiv, lslv/lsrv/asrv, madd/msub (mul), smulh/umulh,
+//             rbit/rev/clz, nop, prfm (unsigned imm offset)
+//   branches  b, b.cond (EQ..AL), cbz, cbnz, ret (0xD65F03C0 exactly); bl rel26 (call-graph policy only)
+//   ld/st     ldr/str q (128b), d (64b FP), s (32b FP), x (64b), w (32b), h (ldrh/strh), b (ldrb/strb) with a GPR
+//             base and unsigned-imm offset, register offset (uxtw/lsl/sxtw/sxtx) or post-index; [sp, #uimm] and
+//             stp/ldp x|d [sp, #imm] only inside a verified spill frame
+//   NEON      4S / 2D: fadd fsub fmul fdiv fmla fminnm fmaxnm fmin fmax faddp fcmgt fsqrt fabs fneg, add sub cmhi
+//             cmgt (4s/2d), mul (4s); 16B: eor orr(mov) and bsl mvn; 8B: cnt, addv b; dup (element / general,
+//             s / d), ins (general / element, s / d), umov (w <- s, x <- d), movi v.2d #ones, faddp s / d (pairwise)
+//   scalar FP fadd fsub fmul fdiv fmadd fminnm fmaxnm fmin fmax fabs fneg fsqrt fcmp fcsel (s / d), fmov (s<-s,
+//             d<-d, s<-w, w<-s, d<-x, x<-d), fcvt (s<->d), scvtf (s / d <- x), fcvtzs (x <- s / d)
 //
 // Hard rejections (diagnostic code):
 //   svc / hvc / smc -> hazard.syscall          brk / hlt / udf -> hazard.trap
 //   msr / mrs / sys / ic / tlbi / at / eret / dcps / wfi / wfe -> hazard.privileged
 //   dc (cache maintenance by VA / set-way: dc civac, dc cvac, ...)  -> hazard.rowhammer
 //   br / braa / ret Xn (n != 30) / retaa / retab                     -> hazard.indirect_branch
-//   bl / blr / blraa                                                 -> abi.call
+//   blr / blraa; bl outside the call-graph policy                    -> abi.call
 //   adr / adrp / ldr (literal) / prfm (literal)                      -> abi.pc_relative
-//   x19..x29, x30 (lr; only the implicit read of `ret`), v8..v15     -> abi.nonvolatile_reg
+//   x19..x29, x30 (lr; only the implicit read of `ret`), v8..v15     -> abi.nonvolatile_reg (unless saved by
+//                                                                       the span's verified frame)
 //   x18 (platform register: TEB on Windows-on-ARM, reserved on Apple) -> abi.platform_reg
-//   sp in any SP-encoded operand slot, ldp/stp/extended-reg on sp     -> abi.stack
+//   sp in any SP-encoded operand slot, ldp/stp/extended-reg on sp     -> abi.stack (leaf spans)
 //   branch target outside [0, size) or not 4-byte aligned            -> cfi.branch_out_of_bounds
 //   final instruction not ret                                        -> abi.no_ret
 //   empty code / size % 4 != 0                                       -> abi.empty / decode.truncated
 //   unallocated or #UNPREDICTABLE encodings (e.g. post-index Rt == Rn) -> decode.unallocated /
 //   decode.unpredictable; anything else outside the subset           -> isa.unsupported
+//
+// Verified structured spill frame (Arm64VerifyPolicy::allow_frame, per span has_frame):
+//   prologue   sub sp, sp, #F (16 <= F <= 4096, F % 16 == 0: abi.frame_unaligned / abi.frame_too_large), then
+//              the saved registers in canonical order: ascending GPRs of {x19..x30} as stp pairs at [sp, #0],
+//              [sp, #16], ... (a final odd one as str), then ascending d8..d15 the same way, continuing the
+//              offsets (abi.frame_prologue). saved_end = align16(8 * #saved).
+//   body       [sp, #imm] ldr/str only, every access inside the scratch area [saved_end, F) (abi.stack_oob);
+//              any other sp operand (add x, sp, #k; ldp/stp in the body; sp-based post-index / register offset)
+//              is a stack-address escape (abi.stack_escape); callee-saved registers only when saved
+//              (abi.nonvolatile_reg); F - saved_end <= max_scratch (abi.frame_scratch)
+//   epilogue   every ret is preceded by the exact reverse sequence: ldp/ldr d (reverse), ldp/ldr x (reverse),
+//              add sp, sp, #F (abi.frame_epilogue); no branch may enter the prologue or the middle of an
+//              epilogue (cfi.frame_entry)
+// Multi-function call graph (Arm64VerifyPolicy::call_graph): every span is a function (spans[0] = entry at offset
+//   0, helpers 16-byte aligned, nop padding between spans: abi.span_gap); branches stay inside their span
+//   (cfi.cross_span_branch); bl only from a framed span that saves x30 (abi.call_without_lr) to the exact start
+//   of a helper span j >= 1 (cfi.arm64_call_target); 3-colour DFS acyclicity (cfi.arm64_call_cycle), depth <=
+//   max_depth (cfi.arm64_call_depth), worst-case stack sum(F) <= max_stack_bytes <= 4096 (abi.arm64_stack_bound).
 #pragma once
 
 #include "jot_ir.hpp"
@@ -61,7 +87,7 @@
 
 namespace jot {
 
-enum class Arm64Flow : uint8_t { Seq, Branch, CondBranch, Ret };
+enum class Arm64Flow : uint8_t { Seq, Branch, CondBranch, Ret, Call };
 
 inline const char* arm64_flow_name(Arm64Flow f) {
     switch (f) {
@@ -69,6 +95,7 @@ inline const char* arm64_flow_name(Arm64Flow f) {
         case Arm64Flow::Branch: return "b";
         case Arm64Flow::CondBranch: return "bcc";
         case Arm64Flow::Ret: return "ret";
+        case Arm64Flow::Call: return "bl";
     }
     return "?";
 }
@@ -78,10 +105,47 @@ struct Arm64DecodedInst {
     uint32_t word = 0;
     std::string mnemonic;      // full TCB disassembly, e.g. "fmla v16.4s, v24.4s, v28.4s"
     Arm64Flow flow = Arm64Flow::Seq;
-    int64_t target = -1;       // absolute byte target of b / b.cond / cbz / cbnz
+    int64_t target = -1;       // absolute byte target of b / b.cond / cbz / cbnz / bl
     uint32_t used_gprs = 0;    // bit r = x<r>/w<r> referenced (xzr/wzr are not registers)
-    uint32_t used_vecs = 0;    // bit r = v<r>/q<r>/s<r> referenced
-    bool writes_mem = false;
+    uint32_t used_vecs = 0;    // bit r = v<r>/q<r>/d<r>/s<r> referenced
+    bool writes_mem = false;   // a store into a caller region ([sp, #imm] spill stores are frame-private)
+};
+
+// One function of a verified code buffer (multi-function @module or a single framed unit).
+struct Arm64FunctionSpan {
+    std::string name;
+    uint32_t offset = 0;
+    uint32_t size = 0;
+    bool has_frame = false;    // AAPCS64 verified structured spill frame
+    uint32_t max_scratch = 0;  // bound on the [sp, #imm] scratch area F - saved_end
+};
+
+// Opt-in verification policy. The default (no frame, no call graph, no spans) is the zero-stack leaf.
+struct Arm64VerifyPolicy {
+    bool allow_frame = false;
+    bool call_graph = false;
+    uint32_t max_depth = 0;
+    uint32_t max_stack_bytes = 0;            // <= 4096
+    std::vector<Arm64FunctionSpan> spans;    // empty: one span [0, size) without a frame
+    bool extended() const { return allow_frame || call_graph || !spans.empty(); }
+};
+
+inline constexpr uint32_t kArm64MaxFrameBytes = 4096;
+
+// Per-span verification facts (bound into the JOT-ARM64-CERT/2 digest).
+struct Arm64SpanCert {
+    std::string name;
+    uint32_t offset = 0, size = 0;
+    bool has_frame = false;
+    uint32_t frame_bytes = 0;   // F
+    uint32_t saved_end = 0;     // align16(8 * saved registers)
+    uint32_t saved_gprs = 0;    // bit r: x<r> saved by the prologue
+    uint32_t saved_vecs = 0;    // bit r: d<r> saved by the prologue
+    uint32_t max_scratch = 0;
+    uint32_t prologue_insts = 0;
+    uint32_t stack_bytes = 0;   // worst case below the caller's sp (own frame + deepest callee chain)
+    uint32_t depth = 0;         // call depth below this span
+    std::vector<uint32_t> callees;
 };
 
 struct Arm64Certificate {
@@ -95,12 +159,24 @@ struct Arm64Certificate {
     bool verified = false;
     std::vector<Diagnostic> diagnostics;
     std::vector<Arm64DecodedInst> listing;
+    // ---- JOT-ARM64-CERT/2 (extended policy only; all zero / empty for the legacy leaf) ----
+    bool extended = false;
+    bool call_graph = false;
+    uint32_t fn_count = 1;
+    uint32_t call_graph_depth = 0;
+    uint32_t call_graph_max_stack = 0;
+    bool has_frame = false;      // entry span
+    uint32_t frame_bytes = 0;    // entry span F
+    uint32_t saved_gprs = 0;     // entry span
+    uint32_t saved_vecs = 0;     // entry span
+    uint32_t policy_max_depth = 0, policy_max_stack = 0;
+    std::vector<Arm64SpanCert> spans;
     Digest cert_digest{};
 };
 
 inline Digest compute_arm64_cert_digest(const Arm64Certificate& c) {
     Sha256 h;
-    h.update("JOT-ARM64-CERT/1");
+    h.update(c.extended ? "JOT-ARM64-CERT/2" : "JOT-ARM64-CERT/1");
     h.update(c.sha256_code);
     h.update(c.sha256_ir);
     h.update_u64(c.code_size);
@@ -126,6 +202,35 @@ inline Digest compute_arm64_cert_digest(const Arm64Certificate& c) {
         h.update_u32(i.used_vecs);
         h.update_u8(i.writes_mem ? 1 : 0);
     }
+    if (c.extended) {
+        h.update_u8(c.call_graph ? 1 : 0);
+        h.update_u32(c.fn_count);
+        h.update_u32(c.call_graph_depth);
+        h.update_u32(c.call_graph_max_stack);
+        h.update_u8(c.has_frame ? 1 : 0);
+        h.update_u32(c.frame_bytes);
+        h.update_u32(c.saved_gprs);
+        h.update_u32(c.saved_vecs);
+        h.update_u32(c.policy_max_depth);
+        h.update_u32(c.policy_max_stack);
+        h.update_u32(static_cast<uint32_t>(c.spans.size()));
+        for (const Arm64SpanCert& s : c.spans) {
+            ir_detail::hash_str(h, s.name);
+            h.update_u32(s.offset);
+            h.update_u32(s.size);
+            h.update_u8(s.has_frame ? 1 : 0);
+            h.update_u32(s.frame_bytes);
+            h.update_u32(s.saved_end);
+            h.update_u32(s.saved_gprs);
+            h.update_u32(s.saved_vecs);
+            h.update_u32(s.max_scratch);
+            h.update_u32(s.prologue_insts);
+            h.update_u32(s.stack_bytes);
+            h.update_u32(s.depth);
+            h.update_u32(static_cast<uint32_t>(s.callees.size()));
+            for (uint32_t k : s.callees) h.update_u32(k);
+        }
+    }
     return h.finish();
 }
 
@@ -143,12 +248,23 @@ namespace arm64_detail {
 
 enum class Op : uint8_t {
     Invalid,
-    MovWide, AddSubImm, AddSubReg, LogImm, LogReg, Ubfm, Csel, Nop, Prfm,
-    B, Bcond, Cbz, Ret,
-    LdSt,
-    DupElem, DupGen, Eor16b, Orr16b, Fadd4s, Fsub4s, Fmul4s, Fmla4s, Fminnm4s, Fmaxnm4s, Fmin4s, Fmax4s, Faddp4s, FaddpS,
-    InsGen, InsElem, Umov,
-    FaddS, FsubS, FmulS, FmaddS, FminnmS, FmaxnmS, FminS, FmaxS, FmovSS, FmovSW, FmovWS,
+    MovWide, AddSubImm, AddSubReg, LogImm, LogReg, Ubfm, Sbfm, Csel, Csinc, Nop, Prfm,
+    DivUS, ShiftV, MaddSub, Mulh, Rbit, Rev, Clz,
+    B, Bcond, Cbz, Ret, Bl,
+    LdSt, LdpStp,
+    V3,                     // vector three-same (vk: VK)
+    V2,                     // vector two-register misc (vk: VK)
+    DupElem, DupGen, InsGen, InsElem, Umov, MoviOnes, FaddpS, Addv8b,
+    // scalar FP (fd: double)
+    FaddS, FsubS, FmulS, FdivS, FmaddS, FminnmS, FmaxnmS, FminS, FmaxS, FmovSS, FmovSW, FmovWS,
+    FabsS, FnegS, FsqrtS, FcvtSD, FcvtDS, Fcmp, Fcsel, Scvtf, Fcvtzs, FmovXD, FmovDX,
+};
+
+// vector op kinds (V3 / V2)
+enum class VK : uint8_t {
+    Fadd, Fsub, Fmul, Fdiv, Fmla, Fminnm, Fmaxnm, Fmin, Fmax, Faddp, Fcmgt,
+    Add, Sub, Mul, Cmhi, Cmgt, And, Orr, Eor, Bsl,
+    Fsqrt, Fabs, Fneg, Not, Cnt,
 };
 
 enum class AddrMode : uint8_t { UImm, Reg, Post };
@@ -156,9 +272,10 @@ enum class AddrMode : uint8_t { UImm, Reg, Post };
 struct Inst {
     Op op = Op::Invalid;
     bool sf = true;            // 64-bit integer operation
-    uint8_t rd = 0, rn = 0, rm = 0, ra = 0;
-    uint8_t opc = 0;           // movwide opc / logical opc
+    uint8_t rd = 0, rn = 0, rm = 0, ra = 0, rt2 = 0;
+    uint8_t opc = 0;           // movwide opc / logical opc / div,shift,1-src opcode
     bool sub = false, setflags = false;
+    bool neg = false;          // logical: N (orn) ; maddsub: msub ; mulh: unsigned
     uint8_t shift = 0, amount = 0;
     uint64_t imm = 0;          // decoded immediate
     uint8_t immr = 0, imms = 0;
@@ -166,15 +283,20 @@ struct Inst {
     int64_t boff = 0;          // branch byte displacement
     // load / store
     bool load = false, vreg = false;
-    uint8_t width = 0;         // access bytes: 4, 8, 16
+    uint8_t width = 0;         // access bytes: 1, 2, 4, 8, 16
     AddrMode am = AddrMode::UImm;
-    int64_t ofs = 0;           // uimm (scaled) or post-index displacement
+    int64_t ofs = 0;           // uimm (scaled) or post-index displacement / pair offset
     uint8_t ext = 0, ext_shift = 0;
     uint8_t lane = 0, lane2 = 0;
+    // SIMD / FP
+    VK vk = VK::Fadd;
+    bool fd = false;           // binary64 (d / 2d) form
+    bool b16 = false;          // 16b logical / bytewise form
     // TCB view
     std::string mnem;
     uint32_t gprs = 0, vecs = 0;
     bool sp = false, writes_mem = false;
+    bool sp_base = false;      // load / store / pair with base sp
     std::string code, msg;     // non-empty code: rejected
 };
 
@@ -241,6 +363,39 @@ struct Dec {
 };
 
 inline std::string vreg_q(unsigned r) { return std::format("v{}.4s", r); }
+inline std::string varr(unsigned r, bool d) { return std::format("v{}.{}", r, d ? "2d" : "4s"); }
+inline char fpc(bool d) { return d ? 'd' : 's'; }
+
+inline const char* vk_name(VK k) {
+    switch (k) {
+        case VK::Fadd: return "fadd";
+        case VK::Fsub: return "fsub";
+        case VK::Fmul: return "fmul";
+        case VK::Fdiv: return "fdiv";
+        case VK::Fmla: return "fmla";
+        case VK::Fminnm: return "fminnm";
+        case VK::Fmaxnm: return "fmaxnm";
+        case VK::Fmin: return "fmin";
+        case VK::Fmax: return "fmax";
+        case VK::Faddp: return "faddp";
+        case VK::Fcmgt: return "fcmgt";
+        case VK::Add: return "add";
+        case VK::Sub: return "sub";
+        case VK::Mul: return "mul";
+        case VK::Cmhi: return "cmhi";
+        case VK::Cmgt: return "cmgt";
+        case VK::And: return "and";
+        case VK::Orr: return "orr";
+        case VK::Eor: return "eor";
+        case VK::Bsl: return "bsl";
+        case VK::Fsqrt: return "fsqrt";
+        case VK::Fabs: return "fabs";
+        case VK::Fneg: return "fneg";
+        case VK::Not: return "mvn";
+        case VK::Cnt: return "cnt";
+    }
+    return "?";
+}
 
 inline Inst decode(uint32_t w, int64_t pc) {
     Dec D;
@@ -328,9 +483,13 @@ inline Inst decode(uint32_t w, int64_t pc) {
     // ---------------------------------------------------------------- b / bl
     if ((w & 0x7C000000u) == 0x14000000u) {
         const int64_t off = sext(bits(w, 25, 0), 26) * 4;
-        if (w >> 31) return D.reject("abi.call", std::format("bl 0x{:04x}", pc + off), "direct call: verified units are leaf functions");
-        I.op = Op::B;
         I.boff = off;
+        if (w >> 31) {
+            I.op = Op::Bl;  // admitted only under the call-graph policy (verify_arm64_machine_code)
+            I.mnem = std::format("bl 0x{:04x}", pc + off);
+            return I;
+        }
+        I.op = Op::B;
         I.mnem = std::format("b 0x{:04x}", pc + off);
         return I;
     }
@@ -365,6 +524,34 @@ inline Inst decode(uint32_t w, int64_t pc) {
     }
     // ---------------------------------------------------------------- load / store pair
     if ((w & 0x3A000000u) == 0x28000000u) {
+        const unsigned opc = bits(w, 31, 30), V = bits(w, 26, 26), mode = bits(w, 24, 23), L = bits(w, 22, 22);
+        const bool xform = opc == 2 && V == 0, dform = opc == 1 && V == 1;
+        if (rn == 31 && mode == 2 && (xform || dform)) {
+            // stp / ldp x|d, [sp, #imm7*8] (signed offset): only legal inside a verified spill frame
+            const unsigned rt2 = bits(w, 14, 10);
+            I.op = Op::LdpStp;
+            I.load = L != 0;
+            I.vreg = dform;
+            I.width = 8;
+            I.rt2 = uint8_t(rt2);
+            I.ofs = sext(bits(w, 21, 15), 7) * 8;
+            I.sp_base = true;
+            if (I.load && rt2 == rd) {
+                return D.reject("decode.unpredictable", std::format("ldp {0}{1}, {0}{1}, [sp]", dform ? 'd' : 'x', rd),
+                                "ldp with Rt == Rt2 is CONSTRAINED UNPREDICTABLE");
+            }
+            if (dform) {
+                D.v(rd);
+                D.v(rt2);
+            } else {
+                D.g(rd);
+                D.g(rt2);
+            }
+            const std::string r1 = dform ? std::format("d{}", rd) : gname(rd, true), r2 = dform ? std::format("d{}", rt2) : gname(rt2, true);
+            I.mnem = I.ofs ? std::format("{} {}, {}, [sp, #{}]", I.load ? "ldp" : "stp", r1, r2, I.ofs)
+                           : std::format("{} {}, {}, [sp]", I.load ? "ldp" : "stp", r1, r2);
+            return I;
+        }
         if (rn == 31) return D.reject("abi.stack", (w & (1u << 22)) ? "ldp [sp]" : "stp [sp]", "stack access: verified units are zero-stack leaves");
         return D.reject("isa.unsupported", (w & (1u << 22)) ? "ldp" : "stp", "load/store pair outside the verified subset");
     }
@@ -375,7 +562,10 @@ inline Inst decode(uint32_t w, int64_t pc) {
     if (ld_uimm || ld_other || ld_reg) {
         const unsigned size = bits(w, 31, 30), V = bits(w, 26, 26), opc = bits(w, 23, 22);
         const unsigned rt = rd;
-        if (rn == 31) return D.reject("abi.stack", std::format(".word 0x{:08x} ([sp])", w), "sp-based memory access: verified units are zero-stack leaves");
+        const bool prfm = size == 3 && V == 0 && opc == 2;
+        if (rn == 31 && (!ld_uimm || prfm)) {
+            return D.reject("abi.stack", std::format(".word 0x{:08x} ([sp])", w), "sp-based memory access: verified units are zero-stack leaves");
+        }
         if (ld_other) {
             const unsigned mode = bits(w, 11, 10);
             if (mode == 0) return D.reject("isa.unsupported", "ldur/stur", "unscaled-offset form outside the verified subset");
@@ -383,7 +573,7 @@ inline Inst decode(uint32_t w, int64_t pc) {
             if (mode == 3) return D.reject("isa.unsupported", "ldr/str (pre-index)", "pre-index form outside the verified subset");
         }
         // prfm (unsigned immediate only)
-        if (size == 3 && V == 0 && opc == 2) {
+        if (prfm) {
             if (!ld_uimm) return D.reject("isa.unsupported", "prfm (register)", "only prfm [Xn, #uimm] is in the verified subset");
             const unsigned type = bits(rt, 4, 3), target = bits(rt, 2, 1);
             if (type == 3 || target == 3) return D.reject("isa.unsupported", std::format("prfm #{}", rt), "reserved prefetch operation");
@@ -396,33 +586,41 @@ inline Inst decode(uint32_t w, int64_t pc) {
         }
         unsigned scale = 0;
         char rc = 0;
+        const char* sfx = "";
         if (V == 1 && size == 0 && (opc == 2 || opc == 3)) {
             scale = 4, rc = 'q', I.load = (opc == 3);
         } else if (V == 1 && size == 2 && opc <= 1) {
             scale = 2, rc = 's', I.load = (opc == 1);
+        } else if (V == 1 && size == 3 && opc <= 1) {
+            scale = 3, rc = 'd', I.load = (opc == 1);
         } else if (V == 0 && size == 2 && opc <= 1) {
             scale = 2, rc = 'w', I.load = (opc == 1);
         } else if (V == 0 && size == 3 && opc <= 1) {
             scale = 3, rc = 'x', I.load = (opc == 1);
+        } else if (V == 0 && size == 1 && opc <= 1) {
+            scale = 1, rc = 'w', I.load = (opc == 1), sfx = "h";
+        } else if (V == 0 && size == 0 && opc <= 1) {
+            scale = 0, rc = 'w', I.load = (opc == 1), sfx = "b";
         } else {
             return D.reject("isa.unsupported", std::format(".word 0x{:08x} (ld/st size={} V={} opc={})", w, size, V, opc),
-                            "load/store data type outside the verified subset (q, s, w, x only)");
+                            "load/store data type outside the verified subset (q, d, s, x, w, h, b only)");
         }
         I.op = Op::LdSt;
         I.vreg = (V == 1);
         I.width = uint8_t(1u << scale);
         I.sf = (rc == 'x');
-        I.writes_mem = !I.load;
+        I.sp_base = rn == 31;
+        I.writes_mem = !I.load && !I.sp_base;
         const std::string tname = I.vreg ? std::format("{}{}", rc, rt) : gname(rt, rc == 'x');
         if (I.vreg) D.v(rt);
         else D.g(rt);
-        D.g(rn);
-        const char* mn = I.load ? "ldr" : "str";
+        if (!I.sp_base) D.g(rn);
+        const std::string mn = std::format("{}{}", I.load ? "ldr" : "str", sfx);
+        const std::string base = I.sp_base ? std::string("sp") : gname(rn, true);
         if (ld_uimm) {
             I.am = AddrMode::UImm;
             I.ofs = int64_t(bits(w, 21, 10)) << scale;
-            I.mnem = I.ofs ? std::format("{} {}, [{}, #{}]", mn, tname, gname(rn, true), I.ofs)
-                           : std::format("{} {}, [{}]", mn, tname, gname(rn, true));
+            I.mnem = I.ofs ? std::format("{} {}, [{}, #{}]", mn, tname, base, I.ofs) : std::format("{} {}, [{}]", mn, tname, base);
         } else if (ld_other) {
             I.am = AddrMode::Post;
             I.ofs = sext(bits(w, 20, 12), 9);
@@ -506,18 +704,28 @@ inline Inst decode(uint32_t w, int64_t pc) {
         const unsigned opc = bits(w, 30, 29), N = bits(w, 22, 22);
         I.immr = uint8_t(bits(w, 21, 16));
         I.imms = uint8_t(bits(w, 15, 10));
-        if (opc != 2) return D.reject("isa.unsupported", opc == 0 ? "sbfm" : "bfm", "only ubfm (lsl/lsr/ubfx) is in the verified subset");
+        if (opc == 1 || opc == 3) return D.reject("isa.unsupported", "bfm", "only ubfm / sbfm are in the verified subset");
         if (N != (I.sf ? 1u : 0u) || (!I.sf && (I.immr >= 32 || I.imms >= 32))) {
-            return D.reject("decode.unallocated", "ubfm", "reserved bitfield encoding");
+            return D.reject("decode.unallocated", opc == 2 ? "ubfm" : "sbfm", "reserved bitfield encoding");
         }
-        I.op = Op::Ubfm;
         D.g(rn);
         D.g(rd);
         const unsigned ds = I.sf ? 64 : 32;
-        if (I.imms == ds - 1) I.mnem = std::format("lsr {}, {}, #{}", gname(rd, I.sf), gname(rn, I.sf), I.immr);
-        else if (I.imms + 1u == I.immr) I.mnem = std::format("lsl {}, {}, #{}", gname(rd, I.sf), gname(rn, I.sf), ds - 1 - I.imms);
-        else if (I.imms >= I.immr) I.mnem = std::format("ubfx {}, {}, #{}, #{}", gname(rd, I.sf), gname(rn, I.sf), I.immr, I.imms - I.immr + 1);
-        else I.mnem = std::format("ubfm {}, {}, #{}, #{}", gname(rd, I.sf), gname(rn, I.sf), I.immr, I.imms);
+        if (opc == 2) {
+            I.op = Op::Ubfm;
+            if (!I.sf && I.immr == 0 && (I.imms == 7 || I.imms == 15)) I.mnem = std::format("{} {}, {}", I.imms == 7 ? "uxtb" : "uxth", gname(rd, false), gname(rn, false));
+            else if (I.imms == ds - 1) I.mnem = std::format("lsr {}, {}, #{}", gname(rd, I.sf), gname(rn, I.sf), I.immr);
+            else if (I.imms + 1u == I.immr) I.mnem = std::format("lsl {}, {}, #{}", gname(rd, I.sf), gname(rn, I.sf), ds - 1 - I.imms);
+            else if (I.imms >= I.immr) I.mnem = std::format("ubfx {}, {}, #{}, #{}", gname(rd, I.sf), gname(rn, I.sf), I.immr, I.imms - I.immr + 1);
+            else I.mnem = std::format("ubfm {}, {}, #{}, #{}", gname(rd, I.sf), gname(rn, I.sf), I.immr, I.imms);
+        } else {
+            I.op = Op::Sbfm;
+            if (I.imms == ds - 1) I.mnem = std::format("asr {}, {}, #{}", gname(rd, I.sf), gname(rn, I.sf), I.immr);
+            else if (I.immr == 0 && (I.imms == 7 || I.imms == 15 || (I.sf && I.imms == 31)))
+                I.mnem = std::format("{} {}, {}", I.imms == 7 ? "sxtb" : I.imms == 15 ? "sxth" : "sxtw", gname(rd, I.sf), gname(rn, false));
+            else if (I.imms >= I.immr) I.mnem = std::format("sbfx {}, {}, #{}, #{}", gname(rd, I.sf), gname(rn, I.sf), I.immr, I.imms - I.immr + 1);
+            else I.mnem = std::format("sbfm {}, {}, #{}, #{}", gname(rd, I.sf), gname(rn, I.sf), I.immr, I.imms);
+        }
         return I;
     }
     if ((w & 0x1F800000u) == 0x13800000u) return D.reject("isa.unsupported", "extr", "extract outside the verified subset");
@@ -527,7 +735,8 @@ inline Inst decode(uint32_t w, int64_t pc) {
         I.opc = uint8_t(bits(w, 30, 29));
         I.shift = uint8_t(bits(w, 23, 22));
         I.amount = uint8_t(bits(w, 15, 10));
-        if (I.opc == 3 || bits(w, 21, 21)) return D.reject("isa.unsupported", "ands/bic/orn/eon", "only and/orr/eor (register) are in the verified subset");
+        I.neg = bits(w, 21, 21) != 0;
+        if (I.opc == 3 || (I.neg && I.opc != 1)) return D.reject("isa.unsupported", "ands/bic/eon", "only and/orr/eor/orn (register) are in the verified subset");
         if (!I.sf && I.amount >= 32) return D.reject("decode.unallocated", "logical (32-bit, imm6>=32)", "reserved shift amount");
         I.op = Op::LogReg;
         D.g(rn);
@@ -535,9 +744,11 @@ inline Inst decode(uint32_t w, int64_t pc) {
         D.g(rd);
         static const char* kL[3] = {"and", "orr", "eor"};
         static const char* kS[4] = {"lsl", "lsr", "asr", "ror"};
-        if (I.opc == 1 && rn == 31 && I.amount == 0) I.mnem = std::format("mov {}, {}", gname(rd, I.sf), gname(rm, I.sf));
-        else if (I.amount) I.mnem = std::format("{} {}, {}, {}, {} #{}", kL[I.opc], gname(rd, I.sf), gname(rn, I.sf), gname(rm, I.sf), kS[I.shift], I.amount);
-        else I.mnem = std::format("{} {}, {}, {}", kL[I.opc], gname(rd, I.sf), gname(rn, I.sf), gname(rm, I.sf));
+        const char* nm = I.neg ? "orn" : kL[I.opc];
+        if (I.neg && rn == 31 && I.amount == 0) I.mnem = std::format("mvn {}, {}", gname(rd, I.sf), gname(rm, I.sf));
+        else if (!I.neg && I.opc == 1 && rn == 31 && I.amount == 0) I.mnem = std::format("mov {}, {}", gname(rd, I.sf), gname(rm, I.sf));
+        else if (I.amount) I.mnem = std::format("{} {}, {}, {}, {} #{}", nm, gname(rd, I.sf), gname(rn, I.sf), gname(rm, I.sf), kS[I.shift], I.amount);
+        else I.mnem = std::format("{} {}, {}, {}", nm, gname(rd, I.sf), gname(rn, I.sf), gname(rm, I.sf));
         return I;
     }
     if ((w & 0x1F200000u) == 0x0B000000u) {  // add/sub shifted register
@@ -563,88 +774,231 @@ inline Inst decode(uint32_t w, int64_t pc) {
         return D.reject("isa.unsupported", "add/sub (extended register)", "extended-register form outside the verified subset");
     }
     if ((w & 0x1FE00000u) == 0x1A800000u) {  // conditional select
-        if (bits(w, 30, 29) != 0 || bits(w, 11, 10) != 0) return D.reject("isa.unsupported", "csinc/csinv/csneg", "only csel is in the verified subset");
-        I.op = Op::Csel;
+        const unsigned op = bits(w, 30, 29), o2 = bits(w, 11, 10);
+        if (op != 0 || o2 > 1) return D.reject("isa.unsupported", "csinv/csneg", "only csel / csinc are in the verified subset");
         I.sf = (w >> 31) != 0;
         I.cond = uint8_t(bits(w, 15, 12));
         D.g(rn);
         D.g(rm);
         D.g(rd);
-        I.mnem = std::format("csel {}, {}, {}, {}", gname(rd, I.sf), gname(rn, I.sf), gname(rm, I.sf), kCondName[I.cond]);
+        if (o2 == 0) {
+            I.op = Op::Csel;
+            I.mnem = std::format("csel {}, {}, {}, {}", gname(rd, I.sf), gname(rn, I.sf), gname(rm, I.sf), kCondName[I.cond]);
+        } else {
+            I.op = Op::Csinc;
+            if (rn == 31 && rm == 31 && I.cond < 14) I.mnem = std::format("cset {}, {}", gname(rd, I.sf), kCondName[I.cond ^ 1u]);
+            else if (rn == rm && I.cond < 14) I.mnem = std::format("cinc {}, {}, {}", gname(rd, I.sf), gname(rn, I.sf), kCondName[I.cond ^ 1u]);
+            else I.mnem = std::format("csinc {}, {}, {}, {}", gname(rd, I.sf), gname(rn, I.sf), gname(rm, I.sf), kCondName[I.cond]);
+        }
         return I;
+    }
+    if ((w & 0x7FE00000u) == 0x1AC00000u) {  // data processing (2 source)
+        I.sf = (w >> 31) != 0;
+        const unsigned opcode = bits(w, 15, 10);
+        I.opc = uint8_t(opcode);
+        D.g(rn);
+        D.g(rm);
+        D.g(rd);
+        if (opcode == 2 || opcode == 3) {
+            I.op = Op::DivUS;
+            I.mnem = std::format("{} {}, {}, {}", opcode == 2 ? "udiv" : "sdiv", gname(rd, I.sf), gname(rn, I.sf), gname(rm, I.sf));
+            return I;
+        }
+        if (opcode >= 8 && opcode <= 10) {
+            I.op = Op::ShiftV;
+            static const char* kS[3] = {"lsl", "lsr", "asr"};
+            I.mnem = std::format("{} {}, {}, {}", kS[opcode - 8], gname(rd, I.sf), gname(rn, I.sf), gname(rm, I.sf));
+            return I;
+        }
+        return D.reject("isa.unsupported", std::format("dp2 (opcode={})", opcode), "2-source operation outside the verified subset");
+    }
+    if ((w & 0x7FFF0000u) == 0x5AC00000u) {  // data processing (1 source)
+        I.sf = (w >> 31) != 0;
+        const unsigned opcode = bits(w, 15, 10);
+        D.g(rn);
+        D.g(rd);
+        if (opcode == 0) {
+            I.op = Op::Rbit;
+            I.mnem = std::format("rbit {}, {}", gname(rd, I.sf), gname(rn, I.sf));
+            return I;
+        }
+        if (opcode == 3 && I.sf) {
+            I.op = Op::Rev;
+            I.mnem = std::format("rev {}, {}", gname(rd, true), gname(rn, true));
+            return I;
+        }
+        if (opcode == 4) {
+            I.op = Op::Clz;
+            I.mnem = std::format("clz {}, {}", gname(rd, I.sf), gname(rn, I.sf));
+            return I;
+        }
+        return D.reject("isa.unsupported", std::format("dp1 (opcode={})", opcode), "1-source operation outside the verified subset");
+    }
+    if ((w & 0x7F000000u) == 0x1B000000u) {  // data processing (3 source)
+        I.sf = (w >> 31) != 0;
+        const unsigned op31 = bits(w, 23, 21), o0 = bits(w, 15, 15), ra = bits(w, 14, 10);
+        I.ra = uint8_t(ra);
+        D.g(rn);
+        D.g(rm);
+        D.g(rd);
+        if (op31 == 0) {
+            I.op = Op::MaddSub;
+            I.neg = o0 != 0;
+            D.g(ra);
+            if (ra == 31) I.mnem = std::format("{} {}, {}, {}", o0 ? "mneg" : "mul", gname(rd, I.sf), gname(rn, I.sf), gname(rm, I.sf));
+            else I.mnem = std::format("{} {}, {}, {}, {}", o0 ? "msub" : "madd", gname(rd, I.sf), gname(rn, I.sf), gname(rm, I.sf), gname(ra, I.sf));
+            return I;
+        }
+        if ((op31 == 2 || op31 == 6) && I.sf && o0 == 0 && ra == 31) {
+            I.op = Op::Mulh;
+            I.neg = op31 == 6;  // unsigned
+            I.mnem = std::format("{} {}, {}, {}", op31 == 6 ? "umulh" : "smulh", gname(rd, true), gname(rn, true), gname(rm, true));
+            return I;
+        }
+        return D.reject("isa.unsupported", "dp3", "3-source operation outside the verified subset (madd/msub/smulh/umulh)");
     }
     // ---------------------------------------------------------------- SIMD & FP
     struct Same3 {
         uint32_t value;
-        Op op;
-        const char* name;
-        bool b16;
+        VK k;
+        bool dbl, b16;
     };
     static constexpr Same3 kSame3[] = {
-        {0x4E20D400u, Op::Fadd4s, "fadd", false},   {0x4EA0D400u, Op::Fsub4s, "fsub", false},
-        {0x6E20DC00u, Op::Fmul4s, "fmul", false},   {0x4E20CC00u, Op::Fmla4s, "fmla", false},
-        {0x4EA0C400u, Op::Fminnm4s, "fminnm", false}, {0x4E20C400u, Op::Fmaxnm4s, "fmaxnm", false},
-        {0x4EA0F400u, Op::Fmin4s, "fmin", false},     {0x4E20F400u, Op::Fmax4s, "fmax", false},
-        {0x6E20D400u, Op::Faddp4s, "faddp", false}, {0x6E201C00u, Op::Eor16b, "eor", true},
-        {0x4EA01C00u, Op::Orr16b, "orr", true},
+        {0x4E20D400u, VK::Fadd, false, false},   {0x4E60D400u, VK::Fadd, true, false},
+        {0x4EA0D400u, VK::Fsub, false, false},   {0x4EE0D400u, VK::Fsub, true, false},
+        {0x6E20DC00u, VK::Fmul, false, false},   {0x6E60DC00u, VK::Fmul, true, false},
+        {0x6E20FC00u, VK::Fdiv, false, false},   {0x6E60FC00u, VK::Fdiv, true, false},
+        {0x4E20CC00u, VK::Fmla, false, false},   {0x4E60CC00u, VK::Fmla, true, false},
+        {0x4EA0C400u, VK::Fminnm, false, false}, {0x4EE0C400u, VK::Fminnm, true, false},
+        {0x4E20C400u, VK::Fmaxnm, false, false}, {0x4E60C400u, VK::Fmaxnm, true, false},
+        {0x4EA0F400u, VK::Fmin, false, false},   {0x4EE0F400u, VK::Fmin, true, false},
+        {0x4E20F400u, VK::Fmax, false, false},   {0x4E60F400u, VK::Fmax, true, false},
+        {0x6E20D400u, VK::Faddp, false, false},  {0x6E60D400u, VK::Faddp, true, false},
+        {0x6EA0E400u, VK::Fcmgt, false, false},  {0x6EE0E400u, VK::Fcmgt, true, false},
+        {0x4EA08400u, VK::Add, false, false},    {0x4EE08400u, VK::Add, true, false},
+        {0x6EA08400u, VK::Sub, false, false},    {0x6EE08400u, VK::Sub, true, false},
+        {0x4EA09C00u, VK::Mul, false, false},
+        {0x6EA03400u, VK::Cmhi, false, false},   {0x6EE03400u, VK::Cmhi, true, false},
+        {0x4EA03400u, VK::Cmgt, false, false},   {0x4EE03400u, VK::Cmgt, true, false},
+        {0x6E201C00u, VK::Eor, false, true},     {0x4EA01C00u, VK::Orr, false, true},
+        {0x4E201C00u, VK::And, false, true},     {0x6E601C00u, VK::Bsl, false, true},
     };
     for (const Same3& s : kSame3) {
         if ((w & 0xFFE0FC00u) == s.value) {
-            I.op = s.op;
+            I.op = Op::V3;
+            I.vk = s.k;
+            I.fd = s.dbl;
+            I.b16 = s.b16;
             D.v(rd);
             D.v(rn);
             D.v(rm);
             if (s.b16) {
-                if (s.op == Op::Orr16b && rn == rm) I.mnem = std::format("mov v{}.16b, v{}.16b", rd, rn);
-                else I.mnem = std::format("{} v{}.16b, v{}.16b, v{}.16b", s.name, rd, rn, rm);
+                if (s.k == VK::Orr && rn == rm) I.mnem = std::format("mov v{}.16b, v{}.16b", rd, rn);
+                else I.mnem = std::format("{} v{}.16b, v{}.16b, v{}.16b", vk_name(s.k), rd, rn, rm);
             } else {
-                I.mnem = std::format("{} {}, {}, {}", s.name, vreg_q(rd), vreg_q(rn), vreg_q(rm));
+                I.mnem = std::format("{} {}, {}, {}", vk_name(s.k), varr(rd, s.dbl), varr(rn, s.dbl), varr(rm, s.dbl));
             }
             return I;
         }
     }
-    const unsigned imm5 = bits(w, 20, 16);
-    auto s_lane = [&](unsigned i5, uint8_t& lane) -> bool {
-        if ((i5 & 7u) != 4u) return false;
-        lane = uint8_t(i5 >> 3);
-        return true;
+    struct Misc2 {
+        uint32_t value;
+        VK k;
+        bool dbl;
     };
-    if ((w & 0xFFE0FC00u) == 0x4E000400u) {  // dup (element)
-        if (!s_lane(imm5, I.lane)) return D.reject("isa.unsupported", "dup (element, non-4S)", "only dup v.4s, v.s[i] is in the verified subset");
-        I.op = Op::DupElem;
+    static constexpr Misc2 kMisc2[] = {
+        {0x6EA1F800u, VK::Fsqrt, false}, {0x6EE1F800u, VK::Fsqrt, true}, {0x4EA0F800u, VK::Fabs, false}, {0x4EE0F800u, VK::Fabs, true},
+        {0x6EA0F800u, VK::Fneg, false},  {0x6EE0F800u, VK::Fneg, true},  {0x6E205800u, VK::Not, false},  {0x0E205800u, VK::Cnt, false},
+    };
+    for (const Misc2& s : kMisc2) {
+        if ((w & 0xFFFFFC00u) == s.value) {
+            I.op = Op::V2;
+            I.vk = s.k;
+            I.fd = s.dbl;
+            D.v(rd);
+            D.v(rn);
+            if (s.k == VK::Not) I.mnem = std::format("mvn v{}.16b, v{}.16b", rd, rn);
+            else if (s.k == VK::Cnt) I.mnem = std::format("cnt v{}.8b, v{}.8b", rd, rn);
+            else I.mnem = std::format("{} {}, {}", vk_name(s.k), varr(rd, s.dbl), varr(rn, s.dbl));
+            return I;
+        }
+    }
+    if ((w & 0xFFFFFC00u) == 0x0E31B800u) {  // addv b, v.8b
+        I.op = Op::Addv8b;
         D.v(rd);
         D.v(rn);
-        I.mnem = std::format("dup {}, v{}.s[{}]", vreg_q(rd), rn, I.lane);
+        I.mnem = std::format("addv b{}, v{}.8b", rd, rn);
+        return I;
+    }
+    if ((w & 0xFFFFFFE0u) == 0x6F07E7E0u) {  // movi v.2d, #0xffffffffffffffff
+        I.op = Op::MoviOnes;
+        D.v(rd);
+        I.mnem = std::format("movi v{}.2d, #0xffffffffffffffff", rd);
+        return I;
+    }
+    const unsigned imm5 = bits(w, 20, 16);
+    // element size of an imm5 copy field: 4 (S: xx100) or 8 (D: x1000); 0 otherwise
+    auto lane_of = [&](unsigned i5, uint8_t& lane) -> unsigned {
+        if ((i5 & 7u) == 4u) {
+            lane = uint8_t(i5 >> 3);
+            return 4;
+        }
+        if ((i5 & 15u) == 8u) {
+            lane = uint8_t(i5 >> 4);
+            return 8;
+        }
+        return 0;
+    };
+    if ((w & 0xFFE0FC00u) == 0x4E000400u) {  // dup (element)
+        const unsigned es = lane_of(imm5, I.lane);
+        if (es == 0) return D.reject("isa.unsupported", "dup (element, non-4S/2D)", "only dup v.4s, v.s[i] / dup v.2d, v.d[i] are in the verified subset");
+        I.op = Op::DupElem;
+        I.fd = es == 8;
+        D.v(rd);
+        D.v(rn);
+        I.mnem = I.fd ? std::format("dup v{}.2d, v{}.d[{}]", rd, rn, I.lane) : std::format("dup {}, v{}.s[{}]", vreg_q(rd), rn, I.lane);
         return I;
     }
     if ((w & 0xFFE0FC00u) == 0x4E000C00u) {  // dup (general)
-        if (imm5 != 4u) return D.reject("isa.unsupported", "dup (general, non-4S)", "only dup v.4s, w is in the verified subset");
+        if (imm5 != 4u && imm5 != 8u) return D.reject("isa.unsupported", "dup (general, non-4S/2D)", "only dup v.4s, w / dup v.2d, x are in the verified subset");
         I.op = Op::DupGen;
+        I.fd = imm5 == 8u;
         D.v(rd);
         D.g(rn);
-        I.mnem = std::format("dup {}, {}", vreg_q(rd), gname(rn, false));
+        I.mnem = I.fd ? std::format("dup v{}.2d, {}", rd, gname(rn, true)) : std::format("dup {}, {}", vreg_q(rd), gname(rn, false));
         return I;
     }
     if ((w & 0xFFE0FC00u) == 0x4E001C00u) {  // ins (general)
-        if (!s_lane(imm5, I.lane)) return D.reject("isa.unsupported", "ins (general, non-S)", "only ins v.s[i], w is in the verified subset");
+        const unsigned es = lane_of(imm5, I.lane);
+        if (es == 0) return D.reject("isa.unsupported", "ins (general, non-S/D)", "only ins v.s[i], w / ins v.d[i], x are in the verified subset");
         I.op = Op::InsGen;
+        I.fd = es == 8;
         D.v(rd);
         D.g(rn);
-        I.mnem = std::format("mov v{}.s[{}], {}", rd, I.lane, gname(rn, false));
+        I.mnem = I.fd ? std::format("mov v{}.d[{}], {}", rd, I.lane, gname(rn, true)) : std::format("mov v{}.s[{}], {}", rd, I.lane, gname(rn, false));
         return I;
     }
     if ((w & 0xFFE08400u) == 0x6E000400u) {  // ins (element)
         const unsigned imm4 = bits(w, 14, 11);
-        if (!s_lane(imm5, I.lane) || (imm4 & 3u) != 0) return D.reject("isa.unsupported", "ins (element, non-S)", "only ins v.s[i], v.s[j] is in the verified subset");
-        I.lane2 = uint8_t(imm4 >> 2);
+        const unsigned es = lane_of(imm5, I.lane);
+        if (es == 4 && (imm4 & 3u) == 0) {
+            I.lane2 = uint8_t(imm4 >> 2);
+        } else if (es == 8 && (imm4 & 7u) == 0) {
+            I.lane2 = uint8_t(imm4 >> 3);
+        } else {
+            return D.reject("isa.unsupported", "ins (element, non-S/D)", "only ins v.s[i], v.s[j] / ins v.d[i], v.d[j] are in the verified subset");
+        }
         I.op = Op::InsElem;
+        I.fd = es == 8;
         D.v(rd);
         D.v(rn);
-        I.mnem = std::format("mov v{}.s[{}], v{}.s[{}]", rd, I.lane, rn, I.lane2);
+        I.mnem = std::format("mov v{}.{}[{}], v{}.{}[{}]", rd, I.fd ? 'd' : 's', I.lane, rn, I.fd ? 'd' : 's', I.lane2);
         return I;
     }
     if ((w & 0xFFE0FC00u) == 0x0E003C00u) {  // umov w, v.s[i]
-        if (!s_lane(imm5, I.lane)) return D.reject("isa.unsupported", "umov (non-S)", "only umov w, v.s[i] is in the verified subset");
+        uint8_t lane = 0;
+        if (lane_of(imm5, lane) != 4) return D.reject("isa.unsupported", "umov (non-S)", "only umov w, v.s[i] is in the verified subset");
+        I.lane = lane;
         I.op = Op::Umov;
         D.g(rd);
         D.v(rn);
@@ -652,18 +1006,34 @@ inline Inst decode(uint32_t w, int64_t pc) {
         I.mnem = std::format("mov {}, v{}.s[{}]", gname(rd, false), rn, I.lane);
         return I;
     }
-    if ((w & 0xFFFFFC00u) == 0x7E30D800u) {  // faddp s, v.2s
-        I.op = Op::FaddpS;
-        D.v(rd);
+    if ((w & 0xFFE0FC00u) == 0x4E003C00u) {  // umov x, v.d[i]
+        uint8_t lane = 0;
+        if (lane_of(imm5, lane) != 8) return D.reject("isa.unsupported", "umov (Q, non-D)", "only umov x, v.d[i] is in the verified subset");
+        I.lane = lane;
+        I.op = Op::Umov;
+        D.g(rd);
         D.v(rn);
-        I.mnem = std::format("faddp s{}, v{}.2s", rd, rn);
+        I.sf = true;
+        I.mnem = std::format("mov {}, v{}.d[{}]", gname(rd, true), rn, I.lane);
         return I;
     }
-    if ((w & 0xFFE00C00u) == 0x1E200800u) {  // scalar FP 2-source (single)
+    if ((w & 0xFFFFFC00u) == 0x7E30D800u || (w & 0xFFFFFC00u) == 0x7E70D800u) {  // faddp s, v.2s / faddp d, v.2d
+        I.op = Op::FaddpS;
+        I.fd = (w & 0x00400000u) != 0;
+        D.v(rd);
+        D.v(rn);
+        I.mnem = I.fd ? std::format("faddp d{}, v{}.2d", rd, rn) : std::format("faddp s{}, v{}.2s", rd, rn);
+        return I;
+    }
+    // ---- scalar floating point (type 00: single, 01: double)
+    const unsigned ftype = bits(w, 23, 22);
+    if ((w & 0xFF200C00u) == 0x1E200800u && ftype <= 1) {  // FP 2-source
         const unsigned opcode = bits(w, 15, 12);
+        I.fd = ftype == 1;
         const char* nm = nullptr;
         switch (opcode) {
             case 0: I.op = Op::FmulS, nm = "fmul"; break;
+            case 1: I.op = Op::FdivS, nm = "fdiv"; break;
             case 2: I.op = Op::FaddS, nm = "fadd"; break;
             case 3: I.op = Op::FsubS, nm = "fsub"; break;
             case 4: I.op = Op::FmaxS, nm = "fmax"; break;
@@ -672,29 +1042,97 @@ inline Inst decode(uint32_t w, int64_t pc) {
             case 7: I.op = Op::FminnmS, nm = "fminnm"; break;
             default:
                 I.op = Op::Invalid;
-                return D.reject("isa.unsupported", std::format("fp2 s (opcode={})", opcode), "fdiv/fnmul are outside the verified subset");
+                return D.reject("isa.unsupported", std::format("fp2 {} (opcode={})", fpc(I.fd), opcode), "fnmul is outside the verified subset");
         }
         D.v(rd);
         D.v(rn);
         D.v(rm);
-        I.mnem = std::format("{} s{}, s{}, s{}", nm, rd, rn, rm);
+        I.mnem = std::format("{} {}{}, {}{}, {}{}", nm, fpc(I.fd), rd, fpc(I.fd), rn, fpc(I.fd), rm);
         return I;
     }
-    if ((w & 0xFFE08000u) == 0x1F000000u) {  // fmadd s
+    if ((w & 0xFFA08000u) == 0x1F000000u) {  // fmadd s / d
         I.op = Op::FmaddS;
+        I.fd = (w & 0x00400000u) != 0;
         I.ra = uint8_t(bits(w, 14, 10));
         D.v(rd);
         D.v(rn);
         D.v(rm);
         D.v(I.ra);
-        I.mnem = std::format("fmadd s{}, s{}, s{}, s{}", rd, rn, rm, I.ra);
+        I.mnem = std::format("fmadd {0}{1}, {0}{2}, {0}{3}, {0}{4}", fpc(I.fd), rd, rn, rm, I.ra);
         return I;
     }
-    if ((w & 0xFFFFFC00u) == 0x1E204000u) {
-        I.op = Op::FmovSS;
+    if ((w & 0xFF207C00u) == 0x1E204000u && ftype <= 1) {  // FP 1-source
+        const unsigned opcode = bits(w, 20, 15);
+        I.fd = ftype == 1;
         D.v(rd);
         D.v(rn);
-        I.mnem = std::format("fmov s{}, s{}", rd, rn);
+        const char c = fpc(I.fd);
+        switch (opcode) {
+            case 0: I.op = Op::FmovSS; I.mnem = std::format("fmov {}{}, {}{}", c, rd, c, rn); return I;
+            case 1: I.op = Op::FabsS; I.mnem = std::format("fabs {}{}, {}{}", c, rd, c, rn); return I;
+            case 2: I.op = Op::FnegS; I.mnem = std::format("fneg {}{}, {}{}", c, rd, c, rn); return I;
+            case 3: I.op = Op::FsqrtS; I.mnem = std::format("fsqrt {}{}, {}{}", c, rd, c, rn); return I;
+            case 4:
+                if (!I.fd) break;
+                I.op = Op::FcvtDS;  // s <- d
+                I.mnem = std::format("fcvt s{}, d{}", rd, rn);
+                return I;
+            case 5:
+                if (I.fd) break;
+                I.op = Op::FcvtSD;  // d <- s
+                I.mnem = std::format("fcvt d{}, s{}", rd, rn);
+                return I;
+            default: break;
+        }
+        I.op = Op::Invalid;
+        return D.reject("isa.unsupported", std::format("fp1 {} (opcode={})", c, opcode), "FP 1-source operation outside the verified subset");
+    }
+    if ((w & 0xFF20FC1Fu) == 0x1E202000u && ftype <= 1) {  // fcmp s / d (register)
+        I.op = Op::Fcmp;
+        I.fd = ftype == 1;
+        D.v(rn);
+        D.v(rm);
+        I.mnem = std::format("fcmp {0}{1}, {0}{2}", fpc(I.fd), rn, rm);
+        return I;
+    }
+    if ((w & 0xFF200C00u) == 0x1E200C00u && ftype <= 1) {  // fcsel
+        I.op = Op::Fcsel;
+        I.fd = ftype == 1;
+        I.cond = uint8_t(bits(w, 15, 12));
+        D.v(rd);
+        D.v(rn);
+        D.v(rm);
+        I.mnem = std::format("fcsel {0}{1}, {0}{2}, {0}{3}, {4}", fpc(I.fd), rd, rn, rm, kCondName[I.cond]);
+        return I;
+    }
+    if ((w & 0x7F3FFC00u) == 0x1E220000u && ftype <= 1 && (w >> 31)) {  // scvtf s|d, x
+        I.op = Op::Scvtf;
+        I.fd = ftype == 1;
+        D.v(rd);
+        D.g(rn);
+        I.mnem = std::format("scvtf {}{}, {}", fpc(I.fd), rd, gname(rn, true));
+        return I;
+    }
+    if ((w & 0x7F3FFC00u) == 0x1E380000u && ftype <= 1 && (w >> 31)) {  // fcvtzs x, s|d
+        I.op = Op::Fcvtzs;
+        I.fd = ftype == 1;
+        D.g(rd);
+        D.v(rn);
+        I.mnem = std::format("fcvtzs {}, {}{}", gname(rd, true), fpc(I.fd), rn);
+        return I;
+    }
+    if ((w & 0xFFFFFC00u) == 0x9E670000u) {
+        I.op = Op::FmovDX;
+        D.v(rd);
+        D.g(rn);
+        I.mnem = std::format("fmov d{}, {}", rd, gname(rn, true));
+        return I;
+    }
+    if ((w & 0xFFFFFC00u) == 0x9E660000u) {
+        I.op = Op::FmovXD;
+        D.g(rd);
+        D.v(rn);
+        I.mnem = std::format("fmov {}, d{}", gname(rd, true), rn);
         return I;
     }
     if ((w & 0xFFFFFC00u) == 0x1E270000u) {
@@ -722,38 +1160,207 @@ inline uint32_t read_word(std::span<const uint8_t> code, size_t off) {
     return uint32_t(code[off]) | (uint32_t(code[off + 1]) << 8) | (uint32_t(code[off + 2]) << 16) | (uint32_t(code[off + 3]) << 24);
 }
 
+// ---- verified spill frame recognition (shared by the verifier and the emulator) -----------------
+struct FrameSave {
+    bool vec = false;
+    uint8_t r1 = 0, r2 = 0;
+    bool pair = false;
+    uint32_t off = 0;
+};
+
+inline bool is_sub_sp(const Inst& I, bool sub) {
+    return I.op == Op::AddSubImm && I.sf && I.sub == sub && !I.setflags && I.rd == 31 && I.rn == 31;
+}
+
 }  // namespace arm64_detail
 
 // =====================================================================================
 // 1. verify_arm64_machine_code
 // =====================================================================================
-inline Arm64Certificate verify_arm64_machine_code(std::span<const uint8_t> code, const Digest& ir_hash = Digest{}) {
+inline Arm64Certificate verify_arm64_machine_code(std::span<const uint8_t> code, const Digest& ir_hash, const Arm64VerifyPolicy& policy) {
     using namespace arm64_detail;
     Arm64Certificate cert;
     cert.sha256_code = sha256(code);
     cert.sha256_ir = ir_hash;
     cert.code_size = code.size();
+    cert.extended = policy.extended();
     auto add = [&](std::string c, std::string where, std::string msg) {
         cert.diagnostics.push_back(Diagnostic{std::move(c), std::move(where), std::move(msg)});
     };
+    auto at = [](size_t off) { return std::format("pc=0x{:04x}", off); };
     if (code.empty()) add("abi.empty", "unit", "empty code unit");
     if (code.size() % 4 != 0) {
         add("decode.truncated", std::format("pc=0x{:04x}", code.size() & ~size_t(3)),
             std::format("code size {} is not a multiple of 4 (AArch64 instructions are fixed 32-bit words)", code.size()));
     }
     const size_t n = code.size() / 4;
+    std::vector<Inst> insts;
+    insts.reserve(n);
+    for (size_t k = 0; k < n; ++k) insts.push_back(decode(read_word(code, 4 * k), static_cast<int64_t>(4 * k)));
+
+    // ---- span table (extended policy) ---------------------------------------------------------
+    std::vector<Arm64FunctionSpan> spans = policy.spans;
+    if (cert.extended && spans.empty()) spans.push_back(Arm64FunctionSpan{"entry", 0, uint32_t(n * 4), false, 0});
+    std::vector<int> span_of(n, -1);  // instruction -> span index (-1: padding / legacy)
+    bool spans_ok = true;
+    if (cert.extended) {
+        if (policy.max_stack_bytes > kArm64MaxFrameBytes) {
+            add("abi.arm64_stack_bound", "policy", std::format("max_stack_bytes {} exceeds {}", policy.max_stack_bytes, kArm64MaxFrameBytes));
+        }
+        uint64_t prev_end = 0;
+        for (size_t j = 0; j < spans.size(); ++j) {
+            const Arm64FunctionSpan& s = spans[j];
+            const uint64_t end = uint64_t(s.offset) + s.size;
+            std::string bad;
+            if (s.size == 0 || s.size % 4 != 0 || s.offset % 4 != 0) bad = "empty or misaligned span";
+            else if (end > n * 4) bad = "span exceeds the code buffer";
+            else if (j == 0 && s.offset != 0) bad = "the entry span must start at offset 0";
+            else if (j > 0 && s.offset % 16 != 0) bad = "helper spans must be 16-byte aligned";
+            else if (j > 0 && s.offset < prev_end) bad = "spans overlap or are not sorted";
+            else if (s.has_frame && !policy.allow_frame) bad = "span declares a frame but the policy forbids frames";
+            if (!bad.empty()) {
+                add(s.has_frame && !policy.allow_frame ? "abi.stack" : "abi.span", s.name, bad);
+                spans_ok = false;
+                continue;
+            }
+            for (uint64_t o = s.offset; o < end; o += 4) span_of[size_t(o / 4)] = int(j);
+            prev_end = end;
+        }
+        if (spans.size() > 1 && !policy.call_graph) {
+            add("abi.call", "policy", "a multi-function buffer requires the call-graph policy");
+        }
+        for (size_t k = 0; k < n && spans_ok; ++k) {
+            if (span_of[k] < 0 && insts[k].op != Op::Nop) {
+                add("abi.span_gap", at(4 * k), std::format("{}: only nop padding may lie between verified spans", insts[k].mnem));
+            }
+        }
+    }
+
+    // ---- per-span frame analysis --------------------------------------------------------------
+    cert.spans.resize(cert.extended ? spans.size() : 0);
+    std::vector<char> frame_inst(n, 0);   // prologue / epilogue instruction (exempt from body checks)
+    std::vector<char> epi_mid(n, 0);      // inside an epilogue after its first instruction (no branch may land)
+    std::vector<char> pro_inst(n, 0);
+    for (size_t j = 0; j < cert.spans.size() && spans_ok; ++j) {
+        const Arm64FunctionSpan& s = spans[j];
+        Arm64SpanCert& sc = cert.spans[j];
+        sc.name = s.name;
+        sc.offset = s.offset;
+        sc.size = s.size;
+        sc.has_frame = s.has_frame;
+        sc.max_scratch = s.max_scratch;
+        if (!s.has_frame) continue;
+        const size_t k0 = s.offset / 4, k1 = (s.offset + s.size) / 4;
+        const std::string where = at(s.offset);
+        if (!is_sub_sp(insts[k0], true)) {
+            add("abi.frame_prologue", where, std::format("{}: a framed span must begin with sub sp, sp, #F", insts[k0].mnem));
+            continue;
+        }
+        const uint32_t F = uint32_t(insts[k0].imm);
+        sc.frame_bytes = F;
+        if (F % 16 != 0 || F == 0) add("abi.frame_unaligned", where, std::format("frame of {} B keeps sp unaligned (16-byte AAPCS64 alignment)", F));
+        if (F > kArm64MaxFrameBytes) add("abi.frame_too_large", where, std::format("frame of {} B exceeds {} B", F, kArm64MaxFrameBytes));
+        pro_inst[k0] = frame_inst[k0] = 1;
+        // canonical saves: ascending GPRs (x19..x30) then ascending d8..d15, pairs, contiguous offsets from 0
+        std::vector<FrameSave> saves;
+        uint32_t off = 0;
+        int last_g = 18, last_v = 7;
+        bool in_vec = false, odd_g = false, odd_v = false, bad = false;
+        size_t k = k0 + 1;
+        for (; k < k1; ++k) {
+            const Inst& I = insts[k];
+            const bool is_store_pair = I.op == Op::LdpStp && !I.load;
+            const bool is_store_one = I.op == Op::LdSt && !I.load && I.sp_base && I.am == AddrMode::UImm && I.width == 8;
+            if (!is_store_pair && !is_store_one) break;
+            if (is_store_one) {
+                // A single str [sp, #imm] that is not the next canonical save ends the prologue: it is a body
+                // spill and is checked by the body rules (scratch bounds, callee-saved use) like any other.
+                const bool v = I.vreg;
+                const int last = v ? last_v : last_g;
+                const bool canon = (v || !in_vec) && !(v ? odd_v : odd_g) && uint64_t(I.ofs) == off && int(I.rd) > last &&
+                                   (v ? (I.rd >= 8 && I.rd <= 15) : (I.rd >= 19 && I.rd <= 30));
+                if (!canon) break;
+            }
+            const bool vec = I.vreg;
+            if (vec && !in_vec) in_vec = true;
+            if (!vec && in_vec) {
+                bad = true;
+                break;
+            }
+            if ((vec ? odd_v : odd_g) || uint64_t(I.ofs) != off) {
+                bad = true;
+                break;
+            }
+            const unsigned r1 = I.rd, r2 = is_store_pair ? I.rt2 : 0;
+            auto next_ok = [&](unsigned r) { return vec ? (int(r) > last_v && r >= 8 && r <= 15) : (int(r) > last_g && r >= 19 && r <= 30); };
+            if (!next_ok(r1)) {
+                bad = true;
+                break;
+            }
+            (vec ? last_v : last_g) = int(r1);
+            if (is_store_pair) {
+                if (!next_ok(r2)) {
+                    bad = true;
+                    break;
+                }
+                (vec ? last_v : last_g) = int(r2);
+            } else {
+                (vec ? odd_v : odd_g) = true;
+            }
+            saves.push_back(FrameSave{vec, uint8_t(r1), uint8_t(r2), is_store_pair, off});
+            (vec ? sc.saved_vecs : sc.saved_gprs) |= (1u << r1) | (is_store_pair ? (1u << r2) : 0u);
+            off += is_store_pair ? 16 : 8;
+            pro_inst[k] = frame_inst[k] = 1;
+        }
+        if (bad) add("abi.frame_prologue", at(4 * k), std::format("{}: non-canonical callee-saved store in the prologue", insts[k].mnem));
+        sc.prologue_insts = uint32_t(k - k0);
+        sc.saved_end = (off + 15u) & ~15u;
+        if (sc.saved_end > F) add("abi.frame_prologue", where, std::format("saved area {} B exceeds the frame of {} B", sc.saved_end, F));
+        else if (F - sc.saved_end > s.max_scratch) {
+            add("abi.frame_scratch", where, std::format("scratch area {} B exceeds the declared max_scratch {} B", F - sc.saved_end, s.max_scratch));
+        }
+        // every ret: canonical reverse epilogue
+        for (size_t r = k0; r < k1; ++r) {
+            if (insts[r].op != Op::Ret) continue;
+            const size_t need = saves.size() + 1;  // restores + add sp
+            bool ok = r >= k0 + sc.prologue_insts + need;
+            if (ok) {
+                const Inst& A = insts[r - 1];
+                ok = is_sub_sp(A, false) && A.imm == F;
+                for (size_t q = 0; ok && q < saves.size(); ++q) {
+                    const FrameSave& fs = saves[q];  // restored at r - 1 - (q + 1): reverse order
+                    const Inst& L = insts[r - 2 - q];
+                    ok = L.load && L.sp_base && L.vreg == fs.vec && uint64_t(L.ofs) == fs.off && L.rd == fs.r1 &&
+                         (fs.pair ? (L.op == Op::LdpStp && L.rt2 == fs.r2) : (L.op == Op::LdSt && L.am == AddrMode::UImm && L.width == 8));
+                }
+            }
+            if (!ok) {
+                add("abi.frame_epilogue", at(4 * r), "ret is not preceded by the canonical reverse epilogue (restores + add sp, sp, #F)");
+                continue;
+            }
+            const size_t e0 = r - need;
+            for (size_t q = e0; q <= r; ++q) {
+                frame_inst[q] = 1;
+                if (q > e0) epi_mid[q] = 1;
+            }
+        }
+    }
+
+    // ---- per-instruction ABI / hazard filter --------------------------------------------------
     for (size_t k = 0; k < n; ++k) {
         const size_t off = 4 * k;
-        const uint32_t w = read_word(code, off);
-        const Inst I = decode(w, static_cast<int64_t>(off));
+        const Inst& I = insts[k];
         Arm64DecodedInst d;
         d.offset = off;
-        d.word = w;
+        d.word = read_word(code, off);
         d.mnemonic = I.mnem;
         d.used_gprs = I.gprs;
         d.used_vecs = I.vecs;
         d.writes_mem = I.writes_mem;
-        const std::string where = std::format("pc=0x{:04x}", off);
+        const std::string where = at(off);
+        const int sj = cert.extended ? span_of[k] : -1;
+        const Arm64SpanCert* sc = sj >= 0 && size_t(sj) < cert.spans.size() ? &cert.spans[size_t(sj)] : nullptr;
+        const bool framed = sc && sc->has_frame;
         if (!I.code.empty()) {
             add(I.code, where, std::format("{}: {}", I.mnem, I.msg));
         } else {
@@ -762,18 +1369,44 @@ inline Arm64Certificate verify_arm64_machine_code(std::span<const uint8_t> code,
                 case Op::Bcond:
                 case Op::Cbz: d.flow = Arm64Flow::CondBranch, d.target = static_cast<int64_t>(off) + I.boff; break;
                 case Op::Ret: d.flow = Arm64Flow::Ret; break;
+                case Op::Bl:
+                    if (policy.call_graph) d.flow = Arm64Flow::Call, d.target = static_cast<int64_t>(off) + I.boff;
+                    break;
                 default: break;
             }
-            if (I.sp) add("abi.stack", where, std::format("{}: sp operand (verified units are zero-stack leaves)", I.mnem));
+            const bool in_frame_seq = frame_inst[k] != 0;
+            if (I.op == Op::Bl) {
+                if (!policy.call_graph) {
+                    add("abi.call", where, std::format("{}: direct call: verified units are leaf functions", I.mnem));
+                } else if (!framed || !(sc->saved_gprs & kArm64LinkReg)) {
+                    add("abi.call_without_lr", where, std::format("{}: bl needs a verified frame that saves x30 (lr)", I.mnem));
+                }
+            }
+            if (!framed) {
+                if (I.sp || I.sp_base) add("abi.stack", where, std::format("{}: sp operand (verified units are zero-stack leaves)", I.mnem));
+            } else if (!in_frame_seq) {
+                if (I.op == Op::LdSt && I.sp_base) {
+                    const uint64_t lo = sc->saved_end, hi = sc->frame_bytes;
+                    if (I.am != AddrMode::UImm) {
+                        add("abi.stack_escape", where, std::format("{}: only [sp, #imm] addressing is verified", I.mnem));
+                    } else if (uint64_t(I.ofs) < lo || uint64_t(I.ofs) + I.width > hi) {
+                        add("abi.stack_oob", where, std::format("{}: [sp, #{}] +{} lies outside the scratch area [{}, {})", I.mnem, I.ofs, I.width, lo, hi));
+                    }
+                } else if (I.sp || I.sp_base) {
+                    add("abi.stack_escape", where, std::format("{}: sp escapes the verified frame (only [sp, #imm] scratch accesses)", I.mnem));
+                }
+            }
+            const uint32_t allowed_g = framed ? (sc->saved_gprs & kArm64CalleeSavedGprs) : 0u;
+            const uint32_t allowed_v = framed ? sc->saved_vecs : 0u;
             for (unsigned r = 19; r <= 29; ++r) {
-                if ((I.gprs >> r) & 1u) {
+                if (((I.gprs >> r) & 1u) && !(in_frame_seq || ((allowed_g >> r) & 1u))) {
                     add("abi.nonvolatile_reg", where, std::format("{}: references AAPCS64 callee-saved register x{}{}", I.mnem, r, r == 29 ? " (fp)" : ""));
                 }
             }
-            if (I.gprs & kArm64LinkReg) add("abi.nonvolatile_reg", where, std::format("{}: references x30 (lr) outside the implicit ret", I.mnem));
+            if ((I.gprs & kArm64LinkReg) && !in_frame_seq) add("abi.nonvolatile_reg", where, std::format("{}: references x30 (lr) outside the implicit ret", I.mnem));
             if (I.gprs & kArm64PlatformReg) add("abi.platform_reg", where, std::format("{}: references x18 (platform register)", I.mnem));
             for (unsigned r = 8; r <= 15; ++r) {
-                if ((I.vecs >> r) & 1u) {
+                if (((I.vecs >> r) & 1u) && !(in_frame_seq || ((allowed_v >> r) & 1u))) {
                     add("abi.nonvolatile_reg", where, std::format("{}: references AAPCS64 callee-saved SIMD register v{}", I.mnem, r));
                 }
             }
@@ -784,19 +1417,103 @@ inline Arm64Certificate verify_arm64_machine_code(std::span<const uint8_t> code,
         cert.listing.push_back(std::move(d));
     }
     cert.inst_count = cert.listing.size();
-    for (const Arm64DecodedInst& i : cert.listing) {
-        if (i.flow != Arm64Flow::Branch && i.flow != Arm64Flow::CondBranch) continue;
+
+    // ---- control flow -------------------------------------------------------------------------
+    for (size_t k = 0; k < cert.listing.size(); ++k) {
+        const Arm64DecodedInst& i = cert.listing[k];
+        if (i.flow != Arm64Flow::Branch && i.flow != Arm64Flow::CondBranch && i.flow != Arm64Flow::Call) continue;
         if (i.target < 0 || i.target >= static_cast<int64_t>(n * 4) || (i.target & 3) != 0) {
             add("cfi.branch_out_of_bounds", std::format("pc=0x{:04x}", i.offset),
                 std::format("{}: target {} lies outside [0, {}) or is not 4-byte aligned", i.mnemonic, i.target, n * 4));
+            continue;
+        }
+        if (!cert.extended) continue;
+        const size_t t = size_t(i.target / 4);
+        if (i.flow == Arm64Flow::Call) {
+            bool hit = false;
+            for (size_t j = 1; j < spans.size(); ++j) hit = hit || int64_t(spans[j].offset) == i.target;
+            if (!hit) add("cfi.arm64_call_target", at(i.offset), std::format("{}: bl must target the exact start of a helper span (j >= 1)", i.mnemonic));
+            continue;
+        }
+        if (span_of[t] != span_of[k]) {
+            add("cfi.cross_span_branch", at(i.offset), std::format("{}: branch leaves its function span", i.mnemonic));
+        } else if (pro_inst[t] || epi_mid[t]) {
+            add("cfi.frame_entry", at(i.offset), std::format("{}: branch into a prologue or the middle of an epilogue", i.mnemonic));
         }
     }
     if (!cert.listing.empty() && cert.listing.back().flow != Arm64Flow::Ret) {
         add("abi.no_ret", std::format("pc=0x{:04x}", cert.listing.back().offset), "final instruction must be ret (no fall-through out of the unit)");
     }
+
+    // ---- static call graph --------------------------------------------------------------------
+    if (cert.extended && spans_ok) {
+        for (size_t j = 0; j < spans.size(); ++j) {
+            const size_t last = (spans[j].offset + spans[j].size) / 4 - 1;
+            if (insts[last].op != Op::Ret) add("abi.no_ret", at(4 * last), std::format("span '{}' must end with ret", spans[j].name));
+        }
+        for (size_t k = 0; k < n; ++k) {
+            if (insts[k].op != Op::Bl || span_of[k] < 0) continue;
+            const int64_t tgt = int64_t(4 * k) + insts[k].boff;
+            for (size_t j = 1; j < spans.size(); ++j) {
+                if (int64_t(spans[j].offset) != tgt) continue;
+                auto& cl = cert.spans[size_t(span_of[k])].callees;
+                if (std::find(cl.begin(), cl.end(), uint32_t(j)) == cl.end()) cl.push_back(uint32_t(j));
+            }
+        }
+        std::vector<uint8_t> color(spans.size(), 0);
+        bool cycle = false;
+        auto dfs = [&](auto&& self, size_t i) -> void {
+            color[i] = 1;
+            uint64_t smax = 0, dmax = 0;
+            for (uint32_t j : cert.spans[i].callees) {
+                if (color[j] == 1) {
+                    if (!cycle) {
+                        add("cfi.arm64_call_cycle", cert.spans[i].name,
+                            std::format("call graph cycle '{}' -> '{}' (recursion is never verified)", cert.spans[i].name, cert.spans[j].name));
+                    }
+                    cycle = true;
+                    continue;
+                }
+                if (color[j] == 0) self(self, j);
+                smax = std::max<uint64_t>(smax, cert.spans[j].stack_bytes);
+                dmax = std::max<uint64_t>(dmax, 1u + uint64_t(cert.spans[j].depth));
+            }
+            cert.spans[i].stack_bytes = uint32_t(std::min<uint64_t>(cert.spans[i].frame_bytes + smax, UINT32_MAX));
+            cert.spans[i].depth = uint32_t(dmax);
+            color[i] = 2;
+        };
+        for (size_t i = 0; i < spans.size(); ++i) {
+            if (color[i] == 0) dfs(dfs, i);
+        }
+        cert.fn_count = uint32_t(spans.size());
+        cert.call_graph = policy.call_graph;
+        cert.policy_max_depth = policy.max_depth;
+        cert.policy_max_stack = policy.max_stack_bytes;
+        if (!cert.spans.empty()) {
+            const Arm64SpanCert& e = cert.spans.front();
+            cert.call_graph_depth = e.depth;
+            cert.call_graph_max_stack = e.stack_bytes;
+            cert.has_frame = e.has_frame;
+            cert.frame_bytes = e.frame_bytes;
+            cert.saved_gprs = e.saved_gprs;
+            cert.saved_vecs = e.saved_vecs;
+            if (!cycle && policy.call_graph && e.depth > policy.max_depth) {
+                add("cfi.arm64_call_depth", e.name, std::format("worst-case call depth {} exceeds max_depth {}", e.depth, policy.max_depth));
+            }
+            const uint32_t bound = policy.call_graph ? std::min(policy.max_stack_bytes, kArm64MaxFrameBytes) : kArm64MaxFrameBytes;
+            if (!cycle && e.stack_bytes > bound) {
+                add("abi.arm64_stack_bound", e.name, std::format("worst-case stack {} B exceeds the bound {} B", e.stack_bytes, bound));
+            }
+        }
+    }
     cert.verified = cert.diagnostics.empty();
     cert.cert_digest = compute_arm64_cert_digest(cert);
     return cert;
+}
+
+// Legacy zero-stack leaf verification (JOT-ARM64-CERT/1, byte-identical to Phase 2.0).
+inline Arm64Certificate verify_arm64_machine_code(std::span<const uint8_t> code, const Digest& ir_hash = Digest{}) {
+    return verify_arm64_machine_code(code, ir_hash, Arm64VerifyPolicy{});
 }
 
 // =====================================================================================
@@ -815,85 +1532,154 @@ struct Arm64EmuState {
     std::array<std::array<uint32_t, 4>, 32> v{};
     bool N = false, Z = false, C = false, V = false;
     uint64_t steps = 0;
+    uint32_t max_call_depth = 0;   // deepest bl nesting observed
+    uint64_t min_sp = 0;           // lowest sp observed (stack high-water mark = initial sp - min_sp)
 };
 
 // Deterministic AAPCS64 canaries planted before execution and checked on ret.
 inline uint64_t arm64_gpr_canary(unsigned r) { return 0xC0DE5AFE00000000ull ^ (uint64_t(r) * 0x9E3779B97F4A7C15ull); }
 inline constexpr uint64_t kArm64SpCanary = 0x00007FFFFFFF0000ull;   // 16B aligned, never mapped
 inline constexpr uint64_t kArm64LrCanary = 0x00007FF7DEAD0000ull;   // caller return address sentinel
+inline constexpr uint64_t kArm64StackBytes = 8192;                  // emulator stack below kArm64SpCanary
 inline uint32_t arm64_vec_canary(unsigned r, unsigned lane) { return 0x5EED0000u ^ (r << 8) ^ (lane * 0x01010101u) ^ 0xA5A50000u; }
 
 namespace arm64_detail {
 
+template <class U>
+struct FpT;
+template <>
+struct FpT<uint32_t> {
+    using F = float;
+    static constexpr uint32_t kExp = 0x7F800000u, kMan = 0x007FFFFFu, kQuiet = 0x00400000u, kAbs = 0x7FFFFFFFu, kDefaultNaN = 0x7FC00000u;
+};
+template <>
+struct FpT<uint64_t> {
+    using F = double;
+    static constexpr uint64_t kExp = 0x7FF0000000000000ull, kMan = 0x000FFFFFFFFFFFFFull, kQuiet = 0x0008000000000000ull,
+                              kAbs = 0x7FFFFFFFFFFFFFFFull, kDefaultNaN = 0x7FF8000000000000ull;
+};
+
 inline float f32(uint32_t b) { return std::bit_cast<float>(b); }
 inline uint32_t u32(float f) { return std::bit_cast<uint32_t>(f); }
-inline bool is_nan(uint32_t b) { return (b & 0x7F800000u) == 0x7F800000u && (b & 0x007FFFFFu) != 0; }
-inline bool is_snan(uint32_t b) { return is_nan(b) && (b & 0x00400000u) == 0; }
+template <class U>
+inline bool is_nan(U b) {
+    return (b & FpT<U>::kExp) == FpT<U>::kExp && (b & FpT<U>::kMan) != 0;
+}
+template <class U>
+inline bool is_snan(U b) {
+    return is_nan(b) && (b & FpT<U>::kQuiet) == 0;
+}
 inline constexpr uint32_t kDefaultNaN = 0x7FC00000u;
 
+template <class U>
+inline typename FpT<U>::F fval(U b) {
+    return std::bit_cast<typename FpT<U>::F>(b);
+}
+
 // FPProcessNaNs (FPCR.DN = 0): first signalling NaN (quietened), else first quiet NaN.
-inline bool process_nans(uint32_t a, uint32_t b, uint32_t& out) {
-    if (is_snan(a)) return out = a | 0x00400000u, true;
-    if (is_snan(b)) return out = b | 0x00400000u, true;
+template <class U>
+inline bool process_nans(U a, U b, U& out) {
+    if (is_snan(a)) return out = U(a | FpT<U>::kQuiet), true;
+    if (is_snan(b)) return out = U(b | FpT<U>::kQuiet), true;
     if (is_nan(a)) return out = a, true;
     if (is_nan(b)) return out = b, true;
     return false;
 }
 
-inline uint32_t fp_result(float r) {
-    const uint32_t b = u32(r);
-    return is_nan(b) ? kDefaultNaN : b;  // NaN generated by an invalid operation: default NaN
+template <class F>
+inline auto fp_result(F r) {
+    using U = std::conditional_t<sizeof(F) == 4, uint32_t, uint64_t>;
+    const U b = std::bit_cast<U>(r);
+    return is_nan(b) ? FpT<U>::kDefaultNaN : b;  // NaN generated by an invalid operation: default NaN
 }
 
-inline uint32_t fp_add(uint32_t a, uint32_t b) {
-    uint32_t n;
+template <class U>
+inline U fp_add(U a, U b) {
+    U n;
     if (process_nans(a, b, n)) return n;
-    return fp_result(f32(a) + f32(b));
+    return fp_result(fval(a) + fval(b));
 }
-inline uint32_t fp_sub(uint32_t a, uint32_t b) {
-    uint32_t n;
+template <class U>
+inline U fp_sub(U a, U b) {
+    U n;
     if (process_nans(a, b, n)) return n;
-    return fp_result(f32(a) - f32(b));
+    return fp_result(fval(a) - fval(b));
 }
-inline uint32_t fp_mul(uint32_t a, uint32_t b) {
-    uint32_t n;
+template <class U>
+inline U fp_mul(U a, U b) {
+    U n;
     if (process_nans(a, b, n)) return n;
-    return fp_result(f32(a) * f32(b));
+    return fp_result(fval(a) * fval(b));
+}
+template <class U>
+inline U fp_div(U a, U b) {
+    U n;
+    if (process_nans(a, b, n)) return n;
+    return fp_result(fval(a) / fval(b));
+}
+template <class U>
+inline U fp_sqrt(U a) {
+    if (is_snan(a)) return U(a | FpT<U>::kQuiet);
+    if (is_nan(a)) return a;
+    return fp_result(std::sqrt(fval(a)));
 }
 // FPMulAdd(addend, op1, op2) = addend + op1 * op2, a single rounding.
-inline uint32_t fp_muladd(uint32_t addend, uint32_t op1, uint32_t op2) {
-    const bool inf_zero = ((op1 & 0x7FFFFFFFu) == 0x7F800000u && (op2 & 0x7FFFFFFFu) == 0) ||
-                          ((op2 & 0x7FFFFFFFu) == 0x7F800000u && (op1 & 0x7FFFFFFFu) == 0);
-    if (is_snan(addend)) return addend | 0x00400000u;
-    if (is_snan(op1)) return op1 | 0x00400000u;
-    if (is_snan(op2)) return op2 | 0x00400000u;
-    if (is_nan(addend)) return inf_zero ? kDefaultNaN : addend;
+template <class U>
+inline U fp_muladd(U addend, U op1, U op2) {
+    constexpr U inf_bits = FpT<U>::kExp, abs_mask = FpT<U>::kAbs;
+    const bool inf_zero = ((op1 & abs_mask) == inf_bits && (op2 & abs_mask) == 0) || ((op2 & abs_mask) == inf_bits && (op1 & abs_mask) == 0);
+    if (is_snan(addend)) return U(addend | FpT<U>::kQuiet);
+    if (is_snan(op1)) return U(op1 | FpT<U>::kQuiet);
+    if (is_snan(op2)) return U(op2 | FpT<U>::kQuiet);
+    if (is_nan(addend)) return inf_zero ? FpT<U>::kDefaultNaN : addend;
     if (is_nan(op1)) return op1;
     if (is_nan(op2)) return op2;
-    return fp_result(std::fma(f32(op1), f32(op2), f32(addend)));
+    return fp_result(std::fma(fval(op1), fval(op2), fval(addend)));
 }
 // FPMinNum / FPMaxNum (IEEE 754-2008 minNum / maxNum; -0 < +0).
-inline uint32_t fp_minmaxnum(uint32_t a, uint32_t b, bool is_max) {
+template <class U>
+inline U fp_minmaxnum(U a, U b, bool is_max) {
     const bool qa = is_nan(a) && !is_snan(a), qb = is_nan(b) && !is_snan(b);
     if (qa && !is_nan(b)) return b;
     if (qb && !is_nan(a)) return a;
-    uint32_t n;
+    U n;
     if (process_nans(a, b, n)) return n;
-    const float fa = f32(a), fb = f32(b);
+    const auto fa = fval(a), fb = fval(b);
     if (fa == fb) {  // equal values incl. +0 / -0
-        return is_max ? (a & b) : (a | b);  // max(+0,-0)=+0 (sign AND), min(+0,-0)=-0 (sign OR)
+        return is_max ? U(a & b) : U(a | b);  // max(+0,-0)=+0 (sign AND), min(+0,-0)=-0 (sign OR)
     }
     return is_max ? (fa > fb ? a : b) : (fa < fb ? a : b);
 }
 
 // FPMin / FPMax (AArch64 FMIN / FMAX): any NaN operand propagates (signalling NaNs first, quietened);
 // otherwise the IEEE minimum / maximum with -0 < +0.
-inline uint32_t fp_minmax(uint32_t a, uint32_t b, bool is_max) {
-    uint32_t n;
+template <class U>
+inline U fp_minmax(U a, U b, bool is_max) {
+    U n;
     if (process_nans(a, b, n)) return n;
-    const float fa = f32(a), fb = f32(b);
-    if (fa == fb) return is_max ? (a & b) : (a | b);
+    const auto fa = fval(a), fb = fval(b);
+    if (fa == fb) return is_max ? U(a & b) : U(a | b);
     return is_max ? (fa > fb ? a : b) : (fa < fb ? a : b);
+}
+
+// FPCompare -> NZCV (unordered: 0011, equal: 0110, less: 1000, greater: 0010).
+template <class U>
+inline uint8_t fp_compare(U a, U b) {
+    if (is_nan(a) || is_nan(b)) return 0x3;
+    const auto fa = fval(a), fb = fval(b);
+    if (fa == fb) return 0x6;
+    return fa < fb ? 0x8 : 0x2;
+}
+
+// FPToFixed (round toward zero, saturating; NaN -> 0) to a signed 64-bit integer.
+template <class U>
+inline uint64_t fp_to_s64(U a) {
+    if (is_nan(a)) return 0;
+    const auto f = fval(a);
+    using F = decltype(f);
+    if (f >= F(9223372036854775808.0)) return uint64_t(INT64_MAX);
+    if (f < F(-9223372036854775808.0)) return uint64_t(INT64_MIN);
+    return uint64_t(int64_t(f));
 }
 
 // AArch64 FPCR = 0 means no flush-to-zero; the host evaluates binary32 arithmetic with SSE, so the
@@ -924,11 +1710,28 @@ inline bool cond_holds(const Arm64EmuState& s, unsigned cond) {
     return (cond & 1u) ? !r : r;
 }
 
+inline uint64_t dlane(const std::array<uint32_t, 4>& q, unsigned i) { return uint64_t(q[2 * i]) | (uint64_t(q[2 * i + 1]) << 32); }
+inline void set_dlane(std::array<uint32_t, 4>& q, unsigned i, uint64_t v) {
+    q[2 * i] = uint32_t(v);
+    q[2 * i + 1] = uint32_t(v >> 32);
+}
+
+// AAPCS64 callee-saved snapshot (checked on every return: x19..x29, sp, d8..d15 low 64 bits).
+struct CalleeSnapshot {
+    uint64_t ret = 0;
+    std::array<uint64_t, 11> x{};
+    uint64_t sp = 0;
+    std::array<uint64_t, 8> d{};
+};
+
 }  // namespace arm64_detail
 
 // Runs `code` (which must be certified by `cert`) on `state` with the given memory regions.
 // The caller supplies arguments in x0..x7 / v0..v7; x18..x29, x30 (lr), sp and v8..v15 are
-// overwritten with deterministic canaries and checked bit-for-bit when ret executes.
+// overwritten with deterministic canaries and checked bit-for-bit when the outermost ret executes
+// (v8..v15: the low 64 bits AAPCS64 preserves). Framed units run on a private 8 KiB stack below sp
+// (every [sp, #imm] access is bounds-checked against it); every bl pushes a shadow-stack record whose
+// return address and callee-saved registers are re-checked at the matching ret.
 // Returns the number of retired instructions, or a Diagnostic (emu.* code) on any violation.
 inline std::expected<uint64_t, Diagnostic> emulate_arm64(std::span<const uint8_t> code, const Arm64Certificate& cert,
                                                          Arm64EmuState& state, std::vector<Arm64MemRegion>& mem,
@@ -954,10 +1757,16 @@ inline std::expected<uint64_t, Diagnostic> emulate_arm64(std::span<const uint8_t
     for (unsigned r = 18; r <= 29; ++r) state.x[r] = arm64_gpr_canary(r);
     state.x[30] = kArm64LrCanary;
     state.sp = kArm64SpCanary;
+    state.min_sp = state.sp;
+    state.max_call_depth = 0;
     for (unsigned r = 8; r <= 15; ++r) {
         for (unsigned l = 0; l < 4; ++l) state.v[r][l] = arm64_vec_canary(r, l);
     }
     state.steps = 0;
+    // private stack: [kArm64SpCanary - kArm64StackBytes, kArm64SpCanary), poisoned
+    std::vector<uint8_t> stack(cert.extended ? size_t(kArm64StackBytes) : 0, uint8_t(0xCD));
+    const uint64_t stack_lo = kArm64SpCanary - kArm64StackBytes;
+    std::vector<CalleeSnapshot> calls;
 
     auto rg = [&](unsigned r, bool sf) -> uint64_t {
         if (r == 31) return 0;
@@ -968,6 +1777,8 @@ inline std::expected<uint64_t, Diagnostic> emulate_arm64(std::span<const uint8_t
     };
     auto wq = [&](unsigned r, const std::array<uint32_t, 4>& q) { state.v[r] = q; };
     auto ws = [&](unsigned r, uint32_t s) { state.v[r] = {s, 0u, 0u, 0u}; };
+    auto wd = [&](unsigned r, uint64_t d) { state.v[r] = {uint32_t(d), uint32_t(d >> 32), 0u, 0u}; };
+    auto rd64 = [&](unsigned r) { return dlane(state.v[r], 0); };
     auto find = [&](uint64_t addr, unsigned width) -> Arm64MemRegion* {
         if (addr > std::numeric_limits<uint64_t>::max() - width) return nullptr;
         for (Arm64MemRegion& m : mem) {
@@ -1010,6 +1821,33 @@ inline std::expected<uint64_t, Diagnostic> emulate_arm64(std::span<const uint8_t
         }
         return r;
     };
+    auto snapshot = [&](uint64_t ret) {
+        CalleeSnapshot s;
+        s.ret = ret;
+        for (unsigned r = 19; r <= 29; ++r) s.x[r - 19] = state.x[r];
+        s.sp = state.sp;
+        for (unsigned r = 8; r <= 15; ++r) s.d[r - 8] = dlane(state.v[r], 0);
+        return s;
+    };
+    // sp-relative (frame scratch / saved area) or GPR-based (caller regions) access
+    auto locate = [&](const Inst& I, uint64_t addr, unsigned width, uint64_t pc, uint8_t*& p, bool& writable) -> std::expected<void, Diagnostic> {
+        if (I.sp_base) {
+            if (addr < stack_lo || addr > kArm64SpCanary - width || stack.empty()) {
+                return fail("emu.stack_oob", pc, std::format("{}: [0x{:x}, +{}) is outside the verified stack", I.mnem, addr, width));
+            }
+            p = stack.data() + (addr - stack_lo);
+            writable = true;
+            return {};
+        }
+        Arm64MemRegion* m = find(addr, width);
+        if (!m) {
+            return fail(I.load ? "emu.oob_read" : "emu.oob_write", pc, std::format("{}: [0x{:x}, +{}) is outside every mapped region", I.mnem, addr, width));
+        }
+        if (!I.load && !m->writable) return fail("emu.readonly_write", pc, std::format("{}: store into read-only region '{}'", I.mnem, m->name));
+        p = m->data.data() + (addr - m->base);
+        writable = m->writable;
+        return {};
+    };
 
     uint64_t pc = 0;
     for (;;) {
@@ -1022,17 +1860,39 @@ inline std::expected<uint64_t, Diagnostic> emulate_arm64(std::span<const uint8_t
             case Op::Nop:
             case Op::Prfm: break;  // prefetch hints never fault
             case Op::Ret: {
+                if (!calls.empty()) {
+                    const CalleeSnapshot& s = calls.back();
+                    if (state.x[30] != s.ret) return fail("emu.return_mismatch", pc, "x30 (lr) does not hold the return address of the matching bl");
+                    for (unsigned r = 19; r <= 29; ++r) {
+                        if (state.x[r] != s.x[r - 19]) return fail("emu.callee_saved_clobbered", pc, std::format("callee clobbered x{}", r));
+                    }
+                    if (state.sp != s.sp) return fail("emu.callee_saved_clobbered", pc, "callee did not restore sp");
+                    for (unsigned r = 8; r <= 15; ++r) {
+                        if (dlane(state.v[r], 0) != s.d[r - 8]) return fail("emu.callee_saved_clobbered", pc, std::format("callee clobbered d{}", r));
+                    }
+                    next = state.x[30];
+                    calls.pop_back();
+                    break;
+                }
                 for (unsigned r = 18; r <= 29; ++r) {
                     if (state.x[r] != arm64_gpr_canary(r)) return fail("emu.callee_saved_clobbered", pc, std::format("x{} changed", r));
                 }
                 if (state.x[30] != kArm64LrCanary) return fail("emu.callee_saved_clobbered", pc, "x30 (lr) changed");
                 if (state.sp != kArm64SpCanary) return fail("emu.callee_saved_clobbered", pc, "sp changed");
                 for (unsigned r = 8; r <= 15; ++r) {
-                    for (unsigned l = 0; l < 4; ++l) {
+                    for (unsigned l = 0; l < 2; ++l) {
                         if (state.v[r][l] != arm64_vec_canary(r, l)) return fail("emu.callee_saved_clobbered", pc, std::format("v{} changed", r));
                     }
                 }
                 return state.steps;
+            }
+            case Op::Bl: {
+                if (calls.size() >= 64) return fail("emu.call_depth", pc, "call depth exceeds 64");
+                calls.push_back(snapshot(pc + 4));
+                state.max_call_depth = std::max<uint32_t>(state.max_call_depth, uint32_t(calls.size()));
+                state.x[30] = pc + 4;
+                next = uint64_t(int64_t(pc) + I.boff);
+                break;
             }
             case Op::B: next = uint64_t(int64_t(pc) + I.boff); break;
             case Op::Bcond:
@@ -1053,9 +1913,15 @@ inline std::expected<uint64_t, Diagnostic> emulate_arm64(std::span<const uint8_t
                 break;
             }
             case Op::AddSubImm: {
-                const uint64_t a = rg(I.rn, I.sf);
+                const uint64_t a = I.rn == 31 ? state.sp : rg(I.rn, I.sf);
                 const uint64_t r = I.sub ? add_with_carry(a, ~I.imm, true, I.sf, I.setflags) : add_with_carry(a, I.imm, false, I.sf, I.setflags);
-                wg(I.rd, r, I.sf);
+                if (I.rd == 31 && !I.setflags) {
+                    if (!I.sf || (r & 15) != 0) return fail("emu.sp_unaligned", pc, std::format("{}: sp must stay 16-byte aligned", I.mnem));
+                    state.sp = r;
+                    state.min_sp = std::min(state.min_sp, r);
+                } else {
+                    wg(I.rd, r, I.sf);
+                }
                 break;
             }
             case Op::AddSubReg: {
@@ -1067,23 +1933,94 @@ inline std::expected<uint64_t, Diagnostic> emulate_arm64(std::span<const uint8_t
             case Op::LogImm:
             case Op::LogReg: {
                 const uint64_t a = rg(I.rn, I.sf);
-                const uint64_t b = I.op == Op::LogImm ? I.imm : shift_val(rg(I.rm, I.sf), I.shift, I.amount, I.sf);
+                uint64_t b = I.op == Op::LogImm ? I.imm : shift_val(rg(I.rm, I.sf), I.shift, I.amount, I.sf);
+                if (I.neg) b = I.sf ? ~b : (~b & 0xFFFFFFFFull);
                 const uint64_t r = I.opc == 0 ? (a & b) : I.opc == 1 ? (a | b) : (a ^ b);
                 wg(I.rd, r, I.sf);
                 break;
             }
-            case Op::Ubfm: {
+            case Op::Ubfm:
+            case Op::Sbfm: {
                 const uint64_t src = rg(I.rn, I.sf);
                 const unsigned ds = I.sf ? 64 : 32;
                 uint64_t r;
-                if (I.imms >= I.immr) r = (src >> I.immr) & ones(unsigned(I.imms - I.immr + 1));
-                else r = (src & ones(unsigned(I.imms + 1))) << (ds - I.immr);
-                wg(I.rd, r, I.sf);
+                unsigned top;  // index of the field's most significant bit in the result
+                if (I.imms >= I.immr) {
+                    r = (src >> I.immr) & ones(unsigned(I.imms - I.immr + 1));
+                    top = unsigned(I.imms - I.immr);
+                } else {
+                    r = (src & ones(unsigned(I.imms + 1))) << (ds - I.immr);
+                    top = unsigned(ds - I.immr + I.imms);
+                }
+                if (I.op == Op::Sbfm && ((r >> top) & 1u)) r |= ~ones(top + 1);
+                wg(I.rd, r & ones(ds), I.sf);
                 break;
             }
             case Op::Csel: wg(I.rd, cond_holds(state, I.cond) ? rg(I.rn, I.sf) : rg(I.rm, I.sf), I.sf); break;
+            case Op::Csinc: wg(I.rd, cond_holds(state, I.cond) ? rg(I.rn, I.sf) : rg(I.rm, I.sf) + 1, I.sf); break;
+            case Op::DivUS: {
+                const uint64_t a = rg(I.rn, I.sf), b = rg(I.rm, I.sf);
+                uint64_t r = 0;
+                if (b != 0) {
+                    if (I.opc == 2) {
+                        r = a / b;
+                    } else if (I.sf) {
+                        const int64_t sa = int64_t(a), sb = int64_t(b);
+                        r = (sa == INT64_MIN && sb == -1) ? a : uint64_t(sa / sb);
+                    } else {
+                        const int32_t sa = int32_t(uint32_t(a)), sb = int32_t(uint32_t(b));
+                        r = (sa == INT32_MIN && sb == -1) ? a : uint64_t(uint32_t(sa / sb));
+                    }
+                }
+                wg(I.rd, r, I.sf);
+                break;
+            }
+            case Op::ShiftV: {
+                const unsigned ds = I.sf ? 64 : 32;
+                const unsigned amt = unsigned(rg(I.rm, I.sf) % ds);
+                wg(I.rd, shift_val(rg(I.rn, I.sf), unsigned(I.opc - 8), amt, I.sf), I.sf);
+                break;
+            }
+            case Op::MaddSub: {
+                const uint64_t p = rg(I.rn, I.sf) * rg(I.rm, I.sf);
+                const uint64_t a = rg(I.ra, I.sf);
+                wg(I.rd, I.neg ? a - p : a + p, I.sf);
+                break;
+            }
+            case Op::Mulh: {
+                const uint64_t a = rg(I.rn, true), b = rg(I.rm, true);
+                uint64_t hi = 0;
+                if (I.neg) {
+                    const uint64_t al = a & 0xFFFFFFFFull, ah = a >> 32, bl = b & 0xFFFFFFFFull, bh = b >> 32;
+                    const uint64_t ll = al * bl, lh = al * bh, hl = ah * bl, hh = ah * bh;
+                    const uint64_t mid = (ll >> 32) + (lh & 0xFFFFFFFFull) + (hl & 0xFFFFFFFFull);
+                    hi = hh + (lh >> 32) + (hl >> 32) + (mid >> 32);
+                } else {
+                    const uint64_t al = a & 0xFFFFFFFFull, ah = a >> 32, bl = b & 0xFFFFFFFFull, bh = b >> 32;
+                    const uint64_t ll = al * bl, lh = al * bh, hl = ah * bl, hh = ah * bh;
+                    const uint64_t mid = (ll >> 32) + (lh & 0xFFFFFFFFull) + (hl & 0xFFFFFFFFull);
+                    hi = hh + (lh >> 32) + (hl >> 32) + (mid >> 32);
+                    if (int64_t(a) < 0) hi -= b;  // signed correction of the unsigned high product
+                    if (int64_t(b) < 0) hi -= a;
+                }
+                wg(I.rd, hi, true);
+                break;
+            }
+            case Op::Rbit: {
+                uint64_t v = rg(I.rn, I.sf), r = 0;
+                const unsigned ds = I.sf ? 64 : 32;
+                for (unsigned b = 0; b < ds; ++b) r |= ((v >> b) & 1u) << (ds - 1 - b);
+                wg(I.rd, r, I.sf);
+                break;
+            }
+            case Op::Rev: wg(I.rd, std::byteswap(rg(I.rn, true)), true); break;
+            case Op::Clz: {
+                const uint64_t v = rg(I.rn, I.sf);
+                wg(I.rd, I.sf ? uint64_t(std::countl_zero(v)) : uint64_t(std::countl_zero(uint32_t(v))), I.sf);
+                break;
+            }
             case Op::LdSt: {
-                const uint64_t base = state.x[I.rn];
+                const uint64_t base = I.sp_base ? state.sp : state.x[I.rn];
                 uint64_t addr = base;
                 if (I.am == AddrMode::UImm) {
                     addr = base + uint64_t(I.ofs);
@@ -1092,120 +2029,317 @@ inline std::expected<uint64_t, Diagnostic> emulate_arm64(std::span<const uint8_t
                     if (I.ext == 6) idx = static_cast<uint64_t>(sext(idx, 32));
                     addr = base + (idx << I.ext_shift);
                 }
-                Arm64MemRegion* m = find(addr, I.width);
-                if (!m) {
-                    return fail(I.load ? "emu.oob_read" : "emu.oob_write", pc,
-                                std::format("{}: [0x{:x}, +{}) is outside every mapped region", I.mnem, addr, I.width));
-                }
-                uint8_t* p = m->data.data() + (addr - m->base);
+                uint8_t* p = nullptr;
+                bool writable = false;
+                if (auto r = locate(I, addr, I.width, pc, p, writable); !r) return std::unexpected(r.error());
                 if (I.load) {
                     if (I.vreg && I.width == 16) {
                         std::array<uint32_t, 4> q;
                         std::memcpy(q.data(), p, 16);
                         wq(I.rd, q);
+                    } else if (I.vreg && I.width == 8) {
+                        uint64_t d;
+                        std::memcpy(&d, p, 8);
+                        wd(I.rd, d);
                     } else if (I.vreg) {
                         uint32_t s;
                         std::memcpy(&s, p, 4);
                         ws(I.rd, s);
-                    } else if (I.width == 8) {
-                        uint64_t x;
-                        std::memcpy(&x, p, 8);
-                        wg(I.rd, x, true);
                     } else {
-                        uint32_t x;
-                        std::memcpy(&x, p, 4);
-                        wg(I.rd, x, false);
+                        uint64_t x = 0;
+                        std::memcpy(&x, p, I.width);
+                        wg(I.rd, x, I.width == 8);
                     }
                 } else {
-                    if (!m->writable) {
-                        return fail("emu.readonly_write", pc, std::format("{}: store into read-only region '{}'", I.mnem, m->name));
-                    }
-                    if (I.vreg && I.width == 16) {
-                        std::memcpy(p, state.v[I.rd].data(), 16);
-                    } else if (I.vreg) {
-                        std::memcpy(p, &state.v[I.rd][0], 4);
-                    } else if (I.width == 8) {
-                        const uint64_t x = rg(I.rd, true);
-                        std::memcpy(p, &x, 8);
+                    if (I.vreg) {
+                        std::memcpy(p, state.v[I.rd].data(), I.width);
                     } else {
-                        const uint32_t x = uint32_t(rg(I.rd, false));
-                        std::memcpy(p, &x, 4);
+                        const uint64_t x = rg(I.rd, true);
+                        std::memcpy(p, &x, I.width);
                     }
                 }
                 if (I.am == AddrMode::Post) state.x[I.rn] = base + uint64_t(I.ofs);
                 break;
             }
+            case Op::LdpStp: {
+                const uint64_t addr = state.sp + uint64_t(I.ofs);
+                uint8_t* p = nullptr;
+                bool writable = false;
+                if (auto r = locate(I, addr, 16, pc, p, writable); !r) return std::unexpected(r.error());
+                if (I.load) {
+                    uint64_t a, b;
+                    std::memcpy(&a, p, 8);
+                    std::memcpy(&b, p + 8, 8);
+                    if (I.vreg) {
+                        wd(I.rd, a);
+                        wd(I.rt2, b);
+                    } else {
+                        wg(I.rd, a, true);
+                        wg(I.rt2, b, true);
+                    }
+                } else {
+                    const uint64_t a = I.vreg ? rd64(I.rd) : rg(I.rd, true), b = I.vreg ? rd64(I.rt2) : rg(I.rt2, true);
+                    std::memcpy(p, &a, 8);
+                    std::memcpy(p + 8, &b, 8);
+                }
+                break;
+            }
             case Op::DupElem: {
-                const uint32_t e = state.v[I.rn][I.lane];
-                wq(I.rd, {e, e, e, e});
+                if (I.fd) {
+                    const uint64_t e = dlane(state.v[I.rn], I.lane);
+                    std::array<uint32_t, 4> q{};
+                    set_dlane(q, 0, e);
+                    set_dlane(q, 1, e);
+                    wq(I.rd, q);
+                } else {
+                    const uint32_t e = state.v[I.rn][I.lane];
+                    wq(I.rd, {e, e, e, e});
+                }
                 break;
             }
             case Op::DupGen: {
-                const uint32_t e = uint32_t(rg(I.rn, false));
-                wq(I.rd, {e, e, e, e});
-                break;
-            }
-            case Op::Eor16b:
-            case Op::Orr16b: {
-                std::array<uint32_t, 4> r;
-                for (unsigned l = 0; l < 4; ++l) {
-                    r[l] = I.op == Op::Eor16b ? (state.v[I.rn][l] ^ state.v[I.rm][l]) : (state.v[I.rn][l] | state.v[I.rm][l]);
+                if (I.fd) {
+                    const uint64_t e = rg(I.rn, true);
+                    std::array<uint32_t, 4> q{};
+                    set_dlane(q, 0, e);
+                    set_dlane(q, 1, e);
+                    wq(I.rd, q);
+                } else {
+                    const uint32_t e = uint32_t(rg(I.rn, false));
+                    wq(I.rd, {e, e, e, e});
                 }
-                wq(I.rd, r);
                 break;
             }
-            case Op::Fadd4s:
-            case Op::Fsub4s:
-            case Op::Fmul4s:
-            case Op::Fmla4s:
-            case Op::Fminnm4s:
-            case Op::Fmaxnm4s:
-            case Op::Fmin4s:
-            case Op::Fmax4s: {
-                std::array<uint32_t, 4> r;
-                const auto& a = state.v[I.rn];
-                const auto& b = state.v[I.rm];
-                const auto& d = state.v[I.rd];
-                for (unsigned l = 0; l < 4; ++l) {
-                    switch (I.op) {
-                        case Op::Fadd4s: r[l] = fp_add(a[l], b[l]); break;
-                        case Op::Fsub4s: r[l] = fp_sub(a[l], b[l]); break;
-                        case Op::Fmul4s: r[l] = fp_mul(a[l], b[l]); break;
-                        case Op::Fmla4s: r[l] = fp_muladd(d[l], a[l], b[l]); break;
-                        case Op::Fminnm4s: r[l] = fp_minmaxnum(a[l], b[l], false); break;
-                        case Op::Fmin4s: r[l] = fp_minmax(a[l], b[l], false); break;
-                        case Op::Fmax4s: r[l] = fp_minmax(a[l], b[l], true); break;
-                        default: r[l] = fp_minmaxnum(a[l], b[l], true); break;
+            case Op::MoviOnes: wq(I.rd, {~0u, ~0u, ~0u, ~0u}); break;
+            case Op::V3: {
+                const auto a = state.v[I.rn];
+                const auto b = state.v[I.rm];
+                const auto d = state.v[I.rd];
+                std::array<uint32_t, 4> r{};
+                if (I.b16) {
+                    for (unsigned l = 0; l < 4; ++l) {
+                        switch (I.vk) {
+                            case VK::And: r[l] = a[l] & b[l]; break;
+                            case VK::Orr: r[l] = a[l] | b[l]; break;
+                            case VK::Eor: r[l] = a[l] ^ b[l]; break;
+                            default: r[l] = (d[l] & a[l]) | (~d[l] & b[l]); break;  // bsl: d = d ? n : m (bitwise)
+                        }
+                    }
+                } else if (I.fd) {
+                    for (unsigned l = 0; l < 2; ++l) {
+                        const uint64_t x = dlane(a, l), y = dlane(b, l), z = dlane(d, l);
+                        uint64_t o = 0;
+                        switch (I.vk) {
+                            case VK::Fadd: o = fp_add(x, y); break;
+                            case VK::Fsub: o = fp_sub(x, y); break;
+                            case VK::Fmul: o = fp_mul(x, y); break;
+                            case VK::Fdiv: o = fp_div(x, y); break;
+                            case VK::Fmla: o = fp_muladd(z, x, y); break;
+                            case VK::Fminnm: o = fp_minmaxnum(x, y, false); break;
+                            case VK::Fmaxnm: o = fp_minmaxnum(x, y, true); break;
+                            case VK::Fmin: o = fp_minmax(x, y, false); break;
+                            case VK::Fmax: o = fp_minmax(x, y, true); break;
+                            case VK::Faddp: o = l == 0 ? fp_add(dlane(a, 0), dlane(a, 1)) : fp_add(dlane(b, 0), dlane(b, 1)); break;
+                            case VK::Fcmgt: o = fp_compare(x, y) == 0x2 ? ~uint64_t(0) : 0; break;
+                            case VK::Add: o = x + y; break;
+                            case VK::Sub: o = x - y; break;
+                            case VK::Cmhi: o = x > y ? ~uint64_t(0) : 0; break;
+                            case VK::Cmgt: o = int64_t(x) > int64_t(y) ? ~uint64_t(0) : 0; break;
+                            default: return fail("emu.decode", pc, "invalid 2d vector operation");
+                        }
+                        set_dlane(r, l, o);
+                    }
+                } else {
+                    for (unsigned l = 0; l < 4; ++l) {
+                        const uint32_t x = a[l], y = b[l], z = d[l];
+                        switch (I.vk) {
+                            case VK::Fadd: r[l] = fp_add(x, y); break;
+                            case VK::Fsub: r[l] = fp_sub(x, y); break;
+                            case VK::Fmul: r[l] = fp_mul(x, y); break;
+                            case VK::Fdiv: r[l] = fp_div(x, y); break;
+                            case VK::Fmla: r[l] = fp_muladd(z, x, y); break;
+                            case VK::Fminnm: r[l] = fp_minmaxnum(x, y, false); break;
+                            case VK::Fmaxnm: r[l] = fp_minmaxnum(x, y, true); break;
+                            case VK::Fmin: r[l] = fp_minmax(x, y, false); break;
+                            case VK::Fmax: r[l] = fp_minmax(x, y, true); break;
+                            case VK::Faddp: r[l] = l < 2 ? fp_add(a[2 * l], a[2 * l + 1]) : fp_add(b[2 * (l - 2)], b[2 * (l - 2) + 1]); break;
+                            case VK::Fcmgt: r[l] = fp_compare(x, y) == 0x2 ? ~0u : 0u; break;
+                            case VK::Add: r[l] = x + y; break;
+                            case VK::Sub: r[l] = x - y; break;
+                            case VK::Mul: r[l] = x * y; break;
+                            case VK::Cmhi: r[l] = x > y ? ~0u : 0u; break;
+                            case VK::Cmgt: r[l] = int32_t(x) > int32_t(y) ? ~0u : 0u; break;
+                            default: return fail("emu.decode", pc, "invalid 4s vector operation");
+                        }
                     }
                 }
                 wq(I.rd, r);
                 break;
             }
-            case Op::Faddp4s: {
+            case Op::V2: {
                 const auto a = state.v[I.rn];
-                const auto b = state.v[I.rm];
-                wq(I.rd, {fp_add(a[0], a[1]), fp_add(a[2], a[3]), fp_add(b[0], b[1]), fp_add(b[2], b[3])});
+                std::array<uint32_t, 4> r{};
+                if (I.vk == VK::Not) {
+                    for (unsigned l = 0; l < 4; ++l) r[l] = ~a[l];
+                } else if (I.vk == VK::Cnt) {
+                    for (unsigned l = 0; l < 2; ++l) {
+                        uint32_t o = 0;
+                        for (unsigned b = 0; b < 4; ++b) o |= uint32_t(std::popcount(uint8_t(a[l] >> (8 * b)))) << (8 * b);
+                        r[l] = o;
+                    }
+                } else if (I.fd) {
+                    for (unsigned l = 0; l < 2; ++l) {
+                        const uint64_t x = dlane(a, l);
+                        set_dlane(r, l, I.vk == VK::Fsqrt ? fp_sqrt(x) : I.vk == VK::Fabs ? (x & ~(uint64_t(1) << 63)) : (x ^ (uint64_t(1) << 63)));
+                    }
+                } else {
+                    for (unsigned l = 0; l < 4; ++l) {
+                        const uint32_t x = a[l];
+                        r[l] = I.vk == VK::Fsqrt ? fp_sqrt(x) : I.vk == VK::Fabs ? (x & 0x7FFFFFFFu) : (x ^ 0x80000000u);
+                    }
+                }
+                wq(I.rd, r);
                 break;
             }
-            case Op::FaddpS: ws(I.rd, fp_add(state.v[I.rn][0], state.v[I.rn][1])); break;
-            case Op::InsGen: state.v[I.rd][I.lane] = uint32_t(rg(I.rn, false)); break;
+            case Op::Addv8b: {
+                const auto a = state.v[I.rn];
+                uint32_t s = 0;
+                for (unsigned l = 0; l < 2; ++l) {
+                    for (unsigned b = 0; b < 4; ++b) s += (a[l] >> (8 * b)) & 0xFFu;
+                }
+                ws(I.rd, s & 0xFFu);
+                break;
+            }
+            case Op::FaddpS: {
+                if (I.fd) wd(I.rd, fp_add(dlane(state.v[I.rn], 0), dlane(state.v[I.rn], 1)));
+                else ws(I.rd, fp_add(state.v[I.rn][0], state.v[I.rn][1]));
+                break;
+            }
+            case Op::InsGen: {
+                if (I.fd) set_dlane(state.v[I.rd], I.lane, rg(I.rn, true));
+                else state.v[I.rd][I.lane] = uint32_t(rg(I.rn, false));
+                break;
+            }
             case Op::InsElem: {
-                const uint32_t e = state.v[I.rn][I.lane2];
-                state.v[I.rd][I.lane] = e;
+                if (I.fd) {
+                    const uint64_t e = dlane(state.v[I.rn], I.lane2);
+                    set_dlane(state.v[I.rd], I.lane, e);
+                } else {
+                    const uint32_t e = state.v[I.rn][I.lane2];
+                    state.v[I.rd][I.lane] = e;
+                }
                 break;
             }
-            case Op::Umov: wg(I.rd, state.v[I.rn][I.lane], false); break;
-            case Op::FaddS: ws(I.rd, fp_add(state.v[I.rn][0], state.v[I.rm][0])); break;
-            case Op::FsubS: ws(I.rd, fp_sub(state.v[I.rn][0], state.v[I.rm][0])); break;
-            case Op::FmulS: ws(I.rd, fp_mul(state.v[I.rn][0], state.v[I.rm][0])); break;
-            case Op::FmaddS: ws(I.rd, fp_muladd(state.v[I.ra][0], state.v[I.rn][0], state.v[I.rm][0])); break;
-            case Op::FminnmS: ws(I.rd, fp_minmaxnum(state.v[I.rn][0], state.v[I.rm][0], false)); break;
-            case Op::FmaxnmS: ws(I.rd, fp_minmaxnum(state.v[I.rn][0], state.v[I.rm][0], true)); break;
-            case Op::FminS: ws(I.rd, fp_minmax(state.v[I.rn][0], state.v[I.rm][0], false)); break;
-            case Op::FmaxS: ws(I.rd, fp_minmax(state.v[I.rn][0], state.v[I.rm][0], true)); break;
-            case Op::FmovSS: ws(I.rd, state.v[I.rn][0]); break;
+            case Op::Umov: wg(I.rd, I.sf ? dlane(state.v[I.rn], I.lane) : state.v[I.rn][I.lane], I.sf); break;
+            case Op::FaddS:
+            case Op::FsubS:
+            case Op::FmulS:
+            case Op::FdivS:
+            case Op::FminnmS:
+            case Op::FmaxnmS:
+            case Op::FminS:
+            case Op::FmaxS: {
+                if (I.fd) {
+                    const uint64_t a = rd64(I.rn), b = rd64(I.rm);
+                    uint64_t r = 0;
+                    switch (I.op) {
+                        case Op::FaddS: r = fp_add(a, b); break;
+                        case Op::FsubS: r = fp_sub(a, b); break;
+                        case Op::FmulS: r = fp_mul(a, b); break;
+                        case Op::FdivS: r = fp_div(a, b); break;
+                        case Op::FminnmS: r = fp_minmaxnum(a, b, false); break;
+                        case Op::FmaxnmS: r = fp_minmaxnum(a, b, true); break;
+                        case Op::FminS: r = fp_minmax(a, b, false); break;
+                        default: r = fp_minmax(a, b, true); break;
+                    }
+                    wd(I.rd, r);
+                } else {
+                    const uint32_t a = state.v[I.rn][0], b = state.v[I.rm][0];
+                    uint32_t r = 0;
+                    switch (I.op) {
+                        case Op::FaddS: r = fp_add(a, b); break;
+                        case Op::FsubS: r = fp_sub(a, b); break;
+                        case Op::FmulS: r = fp_mul(a, b); break;
+                        case Op::FdivS: r = fp_div(a, b); break;
+                        case Op::FminnmS: r = fp_minmaxnum(a, b, false); break;
+                        case Op::FmaxnmS: r = fp_minmaxnum(a, b, true); break;
+                        case Op::FminS: r = fp_minmax(a, b, false); break;
+                        default: r = fp_minmax(a, b, true); break;
+                    }
+                    ws(I.rd, r);
+                }
+                break;
+            }
+            case Op::FmaddS: {
+                if (I.fd) wd(I.rd, fp_muladd(rd64(I.ra), rd64(I.rn), rd64(I.rm)));
+                else ws(I.rd, fp_muladd(state.v[I.ra][0], state.v[I.rn][0], state.v[I.rm][0]));
+                break;
+            }
+            case Op::FmovSS: {
+                if (I.fd) wd(I.rd, rd64(I.rn));
+                else ws(I.rd, state.v[I.rn][0]);
+                break;
+            }
+            case Op::FabsS: {
+                if (I.fd) wd(I.rd, rd64(I.rn) & ~(uint64_t(1) << 63));
+                else ws(I.rd, state.v[I.rn][0] & 0x7FFFFFFFu);
+                break;
+            }
+            case Op::FnegS: {
+                if (I.fd) wd(I.rd, rd64(I.rn) ^ (uint64_t(1) << 63));
+                else ws(I.rd, state.v[I.rn][0] ^ 0x80000000u);
+                break;
+            }
+            case Op::FsqrtS: {
+                if (I.fd) wd(I.rd, fp_sqrt(rd64(I.rn)));
+                else ws(I.rd, fp_sqrt(state.v[I.rn][0]));
+                break;
+            }
+            case Op::FcvtSD: {  // d <- s
+                const uint32_t a = state.v[I.rn][0];
+                if (is_nan(a)) {
+                    const uint64_t q = (uint64_t(a & 0x80000000u) << 32) | 0x7FF8000000000000ull | (uint64_t(a & 0x003FFFFFu) << 29);
+                    wd(I.rd, q);
+                } else {
+                    wd(I.rd, std::bit_cast<uint64_t>(double(f32(a))));
+                }
+                break;
+            }
+            case Op::FcvtDS: {  // s <- d
+                const uint64_t a = rd64(I.rn);
+                if (is_nan(a)) {
+                    const uint32_t q = uint32_t((a >> 32) & 0x80000000u) | 0x7FC00000u | uint32_t((a >> 29) & 0x003FFFFFu);
+                    ws(I.rd, q);
+                } else {
+                    ws(I.rd, u32(float(std::bit_cast<double>(a))));
+                }
+                break;
+            }
+            case Op::Fcmp: {
+                const uint8_t f = I.fd ? fp_compare(rd64(I.rn), rd64(I.rm)) : fp_compare(state.v[I.rn][0], state.v[I.rm][0]);
+                state.N = (f & 8) != 0;
+                state.Z = (f & 4) != 0;
+                state.C = (f & 2) != 0;
+                state.V = (f & 1) != 0;
+                break;
+            }
+            case Op::Fcsel: {
+                const unsigned src = cond_holds(state, I.cond) ? I.rn : I.rm;
+                if (I.fd) wd(I.rd, rd64(src));
+                else ws(I.rd, state.v[src][0]);
+                break;
+            }
+            case Op::Scvtf: {
+                const int64_t v = int64_t(rg(I.rn, true));
+                if (I.fd) wd(I.rd, std::bit_cast<uint64_t>(double(v)));
+                else ws(I.rd, u32(float(v)));
+                break;
+            }
+            case Op::Fcvtzs: wg(I.rd, I.fd ? fp_to_s64(rd64(I.rn)) : fp_to_s64(state.v[I.rn][0]), true); break;
             case Op::FmovSW: ws(I.rd, uint32_t(rg(I.rn, false))); break;
             case Op::FmovWS: wg(I.rd, state.v[I.rn][0], false); break;
+            case Op::FmovDX: wd(I.rd, rg(I.rn, true)); break;
+            case Op::FmovXD: wg(I.rd, rd64(I.rn), true); break;
             case Op::Invalid: return fail("emu.decode", pc, "invalid instruction reached");
         }
         pc = next;
