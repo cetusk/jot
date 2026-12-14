@@ -1406,18 +1406,23 @@ inline std::expected<NvRun, std::string> nv_supervised_call(const NvProbe& probe
 }
 
 // ---- Phase 2.4 shared helpers (jot run / jot bench) -------------------------------------------------------------------
-// "--allow stdio,fs_read" -> CapBit mask ("none" / "" -> 0); nullopt on an unknown token.
-inline std::optional<uint32_t> parse_allow_csv(std::string_view csv) {
+// "--allow stdio,fs_read" -> CapBit mask. "" (no --allow) and the lone token "none" -> 0. Every other list is a
+// comma-separated set of distinct, non-empty capability tokens: an unknown, empty or repeated token, or "none" next
+// to a capability, is a usage error (never silently skipped or merged).
+inline std::expected<uint32_t, std::string> parse_allow_csv(std::string_view csv) {
+    if (csv.empty() || tcb_detail::trim(csv) == "none") return 0u;
     uint32_t m = 0;
     size_t p = 0;
     while (p <= csv.size()) {
         const size_t e = std::min(csv.find(',', p), csv.size());
         const std::string_view t = tcb_detail::trim(csv.substr(p, e - p));
-        if (!t.empty() && t != "none") {
-            const auto it = std::find(std::begin(kCapTokens), std::end(kCapTokens), t);
-            if (it == std::end(kCapTokens)) return std::nullopt;
-            m |= 1u << uint32_t(it - std::begin(kCapTokens));
-        }
+        if (t.empty()) return std::unexpected(std::string("empty capability token"));
+        if (t == "none") return std::unexpected(std::string("'none' cannot be combined with a capability"));
+        const auto it = std::find(std::begin(kCapTokens), std::end(kCapTokens), t);
+        if (it == std::end(kCapTokens)) return std::unexpected(std::format("unknown capability '{}'", t));
+        const uint32_t bit = 1u << uint32_t(it - std::begin(kCapTokens));
+        if (m & bit) return std::unexpected(std::format("duplicate capability '{}'", t));
+        m |= bit;
         p = e + 1;
     }
     return m;
@@ -1827,8 +1832,9 @@ int cmd_run(const std::vector<std::string>& args, bool json, const CacheOptions&
         return 1;
     }
     const auto allowed = parse_allow_csv(allow_csv);
-    if (!allowed) {
-        jot_io::println(stderr, "jot run: --allow '{}' names an unknown capability (none, stdio, fs_read, fs_write, clock, args, watchdog)", allow_csv);
+    if (!allowed || (allow_given && allow_csv.empty())) {
+        jot_io::println(stderr, "jot run: --allow '{}': {} (expected 'none' or distinct tokens of stdio, fs_read, fs_write, clock, args, watchdog)",
+                        allow_csv, allowed ? std::string("empty capability list") : allowed.error());
         return 1;
     }
     auto out = [&](std::string_view s) {
@@ -1911,15 +1917,18 @@ int cmd_run(const std::vector<std::string>& args, bool json, const CacheOptions&
         uint64_t bits = 0;
         if (t == "f64" || t == "f32") {
             char* end = nullptr;
-            const double d = std::strtod(v.c_str(), &end);
-            if (!end || *end != '\0') return fail_json(1, "arguments", std::format("--set {}={}: not a number", name, v));
+            const double d = v.empty() ? 0.0 : std::strtod(v.c_str(), &end);
+            if (v.empty() || !end || end == v.c_str() || *end != '\0') {
+                return fail_json(1, "arguments", std::format("--set {}={}: not a number", name, v));
+            }
             bits = t == "f64" ? std::bit_cast<uint64_t>(d) : uint64_t(std::bit_cast<uint32_t>(float(d)));
         } else if (t == "bool") {
             bits = v == "true" || v == "1";
         } else if (!v.empty() && v[0] == '-') {
+            if (t.starts_with("u")) return fail_json(1, "arguments", std::format("--set {}={}: {} is unsigned", name, v, t));
             auto m = tcb_detail::parse_uint(std::string_view(v).substr(1));
-            if (!m) return fail_json(1, "arguments", std::format("--set {}={}: not an integer", name, v));
-            bits = uint64_t(-int64_t(*m));
+            if (!m || *m > (uint64_t(1) << 63)) return fail_json(1, "arguments", std::format("--set {}={}: not an integer", name, v));
+            bits = uint64_t(0) - *m;  // two's complement of the magnitude (INT64_MIN included)
         } else {
             auto m = v == "u64_max" ? std::optional<uint64_t>(UINT64_MAX) : tcb_detail::parse_uint(v);
             if (!m) return fail_json(1, "arguments", std::format("--set {}={}: not an integer", name, v));
@@ -4860,7 +4869,7 @@ int cmd_bench(const std::filesystem::path& examples, bool json) {
         const IrContract& c_stdio = p_stdio.P.irc.contract;
         const IrContract& c_fs = p_fs.P.irc.contract;
         const IrContract& c_wd = p_wd.P.irc.contract;
-        // ---- (2) stdio capture: Out[0..8] = le64(bits(sum)), Out[8..16] = le64(t1 - t0) == result, stdout == Out[0..16] ----
+        // ---- (2) stdio capture: Out[0..8] = le64(bits(sum)), Out[8..16] = ASCII tag "JOTCLK24", result = t1 - t0, stdout == Out[0..16] ----
         constexpr size_t kSn = 4096;
         std::vector<double> sA(kSn);
         for (size_t i = 0; i < kSn; ++i) sA[i] = 0.25 * double(i % 97) + 1.0 / double(i + 1);
@@ -4880,7 +4889,7 @@ int cmd_bench(const std::filesystem::path& examples, bool json) {
             const std::span<const uint8_t> o(sOut);
             const bool ok = r && r->value.gpr_bits != UINT64_MAX && r->io.stdout_captured.size() == 16 &&
                             std::memcmp(r->io.stdout_captured.data(), sOut.data(), 16) == 0 && le64_at(o, 0) == std::bit_cast<uint64_t>(sref) &&
-                            le64_at(o, 8) == r->value.gpr_bits && r->io.io_ops == 3 && r->io.io_bytes == 16 && r->io.last_error.empty() &&
+                            std::memcmp(sOut.data() + 8, "JOTCLK24", 8) == 0 && r->io.io_ops == 3 && r->io.io_bytes == 16 && r->io.last_error.empty() &&
                             !r->watchdog.tripped;
             check24("stdio capture (stdio + clock)", ok,
                     r ? std::format("result dt={} ns, stdout {} B == Out[0..16] ({}), sum bits {:016x} {} reference, io_ops={} io_bytes={}", r->value.gpr_bits,
@@ -5141,7 +5150,7 @@ int cmd_bench(const std::filesystem::path& examples, bool json) {
                 std::string check;
             };
             const T rows[] = {
-                {"cap_stdio_clock_report", "f64 elements summed (+2 clock, 1 stdio gate call)", double(kSn), ok_s, "Out[0..8] == le64(bits(sum)), stdout 16 B"},
+                {"cap_stdio_clock_report", "f64 elements summed (+2 clock, 1 stdio gate call)", double(kSn), ok_s, "Out[0..8] == le64(bits(sum)), Out[8..16] == ASCII JOTCLK24, stdout 16 B"},
                 {"cap_fs_checksum", "file bytes hashed (fs_read + stdio gate calls)", double(fdata.size()), ok_f, "result == FNV-1a(file)"},
                 {"watchdog_converge_f64", "elements converged (polled Newton)", double(kWt), ok_w,
                  std::format("{} Newton steps, every Out[i]^2 == In[i]", rw ? rw->value.gpr_bits : 0)},

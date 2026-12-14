@@ -2,14 +2,14 @@
 @cap.grant(stdio, clock)
 @axiom spec(N:u64, A:region<f64,N>, Out:region_mut<u8,32>) -> u64 {
   fp.mode(strict_ieee, ftz_daz=off)
-  axiom.grounding(dim: A -> Out, report: Out[0..16] == le64(bits(sum_seq(A))) ++ le64(t1 - t0), oracle: spec(0,A,Out) == t1 - t0)
+  axiom.grounding(dim: A -> Out, report: Out[0..16] == le64(bits(sum_seq(A))) ++ ascii(JOTCLK24), oracle: spec(0,A,Out) == t1 - t0)
   req region.disjoint(A, Out)
   req proof.align(A, 8)
   req proof.align(Out, 8)
   req proof.size(N <= u64_max / 8)
   ensures Out[0..8] == le64(bitcast_u64(fold_seq(i in 0..N, +0.0: acc + A[i])))
-  ensures Out[8..16] == le64(t1 - t0) with t0 == cap.clock_ns() before the sum, t1 == cap.clock_ns() after it
-  ensures stdout == Out[0..16] and result == (cap.stdio_write(Out, 16) == 16 ? t1 - t0 : u64_max)
+  ensures Out[8..16] == le64(3761151429726981962)
+  ensures stdout == Out[0..16] and result == (cap.stdio_write(Out, 16) == 16 ? t1 - t0 : u64_max) with t0 == cap.clock_ns() before the sum, t1 == cap.clock_ns() after it
   ensures writes(Out)
 }
 @topology topo(N, A, Out) {
@@ -32,6 +32,7 @@
   %t1:u64 = cap.clock_ns()
   %dt:u64 = isub(%t1, %t0)
   %bits:u64 = bitcast.f64_u64(%sum)
+  %tag:u64 = const.u64(3761151429726981962)
   wave.for %k = 0 to 8 step 1 unroll(1) {
     proof.terminates(steps = 8)
     proof.affine_bounds(%k + 8 < 32)
@@ -39,7 +40,7 @@
     %v0:u64 = bit.shr(%bits, %sh)
     %b0:u8 = cast.trunc<u8>(%v0)
     store.scalar(Out, %k, %b0)
-    %v1:u64 = bit.shr(%dt, %sh)
+    %v1:u64 = bit.shr(%tag, %sh)
     %b1:u8 = cast.trunc<u8>(%v1)
     store.scalar(Out, %k + 8, %b1)
   }

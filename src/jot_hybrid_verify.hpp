@@ -725,6 +725,7 @@ struct UnitModel {
     std::vector<std::string> size_reqs;  // proof.size(...) arguments
     std::vector<std::string> sealed;     // proof.sealed(...) arguments
     std::string oracle;                  // "spec(0,A,B) == +0.0" (from axiom.grounding)
+    std::vector<std::pair<std::string, std::string>> grounding;  // every axiom.grounding `key: text` argument (Phase 2.4)
     bool wave_ssa = false;               // uop.lower(wave_ssa) vs uop.template(...)
     bool kernel_ctx = false;             // r9 = &abi::KernelCtx (wave_ssa units and KernelCtx-ABI templates)
     std::string uop_template;
@@ -978,6 +979,9 @@ inline UnitModel build_model(const UnitIR& ir) {
         if (auto c = parse_call(s.head); c && c->name == "axiom.grounding") {
             for (const std::string& a : c->args) {
                 if (a.starts_with("oracle:")) M.oracle = std::string(trim(std::string_view(a).substr(7)));
+                if (const size_t colon = a.find(':'); colon != std::string::npos) {
+                    M.grounding.emplace_back(std::string(trim(std::string_view(a).substr(0, colon))), std::string(trim(std::string_view(a).substr(colon + 1))));
+                }
             }
         }
         // Phase 2.3 preconditions (the TCB's verify_ir() enforces their well-formedness; p23::tier1 binds both parses)
@@ -16751,6 +16755,388 @@ inline void ir_cap_ops(const std::vector<Param>& params, const std::vector<Stmt>
     go(body, nullptr);
 }
 
+// ---- Tier 1: contract binding of the capability-specific postconditions --------------------------------------------
+// The generic tiers prove the machine code equal to the @wave SSA (differential runs on identical reference hosts),
+// so a @wave that is self-consistently WRONG against its @axiom would verify unless the capability clauses are bound
+// to the SSA themselves. Every clause shape below is checked structurally / by tree isomorphism (a clause naming one
+// of these shapes that the @wave does not realise is a tier1.p24_contract failure):
+//   * `with t0 == cap.clock_ns() before .., t1 == cap.clock_ns() after ..`: the k-th named reading is the k-th
+//     top-level cap.clock_ns() of @wave ('before' / 'after' its first top-level loop), and no other clock reading exists
+//   * `result == EXPR` where EXPR names a cap.<op>(..) call or a `with` reading: wave.return's value is tree-isomorphic
+//     to EXPR, each cap.<op>(args) bound to the unique @wave call with exactly those arguments (u64_max == 2^64 - 1)
+//   * `stdout == R[a..b]`: every cap.stdio_write(..) of @wave writes exactly R[a..b] (base R, a == 0, length b - a)
+//   * `R[a..a+8] == le64(K)` (K a u64 literal): one wave.for k in 0..8 stores R[a + k] = trunc<u8>(K >> (k << 3))
+//   * grounding `x(k+1) == STEP with x(0) == INIT`: the unique wave.while nested in a loop carries the iterate from INIT
+//     (the enclosing loop's index as i) and yields STEP (x(k) as the carried iterate) plus a counter incremented by
+//     exactly 1; `result == sum(k_i ..)` binds that counter to a zero-initialised outer accumulator returned by @wave,
+//     and `Out[i] == x_i(k_i)` to a store of the final iterate at the outer index.
+inline void contract_bind(const UnitModel& M, TierReport& R) {
+    if (!M.wave) return;
+    const size_t d0 = R.diagnostics.size();
+    size_t bound = 0;
+    auto mismatch = [&](std::string where, std::string msg) { fail(R, "tier1.p24_contract", std::move(where), std::move(msg)); };
+    std::map<std::string, Def, std::less<>> defs;
+    walk(M.wave->body, [&](const Stmt& s, size_t) {
+        if (auto d = parse_def(s.head); d && !d->op.empty()) defs[d->lhs] = *d;
+    });
+    const CfMap cfm = cf_results(M.wave->body);
+    auto def_of = [&](std::string_view v) -> const Def* {
+        auto it = defs.find(trim(v));
+        return it == defs.end() ? nullptr : &it->second;
+    };
+    auto lit = [](std::string_view s) -> std::optional<uint64_t> {  // decimal u64 literal (all 20 digits)
+        s = trim(s);
+        if (s.empty() || s.size() > 20) return std::nullopt;
+        uint64_t v = 0;
+        for (const char c : s) {
+            if (c < '0' || c > '9' || v > (UINT64_MAX - uint64_t(c - '0')) / 10) return std::nullopt;
+            v = v * 10 + uint64_t(c - '0');
+        }
+        return v;
+    };
+    auto value = [&](std::string_view v) -> std::optional<uint64_t> {  // a literal or a const.u64 SSA value
+        if (auto k = lit(v)) return k;
+        const Def* d = def_of(v);
+        if (d && d->op == "const.u64" && d->args.size() == 1) return lit(d->args[0]);
+        return std::nullopt;
+    };
+    // depth-0 split of `text` at `sep` (parentheses / brackets balanced)
+    auto split_top = [](std::string_view text, std::string_view sep) {
+        std::vector<std::string> out;
+        int depth = 0;
+        size_t from = 0;
+        for (size_t i = 0; i < text.size(); ++i) {
+            const char c = text[i];
+            if (c == '(' || c == '[') ++depth;
+            if (c == ')' || c == ']') --depth;
+            if (depth == 0 && text.substr(i, sep.size()) == sep) {
+                out.emplace_back(trim(text.substr(from, i - from)));
+                from = i + sep.size();
+                i = from - 1;
+            }
+        }
+        out.emplace_back(trim(text.substr(from)));
+        return out;
+    };
+    // every capability call of @wave: (SSA result or "" for the statement form, call)
+    std::vector<std::pair<std::string, tcb_detail::Call>> calls;
+    walk(M.wave->body, [&](const Stmt& s, size_t) {
+        if (auto d = parse_def(s.head); d && d->op.starts_with("cap.")) {
+            calls.emplace_back(d->lhs, tcb_detail::Call{d->op, d->args});
+        } else if (s.head.starts_with("cap.")) {
+            if (auto c = parse_call(s.head)) calls.emplace_back(std::string{}, *c);
+        }
+    });
+    std::string ret;
+    for (const Stmt& s : M.wave->body) {
+        if (auto c = parse_call(s.head); c && c->name == "wave.return" && c->args.size() == 1) ret = std::string(trim(c->args[0]));
+    }
+    const auto atoms = iso_atoms(M, "i");
+
+    // ---- `with NAME == cap.<op>() before|after ..` readings ----
+    std::map<std::string, iso::Term, std::less<>> reading;  // SSA value -> its contract name
+    std::set<std::string, std::less<>> reading_names;
+    for (const std::string& e : M.ensures) {
+        const size_t w = e.find(" with ");
+        if (w == std::string::npos) continue;
+        struct Item {
+            std::string name, op;
+            bool before = false;
+        };
+        std::vector<Item> items;
+        for (const std::string& it : split_top(std::string_view(e).substr(w + 6), ", ")) {
+            const size_t eq = it.find(" == cap.");
+            if (eq == std::string::npos) continue;
+            const size_t open = it.find('(', eq), close = it.find(')', eq);
+            if (open == std::string::npos || close == std::string::npos || close != open + 1) continue;  // argument-free readings
+            const std::string_view tail = trim(std::string_view(it).substr(close + 1));
+            if (!tail.starts_with("before") && !tail.starts_with("after")) continue;
+            items.push_back({it.substr(0, eq), it.substr(eq + 4, open - eq - 4), tail.starts_with("before")});
+        }
+        if (items.empty()) continue;
+        const auto& body = M.wave->body;
+        size_t first_loop = body.size();
+        for (size_t j = 0; j < body.size() && first_loop == body.size(); ++j) {
+            if (body[j].head.starts_with("wave.for ") || body[j].head.starts_with("wave.while ")) first_loop = j;
+        }
+        std::map<std::string, size_t, std::less<>> used;  // op -> readings consumed
+        for (const Item& item : items) {
+            std::vector<std::pair<size_t, std::string>> top;  // (statement index, SSA value) of this op at the top level
+            for (size_t j = 0; j < body.size(); ++j) {
+                if (auto d = parse_def(body[j].head); d && d->op == item.op) top.emplace_back(j, d->lhs);
+            }
+            const size_t all = size_t(std::ranges::count_if(calls, [&](const auto& c) { return c.second.name == item.op; }));
+            size_t want = 0;
+            for (const Item& o : items) want += o.op == item.op;
+            const size_t k = used[item.op]++;
+            if (top.size() != want || all != want || k >= top.size() ||
+                (item.before ? top[k].first >= first_loop : (top[k].first <= first_loop || first_loop == body.size()))) {
+                mismatch("@axiom ensures", std::format("'{} == {}() {}': {} top-level / {} total {}() reading(s) in @wave for {} named one(s), or the "
+                                                       "reading is not {} the first top-level loop",
+                                                       item.name, item.op, item.before ? "before" : "after", top.size(), all, item.op, want,
+                                                       item.before ? "before" : "after"));
+                continue;
+            }
+            reading[top[k].second] = iso::leaf(item.name);
+            reading_names.insert(item.name);
+        }
+    }
+    if (!reading.empty() && R.diagnostics.size() == d0) ++bound;
+
+    for (const std::string& e : M.ensures) {
+        std::string_view clause = e;
+        if (const size_t w = clause.find(" with "); w != std::string_view::npos) clause = clause.substr(0, w);
+        if (split_top(clause, " => ").size() == 2) clause = clause.substr(clause.find(" => ") + 4);
+        for (const std::string& c : split_top(clause, " and ")) {
+            // ---- result == EXPR over capability calls / named readings ----
+            if (c.starts_with("result == ")) {
+                std::string expr = c.substr(10);
+                bool names_cap = expr.find("cap.") != std::string::npos;
+                for (const std::string& n : reading_names) {
+                    for (const std::string& t : tcb_detail::ident_tokens(expr)) names_cap = names_cap || t == n;
+                }
+                if (!names_cap) continue;
+                WaveTermCtx C{M, defs, "", "i", "", {}};
+                C.cf = &cfm;
+                C.subst = reading;
+                bool ok = true;
+                for (size_t at = expr.find("cap."); ok && at != std::string::npos; at = expr.find("cap.")) {
+                    const size_t open = expr.find('(', at);
+                    int depth = 0;
+                    size_t close = std::string::npos;
+                    for (size_t q = open; open != std::string::npos && q < expr.size(); ++q) {
+                        if (expr[q] == '(') ++depth;
+                        if (expr[q] == ')' && --depth == 0) {
+                            close = q;
+                            break;
+                        }
+                    }
+                    const auto want = close == std::string::npos ? std::nullopt : parse_call(std::string_view(expr).substr(at, close + 1 - at));
+                    const std::pair<std::string, tcb_detail::Call>* hit = nullptr;
+                    size_t hits = 0;
+                    for (const auto& cc : calls) {
+                        if (!want || cc.first.empty() || cc.second.name != want->name || cc.second.args.size() != want->args.size()) continue;
+                        bool same = true;
+                        for (size_t q = 0; q < cc.second.args.size(); ++q) same = same && trim(cc.second.args[q]) == trim(want->args[q]);
+                        if (same) {
+                            ++hits;
+                            hit = &cc;
+                        }
+                    }
+                    if (hits != 1) {
+                        mismatch("@axiom ensures", std::format("'{}': no unique @wave capability call {}", c,
+                                                               close == std::string::npos ? expr.substr(at) : expr.substr(at, close + 1 - at)));
+                        ok = false;
+                        break;
+                    }
+                    const std::string token = "capv_" + hit->first.substr(1);
+                    C.subst[hit->first] = iso::leaf(token);
+                    expr.replace(at, close + 1 - at, token);
+                }
+                if (!ok) continue;
+                for (size_t at = expr.find("u64_max"); at != std::string::npos; at = expr.find("u64_max", at + 1)) {
+                    const bool l = at > 0 && is_ident_char(expr[at - 1]), r = at + 7 < expr.size() && is_ident_char(expr[at + 7]);
+                    if (!l && !r) expr.replace(at, 7, "18446744073709551615");
+                }
+                const auto want = iso::parse(expr);
+                if (!want || ret.empty()) {
+                    mismatch("@axiom ensures", std::format("'{}': unparsable result expression or no wave.return", c));
+                    continue;
+                }
+                const iso::Term got = wave_term(C, ret);
+                if (iso::canon(got, atoms) != iso::canon(*want, atoms)) {
+                    mismatch("wave.return", std::format("'{}': the returned value {} is not tree-isomorphic to the contract {}", c, iso::show(got),
+                                                        iso::show(*want)));
+                    continue;
+                }
+                ++bound;
+                continue;
+            }
+            // ---- stdout == R[a..b] ----
+            if (c.starts_with("stdout == ") && c.back() == ']') {
+                const std::string_view r = std::string_view(c).substr(10);
+                const size_t lb = r.find('['), dd = r.find("..");
+                if (lb == std::string_view::npos || dd == std::string_view::npos || dd < lb) continue;
+                const std::string region(trim(r.substr(0, lb)));
+                const auto lo = lit(r.substr(lb + 1, dd - lb - 1)), hi = lit(r.substr(dd + 2, r.size() - dd - 3));
+                size_t writes = 0, exact = 0;
+                for (const auto& cc : calls) {
+                    if (cc.second.name != "cap.stdio_write") continue;
+                    ++writes;
+                    const auto len = cc.second.args.size() == 2 ? value(cc.second.args[1]) : std::nullopt;
+                    exact += cc.second.args.size() == 2 && trim(cc.second.args[0]) == region && lo && hi && *lo == 0 && *hi > *lo && len &&
+                             *len == *hi - *lo;
+                }
+                if (writes == 0 || exact != writes) {
+                    mismatch("@wave", std::format("'{}': {} of {} cap.stdio_write(..) call(s) write exactly {}[0..{}]", c, exact, writes, region,
+                                                  hi ? std::to_string(*hi) : std::string("?")));
+                    continue;
+                }
+                ++bound;
+                continue;
+            }
+            // ---- R[a..a+8] == le64(K) ----
+            if (const size_t le = c.find("] == le64("); le != std::string::npos && c.back() == ')') {
+                const auto K = lit(std::string_view(c).substr(le + 10, c.size() - le - 11));
+                const size_t lb = c.find('['), dd = c.find("..");
+                if (!K || lb == std::string::npos || dd == std::string::npos || !(lb < dd && dd < le)) continue;
+                const std::string region(trim(std::string_view(c).substr(0, lb)));
+                const auto lo = lit(std::string_view(c).substr(lb + 1, dd - lb - 1)), hi = lit(std::string_view(c).substr(dd + 2, le - dd - 2));
+                const int pi = M.param_index(region);
+                size_t stores = 0;
+                if (lo && hi && *hi > *lo && *hi - *lo == 8 && pi >= 0 && M.params[size_t(pi)].region && M.params[size_t(pi)].elem_bytes == 1) {
+                    walk(M.wave->body, [&](const Stmt& s, size_t) {
+                        auto l = parse_loop(s.head);
+                        if (!l || !l->generic || !l->iters.empty() || trim(l->lb) != "0" || trim(l->ub) != "8" || trim(l->step) != "1") return;
+                        for (const Stmt& b : s.body) {
+                            auto st = parse_call(b.head, true);
+                            if (!st || st->name != "store.scalar" || st->args.size() != 3 || trim(st->args[0]) != region) continue;
+                            if (trim(st->args[1]) != (*lo == 0 ? l->iv : std::format("{} + {}", l->iv, *lo))) continue;
+                            const Def* t = def_of(st->args[2]);
+                            const Def* sh = t && t->op == "cast.trunc" && t->type == "u8" && t->args.size() == 1 ? def_of(t->args[0]) : nullptr;
+                            const bool shr = sh && sh->op == "bit.shr" && sh->args.size() == 2;
+                            const Def* amt = shr ? def_of(sh->args[1]) : nullptr;
+                            const auto v = shr ? value(sh->args[0]) : std::nullopt;
+                            stores += amt && amt->op == "bit.shl" && amt->args.size() == 2 && trim(amt->args[0]) == l->iv && trim(amt->args[1]) == "3" &&
+                                      v && *v == *K;
+                        }
+                    });
+                }
+                if (stores != 1) {
+                    mismatch("@wave", std::format("'{}': no unique wave.for k in 0..8 storing {}[{}k] = trunc<u8>({} >> (k << 3))", c, region,
+                                                  lo && *lo ? std::format("{} + ", *lo) : std::string{}, *K));
+                    continue;
+                }
+                ++bound;
+            }
+        }
+    }
+
+    // ---- grounding recurrence `x(k+1) == STEP with x(0) == INIT` ----
+    for (const auto& [key, text] : M.grounding) {
+        const size_t open = text.find('('), plus = text.find("+1) == "), w = text.find(" with ");
+        if (open == std::string::npos || plus == std::string::npos || w == std::string::npos || !(open < plus && plus < w)) continue;
+        const std::string x = text.substr(0, open), k = text.substr(open + 1, plus - open - 1);
+        const std::string init_head = std::format(" with {}(0) == ", x);
+        if (x.empty() || k.empty() || text.compare(w, init_head.size(), init_head) != 0) continue;
+        std::string step = text.substr(plus + 7, w - plus - 7);
+        const std::string xk = std::format("{}({})", x, k);
+        for (size_t at = step.find(xk); at != std::string::npos; at = step.find(xk, at + 3)) step.replace(at, xk.size(), "acc");
+        const auto want_step = iso::parse(step), want_init = iso::parse(std::string_view(text).substr(w + init_head.size()));
+        const std::string where = std::format("axiom.grounding({}: ..)", key);
+        if (!want_step || !want_init) {
+            mismatch(where, std::format("unparsable recurrence '{}'", text));
+            continue;
+        }
+        const Stmt* outer = nullptr;
+        const Stmt* inner = nullptr;
+        size_t nested = 0;
+        walk(M.wave->body, [&](const Stmt& s, size_t) {
+            if (!s.head.starts_with("wave.while ") && !s.head.starts_with("wave.for ")) return;
+            for (const Stmt& b : s.body) {
+                if (!b.head.starts_with("wave.while ")) continue;
+                ++nested;
+                outer = &s;
+                inner = &b;
+            }
+        });
+        auto yield_args = [](const Stmt& loop) -> std::vector<std::string> {
+            for (auto it = loop.body.rbegin(); it != loop.body.rend(); ++it) {
+                if (!it->head.starts_with("wave.yield(")) continue;
+                auto y = parse_call(it->head);
+                if (!y) return {};
+                std::vector<std::string> v;
+                for (const std::string& a : y->args) v.emplace_back(trim(a));
+                return v;
+            }
+            return {};
+        };
+        const CfHead ih = inner ? parse_cf_head(inner->head) : CfHead{};
+        const CfHead oh = outer ? parse_cf_head(outer->head) : CfHead{};
+        const std::vector<std::string> iy = inner ? yield_args(*inner) : std::vector<std::string>{};
+        if (nested != 1 || ih.iters.size() != 2 || ih.results.size() != 2 || iy.size() != 2) {
+            mismatch(where, std::format("{} wave.while loop(s) nested in a loop; the recurrence needs exactly one, carrying (iterate, counter)", nested));
+            continue;
+        }
+        std::vector<std::string> ivs;  // candidate outer index values
+        if (auto l = parse_loop(outer->head); l && l->generic) ivs.push_back(l->iv);
+        for (const auto& [v, init] : oh.iters) ivs.push_back(v);
+        std::string iv;
+        size_t xi = 2;
+        for (const std::string& cand : ivs) {
+            for (size_t j = 0; j < 2 && xi == 2; ++j) {
+                const WaveTermCtx C{M, defs, cand, "i", "", {}};
+                if (iso::canon(wave_term(C, ih.iters[j].second), atoms) == iso::canon(*want_init, atoms)) {
+                    xi = j;
+                    iv = cand;
+                }
+            }
+            if (xi != 2) break;
+        }
+        if (xi == 2) {
+            mismatch(inner->head, std::format("no carried value starts at {}(0) == {}", x, iso::show(*want_init)));
+            continue;
+        }
+        WaveTermCtx CS{M, defs, iv, "i", ih.iters[xi].first, {}};
+        CS.cf = &cfm;
+        const iso::Term got_step = wave_term(CS, iy[xi]);
+        if (iso::canon(got_step, atoms) != iso::canon(*want_step, atoms)) {
+            mismatch(inner->head, std::format("yielded iterate {} is not tree-isomorphic to the recurrence {}({}+1) == {}", iso::show(got_step), x, k,
+                                              iso::show(*want_step)));
+            continue;
+        }
+        const size_t ci = 1 - xi;
+        const std::string& kv = ih.iters[ci].first;
+        const Def* inc = def_of(iy[ci]);
+        const bool step1 = inc && inc->op == "iadd" && inc->args.size() == 2 &&
+                           ((trim(inc->args[0]) == kv && value(inc->args[1]) == uint64_t(1)) || (trim(inc->args[1]) == kv && value(inc->args[0]) == uint64_t(1)));
+        if (!step1) {
+            mismatch(inner->head, std::format("the step counter {} is not advanced by exactly iadd({}, 1) per completed step", kv, kv));
+            continue;
+        }
+        std::string extra;
+        if (std::ranges::any_of(M.ensures, [&](const std::string& e) { return e.starts_with(std::format("result == sum({}_i", k)); })) {
+            // the counter starts at an outer accumulator that starts at 0, is yielded back to it and returned
+            const std::vector<std::string> oy = yield_args(*outer);
+            size_t p = oh.iters.size();
+            for (size_t q = 0; q < oh.iters.size(); ++q) {
+                if (oh.iters[q].first == trim(ih.iters[ci].second)) p = q;
+            }
+            const bool ok = p < oh.iters.size() && p < oh.results.size() && p < oy.size() && value(oh.iters[p].second) == uint64_t(0) &&
+                            oy[p] == ih.results[ci].first && ret == oh.results[p].first;
+            if (!ok) {
+                mismatch(outer->head, std::format("result == sum({}_i ..): the counter {} is not a zero-initialised outer accumulator carried "
+                                                  "through every element and returned",
+                                                  k, kv));
+                continue;
+            }
+            extra += std::format("; result == sum({}_i) through the outer accumulator {}", k, oh.iters[p].first);
+        }
+        if (std::ranges::any_of(M.ensures, [&](const std::string& e) { return e.find(std::format("== {}_i({}_i)", x, k)) != std::string::npos; })) {
+            size_t stores = 0;
+            for (const Stmt& b : outer->body) {
+                auto st = parse_call(b.head, true);
+                stores += st && st->name == "store.scalar" && st->args.size() == 3 && trim(st->args[1]) == iv && trim(st->args[2]) == ih.results[xi].first;
+            }
+            if (stores != 1) {
+                mismatch(outer->head, std::format("{} store(s) of the final iterate {} at the outer index {} (want exactly 1)", stores,
+                                                  ih.results[xi].first, iv));
+                continue;
+            }
+            extra += std::format("; the final iterate {} stored once at index {}", ih.results[xi].first, iv);
+        }
+        R.proofs.push_back(std::format("Phase 2.4 recurrence binding: {}({}+1) == {} realised by '{}' ({} from {}({}) == {}, counter +1 per step){}", x, k,
+                                       iso::show(*want_step), inner->head, ih.iters[xi].first, x, 0, iso::show(*want_init), extra));
+        ++R.obligations;
+    }
+    if (bound && R.diagnostics.size() == d0) {
+        R.proofs.push_back(std::format("Phase 2.4 contract binding: {} capability clause(s) (named clock readings, result over cap.<op> calls, "
+                                       "stdout extents, le64 literal tags) bound to the @wave SSA",
+                                       bound));
+        ++R.obligations;
+    }
+}
+
 inline void tier1(const UnitModel& M, std::span<const XInst> X0, TierReport& R) {
     const std::span<const XInst> A = M.xall ? std::span<const XInst>(*M.xall) : X0;
     const size_t d0 = R.diagnostics.size();
@@ -16839,6 +17225,7 @@ inline void tier1(const UnitModel& M, std::span<const XInst> X0, TierReport& R) 
                                        full_sites, polls.size(), S.polls));
         R.obligations += 2;
     }
+    contract_bind(M, R);
 }
 
 // ---- Tier 2 -------------------------------------------------------------------------------------------------------

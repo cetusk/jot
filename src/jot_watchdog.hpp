@@ -11,7 +11,7 @@
 //                 destructor set stop_requested_, notify and join: the supervisor wakes immediately (no
 //                 sleep to run out), is never detached and never outlives the watchdog.
 //   * cancel()    ManualCancel from any thread; trip_quota() QuotaExceeded (capability dispatcher);
-//                 trip_thermal() ThermalTrip (thermal self-monitor).
+//                 trip_thermal() ThermalTrip (thermal self-monitor; WatchdogConfig::max_freq_drop_pct).
 //
 // Cross-OS: standard C++ only (std::thread / std::mutex / std::condition_variable / std::atomic).
 #pragma once
@@ -42,6 +42,10 @@ inline constexpr const char* watchdog_reason_name(WatchdogReason r) noexcept {
 struct WatchdogConfig {
     uint64_t deadline_ms = 0;        // 0: no supervisor thread (cancel() / trip_quota() still work)
     uint64_t check_interval_us = 200;
+    // Thermal self-monitor threshold (PHASE_2_4_SPEC section 3): the largest tolerated drop of the sustained core
+    // frequency below its window-start value, in percent. 0 disables it; a host frequency monitor that observes a
+    // larger drop calls trip_thermal() (ThermalTrip). Clamped to [0, 100] by SupervisoryWatchdog (NaN -> 0).
+    double max_freq_drop_pct = 0.0;
 };
 
 struct WatchdogReport {
@@ -67,6 +71,8 @@ class SupervisoryWatchdog {
 public:
     explicit SupervisoryWatchdog(WatchdogConfig cfg = {}) : cfg_(cfg), start_(std::chrono::steady_clock::now()) {
         cfg_.check_interval_us = std::clamp<uint64_t>(cfg_.check_interval_us, 1, 1'000'000);
+        const double pct = cfg_.max_freq_drop_pct;
+        cfg_.max_freq_drop_pct = pct > 0.0 ? std::min(pct, 100.0) : 0.0;  // also maps NaN to 0 (disabled)
         if (cfg_.deadline_ms > 0) thread_ = std::thread([this] { supervise(); });
     }
     ~SupervisoryWatchdog() { stop(); }

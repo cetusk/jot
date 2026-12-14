@@ -659,7 +659,11 @@ inline std::string decompile(const UnitIR& ir) {
         for (const Directive& d : ir.directives) count(d.body);
     }
     if (!arena_va.empty() || !borrow.empty() || !pow2.empty() || n_bounds) {
-        line(0, "// ---- Phase 2.3 ScopedVaArena contract (enforced per call by ffi_call_wave_generic; proven by JOT-HYBRID/7) ----");
+        // A capability unit (any @cap.grant bit, watchdog-only included) is refused by ffi_call_wave_generic: its region
+        // contract is enforced by the supervised ingress. The proofs are those of the current hybrid verifier schema.
+        line(0, std::format("// ---- Phase 2.3 ScopedVaArena contract (enforced per call by {}; proven by {}) ----",
+                            (granted & kAllCapsMask) != 0 || !cap_used.empty() ? "ffi_call_wave_supervised" : "ffi_call_wave_generic",
+                            kHybridVerifierSchema.substr(0, kHybridVerifierSchema.find(' '))));
         for (const auto& [r, ba] : arena_va) {
             line(0, std::format("//   arena.reserve_va  {}: mutable, base aligned to {} when non-NULL, spans <= {} B; plain aligned memory is accepted, "
                                 "an arena-backed slice must also lie in a live allocation of its ArenaScope generation reserving >= {} B of VA",
@@ -781,7 +785,7 @@ inline std::string decompile(const UnitIR& ir) {
             const Stmt& s = body[si];
             const std::string& h = s.head;
             if (h.starts_with("proof.bounds(") && h.back() == ')') {
-                // Phase 2.3: a computed-index witness <idx> < <len>, proven bit-precisely by JOT-HYBRID/7 Tier 2
+                // Phase 2.3: a computed-index witness <idx> < <len>, proven bit-precisely by the hybrid verifier's Tier 2
                 line(depth, std::format("assert({});  // {}", cppize(h.substr(13, h.size() - 14)), h));
             } else if (h.starts_with("proof.")) {
                 line(depth, "// proof: " + h.substr(6));
@@ -2009,12 +2013,12 @@ inline std::string render_json(const ProjectionReport& r) {
         for (const std::string& x : m.sandbox) sb += (sb.empty() ? "" : ", ") + json_str(x);
         const std::string mc =
             m.mc ? std::format("{{\"cert_granted\": {}, \"cert_used\": {}, \"uses_watchdog\": {}, \"uses_cap_gate\": {}, \"gate_offset\": {}, "
-                               "\"gate_bytes\": {}, \"slot_offset\": {}, \"slot_bytes\": 8, \"code_bytes\": {}, \"gate_calls\": {}, \"gate_op_ids\": [{}], "
+                               "\"gate_bytes\": {}, \"slot_offset\": {}, \"slot_bytes\": {}, \"code_bytes\": {}, \"gate_calls\": {}, \"gate_op_ids\": [{}], "
                                "\"stack_per_gate_call\": {}, \"polls\": {}}}",
                                caps(m.cert_granted), caps(m.cert_used), m.cert_watchdog ? "true" : "false", m.gate ? "true" : "false",
                                m.gate ? std::to_string(m.gate_offset) : std::string("null"), m.gate ? kCapGateBytes : 0u,
-                               m.gate ? std::to_string(m.slot_offset) : std::string("null"), m.code_bytes, m.gate_calls, gate_ops,
-                               8 + kCapGateFrameBytes, m.polls_mc)
+                               m.gate ? std::to_string(m.slot_offset) : std::string("null"), m.gate ? 8u : 0u, m.code_bytes, m.gate_calls,
+                               gate_ops, m.gate ? 8 + kCapGateFrameBytes : 0u, m.polls_mc)
                  : std::string("null");
         kv("phase2_4", std::format("{{\"present\": {}, \"granted\": {}, \"used\": {}, \"unused_grants\": {}, \"unused_note\": {}, "
                                    "\"ops\": [{}], \"ir_io_sites\": {}, \"ir_polls\": {}, \"x86_64\": {}, \"sandbox_policy\": [{}]}}",
