@@ -1,0 +1,65 @@
+@unit watchdog_converge_f64
+@cap.grant(watchdog)
+@axiom spec(N:u64, In:region<f64,N>, Out:region_mut<f64,N>, max_iter:u64, eps:f64) -> u64 {
+  fp.mode(strict_ieee, ftz_daz=off)
+  axiom.grounding(dim: In -> Out, newton: x(k+1) == 0.5 * (x(k) + In[i] / x(k)) with x(0) == In[i] + 1.0, oracle: spec(0,In,Out,max_iter,eps) == 0)
+  req region.disjoint(In, Out)
+  req proof.align(In, 8)
+  req proof.align(Out, 8)
+  req proof.size(N <= 1000000)
+  ensures forall(i in 0..N processed: Out[i] == x_i(k_i)) with k_i == the first k < max_iter such that |x(k+1) - x(k)| <= eps * (1.0 + x(k+1)), else max_iter
+  ensures result == sum(k_i over the processed prefix of In)
+  ensures cap.watchdog_poll() == true stops the Newton loop before its next step and the element loop before its next element
+  ensures writes(Out)
+}
+@topology topo(N, In, Out, max_iter, eps) {
+  tier.residency(In, l1_stream)
+  tier.residency(Out, l1_stream)
+  layout.synthesize(In, contiguous<align=8>)
+  layout.synthesize(Out, contiguous<align=8>)
+  core.pin(pcore, efficiency_class > 0)
+}
+@wave pipe<W=1>(N, In, Out, max_iter, eps) verifies_algebraic(spec) {
+  %z:u64 = const.u64(0)
+  wave.while iter(%i = %z, %tot = %z) -> (%iN, %total) {
+    proof.terminates(max_steps = 1000000)
+    %more:bool = cmp.lt(%i, N)
+    %stop:bool = cap.watchdog_poll()
+    %live:bool = bit.xor(%stop, 1)
+    %go:bool = bit.and(%more, %live)
+    wave.cond(%go)
+    proof.bounds(%i < N)
+    %a:f64 = load.scalar<f64>(In, %i)
+    %one:f64 = const.f64(1.0)
+    %x0:f64 = fadd(%a, %one)
+    wave.while iter(%x = %x0, %k = %tot) -> (%xf, %kf) {
+      proof.terminates(max_steps = max_iter)
+      %q:f64 = fdiv(%a, %x)
+      %s:f64 = fadd(%x, %q)
+      %half:f64 = const.f64(0.5)
+      %xn:f64 = fmul(%s, %half)
+      %d:f64 = fsub(%xn, %x)
+      %ad:f64 = fabs(%d)
+      %ex:f64 = fmul(eps, %xn)
+      %tol:f64 = fadd(%ex, eps)
+      %conv:bool = cmp.le(%ad, %tol)
+      %wd:bool = cap.watchdog_poll()
+      %halt:bool = bit.or(%conv, %wd)
+      %cont:bool = bit.xor(%halt, 1)
+      wave.cond(%cont)
+      %k1:u64 = iadd(%k, 1)
+      wave.yield(%xn, %k1)
+    }
+    proof.bounds(%i < N)
+    store.scalar(Out, %i, %xf)
+    %i1:u64 = iadd(%i, 1)
+    wave.yield(%i1, %kf)
+  }
+  wave.return(%total)
+}
+@silicon[x86_64.avx2_golden_cove] lowers(pipe<W=1>) verifies_hybrid(spec) {
+  abi.reg_graph in(N=>rcx, In=>rdx, Out=>r8, ctx=>r9) out(result=>rax) clobber(rax, rcx, rdx, r8, r9, r10, r11, ymm0..ymm5) preserve(win64_nonvolatile)
+  code.dsb_align(64)
+  uop.lower(wave_ssa)
+  proof.hazard_free(no_syscall, no_rowhammer, no_evex, no_indirect_branch, vzeroupper_before_ret, wx_cfi)
+}

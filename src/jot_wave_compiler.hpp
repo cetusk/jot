@@ -64,6 +64,21 @@
 //     xmm0. Values live across a call are kept in callee-saved registers (scalars) or scratch slots
 //     (256-bit values: the callee's vzeroupper clears every upper lane). compile_wave_unit() returns the
 //     FunctionSpan list certify_unit() verifies.
+//
+// Phase 2.4 (docs/PHASE_2_4_SPEC.md): capability-gated I/O and cooperative watchdog polling.
+//   * every cap.<op>(...) needs its capability in @cap.grant(...) (the compiler refuses to emit an ungranted
+//     operation; the TCB independently re-proves every gate call site: cap.ungranted_op)
+//   * I/O operations (stdio_write / stdio_read / fs_read / fs_write / clock_ns / args_copy) store their arguments
+//     to KernelCtx::cap_args[0..3] ([ctx + 80 + 8*i]: region base pointers, u64 lengths / indices), set
+//     rdx = &KernelCtx, and lower to `mov ecx, <CapOpId>; call rel32 __jot_cap_gate` (result in rax). The call
+//     is modeled exactly like call.direct: it clobbers every Win64 volatile GPR, xmm0..5 and every upper ymm
+//     lane, so values live across it stay in callee-saved registers or [rsp + disp] scratch slots, and the
+//     spill frame keeps rsp 16-byte aligned at the call. The canonical 24-byte __jot_cap_gate
+//     (emit_cap_gate_stub) is appended as the final 64-byte-aligned span of the buffer.
+//   * %stop:bool = cap.watchdog_poll() is a pure load: mov r, [ctx + 64]; mov r, [r]; test; setne; movzx --
+//     no call, no syscall: it works in zero-spill leaf units and spill-frame units alike.
+//   * inside a @module whose @fn helpers use cap.* operations, the KernelCtx pointer travels as a hidden
+//     argument in r10 on every call.direct (r10 must be declared in abi.reg_graph).
 #pragma once
 
 #include "jot_tcb.hpp"  // FunctionSpan, spill-frame / call-graph IR helpers (the TCB never includes this file)
@@ -293,6 +308,9 @@ enum class Op : uint8_t {
     Popcnt, Ctz, Clz, Bswap, Cmp, SelectScalar, FDiv, FSqrt, FAbs, FNeg, Cast, EnumStore,
     // Phase 2.2
     If, Switch, While, Call, DivChk,
+    // Phase 2.4
+    CapCall,       // cap.<io op>(...): uimm = CapOpId; args / arg_region as call.direct (region base pointers or u64)
+    WatchdogPoll,  // cap.watchdog_poll() -> bool
 };
 
 enum class DivK : uint8_t { UDiv, URem, SDiv, SRem };
@@ -432,6 +450,12 @@ struct Program {
     std::vector<FnSig> fns;    // module @fn signatures (fns[i - 1] is function i)
     bool has_calls = false;    // call.direct present
     uint32_t stack_bound = 0;  // @fn proof.stack_bound(B)
+    // Phase 2.4 capabilities
+    uint32_t granted_caps = 0; // @cap.grant(...) of the unit / module (CapBit mask)
+    uint32_t used_caps = 0;    // capabilities of this function's cap.* operations
+    int cap_io_ops = 0;        // cap.* I/O operations (each a `call __jot_cap_gate`)
+    int cap_polls = 0;         // cap.watchdog_poll() operations
+    bool hidden_ctx = false;   // @module: &KernelCtx is passed to / received by @fn helpers in r10
     int param_index(std::string_view n) const {
         for (size_t i = 0; i < params.size(); ++i) {
             if (params[i].name == n) return int(i);
@@ -464,6 +488,7 @@ public:
         }
         parse_axiom(*ax);
         parse_silicon(*si);
+        parse_cap_grant(ir);
         parse_wave_header(w->header);
         parse_fn_sigs(ir);
         parse_body(w->body, "@wave");
@@ -503,6 +528,7 @@ public:
         P.first_ensures = std::format("@fn {}: proof.stack_bound({})", f.name, f.stack_bound);
         P.sig_text = d->header;
         P.dsb_align = entry.dsb_align;
+        P.granted_caps = entry.granted_caps;  // Phase 2.4: @cap.grant(...) is module-wide
         AbiSpec& A = P.abi;
         A.text = std::format("@fn {}: internal convention (rcx, rdx, r8, r9 | xmm0..xmm3 -> rax | xmm0)", f.name);
         A.decl_gprs = entry.abi.decl_gprs;
@@ -857,6 +883,21 @@ private:
         if (void_ret != (P.abi.out_reg < 0)) fail("abi.reg_graph out(...) does not match the @axiom result type");
         if (!void_ret && is_fscalar(P.ret_ty) != P.abi.out_vec) fail("abi.reg_graph out register class mismatch");
         if (!void_ret && P.abi.out_reg != 0) fail("results are returned in rax / xmm0 (Win64)");
+    }
+
+    // Phase 2.4: @cap.grant(none | c1, c2, ...) -> granted capability mask (the TCB's own lattice parser; every
+    // malformed grant fails compilation exactly as verify_ir rejects it).
+    void parse_cap_grant(const UnitIR& ir) {
+        const Directive* c = ir.find("cap.grant");
+        if (!c) return;
+        std::string err;
+        const auto m = tcb_detail::parse_cap_grant(c->header, [&](std::string code, std::string msg) {
+            if (err.empty()) err = std::format("{} ({})", msg, code);
+        });
+        if (!m || c->has_block || !c->target.empty()) {
+            fail(std::format("@cap.grant{}: {}", c->header, err.empty() ? std::string("malformed capability grant") : err));
+        }
+        P.granted_caps = *m;
     }
 
     void parse_wave_header(std::string_view h) {
@@ -1470,6 +1511,12 @@ private:
             parse_call_direct(st(), c->second, std::nullopt);
             return;
         }
+        if (h.starts_with("cap.")) {  // Phase 2.4 statement form (the u64 result is discarded)
+            auto c = split_call(h, false);
+            if (!c) fail(std::format("malformed '{}'", h));
+            parse_cap(st(), c->first, c->second, std::nullopt);
+            return;
+        }
         if (h.starts_with("store.vec<8>(") || h.starts_with("store.vec<4>(") || h.starts_with("store.masked<8>(") ||
             h.starts_with("store.masked<4>(") || h.starts_with("store.scalar(") || h.starts_with("store.scalar<") ||
             h.starts_with("struct.store_field(") || h.starts_with("enum.store(")) {
@@ -1877,6 +1924,8 @@ private:
                               : "#DE-free: divisor == 0 -> fallback (test; jz guard, xor edx, edx)";
         } else if (op == "call.direct") {
             parse_call_direct(s, a, *ty);
+        } else if (op.starts_with("cap.")) {
+            parse_cap(s, op, a, *ty);
         } else if (op.starts_with("cast.zext<") || op.starts_with("cast.sext<") || op.starts_with("cast.trunc<")) {
             expect_args(a, 1, op);
             const size_t lt = op.find('<');
@@ -1927,6 +1976,65 @@ private:
         if (s.op == Op::ConstF64 && s.uimm == 0) v.zero_const = true;
         if (s.op == Op::Splat && s.args[0].k == Operand::K::Val && P.values[size_t(s.args[0].id)].zero_const) v.zero_const = true;
         if (s.op == Op::MaskAllTrue) v.ones_const = true;
+    }
+
+    // Phase 2.4: cap.<op>(...). Argument kinds: 'R' a region parameter (its base pointer; any element type, the
+    // lengths are byte counts), 'W' a region_mut parameter (the host writes into it), 'u' a u64 operand. The
+    // operation's capability must be granted by @cap.grant(...): the compiler never emits an ungranted call.
+    void parse_cap(SStmt& s, std::string_view op, const std::vector<std::string>& a, std::optional<Ty> result) {
+        struct Sig {
+            std::string_view name;
+            uint32_t id;    // CapOpId (0: cap.watchdog_poll, no gate call)
+            uint32_t bit;   // required CapBit
+            std::string_view args;
+        };
+        static constexpr Sig kSigs[] = {
+            {"cap.stdio_write", kOpStdioWrite, kCapStdio, "Ru"}, {"cap.stdio_read", kOpStdioRead, kCapStdio, "Wu"},
+            {"cap.fs_read", kOpFsRead, kCapFsRead, "RuWu"},      {"cap.fs_write", kOpFsWrite, kCapFsWrite, "RuRu"},
+            {"cap.clock_ns", kOpClockNs, kCapClock, ""},          {"cap.args_copy", kOpArgsCopy, kCapArgs, "uWu"},
+            {"cap.watchdog_poll", 0, kCapWatchdog, ""},
+        };
+        const Sig* sig = nullptr;
+        for (const Sig& x : kSigs) {
+            if (x.name == op) sig = &x;
+        }
+        if (!sig) fail(std::format("unknown capability operation '{}' (cap.ungranted_op)", op));
+        if (a.size() != sig->args.size()) fail(std::format("{} takes exactly {} argument(s)", op, sig->args.size()));
+        if ((sig->bit & P.granted_caps) == 0) {
+            fail(std::format("{} requires @cap.grant({}), the unit grants @cap.grant({}) (cap.ungranted_op)", op, cap_mask_text(sig->bit),
+                             cap_mask_text(P.granted_caps)));
+        }
+        P.used_caps |= sig->bit;
+        if (sig->id == 0) {
+            if (!result || *result != Ty::Bool) fail(std::format("{} defines a bool (%stop:bool = {}())", op, op));
+            s.op = Op::WatchdogPoll;
+            ++P.cap_polls;
+            s.obligation = std::format("@cap.grant({}): cap.watchdog_poll = (*KernelCtx::watchdog_flag != 0) -- two loads, no call, "
+                                       "no syscall (SupervisoryWatchdog trip flag, never null)",
+                                       cap_mask_text(P.granted_caps));
+            return;
+        }
+        if (result && *result != Ty::U64) fail(std::format("{} returns u64, declared {}", op, ty_name(*result)));
+        s.op = Op::CapCall;
+        s.uimm = sig->id;
+        ++P.cap_io_ops;
+        for (size_t i = 0; i < a.size(); ++i) {
+            const char k = sig->args[i];
+            if (k == 'u') {
+                s.args.push_back(typed(a[i], Ty::U64, op));
+                s.arg_region.push_back(0);
+                continue;
+            }
+            const int pi = region(a[i]);
+            if (k == 'W' && !P.params[size_t(pi)].mut) {
+                fail(std::format("{}: region '{}' is written by the host and must be region_mut", op, trim(a[i])));
+            }
+            s.args.push_back(Operand{Operand::K::Param, pi});
+            s.arg_region.push_back(1);
+        }
+        s.obligation = std::format("@cap.grant({}): {} -> KernelCtx.cap_args[0..{}), rdx = &KernelCtx, mov ecx, {} ; call __jot_cap_gate "
+                                   "(sealed 24-byte gate; host re-checks permission, quota, region bounds and sandbox)",
+                                   cap_mask_text(P.granted_caps), op, a.size(), sig->id);
     }
 
     // call.direct(<fn>, a0, a1, ...): a @fn of this @module. Scalar arguments are typed exactly by the
@@ -2140,6 +2248,8 @@ enum class MOp : uint8_t {
                  // of rax / rdx (+ the INT_MIN scratch, signed); sub: signed; l: 64-bit; label: skip (fallback path)
     SpillLoad,   // def <- [rsp + 16*X + imm]; sub: 0 GPR (8 B), 1 scalar f32 / f64 (8 B, vmovsd), 2 YMM (32 B, vmovups)
     SpillStore,  // [rsp + 16*X + imm] <- u0; sub as SpillLoad
+    // Phase 2.4
+    CapCall,     // `mov ecx, imm ; call __jot_cap_gate` (imm = CapOpId); ex: rdx = &KernelCtx; def: fixed rax result
 };
 
 enum class ExtK : uint8_t { ZX8, SX8, ZX16, SX16, ZX32, SX32, Q64 };
@@ -2228,9 +2338,10 @@ public:
             e.defs_extra.push_back(f);
             return f;
         };
-        int fctx = -1, frod = -1;
+        int fctx = -1, frod = -1, fhid = -1;
         if (P.abi.ctx_reg >= 0) fctx = fixed_gpr(P.abi.ctx_reg);
         if (P.abi.rodata_reg >= 0) frod = fixed_gpr(P.abi.rodata_reg);
+        if (P.is_fn && P.hidden_ctx) fhid = fixed_gpr(x64::R10);  // Phase 2.4: &KernelCtx of the caller (hidden r10)
         std::vector<int> fparam(P.params.size(), -1);
         for (size_t i = 0; i < P.params.size(); ++i) {
             if (P.params[i].in_reg >= 0) {
@@ -2248,6 +2359,9 @@ public:
         if (frod >= 0) rodata = mov_from(frod);
         ctx_fixed = fctx;
         rodata_fixed = frod;
+        // Phase 2.4: the KernelCtx capability operations address (never `ctx` inside a @fn: its parameters are
+        // registers, not KernelCtx slots, so no parameter is ever folded or rematerialized from it).
+        cap_ctx_ = fhid >= 0 ? mov_from(fhid) : ctx;
         for (size_t i = 0; i < P.params.size(); ++i) {
             const WParam& wp = P.params[i];
             if (!wp.used) continue;
@@ -2306,6 +2420,7 @@ private:
     int ret_vreg_ = -1;
     std::vector<int>* yield_sink_ = nullptr;  // wave.while body / wave.if / wave.switch arm: where wave.yield goes
     std::map<std::pair<int, int>, int> stride_cse_;  // Phase 2.3: (index vreg, m) -> lea-scaled vreg of the current run
+    int cap_ctx_ = -1;  // Phase 2.4: &KernelCtx for cap.* operations (entry: ctx; @fn: the hidden r10 argument)
 
     struct Copy {
         int iv_val = -1;
@@ -2481,7 +2596,7 @@ private:
     void stride_cse_kill(const MInst& m) {
         switch (m.op) {
             case MOp::Entry: case MOp::Label: case MOp::Jmp: case MOp::Jcc: case MOp::Ret: case MOp::LoopMark:
-            case MOp::Call: case MOp::DivGuard:
+            case MOp::Call: case MOp::DivGuard: case MOp::CapCall:
                 stride_cse_.clear();
                 return;
             default: break;
@@ -2544,6 +2659,8 @@ private:
                     for (const Operand& o : us.args) uses_here |= o.is_val(ld.dst);
                     if (!uses_here) break;
                 }
+                // Phase 2.4: the host may write any region_mut during a capability call: never fold across it
+                if (us.op == Op::CapCall) break;
                 bool found = false;
                 for (size_t k = 0; k < us.args.size(); ++k) found |= us.args[k].is_val(ld.dst);
                 if (!found) {
@@ -3356,6 +3473,11 @@ private:
                     else if (is_fscalar(f.params[i].ty)) moves.emplace_back(vec_of(o), nf++);
                     else moves.emplace_back(gpr_of(o), -1 - kArgG[ng++]);
                 }
+                // Phase 2.4: a @module whose helpers use cap.* operations hands &KernelCtx down in r10.
+                if (P.hidden_ctx) {
+                    if (cap_ctx_ < 0) fail("internal: hidden KernelCtx argument without a KernelCtx");
+                    moves.emplace_back(cap_ctx_, -1 - int(x64::R10));
+                }
                 MInst m{.op = MOp::Call, .imm = s.callee};
                 for (const auto& [src, reg] : moves) {
                     const bool vec = reg >= 0;
@@ -3374,6 +3496,53 @@ private:
                 }
                 emit(std::move(m));
                 if (s.dst >= 0) def_g(mov_from(res));
+                return;
+            }
+            case Op::CapCall: {
+                // [ctx + 80 + 8*i] <- argument i (region base pointer / u64) ; rdx = &KernelCtx ;
+                // mov ecx, <CapOpId> ; call __jot_cap_gate ; result in rax. The call clobbers every Win64 volatile
+                // register (allocator: exactly like call.direct), so live values survive in callee-saved
+                // registers or [rsp + disp] scratch slots.
+                if (cap_ctx_ < 0) fail(std::format("{}: capability operations need the KernelCtx (abi.reg_graph in(ctx=>r9))", s.text));
+                for (size_t i = 0; i < s.args.size(); ++i) {
+                    const int v = s.arg_region[i] ? region_base(s.args[i].id) : gpr_of(s.args[i]);
+                    MInst st{.op = MOp::StoreQ};
+                    st.u[0] = v;
+                    st.has_mem = true;
+                    st.m = MMem{cap_ctx_, -1, 1, abi::kCtxCapArgsOffset + 8 * int32_t(i)};
+                    emit(std::move(st));
+                }
+                const int rdx = new_vreg(false);
+                vregs[size_t(rdx)].fixed = x64::RDX;
+                copy_into(rdx, cap_ctx_);
+                const int res = new_vreg(false);
+                vregs[size_t(res)].fixed = x64::RAX;
+                MInst m{.op = MOp::CapCall, .def = res, .imm = int64_t(s.uimm)};
+                m.ex.push_back(rdx);
+                emit(std::move(m));
+                if (s.dst >= 0) def_g(mov_from(res));
+                return;
+            }
+            case Op::WatchdogPoll: {
+                // p = [ctx + 64] (KernelCtx::watchdog_flag, immutable for the call) ; v = [p] ; test v, v ;
+                // setne d8 ; movzx d, d8 -- a canonical 0 / 1 bool, re-read on every poll.
+                if (cap_ctx_ < 0) fail(std::format("{}: cap.watchdog_poll() needs the KernelCtx (abi.reg_graph in(ctx=>r9))", s.text));
+                const int p = new_vreg(false);
+                MInst lp{.op = MOp::LoadQ, .def = p};
+                lp.has_mem = true;
+                lp.m = MMem{cap_ctx_, -1, 1, abi::kCtxWatchdogFlagOffset};
+                emit(std::move(lp));
+                if (cap_ctx_ == ctx) set_remat(p, Remat::CtxQword, abi::kCtxWatchdogFlagOffset);
+                const int v = new_vreg(false);
+                MInst lv{.op = MOp::LoadQ, .def = v};
+                lv.has_mem = true;
+                lv.m = MMem{p, -1, 1, 0};
+                emit(std::move(lv));
+                const int d = new_vreg(false);
+                test(v);
+                setcc(Cond::NZ, d);
+                ext(d, ExtK::ZX8);
+                def_g(d);
                 return;
             }
             case Op::DivChk: {
@@ -4252,9 +4421,10 @@ private:
             for (size_t i = end; i-- > starts[b];) {
                 const MInst& m = L.code[i];
                 const bool is_copy = m.op == MOp::Mov || m.op == MOp::VCopy;
-                if (m.op == MOp::Call) {
+                if (m.op == MOp::Call || m.op == MOp::CapCall) {
                     // Win64 call clobbers: every volatile GPR / xmm0..5, and the upper 128 bits of every ymm
-                    // (the callee's vzeroupper). Values live across the call avoid them.
+                    // (the callee's vzeroupper; the host dispatcher behind __jot_cap_gate is a Win64 function).
+                    // Values live across the call avoid them.
                     for (int c = 0; c < 2; ++c) {
                         live[size_t(c)].each([&](int k) {
                             const int v = global_[size_t(c)][size_t(k)];
@@ -4581,7 +4751,7 @@ private:
             if (cls(int(v))) used_v |= uint16_t(1u << phys[v]);
             else used_g |= uint16_t(1u << phys[v]);
         }
-        has_call = std::any_of(L.code.begin(), L.code.end(), [](const MInst& m) { return m.op == MOp::Call; });
+        has_call = std::any_of(L.code.begin(), L.code.end(), [](const MInst& m) { return m.op == MOp::Call || m.op == MOp::CapCall; });
         const uint32_t slots = (slot_bytes + 7u) & ~7u;
         if (A.spill_auto) {
             save_gprs = uint16_t(used_g & kSpillSavableGprs);
@@ -4876,6 +5046,8 @@ inline abi::KernelAbi resolve_abi(const Program& P) {
     // Phase 2.2: spill-frame units and modules are only reachable through the generic gate (the gated
     // leaf ABIs reject any certificate with a frame, a call graph or more than one function).
     if (P.abi.spill || P.abi.call_graph || !P.fns.empty()) return abi::KernelAbi::WaveGeneric;
+    // Phase 2.4: capability units are entered through ffi_call_wave_supervised (WaveGeneric) only.
+    if (P.granted_caps != 0) return abi::KernelAbi::WaveGeneric;
     std::string sig, regs;
     for (size_t i = 0; i < P.params.size(); ++i) {
         const WParam& w = P.params[i];
@@ -4934,7 +5106,8 @@ inline const char* vpint_name(uint8_t map, uint8_t opc) {
 // canonical epilogue at Ret (jot_tcb.hpp verify_spill_frame), [rsp + 16X + off] slot moves, direct calls
 // to `fn_labels[callee]` and the TCB's guarded div / idiv idioms.
 inline void emit_function(CodeBuffer& b, const Program& P, Lowerer& L, const Allocator& RA,
-                          const std::vector<CodeBuffer::Label>& fn_labels, std::vector<RegimeLoop>& loops) {
+                          const std::vector<CodeBuffer::Label>& fn_labels, std::vector<RegimeLoop>& loops,
+                          const CodeBuffer::Label* cap_gate = nullptr) {
     using namespace x64;
     Asm a(b);
     std::vector<CodeBuffer::Label> labels;
@@ -4991,6 +5164,12 @@ inline void emit_function(CodeBuffer& b, const Program& P, Lowerer& L, const All
             case MOp::Call:
                 if (m.imm < 1 || size_t(m.imm) >= fn_labels.size()) fail("internal: call.direct target out of range");
                 a.call_rel32(fn_labels[size_t(m.imm)]);
+                break;
+            case MOp::CapCall:  // Phase 2.4: `mov ecx, <CapOpId>` (B9 id) immediately followed by `call rel32 __jot_cap_gate`
+                if (!cap_gate) fail("internal: capability call without a __jot_cap_gate");
+                if (R(m.def) != RAX || m.ex.size() != 1 || R(m.ex[0]) != RDX) fail("internal: capability call registers (rdx = ctx, rax = result)");
+                if (m.imm < int64_t(kCapOpMin) || m.imm > int64_t(kCapOpMax)) fail("internal: capability operation id out of range");
+                emit_cap_call(a, *cap_gate, uint32_t(m.imm));
                 break;
             case MOp::DivGuard:
                 if (R(m.u[0]) != RAX) fail("internal: guarded division dividend not in rax");
@@ -5211,6 +5390,9 @@ struct FnStats {
     uint32_t depth = 0;            // worst-case call depth below this function
     std::vector<int> callees;      // direct callees (1-based @fn indices)
     std::string ra_summary;
+    // Phase 2.4
+    uint32_t cap_calls = 0;        // `call __jot_cap_gate` sites (after unrolling)
+    uint32_t watchdog_polls = 0;   // cap.watchdog_poll() statements
 };
 
 }  // namespace wave
@@ -5223,6 +5405,14 @@ struct CompiledUnit {
     std::vector<wave::FnStats> fns;
     uint32_t call_depth = 0;             // worst-case call depth from the entry
     uint32_t call_stack_bytes = 0;       // worst-case stack below the entry's return address
+    // Phase 2.4 capability facts (the TCB re-derives every one of them from the bytes)
+    uint32_t granted_caps = 0;           // @cap.grant(...)
+    uint32_t used_caps = 0;              // I/O capabilities of the emitted gate call sites (= JOT-CERT/6 used_caps)
+    bool uses_watchdog = false;          // @cap.grant(.. watchdog ..) (= JOT-CERT/6 uses_watchdog)
+    bool uses_cap_gate = false;          // the buffer ends with the canonical 24-byte __jot_cap_gate span
+    uint32_t cap_gate_offset = 0;        // its 64-byte-aligned offset (0 without a gate)
+    uint32_t cap_calls = 0;              // `mov ecx, <op>; call __jot_cap_gate` sites in the whole buffer
+    uint32_t watchdog_polls = 0;         // cap.watchdog_poll() statements of the unit / module
 };
 
 inline std::expected<CompiledUnit, std::string> compile_wave_unit(const UnitIR& ir) {
@@ -5244,6 +5434,36 @@ inline std::expected<CompiledUnit, std::string> compile_wave_unit(const UnitIR& 
         if (any_call && !E.abi.call_graph) wave::fail("call.direct requires abi.call_graph(max_depth = D, max_stack_bytes = S, acyclic = true)");
         if (E.has_calls && !E.abi.spill) {
             wave::fail("call.direct in the entry unit requires abi.spill_frame (the call needs a 16-byte aligned rsp)");
+        }
+        // ---- Phase 2.4: capability operations ----------------------------------------------------------
+        uint32_t used_caps = 0;
+        int cap_io = 0;
+        bool fn_caps = false;
+        for (size_t i = 0; i < progs.size(); ++i) {
+            used_caps |= progs[i]->used_caps;
+            cap_io += progs[i]->cap_io_ops;
+            fn_caps = fn_caps || (i > 0 && (progs[i]->cap_io_ops > 0 || progs[i]->cap_polls > 0));
+        }
+        if ((used_caps & ~E.granted_caps) != 0) {
+            wave::fail(std::format("cap.ungranted_op: the unit uses @cap.grant({}) operations but grants only @cap.grant({})",
+                                   cap_mask_text(used_caps), cap_mask_text(E.granted_caps)));
+        }
+        if ((E.cap_io_ops > 0 || E.cap_polls > 0 || fn_caps) && E.abi.ctx_reg < 0) {
+            wave::fail("cap.* operations address the KernelCtx: abi.reg_graph must bind in(ctx=>r9)");
+        }
+        if (E.cap_io_ops > 0 && !E.abi.spill) {
+            wave::fail("cap.* I/O operations call __jot_cap_gate and require abi.spill_frame (16-byte aligned rsp at the call)");
+        }
+        constexpr uint16_t kCapCallRegs = uint16_t((1u << x64::RAX) | (1u << x64::RCX) | (1u << x64::RDX));
+        if (cap_io > 0 && (E.abi.decl_gprs & kCapCallRegs) != kCapCallRegs) {
+            wave::fail("cap.* I/O operations use rax (result), rcx (operation id) and rdx (&KernelCtx): declare them in abi.reg_graph");
+        }
+        if (fn_caps) {
+            // @fn helpers have no KernelCtx of their own: every call.direct of the module passes it in r10.
+            if ((E.abi.decl_gprs & (1u << x64::R10)) == 0) {
+                wave::fail("@fn helpers with cap.* operations receive &KernelCtx in r10: declare r10 in abi.reg_graph");
+            }
+            for (auto& p : progs) p->hidden_ctx = true;
         }
         std::vector<std::unique_ptr<wave::Lowerer>> lows;
         std::vector<std::unique_ptr<wave::Allocator>> ras;
@@ -5278,8 +5498,12 @@ inline std::expected<CompiledUnit, std::string> compile_wave_unit(const UnitIR& 
                 if (m.op == wave::MOp::Call && std::find(f.callees.begin(), f.callees.end(), int(m.imm)) == f.callees.end()) {
                     f.callees.push_back(int(m.imm));
                 }
+                if (m.op == wave::MOp::CapCall) ++f.cap_calls;
             }
+            f.watchdog_polls = uint32_t(progs[i]->cap_polls);
         }
+        uint32_t cap_calls = 0;
+        for (const wave::FnStats& f : st) cap_calls += f.cap_calls;
         std::vector<uint8_t> color(progs.size(), 0);
         auto dfs = [&](auto&& self, size_t i) -> void {
             color[i] = 1;
@@ -5289,6 +5513,10 @@ inline std::expected<CompiledUnit, std::string> compile_wave_unit(const UnitIR& 
                 if (color[size_t(j)] == 0) self(self, size_t(j));
                 smax = std::max<uint64_t>(smax, 8u + st[size_t(j)].stack_bytes);
                 dmax = std::max<uint64_t>(dmax, 1u + st[size_t(j)].depth);
+            }
+            if (st[i].cap_calls > 0) {  // Phase 2.4: the gate is a callee (return address + its 40 B frame)
+                smax = std::max<uint64_t>(smax, 8u + kCapGateFrameBytes);
+                dmax = std::max<uint64_t>(dmax, 1u);
             }
             st[i].stack_bytes = uint32_t(std::min<uint64_t>(ras[i]->stack_bytes() + smax, UINT32_MAX));
             st[i].depth = uint32_t(dmax);
@@ -5318,6 +5546,9 @@ inline std::expected<CompiledUnit, std::string> compile_wave_unit(const UnitIR& 
         fn_labels.push_back(b.new_label());  // index 0: the entry (never a call target)
         for (size_t i = 1; i < progs.size(); ++i) fn_labels.push_back(b.new_label());
         std::vector<RegimeLoop> loops;
+        const bool gate = cap_calls > 0;  // Phase 2.4: emitted only when a capability call site exists
+        std::optional<CodeBuffer::Label> gate_label;
+        if (gate) gate_label = b.new_label();
         for (size_t i = 0; i < progs.size(); ++i) {
             if (i > 0) {
                 b.context(std::format("@module: @fn {} entry", st[i].name), "code.align(64): canonical multi-byte nop padding between functions");
@@ -5325,8 +5556,15 @@ inline std::expected<CompiledUnit, std::string> compile_wave_unit(const UnitIR& 
             }
             st[i].offset = uint32_t(b.bytes.size());
             b.bind(fn_labels[i]);
-            wave::emit_function(b, *progs[i], *lows[i], *ras[i], fn_labels, loops);
+            wave::emit_function(b, *progs[i], *lows[i], *ras[i], fn_labels, loops, gate_label ? &*gate_label : nullptr);
             st[i].size = uint32_t(b.bytes.size()) - st[i].offset;
+        }
+        uint32_t gate_offset = 0;
+        if (gate) {
+            b.context(std::format("@cap.grant({}): __jot_cap_gate", cap_mask_text(E.granted_caps)),
+                      "code.align(64): canonical multi-byte nop padding before the sealed capability gate (final span)");
+            gate_offset = emit_cap_gate_stub(b, *gate_label);
+            if (uint64_t(gate_offset) + kCapGateBytes != b.bytes.size()) wave::fail("internal: __jot_cap_gate is not the final span");
         }
         b.finalize();
         CompiledUnit u;
@@ -5344,7 +5582,7 @@ inline std::expected<CompiledUnit, std::string> compile_wave_unit(const UnitIR& 
         k.regime_plan.clear();
         k.ra_summary = ras[0]->ra_summary;
         for (size_t i = 1; i < progs.size(); ++i) k.ra_summary += std::format("; @fn {}: {}", st[i].name, st[i].ra_summary);
-        if (module || E.abi.call_graph) {
+        if (module || E.abi.call_graph || gate) {
             const wave::AbiSpec& A = E.abi;
             u.fn_spans.push_back(FunctionSpan{E.unit, 0, st[0].size, A.spill, A.spill_auto, A.max_scratch,
                                               A.save_gprs, A.save_xmms});
@@ -5352,9 +5590,18 @@ inline std::expected<CompiledUnit, std::string> compile_wave_unit(const UnitIR& 
                 u.fn_spans.push_back(FunctionSpan{st[i].name, st[i].offset, st[i].size, true, true,
                                                   fn_span_max_scratch(st[i].stack_bound), 0, 0});
             }
+            // Phase 2.4: the sealed gate is the final span (verified byte-for-byte, never decoded as user code).
+            if (gate) u.fn_spans.push_back(FunctionSpan{std::string(kCapGateSpanName), gate_offset, kCapGateBytes, false, false, 0, 0, 0});
         }
         u.call_depth = st[0].depth;
         u.call_stack_bytes = st[0].stack_bytes;
+        u.granted_caps = E.granted_caps;
+        u.used_caps = used_caps & kIoCapsMask;  // cap.watchdog_poll is a plain load (watchdog_polls), not a gate site
+        u.uses_watchdog = (E.granted_caps & kCapWatchdog) != 0;
+        u.uses_cap_gate = gate;
+        u.cap_gate_offset = gate_offset;
+        u.cap_calls = cap_calls;
+        for (const wave::FnStats& f : st) u.watchdog_polls += f.watchdog_polls;
         u.fns = std::move(st);
         return u;
     } catch (const std::exception& e) {

@@ -1,0 +1,58 @@
+@unit cap_stdio_clock_report
+@cap.grant(stdio, clock)
+@axiom spec(N:u64, A:region<f64,N>, Out:region_mut<u8,32>) -> u64 {
+  fp.mode(strict_ieee, ftz_daz=off)
+  axiom.grounding(dim: A -> Out, report: Out[0..16] == le64(bits(sum_seq(A))) ++ le64(t1 - t0), oracle: spec(0,A,Out) == t1 - t0)
+  req region.disjoint(A, Out)
+  req proof.align(A, 8)
+  req proof.align(Out, 8)
+  req proof.size(N <= u64_max / 8)
+  ensures Out[0..8] == le64(bitcast_u64(fold_seq(i in 0..N, +0.0: acc + A[i])))
+  ensures Out[8..16] == le64(t1 - t0) with t0 == cap.clock_ns() before the sum, t1 == cap.clock_ns() after it
+  ensures stdout == Out[0..16] and result == (cap.stdio_write(Out, 16) == 16 ? t1 - t0 : u64_max)
+  ensures writes(Out)
+}
+@topology topo(N, A, Out) {
+  tier.residency(A, l1_stream)
+  tier.residency(Out, l1_hot)
+  layout.synthesize(A, contiguous<align=8>)
+  layout.synthesize(Out, contiguous<align=8>)
+  core.pin(pcore, efficiency_class > 0)
+}
+@wave pipe<W=1>(N, A, Out) verifies_algebraic(spec) {
+  %t0:u64 = cap.clock_ns()
+  %z:f64 = const.f64(0.0)
+  wave.for %i = 0 to N step 1 unroll(1) iter(%s = %z) -> (%sum) {
+    proof.terminates(steps = N)
+    proof.affine_bounds(%i < N)
+    %x:f64 = load.scalar<f64>(A, %i)
+    %s1:f64 = fadd(%s, %x)
+    wave.yield(%s1)
+  }
+  %t1:u64 = cap.clock_ns()
+  %dt:u64 = isub(%t1, %t0)
+  %bits:u64 = bitcast.f64_u64(%sum)
+  wave.for %k = 0 to 8 step 1 unroll(1) {
+    proof.terminates(steps = 8)
+    proof.affine_bounds(%k + 8 < 32)
+    %sh:u64 = bit.shl(%k, 3)
+    %v0:u64 = bit.shr(%bits, %sh)
+    %b0:u8 = cast.trunc<u8>(%v0)
+    store.scalar(Out, %k, %b0)
+    %v1:u64 = bit.shr(%dt, %sh)
+    %b1:u8 = cast.trunc<u8>(%v1)
+    store.scalar(Out, %k + 8, %b1)
+  }
+  %n:u64 = cap.stdio_write(Out, 16)
+  %ok:bool = cmp.eq(%n, 16)
+  %fail:u64 = const.u64(18446744073709551615)
+  %r:u64 = select.scalar(%ok, %dt, %fail)
+  wave.return(%r)
+}
+@silicon[x86_64.avx2_golden_cove] lowers(pipe<W=1>) verifies_hybrid(spec) {
+  abi.reg_graph in(N=>rcx, A=>rdx, Out=>r8, ctx=>r9) out(result=>rax) clobber(rax, rcx, rdx, r8, r9, r10, r11, ymm0..ymm5) save(rbx, rsi, rdi, r12, r13, r14, r15, ymm6..ymm15) preserve(win64_nonvolatile)
+  abi.spill_frame(auto, max_scratch=64)
+  code.dsb_align(64)
+  uop.lower(wave_ssa)
+  proof.hazard_free(no_syscall, no_rowhammer, no_evex, no_indirect_branch, vzeroupper_before_ret, wx_cfi)
+}
