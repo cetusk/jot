@@ -60,6 +60,15 @@
 //     graph must be acyclic (cfi.call_cycle), depth <= D (abi.call_depth_exceeded) and worst-case stack
 //     stack[i] = frame_bytes[i] + 8*P_i + max_{i->j}(8 + stack[j]) <= min(S, 4096) (abi.stack_bound_exceeded).
 //     Without abi.call_graph, E8 stays abi.call.
+//
+// Phase 2.3 (PHASE_2_3_SPEC.md section 2.1) @axiom preconditions, bound into the contract MAC and
+// enforced per call by ffi_call_wave_generic:
+//   * req arena.reserve_va(<region_mut>, max_bytes = <B>, align = <A>): 64 <= B <= 2^30, B % sizeof(T) == 0,
+//     A a power of two in [alignof(T), 4096], at most once per region (ir.arena_invalid)
+//   * req proof.borrow(<region>, shared|exclusive): exclusive needs region_mut (ir.borrow_invalid); one
+//     declaration per region (duplicate / contradictory: ir.borrow_conflict)
+//   * req proof.pow2(<u64 parameter>), at most once per parameter (ir.pow2_invalid)
+//   * proof.bounds(<idx> < <len>) in @wave / @fn bodies: same well-formedness as proof.affine_bounds (ir.bounds)
 #pragma once
 
 #include "jot_ir.hpp"
@@ -159,6 +168,22 @@ struct IrContract {
     };
     std::vector<IrFnSpec> fns;       // in directive order (== FunctionSpan order 1..n)
     size_t while_loops = 0;          // number of wave.while loops in @wave
+    // ---- Phase 2.3: arena / borrow / pow2 preconditions (enforced by ffi_call_wave_generic) ----------
+    struct ArenaReq {                // req arena.reserve_va(<region_mut>, max_bytes = B, align = A)
+        uint8_t param_index = 0;
+        uint64_t max_bytes = 0;      // 64 <= B <= 2^30, B % elem_size == 0
+        uint32_t align = 0;          // power of two in [alignof(T), 4096]
+        friend bool operator==(const ArenaReq&, const ArenaReq&) = default;
+    };
+    struct BorrowReq {               // req proof.borrow(<region>, shared|exclusive)
+        uint8_t param_index = 0;
+        bool exclusive = false;      // exclusive: region_mut, byte-disjoint from every other region argument
+        friend bool operator==(const BorrowReq&, const BorrowReq&) = default;
+    };
+    std::vector<ArenaReq> arena_reqs;    // declaration order
+    std::vector<BorrowReq> borrow_reqs;  // declaration order
+    std::vector<uint8_t> pow2_params;    // req proof.pow2(<u64 parameter>): parameter indices, declaration order
+    size_t bounds_witnesses = 0;         // proof.bounds(<idx> < <len>) witnesses in @wave
     // Process-private authenticator (HMAC-SHA256 under a per-process random key) over every field
     // ffi_call_wave_generic trusts. Minted only by verify_ir() for a contract that passed; a copied
     // contract whose params / disjoint_pairs / ... were edited carries no valid contract_mac.
@@ -286,6 +311,21 @@ inline void absorb_contract(Sha256& h, const IrContract& c) {
             h.update_u8(uint8_t(p.scalar));
         }
     }
+    // Phase 2.3: arena / borrow / pow2 preconditions.
+    str("JOT-CONTRACT/2.3");
+    h.update_u64(c.arena_reqs.size());
+    for (const auto& r : c.arena_reqs) {
+        h.update_u8(r.param_index);
+        h.update_u64(r.max_bytes);
+        h.update_u32(r.align);
+    }
+    h.update_u64(c.borrow_reqs.size());
+    for (const auto& r : c.borrow_reqs) {
+        h.update_u8(r.param_index);
+        h.update_u8(r.exclusive ? 1 : 0);
+    }
+    h.update_u64(c.pow2_params.size());
+    for (uint8_t p : c.pow2_params) h.update_u8(p);
 }
 
 // HMAC-SHA256(contract_key, absorb_contract(c)).
@@ -355,7 +395,8 @@ inline bool same_authenticated_fields(const IrContract& a, const IrContract& b) 
             }
         }
     }
-    return true;
+    // Phase 2.3 fields (absorb_contract order).
+    return a.arena_reqs == b.arena_reqs && a.borrow_reqs == b.borrow_reqs && a.pow2_params == b.pow2_params;
 }
 
 // Phase 2.2 naming alias (PHASE_2_2_SPEC): field-wise equality of the authenticated contract fields.
@@ -389,6 +430,11 @@ struct ContractPlan {
     bool ret_void = false;                // ret_type == void
     std::optional<ScalarTy> ret_scalar;   // parse_scalar(ret_type)
     bool ftz_daz_off = false;             // fp.mode(.., ftz_daz=off)
+    // Phase 2.3: preconditions decoded once (indices checked against params; any mismatch fails closed).
+    std::vector<IrContract::ArenaReq> arena;    // req arena.reserve_va(..): region_mut parameters
+    std::vector<IrContract::BorrowReq> borrow;  // req proof.borrow(.., exclusive) entries only (shared needs no gate check)
+    std::vector<uint8_t> pow2;                  // req proof.pow2(..): u64 scalar parameters
+    bool reqs_ok = true;                        // every index above names a parameter of the right kind
 };
 
 namespace contract_detail {
@@ -461,6 +507,21 @@ inline ContractPlan make_plan(const IrContract& c) {
     P.ret_void = c.ret_type == "void";
     P.ret_scalar = parse_scalar(c.ret_type);
     P.ftz_daz_off = c.ftz_daz == "off";
+    const size_t np = c.params.size();
+    for (const auto& r : c.arena_reqs) {
+        if (r.param_index >= np || !c.params[r.param_index].is_region || !c.params[r.param_index].is_mut) P.reqs_ok = false;
+        P.arena.push_back(r);
+    }
+    for (const auto& r : c.borrow_reqs) {
+        if (r.param_index >= np || !c.params[r.param_index].is_region || (r.exclusive && !c.params[r.param_index].is_mut)) {
+            P.reqs_ok = false;
+        }
+        if (r.exclusive) P.borrow.push_back(r);
+    }
+    for (uint8_t i : c.pow2_params) {
+        if (i >= np || c.params[i].is_region || c.params[i].scalar != ScalarTy::U64) P.reqs_ok = false;
+        P.pow2.push_back(i);
+    }
     return P;
 }
 
@@ -1233,6 +1294,71 @@ inline IrCheckResult verify_ir(const UnitIR& ir) {
                     } else {
                         aligns.emplace_back(c->args[0], *k);
                     }
+                } else if (c->name == "arena.reserve_va") {
+                    // req arena.reserve_va(<region_mut>, max_bytes = <B>, align = <A>)
+                    auto kv = [&](size_t i, std::string_view key) -> std::optional<uint64_t> {
+                        if (i >= c->args.size()) return std::nullopt;
+                        const std::string_view a = c->args[i];
+                        const size_t eq = a.find('=');
+                        if (eq == std::string_view::npos || trim(a.substr(0, eq)) != key) return std::nullopt;
+                        return parse_uint(a.substr(eq + 1));
+                    };
+                    const IrContract::IrParamSpec* ps = c->args.empty() ? nullptr : param_of(c->args[0]);
+                    const auto B = kv(1, "max_bytes"), A = kv(2, "align");
+                    const size_t idx = ps ? size_t(ps - PS.data()) : 0;
+                    if (c->args.size() != 3 || !ps || !ps->is_region || !ps->is_mut || ps->is_index) {
+                        add("ir.arena_invalid", where, "arena.reserve_va(<region_mut parameter>, max_bytes = <B>, align = <A>) expected");
+                    } else if (!B || !A) {
+                        add("ir.arena_invalid", where, "arena.reserve_va needs 'max_bytes = <B>' and 'align = <A>' decimal arguments");
+                    } else if (ps->elem_size == 0 || *B < 64 || *B > (1ull << 30) || *B % ps->elem_size != 0) {
+                        add("ir.arena_invalid", where,
+                            std::format("max_bytes {} of '{}' must lie in [64, 2^30] and be a multiple of sizeof({}) = {}", *B, ps->name,
+                                        ps->elem_type, ps->elem_size));
+                    } else if (*A == 0 || (*A & (*A - 1)) != 0 || *A < ps->elem_align || *A > 4096) {
+                        add("ir.arena_invalid", where,
+                            std::format("align {} of '{}' must be a power of two in [alignof({}) = {}, 4096]", *A, ps->name, ps->elem_type,
+                                        ps->elem_align));
+                    } else if (idx > 0xFF) {
+                        add("ir.arena_invalid", where, "arena.reserve_va names a parameter beyond index 255");
+                    } else if (std::any_of(res.contract.arena_reqs.begin(), res.contract.arena_reqs.end(),
+                                           [&](const auto& r) { return r.param_index == idx; })) {
+                        add("ir.arena_invalid", where, std::format("duplicate arena.reserve_va({}, ..)", ps->name));
+                    } else {
+                        res.contract.arena_reqs.push_back({uint8_t(idx), *B, uint32_t(*A)});
+                    }
+                } else if (c->name == "proof.borrow") {
+                    // req proof.borrow(<region>, shared|exclusive)
+                    const IrContract::IrParamSpec* ps = c->args.empty() ? nullptr : param_of(c->args[0]);
+                    const size_t idx = ps ? size_t(ps - PS.data()) : 0;
+                    const bool mode_ok = c->args.size() == 2 && (c->args[1] == "shared" || c->args[1] == "exclusive");
+                    const bool excl = mode_ok && c->args[1] == "exclusive";
+                    if (!mode_ok || !ps || !ps->is_region || ps->is_index || idx > 0xFF) {
+                        add("ir.borrow_invalid", where, "proof.borrow(<region parameter>, shared|exclusive) expected");
+                    } else if (excl && !ps->is_mut) {
+                        add("ir.borrow_invalid", where,
+                            std::format("proof.borrow({}, exclusive) needs a region_mut<...> parameter ('{}' is read-only)", ps->name, ps->name));
+                    } else if (auto prev = std::find_if(res.contract.borrow_reqs.begin(), res.contract.borrow_reqs.end(),
+                                                        [&](const auto& r) { return r.param_index == idx; });
+                               prev != res.contract.borrow_reqs.end()) {
+                        add("ir.borrow_conflict", where,
+                            prev->exclusive == excl
+                                ? std::format("duplicate proof.borrow({}, {})", ps->name, c->args[1])
+                                : std::format("contradictory proof.borrow({}, shared) / proof.borrow({}, exclusive)", ps->name, ps->name));
+                    } else {
+                        res.contract.borrow_reqs.push_back({uint8_t(idx), excl});
+                    }
+                } else if (c->name == "proof.pow2") {
+                    // req proof.pow2(<u64 scalar parameter>)
+                    const IrContract::IrParamSpec* ps = c->args.size() == 1 ? param_of(c->args[0]) : nullptr;
+                    const size_t idx = ps ? size_t(ps - PS.data()) : 0;
+                    if (!ps || ps->is_region || ps->scalar != ScalarTy::U64 || ps->type_text != "u64" || idx > 0xFF) {
+                        add("ir.pow2_invalid", where, "proof.pow2(<u64 parameter>) expected");
+                    } else if (std::find(res.contract.pow2_params.begin(), res.contract.pow2_params.end(), uint8_t(idx)) !=
+                               res.contract.pow2_params.end()) {
+                        add("ir.pow2_invalid", where, std::format("duplicate proof.pow2({})", ps->name));
+                    } else {
+                        res.contract.pow2_params.push_back(uint8_t(idx));
+                    }
                 }
             }
         }
@@ -1321,6 +1447,15 @@ inline IrCheckResult verify_ir(const UnitIR& ir) {
                     add("ir.affine_bounds", where, "valid proof.affine_bounds(<expr> < <bound>) expected");
                 } else if (count) {
                     ++res.contract.affine_bounds;
+                }
+            } else if (starts_with(h, "proof.bounds(")) {
+                // Phase 2.3: generalized runtime-index bounds witness (computed indices: bitmask-wrapped slots,
+                // ring positions, push cursors), same '<lhs> < <rhs>' well-formedness as proof.affine_bounds.
+                auto c = parse_call(h);
+                if (!c || c->args.size() != 1 || s.has_block || !valid_affine_bounds_expr(c->args[0])) {
+                    add("ir.bounds", where, "valid proof.bounds(<idx> < <len>) expected");
+                } else if (count) {
+                    ++res.contract.bounds_witnesses;
                 }
             } else if (starts_with(h, "proof.terminates(")) {
                 auto c = parse_call(h);

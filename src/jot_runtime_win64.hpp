@@ -76,6 +76,7 @@
 #define JOT_FORCEINLINE inline __attribute__((always_inline))
 #endif
 
+#include "jot_arena.hpp"
 #include "jot_tcb.hpp"
 
 #include <algorithm>
@@ -1774,6 +1775,14 @@ private:
 //   6. egress (ffi.egress_gate): a gamma_f32 / gamma_f64 relative-error postcondition holds only without
 //      overflow / underflow: a non-finite or subnormal result is refused in O(1); a zero l2 norm is
 //      accepted only if every input element is zero (cold-path scan).
+// Phase 2.3 (PHASE_2_3_SPEC section 1.1), decoded once into the per-thread ContractPlan (no per-call heap):
+//   - an argument with arena_id != 0 must pass ScopedVaArena::verify_live(arena_id, scope_gen)
+//     (borrow.expired_scope)
+//   - req proof.borrow(R, exclusive): R is RegionMut and byte-disjoint from EVERY other region argument,
+//     whether or not region.disjoint was declared (borrow.alias_conflict)
+//   - req arena.reserve_va(R, max_bytes = B, align = A): R is RegionMut, address % A == 0 when non-empty,
+//     span <= B, arena-backed R reserves va_max_bytes >= B, span <= va_max_bytes (arena.contract_violation)
+//   - req proof.pow2(P): P > 0 && (P & (P - 1)) == 0 (proof.pow2_violation)
 struct GenericArg {
     enum class Kind : uint8_t { ScalarU64, ScalarI64, ScalarF32, ScalarF64, ScalarBool, RegionRO, RegionMut };
     Kind kind = Kind::ScalarU64;
@@ -1781,25 +1790,52 @@ struct GenericArg {
     size_t elem_size = 0;  // region element byte size (0 for scalars)
     size_t count = 0;      // region element count (0 for scalars)
     uint32_t align = 1;    // caller-guaranteed alignment (power of two; checked against the actual address)
+    // Phase 2.3: ScopedVaArena provenance (all 0 for memory that is not arena-backed).
+    uint64_t arena_id = 0;     // owning arena: must be live (ScopedVaArena::verify_live) at the call
+    uint64_t scope_gen = 0;    // generation the slice is bound to: must still be active at the call
+    size_t va_max_bytes = 0;   // reserved VA bytes from raw (0: unknown / not reserved)
 
-    static GenericArg u64(uint64_t v) { return GenericArg{Kind::ScalarU64, v, 0, 0, 1}; }
-    static GenericArg i64(int64_t v) { return GenericArg{Kind::ScalarI64, uint64_t(v), 0, 0, 1}; }
-    static GenericArg f32(float v) { return GenericArg{Kind::ScalarF32, uint64_t(std::bit_cast<uint32_t>(v)), 0, 0, 1}; }
-    static GenericArg f64(double v) { return GenericArg{Kind::ScalarF64, std::bit_cast<uint64_t>(v), 0, 0, 1}; }
-    static GenericArg boolean(bool v) { return GenericArg{Kind::ScalarBool, v ? 1u : 0u, 0, 0, 1}; }
+    static GenericArg u64(uint64_t v) { return GenericArg{Kind::ScalarU64, v, 0, 0, 1, 0, 0, 0}; }
+    static GenericArg i64(int64_t v) { return GenericArg{Kind::ScalarI64, uint64_t(v), 0, 0, 1, 0, 0, 0}; }
+    static GenericArg f32(float v) { return GenericArg{Kind::ScalarF32, uint64_t(std::bit_cast<uint32_t>(v)), 0, 0, 1, 0, 0, 0}; }
+    static GenericArg f64(double v) { return GenericArg{Kind::ScalarF64, std::bit_cast<uint64_t>(v), 0, 0, 1, 0, 0, 0}; }
+    static GenericArg boolean(bool v) { return GenericArg{Kind::ScalarBool, v ? 1u : 0u, 0, 0, 1, 0, 0, 0}; }
     template <class T>
     static GenericArg region(const T* p, size_t n, uint32_t align = 1) {
-        return GenericArg{Kind::RegionRO, uint64_t(reinterpret_cast<uintptr_t>(p)), sizeof(T), n, align};
+        return GenericArg{Kind::RegionRO, uint64_t(reinterpret_cast<uintptr_t>(p)), sizeof(T), n, align, 0, 0, 0};
     }
     template <class T>
     static GenericArg region_mut(T* p, size_t n, uint32_t align = 1) {
-        return GenericArg{Kind::RegionMut, uint64_t(reinterpret_cast<uintptr_t>(p)), sizeof(T), n, align};
+        return GenericArg{Kind::RegionMut, uint64_t(reinterpret_cast<uintptr_t>(p)), sizeof(T), n, align, 0, 0, 0};
     }
     // Untyped region (e.g. an array of a @type struct): elem_size must equal the declared layout size.
     static GenericArg region_bytes(const void* p, size_t elem_size, size_t n, bool mut, uint32_t align = 1) {
-        return GenericArg{mut ? Kind::RegionMut : Kind::RegionRO, uint64_t(reinterpret_cast<uintptr_t>(p)), elem_size, n, align};
+        return GenericArg{mut ? Kind::RegionMut : Kind::RegionRO, uint64_t(reinterpret_cast<uintptr_t>(p)), elem_size, n, align, 0, 0, 0};
+    }
+    // Phase 2.3: arena-backed regions carry (arena_id, scope_gen, va_max_bytes), checked live by the gate.
+    static GenericArg from_arena_desc(const ArenaArgDesc& d) {
+        return GenericArg{d.exclusive ? Kind::RegionMut : Kind::RegionRO, d.raw, d.elem_size, d.count, d.align, d.arena_id, d.scope_gen,
+                          d.va_max_bytes};
+    }
+    template <class T>
+    static GenericArg from_arena_ro(const ArenaSlice<T>& s) {
+        return from_arena_desc(s.as_shared_arg());
+    }
+    template <class T>
+    static GenericArg from_arena_mut(const ArenaSlice<T>& s) {
+        return from_arena_desc(s.as_exclusive_arg());
     }
 };
+
+// Free-function spellings of GenericArg::from_arena_ro / from_arena_mut.
+template <class T>
+inline GenericArg make_arena_arg_ro(const ArenaSlice<T>& s) {
+    return GenericArg::from_arena_ro(s);
+}
+template <class T>
+inline GenericArg make_arena_arg_mut(const ArenaSlice<T>& s) {
+    return GenericArg::from_arena_mut(s);
+}
 
 struct GenericResult {
     uint64_t gpr_bits = 0;   // rax (bool / i* / u*), normalized to the declared width (zero / sign extension)
@@ -1937,9 +1973,22 @@ inline std::expected<GenericResult, std::string> ffi_call_wave_generic(const Exe
         return fail(std::format("{} arguments for {} @axiom parameters", args.size(), contract.params.size()));
     }
     if (args.size() > abi::kKernelCtxMaxArgs) return fail("more than 7 parameters do not fit the KernelCtx");
+    if (!plan->reqs_ok) return fail("arena / borrow / pow2 precondition names no parameter of the required kind");
+    // Phase 2.3 (1): every arena-backed argument belongs to a live arena and an active (non-exited) scope.
+    for (size_t i = 0; i < args.size(); ++i) {
+        const GenericArg& a = args[i];
+        if (a.arena_id == 0 && a.scope_gen == 0) continue;
+        if (!ScopedVaArena::verify_live(a.arena_id, a.scope_gen)) {
+            return std::unexpected(std::format("borrow.expired_scope: '{}' (arena {}, generation {}) outlived its arena scope",
+                                               contract.params[i].name, a.arena_id, a.scope_gen));
+        }
+    }
     for (size_t i = 0; i < args.size(); ++i) {
         const GenericArg& a = args[i];
         const auto& p = contract.params[i];
+        if (!p.is_region && (a.arena_id != 0 || a.va_max_bytes != 0)) {
+            return fail(std::format("scalar '{}' carries arena region metadata", p.name));
+        }
         if (p.is_region) {
             if (p.is_sealed || p.is_index) {
                 return fail(std::format("'{}' is a sealed index region (use the SealedCsrMatrix gate)", p.name));
@@ -1977,6 +2026,14 @@ inline std::expected<GenericResult, std::string> ffi_call_wave_generic(const Exe
         if (!in_range) return fail(std::format("'{}' value 0x{:x} does not fit {}", p.name, a.raw, scalar_name(t)));
     }
 
+    // Phase 2.3 (4): req proof.pow2(P): P > 0 && (P & (P - 1)) == 0 (scalar kind / width checked above).
+    for (uint8_t pi : plan->pow2) {
+        const uint64_t v = args[pi].raw;
+        if (v == 0 || (v & (v - 1)) != 0) {
+            return std::unexpected(std::format("proof.pow2_violation: '{}' = {} is not a power of two", contract.params[pi].name, v));
+        }
+    }
+
     // ---- 2. regions: non-NULL, alignment, length, no overflow / wrap ------------------------
     std::array<uint64_t, abi::kKernelCtxMaxArgs> bytes{}, lens{};  // arity <= 7 checked above: no heap allocation
     for (size_t i = 0; i < args.size(); ++i) {
@@ -1999,6 +2056,24 @@ inline std::expected<GenericResult, std::string> ffi_call_wave_generic(const Exe
         if (!range_ok(ptr, *nb)) return fail(std::format("'{}' + {} bytes wraps the address space", p.name, *nb));
     }
 
+    // ---- 2b. Phase 2.3: req proof.borrow(R, exclusive): R is byte-disjoint from EVERY other region
+    //          argument (checked before region.disjoint so an aliasing exclusive borrow is named as such) ----
+    for (const IrContract::BorrowReq& b : plan->borrow) {  // exclusive borrows only
+        const size_t ix = b.param_index;
+        const GenericArg& a = args[ix];
+        if (a.kind != K::RegionMut) {
+            return std::unexpected(std::format("borrow.alias_conflict: proof.borrow({}, exclusive) needs a mutable region",
+                                               contract.params[ix].name));
+        }
+        const void* px = reinterpret_cast<const void*>(uintptr_t(a.raw));
+        for (size_t j = 0; j < args.size(); ++j) {
+            if (j == ix || !contract.params[j].is_region) continue;
+            if (!disjoint_bytes(px, bytes[ix], reinterpret_cast<const void*>(uintptr_t(args[j].raw)), bytes[j])) {
+                return std::unexpected(std::format("borrow.alias_conflict: exclusive '{}' overlaps '{}'", contract.params[ix].name,
+                                                   contract.params[j].name));
+            }
+        }
+    }
     // ---- 3. req region.disjoint(a, b) ------------------------------------------------------
     for (size_t d = 0; d < plan->disjoint.size(); ++d) {
         const auto [jx, jy] = plan->disjoint[d];
@@ -2008,6 +2083,29 @@ inline std::expected<GenericResult, std::string> ffi_call_wave_generic(const Exe
         const void* px = reinterpret_cast<const void*>(uintptr_t(args[ix].raw));
         const void* py = reinterpret_cast<const void*>(uintptr_t(args[iy].raw));
         if (!disjoint_bytes(px, bytes[ix], py, bytes[iy])) return fail(std::format("region.disjoint({}, {}) violated", x, y));
+    }
+
+    // ---- 3b. Phase 2.3: req arena.reserve_va(R, max_bytes = B, align = A) --------------------------
+    for (const IrContract::ArenaReq& r : plan->arena) {
+        const size_t ix = r.param_index;
+        const GenericArg& a = args[ix];
+        const std::string& n = contract.params[ix].name;
+        if (a.kind != K::RegionMut) return std::unexpected(std::format("arena.contract_violation: '{}' is not a mutable region", n));
+        if (a.count != 0 && a.raw % r.align != 0) {
+            return std::unexpected(std::format("arena.contract_violation: '{}' = 0x{:x} is not aligned to arena.reserve_va align = {}", n,
+                                               a.raw, r.align));
+        }
+        if (bytes[ix] > r.max_bytes) {
+            return std::unexpected(std::format("arena.contract_violation: '{}' spans {} bytes > max_bytes = {}", n, bytes[ix], r.max_bytes));
+        }
+        if (a.arena_id != 0 && a.va_max_bytes < r.max_bytes) {
+            return std::unexpected(std::format("arena.contract_violation: '{}' reserves {} VA bytes < max_bytes = {}", n, a.va_max_bytes,
+                                               r.max_bytes));
+        }
+        if (a.va_max_bytes != 0 && bytes[ix] > a.va_max_bytes) {
+            return std::unexpected(std::format("arena.contract_violation: '{}' spans {} bytes > its {} reserved VA bytes", n, bytes[ix],
+                                               a.va_max_bytes));
+        }
     }
 
     // ---- 4. MXCSR: fp.mode ftz_daz=off; FP units also need round-to-nearest-even and every SIMD
