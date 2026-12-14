@@ -740,18 +740,51 @@ static_assert(offsetof(FilterCtx, rodata) == 8);
 // four Win64 argument slots stay in volatile GPRs (rcx, rdx, r8, r9 = &ctx); EVERY @wave
 // parameter is additionally mirrored here in @axiom signature order, so the generic
 // compiler can rematerialize any parameter from immutable caller memory instead of
-// spilling (the unit never stores to the context: it is not a region_mut).
+// spilling (a pure unit never stores to the context: it is not a region_mut).
 //   offset 0          rodata (lane_iota / compress_lut pool)
 //   offset 8 + 8*i    parameter i (u64 value, pointer, or f32 bit pattern in the low dword)
+// Phase 2.4 (PHASE_2_4_SPEC sections 2-3) appends the capability / watchdog block AFTER the
+// first cache line, so every Phase 1 .. 2.3 offset (rodata @0, arg[0..6] @8..56) is unchanged:
+//   offset 64         watchdog_flag   (always a readable u64: a static zero or SupervisoryWatchdog::flag)
+//   offset 72         cap_ctx         (host CapContext of ffi_call_wave_supervised, nullptr otherwise)
+//   offset 80 + 8*i   cap_args[0..3]  (the only slots a capability unit stores before `call __jot_cap_gate`)
+//   offset 112 + 24*i region_bounds[0..7] (live region arguments: base, bytes, writable)
+//   offset 304        region_count
 struct alignas(64) KernelCtx {
+    struct RegionBound {
+        uintptr_t base = 0;
+        size_t bytes = 0;
+        bool writable = false;
+    };
     const JotRodata* rodata;
     uint64_t arg[7];
+    // ---- Phase 2.4: capability-gated I/O + supervisory watchdog (offset >= 64) ----------
+    const uint64_t* watchdog_flag = nullptr;
+    void* cap_ctx = nullptr;
+    uint64_t cap_args[4] = {};
+    RegionBound region_bounds[8] = {};
+    uint32_t region_count = 0;
+    uint32_t reserved[3] = {};  // explicit tail: sizeof == 320 with no implicit alignment padding
 };
-static_assert(sizeof(KernelCtx) == 64);
+static_assert(sizeof(KernelCtx::RegionBound) == 24);
 static_assert(offsetof(KernelCtx, rodata) == 0);
 static_assert(offsetof(KernelCtx, arg) == 8);
 inline constexpr size_t kKernelCtxMaxArgs = 7;
 inline constexpr int32_t kCtxArgOffset = 8;
+// Phase 2.4 fixed offsets (documented ABI; the capability gate and cap.watchdog_poll() lowering use them).
+inline constexpr int32_t kCtxWatchdogFlagOffset = 64;
+inline constexpr int32_t kCtxCapCtxOffset = 72;
+inline constexpr int32_t kCtxCapArgsOffset = 80;
+inline constexpr int32_t kCtxRegionBoundsOffset = 112;
+inline constexpr int32_t kCtxRegionCountOffset = 304;
+inline constexpr size_t kKernelCtxMaxRegions = 8;
+inline constexpr size_t kKernelCtxLegacyBytes = 64;  // the Phase 1 .. 2.3 prefix (rodata + arg[7])
+static_assert(offsetof(KernelCtx, watchdog_flag) == size_t(kCtxWatchdogFlagOffset));
+static_assert(offsetof(KernelCtx, cap_ctx) == size_t(kCtxCapCtxOffset));
+static_assert(offsetof(KernelCtx, cap_args) == size_t(kCtxCapArgsOffset));
+static_assert(offsetof(KernelCtx, region_bounds) == size_t(kCtxRegionBoundsOffset));
+static_assert(offsetof(KernelCtx, region_count) == size_t(kCtxRegionCountOffset));
+static_assert(sizeof(KernelCtx) == 320 && alignof(KernelCtx) == 64);
 
 // Argument block for gemm_micro_6x16_f32_raw(rcx = &GemmMicroCtx) -> void (Phase 1.2).
 struct alignas(64) GemmMicroCtx {
@@ -821,4 +854,83 @@ inline const char* abi_name(KernelAbi a) {
 }
 
 }  // namespace abi
+
+// =====================================================================================
+// Phase 2.4 capability vocabulary (PHASE_2_4_SPEC section 1; pure data, no code paths)
+// =====================================================================================
+// Shared by the Minimal TCB (verify_ir / verify_x64: @cap.grant lattice, `mov ecx, <op>; call
+// __jot_cap_gate` sites) and the host runtime (jot_cap_io.hpp: jot_cap_dispatch). It lives here,
+// next to the KernelCtx layout, so the TCB never includes the I/O runtime it constrains.
+enum CapBit : uint32_t {
+    kCapNone = 0,
+    kCapStdio = 1u << 0,    // cap.stdio_write(Buf, %len), cap.stdio_read(Buf, %cap)
+    kCapFsRead = 1u << 1,   // cap.fs_read(PathBuf, %path_len, OutBuf, %out_cap)
+    kCapFsWrite = 1u << 2,  // cap.fs_write(PathBuf, %path_len, DataBuf, %data_len)
+    kCapClock = 1u << 3,    // cap.clock_ns()
+    kCapArgs = 1u << 4,     // cap.args_copy(%idx, OutBuf, %out_cap)
+    kCapWatchdog = 1u << 5, // cap.watchdog_poll() (a pure load of KernelCtx::watchdog_flag: no gate call)
+};
+// Capabilities that perform host I/O through __jot_cap_gate (and therefore need abi.spill_frame).
+inline constexpr uint32_t kIoCapsMask = kCapStdio | kCapFsRead | kCapFsWrite | kCapClock | kCapArgs;
+inline constexpr uint32_t kAllCapsMask = kIoCapsMask | kCapWatchdog;
+
+// `mov ecx, <CapOpId>` immediately before every `call __jot_cap_gate`.
+enum CapOpId : uint32_t {
+    kOpStdioWrite = 1,
+    kOpStdioRead = 2,
+    kOpFsRead = 3,
+    kOpFsWrite = 4,
+    kOpClockNs = 5,
+    kOpArgsCopy = 6,
+};
+inline constexpr uint32_t kCapOpMin = kOpStdioWrite;
+inline constexpr uint32_t kCapOpMax = kOpArgsCopy;
+
+// The capability bit an operation requires (kCapNone for an id outside 1..6: never granted).
+inline constexpr uint32_t required_cap_bit(uint32_t op_id) noexcept {
+    switch (op_id) {
+        case kOpStdioWrite:
+        case kOpStdioRead: return kCapStdio;
+        case kOpFsRead: return kCapFsRead;
+        case kOpFsWrite: return kCapFsWrite;
+        case kOpClockNs: return kCapClock;
+        case kOpArgsCopy: return kCapArgs;
+        default: return kCapNone;
+    }
+}
+
+inline constexpr const char* cap_op_name(uint32_t op_id) noexcept {
+    switch (op_id) {
+        case kOpStdioWrite: return "stdio_write";
+        case kOpStdioRead: return "stdio_read";
+        case kOpFsRead: return "fs_read";
+        case kOpFsWrite: return "fs_write";
+        case kOpClockNs: return "clock_ns";
+        case kOpArgsCopy: return "args_copy";
+        default: return "?";
+    }
+}
+
+// @cap.grant(...) tokens, in bit order.
+inline constexpr std::string_view kCapTokens[6] = {"stdio", "fs_read", "fs_write", "clock", "args", "watchdog"};
+
+// "none" or the granted tokens joined by ", " (bit order).
+inline std::string cap_mask_text(uint32_t caps) {
+    if ((caps & kAllCapsMask) == 0) return "none";
+    std::string out;
+    for (size_t i = 0; i < 6; ++i) {
+        if ((caps >> i) & 1u) {
+            if (!out.empty()) out += ", ";
+            out += kCapTokens[i];
+        }
+    }
+    return out;
+}
+
+// Name of the canonical capability gate span (the final FunctionSpan of a capability unit's buffer).
+inline constexpr std::string_view kCapGateSpanName = "__jot_cap_gate";
+inline constexpr uint32_t kCapGateBytes = 24;      // 16-byte stub + 8-byte sealed pointer slot
+inline constexpr uint32_t kCapGateSlotOffset = 16; // slot offset inside the gate
+inline constexpr uint32_t kCapGateFrameBytes = 40; // sub rsp, 40: 32 B Win64 home space + 8 B alignment
+
 }  // namespace jot

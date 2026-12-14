@@ -77,7 +77,9 @@
 #endif
 
 #include "jot_arena.hpp"
+#include "jot_cap_io.hpp"
 #include "jot_tcb.hpp"
+#include "jot_watchdog.hpp"
 
 #include <algorithm>
 #include <array>
@@ -416,6 +418,11 @@ public:
             call_stack_ = o.call_stack_;
             fn_spans_ = std::move(o.fn_spans_);
             fn_stack_ = std::move(o.fn_stack_);
+            granted_caps_ = o.granted_caps_;
+            used_caps_ = o.used_caps_;
+            cap_gate_ = o.cap_gate_;
+            cap_slot_ = o.cap_slot_;
+            watchdog_ = o.watchdog_;
         }
         return *this;
     }
@@ -428,6 +435,11 @@ public:
     static const char* abi_cert_mismatch(const VerificationCertificate& cert, abi::KernelAbi kind) {
         using K = abi::KernelAbi;
         const bool has_ir = cert.sha256_ir != Digest{};
+        // Phase 2.4: capabilities (and the sealed gate) exist only for template-free WaveGeneric units, entered
+        // through ffi_call_wave_supervised.
+        if (kind != K::WaveGeneric && (cert.granted_caps != 0 || cert.uses_cap_gate || cert.used_caps != 0)) {
+            return "only WaveGeneric units may carry @cap.grant capabilities or a __jot_cap_gate";
+        }
         switch (kind) {
             case K::ProbeAddChain:
             case K::ProbeFmaLatency:
@@ -460,6 +472,11 @@ public:
                     return "WaveGeneric certificate: entry span frame policy != certificate frame";
                 }
                 if (cert.fn_spans.empty() && cert.fn_count > 1) return "WaveGeneric certificate: multi-function buffer without spans";
+                if (cert.uses_cap_gate &&
+                    (cert.fn_spans.empty() || cert.fn_spans.back().name != kCapGateSpanName ||
+                     cert.cap_slot_offset != cert.cap_gate_offset + kCapGateSlotOffset || uint64_t(cert.cap_slot_offset) + 8 != cert.code_size)) {
+                    return "WaveGeneric certificate: __jot_cap_gate is not the final span ending in its 8-byte slot";
+                }
                 return abi_store_mismatch(cert, kind);
             case K::GemmMicro6x16F32:
                 if (!(cert.uses_spill_frame && cert.writes_memory && has_ir)) {
@@ -503,6 +520,15 @@ public:
         if (required_align < min_required || (required_align & (required_align - 1)) != 0) {
             return std::unexpected(std::format("required alignment must be a power of two >= {}", min_required));
         }
+        // Phase 2.4: the sealed slot is exactly the last 8 bytes, still the zero template the TCB verified.
+        if (cert.uses_cap_gate) {
+            const uint64_t slot = cert.cap_slot_offset;
+            if (slot + 8 != code.size() || slot != uint64_t(cert.cap_gate_offset) + kCapGateSlotOffset ||
+                !std::all_of(code.begin() + std::ptrdiff_t(slot), code.end(), [](uint8_t b) { return b == 0; })) {
+                return std::unexpected(std::string("cap.gate_malformed: the sealed slot is not the zeroed last 8 bytes of the unit"));
+            }
+            if (cap_dispatch_entry_addr() == 0) return std::unexpected(std::string("cap dispatch entry address unavailable"));
+        }
 
 #ifdef _WIN32
         SYSTEM_INFO si;
@@ -513,6 +539,7 @@ public:
         if (!mem) return std::unexpected(win32_error("VirtualAlloc(PAGE_READWRITE)"));
         std::memset(mem, 0xCC, alloc);  // slack after the unit: never reachable (TCB: ends with ret)
         std::memcpy(mem, code.data(), code.size());
+        seal_cap_slot(static_cast<uint8_t*>(mem), cert);  // Phase 2.4: RW staging only, before W^X sealing
         DWORD old = 0;
         if (!VirtualProtect(mem, alloc, PAGE_EXECUTE_READ, &old)) {
             const std::string err = win32_error("VirtualProtect(PAGE_EXECUTE_READ)");
@@ -526,8 +553,7 @@ public:
         }
         MEMORY_BASIC_INFORMATION mbi{};
         const bool rx = VirtualQuery(mem, &mbi, sizeof(mbi)) == sizeof(mbi) && mbi.Protect == PAGE_EXECUTE_READ;
-        const bool same = sha256(std::span<const uint8_t>(static_cast<const uint8_t*>(mem), code.size())) ==
-                          cert.sha256_code;
+        const bool same = mapped_bytes_match(static_cast<const uint8_t*>(mem), code.size(), cert);
         if (!rx || !same) {
             VirtualFree(mem, 0, MEM_RELEASE);
             return std::unexpected(std::string("post-map check failed (protection != RX or bytes differ)"));
@@ -539,6 +565,7 @@ public:
         if (mem == MAP_FAILED) return std::unexpected(sys_error("mmap(PROT_READ|PROT_WRITE)"));
         std::memset(mem, 0xCC, alloc);  // slack after the unit: never reachable (TCB: ends with ret)
         std::memcpy(mem, code.data(), code.size());
+        seal_cap_slot(static_cast<uint8_t*>(mem), cert);  // Phase 2.4: RW staging only, before W^X sealing
         if (mprotect(mem, alloc, PROT_READ | PROT_EXEC) != 0) {  // W^X: never PROT_WRITE|PROT_EXEC
             const std::string err = sys_error("mprotect(PROT_READ|PROT_EXEC)");
             munmap(mem, alloc);
@@ -546,8 +573,7 @@ public:
         }
         __builtin___clear_cache(static_cast<char*>(mem), static_cast<char*>(mem) + code.size());
         const bool rx = plat::query_protection(mem) == std::optional<std::string>("r-x");
-        const bool same = sha256(std::span<const uint8_t>(static_cast<const uint8_t*>(mem), code.size())) ==
-                          cert.sha256_code;
+        const bool same = mapped_bytes_match(static_cast<const uint8_t*>(mem), code.size(), cert);
         if (!rx || !same) {
             munmap(mem, alloc);
             return std::unexpected(std::string("post-map check failed (protection != RX or bytes differ)"));
@@ -569,6 +595,11 @@ public:
         u.call_stack_ = again.call_graph_max_stack;
         u.fn_spans_ = again.fn_spans;
         u.fn_stack_ = again.fn_stack_bytes;
+        u.granted_caps_ = again.granted_caps;
+        u.used_caps_ = again.used_caps;
+        u.cap_gate_ = again.uses_cap_gate;
+        u.cap_slot_ = again.cap_slot_offset;
+        u.watchdog_ = again.uses_watchdog;
         return u;
     }
 
@@ -596,8 +627,35 @@ public:
     uint32_t call_graph_max_stack() const noexcept { return call_stack_; }
     const std::vector<FunctionSpan>& fn_spans() const noexcept { return fn_spans_; }
     const std::vector<uint32_t>& fn_stack_bytes() const noexcept { return fn_stack_; }
+    // Phase 2.4 capability facts of the re-verified certificate.
+    uint32_t granted_caps() const noexcept { return granted_caps_; }
+    uint32_t used_caps() const noexcept { return used_caps_; }
+    bool uses_cap_gate() const noexcept { return cap_gate_; }
+    uint32_t cap_slot_offset() const noexcept { return cap_slot_; }
+    bool uses_watchdog() const noexcept { return watchdog_; }
+    // Functions of the IR (the trailing __jot_cap_gate span is not one).
+    uint32_t ir_fn_count() const noexcept { return fn_count_ - (cap_gate_ && fn_count_ > 1 ? 1u : 0u); }
 
 private:
+    // Phase 2.4: fills the 8-byte slot of the canonical gate with the trusted dispatcher address. Called on the
+    // RW staging copy only (the page is sealed read+execute right after); never on a mapped RX page.
+    static void seal_cap_slot(uint8_t* mem, const VerificationCertificate& cert) noexcept {
+        if (!cert.uses_cap_gate) return;
+        const uint64_t addr = cap_dispatch_entry_addr();
+        std::memcpy(mem + cert.cap_slot_offset, &addr, sizeof(addr));
+    }
+    // Post-map check: the mapped bytes equal the certified ones, except that a gate's slot now holds exactly
+    // cap_dispatch_entry_addr() (the certified template has zeros there).
+    static bool mapped_bytes_match(const uint8_t* mem, size_t n, const VerificationCertificate& cert) {
+        if (!cert.uses_cap_gate) return sha256(std::span<const uint8_t>(mem, n)) == cert.sha256_code;
+        if (uint64_t(cert.cap_slot_offset) + 8 != n) return false;
+        const uint64_t addr = cap_dispatch_entry_addr();
+        if (std::memcmp(mem + cert.cap_slot_offset, &addr, sizeof(addr)) != 0) return false;
+        std::vector<uint8_t> view(mem, mem + n);
+        std::memset(view.data() + cert.cap_slot_offset, 0, 8);
+        return sha256(std::span<const uint8_t>(view)) == cert.sha256_code;
+    }
+
     void release() noexcept {
 #ifdef _WIN32
         if (mem_) VirtualFree(mem_, 0, MEM_RELEASE);
@@ -621,7 +679,18 @@ private:
     uint32_t call_stack_ = 0;
     std::vector<FunctionSpan> fn_spans_;
     std::vector<uint32_t> fn_stack_;
+    uint32_t granted_caps_ = 0;
+    uint32_t used_caps_ = 0;
+    bool cap_gate_ = false;
+    uint32_t cap_slot_ = 0;
+    bool watchdog_ = false;
 };
+
+// PHASE_2_4_SPEC naming: the verified loader (zero-trust re-verification, sealed capability slot, W^X RX).
+inline std::expected<ExecutableUnit, std::string> load_verified_unit(std::span<const uint8_t> code, const VerificationCertificate& cert,
+                                                                     abi::KernelAbi kind, uint32_t required_align) {
+    return ExecutableUnit::load(code, cert, kind, required_align);
+}
 
 // =====================================================================================
 // LockedArena
@@ -1893,9 +1962,17 @@ inline uint64_t normalize_gpr(uint64_t v, ScalarTy t) {
 
 }  // namespace ffi_detail
 
-inline std::expected<GenericResult, std::string> ffi_call_wave_generic(const ExecutableUnit& unit, const IrContract& contract,
-                                                                        std::span<const GenericArg> args) {
-    using namespace ffi_detail;
+// The flag KernelCtx::watchdog_flag names when no SupervisoryWatchdog supervises the call (never null).
+inline constexpr const uint64_t& kAlwaysZeroFlag = kWatchdogZeroFlag;
+
+namespace ffi_detail {
+
+// The generic gate shared by ffi_call_wave_generic (cap == nullptr) and ffi_call_wave_supervised (cap != nullptr:
+// KernelCtx::cap_ctx / region_bounds are populated from the validated arguments and the dispatcher serves exactly
+// this KernelCtx on this thread for the duration of the call). watchdog_flag is never null.
+inline std::expected<GenericResult, std::string> wave_generic_call(const ExecutableUnit& unit, const IrContract& contract,
+                                                                   std::span<const GenericArg> args, CapContext* cap,
+                                                                   const uint64_t* watchdog_flag) {
     using K = GenericArg::Kind;
     auto fail = [](std::string m) { return std::unexpected(std::format("ffi.ingress_gate: {}", m)); };
 
@@ -1915,6 +1992,16 @@ inline std::expected<GenericResult, std::string> ffi_call_wave_generic(const Exe
     if (!plan) return fail("IrContract MAC does not authenticate its fields (not minted by verify_ir)");
     // (string-valued fields are pre-decoded in the authenticated plan, equal to the presented contract)
     if (!plan->wave_ssa) return fail("only template-free uop.lower(wave_ssa) units use the generic KernelCtx ABI");
+    // Phase 2.4: the authenticated @cap.grant is exactly the one the certificate was verified under, and a unit with
+    // any capability is entered only through ffi_call_wave_supervised (never an unsandboxed generic call).
+    if (contract.granted_caps != unit.granted_caps()) {
+        return fail(std::format("IR @cap.grant({}) != certificate @cap.grant({})", cap_mask_text(contract.granted_caps),
+                                cap_mask_text(unit.granted_caps())));
+    }
+    if (contract.granted_caps != 0 && cap == nullptr) {
+        return fail(std::format("@cap.grant({}) units are entered through ffi_call_wave_supervised only", cap_mask_text(contract.granted_caps)));
+    }
+    if (watchdog_flag == nullptr) return fail("watchdog flag is null");
     // Phase 2.2: spill-frame / @module units share the KernelCtx entry (code + 0). The authenticated contract
     // and the unit's digest-bound, re-verified certificate must agree exactly on the frame, the call graph
     // and the function count: a leaf certificate never runs under a spill-frame contract or vice versa.
@@ -1922,9 +2009,9 @@ inline std::expected<GenericResult, std::string> ffi_call_wave_generic(const Exe
         return fail(contract.has_spill_frame ? "IR declares abi.spill_frame but the certificate is a leaf (no spill frame)"
                                              : "certificate has a spill frame but the IR declares a volatile-only leaf");
     }
-    if (contract.has_call_graph != unit.uses_call_graph() || unit.fn_count() != 1 + contract.fns.size()) {
+    if (contract.has_call_graph != unit.uses_call_graph() || unit.ir_fn_count() != 1 + contract.fns.size()) {
         return fail(std::format("IR module ({} @fn, call graph {}) != certificate ({} functions, call graph {})", contract.fns.size(),
-                                contract.has_call_graph ? "on" : "off", unit.fn_count(), unit.uses_call_graph() ? "on" : "off"));
+                                contract.has_call_graph ? "on" : "off", unit.ir_fn_count(), unit.uses_call_graph() ? "on" : "off"));
     }
     if (kind != abi::KernelAbi::WaveGeneric && (contract.has_spill_frame || contract.has_call_graph)) {
         return fail("spill-frame / call-graph units are entered through the WaveGeneric ABI only");
@@ -1951,7 +2038,7 @@ inline std::expected<GenericResult, std::string> ffi_call_wave_generic(const Exe
     if (!contract.fns.empty()) {
         const auto& spans = unit.fn_spans();
         const auto& stack = unit.fn_stack_bytes();
-        if (spans.size() != 1 + contract.fns.size() || stack.size() != spans.size()) {
+        if (spans.size() - (unit.uses_cap_gate() ? 1u : 0u) != 1 + contract.fns.size() || stack.size() != spans.size()) {
             return fail("certificate does not carry one verified span and stack bound per function");
         }
         for (size_t i = 0; i < contract.fns.size(); ++i) {
@@ -2144,6 +2231,7 @@ inline std::expected<GenericResult, std::string> ffi_call_wave_generic(const Exe
     if (contract.ctx_gpr == 9 && contract.rodata_gpr == 9) return fail("abi.reg_graph binds both ctx and rodata to r9");
     alignas(64) abi::KernelCtx ctx{};
     ctx.rodata = &abi::kRodata;
+    ctx.watchdog_flag = watchdog_flag;  // Phase 2.4: always a readable u64 (a static zero or the live watchdog flag)
     uint64_t reg[3] = {0, 0, 0};  // rcx, rdx, r8
     bool bound[3] = {false, false, false};
     for (size_t i = 0; i < args.size(); ++i) {
@@ -2159,6 +2247,28 @@ inline std::expected<GenericResult, std::string> ffi_call_wave_generic(const Exe
         reg[slot] = args[i].raw;
     }
     const void* r9 = contract.rodata_gpr == 9 ? static_cast<const void*>(&abi::kRodata) : static_cast<const void*>(&ctx);
+    // Phase 2.4: supervised call -- the live region arguments (their declared extents, already validated above:
+    // non-NULL, aligned, no wrap) become the only memory capability buffers may name; the host keeps its own copy.
+    std::optional<cap_detail::ActiveScope> active;
+    if (cap != nullptr) {
+        if (contract.rodata_gpr == 9) return fail("a capability unit needs r9 = &KernelCtx (the gate reads cap_args from it)");
+        uint32_t nr = 0;
+        for (size_t i = 0; i < args.size(); ++i) {
+            const auto& p = contract.params[i];
+            if (!p.is_region || lens[i] == 0) continue;
+            if (nr >= abi::kKernelCtxMaxRegions) return fail("more live regions than KernelCtx::region_bounds holds");
+            const auto ext = mul_u64(lens[i], uint64_t(p.elem_size));
+            if (!ext) return fail(std::format("'{}': declared extent overflows 64 bits", p.name));
+            ctx.region_bounds[nr] = abi::KernelCtx::RegionBound{uintptr_t(args[i].raw), size_t(*ext), p.is_mut};
+            cap->regions[nr] = ctx.region_bounds[nr];
+            ++nr;
+        }
+        ctx.region_count = nr;
+        cap->region_count = nr;
+        ctx.cap_ctx = cap;
+        cap->ctx = &ctx;
+        active.emplace(&ctx, cap);
+    }
     GenericResult out;
     _mm_lfence();  // no speculative entry into the unit with unchecked arguments
     if (ret_void) {
@@ -2201,6 +2311,62 @@ inline std::expected<GenericResult, std::string> ffi_call_wave_generic(const Exe
         }
     }
     return out;
+}
+
+}  // namespace ffi_detail
+
+// Phase 2.1 .. 2.3 generic gate. Phase 2.4: KernelCtx::watchdog_flag = &kAlwaysZeroFlag (never null), and a unit
+// with any @cap.grant capability is refused (ffi_call_wave_supervised is its only entry).
+inline std::expected<GenericResult, std::string> ffi_call_wave_generic(const ExecutableUnit& unit, const IrContract& contract,
+                                                                        std::span<const GenericArg> args) {
+    return ffi_detail::wave_generic_call(unit, contract, args, nullptr, &kAlwaysZeroFlag);
+}
+
+// =====================================================================================
+// Phase 2.4: supervised FFI ingress (PHASE_2_4_SPEC section 3)
+// =====================================================================================
+struct SupervisedResult {
+    GenericResult value;
+    WatchdogReport watchdog;
+    CapTelemetry io;
+};
+
+// Every ffi_call_wave_generic check, plus:
+//   * cap.policy_denied unless the host allows every capability the unit was granted ((granted & ~allowed) == 0)
+//   * a CapContext (effective caps = granted & allowed, quotas, sandbox root, captured stdio, CLI args) and
+//     KernelCtx::region_bounds from the validated region arguments; the dispatcher serves only this KernelCtx
+//   * a SupervisoryWatchdog (deadline / cancel / quota) whose flag is KernelCtx::watchdog_flag, disarmed and joined
+//     after the RX call returns
+// This overload supervises with a caller-owned watchdog, so another thread can cancel() the running unit; the
+// watchdog is finish()ed (disarmed and joined) before returning.
+inline std::expected<SupervisedResult, std::string> ffi_call_wave_supervised(const ExecutableUnit& unit, const IrContract& contract,
+                                                                             std::span<const GenericArg> args, const CapPolicy& policy,
+                                                                             SupervisoryWatchdog& wd) {
+    if ((policy.allowed_caps & ~kAllCapsMask) != 0) {
+        wd.finish();
+        return std::unexpected(std::format("cap.policy_denied: unknown capability bits 0x{:x} in CapPolicy::allowed_caps",
+                                           policy.allowed_caps & ~kAllCapsMask));
+    }
+    if ((contract.granted_caps & ~policy.allowed_caps) != 0) {
+        wd.finish();
+        return std::unexpected(std::format("cap.policy_denied: the unit requires @cap.grant({}), the host policy allows only {}",
+                                           cap_mask_text(contract.granted_caps), cap_mask_text(policy.allowed_caps)));
+    }
+    CapContext cap;
+    cap.policy = &policy;
+    cap.effective_caps = contract.granted_caps & policy.allowed_caps;
+    cap.watchdog = &wd;
+    auto r = ffi_detail::wave_generic_call(unit, contract, args, &cap, wd.raw_flag());
+    const WatchdogReport report = wd.finish();
+    if (!r) return std::unexpected(r.error());
+    return SupervisedResult{*r, report, std::move(cap.telemetry)};
+}
+
+inline std::expected<SupervisedResult, std::string> ffi_call_wave_supervised(const ExecutableUnit& unit, const IrContract& contract,
+                                                                             std::span<const GenericArg> args, const CapPolicy& policy,
+                                                                             const WatchdogConfig& watchdog_cfg = {}) {
+    SupervisoryWatchdog wd(watchdog_cfg);
+    return ffi_call_wave_supervised(unit, contract, args, policy, wd);
 }
 
 // =====================================================================================

@@ -70,6 +70,20 @@
 //   * req proof.pow2(<u64 parameter>), at most once per parameter (ir.pow2_invalid)
 //   * proof.bounds(<idx> < <len>) in @wave / @fn bodies: one strict '<', an index side that references an SSA
 //     value, balanced non-empty parentheses (valid_bounds_witness_expr; ir.bounds)
+//
+// Phase 2.4 (PHASE_2_4_SPEC.md, certificate schema JOT-CERT/6): capability-gated I/O.
+//   * @cap.grant(none) or @cap.grant(c1, c2, ...) over {stdio, fs_read, fs_write, clock, args, watchdog}
+//     (ir.cap_unknown / ir.cap_duplicate / ir.cap_conflict, umbrella ir.cap_grant) -> IrContract::granted_caps,
+//     bound into the contract MAC; every cap.<op>(...) in @wave / @fn needs its capability (ir.cap_ungranted);
+//     an I/O capability needs abi.spill_frame (ir.cap_spill_frame).
+//   * syscall / sysenter / int / in / out and every FF /2..5 indirect branch stay hard rejects. The ONLY host
+//     entry is the canonical 24-byte __jot_cap_gate, the final 64-byte-aligned span of the buffer, verified
+//     byte-for-byte (cap.gate_malformed) and admitted only for an I/O grant (cap.gate_forbidden). Each
+//     `call __jot_cap_gate` (E8 rel32) comes from a 16-byte-aligned spill frame, is immediately preceded by
+//     `mov ecx, <CapOpId 1..6>` (B9 id; no branch lands on the call: cap.missing_op_id) and names a granted
+//     operation (cap.ungranted_op). The gate adds 8 + 40 = 48 B to the caller's worst-case stack.
+//   * granted_caps, used_caps, uses_cap_gate, cap_gate_offset, cap_slot_offset and uses_watchdog are bound
+//     into the certificate digest.
 #pragma once
 
 #include "jot_ir.hpp"
@@ -185,6 +199,8 @@ struct IrContract {
     std::vector<BorrowReq> borrow_reqs;  // declaration order
     std::vector<uint8_t> pow2_params;    // req proof.pow2(<u64 parameter>): parameter indices, declaration order
     size_t bounds_witnesses = 0;         // proof.bounds(<idx> < <len>) witnesses in @wave
+    // ---- Phase 2.4: @cap.grant(none | c1, c2, ...) capability lattice (CapBit mask, 0 = none) ----------
+    uint32_t granted_caps = 0;
     // Process-private authenticator (HMAC-SHA256 under a per-process random key) over every field
     // ffi_call_wave_generic trusts. Minted only by verify_ir() for a contract that passed; a copied
     // contract whose params / disjoint_pairs / ... were edited carries no valid contract_mac.
@@ -327,6 +343,9 @@ inline void absorb_contract(Sha256& h, const IrContract& c) {
     }
     h.update_u64(c.pow2_params.size());
     for (uint8_t p : c.pow2_params) h.update_u8(p);
+    // Phase 2.4: the granted capability set.
+    str("JOT-CONTRACT/2.4");
+    h.update_u32(c.granted_caps);
 }
 
 // HMAC-SHA256(contract_key, absorb_contract(c)).
@@ -396,8 +415,9 @@ inline bool same_authenticated_fields(const IrContract& a, const IrContract& b) 
             }
         }
     }
-    // Phase 2.3 fields (absorb_contract order).
-    return a.arena_reqs == b.arena_reqs && a.borrow_reqs == b.borrow_reqs && a.pow2_params == b.pow2_params;
+    // Phase 2.3 / 2.4 fields (absorb_contract order).
+    return a.arena_reqs == b.arena_reqs && a.borrow_reqs == b.borrow_reqs && a.pow2_params == b.pow2_params &&
+           a.granted_caps == b.granted_caps;
 }
 
 // Phase 2.2 naming alias (PHASE_2_2_SPEC): field-wise equality of the authenticated contract fields.
@@ -1024,6 +1044,98 @@ inline bool valid_trip_count_expr(std::string_view expr) {
     return depth == 0;
 }
 
+// ---- Phase 2.4: @cap.grant(...) lattice and cap.* operations ------------------------------------
+
+// @cap.grant header "(none)" or "(c1, c2, ...)" -> CapBit mask. Every malformed form is reported with its
+// specific code (ir.cap_unknown / ir.cap_duplicate / ir.cap_conflict) through `bad`; nullopt then.
+template <class Bad>
+inline std::optional<uint32_t> parse_cap_grant(std::string_view hdr, Bad&& bad) {
+    if (hdr.size() < 2 || hdr.front() != '(' || hdr.back() != ')') {
+        bad("ir.cap_grant", "expected @cap.grant(none) or @cap.grant(<cap>, ...)");
+        return std::nullopt;
+    }
+    const auto toks = split_args(hdr.substr(1, hdr.size() - 2), false);
+    if (toks.empty() || std::any_of(toks.begin(), toks.end(), [](const std::string& t) { return t.empty(); })) {
+        bad("ir.cap_grant", "empty capability token");
+        return std::nullopt;
+    }
+    uint32_t mask = 0;
+    bool none = false, ok = true;
+    for (const std::string& t : toks) {
+        if (t == "none") {
+            if (none) {
+                bad("ir.cap_duplicate", "duplicate capability 'none'");
+                ok = false;
+            }
+            none = true;
+            continue;
+        }
+        const auto it = std::find(std::begin(kCapTokens), std::end(kCapTokens), std::string_view(t));
+        if (it == std::end(kCapTokens)) {
+            bad("ir.cap_unknown", std::format("unknown capability '{}' (none, stdio, fs_read, fs_write, clock, args, watchdog)", t));
+            ok = false;
+            continue;
+        }
+        const uint32_t bit = 1u << uint32_t(it - std::begin(kCapTokens));
+        if (mask & bit) {
+            bad("ir.cap_duplicate", std::format("duplicate capability '{}'", t));
+            ok = false;
+        }
+        mask |= bit;
+    }
+    if (none && toks.size() > 1) {
+        bad("ir.cap_conflict", "'none' cannot be combined with any other capability");
+        ok = false;
+    }
+    if (!ok) return std::nullopt;
+    return mask;
+}
+
+struct CapOpUse {
+    std::string name;
+    std::optional<size_t> args;  // nullopt: no balanced argument list
+};
+
+// Every `cap.<name>(...)` call in a @wave / @fn statement head (not preceded by an identifier character).
+inline std::vector<CapOpUse> find_cap_ops(std::string_view h) {
+    std::vector<CapOpUse> out;
+    auto ident = [](char ch) { return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_'; };
+    for (size_t p = h.find("cap."); p != std::string_view::npos; p = h.find("cap.", p + 4)) {
+        if (p > 0 && (ident(h[p - 1]) || h[p - 1] == '%' || h[p - 1] == '.' || h[p - 1] == '@')) continue;
+        size_t e = p + 4;
+        while (e < h.size() && ident(h[e])) ++e;
+        CapOpUse u{std::string(h.substr(p + 4, e - p - 4)), std::nullopt};
+        if (e < h.size() && h[e] == '(') {
+            int depth = 0;
+            size_t close = std::string_view::npos;
+            for (size_t k = e; k < h.size(); ++k) {
+                if (h[k] == '(') ++depth;
+                else if (h[k] == ')' && --depth == 0) {
+                    close = k;
+                    break;
+                }
+            }
+            if (close != std::string_view::npos) {
+                const std::string_view inner = trim(h.substr(e + 1, close - e - 1));
+                u.args = inner.empty() ? 0 : split_args(inner, false).size();
+            }
+        }
+        out.push_back(std::move(u));
+    }
+    return out;
+}
+
+// cap.<name> -> (required capability, arity); nullopt for an unknown operation.
+inline std::optional<std::pair<uint32_t, size_t>> cap_op_signature(std::string_view name) {
+    if (name == "clock_ns") return std::pair<uint32_t, size_t>{kCapClock, 0};
+    if (name == "stdio_write" || name == "stdio_read") return std::pair<uint32_t, size_t>{kCapStdio, 2};
+    if (name == "fs_read") return std::pair<uint32_t, size_t>{kCapFsRead, 4};
+    if (name == "fs_write") return std::pair<uint32_t, size_t>{kCapFsWrite, 4};
+    if (name == "args_copy") return std::pair<uint32_t, size_t>{kCapArgs, 3};
+    if (name == "watchdog_poll") return std::pair<uint32_t, size_t>{kCapWatchdog, 0};
+    return std::nullopt;
+}
+
 }  // namespace tcb_detail
 
 inline constexpr std::string_view kHostSiliconTarget = "x86_64.avx2_golden_cove";
@@ -1091,10 +1203,22 @@ inline IrCheckResult verify_ir(const UnitIR& ir) {
         res.contract.unit = u->header;
     }
 
-    // ---- @cap.grant(none) -------------------------------------------------------------
+    // ---- @cap.grant(none | c1, c2, ...) (Phase 2.4 capability lattice) ----------------------------
+    // Any malformed grant reports its specific code (ir.cap_unknown / ir.cap_duplicate / ir.cap_conflict) and
+    // the umbrella ir.cap_grant.
     if (const Directive* c = ir.find("cap.grant")) {
-        if (c->header != "(none)" || c->has_block || !c->target.empty()) {
-            add("ir.cap_grant", "@cap.grant", "Milestone 0.1 units must declare @cap.grant(none) (no I/O, no syscalls)");
+        bool bad_grant = false;
+        auto bad = [&](std::string code, std::string msg) {
+            bad_grant = true;
+            add(std::move(code), "@cap.grant", std::move(msg));
+        };
+        if (c->has_block || !c->target.empty()) {
+            bad("ir.cap_grant", "@cap.grant takes no target and no block");
+        } else if (auto m = parse_cap_grant(c->header, bad)) {
+            res.contract.granted_caps = *m;
+        }
+        if (bad_grant && !std::any_of(D.begin(), D.end(), [](const Diagnostic& d) { return d.code == "ir.cap_grant"; })) {
+            add("ir.cap_grant", "@cap.grant", std::format("invalid capability grant '@cap.grant{}'", c->header));
         }
     }
 
@@ -1543,6 +1667,19 @@ inline IrCheckResult verify_ir(const UnitIR& ir) {
                     ++res.contract.terminates;
                 }
             }
+            // Phase 2.4: cap.<op>(...) needs its capability in @cap.grant(...) (ir.cap_ungranted).
+            for (const CapOpUse& u : find_cap_ops(h)) {
+                const auto sig = cap_op_signature(u.name);
+                if (!sig) {
+                    add("ir.cap_unknown", where, std::format("unknown capability operation 'cap.{}'", u.name));
+                } else if (!u.args || *u.args != sig->second) {
+                    add("ir.cap_op", where, std::format("cap.{} takes exactly {} argument(s)", u.name, sig->second));
+                } else if ((sig->first & res.contract.granted_caps) == 0) {
+                    add("ir.cap_ungranted", where,
+                        std::format("cap.{} requires @cap.grant({}), the unit grants @cap.grant({})", u.name, cap_mask_text(sig->first),
+                                    cap_mask_text(res.contract.granted_caps)));
+                }
+            }
             Cf kind = Cf::Top;
             // Counted loops: template units use `wave.loop`, generic @wave SSA units `wave.for`.
             const bool counted = starts_with(h, "wave.loop ") || starts_with(h, "wave.for ");
@@ -1902,6 +2039,13 @@ inline IrCheckResult verify_ir(const UnitIR& ir) {
         }
         if (align != 1) add("ir.dsb_align_missing", "@silicon", "exactly one code.dsb_align(...) is required");
     }
+    // Phase 2.4: I/O capabilities reach the host through `call __jot_cap_gate`, which needs a 16-byte-aligned
+    // rsp at every call site: only a canonical spill frame provides one (watchdog-only units may stay leaves).
+    if ((res.contract.granted_caps & kIoCapsMask) != 0 && !res.contract.has_spill_frame) {
+        add("ir.cap_spill_frame", "@silicon",
+            std::format("@cap.grant({}) performs host I/O through __jot_cap_gate and requires abi.spill_frame(...)",
+                        cap_mask_text(res.contract.granted_caps)));
+    }
     // Helpers are reachable only through verified direct calls: a module with @fn must bound its call graph.
     if (!res.contract.fns.empty() && !res.contract.has_call_graph) {
         add("ir.call_graph_missing", "@silicon",
@@ -2012,13 +2156,20 @@ struct VerificationCertificate {
     // Measured transitive worst-case stack of each span (stack[i] of the call graph, same order as
     // fn_spans; empty for a single-function unit). Bound per call against each @fn proof.stack_bound.
     std::vector<uint32_t> fn_stack_bytes;
+    // Phase 2.4 (JOT-CERT/6): capability lattice and the sealed capability gate.
+    uint32_t granted_caps = 0;         // @cap.grant(...) the unit was verified under (verifier input)
+    uint32_t used_caps = 0;            // capabilities of every verified `mov ecx, <op>; call __jot_cap_gate` site
+    bool uses_cap_gate = false;        // the final span is the canonical 24-byte __jot_cap_gate
+    uint32_t cap_gate_offset = 0;      // gate span offset (64-byte aligned; 0 without a gate)
+    uint32_t cap_slot_offset = 0;      // its 8-byte sealed pointer slot (= cap_gate_offset + 16 = code_size - 8)
+    bool uses_watchdog = false;        // @cap.grant(.. watchdog ..): the unit may poll KernelCtx::watchdog_flag
     bool verified = false;
     std::vector<Diagnostic> diagnostics;
     std::vector<DecodedInst> listing;  // the TCB's own decode (for provenance cross-check)
     Digest cert_digest{};              // SHA-256 binding of all fields above
 };
 
-inline constexpr std::string_view kCertSchema = "JOT-CERT/5";
+inline constexpr std::string_view kCertSchema = "JOT-CERT/6";
 
 inline Digest compute_cert_digest(const VerificationCertificate& c) {
     Sha256 h;
@@ -2049,6 +2200,12 @@ inline Digest compute_cert_digest(const VerificationCertificate& c) {
     }
     h.update_u32(static_cast<uint32_t>(c.fn_stack_bytes.size()));
     for (uint32_t b : c.fn_stack_bytes) h.update_u32(b);
+    // Phase 2.4 capability facts.
+    h.update_u32(c.granted_caps);
+    h.update_u32(c.used_caps);
+    h.update_u8(uint8_t((c.uses_cap_gate ? 1u : 0u) | (c.uses_watchdog ? 2u : 0u)));
+    h.update_u32(c.cap_gate_offset);
+    h.update_u32(c.cap_slot_offset);
     h.update_u8(c.verified ? 1 : 0);
     h.update_u32(static_cast<uint32_t>(c.diagnostics.size()));
     for (const Diagnostic& d : c.diagnostics) {
@@ -3414,6 +3571,12 @@ struct X64Policy {
     // with stack[i] = frame_bytes[i] + 8*P_i + max_{i -> j} (8 + stack[j]) -- the transitive worst-case
     // bytes function i (with every callee it can reach) occupies below its own return address.
     std::vector<uint32_t> fn_stack_bounds;
+    // Phase 2.4: @cap.grant(...) of the unit, and (optionally) the expected __jot_cap_gate position. The gate is
+    // recognized as the final FunctionSpan named "__jot_cap_gate"; has_cap_gate additionally REQUIRES it there,
+    // at cap_gate_offset.
+    uint32_t granted_caps = 0;
+    bool has_cap_gate = false;
+    uint32_t cap_gate_offset = 0;
 };
 
 // Phase 2.2: the frame policy of a @fn helper span. Every helper is verified as an automatic canonical
@@ -3422,6 +3585,39 @@ struct X64Policy {
 inline uint32_t fn_span_max_scratch(uint32_t stack_bound) { return std::min(kSpillAutoMaxScratch, stack_bound & ~7u); }
 
 namespace tcb_detail {
+
+// Phase 2.4 canonical __jot_cap_gate (PHASE_2_4_SPEC section 2), the TCB's own copy (never the encoder's):
+//   48 83 EC 28            sub  rsp, 40               ; 32 B Win64 home space + 8 B: rsp % 16 == 0 at the call
+//   FF 15 06 00 00 00      call qword ptr [rip + 6]   ; next rip = gate + 10, + 6 = gate + 16: the slot
+//   48 83 C4 28            add  rsp, 40
+//   C3                     ret
+//   90                     nop
+//   00 x 8                 sealed pointer slot (zero in the verified buffer; loader-filled before RX sealing)
+inline constexpr uint8_t kCapGateStub[16] = {0x48, 0x83, 0xEC, 0x28, 0xFF, 0x15, 0x06, 0x00,
+                                             0x00, 0x00, 0x48, 0x83, 0xC4, 0x28, 0xC3, 0x90};
+
+inline bool cap_gate_bytes_ok(std::span<const uint8_t> g) {
+    if (g.size() != kCapGateBytes || std::memcmp(g.data(), kCapGateStub, sizeof(kCapGateStub)) != 0) return false;
+    return std::all_of(g.begin() + kCapGateSlotOffset, g.end(), [](uint8_t b) { return b == 0; });
+}
+
+// The TCB's listing of a verified gate: its five instructions and the slot as an 8-byte data pseudo-entry.
+inline void cap_gate_listing(uint64_t off, std::vector<DecodedInst>& out) {
+    auto put = [&](uint64_t at, uint64_t len, const char* mn, Flow f) {
+        DecodedInst d;
+        d.offset = size_t(at);
+        d.length = size_t(len);
+        d.mnemonic = mn;
+        d.flow = f;
+        out.push_back(std::move(d));
+    };
+    put(off + 0, 4, "sub rsp, 40 ; __jot_cap_gate", Flow::Seq);
+    put(off + 4, 6, "call qword ptr [rip+6] ; sealed cap slot", Flow::Seq);
+    put(off + 10, 4, "add rsp, 40", Flow::Seq);
+    put(off + 14, 1, "ret", Flow::Ret);
+    put(off + 15, 1, "nop", Flow::Seq);
+    put(off + 16, 8, ".quad cap_dispatch ; sealed read-only slot (not code)", Flow::Seq);
+}
 
 // Single-function verification: exactly the Phase 1 .. 2.1 policy (+ Phase 2.2 guarded division and
 // the abi.spill_frame(auto) scratch bound).
@@ -3432,6 +3628,8 @@ inline VerificationCertificate verify_x64_single(std::span<const uint8_t> code, 
     cert.code_size = code.size();
     cert.uses_spill_frame = pol.spill_frame;
     cert.fn_count = 1;
+    cert.granted_caps = pol.granted_caps;
+    cert.uses_watchdog = (pol.granted_caps & kCapWatchdog) != 0;
 
     Decoder dec(code, pol.spill_frame);
     dec.run();
@@ -3503,6 +3701,11 @@ inline VerificationCertificate verify_x64_multi(std::span<const uint8_t> code, c
     cert.fn_count = uint32_t(spans.size());
     cert.uses_spill_frame = spans.front().has_spill_frame;
     cert.fn_spans = spans;
+    cert.granted_caps = pol.granted_caps;
+    cert.uses_watchdog = (pol.granted_caps & kCapWatchdog) != 0;
+    // Phase 2.4: the canonical capability gate is exactly the final span named __jot_cap_gate (never the entry).
+    const size_t gi = spans.size() > 1 && spans.back().name == kCapGateSpanName ? spans.size() - 1 : spans.size();
+    const bool gate = gi < spans.size();
     auto& D = cert.diagnostics;
     auto add = [&](std::string c, std::string where, std::string msg) { D.push_back(Diagnostic{std::move(c), std::move(where), std::move(msg)}); };
     auto at = [](uint64_t pc) { return std::format("pc=0x{:04x}", pc); };
@@ -3533,6 +3736,8 @@ inline VerificationCertificate verify_x64_multi(std::span<const uint8_t> code, c
             else if (i > 0 && s.offset % 64 != 0) layout = std::format("helper function '{}' at offset {} is not 64-byte aligned", s.name, s.offset);
             else if (uint64_t(s.offset) + s.size > code.size()) layout = std::format("function '{}' lies outside the buffer", s.name);
             else if (s.name.empty() || !names.insert(s.name).second) layout = std::format("function name '{}' is empty or not unique", s.name);
+            else if (s.name == kCapGateSpanName && i != gi) layout = "__jot_cap_gate must be the final span of the buffer (never the entry)";
+            else if (i == gi && (s.has_spill_frame || s.spill_auto)) layout = "__jot_cap_gate carries no spill-frame policy";
             else if (s.spill_auto && (!s.has_spill_frame || s.max_scratch > kSpillAutoMaxScratch || s.max_scratch % 8 != 0)) {
                 layout = std::format("function '{}': invalid automatic spill-frame policy", s.name);
             }
@@ -3572,7 +3777,25 @@ inline VerificationCertificate verify_x64_multi(std::span<const uint8_t> code, c
         const FunctionSpan& sp = spans[fi];
         if (pos < sp.offset) decode_gap(pos, sp.offset);
         pos = size_t(sp.offset) + sp.size;
-        Decoder dec(code.subspan(sp.offset, sp.size), sp.has_spill_frame, sp.offset, pol.call_graph);
+        if (fi == gi) {
+            // Phase 2.4: the gate is verified byte-for-byte (never decoded as user code: its `call [rip+6]` and the
+            // 8-byte data slot exist nowhere else). 24 canonical bytes, 64-byte aligned, ending the buffer.
+            if (sp.size != kCapGateBytes || sp.offset % 64 != 0 || uint64_t(sp.offset) + kCapGateBytes != code.size() ||
+                !cap_gate_bytes_ok(code.subspan(sp.offset, sp.size))) {
+                add("cap.gate_malformed", at(sp.offset),
+                    std::format("__jot_cap_gate [0x{:04x}, +{}) is not the canonical 24-byte stub (sub rsp, 40; call [rip+6]; "
+                                "add rsp, 40; ret; nop; 8 zero slot bytes) at a 64-byte-aligned offset ending the buffer",
+                                sp.offset, sp.size));
+                Decoder g(code.subspan(sp.offset, sp.size), false, sp.offset, false);
+                g.run();
+                cert.listing.insert(cert.listing.end(), g.insts.begin(), g.insts.end());
+            } else {
+                cap_gate_listing(sp.offset, cert.listing);
+            }
+            fns[fi].frame = kCapGateFrameBytes;  // stack[gate] = 40: a call to it occupies 8 + 40 = 48 B
+            continue;
+        }
+        Decoder dec(code.subspan(sp.offset, sp.size), sp.has_spill_frame, sp.offset, pol.call_graph || gate);
         dec.run();
         VerificationCertificate fc;  // this function's listing / frame facts / diagnostics (absolute pcs)
         fc.diagnostics = std::move(dec.diags);
@@ -3630,7 +3853,35 @@ inline VerificationCertificate verify_x64_multi(std::span<const uint8_t> code, c
                 for (size_t q = 1; q < spans.size(); ++q) {
                     if (int64_t(spans[q].offset) == t) j = q;
                 }
-                if (j == spans.size()) {
+                if (gate && j == gi) {
+                    // Phase 2.4 capability site: `mov ecx, <CapOpId>` (exactly B9 id) immediately before the call,
+                    // no branch landing on the call (it would skip the mov), op id 1..6 granted by @cap.grant.
+                    const DecodedInst& c = fc.listing[k];
+                    const bool mov_ok = k > 0 && fc.listing[k - 1].length == 5 && fc.listing[k - 1].offset + 5 == c.offset &&
+                                        code[fc.listing[k - 1].offset] == 0xB9;
+                    if (!mov_ok) {
+                        fadd("cap.missing_op_id", at(c.offset), "call __jot_cap_gate must be immediately preceded by `mov ecx, <CapOpId>` (B9 imm32)");
+                    } else if (targets.count(int64_t(c.offset))) {
+                        fadd("cap.missing_op_id", at(c.offset), "a branch targets the call __jot_cap_gate, bypassing its `mov ecx, <CapOpId>`");
+                    } else {
+                        const size_t m = fc.listing[k - 1].offset;
+                        const uint32_t op = uint32_t(code[m + 1]) | (uint32_t(code[m + 2]) << 8) | (uint32_t(code[m + 3]) << 16) |
+                                            (uint32_t(code[m + 4]) << 24);
+                        const uint32_t bit = required_cap_bit(op);
+                        if (bit == kCapNone || (bit & kIoCapsMask) == 0 || (bit & pol.granted_caps) == 0) {
+                            fadd("cap.ungranted_op", at(c.offset),
+                                 bit == kCapNone ? std::format("capability operation id {} is not a CapOpId (1..6)", op)
+                                                 : std::format("cap.{} requires @cap.grant({}), the unit grants @cap.grant({})", cap_op_name(op),
+                                                               cap_mask_text(bit), cap_mask_text(pol.granted_caps)));
+                        } else {
+                            cert.used_caps |= bit;
+                        }
+                    }
+                    fns[fi].callees.push_back(j);
+                } else if (!pol.call_graph) {
+                    fadd("abi.call", at(fc.listing[k].offset),
+                         "call (stack push) to anything but __jot_cap_gate requires abi.call_graph(...)");
+                } else if (j == spans.size()) {
                     fadd("cfi.call_target", at(fc.listing[k].offset),
                          std::format("call target {} is not the entry of a helper function (spans[1..]; never the entry unit, "
                                      "mid-function or outside the buffer)", t));
@@ -3659,6 +3910,24 @@ inline VerificationCertificate verify_x64_multi(std::span<const uint8_t> code, c
         cert.uses_nt_stores = cert.uses_nt_stores || dec.nt_stores_used;
         cert.listing.insert(cert.listing.end(), fc.listing.begin(), fc.listing.end());
         D.insert(D.end(), FD.begin(), FD.end());
+    }
+
+    // ---- (2b) Phase 2.4: the gate is licensed only by an I/O capability -----------------------------
+    if (gate) {
+        cert.uses_cap_gate = true;
+        cert.cap_gate_offset = spans[gi].offset;
+        cert.cap_slot_offset = spans[gi].offset + kCapGateSlotOffset;
+        if ((pol.granted_caps & kIoCapsMask) == 0) {
+            add("cap.gate_forbidden", at(spans[gi].offset),
+                std::format("__jot_cap_gate in a @cap.grant({}) unit: only stdio / fs_read / fs_write / clock / args grant host I/O",
+                            cap_mask_text(pol.granted_caps)));
+        }
+        if (pol.has_cap_gate && pol.cap_gate_offset != spans[gi].offset) {
+            add("cap.gate_malformed", at(spans[gi].offset),
+                std::format("__jot_cap_gate at 0x{:04x}, policy expects 0x{:04x}", spans[gi].offset, pol.cap_gate_offset));
+        }
+    } else if (pol.has_cap_gate) {
+        add("cap.gate_malformed", "unit", "the policy declares a __jot_cap_gate, but the final span is not one");
     }
 
     // ---- (3) static call graph: acyclic, worst-case depth and stack ----------------------------------
@@ -3702,12 +3971,13 @@ inline VerificationCertificate verify_x64_multi(std::span<const uint8_t> code, c
                 std::format("worst-case stack of {} B exceeds the bound of {} B (max_stack_bytes, one 4 KiB guard page)", stack[0], limit));
         }
         // Phase 2.2 @fn proof.stack_bound(B): transitive worst-case stack of each helper (see X64Policy).
-        if (!pol.fn_stack_bounds.empty() && pol.fn_stack_bounds.size() != n) {
+        const size_t nb = gate ? n - 1 : n;  // the gate carries no proof.stack_bound (its 40 B frame is fixed)
+        if (!pol.fn_stack_bounds.empty() && pol.fn_stack_bounds.size() != nb) {
             add("abi.fn_stack_bound_exceeded", "call graph",
                 std::format("{} proof.stack_bound values for {} functions: every function needs exactly one bound",
-                            pol.fn_stack_bounds.size(), n));
+                            pol.fn_stack_bounds.size(), nb));
         } else if (!pol.fn_stack_bounds.empty()) {
-            for (size_t i = 0; i < n; ++i) {
+            for (size_t i = 0; i < nb; ++i) {
                 if (stack[i] > pol.fn_stack_bounds[i]) {
                     add("abi.fn_stack_bound_exceeded", std::format("@fn {}", spans[i].name),
                         std::format("function '{}' needs {} B of stack below its return address (frame {} B + {} pushes + "
@@ -3727,7 +3997,7 @@ inline VerificationCertificate verify_x64_multi(std::span<const uint8_t> code, c
 // per function with the static call graph (PHASE_2_2_SPEC 4.2).
 inline VerificationCertificate verify_x64(std::span<const uint8_t> code, const Digest& ir_hash, const X64Policy& pol,
                                           std::span<const FunctionSpan> spans = {}) {
-    if (!pol.call_graph && spans.size() <= 1) return tcb_detail::verify_x64_single(code, ir_hash, pol);
+    if (!pol.call_graph && !pol.has_cap_gate && spans.size() <= 1) return tcb_detail::verify_x64_single(code, ir_hash, pol);
     return tcb_detail::verify_x64_multi(code, ir_hash, pol, std::vector<FunctionSpan>(spans.begin(), spans.end()));
 }
 
@@ -3740,6 +4010,7 @@ inline X64Policy x64_policy(const IrContract& ct) {
     p.spill_gprs = ct.spill_save_gprs;
     p.spill_xmms = ct.spill_save_xmms;
     p.call_graph = ct.has_call_graph;
+    p.granted_caps = ct.granted_caps;
     if (ct.has_call_graph) {
         p.max_depth = ct.call_max_depth;
         p.max_stack_bytes = ct.call_max_stack_bytes;
@@ -3757,6 +4028,27 @@ inline X64Policy x64_policy(const IrContract& ct) {
 // a linear decode of the whole buffer; a function ends at a `ret` whose following bytes are canonical nop
 // padding up to the next 64-byte boundary, where the next function begins. Fails closed (nullopt) unless
 // exactly 1 + fns.size() functions result -- every derived span is then fully verified by verify_x64.
+// Phase 2.4: offset of a canonical __jot_cap_gate ending the buffer (64-byte aligned, zero slot), if any.
+inline std::optional<uint32_t> detect_cap_gate(std::span<const uint8_t> code) {
+    if (code.size() <= kCapGateBytes || code.size() >= UINT32_MAX) return std::nullopt;
+    const size_t off = code.size() - kCapGateBytes;
+    if (off % 64 != 0 || !tcb_detail::cap_gate_bytes_ok(code.subspan(off))) return std::nullopt;
+    return uint32_t(off);
+}
+
+// Phase 2.4: end of the code before a gate: the last `ret` followed only by canonical nop padding (nullopt if the
+// bytes do not decode or no such ret exists; verification of the derived spans then fails closed).
+inline std::optional<uint32_t> function_extent(std::span<const uint8_t> code) {
+    if (code.empty() || code.size() >= UINT32_MAX) return std::nullopt;
+    tcb_detail::Decoder dec(code, true, 0, true);
+    dec.run();
+    if (dec.fatal || dec.insts.empty()) return std::nullopt;
+    size_t k = dec.insts.size();
+    while (k > 0 && tcb_detail::canonical_nop(code.subspan(dec.insts[k - 1].offset, dec.insts[k - 1].length))) --k;
+    if (k == 0 || dec.insts[k - 1].flow != Flow::Ret) return std::nullopt;
+    return uint32_t(dec.insts[k - 1].offset + dec.insts[k - 1].length);
+}
+
 inline std::optional<std::vector<FunctionSpan>> derive_module_spans(const IrContract& ct, std::span<const uint8_t> code) {
     if (ct.fns.empty() || code.empty() || code.size() >= UINT32_MAX) return std::nullopt;
     tcb_detail::Decoder dec(code, true, 0, true);
@@ -3811,6 +4103,9 @@ inline VerificationCertificate reverify_machine_code(std::span<const uint8_t> co
     X64Policy pol;
     pol.spill_frame = c.uses_spill_frame;
     pol.call_graph = c.uses_call_graph;
+    pol.granted_caps = c.granted_caps;  // Phase 2.4: digest-bound grant and gate position
+    pol.has_cap_gate = c.uses_cap_gate;
+    pol.cap_gate_offset = c.cap_gate_offset;
     return verify_x64(code, c.sha256_ir, pol, c.fn_spans);
 }
 
@@ -3819,17 +4114,27 @@ inline VerificationCertificate reverify_machine_code(std::span<const uint8_t> co
 inline VerificationCertificate certify_unit(const UnitIR& ir, std::span<const uint8_t> code, std::span<const FunctionSpan> spans = {}) {
     const IrCheckResult irc = verify_ir(ir);
     const IrContract& ct = irc.contract;
-    const X64Policy pol = x64_policy(ct);
+    X64Policy pol = x64_policy(ct);
     std::vector<FunctionSpan> synth;
     bool derive_failed = false;
+    // Phase 2.4: a buffer ending in the canonical gate is split into its functions + the __jot_cap_gate span (the
+    // gate is then verified against the unit's @cap.grant: cap.gate_forbidden for a pure / watchdog-only unit).
+    const auto gate = spans.empty() ? detect_cap_gate(code) : std::nullopt;
+    if (gate) {
+        pol.has_cap_gate = true;
+        pol.cap_gate_offset = *gate;
+    }
+    const std::span<const uint8_t> body = gate ? code.first(*gate) : code;
+    const uint32_t body_end = gate ? function_extent(body).value_or(*gate) : uint32_t(std::min<size_t>(code.size(), UINT32_MAX));
     if (spans.empty() && !ct.fns.empty()) {  // Phase 2.2 @module: spans derived from the IR + bytes
-        if (auto d = derive_module_spans(ct, code)) synth = std::move(*d);
+        if (auto d = derive_module_spans(ct, body.first(body_end))) synth = std::move(*d);
         else derive_failed = true;
     }
-    if (spans.empty() && synth.empty() && ct.has_call_graph) {
-        synth.push_back(FunctionSpan{ct.unit.empty() ? std::string("entry") : ct.unit, 0, uint32_t(std::min<size_t>(code.size(), UINT32_MAX)),
-                                     ct.has_spill_frame, ct.spill_auto, pol.max_scratch, ct.spill_save_gprs, ct.spill_save_xmms});
+    if (spans.empty() && synth.empty() && (ct.has_call_graph || gate)) {
+        synth.push_back(FunctionSpan{ct.unit.empty() ? std::string("entry") : ct.unit, 0, body_end, ct.has_spill_frame, ct.spill_auto,
+                                     pol.max_scratch, ct.spill_save_gprs, ct.spill_save_xmms});
     }
+    if (gate) synth.push_back(FunctionSpan{std::string(kCapGateSpanName), *gate, kCapGateBytes, false, false, 0, 0, 0});
     if (!synth.empty()) spans = synth;
     VerificationCertificate cert = verify_x64(code, merkle_root(ir), pol, spans);
     if (derive_failed) {
@@ -3871,7 +4176,9 @@ inline VerificationCertificate certify_unit(const UnitIR& ir, std::span<const ui
                 cert.diagnostics.push_back(Diagnostic{"abi.spill_frame_mismatch", "@silicon: abi.spill_frame",
                                                       std::format("entry function span '{}' frame policy != IR abi.spill_frame", e.name)});
             }
-            bool names_ok = cert.fn_spans.size() == 1 + ct.fns.size() && e.name == ct.unit;
+            // Phase 2.4: the final __jot_cap_gate span is not a function of the IR.
+            const size_t nspans = cert.fn_spans.size() - (cert.uses_cap_gate ? 1 : 0);
+            bool names_ok = nspans == 1 + ct.fns.size() && e.name == ct.unit;
             for (size_t i = 0; names_ok && i < ct.fns.size(); ++i) {
                 // Phase 2.2: each helper is verified under the IR-derived helper policy (automatic frame,
                 // scratch bounded by its proof.stack_bound) -- never a weaker caller-chosen policy.

@@ -2,7 +2,7 @@
 //
 // A verified unit is keyed by
 //
-//     key = SHA-256( "JOT-CACHE/5" || merkle_root(ir) || kVerifierBuildDigest || kHostSiliconTarget )
+//     key = SHA-256( "JOT-CACHE/6" || merkle_root(ir) || kVerifierBuildDigest || kHostSiliconTarget )
 //
 // so any change to the IR, to the verifier's obligation set (TCB certificate format +
 // hybrid-verifier schema) or to the silicon target yields a different key.
@@ -15,9 +15,11 @@
 //                      header : "JOTCIDX1" | u32 version | u32 record_size | u64 count |
 //                               u64 next_seq | 32 B verifier build digest
 //                      record : 32 B key | u64 last_access_seq | u32 blob_size | u32 flags | 16 B zero
-//   <hex_key>.jcert  one self-checking blob per entry ("JOTCERT1" | u32 blob version | "JOT-CACHE/5" ...
-//                    SHA-256 trailer): code bytes, VerificationCertificate fields + digest (JOT-CERT/5:
-//                    incl. uses_call_graph, fn_count, call_graph_depth, call_graph_max_stack, fn_spans), Tier 1/2/3 verdicts / proofs /
+//   <hex_key>.jcert  one self-checking blob per entry ("JOTCERT1" | u32 blob version | "JOT-CACHE/6" ...
+//                    SHA-256 trailer): code bytes, VerificationCertificate fields + digest (JOT-CERT/6:
+//                    incl. uses_call_graph, fn_count, call_graph_depth, call_graph_max_stack, fn_spans, and the
+//                    Phase 2.4 granted_caps, used_caps, uses_cap_gate, cap_gate_offset, cap_slot_offset,
+//                    uses_watchdog), Tier 1/2/3 verdicts / proofs /
 //                    timings, the report binding (IR root, code hash, certificate digest, report
 //                    digest), the Silicon Provenance Map (interned L2/L0 strings) and build provenance.
 //   .jot-*.tmp       in-flight atomic writes of this cache (the only temp files it ever deletes).
@@ -89,10 +91,11 @@ inline constexpr uint32_t kProofCacheIndexVersion = 1;
 inline constexpr uint32_t kProofCacheRecordSize = 64;
 inline constexpr uint32_t kProofCacheBlobVersion = 4;
 inline constexpr std::string_view kProofCacheDefaultDir = ".jot-cache";
-// Phase 2.2 cache schema. The numeric blob container version stays 4 (the blob framing is unchanged); the
-// schema tag written right after it, the cache key and the verifier build digest all name JOT-CACHE/5, so
-// an entry written by an earlier build is never looked up (different key) nor decoded (schema mismatch).
-inline constexpr std::string_view kProofCacheSchema = "JOT-CACHE/5";
+// Phase 2.4 cache schema. The numeric blob container version stays 4 (the "JOTCERT1" framing is unchanged); the
+// schema tag written right after it, the cache key and the verifier build digest all name JOT-CACHE/6 (the
+// certificate record gained the JOT-CERT/6 capability fields), so an entry written by an earlier build is never
+// looked up (different key) nor decoded (schema mismatch).
+inline constexpr std::string_view kProofCacheSchema = "JOT-CACHE/6";
 
 // Digest of everything that defines "what was proven": the TCB certificate format, the
 // hybrid verifier's obligation schema and the cache format itself.
@@ -289,6 +292,12 @@ inline std::vector<uint8_t> encode_blob(const CacheEntry& e) {
     }
     w.u32(uint32_t(c.fn_stack_bytes.size()));
     for (uint32_t b : c.fn_stack_bytes) w.u32(b);
+    // JOT-CERT/6: capability lattice + sealed capability gate
+    w.u32(c.granted_caps);
+    w.u32(c.used_caps);
+    w.u8(uint8_t((c.uses_cap_gate ? 1u : 0u) | (c.uses_watchdog ? 2u : 0u)));
+    w.u32(c.cap_gate_offset);
+    w.u32(c.cap_slot_offset);
     w.u8(c.verified ? 1 : 0);
     w.digest(c.cert_digest);
     // Hybrid verifier verdicts
@@ -385,6 +394,22 @@ inline std::optional<CacheEntry> decode_blob(std::span<const uint8_t> blob) {
     if (auto n = r.count(4)) {
         if (*n > kMaxFunctionSpans) return std::nullopt;
         for (uint32_t i = 0; i < *n && r.ok; ++i) c.fn_stack_bytes.push_back(r.u32());
+    }
+    c.granted_caps = r.u32();
+    c.used_caps = r.u32();
+    const uint8_t cap_flags = r.u8();
+    if (cap_flags > 3) return std::nullopt;
+    c.uses_cap_gate = (cap_flags & 1u) != 0;
+    c.uses_watchdog = (cap_flags & 2u) != 0;
+    c.cap_gate_offset = r.u32();
+    c.cap_slot_offset = r.u32();
+    // Structural sanity (the re-derived certificate below is the real check): only known capability bits, used
+    // within granted, and a gate exactly when its slot is the last 8 code bytes.
+    if ((c.granted_caps & ~kAllCapsMask) != 0 || (c.used_caps & ~c.granted_caps) != 0 ||
+        c.uses_watchdog != ((c.granted_caps & kCapWatchdog) != 0) ||
+        (c.uses_cap_gate ? (c.cap_slot_offset != c.cap_gate_offset + kCapGateSlotOffset || uint64_t(c.cap_slot_offset) + 8 != c.code_size)
+                         : (c.cap_gate_offset != 0 || c.cap_slot_offset != 0 || c.used_caps != 0))) {
+        return std::nullopt;
     }
     c.verified = r.u8() != 0;
     c.cert_digest = r.digest();
@@ -769,7 +794,8 @@ private:
             case uint32_t(K::AxpyF32):
             case uint32_t(K::ClampSumF32):
             case uint32_t(K::SpmvCsrF32):
-                return !c.uses_spill_frame && !c.uses_call_graph && c.fn_count <= 1 && abi_store_mismatch(c, K(abi_tag)) == nullptr;
+                return !c.uses_spill_frame && !c.uses_call_graph && c.fn_count <= 1 && c.granted_caps == 0 && !c.uses_cap_gate &&
+                       abi_store_mismatch(c, K(abi_tag)) == nullptr;
             case uint32_t(K::WaveGeneric):
                 // Phase 2.2: spill-frame and multi-function (@module) template-free units, with a self-consistent
                 // certificate (entry span frame == certificate frame; spans cover every function). The IR's
@@ -778,11 +804,13 @@ private:
                     return false;
                 }
                 if (c.fn_spans.empty() && c.fn_count > 1) return false;
+                // Phase 2.4: a capability gate is the certificate's final span.
+                if (c.uses_cap_gate && (c.fn_spans.empty() || c.fn_spans.back().name != kCapGateSpanName)) return false;
                 return abi_store_mismatch(c, K(abi_tag)) == nullptr;
             case uint32_t(K::GemmMicro6x16F32):
                 // Exactly the gemm_micro_6x16_f32 certificate shape (gemm_abi_identity): a generic spill-frame
                 // unit that also writes memory is never cached under the GEMM entry convention.
-                return gemm_abi_identity(c) && abi_store_mismatch(c, K(abi_tag)) == nullptr;
+                return gemm_abi_identity(c) && c.granted_caps == 0 && !c.uses_cap_gate && abi_store_mismatch(c, K(abi_tag)) == nullptr;
             default:  // probes (ProbeAddChain / ProbeFma* / ProbeLoadBw) and undefined tags
                 return false;
         }
@@ -834,7 +862,9 @@ private:
             fresh.uses_nt_stores != c.uses_nt_stores || fresh.uses_call_graph != c.uses_call_graph ||
             fresh.fn_count != c.fn_count || fresh.call_graph_depth != c.call_graph_depth ||
             fresh.call_graph_max_stack != c.call_graph_max_stack || fresh.fn_spans != c.fn_spans ||
-            fresh.code_size != e->code.size()) {
+            fresh.granted_caps != c.granted_caps || fresh.used_caps != c.used_caps || fresh.uses_cap_gate != c.uses_cap_gate ||
+            fresh.cap_gate_offset != c.cap_gate_offset || fresh.cap_slot_offset != c.cap_slot_offset ||
+            fresh.uses_watchdog != c.uses_watchdog || fresh.code_size != e->code.size()) {
             return std::nullopt;
         }
         e->cert = std::move(fresh);

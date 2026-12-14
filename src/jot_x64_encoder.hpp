@@ -1133,6 +1133,43 @@ private:
 // =====================================================================================
 // Compiled kernel + templates
 // =====================================================================================
+// =====================================================================================
+// Phase 2.4: the canonical capability gate (PHASE_2_4_SPEC section 2)
+// =====================================================================================
+// emit_cap_gate_stub() pads to a 64-byte boundary with canonical nops, binds `gate` and emits the exact
+// 24-byte __jot_cap_gate. It must be the LAST thing in the buffer: the caller records the returned offset as
+// the final FunctionSpan "__jot_cap_gate" (size 24). The 8-byte slot stays zero here; only the loader fills it
+// (with cap_dispatch_entry_addr()) in the RW staging buffer before sealing the page read+execute.
+//   48 83 ec 28 | ff 15 06 00 00 00 | 48 83 c4 28 | c3 | 90 | 00 x 8
+inline constexpr uint8_t kCapGateStubBytes[16] = {0x48, 0x83, 0xEC, 0x28, 0xFF, 0x15, 0x06, 0x00,
+                                                  0x00, 0x00, 0x48, 0x83, 0xC4, 0x28, 0xC3, 0x90};
+
+inline uint32_t emit_cap_gate_stub(CodeBuffer& b, CodeBuffer::Label gate) {
+    b.align(64, "__jot_cap_gate entry (64-byte aligned final span)");
+    const size_t off = b.bytes.size();
+    b.bind(gate);
+    b.context("cap.gate", "PHASE_2_4_SPEC 2: sealed capability gate");
+    auto put = [&](std::string desc, std::initializer_list<uint8_t> bytes) {
+        b.inst(std::move(desc));
+        for (uint8_t v : bytes) b.u8(v);
+    };
+    put("sub rsp, 40 ; __jot_cap_gate: 32 B home space, rsp % 16 == 0 at the host call", {0x48, 0x83, 0xEC, 0x28});
+    put("call qword ptr [rip+6] ; sealed slot -> jot_cap_dispatch", {0xFF, 0x15, 0x06, 0x00, 0x00, 0x00});
+    put("add rsp, 40", {0x48, 0x83, 0xC4, 0x28});
+    put("ret", {0xC3});
+    put("nop ; pad the slot to an 8-byte boundary", {0x90});
+    put(".quad 0 ; sealed read-only dispatch slot (loader-filled before RX sealing)", {0, 0, 0, 0, 0, 0, 0, 0});
+    return uint32_t(off);
+}
+
+// One capability call site: `mov ecx, <op>` (B9 id, via Asm::mov_r32_imm32) immediately followed by
+// `call __jot_cap_gate` (E8 rel32, via Asm::call_rel32). The caller has already stored the operation's
+// arguments into KernelCtx::cap_args[0..3] and set rdx = &KernelCtx, from a 16-byte-aligned spill frame.
+inline void emit_cap_call(Asm& a, const CodeBuffer::Label& gate, uint32_t op_id) {
+    a.mov_r32_imm32(x64::RCX, op_id);
+    a.call_rel32(gate);
+}
+
 struct RegimeLoop {
     std::string name;
     size_t offset = 0;

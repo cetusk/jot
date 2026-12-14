@@ -4198,7 +4198,7 @@ void test_contracts22(const Phase22& p) {
           "helper transitive bound");
     check(reports(certify_unit(mutate(p.spill.input, "max_scratch=256", "max_scratch=0"), p.spill.entry.code),
                   "abi.spill_scratch_exceeded"), "auto scratch exhaustion");
-    check(kCertSchema == "JOT-CERT/5" && kProofCacheSchema == "JOT-CACHE/5" && e.cert.fn_count == 3 &&
+    check(kCertSchema == "JOT-CERT/6" && kProofCacheSchema == "JOT-CACHE/6" && e.cert.fn_count == 3 &&
               e.cert.fn_spans.size() == 3 && e.cert.call_graph_depth == 2, "Phase 2.2 schemas");
     auto tamper = [&](auto change) {
         auto bad = e;
@@ -4442,7 +4442,7 @@ std::string test_bench22(const Phase22& p) {
     const auto end = bench.find("\"multicore\":", start);
     check(start < end && end != std::string::npos, "Phase 2.2 benchmark section");
     const auto s = std::string_view(bench).substr(start, end - start);
-    check(s.contains("\"cert_schema\":\"JOT-CERT/5\"") && s.contains("\"hybrid_schema\":\"JOT-HYBRID/7 ") &&
+    check(s.contains("\"cert_schema\":\"JOT-CERT/6\"") && s.contains("\"hybrid_schema\":\"JOT-HYBRID/7 ") &&
               s.contains("\"failed\":0,\"baselines\"") && s.contains("\"benchmarks\":[") && s.contains("\"gate_n0_ns\":") &&
               s.contains("\"msvc_ns\":") && s.contains("\"jot_ns\":") && s.contains("\"passed\":true") && !s.contains("\"passed\":false"),
           "Phase 2.2 benchmark schema and correctness");
@@ -4824,7 +4824,7 @@ void abi23(const StdlibUnit& u, std::initializer_list<GA> args) {
 void test_native23(const StdlibKernels& k) {
     for (const auto& u : k.units) {
         MEMORY_BASIC_INFORMATION info{};
-        check(kCertSchema == "JOT-CERT/5" && certificate_intact(u.cert) && u.cert.verified && u.hybrid.verified &&
+        check(kCertSchema == "JOT-CERT/6" && certificate_intact(u.cert) && u.cert.verified && u.hybrid.verified &&
                   u.exe.code_hash() == sha256(u.kernel.code) && u.cert.sha256_ir == merkle_root(u.ir) &&
                   VirtualQuery(u.exe.address(), &info, sizeof(info)) == sizeof(info) && info.Protect == PAGE_EXECUTE_READ,
               u.spec.file);
@@ -4913,7 +4913,7 @@ void test_audit23(const StdlibKernels& k, std::string_view bench) {
     const auto start = bench.find("\"phase2_3\":{");
     check(start != bench.npos, "Phase 2.3 benchmark object");
     const auto b = bench.substr(start);
-    check(b.contains("\"cert_schema\":\"JOT-CERT/5\"") && b.contains("\"hybrid_schema\":\"JOT-HYBRID/7 ") &&
+    check(b.contains("\"cert_schema\":\"JOT-CERT/6\"") && b.contains("\"hybrid_schema\":\"JOT-HYBRID/7 ") &&
               b.contains("\"certified\":{\"units\":25,\"verified\":25") && b.contains("\"failed\":0,") &&
               b.contains("\"safety_checks\":") && !b.contains("\"safety_checks\":0,") && b.contains("\"passed\":true") &&
               !b.contains("\"passed\":false") && !b.contains("\"rx_loaded\":false"), "Phase 2.3 benchmark verdicts");
