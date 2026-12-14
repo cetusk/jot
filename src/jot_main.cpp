@@ -39,6 +39,12 @@
 //                            modular_hash_pipeline (@module + @fn + call.direct) certified (JOT-CERT/5) + hybrid-verified
 //                            (20/20 units, schema JOT-HYBRID/6), W^X loaded, edge-case checked through ffi_call_wave_generic
 //                            and timed block-interleaved vs MSVC exact C++ reference semantics ("phase2_2").
+//   Phase 2.3 (Slice 2.3C) bench extensions: the five stdlib/*.jots containers (Vec<u64> filtered push, Str UTF-8
+//                            search, HashMap<u64,u64> batch, RingBuf<u64> batch, Shell sort) certified (JOT-CERT/5) +
+//                            hybrid-verified (25/25 units, schema JOT-HYBRID/7), W^X loaded into jot_stdlib.hpp handles
+//                            over ScopedVaArena / ArenaScope, lifetime / borrow / pow2 / arena gate negatives, exact
+//                            correctness sweeps vs STL models, and timed vs std::vector / UTF-8 + std::string_view::find /
+//                            std::unordered_map / std::deque / std::sort ("phase2_3").
 #include "jot_arm64_encoder.hpp"
 #include "jot_cache.hpp"
 #include "jot_hybrid_verify.hpp"
@@ -47,6 +53,7 @@
 #include "jot_projector.hpp"
 #include "jot_runtime_win64.hpp"
 #include "jot_silicon_probe.hpp"
+#include "jot_stdlib.hpp"
 #include "jot_superopt.hpp"
 #include "jot_tcb.hpp"
 #include "jot_x64_encoder.hpp"
@@ -58,6 +65,7 @@
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <functional>
 #include <fstream>
@@ -68,6 +76,7 @@
 #include <sstream>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 #ifndef _WIN32
@@ -1101,6 +1110,90 @@ uint64_t ref_filter(uint64_t n, const float* a, float* out, float thr) {
     return c;
 }
 
+// ---- Phase 2.3 reference models (independent of the .jots units) ------------------------------------------------
+// Well-formed UTF-8 per Unicode Table 3-7 (no overlongs, no surrogates, <= U+10FFFF, no truncated sequences).
+bool utf8_valid_ref(std::string_view s) {
+    size_t i = 0;
+    const auto b = [&](size_t k) { return uint8_t(s[k]); };
+    while (i < s.size()) {
+        const uint8_t c = b(i);
+        if (c < 0x80) {
+            ++i;
+            continue;
+        }
+        size_t n = 0;
+        uint8_t lo = 0x80, hi = 0xBF;
+        if (c >= 0xC2 && c <= 0xDF) n = 1;
+        else if (c == 0xE0) n = 2, lo = 0xA0;
+        else if ((c >= 0xE1 && c <= 0xEC) || c == 0xEE || c == 0xEF) n = 2;
+        else if (c == 0xED) n = 2, hi = 0x9F;
+        else if (c == 0xF0) n = 3, lo = 0x90;
+        else if (c >= 0xF1 && c <= 0xF3) n = 3;
+        else if (c == 0xF4) n = 3, hi = 0x8F;
+        else return false;
+        if (s.size() - i - 1 < n || b(i + 1) < lo || b(i + 1) > hi) return false;
+        for (size_t k = 2; k <= n; ++k) {
+            if ((b(i + k) & 0xC0) != 0x80) return false;
+        }
+        i += n + 1;
+    }
+    return true;
+}
+// Mixed-width UTF-8 text of exactly `bytes` bytes (ASCII-heavy; 2 / 3 / 4-byte code points); `corrupt` injects one
+// ill-formed sequence.
+std::string utf8_text_ref(size_t bytes, bool corrupt) {
+    std::string o;
+    while (o.size() < bytes) {
+        const uint64_t r = splitmix64();
+        const size_t room = bytes - o.size();
+        if (r % 8 < 5 || room < 4) {
+            o.push_back(char(0x61 + r % 23));
+        } else if (r % 8 == 5) {
+            const uint32_t cp = 0x80 + uint32_t(r >> 8) % 0x780;
+            o.push_back(char(0xC0 | (cp >> 6)));
+            o.push_back(char(0x80 | (cp & 0x3F)));
+        } else if (r % 8 == 6) {
+            uint32_t cp = 0x800 + uint32_t(r >> 8) % 0xF800;
+            if (cp >= 0xD800 && cp <= 0xDFFF) cp = 0x3042;
+            o.push_back(char(0xE0 | (cp >> 12)));
+            o.push_back(char(0x80 | ((cp >> 6) & 0x3F)));
+            o.push_back(char(0x80 | (cp & 0x3F)));
+        } else {
+            const uint32_t cp = 0x10000 + uint32_t(r >> 8) % 0x100000;
+            o.push_back(char(0xF0 | (cp >> 18)));
+            o.push_back(char(0x80 | ((cp >> 12) & 0x3F)));
+            o.push_back(char(0x80 | ((cp >> 6) & 0x3F)));
+            o.push_back(char(0x80 | (cp & 0x3F)));
+        }
+    }
+    o.resize(bytes);
+    if (corrupt && !o.empty()) {
+        static constexpr const char* kBad[] = {"\xC0\xAF", "\xED\xA0\x80", "\xF4\x90\x80\x80", "\x80", "\xF8"};
+        const std::string_view bad = kBad[splitmix64() % std::size(kBad)];
+        const size_t at = size_t(splitmix64() % o.size());
+        o.replace(at, std::min(bad.size(), o.size() - at), bad);
+    }
+    return o;
+}
+// The stdlib Shell sort (gaps N >> 1, N >> 2, .., 1; gapped insertion) on std::vector: the expected shift count.
+uint64_t shell_shifts_ref(std::vector<uint64_t> a) {
+    uint64_t shifts = 0;
+    const size_t n = a.size();
+    for (size_t gap = n >> 1; gap > 0; gap >>= 1) {
+        for (size_t i = gap; i < n; ++i) {
+            const uint64_t t = a[i];
+            size_t j = i;
+            while (j >= gap && a[j - gap] > t) {
+                a[j] = a[j - gap];
+                j -= gap;
+                ++shifts;
+            }
+            a[j] = t;
+        }
+    }
+    return shifts;
+}
+
 std::expected<ExecutableUnit, std::string> load_verified(const Pipeline& P) {
     if (!P.ok()) return std::unexpected(std::format("{} is not VERIFIED", P.path));
     return ExecutableUnit::load(P.kernel.code, P.cert, P.kernel.abi, std::max<uint32_t>(32, P.irc.contract.min_align));
@@ -1557,6 +1650,15 @@ int cmd_bench(const std::filesystem::path& examples, bool json) {
     P22Unit& p_sw = N22[1];
     P22Unit& p_ma = N22[2];
     P22Unit& p_mh = N22[3];
+    // Phase 2.3: the five stdlib/*.jots containers (kStdlibSpecs order), wrapped by the jot_stdlib.hpp handles.
+    struct P23Unit {
+        StdlibUnitSpec spec;
+        Pipeline P;
+    };
+    P23Unit N23[kStdlibUnits];
+    for (size_t i = 0; i < kStdlibUnits; ++i) N23[i].spec = kStdlibSpecs[i];
+    const std::filesystem::path stdlib_dir = examples.parent_path() / "stdlib";
+    std::optional<StdlibKernels> stdk;
     {
         auto d = run_pipeline(examples / "dot_f32.jots");
         if (!d) return say("  dot_f32.jots: {}", d.error()), 2;
@@ -1611,6 +1713,17 @@ int cmd_bench(const std::filesystem::path& examples, bool json) {
                        2;
             }
         }
+        for (auto& q : N23) {
+            auto f = run_pipeline(stdlib_dir / q.spec.file);
+            if (!f) return say("  {}: {}", q.spec.file, f.error()), 2;
+            q.P = std::move(*f);
+            if (q.P.irc.contract.lowering != "wave_ssa" || !q.P.irc.contract.uop_template.empty() ||
+                q.P.kernel.abi != abi::KernelAbi::WaveGeneric) {
+                return say("  {}: expected a template-free uop.lower(wave_ssa) WaveGeneric unit (got ABI '{}')", q.spec.file,
+                           abi::abi_name(q.P.kernel.abi)),
+                       2;
+            }
+        }
         std::vector<const Pipeline*> all{&dot};
         for (auto& v : F) all.push_back(&v.P);
         for (auto& w : W) all.push_back(&w.P);
@@ -1618,6 +1731,7 @@ int cmd_bench(const std::filesystem::path& examples, bool json) {
         all.push_back(&aot);
         for (auto& q : N21) all.push_back(&q.P);
         for (auto& q : N22) all.push_back(&q.P);
+        for (auto& q : N23) all.push_back(&q.P);
         for (const Pipeline* P : all) {
             say("  [certify] {:<18} {}  code={:>4} B insts={:>3} sha256={}..  template={}", P->kernel.unit_name,
                 P->ok() ? "VERIFIED" : "REJECTED", P->cert.code_size, P->cert.inst_count,
@@ -1668,6 +1782,26 @@ int cmd_bench(const std::filesystem::path& examples, bool json) {
             if (!qu) return say("  load {}: {}", q.file, qu.error()), 2;
             q.u = std::move(*qu);
         }
+        {
+            // Phase 2.3: the stdlib pipelines (certified + hybrid-verified above) are adopted by StdlibKernels, which
+            // re-binds contract / certificate / hybrid report to the code bytes and maps each unit W^X.
+            std::array<StdlibUnit, kStdlibUnits> su;
+            for (size_t i = 0; i < kStdlibUnits; ++i) {
+                const Pipeline& P = N23[i].P;
+                su[i].path = P.path;
+                su[i].ir = P.ir;
+                su[i].merkle = P.merkle;
+                su[i].contract = P.irc.contract;
+                su[i].kernel = P.kernel;
+                su[i].fn_spans = P.fn_spans;
+                su[i].cert = P.cert;
+                su[i].hybrid = hybrid.at(&P);
+                su[i].hybrid_us = su[i].hybrid.elapsed_us;
+            }
+            auto k = StdlibKernels::adopt(std::move(su));
+            if (!k) return say("  stdlib: {}", k.error()), 2;
+            stdk.emplace(std::move(*k));
+        }
         say("  [regime]  axpy_f32_aot {} = {}", aot.kernel.template_name, aot.kernel.regime_plan);
         // Runtime clock probe: also generated by the untrusted encoder, also TCB-certified.
         const CompiledKernel probe = templates::probe_add_chain();
@@ -1677,8 +1811,10 @@ int cmd_bench(const std::filesystem::path& examples, bool json) {
         if (!pu) return say("  load probe: {}", pu.error()), 2;
         probe_u = std::move(*pu);
         say("  [load]    W^X mapped (RW -> RX): dot_f32 + {} filter_gt_f32 lowerings + {} template-free @wave units + axpy_f32_aot + "
-            "{} Phase 2.1 generic units + {} Phase 2.2 units + clock probe ({} units certified (JOT-CERT/5) + 3-tier hybrid VERIFIED ({}))",
-            std::size(F), std::size(W), std::size(N21), std::size(N22), all.size(), kHybridVerifierSchema.substr(0, kHybridVerifierSchema.find(' ')));
+            "{} Phase 2.1 generic units + {} Phase 2.2 units + {} Phase 2.3 stdlib containers + clock probe ({}/{} units certified (JOT-CERT/5) + "
+            "3-tier hybrid VERIFIED ({}))",
+            std::size(F), std::size(W), std::size(N21), std::size(N22), std::size(N23), all.size(), all.size(),
+            kHybridVerifierSchema.substr(0, kHybridVerifierSchema.find(' ')));
     }
 
     auto pin = PcorePinGuard::pin();
@@ -3482,6 +3618,541 @@ int cmd_bench(const std::filesystem::path& examples, bool json) {
     }
     all_ok &= p22_ok;
 
+    // ---------------- Phase 2.3: ScopedVaArena containers (stdlib/*.jots) through the jot_stdlib.hpp handles ----------------
+    // Every container call goes through ffi_call_wave_generic with the unit's verify_ir()-minted IrContract: arena liveness
+    // (borrow.expired_scope), exclusive borrows (borrow.alias_conflict), req proof.pow2 and arena.reserve_va are enforced per call.
+    JArr p23_units_json, p23_safety_json, p23_bench_json;
+    bool p23_ok = true;
+    size_t p23_checks = 0, p23_fails = 0, p23_safety = 0;
+    {
+        const StdlibKernels& K = *stdk;
+        auto expect23 = [&](bool cond, const std::string& what) {
+            ++p23_checks;
+            if (!cond) {
+                ++p23_fails;
+                if (p23_fails <= 10) say("    FAIL: phase2_3 {}", what);
+            }
+            return cond;
+        };
+        auto reserved = ScopedVaArena::reserve(size_t(32) << 20);
+        if (!reserved) return say("  phase2_3: {}", reserved.error()), 2;
+        ScopedVaArena va = std::move(*reserved);
+        using U64Result = std::expected<uint64_t, std::string>;
+        auto err_of = [](const auto& r) { return r ? std::string("accepted") : r.error(); };
+        auto safety = [&](std::string_view name, std::string_view code, const std::string& got, bool rejected) {
+            const bool ok = rejected && got.find(code) != std::string::npos;
+            ++p23_safety;
+            expect23(ok, std::format("{}: expected a {} rejection, got '{}'", name, code, got));
+            p23_safety_json.add(JObj().add("check", jstr(name)).add("expect", jstr(code)).add("got", jstr(got)).add("passed", jbool(ok)).str());
+            say("   [safety] {:<46} {:<24} {}", name, ok ? "rejected as expected" : "FAIL", got.substr(0, 110));
+        };
+        say("");
+        say("== phase2_3  ScopedVaArena containers (stdlib/*.jots) via jot_stdlib.hpp + ffi_call_wave_generic");
+        // ---- (1) lifetime / borrow / pow2 / arena gate negatives ---------------------------------------------------------
+        {
+            // expired scope: a handle created inside an ArenaScope is refused after the scope exits
+            std::optional<JotVecU64> v;
+            U64Result live = std::unexpected(std::string("not created"));
+            const size_t used0 = va.used_bytes();
+            {
+                ArenaScope sc = va.enter_scope();
+                auto c = JotVecU64::create(va, K, 64);
+                if (c) {
+                    v.emplace(std::move(*c));
+                    const std::array<uint64_t, 4> in{1, 2, 3, 4};
+                    live = v->push_filter(in, 0);
+                }
+                expect23(live && *live == 4 && v && v->len() == 4, std::format("vec push inside its live scope: {}", err_of(live)));
+            }
+            expect23(va.used_bytes() == used0, "ArenaScope exit rewinds the bump cursor to its watermark");
+            const std::array<uint64_t, 2> in{5, 6};
+            const U64Result r = v ? v->push_filter(in, 0) : U64Result(std::unexpected(std::string("not created")));
+            safety("Vec push after its ArenaScope exited", "borrow.expired_scope", err_of(r), !r);
+        }
+        {
+            // nested scopes: the outer handle stays valid after an inner scope exits; the inner one does not
+            ArenaScope outer = va.enter_scope();
+            auto q = JotRingBufU64::create(va, K, 8);
+            std::optional<JotHashMapU64> m;
+            {
+                ArenaScope inner = va.enter_scope();
+                auto c = JotHashMapU64::create(va, K, 16);
+                if (c) m.emplace(std::move(*c));
+                const std::array<uint64_t, 3> keys{7, 8, 9}, vals{70, 80, 90};
+                const U64Result ins = m ? m->insert_batch(keys, vals) : U64Result(std::unexpected(std::string("not created")));
+                expect23(ins && *ins == 3, std::format("hashmap insert inside its live inner scope: {}", err_of(ins)));
+            }
+            const std::array<uint64_t, 3> items{1, 2, 3};
+            const U64Result enq = q ? q->enqueue_batch(items) : U64Result(std::unexpected(q.error()));
+            expect23(enq && *enq == 3 && q->len() == 3, std::format("outer-scope ringbuf still live after the inner scope exited: {}", err_of(enq)));
+            const std::array<uint64_t, 1> k1{7};
+            std::array<uint64_t, 1> o1{};
+            const U64Result r = m ? m->lookup_batch(k1, o1) : U64Result(std::unexpected(std::string("not created")));
+            safety("HashMap lookup after its inner ArenaScope exited", "borrow.expired_scope", err_of(r), !r);
+        }
+        {
+            // destroyed arena: every slice of it is refused (the gate never touches the released VA range)
+            std::optional<ScopedVaArena> a2;
+            if (auto r2 = ScopedVaArena::reserve(size_t(1) << 20)) a2.emplace(std::move(*r2));
+            std::optional<JotVecU64> v2;
+            if (a2) {
+                if (auto c = JotVecU64::create(*a2, K, 16)) v2.emplace(std::move(*c));
+            }
+            a2.reset();
+            const std::array<uint64_t, 1> in{1};
+            const U64Result r = v2 ? v2->push_filter(in, 0) : U64Result(std::unexpected(std::string("not created")));
+            safety("Vec push after its ScopedVaArena was destroyed", "borrow.expired_scope", err_of(r), !r);
+        }
+        {
+            ArenaScope sc = va.enter_scope();
+            // alias conflict: an exclusive borrow overlapping another region argument
+            auto m = JotHashMapU64::create(va, K, 16);
+            if (m) {
+                const std::array<uint64_t, 4> keys{1, 2, 3, 4};
+                std::span<uint64_t> alias(reinterpret_cast<uint64_t*>(m->table_slice().ptr), 4);
+                const U64Result r = m->lookup_batch(keys, alias);
+                safety("HashMap lookup with Vals aliasing the Table", "borrow.alias_conflict", err_of(r), !r);
+            } else {
+                expect23(false, m.error());
+            }
+            auto v = JotVecU64::create(va, K, 32);
+            if (v) {
+                const U64Result r = v->push_filter(std::span<const uint64_t>(v->data_slice().ptr, 8), 0);
+                safety("Vec push with In aliasing its own Data", "borrow.alias_conflict", err_of(r), !r);
+            } else {
+                expect23(false, v.error());
+            }
+            // non-power-of-two capacities: req proof.pow2(Cap)
+            auto m48 = JotHashMapU64::create(va, K, 48);
+            if (m48) {
+                const std::array<uint64_t, 2> keys{1, 2}, vals{3, 4};
+                const U64Result r = m48->insert_batch(keys, vals);
+                safety("HashMap insert with Cap = 48 (not a power of two)", "proof.pow2_violation", err_of(r), !r);
+            }
+            auto q24 = JotRingBufU64::create(va, K, 24);
+            if (q24) {
+                const std::array<uint64_t, 2> items{1, 2};
+                const U64Result r = q24->enqueue_batch(items);
+                safety("RingBuf enqueue with Cap = 24 (not a power of two)", "proof.pow2_violation", err_of(r), !r);
+            }
+            // arena.reserve_va: an arena slice that does not reserve max_bytes of VA
+            auto small = va.alloc<uint64_t>(64, 64);
+            if (small) {
+                const U64Result r = JotSortU64::sort_in_place(K, *small);
+                safety("Sort on an arena slice reserving 512 B < 262144 B", "arena.contract_violation", err_of(r), !r);
+            }
+            // req proof.align(A, 64) on plain memory
+            std::vector<uint64_t> raw(80);
+            uint64_t* base = raw.data();
+            while (reinterpret_cast<uintptr_t>(base) % 64 != 8) ++base;
+            const U64Result ra = JotSortU64::sort_in_place(K, std::span<uint64_t>(base, 16));
+            safety("Sort on plain memory 8 B off 64-byte alignment", "proof.align", err_of(ra), !ra);
+            // Str: invalid UTF-8 is an error, valid-but-absent is nullopt
+            const auto inv = JotStr::find_utf8(K, std::string_view("ab\xC0\xAF" "cd"), "cd");
+            safety("Str search in an overlong-encoded haystack", "utf8.invalid", inv ? std::string("accepted") : inv.error(), !inv);
+            const auto sur = JotStr::find_utf8(K, "abc", std::string_view("\xED\xA0\x80"));
+            safety("Str search for a UTF-16 surrogate needle", "utf8.invalid", sur ? std::string("accepted") : sur.error(), !sur);
+        }
+        // ---- (2) exact correctness sweeps against STL models -----------------------------------------------------------
+        size_t sweep_vec = 0, sweep_str = 0, sweep_hash = 0, sweep_ring = 0, sweep_sort = 0;
+        {
+            ArenaScope sc = va.enter_scope();
+            for (int t = 0; t < 96; ++t) {
+                ArenaScope it = va.enter_scope();
+                const uint64_t cap = 1 + splitmix64() % 64;
+                auto v = JotVecU64::create(va, K, cap);
+                if (!expect23(bool(v), v ? std::string() : v.error())) break;
+                std::vector<uint64_t> model;
+                model.reserve(cap);
+                for (int batch = 0; batch < 3; ++batch) {
+                    std::vector<uint64_t> in(splitmix64() % 48);
+                    for (auto& x : in) x = splitmix64() % 100;
+                    const uint64_t minv = splitmix64() % 100;
+                    const size_t before = model.size();
+                    for (uint64_t x : in) {
+                        if (x >= minv && model.size() < cap) model.push_back(x);
+                    }
+                    const U64Result r = v->push_filter(in, minv);
+                    const bool ok = r && *r == model.size() - before && v->len() == model.size() &&
+                                    std::equal(model.begin(), model.end(), v->data().begin(), v->data().end());
+                    expect23(ok, std::format("Vec cap {} batch {}: {} vs std::vector", cap, batch, err_of(r)));
+                    ++sweep_vec;
+                }
+            }
+            for (int t = 0; t < 240; ++t) {
+                const std::string hay = utf8_text_ref(splitmix64() % 96, t % 5 == 4);
+                std::string need;
+                if (t % 3 == 0 && !hay.empty()) {
+                    const size_t at = size_t(splitmix64() % hay.size());
+                    need = hay.substr(at, size_t(1 + splitmix64() % 6));
+                } else if (t % 3 == 1) {
+                    need = utf8_text_ref(size_t(1 + splitmix64() % 3), t % 7 == 1);
+                }
+                const auto r = JotStr::find_utf8(K, hay, need);
+                bool ok = false;
+                if (!utf8_valid_ref(hay) || !utf8_valid_ref(need)) {
+                    ok = !r && r.error().contains("utf8.invalid");
+                } else {
+                    const size_t p = std::string_view(hay).find(need);
+                    ok = r && (p == std::string_view::npos ? !r->has_value() : (r->has_value() && **r == p));
+                }
+                expect23(ok, std::format("Str sweep {} ({} B / {} B) vs UTF-8 + std::string_view::find", t, hay.size(), need.size()));
+                ++sweep_str;
+            }
+            // the needle may be a view into the haystack (the handle searches through a copy: region.disjoint)
+            {
+                const std::string hay = "\xE3\x81\x82\xE3\x81\x84 needle \xF0\x9F\x98\x80 tail";
+                const std::string_view hv(hay);
+                const auto r = JotStr::find_utf8(K, hv, hv.substr(7, 6));
+                expect23(r && r->has_value() && **r == 7, "Str search for a needle that is a view into the haystack");
+                ++sweep_str;
+            }
+            for (uint64_t cap : {1ull, 2ull, 8ull, 64ull}) {
+                ArenaScope it = va.enter_scope();
+                auto m = JotHashMapU64::create(va, K, cap);
+                if (!expect23(bool(m), m ? std::string() : m.error())) break;
+                std::unordered_map<uint64_t, uint64_t> model;
+                std::vector<uint64_t> pool;
+                for (uint64_t i = 0; i < cap + cap / 2 + 2; ++i) pool.push_back(splitmix64() >> (splitmix64() % 40));
+                for (int batch = 0; batch < 36; ++batch) {
+                    const int mode = int(splitmix64() % 3);
+                    std::vector<uint64_t> keys(splitmix64() % (2 * cap + 3)), vals(keys.size()), out(keys.size());
+                    for (size_t i = 0; i < keys.size(); ++i) keys[i] = pool[splitmix64() % pool.size()], vals[i] = splitmix64();
+                    uint64_t want = 0;
+                    bool ok = true;
+                    U64Result r = std::unexpected(std::string("unset"));
+                    if (mode == 0) {
+                        for (size_t i = 0; i < keys.size(); ++i) {
+                            if (model.contains(keys[i]) || model.size() < cap) model[keys[i]] = vals[i], ++want;
+                        }
+                        r = m->insert_batch(keys, vals);
+                    } else if (mode == 1) {
+                        r = m->lookup_batch(keys, out);
+                        for (size_t i = 0; i < keys.size(); ++i) {
+                            const auto f = model.find(keys[i]);
+                            want += f != model.end();
+                            ok = ok && out[i] == (f != model.end() ? f->second : kHashMiss);
+                        }
+                    } else {
+                        for (uint64_t k : keys) want += model.erase(k);
+                        r = m->erase_batch(keys);
+                    }
+                    size_t occupied = 0;
+                    for (const HashSlotU64& s : m->slots()) {
+                        if (s.state != 1) continue;
+                        ++occupied;
+                        const auto f = model.find(s.key);
+                        ok = ok && f != model.end() && f->second == s.val;
+                    }
+                    ok = ok && r && *r == want && occupied == model.size();
+                    expect23(ok, std::format("HashMap cap {} batch {} mode {}: {} vs std::unordered_map", cap, batch, mode, err_of(r)));
+                    ++sweep_hash;
+                }
+            }
+            for (uint64_t cap : {1ull, 4ull, 16ull}) {
+                ArenaScope it = va.enter_scope();
+                auto q = JotRingBufU64::create(va, K, cap);
+                if (!expect23(bool(q), q ? std::string() : q.error())) break;
+                std::deque<uint64_t> model;
+                for (int batch = 0; batch < 48; ++batch) {
+                    const bool enq = splitmix64() % 2 == 0;
+                    std::vector<uint64_t> buf(splitmix64() % (cap + 3));
+                    bool ok = true;
+                    U64Result r = std::unexpected(std::string("unset"));
+                    uint64_t want = 0;
+                    if (enq) {
+                        for (auto& x : buf) x = splitmix64();
+                        want = std::min<uint64_t>(buf.size(), cap - model.size());
+                        for (uint64_t i = 0; i < want; ++i) model.push_back(buf[i]);
+                        r = q->enqueue_batch(buf);
+                    } else {
+                        r = q->dequeue_batch(buf);
+                        want = std::min<uint64_t>(buf.size(), model.size());
+                        for (uint64_t i = 0; i < want; ++i) {
+                            ok = ok && buf[i] == model.front();
+                            model.pop_front();
+                        }
+                    }
+                    ok = ok && r && *r == want && q->len() == model.size();
+                    expect23(ok, std::format("RingBuf cap {} batch {} ({}): {} vs std::deque", cap, batch, enq ? "enqueue" : "dequeue", err_of(r)));
+                    ++sweep_ring;
+                }
+            }
+            for (size_t n : {size_t(0), size_t(1), size_t(2), size_t(3), size_t(17), size_t(100), size_t(1000), size_t(2048), size_t(4096)}) {
+                for (int cls = 0; cls < 3; ++cls) {
+                    ArenaScope it = va.enter_scope();
+                    auto a = va.alloc<uint64_t>(n, 64, size_t(kSortMaxN) * 8);  // reserves arena.reserve_va(A, max_bytes = 262144)
+                    if (!expect23(bool(a), a ? std::string() : a.error())) break;
+                    std::vector<uint64_t> src(n);
+                    for (size_t i = 0; i < n; ++i) src[i] = cls == 0 ? splitmix64() : cls == 1 ? splitmix64() % 5 : uint64_t(n - i);
+                    if (n) std::memcpy(a->ptr, src.data(), n * 8);
+                    const uint64_t shifts = shell_shifts_ref(src);
+                    std::sort(src.begin(), src.end());
+                    const U64Result r = JotSortU64::sort_in_place(K, *a);
+                    const bool ok = r && *r == shifts && std::equal(src.begin(), src.end(), a->ptr, a->ptr + n);
+                    expect23(ok, std::format("Sort N {} class {}: {} vs std::sort + reference shift count", n, cls, err_of(r)));
+                    ++sweep_sort;
+                }
+            }
+        }
+        say("   [sweep]  exact vs STL models: Vec {} batches | Str {} searches | HashMap {} batches (+ table consistency) | RingBuf {} batches | "
+            "Sort {} arrays (+ shift count)",
+            sweep_vec, sweep_str, sweep_hash, sweep_ring, sweep_sort);
+        // ---- (3) per-unit facts ----------------------------------------------------------------------------------------
+        for (size_t i = 0; i < kStdlibUnits; ++i) {
+            const Pipeline& P = N23[i].P;
+            const StdlibUnit& su = K.units[i];
+            const HybridVerifyReport& h = hybrid.at(&P);
+            const IrContract& c = P.irc.contract;
+            JArr arena_j, borrow_j, pow2_j;
+            std::string reqs;
+            for (const auto& a : c.arena_reqs) {
+                arena_j.add(JObj().add("region", jstr(c.params[a.param_index].name)).add("max_bytes", jnum(a.max_bytes)).add("align", jnum(uint64_t(a.align))).str());
+                reqs += std::format(" arena({}, {} B, align {})", c.params[a.param_index].name, a.max_bytes, a.align);
+            }
+            for (const auto& b : c.borrow_reqs) {
+                borrow_j.add(JObj().add("region", jstr(c.params[b.param_index].name)).add("mode", jstr(b.exclusive ? "exclusive" : "shared")).str());
+                reqs += std::format(" borrow({}, {})", c.params[b.param_index].name, b.exclusive ? "excl" : "shared");
+            }
+            for (uint8_t pi : c.pow2_params) {
+                pow2_j.add(jstr(c.params[pi].name));
+                reqs += std::format(" pow2({})", c.params[pi].name);
+            }
+            say("   {:<20} code={:>4} B insts={:>3}  TCB {}  hybrid {} (t1 {:.1f} ms | t2 {:.1f} ms | t3 {:.1f} ms)  RX {:.1f} us  fns={} depth={} stack={} B |{}",
+                su.spec.label, P.cert.code_size, P.cert.inst_count, P.ok() ? "VERIFIED" : "REJECTED", h.verdict(), h.tier1.elapsed_us / 1000,
+                h.tier2.elapsed_us / 1000, h.tier3.elapsed_us / 1000, su.load_us, P.cert.fn_count, P.cert.call_graph_depth, P.cert.call_graph_max_stack, reqs);
+            p23_units_json.add(JObj()
+                                   .add("key", jstr(P.kernel.unit_name))
+                                   .add("container", jstr(su.spec.label))
+                                   .add("file", jstr(P.path))
+                                   .add("lowering", jstr(c.lowering))
+                                   .add("abi", jstr(abi::abi_name(P.kernel.abi)))
+                                   .add("module", jstr(c.module_name))
+                                   .add("code_size", jnum(P.cert.code_size))
+                                   .add("inst_count", jnum(P.cert.inst_count))
+                                   .add("sha256_code", jstr(to_hex(P.cert.sha256_code)))
+                                   .add("cert_digest", jstr(to_hex(P.cert.cert_digest)))
+                                   .add("ir_merkle_root", jstr(to_hex(P.merkle)))
+                                   .add("cert_schema", jstr("JOT-CERT/5"))
+                                   .add("tcb_verdict", jstr(P.ok() ? "VERIFIED" : "REJECTED"))
+                                   .add("hybrid_verdict", jstr(h.verdict()))
+                                   .add("hybrid", hybrid_brief_json(h))
+                                   .add("rx_loaded", jbool(su.exe.loaded()))
+                                   .add("rx_load_us", jnum(su.load_us))
+                                   .add("call_graph", JObj()
+                                                          .add("fn_count", jnum(uint64_t(P.cert.fn_count)))
+                                                          .add("depth", jnum(uint64_t(P.cert.call_graph_depth)))
+                                                          .add("max_stack_bytes", jnum(uint64_t(P.cert.call_graph_max_stack)))
+                                                          .str())
+                                   .add("arena", arena_j.str())
+                                   .add("borrow", borrow_j.str())
+                                   .add("pow2", pow2_j.str())
+                                   .add("bounds_witnesses", jnum(uint64_t(c.bounds_witnesses)))
+                                   .add("passed", jbool(P.ok() && h.verified && su.exe.loaded()))
+                                   .str());
+            p23_ok &= P.ok() && h.verified && su.exe.loaded();
+        }
+
+        // ---- (4) benchmarks: jot containers (every call through the gate) vs STL, block-interleaved -----------------------
+        const auto reading = thermal.sample();
+        const double core_per_tsc = reading.core_ghz / timer.tsc_ghz();
+        say("");
+        say("== phase2_3 benchmarks  core {:.3f} GHz  (jot = jot_stdlib.hpp handle, every call through ffi_call_wave_generic; gate = same call, empty batch)",
+            reading.core_ghz);
+        say("   {:<16} {:<36} {:>5}  {:>10} {:>10} {:>8}  {:>7}  {:>8}  {}", "container", "STL baseline", "N", "jot ns", "stl ns", "gate ns", "x stl",
+            "elem/cyc", "check");
+        struct Case23 {
+            const char* container;
+            const char* baseline;
+            uint64_t n;
+            size_t samples, warmup;
+            std::function<void()> jot, stl, gate0;
+            bool jot_ok, stl_ok;
+            std::string check;
+        };
+        auto run23 = [&](Case23 c) {
+            const std::vector<std::function<void()>> fns{c.jot, c.stl, c.gate0};
+            const auto stt = timer.measure_interleaved(fns, c.samples, c.warmup);
+            auto ns = [&](size_t j) { return std::max(stt[j].median, 1.0) / timer.tsc_ghz(); };
+            const double jot_ns = ns(0), stl_ns = ns(1), gate_ns = ns(2);
+            const double core_cyc = stt[0].median * core_per_tsc;
+            const bool passed = c.jot_ok && c.stl_ok;
+            p23_ok &= passed;
+            expect23(passed, std::format("{} benchmark correctness: {}", c.container, c.check));
+            say("   {:<16} {:<36} {:>5}  {:>10.1f} {:>10.1f} {:>8.1f}  {:>6.2f}x  {:>8.3f}  {}", c.container, c.baseline, c.n, jot_ns, stl_ns, gate_ns,
+                stl_ns / jot_ns, double(c.n) / std::max(core_cyc, 1.0), passed ? c.check : "FAIL " + c.check);
+            p23_bench_json.add(JObj()
+                                   .add("container", jstr(c.container))
+                                   .add("baseline", jstr(c.baseline))
+                                   .add("N", jnum(c.n))
+                                   .add("samples", jnum(uint64_t(stt[0].samples)))
+                                   .add("migrated", jnum(uint64_t(stt[0].migrated)))
+                                   .add("jot_ns", jnum(jot_ns))
+                                   .add("jot_p10_ns", jnum(std::max(stt[0].p10, 1.0) / timer.tsc_ghz()))
+                                   .add("jot_p90_ns", jnum(std::max(stt[0].p90, 1.0) / timer.tsc_ghz()))
+                                   .add("gate_n0_ns", jnum(gate_ns))
+                                   .add("jot_minus_gate_ns", jnum(std::max(jot_ns - gate_ns, 0.0)))
+                                   .add("stl_ns", jnum(stl_ns))
+                                   .add("speedup_vs_stl", jnum(stl_ns / jot_ns))
+                                   .add("elements_per_core_cycle", jnum(double(c.n) / std::max(core_cyc, 1.0)))
+                                   .add("jot_ok", jbool(c.jot_ok))
+                                   .add("stl_ok", jbool(c.stl_ok))
+                                   .add("check", jstr(c.check))
+                                   .add("passed", jbool(passed))
+                                   .str());
+        };
+        ArenaScope bench_scope = va.enter_scope();
+        constexpr uint64_t kN23 = 2048;
+        // Vec<u64> filtered push vs std::vector::push_back (reserved): N = 2048 inputs, ~50% kept, Cap = 2048
+        {
+            auto v = JotVecU64::create(va, K, kN23);
+            if (!v) return say("  phase2_3 vec: {}", v.error()), 2;
+            std::vector<uint64_t> in(kN23), sv;
+            sv.reserve(kN23);
+            for (auto& x : in) x = splitmix64() % 1000;
+            const uint64_t minv = 500;
+            auto stl_push = [&] {
+                sv.clear();
+                for (uint64_t x : in) {
+                    if (x >= minv && sv.size() < kN23) sv.push_back(x);
+                }
+                return sv.size();
+            };
+            auto jot_push = [&] {
+                v->header_slice().ptr->len = 0;
+                return v->push_filter(in, minv);
+            };
+            const U64Result r = jot_push();
+            const size_t want = stl_push();
+            const bool jok = r && *r == want && std::equal(sv.begin(), sv.end(), v->data().begin(), v->data().end());
+            run23({"Vec<u64>", "std::vector<u64> filter + push_back", kN23, 2001, 20, [&] { g_sink_u = jot_push().value_or(0); },
+                   [&] { g_sink_u = stl_push(); },
+                   [&] {
+                       v->header_slice().ptr->len = 0;
+                       g_sink_u = v->push_filter(std::span<const uint64_t>(), minv).value_or(0);
+                   },
+                   jok, true, std::format("{} pushed, Data[0..len) == std::vector exactly", want)});
+        }
+        // Str: UTF-8 validation + needle search over 16 KiB vs strict validator + std::string_view::find
+        {
+            const std::string hay = utf8_text_ref(16384, false);
+            // a 12+ byte needle cut on code-point boundaries near the end (the first match is at or before it)
+            size_t b0 = 15000, e0 = 15012;
+            while (b0 < hay.size() && (uint8_t(hay[b0]) & 0xC0) == 0x80) ++b0;
+            e0 = std::max(e0, b0 + 12);
+            while (e0 < hay.size() && (uint8_t(hay[e0]) & 0xC0) == 0x80) ++e0;
+            const std::string need = hay.substr(b0, e0 - b0);
+            const std::string_view hv(hay), nv(need);
+            auto stl_find = [&]() -> uint64_t {
+                if (!utf8_valid_ref(hv) || !utf8_valid_ref(nv)) return kStrInvalid;
+                const size_t p = hv.find(nv);
+                return p == std::string_view::npos ? kStrNotFound : uint64_t(p);
+            };
+            auto jot_find = [&]() -> uint64_t {
+                const auto r = JotStr::find_utf8(K, hv, nv);
+                return !r ? kStrInvalid : r->has_value() ? uint64_t(**r) : kStrNotFound;
+            };
+            const uint64_t want = stl_find();
+            const bool valid = utf8_valid_ref(hv) && utf8_valid_ref(nv);
+            run23({"Str", "UTF-8 validate + string_view::find", uint64_t(hay.size()), 801, 10, [&] { g_sink_u = jot_find(); },
+                   [&] { g_sink_u = stl_find(); }, [&] { g_sink_u = JotStr::find_utf8(K, std::string_view(), std::string_view()).value_or(0).value_or(0); },
+                   jot_find() == want && want <= b0, valid,
+                   std::format("first match at byte {} == std::string_view::find (both inputs strictly valid UTF-8)", want)});
+        }
+        // HashMap<u64,u64>: batch insert + batch lookup of 2048 distinct keys in a 4096-slot table vs std::unordered_map
+        {
+            auto m = JotHashMapU64::create(va, K, 2 * kN23);
+            if (!m) return say("  phase2_3 hashmap: {}", m.error()), 2;
+            std::vector<uint64_t> keys, vals(kN23), out(kN23), out2(kN23);
+            std::unordered_map<uint64_t, uint64_t> um;
+            um.reserve(2 * kN23);
+            {
+                std::unordered_map<uint64_t, int> seen;
+                while (keys.size() < kN23) {
+                    const uint64_t k = splitmix64();
+                    if (seen.emplace(k, 0).second) keys.push_back(k);
+                }
+            }
+            for (auto& x : vals) x = splitmix64();
+            auto jot_run = [&]() -> uint64_t {
+                const U64Result a = m->insert_batch(keys, vals);
+                const U64Result b = m->lookup_batch(keys, out);
+                return a && b ? *a + *b : 0;
+            };
+            auto stl_run = [&]() -> uint64_t {
+                uint64_t c = 0;
+                for (size_t i = 0; i < keys.size(); ++i) um[keys[i]] = vals[i], ++c;
+                for (size_t i = 0; i < keys.size(); ++i) {
+                    const auto f = um.find(keys[i]);
+                    out2[i] = f != um.end() ? f->second : kHashMiss;
+                    c += f != um.end();
+                }
+                return c;
+            };
+            const uint64_t jc = jot_run(), sc2 = stl_run();
+            run23({"HashMap<u64,u64>", "std::unordered_map insert + find", kN23, 801, 10, [&] { g_sink_u = jot_run(); }, [&] { g_sink_u = stl_run(); },
+                   [&] { g_sink_u = m->lookup_batch(std::span<const uint64_t>(), std::span<uint64_t>()).value_or(0); },
+                   jc == 2 * kN23 && out == vals, sc2 == 2 * kN23 && out2 == vals,
+                   "2048 inserts + 2048 hits, every looked-up value == std::unordered_map"});
+        }
+        // RingBuf<u64>: batch enqueue + batch dequeue of 2048 items (Cap 4096) vs std::deque push_back / pop_front
+        {
+            auto q = JotRingBufU64::create(va, K, 2 * kN23);
+            if (!q) return say("  phase2_3 ringbuf: {}", q.error()), 2;
+            std::vector<uint64_t> items(kN23), out(kN23), out2(kN23);
+            for (auto& x : items) x = splitmix64();
+            std::deque<uint64_t> dq;
+            auto jot_run = [&]() -> uint64_t {
+                const U64Result a = q->enqueue_batch(items);
+                const U64Result b = q->dequeue_batch(out);
+                return a && b ? *a + *b : 0;
+            };
+            auto stl_run = [&]() -> uint64_t {
+                for (uint64_t x : items) dq.push_back(x);
+                for (size_t i = 0; i < out2.size(); ++i) {
+                    out2[i] = dq.front();
+                    dq.pop_front();
+                }
+                return 2 * kN23;
+            };
+            const uint64_t jc = jot_run(), sc2 = stl_run();
+            run23({"RingBuf<u64>", "std::deque push_back + pop_front", kN23, 801, 10, [&] { g_sink_u = jot_run(); }, [&] { g_sink_u = stl_run(); },
+                   [&] { g_sink_u = q->enqueue_batch(std::span<const uint64_t>()).value_or(0); },
+                   jc == 2 * kN23 && out == items && q->len() == 0, sc2 == 2 * kN23 && out2 == items,
+                   "2048 in, 2048 out in FIFO order == std::deque (head / tail wrap across calls)"});
+        }
+        // Sort: in-place Shell sort of N = 2048 random u64 vs std::sort (both re-copy the unsorted input per call)
+        {
+            auto a = va.alloc<uint64_t>(kN23, 64, size_t(kSortMaxN) * 8);
+            if (!a) return say("  phase2_3 sort: {}", a.error()), 2;
+            std::vector<uint64_t> src(kN23), sv(kN23);
+            for (auto& x : src) x = splitmix64();
+            ArenaSlice<uint64_t> a0 = *a;
+            a0.count = 0;
+            auto jot_run = [&]() -> uint64_t {
+                std::memcpy(a->ptr, src.data(), kN23 * 8);
+                return JotSortU64::sort_in_place(K, *a).value_or(~uint64_t(0));
+            };
+            auto stl_run = [&]() -> uint64_t {
+                std::memcpy(sv.data(), src.data(), kN23 * 8);
+                std::sort(sv.begin(), sv.end());
+                return sv[kN23 / 2];
+            };
+            const uint64_t shifts = jot_run();
+            stl_run();
+            const bool jok = shifts == shell_shifts_ref(src) && std::equal(sv.begin(), sv.end(), a->ptr, a->ptr + kN23);
+            run23({"Sort<u64>", "std::sort (introsort)", kN23, 801, 10, [&] { g_sink_u = jot_run(); }, [&] { g_sink_u = stl_run(); },
+                   [&] { g_sink_u = JotSortU64::sort_in_place(K, a0).value_or(0); }, jok, std::is_sorted(sv.begin(), sv.end()),
+                   std::format("A' == std::sort exactly, {} shifts == reference Shell sort", shifts)});
+        }
+        say("   (x stl = STL median / jot median, > 1 means jot is faster; elem/cyc = container elements (Str: bytes) per core cycle;");
+        say("    STL = /O2 /Oi /arch:AVX2 libstdc++ / MSVC STL containers with reserve(); jot handles allocate from one ScopedVaArena scope)");
+        p23_ok &= p23_fails == 0;
+    }
+    checks += p23_checks;
+    fails += p23_fails;
+    all_ok &= p23_ok;
+
     // ---------------- Phase 2: ARM64 NEON cross-ISA (compile -> ARM64 TCB -> emulator) ----------------
     JArr arm_json;
     size_t arm_verified = 0;
@@ -4055,6 +4726,33 @@ int cmd_bench(const std::filesystem::path& examples, bool json) {
                                         .add("results", arm_json.str())
                                         .add("passed", jbool(arm_verified == std::size(kArmUnits)))
                                         .str())
+            .add("phase2_3", JObj()
+                                 .add("slice", jstr("phase2.3C"))
+                                 .add("containers", jstr("Vec<u64> filtered push, Str UTF-8 validate + search, HashMap<u64,u64> batch insert / lookup / "
+                                                         "erase, RingBuf<u64> batch enqueue / dequeue, in-place Shell sort"))
+                                 .add("runtime", jstr("jot_stdlib.hpp handles over ScopedVaArena + ArenaScope (VA-reserved, guard-paged, scope-rewound)"))
+                                 .add("gate", jstr("ffi_call_wave_generic (IrContract-derived: arena liveness, exclusive borrows, proof.pow2, "
+                                                   "arena.reserve_va, align, lengths, disjoint)"))
+                                 .add("cert_schema", jstr("JOT-CERT/5"))
+                                 .add("hybrid_schema", jstr(kHybridVerifierSchema))
+                                 .add("units", p23_units_json.str())
+                                 .add("certified", JObj()
+                                                       .add("units", jnum(uint64_t(hybrid.size())))
+                                                       .add("verified", jnum(certified))
+                                                       .add("verdict", jstr(certified == hybrid.size() ? "VERIFIED" : "REJECTED"))
+                                                       .str())
+                                 .add("safety", p23_safety_json.str())
+                                 .add("safety_checks", jnum(uint64_t(p23_safety)))
+                                 .add("checks", jnum(uint64_t(p23_checks)))
+                                 .add("failed", jnum(uint64_t(p23_fails)))
+                                 .add("baselines", jstr("std::vector<u64> (reserve + push_back), strict UTF-8 validator + std::string_view::find, "
+                                                        "std::unordered_map<u64,u64> (reserve), std::deque<u64>, std::sort; same inputs, exact "
+                                                        "correctness checks"))
+                                 .add("timing", jstr("block-interleaved lfence;rdtscp medians; jot timed through the gate on every call, "
+                                                     "gate_n0_ns = the same handle call with an empty batch"))
+                                 .add("benchmarks", p23_bench_json.str())
+                                 .add("passed", jbool(p23_ok))
+                                 .str())
             .add("result", jstr(all_ok ? "ALL CHECKS PASSED" : "CHECK FAILURES"));
         jot_io::println("{}", doc.str());
     }

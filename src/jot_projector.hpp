@@ -152,6 +152,20 @@ struct CrossIsaRow {
     std::string metric, x86, arm;
 };
 
+// Phase 2.3: the ScopedVaArena contract of a container unit, as parsed by the Minimal TCB (verify_ir's IrContract).
+struct Phase23Meta {
+    bool present = false;  // any req arena.reserve_va / proof.borrow / proof.pow2 / proof.bounds
+    struct Arena {
+        std::string region, elem;
+        uint64_t max_bytes = 0;
+        uint32_t align = 0;
+    };
+    std::vector<Arena> arena;
+    std::vector<std::pair<std::string, bool>> borrows;  // (region, exclusive)
+    std::vector<std::string> pow2;
+    size_t bounds = 0;  // proof.bounds witnesses (@wave + @fn bodies)
+};
+
 struct ProjectionReport {
     std::string unit;
     std::string merkle_root;
@@ -164,6 +178,7 @@ struct ProjectionReport {
     bool types_ok = true;
     TypeRegistry types;
     std::vector<TypeDiagnostic> type_diagnostics;
+    Phase23Meta p23;
     std::vector<ArchView> arches;
     std::vector<CrossIsaRow> cross;
 };
@@ -482,6 +497,9 @@ inline std::string decompile(const UnitIR& ir) {
     auto sig = arm64_compile::parse_signature(*ax);
     std::set<std::string> restrict_set, sealed;
     std::map<std::string, std::string> align;
+    std::map<std::string, std::pair<std::string, std::string>> arena_va;  // region -> (max_bytes, align)
+    std::map<std::string, std::string> borrow;                            // region -> shared | exclusive
+    std::vector<std::string> pow2;
     for (const std::string& r : reqs) {
         auto args_of = [&](std::string_view pre) -> std::vector<std::string> {
             if (!r.starts_with(pre) || r.back() != ')') return {};
@@ -490,6 +508,35 @@ inline std::string decompile(const UnitIR& ir) {
         for (const std::string& a : args_of("region.disjoint(")) restrict_set.insert(a);
         if (auto a = args_of("proof.align("); a.size() == 2) align[a[0]] = a[1];
         if (auto a = args_of("proof.sealed("); a.size() == 1) sealed.insert(a[0]);
+        if (auto a = args_of("arena.reserve_va("); a.size() == 3) {
+            arena_va[a[0]] = {std::string(trim(std::string_view(a[1]).substr(a[1].find('=') + 1))),
+                              std::string(trim(std::string_view(a[2]).substr(a[2].find('=') + 1)))};
+        }
+        if (auto a = args_of("proof.borrow("); a.size() == 2) borrow[a[0]] = a[1];
+        if (auto a = args_of("proof.pow2("); a.size() == 1) pow2.push_back(a[0]);
+    }
+    // Phase 2.3: proof.bounds witnesses anywhere in @wave / @fn bodies
+    size_t n_bounds = 0;
+    {
+        std::function<void(const std::vector<Stmt>&)> count = [&](const std::vector<Stmt>& body) {
+            for (const Stmt& s : body) {
+                n_bounds += s.head.starts_with("proof.bounds(");
+                count(s.body);
+            }
+        };
+        for (const Directive& d : ir.directives) count(d.body);
+    }
+    if (!arena_va.empty() || !borrow.empty() || !pow2.empty() || n_bounds) {
+        line(0, "// ---- Phase 2.3 ScopedVaArena contract (enforced per call by ffi_call_wave_generic; proven by JOT-HYBRID/7) ----");
+        for (const auto& [r, ba] : arena_va) {
+            line(0, std::format("//   arena.reserve_va  {}: ArenaSlice from a live ArenaScope, >= {} B of reserved VA, base aligned to {}", r, ba.first, ba.second));
+        }
+        for (const auto& [r, m] : borrow) {
+            line(0, std::format("//   proof.borrow      {}: {}", r, m == "exclusive" ? "exclusive (RegionMut, byte-disjoint from every other region argument)"
+                                                                       : "shared (read-only for the duration of the call)"));
+        }
+        for (const std::string& p : pow2) line(0, std::format("//   proof.pow2        {0}: has_single_bit({0}), so (x & ({0} - 1)) < {0} for every x", p));
+        if (n_bounds) line(0, std::format("//   proof.bounds      {} computed-index witness(es), asserted at their program points", n_bounds));
     }
     // Phase 2.1: @type declarations (layout-verified by parse_and_verify_types) as C++23 aggregates.
     const TypeCheckResult types = parse_and_verify_types(ir);
@@ -515,6 +562,8 @@ inline std::string decompile(const UnitIR& ir) {
                 pi.cpp = region_cpp(p.type, restrict_ptr, pi.note);
                 if (align.count(p.name)) pi.note += std::format(", alignas({})", align[p.name]);
                 if (sealed.count(p.name)) pi.note += ", sealed read-only image";
+                if (borrow.count(p.name)) pi.note += ", borrow " + borrow[p.name];
+                if (arena_va.count(p.name)) pi.note += std::format(", arena VA >= {} B", arena_va[p.name].first);
                 if (p.type.starts_with("region_mut<")) pi.note += ", written";
             } else {
                 pi.cpp = cpp_type(p.type);
@@ -597,7 +646,10 @@ inline std::string decompile(const UnitIR& ir) {
         for (size_t si = 0; si < body.size(); ++si) {
             const Stmt& s = body[si];
             const std::string& h = s.head;
-            if (h.starts_with("proof.")) {
+            if (h.starts_with("proof.bounds(") && h.back() == ')') {
+                // Phase 2.3: a computed-index witness <idx> < <len>, proven bit-precisely by JOT-HYBRID/7 Tier 2
+                line(depth, std::format("assert({});  // {}", cppize(h.substr(13, h.size() - 14)), h));
+            } else if (h.starts_with("proof.")) {
                 line(depth, "// proof: " + h.substr(6));
             } else if (h.starts_with("wave.for ")) {
                 // wave.for %i = a to b step s [unroll(u)] [iter(%acc = %init, ...) -> (%out, ...)]
@@ -833,6 +885,35 @@ inline std::string decompile(const UnitIR& ir) {
             if (a.size() == 2) line(1, std::format("assert(std::is_sufficiently_aligned<{}>({}));  // req {}", a[1], a[0], r));
         } else if (r.starts_with("proof.size(")) {
             line(1, std::format("assert({});  // req {}", r.substr(11, r.size() - 12), r));
+        } else if (r.starts_with("arena.reserve_va(")) {
+            auto a = arm64_compile::split_top(std::string_view(r).substr(17, r.size() - 18));
+            std::string len = "?", elem = "?";
+            for (size_t k = 0; sig && k < sig->params.size(); ++k) {
+                const auto& p = sig->params[k];
+                if (a.empty() || p.name != a[0] || !p.type.starts_with("region")) continue;
+                if (const size_t lt = p.type.find('<'); lt != std::string::npos) {
+                    const auto parts = arm64_compile::split_top(std::string_view(p.type).substr(lt + 1, p.type.size() - lt - 2));
+                    if (parts.size() == 2) elem = cpp_type(parts[0]), len = std::string(trim(parts[1]));
+                }
+            }
+            if (a.size() == 3 && arena_va.count(a[0])) {
+                line(1, std::format("assert(std::is_sufficiently_aligned<{}>({}) && {} * sizeof({}) <= {});  // req {}: ScopedVaArena slice, "
+                                    "VA reserved >= max_bytes, live ArenaScope generation",
+                                    arena_va[a[0]].second, a[0], len, elem, arena_va[a[0]].first, r));
+            } else {
+                line(1, std::format("// req {}", r));
+            }
+        } else if (r.starts_with("proof.borrow(")) {
+            auto a = arm64_compile::split_top(std::string_view(r).substr(13, r.size() - 14));
+            if (a.size() == 2) {
+                line(1, std::format("[[assume({}_borrow({}))]];  // req {}{}", a[1], a[0], r,
+                                    a[1] == "exclusive" ? ": no other region argument overlaps these bytes" : ": not written by the unit"));
+            } else {
+                line(1, std::format("// req {}", r));
+            }
+        } else if (r.starts_with("proof.pow2(")) {
+            line(1, std::format("assert(std::has_single_bit({}));  // req {}: bitmask wrap x & ({} - 1) stays in bounds", r.substr(11, r.size() - 12), r,
+                                r.substr(11, r.size() - 12)));
         } else {
             line(1, std::format("// req {}", r));
         }
@@ -1279,6 +1360,17 @@ inline void build_arm64(const UnitIR& ir, const ProjectOptions& opt, ArchView& v
     v.arch = "arm64";
     v.target = std::string(kArm64Target);
     v.vector_width_f32 = 4;
+    if (const Directive* ax = ir.find("axiom")) {
+        for (const Stmt& s : ax->body) {
+            if (s.head.starts_with("req arena.reserve_va(") || s.head.starts_with("req proof.borrow(") || s.head.starts_with("req proof.pow2(")) {
+                // Phase 2.3 containers are x86-64 only (docs/PHASE_2_3_SPEC.md), like Phase 2.1 / 2.2 generic units.
+                v.unavailable_reason = std::format("arm64: no {} lowering for Phase 2.3 container unit '{}' (ScopedVaArena contract: {}; "
+                                                   "Phase 2.3 targets x86_64.avx2_golden_cove only)",
+                                                   kArm64Target, ir.find("unit") ? ir.find("unit")->header : std::string("?"), s.head.substr(4));
+                return;
+            }
+        }
+    }
     if (const std::string p22 = phase22_constructs(ir); !p22.empty()) {
         // Phase 2.2 is x86-64 only (docs/PHASE_2_2_SPEC.md), exactly like the Phase 2.1 generic units.
         v.unavailable_reason = std::format("arm64: no {} lowering for Phase 2.2 unit '{}' (uses {}; Phase 2.2 targets x86_64.avx2_golden_cove only)",
@@ -1417,6 +1509,24 @@ inline std::expected<ProjectionReport, std::string> project_unit(const UnitIR& i
     const IrCheckResult irc = verify_ir(ir);
     rep.ir_verdict = irc.ok ? "VERIFIED" : "REJECTED";
     rep.ir_diagnostics = irc.diagnostics;
+    {
+        const IrContract& c = irc.contract;
+        auto pname = [&](size_t i) { return i < c.params.size() ? c.params[i].name : std::string("?"); };
+        for (const auto& a : c.arena_reqs) {
+            rep.p23.arena.push_back({pname(a.param_index), a.param_index < c.params.size() ? c.params[a.param_index].elem_type : std::string("?"),
+                                     a.max_bytes, a.align});
+        }
+        for (const auto& b : c.borrow_reqs) rep.p23.borrows.emplace_back(pname(b.param_index), b.exclusive);
+        for (uint8_t pi : c.pow2_params) rep.p23.pow2.push_back(pname(pi));
+        std::function<void(const std::vector<Stmt>&)> count = [&](const std::vector<Stmt>& body) {
+            for (const Stmt& s : body) {
+                rep.p23.bounds += s.head.starts_with("proof.bounds(");
+                count(s.body);
+            }
+        };
+        for (const Directive& d : ir.directives) count(d.body);
+        rep.p23.present = !rep.p23.arena.empty() || !rep.p23.borrows.empty() || !rep.p23.pow2.empty() || rep.p23.bounds > 0;
+    }
     rep.pseudocode = decompile(ir);
     {
         TypeCheckResult tc = parse_and_verify_types(ir);
@@ -1568,6 +1678,20 @@ inline std::string render_json(const ProjectionReport& r) {
     kv("ir_verdict", json_str(r.ir_verdict));
     kv("ir_diagnostics", diags(r.ir_diagnostics));
     kv("pseudocode", json_str(r.pseudocode));
+    {
+        // Phase 2.3: ScopedVaArena contract metadata (Minimal TCB IrContract)
+        std::string a, b, p;
+        for (const auto& x : r.p23.arena) {
+            a += std::format("{}{{\"region\": {}, \"elem\": {}, \"max_bytes\": {}, \"align\": {}}}", a.empty() ? "" : ", ", json_str(x.region),
+                             json_str(x.elem), x.max_bytes, x.align);
+        }
+        for (const auto& [reg, ex] : r.p23.borrows) {
+            b += std::format("{}{{\"region\": {}, \"mode\": {}}}", b.empty() ? "" : ", ", json_str(reg), json_str(ex ? "exclusive" : "shared"));
+        }
+        for (const auto& x : r.p23.pow2) p += (p.empty() ? "" : ", ") + json_str(x);
+        kv("phase2_3", std::format("{{\"present\": {}, \"arena\": [{}], \"borrow\": [{}], \"pow2\": [{}], \"bounds_witnesses\": {}}}",
+                                   r.p23.present ? "true" : "false", a, b, p, r.p23.bounds));
+    }
     {
         // Phase 2.1 @type layouts: every field's byte offset / size, enum tag + payload placement
         std::string t = "[";
@@ -1722,6 +1846,17 @@ inline std::string render_doc(const ProjectionReport& r, bool md) {
                                                     {"cap.grant", r.cap_grant},
                                                     {"fp.mode", r.fp_mode},
                                                     {"IR proof-witness check (verify_ir)", r.ir_verdict}};
+    if (r.p23.present) {
+        // Phase 2.3 header metadata: the TCB-parsed ScopedVaArena contract of a container unit
+        std::string a, b, p;
+        for (const auto& x : r.p23.arena) a += std::format("{}{}: {} B VA, align {} ({})", a.empty() ? "" : "; ", x.region, x.max_bytes, x.align, x.elem);
+        for (const auto& [reg, ex] : r.p23.borrows) b += std::format("{}{} {}", b.empty() ? "" : ", ", reg, ex ? "exclusive" : "shared");
+        for (const auto& x : r.p23.pow2) p += (p.empty() ? "" : ", ") + x;
+        badges.push_back({"Phase 2.3 arena.reserve_va", a.empty() ? std::string("(none)") : a});
+        badges.push_back({"Phase 2.3 proof.borrow", b.empty() ? std::string("(none)") : b});
+        badges.push_back({"Phase 2.3 proof.pow2", p.empty() ? std::string("(none)") : p});
+        badges.push_back({"Phase 2.3 proof.bounds", std::format("{} computed-index witness(es)", r.p23.bounds)});
+    }
     for (const ArchView& v : r.arches) {
         const std::string p = v.target + ": ";
         if (!v.available) {

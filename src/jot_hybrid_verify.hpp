@@ -86,6 +86,18 @@
 //       confinement / alignment, call-site alignment and exact landing.
 //     * Tier 3: per-span reducible CFG, SESE reconvergence of every conditional branch, hardware step-budget counters,
 //       static call graph (depth, worst-case stack, per-@fn stack bounds == certificate), mirrored epilogues.
+//
+//   Phase 2.3 (schema JOT-HYBRID/7) -- ScopedVaArena containers: req arena.reserve_va / proof.borrow / proof.pow2,
+//   proof.bounds computed-index witnesses, nested wave.while and the five stdlib/*.jots units (see namespace hv::p23):
+//     * Tier 1: preconditions == the Minimal TCB's IrContract, borrow modes == IR effects (helpers followed), arena
+//       reservations aligned as declared, bitmask indices exactly x & (P - 1) over a req proof.pow2 extent, a dominating
+//       proof.bounds witness per computed index, 24-byte HashSlot `lea` stride binding, an emulator differential over
+//       capacity / dimension / UTF-8 classes, and canonical container contracts checked by STL-model oracles.
+//     * Tier 2: pow2(P) => (x & (P - 1)) < P (refuted without pow2 and for the masks P / P + 1), every proof.bounds
+//       witness and access proven at its program point (vec guard len < Cap, UTF-8 / needle byte offsets, sort gapped
+//       indices), arena capacity under req proof.size, exact 64-byte-aligned helper call targets.
+//     * Tier 3: concrete zero-trip enumeration (oracle value, regions unchanged, Win64 state restored), bounded
+//       translation validation, nested hardware step-budget counters (distinct, re-armed in the outer body).
 #pragma once
 
 #include "jot_ir.hpp"
@@ -102,6 +114,7 @@
 #include <cstdint>
 #include <cstddef>
 #include <cstring>
+#include <deque>
 #include <expected>
 #include <format>
 #include <functional>
@@ -161,7 +174,7 @@ struct HybridVerifyReport {
 
 // Bumped whenever an obligation is added or changed: part of the proof-cache key.
 inline constexpr std::string_view kHybridVerifierSchema =
-    "JOT-HYBRID/6 types=layout(struct,enum) tier1=depth+monoid+iso+asym-gamma(f32,f64,pipe-W,ku<1,no-zero-factor)+fold-iso(exact)"
+    "JOT-HYBRID/7 types=layout(struct,enum) tier1=depth+monoid+iso+asym-gamma(f32,f64,pipe-W,ku<1,no-zero-factor)+fold-iso(exact)"
     "+summand-iso+mc-binding(fma,field-store,setcc,xor-or,vsqrt)+serial-chain "
     "tier2=aig-cdcl/2+access(field-bytes)+combine(ps,pd)+mask(d,q,operands)+reduce(ps,pd) "
     "tier3=cfg+rank-zf-itv+zt-ai(f64,q-mask)+bounded-rw-cov/3(padding) "
@@ -169,7 +182,11 @@ inline constexpr std::string_view kHybridVerifierSchema =
     "axpy-aot-nt=contract+fma-iso+sfence/bv-ctx-cursor-align-regime-prefetch/emu-oracle-3regime+nt-fence "
     "p22=wf(while,if,switch,checked,call)+midpoint+search-contract+sum-reassoc-iso+dispatch(switch,div,call)+emu-diff(ir-interp,edge-enum)"
     "/houdini-inv+halving-rank+budget+bounds(inlined)+de-guard+spill-slot+call-align-target"
-    "/span-cfg+sese+step-budget+call-graph(depth,stack,fn-bound)+frame-mirror report=bound(ir,code,cert)";
+    "/span-cfg+sese+step-budget+call-graph(depth,stack,fn-bound)+frame-mirror "
+    "p23=contract-binding(tcb-ir)+borrow-effects+arena-align+pow2-mask-form+bounds-witness(dominating)+stride-lea(struct)"
+    "+emu-diff(capacity-classes,utf8)+container-iso(vec,str,hashmap,ringbuf,sort)+oracles(stl)"
+    "/pow2-lemma(non-vacuous)+bounds-witness(sat)+access-classes+arena-capacity+call-target(align64)"
+    "/zero-trip-enum+bounded-tv+nested-budget(distinct,rearmed) report=bound(ir,code,cert)";
 
 // Digest of a report's binding and contents (elapsed times are measurements, not proofs).
 inline Digest hybrid_report_digest(const HybridVerifyReport& r) {
@@ -746,6 +763,23 @@ struct UnitModel {
     // Phase 2.2 constructs used anywhere in @wave / @fn bodies
     size_t n_while = 0, n_if = 0, n_switch = 0, n_checked = 0, n_call = 0;
     bool phase22() const { return n_while || n_if || n_switch || n_checked || n_call || spill_auto || call_graph || !fns.empty(); }
+    // ---- Phase 2.3: req arena.reserve_va / proof.borrow / proof.pow2 (parsed from the @axiom text, cross-checked
+    // against the Minimal TCB's own IrContract by p23::tier1) and proof.bounds witnesses ------------------------------
+    struct ArenaDecl {
+        std::string region;
+        uint64_t max_bytes = 0;
+        uint64_t align = 0;
+    };
+    std::vector<ArenaDecl> arena;
+    std::vector<std::pair<std::string, bool>> borrows;  // (region, exclusive)
+    std::vector<std::string> pow2;                     // u64 parameters with req proof.pow2
+    std::vector<std::string> oracle_zero;              // parameters the zero-trip oracle spec(..) binds to literal 0
+    size_t n_bounds = 0;                               // proof.bounds witnesses in @wave / @fn bodies
+    bool phase23() const { return !arena.empty() || !borrows.empty() || !pow2.empty(); }
+    bool is_pow2_param(std::string_view n) const { return std::ranges::find(pow2, n) != pow2.end(); }
+    // The Minimal TCB's own parse of the same preconditions (verify_ir, bound by preconditions() for Phase 2.3 units).
+    bool tcb_contract_ok = false;
+    IrContract tcb_contract;
 
     int param_index(std::string_view n) const {
         for (size_t i = 0; i < params.size(); ++i) {
@@ -910,6 +944,39 @@ inline UnitModel build_model(const UnitIR& ir) {
                 if (a.starts_with("oracle:")) M.oracle = std::string(trim(std::string_view(a).substr(7)));
             }
         }
+        // Phase 2.3 preconditions (the TCB's verify_ir() enforces their well-formedness; p23::tier1 binds both parses)
+        if (auto c = parse_call(s.head.starts_with("req ") ? std::string_view(s.head).substr(4) : std::string_view{})) {
+            if (c->name == "arena.reserve_va" && c->args.size() == 3) {
+                UnitModel::ArenaDecl a;
+                a.region = c->args[0];
+                for (size_t k = 1; k < 3; ++k) {
+                    const size_t eq = c->args[k].find('=');
+                    if (eq == std::string::npos) continue;
+                    const std::string_view key = trim(std::string_view(c->args[k]).substr(0, eq));
+                    const auto v = tcb_detail::parse_uint(trim(std::string_view(c->args[k]).substr(eq + 1)));
+                    if (key == "max_bytes" && v) a.max_bytes = *v;
+                    if (key == "align" && v) a.align = *v;
+                }
+                M.arena.push_back(std::move(a));
+            } else if (c->name == "proof.borrow" && c->args.size() == 2) {
+                M.borrows.emplace_back(c->args[0], c->args[1] == "exclusive");
+            } else if (c->name == "proof.pow2" && c->args.size() == 1) {
+                M.pow2.push_back(c->args[0]);
+            }
+        }
+    }
+    // The zero-trip oracle spec(a0, .., an) == v binds every parameter written as the literal 0.
+    if (auto open = M.oracle.find('('), close = M.oracle.find(')'); open != std::string::npos && close != std::string::npos && close > open) {
+        const auto args = split_args(std::string_view(M.oracle).substr(open + 1, close - open - 1), false);
+        for (size_t k = 0; k < args.size() && k < M.params.size(); ++k) {
+            if (trim(args[k]) == "0" && !M.params[k].region) M.oracle_zero.push_back(M.params[k].name);
+        }
+    }
+    // Phase 2.3 container units: the trip-count dimension is the first parameter the zero-trip oracle binds to 0 (the
+    // leading u64 of a container signature is usually its capacity, e.g. Cap); every other unit keeps the first u64.
+    if (M.phase23() && !M.oracle_zero.empty()) {
+        const int z = M.param_index(M.oracle_zero.front());
+        if (z >= 0 && M.params[size_t(z)].u64) M.trip = z;
     }
     for (const Stmt& s : si->body) {
         if (s.head == "uop.lower(wave_ssa)") M.wave_ssa = true;
@@ -996,6 +1063,7 @@ inline UnitModel build_model(const UnitIR& ir) {
             M.n_switch += s.head.starts_with("wave.switch (");
             M.n_checked += s.head.find(".checked(") != std::string::npos;
             M.n_call += s.head.find("call.direct(") != std::string::npos;
+            M.n_bounds += s.head.starts_with("proof.bounds(");
             count22(s.body);
         }
     };
@@ -4636,6 +4704,10 @@ struct Tier2 {
                 }
             } else if (d->op == "const.u64") {
                 v = arg(0);
+            } else if (M.phase23() && (d->op == "bit.and" || d->op == "bit.or" || d->op == "bit.xor") && a.size() == 2) {
+                // Phase 2.3 bitmask-wrapped indices (hash slots, ring positions): %slot = bit.and(%pos, %mask)
+                auto x = arg(0), y = arg(1);
+                if (x && y) v = d->op == "bit.and" ? s.and_(*x, *y) : d->op == "bit.or" ? s.or_(*x, *y) : s.xor_(*x, *y);
             }
             if (v) sc.env[d->lhs] = *v;
             else sc.env[d->lhs] = s.var(d->lhs, 64);
@@ -4777,7 +4849,13 @@ struct Tier2 {
             }
         }
         if (M.trip >= 0 && !sc.env.count(M.trip_name())) sc.env[M.trip_name()] = s.var(M.trip_name(), 64);
-        (void)c64;
+        // Phase 2.3: req proof.pow2(P) is enforced at the FFI gate (P > 0 && (P & (P - 1)) == 0)
+        for (const std::string& p : M.pow2) {
+            auto it = sc.env.find(p);
+            if (it == sc.env.end()) continue;
+            sc.assumptions.push_back(s.ne(it->second, c64(0)));
+            sc.assumptions.push_back(s.eq(s.and_(it->second, s.sub(it->second, c64(1))), c64(0)));
+        }
         affine_block(s, M.wave->body, sc, "@wave", nullptr);
     }
 
@@ -7211,6 +7289,41 @@ private:
     }
 };
 
+// Phase 2.3: registers that alias the immutable KernelCtx pointer. A spill-frame / @module entry copies r9 (clobbered
+// by the call convention of its helpers) into a callee-saved register once, in its straight-line prologue, and reloads
+// parameters through that copy: `mov rbx, r9` before any control transfer and before any redefinition of r9, and the
+// copy written nowhere else in X (callee-saved, so preserved across every direct call). Returns the GPR bit mask.
+inline uint16_t ctx_alias_regs(const UnitModel& M, std::span<const XInst> X) {
+    int ctx = -1;
+    for (const auto& [name, reg] : M.reg_in) {
+        if (name == "ctx") ctx = int(reg);
+    }
+    if (ctx < 0) return 0;
+    constexpr uint16_t kCalleeSaved = uint16_t((1u << 3) | (1u << 5) | (1u << 6) | (1u << 7) | (0xFu << 12));
+    uint16_t out = 0;
+    for (size_t d = 0; d < X.size(); ++d) {
+        const XInst& x = X[d];
+        if (x.flow != Flow::Seq || x.call) break;  // the straight-line prologue ends at the first control transfer
+        if ((gpr_defs(x) >> ctx) & 1u) break;      // r9 itself redefined: later copies are not the context
+        const bool copy = !x.vex && !x.two_byte && !x.mem && x.opsize == 64 && ((x.op == 0x89 && x.reg == ctx) || (x.op == 0x8B && x.rm == ctx));
+        if (!copy) continue;
+        const int r = x.op == 0x89 ? x.rm : x.reg;
+        if (r < 0 || r > 15 || !((kCalleeSaved >> r) & 1u)) continue;
+        // every other definition of r must be the epilogue's restoring pop (a run of pops ending in ret)
+        size_t defs = 0;
+        for (size_t q = 0; q < X.size(); ++q) {
+            if (!((gpr_defs(X[q]) >> r) & 1u)) continue;
+            const bool pop = !X[q].vex && !X[q].two_byte && X[q].op >= 0x58 && X[q].op <= 0x5F;
+            size_t e = q;
+            while (pop && e < X.size() && !X[e].vex && !X[e].two_byte && X[e].op >= 0x58 && X[e].op <= 0x5F) ++e;
+            if (pop && e < X.size() && X[e].flow == Flow::Ret) continue;
+            ++defs;
+        }
+        if (defs == 1) out = uint16_t(out | (1u << r));
+    }
+    return out;
+}
+
 inline void verify_tier3(const UnitModel& M, std::span<const XInst> X, TierReport& R) {
     Cfg G;
     std::string err;
@@ -7373,6 +7486,7 @@ inline void verify_tier3(const UnitModel& M, std::span<const XInst> X, TierRepor
             ctx_reg = int(reg);
         }
     }
+    const uint16_t ctx_alias = ctx_alias_regs(M, X);
     size_t ranked = 0;
     for (const auto& [h, L] : loops) {
         for (size_t u : L.latches) {
@@ -7484,9 +7598,11 @@ inline void verify_tier3(const UnitModel& M, std::span<const XInst> X, TierRepor
                         bound = reg_name(b);
                     } else {
                         const XInst& ld = X[reach];
-                        invariant = ctx_reg >= 0 && !ld.vex && !ld.two_byte && ld.op == 0x8B && ld.W && ld.mem && ld.m.base == ctx_reg &&
-                                    ld.m.index < 0 && ld.reg == b && defs_in_loop(L, ctx_reg).empty();
-                        bound = std::format("{} (reloaded from immutable {}+0x{:x} before the compare)", reg_name(b), ctx_name, ld.m.disp);
+                        const bool via_alias = ld.mem && ld.m.base >= 0 && ((ctx_alias >> ld.m.base) & 1u);
+                        invariant = ctx_reg >= 0 && !ld.vex && !ld.two_byte && ld.op == 0x8B && ld.W && ld.mem &&
+                                    (ld.m.base == ctx_reg || via_alias) && ld.m.index < 0 && ld.reg == b && defs_in_loop(L, ld.m.base).empty();
+                        bound = std::format("{} (reloaded from immutable {}+0x{:x}{} before the compare)", reg_name(b), ctx_name, ld.m.disp,
+                                            via_alias ? std::format(" through its prologue copy {}", reg_name(ld.m.base)) : std::string{});
                     }
                 }
                 if (!invariant) {
@@ -7522,7 +7638,14 @@ inline void verify_tier3(const UnitModel& M, std::span<const XInst> X, TierRepor
     }
 
     // ---- (2) zero-trip base case -----------------------------------------------------
-    if (M.trip < 0) {
+    if (M.phase23()) {
+        // Phase 2.3 containers: the zero-trip oracle binds a dimension other than the leading u64 (a capacity), and the
+        // capacity / mode / header values are only constrained by req proof.pow2 / proof.size: the base case and the
+        // bounded translation validation run as concrete enumerations of those values on the x86-64 emulator (p23).
+        R.proofs.push_back(std::format("zero-trip base case {} = 0 and bounded translation validation: Phase 2.3 container unit, discharged by "
+                                       "the p23 concrete enumeration over every capacity / mode / header value class (see Phase 2.3 Tier 3)",
+                                       M.trip_name()));
+    } else if (M.trip < 0) {
         fail(R, "tier3.zero_trip", "@axiom", "no u64 trip-count parameter");
     } else {
         TripRun zt(M, X, 0);
@@ -9852,6 +9975,40 @@ inline std::optional<double> parse_f64(std::string_view s) {
 inline uint64_t dbits(double d) { return std::bit_cast<uint64_t>(d); }
 inline double bitsd(uint64_t u) { return std::bit_cast<double>(u); }
 
+// Phase 2.3: an index / bound expression "t0 op t1 op .. tn" (op in + - *, operands and operators separated by spaces,
+// '*' binding tighter than '+' / '-'), as admitted by the compiler for computed indices (`%i + 1`) and proof.bounds
+// sides. Evaluated as a sum of signed products over a per-tier operand domain. nullopt: a single token (no operator).
+struct ArithExpr {
+    std::vector<std::vector<std::string>> terms;  // products
+    std::vector<bool> neg;                        // term sign
+};
+inline std::optional<ArithExpr> arith_expr(std::string_view s) {
+    std::vector<std::string> toks;
+    for (size_t i = 0; i < s.size();) {
+        while (i < s.size() && s[i] == ' ') ++i;
+        size_t j = i;
+        while (j < s.size() && s[j] != ' ') ++j;
+        if (j > i) toks.emplace_back(s.substr(i, j - i));
+        i = j;
+    }
+    if (toks.size() < 3 || toks.size() % 2 == 0) return std::nullopt;
+    ArithExpr e;
+    e.terms.push_back({toks[0]});
+    e.neg.push_back(false);
+    for (size_t k = 1; k + 1 < toks.size(); k += 2) {
+        const std::string& op = toks[k];
+        if (op == "*") {
+            e.terms.back().push_back(toks[k + 1]);
+        } else if (op == "+" || op == "-") {
+            e.terms.push_back({toks[k + 1]});
+            e.neg.push_back(op == "-");
+        } else {
+            return std::nullopt;
+        }
+    }
+    return e;
+}
+
 // 128 / 64 unsigned long division (software: never executes a trapping div in the verifier). false: quotient overflow.
 inline bool udiv128(uint64_t hi, uint64_t lo, uint64_t d, uint64_t& q, uint64_t& r) {
     if (d == 0 || hi >= d) return false;
@@ -9937,6 +10094,20 @@ private:
         tok = trim(tok);
         if (auto it = F.env.find(tok); it != F.env.end()) return it->second;
         if (auto n = parse_lit(tok)) return IVal{IVal::Int, *n, {}, -1};
+        if (tok == "true" || tok == "false") return IVal{IVal::Int, tok == "true" ? 1u : 0u, {}, -1};
+        if (auto e = arith_expr(tok)) {  // Phase 2.3 computed index `%i + 1`: exact u64 (mod 2^64) arithmetic
+            uint64_t acc = 0;
+            for (size_t t = 0; t < e->terms.size(); ++t) {
+                uint64_t prod = 1;
+                for (const std::string& f : e->terms[t]) {
+                    auto v = val(F, f);
+                    if (!v || v->k != IVal::Int) return std::nullopt;
+                    prod *= v->u;
+                }
+                acc = e->neg[t] ? acc - prod : acc + prod;
+            }
+            return IVal{IVal::Int, acc, {}, -1};
+        }
         bad(std::format("unbound value '{}'", tok));
         return std::nullopt;
     }
@@ -10062,6 +10233,25 @@ private:
                     if (!arm || yield_.size() != ch.results.size()) return bad("wave.switch arm yields the wrong arity (or no arm matched)"), St::Error;
                     for (size_t k = 0; k < ch.results.size(); ++k) F.env[ch.results[k].first] = yield_[k];
                 }
+                continue;
+            }
+            if (auto c = parse_call(h, true); c && c->name == "struct.store_field") {  // Phase 2.3 container headers / slots
+                if (c->args.size() != 4) return bad("malformed struct.store_field"), St::Error;
+                RegionBuf* r = region(F, c->args[0]);
+                auto ix = ival(F, c->args[1]);
+                auto v = val(F, c->args[3]);
+                if (!r || !ix || !v) return St::Error;
+                const StructDecl* sd = M_.types.find_struct(r->elem);
+                const StructField* fld = nullptr;
+                if (sd) {
+                    for (const auto& f : sd->fields) {
+                        if (f.name == trim(c->args[2])) fld = &f;
+                    }
+                }
+                if (!fld) return bad("struct.store_field of an unknown field"), St::Error;
+                bool ovf = false;
+                const uint64_t off = mul_ck(*ix, r->es, ovf) + fld->offset;
+                if (ovf || !wr_bytes(*r, off, fld->size, v->u)) return bad(err.empty() ? "field store offset overflows" : err), St::Error;
                 continue;
             }
             if (auto c = parse_call(h, true); c && (c->name == "store.scalar" || c->name.starts_with("store.scalar<"))) {
@@ -10210,6 +10400,11 @@ private:
         if (op.empty()) return bad(std::format("'{}' is not a single operation", d.rhs));
         if (op.starts_with("const.")) {
             if (a.size() != 1) return bad("malformed const");
+            if (op == "const.bool") {
+                const std::string b(trim(a[0]));
+                if (b != "true" && b != "false") return bad("bad bool literal");
+                return puti(b == "true" ? 1 : 0);
+            }
             if (T == "f64") {
                 auto f = parse_f64(a[0]);
                 if (!f) return bad("bad f64 literal");
@@ -11746,11 +11941,23 @@ inline void tier1_midpoint(const UnitModel& M, TierReport& R) {
         }
         if (ch.iters.size() != 2) return;
         const std::string lo = ch.iters[0].first, hi = ch.iters[1].first;
+        // Phase 2.3: a computed index named by a proof.bounds(<idx> < <len>) witness of this loop is no search midpoint
+        // (hash probe slot, needle offset, gapped sort index); Tier 2 proves the witness and the access bit-precisely.
+        std::set<std::string, std::less<>> witnessed;
+        if (M.phase23()) {
+            walk(s.body, [&](const Stmt& b, size_t) {
+                auto c = parse_call(b.head);
+                if (!c || c->name != "proof.bounds" || c->args.size() != 1) return;
+                const size_t lt = c->args[0].find('<');
+                if (lt != std::string::npos) witnessed.insert(std::string(trim(std::string_view(c->args[0]).substr(0, lt))));
+            });
+        }
         walk(s.body, [&](const Stmt& b, size_t) {
             auto d = parse_def(b.head);
             if (!d || (d->op != "load.scalar" && d->op != "struct.load_field") || d->args.size() < 2) return;
             const Def* mid = def_of(d->args[1]);
             if (!mid) return;  // a loop-carried index (bounded by Tier 2)
+            if (witnessed.count(trim(d->args[1]))) return;
             bool ok = false;
             if (mid->op == "iadd" && mid->args.size() == 2) {
                 for (size_t k = 0; k < 2 && !ok; ++k) {
@@ -12158,6 +12365,13 @@ inline void tier1(const UnitModel& M, std::span<const XInst> X0, TierReport& R) 
     WfCounts W;
     tier1_structure(M, R, W);
     tier1_midpoint(M, R);
+    // Phase 2.3 container units carry their own contract isomorphisms and a differential binding over every capacity /
+    // dimension parameter (p23::tier1); the lower-bound search rules below are specific to Phase 2.2 search units.
+    if (M.phase23()) {
+        tier1_dispatch(M, X0, R, W);
+        tier1_constants(M, X0, R);
+        return;
+    }
     const SearchContract SC = search_contract(M, R);
     if (SC.region >= 0) {
         R.proofs.push_back("lower-bound search contract isomorphism: ensures == sorted_ascending(A) implies (first index of key, or u64_max when "
@@ -12184,6 +12398,13 @@ public:
     SymWalk(const UnitModel& M, TierReport& R) : M_(M), R_(R) {}
     bv::BvSolver S;
     size_t proven = 0, accesses = 0, invariants = 0, ranked = 0, budgets = 0, calls = 0, bounded = 0;
+    // Phase 2.3: proof.bounds witnesses proven at their program point, and the per-access results (head, region, proven)
+    size_t witnesses = 0, witness_proven = 0;
+    struct AccessLog {
+        std::string head, region, index;
+        bool store = false, proven = false;
+    };
+    std::vector<AccessLog> log;
     uint64_t sat_calls = 0;
     bool failed = false;
 
@@ -12202,6 +12423,13 @@ public:
             v.k = SymV::Reg;
             v.region = int(regs_.size() - 1);
             F.env[p.name] = v;
+        }
+        // Phase 2.3: req proof.pow2(P) -- the FFI gate admits only P > 0 && (P & (P - 1)) == 0
+        for (const std::string& p : M_.pow2) {
+            auto it = F.env.find(p);
+            if (it == F.env.end() || it->second.k != SymV::Bv) continue;
+            path_.push_back(S.ne(it->second.b, c64(0)));
+            path_.push_back(S.eq(S.and_(it->second.b, S.sub(it->second.b, c64(1))), c64(0)));
         }
         // req proof.size(N <= u64_max / k) facts
         for (const std::string& q : M_.size_reqs) {
@@ -12301,6 +12529,26 @@ private:
         tok = trim(tok);
         if (auto it = F.env.find(tok); it != F.env.end()) return it->second;
         if (auto n = parse_lit(tok)) return bvs(c64(*n));
+        if (tok == "true" || tok == "false") return bvs(c64(tok == "true" ? 1 : 0));
+        if (auto e = arith_expr(tok)) {  // Phase 2.3 computed index / bound: exact u64 (mod 2^64) arithmetic
+            bv::BV acc = c64(0);
+            for (size_t t = 0; t < e->terms.size(); ++t) {
+                std::optional<bv::BV> prod;
+                std::optional<uint64_t> k = uint64_t(1);
+                for (const std::string& f : e->terms[t]) {
+                    if (auto lit = parse_lit(f)) {
+                        *k *= *lit;
+                        continue;
+                    }
+                    SymV v = val(F, f);
+                    if (v.k != SymV::Bv || prod) return SymV{};  // at most one symbolic factor per product (linear)
+                    prod = v.b;
+                }
+                const bv::BV term = prod ? (*k == 1 ? *prod : S.mul_const(*prod, *k)) : c64(*k);
+                acc = e->neg[t] ? S.sub(acc, term) : S.add(acc, term);
+            }
+            return bvs(acc);
+        }
         return SymV{};
     }
     std::string ty(Frame& F, std::string_view v) {
@@ -12358,7 +12606,10 @@ private:
         }
         bv::ALit c = S.ult(*i, r->size);
         if (lanes > 1) c = S.g.and_(c, S.uge(S.sub(r->size, *i), c64(lanes)));
+        const size_t before = proven;
+        const bool emitting = emit_;
         oblige(c, std::format("'{}': {} + {} <= |{}|", head, itok, lanes, r->name));
+        if (emitting) log.push_back(AccessLog{head, r->name, std::string(trim(itok)), store, proven > before});
     }
 
     // Returns false when the block ended in wave.return.
@@ -12368,6 +12619,24 @@ private:
         for (size_t j = 0; j < body.size() && !returned; ++j) {
             const Stmt& s = body[j];
             const std::string& h = s.head;
+            if (h.starts_with("proof.bounds(") && emit_) {
+                // Phase 2.3: the witness itself, <idx> < <len>, holds bit-precisely at its program point
+                auto c = parse_call(h);
+                const std::string e = c && c->args.size() == 1 ? std::string(trim(c->args[0])) : std::string{};
+                const size_t lt = e.find('<');
+                ++witnesses;
+                SymV lhs = lt == std::string::npos ? SymV{} : val(F, trim(std::string_view(e).substr(0, lt)));
+                SymV rhs = lt == std::string::npos ? SymV{} : val(F, trim(std::string_view(e).substr(lt + 1)));
+                if (lhs.k != SymV::Bv || rhs.k != SymV::Bv) {
+                    failed = true;
+                    fail(R_, "tier2.p23_bounds_witness", h, "the witness sides are not tracked integers");
+                } else {
+                    const size_t before = proven;
+                    oblige(S.ult(lhs.b, rhs.b), std::format("'{}' witness", h));
+                    witness_proven += proven > before;
+                }
+                continue;
+            }
             if (h.starts_with("proof.") || h == "wave.else") continue;
             if (h.starts_with("wave.return(")) {
                 auto c = parse_call(h);
@@ -12446,8 +12715,13 @@ private:
                 for (const auto& [v, rt] : ch.results) F.env[v] = typed_fresh(v, rt);
                 continue;
             }
-            if (auto c = parse_call(h, true); c && c->name == "store.scalar" && c->args.size() == 3) {
+            if (auto c = parse_call(h, true); c && std::string_view(c->name).substr(0, c->name.find('<')) == "store.scalar" && c->args.size() == 3) {
                 access(F, h, c->args[0], c->args[1], 1, true);
+                continue;
+            }
+            if (auto c = parse_call(h, true); c && c->name == "struct.store_field" && c->args.size() == 4) {
+                access(F, h, c->args[0], c->args[1], 1, true);
+                field_check(F, h, c->args[0], c->args[2]);
                 continue;
             }
             if (auto d = parse_def(h)) {
@@ -12581,7 +12855,9 @@ private:
         // (max_steps, a constant or u64 parameter) is decremented on every back edge and exits at 0 (the IR semantics
         // include the same budget), so no ranking function is needed.
         bool search = false;
-        for (const std::string& e : M_.ensures) search = search || e.find("sorted_ascending(") != std::string::npos;
+        // Phase 2.3 containers (e.g. the in-place Shell sort, whose contract also states sorted_ascending(..)) are no
+        // lower-bound searches: their wave.while loops are bounded by the hardware step budget.
+        for (const std::string& e : M_.ensures) search = search || (e.find("sorted_ascending(") != std::string::npos && !M_.phase23());
         if (has_rank && !search) {
             const auto [ia, ib] = *ab;
             const bv::BV rank = S.sub(v_entry[ib], v_entry[ia]);
@@ -12639,6 +12915,22 @@ private:
         }
     }
 
+    void field_check(Frame& F, const std::string& head, std::string_view rtok, std::string_view field) {
+        SymRegion* r = region(F, rtok);
+        if (!r) return;
+        const StructDecl* sd = M_.types.find_struct(r->elem);
+        const StructField* fld = nullptr;
+        if (sd) {
+            for (const StructField& f : sd->fields) {
+                if (f.name == trim(field)) fld = &f;
+            }
+        }
+        if ((!fld || fld->offset + fld->size > r->es) && emit_) {
+            failed = true;
+            fail(R_, "tier2.p22_bounds", head, "field outside its element");
+        }
+    }
+
     void def(const Def& d, const std::string& head, Frame& F) {
         const std::string& op = d.op;
         const auto& a = d.args;
@@ -12651,6 +12943,10 @@ private:
         };
         auto put = [&](SymV v) { F.env[d.lhs] = std::move(v); };
         auto putb = [&](const bv::BV& b) { put(bvs(canon(b, T))); };
+        if (op == "const.bool" && a.size() == 1 && (trim(a[0]) == "true" || trim(a[0]) == "false")) {
+            putb(c64(trim(a[0]) == "true" ? 1 : 0));
+            return;
+        }
         if (op.starts_with("const.")) {
             auto v = a.size() == 1 ? parse_lit(a[0]) : std::nullopt;
             if (v && int_bits(T)) putb(c64(*v));
@@ -12756,19 +13052,7 @@ private:
         }
         if (op == "struct.load_field" && a.size() == 3) {
             access(F, head, a[0], a[1], 1, false);
-            if (SymRegion* r = region(F, a[0])) {
-                const StructDecl* sd = M_.types.find_struct(r->elem);
-                const StructField* fld = nullptr;
-                if (sd) {
-                    for (const StructField& f : sd->fields) {
-                        if (f.name == trim(a[2])) fld = &f;
-                    }
-                }
-                if ((!fld || fld->offset + fld->size > r->es) && emit_) {
-                    failed = true;
-                    fail(R_, "tier2.p22_bounds", head, "field outside its element");
-                }
-            }
+            field_check(F, head, a[0], a[2]);
             put(typed_fresh(d.lhs, T));
             return;
         }
@@ -13080,9 +13364,12 @@ inline void tier2_machine(const UnitModel& M, std::span<const XInst> X0, TierRep
     ++R.obligations;
 }
 
-inline void tier2(const UnitModel& M, std::span<const XInst> X0, TierReport& R) {
+inline void tier2(const UnitModel& M, std::span<const XInst> X0, TierReport& R, std::vector<SymWalk::AccessLog>* log = nullptr,
+                  std::pair<size_t, size_t>* witnesses = nullptr) {
     SymWalk W(M, R);
     W.run();
+    if (log) *log = W.log;
+    if (witnesses) *witnesses = {W.witnesses, W.witness_proven};
     if (!W.failed) {
         R.proofs.push_back(std::format("Phase 2.2 IR bounds: {} region accesses (incl. {} inlined call.direct bodies) proven in bounds under their "
                                        "path conditions; {} wave.while: {} Houdini invariants, halving ranking, {} step-budget sufficiency proofs; "
@@ -13106,8 +13393,11 @@ struct CounterLoop {
     std::string param;
     bool derived = false;
 };
-inline std::vector<CounterLoop> counter_loops(const UnitModel& M, std::span<const XInst> X, bool entry) {
+inline std::vector<CounterLoop> counter_loops(const UnitModel& M, std::span<const XInst> X, bool entry, const UnitModel::Fn* fn = nullptr) {
     std::vector<CounterLoop> out;
+    // Phase 2.3: KernelCtx reloads through the entry's prologue copy of r9 (see ctx_alias_regs)
+    const uint16_t alias = entry ? ctx_alias_regs(M, X) : uint16_t(0);
+    static constexpr int kFnArgRegs[4] = {1, 2, 8, 9};  // @fn internal convention: rcx, rdx, r8, r9 (positional)
     for (size_t i = 1; i < X.size(); ++i) {
         const XInst& j = X[i];
         if (j.flow != Flow::Jcc || j.cc != 5 || j.target > int64_t(j.offset) || !is_dec(X[i - 1]) || X[i - 1].mem) continue;
@@ -13134,6 +13424,12 @@ inline std::vector<CounterLoop> counter_loops(const UnitModel& M, std::span<cons
                     for (const auto& [name, g] : M.reg_in) {
                         if (int(g) == reg && M.param_index(name) >= 0) L.param = name;
                     }
+                } else if (fn) {
+                    // Phase 2.3: an @fn helper budget max_steps = P over its own u64 parameter P (positional GPR argument)
+                    for (size_t k = 0; k < 4 && k < fn->params.size(); ++k) {
+                        const Param& fp = fn->params[k];
+                        if (kFnArgRegs[k] == reg && !fp.region && fp.type == "u64") L.param = fn->name + "." + fp.name;
+                    }
                 }
                 break;
             }
@@ -13150,7 +13446,7 @@ inline std::vector<CounterLoop> counter_loops(const UnitModel& M, std::span<cons
             if (entry && !x.two_byte && !x.vex && x.op == 0x8B && x.mem && x.opsize == 64 && x.m.index < 0 && x.m.disp >= abi::kCtxArgOffset &&
                 (x.m.disp - abi::kCtxArgOffset) % 8 == 0) {
                 const size_t pi = size_t((x.m.disp - abi::kCtxArgOffset) / 8);
-                bool ctx = false;
+                bool ctx = x.m.base >= 0 && ((alias >> x.m.base) & 1u);
                 for (const auto& [name, g] : M.reg_in) ctx = ctx || (name == "ctx" && int(g) == x.m.base);
                 if (ctx && pi < M.params.size()) L.param = M.params[pi].name;
                 break;
@@ -13205,7 +13501,7 @@ inline void tier3(const UnitModel& M, std::span<const XInst> X0, TierReport& R) 
         }
         std::vector<std::vector<size_t>> fwd(nb);
         size_t back = 0;
-        const std::vector<CounterLoop> counted = counter_loops(M, X, si == 0);
+        const std::vector<CounterLoop> counted = counter_loops(M, X, si == 0, si == 0 ? nullptr : M.find_fn(sv.name));
         for (size_t b = 0; b < nb; ++b) {
             if (!G.blocks[b].reachable) continue;
             if (!rr[b]) fail(R, "tier3.p22_cfg", at(X[G.blocks[b].first]), std::format("{}: block cannot reach ret", sv.name));
@@ -13216,11 +13512,15 @@ inline void tier3(const UnitModel& M, std::span<const XInst> X0, TierReport& R) 
                     // nowhere else in the loop, initialized from a constant): each helper wave.while is then bounded by
                     // its proof.terminates(max_steps = K), bound to the IR below like every entry budget.
                     const size_t last = G.blocks[b].last;
-                    const bool budgeted = std::ranges::any_of(counted, [&](const CounterLoop& c) { return c.jnz == last && c.sole && c.konst; });
+                    // Phase 2.3: or a counter initialized from one of the helper's own u64 parameters (max_steps = P, bound
+                    // to the helper's IR budgets by name below).
+                    const bool budgeted = std::ranges::any_of(counted, [&](const CounterLoop& c) {
+                        return c.jnz == last && c.sole && (c.konst || (!c.param.empty() && c.param.find('.') != std::string::npos));
+                    });
                     if (si > 0 && !budgeted) {
                         fail(R, "tier3.p22_cfg", at(X[last]),
                              std::format("{}: a loop inside an @fn helper must be a hardware step-budget loop (dec r ; jnz with a constant "
-                                         "max_steps counter)", sv.name));
+                                         "or own-parameter max_steps counter)", sv.name));
                     }
                     continue;
                 }
@@ -13358,19 +13658,19 @@ inline void tier3(const UnitModel& M, std::span<const XInst> X0, TierReport& R) 
     std::vector<uint64_t> ir_budgets;
     std::map<std::string, size_t> ir_param_budgets;
     size_t ir_derived = 0;
-    auto collect = [&](const std::vector<Stmt>& b) {
+    auto collect = [&](const std::vector<Stmt>& b, const std::string& prefix) {
         walk(b, [&](const Stmt& s, size_t) {
             if (!s.head.starts_with("wave.while ") || s.body.empty()) return;
             auto c = parse_call(s.body.front().head);
             if (!c || c->args.size() != 1 || !trim(c->args[0]).starts_with("max_steps = ")) return;
             const std::string_view e = trim(trim(c->args[0]).substr(12));
             if (auto k = parse_lit(e)) ir_budgets.push_back(*k);
-            else if (e.find_first_of("+*") == std::string_view::npos) ++ir_param_budgets[std::string(e)];
+            else if (e.find_first_of("+*") == std::string_view::npos) ++ir_param_budgets[prefix + std::string(e)];
             else ++ir_derived;
         });
     };
-    collect(M.wave->body);
-    for (const UnitModel::Fn& f : M.fns) collect(f.dir->body);
+    collect(M.wave->body, "");
+    for (const UnitModel::Fn& f : M.fns) collect(f.dir->body, f.name + ".");
     std::ranges::sort(ir_budgets);
     std::ranges::sort(mc_budgets);
     if (ir_budgets != mc_budgets) {
@@ -13448,6 +13748,1470 @@ inline void tier3(const UnitModel& M, std::span<const XInst> X0, TierReport& R) 
 }  // namespace hv
 
 // =====================================================================================
+// Phase 2.3 (schema JOT-HYBRID/7): dynamic-memory containers over ScopedVaArena (req arena.reserve_va / proof.borrow /
+// proof.pow2, proof.bounds computed-index witnesses, nested wave.while, the five stdlib/*.jots containers). Dedicated
+// obligations on top of the generic and Phase 2.2 tiers, all re-derived from the IR, the code bytes and the TCB listing:
+//   Tier 1  contract binding (the @axiom preconditions == the Minimal TCB's own IrContract parse), borrow modes == IR
+//           effects (every written region borrowed exclusive, every exclusive borrow written, every region declared),
+//           arena reservations on exclusive regions aligned as declared, bitmask indices exactly x & (P - 1) over a
+//           req proof.pow2(P) extent P, a dominating proof.bounds witness for every computed index (offset-dominating
+//           `B + k` forms), struct stride binding of every computed-index field access (`lea r, [x + x*(m-1)]` feeding a
+//           SIB scale s with m*s == sizeof(T), displacement == field offset), a differential binding of the whole buffer
+//           against the @wave / @fn interpreter over every capacity / dimension class (req proof.pow2 capacities, extents,
+//           modes, UTF-8 byte classes), and container contract isomorphisms: the ensures clauses must be exactly one of
+//           the five canonical container contracts, whose executable oracle (std::vector filter push, strict UTF-8 +
+//           std::string_view::find, a std::unordered_map model with table-consistency, a std::deque ring model, a
+//           reference Shell sort with shift count) is evaluated on IR and machine runs over multi-batch scenarios.
+//   Tier 2  AIG + CDCL: pow2(P) => (x & (P - 1)) < P for all x (and its non-vacuity: refuted without pow2 and with the
+//           mask mutated to P or P + 1), every proof.bounds witness proven at its program point, every access classified
+//           (bitmask slot, guarded cursor, byte offset, gapped / difference index, induction) and proven in bounds, the
+//           arena capacity len(R) * sizeof(T) <= max_bytes under req proof.size, and exact helper call targets on
+//           64-byte-aligned @fn entries.
+//   Tier 3  concrete zero-trip enumeration (every oracle-zero dimension = 0 over capacity / mode / header classes: no
+//           fault, the oracle value, every region_mut byte unchanged, Win64 state restored), bounded translation
+//           validation at small dimensions x capacity classes (machine == IR bit-exactly), and nested hardware step-budget
+//           counters (distinct registers, inner budgets re-armed inside the outer loop body, never written by the inner
+//           loop), with the Phase 2.2 call graph / SESE facts.
+namespace hv {
+namespace p23 {
+
+using p22::Emu;
+using p22::int_bits;
+using p22::IrInterp;
+using p22::IVal;
+using p22::RegionBuf;
+using p22::Rng;
+using p22::trunc_to;
+
+inline std::string at(const XInst& x) { return std::format("pc=0x{:04x}", x.offset); }
+inline bool is_lea(const XInst& x) { return !x.vex && !x.two_byte && x.op == 0x8D && x.mem; }
+
+// ---- IR effects -------------------------------------------------------------------------------------------------
+inline bool mem_read_op(std::string_view op) {
+    return op == "load.scalar" || op == "load.vec" || op == "load.masked" || op == "struct.load_field" || op == "enum.tag" ||
+           op == "enum.payload" || op == "gather";
+}
+inline bool mem_write_op(std::string_view op) {
+    return op == "store.scalar" || op == "store.vec" || op == "store.masked" || op == "struct.store_field" || op == "enum.store";
+}
+inline std::string op_base(std::string_view name) { return std::string(name.substr(0, name.find('<'))); }
+
+// Region parameters of a body read / written, following call.direct region arguments into @fn helpers.
+struct Effects {
+    std::set<std::string, std::less<>> read, written;
+};
+inline Effects body_effects(const UnitModel& M, const std::vector<Stmt>& body, int depth = 0) {
+    Effects E;
+    walk(body, [&](const Stmt& s, size_t) {
+        std::optional<tcb_detail::Call> c;
+        if (auto d = parse_def(s.head)) c = parse_call(d->rhs, true);
+        else c = parse_call(s.head, true);
+        if (!c || c->args.empty()) return;
+        const std::string b = op_base(c->name);
+        if (mem_read_op(b)) E.read.insert(std::string(trim(c->args[0])));
+        if (mem_write_op(b)) E.written.insert(std::string(trim(c->args[0])));
+        if (b == "call.direct" && depth < 16) {
+            const UnitModel::Fn* fn = M.find_fn(trim(c->args[0]));
+            if (!fn || fn->params.size() + 1 != c->args.size()) return;
+            const Effects inner = body_effects(M, fn->dir->body, depth + 1);
+            for (size_t k = 0; k < fn->params.size(); ++k) {
+                if (!fn->params[k].region) continue;
+                if (inner.read.count(fn->params[k].name)) E.read.insert(std::string(trim(c->args[k + 1])));
+                if (inner.written.count(fn->params[k].name)) E.written.insert(std::string(trim(c->args[k + 1])));
+            }
+        }
+    });
+    return E;
+}
+
+// "B", "B + k", "B - k" (k a literal): the base token and its signed offset.
+inline std::pair<std::string, int64_t> base_offset(std::string_view e) {
+    e = trim(e);
+    if (auto x = p22::arith_expr(e); x && x->terms.size() == 2 && x->terms[0].size() == 1 && x->terms[1].size() == 1) {
+        if (auto k = p22::parse_lit(x->terms[1][0]); k && *k < (uint64_t(1) << 32)) {
+            return {x->terms[0][0], x->neg[1] ? -int64_t(*k) : int64_t(*k)};
+        }
+    }
+    return {std::string(e), 0};
+}
+
+// One memory access of an @wave / @fn body with its region extent, index text and the proof.bounds witnesses in scope.
+struct Access {
+    std::string head, body, region, index, extent;
+    bool write = false, iv = false, literal = false, witnessed = false;
+    std::string index_op;     // defining op of the index value ("" for parameters / induction / loop-carried values)
+    std::string mask_param;   // bit.and(x, isub(P, 1)) -> P
+    bool masked = false;      // defined by bit.and
+    std::string mask_other;   // the bit.and operand that is not isub(P, 1) (for diagnostics)
+};
+inline void collect_accesses(const std::vector<Param>& params, const std::vector<Stmt>& top, const std::string& where,
+                             std::vector<Access>& out) {
+    std::map<std::string, Def, std::less<>> defs;
+    walk(top, [&](const Stmt& s, size_t) {
+        if (auto d = parse_def(s.head)) defs[d->lhs] = *d;
+    });
+    auto extent_of = [&](std::string_view r) -> std::optional<std::string> {
+        for (const Param& p : params) {
+            if (p.region && p.name == trim(r)) return p.size_expr;
+        }
+        return std::nullopt;
+    };
+    std::set<std::string, std::less<>> ivs;
+    std::function<void(const std::vector<Stmt>&, std::vector<std::pair<std::string, std::string>>)> go =
+        [&](const std::vector<Stmt>& body, std::vector<std::pair<std::string, std::string>> wit) {
+            for (const Stmt& s : body) {
+                const std::string& h = s.head;
+                if (auto c = parse_call(h); c && c->name == "proof.bounds" && c->args.size() == 1) {
+                    const size_t lt = c->args[0].find('<');
+                    if (lt != std::string::npos) {
+                        wit.emplace_back(std::string(trim(std::string_view(c->args[0]).substr(0, lt))),
+                                         std::string(trim(std::string_view(c->args[0]).substr(lt + 1))));
+                    }
+                    continue;
+                }
+                if (auto L = parse_loop(h); L && h.starts_with("wave.for ")) ivs.insert(L->iv);
+                std::optional<tcb_detail::Call> c;
+                if (auto d = parse_def(h)) c = parse_call(d->rhs, true);
+                else c = parse_call(h, true);
+                if (c && c->args.size() >= 2) {
+                    const std::string b = op_base(c->name);
+                    if ((mem_read_op(b) || mem_write_op(b)) && b != "gather") {
+                        Access A;
+                        A.head = h;
+                        A.body = where;
+                        A.region = std::string(trim(c->args[0]));
+                        A.index = std::string(trim(c->args[1]));
+                        A.extent = extent_of(A.region).value_or("");
+                        A.write = mem_write_op(b);
+                        A.literal = p22::parse_lit(A.index).has_value();
+                        const auto [ib, ik] = base_offset(A.index);
+                        A.iv = ivs.count(A.index) > 0;
+                        if (auto it = defs.find(ib); it != defs.end() && ik == 0) {
+                            A.index_op = it->second.op;
+                            if (it->second.op == "bit.and" && it->second.args.size() == 2) {
+                                A.masked = true;
+                                for (size_t k = 0; k < 2; ++k) {
+                                    auto m = defs.find(trim(it->second.args[k]));
+                                    if (m != defs.end() && m->second.op == "isub" && m->second.args.size() == 2 &&
+                                        p22::parse_lit(m->second.args[1]) == uint64_t(1)) {
+                                        A.mask_param = std::string(trim(m->second.args[0]));
+                                    } else {
+                                        A.mask_other = std::string(trim(it->second.args[k]));
+                                    }
+                                }
+                            }
+                        }
+                        // a dominating witness B + k2 < E covers B + k1 for k1 <= k2 (and the exact text)
+                        for (const auto& [lhs, rhs] : wit) {
+                            const auto [wb, wk] = base_offset(lhs);
+                            if (rhs == A.extent && wb == ib && ik >= 0 && ik <= wk) A.witnessed = true;
+                        }
+                        out.push_back(std::move(A));
+                    }
+                }
+                if (!s.body.empty()) go(s.body, wit);
+            }
+        };
+    go(top, {});
+}
+
+// ---- concrete runs: inputs, the IR reference and the machine code on the emulator --------------------------------
+struct Inputs {
+    std::vector<RegionBuf> regs;
+    std::vector<uint64_t> argv;
+    std::vector<int> region_of;
+};
+inline std::optional<uint64_t> extent_value(const UnitModel& M, const Param& p, const std::vector<uint64_t>& argv) {
+    auto ex = parse_ex(p.size_expr);
+    if (!ex) return std::nullopt;
+    IntEnv env;
+    for (size_t k = 0; k < M.params.size(); ++k) {
+        if (!M.params[k].region && argv[k] < (uint64_t(1) << 40)) env[M.params[k].name] = int64_t(argv[k]);
+    }
+    auto v = eval_int(*ex, env);
+    if (!v || *v < 0) return std::nullopt;
+    return uint64_t(*v);
+}
+// Allocates every region at its extent under argv (contents zero); false if an extent is not evaluable / too large.
+inline bool shape_regions(const UnitModel& M, Inputs& in, std::string& why, uint64_t max_elems = 1u << 16) {
+    in.regs.clear();
+    in.region_of.assign(M.params.size(), -1);
+    for (size_t pi = 0; pi < M.params.size(); ++pi) {
+        const Param& p = M.params[pi];
+        if (!p.region) continue;
+        auto cnt = extent_value(M, p, in.argv);
+        if (!cnt || *cnt > max_elems) {
+            why = std::format("region extent '{}' of {} is not evaluable", p.size_expr, p.name);
+            return false;
+        }
+        RegionBuf rb;
+        rb.name = p.name;
+        rb.es = p.elem_bytes;
+        rb.mut = p.mut;
+        rb.elem = p.elem;
+        rb.bytes.assign(size_t(*cnt * p.elem_bytes), 0);
+        in.region_of[pi] = int(in.regs.size());
+        in.regs.push_back(std::move(rb));
+    }
+    return true;
+}
+inline uint64_t rd64(const RegionBuf& r, size_t off, size_t n = 8) {
+    uint64_t v = 0;
+    if (off + n <= r.bytes.size()) std::memcpy(&v, r.bytes.data() + off, n);
+    return v;
+}
+inline void wr64(RegionBuf& r, size_t off, uint64_t v, size_t n = 8) {
+    if (off + n <= r.bytes.size()) std::memcpy(r.bytes.data() + off, &v, n);
+}
+
+struct IRun {
+    bool ok = false;
+    std::string err;
+    uint64_t ret = 0, steps = 0;
+    std::vector<RegionBuf> regs;
+};
+inline IRun run_ir(const UnitModel& M, const Inputs& in) {
+    IRun out;
+    out.regs = in.regs;
+    IrInterp I(M, out.regs);
+    std::vector<IVal> args;
+    for (size_t pi = 0; pi < M.params.size(); ++pi) {
+        IVal v;
+        if (in.region_of[pi] >= 0) {
+            v.k = IVal::Region;
+            v.region = in.region_of[pi];
+        } else {
+            v.k = M.params[pi].f64 ? IVal::F64 : IVal::Int;
+            v.u = in.argv[pi];
+        }
+        args.push_back(v);
+    }
+    auto r = I.run_unit(args);
+    out.steps = I.steps;
+    if (!r) {
+        out.err = I.err;
+        return out;
+    }
+    out.ok = true;
+    out.ret = r->u;
+    return out;
+}
+
+struct MRun {
+    bool ok = false;
+    std::string err;
+    uint64_t ret = 0, steps = 0, calls = 0;
+    std::vector<std::vector<uint8_t>> bytes;  // per region, after the run
+};
+// Executes the whole buffer on the concrete emulator under the generic KernelCtx ABI (abi.reg_graph registers + r9 ctx),
+// with randomized volatile / non-volatile state; checks rsp, rbx/rbp/rsi/rdi/r12..r15 and xmm6..xmm15 restoration.
+inline MRun run_machine(const UnitModel& M, std::span<const XInst> A, const Inputs& in, Rng& g, uint64_t max_steps = 40'000'000) {
+    constexpr uint64_t kSentinel = 0x0000'7FFE'DEAD'0000ull;
+    constexpr uint64_t kStackBase = 0x7000'0000ull, kCtxBase = 0x6000'0000ull, kRoBase = 0x5000'0000ull;
+    constexpr size_t kStackBytes = 0x4000;
+    MRun out;
+    Emu E;
+    Emu::Seg st{"stack", kStackBase, std::vector<uint8_t>(kStackBytes, 0xCC), true, -1};
+    Emu::Seg ctx{"ctx", kCtxBase, std::vector<uint8_t>(sizeof(abi::KernelCtx), 0), false, -1};
+    Emu::Seg ro{"rodata", kRoBase, std::vector<uint8_t>(sizeof(abi::kRodata)), false, -1};
+    std::memcpy(ro.b.data(), &abi::kRodata, sizeof(abi::kRodata));
+    std::vector<uint64_t> base(in.regs.size(), 0);
+    for (size_t k = 0; k < in.regs.size(); ++k) base[k] = 0x1'0000'0000ull * (k + 1);
+    const uint64_t robase = kRoBase;
+    std::memcpy(ctx.b.data(), &robase, 8);
+    for (size_t pi = 0; pi < M.params.size() && pi < abi::kKernelCtxMaxArgs; ++pi) {
+        const uint64_t v = in.region_of[pi] >= 0 ? base[size_t(in.region_of[pi])] : in.argv[pi];
+        std::memcpy(ctx.b.data() + abi::kCtxArgOffset + 8 * pi, &v, 8);
+    }
+    E.segs.push_back(std::move(st));
+    E.segs.push_back(std::move(ctx));
+    E.segs.push_back(std::move(ro));
+    for (size_t k = 0; k < in.regs.size(); ++k) E.segs.push_back(Emu::Seg{in.regs[k].name, base[k], in.regs[k].bytes, in.regs[k].mut, int(k)});
+    for (int r = 0; r < 16; ++r) E.g[size_t(r)] = 0x5A5A'0000'0000'0000ull ^ (uint64_t(r) * 0x0101'0101'0101ull) ^ g.next();
+    for (auto& yv : E.y) {
+        for (auto& q : yv) q = g.next();
+    }
+    for (const auto& [name, reg] : M.reg_in) {
+        const int pi = M.param_index(name);
+        if (pi >= 0) E.g[reg] = in.region_of[size_t(pi)] >= 0 ? base[size_t(in.region_of[size_t(pi)])] : in.argv[size_t(pi)];
+        else if (name == "ctx") E.g[reg] = kCtxBase;
+        else if (name == "rodata") E.g[reg] = kRoBase;
+    }
+    const uint64_t rsp0 = kStackBase + kStackBytes - 64 - 8;  // == 8 (mod 16): just after a call
+    E.g[4] = rsp0;
+    std::memcpy(E.segs[0].b.data() + (rsp0 - kStackBase), &kSentinel, 8);
+    const auto g0 = E.g;
+    const auto y0 = E.y;
+    if (!E.run(A, kSentinel, max_steps)) {
+        out.err = E.err;
+        return out;
+    }
+    out.steps = E.steps;
+    out.calls = E.calls;
+    out.ret = E.g[0];
+    for (size_t k = 0; k < in.regs.size(); ++k) out.bytes.push_back(E.segs[3 + k].b);
+    if (E.g[4] != rsp0 + 8) {
+        out.err = std::format("rsp after ret is entry{:+}", int64_t(E.g[4] - rsp0));
+        return out;
+    }
+    for (int r : {3, 5, 6, 7, 12, 13, 14, 15}) {
+        if (E.g[size_t(r)] != g0[size_t(r)]) {
+            out.err = std::format("non-volatile {} not restored", reg_name(r));
+            return out;
+        }
+    }
+    for (int r = 6; r < 16; ++r) {
+        if (E.y[size_t(r)][0] != y0[size_t(r)][0] || E.y[size_t(r)][1] != y0[size_t(r)][1]) {
+            out.err = std::format("non-volatile xmm{} not restored", r);
+            return out;
+        }
+    }
+    out.ok = true;
+    return out;
+}
+
+// Machine run == IR run bit-exactly (result at the declared width, every region byte); "" when they agree.
+inline std::string agree(const UnitModel& M, const IRun& I, const MRun& Mr) {
+    const int rb = int_bits(M.ret_type) ? int_bits(M.ret_type) : 64;
+    if (trunc_to(Mr.ret, rb) != trunc_to(I.ret, rb)) return std::format("result 0x{:x} != @wave semantics 0x{:x}", trunc_to(Mr.ret, rb), trunc_to(I.ret, rb));
+    for (size_t k = 0; k < I.regs.size() && k < Mr.bytes.size(); ++k) {
+        if (Mr.bytes[k] != I.regs[k].bytes) {
+            size_t d = 0;
+            while (d < Mr.bytes[k].size() && Mr.bytes[k][d] == I.regs[k].bytes[d]) ++d;
+            return std::format("{} differs from the @wave semantics at byte {}", I.regs[k].name, d);
+        }
+    }
+    return {};
+}
+
+// ---- UTF-8 (Unicode 15, Table 3-7 well-formed byte sequences): the independent reference -------------------------
+inline bool utf8_valid(std::span<const uint8_t> s) {
+    size_t i = 0;
+    while (i < s.size()) {
+        const uint8_t b = s[i];
+        size_t n = 0;
+        uint8_t lo = 0x80, hi = 0xBF;
+        if (b < 0x80) {
+            ++i;
+            continue;
+        }
+        if (b >= 0xC2 && b <= 0xDF) n = 1;
+        else if (b == 0xE0) n = 2, lo = 0xA0;
+        else if ((b >= 0xE1 && b <= 0xEC) || b == 0xEE || b == 0xEF) n = 2;
+        else if (b == 0xED) n = 2, hi = 0x9F;
+        else if (b == 0xF0) n = 3, lo = 0x90;
+        else if (b >= 0xF1 && b <= 0xF3) n = 3;
+        else if (b == 0xF4) n = 3, hi = 0x8F;
+        else return false;
+        if (s.size() - i - 1 < n) return false;
+        if (s[i + 1] < lo || s[i + 1] > hi) return false;
+        for (size_t k = 2; k <= n; ++k) {
+            if ((s[i + k] & 0xC0) != 0x80) return false;
+        }
+        i += n + 1;
+    }
+    return true;
+}
+// Appends one code point (1..4 bytes), possibly a deliberately ill-formed one when `bad` (overlong, surrogate, > U+10FFFF,
+// truncated, stray continuation).
+inline void utf8_put(std::vector<uint8_t>& o, Rng& g, bool bad) {
+    if (bad) {
+        static constexpr uint8_t kBad[][4] = {{0xC0, 0x80, 0, 0}, {0xC1, 0xBF, 0, 0}, {0xE0, 0x80, 0x80, 0}, {0xED, 0xA0, 0x80, 0},
+                                              {0xED, 0xBF, 0xBF, 0}, {0xF4, 0x90, 0x80, 0x80}, {0xF5, 0x80, 0x80, 0x80}, {0x80, 0, 0, 0},
+                                              {0xBF, 0, 0, 0}, {0xE2, 0x82, 0, 0}, {0xF0, 0x80, 0x80, 0x80}, {0xFF, 0, 0, 0}};
+        const auto& q = kBad[g.below(std::size(kBad))];
+        for (uint8_t b : q) {
+            if (b) o.push_back(b);
+        }
+        return;
+    }
+    uint32_t cp = 0;
+    switch (g.below(6)) {
+        case 0: case 1: cp = uint32_t(0x61 + g.below(4)); break;  // a..d: frequent needle matches
+        case 2: cp = uint32_t(0x80 + g.below(0x780)); break;
+        case 3: cp = uint32_t(0x800 + g.below(0xF800)); if (cp >= 0xD800 && cp <= 0xDFFF) cp = 0xE000; break;
+        case 4: cp = uint32_t(0x10000 + g.below(0x100000)); break;
+        default: cp = g.below(2) ? 0x7F : (g.below(2) ? 0xFFFF : 0x10FFFF); break;
+    }
+    if (cp < 0x80) {
+        o.push_back(uint8_t(cp));
+    } else if (cp < 0x800) {
+        o.push_back(uint8_t(0xC0 | (cp >> 6)));
+        o.push_back(uint8_t(0x80 | (cp & 0x3F)));
+    } else if (cp < 0x10000) {
+        o.push_back(uint8_t(0xE0 | (cp >> 12)));
+        o.push_back(uint8_t(0x80 | ((cp >> 6) & 0x3F)));
+        o.push_back(uint8_t(0x80 | (cp & 0x3F)));
+    } else {
+        o.push_back(uint8_t(0xF0 | (cp >> 18)));
+        o.push_back(uint8_t(0x80 | ((cp >> 12) & 0x3F)));
+        o.push_back(uint8_t(0x80 | ((cp >> 6) & 0x3F)));
+        o.push_back(uint8_t(0x80 | (cp & 0x3F)));
+    }
+}
+inline std::vector<uint8_t> utf8_text(Rng& g, size_t bytes, int mode) {
+    std::vector<uint8_t> o;
+    while (o.size() < bytes) {
+        if (mode == 0) o.push_back(uint8_t(g.next()));
+        else if (mode == 1) o.push_back(uint8_t(0x61 + g.below(3)));
+        else utf8_put(o, g, mode == 3 && g.below(8) == 0);
+    }
+    o.resize(bytes);  // a cut multi-byte sequence at the end is itself an ill-formed case
+    return o;
+}
+
+// ---- the five canonical container contracts --------------------------------------------------------------------
+enum class Kind : uint8_t { None, Vec, Str, HashMap, RingBuf, Sort };
+inline const char* kind_name(Kind k) {
+    switch (k) {
+        case Kind::Vec: return "Vec<u64> filtered push";
+        case Kind::Str: return "Str UTF-8 search";
+        case Kind::HashMap: return "HashMap<u64,u64> batch";
+        case Kind::RingBuf: return "RingBuf<u64> batch";
+        case Kind::Sort: return "in-place Shell sort";
+        default: return "none";
+    }
+}
+struct ContractShape {
+    Kind kind;
+    std::vector<std::string> types;    // parameter types ($k = parameter k's name, @S = the struct element)
+    std::vector<std::string> fields;   // required u64 fields of the struct element (offset order)
+    std::vector<std::string> ensures;  // canonical clauses ($k = parameter k)
+};
+inline const std::vector<ContractShape>& contract_shapes() {
+    static const std::vector<ContractShape> k = {
+        {Kind::Vec,
+         {"u64", "region_mut<@S,1>", "region_mut<u64,$0>", "u64", "region<u64,$3>", "u64"},
+         {"len", "cap"},
+         {"result == $1'[0].len - $1[0].len and $1'[0].len <= max($1[0].len, min($1[0].cap, $0)) and forall(j in $1[0].len..$1'[0].len: "
+          "$2'[j] == filter_seq($4, x >= $5)[j - $1[0].len])",
+          "writes($1, $2)"}},
+        {Kind::Str,
+         {"u64", "region<u8,$0>", "u64", "region<u8,$2>"},
+         {},
+         {"(not utf8_valid($1) or not utf8_valid($3)) implies result == 18446744073709551614",
+          "(utf8_valid($1) and utf8_valid($3) and $2 == 0) implies result == 0",
+          "(utf8_valid($1) and utf8_valid($3) and $2 > 0) implies ((result <= $0 - $2 and $1[result..result+$2] == $3 and forall(p in "
+          "0..result: $1[p..p+$2] != $3)) or (result == 18446744073709551615 and forall(p in 0..$0-$2+1: $1[p..p+$2] != $3)))"}},
+        {Kind::HashMap,
+         {"u64", "region_mut<@S,$0>", "u64", "region<u64,$2>", "region_mut<u64,$2>", "u64"},
+         {"state", "key", "val"},
+         {"$5 == 0 implies (result == count(i in 0..$2: inserted_or_updated($3[i], $4[i])) and forall(i in 0..$2: inserted_or_updated($3[i], "
+          "$4[i]) implies lookup($1', $3[i]) == last_write($3[i])))",
+          "$5 == 1 implies (result == count(i in 0..$2: lookup($1, $3[i]) != none) and forall(i in 0..$2: $4'[i] == lookup_or($1, $3[i], "
+          "18446744073709551615)))",
+          "$5 == 2 implies (result == count(i in 0..$2: erased($3[i])) and forall(i in 0..$2: lookup($1', $3[i]) == none))",
+          "($5 != 0 and $5 != 1 and $5 != 2) implies result == 0", "writes($1, $4)"}},
+        {Kind::RingBuf,
+         {"u64", "region_mut<@S,1>", "region_mut<u64,$0>", "u64", "region_mut<u64,$3>", "u64"},
+         {"head", "tail"},
+         {"$5 == 0 implies (result == min($3, $0 - min($1[0].tail - $1[0].head, $0)) and $1'[0].tail == $1[0].tail + result and forall(i in "
+          "0..result: $2'[($1[0].tail + i) & ($0 - 1)] == $4[i]))",
+          "$5 == 1 implies (result == min($3, min($1[0].tail - $1[0].head, $0)) and $1'[0].head == $1[0].head + result and forall(i in "
+          "0..result: $4'[i] == $2[($1[0].head + i) & ($0 - 1)]))",
+          "($5 != 0 and $5 != 1) implies result == 0", "writes($1, $2, $4)"}},
+        {Kind::Sort,
+         {"u64", "region_mut<u64,$0>"},
+         {},
+         {"sorted_ascending($1'[0..$0]) and permutation($1'[0..$0], $1[0..$0]) and result == shift_count(shell_sort($1, gaps = $0 >> 1, $0 >> "
+          "2, .., 1))",
+          "writes($1)"}},
+    };
+    return k;
+}
+inline std::string subst(std::string_view t, const UnitModel& M, std::string_view sname) {
+    std::string o;
+    for (size_t i = 0; i < t.size(); ++i) {
+        if (t[i] == '$' && i + 1 < t.size() && t[i + 1] >= '0' && t[i + 1] <= '9') {
+            const size_t k = size_t(t[i + 1] - '0');
+            o += k < M.params.size() ? M.params[k].name : std::string("?");
+            ++i;
+        } else if (t[i] == '@' && i + 1 < t.size() && t[i + 1] == 'S') {
+            o += sname;
+            ++i;
+        } else {
+            o.push_back(t[i]);
+        }
+    }
+    return o;
+}
+// The container contract this unit states (Kind::None when its ensures clauses are none of the canonical five).
+inline Kind recognize(const UnitModel& M, std::string& why) {
+    for (const ContractShape& C : contract_shapes()) {
+        if (M.params.size() != C.types.size() || M.ensures.size() != C.ensures.size() || M.ret_type != "u64") continue;
+        std::string sname;
+        for (const Param& p : M.params) {
+            if (p.region && M.types.find_struct(p.elem)) sname = p.elem;
+        }
+        bool ok = true;
+        for (size_t k = 0; k < C.types.size() && ok; ++k) ok = p22::norm_ws(M.params[k].type) == p22::norm_ws(subst(C.types[k], M, sname));
+        if (!ok) continue;
+        if (!C.fields.empty()) {
+            const StructDecl* sd = M.types.find_struct(sname);
+            ok = sd && sd->fields.size() == C.fields.size();
+            for (size_t f = 0; ok && f < C.fields.size(); ++f) {
+                ok = sd->fields[f].name == C.fields[f] && sd->fields[f].type_name == "u64" && sd->fields[f].offset == 8 * f;
+            }
+            if (!ok) {
+                why = std::format("the {} element struct {} is not {{{}}} of u64 fields at 8-byte offsets", kind_name(C.kind), sname,
+                                  [&] {
+                                      std::string s;
+                                      for (const auto& f : C.fields) s += (s.empty() ? "" : ", ") + f;
+                                      return s;
+                                  }());
+                return Kind::None;
+            }
+        }
+        for (size_t e = 0; e < C.ensures.size(); ++e) {
+            if (p22::norm_ws(M.ensures[e]) != p22::norm_ws(subst(C.ensures[e], M, sname))) {
+                why = std::format("ensures clause {} '{}' is not the canonical {} contract '{}'", e + 1, M.ensures[e], kind_name(C.kind),
+                                  subst(C.ensures[e], M, sname));
+                return Kind::None;
+            }
+        }
+        return C.kind;
+    }
+    return Kind::None;
+}
+// Container-specific predicates: a unit that uses them must state one canonical contract exactly.
+inline bool container_vocabulary(const UnitModel& M) {
+    for (const std::string& e : M.ensures) {
+        for (std::string_view w : {"filter_seq(", "utf8_valid(", "inserted_or_updated(", "lookup(", "erased(", "shift_count(", "permutation(",
+                                   ".tail", ".head"}) {
+            if (e.find(w) != std::string::npos) return true;
+        }
+    }
+    return false;
+}
+
+// ---- container oracles: executable reference models evaluated on IR and machine runs ------------------------------
+struct OracleStats {
+    uint64_t runs = 0, batches = 0, ir_steps = 0, emu_steps = 0, checks = 0;
+};
+class Oracle {
+public:
+    Oracle(const UnitModel& M, std::span<const XInst> A, TierReport& R, OracleStats& S) : M_(M), A_(A), R_(R), S_(S) {}
+    bool failed = false;
+
+    // Runs one batch on both sides; returns the IR run (the machine must agree bit-exactly and restore the ABI state).
+    std::optional<IRun> both(const Inputs& in, Rng& g, const std::string& what) {
+        IRun I = run_ir(M_, in);
+        S_.ir_steps += I.steps;
+        if (!I.ok) {
+            bad(what, "IR: " + I.err);
+            return std::nullopt;
+        }
+        MRun Mr = run_machine(M_, A_, in, g);
+        S_.emu_steps += Mr.steps;
+        if (!Mr.ok) {
+            bad(what, "machine: " + Mr.err);
+            return std::nullopt;
+        }
+        if (auto d = agree(M_, I, Mr); !d.empty()) {
+            bad(what, d);
+            return std::nullopt;
+        }
+        ++S_.batches;
+        return I;
+    }
+    void bad(const std::string& what, const std::string& msg) {
+        if (failed) return;  // the first counterexample is the diagnostic
+        failed = true;
+        fail(R_, "tier1.p23_oracle", what, msg);
+    }
+    bool check(bool ok, const std::string& what, const std::string& msg) {
+        ++S_.checks;
+        if (!ok) bad(what, msg);
+        return ok;
+    }
+
+    void vec(Rng& g) {
+        static constexpr uint64_t kCaps[] = {0, 1, 2, 3, 5, 8, 16, 33, 64};
+        for (int run = 0; run < 160 && !failed; ++run) {
+            Inputs in;
+            in.argv.assign(M_.params.size(), 0);
+            const uint64_t cap = kCaps[size_t(run) % std::size(kCaps)];
+            const uint64_t n = g.below(41);
+            in.argv[0] = cap;
+            in.argv[3] = n;
+            std::string why;
+            if (!shape_regions(M_, in, why)) return bad("Vec", why);
+            RegionBuf& hdr = in.regs[size_t(in.region_of[1])];
+            RegionBuf& data = in.regs[size_t(in.region_of[2])];
+            RegionBuf& inp = in.regs[size_t(in.region_of[4])];
+            static constexpr uint64_t kHcap[] = {0, 1, 3, 7, 64, 1000, ~uint64_t(0)};
+            const uint64_t hcap = run % 3 == 0 ? cap : kHcap[g.below(std::size(kHcap))];
+            const uint64_t ecap = std::min(hcap, cap);
+            const uint64_t len0 = run % 5 == 4 ? (g.below(2) ? ecap + g.below(3) : ~uint64_t(0) - g.below(2)) : (ecap ? g.below(ecap + 1) : 0);
+            wr64(hdr, 0, len0);
+            wr64(hdr, 8, hcap);
+            for (size_t k = 0; k < data.bytes.size(); ++k) data.bytes[k] = uint8_t(g.next());
+            for (uint64_t i = 0; i < n; ++i) wr64(inp, size_t(8 * i), run % 4 == 0 ? p22::special_int(g, 64, false) : g.below(100));
+            const uint64_t minv = run % 7 == 0 ? 0 : run % 7 == 1 ? ~uint64_t(0) : run % 7 == 2 && n ? rd64(inp, size_t(8 * g.below(n))) : g.below(100);
+            in.argv[5] = minv;
+            const std::string what = std::format("Vec run {} (Cap {}, hdr.len {}, hdr.cap {}, N {}, min_val {})", run, cap, len0, hcap, n, minv);
+            auto I = both(in, g, what);
+            if (!I) return;
+            // reference: std::vector filtered push with capacity saturation at min(hdr.cap, Cap)
+            std::vector<uint64_t> ref;
+            for (uint64_t i = 0; i < n; ++i) {
+                const uint64_t x = rd64(inp, size_t(8 * i));
+                if (x >= minv && len0 + ref.size() < ecap && len0 < ecap) ref.push_back(x);
+            }
+            const RegionBuf& hdr1 = I->regs[size_t(in.region_of[1])];
+            const RegionBuf& data1 = I->regs[size_t(in.region_of[2])];
+            const uint64_t len1 = rd64(hdr1, 0);
+            bool ok = check(len1 == len0 + ref.size() && I->ret == ref.size() && rd64(hdr1, 8) == hcap, what,
+                            std::format("Hdr'.len {} / result {} / Hdr'.cap {} != std::vector model (len {} + {} pushed, cap {})", len1, I->ret,
+                                        rd64(hdr1, 8), len0, ref.size(), hcap));
+            for (size_t j = 0; ok && j < cap; ++j) {
+                const uint64_t want = (j >= len0 && j < len0 + ref.size()) ? ref[j - size_t(len0)] : rd64(data, 8 * j);
+                ok = check(rd64(data1, 8 * j) == want, what, std::format("Data'[{}] = {} != std::vector model {}", j, rd64(data1, 8 * j), want));
+            }
+            ++S_.runs;
+        }
+    }
+
+    void str(Rng& g) {
+        for (int run = 0; run < 220 && !failed; ++run) {
+            const int hmode = run % 4;
+            const size_t hl = run % 11 == 0 ? 0 : size_t(g.below(run % 5 == 0 ? 160 : 24));
+            std::vector<uint8_t> hay = utf8_text(g, hl, hmode);
+            std::vector<uint8_t> need;
+            const int nm = int(g.below(5));
+            if (nm == 0 && !hay.empty()) {
+                const size_t p = size_t(g.below(hay.size())), l = size_t(1 + g.below(std::min<uint64_t>(6, hay.size() - p)));
+                need.assign(hay.begin() + std::ptrdiff_t(p), hay.begin() + std::ptrdiff_t(p + l));
+            } else if (nm == 1) {
+                need.clear();
+            } else {
+                need = utf8_text(g, size_t(1 + g.below(4)), nm == 4 ? 3 : 1 + (nm & 1));
+            }
+            Inputs in;
+            in.argv.assign(M_.params.size(), 0);
+            in.argv[0] = hay.size();
+            in.argv[2] = need.size();
+            std::string why;
+            if (!shape_regions(M_, in, why)) return bad("Str", why);
+            in.regs[size_t(in.region_of[1])].bytes = hay;
+            in.regs[size_t(in.region_of[3])].bytes = need;
+            const std::string what = std::format("Str run {} ({} B haystack, {} B needle)", run, hay.size(), need.size());
+            auto I = both(in, g, what);
+            if (!I) return;
+            uint64_t want = 0;
+            if (!utf8_valid(hay) || !utf8_valid(need)) {
+                want = ~uint64_t(0) - 1;
+            } else if (need.empty()) {
+                want = 0;
+            } else {
+                const std::string_view h(reinterpret_cast<const char*>(hay.data()), hay.size());
+                const std::string_view n(reinterpret_cast<const char*>(need.data()), need.size());
+                const size_t p = h.find(n);
+                want = p == std::string_view::npos ? ~uint64_t(0) : uint64_t(p);
+            }
+            check(I->ret == want, what, std::format("result {} != strict UTF-8 + std::string_view::find model {}", I->ret, want));
+            ++S_.runs;
+        }
+    }
+
+    // Table consistency: exactly the model's keys are Occupied, each once, with the model's value.
+    bool table_matches(const RegionBuf& t, uint64_t cap, const std::map<uint64_t, uint64_t>& ref, const std::string& what) {
+        std::map<uint64_t, uint64_t> seen;
+        for (uint64_t s = 0; s < cap; ++s) {
+            const uint64_t st = rd64(t, size_t(24 * s));
+            if (!check(st <= 2, what, std::format("Table'[{}].state = {} is not Empty / Occupied / Tombstone", s, st))) return false;
+            if (st != 1) continue;
+            const uint64_t k = rd64(t, size_t(24 * s + 8)), v = rd64(t, size_t(24 * s + 16));
+            if (!check(seen.emplace(k, v).second, what, std::format("key {} is Occupied twice", k))) return false;
+        }
+        return check(seen == ref, what, std::format("the table holds {} keys, the std::unordered_map model {}", seen.size(), ref.size()));
+    }
+    void hashmap(Rng& g) {
+        static constexpr uint64_t kCaps[] = {1, 2, 4, 8, 16, 64};
+        for (uint64_t cap : kCaps) {
+            if (auto b = p22::size_bound_of(M_, M_.params[0].name); b && cap > *b) continue;
+            Inputs in;
+            in.argv.assign(M_.params.size(), 0);
+            in.argv[0] = cap;
+            std::string why;
+            if (!shape_regions(M_, in, why)) return bad("HashMap", why);
+            RegionBuf table = in.regs[size_t(in.region_of[1])];  // all Empty
+            std::map<uint64_t, uint64_t> ref;
+            std::vector<uint64_t> pool{0, 1, ~uint64_t(0), uint64_t(1) << 63};
+            while (pool.size() < cap + cap / 2 + 3) pool.push_back(g.next() >> g.below(48));
+            static constexpr uint64_t kModes[] = {0, 0, 1, 0, 2, 1, 0, 3, 1, 2, 0, 1, 7, 0, 2, 1, ~uint64_t(0), 0, 1, 2, 0, 1, 0, 1};
+            for (size_t b = 0; b < std::size(kModes) && !failed; ++b) {
+                const uint64_t mode = kModes[b], n = g.below(2 * cap + 4);
+                in.argv[2] = n;
+                in.argv[5] = mode;
+                if (!shape_regions(M_, in, why)) return bad("HashMap", why);
+                in.regs[size_t(in.region_of[1])] = table;
+                RegionBuf& keys = in.regs[size_t(in.region_of[3])];
+                RegionBuf& vals = in.regs[size_t(in.region_of[4])];
+                for (uint64_t i = 0; i < n; ++i) {
+                    wr64(keys, size_t(8 * i), pool[size_t(g.below(pool.size()))]);
+                    wr64(vals, size_t(8 * i), g.next());
+                }
+                const RegionBuf vals0 = vals;
+                const std::string what = std::format("HashMap Cap {} batch {} (mode {}, N {})", cap, b, mode, n);
+                auto I = both(in, g, what);
+                if (!I) return;
+                const RegionBuf& vals1 = I->regs[size_t(in.region_of[4])];
+                uint64_t want = 0;
+                bool ok = true;
+                for (uint64_t i = 0; i < n && ok; ++i) {
+                    const uint64_t k = rd64(keys, size_t(8 * i));
+                    if (mode == 0) {
+                        if (ref.count(k) || ref.size() < cap) {
+                            ref[k] = rd64(vals0, size_t(8 * i));
+                            ++want;
+                        }
+                    } else if (mode == 1) {
+                        auto it = ref.find(k);
+                        want += it != ref.end();
+                        const uint64_t exp = it != ref.end() ? it->second : ~uint64_t(0);
+                        ok = check(rd64(vals1, size_t(8 * i)) == exp, what,
+                                   std::format("Vals'[{}] = {} != std::unordered_map lookup_or({}) = {}", i, rd64(vals1, size_t(8 * i)), k, exp));
+                    } else if (mode == 2) {
+                        want += ref.erase(k);
+                    }
+                }
+                if (!ok) return;
+                if (mode != 1 && !check(vals1.bytes == vals0.bytes, what, "Vals' changed outside a lookup batch")) return;
+                if (!check(I->ret == want, what, std::format("result {} != std::unordered_map model count {}", I->ret, want))) return;
+                table = I->regs[size_t(in.region_of[1])];
+                if (!table_matches(table, cap, ref, what)) return;
+                ++S_.runs;
+            }
+        }
+    }
+
+    void ringbuf(Rng& g) {
+        static constexpr uint64_t kCaps[] = {1, 2, 4, 8, 32};
+        static constexpr uint64_t kStart[] = {0, ~uint64_t(0) - 2};
+        for (uint64_t cap : kCaps) {
+            for (uint64_t start : kStart) {
+                Inputs in;
+                in.argv.assign(M_.params.size(), 0);
+                in.argv[0] = cap;
+                std::string why;
+                if (!shape_regions(M_, in, why)) return bad("RingBuf", why);
+                RegionBuf hdr = in.regs[size_t(in.region_of[1])];
+                RegionBuf buf = in.regs[size_t(in.region_of[2])];
+                wr64(hdr, 0, start);
+                wr64(hdr, 8, start);
+                std::deque<uint64_t> ref;
+                static constexpr uint64_t kModes[] = {0, 1, 0, 0, 1, 2, 0, 1, 1, 0, 7, 0, 1, 0, 1, 1, 0, 0, 0, 1};
+                for (size_t b = 0; b < std::size(kModes) && !failed; ++b) {
+                    const uint64_t mode = kModes[b], n = g.below(cap + 4);
+                    in.argv[3] = n;
+                    in.argv[5] = mode;
+                    if (!shape_regions(M_, in, why)) return bad("RingBuf", why);
+                    in.regs[size_t(in.region_of[1])] = hdr;
+                    in.regs[size_t(in.region_of[2])] = buf;
+                    RegionBuf& items = in.regs[size_t(in.region_of[4])];
+                    for (uint64_t i = 0; i < n; ++i) wr64(items, size_t(8 * i), g.next());
+                    const RegionBuf items0 = items;
+                    const std::string what = std::format("RingBuf Cap {} head {} batch {} (mode {}, N {})", cap, rd64(hdr, 0), b, mode, n);
+                    auto I = both(in, g, what);
+                    if (!I) return;
+                    const RegionBuf& h1 = I->regs[size_t(in.region_of[1])];
+                    const RegionBuf& it1 = I->regs[size_t(in.region_of[4])];
+                    uint64_t k = 0;
+                    RegionBuf want_items = items0;
+                    if (mode == 0) {
+                        k = std::min<uint64_t>(n, cap - ref.size());
+                        for (uint64_t i = 0; i < k; ++i) ref.push_back(rd64(items0, size_t(8 * i)));
+                    } else if (mode == 1) {
+                        k = std::min<uint64_t>(n, ref.size());
+                        for (uint64_t i = 0; i < k; ++i) {
+                            wr64(want_items, size_t(8 * i), ref.front());
+                            ref.pop_front();
+                        }
+                    }
+                    const uint64_t head1 = rd64(hdr, 0) + (mode == 1 ? k : 0), tail1 = rd64(hdr, 8) + (mode == 0 ? k : 0);
+                    if (!check(I->ret == k && rd64(h1, 0) == head1 && rd64(h1, 8) == tail1, what,
+                               std::format("result {} / head' {} / tail' {} != std::deque model {} / {} / {}", I->ret, rd64(h1, 0), rd64(h1, 8), k,
+                                           head1, tail1))) {
+                        return;
+                    }
+                    if (!check(it1.bytes == want_items.bytes, what, "Items' != std::deque model (dequeued prefix / untouched tail)")) return;
+                    hdr = h1;
+                    buf = I->regs[size_t(in.region_of[2])];
+                    ++S_.runs;
+                }
+            }
+        }
+    }
+
+    void sort(Rng& g) {
+        static constexpr uint64_t kNs[] = {0, 1, 2, 3, 4, 5, 7, 8, 9, 16, 17, 31, 32, 33, 64, 100, 255, 256, 513, 1024};
+        int run = 0;
+        for (uint64_t n : kNs) {
+            if (auto b = p22::size_bound_of(M_, M_.params[0].name); b && n > *b) continue;
+            for (int mode = 0; mode < (n > 300 ? 2 : 6) && !failed; ++mode, ++run) {
+                Inputs in;
+                in.argv.assign(M_.params.size(), 0);
+                in.argv[0] = n;
+                std::string why;
+                if (!shape_regions(M_, in, why)) return bad("Sort", why);
+                RegionBuf& a = in.regs[size_t(in.region_of[1])];
+                std::vector<uint64_t> v(n);
+                for (uint64_t i = 0; i < n; ++i) {
+                    switch (mode) {
+                        case 0: v[i] = g.next(); break;
+                        case 1: v[i] = g.below(4); break;
+                        case 2: v[i] = i; break;
+                        case 3: v[i] = n - i; break;
+                        case 4: v[i] = 7; break;
+                        default: v[i] = p22::special_int(g, 64, false); break;
+                    }
+                    wr64(a, size_t(8 * i), v[i]);
+                }
+                const std::string what = std::format("Sort N {} data class {}", n, mode);
+                auto I = both(in, g, what);
+                if (!I) return;
+                // reference: the same gap sequence N >> 1, N >> 2, .., 1 with gapped insertion, counting shifts
+                std::vector<uint64_t> w = v;
+                uint64_t shifts = 0;
+                for (uint64_t gap = n >> 1; gap > 0; gap >>= 1) {
+                    for (uint64_t i = gap; i < n; ++i) {
+                        const uint64_t t = w[i];
+                        uint64_t j = i;
+                        while (j >= gap && w[j - gap] > t) {
+                            w[j] = w[j - gap];
+                            j -= gap;
+                            ++shifts;
+                        }
+                        w[j] = t;
+                    }
+                }
+                std::vector<uint64_t> s = v;
+                std::ranges::sort(s);
+                const RegionBuf& a1 = I->regs[size_t(in.region_of[1])];
+                bool ok = true;
+                for (uint64_t i = 0; i < n && ok; ++i) {
+                    ok = check(rd64(a1, size_t(8 * i)) == s[i], what, std::format("A'[{}] = {} != std::sort {}", i, rd64(a1, size_t(8 * i)), s[i]));
+                }
+                if (!ok) return;
+                if (!check(I->ret == shifts, what, std::format("result {} != reference shift count {}", I->ret, shifts))) return;
+                ++S_.runs;
+            }
+        }
+    }
+
+private:
+    const UnitModel& M_;
+    std::span<const XInst> A_;
+    TierReport& R_;
+    OracleStats& S_;
+};
+
+// ---- the differential binding over capacity / dimension classes ------------------------------------------------
+// Parameter roles: the trip dimension, req proof.pow2 capacities, other region extents (bounded small), plain scalars.
+inline void fill_inputs(const UnitModel& M, Inputs& in, uint64_t n, int rep, Rng& g) {
+    std::set<std::string, std::less<>> extents;
+    for (const Param& p : M.params) {
+        if (!p.region) continue;
+        if (auto ex = parse_ex(p.size_expr)) {
+            std::function<void(const Ex&)> names = [&](const Ex& e) {
+                if (e.k == Ex::K::Sym) extents.insert(e.name);
+                for (const Ex& k : e.kids) names(k);
+            };
+            names(*ex);
+        }
+    }
+    in.argv.assign(M.params.size(), 0);
+    for (size_t pi = 0; pi < M.params.size(); ++pi) {
+        const Param& p = M.params[pi];
+        if (p.region) continue;
+        const auto bound = p22::size_bound_of(M, p.name);
+        if (int(pi) == M.trip) {
+            in.argv[pi] = n;
+        } else if (M.is_pow2_param(p.name)) {
+            uint64_t v = uint64_t(1) << g.below(7);
+            while (bound && v > *bound && v > 1) v >>= 1;
+            in.argv[pi] = v;
+        } else if (extents.count(p.name)) {
+            const uint64_t lim = std::min<uint64_t>(bound.value_or(64), 64);
+            in.argv[pi] = rep % 4 == 0 ? std::min<uint64_t>(n, lim) : g.below(lim + 1);
+        } else if (p.f64) {
+            in.argv[pi] = p22::dbits(p22::rand_f64(g));
+        } else {
+            const int bits = int_bits(p.type) ? int_bits(p.type) : 64;
+            in.argv[pi] = trunc_to(rep % 3 == 0 ? p22::small_int(g) : p22::special_int(g, bits, p22::is_signed_t(p.type)), bits);
+        }
+    }
+    std::string why;
+    if (!shape_regions(M, in, why, 4096)) return;
+    size_t u8s = 0;
+    for (size_t pi = 0; pi < M.params.size(); ++pi) {
+        if (in.region_of[pi] < 0) continue;
+        RegionBuf& rb = in.regs[size_t(in.region_of[pi])];
+        const size_t cnt = rb.bytes.size() / std::max<size_t>(rb.es, 1);
+        if (rb.elem == "u8") {
+            // byte strings: random bytes, a small ASCII alphabet, well-formed and corrupted UTF-8; a later byte region
+            // sometimes copies a slice of the first (a present needle)
+            rb.bytes = utf8_text(g, cnt, (rep + int(u8s)) % 4);
+            if (u8s > 0 && rep % 3 == 0) {
+                const RegionBuf& first = in.regs[size_t(in.region_of[0] >= 0 ? in.region_of[0] : 0)];
+                for (const RegionBuf& o : in.regs) {
+                    if (&o == &rb || o.elem != "u8" || o.bytes.size() < cnt) continue;
+                    const size_t p = size_t(g.below(o.bytes.size() - cnt + 1));
+                    std::copy_n(o.bytes.begin() + std::ptrdiff_t(p), cnt, rb.bytes.begin());
+                    break;
+                }
+                (void)first;
+            }
+            ++u8s;
+        } else {
+            p22::fill_region(M, rb, cnt, rep % 4, g);
+        }
+    }
+}
+
+inline void differential(const UnitModel& M, std::span<const XInst> A, TierReport& R, OracleStats& S) {
+    static constexpr uint64_t kNs[] = {0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 33, 64, 100};
+    Rng g{0xA5A5'5A5A'1234'5678ull ^ uint64_t(std::hash<std::string>{}(M.unit))};
+    size_t failures = 0, runs = 0;
+    for (uint64_t n : kNs) {
+        const int reps = n <= 9 ? 24 : 10;
+        for (int rep = 0; rep < reps && failures == 0; ++rep) {
+            Inputs in;
+            fill_inputs(M, in, n, rep, g);
+            if (in.regs.size() != size_t(std::ranges::count_if(M.params, [](const Param& p) { return p.region; }))) {
+                fail(R, "tier1.p23_mc_binding", "@axiom", std::format("N = {} run {}: a region extent is not evaluable", n, rep));
+                return;
+            }
+            IRun I = run_ir(M, in);
+            S.ir_steps += I.steps;
+            if (!I.ok) {
+                fail(R, "tier1.p23_interp", "@wave", std::format("N = {} run {}: {}", n, rep, I.err));
+                ++failures;
+                continue;
+            }
+            MRun Mr = run_machine(M, A, in, g);
+            S.emu_steps += Mr.steps;
+            const std::string d = Mr.ok ? agree(M, I, Mr) : Mr.err;
+            if (!d.empty()) {
+                std::string args;
+                for (size_t pi = 0; pi < M.params.size(); ++pi) {
+                    if (!M.params[pi].region) args += std::format(" {}={}", M.params[pi].name, in.argv[pi]);
+                }
+                fail(R, "tier1.p23_mc_binding", "machine code", std::format("N = {} run {} ({} ): {}", n, rep, args, d));
+                ++failures;
+                continue;
+            }
+            ++runs;
+        }
+    }
+    if (!failures) {
+        R.proofs.push_back(std::format("Phase 2.3 differential binding: {} runs over every capacity / dimension class ({} in 0..100, req proof.pow2 "
+                                       "capacities 1..64, bounded extents, UTF-8 byte classes, special / small / ascending / random data): "
+                                       "machine == @wave / @fn semantics bit-exactly (result, every region byte, rsp, rbx/rbp/rsi/rdi/r12..r15, "
+                                       "xmm6..xmm15)",
+                                       runs, M.trip_name()));
+        ++R.obligations;
+    }
+}
+
+// ---- Tier 1 ------------------------------------------------------------------------------------------------------
+inline void tier1_contracts(const UnitModel& M, TierReport& R, const std::vector<Access>& acc) {
+    const size_t before = R.diagnostics.size();
+    // (a) the hybrid parse of the preconditions == the Minimal TCB's own IrContract (param indices, B, A, modes)
+    if (!M.tcb_contract_ok) {
+        fail(R, "tier1.p23_contract_binding", "@axiom", "verify_ir rejects the IR: no Phase 2.3 contract is established");
+        return;
+    }
+    const IrContract& C = M.tcb_contract;
+    auto pname = [&](size_t i) { return i < M.params.size() ? M.params[i].name : std::string("?"); };
+    bool same = C.arena_reqs.size() == M.arena.size() && C.borrow_reqs.size() == M.borrows.size() && C.pow2_params.size() == M.pow2.size();
+    for (size_t k = 0; same && k < M.arena.size(); ++k) {
+        same = pname(C.arena_reqs[k].param_index) == M.arena[k].region && C.arena_reqs[k].max_bytes == M.arena[k].max_bytes &&
+               C.arena_reqs[k].align == M.arena[k].align;
+    }
+    for (size_t k = 0; same && k < M.borrows.size(); ++k) {
+        same = pname(C.borrow_reqs[k].param_index) == M.borrows[k].first && C.borrow_reqs[k].exclusive == M.borrows[k].second;
+    }
+    for (size_t k = 0; same && k < M.pow2.size(); ++k) same = pname(C.pow2_params[k]) == M.pow2[k];
+    if (!same) {
+        fail(R, "tier1.p23_contract_binding", "@axiom", "the arena / borrow / pow2 preconditions differ from the Minimal TCB's IrContract");
+        return;
+    }
+    // (b) borrow modes == IR effects
+    Effects E = body_effects(M, M.wave->body);
+    size_t excl = 0, shared = 0;
+    for (const Param& p : M.params) {
+        if (!p.region) continue;
+        auto it = std::ranges::find_if(M.borrows, [&](const auto& b) { return b.first == p.name; });
+        const bool written = E.written.count(p.name) > 0;
+        if (it == M.borrows.end()) {
+            fail(R, "tier1.p23_borrow", p.name, "every region of a Phase 2.3 unit states req proof.borrow(R, shared|exclusive)");
+            continue;
+        }
+        if (written && !it->second) fail(R, "tier1.p23_borrow", p.name, "the IR writes this region but it is only borrowed shared");
+        if (!written && it->second) {
+            fail(R, "tier1.p23_borrow", p.name, "exclusive borrow of a region the IR never writes (over-claimed: an aliasing caller is rejected for nothing)");
+        }
+        (it->second ? excl : shared) += 1;
+    }
+    // (c) arena reservations: exclusive regions, alignment == req proof.align
+    for (const UnitModel::ArenaDecl& a : M.arena) {
+        auto b = std::ranges::find_if(M.borrows, [&](const auto& x) { return x.first == a.region; });
+        if (b == M.borrows.end() || !b->second) fail(R, "tier1.p23_arena", a.region, "arena.reserve_va names a region without an exclusive borrow");
+        std::optional<uint64_t> al;
+        for (const IrContract::IrParamSpec& ps : C.params) {
+            if (ps.name == a.region && ps.req_align > 1) al = ps.req_align;
+        }
+        if (!al || *al != a.align) {
+            fail(R, "tier1.p23_arena", a.region, std::format("arena align = {} but req proof.align({}, {})", a.align, a.region, al ? std::to_string(*al) : "absent"));
+        }
+    }
+    // (d) bitmask indices: exactly bit.and(x, isub(P, 1)) over a pow2 extent P
+    size_t masked = 0;
+    std::set<std::string, std::less<>> used_pow2;
+    for (const Access& x : acc) {
+        if (!x.masked) continue;
+        if (x.mask_param.empty()) {
+            fail(R, "tier1.p23_mask", x.head, std::format("bitmask index {} is not x & (P - 1) (mask operand '{}')", x.index, x.mask_other));
+        } else if (!M.is_pow2_param(x.mask_param)) {
+            fail(R, "tier1.p23_mask", x.head, std::format("bitmask index {} wraps by {} - 1 without req proof.pow2({})", x.index, x.mask_param, x.mask_param));
+        } else if (x.extent != x.mask_param) {
+            fail(R, "tier1.p23_mask", x.head, std::format("bitmask index {} wraps by {} - 1 but {} has extent {}", x.index, x.mask_param, x.region, x.extent));
+        } else {
+            ++masked;
+            used_pow2.insert(x.mask_param);
+        }
+    }
+    for (const std::string& p : M.pow2) {
+        if (!used_pow2.count(p)) fail(R, "tier1.p23_mask", p, std::format("req proof.pow2({}) bounds no bitmask-wrapped index of a region with extent {}", p, p));
+    }
+    // (e) every computed index carries a dominating proof.bounds witness against its region's extent
+    size_t computed = 0, witnessed = 0;
+    for (const Access& x : acc) {
+        if (x.iv || x.literal) continue;
+        ++computed;
+        if (x.witnessed) ++witnessed;
+        else fail(R, "tier1.p23_bounds", x.head, std::format("computed index {} has no dominating proof.bounds({} < {})", x.index, x.index, x.extent));
+    }
+    if (R.diagnostics.size() == before) {
+        std::string arenas;
+        for (const auto& a : M.arena) arenas += std::format("{}{}<= {} B align {}", arenas.empty() ? "" : ", ", a.region, a.max_bytes, a.align);
+        R.proofs.push_back(std::format("Phase 2.3 contract binding: arena / borrow / pow2 preconditions == the Minimal TCB's IrContract; borrow modes "
+                                       "== IR effects ({} exclusive regions written, {} shared regions only read, helpers followed through "
+                                       "call.direct); arena reservations [{}] on exclusive regions aligned as req proof.align; {} bitmask "
+                                       "index(es) exactly x & (P - 1) over req proof.pow2 extents {{{}}}; {} of {} computed indices dominated by "
+                                       "a proof.bounds witness against their region extent",
+                                       excl, shared, arenas, masked,
+                                       [&] {
+                                           std::string s;
+                                           for (const auto& p : used_pow2) s += (s.empty() ? "" : ", ") + p;
+                                           return s;
+                                       }(),
+                                       witnessed, computed));
+        ++R.obligations;
+    }
+}
+
+// Struct stride binding: every computed-index access to a region of a non-power-of-two struct is addressed as
+// [base + r*s + off] with r = lea [x + x*(m-1)] (m*s == sizeof(T)) or an imul by sizeof(T) / sizeof(T)/s, off a field offset.
+inline void tier1_strides(const UnitModel& M, std::span<const XInst> A, TierReport& R, const std::vector<Access>& acc) {
+    std::map<uint64_t, std::pair<size_t, std::set<uint64_t>>> want;  // elem size -> (# IR computed-index accesses, field offsets)
+    for (const Access& x : acc) {
+        if (x.literal) continue;
+        const int pi = M.param_index(x.region);
+        if (pi < 0) continue;
+        const Param& p = M.params[size_t(pi)];
+        const StructDecl* sd = M.types.find_struct(p.elem);
+        if (!sd || std::has_single_bit(uint64_t(p.elem_bytes))) continue;
+        auto& w = want[p.elem_bytes];
+        ++w.first;
+        for (const StructField& f : sd->fields) w.second.insert(f.offset);
+    }
+    if (want.empty()) return;
+    std::map<uint64_t, size_t> have;
+    std::string bad;
+    for (size_t i = 0; i < A.size(); ++i) {
+        const XInst& x = A[i];
+        if (!x.mem || x.m.index < 0 || x.m.vsib || is_lea(x)) continue;
+        // the definition of the index register reaching this access inside its straight-line run
+        for (size_t q = i; q-- > 0;) {
+            const XInst& d = A[q];
+            if (d.flow != Flow::Seq || d.call) break;
+            if (!((gpr_defs(d) >> x.m.index) & 1u)) continue;
+            uint64_t m = 0;
+            if (is_lea(d) && d.mem && d.m.base == d.m.index && d.m.base >= 0 && d.m.disp == 0 && !d.m.vsib && d.reg == x.m.index) {
+                m = uint64_t(d.m.scale) + 1;
+            }
+            if (m == 0) break;
+            const uint64_t stride = m * uint64_t(x.m.scale);
+            auto it = want.find(stride);
+            if (it == want.end()) {
+                bad += std::format(" {}: stride {}", at(x), stride);
+            } else if (!it->second.second.count(uint64_t(x.m.disp))) {
+                bad += std::format(" {}: displacement {} is no field offset of the {}-byte element", at(x), x.m.disp, stride);
+            } else {
+                ++have[stride];
+            }
+            break;
+        }
+    }
+    bool ok = bad.empty();
+    for (const auto& [es, w] : want) ok = ok && have[es] == w.first;
+    if (!ok) {
+        std::string counts;
+        for (const auto& [es, w] : want) counts += std::format(" {}-byte: {} IR accesses vs {} lea-scaled machine accesses;", es, w.first, have[es]);
+        fail(R, "tier1.p23_stride", "machine code", std::format("struct stride binding failed:{}{}", counts, bad));
+        return;
+    }
+    std::string s;
+    for (const auto& [es, w] : want) s += std::format("{}{} computed-index accesses of {}-byte elements", s.empty() ? "" : ", ", w.first, es);
+    R.proofs.push_back(std::format("Phase 2.3 stride binding: {} each addressed [base + lea(x + x*(m-1))*s + field offset] with m*s == sizeof(T) "
+                                   "(no stride or displacement outside the verified @type layout)",
+                                   s));
+    ++R.obligations;
+}
+
+inline void tier1(const UnitModel& M, std::span<const XInst> X0, TierReport& R) {
+    const std::vector<XInst>* all = M.xall;
+    std::span<const XInst> A = all ? std::span<const XInst>(*all) : X0;
+    std::vector<Access> acc;
+    collect_accesses(M.params, M.wave->body, "@wave", acc);
+    for (const UnitModel::Fn& f : M.fns) collect_accesses(f.params, f.dir->body, "@fn " + f.name, acc);
+    tier1_contracts(M, R, acc);
+    tier1_strides(M, A, R, acc);
+    OracleStats S;
+    differential(M, A, R, S);
+    std::string why;
+    const Kind k = recognize(M, why);
+    if (k == Kind::None) {
+        if (container_vocabulary(M)) {
+            fail(R, "tier1.p23_contract", "@axiom ensures", why.empty() ? "container predicates outside the five canonical container contracts" : why);
+        }
+        return;
+    }
+    Oracle O(M, A, R, S);
+    Rng g{0x5EED'0000'0000'2303ull ^ uint64_t(std::hash<std::string>{}(M.unit))};
+    switch (k) {
+        case Kind::Vec: O.vec(g); break;
+        case Kind::Str: O.str(g); break;
+        case Kind::HashMap: O.hashmap(g); break;
+        case Kind::RingBuf: O.ringbuf(g); break;
+        case Kind::Sort: O.sort(g); break;
+        default: break;
+    }
+    if (!O.failed) {
+        static constexpr const char* kModel[] = {"", "std::vector<u64> filtered push_back with capacity saturation",
+                                                 "strict UTF-8 (Unicode Table 3-7) + std::string_view::find",
+                                                 "std::unordered_map<u64,u64> with full-table consistency after every batch",
+                                                 "std::deque<u64> bounded by Cap (wrapping head / tail)", "std::sort + reference shift count"};
+        R.proofs.push_back(std::format("{} contract isomorphism: ensures == the canonical container contract; its executable oracle ({}) holds "
+                                       "on {} IR + machine runs ({} batches, {} checks, {} IR steps, {} emulated instructions)",
+                                       kind_name(k), kModel[size_t(k)], S.runs, S.batches, S.checks, S.ir_steps, S.emu_steps));
+        ++R.obligations;
+    }
+}
+
+// ---- Tier 2 ------------------------------------------------------------------------------------------------------
+inline void tier2(const UnitModel& M, std::span<const XInst> X0, TierReport& R, const std::vector<p22::SymWalk::AccessLog>& log,
+                  std::pair<size_t, size_t> witnesses) {
+    auto c64 = [](uint64_t v) { return bv::BvSolver::constant(v, 64); };
+    size_t unsat = 0;
+    // (a) pow2(P) => (x & (P - 1)) < P for all x, P; non-vacuity: refuted without pow2, and for the masks P and P + 1
+    for (const std::string& p : M.pow2) {
+        bv::BvSolver S;
+        const bv::BV x = S.var("x", 64), P = S.var(p, 64);
+        const bv::ALit pow2 = S.g.and_(S.ne(P, c64(0)), S.eq(S.and_(P, S.sub(P, c64(1))), c64(0)));
+        S.assume(pow2);
+        const auto pr = S.prove(S.ult(S.and_(x, S.sub(P, c64(1))), P), "pow2 mask", 2'000'000);
+        if (!pr.proven) {
+            fail(R, "tier2.p23_pow2", p, "pow2(P) => (x & (P - 1)) < P is not proven");
+            continue;
+        }
+        ++unsat;
+        bool sensitive = true;
+        for (int mut = 0; mut < 3; ++mut) {
+            bv::BvSolver T;
+            const bv::BV y = T.var("x", 64), Q = T.var(p, 64);
+            if (mut > 0) T.assume(T.g.and_(T.ne(Q, c64(0)), T.eq(T.and_(Q, T.sub(Q, c64(1))), c64(0))));
+            const bv::BV mask = mut == 0 ? T.sub(Q, c64(1)) : mut == 1 ? Q : T.add(Q, c64(1));
+            const auto q = T.prove(T.ult(T.and_(y, mask), Q), "mutant", 2'000'000);
+            sensitive = sensitive && q.refuted;
+        }
+        if (!sensitive) {
+            fail(R, "tier2.p23_pow2", p, "the bitmask lemma is vacuous: a mutated mask / missing pow2 is not refuted");
+            continue;
+        }
+        R.proofs.push_back(std::format("pow2({0}) => (x & ({0} - 1)) < {0} for all 64-bit x, {0}  [UNSAT]; non-vacuous: SAT without req proof.pow2({0}) "
+                                       "({0} = 0) and for the mutated masks x & {0}, x & ({0} + 1)",
+                                       p));
+    }
+    // (b) every access of the symbolic walk, classified
+    std::map<std::string, Def, std::less<>> defs;
+    auto add_defs = [&](const std::vector<Stmt>& b) {
+        walk(b, [&](const Stmt& s, size_t) {
+            if (auto d = parse_def(s.head)) defs[d->lhs] = *d;
+        });
+    };
+    add_defs(M.wave->body);
+    for (const UnitModel::Fn& f : M.fns) add_defs(f.dir->body);
+    std::map<std::string, std::pair<size_t, std::set<std::string>>> cls;
+    size_t total = 0, bad = 0;
+    for (const auto& a : log) {
+        ++total;
+        if (!a.proven) {
+            ++bad;
+            continue;
+        }
+        std::string c = "induction / loop-carried";
+        if (p22::parse_lit(a.index)) c = "constant header";
+        else if (p22::arith_expr(a.index)) c = "byte offset (B + k)";
+        else if (auto it = defs.find(a.index); it != defs.end()) {
+            const std::string& op = it->second.op;
+            c = op == "bit.and" ? "pow2 bitmask slot" : op == "isub" ? "gapped / difference" : op == "iadd" ? "sum" : op == "select.scalar" ? "selected slot" : op;
+        } else if (a.store) {
+            c = "guarded cursor / loop-carried";
+        }
+        auto& e = cls[c];
+        ++e.first;
+        e.second.insert(a.region);
+    }
+    if (total == 0) fail(R, "tier2.p23_bounds", "@wave", "the Phase 2.2 symbolic walk recorded no memory access (no bounds evidence)");
+    if (bad) fail(R, "tier2.p23_bounds", "@wave", std::format("{} of {} accesses are not proven in bounds", bad, total));
+    std::string cs;
+    for (const auto& [c, e] : cls) {
+        std::string rs;
+        for (const auto& r : e.second) rs += (rs.empty() ? "" : "/") + r;
+        cs += std::format("{}{} {} ({})", cs.empty() ? "" : ", ", e.first, c, rs);
+    }
+    if (witnesses.first != witnesses.second) {
+        fail(R, "tier2.p23_bounds_witness", "@wave", std::format("{} of {} proof.bounds witnesses proven", witnesses.second, witnesses.first));
+    }
+    // (c) arena capacity: len(R) * sizeof(T) <= max_bytes under req proof.size (no 64-bit wrap)
+    std::string arenas;
+    for (const UnitModel::ArenaDecl& a : M.arena) {
+        const int pi = M.param_index(a.region);
+        if (pi < 0) continue;
+        const Param& p = M.params[size_t(pi)];
+        bv::BvSolver S;
+        bv::BV len;
+        std::optional<uint64_t> lim;
+        if (auto k = p22::parse_lit(p.size_expr)) {
+            len = c64(*k);
+            lim = *k;
+        } else {
+            len = S.var(p.size_expr, 64);
+            lim = p22::size_bound_of(M, p.size_expr);
+            if (lim) S.assume(S.ule(len, c64(*lim)));
+        }
+        if (!lim) {
+            fail(R, "tier2.p23_arena", a.region, std::format("extent {} of {} is not bounded by req proof.size: arena.reserve_va(max_bytes = {}) is unproven",
+                                                             p.size_expr, a.region, a.max_bytes));
+            continue;
+        }
+        const bv::BV bytes = S.mul_const(len, p.elem_bytes);
+        const auto pr = S.prove(S.g.and_(S.ule(bytes, c64(a.max_bytes)), S.ule(len, c64(~uint64_t(0) / p.elem_bytes))), "arena", 2'000'000);
+        if (!pr.proven) {
+            fail(R, "tier2.p23_arena", a.region, std::format("len({}) * {} <= {} fails for {} <= {}", a.region, p.elem_bytes, a.max_bytes, p.size_expr, *lim));
+            continue;
+        }
+        ++unsat;
+        arenas += std::format("{}len({}) * {} <= {} (len <= {})", arenas.empty() ? "" : ", ", a.region, p.elem_bytes, a.max_bytes, *lim);
+    }
+    // (d) helper call targets: every E8 lands exactly on a 64-byte-aligned @fn span entry
+    size_t calls = 0;
+    const std::vector<XInst>* all = M.xall;
+    std::span<const XInst> A = all ? std::span<const XInst>(*all) : X0;
+    for (const XInst& x : A) {
+        if (!x.call) continue;
+        bool hit = false;
+        for (size_t k = 1; k < M.spans.size(); ++k) hit = hit || (int64_t(M.spans[k].offset) == x.target && M.spans[k].offset % 64 == 0);
+        bv::BvSolver S;
+        const bv::BV t = c64(uint64_t(x.target));
+        const auto pr = S.prove(S.eq(S.and_(t, c64(63)), c64(0)), "call target", 1000);
+        if (!hit || !pr.proven) fail(R, "tier2.p23_call_target", at(x), "call target is not a 64-byte-aligned @fn entry");
+        else ++calls, ++unsat;
+    }
+    if (R.diagnostics.empty()) {
+        R.proofs.push_back(std::format("Phase 2.3 bounds: {} proof.bounds witnesses proven at their program points; {} accesses proven in bounds by "
+                                       "class: {}",
+                                       witnesses.first, total, cs));
+        R.proofs.push_back(std::format("Phase 2.3 arena / call SAT: {}{}{} exact helper call target(s) on 64-byte-aligned @fn entries ({} UNSAT)",
+                                       arenas.empty() ? "no arena reservation, " : arenas + "; ", "", calls, unsat));
+        R.obligations += 2;
+    }
+}
+
+// ---- Tier 3 ------------------------------------------------------------------------------------------------------
+inline void tier3(const UnitModel& M, std::span<const XInst> X0, TierReport& R) {
+    const std::vector<XInst>* all = M.xall;
+    std::span<const XInst> A = all ? std::span<const XInst>(*all) : X0;
+    // (a) concrete zero-trip enumeration
+    std::optional<uint64_t> oracle;
+    if (const size_t eq = M.oracle.rfind("=="); eq != std::string::npos) oracle = p22::parse_lit(trim(std::string_view(M.oracle).substr(eq + 2)));
+    if (!oracle || M.oracle_zero.empty()) {
+        fail(R, "tier3.p23_zero_trip", "@axiom", std::format("oracle '{}' does not bind a dimension to 0 with an integer value", M.oracle));
+        return;
+    }
+    Rng g{0x0000'2303'7EB0'7EB0ull ^ uint64_t(std::hash<std::string>{}(M.unit))};
+    static constexpr uint64_t kPow2[] = {1, 2, 4, 64, 1024};
+    static constexpr uint64_t kExt[] = {0, 1, 5, 64};
+    static constexpr uint64_t kScalar[] = {0, 1, 2, 3, 7, uint64_t(1) << 63, ~uint64_t(0)};
+    static constexpr uint64_t kField[] = {0, 1, 5, uint64_t(1) << 63, ~uint64_t(0) - 1, ~uint64_t(0)};
+    size_t zt_runs = 0;
+    std::string zt_fail;
+    for (int rep = 0; rep < 256 && zt_fail.empty(); ++rep) {
+        Inputs in;
+        in.argv.assign(M.params.size(), 0);
+        std::string dims;
+        for (size_t pi = 0; pi < M.params.size(); ++pi) {
+            const Param& p = M.params[pi];
+            if (p.region) continue;
+            const auto bound = p22::size_bound_of(M, p.name);
+            uint64_t v = 0;
+            if (std::ranges::find(M.oracle_zero, p.name) != M.oracle_zero.end()) v = 0;
+            else if (M.is_pow2_param(p.name)) v = kPow2[size_t(rep + int(pi)) % std::size(kPow2)];
+            else if (bound && *bound <= 65536) v = kExt[size_t(rep / 3 + int(pi)) % std::size(kExt)];
+            else v = kScalar[size_t(rep / 2 + int(pi) * 3) % std::size(kScalar)];
+            if (bound && v > *bound) v = *bound;
+            in.argv[pi] = v;
+            dims += std::format(" {}={}", p.name, v);
+        }
+        std::string why;
+        if (!shape_regions(M, in, why)) {
+            zt_fail = why;
+            break;
+        }
+        for (size_t pi = 0; pi < M.params.size(); ++pi) {
+            if (in.region_of[pi] < 0) continue;
+            RegionBuf& rb = in.regs[size_t(in.region_of[pi])];
+            if (rb.bytes.size() <= 64 && M.types.find_struct(rb.elem)) {
+                for (size_t o = 0; o + 8 <= rb.bytes.size(); o += 8) wr64(rb, o, kField[size_t(g.below(std::size(kField)))]);
+            } else {
+                for (auto& b : rb.bytes) b = uint8_t(g.next());
+            }
+        }
+        IRun I = run_ir(M, in);
+        MRun Mr = run_machine(M, A, in, g);
+        if (!I.ok || !Mr.ok) {
+            zt_fail = std::format("({} ): {}", dims, !Mr.ok ? "machine: " + Mr.err : "IR: " + I.err);
+            break;
+        }
+        const int rb = int_bits(M.ret_type) ? int_bits(M.ret_type) : 64;
+        if (trunc_to(Mr.ret, rb) != trunc_to(*oracle, rb) || trunc_to(I.ret, rb) != trunc_to(*oracle, rb)) {
+            zt_fail = std::format("({} ): result {} (IR {}) != oracle {}", dims, Mr.ret, I.ret, *oracle);
+            break;
+        }
+        for (size_t k = 0; k < in.regs.size() && zt_fail.empty(); ++k) {
+            if (Mr.bytes[k] != in.regs[k].bytes || I.regs[k].bytes != in.regs[k].bytes) {
+                zt_fail = std::format("({} ): region {} modified at zero trip", dims, in.regs[k].name);
+            }
+        }
+        ++zt_runs;
+    }
+    if (!zt_fail.empty()) {
+        std::string zs;
+        for (const auto& z : M.oracle_zero) zs += (zs.empty() ? "" : ", ") + z + " = 0";
+        fail(R, "tier3.p23_zero_trip", zs, zt_fail);
+    } else {
+        std::string zs;
+        for (const auto& z : M.oracle_zero) zs += (zs.empty() ? "" : ", ") + z + " = 0";
+        R.proofs.push_back(std::format("Phase 2.3 zero-trip base case {}: {} concrete runs over every capacity / extent / mode / header class on the "
+                                       "emulator and the IR: no fault, result == oracle {}, every region byte unchanged, Win64 state restored",
+                                       zs, zt_runs, *oracle));
+        ++R.obligations;
+    }
+    // (b) bounded translation validation at small dimensions x capacity classes
+    static constexpr uint64_t kNs[] = {1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33};
+    size_t bt = 0;
+    std::string bt_fail;
+    for (uint64_t n : kNs) {
+        for (int rep = 0; rep < 6 && bt_fail.empty(); ++rep) {
+            Inputs in;
+            fill_inputs(M, in, n, rep, g);
+            IRun I = run_ir(M, in);
+            MRun Mr = run_machine(M, A, in, g);
+            const std::string d = !I.ok ? "IR: " + I.err : !Mr.ok ? "machine: " + Mr.err : agree(M, I, Mr);
+            if (!d.empty()) bt_fail = std::format("{} = {} run {}: {}", M.trip_name(), n, rep, d);
+            ++bt;
+        }
+    }
+    if (!bt_fail.empty()) fail(R, "tier3.p23_bounded", "machine code", bt_fail);
+    // (c) nested hardware step-budget counters: per span, every pair of nested dec ; jnz loops uses distinct counters, the
+    // inner budget is re-armed inside the outer loop body, and the outer counter is never written by the inner loop
+    size_t pairs = 0, counters = 0;
+    for (const p22::SpanView& sv : p22::span_views(M, X0)) {
+        const auto cl = p22::counter_loops(M, sv.X, sv.offset == 0, sv.offset == 0 ? nullptr : M.find_fn(sv.name));
+        struct L {
+            size_t head, jnz;
+            int reg;
+        };
+        std::vector<L> ls;
+        for (const auto& c : cl) {
+            if (!c.sole) continue;
+            size_t h = 0;
+            while (h < sv.X.size() && int64_t(sv.X[h].offset) != sv.X[c.jnz].target) ++h;
+            ls.push_back(L{h, c.jnz, sv.X[c.jnz - 1].rm});
+        }
+        counters += ls.size();
+        for (const L& o : ls) {
+            for (const L& i : ls) {
+                if (&o == &i || !(o.head <= i.head && i.jnz < o.jnz)) continue;
+                ++pairs;
+                if (i.reg == o.reg) {
+                    fail(R, "tier3.p23_budget", at(sv.X[i.jnz]), std::format("{}: nested budget loops share the counter {}", sv.name, reg_name(i.reg)));
+                    continue;
+                }
+                std::optional<size_t> init;
+                for (size_t q = i.head; q-- > 0;) {
+                    if ((gpr_defs(sv.X[q]) >> i.reg) & 1u) {
+                        init = q;
+                        break;
+                    }
+                }
+                if (!init || *init < o.head) {
+                    fail(R, "tier3.p23_budget", at(sv.X[i.jnz]),
+                         std::format("{}: the inner budget {} is not re-armed inside the outer loop body", sv.name, reg_name(i.reg)));
+                }
+                for (size_t q = i.head; q <= i.jnz; ++q) {
+                    if ((gpr_defs(sv.X[q]) >> o.reg) & 1u) {
+                        fail(R, "tier3.p23_budget", at(sv.X[q]), std::format("{}: the inner loop writes the outer counter {}", sv.name, reg_name(o.reg)));
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    // IR wave.while nesting (depth in wave.while) for the report
+    size_t whiles = 0, nested = 0;
+    std::function<void(const std::vector<Stmt>&, int)> depth = [&](const std::vector<Stmt>& b, int d) {
+        for (const Stmt& s : b) {
+            const bool w = s.head.starts_with("wave.while ");
+            whiles += w;
+            nested += w && d > 0;
+            depth(s.body, d + (w ? 1 : 0));
+        }
+    };
+    depth(M.wave->body, 0);
+    for (const UnitModel::Fn& f : M.fns) depth(f.dir->body, 0);
+    if (R.diagnostics.empty()) {
+        std::string fns;
+        for (const UnitModel::Fn& f : M.fns) fns += std::format("{}{} (stack_bound {})", fns.empty() ? "" : ", ", f.name, f.stack_bound);
+        R.proofs.push_back(std::format("Phase 2.3 bounded translation validation: {} runs at {} in [1, 33] x capacity / extent classes, machine == IR "
+                                       "bit-exactly; nested step budgets: {} wave.while ({} nested in a wave.while), {} hardware counter loops, {} nested "
+                                       "pairs with distinct counters re-armed inside the outer body and untouched by the inner loop; call graph: {} "
+                                       "(certificate depth {}, worst-case stack {} B)",
+                                       bt, M.trip_name(), whiles, nested, counters, pairs, fns.empty() ? "no @fn helpers" : "@module helpers " + fns,
+                                       M.cert_cg_depth, M.cert_cg_stack));
+        ++R.obligations;
+    }
+}
+
+}  // namespace p23
+}  // namespace hv
+
+
+// =====================================================================================
 // Public entry points
 // =====================================================================================
 namespace hv {
@@ -13476,6 +15240,11 @@ inline bool preconditions(const UnitIR& ir, std::span<const uint8_t> code, const
     M.cert_frame = cert.frame_bytes;
     M.cert_cg_depth = cert.call_graph_depth;
     M.cert_cg_stack = cert.call_graph_max_stack;
+    if (M.phase23()) {
+        const IrCheckResult irc = verify_ir(ir);
+        M.tcb_contract_ok = irc.ok;
+        M.tcb_contract = irc.contract;
+    }
     if (!M.type_error.empty()) {
         // Every region element size, field offset and enum tag the three tiers reason about comes from the
         // layout-verified @type registry: a missing / invalid declaration voids all byte-level obligations.
@@ -13549,6 +15318,7 @@ inline TierReport verify_tier1_algebra(const UnitIR& ir, std::span<const uint8_t
         } else {
             hv::verify_tier1(M, X, R);
             if (M.phase22()) hv::p22::tier1(M, X, R);
+            if (M.phase23()) hv::p23::tier1(M, X, R);
             if (hv::is_axpy_aot(M)) hv::axpy_aot::tier1(M, X, R);
         }
     });
@@ -13559,7 +15329,10 @@ inline TierReport verify_tier2_smt(const UnitIR& ir, std::span<const uint8_t> co
             hv::gemm_tier2(M, X, R);
         } else {
             hv::verify_tier2(M, X, R);
-            if (M.phase22()) hv::p22::tier2(M, X, R);
+            std::vector<hv::p22::SymWalk::AccessLog> log;
+            std::pair<size_t, size_t> witnesses{0, 0};
+            if (M.phase22()) hv::p22::tier2(M, X, R, &log, &witnesses);
+            if (M.phase23()) hv::p23::tier2(M, X, R, log, witnesses);
             if (hv::is_axpy_aot(M)) hv::axpy_aot::tier2(M, X, R);
         }
     });
@@ -13571,6 +15344,7 @@ inline TierReport verify_tier3_loop(const UnitIR& ir, std::span<const uint8_t> c
         } else {
             hv::verify_tier3(M, X, R);
             if (M.phase22()) hv::p22::tier3(M, X, R);
+            if (M.phase23()) hv::p23::tier3(M, X, R);
             if (hv::is_axpy_aot(M)) hv::axpy_aot::tier3(M, X, R);
         }
     });
