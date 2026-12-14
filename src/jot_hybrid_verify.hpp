@@ -98,6 +98,21 @@
 //       indices), arena capacity under req proof.size, exact 64-byte-aligned helper call targets.
 //     * Tier 3: concrete zero-trip enumeration (oracle value, regions unchanged, Win64 state restored), bounded
 //       translation validation, nested hardware step-budget counters (distinct, re-armed in the outer body).
+//
+//   Phase 2.4 (schema JOT-HYBRID/8) -- capability-gated I/O and the SupervisoryWatchdog: @cap.grant(...), cap.* operations,
+//   the sealed 24-byte __jot_cap_gate final span (its 8-byte zero slot at cap_slot_offset is read-only DATA, never decoded)
+//   and cap.watchdog_poll() (see namespace hv::p24 and the deterministic reference host p22::CapHost):
+//     * Tier 1: @cap.grant == certificate granted_caps, IR caps <= granted, certificate used_caps == the IR's I/O caps,
+//       pure-unit isolation (no grant => no gate, no poll, no KernelCtx access past the Phase 2.1 window), cap-op argument
+//       types and region_mut outputs (stdio_read / fs_read / args_copy), every poll reaching its wave.while's wave.cond,
+//       machine binding (`mov ecx, <CapOpId>` + cap_args stores + rdx = &KernelCtx per gate call, canonical poll
+//       sequences), Phase 2.4 fold contracts (guarded `n != u64_max => result == fold_seq(..)`, le64 reports) and an
+//       emulator differential against the reference host (operation trace, stdout bytes, poll count, watchdog trips).
+//     * Tier 2: buffer lengths <= region capacities, (required_cap_bit(op) & ~granted_caps) != 0 UNSAT at every gate
+//       call, KernelCtx stores confined to cap_args, watchdog_poll reads [ctx + kWatchdogFlagOffset] and never writes it.
+//     * Tier 3: canonical gate span / slot / +48 B gate-frame stack accounting, the watchdog early exit reaching a
+//       canonical epilogue on the zero-trip paths (host failure and trip outcomes), polls inside ranked loops and a
+//       bounded cancellation latency.
 #pragma once
 
 #include "jot_ir.hpp"
@@ -174,7 +189,7 @@ struct HybridVerifyReport {
 
 // Bumped whenever an obligation is added or changed: part of the proof-cache key.
 inline constexpr std::string_view kHybridVerifierSchema =
-    "JOT-HYBRID/7 types=layout(struct,enum) tier1=depth+monoid+iso+asym-gamma(f32,f64,pipe-W,ku<1,no-zero-factor)+fold-iso(exact)"
+    "JOT-HYBRID/8 types=layout(struct,enum) tier1=depth+monoid+iso+asym-gamma(f32,f64,pipe-W,ku<1,no-zero-factor)+fold-iso(exact)"
     "+summand-iso+mc-binding(fma,field-store,setcc,xor-or,vsqrt)+serial-chain "
     "tier2=aig-cdcl/2+access(field-bytes)+combine(ps,pd)+mask(d,q,operands)+reduce(ps,pd) "
     "tier3=cfg+rank-zf-itv+zt-ai(f64,q-mask)+bounded-rw-cov/3(padding) "
@@ -186,7 +201,10 @@ inline constexpr std::string_view kHybridVerifierSchema =
     "p23=contract-binding(tcb-ir)+borrow-effects+arena-align+pow2-mask-form+bounds-witness(dominating)+stride-lea(struct)"
     "+emu-diff(capacity-classes,utf8)+container-iso(vec,str,hashmap,ringbuf,sort)+oracles(stl)"
     "/pow2-lemma(non-vacuous)+bounds-witness(sat)+access-classes+arena-capacity+call-target(align64)"
-    "/zero-trip-enum+bounded-tv+nested-budget(distinct,rearmed) report=bound(ir,code,cert)";
+    "/zero-trip-enum+bounded-tv+nested-budget(distinct,rearmed) "
+    "p24=grant-binding+cap-subset+pure-isolation+cap-args(types,region_mut)+watchdog-exit+mc-binding(mov-ecx,cap_args,rdx-ctx,poll)"
+    "+emu-diff(ref-host,trace,stdout,polls,trip)/cap-buffers(sat)+cap-mask(sat)+ctx-store(cap_args,flag-ro)+poll-deref"
+    "/gate-span(24B,slot-ro)+gate-stack(+48B)+zt-host(fail,trip)+poll-in-ranked-loop+cancel-latency report=bound(ir,code,cert)";
 
 // Digest of a report's binding and contents (elapsed times are measurements, not proofs).
 inline Digest hybrid_report_digest(const HybridVerifyReport& r) {
@@ -780,6 +798,24 @@ struct UnitModel {
     // The Minimal TCB's own parse of the same preconditions (verify_ir, bound by preconditions() for Phase 2.3 units).
     bool tcb_contract_ok = false;
     IrContract tcb_contract;
+    // ---- Phase 2.4 (JOT-HYBRID/8): @cap.grant(...) capabilities, the sealed __jot_cap_gate and cap.watchdog_poll() -------
+    // IR side (build_model, re-parsed with the TCB's lattice parser but counted independently):
+    bool cap_grant_ok = true;           // @cap.grant(...) present and well-formed (absent: an implicit none)
+    std::string cap_grant_error;
+    uint32_t ir_caps = 0;               // granted CapBit mask
+    uint32_t ir_used_caps = 0;          // capabilities of every cap.<op>(...) of @wave / @fn bodies
+    uint32_t ir_io_ops_mask = 0;        // bit k: CapOpId k appears in some body
+    size_t n_cap_io = 0, n_polls = 0;   // cap.<io op>(...) / cap.watchdog_poll() statements
+    // certificate side (bound by preconditions()): the gate span is split off the listing the generic tiers reason about
+    uint32_t cert_granted = 0, cert_used = 0;
+    bool cert_watchdog = false;
+    bool cap_gate = false;              // the certificate's final span is the 24-byte __jot_cap_gate
+    uint32_t cap_gate_off = 0, cap_slot_off = 0;
+    uint64_t code_size = 0;
+    uint32_t gate_pad_bytes = 0;            // canonical NOP alignment padding in front of the gate (excluded from X)
+    std::vector<DecodedInst> gate_listing;  // the TCB's listing entries of the gate (5 instructions + the 8-byte slot)
+    std::vector<uint8_t> gate_bytes;        // the 24 gate bytes of the verified buffer
+    bool phase24() const { return ir_caps != 0 || n_cap_io != 0 || n_polls != 0 || cap_gate || cert_granted != 0; }
 
     int param_index(std::string_view n) const {
         for (size_t i = 0; i < params.size(); ++i) {
@@ -972,9 +1008,46 @@ inline UnitModel build_model(const UnitIR& ir) {
             if (trim(args[k]) == "0" && !M.params[k].region) M.oracle_zero.push_back(M.params[k].name);
         }
     }
+    // Phase 2.4: @cap.grant(...) (the TCB's own lattice parser; verify_ir already rejected malformed grants) and every
+    // cap.<op>(...) of the @wave / @fn bodies, counted here independently of the TCB and the compiler.
+    if (const Directive* cg = ir.find("cap.grant")) {
+        std::string why;
+        const auto m = tcb_detail::parse_cap_grant(cg->header, [&](std::string code, std::string msg) {
+            if (why.empty()) why = std::format("{} ({})", msg, code);
+        });
+        if (!m || cg->has_block || !cg->target.empty()) {
+            M.cap_grant_ok = false;
+            M.cap_grant_error = why.empty() ? std::string("malformed @cap.grant") : why;
+        } else {
+            M.ir_caps = *m;
+        }
+    }
+    {
+        std::function<void(const std::vector<Stmt>&)> caps = [&](const std::vector<Stmt>& body) {
+            for (const Stmt& s : body) {
+                for (const tcb_detail::CapOpUse& u : tcb_detail::find_cap_ops(s.head)) {
+                    const auto sig = tcb_detail::cap_op_signature(u.name);
+                    if (!sig) continue;
+                    M.ir_used_caps |= sig->first;
+                    if (u.name == "watchdog_poll") {
+                        ++M.n_polls;
+                        continue;
+                    }
+                    ++M.n_cap_io;
+                    for (uint32_t op = kCapOpMin; op <= kCapOpMax; ++op) {
+                        if (u.name == cap_op_name(op)) M.ir_io_ops_mask |= 1u << op;
+                    }
+                }
+                caps(s.body);
+            }
+        };
+        caps(M.wave->body);
+        for (const UnitModel::Fn& f : M.fns) caps(f.dir->body);
+    }
     // Phase 2.3 container units: the trip-count dimension is the first parameter the zero-trip oracle binds to 0 (the
     // leading u64 of a container signature is usually its capacity, e.g. Cap); every other unit keeps the first u64.
-    if (M.phase23() && !M.oracle_zero.empty()) {
+    // Phase 2.4 capability units follow the same rule (cap_fs_checksum: the zero-trip oracle binds Cap, not PathLen).
+    if ((M.phase23() || M.ir_caps != 0) && !M.oracle_zero.empty()) {
         const int z = M.param_index(M.oracle_zero.front());
         if (z >= 0 && M.params[size_t(z)].u64) M.trip = z;
     }
@@ -2963,6 +3036,219 @@ inline std::function<std::optional<std::string>(std::string_view)> iso_atoms(con
 // single-accumulator `wave.for %i = 0 to N step 1` whose iter starts at INIT and is yielded as BODY (canonical
 // term identity, IEEE order preserved), and `forall(i in 0..N: R'[i].f == E and ...)` by exactly one
 // struct.store_field(R, %i, f, v) per conjunct with v == E.
+// Phase 2.4 fold contracts. A capability unit's fold_seq postcondition may be (a) guarded by the success of a capability
+// read -- `n != u64_max => result == fold_seq(i in 0..min(n, Cap), ..)` with `n == cap.<op>(..)` stated by another ensures
+// clause -- or (b) a report written as little-endian bytes -- `Out[a..a+8] == le64(bitcast_u64(fold_seq(..)))`. Both are
+// proven by the same tree isomorphism as `result == fold_seq(..)`; in addition the guard / range / byte encoding are bound
+// structurally to the @wave SSA. Returns false when the clause is none of these shapes (the caller then rejects it).
+inline bool p24_fold_iso(const UnitModel& M, const std::map<std::string, Def, std::less<>>& defs, const CfMap& cfm, const std::string& e,
+                         TierReport& R) {
+    auto mismatch = [&](std::string where, std::string msg) { fail(R, "tier1.strict_tree_mismatch", std::move(where), std::move(msg)); };
+    auto def_of = [&](std::string_view v) -> const Def* {
+        auto it = defs.find(trim(v));
+        return it == defs.end() ? nullptr : &it->second;
+    };
+    auto lit = [](std::string_view s) -> std::optional<uint64_t> {  // decimal u64 literal
+        s = trim(s);
+        if (s.empty() || s.size() > 20) return std::nullopt;
+        uint64_t v = 0;
+        for (const char c : s) {
+            if (c < '0' || c > '9' || v > (UINT64_MAX - uint64_t(c - '0')) / 10) return std::nullopt;
+            v = v * 10 + uint64_t(c - '0');
+        }
+        return v;
+    };
+    auto is_u64max = [&](std::string_view v) {
+        v = trim(v);
+        if (auto k = lit(v)) return *k == UINT64_MAX;
+        const Def* d = def_of(v);
+        if (!d || d->op != "const.u64" || d->args.size() != 1) return false;
+        const auto k = lit(trim(d->args[0]));
+        return k && *k == UINT64_MAX;
+    };
+    std::string_view body = e;
+    bool guarded = false;
+    if (body.starts_with("n != u64_max => ")) {
+        guarded = true;
+        body.remove_prefix(16);
+    }
+    bool le64 = false;
+    std::string out_region;
+    uint64_t out_lo = 0;
+    std::string_view fold_txt;
+    if (body.starts_with("result == fold_seq(")) {
+        fold_txt = body.substr(10);
+    } else {
+        const size_t lb = body.find('['), dd = body.find(".."), rb = body.find("] == le64(bitcast_u64(");
+        if (lb == std::string_view::npos || dd == std::string_view::npos || rb == std::string_view::npos || !(lb < dd && dd < rb) ||
+            !body.ends_with("))")) {
+            return false;
+        }
+        const auto lo = lit(trim(body.substr(lb + 1, dd - lb - 1))), hi = lit(trim(body.substr(dd + 2, rb - dd - 2)));
+        if (!lo || !hi || *hi < *lo || *hi - *lo != 8) return false;
+        le64 = true;
+        out_region = std::string(trim(body.substr(0, lb)));
+        out_lo = *lo;
+        fold_txt = body.substr(rb + 22, body.size() - (rb + 22) - 2);
+    }
+    if (!fold_txt.starts_with("fold_seq(") || fold_txt.find("fold_seq(", 1) != std::string_view::npos) return false;
+    const auto F = iso::parse_fold(fold_txt);
+    if (!F) return false;
+    if (guarded && le64) return false;
+    // ---- the guard: `n` is the result of exactly one capability call stated by `n == cap.<op>(args)` ----
+    std::string nval;
+    if (guarded) {
+        decltype(parse_call(std::string_view{})) want;
+        for (const std::string& c : M.ensures) {
+            if (!c.starts_with("n == cap.")) continue;
+            const size_t close = c.find(')');
+            if (close == std::string::npos) continue;
+            want = parse_call(std::string_view(c).substr(5, close - 4));
+        }
+        size_t hits = 0;
+        if (want) {
+            for (const auto& [v, d] : defs) {
+                if (d.op != want->name || d.args.size() != want->args.size()) continue;
+                bool same = true;
+                for (size_t k = 0; k < d.args.size(); ++k) same = same && trim(d.args[k]) == trim(want->args[k]);
+                if (same) {
+                    ++hits;
+                    nval = v;
+                }
+            }
+        }
+        if (hits != 1) {
+            mismatch("@axiom ensures", std::format("'{}': no unique @wave capability call binds n (state `n == cap.<op>(..)`)", e));
+            return true;
+        }
+    }
+    // the loop range: `0..T` (T the fold's upper bound verbatim) or, under the guard, `0..min(n, X)` lowered as
+    // %m = select.scalar(cmp.lt(n, X), n, X)
+    auto range_ok = [&](const LoopHdr& L) {
+        if (trim(L.lb) != "0" || F->lb != "0" || trim(L.step) != "1") return false;
+        if (trim(L.ub) == F->ub) return true;
+        if (!guarded || !F->ub.starts_with("min(n, ") || F->ub.back() != ')') return false;
+        const std::string X(trim(std::string_view(F->ub).substr(7, F->ub.size() - 8)));
+        const Def* m = def_of(L.ub);
+        if (!m || m->op != "select.scalar" || m->args.size() != 3 || trim(m->args[1]) != nval || trim(m->args[2]) != X) return false;
+        const Def* c = def_of(m->args[0]);
+        return c && (c->op == "cmp.lt" || c->op == "cmp.le") && c->args.size() == 2 && trim(c->args[0]) == nval && trim(c->args[1]) == X;
+    };
+    const auto atoms = iso_atoms(M, F->var);
+    auto want_init = iso::parse(F->init);
+    auto want_body = iso::parse(F->body);
+    if (!want_init || !want_body) {
+        mismatch("@axiom ensures", std::format("cannot parse fold_seq INIT '{}' / BODY '{}'", F->init, F->body));
+        return true;
+    }
+    iso::Term wbody = *want_body;
+    if (!le64 && (M.ret_type == "u64" || M.ret_type == "i64") && wbody.op == "mod" && wbody.k.size() == 2 && iso::canon(wbody.k[1], atoms) == "^(2,64)") {
+        iso::Term inner = wbody.k[0];
+        wbody = std::move(inner);
+    }
+    const std::string wi = iso::canon(*want_init, atoms), wb = iso::canon(wbody, atoms);
+    const Stmt* loop = nullptr;
+    std::optional<LoopHdr> LH;
+    std::string why = "no wave.for with one loop-carried accumulator over the fold range";
+    walk(M.wave->body, [&](const Stmt& s, size_t) {
+        if (loop) return;
+        auto l = parse_loop(s.head);
+        if (!l || !l->generic || l->iters.size() != 1 || l->results.size() != 1 || !range_ok(*l)) return;
+        const Stmt* y = nullptr;
+        for (const Stmt& b : s.body) {
+            if (b.head.starts_with("wave.yield(")) y = &b;
+        }
+        const auto yc = y ? parse_call(y->head) : std::nullopt;
+        if (!yc || yc->args.size() != 1) return;
+        WaveTermCtx C{M, defs, l->iv, F->var, {}, {}};
+        C.cf = &cfm;
+        const std::string ci = iso::canon(wave_term(C, l->iters[0].second), atoms);
+        C.acc_name = l->iters[0].first;
+        const iso::Term gb = wave_term(C, yc->args[0]);
+        const std::string cb = iso::canon(gb, atoms);
+        if (ci != wi || cb != wb) {
+            why = std::format("'{}': init / yielded step {} is not tree-isomorphic to the fold_seq INIT {} / BODY {}", s.head, iso::show(gb),
+                              F->init, F->body);
+            return;
+        }
+        loop = &s;
+        LH = l;
+    });
+    if (!loop) {
+        mismatch("@wave", std::format("'{}': {}", e, why));
+        return true;
+    }
+    const std::string acc = LH->results[0];
+    std::string bind;
+    if (le64) {
+        // Out[lo + k] = trunc<u8>(bitcast_u64(acc) >> (k << 3)) for k in 0..8 (one wave.for over k, u8 elements)
+        const int pi = M.param_index(out_region);
+        bool ok = pi >= 0 && M.params[size_t(pi)].region && M.params[size_t(pi)].elem_bytes == 1;
+        size_t stores = 0;
+        walk(M.wave->body, [&](const Stmt& s, size_t) {
+            auto l = parse_loop(s.head);
+            if (!l || !l->generic || !l->iters.empty() || trim(l->lb) != "0" || trim(l->ub) != "8" || trim(l->step) != "1") return;
+            for (const Stmt& b : s.body) {
+                auto c = parse_call(b.head, true);
+                if (!c || c->name != "store.scalar" || c->args.size() != 3 || trim(c->args[0]) != out_region) continue;
+                const std::string ix(trim(c->args[1]));
+                if (ix != (out_lo == 0 ? l->iv : std::format("{} + {}", l->iv, out_lo))) continue;
+                const Def* t = def_of(c->args[2]);
+                const Def* sh = t && t->op == "cast.trunc" && t->type == "u8" && t->args.size() == 1 ? def_of(t->args[0]) : nullptr;
+                const Def* amt = sh && sh->op == "bit.shr" && sh->args.size() == 2 ? def_of(sh->args[1]) : nullptr;
+                const Def* bc = sh && sh->op == "bit.shr" && sh->args.size() == 2 ? def_of(sh->args[0]) : nullptr;
+                const bool amt_ok = amt && amt->op == "bit.shl" && amt->args.size() == 2 && trim(amt->args[0]) == l->iv && trim(amt->args[1]) == "3";
+                const bool bc_ok = bc && bc->op == "bitcast.f64_u64" && bc->args.size() == 1 && trim(bc->args[0]) == acc;
+                if (amt_ok && bc_ok) ++stores;
+            }
+        });
+        ok = ok && stores == 1;
+        if (!ok) {
+            mismatch("@wave", std::format("'{}': no unique wave.for k in 0..8 storing {}[{}k] = trunc<u8>(bitcast_u64({}) >> (k << 3))", e, out_region,
+                                          out_lo == 0 ? std::string{} : std::format("{} + ", out_lo), acc));
+            return true;
+        }
+        bind = std::format("{}[{}..{}] = le64(bitcast_u64({})) by one byte-store loop", out_region, out_lo, out_lo + 8, acc);
+    } else {
+        std::string ret;
+        walk(M.wave->body, [&](const Stmt& s, size_t) {
+            if (s.head.starts_with("wave.return(")) {
+                if (auto c = parse_call(s.head); c && c->args.size() == 1) ret = std::string(trim(c->args[0]));
+            }
+        });
+        bool ok = ret == acc && !guarded;
+        if (!ok && guarded) {
+            // wave.if (cmp.eq(n, u64_max)) -> (%r) { yield(u64_max) } else { ..fold.. ; yield(acc) }; wave.return(%r)
+            auto it = cfm.find(ret);
+            if (it != cfm.end() && it->second.stmt && it->second.else_blk && it->second.stmt->head.starts_with("wave.if (")) {
+                const Def* c = def_of(cond_of(it->second.stmt->head));
+                const bool cond_ok = c && c->op == "cmp.eq" && c->args.size() == 2 &&
+                                     ((trim(c->args[0]) == nval && is_u64max(c->args[1])) || (trim(c->args[1]) == nval && is_u64max(c->args[0])));
+                auto last_yield = [&](const std::vector<Stmt>& b) -> std::string {
+                    if (b.empty() || !b.back().head.starts_with("wave.yield(")) return {};
+                    auto y = parse_call(b.back().head);
+                    return y && it->second.pos < y->args.size() ? std::string(trim(y->args[it->second.pos])) : std::string{};
+                };
+                bool inside = false;
+                walk(it->second.else_blk->body, [&](const Stmt& s, size_t) { inside = inside || &s == loop; });
+                ok = cond_ok && is_u64max(last_yield(it->second.stmt->body)) && last_yield(it->second.else_blk->body) == acc && inside;
+            }
+        }
+        if (!ok) {
+            mismatch("wave.return", std::format("'{}': result '{}' is not the fold accumulator '{}'{}", e, ret, acc,
+                                                guarded ? " on the n != u64_max arm of wave.if (cmp.eq(n, u64_max))" : ""));
+            return true;
+        }
+        bind = guarded ? std::format("result = {} on the n != u64_max arm (n = {}), u64_max otherwise", acc, nval) : std::format("result = {}", acc);
+    }
+    const bool fp = M.uses_f32 || M.uses_f64;
+    R.proofs.push_back(std::format("Phase 2.4 fold isomorphism: {} -- loop '{}' init and yielded step are tree-isomorphic to fold_seq({} in {}..{}, {}: {}); {}{}",
+                                   e, loop->head, F->var, F->lb, F->ub, F->init, F->body, bind,
+                                   fp ? "; every IEEE rounding of the @wave step is the contract's own, in its order" : "; exact integer algebra mod 2^64"));
+    ++R.obligations;
+    return true;
+}
+
 inline void tier1_fold_iso(const UnitModel& M, const std::map<std::string, Def, std::less<>>& defs, TierReport& R) {
     const Stmt* loop_stmt = nullptr;
     std::optional<LoopHdr> L;
@@ -2996,6 +3282,7 @@ inline void tier1_fold_iso(const UnitModel& M, const std::map<std::string, Def, 
         // A fold_seq(..) postcondition is proven only in the exact shape `result == fold_seq(..)`: any other
         // clause mentioning fold_seq (a contradictory prefix `result == 0 and result == fold_seq(..)`, a
         // conjunction, a sum of folds, ..) would otherwise silently skip the fold proof.
+        if (M.phase24() && e.find("fold_seq(") != std::string::npos && !e.starts_with("result == fold_seq(") && p24_fold_iso(M, defs, cfm, e, R)) continue;
         if (e.find("fold_seq(") != std::string::npos &&
             (!e.starts_with("result == fold_seq(") || e.find("fold_seq(", 19) != std::string::npos)) {
             mismatch("@axiom ensures", std::format("'{}' is not exactly 'result == fold_seq(..)'", e));
@@ -3327,6 +3614,7 @@ inline void tier1_machine_binding(const UnitModel& M, const std::map<std::string
             }
         }
         if (d->op == "load.scalar" && d->type == "bool") want_cc.insert(0x5);
+        if (d->op == "cap.watchdog_poll") want_cc.insert(0x5);  // Phase 2.4 canonical poll: test r,r; setnz
         if (d->op == "bit.xor" && !vec) ++n_xor;
         if (d->op == "bit.or" && !vec) ++n_or;
         if (d->op == "bit.not" && d->type == "bool") ++ok_xor;
@@ -5758,11 +6046,32 @@ inline void itv_refine(std::span<const XInst> X, size_t first, size_t last, bool
     }
 }
 
+// CapOpId -> argument kinds: 'R' read buffer, 'W' written buffer, 'u' u64 (pointer arguments are paired with the
+// following u64 length / capacity; cap.args_copy(idx, Out, cap) pairs Out with cap).
+inline std::string_view cap_op_sig(uint32_t op) {
+    switch (op) {
+        case kOpStdioWrite: return "Ru";
+        case kOpStdioRead: return "Wu";
+        case kOpFsRead: return "RuWu";
+        case kOpFsWrite: return "RuRu";
+        case kOpClockNs: return "";
+        case kOpArgsCopy: return "uWu";
+        default: return "?";
+    }
+}
+inline uint32_t cap_op_id(std::string_view name) {
+    for (uint32_t op = kCapOpMin; op <= kCapOpMax; ++op) {
+        if (name == cap_op_name(op)) return op;
+    }
+    return 0;
+}
+
 // ---- zero-trip abstract interpreter -------------------------------------------------
 struct GV {
     // Phase 2.2: Stk = pointer into the stack (off relative to the entry rsp, which points at the caller's return
     // address); Ent = the entry value of Win64 non-volatile GPR `c` (callee-saved: must be restored at every ret).
-    enum K : uint8_t { Unk, Const, Ptr, Ctx, Rod, Stk, Ent };
+    // Phase 2.4: Wdg = KernelCtx::watchdog_flag (the read-only 8-byte trip word cap.watchdog_poll() loads).
+    enum K : uint8_t { Unk, Const, Ptr, Ctx, Rod, Stk, Ent, Wdg };
     K k = Unk;
     uint64_t c = 0;
     int region = -1;
@@ -5770,7 +6079,7 @@ struct GV {
     bool unk_off = false;  // pointer into `region` at a data-dependent offset
     int16_t lo8 = -1;      // Phase 2.2: known low byte of an otherwise unknown value (setcc r8), -1 unknown
     bool operator==(const GV&) const = default;
-    bool pointer() const { return k == Ptr || k == Ctx || k == Rod || k == Stk; }
+    bool pointer() const { return k == Ptr || k == Ctx || k == Rod || k == Stk || k == Wdg; }
     static GV C(uint64_t v) { return GV{Const, v, -1, 0, false}; }
 };
 struct VV {
@@ -5800,6 +6109,11 @@ struct AState {
     mutable std::map<int64_t, int8_t> xtag;                  // 16-byte xmm save slots: offset -> saved xmmK (entry value)
     uint16_t xclean = 0xFFFF;                          // bit K: xmmK[127:0] still holds its entry value
     std::vector<CallFrame> calls;
+    // Phase 2.4: the values stored to KernelCtx::cap_args[0..3] since the last `call __jot_cap_gate` (Unk: not stored)
+    std::array<GV, 4> cap_args{};
+    std::array<bool, 4> cap_set{};
+    bool cap_failed = false;  // this path took a failing capability result (u64_max): the zero-trip oracle is the success oracle
+    bool tripped = false;     // this path read a tripped cap.watchdog_poll()
     bool operator==(const AState&) const = default;
 };
 
@@ -5936,11 +6250,27 @@ public:
           probe_(step_budget != 0), budget_(step_budget) {
         for (size_t i = 0; i < X_.size(); ++i) idx_[X_[i].offset] = i;
         ctx_bytes_ = M.kernel_ctx ? int64_t(sizeof(abi::KernelCtx)) : int64_t(sizeof(abi::FilterCtx));
+        // Phase 2.4: a u64 parameter used as a region extent besides the trip count (cap_fs_checksum: PathLen) is
+        // symbolic at N = 0 (a host buffer length equal to its region's extent parameter is in bounds for EVERY value)
+        // and bound to a fixed sample in the concrete runs, so the bounded translation validation covers its region.
+        pbind_.assign(M.params.size(), -1);
+        if (M.phase24() && concrete_) {
+            for (size_t pi = 0; pi < M.params.size(); ++pi) {
+                const Param& p = M.params[pi];
+                if (p.region || !p.u64 || int(pi) == M.trip) continue;
+                for (const Param& q : M.params) {
+                    if (q.region && trim(q.size_expr) == p.name) pbind_[pi] = kExtentSample;
+                }
+            }
+        }
         for (const Param& p : M.params) {
             int64_t bytes = 0;
             if (p.region) {
                 bytes = -1;
                 IntEnv env{{M.trip_name(), int64_t(n)}};
+                for (size_t pi = 0; pi < M.params.size(); ++pi) {
+                    if (pbind_[pi] >= 0) env[M.params[pi].name] = pbind_[pi];
+                }
                 if (auto e = parse_ex(p.size_expr)) {
                     if (auto v = eval_int(*e, env); v && *v <= (int64_t(1) << 56) / int64_t(std::max<uint32_t>(p.elem_bytes, 1))) {
                         bytes = std::max<int64_t>(*v, 0) * int64_t(p.elem_bytes);
@@ -5961,6 +6291,7 @@ public:
     uint64_t steps = 0, paths = 0, region_reads = 0, region_writes = 0, ctx_reads = 0, rodata_reads = 0, masked_off = 0, prefetches = 0;
     uint64_t dd_accesses = 0, forks = 0;
     uint64_t stack_accesses = 0, calls_run = 0, frame_rets = 0;  // Phase 2.2
+    uint64_t gate_calls = 0, wd_reads = 0, cap_arg_stores = 0, host_failure_paths = 0, tripped_rets = 0;  // Phase 2.4
     bool truncated = false;
     std::string oracle_note;
     bool oracle_checked = false;
@@ -5974,6 +6305,22 @@ public:
         for (size_t r = 0; r < M_.params.size(); ++r) {
             const Param& p = M_.params[r];
             if (!p.region || region_bytes_[r] <= 0 || dd_[r]) continue;
+            if (const auto st = stated_ranges(p); !st.empty()) {
+                // Phase 2.4: a region_mut whose ensures state explicit byte ranges (Out[0..8] == ..) owes exactly those
+                const Cover& cv = wcov_[r];
+                int64_t first = -1, missing = 0;
+                for (const auto& [lo, hi] : st) {
+                    for (int64_t b = lo; b < std::min(hi, region_bytes_[r]); ++b) {
+                        if (cv.gaps(b + 1).second != cv.gaps(b).second) {
+                            ++missing;
+                            if (first < 0) first = b;
+                        }
+                    }
+                }
+                if (missing == 0) covered.push_back(std::format("{} (written: every byte its ensures state)", p.name));
+                else gaps.push_back(std::format("{} stated byte(s) of region_mut {} are never written (first unwritten byte {})", missing, p.name, first));
+                continue;
+            }
             const auto req = required_ranges(p);
             const Cover& cv = p.mut ? wcov_[r] : rcov_[r];
             const auto [first, missing] = req.empty() ? cv.gaps(region_bytes_[r]) : cv.required_gaps(region_bytes_[r], int64_t(p.elem_bytes), req);
@@ -5997,6 +6344,26 @@ public:
             }
         }
         return gaps;
+    }
+
+    // Phase 2.4: absolute byte ranges [a * es, b * es) of a capability unit's region_mut named by its ensures clauses as
+    // <name>[a..b] with literal bounds (cap_stdio_clock_report: Out[0..8], Out[8..16]); empty otherwise.
+    std::vector<std::pair<int64_t, int64_t>> stated_ranges(const Param& p) const {
+        std::vector<std::pair<int64_t, int64_t>> v;
+        if (!M_.phase24() || !p.mut) return v;
+        const std::string key = p.name + "[";
+        for (const std::string& e : M_.ensures) {
+            for (size_t at = e.find(key); at != std::string::npos; at = e.find(key, at + 1)) {
+                if (at > 0 && is_ident_char(e[at - 1])) continue;
+                const size_t close = e.find(']', at);
+                const size_t dots = e.find("..", at);
+                if (close == std::string::npos || dots == std::string::npos || dots > close) continue;
+                const auto lo = tcb_detail::parse_uint(trim(std::string_view(e).substr(at + key.size(), dots - at - key.size())));
+                const auto hi = tcb_detail::parse_uint(trim(std::string_view(e).substr(dots + 2, close - dots - 2)));
+                if (lo && hi && *lo < *hi && *hi <= (uint64_t(1) << 32)) v.emplace_back(int64_t(*lo) * p.elem_bytes, int64_t(*hi) * p.elem_bytes);
+            }
+        }
+        return v;
     }
 
     // Field byte ranges of a composite element (sorted, merged); empty for scalar elements. A read-only enum
@@ -6059,6 +6426,7 @@ public:
                 const Param& p = M_.params[size_t(pi)];
                 if (pi == M_.trip) v = GV::C(n_);
                 else if (p.region) v = GV{GV::Ptr, 0, pi, 0, false};
+                else v = param_value(size_t(pi));
             } else if (name == "rodata") {
                 v = GV{GV::Rod, 0, -1, 0, false};
             } else if (name == "ctx") {
@@ -6116,8 +6484,17 @@ public:
                     }
                     ++paths;
                     check_frame(i, s);
-                    if (!concrete_) check_oracle(i, s);
+                    if (!concrete_ && !s.cap_failed) check_oracle(i, s);  // Phase 2.4: the oracle is the success oracle
+                    if (s.tripped) ++tripped_rets;
                     break;
+                }
+                if (x.call && M_.cap_gate && x.target == int64_t(M_.cap_gate_off)) {  // Phase 2.4: the host behind the gate
+                    std::vector<AState> outs;
+                    if (!gate_call(i, s, outs)) return;
+                    for (size_t k = 1; k < outs.size(); ++k) work.emplace_back(i + 1, std::move(outs[k]));
+                    s = std::move(outs.front());
+                    ++i;
+                    continue;
                 }
                 if (x.call) {  // Phase 2.2 E8 rel32: push the return address, interpret the callee span
                     auto it = idx_.find(size_t(x.target));
@@ -6162,6 +6539,22 @@ public:
                     work.emplace_back(i + 1, s);
                     break;
                 }
+                if (!x.vex && !x.two_byte && x.op == 0x8B && x.mem && x.opsize == 64 && x.W) {
+                    if (auto a = address(s, x.m); a && a->base.k == GV::Wdg) {
+                        // Phase 2.4 cap.watchdog_poll(): the trip word. Zero-trip explores both a clear and a tripped
+                        // watchdog (every tripped path must still reach a canonical ret); concrete runs read it clear.
+                        if (!access(i, s, x.m, 8, false)) return;
+                        if (!concrete_) {
+                            AState t = s;
+                            wr(t, x.reg, GV::C(1), 64);
+                            t.tripped = true;
+                            work.emplace_back(i + 1, std::move(t));
+                        }
+                        wr(s, x.reg, GV::C(0), 64);
+                        ++i;
+                        continue;
+                    }
+                }
                 exec_tracked(i, x, s);
                 if (violations.size() >= 8) return;  // the first violations are the diagnostic; stop the run
                 ++i;
@@ -6181,6 +6574,8 @@ private:
     bool probe_ = false;    // large-N probe: budget overrun = inconclusive, not a violation
     uint64_t budget_ = 0;   // probe step budget
     bool extents_known_ = true;
+    static constexpr int64_t kExtentSample = 13;  // Phase 2.4: concrete value of a non-trip extent parameter
+    std::vector<int64_t> pbind_;                  // per parameter: bound concrete value (-1: none)
     std::map<size_t, size_t> idx_;
     int64_t ctx_bytes_ = 0;
     std::vector<int64_t> region_bytes_;
@@ -6365,12 +6760,36 @@ private:
                 return true;
             }
             case GV::Ctx:
+                if (write && M_.cap_gate && width == 8 && a->off >= abi::kCtxCapArgsOffset && a->off + width <= abi::kCtxCapArgsOffset + 32 &&
+                    (a->off - abi::kCtxCapArgsOffset) % 8 == 0) {
+                    ++cap_arg_stores;  // Phase 2.4: KernelCtx::cap_args[0..3], the only unit-writable context words
+                    return true;
+                }
                 if (write || !check_lanes(ctx_bytes_)) {
                     violation(i, std::format("{} ctx+{} ({} B) outside the immutable {}-byte context", write ? "store to" : "load from", a->off, width,
                                              ctx_bytes_));
                     return false;
                 }
+                if (M_.kernel_ctx && a->off + width > int64_t(abi::kKernelCtxLegacyBytes)) {
+                    // Phase 2.4 capability block: a pure unit never touches it; a capability unit reads only the watchdog
+                    // flag pointer (and only under @cap.grant(.. watchdog ..)).
+                    const bool wd = a->off == abi::kCtxWatchdogFlagOffset && width == 8 && (M_.ir_caps & kCapWatchdog) != 0;
+                    if (!wd) {
+                        violation(i, std::format("load from ctx+{} ({} B): the Phase 2.4 capability block is {} (@cap.grant({}))", a->off, width,
+                                                 M_.phase24() ? "not readable by the unit except KernelCtx::watchdog_flag" : "never touched by a pure unit",
+                                                 cap_mask_text(M_.ir_caps)));
+                        return false;
+                    }
+                }
                 ++ctx_reads;
+                return true;
+            case GV::Wdg:
+                if (write || a->off != 0 || width != 8) {
+                    violation(i, std::format("{} the watchdog flag +{} ({} B): cap.watchdog_poll() is exactly one 8-byte read of *watchdog_flag",
+                                             write ? "store to" : "load from", a->off, width));
+                    return false;
+                }
+                ++wd_reads;
                 return true;
             case GV::Rod:
                 if (write || !check_lanes(int64_t(sizeof(abi::JotRodata)))) {
@@ -6416,6 +6835,135 @@ private:
         }
     }
 
+    // Phase 2.4: a non-trip scalar parameter -- its sample (concrete runs, extent parameters) or, in a capability unit,
+    // the symbolic value "parameter pi" (Unk tagged with region = pi: equal to itself under register moves only).
+    GV param_value(size_t pi) const {
+        if (pi < pbind_.size() && pbind_[pi] >= 0) return GV::C(uint64_t(pbind_[pi]));
+        if (M_.phase24() && pi < M_.params.size() && M_.params[pi].u64) return GV{GV::Unk, 0, int(pi), 0, false};
+        return GV{};
+    }
+
+    // Phase 2.4: `call __jot_cap_gate` against the abstract host. The TCB proved `mov ecx, <CapOpId>` immediately precedes
+    // the call and that the op is granted; here: rsp is 16-byte aligned at the call with the gate's 48 B (return address +
+    // `sub rsp, 40`) inside the frame window, rdx == &KernelCtx, ecx a known CapOpId, every argument slot of the operation
+    // stored since the previous gate call, buffer arguments region pointers (written buffers into a region_mut) whose
+    // lengths lie inside the region extent (a known constant, or exactly the region's own extent parameter). Outcomes: the
+    // success value (stdio_write / fs_write: the length; stdio_read / fs_read: the capacity in concrete runs, 0 for a
+    // known zero capacity, else unknown; clock_ns / args_copy: unknown) and, at N = 0, also the failure sentinel u64_max.
+    // Every Win64 volatile register, xmm0..5, the upper ymm lanes and the flags are clobbered; the stack below rsp too.
+    bool gate_call(size_t i, AState& s, std::vector<AState>& outs) {
+        ++gate_calls;
+        const GV sp = s.g[4];
+        if (!(sp.k == GV::Stk && !sp.unk_off)) {
+            violation(i, "call __jot_cap_gate with an untracked stack pointer");
+            return false;
+        }
+        if ((((sp.off - 8) % 16) + 16) % 16 != 0) {
+            violation(i, std::format("call __jot_cap_gate with rsp at entry{:+}: not 16-byte aligned (the gate's `sub rsp, 40` keeps the "
+                                     "dispatcher aligned only from an aligned call site)",
+                                     sp.off));
+            return false;
+        }
+        MemOperand ra, home;
+        ra.base = home.base = 4;
+        ra.disp = -8;
+        home.disp = -48;
+        if (!access(i, s, ra, 8, true) || !access(i, s, home, 40, true)) return false;  // the gate's 48 B stay in the frame window
+        if (!(s.g[2].k == GV::Ctx && !s.g[2].unk_off && s.g[2].off == 0)) {
+            violation(i, "call __jot_cap_gate without rdx == &KernelCtx");
+            return false;
+        }
+        if (s.g[1].k != GV::Const) {
+            violation(i, "call __jot_cap_gate with an unknown ecx (CapOpId)");
+            return false;
+        }
+        const uint32_t op = uint32_t(s.g[1].c);
+        const std::string_view sig = cap_op_sig(op);
+        if (sig == "?" || (required_cap_bit(op) & M_.ir_caps) == 0) {
+            violation(i, std::format("call __jot_cap_gate with ecx = {}: not a CapOpId granted by @cap.grant({})", op, cap_mask_text(M_.ir_caps)));
+            return false;
+        }
+        const std::string name = std::format("cap.{}", cap_op_name(op));
+        for (size_t k = 0; k < sig.size(); ++k) {
+            if (!s.cap_set[k]) {
+                violation(i, std::format("{}: KernelCtx::cap_args[{}] not stored before call __jot_cap_gate", name, k));
+                return false;
+            }
+        }
+        std::optional<uint64_t> cap_len;  // known capacity of the written buffer (success value of a read)
+        for (size_t k = 0; k < sig.size(); ++k) {
+            if (sig[k] == 'u') continue;
+            const GV b = s.cap_args[k];
+            const GV len = k + 1 < 4 ? s.cap_args[k + 1] : GV{};
+            if (b.k != GV::Ptr || b.region < 0 || size_t(b.region) >= M_.params.size()) {
+                violation(i, std::format("{}: argument {} is not a region pointer", name, k));
+                return false;
+            }
+            const size_t r = size_t(b.region);
+            const Param& P = M_.params[r];
+            const bool write = sig[k] == 'W';
+            if (write && !P.mut) {
+                violation(i, std::format("{}: the host writes argument {} but {} is a read-only region", name, k, P.name));
+                return false;
+            }
+            const int pi = M_.param_index(trim(P.size_expr));
+            const bool own_extent = len.k == GV::Unk && pi >= 0 && len.region == pi && P.elem_bytes == 1 && !b.unk_off && b.off == 0;
+            if (len.k == GV::Const && !b.unk_off && region_bytes_[r] >= 0) {
+                if (b.off < 0 || uint64_t(b.off) + len.c > uint64_t(region_bytes_[r]) || len.c > uint64_t(region_bytes_[r])) {
+                    violation(i, std::format("{}: buffer {}+{} of {} B exceeds {} ({} B at {})", name, P.name, b.off, len.c, P.name, region_bytes_[r],
+                                             run_name()));
+                    return false;
+                }
+                if (concrete_) {  // the host reads / fills the whole buffer in the modeled success outcome
+                    Cover& c = write ? wcov_[r] : rcov_[r];
+                    c.add(b.off, b.off + int64_t(len.c));
+                }
+                if (write) cap_len = len.c;
+            } else if (!own_extent) {
+                if (!concrete_ || region_bytes_[r] >= 0) {
+                    violation(i, std::format("{}: the length of buffer {} is neither a constant inside its extent nor {}'s own extent parameter",
+                                             name, P.name, P.name));
+                    return false;
+                }
+                dd_[r] = true;
+                ++dd_accesses;
+            }
+        }
+        GV ok;
+        switch (op) {
+            case kOpStdioWrite: ok = s.cap_args[1]; break;
+            case kOpFsWrite: ok = s.cap_args[3]; break;
+            case kOpStdioRead:
+            case kOpFsRead:
+                if (cap_len && (concrete_ || *cap_len == 0)) ok = GV::C(*cap_len);
+                break;
+            default: break;  // clock_ns, args_copy: unknown
+        }
+        if (ok.k == GV::Unk) ok = GV{};  // a symbolic parameter value is not the result
+        auto clobber = [&](AState& t, GV rax) {
+            t.g[0] = rax;
+            for (int r : {1, 2, 8, 9, 10, 11}) t.g[size_t(r)] = GV{};
+            for (size_t r = 0; r < 16; ++r) {
+                for (size_t l = r < 6 ? 0 : 4; l < 8; ++l) t.v[r].lane[l] = -1;
+                if (r < 6) t.v[r].gpr.reset();
+            }
+            t.xclean = uint16_t(t.xclean & 0xFFC0u);
+            t.f = Flags{};
+            t.cap_set = {};
+        };
+        AState good = s;
+        clobber(good, ok);
+        outs.push_back(std::move(good));
+        if (!concrete_ && op != kOpClockNs) {  // the failing outcome (permission / quota / bounds / sandbox / io): u64_max
+            AState bad = s;
+            clobber(bad, GV::C(~uint64_t(0)));
+            bad.cap_failed = true;
+            ++host_failure_paths;
+            outs.push_back(std::move(bad));
+        }
+        return true;
+    }
+
     GV load_gpr(size_t i, const AState& s, const MemOperand& m, int w) {
         if (!access(i, s, m, w / 8, false)) return GV{};
         auto a = address(s, m);
@@ -6427,11 +6975,13 @@ private:
         if (a->base.k == GV::Ctx && w == 64) {
             if (M_.kernel_ctx) {
                 if (a->off == 0) return GV{GV::Rod, 0, -1, 0, false};
+                if (a->off == abi::kCtxWatchdogFlagOffset && M_.phase24()) return GV{GV::Wdg, 0, -1, 0, false};
                 if (a->off >= abi::kCtxArgOffset && (a->off - abi::kCtxArgOffset) % 8 == 0) {
                     const size_t pi = size_t((a->off - abi::kCtxArgOffset) / 8);
                     if (pi < M_.params.size()) {
                         if (int(pi) == M_.trip) return GV::C(n_);
                         if (M_.params[pi].region) return GV{GV::Ptr, 0, int(pi), 0, false};
+                        return param_value(pi);
                     }
                 }
             } else if (a->off == int64_t(offsetof(abi::FilterCtx, rodata))) {
@@ -6480,6 +7030,13 @@ private:
         if (x.mem) {
             if (access(i, s, x.m, w / 8, true) && w == 64) {
                 if (auto a = address(s, x.m); a && a->known && a->base.k == GV::Stk) s.stk[a->off] = v;
+                if (auto a = address(s, x.m); a && a->known && a->base.k == GV::Ctx && a->off >= abi::kCtxCapArgsOffset) {
+                    const size_t k = size_t((a->off - abi::kCtxCapArgsOffset) / 8);
+                    if (k < 4) {
+                        s.cap_args[k] = v;
+                        s.cap_set[k] = true;
+                    }
+                }
             }
         } else {
             wr(s, x.rm, v, w);
@@ -7660,6 +8217,20 @@ inline void verify_tier3(const UnitModel& M, std::span<const XInst> X, TierRepor
             if (!zt.oracle_note.empty()) {
                 R.proofs.push_back("zero-trip " + zt.oracle_note);
                 ++R.obligations;
+            }
+            if (M.phase24()) {
+                // Phase 2.4: the abstract host and both watchdog outcomes on the zero-trip paths
+                if (zt.wd_reads && !zt.tripped_rets) {
+                    fail(R, "tier3.p24_watchdog_exit", std::format("{} = 0", M.trip_name()), "no tripped cap.watchdog_poll() path reaches a ret");
+                } else {
+                    R.proofs.push_back(std::format("zero-trip capability paths: {} `call __jot_cap_gate` against the abstract host (rsp 16-byte "
+                                                   "aligned, 48 B gate frame in the window, rdx == &KernelCtx, known CapOpId, every cap_args slot "
+                                                   "stored, buffer lengths inside their extents) with {} failing-outcome path(s) explored; {} "
+                                                   "watchdog flag read(s), both outcomes explored: {} tripped path(s) reach a canonical ret "
+                                                   "(frame restored); {} cap_args store(s), no other KernelCtx write",
+                                                   zt.gate_calls, zt.host_failure_paths, zt.wd_reads, zt.tripped_rets, zt.cap_arg_stores));
+                    ++R.obligations;
+                }
             }
         }
 
@@ -10028,6 +10599,212 @@ inline bool udiv128(uint64_t hi, uint64_t lo, uint64_t d, uint64_t& q, uint64_t&
 }
 
 // =====================================================================================
+// Phase 2.4 (JOT-HYBRID/8): deterministic reference host behind __jot_cap_gate
+// =====================================================================================
+// One instance per side of a differential run: the IR interpreter and the emulator each get an identical copy (same
+// seed: the same clock, stdin, sandbox files, argv, quotas and watchdog trip point). A machine-code binding error in an
+// operation id (`mov ecx, <CapOpId>`), a buffer / length argument, the operation order, the number of
+// cap.watchdog_poll() loads or the code that consumes a result therefore shows up as a different operation trace,
+// stdout, result or region contents. The checks mirror the host dispatcher (jot_cap_io.hpp, never included here):
+// permission (granted mask), ops / bytes quotas, (ptr, len) inside ONE region argument (writable for outputs), the
+// textual sandbox path rules (empty / NUL / rooted / ':' / '..' / device names / the root itself).
+struct CapBuf {  // a pointer argument resolved to a region argument: byte `off` of region `region` (-1: none)
+    int region = -1;
+    uint64_t off = 0;
+    std::vector<uint8_t>* bytes = nullptr;
+    bool writable = false;
+};
+
+class CapHost {
+public:
+    CapHost(uint64_t seed, uint32_t granted) : granted_(granted), s_(seed | 1) {
+        clock_ = 1'000'000'000ull + (next() & 0xFFFFFF);
+        clock_step_ = 1 + (next() & 0x3FFF);
+        file_seed_ = next();
+        stdin_.resize(size_t(next() % 48));
+        for (char& c : stdin_) c = char(0x20 + next() % 95);
+        const size_t na = size_t(next() % 4);
+        for (size_t k = 0; k < na; ++k) {
+            std::string a(size_t(next() % 20), '\0');
+            for (char& c : a) c = char('a' + next() % 26);
+            args_.push_back(std::move(a));
+        }
+    }
+    // configuration (set before the run; copied with the host)
+    uint64_t trip_after = UINT64_MAX;  // cap.watchdog_poll() reads true from this 0-based poll index on
+    uint64_t max_ops = 1024, max_bytes = uint64_t(1) << 20;
+    // observations
+    std::string out;                 // captured stdout
+    std::vector<std::string> trace;  // every I/O operation: name(args)=result[:error]
+    uint64_t io_ops = 0, io_bytes = 0, polls = 0, fails = 0;
+    std::array<uint64_t, 8> ok_by_op{}, fail_by_op{};
+    bool tripped() const { return trip_after != UINT64_MAX && polls > trip_after; }
+
+    uint64_t poll() { return polls++ >= trip_after ? 1u : 0u; }
+
+    // One gate call: `w` are the four KernelCtx::cap_args words, `buf(k)` resolves pointer argument k.
+    template <class Resolve>
+    uint64_t io(uint32_t op, const std::array<uint64_t, 4>& w, Resolve&& buf) {
+        const std::string_view sig = cap_op_sig(op);
+        std::string args;
+        std::array<CapBuf, 4> b{};
+        for (size_t k = 0; k < sig.size() && sig != "?"; ++k) {
+            if (!args.empty()) args += ',';
+            if (sig[k] == 'u') {
+                args += std::to_string(w[k]);
+                continue;
+            }
+            b[k] = buf(k);
+            args += b[k].region >= 0 ? std::format("R{}+{}", b[k].region, b[k].off) : std::format("?{:x}", w[k]);
+        }
+        std::string err;
+        const uint64_t r = dispatch(op, w, b, err);
+        const size_t slot = op < 8 ? size_t(op) : 0;
+        if (err.empty()) {
+            ++ok_by_op[slot];
+        } else {
+            ++fails;
+            ++fail_by_op[slot];
+        }
+        trace.push_back(std::format("{}({})={}{}{}", op >= kCapOpMin && op <= kCapOpMax ? cap_op_name(op) : "op?", args, r,
+                                    err.empty() ? "" : ":", err));
+        return r;
+    }
+
+private:
+    uint32_t granted_ = 0;
+    uint64_t s_ = 1;
+    uint64_t clock_ = 0, clock_step_ = 1, file_seed_ = 0;
+    std::string stdin_;
+    size_t stdin_pos_ = 0;
+    std::vector<std::string> args_;
+    std::map<std::string, std::vector<uint8_t>> written_;
+
+    uint64_t next() {
+        s_ ^= s_ << 13;
+        s_ ^= s_ >> 7;
+        s_ ^= s_ << 17;
+        return s_;
+    }
+    static bool in_bounds(const CapBuf& b, uint64_t len, bool write) {
+        if (len == 0) return true;
+        if (b.region < 0 || !b.bytes) return false;
+        const uint64_t n = b.bytes->size();
+        if (b.off > n || len > n - b.off) return false;
+        return !write || b.writable;
+    }
+    bool bytes_ok(uint64_t len) const { return len <= max_bytes && io_bytes <= max_bytes - len; }
+    static bool device_name(std::string_view comp) {
+        std::string stem(comp.substr(0, comp.find('.')));
+        for (char& ch : stem) {
+            if (ch >= 'a' && ch <= 'z') ch = char(ch - 'a' + 'A');
+        }
+        while (!stem.empty() && stem.back() == ' ') stem.pop_back();
+        if (stem == "CON" || stem == "PRN" || stem == "AUX" || stem == "NUL") return true;
+        return stem.size() == 4 && (stem.starts_with("COM") || stem.starts_with("LPT")) && stem[3] >= '1' && stem[3] <= '9';
+    }
+    // The textual part of resolve_sandbox_path (a model sandbox has no symlinks): "" when admitted.
+    static std::string path_denied(std::string_view p) {
+        if (p.empty()) return "empty path";
+        if (p.find('\0') != std::string_view::npos) return "embedded NUL byte";
+        if (p.front() == '/' || p.front() == '\\') return "absolute / UNC path";
+        if (p.find(':') != std::string_view::npos) return "drive letter or stream separator";
+        size_t pos = 0, named = 0;
+        while (pos <= p.size()) {
+            size_t nx = p.find_first_of("/\\", pos);
+            if (nx == std::string_view::npos) nx = p.size();
+            const std::string_view comp = p.substr(pos, nx - pos);
+            if (comp == "..") return "'..' component";
+            if (!comp.empty() && device_name(comp)) return "reserved device name";
+            if (!comp.empty() && comp != ".") ++named;
+            pos = nx + 1;
+        }
+        return named == 0 ? "names the sandbox root itself" : "";
+    }
+    // Deterministic sandbox contents: a path is absent (1 in 4) or holds 0 .. 396 pseudo-random bytes.
+    std::optional<std::vector<uint8_t>> file_of(const std::string& path) const {
+        if (auto it = written_.find(path); it != written_.end()) return it->second;
+        uint64_t h = 14695981039346656037ull ^ file_seed_;
+        for (unsigned char c : path) h = (h ^ c) * 1099511628211ull;
+        if (h % 4 == 0) return std::nullopt;
+        size_t n = size_t((h >> 8) % 97);
+        if ((h >> 20) % 3 == 0) n += 300;
+        std::vector<uint8_t> v(n);
+        uint64_t x = h | 1;
+        for (uint8_t& c : v) {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            c = uint8_t(x);
+        }
+        return v;
+    }
+    uint64_t dispatch(uint32_t op, const std::array<uint64_t, 4>& w, std::array<CapBuf, 4>& b, std::string& err) {
+        auto fail = [&](const char* code) {
+            err = code;
+            return ~uint64_t(0);
+        };
+        const uint32_t need = required_cap_bit(op);
+        if (op < kCapOpMin || op > kCapOpMax || need == kCapNone || (need & granted_) == 0) return fail("cap.permission_denied");
+        if (io_ops >= max_ops) return fail("cap.quota_exceeded");
+        ++io_ops;
+        switch (op) {
+            case kOpClockNs:
+                clock_ += clock_step_;
+                return clock_;
+            case kOpStdioWrite: {
+                if (!in_bounds(b[0], w[1], false)) return fail("cap.buffer_bounds");
+                if (!bytes_ok(w[1])) return fail("cap.quota_exceeded");
+                if (w[1]) out.append(reinterpret_cast<const char*>(b[0].bytes->data() + b[0].off), size_t(w[1]));
+                io_bytes += w[1];
+                return w[1];
+            }
+            case kOpStdioRead: {
+                if (!in_bounds(b[0], w[1], true)) return fail("cap.buffer_bounds");
+                if (!bytes_ok(w[1])) return fail("cap.quota_exceeded");
+                const size_t n = std::min<size_t>(stdin_.size() - std::min(stdin_pos_, stdin_.size()), size_t(w[1]));
+                if (n) std::memcpy(b[0].bytes->data() + b[0].off, stdin_.data() + stdin_pos_, n);
+                stdin_pos_ += n;
+                io_bytes += n;
+                return n;
+            }
+            case kOpFsRead:
+            case kOpFsWrite: {
+                const bool rd = op == kOpFsRead;
+                if (!in_bounds(b[0], w[1], false) || !in_bounds(b[2], w[3], rd)) return fail("cap.buffer_bounds");
+                if (w[1] == 0 || w[1] > 4096) return fail("cap.sandbox_denied");
+                if (!bytes_ok(w[3])) return fail("cap.quota_exceeded");
+                const std::string path(reinterpret_cast<const char*>(b[0].bytes->data() + b[0].off), size_t(w[1]));
+                if (!path_denied(path).empty()) return fail("cap.sandbox_denied");
+                if (rd) {
+                    const auto f = file_of(path);
+                    if (!f) return fail("cap.io_error");
+                    const size_t n = std::min<size_t>(f->size(), size_t(w[3]));
+                    if (n) std::memcpy(b[2].bytes->data() + b[2].off, f->data(), n);
+                    io_bytes += n;
+                    return n;
+                }
+                const uint8_t* d = w[3] ? b[2].bytes->data() + b[2].off : nullptr;
+                written_[path] = d ? std::vector<uint8_t>(d, d + w[3]) : std::vector<uint8_t>{};
+                io_bytes += w[3];
+                return w[3];
+            }
+            case kOpArgsCopy: {
+                if (!in_bounds(b[1], w[2], true)) return fail("cap.buffer_bounds");
+                if (w[0] >= args_.size()) return fail("cap.args_index");
+                const std::string& s = args_[size_t(w[0])];
+                const size_t n = std::min<size_t>(s.size(), size_t(w[2]));
+                if (!bytes_ok(n)) return fail("cap.quota_exceeded");
+                if (n) std::memcpy(b[1].bytes->data() + b[1].off, s.data(), n);
+                io_bytes += n;
+                return s.size();
+            }
+            default: return fail("cap.permission_denied");
+        }
+    }
+};
+
+// =====================================================================================
 // Independent interpreter of the @wave / @fn SSA semantics (the reference of the differential binding)
 // =====================================================================================
 struct IVal {
@@ -10051,6 +10828,7 @@ public:
     IrInterp(const UnitModel& M, std::vector<RegionBuf>& regs) : M_(M), regs_(regs) {}
     std::string err;
     uint64_t steps = 0;
+    CapHost* host = nullptr;  // Phase 2.4: the reference host of cap.<op>(...) / cap.watchdog_poll()
 
     // Runs @wave with the unit parameters bound in signature order (regions by index into regs_).
     std::optional<IVal> run_unit(const std::vector<IVal>& args) {
@@ -10154,6 +10932,11 @@ private:
             if (h.starts_with("call.direct(")) {  // a standalone (void) helper call: effects only
                 auto c = parse_call(h);
                 if (!c || c->args.empty() || !call_fn(c->args, F)) return St::Error;
+                continue;
+            }
+            if (h.starts_with("cap.")) {  // Phase 2.4 statement form: the u64 result is discarded
+                auto c = parse_call(h);
+                if (!c || !cap_op(F, std::string_view(c->name).substr(4), c->args)) return St::Error;
                 continue;
             }
             if (h.starts_with("wave.return(")) {
@@ -10357,6 +11140,45 @@ private:
         return it->second.u;
     }
 
+    // Phase 2.4: cap.<op>(args) on the reference host (region arguments by their base, scalars by value).
+    std::optional<uint64_t> cap_op(Frame& F, std::string_view name, const std::vector<std::string>& a0) {
+        if (!host) {
+            bad(std::format("cap.{} without a reference host", name));
+            return std::nullopt;
+        }
+        std::vector<std::string> a;
+        for (const std::string& x : a0) {
+            if (!trim(x).empty()) a.push_back(x);
+        }
+        if (name == "watchdog_poll") {
+            if (!a.empty()) {
+                bad("cap.watchdog_poll() takes no argument");
+                return std::nullopt;
+            }
+            return host->poll();
+        }
+        const uint32_t op = cap_op_id(name);
+        const std::string_view sig = cap_op_sig(op);
+        if (op == 0 || sig.size() != a.size()) {
+            bad(std::format("cap.{} is not a capability operation of the stated arity", name));
+            return std::nullopt;
+        }
+        std::array<uint64_t, 4> w{};
+        std::array<CapBuf, 4> b{};
+        for (size_t k = 0; k < sig.size(); ++k) {
+            if (sig[k] == 'u') {
+                auto v = ival(F, a[k]);
+                if (!v) return std::nullopt;
+                w[k] = *v;
+                continue;
+            }
+            RegionBuf* r = region(F, a[k]);
+            if (!r) return std::nullopt;
+            b[k] = CapBuf{int(r - regs_.data()), 0, &r->bytes, r->mut};
+        }
+        return host->io(op, w, [&](size_t k) { return b[k]; });
+    }
+
     // call.direct(fn, args...): binds the callee parameters and runs its body in a fresh frame.
     std::optional<IVal> call_fn(const std::vector<std::string>& a, Frame& F) {
         const UnitModel::Fn* fn = M_.find_fn(trim(a[0]));
@@ -10398,6 +11220,11 @@ private:
         auto puti = [&](uint64_t v) { return put(IVal{IVal::Int, trunc_to(v, bits ? bits : 64), {}, -1}); };
         const bool vec = T.starts_with("v<") || T.starts_with("mask<");
         if (op.empty()) return bad(std::format("'{}' is not a single operation", d.rhs));
+        if (op.starts_with("cap.")) {  // Phase 2.4: u64 result (cap.watchdog_poll(): bool)
+            auto r = cap_op(F, std::string_view(op).substr(4), a);
+            if (!r) return false;
+            return puti(*r);
+        }
         if (op.starts_with("const.")) {
             if (a.size() != 1) return bad("malformed const");
             if (op == "const.bool") {
@@ -10523,6 +11350,33 @@ private:
             for (int l = 0; l < 4; ++l) r.v[size_t(l)] = dbits(f(bitsd(x->v[size_t(l)]), bitsd(y->v[size_t(l)])));
             return put(r);
         }
+        // Phase 2.4 scalar binary64 / cast extensions (vsubsd-family / vandpd / bit moves; strict IEEE).
+        if ((op == "fdiv" || op == "fmin" || op == "fmax") && a.size() == 2 && !vec) {
+            auto x = val(F, a[0]), y = val(F, a[1]);
+            if (!x || !y) return false;
+            const double p = bitsd(x->u), q = bitsd(y->u);
+            // vminsd / vmaxsd semantics: the second operand is returned unless the comparison holds.
+            const double r = op == "fdiv" ? p / q : op == "fmin" ? (p < q ? p : q) : (p > q ? p : q);
+            return put(IVal{IVal::F64, dbits(r), {}, -1});
+        }
+        if ((op == "fabs" || op == "fneg" || op == "fsqrt") && a.size() == 1 && !vec) {
+            auto x = val(F, a[0]);
+            if (!x) return false;
+            const uint64_t u = x->u;
+            const uint64_t r = op == "fabs" ? (u & ~(uint64_t(1) << 63)) : op == "fneg" ? (u ^ (uint64_t(1) << 63)) : dbits(std::sqrt(bitsd(u)));
+            return put(IVal{IVal::F64, r, {}, -1});
+        }
+        if ((op == "bitcast.f64_u64" || op == "bitcast.u64_f64") && a.size() == 1) {
+            auto x = val(F, a[0]);
+            if (!x) return false;
+            if (op == "bitcast.u64_f64") return put(IVal{IVal::F64, x->u, {}, -1});
+            return puti(x->u);
+        }
+        if (op == "cast.trunc" && a.size() == 1) {
+            auto x = I(0);
+            if (!x) return false;
+            return puti(*x);  // puti truncates to the declared result width
+        }
         if (op == "ffma" && a.size() == 3) {
             auto x = val(F, a[0]), y = val(F, a[1]), z = val(F, a[2]);
             if (!x || !y || !z) return false;
@@ -10602,6 +11456,15 @@ public:
     std::string err;
     uint64_t steps = 0;
     uint64_t calls = 0;
+    // Phase 2.4: the reference host behind __jot_cap_gate (nullptr: a gate call is an error). A call to `gate` runs
+    // atomically on the host: rsp must be 16-byte aligned at the call, the gate's 48 stack bytes (return address +
+    // `sub rsp, 40` home space) must lie in the writable stack, rdx must hold &KernelCtx and ecx the CapOpId; the host
+    // reads KernelCtx::cap_args, then every Win64 volatile register is clobbered. Every 8-byte load of `wd_addr`
+    // (*KernelCtx::watchdog_flag) is one cap.watchdog_poll() of the host.
+    CapHost* host = nullptr;
+    int64_t gate = -1;
+    uint64_t ctx_addr = 0, wd_addr = 0;
+    uint64_t gate_calls = 0, trip_step = 0;  // trip_step: emulated steps at the first tripped poll (0: never)
 
     bool run(std::span<const XInst> X, uint64_t ret_sentinel, uint64_t max_steps) {
         std::map<int64_t, size_t> idx;
@@ -10620,6 +11483,11 @@ public:
                 auto it = idx.find(int64_t(ra));
                 if (it == idx.end()) return fail(at(x) + ": ret to a non-instruction address");
                 pc = it->second;
+                continue;
+            }
+            if (x.call && host && gate >= 0 && x.target == gate) {
+                if (!host_call(x)) return false;
+                ++pc;
                 continue;
             }
             if (x.call) {
@@ -10654,6 +11522,12 @@ public:
         return nullptr;
     }
     bool ld(uint64_t a, size_t n, uint64_t& v) {
+        if (host && wd_addr != 0 && a < wd_addr + 8 && wd_addr < a + n) {
+            if (a != wd_addr || n != 8) return fail(std::format("{}-byte load at 0x{:x} is not an aligned 8-byte watchdog flag read", n, a));
+            v = host->poll();
+            if (v && !trip_step) trip_step = steps;  // first tripped poll: the cancellation latency starts
+            return true;
+        }
         Seg* s = seg_of(a, n);
         if (!s) return fail(std::format("load of {} B at 0x{:x} outside every mapped region / frame", n, a));
         v = 0;
@@ -10672,6 +11546,49 @@ private:
     bool fail(std::string m) {
         if (err.empty()) err = (cur_ ? at(*cur_) + ": " : std::string{}) + std::move(m);
         return false;
+    }
+    bool host_call(const XInst& x) {
+        cur_ = &x;
+        if (g[4] % 16 != 0) return fail(std::format("call __jot_cap_gate with rsp % 16 == {} (a 16-byte-aligned call site is required)", g[4] % 16));
+        Seg* st0 = seg_of(g[4] - 48, 48);
+        if (!st0 || !st0->w || st0->region >= 0 || st0->name != "stack") {
+            return fail("the gate's 48 stack bytes (return address + 40-byte home space) leave the stack");
+        }
+        if (g[2] != ctx_addr) return fail(std::format("rdx = 0x{:x} != &KernelCtx at call __jot_cap_gate", g[2]));
+        const uint32_t op = uint32_t(g[1]);
+        std::array<uint64_t, 4> w{};
+        for (size_t k = 0; k < 4; ++k) {
+            if (!ld(ctx_addr + uint64_t(abi::kCtxCapArgsOffset) + 8 * k, 8, w[k])) return false;
+        }
+        // the gate's frame: return address, then the dispatcher's home space (scribbled)
+        const uint64_t ra = uint64_t(x.offset + x.length);
+        std::memcpy(st0->b.data() + (g[4] - 8 - st0->base), &ra, 8);
+        for (uint64_t k = 0; k < 40; ++k) st0->b[size_t(g[4] - 48 - st0->base + k)] = uint8_t(0xA5 ^ k);
+        g[0] = host->io(op, w, [&](size_t k) -> CapBuf {
+            for (Seg& s : segs) {
+                if (s.region >= 0 && w[k] >= s.base && w[k] - s.base <= s.b.size()) return CapBuf{s.region, w[k] - s.base, &s.b, s.w};
+            }
+            return CapBuf{};
+        });
+        ++gate_calls;
+        // Win64 volatile state after the call: rcx, rdx, r8..r11, xmm0..xmm5, every upper ymm lane and the flags
+        uint64_t z = 0x9E3779B97F4A7C15ull ^ (gate_calls * 0xBF58476D1CE4E5B9ull) ^ g[0];
+        auto poison = [&] {
+            z ^= z << 13;
+            z ^= z >> 7;
+            z ^= z << 17;
+            return z;
+        };
+        for (int r : {1, 2, 8, 9, 10, 11}) g[size_t(r)] = poison();
+        for (size_t r = 0; r < 16; ++r) {
+            for (size_t l = r < 6 ? 0 : 2; l < 4; ++l) y[r][l] = poison();
+        }
+        const uint64_t f = poison();
+        cf = f & 1;
+        zf = (f >> 1) & 1;
+        sf = (f >> 2) & 1;
+        of = (f >> 3) & 1;
+        return true;
     }
     bool cond(int cc) const {
         switch (cc) {
@@ -11120,6 +12037,27 @@ private:
                 put(x.reg, r, L);
                 return true;
             }
+            // Phase 2.4: vucomisd / vcomisd (flags only; unordered -> ZF = CF = 1), scalar vsqrtsd / vminsd / vmaxsd.
+            if ((o == 0x2E || o == 0x2F) && x.pp == 1) {
+                Y b;
+                if (!vld(x, 8, b)) return false;
+                const double p = bitsd(y[size_t(x.reg)][0]), q = bitsd(b[0]);
+                const bool un = std::isnan(p) || std::isnan(q);
+                zf = un || p == q;
+                cf = un || p < q;
+                sf = of = false;
+                return true;
+            }
+            if ((o == 0x51 || o == 0x5D || o == 0x5F) && x.pp == 3) {
+                Y b;
+                if (!vld(x, 8, b)) return false;
+                Y a = y[size_t(x.vvvv)];
+                const double p = bitsd(a[0]), q = bitsd(b[0]);
+                // vminsd / vmaxsd return the second (source) operand unless the strict comparison holds.
+                a[0] = o == 0x51 ? dbits(std::sqrt(q)) : o == 0x5D ? (p < q ? a[0] : b[0]) : (p > q ? a[0] : b[0]);
+                put(x.reg, a, false);
+                return true;
+            }
             return fail(std::format("VEX map1 '{}' (opc {:02X} pp {}) outside the emulated subset", x.mnemonic, o, x.pp));
         }
         if (x.map == 2) {
@@ -11321,7 +12259,30 @@ inline void fill_region(const UnitModel& M, RegionBuf& r, uint64_t count, int mo
 
 struct DiffStats {
     uint64_t runs = 0, emu_steps = 0, calls = 0, ir_steps = 0, oracle_checks = 0, de_paths = 0, nonzero_regions = 0;
+    // Phase 2.4: reference-host runs (gate calls, polls, failing operations, tripped watchdog runs, worst latency)
+    uint64_t gate_calls = 0, polls = 0, cap_fails = 0, trips = 0, trip_latency_max = 0, stdout_bytes = 0;
+    std::array<uint64_t, 8> ok_by_op{}, fail_by_op{};
 };
+
+// Phase 2.4: u64 parameters a capability unit uses as a region extent (cap_fs_checksum: PathLen) or as a wave.while
+// step budget (watchdog_converge_f64: max_iter). The differential corpus draws them small (an extent must be allocated,
+// a budget must end); every other parameter keeps the Phase 2.2 corpus.
+struct CapParamRoles {
+    std::vector<bool> extent, budget;
+};
+inline CapParamRoles cap_param_roles(const UnitModel& M) {
+    CapParamRoles r{std::vector<bool>(M.params.size(), false), std::vector<bool>(M.params.size(), false)};
+    if (!M.phase24()) return r;
+    for (size_t pi = 0; pi < M.params.size(); ++pi) {
+        const Param& p = M.params[pi];
+        if (p.region || !p.u64 || int(pi) == M.trip) continue;
+        for (const Param& q : M.params) r.extent[pi] = r.extent[pi] || (q.region && trim(q.size_expr) == p.name);
+        walk(M.wave->body, [&](const Stmt& s, size_t) {
+            if (s.head.starts_with("proof.terminates(") && s.head.find("max_steps = " + p.name + ")") != std::string::npos) r.budget[pi] = true;
+        });
+    }
+    return r;
+}
 
 // The lower-bound search contract (sorted_ascending(A) implies ...) instantiated with this unit's names.
 struct SearchContract {
@@ -11412,11 +12373,13 @@ inline void differential(const UnitModel& M, std::span<const XInst> X0, TierRepo
         if (!is_signed_t(ty) && d == 4) v = 3;
         return trunc_to(v, bits);
     };
+    const CapParamRoles roles = cap_param_roles(M);
+    const bool p24 = M.phase24();
     std::vector<Slot> slots;
     for (size_t pi = 0; pi < M.params.size(); ++pi) {
         const Param& p = M.params[pi];
         if (!p.region) {
-            if (int(pi) != M.trip && !p.fp() && int_bits(p.type)) slots.push_back(Slot{int(pi), 0, 8, p.type});
+            if (int(pi) != M.trip && !p.fp() && int_bits(p.type) && !roles.extent[pi] && !roles.budget[pi]) slots.push_back(Slot{int(pi), 0, 8, p.type});
             continue;
         }
         auto cnt = eval_extent(M, p.size_expr, 1);
@@ -11443,10 +12406,15 @@ inline void differential(const UnitModel& M, std::span<const XInst> X0, TierRepo
             std::vector<uint64_t> argv(M.params.size(), 0);
             std::vector<int> region_of(M.params.size(), -1);
             bool ok = true;
+            for (size_t pi = 0; pi < M.params.size(); ++pi) {  // Phase 2.4: small extent / budget parameters first
+                if (roles.extent[pi]) argv[pi] = rep % 7 == 6 ? 0 : g.below(24);
+                if (roles.budget[pi]) argv[pi] = rep % 5 == 4 ? special_int(g, 64, false) : g.below(20);
+            }
             for (size_t pi = 0; pi < M.params.size() && ok; ++pi) {
                 const Param& p = M.params[pi];
                 if (!p.region) continue;
-                auto cnt = eval_extent(M, p.size_expr, n);
+                std::optional<uint64_t> cnt = eval_extent(M, p.size_expr, n);
+                if (const int xi = M.param_index(trim(p.size_expr)); xi >= 0 && roles.extent[size_t(xi)]) cnt = argv[size_t(xi)];
                 if (!cnt || *cnt > 4096) {
                     fail(R, "tier1.p22_mc_binding", p.name, std::format("region extent '{}' is not evaluable at N = {}", p.size_expr, n));
                     return;
@@ -11457,12 +12425,16 @@ inline void differential(const UnitModel& M, std::span<const XInst> X0, TierRepo
                 rb.mut = p.mut;
                 rb.elem = p.elem;
                 fill_region(M, rb, *cnt, SC.region == int(pi) ? (rep % 2 ? 2 : mode) : mode, g);
+                if (p24 && !p.mut && rb.es == 1 && rep % 2 == 0) {  // Phase 2.4: plausible sandbox paths / text on even runs
+                    static constexpr std::string_view kPathChars = "abcdefghijklmnopqrstuvwxyz0123456789_.-/";
+                    for (uint8_t& c : rb.bytes) c = uint8_t(kPathChars[size_t(g.below(rep % 4 == 0 ? 36 : kPathChars.size()))]);
+                }
                 region_of[pi] = int(regs.size());
                 regs.push_back(std::move(rb));
             }
             for (size_t pi = 0; pi < M.params.size(); ++pi) {
                 const Param& p = M.params[pi];
-                if (p.region) continue;
+                if (p.region || roles.extent[pi] || roles.budget[pi]) continue;
                 if (int(pi) == M.trip) {
                     argv[pi] = n;
                     continue;
@@ -11500,9 +12472,23 @@ inline void differential(const UnitModel& M, std::span<const XInst> X0, TierRepo
                 ++enum_runs;
             }
             const bool sorted_run = SC.region >= 0 && region_of[size_t(SC.region)] >= 0 && rep % 2 == 1;
+            // ---- Phase 2.4: two identical reference hosts (one per side) --------------------------------
+            std::optional<CapHost> host_ir, host_mc;
+            if (p24) {
+                CapHost h(g.next(), M.ir_caps);
+                if (M.n_polls && rep % 3 != 0) h.trip_after = rep % 3 == 1 ? g.below(8) : g.below(512);
+                if (M.n_polls && h.trip_after == UINT64_MAX && std::ranges::any_of(roles.budget, [](bool b) { return b; })) {
+                    h.trip_after = 1u << 10;  // a huge step budget: the watchdog ends the run (both sides alike)
+                }
+                if (rep % 9 == 8) h.max_ops = g.below(3);
+                if (rep % 11 == 10) h.max_bytes = g.below(24);
+                host_ir.emplace(h);
+                host_mc.emplace(h);
+            }
             // ---- reference: the IR interpreter ---------------------------------------------------------
             std::vector<RegionBuf> iregs = regs;
             IrInterp I(M, iregs);
+            if (host_ir) I.host = &*host_ir;
             std::vector<IVal> iargs;
             for (size_t pi = 0; pi < M.params.size(); ++pi) {
                 IVal v;
@@ -11540,6 +12526,16 @@ inline void differential(const UnitModel& M, std::span<const XInst> X0, TierRepo
             E.segs.push_back(std::move(ctx));
             E.segs.push_back(std::move(ro));
             for (size_t k = 0; k < regs.size(); ++k) E.segs.push_back(Emu::Seg{regs[k].name, base[k], regs[k].bytes, regs[k].mut, int(k)});
+            if (host_mc) {  // Phase 2.4: the gate runs on the host; KernelCtx::watchdog_flag -> a read-only flag word
+                constexpr uint64_t kWdBase = 0x4000'0000ull;
+                E.host = &*host_mc;
+                E.gate = M.cap_gate ? int64_t(M.cap_gate_off) : -1;
+                E.ctx_addr = kCtxBase;
+                E.wd_addr = kWdBase;
+                E.segs.push_back(Emu::Seg{"watchdog_flag", kWdBase, std::vector<uint8_t>(8, 0), false, -1});
+                std::memcpy(E.segs[1].b.data() + abi::kCtxWatchdogFlagOffset, &kWdBase, 8);
+                E.segs[1].w = M.cap_gate;  // KernelCtx stays read-only for the unit, except cap_args (checked by Tiers 2 / 3)
+            }
             for (int r = 0; r < 16; ++r) E.g[size_t(r)] = 0x5A5A'0000'0000'0000ull ^ (uint64_t(r) * 0x0101'0101'0101ull) ^ g.next();
             for (auto& y : E.y) {
                 for (auto& q : y) q = g.next();
@@ -11578,6 +12574,47 @@ inline void differential(const UnitModel& M, std::span<const XInst> X0, TierRepo
                 if (regs[k].mut && mb != regs[k].bytes) ++S.nonzero_regions;
             }
             if (why.empty() && E.g[4] != rsp0 + 8) why = std::format("rsp after ret is entry{:+}", int64_t(E.g[4] - rsp0));
+            if (host_ir && why.empty()) {  // Phase 2.4: the same host interaction on both sides
+                const CapHost &hi = *host_ir, &hm = *host_mc;
+                if (hi.trace != hm.trace) {
+                    size_t d = 0;
+                    while (d < hi.trace.size() && d < hm.trace.size() && hi.trace[d] == hm.trace[d]) ++d;
+                    why = std::format("capability operation {} differs from the @wave semantics: machine '{}' vs @wave '{}'", d,
+                                      d < hm.trace.size() ? hm.trace[d] : std::string("<none>"), d < hi.trace.size() ? hi.trace[d] : std::string("<none>"));
+                } else if (hi.out != hm.out) {
+                    why = "captured stdout differs from the @wave semantics";
+                } else if (hi.polls != hm.polls) {
+                    why = std::format("{} cap.watchdog_poll() reads of the machine code != {} @wave polls", hm.polls, hi.polls);
+                }
+                const auto& ctxb = E.segs[1].b;
+                for (size_t k = 0; k < ctxb.size() && why.empty(); ++k) {
+                    const bool cap_args = k >= size_t(abi::kCtxCapArgsOffset) && k < size_t(abi::kCtxCapArgsOffset) + 32;
+                    uint8_t want = 0;
+                    if (k < 8) want = uint8_t(robase >> (8 * k));
+                    else if (k >= size_t(abi::kCtxArgOffset) && k < size_t(abi::kCtxArgOffset) + 8 * M.params.size()) {
+                        const size_t pi = (k - size_t(abi::kCtxArgOffset)) / 8;
+                        const uint64_t v = region_of[pi] >= 0 ? base[size_t(region_of[pi])] : argv[pi];
+                        want = uint8_t(v >> (8 * ((k - size_t(abi::kCtxArgOffset)) % 8)));
+                    } else if (k >= size_t(abi::kCtxWatchdogFlagOffset) && k < size_t(abi::kCtxWatchdogFlagOffset) + 8) {
+                        want = uint8_t(uint64_t(0x4000'0000ull) >> (8 * (k - size_t(abi::kCtxWatchdogFlagOffset))));
+                    }
+                    if (!cap_args && ctxb[k] != want) why = std::format("KernelCtx byte {} modified (only cap_args[0..3] at +80..+111 is writable)", k);
+                }
+                if (why.empty()) {
+                    S.gate_calls += E.gate_calls;
+                    S.polls += hm.polls;
+                    S.cap_fails += hm.fails;
+                    S.stdout_bytes += hm.out.size();
+                    for (size_t k = 0; k < 8; ++k) {
+                        S.ok_by_op[k] += hm.ok_by_op[k];
+                        S.fail_by_op[k] += hm.fail_by_op[k];
+                    }
+                    if (E.trip_step) {
+                        ++S.trips;
+                        S.trip_latency_max = std::max(S.trip_latency_max, E.steps - E.trip_step);
+                    }
+                }
+            }
             for (int r : {3, 5, 6, 7, 12, 13, 14, 15}) {
                 if (why.empty() && E.g[size_t(r)] != g0[size_t(r)]) why = std::format("non-volatile {} not restored", reg_name(r));
             }
@@ -11623,6 +12660,21 @@ inline void differential(const UnitModel& M, std::span<const XInst> X0, TierRepo
                                        S.runs, S.calls, S.emu_steps, enum_runs, slots.size(), exhaustive ? " (exhaustive)" : " (sampled)",
                                        S.oracle_checks ? std::format("; search contract evaluated on {} sorted runs", S.oracle_checks) : ""));
         ++R.obligations;
+        if (p24) {
+            std::string ops;
+            for (uint32_t op = kCapOpMin; op <= kCapOpMax; ++op) {
+                if (S.ok_by_op[op] + S.fail_by_op[op]) ops += std::format(" {}={}ok/{}fail", cap_op_name(op), S.ok_by_op[op], S.fail_by_op[op]);
+            }
+            R.proofs.push_back(std::format("Phase 2.4 reference-host binding: {} `call __jot_cap_gate` executed atomically on a deterministic host "
+                                           "(rsp 16-byte aligned, 48 B gate frame on the stack, rdx == &KernelCtx, args from cap_args) and "
+                                           "{} cap.watchdog_poll() flag loads; operation trace (op id, region+offset, length, result), {} B of "
+                                           "captured stdout and the poll count == @wave semantics on every run; KernelCtx untouched outside "
+                                           "cap_args;{} ({} failing operations: permission / bounds / quota / sandbox / io); {} watchdog-tripped "
+                                           "runs, worst cancellation latency {} instructions after the first tripped poll",
+                                           S.gate_calls, S.polls, S.stdout_bytes, ops.empty() ? std::string(" no I/O operation") : ops, S.cap_fails,
+                                           S.trips, S.trip_latency_max));
+            ++R.obligations;
+        }
     }
 }
 
@@ -11747,7 +12799,9 @@ inline void wf_body(const UnitModel& M, const std::vector<Param>& params, const 
                     fail(R, "tier1.p22_while", where, std::format("'{}': iter / yield / result arity disagree", h));
                 }
                 for (size_t k = 0; k < ch.iters.size(); ++k) {
-                    if (!int_bits(ty(ch.iters[k].second))) {
+                    // Phase 2.4: a capability unit may carry binary64 loop state (e.g. a Newton iterate) through a wave.while.
+                    const std::string it_ty = ty(ch.iters[k].second);
+                    if (!int_bits(it_ty) && !(M.phase24() && it_ty == "f64")) {
                         fail(R, "tier1.p22_while", where, std::format("'{}': iter {} is not an integer value", h, ch.iters[k].first));
                     }
                 }
@@ -12149,7 +13203,7 @@ inline void tier1_dispatch(const UnitModel& M, std::span<const XInst> X0, TierRe
             }
             std::vector<std::string> mc;
             for (const XInst& x : spans[si].X) {
-                if (!x.call) continue;
+                if (!x.call || (M.cap_gate && x.target == int64_t(M.cap_gate_off))) continue;  // Phase 2.4 gate calls: hv::p24
                 std::string tgt = "?";
                 for (const SpanView& t : spans) {
                     if (int64_t(t.offset) == x.target) tgt = t.name;
@@ -12407,6 +13461,8 @@ public:
     std::vector<AccessLog> log;
     uint64_t sat_calls = 0;
     bool failed = false;
+    // Phase 2.4: capability operations walked (buffer / length pairs proven inside their regions) and polls
+    size_t cap_ops = 0, cap_buffers = 0, cap_buffers_proven = 0, cap_polls = 0;
 
     void run() {
         Frame F;
@@ -12719,6 +13775,10 @@ private:
                 access(F, h, c->args[0], c->args[1], 1, true);
                 continue;
             }
+            if (h.starts_with("cap.")) {  // Phase 2.4 statement form (result discarded)
+                if (auto c = parse_call(h)) cap_io(F, h, std::string_view(c->name).substr(4), c->args);
+                continue;
+            }
             if (auto c = parse_call(h, true); c && c->name == "struct.store_field" && c->args.size() == 4) {
                 access(F, h, c->args[0], c->args[1], 1, true);
                 field_check(F, h, c->args[0], c->args[2]);
@@ -12915,6 +13975,63 @@ private:
         }
     }
 
+    // Phase 2.4: cap.<op>(...). Every (buffer, length) pair handed to the host lies inside the buffer's region, proven
+    // bit-precisely under the path condition (UNSAT of len > |R| * es, with |R| * es not wrapping); a written buffer must
+    // be a region_mut. The result is a fresh u64 constrained by the dispatcher contract (stdio_read / fs_read: u64_max or
+    // at most the capacity); cap.watchdog_poll() is a fresh bool (any interleaving of the supervisor thread).
+    SymV cap_io(Frame& F, const std::string& head, std::string_view name, const std::vector<std::string>& a0) {
+        std::vector<std::string> a;
+        for (const std::string& x : a0) {
+            if (!trim(x).empty()) a.push_back(x);
+        }
+        if (name == "watchdog_poll") {
+            ++cap_polls;
+            return bvs(fresh("cap.watchdog_poll", "bool"));
+        }
+        ++cap_ops;
+        const uint32_t op = cap_op_id(name);
+        const std::string_view sig = cap_op_sig(op);
+        if (op == 0 || sig.size() != a.size()) {
+            if (emit_) {
+                failed = true;
+                fail(R_, "tier2.p24_cap_args", head, std::format("cap.{} is not a capability operation of the stated arity", name));
+            }
+            return SymV{};
+        }
+        std::optional<bv::BV> read_cap;
+        for (size_t k = 0; k < sig.size(); ++k) {
+            if (sig[k] == 'u') continue;
+            SymRegion* r = region(F, a[k]);
+            SymV len = k + 1 < a.size() ? val(F, a[k + 1]) : SymV{};
+            ++cap_buffers;
+            if (!r || len.k != SymV::Bv) {
+                if (emit_) {
+                    failed = true;
+                    fail(R_, "tier2.p24_cap_bounds", head, std::format("argument {} is not a region with a tracked u64 length", k));
+                }
+                continue;
+            }
+            if (sig[k] == 'W' && !r->mut && emit_) {
+                failed = true;
+                fail(R_, "tier2.p24_cap_bounds", head, std::format("the host writes {} but it is a read-only region", r->name));
+            }
+            const uint64_t es = std::max<uint32_t>(r->es, 1);
+            const bv::BV bytes = es == 1 ? r->size : S.mul_const(r->size, es);
+            bv::ALit c = S.ule(len.b, bytes);
+            if (es > 1) c = S.g.and_(c, S.ule(r->size, c64(UINT64_MAX / es)));
+            const size_t before = proven;
+            const bool emitting = emit_;
+            oblige(c, std::format("'{}': length {} <= |{}| bytes", head, trim(a[k + 1]), r->name));
+            if (emitting) cap_buffers_proven += proven > before;
+            if (sig[k] == 'W') read_cap = len.b;
+        }
+        bv::BV res = fresh(std::format("cap.{}", name), "u64");
+        if ((op == kOpStdioRead || op == kOpFsRead) && read_cap) {
+            path_.push_back(S.g.or_(S.eq(res, c64(~uint64_t(0))), S.ule(res, *read_cap)));
+        }
+        return bvs(res);
+    }
+
     void field_check(Frame& F, const std::string& head, std::string_view rtok, std::string_view field) {
         SymRegion* r = region(F, rtok);
         if (!r) return;
@@ -13054,6 +14171,11 @@ private:
             access(F, head, a[0], a[1], 1, false);
             field_check(F, head, a[0], a[2]);
             put(typed_fresh(d.lhs, T));
+            return;
+        }
+        if (op.starts_with("cap.")) {  // Phase 2.4
+            SymV r = cap_io(F, head, std::string_view(op).substr(4), a);
+            put(r.k == SymV::Bv ? bvs(canon(r.b, T)) : typed_fresh(d.lhs, T));
             return;
         }
         if (op == "call.direct" && !a.empty()) {
@@ -13325,6 +14447,7 @@ inline void tier2_machine(const UnitModel& M, std::span<const XInst> X0, TierRep
                 prove(S.eq(S.and_(fbase, c64(15)), c64(0)), {abi_align}, "tier2.p22_call_align", at(x), "call site: rsp == 0 (mod 16)");
                 bool lands = false;
                 for (size_t j = 1; j < spans.size(); ++j) lands = lands || x.target == int64_t(spans[j].offset);
+                lands = lands || (M.cap_gate && x.target == int64_t(M.cap_gate_off));  // Phase 2.4: the sealed __jot_cap_gate
                 prove(lands ? bv::kTrue : bv::kFalse, {}, "tier2.p22_call_target", at(x), std::format("E8 target 0x{:x} == a helper span entry", x.target));
                 continue;
             }
@@ -13376,6 +14499,14 @@ inline void tier2(const UnitModel& M, std::span<const XInst> X0, TierReport& R, 
                                        "{} wave.while bounded by the hardware step budget alone ({} SAT obligations, {} solver calls)",
                                        W.accesses, W.calls, W.ranked, W.invariants, W.budgets, W.bounded, W.proven, W.sat_calls));
         ++R.obligations;
+        if (M.phase24()) {
+            R.proofs.push_back(std::format("Phase 2.4 capability buffers: {} cap.<io op>(...) walked, {}/{} (buffer, length) pairs proven "
+                                           "len <= |region| bytes bit-precisely (UNSAT of the negation under the path condition; written "
+                                           "buffers are region_mut); results constrained by the dispatcher contract; {} cap.watchdog_poll() "
+                                           "modeled as unconstrained bools",
+                                           W.cap_ops, W.cap_buffers_proven, W.cap_buffers, W.cap_polls));
+            ++R.obligations;
+        }
     }
     tier2_machine(M, X0, R);
 }
@@ -13673,6 +14804,36 @@ inline void tier3(const UnitModel& M, std::span<const XInst> X0, TierReport& R) 
     for (const UnitModel::Fn& f : M.fns) collect(f.dir->body, f.name + ".");
     std::ranges::sort(ir_budgets);
     std::ranges::sort(mc_budgets);
+    if (M.phase24() && ir_budgets != mc_budgets) {
+        // Phase 2.4 capability units: a constant-trip wave.for (e.g. the le64 byte-store loop `0 to 8 step 1`) may lower to a
+        // countdown `mov r, K; ...; dec r; jnz` counter. Such counters are ranked as wave.for trips by the generic Tier 3; they
+        // are matched (as a multiset) against the IR's constant wave.for trip counts and removed before the budget comparison.
+        std::vector<uint64_t> for_trips;
+        auto fors = [&](const std::vector<Stmt>& b) {
+            walk(b, [&](const Stmt& s, size_t) {
+                if (!s.head.starts_with("wave.for ")) return;
+                const auto L = parse_loop(s.head);
+                if (!L) return;
+                const auto lo = parse_lit(trim(L->lb)), hi = parse_lit(trim(L->ub)), st = parse_lit(trim(L->step));
+                if (lo && hi && st && *st == 1 && *hi > *lo) for_trips.push_back(*hi - *lo);
+            });
+        };
+        fors(M.wave->body);
+        for (const UnitModel::Fn& f : M.fns) fors(f.dir->body);
+        std::vector<uint64_t> rest;
+        std::vector<uint64_t> want = ir_budgets;
+        for (const uint64_t k : mc_budgets) {
+            if (auto w = std::ranges::find(want, k); w != want.end()) {
+                want.erase(w);
+                rest.push_back(k);
+            } else if (auto t = std::ranges::find(for_trips, k); t != for_trips.end()) {
+                for_trips.erase(t);
+            } else {
+                rest.push_back(k);
+            }
+        }
+        mc_budgets = std::move(rest);
+    }
     if (ir_budgets != mc_budgets) {
         fail(R, "tier3.p22_budget", "machine code", std::format("{} constant hardware step-budget loops for {} constant wave.while budgets "
                                                                 "(budgets must match proof.terminates(max_steps))",
@@ -13782,6 +14943,7 @@ using p22::IVal;
 using p22::RegionBuf;
 using p22::Rng;
 using p22::trunc_to;
+using p22::CapHost;
 
 inline std::string at(const XInst& x) { return std::format("pc=0x{:04x}", x.offset); }
 inline bool is_lea(const XInst& x) { return !x.vex && !x.two_byte && x.op == 0x8D && x.mem; }
@@ -14001,11 +15163,13 @@ struct MRun {
     bool ok = false;
     std::string err;
     uint64_t ret = 0, steps = 0, calls = 0;
+    uint64_t gate_calls = 0, trip_step = 0;  // Phase 2.4 (host runs)
     std::vector<std::vector<uint8_t>> bytes;  // per region, after the run
 };
 // Executes the whole buffer on the concrete emulator under the generic KernelCtx ABI (abi.reg_graph registers + r9 ctx),
 // with randomized volatile / non-volatile state; checks rsp, rbx/rbp/rsi/rdi/r12..r15 and xmm6..xmm15 restoration.
-inline MRun run_machine(const UnitModel& M, std::span<const XInst> A, const Inputs& in, Rng& g, uint64_t max_steps = 40'000'000) {
+inline MRun run_machine(const UnitModel& M, std::span<const XInst> A, const Inputs& in, Rng& g, uint64_t max_steps = 40'000'000,
+                        CapHost* host = nullptr) {
     constexpr uint64_t kSentinel = 0x0000'7FFE'DEAD'0000ull;
     constexpr uint64_t kStackBase = 0x7000'0000ull, kCtxBase = 0x6000'0000ull, kRoBase = 0x5000'0000ull;
     constexpr size_t kStackBytes = 0x4000;
@@ -14027,6 +15191,16 @@ inline MRun run_machine(const UnitModel& M, std::span<const XInst> A, const Inpu
     E.segs.push_back(std::move(ctx));
     E.segs.push_back(std::move(ro));
     for (size_t k = 0; k < in.regs.size(); ++k) E.segs.push_back(Emu::Seg{in.regs[k].name, base[k], in.regs[k].bytes, in.regs[k].mut, int(k)});
+    if (host) {  // Phase 2.4: the reference host behind the gate and the watchdog flag (as in the p22 differential)
+        constexpr uint64_t kWdBase = 0x4000'0000ull;
+        E.host = host;
+        E.gate = M.cap_gate ? int64_t(M.cap_gate_off) : -1;
+        E.ctx_addr = kCtxBase;
+        E.wd_addr = kWdBase;
+        E.segs.push_back(Emu::Seg{"watchdog_flag", kWdBase, std::vector<uint8_t>(8, 0), false, -1});
+        std::memcpy(E.segs[1].b.data() + abi::kCtxWatchdogFlagOffset, &kWdBase, 8);
+        E.segs[1].w = M.cap_gate;
+    }
     for (int r = 0; r < 16; ++r) E.g[size_t(r)] = 0x5A5A'0000'0000'0000ull ^ (uint64_t(r) * 0x0101'0101'0101ull) ^ g.next();
     for (auto& yv : E.y) {
         for (auto& q : yv) q = g.next();
@@ -14048,6 +15222,8 @@ inline MRun run_machine(const UnitModel& M, std::span<const XInst> A, const Inpu
     }
     out.steps = E.steps;
     out.calls = E.calls;
+    out.gate_calls = E.gate_calls;
+    out.trip_step = E.trip_step;
     out.ret = E.g[0];
     for (size_t k = 0; k < in.regs.size(); ++k) out.bytes.push_back(E.segs[3 + k].b);
     if (E.g[4] != rsp0 + 8) {
@@ -15348,6 +16524,537 @@ inline void tier3(const UnitModel& M, std::span<const XInst> X0, TierReport& R) 
 }  // namespace p23
 }  // namespace hv
 
+// =====================================================================================
+// Phase 2.4 (schema JOT-HYBRID/8): capability-gated I/O (@cap.grant, the sealed __jot_cap_gate) and cooperative
+// watchdog polling (cap.watchdog_poll()). preconditions() splits the gate span (5 instructions + the 8-byte read-only
+// pointer slot, never decoded as code) off the listing; the generic tiers reason about the unit's own code, with every
+// `call __jot_cap_gate` executed on the reference host (p22 differential, Tier 1) or the abstract host (TripRun,
+// Tier 3) and every cap.<op> walked symbolically (SymWalk, Tier 2). Dedicated obligations (namespace hv::p24):
+//   * Tier 1: grant binding (IR == certificate), capability subsets (IR used <= granted, machine used == IR used I/O),
+//     pure-unit isolation (@cap.grant(none): no gate, no polls, no watchdog, no capability-block access), cap.<op>
+//     argument types / region mutability / result types, watchdog exit semantics (every poll flows into the wave.cond
+//     of its wave.while), and the machine binding of every gate call site (exactly `mov ecx, <CapOpId>` before the E8,
+//     its cap_args stores and rdx = &KernelCtx in the same straight-line block, machine op ids == IR op ids) and of
+//     every poll (canonical `mov r, [ctx + 64] ; mov r, [r] ; test r, r ; setnz ; movzx`).
+//   * Tier 2: per gate call site, (required_cap_bit(op) & ~granted) != 0 is UNSAT for the symbolic op id bound to the
+//     decoded `mov ecx` immediate (with 1 <= op <= 6); every KernelCtx store lies inside cap_args [ctx + 80, ctx + 112)
+//     and never overlaps the watchdog flag pointer [ctx + 64, ctx + 72) (UNSAT for a symbolic ctx); no store is based
+//     on a register holding the flag pointer (the flag word is only ever read).
+//   * Tier 3: the canonical 24-byte gate (the hybrid verifier's own byte copy, 64-byte aligned, ending the buffer, its
+//     `call [rip + 6]` landing exactly on the zero slot, the slot outside every decoded instruction), call-graph
+//     accounting (+48 B per gate call: return address + 40 B home space == the certificate's depth / worst-case stack),
+//     every poll inside a ranked hardware step-budget loop, and a measured cancellation latency: emulator runs with a
+//     never-ending workload (u64_max step budgets) and the watchdog tripped at several poll indices must reach the
+//     canonical epilogue (rsp and Win64 non-volatiles restored) within kMaxTripLatency instructions.
+namespace hv {
+namespace p24 {
+
+using p22::CapHost;
+using p22::Rng;
+
+inline std::string at(const XInst& x) { return std::format("pc=0x{:04x}", x.offset); }
+inline bool legacy(const XInst& x) { return !x.vex && !x.two_byte; }
+inline bool is_gate_call(const UnitModel& M, const XInst& x) { return x.call && M.cap_gate && x.target == int64_t(M.cap_gate_off); }
+inline std::optional<uint32_t> mov_ecx_imm(const XInst& x) {  // B9 id (no prefix): mov ecx, imm32
+    if (legacy(x) && x.op == 0xB9 && !x.rex && x.has_imm && x.length == 5) return uint32_t(x.imm);
+    return std::nullopt;
+}
+inline constexpr uint64_t kMaxTripLatency = 256;  // instructions from the first tripped poll to the unit's ret
+
+// GPRs holding &KernelCtx: the abi.reg_graph ctx register and its callee-saved prologue copies.
+inline uint16_t ctx_regs(const UnitModel& M, std::span<const XInst> X) {
+    uint16_t m = ctx_alias_regs(M, X);
+    for (const auto& [name, reg] : M.reg_in) {
+        if (name == "ctx") m = uint16_t(m | (1u << reg));
+    }
+    return m;
+}
+inline bool ctx_based(const XInst& x, uint16_t ctx) { return x.mem && x.m.base >= 0 && x.m.index < 0 && !x.m.vsib && ((ctx >> x.m.base) & 1u); }
+inline bool is_store(const XInst& x) {
+    if (!x.mem) return false;
+    if (x.vex) return x.map == 1 && (x.opc == 0x11 || x.opc == 0x29 || x.opc == 0x2B || x.opc == 0x7E || x.opc == 0x7F || x.opc == 0xD6 || x.opc == 0xE7);
+    if (x.two_byte) return false;
+    return x.op == 0x88 || x.op == 0x89 || x.op == 0xC6 || x.op == 0xC7;
+}
+
+struct PollSite {
+    size_t load = 0, deref = 0;  // instruction indices: mov p, [ctx + 64] ; mov v, [p]
+};
+// Canonical polls: mov p, [ctx + 64] ; mov v, [p] ; test v, v ; setnz v8 ; movzx v, v8 (straight line).
+inline std::vector<PollSite> poll_sites(std::span<const XInst> X, uint16_t ctx, std::vector<std::string>& bad) {
+    std::vector<PollSite> out;
+    for (size_t i = 0; i < X.size(); ++i) {
+        const XInst& x = X[i];
+        if (!ctx_based(x, ctx) || x.m.disp + int64_t(p22::access_width(x)) <= abi::kCtxWatchdogFlagOffset ||
+            x.m.disp >= abi::kCtxWatchdogFlagOffset + 8) {
+            continue;
+        }
+        const bool load = legacy(x) && x.op == 0x8B && x.W && x.m.disp == abi::kCtxWatchdogFlagOffset;
+        if (!load) {
+            bad.push_back(std::format("{}: access to KernelCtx::watchdog_flag other than an 8-byte `mov r64, [ctx + 64]`", at(x)));
+            continue;
+        }
+        const int p = x.reg;
+        const bool ok = i + 4 < X.size() && legacy(X[i + 1]) && X[i + 1].op == 0x8B && X[i + 1].W && X[i + 1].mem && X[i + 1].m.base == p &&
+                        X[i + 1].m.index < 0 && X[i + 1].m.disp == 0 && legacy(X[i + 2]) && X[i + 2].op == 0x85 && !X[i + 2].mem &&
+                        X[i + 2].reg == X[i + 1].reg && X[i + 2].rm == X[i + 1].reg && !X[i + 3].vex && X[i + 3].two_byte &&
+                        X[i + 3].op2 == 0x95 && !X[i + 4].vex && X[i + 4].two_byte && X[i + 4].op2 == 0xB6;
+        if (!ok) {
+            bad.push_back(std::format("{}: the watchdog flag pointer is not consumed by the canonical poll `mov v, [p] ; test v, v ; setnz ; movzx`",
+                                      at(x)));
+            continue;
+        }
+        out.push_back(PollSite{i, i + 1});
+    }
+    return out;
+}
+
+struct GateSite {
+    size_t call = 0;
+    uint32_t op = 0;
+    std::set<int64_t> stores;  // cap_args displacements stored in the call's straight-line block
+    bool rdx_ctx = false;
+};
+inline std::vector<GateSite> gate_sites(const UnitModel& M, std::span<const XInst> X, uint16_t ctx, std::vector<std::string>& bad) {
+    std::set<int64_t> targets;
+    for (const XInst& x : X) {
+        if (x.flow == Flow::Jcc || x.flow == Flow::Jmp) targets.insert(x.target);
+    }
+    std::vector<GateSite> out;
+    for (size_t i = 0; i < X.size(); ++i) {
+        if (!is_gate_call(M, X[i])) continue;
+        GateSite g;
+        g.call = i;
+        const auto op = i > 0 ? mov_ecx_imm(X[i - 1]) : std::nullopt;
+        if (!op || X[i - 1].offset + X[i - 1].length != X[i].offset || targets.count(int64_t(X[i].offset))) {
+            bad.push_back(std::format("{}: call __jot_cap_gate is not immediately preceded by `mov ecx, <CapOpId>` (or a branch lands on the call)",
+                                      at(X[i])));
+            continue;
+        }
+        g.op = *op;
+        // walk back through the straight-line block: cap_args stores and rdx = &KernelCtx
+        for (size_t j = i - 1; j-- > 0;) {
+            const XInst& y = X[j];
+            if (y.flow != Flow::Seq || y.call || targets.count(int64_t(X[j + 1].offset))) break;
+            if (is_store(y) && ctx_based(y, ctx) && legacy(y) && y.op == 0x89 && y.W) g.stores.insert(y.m.disp);
+            const bool mov_rdx = legacy(y) && !y.mem && y.W &&
+                                 ((y.op == 0x89 && y.rm == 2 && y.reg >= 0 && ((ctx >> y.reg) & 1u)) ||
+                                  (y.op == 0x8B && y.reg == 2 && y.rm >= 0 && ((ctx >> y.rm) & 1u)));
+            if (mov_rdx && !g.rdx_ctx) g.rdx_ctx = true;
+            else if (!g.rdx_ctx && ((gpr_defs(y) >> 2) & 1u)) break;  // rdx redefined after its last ctx copy
+        }
+        out.push_back(std::move(g));
+    }
+    return out;
+}
+
+// ---- IR-side checks ---------------------------------------------------------------------------------------------
+struct IrCapStats {
+    size_t io = 0, polls = 0, polls_exit = 0;
+};
+inline void ir_cap_ops(const std::vector<Param>& params, const std::vector<Stmt>& body, const std::string& where, TierReport& R, IrCapStats& S) {
+    const auto types = value_types(params, body);
+    auto region_param = [&](std::string_view n) -> const Param* {
+        for (const Param& p : params) {
+            if (p.region && p.name == trim(n)) return &p;
+        }
+        return nullptr;
+    };
+    auto u64_operand = [&](std::string_view n) {
+        n = trim(n);
+        if (p22::parse_lit(n)) return true;
+        if (auto it = types.find(n); it != types.end()) return it->second == "u64";
+        for (const Param& p : params) {
+            if (p.name == n) return p.u64;
+        }
+        return p22::arith_expr(n).has_value();
+    };
+    std::function<void(const std::vector<Stmt>&, const Stmt*)> go = [&](const std::vector<Stmt>& b, const Stmt* loop) {
+        for (const Stmt& s : b) {
+            const auto uses = tcb_detail::find_cap_ops(s.head);
+            for (const tcb_detail::CapOpUse& u : uses) {
+                const auto sig = tcb_detail::cap_op_signature(u.name);
+                if (!sig) {
+                    fail(R, "tier1.p24_cap_args", where, std::format("'{}': unknown capability operation cap.{}", s.head, u.name));
+                    continue;
+                }
+                const auto d = parse_def(s.head);
+                const auto c = parse_call(d ? std::string_view(d->rhs) : std::string_view(s.head));
+                std::vector<std::string> a;
+                if (c) {
+                    for (const std::string& x : c->args) {
+                        if (!trim(x).empty()) a.push_back(x);
+                    }
+                }
+                if (!c || !std::string_view(c->name).starts_with("cap.") || uses.size() != 1) {
+                    fail(R, "tier1.p24_cap_args", where, std::format("'{}': a capability operation must be the whole statement", s.head));
+                    continue;
+                }
+                if (u.name == "watchdog_poll") {
+                    ++S.polls;
+                    if (!d || d->type != "bool" || !a.empty()) {
+                        fail(R, "tier1.p24_watchdog", where, std::format("'{}': cap.watchdog_poll() takes no argument and defines a bool", s.head));
+                        continue;
+                    }
+                    // exit semantics: the poll flows (through bool ops) into the wave.cond of its enclosing wave.while
+                    bool exits = false;
+                    if (loop) {
+                        std::set<std::string, std::less<>> taint{d->lhs};
+                        for (const Stmt& t : loop->body) {
+                            if (auto e = parse_def(t.head)) {
+                                for (const std::string& x : e->args) {
+                                    if (taint.count(trim(x))) taint.insert(e->lhs);
+                                }
+                            }
+                            if (auto w = parse_call(t.head); w && w->name == "wave.cond" && w->args.size() == 1 && taint.count(trim(w->args[0]))) {
+                                exits = true;
+                            }
+                        }
+                    }
+                    if (!exits) {
+                        fail(R, "tier1.p24_watchdog", where,
+                             std::format("'{}': the poll result never reaches the wave.cond of its enclosing wave.while (a tripped watchdog must "
+                                         "exit the loop)",
+                                         s.head));
+                    } else {
+                        ++S.polls_exit;
+                    }
+                    continue;
+                }
+                ++S.io;
+                const uint32_t op = cap_op_id(u.name);
+                const std::string_view k = cap_op_sig(op);
+                if (k.size() != a.size()) {
+                    fail(R, "tier1.p24_cap_args", where, std::format("'{}': cap.{} takes {} argument(s)", s.head, u.name, k.size()));
+                    continue;
+                }
+                if (d && d->type != "u64") fail(R, "tier1.p24_cap_args", where, std::format("'{}': cap.{} returns u64", s.head, u.name));
+                for (size_t q = 0; q < k.size(); ++q) {
+                    if (k[q] == 'u') {
+                        if (!u64_operand(a[q])) {
+                            fail(R, "tier1.p24_cap_args", where, std::format("'{}': argument {} ('{}') is not a u64 operand", s.head, q, trim(a[q])));
+                        }
+                        continue;
+                    }
+                    const Param* rp = region_param(a[q]);
+                    if (!rp) {
+                        fail(R, "tier1.p24_cap_args", where, std::format("'{}': argument {} ('{}') is not a region parameter", s.head, q, trim(a[q])));
+                    } else if (k[q] == 'W' && !rp->mut) {
+                        fail(R, "tier1.p24_cap_mut", where,
+                             std::format("'{}': cap.{} writes argument {} ('{}'), which must be a region_mut", s.head, u.name, q, rp->name));
+                    }
+                }
+            }
+            go(s.body, s.head.starts_with("wave.while ") ? &s : loop);
+        }
+    };
+    go(body, nullptr);
+}
+
+inline void tier1(const UnitModel& M, std::span<const XInst> X0, TierReport& R) {
+    const std::span<const XInst> A = M.xall ? std::span<const XInst>(*M.xall) : X0;
+    const size_t d0 = R.diagnostics.size();
+    if (!M.cap_grant_ok) fail(R, "tier1.p24_grant", "@cap.grant", M.cap_grant_error);
+    if (M.ir_caps != M.cert_granted) {
+        fail(R, "tier1.p24_grant", "certificate",
+             std::format("certificate granted_caps @cap.grant({}) != IR @cap.grant({})", cap_mask_text(M.cert_granted), cap_mask_text(M.ir_caps)));
+    }
+    if ((M.ir_used_caps & ~M.ir_caps) != 0) {
+        fail(R, "tier1.p24_subset", "@wave",
+             std::format("used capabilities {} exceed @cap.grant({})", cap_mask_text(M.ir_used_caps), cap_mask_text(M.ir_caps)));
+    }
+    if ((M.cert_used & ~M.cert_granted) != 0 || M.cert_used != (M.ir_used_caps & kIoCapsMask)) {
+        fail(R, "tier1.p24_subset", "certificate",
+             std::format("machine-code used_caps {} != the I/O capabilities {} of the IR's cap.<op> statements (granted {})", cap_mask_text(M.cert_used),
+                         cap_mask_text(M.ir_used_caps & kIoCapsMask), cap_mask_text(M.cert_granted)));
+    }
+    if (M.cert_watchdog != ((M.ir_caps & kCapWatchdog) != 0)) fail(R, "tier1.p24_grant", "certificate", "uses_watchdog != @cap.grant(.. watchdog ..)");
+    const uint16_t ctx = M.kernel_ctx ? ctx_regs(M, X0) : uint16_t(0);
+    if (M.ir_caps == 0) {
+        // pure-unit isolation: no gate, no gate call, no poll, no access to the capability block of KernelCtx
+        size_t calls = 0, cap_block = 0;
+        for (const XInst& x : A) {
+            calls += x.call && !std::ranges::any_of(M.spans, [&](const FunctionSpan& s) { return int64_t(s.offset) == x.target; });
+            cap_block += ctx && ctx_based(x, ctx) && x.m.disp + int64_t(p22::access_width(x)) > int64_t(abi::kKernelCtxLegacyBytes);
+        }
+        if (M.cap_gate || M.cert_used || M.cert_watchdog || M.n_cap_io || M.n_polls || calls || cap_block) {
+            fail(R, "tier1.p24_isolation", "unit",
+                 std::format("@cap.grant(none) unit with gate={} used_caps={} watchdog={} cap ops={} polls={} non-helper calls={} "
+                             "capability-block accesses={}",
+                             M.cap_gate, cap_mask_text(M.cert_used), M.cert_watchdog, M.n_cap_io, M.n_polls, calls, cap_block));
+        } else if (R.diagnostics.size() == d0) {
+            R.proofs.push_back("Phase 2.4 pure-unit isolation: @cap.grant(none) == certificate (granted 0, used 0, no __jot_cap_gate, no watchdog), "
+                               "zero cap.* operations, zero calls outside the verified helper spans, zero KernelCtx accesses beyond its "
+                               "64-byte Phase 1..2.3 prefix");
+            ++R.obligations;
+        }
+        return;
+    }
+    // ---- capability unit ----------------------------------------------------------------------------------------
+    if (M.n_cap_io && !M.cap_gate) fail(R, "tier1.p24_gate", "certificate", "capability I/O operations without a __jot_cap_gate");
+    if (M.cap_gate && (M.ir_caps & kIoCapsMask) == 0) fail(R, "tier1.p24_gate", "certificate", "a __jot_cap_gate in a unit without an I/O grant");
+    IrCapStats S;
+    ir_cap_ops(M.params, M.wave->body, "@wave", R, S);
+    for (const UnitModel::Fn& f : M.fns) ir_cap_ops(f.params, f.dir->body, "@fn " + f.name, R, S);
+    std::vector<std::string> bad;
+    const auto sites = gate_sites(M, A, ctx, bad);
+    const auto polls = poll_sites(A, ctx, bad);
+    for (const auto& b : bad) fail(R, "tier1.p24_mc_binding", "machine code", b);
+    uint32_t mc_ops = 0;
+    size_t full_sites = 0;
+    for (const GateSite& g : sites) {
+        mc_ops |= 1u << std::min<uint32_t>(g.op, 31);
+        const std::string_view k = cap_op_sig(g.op);
+        bool ok = k != "?" && g.rdx_ctx;
+        for (size_t q = 0; ok && q < k.size(); ++q) ok = g.stores.count(int64_t(abi::kCtxCapArgsOffset) + 8 * int64_t(q)) != 0;
+        if (!ok) {
+            fail(R, "tier1.p24_mc_binding", at(A[g.call]),
+                 std::format("cap.{} site: {} of its {} cap_args stores, rdx = &KernelCtx {} in the call's straight-line block",
+                             k == "?" ? "?" : cap_op_name(g.op), g.stores.size(), k == "?" ? 0 : k.size(), g.rdx_ctx ? "set" : "missing"));
+        } else {
+            ++full_sites;
+        }
+    }
+    if (mc_ops != M.ir_io_ops_mask) {
+        std::string a, b;
+        for (uint32_t op = 0; op < 32; ++op) {
+            if ((mc_ops >> op) & 1u) a += std::format(" {}", op);
+            if ((M.ir_io_ops_mask >> op) & 1u) b += std::format(" {}", op);
+        }
+        fail(R, "tier1.p24_mc_binding", "machine code", std::format("gate call op ids {{{} }} != the IR's capability operations {{{} }}", a, b));
+    }
+    if ((S.polls == 0) != polls.empty() || polls.size() < S.polls) {
+        fail(R, "tier1.p24_mc_binding", "machine code",
+             std::format("{} canonical watchdog poll(s) in the machine code for {} cap.watchdog_poll() statement(s)", polls.size(), S.polls));
+    }
+    if (R.diagnostics.size() == d0) {
+        R.proofs.push_back(std::format("Phase 2.4 capability lattice: @cap.grant({}) == certificate, IR uses {} <= granted, machine used_caps {} == "
+                                       "the IR's I/O capabilities; {} cap.<io op> statement(s) well-typed (u64 lengths / indices, region "
+                                       "buffers, written buffers region_mut, u64 results); {} cap.watchdog_poll() bool(s), each reaching the "
+                                       "wave.cond of its wave.while (exit semantics)",
+                                       cap_mask_text(M.ir_caps), cap_mask_text(M.ir_used_caps), cap_mask_text(M.cert_used), S.io, S.polls_exit));
+        R.proofs.push_back(std::format("Phase 2.4 machine binding: {} gate call site(s), each `mov ecx, <CapOpId>` + E8 with every cap_args[k] "
+                                       "store and rdx = &KernelCtx in its straight-line block, op ids == the IR's; {} canonical poll(s) "
+                                       "`mov r, [ctx+64] ; mov r, [r] ; test ; setnz ; movzx` for {} cap.watchdog_poll() statement(s)",
+                                       full_sites, polls.size(), S.polls));
+        R.obligations += 2;
+    }
+}
+
+// ---- Tier 2 -------------------------------------------------------------------------------------------------------
+inline void tier2(const UnitModel& M, std::span<const XInst> X0, TierReport& R) {
+    if (M.ir_caps == 0 || !M.kernel_ctx) return;
+    const std::span<const XInst> A = M.xall ? std::span<const XInst>(*M.xall) : X0;
+    const size_t d0 = R.diagnostics.size();
+    const uint16_t ctx = ctx_regs(M, X0);
+    std::vector<std::string> bad;
+    const auto sites = gate_sites(M, A, ctx, bad);
+    const auto polls = poll_sites(A, ctx, bad);
+    bv::BvSolver S;
+    size_t proven = 0;
+    auto prove = [&](bv::ALit claim, std::initializer_list<bv::ALit> assume, const char* code, const std::string& where, const std::string& what) {
+        S.clear_assumptions();
+        for (bv::ALit a : assume) S.assume(a);
+        const auto pr = S.prove(claim, what);
+        if (pr.proven) {
+            ++proven;
+            return true;
+        }
+        fail(R, code, where, what + (pr.refuted ? ": counterexample" : ": not proven"));
+        return false;
+    };
+    auto c64 = [](uint64_t v) { return bv::BvSolver::constant(v, 64); };
+    // (a) capability mask: bit(op) = table lookup over 1..6 (0 elsewhere); granted from the certificate (== IR, Tier 1)
+    size_t masks = 0;
+    for (const GateSite& g : sites) {
+        const bv::BV op = S.var(std::format("op@{:x}", A[g.call].offset), 64);
+        bv::BV bit = c64(0);
+        for (uint32_t k = kCapOpMin; k <= kCapOpMax; ++k) bit = S.ite(S.eq(op, c64(k)), c64(required_cap_bit(k)), bit);
+        const bv::ALit in_range = S.g.and_(S.ule(c64(kCapOpMin), op), S.ule(op, c64(kCapOpMax)));
+        const bv::ALit granted = S.eq(S.and_(bit, S.not_(c64(M.cert_granted))), c64(0));
+        const bv::ALit nonzero = bv::a_not(S.eq(bit, c64(0)));
+        masks += prove(S.g.and_(S.g.and_(in_range, granted), nonzero), {S.eq(op, c64(g.op))}, "tier2.p24_cap_mask", at(A[g.call]),
+                       std::format("mov ecx, {} ; call __jot_cap_gate: (required_cap_bit(op) & ~granted) != 0 is UNSAT", g.op));
+    }
+    // (b) KernelCtx stores: inside cap_args, never overlapping the watchdog flag pointer (symbolic ctx, modular arithmetic)
+    const bv::BV cbase = S.var("ctx", 64);
+    size_t ctx_stores = 0;
+    for (size_t i = 0; i < A.size(); ++i) {
+        const XInst& x = A[i];
+        if (!is_store(x)) continue;
+        if (!ctx_based(x, ctx)) {
+            // a store based on a register whose latest straight-line definition is the watchdog flag pointer load
+            if (x.m.base < 0) continue;
+            for (size_t j = i; j-- > 0;) {
+                const XInst& y = A[j];
+                if (y.flow != Flow::Seq || y.call) break;
+                if ((gpr_defs(y) >> x.m.base) & 1u) {
+                    if (legacy(y) && y.op == 0x8B && ctx_based(y, ctx) && y.m.disp == abi::kCtxWatchdogFlagOffset) {
+                        fail(R, "tier2.p24_watchdog_ro", at(x), "store through the watchdog flag pointer (cap.watchdog_poll() only reads it)");
+                    }
+                    break;
+                }
+            }
+            continue;
+        }
+        ++ctx_stores;
+        const uint64_t w = p22::access_width(x);
+        const bv::BV lo = S.add(cbase, c64(uint64_t(x.m.disp)));
+        const bv::BV off = S.sub(lo, cbase);
+        const bv::ALit inside =
+            S.g.and_(S.ule(c64(uint64_t(abi::kCtxCapArgsOffset)), off), S.ule(S.add(off, c64(w)), c64(uint64_t(abi::kCtxCapArgsOffset) + 32)));
+        const bv::ALit flag_overlap = S.g.and_(S.ult(off, c64(uint64_t(abi::kCtxWatchdogFlagOffset) + 8)),
+                                               S.ult(c64(uint64_t(abi::kCtxWatchdogFlagOffset)), S.add(off, c64(w))));
+        prove(S.g.and_(inside, bv::a_not(flag_overlap)), {}, "tier2.p24_ctx_store", at(x),
+              std::format("store [ctx{:+}] ({} B) inside cap_args [ctx+80, ctx+112) and disjoint from watchdog_flag [ctx+64, ctx+72)", x.m.disp, w));
+    }
+    // (c) every poll dereference reads exactly the flag word: [p + 0] with p = [ctx + 64] (no displacement / index)
+    size_t derefs = 0;
+    for (const PollSite& p : polls) {
+        const XInst& d = A[p.deref];
+        const bv::BV ptr = S.var(std::format("flagptr@{:x}", d.offset), 64);
+        const bv::BV addr = S.add(ptr, c64(uint64_t(d.m.disp)));
+        derefs += prove(S.eq(addr, ptr), {}, "tier2.p24_watchdog_ro", at(d), "poll dereference [p + 0] == *watchdog_flag (8 B, read)");
+    }
+    for (const auto& b : bad) fail(R, "tier2.p24_watchdog_ro", "machine code", b);
+    if (R.diagnostics.size() == d0) {
+        R.proofs.push_back(std::format("Phase 2.4 bit-precise capability proofs: {} gate call site(s) -- (required_cap_bit(op) & ~granted) != 0 "
+                                       "UNSAT for the symbolic op id bound to its `mov ecx` immediate (op in 1..6, bit table over CapOpId); "
+                                       "{} KernelCtx store(s) proven inside cap_args [ctx+80, ctx+112) and disjoint from the watchdog flag "
+                                       "pointer [ctx+64, ctx+72) for every ctx; {} poll dereference(s) read exactly *watchdog_flag, no store "
+                                       "based on the flag pointer ({} SAT obligations)",
+                                       masks, ctx_stores, derefs, proven));
+        ++R.obligations;
+    }
+}
+
+// ---- Tier 3 -------------------------------------------------------------------------------------------------------
+inline void tier3(const UnitModel& M, std::span<const XInst> X0, TierReport& R) {
+    if (M.ir_caps == 0) return;
+    const std::span<const XInst> A = M.xall ? std::span<const XInst>(*M.xall) : X0;
+    const size_t d0 = R.diagnostics.size();
+    // (a) the canonical gate span (the hybrid verifier's own copy of the 24 bytes)
+    static constexpr uint8_t kGate[24] = {0x48, 0x83, 0xEC, 0x28, 0xFF, 0x15, 0x06, 0x00, 0x00, 0x00, 0x48, 0x83,
+                                          0xC4, 0x28, 0xC3, 0x90, 0,    0,    0,    0,    0,    0,    0,    0};
+    if (M.cap_gate) {
+        const bool bytes_ok = M.gate_bytes.size() == 24 && std::equal(M.gate_bytes.begin(), M.gate_bytes.end(), kGate);
+        const bool place_ok = M.cap_gate_off % 64 == 0 && uint64_t(M.cap_gate_off) + 24 == M.code_size && M.cap_slot_off == M.cap_gate_off + 16 &&
+                              uint64_t(M.cap_slot_off) + 8 == M.code_size;
+        // `call qword ptr [rip + disp32]` at +4: next rip = gate + 10, + disp == the slot
+        int32_t disp = 0;
+        if (M.gate_bytes.size() == 24) std::memcpy(&disp, M.gate_bytes.data() + 6, 4);
+        const bool lands = int64_t(M.cap_gate_off) + 10 + disp == int64_t(M.cap_slot_off);
+        static constexpr uint32_t kOffs[6] = {0, 4, 10, 14, 15, 16}, kLens[6] = {4, 6, 4, 1, 1, 8};
+        bool listing_ok = M.gate_listing.size() == 6;
+        for (size_t k = 0; listing_ok && k < 6; ++k) {
+            listing_ok = M.gate_listing[k].offset == M.cap_gate_off + kOffs[k] && M.gate_listing[k].length == kLens[k];
+        }
+        listing_ok = listing_ok && M.gate_listing[3].flow == Flow::Ret;
+        const bool slot_free = std::ranges::none_of(A, [&](const XInst& x) { return x.offset + x.length > M.cap_gate_off; });
+        if (!bytes_ok || !place_ok || !lands || !listing_ok || !slot_free) {
+            fail(R, "tier3.p24_gate", std::format("pc=0x{:04x}", M.cap_gate_off),
+                 std::format("__jot_cap_gate: canonical bytes {} / placement {} / call [rip+6] -> slot {} / listing {} / slot never decoded {}",
+                             bytes_ok, place_ok, lands, listing_ok, slot_free));
+        }
+    }
+    // (b) call-graph accounting of the gate: +48 B (return address + 40 B home space) at depth 1
+    const auto fs = p22::frame_shape(X0);
+    size_t gate_calls = 0;
+    for (const XInst& x : A) gate_calls += is_gate_call(M, x);
+    if (M.spans.empty() && M.cap_gate) {
+        const uint64_t own = 8u * uint64_t(std::popcount(fs.pushed)) + fs.frame;
+        const uint64_t want_stack = own + (gate_calls ? 8u + kCapGateFrameBytes : 0u);
+        const uint32_t want_depth = gate_calls ? 1u : 0u;
+        if (M.cert_cg_stack != want_stack || M.cert_cg_depth != want_depth) {
+            fail(R, "tier3.p24_stack", "certificate",
+                 std::format("call graph depth {} / stack {} B != recomputed {} / {} B ({} B own frame + 8 B return address + {} B gate home space)",
+                             M.cert_cg_depth, M.cert_cg_stack, want_depth, want_stack, own, kCapGateFrameBytes));
+        }
+    }
+    // (c) every poll inside a ranked hardware step-budget loop (dec r ; jnz header, the counter's sole update)
+    const uint16_t ctx = M.kernel_ctx ? ctx_regs(M, X0) : uint16_t(0);
+    std::vector<std::string> bad;
+    const auto polls = poll_sites(X0, ctx, bad);
+    const auto loops = p22::counter_loops(M, X0, true);
+    size_t ranked = 0;
+    for (const PollSite& p : polls) {
+        bool in = false;
+        for (const p22::CounterLoop& c : loops) {
+            const XInst& j = X0[c.jnz];
+            in = in || (c.sole && j.target >= 0 && uint64_t(j.target) <= X0[p.load].offset && X0[p.load].offset < j.offset);
+        }
+        if (!in) fail(R, "tier3.p24_poll_loop", at(X0[p.load]), "cap.watchdog_poll() outside every ranked hardware step-budget loop");
+        ranked += in;
+    }
+    // (d) cancellation latency: never-ending workloads, the watchdog tripped at several poll indices
+    uint64_t lat_max = 0, runs = 0;
+    if (M.n_polls && R.diagnostics.size() == d0) {
+        Rng g{0xC0FFEEull ^ uint64_t(std::hash<std::string>{}(M.unit))};
+        const p22::CapParamRoles roles = p22::cap_param_roles(M);
+        for (const uint64_t trip : {0ull, 1ull, 2ull, 3ull, 7ull, 50ull, 333ull}) {
+            p23::Inputs in;
+            in.argv.assign(M.params.size(), 0);
+            for (size_t pi = 0; pi < M.params.size(); ++pi) {
+                const Param& p = M.params[pi];
+                if (p.region) continue;
+                if (int(pi) == M.trip) in.argv[pi] = 4096;
+                else if (roles.budget[pi]) in.argv[pi] = ~uint64_t(0);  // a budget that never ends the run by itself
+                else if (roles.extent[pi]) in.argv[pi] = 8;
+                else if (p.f64) in.argv[pi] = p22::dbits(-1.0);  // a tolerance no iteration meets
+                else in.argv[pi] = 1;
+            }
+            std::string why;
+            if (!p23::shape_regions(M, in, why)) {
+                fail(R, "tier3.p24_latency", "@axiom", why);
+                break;
+            }
+            for (auto& r : in.regs) {
+                for (uint8_t& b : r.bytes) b = uint8_t(g.next());
+            }
+            CapHost h(g.next(), M.ir_caps);
+            h.trip_after = trip;
+            const p23::MRun mr = p23::run_machine(M, A, in, g, 4'000'000, &h);
+            ++runs;
+            if (!mr.ok) {
+                fail(R, "tier3.p24_latency", std::format("trip at poll {}", trip), mr.err.empty() ? "the run did not complete" : mr.err);
+                break;
+            }
+            if (!mr.trip_step) {
+                fail(R, "tier3.p24_latency", std::format("trip at poll {}", trip), "the run returned before reading the tripped watchdog");
+                break;
+            }
+            const uint64_t lat = mr.steps - mr.trip_step;
+            lat_max = std::max(lat_max, lat);
+            if (lat > kMaxTripLatency) {
+                fail(R, "tier3.p24_latency", std::format("trip at poll {}", trip),
+                     std::format("{} instructions from the first tripped poll to ret (> {})", lat, kMaxTripLatency));
+                break;
+            }
+        }
+    }
+    if (R.diagnostics.size() == d0) {
+        R.proofs.push_back(std::format(
+            "Phase 2.4 gate & frames: {}; {} gate call(s) accounted +48 B (return address + {} B home space){}",
+            M.cap_gate ? std::format("canonical 24-byte __jot_cap_gate at 0x{:04x} (64-byte aligned, ending the {}-byte buffer, call [rip+6] -> the "
+                                     "zero 8-byte read-only slot at 0x{:04x}, never decoded)",
+                                     M.cap_gate_off, M.code_size, M.cap_slot_off)
+                       : std::string("no gate (watchdog-only unit: zero calls, zero syscalls)"),
+            gate_calls, kCapGateFrameBytes,
+            M.spans.empty() ? std::format(": call graph depth {} / worst-case stack {} B == certificate", M.cert_cg_depth, M.cert_cg_stack) : std::string{}));
+        ++R.obligations;
+        if (M.n_polls) {
+            R.proofs.push_back(std::format("Phase 2.4 watchdog early exit: {} poll(s), each inside a ranked hardware step-budget loop; {} never-ending "
+                                           "runs (u64_max step budgets) tripped at poll 0..333 reach the canonical epilogue (rsp, Win64 "
+                                           "non-volatiles restored) within {} instructions of the first tripped poll (bound {})",
+                                           ranked, runs, lat_max, kMaxTripLatency));
+            ++R.obligations;
+        }
+    }
+}
+
+}  // namespace p24
+}  // namespace hv
+
 
 // =====================================================================================
 // Public entry points
@@ -15389,7 +17096,64 @@ inline bool preconditions(const UnitIR& ir, std::span<const uint8_t> code, const
         fail(R, "hybrid.type_layout", "@type", M.type_error);
         return false;
     }
-    auto xs = recover_operands(code, cert.listing);
+    // Phase 2.4: the certificate's capability facts (cert_digest-bound). The canonical __jot_cap_gate is the final span;
+    // its 8-byte sealed pointer slot is read-only DATA (zero in the verified buffer, loader-filled before RX sealing) and is
+    // never decoded as instructions. The generic tiers reason about the unit's own functions; the gate itself, its slot and
+    // every `call __jot_cap_gate` are discharged by the Phase 2.4 obligations (namespace hv::p24) and the reference host.
+    M.cert_granted = cert.granted_caps;
+    M.cert_used = cert.used_caps;
+    M.cert_watchdog = cert.uses_watchdog;
+    M.code_size = code.size();
+    std::vector<DecodedInst> listing = cert.listing;
+    if (cert.uses_cap_gate) {
+        const bool span_ok = !M.spans.empty() && M.spans.back().name == kCapGateSpanName && M.spans.back().offset == cert.cap_gate_offset &&
+                             M.spans.back().size == kCapGateBytes && uint64_t(cert.cap_gate_offset) + kCapGateBytes == code.size() &&
+                             cert.cap_slot_offset == cert.cap_gate_offset + kCapGateSlotOffset;
+        if (!span_ok) {
+            fail(R, "hybrid.cap_gate", "certificate",
+                 std::format("uses_cap_gate, but the final span / gate offset 0x{:04x} / slot offset 0x{:04x} is not the canonical 24-byte "
+                             "__jot_cap_gate ending the {}-byte buffer",
+                             cert.cap_gate_offset, cert.cap_slot_offset, code.size()));
+            return false;
+        }
+        M.cap_gate = true;
+        M.cap_gate_off = cert.cap_gate_offset;
+        M.cap_slot_off = cert.cap_slot_offset;
+        M.gate_bytes.assign(code.begin() + cert.cap_gate_offset, code.end());
+        std::vector<DecodedInst> body;
+        for (const DecodedInst& d : listing) {
+            if (d.offset >= cert.cap_gate_offset) M.gate_listing.push_back(d);
+            else body.push_back(d);
+        }
+        // The 64-byte alignment padding in front of the gate (canonical NOP forms after the unit's final ret / jmp) is
+        // unreachable filler: it is checked byte-for-byte here and excluded from the decoded instruction stream.
+        auto is_pad = [&](const DecodedInst& d) {
+            if (d.flow != Flow::Seq || d.length == 0 || uint64_t(d.offset) + d.length > code.size()) return false;
+            const uint8_t* b = code.data() + d.offset;
+            size_t k = 0;
+            if (b[0] == 0x66 && d.length >= 2) k = 1;
+            if (d.length == k + 1) return b[k] == 0x90;
+            return d.length >= k + 3 && b[k] == 0x0F && b[k + 1] == 0x1F &&
+                   std::all_of(b + k + 3, b + d.length, [](uint8_t v) { return v == 0; });
+        };
+        while (!body.empty() && is_pad(body.back())) {
+            M.gate_pad_bytes += uint32_t(body.back().length);
+            body.pop_back();
+        }
+        if (M.gate_pad_bytes != 0 && (body.empty() || body.back().flow == Flow::Seq || body.back().flow == Flow::Jcc ||
+                                      uint64_t(body.back().offset) + body.back().length + M.gate_pad_bytes != cert.cap_gate_offset)) {
+            fail(R, "hybrid.cap_gate", "listing", "the padding in front of __jot_cap_gate does not follow a terminating instruction");
+            return false;
+        }
+        listing = std::move(body);
+        M.spans.pop_back();
+        // a single function + its gate is verified like a single-function unit (its call-graph facts: hv::p24 tier 3)
+        if (M.spans.size() == 1 && !M.call_graph && M.fns.empty()) M.spans.clear();
+    } else if (std::ranges::any_of(M.spans, [](const FunctionSpan& s) { return s.name == kCapGateSpanName; })) {
+        fail(R, "hybrid.cap_gate", "certificate", "a __jot_cap_gate span without uses_cap_gate");
+        return false;
+    }
+    auto xs = recover_operands(code, listing);
     if (!xs) {
         fail(R, "hybrid.operands", "listing", xs.error());
         return false;
@@ -15459,6 +17223,7 @@ inline TierReport verify_tier1_algebra(const UnitIR& ir, std::span<const uint8_t
             if (M.phase23()) hv::p23::tier1(M, X, R);
             if (hv::is_axpy_aot(M)) hv::axpy_aot::tier1(M, X, R);
         }
+        hv::p24::tier1(M, X, R);  // Phase 2.4: capability lattice / pure-unit isolation (every unit)
     });
 }
 inline TierReport verify_tier2_smt(const UnitIR& ir, std::span<const uint8_t> code, const VerificationCertificate& cert) {
@@ -15473,6 +17238,7 @@ inline TierReport verify_tier2_smt(const UnitIR& ir, std::span<const uint8_t> co
             if (M.phase23()) hv::p23::tier2(M, X, R, log, witnesses);
             if (hv::is_axpy_aot(M)) hv::axpy_aot::tier2(M, X, R);
         }
+        if (M.phase24()) hv::p24::tier2(M, X, R);
     });
 }
 inline TierReport verify_tier3_loop(const UnitIR& ir, std::span<const uint8_t> code, const VerificationCertificate& cert) {
@@ -15485,6 +17251,7 @@ inline TierReport verify_tier3_loop(const UnitIR& ir, std::span<const uint8_t> c
             if (M.phase23()) hv::p23::tier3(M, X, R);
             if (hv::is_axpy_aot(M)) hv::axpy_aot::tier3(M, X, R);
         }
+        if (M.phase24()) hv::p24::tier3(M, X, R);
     });
 }
 

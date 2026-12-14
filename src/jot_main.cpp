@@ -45,6 +45,18 @@
 //                            over ScopedVaArena / ArenaScope, lifetime / borrow / pow2 / arena gate negatives, exact
 //                            correctness sweeps vs STL models, and timed vs std::vector / UTF-8 + std::string_view::find /
 //                            std::unordered_map / std::deque / std::sort ("phase2_3").
+//   jot run <file.jots> [--sandbox <dir>] [--timeout-ms <N>] [--allow <csv>] [--file <relpath>] [--arg <val>...] [--json]
+//                            Phase 2.4: parse -> verify -> compile -> certify (JOT-CERT/6) -> hybrid-verify (JOT-HYBRID/8,
+//                            proof cache) -> W^X RX load -> ffi_call_wave_supervised under the host CapPolicy (--allow caps,
+//                            --sandbox fs root, captured stdio, --arg CLI args) and a SupervisoryWatchdog (--timeout-ms).
+//                            Prints the result, captured stdout (hex / text), io_ops / io_bytes and the WatchdogReport;
+//                            exits non-zero when --allow omits a granted capability, verification fails, a capability
+//                            operation fails (sandbox / quota) or the watchdog trips.
+//   Phase 2.4 (Slice 2.4C) bench extensions: cap_stdio_clock_report / cap_fs_checksum / watchdog_converge_f64 certified
+//                            (JOT-CERT/6, 28/28 units) + hybrid-verified (JOT-HYBRID/8) + JOT-CACHE/6 round trip + RX
+//                            loaded; stdio capture, sandboxed fs_read, `../` traversal / missing policy cap / byte quota
+//                            rejections, 20 ms DeadlineExceeded and cross-thread ManualCancel with Win64 non-volatile
+//                            register checks, watchdog_poll overhead (ns / poll) and per-call timings ("phase2_4").
 #include "jot_arm64_encoder.hpp"
 #include "jot_cache.hpp"
 #include "jot_hybrid_verify.hpp"
@@ -80,6 +92,7 @@
 #include <vector>
 
 #ifndef _WIN32
+#include <sys/mman.h>
 #include <sys/resource.h>
 #include <unistd.h>
 #endif
@@ -568,9 +581,9 @@ std::expected<Pipeline, std::string> run_pipeline(const std::filesystem::path& p
         std::string regions;
         for (const auto& r : c.region_params) regions += (regions.empty() ? "" : ",") + r;
         P.steps.push_back(std::format(
-            "[tcb.ir]      VERIFIED  cap.grant(none) | disjoint{{{}}} | align>={} | affine_bounds x{} | "
+            "[tcb.ir]      VERIFIED  cap.grant({}) | disjoint{{{}}} | align>={} | affine_bounds x{} | "
             "terminates x{} | wave.loop x{} | fp.mode={} ftz_daz={}",
-            regions, c.min_align, c.affine_bounds, c.terminates, c.wave_loops, c.fp_mode, c.ftz_daz));
+            cap_mask_text(c.granted_caps), regions, c.min_align, c.affine_bounds, c.terminates, c.wave_loops, c.fp_mode, c.ftz_daz));
     } else {
         P.steps.push_back(std::format("[tcb.ir]      REJECTED ({} diagnostics)", P.irc.diagnostics.size()));
     }
@@ -628,7 +641,10 @@ std::expected<Pipeline, std::string> run_pipeline(const std::filesystem::path& p
                                [&](const DecodedInst& d) { return d.offset == e.pc_offset; });
         if (it == P.cert.listing.end()) continue;
         const std::string first = e.asm_desc.substr(0, e.asm_desc.find(' '));
-        if (first == it->mnemonic || (it->mnemonic == "jcc" && first.starts_with("j"))) ++P.mnemonic_agree;
+        // the TCB names the sealed __jot_cap_gate entries with full operand text ("sub rsp, 40", ".quad cap_dispatch ..."):
+        // their first word is the mnemonic
+        const std::string tcb_first = it->mnemonic.substr(0, it->mnemonic.find(' '));
+        if (first == tcb_first || (it->mnemonic == "jcc" && first.starts_with("j"))) ++P.mnemonic_agree;
     }
     P.provenance_ok = tcb_pcs == prov_pcs && P.kernel.provenance.size() == P.cert.listing.size() &&
                       P.mnemonic_agree == P.cert.listing.size();
@@ -951,6 +967,7 @@ void print_usage(FILE* f) {
     jot_io::println(f, "usage: jot verify <file.jots> [--json] [--cache-dir <dir>] [--cache-max-bytes <n>] [--no-cache]");
     jot_io::println(f, "       jot probe [--json]");
     jot_io::println(f, "       jot view <file.jots> [--markdown | --json] [--arch x86_64|arm64|both] [--format text|md|json] [--no-hybrid] [--no-emu]");
+    jot_io::println(f, "       jot run <file.jots> [--sandbox <dir>] [--timeout-ms <N>] [--allow <csv>] [--file <relpath>] [--arg <val>...] [--set NAME=VALUE...] [--json]");
     jot_io::println(f, "       jot bench [examples-dir] [--json]");
 }
 
@@ -1201,6 +1218,239 @@ std::expected<ExecutableUnit, std::string> load_verified(const Pipeline& P) {
 
 volatile float g_sink_f = 0;
 volatile uint64_t g_sink_u = 0;
+
+// =====================================================================================
+// Phase 2.4: Win64 non-volatile probe for supervised (capability / watchdog) calls
+// =====================================================================================
+// A 4 KiB page of hand-encoded x86-64 (RW while written, then sealed RX: never RWX), callable as a Win64 function
+// `uint64_t probe(NvFrame*)`: it saves the host's rbx rbp rsi rdi r12..r15 / xmm6..xmm15, loads DISTINCT sentinels into
+// all of them, calls frame->fn with rcx rdx r8 r9 = frame->a[0..3] (rsp 16-byte aligned, 32 B shadow space), records the
+// callee's rax / xmm0 and every non-volatile register as it came back, restores the host's and returns. The bench uses it
+// to enter a verified capability / watchdog unit exactly like ffi_call_wave_supervised does (same KernelCtx, CapContext
+// and active dispatcher scope), including on DeadlineExceeded / ManualCancel early exits.
+struct NvFrame {
+    uint64_t fn = 0;
+    uint64_t a[4] = {};
+    uint64_t rax = 0;
+    uint64_t seed_g[8] = {};   // rbx rbp rsi rdi r12 r13 r14 r15
+    uint64_t after_g[8] = {};
+    uint8_t seed_x[10][16] = {};   // xmm6 .. xmm15
+    uint8_t after_x[10][16] = {};
+    uint64_t xmm0 = 0;
+};
+static_assert(offsetof(NvFrame, rax) == 40 && offsetof(NvFrame, seed_g) == 48 && offsetof(NvFrame, after_g) == 112 &&
+              offsetof(NvFrame, seed_x) == 176 && offsetof(NvFrame, after_x) == 336 && offsetof(NvFrame, xmm0) == 496);
+
+class NvProbe {
+public:
+    static std::expected<NvProbe, std::string> make() {
+        std::vector<uint8_t> c;
+        auto b = [&](std::initializer_list<int> v) {
+            for (int x : v) c.push_back(uint8_t(x));
+        };
+        auto d32 = [&](uint32_t v) {
+            for (int i = 0; i < 4; ++i) c.push_back(uint8_t(v >> (8 * i)));
+        };
+        // movdqu [base + disp32], xmm k (store: F3 0F 7F) / movdqu xmm k, [base + disp32] (load: F3 0F 6F); base rsp / rax / rcx
+        auto xmm_mem = [&](bool store, int k, int base, uint32_t disp) {
+            c.push_back(0xF3);
+            if (k >= 8) c.push_back(0x44);  // REX.R
+            b({0x0F, store ? 0x7F : 0x6F});
+            c.push_back(uint8_t(0x80 | ((k & 7) << 3) | (base == 4 ? 4 : base)));
+            if (base == 4) c.push_back(0x24);  // SIB: [rsp]
+            d32(disp);
+        };
+        b({0x53, 0x55, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57});  // push rbx rbp rsi rdi r12..r15
+        b({0x48, 0x81, 0xEC}), d32(200);                                            // sub rsp, 200 (rsp % 16 == 0)
+        b({0x48, 0x89, 0x4C, 0x24, 0x20});                                          // mov [rsp+32], rcx (frame)
+        for (int k = 6; k < 16; ++k) xmm_mem(true, k, 4, uint32_t(40 + 16 * (k - 6)));  // save host xmm6..15
+        b({0x48, 0x89, 0xC8});                                                      // mov rax, rcx
+        b({0x48, 0x8B, 0x58, 0x30, 0x48, 0x8B, 0x68, 0x38, 0x48, 0x8B, 0x70, 0x40, 0x48, 0x8B, 0x78, 0x48,   // rbx rbp rsi rdi
+           0x4C, 0x8B, 0x60, 0x50, 0x4C, 0x8B, 0x68, 0x58, 0x4C, 0x8B, 0x70, 0x60, 0x4C, 0x8B, 0x78, 0x68}); // r12..r15 <- seeds
+        for (int k = 6; k < 16; ++k) xmm_mem(false, k, 0, uint32_t(176 + 16 * (k - 6)));  // xmm6..15 <- seeds
+        b({0x48, 0x8B, 0x48, 0x08, 0x48, 0x8B, 0x50, 0x10, 0x4C, 0x8B, 0x40, 0x18, 0x4C, 0x8B, 0x48, 0x20});  // rcx rdx r8 r9
+        b({0xFF, 0x10});                                                            // call [rax]
+        b({0x48, 0x8B, 0x4C, 0x24, 0x20});                                          // mov rcx, [rsp+32]
+        b({0x48, 0x89, 0x41, 0x28});                                                // mov [rcx+40], rax
+        b({0x66, 0x48, 0x0F, 0x7E, 0x81}), d32(496);                                // movq [rcx+496], xmm0
+        b({0x48, 0x89, 0x59, 0x70, 0x48, 0x89, 0x69, 0x78});                        // [rcx+112] rbx, [rcx+120] rbp
+        b({0x48, 0x89, 0xB1}), d32(128);
+        b({0x48, 0x89, 0xB9}), d32(136);
+        b({0x4C, 0x89, 0xA1}), d32(144);
+        b({0x4C, 0x89, 0xA9}), d32(152);
+        b({0x4C, 0x89, 0xB1}), d32(160);
+        b({0x4C, 0x89, 0xB9}), d32(168);
+        for (int k = 6; k < 16; ++k) xmm_mem(true, k, 1, uint32_t(336 + 16 * (k - 6)));   // after xmm6..15
+        for (int k = 6; k < 16; ++k) xmm_mem(false, k, 4, uint32_t(40 + 16 * (k - 6)));   // restore host xmm6..15
+        b({0x48, 0x81, 0xC4}), d32(200);                                            // add rsp, 200
+        b({0x41, 0x5F, 0x41, 0x5E, 0x41, 0x5D, 0x41, 0x5C, 0x5F, 0x5E, 0x5D, 0x5B, 0xC3});  // pop r15..rbx ; ret
+        NvProbe p;
+        p.bytes_ = 4096;
+#ifdef _WIN32
+        p.page_ = VirtualAlloc(nullptr, p.bytes_, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        if (!p.page_) return std::unexpected(std::string("nv probe: VirtualAlloc failed"));
+        std::memcpy(p.page_, c.data(), c.size());
+        DWORD old = 0;
+        if (!VirtualProtect(p.page_, p.bytes_, PAGE_EXECUTE_READ, &old)) return std::unexpected(std::string("nv probe: VirtualProtect(RX) failed"));
+        FlushInstructionCache(GetCurrentProcess(), p.page_, p.bytes_);
+#else
+        void* m = mmap(nullptr, p.bytes_, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (m == MAP_FAILED) return std::unexpected(std::string("nv probe: mmap failed"));
+        p.page_ = m;
+        std::memcpy(p.page_, c.data(), c.size());
+        if (mprotect(p.page_, p.bytes_, PROT_READ | PROT_EXEC) != 0) return std::unexpected(std::string("nv probe: mprotect(RX) failed"));
+#endif
+        return p;
+    }
+    NvProbe() = default;
+    NvProbe(NvProbe&& o) noexcept : page_(std::exchange(o.page_, nullptr)), bytes_(o.bytes_) {}
+    NvProbe& operator=(NvProbe&& o) noexcept {
+        if (this != &o) {
+            release();
+            page_ = std::exchange(o.page_, nullptr);
+            bytes_ = o.bytes_;
+        }
+        return *this;
+    }
+    NvProbe(const NvProbe&) = delete;
+    NvProbe& operator=(const NvProbe&) = delete;
+    ~NvProbe() { release(); }
+
+    // Fills distinct sentinels, enters frame.fn through the probe and reports every clobbered non-volatile ("" = intact).
+    std::string run(NvFrame& f, uint64_t salt) const {
+        static constexpr const char* kG[8] = {"rbx", "rbp", "rsi", "rdi", "r12", "r13", "r14", "r15"};
+        for (int i = 0; i < 8; ++i) f.seed_g[i] = 0xA5A5000000000000ull ^ (salt * 0x9E3779B97F4A7C15ull) ^ (uint64_t(i + 1) << 40) ^ uint64_t(i * 0x1111);
+        for (int k = 0; k < 10; ++k) {
+            for (int j = 0; j < 16; ++j) f.seed_x[k][j] = uint8_t(0x5A ^ (k * 16 + j) ^ uint8_t(salt * 7));
+        }
+        using NvProbeFn = uint64_t(JOT_MS_ABI*)(void*);
+        invoke_unit(reinterpret_cast<NvProbeFn>(page_), static_cast<void*>(&f));
+        std::string bad;
+        for (int i = 0; i < 8; ++i) {
+            if (f.after_g[i] != f.seed_g[i]) bad += std::format("{}{}", bad.empty() ? "" : ",", kG[i]);
+        }
+        for (int k = 0; k < 10; ++k) {
+            if (std::memcmp(f.after_x[k], f.seed_x[k], 16) != 0) bad += std::format("{}xmm{}", bad.empty() ? "" : ",", k + 6);
+        }
+        return bad;
+    }
+
+private:
+    void release() noexcept {
+        if (!page_) return;
+#ifdef _WIN32
+        VirtualFree(page_, 0, MEM_RELEASE);
+#else
+        munmap(page_, bytes_);
+#endif
+        page_ = nullptr;
+    }
+    void* page_ = nullptr;
+    size_t bytes_ = 0;
+};
+
+// The same entry ffi_call_wave_supervised performs (KernelCtx, live region bounds, CapContext, dispatcher scope, watchdog
+// flag), made through the non-volatile probe. Arguments must already be valid (the bench passes the exact arguments it
+// also runs through ffi_call_wave_supervised); the watchdog is finish()ed before returning.
+struct NvRun {
+    uint64_t rax = 0;
+    std::string clobbered;  // "" = every Win64 non-volatile register intact
+    WatchdogReport wd;
+    CapTelemetry io;
+};
+inline std::expected<NvRun, std::string> nv_supervised_call(const NvProbe& probe, const ExecutableUnit& u, const IrContract& c,
+                                                            std::span<const GenericArg> args, const CapPolicy& policy,
+                                                            SupervisoryWatchdog& wd, uint64_t salt) {
+    if (args.size() != c.params.size() || args.size() > abi::kKernelCtxMaxArgs) {
+        wd.finish();
+        return std::unexpected(std::string("nv probe: argument count"));
+    }
+    if ((c.granted_caps & ~policy.allowed_caps) != 0) {
+        wd.finish();
+        return std::unexpected(std::string("cap.policy_denied (nv probe)"));
+    }
+    alignas(64) abi::KernelCtx ctx{};
+    ctx.rodata = &abi::kRodata;
+    ctx.watchdog_flag = wd.raw_flag();
+    NvFrame f;
+    CapContext cap;
+    cap.policy = &policy;
+    cap.effective_caps = c.granted_caps & policy.allowed_caps;
+    cap.watchdog = &wd;
+    uint32_t nr = 0;
+    for (size_t i = 0; i < args.size(); ++i) {
+        ctx.arg[i] = args[i].raw;
+        const int g = c.params[i].in_gpr;
+        if (g == 1 || g == 2 || g == 8) f.a[g == 1 ? 0 : g == 2 ? 1 : 2] = args[i].raw;
+        if (c.params[i].is_region && args[i].count != 0 && nr < abi::kKernelCtxMaxRegions) {
+            ctx.region_bounds[nr] = abi::KernelCtx::RegionBound{uintptr_t(args[i].raw), args[i].count * c.params[i].elem_size, c.params[i].is_mut};
+            cap.regions[nr] = ctx.region_bounds[nr];
+            ++nr;
+        }
+    }
+    ctx.region_count = nr;
+    cap.region_count = nr;
+    ctx.cap_ctx = &cap;
+    cap.ctx = &ctx;
+    f.a[3] = uint64_t(reinterpret_cast<uintptr_t>(&ctx));
+    f.fn = uint64_t(reinterpret_cast<uintptr_t>(u.entry<ffi_detail::GenericGprFn>()));
+    NvRun r;
+    {
+        cap_detail::ActiveScope active(&ctx, &cap);
+        r.clobbered = probe.run(f, salt);
+    }
+    r.wd = wd.finish();
+    r.rax = f.rax;
+    r.io = std::move(cap.telemetry);
+    return r;
+}
+
+// ---- Phase 2.4 shared helpers (jot run / jot bench) -------------------------------------------------------------------
+// "--allow stdio,fs_read" -> CapBit mask ("none" / "" -> 0); nullopt on an unknown token.
+inline std::optional<uint32_t> parse_allow_csv(std::string_view csv) {
+    uint32_t m = 0;
+    size_t p = 0;
+    while (p <= csv.size()) {
+        const size_t e = std::min(csv.find(',', p), csv.size());
+        const std::string_view t = tcb_detail::trim(csv.substr(p, e - p));
+        if (!t.empty() && t != "none") {
+            const auto it = std::find(std::begin(kCapTokens), std::end(kCapTokens), t);
+            if (it == std::end(kCapTokens)) return std::nullopt;
+            m |= 1u << uint32_t(it - std::begin(kCapTokens));
+        }
+        p = e + 1;
+    }
+    return m;
+}
+
+// Printable view of captured bytes: hex (first 64 bytes) + escaped text.
+inline std::string bytes_hex(std::string_view s, size_t max = 64) {
+    std::string o;
+    for (size_t i = 0; i < s.size() && i < max; ++i) o += std::format("{}{:02x}", i ? " " : "", uint8_t(s[i]));
+    if (s.size() > max) o += std::format(" .. (+{} B)", s.size() - max);
+    return o;
+}
+inline std::string bytes_text(std::string_view s, size_t max = 120) {
+    std::string o;
+    for (size_t i = 0; i < s.size() && i < max; ++i) {
+        const auto ch = uint8_t(s[i]);
+        if (ch == '\n') o += "\\n";
+        else if (ch >= 0x20 && ch < 0x7F && ch != '\\') o += char(ch);
+        else o += std::format("\\x{:02x}", ch);
+    }
+    if (s.size() > max) o += "..";
+    return o;
+}
+inline uint64_t fnv1a64(std::span<const uint8_t> b) {
+    uint64_t h = 14695981039346656037ull;
+    for (uint8_t x : b) h = (h ^ x) * 1099511628211ull;
+    return h;
+}
+inline uint64_t le64_at(std::span<const uint8_t> b, size_t off) {
+    uint64_t v = 0;
+    for (size_t i = 0; i < 8; ++i) v |= uint64_t(b[off + i]) << (8 * i);
+    return v;
+}
 
 struct Row {
     std::string kernel, impl, key;
@@ -1507,6 +1757,322 @@ void print_profile(const SiliconPhysicsProfile& p) {
     say("  [probe]   elapsed {:.1f} ms", p.elapsed_ms);
 }
 
+// =====================================================================================
+// run (Phase 2.4): parse -> verify IR -> compile -> certify (JOT-CERT/6) -> hybrid-verify (JOT-HYBRID/8) -> W^X RX load ->
+// ffi_call_wave_supervised (capability sandbox + SupervisoryWatchdog)
+// =====================================================================================
+// Owned, 64-byte aligned argument storage for `jot run`.
+struct RunBuf {
+    std::unique_ptr<uint8_t[]> raw;
+    uint8_t* p = nullptr;
+    size_t bytes = 0;
+    void alloc(size_t n) {
+        bytes = n;
+        raw = std::make_unique<uint8_t[]>(n + 64);
+        std::memset(raw.get(), 0, n + 64);
+        p = raw.get() + ((64 - (reinterpret_cast<uintptr_t>(raw.get()) & 63)) & 63);
+    }
+};
+
+// args[0] == "run". Exit codes: 0 ok, 1 usage, 2 verification / load failure, 5 host policy refusal (--allow omits a
+// granted capability, or a gate check failed), 6 a capability operation failed (sandbox / bounds / quota / io), 7 the
+// SupervisoryWatchdog tripped (deadline / cancel / quota) before the unit completed.
+int cmd_run(const std::vector<std::string>& args, bool json, const CacheOptions& copt) {
+    std::string file, sandbox, relpath, allow_csv;
+    bool allow_given = false, have_file = false;
+    uint64_t timeout_ms = 0;
+    std::vector<std::string> cli;
+    std::map<std::string, std::string> sets;  // --set NAME=VALUE scalar overrides
+    for (size_t i = 1; i < args.size(); ++i) {
+        const std::string& a = args[i];
+        auto next = [&]() -> std::optional<std::string> {
+            if (i + 1 >= args.size()) return std::nullopt;
+            return args[++i];
+        };
+        if (a == "--sandbox" || a == "--timeout-ms" || a == "--allow" || a == "--file" || a == "--arg" || a == "--set") {
+            auto v = next();
+            if (!v) {
+                jot_io::println(stderr, "jot run: {} needs a value", a);
+                return 1;
+            }
+            if (a == "--sandbox") sandbox = *v;
+            else if (a == "--allow") allow_csv = *v, allow_given = true;
+            else if (a == "--file") relpath = *v, have_file = true;
+            else if (a == "--arg") cli.push_back(*v);
+            else if (a == "--set") {
+                const size_t eq = v->find('=');
+                if (eq == std::string::npos || eq == 0) {
+                    jot_io::println(stderr, "jot run: --set expects NAME=VALUE");
+                    return 1;
+                }
+                sets[v->substr(0, eq)] = v->substr(eq + 1);
+            } else {
+                auto t = tcb_detail::parse_uint(*v);
+                if (!t) {
+                    jot_io::println(stderr, "jot run: --timeout-ms expects a decimal integer");
+                    return 1;
+                }
+                timeout_ms = *t;
+            }
+        } else if (!a.starts_with("--") && file.empty()) {
+            file = a;
+        } else {
+            jot_io::println(stderr, "jot run: unknown option '{}'", a);
+            print_usage(stderr);
+            return 1;
+        }
+    }
+    if (file.empty()) {
+        print_usage(stderr);
+        return 1;
+    }
+    const auto allowed = parse_allow_csv(allow_csv);
+    if (!allowed) {
+        jot_io::println(stderr, "jot run: --allow '{}' names an unknown capability (none, stdio, fs_read, fs_write, clock, args, watchdog)", allow_csv);
+        return 1;
+    }
+    auto out = [&](std::string_view s) {
+        if (!json) jot_io::println("{}", s);
+    };
+    auto fail_json = [&](int code, std::string_view stage, const std::string& err) {
+        if (json) {
+            jot_io::println("{}", JObj()
+                                      .add("schema", jstr("jot.run/1"))
+                                      .add("file", jstr(file))
+                                      .add("stage", jstr(stage))
+                                      .add("error", jstr(err))
+                                      .add("exit_code", jnum(code))
+                                      .add("result", jstr("FAILED"))
+                                      .str());
+        } else {
+            jot_io::println("  {}: {}", stage, err);
+            jot_io::println("RESULT: FAILED ({})", stage);
+        }
+        return code;
+    };
+    out(std::format("jot run {}", file));
+    // ---- 1..4: parse, verify IR, compile, certify (JOT-CERT/6) -----------------------------------------------------
+    auto P = run_pipeline(file);
+    if (!P) return fail_json(2, "pipeline", P.error());
+    if (!P->ok()) {
+        std::string why;
+        for (const auto& d : P->irc.diagnostics) why += std::format("{} {}: {}; ", d.code, d.where, d.message);
+        for (const auto& d : P->cert.diagnostics) why += std::format("{} {}: {}; ", d.code, d.where, d.message);
+        return fail_json(2, "tcb", why.empty() ? std::string("REJECTED") : why);
+    }
+    const IrContract& c = P->irc.contract;
+    out(std::format("  [tcb]       VERIFIED  {}  cert {}..  code={} B  @cap.grant({})", kCertSchema, to_hex(P->cert.cert_digest).substr(0, 16),
+                    P->cert.code_size, cap_mask_text(c.granted_caps)));
+    // ---- 5: 3-tier hybrid verification (JOT-HYBRID/8), served by the proof cache when possible ---------------------
+    const HybridRun H = run_hybrid(*P, copt);
+    if (!H.rep.verified) {
+        std::string why;
+        for (const TierReport* t : {&H.rep.tier1, &H.rep.tier2, &H.rep.tier3}) {
+            for (const auto& d : t->diagnostics) why += std::format("{} {}: {}; ", d.code, d.where, d.message);
+        }
+        return fail_json(2, "hybrid", why.empty() ? std::string("REJECTED") : why);
+    }
+    out(std::format("  [hybrid]    VERIFIED  {}  tiers 1/2/3 {:.1f} / {:.1f} / {:.1f} us{}", kHybridVerifierSchema.substr(0, kHybridVerifierSchema.find(' ')),
+                    H.rep.tier1.elapsed_us, H.rep.tier2.elapsed_us, H.rep.tier3.elapsed_us,
+                    H.cache_enabled ? (H.hit ? "  (proof cache HIT)" : "  (proof cache MISS, stored)") : "  (cache disabled)"));
+    // ---- 6: W^X RX load (zero-trust re-verification, sealed dispatch slot) -----------------------------------------
+    auto u = load_verified(*P);
+    if (!u) return fail_json(2, "load", u.error());
+    out(std::format("  [load]      W^X RW -> RX{}", P->cert.uses_cap_gate ? std::format(", dispatch slot 0x{:04x} sealed read-only", P->cert.cap_slot_offset)
+                                                                          : std::string()));
+    // ---- arguments: --file -> the first read-only u8 region sized by a u64 parameter (the sandbox-relative path);
+    //      other extents and scalars take defaults (--set NAME=VALUE overrides a scalar) ----------------------------
+    const size_t np = c.params.size();
+    std::vector<uint64_t> sval(np, 0);
+    std::vector<bool> sset(np, false);
+    auto pidx = [&](std::string_view name) -> int {
+        for (size_t i = 0; i < np; ++i) {
+            if (c.params[i].name == name) return int(i);
+        }
+        return -1;
+    };
+    int path_region = -1;
+    if (have_file) {
+        for (size_t i = 0; i < np && path_region < 0; ++i) {
+            const auto& p = c.params[i];
+            const int li = pidx(tcb_detail::trim(p.len_expr));
+            if (p.is_region && !p.is_mut && p.elem_size == 1 && li >= 0 && !c.params[size_t(li)].is_region) {
+                path_region = int(i);
+                sval[size_t(li)] = relpath.size();
+                sset[size_t(li)] = true;
+            }
+        }
+        if (path_region < 0) return fail_json(1, "arguments", "--file: the unit has no read-only u8 region sized by a u64 parameter");
+    }
+    for (const auto& [name, v] : sets) {
+        const int i = pidx(name);
+        if (i < 0 || c.params[size_t(i)].is_region) return fail_json(1, "arguments", std::format("--set {}: no scalar parameter of that name", name));
+        const std::string& t = c.params[size_t(i)].type_text;
+        uint64_t bits = 0;
+        if (t == "f64" || t == "f32") {
+            char* end = nullptr;
+            const double d = std::strtod(v.c_str(), &end);
+            if (!end || *end != '\0') return fail_json(1, "arguments", std::format("--set {}={}: not a number", name, v));
+            bits = t == "f64" ? std::bit_cast<uint64_t>(d) : uint64_t(std::bit_cast<uint32_t>(float(d)));
+        } else if (t == "bool") {
+            bits = v == "true" || v == "1";
+        } else if (!v.empty() && v[0] == '-') {
+            auto m = tcb_detail::parse_uint(std::string_view(v).substr(1));
+            if (!m) return fail_json(1, "arguments", std::format("--set {}={}: not an integer", name, v));
+            bits = uint64_t(-int64_t(*m));
+        } else {
+            auto m = v == "u64_max" ? std::optional<uint64_t>(UINT64_MAX) : tcb_detail::parse_uint(v);
+            if (!m) return fail_json(1, "arguments", std::format("--set {}={}: not an integer", name, v));
+            bits = *m;
+        }
+        sval[size_t(i)] = bits;
+        sset[size_t(i)] = true;
+    }
+    // defaults: the dimension of a read-only data region 1024, the capacity of a written buffer 4096, other u64 64,
+    // f64 1e-12, f32 1e-6, signed / bool 0
+    for (size_t i = 0; i < np; ++i) {
+        const auto& p = c.params[i];
+        if (!p.is_region) continue;
+        const int li = pidx(tcb_detail::trim(p.len_expr));
+        if (li < 0 || sset[size_t(li)]) continue;
+        sval[size_t(li)] = p.is_mut ? 4096 : 1024;
+        sset[size_t(li)] = true;
+    }
+    for (size_t i = 0; i < np; ++i) {
+        const auto& p = c.params[i];
+        if (p.is_region || sset[i]) continue;
+        const std::string& t = p.type_text;
+        sval[i] = t == "f64" ? std::bit_cast<uint64_t>(1e-12) : t == "f32" ? uint64_t(std::bit_cast<uint32_t>(1e-6f)) : t == "u64" ? 64u : 0u;
+    }
+    std::vector<RunBuf> bufs(np);
+    std::vector<GenericArg> gargs;
+    for (size_t i = 0; i < np; ++i) {
+        const auto& p = c.params[i];
+        if (!p.is_region) {
+            const std::string& t = p.type_text;
+            gargs.push_back(t == "f64"   ? GenericArg::f64(std::bit_cast<double>(sval[i]))
+                            : t == "f32" ? GenericArg::f32(std::bit_cast<float>(uint32_t(sval[i])))
+                            : t == "bool" ? GenericArg::boolean(sval[i] != 0)
+                            : (!t.empty() && t[0] == 'i') ? GenericArg::i64(int64_t(sval[i]))
+                                                          : GenericArg::u64(sval[i]));
+            continue;
+        }
+        const std::string le(tcb_detail::trim(p.len_expr));
+        uint64_t count = 0;
+        if (const int li = pidx(le); li >= 0) count = sval[size_t(li)];
+        else if (auto k = tcb_detail::parse_uint(le)) count = *k;
+        else return fail_json(1, "arguments", std::format("region {}: extent '{}' is neither a literal nor a parameter", p.name, le));
+        if (count > (uint64_t(64) << 20) / std::max<size_t>(1, p.elem_size)) return fail_json(1, "arguments", std::format("region {}: {} elements is too large", p.name, count));
+        bufs[i].alloc(size_t(count) * p.elem_size);
+        uint8_t* b = bufs[i].p;
+        if (int(i) == path_region) {
+            std::memcpy(b, relpath.data(), relpath.size());
+        } else if (!p.is_mut) {
+            for (size_t k = 0; k < count; ++k) {
+                if (p.elem_type == "f64") {
+                    const double v = 1.0 + 0.5 * double(k);
+                    std::memcpy(b + 8 * k, &v, 8);
+                } else if (p.elem_type == "f32") {
+                    const float v = 1.0f + 0.5f * float(k % 4096);
+                    std::memcpy(b + 4 * k, &v, 4);
+                } else if (p.elem_type == "u8" || p.elem_type == "i8") {
+                    b[k] = uint8_t('a' + k % 26);
+                } else if (p.elem_size == 8) {
+                    const uint64_t v = k;
+                    std::memcpy(b + 8 * k, &v, 8);
+                }
+            }
+        }
+        gargs.push_back(GenericArg::region_bytes(b, p.elem_size, size_t(count), p.is_mut, std::max<uint32_t>(64, p.req_align)));
+    }
+    CapPolicy pol;
+    pol.allowed_caps = *allowed;
+    if (!sandbox.empty()) pol.fs_sandbox_root = sandbox;
+    pol.capture_stdio = true;
+    pol.cli_args = cli;
+    WatchdogConfig wc;
+    wc.deadline_ms = timeout_ms;
+    std::string argline;
+    for (size_t i = 0; i < np; ++i) {
+        const auto& p = c.params[i];
+        argline += argline.empty() ? "" : ", ";
+        if (p.is_region) argline += std::format("{}[{}]{}", p.name, gargs[i].count, int(i) == path_region ? std::format("=\"{}\"", relpath) : "");
+        else if (p.type_text == "f64") argline += std::format("{}={}", p.name, std::bit_cast<double>(sval[i]));
+        else argline += std::format("{}={}", p.name, sval[i]);
+    }
+    out(std::format("  [policy]    --allow {}{}{}  (effective caps = granted & allowed = {})", allow_given ? cap_mask_text(*allowed) : std::string("(none given)"),
+                    sandbox.empty() ? std::string() : "  --sandbox " + sandbox, timeout_ms ? std::format("  --timeout-ms {}", timeout_ms) : std::string(),
+                    cap_mask_text(c.granted_caps & *allowed)));
+    out(std::format("  [args]      {}", argline));
+    // ---- 7: supervised execution ------------------------------------------------------------------------------------
+    auto r = ffi_call_wave_supervised(*u, c, gargs, pol, wc);
+    if (!r) return fail_json(5, "supervised call refused", r.error());
+    const std::string& rt = c.ret_type;
+    std::string result;
+    const bool u64_fail = (rt == "u64" || rt == "i64") && r->value.gpr_bits == UINT64_MAX;
+    if (rt == "f64") result = std::format("{}", std::bit_cast<double>(r->value.xmm0_bits));
+    else if (rt == "f32") result = std::format("{}", std::bit_cast<float>(uint32_t(r->value.xmm0_bits)));
+    else if (rt == "void") result = "void";
+    else if (!rt.empty() && rt[0] == 'i') result = std::format("{}", int64_t(r->value.gpr_bits));
+    else result = std::format("{}", r->value.gpr_bits);
+    const CapTelemetry& io = r->io;
+    const WatchdogReport& w = r->watchdog;
+    const int code = !io.last_error.empty() ? 6 : w.tripped ? 7 : 0;
+    if (json) {
+        JArr outs;
+        for (size_t i = 0; i < np; ++i) {
+            if (!c.params[i].is_region || !c.params[i].is_mut) continue;
+            const std::string_view sv(reinterpret_cast<const char*>(bufs[i].p), std::min<size_t>(bufs[i].bytes, 64));
+            outs.add(JObj().add("region", jstr(c.params[i].name)).add("bytes", jnum(uint64_t(bufs[i].bytes))).add("head_hex", jstr(bytes_hex(sv))).str());
+        }
+        jot_io::println("{}", JObj()
+                                  .add("schema", jstr("jot.run/1"))
+                                  .add("file", jstr(file))
+                                  .add("unit", jstr(P->kernel.unit_name))
+                                  .add("cert_schema", jstr(kCertSchema))
+                                  .add("cert_digest", jstr(to_hex(P->cert.cert_digest)))
+                                  .add("hybrid_schema", jstr(kHybridVerifierSchema.substr(0, kHybridVerifierSchema.find(' '))))
+                                  .add("hybrid_verdict", jstr(H.rep.verdict()))
+                                  .add("granted_caps", jstr(cap_mask_text(c.granted_caps)))
+                                  .add("allowed_caps", jstr(cap_mask_text(*allowed)))
+                                  .add("arguments", jstr(argline))
+                                  .add("result", jstr(result))
+                                  .add("result_is_u64_max", jbool(u64_fail))
+                                  .add("stdout_bytes", jnum(uint64_t(io.stdout_captured.size())))
+                                  .add("stdout_hex", jstr(bytes_hex(io.stdout_captured, 4096)))
+                                  .add("stdout_text", jstr(bytes_text(io.stdout_captured, 4096)))
+                                  .add("io_ops", jnum(io.io_ops))
+                                  .add("io_bytes", jnum(io.io_bytes))
+                                  .add("last_error", jstr(io.last_error))
+                                  .add("watchdog", JObj()
+                                                       .add("tripped", jbool(w.tripped))
+                                                       .add("reason", jstr(watchdog_reason_name(w.reason)))
+                                                       .add("elapsed_us", jnum(w.elapsed_us))
+                                                       .add("deadline_ms", jnum(timeout_ms))
+                                                       .str())
+                                  .add("outputs", outs.str())
+                                  .add("exit_code", jnum(code))
+                                  .str());
+        return code;
+    }
+    jot_io::println("  [result]    {}{}", result, u64_fail ? "  (u64_max: the unit reports a failed capability operation)" : "");
+    for (size_t i = 0; i < np; ++i) {
+        if (!c.params[i].is_region || !c.params[i].is_mut) continue;
+        const std::string_view sv(reinterpret_cast<const char*>(bufs[i].p), bufs[i].bytes);
+        jot_io::println("  [out]       {} ({} B): {}", c.params[i].name, bufs[i].bytes, bytes_hex(sv, 32));
+    }
+    jot_io::println("  [stdout]    {} B captured", io.stdout_captured.size());
+    if (!io.stdout_captured.empty()) {
+        jot_io::println("              hex : {}", bytes_hex(io.stdout_captured));
+        jot_io::println("              text: \"{}\"", bytes_text(io.stdout_captured));
+    }
+    jot_io::println("  [io]        io_ops={}  io_bytes={}  last_error={}", io.io_ops, io.io_bytes, io.last_error.empty() ? std::string("(none)") : io.last_error);
+    jot_io::println("  [watchdog]  tripped={}  reason={}  elapsed={} us{}", w.tripped ? "yes" : "no", watchdog_reason_name(w.reason), w.elapsed_us,
+                    timeout_ms ? std::format("  (deadline {} ms)", timeout_ms) : std::string("  (no deadline)"));
+    jot_io::println("RESULT: {}", code == 0 ? "OK" : code == 6 ? std::format("CAPABILITY FAILURE ({})", io.last_error) : std::string("WATCHDOG TRIPPED"));
+    return code;
+}
+
 int cmd_probe(bool json) {
     g_json = json;
     auto p = probe_silicon();
@@ -1657,6 +2223,20 @@ int cmd_bench(const std::filesystem::path& examples, bool json) {
     };
     P23Unit N23[kStdlibUnits];
     for (size_t i = 0; i < kStdlibUnits; ++i) N23[i].spec = kStdlibSpecs[i];
+    // Phase 2.4: capability-gated I/O + SupervisoryWatchdog units (ffi_call_wave_supervised).
+    struct P24Unit {
+        const char* file;
+        const char* key;
+        const char* role;
+        Pipeline P;
+        ExecutableUnit u;
+        double load_us = 0.0;
+    };
+    P24Unit N24[] = {
+        {"cap_stdio_clock_report.jots", "cap_stdio_clock_report", "stdio + clock: timed f64 sum, 16-byte report written to stdout", {}, {}, 0.0},
+        {"cap_fs_checksum.jots", "cap_fs_checksum", "fs_read + stdio: sandboxed file read, FNV-1a checksum to stdout", {}, {}, 0.0},
+        {"watchdog_converge_f64.jots", "watchdog_converge_f64", "watchdog: polled Newton sqrt iteration, deadline / cancel early exit", {}, {}, 0.0},
+    };
     const std::filesystem::path stdlib_dir = examples.parent_path() / "stdlib";
     std::optional<StdlibKernels> stdk;
     {
@@ -1724,6 +2304,17 @@ int cmd_bench(const std::filesystem::path& examples, bool json) {
                        2;
             }
         }
+        for (auto& q : N24) {
+            auto f = run_pipeline(examples / q.file);
+            if (!f) return say("  {}: {}", q.file, f.error()), 2;
+            q.P = std::move(*f);
+            if (q.P.irc.contract.lowering != "wave_ssa" || !q.P.irc.contract.uop_template.empty() ||
+                q.P.kernel.abi != abi::KernelAbi::WaveGeneric || q.P.irc.contract.granted_caps == 0) {
+                return say("  {}: expected a template-free uop.lower(wave_ssa) WaveGeneric unit with @cap.grant (got ABI '{}', caps {})", q.file,
+                           abi::abi_name(q.P.kernel.abi), cap_mask_text(q.P.irc.contract.granted_caps)),
+                       2;
+            }
+        }
         std::vector<const Pipeline*> all{&dot};
         for (auto& v : F) all.push_back(&v.P);
         for (auto& w : W) all.push_back(&w.P);
@@ -1732,6 +2323,7 @@ int cmd_bench(const std::filesystem::path& examples, bool json) {
         for (auto& q : N21) all.push_back(&q.P);
         for (auto& q : N22) all.push_back(&q.P);
         for (auto& q : N23) all.push_back(&q.P);
+        for (auto& q : N24) all.push_back(&q.P);
         for (const Pipeline* P : all) {
             say("  [certify] {:<18} {}  code={:>4} B insts={:>3} sha256={}..  template={}", P->kernel.unit_name,
                 P->ok() ? "VERIFIED" : "REJECTED", P->cert.code_size, P->cert.inst_count,
@@ -1782,6 +2374,13 @@ int cmd_bench(const std::filesystem::path& examples, bool json) {
             if (!qu) return say("  load {}: {}", q.file, qu.error()), 2;
             q.u = std::move(*qu);
         }
+        for (auto& q : N24) {
+            const auto l0 = std::chrono::steady_clock::now();
+            auto qu = load_verified(q.P);
+            q.load_us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - l0).count();
+            if (!qu) return say("  load {}: {}", q.file, qu.error()), 2;
+            q.u = std::move(*qu);
+        }
         {
             // Phase 2.3: the stdlib pipelines (certified + hybrid-verified above) are adopted by StdlibKernels, which
             // re-binds contract / certificate / hybrid report to the code bytes and maps each unit W^X.
@@ -1811,9 +2410,9 @@ int cmd_bench(const std::filesystem::path& examples, bool json) {
         if (!pu) return say("  load probe: {}", pu.error()), 2;
         probe_u = std::move(*pu);
         say("  [load]    W^X mapped (RW -> RX): dot_f32 + {} filter_gt_f32 lowerings + {} template-free @wave units + axpy_f32_aot + "
-            "{} Phase 2.1 generic units + {} Phase 2.2 units + {} Phase 2.3 stdlib containers + clock probe ({}/{} units certified (JOT-CERT/5) + "
-            "3-tier hybrid VERIFIED ({}))",
-            std::size(F), std::size(W), std::size(N21), std::size(N22), std::size(N23), all.size(), all.size(),
+            "{} Phase 2.1 generic units + {} Phase 2.2 units + {} Phase 2.3 stdlib containers + {} Phase 2.4 capability units + clock probe "
+            "({}/{} units certified ({}) + 3-tier hybrid VERIFIED ({}))",
+            std::size(F), std::size(W), std::size(N21), std::size(N22), std::size(N23), std::size(N24), all.size(), all.size(), kCertSchema,
             kHybridVerifierSchema.substr(0, kHybridVerifierSchema.find(' ')));
     }
 
@@ -4153,6 +4752,434 @@ int cmd_bench(const std::filesystem::path& examples, bool json) {
     fails += p23_fails;
     all_ok &= p23_ok;
 
+    // ---------------- Phase 2.4: capability-gated I/O + SupervisoryWatchdog (ffi_call_wave_supervised) ----------------
+    // The three capability units: certified (JOT-CERT/6), hybrid-verified (JOT-HYBRID/8), proof-cache round trip
+    // (JOT-CACHE/6 put -> zero-trust get), W^X RX-loaded with the sealed dispatch slot; positive / negative sandbox checks,
+    // DeadlineExceeded / ManualCancel early exits with Win64 non-volatile register checks, the watchdog_poll overhead and
+    // per-call timings.
+    JArr p24_units_json, p24_checks_json, p24_bench_json;
+    bool p24_ok = true;
+    size_t p24_checks = 0, p24_fails = 0, p24_units_passed = 0;
+    std::string p24_poll_json = "null";
+    uint64_t p24_certified = 0;
+    for (const auto& [P, h] : hybrid) p24_certified += P->ok() && h.verified ? 1 : 0;
+    {
+        auto expect24 = [&](bool cond, const std::string& what) {
+            ++p24_checks;
+            if (!cond) {
+                ++p24_fails;
+                if (p24_fails <= 12) say("    FAIL: phase2_4 {}", what);
+            }
+            return cond;
+        };
+        auto check24 = [&](std::string_view name, bool ok, const std::string& detail) {
+            expect24(ok, std::format("{}: {}", name, detail));
+            p24_checks_json.add(JObj().add("check", jstr(name)).add("passed", jbool(ok)).add("detail", jstr(detail)).str());
+            say("   [check]  {:<40} {:<4}  {}", name, ok ? "PASS" : "FAIL", detail.substr(0, 150));
+        };
+        P24Unit& p_stdio = N24[0];
+        P24Unit& p_fs = N24[1];
+        P24Unit& p_wd = N24[2];
+        const uint64_t tag = uint64_t(std::chrono::steady_clock::now().time_since_epoch().count());
+        std::error_code fec;
+        const std::filesystem::path tmp = std::filesystem::temp_directory_path(fec);
+        say("");
+        say("== phase2_4  capability-gated I/O + SupervisoryWatchdog ({} + {}, ffi_call_wave_supervised, W^X sealed dispatch slot)", kCertSchema,
+            kHybridVerifierSchema.substr(0, kHybridVerifierSchema.find(' ')));
+        say("  [certified] {}/{} units certified ({}) + 3-tier hybrid VERIFIED ({})", p24_certified, hybrid.size(), kCertSchema,
+            kHybridVerifierSchema.substr(0, kHybridVerifierSchema.find(' ')));
+        expect24(p24_certified == hybrid.size(), std::format("{}/{} units certified", p24_certified, hybrid.size()));
+        // ---- (1) the three units: certificate, hybrid, proof-cache round trip, RX load ------------------------------------
+        const std::filesystem::path cache_dir = tmp / std::format("jot_p24_cache_{:x}", tag);
+        for (P24Unit& q : N24) {
+            const Pipeline& P = q.P;
+            const HybridVerifyReport& h = hybrid.at(&P);
+            CacheOptions co;
+            co.dir = cache_dir;
+            co.max_bytes = uint64_t(64) << 20;
+            const auto c0 = std::chrono::steady_clock::now();
+            const HybridRun put = run_hybrid(P, co);
+            const auto c1 = std::chrono::steady_clock::now();
+            const HybridRun get = run_hybrid(P, co);
+            const auto c2 = std::chrono::steady_clock::now();
+            const double put_us = std::chrono::duration<double, std::micro>(c1 - c0).count();
+            const double get_us = std::chrono::duration<double, std::micro>(c2 - c1).count();
+            const bool cache_ok = put.cache_enabled && !put.hit && put.stored && put.rep.verified && get.hit && get.rep.verified &&
+                                  get.rep.tier1.obligations == put.rep.tier1.obligations && get.rep.tier3.obligations == put.rep.tier3.obligations;
+            const VerificationCertificate& ct = P.cert;
+            const bool passed = P.ok() && h.verified && cache_ok && q.u.loaded() && ct.granted_caps == P.irc.contract.granted_caps;
+            p24_units_passed += passed ? 1 : 0;
+            p24_ok &= passed;
+            expect24(passed, std::format("{}: TCB {} / hybrid {} / cache round trip {} / RX {}", q.key, P.ok() ? "ok" : "REJECTED", h.verdict(),
+                                         cache_ok ? "ok" : "FAILED", q.u.loaded() ? "loaded" : "NOT LOADED"));
+            say("  [unit]    {:<24} TCB VERIFIED  hybrid {}  t1/t2/t3 {:>9.1f} / {:>8.1f} / {:>8.1f} us  cache {} put {:.0f} us -> {} get {:.0f} us  "
+                "RX {}  caps {} (used {}){}",
+                q.key, h.verdict(), h.tier1.elapsed_us, h.tier2.elapsed_us, h.tier3.elapsed_us, put.hit ? "HIT" : "MISS", put_us, get.hit ? "HIT" : "MISS",
+                get_us, q.u.loaded() ? "loaded" : "FAILED", cap_mask_text(ct.granted_caps), cap_mask_text(ct.used_caps),
+                ct.uses_cap_gate ? std::format(", gate 0x{:04x} slot 0x{:04x}", ct.cap_gate_offset, ct.cap_slot_offset) : std::string(", no gate"));
+            p24_units_json.add(JObj()
+                                   .add("unit", jstr(q.key))
+                                   .add("file", jstr(P.path))
+                                   .add("role", jstr(q.role))
+                                   .add("abi", jstr(abi::abi_name(P.kernel.abi)))
+                                   .add("code_size", jnum(ct.code_size))
+                                   .add("inst_count", jnum(ct.inst_count))
+                                   .add("sha256_code", jstr(to_hex(ct.sha256_code)))
+                                   .add("cert_schema", jstr(kCertSchema))
+                                   .add("cert_digest", jstr(to_hex(ct.cert_digest)))
+                                   .add("ir_merkle_root", jstr(to_hex(P.merkle)))
+                                   .add("granted_caps", jstr(cap_mask_text(ct.granted_caps)))
+                                   .add("used_caps", jstr(cap_mask_text(ct.used_caps)))
+                                   .add("uses_watchdog", jbool(ct.uses_watchdog))
+                                   .add("uses_cap_gate", jbool(ct.uses_cap_gate))
+                                   .add("cap_gate_offset", ct.uses_cap_gate ? jnum(uint64_t(ct.cap_gate_offset)) : std::string("null"))
+                                   .add("cap_slot_offset", ct.uses_cap_gate ? jnum(uint64_t(ct.cap_slot_offset)) : std::string("null"))
+                                   .add("call_graph_max_stack", jnum(uint64_t(ct.call_graph_max_stack)))
+                                   .add("tcb_verdict", jstr(P.ok() ? "VERIFIED" : "REJECTED"))
+                                   .add("hybrid_verdict", jstr(h.verdict()))
+                                   .add("hybrid", hybrid_brief_json(h))
+                                   .add("cache", JObj()
+                                                     .add("schema", jstr("JOT-CACHE/6"))
+                                                     .add("first", jstr(put.hit ? "HIT" : "MISS"))
+                                                     .add("stored", jbool(put.stored))
+                                                     .add("second", jstr(get.hit ? "HIT" : "MISS"))
+                                                     .add("entry_bytes", jnum(get.entry_bytes))
+                                                     .add("put_us", jnum(put_us))
+                                                     .add("get_us", jnum(get_us))
+                                                     .add("round_trip", jbool(cache_ok))
+                                                     .str())
+                                   .add("rx_loaded", jbool(q.u.loaded()))
+                                   .add("rx_load_us", jnum(q.load_us))
+                                   .add("passed", jbool(passed))
+                                   .str());
+        }
+        std::filesystem::remove_all(cache_dir, fec);
+        auto nvp = NvProbe::make();
+        if (!nvp) return say("  phase2_4: {}", nvp.error()), 2;
+        const NvProbe& probe = *nvp;
+        const IrContract& c_stdio = p_stdio.P.irc.contract;
+        const IrContract& c_fs = p_fs.P.irc.contract;
+        const IrContract& c_wd = p_wd.P.irc.contract;
+        // ---- (2) stdio capture: Out[0..8] = le64(bits(sum)), Out[8..16] = le64(t1 - t0) == result, stdout == Out[0..16] ----
+        constexpr size_t kSn = 4096;
+        std::vector<double> sA(kSn);
+        for (size_t i = 0; i < kSn; ++i) sA[i] = 0.25 * double(i % 97) + 1.0 / double(i + 1);
+        double sref = 0.0;
+        for (double v : sA) sref += v;
+        alignas(64) std::array<uint8_t, 32> sOut{};
+        auto stdio_args = [&](size_t n) {
+            return std::vector<GenericArg>{GenericArg::u64(n), GenericArg::region(sA.data(), n, 8), GenericArg::region_bytes(sOut.data(), 1, 32, true, 8)};
+        };
+        CapPolicy pol_stdio;
+        pol_stdio.allowed_caps = kCapStdio | kCapClock;
+        pol_stdio.capture_stdio = true;
+        {
+            sOut.fill(0);
+            const auto a = stdio_args(kSn);
+            auto r = ffi_call_wave_supervised(p_stdio.u, c_stdio, a, pol_stdio);
+            const std::span<const uint8_t> o(sOut);
+            const bool ok = r && r->value.gpr_bits != UINT64_MAX && r->io.stdout_captured.size() == 16 &&
+                            std::memcmp(r->io.stdout_captured.data(), sOut.data(), 16) == 0 && le64_at(o, 0) == std::bit_cast<uint64_t>(sref) &&
+                            le64_at(o, 8) == r->value.gpr_bits && r->io.io_ops == 3 && r->io.io_bytes == 16 && r->io.last_error.empty() &&
+                            !r->watchdog.tripped;
+            check24("stdio capture (stdio + clock)", ok,
+                    r ? std::format("result dt={} ns, stdout {} B == Out[0..16] ({}), sum bits {:016x} {} reference, io_ops={} io_bytes={}", r->value.gpr_bits,
+                                    r->io.stdout_captured.size(), bytes_hex(r->io.stdout_captured, 16), le64_at(o, 0),
+                                    le64_at(o, 0) == std::bit_cast<uint64_t>(sref) ? "==" : "!=", r->io.io_ops, r->io.io_bytes)
+                      : r.error());
+        }
+        // ---- (3) sandboxed fs_read: FNV-1a of a file inside --sandbox, `../` traversal, missing policy cap, byte quota ----
+        const std::filesystem::path sandbox = tmp / std::format("jot_p24_sandbox_{:x}", tag);
+        std::filesystem::create_directories(sandbox, fec);
+        std::vector<uint8_t> fdata(1500);
+        for (size_t i = 0; i < fdata.size(); ++i) fdata[i] = uint8_t((i * 131 + 17) ^ (i >> 3));
+        {
+            std::ofstream f(sandbox / "data.bin", std::ios::binary);
+            f.write(reinterpret_cast<const char*>(fdata.data()), std::streamsize(fdata.size()));
+        }
+        {
+            std::ofstream f(tmp / std::format("jot_p24_secret_{:x}.bin", tag), std::ios::binary);
+            f << "secret";
+        }
+        const uint64_t fnv_ref = fnv1a64(fdata);
+        constexpr size_t kCap = 4096;
+        std::vector<uint8_t> fBuf(kCap);
+        alignas(64) std::array<uint8_t, 16> fOut{};
+        std::string fpath;
+        auto fs_args = [&](const std::string& path, size_t cap) {
+            fpath = path;
+            return std::vector<GenericArg>{GenericArg::u64(fpath.size()), GenericArg::region_bytes(fpath.data(), 1, fpath.size(), false, 1),
+                                           GenericArg::u64(cap), GenericArg::region_bytes(fBuf.data(), 1, cap, true, 1),
+                                           GenericArg::region_bytes(fOut.data(), 1, 16, true, 8)};
+        };
+        CapPolicy pol_fs;
+        pol_fs.allowed_caps = kCapFsRead | kCapStdio;
+        pol_fs.fs_sandbox_root = sandbox;
+        pol_fs.capture_stdio = true;
+        {
+            fOut.fill(0);
+            const auto a = fs_args("data.bin", kCap);
+            auto r = ffi_call_wave_supervised(p_fs.u, c_fs, a, pol_fs);
+            const bool ok = r && r->value.gpr_bits == fnv_ref && le64_at(fOut, 0) == fnv_ref && r->io.stdout_captured.size() == 8 &&
+                            std::memcmp(r->io.stdout_captured.data(), fOut.data(), 8) == 0 && r->io.io_ops == 2 &&
+                            r->io.io_bytes == fdata.size() + 8 && r->io.last_error.empty() && std::equal(fdata.begin(), fdata.end(), fBuf.begin());
+            check24("sandboxed fs_read (--sandbox)", ok,
+                    r ? std::format("FNV-1a {:016x} {} reference {:016x} over {} B read inside the sandbox, stdout {} B == Out[0..8], io_ops={} io_bytes={}",
+                                    r->value.gpr_bits, r->value.gpr_bits == fnv_ref ? "==" : "!=", fnv_ref, fdata.size(), r->io.stdout_captured.size(),
+                                    r->io.io_ops, r->io.io_bytes)
+                      : r.error());
+        }
+        {
+            fOut.fill(0xEE);
+            const auto a = fs_args(std::format("../jot_p24_secret_{:x}.bin", tag), kCap);
+            auto r = ffi_call_wave_supervised(p_fs.u, c_fs, a, pol_fs);
+            const bool ok = r && r->value.gpr_bits == UINT64_MAX && r->io.last_error == "cap.sandbox_denied" && r->io.stdout_captured.empty() &&
+                            fOut[0] == 0xEE;
+            check24("`../` traversal rejected", ok,
+                    r ? std::format("result {} (u64_max), last_error={}, stdout {} B, Out untouched", r->value.gpr_bits == UINT64_MAX ? "u64_max" : "VALUE",
+                                    r->io.last_error, r->io.stdout_captured.size())
+                      : r.error());
+        }
+        {
+            CapPolicy pol = pol_fs;
+            pol.allowed_caps = kCapStdio;  // fs_read missing
+            const auto a = fs_args("data.bin", kCap);
+            auto r = ffi_call_wave_supervised(p_fs.u, c_fs, a, pol);
+            const bool ok = !r && r.error().find("cap.policy_denied") != std::string::npos;
+            check24("missing policy cap rejected", ok, r ? std::string("ACCEPTED") : r.error());
+        }
+        {
+            CapPolicy pol = pol_fs;
+            pol.max_io_bytes = 64;  // fs_read out_cap 4096 > the byte quota
+            const auto a = fs_args("data.bin", kCap);
+            auto r = ffi_call_wave_supervised(p_fs.u, c_fs, a, pol);
+            const bool ok = r && r->value.gpr_bits == UINT64_MAX && r->io.last_error == "cap.quota_exceeded" && r->watchdog.tripped &&
+                            r->watchdog.reason == WatchdogReason::QuotaExceeded && r->io.stdout_captured.empty();
+            check24("byte quota rejected (max_io_bytes=64)", ok,
+                    r ? std::format("result {}, last_error={}, watchdog {} ({})", r->value.gpr_bits == UINT64_MAX ? "u64_max" : "VALUE", r->io.last_error,
+                                    r->watchdog.tripped ? "tripped" : "not tripped", watchdog_reason_name(r->watchdog.reason))
+                      : r.error());
+        }
+        // ---- (4) SupervisoryWatchdog early exits: 20 ms DeadlineExceeded, cross-thread ManualCancel (+ Win64 non-volatiles) ----
+        constexpr size_t kWn = 64;
+        std::vector<double> wIn(kWn), wOut(kWn);
+        for (size_t i = 0; i < kWn; ++i) wIn[i] = 2.0 + double(i);
+        auto wd_args = [&](size_t n, uint64_t max_iter, double eps) {
+            return std::vector<GenericArg>{GenericArg::u64(n), GenericArg::region(wIn.data(), n, 8), GenericArg::region_mut(wOut.data(), n, 8),
+                                           GenericArg::u64(max_iter), GenericArg::f64(eps)};
+        };
+        CapPolicy pol_wd;
+        pol_wd.allowed_caps = kCapWatchdog;
+        auto newton_ok = [&](size_t i) { return std::abs(wOut[i] * wOut[i] - wIn[i]) <= 1e-9 * wIn[i]; };
+        {
+            std::fill(wOut.begin(), wOut.end(), 0.0);
+            const auto a = wd_args(kWn, UINT64_MAX, -1.0);  // never converges: only the watchdog ends the run
+            WatchdogConfig wc;
+            wc.deadline_ms = 20;
+            auto r = ffi_call_wave_supervised(p_wd.u, c_wd, a, pol_wd, wc);
+            const bool ok = r && r->watchdog.tripped && r->watchdog.reason == WatchdogReason::DeadlineExceeded && r->watchdog.elapsed_us >= 20000 &&
+                            r->watchdog.elapsed_us < 20000 + 250000 && r->value.gpr_bits > 0 && newton_ok(0) && wOut[kWn - 1] == 0.0;
+            check24("DeadlineExceeded (20 ms)", ok,
+                    r ? std::format("tripped {} after {} us (deadline 20000 us, overshoot {} us), {} Newton steps, Out[0]^2 == In[0], element {} not started",
+                                    watchdog_reason_name(r->watchdog.reason), r->watchdog.elapsed_us,
+                                    int64_t(r->watchdog.elapsed_us) - 20000, r->value.gpr_bits, kWn - 1)
+                      : r.error());
+            std::fill(wOut.begin(), wOut.end(), 0.0);
+            WatchdogConfig wc2;
+            wc2.deadline_ms = 20;
+            SupervisoryWatchdog wd(wc2);
+            auto n = nv_supervised_call(probe, p_wd.u, c_wd, a, pol_wd, wd, 1);
+            const bool nok = n && n->clobbered.empty() && n->wd.reason == WatchdogReason::DeadlineExceeded && n->rax > 0 && newton_ok(0);
+            check24("DeadlineExceeded: Win64 non-volatiles", nok,
+                    n ? std::format("rbx rbp rsi rdi r12..r15 xmm6..xmm15 {} after the early exit ({} us, {})",
+                                    n->clobbered.empty() ? "intact" : "CLOBBERED: " + n->clobbered, n->wd.elapsed_us, watchdog_reason_name(n->wd.reason))
+                      : n.error());
+        }
+        {
+            std::fill(wOut.begin(), wOut.end(), 0.0);
+            const auto a = wd_args(kWn, UINT64_MAX, -1.0);
+            SupervisoryWatchdog wd;
+            std::thread canceller([&] {
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                wd.cancel();
+            });
+            auto r = ffi_call_wave_supervised(p_wd.u, c_wd, a, pol_wd, wd);
+            canceller.join();
+            const bool ok = r && r->watchdog.tripped && r->watchdog.reason == WatchdogReason::ManualCancel && r->value.gpr_bits > 0 && newton_ok(0) &&
+                            wOut[kWn - 1] == 0.0;
+            check24("ManualCancel (cross-thread)", ok,
+                    r ? std::format("cancel() from another thread after 5 ms: tripped {} after {} us, {} Newton steps", watchdog_reason_name(r->watchdog.reason),
+                                    r->watchdog.elapsed_us, r->value.gpr_bits)
+                      : r.error());
+            std::fill(wOut.begin(), wOut.end(), 0.0);
+            SupervisoryWatchdog wd2;
+            std::thread canceller2([&] {
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                wd2.cancel();
+            });
+            auto n = nv_supervised_call(probe, p_wd.u, c_wd, a, pol_wd, wd2, 2);
+            canceller2.join();
+            const bool nok = n && n->clobbered.empty() && n->wd.reason == WatchdogReason::ManualCancel && n->rax > 0;
+            check24("ManualCancel: Win64 non-volatiles", nok,
+                    n ? std::format("rbx rbp rsi rdi r12..r15 xmm6..xmm15 {} after the cancelled run ({} us)",
+                                    n->clobbered.empty() ? "intact" : "CLOBBERED: " + n->clobbered, n->wd.elapsed_us)
+                      : n.error());
+        }
+        {
+            // capability calls through the gate and the host dispatcher keep every Win64 non-volatile register too
+            sOut.fill(0);
+            const auto a = stdio_args(kSn);
+            SupervisoryWatchdog wd;
+            auto n = nv_supervised_call(probe, p_stdio.u, c_stdio, a, pol_stdio, wd, 3);
+            const bool sok = n && n->clobbered.empty() && n->rax != UINT64_MAX && le64_at(sOut, 0) == std::bit_cast<uint64_t>(sref) && n->io.io_ops == 3;
+            fOut.fill(0);
+            const auto b = fs_args("data.bin", kCap);
+            SupervisoryWatchdog wd2;
+            auto m = nv_supervised_call(probe, p_fs.u, c_fs, b, pol_fs, wd2, 4);
+            const bool fok = m && m->clobbered.empty() && m->rax == fnv_ref && m->io.io_ops == 2;
+            check24("gate calls: Win64 non-volatiles", sok && fok,
+                    std::format("cap_stdio_clock_report {} (3 gate calls), cap_fs_checksum {} (2 gate calls, FNV {})",
+                                n ? (n->clobbered.empty() ? std::string("intact") : "CLOBBERED: " + n->clobbered) : n.error(),
+                                m ? (m->clobbered.empty() ? std::string("intact") : "CLOBBERED: " + m->clobbered) : m.error(),
+                                m && m->rax == fnv_ref ? "==" : "!="));
+        }
+        // ---- (5) watchdog_poll overhead: the same Newton unit with every cap.watchdog_poll() replaced by const.bool(false) ----
+        const auto reading = thermal.sample();
+        const double core_per_tsc = reading.core_ghz / timer.tsc_ghz();
+        {
+            std::string src;
+            {
+                std::ifstream f(p_wd.P.path, std::ios::binary);
+                src.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+            }
+            auto replace_all = [](std::string s, std::string_view from, std::string_view to) {
+                for (size_t p = s.find(from); p != std::string::npos; p = s.find(from, p + to.size())) s.replace(p, from.size(), to);
+                return s;
+            };
+            src = replace_all(replace_all(std::move(src), "@cap.grant(watchdog)", "@cap.grant(none)"), "cap.watchdog_poll()", "const.bool(false)");
+            const std::filesystem::path np = tmp / std::format("jot_p24_nopoll_{:x}.jots", tag);
+            {
+                std::ofstream f(np, std::ios::binary);
+                f << src;
+            }
+            auto nopoll = run_pipeline(np);
+            std::filesystem::remove(np, fec);
+            std::optional<ExecutableUnit> nu;
+            if (nopoll && nopoll->ok()) {
+                if (auto l = load_verified(*nopoll)) nu.emplace(std::move(*l));
+            }
+            if (expect24(nu.has_value(), "no-poll Newton variant certified and loaded")) {
+                constexpr size_t kPn = 64;
+                constexpr uint64_t kIters = 1024;
+                std::vector<double> o1(kPn), o2(kPn);
+                const std::vector<GenericArg> a1{GenericArg::u64(kPn), GenericArg::region(wIn.data(), kPn, 8), GenericArg::region_mut(o1.data(), kPn, 8),
+                                                 GenericArg::u64(kIters), GenericArg::f64(-1.0)};
+                const std::vector<GenericArg> a2{GenericArg::u64(kPn), GenericArg::region(wIn.data(), kPn, 8), GenericArg::region_mut(o2.data(), kPn, 8),
+                                                 GenericArg::u64(kIters), GenericArg::f64(-1.0)};
+                CapPolicy pol0;
+                auto r1 = ffi_call_wave_supervised(p_wd.u, c_wd, a1, pol_wd);
+                auto r2 = ffi_call_wave_supervised(*nu, nopoll->irc.contract, a2, pol0);
+                const bool same = r1 && r2 && r1->value.gpr_bits == kPn * kIters && r2->value.gpr_bits == kPn * kIters &&
+                                  std::memcmp(o1.data(), o2.data(), kPn * 8) == 0 && !r1->watchdog.tripped;
+                expect24(same, "poll / no-poll Newton variants agree bit-exactly (result N * max_iter, Out bytes)");
+                const std::vector<std::function<void()>> fns{
+                    [&] { g_sink_u = ffi_call_wave_supervised(p_wd.u, c_wd, a1, pol_wd).value_or(SupervisedResult{}).value.gpr_bits; },
+                    [&] { g_sink_u = ffi_call_wave_supervised(*nu, nopoll->irc.contract, a2, pol0).value_or(SupervisedResult{}).value.gpr_bits; }};
+                const auto st = timer.measure_interleaved(fns, 101, 5);
+                const double poll_ns = std::max(st[0].median, 1.0) / timer.tsc_ghz(), nopoll_ns = std::max(st[1].median, 1.0) / timer.tsc_ghz();
+                const double polls = double(kPn * kIters + kPn + 1);
+                const double per_poll = (poll_ns - nopoll_ns) / polls;
+                const double per_iter = poll_ns / double(kPn * kIters);
+                say("   [poll]   watchdog_poll overhead: {:.4f} ns/poll ({:+.3f}%), {:.3f} ns per Newton step with polls vs {:.3f} ns without "
+                    "({} polls / call, {:.3f} core cycles per poll)",
+                    per_poll, 100.0 * (poll_ns - nopoll_ns) / nopoll_ns, per_iter, nopoll_ns / double(kPn * kIters), uint64_t(polls),
+                    per_poll * timer.tsc_ghz() * core_per_tsc);
+                p24_poll_json = JObj()
+                                    .add("method", jstr("watchdog_converge_f64 vs the same unit with cap.watchdog_poll() -> const.bool(false) (TCB-certified, "
+                                                        "@cap.grant(none)); N = 64, max_iter = 1024, eps = -1 (every element runs max_iter steps); "
+                                                        "block-interleaved medians"))
+                                    .add("polls_per_call", jnum(uint64_t(polls)))
+                                    .add("with_polls_ns", jnum(poll_ns))
+                                    .add("without_polls_ns", jnum(nopoll_ns))
+                                    .add("overhead_ns_per_poll", jnum(per_poll))
+                                    .add("overhead_ns_per_iter", jnum(per_poll))
+                                    .add("overhead_cycles_per_poll", jnum(per_poll * timer.tsc_ghz() * core_per_tsc))
+                                    .add("overhead_percent", jnum(100.0 * (poll_ns - nopoll_ns) / nopoll_ns))
+                                    .add("ns_per_newton_step_with_polls", jnum(per_iter))
+                                    .add("ns_per_newton_step_without_polls", jnum(nopoll_ns / double(kPn * kIters)))
+                                    .add("bit_exact", jbool(same))
+                                    .str();
+            }
+        }
+        // ---- (6) per-call timings of the three units (every call through ffi_call_wave_supervised) ----------------------
+        {
+            constexpr size_t kWt = 256;
+            std::vector<double> tIn(kWt), tOut(kWt);
+            for (size_t i = 0; i < kWt; ++i) tIn[i] = 1.0 + 0.75 * double(i);
+            const std::vector<GenericArg> aw{GenericArg::u64(kWt), GenericArg::region(tIn.data(), kWt, 8), GenericArg::region_mut(tOut.data(), kWt, 8),
+                                             GenericArg::u64(64), GenericArg::f64(1e-12)};
+            const auto as = stdio_args(kSn);
+            const auto af = fs_args("data.bin", kCap);
+            auto rs = ffi_call_wave_supervised(p_stdio.u, c_stdio, as, pol_stdio);
+            auto rf = ffi_call_wave_supervised(p_fs.u, c_fs, af, pol_fs);
+            auto rw = ffi_call_wave_supervised(p_wd.u, c_wd, aw, pol_wd);
+            bool conv = rw.has_value();
+            for (size_t i = 0; conv && i < kWt; ++i) conv = std::abs(tOut[i] * tOut[i] - tIn[i]) <= 1e-9 * tIn[i];
+            const bool ok_s = rs && rs->value.gpr_bits != UINT64_MAX && le64_at(sOut, 0) == std::bit_cast<uint64_t>(sref);
+            const bool ok_f = rf && rf->value.gpr_bits == fnv_ref;
+            const bool ok_w = conv && !rw->watchdog.tripped && rw->value.gpr_bits < kWt * 64;
+            const std::vector<std::function<void()>> fns{
+                [&] { g_sink_u = ffi_call_wave_supervised(p_stdio.u, c_stdio, as, pol_stdio).value_or(SupervisedResult{}).value.gpr_bits; },
+                [&] { g_sink_u = ffi_call_wave_supervised(p_fs.u, c_fs, af, pol_fs).value_or(SupervisedResult{}).value.gpr_bits; },
+                [&] { g_sink_u = ffi_call_wave_supervised(p_wd.u, c_wd, aw, pol_wd).value_or(SupervisedResult{}).value.gpr_bits; }};
+            const auto st = timer.measure_interleaved(fns, 201, 10);
+            struct T {
+                const char* unit;
+                const char* work;
+                double units;
+                bool ok;
+                std::string check;
+            };
+            const T rows[] = {
+                {"cap_stdio_clock_report", "f64 elements summed (+2 clock, 1 stdio gate call)", double(kSn), ok_s, "Out[0..8] == le64(bits(sum)), stdout 16 B"},
+                {"cap_fs_checksum", "file bytes hashed (fs_read + stdio gate calls)", double(fdata.size()), ok_f, "result == FNV-1a(file)"},
+                {"watchdog_converge_f64", "elements converged (polled Newton)", double(kWt), ok_w,
+                 std::format("{} Newton steps, every Out[i]^2 == In[i]", rw ? rw->value.gpr_bits : 0)},
+            };
+            say("   {:<24} {:<52} {:>12} {:>12} {:>10}  {}", "unit", "work / call", "ns / call", "ns / unit", "unit/cyc", "check");
+            for (size_t i = 0; i < std::size(rows); ++i) {
+                const double ns = std::max(st[i].median, 1.0) / timer.tsc_ghz();
+                const double cyc = st[i].median * core_per_tsc;
+                expect24(rows[i].ok, std::format("{} timing correctness: {}", rows[i].unit, rows[i].check));
+                say("   {:<24} {:<52} {:>12.1f} {:>12.3f} {:>10.4f}  {}", rows[i].unit, rows[i].work, ns, ns / rows[i].units,
+                    rows[i].units / std::max(cyc, 1.0), rows[i].ok ? rows[i].check : "FAIL " + rows[i].check);
+                p24_bench_json.add(JObj()
+                                       .add("unit", jstr(rows[i].unit))
+                                       .add("work", jstr(rows[i].work))
+                                       .add("work_units", jnum(rows[i].units))
+                                       .add("samples", jnum(uint64_t(st[i].samples)))
+                                       .add("migrated", jnum(uint64_t(st[i].migrated)))
+                                       .add("ns_per_call", jnum(ns))
+                                       .add("p10_ns", jnum(std::max(st[i].p10, 1.0) / timer.tsc_ghz()))
+                                       .add("p90_ns", jnum(std::max(st[i].p90, 1.0) / timer.tsc_ghz()))
+                                       .add("ns_per_unit", jnum(ns / rows[i].units))
+                                       .add("units_per_core_cycle", jnum(rows[i].units / std::max(cyc, 1.0)))
+                                       .add("check", jstr(rows[i].check))
+                                       .add("passed", jbool(rows[i].ok))
+                                       .str());
+            }
+            say("   (every call: ffi_call_wave_supervised gate checks + CapContext + SupervisoryWatchdog (no deadline thread) + the RX unit;");
+            say("    cap_fs_checksum includes the sandboxed path resolution and the host file read in jot_cap_dispatch)");
+        }
+        std::filesystem::remove_all(sandbox, fec);
+        std::filesystem::remove(tmp / std::format("jot_p24_secret_{:x}.bin", tag), fec);
+        p24_ok &= p24_fails == 0 && p24_units_passed == std::size(N24);
+        say("  [phase2_4] {} units passed, {} checks, {} failed", p24_units_passed, p24_checks, p24_fails);
+    }
+    checks += p24_checks;
+    fails += p24_fails;
+    all_ok &= p24_ok;
+
     // ---------------- Phase 2: ARM64 NEON cross-ISA (compile -> ARM64 TCB -> emulator) ----------------
     JArr arm_json;
     size_t arm_verified = 0;
@@ -4592,6 +5619,14 @@ int cmd_bench(const std::filesystem::path& examples, bool json) {
         for (const auto& g : N22) units.add(unit_json(g.P, g.key, "phase2_2", std::format("jot {} ({}, ffi_call_wave_generic)", g.key, g.construct)));
         uint64_t certified = 0;
         for (const auto& [P, h] : hybrid) certified += P->ok() ? 1 : 0;
+        // "phase2_3" keeps reporting the corpus through Phase 2.3 (every unit except the Phase 2.4 capability units);
+        // the whole corpus (including Phase 2.4) is reported at the top level and in "phase2_4".
+        uint64_t p23_corpus = 0, p23_certified = 0;
+        for (const auto& [P, h] : hybrid) {
+            if (std::ranges::any_of(N24, [&](const P24Unit& q) { return &q.P == P; })) continue;
+            ++p23_corpus;
+            p23_certified += P->ok() ? 1 : 0;
+        }
         JObj doc;
         doc.add("schema", jstr("jot.bench/1"))
             .add("tool", jstr("jot bench"))
@@ -4737,9 +5772,9 @@ int cmd_bench(const std::filesystem::path& examples, bool json) {
                                  .add("hybrid_schema", jstr(kHybridVerifierSchema))
                                  .add("units", p23_units_json.str())
                                  .add("certified", JObj()
-                                                       .add("units", jnum(uint64_t(hybrid.size())))
-                                                       .add("verified", jnum(certified))
-                                                       .add("verdict", jstr(certified == hybrid.size() ? "VERIFIED" : "REJECTED"))
+                                                       .add("units", jnum(p23_corpus))
+                                                       .add("verified", jnum(p23_certified))
+                                                       .add("verdict", jstr(p23_certified == p23_corpus ? "VERIFIED" : "REJECTED"))
                                                        .str())
                                  .add("safety", p23_safety_json.str())
                                  .add("safety_checks", jnum(uint64_t(p23_safety)))
@@ -4752,6 +5787,30 @@ int cmd_bench(const std::filesystem::path& examples, bool json) {
                                                      "gate_n0_ns = the same handle call with an empty batch"))
                                  .add("benchmarks", p23_bench_json.str())
                                  .add("passed", jbool(p23_ok))
+                                 .str())
+            .add("phase2_4", JObj()
+                                 .add("slice", jstr("phase2.4C"))
+                                 .add("capabilities", jstr("@cap.grant(stdio, fs_read, fs_write, clock, args, watchdog); cap.* ops lowered to "
+                                                           "`mov ecx, <CapOpId>; call __jot_cap_gate` (24-byte gate, sealed read-only dispatch slot)"))
+                                 .add("runtime", jstr("ffi_call_wave_supervised: host CapPolicy (allowed caps, fs sandbox root, io quotas, captured stdio) "
+                                                      "+ SupervisoryWatchdog (deadline / ManualCancel / quota) via KernelCtx::watchdog_flag"))
+                                 .add("cert_schema", jstr(kCertSchema))
+                                 .add("hybrid_schema", jstr(kHybridVerifierSchema))
+                                 .add("cache_schema", jstr("JOT-CACHE/6"))
+                                 .add("units", p24_units_json.str())
+                                 .add("units_passed", jnum(uint64_t(p24_units_passed)))
+                                 .add("certified", JObj()
+                                                       .add("units", jnum(uint64_t(hybrid.size())))
+                                                       .add("verified", jnum(p24_certified))
+                                                       .add("verdict", jstr(p24_certified == hybrid.size() ? "VERIFIED" : "REJECTED"))
+                                                       .str())
+                                 .add("checks", p24_checks_json.str())
+                                 .add("checks_total", jnum(uint64_t(p24_checks)))
+                                 .add("failed", jnum(uint64_t(p24_fails)))
+                                 .add("watchdog_poll_overhead", p24_poll_json)
+                                 .add("timing", jstr("block-interleaved lfence;rdtscp medians; every call through ffi_call_wave_supervised"))
+                                 .add("benchmarks", p24_bench_json.str())
+                                 .add("passed", jbool(p24_ok))
                                  .str())
             .add("result", jstr(all_ok ? "ALL CHECKS PASSED" : "CHECK FAILURES"));
         jot_io::println("{}", doc.str());
@@ -4809,6 +5868,7 @@ int main(int argc, char** argv) {
     try {
         if (!bad_opt && args.size() == 2 && args[0] == "verify") return cmd_verify(args[1], json, copt);
         if (!bad_opt && !args.empty() && args[0] == "view") return cmd_view(args, json);
+        if (!bad_opt && !args.empty() && args[0] == "run") return cmd_run(args, json, copt);
         if (args.size() == 1 && args[0] == "probe") return cmd_probe(json);
         if (!args.empty() && args[0] == "bench" && args.size() <= 2) {
             return cmd_bench(args.size() == 2 ? std::filesystem::path(args[1]) : find_examples(), json);

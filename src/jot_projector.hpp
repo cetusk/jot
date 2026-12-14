@@ -29,6 +29,13 @@
 // spills) and a "Static Call Graph & Stack Bound" table (text / Markdown / JSON). uop.lower(wave_ssa) units are
 // compiled with compile_wave_unit() so the TCB certifies the @module FunctionSpans. ARM64 reports Phase 2.2
 // units as unavailable (x86-64 only), like the Phase 2.1 generic units.
+//
+// Phase 2.4 (docs/PHASE_2_4_SPEC.md): @cap.grant(...) and the cap.* operations are projected into C++23 audit code (a
+// `namespace cap` surface of the used operations, each call annotated with its CapOpId / required capability and the
+// __jot_cap_gate path; cap.watchdog_poll() as the plain load of *ctx->watchdog_flag), and a "Capability & Watchdog Audit
+// Table" (text / Markdown / JSON "phase2_4") lists granted vs statically used capabilities, unused grants, the gate offset
+// and its read-only dispatch slot, gate call sites (+48 B each), IR / machine poll counts and the sandbox policy the host
+// must supply. ARM64 reports Phase 2.4 capability units as unavailable (x86-64 Win64 gate / KernelCtx only).
 #pragma once
 
 #include "jot_arm64_encoder.hpp"
@@ -166,6 +173,30 @@ struct Phase23Meta {
     size_t bounds = 0;  // proof.bounds witnesses (@wave + @fn bodies)
 };
 
+// Phase 2.4: the capability / watchdog facts of a unit (IR: @cap.grant + cap.* ops; x86-64: TCB certificate + machine code).
+struct Phase24Meta {
+    bool present = false;   // a non-empty @cap.grant, any cap.* operation, or a __jot_cap_gate in the code
+    uint32_t granted = 0;   // @cap.grant mask (TCB parse_cap_grant)
+    uint32_t used = 0;      // statically used capabilities (cap.* operations incl. cap.watchdog_poll)
+    struct Op {
+        std::string name;    // "fs_read"
+        uint32_t op_id = 0;  // CapOpId (0: cap.watchdog_poll, no gate)
+        uint32_t cap = 0;    // required capability bit
+        size_t sites = 0;    // IR occurrences
+    };
+    std::vector<Op> ops;
+    size_t io_sites = 0, polls_ir = 0;
+    // x86-64 (TCB certificate + decoded machine code); mc == false when the x86-64 view is unavailable
+    bool mc = false;
+    uint32_t cert_granted = 0, cert_used = 0;
+    bool cert_watchdog = false, gate = false;
+    uint32_t gate_offset = 0, slot_offset = 0;
+    size_t code_bytes = 0, gate_calls = 0, polls_mc = 0;
+    std::vector<uint32_t> gate_ops;  // `mov ecx, <CapOpId>` of each gate call, in code order
+    std::string unused_note;
+    std::vector<std::string> sandbox;  // host sandbox policy requirements
+};
+
 struct ProjectionReport {
     std::string unit;
     std::string merkle_root;
@@ -179,6 +210,7 @@ struct ProjectionReport {
     TypeRegistry types;
     std::vector<TypeDiagnostic> type_diagnostics;
     Phase23Meta p23;
+    Phase24Meta p24;
     std::vector<ArchView> arches;
     std::vector<CrossIsaRow> cross;
 };
@@ -203,12 +235,36 @@ inline std::string replace_all(std::string s, std::string_view from, std::string
 inline bool is_alpha(char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'; }
 
 // Drops SSA sigils and turns dotted op names (load.vec, idx.align_down) into C++ identifiers.
+inline bool cpp_keyword(std::string_view w) {
+    static constexpr std::string_view kKw[] = {
+        "alignas", "alignof", "and", "and_eq", "asm", "auto", "bitand", "bitor", "bool", "break", "case", "catch", "char", "char8_t",
+        "char16_t", "char32_t", "class", "compl", "concept", "const", "consteval", "constexpr", "constinit", "const_cast", "continue",
+        "co_await", "co_return", "co_yield", "decltype", "default", "delete", "do", "double", "dynamic_cast", "else", "enum", "explicit",
+        "export", "extern", "false", "float", "for", "friend", "goto", "if", "inline", "int", "long", "mutable", "namespace", "new",
+        "noexcept", "not", "not_eq", "nullptr", "operator", "or", "or_eq", "private", "protected", "public", "register",
+        "reinterpret_cast", "requires", "return", "short", "signed", "sizeof", "static", "static_assert", "static_cast", "struct",
+        "switch", "template", "this", "thread_local", "throw", "true", "try", "typedef", "typeid", "typename", "union", "unsigned",
+        "using", "virtual", "void", "volatile", "wchar_t", "while", "xor", "xor_eq"};
+    return std::ranges::find(kKw, w) != std::end(kKw);
+}
+
 inline std::string cppize(std::string s) {
     std::string out;
     out.reserve(s.size());
     for (size_t i = 0; i < s.size(); ++i) {
         const char c = s[i];
-        if (c == '%') continue;
+        if (c == '%') {
+            // an SSA name that spells a C++ keyword (%short, %default, ..) becomes `short_`, `default_`, ..
+            size_t e = i + 1;
+            while (e < s.size() && (is_alpha(s[e]) || (s[e] >= '0' && s[e] <= '9'))) ++e;
+            const std::string_view w(s.data() + i + 1, e - i - 1);
+            if (cpp_keyword(w)) {
+                out += w;
+                out += '_';
+                i = e - 1;
+            }
+            continue;
+        }
         if (c == '.' && i > 0 && i + 1 < s.size() && is_alpha(s[i - 1]) && is_alpha(s[i + 1])) {
             out.push_back('_');
             continue;
@@ -437,6 +493,11 @@ inline std::optional<std::string> render_wave_op(std::string_view rhs, std::stri
         for (size_t k = 1; k < a.size(); ++k) args += (k > 1 ? ", " : "") + a[k];
         return std::format("{}({})", a[0], args);
     }
+    if (base.starts_with("cap.")) {  // Phase 2.4: the capability surface declared in `namespace cap` above the entry
+        std::string args;
+        for (size_t k = 0; k < a.size(); ++k) args += (k ? ", " : "") + a[k];
+        return std::format("cap::{}({})", base.substr(4), args);
+    }
     (void)regions;
     return std::nullopt;
 }
@@ -462,6 +523,37 @@ inline std::optional<std::string> render_wave_store(std::string_view h, const st
     return std::nullopt;
 }
 
+// Phase 2.4: cap.<name> -> CapOpId (0 for cap.watchdog_poll: a plain load, no gate call; UINT32_MAX if unknown)
+inline uint32_t cap_op_id_of(std::string_view name) {
+    for (uint32_t id = kCapOpMin; id <= kCapOpMax; ++id) {
+        if (name == cap_op_name(id)) return id;
+    }
+    return name == "watchdog_poll" ? 0u : UINT32_MAX;
+}
+// The audit note of one cap.<name>(..) call.
+inline std::string cap_call_note(std::string_view name, uint32_t granted) {
+    const uint32_t id = cap_op_id_of(name);
+    if (id == 0) {
+        return std::format("cap.watchdog_poll: mov r, [ctx+{}] ; mov r, [r] ; test ; setnz -- reads the SupervisoryWatchdog flag, never writes it{}",
+                           abi::kCtxWatchdogFlagOffset, (granted & kCapWatchdog) ? "" : " (NOT GRANTED)");
+    }
+    if (id == UINT32_MAX) return std::format("cap.{}: unknown capability operation", name);
+    const uint32_t bit = required_cap_bit(id);
+    return std::format("cap.{}: mov ecx, {} ; call __jot_cap_gate (args in KernelCtx cap_args, rdx = &KernelCtx); requires {}{}; UINT64_MAX on failure",
+                       name, id, cap_mask_text(bit), (granted & bit) ? "" : " (NOT GRANTED)");
+}
+// The C++23 declaration of one capability operation (`namespace cap` audit surface).
+inline std::string cap_decl(std::string_view name) {
+    if (name == "stdio_write") return "uint64_t stdio_write(const uint8_t* buf, uint64_t len);           // -> len written to stdout";
+    if (name == "stdio_read") return "uint64_t stdio_read(uint8_t* buf, uint64_t cap);                   // <- bytes read from stdin (<= cap)";
+    if (name == "fs_read") return "uint64_t fs_read(const uint8_t* path, uint64_t path_len, uint8_t* out, uint64_t out_cap);  // file bytes (<= out_cap)";
+    if (name == "fs_write") return "uint64_t fs_write(const uint8_t* path, uint64_t path_len, const uint8_t* data, uint64_t len);  // bytes written";
+    if (name == "clock_ns") return "uint64_t clock_ns();                                                 // monotonic nanoseconds";
+    if (name == "args_copy") return "uint64_t args_copy(uint64_t idx, uint8_t* out, uint64_t out_cap);   // full length of argument idx";
+    if (name == "watchdog_poll") return "bool watchdog_poll();                                            // *ctx->watchdog_flag != 0 (plain load)";
+    return std::format("/* unknown cap.{} */", name);
+}
+
 inline std::string decompile(const UnitIR& ir) {
     const Directive* unit = ir.find("unit");
     const Directive* ax = ir.find("axiom");
@@ -476,7 +568,47 @@ inline std::string decompile(const UnitIR& ir) {
     };
     line(0, "// jot Human-View Projector: decompiled audit view (one-way; NEVER fed back into compilation)");
     line(0, std::format("// unit {}   IR Merkle root {}", unit ? unit->header : "?", to_hex(merkle_root(ir))));
-    if (cap) line(0, std::format("// @cap.grant{}: no syscalls, no heap, no I/O, no indirect control flow", cap->header));
+    uint32_t granted = 0;
+    if (cap) granted = tcb_detail::parse_cap_grant(cap->header, [](auto&&...) {}).value_or(0u);
+    // Phase 2.4: the cap.* operations used anywhere in @wave / @fn bodies (first-use order)
+    std::vector<std::string> cap_used;
+    {
+        std::function<void(const std::vector<Stmt>&)> scan = [&](const std::vector<Stmt>& body) {
+            for (const Stmt& st : body) {
+                for (const tcb_detail::CapOpUse& u : tcb_detail::find_cap_ops(st.head)) {
+                    if (std::ranges::find(cap_used, u.name) == cap_used.end()) cap_used.push_back(u.name);
+                }
+                scan(st.body);
+            }
+        };
+        for (const Directive& d : ir.directives) {
+            if (d.name == "wave" || d.name == "fn") scan(d.body);
+        }
+    }
+    if (cap && (granted & kAllCapsMask) == 0 && cap_used.empty()) {
+        line(0, std::format("// @cap.grant{}: no syscalls, no heap, no I/O, no indirect control flow", cap->header));
+    } else if (cap || !cap_used.empty()) {
+        const uint32_t io = granted & kIoCapsMask;
+        line(0, std::format("// @cap.grant{}: no syscalls, no heap, no indirect control flow; {}{}", cap ? cap->header : std::string("(?)"),
+                            io ? std::format("host I/O ({}) only through `call __jot_cap_gate` (24-byte sealed final span: sub rsp, 40 ; "
+                                             "call [rip+6] -> read-only dispatch slot ; add rsp, 40 ; ret), CapOpId in ecx, &KernelCtx in rdx, "
+                                             "re-checked by jot_cap_dispatch (grant & --allow, bounds, quota, sandbox)",
+                                             cap_mask_text(io))
+                               : std::string("no host I/O"),
+                            (granted & kCapWatchdog) ? std::format("; cap.watchdog_poll() reads the SupervisoryWatchdog flag at [ctx+{}] (never written)",
+                                                                   abi::kCtxWatchdogFlagOffset)
+                                                     : std::string()));
+        if (!cap_used.empty()) {
+            line(0, "namespace cap {  // Phase 2.4 capability surface used by this unit (audit declarations; KernelCtx implicit)");
+            for (const std::string& n : cap_used) {
+                const uint32_t id = cap_op_id_of(n);
+                const uint32_t bit = id == 0 ? uint32_t(kCapWatchdog) : id == UINT32_MAX ? 0u : required_cap_bit(id);
+                line(1, std::format("[[nodiscard]] {}  // {}, requires {}{}", cap_decl(n), id == 0 ? std::string("no gate") : std::format("CapOpId {}", id),
+                                    cap_mask_text(bit), (granted & bit) ? "" : " (NOT GRANTED)"));
+            }
+            line(0, "}  // namespace cap");
+        }
+    }
     if (!ax) {
         line(0, "// (no @axiom: nothing to decompile)");
         return o;
@@ -769,10 +901,17 @@ inline std::string decompile(const UnitIR& ir) {
                     const std::string ty = h.substr(colon + 1, eq - colon - 1);
                     const std::string rhs = h.substr(eq + 3);
                     if (auto r = render_wave_op(rhs, ty, regions)) {
-                        line(depth, std::format("{} {} = {};  // {}", cpp_type(ty), cppize(h.substr(0, colon)), *r, rhs.substr(0, rhs.find('('))));
+                        const std::string opn = rhs.substr(0, rhs.find('('));
+                        line(depth, std::format("{} {} = {};  // {}", cpp_type(ty), cppize(h.substr(0, colon)), *r,
+                                                opn.starts_with("cap.") ? cap_call_note(std::string_view(opn).substr(4), granted) : opn));
                     } else {
                         line(depth, std::format("{} {} = {};", cpp_type(ty), cppize(h.substr(0, colon)), cppize(rhs)));
                     }
+                } else if (h.starts_with("cap.") && h.find('(') != std::string::npos) {
+                    // Phase 2.4 statement form `cap.stdio_write(Out, 8)`: the result (length or UINT64_MAX) is discarded
+                    const auto r = render_wave_op(h, "u64", regions);
+                    const std::string opn = h.substr(4, h.find('(') - 4);
+                    line(depth, std::format("(void){};  // {} (result discarded)", r ? *r : cppize(h), cap_call_note(opn, granted)));
                 } else if (h.starts_with("call.direct(")) {
                     // standalone (void) helper call: `fn(args);`
                     const auto r = render_wave_op(h, "void", regions);
@@ -1099,7 +1238,7 @@ inline std::string phase22_constructs(const UnitIR& ir) {
     return s;
 }
 
-inline void build_x86(const UnitIR& ir, const ProjectOptions& opt, ArchView& v) {
+inline void build_x86(const UnitIR& ir, const ProjectOptions& opt, ArchView& v, Phase24Meta* p24 = nullptr) {
     v.arch = "x86_64";
     v.target = "x86_64.avx2_golden_cove";
     v.vector_width_f32 = 8;
@@ -1194,8 +1333,43 @@ inline void build_x86(const UnitIR& ir, const ProjectOptions& opt, ArchView& v) 
     } else {
         v.hybrid_verdict = cert.verified ? "not run" : "skipped (TCB rejected)";
     }
-    v.emulator = "native host x86-64 (FFI-gated execution; see `jot verify` / `jot bench`)";
-    auto ops = hv::recover_operands(k->code, cert.listing);
+    v.emulator = cert.granted_caps != 0 ? std::string("native host x86-64 (ffi_call_wave_supervised: capability sandbox + SupervisoryWatchdog; see `jot run` / `jot bench`)")
+                                        : std::string("native host x86-64 (FFI-gated execution; see `jot verify` / `jot bench`)");
+    // Phase 2.4: the sealed __jot_cap_gate final span is verified byte-for-byte by the TCB; its 8-byte read-only dispatch slot
+    // is DATA, so operand recovery (live ranges, ports) covers the unit's own instructions only.
+    std::vector<DecodedInst> code_listing;
+    for (const DecodedInst& d : cert.listing) {
+        if (!cert.uses_cap_gate || d.offset < cert.cap_gate_offset) code_listing.push_back(d);
+    }
+    auto ops = hv::recover_operands(k->code, code_listing);
+    if (p24) {
+        p24->mc = true;
+        p24->cert_granted = cert.granted_caps;
+        p24->cert_used = cert.used_caps;
+        p24->cert_watchdog = cert.uses_watchdog;
+        p24->gate = cert.uses_cap_gate;
+        p24->gate_offset = cert.cap_gate_offset;
+        p24->slot_offset = cert.cap_slot_offset;
+        p24->code_bytes = k->code.size();
+        if (ops) {
+            const std::vector<hv::XInst>& X = *ops;
+            for (size_t i = 0; i < X.size(); ++i) {
+                const hv::XInst& x = X[i];
+                if (cert.uses_cap_gate && x.call && x.target == int64_t(cert.cap_gate_offset)) {
+                    ++p24->gate_calls;
+                    // the `mov ecx, imm32` (B9 id) immediately before the call names the CapOpId
+                    const bool mov_ecx = i > 0 && !X[i - 1].vex && !X[i - 1].two_byte && X[i - 1].op == 0xB9;
+                    p24->gate_ops.push_back(mov_ecx ? uint32_t(X[i - 1].imm) : 0u);
+                }
+                // canonical poll: mov r, [base + abi::kCtxWatchdogFlagOffset] ; mov r, [r]
+                if (i + 1 < X.size() && !x.vex && !x.two_byte && x.op == 0x8B && x.mem && x.m.index < 0 && x.m.disp == abi::kCtxWatchdogFlagOffset &&
+                    !X[i + 1].vex && !X[i + 1].two_byte && X[i + 1].op == 0x8B && X[i + 1].mem && X[i + 1].m.base == x.reg && X[i + 1].m.index < 0 &&
+                    X[i + 1].m.disp == 0) {
+                    ++p24->polls_mc;
+                }
+            }
+        }
+    }
     // Provenance rows: TCB listing joined with the encoder's map (encoder text only if the TCB agrees).
     std::map<size_t, const ProvenanceEntry*> prov;
     for (const ProvenanceEntry& p : k->provenance) prov[p.pc_offset] = &p;
@@ -1363,6 +1537,32 @@ inline void build_arm64(const UnitIR& ir, const ProjectOptions& opt, ArchView& v
     v.arch = "arm64";
     v.target = std::string(kArm64Target);
     v.vector_width_f32 = 4;
+    {
+        // Phase 2.4 capability units are x86-64 only (docs/PHASE_2_4_SPEC.md): the sealed __jot_cap_gate, the Win64 host
+        // dispatcher and the KernelCtx watchdog flag have no AAPCS64 lowering, like the Phase 2.1 .. 2.3 generic units.
+        uint32_t caps = 0;
+        if (const Directive* cg = ir.find("cap.grant")) caps = tcb_detail::parse_cap_grant(cg->header, [](auto&&...) {}).value_or(0u);
+        std::string first_op;
+        std::function<void(const std::vector<Stmt>&)> scan = [&](const std::vector<Stmt>& body) {
+            for (const Stmt& st : body) {
+                if (first_op.empty()) {
+                    if (const auto u = tcb_detail::find_cap_ops(st.head); !u.empty()) first_op = "cap." + u.front().name;
+                }
+                scan(st.body);
+            }
+        };
+        for (const Directive& d : ir.directives) {
+            if (d.name == "wave" || d.name == "fn") scan(d.body);
+        }
+        if ((caps & kAllCapsMask) != 0 || !first_op.empty()) {
+            v.unavailable_reason = std::format(
+                "arm64: no {} lowering for Phase 2.4 capability unit '{}' (@cap.grant({}){}; __jot_cap_gate, jot_cap_dispatch and the "
+                "KernelCtx watchdog flag are x86-64 Win64 only; Phase 2.4 targets x86_64.avx2_golden_cove only)",
+                kArm64Target, ir.find("unit") ? ir.find("unit")->header : std::string("?"), cap_mask_text(caps),
+                first_op.empty() ? std::string() : ", uses " + first_op);
+            return;
+        }
+    }
     if (const Directive* ax = ir.find("axiom")) {
         for (const Stmt& s : ax->body) {
             if (s.head.starts_with("req arena.reserve_va(") || s.head.starts_with("req proof.borrow(") || s.head.starts_with("req proof.pow2(")) {
@@ -1530,6 +1730,56 @@ inline std::expected<ProjectionReport, std::string> project_unit(const UnitIR& i
         for (const Directive& d : ir.directives) count(d.body);
         rep.p23.present = !rep.p23.arena.empty() || !rep.p23.borrows.empty() || !rep.p23.pow2.empty() || rep.p23.bounds > 0;
     }
+    {
+        // Phase 2.4: capability lattice of the IR (TCB parse of @cap.grant, every cap.* operation of @wave / @fn bodies)
+        Phase24Meta& m = rep.p24;
+        if (!rep.cap_grant.empty()) m.granted = tcb_detail::parse_cap_grant(rep.cap_grant, [](auto&&...) {}).value_or(0u);
+        std::function<void(const std::vector<Stmt>&)> scan = [&](const std::vector<Stmt>& body) {
+            for (const Stmt& st : body) {
+                for (const tcb_detail::CapOpUse& u : tcb_detail::find_cap_ops(st.head)) {
+                    const uint32_t id = cap_op_id_of(u.name);
+                    const uint32_t bit = id == 0 ? uint32_t(kCapWatchdog) : id == UINT32_MAX ? 0u : required_cap_bit(id);
+                    m.used |= bit;
+                    if (id == 0) ++m.polls_ir;
+                    else ++m.io_sites;
+                    auto it = std::ranges::find_if(m.ops, [&](const Phase24Meta::Op& o) { return o.name == u.name; });
+                    if (it == m.ops.end()) m.ops.push_back(Phase24Meta::Op{u.name, id, bit, 1});
+                    else ++it->sites;
+                }
+                scan(st.body);
+            }
+        };
+        for (const Directive& d : ir.directives) {
+            if (d.name == "wave" || d.name == "fn") scan(d.body);
+        }
+        m.present = (m.granted & kAllCapsMask) != 0 || !m.ops.empty();
+        const uint32_t unused = m.granted & ~m.used & kAllCapsMask, ungranted = m.used & ~m.granted & kAllCapsMask;
+        if (ungranted) m.unused_note = std::format("USED BUT NOT GRANTED: {} (the Minimal TCB rejects the unit)", cap_mask_text(ungranted));
+        else if (unused) m.unused_note = std::format("granted but statically unused: {} (least privilege: drop it from @cap.grant)", cap_mask_text(unused));
+        else m.unused_note = m.present ? "none: every granted capability is statically used" : "none (pure unit: @cap.grant(none))";
+        auto req = [&](uint32_t bit, std::string text) {
+            if (m.granted & bit) m.sandbox.push_back(std::move(text));
+        };
+        if (m.granted & kIoCapsMask) {
+            m.sandbox.push_back(std::format("host grant: jot run --allow {} (effective caps = granted & allowed; ffi_call_wave_supervised refuses "
+                                            "a unit needing a capability the host did not allow)",
+                                            replace_all(cap_mask_text(m.granted), ", ", ",")));
+        }
+        req(kCapStdio, "stdio: stdout captured into CapTelemetry::stdout_captured (CapPolicy.capture_stdio), stdin from CapPolicy.stdin_data");
+        req(kCapFsRead, "fs_read: CapPolicy.fs_sandbox_root required (jot run --sandbox <dir>); relative paths only: no absolute / drive / UNC / "
+                        "'..' / NUL / device names, canonical target strictly inside the root (symlinks resolved), path <= 4096 B");
+        req(kCapFsWrite, "fs_write: CapPolicy.fs_sandbox_root required (jot run --sandbox <dir>); same path rules as fs_read, writes stay "
+                         "inside the root");
+        req(kCapClock, "clock: monotonic nanoseconds (steady clock); no wall-clock / timezone access");
+        req(kCapArgs, "args: CapPolicy.cli_args (jot run --arg <val> ...); cap.args_copy copies at most out_cap bytes");
+        if (m.granted & kIoCapsMask) {
+            m.sandbox.push_back("quota: CapPolicy.max_io_ops (default 1024) / max_io_bytes (default 1 MiB) per supervised call -> cap.quota_exceeded "
+                                "(and QuotaExceeded on the watchdog, if any); every buffer inside one live region argument -> cap.buffer_bounds");
+        }
+        req(kCapWatchdog, std::format("watchdog: SupervisoryWatchdog (jot run --timeout-ms <N>): DeadlineExceeded / ManualCancel / QuotaExceeded set "
+                                      "*ctx->watchdog_flag (KernelCtx +{}); the unit only reads it and exits through its canonical epilogue",
+                                      abi::kCtxWatchdogFlagOffset));
+    }
     rep.pseudocode = decompile(ir);
     {
         TypeCheckResult tc = parse_and_verify_types(ir);
@@ -1539,7 +1789,7 @@ inline std::expected<ProjectionReport, std::string> project_unit(const UnitIR& i
     }
     if (opt.arch == ProjectArch::X86_64 || opt.arch == ProjectArch::Both) {
         ArchView v;
-        build_x86(ir, opt, v);
+        build_x86(ir, opt, v, &rep.p24);
         rep.arches.push_back(std::move(v));
     }
     if (opt.arch == ProjectArch::Arm64 || opt.arch == ProjectArch::Both) {
@@ -1661,6 +1911,47 @@ inline std::string xmm_mask_names(uint16_t m) {
     return s.empty() ? std::string("none") : s;
 }
 
+// Phase 2.4: the Capability & Watchdog Audit Table rows (shared by text / Markdown; JSON carries the same facts).
+inline std::vector<std::vector<std::string>> p24_rows(const Phase24Meta& m) {
+    std::vector<std::vector<std::string>> rows;
+    const std::string na = "n/a (x86-64 view unavailable)";
+    rows.push_back({"granted (@cap.grant)", cap_mask_text(m.granted) +
+                                                (m.mc ? std::format("; certificate granted_caps = {}{}", cap_mask_text(m.cert_granted),
+                                                                    m.cert_granted == m.granted ? " (==)" : " (MISMATCH)")
+                                                      : std::string())});
+    rows.push_back({"statically used", std::format("{} (IR cap.* operations){}", cap_mask_text(m.used),
+                                                   m.mc ? std::format("; certificate used_caps = {} (I/O at gate sites), uses_watchdog = {}",
+                                                                      cap_mask_text(m.cert_used), m.cert_watchdog ? "yes" : "no")
+                                                        : std::string())});
+    rows.push_back({"unused grants", m.unused_note});
+    if (!m.mc) {
+        rows.push_back({"__jot_cap_gate", na});
+    } else if (m.gate) {
+        rows.push_back({"__jot_cap_gate", std::format("0x{:04x}: 24 B sealed final span (64-byte aligned, ends the {}-byte buffer): sub rsp, 40 ; "
+                                                      "call [rip+6] ; add rsp, 40 ; ret ; nop",
+                                                      m.gate_offset, m.code_bytes)});
+        rows.push_back({"read-only dispatch slot", std::format("0x{:04x}: 8 B, zero in the verified image, never decoded as code; the loader writes "
+                                                               "cap_dispatch_entry_addr() into the RW staging copy, then seals the page RX (W^X)",
+                                                               m.slot_offset)});
+    } else {
+        rows.push_back({"__jot_cap_gate", "none (no host I/O operation: no gate span, no dispatch slot)"});
+    }
+    std::string ops;
+    for (const uint32_t id : m.gate_ops) ops += (ops.empty() ? "" : ", ") + std::string(cap_op_name(id));
+    rows.push_back({"gate call sites", std::format("IR {} cap I/O operation(s); machine {}{}", m.io_sites,
+                                                   m.mc ? std::format("{} `mov ecx, <CapOpId> ; call __jot_cap_gate`{}", m.gate_calls,
+                                                                      ops.empty() ? std::string() : " [" + ops + "]")
+                                                        : na,
+                                                   m.gate_calls ? std::format("; +{} B stack per call (8 B return address + {} B home space / alignment)",
+                                                                              8 + kCapGateFrameBytes, kCapGateFrameBytes)
+                                                                : std::string())});
+    rows.push_back({"watchdog polls", std::format("IR {} cap.watchdog_poll(); machine {}", m.polls_ir,
+                                                  m.mc ? std::format("{} canonical `mov r, [ctx+{}] ; mov r, [r] ; test ; setnz` load(s) (read-only, no gate)",
+                                                                     m.polls_mc, abi::kCtxWatchdogFlagOffset)
+                                                       : na)});
+    return rows;
+}
+
 inline std::string render_json(const ProjectionReport& r) {
     std::string o = "{\n";
     auto kv = [&](std::string_view k, const std::string& v, bool comma = true) { o += std::format("  {}: {}{}\n", json_str(k), v, comma ? "," : ""); };
@@ -1694,6 +1985,41 @@ inline std::string render_json(const ProjectionReport& r) {
         for (const auto& x : r.p23.pow2) p += (p.empty() ? "" : ", ") + json_str(x);
         kv("phase2_3", std::format("{{\"present\": {}, \"arena\": [{}], \"borrow\": [{}], \"pow2\": [{}], \"bounds_witnesses\": {}}}",
                                    r.p23.present ? "true" : "false", a, b, p, r.p23.bounds));
+    }
+    {
+        // Phase 2.4: Capability & Watchdog Audit Table
+        const Phase24Meta& m = r.p24;
+        auto caps = [](uint32_t mask) {
+            std::string s;
+            for (size_t i = 0; i < 6; ++i) {
+                if ((mask >> i) & 1u) s += (s.empty() ? "" : ", ") + json_str(kCapTokens[i]);
+            }
+            return "[" + s + "]";
+        };
+        std::string ops, gate_ops, sb;
+        for (const Phase24Meta::Op& op : m.ops) {
+            size_t mc_calls = 0;
+            for (const uint32_t id : m.gate_ops) mc_calls += id == op.op_id ? 1 : 0;
+            ops += std::format("{}{{\"op\": {}, \"op_id\": {}, \"requires\": {}, \"granted\": {}, \"ir_sites\": {}, \"gate_calls\": {}}}",
+                               ops.empty() ? "" : ", ", json_str("cap." + op.name), op.op_id == UINT32_MAX ? std::string("null") : std::to_string(op.op_id),
+                               json_str(cap_mask_text(op.cap)), (m.granted & op.cap) ? "true" : "false", op.sites,
+                               op.op_id == 0 ? std::string("null") : std::to_string(mc_calls));
+        }
+        for (const uint32_t id : m.gate_ops) gate_ops += (gate_ops.empty() ? "" : ", ") + std::to_string(id);
+        for (const std::string& x : m.sandbox) sb += (sb.empty() ? "" : ", ") + json_str(x);
+        const std::string mc =
+            m.mc ? std::format("{{\"cert_granted\": {}, \"cert_used\": {}, \"uses_watchdog\": {}, \"uses_cap_gate\": {}, \"gate_offset\": {}, "
+                               "\"gate_bytes\": {}, \"slot_offset\": {}, \"slot_bytes\": 8, \"code_bytes\": {}, \"gate_calls\": {}, \"gate_op_ids\": [{}], "
+                               "\"stack_per_gate_call\": {}, \"polls\": {}}}",
+                               caps(m.cert_granted), caps(m.cert_used), m.cert_watchdog ? "true" : "false", m.gate ? "true" : "false",
+                               m.gate ? std::to_string(m.gate_offset) : std::string("null"), m.gate ? kCapGateBytes : 0u,
+                               m.gate ? std::to_string(m.slot_offset) : std::string("null"), m.code_bytes, m.gate_calls, gate_ops,
+                               8 + kCapGateFrameBytes, m.polls_mc)
+                 : std::string("null");
+        kv("phase2_4", std::format("{{\"present\": {}, \"granted\": {}, \"used\": {}, \"unused_grants\": {}, \"unused_note\": {}, "
+                                   "\"ops\": [{}], \"ir_io_sites\": {}, \"ir_polls\": {}, \"x86_64\": {}, \"sandbox_policy\": [{}]}}",
+                                   m.present ? "true" : "false", caps(m.granted), caps(m.used), caps(m.granted & ~m.used & kAllCapsMask),
+                                   json_str(m.unused_note), ops, m.io_sites, m.polls_ir, mc, sb));
     }
     {
         // Phase 2.1 @type layouts: every field's byte offset / size, enum tag + payload placement
@@ -1860,6 +2186,12 @@ inline std::string render_doc(const ProjectionReport& r, bool md) {
         badges.push_back({"Phase 2.3 proof.pow2", p.empty() ? std::string("(none)") : p});
         badges.push_back({"Phase 2.3 proof.bounds", std::format("{} computed-index witness(es)", r.p23.bounds)});
     }
+    if (r.p24.present) {
+        badges.push_back({"Phase 2.4 capabilities",
+                          std::format("granted {} / used {}; {} gate call(s), {} watchdog poll(s) (see the Capability & Watchdog Audit Table)",
+                                      cap_mask_text(r.p24.granted), cap_mask_text(r.p24.used), r.p24.mc ? std::to_string(r.p24.gate_calls) : std::string("?"),
+                                      r.p24.polls_ir)});
+    }
     for (const ArchView& v : r.arches) {
         const std::string p = v.target + ": ";
         if (!v.available) {
@@ -1948,6 +2280,26 @@ inline std::string render_doc(const ProjectionReport& r, bool md) {
                     "calls"},
                    rows, md);
         o += "\n  stack B = frame + 8 x pushed GPRs + max over callees (8 B return address + callee stack B); every @fn within its proof.stack_bound.\n";
+    }
+    if (r.p24.present) {
+        h2("Capability & Watchdog Audit Table (Phase 2.4)");
+        o += table({"item", "value"}, p24_rows(r.p24), md);
+        std::vector<std::vector<std::string>> rows;
+        for (const Phase24Meta::Op& op : r.p24.ops) {
+            size_t mc_calls = 0;
+            for (const uint32_t id : r.p24.gate_ops) mc_calls += id == op.op_id ? 1 : 0;
+            rows.push_back({"cap." + op.name, op.op_id == 0 ? std::string("- (plain load)") : op.op_id == UINT32_MAX ? std::string("?") : std::to_string(op.op_id),
+                            cap_mask_text(op.cap), (r.p24.granted & op.cap) ? "yes" : "NO", std::to_string(op.sites),
+                            op.op_id == 0 ? std::string("-") : r.p24.mc ? std::to_string(mc_calls) : std::string("?")});
+        }
+        if (!rows.empty()) {
+            o += "\n";
+            o += table({"operation", "CapOpId", "requires", "granted", "IR sites", "gate calls"}, rows, md);
+        }
+        o += md ? "\n**Sandbox policy requirements** (host side, enforced by jot_cap_dispatch / ffi_call_wave_supervised):\n\n"
+                : "\n  sandbox policy requirements (host side, enforced by jot_cap_dispatch / ffi_call_wave_supervised):\n";
+        if (r.p24.sandbox.empty()) o += md ? "- none (no host capability granted)\n" : "    - none (no host capability granted)\n";
+        for (const std::string& x : r.p24.sandbox) o += (md ? "- " : "    - ") + x + "\n";
     }
     for (const ArchView& v : r.arches) {
         if (!v.available) continue;

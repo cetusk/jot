@@ -3545,7 +3545,7 @@ struct Sum21 {
 
 void test_examples21(const Phase21& p) {
     const TempCache dir;
-    check(kHybridVerifierSchema.starts_with("JOT-HYBRID/7 "), "hybrid verifier schema");
+    check(kHybridVerifierSchema.starts_with("JOT-HYBRID/8 "), "hybrid verifier schema");
     {
         ProofCache cache(dir.path);
         for (auto w : p.all()) {
@@ -4048,7 +4048,7 @@ void review_phase21(const Phase21& p, std::string_view bench, Expect expect) {
     const auto begin = bench.find("\"phase2_1\":{");
     const auto end = bench.find("\"multicore\":", begin);
     const auto phase = begin < end ? bench.substr(begin, end - begin) : std::string_view{};
-    expect(phase.contains("\"hybrid_schema\":\"JOT-HYBRID/7 ") && phase.contains("\"benchmarks\":[") &&
+    expect(phase.contains("\"hybrid_schema\":\"JOT-HYBRID/8 ") && phase.contains("\"benchmarks\":[") &&
                phase.contains("\"gate_n0_ns\":") && phase.contains("\"passed\":true") && !phase.contains("\"passed\":false") &&
                phase.contains("\"failed\":0,\"baselines\""),
            "src/jot_main.cpp:3324  missing or unsuccessful Phase 2.1 benchmark section");
@@ -4378,7 +4378,7 @@ void test_ops22() {
 }
 
 void test_hybrid22(const Phase22& p) {
-    check(kHybridVerifierSchema.starts_with("JOT-HYBRID/7 "), "Phase 2.2 hybrid schema");
+    check(kHybridVerifierSchema.starts_with("JOT-HYBRID/8 "), "Phase 2.2 hybrid schema");
     // Re-certify each pairing, so rejection cannot be explained by a stale root or digest.
     auto mismatch = [](const WaveUnit& w, std::string_view from, std::string_view to) {
         const auto ir = mutate(w.input, from, to);
@@ -4442,7 +4442,7 @@ std::string test_bench22(const Phase22& p) {
     const auto end = bench.find("\"multicore\":", start);
     check(start < end && end != std::string::npos, "Phase 2.2 benchmark section");
     const auto s = std::string_view(bench).substr(start, end - start);
-    check(s.contains("\"cert_schema\":\"JOT-CERT/6\"") && s.contains("\"hybrid_schema\":\"JOT-HYBRID/7 ") &&
+    check(s.contains("\"cert_schema\":\"JOT-CERT/6\"") && s.contains("\"hybrid_schema\":\"JOT-HYBRID/8 ") &&
               s.contains("\"failed\":0,\"baselines\"") && s.contains("\"benchmarks\":[") && s.contains("\"gate_n0_ns\":") &&
               s.contains("\"msvc_ns\":") && s.contains("\"jot_ns\":") && s.contains("\"passed\":true") && !s.contains("\"passed\":false"),
           "Phase 2.2 benchmark schema and correctness");
@@ -4913,7 +4913,7 @@ void test_audit23(const StdlibKernels& k, std::string_view bench) {
     const auto start = bench.find("\"phase2_3\":{");
     check(start != bench.npos, "Phase 2.3 benchmark object");
     const auto b = bench.substr(start);
-    check(b.contains("\"cert_schema\":\"JOT-CERT/6\"") && b.contains("\"hybrid_schema\":\"JOT-HYBRID/7 ") &&
+    check(b.contains("\"cert_schema\":\"JOT-CERT/6\"") && b.contains("\"hybrid_schema\":\"JOT-HYBRID/8 ") &&
               b.contains("\"certified\":{\"units\":25,\"verified\":25") && b.contains("\"failed\":0,") &&
               b.contains("\"safety_checks\":") && !b.contains("\"safety_checks\":0,") && b.contains("\"passed\":true") &&
               !b.contains("\"passed\":false") && !b.contains("\"rx_loaded\":false"), "Phase 2.3 benchmark verdicts");
