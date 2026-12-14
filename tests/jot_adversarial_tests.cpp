@@ -1,4 +1,4 @@
-// Milestone 0.1.1 through Phase 2.3, Win64 / AVX2. Mutated machine code is for static checks only.
+// Milestone 0.1.1 through Phase 2.4, Win64 / AVX2. Mutated machine code is for static checks only.
 #include "jot_cache.hpp"
 #include "jot_runtime_win64.hpp"
 #include "jot_superopt.hpp"
@@ -5068,9 +5068,510 @@ void review_phase23(const StdlibKernels& k, Expect expect) {
            "src/jot_stdlib.hpp:135  adoption checks ir_hash but accepts a contract with stripped borrows");
 }
 
+// 26. Phase 2.4. WaveUnit independently checks the IR root, compilation,
+// certification, all three hybrid tiers, and RX loading for each fixture.
+struct Phase24 {
+    // The review checks the report format against section 4. Allow its IR
+    // to change when that discrepancy is fixed, keeping CLI/cache parity.
+    const std::string report_root = to_hex(merkle_root(example("cap_stdio_clock_report.jots", generic_abi, {}).ir));
+    WaveUnit report{"cap_stdio_clock_report.jots", generic_abi, report_root};
+    WaveUnit file{"cap_fs_checksum.jots", generic_abi, "4738146fe7ca3244df9cf9d38c88997cf94ff56cb03911d0d696560208472f41"};
+    WaveUnit solver{"watchdog_converge_f64.jots", generic_abi, "6e93555e1c91d0547ca697897fa816ec724a24c58e168f2fec5a6175c6ef1b99"};
+    auto all() const { return std::array{&report, &file, &solver}; }
+};
+
+void test_contract24(const Phase24& p) {
+    const auto& ex = p.report.input;
+    auto ir_reports = [](const UnitIR& ir, std::string_view code) {
+        return std::ranges::any_of(verify_ir(ir).diagnostics, [&](const Diagnostic& d) { return d.code == code; });
+    };
+    auto grant = [&](std::string_view list) { return mutate(ex, "stdio, clock", list); };
+    check(ir_reports(grant("none, clock"), "ir.cap_conflict") &&
+              ir_reports(grant("stdio, clock, stdio"), "ir.cap_duplicate") &&
+              ir_reports(grant("stdio, timer"), "ir.cap_unknown") &&
+              ir_reports(grant("clock"), "ir.cap_ungranted") && !compile_unit(grant("none")) &&
+              ir_reports(mutate(ex, "abi.spill_frame(auto, max_scratch=64)", ""), "ir.cap_spill_frame"), "capability lattice");
+    const auto all = verify_ir(grant("stdio, fs_read, fs_write, clock, args, watchdog"));
+    check(all.ok && all.contract.granted_caps == kAllCapsMask, "all six capability bits");
+    check(kCertSchema == "JOT-CERT/6" && kProofCacheSchema == "JOT-CACHE/6", "capability schemas");
+    const TempCache dir;
+    const Bytes gate{0x48, 0x83, 0xec, 40, 0xff, 0x15, 6, 0, 0, 0, 0x48, 0x83, 0xc4, 40, 0xc3, 0x90, 0, 0, 0, 0, 0, 0, 0, 0};
+    for (auto w : p.all()) {
+        const auto& e = w->entry;
+        const auto& c = e.cert;
+        const uint32_t mask = w == &p.solver ? uint32_t(kCapWatchdog) : kCapStdio | (w == &p.report ? kCapClock : kCapFsRead);
+        check(c.granted_caps == mask && c.used_caps == (mask & kIoCapsMask) && c.uses_watchdog == (w == &p.solver) &&
+                  c.uses_cap_gate == (w != &p.solver) && w->unit.granted_caps() == mask, "certificate grant and usage");
+        if (c.uses_cap_gate) {
+            check(c.fn_spans.size() == 2 && c.fn_spans.back().name == "__jot_cap_gate" && c.cap_gate_offset % 64 == 0 &&
+                      c.cap_slot_offset == c.cap_gate_offset + 16 && c.cap_slot_offset + 8 == e.code.size() &&
+                      std::ranges::equal(View(e.code).last(24), gate) && c.call_graph_depth == 1 &&
+                      c.call_graph_max_stack == c.frame_bytes + 8u * std::popcount(c.saved_gprs) + 48, "canonical gate and stack");
+            uint64_t slot = 0;
+            const auto rx = static_cast<const uint8_t*>(w->unit.address());
+            std::memcpy(&slot, rx + c.cap_slot_offset, 8);
+            MEMORY_BASIC_INFORMATION info{};
+            check(slot == cap_dispatch_entry_addr() && std::equal(e.code.begin(), e.code.end() - 8, rx) &&
+                      VirtualQuery(rx, &info, sizeof(info)) && info.Protect == PAGE_EXECUTE_READ, "only RX slot patched");
+            for (size_t i = 0; i < gate.size(); ++i) {
+                auto b = e.code;
+                b[c.cap_gate_offset + i] ^= 1;
+                check(reports(reverify_machine_code(b, c), "cap.gate_malformed"), "gate template byte");
+            }
+            std::vector<uint32_t> ids;
+            for (const auto& ins : c.listing) {
+                const size_t pc = size_t(ins.offset);
+                if (pc >= c.cap_gate_offset || e.code[pc] != 0xe8) continue;
+                check(pc >= 5 && e.code[pc - 5] == 0xb9, "mov ecx, imm32 before gate");
+                uint32_t id = 0;
+                std::memcpy(&id, &e.code[pc - 4], 4);
+                ids.push_back(id);
+                auto b = e.code;
+                b[pc - 4] = kOpArgsCopy;
+                check(reports(reverify_machine_code(b, c), "cap.ungranted_op"), "ungranted operation id");
+                b = e.code;
+                b[pc - 5] = 0xb8;
+                check(reports(reverify_machine_code(b, c), "cap.missing_op_id"), "wrong immediate destination");
+            }
+            check(ids == (w == &p.report ? std::vector<uint32_t>{5, 5, 1} : std::vector<uint32_t>{3, 1}), "gate call sequence");
+        } else {
+            check(!c.uses_spill_frame && !c.cap_slot_offset && !c.cap_gate_offset, "poll-only leaf");
+        }
+        check(bool(ProofCache(dir.path).put(e)), "cache/6 insert");
+        ProofCache cache(dir.path);
+        const auto hit = cache.get(e.key, e.ir_root);
+        check(hit && hit->code == e.code && hit->cert.cert_digest == c.cert_digest && certificate_intact(hit->cert) &&
+                  hit->hybrid.verified && !cache.get(e.key, Digest{}), "cache/6 cold reload and IR mismatch");
+        auto mismatch = [&](auto change) {
+            auto bad = e;
+            change(bad.cert);
+            check(!certificate_intact(bad.cert) && !load_verified_unit(e.code, bad.cert, generic_abi, 8) && !cache.put(bad),
+                  "capability digest binding");
+            check(cache_detail::write_atomic(cache.blob_path(e.key), cache_detail::encode_blob(bad)) &&
+                      !cache.get(e.key, e.ir_root), "stale capability field with valid blob checksum");
+        };
+        mismatch([](auto& x) { x.granted_caps ^= kCapArgs; });
+        mismatch([](auto& x) { x.used_caps ^= kCapStdio; });
+        mismatch([](auto& x) { x.uses_cap_gate = !x.uses_cap_gate; });
+        mismatch([](auto& x) { x.cap_gate_offset += 64; });
+        mismatch([](auto& x) { x.cap_slot_offset += 8; });
+        mismatch([](auto& x) { x.uses_watchdog = !x.uses_watchdog; });
+    }
+    const auto root = fs::canonical(dir.path);
+    fs::create_directory(root / "child");
+    check(require(resolve_sandbox_path(root, "child/./a..b")) == root / "child" / "a..b" &&
+              !resolve_sandbox_path({}, "file") && !resolve_sandbox_path(root, std::string_view("a\0b", 3)), "sandbox normalization");
+    for (auto path : {"", ".", "..", "child/../file", "child\\..\\file", "/abs", "\\abs", "C:a", "\\\\server\\share",
+                      "\\\\?\\C:\\a", "file:stream", "aux.txt", "child/Lpt9.bin"})
+        check(!resolve_sandbox_path(root, path), "invalid relative path");
+
+    SupervisoryWatchdog passive;
+    check(!passive.supervised() && !passive.tripped() && passive.cancel() && !passive.trip_quota() &&
+              passive.finish().reason == WatchdogReason::ManualCancel, "zero deadline and first trip wins");
+    SupervisoryWatchdog timed({2, 0});
+    const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (!timed.tripped() && std::chrono::steady_clock::now() < limit) std::this_thread::yield();
+    const auto r = timed.finish();
+    check(timed.supervised() && r.reason == WatchdogReason::DeadlineExceeded && r.elapsed_us >= 2000 &&
+              !timed.cancel() && timed.finish().elapsed_us == r.elapsed_us, "deadline and repeat finish");
+    SupervisoryWatchdog disarm({60000, 1000000});
+    check(!disarm.finish().tripped, "disarm sleeping supervisor");
+
+    const auto contract = verify_ir(ex.ir).contract;
+    alignas(8) std::array<uint8_t, 32> out{};
+    double x = 1;
+    const std::array args{GA::u64(1), GA::region(&x, 1, 8), GA::region_mut(out.data(), 32, 8)};
+    CapPolicy policy;
+    policy.capture_stdio = true;
+    auto run = [&] { return ffi_call_wave_supervised(p.report.unit, contract, args, policy); };
+    policy.allowed_caps = kCapStdio;
+    const auto denied = run();
+    check(!denied && denied.error().contains("cap.policy_denied") && !ffi_call_wave_generic(p.report.unit, contract, args),
+          "host permission and supervised-only entry");
+    policy.allowed_caps = contract.granted_caps;
+    for (bool ops : {false, true}) {
+        policy.max_io_ops = ops ? 2 : 3;
+        policy.max_io_bytes = ops ? 16 : 15;
+        const auto q = require(run());
+        check(q.io.last_error == "cap.quota_exceeded" && q.io.io_ops == policy.max_io_ops && !q.io.io_bytes &&
+                  q.io.stdout_captured.empty() && q.value.gpr_bits == kCapFailure &&
+                  q.watchdog.reason == WatchdogReason::QuotaExceeded, "operation and byte quotas");
+    }
+}
+
+// 27. Probe the same entry with live host state so the register snapshot
+// covers the dispatcher (including the Win64-to-SysV thunk on Linux).
+void probe24(const ExecutableUnit& unit, const IrContract& c, std::span<const GA> args, const CapPolicy& policy) {
+    MxcsrGuard restore;
+    _mm_setcsr(0x1fbf);
+    alignas(64) abi::KernelCtx ctx{};
+    ctx.rodata = &abi::kRodata;
+    ctx.watchdog_flag = &kWatchdogZeroFlag;
+    CapContext cap;
+    cap.policy = &policy;
+    cap.effective_caps = c.granted_caps & policy.allowed_caps;
+    cap.ctx = &ctx;
+    ctx.cap_ctx = &cap;
+    for (size_t i = 0; i < args.size(); ++i) {
+        const auto& a = args[i];
+        ctx.arg[i] = a.raw;
+        if (!c.params[i].is_region) continue;
+        const auto j = ctx.region_count++;
+        cap.regions[j] = ctx.region_bounds[j] = {uintptr_t(a.raw), a.count * a.elem_size, c.params[i].is_mut};
+    }
+    cap.region_count = ctx.region_count;
+    cap_detail::ActiveScope active(&ctx, &cap);
+    CONTEXT before{}, after{};
+    const auto raw = snapshot_call(before, after, unit.entry<ffi_detail::GenericGprFn>(), ctx.arg[0], ctx.arg[1], ctx.arg[2], &ctx);
+    check_preserved(before, after);
+    check(raw != kCapFailure && cap.telemetry.last_error.empty() && cap.telemetry.io_ops == (unit.uses_cap_gate() ? 3u : 0u) &&
+              _mm_getcsr() == 0x1fbf, "native capability ABI");
+}
+
+bool ascii_tag24(std::string_view s) {
+    return s.size() == 16 && std::ranges::all_of(s.substr(8), [](char ch) { return ch >= ' ' && ch <= '~'; });
+}
+
+void test_native24(const Phase24& p) {
+    const TempCache dir;
+    CapPolicy policy;
+    policy.capture_stdio = true;
+    policy.fs_sandbox_root = dir.path;
+    alignas(8) std::array<uint8_t, 32> out{};
+    const std::array data{2.0, 4.0, 9.0, 0.25};
+    const std::array args{GA::u64(data.size()), GA::region(data.data(), data.size(), 8), GA::region_mut(out.data(), 32, 8)};
+    const auto report = verify_ir(p.report.input.ir).contract;
+    policy.allowed_caps = report.granted_caps;
+    policy.max_io_ops = 3;
+    policy.max_io_bytes = 16;
+    const auto r = require(ffi_call_wave_supervised(p.report.unit, report, args, policy));
+    const uint64_t sum = std::bit_cast<uint64_t>(15.25);
+    check(r.io.last_error.empty() && !r.watchdog.tripped && r.io.io_ops == 3 && r.io.io_bytes == 16 &&
+              r.io.stdout_captured == std::string_view(reinterpret_cast<const char*>(out.data()), 16) &&
+              !std::memcmp(out.data(), &sum, 8) && r.value.gpr_bits != kCapFailure &&
+              (ascii_tag24(r.io.stdout_captured) || !std::memcmp(out.data() + 8, &r.value.gpr_bits, 8)), "sum and clock report");
+    probe24(p.report.unit, report, args, policy);
+
+    const std::string path = "data.bin";
+    std::array<uint8_t, 64> buf{};
+    const std::array files{GA::u64(path.size()), GA::region(path.data(), path.size()), GA::u64(buf.size()),
+                           GA::region_mut(buf.data(), buf.size()), GA::region_mut(out.data(), 16, 8)};
+    policy.max_io_bytes = 1024;
+    const auto file = verify_ir(p.file.input.ir).contract;
+    policy.allowed_caps = file.granted_caps;
+    for (size_t n : {0, 1, 3, 4, 5, 63, 64, 65}) {
+        std::string payload(n, '\0');
+        uint64_t hash = 14695981039346656037ULL;
+        for (size_t i = 0; i < n; ++i) {
+            payload[i] = char(i * 197);
+            if (i < buf.size()) hash = (hash ^ uint8_t(payload[i])) * 1099511628211ULL;
+        }
+        std::ofstream(dir.path / path, std::ios::binary) << payload;
+        const auto f = require(ffi_call_wave_supervised(p.file.unit, file, files, policy));
+        const size_t read = std::min(n, buf.size());
+        check(f.value.gpr_bits == hash && f.io.last_error.empty() && f.io.io_ops == 2 && f.io.io_bytes == read + 8 &&
+                  !std::memcmp(buf.data(), payload.data(), read) && !std::memcmp(out.data(), &hash, 8) &&
+                  f.io.stdout_captured == std::string_view(reinterpret_cast<const char*>(&hash), 8), "sandbox FNV-1a parity");
+    }
+    // Reuse the file fixture's parameter layout for the other three I/O operations.
+    auto source = p.file.input.source;
+    source.replace(source.find("fs_read, stdio"), std::strlen("fs_read, stdio"), "args, stdio, fs_write");
+    const auto start = source.find("  %nread:u64");
+    source.replace(start, source.find("\n}", start) - start, R"(  %pad:u8 = const.u8(204)
+  wave.for %i = 0 to 16 step 1 unroll(1) {
+    proof.terminates(steps = 16)
+    proof.affine_bounds(%i < 16)
+    store.scalar(Out, %i, %pad)
+  }
+  %n:u64 = cap.stdio_read(Buf, Cap)
+  %len:u64 = cap.args_copy(0, Out, 3)
+  %written:u64 = cap.fs_write(Path, PathLen, Buf, %n)
+  %total:u64 = iadd(%len, %written)
+  wave.return(%total))");
+    const auto ir = parse(source);
+    const auto c = verify_ir(ir).contract;
+    const auto k = require(compile_unit(ir));
+    const auto cert = certify_unit(ir, k.code);
+    check(cert.verified && cert.used_caps == (kCapArgs | kCapStdio | kCapFsWrite),
+          cert.diagnostics.empty() ? "additional gate operations" : cert.diagnostics.front().message);
+    const auto unit = require(load_verified_unit(k.code, cert, generic_abi, c.min_align));
+    policy.allowed_caps = c.granted_caps;
+    policy.stdin_data = std::string("A\0B\n", 4);
+    policy.cli_args = {"abcdef"};
+    out.fill(0xcc);
+    const auto copy = require(ffi_call_wave_supervised(unit, c, files, policy));
+    std::ifstream written(dir.path / path, std::ios::binary);
+    check(copy.io.last_error.empty() && copy.io.io_ops == 3 && copy.io.io_bytes == 11 && copy.value.gpr_bits == 10 &&
+              !std::memcmp(out.data(), "abc", 3) && out[3] == 0xcc &&
+              std::string(std::istreambuf_iterator<char>(written), {}) == policy.stdin_data, "short stdin, args truncation and fs_write");
+
+    const auto solver = verify_ir(p.solver.input.ir).contract;
+    policy.allowed_caps = kCapWatchdog;
+    std::array<double, 4> roots{};
+    std::array solve{args[0], args[1], GA::region_mut(roots.data(), roots.size(), 8), GA::u64(64), GA::f64(1e-12)};
+    auto run = [&](SupervisoryWatchdog& wd) { return require(ffi_call_wave_supervised(p.solver.unit, solver, solve, policy, wd)); };
+    SupervisoryWatchdog normal;
+    const auto done = run(normal);
+    check(!done.watchdog.tripped && !done.io.io_ops && done.value.gpr_bits > 0, "Newton completion");
+    for (size_t i = 0; i < data.size(); ++i) check(std::abs(roots[i] * roots[i] - data[i]) < 1e-9, "Newton root");
+    probe24(p.solver.unit, solver, solve, policy);
+    solve[3] = GA::u64(100000000);
+    solve[4] = GA::f64(-1);
+    for (bool manual : {false, true}) {
+        roots.fill(-1);
+        SupervisoryWatchdog wd({manual ? 0u : 5u, 200});
+        std::jthread worker;
+        if (manual) worker = std::jthread([&] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            wd.cancel();
+        });
+        const auto stopped = run(wd);
+        check(stopped.watchdog.reason == (manual ? WatchdogReason::ManualCancel : WatchdogReason::DeadlineExceeded) &&
+                  stopped.value.gpr_bits < solve[3].raw && roots.back() == -1, "cooperative early return");
+    }
+}
+
+// 28. A parse error or stale digest cannot count as a hybrid rejection.
+void test_audit24(const Phase24& p, std::string_view bench) {
+    check(kHybridVerifierSchema.starts_with("JOT-HYBRID/8 "), "hybrid/8 schema");
+    auto reject = [](const WaveUnit& w, std::string_view from, std::string_view to) {
+        const auto ir = mutate(w.input, from, to);
+        const auto k = require(compile_unit(ir));
+        const auto c = certify_unit(ir, k.code);
+        check(c.verified && !verify_hybrid(ir, k.code, c).verified, from);
+        // Also compare the original SSA with this different lowering, with
+        // a fresh certificate so the comparison reaches the hybrid tiers.
+        const auto paired = certify_unit(w.input.ir, k.code);
+        check(paired.verified && !verify_hybrid(w.input.ir, k.code, paired).verified, to);
+    };
+    reject(p.report, "fadd(%s, %x)", "fsub(%s, %x)");
+    reject(p.file, "bit.xor(%h, %bz)", "bit.or(%h, %bz)");
+    reject(p.solver, "wave.cond(%go)", "wave.cond(%more)");
+
+    const auto start = bench.find("\"phase2_4\":{");
+    check(start != bench.npos, "Phase 2.4 benchmark section");
+    const auto b = bench.substr(start);
+    for (auto field : {"\"cert_schema\":\"JOT-CERT/6\"", "\"cache_schema\":\"JOT-CACHE/6\"", "\"hybrid_schema\":\"JOT-HYBRID/8 ",
+                       "\"units_passed\":3,", "\"certified\":{\"units\":28,\"verified\":28,\"verdict\":\"VERIFIED\"}",
+                       "\"checks_total\":", "\"failed\":0,", "\"watchdog_poll_overhead\":{", "\"polls_per_call\":65601,",
+                       "\"overhead_ns_per_poll\":", "\"overhead_cycles_per_poll\":", "DeadlineExceeded", "ManualCancel",
+                       "byte quota rejected", "missing policy cap rejected", "traversal rejected", "\"passed\":true"})
+        check(b.contains(field), field);
+    check(!b.contains("\"passed\":false") && !b.contains("\"checks_total\":0,") && !b.contains("\"rx_loaded\":false"), "benchmark results");
+    const auto rows = b.substr(b.find("\"benchmarks\":["));
+    const TempCache dir;
+    std::ofstream(dir.path / "sample.bin", std::ios::binary) << "abc";
+    for (auto w : p.all()) {
+        const auto& e = w->entry;
+        const auto& c = e.cert;
+        check(b.contains(w->input.root) && b.contains(to_hex(c.cert_digest)) &&
+                  rows.contains(std::format("\"unit\":\"{}\"", e.unit_name)) && rows.contains("\"ns_per_call\":"), e.unit_name);
+        const auto r = require(project_unit(w->input.ir, {ProjectArch::Both}));
+        const auto& m = r.p24;
+        const size_t sites = w == &p.report ? 3 : w == &p.file ? 2 : 0;
+        check(r.arches.size() == 2 && r.arches.front().tcb_verified && r.arches.front().hybrid_verdict == "VERIFIED" &&
+                  !r.arches.back().available && r.arches.back().unavailable_reason.contains("Phase 2.4") &&
+                  m.present && m.mc && m.granted == c.granted_caps && m.used == m.granted && m.cert_used == c.used_caps &&
+                  m.gate == c.uses_cap_gate && m.slot_offset == c.cap_slot_offset && m.gate_offset == c.cap_gate_offset &&
+                  m.io_sites == sites && m.gate_calls == sites && m.polls_ir == (c.uses_watchdog ? 2u : 0u) &&
+                  m.polls_mc == m.polls_ir && m.cert_watchdog == c.uses_watchdog, "projector versus certificate");
+        std::ofstream(dir.path / "unit.jots", std::ios::binary) << w->input.source;
+        for (auto fmt : {ProjectFormat::Text, ProjectFormat::Markdown, ProjectFormat::Json}) {
+            const bool json = fmt == ProjectFormat::Json, md = fmt == ProjectFormat::Markdown;
+            const auto [rc, s] = review_cli_json(dir.path, std::wstring(L"jot.exe view unit.jots --arch both") +
+                                                           (json ? L" --json" : md ? L" --markdown" : L""));
+            check(!rc && s.contains(w->input.root) && s.contains(r.arches.back().unavailable_reason) &&
+                      s.contains(w == &p.report ? "cap::clock_ns(" : w == &p.file ? "cap::fs_read(" : "cap::watchdog_poll(") &&
+                      (json ? ProjectionJson{s}.valid() && s.contains("\"phase2_4\"") && s.contains("\"gate_op_ids\"") &&
+                                  s.contains("\"sandbox_policy\"")
+                            : s.contains("Capability & Watchdog Audit Table") && s.contains("```cpp") == md), "capability audit CLI");
+        }
+        auto run = [&](const wchar_t* flags, DWORD code, std::string_view token) {
+            const auto [rc, s] = review_cli_json(dir.path, std::wstring(L"jot.exe run unit.jots --json ") + flags);
+            check(rc == code && ProjectionJson{s}.valid() && s.contains("\"schema\":\"jot.run/1\"") &&
+                      s.contains(std::format("\"exit_code\":{}", code)) && s.contains(token), token);
+        };
+        run(L"", 5, "cap.policy_denied");
+        if (w == &p.report) {
+            run(L"--allow stdio,clock --set N=3 --arg test", 0, "\"stdout_bytes\":16");
+            for (auto flag : {L"--timeout-ms -1", L"--allow unknown", L"--set broken", L"--sandbox", L"--unknown"})
+                check(review_cli_json(dir.path, std::wstring(L"jot.exe run unit.jots ") + flag).first == 1, "run usage error");
+            check(review_cli_json(dir.path, L"jot.exe run missing.jots --json").first == 2, "run pipeline failure");
+        } else if (w == &p.file) {
+            run(L"--allow stdio,fs_read --file sample.bin --sandbox .", 0, "\"result\":\"16654208175385433931\"");
+            run(L"--allow stdio,fs_read --file sample.bin", 6, "cap.sandbox_denied");
+        } else {
+            run(L"--allow watchdog --timeout-ms 0 --set N=3", 0, "\"tripped\":false");
+            run(L"--allow watchdog --timeout-ms 5 --set N=8 --set eps=-1 --set max_iter=100000000", 7, "deadline_exceeded");
+        }
+    }
+}
+
+template<class T>
+constexpr bool has_frequency_limit24 = requires(T cfg) { cfg.max_freq_drop_pct = 1.0; };
+
+template<class Expect>
+void review_phase24(const Phase24& p, const Phase22& prev, Expect expect) {
+    expect(has_frequency_limit24<WatchdogConfig>,
+           "src/jot_watchdog.hpp:42  WatchdogConfig omits the specified max_freq_drop_pct setting");
+    SupervisoryWatchdog wd({60000, 200});
+    const bool cancelled = std::async(std::launch::async, [&] { return wd.cancel(); }).get();
+    const auto first = wd.finish();
+    expect(cancelled && first.reason == WatchdogReason::ManualCancel && !wd.trip_thermal() &&
+               wd.finish().elapsed_us == first.elapsed_us && wd.flag_ptr()->load() == 2,
+           "src/jot_watchdog.hpp:92  cross-thread cancel or repeated finish loses the first trip");
+    SupervisoryWatchdog thermal;
+    expect(thermal.trip_thermal() && !thermal.cancel() && thermal.finish().reason == WatchdogReason::ThermalTrip,
+           "src/jot_watchdog.hpp:79  manual cancellation replaces an earlier thermal trip");
+
+    const TempCache dir;
+    CapPolicy policy;
+    policy.capture_stdio = true;
+    policy.stdin_data = "abc";
+    policy.cli_args = {"", "12345"};
+    policy.allowed_caps = kCapArgs | kCapStdio;
+    alignas(64) abi::KernelCtx ctx{};
+    CapContext cap;
+    cap.policy = &policy;
+    cap.effective_caps = policy.allowed_caps;
+    cap.ctx = &ctx;
+    ctx.cap_ctx = &cap;
+    std::array<char, 16> data{};
+    const auto base = uint64_t(reinterpret_cast<uintptr_t>(data.data()));
+    cap.region_count = ctx.region_count = 1;
+    cap.regions[0] = ctx.region_bounds[0] = {uintptr_t(base), 8, true};
+    expect(cap_detail::in_bounds(cap, base + 7, 1, true) && !cap_detail::in_bounds(cap, base + 7, 2, false) &&
+               !cap_detail::in_bounds(cap, base, UINT64_MAX, false), "src/jot_cap_io.hpp:216  range arithmetic at the region boundary");
+    {
+        cap_detail::ActiveScope scope(&ctx, &cap);
+        auto call = [&](uint32_t op, uint64_t a, uint64_t b, uint64_t c = 0) {
+            ctx.cap_args[0] = a;
+            ctx.cap_args[1] = b;
+            ctx.cap_args[2] = c;
+            return cap_detail::dispatch(op, &ctx);
+        };
+        expect(call(kOpStdioRead, base, 0) == 0 && call(kOpStdioRead, base, 2) == 2 && call(kOpStdioRead, base + 2, 4) == 1 &&
+                   call(kOpStdioRead, base, 1) == 0 && std::string_view(data.data(), 3) == "abc" &&
+                   cap.telemetry.io_ops == 4 && cap.telemetry.io_bytes == 3,
+               "src/jot_cap_io.hpp:289  captured stdin EOF or partial-read accounting");
+        expect(call(kOpArgsCopy, 0, base, 1) == 0 && call(kOpArgsCopy, 1, base, 2) == 5 &&
+                   std::string_view(data.data(), 3) == "12c" && cap.telemetry.io_bytes == 5 &&
+                   call(kOpArgsCopy, 2, base, 1) == kCapFailure && cap.telemetry.last_error == "cap.args_index",
+               "src/jot_cap_io.hpp:334  empty, truncated or missing argument accounting");
+        expect(call(kOpClockNs, 0, 0) == kCapFailure && cap.telemetry.last_error == "cap.permission_denied" &&
+                   cap.telemetry.io_ops == 7, "src/jot_cap_io.hpp:253  denied operation consumes quota");
+        cap.regions[0].writable = ctx.region_bounds[0].writable = false;
+        expect(call(kOpStdioRead, base, 1) == kCapFailure && cap.telemetry.last_error == "cap.buffer_bounds",
+               "src/jot_cap_io.hpp:289  stdin destination must be mutable");
+        expect(call(kOpStdioWrite, base, 3) == 3 && cap.telemetry.stdout_captured == "12c",
+               "src/jot_cap_io.hpp:271  read-only stdout source rejected");
+    }
+    expect(cap_detail::active().ctx == nullptr, "src/jot_cap_io.hpp:197  dispatch scope leaves stale thread state");
+
+    const auto& report = p.report.input;
+    const auto& file = p.file.input;
+    const auto& solver = p.solver.input;
+    auto c = verify_ir(report.ir).contract;
+    policy.allowed_caps = kAllCapsMask;
+    alignas(8) std::array<uint8_t, 32> out{};
+    const double x = 1;
+    std::array args{GA::u64(1), GA::region(&x, 1, 8), GA::region_mut(out.data(), 32, 8)};
+    auto invoke = [&] { return ffi_call_wave_supervised(p.report.unit, c, args, policy); };
+    const auto captured = invoke();
+    expect(captured && ascii_tag24(captured->io.stdout_captured),
+           "examples/cap_stdio_clock_report.jots:43  report emits binary elapsed nanoseconds instead of the section 4 ASCII tag");
+    c.granted_caps ^= kCapArgs;
+    expect(!invoke(), "src/jot_runtime_win64.hpp:1996  altered grant accepted by supervised ingress");
+    c = verify_ir(report.ir).contract;
+    args[2].count = 31;
+    expect(!invoke(), "src/jot_runtime_win64.hpp:2254  short output accepted by supervised ingress");
+    args[2].count = 32;
+    policy.allowed_caps |= 0x80000000u;
+    expect(!invoke(), "src/jot_runtime_win64.hpp:2343  unknown policy bit accepted");
+    expect(!compile_unit(mutate(file, "%nread:u64 = cap.fs_read(Path, PathLen, Buf, Cap)",
+                                      "%nread:u64 = cap.fs_read(Path, PathLen, Path, Cap)")),
+           "src/jot_wave_compiler.hpp:2031  fs_read accepts an immutable destination");
+    expect(!hybrid_accepts(mutate(report, "%n:u64 = cap.stdio_write(Out, 16)", "%n:u64 = cap.stdio_write(Out, 33)")),
+           "src/jot_hybrid_verify.hpp:14024  Tier 2 accepts a length exceeding the declared report region");
+    expect(!hybrid_accepts(mutate(report, "isub(%t1, %t0)", "isub(%t0, %t1)")),
+           "src/jot_hybrid_verify.hpp:3281  reversed elapsed-time subtraction still verifies against t1 - t0");
+    expect(!hybrid_accepts(mutate(file, "    cap.stdio_write(Out, 8)", "    cap.stdio_write(Out, 7)")),
+           "src/jot_hybrid_verify.hpp:3281  seven checksum bytes verify against an eight-byte stdout contract");
+    expect(!hybrid_accepts(mutate(solver, "iadd(%k, 1)", "iadd(%k, 2)")),
+           "src/jot_hybrid_verify.hpp:3281  doubled Newton iteration count verifies against the sum of completed steps");
+    expect(!hybrid_accepts(mutate(solver, "const.f64(0.5)", "const.f64(0.25)")),
+           "src/jot_hybrid_verify.hpp:3281  quarter-scaled update verifies against the Newton recurrence");
+    expect(!hybrid_accepts(mutate(solver, "bit.or(%conv, %wd)", "bit.and(%conv, %wd)")),
+           "src/jot_hybrid_verify.hpp:17018  supervisor trip fails to end a nonconverging Newton loop");
+
+    // Preserve the loop, switch and helper computations. Clock calls have
+    // observable telemetry even when their return value is discarded.
+    auto clock_variant = [&](const Example& original, std::string_view anchor, std::span<const GA> inputs,
+                             uint64_t value, uint64_t calls) {
+        auto src = original.source;
+        src.replace(src.find("@cap.grant(none)"), std::strlen("@cap.grant(none)"), "@cap.grant(clock)");
+        src.insert(src.find(anchor), "cap.clock_ns()\n      ");
+        if (&original == &prev.module.input) {
+            src.replace(src.find("max_depth=2"), 11, "max_depth=3");
+            src.replace(src.find("stack_bound(64)"), 15, "stack_bound(128)");
+            src.replace(src.find("stack_bound(128)", src.find("@fn score_packet")), 16, "stack_bound(256)");
+        } else {
+            src.insert(src.find("preserve(win64"), "save(rbx, rsi, rdi, r12, r13, r14, r15) ");
+            src.insert(src.find("code.dsb_align"), "abi.spill_frame(auto, max_scratch=256)\n  ");
+        }
+        const auto ir = parse(src);
+        const auto k = compile_unit(ir);
+        if (!k) return false;
+        const auto cert = certify_unit(ir, k->code);
+        const auto contract = verify_ir(ir).contract;
+        if (!cert.verified || !cert.uses_cap_gate) return false;
+        const auto unit = load_verified_unit(k->code, cert, generic_abi, contract.min_align);
+        if (!unit) return false;
+        CapPolicy clock_policy;
+        clock_policy.allowed_caps = kCapClock;
+        const auto res = ffi_call_wave_supervised(*unit, contract, inputs, clock_policy);
+        return res && res->io.last_error.empty() && res->io.io_ops == calls && res->value.gpr_bits == value;
+    };
+    const std::array<ByteOp22, 3> ops{{{0, 0, 4}, {1, 0, 5}, {0, 0, 9}}};
+    const std::array eval_args{GA::u64(ops.size()), GA::region(ops.data(), ops.size(), 8), GA::i64(1)};
+    expect(clock_variant(prev.eval.input, "%a0:", eval_args, 9, 2),
+           "src/jot_wave_compiler.hpp:3503  gate in a loop switch arm loses values or executes on the wrong arm");
+    const std::array<Packet22, 2> packets{{{1, 2, 3}, {4, 5, 6}}};
+    const std::array mod_args{GA::u64(2), GA::region(packets.data(), 2, 8), GA::u64(7)};
+    const auto reference = require(ffi_call_wave_generic(prev.module.unit, verify_ir(prev.module.input.ir).contract, mod_args));
+    expect(clock_variant(prev.module.input, "%a:u64 =", mod_args, reference.gpr_bits, 4),
+           "src/jot_wave_compiler.hpp:3476  nested @fn clock calls lose the hidden context or live arguments");
+
+    const auto view = require(project_unit(solver.ir, {ProjectArch::Both}));
+    const auto json = render_projection(view, ProjectFormat::Json);
+    expect(!json.contains("\"slot_bytes\": 8"),
+           "src/jot_projector.hpp:2012  watchdog-only JSON reports an eight-byte dispatch slot without a gate");
+    expect(!view.pseudocode.contains("JOT-HYBRID/7"),
+           "src/jot_projector.hpp:662  watchdog pseudocode attributes bounds proofs to obsolete JOT-HYBRID/7");
+    expect(!view.pseudocode.contains("enforced per call by ffi_call_wave_generic"),
+           "src/jot_projector.hpp:662  watchdog audit names generic ingress although it refuses capability units");
+
+    std::ofstream(dir.path / "solver.jots", std::ios::binary) << solver.source;
+    auto usage = [&](const wchar_t* flag) {
+        return review_cli_json(dir.path, std::wstring(L"jot.exe run solver.jots --set N=1 ") + flag).first == 1;
+    };
+    expect(usage(L"--allow watchdog --set eps="),
+           "src/jot_main.cpp:1915  empty floating-point override silently becomes zero");
+    expect(usage(L"--allow watchdog --set max_iter=-1"),
+           "src/jot_main.cpp:1919  negative unsigned iteration limit silently becomes UINT64_MAX");
+    expect(usage(L"--allow none,watchdog"),
+           "src/jot_main.cpp:1416  --allow accepts none combined with a capability");
+    expect(usage(L"--allow watchdog,watchdog"),
+           "src/jot_main.cpp:1419  --allow accepts duplicate capability tokens");
+    expect(usage(L"--allow watchdog,,"),
+           "src/jot_main.cpp:1416  --allow silently skips empty capability tokens");
+    expect(usage(L"--allow watchdog --set max_iter=not_a_number"),
+           "src/jot_main.cpp:1925  nonnumeric iteration limit accepted");
+}
+
 bool review_checks(const Example& dot, const Example& filter, std::span<const Example> lowerings, const WaveSuite& w,
                    const GemmFixture& gemm, const SiliconPhysicsProfile& profile, const AotFixture& nt, const Phase21& phase21,
-                   const Phase22& phase22, const StdlibKernels& phase23, std::string_view bench) {
+                   const Phase22& phase22, const StdlibKernels& phase23, const Phase24& phase24, std::string_view bench) {
     unsigned failures = 0, checks = 0;
     auto expect = [&](bool ok, const char* what) {
         ++checks;
@@ -5200,6 +5701,10 @@ bool review_checks(const Example& dot, const Example& filter, std::span<const Ex
     review_phase23(phase23, expect);
     const unsigned failed23 = failures - failed_before23;
     std::printf("[review] Phase 2.3: %u passed, %u failed\n", checks - before23 - failed23, failed23);
+    const unsigned before24 = checks, failed_before24 = failures;
+    review_phase24(phase24, phase22, expect);
+    const unsigned failed24 = failures - failed_before24;
+    std::printf("[review] Phase 2.4: %u passed, %u failed\n", checks - before24 - failed24, failed24);
     std::printf("[review] total: %u passed, %u failed\n", checks - failures, failures);
     return failures == 0;
 }
@@ -5233,44 +5738,44 @@ int main(int argc, char** argv) {
         test_codec(dot);
         for (const Example& f : filters) test_codec(f);
         test_bad_binary();
-        std::puts("[1/25] PASS  IR codec, Merkle roots, SHA-256 and 4096 guarded decoder inputs");
+        std::puts("[1/28] PASS  IR codec, Merkle roots, SHA-256 and 4096 guarded decoder inputs");
         test_bad_code();
         test_decoder_buffers();
         const ExecutableUnit dot_unit = test_unit(dot);
         std::vector<ExecutableUnit> filter_units;
         for (const Example& f : filters) filter_units.push_back(test_unit(f));
-        std::puts("[2/25] PASS  validators, certificates, RX mappings and 8192 guarded decoder inputs (4 filter lowerings)");
+        std::puts("[2/28] PASS  validators, certificates, RX mappings and 8192 guarded decoder inputs (4 filter lowerings)");
         for (const auto& u : filter_units) test_guard_pages(Kernels{dot_unit, u});
-        std::puts("[3/25] PASS  PAGE_NOACCESS, canaries, 510 vector and tail masks, FFI gates");
+        std::puts("[3/28] PASS  PAGE_NOACCESS, canaries, 510 vector and tail masks, FFI gates");
         for (const auto& u : filter_units) test_ieee(Kernels{dot_unit, u});
-        std::puts("[4/25] PASS  IEEE-754, condition-scaled dot bounds and bit-exact stable filtering");
+        std::puts("[4/28] PASS  IEEE-754, condition-scaled dot bounds and bit-exact stable filtering");
         for (const auto& u : filter_units) test_abi(Kernels{dot_unit, u});
-        std::puts("[5/25] PASS  Win64 nonvolatile registers and MXCSR (every AOT regime entry)");
+        std::puts("[5/28] PASS  Win64 nonvolatile registers and MXCSR (every AOT regime entry)");
         static constexpr const char* kNames[] = {"aot_default", "v01", "c1", "a1"};
         for (size_t i = 0; i < filter_units.size(); ++i) test_regime_boundaries(filter_units[i], kNames[i]);
-        std::puts("[6/25] PASS  AOT regime boundaries: 15 N x out%64 in {0,32} x 6 selectivity patterns, PAGE_NOACCESS");
+        std::puts("[6/28] PASS  AOT regime boundaries: 15 N x out%64 in {0,32} x 6 selectivity patterns, PAGE_NOACCESS");
         test_vsib();
         const WaveSuite wave;
-        std::puts("[7/25] PASS  VSIB, four @wave examples, TCB, hybrid verification and RX loading");
+        std::puts("[7/28] PASS  VSIB, four @wave examples, TCB, hybrid verification and RX loading");
         test_wave_dense(wave);
-        std::puts("[8/25] PASS  dense @wave kernels, guard pages, IEEE-754, FFI, Win64 registers and MXCSR");
+        std::puts("[8/28] PASS  dense @wave kernels, guard pages, IEEE-754, FFI, Win64 registers and MXCSR");
         test_spmv(wave.spmv.unit);
-        std::puts("[9/25] PASS  sealed CSR, guarded SpMV rows 0..35, accuracy, immutability and ABI");
+        std::puts("[9/28] PASS  sealed CSR, guarded SpMV rows 0..35, accuracy, immutability and ABI");
         test_sat_bv();
         test_hybrid_rejections(wave);
-        std::puts("[10/25] PASS  SAT models, pigeonholes, BV proofs and counterexamples, Tier 1/2/3 rejections");
+        std::puts("[10/28] PASS  SAT models, pigeonholes, BV proofs and counterexamples, Tier 1/2/3 rejections");
         test_cache(wave);
-        std::puts("[11/25] PASS  proof cache reload, corruption recovery and LRU quota");
+        std::puts("[11/28] PASS  proof cache reload, corruption recovery and LRU quota");
         const GemmFixture gemm;
         test_frame_grammar();
         test_frame_binding(gemm);
         test_probe_abi();
-        std::puts("[12/25] PASS  abi.spill_frame, certificate and cache binding, three Win64 probe ABIs");
+        std::puts("[12/28] PASS  abi.spill_frame, certificate and cache binding, three Win64 probe ABIs");
         check_gemm_grid(gemm.unit);
         test_gemm_gates(gemm.unit);
         test_gemm_hybrid(gemm);
         const auto profile = test_silicon(gemm);
-        std::puts("[13/25] PASS  guarded GEMM, hybrid mutations, silicon probes and superopt winner");
+        std::puts("[13/28] PASS  guarded GEMM, hybrid mutations, silicon probes and superopt winner");
         const AotFixture nt;
         test_nt_exits();
         test_nt_axpy(nt.unit);
@@ -5281,43 +5786,50 @@ int main(int argc, char** argv) {
             test_mt_gemm(*pool, gemm.unit);
             test_mt_spmv(*pool, wave.spmv.unit);
         }
-        std::puts("[14/25] PASS  AOT NT exits, cache v4, guarded AXPY, SPSC, P-cores, GEMM and CSR partitions");
+        std::puts("[14/28] PASS  AOT NT exits, cache v4, guarded AXPY, SPSC, P-cores, GEMM and CSR partitions");
         test_arm_rejections();
         for (const auto* w : {&wave.axpy, &wave.clamp, &wave.dot, &wave.spmv})
             test_arm_unit(w->input, w->unit, dot.ir);
         test_arm_unit(dot, dot_unit, dot.ir);
         test_arm_unit(nt.input, nt.unit, dot.ir);
-        std::puts("[15/25] PASS  ARM64 TCB, AAPCS64, emulator guards and six native cross-ISA comparisons");
+        std::puts("[15/28] PASS  ARM64 TCB, AAPCS64, emulator guards and six native cross-ISA comparisons");
         for (const auto* e : {&dot, &wave.dot.input, &wave.spmv.input, &nt.input, &gemm.input}) test_projection(*e);
-        std::puts("[16/25] PASS  projector, three architectures, text, Markdown, JSON and unavailable GEMM");
+        std::puts("[16/28] PASS  projector, three architectures, text, Markdown, JSON and unavailable GEMM");
         const Phase21 p;
         test_types21(p.hash.input, p.dot.input);
         test_decoder21();
         test_gate21(p);
-        std::puts("[17/25] PASS  Phase 2.1 type layouts, decoder widths, division hazards and generic FFI ingress");
+        std::puts("[17/28] PASS  Phase 2.1 type layouts, decoder widths, division hazards and generic FFI ingress");
         test_examples21(p);
         test_ops21();
-        std::puts("[18/25] PASS  Phase 2.1 generic examples, cache, guard pages, numerical bounds and ABI");
+        std::puts("[18/28] PASS  Phase 2.1 generic examples, cache, guard pages, numerical bounds and ABI");
         test_projection21(p);
-        std::puts("[19/25] PASS  Phase 2.1 typed projections, JSON CLI and ARM64 unavailable reporting");
+        std::puts("[19/28] PASS  Phase 2.1 typed projections, JSON CLI and ARM64 unavailable reporting");
         const Phase22 q;
         test_contracts22(q);
-        std::puts("[20/25] PASS  Phase 2.2 IR, guarded division, call graphs, JOT-CERT/5 and JOT-CACHE/5");
+        std::puts("[20/28] PASS  Phase 2.2 IR, guarded division, call graphs, JOT-CERT/5 and JOT-CACHE/5");
         test_native22(q);
         test_ops22();
-        std::puts("[21/25] PASS  Phase 2.2 native control flow, checked arithmetic, spills, helpers and Win64 ABI");
+        std::puts("[21/28] PASS  Phase 2.2 native control flow, checked arithmetic, spills, helpers and Win64 ABI");
         test_hybrid22(q);
         test_projection22(q);
         const auto bench = test_bench22(q);
-        std::puts("[22/25] PASS  JOT-HYBRID/7 mutations, Phase 2.2 projections and benchmark JSON");
+        std::puts("[22/28] PASS  JOT-HYBRID/7 mutations, Phase 2.2 projections and benchmark JSON");
         const auto lib = require(StdlibKernels::build(std::filesystem::path(__FILE__).parent_path().parent_path() / "stdlib"));
         test_arena23(lib);
-        std::puts("[23/25] PASS  VA guards, growth, scope reclamation, contract authentication and FFI gates");
+        std::puts("[23/28] PASS  VA guards, growth, scope reclamation, contract authentication and FFI gates");
         test_native23(lib);
-        std::puts("[24/25] PASS  five certified RX stdlib containers, native edge cases and Win64 ABI");
+        std::puts("[24/28] PASS  five certified RX stdlib containers, native edge cases and Win64 ABI");
         test_audit23(lib, bench);
-        std::puts("[25/25] PASS  JOT-HYBRID/7 container mutations, audit projections and benchmark JSON");
-        if (review && !review_checks(dot, filter, filters, wave, gemm, profile, nt, p, q, lib, bench)) return 1;
+        std::puts("[25/28] PASS  JOT-HYBRID/7 container mutations, audit projections and benchmark JSON");
+        const Phase24 caps;
+        test_contract24(caps);
+        std::puts("[26/28] PASS  capability grants, sealed gates, JOT-CERT/6, JOT-CACHE/6, quotas and watchdog");
+        test_native24(caps);
+        std::puts("[27/28] PASS  supervised WaveGeneric I/O, Newton cancellation and Win64 ABI");
+        test_audit24(caps, bench);
+        std::puts("[28/28] PASS  JOT-HYBRID/8 mutations, capability audit, jot run and benchmark JSON");
+        if (review && !review_checks(dot, filter, filters, wave, gemm, profile, nt, p, q, lib, caps, bench)) return 1;
         return 0;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "FAIL  %s\n", e.what());
