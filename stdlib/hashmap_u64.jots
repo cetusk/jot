@@ -1,0 +1,156 @@
+@module std_hashmap
+@cap.grant(none)
+@type struct HashSlot {
+  field state:u64 @offset(0)
+  field key:u64 @offset(8)
+  field val:u64 @offset(16)
+  layout size=24 align=8
+}
+@fn mix_key(k:u64) -> u64 {
+  proof.stack_bound(64)
+  %g:u64 = const.u64(11400714819323198485)
+  %a:u64 = iadd(k, %g)
+  %s1:u64 = bit.shr(%a, 30)
+  %b:u64 = bit.xor(%a, %s1)
+  %m1:u64 = const.u64(13787848793156543929)
+  %c:u64 = imul(%b, %m1)
+  %s2:u64 = bit.shr(%c, 27)
+  %d:u64 = bit.xor(%c, %s2)
+  %m2:u64 = const.u64(10723151780598845931)
+  %e:u64 = imul(%d, %m2)
+  %s3:u64 = bit.shr(%e, 31)
+  %f:u64 = bit.xor(%e, %s3)
+  wave.return(%f)
+}
+@unit hashmap_u64_batch
+@axiom spec(Cap:u64, Table:region_mut<HashSlot,Cap>, N:u64, Keys:region<u64,N>, Vals:region_mut<u64,N>, mode:u64) -> u64 {
+  fp.mode(strict_ieee, ftz_daz=off)
+  axiom.grounding(dim: Keys -> Table, probe: slot(k, s) == (mix_key(k) + s) & (Cap - 1), oracle: spec(Cap,Table,0,Keys,Vals,mode) == 0)
+  req proof.align(Table, 64)
+  req proof.align(Keys, 8)
+  req proof.align(Vals, 8)
+  req proof.size(Cap <= 65536)
+  req proof.size(N <= u64_max / 24)
+  req proof.pow2(Cap)
+  req region.disjoint(Table, Keys)
+  req region.disjoint(Table, Vals)
+  req region.disjoint(Keys, Vals)
+  req arena.reserve_va(Table, max_bytes = 1572864, align = 64)
+  req proof.borrow(Table, exclusive)
+  req proof.borrow(Keys, shared)
+  req proof.borrow(Vals, exclusive)
+  ensures mode == 0 implies (result == count(i in 0..N: inserted_or_updated(Keys[i], Vals[i])) and forall(i in 0..N: inserted_or_updated(Keys[i], Vals[i]) implies lookup(Table', Keys[i]) == last_write(Keys[i])))
+  ensures mode == 1 implies (result == count(i in 0..N: lookup(Table, Keys[i]) != none) and forall(i in 0..N: Vals'[i] == lookup_or(Table, Keys[i], 18446744073709551615)))
+  ensures mode == 2 implies (result == count(i in 0..N: erased(Keys[i])) and forall(i in 0..N: lookup(Table', Keys[i]) == none))
+  ensures (mode != 0 and mode != 1 and mode != 2) implies result == 0
+  ensures writes(Table, Vals)
+}
+@topology topo(Cap, Table, N, Keys, Vals, mode) {
+  tier.residency(Keys, l1_stream)
+  layout.synthesize(Table, aos<HashSlot, align=8>)
+  core.pin(pcore, efficiency_class > 0)
+}
+@wave pipe<W=1>(Cap, Table, N, Keys, Vals, mode) verifies_algebraic(spec) {
+  %z:u64 = const.u64(0)
+  %one:u64 = const.u64(1)
+  %none:u64 = const.u64(18446744073709551615)
+  %mask:u64 = isub(Cap, 1)
+  %op:u64 = cast.zext<u64>(mode)
+  wave.for %i = 0 to N step 1 unroll(1) iter(%cnt = %z) -> (%cnt1) {
+    proof.terminates(steps = N)
+    proof.affine_bounds(%i < N)
+    %k:u64 = load.scalar<u64>(Keys, %i)
+    %h:u64 = call.direct(mix_key, %k)
+    wave.while iter(%st = %z, %tomb = Cap) -> (%stf, %tombf) {
+      proof.terminates(max_steps = Cap)
+      %pos:u64 = iadd(%h, %st)
+      %slot:u64 = bit.and(%pos, %mask)
+      proof.bounds(%slot < Cap)
+      %state:u64 = struct.load_field(Table, %slot, state)
+      %key:u64 = struct.load_field(Table, %slot, key)
+      %inb:bool = cmp.lt(%st, Cap)
+      %isocc:bool = cmp.eq(%state, 1)
+      %keyne:bool = cmp.ne(%key, %k)
+      %other:bool = bit.and(%isocc, %keyne)
+      %istomb:bool = cmp.eq(%state, 2)
+      %skip:bool = bit.or(%other, %istomb)
+      %go:bool = bit.and(%inb, %skip)
+      wave.cond(%go)
+      %notomb:bool = cmp.eq(%tomb, Cap)
+      %first:bool = bit.and(%istomb, %notomb)
+      %tomb2:u64 = select.scalar(%first, %slot, %tomb)
+      %st2:u64 = iadd(%st, 1)
+      wave.yield(%st2, %tomb2)
+    }
+    %stop:bool = cmp.lt(%stf, Cap)
+    %pos2:u64 = iadd(%h, %stf)
+    %slot2:u64 = bit.and(%pos2, %mask)
+    proof.bounds(%slot2 < Cap)
+    %state2:u64 = struct.load_field(Table, %slot2, state)
+    %occ2:bool = cmp.eq(%state2, 1)
+    %hit:bool = bit.and(%stop, %occ2)
+    %hastomb:bool = cmp.ne(%tombf, Cap)
+    wave.switch (%op) -> (%r:u64) {
+      wave.case 0 {
+        %v:u64 = load.scalar<u64>(Vals, %i)
+        wave.if (%hit) -> (%r0:u64) {
+          struct.store_field(Table, %slot2, val, %v)
+          wave.yield(%one)
+        }
+        wave.else {
+          %spot:u64 = select.scalar(%hastomb, %tombf, %slot2)
+          %can:bool = bit.or(%stop, %hastomb)
+          wave.if (%can) -> (%r00:u64) {
+            proof.bounds(%spot < Cap)
+            struct.store_field(Table, %spot, key, %k)
+            struct.store_field(Table, %spot, val, %v)
+            struct.store_field(Table, %spot, state, %one)
+            wave.yield(%one)
+          }
+          wave.else {
+            wave.yield(%z)
+          }
+          wave.yield(%r00)
+        }
+        wave.yield(%r0)
+      }
+      wave.case 1 {
+        wave.if (%hit) -> (%r1:u64) {
+          %found:u64 = struct.load_field(Table, %slot2, val)
+          store.scalar<u64>(Vals, %i, %found)
+          wave.yield(%one)
+        }
+        wave.else {
+          store.scalar<u64>(Vals, %i, %none)
+          wave.yield(%z)
+        }
+        wave.yield(%r1)
+      }
+      wave.case 2 {
+        wave.if (%hit) -> (%r2:u64) {
+          %tomb_state:u64 = const.u64(2)
+          struct.store_field(Table, %slot2, state, %tomb_state)
+          wave.yield(%one)
+        }
+        wave.else {
+          wave.yield(%z)
+        }
+        wave.yield(%r2)
+      }
+      wave.default {
+        wave.yield(%z)
+      }
+    }
+    %cnt2:u64 = iadd(%cnt, %r)
+    wave.yield(%cnt2)
+  }
+  wave.return(%cnt1)
+}
+@silicon[x86_64.avx2_golden_cove] lowers(pipe<W=1>) verifies_hybrid(spec) {
+  abi.reg_graph in(Cap=>rcx, Table=>rdx, N=>r8, ctx=>r9) out(result=>rax) clobber(rax, rcx, rdx, r8, r9, r10, r11, ymm0..ymm5) save(rbx, rsi, rdi, r12, r13, r14, r15) preserve(win64_nonvolatile)
+  abi.spill_frame(auto, max_scratch=256)
+  abi.call_graph(max_depth=1, max_stack_bytes=512, acyclic=true)
+  code.dsb_align(64)
+  uop.lower(wave_ssa)
+  proof.hazard_free(no_syscall, no_rowhammer, no_evex, no_indirect_branch, vzeroupper_before_ret, wx_cfi)
+}

@@ -73,6 +73,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cctype>
 #include <charconv>
 #include <cstdint>
 #include <cstring>
@@ -1031,8 +1032,12 @@ private:
             const Stmt& s = src[si];
             const std::string_view h = s.head;
             if (h.starts_with("proof.")) {
-                if (h.starts_with("proof.affine_bounds(")) last_affine = s.head;
                 if (s.has_block) fail("proof statements take no block");
+                if (h.starts_with("proof.affine_bounds(")) last_affine = s.head;
+                if (h.starts_with("proof.bounds(")) {
+                    check_bounds_witness(h);
+                    last_affine = s.head;  // the memory obligation of every later access of this block
+                }
                 continue;
             }
             if (loop && loop->yielded) {
@@ -1081,6 +1086,61 @@ private:
                  : loop->kind == LoopCtx::K::While ? "wave.while with iter(...) must end with wave.yield(...)"
                                                    : "a value-producing wave.if / wave.switch arm must end with wave.yield(...)");
         }
+    }
+
+    // Phase 2.3: proof.bounds(<idx> < <len>) -- runtime-index bounds witness of a computed index (bitmask-wrapped
+    // hash slot, ring position, push cursor, nested sort index). Exactly one strict '<'; both sides are
+    // '+' / '-' / '*' expressions over decimal literals, integer @wave / @fn parameters and SSA values that are
+    // in scope at the witness; the left side names at least one SSA value. The witness itself emits no code:
+    // it becomes the obligation (Silicon Provenance Map layer 0) of every later memory access of its block.
+    void check_bounds_witness(std::string_view h) {
+        auto c = split_call(h, false);
+        if (!c || c->first != "proof.bounds" || c->second.size() != 1) fail(std::format("'{}': expected proof.bounds(<idx> < <len>)", h));
+        const std::string_view e = trim(c->second[0]);
+        const size_t lt = e.find('<');
+        if (lt == std::string_view::npos || e.find('<', lt + 1) != std::string_view::npos || (lt + 1 < e.size() && e[lt + 1] == '=')) {
+            fail(std::format("'{}': proof.bounds needs exactly one strict '<' (<idx> < <len>)", h));
+        }
+        auto side = [&](std::string_view x, bool lhs) {
+            x = trim(x);
+            if (x.empty()) fail(std::format("'{}': empty side of proof.bounds", h));
+            bool value = false, operand = false;
+            for (size_t i = 0; i < x.size();) {
+                const char ch = x[i];
+                if (ch == ' ' || ch == '(' || ch == ')') {
+                    ++i;
+                    continue;
+                }
+                if (ch == '+' || ch == '-' || ch == '*') {
+                    if (!operand) fail(std::format("'{}': operator '{}' without a left operand", h, ch));
+                    operand = false;
+                    ++i;
+                    continue;
+                }
+                size_t j = i + (ch == '%' ? 1 : 0);
+                while (j < x.size() && (std::isalnum(static_cast<unsigned char>(x[j])) || x[j] == '_')) ++j;
+                const std::string_view tok = x.substr(i, j - i);
+                if (tok.empty() || operand) fail(std::format("'{}': malformed proof.bounds expression '{}'", h, x));
+                if (tok.front() == '%') {
+                    const int v = lookup(tok);  // in scope here (no use is counted: the witness emits no code)
+                    if (!is_int(P.values[size_t(v)].ty)) fail(std::format("'{}': {} is not an integer value", h, tok));
+                    value = true;
+                } else if (tok.front() >= '0' && tok.front() <= '9') {
+                    if (!parse_int(tok)) fail(std::format("'{}': malformed literal '{}'", h, tok));
+                } else {
+                    const int pi = P.param_index(tok);
+                    if (pi < 0 || P.params[size_t(pi)].k != WParam::K::Gpr || !is_int(P.params[size_t(pi)].ty)) {
+                        fail(std::format("'{}': '{}' is neither an SSA value nor an integer parameter", h, tok));
+                    }
+                }
+                operand = true;
+                i = j;
+            }
+            if (!operand) fail(std::format("'{}': proof.bounds expression '{}' ends with an operator", h, x));
+            if (lhs && !value) fail(std::format("'{}': the index side of proof.bounds must name an SSA value", h));
+        };
+        side(e.substr(0, lt), true);
+        side(e.substr(lt + 1), false);
     }
 
     // "-> (%r0:T0, %r1:T1)" (types mandatory: an arm result has no init to infer it from)
@@ -2229,6 +2289,7 @@ private:
     int cur_loop_ = -1;
     int ret_vreg_ = -1;
     std::vector<int>* yield_sink_ = nullptr;  // wave.while body / wave.if / wave.switch arm: where wave.yield goes
+    std::map<std::pair<int, int>, int> stride_cse_;  // Phase 2.3: (index vreg, m) -> lea-scaled vreg of the current run
 
     struct Copy {
         int iv_val = -1;
@@ -2254,6 +2315,7 @@ private:
     void emit(MInst m) {
         if (m.prov < 0) m.prov = cur_prov_;
         m.loop = cur_loop_;
+        if (!stride_cse_.empty()) stride_cse_kill(m);
         code.push_back(std::move(m));
     }
 
@@ -2366,16 +2428,55 @@ private:
         return r;
     }
 
-    // [base + idx * es + disp]: es in {1, 2, 4, 8} is a SIB scale; any other element size (a
-    // 12-byte struct, a 16-byte enum) scales the index once with imul (never inside a leaf
-    // loop: there every access goes through a strength-reduced cursor).
+    // [base + idx * es + disp]: es in {1, 2, 4, 8} is a SIB scale. Phase 2.3: es = m * s with m in {3, 5, 9}
+    // and s in {1, 2, 4, 8} (6, 10, 12, 18, 20, 24 -- a 24-byte HashSlot --, 36, 40, 72 bytes) is one
+    // `lea t, [idx + idx*(m-1)]` feeding the SIB scale s, shared by every later access of the same index in the
+    // same straight-line run (see stride_cse_). Any other element size (a 16-byte enum, a 48-byte struct)
+    // scales the index once per access with imul. Leaf loops address their iv through strength-reduced
+    // cursors instead; a computed index (bit.and / iadd / imul / iter value) takes this path anywhere.
     MMem scaled(int base, int idx, int64_t es, int32_t disp) {
         if (es == 1 || es == 2 || es == 4 || es == 8) return MMem{base, idx, uint8_t(es), disp};
+        for (const int64_t m : {int64_t(3), int64_t(5), int64_t(9)}) {
+            const int64_t s = es % m == 0 ? es / m : 0;
+            if (s == 1 || s == 2 || s == 4 || s == 8) return MMem{base, stride_lea(idx, m), uint8_t(s), disp};
+        }
         const int t = new_vreg(false);
         MInst m{.op = MOp::ImulI, .def = t, .imm = es};
         m.u[0] = idx;
         emit(std::move(m));
         return MMem{base, t, 1, disp};
+    }
+
+    // t = idx * m (m in {3, 5, 9}) as `lea t, [idx + idx*(m-1)]`, reused while (idx, m) is still valid.
+    int stride_lea(int idx, int64_t m) {
+        const std::pair<int, int> key{idx, int(m)};
+        if (auto it = stride_cse_.find(key); it != stride_cse_.end()) return it->second;
+        const int t = new_vreg(false);
+        MInst l{.op = MOp::Lea, .def = t};
+        l.has_mem = true;
+        l.m = MMem{idx, idx, uint8_t(m - 1), 0};
+        emit(std::move(l));
+        stride_cse_.emplace(key, t);
+        return t;
+    }
+    // A cached `lea` dominates its reuses only inside one straight-line run: any label, branch, call, guarded
+    // division or loop marker ends the run, and any redefinition of the index or of the scaled register
+    // (iter / latch parallel copies, rmw updates) drops the entry.
+    void stride_cse_kill(const MInst& m) {
+        switch (m.op) {
+            case MOp::Entry: case MOp::Label: case MOp::Jmp: case MOp::Jcc: case MOp::Ret: case MOp::LoopMark:
+            case MOp::Call: case MOp::DivGuard:
+                stride_cse_.clear();
+                return;
+            default: break;
+        }
+        auto kill = [&](int d) {
+            if (d < 0) return;
+            std::erase_if(stride_cse_, [&](const auto& e) { return e.first.first == d || e.second == d; });
+        };
+        kill(m.def);
+        kill(m.clob);
+        for (int d : m.defs_extra) kill(d);
     }
 
     MMem mem(int region, const Index& ix, const Copy* c, int64_t field_off = 0) {

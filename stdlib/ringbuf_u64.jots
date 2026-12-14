@@ -1,0 +1,89 @@
+@unit ringbuf_u64
+@cap.grant(none)
+@type struct RingHdr {
+  field head:u64 @offset(0)
+  field tail:u64 @offset(8)
+  layout size=16 align=8
+}
+@axiom spec(Cap:u64, Hdr:region_mut<RingHdr,1>, Buf:region_mut<u64,Cap>, N:u64, Items:region_mut<u64,N>, mode:u64) -> u64 {
+  fp.mode(strict_ieee, ftz_daz=off)
+  axiom.grounding(dim: Items -> Buf, ring: Buf[(tail + i) & (Cap - 1)] == Items[i], oracle: spec(Cap,Hdr,Buf,0,Items,mode) == 0)
+  req proof.align(Hdr, 8)
+  req proof.align(Buf, 64)
+  req proof.align(Items, 8)
+  req proof.size(Cap <= 32768)
+  req proof.size(N <= u64_max / 8)
+  req proof.pow2(Cap)
+  req region.disjoint(Hdr, Buf)
+  req region.disjoint(Hdr, Items)
+  req region.disjoint(Buf, Items)
+  req arena.reserve_va(Buf, max_bytes = 262144, align = 64)
+  req proof.borrow(Buf, exclusive)
+  req proof.borrow(Hdr, exclusive)
+  req proof.borrow(Items, exclusive)
+  ensures mode == 0 implies (result == min(N, Cap - min(Hdr[0].tail - Hdr[0].head, Cap)) and Hdr'[0].tail == Hdr[0].tail + result and forall(i in 0..result: Buf'[(Hdr[0].tail + i) & (Cap - 1)] == Items[i]))
+  ensures mode == 1 implies (result == min(N, min(Hdr[0].tail - Hdr[0].head, Cap)) and Hdr'[0].head == Hdr[0].head + result and forall(i in 0..result: Items'[i] == Buf[(Hdr[0].head + i) & (Cap - 1)]))
+  ensures (mode != 0 and mode != 1) implies result == 0
+  ensures writes(Hdr, Buf, Items)
+}
+@topology topo(Cap, Hdr, Buf, N, Items, mode) {
+  tier.residency(Items, l1_stream)
+  layout.synthesize(Buf, contiguous<align=64>)
+  core.pin(pcore, efficiency_class > 0)
+}
+@wave pipe<W=1>(Cap, Hdr, Buf, N, Items, mode) verifies_algebraic(spec) {
+  %z:u64 = const.u64(0)
+  %head0:u64 = struct.load_field(Hdr, 0, head)
+  %tail0:u64 = struct.load_field(Hdr, 0, tail)
+  %mask:u64 = isub(Cap, 1)
+  %used0:u64 = isub(%tail0, %head0)
+  %over:bool = cmp.gt(%used0, Cap)
+  %used:u64 = select.scalar(%over, Cap, %used0)
+  %op:u64 = cast.zext<u64>(mode)
+  wave.switch (%op) -> (%moved:u64) {
+    wave.case 0 {
+      %free:u64 = isub(Cap, %used)
+      %fewer:bool = cmp.lt(N, %free)
+      %k:u64 = select.scalar(%fewer, N, %free)
+      wave.for %i = 0 to %k step 1 unroll(1) iter(%t = %tail0) -> (%t1) {
+        proof.terminates(steps = %k)
+        proof.affine_bounds(%i < N)
+        %x:u64 = load.scalar<u64>(Items, %i)
+        %slot:u64 = bit.and(%t, %mask)
+        proof.bounds(%slot < Cap)
+        store.scalar<u64>(Buf, %slot, %x)
+        %t2:u64 = iadd(%t, 1)
+        wave.yield(%t2)
+      }
+      struct.store_field(Hdr, 0, tail, %t1)
+      wave.yield(%k)
+    }
+    wave.case 1 {
+      %fewer1:bool = cmp.lt(N, %used)
+      %k1:u64 = select.scalar(%fewer1, N, %used)
+      wave.for %j = 0 to %k1 step 1 unroll(1) iter(%h = %head0) -> (%h1) {
+        proof.terminates(steps = %k1)
+        proof.affine_bounds(%j < N)
+        %slot1:u64 = bit.and(%h, %mask)
+        proof.bounds(%slot1 < Cap)
+        %y:u64 = load.scalar<u64>(Buf, %slot1)
+        store.scalar<u64>(Items, %j, %y)
+        %h2:u64 = iadd(%h, 1)
+        wave.yield(%h2)
+      }
+      struct.store_field(Hdr, 0, head, %h1)
+      wave.yield(%k1)
+    }
+    wave.default {
+      wave.yield(%z)
+    }
+  }
+  wave.return(%moved)
+}
+@silicon[x86_64.avx2_golden_cove] lowers(pipe<W=1>) verifies_hybrid(spec) {
+  abi.reg_graph in(Cap=>rcx, Hdr=>rdx, Buf=>r8, ctx=>r9) out(result=>rax) clobber(rax, rcx, rdx, r8, r9, r10, r11, ymm0..ymm5) save(rbx, rsi, rdi, r12, r13, r14, r15) preserve(win64_nonvolatile)
+  abi.spill_frame(auto, max_scratch=256)
+  code.dsb_align(64)
+  uop.lower(wave_ssa)
+  proof.hazard_free(no_syscall, no_rowhammer, no_evex, no_indirect_branch, vzeroupper_before_ret, wx_cfi)
+}

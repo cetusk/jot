@@ -1,0 +1,67 @@
+@unit sort_shell_u64
+@cap.grant(none)
+@axiom spec(N:u64, A:region_mut<u64,N>) -> u64 {
+  fp.mode(strict_ieee, ftz_daz=off)
+  axiom.grounding(dim: A -> A, sort: A' == stable_sort_ascending(A) as multiset, oracle: spec(0,A) == 0)
+  req proof.align(A, 64)
+  req proof.size(N <= 4096)
+  req arena.reserve_va(A, max_bytes = 262144, align = 64)
+  req proof.borrow(A, exclusive)
+  ensures sorted_ascending(A'[0..N]) and permutation(A'[0..N], A[0..N]) and result == shift_count(shell_sort(A, gaps = N >> 1, N >> 2, .., 1))
+  ensures writes(A)
+}
+@topology topo(N, A) {
+  tier.residency(A, l1_stream)
+  layout.synthesize(A, contiguous<align=64>)
+  core.pin(pcore, efficiency_class > 0)
+}
+@wave pipe<W=1>(N, A) verifies_algebraic(spec) {
+  %z:u64 = const.u64(0)
+  %gap0:u64 = bit.shr(N, 1)
+  wave.while iter(%gap = %gap0, %sw = %z) -> (%gapf, %swf) {
+    proof.terminates(max_steps = 16)
+    %live:bool = cmp.ne(%gap, 0)
+    wave.cond(%live)
+    wave.for %i = %gap to N step 1 unroll(1) iter(%s = %sw) -> (%s1) {
+      proof.terminates(steps = N - %gap)
+      proof.affine_bounds(%i < N)
+      %t:u64 = load.scalar<u64>(A, %i)
+      wave.while iter(%j = %i, %s2 = %s) -> (%jf, %s3) {
+        proof.terminates(max_steps = N)
+        %far:bool = cmp.ge(%j, %gap)
+        wave.if (%far) -> (%shift:bool) {
+          %jg:u64 = isub(%j, %gap)
+          proof.bounds(%jg < N)
+          %v:u64 = load.scalar<u64>(A, %jg)
+          %gt:bool = cmp.gt(%v, %t)
+          wave.yield(%gt)
+        }
+        wave.else {
+          %no:bool = const.bool(false)
+          wave.yield(%no)
+        }
+        wave.cond(%shift)
+        %jp:u64 = isub(%j, %gap)
+        proof.bounds(%jp < N)
+        %w:u64 = load.scalar<u64>(A, %jp)
+        proof.bounds(%j < N)
+        store.scalar<u64>(A, %j, %w)
+        %s4:u64 = iadd(%s2, 1)
+        wave.yield(%jp, %s4)
+      }
+      proof.bounds(%jf < N)
+      store.scalar<u64>(A, %jf, %t)
+      wave.yield(%s3)
+    }
+    %gap1:u64 = bit.shr(%gap, 1)
+    wave.yield(%gap1, %s1)
+  }
+  wave.return(%swf)
+}
+@silicon[x86_64.avx2_golden_cove] lowers(pipe<W=1>) verifies_hybrid(spec) {
+  abi.reg_graph in(N=>rcx, A=>rdx, ctx=>r9) out(result=>rax) clobber(rax, rcx, rdx, r8, r9, r10, r11, ymm0..ymm5) save(rbx, rsi, rdi, r12, r13, r14, r15) preserve(win64_nonvolatile)
+  abi.spill_frame(auto, max_scratch=256)
+  code.dsb_align(64)
+  uop.lower(wave_ssa)
+  proof.hazard_free(no_syscall, no_rowhammer, no_evex, no_indirect_branch, vzeroupper_before_ret, wx_cfi)
+}

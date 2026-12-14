@@ -1,0 +1,201 @@
+@module std_str
+@cap.grant(none)
+@fn is_valid_utf8(S:region<u8,N>, N:u64) -> u64 {
+  proof.stack_bound(128)
+  %z:u64 = const.u64(0)
+  %one:u64 = const.u64(1)
+  wave.while iter(%i = %z, %ok = %one) -> (%iend, %okf) {
+    proof.terminates(max_steps = N)
+    %more:bool = cmp.lt(%i, N)
+    wave.cond(%more)
+    proof.bounds(%i < N)
+    %b0:u8 = load.scalar<u8>(S, %i)
+    %c0:u64 = cast.zext<u64>(%b0)
+    %rem:u64 = isub(N, %i)
+    %ascii:bool = cmp.lt(%c0, 128)
+    %ge2:bool = cmp.ge(%c0, 194)
+    %ge3:bool = cmp.ge(%c0, 224)
+    %ge4:bool = cmp.ge(%c0, 240)
+    %ge5:bool = cmp.ge(%c0, 245)
+    %n2:u64 = select.scalar(%ge2, 2, %z)
+    %n3:u64 = select.scalar(%ge3, 3, %n2)
+    %n4:u64 = select.scalar(%ge4, 4, %n3)
+    %n5:u64 = select.scalar(%ge5, %z, %n4)
+    %need:u64 = select.scalar(%ascii, %one, %n5)
+    %isE0:bool = cmp.eq(%c0, 224)
+    %isED:bool = cmp.eq(%c0, 237)
+    %isF0:bool = cmp.eq(%c0, 240)
+    %isF4:bool = cmp.eq(%c0, 244)
+    %lo0:u64 = select.scalar(%isE0, 160, 128)
+    %lo:u64 = select.scalar(%isF0, 144, %lo0)
+    %hi0:u64 = select.scalar(%isED, 159, 191)
+    %hi:u64 = select.scalar(%isF4, 143, %hi0)
+    %fits:bool = cmp.ge(%rem, %need)
+    wave.switch (%need) -> (%adv:u64) {
+      wave.case 1 {
+        wave.yield(%one)
+      }
+      wave.case 2 {
+        wave.if (%fits) -> (%a2:u64) {
+          proof.bounds(%i + 1 < N)
+          %b21:u8 = load.scalar<u8>(S, %i + 1)
+          %c21:u64 = cast.zext<u64>(%b21)
+          %t21:u64 = bit.and(%c21, 192)
+          %k21:bool = cmp.eq(%t21, 128)
+          %v2:u64 = select.scalar(%k21, 2, %z)
+          wave.yield(%v2)
+        }
+        wave.else {
+          wave.yield(%z)
+        }
+        wave.yield(%a2)
+      }
+      wave.case 3 {
+        wave.if (%fits) -> (%a3:u64) {
+          proof.bounds(%i + 2 < N)
+          %b31:u8 = load.scalar<u8>(S, %i + 1)
+          %b32:u8 = load.scalar<u8>(S, %i + 2)
+          %c31:u64 = cast.zext<u64>(%b31)
+          %c32:u64 = cast.zext<u64>(%b32)
+          %l31:bool = cmp.ge(%c31, %lo)
+          %h31:bool = cmp.le(%c31, %hi)
+          %t32:u64 = bit.and(%c32, 192)
+          %k32:bool = cmp.eq(%t32, 128)
+          %r31:bool = bit.and(%l31, %h31)
+          %r3:bool = bit.and(%r31, %k32)
+          %v3:u64 = select.scalar(%r3, 3, %z)
+          wave.yield(%v3)
+        }
+        wave.else {
+          wave.yield(%z)
+        }
+        wave.yield(%a3)
+      }
+      wave.case 4 {
+        wave.if (%fits) -> (%a4:u64) {
+          proof.bounds(%i + 3 < N)
+          %b41:u8 = load.scalar<u8>(S, %i + 1)
+          %b42:u8 = load.scalar<u8>(S, %i + 2)
+          %b43:u8 = load.scalar<u8>(S, %i + 3)
+          %c41:u64 = cast.zext<u64>(%b41)
+          %c42:u64 = cast.zext<u64>(%b42)
+          %c43:u64 = cast.zext<u64>(%b43)
+          %l41:bool = cmp.ge(%c41, %lo)
+          %h41:bool = cmp.le(%c41, %hi)
+          %t42:u64 = bit.and(%c42, 192)
+          %k42:bool = cmp.eq(%t42, 128)
+          %t43:u64 = bit.and(%c43, 192)
+          %k43:bool = cmp.eq(%t43, 128)
+          %r41:bool = bit.and(%l41, %h41)
+          %r42:bool = bit.and(%k42, %k43)
+          %r4:bool = bit.and(%r41, %r42)
+          %v4:u64 = select.scalar(%r4, 4, %z)
+          wave.yield(%v4)
+        }
+        wave.else {
+          wave.yield(%z)
+        }
+        wave.yield(%a4)
+      }
+      wave.default {
+        wave.yield(%z)
+      }
+    }
+    %bad:bool = cmp.eq(%adv, 0)
+    %ok2:u64 = select.scalar(%bad, %z, %ok)
+    %step:u64 = iadd(%i, %adv)
+    %i2:u64 = select.scalar(%bad, N, %step)
+    wave.yield(%i2, %ok2)
+  }
+  wave.return(%okf)
+}
+@unit str_utf8_search
+@axiom spec(HayLen:u64, Hay:region<u8,HayLen>, NeedLen:u64, Need:region<u8,NeedLen>) -> u64 {
+  fp.mode(strict_ieee, ftz_daz=off)
+  axiom.grounding(dim: Hay -> scalar, search: Hay[result..result+NeedLen] == Need[0..NeedLen], oracle: spec(0,Hay,0,Need) == 0)
+  req proof.align(Hay, 1)
+  req proof.align(Need, 1)
+  req proof.size(HayLen <= u64_max - 1)
+  req proof.size(NeedLen <= u64_max - 1)
+  req region.disjoint(Hay, Need)
+  req proof.borrow(Hay, shared)
+  req proof.borrow(Need, shared)
+  ensures (not utf8_valid(Hay) or not utf8_valid(Need)) implies result == 18446744073709551614
+  ensures (utf8_valid(Hay) and utf8_valid(Need) and NeedLen == 0) implies result == 0
+  ensures (utf8_valid(Hay) and utf8_valid(Need) and NeedLen > 0) implies ((result <= HayLen - NeedLen and Hay[result..result+NeedLen] == Need and forall(p in 0..result: Hay[p..p+NeedLen] != Need)) or (result == 18446744073709551615 and forall(p in 0..HayLen-NeedLen+1: Hay[p..p+NeedLen] != Need)))
+}
+@topology topo(HayLen, Hay, NeedLen, Need) {
+  tier.residency(Hay, l1_stream)
+  layout.synthesize(Hay, contiguous<align=1>)
+  core.pin(pcore, efficiency_class > 0)
+}
+@wave pipe<W=1>(HayLen, Hay, NeedLen, Need) verifies_algebraic(spec) {
+  %z:u64 = const.u64(0)
+  %none:u64 = const.u64(18446744073709551615)
+  %invalid:u64 = const.u64(18446744073709551614)
+  %vh:u64 = call.direct(is_valid_utf8, Hay, HayLen)
+  %vn:u64 = call.direct(is_valid_utf8, Need, NeedLen)
+  %both:u64 = bit.and(%vh, %vn)
+  %valid:bool = cmp.ne(%both, 0)
+  wave.if (%valid) -> (%res:u64) {
+    %empty:bool = cmp.eq(NeedLen, 0)
+    %fits:bool = cmp.le(NeedLen, HayLen)
+    wave.if (%empty) -> (%r0:u64) {
+      wave.yield(%z)
+    }
+    wave.else {
+      wave.if (%fits) -> (%r1:u64) {
+        %last:u64 = isub(HayLen, NeedLen)
+        wave.while iter(%pos = %z, %found = %none) -> (%posf, %foundf) {
+          proof.terminates(max_steps = HayLen)
+          %inr:bool = cmp.le(%pos, %last)
+          %open:bool = cmp.eq(%found, %none)
+          %go:bool = bit.and(%inr, %open)
+          wave.cond(%go)
+          wave.while iter(%k = %z) -> (%kf) {
+            proof.terminates(max_steps = NeedLen)
+            %kin:bool = cmp.lt(%k, NeedLen)
+            wave.if (%kin) -> (%same:bool) {
+              proof.bounds(%k < NeedLen)
+              %a:u8 = load.scalar<u8>(Need, %k)
+              %hp:u64 = iadd(%pos, %k)
+              proof.bounds(%hp < HayLen)
+              %b:u8 = load.scalar<u8>(Hay, %hp)
+              %eq:bool = cmp.eq(%a, %b)
+              wave.yield(%eq)
+            }
+            wave.else {
+              %no:bool = const.bool(false)
+              wave.yield(%no)
+            }
+            wave.cond(%same)
+            %k1:u64 = iadd(%k, 1)
+            wave.yield(%k1)
+          }
+          %full:bool = cmp.eq(%kf, NeedLen)
+          %found1:u64 = select.scalar(%full, %pos, %found)
+          %pos1:u64 = iadd(%pos, 1)
+          wave.yield(%pos1, %found1)
+        }
+        wave.yield(%foundf)
+      }
+      wave.else {
+        wave.yield(%none)
+      }
+      wave.yield(%r1)
+    }
+    wave.yield(%r0)
+  }
+  wave.else {
+    wave.yield(%invalid)
+  }
+  wave.return(%res)
+}
+@silicon[x86_64.avx2_golden_cove] lowers(pipe<W=1>) verifies_hybrid(spec) {
+  abi.reg_graph in(HayLen=>rcx, Hay=>rdx, NeedLen=>r8, ctx=>r9) out(result=>rax) clobber(rax, rcx, rdx, r8, r9, r10, r11, ymm0..ymm5) save(rbx, rsi, rdi, r12, r13, r14, r15) preserve(win64_nonvolatile)
+  abi.spill_frame(auto, max_scratch=256)
+  abi.call_graph(max_depth=1, max_stack_bytes=512, acyclic=true)
+  code.dsb_align(64)
+  uop.lower(wave_ssa)
+  proof.hazard_free(no_syscall, no_rowhammer, no_evex, no_indirect_branch, vzeroupper_before_ret, wx_cfi)
+}
