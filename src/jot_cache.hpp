@@ -10,7 +10,8 @@
 // On-disk layout (default directory `.jot-cache`):
 //
 //   index.bin        64-byte header + N x 64-byte records + SHA-256 trailer, rewritten
-//                    atomically (temp file + MoveFileExW(REPLACE_EXISTING | WRITE_THROUGH)).
+//                    atomically (temp file + MoveFileExW(REPLACE_EXISTING | WRITE_THROUGH); on Linux
+//                    temp file + fsync + rename(2) + fsync of the directory).
 //                      header : "JOTCIDX1" | u32 version | u32 record_size | u64 count |
 //                               u64 next_seq | 32 B verifier build digest
 //                      record : 32 B key | u64 last_access_seq | u32 blob_size | u32 flags | 16 B zero
@@ -22,8 +23,9 @@
 //   .jot-*.tmp       in-flight atomic writes of this cache (the only temp files it ever deletes).
 //
 // Concurrency: every operation that reads-modifies-writes the index runs under a per-directory
-// named kernel mutex (no lock file) and first adopts the committed on-disk index, so concurrent
-// writers (threads, processes, several ProofCache objects) never lose each other's updates.
+// named kernel mutex (no lock file; on Linux flock(2) on the directory itself plus an in-process
+// recursive mutex) and first adopts the committed on-disk index, so concurrent writers (threads,
+// processes, several ProofCache objects) never lose each other's updates.
 //
 // Quota: when the cache exceeds max_bytes (default 64 MiB; any value >= 4 KiB, e.g. 8 KiB in
 // tests) the least-recently-used entries are evicted down to an 85 % watermark (the entry just
@@ -41,6 +43,7 @@
 // ABI tag that is a probe, undefined, or inconsistent with the certificate's frame / store facts.
 #pragma once
 
+#ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -48,6 +51,18 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#else
+#include <errno.h>
+#include <fcntl.h>
+#include <sys/file.h>
+#include <unistd.h>
+
+#include <chrono>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <thread>
+#endif
 
 #include "jot_hybrid_verify.hpp"
 #include "jot_ir.hpp"
@@ -423,7 +438,11 @@ inline std::filesystem::path temp_path_for(const std::filesystem::path& p) {
     std::wstring name(kTempPrefix);
     name += p.filename().wstring();
     name += L'.';
+#ifdef _WIN32
     name += std::to_wstring(GetCurrentProcessId());
+#else
+    name += std::to_wstring(getpid());
+#endif
     name += kTempSuffix;
     return p.parent_path() / name;
 }
@@ -433,6 +452,41 @@ inline bool is_cache_temp(const std::filesystem::path& p) {
     return name.size() > kTempPrefix.size() + kTempSuffix.size() && name.starts_with(kTempPrefix) && name.ends_with(kTempSuffix);
 }
 
+#ifndef _WIN32
+// Atomic replace (POSIX): write `.jot-<name>.<pid>.tmp`, fsync it, rename(2) over the target (atomic
+// within one file system), then fsync the directory so the rename itself is durable.
+inline bool write_atomic(const std::filesystem::path& p, std::span<const uint8_t> data) {
+    const std::filesystem::path tmp = temp_path_for(p);
+    auto fail = [&] {
+        std::error_code ec;
+        std::filesystem::remove(tmp, ec);
+        return false;
+    };
+    const int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (fd < 0) return false;
+    size_t done = 0;
+    while (done < data.size()) {
+        const ssize_t w = ::write(fd, data.data() + done, data.size() - done);
+        if (w < 0 && errno == EINTR) continue;
+        if (w <= 0) {
+            ::close(fd);
+            return fail();
+        }
+        done += size_t(w);
+    }
+    const bool synced = ::fsync(fd) == 0;
+    if (::close(fd) != 0 || !synced) return fail();
+    if (::rename(tmp.c_str(), p.c_str()) != 0) return fail();
+    std::filesystem::path dir = p.parent_path();
+    if (dir.empty()) dir = ".";
+    const int dfd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dfd >= 0) {
+        ::fsync(dfd);
+        ::close(dfd);
+    }
+    return true;
+}
+#else
 // Atomic replace: write `.jot-<name>.<pid>.tmp`, flush, then MoveFileExW(REPLACE_EXISTING | WRITE_THROUGH).
 inline bool write_atomic(const std::filesystem::path& p, std::span<const uint8_t> data) {
     const std::filesystem::path tmp = temp_path_for(p);
@@ -450,11 +504,85 @@ inline bool write_atomic(const std::filesystem::path& p, std::span<const uint8_t
     }
     return true;
 }
+#endif
 
 // Cross-process mutual exclusion for one cache directory: a named kernel mutex derived from
 // the canonical directory path. No lock file is created, so the directory holds only the
 // index and blobs. The mutex is recursive per thread; an abandoned mutex (owner crashed)
 // is acquired normally -- every on-disk update is an atomic rename.
+#ifndef _WIN32
+// Linux: flock(LOCK_EX) on an O_RDONLY descriptor of the canonical directory itself (still no lock
+// file), polled up to kTimeoutMs. flock is per open file description, not per thread, so an
+// in-process recursive timed mutex per canonical path serializes threads and keeps the lock recursive
+// per thread (the flock is taken by the outermost holder only). A crashed owner's flock is released by
+// the kernel -- every on-disk update is an atomic rename.
+class DirLock {
+public:
+    static constexpr int kTimeoutMs = 30000;
+
+    explicit DirLock(const std::filesystem::path& dir) {
+        std::error_code ec;
+        std::filesystem::path abs = std::filesystem::absolute(dir, ec);
+        if (ec) abs = dir;
+        std::filesystem::path canon = std::filesystem::weakly_canonical(abs, ec);
+        if (ec) canon = abs;
+        std::string key = canon.string();
+        while (key.size() > 1 && key.back() == '/') key.pop_back();
+        slot_ = &slot_for(key);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(kTimeoutMs);
+        if (!slot_->mu.try_lock_until(deadline)) return;
+        if (slot_->depth == 0) {
+            const int fd = ::open(key.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+            bool got = false;
+            while (fd >= 0) {
+                if (::flock(fd, LOCK_EX | LOCK_NB) == 0) {
+                    got = true;
+                    break;
+                }
+                if ((errno != EWOULDBLOCK && errno != EINTR) || std::chrono::steady_clock::now() >= deadline) break;
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            if (!got) {
+                if (fd >= 0) ::close(fd);
+                slot_->mu.unlock();
+                return;
+            }
+            slot_->fd = fd;
+        }
+        ++slot_->depth;
+        owned_ = true;
+    }
+    ~DirLock() {
+        if (!owned_) return;
+        if (--slot_->depth == 0) {
+            ::flock(slot_->fd, LOCK_UN);
+            ::close(slot_->fd);
+            slot_->fd = -1;
+        }
+        slot_->mu.unlock();
+    }
+    DirLock(const DirLock&) = delete;
+    DirLock& operator=(const DirLock&) = delete;
+    explicit operator bool() const { return owned_; }
+
+private:
+    struct Slot {
+        std::recursive_timed_mutex mu;
+        int depth = 0;  // guarded by mu
+        int fd = -1;    // guarded by mu
+    };
+    static Slot& slot_for(const std::string& key) {
+        static std::mutex table_mu;
+        static std::map<std::string, std::unique_ptr<Slot>> table;
+        const std::lock_guard<std::mutex> g(table_mu);
+        auto& s = table[key];
+        if (!s) s = std::make_unique<Slot>();
+        return *s;
+    }
+    Slot* slot_ = nullptr;
+    bool owned_ = false;
+};
+#else
 class DirLock {
 public:
     static constexpr DWORD kTimeoutMs = 30000;
@@ -493,6 +621,7 @@ private:
     HANDLE h_ = nullptr;
     bool owned_ = false;
 };
+#endif
 
 }  // namespace cache_detail
 

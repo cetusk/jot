@@ -35,11 +35,226 @@
 #include <utility>
 #include <vector>
 
+#ifndef _WIN32
+#include <csetjmp>
+#include <cerrno>
+#include <csignal>
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include <map>
+#include <set>
+#endif
+
 namespace {
 using namespace jot;
 using Bytes = std::vector<uint8_t>;
 using View = std::span<const uint8_t>;
 using abi::KernelAbi;
+
+#ifndef _WIN32
+// =====================================================================================
+// POSIX stand-ins for the few Win32 names the assertions below are written against, each backed by
+// the equivalent Linux primitive, so every check reads (and is counted) identically on both hosts.
+// =====================================================================================
+using DWORD = uint32_t;
+
+DWORD GetCurrentProcessId() { return DWORD(getpid()); }
+// Milliseconds of a monotonic clock (CLOCK_MONOTONIC).
+uint64_t GetTickCount64() {
+    return uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+
+// VirtualQuery: the protection of the mapping containing p (/proc/self/maps) as a PAGE_* constant.
+constexpr DWORD PAGE_NOACCESS = 0x01, PAGE_READONLY = 0x02, PAGE_READWRITE = 0x04, PAGE_EXECUTE_READ = 0x20,
+                PAGE_EXECUTE_READWRITE = 0x40;
+struct MEMORY_BASIC_INFORMATION {
+    DWORD Protect = 0;
+};
+size_t VirtualQuery(const void* p, MEMORY_BASIC_INFORMATION* info, size_t bytes) {
+    const auto prot = plat::query_protection(p);
+    if (!prot || bytes < sizeof(*info)) return 0;
+    const std::string& m = *prot;
+    info->Protect = m == "r-x" ? PAGE_EXECUTE_READ : m == "r--" ? PAGE_READONLY : m == "rw-" ? PAGE_READWRITE
+                  : m == "rwx" ? PAGE_EXECUTE_READWRITE : m == "---" ? PAGE_NOACCESS : 0;
+    return sizeof(*info);
+}
+
+// Win64 register snapshot (the CONTEXT subset check_preserved reads).
+struct M128A {
+    uint64_t Low;
+    int64_t High;
+};
+struct XMM_SAVE_AREA32 {
+    M128A XmmRegisters[16];
+};
+constexpr DWORD CONTEXT_CONTROL = 0x1, CONTEXT_INTEGER = 0x2, CONTEXT_FLOATING_POINT = 0x8;
+struct CONTEXT {
+    DWORD ContextFlags = 0;
+    DWORD MxCsr = 0;
+    uint64_t Rsp = 0, Rbx = 0, Rbp = 0, Rsi = 0, Rdi = 0, R12 = 0, R13 = 0, R14 = 0, R15 = 0;
+    XMM_SAVE_AREA32 FltSave{};
+};
+
+// The Win64 probe trampoline (jot_qa_win64_probe_call, below) seeds every Win64 non-volatile register
+// (rbx rbp rsi rdi r12..r15, xmm6..15) with a distinct sentinel, records it with rsp and MXCSR, enters
+// the unit with the Win64 convention (rcx rdx r8 r9 + xmm0..3 from the same four argument slots, a
+// 16-byte-aligned rsp and 32 bytes of shadow space), and records the same registers right after the
+// call returns -- the RtlCaptureContext pair the Windows build takes around the call.
+struct Win64RegState {
+    uint64_t rbx, rbp, rsi, rdi, r12, r13, r14, r15, rsp;  // +0 .. +64
+    uint32_t mxcsr, pad0;                                  // +72
+    uint8_t xmm[10][16];                                   // +80: xmm6 .. xmm15
+};
+struct Win64ProbeFrame {
+    uint64_t fn;           // +0
+    uint64_t args[4];      // +8: rcx / xmm0, rdx / xmm1, r8 / xmm2, r9 / xmm3
+    uint64_t rax;          // +40
+    uint64_t xmm0[2];      // +48
+    Win64RegState before;  // +64
+    Win64RegState after;   // +304
+};
+static_assert(sizeof(Win64RegState) == 240 && offsetof(Win64RegState, mxcsr) == 72 && offsetof(Win64RegState, xmm) == 80);
+static_assert(offsetof(Win64ProbeFrame, before) == 64 && offsetof(Win64ProbeFrame, after) == 304);
+}  // namespace
+
+extern "C" void jot_qa_win64_probe_call(void* frame);  // Win64ProbeFrame*
+asm(R"(
+    .text
+    .p2align 4
+    .globl jot_qa_win64_probe_call
+    .type jot_qa_win64_probe_call, @function
+jot_qa_win64_probe_call:
+    endbr64
+    push %rbp
+    push %rbx
+    push %r12
+    push %r13
+    push %r14
+    push %r15
+    sub $56, %rsp                 # rsp % 16 == 0 at the call; [rsp, rsp+32) = Win64 shadow space
+    mov %rdi, 32(%rsp)            # frame pointer, outside the shadow space
+    mov %rdi, %rax
+    mov 64+0(%rax), %rbx
+    mov 64+8(%rax), %rbp
+    mov 64+16(%rax), %rsi
+    mov 64+24(%rax), %rdi
+    mov 64+32(%rax), %r12
+    mov 64+40(%rax), %r13
+    mov 64+48(%rax), %r14
+    mov 64+56(%rax), %r15
+    movdqu 64+80(%rax), %xmm6
+    movdqu 64+96(%rax), %xmm7
+    movdqu 64+112(%rax), %xmm8
+    movdqu 64+128(%rax), %xmm9
+    movdqu 64+144(%rax), %xmm10
+    movdqu 64+160(%rax), %xmm11
+    movdqu 64+176(%rax), %xmm12
+    movdqu 64+192(%rax), %xmm13
+    movdqu 64+208(%rax), %xmm14
+    movdqu 64+224(%rax), %xmm15
+    stmxcsr 64+72(%rax)
+    mov %rsp, 64+64(%rax)
+    mov 8(%rax), %rcx
+    mov 16(%rax), %rdx
+    mov 24(%rax), %r8
+    mov 32(%rax), %r9
+    movq %rcx, %xmm0
+    movq %rdx, %xmm1
+    movq %r8, %xmm2
+    movq %r9, %xmm3
+    call *(%rax)
+    mov 32(%rsp), %r11            # r11 is volatile in both ABIs
+    mov %rax, 40(%r11)
+    movdqu %xmm0, 48(%r11)
+    mov %rbx, 304+0(%r11)
+    mov %rbp, 304+8(%r11)
+    mov %rsi, 304+16(%r11)
+    mov %rdi, 304+24(%r11)
+    mov %r12, 304+32(%r11)
+    mov %r13, 304+40(%r11)
+    mov %r14, 304+48(%r11)
+    mov %r15, 304+56(%r11)
+    mov %rsp, 304+64(%r11)
+    stmxcsr 304+72(%r11)
+    movdqu %xmm6, 304+80(%r11)
+    movdqu %xmm7, 304+96(%r11)
+    movdqu %xmm8, 304+112(%r11)
+    movdqu %xmm9, 304+128(%r11)
+    movdqu %xmm10, 304+144(%r11)
+    movdqu %xmm11, 304+160(%r11)
+    movdqu %xmm12, 304+176(%r11)
+    movdqu %xmm13, 304+192(%r11)
+    movdqu %xmm14, 304+208(%r11)
+    movdqu %xmm15, 304+224(%r11)
+    add $56, %rsp
+    pop %r15
+    pop %r14
+    pop %r13
+    pop %r12
+    pop %rbx
+    pop %rbp
+    ret
+    .size jot_qa_win64_probe_call, .-jot_qa_win64_probe_call
+)");
+
+namespace {
+
+template <class T>
+uint64_t win64_arg_bits(T v) {
+    if constexpr (std::is_same_v<T, std::nullptr_t>) return 0;
+    else if constexpr (std::is_pointer_v<T>) return uint64_t(reinterpret_cast<uintptr_t>(v));
+    else if constexpr (std::is_same_v<T, float>) return std::bit_cast<uint32_t>(v);
+    else if constexpr (std::is_same_v<T, double>) return std::bit_cast<uint64_t>(v);
+    else {
+        static_assert(std::is_integral_v<T>, "Win64 probe arguments are pointers, integers, float or double");
+        return uint64_t(v);
+    }
+}
+
+void to_context(const Win64RegState& r, CONTEXT& c) {
+    c = CONTEXT{};
+    c.ContextFlags = CONTEXT_INTEGER | CONTEXT_FLOATING_POINT | CONTEXT_CONTROL;
+    c.MxCsr = r.mxcsr;
+    c.Rsp = r.rsp;
+    c.Rbx = r.rbx;
+    c.Rbp = r.rbp;
+    c.Rsi = r.rsi;
+    c.Rdi = r.rdi;
+    c.R12 = r.r12;
+    c.R13 = r.r13;
+    c.R14 = r.r14;
+    c.R15 = r.r15;
+    for (size_t i = 0; i < 10; ++i) std::memcpy(&c.FltSave.XmmRegisters[6 + i], r.xmm[i], 16);
+}
+
+// Calls a JOT_MS_ABI function pointer (a verified unit, or a Win64 bridge) through the probe trampoline.
+template <class Fn, class... Args>
+auto win64_snapshot(CONTEXT& before, CONTEXT& after, Fn fn, Args... args) {
+    static_assert(sizeof...(Args) <= 4, "register arguments only");
+    using R = std::invoke_result_t<Fn, Args...>;
+    Win64ProbeFrame f{};
+    f.fn = uint64_t(reinterpret_cast<uintptr_t>(fn));
+    size_t i = 0;
+    ((f.args[i++] = win64_arg_bits(args)), ...);
+    const uint64_t gpr[8] = {0xB0B1B2B3B4B5B6B7ull, 0x8BADF00D8BADF00Dull, 0x5151515151515151ull, 0xD1D1D1D1D1D1D1D1ull,
+                             0x1212121212121212ull, 0x1313131313131313ull, 0x1414141414141414ull, 0x1515151515151515ull};
+    std::memcpy(&f.before, gpr, sizeof(gpr));
+    for (size_t r = 0; r < 10; ++r) {
+        for (size_t b = 0; b < 16; ++b) f.before.xmm[r][b] = uint8_t(0x60 + 16 * r + b);
+    }
+    jot_qa_win64_probe_call(&f);
+    to_context(f.before, before);
+    to_context(f.after, after);
+    if constexpr (std::is_void_v<R>) return;
+    else if constexpr (std::is_same_v<R, float>) return std::bit_cast<float>(uint32_t(f.xmm0[0]));
+    else if constexpr (std::is_same_v<R, double>) return std::bit_cast<double>(f.xmm0[0]);
+    else if constexpr (std::is_same_v<R, bool>) return (f.rax & 0xFF) != 0;  // Win64: al only
+    else return static_cast<R>(f.rax);
+}
+#endif
 
 void check(bool ok, std::string_view what, std::source_location site = std::source_location::current()) {
     if (!ok) throw std::runtime_error(std::format("line {}: {}", site.line(), what));
@@ -81,6 +296,24 @@ Example example(const char* name, KernelAbi kind, std::string_view root) {
 // replayed against either boundary, including zero-length spans.
 class Guarded {
 public:
+#ifndef _WIN32
+    explicit Guarded(size_t bytes) {
+        const size_t page = plat::page_size();
+        capacity_ = ((bytes + page - 1) / page) * page;
+        void* region = mmap(nullptr, capacity_ + 2 * page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (region == MAP_FAILED) throw std::runtime_error(sys_error("mmap"));
+        region_ = static_cast<uint8_t*>(region);
+        base_ = region_ + page;
+        if (mprotect(region_, page, PROT_NONE) != 0 || mprotect(base_ + capacity_, page, PROT_NONE) != 0) {
+            const auto error = sys_error("mprotect(PROT_NONE)");
+            munmap(region_, capacity_ + 2 * page);
+            throw std::runtime_error(error);
+        }
+    }
+    Guarded(const Guarded&) = delete;
+    Guarded& operator=(const Guarded&) = delete;
+    ~Guarded() { munmap(region_, capacity_ + 2 * plat::page_size()); }
+#else
     explicit Guarded(size_t bytes) {
         SYSTEM_INFO info{};
         GetSystemInfo(&info);
@@ -101,6 +334,7 @@ public:
     Guarded(const Guarded&) = delete;
     Guarded& operator=(const Guarded&) = delete;
     ~Guarded() { VirtualFree(region_, 0, MEM_RELEASE); }
+#endif
 
     View copy(View src, bool at_start = false) {
         auto* dst = last(src.size());
@@ -436,9 +670,9 @@ void test_exact_tails(const Kernels& k) {
                 expected += a[i] * b[i];
             }
             fill_canary(out, n);
-            const float got = k.dot.entry<DotRawFn>()(n, a, b, &abi::kRodata);
+            const float got = invoke_unit(k.dot.entry<DotRawFn>(), n, a, b, &abi::kRodata);
             check(got == expected, std::format("dot guard N={} mask={}", n, mask));
-            const auto count = k.filter.entry<FilterRawFn>()(n, a, out, &ctx);
+            const auto count = invoke_unit(k.filter.entry<FilterRawFn>(), n, a, out, &ctx);
             check_filter(a, n, ctx.thr, out, count, n);
         }
     }
@@ -615,6 +849,12 @@ void test_ieee(const Kernels& k) {
 
 // 5. Capture machine state around the actual raw call. The volatile spill
 // prevents MSVC from saving the result in xmm6/rbx before the second snapshot.
+#ifndef _WIN32
+template <class Fn, class A, class P, class C>
+JOT_NOINLINE auto snapshot_call(CONTEXT& before, CONTEXT& after, Fn fn, uint64_t n, A a, P second, const C* context) {
+    return win64_snapshot(before, after, fn, n, a, second, context);
+}
+#else
 template <class Fn, class A, class P, class C>
 __declspec(noinline) auto snapshot_call(CONTEXT& before, CONTEXT& after, Fn fn, uint64_t n,
                                         A a, P second, const C* context) {
@@ -632,6 +872,7 @@ __declspec(noinline) auto snapshot_call(CONTEXT& before, CONTEXT& after, Fn fn, 
         return result;
     }
 }
+#endif
 
 void check_preserved(const CONTEXT& x, const CONTEXT& y) {
     constexpr DWORD required = CONTEXT_INTEGER | CONTEXT_FLOATING_POINT | CONTEXT_CONTROL;
@@ -1629,6 +1870,12 @@ void test_frame_binding(const GemmFixture& g) {
 
 // Keep all argument preparation outside the snapshot. The GEMM bridge returns
 // a scalar so construction/destruction of std::expected is inside the call.
+#ifndef _WIN32
+template<class Fn, class... Args>
+JOT_NOINLINE auto capture_scalar(CONTEXT& before, CONTEXT& after, Fn fn, Args... args) {
+    return win64_snapshot(before, after, fn, args...);
+}
+#else
 template<class Fn, class... Args>
 __declspec(noinline) auto capture_scalar(CONTEXT& before, CONTEXT& after, Fn fn, Args... args) {
     RtlCaptureContext(&before);
@@ -1636,6 +1883,7 @@ __declspec(noinline) auto capture_scalar(CONTEXT& before, CONTEXT& after, Fn fn,
     RtlCaptureContext(&after);
     return result;
 }
+#endif
 
 template<class Fn, class... Args>
 auto check_call(Fn fn, Args... args) {
@@ -1728,7 +1976,7 @@ struct alignas(64) GemmBuffers {
     }
 };
 
-__declspec(noinline) bool gemm_bridge(const ExecutableUnit* u, GemmBuffers* v) {
+JOT_NOINLINE JOT_MS_ABI bool gemm_bridge(const ExecutableUnit* u, GemmBuffers* v) {
     return ffi_call_gemm_f32(*u, 7, 17, 9, -0.5f, v->a, 11, v->b, 20, 0.5f, v->c, 19).has_value();
 }
 
@@ -1845,7 +2093,7 @@ SiliconPhysicsProfile test_silicon(const GemmFixture& g) {
           std::has_single_bit(p.cache_line_bytes), "cache topology");
     check(p.p_cores > 0 && p.logical_cpus >= p.p_cores + p.e_cores && p.pinned_cpu >= 0, "core topology");
     int cpu[4]{};
-    __cpuidex(cpu, 7, 0);
+    plat::cpuidex(cpu, 7, 0);
     check(p.avx2 && p.fma3 && p.ymm_os_enabled && (p.xcr0 & 6) == 6 &&
           p.bmi1 == bool(cpu[1] & 8) && p.bmi2 == bool(cpu[1] & 256) &&
           p.avx512f_hw == bool(cpu[1] & 65536) && p.avx512_os_enabled == (p.avx512f_hw && (p.xcr0 & 0xe6) == 0xe6),
@@ -2076,7 +2324,7 @@ void test_nt_exits() {
         check(reports(verify(nt, false), "abi.sfence_missing"), "unfenced NT exit");
         for (int delta : {3, 6})
             check(reports(verify(nt, true, delta), "abi.sfence_bypass"), "jump into fenced epilogue");
-        for (const auto [index, value] : {std::pair{2, 0x78}, {2, 0xfc}, {4, 0xc0}}) {
+        for (const auto& [index, value] : {std::pair{2, 0x78}, {2, 0xfc}, {4, 0xc0}}) {
             auto bad = nt;
             bad[index] = uint8_t(value);
             check(!verify(bad, true).verified, "vmovntps requires L=1 W=0 and memory destination");
@@ -2194,6 +2442,55 @@ void test_channel_partition() {
 }
 
 void test_topology(PcoreTopologyPool& pool) {
+#ifndef _WIN32
+    // Independent of plat::enumerate_cpu_cores: physical cores are the SMT sibling sets of
+    // thread_siblings_list (not (package, core_id)); classes are the distinct performance keys
+    // (cpu_capacity, else Intel hybrid cpu_core / cpu_atom membership), ranked from 0.
+    const auto read_list = [](const std::string& path) {
+        std::ifstream f(path);
+        std::string line;
+        std::getline(f, line);
+        return plat::parse_cpu_list(line);
+    };
+    const auto big = read_list("/sys/devices/cpu_core/cpus"), atom = read_list("/sys/devices/cpu_atom/cpus");
+    const auto online = read_list("/sys/devices/system/cpu/online");
+    check(!online.empty(), "physical topology");
+    std::map<std::vector<int>, long long> core_perf;  // sibling set -> performance key
+    for (int cpu : online) {
+        const std::string base = std::format("/sys/devices/system/cpu/cpu{}/", cpu);
+        auto siblings = read_list(base + "topology/thread_siblings_list");
+        if (siblings.empty()) siblings = {cpu};
+        long long perf = 0;
+        if (std::ifstream f(base + "cpu_capacity"); !(f >> perf)) perf = 0;
+        if (perf == 0 && !big.empty() && !atom.empty()) perf = std::ranges::find(big, cpu) != big.end() ? 2 : 1;
+        auto& slot = core_perf[siblings];
+        slot = std::max(slot, perf);
+    }
+    std::set<long long> keys;
+    for (const auto& [siblings, perf] : core_perf) keys.insert(perf);
+    unsigned highest = 0;
+    std::set<int> expected;
+    for (const auto& [siblings, perf] : core_perf) {
+        std::vector<int> allowed;
+        for (int c : siblings) {
+            if (CPU_ISSET(c, &plat::kStartupAffinity)) allowed.push_back(c);
+        }
+        if (allowed.empty()) continue;
+        const auto cls = unsigned(std::distance(keys.begin(), keys.find(perf)));
+        if (cls < highest) continue;
+        if (cls > highest) {
+            expected.clear();
+            highest = cls;
+        }
+        expected.insert(*std::ranges::min_element(allowed));
+    }
+    check(!expected.empty() && pool.size() == expected.size(), "one worker per physical P-core");
+    for (const auto& c : pool.cores()) {
+        check(c.logical_cpu >= 0 && c.logical_cpu < CPU_SETSIZE && c.efficiency_class == highest, "P-core class");
+        check(expected.erase(c.logical_cpu) == 1, "duplicate or SMT sibling selected");
+    }
+    check(expected.empty(), "missing physical core");
+#else
     DWORD length = 0;
     GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &length);
     Bytes buf(length);
@@ -2225,6 +2522,7 @@ void test_topology(PcoreTopologyPool& pool) {
         expected &= ~bit;
     }
     check(!expected, "missing physical core");
+#endif
     const auto noop = [](size_t) {};
     check(!pool.dispatch_wave(0, {}, noop) && !pool.dispatch_wave(pool.size() + 1, {}, noop), "worker bounds");
     for (const auto& bad : {SoftRampConfig{true, -1, 1}, {true, 1, 0}, {true, kNaN, 1}, {true, 10001, 1}})
@@ -2824,6 +3122,48 @@ void review_workspace_gate(const GemmFixture& g, Expect expect) {
 
 // Invoke the sibling binary without a shell. Keep CLI inputs, JSON and any
 // benchmark artifacts under the same private temporary directory as cache QA.
+#ifndef _WIN32
+// Linux: fork + execv of bin/jot (no shell). `command` keeps the Windows spelling ("jot.exe view ...");
+// its first word names the program and the rest are space-separated arguments (no quoting is used).
+std::pair<DWORD, std::string> review_cli_json(const fs::path& dir, std::wstring command) {
+    const auto exe = fs::absolute(fs::path(__FILE__).parent_path().parent_path() / "bin" / "jot");
+    const auto path = dir / "result.json";
+    std::vector<std::string> args{exe.string()};
+    std::string word;
+    bool program = true;
+    for (const wchar_t ch : command + L' ') {
+        if (ch != L' ') {
+            word += char(ch);
+        } else if (!word.empty()) {
+            if (!program) args.push_back(word);
+            program = false;
+            word.clear();
+        }
+    }
+    std::vector<char*> argv;
+    for (auto& a : args) argv.push_back(a.data());
+    argv.push_back(nullptr);
+    const std::string out = path.string(), cwd = dir.string();
+    std::fflush(nullptr);
+    const pid_t pid = fork();
+    if (pid == 0) {  // child: async-signal-safe calls only
+        const int o = open(out.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        const int sink = open("/dev/null", O_RDWR);
+        if (o < 0 || sink < 0 || chdir(cwd.c_str()) != 0 || dup2(sink, 0) < 0 || dup2(o, 1) < 0 || dup2(sink, 2) < 0) _exit(127);
+        execv(argv[0], argv.data());
+        _exit(127);
+    }
+    check(pid > 0, "start jot.exe");
+    int status = 0;
+    pid_t waited = 0;
+    do {
+        waited = waitpid(pid, &status, 0);
+    } while (waited < 0 && errno == EINTR);
+    check(waited == pid && WIFEXITED(status) && WEXITSTATUS(status) != 127, "read jot.exe exit status");
+    std::ifstream in(path, std::ios::binary);
+    return {DWORD(WEXITSTATUS(status)), std::string(std::istreambuf_iterator<char>{in}, {})};
+}
+#else
 std::pair<DWORD, std::string> review_cli_json(const fs::path& dir, std::wstring command) {
     const auto exe = fs::path(__FILE__).parent_path().parent_path() / "bin" / "jot.exe";
     const auto path = dir / "result.json";
@@ -2851,6 +3191,7 @@ std::pair<DWORD, std::string> review_cli_json(const fs::path& dir, std::wstring 
     std::ifstream in(path, std::ios::binary);
     return {status, std::string(std::istreambuf_iterator<char>{in}, {})};
 }
+#endif
 
 // 17. Phase 2.1 layouts, instruction metadata and generic gate.
 using GA = GenericArg;
@@ -3454,11 +3795,30 @@ void test_projection21(const Phase21& p) {
 
 // A malformed referenced type must produce a diagnostic, even when its parent
 // consults the layout before the referenced declaration has been checked.
-__declspec(noinline) bool rejects_zero_alignment(const UnitIR& ir) {
+JOT_NOINLINE bool rejects_zero_alignment(const UnitIR& ir) {
     const auto result = parse_and_verify_types(ir);
     return !result.ok && std::ranges::any_of(result.diagnostics, [](const auto& d) { return d.code == "ir.type_align"; });
 }
 
+#ifndef _WIN32
+// Linux: an integer divide by zero raises SIGFPE; the handler unwinds to the sigsetjmp point (the
+// interrupted frames' destructors are skipped -- only reachable while the reproduced bug is present).
+sigjmp_buf g_fpe_jump;
+void on_sigfpe(int) { siglongjmp(g_fpe_jump, 1); }
+JOT_NOINLINE bool rejects_zero_alignment_trapped(const UnitIR& ir) {
+    if (sigsetjmp(g_fpe_jump, 1) != 0) return false;
+    return rejects_zero_alignment(ir);
+}
+bool safe_layout_rejection(const UnitIR& ir) {
+    struct sigaction sa{}, old{};
+    sa.sa_handler = on_sigfpe;
+    sigemptyset(&sa.sa_mask);
+    if (sigaction(SIGFPE, &sa, &old) != 0) return false;
+    const bool ok = rejects_zero_alignment_trapped(ir);
+    sigaction(SIGFPE, &old, nullptr);
+    return ok;
+}
+#else
 bool safe_layout_rejection(const UnitIR& ir) {
     __try {
         return rejects_zero_alignment(ir);
@@ -3466,6 +3826,7 @@ bool safe_layout_rejection(const UnitIR& ir) {
         return false;
     }
 }
+#endif
 
 template <class Expect>
 void review_phase21(const Phase21& p, std::string_view bench, Expect expect) {
@@ -3919,7 +4280,7 @@ void test_native22(const Phase22& p) {
             hash ^= mix(mix(pk[i].payload, seed), pk[i].id | (uint64_t(pk[i].len) << 32));
         }
         const auto count = GA::u64(n);
-        for (uint64_t key : {0ull, 1ull, 2ull, uint64_t(n / 3), 1ull << 63, UINT64_MAX - 1, UINT64_MAX}) {
+        for (uint64_t key : std::initializer_list<uint64_t>{0ull, 1ull, 2ull, uint64_t(n / 3), 1ull << 63, UINT64_MAX - 1, UINT64_MAX}) {
             const auto it = std::lower_bound(a, a + n, key);
             const auto want = it != a + n && *it == key ? uint64_t(it - a) : UINT64_MAX;
             check(checked_call(p.search, {count, GA::region(a, n, 8), GA::u64(key)}).gpr_bits == want, "lower bound / first duplicate");

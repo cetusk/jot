@@ -410,16 +410,16 @@ inline std::expected<SuperoptReport, std::string> superopt_gemm_micro(const Sili
         float* c = nullptr;
         float* c0 = nullptr;
         ~Buffers() {
-            _aligned_free(a);
-            _aligned_free(b);
-            _aligned_free(c);
-            _aligned_free(c0);
+            plat::aligned_free(a);
+            plat::aligned_free(b);
+            plat::aligned_free(c);
+            plat::aligned_free(c0);
         }
     } buf;
-    buf.a = static_cast<float*>(_aligned_malloc(6 * panel_k * 4, 64));
-    buf.b = static_cast<float*>(_aligned_malloc(16 * panel_k * 4, 64));
-    buf.c = static_cast<float*>(_aligned_malloc(6 * 16 * 4, 64));
-    buf.c0 = static_cast<float*>(_aligned_malloc(6 * 16 * 4, 64));
+    buf.a = static_cast<float*>(plat::aligned_malloc(6 * panel_k * 4, 64));
+    buf.b = static_cast<float*>(plat::aligned_malloc(16 * panel_k * 4, 64));
+    buf.c = static_cast<float*>(plat::aligned_malloc(6 * 16 * 4, 64));
+    buf.c0 = static_cast<float*>(plat::aligned_malloc(6 * 16 * 4, 64));
     if (!buf.a || !buf.b || !buf.c || !buf.c0) return std::unexpected(std::string("superopt: buffer allocation failed"));
     uint64_t rng = 0x243F6A8885A308D3ull;
     auto rnd = [&] {

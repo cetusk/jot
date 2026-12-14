@@ -1701,7 +1701,6 @@ inline std::string render_doc(const ProjectionReport& r, bool md) {
     std::string o;
     auto h1 = [&](const std::string& s) { o += md ? "# " + s + "\n\n" : s + "\n" + std::string(s.size(), '=') + "\n\n"; };
     auto h2 = [&](const std::string& s) { o += md ? "\n## " + s + "\n\n" : "\n" + s + "\n" + std::string(s.size(), '-') + "\n"; };
-    auto h3 = [&](const std::string& s) { o += md ? "\n### " + s + "\n\n" : "\n  [" + s + "]\n"; };
     auto code = [&](const std::string& s, std::string_view lang) {
         if (md) o += std::format("```{}\n{}```\n", lang, s);
         else {

@@ -23,7 +23,10 @@
 //                             64 B-aligned Y), each worker runs the verified kernel on its row slice
 //                             (row_ptr + r_lo holds absolute col_idx / val indices: no kernel change).
 //
-// Zero external dependencies: Win32 + the C++ standard library only.
+// Zero external dependencies: Win32 (or, on Linux, POSIX threads / sysfs topology) + the C++ standard
+// library only. On Linux the physical cores come from /sys/devices/system/cpu/cpu*/topology (one logical
+// CPU per (package, core_id): SMT siblings stay idle, e.g. 4 workers on a 4-core / 8-thread Xeon), workers
+// are pinned with pthread_setaffinity_np and sleep on a std::atomic wait / notify auto-reset flag.
 #pragma once
 
 #include "jot_runtime_win64.hpp"
@@ -46,8 +49,10 @@
 
 // alignas(64) members pad their enclosing objects by design (one cache line each): C4324 is the
 // intended layout here, not an accident.
+#ifdef _MSC_VER
 #pragma warning(push)
 #pragma warning(disable : 4324)
+#endif
 
 namespace jot {
 
@@ -230,6 +235,20 @@ struct PhysicalCore {
 
 // Every distinct physical core of the highest EfficiencyClass in processor group 0, intersected with
 // the process affinity mask, ordered from the highest logical processor down (CPU 0 last).
+#ifndef _WIN32
+inline std::expected<std::vector<PhysicalCore>, std::string> enumerate_physical_pcores() {
+    const std::vector<plat::CpuCore> cores = plat::enumerate_cpu_cores(true);
+    uint8_t max_eff = 0;
+    for (const plat::CpuCore& c : cores) max_eff = std::max(max_eff, c.efficiency_class);
+    std::vector<PhysicalCore> out;
+    for (const plat::CpuCore& c : cores) {
+        if (c.efficiency_class == max_eff) out.push_back(PhysicalCore{c.cpus.front(), c.efficiency_class, c.threads > 1});
+    }
+    if (out.empty()) return std::unexpected(std::string("no usable physical cores in the process affinity mask"));
+    std::sort(out.begin(), out.end(), [](const PhysicalCore& a, const PhysicalCore& b) { return a.logical_cpu > b.logical_cpu; });
+    return out;
+}
+#else
 inline std::expected<std::vector<PhysicalCore>, std::string> enumerate_physical_pcores() {
     DWORD len = 0;
     GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &len);
@@ -264,6 +283,76 @@ inline std::expected<std::vector<PhysicalCore>, std::string> enumerate_physical_
     std::sort(out.begin(), out.end(), [](const PhysicalCore& a, const PhysicalCore& b) { return a.logical_cpu > b.logical_cpu; });
     return out;
 }
+#endif
+
+// Auto-reset wake-up event of one sleeping worker: a set() that races ahead of wait() is remembered,
+// so no wake-up is ever lost (Win32 auto-reset event; std::atomic wait / notify elsewhere).
+class WakeEvent {
+public:
+    WakeEvent() = default;
+    WakeEvent(const WakeEvent&) = delete;
+    WakeEvent& operator=(const WakeEvent&) = delete;
+    ~WakeEvent() { close(); }
+#ifdef _WIN32
+    std::expected<void, std::string> create() {
+        h_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        if (!h_) return std::unexpected(win32_error("CreateEventW"));
+        return {};
+    }
+    bool valid() const noexcept { return h_ != nullptr; }
+    void set() noexcept { SetEvent(h_); }
+    void wait() noexcept { WaitForSingleObject(h_, INFINITE); }
+    void close() noexcept {
+        if (h_) CloseHandle(h_);
+        h_ = nullptr;
+    }
+
+private:
+    HANDLE h_ = nullptr;
+#else
+    std::expected<void, std::string> create() {
+        valid_ = true;
+        return {};
+    }
+    bool valid() const noexcept { return valid_; }
+    void set() noexcept {
+        signaled_.store(1, std::memory_order_seq_cst);
+        signaled_.notify_one();
+    }
+    void wait() noexcept {
+        while (signaled_.exchange(0, std::memory_order_seq_cst) == 0) signaled_.wait(0, std::memory_order_seq_cst);
+    }
+    void close() noexcept { valid_ = false; }
+
+private:
+    std::atomic<uint32_t> signaled_{0};
+    bool valid_ = false;
+#endif
+};
+
+// Logical CPU the calling thread runs on right now.
+inline int current_cpu() noexcept {
+#ifdef _WIN32
+    return int(GetCurrentProcessorNumber());
+#else
+    return sched_getcpu();
+#endif
+}
+
+namespace pool_detail {
+// One dispatched slot (a namespace-scope type, so it is complete -- default member initializers
+// included -- where CacheLineChannel<Job, N> checks its nothrow requirements).
+using Trampoline = void (*)(void*, size_t);
+struct Job {
+    Trampoline fn = nullptr;
+    void* user = nullptr;
+    size_t slot = 0;
+    uint64_t t0 = 0;                          // dispatch start (TSC)
+    std::atomic<size_t>* remaining = nullptr;
+    WorkerTrace* trace = nullptr;
+    uint8_t* failed = nullptr;
+};
+}  // namespace pool_detail
 
 class PcoreTopologyPool {
 public:
@@ -296,8 +385,7 @@ public:
         // Worker 0 is the calling thread of every dispatch; workers 1.. are persistent pinned threads.
         for (size_t w = 1; w < n; ++w) {
             WorkerState& ws = *p->workers_[w];
-            ws.wake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-            if (!ws.wake) return std::unexpected(win32_error("CreateEventW"));
+            if (auto ev = ws.wake.create(); !ev) return std::unexpected(ev.error());
             ws.th = std::thread([pool = p.get(), &ws] { pool->worker_main(ws); });
         }
         while (p->ready_.load(std::memory_order_acquire) + 1 < n) _mm_pause();
@@ -352,21 +440,13 @@ public:
     }
 
 private:
-    using Trampoline = void (*)(void*, size_t);
-    struct Job {
-        Trampoline fn = nullptr;
-        void* user = nullptr;
-        size_t slot = 0;
-        uint64_t t0 = 0;                          // dispatch start (TSC)
-        std::atomic<size_t>* remaining = nullptr;
-        WorkerTrace* trace = nullptr;
-        uint8_t* failed = nullptr;
-    };
+    using Trampoline = pool_detail::Trampoline;
+    using Job = pool_detail::Job;
     struct alignas(64) WorkerState {
         CacheLineChannel<Job, 16> inbox;
         alignas(64) std::atomic<bool> sleeping{false};
         std::atomic<bool> stop{false};
-        HANDLE wake = nullptr;
+        WakeEvent wake;
         std::thread th;
         size_t id = 0;
         int cpu = -1;
@@ -380,13 +460,13 @@ private:
 
     static void run_job(const Job& j, double ghz) noexcept {
         const uint64_t s = __rdtsc();
-        const DWORD cpu0 = GetCurrentProcessorNumber();
+        const int cpu0 = current_cpu();
         try {
             j.fn(j.user, j.slot);
         } catch (...) {
             *j.failed = 1;
         }
-        const DWORD cpu1 = GetCurrentProcessorNumber();
+        const int cpu1 = current_cpu();
         const uint64_t e = __rdtsc();
         j.trace->logical_cpu = int(cpu0);
         j.trace->migrated = cpu0 != cpu1;
@@ -396,11 +476,15 @@ private:
     }
 
     void worker_main(WorkerState& w) {
+#ifdef _WIN32
         const DWORD_PTR mask = DWORD_PTR(1) << w.cpu;
         if (SetThreadAffinityMask(GetCurrentThread(), mask) != 0) {
             SwitchToThread();
             w.pinned_ok = GetCurrentProcessorNumber() == DWORD(w.cpu);
         }
+#else
+        w.pinned_ok = plat::pin_current_thread(w.cpu, nullptr);
+#endif
         ready_.fetch_add(1, std::memory_order_release);
         uint64_t last = __rdtsc();
         Job j;
@@ -419,7 +503,7 @@ private:
             // remembers a SetEvent that races ahead of the wait, so no wake-up is ever lost).
             w.sleeping.store(true, std::memory_order_seq_cst);
             std::atomic_thread_fence(std::memory_order_seq_cst);
-            if (w.inbox.size_approx() == 0 && !w.stop.load(std::memory_order_seq_cst)) WaitForSingleObject(w.wake, INFINITE);
+            if (w.inbox.size_approx() == 0 && !w.stop.load(std::memory_order_seq_cst)) w.wake.wait();
             w.sleeping.store(false, std::memory_order_relaxed);
             last = __rdtsc();
         }
@@ -428,7 +512,7 @@ private:
     void push(WorkerState& w, const Job& j) {
         while (!w.inbox.try_push(j)) _mm_pause();
         std::atomic_thread_fence(std::memory_order_seq_cst);
-        if (w.sleeping.load(std::memory_order_seq_cst)) SetEvent(w.wake);
+        if (w.sleeping.load(std::memory_order_seq_cst)) w.wake.set();
     }
 
     // Precondition: dispatch_mu_ is held by the caller (dispatch_wave / dispatch_wave_locked).
@@ -440,12 +524,27 @@ private:
             return std::unexpected(std::string("multicore: soft ramp needs 0 <= step_us <= 10000 and initial_cores >= 1"));
         }
         // Pin the calling thread (worker 0) to physical core 0 for this dispatch.
+#ifdef _WIN32
         const DWORD_PTR prev = SetThreadAffinityMask(GetCurrentThread(), DWORD_PTR(1) << workers_[0]->cpu);
         if (prev == 0) return std::unexpected(win32_error("SetThreadAffinityMask(worker 0)"));
         struct Restore {
             DWORD_PTR m;
             ~Restore() { SetThreadAffinityMask(GetCurrentThread(), m); }
         } restore{prev};
+#else
+        cpu_set_t prev;
+        CPU_ZERO(&prev);
+        if (pthread_getaffinity_np(pthread_self(), sizeof(prev), &prev) != 0) {
+            return std::unexpected(std::string("pthread_getaffinity_np(worker 0) failed"));
+        }
+        struct Restore {
+            cpu_set_t m;
+            ~Restore() { plat::restore_thread_affinity(m); }
+        } restore{prev};
+        if (!plat::pin_current_thread(workers_[0]->cpu, nullptr)) {
+            return std::unexpected(std::format("pthread_setaffinity_np(worker 0 -> cpu {}) failed", workers_[0]->cpu));
+        }
+#endif
 
         std::vector<WorkerTrace> traces(active);
         std::vector<uint8_t> failed(active, 0);
@@ -483,7 +582,7 @@ private:
         uint64_t spins = 0;
         while (remaining.load(std::memory_order_acquire) != 0) {
             _mm_pause();
-            if ((++spins & 0xFFFFF) == 0) SwitchToThread();
+            if ((++spins & 0xFFFFF) == 0) std::this_thread::yield();
         }
         const uint64_t t1 = __rdtsc();
         if (tel) {
@@ -505,13 +604,12 @@ private:
         for (size_t w = 1; w < workers_.size(); ++w) {
             WorkerState& ws = *workers_[w];
             ws.stop.store(true, std::memory_order_seq_cst);
-            if (ws.wake) SetEvent(ws.wake);
+            if (ws.wake.valid()) ws.wake.set();
         }
         for (size_t w = 1; w < workers_.size(); ++w) {
             WorkerState& ws = *workers_[w];
             if (ws.th.joinable()) ws.th.join();
-            if (ws.wake) CloseHandle(ws.wake);
-            ws.wake = nullptr;
+            ws.wake.close();
         }
     }
 
@@ -712,7 +810,7 @@ inline std::expected<void, std::string> ffi_call_spmv_csr_f32_mt(PcoreTopologyPo
         // fp.mode(ftz_daz=off) on every worker, whatever MXCSR a previous job left on the persistent thread.
         const ScopedFtzDazOff fp_mode;
         const OwnershipSpan& s = spans[slot];
-        kernel(uint64_t(s.item_hi - s.item_lo), csr.row_ptr() + s.item_lo, csr.col_idx(), &ctx[slot]);
+        invoke_unit(kernel, uint64_t(s.item_hi - s.item_lo), csr.row_ptr() + s.item_lo, csr.col_idx(), &ctx[slot]);
     };
     const auto d = pool.dispatch_wave(spans.size(), ramp, job, telemetry);
     if (telemetry) telemetry->requested_cores = threads;
@@ -721,4 +819,6 @@ inline std::expected<void, std::string> ffi_call_spmv_csr_f32_mt(PcoreTopologyPo
 
 }  // namespace jot
 
+#ifdef _MSC_VER
 #pragma warning(pop)
+#endif

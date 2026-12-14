@@ -2770,8 +2770,8 @@ struct WaveTermCtx {
     std::map<std::string, iso::Term, std::less<>> stored;  // SSA value -> post-state term
     // ---- Phase 2.2 ----
     const CfMap* cf = nullptr;                                   // wave.if / wave.switch results
-    std::map<std::string, iso::Term, std::less<>> subst;         // @fn parameter -> caller argument term
-    std::set<std::string, std::less<>> opaque;                   // @fn names the contract keeps as calls
+    std::map<std::string, iso::Term, std::less<>> subst{};         // @fn parameter -> caller argument term
+    std::set<std::string, std::less<>> opaque{};                   // @fn names the contract keeps as calls
     int inline_depth = 0;
 };
 
@@ -3853,14 +3853,14 @@ struct Tier2 {
     TierReport& R;
     uint64_t sat_calls = 0, conflicts = 0, decisions = 0, propagations = 0, structural = 0;
     size_t affine_proven = 0, affine_deferred = 0;
-    std::vector<std::string> deferred_notes;
+    std::vector<std::string> deferred_notes{};
 
     void record(const bv::ProofResult& pr, const std::string& what) { record_as(pr, what, "tier2.counterexample"); }
 
     // Goals already refuted on the prove_affine solver. The AIG is structurally hashed, so the same
     // claim under the same assumptions is the same goal literal (assumptions AND NOT claim) and is
     // not re-solved (e.g. load.vec(col_idx, %k) / load.vec(val, %k) / proof.affine_bounds(%k + 7 < NNZ)).
-    std::map<bv::ALit, bool> memo_;
+    std::map<bv::ALit, bool> memo_{};
     bool prove_memo(bv::BvSolver& s, const std::vector<bv::ALit>& assumptions, bv::ALit claim, const std::string& what, const char* code) {
         bv::ALit assumed = bv::kTrue;
         for (bv::ALit a : assumptions) assumed = s.g.and_(assumed, a);
@@ -3901,8 +3901,8 @@ struct Tier2 {
     // shifts must be 64-bit (REX.W = 1) and masks are recorded with their effective 64-bit
     // value (sign-extended at 64 bits, zero-extended at 32 bits; 8/16-bit forms keep the
     // upper bits and mask nothing). 32-bit forms bind only when req proof.size bounds N to u32.
-    std::set<int64_t> shr_imms, and_imms, test_imms;
-    std::vector<std::string> narrow_notes;
+    std::set<int64_t> shr_imms{}, and_imms{}, test_imms{};
+    std::vector<std::string> narrow_notes{};
     bool trip_fits_u32() const {
         for (const std::string& req : M.size_reqs) {
             auto e = parse_ex(req);
@@ -3933,7 +3933,7 @@ struct Tier2 {
     }
 
     // ---- (1) loop index partition identities ----------------------------------------
-    std::vector<std::vector<uint64_t>> chains;  // block sizes, descending powers of two
+    std::vector<std::vector<uint64_t>> chains{};  // block sizes, descending powers of two
     void collect_chains() {
         std::map<std::string, Def, std::less<>> defs;
         std::vector<uint64_t> tmpl;
@@ -4180,8 +4180,8 @@ struct Tier2 {
 
     // lane-mask definitions: %m -> (bound expression text) for mask.lt_u32(%io, %rem) / lane_lt(iota<W>, X) /
     // mask.lt_u64(%io4, %rem) (Phase 2.1: 4 qword lanes), and the lane count of each mask
-    std::map<std::string, std::string, std::less<>> lane_masks;
-    std::map<std::string, uint64_t, std::less<>> mask_lanes;
+    std::map<std::string, std::string, std::less<>> lane_masks{};
+    std::map<std::string, uint64_t, std::less<>> mask_lanes{};
     uint64_t lanes_of(std::string_view m) const {
         auto it = mask_lanes.find(m);
         return it == mask_lanes.end() ? 8 : it->second;
@@ -4247,13 +4247,13 @@ struct Tier2 {
     }
     // One universally quantified lane variable per solver: masked witnesses and masked accesses
     // over the same mask then build identical goals.
-    std::optional<bv::BV> lane_;
+    std::optional<bv::BV> lane_{};
     const bv::BV& lane_var(bv::BvSolver& s) {
         if (!lane_) lane_ = s.var("lane", 64);
         return *lane_;
     }
 
-    std::map<std::string, uint64_t, std::less<>> iv_align;  // induction variable -> power of two its final value is a multiple of
+    std::map<std::string, uint64_t, std::less<>> iv_align{};  // induction variable -> power of two its final value is a multiple of
 
     static std::set<std::string, std::less<>> reassigned_in(const std::vector<Stmt>& body) {
         std::set<std::string, std::less<>> out;
@@ -4342,7 +4342,7 @@ struct Tier2 {
     //                                  mask, every lane otherwise), without wrap
     // gather<W>(X, idx, m) is bound by the sealed index<X> domain of idx (prove_gathers).
     size_t access_proven = 0, access_deferred = 0;
-    std::map<std::string, Def, std::less<>> seen_defs;  // every @wave definition seen so far
+    std::map<std::string, Def, std::less<>> seen_defs{};  // every @wave definition seen so far
     void access_obligation(bv::BvSolver& s, Scope& sc, const std::string& h, const std::string& where) {
         auto c64 = [](uint64_t v) { return bv::BvSolver::constant(v, 64); };
         std::string call = h;
@@ -4425,7 +4425,7 @@ struct Tier2 {
     }
 
     // Byte ranges [off, off + w) a composite access touches inside one element (from the verified @type registry).
-    std::vector<std::pair<uint64_t, uint64_t>> field_ranges_;
+    std::vector<std::pair<uint64_t, uint64_t>> field_ranges_{};
     bool field_bytes(const std::string& op, const std::vector<std::string>& a, const std::string& where) {
         field_ranges_.clear();
         const std::string& region = a[0];

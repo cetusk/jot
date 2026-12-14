@@ -64,15 +64,67 @@
 #include <limits>
 #include <map>
 #include <memory>
-#include <print>
 #include <set>
 #include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
 
+#ifndef _WIN32
+#include <sys/resource.h>
+#include <unistd.h>
+#endif
+
+// std::print / std::println where the standard library ships <print> (MSVC, libstdc++ >= 14); otherwise
+// (libstdc++ 13, e.g. Ubuntu 24.04 g++ 13.3) the same compile-time-checked std::format_string calls
+// written with one fwrite per call.
+#if __has_include(<print>)
+#include <print>
+namespace jot_io {
+using std::print;
+using std::println;
+}  // namespace jot_io
+#else
+namespace jot_io {
+template <class... Args>
+void print(std::FILE* f, std::format_string<Args...> fmt, Args&&... args) {
+    const std::string s = std::format(fmt, std::forward<Args>(args)...);
+    std::fwrite(s.data(), 1, s.size(), f);
+}
+template <class... Args>
+void println(std::FILE* f, std::format_string<Args...> fmt, Args&&... args) {
+    std::string s = std::format(fmt, std::forward<Args>(args)...);
+    s += '\n';
+    std::fwrite(s.data(), 1, s.size(), f);
+}
+template <class... Args>
+void print(std::format_string<Args...> fmt, Args&&... args) {
+    print(stdout, fmt, std::forward<Args>(args)...);
+}
+template <class... Args>
+void println(std::format_string<Args...> fmt, Args&&... args) {
+    println(stdout, fmt, std::forward<Args>(args)...);
+}
+}  // namespace jot_io
+#endif
+
+// Baseline floating-point regimes. MSVC: the #pragma float_control / fp_contract regions below.
+// GCC: per-function optimize attributes with the same meaning -- precise = strict IEEE evaluation
+// order without contraction, fast = fast-math reassociation + contraction (fp_contract(on)).
+// Clang ignores the optimize attribute: there both regimes compile under the command-line FP model.
+#if defined(_MSC_VER) && !defined(__clang__)
+#define JOT_BASELINE_PRECISE __declspec(noinline)
+#define JOT_BASELINE_FAST __declspec(noinline)
+#elif defined(__clang__)
+#define JOT_BASELINE_PRECISE __attribute__((noinline))
+#define JOT_BASELINE_FAST __attribute__((noinline))
+#else
+#define JOT_BASELINE_PRECISE __attribute__((noinline, optimize("no-fast-math", "fp-contract=off")))
+#define JOT_BASELINE_FAST __attribute__((noinline, optimize("fast-math", "fp-contract=fast")))
+#endif
+
 // =====================================================================================
-// MSVC baselines (same translation unit, /O2 /Oi /arch:AVX2). __declspec(noinline) keeps
+// MSVC baselines (same translation unit, /O2 /Oi /arch:AVX2). __declspec(noinline) (JOT_BASELINE_*) keeps
 // them opaque; __restrict gives the auto-vectorizer every aliasing guarantee jot has.
 // =====================================================================================
 // Phase 2.1 host mirrors of the verified @type layouts (examples/vec3_scale_aos.jots,
@@ -89,28 +141,30 @@ struct HostEvalItem {
 static_assert(sizeof(HostEvalItem) == 16 && alignof(HostEvalItem) == 8 && offsetof(HostEvalItem, val) == 8);
 // The @wave vec3 dot uses fused multiply-adds (ffma); the baselines use the same single-rounding
 // fma through the AVX2/FMA intrinsic (std::fma may be an out-of-line CRT call under /fp:precise).
-static __forceinline float fma_ss(float a, float b, float c) {
+static JOT_FORCEINLINE float fma_ss(float a, float b, float c) {
     return _mm_cvtss_f32(_mm_fmadd_ss(_mm_set_ss(a), _mm_set_ss(b), _mm_set_ss(c)));
 }
 
+#if defined(_MSC_VER) && !defined(__clang__)
 #pragma float_control(precise, on, push)
+#endif
 // Phase 2.1 baselines (/fp:precise: strict left-to-right evaluation, no contraction).
-__declspec(noinline) static double msvc_dot_f64_precise(uint64_t n, const double* __restrict a, const double* __restrict b) {
+JOT_BASELINE_PRECISE static double msvc_dot_f64_precise(uint64_t n, const double* __restrict a, const double* __restrict b) {
     double s = 0.0;
     for (uint64_t i = 0; i < n; ++i) s += a[i] * b[i];
     return s;
 }
-__declspec(noinline) static double msvc_norm_l2_f64_precise(uint64_t n, const double* __restrict a) {
+JOT_BASELINE_PRECISE static double msvc_norm_l2_f64_precise(uint64_t n, const double* __restrict a) {
     double s = 0.0;
     for (uint64_t i = 0; i < n; ++i) s += a[i] * a[i];
     return std::sqrt(s);
 }
-__declspec(noinline) static uint64_t msvc_fnv1a_u8(uint64_t n, const uint8_t* __restrict b) {
+JOT_BASELINE_PRECISE static uint64_t msvc_fnv1a_u8(uint64_t n, const uint8_t* __restrict b) {
     uint64_t h = 14695981039346656037ull;
     for (uint64_t i = 0; i < n; ++i) h = (h ^ uint64_t(b[i])) * 1099511628211ull;
     return h;
 }
-__declspec(noinline) static float msvc_vec3_scale_aos(uint64_t n, HostVec3* __restrict v, float s, float ax, float ay, float az) {
+JOT_BASELINE_PRECISE static float msvc_vec3_scale_aos(uint64_t n, HostVec3* __restrict v, float s, float ax, float ay, float az) {
     float acc = 0.0f;
     for (uint64_t i = 0; i < n; ++i) {
         const float x = v[i].x * s, y = v[i].y * s, z = v[i].z * s;
@@ -121,17 +175,17 @@ __declspec(noinline) static float msvc_vec3_scale_aos(uint64_t n, HostVec3* __re
     }
     return acc;
 }
-__declspec(noinline) static double msvc_result_sum_enum(uint64_t n, const HostEvalItem* __restrict e) {
+JOT_BASELINE_PRECISE static double msvc_result_sum_enum(uint64_t n, const HostEvalItem* __restrict e) {
     double s = 0.0;
     for (uint64_t i = 0; i < n; ++i) s += e[i].tag == 0 ? e[i].val : 0.0;
     return s;
 }
-__declspec(noinline) static float msvc_dot_precise(uint64_t n, const float* __restrict a, const float* __restrict b) {
+JOT_BASELINE_PRECISE static float msvc_dot_precise(uint64_t n, const float* __restrict a, const float* __restrict b) {
     float s = 0.0f;
     for (uint64_t i = 0; i < n; ++i) s += a[i] * b[i];
     return s;
 }
-__declspec(noinline) static uint64_t msvc_filter_precise(uint64_t n, const float* __restrict a, float* __restrict out,
+JOT_BASELINE_PRECISE static uint64_t msvc_filter_precise(uint64_t n, const float* __restrict a, float* __restrict out,
                                                          float thr) {
     uint64_t c = 0;
     for (uint64_t i = 0; i < n; ++i) {
@@ -139,7 +193,7 @@ __declspec(noinline) static uint64_t msvc_filter_precise(uint64_t n, const float
     }
     return c;
 }
-__declspec(noinline) static uint64_t msvc_filter_branchless(uint64_t n, const float* __restrict a,
+JOT_BASELINE_PRECISE static uint64_t msvc_filter_branchless(uint64_t n, const float* __restrict a,
                                                             float* __restrict out, float thr) {
     uint64_t c = 0;
     for (uint64_t i = 0; i < n; ++i) {
@@ -150,10 +204,10 @@ __declspec(noinline) static uint64_t msvc_filter_branchless(uint64_t n, const fl
     return c;
 }
 // Phase 1 baselines (same source shape as the @wave SSA they are compared against).
-__declspec(noinline) static void msvc_axpy_precise(uint64_t n, const float* __restrict x, float* __restrict y, float a) {
+JOT_BASELINE_PRECISE static void msvc_axpy_precise(uint64_t n, const float* __restrict x, float* __restrict y, float a) {
     for (uint64_t i = 0; i < n; ++i) y[i] = a * x[i] + y[i];
 }
-__declspec(noinline) static float msvc_clamp_sum_precise(uint64_t n, const float* __restrict a, float lo, float hi) {
+JOT_BASELINE_PRECISE static float msvc_clamp_sum_precise(uint64_t n, const float* __restrict a, float lo, float hi) {
     float s = 0.0f;
     for (uint64_t i = 0; i < n; ++i) {
         const float m = lo > a[i] ? lo : a[i];
@@ -161,7 +215,7 @@ __declspec(noinline) static float msvc_clamp_sum_precise(uint64_t n, const float
     }
     return s;
 }
-__declspec(noinline) static void msvc_spmv_precise(uint64_t nrows, const uint32_t* __restrict rp, const uint32_t* __restrict ci,
+JOT_BASELINE_PRECISE static void msvc_spmv_precise(uint64_t nrows, const uint32_t* __restrict rp, const uint32_t* __restrict ci,
                                                    const float* __restrict v, const float* __restrict x, float* __restrict y) {
     for (uint64_t r = 0; r < nrows; ++r) {
         float s = 0.0f;
@@ -171,7 +225,7 @@ __declspec(noinline) static void msvc_spmv_precise(uint64_t nrows, const uint32_
 }
 // Phase 1.2 baselines: C = alpha * A * B + beta * C, row-major, lda = K, ldb = ldc = N, ikj order
 // (the inner j loop is a unit-stride saxpy the auto-vectorizer handles without reassociation).
-__declspec(noinline) static void msvc_gemm_precise(size_t M, size_t N, size_t K, float alpha, const float* __restrict A,
+JOT_BASELINE_PRECISE static void msvc_gemm_precise(size_t M, size_t N, size_t K, float alpha, const float* __restrict A,
                                                    const float* __restrict B, float beta, float* __restrict C) {
     for (size_t i = 0; i < M; ++i) {
         float* __restrict c = C + i * N;
@@ -187,7 +241,9 @@ __declspec(noinline) static void msvc_gemm_precise(size_t M, size_t N, size_t K,
         }
     }
 }
+#if defined(_MSC_VER) && !defined(__clang__)
 #pragma float_control(pop)
+#endif
 
 // Phase 2.2 host mirrors of the verified @type layouts (examples/eval_bytecode_switch.jots ByteOp,
 // examples/modular_hash_pipeline.jots Packet).
@@ -203,15 +259,17 @@ struct HostPacket {
     uint64_t payload;
 };
 static_assert(sizeof(HostPacket) == 16 && alignof(HostPacket) == 8 && offsetof(HostPacket, len) == 4 && offsetof(HostPacket, payload) == 8);
-static __forceinline double fma_sd(double a, double b, double c) {
+static JOT_FORCEINLINE double fma_sd(double a, double b, double c) {
     return _mm_cvtsd_f64(_mm_fmadd_sd(_mm_set_sd(a), _mm_set_sd(b), _mm_set_sd(c)));
 }
 inline constexpr double kMomentCoef[10] = {1.0, 0.5, 0.25, 2.0, -1.0, 0.75, 1.5, -0.5, 3.0, 0.125};
 
+#if defined(_MSC_VER) && !defined(__clang__)
 #pragma float_control(precise, on, push)
+#endif
 // Phase 2.2 baselines: the exact C++ reference semantics of each contract (MSVC /O2 /Oi /arch:AVX2, /fp:precise).
 // Lower-bound binary search: first index of key in a sorted array, u64_max when absent.
-__declspec(noinline) static uint64_t msvc_binary_search_u64(uint64_t n, const uint64_t* __restrict a, uint64_t key) {
+JOT_BASELINE_PRECISE static uint64_t msvc_binary_search_u64(uint64_t n, const uint64_t* __restrict a, uint64_t key) {
     uint64_t lo = 0, hi = n;
     while (lo < hi) {
         const uint64_t mid = lo + ((hi - lo) >> 1);
@@ -221,7 +279,7 @@ __declspec(noinline) static uint64_t msvc_binary_search_u64(uint64_t n, const ui
     return lo < n && a[lo] == key ? lo : ~uint64_t(0);
 }
 // Bytecode interpreter: switch dispatch with #DE-free checked signed division (fallbacks acc / 0).
-__declspec(noinline) static int64_t msvc_eval_bytecode(uint64_t n, const HostByteOp* __restrict ops, int64_t seed) {
+JOT_BASELINE_PRECISE static int64_t msvc_eval_bytecode(uint64_t n, const HostByteOp* __restrict ops, int64_t seed) {
     uint64_t acc = uint64_t(seed);
     for (uint64_t i = 0; i < n; ++i) {
         const uint64_t arg = uint64_t(ops[i].arg);
@@ -238,19 +296,19 @@ __declspec(noinline) static int64_t msvc_eval_bytecode(uint64_t n, const HostByt
     }
     return int64_t(acc);
 }
-static __forceinline uint64_t mix_u64_ref(uint64_t x, uint64_t k) {
+static JOT_FORCEINLINE uint64_t mix_u64_ref(uint64_t x, uint64_t k) {
     const uint64_t b = (x ^ k) * 11400714819323198485ull;
     return b ^ (b >> 29);
 }
 // Modular hash: h ^= mix(mix(payload, seed), id | len << 32) over every packet.
-__declspec(noinline) static uint64_t msvc_modular_hash(uint64_t n, const HostPacket* __restrict p, uint64_t seed) {
+JOT_BASELINE_PRECISE static uint64_t msvc_modular_hash(uint64_t n, const HostPacket* __restrict p, uint64_t seed) {
     uint64_t h = 0;
     for (uint64_t i = 0; i < n; ++i) h ^= mix_u64_ref(mix_u64_ref(p[i].payload, seed), uint64_t(p[i].id) | (uint64_t(p[i].len) << 32));
     return h;
 }
 // 10 weighted moments Out[k] = sum(c[k] * S[k mod 4][i]) in the @wave evaluation order (4 lanes per moment, fused
 // multiply-adds, zero-filled tail lanes, (l0 + l2) + (l1 + l3) lane reduction, left-to-right moment sum).
-__declspec(noinline) static double msvc_multi_acc_f64(uint64_t n, const double* __restrict x, const double* __restrict y, const double* __restrict z,
+JOT_BASELINE_PRECISE static double msvc_multi_acc_f64(uint64_t n, const double* __restrict x, const double* __restrict y, const double* __restrict z,
                                                       const double* __restrict w, double* __restrict out) {
     const double* s[4] = {x, y, z, w};
     double acc[10][4] = {};
@@ -271,22 +329,26 @@ __declspec(noinline) static double msvc_multi_acc_f64(uint64_t n, const double* 
     }
     return r;
 }
+#if defined(_MSC_VER) && !defined(__clang__)
 #pragma float_control(pop)
+#endif
 
+#if defined(_MSC_VER) && !defined(__clang__)
 #pragma float_control(precise, off, push)
 #pragma fp_contract(on)
+#endif
 // Phase 2.1 fast-math baselines (reassociation + contraction allowed: MSVC may vectorize / unroll).
-__declspec(noinline) static double msvc_dot_f64_fast(uint64_t n, const double* __restrict a, const double* __restrict b) {
+JOT_BASELINE_FAST static double msvc_dot_f64_fast(uint64_t n, const double* __restrict a, const double* __restrict b) {
     double s = 0.0;
     for (uint64_t i = 0; i < n; ++i) s += a[i] * b[i];
     return s;
 }
-__declspec(noinline) static double msvc_norm_l2_f64_fast(uint64_t n, const double* __restrict a) {
+JOT_BASELINE_FAST static double msvc_norm_l2_f64_fast(uint64_t n, const double* __restrict a) {
     double s = 0.0;
     for (uint64_t i = 0; i < n; ++i) s += a[i] * a[i];
     return std::sqrt(s);
 }
-__declspec(noinline) static float msvc_vec3_scale_aos_fast(uint64_t n, HostVec3* __restrict v, float s, float ax, float ay, float az) {
+JOT_BASELINE_FAST static float msvc_vec3_scale_aos_fast(uint64_t n, HostVec3* __restrict v, float s, float ax, float ay, float az) {
     float acc = 0.0f;
     for (uint64_t i = 0; i < n; ++i) {
         const float x = v[i].x * s, y = v[i].y * s, z = v[i].z * s;
@@ -297,17 +359,17 @@ __declspec(noinline) static float msvc_vec3_scale_aos_fast(uint64_t n, HostVec3*
     }
     return acc;
 }
-__declspec(noinline) static double msvc_result_sum_enum_fast(uint64_t n, const HostEvalItem* __restrict e) {
+JOT_BASELINE_FAST static double msvc_result_sum_enum_fast(uint64_t n, const HostEvalItem* __restrict e) {
     double s = 0.0;
     for (uint64_t i = 0; i < n; ++i) s += e[i].tag == 0 ? e[i].val : 0.0;
     return s;
 }
-__declspec(noinline) static float msvc_dot_fast(uint64_t n, const float* __restrict a, const float* __restrict b) {
+JOT_BASELINE_FAST static float msvc_dot_fast(uint64_t n, const float* __restrict a, const float* __restrict b) {
     float s = 0.0f;
     for (uint64_t i = 0; i < n; ++i) s += a[i] * b[i];
     return s;
 }
-__declspec(noinline) static uint64_t msvc_filter_fast(uint64_t n, const float* __restrict a, float* __restrict out,
+JOT_BASELINE_FAST static uint64_t msvc_filter_fast(uint64_t n, const float* __restrict a, float* __restrict out,
                                                       float thr) {
     uint64_t c = 0;
     for (uint64_t i = 0; i < n; ++i) {
@@ -315,10 +377,10 @@ __declspec(noinline) static uint64_t msvc_filter_fast(uint64_t n, const float* _
     }
     return c;
 }
-__declspec(noinline) static void msvc_axpy_fast(uint64_t n, const float* __restrict x, float* __restrict y, float a) {
+JOT_BASELINE_FAST static void msvc_axpy_fast(uint64_t n, const float* __restrict x, float* __restrict y, float a) {
     for (uint64_t i = 0; i < n; ++i) y[i] = a * x[i] + y[i];
 }
-__declspec(noinline) static float msvc_clamp_sum_fast(uint64_t n, const float* __restrict a, float lo, float hi) {
+JOT_BASELINE_FAST static float msvc_clamp_sum_fast(uint64_t n, const float* __restrict a, float lo, float hi) {
     float s = 0.0f;
     for (uint64_t i = 0; i < n; ++i) {
         const float m = lo > a[i] ? lo : a[i];
@@ -326,7 +388,7 @@ __declspec(noinline) static float msvc_clamp_sum_fast(uint64_t n, const float* _
     }
     return s;
 }
-__declspec(noinline) static void msvc_spmv_fast(uint64_t nrows, const uint32_t* __restrict rp, const uint32_t* __restrict ci,
+JOT_BASELINE_FAST static void msvc_spmv_fast(uint64_t nrows, const uint32_t* __restrict rp, const uint32_t* __restrict ci,
                                                 const float* __restrict v, const float* __restrict x, float* __restrict y) {
     for (uint64_t r = 0; r < nrows; ++r) {
         float s = 0.0f;
@@ -334,7 +396,7 @@ __declspec(noinline) static void msvc_spmv_fast(uint64_t nrows, const uint32_t* 
         y[r] = s;
     }
 }
-__declspec(noinline) static void msvc_gemm_fast(size_t M, size_t N, size_t K, float alpha, const float* __restrict A,
+JOT_BASELINE_FAST static void msvc_gemm_fast(size_t M, size_t N, size_t K, float alpha, const float* __restrict A,
                                                 const float* __restrict B, float beta, float* __restrict C) {
     for (size_t i = 0; i < M; ++i) {
         float* __restrict c = C + i * N;
@@ -353,7 +415,7 @@ __declspec(noinline) static void msvc_gemm_fast(size_t M, size_t N, size_t K, fl
 // 64 x 64 x 64 cache-blocked ikj (each 64 x 64 B block is reused across 64 rows of A / C). The
 // tile is a separate function: MSVC's auto-vectorizer gives up on the full 6-deep nest (C5002,
 // reason 1204) but vectorizes this 3-deep ikj tile exactly like msvc_gemm_fast's inner loop.
-__declspec(noinline) static void msvc_gemm_tile_fast(size_t ib, size_t kb, size_t jb, float alpha, const float* __restrict A,
+JOT_BASELINE_FAST static void msvc_gemm_tile_fast(size_t ib, size_t kb, size_t jb, float alpha, const float* __restrict A,
                                                      size_t lda, const float* __restrict B, size_t ldb, float* __restrict C,
                                                      size_t ldc) {
     for (size_t i = 0; i < ib; ++i) {
@@ -365,7 +427,7 @@ __declspec(noinline) static void msvc_gemm_tile_fast(size_t ib, size_t kb, size_
         }
     }
 }
-__declspec(noinline) static void msvc_gemm_blocked_fast(size_t M, size_t N, size_t K, float alpha, const float* __restrict A,
+JOT_BASELINE_FAST static void msvc_gemm_blocked_fast(size_t M, size_t N, size_t K, float alpha, const float* __restrict A,
                                                         const float* __restrict B, float beta, float* __restrict C) {
     constexpr size_t kBlk = 64;
     for (size_t i = 0; i < M; ++i) {
@@ -387,12 +449,20 @@ __declspec(noinline) static void msvc_gemm_blocked_fast(size_t M, size_t N, size
         }
     }
 }
+#if defined(_MSC_VER) && !defined(__clang__)
 #pragma fp_contract(off)
 #pragma float_control(pop)
+#endif
 
 namespace {
 
 using namespace jot;
+
+#ifdef _WIN32
+constexpr const char* kMemLockName = "VirtualLock'ed";
+#else
+constexpr const char* kMemLockName = "mlock'ed";
+#endif
 
 std::expected<std::string, std::string> read_file(const std::filesystem::path& p) {
     std::ifstream f(p, std::ios::binary);
@@ -560,41 +630,41 @@ std::expected<Pipeline, std::string> run_pipeline(const std::filesystem::path& p
 }
 
 void print_diagnostics(const std::vector<Diagnostic>& d) {
-    for (const auto& x : d) std::println("    ! {:<26} {:<14} {}", x.code, x.where, x.message);
+    for (const auto& x : d) jot_io::println("    ! {:<26} {:<14} {}", x.code, x.where, x.message);
 }
 
 void print_certificate(const Pipeline& P) {
     const auto& c = P.cert;
-    std::println("");
-    std::println("Verification Certificate");
-    std::println("  unit           {}", P.kernel.unit_name);
-    std::println("  abi            {}", abi::abi_name(P.kernel.abi));
-    std::println("  sha256_code    {}", to_hex(c.sha256_code));
-    std::println("  sha256_ir      {}  (IR Merkle root)", to_hex(c.sha256_ir));
-    std::println("  code_size      {} bytes", c.code_size);
-    std::println("  inst_count     {}", c.inst_count);
-    std::println("  cert_digest    {}", to_hex(c.cert_digest));
-    std::println("  verdict        {}", P.ok() ? "VERIFIED" : "REJECTED");
+    jot_io::println("");
+    jot_io::println("Verification Certificate");
+    jot_io::println("  unit           {}", P.kernel.unit_name);
+    jot_io::println("  abi            {}", abi::abi_name(P.kernel.abi));
+    jot_io::println("  sha256_code    {}", to_hex(c.sha256_code));
+    jot_io::println("  sha256_ir      {}  (IR Merkle root)", to_hex(c.sha256_ir));
+    jot_io::println("  code_size      {} bytes", c.code_size);
+    jot_io::println("  inst_count     {}", c.inst_count);
+    jot_io::println("  cert_digest    {}", to_hex(c.cert_digest));
+    jot_io::println("  verdict        {}", P.ok() ? "VERIFIED" : "REJECTED");
     if (!c.diagnostics.empty()) print_diagnostics(c.diagnostics);
 }
 
 void print_provenance(const Pipeline& P) {
-    std::println("");
-    std::println("Silicon Provenance Map  (pc | bytes | TCB decode | encoder asm)   -- L2 wave op  <=  L0 axiom");
+    jot_io::println("");
+    jot_io::println("Silicon Provenance Map  (pc | bytes | TCB decode | encoder asm)   -- L2 wave op  <=  L0 axiom");
     std::string last_ctx;
     const auto& code = P.kernel.code;
     for (const auto& e : P.kernel.provenance) {
         const std::string ctx = e.layer2_op + "\x1f" + e.layer0_axiom;
         if (ctx != last_ctx) {
-            std::println("  -- L2: {}", e.layer2_op);
-            std::println("     L0: {}", e.layer0_axiom);
+            jot_io::println("  -- L2: {}", e.layer2_op);
+            jot_io::println("     L0: {}", e.layer0_axiom);
             last_ctx = ctx;
         }
         auto it = std::find_if(P.cert.listing.begin(), P.cert.listing.end(),
                                [&](const DecodedInst& d) { return d.offset == e.pc_offset; });
         const size_t len = it != P.cert.listing.end() ? it->length : 1;
         const std::string mn = it != P.cert.listing.end() ? it->mnemonic : "?";
-        std::println("  0x{:04x}  {:<30} {:<14} {}", e.pc_offset,
+        jot_io::println("  0x{:04x}  {:<30} {:<14} {}", e.pc_offset,
                      hex_bytes(std::span<const uint8_t>(code.data() + e.pc_offset, len), 10), mn, e.asm_desc);
     }
 }
@@ -804,9 +874,9 @@ std::string pipeline_json(const Pipeline& P, const HybridRun* H = nullptr) {
 }
 
 void print_tier(std::string_view tag, const TierReport& t, bool cached) {
-    std::println("  {:<14} {}  {}  ({:.1f} us{})", tag, t.pass ? "VERIFIED" : "REJECTED", t.summary, t.elapsed_us,
+    jot_io::println("  {:<14} {}  {}  ({:.1f} us{})", tag, t.pass ? "VERIFIED" : "REJECTED", t.summary, t.elapsed_us,
                  cached ? ", cached proof" : "");
-    for (const auto& p : t.proofs) std::println("      - {}", p);
+    for (const auto& p : t.proofs) jot_io::println("      - {}", p);
     if (!t.diagnostics.empty()) print_diagnostics(t.diagnostics);
 }
 
@@ -814,7 +884,7 @@ int cmd_verify(const std::filesystem::path& path, bool json, const CacheOptions&
     if (json) {
         auto P = run_pipeline(path);
         if (!P) {
-            std::println("{}", JObj()
+            jot_io::println("{}", JObj()
                                    .add("schema", jstr("jot.verify/1"))
                                    .add("file", jstr(path.string()))
                                    .add("verdict", jstr("REJECTED"))
@@ -823,35 +893,35 @@ int cmd_verify(const std::filesystem::path& path, bool json, const CacheOptions&
             return 2;
         }
         const HybridRun H = run_hybrid(*P, copt);
-        std::println("{}", pipeline_json(*P, &H));
+        jot_io::println("{}", pipeline_json(*P, &H));
         return P->ok() && H.rep.verified ? 0 : 2;
     }
-    std::println("jot verify {}", path.string());
+    jot_io::println("jot verify {}", path.string());
     auto P = run_pipeline(path);
     if (!P) {
-        std::println("  REJECTED: {}", P.error());
+        jot_io::println("  REJECTED: {}", P.error());
         return 2;
     }
-    for (const auto& s : P->steps) std::println("  {}", s);
-    if (!P->kernel.regime_plan.empty()) std::println("  [regime]      {}", P->kernel.regime_plan);
+    for (const auto& s : P->steps) jot_io::println("  {}", s);
+    if (!P->kernel.regime_plan.empty()) jot_io::println("  [regime]      {}", P->kernel.regime_plan);
     for (const auto& l : P->kernel.loops) {
-        std::println("  [loop]        {:<22} @0x{:04x} ({} B, 64B-aligned: {})", l.name, l.offset, l.bytes,
+        jot_io::println("  [loop]        {:<22} @0x{:04x} ({} B, 64B-aligned: {})", l.name, l.offset, l.bytes,
                      l.offset % 64 == 0 ? "yes" : "no");
     }
     if (!P->irc.ok) print_diagnostics(P->irc.diagnostics);
     print_certificate(*P);
     print_provenance(*P);
-    std::println("");
-    std::println("Hybrid Verification  ({})", kHybridVerifierSchema);
+    jot_io::println("");
+    jot_io::println("Hybrid Verification  ({})", kHybridVerifierSchema);
     const HybridRun H = run_hybrid(*P, copt);
     print_tier("[tier1.algebra]", H.rep.tier1, H.hit);
     print_tier("[tier2.smt]", H.rep.tier2, H.hit);
     print_tier("[tier3.loop]", H.rep.tier3, H.hit);
-    std::println("  {:<14} {}  tiers 1/2/3 in {:.1f} us", "[hybrid]", H.rep.verdict(), H.rep.elapsed_us);
+    jot_io::println("  {:<14} {}  tiers 1/2/3 in {:.1f} us", "[hybrid]", H.rep.verdict(), H.rep.elapsed_us);
     if (!H.cache_enabled) {
-        std::println("  {:<14} DISABLED{}", "[cache]", P->ok() ? "  (--no-cache)" : "  (TCB rejected the unit)");
+        jot_io::println("  {:<14} DISABLED{}", "[cache]", P->ok() ? "  (--no-cache)" : "  (TCB rejected the unit)");
     } else {
-        std::println("  {:<14} {}  key={}  entry={} B  {}  ({} entries, {} B in {})", "[cache]", H.hit ? "HIT" : "MISS",
+        jot_io::println("  {:<14} {}  key={}  entry={} B  {}  ({} entries, {} B in {})", "[cache]", H.hit ? "HIT" : "MISS",
                      to_hex(H.key).substr(0, 16), H.entry_bytes,
                      H.hit ? "zero-trust re-check OK (blob SHA-256, sha256(code), TCB re-run, certify_unit IR re-bind, cert digest)"
                            : std::format("{}{}{}", H.corrupt_evicted ? "corrupt entry evicted, re-verified, " : "",
@@ -860,8 +930,8 @@ int cmd_verify(const std::filesystem::path& path, bool json, const CacheOptions&
                      H.cache_entries, H.cache_bytes, H.cache_dir);
     }
     const bool ok = P->ok() && H.rep.verified;
-    std::println("");
-    std::println("RESULT: {}  ({})", ok ? "VERIFIED" : "REJECTED", P->kernel.unit_name);
+    jot_io::println("");
+    jot_io::println("RESULT: {}  ({})", ok ? "VERIFIED" : "REJECTED", P->kernel.unit_name);
     return ok ? 0 : 2;
 }
 
@@ -869,10 +939,10 @@ int cmd_verify(const std::filesystem::path& path, bool json, const CacheOptions&
 // view (Phase 2 Human-View Projector)
 // =====================================================================================
 void print_usage(FILE* f) {
-    std::println(f, "usage: jot verify <file.jots> [--json] [--cache-dir <dir>] [--cache-max-bytes <n>] [--no-cache]");
-    std::println(f, "       jot probe [--json]");
-    std::println(f, "       jot view <file.jots> [--markdown | --json] [--arch x86_64|arm64|both] [--format text|md|json] [--no-hybrid] [--no-emu]");
-    std::println(f, "       jot bench [examples-dir] [--json]");
+    jot_io::println(f, "usage: jot verify <file.jots> [--json] [--cache-dir <dir>] [--cache-max-bytes <n>] [--no-cache]");
+    jot_io::println(f, "       jot probe [--json]");
+    jot_io::println(f, "       jot view <file.jots> [--markdown | --json] [--arch x86_64|arm64|both] [--format text|md|json] [--no-hybrid] [--no-emu]");
+    jot_io::println(f, "       jot bench [examples-dir] [--json]");
 }
 
 // args[0] == "view". `--json` (already stripped by main) selects --format json unless --format is given.
@@ -917,8 +987,8 @@ int cmd_view(const std::vector<std::string>& args, bool json) {
         return 1;
     }
     auto fail = [&](const std::string& why) {
-        if (fmt == ProjectFormat::Json) std::println("{}", JObj().add("result", jstr("ERROR")).add("error", jstr(why)).str());
-        else std::println(stderr, "jot view: {}", why);
+        if (fmt == ProjectFormat::Json) jot_io::println("{}", JObj().add("result", jstr("ERROR")).add("error", jstr(why)).str());
+        else jot_io::println(stderr, "jot view: {}", why);
         return 2;
     };
     auto src = read_file(file);
@@ -945,7 +1015,7 @@ int cmd_view(const std::vector<std::string>& args, bool json) {
 bool g_json = false;
 template <class... Args>
 void say(std::format_string<Args...> f, Args&&... args) {
-    std::println(g_json ? stderr : stdout, f, std::forward<Args>(args)...);
+    jot_io::println(g_json ? stderr : stdout, f, std::forward<Args>(args)...);
 }
 
 uint64_t g_rng = 0x9E3779B97F4A7C15ull;
@@ -1041,11 +1111,11 @@ volatile uint64_t g_sink_u = 0;
 
 struct Row {
     std::string kernel, impl, key;
-    TimingStats st;
+    TimingStats st{};
     bool ok = true;
     bool is_default = false;
     bool is_jot = false;
-    std::string check;
+    std::string check{};
 };
 
 // One TCB-certified filter_gt_f32 lowering.
@@ -1158,11 +1228,11 @@ RowCheck check_spmv_rows(const SealedCsrMatrix& M, const float* x, const float* 
 
 std::string cpu_brand() {
     int r[4]{};
-    __cpuid(r, int(0x80000000));
+    plat::cpuid(r, int(0x80000000));
     if (static_cast<unsigned>(r[0]) < 0x80000004u) return "unknown";
     char brand[49]{};
     for (int i = 0; i < 3; ++i) {
-        __cpuid(r, int(0x80000002u + unsigned(i)));
+        plat::cpuid(r, int(0x80000002u + unsigned(i)));
         std::memcpy(brand + 16 * i, r, 16);
     }
     std::string s(brand);
@@ -1339,7 +1409,7 @@ void print_profile(const SiliconPhysicsProfile& p) {
         say("  [load_bw] {:>9} KiB  {:>7.2f} B/cyc  {:>8.1f} GB/s", pt.bytes / 1024, pt.bytes_per_cyc, pt.gb_per_s);
     }
     say("  [load_bw] summary: L1D {:.1f} B/cyc | L2 {:.1f} B/cyc | L3 {:.1f} B/cyc | DRAM {:.1f} GB/s (buffer {})", p.l1d_bw_b_per_cyc,
-        p.l2_bw_b_per_cyc, p.l3_bw_b_per_cyc, p.dram_bw_gb_s, p.load_buffer_locked ? "VirtualLock'ed" : "unlocked");
+        p.l2_bw_b_per_cyc, p.l3_bw_b_per_cyc, p.dram_bw_gb_s, p.load_buffer_locked ? kMemLockName : "unlocked");
     say("  [blocking] MR={} NR={} kc={} mc={} nc={}  ({})", p.gemm_mr, p.gemm_nr, p.gemm_kc, p.gemm_mc, p.gemm_nc, p.blocking_rationale);
     say("  [probe]   elapsed {:.1f} ms", p.elapsed_ms);
 }
@@ -1349,14 +1419,14 @@ int cmd_probe(bool json) {
     auto p = probe_silicon();
     if (!p) {
         if (json) {
-            std::println("{}", JObj().add("schema", jstr("jot.silicon_probe/1")).add("result", jstr("FAILED")).add("error", jstr(p.error())).str());
+            jot_io::println("{}", JObj().add("schema", jstr("jot.silicon_probe/1")).add("result", jstr("FAILED")).add("error", jstr(p.error())).str());
         } else {
-            std::println("probe failed: {}", p.error());
+            jot_io::println("probe failed: {}", p.error());
         }
         return 2;
     }
     if (json) {
-        std::println("{}", profile_json(*p));
+        jot_io::println("{}", profile_json(*p));
     } else {
         say("jot probe  (Phase 1.2 Live Silicon Physics Auto-Prober, unprivileged Ring 3)");
         print_profile(*p);
@@ -1616,7 +1686,12 @@ int cmd_bench(const std::filesystem::path& examples, bool json) {
     say("  [pin]     thread pinned to logical CPU {} (P-core, EfficiencyClass={}, SMT={}); hybrid={} P-cores={} E-cores={}",
         pin->logical_processor(), pin->efficiency_class(), pin->smt() ? "yes" : "no", pin->hybrid() ? "yes" : "no",
         pin->pcore_count(), pin->ecore_count());
+#ifdef _WIN32
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+#else
+    // Best effort (raising priority needs CAP_SYS_NICE): on Linux PRIO_PROCESS / 0 is the calling thread.
+    if (setpriority(PRIO_PROCESS, 0, -5) != 0) errno = 0;
+#endif
 
     const CycleTimer timer;
     ThermalSelfMonitor thermal(probe_u, timer);
@@ -1665,8 +1740,9 @@ int cmd_bench(const std::filesystem::path& examples, bool json) {
     const size_t arena_bytes = (2 * kMaxN + 5 * (kMaxN + kPad)) * sizeof(float) + (4u << 20);
     auto arena = LockedArena::create(arena_bytes);
     if (!arena) return say("  arena: {}", arena.error()), 2;
-    say("  [arena]   {:.1f} MiB pre-faulted + VirtualLock'ed (quota {:.0f} MiB = min(50% avail, avail-2GiB); avail {:.0f} MiB)",
-        double(arena->size()) / (1 << 20), double(arena->quota()) / (1 << 20), double(arena->avail_phys()) / (1 << 20));
+    say("  [arena]   {:.1f} MiB pre-faulted + {} (quota {:.0f} MiB = min(50% avail, avail-2GiB); avail {:.0f} MiB)",
+        double(arena->size()) / (1 << 20), arena->locked() ? kMemLockName : "unlocked (mlock refused: RLIMIT_MEMLOCK)",
+        double(arena->quota()) / (1 << 20), double(arena->avail_phys()) / (1 << 20));
     // layout.synthesize: skew each stream's 4 KiB page offset so that loads of A/B never
     // 4K-alias with in-flight stores to an output buffer (identical layout for every impl).
     auto alloc_skewed = [&](uint64_t count, uint64_t skew_bytes) -> float* {
@@ -1856,9 +1932,14 @@ int cmd_bench(const std::filesystem::path& examples, bool json) {
                 auto M = SealedCsrMatrix::seal(3, 10, rp_ok, ci_ok, vv);
                 expect(M.has_value(), "seal accepts a valid 3x10 CSR");
                 if (M) {
+#ifdef _WIN32
                     MEMORY_BASIC_INFORMATION mbi{};
                     expect(VirtualQuery(M->image(), &mbi, sizeof(mbi)) == sizeof(mbi) && mbi.Protect == PAGE_READONLY,
                            "sealed CSR image is PAGE_READONLY");
+#else
+                    expect(plat::query_protection(M->image()) == std::optional<std::string>("r--"),
+                           "sealed CSR image is PAGE_READONLY");
+#endif
                     expect(!ffi_call_spmv_csr_f32(wsp.u, SealedCsrMatrix{}, B, 10, O[2]).has_value(), "spmv gate rejects unsealed matrix");
                     expect(!ffi_call_spmv_csr_f32(wsp.u, *M, B, 11, O[2]).has_value(), "spmv gate rejects len(X) != NCols");
                     expect(!ffi_call_spmv_csr_f32(wsp.u, *M, B + 1, 10, O[2]).has_value(), "spmv gate rejects misaligned X");
@@ -1897,7 +1978,7 @@ int cmd_bench(const std::filesystem::path& examples, bool json) {
             checks - fails, checks, std::size(F), wave_checks);
         if (fails) {
             if (json) {
-                std::println("{}", JObj()
+                jot_io::println("{}", JObj()
                                        .add("schema", jstr("jot.bench/1"))
                                        .add("result", jstr("CHECK FAILURES"))
                                        .add("correctness", JObj()
@@ -2285,10 +2366,10 @@ int cmd_bench(const std::filesystem::path& examples, bool json) {
         constexpr size_t kMaxElems = 512 * 512;
         struct AlignedBuf {
             float* p = nullptr;
-            explicit AlignedBuf(size_t n) : p(static_cast<float*>(_aligned_malloc(n * sizeof(float), 64))) {
+            explicit AlignedBuf(size_t n) : p(static_cast<float*>(plat::aligned_malloc(n * sizeof(float), 64))) {
                 if (p) std::fill(p, p + n, 0.0f);
             }
-            ~AlignedBuf() { _aligned_free(p); }
+            ~AlignedBuf() { plat::aligned_free(p); }
         };
         AlignedBuf gA(kMaxElems), gB(kMaxElems), gC(kMaxElems), gC0(kMaxElems), gV(kMaxElems);
         if (!gA.p || !gB.p || !gC.p || !gC0.p || !gV.p) return say("  gemm buffers: allocation failed"), 2;
@@ -2414,12 +2495,12 @@ int cmd_bench(const std::filesystem::path& examples, bool json) {
         float* base = nullptr;
         float* p = nullptr;
         AlignedF32(size_t n, size_t skew_bytes) {
-            base = static_cast<float*>(_aligned_malloc(n * sizeof(float) + skew_bytes, 64));
+            base = static_cast<float*>(plat::aligned_malloc(n * sizeof(float) + skew_bytes, 64));
             p = base ? base + skew_bytes / sizeof(float) : nullptr;
         }
         AlignedF32(const AlignedF32&) = delete;
         AlignedF32& operator=(const AlignedF32&) = delete;
-        ~AlignedF32() { _aligned_free(base); }
+        ~AlignedF32() { plat::aligned_free(base); }
     };
     JArr aot_json;
     bool aot_all_ok = true;
@@ -2524,12 +2605,12 @@ int cmd_bench(const std::filesystem::path& examples, bool json) {
             unsigned char* base = nullptr;
             unsigned char* p = nullptr;
             AlignedBytes(size_t bytes, size_t skew) {
-                base = static_cast<unsigned char*>(_aligned_malloc(bytes + skew, 64));
+                base = static_cast<unsigned char*>(plat::aligned_malloc(bytes + skew, 64));
                 p = base ? base + skew : nullptr;
             }
             AlignedBytes(const AlignedBytes&) = delete;
             AlignedBytes& operator=(const AlignedBytes&) = delete;
-            ~AlignedBytes() { _aligned_free(base); }
+            ~AlignedBytes() { plat::aligned_free(base); }
         };
         constexpr size_t kBuf = (512u << 10) + 4096;  // 512 KiB working sets + canary room
         AlignedBytes bA(kBuf, 0), bB(kBuf, 1024), bV(kBuf, 2048), bV0(kBuf, 3072), bE(kBuf, 1536), bU8(kBuf, 2560);
@@ -2961,12 +3042,12 @@ int cmd_bench(const std::filesystem::path& examples, bool json) {
             unsigned char* base = nullptr;
             unsigned char* p = nullptr;
             AlignedBytes(size_t bytes, size_t skew) {
-                base = static_cast<unsigned char*>(_aligned_malloc(bytes + skew, 64));
+                base = static_cast<unsigned char*>(plat::aligned_malloc(bytes + skew, 64));
                 p = base ? base + skew : nullptr;
             }
             AlignedBytes(const AlignedBytes&) = delete;
             AlignedBytes& operator=(const AlignedBytes&) = delete;
-            ~AlignedBytes() { _aligned_free(base); }
+            ~AlignedBytes() { plat::aligned_free(base); }
         };
         constexpr uint64_t kMaxN22 = 1u << 16;
         constexpr size_t kBytes = size_t(kMaxN22 + 64) * 16;
@@ -3975,20 +4056,29 @@ int cmd_bench(const std::filesystem::path& examples, bool json) {
                                         .add("passed", jbool(arm_verified == std::size(kArmUnits)))
                                         .str())
             .add("result", jstr(all_ok ? "ALL CHECKS PASSED" : "CHECK FAILURES"));
-        std::println("{}", doc.str());
+        jot_io::println("{}", doc.str());
     }
     return all_ok ? 0 : 3;
 }
 
 std::filesystem::path find_examples() {
     namespace fs = std::filesystem;
-    if (fs::exists("examples/dot_f32.jots")) return "examples";
+    if (fs::exists(fs::path("examples") / "dot_f32.jots")) return "examples";
+#ifdef _WIN32
     wchar_t buf[MAX_PATH];
     const DWORD n = GetModuleFileNameW(nullptr, buf, MAX_PATH);
     if (n > 0 && n < MAX_PATH) {
         const fs::path p = fs::path(buf).parent_path().parent_path() / "examples";
         if (fs::exists(p / "dot_f32.jots")) return p;
     }
+#else
+    std::error_code ec;
+    const fs::path self = fs::read_symlink("/proc/self/exe", ec);
+    if (!ec) {
+        const fs::path p = self.parent_path().parent_path() / "examples";
+        if (fs::exists(p / "dot_f32.jots")) return p;
+    }
+#endif
     return "examples";
 }
 
@@ -4026,8 +4116,8 @@ int main(int argc, char** argv) {
             return cmd_bench(args.size() == 2 ? std::filesystem::path(args[1]) : find_examples(), json);
         }
     } catch (const std::exception& e) {
-        if (json) std::println("{}", JObj().add("result", jstr("FATAL")).add("error", jstr(e.what())).str());
-        else std::println("fatal: {}", e.what());
+        if (json) jot_io::println("{}", JObj().add("result", jstr("FATAL")).add("error", jstr(e.what())).str());
+        else jot_io::println("fatal: {}", e.what());
         return 4;
     }
     print_usage(stdout);

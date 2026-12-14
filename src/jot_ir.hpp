@@ -546,7 +546,7 @@ struct Writer {
 struct Reader {
     std::span<const uint8_t> in;
     size_t pos = 0;
-    std::string err;
+    std::string err{};
 
     bool fail(std::string m) {
         if (err.empty()) err = std::format("offset {}: {}", pos, m);

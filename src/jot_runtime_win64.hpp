@@ -14,8 +14,22 @@
 //   ThermalSelfMonitor unprivileged clock self-check: a verified 1-cycle dependent-add chain
 //                      gives core cycles; TSC (invariant) gives wall time; their ratio is the
 //                      effective core clock. A drop indicates thermal / power throttling.
+//
+// Linux x86-64 (GCC / Clang, `#ifndef _WIN32`): the same classes on POSIX primitives --
+//   ExecutableUnit     mmap(PROT_READ|PROT_WRITE) -> copy -> mprotect(PROT_READ|PROT_EXEC), never RWX;
+//                      the RX mapping is confirmed from /proc/self/maps.
+//   LockedArena        mmap between two PROT_NONE guard pages + madvise(MADV_WILLNEED) + pre-fault +
+//                      best-effort mlock (RLIMIT_MEMLOCK, e.g. 8 MiB on Colab: falls back to locked() = false).
+//   SealedCsrMatrix    mmap -> populate -> mprotect(PROT_READ).
+//   PcorePinGuard      /sys/devices/system/cpu topology (one logical CPU per physical core) +
+//                      pthread_setaffinity_np.
+//   CycleTimer         lfence;rdtscp against clock_gettime(CLOCK_MONOTONIC_RAW).
+// The verified units are Win64-ABI machine code on every host: each function-pointer type that enters
+// them is declared JOT_MS_ABI (__attribute__((ms_abi)) on GCC / Clang), so the compiler bridges
+// System V <-> Win64 (rcx/rdx/r8/r9, 32 B shadow space, rsi/rdi/xmm6..15 callee-saved) at the call.
 #pragma once
 
+#ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -26,6 +40,41 @@
 
 #include <immintrin.h>
 #include <intrin.h>
+#else
+#include <cpuid.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <sched.h>
+#include <sys/mman.h>
+#include <sys/resource.h>
+#include <sys/sysinfo.h>
+#include <time.h>
+#include <unistd.h>
+#include <x86intrin.h>
+
+#include <cstdio>
+#include <cstdlib>
+#include <fstream>
+#include <map>
+#include <sstream>
+#endif
+
+// Calling convention of every verified (JIT-mapped) unit: Win64. Empty on Windows (the native ABI).
+#ifdef _WIN32
+#define JOT_MS_ABI
+#else
+#define JOT_MS_ABI __attribute__((ms_abi))
+#endif
+
+// Portable inlining control (MSVC __declspec / __forceinline, GCC / Clang attributes).
+#if defined(_MSC_VER) && !defined(__clang__)
+#define JOT_NOINLINE __declspec(noinline)
+#define JOT_FORCEINLINE __forceinline
+#else
+#define JOT_NOINLINE __attribute__((noinline))
+#define JOT_FORCEINLINE inline __attribute__((always_inline))
+#endif
 
 #include "jot_tcb.hpp"
 
@@ -42,14 +91,301 @@
 #include <malloc.h>
 #include <optional>
 #include <span>
+#include <type_traits>
 #include <string>
 #include <utility>
 #include <vector>
 
+#ifndef _WIN32
+// SysV -> Win64 entry thunk for verified units. GCC 13.3 at -O3 was observed to miscompile a SysV
+// function that calls an ms_abi function pointer (the stack-slot offsets around the per-call
+// `sub/add $32, %rsp` shadow-space adjustment came out 32 bytes apart, corrupting a live std::string
+// in the caller), so jot never relies on compiler-generated ms_abi call sequences: invoke_unit() calls
+// this plain SysV function, which enters the unit with the exact Win64 convention -- rcx rdx r8 r9,
+// rsp 16-byte aligned with 32 bytes of shadow space -- and hands back rax and the low 64 bits of xmm0.
+// rbx / rbp / r12..r15 are callee-saved in both ABIs; every other register the unit may clobber is
+// caller-saved under System V. COMDAT + weak: one copy however many translation units include this.
+extern "C" uint64_t jot_win64_enter(const void* fn, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t* xmm0_bits);
+asm(R"(
+    .pushsection .text.jot_win64_enter,"axG",@progbits,jot_win64_enter,comdat
+    .weak jot_win64_enter
+    .type jot_win64_enter, @function
+    .p2align 4
+jot_win64_enter:                 # rdi = fn, rsi/rdx/rcx/r8 = a0..a3, r9 = xmm0_bits
+    endbr64
+    push %rbx                    # rsp % 16 == 0
+    mov %r9, %rbx                # rbx survives the Win64 call
+    sub $32, %rsp                # Win64 shadow space; rsp % 16 == 0 at the call
+    mov %rdi, %rax
+    mov %r8, %r9                 # a3
+    mov %rcx, %r8                # a2
+    mov %rsi, %rcx               # a0 (a1 already in rdx)
+    call *%rax
+    movq %xmm0, (%rbx)
+    add $32, %rsp
+    pop %rbx
+    ret
+    .size jot_win64_enter, .-jot_win64_enter
+    .popsection
+)");
+#endif
+
 namespace jot {
 
+#ifdef _WIN32
 inline std::string win32_error(const char* what) {
     return std::format("{} failed (GetLastError={})", what, GetLastError());
+}
+#else
+inline std::string sys_error(const char* what) {
+    const int e = errno;
+    return std::format("{} failed (errno={}: {})", what, e, std::strerror(e));
+}
+#endif
+
+// =====================================================================================
+// plat -- the few host primitives shared by the runtime, the prober and the CLI
+// =====================================================================================
+namespace plat {
+
+// CPUID / XGETBV with the MSVC <intrin.h> register order: r = {eax, ebx, ecx, edx}.
+inline void cpuidex(int r[4], int leaf, int sub) noexcept {
+#ifdef _WIN32
+    __cpuidex(r, leaf, sub);
+#else
+    unsigned a = 0, b = 0, c = 0, d = 0;
+    __cpuid_count(unsigned(leaf), unsigned(sub), a, b, c, d);
+    r[0] = int(a);
+    r[1] = int(b);
+    r[2] = int(c);
+    r[3] = int(d);
+#endif
+}
+inline void cpuid(int r[4], int leaf) noexcept {
+#ifdef _WIN32
+    __cpuid(r, leaf);
+#else
+    cpuidex(r, leaf, 0);
+#endif
+}
+inline uint64_t xgetbv0() noexcept {
+#ifdef _WIN32
+    return _xgetbv(0);
+#else
+    uint32_t lo = 0, hi = 0;
+    __asm__ volatile("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0u));
+    return (uint64_t(hi) << 32) | lo;
+#endif
+}
+
+// 64 B-aligned (any power-of-two alignment) heap blocks; aligned_free(nullptr) is a no-op.
+inline void* aligned_malloc(size_t bytes, size_t align) noexcept {
+#ifdef _WIN32
+    return _aligned_malloc(bytes, align);
+#else
+    void* p = nullptr;
+    return posix_memalign(&p, std::max(align, sizeof(void*)), bytes) == 0 ? p : nullptr;
+#endif
+}
+inline void aligned_free(void* p) noexcept {
+#ifdef _WIN32
+    _aligned_free(p);
+#else
+    std::free(p);
+#endif
+}
+
+#ifndef _WIN32
+inline size_t page_size() noexcept {
+    const long p = sysconf(_SC_PAGESIZE);
+    return p > 0 ? size_t(p) : 4096;
+}
+
+// Protection of the mapping containing `addr` as /proc/self/maps spells it ("r-x", "r--", "rw-",
+// "---"), or nullopt when no mapping contains it.
+inline std::optional<std::string> query_protection(const void* addr) {
+    const uintptr_t a = reinterpret_cast<uintptr_t>(addr);
+    std::ifstream maps("/proc/self/maps");
+    std::string line;
+    while (std::getline(maps, line)) {
+        unsigned long long lo = 0, hi = 0;
+        char perms[8]{};
+        if (std::sscanf(line.c_str(), "%llx-%llx %7s", &lo, &hi, perms) != 3) continue;
+        if (a >= lo && a < hi) return std::string(perms, perms + 3);
+    }
+    return std::nullopt;
+}
+
+// MemAvailable (the kernel's estimate of memory available without swapping), else free pages.
+inline uint64_t avail_phys_bytes() {
+    std::ifstream f("/proc/meminfo");
+    std::string key;
+    uint64_t kib = 0;
+    std::string unit;
+    while (f >> key >> kib) {
+        std::getline(f, unit);
+        if (key == "MemAvailable:") return kib * 1024;
+    }
+    const long pages = sysconf(_SC_AVPHYS_PAGES);
+    return pages > 0 ? uint64_t(pages) * page_size() : 0;
+}
+
+inline std::optional<long long> read_sys_int(const std::string& path) {
+    std::ifstream f(path);
+    long long v = 0;
+    if (!(f >> v)) return std::nullopt;
+    return v;
+}
+
+// "0-3,8,10-11" -> {0, 1, 2, 3, 8, 10, 11}
+inline std::vector<int> parse_cpu_list(const std::string& s) {
+    std::vector<int> out;
+    std::stringstream ss(s);
+    std::string part;
+    while (std::getline(ss, part, ',')) {
+        int lo = 0, hi = 0;
+        const int n = std::sscanf(part.c_str(), "%d-%d", &lo, &hi);
+        if (n == 1) hi = lo;
+        if (n < 1 || lo < 0 || hi < lo || hi >= CPU_SETSIZE) continue;
+        for (int c = lo; c <= hi; ++c) out.push_back(c);
+    }
+    return out;
+}
+inline std::vector<int> read_cpu_list(const std::string& path) {
+    std::ifstream f(path);
+    std::string s;
+    if (!std::getline(f, s)) return {};
+    return parse_cpu_list(s);
+}
+
+inline std::vector<int> online_cpus() {
+    std::vector<int> v = read_cpu_list("/sys/devices/system/cpu/online");
+    if (v.empty()) {
+        const long n = sysconf(_SC_NPROCESSORS_ONLN);
+        for (int c = 0; c < std::min<long>(n, CPU_SETSIZE); ++c) v.push_back(c);
+    }
+    return v;
+}
+
+// The process affinity mask as it was at program start (before any thread pinned itself): the
+// POSIX analogue of GetProcessAffinityMask, which per-thread pinning never narrows.
+inline cpu_set_t capture_startup_affinity() noexcept {
+    cpu_set_t s;
+    CPU_ZERO(&s);
+    if (sched_getaffinity(0, sizeof(s), &s) != 0) {
+        for (int c = 0; c < CPU_SETSIZE; ++c) CPU_SET(c, &s);
+    }
+    return s;
+}
+inline const cpu_set_t kStartupAffinity = capture_startup_affinity();
+
+// One physical core: its logical CPUs inside the process affinity mask (ascending), its online SMT
+// thread count, and a Windows-style EfficiencyClass (0 = slowest class; higher = faster). Hybrid
+// classes come from cpu_capacity (when the kernel exports it) or the Intel hybrid PMU cpu lists
+// (/sys/devices/cpu_core/cpus vs /sys/devices/cpu_atom/cpus); a homogeneous host is class 0 only.
+struct CpuCore {
+    std::vector<int> cpus;
+    size_t threads = 0;
+    uint8_t efficiency_class = 0;
+};
+
+inline std::vector<CpuCore> enumerate_cpu_cores(bool affinity_only) {
+    const std::vector<int> online = online_cpus();
+    std::vector<int> big = read_cpu_list("/sys/devices/cpu_core/cpus");
+    std::vector<int> atom = read_cpu_list("/sys/devices/cpu_atom/cpus");
+    struct Acc {
+        CpuCore core;
+        long long perf = 0;
+        int first = 0;
+    };
+    std::map<std::pair<long long, long long>, Acc> by_core;  // (package, core_id)
+    for (int cpu : online) {
+        const std::string base = std::format("/sys/devices/system/cpu/cpu{}/", cpu);
+        const long long pkg = read_sys_int(base + "topology/physical_package_id").value_or(0);
+        const long long core = read_sys_int(base + "topology/core_id").value_or(cpu);
+        long long perf = read_sys_int(base + "cpu_capacity").value_or(0);
+        if (perf == 0 && !big.empty() && !atom.empty()) perf = std::find(big.begin(), big.end(), cpu) != big.end() ? 2 : 1;
+        auto [it, fresh] = by_core.try_emplace({pkg, core});
+        Acc& a = it->second;
+        if (fresh) a.first = cpu;
+        ++a.core.threads;
+        a.perf = std::max(a.perf, perf);
+        if (!affinity_only || CPU_ISSET(cpu, &kStartupAffinity)) a.core.cpus.push_back(cpu);
+    }
+    std::vector<long long> classes;
+    for (const auto& [k, a] : by_core) classes.push_back(a.perf);
+    std::sort(classes.begin(), classes.end());
+    classes.erase(std::unique(classes.begin(), classes.end()), classes.end());
+    std::vector<Acc> order;
+    for (auto& [k, a] : by_core) order.push_back(std::move(a));
+    std::sort(order.begin(), order.end(), [](const Acc& x, const Acc& y) { return x.first < y.first; });
+    std::vector<CpuCore> out;
+    for (Acc& a : order) {
+        if (a.core.cpus.empty()) continue;
+        std::sort(a.core.cpus.begin(), a.core.cpus.end());
+        const auto rank = std::lower_bound(classes.begin(), classes.end(), a.perf) - classes.begin();
+        a.core.efficiency_class = uint8_t(std::min<ptrdiff_t>(rank, 255));
+        out.push_back(std::move(a.core));
+    }
+    return out;
+}
+
+// Pins the calling thread to one logical CPU; `prev` receives the previous mask.
+inline bool pin_current_thread(int cpu, cpu_set_t* prev) noexcept {
+    if (cpu < 0 || cpu >= CPU_SETSIZE) return false;
+    if (prev && pthread_getaffinity_np(pthread_self(), sizeof(cpu_set_t), prev) != 0) return false;
+    cpu_set_t one;
+    CPU_ZERO(&one);
+    CPU_SET(cpu, &one);
+    if (pthread_setaffinity_np(pthread_self(), sizeof(one), &one) != 0) return false;
+    sched_yield();
+    return sched_getcpu() == cpu;
+}
+inline void restore_thread_affinity(const cpu_set_t& mask) noexcept {
+    pthread_setaffinity_np(pthread_self(), sizeof(mask), &mask);
+}
+#endif
+
+}  // namespace plat
+
+// =====================================================================================
+// invoke_unit -- the one way C++ enters a verified unit
+// =====================================================================================
+// fn is a JOT_MS_ABI function pointer from ExecutableUnit::entry<Fn>(). Windows: the native call.
+// Linux: jot_win64_enter (above) with up to four integer / pointer register arguments.
+template <class Fn, class... Args>
+JOT_FORCEINLINE auto invoke_unit(Fn fn, Args... args) {
+#ifdef _WIN32
+    return fn(args...);
+#else
+    using R = std::invoke_result_t<Fn, Args...>;
+    static_assert(sizeof...(Args) <= 4, "verified units take at most four register arguments");
+    uint64_t a[4] = {};
+    [[maybe_unused]] size_t i = 0;
+    auto bits = [](auto v) -> uint64_t {
+        using T = decltype(v);
+        if constexpr (std::is_same_v<T, std::nullptr_t>) return 0;
+        else if constexpr (std::is_pointer_v<T>) return uint64_t(reinterpret_cast<uintptr_t>(v));
+        else {
+            static_assert(std::is_integral_v<T>, "verified unit arguments are integers or pointers");
+            return uint64_t(v);
+        }
+    };
+    ((a[i++] = bits(args)), ...);
+    uint64_t xmm0 = 0;
+    const uint64_t rax = jot_win64_enter(reinterpret_cast<const void*>(fn), a[0], a[1], a[2], a[3], &xmm0);
+    if constexpr (std::is_void_v<R>) {
+        (void)rax;
+        return;
+    } else if constexpr (std::is_same_v<R, float>) {
+        return std::bit_cast<float>(uint32_t(xmm0));
+    } else if constexpr (std::is_same_v<R, double>) {
+        return std::bit_cast<double>(xmm0);
+    } else {
+        static_assert(std::is_integral_v<R> && !std::is_same_v<R, bool>, "unsupported unit return type");
+        return static_cast<R>(rax);
+    }
+#endif
 }
 
 // =====================================================================================
@@ -167,6 +503,7 @@ public:
             return std::unexpected(std::format("required alignment must be a power of two >= {}", min_required));
         }
 
+#ifdef _WIN32
         SYSTEM_INFO si;
         GetSystemInfo(&si);
         const size_t page = si.dwPageSize;
@@ -194,6 +531,27 @@ public:
             VirtualFree(mem, 0, MEM_RELEASE);
             return std::unexpected(std::string("post-map check failed (protection != RX or bytes differ)"));
         }
+#else
+        const size_t page = plat::page_size();
+        const size_t alloc = std::max<size_t>(1, (code.size() + page - 1) / page) * page;
+        void* mem = mmap(nullptr, alloc, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (mem == MAP_FAILED) return std::unexpected(sys_error("mmap(PROT_READ|PROT_WRITE)"));
+        std::memset(mem, 0xCC, alloc);  // slack after the unit: never reachable (TCB: ends with ret)
+        std::memcpy(mem, code.data(), code.size());
+        if (mprotect(mem, alloc, PROT_READ | PROT_EXEC) != 0) {  // W^X: never PROT_WRITE|PROT_EXEC
+            const std::string err = sys_error("mprotect(PROT_READ|PROT_EXEC)");
+            munmap(mem, alloc);
+            return std::unexpected(err);
+        }
+        __builtin___clear_cache(static_cast<char*>(mem), static_cast<char*>(mem) + code.size());
+        const bool rx = plat::query_protection(mem) == std::optional<std::string>("r-x");
+        const bool same = sha256(std::span<const uint8_t>(static_cast<const uint8_t*>(mem), code.size())) ==
+                          cert.sha256_code;
+        if (!rx || !same) {
+            munmap(mem, alloc);
+            return std::unexpected(std::string("post-map check failed (protection != RX or bytes differ)"));
+        }
+#endif
         ExecutableUnit u;
         u.mem_ = mem;
         u.alloc_ = alloc;
@@ -240,7 +598,11 @@ public:
 
 private:
     void release() noexcept {
+#ifdef _WIN32
         if (mem_) VirtualFree(mem_, 0, MEM_RELEASE);
+#else
+        if (mem_) munmap(mem_, alloc_);
+#endif
         mem_ = nullptr;
     }
     void* mem_ = nullptr;
@@ -278,10 +640,15 @@ public:
             size_ = std::exchange(o.size_, 0);
             used_ = std::exchange(o.used_, 0);
             locked_ = std::exchange(o.locked_, false);
+#ifdef _WIN32
             ws_changed_ = std::exchange(o.ws_changed_, false);
             prev_min_ = o.prev_min_;
             prev_max_ = o.prev_max_;
             prev_flags_ = o.prev_flags_;
+#else
+            region_ = std::exchange(o.region_, nullptr);
+            region_bytes_ = std::exchange(o.region_bytes_, 0);
+#endif
             avail_phys_ = o.avail_phys_;
             quota_ = o.quota_;
         }
@@ -289,6 +656,37 @@ public:
     }
     ~LockedArena() { release(); }
 
+#ifndef _WIN32
+    // Linux: [PROT_NONE guard page | size() bytes RW | PROT_NONE guard page], madvise(MADV_WILLNEED),
+    // pre-faulted, then mlock() on a best-effort basis: RLIMIT_MEMLOCK (8 MiB on Colab) makes mlock of
+    // a larger arena fail with ENOMEM / EPERM, in which case the arena stays usable with locked() == false.
+    static std::expected<LockedArena, std::string> create(size_t bytes) {
+        const uint64_t avail = plat::avail_phys_bytes();
+        if (avail == 0) return std::unexpected(std::string("cannot read available physical memory (/proc/meminfo)"));
+        const uint64_t half = avail / 2;
+        const uint64_t keep_os = avail > kOsReserve ? avail - kOsReserve : 0;
+        const uint64_t quota = std::min(half, keep_os);
+        if (bytes == 0 || bytes > quota) {
+            return std::unexpected(std::format("arena of {} bytes exceeds safe lock quota {} (avail phys {})", bytes,
+                                               quota, avail));
+        }
+        LockedArena a;
+        a.avail_phys_ = avail;
+        a.quota_ = quota;
+        const size_t page = plat::page_size();
+        a.size_ = (bytes + page - 1) / page * page;
+        a.region_bytes_ = a.size_ + 2 * page;
+        void* region = mmap(nullptr, a.region_bytes_, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+        if (region == MAP_FAILED) return std::unexpected(sys_error("mmap(arena)"));
+        a.region_ = region;
+        a.base_ = static_cast<uint8_t*>(region) + page;
+        if (mprotect(a.base_, a.size_, PROT_READ | PROT_WRITE) != 0) return std::unexpected(sys_error("mprotect(arena)"));
+        madvise(a.base_, a.size_, MADV_WILLNEED);  // advisory only
+        std::memset(a.base_, 0, a.size_);           // pre-fault every page
+        a.locked_ = mlock(a.base_, a.size_) == 0;
+        return a;
+    }
+#else
     static std::expected<LockedArena, std::string> create(size_t bytes) {
         MEMORYSTATUSEX ms{};
         ms.dwLength = sizeof(ms);
@@ -328,6 +726,7 @@ public:
         a.locked_ = true;
         return a;
     }
+#endif
 
     // Bump allocation (64B aligned by default). Returns nullptr when exhausted or invalid.
     template <class T>
@@ -348,6 +747,7 @@ public:
     uint64_t quota() const noexcept { return quota_; }
 
 private:
+#ifdef _WIN32
     void release() noexcept {
         if (base_) {
             if (locked_) VirtualUnlock(base_, size_);
@@ -358,13 +758,30 @@ private:
         locked_ = false;
         ws_changed_ = false;
     }
+#else
+    void release() noexcept {
+        if (region_) {
+            if (locked_) munlock(base_, size_);
+            munmap(region_, region_bytes_);
+        }
+        region_ = nullptr;
+        region_bytes_ = 0;
+        base_ = nullptr;
+        locked_ = false;
+    }
+#endif
     void* base_ = nullptr;
     size_t size_ = 0;
     size_t used_ = 0;
     bool locked_ = false;
+#ifdef _WIN32
     bool ws_changed_ = false;
     SIZE_T prev_min_ = 0, prev_max_ = 0;
     DWORD prev_flags_ = 0;
+#else
+    void* region_ = nullptr;  // guard page + arena + guard page
+    size_t region_bytes_ = 0;
+#endif
     uint64_t avail_phys_ = 0, quota_ = 0;
 };
 
@@ -397,7 +814,12 @@ public:
     PcorePinGuard& operator=(PcorePinGuard&& o) noexcept {
         if (this != &o) {
             restore();
+#ifdef _WIN32
             prev_mask_ = std::exchange(o.prev_mask_, 0);
+#else
+            prev_mask_ = o.prev_mask_;
+            has_prev_ = std::exchange(o.has_prev_, false);
+#endif
             logical_ = o.logical_;
             efficiency_class_ = o.efficiency_class_;
             hybrid_ = o.hybrid_;
@@ -409,6 +831,38 @@ public:
     }
     ~PcorePinGuard() { restore(); }
 
+#ifndef _WIN32
+    // Linux: physical cores from /sys/devices/system/cpu/cpu*/topology (package, core_id) inside the
+    // startup process affinity mask; the highest-numbered core of the highest efficiency class, pinned
+    // on its lowest logical CPU (its SMT siblings stay idle).
+    static std::expected<PcorePinGuard, std::string> pin() {
+        const std::vector<plat::CpuCore> cores = plat::enumerate_cpu_cores(true);
+        if (cores.empty()) return std::unexpected(std::string("no usable processor cores in the process affinity mask"));
+        uint8_t max_eff = 0;
+        for (const plat::CpuCore& c : cores) max_eff = std::max(max_eff, c.efficiency_class);
+        PcorePinGuard g;
+        g.hybrid_ = max_eff > 0;
+        for (const plat::CpuCore& c : cores) (c.efficiency_class == max_eff ? g.pcores_ : g.ecores_)++;
+        if (!g.hybrid_) g.ecores_ = 0;
+        const plat::CpuCore* best = nullptr;
+        for (const plat::CpuCore& c : cores) {
+            if (c.efficiency_class == max_eff && (!best || c.cpus.back() > best->cpus.back())) best = &c;
+        }
+        if (!best) return std::unexpected(std::string("no usable processor core found"));
+        const int idx = best->cpus.front();
+        if (pthread_getaffinity_np(pthread_self(), sizeof(g.prev_mask_), &g.prev_mask_) != 0) {
+            return std::unexpected(std::string("pthread_getaffinity_np failed"));
+        }
+        g.has_prev_ = true;  // from here on, g's destructor restores the previous mask (also on failure)
+        if (!plat::pin_current_thread(idx, nullptr)) {
+            return std::unexpected(std::format("pinning did not take effect (on cpu {}, wanted {})", sched_getcpu(), idx));
+        }
+        g.logical_ = idx;
+        g.efficiency_class_ = best->efficiency_class;
+        g.smt_ = best->threads > 1;
+        return g;
+    }
+#else
     static std::expected<PcorePinGuard, std::string> pin() {
         DWORD len = 0;
         GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &len);
@@ -469,6 +923,7 @@ public:
         }
         return g;
     }
+#endif
 
     int logical_processor() const noexcept { return logical_; }
     int efficiency_class() const noexcept { return efficiency_class_; }
@@ -478,11 +933,20 @@ public:
     bool smt() const noexcept { return smt_; }
 
 private:
+#ifdef _WIN32
     void restore() noexcept {
         if (prev_mask_) SetThreadAffinityMask(GetCurrentThread(), prev_mask_);
         prev_mask_ = 0;
     }
     DWORD_PTR prev_mask_ = 0;
+#else
+    void restore() noexcept {
+        if (has_prev_) plat::restore_thread_affinity(prev_mask_);
+        has_prev_ = false;
+    }
+    cpu_set_t prev_mask_{};
+    bool has_prev_ = false;
+#endif
     int logical_ = -1;
     int efficiency_class_ = 0;
     bool hybrid_ = false;
@@ -493,9 +957,9 @@ private:
 // =====================================================================================
 // Verified FFI ingress gates
 // =====================================================================================
-using DotRawFn = float (*)(uint64_t, const float*, const float*, const abi::JotRodata*);
-using FilterRawFn = uint64_t (*)(uint64_t, const float*, float*, const abi::FilterCtx*);
-using ProbeFn = uint64_t (*)(uint64_t, uint64_t);
+using DotRawFn = float (JOT_MS_ABI*)(uint64_t, const float*, const float*, const abi::JotRodata*);
+using FilterRawFn = uint64_t (JOT_MS_ABI*)(uint64_t, const float*, float*, const abi::FilterCtx*);
+using ProbeFn = uint64_t (JOT_MS_ABI*)(uint64_t, uint64_t);
 
 namespace ffi_detail {
 
@@ -539,7 +1003,7 @@ inline std::expected<float, std::string> ffi_call_dot_f32(const ExecutableUnit& 
         if (!ffi_detail::disjoint(A, B, N)) return std::unexpected(std::string("ffi.ingress_gate: region.disjoint(A, B) violated"));
     }
     _mm_lfence();  // no speculative entry into the kernel with unchecked arguments
-    return u.entry<DotRawFn>()(N, A, B, &abi::kRodata);
+    return invoke_unit(u.entry<DotRawFn>(), N, A, B, &abi::kRodata);
 }
 
 // uint64_t branchless_filter_gt_f32(uint64_t N, const float* A, float* out, float thr)
@@ -559,7 +1023,7 @@ inline std::expected<uint64_t, std::string> ffi_call_filter_gt_f32(const Executa
     }
     const abi::FilterCtx ctx{thr, 0u, &abi::kRodata};
     _mm_lfence();
-    return u.entry<FilterRawFn>()(N, A, out, &ctx);
+    return invoke_unit(u.entry<FilterRawFn>(), N, A, out, &ctx);
 }
 
 // =====================================================================================
@@ -568,9 +1032,9 @@ inline std::expected<uint64_t, std::string> ffi_call_filter_gt_f32(const Executa
 // rcx, rdx, r8 carry the first @axiom parameters bound by abi.reg_graph in(...); r9 = &ctx.
 // Every parameter is also mirrored in the KernelCtx (signature order) so the generic
 // compiler can rematerialize instead of spilling; the context is immutable to the unit.
-using AxpyRawFn = void (*)(uint64_t, const float*, float*, const abi::KernelCtx*);
-using ClampSumRawFn = float (*)(uint64_t, const float*, const void*, const abi::KernelCtx*);
-using SpmvRawFn = void (*)(uint64_t, const uint32_t*, const uint32_t*, const abi::KernelCtx*);
+using AxpyRawFn = void (JOT_MS_ABI*)(uint64_t, const float*, float*, const abi::KernelCtx*);
+using ClampSumRawFn = float (JOT_MS_ABI*)(uint64_t, const float*, const void*, const abi::KernelCtx*);
+using SpmvRawFn = void (JOT_MS_ABI*)(uint64_t, const uint32_t*, const uint32_t*, const abi::KernelCtx*);
 
 namespace ffi_detail {
 
@@ -601,7 +1065,7 @@ inline std::expected<void, std::string> ffi_call_axpy_f32(const ExecutableUnit& 
     }
     const abi::KernelCtx ctx{&abi::kRodata, {N, ffi_detail::ptr_bits(X), ffi_detail::ptr_bits(Y), ffi_detail::f32_bits(alpha)}};
     _mm_lfence();
-    u.entry<AxpyRawFn>()(N, X, Y, &ctx);
+    invoke_unit(u.entry<AxpyRawFn>(), N, X, Y, &ctx);
     return {};
 }
 
@@ -619,7 +1083,7 @@ inline std::expected<float, std::string> ffi_call_clamp_sum_f32(const Executable
     }
     const abi::KernelCtx ctx{&abi::kRodata, {N, ffi_detail::ptr_bits(A), ffi_detail::f32_bits(lo), ffi_detail::f32_bits(hi)}};
     _mm_lfence();
-    return u.entry<ClampSumRawFn>()(N, A, nullptr, &ctx);
+    return invoke_unit(u.entry<ClampSumRawFn>(), N, A, nullptr, &ctx);
 }
 
 // =====================================================================================
@@ -692,8 +1156,14 @@ public:
         const uint64_t off_ci = align64(rp_bytes), off_v = off_ci + align64(ci_bytes);
         const uint64_t total = std::max<uint64_t>(off_v + align64(v_bytes), 64);
         SealedCsrMatrix m;
+#ifdef _WIN32
         m.mem_ = VirtualAlloc(nullptr, size_t(total), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
         if (!m.mem_) return std::unexpected(win32_error("csr.seal: VirtualAlloc"));
+#else
+        void* mem = mmap(nullptr, size_t(total), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (mem == MAP_FAILED) return std::unexpected(sys_error("csr.seal: mmap"));
+        m.mem_ = mem;
+#endif
         m.bytes_ = size_t(total);
         auto* base = static_cast<uint8_t*>(m.mem_);
         auto* rp = reinterpret_cast<uint32_t*>(base);
@@ -715,8 +1185,12 @@ public:
         for (uint64_t k = 0; k < nnz_claim; ++k) {
             if (ci[k] >= ncols) return bad(std::format("col_idx[{}] = {} >= NCols = {} (index<X> domain)", k, ci[k], ncols));
         }
+#ifdef _WIN32
         DWORD old = 0;
         if (!VirtualProtect(m.mem_, m.bytes_, PAGE_READONLY, &old)) return std::unexpected(win32_error("csr.seal: VirtualProtect(PAGE_READONLY)"));
+#else
+        if (mprotect(m.mem_, m.bytes_, PROT_READ) != 0) return std::unexpected(sys_error("csr.seal: mprotect(PROT_READ)"));
+#endif
         m.nrows_ = nrows;
         m.ncols_ = ncols;
         m.nnz_ = nnz_claim;
@@ -751,7 +1225,11 @@ private:
         return h.finish();
     }
     void release() noexcept {
+#ifdef _WIN32
         if (mem_) VirtualFree(mem_, 0, MEM_RELEASE);
+#else
+        if (mem_) munmap(mem_, bytes_);
+#endif
         mem_ = nullptr;
     }
     void* mem_ = nullptr;
@@ -791,14 +1269,14 @@ inline std::expected<void, std::string> ffi_call_spmv_csr_f32(const ExecutableUn
                              {nrows, ffi_detail::ptr_bits(A.row_ptr()), ffi_detail::ptr_bits(A.col_idx()),
                               ffi_detail::ptr_bits(A.val()), ffi_detail::ptr_bits(X), ffi_detail::ptr_bits(Y)}};
     _mm_lfence();
-    u.entry<SpmvRawFn>()(nrows, A.row_ptr(), A.col_idx(), &ctx);
+    invoke_unit(u.entry<SpmvRawFn>(), nrows, A.row_ptr(), A.col_idx(), &ctx);
     return {};
 }
 
 // =====================================================================================
 // Phase 1.2: register-tiled gemm_f32 (6x16 micro-kernel + packed L1/L2 blocking)
 // =====================================================================================
-using GemmMicroRawFn = void (*)(const abi::GemmMicroCtx*);
+using GemmMicroRawFn = void (JOT_MS_ABI*)(const abi::GemmMicroCtx*);
 
 // Reusable 64B-aligned packing buffers (MR = 6 A micro-panels, NR = 16 B micro-panels). A
 // benchmark loop that passes the same workspace pays allocation / first-touch page faults once.
@@ -813,14 +1291,14 @@ public:
         if (a_floats > a_cap_) {
             float* p = alloc(a_floats);
             if (!p) return false;
-            _aligned_free(a_);
+            plat::aligned_free(a_);
             a_ = p;
             a_cap_ = a_floats;
         }
         if (b_floats > b_cap_) {
             float* p = alloc(b_floats);
             if (!p) return false;
-            _aligned_free(b_);
+            plat::aligned_free(b_);
             b_ = p;
             b_cap_ = b_floats;
         }
@@ -834,13 +1312,13 @@ public:
 private:
     static float* alloc(size_t n) {
         if (n == 0 || n > (SIZE_MAX - 64) / sizeof(float)) return nullptr;
-        auto* p = static_cast<float*>(_aligned_malloc(n * sizeof(float), 64));
+        auto* p = static_cast<float*>(plat::aligned_malloc(n * sizeof(float), 64));
         if (p) std::memset(p, 0, n * sizeof(float));  // first touch now, never inside a timed call
         return p;
     }
     void release() noexcept {
-        _aligned_free(a_);
-        _aligned_free(b_);
+        plat::aligned_free(a_);
+        plat::aligned_free(b_);
         a_ = b_ = nullptr;
         a_cap_ = b_cap_ = 0;
     }
@@ -934,7 +1412,7 @@ inline std::expected<void, std::string> ffi_call_gemm_micro_6x16_f32(const Execu
         return std::unexpected(std::string("ffi.ingress_gate: C_tile overlaps A_panel / B_panel (region.disjoint)"));
     }
     _mm_lfence();
-    u.entry<GemmMicroRawFn>()(&ctx);
+    invoke_unit(u.entry<GemmMicroRawFn>(), &ctx);
     return {};
 }
 
@@ -1081,7 +1559,7 @@ inline std::expected<void, std::string> ffi_call_gemm_f32(const ExecutableUnit& 
                         if (direct) {
                             ctx.C_tile = ct;
                             ctx.ldc_bytes = uint64_t(ldc) * 4;
-                            kernel(&ctx);
+                            invoke_unit(kernel, &ctx);
                             continue;
                         }
                         // Edge / misaligned tile: run on the aligned stack tile, touch only the valid window of C.
@@ -1092,7 +1570,7 @@ inline std::expected<void, std::string> ffi_call_gemm_f32(const ExecutableUnit& 
                         }
                         ctx.C_tile = edge_c;
                         ctx.ldc_bytes = 64;
-                        kernel(&ctx);
+                        invoke_unit(kernel, &ctx);
                         for (size_t i = 0; i < m_rem; ++i) std::memcpy(ct + i * ldc, edge_c + i * 16, n_rem * sizeof(float));
                     }
                 }
@@ -1215,6 +1693,26 @@ public:
     }
 
     // Measures TSC ticks per QPC second over ~`ms` milliseconds.
+#ifndef _WIN32
+    // Linux: TSC ticks per CLOCK_MONOTONIC_RAW second (raw hardware clock, no NTP slewing).
+    static double measure_tsc_ghz(int ms) {
+        auto now_ns = [] {
+            timespec ts{};
+            clock_gettime(CLOCK_MONOTONIC_RAW, &ts);
+            return int64_t(ts.tv_sec) * 1000000000 + ts.tv_nsec;
+        };
+        unsigned aux = 0;
+        const int64_t q0 = now_ns();
+        const uint64_t t0 = begin(aux);
+        const int64_t target = int64_t(ms) * 1000000;
+        int64_t q1 = q0;
+        do {
+            q1 = now_ns();
+        } while (q1 - q0 < target);
+        const uint64_t t1 = end(aux);
+        return double(t1 - t0) / double(q1 - q0);
+    }
+#else
     static double measure_tsc_ghz(int ms) {
         LARGE_INTEGER f, q0, q1;
         QueryPerformanceFrequency(&f);
@@ -1229,6 +1727,7 @@ public:
         const double secs = double(q1.QuadPart - q0.QuadPart) / double(f.QuadPart);
         return double(t1 - t0) / secs / 1e9;
     }
+#endif
 
 private:
     void calibrate() {
@@ -1309,10 +1808,10 @@ struct GenericResult {
 
 namespace ffi_detail {
 
-using GenericVoidFn = void (*)(uint64_t, uint64_t, uint64_t, const void*);
-using GenericGprFn = uint64_t (*)(uint64_t, uint64_t, uint64_t, const void*);
-using GenericF32Fn = float (*)(uint64_t, uint64_t, uint64_t, const void*);
-using GenericF64Fn = double (*)(uint64_t, uint64_t, uint64_t, const void*);
+using GenericVoidFn = void (JOT_MS_ABI*)(uint64_t, uint64_t, uint64_t, const void*);
+using GenericGprFn = uint64_t (JOT_MS_ABI*)(uint64_t, uint64_t, uint64_t, const void*);
+using GenericF32Fn = float (JOT_MS_ABI*)(uint64_t, uint64_t, uint64_t, const void*);
+using GenericF64Fn = double (JOT_MS_ABI*)(uint64_t, uint64_t, uint64_t, const void*);
 
 // Evaluates a region length expression: a '+'-sum of terms, each a '*'-product of canonical decimal literals
 // and unsigned / non-negative integer parameters, precompiled once per authenticated contract (ContractPlan).
@@ -1544,13 +2043,13 @@ inline std::expected<GenericResult, std::string> ffi_call_wave_generic(const Exe
     GenericResult out;
     _mm_lfence();  // no speculative entry into the unit with unchecked arguments
     if (ret_void) {
-        unit.entry<GenericVoidFn>()(reg[0], reg[1], reg[2], r9);
+        invoke_unit(unit.entry<GenericVoidFn>(), reg[0], reg[1], reg[2], r9);
     } else if (*ret_scalar == ScalarTy::F32) {
-        out.xmm0_bits = uint64_t(std::bit_cast<uint32_t>(unit.entry<GenericF32Fn>()(reg[0], reg[1], reg[2], r9)));
+        out.xmm0_bits = uint64_t(std::bit_cast<uint32_t>(invoke_unit(unit.entry<GenericF32Fn>(), reg[0], reg[1], reg[2], r9)));
     } else if (*ret_scalar == ScalarTy::F64) {
-        out.xmm0_bits = std::bit_cast<uint64_t>(unit.entry<GenericF64Fn>()(reg[0], reg[1], reg[2], r9));
+        out.xmm0_bits = std::bit_cast<uint64_t>(invoke_unit(unit.entry<GenericF64Fn>(), reg[0], reg[1], reg[2], r9));
     } else {
-        out.gpr_bits = normalize_gpr(unit.entry<GenericGprFn>()(reg[0], reg[1], reg[2], r9), *ret_scalar);
+        out.gpr_bits = normalize_gpr(invoke_unit(unit.entry<GenericGprFn>(), reg[0], reg[1], reg[2], r9), *ret_scalar);
     }
 
     // ---- 6. egress: a Higham gamma_f32 / gamma_f64 relative-error postcondition holds only inside
@@ -1613,7 +2112,7 @@ public:
         for (int r = 0; r < 9; ++r) {
             unsigned a0 = 0, a1 = 0;
             const uint64_t t0 = CycleTimer::begin(a0);
-            sink = sink + fn(kIters, 1);
+            sink = sink + invoke_unit(fn, kIters, uint64_t{1});
             const uint64_t t1 = CycleTimer::end(a1);
             if (a0 != a1) continue;
             const double ns = double(t1 - t0) / timer_.tsc_ghz();

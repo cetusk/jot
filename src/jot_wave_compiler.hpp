@@ -1019,7 +1019,7 @@ private:
         std::string affine, terminates;
         bool yielded = false;
         K kind = K::For;
-        std::vector<Ty> ytys;             // wave.yield operand types (exact)
+        std::vector<Ty> ytys{};             // wave.yield operand types (exact)
         bool cond_seen = false;           // wave.while: wave.cond(%b) parsed
         std::vector<int>* after = nullptr;  // wave.while: statements after wave.cond go here
     };
@@ -2096,7 +2096,7 @@ struct MInst {
     std::array<int, 3> u{-1, -1, -1};
     int clob = -1;     // additionally overwritten (vgatherdps mask)
     bool has_mem = false;
-    MMem m;
+    MMem m{};
     int64_t imm = 0;
     uint8_t sub = 0;   // ALU digit / VEX opcode / condition
     bool l = true;     // VEX.L / 64-bit operand size for GPR ops
@@ -2105,9 +2105,9 @@ struct MInst {
     int loop = -1;
     bool align = false;
     int tag = -1;      // loop record: Label (start) / back-edge Jcc (end)
-    std::vector<int> defs_extra;  // Entry: fixed parameter registers
+    std::vector<int> defs_extra{};  // Entry: fixed parameter registers
     bool dbl = false;  // f64 / v<4,f64> form (pd / sd) of an FP instruction
-    std::vector<int> ex;  // Phase 2.2: additional uses (call.direct argument registers)
+    std::vector<int> ex{};  // Phase 2.2: additional uses (call.direct argument registers)
 };
 
 struct MLoop {

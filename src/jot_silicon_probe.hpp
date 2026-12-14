@@ -5,6 +5,8 @@
 //                                 (leaf 4 on Intel, leaf 0x8000001D on AMD), XCR0 via _xgetbv(0)
 //   * Win32                       GetLogicalProcessorInformationEx(RelationProcessorCore):
 //                                 hybrid P-core / E-core / logical CPU counts
+//     (Linux)                     /sys/devices/system/cpu/cpu*/topology: physical cores per
+//                                 (package, core_id), online logical CPUs, hybrid classes
 //   * TCB-verified micro-kernels  probe_add_chain, probe_fma_latency, probe_fma_throughput
 //                                 (abi.spill_frame) and probe_load_bw, each emitted by the
 //                                 untrusted encoder, certified by verify_machine_code() and mapped
@@ -110,7 +112,7 @@ namespace probe_detail {
 
 inline std::string cpu_vendor() {
     int r[4]{};
-    __cpuid(r, 0);
+    plat::cpuid(r, 0);
     char v[13]{};
     std::memcpy(v + 0, &r[1], 4);  // ebx
     std::memcpy(v + 4, &r[3], 4);  // edx
@@ -120,11 +122,11 @@ inline std::string cpu_vendor() {
 
 inline std::string cpu_brand_string() {
     int r[4]{};
-    __cpuid(r, int(0x80000000u));
+    plat::cpuid(r, int(0x80000000u));
     if (static_cast<unsigned>(r[0]) < 0x80000004u) return "unknown";
     char brand[49]{};
     for (int i = 0; i < 3; ++i) {
-        __cpuid(r, int(0x80000002u + unsigned(i)));
+        plat::cpuid(r, int(0x80000002u + unsigned(i)));
         std::memcpy(brand + 16 * i, r, 16);
     }
     std::string s(brand);
@@ -139,7 +141,7 @@ inline bool read_cache_leaf(unsigned leaf, SiliconPhysicsProfile& p) {
     bool any = false;
     for (int sub = 0; sub < 32; ++sub) {
         int r[4]{};
-        __cpuidex(r, int(leaf), sub);
+        plat::cpuidex(r, int(leaf), sub);
         const uint32_t eax = uint32_t(r[0]), ebx = uint32_t(r[1]), ecx = uint32_t(r[2]);
         const uint32_t type = eax & 0x1Fu;
         if (type == 0) break;
@@ -169,15 +171,15 @@ inline bool read_cache_leaf(unsigned leaf, SiliconPhysicsProfile& p) {
 
 inline void read_isa(SiliconPhysicsProfile& p) {
     int r[4]{};
-    __cpuid(r, 0);
+    plat::cpuid(r, 0);
     const int max_leaf = r[0];
-    __cpuid(r, 1);
+    plat::cpuid(r, 1);
     const uint32_t ecx1 = uint32_t(r[2]);
     p.fma3 = (ecx1 >> 12) & 1u;
     const bool osxsave = (ecx1 >> 27) & 1u;
     const bool avx = (ecx1 >> 28) & 1u;
     if (max_leaf >= 7) {
-        __cpuidex(r, 7, 0);
+        plat::cpuidex(r, 7, 0);
         const uint32_t ebx7 = uint32_t(r[1]);
         p.bmi1 = (ebx7 >> 3) & 1u;
         p.avx2 = (ebx7 >> 5) & 1u;
@@ -185,13 +187,29 @@ inline void read_isa(SiliconPhysicsProfile& p) {
         p.avx512f_hw = (ebx7 >> 16) & 1u;
     }
     if (osxsave) {
-        p.xcr0 = _xgetbv(0);
+        p.xcr0 = plat::xgetbv0();
         p.ymm_os_enabled = avx && (p.xcr0 & 0x6u) == 0x6u;
         p.avx512_os_enabled = p.avx512f_hw && (p.xcr0 & 0xE6u) == 0xE6u;
     }
 }
 
 // Topology over ALL processor groups: cores per EfficiencyClass, logical CPU count.
+#ifndef _WIN32
+inline void read_topology(SiliconPhysicsProfile& p) {
+    const std::vector<plat::CpuCore> cores = plat::enumerate_cpu_cores(false);
+    if (cores.empty()) return;
+    uint8_t max_eff = 0;
+    int logical = 0;
+    for (const plat::CpuCore& c : cores) {
+        max_eff = std::max(max_eff, c.efficiency_class);
+        logical += int(c.threads);
+    }
+    p.hybrid = max_eff > 0;
+    p.p_cores = int(std::count_if(cores.begin(), cores.end(), [&](const plat::CpuCore& c) { return c.efficiency_class == max_eff; }));
+    p.e_cores = p.hybrid ? int(cores.size()) - p.p_cores : 0;
+    p.logical_cpus = logical;
+}
+#else
 inline void read_topology(SiliconPhysicsProfile& p) {
     DWORD len = 0;
     GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &len);
@@ -219,6 +237,7 @@ inline void read_topology(SiliconPhysicsProfile& p) {
     p.e_cores = p.hybrid ? int(eff.size()) - p.p_cores : 0;
     p.logical_cpus = logical;
 }
+#endif
 
 inline size_t clamp_mult(double v, size_t mult, size_t lo, size_t hi) {
     size_t x = v <= 0 ? 0 : size_t(std::floor(v));
@@ -226,8 +245,8 @@ inline size_t clamp_mult(double v, size_t mult, size_t lo, size_t hi) {
     return std::clamp(x, lo, hi);
 }
 
-using FmaProbeFn = float (*)(uint64_t);
-using LoadBwFn = float (*)(const float*, uint64_t, uint64_t);
+using FmaProbeFn = float (JOT_MS_ABI*)(uint64_t);
+using LoadBwFn = float (JOT_MS_ABI*)(const float*, uint64_t, uint64_t);
 
 // Emits, certifies (verify_machine_code under the unit's frame policy) and W^X-maps one probe.
 inline std::expected<ExecutableUnit, std::string> load_probe(const CompiledKernel& k, bool spill_frame, SiliconPhysicsProfile& p) {
@@ -273,7 +292,7 @@ inline void avx_warmup(FmaProbeFn thr, const CycleTimer& t, double us) {
     const uint64_t w0 = CycleTimer::begin(aux);
     volatile float sink = 0;
     do {
-        sink = sink + thr(1u << 10);
+        sink = sink + invoke_unit(thr, uint64_t{1} << 10);
     } while (CycleTimer::end(aux) - w0 < ticks);
 }
 
@@ -331,9 +350,9 @@ inline std::expected<SiliconPhysicsProfile, std::string> probe_silicon(const Pro
     p.pinned_efficiency_class = pin->efficiency_class();
 
     int r[4]{};
-    __cpuid(r, 0);
+    plat::cpuid(r, 0);
     const bool intel_leaf4 = r[0] >= 4 && read_cache_leaf(4, p);
-    __cpuid(r, int(0x80000000u));
+    plat::cpuid(r, int(0x80000000u));
     const bool amd_leaf = !intel_leaf4 && static_cast<unsigned>(r[0]) >= 0x8000001Du && read_cache_leaf(0x8000001Du, p);
     if (intel_leaf4) {
         p.cache_leaf = "cpuid.4";
@@ -377,9 +396,9 @@ inline std::expected<SiliconPhysicsProfile, std::string> probe_silicon(const Pro
     avx_warmup(thr_fn, T, 2000.0);
     std::vector<double> ghz, lat, thr;
     for (int round = 0; round < 15; ++round) {
-        const double t_add = time_once([&] { sink_u = sink_u + add_fn(kAddIters, 1); }, T);
-        const double t_lat = time_once([&] { sink_f = sink_f + lat_fn(kLatIters); }, T);
-        const double t_thr = time_once([&] { sink_f = sink_f + thr_fn(kThrIters); }, T);
+        const double t_add = time_once([&] { sink_u = sink_u + invoke_unit(add_fn, kAddIters, uint64_t{1}); }, T);
+        const double t_lat = time_once([&] { sink_f = sink_f + invoke_unit(lat_fn, kLatIters); }, T);
+        const double t_thr = time_once([&] { sink_f = sink_f + invoke_unit(thr_fn, kThrIters); }, T);
         if (t_add <= 0 || t_lat <= 0 || t_thr <= 0) continue;
         const double ticks_per_cyc = t_add / double(32 * kAddIters);  // TSC ticks per core cycle
         ghz.push_back(T.tsc_ghz() / ticks_per_cyc);
@@ -410,7 +429,7 @@ inline std::expected<SiliconPhysicsProfile, std::string> probe_silicon(const Pro
             }
         }
         if (!buf) {
-            heap = static_cast<float*>(_aligned_malloc(kMax, 64));
+            heap = static_cast<float*>(plat::aligned_malloc(kMax, 64));
             if (!heap) return std::unexpected(std::string("load sweep: buffer allocation failed"));
             for (uint64_t i = 0; i < kMax / 4; ++i) heap[i] = 1.0f;
             buf = heap;
@@ -418,7 +437,7 @@ inline std::expected<SiliconPhysicsProfile, std::string> probe_silicon(const Pro
         for (uint64_t bytes : kSizes) {
             const uint64_t reps = std::max<uint64_t>(1, (4u << 20) / bytes);  // >= 4 MiB loaded per sample
             const size_t samples = bytes >= (8u << 20) ? 15 : 41;
-            const TimingStats st = T.measure([&] { sink_f = sink_f + bw_fn(buf, bytes, reps); }, samples, 3);
+            const TimingStats st = T.measure([&] { sink_f = sink_f + invoke_unit(bw_fn, buf, bytes, reps); }, samples, 3);
             LoadBwPoint pt;
             pt.bytes = bytes;
             const double loaded = double(bytes / 128 * 128) * double(reps);
@@ -427,7 +446,7 @@ inline std::expected<SiliconPhysicsProfile, std::string> probe_silicon(const Pro
             pt.gb_per_s = loaded / (ticks / T.tsc_ghz());
             p.load_bw_sweep.push_back(pt);
         }
-        _aligned_free(heap);
+        plat::aligned_free(heap);
         // Summary: the largest sweep point that fits comfortably (<= 1/2) in each level.
         auto pick = [&](uint64_t lo_excl, uint64_t hi_incl) -> const LoadBwPoint* {
             const LoadBwPoint* best = nullptr;
