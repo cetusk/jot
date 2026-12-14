@@ -33,6 +33,7 @@
 #include <unistd.h>
 #endif
 
+#include <algorithm>
 #include <atomic>
 #include <concepts>
 #include <cstddef>
@@ -42,6 +43,7 @@
 #include <format>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <string>
 #include <type_traits>
@@ -107,21 +109,110 @@ private:
 
 namespace arena_detail {
 
-// Process-wide live state of every arena: whether it is alive and which generations are active
-// (the root generation plus the stack of entered, not yet exited scopes).
+// One bump allocation of an arena: [off, off + va_bytes) is its reserved VA slot (no other allocation ever
+// overlaps it), [off, off + live_bytes) the committed, zero-initialized-then-live prefix (monotonic: grows
+// with grow_slice, never shrinks while the allocation exists), gen the generation it is bound to.
+struct AllocRecord {
+    size_t off = 0;
+    size_t va_bytes = 0;
+    size_t live_bytes = 0;
+    uint64_t gen = 0;
+};
+
+// Trusted view of an arena-backed region: available reserved VA bytes from the region's first byte to the
+// end of the allocation slot that holds it.
+struct RegionGrant {
+    size_t va_available = 0;
+};
+
+// Process-wide live state of every arena: whether it is alive, which generations are active (the root
+// generation plus the stack of entered, not yet exited scopes), its VA reservation [base, base + reserve)
+// and every live allocation slot (sorted by offset: the bump cursor is monotonic between scope rewinds).
 struct LiveArenaState {
     bool alive = false;
     std::vector<uint64_t> active_generations;
+    uintptr_t base = 0;
+    size_t reserve = 0;
+    std::vector<AllocRecord> allocs;
+
+    // The allocation slot bound to `gen` whose reserved VA holds offset `off` (an empty slot holds only its own
+    // offset; several empty slots may share one offset with the next slot); nullptr: none.
+    AllocRecord* slot_at(size_t off, uint64_t gen) noexcept {
+        auto it = std::upper_bound(allocs.begin(), allocs.end(), off, [](size_t o, const AllocRecord& r) { return o < r.off; });
+        while (it != allocs.begin()) {
+            --it;
+            const bool holds = off - it->off < it->va_bytes || off == it->off;
+            if (!holds) return nullptr;
+            if (it->gen == gen) return &*it;
+            if (it->off != off) return nullptr;
+        }
+        return nullptr;
+    }
 };
 
 class Registry {
 public:
-    void add_arena(uint64_t id, uint64_t root_gen) {
+    void add_arena(uint64_t id, uint64_t root_gen, uintptr_t base, size_t reserve) {
         std::lock_guard<std::mutex> lock(mu_);
         LiveArenaState& s = arenas_[id];
         s.alive = true;
         s.active_generations.assign(1, root_gen);
+        s.base = base;
+        s.reserve = reserve;
+        s.allocs.clear();
         gen_owner_[root_gen] = id;
+    }
+    // Records a new allocation slot (its offset is >= every recorded slot's end). May throw (bad_alloc).
+    void add_alloc(uint64_t id, const AllocRecord& r) {
+        std::lock_guard<std::mutex> lock(mu_);
+        auto it = arenas_.find(id);
+        if (it == arenas_.end() || !it->second.alive) return;
+        it->second.allocs.push_back(r);
+    }
+    // Drops every allocation slot at or above the rewound bump cursor `watermark`.
+    void release_allocs(uint64_t id, size_t watermark) noexcept {
+        std::lock_guard<std::mutex> lock(mu_);
+        auto it = arenas_.find(id);
+        if (it == arenas_.end()) return;
+        auto& v = it->second.allocs;
+        while (!v.empty() && v.back().off >= watermark) v.pop_back();
+    }
+    // The allocation slot that starts exactly at `off` and is bound to `gen` (copied out; false: none).
+    bool alloc_at(uint64_t id, size_t off, uint64_t gen, AllocRecord& out) {
+        std::lock_guard<std::mutex> lock(mu_);
+        auto it = arenas_.find(id);
+        if (it == arenas_.end() || !it->second.alive) return false;
+        const AllocRecord* r = it->second.slot_at(off, gen);
+        if (r == nullptr || r->off != off) return false;
+        out = *r;
+        return true;
+    }
+    // Raises the live extent of the slot at `off` bound to `gen` to at least `live_bytes` (never past its VA).
+    void set_live(uint64_t id, size_t off, uint64_t gen, size_t live_bytes) noexcept {
+        std::lock_guard<std::mutex> lock(mu_);
+        auto it = arenas_.find(id);
+        if (it == arenas_.end()) return;
+        AllocRecord* r = it->second.slot_at(off, gen);
+        if (r == nullptr || r->off != off || live_bytes > r->va_bytes) return;
+        if (live_bytes > r->live_bytes) r->live_bytes = live_bytes;
+    }
+    // [addr, addr + len) lies inside the live (committed) extent of one allocation slot of arena `id` that is
+    // bound to the active generation `gen`; reports the reserved VA bytes available from addr.
+    bool region(uint64_t id, uint64_t gen, uintptr_t addr, size_t len, RegionGrant& out) {
+        std::lock_guard<std::mutex> lock(mu_);
+        auto g = gen_owner_.find(gen);
+        if (g == gen_owner_.end() || g->second != id) return false;
+        auto a = arenas_.find(id);
+        if (a == arenas_.end() || !a->second.alive) return false;
+        LiveArenaState& s = a->second;
+        if (addr < s.base || addr - s.base >= s.reserve) return false;
+        const size_t off = size_t(addr - s.base);
+        const AllocRecord* r = s.slot_at(off, gen);
+        if (r == nullptr) return false;
+        const size_t rel = off - r->off;
+        if (rel > r->live_bytes || len > r->live_bytes - rel) return false;
+        out.va_available = r->va_bytes - rel;
+        return true;
     }
     void push_generation(uint64_t id, uint64_t gen) {
         std::lock_guard<std::mutex> lock(mu_);
@@ -296,6 +387,7 @@ public:
         if (k == 0) return;  // already exited (an enclosing scope exited first)
         const size_t watermark = st[k - 1].watermark;
         for (size_t i = st.size(); i-- > k - 1;) arena_detail::registry().drop_generation(impl->id, st[i].gen);
+        arena_detail::registry().release_allocs(impl->id, watermark);
         st.resize(k - 1);
         impl->zero_committed(watermark, impl->cursor);
         impl->cursor = watermark;
@@ -346,7 +438,7 @@ public:
         impl->id = arena_detail::next_arena_id();
         impl->root_gen = arena_detail::next_generation();
         try {
-            arena_detail::registry().add_arena(impl->id, impl->root_gen);
+            arena_detail::registry().add_arena(impl->id, impl->root_gen, reinterpret_cast<uintptr_t>(impl->base), impl->reserve);
         } catch (...) {
             return std::unexpected(std::string("arena.reserve_va: live registry insertion failed"));
         }
@@ -362,6 +454,21 @@ public:
             return arena_detail::registry().live(arena_id, scope_gen);
         } catch (...) {
             return false;
+        }
+    }
+
+    // verify_live(arena_id, scope_gen) AND [addr, addr + byte_len) lies inside [base, base + reserve_bytes) of that
+    // arena, within the committed live extent of one allocation slot bound to scope_gen. On success returns the
+    // reserved VA bytes actually available from addr to the end of that slot (the trusted bound for va_max_bytes);
+    // nullopt otherwise.
+    static std::optional<size_t> verify_region(uint64_t arena_id, uint64_t scope_gen, uintptr_t addr, size_t byte_len) noexcept {
+        if (arena_id == 0 || scope_gen == 0) return std::nullopt;
+        try {
+            arena_detail::RegionGrant g;
+            if (!arena_detail::registry().region(arena_id, scope_gen, addr, byte_len, g)) return std::nullopt;
+            return g.va_available;
+        } catch (...) {
+            return std::nullopt;
         }
     }
 
@@ -422,6 +529,11 @@ public:
             return std::unexpected(std::format("arena.alloc: committing {} bytes failed", off + bytes));
         }
         a.zero_committed(off, off + va_bytes);
+        try {
+            arena_detail::registry().add_alloc(a.id, arena_detail::AllocRecord{off, va_bytes, bytes, a.current_gen()});
+        } catch (...) {
+            return std::unexpected(std::string("arena.alloc: live registry insertion failed"));
+        }
         a.cursor = off + va_bytes;
         ArenaSlice<T> s;
         s.ptr = reinterpret_cast<T*>(a.base + off);
@@ -435,7 +547,10 @@ public:
     }
 
     // Grows `s` in place to new_count (<= s.capacity) elements at the same base pointer: commits the
-    // additional pages and zeroes the new elements. The slice must be live and belong to this arena.
+    // additional pages and zeroes the new elements. The slice must be live, belong to this arena and describe
+    // exactly one recorded allocation slot (its own reserved VA: growth never reaches a neighboring allocation).
+    // Only bytes past the slot's live high-water mark are zeroed, so growing a stale copy of a slice never
+    // overwrites elements that another copy already grew and wrote.
     template <class T>
     std::expected<void, std::string> grow_slice(ArenaSlice<T>& s, size_t new_count) {
         if (!valid()) return std::unexpected(std::string("arena.grow: arena is moved-from or destroyed"));
@@ -448,13 +563,26 @@ public:
             s.capacity != s.va_max_bytes / sizeof(T) || s.count > s.capacity) {
             return std::unexpected(std::string("arena.grow: slice metadata does not describe a reservation of this arena"));
         }
+        const size_t off = size_t(p - b);
+        arena_detail::AllocRecord rec;
+        bool found = false;
+        try {
+            found = arena_detail::registry().alloc_at(a.id, off, s.scope_gen, rec);
+        } catch (...) {
+            found = false;
+        }
+        if (!found || s.va_max_bytes != rec.va_bytes) {
+            return std::unexpected(std::string("arena.grow: slice capacity does not match its own reserved allocation slot"));
+        }
         if (new_count < s.count) return std::unexpected(std::format("arena.grow: cannot shrink {} -> {}", s.count, new_count));
         if (new_count > s.capacity) {
             return std::unexpected(std::format("arena.grow: {} elements exceed the reserved VA capacity {}", new_count, s.capacity));
         }
-        const size_t off = size_t(p - b);
-        if (!a.commit_to(off + new_count * sizeof(T))) return std::unexpected(std::string("arena.grow: commit failed"));
-        std::memset(a.base + off + s.count * sizeof(T), 0, (new_count - s.count) * sizeof(T));
+        const size_t new_bytes = new_count * sizeof(T);
+        if (!a.commit_to(off + new_bytes)) return std::unexpected(std::string("arena.grow: commit failed"));
+        const size_t keep = std::max(s.count * sizeof(T), rec.live_bytes);
+        if (new_bytes > keep) std::memset(a.base + off + keep, 0, new_bytes - keep);
+        arena_detail::registry().set_live(a.id, off, s.scope_gen, new_bytes);
         s.count = new_count;
         return {};
     }

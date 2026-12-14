@@ -529,7 +529,9 @@ inline std::string decompile(const UnitIR& ir) {
     if (!arena_va.empty() || !borrow.empty() || !pow2.empty() || n_bounds) {
         line(0, "// ---- Phase 2.3 ScopedVaArena contract (enforced per call by ffi_call_wave_generic; proven by JOT-HYBRID/7) ----");
         for (const auto& [r, ba] : arena_va) {
-            line(0, std::format("//   arena.reserve_va  {}: ArenaSlice from a live ArenaScope, >= {} B of reserved VA, base aligned to {}", r, ba.first, ba.second));
+            line(0, std::format("//   arena.reserve_va  {}: mutable, base aligned to {} when non-NULL, spans <= {} B; plain aligned memory is accepted, "
+                                "an arena-backed slice must also lie in a live allocation of its ArenaScope generation reserving >= {} B of VA",
+                                r, ba.second, ba.first, ba.first));
         }
         for (const auto& [r, m] : borrow) {
             line(0, std::format("//   proof.borrow      {}: {}", r, m == "exclusive" ? "exclusive (RegionMut, byte-disjoint from every other region argument)"
@@ -882,7 +884,8 @@ inline std::string decompile(const UnitIR& ir) {
         if (r.starts_with("region.disjoint(")) line(1, std::format("[[assume({})]];  // req {}", cppize(replace_all(r, "region.disjoint", "disjoint")), r));
         else if (r.starts_with("proof.align(")) {
             auto a = arm64_compile::split_top(std::string_view(r).substr(12, r.size() - 13));
-            if (a.size() == 2) line(1, std::format("assert(std::is_sufficiently_aligned<{}>({}));  // req {}", a[1], a[0], r));
+            // C++23 spelling (std::is_sufficiently_aligned is C++26)
+            if (a.size() == 2) line(1, std::format("assert(reinterpret_cast<std::uintptr_t>({}) % {} == 0);  // req {}", a[0], a[1], r));
         } else if (r.starts_with("proof.size(")) {
             line(1, std::format("assert({});  // req {}", r.substr(11, r.size() - 12), r));
         } else if (r.starts_with("arena.reserve_va(")) {
@@ -897,9 +900,9 @@ inline std::string decompile(const UnitIR& ir) {
                 }
             }
             if (a.size() == 3 && arena_va.count(a[0])) {
-                line(1, std::format("assert(std::is_sufficiently_aligned<{}>({}) && {} * sizeof({}) <= {});  // req {}: ScopedVaArena slice, "
-                                    "VA reserved >= max_bytes, live ArenaScope generation",
-                                    arena_va[a[0]].second, a[0], len, elem, arena_va[a[0]].first, r));
+                line(1, std::format("assert(({0} == nullptr || reinterpret_cast<std::uintptr_t>({0}) % {1} == 0) && {2} * sizeof({3}) <= {4});  "
+                                    "// req {5}: plain aligned memory or a live ScopedVaArena allocation reserving >= max_bytes of VA",
+                                    a[0], arena_va[a[0]].second, len, elem, arena_va[a[0]].first, r));
             } else {
                 line(1, std::format("// req {}", r));
             }

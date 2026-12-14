@@ -1780,7 +1780,9 @@ private:
 //     (borrow.expired_scope)
 //   - req proof.borrow(R, exclusive): R is RegionMut and byte-disjoint from EVERY other region argument,
 //     whether or not region.disjoint was declared (borrow.alias_conflict)
-//   - req arena.reserve_va(R, max_bytes = B, align = A): R is RegionMut, address % A == 0 when non-empty,
+//   - an arena-backed region lies inside a live allocation slot of its arena bound to scope_gen, and va_max_bytes
+//     does not overstate that slot's reserved VA (ScopedVaArena::verify_region; arena.contract_violation)
+//   - req arena.reserve_va(R, max_bytes = B, align = A): R is RegionMut, address % A == 0 when non-NULL,
 //     span <= B, arena-backed R reserves va_max_bytes >= B, span <= va_max_bytes (arena.contract_violation)
 //   - req proof.pow2(P): P > 0 && (P & (P - 1)) == 0 (proof.pow2_violation)
 struct GenericArg {
@@ -2056,6 +2058,25 @@ inline std::expected<GenericResult, std::string> ffi_call_wave_generic(const Exe
         if (!range_ok(ptr, *nb)) return fail(std::format("'{}' + {} bytes wraps the address space", p.name, *nb));
     }
 
+    // ---- 2a. Phase 2.3: arena provenance. A live (arena_id, scope_gen) pair authenticates only memory of that
+    //          arena: [raw, raw + bytes) must lie inside [base, base + reserve_bytes) of arena_id, within the
+    //          committed live extent of one allocation slot bound to scope_gen; the caller-claimed va_max_bytes
+    //          may not overstate the reserved VA the registry records from raw to the end of that slot. ----------
+    for (size_t i = 0; i < args.size(); ++i) {
+        const GenericArg& a = args[i];
+        if (!contract.params[i].is_region || (a.arena_id == 0 && a.scope_gen == 0)) continue;
+        const auto avail = ScopedVaArena::verify_region(a.arena_id, a.scope_gen, uintptr_t(a.raw), size_t(bytes[i]));
+        if (!avail) {
+            return std::unexpected(std::format("arena.contract_violation: '{}' = 0x{:x} + {} bytes is not a live allocation of arena {} "
+                                               "(generation {})",
+                                               contract.params[i].name, a.raw, bytes[i], a.arena_id, a.scope_gen));
+        }
+        if (a.va_max_bytes > *avail) {
+            return std::unexpected(std::format("arena.contract_violation: '{}' claims {} reserved VA bytes, but arena {} reserves only {}",
+                                               contract.params[i].name, a.va_max_bytes, a.arena_id, *avail));
+        }
+    }
+
     // ---- 2b. Phase 2.3: req proof.borrow(R, exclusive): R is byte-disjoint from EVERY other region
     //          argument (checked before region.disjoint so an aliasing exclusive borrow is named as such) ----
     for (const IrContract::BorrowReq& b : plan->borrow) {  // exclusive borrows only
@@ -2091,7 +2112,7 @@ inline std::expected<GenericResult, std::string> ffi_call_wave_generic(const Exe
         const GenericArg& a = args[ix];
         const std::string& n = contract.params[ix].name;
         if (a.kind != K::RegionMut) return std::unexpected(std::format("arena.contract_violation: '{}' is not a mutable region", n));
-        if (a.count != 0 && a.raw % r.align != 0) {
+        if (a.raw != 0 && a.raw % r.align != 0) {  // a non-NULL empty region is checked too
             return std::unexpected(std::format("arena.contract_violation: '{}' = 0x{:x} is not aligned to arena.reserve_va align = {}", n,
                                                a.raw, r.align));
         }

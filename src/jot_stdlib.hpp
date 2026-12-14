@@ -29,6 +29,7 @@
 #include "jot_tcb.hpp"
 #include "jot_x64_encoder.hpp"
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstddef>
@@ -133,6 +134,15 @@ inline std::string finish_unit(StdlibUnit& u) {
     for (const auto& p : u.contract.params) names += (names.empty() ? "" : ",") + p.name;
     if (names != u.spec.params) return std::format("{}: parameters ({}) != expected ({})", file, names, u.spec.params);
     if (u.contract.ir_hash != u.merkle || u.merkle != merkle_root(u.ir)) return std::format("{}: IrContract is not derived from this IR", file);
+    // ir_hash alone does not bind the remaining fields: the contract_mac (HMAC minted only by verify_ir in this
+    // process) must authenticate every field the gate trusts, and those fields must equal a fresh verify_ir() of
+    // exactly this IR (an adopted copy with stripped borrow / arena / pow2 preconditions is refused).
+    if (compute_contract_mac(u.contract) != u.contract.contract_mac) {
+        return std::format("{}: IrContract MAC does not authenticate its fields (edited contract)", file);
+    }
+    if (const IrCheckResult fresh = verify_ir(u.ir); !fresh.ok || !same_contract(fresh.contract, u.contract)) {
+        return std::format("{}: IrContract differs from the verify_ir() contract of this IR", file);
+    }
     if (!u.cert.verified || u.cert.sha256_ir != u.merkle || u.cert.sha256_code != sha256(u.kernel.code)) {
         return std::format("{}: Minimal TCB certificate is not VERIFIED for this IR / code", file);
     }
@@ -292,7 +302,12 @@ public:
 
     uint64_t len() const noexcept { return hdr_[0].len; }
     uint64_t cap() const noexcept { return hdr_[0].cap; }
-    std::span<const uint64_t> data() const noexcept { return std::span<const uint64_t>(data_.ptr, size_t(len())); }
+    // The appended elements, clamped to the vector's capacity (a header len above Cap -- e.g. a saturated or
+    // externally edited header -- never exposes elements past capacity or past the arena slice).
+    std::span<const uint64_t> data() const noexcept {
+        const uint64_t n = std::min({len(), cap(), uint64_t(data_.count)});
+        return std::span<const uint64_t>(data_.ptr, size_t(n));
+    }
     const ArenaSlice<VecHdrU64>& header_slice() const noexcept { return hdr_; }
     const ArenaSlice<uint64_t>& data_slice() const noexcept { return data_; }
 

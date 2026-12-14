@@ -14715,6 +14715,141 @@ inline void differential(const UnitModel& M, std::span<const XInst> A, TierRepor
     }
 }
 
+// ---- Shell sort gap schedule: structural binding for EVERY N <= the req proof.size bound ---------------------------
+// The finite oracle samples N <= 1024 only; the parts of the canonical Shell sort that decide the result for larger N
+// are pinned structurally instead:
+//   @wave body      pure prologue `%g0 = bit.shr(N, 1)`, `%z = const.u64(0)`; exactly one top-level gap loop
+//                   `wave.while iter(%gap = %g0, %sw = %z) -> (%gapf, %swf)` immediately followed by the final
+//                   `wave.return(%swf)` (the shift count is returned unchanged: no N-dependent post-processing)
+//   gap loop        proof.terminates(max_steps = K) with a constant K >= bit_width(Nmax >> 1) (the number of non-zero gaps
+//                   N >> 1, N >> 2, .., 1 at the size bound Nmax: a smaller budget truncates the schedule before gap 1);
+//                   wave.cond(cmp.ne(%gap, 0)) before any memory access or nested loop; one gapped insertion pass
+//                   `wave.for %i = %gap to N step 1 iter(%s = %sw) -> (%s1)`; the final `wave.yield(%gap1, %s1)` with
+//                   `%gap1 = bit.shr(%gap, 1)` (the exact halving step: shift amount literal 1)
+inline void sort_structure(const UnitModel& M, TierReport& R) {
+    const size_t before = R.diagnostics.size();
+    auto bad = [&](const std::string& where, const std::string& msg) { fail(R, "tier1.p23_sort_schedule", where, msg); };
+    if (M.params.empty() || !M.wave) return bad("@wave", "no dimension parameter / @wave body");
+    const std::string& N = M.params[0].name;
+    const std::vector<Stmt>& body = M.wave->body;
+    auto is_lit = [](std::string_view a, uint64_t v) { return p22::parse_lit(a) == v && trim(a) == std::to_string(v); };
+    std::map<std::string, Def, std::less<>> top;
+    size_t li = body.size();
+    for (size_t i = 0; i < body.size(); ++i) {
+        const Stmt& st = body[i];
+        if (st.head.starts_with("wave.while ")) {
+            if (li != body.size()) return bad("@wave", "more than one top-level wave.while: the gap loop must be unique");
+            li = i;
+            continue;
+        }
+        if (li != body.size()) continue;
+        auto d = parse_def(st.head);
+        if (!d || st.has_block || (d->op != "const.u64" && d->op != "bit.shr")) {
+            return bad(std::format("'{}'", st.head), "the prologue of the gap loop may only define the initial gap and the zero shift count");
+        }
+        top[d->lhs] = *d;
+    }
+    if (li == body.size() || li + 2 != body.size()) {
+        return bad("@wave", "the gap loop wave.while must be the last statement before the final wave.return");
+    }
+    const Stmt& loop = body[li];
+    const std::string lw = std::format("'{}'", loop.head);
+    const CfHead ch = parse_cf_head(loop.head);
+    if (ch.iters.size() != 2 || ch.results.size() != 2) return bad(lw, "the gap loop must carry exactly iter(%gap, %shifts) -> (%gapf, %swf)");
+    const std::string& gap = ch.iters[0].first;
+    const std::string& sw = ch.iters[1].first;
+    {
+        auto g0 = top.find(trim(ch.iters[0].second));
+        auto z = top.find(trim(ch.iters[1].second));
+        if (g0 == top.end() || g0->second.op != "bit.shr" || g0->second.args.size() != 2 || trim(g0->second.args[0]) != N ||
+            !is_lit(g0->second.args[1], 1)) {
+            return bad(lw, std::format("the initial gap must be bit.shr({}, 1)", N));
+        }
+        if (z == top.end() || z->second.op != "const.u64" || z->second.args.size() != 1 || !is_lit(z->second.args[0], 0)) {
+            return bad(lw, "the initial shift count must be const.u64(0)");
+        }
+    }
+    {
+        auto rc = parse_call(body.back().head);
+        if (!rc || rc->name != "wave.return" || rc->args.size() != 1 || trim(rc->args[0]) != trim(ch.results[1].first)) {
+            return bad(std::format("'{}'", body.back().head),
+                       std::format("the unit must return the gap loop's shift count {} unchanged", trim(ch.results[1].first)));
+        }
+    }
+    // step budget: K >= bit_width(Nmax >> 1) halvings, so gap reaches 1 (and then 0) for every N <= Nmax
+    const auto nmax = p22::size_bound_of(M, N);
+    if (!nmax) return bad("@axiom", std::format("the gap schedule needs a req proof.size({} <= ..) bound", N));
+    const uint64_t need = uint64_t(std::bit_width(*nmax >> 1));
+    const std::vector<Stmt>& lb = loop.body;
+    std::optional<uint64_t> k;
+    if (!lb.empty()) {
+        if (auto c = parse_call(lb.front().head); c && c->name == "proof.terminates" && c->args.size() == 1 &&
+                                                   trim(c->args[0]).starts_with("max_steps = ")) {
+            k = p22::parse_lit(trim(c->args[0]).substr(12));
+        }
+    }
+    if (!k) return bad(lw, "the gap loop needs a constant proof.terminates(max_steps = K) first");
+    if (*k < need) {
+        return bad(lw, std::format("max_steps = {} < bit_width({} >> 1) = {}: the gap schedule {} >> 1, {} >> 2, .., 1 is truncated before gap 1 "
+                                   "(e.g. {} = {} needs {} iterations)",
+                                   *k, *nmax, need, N, N, N, *nmax, need));
+    }
+    // wave.cond(cmp.ne(%gap, 0)) before any memory access / nested construct; one insertion pass; exact halving yield
+    std::map<std::string, Def, std::less<>> in;
+    bool cond = false;
+    const Stmt* pass = nullptr;
+    size_t passes = 0;
+    for (size_t i = 1; i < lb.size(); ++i) {
+        const Stmt& st = lb[i];
+        if (auto d = parse_def(st.head)) in[d->lhs] = *d;
+        if (auto c = parse_call(st.head); c && c->name == "wave.cond") {
+            auto d = c->args.size() == 1 ? in.find(trim(c->args[0])) : in.end();
+            const bool ne0 = d != in.end() && d->second.op == "cmp.ne" && d->second.args.size() == 2 &&
+                             ((trim(d->second.args[0]) == gap && is_lit(d->second.args[1], 0)) ||
+                              (trim(d->second.args[1]) == gap && is_lit(d->second.args[0], 0)));
+            if (cond || !ne0) return bad(std::format("'{}'", st.head), std::format("the gap loop must continue exactly while cmp.ne({}, 0)", gap));
+            cond = true;
+            continue;
+        }
+        if (!cond && (st.has_block || !parse_def(st.head))) {
+            return bad(std::format("'{}'", st.head), "the gap loop must test wave.cond before any memory access or nested construct");
+        }
+        if (st.head.starts_with("wave.for ")) {
+            pass = &st;
+            ++passes;
+        }
+        if (auto d = parse_def(st.head); d && (d->lhs == gap || d->lhs == sw)) {
+            return bad(std::format("'{}'", st.head), "the gap loop redefines a loop-carried value");
+        }
+    }
+    if (!cond) return bad(lw, std::format("the gap loop needs wave.cond(cmp.ne({}, 0))", gap));
+    if (passes != 1 || !pass) return bad(lw, "the gap loop must hold exactly one gapped insertion pass wave.for");
+    const auto L = parse_loop(pass->head);
+    const CfHead ph = parse_cf_head(pass->head);
+    const std::string pw = std::format("'{}'", pass->head);
+    if (!L || trim(L->lb) != gap || trim(L->ub) != N || !is_lit(L->step, 1) || ph.iters.size() != 1 || ph.results.size() != 1 ||
+        trim(ph.iters[0].second) != sw) {
+        return bad(pw, std::format("the insertion pass must be wave.for %i = {} to {} step 1 iter(%s = {}) -> (%s1)", gap, N, sw));
+    }
+    auto y = parse_call(lb.back().head);
+    if (!y || y->name != "wave.yield" || y->args.size() != 2) return bad(lw, "the gap loop must end with wave.yield(%gap1, %s1)");
+    auto g1 = in.find(trim(y->args[0]));
+    if (g1 == in.end() || g1->second.op != "bit.shr" || g1->second.args.size() != 2 || trim(g1->second.args[0]) != gap ||
+        !is_lit(g1->second.args[1], 1)) {
+        return bad(std::format("'{}'", lb.back().head), std::format("the next gap must be exactly bit.shr({}, 1)", gap));
+    }
+    if (trim(y->args[1]) != trim(ph.results[0].first)) {
+        return bad(std::format("'{}'", lb.back().head), "the gap loop must carry the insertion pass's shift count unchanged");
+    }
+    if (R.diagnostics.size() == before) {
+        R.proofs.push_back(std::format("Shell sort gap schedule (every {} <= {}): gaps {} >> 1, >> 2, .., 1 by exact bit.shr(.., 1) halving, "
+                                       "max_steps = {} >= bit_width({} >> 1) = {} iterations, loop exits only on gap == 0, one gapped "
+                                       "insertion pass per gap, shift count returned unchanged",
+                                       N, *nmax, N, *k, *nmax, need));
+        ++R.obligations;
+    }
+}
+
 // ---- Tier 1 ------------------------------------------------------------------------------------------------------
 inline void tier1_contracts(const UnitModel& M, TierReport& R, const std::vector<Access>& acc) {
     const size_t before = R.diagnostics.size();
@@ -14897,7 +15032,10 @@ inline void tier1(const UnitModel& M, std::span<const XInst> X0, TierReport& R) 
         case Kind::Str: O.str(g); break;
         case Kind::HashMap: O.hashmap(g); break;
         case Kind::RingBuf: O.ringbuf(g); break;
-        case Kind::Sort: O.sort(g); break;
+        case Kind::Sort:
+            sort_structure(M, R);
+            O.sort(g);
+            break;
         default: break;
     }
     if (!O.failed) {

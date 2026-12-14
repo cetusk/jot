@@ -1105,9 +1105,24 @@ private:
             x = trim(x);
             if (x.empty()) fail(std::format("'{}': empty side of proof.bounds", h));
             bool value = false, operand = false;
+            int depth = 0;
             for (size_t i = 0; i < x.size();) {
                 const char ch = x[i];
-                if (ch == ' ' || ch == '(' || ch == ')') {
+                if (ch == ' ') {
+                    ++i;
+                    continue;
+                }
+                if (ch == '(') {
+                    if (operand) fail(std::format("'{}': '(' after an operand in proof.bounds expression '{}'", h, x));
+                    ++depth;
+                    ++i;
+                    continue;
+                }
+                if (ch == ')') {
+                    if (!operand || depth == 0) {
+                        fail(std::format("'{}': empty or unbalanced parentheses in proof.bounds expression '{}'", h, x));
+                    }
+                    --depth;
                     ++i;
                     continue;
                 }
@@ -1137,6 +1152,7 @@ private:
                 i = j;
             }
             if (!operand) fail(std::format("'{}': proof.bounds expression '{}' ends with an operator", h, x));
+            if (depth != 0) fail(std::format("'{}': unbalanced parentheses in proof.bounds expression '{}'", h, x));
             if (lhs && !value) fail(std::format("'{}': the index side of proof.bounds must name an SSA value", h));
         };
         side(e.substr(0, lt), true);

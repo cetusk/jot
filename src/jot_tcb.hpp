@@ -68,7 +68,8 @@
 //   * req proof.borrow(<region>, shared|exclusive): exclusive needs region_mut (ir.borrow_invalid); one
 //     declaration per region (duplicate / contradictory: ir.borrow_conflict)
 //   * req proof.pow2(<u64 parameter>), at most once per parameter (ir.pow2_invalid)
-//   * proof.bounds(<idx> < <len>) in @wave / @fn bodies: same well-formedness as proof.affine_bounds (ir.bounds)
+//   * proof.bounds(<idx> < <len>) in @wave / @fn bodies: one strict '<', an index side that references an SSA
+//     value, balanced non-empty parentheses (valid_bounds_witness_expr; ir.bounds)
 #pragma once
 
 #include "jot_ir.hpp"
@@ -931,6 +932,73 @@ inline bool valid_affine_bounds_expr(std::string_view expr) {
     return lhs_has_var && (rhs_has_var || (rhs_num && *rhs_num > 0));
 }
 
+// proof.bounds(<idx> < <len>) (Phase 2.3 runtime-index witness): exactly one STRICT '<' and no other comparison
+// ('<=', '>', '=', '!' are refused); both sides are '+' / '-' / '*' expressions over decimal literals, identifiers
+// and SSA values %name with balanced, non-empty parentheses (no empty '()' operand, no call / juxtaposition); the
+// index side must reference at least one SSA value (a constant tautology such as `0 < 1` witnesses no index), and
+// a literal-only length side must be positive.
+inline bool valid_bounds_witness_expr(std::string_view expr) {
+    expr = trim(expr);
+    const size_t lt = expr.find('<');
+    if (lt == std::string_view::npos || expr.find_first_of("<>=!", lt + 1) != std::string_view::npos ||
+        expr.substr(0, lt).find_first_of(">=!") != std::string_view::npos) {
+        return false;
+    }
+    auto word = [](char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'; };
+    auto side = [&](std::string_view x, bool index_side) {
+        int depth = 0;
+        bool operand = false, ssa = false, symbolic = false;
+        for (size_t i = 0; i < x.size();) {
+            const char c = x[i];
+            if (c == ' ' || c == '\t') {
+                ++i;
+                continue;
+            }
+            if (c == '(') {
+                if (operand) return false;  // call or juxtaposition: `%len(` / `2(`
+                ++depth;
+                ++i;
+                continue;
+            }
+            if (c == ')') {
+                if (!operand || depth == 0) return false;  // empty `()` operand, dangling operator or unbalanced
+                --depth;
+                ++i;
+                continue;
+            }
+            if (c == '+' || c == '-' || c == '*') {
+                if (!operand) return false;  // unary sign or doubled operator
+                operand = false;
+                ++i;
+                continue;
+            }
+            if (operand) return false;
+            size_t j = i + (c == '%' ? 1 : 0);
+            const size_t start = j;
+            while (j < x.size() && word(x[j])) ++j;
+            if (j == start) return false;
+            const std::string_view tok = x.substr(i, j - i);
+            if (tok.front() == '%') {
+                ssa = symbolic = true;
+            } else if (tok.front() >= '0' && tok.front() <= '9') {
+                if (!std::all_of(tok.begin(), tok.end(), [](char d) { return d >= '0' && d <= '9'; })) return false;
+            } else {
+                symbolic = true;
+            }
+            operand = true;
+            i = j;
+        }
+        if (!operand || depth != 0) return false;
+        if (index_side) return ssa;
+        if (!symbolic) {
+            const auto v = parse_uint(trim(x));
+            return v && *v > 0;  // a literal-only length is one positive decimal literal
+        }
+        return true;
+    };
+    return side(expr.substr(0, lt), true) && side(expr.substr(lt + 1), false);
+}
+
 inline bool valid_trip_count_expr(std::string_view expr) {
     expr = trim(expr);
     if (expr.empty() || expr.front() == '-') return false;
@@ -1450,10 +1518,10 @@ inline IrCheckResult verify_ir(const UnitIR& ir) {
                 }
             } else if (starts_with(h, "proof.bounds(")) {
                 // Phase 2.3: generalized runtime-index bounds witness (computed indices: bitmask-wrapped slots,
-                // ring positions, push cursors), same '<lhs> < <rhs>' well-formedness as proof.affine_bounds.
+                // ring positions, push cursors): valid_bounds_witness_expr (strict '<', SSA-valued index side).
                 auto c = parse_call(h);
-                if (!c || c->args.size() != 1 || s.has_block || !valid_affine_bounds_expr(c->args[0])) {
-                    add("ir.bounds", where, "valid proof.bounds(<idx> < <len>) expected");
+                if (!c || c->args.size() != 1 || s.has_block || !valid_bounds_witness_expr(c->args[0])) {
+                    add("ir.bounds", where, "valid proof.bounds(<idx> < <len>) expected: one strict '<', an SSA index side");
                 } else if (count) {
                     ++res.contract.bounds_witnesses;
                 }
