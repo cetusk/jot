@@ -1,10 +1,12 @@
-// Milestone 0.1.1 through Phase 2.2, Win64 / AVX2. Mutated machine code is for static checks only.
+// Milestone 0.1.1 through Phase 2.3, Win64 / AVX2. Mutated machine code is for static checks only.
 #include "jot_cache.hpp"
 #include "jot_runtime_win64.hpp"
 #include "jot_superopt.hpp"
 #include "jot_x64_encoder.hpp"
 #include "jot_multicore.hpp"
 #include "jot_projector.hpp"
+#include "jot_stdlib.hpp"
+#include <ranges>
 
 #include <algorithm>
 #include <array>
@@ -42,6 +44,7 @@
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/wait.h>
+#include <sys/resource.h>
 #include <unistd.h>
 
 #include <map>
@@ -4698,9 +4701,376 @@ void review_phase22(const Phase22& p, Expect expect) {
            "src/jot_projector.hpp:379  signed C++ overflow does not model modulo 2^64 bytecode arithmetic");
 }
 
+// Phase 2.3. A fault must be observed on the address itself, including on POSIX
+// where the permission query is only a /proc snapshot.
+bool read_fault23(const volatile std::byte* p) {
+#ifdef _WIN32
+    __try {
+        const auto value = *p;
+        (void)value;
+        return false;
+    } __except (GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
+        return true;
+    }
+#else
+    const auto pid = fork();
+    if (pid == 0) {
+        const rlimit limit{0, 0};
+        if (setrlimit(RLIMIT_CORE, &limit) != 0) _exit(2);
+        const auto value = *p;
+        (void)value;
+        _exit(0);
+    }
+    int status = 0;
+    return pid > 0 && waitpid(pid, &status, 0) == pid && WIFSIGNALED(status) && WTERMSIG(status) == SIGSEGV;
+#endif
+}
+
+UnitIR edit23(const StdlibUnit& u, std::string_view from, std::string_view to) {
+    return mutate({format_jots(u.ir), u.ir, generic_abi, {}}, from, to);
+}
+
+void test_arena23(const StdlibKernels& k) {
+    auto a = require(ScopedVaArena::reserve(4 << 20));
+    const size_t page = a.page_size();
+    check(!a.committed_bytes() && read_fault23(a.base()), "initially inaccessible reservation");
+    ArenaSlice<uint64_t> escaped;
+    {
+        auto scope = a.enter_scope();
+        escaped = require(a.alloc<uint64_t>(1, 64, kVecMaxCap));
+        auto* const start = escaped.ptr;
+        escaped[0] = 71;
+        check(a.committed_bytes() == page && read_fault23(a.base() + page), "demand commitment");
+        require(a.grow_slice(escaped, page / 8 + 1));
+        check(escaped.ptr == start && escaped[0] == 71 && escaped[page / 8] == 0 && a.committed_bytes() == page * 2,
+              "in-place growth across page");
+        check(!a.grow_slice(escaped, 1) && !a.grow_slice(escaped, SIZE_MAX), "growth bounds");
+        require(a.grow_slice(escaped, escaped.capacity));
+        escaped[escaped.count - 1] = 91;
+        check(scope.active() && ScopedVaArena::verify_live(a.id(), escaped.scope_gen), "live scope");
+        const GA ro = escaped.as_shared_arg(), rw = escaped.as_exclusive_arg();
+        check(ro.kind == GA::Kind::RegionRO && rw.kind == GA::Kind::RegionMut && ro.raw == rw.raw &&
+                  ro.scope_gen == scope.generation() && rw.arena_id == a.id() && rw.va_max_bytes == 262144, "slice metadata");
+    }
+    check(!a.used_bytes() && !a.scope_depth() && !ScopedVaArena::verify_live(a.id(), escaped.scope_gen) &&
+              std::ranges::all_of(escaped.span(), [](auto x) { return x == 0; }), "scope rewind and scrub before reuse");
+    auto full = require(a.alloc<std::byte>(a.reserved_bytes()));
+    check(read_fault23(a.guard_lo() + page - 1) && read_fault23(a.guard_hi()) && full.end() == a.guard_hi() &&
+              !a.alloc<uint8_t>(1), "both guards after full commit");
+
+    const auto& ring = k.unit(StdlibId::RingBuf);
+    const auto& vec = k.unit(StdlibId::Vec);
+    auto ir_reports = [](const UnitIR& ir, std::string_view code) {
+        const auto r = verify_ir(ir);
+        return !r.ok && std::ranges::any_of(r.diagnostics, [&](const Diagnostic& d) { return d.code == code; });
+    };
+    for (auto b : {"63", "65", "1073741832"})
+        check(ir_reports(edit23(vec, "262144", b), "ir.arena_invalid"), "arena byte limit");
+    for (auto align : {"4", "24", "8192"})
+        check(ir_reports(edit23(vec, "align = 64", std::string("align = ") + align), "ir.arena_invalid"), "arena alignment");
+    check(ir_reports(edit23(vec, "reserve_va(Data", "reserve_va(In"), "ir.arena_invalid") &&
+              ir_reports(edit23(vec, "In, shared", "In, exclusive"), "ir.borrow_invalid") &&
+              ir_reports(edit23(vec, "In, shared", "Data, shared"), "ir.borrow_conflict") &&
+              ir_reports(edit23(ring, "pow2(Cap)", "pow2(Buf)"), "ir.pow2_invalid") &&
+              ir_reports(edit23(vec, "%len < Cap", "%len < 0"), "ir.bounds") &&
+              !compile_unit(edit23(vec, "%len < Cap", "%missing < Cap")), "contract grammar and SSA scope");
+
+    auto pool = require(ScopedVaArena::reserve(4 << 20));
+    auto v = require(JotVecU64::create(pool, k, 4));
+    auto rejected = [](const auto& r, std::string_view why) { check(!r && r.error().contains(why), why); };
+    rejected(v.push_filter(v.data_slice().span().subspan(1), 0), "borrow.alias_conflict");
+    auto bad = require(JotRingBufU64::create(pool, k, 3));
+    rejected(bad.enqueue_batch({}), "proof.pow2_violation");
+    rejected(JotSortU64::sort_in_place(k, require(pool.alloc<uint64_t>(2, 64))), "arena.contract_violation");
+    rejected(k.unit(StdlibId::Sort).call(std::array<GA, 2>{GA::u64(0), escaped.as_exclusive_arg()}), "borrow.expired_scope");
+
+    auto hdr = require(pool.alloc<RingHdrU64>(1));
+    auto buf = require(pool.alloc<uint64_t>(4, 64, kRingMaxCap));
+    std::array<GA, 6> args{GA::u64(4), hdr.as_exclusive_arg(), buf.as_exclusive_arg(), GA::u64(0),
+                           GA::region_mut<uint64_t>(nullptr, 0, 8), GA::u64(0)};
+    check(require(ring.call(args)) == 0, "prime authenticated plan");
+    for (int i = 0; i < 4; ++i) {
+        auto c = ring.contract;
+        if (i == 0) c.arena_reqs.front().align = 8;
+        if (i == 1) c.arena_reqs.front().max_bytes /= 2;
+        if (i == 2) c.borrow_reqs.front().exclusive = false;
+        if (i == 3) c.pow2_params.clear();
+        check(!same_contract(c, ring.contract) && compute_contract_mac(c) != ring.contract.contract_mac &&
+                  !ffi_call_wave_generic(ring.exe, c, args), "authenticated Phase 2.3 contract plan");
+    }
+    args[0] = GA::u64(0);
+    rejected(ring.call(args), "proof.pow2_violation");
+}
+
+// Call the actual RX entry under the register probe, independently of the C++
+// handle. Use idempotent operations so the second call sees equivalent input.
+void abi23(const StdlibUnit& u, std::initializer_list<GA> args) {
+    MxcsrGuard restore;
+    _mm_setcsr(0x1fbf);
+    const auto result = require(u.call(args));
+    check(_mm_getcsr() == 0x1fbf, "stdlib gate MXCSR");
+    alignas(64) abi::KernelCtx ctx{};
+    ctx.rodata = &abi::kRodata;
+    size_t i = 0;
+    for (const auto& arg : args) ctx.arg[i++] = arg.raw;
+    const void* r9 = u.contract.rodata_gpr == 9 ? static_cast<const void*>(ctx.rodata) : &ctx;
+    const auto r8 = u.contract.params.size() > 2 && u.contract.params[2].in_gpr == 8 ? ctx.arg[2] : 0;
+    CONTEXT before{}, after{};
+    const auto raw = snapshot_call(before, after, u.exe.entry<ffi_detail::GenericGprFn>(), ctx.arg[0], ctx.arg[1], r8, r9);
+    check_preserved(before, after);
+    check(raw == result && _mm_getcsr() == 0x1fbf, u.spec.file);
+}
+
+void test_native23(const StdlibKernels& k) {
+    for (const auto& u : k.units) {
+        MEMORY_BASIC_INFORMATION info{};
+        check(kCertSchema == "JOT-CERT/5" && certificate_intact(u.cert) && u.cert.verified && u.hybrid.verified &&
+                  u.exe.code_hash() == sha256(u.kernel.code) && u.cert.sha256_ir == merkle_root(u.ir) &&
+                  VirtualQuery(u.exe.address(), &info, sizeof(info)) == sizeof(info) && info.Protect == PAGE_EXECUTE_READ,
+              u.spec.file);
+    }
+    auto a = require(ScopedVaArena::reserve(8 << 20));
+    auto scope = a.enter_scope();
+    const uint64_t input[]{1, 4, 3, UINT64_MAX, 5};
+    auto v = require(JotVecU64::create(a, k, 3));
+    check(require(v.push_filter({}, 0)) == 0 && require(v.push_filter(input, 3)) == 3 &&
+              require(v.push_filter(input, 0)) == 0 && std::ranges::equal(v.data(), std::span(input).subspan(1, 3)), "saturated Vec");
+    abi23(k.unit(StdlibId::Vec), {GA::u64(3), v.header_slice().as_exclusive_arg(), v.data_slice().as_exclusive_arg(),
+                                   GA::u64(5), GA::region(input, 5, 8), GA::u64(3)});
+
+    auto find = [&](std::string_view h, std::string_view n) { return JotStr::find_utf8(k, h, n); };
+    const std::string hay = "a\xc2\x80\xe0\xa0\x80\xf4\x8f\xbf\xbf";
+    check(require(find({}, {})) == 0 && require(find(hay, std::string_view(hay).substr(6))) == 6 &&
+              !require(find("xy", "xyz")) && require(find("aaaab", "aaab")) == 1, "UTF-8 byte offsets and overlapping prefixes");
+    for (auto s : {"\x80", "\xc0\x80", "\xc1\xbf", "\xe0\x9f\xbf", "\xed\xa0\x80", "\xf0\x8f\xbf\xbf",
+                   "\xf4\x90\x80\x80", "\xf5\x80\x80\x80", "\xe2\x82", "\xf0\x90\x80", "\xc2!"}) {
+        const auto h = find(s, ""), n = find("abc", s);
+        check(!h && !n && h.error().contains("utf8.invalid") && n.error().contains("utf8.invalid"), "invalid UTF-8");
+    }
+    auto text = require(a.alloc<uint8_t>(hay.size()));
+    std::memcpy(text.ptr, hay.data(), hay.size());
+    abi23(k.unit(StdlibId::Str), {GA::u64(text.size()), text.as_shared_arg(), GA::u64(1), GA::region("a", 1)});
+
+    auto m = require(JotHashMapU64::create(a, k, 4));
+    // SplitMix64 finalizer, independently select keys that all start at slot 3.
+    std::array<uint64_t, 5> keys{}, out{};
+    for (uint64_t x = 0, i = 0; i < keys.size(); ++x) {
+        auto z = x + 0x9e3779b97f4a7c15ull;
+        z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull;
+        z = (z ^ (z >> 27)) * 0x94d049bb133111ebull;
+        if (((z ^ (z >> 31)) & 3) == 3) keys[i++] = x;
+    }
+    check(require(m.insert_batch({}, {})) == 0 && require(m.insert_batch(keys, input)) == 4 &&
+              m.slots()[3].key == keys[0] && m.slots()[0].key == keys[1] &&
+              require(m.erase_batch(std::span(keys).first(1))) == 1 && m.slots()[3].state == 2, "full collision chain and tombstone");
+    const uint64_t update[]{keys[2], keys[2], keys[4]}, values[]{6, 7, 8};
+    check(require(m.insert_batch(update, values)) == 3 && require(m.lookup_batch(keys, out)) == 4 &&
+              out == std::array<uint64_t, 5>{kHashMiss, 4, 7, UINT64_MAX, 8}, "duplicate behind tombstone and reuse");
+    abi23(k.unit(StdlibId::HashMap), {GA::u64(4), m.table_slice().as_exclusive_arg(), GA::u64(5),
+                                       GA::region(keys.data(), 5, 8), GA::region_mut(out.data(), 5, 8), GA::u64(1)});
+
+    auto q = require(JotRingBufU64::create(a, k, 4));
+    check(!require(q.dequeue_batch(out)) && require(q.enqueue_batch(input)) == 4 && !require(q.enqueue_batch(input)) &&
+              require(q.dequeue_batch(std::span(out).first(3))) == 3 && require(q.enqueue_batch(input)) == 3 &&
+              require(q.dequeue_batch(out)) == 4 && !q.len() &&
+              std::ranges::equal(std::span(out).first(4), std::array<uint64_t, 4>{UINT64_MAX, 1, 4, 3}), "ring wrap FIFO");
+    auto hdr = require(a.alloc<RingHdrU64>(1));
+    auto buf = require(a.alloc<uint64_t>(4, 64, kRingMaxCap));
+    hdr[0] = {UINT64_MAX - 1, UINT64_MAX - 1};
+    abi23(k.unit(StdlibId::RingBuf), {GA::u64(4), hdr.as_exclusive_arg(), buf.as_exclusive_arg(), GA::u64(2),
+                                       GA::region_mut(out.data(), 2, 8), GA::u64(0)});
+    check(hdr[0].tail == 2 && buf[2] == out[0] && buf[0] == out[0], "ring counter rollover");
+
+    auto s = require(a.alloc<uint64_t>(0, 64, kVecMaxCap));
+    std::mt19937_64 rng(23);
+    for (size_t n = 0; n <= 2048; ++n) {
+        require(a.grow_slice(s, n));
+        for (auto& x : s) x = n % 2 ? rng() : rng() % 13;
+        std::vector<uint64_t> want(s.begin(), s.end());
+        std::ranges::sort(want);
+        require(JotSortU64::sort_in_place(k, s));
+        check(std::ranges::equal(s.span(), want), "Shell sort order and multiplicity");
+    }
+    abi23(k.unit(StdlibId::Sort), {GA::u64(s.count), s.as_exclusive_arg()});
+}
+
+void test_audit23(const StdlibKernels& k, std::string_view bench) {
+    const auto& ring = k.unit(StdlibId::RingBuf);
+    const auto& vec = k.unit(StdlibId::Vec);
+    auto reject = [](const StdlibUnit& u, std::string_view from, std::string_view to) {
+        const auto ir = edit23(u, from, to);
+        const auto kernel = require(compile_unit(ir));
+        const auto cert = certify_unit(ir, kernel.code);
+        check(cert.verified && !verify_hybrid(ir, kernel.code, cert).verified, from);
+    };
+    reject(ring, "req proof.pow2(Cap)", "");
+    reject(ring, "isub(Cap, 1)", "iadd(Cap, 0)");
+    reject(ring, "isub(Cap, 1)", "iadd(Cap, 1)");
+    reject(ring, "proof.bounds(%slot < Cap)", "");
+    reject(vec, "Data, exclusive", "Data, shared");
+    reject(vec, "cmp.ge(%x, min_val)", "cmp.gt(%x, min_val)");
+
+    const auto start = bench.find("\"phase2_3\":{");
+    check(start != bench.npos, "Phase 2.3 benchmark object");
+    const auto b = bench.substr(start);
+    check(b.contains("\"cert_schema\":\"JOT-CERT/5\"") && b.contains("\"hybrid_schema\":\"JOT-HYBRID/7 ") &&
+              b.contains("\"certified\":{\"units\":25,\"verified\":25") && b.contains("\"failed\":0,") &&
+              b.contains("\"safety_checks\":") && !b.contains("\"safety_checks\":0,") && b.contains("\"passed\":true") &&
+              !b.contains("\"passed\":false") && !b.contains("\"rx_loaded\":false"), "Phase 2.3 benchmark verdicts");
+    const auto rows = b.substr(b.find("\"benchmarks\":["));
+    for (auto field : {"\"jot_ns\":", "\"gate_n0_ns\":", "\"stl_ns\":", "\"speedup_vs_stl\":", "\"jot_ok\":true", "\"stl_ok\":true"})
+        check(std::ranges::distance(rows | std::views::split(std::string_view(field))) >= 6, field);
+
+    const TempCache dir;
+    for (const auto& u : k.units) {
+        check(b.contains(to_hex(u.cert.cert_digest)) && b.contains(to_hex(u.merkle)) &&
+                  b.contains(std::format("\"key\":\"{}\"", u.kernel.unit_name)), u.spec.file);
+        const auto r = require(project_unit(u.ir, {ProjectArch::Both}));
+        check(r.arches.size() == 2 && r.arches.front().tcb_verified && r.arches.front().hybrid_verdict == "VERIFIED" &&
+                  !r.arches.back().available && r.arches.back().unavailable_reason.contains("Phase 2.3") &&
+                  r.p23.present && r.p23.arena.size() == u.contract.arena_reqs.size() &&
+                  r.p23.borrows.size() == u.contract.borrow_reqs.size() && r.p23.pow2.size() == u.contract.pow2_params.size() &&
+                  r.p23.bounds > 0, u.spec.file);
+        std::ofstream(dir.path / "unit.jots", std::ios::binary) << format_jots(u.ir);
+        for (auto fmt : {ProjectFormat::Text, ProjectFormat::Markdown, ProjectFormat::Json}) {
+            const bool json = fmt == ProjectFormat::Json, md = fmt == ProjectFormat::Markdown;
+            const auto [rc, s] = review_cli_json(dir.path, std::wstring(L"jot.exe view unit.jots --arch both") +
+                                                         (json ? L" --json" : md ? L" --markdown" : L""));
+            check(!rc && s.contains(r.merkle_root) && s.contains(r.arches.back().unavailable_reason) &&
+                      (json ? ProjectionJson{s}.valid() && s.contains("\"bounds_witnesses\"") && s.contains("\"phase2_3\"")
+                            : s.contains("```cpp") == md) &&
+                      s.contains("proof.bounds") && s.contains("proof.borrow") &&
+                      (r.p23.arena.empty() || s.contains("arena.reserve_va")) &&
+                      (r.p23.pow2.empty() || s.contains("std::has_single_bit(Cap)")), u.spec.file);
+        }
+    }
+}
+
+
+template<class Expect>
+void review_phase23(const StdlibKernels& k, Expect expect) {
+    auto a = require(ScopedVaArena::reserve(8 << 20));
+    expect(!ScopedVaArena::reserve(SIZE_MAX) && !a.alloc<uint64_t>(SIZE_MAX / 8 + 1) &&
+               !a.alloc<uint64_t>(1, 4) && !a.alloc<uint64_t>(1, 8192) && !a.alloc<uint64_t>(2, 8, 1) && !a.used_bytes(),
+           "src/jot_arena.hpp:409  invalid allocation changes the watermark");
+    auto outer = a.enter_scope();
+    const auto id = a.id(), gen = outer.generation();
+    auto inner = a.enter_scope();
+    auto nested = require(a.alloc<uint64_t>(4));
+    auto pool = std::move(a);
+    ArenaScope owner = std::move(outer);
+    expect(!a.valid() && !outer.active() && owner.active() && pool.scope_depth() == 2 &&
+               std::async(std::launch::async, [=] { return ScopedVaArena::verify_live(id, gen); }).get(),
+           "src/jot_arena.hpp:319  moving the owner loses live generations");
+    owner.exit();
+    expect(!inner.active() && !pool.used_bytes() && !pool.grow_slice(nested, 4) &&
+               !ScopedVaArena::verify_live(id, gen) && !ScopedVaArena::verify_live(id, nested.scope_gen),
+           "src/jot_arena.hpp:298  enclosing exit leaves a nested generation live");
+
+    auto first = require(pool.alloc<uint64_t>(1, 64, 4));
+    auto copy = first;
+    require(pool.grow_slice(first, 4));
+    first[2] = 73;
+    const auto grew = pool.grow_slice(copy, 3);
+    expect(!grew || first[2] == 73, "src/jot_arena.hpp:457  growing a stale slice copy zeroes already-live elements");
+    auto second = require(pool.alloc<uint64_t>(4));
+    second[0] = 42;
+    auto wider = first;
+    wider.capacity = 8;
+    wider.va_max_bytes = 64;
+    expect(!pool.grow_slice(wider, 8) && second[0] == 42,
+           "src/jot_arena.hpp:447  growth checks the arena cursor but accepts capacity spanning a neighboring allocation");
+
+    const auto& sort = k.unit(StdlibId::Sort);
+    const auto& vec = k.unit(StdlibId::Vec);
+    auto good = require(pool.alloc<uint64_t>(3, 64, kVecMaxCap));
+    auto call = [&](GA arg, uint64_t n) { return sort.call(std::array{GA::u64(n), arg}); };
+    alignas(64) uint64_t plain[8]{2, 1};
+    expect(call(GA::region_mut(plain, 2, 64), 2).has_value() && plain[0] == 1 &&
+               !call(good.as_shared_arg(), 3), "src/jot_runtime_win64.hpp:1996  plain mutable or read-only argument classified incorrectly");
+    expect(!call(GA::region_mut(plain + 1, 0, 8), 0),
+           "src/jot_runtime_win64.hpp:2094  non-null empty region bypasses arena alignment");
+    GA foreign = good.as_exclusive_arg();
+    foreign.raw = reinterpret_cast<uintptr_t>(plain);
+    expect(!call(foreign, 2),
+           "src/jot_runtime_win64.hpp:1981  live generation authenticates an unrelated address outside the arena");
+    GA inflated = first.as_exclusive_arg();
+    inflated.va_max_bytes = good.va_max_bytes;
+    expect(!call(inflated, 1),
+           "src/jot_runtime_win64.hpp:2101  caller-provided VA byte count can overstate the actual reservation");
+    GA over = good.as_exclusive_arg();
+    over.count = SIZE_MAX;
+    expect(!call(over, 1), "src/jot_runtime_win64.hpp:2046  region byte multiplication wraps");
+    auto v = require(JotVecU64::create(pool, k, 2));
+    v.header_slice()[0].len = 3;
+    const uint64_t items[]{1, 2, 3};
+    expect(require(v.push_filter(items, 0)) == 0 && v.len() == 3 && v.data_slice()[0] == 0,
+           "stdlib/vec_push_filter_u64.jots:41  push writes past a saturated header");
+    expect(v.data().size() <= v.cap(), "src/jot_stdlib.hpp:295  data exposes elements beyond capacity for len > Cap");
+    auto h = require(JotHashMapU64::create(pool, k, 2));
+    std::array<uint64_t, 3> vals{4, 5, 6};
+    expect(require(h.insert_batch(items, vals)) == 2 && require(h.erase_batch(items)) == 2 &&
+               require(h.insert_batch(items, vals)) == 2 && require(h.lookup_batch(items, vals)) == 2 &&
+               vals == std::array<uint64_t, 3>{4, 5, kHashMiss}, "stdlib/hashmap_u64.jots:102  all-tombstone probe loses inserts");
+    auto q = require(JotRingBufU64::create(pool, k, 2));
+    auto& header = const_cast<RingHdrU64&>(q.header());
+    header = {7, 4};
+    expect(q.len() == 2 && !require(q.enqueue_batch(items)) && require(q.dequeue_batch(vals)) == 2,
+           "stdlib/ringbuf_u64.jots:39  modular occupancy above capacity is not clamped");
+    auto large = require(pool.alloc<uint64_t>(4096, 64, kVecMaxCap));
+    for (size_t i = 0; i < large.size(); ++i) large[i] = large.size() - i;
+    require(JotSortU64::sort_in_place(k, large));
+    expect(std::ranges::equal(large.span(), std::views::iota(uint64_t(1), uint64_t(4097))),
+           "stdlib/sort_shell_u64.jots:22  nested budgets truncate a maximum-size reverse sort");
+    const std::string_view boundary = "\xdf\xbf\xed\x9f\xbf\xee\x80\x80\xf0\x90\x80\x80";
+    expect(require(JotStr::find_utf8(k, boundary, boundary.substr(8))) == 8 &&
+               require(JotStr::find_utf8(k, std::string_view("a\0b", 3), std::string_view("\0b", 2))) == 1,
+           "stdlib/str_utf8_search.jots:150  valid scalar boundaries or embedded NUL break byte search");
+
+    expect(!verify_ir(edit23(vec, "%len < Cap", "%len <= Cap")).ok,
+           "src/jot_tcb.hpp:915  bounds grammar accepts a non-strict <= witness");
+    expect(!compile_unit(edit23(vec, "%len < Cap", "%len() < Cap")),
+           "src/jot_wave_compiler.hpp:1110  bounds parser silently skips an empty parenthesized operand");
+    expect(!verify_ir(edit23(vec, "%len < Cap", "1 < 2")).ok,
+           "src/jot_tcb.hpp:920  a constant tautology counts as an SSA index witness");
+    expect(!hybrid_accepts(edit23(vec, "%len < Cap", "%len < N")),
+           "src/jot_hybrid_verify.hpp:14795  wrong extent discharges the vector store obligation");
+    expect(!hybrid_accepts(edit23(sort, "max_steps = 16", "max_steps = 10")),
+           "src/jot_hybrid_verify.hpp:15140  ten gap iterations verify although N=2048 requires eleven");
+    // The changed sort returns zero shifts only at N=2048. Reverse order at that
+    // length requires shifts. Test both a matched IR/code pair and code alone.
+    const auto altered = edit23(sort, "wave.return(%swf)",
+        "%special:bool = cmp.eq(N, 2048)\n  %answer:u64 = select.scalar(%special, %z, %swf)\n  wave.return(%answer)");
+    const auto code = require(compile_unit(altered)).code;
+    check(code != sort.kernel.code && certify_unit(sort.ir, code).verified, "fresh machine-only mutation certificate");
+    expect(!hybrid_accepts(altered, code),
+           "src/jot_hybrid_verify.hpp:14548  finite sort oracle misses an incorrect shift count at N=2048");
+    expect(!hybrid_accepts(sort.ir, code),
+           "src/jot_hybrid_verify.hpp:14674  differential samples accept machine code disagreeing with canonical IR at N=2048");
+
+    const auto view = require(project_unit(sort.ir, {ProjectArch::Both}));
+    expect(view.pseudocode.contains("assert(jg < N)") && view.pseudocode.contains("exclusive_borrow(A)") &&
+               view.pseudocode.contains("N * sizeof(uint64_t) <= 262144"), "src/jot_projector.hpp:900  sort projection drops a contract");
+    expect(!view.pseudocode.contains("ArenaSlice from a live ArenaScope"),
+           "src/jot_projector.hpp:532  projection requires an arena even though aligned plain memory is accepted");
+    expect(!view.pseudocode.contains("std::is_sufficiently_aligned"),
+           "src/jot_projector.hpp:900  C++23 audit emits the C++26 alignment predicate");
+    StdlibUnit adopted;
+    adopted.spec = sort.spec;
+    adopted.ir = sort.ir;
+    adopted.merkle = sort.merkle;
+    adopted.contract = sort.contract;
+    adopted.kernel = sort.kernel;
+    adopted.cert = sort.cert;
+    adopted.hybrid = sort.hybrid;
+    adopted.contract.borrow_reqs.clear();
+    expect(!stdlib_detail::finish_unit(adopted).empty(),
+           "src/jot_stdlib.hpp:135  adoption checks ir_hash but accepts a contract with stripped borrows");
+}
+
 bool review_checks(const Example& dot, const Example& filter, std::span<const Example> lowerings, const WaveSuite& w,
                    const GemmFixture& gemm, const SiliconPhysicsProfile& profile, const AotFixture& nt, const Phase21& phase21,
-                   const Phase22& phase22, std::string_view bench) {
+                   const Phase22& phase22, const StdlibKernels& phase23, std::string_view bench) {
     unsigned failures = 0, checks = 0;
     auto expect = [&](bool ok, const char* what) {
         ++checks;
@@ -4826,6 +5196,10 @@ bool review_checks(const Example& dot, const Example& filter, std::span<const Ex
     review_phase22(phase22, expect);
     const unsigned failed22 = failures - failed_before22;
     std::printf("[review] Phase 2.2: %u passed, %u failed\n", checks - before22 - failed22, failed22);
+    const unsigned before23 = checks, failed_before23 = failures;
+    review_phase23(phase23, expect);
+    const unsigned failed23 = failures - failed_before23;
+    std::printf("[review] Phase 2.3: %u passed, %u failed\n", checks - before23 - failed23, failed23);
     std::printf("[review] total: %u passed, %u failed\n", checks - failures, failures);
     return failures == 0;
 }
@@ -4859,44 +5233,44 @@ int main(int argc, char** argv) {
         test_codec(dot);
         for (const Example& f : filters) test_codec(f);
         test_bad_binary();
-        std::puts("[1/22] PASS  IR codec, Merkle roots, SHA-256 and 4096 guarded decoder inputs");
+        std::puts("[1/25] PASS  IR codec, Merkle roots, SHA-256 and 4096 guarded decoder inputs");
         test_bad_code();
         test_decoder_buffers();
         const ExecutableUnit dot_unit = test_unit(dot);
         std::vector<ExecutableUnit> filter_units;
         for (const Example& f : filters) filter_units.push_back(test_unit(f));
-        std::puts("[2/22] PASS  validators, certificates, RX mappings and 8192 guarded decoder inputs (4 filter lowerings)");
+        std::puts("[2/25] PASS  validators, certificates, RX mappings and 8192 guarded decoder inputs (4 filter lowerings)");
         for (const auto& u : filter_units) test_guard_pages(Kernels{dot_unit, u});
-        std::puts("[3/22] PASS  PAGE_NOACCESS, canaries, 510 vector and tail masks, FFI gates");
+        std::puts("[3/25] PASS  PAGE_NOACCESS, canaries, 510 vector and tail masks, FFI gates");
         for (const auto& u : filter_units) test_ieee(Kernels{dot_unit, u});
-        std::puts("[4/22] PASS  IEEE-754, condition-scaled dot bounds and bit-exact stable filtering");
+        std::puts("[4/25] PASS  IEEE-754, condition-scaled dot bounds and bit-exact stable filtering");
         for (const auto& u : filter_units) test_abi(Kernels{dot_unit, u});
-        std::puts("[5/22] PASS  Win64 nonvolatile registers and MXCSR (every AOT regime entry)");
+        std::puts("[5/25] PASS  Win64 nonvolatile registers and MXCSR (every AOT regime entry)");
         static constexpr const char* kNames[] = {"aot_default", "v01", "c1", "a1"};
         for (size_t i = 0; i < filter_units.size(); ++i) test_regime_boundaries(filter_units[i], kNames[i]);
-        std::puts("[6/22] PASS  AOT regime boundaries: 15 N x out%64 in {0,32} x 6 selectivity patterns, PAGE_NOACCESS");
+        std::puts("[6/25] PASS  AOT regime boundaries: 15 N x out%64 in {0,32} x 6 selectivity patterns, PAGE_NOACCESS");
         test_vsib();
         const WaveSuite wave;
-        std::puts("[7/22] PASS  VSIB, four @wave examples, TCB, hybrid verification and RX loading");
+        std::puts("[7/25] PASS  VSIB, four @wave examples, TCB, hybrid verification and RX loading");
         test_wave_dense(wave);
-        std::puts("[8/22] PASS  dense @wave kernels, guard pages, IEEE-754, FFI, Win64 registers and MXCSR");
+        std::puts("[8/25] PASS  dense @wave kernels, guard pages, IEEE-754, FFI, Win64 registers and MXCSR");
         test_spmv(wave.spmv.unit);
-        std::puts("[9/22] PASS  sealed CSR, guarded SpMV rows 0..35, accuracy, immutability and ABI");
+        std::puts("[9/25] PASS  sealed CSR, guarded SpMV rows 0..35, accuracy, immutability and ABI");
         test_sat_bv();
         test_hybrid_rejections(wave);
-        std::puts("[10/22] PASS  SAT models, pigeonholes, BV proofs and counterexamples, Tier 1/2/3 rejections");
+        std::puts("[10/25] PASS  SAT models, pigeonholes, BV proofs and counterexamples, Tier 1/2/3 rejections");
         test_cache(wave);
-        std::puts("[11/22] PASS  proof cache reload, corruption recovery and LRU quota");
+        std::puts("[11/25] PASS  proof cache reload, corruption recovery and LRU quota");
         const GemmFixture gemm;
         test_frame_grammar();
         test_frame_binding(gemm);
         test_probe_abi();
-        std::puts("[12/22] PASS  abi.spill_frame, certificate and cache binding, three Win64 probe ABIs");
+        std::puts("[12/25] PASS  abi.spill_frame, certificate and cache binding, three Win64 probe ABIs");
         check_gemm_grid(gemm.unit);
         test_gemm_gates(gemm.unit);
         test_gemm_hybrid(gemm);
         const auto profile = test_silicon(gemm);
-        std::puts("[13/22] PASS  guarded GEMM, hybrid mutations, silicon probes and superopt winner");
+        std::puts("[13/25] PASS  guarded GEMM, hybrid mutations, silicon probes and superopt winner");
         const AotFixture nt;
         test_nt_exits();
         test_nt_axpy(nt.unit);
@@ -4907,36 +5281,43 @@ int main(int argc, char** argv) {
             test_mt_gemm(*pool, gemm.unit);
             test_mt_spmv(*pool, wave.spmv.unit);
         }
-        std::puts("[14/22] PASS  AOT NT exits, cache v4, guarded AXPY, SPSC, P-cores, GEMM and CSR partitions");
+        std::puts("[14/25] PASS  AOT NT exits, cache v4, guarded AXPY, SPSC, P-cores, GEMM and CSR partitions");
         test_arm_rejections();
         for (const auto* w : {&wave.axpy, &wave.clamp, &wave.dot, &wave.spmv})
             test_arm_unit(w->input, w->unit, dot.ir);
         test_arm_unit(dot, dot_unit, dot.ir);
         test_arm_unit(nt.input, nt.unit, dot.ir);
-        std::puts("[15/22] PASS  ARM64 TCB, AAPCS64, emulator guards and six native cross-ISA comparisons");
+        std::puts("[15/25] PASS  ARM64 TCB, AAPCS64, emulator guards and six native cross-ISA comparisons");
         for (const auto* e : {&dot, &wave.dot.input, &wave.spmv.input, &nt.input, &gemm.input}) test_projection(*e);
-        std::puts("[16/22] PASS  projector, three architectures, text, Markdown, JSON and unavailable GEMM");
+        std::puts("[16/25] PASS  projector, three architectures, text, Markdown, JSON and unavailable GEMM");
         const Phase21 p;
         test_types21(p.hash.input, p.dot.input);
         test_decoder21();
         test_gate21(p);
-        std::puts("[17/22] PASS  Phase 2.1 type layouts, decoder widths, division hazards and generic FFI ingress");
+        std::puts("[17/25] PASS  Phase 2.1 type layouts, decoder widths, division hazards and generic FFI ingress");
         test_examples21(p);
         test_ops21();
-        std::puts("[18/22] PASS  Phase 2.1 generic examples, cache, guard pages, numerical bounds and ABI");
+        std::puts("[18/25] PASS  Phase 2.1 generic examples, cache, guard pages, numerical bounds and ABI");
         test_projection21(p);
-        std::puts("[19/22] PASS  Phase 2.1 typed projections, JSON CLI and ARM64 unavailable reporting");
+        std::puts("[19/25] PASS  Phase 2.1 typed projections, JSON CLI and ARM64 unavailable reporting");
         const Phase22 q;
         test_contracts22(q);
-        std::puts("[20/22] PASS  Phase 2.2 IR, guarded division, call graphs, JOT-CERT/5 and JOT-CACHE/5");
+        std::puts("[20/25] PASS  Phase 2.2 IR, guarded division, call graphs, JOT-CERT/5 and JOT-CACHE/5");
         test_native22(q);
         test_ops22();
-        std::puts("[21/22] PASS  Phase 2.2 native control flow, checked arithmetic, spills, helpers and Win64 ABI");
+        std::puts("[21/25] PASS  Phase 2.2 native control flow, checked arithmetic, spills, helpers and Win64 ABI");
         test_hybrid22(q);
         test_projection22(q);
         const auto bench = test_bench22(q);
-        std::puts("[22/22] PASS  JOT-HYBRID/6 mutations, Phase 2.2 projections and benchmark JSON");
-        if (review && !review_checks(dot, filter, filters, wave, gemm, profile, nt, p, q, bench)) return 1;
+        std::puts("[22/25] PASS  JOT-HYBRID/7 mutations, Phase 2.2 projections and benchmark JSON");
+        const auto lib = require(StdlibKernels::build(std::filesystem::path(__FILE__).parent_path().parent_path() / "stdlib"));
+        test_arena23(lib);
+        std::puts("[23/25] PASS  VA guards, growth, scope reclamation, contract authentication and FFI gates");
+        test_native23(lib);
+        std::puts("[24/25] PASS  five certified RX stdlib containers, native edge cases and Win64 ABI");
+        test_audit23(lib, bench);
+        std::puts("[25/25] PASS  JOT-HYBRID/7 container mutations, audit projections and benchmark JSON");
+        if (review && !review_checks(dot, filter, filters, wave, gemm, profile, nt, p, q, lib, bench)) return 1;
         return 0;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "FAIL  %s\n", e.what());
