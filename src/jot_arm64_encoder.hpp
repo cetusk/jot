@@ -1476,4 +1476,398 @@ inline std::expected<Arm64ValidationReport, std::string> validate_arm64_unit(con
     return rep;
 }
 
+// =====================================================================================
+// Phase 2.5 -- full-whitelist assembler for the generic @wave -> AArch64 compiler
+// =====================================================================================
+// Every method emits exactly one whitelisted word whose provenance text is the TCB's own
+// disassembly of it (jot_arm64_wave_compiler.hpp re-checks 100% encoder / TCB agreement).
+// The legacy Arm64Asm above stays byte-identical for the six Phase 2.0 template kernels.
+namespace a64 {
+
+// AArch64 logical-immediate (N:immr:imms) encoding of `imm`, or nullopt when not encodable.
+inline std::optional<uint32_t> encode_bitmask(uint64_t imm, bool sf) {
+    if (!sf) {
+        if (imm > 0xFFFFFFFFull) return std::nullopt;
+        imm |= imm << 32;
+    }
+    if (imm == 0 || imm == ~uint64_t(0)) return std::nullopt;
+    unsigned size = 64;
+    while (size > 2) {
+        const unsigned half = size / 2;
+        const uint64_t mask = (uint64_t(1) << half) - 1;
+        if ((imm & mask) != ((imm >> half) & mask)) break;
+        size = half;
+    }
+    const uint64_t emask = size == 64 ? ~uint64_t(0) : ((uint64_t(1) << size) - 1);
+    const uint64_t elem = imm & emask;
+    const unsigned c = unsigned(std::popcount(elem));
+    if (c == 0 || c == size) return std::nullopt;
+    const uint64_t run = (c == 64) ? ~uint64_t(0) : ((uint64_t(1) << c) - 1);
+    for (unsigned r = 0; r < size; ++r) {
+        const uint64_t rot = r == 0 ? run : (((run >> r) | (run << (size - r))) & emask);
+        if (rot != elem) continue;
+        const unsigned N = size == 64 ? 1u : 0u;
+        const unsigned prefix = size == 64 ? 0u : ((0x3Fu << (std::countr_zero(size) + 1)) & 0x3Fu);
+        const unsigned imms = prefix | (c - 1);
+        if (!sf && N) return std::nullopt;
+        return (N << 12) | (r << 6) | imms;
+    }
+    return std::nullopt;
+}
+
+inline const char* cname(unsigned c) {
+    static const char* k[16] = {"eq", "ne", "hs", "lo", "mi", "pl", "vs", "vc", "hi", "ls", "ge", "lt", "gt", "le", "al", "nv"};
+    return k[c & 15u];
+}
+
+}  // namespace a64
+
+class Arm64GenAsm {
+public:
+    using Label = Arm64CodeBuffer::Label;
+    enum class M : uint8_t { B, H, W, X, S, D, Q };  // memory access type
+    explicit Arm64GenAsm(Arm64CodeBuffer& b) : b_(b) {}
+
+    Arm64CodeBuffer& buf() { return b_; }
+    void emit(uint32_t w, std::string desc) { b_.emit(w, std::move(desc)); }
+
+    // ---- moves / immediates ---------------------------------------------------------------
+    void movz(unsigned rd, uint32_t imm16, unsigned hw) { movw(0xD2800000u, "movz", rd, imm16, hw); }
+    void movn(unsigned rd, uint32_t imm16, unsigned hw) { movw(0x92800000u, "movn", rd, imm16, hw); }
+    void movk(unsigned rd, uint32_t imm16, unsigned hw) { movw(0xF2800000u, "movk", rd, imm16, hw); }
+    // Shortest movz / movn + movk sequence for a 64-bit constant.
+    void mov_imm(unsigned rd, uint64_t v) {
+        int zeros = 0, ones = 0;
+        for (unsigned h = 0; h < 4; ++h) {
+            const uint32_t c = uint32_t(v >> (16 * h)) & 0xFFFFu;
+            zeros += c == 0 ? 1 : 0;
+            ones += c == 0xFFFFu ? 1 : 0;
+        }
+        const bool inv = ones > zeros;
+        const uint32_t skip = inv ? 0xFFFFu : 0u;
+        bool first = true;
+        for (unsigned h = 0; h < 4; ++h) {
+            const uint32_t c = uint32_t(v >> (16 * h)) & 0xFFFFu;
+            if (c == skip) continue;
+            if (first) {
+                if (inv) movn(rd, (~c) & 0xFFFFu, h);
+                else movz(rd, c, h);
+                first = false;
+            } else {
+                movk(rd, c, h);
+            }
+        }
+        if (first) {  // 0 or all-ones
+            if (inv) movn(rd, 0, 0);
+            else movz(rd, 0, 0);
+        }
+    }
+    void mov(unsigned rd, unsigned rm) { log_reg(0xAA000000u, "orr", rd, a64::ZR, rm, true); }   // orr xd, xzr, xm
+    void mov_w(unsigned rd, unsigned rm) { log_reg(0x2A000000u, "orr", rd, a64::ZR, rm, false); }  // zero-extends 32 -> 64
+
+    // ---- add / sub ------------------------------------------------------------------------
+    void add_imm(unsigned rd, unsigned rn, uint32_t imm12) { addsub_imm(false, false, rd, rn, imm12); }
+    void sub_imm(unsigned rd, unsigned rn, uint32_t imm12) { addsub_imm(true, false, rd, rn, imm12); }
+    void subs_imm(unsigned rd, unsigned rn, uint32_t imm12) { addsub_imm(true, true, rd, rn, imm12); }
+    void adds_imm(unsigned rd, unsigned rn, uint32_t imm12) { addsub_imm(false, true, rd, rn, imm12); }
+    void cmp_imm(unsigned rn, uint32_t imm12) { addsub_imm(true, true, a64::ZR, rn, imm12); }
+    void cmn_imm(unsigned rn, uint32_t imm12) { addsub_imm(false, true, a64::ZR, rn, imm12); }
+    void sub_sp(uint32_t imm12) { addsub_imm(true, false, 31, 31, imm12, true); }
+    void add_sp(uint32_t imm12) { addsub_imm(false, false, 31, 31, imm12, true); }
+    // shift: 0 lsl, 1 lsr, 2 asr
+    void add(unsigned rd, unsigned rn, unsigned rm, unsigned shift = 0, unsigned amt = 0) { addsub_reg(false, false, rd, rn, rm, shift, amt); }
+    void sub(unsigned rd, unsigned rn, unsigned rm, unsigned shift = 0, unsigned amt = 0) { addsub_reg(true, false, rd, rn, rm, shift, amt); }
+    void subs(unsigned rd, unsigned rn, unsigned rm) { addsub_reg(true, true, rd, rn, rm, 0, 0); }
+    void adds(unsigned rd, unsigned rn, unsigned rm) { addsub_reg(false, true, rd, rn, rm, 0, 0); }
+    void cmp(unsigned rn, unsigned rm, unsigned shift = 0, unsigned amt = 0) { addsub_reg(true, true, a64::ZR, rn, rm, shift, amt); }
+    void neg(unsigned rd, unsigned rm) { addsub_reg(true, false, rd, a64::ZR, rm, 0, 0); }
+
+    // ---- logical --------------------------------------------------------------------------
+    void and_(unsigned rd, unsigned rn, unsigned rm) { log_reg(0x8A000000u, "and", rd, rn, rm, true); }
+    void orr(unsigned rd, unsigned rn, unsigned rm) { log_reg(0xAA000000u, "orr", rd, rn, rm, true); }
+    void eor(unsigned rd, unsigned rn, unsigned rm) { log_reg(0xCA000000u, "eor", rd, rn, rm, true); }
+    void mvn(unsigned rd, unsigned rm) {  // orn xd, xzr, xm
+        b_.emit(0xAA200000u | (a64::R(rm) << 16) | (31u << 5) | a64::R(rd), std::format("mvn {}, {}", a64::gx(rd), a64::gx(rm)));
+    }
+    // and / orr / eor xd, xn, #imm (logical immediate); false when `imm` is not encodable
+    bool and_imm(unsigned rd, unsigned rn, uint64_t imm) { return log_imm(0x92000000u, "and", rd, rn, imm); }
+    bool orr_imm(unsigned rd, unsigned rn, uint64_t imm) { return log_imm(0xB2000000u, "orr", rd, rn, imm); }
+    bool eor_imm(unsigned rd, unsigned rn, uint64_t imm) { return log_imm(0xD2000000u, "eor", rd, rn, imm); }
+
+    // ---- bitfield -------------------------------------------------------------------------
+    void lsl_imm(unsigned rd, unsigned rn, unsigned k) {
+        a64::need(k >= 1 && k <= 63, "lsl amount");
+        b_.emit(0xD3400000u | (((64u - k) & 63u) << 16) | ((63u - k) << 10) | (a64::R(rn) << 5) | a64::R(rd),
+                std::format("lsl {}, {}, #{}", a64::gx(rd), a64::gx(rn), k));
+    }
+    void lsr_imm(unsigned rd, unsigned rn, unsigned k) {
+        a64::need(k <= 63, "lsr amount");
+        b_.emit(0xD340FC00u | (k << 16) | (a64::R(rn) << 5) | a64::R(rd), std::format("lsr {}, {}, #{}", a64::gx(rd), a64::gx(rn), k));
+    }
+    void asr_imm(unsigned rd, unsigned rn, unsigned k) {
+        a64::need(k <= 63, "asr amount");
+        b_.emit(0x9340FC00u | (k << 16) | (a64::R(rn) << 5) | a64::R(rd), std::format("asr {}, {}, #{}", a64::gx(rd), a64::gx(rn), k));
+    }
+    void uxtb(unsigned rd, unsigned rn) { b_.emit(0x53001C00u | (a64::R(rn) << 5) | a64::R(rd), std::format("uxtb {}, {}", a64::gw(rd), a64::gw(rn))); }
+    void uxth(unsigned rd, unsigned rn) { b_.emit(0x53003C00u | (a64::R(rn) << 5) | a64::R(rd), std::format("uxth {}, {}", a64::gw(rd), a64::gw(rn))); }
+    void sxtb(unsigned rd, unsigned rn) { b_.emit(0x93401C00u | (a64::R(rn) << 5) | a64::R(rd), std::format("sxtb {}, {}", a64::gx(rd), a64::gw(rn))); }
+    void sxth(unsigned rd, unsigned rn) { b_.emit(0x93403C00u | (a64::R(rn) << 5) | a64::R(rd), std::format("sxth {}, {}", a64::gx(rd), a64::gw(rn))); }
+    void sxtw(unsigned rd, unsigned rn) { b_.emit(0x93407C00u | (a64::R(rn) << 5) | a64::R(rd), std::format("sxtw {}, {}", a64::gx(rd), a64::gw(rn))); }
+
+    // ---- conditional select / multiply / divide / bit ops ------------------------------------
+    void csel(unsigned rd, unsigned rn, unsigned rm, a64::Cond c) {
+        b_.emit(0x9A800000u | (a64::R(rm) << 16) | (uint32_t(c) << 12) | (a64::R(rn) << 5) | a64::R(rd),
+                std::format("csel {}, {}, {}, {}", a64::gx(rd), a64::gx(rn), a64::gx(rm), a64::cname(c)));
+    }
+    void cset(unsigned rd, a64::Cond c) {  // csinc xd, xzr, xzr, !c
+        b_.emit(0x9A9F07E0u | ((uint32_t(c) ^ 1u) << 12) | a64::R(rd), std::format("cset {}, {}", a64::gx(rd), a64::cname(c)));
+    }
+    void udiv(unsigned rd, unsigned rn, unsigned rm) { dp2(0x0800u, "udiv", rd, rn, rm); }
+    void sdiv(unsigned rd, unsigned rn, unsigned rm) { dp2(0x0C00u, "sdiv", rd, rn, rm); }
+    void lslv(unsigned rd, unsigned rn, unsigned rm) { dp2(0x2000u, "lsl", rd, rn, rm); }
+    void lsrv(unsigned rd, unsigned rn, unsigned rm) { dp2(0x2400u, "lsr", rd, rn, rm); }
+    void asrv(unsigned rd, unsigned rn, unsigned rm) { dp2(0x2800u, "asr", rd, rn, rm); }
+    void mul(unsigned rd, unsigned rn, unsigned rm) {
+        b_.emit(0x9B007C00u | (a64::R(rm) << 16) | (a64::R(rn) << 5) | a64::R(rd), std::format("mul {}, {}, {}", a64::gx(rd), a64::gx(rn), a64::gx(rm)));
+    }
+    void madd(unsigned rd, unsigned rn, unsigned rm, unsigned ra) { dp3(0x9B000000u, "madd", rd, rn, rm, ra); }
+    void msub(unsigned rd, unsigned rn, unsigned rm, unsigned ra) { dp3(0x9B008000u, "msub", rd, rn, rm, ra); }
+    void smulh(unsigned rd, unsigned rn, unsigned rm) {
+        b_.emit(0x9B407C00u | (a64::R(rm) << 16) | (a64::R(rn) << 5) | a64::R(rd), std::format("smulh {}, {}, {}", a64::gx(rd), a64::gx(rn), a64::gx(rm)));
+    }
+    void rbit(unsigned rd, unsigned rn) { dp1(0xDAC00000u, "rbit", rd, rn); }
+    void rev(unsigned rd, unsigned rn) { dp1(0xDAC00C00u, "rev", rd, rn); }
+    void clz(unsigned rd, unsigned rn) { dp1(0xDAC01000u, "clz", rd, rn); }
+    void nop() { b_.emit(0xD503201Fu, "nop"); }
+
+    // ---- branches -------------------------------------------------------------------------
+    void b(Label l) { b_.emit_fix(0x14000000u, l, Arm64CodeBuffer::Fix::Imm26, "b"); }
+    void bl(Label l) { b_.emit_fix(0x94000000u, l, Arm64CodeBuffer::Fix::Imm26, "bl"); }
+    void b_cond(a64::Cond c, Label l) { b_.emit_fix(0x54000000u | uint32_t(c), l, Arm64CodeBuffer::Fix::Imm19, std::format("b.{}", a64::cname(c))); }
+    void cbz(unsigned rt, Label l) { b_.emit_fix(0xB4000000u | a64::R(rt), l, Arm64CodeBuffer::Fix::Imm19, std::format("cbz {},", a64::gx(rt))); }
+    void cbnz(unsigned rt, Label l) { b_.emit_fix(0xB5000000u | a64::R(rt), l, Arm64CodeBuffer::Fix::Imm19, std::format("cbnz {},", a64::gx(rt))); }
+    void ret() { b_.emit(0xD65F03C0u, "ret"); }
+
+    // ---- loads / stores ([xn | sp, #uimm]) ---------------------------------------------------
+    static unsigned width(M m) {
+        switch (m) {
+            case M::B: return 1;
+            case M::H: return 2;
+            case M::W: case M::S: return 4;
+            case M::X: case M::D: return 8;
+            case M::Q: return 16;
+        }
+        return 1;
+    }
+    // Is [base, #off] encodable for an access of type m?
+    static bool uimm_ok(M m, int64_t off) {
+        const int64_t w = int64_t(width(m));
+        return off >= 0 && off % w == 0 && off / w < 4096;
+    }
+    void ldr(M m, unsigned rt, unsigned rn, uint32_t off = 0) { ldst(true, m, rt, rn, off); }
+    void str(M m, unsigned rt, unsigned rn, uint32_t off = 0) { ldst(false, m, rt, rn, off); }
+    // ldr s<t>, [xn, w<m>, uxtw #2]
+    void ldr_s_uxtw2(unsigned st, unsigned rn, unsigned wm) {
+        b_.emit(0xBC605800u | (a64::R(wm) << 16) | (a64::R(rn) << 5) | a64::R(st), std::format("ldr s{}, [{}, {}, uxtw #2]", st, a64::gx(rn), a64::gw(wm)));
+    }
+    // stp / ldp x|d, [sp, #off]  (verified spill-frame prologue / epilogue only)
+    void stp_sp(bool vec, unsigned r1, unsigned r2, uint32_t off) { pair(false, vec, r1, r2, off); }
+    void ldp_sp(bool vec, unsigned r1, unsigned r2, uint32_t off) { pair(true, vec, r1, r2, off); }
+
+    // ---- NEON -----------------------------------------------------------------------------
+    // three-same 4s / 2d arithmetic (base = the 4s encoding; dbl adds bit 22)
+    void v3(uint32_t base4s, const char* nm, unsigned d, unsigned n, unsigned m, bool dbl) {
+        const uint32_t base = base4s | (dbl ? 0x00400000u : 0u);
+        b_.emit(base | (a64::R(m) << 16) | (a64::R(n) << 5) | a64::R(d), std::format("{} {}, {}, {}", nm, arr(d, dbl), arr(n, dbl), arr(m, dbl)));
+    }
+    void fadd_v(unsigned d, unsigned n, unsigned m, bool dbl) { v3(0x4E20D400u, "fadd", d, n, m, dbl); }
+    void fsub_v(unsigned d, unsigned n, unsigned m, bool dbl) { v3(0x4EA0D400u, "fsub", d, n, m, dbl); }
+    void fmul_v(unsigned d, unsigned n, unsigned m, bool dbl) { v3(0x6E20DC00u, "fmul", d, n, m, dbl); }
+    void fdiv_v(unsigned d, unsigned n, unsigned m, bool dbl) { v3(0x6E20FC00u, "fdiv", d, n, m, dbl); }
+    void fmla_v(unsigned d, unsigned n, unsigned m, bool dbl) { v3(0x4E20CC00u, "fmla", d, n, m, dbl); }
+    void faddp_v(unsigned d, unsigned n, unsigned m, bool dbl) { v3(0x6E20D400u, "faddp", d, n, m, dbl); }
+    void fcmgt_v(unsigned d, unsigned n, unsigned m, bool dbl) { v3(0x6EA0E400u, "fcmgt", d, n, m, dbl); }
+    void add_v(unsigned d, unsigned n, unsigned m, bool dbl) { v3(0x4EA08400u, "add", d, n, m, dbl); }
+    void sub_v(unsigned d, unsigned n, unsigned m, bool dbl) { v3(0x6EA08400u, "sub", d, n, m, dbl); }
+    void mul_4s(unsigned d, unsigned n, unsigned m) { v3(0x4EA09C00u, "mul", d, n, m, false); }
+    void cmgt_v(unsigned d, unsigned n, unsigned m, bool dbl) { v3(0x4EA03400u, "cmgt", d, n, m, dbl); }
+    void cmhi_v(unsigned d, unsigned n, unsigned m, bool dbl) { v3(0x6EA03400u, "cmhi", d, n, m, dbl); }
+    void and_16b(unsigned d, unsigned n, unsigned m) { v16(0x4E201C00u, "and", d, n, m); }
+    void orr_16b(unsigned d, unsigned n, unsigned m) { v16(0x4EA01C00u, "orr", d, n, m); }
+    void eor_16b(unsigned d, unsigned n, unsigned m) { v16(0x6E201C00u, "eor", d, n, m); }
+    void bsl_16b(unsigned d, unsigned n, unsigned m) { v16(0x6E601C00u, "bsl", d, n, m); }
+    void mov_16b(unsigned d, unsigned n) {
+        b_.emit(0x4EA01C00u | (a64::R(n) << 16) | (n << 5) | a64::R(d), std::format("mov v{}.16b, v{}.16b", d, n));
+    }
+    void zero_q(unsigned d) { v16(0x6E201C00u, "eor", d, d, d); }
+    void mvn_16b(unsigned d, unsigned n) { b_.emit(0x6E205800u | (a64::R(n) << 5) | a64::R(d), std::format("mvn v{}.16b, v{}.16b", d, n)); }
+    void fsqrt_v(unsigned d, unsigned n, bool dbl) { v2(0x6EA1F800u, "fsqrt", d, n, dbl); }
+    void fabs_v(unsigned d, unsigned n, bool dbl) { v2(0x4EA0F800u, "fabs", d, n, dbl); }
+    void fneg_v(unsigned d, unsigned n, bool dbl) { v2(0x6EA0F800u, "fneg", d, n, dbl); }
+    void cnt_8b(unsigned d, unsigned n) { b_.emit(0x0E205800u | (a64::R(n) << 5) | a64::R(d), std::format("cnt v{}.8b, v{}.8b", d, n)); }
+    void addv_8b(unsigned d, unsigned n) { b_.emit(0x0E31B800u | (a64::R(n) << 5) | a64::R(d), std::format("addv b{}, v{}.8b", d, n)); }
+    void movi_ones(unsigned d) { b_.emit(0x6F07E7E0u | a64::R(d), std::format("movi v{}.2d, #0xffffffffffffffff", d)); }
+    void faddp_pair(unsigned d, unsigned n, bool dbl) {  // faddp s, v.2s / faddp d, v.2d
+        b_.emit((dbl ? 0x7E70D800u : 0x7E30D800u) | (a64::R(n) << 5) | a64::R(d),
+                dbl ? std::format("faddp d{}, v{}.2d", d, n) : std::format("faddp s{}, v{}.2s", d, n));
+    }
+    void dup_elem(unsigned d, unsigned n, unsigned lane, bool dbl) {
+        a64::need(lane < (dbl ? 2u : 4u), "dup lane");
+        const uint32_t imm5 = dbl ? (8u | (lane << 4)) : (4u | (lane << 3));
+        b_.emit(0x4E000400u | (imm5 << 16) | (a64::R(n) << 5) | a64::R(d),
+                dbl ? std::format("dup v{}.2d, v{}.d[{}]", d, n, lane) : std::format("dup v{}.4s, v{}.s[{}]", d, n, lane));
+    }
+    void dup_gen(unsigned d, unsigned rn, bool dbl) {
+        b_.emit((dbl ? 0x4E080C00u : 0x4E040C00u) | (a64::R(rn) << 5) | a64::R(d),
+                dbl ? std::format("dup v{}.2d, {}", d, a64::gx(rn)) : std::format("dup v{}.4s, {}", d, a64::gw(rn)));
+    }
+    void ins_gen(unsigned d, unsigned lane, unsigned rn, bool dbl) {
+        a64::need(lane < (dbl ? 2u : 4u), "ins lane");
+        const uint32_t imm5 = dbl ? (8u | (lane << 4)) : (4u | (lane << 3));
+        b_.emit(0x4E001C00u | (imm5 << 16) | (a64::R(rn) << 5) | a64::R(d),
+                dbl ? std::format("mov v{}.d[{}], {}", d, lane, a64::gx(rn)) : std::format("mov v{}.s[{}], {}", d, lane, a64::gw(rn)));
+    }
+    void ins_elem(unsigned d, unsigned lane, unsigned n, unsigned lane2, bool dbl) {
+        a64::need(lane < (dbl ? 2u : 4u) && lane2 < (dbl ? 2u : 4u), "ins lane");
+        const uint32_t imm5 = dbl ? (8u | (lane << 4)) : (4u | (lane << 3));
+        const uint32_t imm4 = dbl ? (lane2 << 3) : (lane2 << 2);
+        b_.emit(0x6E000400u | (imm5 << 16) | (imm4 << 11) | (a64::R(n) << 5) | a64::R(d),
+                std::format("mov v{}.{}[{}], v{}.{}[{}]", d, dbl ? 'd' : 's', lane, n, dbl ? 'd' : 's', lane2));
+    }
+    void umov(unsigned rd, unsigned n, unsigned lane, bool dbl) {  // mov w, v.s[i] / mov x, v.d[i]
+        a64::need(lane < (dbl ? 2u : 4u), "umov lane");
+        const uint32_t imm5 = dbl ? (8u | (lane << 4)) : (4u | (lane << 3));
+        b_.emit((dbl ? 0x4E003C00u : 0x0E003C00u) | (imm5 << 16) | (a64::R(n) << 5) | a64::R(rd),
+                dbl ? std::format("mov {}, v{}.d[{}]", a64::gx(rd), n, lane) : std::format("mov {}, v{}.s[{}]", a64::gw(rd), n, lane));
+    }
+
+    // ---- scalar FP (s / d) ----------------------------------------------------------------------
+    void fp2(uint32_t opcode, const char* nm, unsigned d, unsigned n, unsigned m, bool dbl) {
+        b_.emit(0x1E200800u | (dbl ? 0x00400000u : 0u) | (a64::R(m) << 16) | (opcode << 12) | (a64::R(n) << 5) | a64::R(d),
+                std::format("{} {}{}, {}{}, {}{}", nm, fc(dbl), d, fc(dbl), n, fc(dbl), m));
+    }
+    void fmul_s(unsigned d, unsigned n, unsigned m, bool dbl) { fp2(0, "fmul", d, n, m, dbl); }
+    void fdiv_s(unsigned d, unsigned n, unsigned m, bool dbl) { fp2(1, "fdiv", d, n, m, dbl); }
+    void fadd_s(unsigned d, unsigned n, unsigned m, bool dbl) { fp2(2, "fadd", d, n, m, dbl); }
+    void fsub_s(unsigned d, unsigned n, unsigned m, bool dbl) { fp2(3, "fsub", d, n, m, dbl); }
+    void fmadd_s(unsigned d, unsigned n, unsigned m, unsigned a, bool dbl) {
+        b_.emit(0x1F000000u | (dbl ? 0x00400000u : 0u) | (a64::R(m) << 16) | (a64::R(a) << 10) | (a64::R(n) << 5) | a64::R(d),
+                std::format("fmadd {0}{1}, {0}{2}, {0}{3}, {0}{4}", fc(dbl), d, n, m, a));
+    }
+    void fp1(uint32_t opcode, const char* nm, unsigned d, unsigned n, bool dbl) {
+        b_.emit(0x1E204000u | (dbl ? 0x00400000u : 0u) | (opcode << 15) | (a64::R(n) << 5) | a64::R(d),
+                std::format("{} {}{}, {}{}", nm, fc(dbl), d, fc(dbl), n));
+    }
+    void fmov_s(unsigned d, unsigned n, bool dbl) { fp1(0, "fmov", d, n, dbl); }
+    void fabs_s(unsigned d, unsigned n, bool dbl) { fp1(1, "fabs", d, n, dbl); }
+    void fneg_s(unsigned d, unsigned n, bool dbl) { fp1(2, "fneg", d, n, dbl); }
+    void fsqrt_s(unsigned d, unsigned n, bool dbl) { fp1(3, "fsqrt", d, n, dbl); }
+    void fcvt_d_s(unsigned d, unsigned n) { b_.emit(0x1E22C000u | (a64::R(n) << 5) | a64::R(d), std::format("fcvt d{}, s{}", d, n)); }
+    void fcvt_s_d(unsigned d, unsigned n) { b_.emit(0x1E624000u | (a64::R(n) << 5) | a64::R(d), std::format("fcvt s{}, d{}", d, n)); }
+    void fcmp(unsigned n, unsigned m, bool dbl) {
+        b_.emit(0x1E202000u | (dbl ? 0x00400000u : 0u) | (a64::R(m) << 16) | (a64::R(n) << 5), std::format("fcmp {0}{1}, {0}{2}", fc(dbl), n, m));
+    }
+    void fcsel(unsigned d, unsigned n, unsigned m, a64::Cond c, bool dbl) {
+        b_.emit(0x1E200C00u | (dbl ? 0x00400000u : 0u) | (a64::R(m) << 16) | (uint32_t(c) << 12) | (a64::R(n) << 5) | a64::R(d),
+                std::format("fcsel {0}{1}, {0}{2}, {0}{3}, {4}", fc(dbl), d, n, m, a64::cname(c)));
+    }
+    void scvtf(unsigned d, unsigned rn, bool dbl) {
+        b_.emit((dbl ? 0x9E620000u : 0x9E220000u) | (a64::R(rn) << 5) | a64::R(d), std::format("scvtf {}{}, {}", fc(dbl), d, a64::gx(rn)));
+    }
+    void fcvtzs(unsigned rd, unsigned n, bool dbl) {
+        b_.emit((dbl ? 0x9E780000u : 0x9E380000u) | (a64::R(n) << 5) | a64::R(rd), std::format("fcvtzs {}, {}{}", a64::gx(rd), fc(dbl), n));
+    }
+    void fmov_d_x(unsigned d, unsigned rn) { b_.emit(0x9E670000u | (a64::R(rn) << 5) | a64::R(d), std::format("fmov d{}, {}", d, a64::gx(rn))); }
+    void fmov_x_d(unsigned rd, unsigned n) { b_.emit(0x9E660000u | (a64::R(n) << 5) | a64::R(rd), std::format("fmov {}, d{}", a64::gx(rd), n)); }
+    void fmov_s_w(unsigned d, unsigned rn) { b_.emit(0x1E270000u | (a64::R(rn) << 5) | a64::R(d), std::format("fmov s{}, {}", d, a64::gw(rn))); }
+    void fmov_w_s(unsigned rd, unsigned n) { b_.emit(0x1E260000u | (a64::R(n) << 5) | a64::R(rd), std::format("fmov {}, s{}", a64::gw(rd), n)); }
+
+private:
+    static char fc(bool dbl) { return dbl ? 'd' : 's'; }
+    static std::string arr(unsigned r, bool dbl) { return std::format("v{}.{}", r, dbl ? "2d" : "4s"); }
+    static std::string spx(unsigned r) { return r == 31 ? std::string("sp") : a64::gx(r); }
+    void movw(uint32_t base, const char* nm, unsigned rd, uint32_t imm16, unsigned hw) {
+        a64::need(imm16 <= 0xFFFFu && hw < 4, "move-wide immediate");
+        b_.emit(base | (uint32_t(hw) << 21) | (imm16 << 5) | a64::R(rd),
+                hw ? std::format("{} {}, #0x{:x}, lsl #{}", nm, a64::gx(rd), imm16, hw * 16) : std::format("{} {}, #0x{:x}", nm, a64::gx(rd), imm16));
+    }
+    void addsub_imm(bool sub, bool s, unsigned rd, unsigned rn, uint32_t imm12, bool spform = false) {
+        a64::need(imm12 < 4096, "add/sub imm12 out of range");
+        const uint32_t w = 0x91000000u | (sub ? 0x40000000u : 0u) | (s ? 0x20000000u : 0u) | (imm12 << 10) | (a64::R(rn) << 5) | a64::R(rd);
+        std::string d;
+        if (s && rd == 31) d = std::format("{} {}, #{}", sub ? "cmp" : "cmn", spx(rn), imm12);
+        else if (s) d = std::format("{}s {}, {}, #{}", sub ? "sub" : "add", a64::gx(rd), spx(rn), imm12);
+        else d = std::format("{} {}, {}, #{}", sub ? "sub" : "add", spx(rd), spx(rn), imm12);
+        (void)spform;
+        b_.emit(w, std::move(d));
+    }
+    void addsub_reg(bool sub, bool s, unsigned rd, unsigned rn, unsigned rm, unsigned shift, unsigned amt) {
+        a64::need(shift < 3 && amt < 64, "add/sub shift");
+        const uint32_t w = 0x8B000000u | (sub ? 0x40000000u : 0u) | (s ? 0x20000000u : 0u) | (uint32_t(shift) << 22) | (a64::R(rm) << 16) |
+                           (uint32_t(amt) << 10) | (a64::R(rn) << 5) | a64::R(rd);
+        static const char* kS[3] = {"lsl", "lsr", "asr"};
+        const std::string sh = amt ? std::format(", {} #{}", kS[shift], amt) : std::string();
+        if (s && rd == 31) b_.emit(w, std::format("{} {}, {}{}", sub ? "cmp" : "cmn", a64::gx(rn), a64::gx(rm), sh));
+        else b_.emit(w, std::format("{}{} {}, {}, {}{}", sub ? "sub" : "add", s ? "s" : "", a64::gx(rd), a64::gx(rn), a64::gx(rm), sh));
+    }
+    void log_reg(uint32_t base, const char* nm, unsigned rd, unsigned rn, unsigned rm, bool sf) {
+        const uint32_t w = base | (a64::R(rm) << 16) | (a64::R(rn) << 5) | a64::R(rd);
+        if (std::string_view(nm) == "orr" && rn == 31) b_.emit(w, std::format("mov {}, {}", a64::g(rd, sf), a64::g(rm, sf)));
+        else b_.emit(w, std::format("{} {}, {}, {}", nm, a64::g(rd, sf), a64::g(rn, sf), a64::g(rm, sf)));
+    }
+    bool log_imm(uint32_t base, const char* nm, unsigned rd, unsigned rn, uint64_t imm) {
+        const auto e = a64::encode_bitmask(imm, true);
+        if (!e) return false;
+        a64::need(rd != 31, "logical immediate into sp");
+        b_.emit(base | (*e << 10) | (a64::R(rn) << 5) | a64::R(rd), std::format("{} {}, {}, #0x{:x}", nm, a64::gx(rd), a64::gx(rn), imm));
+        return true;
+    }
+    void dp1(uint32_t base, const char* nm, unsigned rd, unsigned rn) {
+        b_.emit(base | (a64::R(rn) << 5) | a64::R(rd), std::format("{} {}, {}", nm, a64::gx(rd), a64::gx(rn)));
+    }
+    void dp2(uint32_t opc, const char* nm, unsigned rd, unsigned rn, unsigned rm) {
+        b_.emit(0x9AC00000u | opc | (a64::R(rm) << 16) | (a64::R(rn) << 5) | a64::R(rd), std::format("{} {}, {}, {}", nm, a64::gx(rd), a64::gx(rn), a64::gx(rm)));
+    }
+    void dp3(uint32_t base, const char* nm, unsigned rd, unsigned rn, unsigned rm, unsigned ra) {
+        b_.emit(base | (a64::R(rm) << 16) | (a64::R(ra) << 10) | (a64::R(rn) << 5) | a64::R(rd),
+                std::format("{} {}, {}, {}, {}", nm, a64::gx(rd), a64::gx(rn), a64::gx(rm), a64::gx(ra)));
+    }
+    void v16(uint32_t base, const char* nm, unsigned d, unsigned n, unsigned m) {
+        if (base == 0x4EA01C00u && n == m) {
+            mov_16b(d, n);
+            return;
+        }
+        b_.emit(base | (a64::R(m) << 16) | (a64::R(n) << 5) | a64::R(d), std::format("{} v{}.16b, v{}.16b, v{}.16b", nm, d, n, m));
+    }
+    void v2(uint32_t base4s, const char* nm, unsigned d, unsigned n, bool dbl) {
+        b_.emit(base4s | (dbl ? 0x00400000u : 0u) | (a64::R(n) << 5) | a64::R(d), std::format("{} {}, {}", nm, arr(d, dbl), arr(n, dbl)));
+    }
+    void ldst(bool load, M m, unsigned rt, unsigned rn, uint32_t off) {
+        a64::need(uimm_ok(m, int64_t(off)), "ldr/str unsigned offset out of range");
+        uint32_t base = 0;
+        std::string t, mn = load ? "ldr" : "str";
+        switch (m) {
+            case M::B: base = 0x39000000u, t = a64::gw(rt), mn += "b"; break;
+            case M::H: base = 0x79000000u, t = a64::gw(rt), mn += "h"; break;
+            case M::W: base = 0xB9000000u, t = a64::gw(rt); break;
+            case M::X: base = 0xF9000000u, t = a64::gx(rt); break;
+            case M::S: base = 0xBD000000u, t = std::format("s{}", rt); break;
+            case M::D: base = 0xFD000000u, t = std::format("d{}", rt); break;
+            case M::Q: base = 0x3D800000u, t = std::format("q{}", rt); break;
+        }
+        if (load) base |= 0x00400000u;
+        const uint32_t scaled = off / width(m);
+        b_.emit(base | (scaled << 10) | (a64::R(rn) << 5) | a64::R(rt),
+                off ? std::format("{} {}, [{}, #{}]", mn, t, spx(rn), off) : std::format("{} {}, [{}]", mn, t, spx(rn)));
+    }
+    void pair(bool load, bool vec, unsigned r1, unsigned r2, uint32_t off) {
+        a64::need(off % 8 == 0 && off / 8 < 64, "stp/ldp offset");
+        const uint32_t base = (vec ? 0x6D000000u : 0xA9000000u) | (load ? 0x00400000u : 0u);
+        const std::string a = vec ? std::format("d{}", r1) : a64::gx(r1), b = vec ? std::format("d{}", r2) : a64::gx(r2);
+        b_.emit(base | ((off / 8) << 15) | (a64::R(r2) << 10) | (31u << 5) | a64::R(r1),
+                off ? std::format("{} {}, {}, [sp, #{}]", load ? "ldp" : "stp", a, b, off) : std::format("{} {}, {}, [sp]", load ? "ldp" : "stp", a, b));
+    }
+    Arm64CodeBuffer& b_;
+};
+
 }  // namespace jot
