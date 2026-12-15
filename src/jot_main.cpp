@@ -1827,6 +1827,8 @@ struct RunBuf {
 // build (Phase 2.5 Slice 2.5C: standalone AOT native artifacts, zero external assembler / linker)
 // =====================================================================================
 std::string hybrid_schema_tag() { return std::string(kHybridVerifierSchema.substr(0, kHybridVerifierSchema.find(' '))); }
+static_assert(kHybridVerifierSchema.substr(0, kHybridVerifierSchema.find(' ')) == aot::detail::kExeHybridSchema,
+              "the executable emitter must require the provenance of this build's hybrid verifier");
 std::string arm64_cert_schema(const Arm64Certificate& c) { return c.extended ? "JOT-ARM64-CERT/2" : "JOT-ARM64-CERT/1"; }
 
 // EmitInput of a TCB-certified (JOT-CERT/6) x86-64 pipeline; `hybrid_verified` is the JOT-HYBRID/8 verdict on the same bytes.

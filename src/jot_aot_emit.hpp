@@ -254,9 +254,13 @@ inline bool is_versioned_schema(std::string_view s, std::string_view prefix) noe
     return true;
 }
 
+// The hybrid schema a standalone executable requires (PHASE_S1_SPEC section 2.1): older verifiers did not check the
+// capability gate it seals.
+inline constexpr std::string_view kExeHybridSchema = "JOT-HYBRID/8";
+
 // The certificate schema must be the one the target architecture's TCB mints, and x86-64 artifacts additionally carry
 // the JOT-HYBRID/<n> provenance of the 3-tier hybrid verifier (ARM64 artifacts carry none or a well-formed one).
-inline std::expected<void, std::string> check_schemas(const EmitInput& in) {
+inline std::expected<void, std::string> check_schemas(const EmitInput& in, bool exe) {
     if (in.cert_schema.empty()) return err("aot.missing_cert_schema", "cert_schema is empty");
     if (in.arch == Arch::X86_64) {
         if (in.cert_schema != kCertSchema) {
@@ -272,6 +276,9 @@ inline std::expected<void, std::string> check_schemas(const EmitInput& in) {
     }
     if (!in.hybrid_schema.empty() && !is_versioned_schema(in.hybrid_schema, "JOT-HYBRID/")) {
         return err("aot.bad_schema", "hybrid_schema is not of the form JOT-HYBRID/<n>");
+    }
+    if (exe && in.hybrid_schema != kExeHybridSchema) {
+        return err("aot.hybrid_schema_mismatch", "standalone executables require the current {} provenance (got {})", kExeHybridSchema, in.hybrid_schema);
     }
     return {};
 }
@@ -322,7 +329,7 @@ inline std::expected<Plan, std::string> make_plan(const EmitInput& in, bool exe 
     for (char ch : in.cert_schema + in.hybrid_schema) {
         if (ch < 0x20 || ch > 0x7e) return err("aot.bad_schema", "schema strings are single-line printable ASCII");
     }
-    if (auto s = check_schemas(in); !s) return std::unexpected(s.error());
+    if (auto s = check_schemas(in, exe); !s) return std::unexpected(s.error());
     if (c.params.size() > abi::kKernelCtxMaxArgs) {
         return err("aot.too_many_params", "{} parameters (KernelCtx carries at most {})", c.params.size(), abi::kKernelCtxMaxArgs);
     }

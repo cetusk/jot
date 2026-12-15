@@ -1631,7 +1631,10 @@ inline IrCheckResult verify_ir(const UnitIR& ir) {
         if (grounding == 0) add("ir.grounding_missing", "@axiom", "axiom.grounding(...) is required");
         if (ensures == 0) add("ir.ensures_missing", "@axiom", "at least one 'ensures' postcondition is required");
         const auto& R = res.contract.region_params;
-        if (R.empty()) add("ir.no_regions", "@axiom", "no region parameters declared");
+        // Phase S1: `spec() -> <scalar>` is a complete contract, its result is its only effect. A unit that takes scalars but
+        // no region, or neither takes nor returns anything, still has none.
+        const bool pure_result = sig && sig->args.empty() && parse_scalar(res.contract.ret_type).has_value();
+        if (R.empty() && !pure_result) add("ir.no_regions", "@axiom", "no region parameters declared");
         for (size_t i = 0; i < R.size(); ++i) {
             for (size_t j = i + 1; j < R.size(); ++j) {
                 if (!disjoint.count(std::minmax(R[i], R[j]))) {

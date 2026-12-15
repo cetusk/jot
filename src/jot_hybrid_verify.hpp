@@ -211,7 +211,8 @@ inline constexpr std::string_view kHybridVerifierSchema =
     "/gate-span(24B,slot-ro)+gate-stack(+48B)+zt-host(fail,trip)+poll-in-ranked-loop+cancel-latency "
     "opt-c1=byte-mask32(ir-interp,emu-vpcmpeqb-vpmovmskb-tzcnt)/window32(sat)+ctz-exact/witness(+31) "
     "opt-c2=const-mask(form,sat)+radix-iso(alpha)+const-bound-reload+const-for-trips(p23) "
-    "s1=const-extent-units+p23-ref-host(trace,stdout,polls,success-oracle)+cap-effects report=bound(ir,code,cert)";
+    "s1=const-extent-units(dimensionless-oracle,literal<=64Ki)+p23-ref-host(trace,stdout,polls,success-oracle)+cap-effects+void-units"
+    "+const-for-trips(all)+ctx-flow(spill,vec) report=bound(ir,code,cert)";
 
 // Digest of a report's binding and contents (elapsed times are measurements, not proofs).
 inline Digest hybrid_report_digest(const HybridVerifyReport& r) {
@@ -6558,12 +6559,12 @@ public:
             }
             vs.push_back(s);
             for (;;) {
-                if (++steps > (probe_ ? budget_ : concrete_ ? 6'000'000u : 200'000u)) {
+                if (++steps > (probe_ ? budget_ : concrete_ || M_.const_extents() ? 6'000'000u : 200'000u)) {
                     if (probe_) {
                         truncated = true;
                         return;
                     }
-                    violation(i, std::format("{} exploration budget exhausted{}", run_name(), concrete_ ? "" : " (loop entered at N = 0?)"));
+                    violation(i, std::format("{} exploration budget exhausted{}", run_name(), concrete_ || M_.const_extents() ? "" : " (loop entered at N = 0?)"));
                     return;
                 }
                 const XInst& x = X_[i];
@@ -12497,6 +12498,20 @@ inline std::optional<uint64_t> eval_extent(const UnitModel& M, std::string_view 
     return uint64_t(*v);
 }
 
+// A literal extent (region_mut<u8, 4097>) does not grow with the corpus dimensions, so it may exceed their allocation
+// limit; past kCorpusElems elements it trades corpus repetitions for region size (corpus_reps), keeping the work bounded.
+inline constexpr uint64_t kCorpusElems = 4096, kMaxLiteralElems = uint64_t(1) << 16;
+inline uint64_t max_corpus_elems(const Param& p) { return parse_lit(p.size_expr) ? kMaxLiteralElems : kCorpusElems; }
+inline int corpus_reps(const UnitModel& M, int reps, int floor) {
+    uint64_t scale = 1;
+    for (const Param& p : M.params) {
+        if (const auto k = p.region ? parse_lit(p.size_expr) : std::nullopt) {
+            scale = std::max(scale, (std::min(*k, kMaxLiteralElems) + kCorpusElems - 1) / kCorpusElems);
+        }
+    }
+    return std::min(reps, std::max(floor, int(uint64_t(reps) / scale)));
+}
+
 // Fills a region's bytes: mode 0 random bits, 1 small values, 2 ascending (with duplicates), 3 specials.
 inline void fill_region(const UnitModel& M, RegionBuf& r, uint64_t count, int mode, Rng& g) {
     r.bytes.assign(size_t(count * r.es), 0);
@@ -12624,7 +12639,8 @@ inline void differential(const UnitModel& M, std::span<const XInst> X0, TierRepo
     }
     const bool f64ret = M.ret_type == "f64";
     const int rbits = int_bits(M.ret_type);
-    if (!f64ret && rbits == 0) {
+    const bool void_ret = M.ret_type == "void";  // no result: rax is unspecified at ret, the effects alone are compared
+    if (!f64ret && rbits == 0 && !void_ret) {
         fail(R, "tier1.p22_mc_binding", "@axiom", std::format("result type '{}' outside the differential subset", M.ret_type));
         return;
     }
@@ -12670,11 +12686,11 @@ inline void differential(const UnitModel& M, std::span<const XInst> X0, TierRepo
     }
     uint64_t combos = 1;
     for (size_t k = 0; k < slots.size() && combos <= 4096; ++k) combos *= 8;
-    const bool exhaustive = combos <= 4096;
-    const int enum_reps = slots.empty() ? 256 : exhaustive ? int(std::max<uint64_t>(combos, 64)) : 4096;
+    const int enum_reps = corpus_reps(M, slots.empty() ? 256 : int(std::clamp<uint64_t>(combos, 64, 4096)), 16);
+    const bool exhaustive = combos <= uint64_t(enum_reps);
     uint64_t enum_runs = 0;
     for (uint64_t n : kNs) {
-        const int reps = n == 1 ? enum_reps : n <= 9 ? 40 : 16;
+        const int reps = n == 1 ? enum_reps : corpus_reps(M, n <= 9 ? 40 : 16, 4);
         for (int rep = 0; rep < reps && failures < 3; ++rep) {
             const int mode = rep % 4;
             // ---- inputs --------------------------------------------------------------------------------
@@ -12691,8 +12707,13 @@ inline void differential(const UnitModel& M, std::span<const XInst> X0, TierRepo
                 if (!p.region) continue;
                 std::optional<uint64_t> cnt = eval_extent(M, p.size_expr, n);
                 if (const int xi = M.param_index(trim(p.size_expr)); xi >= 0 && roles.extent[size_t(xi)]) cnt = argv[size_t(xi)];
-                if (!cnt || *cnt > 4096) {
+                if (!cnt) {
                     fail(R, "tier1.p22_mc_binding", p.name, std::format("region extent '{}' is not evaluable at N = {}", p.size_expr, n));
+                    return;
+                }
+                if (*cnt > max_corpus_elems(p)) {
+                    fail(R, "tier1.p22_mc_binding", p.name, std::format("region extent '{}' is {} elements at N = {}: the differential corpus covers at most {}",
+                                                                        p.size_expr, *cnt, n, max_corpus_elems(p)));
                     return;
                 }
                 RegionBuf rb;
@@ -12839,7 +12860,7 @@ inline void differential(const UnitModel& M, std::span<const XInst> X0, TierRepo
             std::string why;
             const uint64_t mret = f64ret ? E.y[0][0] : trunc_to(E.g[0], rbits);
             const uint64_t iref = f64ret ? iret->u : trunc_to(iret->u, rbits);
-            if (mret != iref) why = std::format("result 0x{:x} != @wave semantics 0x{:x}", mret, iref);
+            if (!void_ret && mret != iref) why = std::format("result 0x{:x} != @wave semantics 0x{:x}", mret, iref);
             for (size_t k = 0; k < regs.size() && why.empty(); ++k) {
                 const auto& mb = E.segs[3 + k].b;
                 if (mb != iregs[k].bytes) {
@@ -12931,9 +12952,9 @@ inline void differential(const UnitModel& M, std::span<const XInst> X0, TierRepo
     if (!failures) {
         R.proofs.push_back(std::format("differential machine binding: {} corpus runs (N in 0..100, special / small / ascending / random data, "
                                        "every span through {} direct calls), {} emulated instructions == @wave semantics bit-exactly "
-                                       "(result, region_mut bytes, rsp, rbx/rbp/rsi/rdi/r12..r15, xmm6..xmm15); N = 1 edge enumeration: "
+                                       "({}region_mut bytes, rsp, rbx/rbp/rsi/rdi/r12..r15, xmm6..xmm15); N = 1 edge enumeration: "
                                        "{} runs over {} integer slots{}{}",
-                                       S.runs, S.calls, S.emu_steps, enum_runs, slots.size(), exhaustive ? " (exhaustive)" : " (sampled)",
+                                       S.runs, S.calls, S.emu_steps, void_ret ? "" : "result, ", enum_runs, slots.size(), exhaustive ? " (exhaustive)" : " (sampled)",
                                        S.oracle_checks ? std::format("; search contract evaluated on {} sorted runs", S.oracle_checks) : ""));
         ++R.obligations;
         if (p24) {
@@ -15204,10 +15225,9 @@ inline void tier3(const UnitModel& M, std::span<const XInst> X0, TierReport& R) 
     for (const UnitModel::Fn& f : M.fns) collect(f.dir->body, f.name + ".");
     std::ranges::sort(ir_budgets);
     std::ranges::sort(mc_budgets);
-    if ((M.phase23() || M.phase24()) && ir_budgets != mc_budgets) {
-        // Phase 2.3 containers / Phase 2.4 capability units: a constant-trip wave.for (e.g. the le64 byte-store loop
-        // `0 to 8 step 1`, the 256-bucket histogram loops of the radix sort) may lower to a
-        // countdown `mov r, K; ...; dec r; jnz` counter. Such counters are ranked as wave.for trips by the generic Tier 3; they
+    if (ir_budgets != mc_budgets) {
+        // In any unit a constant-trip wave.for (e.g. the le64 byte-store loop `0 to 8 step 1`, the 256-bucket histogram
+        // loops of the radix sort) may lower to a countdown `mov r, K; ...; dec r; jnz` counter. Such counters are ranked as wave.for trips by the generic Tier 3; they
         // are matched (as a multiset) against the IR's constant wave.for trip counts and removed before the budget comparison.
         std::vector<uint64_t> for_trips;
         auto fors = [&](const std::vector<Stmt>& b) {
@@ -15509,7 +15529,8 @@ inline std::optional<uint64_t> extent_value(const UnitModel& M, const Param& p, 
     if (!v || *v < 0) return std::nullopt;
     return uint64_t(*v);
 }
-// Allocates every region at its extent under argv (contents zero); false if an extent is not evaluable / too large.
+// Allocates every region at its extent under argv (contents zero); false if an extent is not evaluable / too large
+// (`max_elems` bounds the extents that depend on a parameter; a literal one has its own limit).
 inline bool shape_regions(const UnitModel& M, Inputs& in, std::string& why, uint64_t max_elems = 1u << 16) {
     in.regs.clear();
     in.region_of.assign(M.params.size(), -1);
@@ -15517,7 +15538,7 @@ inline bool shape_regions(const UnitModel& M, Inputs& in, std::string& why, uint
         const Param& p = M.params[pi];
         if (!p.region) continue;
         auto cnt = extent_value(M, p, in.argv);
-        if (!cnt || *cnt > max_elems) {
+        if (!cnt || *cnt > std::max(max_elems, p22::max_corpus_elems(p))) {
             why = std::format("region extent '{}' of {} is not evaluable", p.size_expr, p.name);
             return false;
         }
@@ -15670,10 +15691,10 @@ inline MRun run_machine(const UnitModel& M, std::span<const XInst> A, const Inpu
     return out;
 }
 
-// Machine run == IR run bit-exactly (result at the declared width, every region byte); "" when they agree.
+// Machine run == IR run bit-exactly (result at the declared width unless void, every region byte); "" when they agree.
 inline std::string agree(const UnitModel& M, const IRun& I, const MRun& Mr) {
     const int rb = int_bits(M.ret_type) ? int_bits(M.ret_type) : 64;
-    if (trunc_to(Mr.ret, rb) != trunc_to(I.ret, rb)) return std::format("result 0x{:x} != @wave semantics 0x{:x}", trunc_to(Mr.ret, rb), trunc_to(I.ret, rb));
+    if (M.ret_type != "void" && trunc_to(Mr.ret, rb) != trunc_to(I.ret, rb)) return std::format("result 0x{:x} != @wave semantics 0x{:x}", trunc_to(Mr.ret, rb), trunc_to(I.ret, rb));
     for (size_t k = 0; k < I.regs.size() && k < Mr.bytes.size(); ++k) {
         if (Mr.bytes[k] != I.regs[k].bytes) {
             size_t d = 0;
@@ -16370,7 +16391,7 @@ inline void fill_inputs(const UnitModel& M, Inputs& in, uint64_t n, int rep, Rng
         }
     }
     std::string why;
-    if (!shape_regions(M, in, why, 4096)) return;
+    if (!shape_regions(M, in, why, p22::kCorpusElems)) return;
     size_t u8s = 0;
     for (size_t pi = 0; pi < M.params.size(); ++pi) {
         if (in.region_of[pi] < 0) continue;
@@ -16403,7 +16424,7 @@ inline void differential(const UnitModel& M, std::span<const XInst> A, TierRepor
     size_t failures = 0, runs = 0;
     uint64_t cap_ops = 0, cap_fails = 0, out_bytes = 0;
     for (uint64_t n : kNs) {
-        const int reps = n <= 9 ? 24 : 10;
+        const int reps = p22::corpus_reps(M, n <= 9 ? 24 : 10, 4);
         for (int rep = 0; rep < reps && failures == 0; ++rep) {
             Inputs in;
             fill_inputs(M, in, n, rep, g);
@@ -17080,13 +17101,35 @@ inline void tier2(const UnitModel& M, std::span<const XInst> X0, TierReport& R, 
 inline void tier3(const UnitModel& M, std::span<const XInst> X0, TierReport& R) {
     const std::vector<XInst>* all = M.xall;
     std::span<const XInst> A = all ? std::span<const XInst>(*all) : X0;
-    // (a) concrete zero-trip enumeration
+    // (a) concrete zero-trip enumeration. A unit over literal extents has no dimension that could be 0: its oracle states
+    // the result of every run, and its regions are written (their bytes are compared with the IR instead). A void unit has
+    // no result: its oracle names a region the base case leaves unchanged, or is omitted when there is no dimension.
+    const bool no_dim = M.const_extents(), is_void = M.ret_type == "void";
     std::optional<uint64_t> oracle;
-    if (const size_t eq = M.oracle.rfind("=="); eq != std::string::npos) oracle = p22::parse_lit(trim(std::string_view(M.oracle).substr(eq + 2)));
-    if (!oracle || M.oracle_zero.empty()) {
-        fail(R, "tier3.p23_zero_trip", "@axiom", std::format("oracle '{}' does not bind a dimension to 0 with an integer value", M.oracle));
+    int kept = -1;
+    if (const size_t eq = M.oracle.rfind("=="); eq != std::string::npos) {
+        const std::string_view want = trim(std::string_view(M.oracle).substr(eq + 2));
+        if (!is_void) oracle = p22::parse_lit(want);
+        else if (const int pi = M.param_index(want); pi >= 0 && M.params[size_t(pi)].region) kept = pi;
+    }
+    const bool stated = is_void ? kept >= 0 || (no_dim && M.oracle.empty()) : oracle.has_value();
+    if (!stated || (M.oracle_zero.empty() && !no_dim)) {
+        fail(R, "tier3.p23_zero_trip", "@axiom",
+             std::format("oracle '{}' does not {}{}", M.oracle, no_dim ? "state " : "bind a dimension to 0 with ",
+                         is_void ? "an unchanged region of a void unit" : "an integer value"));
         return;
     }
+    const std::string claim = is_void ? (kept >= 0 ? std::format("{} unchanged", M.params[size_t(kept)].name) : std::string("(void: none stated)"))
+                                      : std::to_string(*oracle);
+    // "" when an IR run that `in` produced (the machine agrees with it) satisfies the oracle
+    auto refuted = [&](const Inputs& in, const IRun& I) -> std::string {
+        if (kept >= 0) {
+            const size_t k = size_t(in.region_of[size_t(kept)]);
+            return I.regs[k].bytes == in.regs[k].bytes ? std::string() : std::format("region {} modified", in.regs[k].name);
+        }
+        const int bits = int_bits(M.ret_type) ? int_bits(M.ret_type) : 64;
+        return is_void || trunc_to(I.ret, bits) == trunc_to(*oracle, bits) ? std::string() : std::format("result {}", I.ret);
+    };
     Rng g{0x0000'2303'7EB0'7EB0ull ^ uint64_t(std::hash<std::string>{}(M.unit))};
     static constexpr uint64_t kPow2[] = {1, 2, 4, 64, 1024};
     static constexpr uint64_t kExt[] = {0, 1, 5, 64};
@@ -17094,7 +17137,8 @@ inline void tier3(const UnitModel& M, std::span<const XInst> X0, TierReport& R) 
     static constexpr uint64_t kField[] = {0, 1, 5, uint64_t(1) << 63, ~uint64_t(0) - 1, ~uint64_t(0)};
     size_t zt_runs = 0, zt_oracle = 0;
     std::string zt_fail;
-    for (int rep = 0; rep < 256 && zt_fail.empty(); ++rep) {
+    const int zt_reps = p22::corpus_reps(M, 256, 16);
+    for (int rep = 0; rep < zt_reps && zt_fail.empty(); ++rep) {
         Inputs in;
         in.argv.assign(M.params.size(), 0);
         std::string dims;
@@ -17138,9 +17182,8 @@ inline void tier3(const UnitModel& M, std::span<const XInst> X0, TierReport& R) 
             }
             ++zt_runs;
             if (rep % 4 == 3 || H.host->fails != 0 || H.host->tripped()) continue;
-            const int bits = int_bits(M.ret_type) ? int_bits(M.ret_type) : 64;
-            if (trunc_to(H.I.ret, bits) != trunc_to(*oracle, bits)) {
-                zt_fail = std::format("({} ): result {} != success oracle {} although every capability operation succeeded", dims, H.I.ret, *oracle);
+            if (const std::string d = refuted(in, H.I); !d.empty()) {
+                zt_fail = std::format("({} ): {} != success oracle {} although every capability operation succeeded", dims, d, claim);
                 break;
             }
             ++zt_oracle;
@@ -17152,35 +17195,37 @@ inline void tier3(const UnitModel& M, std::span<const XInst> X0, TierReport& R) 
             zt_fail = std::format("({} ): {}", dims, !Mr.ok ? "machine: " + Mr.err : "IR: " + I.err);
             break;
         }
-        const int rb = int_bits(M.ret_type) ? int_bits(M.ret_type) : 64;
-        if (trunc_to(Mr.ret, rb) != trunc_to(*oracle, rb) || trunc_to(I.ret, rb) != trunc_to(*oracle, rb)) {
-            zt_fail = std::format("({} ): result {} (IR {}) != oracle {}", dims, Mr.ret, I.ret, *oracle);
+        std::string d = agree(M, I, Mr);
+        if (d.empty()) {
+            if (d = refuted(in, I); !d.empty()) d += std::format(" != oracle {}", claim);
+        }
+        if (!d.empty()) {
+            zt_fail = std::format("({} ): {}", dims, d);
             break;
         }
-        for (size_t k = 0; k < in.regs.size() && zt_fail.empty(); ++k) {
-            if (Mr.bytes[k] != in.regs[k].bytes || I.regs[k].bytes != in.regs[k].bytes) {
+        for (size_t k = 0; !no_dim && k < in.regs.size() && zt_fail.empty(); ++k) {
+            if (I.regs[k].bytes != in.regs[k].bytes) {
                 zt_fail = std::format("({} ): region {} modified at zero trip", dims, in.regs[k].name);
             }
         }
         ++zt_runs;
     }
     if (zt_fail.empty() && M.phase24() && zt_oracle == 0) zt_fail = "no run completed every capability operation: the success oracle is vacuous";
+    std::string zs;
+    for (const auto& z : M.oracle_zero) zs += (zs.empty() ? "" : ", ") + z + " = 0";
+    const std::string base = no_dim ? std::format("constant-extent base case ({}no trip dimension)", zs.empty() ? "" : zs + ", ") : "zero-trip base case " + zs;
     if (!zt_fail.empty()) {
-        std::string zs;
-        for (const auto& z : M.oracle_zero) zs += (zs.empty() ? "" : ", ") + z + " = 0";
-        fail(R, "tier3.p23_zero_trip", zs, zt_fail);
+        fail(R, "tier3.p23_zero_trip", zs.empty() ? std::string("@axiom") : zs, zt_fail);
     } else {
-        std::string zs;
-        for (const auto& z : M.oracle_zero) zs += (zs.empty() ? "" : ", ") + z + " = 0";
         if (M.phase24()) {
-            R.proofs.push_back(std::format("Phase 2.3 zero-trip base case {} of a capability unit: {} concrete runs on the reference host: no fault, "
+            R.proofs.push_back(std::format("Phase 2.3 {} of a capability unit: {} concrete runs on the reference host: no fault, "
                                            "machine == IR (result, region bytes, operation trace, stdout), Win64 state restored; result == success "
                                            "oracle {} on all {} runs in which every operation succeeded",
-                                           zs, zt_runs, *oracle, zt_oracle));
+                                           base, zt_runs, claim, zt_oracle));
         } else {
-            R.proofs.push_back(std::format("Phase 2.3 zero-trip base case {}: {} concrete runs over every capacity / extent / mode / header class on the "
-                                           "emulator and the IR: no fault, result == oracle {}, every region byte unchanged, Win64 state restored",
-                                           zs, zt_runs, *oracle));
+            R.proofs.push_back(std::format("Phase 2.3 {}: {} concrete runs over every capacity / extent / mode / header class on the "
+                                           "emulator and the IR: no fault, result == oracle {}, every region byte {}, Win64 state restored",
+                                           base, zt_runs, claim, no_dim ? "== IR" : "unchanged"));
         }
         ++R.obligations;
     }
@@ -17189,7 +17234,7 @@ inline void tier3(const UnitModel& M, std::span<const XInst> X0, TierReport& R) 
     size_t bt = 0;
     std::string bt_fail;
     for (uint64_t n : kNs) {
-        for (int rep = 0; rep < 6 && bt_fail.empty(); ++rep) {
+        for (int rep = 0; rep < p22::corpus_reps(M, 6, 2) && bt_fail.empty(); ++rep) {
             Inputs in;
             fill_inputs(M, in, n, rep, g);
             const HostedRun H = run_both(M, A, in, g, corpus_host(M, g, rep));
@@ -17317,68 +17362,103 @@ inline uint16_t ctx_regs(const UnitModel& M, std::span<const XInst> X) {
     return m;
 }
 inline bool ctx_based(const XInst& x, uint16_t ctx) { return x.mem && x.m.base >= 0 && x.m.index < 0 && !x.m.vsib && ((ctx >> x.m.base) & 1u); }
-// Per instruction of one function: which of the registers `ctx` may still hold &KernelCtx there (forward union data flow).
-// Conservative: a register leaves the set only where an instruction overwrites all of it with a value that is not the
-// context (an immediate, a zero idiom, a load, a pop, a copy of / an address off a register outside the set); a call, an
-// in-place ALU operation or an unrecognised writer never removes one. No CFG: nothing is ever removed.
-inline std::vector<uint16_t> ctx_holders(std::span<const XInst> X, uint16_t ctx) {
-    std::vector<uint16_t> out(X.size(), ctx);
+// Per instruction of one function: which GPRs may hold &KernelCtx there (forward may-analysis over its CFG), given the
+// registers that may hold it on entry. A register leaves the set only where an instruction overwrites all of it with a value
+// that is not the context: an immediate, a zero idiom, a load, a copy of / an address off a register outside the set, a pop
+// (only the canonical epilogue pops: the caller's values). Once the context itself was written to memory or to a vector
+// register, a load or a vector move may bring it back and removes nothing. A call, an in-place ALU operation or an
+// unrecognised writer never removes a register either. No CFG: every register may hold it everywhere.
+inline std::vector<uint16_t> ctx_holders(std::span<const XInst> X, uint16_t entry) {
+    std::vector<uint16_t> out(X.size(), uint16_t(0xFFFF));
     Cfg G;
     std::string err;
-    if (!ctx || X.empty() || !G.build(X, err)) return out;
-    auto step = [&](const XInst& x, uint16_t in) -> uint16_t {
-        if (x.call || x.vex) return in;
-        const uint16_t d = uint16_t(gpr_defs(x) & ctx);
-        if (!d) return in;
+    if (X.empty() || !G.build(X, err)) return out;
+    bool escaped = false;
+    auto flow = [&](const XInst& x, uint16_t in) -> uint16_t {
+        const uint16_t d = gpr_defs(x);
+        if (!d || x.call) return in;
         auto held = [&](int r) { return r >= 0 && r < 16 && ((in >> r) & 1u); };
-        bool fresh = false;
+        if (x.vex) return escaped ? uint16_t(in | d) : in;
+        bool fresh = false, load = false;
+        // in the group opcodes ModRM.reg selects the operation and names no register
+        const bool group = !x.two_byte && ((x.op >= 0x80 && x.op <= 0x83) || (x.op >= 0xC0 && x.op <= 0xC7) || (x.op >= 0xD0 && x.op <= 0xD3) || x.op >= 0xF6);
+        bool from = (!group && held(x.reg)) || (!x.mem && held(x.rm));
         if (x.two_byte) {
             fresh = x.op2 == 0xB6 || x.op2 == 0xB7 || x.op2 == 0xBE || x.op2 == 0xBF;  // movzx / movsx
         } else if ((x.op >= 0xB8 && x.op <= 0xBF) || (x.op == 0xC7 && !x.mem) || (x.op >= 0x58 && x.op <= 0x5F) || x.op == 0x63) {
             fresh = x.opsize >= 32;
         } else if (x.op == 0x8B) {
-            fresh = x.opsize >= 32 && (x.mem || !held(x.rm));
+            from = !x.mem && held(x.rm);
+            load = x.mem;
+            fresh = x.opsize >= 32 && !from;
         } else if (x.op == 0x89 && !x.mem) {
-            fresh = x.opsize >= 32 && !held(x.reg);
+            from = held(x.reg);
+            fresh = x.opsize >= 32 && !from;
         } else if (x.op == 0x8D) {
-            fresh = x.opsize >= 32 && !held(x.m.base) && !held(x.m.index);
+            from = held(x.m.base) || held(x.m.index);
+            fresh = x.opsize >= 32 && !from;
         } else if ((x.op == 0x31 || x.op == 0x33) && !x.mem && x.reg == x.rm) {
             fresh = x.opsize >= 32;
         }
+        if (load && escaped) return uint16_t(in | d);
         if (fresh) return uint16_t(in & ~d);
-        // any other writer keeps what it had and may spread the context from its operands
-        return held(x.reg) || held(x.rm) || (x.mem && (held(x.m.base) || held(x.m.index))) ? uint16_t(in | d) : in;
+        return from ? uint16_t(in | d) : in;
     };
-    // a copy of the context re-enters the set
-    auto flow = [&](const XInst& x, uint16_t in) -> uint16_t {
-        uint16_t o = step(x, in);
-        const bool copy = !x.vex && !x.two_byte && !x.mem && (x.op == 0x8B || x.op == 0x89);
-        const int src = copy ? (x.op == 0x8B ? x.rm : x.reg) : -1;
-        if (src >= 0 && ((in >> src) & 1u)) o = uint16_t(o | (gpr_defs(x) & ctx));
-        return o;
-    };
-    std::vector<uint16_t> bin(G.blocks.size(), 0);
-    bin[0] = ctx;
-    for (bool changed = true; changed;) {
-        changed = false;
-        for (size_t b = 0; b < G.blocks.size(); ++b) {
-            if (!G.blocks[b].reachable) continue;
-            uint16_t s = bin[b];
-            for (size_t i = G.blocks[b].first; i <= G.blocks[b].last; ++i) {
-                out[i] = s;
-                s = flow(X[i], s);
-            }
-            for (size_t to : G.blocks[b].succ) {
-                if ((bin[to] | s) != bin[to]) {
-                    bin[to] = uint16_t(bin[to] | s);
-                    changed = true;
+    auto solve = [&] {
+        std::vector<uint16_t> bin(G.blocks.size(), 0);
+        bin[0] = entry;
+        for (bool changed = true; changed;) {
+            changed = false;
+            for (size_t b = 0; b < G.blocks.size(); ++b) {
+                if (!G.blocks[b].reachable) continue;
+                uint16_t s = bin[b];
+                for (size_t i = G.blocks[b].first; i <= G.blocks[b].last; ++i) {
+                    out[i] = s;
+                    s = flow(X[i], s);
+                }
+                for (size_t to : G.blocks[b].succ) {
+                    if ((bin[to] | s) != bin[to]) {
+                        bin[to] = uint16_t(bin[to] | s);
+                        changed = true;
+                    }
                 }
             }
         }
+    };
+    solve();
+    // the first escape on any path precedes every reload of it, so the escape-free solution finds it
+    for (size_t i = 0; i < X.size() && !escaped; ++i) {
+        const XInst& x = X[i];
+        if (!G.blocks[G.block_of[i]].reachable) continue;
+        const int src = !x.vex && !x.two_byte && x.op == 0x89 && x.mem ? x.reg : x.vex && x.map == 1 && x.opc == 0x6E && !x.mem ? x.rm : -1;
+        escaped = src >= 0 && src < 16 && ((out[i] >> src) & 1u);
     }
-    for (size_t b = 0; b < G.blocks.size(); ++b) {
-        if (G.blocks[b].reachable) continue;
-        for (size_t i = G.blocks[b].first; i <= G.blocks[b].last; ++i) out[i] = ctx;
+    if (escaped) solve();
+    return out;
+}
+// Per instruction of the whole buffer A: which of ctx_regs() may hold &KernelCtx there. r9 is an ordinary register once the
+// entry has copied it or read its arguments (it may then address a region), and the fourth integer argument of a helper.
+inline std::vector<uint16_t> ctx_map(const UnitModel& M, std::span<const XInst> X0, std::span<const XInst> A) {
+    const uint16_t ctx = M.kernel_ctx ? ctx_regs(M, X0) : uint16_t(0);
+    std::vector<uint16_t> out(A.size(), ctx);
+    if (!ctx) return out;
+    auto trace = [&](size_t first, size_t n, uint16_t entry) {
+        const std::vector<uint16_t> h = ctx_holders(A.subspan(first, n), entry);
+        for (size_t i = 0; i < n; ++i) out[first + i] = uint16_t(h[i] & ctx);
+    };
+    const uint16_t alias = ctx_alias_regs(M, X0);
+    uint16_t entry = 0;
+    for (const auto& [name, reg] : M.reg_in) {
+        if (name == "ctx") entry = uint16_t(entry | (1u << reg));
+    }
+    trace(0, X0.size(), entry);  // X0 is the prefix of A
+    for (const FunctionSpan& sp : M.spans) {
+        const UnitModel::Fn* f = sp.offset ? M.find_fn(sp.name) : nullptr;
+        if (!f) continue;
+        const auto lo = std::ranges::find_if(A, [&](const XInst& x) { return x.offset >= sp.offset; });
+        const auto hi = std::find_if(lo, A.end(), [&](const XInst& x) { return x.offset >= size_t(sp.offset) + sp.size; });
+        const bool r9_arg = std::ranges::count_if(f->params, [](const Param& p) { return p.type != "f32" && p.type != "f64"; }) >= 4;
+        if (lo != hi) trace(size_t(lo - A.begin()), size_t(hi - lo), r9_arg ? alias : ctx);  // the entry's callee-saved copies still count
     }
     return out;
 }
@@ -17393,11 +17473,12 @@ struct PollSite {
     size_t load = 0, deref = 0;  // instruction indices: mov p, [ctx + 64] ; mov v, [p]
 };
 // Canonical polls: mov p, [ctx + 64] ; mov v, [p] ; test v, v ; setnz v8 ; movzx v, v8 (straight line).
-inline std::vector<PollSite> poll_sites(std::span<const XInst> X, uint16_t ctx, std::vector<std::string>& bad) {
+// `ctx`: the ctx_map() of X (or of a buffer X is the prefix of).
+inline std::vector<PollSite> poll_sites(std::span<const XInst> X, const std::vector<uint16_t>& ctx, std::vector<std::string>& bad) {
     std::vector<PollSite> out;
     for (size_t i = 0; i < X.size(); ++i) {
         const XInst& x = X[i];
-        if (!ctx_based(x, ctx) || x.m.disp + int64_t(p22::access_width(x)) <= abi::kCtxWatchdogFlagOffset ||
+        if (!ctx_based(x, ctx[i]) || x.m.disp + int64_t(p22::access_width(x)) <= abi::kCtxWatchdogFlagOffset ||
             x.m.disp >= abi::kCtxWatchdogFlagOffset + 8) {
             continue;
         }
@@ -17427,7 +17508,8 @@ struct GateSite {
     std::set<int64_t> stores;  // cap_args displacements stored in the call's straight-line block
     bool rdx_ctx = false;
 };
-inline std::vector<GateSite> gate_sites(const UnitModel& M, std::span<const XInst> X, uint16_t ctx, std::vector<std::string>& bad) {
+inline std::vector<GateSite> gate_sites(const UnitModel& M, std::span<const XInst> X, const std::vector<uint16_t>& ctx,
+                                        std::vector<std::string>& bad) {
     std::set<int64_t> targets;
     for (const XInst& x : X) {
         if (x.flow == Flow::Jcc || x.flow == Flow::Jmp) targets.insert(x.target);
@@ -17448,10 +17530,10 @@ inline std::vector<GateSite> gate_sites(const UnitModel& M, std::span<const XIns
         for (size_t j = i - 1; j-- > 0;) {
             const XInst& y = X[j];
             if (y.flow != Flow::Seq || y.call || targets.count(int64_t(X[j + 1].offset))) break;
-            if (is_store(y) && ctx_based(y, ctx) && legacy(y) && y.op == 0x89 && y.W) g.stores.insert(y.m.disp);
+            if (is_store(y) && ctx_based(y, ctx[j]) && legacy(y) && y.op == 0x89 && y.W) g.stores.insert(y.m.disp);
             const bool mov_rdx = legacy(y) && !y.mem && y.W &&
-                                 ((y.op == 0x89 && y.rm == 2 && y.reg >= 0 && ((ctx >> y.reg) & 1u)) ||
-                                  (y.op == 0x8B && y.reg == 2 && y.rm >= 0 && ((ctx >> y.rm) & 1u)));
+                                 ((y.op == 0x89 && y.rm == 2 && y.reg >= 0 && ((ctx[j] >> y.reg) & 1u)) ||
+                                  (y.op == 0x8B && y.reg == 2 && y.rm >= 0 && ((ctx[j] >> y.rm) & 1u)));
             if (mov_rdx && !g.rdx_ctx) g.rdx_ctx = true;
             else if (!g.rdx_ctx && ((gpr_defs(y) >> 2) & 1u)) break;  // rdx redefined after its last ctx copy
         }
@@ -17963,31 +18045,14 @@ inline void tier1(const UnitModel& M, std::span<const XInst> X0, TierReport& R) 
                          cap_mask_text(M.ir_used_caps & kIoCapsMask), cap_mask_text(M.cert_granted)));
     }
     if (M.cert_watchdog != ((M.ir_caps & kCapWatchdog) != 0)) fail(R, "tier1.p24_grant", "certificate", "uses_watchdog != @cap.grant(.. watchdog ..)");
-    const uint16_t ctx = M.kernel_ctx ? ctx_regs(M, X0) : uint16_t(0);
+    const std::vector<uint16_t> ctx = ctx_map(M, X0, A);
     if (M.ir_caps == 0) {
         // pure-unit isolation: no gate, no gate call, no poll, no access to the capability block of KernelCtx
         size_t calls = 0, cap_block = 0;
-        // r9 is an ordinary register once the KernelCtx arguments are read, and the fourth integer argument of a helper
-        std::map<uint32_t, uint16_t> holds;  // pc -> registers that may hold &KernelCtx (default: all of `ctx`)
-        auto trace = [&](std::span<const XInst> F, uint16_t entry) {
-            const std::vector<uint16_t> h = entry ? ctx_holders(F, entry) : std::vector<uint16_t>(F.size(), 0);
-            for (size_t i = 0; i < F.size(); ++i) holds[uint32_t(F[i].offset)] = h[i];
-        };
-        if (ctx) trace(X0, ctx);
-        for (const FunctionSpan& sp : M.spans) {
-            const UnitModel::Fn* f = ctx && sp.offset ? M.find_fn(sp.name) : nullptr;
-            if (!f || std::ranges::count_if(f->params, [](const Param& p) { return p.type != "f32" && p.type != "f64"; }) < 4) continue;
-            std::vector<XInst> F;
-            for (const XInst& x : A) {
-                if (x.offset >= sp.offset && x.offset < size_t(sp.offset) + sp.size) F.push_back(x);
-            }
-            trace(F, ctx_alias_regs(M, X0));  // r9 carries the argument; the entry's callee-saved copies still count
-        }
-        for (const XInst& x : A) {
+        for (size_t i = 0; i < A.size(); ++i) {
+            const XInst& x = A[i];
             calls += x.call && !std::ranges::any_of(M.spans, [&](const FunctionSpan& s) { return int64_t(s.offset) == x.target; });
-            const auto h = holds.find(uint32_t(x.offset));
-            const uint16_t held = h == holds.end() ? ctx : h->second;
-            cap_block += held && ctx_based(x, held) && x.m.disp + int64_t(p22::access_width(x)) > int64_t(abi::kKernelCtxLegacyBytes);
+            cap_block += ctx_based(x, ctx[i]) && x.m.disp + int64_t(p22::access_width(x)) > int64_t(abi::kKernelCtxLegacyBytes);
         }
         if (M.cap_gate || M.cert_used || M.cert_watchdog || M.n_cap_io || M.n_polls || calls || cap_block) {
             fail(R, "tier1.p24_isolation", "unit",
@@ -18059,7 +18124,7 @@ inline void tier2(const UnitModel& M, std::span<const XInst> X0, TierReport& R) 
     if (M.ir_caps == 0 || !M.kernel_ctx) return;
     const std::span<const XInst> A = M.xall ? std::span<const XInst>(*M.xall) : X0;
     const size_t d0 = R.diagnostics.size();
-    const uint16_t ctx = ctx_regs(M, X0);
+    const std::vector<uint16_t> ctx = ctx_map(M, X0, A);
     std::vector<std::string> bad;
     const auto sites = gate_sites(M, A, ctx, bad);
     const auto polls = poll_sites(A, ctx, bad);
@@ -18095,14 +18160,14 @@ inline void tier2(const UnitModel& M, std::span<const XInst> X0, TierReport& R) 
     for (size_t i = 0; i < A.size(); ++i) {
         const XInst& x = A[i];
         if (!is_store(x)) continue;
-        if (!ctx_based(x, ctx)) {
+        if (!ctx_based(x, ctx[i])) {
             // a store based on a register whose latest straight-line definition is the watchdog flag pointer load
             if (x.m.base < 0) continue;
             for (size_t j = i; j-- > 0;) {
                 const XInst& y = A[j];
                 if (y.flow != Flow::Seq || y.call) break;
                 if ((gpr_defs(y) >> x.m.base) & 1u) {
-                    if (legacy(y) && y.op == 0x8B && ctx_based(y, ctx) && y.m.disp == abi::kCtxWatchdogFlagOffset) {
+                    if (legacy(y) && y.op == 0x8B && ctx_based(y, ctx[j]) && y.m.disp == abi::kCtxWatchdogFlagOffset) {
                         fail(R, "tier2.p24_watchdog_ro", at(x), "store through the watchdog flag pointer (cap.watchdog_poll() only reads it)");
                     }
                     break;
@@ -18185,7 +18250,7 @@ inline void tier3(const UnitModel& M, std::span<const XInst> X0, TierReport& R) 
         }
     }
     // (c) every poll inside a ranked hardware step-budget loop (dec r ; jnz header, the counter's sole update)
-    const uint16_t ctx = M.kernel_ctx ? ctx_regs(M, X0) : uint16_t(0);
+    const std::vector<uint16_t> ctx = ctx_map(M, X0, A);
     std::vector<std::string> bad;
     const auto polls = poll_sites(X0, ctx, bad);
     const auto loops = p22::counter_loops(M, X0, true);
