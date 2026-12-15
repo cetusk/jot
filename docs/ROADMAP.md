@@ -1,4 +1,4 @@
-# jot 開発ロードマップ（v0.4）
+# jot 開発ロードマップ（v0.5）
 
 いきなり巨大な基盤を横並びに作る「水平展開の罠」を避け、**まずは1つの極小縦貫スライス（Milestone 0.1）を実機上で動かし、C / C++ / Fortran に対する実測サイクル比較を最短で立ち上げたうえで**、段階的に検証器・超最適化・マルチコア・異種ISA・そして**汎用システムプログラミング言語としての基礎（Phase 2.1〜2.5）**を入念に固めてから応用領域へ進みます。
 
@@ -27,26 +27,24 @@
 
 ---
 
-## Phase 2.1〜2.5：汎用システムプログラミング言語基盤（入念な土台造り）
-C / C++ / Rust と同等の表現力・実用性を、UB・スタック破壊・中間生成物肥大化なしで成立させるための 5 段階基礎工事です。
+## Phase 2.1〜2.5：汎用システムプログラミング言語基盤（完了）
+C / C++ / Rust と同等の表現力・実用性を、UB・スタック破壊・中間生成物肥大化なしで成立させるための 5 段階基礎工事です。全 28 ユニットが Minimal TCB（`JOT-CERT/6`）＋ 3 段階ハイブリッド検証（`JOT-HYBRID/8`）を通過し、`jot_tests --review` 28/28 スイート・323/323 レビュー検査を Windows MSVC / Linux GCC 13 の両方で満たしています。
 
-- **Phase 2.1：完全な型システム・全基本演算・複合型（`@type struct` / `enum`）・汎用 FFI ゲート**
-  - スカラ全型（`bool`, `i8..i64`, `u8..u64`, `f32`, `f64`）＋ SIMD（`v<4,f64>`, `v<8,i32/u32>`）＋ 明示キャスト・ビット演算・乗除算・`sqrt`・`fdiv`
-  - 明示レイアウト `@type struct`・タグ付き直和型 `@type enum`（`Option`/`Result` 相当）・任意型スライス `region<T, N>`（UTF-8/バイト列 `region<u8, N>` 含む）
-  - 任意の `@wave` ユニットを型安全に実行できる汎用 FFI ゲート `ffi_call_wave_generic`
-- **Phase 2.2：汎用制御フロー・汎用 `@wave` 自動スピル・複数関数モジュール（`@module`）**
-  - `@wave` SSA への `wave.if/else`、`wave.switch`、`wave.while` / `wave.state_graph` 導入
-  - 汎用 `@wave` レジスタ割当器からの `abi.spill_frame`＋ローカルスクラッチ自動合成（テンプレート依存からの脱却）
-  - 静的コールグラフ検証付き直接関数呼び出し（`@module` + `call.direct`：スタック上限の静的証明付き）
-- **Phase 2.3：動的メモリ安全（`arena.reserve_va`）と標準データ構造ライブラリ**
-  - スコープ所有アリーナ・スラブ領域と借用/非重複証明
-  - `jot` 自身で実装・検証された標準コンテナ群（`Vec<T>`, `Str`, `HashMap<K,V>`, `RingBuf<T>`, ソート・グラフ）
-- **Phase 2.4：Capability 制御付き I/O（`@cap.grant(...)`）と独立ウォッチドッグ**
-  - 計算ユニットの `@cap.grant(none)` 純粋性を保ちつつ、エントリユニットへ最小権限の `stdio` / `fs` / `clock` / CLI 引数窓口を提供（生 `syscall` 永久禁止）
-  - 収束反復・長時間実行を監視・安全停止する独立 Supervisory Watchdog
-- **Phase 2.5：スタンドアロン AOT 出力（`jot build`）と ARM64 汎用コンパイラ統合**
-  - 外部リンカ／LLVM 不要の完全自前 PE/COFF（`.exe` / `.dll` / `.obj`）＋ ELF エミッタおよび C/Rust FFI ヘッダ自動生成
-  - ARM64 バックエンドを完全汎用 `@wave` SSA コンパイラへ拡張し、任意の `jot` プログラムを x86-64 / ARM64 両対応に
+- **Phase 2.1：型システム・複合型・汎用 FFI ゲート（完了）** — [PHASE_2_1_SPEC.md](PHASE_2_1_SPEC.md)
+  - スカラ全型（`bool`, `i8..i64`, `u8..u64`, `f32`, `f64`）＋ SIMD（`v<4,f64>`, `v<8,i32/u32>`）、明示レイアウト `@type struct`・タグ付き直和型 `@type enum`、`region<T, N>`（`region<u8, N>` 含む）
+  - IrContract 由来の汎用 FFI ゲート `ffi_call_wave_generic`（`dot_f64` / `norm_l2_f64` / `vec3_scale_aos` / `fnv1a_hash_u8` / `result_sum_enum`）
+- **Phase 2.2：汎用制御フロー・自動スピル・`@module`（完了）** — [PHASE_2_2_SPEC.md](PHASE_2_2_SPEC.md)
+  - `wave.if/else`・`wave.switch`・`wave.while`（ハードウェア `max_steps`）・`*div/*rem.checked`、汎用レジスタ割当器からの `abi.spill_frame(auto)` 合成
+  - `@module` + `@fn` + `call.direct`（非巡回・深さ・スタック上限を TCB が静的証明）
+- **Phase 2.3：アリーナメモリ安全と標準コンテナ（完了）** — [PHASE_2_3_SPEC.md](PHASE_2_3_SPEC.md)
+  - `ScopedVaArena` / `ArenaScope`（VA 予約・ガードページ・スコープ巻き戻し）、`arena.reserve_va` / `proof.borrow` / `proof.pow2` / `proof.bounds`
+  - `jot` 自身で実装・検証された `stdlib/`：`Vec<u64>`・`Str`（UTF-8 検証＋検索）・`HashMap<u64,u64>`・`RingBuf<u64>`・Shell ソート（`jot_stdlib.hpp` ハンドル）
+- **Phase 2.4：Capability 制御付き I/O と独立ウォッチドッグ（完了）** — [PHASE_2_4_SPEC.md](PHASE_2_4_SPEC.md)
+  - `@cap.grant(stdio, fs_read, fs_write, clock, args, watchdog)`、封印済み `__jot_cap_gate` 経由のみの I/O（生 `syscall` 永久禁止）、ホスト側 `CapPolicy` サンドボックス＋クォータ
+  - `SupervisoryWatchdog`（期限・`ManualCancel`・クォータ）と `jot run`
+- **Phase 2.5：スタンドアロン AOT 出力（`jot build`）と ARM64 汎用コンパイラ統合（完了）** — [PHASE_2_5_SPEC.md](PHASE_2_5_SPEC.md)
+  - 外部アセンブラ／リンカ／LLVM 不要の自前エミッタ `jot::aot`：PE/COFF（`.dll` / `.obj`）＋ ELF64（`.o` x86-64 / AArch64、`.so`）、`.jotcert` / `.note.jot.cert` 出自レコード、C23 / Rust FFI バインディング生成
+  - 汎用 `@wave` SSA → AArch64 NEON コンパイラ＋ AAPCS64 フレーム／コールグラフ対応 ARM64 Minimal TCB（`JOT-ARM64-CERT/2`）：純粋計算 20/20 ユニットが x86-64 ネイティブ実行とエミュレータ上で一致（`jot view --arch both`・`jot bench` の `phase2_5`）
 
 ---
 

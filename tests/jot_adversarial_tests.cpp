@@ -3765,14 +3765,15 @@ void test_projection21(const Phase21& p) {
                 check(l.uses && l.first_pc <= l.last_pc && l.last_pc < v.code_bytes && !l.bar.empty(), "typed live range");
             if (both) {
                 const auto& arm = r.arches.back();
-                check(arm.arch == "arm64" && !arm.available && !arm.tcb_verified && arm.unavailable_reason.contains(r.unit) &&
-                          arm.provenance.empty() && arm.live.empty() && arm.ports.rows.empty(),
-                      "unsupported ARM64 must have no evidence");
+                check(arm.arch == "arm64" && arm.available && arm.tcb_verified && arm.tcb_diagnostics.empty() && arm.unavailable_reason.empty() &&
+                          arm.lowering.contains("wave_ssa.generic") && arm.provenance.size() == arm.inst_count && !arm.live.empty() &&
+                          !arm.ports.rows.empty() && arm.emulator.starts_with("PASS"),
+                      "Phase 2.5 live ARM64 evidence");
             }
             for (auto fmt : {ProjectFormat::Text, ProjectFormat::Markdown, ProjectFormat::Json}) {
                 const auto s = render_projection(r, fmt);
                 check(s == render_projection(repeat, fmt) && s.contains(r.unit) && s.contains(r.merkle_root) &&
-                          (!both || s.contains(r.arches.back().unavailable_reason)),
+                          (!both || s.contains(r.arches.back().cert_digest.substr(0, 16))),
                       "deterministic typed projection");
                 if (w == &p.vec)
                     check(s.contains("struct alignas(4) Vec3") && s.contains("static_assert(offsetof(Vec3, x) == 0") &&
@@ -3787,7 +3788,8 @@ void test_projection21(const Phase21& p) {
                     check(ProjectionJson{s}.valid() && s.contains("\"live_ranges\"") && s.contains("\"ports\""), "Phase 2.1 JSON");
                     const auto [rc, json] = review_cli_json(dir.path, both ? L"jot.exe view unit.jots --arch both --format json"
                                                                            : L"jot.exe view unit.jots --arch x86_64 --format json");
-                    check(!rc && ProjectionJson{json}.valid() && json.contains(r.merkle_root) && json.contains("no arm64.") == both,
+                    check(!rc && ProjectionJson{json}.valid() && json.contains(r.merkle_root) && !json.contains("no arm64.") &&
+                              (!both || json.contains(r.arches.back().cert_digest)),
                           "jot view JSON CLI");
                 } else
                     check(s.contains("```cpp") == (fmt == ProjectFormat::Markdown), "Markdown code fence");
@@ -4404,8 +4406,9 @@ void test_projection22(const Phase22& p) {
     for (auto w : p.all()) {
         const auto r = require(project_unit(w->input.ir, {ProjectArch::Both}));
         const auto& c = w->entry.cert;
-        check(r.arches.size() == 2 && !r.arches.back().available && r.arches.back().unavailable_reason.contains(r.unit),
-              "unsupported ARM64");
+        check(r.arches.size() == 2 && r.arches.back().available && r.arches.back().tcb_verified && r.arches.back().tcb_diagnostics.empty() &&
+                  r.arches.back().emulator.starts_with("PASS"),
+              "Phase 2.5 live ARM64");
         const auto& v = r.arches.front();
         check(v.tcb_verified && v.hybrid_verdict == "VERIFIED" && v.frame_bytes == c.frame_bytes &&
                   v.saved_gprs == c.saved_gprs && v.saved_xmms == c.saved_xmms, "projected frame facts");
@@ -4420,7 +4423,7 @@ void test_projection22(const Phase22& p) {
             const bool json = fmt == ProjectFormat::Json, md = fmt == ProjectFormat::Markdown;
             const auto [rc, s] = review_cli_json(dir.path, std::wstring(L"jot.exe view unit.jots --arch both") +
                                                          (json ? L" --json" : md ? L" --markdown" : L""));
-            check(!rc && s.contains(r.merkle_root) && s.contains(r.arches.back().unavailable_reason) &&
+            check(!rc && s.contains(r.merkle_root) && s.contains(r.arches.back().cert_digest.substr(0, 16)) &&
                       (json ? ProjectionJson{s}.valid() : s.contains("```cpp") == md), r.unit);
             if (w == &p.search) check(s.contains("_step < 64") && s.contains("if (lt)") && s.contains("else"), "while and if");
             if (w == &p.eval) check(s.contains("switch (op)") && s.contains("case 4:") && s.contains("acc % arg"), "checked switch");
@@ -4927,7 +4930,8 @@ void test_audit23(const StdlibKernels& k, std::string_view bench) {
                   b.contains(std::format("\"key\":\"{}\"", u.kernel.unit_name)), u.spec.file);
         const auto r = require(project_unit(u.ir, {ProjectArch::Both}));
         check(r.arches.size() == 2 && r.arches.front().tcb_verified && r.arches.front().hybrid_verdict == "VERIFIED" &&
-                  !r.arches.back().available && r.arches.back().unavailable_reason.contains("Phase 2.3") &&
+                  r.arches.back().available && r.arches.back().tcb_verified && r.arches.back().tcb_diagnostics.empty() &&
+                  r.arches.back().emulator.starts_with("PASS") &&
                   r.p23.present && r.p23.arena.size() == u.contract.arena_reqs.size() &&
                   r.p23.borrows.size() == u.contract.borrow_reqs.size() && r.p23.pow2.size() == u.contract.pow2_params.size() &&
                   r.p23.bounds > 0, u.spec.file);
@@ -4936,7 +4940,7 @@ void test_audit23(const StdlibKernels& k, std::string_view bench) {
             const bool json = fmt == ProjectFormat::Json, md = fmt == ProjectFormat::Markdown;
             const auto [rc, s] = review_cli_json(dir.path, std::wstring(L"jot.exe view unit.jots --arch both") +
                                                          (json ? L" --json" : md ? L" --markdown" : L""));
-            check(!rc && s.contains(r.merkle_root) && s.contains(r.arches.back().unavailable_reason) &&
+            check(!rc && s.contains(r.merkle_root) && s.contains(r.arches.back().cert_digest.substr(0, 16)) &&
                       (json ? ProjectionJson{s}.valid() && s.contains("\"bounds_witnesses\"") && s.contains("\"phase2_3\"")
                             : s.contains("```cpp") == md) &&
                       s.contains("proof.bounds") && s.contains("proof.borrow") &&

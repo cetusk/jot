@@ -57,7 +57,20 @@
 //                            loaded; stdio capture, sandboxed fs_read, `../` traversal / missing policy cap / byte quota
 //                            rejections, 20 ms DeadlineExceeded and cross-thread ManualCancel with Win64 non-volatile
 //                            register checks, watchdog_poll overhead (ns / poll) and per-call timings ("phase2_4").
+//   jot build <file.jots> --format <coff|dll|elf-obj|elf-so> [--arch x86_64|arm64] -o <out> [--emit-c-header <h>] [--emit-rs <rs>] [--json]
+//                            Phase 2.5: parse -> verify_ir -> compile -> certify (JOT-CERT/6) -> hybrid-verify (JOT-HYBRID/8) ->
+//                            jot::aot::emit_binary (x86-64), or generic @wave -> AArch64 NEON -> ARM64 Minimal TCB -> ELF64 EM_AARCH64
+//                            .o (arm64); optional C23 / C++23 header and Rust FFI bindings. Every artifact is built in memory and
+//                            written all-or-nothing (sibling temporary + rename); capability units are refused (aot.requires_pure_unit).
+//   Phase 2.5 (Slice 2.5C) bench extensions ("phase2_5"): dot_f64 / vec3_scale_aos / eval_bytecode_switch / modular_hash_pipeline /
+//                            sort_shell_u64 emitted as standalone .dll (LoadLibraryW + GetProcAddress) / .so (dlopen + dlsym) into a
+//                            temporary directory, executed natively through jot_<unit> (parity vs the gated in-process unit and the
+//                            C++ reference, exported cert_digest / ir_root checked), COFF / ELF64 x86-64 / ELF64 AArch64 objects and
+//                            C / Rust bindings validated in memory (magic, sizes, determinism), cap_stdio_clock_report refused; and all
+//                            20 pure units compiled to AArch64 NEON, ARM64-TCB-verified and emulated against native x86-64 execution.
+#include "jot_aot_emit.hpp"
 #include "jot_arm64_encoder.hpp"
+#include "jot_arm64_wave_compiler.hpp"
 #include "jot_cache.hpp"
 #include "jot_hybrid_verify.hpp"
 #include "jot_ir.hpp"
@@ -92,6 +105,7 @@
 #include <vector>
 
 #ifndef _WIN32
+#include <dlfcn.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <unistd.h>
@@ -965,10 +979,18 @@ int cmd_verify(const std::filesystem::path& path, bool json, const CacheOptions&
 // =====================================================================================
 void print_usage(FILE* f) {
     jot_io::println(f, "usage: jot verify <file.jots> [--json] [--cache-dir <dir>] [--cache-max-bytes <n>] [--no-cache]");
-    jot_io::println(f, "       jot probe [--json]");
+    jot_io::println(f, "           parse -> .jots/.jotb bijection -> verify_ir -> compile -> Minimal TCB (JOT-CERT/6) -> 3-tier hybrid (JOT-HYBRID/8)");
     jot_io::println(f, "       jot view <file.jots> [--markdown | --json] [--arch x86_64|arm64|both] [--format text|md|json] [--no-hybrid] [--no-emu]");
+    jot_io::println(f, "           Human-View Projector: badges, decompiled C++23, live ranges, port model, provenance, x86-64 vs ARM64 NEON");
     jot_io::println(f, "       jot run <file.jots> [--sandbox <dir>] [--timeout-ms <N>] [--allow <csv>] [--file <relpath>] [--arg <val>...] [--set NAME=VALUE...] [--json]");
+    jot_io::println(f, "           verify + W^X load + execute under the host CapPolicy sandbox and a SupervisoryWatchdog");
+    jot_io::println(f, "       jot build <file.jots> --format <coff|dll|elf-obj|elf-so> [--arch x86_64|arm64] -o <out> [--emit-c-header <h>] [--emit-rs <rs>] [--json]");
+    jot_io::println(f, "           standalone AOT artifact of a verified pure unit (zero external assembler / linker) + C23 / Rust FFI bindings;");
+    jot_io::println(f, "           arm64: generic @wave -> AArch64 NEON + ARM64 Minimal TCB, --format elf-obj (EM_AARCH64)");
     jot_io::println(f, "       jot bench [examples-dir] [--json]");
+    jot_io::println(f, "           certify every unit, check correctness, benchmark vs MSVC / GCC baselines; phase2_5: live AOT .dll / .so + 20-unit ARM64 parity");
+    jot_io::println(f, "       jot probe [--json]");
+    jot_io::println(f, "           Live Silicon Physics Auto-Prober (CPUID topology, FMA latency / throughput, GEMM blocking)");
 }
 
 // args[0] == "view". `--json` (already stripped by main) selects --format json unless --format is given.
@@ -1782,6 +1804,267 @@ struct RunBuf {
 // args[0] == "run". Exit codes: 0 ok, 1 usage, 2 verification / load failure, 5 host policy refusal (--allow omits a
 // granted capability, or a gate check failed), 6 a capability operation failed (sandbox / bounds / quota / io), 7 the
 // SupervisoryWatchdog tripped (deadline / cancel / quota) before the unit completed.
+// =====================================================================================
+// build (Phase 2.5 Slice 2.5C: standalone AOT native artifacts, zero external assembler / linker)
+// =====================================================================================
+std::string hybrid_schema_tag() { return std::string(kHybridVerifierSchema.substr(0, kHybridVerifierSchema.find(' '))); }
+std::string arm64_cert_schema(const Arm64Certificate& c) { return c.extended ? "JOT-ARM64-CERT/2" : "JOT-ARM64-CERT/1"; }
+
+// EmitInput of a TCB-certified (JOT-CERT/6) x86-64 pipeline; `hybrid_verified` is the JOT-HYBRID/8 verdict on the same bytes.
+aot::EmitInput aot_input_x86(const Pipeline& P, bool hybrid_verified) {
+    aot::EmitInput in;
+    in.arch = aot::Arch::X86_64;
+    in.unit_name = P.irc.contract.unit.empty() ? P.kernel.unit_name : P.irc.contract.unit;
+    in.ir = &P.ir;
+    in.contract = P.irc.contract;
+    in.code = P.kernel.code;
+    in.ir_root = P.merkle;
+    in.sha256_code = P.cert.sha256_code;
+    in.cert_digest = P.cert.cert_digest;
+    in.cert_schema = std::string(kCertSchema);
+    in.hybrid_schema = hybrid_schema_tag();
+    in.verified = P.ok() && hybrid_verified;
+    return in;
+}
+
+// EmitInput of an ARM64 unit certified by the ARM64 Minimal TCB (JOT-ARM64-CERT/1 leaf or /2 frame / call-graph policy).
+aot::EmitInput aot_input_arm64(const UnitIR& ir, const IrCheckResult& irc, const Arm64CompiledUnit& u, const Arm64Certificate& c) {
+    aot::EmitInput in;
+    in.arch = aot::Arch::Arm64;
+    in.unit_name = irc.contract.unit.empty() ? u.unit_name : irc.contract.unit;
+    in.ir = &ir;
+    in.contract = irc.contract;
+    in.code = u.code;
+    in.ir_root = c.sha256_ir;
+    in.sha256_code = c.sha256_code;
+    in.cert_digest = c.cert_digest;
+    in.cert_schema = arm64_cert_schema(c);
+    in.verified = irc.ok && c.verified && c.diagnostics.empty() && c.sha256_ir == merkle_root(ir);
+    return in;
+}
+
+// Writes every file or none: each one goes to a sibling temporary first; only when all of them are complete are they renamed
+// over their targets (a failed build never leaves a partial / truncated artifact behind).
+std::expected<void, std::string> write_files_atomically(const std::vector<std::pair<std::filesystem::path, std::string>>& files) {
+    namespace fs = std::filesystem;
+    const uint64_t tag = splitmix64() ^ uint64_t(std::chrono::steady_clock::now().time_since_epoch().count());
+    std::vector<fs::path> tmps;
+    auto cleanup = [&] {
+        std::error_code ec;
+        for (const fs::path& t : tmps) fs::remove(t, ec);
+    };
+    for (const auto& [path, bytes] : files) {
+        fs::path tmp = path;
+        tmp += std::format(".jot-tmp-{:016x}", tag);
+        tmps.push_back(tmp);
+        {
+            std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
+            if (f) f.write(bytes.data(), std::streamsize(bytes.size()));
+            f.close();
+            if (!f) {
+                cleanup();
+                return std::unexpected(std::format("cannot write '{}'", path.string()));
+            }
+        }
+        std::error_code ec;
+        if (fs::file_size(tmp, ec) != bytes.size() || ec) {
+            cleanup();
+            return std::unexpected(std::format("short write to '{}'", path.string()));
+        }
+    }
+    for (size_t i = 0; i < files.size(); ++i) {
+        std::error_code ec;
+        fs::rename(tmps[i], files[i].first, ec);
+        if (ec) {
+            cleanup();
+            return std::unexpected(std::format("cannot move the artifact into place at '{}': {}", files[i].first.string(), ec.message()));
+        }
+    }
+    return {};
+}
+
+// args[0] == "build". `--json` was already stripped by main.
+int cmd_build(const std::vector<std::string>& args, bool json, const CacheOptions& copt) {
+    std::string file, out, c_header, rs, fmt_s, arch_s;
+    bool fmt_given = false, arch_given = false, out_given = false, h_given = false, rs_given = false;
+    std::string bad;
+    for (size_t i = 1; i < args.size() && bad.empty(); ++i) {
+        const std::string& a = args[i];
+        std::string* dst = nullptr;
+        bool* seen = nullptr;
+        if (a == "--format") dst = &fmt_s, seen = &fmt_given;
+        else if (a == "--arch") dst = &arch_s, seen = &arch_given;
+        else if (a == "-o" || a == "--output") dst = &out, seen = &out_given;
+        else if (a == "--emit-c-header") dst = &c_header, seen = &h_given;
+        else if (a == "--emit-rs") dst = &rs, seen = &rs_given;
+        if (dst) {
+            if (*seen) bad = std::format("{} given twice", a);
+            else if (i + 1 >= args.size() || args[i + 1].empty() || args[i + 1].starts_with("--")) bad = std::format("{} needs a value", a);
+            else *dst = args[++i], *seen = true;
+        } else if (a.starts_with("-")) {
+            bad = std::format("unknown option '{}'", a);
+        } else if (!file.empty()) {
+            bad = std::format("unexpected argument '{}' (one <file.jots> per build)", a);
+        } else {
+            file = a;
+        }
+    }
+    std::optional<aot::Format> fmt;
+    std::optional<aot::Arch> arch = aot::Arch::X86_64;
+    if (bad.empty()) {
+        if (file.empty()) bad = "missing <file.jots>";
+        else if (!fmt_given) bad = "missing --format <coff|dll|elf-obj|elf-so>";
+        else if (!out_given) bad = "missing -o <out>";
+        else if (!(fmt = aot::parse_format(fmt_s))) bad = std::format("invalid --format '{}' (coff|dll|elf-obj|elf-so)", fmt_s);
+        else if (arch_given && !(arch = aot::parse_arch(arch_s))) bad = std::format("invalid --arch '{}' (x86_64|arm64)", arch_s);
+        else if (*arch == aot::Arch::Arm64 && *fmt != aot::Format::ElfObj) bad = std::format("--arch arm64 emits --format elf-obj only (got '{}')", fmt_s);
+    }
+    if (bad.empty()) {
+        // every output must be a distinct path, and none may overwrite the source
+        std::vector<std::filesystem::path> outs{std::filesystem::absolute(out).lexically_normal()};
+        if (h_given) outs.push_back(std::filesystem::absolute(c_header).lexically_normal());
+        if (rs_given) outs.push_back(std::filesystem::absolute(rs).lexically_normal());
+        const std::filesystem::path src = std::filesystem::absolute(file).lexically_normal();
+        for (size_t i = 0; i < outs.size() && bad.empty(); ++i) {
+            if (outs[i] == src) bad = std::format("output '{}' would overwrite the source", outs[i].string());
+            for (size_t j = i + 1; j < outs.size() && bad.empty(); ++j) {
+                if (outs[i] == outs[j]) bad = std::format("two outputs share the path '{}'", outs[i].string());
+            }
+        }
+    }
+    if (!bad.empty()) {
+        if (json) jot_io::println("{}", JObj().add("schema", jstr("jot.build/1")).add("result", jstr("USAGE")).add("error", jstr(bad)).str());
+        jot_io::println(stderr, "jot build: {}", bad);
+        print_usage(stderr);
+        return 1;
+    }
+    auto fail = [&](const std::string& why) {
+        if (json) {
+            jot_io::println("{}", JObj()
+                                      .add("schema", jstr("jot.build/1"))
+                                      .add("file", jstr(file))
+                                      .add("arch", jstr(aot::arch_name(*arch)))
+                                      .add("format", jstr(aot::format_name(*fmt)))
+                                      .add("result", jstr("REJECTED"))
+                                      .add("error", jstr(why))
+                                      .str());
+        } else {
+            jot_io::println("  REJECTED: {}", why);
+            jot_io::println("");
+            jot_io::println("RESULT: REJECTED  (no artifact written)");
+        }
+        return 2;
+    };
+    if (!json) jot_io::println("jot build {}  --format {} --arch {}", file, aot::format_name(*fmt), aot::arch_name(*arch));
+    auto first_diag = [](const std::vector<Diagnostic>& d) {
+        return d.empty() ? std::string("no diagnostic") : std::format("{} {}: {}", d.front().code, d.front().where, d.front().message);
+    };
+
+    // ---- parse -> verify_ir -> compile -> certify (-> hybrid-verify) ------------------------------
+    std::optional<Pipeline> P;             // x86-64
+    UnitIR arm_ir;                         // arm64
+    IrCheckResult arm_irc;
+    std::optional<Arm64CompiledUnit> arm_u;
+    Arm64Certificate arm_cert;
+    aot::EmitInput in;
+    std::string verify_line;
+    if (*arch == aot::Arch::X86_64) {
+        auto p = run_pipeline(file);
+        if (!p) return fail(p.error());
+        P = std::move(*p);
+        if (!P->irc.ok) return fail("verify_ir rejected the IR: " + first_diag(P->irc.diagnostics));
+        if (!P->cert.verified) return fail(std::format("Minimal TCB ({}) rejected the machine code: {}", kCertSchema, first_diag(P->cert.diagnostics)));
+        if (!P->provenance_ok) return fail("the encoder's Silicon Provenance Map disagrees with the TCB's instruction boundaries");
+        const HybridRun H = run_hybrid(*P, copt);
+        if (!H.rep.verified) return fail(std::format("3-tier hybrid verifier ({}) verdict {}", hybrid_schema_tag(), H.rep.verdict()));
+        in = aot_input_x86(*P, true);
+        verify_line = std::format("verify_ir VERIFIED | {} VERIFIED ({} insts) | {} VERIFIED{}", kCertSchema, P->cert.inst_count, hybrid_schema_tag(),
+                                  H.hit ? " (proof cache hit)" : "");
+    } else {
+        auto src = read_file(file);
+        if (!src) return fail(src.error());
+        auto ir = parse_jots(*src);
+        if (!ir) return fail(std::format("parse error: {}", ir.error().str()));
+        arm_ir = std::move(*ir);
+        arm_irc = verify_ir(arm_ir);
+        if (!arm_irc.ok) return fail("verify_ir rejected the IR: " + first_diag(arm_irc.diagnostics));
+        if (arm_irc.contract.granted_caps != 0) {
+            return fail(std::format("aot.requires_pure_unit: '{}' is @cap.grant({}): standalone AOT artifacts carry pure @cap.grant(none) units only",
+                                    arm_irc.contract.unit, cap_mask_text(arm_irc.contract.granted_caps)));
+        }
+        auto cu = compile_arm64_unit(arm_ir);
+        if (!cu) return fail(cu.error());
+        arm_u = std::move(*cu);
+        arm_cert = verify_arm64_unit(*arm_u, merkle_root(arm_ir));
+        if (!arm_cert.verified || !arm_cert.diagnostics.empty()) {
+            return fail(std::format("ARM64 Minimal TCB rejected the machine code: {}", first_diag(arm_cert.diagnostics)));
+        }
+        in = aot_input_arm64(arm_ir, arm_irc, *arm_u, arm_cert);
+        verify_line = std::format("verify_ir VERIFIED | ARM64 Minimal TCB {} VERIFIED ({} insts, {}, frame {} B, {} function(s))", arm64_cert_schema(arm_cert),
+                                  arm_cert.inst_count, arm_u->lowering, arm_cert.frame_bytes, arm_cert.fn_count);
+    }
+
+    // ---- emit (in memory) -> write every artifact or none ----------------------------------------
+    auto bin = aot::emit_binary(in, *fmt);
+    if (!bin) return fail(bin.error());
+    std::vector<std::pair<std::filesystem::path, std::string>> files;
+    files.emplace_back(out, std::string(bin->bytes.begin(), bin->bytes.end()));
+    if (h_given) {
+        auto h = aot::emit_c_header(in);
+        if (!h) return fail(h.error());
+        files.emplace_back(c_header, std::move(*h));
+    }
+    if (rs_given) {
+        auto r = aot::emit_rust_ffi(in);
+        if (!r) return fail(r.error());
+        files.emplace_back(rs, std::move(*r));
+    }
+    if (auto w = write_files_atomically(files); !w) return fail(w.error());
+
+    const std::string cert_digest = to_hex(in.cert_digest), ir_root = to_hex(in.ir_root);
+    if (json) {
+        JArr exports;
+        for (const std::string& e : bin->exports) exports.add(jstr(e));
+        jot_io::println("{}", JObj()
+                                  .add("schema", jstr("jot.build/1"))
+                                  .add("file", jstr(file))
+                                  .add("unit", jstr(in.unit_name))
+                                  .add("arch", jstr(aot::arch_name(*arch)))
+                                  .add("format", jstr(aot::format_name(*fmt)))
+                                  .add("output", jstr(out))
+                                  .add("bytes", jnum(uint64_t(bin->bytes.size())))
+                                  .add("text_bytes", jnum(uint64_t(bin->text_bytes)))
+                                  .add("rodata_bytes", jnum(uint64_t(bin->rodata_bytes)))
+                                  .add("cert_bytes", jnum(uint64_t(bin->cert_bytes)))
+                                  .add("symbol", jstr(bin->symbol_name))
+                                  .add("exports", exports.str())
+                                  .add("cert_schema", jstr(in.cert_schema))
+                                  .add("hybrid_schema", in.hybrid_schema.empty() ? std::string("null") : jstr(in.hybrid_schema))
+                                  .add("cert_digest", jstr(cert_digest))
+                                  .add("ir_root", jstr(ir_root))
+                                  .add("sha256_code", jstr(to_hex(in.sha256_code)))
+                                  .add("code_bytes", jnum(uint64_t(in.code.size())))
+                                  .add("c_header", h_given ? jstr(c_header) : std::string("null"))
+                                  .add("rust_ffi", rs_given ? jstr(rs) : std::string("null"))
+                                  .add("result", jstr("BUILT"))
+                                  .str());
+        return 0;
+    }
+    jot_io::println("  [verify]    {}", verify_line);
+    jot_io::println("  [emit]      {} {} -> {}  ({} B: text {} B, rodata {} B, provenance {} B; verified body {} B)", aot::format_name(*fmt),
+                    aot::arch_name(*arch), out, bin->bytes.size(), bin->text_bytes, bin->rodata_bytes, bin->cert_bytes, in.code.size());
+    std::string ex;
+    for (const std::string& e : bin->exports) ex += (ex.empty() ? "" : ", ") + e;
+    jot_io::println("  [exports]   {}", ex);
+    jot_io::println("  [cert]      {}  cert_digest = {}", in.cert_schema, cert_digest);
+    jot_io::println("  [ir_root]   {}", ir_root);
+    if (h_given) jot_io::println("  [c_header]  {}  ({} B, C23 / C++23)", c_header, files[1].second.size());
+    if (rs_given) jot_io::println("  [rust_ffi]  {}  ({} B, unsafe extern \"C\")", rs, files.back().second.size());
+    jot_io::println("");
+    jot_io::println("RESULT: BUILT  {} ({})", out, bin->symbol_name);
+    return 0;
+}
+
 int cmd_run(const std::vector<std::string>& args, bool json, const CacheOptions& copt) {
     std::string file, sandbox, relpath, allow_csv;
     bool allow_given = false, have_file = false;
@@ -2159,6 +2442,476 @@ std::string superopt_json(const SuperoptReport& r, bool recertified, const Hybri
                            .add("hybrid", wh ? hybrid_brief_json(*wh) : std::string("null"))
                            .str())
         .str();
+}
+
+// =====================================================================================
+// Phase 2.5 (Slice 2.5C): standalone AOT live load + generic ARM64 cross-ISA parity (bench "phase2_5")
+// =====================================================================================
+// A byte buffer whose first byte is `align`-aligned (proof.align / arena.reserve_va contracts); move-only so the aligned
+// pointer always refers to the owned storage.
+struct AlignedBuf {
+    std::vector<uint8_t> raw;
+    uint8_t* p = nullptr;
+    size_t n = 0;
+    explicit AlignedBuf(size_t bytes, size_t align = 64) : raw(bytes + align, 0), n(bytes) {
+        const uintptr_t a = reinterpret_cast<uintptr_t>(raw.data());
+        p = raw.data() + (align - a % align) % align;
+    }
+    AlignedBuf(const AlignedBuf&) = delete;
+    AlignedBuf& operator=(const AlignedBuf&) = delete;
+    AlignedBuf(AlignedBuf&&) noexcept = default;
+    AlignedBuf& operator=(AlignedBuf&&) noexcept = default;
+    template <class T>
+    T* as() const {
+        return reinterpret_cast<T*>(p);
+    }
+};
+
+// A natively loaded standalone AOT library: LoadLibraryW + GetProcAddress on Windows, dlopen + dlsym on Linux. No linker,
+// no import library, no jot runtime: the artifact is self-contained.
+class NativeLib {
+public:
+    NativeLib() = default;
+    NativeLib(const NativeLib&) = delete;
+    NativeLib& operator=(const NativeLib&) = delete;
+    NativeLib(NativeLib&& o) noexcept : h_(std::exchange(o.h_, nullptr)) {}
+    NativeLib& operator=(NativeLib&& o) noexcept {
+        if (this != &o) {
+            close();
+            h_ = std::exchange(o.h_, nullptr);
+        }
+        return *this;
+    }
+    ~NativeLib() { close(); }
+    static std::expected<NativeLib, std::string> open(const std::filesystem::path& p) {
+        NativeLib l;
+#ifdef _WIN32
+        l.h_ = LoadLibraryW(p.wstring().c_str());
+        if (!l.h_) return std::unexpected(std::format("LoadLibraryW('{}') failed (error {})", p.string(), GetLastError()));
+#else
+        l.h_ = dlopen(p.c_str(), RTLD_NOW | RTLD_LOCAL);
+        if (!l.h_) {
+            const char* e = dlerror();
+            return std::unexpected(std::format("dlopen('{}') failed: {}", p.string(), e ? e : "?"));
+        }
+#endif
+        return l;
+    }
+    void* sym(const std::string& name) const {
+#ifdef _WIN32
+        return h_ ? reinterpret_cast<void*>(GetProcAddress(h_, name.c_str())) : nullptr;
+#else
+        return h_ ? dlsym(h_, name.c_str()) : nullptr;
+#endif
+    }
+    bool close() {
+        if (!h_) return true;
+#ifdef _WIN32
+        const bool ok = FreeLibrary(h_) != 0;
+#else
+        const bool ok = dlclose(h_) == 0;
+#endif
+        h_ = nullptr;
+        return ok;
+    }
+    static constexpr const char* loader() {
+#ifdef _WIN32
+        return "LoadLibraryW + GetProcAddress";
+#else
+        return "dlopen + dlsym";
+#endif
+    }
+
+private:
+#ifdef _WIN32
+    HMODULE h_ = nullptr;
+#else
+    void* h_ = nullptr;
+#endif
+};
+
+// The native shared-library format of the host (.dll on Windows, .so on Linux).
+#ifdef _WIN32
+inline constexpr aot::Format kNativeLibFormat = aot::Format::PeDll;
+inline constexpr const char* kNativeLibExt = ".dll";
+#else
+inline constexpr aot::Format kNativeLibFormat = aot::Format::ElfSo;
+inline constexpr const char* kNativeLibExt = ".so";
+#endif
+
+template <class F>
+F native_fn(void* p) {
+    return reinterpret_cast<F>(p);
+}
+
+// Magic / header facts of an emitted artifact ("" when well-formed for (fmt, arch)).
+std::string artifact_header_check(std::span<const uint8_t> b, aot::Format fmt, aot::Arch arch) {
+    auto u16 = [&](size_t o) { return o + 2 <= b.size() ? uint32_t(b[o]) | uint32_t(b[o + 1]) << 8 : 0u; };
+    auto u32 = [&](size_t o) { return o + 4 <= b.size() ? u16(o) | u16(o + 2) << 16 : 0u; };
+    switch (fmt) {
+        case aot::Format::CoffObj:
+            return u16(0) == 0x8664 ? "" : "COFF machine != IMAGE_FILE_MACHINE_AMD64";
+        case aot::Format::PeDll: {
+            if (b.size() < 0x40 || b[0] != 'M' || b[1] != 'Z') return "missing MZ";
+            const size_t pe = u32(0x3C);
+            if (u32(pe) != 0x00004550u) return "missing PE\\0\\0";
+            if (u16(pe + 4) != 0x8664) return "PE machine != AMD64";
+            if ((u16(pe + 22) & 0x2000) == 0) return "IMAGE_FILE_DLL not set";
+            return "";
+        }
+        case aot::Format::ElfObj:
+        case aot::Format::ElfSo: {
+            if (b.size() < 64 || b[0] != 0x7F || b[1] != 'E' || b[2] != 'L' || b[3] != 'F') return "missing \\x7fELF";
+            if (b[4] != 2 || b[5] != 1) return "not ELFCLASS64 / ELFDATA2LSB";
+            if (u16(16) != (fmt == aot::Format::ElfSo ? 3u : 1u)) return "e_type mismatch";
+            if (u16(18) != (arch == aot::Arch::Arm64 ? 183u : 62u)) return "e_machine mismatch";
+            return "";
+        }
+    }
+    return "unknown format";
+}
+
+uint64_t norm_scalar_bits(ScalarTy t, uint64_t v) {
+    switch (t) {
+        case ScalarTy::Bool: return v & 1u;
+        case ScalarTy::I8: return uint64_t(int64_t(int8_t(uint8_t(v))));
+        case ScalarTy::I16: return uint64_t(int64_t(int16_t(uint16_t(v))));
+        case ScalarTy::I32: return uint64_t(int64_t(int32_t(uint32_t(v))));
+        case ScalarTy::U8: return v & 0xFFu;
+        case ScalarTy::U16: return v & 0xFFFFu;
+        case ScalarTy::U32: return v & 0xFFFF'FFFFu;
+        case ScalarTy::F32: return v & 0xFFFF'FFFFu;
+        case ScalarTy::I64:
+        case ScalarTy::U64:
+        case ScalarTy::F64: return v;
+    }
+    return v;
+}
+GenericArg scalar_generic_arg(ScalarTy t, uint64_t raw) {
+    switch (t) {
+        case ScalarTy::Bool: return GenericArg::boolean(raw != 0);
+        case ScalarTy::I8:
+        case ScalarTy::I16:
+        case ScalarTy::I32:
+        case ScalarTy::I64: return GenericArg::i64(int64_t(raw));
+        case ScalarTy::F32: return GenericArg::f32(std::bit_cast<float>(uint32_t(raw)));
+        case ScalarTy::F64: return GenericArg::f64(std::bit_cast<double>(raw));
+        default: return GenericArg::u64(raw);
+    }
+}
+
+// One unit of the 20-unit ARM64 cross-ISA parity sweep.
+struct P25Arm {
+    std::string key, kind, lowering, cert_schema, cert_digest, error, first_mismatch;
+    size_t code_bytes = 0, insts = 0, diagnostics = 0;
+    uint32_t fns = 1, frame = 0, spills = 0;
+    bool tcb_verified = false;
+    size_t runs = 0, compared = 0, refused = 0, mismatches = 0, bit_exact = 0;
+    size_t nan_payload = 0;  // runs equal except for IEEE 754 NaN payloads (both sides NaN in the same f32 / f64 slot)
+    uint64_t emu_steps = 0, stack_hw = 0, stack_bound = 0;
+    uint32_t depth = 0;
+    double max_ratio = 0;  // Higham-bounded comparisons: max |arm64 - x86_64| / (2 * gamma bound)
+    bool passed = false;
+};
+
+bool p25_arm_prepare(P25Arm& r, const Pipeline& P, std::optional<Arm64CompiledUnit>& u, Arm64Certificate& cert) {
+    auto cu = compile_arm64_unit(P.ir);
+    if (!cu) {
+        r.error = cu.error();
+        return false;
+    }
+    u = std::move(*cu);
+    cert = verify_arm64_unit(*u, P.merkle);
+    r.lowering = u->lowering;
+    r.code_bytes = u->code.size();
+    r.insts = size_t(cert.inst_count);
+    r.diagnostics = cert.diagnostics.size();
+    r.tcb_verified = cert.verified;
+    r.cert_schema = arm64_cert_schema(cert);
+    r.cert_digest = to_hex(cert.cert_digest);
+    r.fns = u->fn_count;
+    r.frame = cert.frame_bytes;
+    r.spills = u->spills;
+    r.stack_bound = cert.call_graph_max_stack ? cert.call_graph_max_stack : cert.frame_bytes;
+    if (!cert.verified || !cert.diagnostics.empty()) {
+        r.error = cert.diagnostics.empty() ? std::string("ARM64 TCB rejected the unit")
+                                           : std::format("{} {}: {}", cert.diagnostics.front().code, cert.diagnostics.front().where,
+                                                         cert.diagnostics.front().message);
+        return false;
+    }
+    return true;
+}
+
+void p25_note_run(P25Arm& r, const Arm64RunResult& a) {
+    ++r.runs;
+    r.emu_steps += a.steps;
+    r.stack_hw = std::max(r.stack_hw, a.stack_high_water);
+    r.depth = std::max(r.depth, a.max_call_depth);
+}
+
+void p25_mismatch(P25Arm& r, std::string what) {
+    ++r.mismatches;
+    if (r.first_mismatch.empty()) r.first_mismatch = std::move(what);
+}
+
+// Generic (wave_ssa.generic) units: the hybrid verifier's input classes (hv::p23::fill_inputs) through the native x86-64
+// gate (ffi_call_wave_generic) and the certified AArch64 emulator; result at the declared width and every region byte must
+// agree bit-for-bit, except that a NaN in an f32 / f64 slot may carry a different payload on each ISA (IEEE 754 §6.2.3,
+// proj_detail::both_nan; counted separately as nan_payload_only). Inputs are seeded by a platform-stable name hash. Inputs the native egress gate refuses (e.g. a non-finite f64 result) are counted, not compared.
+P25Arm p25_parity_generic(const char* key, const Pipeline& P, const ExecutableUnit& exe, const IrContract& contract) {
+    P25Arm r;
+    r.key = key;
+    r.kind = "generic";
+    std::optional<Arm64CompiledUnit> u;
+    Arm64Certificate cert;
+    if (!p25_arm_prepare(r, P, u, cert)) return r;
+    const hv::UnitModel M = hv::build_model(P.ir);
+    const size_t np = contract.params.size();
+    if (M.params.size() != np || u->params.size() != np) {
+        r.error = "IR model / native contract / AAPCS64 signature disagree on the parameter list";
+        return r;
+    }
+    for (size_t i = 0; i < np; ++i) {
+        if (M.params[i].name != contract.params[i].name || u->params[i].name != contract.params[i].name) {
+            r.error = std::format("parameter {} name mismatch", i);
+            return r;
+        }
+    }
+    // Plain flag + value-initialised scalar (not std::optional): GCC 13 -O3 raises a spurious
+    // -Wmaybe-uninitialized on the optional's payload inside the loop below.
+    bool has_ret = false;
+    ScalarTy ret_ty{};
+    if (contract.ret_type != "void") {
+        if (const auto s = parse_scalar(contract.ret_type)) {
+            has_ret = true;
+            ret_ty = *s;
+        }
+    }
+    const size_t n_regions = size_t(std::ranges::count_if(contract.params, [](const auto& p) { return p.is_region; }));
+    std::vector<std::vector<std::pair<size_t, unsigned>>> slots(np);
+    for (size_t pi = 0; pi < np; ++pi) {
+        if (contract.params[pi].is_region) proj_detail::float_slots(contract.types, contract.params[pi].elem_type, 0, slots[pi]);
+    }
+    static constexpr uint64_t kNs[] = {0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 33, 64, 100};
+    hv::p22::Rng g{0x25C0'A64A'5EED'0001ull ^ proj_detail::stable_name_hash(r.key)};
+    for (uint64_t n : kNs) {
+        for (int rep = 0; rep < 4; ++rep) {
+            hv::p23::Inputs in;
+            hv::p23::fill_inputs(M, in, n, rep, g);
+            if (in.regs.size() != n_regions) {
+                r.error = std::format("N = {} run {}: a region extent is not evaluable", n, rep);
+                return r;
+            }
+            std::vector<AlignedBuf> bufs;
+            std::vector<int> buf_of(np, -1);
+            std::vector<GenericArg> nargs;
+            std::vector<Arm64Arg> aargs;
+            for (size_t pi = 0; pi < np; ++pi) {
+                const auto& cp = contract.params[pi];
+                if (in.region_of[pi] >= 0) {
+                    const std::vector<uint8_t>& src = in.regs[size_t(in.region_of[pi])].bytes;
+                    const size_t es = std::max<size_t>(cp.elem_size, 1);
+                    AlignedBuf b(src.size(), 64);
+                    if (!src.empty()) std::memcpy(b.p, src.data(), src.size());
+                    nargs.push_back(GenericArg::region_bytes(b.p, es, src.size() / es, cp.is_mut, 64));
+                    aargs.push_back(Arm64Arg::region(src, cp.is_mut));
+                    buf_of[pi] = int(bufs.size());
+                    bufs.push_back(std::move(b));
+                } else {
+                    const uint64_t raw = norm_scalar_bits(cp.scalar, in.argv[pi]);
+                    nargs.push_back(scalar_generic_arg(cp.scalar, raw));
+                    aargs.push_back(Arm64Arg::u64(raw));
+                }
+            }
+            auto a = run_arm64_unit(*u, cert, aargs);
+            if (!a) {
+                r.error = std::format("N = {} run {}: AArch64 emulator: {} ({})", n, rep, a.error().code, a.error().message);
+                return r;
+            }
+            p25_note_run(r, *a);
+            auto x = ffi_call_wave_generic(exe, contract, nargs);
+            if (!x) {
+                ++r.refused;
+                continue;
+            }
+            ++r.compared;
+            bool same = true, nan_only = false;
+            if (has_ret) {
+                if (ret_ty == ScalarTy::F32 || ret_ty == ScalarTy::F64) {
+                    const unsigned w = unsigned(scalar_size(ret_ty));
+                    const uint64_t m = w == 4 ? 0xFFFF'FFFFull : ~uint64_t(0);
+                    same = (x->xmm0_bits & m) == (a->v0_lo & m);
+                    if (!same && proj_detail::both_nan(x->xmm0_bits & m, a->v0_lo & m, w)) same = nan_only = true;
+                } else {
+                    const unsigned bits = unsigned(scalar_size(ret_ty)) * 8u;
+                    const uint64_t m = bits >= 64 ? ~uint64_t(0) : (uint64_t(1) << bits) - 1;
+                    same = (x->gpr_bits & m) == (a->x0 & m);
+                }
+                if (!same) {
+                    p25_mismatch(r, std::format("N = {} run {}: result x86_64 0x{:x} != arm64 0x{:x}", n, rep,
+                                                ret_ty == ScalarTy::F32 || ret_ty == ScalarTy::F64 ? x->xmm0_bits : x->gpr_bits,
+                                                ret_ty == ScalarTy::F32 || ret_ty == ScalarTy::F64 ? a->v0_lo : a->x0));
+                    continue;
+                }
+            }
+            for (size_t pi = 0; pi < np && same; ++pi) {
+                if (buf_of[pi] < 0) continue;
+                const AlignedBuf& b = bufs[size_t(buf_of[pi])];
+                const int cmp = a->regions[pi].size() != b.n
+                                    ? 2
+                                    : proj_detail::region_cmp_nan(b.p, a->regions[pi].data(), b.n,
+                                                     std::max<size_t>(contract.params[pi].elem_size, 1), slots[pi]);
+                if (cmp == 2) {
+                    same = false;
+                    p25_mismatch(r, std::format("N = {} run {}: region {} differs", n, rep, contract.params[pi].name));
+                } else if (cmp == 1) {
+                    nan_only = true;
+                }
+            }
+            if (same && nan_only) ++r.nan_payload;
+            else if (same) ++r.bit_exact;
+        }
+    }
+    r.passed = r.error.empty() && r.mismatches == 0 && r.compared >= 16 && r.compared == r.bit_exact + r.nan_payload;
+    return r;
+}
+
+// Phase 2.0 template units (4-wide NEON vs 8-wide AVX2 lowerings of the same L0/L1/L2 IR): elementwise fma (axpy) must be
+// bit-exact; reductions (dot / clamp_sum / spmv rows) must both lie within gamma_f32(n + 16) * sum|terms| of the exact value,
+// hence within twice that of each other.
+P25Arm p25_parity_template(const char* key, const Pipeline& P, const ExecutableUnit& exe) {
+    P25Arm r;
+    r.key = key;
+    r.kind = "template";
+    std::optional<Arm64CompiledUnit> u;
+    Arm64Certificate cert;
+    if (!p25_arm_prepare(r, P, u, cert)) return r;
+    auto bytes_of = [](const float* p, size_t n) {
+        std::vector<uint8_t> b(n * 4);
+        if (n) std::memcpy(b.data(), p, n * 4);
+        return b;
+    };
+    auto f32_of = [](uint64_t bits) { return std::bit_cast<float>(uint32_t(bits)); };
+    auto bounded = [&](double x86, double arm, double exact, double abs_sum, double k, const std::string& what) {
+        const double b = gamma_k(k) * abs_sum;
+        const double ratio = std::abs(x86 - arm) / std::max(2.0 * b, 1e-300);
+        r.max_ratio = std::max(r.max_ratio, ratio);
+        if (std::bit_cast<uint32_t>(float(x86)) == std::bit_cast<uint32_t>(float(arm))) ++r.bit_exact;
+        if (std::abs(x86 - exact) > b * (1 + 1e-9) + 1e-30 || std::abs(arm - exact) > b * (1 + 1e-9) + 1e-30) {
+            p25_mismatch(r, std::format("{}: x86_64 {} / arm64 {} vs exact {} exceeds gamma_f32({}) * {}", what, x86, arm, exact, k, abs_sum));
+            return false;
+        }
+        return true;
+    };
+    static constexpr uint64_t kNs[] = {0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 100, 257, 1000};
+    const abi::KernelAbi kabi = P.kernel.abi;
+    if (kabi == abi::KernelAbi::DotF32 || kabi == abi::KernelAbi::ClampSumF32 || kabi == abi::KernelAbi::AxpyF32) {
+        for (uint64_t n : kNs) {
+            AlignedBuf A(n * 4 + 4), B(n * 4 + 4);
+            for (uint64_t i = 0; i < n; ++i) A.as<float>()[i] = uniform_pm1(), B.as<float>()[i] = uniform_pm1();
+            std::vector<Arm64Arg> args;
+            if (kabi == abi::KernelAbi::DotF32) {
+                args = {Arm64Arg::u64(n), Arm64Arg::region(bytes_of(A.as<float>(), n)), Arm64Arg::region(bytes_of(B.as<float>(), n))};
+            } else if (kabi == abi::KernelAbi::ClampSumF32) {
+                args = {Arm64Arg::u64(n), Arm64Arg::region(bytes_of(A.as<float>(), n)), Arm64Arg::f32(-0.25f), Arm64Arg::f32(0.75f)};
+            } else {
+                args = {Arm64Arg::u64(n), Arm64Arg::region(bytes_of(A.as<float>(), n)), Arm64Arg::region(bytes_of(B.as<float>(), n), true),
+                        Arm64Arg::f32(1.25f)};
+            }
+            auto a = run_arm64_unit(*u, cert, args);
+            if (!a) {
+                r.error = std::format("N = {}: AArch64 emulator: {} ({})", n, a.error().code, a.error().message);
+                return r;
+            }
+            p25_note_run(r, *a);
+            const std::string what = std::format("N = {}", n);
+            if (kabi == abi::KernelAbi::DotF32) {
+                auto x = ffi_call_dot_f32(exe, n, A.as<float>(), B.as<float>());
+                if (!x) {
+                    ++r.refused;
+                    continue;
+                }
+                ++r.compared;
+                const Exact e = exact_dot(n, A.as<float>(), B.as<float>());
+                bounded(*x, f32_of(a->v0_lo), e.value, e.abs_sum, double(n + 16), what);
+            } else if (kabi == abi::KernelAbi::ClampSumF32) {
+                auto x = ffi_call_clamp_sum_f32(exe, n, A.as<float>(), -0.25f, 0.75f);
+                if (!x) {
+                    ++r.refused;
+                    continue;
+                }
+                ++r.compared;
+                const Exact e = exact_clamp_sum(n, A.as<float>(), -0.25f, 0.75f);
+                bounded(*x, f32_of(a->v0_lo), e.value, e.abs_sum, double(n + 16), what);
+            } else {
+                auto x = ffi_call_axpy_f32(exe, n, A.as<float>(), B.as<float>(), 1.25f);
+                if (!x) {
+                    ++r.refused;
+                    continue;
+                }
+                ++r.compared;
+                if (a->regions[2].size() == n * 4 && (n == 0 || std::memcmp(a->regions[2].data(), B.p, n * 4) == 0)) ++r.bit_exact;
+                else p25_mismatch(r, what + ": Y differs");
+            }
+        }
+    } else if (kabi == abi::KernelAbi::SpmvCsrF32) {
+        struct Shape {
+            uint64_t rows, cols;
+            uint32_t avg;
+            bool banded;
+        };
+        static constexpr Shape kShapes[] = {{1, 8, 4, true}, {7, 33, 5, false}, {16, 16, 3, true}, {64, 64, 8, true}, {100, 257, 16, false},
+                                            {33, 1000, 3, false}, {9, 40, 33, false}};
+        for (const Shape& s : kShapes) {
+            const CsrHost h = make_csr(s.rows, s.cols, s.avg, s.banded);
+            auto M = SealedCsrMatrix::seal(h.nrows, h.ncols, h.rp.data(), h.ci.data(), h.v.data());
+            if (!M) {
+                r.error = M.error();
+                return r;
+            }
+            AlignedBuf X(s.cols * 4), Y(s.rows * 4 + 4);
+            for (uint64_t i = 0; i < s.cols; ++i) X.as<float>()[i] = uniform_pm1();
+            auto u8 = [](const auto& v) {
+                std::vector<uint8_t> b(v.size() * 4);
+                if (!v.empty()) std::memcpy(b.data(), v.data(), b.size());
+                return b;
+            };
+            std::vector<Arm64Arg> args{Arm64Arg::u64(s.rows), Arm64Arg::region(u8(h.rp)), Arm64Arg::region(u8(h.ci)), Arm64Arg::region(u8(h.v)),
+                                       Arm64Arg::region(bytes_of(X.as<float>(), s.cols)), Arm64Arg::region(std::vector<uint8_t>(s.rows * 4, 0), true)};
+            auto a = run_arm64_unit(*u, cert, args);
+            if (!a) {
+                r.error = std::format("{}x{}: AArch64 emulator: {} ({})", s.rows, s.cols, a.error().code, a.error().message);
+                return r;
+            }
+            p25_note_run(r, *a);
+            auto x = ffi_call_spmv_csr_f32(exe, *M, X.as<float>(), s.cols, Y.as<float>());
+            if (!x) {
+                ++r.refused;
+                continue;
+            }
+            ++r.compared;
+            bool ok = a->regions[5].size() == s.rows * 4;
+            for (uint64_t row = 0; row < s.rows && ok; ++row) {
+                double ex = 0, as = 0;
+                for (uint32_t k = h.rp[row]; k < h.rp[row + 1]; ++k) {
+                    const double p = double(h.v[k]) * double(X.as<float>()[h.ci[k]]);
+                    ex += p;
+                    as += std::abs(p);
+                }
+                float arm = 0;
+                std::memcpy(&arm, a->regions[5].data() + 4 * row, 4);
+                ok = bounded(Y.as<float>()[row], arm, ex, as, double(h.rp[row + 1] - h.rp[row] + 16), std::format("{}x{} row {}", s.rows, s.cols, row));
+            }
+            if (!ok && r.first_mismatch.empty()) p25_mismatch(r, std::format("{}x{}: Y size mismatch", s.rows, s.cols));
+        }
+        // per-row bit-exact counts are informational for spmv
+        r.bit_exact = std::min(r.bit_exact, r.compared);
+    } else {
+        r.error = std::format("no cross-ISA harness for template ABI {}", abi::abi_name(kabi));
+        return r;
+    }
+    r.passed = r.error.empty() && r.mismatches == 0 && r.compared == r.runs && r.runs > 0;
+    return r;
 }
 
 int cmd_bench(const std::filesystem::path& examples, bool json) {
@@ -5239,6 +5992,412 @@ int cmd_bench(const std::filesystem::path& examples, bool json) {
     }
     all_ok &= arm_verified == std::size(kArmUnits);
 
+    // ---------------- Phase 2.5: standalone AOT live load (zero external linker) + 20-unit ARM64 cross-ISA parity ----------------
+    JObj p25_json;
+    bool p25_ok = true;
+    {
+        namespace fs = std::filesystem;
+        say("");
+        say("== phase2_5  standalone AOT (jot::aot, zero external assembler / linker) + generic @wave -> {} cross-ISA parity", kArm64Target);
+        const StdlibUnit& sort_su = stdk->unit(StdlibId::Sort);
+        const Pipeline& sort_p = N23[size_t(StdlibId::Sort)].P;
+        // ---- (1) live native .dll / .so: emit -> write -> LoadLibraryW / dlopen -> call jot_<unit> -> unload -> delete ----
+        struct AotCase {
+            const char* key;
+            const Pipeline* P;
+            std::function<std::string(void*, size_t&)> run;
+        };
+        auto rnd_f64 = [] { return double(uniform_pm1()) + double(uniform_pm1()) * 0x1.0p-24; };
+        const AotCase cases[] = {
+            {"dot_f64", &p_dot64.P,
+             [&](void* f, size_t& runs) -> std::string {
+                 const auto fn = native_fn<double (*)(uint64_t, const double*, const double*)>(f);
+                 for (uint64_t n : {0ull, 1ull, 2ull, 3ull, 7ull, 8ull, 15ull, 16ull, 17ull, 33ull, 64ull, 100ull, 1000ull}) {
+                     AlignedBuf A(n * 8 + 8), B(n * 8 + 8);
+                     for (uint64_t i = 0; i < n; ++i) A.as<double>()[i] = rnd_f64(), B.as<double>()[i] = rnd_f64();
+                     const double got = fn(n, A.as<double>(), B.as<double>());
+                     const GenericArg ga[] = {GenericArg::u64(n), GenericArg::region(A.as<const double>(), n, 64), GenericArg::region(B.as<const double>(), n, 64)};
+                     auto gate = ffi_call_wave_generic(p_dot64.u, p_dot64.P.irc.contract, ga);
+                     if (!gate) return std::format("N = {}: gated in-process call failed: {}", n, gate.error());
+                     if (std::bit_cast<uint64_t>(got) != gate->xmm0_bits) return std::format("N = {}: AOT {} != gated in-process unit", n, got);
+                     const ExactF64 e = exact_dot_f64(n, A.as<double>(), B.as<double>());
+                     if (!within_f64(got, e.hi, e.lo, gamma64(double((n + 15) / 16 + 8)) * e.abs_sum)) return std::format("N = {}: outside the gamma_f64 bound", n);
+                     ++runs;
+                 }
+                 return {};
+             }},
+            {"vec3_scale_aos", &p_vec3.P,
+             [&](void* f, size_t& runs) -> std::string {
+                 const auto fn = native_fn<float (*)(uint64_t, HostVec3*, float, float, float, float)>(f);
+                 for (uint64_t n : {0ull, 1ull, 2ull, 3ull, 7ull, 8ull, 9ull, 16ull, 17ull, 33ull, 100ull, 1000ull}) {
+                     AlignedBuf V1(n * 12 + 12), V2(n * 12 + 12), V3(n * 12 + 12);
+                     for (uint64_t i = 0; i < 3 * n; ++i) V1.as<float>()[i] = uniform_pm1();
+                     std::memcpy(V2.p, V1.p, n * 12);
+                     std::memcpy(V3.p, V1.p, n * 12);
+                     const float s = 1.5f, ax = 0.5f, ay = -0.25f, az = 2.0f;
+                     const float got = fn(n, V1.as<HostVec3>(), s, ax, ay, az);
+                     const GenericArg ga[] = {GenericArg::u64(n), GenericArg::region_bytes(V2.p, sizeof(HostVec3), n, true, 64), GenericArg::f32(s),
+                                              GenericArg::f32(ax), GenericArg::f32(ay), GenericArg::f32(az)};
+                     auto gate = ffi_call_wave_generic(p_vec3.u, p_vec3.P.irc.contract, ga);
+                     if (!gate) return std::format("N = {}: gated in-process call failed: {}", n, gate.error());
+                     const float want = msvc_vec3_scale_aos(n, V3.as<HostVec3>(), s, ax, ay, az);
+                     if (fbits(got) != uint32_t(gate->xmm0_bits) || fbits(got) != fbits(want)) return std::format("N = {}: result {} / gate / C++ {} differ", n, got, want);
+                     if (std::memcmp(V1.p, V2.p, n * 12) != 0 || std::memcmp(V1.p, V3.p, n * 12) != 0) return std::format("N = {}: scaled Vec3 array differs", n);
+                     ++runs;
+                 }
+                 return {};
+             }},
+            {"eval_bytecode_switch", &p_sw.P,
+             [&](void* f, size_t& runs) -> std::string {
+                 const auto fn = native_fn<int64_t (*)(uint64_t, const HostByteOp*, int64_t)>(f);
+                 for (uint64_t n : {0ull, 1ull, 2ull, 3ull, 5ull, 8ull, 17ull, 64ull, 100ull, 1000ull}) {
+                     AlignedBuf O(n * 16 + 16);
+                     for (uint64_t i = 0; i < n; ++i) {
+                         HostByteOp& op = O.as<HostByteOp>()[i];
+                         op.op = uint32_t(splitmix64() % 7);
+                         const uint64_t k = splitmix64() % 6;
+                         op.arg = k == 0 ? 0 : k == 1 ? -1 : k == 2 ? std::numeric_limits<int64_t>::min() : k == 3 ? int64_t(splitmix64() % 17) - 8 : int64_t(splitmix64());
+                     }
+                     const int64_t seed = splitmix64() % 3 == 0 ? std::numeric_limits<int64_t>::min() : int64_t(splitmix64());
+                     const int64_t got = fn(n, O.as<HostByteOp>(), seed);
+                     const GenericArg ga[] = {GenericArg::u64(n), GenericArg::region_bytes(O.p, sizeof(HostByteOp), n, false, 64), GenericArg::i64(seed)};
+                     auto gate = ffi_call_wave_generic(p_sw.u, p_sw.P.irc.contract, ga);
+                     if (!gate) return std::format("N = {}: gated in-process call failed: {}", n, gate.error());
+                     const int64_t want = msvc_eval_bytecode(n, O.as<HostByteOp>(), seed);
+                     if (got != int64_t(gate->gpr_bits) || got != want) return std::format("N = {}: result {} / gate {} / C++ {} differ", n, got, int64_t(gate->gpr_bits), want);
+                     ++runs;
+                 }
+                 return {};
+             }},
+            {"modular_hash_pipeline", &p_mh.P,
+             [&](void* f, size_t& runs) -> std::string {
+                 const auto fn = native_fn<uint64_t (*)(uint64_t, const HostPacket*, uint64_t)>(f);
+                 for (uint64_t n : {0ull, 1ull, 2ull, 3ull, 5ull, 8ull, 17ull, 64ull, 100ull, 1000ull}) {
+                     AlignedBuf Pk(n * 16 + 16);
+                     for (uint64_t i = 0; i < n; ++i) {
+                         HostPacket& q = Pk.as<HostPacket>()[i];
+                         q.id = uint32_t(splitmix64());
+                         q.len = uint32_t(splitmix64() % 1500);
+                         q.payload = splitmix64();
+                     }
+                     const uint64_t seed = splitmix64();
+                     const uint64_t got = fn(n, Pk.as<HostPacket>(), seed);
+                     const GenericArg ga[] = {GenericArg::u64(n), GenericArg::region_bytes(Pk.p, sizeof(HostPacket), n, false, 64), GenericArg::u64(seed)};
+                     auto gate = ffi_call_wave_generic(p_mh.u, p_mh.P.irc.contract, ga);
+                     if (!gate) return std::format("N = {}: gated in-process call failed: {}", n, gate.error());
+                     const uint64_t want = msvc_modular_hash(n, Pk.as<HostPacket>(), seed);
+                     if (got != gate->gpr_bits || got != want) return std::format("N = {}: result {:x} / gate {:x} / C++ {:x} differ", n, got, gate->gpr_bits, want);
+                     ++runs;
+                 }
+                 return {};
+             }},
+            {"sort_shell_u64", &sort_p,
+             [&](void* f, size_t& runs) -> std::string {
+                 const auto fn = native_fn<uint64_t (*)(uint64_t, uint64_t*)>(f);
+                 for (uint64_t n : {0ull, 1ull, 2ull, 3ull, 7ull, 8ull, 17ull, 64ull, 100ull, 1000ull, 4096ull}) {
+                     AlignedBuf A1(n * 8 + 8), A2(n * 8 + 8);
+                     std::vector<uint64_t> ref(n);
+                     for (uint64_t i = 0; i < n; ++i) ref[i] = splitmix64() % (n % 3 == 0 ? 16 : ~uint64_t(0));
+                     if (n) std::memcpy(A1.p, ref.data(), n * 8), std::memcpy(A2.p, ref.data(), n * 8);
+                     const uint64_t got = fn(n, A1.as<uint64_t>());
+                     const GenericArg ga[] = {GenericArg::u64(n), GenericArg::region_bytes(A2.p, 8, n, true, 64)};
+                     auto gate = ffi_call_wave_generic(sort_su.exe, sort_su.contract, ga);
+                     if (!gate) return std::format("N = {}: gated in-process call failed: {}", n, gate.error());
+                     const uint64_t want = shell_shifts_ref(ref);
+                     std::ranges::sort(ref);
+                     if (got != gate->gpr_bits || got != want) return std::format("N = {}: shift count {} / gate {} / C++ {} differ", n, got, gate->gpr_bits, want);
+                     if (n && (std::memcmp(A1.p, ref.data(), n * 8) != 0 || std::memcmp(A2.p, ref.data(), n * 8) != 0)) return std::format("N = {}: not sorted like std::sort", n);
+                     ++runs;
+                 }
+                 return {};
+             }},
+        };
+        std::error_code ec;
+        const fs::path tmp_dir = fs::temp_directory_path(ec) / std::format("jot_phase2_5_{:016x}", splitmix64() ^ uint64_t(std::chrono::steady_clock::now().time_since_epoch().count()));
+        fs::create_directories(tmp_dir, ec);
+        const bool tmp_ok = !ec;
+        JArr live_json, art_json, rej_json;
+        size_t live_passed = 0, art_passed = 0, art_total = 0;
+        for (const AotCase& c : cases) {
+            const Pipeline& P = *c.P;
+            const HybridVerifyReport& H = hybrid.at(&P);
+            const aot::EmitInput in = aot_input_x86(P, H.verified);
+            const std::string sym = "jot_" + in.unit_name;
+            JObj o;
+            o.add("unit", jstr(c.key)).add("format", jstr(aot::format_name(kNativeLibFormat))).add("symbol", jstr(sym));
+            std::string why;
+            size_t runs = 0;
+            bool deterministic = false, loaded = false, digest_ok = false, root_ok = false, unloaded = false, removed = false;
+            size_t bytes = 0;
+            auto b1 = aot::emit_binary(in, kNativeLibFormat);
+            auto b2 = aot::emit_binary(in, kNativeLibFormat);
+            if (!b1 || !b2) {
+                why = b1 ? b2.error() : b1.error();
+            } else if (!tmp_ok) {
+                why = "cannot create a temporary directory";
+            } else {
+                deterministic = b1->bytes == b2->bytes;
+                bytes = b1->bytes.size();
+                const fs::path lib_path = tmp_dir / (sym + kNativeLibExt);
+                {
+                    std::ofstream fo(lib_path, std::ios::binary);
+                    fo.write(reinterpret_cast<const char*>(b1->bytes.data()), std::streamsize(b1->bytes.size()));
+                }
+                {
+                    auto lib = NativeLib::open(lib_path);
+                    if (!lib) {
+                        why = lib.error();
+                    } else {
+                        loaded = true;
+                        void* fn = lib->sym(sym);
+                        const auto* cd = static_cast<const uint8_t*>(lib->sym(sym + "_cert_digest"));
+                        const auto* ir = static_cast<const uint8_t*>(lib->sym(sym + "_ir_root"));
+                        digest_ok = cd && std::memcmp(cd, P.cert.cert_digest.data(), 32) == 0;
+                        root_ok = ir && std::memcmp(ir, P.merkle.data(), 32) == 0;
+                        if (!fn) why = std::format("{} not exported", sym);
+                        else why = c.run(fn, runs);
+                        unloaded = lib->close();
+                    }
+                }
+                removed = fs::remove(lib_path, ec) && !fs::exists(lib_path);
+            }
+            const bool passed = why.empty() && deterministic && loaded && digest_ok && root_ok && unloaded && removed && runs > 0;
+            live_passed += passed ? 1 : 0;
+            say("   [aot]  {:<22} {} {:>6} B  {} {}  jot_<unit> {} runs bit-exact vs gated unit + C++ ref  cert_digest {}  ir_root {}  deterministic {}  {}",
+                c.key, aot::format_name(kNativeLibFormat), bytes, NativeLib::loader(), loaded ? "OK" : "FAILED", runs, digest_ok ? "==" : "!=",
+                root_ok ? "==" : "!=", deterministic ? "yes" : "NO", passed ? "PASS" : "FAIL: " + why);
+            o.add("bytes", jnum(uint64_t(bytes)))
+                .add("text_bytes", jnum(uint64_t(b1 ? b1->text_bytes : 0)))
+                .add("rodata_bytes", jnum(uint64_t(b1 ? b1->rodata_bytes : 0)))
+                .add("cert_bytes", jnum(uint64_t(b1 ? b1->cert_bytes : 0)))
+                .add("loader", jstr(NativeLib::loader()))
+                .add("loaded", jbool(loaded))
+                .add("runs", jnum(uint64_t(runs)))
+                .add("cert_digest", jstr(to_hex(P.cert.cert_digest)))
+                .add("cert_digest_export_ok", jbool(digest_ok))
+                .add("ir_root_export_ok", jbool(root_ok))
+                .add("deterministic", jbool(deterministic))
+                .add("unloaded", jbool(unloaded))
+                .add("file_removed", jbool(removed))
+                .add("error", why.empty() ? std::string("null") : jstr(why))
+                .add("passed", jbool(passed));
+            live_json.add(o.str());
+
+            // in-memory artifacts: COFF .obj, PE .dll, ELF64 x86-64 .o / .so, ELF64 AArch64 .o, C header, Rust bindings
+            std::optional<Arm64CompiledUnit> au;
+            Arm64Certificate acert;
+            P25Arm scratch;
+            const bool arm_ok = p25_arm_prepare(scratch, P, au, acert);
+            struct Want {
+                aot::Format f;
+                aot::Arch a;
+            };
+            for (const Want w : {Want{aot::Format::CoffObj, aot::Arch::X86_64}, Want{aot::Format::PeDll, aot::Arch::X86_64},
+                                 Want{aot::Format::ElfObj, aot::Arch::X86_64}, Want{aot::Format::ElfSo, aot::Arch::X86_64},
+                                 Want{aot::Format::ElfObj, aot::Arch::Arm64}}) {
+                ++art_total;
+                std::string err;
+                size_t sz = 0;
+                bool det = false;
+                if (w.a == aot::Arch::Arm64 && !arm_ok) {
+                    err = scratch.error;
+                } else {
+                    const aot::EmitInput ain = w.a == aot::Arch::Arm64 ? aot_input_arm64(P.ir, P.irc, *au, acert) : in;
+                    auto x1 = aot::emit_binary(ain, w.f), x2 = aot::emit_binary(ain, w.f);
+                    if (!x1 || !x2) err = x1 ? x2.error() : x1.error();
+                    else {
+                        det = x1->bytes == x2->bytes;
+                        sz = x1->bytes.size();
+                        err = artifact_header_check(x1->bytes, w.f, w.a);
+                        if (err.empty() && sz < ain.code.size()) err = "artifact smaller than the verified code";
+                        if (err.empty() && !det) err = "non-deterministic output";
+                        const std::string_view text(reinterpret_cast<const char*>(x1->bytes.data()), x1->bytes.size());
+                        if (err.empty() && text.find(to_hex(ain.cert_digest)) == std::string_view::npos) err = "provenance record lacks the cert_digest";
+                    }
+                }
+                const bool ok = err.empty();
+                art_passed += ok ? 1 : 0;
+                art_json.add(JObj()
+                                 .add("unit", jstr(c.key))
+                                 .add("format", jstr(aot::format_name(w.f)))
+                                 .add("arch", jstr(aot::arch_name(w.a)))
+                                 .add("bytes", jnum(uint64_t(sz)))
+                                 .add("deterministic", jbool(det))
+                                 .add("error", ok ? std::string("null") : jstr(err))
+                                 .add("passed", jbool(ok))
+                                 .str());
+                if (!ok) say("   [art]  {:<22} {} {} FAIL: {}", c.key, aot::format_name(w.f), aot::arch_name(w.a), err);
+            }
+            for (int k = 0; k < 2; ++k) {
+                ++art_total;
+                auto t1 = k == 0 ? aot::emit_c_header(in) : aot::emit_rust_ffi(in);
+                auto t2 = k == 0 ? aot::emit_c_header(in) : aot::emit_rust_ffi(in);
+                std::string err = !t1 ? t1.error() : !t2 ? t2.error() : std::string();
+                if (err.empty() && *t1 != *t2) err = "non-deterministic output";
+                if (err.empty() && k == 0 &&
+                    (!t1->contains(sym + "(") || !t1->contains(sym + "_cert_digest[32]") || !t1->contains("#include <stdint.h>") || !t1->contains("extern \"C\"")))
+                    err = "C header lacks the prototype / digests / extern \"C\"";
+                if (err.empty() && k == 1 && (!t1->contains("unsafe extern \"C\"") || !t1->contains("pub fn " + sym + "(")))
+                    err = "Rust bindings lack the unsafe extern \"C\" block";
+                const bool ok = err.empty();
+                art_passed += ok ? 1 : 0;
+                art_json.add(JObj()
+                                 .add("unit", jstr(c.key))
+                                 .add("format", jstr(k == 0 ? "c-header" : "rust-ffi"))
+                                 .add("arch", jstr("x86_64"))
+                                 .add("bytes", jnum(uint64_t(t1 ? t1->size() : 0)))
+                                 .add("deterministic", jbool(t1 && t2 && *t1 == *t2))
+                                 .add("error", ok ? std::string("null") : jstr(err))
+                                 .add("passed", jbool(ok))
+                                 .str());
+                if (!ok) say("   [art]  {:<22} {} FAIL: {}", c.key, k == 0 ? "c-header" : "rust-ffi", err);
+            }
+        }
+        fs::remove_all(tmp_dir, ec);
+        const bool tmp_removed = tmp_ok && !fs::exists(tmp_dir);
+        say("   [art]  {}/{} in-memory artifacts well-formed + deterministic (coff, dll, elf-obj x86_64, elf-so, elf-obj arm64, C23 header, Rust FFI "
+            "x 5 units); temporary directory removed: {}",
+            art_passed, art_total, tmp_removed ? "yes" : "NO");
+
+        // ---- negatives: capability unit, unverified unit, tampered code ----
+        size_t rej_passed = 0, rej_total = 0;
+        auto reject = [&](std::string_view what, const aot::EmitInput& bad_in, std::string_view want) {
+            ++rej_total;
+            bool all_refused = true;
+            std::string got;
+            for (aot::Format f : {aot::Format::CoffObj, aot::Format::PeDll, aot::Format::ElfObj, aot::Format::ElfSo}) {
+                auto r = aot::emit_binary(bad_in, f);
+                if (r || !r.error().starts_with(want)) all_refused = false;
+                if (!r && got.empty()) got = r.error();
+            }
+            auto h = aot::emit_c_header(bad_in);
+            if (h || !h.error().starts_with(want)) all_refused = false;
+            rej_passed += all_refused ? 1 : 0;
+            say("   [rej]  {:<44} -> {}  {}", what, got.substr(0, got.find(':')), all_refused ? "PASS" : "FAIL");
+            rej_json.add(JObj()
+                             .add("case", jstr(what))
+                             .add("expected", jstr(want))
+                             .add("error", jstr(got))
+                             .add("passed", jbool(all_refused))
+                             .str());
+        };
+        const Pipeline& capP = N24[0].P;
+        reject(std::format("{} (@cap.grant(stdio, clock))", N24[0].key), aot_input_x86(capP, hybrid.at(&capP).verified), "aot.requires_pure_unit");
+        {
+            aot::EmitInput u = aot_input_x86(p_dot64.P, true);
+            u.verified = false;
+            reject("dot_f64 with verified = false", u, "aot.unverified_unit");
+        }
+        std::vector<uint8_t> tampered = p_dot64.P.kernel.code;
+        tampered[tampered.size() / 2] ^= 0x01;
+        {
+            aot::EmitInput u = aot_input_x86(p_dot64.P, true);
+            u.code = tampered;
+            reject("dot_f64 with one flipped code bit", u, "aot.code_digest_mismatch");
+        }
+        const bool aot_ok = live_passed == std::size(cases) && art_passed == art_total && rej_passed == rej_total && tmp_removed;
+
+        // ---- (2) all 20 pure units: generic ARM64 compiler / templates -> ARM64 TCB -> emulator vs native x86-64 ----
+        std::vector<P25Arm> arm;
+        arm.push_back(p25_parity_template("dot_f32", dot, dot_u));
+        arm.push_back(p25_parity_template("axpy_f32", wax.P, wax.u));
+        arm.push_back(p25_parity_template("axpy_f32_aot", aot, aot_u));
+        arm.push_back(p25_parity_template("clamp_sum_f32", wcs.P, wcs.u));
+        arm.push_back(p25_parity_template("wave_dot_f32", wdot.P, wdot.u));
+        arm.push_back(p25_parity_template("spmv_csr_f32", wsp.P, wsp.u));
+        for (const auto& q : N21) arm.push_back(p25_parity_generic(q.key, q.P, q.u, q.P.irc.contract));
+        for (const auto& q : N22) arm.push_back(p25_parity_generic(q.key, q.P, q.u, q.P.irc.contract));
+        for (size_t i = 0; i < kStdlibUnits; ++i) {
+            const StdlibUnit& su = stdk->unit(StdlibId(i));
+            const std::string key = std::string(kStdlibSpecs[i].file.substr(0, kStdlibSpecs[i].file.find('.')));
+            arm.push_back(p25_parity_generic(key.c_str(), N23[i].P, su.exe, su.contract));
+        }
+        JArr arm_res;
+        size_t arm_tcb = 0, arm_pass = 0, arm_generic = 0;
+        for (const P25Arm& r : arm) {
+            arm_tcb += r.tcb_verified && r.diagnostics == 0 ? 1 : 0;
+            arm_pass += r.passed ? 1 : 0;
+            arm_generic += r.kind == "generic" ? 1 : 0;
+            const std::string parity = r.kind == "generic" ? (r.nan_payload ? std::format("{}/{} bit-exact (+{} NaN-payload-only) vs native x86-64", r.bit_exact, r.compared, r.nan_payload)
+                                                                            : std::format("{}/{} bit-exact vs native x86-64", r.bit_exact, r.compared))
+                                                           : std::format("{}/{} within 2*gamma_f32 of native x86-64 (max ratio {:.3f})", r.compared - std::min(r.compared, r.mismatches), r.compared, r.max_ratio);
+            say("   [a64]  {:<22} {:<40} {:>5} B {:>4} insts  TCB {} ({} diag)  {}  emu {} runs, callees intact, stack {} B <= {} B, depth {}{}  {}",
+                r.key, r.lowering.substr(0, 40), r.code_bytes, r.insts, r.tcb_verified ? "VERIFIED" : "REJECTED", r.diagnostics, parity, r.runs, r.stack_hw,
+                r.stack_bound, r.depth, r.refused ? std::format(", {} gate-refused", r.refused) : std::string(), r.passed ? "PASS" : "FAIL");
+            if (!r.error.empty()) say("          ! {}", r.error);
+            if (!r.first_mismatch.empty()) say("          ! {}", r.first_mismatch);
+            arm_res.add(JObj()
+                            .add("unit", jstr(r.key))
+                            .add("kind", jstr(r.kind))
+                            .add("lowering", jstr(r.lowering))
+                            .add("code_bytes", jnum(uint64_t(r.code_bytes)))
+                            .add("inst_count", jnum(uint64_t(r.insts)))
+                            .add("functions", jnum(uint64_t(r.fns)))
+                            .add("frame_bytes", jnum(uint64_t(r.frame)))
+                            .add("spills", jnum(uint64_t(r.spills)))
+                            .add("tcb_verified", jbool(r.tcb_verified))
+                            .add("tcb_diagnostics", jnum(uint64_t(r.diagnostics)))
+                            .add("cert_schema", jstr(r.cert_schema))
+                            .add("cert_digest", jstr(r.cert_digest))
+                            .add("emu_runs", jnum(uint64_t(r.runs)))
+                            .add("emu_steps", jnum(r.emu_steps))
+                            .add("compared", jnum(uint64_t(r.compared)))
+                            .add("gate_refused", jnum(uint64_t(r.refused)))
+                            .add("bit_exact", jnum(uint64_t(r.bit_exact)))
+                            .add("nan_payload_only", jnum(uint64_t(r.nan_payload)))
+                            .add("mismatches", jnum(uint64_t(r.mismatches)))
+                            .add("max_err_over_bound", jnum(r.max_ratio))
+                            .add("callee_saved_intact", jbool(r.runs > 0 && r.error.empty()))
+                            .add("stack_high_water", jnum(r.stack_hw))
+                            .add("stack_bound", jnum(r.stack_bound))
+                            .add("max_call_depth", jnum(uint64_t(r.depth)))
+                            .add("error", r.error.empty() ? (r.first_mismatch.empty() ? std::string("null") : jstr(r.first_mismatch)) : jstr(r.error))
+                            .add("passed", jbool(r.passed))
+                            .str());
+        }
+        const bool arm_ok = arm.size() == 20 && arm_tcb == arm.size() && arm_pass == arm.size();
+        say("   [a64]  {}/{} pure units ARM64-TCB-verified (0 diagnostics) and emulator-matched against native x86-64 ({} generic @wave SSA + {} "
+            "Phase 2.0 templates); AAPCS64 x19..x29 / d8..d15 / sp checked at every ret",
+            arm_pass, arm.size(), arm_generic, arm.size() - arm_generic);
+        p25_ok = aot_ok && arm_ok;
+        say("   phase2_5: AOT {}/{} live-loaded, {}/{} artifacts, {}/{} rejections; ARM64 {}/{} -> {}", live_passed, std::size(cases), art_passed, art_total,
+            rej_passed, rej_total, arm_pass, arm.size(), p25_ok ? "PASS" : "FAIL");
+        p25_json.add("slice", jstr("phase2.5C"))
+            .add("aot", JObj()
+                            .add("emitter", jstr("jot::aot (jot_aot_emit.hpp): zero external assembler / linker, JOT-AOT/1 provenance record"))
+                            .add("native_format", jstr(aot::format_name(kNativeLibFormat)))
+                            .add("loader", jstr(NativeLib::loader()))
+                            .add("cert_schema", jstr(kCertSchema))
+                            .add("hybrid_schema", jstr(hybrid_schema_tag()))
+                            .add("live_units", jnum(uint64_t(std::size(cases))))
+                            .add("live_passed", jnum(uint64_t(live_passed)))
+                            .add("live", live_json.str())
+                            .add("artifacts_total", jnum(uint64_t(art_total)))
+                            .add("artifacts_passed", jnum(uint64_t(art_passed)))
+                            .add("artifacts", art_json.str())
+                            .add("rejections_total", jnum(uint64_t(rej_total)))
+                            .add("rejections_passed", jnum(uint64_t(rej_passed)))
+                            .add("rejections", rej_json.str())
+                            .add("temp_dir_removed", jbool(tmp_removed))
+                            .add("passed", jbool(aot_ok))
+                            .str())
+            .add("arm64_generic", JObj()
+                                      .add("target", jstr(kArm64Target))
+                                      .add("pure_units", jnum(uint64_t(arm.size())))
+                                      .add("generic_units", jnum(uint64_t(arm_generic)))
+                                      .add("template_units", jnum(uint64_t(arm.size() - arm_generic)))
+                                      .add("tcb_verified", jnum(uint64_t(arm_tcb)))
+                                      .add("parity_passed", jnum(uint64_t(arm_pass)))
+                                      .add("reference", jstr("native x86-64 (ffi_call_wave_generic / typed FFI gates) on identical inputs: generic units "
+                                                             "bit-exact (result at the declared width + every region byte; an f32 / f64 NaN may differ only in its "
+                                                             "IEEE 754 payload, counted as nan_payload_only), templates within 2*gamma_f32"))
+                                      .add("results", arm_res.str())
+                                      .add("passed", jbool(arm_ok))
+                                      .str())
+            .add("passed", jbool(p25_ok));
+    }
+    all_ok &= p25_ok;
+
     // ---------------- Phase 2: multi-core P-core topology (channel, gemm_f32_mt, spmv_csr_f32_mt) ----------
     JObj mc_json;
     bool mc_ok = true;
@@ -5821,6 +6980,7 @@ int cmd_bench(const std::filesystem::path& examples, bool json) {
                                  .add("benchmarks", p24_bench_json.str())
                                  .add("passed", jbool(p24_ok))
                                  .str())
+            .add("phase2_5", p25_json.str())
             .add("result", jstr(all_ok ? "ALL CHECKS PASSED" : "CHECK FAILURES"));
         jot_io::println("{}", doc.str());
     }
@@ -5878,6 +7038,7 @@ int main(int argc, char** argv) {
         if (!bad_opt && args.size() == 2 && args[0] == "verify") return cmd_verify(args[1], json, copt);
         if (!bad_opt && !args.empty() && args[0] == "view") return cmd_view(args, json);
         if (!bad_opt && !args.empty() && args[0] == "run") return cmd_run(args, json, copt);
+        if (!bad_opt && !args.empty() && args[0] == "build") return cmd_build(args, json, copt);
         if (args.size() == 1 && args[0] == "probe") return cmd_probe(json);
         if (!args.empty() && args[0] == "bench" && args.size() <= 2) {
             return cmd_bench(args.size() == 2 ? std::filesystem::path(args[1]) : find_examples(), json);

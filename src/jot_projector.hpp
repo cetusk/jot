@@ -27,8 +27,7 @@
 // udiv / urem / sdiv / srem.checked -> explicit zero (and INT_MIN / -1) fallback expressions, @module @fn helpers
 // as C++23 functions before the entry, an abi.spill_frame header badge (saved GPRs / XMMs, frame, scratch,
 // spills) and a "Static Call Graph & Stack Bound" table (text / Markdown / JSON). uop.lower(wave_ssa) units are
-// compiled with compile_wave_unit() so the TCB certifies the @module FunctionSpans. ARM64 reports Phase 2.2
-// units as unavailable (x86-64 only), like the Phase 2.1 generic units.
+// compiled with compile_wave_unit() so the TCB certifies the @module FunctionSpans.
 //
 // Phase 2.4 (docs/PHASE_2_4_SPEC.md): @cap.grant(...) and the cap.* operations are projected into C++23 audit code (a
 // `namespace cap` surface of the used operations, each call annotated with its CapOpId / required capability and the
@@ -36,10 +35,21 @@
 // Table" (text / Markdown / JSON "phase2_4") lists granted vs statically used capabilities, unused grants, the gate offset
 // and its read-only dispatch slot, gate call sites (+48 B each), IR / machine poll counts and the sandbox policy the host
 // must supply. ARM64 reports Phase 2.4 capability units as unavailable (x86-64 Win64 gate / KernelCtx only).
+//
+// Phase 2.5 (docs/PHASE_2_5_SPEC.md): the ARM64 view goes through the unified dispatcher compile_arm64_unit(): the six
+// Phase 2.0 template kernels keep their hand-derived lowering, every other pure @wave unit / @module (Phase 2.1 / 2.2 /
+// 2.3 stdlib: 14 units) compiles through the generic @wave SSA -> AArch64 NEON compiler and is certified by the ARM64
+// Minimal TCB under its Arm64VerifyPolicy (JOT-ARM64-CERT/2: AAPCS64 structured spill frame, bl call graph, depth and
+// stack bound). The view projects the TCB listing (live ranges, Neoverse V2 port model of the innermost hot loop,
+// provenance), the AAPCS64 frame / call-graph table and an emulator run on the certified AArch64 emulator over the
+// hybrid verifier's input classes, compared with the @wave reference interpreter where it covers the unit. Only
+// x86-64-only units stay "unavailable": the filter_gt_f32* / gemm_micro_6x16_f32 templates and the Phase 2.4
+// capability / watchdog units.
 #pragma once
 
 #include "jot_arm64_encoder.hpp"
 #include "jot_arm64_tcb.hpp"
+#include "jot_arm64_wave_compiler.hpp"
 #include "jot_hybrid_verify.hpp"
 #include "jot_ir.hpp"
 #include "jot_tcb.hpp"
@@ -66,7 +76,7 @@ enum class ProjectFormat { Text, Markdown, Json };
 struct ProjectOptions {
     ProjectArch arch = ProjectArch::X86_64;
     bool run_hybrid = true;         // x86-64: run the 3-Tier Hybrid verifier for the badge
-    bool run_emulator = true;       // ARM64: run validate_arm64_unit (TCB + emulator parity)
+    bool run_emulator = true;       // ARM64: emulator parity (templates: validate_arm64_unit; generic: @wave reference)
     size_t max_provenance_rows = 0; // 0 = every instruction
 };
 
@@ -113,8 +123,8 @@ struct CallGraphRow {
     bool entry = false;
     uint32_t offset = 0, size = 0;
     uint32_t frame_bytes = 0, scratch_bytes = 0;
-    uint16_t saved_gprs = 0, saved_xmms = 0;
-    int spills = 0;
+    uint32_t saved_gprs = 0, saved_xmms = 0;  // x86-64: Win64 GPR / XMM bits; arm64: x<r> / d<r> bits
+    int spills = 0;            // -1: not attributed per function (ARM64 @module: the unit total is in ArchView::spill_count)
     uint32_t stack_bytes = 0;  // transitive worst case below the return address
     std::string stack_bound;   // proof.stack_bound(B) ("-" for the entry)
     uint32_t depth = 0;
@@ -145,7 +155,7 @@ struct ArchView {
     // static call graph (compiler per-function frames; depth / max stack re-derived by the TCB).
     std::string spill_decl;  // abi.spill_frame(..) as declared, "" if none
     bool spill_frame = false;
-    uint16_t saved_gprs = 0, saved_xmms = 0;
+    uint32_t saved_gprs = 0, saved_xmms = 0;  // x86-64: Win64 GPR / XMM bits; arm64: x<r> / d<r> bits (JOT-ARM64-CERT/2)
     uint32_t frame_bytes = 0, scratch_bytes = 0;
     int spill_count = 0;
     bool call_graph = false;  // Static Call Graph & Stack Bound section present
@@ -1537,13 +1547,262 @@ inline void build_x86(const UnitIR& ir, const ProjectOptions& opt, ArchView& v, 
 }
 
 // ------------------------------------------------------------------------------ ARM64 view
+// AAPCS64 names of a saved-register bitmask (bit r = x<r> / d<r>).
+inline std::string arm64_mask_names(uint32_t m, char cls) {
+    std::string s;
+    for (unsigned r = 0; r < 32; ++r) {
+        if ((m >> r) & 1u) s += std::format("{}{}{}", s.empty() ? "" : ", ", cls, r);
+    }
+    return s.empty() ? std::string("none") : s;
+}
+
+// Neoverse V2 port model of the instructions in [pm.loop_offset, pm.loop_offset + pm.loop_bytes) of a TCB listing.
+inline void arm64_port_model(ProjectorPortModel& pm, const std::vector<Arm64DecodedInst>& listing) {
+    pm.machine = "Neoverse V2 (V0/V1 ASIMD, L0/L1 Load, S0/S1 Store, I0..I3 Int/Branch; 8-wide dispatch)";
+    pm.frontend_width = 8;
+    PortRow vp{"V0/V1", "ASIMD/FP", 2, 0, 0}, lp{"L0/L1", "Load", 2, 0, 0}, sp{"S0/S1", "Store", 2, 0, 0}, ip{"I0..I3", "Int/Branch", 4, 0, 0};
+    bool prev_flags = false;
+    for (const Arm64DecodedInst& d : listing) {
+        if (d.offset < pm.loop_offset || d.offset >= pm.loop_offset + pm.loop_bytes) continue;
+        ++pm.loop_insts;
+        const std::string& m = d.mnemonic;
+        const std::string op = m.substr(0, m.find(' '));
+        uint32_t fused = 1;
+        const double lanes = m.find(".4s") != std::string::npos ? 4.0 : m.find(".2d") != std::string::npos ? 2.0 : 1.0;
+        const bool load = op.starts_with("ldr") || op == "ldp" || op.starts_with("ldur");
+        const bool store = op.starts_with("str") || op == "stp" || op.starts_with("stur");
+        if (load || store) {
+            // access width from the mnemonic suffix (ldrb / ldrh / ldrsw ...) or the first register's class (q / x / d / w / s / h / b)
+            const char rc = m.size() > op.size() + 1 ? m[op.size() + 1] : '?';
+            uint32_t width = rc == 'q' ? 16 : (rc == 'x' || rc == 'd') ? 8 : rc == 'h' ? 2 : rc == 'b' ? 1 : 4;
+            if (op == "ldrb" || op == "strb" || op == "ldrsb") width = 1;
+            else if (op == "ldrh" || op == "strh" || op == "ldrsh") width = 2;
+            else if (op == "ldrsw") width = 4;
+            if (op == "ldp" || op == "stp") width *= 2;
+            (load ? lp : sp).uops++;
+            if (m.find("], #") != std::string::npos || m.find("]!") != std::string::npos) ++ip.uops;  // pre / post-index writeback
+            pm.bytes_per_iter += width;
+        } else if (op == "prfm") {
+            ++lp.uops;
+        } else if (op.starts_with("b.") || op == "b" || op == "cbz" || op == "cbnz" || op == "tbz" || op == "tbnz" || op == "bl") {
+            if (prev_flags && op.starts_with("b.")) fused = 0;  // subs/cmp + b.cc fusion
+            else ++ip.uops;
+        } else if (op.starts_with("f") || op == "dup" || op == "scvtf" || op == "ucvtf" || op == "ins" || op == "umov" || op == "bsl" ||
+                   op == "cmhi" || op == "cmeq" || op == "cmgt" || m.find(".16b") != std::string::npos || m.find(".s[") != std::string::npos ||
+                   m.find(".d[") != std::string::npos || (lanes > 1.0)) {
+            ++vp.uops;  // ASIMD / FP pipe (incl. dup, ins/umov lane moves, eor/orr .16b, conversions)
+            if (op == "fmla") pm.flops_per_iter += 2.0 * lanes;
+            else if (op == "fmadd" || op == "fmsub") pm.flops_per_iter += 2;
+            else if (op == "fadd" || op == "fsub" || op == "fmul" || op == "fdiv" || op == "fsqrt" || op == "fminnm" || op == "fmaxnm" || op == "fmin" ||
+                     op == "fmax" || op == "faddp")
+                pm.flops_per_iter += lanes;
+        } else {
+            ++ip.uops;
+        }
+        prev_flags = (op == "subs" || op == "cmp" || op == "adds" || op == "cmn" || op == "tst" || op == "ands");
+        pm.fused_uops += fused;
+    }
+    pm.rows = {vp, lp, sp, ip};
+    pm.frontend_fit = pm.fused_uops <= 1536;
+    pm.frontend_note = std::format("MOP cache: {} macro-ops in the loop body (capacity 1536) -> {}", pm.fused_uops, pm.frontend_fit ? "fits" : "does not fit");
+    finish_ports(pm);
+}
+
+// The hot loop of a generic unit: the innermost backward branch (no other backward branch inside its range) of the entry span
+// with the most instructions; the whole entry span when the unit is straight-line.
+inline void arm64_hot_loop(ProjectorPortModel& pm, const std::vector<Arm64DecodedInst>& listing, size_t entry_end) {
+    struct Loop {
+        size_t lo, hi;
+    };
+    std::vector<Loop> loops;
+    for (const Arm64DecodedInst& d : listing) {
+        if (d.offset >= entry_end) break;
+        if ((d.flow == Arm64Flow::Branch || d.flow == Arm64Flow::CondBranch) && d.target >= 0 && size_t(d.target) <= d.offset) {
+            loops.push_back({size_t(d.target), d.offset + 4});
+        }
+    }
+    size_t best_lo = 0, best_hi = entry_end, best_n = 0;
+    bool found = false;
+    for (const Loop& l : loops) {
+        const bool inner = std::ranges::none_of(loops, [&](const Loop& o) { return &o != &l && o.lo >= l.lo && o.hi <= l.hi && (o.hi - o.lo) < (l.hi - l.lo); });
+        if (!inner) continue;
+        const size_t n = (l.hi - l.lo) / 4;
+        if (!found || n > best_n) {
+            best_lo = l.lo;
+            best_hi = l.hi;
+            best_n = n;
+            found = true;
+        }
+    }
+    pm.loop_offset = best_lo;
+    pm.loop_bytes = best_hi - best_lo;
+}
+
+// Platform-stable 64-bit FNV-1a of a unit name (std::hash is implementation-defined: MSVC and libstdc++ would otherwise draw
+// different input sequences for the same unit, so a cross-ISA run could not be reproduced on the other toolchain).
+inline uint64_t stable_name_hash(std::string_view s) noexcept {
+    uint64_t h = 0xCBF2'9CE4'8422'2325ull;
+    for (unsigned char c : s) h = (h ^ c) * 0x0000'0100'0000'01B3ull;
+    return h;
+}
+
+// IEEE 754-2019 §6.2.3 leaves the payload of a NaN result implementation-defined when operands are NaN, and x86-64
+// (mulss / vfmadd*: first-source priority) and AArch64 (fmul / fmadd: Rn / Ra priority, FPCR.DN = 0) pick different operands,
+// so two conforming lowerings may return differently-payloaded NaNs for the same NaN input. Cross-ISA parity therefore accepts
+// "both NaN" in an f32 / f64 slot (reported separately); every other bit, including every non-NaN float, must match exactly.
+inline bool both_nan(uint64_t a, uint64_t b, unsigned width) noexcept {
+    if (width == 4) return std::isnan(std::bit_cast<float>(uint32_t(a))) && std::isnan(std::bit_cast<float>(uint32_t(b)));
+    return std::isnan(std::bit_cast<double>(a)) && std::isnan(std::bit_cast<double>(b));
+}
+
+// (offset, width) of every f32 / f64 slot inside one element of type `t`: scalars, SIMD lanes and nested @type struct fields.
+// Enum payloads are left out on purpose (their bytes are only meaningful under the tag), so they stay bit-exact.
+inline void float_slots(const TypeRegistry& types, std::string_view t, size_t base, std::vector<std::pair<size_t, unsigned>>& out,
+                        unsigned depth = 0) {
+    if (depth > 64) return;
+    if (auto sc = parse_scalar(t)) {
+        if (scalar_is_float(*sc)) out.emplace_back(base, unsigned(scalar_size(*sc)));
+        return;
+    }
+    if (auto v = parse_vec(t)) {
+        const ScalarTy e = vec_elem(*v);
+        if (!scalar_is_float(e)) return;
+        for (size_t l = 0; l < vec_lanes(*v); ++l) out.emplace_back(base + l * scalar_size(e), unsigned(scalar_size(e)));
+        return;
+    }
+    if (const StructDecl* sd = types.find_struct(t)) {
+        for (const StructField& f : sd->fields) float_slots(types, f.type_name, base + f.offset, out, depth + 1);
+    }
+}
+
+// 0: bit-identical, 1: identical except NaN payloads in float slots, 2: differs.
+inline int region_cmp_nan(const uint8_t* x, const uint8_t* a, size_t n, size_t es, const std::vector<std::pair<size_t, unsigned>>& slots) {
+    if (n == 0 || std::memcmp(x, a, n) == 0) return 0;
+    if (slots.empty() || es == 0 || n % es != 0) return 2;
+    std::vector<uint8_t> in_slot(es, 0);
+    for (const auto& [off, w] : slots) {
+        if (off + w > es) return 2;
+        std::fill_n(in_slot.begin() + ptrdiff_t(off), w, uint8_t(1));
+    }
+    for (size_t e = 0; e < n; e += es) {
+        for (size_t b = 0; b < es; ++b) {
+            if (!in_slot[b] && x[e + b] != a[e + b]) return 2;
+        }
+        for (const auto& [off, w] : slots) {
+            uint64_t xv = 0, av = 0;
+            std::memcpy(&xv, x + e + off, w);
+            std::memcpy(&av, a + e + off, w);
+            if (xv != av && !both_nan(xv, av, w)) return 2;
+        }
+    }
+    return 1;
+}
+
+// Emulator run of a generic unit over the hybrid verifier's input classes (hv::p23::fill_inputs: trip dimension, pow2 capacities,
+// bounded extents, UTF-8 byte classes, special / small / ascending data), on the certified AArch64 emulator (AAPCS64 callee-saved
+// canaries checked at every return), compared with the @wave reference interpreter (hv::p23::run_ir) where it covers the unit:
+// integers / regions bit-exact, f32 / f64 results bit-exact or, under fp.mode(bounded_reassoc), within (N + 2) * 4 ulp; a NaN in
+// an f32 / f64 result or region slot may differ only in its payload (both_nan, reported separately).
+inline std::string arm64_generic_parity(const UnitIR& ir, const Arm64CompiledUnit& u, const Arm64Certificate& cert) {
+    namespace p23 = hv::p23;
+    namespace p22 = hv::p22;
+    const hv::UnitModel M = hv::build_model(ir);
+    if (M.params.size() != u.params.size()) return "FAIL: the reference model and the AAPCS64 signature disagree on the parameter count";
+    const bool reassoc = M.fp_mode.find("bounded_reassoc") != std::string::npos;
+    const size_t n_regions = size_t(std::ranges::count_if(M.params, [](const hv::Param& p) { return p.region; }));
+    static constexpr uint64_t kNs[] = {0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 33, 64};
+    std::vector<std::vector<std::pair<size_t, unsigned>>> slots(M.params.size());
+    for (size_t pi = 0; pi < M.params.size(); ++pi) {
+        if (M.params[pi].region) float_slots(M.types, M.params[pi].elem, 0, slots[pi]);
+    }
+    p22::Rng g{0x5EED'A64A'2025'0C0Dull ^ stable_name_hash(u.unit_name)};
+    size_t runs = 0, ref_runs = 0, exact = 0, bounded = 0, nan_payload = 0;
+    uint64_t max_hw = 0, steps = 0;
+    uint32_t max_depth = 0;
+    std::string ref_gap;
+    for (uint64_t n : kNs) {
+        for (int rep = 0; rep < 4; ++rep) {
+            p23::Inputs in;
+            p23::fill_inputs(M, in, n, rep, g);
+            if (in.regs.size() != n_regions) return std::format("FAIL: N = {} run {}: a region extent is not evaluable", n, rep);
+            std::vector<Arm64Arg> args;
+            for (size_t pi = 0; pi < M.params.size(); ++pi) {
+                if (in.region_of[pi] >= 0) args.push_back(Arm64Arg::region(in.regs[size_t(in.region_of[pi])].bytes, M.params[pi].mut));
+                else args.push_back(Arm64Arg::u64(in.argv[pi]));
+            }
+            auto r = run_arm64_unit(u, cert, args);
+            if (!r) return std::format("FAIL: N = {} run {}: {} ({})", n, rep, r.error().code, r.error().message);
+            ++runs;
+            steps += r->steps;
+            max_hw = std::max(max_hw, r->stack_high_water);
+            max_depth = std::max(max_depth, r->max_call_depth);
+            const p23::IRun I = p23::run_ir(M, in);
+            if (!I.ok) {
+                if (ref_gap.empty()) ref_gap = I.err;
+                continue;
+            }
+            ++ref_runs;
+            bool nan_only = false;
+            for (size_t pi = 0; pi < M.params.size(); ++pi) {
+                if (in.region_of[pi] < 0) continue;
+                const std::vector<uint8_t>& ref = I.regs[size_t(in.region_of[pi])].bytes;
+                const int cmp = r->regions[pi].size() != ref.size()
+                                    ? 2
+                                    : region_cmp_nan(ref.data(), r->regions[pi].data(), ref.size(),
+                                                     std::max<size_t>(M.params[pi].elem_bytes, 1), slots[pi]);
+                if (cmp == 2) return std::format("FAIL: N = {} run {}: region {} differs from the @wave reference semantics", n, rep, M.params[pi].name);
+                nan_only |= cmp == 1;
+            }
+            bool same = true, within = false;
+            if (!u.void_ret) {
+                if (u.ret_ty == wave::Ty::F64) {
+                    const uint64_t a = r->v0_lo, b = I.ret;
+                    same = a == b;
+                    if (!same && both_nan(a, b, 8)) same = nan_only = true;
+                    if (!same && reassoc) {
+                        const auto key = [](uint64_t x) { return (x >> 63) ? ~x : x | (uint64_t(1) << 63); };  // monotone order of IEEE bits
+                        const uint64_t ka = key(a), kb = key(b);
+                        within = (ka > kb ? ka - kb : kb - ka) <= (n + 2) * 4;
+                    }
+                } else if (u.ret_ty == wave::Ty::F32) {
+                    const uint32_t a = uint32_t(r->v0_lo);
+                    same = a == uint32_t(I.ret) || std::bit_cast<uint32_t>(float(std::bit_cast<double>(I.ret))) == a;
+                    if (!same && (both_nan(a, I.ret, 4) || both_nan(a, std::bit_cast<uint32_t>(float(std::bit_cast<double>(I.ret))), 4)))
+                        same = nan_only = true;
+                } else {
+                    const int bits = p22::int_bits(M.ret_type) ? p22::int_bits(M.ret_type) : 64;
+                    same = p22::trunc_to(r->x0, bits) == p22::trunc_to(I.ret, bits);
+                }
+            }
+            if (same && nan_only) ++nan_payload;
+            else if (same) ++exact;
+            else if (within) ++bounded;
+            else return std::format("FAIL: N = {} run {}: result differs from the @wave reference semantics", n, rep);
+        }
+    }
+    std::string s = std::format("PASS {} emulator runs (N in 0..64, {} steps): AAPCS64 callee-saved x19..x29 / d8..d15 / sp intact at every ret, "
+                                "stack high-water {} B <= certified {} B, max bl depth {}",
+                                runs, steps, max_hw, cert.call_graph_max_stack ? cert.call_graph_max_stack : cert.frame_bytes, max_depth);
+    if (ref_runs) {
+        s += std::format("; {}/{} == @wave reference semantics ({} bit-exact{}{})", exact + bounded + nan_payload, ref_runs, exact,
+                         bounded ? std::format(", {} within the bounded_reassoc ulp bound", bounded) : std::string(),
+                         nan_payload ? std::format(", {} equal up to IEEE 754 NaN payload", nan_payload) : std::string());
+    }
+    if (ref_runs < runs) {
+        s += std::format("; value parity vs native x86-64 is checked by `jot bench` (phase2_5){}",
+                         ref_gap.empty() ? std::string() : " (reference interpreter: " + ref_gap + ")");
+    }
+    return s;
+}
+
 inline void build_arm64(const UnitIR& ir, const ProjectOptions& opt, ArchView& v) {
     v.arch = "arm64";
     v.target = std::string(kArm64Target);
     v.vector_width_f32 = 4;
+    const std::string unit_name = ir.find("unit") ? ir.find("unit")->header : std::string("?");
     {
         // Phase 2.4 capability units are x86-64 only (docs/PHASE_2_4_SPEC.md): the sealed __jot_cap_gate, the Win64 host
-        // dispatcher and the KernelCtx watchdog flag have no AAPCS64 lowering, like the Phase 2.1 .. 2.3 generic units.
+        // dispatcher and the KernelCtx watchdog flag have no AAPCS64 lowering.
         uint32_t caps = 0;
         if (const Directive* cg = ir.find("cap.grant")) caps = tcb_detail::parse_cap_grant(cg->header, [](auto&&...) {}).value_or(0u);
         std::string first_op;
@@ -1562,45 +1821,112 @@ inline void build_arm64(const UnitIR& ir, const ProjectOptions& opt, ArchView& v
             v.unavailable_reason = std::format(
                 "arm64: no {} lowering for Phase 2.4 capability unit '{}' (@cap.grant({}){}; __jot_cap_gate, jot_cap_dispatch and the "
                 "KernelCtx watchdog flag are x86-64 Win64 only; Phase 2.4 targets x86_64.avx2_golden_cove only)",
-                kArm64Target, ir.find("unit") ? ir.find("unit")->header : std::string("?"), cap_mask_text(caps),
-                first_op.empty() ? std::string() : ", uses " + first_op);
+                kArm64Target, unit_name, cap_mask_text(caps), first_op.empty() ? std::string() : ", uses " + first_op);
             return;
         }
     }
-    if (const Directive* ax = ir.find("axiom")) {
-        for (const Stmt& s : ax->body) {
-            if (s.head.starts_with("req arena.reserve_va(") || s.head.starts_with("req proof.borrow(") || s.head.starts_with("req proof.pow2(")) {
-                // Phase 2.3 containers are x86-64 only (docs/PHASE_2_3_SPEC.md), like Phase 2.1 / 2.2 generic units.
-                v.unavailable_reason = std::format("arm64: no {} lowering for Phase 2.3 container unit '{}' (ScopedVaArena contract: {}; "
-                                                   "Phase 2.3 targets x86_64.avx2_golden_cove only)",
-                                                   kArm64Target, ir.find("unit") ? ir.find("unit")->header : std::string("?"), s.head.substr(4));
-                return;
-            }
+    // Template units (uop.template(...)) have a hand-derived ARM64 lowering or none at all (filter_gt_f32* / gemm_micro_6x16_f32:
+    // x86-64-only templates); uop.lower(wave_ssa) units go through the unified dispatcher (generic @wave SSA compiler).
+    size_t n_tmpl = 0, n_lower = 0;
+    if (const Directive* si = ir.find("silicon")) {
+        for (const Stmt& s : si->body) {
+            n_tmpl += s.head.starts_with("uop.template(");
+            n_lower += s.head.starts_with("uop.lower(");
+            if (s.head.starts_with("abi.spill_frame(")) v.spill_decl = s.head;
+            if (s.head.starts_with("abi.call_graph(")) v.call_graph_decl = s.head;
         }
     }
-    if (const std::string p22 = phase22_constructs(ir); !p22.empty()) {
-        // Phase 2.2 is x86-64 only (docs/PHASE_2_2_SPEC.md), exactly like the Phase 2.1 generic units.
-        v.unavailable_reason = std::format("arm64: no {} lowering for Phase 2.2 unit '{}' (uses {}; Phase 2.2 targets x86_64.avx2_golden_cove only)",
-                                           kArm64Target, ir.find("unit") ? ir.find("unit")->header : std::string("?"), p22);
+    std::expected<Arm64CompiledUnit, std::string> cu = std::unexpected(std::string("not compiled"));
+    if (n_tmpl > 0 || n_lower != 1) {
+        auto k = compile_unit_arm64(ir);
+        if (!k) {
+            v.unavailable_reason = k.error() + " (x86-64-only uop.template unit)";
+            return;
+        }
+        cu = compile_arm64_unit(ir);
+    } else {
+        cu = compile_arm64_unit(ir);
+    }
+    if (!cu) {
+        v.unavailable_reason = cu.error();
         return;
     }
-    auto k = compile_unit_arm64(ir);
-    if (!k) {
-        v.unavailable_reason = k.error();
-        return;
-    }
+    const Arm64CompiledUnit& u = *cu;
+    const Arm64Certificate cert = verify_arm64_unit(u, merkle_root(ir));
     v.available = true;
-    v.lowering = k->lowering;
-    v.abi = arm64_abi_name(k->abi);
-    v.frame_mode = "leaf (zero-stack, AAPCS64 volatile-only: x0..x17, v0..v7, v16..v31)";
-    v.code_bytes = k->code.size();
-    const Arm64Certificate cert = verify_arm64_machine_code(k->code, merkle_root(ir));
+    v.code_bytes = u.code.size();
     v.inst_count = cert.inst_count;
     v.tcb_verified = cert.verified;
     v.tcb_diagnostics = cert.diagnostics;
     v.cert_digest = to_hex(cert.cert_digest);
-    v.hybrid_verdict = "n/a (ARM64: TCB + architectural emulator)";
-    if (opt.run_emulator) {
+    v.hybrid_verdict = std::format("n/a (ARM64: {} TCB + architectural emulator)", cert.extended ? "JOT-ARM64-CERT/2" : "JOT-ARM64-CERT/1");
+    if (u.kernel) {
+        v.lowering = u.lowering;
+        v.abi = arm64_abi_name(u.kernel->abi);
+    } else {
+        v.lowering = "uop.lower(wave_ssa) -> " + u.lowering;
+        std::string sig;
+        for (const Arm64ParamAbi& p : u.params) {
+            const std::string reg = p.k == Arm64ParamAbi::K::Fp ? std::format("{}{}", p.ty == wave::Ty::F64 ? 'd' : 's', p.reg) : std::format("x{}", p.reg);
+            sig += std::format("{}{}={}", sig.empty() ? "" : ", ", reg, p.name);
+        }
+        const std::string ret = u.void_ret ? std::string("void") : u.ret_ty == wave::Ty::F64 ? std::string("d0") : u.ret_ty == wave::Ty::F32 ? std::string("s0") : std::string("x0");
+        v.abi = std::format("AAPCS64 {}({}) -> {}", u.unit_name, sig, ret);
+    }
+    // AAPCS64 structured spill frame + bl call graph (JOT-ARM64-CERT/2 facts, re-derived from the bytes by the TCB)
+    v.spill_frame = cert.has_frame;
+    v.saved_gprs = cert.saved_gprs;
+    v.saved_xmms = cert.saved_vecs;
+    v.frame_bytes = cert.frame_bytes;
+    v.spill_count = int(u.spills);
+    v.spills = u.spills;
+    if (!cert.spans.empty() && cert.spans.front().has_frame) v.scratch_bytes = cert.spans.front().frame_bytes - cert.spans.front().saved_end;
+    v.cg_depth = cert.call_graph_depth;
+    v.cg_max_stack = cert.call_graph_max_stack;
+    v.cg_entry_depth = u.call_depth;
+    v.cg_entry_stack = u.call_stack_bytes;
+    v.call_graph = u.generic && (u.fn_count > 1 || cert.has_frame || !v.call_graph_decl.empty());
+    if (v.call_graph) {
+        for (size_t i = 0; i < cert.spans.size(); ++i) {
+            const Arm64SpanCert& sc = cert.spans[i];
+            CallGraphRow row;
+            row.name = sc.name;
+            row.entry = i == 0;
+            row.offset = sc.offset;
+            row.size = sc.size;
+            row.frame_bytes = sc.frame_bytes;
+            row.scratch_bytes = sc.has_frame ? sc.frame_bytes - sc.saved_end : 0;
+            row.saved_gprs = sc.saved_gprs;
+            row.saved_xmms = sc.saved_vecs;
+            row.spills = cert.spans.size() == 1 ? int(u.spills) : -1;
+            row.stack_bytes = sc.stack_bytes;
+            row.depth = sc.depth;
+            row.stack_bound = "-";
+            if (i > 0) {
+                for (const Directive& d : ir.directives) {
+                    if (d.name != "fn" || d.header.substr(0, d.header.find('(')) != sc.name) continue;
+                    for (const Stmt& st : d.body) {
+                        if (st.head.starts_with("proof.stack_bound(") && st.head.ends_with(")")) row.stack_bound = st.head.substr(18, st.head.size() - 19);
+                    }
+                }
+            }
+            for (uint32_t c : sc.callees) row.callees.push_back(c < cert.spans.size() ? cert.spans[c].name : std::format("#{}", c));
+            v.cg_rows.push_back(std::move(row));
+        }
+    }
+    if (!cert.has_frame) {
+        v.frame_mode = "leaf (zero-stack, AAPCS64 volatile-only: x0..x17, v0..v7, v16..v31)";
+    } else {
+        v.frame_mode = std::format("AAPCS64 structured spill frame (F={} B: saved [{}] [{}], scratch={} B, {} spill(s))", cert.frame_bytes,
+                                   arm64_mask_names(cert.saved_gprs, 'x'), arm64_mask_names(cert.saved_vecs, 'd'), v.scratch_bytes, u.spills);
+    }
+    if (u.fn_count > 1) v.frame_mode += std::format("; @module: {} functions, bl call depth {}, worst-case stack {} B", u.fn_count, cert.call_graph_depth,
+                                                    cert.call_graph_max_stack);
+    if (!opt.run_emulator) {
+        v.emulator = "not run";
+    } else if (!cert.verified) {
+        v.emulator = "not run (ARM64 TCB rejected the unit)";
+    } else if (u.kernel) {
         auto val = validate_arm64_unit(ir);
         if (!val) {
             v.emulator = "FAILED: " + val.error();
@@ -1612,10 +1938,10 @@ inline void build_arm64(const UnitIR& ir, const ProjectOptions& opt, ArchView& v
                                      val->callee_saved_ok ? "intact" : "CLOBBERED");
         }
     } else {
-        v.emulator = "not run";
+        v.emulator = arm64_generic_parity(ir, u, cert);
     }
     std::map<size_t, const ProvenanceEntry*> prov;
-    for (const ProvenanceEntry& p : k->provenance) prov[p.pc_offset] = &p;
+    for (const ProvenanceEntry& p : u.provenance) prov[p.pc_offset] = &p;
     std::map<std::string, RegUse> regs;
     std::vector<std::string> order;
     for (int r = 0; r < 31; ++r) order.push_back(std::format("g{:02}", r));
@@ -1625,22 +1951,22 @@ inline void build_arm64(const UnitIR& ir, const ProjectOptions& opt, ArchView& v
         pcs.push_back(d.offset);
         for (unsigned r = 0; r < 31; ++r) {
             if ((d.used_gprs >> r) & 1u) {
-                RegUse& u = regs[std::format("g{:02}", r)];
-                u.name = std::format("x{}", r);
-                u.pcs.push_back(d.offset);
+                RegUse& ru = regs[std::format("g{:02}", r)];
+                ru.name = std::format("x{}", r);
+                ru.pcs.push_back(d.offset);
             }
         }
         for (unsigned r = 0; r < 32; ++r) {
             if ((d.used_vecs >> r) & 1u) {
-                RegUse& u = regs[std::format("v{:02}", r)];
-                u.name = std::format("v{}", r);
-                u.simd = true;
-                u.pcs.push_back(d.offset);
+                RegUse& ru = regs[std::format("v{:02}", r)];
+                ru.name = std::format("v{}", r);
+                ru.simd = true;
+                ru.pcs.push_back(d.offset);
             }
         }
         ProvRow row;
         row.pc = d.offset;
-        row.bytes = hex_bytes(k->code, d.offset, 4);
+        row.bytes = hex_bytes(u.code, d.offset, 4);
         row.disasm = d.mnemonic;
         if (auto it = prov.find(d.offset); it != prov.end()) {
             row.l2 = it->second->layer2_op;
@@ -1648,48 +1974,15 @@ inline void build_arm64(const UnitIR& ir, const ProjectOptions& opt, ArchView& v
         }
         v.provenance.push_back(std::move(row));
     }
-    finish_live(v, regs, pcs, k->code.size(), order);
-    v.spills = 0;  // the TCB rejects every sp-based access: spills are impossible by construction
+    finish_live(v, regs, pcs, u.code.size(), order);
     ProjectorPortModel& pm = v.ports;
-    pm.machine = "Neoverse V2 (V0/V1 ASIMD, L0/L1 Load, S0/S1 Store, I0..I3 Int/Branch; 8-wide dispatch)";
-    pm.frontend_width = 8;
-    pm.loop_offset = k->hot_loop_offset;
-    pm.loop_bytes = k->hot_loop_bytes;
-    PortRow vp{"V0/V1", "ASIMD/FP", 2, 0, 0}, lp{"L0/L1", "Load", 2, 0, 0}, sp{"S0/S1", "Store", 2, 0, 0}, ip{"I0..I3", "Int/Branch", 4, 0, 0};
-    bool prev_flags = false;
-    for (const Arm64DecodedInst& d : cert.listing) {
-        if (d.offset < pm.loop_offset || d.offset >= pm.loop_offset + pm.loop_bytes) continue;
-        ++pm.loop_insts;
-        const std::string& m = d.mnemonic;
-        const std::string op = m.substr(0, m.find(' '));
-        uint32_t fused = 1;
-        const bool vec = m.find(".4s") != std::string::npos;
-        if (op == "ldr" || op == "str") {
-            const char rc = m.size() > 4 ? m[4] : '?';
-            const uint32_t width = rc == 'q' ? 16 : rc == 'x' ? 8 : 4;
-            (op == "ldr" ? lp : sp).uops++;
-            if (m.find("], #") != std::string::npos) ++ip.uops;  // post-index writeback
-            pm.bytes_per_iter += width;
-        } else if (op == "prfm") {
-            ++lp.uops;
-        } else if (op.starts_with("b.") || op == "b" || op == "cbz" || op == "cbnz") {
-            if (prev_flags && op.starts_with("b.")) fused = 0;  // subs/cmp + b.cc fusion
-            else ++ip.uops;
-        } else if (op.starts_with("f") || op == "dup" || m.find(".16b") != std::string::npos || m.find(".s[") != std::string::npos) {
-            ++vp.uops;  // ASIMD / FP pipe (incl. dup, ins/umov lane moves, eor/orr .16b)
-            if (op == "fmla") pm.flops_per_iter += 8;
-            else if (op == "fmadd") pm.flops_per_iter += 2;
-            else if ((op == "fadd" || op == "fsub" || op == "fmul" || op == "fminnm" || op == "fmaxnm" || op == "fmin" || op == "fmax" || op == "faddp")) pm.flops_per_iter += vec ? 4 : 1;
-        } else {
-            ++ip.uops;
-        }
-        prev_flags = (op == "subs" || op == "cmp" || op == "adds");
-        pm.fused_uops += fused;
+    if (u.kernel) {
+        pm.loop_offset = u.kernel->hot_loop_offset;
+        pm.loop_bytes = u.kernel->hot_loop_bytes;
+    } else {
+        arm64_hot_loop(pm, cert.listing, u.spans.empty() ? u.code.size() : size_t(u.spans.front().offset) + u.spans.front().size);
     }
-    pm.rows = {vp, lp, sp, ip};
-    pm.frontend_fit = pm.fused_uops <= 1536;
-    pm.frontend_note = std::format("MOP cache: {} macro-ops in the loop body (capacity 1536) -> {}", pm.fused_uops, pm.frontend_fit ? "fits" : "does not fit");
-    finish_ports(pm);
+    arm64_port_model(pm, cert.listing);
 }
 
 inline std::string fmt_double(double d) { return std::format("{:.2f}", d); }
@@ -1915,6 +2208,12 @@ inline std::string xmm_mask_names(uint16_t m) {
     return s.empty() ? std::string("none") : s;
 }
 
+// Saved-register names of an ArchView frame (x86-64: Win64 GPR / XMM; arm64: AAPCS64 x<r> / d<r>).
+inline std::string saved_gpr_names(const ArchView& v, uint32_t m) { return v.arch == "arm64" ? arm64_mask_names(m, 'x') : gpr_mask_names(uint16_t(m)); }
+inline std::string saved_simd_names(const ArchView& v, uint32_t m) { return v.arch == "arm64" ? arm64_mask_names(m, 'd') : xmm_mask_names(uint16_t(m)); }
+inline const char* simd_label(const ArchView& v) { return v.arch == "arm64" ? "FP/SIMD" : "XMMs"; }
+inline std::string spills_text(int n) { return n < 0 ? std::string("-") : std::to_string(n); }
+
 // Phase 2.4: the Capability & Watchdog Audit Table rows (shared by text / Markdown; JSON carries the same facts).
 inline std::vector<std::vector<std::string>> p24_rows(const Phase24Meta& m) {
     std::vector<std::vector<std::string>> rows;
@@ -2087,8 +2386,8 @@ inline std::string render_json(const ProjectionReport& r) {
         // Phase 2.2: abi.spill_frame summary + Static Call Graph & Stack Bound
         f("spill_frame", std::format("{{\"declared\": {}, \"uses_spill_frame\": {}, \"saved_gprs\": {}, \"saved_gpr_mask\": {}, "
                                      "\"saved_xmms\": {}, \"saved_xmm_mask\": {}, \"frame_bytes\": {}, \"scratch_bytes\": {}, \"spill_count\": {}}}",
-                                     json_str(v.spill_decl), v.spill_frame ? "true" : "false", json_str(gpr_mask_names(v.saved_gprs)),
-                                     json_str(std::format("0x{:04x}", v.saved_gprs)), json_str(xmm_mask_names(v.saved_xmms)),
+                                     json_str(v.spill_decl), v.spill_frame ? "true" : "false", json_str(saved_gpr_names(v, v.saved_gprs)),
+                                     json_str(std::format("0x{:04x}", v.saved_gprs)), json_str(saved_simd_names(v, v.saved_xmms)),
                                      json_str(std::format("0x{:04x}", v.saved_xmms)), v.frame_bytes, v.scratch_bytes, v.spill_count));
         {
             std::string fs = "[";
@@ -2100,7 +2399,7 @@ inline std::string render_json(const ProjectionReport& r) {
                                   "\"saved_gprs\": {}, \"saved_xmms\": {}, \"spills\": {}, \"stack_bytes\": {}, \"stack_bound\": {}, \"depth\": {}, "
                                   "\"callees\": {}]}}",
                                   i ? "," : "", json_str(c.name), c.entry ? "true" : "false", c.offset, c.size, c.frame_bytes, c.scratch_bytes,
-                                  json_str(gpr_mask_names(c.saved_gprs)), json_str(xmm_mask_names(c.saved_xmms)), c.spills, c.stack_bytes,
+                                  json_str(saved_gpr_names(v, c.saved_gprs)), json_str(saved_simd_names(v, c.saved_xmms)), c.spills < 0 ? std::string("null") : std::to_string(c.spills), c.stack_bytes,
                                   c.stack_bound == "-" ? std::string("null") : c.stack_bound, c.depth, callees);
             }
             fs += v.cg_rows.empty() ? "]" : "\n        ]";
@@ -2208,13 +2507,18 @@ inline std::string render_doc(const ProjectionReport& r, bool md) {
         if (v.call_graph && (v.spill_frame || !v.spill_decl.empty())) {
             // Phase 2.2 abi.spill_frame summary (TCB certificate values; scratch / spills from the allocator)
             badges.push_back({p + "abi.spill_frame",
-                              std::format("{}: saved GPRs [{}], saved XMMs [{}], frame {} B, scratch {} B, {} spill(s)",
-                                          v.spill_decl.empty() ? std::string("explicit") : v.spill_decl, gpr_mask_names(v.saved_gprs),
-                                          xmm_mask_names(v.saved_xmms), v.frame_bytes, v.scratch_bytes, v.spill_count)});
+                              std::format("{}: saved GPRs [{}], saved {} [{}], frame {} B, scratch {} B, {} spill(s)",
+                                          v.spill_decl.empty() ? std::string("explicit") : v.spill_decl, saved_gpr_names(v, v.saved_gprs),
+                                          simd_label(v), saved_simd_names(v, v.saved_xmms), v.frame_bytes, v.scratch_bytes, v.spill_count)});
         }
         if (v.call_graph && (!v.call_graph_decl.empty() || v.cg_rows.size() > 1)) {
-            badges.push_back({p + "call graph", std::format("depth {}, max stack {} B below the entry return address (TCB-certified){}", v.cg_depth,
-                                                            v.cg_max_stack, v.call_graph_decl.empty() ? std::string() : "; declared " + v.call_graph_decl)});
+            badges.push_back({p + "call graph", std::format("depth {}, max stack {} B below the {} (TCB-certified){}", v.cg_depth, v.cg_max_stack,
+                                                            v.arch == "arm64" ? "caller's sp" : "entry return address",
+                                                            v.call_graph_decl.empty() ? std::string() : "; declared " + v.call_graph_decl)});
+        } else if (v.call_graph && v.arch == "arm64") {
+            badges.push_back({p + "call graph", std::format("leaf (no bl): stack {} B below the caller's sp = AAPCS64 frame F (stp-saved registers "
+                                                            "inside F; TCB-certified)",
+                                                            v.frame_bytes)});
         } else if (v.call_graph) {
             badges.push_back({p + "call graph", std::format("leaf (no call.direct): stack {} B below the return address = frame {} B + {} pushed GPR(s) "
                                                             "(TCB-certified frame)",
@@ -2264,8 +2568,13 @@ inline std::string render_doc(const ProjectionReport& r, bool md) {
         // Phase 2.2: per-function frames from the allocator; depth / max stack re-derived from the bytes by the TCB
         h2(std::format("Static Call Graph & Stack Bound ({})", v.target));
         if (!v.call_graph_decl.empty() || v.cg_rows.size() > 1) {
-            o += std::format("  call depth: {} (TCB) / {} (static); max stack below the entry return address: {} B (TCB) / {} B (static){}\n\n", v.cg_depth,
-                             v.cg_entry_depth, v.cg_max_stack, v.cg_entry_stack, v.call_graph_decl.empty() ? std::string() : "; declared " + v.call_graph_decl);
+            o += std::format("  call depth: {} (TCB) / {} (static); max stack below the {}: {} B (TCB) / {} B (static){}\n\n", v.cg_depth,
+                             v.cg_entry_depth, v.arch == "arm64" ? "caller's sp" : "entry return address", v.cg_max_stack, v.cg_entry_stack,
+                             v.call_graph_decl.empty() ? std::string() : "; declared " + v.call_graph_decl);
+        } else if (v.arch == "arm64") {
+            o += std::format("  leaf unit (no bl, no abi.call_graph): call depth 0; max stack below the caller's sp: {} B (static) = TCB-certified "
+                             "AAPCS64 frame F {} B (stp-saved registers inside F)\n\n",
+                             v.cg_entry_stack, v.frame_bytes);
         } else {
             o += std::format("  leaf unit (no call.direct, no abi.call_graph): call depth 0; max stack below the return address: {} B (static) = "
                              "TCB-certified frame {} B + {} pushed GPR(s)\n\n",
@@ -2276,14 +2585,17 @@ inline std::string render_doc(const ProjectionReport& r, bool md) {
             std::string callees;
             for (const std::string& x : c.callees) callees += (callees.empty() ? "" : ", ") + x;
             rows.push_back({c.entry ? c.name + " (entry)" : "@fn " + c.name, std::format("0x{:04x}", c.offset), std::to_string(c.size),
-                            std::to_string(c.frame_bytes), std::to_string(c.scratch_bytes), gpr_mask_names(c.saved_gprs), xmm_mask_names(c.saved_xmms),
-                            std::to_string(c.spills), std::to_string(c.depth), std::to_string(c.stack_bytes), c.stack_bound,
+                            std::to_string(c.frame_bytes), std::to_string(c.scratch_bytes), saved_gpr_names(v, c.saved_gprs),
+                            saved_simd_names(v, c.saved_xmms), spills_text(c.spills), std::to_string(c.depth), std::to_string(c.stack_bytes), c.stack_bound,
                             callees.empty() ? std::string("-") : callees});
         }
-        o += table({"function", "offset", "size", "frame B", "scratch B", "saved GPRs", "saved XMMs", "spills", "depth", "stack B", "stack_bound",
-                    "calls"},
+        o += table({"function", "offset", "size", "frame B", "scratch B", "saved GPRs", std::string("saved ") + simd_label(v), "spills", "depth", "stack B",
+                    "stack_bound", "calls"},
                    rows, md);
-        o += "\n  stack B = frame + 8 x pushed GPRs + max over callees (8 B return address + callee stack B); every @fn within its proof.stack_bound.\n";
+        o += v.arch == "arm64"
+                 ? "\n  stack B = AAPCS64 frame F (stp-saved x19..x30 / d8..d15 inside F) + max over bl callees (return address in x30, no push); every "
+                   "@fn within its proof.stack_bound.\n"
+                 : "\n  stack B = frame + 8 x pushed GPRs + max over callees (8 B return address + callee stack B); every @fn within its proof.stack_bound.\n";
     }
     if (r.p24.present) {
         h2("Capability & Watchdog Audit Table (Phase 2.4)");

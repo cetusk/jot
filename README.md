@@ -36,14 +36,33 @@ C / C++ / Fortran、および既存のコンパイラ基盤（LLVM / GCC）が�
   - Gemini 4 Neon 窓口統括 × Gemini 4 Carbon 調査 × Claude Opus 5.5 実装 × GPT-6.3 Astra テスト/最適化・異種クロスレビューの開発体制プロトコル
 - **フェーズ別実装仕様**
   - [docs/MILESTONE_0_1_SPEC.md](docs/MILESTONE_0_1_SPEC.md) / [docs/PHASE_1_SPEC.md](docs/PHASE_1_SPEC.md) / [docs/PHASE_1_2_SPEC.md](docs/PHASE_1_2_SPEC.md) / [docs/PHASE_2_SPEC.md](docs/PHASE_2_SPEC.md)
+  - [docs/PHASE_2_1_SPEC.md](docs/PHASE_2_1_SPEC.md) / [docs/PHASE_2_2_SPEC.md](docs/PHASE_2_2_SPEC.md) / [docs/PHASE_2_3_SPEC.md](docs/PHASE_2_3_SPEC.md) / [docs/PHASE_2_4_SPEC.md](docs/PHASE_2_4_SPEC.md) / [docs/PHASE_2_5_SPEC.md](docs/PHASE_2_5_SPEC.md)
+
+## 現在の到達点（Phase 2.1〜2.5 完了）
+
+- **型・制御フロー**：全スカラ型＋ SIMD、`@type struct` / `enum`、`wave.if` / `switch` / `while`、検査付き除算、自動スピルフレーム、`@module` + `call.direct`（静的スタック上限証明）
+- **メモリ安全と標準ライブラリ**：`ScopedVaArena` と借用／非重複／2冪証明、検証済み `stdlib/`（`Vec` / `Str` / `HashMap` / `RingBuf` / ソート）
+- **Capability I/O**：`@cap.grant(...)` と封印ゲート経由の `stdio` / `fs` / `clock` / `args`、`SupervisoryWatchdog` 監視下の `jot run`
+- **スタンドアロン AOT**：`jot build` が外部リンカなしで `.dll` / `.obj` / `.o`（x86-64・AArch64）/ `.so` と C23 / Rust FFI を出力（検証済み純粋ユニットのみ）
+- **クロス ISA**：純粋計算 20 ユニットを汎用 `@wave` → AArch64 NEON で合成し、ARM64 Minimal TCB 検証＋ x86-64 ネイティブ実行との一致を確認
 
 ## Stage 0 クイックスタート（Windows x86-64 / MSVC）
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File scripts\build.ps1
-.\bin\jot_tests.exe --review
-.\bin\jot.exe probe
+powershell -ExecutionPolicy Bypass -File scripts\build.ps1        # bin\jot.exe + bin\jot_tests.exe（/W4 /WX、中間生成物ゼロ）
+.\bin\jot_tests.exe --review                                    # 28 スイート + 323 レビュー検査
+
+# verify: parse → .jots/.jotb 双射 → verify_ir → Minimal TCB (JOT-CERT/6) → 3 段階ハイブリッド検証 (JOT-HYBRID/8)
 .\bin\jot.exe verify examples\gemm_micro_6x16_f32.jots
-.\bin\jot.exe view examples\wave_dot_f32.jots --arch both
+# view: 片方向 Human-View Projector（C++23 監査コード・生存区間・ポートモデル・出自マップ・x86-64 / ARM64 比較）
+.\bin\jot.exe view stdlib\hashmap_u64.jots --arch both
+# run: Capability サンドボックス + SupervisoryWatchdog 下での実行
+.\bin\jot.exe run examples\cap_stdio_clock_report.jots --allow stdio,clock --timeout-ms 1000
+# build: スタンドアロン AOT（外部リンカ不要）+ C / Rust FFI
+.\bin\jot.exe build examples\dot_f64.jots --format dll -o dot_f64.dll --emit-c-header dot_f64.h --emit-rs dot_f64.rs
+.\bin\jot.exe build examples\dot_f64.jots --format elf-obj --arch arm64 -o dot_f64_arm64.o
+# bench: 全ユニット認証・正当性・実測比較（phase2_5: .dll ライブロード + ARM64 20 ユニット一致）
 .\bin\jot.exe bench --json
 ```
+
+Linux（Ubuntu 24.04 / GCC 13+）では `bash scripts/build_linux.sh` で `bin/jot` / `bin/jot_tests` を生成し、`jot build --format elf-so` の `.so` を `dlopen` で直接ロードできます。
