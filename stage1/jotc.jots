@@ -91,7 +91,7 @@
         %k0_2:u64 = const.u64(0)
         %outlen1:u64 = select.scalar(%outlen1_t, %outraw_1, %k0_2)
         %held:u64 = cap.fs_read(Path, %outlen1, Out, 524272)
-        call.direct(output_alias, Work, Src, Out, %held)
+        call.direct(output_alias, Work, Out, %held)
       }
       %c_t:bool = cmp.eq(%before, 2)
       %c_t_1:bool = cmp.eq(%after, 3)

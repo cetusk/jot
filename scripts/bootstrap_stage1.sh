@@ -7,7 +7,9 @@
 #   2. jotc1 compiles stage1/jotc.jots -> jotc2, jotc2 compiles it       -> jotc3; SHA-256(jotc2) == SHA-256(jotc3)
 #   3. jotc2 and jotc3 emit the Windows pe-exe of jotc: the same bytes; under WSL that jotc2.exe also runs as a Windows
 #      process and must reproduce both images byte for byte
-#   4. jotc2 compiles the CLI examples: stdout, written files, file modes and exit codes equal those of the executables
+#   4. jotc2 and jotc3 compile seven pure units to shared libraries, .dll and .so each: the same bytes, also from the
+#      Windows process; the format follows from the output name; a unit with capabilities is refused (error 5)
+#   5. jotc2 compiles the CLI examples: stdout, written files, file modes and exit codes equal those of the executables
 #      Stage 0 builds from the same sources
 #
 # Everything is written to a private temporary directory that is deleted on exit. Exit status 0: every check passed.
@@ -58,6 +60,35 @@ if command -v cmd.exe >/dev/null 2>&1 && (cd /mnt/c && cmd.exe /c exit 0) >/dev/
     windows="identical"
 fi
 
+echo "[stage1] shared libraries of the pure units"
+mkdir "${TMP}/lib2" "${TMP}/lib3" "${TMP}/win"
+units=(examples/binary_search_u64 examples/fnv1a_hash_u8 stdlib/vec_push_filter_u64 stdlib/ringbuf_u64 stdlib/hashmap_u64
+    stdlib/sort_radix_u64 stdlib/sort_shell_u64)
+[[ "${windows}" == identical ]] && (cd "${ROOT}" && cp --parents "${units[@]/%/.jots}" "${TMP}")
+for u in "${units[@]}"; do
+    b="${u##*/}"
+    for f in dll elf-so; do
+        x="${b}.${f#elf-}"
+        compile "${TMP}/jotc2" "${u}.jots" "${TMP}/lib2/${x}" "${f}"
+        compile "${TMP}/jotc3" "${u}.jots" "${TMP}/lib3/${x}" "${f}"
+        cmp -s "${TMP}/lib2/${x}" "${TMP}/lib3/${x}" || fail "${x} from jotc2 and jotc3 differ"
+        if [[ "${windows}" == identical ]]; then
+            (cd "${TMP}" && ./jotc2.exe "${u}.jots" "win/${x}" "${f}" >/dev/null) || fail "jotc2.exe as a Windows process: ${u} (${f})"
+            cmp -s "${TMP}/lib2/${x}" "${TMP}/win/${x}" || fail "${x} from Linux jotc2 and Windows jotc2.exe differ"
+        fi
+        echo "[stage1]   $(sha "${TMP}/lib2/${x}")  ${x} ($(stat -c %s "${TMP}/lib2/${x}") B)"
+    done
+done
+for x in DLL So; do  # the output name chooses the format, in any case
+    "${TMP}/jotc2" "${units[0]}.jots" "${TMP}/lib3/named.${x}" >/dev/null || fail "jotc2 ${units[0]}.jots named.${x}"
+    same "named.${x} without a format" "${TMP}/lib2/${units[0]##*/}.${x,,}" "${TMP}/lib3/named.${x}"
+done
+for f in dll elf-so; do
+    code=0
+    said="$("${TMP}/jotc2" examples/cli_hello_jot.jots "${TMP}/lib3/never" "${f}")" || code=$?
+    [[ "${code}" == 5 && "${said}" == "ERROR 5" && ! -e "${TMP}/lib3/never" ]] || fail "capability unit as ${f}: ${said} (exit ${code})"
+done
+
 echo "[stage1] CLI examples compiled by jotc2, against the executables of Stage 0"
 mkdir "${TMP}/s0" "${TMP}/s2"
 for e in cli_hello_jot cli_file_hash cli_copy_upper cli_multi_greet; do
@@ -99,4 +130,4 @@ run cli_multi_greet Ada greet.sh
 run cli_multi_greet Ada 'no such dir/x.sh'
 [[ "$("${TMP}/s2/greet.sh")" == "$("${TMP}/s0/greet.sh")" ]] || fail "greet.sh"
 
-echo "[stage1] OK: elf-exe fixed point $(sha "${TMP}/jotc2"); pe-exe $(sha "${TMP}/jotc2.exe"); Windows re-run ${windows}; 4/4 examples, ${runs} runs"
+echo "[stage1] OK: elf-exe fixed point $(sha "${TMP}/jotc2"); pe-exe $(sha "${TMP}/jotc2.exe"); Windows re-run ${windows}; ${#units[@]} units as .dll and .so; 4/4 examples, ${runs} runs"

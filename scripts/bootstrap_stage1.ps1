@@ -7,7 +7,9 @@
 #      SHA-256(jotc2.exe) == SHA-256(jotc3.exe)
 #   3. jotc2.exe and jotc3.exe emit the Linux elf-exe of jotc: the same bytes; with WSL that jotc2 also runs as a Linux
 #      process and must reproduce both images byte for byte
-#   4. jotc2.exe compiles the CLI examples: stdout, written files and exit codes equal those of the executables Stage 0
+#   4. jotc2.exe and jotc3.exe compile seven pure units to shared libraries, .dll and .so each: the same bytes, also from
+#      the Linux process; the format follows from the output name; a unit with capabilities is refused (error 5)
+#   5. jotc2.exe compiles the CLI examples: stdout, written files and exit codes equal those of the executables Stage 0
 #      builds from the same sources
 #
 # Everything is written to a private %TEMP% directory that is deleted on exit. Exit status 0: every check passed.
@@ -86,6 +88,38 @@ try {
         $linux = 'identical'
     }
 
+    Write-Host '[stage1] shared libraries of the pure units'
+    $units = 'examples/binary_search_u64', 'examples/fnv1a_hash_u8', 'stdlib/vec_push_filter_u64', 'stdlib/ringbuf_u64', 'stdlib/hashmap_u64',
+        'stdlib/sort_radix_u64', 'stdlib/sort_shell_u64'
+    foreach ($d in 'lib2', 'lib3', 'linux', 'examples', 'stdlib') { New-Item -ItemType Directory (Join-Path $Tmp $d) | Out-Null }
+    foreach ($u in $units) {
+        Copy-Item (Join-Path $Root "$u.jots") (Join-Path $Tmp "$u.jots")
+        foreach ($f in 'dll', 'elf-so') {
+            $x = "$(Split-Path -Leaf $u).$($f -replace '^elf-', '')"
+            $lib = Join-Path $Tmp "lib2\$x"
+            Invoke-Jotc $Jotc[2] "$u.jots" $lib $f
+            Invoke-Jotc $Jotc[3] "$u.jots" (Join-Path $Tmp "lib3\$x") $f
+            if ((Get-Sha $lib) -ne (Get-Sha (Join-Path $Tmp "lib3\$x"))) { throw "[stage1] $x from jotc2.exe and jotc3.exe differ" }
+            if ($linux -eq 'identical') {
+                $r = Invoke-Exe $wsl @('--cd', $Tmp, '--', './jotc2', "$u.jots", "linux/$x", $f) $Tmp
+                if ($r.ExitCode -ne 0) { throw "[stage1] jotc2 as a Linux process: $u ($f): $($r.Out.Trim()) (exit $($r.ExitCode))" }
+                if ((Get-Sha $lib) -ne (Get-Sha (Join-Path $Tmp "linux\$x"))) { throw "[stage1] $x from Windows jotc2.exe and Linux jotc2 differ" }
+            }
+            Write-Host "[stage1]   $(Get-Sha $lib)  $x ($((Get-Item $lib).Length) B)"
+        }
+    }
+    foreach ($x in 'DLL', 'So') {   # the output name chooses the format, in any case
+        $named = Join-Path $Tmp "lib3\named.$x"
+        $r = Invoke-Exe $Jotc[2] @("$($units[0]).jots", $named) $Root
+        if ($r.ExitCode -ne 0) { throw "[stage1] jotc2.exe $($units[0]).jots named.$x`: $($r.Out.Trim()) (exit $($r.ExitCode))" }
+        Assert-Same "named.$x without a format" (Join-Path $Tmp "lib2\$(Split-Path -Leaf $units[0]).$($x.ToLowerInvariant())") $named
+    }
+    foreach ($f in 'dll', 'elf-so') {
+        $never = Join-Path $Tmp 'lib3\never'
+        $r = Invoke-Exe $Jotc[2] @('examples/cli_hello_jot.jots', $never, $f) $Root
+        if ($r.ExitCode -ne 5 -or $r.Out -cne "ERROR 5`n" -or (Test-Path $never)) { throw "[stage1] capability unit as $f`: $($r.Out.Trim()) (exit $($r.ExitCode))" }
+    }
+
     Write-Host '[stage1] CLI examples compiled by jotc2.exe, against the executables of Stage 0'
     $S0 = Join-Path $Tmp 's0'
     $S2 = Join-Path $Tmp 's2'
@@ -124,7 +158,7 @@ try {
         Write-Host "[stage1]   $($run -join ' ') -> exit $($b.ExitCode): $($b.Out.Trim())"
     }
 
-    Write-Host "[stage1] OK: pe-exe fixed point $(Get-Sha $Jotc[2]); elf-exe $(Get-Sha $Elf2); Linux re-run $linux; 4/4 examples, $($runs.Count) runs"
+    Write-Host "[stage1] OK: pe-exe fixed point $(Get-Sha $Jotc[2]); elf-exe $(Get-Sha $Elf2); Linux re-run $linux; $($units.Count) units as .dll and .so; 4/4 examples, $($runs.Count) runs"
 } finally {
     if (Test-Path $Tmp) { Remove-Item -Recurse -Force $Tmp }
 }
