@@ -1,0 +1,130 @@
+# scripts/bootstrap_stage1.ps1 -- 3-stage fixed-point bootstrap of the self-hosted compiler stage1/jotc.jots (Windows x86-64)
+#
+#   powershell -ExecutionPolicy Bypass -File scripts\bootstrap_stage1.ps1       (needs bin\jot.exe: scripts\build.ps1)
+#
+#   1. bin\jot.exe (Stage 0) verifies and builds stage1/jotc.jots        -> jotc1.exe
+#   2. jotc1.exe compiles stage1/jotc.jots -> jotc2.exe, jotc2.exe compiles it -> jotc3.exe;
+#      SHA-256(jotc2.exe) == SHA-256(jotc3.exe)
+#   3. jotc2.exe and jotc3.exe emit the Linux elf-exe of jotc: the same bytes; with WSL that jotc2 also runs as a Linux
+#      process and must reproduce both images byte for byte
+#   4. jotc2.exe compiles the CLI examples: stdout, written files and exit codes equal those of the executables Stage 0
+#      builds from the same sources
+#
+# Everything is written to a private %TEMP% directory that is deleted on exit. Exit status 0: every check passed.
+$ErrorActionPreference = 'Stop'
+
+$Root = Split-Path -Parent $PSScriptRoot
+$Jot  = Join-Path $Root 'bin\jot.exe'
+if (-not (Test-Path $Jot)) { throw "[stage1] $Jot not found: run scripts\build.ps1 first" }
+$Tmp = Join-Path $env:TEMP ('jot_stage1_' + [guid]::NewGuid().ToString('N'))
+
+function Get-Sha([string]$Path) { (Get-FileHash -Algorithm SHA256 -LiteralPath $Path).Hash.ToLowerInvariant() }
+
+# Runs a program with exact arguments (none contains a quote) and an empty stdin: exit code and raw stdout.
+function Invoke-Exe([string]$Exe, [string[]]$Arguments, [string]$Dir) {
+    $info = New-Object System.Diagnostics.ProcessStartInfo
+    $info.FileName               = $Exe
+    $info.Arguments              = (@($Arguments) | Where-Object { $null -ne $_ } | ForEach-Object { if ($_ -match '^[^\s"]+$') { $_ } else { '"' + $_ + '"' } }) -join ' '
+    $info.WorkingDirectory       = $Dir
+    $info.UseShellExecute        = $false
+    $info.RedirectStandardInput  = $true
+    $info.RedirectStandardOutput = $true
+    $info.StandardOutputEncoding = [System.Text.Encoding]::GetEncoding(28591)
+    $p = [System.Diagnostics.Process]::Start($info)
+    $p.StandardInput.Close()
+    $out = $p.StandardOutput.ReadToEnd()
+    $p.WaitForExit()
+    [pscustomobject]@{ ExitCode = $p.ExitCode; Out = $out }
+}
+
+function Assert-Same([string]$What, [string]$A, [string]$B) {
+    if ((Get-Sha $A) -ne (Get-Sha $B)) { throw "[stage1] $What`: $(Split-Path -Leaf $A) and $(Split-Path -Leaf $B) differ" }
+    Write-Host "[stage1]   identical: $What"
+}
+
+# <jotc> <input.jots> <output> <format>, run in the repository
+function Invoke-Jotc([string]$Compiler, [string]$Source, [string]$Output, [string]$Format) {
+    $r = Invoke-Exe $Compiler @($Source, $Output, $Format) $Root
+    if ($r.ExitCode -ne 0) { throw "[stage1] $(Split-Path -Leaf $Compiler) $Source ($Format): $($r.Out.Trim()) (exit $($r.ExitCode))" }
+    if ($r.Out -cne "BUILT $Output ($((Get-Item -LiteralPath $Output).Length) B)`n") { throw "[stage1] unexpected status line: $($r.Out)" }
+}
+
+function Invoke-Stage0([string]$Source, [string]$Output) {
+    $r = Invoke-Exe $Jot @('build', $Source, '--format', 'pe-exe', '-o', $Output) $Root
+    if ($r.ExitCode -ne 0) { Write-Host $r.Out; throw "[stage1] jot build $Source failed (exit $($r.ExitCode))" }
+}
+
+try {
+    New-Item -ItemType Directory -Force $Tmp | Out-Null
+
+    Write-Host '[stage1] jot.exe -> jotc1.exe (verify_ir + JOT-CERT + JOT-HYBRID, then pe-exe)'
+    $Jotc = @('', (Join-Path $Tmp 'jotc1.exe'), (Join-Path $Tmp 'jotc2.exe'), (Join-Path $Tmp 'jotc3.exe'))
+    Invoke-Stage0 'stage1/jotc.jots' $Jotc[1]
+    Write-Host '[stage1] jotc1.exe -> jotc2.exe -> jotc3.exe'
+    Invoke-Jotc $Jotc[1] 'stage1/jotc.jots' $Jotc[2] 'pe-exe'
+    Invoke-Jotc $Jotc[2] 'stage1/jotc.jots' $Jotc[3] 'pe-exe'
+    foreach ($n in 1..3) { Write-Host "[stage1]   SHA-256(jotc$n.exe) = $(Get-Sha $Jotc[$n])  ($((Get-Item $Jotc[$n]).Length) B)" }
+    Assert-Same 'SHA-256(jotc2.exe) == SHA-256(jotc3.exe)' $Jotc[2] $Jotc[3]
+
+    Write-Host '[stage1] cross-compilation to elf-exe'
+    $Elf2 = Join-Path $Tmp 'jotc2'
+    $Elf3 = Join-Path $Tmp 'jotc3'
+    Invoke-Jotc $Jotc[2] 'stage1/jotc.jots' $Elf2 'elf-exe'
+    Invoke-Jotc $Jotc[3] 'stage1/jotc.jots' $Elf3 'elf-exe'
+    Write-Host "[stage1]   SHA-256(jotc2) = $(Get-Sha $Elf2)  ($((Get-Item $Elf2).Length) B)"
+    Assert-Same 'elf-exe from jotc2.exe and jotc3.exe' $Elf2 $Elf3
+    $linux = 'skipped (WSL is not available)'
+    $wsl = Join-Path $env:SystemRoot 'System32\wsl.exe'
+    if ((Test-Path $wsl) -and (Invoke-Exe $wsl @('--cd', $Tmp, '--', 'true') $Tmp).ExitCode -eq 0) {
+        Copy-Item -Recurse (Join-Path $Root 'stage1') (Join-Path $Tmp 'stage1')
+        foreach ($f in 'elf-exe', 'pe-exe') {
+            $r = Invoke-Exe $wsl @('--cd', $Tmp, '--', './jotc2', 'stage1/jotc.jots', "linux_$f", $f) $Tmp
+            if ($r.ExitCode -ne 0) { throw "[stage1] jotc2 as a Linux process ($f): $($r.Out.Trim()) (exit $($r.ExitCode))" }
+        }
+        Assert-Same 'elf-exe from Windows jotc2.exe and Linux jotc2' $Elf2 (Join-Path $Tmp 'linux_elf-exe')
+        Assert-Same 'pe-exe from Windows jotc2.exe and Linux jotc2' $Jotc[2] (Join-Path $Tmp 'linux_pe-exe')
+        $linux = 'identical'
+    }
+
+    Write-Host '[stage1] CLI examples compiled by jotc2.exe, against the executables of Stage 0'
+    $S0 = Join-Path $Tmp 's0'
+    $S2 = Join-Path $Tmp 's2'
+    $big = [byte[]](New-Object byte[] 100000)
+    for ($i = 0; $i -lt $big.Length; ++$i) { $big[$i] = ($i * 31 -shr 3) -band 255 }
+    foreach ($d in $S0, $S2) {
+        New-Item -ItemType Directory $d | Out-Null
+        [System.IO.File]::WriteAllText((Join-Path $d 'in put.txt'), "The quick brown fox {|}~ ``az`` 0123456789`n")
+        [System.IO.File]::WriteAllBytes((Join-Path $d 'big.bin'), $big)
+        [System.IO.File]::WriteAllText((Join-Path $d 'empty.txt'), '')
+    }
+    foreach ($e in 'cli_hello_jot', 'cli_file_hash', 'cli_copy_upper', 'cli_multi_greet') {
+        Invoke-Stage0 "examples/$e.jots" (Join-Path $S0 "$e.exe")
+        Invoke-Jotc $Jotc[2] "examples/$e.jots" (Join-Path $S2 "$e.exe") 'pe-exe'
+    }
+    # every written file with its hash
+    function Get-Files([string]$Dir) {
+        (Get-ChildItem -LiteralPath $Dir -File | Where-Object { $_.Extension -ne '.exe' } | Sort-Object Name | ForEach-Object { "$($_.Name)=$(Get-Sha $_.FullName)" }) -join ';'
+    }
+    $runs = @(
+        @('cli_hello_jot'), @('cli_hello_jot', 'ignored'),
+        @('cli_file_hash', 'in put.txt'), @('cli_file_hash', 'big.bin'), @('cli_file_hash', 'empty.txt'), @('cli_file_hash'),
+        @('cli_file_hash', ''), @('cli_file_hash', 'no such file'),
+        @('cli_copy_upper', 'in put.txt', 'out put.txt'), @('cli_copy_upper', 'big.bin', 'out.bin'), @('cli_copy_upper', 'in put.txt'),
+        @('cli_copy_upper', 'no such file', 'never.txt'),
+        @('cli_multi_greet'), @('cli_multi_greet', 'Ada Lovelace'), @('cli_multi_greet', 'Ada', 'greet.sh'), @('cli_multi_greet', 'Ada', 'no such dir/x.sh')
+    )
+    foreach ($run in $runs) {
+        $exe = $run[0] + '.exe'
+        $argv = @($run | Select-Object -Skip 1)
+        $a = Invoke-Exe (Join-Path $S0 $exe) $argv $S0
+        $b = Invoke-Exe (Join-Path $S2 $exe) $argv $S2
+        if ($a.ExitCode -ne $b.ExitCode -or $a.Out -cne $b.Out -or (Get-Files $S0) -cne (Get-Files $S2)) {
+            throw "[stage1] $($run -join ' '): behaviour differs from the Stage 0 executable (exit $($a.ExitCode) / $($b.ExitCode))"
+        }
+        Write-Host "[stage1]   $($run -join ' ') -> exit $($b.ExitCode): $($b.Out.Trim())"
+    }
+
+    Write-Host "[stage1] OK: pe-exe fixed point $(Get-Sha $Jotc[2]); elf-exe $(Get-Sha $Elf2); Linux re-run $linux; 4/4 examples, $($runs.Count) runs"
+} finally {
+    if (Test-Path $Tmp) { Remove-Item -Recurse -Force $Tmp }
+}

@@ -1,0 +1,164 @@
+@fn ld(Work:region_mut<u64, 65536>, i:u64) -> u64 {
+  proof.stack_bound(64)
+  %k:u64 = bit.and(i, 65535)
+  proof.bounds(%k < 65536)
+  %v:u64 = load.scalar<u64>(Work, %k)
+  wave.return(%v)
+}
+@fn st(Work:region_mut<u64, 65536>, i:u64, v:u64) -> void {
+  proof.stack_bound(64)
+  %k:u64 = bit.and(i, 65535)
+  proof.bounds(%k < 65536)
+  store.scalar(Work, %k, v)
+  wave.return_void
+}
+@fn path_get(Path:region_mut<u8, 4096>, i:u64) -> u64 {
+  proof.stack_bound(64)
+  %k:u64 = bit.and(i, 4095)
+  proof.bounds(%k < 4096)
+  %b:u8 = load.scalar<u8>(Path, %k)
+  %v:u64 = cast.zext<u64>(%b)
+  wave.return(%v)
+}
+@fn path_set(Path:region_mut<u8, 4096>, i:u64, v:u64) -> void {
+  proof.stack_bound(64)
+  %k:u64 = bit.and(i, 4095)
+  proof.bounds(%k < 4096)
+  %b:u8 = cast.trunc<u8>(v)
+  store.scalar(Path, %k, %b)
+  wave.return_void
+}
+@fn need(Work:region_mut<u64, 65536>, good:bool, code:u64) -> void {
+  proof.stack_bound(64)
+  %first:u64 = load.scalar<u64>(Work, 0)
+  %keep_t:bool = cmp.ne(%first, 0)
+  %keep:bool = bit.or(good, %keep_t)
+  %v:u64 = select.scalar(%keep, %first, code)
+  store.scalar(Work, 0, %v)
+  wave.return_void
+}
+@fn fail(Work:region_mut<u64, 65536>, code:u64) -> void {
+  proof.stack_bound(64)
+  %first:u64 = load.scalar<u64>(Work, 0)
+  %v_t:bool = cmp.eq(%first, 0)
+  %v:u64 = select.scalar(%v_t, code, %first)
+  store.scalar(Work, 0, %v)
+  wave.return_void
+}
+@fn byte_at(Src:region_mut<u64, 65536>, pos:u64) -> u64 {
+  proof.stack_bound(192)
+  %word_t:u64 = bit.shr(pos, 3)
+  %word:u64 = call.direct(ld, Src, %word_t)
+  %shift_t:u64 = bit.and(pos, 7)
+  %shift:u64 = bit.shl(%shift_t, 3)
+  %ret_t:u64 = bit.shr(%word, %shift)
+  %ret:u64 = bit.and(%ret_t, 255)
+  wave.return(%ret)
+}
+@fn byte_set(Src:region_mut<u64, 65536>, pos:u64, c:u64) -> void {
+  proof.stack_bound(192)
+  %at:u64 = bit.shr(pos, 3)
+  %shift_t:u64 = bit.and(pos, 7)
+  %shift:u64 = bit.shl(%shift_t, 3)
+  %k255:u64 = const.u64(255)
+  %hole_t:u64 = bit.shl(%k255, %shift)
+  %k18446744073709551615:u64 = const.u64(18446744073709551615)
+  %hole:u64 = bit.xor(%hole_t, %k18446744073709551615)
+  %old:u64 = call.direct(ld, Src, %at)
+  %v_t:u64 = bit.and(%old, %hole)
+  %v_t_1:u64 = bit.shl(c, %shift)
+  %v:u64 = bit.or(%v_t, %v_t_1)
+  call.direct(st, Src, %at, %v)
+  wave.return_void
+}
+@fn put(Work:region_mut<u64, 65536>, Out:region_mut<u64, 65536>, v:u64, n:u64) -> void {
+  proof.stack_bound(192)
+  %pos:u64 = load.scalar<u64>(Work, 6)
+  %at:u64 = bit.shr(%pos, 3)
+  %shift_t:u64 = bit.and(%pos, 7)
+  %shift:u64 = bit.shl(%shift_t, 3)
+  %k1:u64 = const.u64(1)
+  %keep_t:u64 = bit.shl(%k1, %shift)
+  %keep:u64 = isub(%keep_t, 1)
+  %old:u64 = call.direct(ld, Out, %at)
+  %v_t:u64 = bit.and(%old, %keep)
+  %v_t_1:u64 = bit.shl(v, %shift)
+  %v_1:u64 = bit.or(%v_t, %v_t_1)
+  call.direct(st, Out, %at, %v_1)
+  %c_t:u64 = bit.shl(n, 3)
+  %c_t_1:u64 = iadd(%shift, %c_t)
+  %c:bool = cmp.gt(%c_t_1, 64)
+  wave.if (%c) {
+    %at_1:u64 = iadd(%at, 1)
+    %v_t_2:u64 = isub(64, %shift)
+    %v_2:u64 = bit.shr(v, %v_t_2)
+    call.direct(st, Out, %at_1, %v_2)
+  }
+  %next:u64 = iadd(%pos, n)
+  %c_1:bool = cmp.lt(%next, 524272)
+  wave.if (%c_1) {
+    store.scalar(Work, 6, %next)
+  }
+  wave.else {
+    %k7:u64 = const.u64(7)
+    call.direct(fail, Work, %k7)
+  }
+  wave.return_void
+}
+@fn poke32(Out:region_mut<u64, 65536>, pos:u64, v:u64) -> void {
+  proof.stack_bound(192)
+  %at:u64 = bit.shr(pos, 3)
+  %shift_t:u64 = bit.and(pos, 7)
+  %shift:u64 = bit.shl(%shift_t, 3)
+  %low:u64 = bit.and(v, 4294967295)
+  %old:u64 = call.direct(ld, Out, %at)
+  %k4294967295:u64 = const.u64(4294967295)
+  %v_t:u64 = bit.shl(%k4294967295, %shift)
+  %k18446744073709551615:u64 = const.u64(18446744073709551615)
+  %v_t_1:u64 = bit.xor(%v_t, %k18446744073709551615)
+  %v_t_2:u64 = bit.and(%old, %v_t_1)
+  %v_t_3:u64 = bit.shl(%low, %shift)
+  %v_1:u64 = bit.or(%v_t_2, %v_t_3)
+  call.direct(st, Out, %at, %v_1)
+  %c:bool = cmp.gt(%shift, 32)
+  wave.if (%c) {
+    %back:u64 = isub(64, %shift)
+    %hold_t:u64 = iadd(%at, 1)
+    %hold:u64 = call.direct(ld, Out, %hold_t)
+    %at_1:u64 = iadd(%at, 1)
+    %v_t_4:u64 = bit.shr(%k4294967295, %back)
+    %v_t_5:u64 = bit.xor(%v_t_4, %k18446744073709551615)
+    %v_t_6:u64 = bit.and(%hold, %v_t_5)
+    %v_t_7:u64 = bit.shr(%low, %back)
+    %v_2:u64 = bit.or(%v_t_6, %v_t_7)
+    call.direct(st, Out, %at_1, %v_2)
+  }
+  wave.return_void
+}
+@fn pad_to(Work:region_mut<u64, 65536>, Out:region_mut<u64, 65536>, target:u64, fill:u64) -> void {
+  proof.stack_bound(320)
+  %pos:u64 = load.scalar<u64>(Work, 6)
+  %short:bool = cmp.gt(target, %pos)
+  %gap_t:u64 = isub(target, %pos)
+  %k0:u64 = const.u64(0)
+  %gap:u64 = select.scalar(%short, %gap_t, %k0)
+  wave.while iter(%i = %k0) -> (%i_end) {
+    proof.terminates(max_steps = 1048576)
+    %go:bool = cmp.lt(%i, %gap)
+    wave.cond(%go)
+    %k1:u64 = const.u64(1)
+    call.direct(put, Work, Out, fill, %k1)
+    %y:u64 = iadd(%i, 1)
+    wave.yield(%y)
+  }
+  wave.return_void
+}
+@fn align_up(v:u64, a:u64) -> u64 {
+  proof.stack_bound(64)
+  %mask:u64 = isub(a, 1)
+  %ret_t:u64 = iadd(v, %mask)
+  %k18446744073709551615:u64 = const.u64(18446744073709551615)
+  %ret_t_1:u64 = bit.xor(%mask, %k18446744073709551615)
+  %ret:u64 = bit.and(%ret_t, %ret_t_1)
+  wave.return(%ret)
+}

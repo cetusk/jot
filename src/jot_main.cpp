@@ -77,6 +77,9 @@
 //   Phase S2: verify / view / run / build splice @import files before anything else (load_jots_with_imports), so every hash and
 //                            certificate covers them. Bench extension ("phase_s2"): cli_multi_greet + cli_multi_lib as one native
 //                            executable with 0 / 1 / 2 arguments; on Linux the file of cap.fs_write_exec must have mode 0755 and run.
+//   Phase S3 bench extension ("phase_s3"): stage1/jotc.jots through the 3-stage bootstrap jot -> jotc1 -> jotc2 -> jotc3
+//                            (jotc2 == jotc3 byte for byte, the other system's format included), then the four CLI examples
+//                            compiled by jotc2 and compared with the executables Stage 0 emits for them.
 #include "jot_aot_emit.hpp"
 #include "jot_arm64_encoder.hpp"
 #include "jot_arm64_wave_compiler.hpp"
@@ -1017,7 +1020,7 @@ void print_usage(FILE* f) {
     jot_io::println(f, "           pe-exe / elf-exe: standalone console program (x86-64; @cap.grant units allowed, no CRT / libc, no FFI headers);");
     jot_io::println(f, "           arm64: generic @wave -> AArch64 NEON + ARM64 Minimal TCB, --format elf-obj (EM_AARCH64)");
     jot_io::println(f, "       jot bench [examples-dir] [--json]");
-    jot_io::println(f, "           certify every unit, check correctness, benchmark vs MSVC / GCC baselines; phase2_5: live AOT .dll / .so + 20-unit ARM64 parity; phase_s1 / phase_s2: standalone executables");
+    jot_io::println(f, "           certify every unit, check correctness, benchmark vs MSVC / GCC baselines; phase2_5: live AOT .dll / .so + 20-unit ARM64 parity; phase_s1 / phase_s2: standalone executables; phase_s3: self-hosted bootstrap");
     jot_io::println(f, "       jot probe [--json]");
     jot_io::println(f, "           Live Silicon Physics Auto-Prober (CPUID topology, FMA latency / throughput, GEMM blocking)");
 }
@@ -3156,6 +3159,191 @@ bool bench_phase_s2(const std::filesystem::path& examples, const std::function<v
         .add("functions", jnum(uint64_t(fns)))
         .add("self_contained_ir", jbool(merged))
         .add("fs_write_exec_mode", jstr(kMode))
+        .add("temp_dir_removed", jbool(removed))
+        .add("passed", jbool(ok));
+    return ok;
+}
+
+// The self-hosted compiler: jot (Stage 0) -> jotc1, then jotc1 -> jotc2 -> jotc3 from the same stage1/jotc.jots, with
+// jotc2 == jotc3 byte for byte. jotc2 also emits the other system's format (as jotc3 does) and compiles the CLI examples,
+// which must behave exactly like the executables Stage 0 emits for them.
+bool bench_phase_s3(const std::filesystem::path& examples, const std::function<void(const std::string&)>& line, JObj& out) {
+    namespace fs = std::filesystem;
+    using Clock = std::chrono::steady_clock;
+    std::error_code ec;
+    const fs::path tmp = bench_temp_dir("phase_s3");
+    const fs::path root = fs::absolute(examples, ec).lexically_normal();
+    const fs::path source = (root.has_filename() ? root : root.parent_path()).parent_path() / "stage1" / "jotc.jots";
+    const aot::Format other = kNativeExeFormat == aot::Format::PeExe ? aot::Format::ElfExe : aot::Format::PeExe;
+    const std::string ext = kNativeExeExt;
+    const auto ms_since = [](Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); };
+    const auto hash = [](const std::string& b) { return b.empty() ? std::string() : to_hex(sha256(std::string_view(b))); };
+    const auto load = [&](const std::string& name) { return read_file(tmp / name).value_or(""); };
+
+    // Stage 0: the whole pipeline (verify_ir, JOT-CERT, JOT-HYBRID), then the executable `name`.
+    const auto stage0 = [&](const fs::path& jots, const std::string& name) -> std::expected<Pipeline, std::string> {
+        auto P = run_pipeline(jots);
+        if (!P) return P;
+        if (!P->ok()) return std::unexpected(std::string("rejected by verify_ir / the Minimal TCB"));
+        const auto a = aot::emit_binary(aot_input_x86(*P, verify_hybrid(P->ir, P->kernel.code, P->cert).verified), kNativeExeFormat);
+        if (!a) return std::unexpected(a.error());
+        if (auto w = write_files_atomically({{tmp / name, std::string(a->bytes.begin(), a->bytes.end())}}, /*executable=*/true); !w) {
+            return std::unexpected(w.error());
+        }
+        return P;
+    };
+    // `compiler` <jots> <name> <format>: an empty string, or why it failed.
+    const auto compile = [&](const std::string& compiler, const fs::path& jots, const std::string& name, aot::Format format) -> std::string {
+        const auto r = run_child(tmp / compiler, tmp, {jots.string(), name, aot::format_name(format)});
+        if (!r) return std::format("{}: {}", compiler, r.error());
+        const std::string bytes = load(name);
+        if (r->exit_code != 0 || r->out != std::format("BUILT {} ({} B)\n", name, bytes.size())) {
+            return std::format("{} {}: exit {} ({})", compiler, name, r->exit_code, r->out.substr(0, r->out.find('\n')));
+        }
+        const auto* b = reinterpret_cast<const uint8_t*>(bytes.data());
+        const std::string bad = artifact_header_check({b, bytes.size()}, format, aot::Arch::X86_64);
+#if !defined(_WIN32)
+        const auto mode = fs::status(tmp / name, ec).permissions() & fs::perms::mask;
+        if (mode != fs::perms(0755)) return std::format("{}: mode {:04o} != 0755", name, unsigned(mode));
+#endif
+        return bad.empty() ? "" : std::format("{}: {}", name, bad);
+    };
+
+    std::string why = tmp.empty() ? "no temporary directory" : "";
+    const std::string jotc[3] = {"jotc1" + ext, "jotc2" + ext, "jotc3" + ext};
+    double ms[3] = {};
+    size_t functions = 0, pool = 0;
+    bool runtime_ok = false;
+    if (why.empty()) {
+        const auto t0 = Clock::now();
+        const auto P = stage0(source, jotc[0]);
+        ms[0] = ms_since(t0);
+        if (!P) {
+            why = "stage1/jotc.jots: " + P.error();
+        } else {
+            // the dispatchers stage1/runtime_x64.jots embeds are the ones Stage 0 assembles for every capability
+            functions = P->ir.count("fn");
+            const auto tables = build_const_pool(P->ir);
+            runtime_ok = tables && *tables;
+            if (runtime_ok) pool = (*tables)->bytes.size();
+            for (const aot::exe::Os os : {aot::exe::Os::Windows, aot::exe::Os::Linux}) {
+                aot::exe::Asm d;
+                aot::exe::ExeConfig cfg;
+                cfg.granted_caps = 31;
+                aot::exe::emit_dispatch(d, os, cfg);
+                runtime_ok = runtime_ok && d.resolve();
+                d.b.resize((d.b.size() + 7) / 8 * 8, 0xCC);
+                const ConstTable* t = runtime_ok ? (*tables)->find(os == aot::exe::Os::Windows ? "DISPATCH_WIN" : "DISPATCH_LINUX") : nullptr;
+                runtime_ok = t != nullptr && std::ranges::equal(std::span((*tables)->bytes).subspan(t->offset, t->size), d.b);
+            }
+            if (!runtime_ok) why = "stage1/runtime_x64.jots: DISPATCH_* is not the code of jot_aot_exe_runtime.hpp";
+        }
+    }
+    for (int i = 1; i < 3 && why.empty(); ++i) {
+        const auto t0 = Clock::now();
+        why = compile(jotc[i - 1], source, jotc[i], kNativeExeFormat);
+        ms[i] = ms_since(t0);
+    }
+    if (why.empty()) why = compile(jotc[1], source, "cross2", other);
+    if (why.empty()) why = compile(jotc[2], source, "cross3", other);
+    std::string sha[3];
+    size_t bytes[3] = {};
+    for (int i = 0; i < 3; ++i) {
+        const std::string b = load(jotc[i]);
+        bytes[i] = b.size();
+        sha[i] = hash(b);
+        if (!b.empty()) line(std::format("   [boot] {:<9} {:>7} B  {:>8.1f} ms  sha256 {}", jotc[i], b.size(), ms[i], sha[i]));
+    }
+    const std::string cross = hash(load("cross2"));
+    const bool fixed = !sha[1].empty() && sha[1] == sha[2], cross_ok = !cross.empty() && cross == hash(load("cross3"));
+    line(std::format("   [boot] SHA-256(jotc2) == SHA-256(jotc3): {}; {} from jotc2 / jotc3: {} {}", fixed ? "yes" : "NO", aot::format_name(other),
+                     cross_ok ? "identical" : "DIFFERENT", cross));
+
+    // the CLI examples: compiled by jotc2 and by Stage 0, run on the same inputs
+    struct Case {
+        const char* unit;
+        std::vector<std::vector<std::string>> runs;  // "out.txt" is the file a run may write
+    };
+    const Case cases[] = {
+        {"cli_hello_jot", {{}, {"x"}}},
+        {"cli_file_hash", {{"in put.txt"}, {"empty.txt"}, {}, {""}, {"no such file"}}},
+        {"cli_copy_upper", {{"in put.txt", "out.txt"}, {"empty.txt", "out.txt"}, {"in put.txt"}, {"no such file", "out.txt"}}},
+        {"cli_multi_greet", {{}, {"Ada Lovelace"}, {"Ada", "out.txt"}, {std::string(65, 'n'), "out.txt"}, {"Ada", "no such dir/x.sh"}}},
+    };
+    if (!tmp.empty()) {
+        std::string text = "The quick brown fox jumps over the lazy dog {|}~ `az` \n";
+        for (int i = 0; i < 70000; ++i) text.push_back(char(i * 31 >> 3));
+        std::ofstream(tmp / "in put.txt", std::ios::binary) << text;
+        std::ofstream(tmp / "empty.txt", std::ios::binary) << "";
+    }
+    size_t units_passed = 0, runs = 0, runs_passed = 0;
+    JArr units_json;
+    for (const Case& c : cases) {
+        std::string bad = why.empty() ? "" : "no self-hosted compiler";
+        const std::string unit = c.unit, exe[2] = {unit + "_stage0" + ext, unit + "_jotc2" + ext};
+        const fs::path jots = root / (unit + ".jots");
+        if (bad.empty()) {
+            const auto P = stage0(jots, exe[0]);
+            bad = P ? compile(jotc[1], jots, exe[1], kNativeExeFormat) : P.error();
+        }
+        size_t ok_runs = 0;
+        for (const auto& args : c.runs) {
+            ++runs;
+            if (!bad.empty()) continue;
+            struct Seen {
+                uint32_t exit_code;
+                std::string out, file;
+                fs::perms mode;
+                bool operator==(const Seen&) const = default;
+            } seen[2];
+            for (int k = 0; k < 2 && bad.empty(); ++k) {
+                fs::remove(tmp / "out.txt", ec);
+                const auto r = run_child(tmp / exe[k], tmp, args);
+                if (!r) bad = r.error();
+                else seen[k] = {r->exit_code, r->out, load("out.txt"), fs::status(tmp / "out.txt", ec).permissions()};
+            }
+            if (bad.empty() && seen[0] != seen[1]) bad = std::format("run {}: Stage 0 exit {} / jotc2 exit {}, or stdout / file differ", ok_runs + 1, seen[0].exit_code, seen[1].exit_code);
+            ok_runs += bad.empty() ? 1 : 0;
+        }
+        runs_passed += ok_runs;
+        units_passed += bad.empty() ? 1 : 0;
+        const size_t size = load(exe[1]).size();
+        line(std::format("   [exe]  {:<15} compiled by jotc2: {} B  {}/{} runs like Stage 0  {}", unit, size, ok_runs, c.runs.size(), bad.empty() ? "PASS" : "FAIL: " + bad));
+        units_json.add(JObj()
+                           .add("unit", jstr(unit))
+                           .add("bytes", jnum(uint64_t(size)))
+                           .add("runs_total", jnum(uint64_t(c.runs.size())))
+                           .add("runs_passed", jnum(uint64_t(ok_runs)))
+                           .add("error", bad.empty() ? std::string("null") : jstr(bad))
+                           .add("passed", jbool(bad.empty()))
+                           .str());
+    }
+    if (!tmp.empty()) fs::remove_all(tmp, ec);
+    const bool removed = !tmp.empty() && !fs::exists(tmp, ec);
+    const bool ok = why.empty() && runtime_ok && fixed && cross_ok && units_passed == std::size(cases) && removed;
+    if (!why.empty()) line("          ! " + why);
+    line(std::format("   phase_s3: {} @fn, {} bootstrap {}; {}/{} examples ({}/{} runs); temporary directory removed: {} -> {}", functions,
+                     aot::format_name(kNativeExeFormat), fixed ? "converged" : "DID NOT CONVERGE", units_passed, std::size(cases), runs_passed, runs,
+                     removed ? "yes" : "NO", ok ? "PASS" : "FAIL"));
+    JArr stages;
+    for (int i = 0; i < 3; ++i) {
+        stages.add(JObj().add("name", jstr(jotc[i])).add("bytes", jnum(uint64_t(bytes[i]))).add("sha256", jstr(sha[i])).add("ms", jnum(ms[i])).str());
+    }
+    out.add("format", jstr(aot::format_name(kNativeExeFormat)))
+        .add("functions", jnum(uint64_t(functions)))
+        .add("const_pool_bytes", jnum(uint64_t(pool)))
+        .add("stages", stages.str())
+        .add("fixed_point", jbool(fixed))
+        .add("cross_format", jstr(aot::format_name(other)))
+        .add("cross_sha256", jstr(cross))
+        .add("cross_deterministic", jbool(cross_ok))
+        .add("runtime_tables_match_stage0", jbool(runtime_ok))
+        .add("units", units_json.str())
+        .add("units_total", jnum(uint64_t(std::size(cases))))
+        .add("units_passed", jnum(uint64_t(units_passed)))
+        .add("runs_total", jnum(uint64_t(runs)))
+        .add("runs_passed", jnum(uint64_t(runs_passed)))
+        .add("error", why.empty() ? std::string("null") : jstr(why))
         .add("temp_dir_removed", jbool(removed))
         .add("passed", jbool(ok));
     return ok;
@@ -7237,6 +7425,12 @@ int cmd_bench(const std::filesystem::path& examples, bool json) {
     say("== phase_s2  multi-file standalone {}: @import, @const tables, cap.args_count, cap.fs_write_exec", aot::format_name(kNativeExeFormat));
     all_ok &= bench_phase_s2(examples, [&](const std::string& l) { say("{}", l); }, s2_json);
 
+    // ---------------- Phase S3: the self-hosted compiler stage1/jotc.jots, jot -> jotc1 -> jotc2 == jotc3 ----------------
+    JObj s3_json;
+    say("");
+    say("== phase_s3  self-hosted stage1/jotc.jots: jot -> jotc1 -> jotc2 -> jotc3, SHA-256(jotc2) == SHA-256(jotc3)");
+    all_ok &= bench_phase_s3(examples, [&](const std::string& l) { say("{}", l); }, s3_json);
+
     // ---------------- Phase 2: multi-core P-core topology (channel, gemm_f32_mt, spmv_csr_f32_mt) ----------
     JObj mc_json;
     bool mc_ok = true;
@@ -7823,6 +8017,7 @@ int cmd_bench(const std::filesystem::path& examples, bool json) {
             .add("phase2_5", p25_json.str())
             .add("phase_s1", s1_json.str())
             .add("phase_s2", s2_json.str())
+            .add("phase_s3", s3_json.str())
             .add("result", jstr(all_ok ? "ALL CHECKS PASSED" : "CHECK FAILURES"));
         jot_io::println("{}", doc.str());
     }

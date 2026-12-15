@@ -1,0 +1,102 @@
+#!/usr/bin/env bash
+# scripts/bootstrap_stage1.sh -- 3-stage fixed-point bootstrap of the self-hosted compiler stage1/jotc.jots (Linux x86-64)
+#
+#   bash scripts/bootstrap_stage1.sh       (needs bin/jot: bash scripts/build_linux.sh)
+#
+#   1. bin/jot (Stage 0) verifies and builds stage1/jotc.jots            -> jotc1
+#   2. jotc1 compiles stage1/jotc.jots -> jotc2, jotc2 compiles it       -> jotc3; SHA-256(jotc2) == SHA-256(jotc3)
+#   3. jotc2 and jotc3 emit the Windows pe-exe of jotc: the same bytes; under WSL that jotc2.exe also runs as a Windows
+#      process and must reproduce both images byte for byte
+#   4. jotc2 compiles the CLI examples: stdout, written files, file modes and exit codes equal those of the executables
+#      Stage 0 builds from the same sources
+#
+# Everything is written to a private temporary directory that is deleted on exit. Exit status 0: every check passed.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+JOT="${ROOT}/bin/jot"
+[[ -x "${JOT}" ]] || { echo "[stage1] ${JOT} not found: run scripts/build_linux.sh first" >&2; exit 1; }
+TMP="$(mktemp -d "${TMPDIR:-/tmp}/jot_stage1.XXXXXX")"
+trap 'rm -rf "${TMP}"' EXIT
+cd "${ROOT}"
+
+fail() { echo "[stage1] FAILED: $*" >&2; exit 1; }
+sha() { sha256sum "$1" | cut -d' ' -f1; }
+same() {  # same <what> <file> <file>
+    cmp -s "$2" "$3" || fail "$1: $(basename "$2") and $(basename "$3") differ"
+    echo "[stage1]   identical: $1"
+}
+compile() {  # compile <jotc> <input.jots> <output> <format>
+    local said
+    said="$("$1" "$2" "$3" "$4")" || fail "$(basename "$1") $2 ($4): ${said}"
+    [[ "${said}" == "BUILT $3 ($(stat -c %s "$3") B)" ]] || fail "unexpected status line: ${said}"
+    [[ "$(stat -c %a "$3")" == 755 ]] || fail "$3 is not mode 0755"
+}
+stage0() {  # stage0 <input.jots> <output>
+    "${JOT}" build "$1" --format elf-exe -o "$2" >"${TMP}/log" 2>&1 || { cat "${TMP}/log" >&2; fail "jot build $1"; }
+}
+
+echo "[stage1] jot -> jotc1 (verify_ir + JOT-CERT + JOT-HYBRID, then elf-exe)"
+stage0 stage1/jotc.jots "${TMP}/jotc1"
+echo "[stage1] jotc1 -> jotc2 -> jotc3"
+compile "${TMP}/jotc1" stage1/jotc.jots "${TMP}/jotc2" elf-exe
+compile "${TMP}/jotc2" stage1/jotc.jots "${TMP}/jotc3" elf-exe
+for n in 1 2 3; do echo "[stage1]   SHA-256(jotc$n) = $(sha "${TMP}/jotc$n")  ($(stat -c %s "${TMP}/jotc$n") B)"; done
+same "SHA-256(jotc2) == SHA-256(jotc3)" "${TMP}/jotc2" "${TMP}/jotc3"
+
+echo "[stage1] cross-compilation to pe-exe"
+compile "${TMP}/jotc2" stage1/jotc.jots "${TMP}/jotc2.exe" pe-exe
+compile "${TMP}/jotc3" stage1/jotc.jots "${TMP}/jotc3.exe" pe-exe
+echo "[stage1]   SHA-256(jotc2.exe) = $(sha "${TMP}/jotc2.exe")  ($(stat -c %s "${TMP}/jotc2.exe") B)"
+same "pe-exe from jotc2 and jotc3" "${TMP}/jotc2.exe" "${TMP}/jotc3.exe"
+windows="skipped (no Windows interop on this host)"
+if command -v cmd.exe >/dev/null 2>&1 && (cd /mnt/c && cmd.exe /c exit 0) >/dev/null 2>&1; then
+    (cd "${TMP}" && cp -r "${ROOT}/stage1" . && ./jotc2.exe stage1/jotc.jots win_pe pe-exe >/dev/null && ./jotc2.exe stage1/jotc.jots win_elf elf-exe >/dev/null) ||
+        fail "jotc2.exe as a Windows process"
+    same "pe-exe from Linux jotc2 and Windows jotc2.exe" "${TMP}/jotc2.exe" "${TMP}/win_pe"
+    same "elf-exe from Linux jotc2 and Windows jotc2.exe" "${TMP}/jotc2" "${TMP}/win_elf"
+    windows="identical"
+fi
+
+echo "[stage1] CLI examples compiled by jotc2, against the executables of Stage 0"
+mkdir "${TMP}/s0" "${TMP}/s2"
+for e in cli_hello_jot cli_file_hash cli_copy_upper cli_multi_greet; do
+    stage0 "examples/${e}.jots" "${TMP}/s0/${e}"
+    compile "${TMP}/jotc2" "examples/${e}.jots" "${TMP}/s2/${e}" elf-exe
+done
+for d in s0 s2; do
+    printf 'The quick brown fox {|}~ `az` 0123456789\n' >"${TMP}/${d}/in put.txt"
+    head -c 100000 "${TMP}/jotc2" >"${TMP}/${d}/big.bin"
+    : >"${TMP}/${d}/empty.txt"
+done
+runs=0
+run() {  # run <example> <args...>: same exit code, stdout and written files (with their modes) in both directories
+    local d code e="$1"
+    shift
+    for d in s0 s2; do
+        code=0
+        (cd "${TMP}/${d}" && "./${e}" "$@" >stdout </dev/null) || code=$?
+        (cd "${TMP}/${d}" && echo "exit ${code}" >code && find . -type f ! -name 'cli_*' -printf '%p %m %s\n' | sort >modes)
+    done
+    diff -r -x 'cli_*' "${TMP}/s0" "${TMP}/s2" >/dev/null || fail "${e} $*: behaviour differs from the Stage 0 executable"
+    echo "[stage1]   ${e} $* -> $(<"${TMP}/s2/code"): $(tr -d '\0' <"${TMP}/s2/stdout" | head -c 60)"
+    runs=$((runs + 1))
+}
+run cli_hello_jot
+run cli_hello_jot ignored
+run cli_file_hash 'in put.txt'
+run cli_file_hash big.bin
+run cli_file_hash empty.txt
+run cli_file_hash
+run cli_file_hash 'no such file'
+run cli_copy_upper 'in put.txt' 'out put.txt'
+run cli_copy_upper big.bin out.bin
+run cli_copy_upper 'in put.txt'
+run cli_copy_upper 'no such file' never.txt
+run cli_multi_greet
+run cli_multi_greet 'Ada Lovelace'
+run cli_multi_greet Ada greet.sh
+run cli_multi_greet Ada 'no such dir/x.sh'
+[[ "$("${TMP}/s2/greet.sh")" == "$("${TMP}/s0/greet.sh")" ]] || fail "greet.sh"
+
+echo "[stage1] OK: elf-exe fixed point $(sha "${TMP}/jotc2"); pe-exe $(sha "${TMP}/jotc2.exe"); Windows re-run ${windows}; 4/4 examples, ${runs} runs"

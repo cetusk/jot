@@ -1,0 +1,145 @@
+@import "layout.jots"
+@import "lexer.jots"
+@import "imports.jots"
+@import "parser.jots"
+@import "codegen_x64.jots"
+@import "sha256.jots"
+@import "runtime_x64.jots"
+@import "emit_exe.jots"
+@module jotc
+@cap.grant(args, fs_read, fs_write, stdio)
+@unit jotc
+@axiom spec(Path:region_mut<u8, 4096>, Src:region_mut<u64, 65536>, Work:region_mut<u64, 65536>, Out:region_mut<u64, 65536>) -> u64 {
+  fp.mode(strict_ieee, ftz_daz=off)
+  axiom.grounding(dim: Src -> Work -> Out, map: jots source ++ imports -> standalone x86-64 executable, oracle: spec(Path, Src, Work, Out) == 1)
+  req region.disjoint(Path, Src)
+  req region.disjoint(Path, Work)
+  req region.disjoint(Path, Out)
+  req region.disjoint(Src, Work)
+  req region.disjoint(Src, Out)
+  req region.disjoint(Work, Out)
+  req proof.align(Path, 1)
+  req proof.align(Src, 64)
+  req proof.align(Work, 64)
+  req proof.align(Out, 64)
+  req arena.reserve_va(Src, max_bytes = 524288, align = 64)
+  req arena.reserve_va(Work, max_bytes = 524288, align = 64)
+  req arena.reserve_va(Out, max_bytes = 524288, align = 64)
+  req proof.borrow(Path, exclusive)
+  req proof.borrow(Src, exclusive)
+  req proof.borrow(Work, exclusive)
+  req proof.borrow(Out, exclusive)
+  ensures argc == cap.args_count() and argc != 2 and argc != 3 => stdout == usage and result == 1
+  ensures writes(Path, Src, Work, Out)
+}
+@topology topo(Path, Src, Work, Out) {
+  tier.residency(Path, l1_hot)
+  tier.residency(Src, l1_hot)
+  tier.residency(Work, l1_hot)
+  tier.residency(Out, l1_hot)
+  layout.synthesize(Path, contiguous<align=1>)
+  layout.synthesize(Src, contiguous<align=64>)
+  layout.synthesize(Work, contiguous<align=64>)
+  layout.synthesize(Out, contiguous<align=64>)
+  core.pin(pcore, efficiency_class > 0)
+}
+@wave pipe<W=1>(Path, Src, Work, Out) verifies_algebraic(spec) {
+  %argc:u64 = cap.args_count()
+  %good_t:bool = cmp.eq(%argc, 2)
+  %good_t_1:bool = cmp.eq(%argc, 3)
+  %good:bool = bit.or(%good_t, %good_t_1)
+  wave.if (%good) -> (%r:u64) {
+    call.direct(prepare, Work, Src)
+    %inlen:u64 = cap.args_copy(0, Path, 4096)
+    call.direct(root_path, Work, Src, Path, %inlen)
+    %outlen:u64 = cap.args_copy(1, Path, 4096)
+    call.direct(format_by_name, Work, Path, %outlen)
+    %c:bool = cmp.eq(%argc, 3)
+    wave.if (%c) {
+      %taglen:u64 = cap.args_copy(2, Path, 4096)
+      call.direct(format_by_tag, Work, Path, %taglen)
+    }
+    wave.for %seg = 0 to 512 step 1 unroll(1) {
+      proof.terminates(steps = 512)
+      proof.affine_bounds(%seg < 512)
+      %file:u64 = load.scalar<u64>(Work, 38)
+      %c_1:bool = cmp.ne(%file, 0)
+      wave.if (%c_1) {
+        %n:u64 = call.direct(path_out, Work, Src, Path, %file)
+        %n_1:u64 = bit.and(%n, 4095)
+        %room_t:u64 = load.scalar<u64>(Work, 5)
+        %room_t_1:u64 = isub(524272, %room_t)
+        %room:u64 = bit.and(%room_t_1, 524287)
+        %got:u64 = cap.fs_read(Path, %n_1, Out, %room)
+        call.direct(file_loaded, Work, Src, Out, %got)
+      }
+      %count:u64 = call.direct(begin_segment, Work)
+      wave.for %i = 0 to %count step 1 unroll(1) {
+        proof.terminates(steps = %count)
+        proof.affine_bounds(%i < %count)
+        call.direct(source_step, Work, Src, Out, %i)
+      }
+      %before:u64 = load.scalar<u64>(Work, 1)
+      call.direct(end_segment, Work)
+      %after:u64 = load.scalar<u64>(Work, 1)
+      %c_t:bool = cmp.eq(%before, 2)
+      %c_t_1:bool = cmp.eq(%after, 3)
+      %c_2:bool = bit.and(%c_t, %c_t_1)
+      wave.if (%c_2) {
+        call.direct(plan_entry, Work)
+        call.direct(begin_text, Work, Out)
+      }
+    }
+    %t:u64 = load.scalar<u64>(Work, 1)
+    %t_1:bool = cmp.eq(%t, 4)
+    %k7:u64 = const.u64(7)
+    call.direct(need, Work, %t_1, %k7)
+    %c_3:u64 = load.scalar<u64>(Work, 0)
+    %c_4:bool = cmp.eq(%c_3, 0)
+    wave.if (%c_4) {
+      call.direct(link_image, Work, Src, Out)
+    }
+    %size:u64 = load.scalar<u64>(Work, 68)
+    %size_1:u64 = bit.and(%size, 524287)
+    %outraw:u64 = cap.args_copy(1, Path, 4096)
+    %outlen2_t:bool = cmp.lt(%outraw, 4097)
+    %k0:u64 = const.u64(0)
+    %outlen2:u64 = select.scalar(%outlen2_t, %outraw, %k0)
+    %c_5:u64 = load.scalar<u64>(Work, 0)
+    %c_6:bool = cmp.eq(%c_5, 0)
+    wave.if (%c_6) {
+      %wrote:u64 = cap.fs_write_exec(Path, %outlen2, Out, %size_1)
+      %t_2:bool = cmp.eq(%wrote, %size_1)
+      %k9:u64 = const.u64(9)
+      call.direct(need, Work, %t_2, %k9)
+    }
+    call.direct(report, Work, Path, Out, %outlen2)
+    %len:u64 = load.scalar<u64>(Work, 6)
+    %len_1:u64 = bit.and(%len, 524287)
+    %said:u64 = cap.stdio_write(Out, %len_1)
+    %code:u64 = load.scalar<u64>(Work, 0)
+    %y_t:bool = cmp.eq(%said, %len_1)
+    %k9_1:u64 = const.u64(9)
+    %y:u64 = select.scalar(%y_t, %code, %k9_1)
+    wave.yield(%y)
+  }
+  wave.else {
+    %k0_1:u64 = const.u64(0)
+    store.scalar(Work, 6, 0)
+    call.direct(emit_text, Work, Out, %k0_1)
+    %len_2:u64 = load.scalar<u64>(Work, 6)
+    %len_3:u64 = bit.and(%len_2, 524287)
+    %said_1:u64 = cap.stdio_write(Out, %len_3)
+    %k1:u64 = const.u64(1)
+    wave.yield(%k1)
+  }
+  wave.return(%r)
+}
+@silicon[x86_64.avx2_golden_cove] lowers(pipe<W=1>) verifies_hybrid(spec) {
+  abi.reg_graph in(Path=>rcx, Src=>rdx, Work=>r8, ctx=>r9) out(result=>rax) clobber(rax, rcx, rdx, r8, r9, r10, r11, ymm0..ymm5) save(rbx, rsi, rdi, r12, r13, r14, r15) preserve(win64_nonvolatile)
+  abi.spill_frame(auto, max_scratch=1024)
+  abi.call_graph(max_depth=15, max_stack_bytes=4096, acyclic=true)
+  code.dsb_align(64)
+  uop.lower(wave_ssa)
+  proof.hazard_free(no_syscall, no_rowhammer, no_evex, no_indirect_branch, vzeroupper_before_ret, wx_cfi)
+}
