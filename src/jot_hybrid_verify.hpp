@@ -3475,8 +3475,12 @@ inline std::expected<int, std::string> scalar_serial_chain(std::span<const XInst
 //     Q load (a tail FMA of A x A, or A x 0, is refused)
 //   * struct.store_field(R, %i, f, v): the register stored at field offset f carries exactly the loaded fields of
 //     R that v's @wave expression tree reads (scaled x stored into y is refused)
-//   * setcc conditions == the IR's cmp.* predicates (+ setnz of a bool load canonicalization)
-//   * GPR xor / or present iff the IR has bit.xor / bit.or (and the compiler's own documented uses)
+//   * the IR's cmp.* predicates (+ setnz of a bool load canonicalization) == setcc conditions + compares fused with
+//     their reader: `cmp / test / vucomis ; cmovcc` and, in units with structured control flow, `.. ; jcc` (a branch
+//     around the guarded arm tests the inverse condition). Every IR predicate is realised by one of these forms, no
+//     setcc and no fused cmovcc realises a foreign one, and no fused jcc uses an ordering the IR never asks for
+//   * GPR xor / or present iff the IR has bit.xor / bit.or (and the compiler's own documented uses); a bool bit.xor /
+//     bit.or of a unit with structured control flow may be short-circuited into fused compares instead
 //   * fsqrt <-> vsqrtsd / vsqrtss; a sqrt_real(..) result reaches xmm0 through a vsqrt (no vaddsd replacement)
 // Does this VEX instruction read VEX.vvvv as a register operand? Forms whose vvvv is reserved (encoded 1111b, decoded
 // as register 0) must not be counted as a use of xmm0 / ymm0.
@@ -3530,6 +3534,55 @@ inline int x86_vec_dst(const XInst& x) {
     return x.reg;
 }
 
+// Compares fused with their reader. For every jcc / cmovcc: which compare of the same straight-line run feeds it.
+struct FusedCond {
+    enum class Src : uint8_t { Cmp, Test, Ucomis };
+    size_t at = 0;     // index of the jcc / cmovcc
+    size_t flags = 0;  // index of the compare
+    Src src = Src::Cmp;
+    bool jump = false;
+    int cc = 0;
+};
+inline std::vector<FusedCond> fused_conditions(std::span<const XInst> X, const std::set<int64_t>& targets) {
+    std::vector<FusedCond> out;
+    std::optional<std::pair<size_t, FusedCond::Src>> last;
+    for (size_t i = 0; i < X.size(); ++i) {
+        const XInst& x = X[i];
+        if (targets.contains(int64_t(x.offset))) last.reset();
+        if (x.flow == Flow::Jcc) {
+            if (last) out.push_back({i, last->first, last->second, true, int(x.cc) & 15});
+            continue;  // a branch reads the flags and leaves them
+        }
+        if (x.vex) {
+            if (x.map == 1 && (x.opc == 0x2E || x.opc == 0x2F)) last = {i, FusedCond::Src::Ucomis};
+            else if (x.map == 2 && (x.opc == 0x17 || x.opc == 0x0E || x.opc == 0x0F)) last.reset();  // vptest / vtestp*
+            continue;
+        }
+        if (x.two_byte) {
+            const uint8_t op2 = x.op2;
+            if (op2 >= 0x40 && op2 <= 0x4F) {
+                if (last) out.push_back({i, last->first, last->second, false, op2 & 15});
+            } else if ((op2 >= 0x90 && op2 <= 0x9F) || op2 == 0xB6 || op2 == 0xB7 || op2 == 0xBE || op2 == 0xBF ||
+                       (op2 >= 0xC8 && op2 <= 0xCF) || op2 == 0x1F || op2 == 0x18) {  // setcc, movzx / movsx, bswap, nop, prefetch
+            } else {
+                last.reset();
+            }
+            continue;
+        }
+        const uint8_t op = x.op;
+        if (alu_kind(x) == 7) {
+            last = {i, FusedCond::Src::Cmp};
+        } else if (is_test(x)) {
+            last = {i, FusedCond::Src::Test};
+        } else if ((op >= 0x88 && op <= 0x8B) || op == 0x8D || (op >= 0xB0 && op <= 0xBF) || op == 0xC6 || op == 0xC7 || op == 0x63 ||
+                   (op >= 0x50 && op <= 0x5F) || op == 0x90) {  // mov, lea, movsxd, push / pop, nop
+        } else {
+            last.reset();
+        }
+    }
+    return out;
+}
+
 inline void tier1_machine_binding(const UnitModel& M, const std::map<std::string, Def, std::less<>>& defs, std::span<const XInst> X,
                                   TierReport& R) {
     if (!M.wave_ssa || !M.wave) return;
@@ -3553,7 +3606,7 @@ inline void tier1_machine_binding(const UnitModel& M, const std::map<std::string
         break;
     }
     std::set<int> want_cc;
-    size_t n_xor = 0, n_or = 0, ok_xor = 0, ok_or = 0, n_sqrt = 0;
+    size_t n_xor = 0, n_or = 0, n_bool_xor = 0, n_bool_or = 0, ok_xor = 0, ok_or = 0, n_sqrt = 0;
     bool any_cmp = false;
     const auto vtypes = value_types(M.params, M.wave->body);  // Phase 2.2: iter / loop / if / switch results too
     auto type_of = [&](std::string_view v) -> std::string {
@@ -3619,8 +3672,8 @@ inline void tier1_machine_binding(const UnitModel& M, const std::map<std::string
         }
         if (d->op == "load.scalar" && d->type == "bool") want_cc.insert(0x5);
         if (d->op == "cap.watchdog_poll") want_cc.insert(0x5);  // Phase 2.4 canonical poll: test r,r; setnz
-        if (d->op == "bit.xor" && !vec) ++n_xor;
-        if (d->op == "bit.or" && !vec) ++n_or;
+        if (d->op == "bit.xor" && !vec) ++(d->type == "bool" && M.phase22() ? n_bool_xor : n_xor);
+        if (d->op == "bit.or" && !vec) ++(d->type == "bool" && M.phase22() ? n_bool_or : n_or);
         if (d->op == "bit.not" && d->type == "bool") ++ok_xor;
         if ((d->op == "bit.ctz" || d->op == "bit.clz") && !vec) ++ok_or;
         if (d->op == "fsqrt") ++n_sqrt;
@@ -3783,15 +3836,41 @@ inline void tier1_machine_binding(const UnitModel& M, const std::map<std::string
         vt[size_t(d)] = std::move(nv);
     }
     // ---- totals ----
+    std::set<int> fused_cc;  // predicates realised by a compare fused with its cmovcc / jcc
+    size_t n_fused = 0;
+    for (const FusedCond& f : fused_conditions(X, targets)) {
+        const bool inverse = M.phase22();  // branches around an arm, if-converted selects of the iter value
+        const bool known = want_cc.contains(f.cc) || (inverse && want_cc.contains(f.cc ^ 1));
+        // loops, guarded divisions and dispatch chains branch on (in)equality and on lt / ge; a bool test on z / nz
+        const bool structural = f.src == FusedCond::Src::Test ? (f.cc | 1) == 5
+                                : f.jump && f.src == FusedCond::Src::Cmp && ((f.cc | 1) == 5 || (f.cc | 1) == 3 || (f.cc | 1) == 13);
+        if (!known && !structural) {
+            bad(X[f.at], "tier1.machine_binding",
+                std::format("fused {} condition {:x} realises no @wave cmp.* predicate", f.jump ? "jcc" : "cmovcc", f.cc));
+        }
+        if (f.jump && !inverse) continue;  // a unit without structured control flow has loop branches only
+        ++n_fused;
+        if (want_cc.contains(f.cc)) fused_cc.insert(f.cc);
+        if (inverse && want_cc.contains(f.cc ^ 1)) fused_cc.insert(f.cc ^ 1);
+    }
     if (any_cmp || !want_cc.empty() || !code_cc.empty()) {
-        if (code_cc != want_cc) {
+        const bool foreign = !std::includes(want_cc.begin(), want_cc.end(), code_cc.begin(), code_cc.end());
+        std::set<int> got = code_cc;
+        got.insert(fused_cc.begin(), fused_cc.end());
+        if (foreign || got != want_cc) {
             std::string g, w;
-            for (int c : code_cc) g += std::format(" {:x}", c);
+            for (int c : got) g += std::format(" {:x}", c);
             for (int c : want_cc) w += std::format(" {:x}", c);
             fail(R, "tier1.machine_binding", "machine code",
-                 std::format("setcc conditions {{{} }} differ from the @wave cmp.* / bool predicates {{{} }}", g, w));
+                 std::format("setcc / fused compare conditions {{{} }} differ from the @wave cmp.* / bool predicates {{{} }}", g, w));
         }
     }
+    // a short-circuited bool bit.xor / bit.or leaves at least its operand tests behind as fused conditions
+    if ((n_bool_xor && !code_xor && !n_fused) || (n_bool_or && !code_or && n_fused < 2)) {
+        fail(R, "tier1.machine_binding", "machine code", "a bool bit.xor / bit.or of @wave has neither a GPR operation nor fused compares in the code");
+    }
+    ok_xor += n_bool_xor;
+    ok_or += n_bool_or;
     if (code_xor && !(n_xor || ok_xor)) fail(R, "tier1.machine_binding", "machine code", "GPR xor in the code, but no bit.xor in @wave");
     if (n_xor && !code_xor) fail(R, "tier1.machine_binding", "machine code", "@wave bit.xor has no GPR xor in the code");
     if (code_or && !(n_or || ok_or)) fail(R, "tier1.machine_binding", "machine code", "GPR or in the code, but no bit.or in @wave");
@@ -3802,7 +3881,8 @@ inline void tier1_machine_binding(const UnitModel& M, const std::map<std::string
     if (product && fma_checked == 0) fail(R, "tier1.machine_binding", "machine code", "no FMA / vmul realises the contract summand");
     if (R.diagnostics.size() == before) {
         R.proofs.push_back(std::format("machine binding: {} FMA / vmul multiplicand pair(s) are {}; {} struct field store(s) carry their own "
-                                       "fields; setcc / xor / or / vsqrt match the @wave predicates and bit ops",
+                                       "fields; setcc / fused cmp+jcc / cmp+cmovcc / xor / or / vsqrt match the @wave predicates and "
+                                       "bit ops",
                                        fma_checked, product ? product->first + " x " + product->second + " region loads" : std::string("n/a"),
                                        stores_checked));
         ++R.obligations;
@@ -5899,6 +5979,13 @@ inline std::pair<int, int> zf_register(const XInst& f) {
 
 inline uint32_t nz_transfer(const XInst& x, uint32_t in) {
     const uint16_t d = gpr_defs(x);
+    // mov r64, r64 copies the facts of its source
+    if (!x.vex && !x.two_byte && !x.mem && x.opsize == 64 && (x.op == 0x89 || x.op == 0x8B)) {
+        const int dst = x.op == 0x89 ? x.rm : x.reg, src = x.op == 0x89 ? x.reg : x.rm;
+        const bool n64 = (in >> src) & 1u, n32 = (in >> (16 + src)) & 1u;
+        in &= ~((1u << dst) | (1u << (16 + dst)));
+        return in | (uint32_t(n64) << dst) | (uint32_t(n32) << (16 + dst));
+    }
     for (int r = 0; r < 16; ++r) {
         if ((d >> r) & 1u) in &= ~nz_bits(r, 32);
     }
@@ -7949,10 +8036,12 @@ inline void verify_tier3(const UnitModel& M, std::span<const XInst> X, TierRepor
         uint32_t f = in[b];
         for (size_t i = G.blocks[b].first; i <= G.blocks[b].last; ++i) f = nz_transfer(X[i], f);
         const XInst& j = X[G.blocks[b].last];
-        if (j.flow == Flow::Jcc && (j.cc == 4 || j.cc == 5)) {
+        // ZF == 0 on the not-taken edge of je / jbe / jle and on the taken edge of jne / ja / jg
+        const bool z_taken = j.cc == 4 || j.cc == 6 || j.cc == 0xE, nz_taken = j.cc == 5 || j.cc == 7 || j.cc == 0xF;
+        if (j.flow == Flow::Jcc && (z_taken || nz_taken)) {
             const bool taken = G.block_of[G.index_of_pc.at(size_t(j.target))] == to;
             const bool fall = G.blocks[b].last + 1 < X.size() && G.block_of[G.blocks[b].last + 1] == to;
-            const bool nz_edge = (j.cc == 4 && fall && !taken) || (j.cc == 5 && taken && !fall);
+            const bool nz_edge = (z_taken && fall && !taken) || (nz_taken && taken && !fall);
             if (nz_edge) {
                 for (size_t k = G.blocks[b].last; k-- > G.blocks[b].first;) {
                     if (!writes_flags(X[k])) continue;
@@ -13161,6 +13250,8 @@ inline void tier1_constants(const UnitModel& M, std::span<const XInst> X0, TierR
                 const XInst& mv = sv.X[i - 1];
                 if (!mv.vex && !mv.two_byte && mv.op >= 0xB8 && mv.op <= 0xBF && mv.has_imm && (mv.embedded == c.rm || mv.embedded == c.reg)) {
                     k = mv.W ? uint64_t(mv.imm) : uint64_t(uint32_t(mv.imm));
+                } else if (!mv.vex && !mv.two_byte && mv.op == 0xC7 && mv.W && !mv.mem && mv.has_imm && (mv.rm == c.rm || mv.rm == c.reg)) {
+                    k = uint64_t(mv.imm);  // mov r64, simm32
                 }
             }
             if (!k) continue;
@@ -13191,7 +13282,22 @@ inline void tier1_dispatch(const UnitModel& M, std::span<const XInst> X0, TierRe
             for (size_t i = 0; i + 1 < sv.X.size(); ++i) {
                 const XInst& c = sv.X[i];
                 const XInst& j = sv.X[i + 1];
-                if (j.flow != Flow::Jcc || j.cc != 4 || alu_kind(c) != 7 || c.mem) continue;
+                if (j.flow != Flow::Jcc || j.cc != 4) continue;
+                if (is_test(c) && !c.has_imm && !c.mem && c.reg == c.rm && c.W) {
+                    // `test tag, tag ; je case` is the literal 0 of a dispatch chain: the next or the previous link
+                    // compares the same register with a literal
+                    auto link = [&](size_t k) {
+                        if (k + 1 >= sv.X.size() || sv.X[k + 1].flow != Flow::Jcc || sv.X[k + 1].cc != 4) return false;
+                        const XInst& n = sv.X[k];
+                        return alu_kind(n) == 7 && !n.mem && n.rm == c.rm && (n.has_imm || n.op == 0x39);
+                    };
+                    const bool wide = i + 3 < sv.X.size() && !sv.X[i + 2].vex && !sv.X[i + 2].two_byte && sv.X[i + 2].has_imm &&
+                                      ((sv.X[i + 2].op >= 0xB8 && sv.X[i + 2].op <= 0xBF) || sv.X[i + 2].op == 0xC7) &&
+                                      ((gpr_defs(sv.X[i + 2]) >> c.rm) & 1u) == 0;  // a new value in the register is another tag
+                    if (link(i + 2) || (wide && link(i + 3)) || (i >= 2 && link(i - 2))) code_lits.insert(0);
+                    continue;
+                }
+                if (alu_kind(c) != 7 || c.mem) continue;
                 if (c.has_imm && c.op >= 0x80) {
                     code_lits.insert(c.imm);
                 } else if (!c.has_imm && (c.op == 0x39 || c.op == 0x3B) && i > 0 &&
@@ -13199,12 +13305,42 @@ inline void tier1_dispatch(const UnitModel& M, std::span<const XInst> X0, TierRe
                     // a literal outside the sign-extended imm32 range: `mov t, imm ; cmp tag, t ; je case` (not the
                     // INT_MIN test of a guarded idiv, whose je falls through into cqo / cdq)
                     const XInst& mv = sv.X[i - 1];
-                    if (!mv.vex && !mv.two_byte && mv.op >= 0xB8 && mv.op <= 0xBF && mv.has_imm && (mv.embedded == c.rm || mv.embedded == c.reg)) {
+                    if (!mv.vex && !mv.two_byte && mv.op == 0xC7 && mv.W && !mv.mem && mv.has_imm && (mv.rm == c.rm || mv.rm == c.reg)) {
+                        code_lits.insert(mv.imm);
+                    } else if (!mv.vex && !mv.two_byte && mv.op >= 0xB8 && mv.op <= 0xBF && mv.has_imm &&
+                               (mv.embedded == c.rm || mv.embedded == c.reg)) {
                         code_lits.insert(int64_t(mv.W ? uint64_t(mv.imm) : uint64_t(uint32_t(mv.imm))));
                     }
                 }
             }
         }
+        // a fused cmp.ne(x, lit) branches with the same `cmp x, lit ; je`: literals of IR (in)equality tests are no cases
+        std::set<int64_t> eq_lits;
+        auto scan_eq = [&](const std::vector<Stmt>& b) {
+            std::map<std::string, int64_t, std::less<>> consts;  // %c = const.<int>(literal) operands
+            auto literal = [&](std::string_view t) -> std::optional<int64_t> {
+                t = trim(t);
+                if (const auto it = consts.find(t); it != consts.end()) return it->second;
+                const bool neg = t.starts_with('-');
+                const auto v = parse_lit(neg ? t.substr(1) : t);
+                if (!v) return std::nullopt;
+                return int64_t(neg ? ~*v + 1 : *v);
+            };
+            walk(b, [&](const Stmt& st, size_t) {
+                const auto d = parse_def(st.head);
+                if (!d) return;
+                if (d->op.starts_with("const.") && d->args.size() == 1) {
+                    if (const auto v = literal(d->args[0])) consts[std::string(trim(d->lhs))] = *v;
+                }
+                if ((d->op != "cmp.eq" && d->op != "cmp.ne") || d->args.size() != 2) return;
+                for (const std::string& a : d->args) {
+                    if (const auto v = literal(a)) eq_lits.insert(*v);
+                }
+            });
+        };
+        scan_eq(M.wave->body);
+        for (const UnitModel::Fn& f : M.fns) scan_eq(f.dir->body);
+        std::erase_if(code_lits, [&](int64_t v) { return !W.case_lits.contains(v) && eq_lits.contains(v); });
         if (code_lits != W.case_lits) {
             std::string a, b;
             for (int64_t v : code_lits) a += std::format(" {}", v);
@@ -14617,6 +14753,16 @@ inline std::vector<CounterLoop> counter_loops(const UnitModel& M, std::span<cons
         for (int hop = 0; hop < 8; ++hop) {
             std::optional<size_t> d;
             for (size_t q = from; q-- > 0;) {
+                if (X[q].flow == Flow::Jmp && q + 1 < X.size()) {
+                    // control never falls through here: the code below is entered by a branch, so the text between
+                    // that branch and this jmp (the other arm of a wave.if) defines nothing for it
+                    size_t b = q;
+                    while (b > 0 && !(X[b - 1].flow == Flow::Jcc && X[b - 1].target == int64_t(X[q + 1].offset))) --b;
+                    if (b > 0) {
+                        q = b;  // resume at that branch
+                        continue;
+                    }
+                }
                 if ((gpr_defs(X[q]) >> reg) & 1u) {
                     d = q;
                     break;
@@ -14639,6 +14785,10 @@ inline std::vector<CounterLoop> counter_loops(const UnitModel& M, std::span<cons
             const XInst& x = X[*d];
             if (!x.two_byte && !x.vex && x.op >= 0xB8 && x.op <= 0xBF && x.has_imm) {
                 L.konst = x.W ? uint64_t(x.imm) : uint64_t(uint32_t(x.imm));
+                break;
+            }
+            if (!x.two_byte && !x.vex && x.op == 0xC7 && x.W && !x.mem && x.has_imm) {  // mov r64, simm32
+                L.konst = uint64_t(x.imm);
                 break;
             }
             if (!x.two_byte && !x.vex && (x.op == 0x89 || x.op == 0x8B) && !x.mem && x.opsize == 64) {
@@ -16642,6 +16792,71 @@ inline uint16_t ctx_regs(const UnitModel& M, std::span<const XInst> X) {
     return m;
 }
 inline bool ctx_based(const XInst& x, uint16_t ctx) { return x.mem && x.m.base >= 0 && x.m.index < 0 && !x.m.vsib && ((ctx >> x.m.base) & 1u); }
+// Per instruction of one function: which of the registers `ctx` may still hold &KernelCtx there (forward union data flow).
+// Conservative: a register leaves the set only where an instruction overwrites all of it with a value that is not the
+// context (an immediate, a zero idiom, a load, a pop, a copy of / an address off a register outside the set); a call, an
+// in-place ALU operation or an unrecognised writer never removes one. No CFG: nothing is ever removed.
+inline std::vector<uint16_t> ctx_holders(std::span<const XInst> X, uint16_t ctx) {
+    std::vector<uint16_t> out(X.size(), ctx);
+    Cfg G;
+    std::string err;
+    if (!ctx || X.empty() || !G.build(X, err)) return out;
+    auto step = [&](const XInst& x, uint16_t in) -> uint16_t {
+        if (x.call || x.vex) return in;
+        const uint16_t d = uint16_t(gpr_defs(x) & ctx);
+        if (!d) return in;
+        auto held = [&](int r) { return r >= 0 && r < 16 && ((in >> r) & 1u); };
+        bool fresh = false;
+        if (x.two_byte) {
+            fresh = x.op2 == 0xB6 || x.op2 == 0xB7 || x.op2 == 0xBE || x.op2 == 0xBF;  // movzx / movsx
+        } else if ((x.op >= 0xB8 && x.op <= 0xBF) || (x.op == 0xC7 && !x.mem) || (x.op >= 0x58 && x.op <= 0x5F) || x.op == 0x63) {
+            fresh = x.opsize >= 32;
+        } else if (x.op == 0x8B) {
+            fresh = x.opsize >= 32 && (x.mem || !held(x.rm));
+        } else if (x.op == 0x89 && !x.mem) {
+            fresh = x.opsize >= 32 && !held(x.reg);
+        } else if (x.op == 0x8D) {
+            fresh = x.opsize >= 32 && !held(x.m.base) && !held(x.m.index);
+        } else if ((x.op == 0x31 || x.op == 0x33) && !x.mem && x.reg == x.rm) {
+            fresh = x.opsize >= 32;
+        }
+        if (fresh) return uint16_t(in & ~d);
+        // any other writer keeps what it had and may spread the context from its operands
+        return held(x.reg) || held(x.rm) || (x.mem && (held(x.m.base) || held(x.m.index))) ? uint16_t(in | d) : in;
+    };
+    // a copy of the context re-enters the set
+    auto flow = [&](const XInst& x, uint16_t in) -> uint16_t {
+        uint16_t o = step(x, in);
+        const bool copy = !x.vex && !x.two_byte && !x.mem && (x.op == 0x8B || x.op == 0x89);
+        const int src = copy ? (x.op == 0x8B ? x.rm : x.reg) : -1;
+        if (src >= 0 && ((in >> src) & 1u)) o = uint16_t(o | (gpr_defs(x) & ctx));
+        return o;
+    };
+    std::vector<uint16_t> bin(G.blocks.size(), 0);
+    bin[0] = ctx;
+    for (bool changed = true; changed;) {
+        changed = false;
+        for (size_t b = 0; b < G.blocks.size(); ++b) {
+            if (!G.blocks[b].reachable) continue;
+            uint16_t s = bin[b];
+            for (size_t i = G.blocks[b].first; i <= G.blocks[b].last; ++i) {
+                out[i] = s;
+                s = flow(X[i], s);
+            }
+            for (size_t to : G.blocks[b].succ) {
+                if ((bin[to] | s) != bin[to]) {
+                    bin[to] = uint16_t(bin[to] | s);
+                    changed = true;
+                }
+            }
+        }
+    }
+    for (size_t b = 0; b < G.blocks.size(); ++b) {
+        if (G.blocks[b].reachable) continue;
+        for (size_t i = G.blocks[b].first; i <= G.blocks[b].last; ++i) out[i] = ctx;
+    }
+    return out;
+}
 inline bool is_store(const XInst& x) {
     if (!x.mem) return false;
     if (x.vex) return x.map == 1 && (x.opc == 0x11 || x.opc == 0x29 || x.opc == 0x2B || x.opc == 0x7E || x.opc == 0x7F || x.opc == 0xD6 || x.opc == 0xE7);
@@ -17227,9 +17442,27 @@ inline void tier1(const UnitModel& M, std::span<const XInst> X0, TierReport& R) 
     if (M.ir_caps == 0) {
         // pure-unit isolation: no gate, no gate call, no poll, no access to the capability block of KernelCtx
         size_t calls = 0, cap_block = 0;
+        // r9 is an ordinary register once the KernelCtx arguments are read, and the fourth integer argument of a helper
+        std::map<uint32_t, uint16_t> holds;  // pc -> registers that may hold &KernelCtx (default: all of `ctx`)
+        auto trace = [&](std::span<const XInst> F, uint16_t entry) {
+            const std::vector<uint16_t> h = entry ? ctx_holders(F, entry) : std::vector<uint16_t>(F.size(), 0);
+            for (size_t i = 0; i < F.size(); ++i) holds[uint32_t(F[i].offset)] = h[i];
+        };
+        if (ctx) trace(X0, ctx);
+        for (const FunctionSpan& sp : M.spans) {
+            const UnitModel::Fn* f = ctx && sp.offset ? M.find_fn(sp.name) : nullptr;
+            if (!f || std::ranges::count_if(f->params, [](const Param& p) { return p.type != "f32" && p.type != "f64"; }) < 4) continue;
+            std::vector<XInst> F;
+            for (const XInst& x : A) {
+                if (x.offset >= sp.offset && x.offset < size_t(sp.offset) + sp.size) F.push_back(x);
+            }
+            trace(F, ctx_alias_regs(M, X0));  // r9 carries the argument; the entry's callee-saved copies still count
+        }
         for (const XInst& x : A) {
             calls += x.call && !std::ranges::any_of(M.spans, [&](const FunctionSpan& s) { return int64_t(s.offset) == x.target; });
-            cap_block += ctx && ctx_based(x, ctx) && x.m.disp + int64_t(p22::access_width(x)) > int64_t(abi::kKernelCtxLegacyBytes);
+            const auto h = holds.find(uint32_t(x.offset));
+            const uint16_t held = h == holds.end() ? ctx : h->second;
+            cap_block += held && ctx_based(x, held) && x.m.disp + int64_t(p22::access_width(x)) > int64_t(abi::kKernelCtxLegacyBytes);
         }
         if (M.cap_gate || M.cert_used || M.cert_watchdog || M.n_cap_io || M.n_polls || calls || cap_block) {
             fail(R, "tier1.p24_isolation", "unit",
