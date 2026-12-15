@@ -90,6 +90,7 @@
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
+#include <cwctype>
 #include <deque>
 #include <filesystem>
 #include <functional>
@@ -101,6 +102,7 @@
 #include <sstream>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <unordered_map>
 #include <vector>
 
@@ -1843,43 +1845,104 @@ aot::EmitInput aot_input_arm64(const UnitIR& ir, const IrCheckResult& irc, const
     return in;
 }
 
-// Writes every file or none: each one goes to a sibling temporary first; only when all of them are complete are they renamed
-// over their targets (a failed build never leaves a partial / truncated artifact behind).
+// Two spellings name the same file: an existing pair is compared by identity (std::filesystem::equivalent: hard links,
+// 8.3 short names, symlinks), and every pair by its weakly-canonical spelling, case-folded on Windows (NTFS / FAT
+// directories are case-insensitive), so `-o UNIT.JOTS` can never overwrite `unit.jots`.
+bool paths_alias(const std::filesystem::path& a, const std::filesystem::path& b) {
+    namespace fs = std::filesystem;
+    std::error_code ea, eb, eq;
+    if (fs::exists(a, ea) && fs::exists(b, eb) && fs::equivalent(a, b, eq) && !eq) return true;
+    auto key = [](const fs::path& p) {
+        std::error_code ec;
+        fs::path c = fs::weakly_canonical(fs::absolute(p, ec), ec);
+        if (ec) c = fs::absolute(p).lexically_normal();
+        auto k = c.native();
+#ifdef _WIN32
+        for (auto& ch : k) ch = static_cast<std::remove_reference_t<decltype(ch)>>(std::towlower(static_cast<std::wint_t>(ch)));
+#endif
+        return k;
+    };
+    return key(a) == key(b);
+}
+
+// Writes every file or none. Targets are validated first (an existing target must be a regular file, its directory must
+// exist); every file is then staged to a sibling temporary and checked; only when all of them are complete are they
+// committed. A commit moves each existing target aside to a sibling backup before renaming its temporary over it, so a
+// failure at ANY rename rolls back every earlier one: newly installed outputs are removed, replaced ones restored from
+// their backups. No temporary or backup survives either outcome.
 std::expected<void, std::string> write_files_atomically(const std::vector<std::pair<std::filesystem::path, std::string>>& files) {
     namespace fs = std::filesystem;
-    const uint64_t tag = splitmix64() ^ uint64_t(std::chrono::steady_clock::now().time_since_epoch().count());
-    std::vector<fs::path> tmps;
-    auto cleanup = [&] {
+    for (const auto& file : files) {
+        const fs::path& path = file.first;
         std::error_code ec;
-        for (const fs::path& t : tmps) fs::remove(t, ec);
+        const fs::file_status st = fs::symlink_status(path, ec);
+        if (fs::exists(st) && !fs::is_regular_file(st)) {
+            return std::unexpected(std::format("output '{}' exists and is not a regular file", path.string()));
+        }
+        const fs::path dir = fs::absolute(path, ec).parent_path();
+        if (ec || !fs::is_directory(dir, ec)) return std::unexpected(std::format("output directory of '{}' does not exist", path.string()));
+    }
+    const uint64_t tag = splitmix64() ^ uint64_t(std::chrono::steady_clock::now().time_since_epoch().count());
+    std::vector<fs::path> tmps, baks;
+    auto remove_all = [](const std::vector<fs::path>& ps) {
+        std::error_code ec;
+        for (const fs::path& t : ps) {
+            if (!t.empty()) fs::remove(t, ec);
+        }
     };
-    for (const auto& [path, bytes] : files) {
+    for (size_t i = 0; i < files.size(); ++i) {
+        const auto& [path, bytes] = files[i];
         fs::path tmp = path;
-        tmp += std::format(".jot-tmp-{:016x}", tag);
+        tmp += std::format(".jot-tmp-{:016x}-{}", tag, i);
         tmps.push_back(tmp);
         {
             std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
             if (f) f.write(bytes.data(), std::streamsize(bytes.size()));
             f.close();
             if (!f) {
-                cleanup();
+                remove_all(tmps);
                 return std::unexpected(std::format("cannot write '{}'", path.string()));
             }
         }
         std::error_code ec;
         if (fs::file_size(tmp, ec) != bytes.size() || ec) {
-            cleanup();
+            remove_all(tmps);
             return std::unexpected(std::format("short write to '{}'", path.string()));
         }
     }
-    for (size_t i = 0; i < files.size(); ++i) {
+    // commit: [backup existing target] -> rename temporary over it; any failure undoes steps 0..i-1 in reverse
+    baks.assign(files.size(), fs::path());
+    std::vector<char> installed(files.size(), 0);
+    auto rollback = [&](size_t upto) {
         std::error_code ec;
-        fs::rename(tmps[i], files[i].first, ec);
-        if (ec) {
-            cleanup();
-            return std::unexpected(std::format("cannot move the artifact into place at '{}': {}", files[i].first.string(), ec.message()));
+        for (size_t j = upto; j-- > 0;) {
+            if (installed[j]) fs::remove(files[j].first, ec);
+            if (!baks[j].empty()) fs::rename(baks[j], files[j].first, ec);
         }
+        remove_all(tmps);
+        remove_all(baks);
+    };
+    for (size_t i = 0; i < files.size(); ++i) {
+        const fs::path& target = files[i].first;
+        std::error_code ec;
+        if (fs::exists(fs::symlink_status(target, ec))) {
+            fs::path bak = target;
+            bak += std::format(".jot-bak-{:016x}-{}", tag, i);
+            fs::rename(target, bak, ec);
+            if (ec) {
+                rollback(i);
+                return std::unexpected(std::format("cannot move the existing '{}' aside: {}", target.string(), ec.message()));
+            }
+            baks[i] = bak;
+        }
+        fs::rename(tmps[i], target, ec);
+        if (ec) {
+            rollback(i + 1);
+            return std::unexpected(std::format("cannot move the artifact into place at '{}': {}", target.string(), ec.message()));
+        }
+        installed[i] = 1;
     }
+    remove_all(baks);
     return {};
 }
 
@@ -1926,9 +1989,9 @@ int cmd_build(const std::vector<std::string>& args, bool json, const CacheOption
         if (rs_given) outs.push_back(std::filesystem::absolute(rs).lexically_normal());
         const std::filesystem::path src = std::filesystem::absolute(file).lexically_normal();
         for (size_t i = 0; i < outs.size() && bad.empty(); ++i) {
-            if (outs[i] == src) bad = std::format("output '{}' would overwrite the source", outs[i].string());
+            if (paths_alias(outs[i], src)) bad = std::format("output '{}' would overwrite the source", outs[i].string());
             for (size_t j = i + 1; j < outs.size() && bad.empty(); ++j) {
-                if (outs[i] == outs[j]) bad = std::format("two outputs share the path '{}'", outs[i].string());
+                if (paths_alias(outs[i], outs[j])) bad = std::format("two outputs share the path '{}'", outs[i].string());
             }
         }
     }
@@ -2607,6 +2670,7 @@ struct P25Arm {
     uint32_t fns = 1, frame = 0, spills = 0;
     bool tcb_verified = false;
     size_t runs = 0, compared = 0, refused = 0, mismatches = 0, bit_exact = 0;
+    size_t within_higham = 0;  // template reductions: compared runs that differ from x86-64 but lie within the Higham bound
     size_t nan_payload = 0;  // runs equal except for IEEE 754 NaN payloads (both sides NaN in the same f32 / f64 slot)
     uint64_t emu_steps = 0, stack_hw = 0, stack_bound = 0;
     uint32_t depth = 0;
@@ -2792,16 +2856,22 @@ P25Arm p25_parity_template(const char* key, const Pipeline& P, const ExecutableU
         return b;
     };
     auto f32_of = [](uint64_t bits) { return std::bit_cast<float>(uint32_t(bits)); };
+    // One compared value: Bound::Exceeded (a mismatch, recorded), Bound::BitExact (identical binary32 bits) or Bound::Within
+    // (different bits, both within gamma_f32(k) * sum|terms| of the exact value).
+    enum class Bound { Exceeded, BitExact, Within };
     auto bounded = [&](double x86, double arm, double exact, double abs_sum, double k, const std::string& what) {
         const double b = gamma_k(k) * abs_sum;
         const double ratio = std::abs(x86 - arm) / std::max(2.0 * b, 1e-300);
         r.max_ratio = std::max(r.max_ratio, ratio);
-        if (std::bit_cast<uint32_t>(float(x86)) == std::bit_cast<uint32_t>(float(arm))) ++r.bit_exact;
         if (std::abs(x86 - exact) > b * (1 + 1e-9) + 1e-30 || std::abs(arm - exact) > b * (1 + 1e-9) + 1e-30) {
             p25_mismatch(r, std::format("{}: x86_64 {} / arm64 {} vs exact {} exceeds gamma_f32({}) * {}", what, x86, arm, exact, k, abs_sum));
-            return false;
+            return Bound::Exceeded;
         }
-        return true;
+        return std::bit_cast<uint32_t>(float(x86)) == std::bit_cast<uint32_t>(float(arm)) ? Bound::BitExact : Bound::Within;
+    };
+    auto tally = [&](Bound b) {
+        if (b == Bound::BitExact) ++r.bit_exact;
+        else if (b == Bound::Within) ++r.within_higham;
     };
     static constexpr uint64_t kNs[] = {0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 100, 257, 1000};
     const abi::KernelAbi kabi = P.kernel.abi;
@@ -2833,7 +2903,7 @@ P25Arm p25_parity_template(const char* key, const Pipeline& P, const ExecutableU
                 }
                 ++r.compared;
                 const Exact e = exact_dot(n, A.as<float>(), B.as<float>());
-                bounded(*x, f32_of(a->v0_lo), e.value, e.abs_sum, double(n + 16), what);
+                tally(bounded(*x, f32_of(a->v0_lo), e.value, e.abs_sum, double(n + 16), what));
             } else if (kabi == abi::KernelAbi::ClampSumF32) {
                 auto x = ffi_call_clamp_sum_f32(exe, n, A.as<float>(), -0.25f, 0.75f);
                 if (!x) {
@@ -2842,7 +2912,7 @@ P25Arm p25_parity_template(const char* key, const Pipeline& P, const ExecutableU
                 }
                 ++r.compared;
                 const Exact e = exact_clamp_sum(n, A.as<float>(), -0.25f, 0.75f);
-                bounded(*x, f32_of(a->v0_lo), e.value, e.abs_sum, double(n + 16), what);
+                tally(bounded(*x, f32_of(a->v0_lo), e.value, e.abs_sum, double(n + 16), what));
             } else {
                 auto x = ffi_call_axpy_f32(exe, n, A.as<float>(), B.as<float>(), 1.25f);
                 if (!x) {
@@ -2890,7 +2960,10 @@ P25Arm p25_parity_template(const char* key, const Pipeline& P, const ExecutableU
                 continue;
             }
             ++r.compared;
+            // One compared run per shape: bit-exact only if EVERY row is bit-identical; otherwise (all rows within the
+            // Higham bound) within_higham. Never counted per row, never clipped.
             bool ok = a->regions[5].size() == s.rows * 4;
+            bool all_exact = true;
             for (uint64_t row = 0; row < s.rows && ok; ++row) {
                 double ex = 0, as = 0;
                 for (uint32_t k = h.rp[row]; k < h.rp[row + 1]; ++k) {
@@ -2900,12 +2973,16 @@ P25Arm p25_parity_template(const char* key, const Pipeline& P, const ExecutableU
                 }
                 float arm = 0;
                 std::memcpy(&arm, a->regions[5].data() + 4 * row, 4);
-                ok = bounded(Y.as<float>()[row], arm, ex, as, double(h.rp[row + 1] - h.rp[row] + 16), std::format("{}x{} row {}", s.rows, s.cols, row));
+                const Bound b = bounded(Y.as<float>()[row], arm, ex, as, double(h.rp[row + 1] - h.rp[row] + 16), std::format("{}x{} row {}", s.rows, s.cols, row));
+                ok = b != Bound::Exceeded;
+                all_exact = all_exact && b == Bound::BitExact;
             }
-            if (!ok && r.first_mismatch.empty()) p25_mismatch(r, std::format("{}x{}: Y size mismatch", s.rows, s.cols));
+            if (!ok) {
+                if (r.first_mismatch.empty()) p25_mismatch(r, std::format("{}x{}: Y size mismatch", s.rows, s.cols));
+            } else {
+                tally(all_exact ? Bound::BitExact : Bound::Within);
+            }
         }
-        // per-row bit-exact counts are informational for spmv
-        r.bit_exact = std::min(r.bit_exact, r.compared);
     } else {
         r.error = std::format("no cross-ISA harness for template ABI {}", abi::abi_name(kabi));
         return r;
@@ -6320,7 +6397,8 @@ int cmd_bench(const std::filesystem::path& examples, bool json) {
             arm_generic += r.kind == "generic" ? 1 : 0;
             const std::string parity = r.kind == "generic" ? (r.nan_payload ? std::format("{}/{} bit-exact (+{} NaN-payload-only) vs native x86-64", r.bit_exact, r.compared, r.nan_payload)
                                                                             : std::format("{}/{} bit-exact vs native x86-64", r.bit_exact, r.compared))
-                                                           : std::format("{}/{} within 2*gamma_f32 of native x86-64 (max ratio {:.3f})", r.compared - std::min(r.compared, r.mismatches), r.compared, r.max_ratio);
+                                                           : std::format("{}/{} within 2*gamma_f32 of native x86-64 ({} bit-exact, {} within the Higham bound, max ratio {:.3f})",
+                                                                         r.compared - std::min(r.compared, r.mismatches), r.compared, r.bit_exact, r.within_higham, r.max_ratio);
             say("   [a64]  {:<22} {:<40} {:>5} B {:>4} insts  TCB {} ({} diag)  {}  emu {} runs, callees intact, stack {} B <= {} B, depth {}{}  {}",
                 r.key, r.lowering.substr(0, 40), r.code_bytes, r.insts, r.tcb_verified ? "VERIFIED" : "REJECTED", r.diagnostics, parity, r.runs, r.stack_hw,
                 r.stack_bound, r.depth, r.refused ? std::format(", {} gate-refused", r.refused) : std::string(), r.passed ? "PASS" : "FAIL");
@@ -6344,6 +6422,7 @@ int cmd_bench(const std::filesystem::path& examples, bool json) {
                             .add("compared", jnum(uint64_t(r.compared)))
                             .add("gate_refused", jnum(uint64_t(r.refused)))
                             .add("bit_exact", jnum(uint64_t(r.bit_exact)))
+                            .add("within_higham", jnum(uint64_t(r.within_higham)))
                             .add("nan_payload_only", jnum(uint64_t(r.nan_payload)))
                             .add("mismatches", jnum(uint64_t(r.mismatches)))
                             .add("max_err_over_bound", jnum(r.max_ratio))

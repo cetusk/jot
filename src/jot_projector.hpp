@@ -1789,6 +1789,11 @@ inline std::string arm64_generic_parity(const UnitIR& ir, const Arm64CompiledUni
                          nan_payload ? std::format(", {} equal up to IEEE 754 NaN payload", nan_payload) : std::string());
     }
     if (ref_runs < runs) {
+        // Never let a run the reference interpreter could not evaluate count as value parity: the ABI / safety part above
+        // passed for every run, but value parity against the @wave semantics is only PARTIAL (some runs) or SKIPPED (none).
+        s += ref_runs == 0
+                 ? std::format("; @wave reference parity SKIPPED (0/{} runs evaluable)", runs)
+                 : std::format("; @wave reference parity PARTIAL ({}/{} runs evaluable)", ref_runs, runs);
         s += std::format("; value parity vs native x86-64 is checked by `jot bench` (phase2_5){}",
                          ref_gap.empty() ? std::string() : " (reference interpreter: " + ref_gap + ")");
     }

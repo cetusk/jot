@@ -10549,6 +10549,9 @@ inline std::optional<double> parse_f64(std::string_view s) {
 }
 inline uint64_t dbits(double d) { return std::bit_cast<uint64_t>(d); }
 inline double bitsd(uint64_t u) { return std::bit_cast<double>(u); }
+// binary32 values travel through the reference interpreter as their raw IEEE 754 bit pattern (low 32 bits).
+inline uint64_t fbits(float f) { return uint64_t(std::bit_cast<uint32_t>(f)); }
+inline float bitsf(uint64_t u) { return std::bit_cast<float>(uint32_t(u)); }
 
 // Phase 2.3: an index / bound expression "t0 op t1 op .. tn" (op in + - *, operands and operators separated by spaces,
 // '*' binding tighter than '+' / '-'), as admitted by the compiler for computed indices (`%i + 1`) and proof.bounds
@@ -11241,6 +11244,11 @@ private:
                 if (!f) return bad("bad f64 literal");
                 return put(IVal{IVal::F64, dbits(*f), {}, -1});
             }
+            if (T == "f32") {
+                auto f = parse_f64(a[0]);
+                if (!f) return bad("bad f32 literal");
+                return put(IVal{IVal::Int, fbits(float(*f)), {}, -1});
+            }
             auto v = parse_lit(a[0]);
             if (!v) return bad("bad integer literal");
             return puti(*v);
@@ -11268,6 +11276,13 @@ private:
                 auto x = val(F, a[0]), y = val(F, a[1]);
                 if (!x || !y) return false;
                 const double p = bitsd(x->u), q = bitsd(y->u);
+                const bool r = k == "eq" ? p == q : k == "ne" ? p != q : k == "lt" ? p < q : k == "le" ? p <= q : k == "gt" ? p > q : p >= q;
+                return puti(r ? 1 : 0);
+            }
+            if (t == "f32") {
+                auto x = val(F, a[0]), y = val(F, a[1]);
+                if (!x || !y) return false;
+                const float p = bitsf(x->u), q = bitsf(y->u);
                 const bool r = k == "eq" ? p == q : k == "ne" ? p != q : k == "lt" ? p < q : k == "le" ? p <= q : k == "gt" ? p > q : p >= q;
                 return puti(r ? 1 : 0);
             }
@@ -11343,6 +11358,59 @@ private:
             auto r = call_fn(a, F);
             if (!r) return false;
             return put(*r);
+        }
+        // ---- enum.tag(E, i) / enum.payload(E, i, Variant, field): exact loads of the declared @type enum layout ----
+        if ((op == "enum.tag" && a.size() == 2) || (op == "enum.payload" && a.size() == 4)) {
+            RegionBuf* r = region(F, a[0]);
+            auto ix = I(1);
+            if (!r || !ix) return false;
+            const EnumDecl* ed = M_.types.find_enum(r->elem);
+            if (!ed) return bad(std::format("{} on a non-enum region", op));
+            size_t at = 0, n = 0;
+            if (op == "enum.tag") {
+                at = ed->tag_offset;
+                n = scalar_size(ed->tag_type);
+            } else {
+                const EnumVariant* v = ed->find_variant(trim(a[2]));
+                const EnumVariantField* fld = nullptr;
+                if (v) {
+                    for (const auto& f : v->fields) {
+                        if (f.name == trim(a[3])) fld = &f;
+                    }
+                }
+                if (!fld) return bad(std::format("enum.payload of an unknown variant field {}::{}", trim(a[2]), trim(a[3])));
+                at = ed->payload_offset + fld->offset;
+                n = fld->size;
+            }
+            bool ovf = false;
+            const uint64_t base = mul_ck(*ix, r->es, ovf);
+            uint64_t v = 0;
+            if (ovf || base > UINT64_MAX - at || !rd_bytes(*r, base + at, n, v)) return bad(err.empty() ? "enum offset overflows" : err);
+            if (T == "f64") return put(IVal{IVal::F64, v, {}, -1});
+            return puti(v);
+        }
+        // ---- binary32 scalars (raw bit patterns; IEEE 754 single precision, one rounding per operation) ----
+        if (T == "f32" && !vec && (op == "fadd" || op == "fsub" || op == "fmul" || op == "fdiv" || op == "fmin" || op == "fmax") &&
+            a.size() == 2) {
+            auto x = val(F, a[0]), y = val(F, a[1]);
+            if (!x || !y) return false;
+            const float p = bitsf(x->u), q = bitsf(y->u);
+            // vminss / vmaxss semantics (as for binary64): the second operand is returned unless the comparison holds.
+            const float r = op == "fadd" ? p + q : op == "fsub" ? p - q : op == "fmul" ? p * q : op == "fdiv" ? p / q
+                          : op == "fmin" ? (p < q ? p : q) : (p > q ? p : q);
+            return put(IVal{IVal::Int, fbits(r), {}, -1});
+        }
+        if (T == "f32" && !vec && op == "ffma" && a.size() == 3) {
+            auto x = val(F, a[0]), y = val(F, a[1]), z = val(F, a[2]);
+            if (!x || !y || !z) return false;
+            return put(IVal{IVal::Int, fbits(std::fma(bitsf(x->u), bitsf(y->u), bitsf(z->u))), {}, -1});
+        }
+        if (T == "f32" && !vec && (op == "fabs" || op == "fneg" || op == "fsqrt") && a.size() == 1) {
+            auto x = val(F, a[0]);
+            if (!x) return false;
+            const uint64_t u = x->u & 0xFFFFFFFFull;
+            const uint64_t r = op == "fabs" ? (u & 0x7FFFFFFFull) : op == "fneg" ? (u ^ 0x80000000ull) : fbits(std::sqrt(bitsf(u)));
+            return put(IVal{IVal::Int, r, {}, -1});
         }
         // ---- binary64 scalar / v<4,f64> ----
         if ((op == "fadd" || op == "fsub" || op == "fmul") && a.size() == 2) {

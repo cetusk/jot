@@ -267,7 +267,7 @@ enum class VK : uint8_t {
     Fsqrt, Fabs, Fneg, Not, Cnt,
 };
 
-enum class AddrMode : uint8_t { UImm, Reg, Post };
+enum class AddrMode : uint8_t { UImm, Reg, Post, Pre };
 
 struct Inst {
     Op op = Op::Invalid;
@@ -526,6 +526,28 @@ inline Inst decode(uint32_t w, int64_t pc) {
     if ((w & 0x3A000000u) == 0x28000000u) {
         const unsigned opc = bits(w, 31, 30), V = bits(w, 26, 26), mode = bits(w, 24, 23), L = bits(w, 22, 22);
         const bool xform = opc == 2 && V == 0, dform = opc == 1 && V == 1;
+        if (rn == 31 && xform && ((mode == 3 && L == 0) || (mode == 1 && L != 0))) {
+            // stp x, x, [sp, #imm7*8]! (pre-index) / ldp x, x, [sp], #imm7*8 (post-index): sp write-back. Only the
+            // canonical `stp x29, x30, [sp, #-F]!` prologue / `ldp x29, x30, [sp], #F` epilogue of a verified frame uses it.
+            const unsigned rt2 = bits(w, 14, 10);
+            I.op = Op::LdpStp;
+            I.load = L != 0;
+            I.am = mode == 3 ? AddrMode::Pre : AddrMode::Post;
+            I.width = 8;
+            I.rt2 = uint8_t(rt2);
+            I.ofs = sext(bits(w, 21, 15), 7) * 8;
+            I.sp_base = true;
+            I.sp = true;
+            if (I.load && rt2 == rd) {
+                return D.reject("decode.unpredictable", std::format("ldp x{0}, x{0}, [sp], #{1}", rd, I.ofs),
+                                "ldp with Rt == Rt2 is CONSTRAINED UNPREDICTABLE");
+            }
+            D.g(rd);
+            D.g(rt2);
+            I.mnem = I.am == AddrMode::Pre ? std::format("stp {}, {}, [sp, #{}]!", gname(rd, true), gname(rt2, true), I.ofs)
+                                           : std::format("ldp {}, {}, [sp], #{}", gname(rd, true), gname(rt2, true), I.ofs);
+            return I;
+        }
         if (rn == 31 && mode == 2 && (xform || dform)) {
             // stp / ldp x|d, [sp, #imm7*8] (signed offset): only legal inside a verified spill frame
             const unsigned rt2 = bits(w, 14, 10);
@@ -673,12 +695,19 @@ inline Inst decode(uint32_t w, int64_t pc) {
         const unsigned N = bits(w, 22, 22);
         I.immr = uint8_t(bits(w, 21, 16));
         I.imms = uint8_t(bits(w, 15, 10));
-        if (I.opc == 3) return D.reject("isa.unsupported", "ands/tst (immediate)", "ands is outside the verified subset");
+        // ANDS (immediate) is verified only as its TST alias (Rd = xzr / wzr): flags-only, no register written.
+        if (I.opc == 3 && rd != 31) return D.reject("isa.unsupported", "ands (immediate)", "only the tst alias of ands (rd = zr) is in the verified subset");
+        if (!I.sf && N != 0) return D.reject("decode.unallocated", "logical (immediate, 32-bit, N=1)", "reserved logical-immediate encoding");
         if (!decode_bitmask(I.sf, N, I.immr, I.imms, I.imm)) {
-            return D.reject("decode.unallocated", "and/orr/eor (immediate)", "reserved logical-immediate bitmask encoding");
+            return D.reject("decode.unallocated", "and/orr/eor/tst (immediate)", "reserved logical-immediate bitmask encoding");
         }
         I.op = Op::LogImm;
         D.g(rn);
+        if (I.opc == 3) {
+            I.setflags = true;
+            I.mnem = std::format("tst {}, #0x{:x}", gname(rn, I.sf), I.imm);
+            return I;
+        }
         D.gsp(rd);
         static const char* kL[3] = {"and", "orr", "eor"};
         I.mnem = std::format("{} {}, {}, #0x{:x}", kL[I.opc], spname(rd, I.sf), gname(rn, I.sf), I.imm);
@@ -736,12 +765,22 @@ inline Inst decode(uint32_t w, int64_t pc) {
         I.shift = uint8_t(bits(w, 23, 22));
         I.amount = uint8_t(bits(w, 15, 10));
         I.neg = bits(w, 21, 21) != 0;
-        if (I.opc == 3 || (I.neg && I.opc != 1)) return D.reject("isa.unsupported", "ands/bic/eon", "only and/orr/eor/orn (register) are in the verified subset");
+        // ANDS (shifted register) is verified only as its TST alias (Rd = xzr / wzr): flags-only, no register written.
+        if ((I.opc == 3 && (I.neg || rd != 31)) || (I.neg && I.opc != 1 && I.opc != 3)) {
+            return D.reject("isa.unsupported", "ands/bic/bics/eon", "only and/orr/eor/orn (register) and the tst alias of ands are in the verified subset");
+        }
         if (!I.sf && I.amount >= 32) return D.reject("decode.unallocated", "logical (32-bit, imm6>=32)", "reserved shift amount");
         I.op = Op::LogReg;
         D.g(rn);
         D.g(rm);
         D.g(rd);
+        if (I.opc == 3) {
+            static const char* kS3[4] = {"lsl", "lsr", "asr", "ror"};
+            I.setflags = true;
+            I.mnem = I.amount ? std::format("tst {}, {}, {} #{}", gname(rn, I.sf), gname(rm, I.sf), kS3[I.shift], I.amount)
+                              : std::format("tst {}, {}", gname(rn, I.sf), gname(rm, I.sf));
+            return I;
+        }
         static const char* kL[3] = {"and", "orr", "eor"};
         static const char* kS[4] = {"lsl", "lsr", "asr", "ror"};
         const char* nm = I.neg ? "orn" : kL[I.opc];
@@ -1172,6 +1211,15 @@ inline bool is_sub_sp(const Inst& I, bool sub) {
     return I.op == Op::AddSubImm && I.sf && I.sub == sub && !I.setflags && I.rd == 31 && I.rn == 31;
 }
 
+// Canonical frame-record prologue `stp x29, x30, [sp, #-F]!` (allocates the whole F-byte frame and saves fp / lr at
+// [sp, #0]) and its epilogue `ldp x29, x30, [sp], #F`.
+inline bool is_fp_lr_push(const Inst& I) {
+    return I.op == Op::LdpStp && !I.load && !I.vreg && I.am == AddrMode::Pre && I.rd == 29 && I.rt2 == 30 && I.ofs < 0;
+}
+inline bool is_fp_lr_pop(const Inst& I, uint32_t F) {
+    return I.op == Op::LdpStp && I.load && !I.vreg && I.am == AddrMode::Post && I.rd == 29 && I.rt2 == 30 && I.ofs == int64_t(F);
+}
+
 }  // namespace arm64_detail
 
 // =====================================================================================
@@ -1252,11 +1300,15 @@ inline Arm64Certificate verify_arm64_machine_code(std::span<const uint8_t> code,
         if (!s.has_frame) continue;
         const size_t k0 = s.offset / 4, k1 = (s.offset + s.size) / 4;
         const std::string where = at(s.offset);
-        if (!is_sub_sp(insts[k0], true)) {
-            add("abi.frame_prologue", where, std::format("{}: a framed span must begin with sub sp, sp, #F", insts[k0].mnem));
+        // Two canonical frame forms: `sub sp, sp, #F` + ascending saves, or the frame record `stp x29, x30, [sp, #-F]!`
+        // (fp / lr at [sp, #0]) + ascending saves of x19..x28 / d8..d15 from [sp, #16].
+        const bool fp_lr = is_fp_lr_push(insts[k0]);
+        if (!fp_lr && !is_sub_sp(insts[k0], true)) {
+            add("abi.frame_prologue", where,
+                std::format("{}: a framed span must begin with sub sp, sp, #F or stp x29, x30, [sp, #-F]!", insts[k0].mnem));
             continue;
         }
-        const uint32_t F = uint32_t(insts[k0].imm);
+        const uint32_t F = fp_lr ? uint32_t(-insts[k0].ofs) : uint32_t(insts[k0].imm);
         sc.frame_bytes = F;
         if (F % 16 != 0 || F == 0) add("abi.frame_unaligned", where, std::format("frame of {} B keeps sp unaligned (16-byte AAPCS64 alignment)", F));
         if (F > kArm64MaxFrameBytes) add("abi.frame_too_large", where, std::format("frame of {} B exceeds {} B", F, kArm64MaxFrameBytes));
@@ -1265,11 +1317,16 @@ inline Arm64Certificate verify_arm64_machine_code(std::span<const uint8_t> code,
         std::vector<FrameSave> saves;
         uint32_t off = 0;
         int last_g = 18, last_v = 7;
+        const int max_g = fp_lr ? 28 : 30;  // the frame record already holds x29 / x30
         bool in_vec = false, odd_g = false, odd_v = false, bad = false;
+        if (fp_lr) {
+            sc.saved_gprs |= (1u << 29) | (1u << 30);
+            off = 16;
+        }
         size_t k = k0 + 1;
         for (; k < k1; ++k) {
             const Inst& I = insts[k];
-            const bool is_store_pair = I.op == Op::LdpStp && !I.load;
+            const bool is_store_pair = I.op == Op::LdpStp && !I.load && I.am == AddrMode::UImm;
             const bool is_store_one = I.op == Op::LdSt && !I.load && I.sp_base && I.am == AddrMode::UImm && I.width == 8;
             if (!is_store_pair && !is_store_one) break;
             if (is_store_one) {
@@ -1278,7 +1335,7 @@ inline Arm64Certificate verify_arm64_machine_code(std::span<const uint8_t> code,
                 const bool v = I.vreg;
                 const int last = v ? last_v : last_g;
                 const bool canon = (v || !in_vec) && !(v ? odd_v : odd_g) && uint64_t(I.ofs) == off && int(I.rd) > last &&
-                                   (v ? (I.rd >= 8 && I.rd <= 15) : (I.rd >= 19 && I.rd <= 30));
+                                   (v ? (I.rd >= 8 && I.rd <= 15) : (I.rd >= 19 && int(I.rd) <= max_g));
                 if (!canon) break;
             }
             const bool vec = I.vreg;
@@ -1292,7 +1349,7 @@ inline Arm64Certificate verify_arm64_machine_code(std::span<const uint8_t> code,
                 break;
             }
             const unsigned r1 = I.rd, r2 = is_store_pair ? I.rt2 : 0;
-            auto next_ok = [&](unsigned r) { return vec ? (int(r) > last_v && r >= 8 && r <= 15) : (int(r) > last_g && r >= 19 && r <= 30); };
+            auto next_ok = [&](unsigned r) { return vec ? (int(r) > last_v && r >= 8 && r <= 15) : (int(r) > last_g && r >= 19 && int(r) <= max_g); };
             if (!next_ok(r1)) {
                 bad = true;
                 break;
@@ -1322,20 +1379,21 @@ inline Arm64Certificate verify_arm64_machine_code(std::span<const uint8_t> code,
         // every ret: canonical reverse epilogue
         for (size_t r = k0; r < k1; ++r) {
             if (insts[r].op != Op::Ret) continue;
-            const size_t need = saves.size() + 1;  // restores + add sp
+            const size_t need = saves.size() + 1;  // restores + (add sp, sp, #F | ldp x29, x30, [sp], #F)
             bool ok = r >= k0 + sc.prologue_insts + need;
             if (ok) {
                 const Inst& A = insts[r - 1];
-                ok = is_sub_sp(A, false) && A.imm == F;
+                ok = fp_lr ? is_fp_lr_pop(A, F) : (is_sub_sp(A, false) && A.imm == F);
                 for (size_t q = 0; ok && q < saves.size(); ++q) {
                     const FrameSave& fs = saves[q];  // restored at r - 1 - (q + 1): reverse order
                     const Inst& L = insts[r - 2 - q];
-                    ok = L.load && L.sp_base && L.vreg == fs.vec && uint64_t(L.ofs) == fs.off && L.rd == fs.r1 &&
-                         (fs.pair ? (L.op == Op::LdpStp && L.rt2 == fs.r2) : (L.op == Op::LdSt && L.am == AddrMode::UImm && L.width == 8));
+                    ok = L.load && L.sp_base && L.vreg == fs.vec && uint64_t(L.ofs) == fs.off && L.rd == fs.r1 && L.am == AddrMode::UImm &&
+                         (fs.pair ? (L.op == Op::LdpStp && L.rt2 == fs.r2) : (L.op == Op::LdSt && L.width == 8));
                 }
             }
             if (!ok) {
-                add("abi.frame_epilogue", at(4 * r), "ret is not preceded by the canonical reverse epilogue (restores + add sp, sp, #F)");
+                add("abi.frame_epilogue", at(4 * r),
+                    "ret is not preceded by the canonical reverse epilogue (restores + add sp, sp, #F | ldp x29, x30, [sp], #F)");
                 continue;
             }
             const size_t e0 = r - need;
@@ -1682,11 +1740,15 @@ inline uint64_t fp_to_s64(U a) {
     return uint64_t(int64_t(f));
 }
 
-// AArch64 FPCR = 0 means no flush-to-zero; the host evaluates binary32 arithmetic with SSE, so the
-// emulator runs with MXCSR.FTZ = MXCSR.DAZ = 0 and restores the caller's MXCSR on every exit.
+// AArch64 FPCR = 0 means no flush-to-zero AND round-to-nearest-even (FPCR.RMode = 0b00); the host evaluates
+// binary32 / binary64 arithmetic with SSE, so the emulator runs with MXCSR.FTZ = MXCSR.DAZ = 0 and MXCSR.RC = 00
+// (round to nearest, ties to even) whatever rounding mode the caller installed, and restores the caller's MXCSR
+// on every exit.
 class HostFpcrZeroGuard {
 public:
-    HostFpcrZeroGuard() noexcept : saved_(_mm_getcsr()) { _mm_setcsr(saved_ & ~0x8040u); }
+    static constexpr unsigned kFtzDaz = 0x8040u;        // MXCSR.FTZ (bit 15) | MXCSR.DAZ (bit 6)
+    static constexpr unsigned kRoundingControl = 0x6000u;  // MXCSR.RC (bits 13..14); 00 = round to nearest even
+    HostFpcrZeroGuard() noexcept : saved_(_mm_getcsr()) { _mm_setcsr(saved_ & ~(kFtzDaz | kRoundingControl)); }
     ~HostFpcrZeroGuard() { _mm_setcsr(saved_); }
     HostFpcrZeroGuard(const HostFpcrZeroGuard&) = delete;
     HostFpcrZeroGuard& operator=(const HostFpcrZeroGuard&) = delete;
@@ -1935,7 +1997,13 @@ inline std::expected<uint64_t, Diagnostic> emulate_arm64(std::span<const uint8_t
                 const uint64_t a = rg(I.rn, I.sf);
                 uint64_t b = I.op == Op::LogImm ? I.imm : shift_val(rg(I.rm, I.sf), I.shift, I.amount, I.sf);
                 if (I.neg) b = I.sf ? ~b : (~b & 0xFFFFFFFFull);
-                const uint64_t r = I.opc == 0 ? (a & b) : I.opc == 1 ? (a | b) : (a ^ b);
+                const uint64_t r = (I.opc == 0 || I.opc == 3) ? (a & b) : I.opc == 1 ? (a | b) : (a ^ b);
+                if (I.setflags) {  // ANDS / TST: N, Z from the result; C = V = 0. Rd is the zero register.
+                    state.N = ((r >> (I.sf ? 63 : 31)) & 1u) != 0;
+                    state.Z = r == 0;
+                    state.C = false;
+                    state.V = false;
+                }
                 wg(I.rd, r, I.sf);
                 break;
             }
@@ -2062,7 +2130,12 @@ inline std::expected<uint64_t, Diagnostic> emulate_arm64(std::span<const uint8_t
                 break;
             }
             case Op::LdpStp: {
-                const uint64_t addr = state.sp + uint64_t(I.ofs);
+                // signed offset / pre-index: sp + ofs ; post-index: sp (sp += ofs afterwards). Write-back keeps sp 16-aligned.
+                const uint64_t addr = I.am == AddrMode::Post ? state.sp : state.sp + uint64_t(I.ofs);
+                if (I.am == AddrMode::Pre || I.am == AddrMode::Post) {
+                    const uint64_t nsp = state.sp + uint64_t(I.ofs);
+                    if ((nsp & 15) != 0) return fail("emu.sp_unaligned", pc, std::format("{}: sp must stay 16-byte aligned", I.mnem));
+                }
                 uint8_t* p = nullptr;
                 bool writable = false;
                 if (auto r = locate(I, addr, 16, pc, p, writable); !r) return std::unexpected(r.error());
@@ -2081,6 +2154,10 @@ inline std::expected<uint64_t, Diagnostic> emulate_arm64(std::span<const uint8_t
                     const uint64_t a = I.vreg ? rd64(I.rd) : rg(I.rd, true), b = I.vreg ? rd64(I.rt2) : rg(I.rt2, true);
                     std::memcpy(p, &a, 8);
                     std::memcpy(p + 8, &b, 8);
+                }
+                if (I.am == AddrMode::Pre || I.am == AddrMode::Post) {
+                    state.sp += uint64_t(I.ofs);
+                    state.min_sp = std::min(state.min_sp, state.sp);
                 }
                 break;
             }

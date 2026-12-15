@@ -1012,9 +1012,11 @@ private:
             }
         } else {
             const unsigned t = gs(s.args[0]);
+            const unsigned scratch_mark = gnext_;  // the scrutinee stays live; each literal's scratch is dead after its b.eq
             std::vector<Label> lc;
             for (const auto& cs : s.cases) {
                 lc.push_back(A.buf().new_label());
+                gnext_ = scratch_mark;
                 cmp_k(t, cs.first);
                 A.b_cond(a64::EQ, lc.back());
             }
@@ -2119,6 +2121,14 @@ inline std::expected<Arm64CompiledUnit, std::string> compile_arm64_wave(const Un
         for (size_t i = 0; i < fr.size(); ++i) {
             if (color[i] == 0) dfs(dfs, i);
         }
+        // Every @fn helper's proof.stack_bound(B) is binding on ARM64 too: its own frame (saved x29/x30 + callee-saved
+        // registers + spill slots) plus its deepest callee chain must fit in B bytes.
+        for (size_t i = 1; i < fr.size(); ++i) {
+            if (stack[i] > progs[i]->stack_bound) {
+                wave::fail(std::format("@fn {}: needs {} B of AArch64 stack (frame {} B + deepest callee chain), above its proof.stack_bound({})",
+                                       fr[i].name, stack[i], fr[i].frame_bytes, progs[i]->stack_bound));
+            }
+        }
         u.call_depth = depth[0];
         u.call_stack_bytes = stack[0];
         if (u.call_stack_bytes > kArm64MaxFrameBytes) {
@@ -2128,8 +2138,22 @@ inline std::expected<Arm64CompiledUnit, std::string> compile_arm64_wave(const Un
         if (!leaf) {
             u.policy.allow_frame = true;
             u.policy.call_graph = fr.size() > 1;
-            u.policy.max_depth = std::max<uint32_t>(u.call_depth, E.abi.call_max_depth);
-            u.policy.max_stack_bytes = kArm64MaxFrameBytes;
+            // The unit's declared abi.call_graph budgets are binding: never widened to fit the generated graph.
+            if (E.abi.call_graph) {
+                if (u.call_depth > E.abi.call_max_depth) {
+                    wave::fail(std::format("arm64: call depth {} exceeds the declared abi.call_graph(max_depth = {})", u.call_depth,
+                                           E.abi.call_max_depth));
+                }
+                if (u.call_stack_bytes > E.abi.call_max_stack) {
+                    wave::fail(std::format("arm64: worst-case call-graph stack {} B exceeds the declared abi.call_graph(max_stack_bytes = {})",
+                                           u.call_stack_bytes, E.abi.call_max_stack));
+                }
+                u.policy.max_depth = E.abi.call_max_depth;
+                u.policy.max_stack_bytes = E.abi.call_max_stack;
+            } else {
+                u.policy.max_depth = u.call_depth;
+                u.policy.max_stack_bytes = kArm64MaxFrameBytes;
+            }
             u.policy.spans = u.spans;
         }
         u.summary = std::format("{}: generic @wave SSA -> AArch64 NEON, {} function(s), {} B, entry frame {} B, spills {}, call depth {}, stack {} B",
@@ -2146,6 +2170,13 @@ inline std::expected<Arm64CompiledUnit, std::string> compile_arm64_wave(const Un
 // Unified ARM64 dispatcher: the six Phase 2.0 template kernels keep their hand-derived lowering (byte-identical);
 // every other pure @wave unit / @module compiles through the generic SSA compiler.
 inline std::expected<Arm64CompiledUnit, std::string> compile_arm64_unit(const UnitIR& ir) {
+    // Capability grants are checked before ANY lowering is chosen: a template kernel whose IR matches but which carries
+    // @cap.grant(...) (or a malformed grant) is refused exactly like a generic unit (ARM64 units are pure).
+    if (const Directive* c = ir.find("cap.grant")) {
+        const auto m = tcb_detail::parse_cap_grant(c->header, [](std::string, std::string) {});
+        if (!m || c->has_block || !c->target.empty()) return std::unexpected(std::format("arm64: malformed @cap.grant{}", c->header));
+        if (*m != 0) return std::unexpected(std::string("arm64: capability-gated/watchdog units are x86-64 only"));
+    }
     if (auto k = compile_unit_arm64(ir)) {
         Arm64CompiledUnit u;
         u.unit_name = k->unit_name;
@@ -2227,6 +2258,8 @@ inline std::expected<Arm64RunResult, Diagnostic> run_arm64_unit(const Arm64Compi
             region_of[i] = int(mem.size());
             mem.push_back(Arm64MemRegion{p.name, arm64_region_base(i), args[i].bytes, args[i].writable || p.mut});
             st.x[p.reg] = arm64_region_base(i);
+        } else if (args[i].k != Arm64Arg::K::Bits) {
+            return std::unexpected(Diagnostic{"emu.args", p.name, "scalar parameter needs a scalar argument (a region was passed)"});
         } else if (p.k == Arm64ParamAbi::K::Gpr) {
             st.x[p.reg] = args[i].bits;
         } else {

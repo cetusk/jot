@@ -1619,7 +1619,15 @@ public:
         b_.emit(0x9A800000u | (a64::R(rm) << 16) | (uint32_t(c) << 12) | (a64::R(rn) << 5) | a64::R(rd),
                 std::format("csel {}, {}, {}, {}", a64::gx(rd), a64::gx(rn), a64::gx(rm), a64::cname(c)));
     }
-    void cset(unsigned rd, a64::Cond c) {  // csinc xd, xzr, xzr, !c
+    // cset xd, c == csinc xd, xzr, xzr, !c. AL has no CSET alias: inverting AL (0b1110) gives NV (0b1111), which
+    // AArch64 evaluates as "always true" too, so csinc would select xzr (0) instead of 1. The always-true condition
+    // therefore materializes the constant 1 directly.
+    void cset(unsigned rd, a64::Cond c) {
+        a64::need(uint32_t(c) <= 15u, "cset condition");
+        if ((uint32_t(c) & 0xEu) == 0xEu) {  // AL / NV: always true
+            movz(rd, 1, 0);
+            return;
+        }
         b_.emit(0x9A9F07E0u | ((uint32_t(c) ^ 1u) << 12) | a64::R(rd), std::format("cset {}, {}", a64::gx(rd), a64::cname(c)));
     }
     void udiv(unsigned rd, unsigned rn, unsigned rm) { dp2(0x0800u, "udiv", rd, rn, rm); }

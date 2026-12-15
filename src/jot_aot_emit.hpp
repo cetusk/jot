@@ -203,6 +203,7 @@ struct ParamPlan {
 };
 
 struct Plan {
+    IrContract contract;            // verify_ir(*in.ir).contract (re-derived; never the caller's copy)
     std::string sym, body_sym, cert_sym, root_sym, rodata_sym, zero_sym;
     std::vector<ParamPlan> params;
     bool ret_void = true;
@@ -221,9 +222,57 @@ inline bool kernel_ctx_template(std::string_view t) noexcept {
     return t == "dot_f32.fma4x8.masked_tail" || t == "axpy_f32.aot_regime_nt";
 }
 
-inline std::expected<Plan, std::string> make_plan(const EmitInput& in, bool need_ir) {
-    const IrContract& c = in.contract;
+// "<prefix><decimal>" with a non-empty decimal suffix and nothing else (no spaces, no comment delimiters).
+inline bool is_versioned_schema(std::string_view s, std::string_view prefix) noexcept {
+    if (!s.starts_with(prefix) || s.size() == prefix.size() || s.size() > prefix.size() + 6) return false;
+    for (char ch : s.substr(prefix.size())) {
+        if (ch < '0' || ch > '9') return false;
+    }
+    return true;
+}
+
+// The certificate schema must be the one the target architecture's TCB mints, and x86-64 artifacts additionally carry
+// the JOT-HYBRID/<n> provenance of the 3-tier hybrid verifier (ARM64 artifacts carry none or a well-formed one).
+inline std::expected<void, std::string> check_schemas(const EmitInput& in) {
+    if (in.cert_schema.empty()) return err("aot.missing_cert_schema", "cert_schema is empty");
+    if (in.arch == Arch::X86_64) {
+        if (in.cert_schema != kCertSchema) {
+            return err("aot.cert_schema_mismatch", "x86-64 artifacts carry {} certificates (got a different certificate schema)", kCertSchema);
+        }
+        if (in.hybrid_schema.empty()) {
+            return err("aot.missing_hybrid_schema", "x86-64 artifacts require the JOT-HYBRID/<n> provenance of the hybrid verifier");
+        }
+    } else {
+        if (in.cert_schema != "JOT-ARM64-CERT/1" && in.cert_schema != "JOT-ARM64-CERT/2") {
+            return err("aot.cert_schema_mismatch", "ARM64 artifacts carry JOT-ARM64-CERT/1 or /2 certificates (got a different schema)");
+        }
+    }
+    if (!in.hybrid_schema.empty() && !is_versioned_schema(in.hybrid_schema, "JOT-HYBRID/")) {
+        return err("aot.bad_schema", "hybrid_schema is not of the form JOT-HYBRID/<n>");
+    }
+    return {};
+}
+
+inline std::expected<Plan, std::string> make_plan(const EmitInput& in) {
+    if (in.arch != Arch::X86_64 && in.arch != Arch::Arm64) {
+        return err("aot.bad_arch", "architecture value {} is neither x86_64 nor arm64", unsigned(in.arch));
+    }
     if (!in.verified) return err("aot.unverified_unit", "'{}' is not a verified unit: refusing to emit an artifact", in.unit_name);
+    // The contract is never trusted as given: it is re-derived from the IR it claims to describe, and every field the
+    // emitter consumes (signature, return ABI, capability mask, register bindings, preconditions) comes from that
+    // re-derivation. A caller-edited contract (return type, cleared granted_caps, ...) is refused.
+    if (in.ir == nullptr) return err("aot.missing_ir", "the emitter re-derives the unit's contract from its IR: IR is required");
+    IrCheckResult fresh = verify_ir(*in.ir);
+    if (!fresh.ok) {
+        const std::string first = fresh.diagnostics.empty() ? std::string("?") : fresh.diagnostics.front().code;
+        return err("aot.unverified_ir", "'{}': verify_ir rejects the attached IR ({})", in.unit_name, first);
+    }
+    if (!same_contract(fresh.contract, in.contract) || fresh.contract.unit != in.contract.unit) {
+        return err("aot.contract_mismatch", "'{}': the supplied IrContract differs from verify_ir(ir).contract", in.unit_name);
+    }
+    Plan P;
+    P.contract = std::move(fresh.contract);
+    const IrContract& c = P.contract;
     if (c.granted_caps != 0) {
         return err("aot.requires_pure_unit", "'{}' is @cap.grant({}): standalone AOT artifacts carry pure @cap.grant(none) units only",
                    in.unit_name, cap_mask_text(c.granted_caps));
@@ -246,16 +295,14 @@ inline std::expected<Plan, std::string> make_plan(const EmitInput& in, bool need
     if (in.ir != nullptr && merkle_root(*in.ir) != in.ir_root) {
         return err("aot.ir_root_mismatch", "merkle_root(ir) {} != ir_root {}", to_hex(merkle_root(*in.ir)), to_hex(in.ir_root));
     }
-    if (need_ir && in.ir == nullptr) return err("aot.missing_ir", "the FFI header generators need the unit's IR");
-    if (in.cert_schema.empty()) return err("aot.missing_cert_schema", "cert_schema is empty");
     for (char ch : in.cert_schema + in.hybrid_schema) {
-        if (ch == '\n' || ch == '\r' || ch == '\0') return err("aot.bad_schema", "schema strings are single-line");
+        if (ch < 0x20 || ch > 0x7e) return err("aot.bad_schema", "schema strings are single-line printable ASCII");
     }
+    if (auto s = check_schemas(in); !s) return std::unexpected(s.error());
     if (c.params.size() > abi::kKernelCtxMaxArgs) {
         return err("aot.too_many_params", "{} parameters (KernelCtx carries at most {})", c.params.size(), abi::kKernelCtxMaxArgs);
     }
 
-    Plan P;
     P.sym = "jot_" + in.unit_name;
     P.body_sym = "__jot_body_" + in.unit_name;
     P.cert_sym = P.sym + "_cert_digest";
@@ -1290,24 +1337,78 @@ inline std::optional<FieldTy> field_ty(const TypeRegistry& R, std::string_view t
     return std::nullopt;
 }
 
+// Every keyword / reserved identifier of C23, C++23 (including the alternative operator tokens and the coroutine / concept
+// keywords), Rust 2024 (strict, reserved and weak keywords), plus the <stdint.h> / <stddef.h> / <stdbool.h> type names and
+// object-like macros the generated header includes. A declared name that is one of these is escaped (see NameScope).
 inline bool is_reserved_word(std::string_view s) {
     static constexpr std::string_view kWords[] = {
-        "auto", "break", "case", "char", "const", "continue", "default", "do", "double", "else", "enum", "extern", "float", "for",
-        "goto", "if", "inline", "int", "long", "register", "restrict", "return", "short", "signed", "sizeof", "static", "struct",
-        "switch", "typedef", "union", "unsigned", "void", "volatile", "while", "bool", "true", "false", "alignas", "alignof",
-        "static_assert", "thread_local", "nullptr", "constexpr", "typeof", "class", "new", "delete", "this", "template",
-        "typename", "namespace", "using", "operator", "private", "public", "protected", "virtual", "friend", "explicit",
-        "mutable", "export", "try", "catch", "throw", "noexcept", "decltype", "concept", "requires", "and", "or", "not",
-        "xor", "as", "async", "await", "crate", "dyn", "fn", "impl", "in", "let", "loop", "match", "mod", "move", "mut", "pub",
-        "ref", "self", "Self", "super", "trait", "type", "unsafe", "use", "where", "abstract", "become", "box", "final", "macro",
-        "override", "priv", "unsized", "yield", "gen", "uint8_t", "uint16_t", "uint32_t", "uint64_t", "int8_t", "int16_t",
-        "int32_t", "int64_t", "size_t"};
+        // C23
+        "alignas", "alignof", "auto", "bool", "break", "case", "char", "const", "constexpr", "continue", "default", "do", "double",
+        "else", "enum", "extern", "false", "float", "for", "goto", "if", "inline", "int", "long", "nullptr", "register",
+        "restrict", "return", "short", "signed", "sizeof", "static", "static_assert", "struct", "switch", "thread_local", "true",
+        "typedef", "typeof", "typeof_unqual", "union", "unsigned", "void", "volatile", "while", "_Alignas", "_Alignof", "_Atomic",
+        "_BitInt", "_Bool", "_Complex", "_Decimal128", "_Decimal32", "_Decimal64", "_Generic", "_Imaginary", "_Noreturn",
+        "_Static_assert", "_Thread_local", "asm", "fortran",
+        // C++23 (keywords and alternative tokens)
+        "and", "and_eq", "bitand", "bitor", "catch", "char8_t", "char16_t", "char32_t", "class", "co_await", "co_return",
+        "co_yield", "compl", "concept", "const_cast", "consteval", "constinit", "decltype", "delete", "dynamic_cast", "explicit",
+        "export", "friend", "mutable", "namespace", "new", "noexcept", "not", "not_eq", "operator", "or", "or_eq", "private",
+        "protected", "public", "reinterpret_cast", "requires", "static_cast", "template", "this", "throw", "try", "typeid",
+        "typename", "using", "virtual", "wchar_t", "xor", "xor_eq", "import", "module", "final", "override", "transaction_safe",
+        "transaction_safe_dynamic", "atomic_cancel", "atomic_commit", "atomic_noexcept", "reflexpr", "synchronized",
+        // Rust 2024 (strict, reserved, weak)
+        "as", "async", "await", "crate", "dyn", "fn", "impl", "in", "let", "loop", "match", "mod", "move", "mut", "pub", "ref",
+        "self", "Self", "super", "trait", "type", "unsafe", "use", "where", "abstract", "become", "box", "macro", "priv",
+        "unsized", "yield", "gen", "macro_rules", "raw", "safe", "_",
+        // header-visible type names and object-like macros
+        "uint8_t", "uint16_t", "uint32_t", "uint64_t", "int8_t", "int16_t", "int32_t", "int64_t", "size_t", "ptrdiff_t",
+        "intptr_t", "uintptr_t", "intmax_t", "uintmax_t", "max_align_t", "nullptr_t", "NULL", "offsetof", "unreachable",
+        "__bool_true_false_are_defined"};
     for (std::string_view w : kWords) {
         if (s == w) return true;
     }
+    // <stdint.h> limit / constant macros (INT8_MAX, UINT64_C, SIZE_WIDTH, ...) and the header's own JOT_* macros.
+    for (std::string_view p : {"INT", "UINT", "SIZE_", "PTRDIFF_", "SIG_ATOMIC_", "WCHAR_", "WINT_", "JOT_"}) {
+        if (s.starts_with(p)) return true;
+    }
     return false;
 }
-inline std::string ident(std::string_view s) { return is_reserved_word(s) ? std::string(s) + "_" : std::string(s); }
+
+// One C / Rust member scope (a struct, a union, a parameter list). Every declared name the scope will hold is reserved
+// up front, so an escaped keyword never takes a name the user declared (`class` + `class_` -> `class_1` + `class_`), and
+// synthesized padding never collides with a declared field (`_jot_pad0` declared -> padding `_jot_pad1`).
+struct NameScope {
+    std::set<std::string, std::less<>> used;
+
+    template <class Names>
+    explicit NameScope(const Names& declared) {
+        for (const auto& n : declared) {
+            if (!is_reserved_word(n)) used.insert(std::string(n));
+        }
+    }
+    bool take(std::string n) { return used.insert(std::move(n)).second; }
+    // The emitted spelling of a declared name: itself, or (a keyword / reserved identifier) a fresh escaped spelling.
+    std::string declare(std::string_view n) {
+        if (!is_reserved_word(n)) return std::string(n);
+        const std::string base = n == "_" ? std::string("_f") : std::string(n);
+        if (std::string e = base + "_"; take(e)) return e;
+        for (size_t k = 1;; ++k) {
+            if (std::string e = std::format("{}_{}", base, k); take(e)) return e;
+        }
+    }
+    std::string pad() {
+        for (size_t k = 0;; ++k) {
+            if (std::string e = std::format("_jot_pad{}", k); take(e)) return e;
+        }
+    }
+};
+
+template <class F>
+inline std::vector<std::string_view> names_of(const std::vector<F>& xs) {
+    std::vector<std::string_view> v;
+    for (const F& x : xs) v.push_back(x.name);
+    return v;
+}
 
 // One emitted @type, in dependency (topological) order.
 struct TypeItem {
@@ -1369,7 +1470,7 @@ struct HeaderModel {
 };
 
 inline std::expected<HeaderModel, std::string> header_model(const EmitInput& in) {
-    auto P = make_plan(in, /*need_ir=*/true);
+    auto P = make_plan(in);
     if (!P) return std::unexpected(P.error());
     HeaderModel M;
     M.plan = std::move(*P);
@@ -1379,6 +1480,12 @@ inline std::expected<HeaderModel, std::string> header_model(const EmitInput& in)
         return err("aot.type_layout", "@type declarations do not verify: {}", first);
     }
     M.reg = std::move(tc.registry);
+    for (const StructDecl& s : M.reg.structs) {
+        if (is_reserved_word(s.name)) return err("aot.bad_type_name", "@type {} is a C / C++ / Rust keyword or reserved name", s.name);
+    }
+    for (const EnumDecl& e : M.reg.enums) {
+        if (is_reserved_word(e.name)) return err("aot.bad_type_name", "@type {} is a C / C++ / Rust keyword or reserved name", e.name);
+    }
     auto order = topo_types(M.reg);
     if (!order) return std::unexpected(order.error());
     M.types = std::move(*order);
@@ -1404,17 +1511,20 @@ inline std::expected<std::vector<Member>, std::string> lay_out(const TypeRegistr
     for (const F& x : fields) fs.push_back(&x);
     std::stable_sort(fs.begin(), fs.end(), [](const F* a, const F* b) { return a->offset < b->offset; });
     std::vector<Member> m;
-    size_t at = base, npad = 0;
+    size_t at = base;
+    NameScope scope(names_of(fields));
+    std::map<const F*, std::string> spelled;  // declaration order decides which escaped spelling each name gets
+    for (const F& x : fields) spelled[&x] = scope.declare(x.name);
     for (const F* x : fs) {
         auto t = field_ty(R, x->type_name);
         if (!t) return err("aot.unsupported_abi", "{}.{}: type '{}' has no C / Rust spelling", owner, x->name, x->type_name);
         const size_t o = base + x->offset;
         if (o < at) return err("aot.type_layout", "{}.{} overlaps the previous field", owner, x->name);
-        if (o > at) m.push_back(Member{std::format("_jot_pad{}", npad++), FieldTy{"uint8_t", "u8", o - at}, at, o - at, true});
-        m.push_back(Member{ident(x->name), *t, o, x->size, false});
+        if (o > at) m.push_back(Member{scope.pad(), FieldTy{"uint8_t", "u8", o - at}, at, o - at, true});
+        m.push_back(Member{spelled.at(x), *t, o, x->size, false});
         at = o + x->size;
     }
-    if (total > at) m.push_back(Member{std::format("_jot_pad{}", npad++), FieldTy{"uint8_t", "u8", total - at}, at, total - at, true});
+    if (total > at) m.push_back(Member{scope.pad(), FieldTy{"uint8_t", "u8", total - at}, at, total - at, true});
     return m;
 }
 
@@ -1448,8 +1558,8 @@ inline std::string upper(std::string_view s) {
 }
 
 // Comment lines: provenance + the caller-side preconditions (the runtime gate's checks, which the thunk does not repeat).
-inline std::vector<std::string> doc_lines(const EmitInput& in, const Plan& P) {
-    const IrContract& c = in.contract;
+inline std::vector<std::string> doc_lines_raw(const EmitInput& in, const Plan& P) {
+    const IrContract& c = P.contract;
     std::vector<std::string> d;
     d.push_back(std::format("jot AOT FFI binding ({}) -- generated by jot build; do not edit.", kAotRecordSchema));
     d.push_back(std::format("unit           {}", in.unit_name));
@@ -1486,6 +1596,25 @@ inline std::vector<std::string> doc_lines(const EmitInput& in, const Plan& P) {
     return d;
 }
 
+// Comment-safe text: printable ASCII only, and neither "*/" nor "/*" survives (a C block comment can be neither
+// terminated nor nested by provenance text), so no input string can break out of the generated C / Rust comments.
+inline std::string comment_safe(std::string_view s) {
+    std::string o;
+    o.reserve(s.size());
+    for (char ch : s) {
+        const char c = (ch < 0x20 || ch > 0x7e) ? '?' : ch;
+        if (!o.empty() && ((o.back() == '*' && c == '/') || (o.back() == '/' && c == '*'))) o.push_back(' ');
+        o.push_back(c);
+    }
+    return o;
+}
+
+inline std::vector<std::string> doc_lines(const EmitInput& in, const Plan& P) {
+    std::vector<std::string> d = doc_lines_raw(in, P);
+    for (std::string& l : d) l = comment_safe(l);
+    return d;
+}
+
 }  // namespace detail
 
 // =====================================================================================================================
@@ -1495,7 +1624,7 @@ inline std::expected<EmitResult, std::string> emit_binary(const EmitInput& in, F
     if (in.arch == Arch::Arm64 && fmt != Format::ElfObj) {
         return detail::err("aot.unsupported_format", "--format {} is x86-64 only (ARM64 emits elf-obj)", format_name(fmt));
     }
-    auto P = detail::make_plan(in, /*need_ir=*/false);
+    auto P = detail::make_plan(in);
     if (!P) return std::unexpected(P.error());
     switch (fmt) {
         case Format::CoffObj: return detail::write_coff(in, *P);
@@ -1571,16 +1700,18 @@ inline std::expected<std::string, std::string> emit_c_header(const EmitInput& in
         union_size = align_up(union_size, union_align);
         if (!payload.empty()) {
             h += std::format("typedef union {}_Payload {{\n", e.name);
-            for (const EnumVariant* v : payload) h += std::format("    {}_{} {};\n", e.name, v->name, ident(v->name));
+            NameScope scope(names_of(e.variants));
+            for (const EnumVariant* v : payload) h += std::format("    {}_{} {};\n", e.name, v->name, scope.declare(v->name));
             h += std::format("}} {}_Payload;\n", e.name);
             h += std::format("JOT_STATIC_ASSERT(sizeof({0}_Payload) == {1}, \"{0}_Payload: size\");\n", e.name, union_size);
         }
         // the enum itself: [pad] tag [pad] payload [pad]
         h += std::format("typedef struct {} {{\n", e.name);
         std::vector<Member> mem;
-        size_t at = 0, npad = 0;
+        size_t at = 0;
+        NameScope scope(std::array<std::string_view, 2>{"tag", "payload"});
         auto pad = [&](size_t to) {
-            if (to > at) mem.push_back(Member{std::format("_jot_pad{}", npad++), FieldTy{"uint8_t", "u8", to - at}, at, to - at, true});
+            if (to > at) mem.push_back(Member{scope.pad(), FieldTy{"uint8_t", "u8", to - at}, at, to - at, true});
             at = std::max(at, to);
         };
         pad(e.tag_offset);
@@ -1603,9 +1734,10 @@ inline std::expected<std::string, std::string> emit_c_header(const EmitInput& in
         h += "\n";
     }
     std::string params;
+    NameScope pscope(names_of(P.params));
     for (const ParamPlan& q : P.params) {
         if (!params.empty()) params += ", ";
-        params += c_param_type(M->reg, q) + " " + ident(q.name);
+        params += c_param_type(M->reg, q) + " " + pscope.declare(q.name);
     }
     if (params.empty()) params = "void";
     h += std::format("{} {}({});\n", P.ret_void ? "void" : c_scalar(P.ret), P.sym, params);
@@ -1672,14 +1804,16 @@ inline std::expected<std::string, std::string> emit_rust_ffi(const EmitInput& in
         union_size = align_up(union_size, union_align);
         if (!payload.empty()) {
             r += std::format("#[repr(C)]\n#[derive(Clone, Copy)]\n{}pub union {}_Payload {{\n", kAllow, e.name);
-            for (const EnumVariant* v : payload) r += std::format("    pub {}: {}_{},\n", ident(v->name), e.name, v->name);
+            NameScope scope(names_of(e.variants));
+            for (const EnumVariant* v : payload) r += std::format("    pub {}: {}_{},\n", scope.declare(v->name), e.name, v->name);
             r += "}\n";
             r += std::format("const _: () = assert!(core::mem::size_of::<{}_Payload>() == {});\n", e.name, union_size);
         }
         std::vector<Member> mem;
-        size_t at = 0, npad = 0;
+        size_t at = 0;
+        NameScope scope(std::array<std::string_view, 2>{"tag", "payload"});
         auto pad = [&](size_t to) {
-            if (to > at) mem.push_back(Member{std::format("_jot_pad{}", npad++), FieldTy{"uint8_t", "u8", to - at}, at, to - at, true});
+            if (to > at) mem.push_back(Member{scope.pad(), FieldTy{"uint8_t", "u8", to - at}, at, to - at, true});
             at = std::max(at, to);
         };
         pad(e.tag_offset);
@@ -1699,9 +1833,10 @@ inline std::expected<std::string, std::string> emit_rust_ffi(const EmitInput& in
         r += "\n";
     }
     std::string params;
+    NameScope pscope(names_of(P.params));
     for (const ParamPlan& q : P.params) {
         if (!params.empty()) params += ", ";
-        params += ident(q.name) + ": " + rs_param_type(M->reg, q);
+        params += pscope.declare(q.name) + ": " + rs_param_type(M->reg, q);
     }
     r += kAllow;
     r += "unsafe extern \"C\" {\n";
