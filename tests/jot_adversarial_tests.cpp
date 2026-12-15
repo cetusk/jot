@@ -6319,7 +6319,7 @@ struct Layout {
     uint64_t text_va, ro_va, image_base;
 };
 
-Layout pe(const Image25& b, const aot::EmitResult& out, bool gated) {
+Layout pe(const Image25& b, const aot::EmitResult& out, bool gated, size_t gate_slot = 0) {
     const size_t p = b.u32(60), opt = p + 24, dirs = opt + 112, t = opt + 240, r = t + 40, d = r + 40, c = d + 40;
     check(b.u16(0) == 0x5a4d && b.u32(p) == 0x4550 && b.u16(p + 4) == 0x8664 && b.u16(p + 6) == 4 &&
           !b.u32(p + 8) && b.u16(p + 20) == 240 && b.u16(p + 22) == 0x22 && b.u16(opt) == 0x20b &&
@@ -6360,7 +6360,8 @@ Layout pe(const Image25& b, const aot::EmitResult& out, bool gated) {
     check(imports.empty() && !b.u64(ilt + 80) && !b.u64(iat + 80) && b.u32(d + 8) >= 128 + rt::data_bytes(rt::Os::Windows) &&
           b.bytes.substr(iat + 88, b.u32(d + 16) - 88).find_first_not_of('\0') == b.bytes.npos, "zero-filled PE state");
     const auto rel = ro(b.u32(dirs + 40));
-    const uint64_t slot = b.u32(t + 12) + out.text_bytes - 8;
+    // Stage 0 appends the gate. Stage 1 places it between the dispatcher and user functions.
+    const uint64_t slot = b.u32(t + 12) + (gate_slot ? gate_slot : out.text_bytes - 8);
     check(b.u32(dirs + 44) == 12 && b.u32(rel + 4) == 12 && !b.u16(rel + 10) &&
           (gated ? b.u32(rel) == (slot & ~uint64_t(4095)) && b.u16(rel + 8) == (0xa000 | (slot & 4095)) &&
                    slot % 4096 <= 4088 : !b.u16(rel + 8)), "single DIR64 relocation at sealed gate, padding only for pure entry");
@@ -6490,8 +6491,8 @@ void put(const fs::path& path, std::string_view bytes) {
 // Regular files preserve embedded zeroes, short reads and EOF without pipe backpressure.
 // The timeout bounds regressions in an emitted loop. Only the Windows parser sees raw quotes.
 enum class ChildMode { Normal, UnclosedQuote, ReadOnlyStdout };
-void run(const fs::path& exe, std::vector<std::string> args, DWORD expected, std::string_view output = {},
-         std::string_view input = {}, ChildMode mode = ChildMode::Normal) {
+std::pair<DWORD, std::string> child(const fs::path& exe, std::vector<std::string> args,
+                                   std::string_view input = {}, ChildMode mode = ChildMode::Normal) {
     const auto dir = exe.parent_path(), in = dir / "stdin.bin", out = dir / "stdout.bin";
     put(in, input);
     DWORD status = 0;
@@ -6544,11 +6545,20 @@ void run(const fs::path& exe, std::vector<std::string> args, DWORD expected, std
     do { waited = waitpid(pid, &result, 0); } while (waited < 0 && errno == EINTR);
     check(waited == pid && WIFEXITED(result), "ELF child timed out or terminated by signal");
     status = DWORD(WEXITSTATUS(result));
+#endif
+    check(fs::exists(out), "child stdout file");
+    return {status, file25(out)};
+}
+
+void run(const fs::path& exe, std::vector<std::string> args, DWORD expected, std::string_view output = {},
+         std::string_view input = {}, ChildMode mode = ChildMode::Normal) {
+    const auto [status, actual] = child(exe, args, input, mode);
+#ifndef _WIN32
     expected &= 255;
 #endif
-    check(status == expected && fs::exists(out) && file25(out) == output,
+    check(status == expected && actual == output,
           std::format("{} with {} args: exit {} (expected {}), stdout {} B (expected {} B)",
-                      exe.filename().string(), args.size(), status, expected, fs::file_size(out), output.size()));
+                      exe.filename().string(), args.size(), status, expected, actual.size(), output.size()));
 }
 
 void install(const fs::path& exe, const Entry& e) {
@@ -7377,10 +7387,693 @@ void review_phase_s2(const s1::Entry& table, const Phase21& p, const AotFixture&
     width(latch, "dec al instead of dec rax");
 }
 
+// 34. Rebuild from a private copy. Compare complete images, then check the
+// loader's view and recompute the provenance from the original input bytes.
+namespace s3 {
+using s1::put;
+constexpr bool windows = s1::native == s1::F::PeExe;
+constexpr auto native = windows ? "pe-exe" : "elf-exe";
+constexpr auto cross = windows ? "elf-exe" : "pe-exe";
+constexpr auto compiler = windows ? "jotc2.exe" : "jotc2";
+constexpr auto source = "stage1/jotc.jots";
+
+std::string digest(std::string_view bytes) { return to_hex(sha256(bytes)); }
+
+std::string build(const fs::path& dir, std::string input, std::string output, std::string format = native,
+                  std::string driver = compiler) {
+    std::vector<std::string> args{input, output};
+    if (!format.empty()) args.push_back(format);
+    const auto path = dir / output;
+    fs::remove(path);
+    const auto [rc, line] = s1::child(dir / driver, args);
+    const auto bytes = file25(path);
+    check(!rc && !bytes.empty() && line == std::format("BUILT {} ({} B)\n", output, bytes.size()),
+          std::format("{} {} -> {}: exit {}, {}", driver, input, output, rc, line));
+#ifndef _WIN32
+    check((fs::status(path).permissions() & fs::perms::mask) == fs::perms(0755), "jotc mode 0755");
+#endif
+    return bytes;
+}
+
+// Stage 1 maps .text first, then a separate read-only segment containing
+// .rodata and the note. No loader or dynamic linker may be required.
+s1::Layout elf(const Image25& b, aot::EmitResult& sizes) {
+    check(b.u32(0) == 0x464c457f && b.u16(4) == 0x102 && b.u16(16) == 2 && b.u16(18) == 62 &&
+          b.u32(20) == 1 && b.u16(52) == 64 && b.u16(54) == 56 && b.u16(56) == 5 && b.u16(58) == 64,
+          "S3 static x86-64 ELF64 ET_EXEC");
+    const auto x = b.u64(32), r = x + 56, w = r + 56, n = w + 56, stack = n + 56;
+    uint64_t end = 0;
+    for (auto h : {x, r, w}) {
+        const auto va = b.u64(h + 16), off = b.u64(h + 8), len = b.u64(h + 32);
+        check(b.u32(h) == 1 && b.u32(h + 4) == (h == x ? 5u : h == r ? 4u : 6u) &&
+              va >= end && va % 4096 == 0 && off % 4096 == 0 && b.u64(h + 48) == 4096 &&
+              off <= b.bytes.size() && len <= b.bytes.size() - off &&
+              (h == w ? !len && b.u64(h + 40) == s1::rt::data_bytes(s1::rt::Os::Linux) : len && len == b.u64(h + 40)),
+              "S3 disjoint RX/R/RW PT_LOAD ranges");
+        end = va + b.u64(h + 40);
+    }
+    const auto note = b.u64(n + 8), ro = b.u64(r + 8);
+    sizes.text_bytes = b.u64(x + 32);
+    sizes.rodata_bytes = note - ro;
+    sizes.cert_bytes = b.u64(n + 32);
+    check(b.u64(24) == b.u64(x + 16) && b.u32(n) == 4 && b.u32(n + 4) == 4 && note >= ro &&
+          b.u64(n + 16) == b.u64(r + 16) + note - ro && sizes.rodata_bytes + sizes.cert_bytes == b.u64(r + 32) &&
+          b.u32(stack) == 0x6474e551 && b.u32(stack + 4) == 6, "S3 entry, PT_NOTE and non-executable GNU_STACK");
+    const auto sh = [&](size_t i) { check(i < b.u16(60), "ELF section index"); return b.u64(40) + 64 * i; };
+    const auto names = b.u64(sh(b.u16(62)) + 24);
+    std::map<std::string_view, size_t> sections;
+    for (size_t i = 1; i < b.u16(60); ++i) {
+        const auto h = sh(i);
+        check(b.u32(h + 4) != 6 && b.u32(h + 4) != 11, "S3 no dynamic sections");
+        sections.emplace(b.name(names + b.u32(h)), h);
+    }
+    for (const auto& [name, h] : std::map<std::string_view, size_t>{{".text", x}, {".rodata", r}, {".note.jot.cert", n}, {".bss", w}}) {
+        const auto s = sections.at(name);
+        check(b.u32(s + 4) == (h == n ? 7u : h == w ? 8u : 1u) && b.u64(s + 8) == (h == x ? 6u : h == w ? 3u : 2u) &&
+              b.u64(s + 16) == b.u64(h + 16) && b.u64(s + 24) == b.u64(h + 8) &&
+              b.u64(s + 32) == (h == r ? sizes.rodata_bytes : b.u64(h + 40)), "S3 ELF sections agree with segments");
+    }
+    check(b.u32(note) == 4 && b.name(note + 12) == "JOT" && b.u32(note + 8) != 0 &&
+          (size_t(b.u32(note + 4)) + 19) / 4 * 4 == sizes.cert_bytes, "S3 JOT note descriptor");
+    return {b.u64(x + 8), ro, note, b.u64(w + 16), 0, b.u64(24), b.u64(r + 16), 0};
+}
+
+// Walk actual instructions, so an immediate that happens to contain 0f 05
+// is data. Check both the branch targets and the hidden ctx convention.
+void user_code(std::string_view text, size_t gate) {
+    const View code(reinterpret_cast<const uint8_t*>(text.data()), text.size());
+    const auto body = (gate + 24 + 63) / 64 * 64;
+    hv::xdec::Cursor c{code, body};
+    std::set<size_t> boundaries, targets;
+    size_t frames = 0, returns = 0, calls = 0, gates = 0;
+    while (c.p < code.size()) {
+        const size_t pc = c.p;
+        boundaries.insert(pc);
+        const bool word = code[c.p] == 0x66, rep = code[c.p] == 0xf3;
+        if (word || rep) ++c.p;
+        const uint8_t rex = c.p < code.size() && (code[c.p] & 0xf0) == 0x40 ? c.u8() : uint8_t(0);
+        hv::XInst x;
+        check(hv::xdec::decode_legacy(c, x, rex, word, rep) &&
+              !(x.two_byte && (x.op2 == 5 || x.op2 == 0x34)) && !(x.op == 0xff && x.digit >= 2),
+              std::format("S3 invalid user instruction at {:#x}", pc));
+        if (x.op == 0x55 && x.embedded == 5) {  // push rbp, not 41 55 (push r13)
+            ++frames;
+            check(text.substr(pc, 11) == "\x55\x48\x89\xe5\x41\x54\x41\x55\x48\x81\xec" &&
+                  !(Image25(code).u32(pc + 11) % 16), "S3 aligned frame with preserved rbp/r12/r13");
+        }
+        if (x.op == 0xc3) ++returns;
+        if (x.call && x.target == int64_t(gate)) {
+            ++gates;
+        } else if (x.target != -1) {
+            targets.insert(size_t(x.target));
+            if (x.call) {
+                ++calls;
+                check(pc >= 3 && text.substr(pc - 3, 3) == "\x4d\x89\xe2" &&
+                      text.substr(size_t(x.target), 1) == "\x55", "S3 call.direct passes KernelCtx in r10");
+            }
+        }
+    }
+    check(c.p == code.size() && frames && frames == returns && calls && gates &&
+          std::ranges::includes(boundaries, targets), "S3 user code frames, calls and branch boundaries");
+}
+
+void image(const fs::path& dir, const ConstPool& pool, std::string_view bytes, bool win) {
+    const Image25 b(View(reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size()));
+    const auto table = [&](const std::string& name) {
+        const auto* t = pool.find(name);
+        check(t != nullptr, name);
+        return View(pool.bytes).subspan(t->offset, t->size);
+    };
+    const std::string os = win ? "WIN" : "LINUX";
+    const auto start = table("START_" + os), dispatch = table("DISPATCH_" + os);
+    const auto gate = (start.size() + dispatch.size() + 15) / 16 * 16;
+    aot::EmitResult sizes;
+    s1::Layout l{};
+    if (win) {
+        const size_t t = size_t(b.u32(60)) + 24 + 240;
+        sizes.text_bytes = b.u32(t + 8);
+        sizes.rodata_bytes = b.u32(t + 48);
+        sizes.cert_bytes = b.u32(t + 128);
+        l = s1::pe(b, sizes, true, gate + 16);
+    } else {
+        l = elf(b, sizes);
+    }
+    const auto text = bytes.substr(l.text, sizes.text_bytes);
+    check(text.size() == sizes.text_bytes && gate + 24 < text.size() &&
+          !std::memcmp(text.data() + gate, tcb_detail::kCapGateStub, 16) &&
+          b.u64(l.text + gate + 16) == l.image_base + l.text_va + start.size(), "S3 sealed 24-byte gate routes to dispatcher");
+    user_code(text, gate);
+    check(b.u64(l.ro) == 94 && b.u64(l.ro + 8) == 23 && b.u64(l.ro + 16) == 65536 &&
+          b.u64(l.ro + 24) == 268435456 && b.u64(l.ro + 32) == 4 && !b.u64(l.ro + 40), "S3 caps, quotas and regions");
+    for (size_t i = 0; i < 4; ++i)
+        check(b.u64(l.ro + 48 + 16*i) == 8 + 8*i && b.u64(l.ro + 56 + 16*i) == (i ? 524288u : 4096u),
+              "S3 KernelCtx parameter offsets and provisioned lengths");
+    check(bytes.substr(l.ro + 320, pool.bytes.size()) == Image25(pool.bytes).bytes, "S3 aligned constant pool matches Stage 0");
+
+    // Verify all bytes of both linked blobs. Resolve fixups using the decoded
+    // virtual addresses, including the relative call into the entry function.
+    for (const auto& name : {"START_" + os, "DISPATCH_" + os}) {
+        const auto raw = table(name), fixes = table(name + "_FIX");
+        const size_t at = name.starts_with("START") ? 0 : start.size();
+        std::string linked(Image25(raw).bytes);
+        const Image25 rows(fixes);
+        for (size_t i = 0; i < fixes.size(); i += 8) {
+            const auto pos = rows.u16(i), sym = rows.u16(i + 2);
+            const auto off = rows.u32(i + 4);
+            check(size_t(pos) + 4 <= raw.size() && sym <= 3, "S3 runtime fixup range");
+            const auto base = sym == 0 ? l.ro_va : sym == 1 ? l.state : l.iat;
+            const auto next = l.text_va + at + pos + 4;
+            const auto target = uint64_t(int64_t(next) + b.get<int32_t>(l.text + at + pos));
+            if (sym == 3) {
+                check(target >= l.text_va + gate + 24 && target < l.text_va + text.size() &&
+                      b.get<uint8_t>(l.text + target - l.text_va) == 0x55, "S3 _start calls user entry");
+            } else {
+                check(target == base + off && (sym != 2 || (win && off < 80)), "S3 RIP-relative runtime target");
+            }
+            linked.replace(pos, 4, text.substr(at + pos, 4));
+        }
+        check(text.substr(at, raw.size()) == linked, "S3 linked " + name);
+    }
+    std::string record = std::format("JOT-AOT/1\nproducer=jotc-stage1/1\nformat={}\nunit=jotc\n", win ? "pe-exe" : "elf-exe");
+    for (auto name : {"layout", "lexer", "imports", "parser", "codegen_x64", "sha256", "runtime_x64", "emit_exe", "jotc"}) {
+        const auto file = std::string(name) + ".jots";
+        record += "source=" + file + "\nsha256=" + digest(file25(dir / "stage1" / file)) + "\n";
+    }
+    record += "sha256_text=" + digest(text) + "\ngranted_caps=23\ncore_check=pass\n";
+    check(record == (win ? bytes.substr(l.note, sizes.cert_bytes) : bytes.substr(l.note + 16, b.u32(l.note + 4))),
+          "S3 provenance binds format, unit, all source hashes in DFS order, linked text and capabilities");
+}
+
+void bootstrap(const fs::path& dir, std::string_view bench) {
+    const auto root = fs::path(__FILE__).parent_path().parent_path();
+    fs::create_directory(dir / "stage1");
+    for (const auto& f : fs::directory_iterator(root / "stage1"))
+        if (f.path().extension() == ".jots") fs::copy_file(f.path(), dir / "stage1" / f.path().filename());
+    const auto ir = s2::load(dir / source);
+    const auto pool = build_const_pool(ir);
+    check(pool && *pool && ir.count("fn") + 2 <= kMaxFunctionSpans && verify_ir(ir).ok, "S3 compiler IR and function limit");
+    const auto [rc, report] = review_cli_json(dir, L"jot.exe verify --no-cache stage1/jotc.jots");
+    check(!rc && report.contains("[tcb.ir]") && report.contains("RESULT: VERIFIED") &&
+          report.contains(to_hex(merkle_root(ir))), "S3 uncached Stage 0 verification");
+    const auto [status, log] = review_cli_json(dir, windows ?
+        L"jot.exe build stage1/jotc.jots --no-cache --format pe-exe -o jotc1.exe" :
+        L"jot.exe build stage1/jotc.jots --no-cache --format elf-exe -o jotc1");
+    check(!status && log.contains("verify_ir VERIFIED") && log.contains("JOT-CERT/6 VERIFIED") &&
+          log.contains("JOT-HYBRID/8 VERIFIED"), "S3 certified Stage 0 build");
+    const std::string first = windows ? "jotc1.exe" : "jotc1", third = windows ? "jotc3.exe" : "jotc3";
+    const auto one = file25(dir / first);
+    const auto two = build(dir, source, compiler, native, first);
+    const auto three = build(dir, source, third);
+    check(two == three && digest(two) == digest(three), "S3 SHA-256(jotc2) == SHA-256(jotc3)");
+    const auto other = build(dir, source, "other", cross);
+    check(other == build(dir, source, "repeat", cross, third), "S3 cross-target fixed point");
+    const auto& pe = windows ? two : other;
+    const auto& linux_image = windows ? other : two;
+    image(dir, **pool, pe, true);
+    image(dir, **pool, linux_image, false);
+    check(pe == build(dir, source, "mixed case.ExE", "") && linux_image == build(dir, source, "no suffix", "") &&
+          pe == build(dir, source, "forced", "pe-exe") && linux_image == build(dir, source, "forced.exe", "elf-exe"),
+          "S3 default extensions, explicit overrides and reproducible bytes");
+
+    constexpr std::string_view key = "\"phase_s3\":";
+    const auto pos = bench.find(key);
+    check(pos != bench.npos, "S3 benchmark object");
+    auto json = bench.substr(pos + key.size());
+    ProjectionJson reader{json};
+    check(reader.value(0), "S3 benchmark JSON");
+    json = json.substr(0, json.size() - reader.s.size());
+    check(json.contains(std::format(R"("format":"{}","functions":{},"const_pool_bytes":{},"stages":[)", native,
+                                    ir.count("fn"), (*pool)->bytes.size())) &&
+          json.contains(std::format(R"("fixed_point":true,"cross_format":"{}","cross_sha256":"{}","cross_deterministic":true,)", cross, digest(other))) &&
+          json.contains(R"("runtime_tables_match_stage0":true,"units":[)") &&
+          json.ends_with(R"("units_total":4,"units_passed":4,"runs_total":16,"runs_passed":16,"error":null,"temp_dir_removed":true,"passed":true})"),
+          "S3 benchmark metadata, runtime parity, totals and cleanup");
+    const auto stage = [&](const std::string& name, const std::string& bytes) {
+        check(json.contains(std::format(R"("name":"{}","bytes":{},"sha256":"{}","ms":)", name, bytes.size(), digest(bytes))),
+              "S3 benchmark stage matches independent bootstrap: " + name);
+    };
+    stage(first, one);
+    stage(compiler, two);
+    stage(third, three);
+    fs::copy_file(root / "examples" / "cli_multi_lib.jots", dir / "cli_multi_lib.jots");
+    for (const auto& [unit, runs] : std::map<std::string, int>{{"cli_hello_jot", 2}, {"cli_file_hash", 5},
+                                                              {"cli_copy_upper", 4}, {"cli_multi_greet", 5}}) {
+        const auto input = unit + ".jots";
+        fs::copy_file(root / "examples" / input, dir / input);
+        const auto exe = unit + ".exe";
+        const auto artifact = build(dir, input, exe);
+        check(json.contains(std::format(R"("unit":"{}","bytes":{},"runs_total":{},"runs_passed":{},"error":null,"passed":true)",
+                                        unit, artifact.size(), runs, runs)), "S3 benchmark Stage 0 parity: " + unit);
+    }
+    put(dir / "a b", "hello");
+    s1::run(dir / "cli_hello_jot.exe", {}, 0, "hello from standalone jot\n");
+    s1::run(dir / "cli_file_hash.exe", {"a b"}, 0, "a430d84680aabd0b\n");
+    s1::run(dir / "cli_file_hash.exe", {"missing"}, 2);
+    s1::run(dir / "cli_copy_upper.exe", {"a b", "copied"}, 0, "OK\n");
+    check(file25(dir / "copied") == "HELLO", "S3 ASCII uppercase");
+    s1::run(dir / "cli_multi_greet.exe", {}, 0, "Hello, world!\n");
+    s2::old_file(dir / "script.sh");
+    s1::run(dir / "cli_multi_greet.exe", {"Grace Hopper", "script.sh"}, 0, "Hello, Grace Hopper!\n");
+    s2::payload(dir / "script.sh");
+}
+
+void live(const fs::path& dir, std::string_view program, DWORD result, std::string_view out = {}, std::string_view in = {}) {
+    put(dir / "probe.jots", program);
+    build(dir, "probe.jots", "probe.exe");
+    s1::run(dir / "probe.exe", {}, result, out, in);
+}
+
+// Compare at the declared width inside the program, before the OS truncates
+// the exit status. Return the last failed assertion's ordinal.
+struct Probe {
+    std::string body = "%ok0:u64 = const.u64(0)\n";
+    unsigned count = 0;
+    void test(std::string_view expr, std::string_view ty, std::string_view expected) {
+        ++count;
+        body += std::format("  %v{0}:{1} = {2}\n  %eq{0}:bool = cmp.eq(%v{0}, {3})\n"
+                            "  %ok{0}:u64 = select.scalar(%eq{0}, %ok{4}, {0})\n", count, ty, expr, expected, count - 1);
+    }
+    std::string program() const {
+        return s1::program("none", body + std::format("  wave.return(%ok{})", count));
+    }
+};
+
+void scalars(const fs::path& dir) {
+    Probe p;
+    p.body += R"(  %a:i8 = const.i8(-128)
+  %b:i16 = const.i16(-256)
+  %c:u8 = const.u8(20)
+  %d:u16 = const.u16(32769)
+  %e:i32 = const.i32(-2147483648)
+  %f:i64 = const.i64(-1)
+  %g:u32 = const.u32(4294967295)
+  %h:u64 = const.u64(18446744073709551615)
+  %t:bool = const.bool(true)
+)";
+    p.test("bit.shr(%a, 1)", "i8", "64");
+    p.test("bit.shr(%b, %c)", "i16", "4080");
+    p.test("bit.sar(%d, 4)", "u16", "63488");
+    p.test("bit.shl(%c, 4)", "u8", "64");
+    p.test("bit.shr(%f, 63)", "i64", "1");
+    p.test("cast.sext<i64>(%e)", "i64", "-2147483648");
+    p.test("cast.zext<u32>(%a)", "u32", "128");
+    p.test("cast.trunc<i8>(%h)", "i8", "-1");
+    p.test("cast.zext<u64>(%t)", "u64", "1");
+    p.test("bit.ctz(%e)", "i32", "31");
+    p.test("bit.clz(%c)", "u8", "3");
+    p.test("bit.clz(0)", "u16", "16");
+    p.test("bit.ctz(0)", "u64", "64");
+    p.test("bit.not(%g)", "u32", "0");
+    p.test("iadd(%g, 1)", "u32", "0");
+    p.test("isub(%a, 1)", "i8", "127");
+    p.test("imul(%b, 3)", "i16", "-768");
+    p.test("cmp.lt(%a, 0)", "bool", "true");
+    p.test("cmp.gt(%h, 0)", "bool", "true");
+    p.test("cmp.le(%e, -2147483648)", "bool", "true");
+    p.test("cmp.ge(%g, 4294967295)", "bool", "true");
+    p.test("cmp.ne(%t, false)", "bool", "true");
+    p.test("udiv.checked(%h, 3, 19)", "u64", "6148914691236517205");
+    p.test("urem.checked(%g, 7, 19)", "u32", "3");
+    p.test("udiv.checked(%g, 0, 31)", "u32", "31");
+    p.test("urem.checked(%h, 0, 47)", "u64", "47");
+    live(dir, p.program(), 0);
+
+    Probe tables;
+    tables.test("const.len(T)", "u64", "8");
+    for (unsigned width : {8u, 16u, 32u, 64u}) {
+        const auto ty = std::format("u{}", width);
+        const auto load = "const.load<" + ty + ">(T, ";
+        tables.test(load + "0)", ty, std::to_string(0x0807060504030201ull & (UINT64_MAX >> (64 - width))));
+        tables.test(load + std::to_string(64 / width) + ")", ty, "0");
+        tables.test(load + "18446744073709551615)", ty, "0");
+    }
+    live(dir, "@const bytes Pad = hex(ff)\n@const bytes T = hex(0102030405060708)\n" + tables.program(), 0);
+}
+
+void control(const fs::path& dir) {
+    live(dir, s1::program("none", R"(%ub:u64 = const.u64(10)
+  wave.for %i = 1 to %ub step 4 unroll(1) iter(%a = %z) -> (%sum) {
+    proof.terminates(steps = 3)
+    proof.affine_bounds(%i < 10)
+    %next:u64 = iadd(%a, %i)
+    wave.yield(%next)
+  }
+  wave.for %j = %ub to 5 step 2 unroll(1) iter(%b = %sum) -> (%same) {
+    proof.terminates(steps = 0)
+    proof.affine_bounds(%j < 5)
+    wave.yield(%z)
+  }
+  wave.while iter(%v = %same) -> (%limited) {
+    proof.terminates(max_steps = 3)
+    %more:bool = cmp.lt(%v, 100)
+    wave.cond(%more)
+    %inc:u64 = iadd(%v, 1)
+    wave.yield(%inc)
+  }
+  wave.return(%limited))"), 18);
+    const auto branch = s1::program("args", R"(%n:u64 = cap.args_count()
+  wave.switch (%n) -> (%r:u64) {
+    wave.case 0 {
+      wave.yield(11)
+    }
+    wave.case 1 {
+      wave.yield(22)
+    }
+    wave.default {
+      %two:bool = cmp.eq(%n, 2)
+      wave.if (%two) -> (%x:u64) {
+        %yes:bool = cmp.gt(%n, 1)
+        wave.if (%yes) -> (%y:u64) {
+          wave.yield(33)
+        }
+        wave.else {
+          wave.yield(55)
+        }
+        wave.yield(%y)
+      }
+      wave.else {
+        wave.yield(44)
+      }
+      wave.yield(%x)
+    }
+  }
+  wave.return(%r))");
+    live(dir, branch, 11);
+    s1::run(dir / "probe.exe", {"x"}, 22);
+    s1::run(dir / "probe.exe", {"x", "y"}, 33);
+    s1::run(dir / "probe.exe", {"x", "y", "z"}, 44);
+    live(dir, s1::program("none", "wave.return_void", "void"), 0);
+    live(dir, s1::program("clock, stdio", R"(%tick:u64 = cap.clock_ns()
+  %got:u64 = cap.stdio_read(Out, 32)
+  %wrote:u64 = cap.stdio_write(Out, %got)
+  %bad:bool = cmp.eq(%tick, 18446744073709551615)
+  %status:u64 = select.scalar(%bad, 99, %wrote)
+  wave.return(%status))"), 3, std::string_view("a\0b", 3), std::string_view("a\0b", 3));
+    live(dir, R"(@unit scalar
+@cap.grant(none)
+@axiom spec() -> u64 {
+  fp.mode(strict_ieee, ftz_daz=off)
+  axiom.grounding(dim: scalar, oracle: spec() == 42)
+  ensures result == 42
+}
+@topology topo() {
+  core.pin(pcore, efficiency_class > 0)
+}
+@wave pipe<W=1>() verifies_algebraic(spec) {
+  %answer:u64 = const.u64(42)
+  wave.return(%answer)
+}
+@silicon[x86_64.avx2_golden_cove] lowers(pipe<W=1>) verifies_hybrid(spec) {
+  abi.reg_graph in(ctx=>r9) out(result=>rax) clobber(rax, rcx, rdx, r8, r9, r10, r11, ymm0..ymm5) preserve(win64_nonvolatile)
+  code.dsb_align(64)
+  uop.lower(wave_ssa)
+  proof.hazard_free(no_syscall, no_rowhammer, no_evex, no_indirect_branch, vzeroupper_before_ret, wx_cfi)
+}
+)", 42);
+}
+
+void imports(const fs::path& dir) {
+    const auto exe = dir / compiler;
+    const auto base = s1::program("none", "wave.return(%z)");
+    fs::create_directory(dir / "sub");
+    put(dir / "sub/base.jots", "@const bytes Answer = hex(2a)\n");
+    put(dir / "sub/left.jots", "@import \"base.jots\"\n@const bytes Left = hex(01)\n");
+    put(dir / "sub/right.jots", "@import \"./base.jots\"\n@const bytes Right = hex(02)\n");
+    live(dir, "@import \"sub/left.jots\"\n@import \"sub/right.jots\"\n" +
+         s1::program("none", "%byte:u8 = const.load<u8>(Answer, 0)\n  %v:u64 = cast.zext<u64>(%byte)\n  wave.return(%v)"), 42);
+    const auto artifact = file25(dir / "probe.exe");
+    size_t pos = 0;
+    for (auto file : {"sub/base.jots", "sub/left.jots", "sub/right.jots", "probe.jots"}) {
+        const auto row = std::format("source={}\nsha256={}\n", file, digest(file25(dir / file)));
+        const auto at = artifact.find(row);
+        check(at != artifact.npos && at >= pos && artifact.rfind(row) == at, "S3 diamond postorder and path normalization");
+        pos = at + row.size();
+    }
+    const auto reject = [&](std::string_view program, DWORD code) {
+        put(dir / "bad.jots", program);
+        s1::run(exe, {"bad.jots", "result"}, code, std::format("ERROR {}\n", code));
+        check(!fs::exists(dir / "result"), "failed S3 compilation left an image");
+    };
+    put(dir / "lib.jots", "@import \"bad.jots\"\n");
+    reject("@import \"lib.jots\"\n" + base, 3);
+    put(dir / "lib.jots", "@cap.grant(stdio)\n");
+    reject("@import \"lib.jots\"\n" + base, 3);
+    reject("@import \"absent.jots\"\n" + base, 2);
+    for (auto path : {"../x.jots", "/absolute.jots", "a//b.jots", "x.txt", ".jots", "a\\b.jots"})
+        reject(std::format("@import \"{}\"\n", path) + base, 3);
+
+    const auto directive = [](int i) { return std::format("@import \"lib{}.jots\"\n", i); };
+    std::string all;
+    for (int i = 1; i <= 65; ++i) {
+        put(dir / std::format("lib{}.jots", i), i < 32 ? directive(i + 1) : "\n");
+        if (i <= 64) all += directive(i);
+    }
+    live(dir, all + base, 0);
+    reject(all + directive(65) + base, 3);
+    put(dir / "lib32.jots", directive(33));
+    reject(directive(1) + base, 3);
+    reject("@const bytes X = hex(zz)\n" + base, 4);
+    reject(s1::program("none", "%x:u64 = cap.args_count()\n  wave.return(%x)"), 5);
+    reject(s1::program("none", "%x:u64 = unsupported(%z)\n  wave.return(%x)"), 6);
+    reject(std::string(524288, ' '), 7);
+    for (size_t n : {0u, 1u, 4u})
+        s1::run(exe, std::vector<std::string>(n, "x"), 1, "usage: jotc <input.jots> <output_exe> [pe-exe|elf-exe]\n");
+    s1::run(exe, {source, "result", "coff"}, 1, "ERROR 1\n");
+    s1::run(exe, {"missing.jots", "result"}, 2, "ERROR 2\n");
+    s1::run(exe, {"cli_hello_jot.jots", "missing/out"}, 9, "ERROR 9\n");
+    check(!fs::exists(dir / "result"), "CLI error left an image");
+}
+}  // namespace s3
+
+void suite_phase_s3_self_hosted_bootstrap(const fs::path& dir, std::string_view bench) {
+    s3::bootstrap(dir, bench);
+    s3::scalars(dir);
+    s3::control(dir);
+    s3::imports(dir);
+}
+
+namespace s3 {
+template<class Expect>
+void verifier(Expect expect) {
+    // ModRM.reg is an opcode extension. Only r/m (and implicit operands)
+    // participate in the operation. Also exercise the reserved 82 alias,
+    // which has no GPR definition in this decoder.
+    for (int op : {0x80, 0x81, 0x82, 0x83, 0xc0, 0xc1, 0xd0, 0xd1, 0xd2, 0xd3, 0xf6, 0xf7, 0xfe, 0xff}) {
+        hv::XInst x;
+        x.op = uint8_t(op);
+        x.reg = x.digit = op >= 0xfe ? 1 : op >= 0xf6 ? 3 : 5;
+        x.has_modrm = true;
+        x.rm = 0;
+        hv::s2::CtxState s;
+        s.must = s.may = uint16_t(1u << x.reg);
+        hv::s2::ctx_step(x, s);
+        expect(!(s.may & 1), std::format("S3 group {:02x}: digit spuriously taints r/m", op).c_str());
+        s.must = s.may = 1;
+        hv::s2::ctx_step(x, s);
+        expect((s.may & 1) && (op == 0x82 || !(s.must & 1)),
+               std::format("S3 group {:02x}: lost actual operand or retained definite pointer", op).c_str());
+    }
+    // Two calls to the same helper. RBX carries ctx only at the first call.
+    // The helper copies RBX to volatile RAX, so RAX must remain a possible
+    // pointer after either call even when the caller has cleared RBX.
+    const Bytes code{0x4c,0x89,0xcb, 0xe8,8,0,0,0, 0x31,0xdb, 0xe8,1,0,0,0, 0xc3, 0x48,0x89,0xd8, 0xc3};
+    tcb_detail::Decoder decoder(code, true, 0, true);
+    decoder.run();
+    const auto x = require(hv::recover_operands(code, decoder.insts));
+    hv::UnitModel m;
+    m.reg_in.emplace_back("ctx", 9);
+    m.spans = {FunctionSpan{"caller", 0, 16}, FunctionSpan{"callee", 16, 4}};
+    const auto states = hv::s2::ctx_flow(m, x);
+    expect(states && states->size() == 7 && ((*states)[2].may & 9) == 9 && ((*states)[2].must & 8) &&
+           !((*states)[2].must & 0x0f07), "S3 caller retains its own RBX and receives volatile RAX taint");
+    expect(states && states->size() == 7 && ((*states)[4].may & 9) == 1 && !((*states)[4].must & 9) &&
+           ((*states)[5].may & 8) && !((*states)[5].must & 8), "S3 merged helper entry leaks another caller's RBX");
+
+    // Logical right shift of the i8 bit pattern 0x80 produces 8. Arithmetic
+    // right shift would produce 0xf8, losing the proof that the index fits.
+    const auto ir = parse(s1::program("none", R"(%a:i8 = const.i8(-128)
+  %s:i8 = bit.shr(%a, 4)
+  %i:u64 = cast.zext<u64>(%s)
+  %v:u8 = load.scalar<u8>(Out, %i)
+  %ret:u64 = cast.zext<u64>(%v)
+  wave.return(%ret))"));
+    const auto model = hv::build_model(ir);
+    TierReport report;
+    hv::p22::SymWalk walk(model, report);
+    check(model.ok && model.wave, "S3 shift proof model");
+    walk.run();
+    expect(!walk.failed && std::ranges::any_of(walk.log, [](const auto& row) { return !row.store && row.proven; }),
+           "S3 Stage 0 SymWalk: bit.shr(i8(-128), 4) is logical, index 8 fits Out[32]");
+}
+}  // namespace s3
+
+template<class Expect>
+void review_phase_s3(const fs::path& dir, Expect expect) {
+    using s1::put;
+    using s1::program;
+    s3::verifier(expect);
+    const auto exe = dir / s3::compiler;
+    const auto ok = program("none", "wave.return(%z)");
+    const auto path = dir / "review.jots";
+    const auto output = dir / "review.exe";
+    // Never execute a negative fixture. A diagnostic must agree with the
+    // process status and the compiler must leave an existing file intact.
+    const auto reject = [&](std::string_view text, const char* reason, DWORD code = 0) {
+        put(path, text);
+        put(output, "untouched");
+        const auto [rc, line] = s1::child(exe, {"review.jots", "review.exe", s3::native});
+        expect(rc >= 1 && rc <= 9 && (!code || rc == code) && line == std::format("ERROR {}\n", rc) &&
+               file25(output) == "untouched", reason);
+    };
+    const auto bad = [&](std::string_view body, const char* reason) {
+        reject(program("none", std::string(body) + "\n  wave.return(%z)"), reason);
+    };
+    const auto changed = [&](std::string_view before, std::string_view after) {
+        auto text = ok;
+        text.replace(text.find(before), before.size(), after);
+        return text;
+    };
+    const auto runs = [&](std::string_view text, DWORD result, const char* reason) {
+        put(path, text);
+        fs::remove(output);
+        const auto [rc, line] = s1::child(exe, {"review.jots", "review.exe", s3::native});
+        expect(!rc && fs::is_regular_file(output) && line == std::format("BUILT review.exe ({} B)\n", fs::file_size(output)) &&
+               s1::child(output, {}) == std::pair<DWORD, std::string>{result, ""}, reason);
+    };
+
+    put(path, ok);
+    const auto dot = s3::build(dir, "review.jots", ".exe", "");
+    expect(dot == s3::build(dir, "review.jots", "explicit", "pe-exe"),
+           "S3 imports.format_by_name: the four-character name .exe selects ELF");
+    const auto [rc, line] = s1::child(exe, {"review.jots", "review.jots", s3::native});
+    expect(rc && rc <= 9 && line == std::format("ERROR {}\n", rc) && file25(path) == ok,
+           "S3 jotc overwrites its own input source when used as the output path");
+    const std::string lib = "@const bytes Data = hex(01)\n";
+    put(dir / "shared.jots", lib);
+    put(path, "@import \"shared.jots\"\n" + ok);
+    const auto [status, message] = s1::child(exe, {"review.jots", "./shared.jots", s3::native});
+    expect(status && status <= 9 && message == std::format("ERROR {}\n", status) && file25(dir / "shared.jots") == lib,
+           "S3 jotc overwrites an imported source through a ./ alias");
+
+    auto overflow = changed("u8,32", "u64,2305843009213693953");
+    overflow.replace(overflow.find("store.scalar(Out, %k, %b0)"), std::string_view("store.scalar(Out, %k, %b0)").size(),
+                     "store.scalar(Out, %k, %z)");
+    reject(overflow, "S3 plan_param wraps (2^61 + 1) * 8 to eight bytes");
+    reject(changed("u8,32", "u8,18446744073709551617"), "S3 region extent overflow is used as a length of one");
+    auto missing = changed("u8,32", "u8,Missing");
+    missing.insert(missing.find("  ensures"), "  req arena.reserve_va(Out, max_bytes = 32, align = 8)\n");
+    reject(missing, "S3 reserve_va accepts an undeclared capacity parameter");
+    reject("@fn use(A:region<u8,64>) -> u64 {\n  proof.stack_bound(64)\n  wave.return(1)\n}\n" +
+           program("none", "%v:u64 = call.direct(use, Out)\n  wave.return(%v)"),
+           "S3 call.direct accepts a 32-element region for a 64-element parameter");
+    reject("@fn f() -> u64 {\n  proof.stack_bound(64)\n  wave.return(1)\n}\n" +
+           program("none", "%v:u64 = call.direct(4294967297)\n  wave.return(%v)"),
+           "S3 call.direct accepts an integer in place of a declared function name");
+    reject(lib + program("none", "%v:u64 = const.len(8589934592)\n  wave.return(%v)"),
+           "S3 const.len accepts an integer in place of a constant table name");
+    reject("@fn f() -> u64 {\n  proof.stack_bound(64)\n  %v:u64 = call.direct(f)\n  wave.return(%v)\n}\n" + ok,
+           "S3 recursion diagnostic", 5);
+    reject("@fn f(x:u64) -> u64 {\n  proof.stack_bound(64)\n  wave.return(x)\n}\n" +
+           program("none", "%v:u64 = call.direct(f)\n  wave.return(%v)"), "S3 missing call argument", 5);
+    reject("@const bytes T = hex(01)\n" + program("none", "%x:u64 = const.load<u64>(T, %z)\n  wave.return(%x)"),
+           "S3 incomplete table element", 5);
+    reject(lib + lib + ok, "S3 duplicate constant name", 5);
+    std::string chain;
+    for (int i = 0; i <= 16; ++i) {
+        chain += std::format("@fn f{}() -> u64 {{\n  proof.stack_bound(64)\n  %v:u64 = {}\n  wave.return(%v)\n}}\n",
+                             i, i ? std::format("call.direct(f{})", i - 1) : "const.u64(1)");
+    }
+    reject(chain + program("none", "%r:u64 = call.direct(f16)\n  wave.return(%r)"), "S3 call depth over 16", 5);
+    std::string slots;
+    for (int i = 0; i < 481; ++i) slots += std::format("%v{}:u64 = const.u64(1)\n  ", i);
+    reject(program("none", slots + "wave.return(%z)"), "S3 spill slot capacity", 7);
+    // Stay below both the source limit and the per-function slot limit.
+    // Each checked division expands into 39 bytes of code.
+    std::string body, large;
+    for (int i = 0; i < 450; ++i) body += std::format("%v{}:u64=udiv.checked(1,2,3)\n", i);
+    for (int i = 0; i < 32; ++i)
+        large += std::format("@fn large{}() -> u64 {{\n{}wave.return(1)\n}}\n", i, body);
+    reject(large + ok, "S3 image overflow must report capacity and preserve the destination", 7);
+    reject("@const bytes 123 = hex(01)\n" + ok, "S3 const_line accepts a numeric table name");
+    reject("@const bytes T = hex(01) junk\n" + ok, "S3 const_line ignores trailing tokens");
+    reject(changed("@unit qa_s1\n", ""), "S3 missing @unit accepted");
+    reject("@unit duplicate\n" + ok, "S3 duplicate @unit accepted");
+    reject("@axiom spec() -> u64 {\n}\n" + ok, "S3 zero-param @axiom does not count against duplicate detection");
+    reject("@cap.grant(args)\n" + ok, "S3 duplicate @cap.grant silently replaces the previous mask");
+    reject(program("none, stdio", "wave.return(%z)"), "S3 none combined with a real grant");
+    reject(program("args args", "wave.return(%z)"), "S3 grant list missing comma");
+    reject(program("args, args", "wave.return(%z)"), "S3 duplicate capability in grant list");
+    reject(program("args", "%argc:u64 = cap.args_count(1)\n  wave.return(%argc)"), "S3 cap.args_count ignores extra argument");
+    reject(program("clock", "%ns:u64 = cap.clock_ns\n  wave.return(%ns)"), "S3 cap.clock_ns accepts missing parentheses");
+    bad("%x:u64 = const.u64(1) junk", "S3 statement ignores trailing tokens");
+    bad("%x:u64 = const.u64(-1)", "S3 unsigned literal accepts a minus sign");
+    bad("%x:i8 = const.i8(18446744073709551615)", "S3 oversized positive signed literal wraps to -1");
+    bad("%x:u8 = const.u8(01)", "S3 noncanonical leading zero in decimal literal");
+    bad("%x:bool = const.bool(1)", "S3 const.bool accepts numeric literal instead of true or false");
+    bad("%x:u64 = const.u64(%z)", "S3 const.u64 accepts nonliteral operand");
+    bad("%x:u8 = cast.zext<u8>(%z)", "S3 cast.zext narrows a u64");
+    bad("%a:u8 = const.u8(1)\n  %x:u64 = cast.trunc<u64>(%a)", "S3 cast.trunc widens a u8");
+    bad("%a:bool = const.bool(true)\n  %x:i64 = cast.sext<i64>(%a)", "S3 cast.sext accepts bool");
+    bad("%x:bool = iadd(true, true)", "S3 integer arithmetic accepts bool");
+    bad("%x:i32 = udiv.checked(8, 2, 0)", "S3 unsigned checked division accepts signed type");
+    bad("%x:u8 = urem.checked(8, 3, 0)", "S3 checked remainder accepts unsupported width");
+    bad("%x:u8 = bit.shl(1, 8)", "S3 literal shift count equal to width is silently masked");
+    bad("%x:u64 = bit.shr(1, -1)", "S3 negative literal shift count is silently masked");
+    bad("wave.yield()", "S3 wave.yield outside a structured block");
+    bad("wave.return(%z)", "S3 duplicate wave.return accepted");
+    bad("wave.if (false) {\n    %local:u64 = const.u64(7)\n  }\n  %x:u64 = iadd(%local, 1)",
+        "S3 branch-local SSA value escapes its scope");
+    bad("wave.if (true) -> (%r:u64) {\n    wave.yield(%r)\n  }\n  wave.else {\n    wave.yield(%z)\n  }",
+        "S3 branch can read its own uninitialized result");
+    bad("wave.if (true) -> (%r:u64) {\n    wave.yield(%z)\n    wave.yield(%z)\n  }\n  wave.else {\n    wave.yield(%z)\n  }",
+        "S3 multiple yields in a single arm");
+    bad("wave.switch (%z) {\n    wave.case 0 {\n    }\n    wave.case 0 {\n    }\n    wave.default {\n    }\n  }",
+        "S3 duplicate switch case");
+    bad("%x:u8 = const.u8(1)\n  wave.switch (%x) {\n    wave.case 256 {\n    }\n    wave.default {\n    }\n  }",
+        "S3 switch case outside selector width");
+    bad("wave.for %j = 0 to 1 step 1 iter(%i:u8 = 300) -> (%r) {\n    wave.yield(%i)\n  }",
+        "S3 typed loop initializer out of range");
+    bad("%x:u8 = const.u8(1)\n  wave.for %j = 0 to %x step 1 {\n  }", "S3 wave.for accepts non-u64 bound");
+    bad("wave.while iter(%i = %z) -> (%r) {\n    proof.terminates(max_steps = 2)\n    wave.yield(%i)\n  }",
+        "S3 wave.while with no wave.cond");
+    for (unsigned limit : {0u, 16777217u})
+        bad(std::format("wave.while iter(%i = %z) -> (%r) {{\n    proof.terminates(max_steps = {})\n"
+                        "    %go:bool = cmp.eq(%i, 0)\n    wave.cond(%go)\n    wave.yield(%i)\n  }}", limit),
+            limit ? "S3 max_steps exceeds 2^24" : "S3 zero max_steps accepted");
+    runs(program("none", R"(%x:i8 = const.i8(-1)
+  wave.switch (%x) -> (%r:u64) {
+    wave.case -1 {
+      wave.yield(17)
+    }
+    wave.default {
+      wave.yield(42)
+    }
+  }
+  wave.return(%r))"), 17, "S3 signed switch rejects a negative case");
+    runs(program("none", R"(wave.switch (%z) {
+    wave.case 0 {
+      store.scalar(Out, 0, 7)
+    }
+  }
+  %x:u8 = load.scalar<u8>(Out, 0)
+  %r:u64 = cast.zext<u64>(%x)
+  wave.return(%r))"), 7, "S3 no-result switch wrongly requires a default");
+    // Stage 0's scalar index grammar allows u8..u64. Test its proof and
+    // the self-hosted compiler separately so neither masks the other.
+    const auto narrow = program("none", "%i:u8 = const.u8(1)\n  store.scalar(Out, %i, 7)\n  %v:u8 = load.scalar<u8>(Out, %i)\n"
+                                        "  %r:u64 = cast.zext<u64>(%v)\n  wave.return(%r)");
+    const auto ir = parse(narrow);
+    const auto code = require(compile_unit(ir)).code;
+    const auto cert = certify_unit(ir, code);
+    expect(cert.verified && verify_tier2_smt(ir, code, cert).pass,
+           "S3 Stage 0 Tier 2 rejects u8 index 1 in Out[32] accepted by its scalar index grammar");
+    runs(narrow, 7, "S3 load/store.scalar reject a valid unsigned narrow index");
+}
+
 bool review_checks(const Example& dot, const Example& filter, std::span<const Example> lowerings, const WaveSuite& w,
                    const GemmFixture& gemm, const SiliconPhysicsProfile& profile, const AotFixture& nt, const Phase21& phase21,
                    const Phase22& phase22, const StdlibKernels& phase23, const Phase24& phase24, const s1::Examples& standalone,
-                   const s1::Entry& table, std::string_view bench) {
+                   const s1::Entry& table, std::string_view bench, const fs::path& bootstrap_dir) {
     unsigned failures = 0, checks = 0;
     auto expect = [&](bool ok, const char* what) {
         ++checks;
@@ -7526,6 +8219,10 @@ bool review_checks(const Example& dot, const Example& filter, std::span<const Ex
     review_phase_s2(table, phase21, nt, expect);
     const unsigned failed_s2 = failures - failed_before_s2;
     std::printf("[review] Phase S2: %u passed, %u failed\n", checks - before_s2 - failed_s2, failed_s2);
+    const unsigned before_s3 = checks, failed_before_s3 = failures;
+    review_phase_s3(bootstrap_dir, expect);
+    const unsigned failed_s3 = failures - failed_before_s3;
+    std::printf("[review] Phase S3: %u passed, %u failed\n", checks - before_s3 - failed_s3, failed_s3);
     std::printf("[review] total: %u passed, %u failed\n", checks - failures, failures);
     return failures == 0;
 }
@@ -7559,44 +8256,44 @@ int main(int argc, char** argv) {
         test_codec(dot);
         for (const Example& f : filters) test_codec(f);
         test_bad_binary();
-        std::puts("[1/33] PASS  IR codec, Merkle roots, SHA-256 and 4096 guarded decoder inputs");
+        std::puts("[1/34] PASS  IR codec, Merkle roots, SHA-256 and 4096 guarded decoder inputs");
         test_bad_code();
         test_decoder_buffers();
         const ExecutableUnit dot_unit = test_unit(dot);
         std::vector<ExecutableUnit> filter_units;
         for (const Example& f : filters) filter_units.push_back(test_unit(f));
-        std::puts("[2/33] PASS  validators, certificates, RX mappings and 8192 guarded decoder inputs (4 filter lowerings)");
+        std::puts("[2/34] PASS  validators, certificates, RX mappings and 8192 guarded decoder inputs (4 filter lowerings)");
         for (const auto& u : filter_units) test_guard_pages(Kernels{dot_unit, u});
-        std::puts("[3/33] PASS  PAGE_NOACCESS, canaries, 510 vector and tail masks, FFI gates");
+        std::puts("[3/34] PASS  PAGE_NOACCESS, canaries, 510 vector and tail masks, FFI gates");
         for (const auto& u : filter_units) test_ieee(Kernels{dot_unit, u});
-        std::puts("[4/33] PASS  IEEE-754, condition-scaled dot bounds and bit-exact stable filtering");
+        std::puts("[4/34] PASS  IEEE-754, condition-scaled dot bounds and bit-exact stable filtering");
         for (const auto& u : filter_units) test_abi(Kernels{dot_unit, u});
-        std::puts("[5/33] PASS  Win64 nonvolatile registers and MXCSR (every AOT regime entry)");
+        std::puts("[5/34] PASS  Win64 nonvolatile registers and MXCSR (every AOT regime entry)");
         static constexpr const char* kNames[] = {"aot_default", "v01", "c1", "a1"};
         for (size_t i = 0; i < filter_units.size(); ++i) test_regime_boundaries(filter_units[i], kNames[i]);
-        std::puts("[6/33] PASS  AOT regime boundaries: 15 N x out%64 in {0,32} x 6 selectivity patterns, PAGE_NOACCESS");
+        std::puts("[6/34] PASS  AOT regime boundaries: 15 N x out%64 in {0,32} x 6 selectivity patterns, PAGE_NOACCESS");
         test_vsib();
         const WaveSuite wave;
-        std::puts("[7/33] PASS  VSIB, four @wave examples, TCB, hybrid verification and RX loading");
+        std::puts("[7/34] PASS  VSIB, four @wave examples, TCB, hybrid verification and RX loading");
         test_wave_dense(wave);
-        std::puts("[8/33] PASS  dense @wave kernels, guard pages, IEEE-754, FFI, Win64 registers and MXCSR");
+        std::puts("[8/34] PASS  dense @wave kernels, guard pages, IEEE-754, FFI, Win64 registers and MXCSR");
         test_spmv(wave.spmv.unit);
-        std::puts("[9/33] PASS  sealed CSR, guarded SpMV rows 0..35, accuracy, immutability and ABI");
+        std::puts("[9/34] PASS  sealed CSR, guarded SpMV rows 0..35, accuracy, immutability and ABI");
         test_sat_bv();
         test_hybrid_rejections(wave);
-        std::puts("[10/33] PASS  SAT models, pigeonholes, BV proofs and counterexamples, Tier 1/2/3 rejections");
+        std::puts("[10/34] PASS  SAT models, pigeonholes, BV proofs and counterexamples, Tier 1/2/3 rejections");
         test_cache(wave);
-        std::puts("[11/33] PASS  proof cache reload, corruption recovery and LRU quota");
+        std::puts("[11/34] PASS  proof cache reload, corruption recovery and LRU quota");
         const GemmFixture gemm;
         test_frame_grammar();
         test_frame_binding(gemm);
         test_probe_abi();
-        std::puts("[12/33] PASS  abi.spill_frame, certificate and cache binding, three Win64 probe ABIs");
+        std::puts("[12/34] PASS  abi.spill_frame, certificate and cache binding, three Win64 probe ABIs");
         check_gemm_grid(gemm.unit);
         test_gemm_gates(gemm.unit);
         test_gemm_hybrid(gemm);
         const auto profile = test_silicon(gemm);
-        std::puts("[13/33] PASS  guarded GEMM, hybrid mutations, silicon probes and superopt winner");
+        std::puts("[13/34] PASS  guarded GEMM, hybrid mutations, silicon probes and superopt winner");
         const AotFixture nt;
         test_nt_exits();
         test_nt_axpy(nt.unit);
@@ -7607,62 +8304,65 @@ int main(int argc, char** argv) {
             test_mt_gemm(*pool, gemm.unit);
             test_mt_spmv(*pool, wave.spmv.unit);
         }
-        std::puts("[14/33] PASS  AOT NT exits, cache v4, guarded AXPY, SPSC, P-cores, GEMM and CSR partitions");
+        std::puts("[14/34] PASS  AOT NT exits, cache v4, guarded AXPY, SPSC, P-cores, GEMM and CSR partitions");
         test_arm_rejections();
         for (const auto* w : {&wave.axpy, &wave.clamp, &wave.dot, &wave.spmv})
             test_arm_unit(w->input, w->unit, dot.ir);
         test_arm_unit(dot, dot_unit, dot.ir);
         test_arm_unit(nt.input, nt.unit, dot.ir);
-        std::puts("[15/33] PASS  ARM64 TCB, AAPCS64, emulator guards and six native cross-ISA comparisons");
+        std::puts("[15/34] PASS  ARM64 TCB, AAPCS64, emulator guards and six native cross-ISA comparisons");
         for (const auto* e : {&dot, &wave.dot.input, &wave.spmv.input, &nt.input, &gemm.input}) test_projection(*e);
-        std::puts("[16/33] PASS  projector, three architectures, text, Markdown, JSON and unavailable GEMM");
+        std::puts("[16/34] PASS  projector, three architectures, text, Markdown, JSON and unavailable GEMM");
         const Phase21 p;
         test_types21(p.hash.input, p.dot.input);
         test_decoder21();
         test_gate21(p);
-        std::puts("[17/33] PASS  Phase 2.1 type layouts, decoder widths, division hazards and generic FFI ingress");
+        std::puts("[17/34] PASS  Phase 2.1 type layouts, decoder widths, division hazards and generic FFI ingress");
         test_examples21(p);
         test_ops21();
-        std::puts("[18/33] PASS  Phase 2.1 generic examples, cache, guard pages, numerical bounds and ABI");
+        std::puts("[18/34] PASS  Phase 2.1 generic examples, cache, guard pages, numerical bounds and ABI");
         test_projection21(p);
-        std::puts("[19/33] PASS  Phase 2.1 typed projections, JSON CLI and ARM64 unavailable reporting");
+        std::puts("[19/34] PASS  Phase 2.1 typed projections, JSON CLI and ARM64 unavailable reporting");
         const Phase22 q;
         test_contracts22(q);
-        std::puts("[20/33] PASS  Phase 2.2 IR, guarded division, call graphs, JOT-CERT/5 and JOT-CACHE/5");
+        std::puts("[20/34] PASS  Phase 2.2 IR, guarded division, call graphs, JOT-CERT/5 and JOT-CACHE/5");
         test_native22(q);
         test_ops22();
-        std::puts("[21/33] PASS  Phase 2.2 native control flow, checked arithmetic, spills, helpers and Win64 ABI");
+        std::puts("[21/34] PASS  Phase 2.2 native control flow, checked arithmetic, spills, helpers and Win64 ABI");
         test_hybrid22(q);
         test_projection22(q);
         const auto bench = test_bench22(q);
-        std::puts("[22/33] PASS  JOT-HYBRID/7 mutations, Phase 2.2 projections and benchmark JSON");
+        std::puts("[22/34] PASS  JOT-HYBRID/7 mutations, Phase 2.2 projections and benchmark JSON");
         const auto lib = require(StdlibKernels::build(std::filesystem::path(__FILE__).parent_path().parent_path() / "stdlib"));
         test_arena23(lib);
-        std::puts("[23/33] PASS  VA guards, growth, scope reclamation, contract authentication and FFI gates");
+        std::puts("[23/34] PASS  VA guards, growth, scope reclamation, contract authentication and FFI gates");
         test_native23(lib);
-        std::puts("[24/33] PASS  five certified RX stdlib containers, native edge cases and Win64 ABI");
+        std::puts("[24/34] PASS  five certified RX stdlib containers, native edge cases and Win64 ABI");
         test_audit23(lib, bench);
-        std::puts("[25/33] PASS  JOT-HYBRID/7 container mutations, audit projections and benchmark JSON");
+        std::puts("[25/34] PASS  JOT-HYBRID/7 container mutations, audit projections and benchmark JSON");
         const Phase24 caps;
         test_contract24(caps);
-        std::puts("[26/33] PASS  capability grants, sealed gates, JOT-CERT/6, JOT-CACHE/6, quotas and watchdog");
+        std::puts("[26/34] PASS  capability grants, sealed gates, JOT-CERT/6, JOT-CACHE/6, quotas and watchdog");
         test_native24(caps);
-        std::puts("[27/33] PASS  supervised WaveGeneric I/O, Newton cancellation and Win64 ABI");
+        std::puts("[27/34] PASS  supervised WaveGeneric I/O, Newton cancellation and Win64 ABI");
         test_audit24(caps, bench);
-        std::puts("[28/33] PASS  JOT-HYBRID/8 mutations, capability audit, jot run and benchmark JSON");
+        std::puts("[28/34] PASS  JOT-HYBRID/8 mutations, capability audit, jot run and benchmark JSON");
         test_aot25(p, q, lib, caps);
-        std::puts("[29/33] PASS  deterministic COFF/PE, ELF64, C/Rust bindings and five live native libraries");
+        std::puts("[29/34] PASS  deterministic COFF/PE, ELF64, C/Rust bindings and five live native libraries");
         test_arm25(dot, dot_unit, wave, nt, p, q, lib, caps);
-        std::puts("[30/33] PASS  20 ARM64 certificates, AAPCS64, emulator parity, frame and call rejections");
+        std::puts("[30/34] PASS  20 ARM64 certificates, AAPCS64, emulator parity, frame and call rejections");
         test_cli25(p, q, lib, caps, gemm, bench);
-        std::puts("[31/33] PASS  jot build, live ARM64 views and Phase 2.5 benchmark JSON");
+        std::puts("[31/34] PASS  jot build, live ARM64 views and Phase 2.5 benchmark JSON");
         const s1::Examples standalone;
         suite_phase_s1_standalone_executables(standalone, p, wave, bench);
-        std::puts("[32/33] PASS  standalone PE32+ and ELF64, gate sealing, CLI contracts and native child processes");
+        std::puts("[32/34] PASS  standalone PE32+ and ELF64, gate sealing, CLI contracts and native child processes");
         const s1::Entry table(s2::table_program());
         suite_phase_s2_self_hosting_extensions(table, bench);
-        std::puts("[33/33] PASS  imports, constant tables, six AOT formats, supervised and standalone CLI, 512 spans");
-        if (review && !review_checks(dot, filter, filters, wave, gemm, profile, nt, p, q, lib, caps, standalone, table, bench)) return 1;
+        std::puts("[33/34] PASS  imports, constant tables, six AOT formats, supervised and standalone CLI, 512 spans");
+        const TempCache bootstrap;
+        suite_phase_s3_self_hosted_bootstrap(bootstrap.path, bench);
+        std::puts("[34/34] PASS  self-hosted compiler, three-stage bootstrap, PE/ELF provenance and CLI parity");
+        if (review && !review_checks(dot, filter, filters, wave, gemm, profile, nt, p, q, lib, caps, standalone, table, bench, bootstrap.path)) return 1;
         return 0;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "FAIL  %s\n", e.what());
