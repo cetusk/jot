@@ -21,7 +21,7 @@ mkdir -p "${ROOT}/bin"
 
 build() {  # build <source> <exe>  (absolute source path: __FILE__-relative lookups work from any cwd)
     echo "[build] ${1#"${ROOT}/"} -> ${2#"${ROOT}/"}"
-    "${CXX}" "${FLAGS[@]}" "$1" -o "$2"
+    "${CXX}" "${FLAGS[@]}" "$1" -o "$2" -ldl
 }
 
 cd "${ROOT}"
