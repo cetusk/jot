@@ -50,11 +50,11 @@ C / C++ / Rust と同等の表現力・実用性を、UB・スタック破壊・
 
 ## Phase S1〜S4：脱 C++・スタンドアロン実行バイナリ ＆ Stage 1 セルフホスティング（進行中）
 C++23 製 Stage 0 処理系から脱却し、**`jot` 自身で書かれた独立ネイティブコンパイラ `jotc` による不動点ブートストラップ（`SHA-256(jotc2) == SHA-256(jotc3)`）** を確立したうえで、真のマルチコンパイラ比較へ進むトラックです。
-- **Phase S1（着手中）**：スタンドアロン実行バイナリ出力（`jot build --format pe-exe / elf-exe`）— [PHASE_S1_SPEC.md](PHASE_S1_SPEC.md)
+- **Phase S1（完了）**：スタンドアロン実行バイナリ出力（`jot build --format pe-exe / elf-exe`）— [PHASE_S1_SPEC.md](PHASE_S1_SPEC.md)
   - 外部リンカ・CRT/libc・LLVM ゼロで Windows PE32+ `.exe`（`kernel32.dll` 最小 IAT のみ）および Linux 静的 ELF64 `ET_EXEC`（直 `syscall`・libc ゼロ）を直接生成
-  - 検証済み本体コードは `no_syscall` / `no_indirect_branch` を維持し、封印 `__jot_cap_gate` + 極小 `_start`（`arena.reserve_va` 自動確保＋ガードページ）経由で `stdio` / `fs_read` / `fs_write` / `clock` / `args` を安全提供
-- **Phase S2**：セルフホスト向け言語＆TCB スケール拡張
-  - マルチファイル `@import`（決定論的合成・単一 Merkle ルート）、`.rodata` 静的バイトテーブル `@const`、CLI 向け `cap.args_count`・実行権限付き出力、`kMaxFunctionSpans` 上限引き上げ
+  - 検証済み本体コードは `no_syscall` / `no_indirect_branch` を維持し、封印 `__jot_cap_gate` + 極小 `_start`（`arena.reserve_va` 自動確保＋ガードページ）経由で `stdio` / `fs_read` / `fs_write` / `clock` / `args` を安全提供（32/32 スイート・398/398 Windows・397/397 Linux レビューチェック全通過）
+- **Phase S2（着手中）**：セルフホスト向け言語＆TCB スケール拡張 — [PHASE_S2_SPEC.md](PHASE_S2_SPEC.md)
+  - マルチファイル `@import`（決定論的合成・単一 Merkle ルート）、`.rodata` 静的バイトテーブル `@const`（`const.len` / 境界安全 `const.load<T>`）、CLI 向け `cap.args_count`・実行権限付き出力 `cap.fs_write_exec`、`kMaxFunctionSpans` 上限引き上げ（64 → 512）
 - **Phase S3**：純粋 `.jots` 製 Stage 1 コンパイラ `jotc` ＆ 3 段不動点ブートストラップ
   - `stage1/jotc.jots`（字句・構文解析 → IR/型検査 → `@wave` SSA x86-64 生成 → Minimal TCB コア検証 → 独立 PE/ELF 出力）を 100% `jot` で実装し、`jot0 → jotc1 → jotc2 → jotc3` で `SHA-256(jotc2) == SHA-256(jotc3)` を Windows / Linux 両方で実証
 - **Phase S4**：`jotc` への AVX2 / Opt-B 最適化移植 ＆ **真のセルフホスト対決ベンチマーク（Colab Xeon 上で `jotc` vs GCC / Clang / Rustc）**
