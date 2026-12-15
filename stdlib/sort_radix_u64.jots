@@ -1,0 +1,161 @@
+@unit sort_radix_u64
+@cap.grant(none)
+@axiom spec(N:u64, A:region_mut<u64,N>, Tmp:region_mut<u64,N>, Hist:region_mut<u64,256>) -> u64 {
+  fp.mode(strict_ieee, ftz_daz=off)
+  axiom.grounding(dim: A -> A, sort: A' == stable_sort_ascending(A) as multiset, pass: skip(p) when forall(i in 0..N: byte(A[i], p) == byte(A[0], p)), oracle: spec(0,A,Tmp,Hist) == 0)
+  req region.disjoint(A, Tmp)
+  req region.disjoint(A, Hist)
+  req region.disjoint(Tmp, Hist)
+  req proof.align(A, 8)
+  req proof.align(Tmp, 8)
+  req proof.align(Hist, 8)
+  req proof.size(N <= 65536)
+  req arena.reserve_va(A, max_bytes = 524288, align = 64)
+  req arena.reserve_va(Tmp, max_bytes = 524288, align = 64)
+  req arena.reserve_va(Hist, max_bytes = 2048, align = 64)
+  req proof.borrow(A, exclusive)
+  req proof.borrow(Tmp, exclusive)
+  req proof.borrow(Hist, exclusive)
+  ensures sorted_ascending(A'[0..N]) and permutation(A'[0..N], A[0..N]) and result == count(p in 0..8: exists(i in 0..N: ((A[i] xor A[0]) >> (8 * p)) & 255 != 0))
+  ensures writes(A, Tmp, Hist)
+}
+@topology topo(N, A, Tmp, Hist) {
+  tier.residency(A, l1_stream)
+  layout.synthesize(A, contiguous<align=64>)
+  core.pin(pcore, efficiency_class > 0)
+}
+@wave pipe<W=1>(N, A, Tmp, Hist) verifies_algebraic(spec) {
+  %z:u64 = const.u64(0)
+  %many:bool = cmp.gt(N, 1)
+  wave.if (%many) -> (%res:u64) {
+    proof.bounds(%z < N)
+    %a0:u64 = load.scalar<u64>(A, %z)
+    wave.for %d = 0 to N step 1 unroll(1) iter(%or0 = %z) -> (%diff) {
+      proof.terminates(steps = N)
+      proof.affine_bounds(%d < N)
+      %dx:u64 = load.scalar<u64>(A, %d)
+      %dy:u64 = bit.xor(%dx, %a0)
+      %or1:u64 = bit.or(%or0, %dy)
+      wave.yield(%or1)
+    }
+    wave.for %p = 0 to 8 step 1 unroll(1) iter(%np = %z) -> (%npf) {
+      proof.terminates(steps = 8)
+      proof.affine_bounds(%p < 8)
+      %s:u64 = bit.shl(%p, 3)
+      %ds:u64 = bit.shr(%diff, %s)
+      %dm:u64 = bit.and(%ds, 255)
+      %act:bool = cmp.ne(%dm, 0)
+      wave.if (%act) -> (%np1:u64) {
+        wave.for %e = 0 to 256 step 1 unroll(1) {
+          proof.terminates(steps = 256)
+          proof.affine_bounds(%e < 256)
+          store.scalar<u64>(Hist, %e, %z)
+        }
+        %par:u64 = bit.and(%np, 1)
+        %intmp:bool = cmp.ne(%par, 0)
+        wave.if (%intmp) {
+          wave.for %h1 = 0 to N step 1 unroll(1) {
+            proof.terminates(steps = N)
+            proof.affine_bounds(%h1 < N)
+            %hx1:u64 = load.scalar<u64>(Tmp, %h1)
+            %hs1:u64 = bit.shr(%hx1, %s)
+            %hb1:u64 = bit.and(%hs1, 255)
+            proof.bounds(%hb1 < 256)
+            %hc1:u64 = load.scalar<u64>(Hist, %hb1)
+            %hn1:u64 = iadd(%hc1, 1)
+            store.scalar<u64>(Hist, %hb1, %hn1)
+          }
+          wave.for %c1 = 0 to 256 step 1 unroll(1) iter(%run1 = %z) -> (%tot1) {
+            proof.terminates(steps = 256)
+            proof.affine_bounds(%c1 < 256)
+            %cnt1:u64 = load.scalar<u64>(Hist, %c1)
+            store.scalar<u64>(Hist, %c1, %run1)
+            %nx1:u64 = iadd(%run1, %cnt1)
+            wave.yield(%nx1)
+          }
+          wave.for %i1 = 0 to N step 1 unroll(1) {
+            proof.terminates(steps = N)
+            proof.affine_bounds(%i1 < N)
+            %x1:u64 = load.scalar<u64>(Tmp, %i1)
+            %xs1:u64 = bit.shr(%x1, %s)
+            %b1:u64 = bit.and(%xs1, 255)
+            proof.bounds(%b1 < 256)
+            %pos1:u64 = load.scalar<u64>(Hist, %b1)
+            %pn1:u64 = iadd(%pos1, 1)
+            store.scalar<u64>(Hist, %b1, %pn1)
+            %ok1:bool = cmp.lt(%pos1, N)
+            wave.if (%ok1) {
+              proof.bounds(%pos1 < N)
+              store.scalar<u64>(A, %pos1, %x1)
+            }
+          }
+        }
+        wave.else {
+          wave.for %h0 = 0 to N step 1 unroll(1) {
+            proof.terminates(steps = N)
+            proof.affine_bounds(%h0 < N)
+            %hx0:u64 = load.scalar<u64>(A, %h0)
+            %hs0:u64 = bit.shr(%hx0, %s)
+            %hb0:u64 = bit.and(%hs0, 255)
+            proof.bounds(%hb0 < 256)
+            %hc0:u64 = load.scalar<u64>(Hist, %hb0)
+            %hn0:u64 = iadd(%hc0, 1)
+            store.scalar<u64>(Hist, %hb0, %hn0)
+          }
+          wave.for %c0 = 0 to 256 step 1 unroll(1) iter(%run0 = %z) -> (%tot0) {
+            proof.terminates(steps = 256)
+            proof.affine_bounds(%c0 < 256)
+            %cnt0:u64 = load.scalar<u64>(Hist, %c0)
+            store.scalar<u64>(Hist, %c0, %run0)
+            %nx0:u64 = iadd(%run0, %cnt0)
+            wave.yield(%nx0)
+          }
+          wave.for %i0 = 0 to N step 1 unroll(1) {
+            proof.terminates(steps = N)
+            proof.affine_bounds(%i0 < N)
+            %x0:u64 = load.scalar<u64>(A, %i0)
+            %xs0:u64 = bit.shr(%x0, %s)
+            %b0:u64 = bit.and(%xs0, 255)
+            proof.bounds(%b0 < 256)
+            %pos0:u64 = load.scalar<u64>(Hist, %b0)
+            %pn0:u64 = iadd(%pos0, 1)
+            store.scalar<u64>(Hist, %b0, %pn0)
+            %ok0:bool = cmp.lt(%pos0, N)
+            wave.if (%ok0) {
+              proof.bounds(%pos0 < N)
+              store.scalar<u64>(Tmp, %pos0, %x0)
+            }
+          }
+        }
+        %npi:u64 = iadd(%np, 1)
+        wave.yield(%npi)
+      }
+      wave.else {
+        wave.yield(%np)
+      }
+      wave.yield(%np1)
+    }
+    %fpar:u64 = bit.and(%npf, 1)
+    %odd:bool = cmp.ne(%fpar, 0)
+    wave.if (%odd) {
+      wave.for %k = 0 to N step 1 unroll(1) {
+        proof.terminates(steps = N)
+        proof.affine_bounds(%k < N)
+        %kx:u64 = load.scalar<u64>(Tmp, %k)
+        store.scalar<u64>(A, %k, %kx)
+      }
+    }
+    wave.yield(%npf)
+  }
+  wave.else {
+    wave.yield(%z)
+  }
+  wave.return(%res)
+}
+@silicon[x86_64.avx2_golden_cove] lowers(pipe<W=1>) verifies_hybrid(spec) {
+  abi.reg_graph in(N=>rcx, A=>rdx, Tmp=>r8, ctx=>r9) out(result=>rax) clobber(rax, rcx, rdx, r8, r9, r10, r11, ymm0..ymm5) save(rbx, rsi, rdi, r12, r13, r14, r15) preserve(win64_nonvolatile)
+  abi.spill_frame(auto, max_scratch=256)
+  code.dsb_align(64)
+  uop.lower(wave_ssa)
+  proof.hazard_free(no_syscall, no_rowhammer, no_evex, no_indirect_branch, vzeroupper_before_ret, wx_cfi)
+}

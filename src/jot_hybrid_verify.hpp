@@ -88,7 +88,7 @@
 //       static call graph (depth, worst-case stack, per-@fn stack bounds == certificate), mirrored epilogues.
 //
 //   Phase 2.3 (schema JOT-HYBRID/7) -- ScopedVaArena containers: req arena.reserve_va / proof.borrow / proof.pow2,
-//   proof.bounds computed-index witnesses, nested wave.while and the five stdlib/*.jots units (see namespace hv::p23):
+//   proof.bounds computed-index witnesses, nested wave.while and the six stdlib/*.jots units (see namespace hv::p23):
 //     * Tier 1: preconditions == the Minimal TCB's IrContract, borrow modes == IR effects (helpers followed), arena
 //       reservations aligned as declared, bitmask indices exactly x & (P - 1) over a req proof.pow2 extent, a dominating
 //       proof.bounds witness per computed index, 24-byte HashSlot `lea` stride binding, an emulator differential over
@@ -199,13 +199,14 @@ inline constexpr std::string_view kHybridVerifierSchema =
     "/houdini-inv+halving-rank+budget+bounds(inlined)+de-guard+spill-slot+call-align-target"
     "/span-cfg+sese+step-budget+call-graph(depth,stack,fn-bound)+frame-mirror "
     "p23=contract-binding(tcb-ir)+borrow-effects+arena-align+pow2-mask-form+bounds-witness(dominating)+stride-lea(struct)"
-    "+emu-diff(capacity-classes,utf8)+container-iso(vec,str,hashmap,ringbuf,sort)+oracles(stl)"
+    "+emu-diff(capacity-classes,utf8)+container-iso(vec,str,hashmap,ringbuf,sort,radix)+oracles(stl)"
     "/pow2-lemma(non-vacuous)+bounds-witness(sat)+access-classes+arena-capacity+call-target(align64)"
     "/zero-trip-enum+bounded-tv+nested-budget(distinct,rearmed) "
     "p24=grant-binding+cap-subset+pure-isolation+cap-args(types,region_mut)+watchdog-exit+mc-binding(mov-ecx,cap_args,rdx-ctx,poll)"
     "+emu-diff(ref-host,trace,stdout,polls,trip)/cap-buffers(sat)+cap-mask(sat)+ctx-store(cap_args,flag-ro)+poll-deref"
     "/gate-span(24B,slot-ro)+gate-stack(+48B)+zt-host(fail,trip)+poll-in-ranked-loop+cancel-latency "
-    "opt-c1=byte-mask32(ir-interp,emu-vpcmpeqb-vpmovmskb-tzcnt)/window32(sat)+ctz-exact/witness(+31) report=bound(ir,code,cert)";
+    "opt-c1=byte-mask32(ir-interp,emu-vpcmpeqb-vpmovmskb-tzcnt)/window32(sat)+ctz-exact/witness(+31) "
+    "opt-c2=const-mask(form,sat)+radix-iso(alpha)+const-bound-reload+const-for-trips(p23) report=bound(ir,code,cert)";
 
 // Digest of a report's binding and contents (elapsed times are measurements, not proofs).
 inline Digest hybrid_report_digest(const HybridVerifyReport& r) {
@@ -8252,10 +8253,19 @@ inline void verify_tier3(const UnitModel& M, std::span<const XInst> X, TierRepor
                     } else {
                         const XInst& ld = X[reach];
                         const bool via_alias = ld.mem && ld.m.base >= 0 && ((ctx_alias >> ld.m.base) & 1u);
-                        invariant = ctx_reg >= 0 && !ld.vex && !ld.two_byte && ld.op == 0x8B && ld.W && ld.mem &&
-                                    (ld.m.base == ctx_reg || via_alias) && ld.m.index < 0 && ld.reg == b && defs_in_loop(L, ld.m.base).empty();
-                        bound = std::format("{} (reloaded from immutable {}+0x{:x}{} before the compare)", reg_name(b), ctx_name, ld.m.disp,
-                                            via_alias ? std::format(" through its prologue copy {}", reg_name(ld.m.base)) : std::string{});
+                        // or `mov r, imm`: the same constant on every iteration (a constant wave.for limit whose register the
+                        // body reuses; a 32-bit form zero-extends, B8+r and C7 /0 carry the decoded immediate)
+                        const bool mov_imm = !ld.vex && !ld.two_byte && !ld.mem && ld.has_imm && ld.opsize >= 32 &&
+                                             ((ld.op >= 0xB8 && ld.op <= 0xBF && ld.embedded == b) || (ld.op == 0xC7 && ld.rm == b));
+                        if (mov_imm) {
+                            invariant = true;
+                            bound = std::format("{} (= {}, re-materialized before the compare)", reg_name(b), ld.imm);
+                        } else {
+                            invariant = ctx_reg >= 0 && !ld.vex && !ld.two_byte && ld.op == 0x8B && ld.W && ld.mem &&
+                                        (ld.m.base == ctx_reg || via_alias) && ld.m.index < 0 && ld.reg == b && defs_in_loop(L, ld.m.base).empty();
+                            bound = std::format("{} (reloaded from immutable {}+0x{:x}{} before the compare)", reg_name(b), ctx_name, ld.m.disp,
+                                                via_alias ? std::format(" through its prologue copy {}", reg_name(ld.m.base)) : std::string{});
+                        }
                     }
                 }
                 if (!invariant) {
@@ -15175,8 +15185,9 @@ inline void tier3(const UnitModel& M, std::span<const XInst> X0, TierReport& R) 
     for (const UnitModel::Fn& f : M.fns) collect(f.dir->body, f.name + ".");
     std::ranges::sort(ir_budgets);
     std::ranges::sort(mc_budgets);
-    if (M.phase24() && ir_budgets != mc_budgets) {
-        // Phase 2.4 capability units: a constant-trip wave.for (e.g. the le64 byte-store loop `0 to 8 step 1`) may lower to a
+    if ((M.phase23() || M.phase24()) && ir_budgets != mc_budgets) {
+        // Phase 2.3 containers / Phase 2.4 capability units: a constant-trip wave.for (e.g. the le64 byte-store loop
+        // `0 to 8 step 1`, the 256-bucket histogram loops of the radix sort) may lower to a
         // countdown `mov r, K; ...; dec r; jnz` counter. Such counters are ranked as wave.for trips by the generic Tier 3; they
         // are matched (as a multiset) against the IR's constant wave.for trip counts and removed before the budget comparison.
         std::vector<uint64_t> for_trips;
@@ -15281,19 +15292,20 @@ inline void tier3(const UnitModel& M, std::span<const XInst> X0, TierReport& R) 
 
 // =====================================================================================
 // Phase 2.3 (schema JOT-HYBRID/7): dynamic-memory containers over ScopedVaArena (req arena.reserve_va / proof.borrow /
-// proof.pow2, proof.bounds computed-index witnesses, nested wave.while, the five stdlib/*.jots containers). Dedicated
+// proof.pow2, proof.bounds computed-index witnesses, nested wave.while, the six stdlib/*.jots containers). Dedicated
 // obligations on top of the generic and Phase 2.2 tiers, all re-derived from the IR, the code bytes and the TCB listing:
 //   Tier 1  contract binding (the @axiom preconditions == the Minimal TCB's own IrContract parse), borrow modes == IR
 //           effects (every written region borrowed exclusive, every exclusive borrow written, every region declared),
-//           arena reservations on exclusive regions aligned as declared, bitmask indices exactly x & (P - 1) over a
-//           req proof.pow2(P) extent P, a dominating proof.bounds witness for every computed index (offset-dominating
+//           arena reservations on exclusive regions aligned at least as declared, bitmask indices exactly x & (P - 1) over a
+//           req proof.pow2(P) extent P (or x & K, K < E, over a literal extent E), a dominating proof.bounds witness for every computed index (offset-dominating
 //           `B + k` forms), struct stride binding of every computed-index field access (`lea r, [x + x*(m-1)]` feeding a
 //           SIB scale s with m*s == sizeof(T), displacement == field offset), a differential binding of the whole buffer
 //           against the @wave / @fn interpreter over every capacity / dimension class (req proof.pow2 capacities, extents,
 //           modes, UTF-8 byte classes), and container contract isomorphisms: the ensures clauses must be exactly one of
-//           the five canonical container contracts, whose executable oracle (std::vector filter push, strict UTF-8 +
+//           the six canonical container contracts, whose executable oracle (std::vector filter push, strict UTF-8 +
 //           std::string_view::find, a std::unordered_map model with table-consistency, a std::deque ring model, a
-//           reference Shell sort with shift count) is evaluated on IR and machine runs over multi-batch scenarios.
+//           reference Shell sort with shift count, std::sort + the active byte lanes of an LSD radix sort) is evaluated on
+//           IR and machine runs over multi-batch scenarios.
 //   Tier 2  AIG + CDCL: pow2(P) => (x & (P - 1)) < P for all x (and its non-vacuity: refuted without pow2 and with the
 //           mask mutated to P or P + 1), every proof.bounds witness proven at its program point, every access classified
 //           (bitmask slot, guarded cursor, byte offset, gapped / difference index, induction) and proven in bounds, the
@@ -15378,6 +15390,7 @@ struct Access {
     std::string mask_param;   // bit.and(x, isub(P, 1)) -> P
     bool masked = false;      // defined by bit.and
     std::string mask_other;   // the bit.and operand that is not isub(P, 1) (for diagnostics)
+    std::optional<uint64_t> mask_lit;  // bit.and(x, K) with a literal K (and no isub(P, 1) operand)
 };
 inline void collect_accesses(const std::vector<Param>& params, const std::vector<Stmt>& top, const std::string& where,
                              std::vector<Access>& out) {
@@ -15432,6 +15445,7 @@ inline void collect_accesses(const std::vector<Param>& params, const std::vector
                                         A.mask_param = std::string(trim(m->second.args[0]));
                                     } else {
                                         A.mask_other = std::string(trim(it->second.args[k]));
+                                        if (const auto lit = p22::parse_lit(A.mask_other)) A.mask_lit = lit;
                                     }
                                 }
                             }
@@ -15731,8 +15745,8 @@ inline std::vector<uint8_t> utf8_long_text(Rng& g, size_t bytes, int kind) {
     return o;
 }
 
-// ---- the five canonical container contracts --------------------------------------------------------------------
-enum class Kind : uint8_t { None, Vec, Str, HashMap, RingBuf, Sort };
+// ---- the six canonical container contracts ---------------------------------------------------------------------
+enum class Kind : uint8_t { None, Vec, Str, HashMap, RingBuf, Sort, RadixSort };
 inline const char* kind_name(Kind k) {
     switch (k) {
         case Kind::Vec: return "Vec<u64> filtered push";
@@ -15740,6 +15754,7 @@ inline const char* kind_name(Kind k) {
         case Kind::HashMap: return "HashMap<u64,u64> batch";
         case Kind::RingBuf: return "RingBuf<u64> batch";
         case Kind::Sort: return "in-place Shell sort";
+        case Kind::RadixSort: return "LSD radix sort";
         default: return "none";
     }
 }
@@ -15787,6 +15802,12 @@ inline const std::vector<ContractShape>& contract_shapes() {
          {"sorted_ascending($1'[0..$0]) and permutation($1'[0..$0], $1[0..$0]) and result == shift_count(shell_sort($1, gaps = $0 >> 1, $0 >> "
           "2, .., 1))",
           "writes($1)"}},
+        {Kind::RadixSort,
+         {"u64", "region_mut<u64,$0>", "region_mut<u64,$0>", "region_mut<u64,256>"},
+         {},
+         {"sorted_ascending($1'[0..$0]) and permutation($1'[0..$0], $1[0..$0]) and result == count(p in 0..8: exists(i in 0..$0: "
+          "(($1[i] xor $1[0]) >> (8 * p)) & 255 != 0))",
+          "writes($1, $2, $3)"}},
     };
     return k;
 }
@@ -15806,7 +15827,7 @@ inline std::string subst(std::string_view t, const UnitModel& M, std::string_vie
     }
     return o;
 }
-// The container contract this unit states (Kind::None when its ensures clauses are none of the canonical five).
+// The container contract this unit states (Kind::None when its ensures clauses are none of the canonical six).
 inline Kind recognize(const UnitModel& M, std::string& why) {
     for (const ContractShape& C : contract_shapes()) {
         if (M.params.size() != C.types.size() || M.ensures.size() != C.ensures.size() || M.ret_type != "u64") continue;
@@ -16181,6 +16202,60 @@ public:
         }
     }
 
+    void radix_sort(Rng& g) {
+        static constexpr uint64_t kNs[] = {0, 1, 2, 3, 4, 5, 7, 8, 9, 16, 17, 33, 64, 100, 255, 256, 257, 513, 1024};
+        for (uint64_t n : kNs) {
+            if (auto b = p22::size_bound_of(M_, M_.params[0].name); b && n > *b) continue;
+            for (int mode = 0; mode < (n > 300 ? 3 : 18) && !failed; ++mode) {
+                Inputs in;
+                in.argv.assign(M_.params.size(), 0);
+                in.argv[0] = n;
+                std::string why;
+                if (!shape_regions(M_, in, why)) return bad("RadixSort", why);
+                RegionBuf& a = in.regs[size_t(in.region_of[1])];
+                // the scratch regions hold garbage on entry: the result may not depend on it
+                for (size_t k : {2, 3}) {
+                    for (uint8_t& b : in.regs[size_t(in.region_of[k])].bytes) b = uint8_t(g.next());
+                }
+                std::vector<uint64_t> v(n);
+                const uint64_t base = g.next();
+                for (uint64_t i = 0; i < n; ++i) {
+                    switch (mode) {
+                        case 0: v[i] = g.next(); break;
+                        case 1: v[i] = g.next() >> 32; break;                     // passes 4..7 skipped
+                        case 2: v[i] = g.below(4) << (8 * (n % 8)); break;         // one lane, many duplicates
+                        case 3: v[i] = i; break;
+                        case 4: v[i] = n - i; break;
+                        case 5: v[i] = base; break;                               // every pass skipped
+                        case 6: v[i] = g.next() >> 48; break;
+                        case 7: v[i] = g.next() & 0xFF00FF0000FF00FFull; break;   // interleaved active / skipped lanes
+                        case 8: v[i] = base ^ (g.below(2) << 63); break;
+                        case 9: v[i] = p22::special_int(g, 64, false); break;
+                        default: v[i] = (base & ~(uint64_t(255) << (8 * (mode - 10)))) | (g.below(256) << (8 * (mode - 10))); break;
+                    }
+                    wr64(a, size_t(8 * i), v[i]);
+                }
+                const std::string what = std::format("RadixSort N {} data class {}", n, mode);
+                auto I = both(in, g, what);
+                if (!I) return;
+                uint64_t lanes = 0;  // reference result: the byte lanes in which at least two keys differ
+                for (int p = 0; p < 8; ++p) {
+                    lanes += std::ranges::any_of(v, [&](uint64_t x) { return uint8_t(x >> (8 * p)) != uint8_t(v[0] >> (8 * p)); });
+                }
+                std::ranges::sort(v);
+                const RegionBuf& a1 = I->regs[size_t(in.region_of[1])];
+                for (uint64_t i = 0; i < n; ++i) {
+                    if (!check(rd64(a1, size_t(8 * i)) == v[i], what,
+                               std::format("A'[{}] = {} != std::sort {}", i, rd64(a1, size_t(8 * i)), v[i]))) {
+                        return;
+                    }
+                }
+                if (!check(I->ret == lanes, what, std::format("result {} != {} byte lanes with differing keys", I->ret, lanes))) return;
+                ++S_.runs;
+            }
+        }
+    }
+
 private:
     const UnitModel& M_;
     std::span<const XInst> A_;
@@ -16431,6 +16506,124 @@ inline void sort_structure(const UnitModel& M, TierReport& R) {
     }
 }
 
+// ---- LSD radix sort: the whole @wave body pinned for EVERY N <= the req proof.size bound ----------------------------
+// The finite oracle samples N <= 1024 only. The body must therefore equal the reference program below statement by
+// statement, up to a bijective renaming of SSA values and the parameter names ($k = parameter k). proof.* witnesses are
+// left out (Tier 2 proves them on the unit itself) and so is the unroll factor (Tier 1 / 3 bind the machine code to the
+// @wave semantics). Why the reference program meets its contract for every N:
+//   * N <= 1: A is sorted, no lane differs, the result is 0.
+//   * %diff = OR over i of (A[i] xor A[0]): byte p of %diff is 0 iff all keys agree in byte p. A pass over such a lane is
+//     the identity permutation, so it is skipped, and the count of executed passes is the contract's result.
+//   * An executed pass zeroes all 256 counters, counts the N bucket bytes of SRC and replaces the counters by their
+//     exclusive prefix sums: the buckets own disjoint ranges that partition [0, N). The scatter takes the keys in order
+//     and post-increments the bucket cursor, so %pos runs over [0, N) exactly once (the `%pos < N` guard, which Tier 2
+//     needs to bound the store without this counting argument, never skips a key) and the pass is a stable sort by byte p.
+//   * %np counts the executed passes, its parity names the buffer that holds the keys (even: A, odd: Tmp); by induction on
+//     p the keys are sorted by their low 8 * (p + 1) bits. After p = 7 an odd parity copies Tmp back: A is sorted.
+inline constexpr std::string_view kRadixReference[] = {
+    "%z:u64 = const.u64(0)", "%many:bool = cmp.gt($0, 1)", "wave.if (%many) -> (%res:u64)", "{",
+    "%a0:u64 = load.scalar<u64>($1, %z)",
+    "wave.for %d = 0 to $0 step 1 iter(%or0 = %z) -> (%diff)", "{",
+    "%dx:u64 = load.scalar<u64>($1, %d)", "%dy:u64 = bit.xor(%dx, %a0)", "%or1:u64 = bit.or(%or0, %dy)", "wave.yield(%or1)", "}",
+    "wave.for %p = 0 to 8 step 1 iter(%np = %z) -> (%npf)", "{",
+    "%s:u64 = bit.shl(%p, 3)", "%ds:u64 = bit.shr(%diff, %s)", "%dm:u64 = bit.and(%ds, 255)", "%act:bool = cmp.ne(%dm, 0)",
+    "wave.if (%act) -> (%np1:u64)", "{",
+    "wave.for %e = 0 to 256 step 1", "{", "store.scalar<u64>($3, %e, %z)", "}",
+    "%par:u64 = bit.and(%np, 1)", "%intmp:bool = cmp.ne(%par, 0)",
+    "wave.if (%intmp)", "{", "@pass($2, $1)", "}", "wave.else", "{", "@pass($1, $2)", "}",
+    "%npi:u64 = iadd(%np, 1)", "wave.yield(%npi)", "}", "wave.else", "{", "wave.yield(%np)", "}",
+    "wave.yield(%np1)", "}",
+    "%fpar:u64 = bit.and(%npf, 1)", "%odd:bool = cmp.ne(%fpar, 0)",
+    "wave.if (%odd)", "{", "wave.for %k = 0 to $0 step 1", "{",
+    "%kx:u64 = load.scalar<u64>($2, %k)", "store.scalar<u64>($1, %k, %kx)", "}", "}",
+    "wave.yield(%npf)", "}", "wave.else", "{", "wave.yield(%z)", "}", "wave.return(%res)"};
+// One counting pass, instantiated as @pass(SRC, DST); '#' tags its SSA values with the instance.
+inline constexpr std::string_view kRadixPass[] = {
+    "wave.for %h# = 0 to $0 step 1", "{",
+    "%hx#:u64 = load.scalar<u64>(@SRC, %h#)", "%hs#:u64 = bit.shr(%hx#, %s)", "%hb#:u64 = bit.and(%hs#, 255)",
+    "%hc#:u64 = load.scalar<u64>($3, %hb#)", "%hn#:u64 = iadd(%hc#, 1)", "store.scalar<u64>($3, %hb#, %hn#)", "}",
+    "wave.for %c# = 0 to 256 step 1 iter(%run# = %z) -> (%tot#)", "{",
+    "%cnt#:u64 = load.scalar<u64>($3, %c#)", "store.scalar<u64>($3, %c#, %run#)", "%nx#:u64 = iadd(%run#, %cnt#)", "wave.yield(%nx#)", "}",
+    "wave.for %i# = 0 to $0 step 1", "{",
+    "%x#:u64 = load.scalar<u64>(@SRC, %i#)", "%xs#:u64 = bit.shr(%x#, %s)", "%b#:u64 = bit.and(%xs#, 255)",
+    "%pos#:u64 = load.scalar<u64>($3, %b#)", "%pn#:u64 = iadd(%pos#, 1)", "store.scalar<u64>($3, %b#, %pn#)",
+    "%ok#:bool = cmp.lt(%pos#, $0)", "wave.if (%ok#)", "{", "store.scalar<u64>(@DST, %pos#, %x#)", "}", "}"};
+
+inline void radix_structure(const UnitModel& M, TierReport& R) {
+    auto bad = [&](const std::string& where, const std::string& msg) { fail(R, "tier1.p23_radix_program", where, msg); };
+    const auto nmax = M.params.empty() ? std::nullopt : p22::size_bound_of(M, M.params[0].name);
+    if (M.params.size() != 4 || !M.wave) return bad("@wave", "no (N, A, Tmp, Hist) signature / @wave body");
+    if (!nmax) return bad("@axiom", std::format("the radix sort needs a req proof.size({} <= ..) bound", M.params[0].name));
+    auto replace_all = [](std::string t, std::string_view from, std::string_view to) {
+        for (size_t p = t.find(from); p != std::string::npos; p = t.find(from, p + to.size())) t.replace(p, from.size(), to);
+        return t;
+    };
+    std::vector<std::string> ref;
+    int pass = 0;
+    for (std::string_view l : kRadixReference) {
+        if (!l.starts_with("@pass(")) {
+            ref.push_back(subst(l, M, ""));
+            continue;
+        }
+        const std::string tag = std::to_string(pass++);
+        for (std::string_view q : kRadixPass) {
+            std::string t = replace_all(std::string(q), "#", tag);
+            t = replace_all(replace_all(std::move(t), "@SRC", l.substr(6, 2)), "@DST", l.substr(10, 2));
+            ref.push_back(subst(t, M, ""));
+        }
+    }
+    std::vector<std::string> have;
+    std::function<void(const std::vector<Stmt>&)> flat = [&](const std::vector<Stmt>& b) {
+        for (const Stmt& s : b) {
+            if (s.head.starts_with("proof.")) continue;
+            std::string h = p22::norm_ws(s.head);
+            if (const size_t u = h.find(" unroll("); h.starts_with("wave.for ") && u != std::string::npos) {
+                h.erase(u, h.find(')', u) + 1 - u);
+            }
+            have.push_back(std::move(h));
+            if (s.has_block) {
+                have.emplace_back("{");
+                flat(s.body);
+                have.emplace_back("}");
+            }
+        }
+    };
+    flat(M.wave->body);
+    // equality up to a bijection of the %names
+    std::map<std::string, std::string, std::less<>> fwd, rev;
+    auto same = [&](std::string_view a, std::string_view b) {
+        auto name = [](std::string_view t, size_t i) {
+            size_t e = i + 1;
+            while (e < t.size() && (std::isalnum(static_cast<unsigned char>(t[e])) || t[e] == '_')) ++e;
+            return t.substr(i, e - i);
+        };
+        size_t i = 0, j = 0;
+        while (i < a.size() && j < b.size()) {
+            if (a[i] != b[j]) return false;
+            if (a[i] != '%') {
+                ++i, ++j;
+                continue;
+            }
+            const std::string_view x = name(a, i), y = name(b, j);
+            if (fwd.emplace(x, y).first->second != y || rev.emplace(y, x).first->second != x) return false;
+            i += x.size(), j += y.size();
+        }
+        return i == a.size() && j == b.size();
+    };
+    for (size_t k = 0; k < std::max(ref.size(), have.size()); ++k) {
+        const std::string h = k < have.size() ? have[k] : "end of body", r = k < ref.size() ? p22::norm_ws(ref[k]) : "end of body";
+        if (k >= have.size() || k >= ref.size() || !same(h, r)) {
+            return bad(std::format("'{}'", h), std::format("the @wave body is not the reference LSD radix sort (expected '{}' up to SSA names)", r));
+        }
+    }
+    R.proofs.push_back(std::format("LSD radix sort program (every {} <= {}): the @wave body is the reference 8-bit LSD radix sort up to SSA names "
+                                   "({} statements: key-difference scan, 8 byte lanes with constant-lane skip, zero / count / exclusive prefix sum / "
+                                   "stable scatter per active lane, {} <-> {} ping-pong by pass parity, odd-parity copy-back)",
+                                   M.params[0].name, *nmax, size_t(std::ranges::count_if(have, [](const std::string& t) { return t != "{" && t != "}"; })),
+                                   M.params[1].name, M.params[2].name));
+    ++R.obligations;
+}
+
 // ---- Tier 1 ------------------------------------------------------------------------------------------------------
 inline void tier1_contracts(const UnitModel& M, TierReport& R, const std::vector<Access>& acc) {
     const size_t before = R.diagnostics.size();
@@ -16479,16 +16672,27 @@ inline void tier1_contracts(const UnitModel& M, TierReport& R, const std::vector
         for (const IrContract::IrParamSpec& ps : C.params) {
             if (ps.name == a.region && ps.req_align > 1) al = ps.req_align;
         }
-        if (!al || *al != a.align) {
+        // the gate enforces both (address % A == 0 and % proof.align == 0): the reservation may be aligned more strictly
+        // than the accesses need, never less
+        if (!al || a.align % *al != 0) {
             fail(R, "tier1.p23_arena", a.region, std::format("arena align = {} but req proof.align({}, {})", a.align, a.region, al ? std::to_string(*al) : "absent"));
         }
     }
-    // (d) bitmask indices: exactly bit.and(x, isub(P, 1)) over a pow2 extent P
-    size_t masked = 0;
+    // (d) bitmask indices: exactly bit.and(x, isub(P, 1)) over a pow2 extent P, or bit.and(x, K) with a literal K below the
+    // literal extent of the region (x & K <= K < E for every x; Tier 2 proves it bit-precisely)
+    size_t masked = 0, const_masked = 0;
     std::set<std::string, std::less<>> used_pow2;
     for (const Access& x : acc) {
         if (!x.masked) continue;
-        if (x.mask_param.empty()) {
+        const auto lit_extent = p22::parse_lit(x.extent);
+        if (x.mask_param.empty() && x.mask_lit && lit_extent) {
+            if (*x.mask_lit < *lit_extent) {
+                ++const_masked;
+            } else {
+                fail(R, "tier1.p23_mask", x.head, std::format("constant bitmask index {} = x & {} reaches past the {} elements of {}", x.index,
+                                                              *x.mask_lit, *lit_extent, x.region));
+            }
+        } else if (x.mask_param.empty()) {
             fail(R, "tier1.p23_mask", x.head, std::format("bitmask index {} is not x & (P - 1) (mask operand '{}')", x.index, x.mask_other));
         } else if (!M.is_pow2_param(x.mask_param)) {
             fail(R, "tier1.p23_mask", x.head, std::format("bitmask index {} wraps by {} - 1 without req proof.pow2({})", x.index, x.mask_param, x.mask_param));
@@ -16515,8 +16719,8 @@ inline void tier1_contracts(const UnitModel& M, TierReport& R, const std::vector
         for (const auto& a : M.arena) arenas += std::format("{}{}<= {} B align {}", arenas.empty() ? "" : ", ", a.region, a.max_bytes, a.align);
         R.proofs.push_back(std::format("Phase 2.3 contract binding: arena / borrow / pow2 preconditions == the Minimal TCB's IrContract; borrow modes "
                                        "== IR effects ({} exclusive regions written, {} shared regions only read, helpers followed through "
-                                       "call.direct); arena reservations [{}] on exclusive regions aligned as req proof.align; {} bitmask "
-                                       "index(es) exactly x & (P - 1) over req proof.pow2 extents {{{}}}; {} of {} computed indices dominated by "
+                                       "call.direct); arena reservations [{}] on exclusive regions aligned at least as req proof.align; {} bitmask "
+                                       "index(es) exactly x & (P - 1) over req proof.pow2 extents {{{}}}{}; {} of {} computed indices dominated by "
                                        "a proof.bounds witness against their region extent",
                                        excl, shared, arenas, masked,
                                        [&] {
@@ -16524,6 +16728,7 @@ inline void tier1_contracts(const UnitModel& M, TierReport& R, const std::vector
                                            for (const auto& p : used_pow2) s += (s.empty() ? "" : ", ") + p;
                                            return s;
                                        }(),
+                                       const_masked ? std::format(", {} constant bitmask index(es) x & K with K < the literal extent", const_masked) : "",
                                        witnessed, computed));
         ++R.obligations;
     }
@@ -16602,7 +16807,7 @@ inline void tier1(const UnitModel& M, std::span<const XInst> X0, TierReport& R) 
     const Kind k = recognize(M, why);
     if (k == Kind::None) {
         if (container_vocabulary(M)) {
-            fail(R, "tier1.p23_contract", "@axiom ensures", why.empty() ? "container predicates outside the five canonical container contracts" : why);
+            fail(R, "tier1.p23_contract", "@axiom ensures", why.empty() ? "container predicates outside the six canonical container contracts" : why);
         }
         return;
     }
@@ -16617,13 +16822,18 @@ inline void tier1(const UnitModel& M, std::span<const XInst> X0, TierReport& R) 
             sort_structure(M, R);
             O.sort(g);
             break;
+        case Kind::RadixSort:
+            radix_structure(M, R);
+            O.radix_sort(g);
+            break;
         default: break;
     }
     if (!O.failed) {
         static constexpr const char* kModel[] = {"", "std::vector<u64> filtered push_back with capacity saturation",
                                                  "strict UTF-8 (Unicode Table 3-7) + std::string_view::find",
                                                  "std::unordered_map<u64,u64> with full-table consistency after every batch",
-                                                 "std::deque<u64> bounded by Cap (wrapping head / tail)", "std::sort + reference shift count"};
+                                                 "std::deque<u64> bounded by Cap (wrapping head / tail)", "std::sort + reference shift count",
+                                                 "std::sort + the number of byte lanes in which the keys differ"};
         R.proofs.push_back(std::format("{} contract isomorphism: ensures == the canonical container contract; its executable oracle ({}) holds "
                                        "on {} IR + machine runs ({} batches, {} checks, {} IR steps, {} emulated instructions)",
                                        kind_name(k), kModel[size_t(k)], S.runs, S.batches, S.checks, S.ir_steps, S.emu_steps));
@@ -16665,6 +16875,31 @@ inline void tier2(const UnitModel& M, std::span<const XInst> X0, TierReport& R, 
                                        "({0} = 0) and for the mutated masks x & {0}, x & ({0} + 1)",
                                        p));
     }
+    // (a') constant bitmask slots: (x & K) < E for all x; non-vacuity: refuted for the masks E and K + E
+    std::set<std::pair<uint64_t, uint64_t>> const_masks;
+    std::vector<Access> acc;
+    collect_accesses(M.params, M.wave->body, "@wave", acc);
+    for (const UnitModel::Fn& f : M.fns) collect_accesses(f.params, f.dir->body, "@fn " + f.name, acc);
+    for (const Access& x : acc) {
+        const auto E = p22::parse_lit(x.extent);
+        if (x.masked && x.mask_param.empty() && x.mask_lit && E) const_masks.emplace(*x.mask_lit, *E);
+    }
+    for (const auto& [K, E] : const_masks) {
+        auto below = [&](uint64_t mask) {
+            bv::BvSolver S;
+            return S.prove(S.ult(S.and_(S.var("x", 64), c64(mask)), c64(E)), "constant mask", 2'000'000);
+        };
+        if (!below(K).proven) {
+            fail(R, "tier2.p23_const_mask", std::format("x & {}", K), std::format("(x & {}) < {} is not proven", K, E));
+            continue;
+        }
+        ++unsat;
+        if (!below(E).refuted || !below(K + E).refuted) {
+            fail(R, "tier2.p23_const_mask", std::format("x & {}", K), "the constant bitmask lemma is vacuous: a mutated mask is not refuted");
+            continue;
+        }
+        R.proofs.push_back(std::format("(x & {0}) < {1} for all 64-bit x  [UNSAT]; non-vacuous: SAT for the mutated masks x & {1}, x & {2}", K, E, K + E));
+    }
     // (b) every access of the symbolic walk, classified
     std::map<std::string, Def, std::less<>> defs;
     auto add_defs = [&](const std::vector<Stmt>& b) {
@@ -16687,7 +16922,8 @@ inline void tier2(const UnitModel& M, std::span<const XInst> X0, TierReport& R, 
         else if (p22::arith_expr(a.index)) c = "byte offset (B + k)";
         else if (auto it = defs.find(a.index); it != defs.end()) {
             const std::string& op = it->second.op;
-            c = op == "bit.and" ? "pow2 bitmask slot" : op == "isub" ? "gapped / difference" : op == "iadd" ? "sum" : op == "select.scalar" ? "selected slot" : op;
+            const bool lit_mask = op == "bit.and" && std::ranges::any_of(it->second.args, [](const std::string& t) { return p22::parse_lit(t).has_value(); });
+            c = op == "bit.and" ? (lit_mask ? "constant bitmask slot" : "pow2 bitmask slot") : op == "isub" ? "gapped / difference" : op == "iadd" ? "sum" : op == "select.scalar" ? "selected slot" : op;
         } else if (a.store) {
             c = "guarded cursor / loop-carried";
         }

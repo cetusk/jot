@@ -7,8 +7,8 @@
 //                   Pages are committed monotonically and never inside the guard pages, so any access
 //                   just below the base or at / past base + reserve_bytes faults in hardware.
 //   ArenaScope      RAII lifetime: enter_scope() pushes (scope_gen, bump watermark); destruction invalidates
-//                   scope_gen in the process-wide live registry, zeroes the released committed bytes
-//                   (no cross-scope information leak) and rewinds the bump cursor to the watermark.
+//                   scope_gen in the process-wide live registry, zeroes the released bytes up to the highest byte that
+//                   was ever live (no cross-scope information leak) and rewinds the bump cursor to the watermark.
 //   ArenaSlice<T>   { ptr, count, capacity, align, arena_id, scope_gen, va_max_bytes }: an allocation bound to
 //                   the generation that was innermost when it was made (the arena's root generation at top
 //                   level, valid until the arena itself is destroyed).
@@ -360,6 +360,7 @@ struct Impl {
     size_t total = 0;              // reserve + 2 * page
     size_t committed = 0;          // bytes from base committed read/write (page multiple, monotonic)
     size_t cursor = 0;             // bump offset from base
+    size_t live_end = 0;           // <= cursor: no slice was ever live at or past it since those bytes were last zeroed
     bool released = true;
     std::vector<Frame> scopes;
 
@@ -403,7 +404,7 @@ struct Impl {
         munmap(mapping, total);
 #endif
         mapping = base = nullptr;
-        committed = cursor = 0;
+        committed = cursor = live_end = 0;
     }
 };
 
@@ -451,7 +452,9 @@ public:
         for (size_t i = st.size(); i-- > k - 1;) arena_detail::registry().drop_generation(impl->id, st[i].gen);
         arena_detail::registry().release_allocs(impl->id, watermark);
         st.resize(k - 1);
-        impl->zero_committed(watermark, impl->cursor);
+        // bytes reserved for growth but never live were never handed out: only [watermark, live_end) holds released data
+        impl->zero_committed(watermark, impl->live_end);
+        impl->live_end = std::min(impl->live_end, watermark);
         impl->cursor = watermark;
     }
 
@@ -604,13 +607,14 @@ public:
         if (!a.commit_to(off + bytes)) {
             return std::unexpected(std::format("arena.alloc: committing {} bytes failed", off + bytes));
         }
-        a.zero_committed(off, off + va_bytes);
+        a.zero_committed(off, off + bytes);  // the rest of the slot is zeroed by grow_slice() when it becomes live
         try {
             arena_detail::registry().add_alloc(a.id, arena_detail::AllocRecord{off, va_bytes, bytes, a.current_gen()});
         } catch (...) {
             return std::unexpected(std::string("arena.alloc: live registry insertion failed"));
         }
         a.cursor = off + va_bytes;
+        a.live_end = std::max(a.live_end, off + bytes);
         ArenaSlice<T> s;
         s.ptr = reinterpret_cast<T*>(a.base + off);
         s.count = count;
@@ -659,6 +663,7 @@ public:
         const size_t keep = std::max(s.count * sizeof(T), rec.live_bytes);
         if (new_bytes > keep) std::memset(a.base + off + keep, 0, new_bytes - keep);
         arena_detail::registry().set_live(a.id, off, s.scope_gen, new_bytes);
+        a.live_end = std::max(a.live_end, off + new_bytes);
         s.count = new_count;
         return {};
     }

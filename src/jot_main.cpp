@@ -1216,6 +1216,14 @@ std::string utf8_text_ref(size_t bytes, bool corrupt) {
     }
     return o;
 }
+// Passes an 8-bit LSD radix sort executes when constant byte lanes are skipped: the lanes in which at least two keys differ.
+uint64_t radix_passes_ref(const std::vector<uint64_t>& v) {
+    uint64_t diff = 0, lanes = 0;
+    for (uint64_t x : v) diff |= x ^ v.front();
+    for (; diff; diff >>= 8) lanes += (diff & 0xFF) != 0;
+    return lanes;
+}
+
 // The stdlib Shell sort (gaps N >> 1, N >> 2, .., 1; gapped insertion) on std::vector: the expected shift count.
 uint64_t shell_shifts_ref(std::vector<uint64_t> a) {
     uint64_t shifts = 0;
@@ -2840,6 +2848,61 @@ P25Arm p25_parity_generic(const char* key, const Pipeline& P, const ExecutableUn
     return r;
 }
 
+// sort_radix_u64 beyond the small generic classes: random 64-bit, 32-bit, few-valued and single-lane keys up to N = 4096 on both
+// ISAs. The result (pass count) and every byte of A, Tmp and Hist must agree, and A' must be std::sort of the input (sorted, and
+// a permutation of it). Adds its runs to `r`; returns the number of sorts that passed.
+size_t p25_parity_radix(P25Arm& r, const Pipeline& P, const ExecutableUnit& exe, const IrContract& contract) {
+    if (!r.passed) return 0;
+    std::optional<Arm64CompiledUnit> u;
+    Arm64Certificate cert;
+    P25Arm scratch;
+    const bool prepared = p25_arm_prepare(scratch, P, u, cert);
+    size_t good = 0;
+    auto finish = [&](std::string why) {
+        if (!why.empty()) {
+            r.passed = false;
+            if (r.error.empty()) r.error = std::move(why);
+        }
+        return good;
+    };
+    if (!prepared) return finish(scratch.error);
+    for (uint64_t n : {2ull, 255ull, 256ull, 257ull, 1000ull, 4096ull}) {
+        for (int cls = 0; cls < 4; ++cls) {
+            AlignedBuf A(n * 8, 64), T(n * 8, 64), H(kRadixBuckets * 8, 64);
+            std::vector<uint64_t> ref(n);
+            for (uint64_t i = 0; i < n; ++i) {
+                const uint64_t x = splitmix64();
+                ref[i] = cls == 0 ? x : cls == 1 ? x >> 32 : cls == 2 ? x % 7 : (x & 255) << 40;
+                T.as<uint64_t>()[i] = splitmix64();
+            }
+            for (uint64_t i = 0; i < kRadixBuckets; ++i) H.as<uint64_t>()[i] = splitmix64();
+            std::memcpy(A.p, ref.data(), n * 8);
+            auto bytes = [](const AlignedBuf& b) { return std::vector<uint8_t>(b.as<const uint8_t>(), b.as<const uint8_t>() + b.n); };
+            const std::vector<Arm64Arg> aargs{Arm64Arg::u64(n), Arm64Arg::region(bytes(A), true), Arm64Arg::region(bytes(T), true), Arm64Arg::region(bytes(H), true)};
+            auto a = run_arm64_unit(*u, cert, aargs);
+            if (!a) return finish(std::format("radix N = {} class {}: AArch64 emulator: {} ({})", n, cls, a.error().code, a.error().message));
+            p25_note_run(r, *a);
+            const GenericArg ga[] = {GenericArg::u64(n), GenericArg::region_bytes(A.p, 8, n, true, 64), GenericArg::region_bytes(T.p, 8, n, true, 64),
+                                     GenericArg::region_bytes(H.p, 8, kRadixBuckets, true, 64)};
+            auto x = ffi_call_wave_generic(exe, contract, ga);
+            if (!x) return finish(std::format("radix N = {} class {}: {}", n, cls, x.error()));
+            ++r.compared;
+            const uint64_t want = radix_passes_ref(ref);
+            std::ranges::sort(ref);
+            const bool same = x->gpr_bits == a->x0 && a->x0 == want && a->regions[1] == bytes(A) && a->regions[2] == bytes(T) && a->regions[3] == bytes(H);
+            if (!same || std::memcmp(a->regions[1].data(), ref.data(), n * 8) != 0) {
+                p25_mismatch(r, std::format("radix N = {} class {}: arm64 {} passes / x86_64 {} / expected {}, or a region / std::sort mismatch", n, cls, a->x0,
+                                            x->gpr_bits, want));
+                r.passed = false;
+                return good;
+            }
+            ++r.bit_exact;
+            ++good;
+        }
+    }
+    return good;
+}
+
 // Phase 2.0 template units (4-wide NEON vs 8-wide AVX2 lowerings of the same L0/L1/L2 IR): elementwise fma (axpy) must be
 // bit-exact; reductions (dot / clamp_sum / spmv rows) must both lie within gamma_f32(n + 16) * sum|terms| of the exact value,
 // hence within twice that of each other.
@@ -3062,6 +3125,10 @@ int cmd_bench(const std::filesystem::path& examples, bool json) {
     };
     P23Unit N23[kStdlibUnits];
     for (size_t i = 0; i < kStdlibUnits; ++i) N23[i].spec = kStdlibSpecs[i];
+    // Opt-C2: the LSD radix sort, certified / hybrid-verified / loaded like the containers but reported on its own
+    // (phase2_3.radix_sort): the per-phase corpus counts stay those of the original units.
+    P23Unit N23R{kRadixSortSpec, {}};
+    HybridVerifyReport radix_hybrid;
     // Phase 2.4: capability-gated I/O + SupervisoryWatchdog units (ffi_call_wave_supervised).
     struct P24Unit {
         const char* file;
@@ -3132,7 +3199,8 @@ int cmd_bench(const std::filesystem::path& examples, bool json) {
                        2;
             }
         }
-        for (auto& q : N23) {
+        for (P23Unit* qp : {&N23[0], &N23[1], &N23[2], &N23[3], &N23[4], &N23R}) {
+            P23Unit& q = *qp;
             auto f = run_pipeline(stdlib_dir / q.spec.file);
             if (!f) return say("  {}: {}", q.spec.file, f.error()), 2;
             q.P = std::move(*f);
@@ -3163,7 +3231,9 @@ int cmd_bench(const std::filesystem::path& examples, bool json) {
         for (auto& q : N22) all.push_back(&q.P);
         for (auto& q : N23) all.push_back(&q.P);
         for (auto& q : N24) all.push_back(&q.P);
-        for (const Pipeline* P : all) {
+        std::vector<const Pipeline*> checked = all;  // `all` = the counted corpus; the radix sort is checked identically
+        checked.push_back(&N23R.P);
+        for (const Pipeline* P : checked) {
             say("  [certify] {:<18} {}  code={:>4} B insts={:>3} sha256={}..  template={}", P->kernel.unit_name,
                 P->ok() ? "VERIFIED" : "REJECTED", P->cert.code_size, P->cert.inst_count,
                 to_hex(P->cert.sha256_code).substr(0, 16), P->kernel.template_name);
@@ -3172,12 +3242,12 @@ int cmd_bench(const std::filesystem::path& examples, bool json) {
                 return 2;
             }
         }
-        for (const Pipeline* P : all) {
+        for (const Pipeline* P : checked) {
             const HybridVerifyReport h = verify_hybrid(P->ir, P->kernel.code, P->cert);
             say("  [hybrid]  {:<18} {}  tier1 {:>8.1f} us | tier2 {:>8.1f} us | tier3 {:>8.1f} us", P->kernel.unit_name, h.verdict(),
                 h.tier1.elapsed_us, h.tier2.elapsed_us, h.tier3.elapsed_us);
             const bool ok = h.verified;
-            hybrid[P] = h;
+            (P == &N23R.P ? radix_hybrid : hybrid[P]) = h;
             if (!ok) {
                 for (const TierReport* t : {&h.tier1, &h.tier2, &h.tier3}) {
                     for (const auto& x : t->diagnostics) say("    ! {:<26} {:<14} {}", x.code, x.where, x.message);
@@ -3223,20 +3293,22 @@ int cmd_bench(const std::filesystem::path& examples, bool json) {
         {
             // Phase 2.3: the stdlib pipelines (certified + hybrid-verified above) are adopted by StdlibKernels, which
             // re-binds contract / certificate / hybrid report to the code bytes and maps each unit W^X.
+            auto to_unit = [](const Pipeline& P, const HybridVerifyReport& h) {
+                StdlibUnit u;
+                u.path = P.path;
+                u.ir = P.ir;
+                u.merkle = P.merkle;
+                u.contract = P.irc.contract;
+                u.kernel = P.kernel;
+                u.fn_spans = P.fn_spans;
+                u.cert = P.cert;
+                u.hybrid = h;
+                u.hybrid_us = h.elapsed_us;
+                return u;
+            };
             std::array<StdlibUnit, kStdlibUnits> su;
-            for (size_t i = 0; i < kStdlibUnits; ++i) {
-                const Pipeline& P = N23[i].P;
-                su[i].path = P.path;
-                su[i].ir = P.ir;
-                su[i].merkle = P.merkle;
-                su[i].contract = P.irc.contract;
-                su[i].kernel = P.kernel;
-                su[i].fn_spans = P.fn_spans;
-                su[i].cert = P.cert;
-                su[i].hybrid = hybrid.at(&P);
-                su[i].hybrid_us = su[i].hybrid.elapsed_us;
-            }
-            auto k = StdlibKernels::adopt(std::move(su));
+            for (size_t i = 0; i < kStdlibUnits; ++i) su[i] = to_unit(N23[i].P, hybrid.at(&N23[i].P));
+            auto k = StdlibKernels::adopt(std::move(su), to_unit(N23R.P, radix_hybrid));
             if (!k) return say("  stdlib: {}", k.error()), 2;
             stdk.emplace(std::move(*k));
         }
@@ -3249,8 +3321,8 @@ int cmd_bench(const std::filesystem::path& examples, bool json) {
         if (!pu) return say("  load probe: {}", pu.error()), 2;
         probe_u = std::move(*pu);
         say("  [load]    W^X mapped (RW -> RX): dot_f32 + {} filter_gt_f32 lowerings + {} template-free @wave units + axpy_f32_aot + "
-            "{} Phase 2.1 generic units + {} Phase 2.2 units + {} Phase 2.3 stdlib containers + {} Phase 2.4 capability units + clock probe "
-            "({}/{} units certified ({}) + 3-tier hybrid VERIFIED ({}))",
+            "{} Phase 2.1 generic units + {} Phase 2.2 units + {} Phase 2.3 stdlib containers + sort_radix_u64 + {} Phase 2.4 capability units + "
+            "clock probe ({}/{} units certified ({}) + 3-tier hybrid VERIFIED ({}))",
             std::size(F), std::size(W), std::size(N21), std::size(N22), std::size(N23), std::size(N24), all.size(), all.size(), kCertSchema,
             kHybridVerifierSchema.substr(0, kHybridVerifierSchema.find(' ')));
     }
@@ -5060,6 +5132,7 @@ int cmd_bench(const std::filesystem::path& examples, bool json) {
     // Every container call goes through ffi_call_wave_generic with the unit's verify_ir()-minted IrContract: arena liveness
     // (borrow.expired_scope), exclusive borrows (borrow.alias_conflict), req proof.pow2 and arena.reserve_va are enforced per call.
     JArr p23_units_json, p23_safety_json, p23_bench_json;
+    std::string radix_unit_json = "null";
     bool p23_ok = true;
     size_t p23_checks = 0, p23_fails = 0, p23_safety = 0;
     {
@@ -5179,6 +5252,24 @@ int cmd_bench(const std::filesystem::path& examples, bool json) {
                 const U64Result r = JotSortU64::sort_in_place(K, *small);
                 safety("Sort on an arena slice reserving 512 B < 262144 B", "arena.contract_violation", err_of(r), !r);
             }
+            // RadixSort: the same reservation rule for A, and no scratch left behind by accepted or refused calls
+            const JotRadixSortU64 radix(K);
+            {
+                ArenaScope rs = va.enter_scope();
+                auto low = va.alloc<uint64_t>(64, 64);
+                auto full = va.alloc<uint64_t>(64, 64, size_t(kRadixMaxN));
+                auto over = va.alloc<uint64_t>(size_t(kRadixMaxN) + 1, 64);
+                if (expect23(low && full && over, "RadixSort safety: arena allocation")) {
+                    const size_t used = va.used_bytes(), depth = va.scope_depth();
+                    const U64Result r = radix.sort_in_place(va, *low);
+                    safety("RadixSort on an arena slice reserving 512 B < 524288 B", "arena.contract_violation", err_of(r), !r);
+                    const U64Result o = radix.sort_in_place(va, *over);
+                    safety("RadixSort of 65537 elements", "req proof.size(N <= 65536)", err_of(o), !o);
+                    const U64Result g = radix.sort_in_place(va, *full);
+                    expect23(g && *g == 0 && va.used_bytes() == used && va.scope_depth() == depth,
+                             std::format("RadixSort reclaims its Tmp / Hist scope on every path: {}", err_of(g)));
+                }
+            }
             // req proof.align(A, 64) on plain memory
             std::vector<uint64_t> raw(80);
             uint64_t* base = raw.data();
@@ -5192,7 +5283,7 @@ int cmd_bench(const std::filesystem::path& examples, bool json) {
             safety("Str search for a UTF-16 surrogate needle", "utf8.invalid", sur ? std::string("accepted") : sur.error(), !sur);
         }
         // ---- (2) exact correctness sweeps against STL models -----------------------------------------------------------
-        size_t sweep_vec = 0, sweep_str = 0, sweep_hash = 0, sweep_ring = 0, sweep_sort = 0;
+        size_t sweep_vec = 0, sweep_str = 0, sweep_hash = 0, sweep_ring = 0, sweep_sort = 0, sweep_radix = 0;
         {
             ArenaScope sc = va.enter_scope();
             for (int t = 0; t < 96; ++t) {
@@ -5351,15 +5442,34 @@ int cmd_bench(const std::filesystem::path& examples, bool json) {
                     ++sweep_sort;
                 }
             }
+            const JotRadixSortU64 radix(K);
+            for (size_t n : {size_t(0), size_t(1), size_t(2), size_t(3), size_t(17), size_t(255), size_t(256), size_t(257), size_t(2048), size_t(4097),
+                             size_t(16384), size_t(kRadixMaxN)}) {
+                for (int cls = 0; cls < 7; ++cls) {
+                    ArenaScope it = va.enter_scope();
+                    auto a = va.alloc<uint64_t>(n, 64, size_t(kRadixMaxN));  // reserves arena.reserve_va(A, max_bytes = 524288)
+                    if (!expect23(bool(a), a ? std::string() : a.error())) break;
+                    std::vector<uint64_t> src(n);
+                    for (size_t i = 0; i < n; ++i) {
+                        const uint64_t x = splitmix64();
+                        src[i] = cls == 0 ? x : cls == 1 ? x >> 32 : cls == 2 ? x >> 48 : cls == 3 ? 42 : cls == 4 ? uint64_t(n - i) : cls == 5 ? (x % 5) << 56 : x & 0xFF0000FF00FF0000ull;
+                    }
+                    if (n) std::memcpy(a->ptr, src.data(), n * 8);
+                    const uint64_t passes = radix_passes_ref(src);
+                    std::sort(src.begin(), src.end());
+                    const size_t used = va.used_bytes();
+                    const U64Result r = radix.sort_in_place(va, *a);
+                    const bool ok = r && *r == passes && std::equal(src.begin(), src.end(), a->ptr, a->ptr + n) && va.used_bytes() == used;
+                    expect23(ok, std::format("RadixSort N {} class {}: {} vs std::sort + {} active byte lanes", n, cls, err_of(r), passes));
+                    ++sweep_radix;
+                }
+            }
         }
         say("   [sweep]  exact vs STL models: Vec {} batches | Str {} searches | HashMap {} batches (+ table consistency) | RingBuf {} batches | "
-            "Sort {} arrays (+ shift count)",
-            sweep_vec, sweep_str, sweep_hash, sweep_ring, sweep_sort);
+            "Sort {} arrays (+ shift count) | RadixSort {} arrays up to N = 65536 (+ pass count)",
+            sweep_vec, sweep_str, sweep_hash, sweep_ring, sweep_sort, sweep_radix);
         // ---- (3) per-unit facts ----------------------------------------------------------------------------------------
-        for (size_t i = 0; i < kStdlibUnits; ++i) {
-            const Pipeline& P = N23[i].P;
-            const StdlibUnit& su = K.units[i];
-            const HybridVerifyReport& h = hybrid.at(&P);
+        auto unit_facts = [&](const Pipeline& P, const StdlibUnit& su, const HybridVerifyReport& h) {
             const IrContract& c = P.irc.contract;
             JArr arena_j, borrow_j, pow2_j;
             std::string reqs;
@@ -5378,37 +5488,39 @@ int cmd_bench(const std::filesystem::path& examples, bool json) {
             say("   {:<20} code={:>4} B insts={:>3}  TCB {}  hybrid {} (t1 {:.1f} ms | t2 {:.1f} ms | t3 {:.1f} ms)  RX {:.1f} us  fns={} depth={} stack={} B |{}",
                 su.spec.label, P.cert.code_size, P.cert.inst_count, P.ok() ? "VERIFIED" : "REJECTED", h.verdict(), h.tier1.elapsed_us / 1000,
                 h.tier2.elapsed_us / 1000, h.tier3.elapsed_us / 1000, su.load_us, P.cert.fn_count, P.cert.call_graph_depth, P.cert.call_graph_max_stack, reqs);
-            p23_units_json.add(JObj()
-                                   .add("key", jstr(P.kernel.unit_name))
-                                   .add("container", jstr(su.spec.label))
-                                   .add("file", jstr(P.path))
-                                   .add("lowering", jstr(c.lowering))
-                                   .add("abi", jstr(abi::abi_name(P.kernel.abi)))
-                                   .add("module", jstr(c.module_name))
-                                   .add("code_size", jnum(P.cert.code_size))
-                                   .add("inst_count", jnum(P.cert.inst_count))
-                                   .add("sha256_code", jstr(to_hex(P.cert.sha256_code)))
-                                   .add("cert_digest", jstr(to_hex(P.cert.cert_digest)))
-                                   .add("ir_merkle_root", jstr(to_hex(P.merkle)))
-                                   .add("cert_schema", jstr(kCertSchema))
-                                   .add("tcb_verdict", jstr(P.ok() ? "VERIFIED" : "REJECTED"))
-                                   .add("hybrid_verdict", jstr(h.verdict()))
-                                   .add("hybrid", hybrid_brief_json(h))
-                                   .add("rx_loaded", jbool(su.exe.loaded()))
-                                   .add("rx_load_us", jnum(su.load_us))
-                                   .add("call_graph", JObj()
-                                                          .add("fn_count", jnum(uint64_t(P.cert.fn_count)))
-                                                          .add("depth", jnum(uint64_t(P.cert.call_graph_depth)))
-                                                          .add("max_stack_bytes", jnum(uint64_t(P.cert.call_graph_max_stack)))
-                                                          .str())
-                                   .add("arena", arena_j.str())
-                                   .add("borrow", borrow_j.str())
-                                   .add("pow2", pow2_j.str())
-                                   .add("bounds_witnesses", jnum(uint64_t(c.bounds_witnesses)))
-                                   .add("passed", jbool(P.ok() && h.verified && su.exe.loaded()))
-                                   .str());
             p23_ok &= P.ok() && h.verified && su.exe.loaded();
-        }
+            return JObj()
+                .add("key", jstr(P.kernel.unit_name))
+                .add("container", jstr(su.spec.label))
+                .add("file", jstr(P.path))
+                .add("lowering", jstr(c.lowering))
+                .add("abi", jstr(abi::abi_name(P.kernel.abi)))
+                .add("module", jstr(c.module_name))
+                .add("code_size", jnum(P.cert.code_size))
+                .add("inst_count", jnum(P.cert.inst_count))
+                .add("sha256_code", jstr(to_hex(P.cert.sha256_code)))
+                .add("cert_digest", jstr(to_hex(P.cert.cert_digest)))
+                .add("ir_merkle_root", jstr(to_hex(P.merkle)))
+                .add("cert_schema", jstr(kCertSchema))
+                .add("tcb_verdict", jstr(P.ok() ? "VERIFIED" : "REJECTED"))
+                .add("hybrid_verdict", jstr(h.verdict()))
+                .add("hybrid", hybrid_brief_json(h))
+                .add("rx_loaded", jbool(su.exe.loaded()))
+                .add("rx_load_us", jnum(su.load_us))
+                .add("call_graph", JObj()
+                                       .add("fn_count", jnum(uint64_t(P.cert.fn_count)))
+                                       .add("depth", jnum(uint64_t(P.cert.call_graph_depth)))
+                                       .add("max_stack_bytes", jnum(uint64_t(P.cert.call_graph_max_stack)))
+                                       .str())
+                .add("arena", arena_j.str())
+                .add("borrow", borrow_j.str())
+                .add("pow2", pow2_j.str())
+                .add("bounds_witnesses", jnum(uint64_t(c.bounds_witnesses)))
+                .add("passed", jbool(P.ok() && h.verified && su.exe.loaded()))
+                .str();
+        };
+        for (size_t i = 0; i < kStdlibUnits; ++i) p23_units_json.add(unit_facts(N23[i].P, K.units[i], hybrid.at(&N23[i].P)));
+        radix_unit_json = unit_facts(N23R.P, K.radix_sort, radix_hybrid);
 
         // ---- (4) benchmarks: jot containers (every call through the gate) vs STL, block-interleaved -----------------------
         const auto reading = thermal.sample();
@@ -5601,6 +5713,50 @@ int cmd_bench(const std::filesystem::path& examples, bool json) {
             run23({"Sort<u64>", "std::sort (introsort)", kN23, 801, 10, [&] { g_sink_u = jot_run(); }, [&] { g_sink_u = stl_run(); },
                    [&] { g_sink_u = JotSortU64::sort_in_place(K, a0).value_or(0); }, jok, std::is_sorted(sv.begin(), sv.end()),
                    std::format("A' == std::sort exactly, {} shifts == reference Shell sort", shifts)});
+        }
+        // RadixSort: LSD radix sort through JotRadixSortU64 (transient Tmp / Hist scope included) vs std::sort. Every call sorts
+        // the next of 16 random arrays, so that neither side is timed on one input its branch predictor has learned.
+        {
+            const JotRadixSortU64 radix(K);
+            struct RadixCase {
+                uint64_t n;
+                int bits;
+                const char* baseline;
+            };
+            for (const RadixCase& rc : {RadixCase{2048, 64, "std::sort, random 64-bit keys"}, RadixCase{2048, 32, "std::sort, random 32-bit keys"},
+                                        RadixCase{16384, 64, "std::sort, random 64-bit keys"}, RadixCase{16384, 32, "std::sort, random 32-bit keys"}}) {
+                const size_t n = size_t(rc.n);
+                ArenaScope rs = va.enter_scope();
+                auto a = va.alloc<uint64_t>(n, 64, size_t(kRadixMaxN));
+                if (!a) return say("  phase2_3 radix sort: {}", a.error()), 2;
+                std::vector<std::vector<uint64_t>> src(16, std::vector<uint64_t>(n));
+                for (auto& v : src) {
+                    for (auto& x : v) x = splitmix64() >> (64 - rc.bits);
+                }
+                std::vector<uint64_t> sv(n);
+                ArenaSlice<uint64_t> a0 = *a;
+                a0.count = 0;
+                size_t ji = 0, si = 0;
+                auto jot_run = [&]() -> uint64_t {
+                    std::memcpy(a->ptr, src[ji++ % src.size()].data(), n * 8);
+                    return radix.sort_in_place(va, *a).value_or(~uint64_t(0));
+                };
+                auto stl_run = [&]() -> uint64_t {
+                    std::memcpy(sv.data(), src[si++ % src.size()].data(), n * 8);
+                    std::sort(sv.begin(), sv.end());
+                    return sv[n / 2];
+                };
+                bool jok = true, sok = true;
+                for (const auto& v : src) {
+                    const uint64_t passes = jot_run();
+                    stl_run();
+                    jok = jok && passes == radix_passes_ref(v) && std::equal(sv.begin(), sv.end(), a->ptr, a->ptr + n);
+                    sok = sok && std::is_sorted(sv.begin(), sv.end());
+                }
+                run23({"RadixSort<u64>", rc.baseline, rc.n, 801, 16, [&] { g_sink_u = jot_run(); }, [&] { g_sink_u = stl_run(); },
+                       [&] { g_sink_u = radix.sort_in_place(va, a0).value_or(0); }, jok, sok,
+                       std::format("A' == std::sort exactly on 16 arrays, {} radix passes", rc.bits / 8)});
+            }
         }
         say("   (x stl = STL median / jot median, > 1 means jot is faster; elem/cyc = container elements (Str: bytes) per core cycle;");
         say("    STL = /O2 /Oi /arch:AVX2 libstdc++ / MSVC STL containers with reserve(); jot handles allocate from one ScopedVaArena scope)");
@@ -6089,7 +6245,7 @@ int cmd_bench(const std::filesystem::path& examples, bool json) {
     all_ok &= arm_verified == std::size(kArmUnits);
 
     // ---------------- Phase 2.5: standalone AOT live load (zero external linker) + 20-unit ARM64 cross-ISA parity ----------------
-    JObj p25_json;
+    JObj p25_json, radix_json;
     bool p25_ok = true;
     {
         namespace fs = std::filesystem;
@@ -6097,6 +6253,9 @@ int cmd_bench(const std::filesystem::path& examples, bool json) {
         say("== phase2_5  standalone AOT (jot::aot, zero external assembler / linker) + generic @wave -> {} cross-ISA parity", kArm64Target);
         const StdlibUnit& sort_su = stdk->unit(StdlibId::Sort);
         const Pipeline& sort_p = N23[size_t(StdlibId::Sort)].P;
+        const StdlibUnit& radix_su = stdk->radix_sort;
+        const Pipeline& radix_p = N23R.P;
+        auto hybrid_of = [&](const Pipeline& P) -> const HybridVerifyReport& { return &P == &radix_p ? radix_hybrid : hybrid.at(&P); };
         // ---- (1) live native .dll / .so: emit -> write -> LoadLibraryW / dlopen -> call jot_<unit> -> unload -> delete ----
         struct AotCase {
             const char* key;
@@ -6207,16 +6366,42 @@ int cmd_bench(const std::filesystem::path& examples, bool json) {
                  }
                  return {};
              }},
+            {"sort_radix_u64", &radix_p,
+             [&](void* f, size_t& runs) -> std::string {
+                 const auto fn = native_fn<uint64_t (*)(uint64_t, uint64_t*, uint64_t*, uint64_t*)>(f);
+                 for (uint64_t n : {0ull, 1ull, 2ull, 3ull, 7ull, 8ull, 17ull, 64ull, 100ull, 1000ull, 4096ull, 65536ull}) {
+                     AlignedBuf A1(n * 8 + 8), A2(n * 8 + 8), T1(n * 8 + 8), T2(n * 8 + 8), H1(2048), H2(2048);
+                     std::vector<uint64_t> ref(n);
+                     for (uint64_t i = 0; i < n; ++i) ref[i] = splitmix64() >> (n % 3 == 0 ? 40 : 0);
+                     if (n) std::memcpy(A1.p, ref.data(), n * 8), std::memcpy(A2.p, ref.data(), n * 8);
+                     const uint64_t got = fn(n, A1.as<uint64_t>(), T1.as<uint64_t>(), H1.as<uint64_t>());
+                     const GenericArg ga[] = {GenericArg::u64(n), GenericArg::region_bytes(A2.p, 8, n, true, 64), GenericArg::region_bytes(T2.p, 8, n, true, 64),
+                                              GenericArg::region_bytes(H2.p, 8, kRadixBuckets, true, 64)};
+                     auto gate = ffi_call_wave_generic(radix_su.exe, radix_su.contract, ga);
+                     if (!gate) return std::format("N = {}: gated in-process call failed: {}", n, gate.error());
+                     const uint64_t want = radix_passes_ref(ref);
+                     std::ranges::sort(ref);
+                     if (got != gate->gpr_bits || got != want) return std::format("N = {}: pass count {} / gate {} / C++ {} differ", n, got, gate->gpr_bits, want);
+                     if (n && (std::memcmp(A1.p, ref.data(), n * 8) != 0 || std::memcmp(A2.p, ref.data(), n * 8) != 0)) return std::format("N = {}: not sorted like std::sort", n);
+                     ++runs;
+                 }
+                 return {};
+             }},
         };
+        constexpr size_t kLiveUnits = std::size(cases) - 1;  // the radix sort is tallied on its own (phase2_3.radix_sort.aot)
         std::error_code ec;
         const fs::path tmp_dir = fs::temp_directory_path(ec) / std::format("jot_phase2_5_{:016x}", splitmix64() ^ uint64_t(std::chrono::steady_clock::now().time_since_epoch().count()));
         fs::create_directories(tmp_dir, ec);
         const bool tmp_ok = !ec;
-        JArr live_json, art_json, rej_json;
-        size_t live_passed = 0, art_passed = 0, art_total = 0;
+        JArr rej_json;
+        struct AotTally {
+            JArr live_json, art_json;
+            size_t live_passed = 0, art_passed = 0, art_total = 0;
+        } corpus_aot, radix_aot;
         for (const AotCase& c : cases) {
             const Pipeline& P = *c.P;
-            const HybridVerifyReport& H = hybrid.at(&P);
+            auto& [live_json, art_json, live_passed, art_passed, art_total] = &P == &radix_p ? radix_aot : corpus_aot;
+            const HybridVerifyReport& H = hybrid_of(P);
             const aot::EmitInput in = aot_input_x86(P, H.verified);
             const std::string sym = "jot_" + in.unit_name;
             JObj o;
@@ -6349,6 +6534,7 @@ int cmd_bench(const std::filesystem::path& examples, bool json) {
                 if (!ok) say("   [art]  {:<22} {} FAIL: {}", c.key, k == 0 ? "c-header" : "rust-ffi", err);
             }
         }
+        auto& [live_json, art_json, live_passed, art_passed, art_total] = corpus_aot;
         fs::remove_all(tmp_dir, ec);
         const bool tmp_removed = tmp_ok && !fs::exists(tmp_dir);
         say("   [art]  {}/{} in-memory artifacts well-formed + deterministic (coff, dll, elf-obj x86_64, elf-so, elf-obj arm64, C23 header, Rust FFI "
@@ -6391,7 +6577,7 @@ int cmd_bench(const std::filesystem::path& examples, bool json) {
             u.code = tampered;
             reject("dot_f64 with one flipped code bit", u, "aot.code_digest_mismatch");
         }
-        const bool aot_ok = live_passed == std::size(cases) && art_passed == art_total && rej_passed == rej_total && tmp_removed;
+        const bool aot_ok = live_passed == kLiveUnits && art_passed == art_total && rej_passed == rej_total && tmp_removed;
 
         // ---- (2) all 20 pure units: generic ARM64 compiler / templates -> ARM64 TCB -> emulator vs native x86-64 ----
         std::vector<P25Arm> arm;
@@ -6410,10 +6596,7 @@ int cmd_bench(const std::filesystem::path& examples, bool json) {
         }
         JArr arm_res;
         size_t arm_tcb = 0, arm_pass = 0, arm_generic = 0;
-        for (const P25Arm& r : arm) {
-            arm_tcb += r.tcb_verified && r.diagnostics == 0 ? 1 : 0;
-            arm_pass += r.passed ? 1 : 0;
-            arm_generic += r.kind == "generic" ? 1 : 0;
+        auto arm_row = [](const P25Arm& r) {
             const std::string parity = r.kind == "generic" ? (r.nan_payload ? std::format("{}/{} bit-exact (+{} NaN-payload-only) vs native x86-64", r.bit_exact, r.compared, r.nan_payload)
                                                                             : std::format("{}/{} bit-exact vs native x86-64", r.bit_exact, r.compared))
                                                            : std::format("{}/{} within 2*gamma_f32 of native x86-64 ({} bit-exact, {} within the Higham bound, max ratio {:.3f})",
@@ -6423,42 +6606,69 @@ int cmd_bench(const std::filesystem::path& examples, bool json) {
                 r.stack_bound, r.depth, r.refused ? std::format(", {} gate-refused", r.refused) : std::string(), r.passed ? "PASS" : "FAIL");
             if (!r.error.empty()) say("          ! {}", r.error);
             if (!r.first_mismatch.empty()) say("          ! {}", r.first_mismatch);
-            arm_res.add(JObj()
-                            .add("unit", jstr(r.key))
-                            .add("kind", jstr(r.kind))
-                            .add("lowering", jstr(r.lowering))
-                            .add("code_bytes", jnum(uint64_t(r.code_bytes)))
-                            .add("inst_count", jnum(uint64_t(r.insts)))
-                            .add("functions", jnum(uint64_t(r.fns)))
-                            .add("frame_bytes", jnum(uint64_t(r.frame)))
-                            .add("spills", jnum(uint64_t(r.spills)))
-                            .add("tcb_verified", jbool(r.tcb_verified))
-                            .add("tcb_diagnostics", jnum(uint64_t(r.diagnostics)))
-                            .add("cert_schema", jstr(r.cert_schema))
-                            .add("cert_digest", jstr(r.cert_digest))
-                            .add("emu_runs", jnum(uint64_t(r.runs)))
-                            .add("emu_steps", jnum(r.emu_steps))
-                            .add("compared", jnum(uint64_t(r.compared)))
-                            .add("gate_refused", jnum(uint64_t(r.refused)))
-                            .add("bit_exact", jnum(uint64_t(r.bit_exact)))
-                            .add("within_higham", jnum(uint64_t(r.within_higham)))
-                            .add("nan_payload_only", jnum(uint64_t(r.nan_payload)))
-                            .add("mismatches", jnum(uint64_t(r.mismatches)))
-                            .add("max_err_over_bound", jnum(r.max_ratio))
-                            .add("callee_saved_intact", jbool(r.runs > 0 && r.error.empty()))
-                            .add("stack_high_water", jnum(r.stack_hw))
-                            .add("stack_bound", jnum(r.stack_bound))
-                            .add("max_call_depth", jnum(uint64_t(r.depth)))
-                            .add("error", r.error.empty() ? (r.first_mismatch.empty() ? std::string("null") : jstr(r.first_mismatch)) : jstr(r.error))
-                            .add("passed", jbool(r.passed))
-                            .str());
+            return JObj()
+                .add("unit", jstr(r.key))
+                .add("kind", jstr(r.kind))
+                .add("lowering", jstr(r.lowering))
+                .add("code_bytes", jnum(uint64_t(r.code_bytes)))
+                .add("inst_count", jnum(uint64_t(r.insts)))
+                .add("functions", jnum(uint64_t(r.fns)))
+                .add("frame_bytes", jnum(uint64_t(r.frame)))
+                .add("spills", jnum(uint64_t(r.spills)))
+                .add("tcb_verified", jbool(r.tcb_verified))
+                .add("tcb_diagnostics", jnum(uint64_t(r.diagnostics)))
+                .add("cert_schema", jstr(r.cert_schema))
+                .add("cert_digest", jstr(r.cert_digest))
+                .add("emu_runs", jnum(uint64_t(r.runs)))
+                .add("emu_steps", jnum(r.emu_steps))
+                .add("compared", jnum(uint64_t(r.compared)))
+                .add("gate_refused", jnum(uint64_t(r.refused)))
+                .add("bit_exact", jnum(uint64_t(r.bit_exact)))
+                .add("within_higham", jnum(uint64_t(r.within_higham)))
+                .add("nan_payload_only", jnum(uint64_t(r.nan_payload)))
+                .add("mismatches", jnum(uint64_t(r.mismatches)))
+                .add("max_err_over_bound", jnum(r.max_ratio))
+                .add("callee_saved_intact", jbool(r.runs > 0 && r.error.empty()))
+                .add("stack_high_water", jnum(r.stack_hw))
+                .add("stack_bound", jnum(r.stack_bound))
+                .add("max_call_depth", jnum(uint64_t(r.depth)))
+                .add("error", r.error.empty() ? (r.first_mismatch.empty() ? std::string("null") : jstr(r.first_mismatch)) : jstr(r.error))
+                .add("passed", jbool(r.passed))
+                .str();
+        };
+        for (const P25Arm& r : arm) {
+            arm_tcb += r.tcb_verified && r.diagnostics == 0 ? 1 : 0;
+            arm_pass += r.passed ? 1 : 0;
+            arm_generic += r.kind == "generic" ? 1 : 0;
+            arm_res.add(arm_row(r));
         }
+        // the radix sort: the same generic parity corpus, then larger sorts compared with std::sort on both ISAs
+        P25Arm radix_arm = p25_parity_generic("sort_radix_u64", radix_p, radix_su.exe, radix_su.contract);
+        const size_t radix_sorts = p25_parity_radix(radix_arm, radix_p, radix_su.exe, radix_su.contract);
+        const std::string radix_arm_json = arm_row(radix_arm);
+        const bool radix_aot_ok = radix_aot.live_passed == 1 && radix_aot.art_passed == radix_aot.art_total && radix_aot.art_total > 0 && tmp_removed;
+        const bool radix_ok = radix_aot_ok && radix_arm.passed;
+        say("   [radix] sort_radix_u64: AOT {}/1 live-loaded, {}/{} artifacts; ARM64 {} of {} larger sorts == std::sort (sorted permutation) and "
+            "== x86-64 in every region byte -> {}",
+            radix_aot.live_passed, radix_aot.art_passed, radix_aot.art_total, radix_arm.passed ? "all" : "NOT all", radix_sorts, radix_ok ? "PASS" : "FAIL");
+        all_ok &= radix_ok;
+        radix_json.add("unit", radix_unit_json)
+            .add("aot", JObj()
+                            .add("live", radix_aot.live_json.str())
+                            .add("artifacts_total", jnum(uint64_t(radix_aot.art_total)))
+                            .add("artifacts_passed", jnum(uint64_t(radix_aot.art_passed)))
+                            .add("artifacts", radix_aot.art_json.str())
+                            .add("passed", jbool(radix_aot_ok))
+                            .str())
+            .add("arm64", radix_arm_json)
+            .add("arm64_sorts_vs_std_sort", jnum(uint64_t(radix_sorts)))
+            .add("passed", jbool(radix_ok));
         const bool arm_ok = arm.size() == 20 && arm_tcb == arm.size() && arm_pass == arm.size();
         say("   [a64]  {}/{} pure units ARM64-TCB-verified (0 diagnostics) and emulator-matched against native x86-64 ({} generic @wave SSA + {} "
             "Phase 2.0 templates); AAPCS64 x19..x29 / d8..d15 / sp checked at every ret",
             arm_pass, arm.size(), arm_generic, arm.size() - arm_generic);
         p25_ok = aot_ok && arm_ok;
-        say("   phase2_5: AOT {}/{} live-loaded, {}/{} artifacts, {}/{} rejections; ARM64 {}/{} -> {}", live_passed, std::size(cases), art_passed, art_total,
+        say("   phase2_5: AOT {}/{} live-loaded, {}/{} artifacts, {}/{} rejections; ARM64 {}/{} -> {}", live_passed, kLiveUnits, art_passed, art_total,
             rej_passed, rej_total, arm_pass, arm.size(), p25_ok ? "PASS" : "FAIL");
         p25_json.add("slice", jstr("phase2.5C"))
             .add("aot", JObj()
@@ -6467,7 +6677,7 @@ int cmd_bench(const std::filesystem::path& examples, bool json) {
                             .add("loader", jstr(NativeLib::loader()))
                             .add("cert_schema", jstr(kCertSchema))
                             .add("hybrid_schema", jstr(hybrid_schema_tag()))
-                            .add("live_units", jnum(uint64_t(std::size(cases))))
+                            .add("live_units", jnum(uint64_t(kLiveUnits)))
                             .add("live_passed", jnum(uint64_t(live_passed)))
                             .add("live", live_json.str())
                             .add("artifacts_total", jnum(uint64_t(art_total)))
@@ -7052,6 +7262,7 @@ int cmd_bench(const std::filesystem::path& examples, bool json) {
                                  .add("timing", jstr("block-interleaved lfence;rdtscp medians; jot timed through the gate on every call, "
                                                      "gate_n0_ns = the same handle call with an empty batch"))
                                  .add("benchmarks", p23_bench_json.str())
+                                 .add("radix_sort", radix_json.str())
                                  .add("passed", jbool(p23_ok))
                                  .str())
             .add("phase2_4", JObj()

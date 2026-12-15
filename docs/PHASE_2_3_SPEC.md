@@ -16,7 +16,7 @@ Raw `malloc`/`free` remains permanently forbidden inside `@cap.grant(none)` unit
 - **Scoped Lifetimes (`ArenaScope`) & Generation Tracking**:
   - `auto scope = arena.enter_scope();` saves `(watermark, scope_depth)` and increments the active generation counter.
   - Every allocated `ArenaSlice<T>` carries `(arena_id, generation, scope_depth, ptr, elem_size, count, capacity, align, writable)`.
-  - On `ArenaScope` destruction (RAII), `arena` rewinds its bump cursor to `watermark`, poisons/decommits or zeroes released bytes (configurable, zeroing committed reclaimed range to prevent cross-scope data leaks), and invalidates the scope's generation so **any subsequent attempt to pass an escaped `ArenaSlice<T>` to `ffi_call_wave_generic` is deterministically rejected (`borrow.expired_scope`)**!
+  - On `ArenaScope` destruction (RAII), `arena` rewinds its bump cursor to `watermark`, poisons/decommits or zeroes released bytes up to the highest byte that was ever live (configurable, zeroing committed reclaimed range to prevent cross-scope data leaks), and invalidates the scope's generation so **any subsequent attempt to pass an escaped `ArenaSlice<T>` to `ffi_call_wave_generic` is deterministically rejected (`borrow.expired_scope`)**!
 - **Borrow & Disjointness Verification**:
   - `ArenaSlice<T>::as_shared_arg()` (`Kind::RegionRO`) and `ArenaSlice<T>::as_exclusive_arg()` (`Kind::RegionMut`) populate `GenericArg` with `(arena_id, scope_gen, va_max_bytes)` metadata.
   - `ScopedVaArena::verify_live(arena_id, scope_gen)` validates in O(1) that the slice belongs to a live, non-expired scope before `_mm_lfence()` + RX execution.
@@ -80,6 +80,12 @@ Every container algorithm is written directly in canonical `.jots` (100% templat
 5. **`stdlib/sort_shell_u64.jots`** (`Sort` — deterministic in-place Shell sort):
    - `req arena.reserve_va(A, max_bytes = 262144, align = 64)`, `req proof.borrow(A, exclusive)`.
    - Nested `wave.while` (`gap = N >> 1; gap > 0; gap >>= 1`, inner gapped insertion pass with explicit `proof.terminates(max_steps = ...)`!) sorting `A[0..N)` in ascending order strictly in-place with zero recursion and zero auxiliary heap allocation, returning comparison/swap checksum or `N`!
+6. **`stdlib/sort_radix_u64.jots`** (`RadixSort<u64>` — 8-bit LSD radix sort, `N <= 65536`):
+   - `spec(N:u64, A:region_mut<u64,N>, Tmp:region_mut<u64,N>, Hist:region_mut<u64,256>) -> u64`, all three regions borrowed exclusively, with `req arena.reserve_va` of 524288 / 524288 / 2048 bytes. Returns the number of passes executed: one per byte lane in which at least two keys differ (constant lanes are skipped).
+   - Each pass zeroes `Hist`, counts, takes the exclusive prefix sum and scatters stably; `A` and `Tmp` swap roles after each pass, and an odd pass count copies `Tmp` back into `A`. `%b = bit.and(%x, 255)` bounds `Hist[%b]`; the scatter store is guarded by `%pos < N`, which proves its bound without a counting argument.
+   - `JOT-HYBRID/8`: Tier 1 pins the whole `@wave` body to a reference program up to SSA names (so for every `N`) and runs a `std::sort` oracle; Tier 2 proves `(x & 255) < 256`; Tier 3 accepts a constant loop limit reloaded by `mov r, imm` before the compare.
+   - `JotRadixSortU64::sort_in_place(arena, data)` keeps `Hist` / `Tmp` in an `ArenaScope` that ends with the call. `data` must reserve the unit's full window: `arena.alloc<uint64_t>(n, 64, kRadixMaxN)`.
+   - Reported separately from the five containers above, as `phase2_3.radix_sort` in `jot bench --json`.
 
 ---
 

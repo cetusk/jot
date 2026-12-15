@@ -1,6 +1,6 @@
-// jot_stdlib.hpp -- Phase 2.3 / Slice 2.3C: zero-overhead C++23 handles over the five verified stdlib containers
+// jot_stdlib.hpp -- Phase 2.3 / Slice 2.3C: zero-overhead C++23 handles over the six verified stdlib units
 //
-//   StdlibKernels   parses the five stdlib/*.jots units, compiles them with the untrusted wave compiler, certifies
+//   StdlibKernels   parses the six stdlib/*.jots units, compiles them with the untrusted wave compiler, certifies
 //                   them with the Minimal TCB (JOT-CERT/5), runs the 3-tier hybrid verifier (JOT-HYBRID/7; served
 //                   from a ProofCache when one is given, after a zero-trust re-certification of the cached bytes) and
 //                   maps each one W^X read-execute (ExecutableUnit::load re-verifies the exact bytes it maps). Every
@@ -15,6 +15,8 @@
 //                   insert_batch / lookup_batch / erase_batch through the hashmap unit's modes 0 / 1 / 2.
 //   JotRingBufU64   RingHdr { head, tail } + power-of-two Buf: enqueue_batch / dequeue_batch, len(), cap().
 //   JotSortU64      sort_in_place(slice): in-place Shell sort (N <= 4096, 64-byte aligned), returns the shift count.
+//   JotRadixSortU64 sort_in_place(arena, slice): LSD radix sort (N <= 65536) with its Tmp / Hist scratch in a transient
+//                   ArenaScope of `arena`; returns the number of 8-bit passes executed (byte lanes in which keys differ).
 //
 // Handles hold ArenaSlices bound to the scope that was innermost when they were created: after that ArenaScope
 // exits, every call fails closed in the ingress gate with borrow.expired_scope (the handle never dereferences
@@ -66,7 +68,8 @@ static_assert(sizeof(VecHdrU64) == 16 && alignof(VecHdrU64) == 8);
 static_assert(sizeof(RingHdrU64) == 16 && alignof(RingHdrU64) == 8);
 static_assert(sizeof(HashSlotU64) == 24 && alignof(HashSlotU64) == 8);
 
-enum class StdlibId : uint8_t { Vec = 0, Str = 1, HashMap = 2, RingBuf = 3, Sort = 4 };
+enum class StdlibId : uint8_t { Vec = 0, Str = 1, HashMap = 2, RingBuf = 3, Sort = 4, RadixSort = 5 };
+// The Phase 2.3 containers (StdlibKernels::units, ids 0..4). The radix sort (Opt-C2) is loaded beside them.
 inline constexpr size_t kStdlibUnits = 5;
 
 struct StdlibUnitSpec {
@@ -82,12 +85,15 @@ inline constexpr std::array<StdlibUnitSpec, kStdlibUnits> kStdlibSpecs{{
     {StdlibId::RingBuf, "ringbuf_u64.jots", "RingBuf<u64>", "Cap,Hdr,Buf,N,Items,mode"},
     {StdlibId::Sort, "sort_shell_u64.jots", "Sort<u64> (Shell)", "N,A"},
 }};
+inline constexpr StdlibUnitSpec kRadixSortSpec{StdlibId::RadixSort, "sort_radix_u64.jots", "RadixSort<u64> (LSD)", "N,A,Tmp,Hist"};
 
 // Container limits (the units' own req proof.size / arena.reserve_va bounds).
 inline constexpr uint64_t kVecMaxCap = 32768;          // Data: max_bytes = 262144
 inline constexpr uint64_t kHashMaxCap = 65536;         // Table: max_bytes = 1572864
 inline constexpr uint64_t kRingMaxCap = 32768;         // Buf: max_bytes = 262144
 inline constexpr uint64_t kSortMaxN = 4096;            // A: N <= 4096
+inline constexpr uint64_t kRadixMaxN = 65536;          // A, Tmp: N <= 65536, max_bytes = 524288
+inline constexpr uint64_t kRadixBuckets = 256;         // Hist: max_bytes = 2048
 inline constexpr uint64_t kStrInvalid = ~uint64_t(0) - 1;
 inline constexpr uint64_t kStrNotFound = ~uint64_t(0);
 inline constexpr uint64_t kHashMiss = ~uint64_t(0);
@@ -227,12 +233,13 @@ inline GenericArg unmodified_mut(std::span<const T> s, uint32_t align) {
 }  // namespace stdlib_detail
 
 // =====================================================================================
-// StdlibKernels: compile + certify + hybrid-verify + W^X load all five units
+// StdlibKernels: compile + certify + hybrid-verify + W^X load all six units
 // =====================================================================================
 struct StdlibKernels {
     std::array<StdlibUnit, kStdlibUnits> units;
+    StdlibUnit radix_sort;  // sort_radix_u64 (not loaded when adopt() was given no radix unit)
 
-    const StdlibUnit& unit(StdlibId id) const { return units[size_t(id)]; }
+    const StdlibUnit& unit(StdlibId id) const { return id == StdlibId::RadixSort ? radix_sort : units[size_t(id)]; }
 
     // `dir` holds stdlib/*.jots. With a ProofCache, verified reports are served / stored under the JOT-CACHE/5 key.
     static std::expected<StdlibKernels, std::string> build(const std::filesystem::path& dir, ProofCache* cache = nullptr) {
@@ -242,18 +249,27 @@ struct StdlibKernels {
             if (!u) return std::unexpected(u.error());
             k.units[i] = std::move(*u);
         }
+        auto r = stdlib_detail::build_unit(kRadixSortSpec, dir, cache);
+        if (!r) return std::unexpected(r.error());
+        k.radix_sort = std::move(*r);
         return std::move(k).check_layouts();
     }
 
     // Adopts units that a caller already compiled, certified and hybrid-verified (e.g. jot bench's pipelines), in
     // kStdlibSpecs order: every binding (contract <- IR, certificate <- IR + code, hybrid report <- IR + code +
-    // certificate) is re-checked before the unit is mapped W^X.
-    static std::expected<StdlibKernels, std::string> adopt(std::array<StdlibUnit, kStdlibUnits>&& units) {
+    // certificate) is re-checked before the unit is mapped W^X. Without a radix unit, JotRadixSortU64 refuses every call.
+    static std::expected<StdlibKernels, std::string> adopt(std::array<StdlibUnit, kStdlibUnits>&& units,
+                                                           std::optional<StdlibUnit> radix = std::nullopt) {
         StdlibKernels k;
         for (size_t i = 0; i < kStdlibUnits; ++i) {
             k.units[i] = std::move(units[i]);
             k.units[i].spec = kStdlibSpecs[i];
             if (auto why = stdlib_detail::finish_unit(k.units[i]); !why.empty()) return std::unexpected(why);
+        }
+        if (radix) {
+            k.radix_sort = std::move(*radix);
+            k.radix_sort.spec = kRadixSortSpec;
+            if (auto why = stdlib_detail::finish_unit(k.radix_sort); !why.empty()) return std::unexpected(why);
         }
         return std::move(k).check_layouts();
     }
@@ -458,6 +474,40 @@ struct JotSortU64 {
         const std::array<GenericArg, 2> args{GenericArg::u64(a.size()), GenericArg::region_mut(a.data(), a.size(), 64)};
         return k.unit(StdlibId::Sort).call(args);
     }
+};
+
+// =====================================================================================
+// JotRadixSortU64
+// =====================================================================================
+class JotRadixSortU64 {
+public:
+    explicit JotRadixSortU64(const StdlibKernels& k) : k_(&k) {}
+
+    // Sorts data[0..count) ascending (count <= 65536) and returns the number of radix passes executed: 0..8, one per byte
+    // lane in which at least two keys differ. `data` must be a slice with the unit's arena.reserve_va(A, max_bytes =
+    // 524288, align = 64) reservation, i.e. arena.alloc<uint64_t>(n, 64, kRadixMaxN). Tmp and Hist live in an ArenaScope
+    // of `arena` that ends with the call: their memory is zeroed and reclaimed on every path.
+    std::expected<uint64_t, std::string> sort_in_place(ScopedVaArena& arena, const ArenaSlice<uint64_t>& data) const {
+        return sort_in_place(*k_, arena, data);
+    }
+    static std::expected<uint64_t, std::string> sort_in_place(const StdlibKernels& k, ScopedVaArena& arena, const ArenaSlice<uint64_t>& data) {
+        const StdlibUnit& u = k.unit(StdlibId::RadixSort);
+        if (!u.exe.loaded()) return std::unexpected(std::string("JotRadixSortU64: these StdlibKernels were adopted without the sort_radix_u64 unit"));
+        if (data.count > kRadixMaxN) {
+            return std::unexpected(std::format("JotRadixSortU64: {} elements > req proof.size(N <= {})", data.count, kRadixMaxN));
+        }
+        const ArenaScope scope = arena.enter_scope();
+        const auto hist = arena.alloc<uint64_t>(size_t(kRadixBuckets), 64);
+        if (!hist) return std::unexpected(hist.error());
+        const auto tmp = arena.alloc<uint64_t>(data.count, 64, size_t(kRadixMaxN));
+        if (!tmp) return std::unexpected(tmp.error());
+        const std::array<GenericArg, 4> args{GenericArg::u64(data.count), GenericArg::from_arena_mut(data), GenericArg::from_arena_mut(*tmp),
+                                             GenericArg::from_arena_mut(*hist)};
+        return u.call(args);
+    }
+
+private:
+    const StdlibKernels* k_;
 };
 
 }  // namespace jot
