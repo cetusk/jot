@@ -83,6 +83,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cmath>
 #include <cstdint>
@@ -92,6 +93,8 @@
 #include <functional>
 #include <limits>
 #include <malloc.h>
+#include <memory>
+#include <new>
 #include <optional>
 #include <span>
 #include <type_traits>
@@ -423,6 +426,7 @@ public:
             cap_gate_ = o.cap_gate_;
             cap_slot_ = o.cap_slot_;
             watchdog_ = o.watchdog_;
+            load_id_ = o.load_id_;
         }
         return *this;
     }
@@ -600,6 +604,8 @@ public:
         u.cap_gate_ = again.uses_cap_gate;
         u.cap_slot_ = again.cap_slot_offset;
         u.watchdog_ = again.uses_watchdog;
+        static std::atomic<uint64_t> next_load_id{1};
+        u.load_id_ = next_load_id.fetch_add(1, std::memory_order_relaxed);
         return u;
     }
 
@@ -608,6 +614,9 @@ public:
         return reinterpret_cast<Fn>(mem_);
     }
     bool loaded() const noexcept { return mem_ != nullptr; }
+    // Process-unique serial of the load() that produced this unit (never reused, 0: never loaded). Every fact below
+    // is written once by load() and only ever moved as a whole, so two loaded units with one load_id are the same.
+    uint64_t load_id() const noexcept { return load_id_; }
     abi::KernelAbi abi() const noexcept { return abi_; }
     uint32_t required_align() const noexcept { return align_; }
     size_t size() const noexcept { return size_; }
@@ -684,6 +693,7 @@ private:
     bool cap_gate_ = false;
     uint32_t cap_slot_ = 0;
     bool watchdog_ = false;
+    uint64_t load_id_ = 0;
 };
 
 // PHASE_2_4_SPEC naming: the verified loader (zero-trust re-verification, sealed capability slot, W^X RX).
@@ -1401,7 +1411,7 @@ namespace ffi_detail {
 
 // a * b without wrapping, as an expected.
 inline std::optional<uint64_t> mul_u64(uint64_t a, uint64_t b) {
-    if (a != 0 && b > UINT64_MAX / a) return std::nullopt;
+    if (((a | b) >> 32) != 0 && a != 0 && b > UINT64_MAX / a) return std::nullopt;  // two 32-bit factors never wrap
     return a * b;
 }
 inline std::optional<uint64_t> add_u64(uint64_t a, uint64_t b) {
@@ -1845,15 +1855,18 @@ private:
 //      overflow / underflow: a non-finite or subnormal result is refused in O(1); a zero l2 norm is
 //      accepted only if every input element is zero (cold-path scan).
 // Phase 2.3 (PHASE_2_3_SPEC section 1.1), decoded once into the per-thread ContractPlan (no per-call heap):
-//   - an argument with arena_id != 0 must pass ScopedVaArena::verify_live(arena_id, scope_gen)
-//     (borrow.expired_scope)
+//   - an argument with arena_id != 0 must name a live arena and an active generation (borrow.expired_scope)
 //   - req proof.borrow(R, exclusive): R is RegionMut and byte-disjoint from EVERY other region argument,
 //     whether or not region.disjoint was declared (borrow.alias_conflict)
 //   - an arena-backed region lies inside a live allocation slot of its arena bound to scope_gen, and va_max_bytes
-//     does not overstate that slot's reserved VA (ScopedVaArena::verify_region; arena.contract_violation)
+//     does not overstate that slot's reserved VA (arena.contract_violation); both arena rules are one
+//     ScopedVaArena::verify_region_fast query per argument
 //   - req arena.reserve_va(R, max_bytes = B, align = A): R is RegionMut, address % A == 0 when non-NULL,
 //     span <= B, arena-backed R reserves va_max_bytes >= B, span <= va_max_bytes (arena.contract_violation)
 //   - req proof.pow2(P): P > 0 && (P & (P - 1)) == 0 (proof.pow2_violation)
+// Hot path: steps that depend only on (contract, unit) are decided once per thread and remembered in a GatePlan --
+// the contract by its MAC plus a comparison of EVERY authenticated field on every call, the unit by its never-reused
+// load_id. Everything that depends on the arguments, the registry or MXCSR is checked on every call.
 struct GenericArg {
     enum class Kind : uint8_t { ScalarU64, ScalarI64, ScalarF32, ScalarF64, ScalarBool, RegionRO, RegionMut };
     Kind kind = Kind::ScalarU64;
@@ -1866,35 +1879,45 @@ struct GenericArg {
     uint64_t scope_gen = 0;    // generation the slice is bound to: must still be active at the call
     size_t va_max_bytes = 0;   // reserved VA bytes from raw (0: unknown / not reserved)
 
-    static GenericArg u64(uint64_t v) { return GenericArg{Kind::ScalarU64, v, 0, 0, 1, 0, 0, 0}; }
-    static GenericArg i64(int64_t v) { return GenericArg{Kind::ScalarI64, uint64_t(v), 0, 0, 1, 0, 0, 0}; }
-    static GenericArg f32(float v) { return GenericArg{Kind::ScalarF32, uint64_t(std::bit_cast<uint32_t>(v)), 0, 0, 1, 0, 0, 0}; }
-    static GenericArg f64(double v) { return GenericArg{Kind::ScalarF64, std::bit_cast<uint64_t>(v), 0, 0, 1, 0, 0, 0}; }
-    static GenericArg boolean(bool v) { return GenericArg{Kind::ScalarBool, v ? 1u : 0u, 0, 0, 1, 0, 0, 0}; }
+    // A constructor (not an aggregate initializer), so that MSVC builds arguments directly in the caller's array
+    // instead of copying each one through a stack temporary (a failed store-to-load forward per argument).
+    GenericArg() = default;
+    JOT_FORCEINLINE GenericArg(Kind k, uint64_t bits, size_t elem_bytes, size_t n, uint32_t alignment, uint64_t arena, uint64_t gen,
+                               size_t va_bytes) noexcept
+        : kind(k), raw(bits), elem_size(elem_bytes), count(n), align(alignment), arena_id(arena), scope_gen(gen), va_max_bytes(va_bytes) {}
+
+    static JOT_FORCEINLINE GenericArg u64(uint64_t v) { return GenericArg(Kind::ScalarU64, v, 0, 0, 1, 0, 0, 0); }
+    static JOT_FORCEINLINE GenericArg i64(int64_t v) { return GenericArg(Kind::ScalarI64, uint64_t(v), 0, 0, 1, 0, 0, 0); }
+    static JOT_FORCEINLINE GenericArg f32(float v) { return GenericArg(Kind::ScalarF32, uint64_t(std::bit_cast<uint32_t>(v)), 0, 0, 1, 0, 0, 0); }
+    static JOT_FORCEINLINE GenericArg f64(double v) { return GenericArg(Kind::ScalarF64, std::bit_cast<uint64_t>(v), 0, 0, 1, 0, 0, 0); }
+    static JOT_FORCEINLINE GenericArg boolean(bool v) { return GenericArg(Kind::ScalarBool, v ? 1u : 0u, 0, 0, 1, 0, 0, 0); }
     template <class T>
-    static GenericArg region(const T* p, size_t n, uint32_t align = 1) {
-        return GenericArg{Kind::RegionRO, uint64_t(reinterpret_cast<uintptr_t>(p)), sizeof(T), n, align, 0, 0, 0};
+    static JOT_FORCEINLINE GenericArg region(const T* p, size_t n, uint32_t align = 1) {
+        return GenericArg(Kind::RegionRO, uint64_t(reinterpret_cast<uintptr_t>(p)), sizeof(T), n, align, 0, 0, 0);
     }
     template <class T>
-    static GenericArg region_mut(T* p, size_t n, uint32_t align = 1) {
-        return GenericArg{Kind::RegionMut, uint64_t(reinterpret_cast<uintptr_t>(p)), sizeof(T), n, align, 0, 0, 0};
+    static JOT_FORCEINLINE GenericArg region_mut(T* p, size_t n, uint32_t align = 1) {
+        return GenericArg(Kind::RegionMut, uint64_t(reinterpret_cast<uintptr_t>(p)), sizeof(T), n, align, 0, 0, 0);
     }
     // Untyped region (e.g. an array of a @type struct): elem_size must equal the declared layout size.
     static GenericArg region_bytes(const void* p, size_t elem_size, size_t n, bool mut, uint32_t align = 1) {
-        return GenericArg{mut ? Kind::RegionMut : Kind::RegionRO, uint64_t(reinterpret_cast<uintptr_t>(p)), elem_size, n, align, 0, 0, 0};
+        return GenericArg(mut ? Kind::RegionMut : Kind::RegionRO, uint64_t(reinterpret_cast<uintptr_t>(p)), elem_size, n, align, 0, 0, 0);
     }
     // Phase 2.3: arena-backed regions carry (arena_id, scope_gen, va_max_bytes), checked live by the gate.
     static GenericArg from_arena_desc(const ArenaArgDesc& d) {
-        return GenericArg{d.exclusive ? Kind::RegionMut : Kind::RegionRO, d.raw, d.elem_size, d.count, d.align, d.arena_id, d.scope_gen,
-                          d.va_max_bytes};
+        return GenericArg(d.exclusive ? Kind::RegionMut : Kind::RegionRO, d.raw, d.elem_size, d.count, d.align, d.arena_id, d.scope_gen,
+                          d.va_max_bytes);
+    }
+    // Same value as from_arena_desc(s.as_shared_arg() / s.as_exclusive_arg()), built in place.
+    template <class T>
+    static JOT_FORCEINLINE GenericArg from_arena_ro(const ArenaSlice<T>& s) {
+        return GenericArg(Kind::RegionRO, uint64_t(reinterpret_cast<uintptr_t>(s.ptr)), sizeof(T), s.count, s.align, s.arena_id,
+                          s.scope_gen, s.va_max_bytes);
     }
     template <class T>
-    static GenericArg from_arena_ro(const ArenaSlice<T>& s) {
-        return from_arena_desc(s.as_shared_arg());
-    }
-    template <class T>
-    static GenericArg from_arena_mut(const ArenaSlice<T>& s) {
-        return from_arena_desc(s.as_exclusive_arg());
+    static JOT_FORCEINLINE GenericArg from_arena_mut(const ArenaSlice<T>& s) {
+        return GenericArg(Kind::RegionMut, uint64_t(reinterpret_cast<uintptr_t>(s.ptr)), sizeof(T), s.count, s.align, s.arena_id,
+                          s.scope_gen, s.va_max_bytes);
     }
 };
 
@@ -1967,298 +1990,742 @@ inline constexpr const uint64_t& kAlwaysZeroFlag = kWatchdogZeroFlag;
 
 namespace ffi_detail {
 
-// The generic gate shared by ffi_call_wave_generic (cap == nullptr) and ffi_call_wave_supervised (cap != nullptr:
-// KernelCtx::cap_ctx / region_bounds are populated from the validated arguments and the dispatcher serves exactly
-// this KernelCtx on this thread for the duration of the call). watchdog_flag is never null.
-inline std::expected<GenericResult, std::string> wave_generic_call(const ExecutableUnit& unit, const IrContract& contract,
-                                                                   std::span<const GenericArg> args, CapContext* cap,
-                                                                   const uint64_t* watchdog_flag) {
-    using K = GenericArg::Kind;
-    auto fail = [](std::string m) { return std::unexpected(std::format("ffi.ingress_gate: {}", m)); };
+// =====================================================================================
+// GatePlan: what the generic gate derives once from an authenticated contract
+// =====================================================================================
 
-    // ---- 0. the contract describes exactly this verified, template-free unit ---------------
-    if (!unit.loaded()) return fail("unit is not loaded");
+// Decoded per-parameter rule. `scalar_only` is all-ones for a scalar and 0 for a region, so one branch-free
+// expression (arg_mismatch) covers kind, element size, stray metadata and value range.
+struct GateParam {
+    uint64_t elem_size = 0;       // declared region element bytes (0 for scalars)
+    uint64_t scalar_only = 0;     // these GenericArg words must be zero: count, arena_id, scope_gen, va_max_bytes
+    uint64_t range_bias = 0;      // (raw + range_bias) & range_mask == 0  <=>  raw fits the declared scalar width
+    uint64_t range_mask = 0;
+    uint64_t len_lit = 0;         // region length when len_arg == kLenLiteral
+    uint32_t align_mask = 0;      // proof.align - 1
+    int16_t len_arg = 0;          // >= 0: the length is this scalar argument; otherwise one of the two below
+    bool len_signed = false;      // ... which is signed (a negative value is not a length)
+    bool refused = false;         // sealed / index region or a zero element size: never callable through this gate
+    GenericArg::Kind kind = GenericArg::Kind::ScalarU64;
+    uint8_t slot = kNoSlot;       // 0 rcx, 1 rdx, 2 r8, kNoSlot: KernelCtx only
+
+    static constexpr uint8_t kNoSlot = 3;
+    static constexpr int16_t kLenLiteral = -1;  // one decimal literal
+    static constexpr int16_t kLenGeneral = -2;  // eval_plan_len
+};
+
+enum class GateRet : uint8_t { Void, Gpr, F32, F64 };
+
+// One authenticated string of a contract: its length and first 16 characters (`keep` masks the bytes past its end).
+struct TextKey {
+    static constexpr size_t kChars = 16;
+    alignas(16) std::array<uint8_t, kChars> text{};
+    alignas(16) std::array<uint8_t, kChars> keep{};
+    uint64_t size = 0;
+};
+
+// The authenticated fields of one parameter, laid out for matches_contract().
+struct ParamKey {
+    TextKey name, elem_type, len_expr;
+    uint64_t flags = 0;  // param_flags()
+    uint64_t elem_size = 0;
+    uint64_t elem_align = 0;
+    uint32_t req_align = 0;
+    int8_t in_gpr = 0;
+};
+
+struct GatePlan {
+    Digest mac{};
+    IrContract snapshot;        // the exact authenticated contract (hits compare every field with it or its keys)
+    std::vector<ParamKey> param_keys;
+    std::vector<std::pair<TextKey, TextKey>> disjoint_keys;  // in set order
+    TextKey ret_type, ftz_daz, fp_mode, lowering, uop_template, module_name;
+    bool has_long_text = false; // some keyed string exceeds TextKey::kChars: hits also run the TCB's same_contract
+    ContractPlan plan;
+    uint64_t bound_unit = 0;    // load_id of the unit whose certificate facts bind_unit matched with this contract,
+    uint32_t bound_scratch = 0; // and the spill_scratch_bytes it used (the one such field outside the MAC)
+    std::array<GateParam, abi::kKernelCtxMaxArgs> param{};
+    std::array<uint8_t, abi::kKernelCtxMaxArgs> region_indices{};
+    uint8_t region_count = 0;
+    GateRet ret = GateRet::Void;
+    ScalarTy ret_scalar = ScalarTy::U64;
+    bool callable = false;      // arity, preconditions and alignments are all representable by this gate
+    bool regs_ok = false;       // abi.reg_graph binds distinct rcx / rdx / r8 and ctx or rodata to r9
+    bool r9_rodata = false;
+    bool has_pow2 = false;
+    bool has_exclusive_borrows = false;
+    bool has_disjoint = false;
+    bool has_arena_reqs = false;
+    bool needs_egress_check = false;
+    bool zero_needs_scan = false;  // l2 norm: an exact zero result is accepted only after scanning the inputs
+    uint32_t mxcsr_mask = 0;    // the gate admits exactly (MXCSR & mxcsr_mask) == mxcsr_want
+    uint32_t mxcsr_want = 0;
+};
+
+inline constexpr uint32_t kMxcsrFtzDaz = 0x8040u;      // FTZ (bit 15) | DAZ (bit 6)
+inline constexpr uint32_t kMxcsrRounding = 0x6000u;    // 00 = round to nearest even
+inline constexpr uint32_t kMxcsrExcMasks = 0x1F80u;    // all six SIMD exceptions masked
+
+inline bool same_digest(const Digest& a, const Digest& b) noexcept {
+    uint64_t x[4], y[4];
+    static_assert(sizeof(x) == sizeof(Digest));
+    std::memcpy(x, a.data(), sizeof(x));
+    std::memcpy(y, b.data(), sizeof(y));
+    return ((x[0] ^ y[0]) | (x[1] ^ y[1]) | (x[2] ^ y[2]) | (x[3] ^ y[3])) == 0;
+}
+
+// Every std::string owns at least 16 readable bytes at data(): an in-object buffer or a larger heap block.
+static_assert(std::string().capacity() + 1 >= TextKey::kChars);
+
+JOT_FORCEINLINE __m128i load_text(const std::string& s) noexcept {
+#if defined(__SANITIZE_ADDRESS__)  // container annotations poison the bytes between size() and capacity()
+    alignas(16) std::array<char, TextKey::kChars> t{};
+    std::memcpy(t.data(), s.data(), std::min(s.size(), t.size()));
+    return _mm_load_si128(reinterpret_cast<const __m128i*>(t.data()));
+#else
+    return _mm_loadu_si128(reinterpret_cast<const __m128i*>(s.data()));
+#endif
+}
+
+inline TextKey make_text_key(const std::string& s) noexcept {
+    TextKey k;
+    k.size = s.size();
+    for (size_t i = 0; i < s.size() && i < TextKey::kChars; ++i) {
+        k.text[i] = uint8_t(s[i]);
+        k.keep[i] = 0xFF;
+    }
+    return k;
+}
+
+// Folds s != k into (bytes, words): branch-free, no call. Complete for strings of at most TextKey::kChars characters.
+JOT_FORCEINLINE void fold_text(const TextKey& k, const std::string& s, __m128i& bytes, uint64_t& words) noexcept {
+    const __m128i d = _mm_xor_si128(load_text(s), _mm_load_si128(reinterpret_cast<const __m128i*>(k.text.data())));
+    bytes = _mm_or_si128(bytes, _mm_and_si128(d, _mm_load_si128(reinterpret_cast<const __m128i*>(k.keep.data()))));
+    words |= uint64_t(s.size()) ^ k.size;
+}
+
+// is_region, is_mut, is_sealed, is_index and scalar as one word (five adjacent bytes of the parameter).
+JOT_FORCEINLINE uint64_t param_flags(const IrContract::IrParamSpec& p) noexcept {
+    using S = IrContract::IrParamSpec;
+    static_assert(offsetof(S, is_mut) == offsetof(S, is_region) + 1 && offsetof(S, is_sealed) == offsetof(S, is_region) + 2 &&
+                  offsetof(S, is_index) == offsetof(S, is_region) + 3 && offsetof(S, scalar) == offsetof(S, is_region) + 4 &&
+                  sizeof(ScalarTy) == 1 && sizeof(bool) == 1);
+    uint32_t b = 0;
+    std::memcpy(&b, reinterpret_cast<const std::byte*>(&p) + offsetof(S, is_region), sizeof(b));
+    return uint64_t(b) | uint64_t(p.scalar) << 32;
+}
+
+inline bool same_fns(const IrContract& a, const IrContract& b) noexcept {
+    for (size_t i = 0; i < a.fns.size(); ++i) {
+        const auto &f = a.fns[i], &g = b.fns[i];
+        if (f.stack_bound != g.stack_bound || f.params.size() != g.params.size() || f.name != g.name || f.ret_type != g.ret_type) return false;
+        for (size_t k = 0; k < f.params.size(); ++k) {
+            const auto &u = f.params[k], &v = g.params[k];
+            if (u.is_region != v.is_region || u.is_mut != v.is_mut || u.scalar != v.scalar || u.name != v.name || u.type_text != v.type_text) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+// The presented contract carries the plan's MAC and equals the authenticated contract in EVERY field that
+// absorb_contract() (jot_tcb.hpp) binds -- the same verdict as contract_detail::same_authenticated_fields on the
+// snapshot, without its ~25 out-of-line string comparisons. Must stay in step with absorb_contract().
+inline bool matches_contract(const GatePlan& P, const IrContract& c) noexcept {
+    const IrContract& a = P.snapshot;
+    const size_t np = P.param_keys.size();
+    if (c.params.size() != np || c.disjoint_pairs.size() != P.disjoint_keys.size() || c.fns.size() != a.fns.size() ||
+        c.arena_reqs.size() != a.arena_reqs.size() || c.borrow_reqs.size() != a.borrow_reqs.size() ||
+        c.pow2_params.size() != a.pow2_params.size()) {
+        return false;
+    }
+    __m128i bytes = _mm_setzero_si128();
+    uint64_t words = uint64_t(a.has_spill_frame != c.has_spill_frame) | uint64_t(a.ctx_gpr != c.ctx_gpr) |
+                     uint64_t(a.rodata_gpr != c.rodata_gpr) | uint64_t(a.has_higham_gamma != c.has_higham_gamma) |
+                     uint64_t(a.is_norm_l2 != c.is_norm_l2) | uint64_t(a.fp_unit != c.fp_unit) |
+                     uint64_t(a.spill_auto != c.spill_auto) | uint64_t(a.spill_max_scratch ^ c.spill_max_scratch) |
+                     uint64_t(a.has_call_graph != c.has_call_graph) | uint64_t(a.call_max_depth ^ c.call_max_depth) |
+                     uint64_t(a.call_max_stack_bytes ^ c.call_max_stack_bytes) | uint64_t(a.granted_caps ^ c.granted_caps);
+    const IrContract::IrParamSpec* p = c.params.data();
+    const ParamKey* k = P.param_keys.data();
+    for (size_t i = 0; i < np; ++i, ++p, ++k) {
+        words |= (param_flags(*p) ^ k->flags) | (uint64_t(p->elem_size) ^ k->elem_size) | (uint64_t(p->elem_align) ^ k->elem_align) |
+                 uint64_t(p->req_align ^ k->req_align) | uint64_t(p->in_gpr != k->in_gpr);
+        fold_text(k->name, p->name, bytes, words);
+        fold_text(k->elem_type, p->elem_type, bytes, words);
+        fold_text(k->len_expr, p->len_expr, bytes, words);
+    }
+    fold_text(P.ret_type, c.ret_type, bytes, words);
+    fold_text(P.ftz_daz, c.ftz_daz, bytes, words);
+    fold_text(P.fp_mode, c.fp_mode, bytes, words);
+    fold_text(P.lowering, c.lowering, bytes, words);
+    fold_text(P.uop_template, c.uop_template, bytes, words);
+    fold_text(P.module_name, c.module_name, bytes, words);
+    if (!P.disjoint_keys.empty()) {
+        auto x = c.disjoint_pairs.begin();
+        for (const auto& [l, r] : P.disjoint_keys) {
+            fold_text(l, x->first, bytes, words);
+            fold_text(r, x->second, bytes, words);
+            ++x;
+        }
+    }
+    for (size_t i = 0; i < a.arena_reqs.size(); ++i) words |= uint64_t(!(a.arena_reqs[i] == c.arena_reqs[i]));
+    for (size_t i = 0; i < a.borrow_reqs.size(); ++i) words |= uint64_t(!(a.borrow_reqs[i] == c.borrow_reqs[i]));
+    for (size_t i = 0; i < a.pow2_params.size(); ++i) words |= uint64_t(a.pow2_params[i] ^ c.pow2_params[i]);
+    if (words != 0 || !_mm_testz_si128(bytes, bytes) || !same_digest(P.mac, c.contract_mac) || !same_digest(a.ir_hash, c.ir_hash)) return false;
+    if (!a.fns.empty() && !same_fns(a, c)) return false;
+    return !P.has_long_text || same_contract(a, c);
+}
+
+// Rule of a scalar parameter: bool is 0 / 1, u8 / u16 / u32 are zero-extended, i8 / i16 / i32 sign-extended, f32
+// bits sit in the low dword, 64-bit types use every bit.
+inline GateParam make_scalar_rule(ScalarTy t) noexcept {
+    using K = GenericArg::Kind;
+    GateParam q;
+    q.scalar_only = ~uint64_t(0);
+    q.kind = t == ScalarTy::Bool  ? K::ScalarBool
+             : t == ScalarTy::F32 ? K::ScalarF32
+             : t == ScalarTy::F64 ? K::ScalarF64
+             : scalar_signed(t)   ? K::ScalarI64
+                                  : K::ScalarU64;
+    const unsigned bits = t == ScalarTy::Bool ? 1u : unsigned(scalar_size(t)) * 8u;
+    if (bits < 64) {
+        q.range_mask = ~uint64_t(0) << bits;
+        if (scalar_signed(t)) q.range_bias = uint64_t(1) << (bits - 1);
+    }
+    return q;
+}
+
+// Win64 argument slot of an abi.reg_graph in(..) GPR: rcx 0, rdx 1, r8 2, anything else -1.
+inline constexpr int gate_slot(int gpr) noexcept { return gpr == 1 ? 0 : gpr == 2 ? 1 : gpr == 8 ? 2 : -1; }
+
+// Decodes an authenticated contract (contract_minted returned `plan` for it).
+inline std::unique_ptr<GatePlan> make_gate_plan(const IrContract& c, const ContractPlan& plan) {
+    using K = GenericArg::Kind;
+    auto g = std::make_unique<GatePlan>();
+    GatePlan& P = *g;
+    P.mac = c.contract_mac;
+    P.snapshot = c;
+    P.plan = plan;
+    auto key = [&P](const std::string& t) {
+        P.has_long_text |= t.size() > TextKey::kChars;
+        return make_text_key(t);
+    };
+    P.param_keys.reserve(c.params.size());
+    for (const auto& p : c.params) {
+        P.param_keys.push_back(ParamKey{key(p.name), key(p.elem_type), key(p.len_expr), param_flags(p), p.elem_size, p.elem_align,
+                                        p.req_align, p.in_gpr});
+    }
+    P.disjoint_keys.reserve(c.disjoint_pairs.size());
+    for (const auto& [l, r] : c.disjoint_pairs) P.disjoint_keys.emplace_back(key(l), key(r));
+    P.ret_type = key(c.ret_type);
+    P.ftz_daz = key(c.ftz_daz);
+    P.fp_mode = key(c.fp_mode);
+    P.lowering = key(c.lowering);
+    P.uop_template = key(c.uop_template);
+    P.module_name = key(c.module_name);
+    P.callable = c.params.size() <= abi::kKernelCtxMaxArgs && plan.reqs_ok;
+    P.regs_ok = (c.ctx_gpr < 0 || c.ctx_gpr == 9) && (c.rodata_gpr < 0 || c.rodata_gpr == 9) && !(c.ctx_gpr == 9 && c.rodata_gpr == 9);
+    P.r9_rodata = c.rodata_gpr == 9;
+    bool bound[3] = {false, false, false};  // rcx, rdx, r8
+    for (size_t i = 0; i < c.params.size() && i < P.param.size(); ++i) {
+        const auto& p = c.params[i];
+        GateParam& q = P.param[i];
+        if (!p.is_region) {
+            q = make_scalar_rule(p.scalar);
+        } else {
+            P.region_indices[P.region_count++] = uint8_t(i);
+            q.kind = p.is_mut ? K::RegionMut : K::RegionRO;
+            q.elem_size = p.elem_size;
+            q.refused = p.is_sealed || p.is_index || p.elem_size == 0;
+            if (!std::has_single_bit(p.req_align)) P.callable = false;  // verify_ir admits powers of two only
+            q.align_mask = p.req_align - 1;
+            const ContractPlan::Len& L = plan.len[i];
+            q.len_arg = GateParam::kLenGeneral;
+            if (L.ok && L.terms.size() == 1 && L.terms[0].size() == 1) {
+                const ContractPlan::Atom& a = L.terms[0][0];
+                q.len_arg = a.arg >= 0 ? int16_t(a.arg) : GateParam::kLenLiteral;
+                q.len_lit = a.lit;
+                q.len_signed = a.sgn;
+            }
+        }
+        if (p.in_gpr < 0) continue;
+        const int slot = gate_slot(p.in_gpr);
+        if (slot < 0 || bound[slot]) {
+            P.regs_ok = false;
+        } else {
+            bound[slot] = true;
+            q.slot = uint8_t(slot);
+        }
+    }
+    for (const auto& r : plan.arena) {
+        if (!std::has_single_bit(r.align)) P.callable = false;  // verify_ir admits powers of two only
+    }
+    if (plan.ret_void) {
+        P.ret = GateRet::Void;
+    } else if (plan.ret_scalar) {
+        P.ret_scalar = *plan.ret_scalar;
+        P.ret = P.ret_scalar == ScalarTy::F32 ? GateRet::F32 : P.ret_scalar == ScalarTy::F64 ? GateRet::F64 : GateRet::Gpr;
+        P.needs_egress_check = c.has_higham_gamma && scalar_is_float(P.ret_scalar);
+        P.zero_needs_scan = c.is_norm_l2;
+    }
+    P.has_pow2 = !plan.pow2.empty();
+    P.has_exclusive_borrows = !plan.borrow.empty();
+    P.has_disjoint = !plan.disjoint.empty();
+    P.has_arena_reqs = !plan.arena.empty();
+    if (plan.ftz_daz_off) P.mxcsr_mask |= kMxcsrFtzDaz;
+    if (c.fp_unit) {
+        P.mxcsr_mask |= kMxcsrRounding | kMxcsrExcMasks;
+        P.mxcsr_want |= kMxcsrExcMasks;
+    }
+    return g;
+}
+
+// Per-thread plans of recently used contracts. t_last_plan is the most recently used one (constant-initialized:
+// no dynamic TLS initialization check on the hot path); it is cleared before the cache that owns it goes away.
+inline constinit thread_local GatePlan* t_last_plan = nullptr;
+
+struct GatePlanCache {
+    static constexpr size_t kEntries = 16;
+    std::array<std::unique_ptr<GatePlan>, kEntries> slot;
+    size_t next = 0;
+
+    GatePlanCache() = default;
+    GatePlanCache(const GatePlanCache&) = delete;
+    GatePlanCache& operator=(const GatePlanCache&) = delete;
+    ~GatePlanCache() { t_last_plan = nullptr; }
+};
+
+// The plan of a contract that verify_ir() minted with exactly these fields, nullptr for anything else.
+JOT_NOINLINE inline GatePlan* find_gate_plan(const IrContract& contract) {
+    thread_local GatePlanCache cache;
+    for (const auto& p : cache.slot) {
+        if (p && matches_contract(*p, contract)) return t_last_plan = p.get();
+    }
+    const ContractPlan* plan = contract_minted(contract);
+    if (!plan) return nullptr;
+    auto fresh = make_gate_plan(contract, *plan);
+    auto& slot = cache.slot[cache.next++ % GatePlanCache::kEntries];
+    t_last_plan = nullptr;
+    slot = std::move(fresh);
+    return t_last_plan = slot.get();
+}
+
+// Every gate rejection is built out of line: the hot path only tests and branches.
+template <class... A>
+[[nodiscard]] JOT_NOINLINE std::unexpected<std::string> refuse_raw(std::format_string<const A&...> f, const A&... a) {
+    return std::unexpected<std::string>(std::format(f, a...));
+}
+template <class... A>
+[[nodiscard]] JOT_NOINLINE std::unexpected<std::string> refuse(std::format_string<const A&...> f, const A&... a) {
+    return std::unexpected<std::string>("ffi.ingress_gate: " + std::format(f, a...));
+}
+
+// Step 0 of the gate, run when this thread has not yet matched `contract` with `unit`: the contract describes exactly
+// this verified, template-free unit. On success the pair is remembered in the plan (GatePlan::bound_unit).
+JOT_NOINLINE inline std::expected<GatePlan*, std::string> bind_unit(const ExecutableUnit& unit, const IrContract& contract, bool supervised,
+                                                                    bool has_watchdog_flag) {
+    if (!unit.loaded()) return refuse("unit is not loaded");
     const abi::KernelAbi kind = unit.abi();
     if (kind != abi::KernelAbi::WaveGeneric && kind != abi::KernelAbi::DotF32 && kind != abi::KernelAbi::AxpyF32 &&
         kind != abi::KernelAbi::ClampSumF32) {
-        return fail(std::format("kernel ABI '{}' has no generic KernelCtx entry", abi::abi_name(kind)));
+        return refuse("kernel ABI '{}' has no generic KernelCtx entry", abi::abi_name(kind));
     }
     if (unit.ir_hash() == Digest{} || contract.ir_hash != unit.ir_hash()) {
-        return fail("IrContract is not derived from the IR this unit's certificate is bound to");
+        return refuse("IrContract is not derived from the IR this unit's certificate is bound to");
     }
     // Every field below (params, lengths, disjointness, fp.mode, result type, register binding) is
     // trusted only if verify_ir() in this process minted exactly these values.
-    const ContractPlan* plan = contract_minted(contract);
-    if (!plan) return fail("IrContract MAC does not authenticate its fields (not minted by verify_ir)");
+    GatePlan* plan = find_gate_plan(contract);
+    if (!plan) return refuse("IrContract MAC does not authenticate its fields (not minted by verify_ir)");
     // (string-valued fields are pre-decoded in the authenticated plan, equal to the presented contract)
-    if (!plan->wave_ssa) return fail("only template-free uop.lower(wave_ssa) units use the generic KernelCtx ABI");
+    if (!plan->plan.wave_ssa) return refuse("only template-free uop.lower(wave_ssa) units use the generic KernelCtx ABI");
     // Phase 2.4: the authenticated @cap.grant is exactly the one the certificate was verified under, and a unit with
     // any capability is entered only through ffi_call_wave_supervised (never an unsandboxed generic call).
     if (contract.granted_caps != unit.granted_caps()) {
-        return fail(std::format("IR @cap.grant({}) != certificate @cap.grant({})", cap_mask_text(contract.granted_caps),
-                                cap_mask_text(unit.granted_caps())));
+        return refuse("IR @cap.grant({}) != certificate @cap.grant({})", cap_mask_text(contract.granted_caps),
+                      cap_mask_text(unit.granted_caps()));
     }
-    if (contract.granted_caps != 0 && cap == nullptr) {
-        return fail(std::format("@cap.grant({}) units are entered through ffi_call_wave_supervised only", cap_mask_text(contract.granted_caps)));
+    if (contract.granted_caps != 0 && !supervised) {
+        return refuse("@cap.grant({}) units are entered through ffi_call_wave_supervised only", cap_mask_text(contract.granted_caps));
     }
-    if (watchdog_flag == nullptr) return fail("watchdog flag is null");
+    if (!has_watchdog_flag) return refuse("watchdog flag is null");
     // Phase 2.2: spill-frame / @module units share the KernelCtx entry (code + 0). The authenticated contract
     // and the unit's digest-bound, re-verified certificate must agree exactly on the frame, the call graph
     // and the function count: a leaf certificate never runs under a spill-frame contract or vice versa.
     if (contract.has_spill_frame != unit.uses_spill_frame()) {
-        return fail(contract.has_spill_frame ? "IR declares abi.spill_frame but the certificate is a leaf (no spill frame)"
-                                             : "certificate has a spill frame but the IR declares a volatile-only leaf");
+        return refuse("{}", contract.has_spill_frame ? "IR declares abi.spill_frame but the certificate is a leaf (no spill frame)"
+                                                     : "certificate has a spill frame but the IR declares a volatile-only leaf");
     }
     if (contract.has_call_graph != unit.uses_call_graph() || unit.ir_fn_count() != 1 + contract.fns.size()) {
-        return fail(std::format("IR module ({} @fn, call graph {}) != certificate ({} functions, call graph {})", contract.fns.size(),
-                                contract.has_call_graph ? "on" : "off", unit.ir_fn_count(), unit.uses_call_graph() ? "on" : "off"));
+        return refuse("IR module ({} @fn, call graph {}) != certificate ({} functions, call graph {})", contract.fns.size(),
+                      contract.has_call_graph ? "on" : "off", unit.ir_fn_count(), unit.uses_call_graph() ? "on" : "off");
     }
     if (kind != abi::KernelAbi::WaveGeneric && (contract.has_spill_frame || contract.has_call_graph)) {
-        return fail("spill-frame / call-graph units are entered through the WaveGeneric ABI only");
+        return refuse("spill-frame / call-graph units are entered through the WaveGeneric ABI only");
     }
     // The certificate's measured frame and call graph must lie within the limits this contract declares
     // (the unit may have been certified under a looser IR that shares the same bytes).
     if (contract.has_spill_frame) {
         const uint32_t limit = contract.spill_auto ? contract.spill_max_scratch : contract.spill_scratch_bytes;
         if (unit.scratch_bytes() > limit) {
-            return fail(std::format("certified frame uses {} B of scratch, above the IR's abi.spill_frame {}={}", unit.scratch_bytes(),
-                                    contract.spill_auto ? "max_scratch" : "scratch", limit));
+            return refuse("certified frame uses {} B of scratch, above the IR's abi.spill_frame {}={}", unit.scratch_bytes(),
+                          contract.spill_auto ? "max_scratch" : "scratch", limit);
         }
     }
     if (contract.has_call_graph) {
         if (unit.call_graph_depth() > contract.call_max_depth) {
-            return fail(std::format("certified call depth {} exceeds abi.call_graph(max_depth={})", unit.call_graph_depth(),
-                                    contract.call_max_depth));
+            return refuse("certified call depth {} exceeds abi.call_graph(max_depth={})", unit.call_graph_depth(), contract.call_max_depth);
         }
         if (unit.call_graph_max_stack() > std::min(contract.call_max_stack_bytes, kCallGraphMaxStack)) {
-            return fail(std::format("certified worst-case stack {} B exceeds abi.call_graph(max_stack_bytes={})", unit.call_graph_max_stack(),
-                                    contract.call_max_stack_bytes));
+            return refuse("certified worst-case stack {} B exceeds abi.call_graph(max_stack_bytes={})", unit.call_graph_max_stack(),
+                          contract.call_max_stack_bytes);
         }
     }
     if (!contract.fns.empty()) {
         const auto& spans = unit.fn_spans();
         const auto& stack = unit.fn_stack_bytes();
         if (spans.size() - (unit.uses_cap_gate() ? 1u : 0u) != 1 + contract.fns.size() || stack.size() != spans.size()) {
-            return fail("certificate does not carry one verified span and stack bound per function");
+            return refuse("certificate does not carry one verified span and stack bound per function");
         }
         for (size_t i = 0; i < contract.fns.size(); ++i) {
             const auto& f = contract.fns[i];
             const FunctionSpan& h = spans[i + 1];
             if (h.name != f.name || !h.has_spill_frame || !h.spill_auto || h.max_scratch != fn_span_max_scratch(f.stack_bound)) {
-                return fail(std::format("certified span '{}' is not @fn {} under its proof.stack_bound({}) frame policy", h.name, f.name,
-                                        f.stack_bound));
+                return refuse("certified span '{}' is not @fn {} under its proof.stack_bound({}) frame policy", h.name, f.name, f.stack_bound);
             }
             if (stack[i + 1] > f.stack_bound) {
-                return fail(std::format("@fn {} needs {} B of stack, above its proof.stack_bound({})", f.name, stack[i + 1], f.stack_bound));
+                return refuse("@fn {} needs {} B of stack, above its proof.stack_bound({})", f.name, stack[i + 1], f.stack_bound);
             }
         }
     }
-    const bool ret_void = plan->ret_void;
-    const auto ret_scalar = plan->ret_scalar;
-    if (!ret_void && !ret_scalar) return fail(std::format("unsupported result type '{}'", contract.ret_type));
+    if (!plan->plan.ret_void && !plan->plan.ret_scalar) return refuse("unsupported result type '{}'", contract.ret_type);
+    plan->bound_unit = unit.load_id();
+    plan->bound_scratch = contract.spill_scratch_bytes;
+    return plan;
+}
 
-    // ---- 1. arity and per-argument kind / width ------------------------------------------
-    if (args.size() != contract.params.size()) {
-        return fail(std::format("{} arguments for {} @axiom parameters", args.size(), contract.params.size()));
-    }
-    if (args.size() > abi::kKernelCtxMaxArgs) return fail("more than 7 parameters do not fit the KernelCtx");
-    if (!plan->reqs_ok) return fail("arena / borrow / pow2 precondition names no parameter of the required kind");
-    // Phase 2.3 (1): every arena-backed argument belongs to a live arena and an active (non-exited) scope.
+// ---- cold diagnostics: each names the first violated rule of a call the gate already refused; none can accept ----
+
+JOT_NOINLINE inline std::unexpected<std::string> explain_arity(const IrContract& contract, const GatePlan& P, size_t nargs) {
+    if (nargs != contract.params.size()) return refuse("{} arguments for {} @axiom parameters", nargs, contract.params.size());
+    if (nargs > abi::kKernelCtxMaxArgs) return refuse("more than 7 parameters do not fit the KernelCtx");
+    if (!P.plan.reqs_ok) return refuse("arena / borrow / pow2 precondition names no parameter of the required kind");
+    return refuse("a proof.align / arena.reserve_va alignment is not a power of two");
+}
+
+JOT_NOINLINE inline std::unexpected<std::string> explain_expired(const IrContract& contract, std::span<const GenericArg> args, size_t i) {
+    return refuse_raw("borrow.expired_scope: '{}' (arena {}, generation {}) outlived its arena scope", contract.params[i].name,
+                      args[i].arena_id, args[i].scope_gen);
+}
+
+// Some argument does not match its @axiom parameter (expired arena arguments are named first).
+JOT_NOINLINE inline std::unexpected<std::string> explain_args(const IrContract& contract, std::span<const GenericArg> args) {
+    using K = GenericArg::Kind;
     for (size_t i = 0; i < args.size(); ++i) {
         const GenericArg& a = args[i];
-        if (a.arena_id == 0 && a.scope_gen == 0) continue;
-        if (!ScopedVaArena::verify_live(a.arena_id, a.scope_gen)) {
-            return std::unexpected(std::format("borrow.expired_scope: '{}' (arena {}, generation {}) outlived its arena scope",
-                                               contract.params[i].name, a.arena_id, a.scope_gen));
-        }
+        if ((a.arena_id != 0 || a.scope_gen != 0) && !ScopedVaArena::verify_live(a.arena_id, a.scope_gen)) return explain_expired(contract, args, i);
     }
     for (size_t i = 0; i < args.size(); ++i) {
         const GenericArg& a = args[i];
         const auto& p = contract.params[i];
-        if (!p.is_region && (a.arena_id != 0 || a.va_max_bytes != 0)) {
-            return fail(std::format("scalar '{}' carries arena region metadata", p.name));
-        }
+        if (!p.is_region && (a.arena_id != 0 || a.va_max_bytes != 0)) return refuse("scalar '{}' carries arena region metadata", p.name);
         if (p.is_region) {
-            if (p.is_sealed || p.is_index) {
-                return fail(std::format("'{}' is a sealed index region (use the SealedCsrMatrix gate)", p.name));
-            }
-            const K want = p.is_mut ? K::RegionMut : K::RegionRO;
-            if (a.kind != want) {
-                return fail(std::format("'{}' expects a {} region", p.name, p.is_mut ? "mutable" : "read-only"));
+            if (p.is_sealed || p.is_index) return refuse("'{}' is a sealed index region (use the SealedCsrMatrix gate)", p.name);
+            if (a.kind != (p.is_mut ? K::RegionMut : K::RegionRO)) {
+                return refuse("'{}' expects a {} region", p.name, p.is_mut ? "mutable" : "read-only");
             }
             if (p.elem_size == 0 || a.elem_size != p.elem_size) {
-                return fail(std::format("'{}' element size {} != declared {} ({})", p.name, a.elem_size, p.elem_size, p.elem_type));
+                return refuse("'{}' element size {} != declared {} ({})", p.name, a.elem_size, p.elem_size, p.elem_type);
             }
             continue;
         }
         const ScalarTy t = p.scalar;
-        const K want = t == ScalarTy::Bool ? K::ScalarBool
-                       : t == ScalarTy::F32 ? K::ScalarF32
-                       : t == ScalarTy::F64 ? K::ScalarF64
-                       : scalar_signed(t)   ? K::ScalarI64
-                                            : K::ScalarU64;
-        if (a.kind != want || a.elem_size != 0 || a.count != 0) {
-            return fail(std::format("'{}' expects a scalar {} argument", p.name, scalar_name(t)));
+        const GateParam want = make_scalar_rule(t);
+        if (a.kind != want.kind || a.elem_size != 0 || a.count != 0) {
+            return refuse("'{}' expects a scalar {} argument", p.name, scalar_name(t));
         }
-        const unsigned bits = unsigned(scalar_size(t)) * 8u;
-        bool in_range = true;
-        if (t == ScalarTy::Bool) {
-            in_range = a.raw <= 1;
-        } else if (bits < 64 && t != ScalarTy::F64) {
-            if (scalar_signed(t)) {
-                const int64_t v = int64_t(a.raw), lim = int64_t(1) << (bits - 1);
-                in_range = v >= -lim && v < lim;
-            } else {
-                in_range = (a.raw >> bits) == 0;  // u8 / u16 / u32 zero-extended, f32 bits in the low dword
+        if (((a.raw + want.range_bias) & want.range_mask) != 0) {
+            return refuse("'{}' value 0x{:x} does not fit {}", p.name, a.raw, scalar_name(t));
+        }
+    }
+    return refuse("arguments do not match the @axiom parameters");
+}
+
+// Region argument i violates its length, alignment or address rule (`len`: its evaluated declared length).
+JOT_NOINLINE inline std::unexpected<std::string> explain_region(const IrContract& contract, const GenericArg& a, size_t i,
+                                                                const std::optional<uint64_t>& len) {
+    const auto& p = contract.params[i];
+    if (!len) return refuse("length '{}' of '{}' is not evaluable from the scalar arguments", p.len_expr, p.name);
+    if (a.count < *len) return refuse("'{}' has {} elements, but the unit accesses {}", p.name, a.count, *len);
+    const auto nb = mul_u64(a.elem_size, a.count);
+    if (!nb) return refuse("'{}': elem_size * count overflows 64 bits", p.name);
+    const void* ptr = reinterpret_cast<const void*>(uintptr_t(a.raw));
+    if (ptr == nullptr) return refuse("'{}' is NULL with {} elements", p.name, a.count);
+    if (a.align == 0 || (a.align & (a.align - 1)) != 0) return refuse("'{}': claimed alignment {} is not a power of two", p.name, a.align);
+    if (a.raw % p.req_align != 0) return refuse("'{}' = {} violates proof.align({}, {})", p.name, ptr, p.name, p.req_align);
+    if (a.raw % a.align != 0) return refuse("'{}' = {} violates the caller-claimed alignment {}", p.name, ptr, a.align);
+    return refuse("'{}' + {} bytes wraps the address space", p.name, *nb);
+}
+
+JOT_NOINLINE inline std::unexpected<std::string> explain_arena_req(const IrContract::ArenaReq& r, const std::string& n, const GenericArg& a,
+                                                                   uint64_t bytes) {
+    if (a.kind != GenericArg::Kind::RegionMut) return refuse_raw("arena.contract_violation: '{}' is not a mutable region", n);
+    if (a.raw % r.align != 0) {
+        return refuse_raw("arena.contract_violation: '{}' = 0x{:x} is not aligned to arena.reserve_va align = {}", n, a.raw, r.align);
+    }
+    if (bytes > r.max_bytes) return refuse_raw("arena.contract_violation: '{}' spans {} bytes > max_bytes = {}", n, bytes, r.max_bytes);
+    if (a.arena_id != 0 && a.va_max_bytes < r.max_bytes) {
+        return refuse_raw("arena.contract_violation: '{}' reserves {} VA bytes < max_bytes = {}", n, a.va_max_bytes, r.max_bytes);
+    }
+    return refuse_raw("arena.contract_violation: '{}' spans {} bytes > its {} reserved VA bytes", n, bytes, a.va_max_bytes);
+}
+
+JOT_NOINLINE inline std::unexpected<std::string> explain_mxcsr(const GatePlan& P, uint32_t csr) {
+    if ((P.mxcsr_mask & csr & kMxcsrFtzDaz) != 0) return refuse_raw("{}", kFtzDazRejected);
+    if ((csr & kMxcsrRounding) != 0) return refuse("MXCSR rounding control {} is not round-to-nearest-even", (csr >> 13) & 3u);
+    return refuse("MXCSR exception masks 0x{:x} leave SIMD FP exceptions unmasked", (csr >> 7) & 0x3Fu);
+}
+
+JOT_NOINLINE inline std::unexpected<std::string> explain_regs(const IrContract& contract) {
+    if (contract.ctx_gpr >= 0 && contract.ctx_gpr != 9) return refuse("abi.reg_graph binds ctx to a register other than r9");
+    if (contract.rodata_gpr >= 0 && contract.rodata_gpr != 9) return refuse("abi.reg_graph binds rodata to a register other than r9");
+    if (contract.ctx_gpr == 9 && contract.rodata_gpr == 9) return refuse("abi.reg_graph binds both ctx and rodata to r9");
+    bool bound[3] = {false, false, false};
+    for (const auto& p : contract.params) {
+        if (p.in_gpr < 0) continue;
+        const int slot = gate_slot(p.in_gpr);
+        if (slot < 0 || bound[slot]) {
+            return refuse("abi.reg_graph in({}=>...) is not one distinct Win64 argument register rcx / rdx / r8", p.name);
+        }
+        bound[slot] = true;
+    }
+    return refuse("abi.reg_graph is not enterable through the generic KernelCtx ABI");
+}
+
+// Result bits of an f32 / f64 that are neither zero, subnormal, infinite nor NaN (biased exponent 1 .. max - 1).
+inline bool is_normal_result(uint64_t bits, bool f64) noexcept {
+    return f64 ? ((bits >> 52) & 0x7FFu) - 1u < 0x7FEu : ((bits >> 23) & 0xFFu) - 1u < 0xFEu;
+}
+
+inline bool is_zero_result(uint64_t bits, bool f64) noexcept { return f64 ? (bits << 1) == 0 : uint32_t(bits << 1) == 0; }
+
+// Egress verdict for a result that is not a normal number ("": accepted, which only an exact zero can be).
+JOT_NOINLINE inline std::string check_egress(const IrContract& contract, std::span<const GenericArg> args, std::span<const uint64_t> lens,
+                                             uint64_t xmm0_bits, bool f64) {
+    const double res = f64 ? std::bit_cast<double>(xmm0_bits) : double(std::bit_cast<float>(uint32_t(xmm0_bits)));
+    if (!std::isfinite(res)) return "ffi.egress_gate: non-finite result outside Higham domain";
+    if (res != 0.0) return "ffi.egress_gate: subnormal result outside Higham relative-error domain";
+    if (!contract.is_norm_l2) return {};
+    // A zero l2 norm is exact only if every input element is zero: otherwise a square underflowed.
+    for (size_t i = 0; i < args.size(); ++i) {
+        const auto& p = contract.params[i];
+        if (!p.is_region || lens[i] == 0) continue;
+        const void* base = reinterpret_cast<const void*>(uintptr_t(args[i].raw));
+        bool nonzero = false;
+        if (p.elem_type == "f64") {
+            const double* v = static_cast<const double*>(base);
+            for (uint64_t j = 0; j < lens[i] && !nonzero; ++j) nonzero = v[j] != 0.0;
+        } else if (p.elem_type == "f32") {
+            const float* v = static_cast<const float*>(base);
+            for (uint64_t j = 0; j < lens[i] && !nonzero; ++j) nonzero = v[j] != 0.0f;
+        }
+        if (nonzero) return "ffi.egress_gate: intermediate underflow in norm_l2";
+    }
+    return {};
+}
+
+// The generic gate shared by ffi_call_wave_generic (Supervised = false, cap == nullptr) and ffi_call_wave_supervised
+// (Supervised = true: KernelCtx::cap_ctx / region_bounds are populated from the validated arguments and the dispatcher
+// serves exactly this KernelCtx on this thread for the duration of the call). watchdog_flag is never null.
+template <bool Supervised>
+inline std::expected<GenericResult, std::string> wave_generic_call(const ExecutableUnit& unit, const IrContract& contract,
+                                                                   std::span<const GenericArg> args, [[maybe_unused]] CapContext* cap,
+                                                                   const uint64_t* watchdog_flag) {
+    // ---- 0. the contract describes exactly this verified, template-free unit. bind_unit decides that once; the
+    //         decision stands for a later call only if the presented contract still carries the same MAC AND the same
+    //         value in every authenticated field, and the unit is the same load() (see ExecutableUnit::load_id).
+    GatePlan* plan = t_last_plan;
+    if (plan == nullptr || !unit.loaded() || plan->bound_unit != unit.load_id() || plan->bound_scratch != contract.spill_scratch_bytes ||
+        !matches_contract(*plan, contract) || (!Supervised && contract.granted_caps != 0) || watchdog_flag == nullptr) [[unlikely]] {
+        auto b = bind_unit(unit, contract, Supervised, watchdog_flag != nullptr);
+        if (!b) return std::unexpected(std::move(b.error()));
+        plan = *b;
+    }
+    const GatePlan& P = *plan;
+
+    // ---- 1. arity and per-argument kind / width ------------------------------------------
+    const size_t n = args.size();
+    if (n != contract.params.size() || !P.callable) [[unlikely]] return explain_arity(contract, P, n);
+    uint64_t mismatch = 0, arena_backed = 0;
+    for (size_t i = 0; i < n; ++i) {
+        const GenericArg& a = args[i];
+        const GateParam& p = P.param[i];
+        arena_backed |= a.arena_id | a.scope_gen;
+        mismatch |= uint64_t(a.kind != p.kind) | uint64_t(p.refused) | (uint64_t(a.elem_size) ^ p.elem_size) |
+                    ((uint64_t(a.count) | a.arena_id | a.scope_gen | uint64_t(a.va_max_bytes)) & p.scalar_only) |
+                    ((a.raw + p.range_bias) & p.range_mask);
+    }
+    if (mismatch != 0) [[unlikely]] return explain_args(contract, args);
+
+    // Phase 2.3 (1): every arena-backed argument belongs to a live arena and an active (non-exited) scope, and
+    // [raw, raw + elem_size * count) lies inside the committed live extent of one allocation slot of that arena bound
+    // to scope_gen: one registry query per argument. An expired scope is reported here; a range outside its
+    // allocation, or a claimed va_max_bytes above the VA the slot really reserves, in step 2a.
+    uint32_t arena_outside = 0, arena_overstated = 0;
+    std::array<size_t, abi::kKernelCtxMaxArgs> avail;
+    if (arena_backed != 0) {
+        for (size_t k = 0; k < P.region_count; ++k) {
+            const size_t i = P.region_indices[k];
+            const GenericArg& a = args[i];
+            if (a.arena_id == 0 && a.scope_gen == 0) continue;
+            avail[i] = 0;
+            const auto nb = mul_u64(a.elem_size, a.count);  // an overflow is reported by step 2
+            if (!nb || !ScopedVaArena::verify_region_fast(a.arena_id, a.scope_gen, uintptr_t(a.raw), size_t(*nb), avail[i])) [[unlikely]] {
+                if (!ScopedVaArena::verify_live(a.arena_id, a.scope_gen)) return explain_expired(contract, args, i);
+                arena_outside |= 1u << i;
+                continue;
             }
+            arena_overstated |= uint32_t(a.va_max_bytes > avail[i]) << i;
         }
-        if (!in_range) return fail(std::format("'{}' value 0x{:x} does not fit {}", p.name, a.raw, scalar_name(t)));
     }
 
     // Phase 2.3 (4): req proof.pow2(P): P > 0 && (P & (P - 1)) == 0 (scalar kind / width checked above).
-    for (uint8_t pi : plan->pow2) {
-        const uint64_t v = args[pi].raw;
-        if (v == 0 || (v & (v - 1)) != 0) {
-            return std::unexpected(std::format("proof.pow2_violation: '{}' = {} is not a power of two", contract.params[pi].name, v));
+    if (P.has_pow2) {
+        for (uint8_t pi : P.plan.pow2) {
+            const uint64_t v = args[pi].raw;
+            if (v == 0 || (v & (v - 1)) != 0) [[unlikely]] {
+                return refuse_raw("proof.pow2_violation: '{}' = {} is not a power of two", contract.params[pi].name, v);
+            }
         }
     }
 
     // ---- 2. regions: non-NULL, alignment, length, no overflow / wrap ------------------------
-    std::array<uint64_t, abi::kKernelCtxMaxArgs> bytes{}, lens{};  // arity <= 7 checked above: no heap allocation
-    for (size_t i = 0; i < args.size(); ++i) {
-        const auto& p = contract.params[i];
-        if (!p.is_region) continue;
+    std::array<uint64_t, abi::kKernelCtxMaxArgs> bytes, lens;  // written for every region before any use
+    for (size_t k = 0; k < P.region_count; ++k) {
+        const size_t i = P.region_indices[k];
         const GenericArg& a = args[i];
-        const auto len = eval_plan_len(plan->len[i], args);
-        if (!len) return fail(std::format("length '{}' of '{}' is not evaluable from the scalar arguments", p.len_expr, p.name));
-        lens[i] = *len;
-        if (a.count < *len) return fail(std::format("'{}' has {} elements, but the unit accesses {}", p.name, a.count, *len));
+        const GateParam& p = P.param[i];
+        uint64_t len = p.len_lit;
+        if (p.len_arg >= 0) {
+            len = args[size_t(p.len_arg)].raw;
+            if (p.len_signed && int64_t(len) < 0) [[unlikely]] return explain_region(contract, a, i, std::nullopt);
+        } else if (p.len_arg == GateParam::kLenGeneral) {
+            const auto v = eval_plan_len(P.plan.len[i], args);
+            if (!v) [[unlikely]] return explain_region(contract, a, i, std::nullopt);
+            len = *v;
+        }
         const auto nb = mul_u64(a.elem_size, a.count);
-        if (!nb) return fail(std::format("'{}': elem_size * count overflows 64 bits", p.name));
+        if (a.count < len || !nb) [[unlikely]] return explain_region(contract, a, i, len);
+        lens[i] = len;
         bytes[i] = *nb;
         if (a.count == 0) continue;
-        const void* ptr = reinterpret_cast<const void*>(uintptr_t(a.raw));
-        if (ptr == nullptr) return fail(std::format("'{}' is NULL with {} elements", p.name, a.count));
-        if (a.align == 0 || (a.align & (a.align - 1)) != 0) return fail(std::format("'{}': claimed alignment {} is not a power of two", p.name, a.align));
-        if (a.raw % p.req_align != 0) return fail(std::format("'{}' = {} violates proof.align({}, {})", p.name, ptr, p.name, p.req_align));
-        if (a.raw % a.align != 0) return fail(std::format("'{}' = {} violates the caller-claimed alignment {}", p.name, ptr, a.align));
-        if (!range_ok(ptr, *nb)) return fail(std::format("'{}' + {} bytes wraps the address space", p.name, *nb));
+        const uint64_t claimed = uint64_t(a.align) - 1;
+        if (a.raw == 0 || a.align == 0 || (a.align & claimed) != 0 || (a.raw & (p.align_mask | claimed)) != 0 ||
+            a.raw > UINTPTR_MAX - *nb) [[unlikely]] {
+            return explain_region(contract, a, i, len);
+        }
     }
 
-    // ---- 2a. Phase 2.3: arena provenance. A live (arena_id, scope_gen) pair authenticates only memory of that
-    //          arena: [raw, raw + bytes) must lie inside [base, base + reserve_bytes) of arena_id, within the
-    //          committed live extent of one allocation slot bound to scope_gen; the caller-claimed va_max_bytes
-    //          may not overstate the reserved VA the registry records from raw to the end of that slot. ----------
-    for (size_t i = 0; i < args.size(); ++i) {
+    // ---- 2a. Phase 2.3: arena provenance (decided by the registry query above) ------------------------------
+    if ((arena_outside | arena_overstated) != 0) [[unlikely]] {
+        const size_t i = size_t(std::countr_zero(arena_outside | arena_overstated));
         const GenericArg& a = args[i];
-        if (!contract.params[i].is_region || (a.arena_id == 0 && a.scope_gen == 0)) continue;
-        const auto avail = ScopedVaArena::verify_region(a.arena_id, a.scope_gen, uintptr_t(a.raw), size_t(bytes[i]));
-        if (!avail) {
-            return std::unexpected(std::format("arena.contract_violation: '{}' = 0x{:x} + {} bytes is not a live allocation of arena {} "
-                                               "(generation {})",
-                                               contract.params[i].name, a.raw, bytes[i], a.arena_id, a.scope_gen));
+        if (((arena_outside >> i) & 1u) != 0) {
+            return refuse_raw("arena.contract_violation: '{}' = 0x{:x} + {} bytes is not a live allocation of arena {} (generation {})",
+                              contract.params[i].name, a.raw, bytes[i], a.arena_id, a.scope_gen);
         }
-        if (a.va_max_bytes > *avail) {
-            return std::unexpected(std::format("arena.contract_violation: '{}' claims {} reserved VA bytes, but arena {} reserves only {}",
-                                               contract.params[i].name, a.va_max_bytes, a.arena_id, *avail));
-        }
+        return refuse_raw("arena.contract_violation: '{}' claims {} reserved VA bytes, but arena {} reserves only {}",
+                          contract.params[i].name, a.va_max_bytes, a.arena_id, avail[i]);
     }
 
     // ---- 2b. Phase 2.3: req proof.borrow(R, exclusive): R is byte-disjoint from EVERY other region
     //          argument (checked before region.disjoint so an aliasing exclusive borrow is named as such) ----
-    for (const IrContract::BorrowReq& b : plan->borrow) {  // exclusive borrows only
-        const size_t ix = b.param_index;
-        const GenericArg& a = args[ix];
-        if (a.kind != K::RegionMut) {
-            return std::unexpected(std::format("borrow.alias_conflict: proof.borrow({}, exclusive) needs a mutable region",
-                                               contract.params[ix].name));
-        }
-        const void* px = reinterpret_cast<const void*>(uintptr_t(a.raw));
-        for (size_t j = 0; j < args.size(); ++j) {
-            if (j == ix || !contract.params[j].is_region) continue;
-            if (!disjoint_bytes(px, bytes[ix], reinterpret_cast<const void*>(uintptr_t(args[j].raw)), bytes[j])) {
-                return std::unexpected(std::format("borrow.alias_conflict: exclusive '{}' overlaps '{}'", contract.params[ix].name,
-                                                   contract.params[j].name));
+    if (P.has_exclusive_borrows) {
+        for (const IrContract::BorrowReq& b : P.plan.borrow) {  // exclusive borrows only
+            const size_t ix = b.param_index;
+            if (args[ix].kind != GenericArg::Kind::RegionMut) [[unlikely]] {
+                return refuse_raw("borrow.alias_conflict: proof.borrow({}, exclusive) needs a mutable region", contract.params[ix].name);
+            }
+            const void* px = reinterpret_cast<const void*>(uintptr_t(args[ix].raw));
+            for (size_t k = 0; k < P.region_count; ++k) {
+                const size_t j = P.region_indices[k];
+                if (j == ix) continue;
+                if (!disjoint_bytes(px, bytes[ix], reinterpret_cast<const void*>(uintptr_t(args[j].raw)), bytes[j])) [[unlikely]] {
+                    return refuse_raw("borrow.alias_conflict: exclusive '{}' overlaps '{}'", contract.params[ix].name, contract.params[j].name);
+                }
             }
         }
     }
     // ---- 3. req region.disjoint(a, b) ------------------------------------------------------
-    for (size_t d = 0; d < plan->disjoint.size(); ++d) {
-        const auto [jx, jy] = plan->disjoint[d];
-        const auto& [x, y] = plan->disjoint_names[d];
-        if (jx < 0 || jy < 0) return fail(std::format("region.disjoint({}, {}) names no parameter", x, y));
-        const size_t ix = size_t(jx), iy = size_t(jy);
-        const void* px = reinterpret_cast<const void*>(uintptr_t(args[ix].raw));
-        const void* py = reinterpret_cast<const void*>(uintptr_t(args[iy].raw));
-        if (!disjoint_bytes(px, bytes[ix], py, bytes[iy])) return fail(std::format("region.disjoint({}, {}) violated", x, y));
+    if (P.has_disjoint) {
+        for (size_t d = 0; d < P.plan.disjoint.size(); ++d) {
+            const auto [jx, jy] = P.plan.disjoint[d];
+            if (jx < 0 || jy < 0) [[unlikely]] {
+                return refuse("region.disjoint({}, {}) names no parameter", P.plan.disjoint_names[d].first, P.plan.disjoint_names[d].second);
+            }
+            const size_t ix = size_t(jx), iy = size_t(jy);
+            const void* px = reinterpret_cast<const void*>(uintptr_t(args[ix].raw));
+            const void* py = reinterpret_cast<const void*>(uintptr_t(args[iy].raw));
+            if (!disjoint_bytes(px, bytes[ix], py, bytes[iy])) [[unlikely]] {
+                return refuse("region.disjoint({}, {}) violated", P.plan.disjoint_names[d].first, P.plan.disjoint_names[d].second);
+            }
+        }
     }
 
-    // ---- 3b. Phase 2.3: req arena.reserve_va(R, max_bytes = B, align = A) --------------------------
-    for (const IrContract::ArenaReq& r : plan->arena) {
-        const size_t ix = r.param_index;
-        const GenericArg& a = args[ix];
-        const std::string& n = contract.params[ix].name;
-        if (a.kind != K::RegionMut) return std::unexpected(std::format("arena.contract_violation: '{}' is not a mutable region", n));
-        if (a.raw != 0 && a.raw % r.align != 0) {  // a non-NULL empty region is checked too
-            return std::unexpected(std::format("arena.contract_violation: '{}' = 0x{:x} is not aligned to arena.reserve_va align = {}", n,
-                                               a.raw, r.align));
-        }
-        if (bytes[ix] > r.max_bytes) {
-            return std::unexpected(std::format("arena.contract_violation: '{}' spans {} bytes > max_bytes = {}", n, bytes[ix], r.max_bytes));
-        }
-        if (a.arena_id != 0 && a.va_max_bytes < r.max_bytes) {
-            return std::unexpected(std::format("arena.contract_violation: '{}' reserves {} VA bytes < max_bytes = {}", n, a.va_max_bytes,
-                                               r.max_bytes));
-        }
-        if (a.va_max_bytes != 0 && bytes[ix] > a.va_max_bytes) {
-            return std::unexpected(std::format("arena.contract_violation: '{}' spans {} bytes > its {} reserved VA bytes", n, bytes[ix],
-                                               a.va_max_bytes));
+    // ---- 3b. Phase 2.3: req arena.reserve_va(R, max_bytes = B, align = A): R mutable, aligned (a non-NULL empty
+    //          region is checked too), span <= B, arena-backed R reserves >= B, span <= its reserved VA ------------
+    if (P.has_arena_reqs) {
+        for (const IrContract::ArenaReq& r : P.plan.arena) {
+            const size_t ix = r.param_index;
+            const GenericArg& a = args[ix];
+            if (a.kind != GenericArg::Kind::RegionMut || (a.raw & (uint64_t(r.align) - 1)) != 0 || bytes[ix] > r.max_bytes ||
+                (a.arena_id != 0 && a.va_max_bytes < r.max_bytes) || (a.va_max_bytes != 0 && bytes[ix] > a.va_max_bytes)) [[unlikely]] {
+                return explain_arena_req(r, contract.params[ix].name, a, bytes[ix]);
+            }
         }
     }
 
     // ---- 4. MXCSR: fp.mode ftz_daz=off; FP units also need round-to-nearest-even and every SIMD
-    //         exception masked (the IEEE-754 / gamma error model of the proofs, no #XM traps) -------
-    const unsigned csr = _mm_getcsr();
-    if (plan->ftz_daz_off && (csr & 0x8040u) != 0) return std::unexpected(std::string(kFtzDazRejected));
-    if (contract.fp_unit) {
-        if ((csr & 0x6000u) != 0) return fail(std::format("MXCSR rounding control {} is not round-to-nearest-even", (csr >> 13) & 3u));
-        if ((csr & 0x1F80u) != 0x1F80u) return fail(std::format("MXCSR exception masks 0x{:x} leave SIMD FP exceptions unmasked", (csr >> 7) & 0x3Fu));
+    //         exception masked (the IEEE-754 / gamma error model of the proofs, no #XM traps). One masked compare
+    //         over FTZ | DAZ | RC | exception masks, as far as this contract constrains them -------------------
+    if (P.mxcsr_mask != 0) {
+        const uint32_t csr = _mm_getcsr();
+        if ((csr & P.mxcsr_mask) != P.mxcsr_want) [[unlikely]] return explain_mxcsr(P, csr);
     }
 
     // ---- 5. registers + context, lfence, call ---------------------------------------------------
-    if (contract.ctx_gpr >= 0 && contract.ctx_gpr != 9) return fail("abi.reg_graph binds ctx to a register other than r9");
-    if (contract.rodata_gpr >= 0 && contract.rodata_gpr != 9) return fail("abi.reg_graph binds rodata to a register other than r9");
-    if (contract.ctx_gpr == 9 && contract.rodata_gpr == 9) return fail("abi.reg_graph binds both ctx and rodata to r9");
-    alignas(64) abi::KernelCtx ctx{};
+    if (!P.regs_ok) [[unlikely]] return explain_regs(contract);
+    // KernelCtx is an implicit-lifetime aggregate. A pure unit may read only rodata, arg[0..6] and *watchdog_flag, so
+    // exactly the first cache line and the three host words below are initialized; a capability unit's dispatcher also
+    // reads cap_args / region_bounds, so a supervised call starts from an all-zero context.
+    alignas(abi::KernelCtx) std::byte ctx_mem[sizeof(abi::KernelCtx)];
+    std::memset(ctx_mem, 0, Supervised ? sizeof(ctx_mem) : abi::kKernelCtxLegacyBytes);  // unused arg[] slots read as zero
+    abi::KernelCtx& ctx = *std::launder(reinterpret_cast<abi::KernelCtx*>(ctx_mem));
     ctx.rodata = &abi::kRodata;
     ctx.watchdog_flag = watchdog_flag;  // Phase 2.4: always a readable u64 (a static zero or the live watchdog flag)
-    uint64_t reg[3] = {0, 0, 0};  // rcx, rdx, r8
-    bool bound[3] = {false, false, false};
-    for (size_t i = 0; i < args.size(); ++i) {
+    ctx.cap_ctx = nullptr;
+    ctx.region_count = 0;
+    uint64_t reg[4] = {0, 0, 0, 0};  // rcx, rdx, r8, (GateParam::kNoSlot: KernelCtx only, never passed)
+    for (size_t i = 0; i < n; ++i) {
         ctx.arg[i] = args[i].raw;
-        const int g = contract.params[i].in_gpr;
-        if (g < 0) continue;
-        const int slot = g == 1 ? 0 : g == 2 ? 1 : g == 8 ? 2 : -1;
-        if (slot < 0 || bound[slot]) {
-            return fail(std::format("abi.reg_graph in({}=>...) is not one distinct Win64 argument register rcx / rdx / r8",
-                                    contract.params[i].name));
-        }
-        bound[slot] = true;
-        reg[slot] = args[i].raw;
+        reg[P.param[i].slot] = args[i].raw;
     }
-    const void* r9 = contract.rodata_gpr == 9 ? static_cast<const void*>(&abi::kRodata) : static_cast<const void*>(&ctx);
+    const void* r9 = P.r9_rodata ? static_cast<const void*>(&abi::kRodata) : static_cast<const void*>(&ctx);
     // Phase 2.4: supervised call -- the live region arguments (their declared extents, already validated above:
     // non-NULL, aligned, no wrap) become the only memory capability buffers may name; the host keeps its own copy.
-    std::optional<cap_detail::ActiveScope> active;
-    if (cap != nullptr) {
-        if (contract.rodata_gpr == 9) return fail("a capability unit needs r9 = &KernelCtx (the gate reads cap_args from it)");
+    [[maybe_unused]] std::conditional_t<Supervised, std::optional<cap_detail::ActiveScope>, char> active{};
+    if constexpr (Supervised) {
+        if (P.r9_rodata) return refuse("a capability unit needs r9 = &KernelCtx (the gate reads cap_args from it)");
         uint32_t nr = 0;
-        for (size_t i = 0; i < args.size(); ++i) {
+        for (size_t k = 0; k < P.region_count; ++k) {
+            const size_t i = P.region_indices[k];
             const auto& p = contract.params[i];
-            if (!p.is_region || lens[i] == 0) continue;
-            if (nr >= abi::kKernelCtxMaxRegions) return fail("more live regions than KernelCtx::region_bounds holds");
+            if (lens[i] == 0) continue;
+            if (nr >= abi::kKernelCtxMaxRegions) return refuse("more live regions than KernelCtx::region_bounds holds");
             const auto ext = mul_u64(lens[i], uint64_t(p.elem_size));
-            if (!ext) return fail(std::format("'{}': declared extent overflows 64 bits", p.name));
+            if (!ext) return refuse("'{}': declared extent overflows 64 bits", p.name);
             ctx.region_bounds[nr] = abi::KernelCtx::RegionBound{uintptr_t(args[i].raw), size_t(*ext), p.is_mut};
             cap->regions[nr] = ctx.region_bounds[nr];
             ++nr;
@@ -2269,46 +2736,31 @@ inline std::expected<GenericResult, std::string> wave_generic_call(const Executa
         cap->ctx = &ctx;
         active.emplace(&ctx, cap);
     }
+    // The plan is not touched after the call: a host callback of the unit could re-enter the gate on this thread.
+    const GateRet ret = P.ret;
+    const ScalarTy ret_scalar = P.ret_scalar;
+    const bool egress = P.needs_egress_check, zero_needs_scan = P.zero_needs_scan;
     GenericResult out;
     _mm_lfence();  // no speculative entry into the unit with unchecked arguments
-    if (ret_void) {
-        invoke_unit(unit.entry<GenericVoidFn>(), reg[0], reg[1], reg[2], r9);
-    } else if (*ret_scalar == ScalarTy::F32) {
-        out.xmm0_bits = uint64_t(std::bit_cast<uint32_t>(invoke_unit(unit.entry<GenericF32Fn>(), reg[0], reg[1], reg[2], r9)));
-    } else if (*ret_scalar == ScalarTy::F64) {
-        out.xmm0_bits = std::bit_cast<uint64_t>(invoke_unit(unit.entry<GenericF64Fn>(), reg[0], reg[1], reg[2], r9));
-    } else {
-        out.gpr_bits = normalize_gpr(invoke_unit(unit.entry<GenericGprFn>(), reg[0], reg[1], reg[2], r9), *ret_scalar);
+    switch (ret) {
+        case GateRet::Void: invoke_unit(unit.entry<GenericVoidFn>(), reg[0], reg[1], reg[2], r9); break;
+        case GateRet::F32:
+            out.xmm0_bits = uint64_t(std::bit_cast<uint32_t>(invoke_unit(unit.entry<GenericF32Fn>(), reg[0], reg[1], reg[2], r9)));
+            break;
+        case GateRet::F64:
+            out.xmm0_bits = std::bit_cast<uint64_t>(invoke_unit(unit.entry<GenericF64Fn>(), reg[0], reg[1], reg[2], r9));
+            break;
+        case GateRet::Gpr:
+            out.gpr_bits = normalize_gpr(invoke_unit(unit.entry<GenericGprFn>(), reg[0], reg[1], reg[2], r9), ret_scalar);
+            break;
     }
 
     // ---- 6. egress: a Higham gamma_f32 / gamma_f64 relative-error postcondition holds only inside
     //         the no-overflow / no-underflow domain of the standard model. O(1) on the result; the
     //         input scan runs only on the rare zero-norm cold path. ----------------------------------
-    if (contract.has_higham_gamma && ret_scalar && scalar_is_float(*ret_scalar)) {
-        const bool f64 = *ret_scalar == ScalarTy::F64;
-        const double res = f64 ? std::bit_cast<double>(out.xmm0_bits) : double(std::bit_cast<float>(uint32_t(out.xmm0_bits)));
-        const double tiny = f64 ? std::numeric_limits<double>::min() : double(std::numeric_limits<float>::min());
-        if (!std::isfinite(res)) return std::unexpected(std::string("ffi.egress_gate: non-finite result outside Higham domain"));
-        if (res != 0.0 && std::abs(res) < tiny) {
-            return std::unexpected(std::string("ffi.egress_gate: subnormal result outside Higham relative-error domain"));
-        }
-        if (res == 0.0 && contract.is_norm_l2) [[unlikely]] {
-            // A zero l2 norm is exact only if every input element is zero: otherwise a square underflowed.
-            for (size_t i = 0; i < args.size(); ++i) {
-                const auto& p = contract.params[i];
-                if (!p.is_region || lens[i] == 0) continue;
-                const void* base = reinterpret_cast<const void*>(uintptr_t(args[i].raw));
-                bool nonzero = false;
-                if (p.elem_type == "f64") {
-                    const double* v = static_cast<const double*>(base);
-                    for (uint64_t j = 0; j < lens[i] && !nonzero; ++j) nonzero = v[j] != 0.0;
-                } else if (p.elem_type == "f32") {
-                    const float* v = static_cast<const float*>(base);
-                    for (uint64_t j = 0; j < lens[i] && !nonzero; ++j) nonzero = v[j] != 0.0f;
-                }
-                if (nonzero) return std::unexpected(std::string("ffi.egress_gate: intermediate underflow in norm_l2"));
-            }
-        }
+    if (egress && !is_normal_result(out.xmm0_bits, ret == GateRet::F64) &&
+        (zero_needs_scan || !is_zero_result(out.xmm0_bits, ret == GateRet::F64))) [[unlikely]] {
+        if (auto why = check_egress(contract, args, lens, out.xmm0_bits, ret == GateRet::F64); !why.empty()) return std::unexpected(std::move(why));
     }
     return out;
 }
@@ -2319,7 +2771,7 @@ inline std::expected<GenericResult, std::string> wave_generic_call(const Executa
 // with any @cap.grant capability is refused (ffi_call_wave_supervised is its only entry).
 inline std::expected<GenericResult, std::string> ffi_call_wave_generic(const ExecutableUnit& unit, const IrContract& contract,
                                                                         std::span<const GenericArg> args) {
-    return ffi_detail::wave_generic_call(unit, contract, args, nullptr, &kAlwaysZeroFlag);
+    return ffi_detail::wave_generic_call<false>(unit, contract, args, nullptr, &kAlwaysZeroFlag);
 }
 
 // =====================================================================================
@@ -2356,7 +2808,7 @@ inline std::expected<SupervisedResult, std::string> ffi_call_wave_supervised(con
     cap.policy = &policy;
     cap.effective_caps = contract.granted_caps & policy.allowed_caps;
     cap.watchdog = &wd;
-    auto r = ffi_detail::wave_generic_call(unit, contract, args, &cap, wd.raw_flag());
+    auto r = ffi_detail::wave_generic_call<true>(unit, contract, args, &cap, wd.raw_flag());
     const WatchdogReport report = wd.finish();
     if (!r) return std::unexpected(r.error());
     return SupervisedResult{*r, report, std::move(cap.telemetry)};

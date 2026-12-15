@@ -14,6 +14,12 @@
 //                   level, valid until the arena itself is destroyed).
 //   verify_live()   O(1) mutex-guarded check that (arena_id, scope_gen) names a live arena and an active,
 //                   non-exited generation of it -- consumed by ffi_call_wave_generic (borrow.expired_scope).
+//   verify_region_fast()  verify_live() + allocation-slot containment in one query. A per-thread 8-entry cache of
+//                   allocation slots, each copied out of the registry under its mutex together with g_arena_epoch,
+//                   answers repeated queries without locking. Every registry mutation bumps g_arena_epoch before it
+//                   releases the mutex (hence before any page is zeroed, reused or unmapped), and a cached slot is
+//                   consulted only while the epoch still equals the one it was read under: a cache hit returns
+//                   exactly what the locked lookup would, and only successful lookups are ever cached.
 //
 // The arena object itself is single-owner (not internally synchronized); only the live registry is shared
 // across threads. This header never includes jot_runtime_win64.hpp: GenericArg converts from the
@@ -119,11 +125,59 @@ struct AllocRecord {
     uint64_t gen = 0;
 };
 
-// Trusted view of an arena-backed region: available reserved VA bytes from the region's first byte to the
-// end of the allocation slot that holds it.
-struct RegionGrant {
-    size_t va_available = 0;
+// Version of the process-wide live registry: bumped (release) while the registry mutex is held by EVERY mutation
+// (arena creation / destruction, scope entry / exit, allocation, growth). Readers that observe an unchanged epoch
+// (acquire) observe a registry that no completed mutation has touched. Starts at 1: epoch 0 is never current.
+alignas(64) inline constinit std::atomic<uint64_t> g_arena_epoch{1};
+
+// Declared right after the registry lock_guard: bumps the epoch on every exit path (exceptions included), before
+// the mutex is released.
+struct EpochBump {
+    EpochBump() = default;
+    EpochBump(const EpochBump&) = delete;
+    EpochBump& operator=(const EpochBump&) = delete;
+    ~EpochBump() { g_arena_epoch.fetch_add(1, std::memory_order_release); }
 };
+
+// One live allocation slot as the registry recorded it: absolute base address, committed live extent, reserved VA.
+// (RegionSlot / RegionCache are plain aggregates without member initializers: MSVC 14.38 rejects constinit on a
+// thread_local that holds an array of a class with them; always value-initialize with {}.)
+struct RegionSlot {
+    uint64_t arena_id;
+    uint64_t scope_gen;
+    uintptr_t base;
+    size_t live_bytes;
+    size_t va_reserved_bytes;
+
+    // [addr, addr + len) lies inside the live extent of this slot. The slot owns [base, base + va_reserved_bytes)
+    // plus its own first address (an empty slot): base + va_reserved_bytes already belongs to whatever follows.
+    bool holds(uintptr_t addr, size_t len) const noexcept {
+        const size_t rel = size_t(addr - base);  // addr < base wraps to a huge value and fails the first test
+        return (rel < va_reserved_bytes || rel == 0) && rel <= live_bytes && len <= live_bytes - rel;
+    }
+    size_t va_remaining(uintptr_t addr) const noexcept { return va_reserved_bytes - size_t(addr - base); }
+};
+
+// Per-thread slots verified under the registry mutex while g_arena_epoch was `epoch` (one epoch for all entries:
+// the first lookup under a newer epoch discards them all). Trivially destructible, so it is never torn down early.
+struct RegionCache {
+    static constexpr uint32_t kEntries = 8;
+    uint64_t epoch;
+    uint32_t used;
+    uint32_t next;
+    RegionSlot slot[kEntries];
+
+    void remember(uint64_t e, const RegionSlot& s) noexcept {
+        if (epoch != e) {
+            epoch = e;
+            used = next = 0;
+        }
+        slot[next] = s;
+        next = (next + 1) % kEntries;
+        if (used < kEntries) ++used;
+    }
+};
+inline constinit thread_local RegionCache t_region_cache{};
 
 // Process-wide live state of every arena: whether it is alive, which generations are active (the root
 // generation plus the stack of entered, not yet exited scopes), its VA reservation [base, base + reserve)
@@ -154,6 +208,7 @@ class Registry {
 public:
     void add_arena(uint64_t id, uint64_t root_gen, uintptr_t base, size_t reserve) {
         std::lock_guard<std::mutex> lock(mu_);
+        const EpochBump bump;
         LiveArenaState& s = arenas_[id];
         s.alive = true;
         s.active_generations.assign(1, root_gen);
@@ -165,6 +220,7 @@ public:
     // Records a new allocation slot (its offset is >= every recorded slot's end). May throw (bad_alloc).
     void add_alloc(uint64_t id, const AllocRecord& r) {
         std::lock_guard<std::mutex> lock(mu_);
+        const EpochBump bump;
         auto it = arenas_.find(id);
         if (it == arenas_.end() || !it->second.alive) return;
         it->second.allocs.push_back(r);
@@ -172,6 +228,7 @@ public:
     // Drops every allocation slot at or above the rewound bump cursor `watermark`.
     void release_allocs(uint64_t id, size_t watermark) noexcept {
         std::lock_guard<std::mutex> lock(mu_);
+        const EpochBump bump;
         auto it = arenas_.find(id);
         if (it == arenas_.end()) return;
         auto& v = it->second.allocs;
@@ -190,6 +247,7 @@ public:
     // Raises the live extent of the slot at `off` bound to `gen` to at least `live_bytes` (never past its VA).
     void set_live(uint64_t id, size_t off, uint64_t gen, size_t live_bytes) noexcept {
         std::lock_guard<std::mutex> lock(mu_);
+        const EpochBump bump;
         auto it = arenas_.find(id);
         if (it == arenas_.end()) return;
         AllocRecord* r = it->second.slot_at(off, gen);
@@ -197,8 +255,8 @@ public:
         if (live_bytes > r->live_bytes) r->live_bytes = live_bytes;
     }
     // [addr, addr + len) lies inside the live (committed) extent of one allocation slot of arena `id` that is
-    // bound to the active generation `gen`; reports the reserved VA bytes available from addr.
-    bool region(uint64_t id, uint64_t gen, uintptr_t addr, size_t len, RegionGrant& out) {
+    // bound to the active generation `gen`; reports that slot and the epoch it was read under.
+    bool region(uint64_t id, uint64_t gen, uintptr_t addr, size_t len, RegionSlot& out, uint64_t& epoch) {
         std::lock_guard<std::mutex> lock(mu_);
         auto g = gen_owner_.find(gen);
         if (g == gen_owner_.end() || g->second != id) return false;
@@ -209,13 +267,15 @@ public:
         const size_t off = size_t(addr - s.base);
         const AllocRecord* r = s.slot_at(off, gen);
         if (r == nullptr) return false;
-        const size_t rel = off - r->off;
-        if (rel > r->live_bytes || len > r->live_bytes - rel) return false;
-        out.va_available = r->va_bytes - rel;
+        const RegionSlot s_out{id, gen, s.base + r->off, r->live_bytes, r->va_bytes};
+        if (!s_out.holds(addr, len)) return false;
+        out = s_out;
+        epoch = g_arena_epoch.load(std::memory_order_relaxed);  // stable: every bump needs mu_
         return true;
     }
     void push_generation(uint64_t id, uint64_t gen) {
         std::lock_guard<std::mutex> lock(mu_);
+        const EpochBump bump;
         auto it = arenas_.find(id);
         if (it == arenas_.end() || !it->second.alive) return;
         it->second.active_generations.push_back(gen);
@@ -223,6 +283,7 @@ public:
     }
     void drop_generation(uint64_t id, uint64_t gen) noexcept {
         std::lock_guard<std::mutex> lock(mu_);
+        const EpochBump bump;
         gen_owner_.erase(gen);
         if (auto it = arenas_.find(id); it != arenas_.end()) {
             auto& v = it->second.active_generations;
@@ -236,6 +297,7 @@ public:
     }
     void kill_arena(uint64_t id) noexcept {
         std::lock_guard<std::mutex> lock(mu_);
+        const EpochBump bump;
         auto it = arenas_.find(id);
         if (it == arenas_.end()) return;
         it->second.alive = false;
@@ -462,14 +524,28 @@ public:
     // reserved VA bytes actually available from addr to the end of that slot (the trusted bound for va_max_bytes);
     // nullopt otherwise.
     static std::optional<size_t> verify_region(uint64_t arena_id, uint64_t scope_gen, uintptr_t addr, size_t byte_len) noexcept {
-        if (arena_id == 0 || scope_gen == 0) return std::nullopt;
-        try {
-            arena_detail::RegionGrant g;
-            if (!arena_detail::registry().region(arena_id, scope_gen, addr, byte_len, g)) return std::nullopt;
-            return g.va_available;
-        } catch (...) {
-            return std::nullopt;
+        size_t avail = 0;
+        if (!verify_region_fast(arena_id, scope_gen, addr, byte_len, avail)) return std::nullopt;
+        return avail;
+    }
+
+    // verify_region() as one query: no lock when this thread already verified the slot under the current epoch,
+    // one locked lookup otherwise. False (out_va_remaining untouched) covers an expired scope as well as a range
+    // outside the allocation: verify_live() tells them apart.
+    static bool verify_region_fast(uint64_t arena_id, uint64_t scope_gen, uintptr_t addr, size_t byte_len,
+                                   size_t& out_va_remaining) noexcept {
+        const uint64_t now = arena_detail::g_arena_epoch.load(std::memory_order_acquire);
+        const arena_detail::RegionCache& c = arena_detail::t_region_cache;
+        if (c.epoch == now) {
+            for (uint32_t i = 0; i < c.used; ++i) {
+                const arena_detail::RegionSlot& s = c.slot[i];
+                if (s.arena_id == arena_id && s.scope_gen == scope_gen && s.holds(addr, byte_len)) {
+                    out_va_remaining = s.va_remaining(addr);
+                    return true;
+                }
+            }
         }
+        return verify_region_locked(arena_id, scope_gen, addr, byte_len, out_va_remaining);
     }
 
     bool valid() const noexcept { return impl_ && !impl_->released; }
@@ -588,6 +664,22 @@ public:
     }
 
 private:
+    // Cache miss or registry changed: the authoritative lookup, remembered for this thread when it succeeds.
+    static bool verify_region_locked(uint64_t arena_id, uint64_t scope_gen, uintptr_t addr, size_t byte_len,
+                                     size_t& out_va_remaining) noexcept {
+        if (arena_id == 0 || scope_gen == 0) return false;
+        try {
+            arena_detail::RegionSlot s{};
+            uint64_t epoch = 0;
+            if (!arena_detail::registry().region(arena_id, scope_gen, addr, byte_len, s, epoch)) return false;
+            arena_detail::t_region_cache.remember(epoch, s);
+            out_va_remaining = s.va_remaining(addr);
+            return true;
+        } catch (...) {
+            return false;
+        }
+    }
+
     void destroy() noexcept {
         if (impl_) impl_->release();
         impl_.reset();
