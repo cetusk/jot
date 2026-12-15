@@ -5237,6 +5237,25 @@ int cmd_bench(const std::filesystem::path& examples, bool json) {
                 expect23(ok, std::format("Str sweep {} ({} B / {} B) vs UTF-8 + std::string_view::find", t, hay.size(), need.size()));
                 ++sweep_str;
             }
+            // long haystacks: every alignment of the SIMD block loops, their scalar tails and whole-character needles
+            for (int t = 0; t < 240; ++t) {
+                const std::string hay = utf8_text_ref(96 + splitmix64() % 928, t % 3 == 2);
+                auto lead = [&](size_t p) {
+                    while (p < hay.size() && (uint8_t(hay[p]) & 0xC0) == 0x80) ++p;
+                    return p;
+                };
+                const size_t at = lead(size_t(splitmix64() % hay.size()));
+                const std::string need = hay.substr(at, lead(std::min(hay.size(), at + 1 + size_t(splitmix64() % 48))) - at);
+                const auto r = JotStr::find_utf8(K, hay, need);
+                bool ok = false;
+                if (!utf8_valid_ref(hay) || !utf8_valid_ref(need)) {
+                    ok = !r && r.error().contains("utf8.invalid");
+                } else {
+                    ok = r && r->has_value() && **r == std::string_view(hay).find(need);
+                }
+                expect23(ok, std::format("Str long sweep {} ({} B / {} B) vs UTF-8 + std::string_view::find", t, hay.size(), need.size()));
+                ++sweep_str;
+            }
             // the needle may be a view into the haystack (the handle searches through a copy: region.disjoint)
             {
                 const std::string hay = "\xE3\x81\x82\xE3\x81\x84 needle \xF0\x9F\x98\x80 tail";

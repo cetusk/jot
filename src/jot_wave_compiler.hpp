@@ -322,6 +322,9 @@ enum class Op : uint8_t {
     // Phase 2.4
     CapCall,       // cap.<io op>(...): uimm = CapOpId; args / arg_region as call.direct (region base pointers or u64)
     WatchdogPoll,  // cap.watchdog_poll() -> bool
+    // 32-byte SIMD byte-slice masks over a region<u8>
+    ByteAsciiMask32,  // bit k (0..31) == (S[i + k] & 0x80) != 0
+    ByteEqMask32,     // bit k (0..31) == (S[i + k] == args[0])
 };
 
 enum class DivK : uint8_t { UDiv, URem, SDiv, SRem };
@@ -1828,6 +1831,20 @@ private:
             if (!(*et == Ty::U32 && *ty == Ty::U64)) result(*et);
             s.scalar_ty = *et;
             s.obligation = mem_obligation(s.region, affine);
+        } else if (op == "byte.ascii_mask32" || op == "byte.eq_mask32") {
+            // 32-byte slice mask: verify_ir requires the dominating proof.bounds(%idx + 31 < Len) witness
+            const bool is_eq = op == "byte.eq_mask32";
+            expect_args(a, is_eq ? 3 : 2, op);
+            result(Ty::U32);
+            s.op = is_eq ? Op::ByteEqMask32 : Op::ByteAsciiMask32;
+            s.region = region(a[0]);
+            s.index = index(a[1]);
+            const WParam& r = P.params[size_t(s.region)];
+            if (r.elem != Ty::U8 || r.es != 1) fail(std::format("{} needs a region<u8, Len>, '{}' is {}", op, r.name, r.type_text));
+            if (s.index.base.k != Operand::K::Val) fail(std::format("{}: the index must be %idx or %idx + <literal>", op));
+            s.scalar_ty = Ty::U8;
+            if (is_eq) s.args.push_back(typed(a[2], Ty::U8, op));
+            s.obligation = mem_obligation(s.region, affine);
         } else if (op == "load.vec<8>" || op == "load.vec<4>") {
             expect_args(a, 3, op);
             s.op = Op::LoadVec;
@@ -2247,12 +2264,16 @@ enum class MOp : uint8_t {
     Neg, Not, Bswap,           // rmw
     ShiftI,     // rmw, sub: group-2 digit (4 shl, 5 shr, 7 sar), imm: count
     ShiftCL,    // rmw, sub: digit, u0: count (precolored rcx)
+    ShiftX,     // def = u0 shl / shr / sar (u1 mod 64), sub: digit (BMI2 shlx / shrx / sarx r64)
     Imul,       // rmw, u0: source
     ImulI,      // def = u0 * imm
-    BitUn,      // sub: 0 popcnt, 1 tzcnt, 2 lzcnt
+    BitUn,      // sub: 0 popcnt, 1 tzcnt (l: r64, else r32), 2 lzcnt
     // Phase 2.1 (vector / FP)
     VMovQ, VMovToGp, VLoadSD, VStoreSD, VBcastMemSD, VBcastRegSD, VPBcastQ, VPCmpGtQ, VPMovSxDQ,
     VLoadPD, VStorePD, VMaskLoadPD, VMaskStorePD, VSqrt, VCvtSI, VCvtF, VCvtT, VPInt, Ucomis,
+    VPBcastB,    // ymm = 32 x the low byte of xmm u0
+    VPCmpEqB,    // ymm = per-byte (u0 == [m] | u1) ? 0xFF : 0
+    VPMovMskB,   // r32 = the 32 byte sign bits of ymm u0 (zero-extends)
     // Phase 2.2
     Call,        // call rel32 to @fn imm (1-based); ex: fixed argument registers; def: fixed rax / xmm0 result (or -1)
     DivGuard,    // u0: dividend (fixed rax), u1: divisor; def: quotient (rax) / remainder (rdx); defs_extra: the other
@@ -2438,6 +2459,7 @@ private:
     std::vector<int> fold_;  // value -> load statement folded into its single user
     std::vector<int> param_vreg_;
     std::map<std::pair<int, int>, int> cont_;  // (region, ub value) -> final cursor
+    std::map<std::pair<int, int64_t>, int> bcast_;  // byte.eq_mask32 needle (operand kind, id / literal) -> its ymm broadcast
     int cur_prov_ = -1;
     int cur_loop_ = -1;
     int ret_vreg_ = -1;
@@ -2815,6 +2837,37 @@ private:
         const int r = val_vreg_[size_t(v)];
         if (r < 0) fail(std::format("internal: value {} has no register", w.name));
         return r;
+    }
+
+    // byte.eq_mask32: the needle byte broadcast to 32 lanes (vmovd ; vpbroadcastb), one register per distinct operand.
+    static std::pair<int, int64_t> bcast_key(const Operand& o) {
+        return {int(o.k), o.k == Operand::K::Imm ? o.imm : int64_t(o.id)};
+    }
+    int byte_bcast(const Operand& o) {
+        if (const auto it = bcast_.find(bcast_key(o)); it != bcast_.end()) return it->second;
+        const int y = new_vreg(true);
+        MInst m{.op = MOp::VPBcastB, .def = y};
+        m.u[0] = vmov_from_gpr(gpr_of(o), false);
+        emit(std::move(m));
+        return y;
+    }
+    // Loop preheader: every needle a byte.eq_mask32 of the loop nest reads and the loop does not define is broadcast once,
+    // in front of the loop. The caller restores bcast_ where the preheader stops dominating.
+    void hoist_bcasts(const std::vector<int>& body) {
+        for (int id : body) {
+            const SStmt& s = P.stmts[size_t(id)];
+            if (s.op == Op::ByteEqMask32) {
+                const Operand& o = s.args[0];
+                if (bcast_.contains(bcast_key(o)) || (o.k == Operand::K::Val && val_vreg_[size_t(o.id)] < 0)) continue;
+                const int saved = std::exchange(cur_prov_, add_prov(s.text + "   [loop-invariant needle broadcast]", s.obligation));
+                const int y = byte_bcast(o);
+                bcast_[bcast_key(o)] = y;
+                cur_prov_ = saved;
+            }
+            hoist_bcasts(s.body);
+            hoist_bcasts(s.body2);
+            for (const auto& cs : s.cases) hoist_bcasts(cs.second);
+        }
     }
 
     int vec_of(const Operand& o) {
@@ -3302,7 +3355,13 @@ private:
                 if (imm32(a) && !imm32(b)) std::swap(a, b);
                 const int t = new_vreg(false);
                 int64_t k = 0;
-                if (imm32(b, &k)) {
+                if (imm32(b, &k) && (k == 3 || k == 5 || k == 9)) {  // lea t, [a + a * (k - 1)]
+                    MInst m{.op = MOp::Lea, .def = t};
+                    m.has_mem = true;
+                    m.m.base = m.m.index = gpr_of(a);
+                    m.m.scale = uint8_t(k - 1);
+                    emit(std::move(m));
+                } else if (imm32(b, &k)) {
                     MInst m{.op = MOp::ImulI, .def = t, .imm = k};
                     m.u[0] = gpr_of(a);
                     emit(std::move(m));
@@ -3363,6 +3422,15 @@ private:
             case Op::Shr:
             case Op::Sar: {
                 const unsigned w = int_bits(dty);
+                if (w == 64 && s.args[1].k != Operand::K::Imm) {
+                    const int d = new_vreg(false);
+                    MInst m{.op = MOp::ShiftX, .def = d, .sub = uint8_t(s.op == Op::Shl ? 4 : s.op == Op::Shr ? 5 : 7)};
+                    m.u[0] = gpr_of(s.args[0]);
+                    m.u[1] = gpr_of(s.args[1]);
+                    emit(std::move(m));
+                    def_g(d);
+                    return;
+                }
                 const int t = gpr_copy(s.args[0]);
                 if (s.op == Op::Shl) {
                     shift(4, t, s.args[1], w);
@@ -3401,14 +3469,13 @@ private:
             case Op::Ctz: {
                 const unsigned w = int_bits(dty);
                 int x = gpr_of(s.args[0]);
-                if (w < 64) {  // tzcnt(x | 1 << w): a zero input counts exactly w
+                if (w < 32) {  // tzcnt(x | 1 << w): a zero input counts exactly w (tzcnt r32 / r64 do so by themselves)
                     const int t = gpr_copy(s.args[0]);
-                    if (w <= 16) alu_i(1, t, int64_t(1) << w);
-                    else alu_r(1, t, mov_imm(int64_t(1) << w));
+                    alu_i(1, t, int64_t(1) << w);
                     x = t;
                 }
                 const int d = new_vreg(false);
-                MInst m{.op = MOp::BitUn, .def = d, .sub = 1};
+                MInst m{.op = MOp::BitUn, .def = d, .sub = 1, .l = w != 32};
                 m.u[0] = x;
                 emit(std::move(m));
                 def_g(d);
@@ -3519,6 +3586,34 @@ private:
                     return;
                 }
                 cse_[key] = d;
+                def_g(d);
+                return;
+            }
+            case Op::ByteAsciiMask32: {  // vmovdqu ymm, [S + i] ; vpmovmskb r32, ymm
+                const int y = new_vreg(true);
+                MInst ld{.op = MOp::VLoadDQ, .def = y};
+                ld.has_mem = true;
+                ld.m = mem(s.region, s.index, c);
+                emit(std::move(ld));
+                const int d = new_vreg(false);
+                MInst mk{.op = MOp::VPMovMskB, .def = d};
+                mk.u[0] = y;
+                emit(std::move(mk));
+                def_g(d);
+                return;
+            }
+            case Op::ByteEqMask32: {  // vpcmpeqb ymm, needle, [S + i] ; vpmovmskb r32, ymm
+                const int needle = byte_bcast(s.args[0]);
+                const int y = new_vreg(true);
+                MInst cm{.op = MOp::VPCmpEqB, .def = y};
+                cm.u[0] = needle;
+                cm.has_mem = true;
+                cm.m = mem(s.region, s.index, c);
+                emit(std::move(cm));
+                const int d = new_vreg(false);
+                MInst mk{.op = MOp::VPMovMskB, .def = d};
+                mk.u[0] = y;
+                emit(std::move(mk));
                 def_g(d);
                 return;
             }
@@ -3999,11 +4094,13 @@ private:
     void lower_arm(const std::vector<int>& body, Copy* c, const std::vector<int>& res) {
         std::vector<int>* saved_sink = yield_sink_;
         const auto saved_cont = cont_;  // cursor continuations established inside an arm are arm-local
+        const auto saved_bcast = bcast_;
         std::vector<int> ys;
         yield_sink_ = &ys;
         lower_block(body, c);
         yield_sink_ = saved_sink;
         cont_ = saved_cont;
+        bcast_ = saved_bcast;
         if (ys.size() != res.size()) fail("internal: arm yield arity");
         for (size_t j = 0; j < res.size(); ++j) copy_into(res[j], ys[j]);
     }
@@ -4187,6 +4284,9 @@ private:
     void lower_while(int id, Copy* c) {
         const SStmt& W = P.stmts[size_t(id)];
         cur_prov_ = add_prov(W.text + "   [preheader: iter values, step budget]", W.obligation);
+        const auto saved_bcast = bcast_;
+        hoist_bcasts(W.body);
+        hoist_bcasts(W.body2);
         const size_t nit = W.iters.size();
         std::vector<int> it(nit);
         for (size_t j = 0; j < nit; ++j) it[j] = init_value(W.inits[j], P.values[size_t(W.iters[j])].ty);
@@ -4249,6 +4349,7 @@ private:
         jcc(Cond::NZ, lhead, tag);
         cur_loop_ = saved_loop;
         label(lexit);
+        bcast_ = saved_bcast;
         for (size_t j = 0; j < nit; ++j) {
             val_vreg_[size_t(W.iters[j])] = -1;
             val_vreg_[size_t(W.results[j])] = it[j];
@@ -4357,7 +4458,8 @@ private:
             for (int id : body) {
                 const SStmt& s = P.stmts[size_t(id)];
                 const bool memop = s.op == Op::LoadScalar || s.op == Op::StoreScalar || s.op == Op::LoadVec ||
-                                   s.op == Op::StoreVec || s.op == Op::LoadMasked || s.op == Op::StoreMasked || s.op == Op::EnumStore;
+                                   s.op == Op::StoreVec || s.op == Op::LoadMasked || s.op == Op::StoreMasked || s.op == Op::EnumStore ||
+                                   s.op == Op::ByteAsciiMask32 || s.op == Op::ByteEqMask32;
                 if (memop && s.index.base.is_val(L.iv)) {
                     regions.insert(s.region);
                     ++addr;
@@ -4382,8 +4484,11 @@ private:
         const SStmt& L = P.stmts[size_t(id)];
         const bool leaf = !contains_for(L.body);
         if (!leaf && L.unroll != 1) fail("unroll(U > 1) is only supported on innermost wave.for loops");
+        const auto saved_bcast = bcast_;
+        hoist_bcasts(L.body);
         if (leaf) lower_leaf(id, outer);
         else lower_outer(id, outer);
+        bcast_ = saved_bcast;
     }
 
     // Outer-loop latch: every source is first copied to a fresh temporary (always simultaneous).
@@ -4758,7 +4863,7 @@ public:
     // A graph that colors at once is done. Otherwise the same MIR is allocated with each relief strategy and the cheapest
     // result under the loop-weighted frequencies is kept; Range (longest live range first) is the last resort.
     void run() {
-        const std::vector<MInst> code0 = L.code;
+        std::vector<MInst> code0 = L.code;
         const std::vector<VReg> vregs0 = L.vregs;
         const size_t prov0 = L.prov.size();
         std::string error;
@@ -4786,6 +4891,26 @@ public:
             if (const double c = weighted_cost(); !best || c < best->first) best = {c, st};
         }
         if (best) {
+            // A spilling unit is also tried with its short compare operands computed at their compare (sink_operands)
+            if (A.spill) {
+                std::vector<MInst> sunk = code0;
+                if (sink_operands(sunk)) {
+                    const std::vector<MInst> plain = std::exchange(code0, std::move(sunk));
+                    const auto before = best;
+                    for (const Strategy st : {Strategy::Single, Strategy::Bundle}) {
+                        if (st == Strategy::Bundle && !bundles_) break;
+                        if (!attempt(st)) continue;
+                        last = st;
+                        if (const double c = weighted_cost(); c < best->first) best = {c, st};
+                    }
+                    if (best != before) {
+                        if (best->second == last || attempt(best->second)) return;
+                    }
+                    code0 = plain;
+                    attempt(best->second);
+                    return;
+                }
+            }
             if (best->second == last || attempt(best->second)) return;
         } else if (attempt(Strategy::Range)) {
             return;
@@ -4842,13 +4967,53 @@ private:
             case MOp::VMaskLoad: case MOp::VPMaskLoad: case MOp::VBin: case MOp::VBinSS: case MOp::VFma: case MOp::VBlend:
             case MOp::VExtract: case MOp::VShuf: case MOp::Alu: case MOp::AluI:
             case MOp::LoadInt: case MOp::Ext: case MOp::Setcc: case MOp::Cmov: case MOp::Neg: case MOp::Not:
-            case MOp::Bswap: case MOp::ShiftI: case MOp::ShiftCL: case MOp::Imul: case MOp::ImulI: case MOp::BitUn:
+            case MOp::Bswap: case MOp::ShiftI: case MOp::ShiftCL: case MOp::ShiftX: case MOp::Imul: case MOp::ImulI: case MOp::BitUn:
             case MOp::VMovQ: case MOp::VMovToGp: case MOp::VLoadSD: case MOp::VBcastMemSD: case MOp::VBcastRegSD:
             case MOp::VPBcastQ: case MOp::VPCmpGtQ: case MOp::VPMovSxDQ: case MOp::VLoadPD: case MOp::VMaskLoadPD:
             case MOp::VSqrt: case MOp::VCvtSI: case MOp::VCvtF: case MOp::VCvtT: case MOp::VPInt: case MOp::SpillLoad:
+            case MOp::VPBcastB: case MOp::VPCmpEqB: case MOp::VPMovMskB:
                 return m.def >= 0;
             default: return false;
         }
+    }
+
+    // Moves `mov t, x ; <shift / and / or / xor / add / sub t, imm>..` down to the compare that first reads t when the
+    // whole life of t is one extended basic block (conditional branches only, no label) and x is read after the pair
+    // anyway: t then lives for the compare alone. The insertion point is a flag-killing compare, so no flags are lost.
+    bool sink_operands(std::vector<MInst>& code) const {
+        auto immediate = [](const MInst& m) {
+            return m.rmw && m.u[0] < 0 && !m.has_mem && m.clob < 0 && (m.op == MOp::ShiftI || (m.op == MOp::AluI && m.sub != 7 && m.sub != 2 && m.sub != 3));
+        };
+        auto compare = [](const MInst& m) { return m.op == MOp::CmpRR || m.op == MOp::TestRR || (m.op == MOp::AluI && m.sub == 7); };
+        bool any = false;
+        for (size_t i = code.size(); i-- > 0;) {
+            const MInst& mv = code[i];
+            if (mv.op != MOp::Mov || mv.def < 0 || mv.u[0] < 0 || mv.has_mem) continue;
+            const int t = mv.def, x = mv.u[0];
+            if (L.vregs[size_t(t)].fixed >= 0 || L.vregs[size_t(x)].fixed >= 0 || t == x) continue;
+            size_t e = i + 1;
+            while (e < code.size() && code[e].def == t && immediate(code[e])) ++e;
+            if (e == i + 1) continue;
+            size_t first = SIZE_MAX, x_last = 0, label = SIZE_MAX;
+            bool ok = true;
+            for (size_t j = 0; j < code.size() && ok; ++j) {
+                if (j >= i && j < e) continue;
+                const MInst& m = code[j];
+                if (j >= e && label == SIZE_MAX && (m.op == MOp::Label || m.op == MOp::Jmp || m.op == MOp::Ret)) label = j;
+                for_defs(m, [&](int v) { ok = ok && v != t && !(v == x && j >= e && label == SIZE_MAX); });
+                for_uses(m, [&](int v) {
+                    if (v == t) {
+                        ok = ok && j >= e && label == SIZE_MAX;
+                        if (first == SIZE_MAX) first = j;
+                    }
+                    if (v == x && j >= e) x_last = j;
+                });
+            }
+            if (!ok || first == SIZE_MAX || first == e || x_last < e || !compare(code[first])) continue;
+            std::rotate(code.begin() + std::ptrdiff_t(i), code.begin() + std::ptrdiff_t(e), code.begin() + std::ptrdiff_t(first));
+            any = true;
+        }
+        return any;
     }
 
     void dce() {
@@ -5929,12 +6094,36 @@ inline void peephole(Lowerer& L, const Allocator& RA) {
     std::array<std::array<Fact, 16>, 2> held{};
     auto cls = [&](int v) { return L.vregs[size_t(v)].vec ? size_t(1) : size_t(0); };
     const MInst* prev = nullptr;  // the previous encoded instruction of the straight-line run
+    int cmp_at = -1;              // a `cmp r, imm` whose flags and operand still hold
+    int zf_at = -1;               // an `and / or / xor r, ..` (64-bit) whose result and ZF / SF still hold
     for (size_t i = 0; i < code.size(); ++i) {
         MInst& m = code[i];
         if (m.op == MOp::Label) {
             held = {};
             prev = nullptr;
+            cmp_at = zf_at = -1;
             continue;
+        }
+        // instructions that leave the flags alone in every encoding
+        const bool neutral = m.op == MOp::Mov || (m.op == MOp::MovImm && m.imm != 0) || m.op == MOp::LoadQ || m.op == MOp::LoadD ||
+                             m.op == MOp::LoadInt || m.op == MOp::Cmov || m.op == MOp::Setcc || m.op == MOp::SpillLoad ||
+                             m.op == MOp::SpillStore || m.op == MOp::ShiftX || m.op == MOp::Jcc;
+        // a repeated `cmp r, imm` with only flag-neutral instructions (mov / load / cmovcc / setcc) since the first one
+        if (m.op == MOp::AluI && m.sub == 7 && !m.has_mem) {
+            if (cmp_at >= 0) {
+                const MInst& q = code[size_t(cmp_at)];
+                if (q.imm == m.imm && q.l == m.l && ph(q.def >= 0 ? q.def : q.u[0]) == ph(m.def >= 0 ? m.def : m.u[0])) {
+                    m.skip = true;
+                    continue;
+                }
+            }
+            cmp_at = int(i);
+        } else if (cmp_at >= 0) {
+            const MInst& q = code[size_t(cmp_at)];
+            const int r = ph(q.def >= 0 ? q.def : q.u[0]);
+            bool keep = neutral;
+            RA.for_defs(m, [&](int d) { keep = keep && !(cls(d) == 0 && ph(d) == r); });
+            if (!keep) cmp_at = -1;
         }
         if (m.op == MOp::Jmp) {
             size_t j = i + 1;
@@ -5942,6 +6131,19 @@ inline void peephole(Lowerer& L, const Allocator& RA) {
             m.skip = j < code.size() && code[j].op == MOp::Label;
             prev = nullptr;
             continue;
+        }
+        // `test r, r` with only flag-neutral instructions since the and / or / xor that produced r
+        if (m.op == MOp::TestRR && m.u[0] == m.u[1] && m.l && zf_at >= 0 && ph(code[size_t(zf_at)].def) == ph(m.u[0])) {
+            m.skip = true;
+            continue;
+        }
+        if ((m.op == MOp::Alu || m.op == MOp::AluI) && m.l && m.def >= 0 && (m.sub == 1 || m.sub == 4 || m.sub == 6)) {
+            zf_at = int(i);
+        } else if (zf_at >= 0) {
+            const int r = ph(code[size_t(zf_at)].def);
+            bool keep = neutral;
+            RA.for_defs(m, [&](int d) { keep = keep && !(cls(d) == 0 && ph(d) == r); });
+            if (!keep) zf_at = -1;
         }
         if (m.op == MOp::TestRR && prev && (prev->op == MOp::Alu || prev->op == MOp::AluI) && prev->l && prev->def >= 0 &&
             (prev->sub == 1 || prev->sub == 4 || prev->sub == 6) && ph(prev->def) == ph(m.u[0])) {
@@ -6213,6 +6415,7 @@ inline void emit_function(CodeBuffer& b, const Program& P, Lowerer& L, const All
                 a.shift_ri64(m.sub, kSh[m.sub & 7], R(m.def), uint8_t(m.imm));
                 break;
             }
+            case MOp::ShiftX: a.shift_x64(m.sub, R(m.def), R(m.u[0]), R(m.u[1])); break;
             case MOp::ShiftCL: {
                 static constexpr const char* kSh[8] = {"rol", "ror", "rcl", "rcr", "shl", "shr", "sal", "sar"};
                 if (R(m.u[0]) != RCX) fail("internal: variable shift count not in rcx");
@@ -6226,6 +6429,7 @@ inline void emit_function(CodeBuffer& b, const Program& P, Lowerer& L, const All
                 break;
             case MOp::BitUn:
                 if (m.sub == 0) a.popcnt_r64(R(m.def), R(m.u[0]));
+                else if (m.sub == 1 && !m.l) a.tzcnt_r32(R(m.def), R(m.u[0]));
                 else if (m.sub == 1) a.tzcnt_r64(R(m.def), R(m.u[0]));
                 else a.lzcnt_r64(R(m.def), R(m.u[0]));
                 break;
@@ -6240,6 +6444,9 @@ inline void emit_function(CodeBuffer& b, const Program& P, Lowerer& L, const All
             case MOp::VBcastRegSD: a.vbroadcastsd(R(m.def), RM::r(R(m.u[0]))); break;
             case MOp::VPBcastQ: a.vpbroadcastq(R(m.def), RM::r(R(m.u[0])), true); break;
             case MOp::VPCmpGtQ: a.vpcmpgtq(R(m.def), R(m.u[0]), rm(m, 1), true); break;
+            case MOp::VPBcastB: a.vpbroadcastb(R(m.def), RM::r(R(m.u[0]))); break;
+            case MOp::VPCmpEqB: a.vpcmpeqb(R(m.def), R(m.u[0]), rm(m, 1)); break;
+            case MOp::VPMovMskB: a.vpmovmskb(R(m.def), R(m.u[0])); break;
             case MOp::VPMovSxDQ: a.vpmovsxdq(R(m.def), RM::m(M(m.m)), true); break;
             case MOp::VLoadPD: a.vmovupd_load(R(m.def), M(m.m), true); break;
             case MOp::VStorePD: a.vmovupd_store(M(m.m), R(m.u[0]), true); break;

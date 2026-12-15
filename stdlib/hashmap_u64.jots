@@ -1,4 +1,4 @@
-@module std_hashmap
+@unit hashmap_u64_batch
 @cap.grant(none)
 @type struct HashSlot {
   field state:u64 @offset(0)
@@ -6,23 +6,6 @@
   field val:u64 @offset(16)
   layout size=24 align=8
 }
-@fn mix_key(k:u64) -> u64 {
-  proof.stack_bound(64)
-  %g:u64 = const.u64(11400714819323198485)
-  %a:u64 = iadd(k, %g)
-  %s1:u64 = bit.shr(%a, 30)
-  %b:u64 = bit.xor(%a, %s1)
-  %m1:u64 = const.u64(13787848793156543929)
-  %c:u64 = imul(%b, %m1)
-  %s2:u64 = bit.shr(%c, 27)
-  %d:u64 = bit.xor(%c, %s2)
-  %m2:u64 = const.u64(10723151780598845931)
-  %e:u64 = imul(%d, %m2)
-  %s3:u64 = bit.shr(%e, 31)
-  %f:u64 = bit.xor(%e, %s3)
-  wave.return(%f)
-}
-@unit hashmap_u64_batch
 @axiom spec(Cap:u64, Table:region_mut<HashSlot,Cap>, N:u64, Keys:region<u64,N>, Vals:region_mut<u64,N>, mode:u64) -> u64 {
   fp.mode(strict_ieee, ftz_daz=off)
   axiom.grounding(dim: Keys -> Table, probe: slot(k, s) == (mix_key(k) + s) & (Cap - 1), oracle: spec(Cap,Table,0,Keys,Vals,mode) == 0)
@@ -53,103 +36,203 @@
 @wave pipe<W=1>(Cap, Table, N, Keys, Vals, mode) verifies_algebraic(spec) {
   %z:u64 = const.u64(0)
   %one:u64 = const.u64(1)
-  %none:u64 = const.u64(18446744073709551615)
+  %g:u64 = const.u64(11400714819323198485)
+  %m1:u64 = const.u64(13787848793156543929)
+  %m2:u64 = const.u64(10723151780598845931)
   %mask:u64 = isub(Cap, 1)
   %op:u64 = cast.zext<u64>(mode)
-  wave.for %i = 0 to N step 1 unroll(1) iter(%cnt = %z) -> (%cnt1) {
-    proof.terminates(steps = N)
-    proof.affine_bounds(%i < N)
-    %k:u64 = load.scalar<u64>(Keys, %i)
-    %h:u64 = call.direct(mix_key, %k)
-    wave.while iter(%st = %z, %tomb = Cap) -> (%stf, %tombf) {
-      proof.terminates(max_steps = Cap)
-      %pos:u64 = iadd(%h, %st)
-      %slot:u64 = bit.and(%pos, %mask)
-      proof.bounds(%slot < Cap)
-      %state:u64 = struct.load_field(Table, %slot, state)
-      %key:u64 = struct.load_field(Table, %slot, key)
-      %inb:bool = cmp.lt(%st, Cap)
-      %isocc:bool = cmp.eq(%state, 1)
-      %keyne:bool = cmp.ne(%key, %k)
-      %other:bool = bit.and(%isocc, %keyne)
-      %istomb:bool = cmp.eq(%state, 2)
-      %skip:bool = bit.or(%other, %istomb)
-      %go:bool = bit.and(%inb, %skip)
-      wave.cond(%go)
-      %notomb:bool = cmp.eq(%tomb, Cap)
-      %first:bool = bit.and(%istomb, %notomb)
-      %tomb2:u64 = select.scalar(%first, %slot, %tomb)
-      %st2:u64 = iadd(%st, 1)
-      wave.yield(%st2, %tomb2)
-    }
-    %stop:bool = cmp.lt(%stf, Cap)
-    %pos2:u64 = iadd(%h, %stf)
-    %slot2:u64 = bit.and(%pos2, %mask)
-    proof.bounds(%slot2 < Cap)
-    %state2:u64 = struct.load_field(Table, %slot2, state)
-    %occ2:bool = cmp.eq(%state2, 1)
-    %hit:bool = bit.and(%stop, %occ2)
-    %hastomb:bool = cmp.ne(%tombf, Cap)
-    wave.switch (%op) -> (%r:u64) {
-      wave.case 0 {
-        %v:u64 = load.scalar<u64>(Vals, %i)
-        wave.if (%hit) -> (%r0:u64) {
-          struct.store_field(Table, %slot2, val, %v)
-          wave.yield(%one)
+  wave.switch (%op) -> (%res:u64) {
+    wave.case 0 {
+      wave.for %i = 0 to N step 1 unroll(1) iter(%c0 = %z) -> (%n0) {
+        proof.terminates(steps = N)
+        proof.affine_bounds(%i < N)
+        %k0:u64 = load.scalar<u64>(Keys, %i)
+        %ma0:u64 = iadd(%k0, %g)
+        %mb0:u64 = bit.shr(%ma0, 30)
+        %mc0:u64 = bit.xor(%ma0, %mb0)
+        %md0:u64 = imul(%mc0, %m1)
+        %me0:u64 = bit.shr(%md0, 27)
+        %mf0:u64 = bit.xor(%md0, %me0)
+        %mg0:u64 = imul(%mf0, %m2)
+        %mh0:u64 = bit.shr(%mg0, 31)
+        %h0:u64 = bit.xor(%mg0, %mh0)
+        wave.while iter(%s0 = %h0) -> (%f0) {
+          proof.terminates(max_steps = Cap)
+          %p0:u64 = bit.and(%s0, %mask)
+          proof.bounds(%p0 < Cap)
+          %st0:u64 = struct.load_field(Table, %p0, state)
+          %ky0:u64 = struct.load_field(Table, %p0, key)
+          %oc0:bool = cmp.eq(%st0, 1)
+          %ne0:bool = cmp.ne(%ky0, %k0)
+          %go0:bool = bit.and(%oc0, %ne0)
+          wave.cond(%go0)
+          %sn0:u64 = iadd(%s0, 1)
+          wave.yield(%sn0)
+        }
+        %q0:u64 = bit.and(%f0, %mask)
+        proof.bounds(%q0 < Cap)
+        %sq0:u64 = struct.load_field(Table, %q0, state)
+        %dead:bool = cmp.eq(%sq0, 2)
+        wave.if (%dead) -> (%dst:u64) {
+          %s9:u64 = iadd(%f0, 1)
+          wave.while iter(%st = %s9) -> (%ft) {
+            proof.terminates(max_steps = Cap)
+            %pt:u64 = bit.and(%st, %mask)
+            proof.bounds(%pt < Cap)
+            %stt:u64 = struct.load_field(Table, %pt, state)
+            %kyt:u64 = struct.load_field(Table, %pt, key)
+            %oct:bool = cmp.eq(%stt, 1)
+            %net:bool = cmp.ne(%kyt, %k0)
+            %got:bool = bit.and(%oct, %net)
+            %tbt:bool = cmp.eq(%stt, 2)
+            %skt:bool = bit.or(%got, %tbt)
+            wave.cond(%skt)
+            %snt:u64 = iadd(%st, 1)
+            wave.yield(%snt)
+          }
+          %qt:u64 = bit.and(%ft, %mask)
+          proof.bounds(%qt < Cap)
+          %sqt:u64 = struct.load_field(Table, %qt, state)
+          %kqt:u64 = struct.load_field(Table, %qt, key)
+          %oqt:bool = cmp.eq(%sqt, 1)
+          %eqt:bool = cmp.eq(%kqt, %k0)
+          %hqt:bool = bit.and(%oqt, %eqt)
+          %pick:u64 = select.scalar(%hqt, %qt, %q0)
+          wave.yield(%pick)
         }
         wave.else {
-          %spot:u64 = select.scalar(%hastomb, %tombf, %slot2)
-          %can:bool = bit.or(%stop, %hastomb)
-          wave.if (%can) -> (%r00:u64) {
-            proof.bounds(%spot < Cap)
-            struct.store_field(Table, %spot, key, %k)
-            struct.store_field(Table, %spot, val, %v)
-            struct.store_field(Table, %spot, state, %one)
-            wave.yield(%one)
-          }
-          wave.else {
-            wave.yield(%z)
-          }
-          wave.yield(%r00)
+          wave.yield(%q0)
         }
-        wave.yield(%r0)
-      }
-      wave.case 1 {
-        wave.if (%hit) -> (%r1:u64) {
-          %found:u64 = struct.load_field(Table, %slot2, val)
-          store.scalar<u64>(Vals, %i, %found)
-          wave.yield(%one)
-        }
-        wave.else {
-          store.scalar<u64>(Vals, %i, %none)
+        proof.bounds(%dst < Cap)
+        %sd:u64 = struct.load_field(Table, %dst, state)
+        %kd:u64 = struct.load_field(Table, %dst, key)
+        %od:bool = cmp.eq(%sd, 1)
+        %nd:bool = cmp.ne(%kd, %k0)
+        %full:bool = bit.and(%od, %nd)
+        wave.if (%full) -> (%r0:u64) {
           wave.yield(%z)
         }
-        wave.yield(%r1)
+        wave.else {
+          %v:u64 = load.scalar<u64>(Vals, %i)
+          struct.store_field(Table, %dst, key, %k0)
+          struct.store_field(Table, %dst, val, %v)
+          struct.store_field(Table, %dst, state, %one)
+          wave.yield(%one)
+        }
+        %d0:u64 = iadd(%c0, %r0)
+        wave.yield(%d0)
       }
-      wave.case 2 {
-        wave.if (%hit) -> (%r2:u64) {
-          %tomb_state:u64 = const.u64(2)
-          struct.store_field(Table, %slot2, state, %tomb_state)
+      wave.yield(%n0)
+    }
+    wave.case 1 {
+      %none:u64 = const.u64(18446744073709551615)
+      wave.for %j = 0 to N step 1 unroll(1) iter(%c1 = %z) -> (%n1) {
+        proof.terminates(steps = N)
+        proof.affine_bounds(%j < N)
+        %k1:u64 = load.scalar<u64>(Keys, %j)
+        %ma1:u64 = iadd(%k1, %g)
+        %mb1:u64 = bit.shr(%ma1, 30)
+        %mc1:u64 = bit.xor(%ma1, %mb1)
+        %md1:u64 = imul(%mc1, %m1)
+        %me1:u64 = bit.shr(%md1, 27)
+        %mf1:u64 = bit.xor(%md1, %me1)
+        %mg1:u64 = imul(%mf1, %m2)
+        %mh1:u64 = bit.shr(%mg1, 31)
+        %h1:u64 = bit.xor(%mg1, %mh1)
+        wave.while iter(%s1 = %h1) -> (%f1) {
+          proof.terminates(max_steps = Cap)
+          %p1:u64 = bit.and(%s1, %mask)
+          proof.bounds(%p1 < Cap)
+          %st1:u64 = struct.load_field(Table, %p1, state)
+          %ky1:u64 = struct.load_field(Table, %p1, key)
+          %oc1:bool = cmp.eq(%st1, 1)
+          %ne1:bool = cmp.ne(%ky1, %k1)
+          %go1:bool = bit.and(%oc1, %ne1)
+          %tb1:bool = cmp.eq(%st1, 2)
+          %sk1:bool = bit.or(%go1, %tb1)
+          wave.cond(%sk1)
+          %sn1:u64 = iadd(%s1, 1)
+          wave.yield(%sn1)
+        }
+        %q1:u64 = bit.and(%f1, %mask)
+        proof.bounds(%q1 < Cap)
+        %sq1:u64 = struct.load_field(Table, %q1, state)
+        %kq1:u64 = struct.load_field(Table, %q1, key)
+        %oq1:bool = cmp.eq(%sq1, 1)
+        %eq1:bool = cmp.eq(%kq1, %k1)
+        %hit1:bool = bit.and(%oq1, %eq1)
+        wave.if (%hit1) -> (%r1:u64) {
+          %found:u64 = struct.load_field(Table, %q1, val)
+          store.scalar<u64>(Vals, %j, %found)
+          wave.yield(%one)
+        }
+        wave.else {
+          store.scalar<u64>(Vals, %j, %none)
+          wave.yield(%z)
+        }
+        %d1:u64 = iadd(%c1, %r1)
+        wave.yield(%d1)
+      }
+      wave.yield(%n1)
+    }
+    wave.case 2 {
+      %tomb:u64 = const.u64(2)
+      wave.for %l = 0 to N step 1 unroll(1) iter(%c2 = %z) -> (%n2) {
+        proof.terminates(steps = N)
+        proof.affine_bounds(%l < N)
+        %k2:u64 = load.scalar<u64>(Keys, %l)
+        %ma2:u64 = iadd(%k2, %g)
+        %mb2:u64 = bit.shr(%ma2, 30)
+        %mc2:u64 = bit.xor(%ma2, %mb2)
+        %md2:u64 = imul(%mc2, %m1)
+        %me2:u64 = bit.shr(%md2, 27)
+        %mf2:u64 = bit.xor(%md2, %me2)
+        %mg2:u64 = imul(%mf2, %m2)
+        %mh2:u64 = bit.shr(%mg2, 31)
+        %h2:u64 = bit.xor(%mg2, %mh2)
+        wave.while iter(%s2 = %h2) -> (%f2) {
+          proof.terminates(max_steps = Cap)
+          %p2:u64 = bit.and(%s2, %mask)
+          proof.bounds(%p2 < Cap)
+          %st2:u64 = struct.load_field(Table, %p2, state)
+          %ky2:u64 = struct.load_field(Table, %p2, key)
+          %oc2:bool = cmp.eq(%st2, 1)
+          %ne2:bool = cmp.ne(%ky2, %k2)
+          %go2:bool = bit.and(%oc2, %ne2)
+          %tb2:bool = cmp.eq(%st2, 2)
+          %sk2:bool = bit.or(%go2, %tb2)
+          wave.cond(%sk2)
+          %sn2:u64 = iadd(%s2, 1)
+          wave.yield(%sn2)
+        }
+        %q2:u64 = bit.and(%f2, %mask)
+        proof.bounds(%q2 < Cap)
+        %sq2:u64 = struct.load_field(Table, %q2, state)
+        %kq2:u64 = struct.load_field(Table, %q2, key)
+        %oq2:bool = cmp.eq(%sq2, 1)
+        %eq2:bool = cmp.eq(%kq2, %k2)
+        %hit2:bool = bit.and(%oq2, %eq2)
+        wave.if (%hit2) -> (%r2:u64) {
+          struct.store_field(Table, %q2, state, %tomb)
           wave.yield(%one)
         }
         wave.else {
           wave.yield(%z)
         }
-        wave.yield(%r2)
+        %d2:u64 = iadd(%c2, %r2)
+        wave.yield(%d2)
       }
-      wave.default {
-        wave.yield(%z)
-      }
+      wave.yield(%n2)
     }
-    %cnt2:u64 = iadd(%cnt, %r)
-    wave.yield(%cnt2)
+    wave.default {
+      wave.yield(%z)
+    }
   }
-  wave.return(%cnt1)
+  wave.return(%res)
 }
 @silicon[x86_64.avx2_golden_cove] lowers(pipe<W=1>) verifies_hybrid(spec) {
   abi.reg_graph in(Cap=>rcx, Table=>rdx, N=>r8, ctx=>r9) out(result=>rax) clobber(rax, rcx, rdx, r8, r9, r10, r11, ymm0..ymm5) save(rbx, rsi, rdi, r12, r13, r14, r15) preserve(win64_nonvolatile)
   abi.spill_frame(auto, max_scratch=256)
-  abi.call_graph(max_depth=1, max_stack_bytes=512, acyclic=true)
   code.dsb_align(64)
   uop.lower(wave_ssa)
   proof.hazard_free(no_syscall, no_rowhammer, no_evex, no_indirect_branch, vzeroupper_before_ret, wx_cfi)

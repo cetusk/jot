@@ -28,6 +28,7 @@
 //   NEON      4S / 2D: fadd fsub fmul fdiv fmla fminnm fmaxnm fmin fmax faddp fcmgt fsqrt fabs fneg, add sub cmhi
 //             cmgt (4s/2d), mul (4s); 16B: eor orr(mov) and bsl mvn; 8B: cnt, addv b; dup (element / general,
 //             s / d), ins (general / element, s / d), umov (w <- s, x <- d), movi v.2d #ones, faddp s / d (pairwise)
+//             16B bytes (byte.ascii_mask32 / byte.eq_mask32): cmeq, addp, cmlt #0, dup v.16b, w
 //   scalar FP fadd fsub fmul fdiv fmadd fminnm fmaxnm fmin fmax fabs fneg fsqrt fcmp fcsel (s / d), fmov (s<-s,
 //             d<-d, s<-w, w<-s, d<-x, x<-d), fcvt (s<->d), scvtf (s / d <- x), fcvtzs (x <- s / d)
 //
@@ -265,6 +266,7 @@ enum class VK : uint8_t {
     Fadd, Fsub, Fmul, Fdiv, Fmla, Fminnm, Fmaxnm, Fmin, Fmax, Faddp, Fcmgt,
     Add, Sub, Mul, Cmhi, Cmgt, And, Orr, Eor, Bsl,
     Fsqrt, Fabs, Fneg, Not, Cnt,
+    CmeqB, AddpB, CmltB0,   // 16 byte lanes
 };
 
 enum class AddrMode : uint8_t { UImm, Reg, Post, Pre };
@@ -393,6 +395,9 @@ inline const char* vk_name(VK k) {
         case VK::Fneg: return "fneg";
         case VK::Not: return "mvn";
         case VK::Cnt: return "cnt";
+        case VK::CmeqB: return "cmeq";
+        case VK::AddpB: return "addp";
+        case VK::CmltB0: return "cmlt";
     }
     return "?";
 }
@@ -921,6 +926,7 @@ inline Inst decode(uint32_t w, int64_t pc) {
         {0x4EA03400u, VK::Cmgt, false, false},   {0x4EE03400u, VK::Cmgt, true, false},
         {0x6E201C00u, VK::Eor, false, true},     {0x4EA01C00u, VK::Orr, false, true},
         {0x4E201C00u, VK::And, false, true},     {0x6E601C00u, VK::Bsl, false, true},
+        {0x6E208C00u, VK::CmeqB, false, true},   {0x4E20BC00u, VK::AddpB, false, true},
     };
     for (const Same3& s : kSame3) {
         if ((w & 0xFFE0FC00u) == s.value) {
@@ -948,6 +954,7 @@ inline Inst decode(uint32_t w, int64_t pc) {
     static constexpr Misc2 kMisc2[] = {
         {0x6EA1F800u, VK::Fsqrt, false}, {0x6EE1F800u, VK::Fsqrt, true}, {0x4EA0F800u, VK::Fabs, false}, {0x4EE0F800u, VK::Fabs, true},
         {0x6EA0F800u, VK::Fneg, false},  {0x6EE0F800u, VK::Fneg, true},  {0x6E205800u, VK::Not, false},  {0x0E205800u, VK::Cnt, false},
+        {0x4E20A800u, VK::CmltB0, false},
     };
     for (const Misc2& s : kMisc2) {
         if ((w & 0xFFFFFC00u) == s.value) {
@@ -958,6 +965,7 @@ inline Inst decode(uint32_t w, int64_t pc) {
             D.v(rn);
             if (s.k == VK::Not) I.mnem = std::format("mvn v{}.16b, v{}.16b", rd, rn);
             else if (s.k == VK::Cnt) I.mnem = std::format("cnt v{}.8b, v{}.8b", rd, rn);
+            else if (s.k == VK::CmltB0) I.mnem = std::format("cmlt v{}.16b, v{}.16b, #0", rd, rn);
             else I.mnem = std::format("{} {}, {}", vk_name(s.k), varr(rd, s.dbl), varr(rn, s.dbl));
             return I;
         }
@@ -999,12 +1007,17 @@ inline Inst decode(uint32_t w, int64_t pc) {
         return I;
     }
     if ((w & 0xFFE0FC00u) == 0x4E000C00u) {  // dup (general)
-        if (imm5 != 4u && imm5 != 8u) return D.reject("isa.unsupported", "dup (general, non-4S/2D)", "only dup v.4s, w / dup v.2d, x are in the verified subset");
+        if (imm5 != 1u && imm5 != 4u && imm5 != 8u) {
+            return D.reject("isa.unsupported", "dup (general, non-16B/4S/2D)", "only dup v.16b, w / dup v.4s, w / dup v.2d, x are in the verified subset");
+        }
         I.op = Op::DupGen;
         I.fd = imm5 == 8u;
+        I.b16 = imm5 == 1u;
         D.v(rd);
         D.g(rn);
-        I.mnem = I.fd ? std::format("dup v{}.2d, {}", rd, gname(rn, true)) : std::format("dup {}, {}", vreg_q(rd), gname(rn, false));
+        I.mnem = I.b16  ? std::format("dup v{}.16b, {}", rd, gname(rn, false))
+                 : I.fd ? std::format("dup v{}.2d, {}", rd, gname(rn, true))
+                        : std::format("dup {}, {}", vreg_q(rd), gname(rn, false));
         return I;
     }
     if ((w & 0xFFE0FC00u) == 0x4E001C00u) {  // ins (general)
@@ -2181,6 +2194,9 @@ inline std::expected<uint64_t, Diagnostic> emulate_arm64(std::span<const uint8_t
                     set_dlane(q, 0, e);
                     set_dlane(q, 1, e);
                     wq(I.rd, q);
+                } else if (I.b16) {
+                    const uint32_t e = uint32_t(rg(I.rn, false) & 0xFFu) * 0x01010101u;
+                    wq(I.rd, {e, e, e, e});
                 } else {
                     const uint32_t e = uint32_t(rg(I.rn, false));
                     wq(I.rd, {e, e, e, e});
@@ -2193,7 +2209,16 @@ inline std::expected<uint64_t, Diagnostic> emulate_arm64(std::span<const uint8_t
                 const auto b = state.v[I.rm];
                 const auto d = state.v[I.rd];
                 std::array<uint32_t, 4> r{};
-                if (I.b16) {
+                if (I.vk == VK::CmeqB || I.vk == VK::AddpB) {  // 16 byte lanes
+                    std::array<uint8_t, 16> x{}, y{}, o{};
+                    std::memcpy(x.data(), a.data(), 16);
+                    std::memcpy(y.data(), b.data(), 16);
+                    for (unsigned l = 0; l < 16; ++l) {
+                        if (I.vk == VK::CmeqB) o[l] = x[l] == y[l] ? 0xFF : 0;
+                        else o[l] = l < 8 ? uint8_t(x[2 * l] + x[2 * l + 1]) : uint8_t(y[2 * (l - 8)] + y[2 * (l - 8) + 1]);
+                    }
+                    std::memcpy(r.data(), o.data(), 16);
+                } else if (I.b16) {
                     for (unsigned l = 0; l < 4; ++l) {
                         switch (I.vk) {
                             case VK::And: r[l] = a[l] & b[l]; break;
@@ -2256,7 +2281,9 @@ inline std::expected<uint64_t, Diagnostic> emulate_arm64(std::span<const uint8_t
             case Op::V2: {
                 const auto a = state.v[I.rn];
                 std::array<uint32_t, 4> r{};
-                if (I.vk == VK::Not) {
+                if (I.vk == VK::CmltB0) {  // 0xFF in every byte lane whose sign bit is set
+                    for (unsigned l = 0; l < 4; ++l) r[l] = ((a[l] >> 7) & 0x01010101u) * 0xFFu;
+                } else if (I.vk == VK::Not) {
                     for (unsigned l = 0; l < 4; ++l) r[l] = ~a[l];
                 } else if (I.vk == VK::Cnt) {
                     for (unsigned l = 0; l < 2; ++l) {

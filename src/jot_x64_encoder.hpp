@@ -877,6 +877,25 @@ public:
         b_.vex(2, 1, false, l, 0x59, d, 0, src);
     }
 
+    // ---- BMI2 three-operand shifts: d = s << / >> (cnt mod 64), flags and cl untouched ----
+    // digit: the group-2 digit of the operation (4 shl, 5 shr, 7 sar). VEX.LZ.0F38.W1 F7 /r, pp 66 / F2 / F3.
+    void shift_x64(uint8_t digit, uint8_t d, uint8_t s, uint8_t cnt) {
+        const char* name = digit == 4 ? "shlx" : digit == 5 ? "shrx" : "sarx";
+        b_.inst(std::format("{} {}, {}, {}", name, x64::kGp64[d], x64::kGp64[s], x64::kGp64[cnt]));
+        b_.vex(2, uint8_t(digit == 4 ? 1 : digit == 5 ? 3 : 2), true, false, 0xF7, d, cnt, RM::r(s));
+    }
+
+    // ---- SIMD bytes (byte.ascii_mask32 / byte.eq_mask32) ------------------------------------
+    void vpmovmskb(uint8_t gp, uint8_t ymm) {  // VEX.256.66.0F D7 /r: r32 = the 32 byte sign bits (zero-extends to 64)
+        b_.inst(std::format("vpmovmskb {}, ymm{}", x64::kGp32[gp], ymm));
+        b_.vex(1, 1, false, true, 0xD7, gp, 0, RM::r(ymm));
+    }
+    void vpcmpeqb(uint8_t d, uint8_t a, RM c) { vpi_op("vpcmpeqb", 1, 0x74, d, a, c, true); }  // VEX.256.66.0F 74 /r
+    void vpbroadcastb(uint8_t d, RM src) {  // VEX.256.66.0F38.W0 78 /r (m8 or xmm source)
+        b_.inst(std::format("vpbroadcastb ymm{}, {}", d, rm_text_w(src, false, "byte")));
+        b_.vex(2, 1, false, true, 0x78, d, 0, src);
+    }
+
     // ---- legacy integer: byte / word / sign- & zero-extension ----------------------------
     void mov_r8_mem(uint8_t d, Mem m) {  // 8A /r (byte load; upper 56 bits of d unchanged)
         b_.inst(std::format("mov {}, byte {}", x64::kGp8[d], x64::mem_text(m)));
@@ -980,6 +999,10 @@ public:
     void tzcnt_r64(uint8_t d, uint8_t s) {  // F3 REX.W 0F BC (BMI1)
         b_.inst(std::format("tzcnt {}, {}", x64::kGp64[d], x64::kGp64[s]));
         b_.legacy(uint8_t(0xF3), true, {0x0F, 0xBC}, d, RM::r(s));
+    }
+    void tzcnt_r32(uint8_t d, uint8_t s) {  // F3 0F BC (BMI1): a zero dword counts 32
+        b_.inst(std::format("tzcnt {}, {}", x64::kGp32[d], x64::kGp32[s]));
+        b_.legacy(uint8_t(0xF3), false, {0x0F, 0xBC}, d, RM::r(s));
     }
     void lzcnt_r64(uint8_t d, uint8_t s) {  // F3 REX.W 0F BD (LZCNT)
         b_.inst(std::format("lzcnt {}, {}", x64::kGp64[d], x64::kGp64[s]));

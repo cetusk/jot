@@ -1708,6 +1708,14 @@ public:
         b_.emit(0x4EA01C00u | (a64::R(n) << 16) | (n << 5) | a64::R(d), std::format("mov v{}.16b, v{}.16b", d, n));
     }
     void zero_q(unsigned d) { v16(0x6E201C00u, "eor", d, d, d); }
+    void cmeq_16b(unsigned d, unsigned n, unsigned m) { v16(0x6E208C00u, "cmeq", d, n, m); }
+    void addp_16b(unsigned d, unsigned n, unsigned m) { v16(0x4E20BC00u, "addp", d, n, m); }
+    void cmlt0_16b(unsigned d, unsigned n) {  // cmlt vd.16b, vn.16b, #0: 0xFF where the byte's sign bit is set
+        b_.emit(0x4E20A800u | (a64::R(n) << 5) | a64::R(d), std::format("cmlt v{}.16b, v{}.16b, #0", d, n));
+    }
+    void dup_gen_16b(unsigned d, unsigned rn) {  // dup vd.16b, wn (the low byte)
+        b_.emit(0x4E010C00u | (a64::R(rn) << 5) | a64::R(d), std::format("dup v{}.16b, {}", d, a64::gw(rn)));
+    }
     void mvn_16b(unsigned d, unsigned n) { b_.emit(0x6E205800u | (a64::R(n) << 5) | a64::R(d), std::format("mvn v{}.16b, v{}.16b", d, n)); }
     void fsqrt_v(unsigned d, unsigned n, bool dbl) { v2(0x6EA1F800u, "fsqrt", d, n, dbl); }
     void fabs_v(unsigned d, unsigned n, bool dbl) { v2(0x4EA0F800u, "fabs", d, n, dbl); }

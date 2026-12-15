@@ -1595,6 +1595,37 @@ private:
                 gput(s.dst, d);
                 return;
             }
+            case Op::ByteAsciiMask32:
+            case Op::ByteEqMask32: {
+                // 0xFF / 0x00 per byte lane (cmlt #0 | cmeq needle) & the lane weight 1 << (lane % 8), then three pairwise
+                // byte additions fold the 32 lanes into 4 mask bytes: bit k of w <=> lane k.
+                const Addr ad = addr(s.region, s.index, 0, M::Q, 16);
+                const unsigned lo = tv(), hi = tv(), k = tv();
+                A.ldr(M::Q, lo, ad.base, ad.off);
+                A.ldr(M::Q, hi, ad.base, ad.off + 16u);
+                if (s.op == Op::ByteAsciiMask32) {
+                    A.cmlt0_16b(lo, lo);
+                    A.cmlt0_16b(hi, hi);
+                } else {
+                    gnext_ = 0;  // the address is no longer needed
+                    A.dup_gen_16b(k, gs(s.args[0]));
+                    A.cmeq_16b(lo, lo, k);
+                    A.cmeq_16b(hi, hi, k);
+                }
+                gnext_ = 0;
+                const unsigned g = tg();
+                A.mov_imm(g, 0x8040201008040201ull);
+                A.dup_gen(k, g, true);
+                A.and_16b(lo, lo, k);
+                A.and_16b(hi, hi, k);
+                A.addp_16b(lo, lo, hi);
+                A.addp_16b(lo, lo, lo);
+                A.addp_16b(lo, lo, lo);
+                const unsigned d = gd(s.dst);
+                A.fmov_w_s(d, lo);  // zero-extends: the u32 mask is normalized
+                gput(s.dst, d);
+                return;
+            }
             case Op::StoreScalar: {
                 const Addr ad = addr(s.region, s.index, s.field_off, mem_of(s.scalar_ty));
                 store_scalar(s.scalar_ty, s.args[0], ad);

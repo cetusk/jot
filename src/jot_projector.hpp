@@ -483,6 +483,12 @@ inline std::optional<std::string> render_wave_op(std::string_view rhs, std::stri
         return std::format("{}({})", base == "bit.popcnt" ? "std::popcount" : base == "bit.ctz" ? "std::countr_zero" : "std::countl_zero", a[0]);
     }
     if (base == "bit.bswap" && n(1)) return std::format("std::byteswap({})", a[0]);
+    // Opt-C1 32-byte SIMD byte-slice masks: bit k (0..31) of the result describes byte S[i + k]
+    if ((base == "byte.ascii_mask32" && n(2)) || (base == "byte.eq_mask32" && n(3))) {
+        const std::string pred = base == "byte.ascii_mask32" ? std::string("b >= 0x80") : std::format("b == {}", a[2]);
+        return std::format("std::ranges::fold_right({}.subspan({}, 32), 0u, [&](uint8_t b, uint32_t m) {{ return (m << 1) | uint32_t({}); }})",
+                           a[0], a[1], pred);
+    }
     // zext reinterprets the narrow source as unsigned first, sext as signed: they differ on negative narrow values.
     if (base == "cast.zext" && n(1)) return std::format("{}(static_cast<std::make_unsigned_t<decltype({})>>({}))", t, a[0], a[0]);
     if (base == "cast.sext" && n(1)) return std::format("{}(static_cast<std::make_signed_t<decltype({})>>({}))", t, a[0], a[0]);

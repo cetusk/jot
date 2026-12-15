@@ -204,7 +204,8 @@ inline constexpr std::string_view kHybridVerifierSchema =
     "/zero-trip-enum+bounded-tv+nested-budget(distinct,rearmed) "
     "p24=grant-binding+cap-subset+pure-isolation+cap-args(types,region_mut)+watchdog-exit+mc-binding(mov-ecx,cap_args,rdx-ctx,poll)"
     "+emu-diff(ref-host,trace,stdout,polls,trip)/cap-buffers(sat)+cap-mask(sat)+ctx-store(cap_args,flag-ro)+poll-deref"
-    "/gate-span(24B,slot-ro)+gate-stack(+48B)+zt-host(fail,trip)+poll-in-ranked-loop+cancel-latency report=bound(ir,code,cert)";
+    "/gate-span(24B,slot-ro)+gate-stack(+48B)+zt-host(fail,trip)+poll-in-ranked-loop+cancel-latency "
+    "opt-c1=byte-mask32(ir-interp,emu-vpcmpeqb-vpmovmskb-tzcnt)/window32(sat)+ctz-exact/witness(+31) report=bound(ir,code,cert)";
 
 // Digest of a report's binding and contents (elapsed times are measurements, not proofs).
 inline Digest hybrid_report_digest(const HybridVerifyReport& r) {
@@ -780,8 +781,8 @@ struct UnitModel {
     uint32_t cert_cg_depth = 0, cert_cg_stack = 0;
     const std::vector<XInst>* xall = nullptr;  // the whole buffer (every span + gap padding)
     // Phase 2.2 constructs used anywhere in @wave / @fn bodies
-    size_t n_while = 0, n_if = 0, n_switch = 0, n_checked = 0, n_call = 0;
-    bool phase22() const { return n_while || n_if || n_switch || n_checked || n_call || spill_auto || call_graph || !fns.empty(); }
+    size_t n_while = 0, n_if = 0, n_switch = 0, n_checked = 0, n_call = 0, n_byte = 0;  // n_byte: byte.*_mask32 (Opt-C1)
+    bool phase22() const { return n_while || n_if || n_switch || n_checked || n_call || n_byte || spill_auto || call_graph || !fns.empty(); }
     // ---- Phase 2.3: req arena.reserve_va / proof.borrow / proof.pow2 (parsed from the @axiom text, cross-checked
     // against the Minimal TCB's own IrContract by p23::tier1) and proof.bounds witnesses ------------------------------
     struct ArenaDecl {
@@ -1140,6 +1141,7 @@ inline UnitModel build_model(const UnitIR& ir) {
             M.n_switch += s.head.starts_with("wave.switch (");
             M.n_checked += s.head.find(".checked(") != std::string::npos;
             M.n_call += s.head.find("call.direct(") != std::string::npos;
+            M.n_byte += s.head.find("= byte.") != std::string::npos;
             M.n_bounds += s.head.starts_with("proof.bounds(");
             count22(s.body);
         }
@@ -3527,6 +3529,7 @@ inline int x86_vec_dst(const XInst& x) {
         }
     }
     if (x.map == 2 && (x.opc == 0x2E || x.opc == 0x2F || x.opc == 0x8E)) return -1;  // masked stores
+    if (x.map == 2 && (x.opc == 0xF2 || x.opc == 0xF5 || x.opc == 0xF7)) return -1;   // andn / bzhi / shlx / sarx / shrx: GPR
     if (x.map == 3 && (x.opc == 0x19 || x.opc == 0x39 || x.opc == 0x14 || x.opc == 0x15 || x.opc == 0x16 || x.opc == 0x17 ||
                        x.opc == 0x1D)) {
         return x.mem || x.opc == 0x14 || x.opc == 0x15 || x.opc == 0x16 || x.opc == 0x17 ? -1 : x.rm;
@@ -11414,6 +11417,33 @@ private:
             if (q == 0 || (p == mn && q == -1)) return puti(*fb);
             return puti(uint64_t(op == "sdiv.checked" ? p / q : p % q));
         }
+        if ((op == "bit.ctz" || op == "bit.clz" || op == "bit.popcnt") && a.size() == 1 && !vec) {
+            auto x = I(0);
+            if (!x) return false;
+            const int w = int_bits(type_of(F, a[0])) ? int_bits(type_of(F, a[0])) : bits ? bits : 64;
+            const uint64_t u = trunc_to(*x, w);  // ctz(0) == clz(0) == w
+            if (op == "bit.popcnt") return puti(uint64_t(std::popcount(u)));
+            if (u == 0) return puti(uint64_t(w));
+            return puti(op == "bit.ctz" ? uint64_t(std::countr_zero(u)) : uint64_t(std::countl_zero(u) - (64 - w)));
+        }
+        // Opt-C1: bit k (0..31) of the result describes byte S[i + k]; all 32 bytes must lie inside the region
+        if ((op == "byte.ascii_mask32" && a.size() == 2) || (op == "byte.eq_mask32" && a.size() == 3)) {
+            RegionBuf* r = region(F, a[0]);
+            auto ix = I(1);
+            auto b0 = op == "byte.eq_mask32" ? I(2) : std::optional<uint64_t>(0);
+            if (!r || !ix || !b0) return false;
+            if (r->es != 1) return bad(std::format("{} on a region whose elements are not bytes", op));
+            uint64_t m = 0;
+            for (uint64_t q = 0; q < 4; ++q) {
+                uint64_t v = 0;
+                if (*ix > UINT64_MAX - 31 || !rd_bytes(*r, *ix + 8 * q, 8, v)) return bad(err.empty() ? "byte-mask offset overflows" : err);
+                for (uint64_t k = 0; k < 8; ++k) {
+                    const uint8_t b = uint8_t(v >> (8 * k));
+                    if (op == "byte.ascii_mask32" ? b >= 0x80 : b == uint8_t(*b0)) m |= uint64_t(1) << (8 * q + k);
+                }
+            }
+            return puti(m);
+        }
         if (op == "load.scalar" && a.size() == 2) {
             RegionBuf* r = region(F, a[0]);
             auto ix = I(1);
@@ -11857,6 +11887,20 @@ private:
                 return true;
             }
             if (o2 >= 0x90 && o2 <= 0x9F) return rm_put(x, 8, cond(x.cc) ? 1 : 0);
+            if (x.f3 && (o2 == 0xB8 || o2 == 0xBC || o2 == 0xBD)) {  // popcnt / tzcnt / lzcnt r, r/m (tzcnt, lzcnt of 0 = w)
+                uint64_t v = 0;
+                if (!rm_val(x, w, v)) return false;
+                v = trunc_to(v, w);
+                const uint64_t r = o2 == 0xB8 ? uint64_t(std::popcount(v))
+                                   : v == 0   ? uint64_t(w)
+                                   : o2 == 0xBC ? uint64_t(std::countr_zero(v))
+                                                : uint64_t(std::countl_zero(v) - (64 - w));
+                wr(x.reg, w, r, x.rex);
+                cf = o2 != 0xB8 && v == 0;
+                zf = o2 == 0xB8 ? v == 0 : r == 0;
+                sf = of = false;
+                return true;
+            }
             return fail(std::format("'{}' (0F {:02X}) outside the emulated subset", x.mnemonic, o2));
         }
         const uint8_t op = x.op;
@@ -12069,7 +12113,7 @@ private:
         v = Y{};
         if (!x.mem) {
             v = y[size_t(x.rm)];
-            for (size_t q = bytes / 8; q < 4; ++q) v[q] = 0;
+            for (size_t q = (bytes + 7) / 8; q < 4; ++q) v[q] = 0;  // a 1..7-byte source keeps its whole low qword
             return true;
         }
         const uint64_t a = addr(x.m);
@@ -12108,6 +12152,33 @@ private:
                 return true;
             }
             const bool scalar = x.pp >= 2;
+            if (o == 0x6F && (x.pp == 1 || x.pp == 2)) {  // vmovdqa / vmovdqu load or reg-reg
+                if (x.pp == 1 && x.mem && (addr(x.m) % P) != 0) return fail("#GP: misaligned vmovdqa");
+                Y v;
+                if (!vld(x, P, v)) return false;
+                put(x.reg, v, L);
+                return true;
+            }
+            if (o == 0x74 && x.pp == 1) {  // vpcmpeqb
+                Y b;
+                if (!vld(x, P, b)) return false;
+                const Y& a = y[size_t(x.vvvv)];
+                Y r{};
+                for (size_t q = 0; q < size_t(lanes); ++q) {
+                    for (int k = 0; k < 64; k += 8) {
+                        if (((a[q] ^ b[q]) >> k & 0xFF) == 0) r[q] |= uint64_t(0xFF) << k;
+                    }
+                }
+                put(x.reg, r, L);
+                return true;
+            }
+            if (o == 0xD7 && x.pp == 1 && !x.mem) {  // vpmovmskb r32, x/ymm
+                const Y& s = y[size_t(x.rm)];
+                uint64_t m = 0;
+                for (size_t k = 0; k < P; ++k) m |= ((s[k / 8] >> (8 * (k % 8) + 7)) & 1u) << k;
+                wr(x.reg, 32, m, true);
+                return true;
+            }
             if ((o == 0x10 || o == 0x28) && !scalar) {  // vmovups / vmovupd / vmovaps / vmovapd load or reg-reg
                 if (o == 0x28 && x.mem && (addr(x.m) % P) != 0) return fail("#GP: misaligned vmovaps / vmovapd");
                 Y v;
@@ -12233,6 +12304,21 @@ private:
                 Y s;
                 if (!vld(x, 4, s)) return false;
                 const uint64_t d = (s[0] & 0xFFFFFFFFull) | ((s[0] & 0xFFFFFFFFull) << 32);
+                put(x.reg, Y{d, d, d, d}, L);
+                return true;
+            }
+            if (o == 0xF7 && x.pp != 0) {  // shlx (66) / sarx (F3) / shrx (F2) r, r/m, r: no flags
+                const int w = x.W ? 64 : 32;
+                uint64_t a = 0;
+                if (!rm_val(x, w, a)) return false;
+                const unsigned cnt = unsigned(g[size_t(x.vvvv)]) & unsigned(w - 1);
+                wr(x.reg, w, x.pp == 1 ? trunc_to(a << cnt, w) : x.pp == 3 ? trunc_to(a, w) >> cnt : trunc_to(uint64_t(sext_from(a, w) >> cnt), w), true);
+                return true;
+            }
+            if (o == 0x78 && x.pp == 1) {  // vpbroadcastb
+                Y s;
+                if (!vld(x, 1, s)) return false;
+                const uint64_t d = (s[0] & 0xFF) * 0x0101010101010101ull;
                 put(x.reg, Y{d, d, d, d}, L);
                 return true;
             }
@@ -14284,6 +14370,13 @@ private:
             putb(op == "iadd" ? S.add(*x, *y) : op == "isub" ? S.sub(*x, *y) : op == "bit.xor" ? S.xor_(*x, *y) : op == "bit.or" ? S.or_(*x, *y) : S.and_(*x, *y));
             return;
         }
+        if (op == "imul" && a.size() == 2 && int_bits(T)) {  // by a literal: exact (mod 2^64) ; otherwise unconstrained
+            const auto k0 = parse_lit(a[0]), k1 = parse_lit(a[1]);
+            auto x = k1 ? B(0) : k0 ? B(1) : std::nullopt;
+            if (!x) return put(typed_fresh(d.lhs, T));
+            putb(S.mul_const(*x, k1 ? *k1 : *k0));
+            return;
+        }
         if ((op == "bit.shl" || op == "bit.shr") && int_bits(T)) {
             auto x = B(0);
             auto k = a.size() == 2 ? parse_lit(a[1]) : std::nullopt;
@@ -14348,6 +14441,24 @@ private:
         }
         if (op == "load.scalar" && a.size() == 2) {
             access(F, head, a[0], a[1], 1, false);
+            put(typed_fresh(d.lhs, T));
+            return;
+        }
+        if ((op == "bit.ctz" || op == "bit.clz") && a.size() == 1 && int_bits(T)) {  // exact: a priority mux over the bits
+            auto x = B(0);
+            const int w = int_bits(ty(F, a[0])) ? int_bits(ty(F, a[0])) : int_bits(T);
+            if (!x) return put(typed_fresh(d.lhs, T));
+            bv::BV r = c64(uint64_t(w));
+            for (int k = 0; k < w; ++k) {  // the last matching write wins: lowest set bit for ctz, highest for clz
+                const int bit = op == "bit.ctz" ? w - 1 - k : k;
+                r = S.ite((*x)[size_t(bit)], c64(uint64_t(op == "bit.ctz" ? bit : w - 1 - bit)), r);
+            }
+            putb(r);
+            return;
+        }
+        // Opt-C1: the whole 32-byte window [i, i + 32) is proven inside |S| (UNSAT of i + 31 >= |S|, no wrap-around)
+        if ((op == "byte.ascii_mask32" && a.size() == 2) || (op == "byte.eq_mask32" && a.size() == 3)) {
+            access(F, head, a[0], a[1], 32, false);
             put(typed_fresh(d.lhs, T));
             return;
         }
@@ -14456,6 +14567,7 @@ inline size_t access_width(const XInst& x) {
         if (x.map == 1 && (x.opc == 0x6E || x.opc == 0x7E)) return x.W ? 8 : 4;
         if (x.map == 2 && (x.opc == 0x19 || x.opc == 0x59)) return 8;
         if (x.map == 2 && (x.opc == 0x18 || x.opc == 0x58)) return 4;
+        if (x.map == 2 && x.opc == 0x78) return 1;
         return x.L ? 32 : 16;
     }
     return size_t(std::max(8, x.opsize) / 8);
@@ -14732,6 +14844,34 @@ struct CounterLoop {
     std::string param;
     bool derived = false;
 };
+// The only instruction of the span that may write [rsp + disp, rsp + disp + 8), when it is a `mov [rsp + disp], r64` after the
+// prologue's last rsp adjustment and before the first branch, call and branch target of the span.
+inline std::optional<size_t> entry_slot_store(std::span<const XInst> X, int64_t disp) {
+    int64_t first_target = INT64_MAX;
+    for (const XInst& x : X) {
+        if (x.flow == Flow::Jcc || x.flow == Flow::Jmp) first_target = std::min(first_target, x.target);
+    }
+    std::optional<size_t> store;
+    bool straight = true;  // still inside the entry prefix
+    for (size_t q = 0; q < X.size(); ++q) {
+        const XInst& x = X[q];
+        straight = straight && x.flow == Flow::Seq && !x.call && int64_t(x.offset) < first_target;
+        if (store && straight && ((gpr_defs(x) >> 4) & 1u)) return std::nullopt;  // rsp moves after the store
+        if (!x.mem || x.m.base != 4) continue;
+        const bool reads = !x.two_byte && !x.vex && (x.op == 0x8B || x.op == 0x3B || x.op == 0x85 || x.op == 0x39);
+        if (x.m.index < 0 && (x.m.disp + 32 <= disp || x.m.disp >= disp + 8)) continue;  // disjoint from the slot (no access is wider)
+        if (reads) continue;
+        const bool is_store = !x.two_byte && !x.vex && x.op == 0x89 && x.opsize == 64 && x.m.index < 0 && x.m.disp == disp;
+        if (is_store && straight && !store) {
+            store = q;
+            continue;
+        }
+        // any other access that may write the slot, or a second store of it
+        if (!x.two_byte && !x.vex && x.op == 0x89 && x.opsize == 64 && x.m.index < 0 && x.m.disp + 8 <= disp) continue;
+        return std::nullopt;
+    }
+    return store;
+}
 inline std::vector<CounterLoop> counter_loops(const UnitModel& M, std::span<const XInst> X, bool entry, const UnitModel::Fn* fn = nullptr) {
     std::vector<CounterLoop> out;
     // Phase 2.3: KernelCtx reloads through the entry's prologue copy of r9 (see ctx_alias_regs)
@@ -14803,6 +14943,15 @@ inline std::vector<CounterLoop> counter_loops(const UnitModel& M, std::span<cons
                 for (const auto& [name, g] : M.reg_in) ctx = ctx || (name == "ctx" && int(g) == x.m.base);
                 if (ctx && pi < M.params.size()) L.param = M.params[pi].name;
                 break;
+            }
+            // a reload of a spill slot written exactly once, by a 64-bit register store in the straight-line entry prefix
+            // (it dominates every later instruction): continue at that store
+            if (!x.two_byte && !x.vex && x.op == 0x8B && x.mem && x.opsize == 64 && x.m.base == 4 && x.m.index < 0) {
+                if (auto w = entry_slot_store(X, x.m.disp); w && *w < *d) {
+                    reg = X[*w].reg;
+                    from = *w;
+                    continue;
+                }
             }
             L.derived = true;
             break;
@@ -15173,8 +15322,10 @@ inline bool is_lea(const XInst& x) { return !x.vex && !x.two_byte && x.op == 0x8
 // ---- IR effects -------------------------------------------------------------------------------------------------
 inline bool mem_read_op(std::string_view op) {
     return op == "load.scalar" || op == "load.vec" || op == "load.masked" || op == "struct.load_field" || op == "enum.tag" ||
-           op == "enum.payload" || op == "gather";
+           op == "enum.payload" || op == "gather" || op == "byte.ascii_mask32" || op == "byte.eq_mask32";
 }
+// Elements read from the index on: 32 for the byte-mask ops, 1 otherwise (a proof.bounds witness covers the last one).
+inline int64_t op_span(std::string_view op) { return op == "byte.ascii_mask32" || op == "byte.eq_mask32" ? 32 : 1; }
 inline bool mem_write_op(std::string_view op) {
     return op == "store.scalar" || op == "store.vec" || op == "store.masked" || op == "struct.store_field" || op == "enum.store";
 }
@@ -15285,10 +15436,12 @@ inline void collect_accesses(const std::vector<Param>& params, const std::vector
                                 }
                             }
                         }
-                        // a dominating witness B + k2 < E covers B + k1 for k1 <= k2 (and the exact text)
+                        // a dominating witness B + k2 < E covers B + k1 for k1 <= k2 (and the exact text); a byte-mask op
+                        // needs its last byte (index + 31) covered
+                        const int64_t last = op_span(b) - 1;
                         for (const auto& [lhs, rhs] : wit) {
                             const auto [wb, wk] = base_offset(lhs);
-                            if (rhs == A.extent && wb == ib && ik >= 0 && ik <= wk) A.witnessed = true;
+                            if (rhs == A.extent && wb == ib && ik >= 0 && ik + last <= wk) A.witnessed = true;
                         }
                         out.push_back(std::move(A));
                     }
@@ -15558,6 +15711,26 @@ inline std::vector<uint8_t> utf8_text(Rng& g, size_t bytes, int mode) {
     return o;
 }
 
+// `bytes` or a few more bytes of well-formed text with ASCII runs of every density; kind 2 damages one byte, kind 3 cuts
+// the last sequence.
+inline std::vector<uint8_t> utf8_long_text(Rng& g, size_t bytes, int kind) {
+    std::vector<uint8_t> o;
+    const uint64_t ascii = g.below(9);
+    while (o.size() < bytes) {
+        if (g.below(8) < ascii) o.push_back(uint8_t(0x61 + g.below(23)));
+        else utf8_put(o, g, false);
+    }
+    if (kind == 2) {
+        static constexpr uint8_t kBytes[] = {0x00, 0x7F, 0x80, 0x8F, 0x90, 0x9F, 0xA0, 0xBF, 0xC0, 0xC1, 0xC2, 0xDF,
+                                             0xE0, 0xED, 0xEF, 0xF0, 0xF4, 0xF5, 0xF8, 0xFF};
+        o[size_t(g.below(o.size()))] = kBytes[g.below(std::size(kBytes))];
+    } else if (kind == 3) {
+        utf8_put(o, g, false);
+        o.pop_back();
+    }
+    return o;
+}
+
 // ---- the five canonical container contracts --------------------------------------------------------------------
 enum class Kind : uint8_t { None, Vec, Str, HashMap, RingBuf, Sort };
 inline const char* kind_name(Kind k) {
@@ -15771,15 +15944,25 @@ public:
     }
 
     void str(Rng& g) {
-        for (int run = 0; run < 220 && !failed; ++run) {
+        // runs 220..299: 96..607-byte haystacks, so that every SIMD block loop and its hand-over to the scalar tail runs
+        static constexpr int kShortRuns = 220, kRuns = 300;
+        for (int run = 0; run < kRuns && !failed; ++run) {
+            const bool wide = run >= kShortRuns;
             const int hmode = run % 4;
             const size_t hl = run % 11 == 0 ? 0 : size_t(g.below(run % 5 == 0 ? 160 : 24));
-            std::vector<uint8_t> hay = utf8_text(g, hl, hmode);
+            std::vector<uint8_t> hay = wide ? utf8_long_text(g, 96 + size_t(g.below(512)), run % 4) : utf8_text(g, hl, hmode);
             std::vector<uint8_t> need;
-            const int nm = int(g.below(5));
+            const int nm = wide && run % 3 ? 5 : int(g.below(5));
             if (nm == 0 && !hay.empty()) {
                 const size_t p = size_t(g.below(hay.size())), l = size_t(1 + g.below(std::min<uint64_t>(6, hay.size() - p)));
                 need.assign(hay.begin() + std::ptrdiff_t(p), hay.begin() + std::ptrdiff_t(p + l));
+            } else if (nm == 5) {  // a whole-character slice of the haystack, up to 47 bytes
+                auto lead = [&](size_t p) {
+                    while (p < hay.size() && (hay[p] & 0xC0) == 0x80) ++p;
+                    return p;
+                };
+                const size_t p = lead(size_t(g.below(hay.size()))), e = lead(std::min(hay.size(), p + 1 + size_t(g.below(44))));
+                need.assign(hay.begin() + std::ptrdiff_t(p), hay.begin() + std::ptrdiff_t(e));
             } else if (nm == 1) {
                 need.clear();
             } else {

@@ -70,6 +70,9 @@
 //   * req proof.pow2(<u64 parameter>), at most once per parameter (ir.pow2_invalid)
 //   * proof.bounds(<idx> < <len>) in @wave / @fn bodies: one strict '<', an index side that references an SSA
 //     value, balanced non-empty parentheses (valid_bounds_witness_expr; ir.bounds)
+//   * %m:u32 = byte.ascii_mask32(S, %idx[ + c]) / byte.eq_mask32(S, %idx[ + c], %b): S is a region<u8, Len> /
+//     region_mut<u8, Len> parameter and a proof.bounds / proof.affine_bounds(%idx + k < Len) with k >= c + 31 is in
+//     scope: all 32 bytes lie inside S (check_byte_ops; ir.byte_op, ir.byte_bounds_missing)
 //
 // Phase 2.4 (PHASE_2_4_SPEC.md, certificate schema JOT-CERT/6): capability-gated I/O.
 //   * @cap.grant(none) or @cap.grant(c1, c2, ...) over {stdio, fs_read, fs_write, clock, args, watchdog}
@@ -105,6 +108,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <vector>
 
 namespace jot {
@@ -1136,6 +1140,75 @@ inline std::optional<std::pair<uint32_t, size_t>> cap_op_signature(std::string_v
     return std::nullopt;
 }
 
+// `%v` or `%v + <decimal literal>`: the SSA base and its constant offset.
+inline std::optional<std::pair<std::string, uint64_t>> ssa_plus_const(std::string_view e) {
+    e = trim(e);
+    const size_t plus = e.find('+');
+    const std::string_view base = trim(e.substr(0, plus));
+    if (base.size() < 2 || base.front() != '%' || !is_ident(base.substr(1), false)) return std::nullopt;
+    if (plus == std::string_view::npos) return std::pair{std::string(base), uint64_t(0)};
+    const auto k = parse_uint(trim(e.substr(plus + 1)));
+    if (!k || *k > 0x7FFFFFFFu) return std::nullopt;
+    return std::pair{std::string(base), *k};
+}
+
+// 32-byte SIMD byte-slice operations. `add(code, where, msg)` receives every violation.
+//   %m:u32 = byte.ascii_mask32(S, %i)     bit k (0..31) == (S[%i + k] & 0x80) != 0
+//   %m:u32 = byte.eq_mask32(S, %i, %b0)   bit k (0..31) == (S[%i + k] == %b0)
+template <class Add>
+inline void check_byte_ops(const std::vector<Stmt>& body, const std::vector<IrContract::IrParamSpec>& params, const std::string& where0,
+                           Add& add, std::vector<std::tuple<std::string, uint64_t, std::string>> wit = {}) {
+    for (const Stmt& s : body) {
+        const std::string_view h = s.head;
+        const std::string where = where0 + ": " + s.head;
+        if (starts_with(h, "proof.bounds(") || starts_with(h, "proof.affine_bounds(")) {
+            if (auto c = parse_call(h); c && c->args.size() == 1) {
+                const std::string_view e = c->args[0];
+                const size_t lt = e.find('<');
+                if (lt != std::string_view::npos) {
+                    if (auto l = ssa_plus_const(e.substr(0, lt))) wit.emplace_back(l->first, l->second, std::string(trim(e.substr(lt + 1))));
+                }
+            }
+        }
+        for (size_t p = h.find("byte."); p != std::string_view::npos; p = h.find("byte.", p + 5)) {
+            if (p > 0 && (is_ident(h.substr(p - 1, 1), false) || h[p - 1] == '%' || h[p - 1] == '.' || (h[p - 1] >= '0' && h[p - 1] <= '9'))) continue;
+            const size_t eq = h.find(" = ");
+            const auto c = eq != std::string_view::npos && eq + 3 == p ? parse_call(h.substr(p), true) : std::nullopt;
+            const bool ascii = c && c->name == "byte.ascii_mask32", eqm = c && c->name == "byte.eq_mask32";
+            if ((!ascii && !eqm) || s.has_block) {
+                add("ir.byte_op", where, "expected '%m:u32 = byte.ascii_mask32(S, %idx)' or '%m:u32 = byte.eq_mask32(S, %idx, %b)'");
+                break;
+            }
+            const std::string_view lhs = trim(h.substr(0, eq));
+            const size_t colon = lhs.find(':');
+            const std::string_view name = trim(lhs.substr(0, colon));
+            if (colon == std::string_view::npos || name.size() < 2 || name.front() != '%' || !is_ident(name.substr(1), false) ||
+                trim(lhs.substr(colon + 1)) != "u32" || c->args.size() != (ascii ? 2u : 3u)) {
+                add("ir.byte_op", where, std::format("{} defines one u32 bitmask from {} operands", c->name, ascii ? 2 : 3));
+                break;
+            }
+            const auto ps = std::find_if(params.begin(), params.end(), [&](const auto& q) { return q.is_region && q.name == trim(c->args[0]); });
+            if (ps == params.end() || ps->scalar != ScalarTy::U8 || ps->elem_size != 1 || ps->elem_type != "u8") {
+                add("ir.byte_op", where, std::format("{}: '{}' is not a region<u8, Len> / region_mut<u8, Len> parameter", c->name, c->args[0]));
+                break;
+            }
+            const auto ix = ssa_plus_const(c->args[1]);
+            if (!ix) {
+                add("ir.byte_op", where, std::format("{}: index '{}' must be %idx or %idx + <literal>", c->name, c->args[1]));
+                break;
+            }
+            const bool ok = std::any_of(wit.begin(), wit.end(), [&](const auto& w) {
+                return std::get<0>(w) == ix->first && std::get<1>(w) >= ix->second + 31 && std::get<2>(w) == trim(ps->len_expr);
+            });
+            if (!ok) {
+                add("ir.byte_bounds_missing", where,
+                    std::format("{} reads 32 bytes: no proof.bounds({} + {} < {}) in scope", c->name, ix->first, ix->second + 31, ps->len_expr));
+            }
+        }
+        if (!s.body.empty()) check_byte_ops(s.body, params, where0, add, wit);
+    }
+}
+
 }  // namespace tcb_detail
 
 inline constexpr std::string_view kHostSiliconTarget = "x86_64.avx2_golden_cove";
@@ -1774,6 +1847,7 @@ inline IrCheckResult verify_ir(const UnitIR& ir) {
         };
         const auto axiom_bound = [&](std::string_view n) { return axiom_size_bound(ir, n); };
         check_body(check_body, w->body, Cf::Top, std::string("@wave"), true, axiom_u64, axiom_bound);
+        check_byte_ops(w->body, res.contract.params, "@wave", add);
         const IrContract& c = res.contract;
         if (c.wave_loops == 0 && c.while_loops == 0) add("ir.wave_loop_missing", "@wave", "no wave.loop / wave.for found");
         if (c.affine_bounds == 0 && (c.wave_loops > 0 || c.while_loops == 0)) add("ir.affine_missing", "@wave", "no proof.affine_bounds witness");
@@ -1875,6 +1949,7 @@ inline IrCheckResult verify_ir(const UnitIR& ir) {
             // @fn parameters carry no req proof.size: a helper budget is a constant or a plain parameter.
             const auto fn_bound = [](std::string_view) { return std::optional<uint64_t>{}; };
             check_body(check_body, d.body, Cf::Top, where, false, fn_u64, fn_bound);
+            check_byte_ops(d.body, f.params, where, add);
             res.contract.fns.push_back(std::move(f));
         }
     }
@@ -2346,6 +2421,10 @@ inline constexpr VexOp kVexOps[] = {
     {1, 1, 0x72, kLany, kWany, Ext, Vec, Vec, kRegRm, true, false, (1u << 2) | (1u << 4) | (1u << 6), "vpsrld/vpsrad/vpslld", nullptr},
     {1, 1, 0x66, kLany, kWany, Vec, Vec, Vec, kAnyRm, false, false, 0, "vpcmpgtd", nullptr},
     {1, 1, 0x76, kLany, kWany, Vec, Vec, Vec, kAnyRm, false, false, 0, "vpcmpeqd", nullptr},
+    // byte.ascii_mask32 / byte.eq_mask32: VEX.256 byte compare (m256 = 32 B) and byte sign-mask extraction (register
+    // source only, GPR destination); vpbroadcastb (map 0F38, below) touches exactly 1 B in its memory form.
+    {1, 1, 0x74, kL1, kWany, Vec, Vec, Vec, kAnyRm, false, false, 0, "vpcmpeqb", nullptr},
+    {1, 1, 0xD7, kL1, kWany, Gpr, None, Vec, kRegRm, false, false, 0, "vpmovmskb", nullptr},
     {1, 1, 0xFE, kLany, kWany, Vec, Vec, Vec, kAnyRm, false, false, 0, "vpaddd", nullptr},
     {1, 1, 0xFA, kLany, kWany, Vec, Vec, Vec, kAnyRm, false, false, 0, "vpsubd", nullptr},
     {1, 1, 0xDB, kLany, kWany, Vec, Vec, Vec, kAnyRm, false, false, 0, "vpand", nullptr},
@@ -2359,6 +2438,7 @@ inline constexpr VexOp kVexOps[] = {
     {2, 1, 0x18, kLany, kW0, Vec, None, Vec, kAnyRm, false, false, 0, "vbroadcastss", nullptr},
     {2, 1, 0x19, kL1, kW0, Vec, None, Vec, kAnyRm, false, false, 0, "vbroadcastsd", nullptr},
     {2, 1, 0x58, kLany, kW0, Vec, None, Vec, kAnyRm, false, false, 0, "vpbroadcastd", nullptr},
+    {2, 1, 0x78, kL1, kW0, Vec, None, Vec, kAnyRm, false, false, 0, "vpbroadcastb", nullptr},
     {2, 1, 0x2C, kLany, kW0, Vec, Vec, Vec, kMemRm, false, false, 0, "vmaskmovps", nullptr},
     {2, 1, 0x2D, kLany, kW0, Vec, Vec, Vec, kMemRm, false, false, 0, "vmaskmovpd", nullptr},
     {2, 1, 0x2E, kLany, kW0, Vec, Vec, Vec, kMemRm, false, false, 0, "vmaskmovps", nullptr},
@@ -2761,6 +2841,7 @@ private:
         }
         if (map == 2 && pp == 1) {
             switch (opc) {
+                case 0x78: return 1u;             // vpbroadcastb m8
                 case 0x18: case 0x58: return 4u;  // vbroadcastss / vpbroadcastd m32
                 case 0x19: case 0x59: return 8u;  // vbroadcastsd / vpbroadcastq m64
                 case 0x25: return L ? 16u : 8u;   // vpmovsxdq m128 / m64
