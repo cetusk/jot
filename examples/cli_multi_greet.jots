@@ -1,0 +1,125 @@
+@import "cli_multi_lib.jots"
+@module cli_multi
+@cap.grant(args, fs_write, stdio)
+@unit cli_multi_greet
+@axiom spec(Arg:region_mut<u8,64>, Path:region_mut<u8,4096>, Out:region_mut<u8,128>) -> u64 {
+  fp.mode(strict_ieee, ftz_daz=off)
+  axiom.grounding(dim: Arg -> Out, map: HELLO ++ name ++ TAIL, oracle: spec(Arg,Path,Out) == 0)
+  req region.disjoint(Arg, Path)
+  req region.disjoint(Arg, Out)
+  req region.disjoint(Path, Out)
+  req proof.align(Arg, 1)
+  req proof.align(Path, 1)
+  req proof.align(Out, 1)
+  req proof.borrow(Arg, exclusive)
+  req proof.borrow(Path, exclusive)
+  req proof.borrow(Out, exclusive)
+  ensures argc == cap.args_count() and name == (argc == 0 ? WORLD : argv[0]) where argv[0] is copied by cap.args_copy(0, Arg, 64)
+  ensures argc != 0 and (len(name) == 0 or len(name) > 64) => result == 1 and nothing is written
+  ensures stdout == HELLO ++ name ++ TAIL, result == 2 when stdout did not take every byte
+  ensures argc >= 2 => cap.fs_write_exec(argv[1], SCRIPT) with result == 3 for an empty or too long path and 4 when the file is not complete
+  ensures argc < 2 => no file is touched
+  ensures result == 0 iff every requested output is complete
+  ensures writes(Arg, Path, Out)
+}
+@topology topo(Arg, Path, Out) {
+  tier.residency(Arg, l1_hot)
+  tier.residency(Path, l1_hot)
+  tier.residency(Out, l1_hot)
+  layout.synthesize(Arg, contiguous<align=1>)
+  layout.synthesize(Path, contiguous<align=1>)
+  layout.synthesize(Out, contiguous<align=1>)
+  core.pin(pcore, efficiency_class > 0)
+}
+@wave pipe<W=1>(Arg, Path, Out) verifies_algebraic(spec) {
+  %zero:u64 = const.u64(0)
+  %argc:u64 = cap.args_count()
+  %anon:bool = cmp.eq(%argc, 0)
+  wave.if (%anon) -> (%nlen:u64) {
+    %wlen:u64 = const.len(WORLD)
+    wave.yield(%wlen)
+  }
+  wave.else {
+    %alen:u64 = cap.args_copy(0, Arg, 64)
+    wave.yield(%alen)
+  }
+  %n1:u64 = isub(%nlen, 1)
+  %nok:bool = cmp.lt(%n1, 64)
+  wave.if (%nok) -> (%r:u64) {
+    %total:u64 = call.direct(greet_len, %nlen)
+    %hl:u64 = const.len(HELLO)
+    wave.for %i = 0 to 128 step 1 unroll(1) {
+      proof.terminates(steps = 128)
+      proof.affine_bounds(%i < 128)
+      %j:u64 = isub(%i, %hl)
+      %jn:bool = cmp.lt(%j, 64)
+      wave.if (%jn) -> (%nb:u64) {
+        proof.bounds(%j < 64)
+        %ab:u8 = load.scalar<u8>(Arg, %j)
+        %av:u64 = cast.zext<u64>(%ab)
+        %wv:u64 = call.direct(default_name_byte, %j)
+        %pv:u64 = select.scalar(%anon, %wv, %av)
+        wave.yield(%pv)
+      }
+      wave.else {
+        wave.yield(%zero)
+      }
+      %gv:u64 = call.direct(greet_byte, %i, %nlen, %nb)
+      %gb:u8 = cast.trunc<u8>(%gv)
+      store.scalar(Out, %i, %gb)
+    }
+    %w:u64 = cap.stdio_write(Out, %total)
+    %wok:bool = cmp.eq(%w, %total)
+    wave.if (%wok) -> (%r1:u64) {
+      %few:bool = cmp.lt(%argc, 2)
+      %exec:bool = bit.xor(%few, 1)
+      wave.if (%exec) -> (%r2:u64) {
+        %plen:u64 = cap.args_copy(1, Path, 4096)
+        %p1:u64 = isub(%plen, 1)
+        %pok:bool = cmp.lt(%p1, 4096)
+        wave.if (%pok) -> (%r3:u64) {
+          wave.for %k = 0 to 128 step 1 unroll(1) {
+            proof.terminates(steps = 128)
+            proof.affine_bounds(%k < 128)
+            %sv:u64 = call.direct(script_byte, %k)
+            %sb:u8 = cast.trunc<u8>(%sv)
+            store.scalar(Out, %k, %sb)
+          }
+          %slen:u64 = const.len(SCRIPT)
+          %f:u64 = cap.fs_write_exec(Path, %plen, Out, %slen)
+          %fok:bool = cmp.eq(%f, %slen)
+          %four:u64 = const.u64(4)
+          %e4:u64 = select.scalar(%fok, %zero, %four)
+          wave.yield(%e4)
+        }
+        wave.else {
+          %three:u64 = const.u64(3)
+          wave.yield(%three)
+        }
+        wave.yield(%r3)
+      }
+      wave.else {
+        wave.yield(%zero)
+      }
+      wave.yield(%r2)
+    }
+    wave.else {
+      %two:u64 = const.u64(2)
+      wave.yield(%two)
+    }
+    wave.yield(%r1)
+  }
+  wave.else {
+    %one:u64 = const.u64(1)
+    wave.yield(%one)
+  }
+  wave.return(%r)
+}
+@silicon[x86_64.avx2_golden_cove] lowers(pipe<W=1>) verifies_hybrid(spec) {
+  abi.reg_graph in(Arg=>rcx, Path=>rdx, Out=>r8, ctx=>r9) out(result=>rax) clobber(rax, rcx, rdx, r8, r9, r10, r11, ymm0..ymm5) save(rbx, rsi, rdi, r12, r13, r14, r15) preserve(win64_nonvolatile)
+  abi.spill_frame(auto, max_scratch=256)
+  abi.call_graph(max_depth=1, max_stack_bytes=512, acyclic=true)
+  code.dsb_align(64)
+  uop.lower(wave_ssa)
+  proof.hazard_free(no_syscall, no_rowhammer, no_evex, no_indirect_branch, vzeroupper_before_ret, wx_cfi)
+}

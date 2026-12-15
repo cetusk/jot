@@ -1,0 +1,38 @@
+@const bytes HELLO = hex(48656c6c6f2c20)
+@const bytes WORLD = hex(776f726c64)
+@const bytes TAIL = hex(210a)
+@const bytes SCRIPT = hex(23212f62696e2f73680a6563686f2027546869732073637269707420776173207772697474656e20616e64206d6164652065786563757461626c65206279206a6f742e270a)
+@fn greet_len(name_len:u64) -> u64 {
+  proof.stack_bound(64)
+  %h:u64 = const.len(HELLO)
+  %t:u64 = const.len(TAIL)
+  %a:u64 = iadd(%h, name_len)
+  %n:u64 = iadd(%a, %t)
+  wave.return(%n)
+}
+@fn default_name_byte(j:u64) -> u64 {
+  proof.stack_bound(64)
+  %b:u8 = const.load<u8>(WORLD, j)
+  %v:u64 = cast.zext<u64>(%b)
+  wave.return(%v)
+}
+@fn greet_byte(i:u64, name_len:u64, name_byte:u64) -> u64 {
+  proof.stack_bound(64)
+  %hl:u64 = const.len(HELLO)
+  %j:u64 = isub(i, %hl)
+  %k:u64 = isub(%j, name_len)
+  %hb:u8 = const.load<u8>(HELLO, i)
+  %tb:u8 = const.load<u8>(TAIL, %k)
+  %hv:u64 = cast.zext<u64>(%hb)
+  %tv:u64 = cast.zext<u64>(%tb)
+  %fixed:u64 = bit.or(%hv, %tv)
+  %in_name:bool = cmp.lt(%j, name_len)
+  %v:u64 = select.scalar(%in_name, name_byte, %fixed)
+  wave.return(%v)
+}
+@fn script_byte(i:u64) -> u64 {
+  proof.stack_bound(64)
+  %b:u8 = const.load<u8>(SCRIPT, i)
+  %v:u64 = cast.zext<u64>(%b)
+  wave.return(%v)
+}

@@ -2175,6 +2175,7 @@ inline bool matches_contract(const GatePlan& P, const IrContract& c) noexcept {
     for (size_t i = 0; i < a.pow2_params.size(); ++i) words |= uint64_t(a.pow2_params[i] ^ c.pow2_params[i]);
     if (words != 0 || !_mm_testz_si128(bytes, bytes) || !same_digest(P.mac, c.contract_mac) || !same_digest(a.ir_hash, c.ir_hash)) return false;
     if (!a.fns.empty() && !same_fns(a, c)) return false;
+    if (a.const_pool != c.const_pool && !contract_detail::same_const_pool(a, c)) return false;  // Phase S2
     return !P.has_long_text || same_contract(a, c);
 }
 
@@ -2697,8 +2698,8 @@ inline std::expected<GenericResult, std::string> wave_generic_call(const Executa
 
     // ---- 5. registers + context, lfence, call ---------------------------------------------------
     if (!P.regs_ok) [[unlikely]] return explain_regs(contract);
-    // KernelCtx is an implicit-lifetime aggregate. A pure unit may read only rodata, arg[0..6] and *watchdog_flag, so
-    // exactly the first cache line and the three host words below are initialized; a capability unit's dispatcher also
+    // KernelCtx is an implicit-lifetime aggregate. A pure unit may read only rodata, arg[0..6], *watchdog_flag and
+    // const_pool, so exactly the first cache line and the four host words below are initialized; a capability unit's dispatcher also
     // reads cap_args / region_bounds, so a supervised call starts from an all-zero context.
     alignas(abi::KernelCtx) std::byte ctx_mem[sizeof(abi::KernelCtx)];
     std::memset(ctx_mem, 0, Supervised ? sizeof(ctx_mem) : abi::kKernelCtxLegacyBytes);  // unused arg[] slots read as zero
@@ -2707,6 +2708,8 @@ inline std::expected<GenericResult, std::string> wave_generic_call(const Executa
     ctx.watchdog_flag = watchdog_flag;  // Phase 2.4: always a readable u64 (a static zero or the live watchdog flag)
     ctx.cap_ctx = nullptr;
     ctx.region_count = 0;
+    // Phase S2: the authenticated, immutable @const pool (it equals the one of the plan; the caller's contract keeps it alive)
+    ctx.const_pool = contract.const_pool ? contract.const_pool->bytes.data() : nullptr;
     uint64_t reg[4] = {0, 0, 0, 0};  // rcx, rdx, r8, (GateParam::kNoSlot: KernelCtx only, never passed)
     for (size_t i = 0; i < n; ++i) {
         ctx.arg[i] = args[i].raw;

@@ -6,7 +6,7 @@
 //   caller (verified, 16B-aligned spill frame)        __jot_cap_gate (24 canonical bytes, final span)
 //     mov [ctx + 80 + 8*i], a_i   (cap_args[0..3])      sub  rsp, 40               ; Win64 home space
 //     mov rdx, ctx                                      call qword ptr [rip + 6]   ; -> sealed RO slot
-//     mov ecx, <CapOpId 1..6>     (B9 imm32)            add  rsp, 40
+//     mov ecx, <CapOpId 1..8>     (B9 imm32)            add  rsp, 40
 //     call __jot_cap_gate         (E8 rel32)            ret ; nop ; <8-byte slot = cap_dispatch_entry_addr()>
 //
 // The TCB proves every call site statically (op id granted, rsp aligned); the loader fills the slot with
@@ -20,7 +20,7 @@
 // jot_cap_dispatch_impl re-checks everything at run time (defense in depth):
 //   1. ctx is this thread's live supervised KernelCtx, ctx->cap_ctx its CapContext, and the region bounds in
 //      the (unit-writable) KernelCtx still equal the host's own copy               -> cap.bad_context
-//   2. op_id in 1..6 and required_cap_bit(op_id) in effective_caps = granted & allowed -> cap.permission_denied
+//   2. op_id in 1..8 and required_cap_bit(op_id) in effective_caps = granted & allowed -> cap.permission_denied
 //   3. io_ops < max_io_ops (else the watchdog, if any, trips QuotaExceeded)         -> cap.quota_exceeded
 //   4. every (ptr, len) lies inside ONE live region argument; output buffers inside a writable one
 //                                                                                    -> cap.buffer_bounds
@@ -58,8 +58,9 @@ namespace jot {
 static_assert(kCapStdio == 1u && kCapFsRead == 2u && kCapFsWrite == 4u && kCapClock == 8u && kCapArgs == 16u &&
                   kCapWatchdog == 32u && kIoCapsMask == 31u,
               "PHASE_2_4_SPEC capability bit assignment");
-static_assert(kOpStdioWrite == 1 && kOpStdioRead == 2 && kOpFsRead == 3 && kOpFsWrite == 4 && kOpClockNs == 5 && kOpArgsCopy == 6,
-              "PHASE_2_4_SPEC capability operation ids");
+static_assert(kOpStdioWrite == 1 && kOpStdioRead == 2 && kOpFsRead == 3 && kOpFsWrite == 4 && kOpClockNs == 5 && kOpArgsCopy == 6 &&
+                  kOpArgsCount == 7 && kOpFsWriteExec == 8,
+              "PHASE_2_4_SPEC / PHASE_S2_SPEC capability operation ids");
 
 inline constexpr uint64_t kCapFailure = std::numeric_limits<uint64_t>::max();
 
@@ -72,7 +73,7 @@ struct CapPolicy {
     uint64_t max_io_bytes = 1ULL << 20;
     bool capture_stdio = false;             // true: stdout -> CapTelemetry::stdout_captured, stdin <- stdin_data
     std::string stdin_data;
-    std::vector<std::string> cli_args;      // cap.args_copy(idx, ...)
+    std::vector<std::string> cli_args;      // cap.args_copy(idx, ...), cap.args_count()
 };
 
 struct CapTelemetry {
@@ -276,6 +277,7 @@ inline uint64_t dispatch(uint32_t op_id, abi::KernelCtx* ctx) noexcept {
     try {
         switch (op_id) {
             case kOpClockNs: return monotonic_ns();
+            case kOpArgsCount: return P.cli_args.size();
             case kOpStdioWrite: {  // (buf, len) -> bytes written
                 if (!in_bounds(c, a0, a1, false)) return fail(c, "cap.buffer_bounds");
                 if (!bytes_ok(a1)) return fail(c, "cap.quota_exceeded");
@@ -310,7 +312,8 @@ inline uint64_t dispatch(uint32_t op_id, abi::KernelCtx* ctx) noexcept {
                 return n;
             }
             case kOpFsRead:     // (path, path_len, out, out_cap) -> bytes read
-            case kOpFsWrite: {  // (path, path_len, data, data_len) -> bytes written
+            case kOpFsWrite:    // (path, path_len, data, data_len) -> bytes written
+            case kOpFsWriteExec: {  // the same, and the file becomes executable (POSIX mode 0755; no such bit on Windows)
                 const bool rd = op_id == kOpFsRead;
                 if (!in_bounds(c, a0, a1, false) || !in_bounds(c, a2, a3, rd)) return fail(c, "cap.buffer_bounds");
                 if (a1 == 0 || a1 > 4096) return fail(c, "cap.sandbox_denied");
@@ -331,6 +334,13 @@ inline uint64_t dispatch(uint32_t op_id, abi::KernelCtx* ctx) noexcept {
                 f.write(reinterpret_cast<const char*>(ptr(a2)), std::streamsize(a3));
                 f.flush();
                 if (!f) return fail(c, "cap.io_error");
+#ifndef _WIN32
+                if (op_id == kOpFsWriteExec) {
+                    std::error_code ec;
+                    std::filesystem::permissions(*path, std::filesystem::perms(0755), std::filesystem::perm_options::replace, ec);
+                    if (ec) return fail(c, "cap.io_error");
+                }
+#endif
                 c.telemetry.io_bytes += a3;
                 return a3;
             }

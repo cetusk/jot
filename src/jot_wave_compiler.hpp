@@ -325,6 +325,8 @@ enum class Op : uint8_t {
     // 32-byte SIMD byte-slice masks over a region<u8>
     ByteAsciiMask32,  // bit k (0..31) == (S[i + k] & 0x80) != 0
     ByteEqMask32,     // bit k (0..31) == (S[i + k] == args[0])
+    // Phase S2
+    ConstLoad,     // const.load<T>(Table, idx): field_off = pool offset; uimm = element count; args[0] = idx
 };
 
 enum class DivK : uint8_t { UDiv, URem, SDiv, SRem };
@@ -470,6 +472,9 @@ struct Program {
     int cap_io_ops = 0;        // cap.* I/O operations (each a `call __jot_cap_gate`)
     int cap_polls = 0;         // cap.watchdog_poll() operations
     bool hidden_ctx = false;   // @module: &KernelCtx is passed to / received by @fn helpers in r10
+    // Phase S2
+    std::shared_ptr<const ConstPool> consts;  // @const tables of the unit / module (nullptr: none)
+    int const_loads = 0;       // const.load<T> operations (each addresses KernelCtx::const_pool)
     int param_index(std::string_view n) const {
         for (size_t i = 0; i < params.size(); ++i) {
             if (params[i].name == n) return int(i);
@@ -499,6 +504,11 @@ public:
                 fail(std::format("{}: {} ({})", d.where, d.message, d.code));
             }
             P.types = std::move(tc.registry);
+        }
+        {
+            auto pool = build_const_pool(ir);
+            if (!pool) fail(std::format("{}: {} ({})", pool.error().where, pool.error().message, pool.error().code));
+            P.consts = std::move(*pool);
         }
         parse_axiom(*ax);
         parse_silicon(*si);
@@ -530,6 +540,7 @@ public:
         P.is_fn = true;
         P.fn_index = index;
         P.fns = entry.fns;
+        P.consts = entry.consts;
         const FnSig& f = P.fns[size_t(index - 1)];
         P.unit = f.name;
         P.ret_type = f.ret_type;
@@ -1661,6 +1672,28 @@ private:
             s.op = Op::ConstU64;
             s.uimm = int_literal(a[0], Ty::U64, op);
             s.obligation = P.size_text;
+        } else if (op == "const.len") {  // Phase S2: the byte length of an @const table
+            expect_args(a, 1, op);
+            result(Ty::U64);
+            s.op = Op::ConstU64;
+            s.uimm = const_table(a[0], op).size;
+            s.obligation = std::format("@const {}: declared length", trim(a[0]));
+        } else if (op.starts_with("const.load<")) {
+            expect_args(a, 2, op);
+            const auto et = op.back() == '>' ? parse_ty(std::string_view(op).substr(11, op.size() - 12)) : std::nullopt;
+            if (!et || !is_unsigned(*et) || *et == Ty::Bool) fail(std::format("{}: the element type must be u8, u16, u32 or u64", op));
+            result(*et);
+            const ConstTable& t = const_table(a[0], op);
+            const uint32_t n = t.elems(int_bits(*et) / 8);
+            if (n == 0) fail(std::format("{}: table '{}' ({} B) does not hold whole {} elements", op, t.name, t.size, ty_name(*et)));
+            s.op = Op::ConstLoad;
+            s.scalar_ty = *et;
+            s.field_off = t.offset;
+            s.uimm = n;
+            s.args.push_back(typed(a[1], Ty::U64, op));
+            ++P.const_loads;
+            s.obligation = std::format("@const {}: index < {} ? const_pool[{} + index * {}] : 0 (no read out of range)", t.name, n, t.offset,
+                                       int_bits(*et) / 8);
         } else if (op == "const.bool") {
             expect_args(a, 1, op);
             result(Ty::Bool);
@@ -2006,6 +2039,12 @@ private:
         if (s.op == Op::MaskAllTrue) v.ones_const = true;
     }
 
+    const ConstTable& const_table(std::string_view name, std::string_view op) const {
+        const ConstTable* t = P.consts ? P.consts->find(trim(name)) : nullptr;
+        if (!t) fail(std::format("{}: '{}' is not an @const table", op, trim(name)));
+        return *t;
+    }
+
     // Phase 2.4: cap.<op>(...). Argument kinds: 'R' a region parameter (its base pointer; any element type, the
     // lengths are byte counts), 'W' a region_mut parameter (the host writes into it), 'u' a u64 operand. The
     // operation's capability must be granted by @cap.grant(...): the compiler never emits an ungranted call.
@@ -2020,6 +2059,7 @@ private:
             {"cap.stdio_write", kOpStdioWrite, kCapStdio, "Ru"}, {"cap.stdio_read", kOpStdioRead, kCapStdio, "Wu"},
             {"cap.fs_read", kOpFsRead, kCapFsRead, "RuWu"},      {"cap.fs_write", kOpFsWrite, kCapFsWrite, "RuRu"},
             {"cap.clock_ns", kOpClockNs, kCapClock, ""},          {"cap.args_copy", kOpArgsCopy, kCapArgs, "uWu"},
+            {"cap.args_count", kOpArgsCount, kCapArgs, ""},       {"cap.fs_write_exec", kOpFsWriteExec, kCapFsWrite, "RuRu"},
             {"cap.watchdog_poll", 0, kCapWatchdog, ""},
         };
         const Sig* sig = nullptr;
@@ -2284,6 +2324,9 @@ enum class MOp : uint8_t {
     CapCall,     // `mov ecx, imm ; call __jot_cap_gate` (imm = CapOpId); ex: rdx = &KernelCtx; def: fixed rax result
     // Opt-B
     CmpMem,      // 64-bit compare with a folded region load; sub: 0 cmp [m], u0 ; 1 cmp u0, [m]
+    // Phase S2
+    ConstLoad,   // Asm::const_load: def (early clobber) <- u0 < imm ? T const_pool[off + u0 * sub] : 0; u1: &KernelCtx ;
+                 // m.disp: off ; sub: element bytes
 };
 
 enum class ExtK : uint8_t { ZX8, SX8, ZX16, SX16, ZX32, SX32, Q64 };
@@ -4030,6 +4073,17 @@ private:
                 if (s.dst >= 0) def_g(mov_from(res));
                 return;
             }
+            case Op::ConstLoad: {
+                if (cap_ctx_ < 0) fail(std::format("{}: const.load needs the KernelCtx (abi.reg_graph in(ctx=>r9))", s.text));
+                const int d = new_vreg(false);
+                MInst m{.op = MOp::ConstLoad, .def = d, .imm = int64_t(s.uimm), .sub = uint8_t(int_bits(s.scalar_ty) / 8)};
+                m.u[0] = gpr_of(s.args[0]);
+                m.u[1] = cap_ctx_;
+                m.m.disp = int32_t(s.field_off);
+                emit(std::move(m));
+                def_g(d);
+                return;
+            }
             case Op::WatchdogPoll: {
                 // p = [ctx + 64] (KernelCtx::watchdog_flag, immutable for the call) ; v = [p] ; test v, v ;
                 // setne d8 ; movzx d, d8 -- a canonical 0 / 1 bool, re-read on every poll.
@@ -4971,7 +5025,7 @@ private:
             case MOp::VMovQ: case MOp::VMovToGp: case MOp::VLoadSD: case MOp::VBcastMemSD: case MOp::VBcastRegSD:
             case MOp::VPBcastQ: case MOp::VPCmpGtQ: case MOp::VPMovSxDQ: case MOp::VLoadPD: case MOp::VMaskLoadPD:
             case MOp::VSqrt: case MOp::VCvtSI: case MOp::VCvtF: case MOp::VCvtT: case MOp::VPInt: case MOp::SpillLoad:
-            case MOp::VPBcastB: case MOp::VPCmpEqB: case MOp::VPMovMskB:
+            case MOp::VPBcastB: case MOp::VPCmpEqB: case MOp::VPMovMskB: case MOp::ConstLoad:
                 return m.def >= 0;
             default: return false;
         }
@@ -5166,6 +5220,10 @@ private:
                     edge(m.def, m.u[0]);
                     edge(m.def, m.clob);
                     edge(m.u[0], m.clob);
+                }
+                if (m.op == MOp::ConstLoad) {  // the result is written before the index and the context are read
+                    edge(m.def, m.u[0]);
+                    edge(m.def, m.u[1]);
                 }
                 if (m.op == MOp::DivGuard && m.sub) edge(m.defs_extra.back(), m.u[1]);  // INT_MIN scratch != divisor
                 if (is_copy && m.u[0] >= 0 && cls(m.def) == cls(m.u[0])) copies_[size_t(cls(m.def))].emplace_back(m.def, m.u[0]);
@@ -5994,6 +6052,8 @@ inline abi::KernelAbi resolve_abi(const Program& P) {
     if (P.abi.spill || P.abi.call_graph || !P.fns.empty()) return abi::KernelAbi::WaveGeneric;
     // Phase 2.4: capability units are entered through ffi_call_wave_supervised (WaveGeneric) only.
     if (P.granted_caps != 0) return abi::KernelAbi::WaveGeneric;
+    // Phase S2: only the generic gate provides KernelCtx::const_pool.
+    if (P.consts) return abi::KernelAbi::WaveGeneric;
     std::string sig, regs;
     for (size_t i = 0; i < P.params.size(); ++i) {
         const WParam& w = P.params[i];
@@ -6067,7 +6127,7 @@ inline void peephole(Lowerer& L, const Allocator& RA) {
         switch (m.op) {
             case MOp::Label: case MOp::Jmp: case MOp::Ret: case MOp::Entry: case MOp::Call: case MOp::CapCall: case MOp::DivGuard:
             case MOp::CmpRR: case MOp::CmpMem: case MOp::TestRR: case MOp::Ucomis: case MOp::Shr: case MOp::Neg:
-            case MOp::Imul: case MOp::ImulI: live = 0; break;
+            case MOp::Imul: case MOp::ImulI: case MOp::ConstLoad: live = 0; break;
             case MOp::Alu: case MOp::AluI: live = m.sub == 2 || m.sub == 3 ? 3u : 0u; break;
             case MOp::ShiftI:
                 if (m.imm != 0) live = 0;
@@ -6265,6 +6325,7 @@ inline void emit_function(CodeBuffer& b, const Program& P, Lowerer& L, const All
                 if (m.imm < int64_t(kCapOpMin) || m.imm > int64_t(kCapOpMax)) fail("internal: capability operation id out of range");
                 emit_cap_call(a, *cap_gate, uint32_t(m.imm));
                 break;
+            case MOp::ConstLoad: a.const_load(R(m.def), R(m.u[0]), R(m.u[1]), uint32_t(m.imm), m.sub, uint32_t(m.m.disp)); break;
             case MOp::DivGuard:
                 if (R(m.u[0]) != RAX) fail("internal: guarded division dividend not in rax");
                 if (m.sub) a.idiv_guarded(R(m.u[1]), R(m.defs_extra.back()), m.l, labels[size_t(m.label)]);
@@ -6585,6 +6646,19 @@ inline std::expected<CompiledUnit, std::string> compile_wave_unit(const UnitIR& 
             // @fn helpers have no KernelCtx of their own: every call.direct of the module passes it in r10.
             if ((E.abi.decl_gprs & (1u << x64::R10)) == 0) {
                 wave::fail("@fn helpers with cap.* operations receive &KernelCtx in r10: declare r10 in abi.reg_graph");
+            }
+            for (auto& p : progs) p->hidden_ctx = true;
+        }
+        // ---- Phase S2: const.load addresses KernelCtx::const_pool ------------------------------------------
+        bool const_load = false, fn_const = false;
+        for (size_t i = 0; i < progs.size(); ++i) {
+            const_load = const_load || progs[i]->const_loads > 0;
+            fn_const = fn_const || (i > 0 && progs[i]->const_loads > 0);
+        }
+        if (const_load && E.abi.ctx_reg < 0) wave::fail("const.load addresses the KernelCtx: abi.reg_graph must bind in(ctx=>r9)");
+        if (fn_const) {
+            if ((E.abi.decl_gprs & (1u << x64::R10)) == 0) {
+                wave::fail("@fn helpers with const.load receive &KernelCtx in r10: declare r10 in abi.reg_graph");
             }
             for (auto& p : progs) p->hidden_ctx = true;
         }

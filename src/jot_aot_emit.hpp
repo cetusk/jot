@@ -31,6 +31,8 @@
 //                                                                 argument register, never a Win64 non-volatile)
 //     lea rax, [rip+kRodata]   ; mov [rsp+64], rax                ctx.rodata         (RIP-relative: PIC, no fixups)
 //     lea rax, [rip+zero_qword]; mov [rsp+128], rax               ctx.watchdog_flag
+//     lea rax, [rip+const_pool]; mov [rsp+376], rax               ctx.const_pool     (only units with @const tables: the
+//                                                                                     pool is 64-byte aligned .rodata)
 //     per parameter i: rax <- C-ABI location, normalized to the  ctx.arg[i]         (movzx / movsx / movsxd / mov r32,
 //       declared width ; mov [rsp+72+8i], rax                                         vmovd / vmovq for f32 / f64)
 //     mov rcx|rdx|r8, [rsp+72+8i] (bound) / xor (unbound)         abi.reg_graph registers
@@ -227,7 +229,7 @@ struct ParamPlan {
 
 struct Plan {
     IrContract contract;            // verify_ir(*in.ir).contract (re-derived; never the caller's copy)
-    std::string sym, body_sym, cert_sym, root_sym, rodata_sym, zero_sym;
+    std::string sym, body_sym, cert_sym, root_sym, rodata_sym, zero_sym, pool_sym;
     std::vector<ParamPlan> params;
     bool ret_void = true;
     ScalarTy ret = ScalarTy::U64;
@@ -340,6 +342,7 @@ inline std::expected<Plan, std::string> make_plan(const EmitInput& in, bool exe 
     P.root_sym = P.sym + "_ir_root";
     P.rodata_sym = "__jot_rodata_" + in.unit_name;
     P.zero_sym = "__jot_zero_qword_" + in.unit_name;
+    P.pool_sym = "__jot_const_pool_" + in.unit_name;
     if (c.ret_type == "void") {
         P.ret_void = true;
     } else if (auto r = parse_scalar(c.ret_type)) {
@@ -394,6 +397,7 @@ inline std::expected<Plan, std::string> make_plan(const EmitInput& in, bool exe 
             used[size_t(q.in_gpr)] = true;
         }
     } else {
+        if (c.const_pool) return err("aot.unsupported_abi", "'{}' has @const tables: only x86-64 units carry a const pool", in.unit_name);
         if (in.code.size() % 4 != 0) return err("aot.bad_code", "ARM64 code size {} is not a multiple of 4", in.code.size());
         size_t ni = 0, nf = 0;
         for (const auto& q : P.params) (q.cls == PClass::Int ? ni : nf) += 1;
@@ -547,7 +551,7 @@ inline std::expected<ExePlan, std::string> make_exe_plan(const EmitInput& in) {
 
 // ---- x86-64 thunk encoder ---------------------------------------------------------------------------------------------
 enum Gpr : int { RAX = 0, RCX = 1, RDX = 2, RBX = 3, RSP = 4, RBP = 5, RSI = 6, RDI = 7, R8 = 8, R9 = 9 };
-enum class RoTarget : uint8_t { Rodata, Zero };
+enum class RoTarget : uint8_t { Rodata, Zero, ConstPool };
 
 struct RipFixup {
     size_t at = 0;  // offset of the disp32 field inside .text (the next instruction starts at at + 4)
@@ -682,6 +686,10 @@ inline TextImage build_text_x64(const Plan& P, std::span<const uint8_t> code, bo
     x.store_rsp_rax(kCtxOff + int32_t(offsetof(abi::KernelCtx, rodata)));
     fix(x.lea_rip(RAX), RoTarget::Zero);             // ctx.watchdog_flag = &zero_qword
     x.store_rsp_rax(kCtxOff + abi::kCtxWatchdogFlagOffset);
+    if (P.contract.const_pool) {
+        fix(x.lea_rip(RAX), RoTarget::ConstPool);    // ctx.const_pool = the unit's read-only @const tables
+        x.store_rsp_rax(kCtxOff + abi::kCtxConstPoolOffset);
+    }
 
     // ctx.arg[i] <- C ABI argument i, normalized
     static constexpr int kWinGpr[4] = {RCX, RDX, R8, R9};
@@ -763,15 +771,22 @@ inline TextImage build_text_x64(const Plan& P, std::span<const uint8_t> code, bo
 // ---- .rodata layout (x86-64) ----------------------------------------------------------------------------------------
 struct RoLayout {
     size_t rodata = 0, zero = 0, cert = 0, root = 0, end = 0;
+    size_t pool = 0, pool_size = 0;  // Phase S2 const pool with its sentinel (pool_size 0: the unit has no @const table)
 };
-inline RoLayout ro_layout(Arch a) {
+// make_plan() has checked that in.contract (const_pool included) is the contract verify_ir() derives from *in.ir.
+inline RoLayout ro_layout(const EmitInput& in) {
     RoLayout L;
-    if (a == Arch::X86_64) {
+    if (in.arch == Arch::X86_64) {
         L.rodata = 0;
         L.zero = sizeof(abi::JotRodata);  // 2112 (64-byte multiple)
         L.cert = L.zero + 8;
         L.root = L.cert + 32;
         L.end = L.root + 32;
+        if (in.contract.const_pool) {
+            L.pool = align_up(L.end, 64);
+            L.pool_size = in.contract.const_pool->bytes.size();
+            L.end = L.pool + L.pool_size;
+        }
     } else {
         L.cert = 0;
         L.root = 32;
@@ -784,9 +799,10 @@ inline std::vector<uint8_t> ro_bytes(const EmitInput& in, const RoLayout& L) {
     if (in.arch == Arch::X86_64) std::memcpy(r.data() + L.rodata, &abi::kRodata, sizeof(abi::JotRodata));
     std::memcpy(r.data() + L.cert, in.cert_digest.data(), 32);
     std::memcpy(r.data() + L.root, in.ir_root.data(), 32);
+    if (L.pool_size != 0) std::memcpy(r.data() + L.pool, in.contract.const_pool->bytes.data(), L.pool_size);
     return r;
 }
-inline size_t ro_offset(const RoLayout& L, RoTarget t) { return t == RoTarget::Rodata ? L.rodata : L.zero; }
+inline size_t ro_offset(const RoLayout& L, RoTarget t) { return t == RoTarget::Rodata ? L.rodata : t == RoTarget::Zero ? L.zero : L.pool; }
 
 // ---- provenance record ----------------------------------------------------------------------------------------------
 inline const char* abi_tag(Arch a, Format f) {
@@ -834,7 +850,7 @@ struct CoffSym {
 
 inline std::expected<EmitResult, std::string> write_coff(const EmitInput& in, const Plan& P) {
     const TextImage T = build_text_x64(P, in.code, /*sysv=*/false, /*with_dllmain=*/false);
-    const RoLayout L = ro_layout(in.arch);
+    const RoLayout L = ro_layout(in);
     const std::vector<uint8_t> ro = ro_bytes(in, L);
     const std::string rec = cert_record(in, Format::CoffObj);
 
@@ -846,6 +862,8 @@ inline std::expected<EmitResult, std::string> write_coff(const EmitInput& in, co
     syms.push_back({P.body_sym, uint32_t(T.body_off), 1, 0x20, 3, false, 0, 0});
     syms.push_back({P.rodata_sym, uint32_t(L.rodata), 2, 0, 3, false, 0, 0});
     syms.push_back({P.zero_sym, uint32_t(L.zero), 2, 0, 3, false, 0, 0});
+    const size_t pool_at = syms.size();
+    if (L.pool_size != 0) syms.push_back({P.pool_sym, uint32_t(L.pool), 2, 0, 3, false, 0, 0});
     syms.push_back({P.sym, uint32_t(T.thunk_off), 1, 0x20, 2, false, 0, 0});
     syms.push_back({P.cert_sym, uint32_t(L.cert), 2, 0, 2, false, 0, 0});
     syms.push_back({P.root_sym, uint32_t(L.root), 2, 0, 2, false, 0, 0});
@@ -856,7 +874,7 @@ inline std::expected<EmitResult, std::string> write_coff(const EmitInput& in, co
         index[i] = nrec;
         nrec += syms[i].section_aux ? 2u : 1u;
     }
-    const uint32_t rodata_idx = index[first_named + 1], zero_idx = index[first_named + 2];
+    const uint32_t rodata_idx = index[first_named + 1], zero_idx = index[first_named + 2], pool_idx = index[pool_at];
 
     Bytes f;
     const size_t hdr = 20 + 3 * 40;
@@ -895,7 +913,7 @@ inline std::expected<EmitResult, std::string> write_coff(const EmitInput& in, co
     f.pad_to(rel_off);
     for (const RipFixup& r : T.fixups) {  // IMAGE_REL_AMD64_REL32: S + A - (P + 4), in-place addend 0
         f.u32(r.at);
-        f.u32(r.target == RoTarget::Rodata ? rodata_idx : zero_idx);
+        f.u32(r.target == RoTarget::Rodata ? rodata_idx : r.target == RoTarget::Zero ? zero_idx : pool_idx);
         f.u16(kRelAmd64Rel32);
     }
     f.pad_to(ro_off);
@@ -971,13 +989,13 @@ inline std::expected<EmitResult, std::string> write_pe_dll(const EmitInput& in, 
     constexpr uint64_t kImageBase = 0x180000000ull;
     constexpr size_t kSectAlign = 0x1000, kFileAlign = 0x200, kHeaders = 0x200, kLfanew = 0x80;
     const TextImage T = build_text_x64(P, in.code, /*sysv=*/false, /*with_dllmain=*/true);
-    const RoLayout L = ro_layout(in.arch);
+    const RoLayout L = ro_layout(in);
     const std::string rec = cert_record(in, Format::PeDll);
 
     const size_t text_rva = kSectAlign;
     const size_t ro_rva = align_up(text_rva + T.bytes.size(), kSectAlign);
 
-    // .rdata: kRodata | zero qword | cert_digest | ir_root | export directory | base-relocation block
+    // .rdata: kRodata | zero qword | cert_digest | ir_root | [const pool] | export directory | base-relocation block
     Bytes ro;
     ro.raw(ro_bytes(in, L));
     ro.align(8);
@@ -1221,7 +1239,7 @@ inline std::expected<EmitResult, std::string> write_elf_obj(const EmitInput& in,
         T.thunk_size = in.code.size();
         T.body_off = 0;
     }
-    const RoLayout L = ro_layout(in.arch);
+    const RoLayout L = ro_layout(in);
     const std::vector<uint8_t> ro = ro_bytes(in, L);
     const std::string rec = cert_record(in, Format::ElfObj);
     const std::vector<uint8_t> note = elf_note(rec);
@@ -1238,12 +1256,16 @@ inline std::expected<EmitResult, std::string> write_elf_obj(const EmitInput& in,
     syms.push_back({0, st_info(kStbLocal, kSttSection), kText, 0, 0});
     syms.push_back({0, st_info(kStbLocal, kSttSection), sRo, 0, 0});
     syms.push_back({strtab.add(P.body_sym), st_info(kStbLocal, kSttFunc), kText, T.body_off, in.code.size()});
-    uint32_t rodata_sym = 0, zero_sym = 0;
+    uint32_t rodata_sym = 0, zero_sym = 0, pool_sym = 0;
     if (x64) {
         rodata_sym = uint32_t(syms.size());
         syms.push_back({strtab.add(P.rodata_sym), st_info(kStbLocal, kSttObject), sRo, L.rodata, sizeof(abi::JotRodata)});
         zero_sym = uint32_t(syms.size());
         syms.push_back({strtab.add(P.zero_sym), st_info(kStbLocal, kSttObject), sRo, L.zero, 8});
+        if (L.pool_size != 0) {
+            pool_sym = uint32_t(syms.size());
+            syms.push_back({strtab.add(P.pool_sym), st_info(kStbLocal, kSttObject), sRo, L.pool, L.pool_size});
+        }
     }
     const uint32_t first_global = uint32_t(syms.size());
     syms.push_back({strtab.add(P.sym), st_info(kStbGlobal, kSttFunc), kText, T.thunk_off, T.thunk_size});
@@ -1268,7 +1290,7 @@ inline std::expected<EmitResult, std::string> write_elf_obj(const EmitInput& in,
         Bytes r;
         for (const RipFixup& x : T.fixups) {  // R_X86_64_PC32: S + A - P with A = -4 (disp32 measured from the next instruction)
             r.u64(x.at);
-            r.u64((uint64_t(x.target == RoTarget::Rodata ? rodata_sym : zero_sym) << 32) | kRX86_64Pc32);
+            r.u64((uint64_t(x.target == RoTarget::Rodata ? rodata_sym : x.target == RoTarget::Zero ? zero_sym : pool_sym) << 32) | kRX86_64Pc32);
             r.u64(uint64_t(int64_t(-4)));
         }
         place(sRela, ".rela.text", kShtRela, kShfInfoLink, r.v, 8);
@@ -1322,7 +1344,7 @@ inline std::expected<EmitResult, std::string> write_elf_so(const EmitInput& in, 
     constexpr size_t kPage = 0x1000;
     constexpr uint16_t kPhnum = 6;
     const TextImage T = build_text_x64(P, in.code, /*sysv=*/true, /*with_dllmain=*/false);
-    const RoLayout L = ro_layout(in.arch);
+    const RoLayout L = ro_layout(in);
     const std::vector<uint8_t> ro = ro_bytes(in, L);
     const std::string rec = cert_record(in, Format::ElfSo);
     const std::vector<uint8_t> note = elf_note(rec);
@@ -1478,6 +1500,8 @@ inline std::vector<uint8_t> exe_ro_bytes(const EmitInput& in, const RoLayout& L,
     ro.align(8);
     cfg.ro_rodata = uint32_t(L.rodata);
     cfg.ro_zero = uint32_t(L.zero);
+    cfg.has_const_pool = L.pool_size != 0;
+    cfg.ro_const_pool = uint32_t(L.pool);
     cfg.ro_const = uint32_t(ro.size());
     const exe::ExeConst k{exe::allowed_ops(cfg.granted_caps), cfg.granted_caps, exe::kMaxIoOps, exe::kMaxIoBytes};
     ro.u64(k.allowed_ops);
@@ -1509,7 +1533,7 @@ inline std::expected<EmitResult, std::string> write_pe_exe(const EmitInput& in, 
     constexpr uint64_t kImageBase = 0x140000000ull;
     constexpr size_t kSectAlign = 0x1000, kFileAlign = 0x200, kHeaders = 0x400, kLfanew = 0x80;
     constexpr size_t kImports = exe::kWinImports.size();
-    Bytes ro{exe_ro_bytes(in, ro_layout(in.arch), X.cfg)};
+    Bytes ro{exe_ro_bytes(in, ro_layout(in), X.cfg)};
     const exe::ExeText T = exe::build_text(exe::Os::Windows, X.cfg, in.code, in.cap_slot_offset);
     if (!T.ok) return err("aot.internal", "unresolved label in the standalone runtime");
     const std::optional<size_t> slot = exe_slot(in, X, T);
@@ -1656,7 +1680,7 @@ inline std::expected<EmitResult, std::string> write_elf_exe(const EmitInput& in,
     constexpr size_t kPage = 0x1000;
     constexpr uint16_t kPhnum = 5;
     const Plan& P = X.plan;
-    const RoLayout L = ro_layout(in.arch);
+    const RoLayout L = ro_layout(in);
     const std::vector<uint8_t> ro = exe_ro_bytes(in, L, X.cfg);
     const exe::ExeText T = exe::build_text(exe::Os::Linux, X.cfg, in.code, in.cap_slot_offset);
     if (!T.ok) return err("aot.internal", "unresolved label in the standalone runtime");
@@ -1707,6 +1731,7 @@ inline std::expected<EmitResult, std::string> write_elf_exe(const EmitInput& in,
     sym(P.zero_sym, kSttObject, sRo, ro_va + L.zero, 8);
     sym(P.cert_sym, kSttObject, sRo, ro_va + L.cert, 32);
     sym(P.root_sym, kSttObject, sRo, ro_va + L.root, 32);
+    if (L.pool_size != 0) sym(P.pool_sym, kSttObject, sRo, ro_va + L.pool, L.pool_size);
     sym("__jot_exe_const", kSttObject, sRo, ro_va + X.cfg.ro_const, sizeof(exe::ExeConst));
     if (X.cfg.uses_cap_gate) {
         sym("__jot_cap_dispatch_linux", kSttFunc, sText, text_va + T.dispatch_off, T.dispatch_size);

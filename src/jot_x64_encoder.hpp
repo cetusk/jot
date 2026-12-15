@@ -1105,6 +1105,26 @@ public:
         }
     }
 
+    // Phase S2 const.load<T>: d = idx < count ? zext(T at const_pool[off + idx * width]) : 0. The pool pointer lives in d for
+    // one instruction only, and an index out of range reads no memory.
+    //   xor d, d ; cmp idx, count ; jae skip ; mov d, [ctx + 312] ; movzx | mov d, T [d + idx * width + off] ; skip:
+    void const_load(uint8_t d, uint8_t idx, uint8_t ctx, uint32_t count, uint8_t width, uint32_t off) {
+        if (d == idx || d == ctx || d == x64::RSP || idx == x64::RSP || ctx == x64::RSP) {
+            throw std::logic_error("const_load: result, index and context must be distinct general registers");
+        }
+        const CodeBuffer::Label skip = b_.new_label();
+        xor_rr32(d, d);
+        grp1_imm(7, idx, int64_t(count), true);
+        b_.jcc(x64::Cond::AE, skip, true, "jae const.skip");
+        mov_r64_mem(d, Mem{ctx, -1, 1, abi::kCtxConstPoolOffset});
+        const Mem e{d, int8_t(idx), width, int32_t(off)};
+        if (width == 1) movzx_r64_m8(d, e);
+        else if (width == 2) movzx_r64_m16(d, e);
+        else if (width == 4) mov_r32_mem(d, e);
+        else mov_r64_mem(d, e);
+        b_.bind(skip);
+    }
+
     // ---- canonical spill frame: prologue / epilogue and [rsp + disp] scratch slots ------------
     void sub_rsp_imm32(uint32_t bytes) { grp1_imm32(5, x64::RSP, int32_t(bytes), true); }  // REX.W 81 /5 id
     void add_rsp_imm32(uint32_t bytes) { grp1_imm32(0, x64::RSP, int32_t(bytes), true); }  // REX.W 81 /0 id

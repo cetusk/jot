@@ -5,8 +5,8 @@
 // no external assembler: every instruction below goes through the small `Asm` encoder, and the image is a pure
 // function of its ExeConfig.
 //
-//   Os::Linux    raw `syscall` only: read 0, write 1, close 3, mmap 9, mprotect 10, clock_gettime 228, exit_group 231,
-//                openat 257
+//   Os::Linux    raw `syscall` only: read 0, write 1, close 3, mmap 9, mprotect 10, fchmod 91, clock_gettime 228,
+//                exit_group 231, openat 257
 //   Os::Windows  kernel32.dll only, through the IAT (kWinImports); every call site has 32 bytes of shadow space and a
 //                16-byte aligned rsp
 //
@@ -15,7 +15,7 @@
 //      line split on blanks outside "..." quotes, the quotes themselves removed, no backslash escapes)
 //   2. every region_mut parameter: align_up(bytes, 4096) zeroed read-write bytes + one inaccessible 4 KiB guard page
 //   3. KernelCtx{rodata, arg[], watchdog_flag = &zero qword, cap_ctx = &CapRuntimeState, region_bounds[], region_count}
-//      and the dispatcher's own copy of region_bounds
+//      (and const_pool = the read-only copy of the unit's @const pool, if it has one) and the dispatcher's own copy of region_bounds
 //   4. the Win64 entry registers of abi.reg_graph (rcx, rdx, r8; r9 = &KernelCtx | &kRodata), call __jot_body_<unit>
 //   5. exit with the result normalized to its declared width (void: 0). A failed allocation exits with status 126.
 //
@@ -23,7 +23,7 @@
 // Reached only through the sealed slot of __jot_cap_gate. It preserves every Win64 non-volatile register, touches no
 // vector register, and re-checks on every call, in the order of jot_cap_io.hpp:
 //   1. rdx == &standalone KernelCtx, cap_ctx and region_bounds / region_count unmodified
-//   2. 1 <= op_id <= 6 and the operation's capability was granted (ExeConst::allowed_ops; the handler of an operation that
+//   2. 1 <= op_id <= 8 and the operation's capability was granted (ExeConst::allowed_ops; the handler of an operation that
 //      was not granted is not even emitted)
 //   3. io_ops < max_io_ops
 //   4. every buffer inside ONE region (writable for buffers the OS fills), with no address wrap (an empty buffer touches
@@ -81,20 +81,33 @@ struct ExeConfig {
     ScalarTy ret = ScalarTy::U64;
     // read-only data offsets (Sym::Ro)
     uint32_t ro_rodata = 0, ro_zero = 0, ro_const = 0;
+    bool has_const_pool = false;           // Phase S2: the unit declares @const tables
+    uint32_t ro_const_pool = 0;
 };
 
 // Read-only constants of the dispatcher (placed in .rodata / .rdata by the emitter).
 struct ExeConst {
-    uint64_t allowed_ops = 0;   // bit op_id set: the operation's capability was granted
+    uint64_t allowed_ops = 0;   // bit permission_op(op_id) set: the operation's capability was granted
     uint64_t granted_caps = 0;  // CapBit mask
     uint64_t max_io_ops = kMaxIoOps;
     uint64_t max_io_bytes = kMaxIoBytes;
 };
 static_assert(sizeof(ExeConst) == 32);
 
+// The operation whose ExeConst::allowed_ops bit admits `op`. The mask keeps its Phase S1 layout (one bit per operation 1..6);
+// a Phase S2 operation is admitted by the bit of the S1 operation with the same capability.
+inline constexpr uint32_t permission_op(uint32_t op) noexcept {
+    return op == kOpArgsCount ? uint32_t(kOpArgsCopy) : op == kOpFsWriteExec ? uint32_t(kOpFsWrite) : op;
+}
+static_assert([] {
+    for (uint32_t op = kCapOpMin; op <= kCapOpMax; ++op) {
+        if (permission_op(op) > kOpArgsCopy || required_cap_bit(permission_op(op)) != required_cap_bit(op)) return false;
+    }
+    return true;
+}());
 inline constexpr uint64_t allowed_ops(uint32_t granted_caps) noexcept {
     uint64_t m = 0;
-    for (uint32_t op = kCapOpMin; op <= kCapOpMax; ++op) {
+    for (uint32_t op = kCapOpMin; op <= kOpArgsCopy; ++op) {
         if ((required_cap_bit(op) & granted_caps) != 0) m |= uint64_t(1) << op;
     }
     return m;
@@ -378,7 +391,7 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg) {
     constexpr int32_t kFrame = 72, kLocal0 = 56, kLocal1 = 64;
     const bool win = os == Os::Windows;
     const uint64_t ops = allowed_ops(cfg.granted_caps);
-    const auto granted = [&](uint32_t op) { return ((ops >> op) & 1u) != 0; };
+    const auto granted = [&](uint32_t op) { return ((ops >> permission_op(op)) & 1u) != 0; };
     const Asm::Label fail = a.label(), leave = a.label(), bounds = a.label(), take_path = a.label();
 
     for (Reg r : kSaved) a.push(r);
@@ -404,12 +417,19 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg) {
     a.alu(Alu::Cmp, rcx, int32_t(3 * abi::kKernelCtxMaxRegions));
     a.jcc(CC::B, cmp_loop);
 
-    // 2. op_id in 1..6 and granted
+    // 2. op_id in 1..8 and granted
     a.lea(rax, M{rbp, -int32_t(kCapOpMin)});
     a.alu(Alu::Cmp, rax, int32_t(kCapOpMax - kCapOpMin));
     a.jcc(CC::A, fail);
     a.lea(r11, Sym::Ro, cfg.ro_const);
-    a.bt(M{r11, int32_t(offsetof(ExeConst, allowed_ops))}, rbp);
+    a.mov(rax, rbp);  // permission_op(op_id); an S2 operation that was not granted keeps its own, always clear, bit
+    for (uint32_t op = kCapOpMin; op <= kCapOpMax; ++op) {
+        if (permission_op(op) == op || !granted(op)) continue;
+        a.imm(rcx, permission_op(op));
+        a.alu(Alu::Cmp, rbp, int32_t(op));
+        a.cmov(CC::E, rax, rcx);
+    }
+    a.bt(M{r11, int32_t(offsetof(ExeConst, allowed_ops))}, rax);
     a.jcc(CC::AE, fail);
 
     // 3. operation quota
@@ -550,7 +570,7 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg) {
         a.bind(done);
     };
     // rbp = open(path_buf); fails out on error
-    const auto open_path = [&](bool write) {
+    const auto open_path = [&](bool write, uint32_t mode = 0644) {
         if (win) {
             a.lea(rcx, st(offsetof(CapRuntimeState, path_buf)));
             a.imm(rdx, write ? 0x40000000u : 0x80000000u);  // GENERIC_WRITE | GENERIC_READ
@@ -568,7 +588,7 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg) {
             a.imm(rdi, uint64_t(int64_t(-100)));            // AT_FDCWD
             a.lea(rsi, st(offsetof(CapRuntimeState, path_buf)));
             a.imm(rdx, write ? 0x241 : 0);                  // O_WRONLY | O_CREAT | O_TRUNC, or O_RDONLY
-            a.imm(r10, write ? 0644 : 0);
+            a.imm(r10, write ? mode : 0);
             a.syscall();
             a.alu(Alu::Cmp, rax, -4);
             a.jcc(CC::E, again);
@@ -644,16 +664,27 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg) {
         close_handle(false);
         a.jmp(fail);
     }
-    if (granted(kOpFsWrite)) {  // (path, path_len, data, data_len) -> data_len
+    // (path, path_len, data, data_len) -> data_len; cap.fs_write_exec also gives the file mode 0755 (Linux)
+    for (const uint32_t op : {uint32_t(kOpFsWrite), uint32_t(kOpFsWriteExec)}) {
+        if (!granted(op)) continue;
+        const bool exec = op == kOpFsWriteExec;
         const Asm::Label io_error = a.label();
-        a.bind(handler[kOpFsWrite]);
+        a.bind(handler[op]);
         check_buffer(r12, r13, false);
         check_buffer(r14, r15, false);
         a.call(take_path);
         check_bytes(r15);
-        open_path(true);
+        open_path(true, exec ? 0755 : 0644);
         a.mov(r12, r15);
         write_all(io_error);
+        if (exec && !win) {                // an existing file keeps its mode across O_CREAT, and the umask filters a new one
+            a.imm(rax, 91);                // SYS_fchmod
+            a.mov(rdi, rbp);
+            a.imm(rsi, 0755);
+            a.syscall();
+            a.test(rax, rax);
+            a.jcc(CC::NE, io_error);
+        }
         close_handle(true);
         charge(r12);
         a.mov(rax, r12);
@@ -710,6 +741,11 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg) {
         a.mov(rcx, rbp);
         a.rep_movsb();
         a.mov(rax, r15);
+        a.jmp(leave);
+    }
+    if (granted(kOpArgsCount)) {  // () -> number of user arguments
+        a.bind(handler[kOpArgsCount]);
+        a.load(rax, st(offsetof(CapRuntimeState, argc_user)));
         a.jmp(leave);
     }
 
@@ -989,6 +1025,10 @@ inline void emit_start(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body) {
     a.store(M{rbx, int32_t(offsetof(abi::KernelCtx, watchdog_flag))}, rax);
     a.lea(rax, st(0));
     a.store(M{rbx, kCapCtxAt}, rax);
+    if (cfg.has_const_pool) {
+        a.lea(rax, Sym::Ro, cfg.ro_const_pool);
+        a.store(M{rbx, abi::kCtxConstPoolOffset}, rax);
+    }
 
     const auto bind_reg = [&](Reg r, int8_t arg) {
         if (arg >= 0) a.load(r, M{rbx, kArgAt + 8 * int32_t(arg)});

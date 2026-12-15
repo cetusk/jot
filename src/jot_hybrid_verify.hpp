@@ -117,6 +117,11 @@
 //   Phase S1 -- standalone entry units: a unit without a u64 parameter is accepted when every region extent is a literal
 //   (it has no trip-count dimension), and a Phase 2.3 unit that also performs capability I/O runs its concrete checks on
 //   the same reference host (trace, stdout and poll count must agree; the oracle is owed whenever no operation failed).
+//
+//   Phase S2 -- @const tables (see namespace hv::s2): every machine access to KernelCtx::const_pool is the pointer load of one
+//   const.load idiom (xor ; cmp idx, count ; jae ; mov [ctx+312] ; zero-extending load) whose base register provably holds
+//   &KernelCtx and whose (offset, count, width) is a const.load of that function's IR; Tier 2 proves the element inside its
+//   table for every index the guard admits; the interpreter / emulator differentials run on the pool rebuilt from the IR.
 #pragma once
 
 #include "jot_ir.hpp"
@@ -212,7 +217,9 @@ inline constexpr std::string_view kHybridVerifierSchema =
     "opt-c1=byte-mask32(ir-interp,emu-vpcmpeqb-vpmovmskb-tzcnt)/window32(sat)+ctz-exact/witness(+31) "
     "opt-c2=const-mask(form,sat)+radix-iso(alpha)+const-bound-reload+const-for-trips(p23) "
     "s1=const-extent-units(dimensionless-oracle,literal<=64Ki)+p23-ref-host(trace,stdout,polls,success-oracle)+cap-effects+void-units"
-    "+const-for-trips(all)+ctx-flow(spill,vec) report=bound(ir,code,cert)";
+    "+const-for-trips(all)+ctx-flow(spill,vec) "
+    "s2=const-pool(idiom-sites,ctx-must-flow,index-bound(sat),ro-seg,ir-interp,ctx312-sites-only)+const.len(literal)+cap-ops(args_count,fs_write_exec) "
+    "report=bound(ir,code,cert)";
 
 // Digest of a report's binding and contents (elapsed times are measurements, not proofs).
 inline Digest hybrid_report_digest(const HybridVerifyReport& r) {
@@ -723,6 +730,24 @@ struct Param {
 
 struct XInst;
 
+// Phase S2: one `%v:<T> = const.load<T>(<Table>, %idx)` of the IR, resolved against the unit's const pool.
+struct ConstLoadOp {
+    uint32_t offset = 0, count = 0, width = 0;  // pool offset of the table, its elements of sizeof(T), sizeof(T)
+    auto operator<=>(const ConstLoadOp&) const = default;
+};
+// One machine site of it (the only instructions that may touch KernelCtx::const_pool, by buffer offset):
+//   at:   xor d32, d32
+//   cmp:  cmp idx64, count
+//   jae:  jae skip
+//   base: mov d64, [ctx + 312]
+//   load: movzx d64, byte / word [d + idx * w + offset] | mov d32 / d64, [..]
+//   skip:
+struct ConstSite {
+    uint64_t at = 0, cmp = 0, jae = 0, base = 0, load = 0, skip = 0;
+    int d = -1, idx = -1, ctx = -1;
+    ConstLoadOp op;
+};
+
 struct UnitModel {
     std::string unit;
     std::vector<Param> params;
@@ -787,9 +812,32 @@ struct UnitModel {
     uint32_t cert_frame = 0;
     uint32_t cert_cg_depth = 0, cert_cg_stack = 0;
     const std::vector<XInst>* xall = nullptr;  // the whole buffer (every span + gap padding)
+    // ---- Phase S2: @const tables. const.len(<Table>) is a literal: build_model() rewrites it to const.u64(<bytes>) in a
+    // private copy of the IR, so every constant-aware analysis sees the number.
+    std::shared_ptr<const UnitIR> lowered;         // that copy (nullptr: no const.len; wave / fns point into it)
+    std::shared_ptr<const ConstPool> pool;         // nullptr: no @const table
+    size_t n_const = 0;                            // const.load<T> statements in @wave / @fn bodies
+    std::vector<ConstSite> const_sites;            // bound by preconditions(), in address order
+    const ConstSite* site_at(uint64_t ConstSite::*field, uint64_t pc) const {
+        const auto it = std::ranges::lower_bound(const_sites, pc, {}, field);
+        return it != const_sites.end() && (*it).*field == pc ? &*it : nullptr;
+    }
+    // The table access a const.load<T>(<Table>, ..) names (nullopt: no such table, or no whole number of T elements).
+    std::optional<ConstLoadOp> const_load(std::string_view table, std::string_view type) const {
+        const ConstTable* t = pool ? pool->find(tcb_detail::trim(table)) : nullptr;
+        const uint32_t w = type == "u8" ? 1u : type == "u16" ? 2u : type == "u32" ? 4u : type == "u64" ? 8u : 0u;
+        if (!t || w == 0 || t->elems(w) == 0) return std::nullopt;
+        return ConstLoadOp{t->offset, t->elems(w), w};
+    }
+    // const_pool[offset + i * width] for i < count, else 0 (no read)
+    uint64_t const_value(const ConstLoadOp& o, uint64_t i) const {
+        uint64_t v = 0;
+        if (i < o.count) std::memcpy(&v, pool->bytes.data() + o.offset + i * o.width, o.width);
+        return v;
+    }
     // Phase 2.2 constructs used anywhere in @wave / @fn bodies
     size_t n_while = 0, n_if = 0, n_switch = 0, n_checked = 0, n_call = 0, n_byte = 0;  // n_byte: byte.*_mask32 (Opt-C1)
-    bool phase22() const { return n_while || n_if || n_switch || n_checked || n_call || n_byte || spill_auto || call_graph || !fns.empty(); }
+    bool phase22() const { return n_while || n_if || n_switch || n_checked || n_call || n_byte || n_const || spill_auto || call_graph || !fns.empty(); }
     // ---- Phase 2.3: req arena.reserve_va / proof.borrow / proof.pow2 (parsed from the @axiom text, cross-checked
     // against the Minimal TCB's own IrContract by p23::tier1) and proof.bounds witnesses ------------------------------
     struct ArenaDecl {
@@ -858,8 +906,48 @@ inline std::optional<uint32_t> region_elem_bytes(std::string_view t, const TypeR
     return std::nullopt;
 }
 
-inline UnitModel build_model(const UnitIR& ir) {
+// Rewrites every const.len(<Table>) of the @wave / @fn bodies of `ir` to const.u64(<declared bytes>); false: unknown table.
+inline bool lower_const_len(UnitIR& ir, const ConstPool* pool, std::string& error) {
+    static constexpr std::string_view kOp = "const.len(";
+    std::function<bool(std::vector<Stmt>&)> go = [&](std::vector<Stmt>& body) {
+        for (Stmt& s : body) {
+            const size_t at = s.head.find(" = const.len(");
+            const size_t close = s.head.find(')', at == std::string::npos ? 0 : at);
+            if (at != std::string::npos && close != std::string::npos) {
+                const size_t name = at + 3 + kOp.size();
+                const ConstTable* t = pool ? pool->find(tcb_detail::trim(std::string_view(s.head).substr(name, close - name))) : nullptr;
+                if (!t) {
+                    error = std::format("'{}': no such @const table", s.head);
+                    return false;
+                }
+                s.head.replace(at + 3, close + 1 - (at + 3), std::format("const.u64({})", t->size));
+            }
+            if (!go(s.body)) return false;
+        }
+        return true;
+    };
+    for (Directive& d : ir.directives) {
+        if ((d.name == "wave" || d.name == "fn") && !go(d.body)) return false;
+    }
+    return true;
+}
+
+inline UnitModel build_model(const UnitIR& source) {
     UnitModel M;
+    {
+        auto pool = build_const_pool(source);
+        if (!pool) {
+            M.error = std::format("{}: {} ({})", pool.error().where, pool.error().message, pool.error().code);
+            return M;
+        }
+        M.pool = std::move(*pool);
+    }
+    if (M.pool) {
+        auto own = std::make_shared<UnitIR>(source);
+        if (!lower_const_len(*own, M.pool.get(), M.error)) return M;
+        M.lowered = std::move(own);
+    }
+    const UnitIR& ir = M.lowered ? *M.lowered : source;
     // @type layouts first: region element sizes of composite types come from the verified registry.
     {
         const TypeCheckResult tc = parse_and_verify_types(ir);
@@ -1156,6 +1244,7 @@ inline UnitModel build_model(const UnitIR& ir) {
             M.n_checked += s.head.find(".checked(") != std::string::npos;
             M.n_call += s.head.find("call.direct(") != std::string::npos;
             M.n_byte += s.head.find("= byte.") != std::string::npos;
+            M.n_const += s.head.find(" = const.load<") != std::string::npos;
             M.n_bounds += s.head.starts_with("proof.bounds(");
             count22(s.body);
         }
@@ -6161,8 +6250,10 @@ inline std::string_view cap_op_sig(uint32_t op) {
         case kOpStdioWrite: return "Ru";
         case kOpStdioRead: return "Wu";
         case kOpFsRead: return "RuWu";
-        case kOpFsWrite: return "RuRu";
-        case kOpClockNs: return "";
+        case kOpFsWrite:
+        case kOpFsWriteExec: return "RuRu";
+        case kOpClockNs:
+        case kOpArgsCount: return "";
         case kOpArgsCopy: return "uWu";
         default: return "?";
     }
@@ -6179,7 +6270,8 @@ struct GV {
     // Phase 2.2: Stk = pointer into the stack (off relative to the entry rsp, which points at the caller's return
     // address); Ent = the entry value of Win64 non-volatile GPR `c` (callee-saved: must be restored at every ret).
     // Phase 2.4: Wdg = KernelCtx::watchdog_flag (the read-only 8-byte trip word cap.watchdog_poll() loads).
-    enum K : uint8_t { Unk, Const, Ptr, Ctx, Rod, Stk, Ent, Wdg };
+    // Phase S2: Cst = KernelCtx::const_pool (the read-only @const tables, addressed by const.load sites only).
+    enum K : uint8_t { Unk, Const, Ptr, Ctx, Rod, Stk, Ent, Wdg, Cst };
     K k = Unk;
     uint64_t c = 0;
     int region = -1;
@@ -6187,7 +6279,7 @@ struct GV {
     bool unk_off = false;  // pointer into `region` at a data-dependent offset
     int16_t lo8 = -1;      // Phase 2.2: known low byte of an otherwise unknown value (setcc r8), -1 unknown
     bool operator==(const GV&) const = default;
-    bool pointer() const { return k == Ptr || k == Ctx || k == Rod || k == Stk || k == Wdg; }
+    bool pointer() const { return k == Ptr || k == Ctx || k == Rod || k == Stk || k == Wdg || k == Cst; }
     static GV C(uint64_t v) { return GV{Const, v, -1, 0, false}; }
 };
 struct VV {
@@ -6400,6 +6492,7 @@ public:
     uint64_t dd_accesses = 0, forks = 0;
     uint64_t stack_accesses = 0, calls_run = 0, frame_rets = 0;  // Phase 2.2
     uint64_t gate_calls = 0, wd_reads = 0, cap_arg_stores = 0, host_failure_paths = 0, tripped_rets = 0;  // Phase 2.4
+    uint64_t const_reads = 0, const_joins = 0;  // Phase S2: table elements read, const.load sites at an unknown index
     bool truncated = false;
     std::string oracle_note;
     bool oracle_checked = false;
@@ -6638,6 +6731,14 @@ public:
                         ++i;
                         continue;
                     }
+                    if (const ConstSite* cs = M_.site_at(&ConstSite::jae, x.offset)) {
+                        // Phase S2 const.load at an unknown index: both edges meet at `skip` in states that differ in d
+                        // alone (0, or a table element read at a proven in-bounds offset): continue there with d unknown.
+                        wr(s, cs->d, GV{}, 64);
+                        ++const_joins;
+                        i = t;
+                        continue;
+                    }
                     ++forks;
                     if (concrete_) {  // data-dependent control flow: the bounded run ends here (no coverage claim)
                         truncated = true;
@@ -6792,6 +6893,7 @@ private:
         if (a.base.k == GV::Stk) return "stack";
         if (a.base.k == GV::Ctx) return "ctx";
         if (a.base.k == GV::Rod) return "rodata";
+        if (a.base.k == GV::Cst) return "const_pool";
         if (a.base.region >= 0 && size_t(a.base.region) < M_.params.size()) return M_.params[size_t(a.base.region)].name;
         return "?";
     }
@@ -6882,7 +6984,8 @@ private:
                     // Phase 2.4 capability block: a pure unit never touches it; a capability unit reads only the watchdog
                     // flag pointer (and only under @cap.grant(.. watchdog ..)).
                     const bool wd = a->off == abi::kCtxWatchdogFlagOffset && width == 8 && (M_.ir_caps & kCapWatchdog) != 0;
-                    if (!wd) {
+                    const bool pool = a->off == abi::kCtxConstPoolOffset && width == 8 && M_.site_at(&ConstSite::base, X_[i].offset) != nullptr;
+                    if (!wd && !pool) {
                         violation(i, std::format("load from ctx+{} ({} B): the Phase 2.4 capability block is {} (@cap.grant({}))", a->off, width,
                                                  M_.phase24() ? "not readable by the unit except KernelCtx::watchdog_flag" : "never touched by a pure unit",
                                                  cap_mask_text(M_.ir_caps)));
@@ -6899,6 +7002,16 @@ private:
                 }
                 ++wd_reads;
                 return true;
+            case GV::Cst: {  // Phase S2: the element load of a const.load site, inside its own table
+                const ConstSite* cs = M_.site_at(&ConstSite::load, X_[i].offset);
+                const bool in = cs && a->off >= int64_t(cs->op.offset) && a->off + width <= int64_t(cs->op.offset) + int64_t(cs->op.count) * cs->op.width;
+                if (write || lane_mask || !in) {
+                    violation(i, std::format("{} const_pool+{} ({} B) outside a const.load site's table", write ? "store to" : "load from", a->off, width));
+                    return false;
+                }
+                ++const_reads;
+                return true;
+            }
             case GV::Rod:
                 if (write || !check_lanes(int64_t(sizeof(abi::JotRodata)))) {
                     violation(i, std::format("{} rodata+{} ({} B) outside the read-only pool", write ? "store to" : "load from", a->off, width));
@@ -6957,7 +7070,7 @@ private:
     // stored since the previous gate call, buffer arguments region pointers (written buffers into a region_mut) whose
     // lengths lie inside the region extent (a known constant, or exactly the region's own extent parameter). Outcomes: the
     // success value (stdio_write / fs_write: the length; stdio_read / fs_read: the capacity in concrete runs, 0 for a
-    // known zero capacity, else unknown; clock_ns / args_copy: unknown) and, at N = 0, also the failure sentinel u64_max.
+    // known zero capacity, else unknown; clock_ns / args_copy / args_count: unknown) and, at N = 0, also the failure sentinel u64_max.
     // Every Win64 volatile register, xmm0..5, the upper ymm lanes and the flags are clobbered; the stack below rsp too.
     bool gate_call(size_t i, AState& s, std::vector<AState>& outs) {
         ++gate_calls;
@@ -7040,12 +7153,13 @@ private:
         GV ok;
         switch (op) {
             case kOpStdioWrite: ok = s.cap_args[1]; break;
-            case kOpFsWrite: ok = s.cap_args[3]; break;
+            case kOpFsWrite:
+            case kOpFsWriteExec: ok = s.cap_args[3]; break;
             case kOpStdioRead:
             case kOpFsRead:
                 if (cap_len && (concrete_ || *cap_len == 0)) ok = GV::C(*cap_len);
                 break;
-            default: break;  // clock_ns, args_copy: unknown
+            default: break;  // clock_ns, args_copy, args_count: unknown
         }
         if (ok.k == GV::Unk) ok = GV{};  // a symbolic parameter value is not the result
         auto clobber = [&](AState& t, GV rax) {
@@ -7084,6 +7198,7 @@ private:
             if (M_.kernel_ctx) {
                 if (a->off == 0) return GV{GV::Rod, 0, -1, 0, false};
                 if (a->off == abi::kCtxWatchdogFlagOffset && M_.phase24()) return GV{GV::Wdg, 0, -1, 0, false};
+                if (a->off == abi::kCtxConstPoolOffset && M_.pool) return GV{GV::Cst, 0, -1, 0, false};
                 if (a->off >= abi::kCtxArgOffset && (a->off - abi::kCtxArgOffset) % 8 == 0) {
                     const size_t pi = size_t((a->off - abi::kCtxArgOffset) / 8);
                     if (pi < M_.params.size()) {
@@ -7100,6 +7215,11 @@ private:
         if (a->base.k == GV::Rod) {
             uint64_t v = 0;
             std::memcpy(&v, reinterpret_cast<const uint8_t*>(&abi::kRodata) + a->off, size_t(w / 8));
+            return GV::C(v & wmask(w));
+        }
+        if (a->base.k == GV::Cst) {  // access() has checked the table bounds
+            uint64_t v = 0;
+            std::memcpy(&v, M_.pool->bytes.data() + a->off, size_t(w / 8));
             return GV::C(v & wmask(w));
         }
         return GV{};
@@ -10739,7 +10859,9 @@ struct CapBuf {  // a pointer argument resolved to a region argument: byte `off`
 
 class CapHost {
 public:
-    CapHost(uint64_t seed, uint32_t granted) : granted_(granted), s_(seed | 1) {
+    // `max_op`: the last CapOpId this host serves. A host on its own models the Phase 2.4 operations 1..6; the verifier's
+    // runs pass kCapOpMax (Phase S2: cap.args_count, cap.fs_write_exec).
+    CapHost(uint64_t seed, uint32_t granted, uint32_t max_op = kOpArgsCopy) : granted_(granted), max_op_(max_op), s_(seed | 1) {
         clock_ = 1'000'000'000ull + (next() & 0xFFFFFF);
         clock_step_ = 1 + (next() & 0x3FFF);
         file_seed_ = next();
@@ -10766,7 +10888,7 @@ public:
     std::string out;                 // captured stdout
     std::vector<std::string> trace;  // every I/O operation: name(args)=result[:error]
     uint64_t io_ops = 0, io_bytes = 0, polls = 0, fails = 0;
-    std::array<uint64_t, 8> ok_by_op{}, fail_by_op{};
+    std::array<uint64_t, kCapOpMax + 1> ok_by_op{}, fail_by_op{};
     bool tripped() const { return trip_after != UINT64_MAX && polls > trip_after; }
 
     uint64_t poll() { return polls++ >= trip_after ? 1u : 0u; }
@@ -10788,7 +10910,7 @@ public:
         }
         std::string err;
         const uint64_t r = dispatch(op, w, b, err);
-        const size_t slot = op < 8 ? size_t(op) : 0;
+        const size_t slot = op <= kCapOpMax ? size_t(op) : 0;
         if (err.empty()) {
             ++ok_by_op[slot];
         } else {
@@ -10801,7 +10923,7 @@ public:
     }
 
 private:
-    uint32_t granted_ = 0;
+    uint32_t granted_ = 0, max_op_ = kOpArgsCopy;
     uint64_t s_ = 1;
     uint64_t clock_ = 0, clock_step_ = 1, file_seed_ = 0;
     std::string stdin_;
@@ -10874,13 +10996,14 @@ private:
             return ~uint64_t(0);
         };
         const uint32_t need = required_cap_bit(op);
-        if (op < kCapOpMin || op > kCapOpMax || need == kCapNone || (need & granted_) == 0) return fail("cap.permission_denied");
+        if (op < kCapOpMin || op > max_op_ || need == kCapNone || (need & granted_) == 0) return fail("cap.permission_denied");
         if (io_ops >= max_ops) return fail("cap.quota_exceeded");
         ++io_ops;
         switch (op) {
             case kOpClockNs:
                 clock_ += clock_step_;
                 return clock_;
+            case kOpArgsCount: return args_.size();
             case kOpStdioWrite: {
                 if (!in_bounds(b[0], w[1], false)) return fail("cap.buffer_bounds");
                 if (!bytes_ok(w[1])) return fail("cap.quota_exceeded");
@@ -10898,7 +11021,8 @@ private:
                 return n;
             }
             case kOpFsRead:
-            case kOpFsWrite: {
+            case kOpFsWrite:
+            case kOpFsWriteExec: {  // (the model sandbox has no permission bits: exactly cap.fs_write)
                 const bool rd = op == kOpFsRead;
                 if (!in_bounds(b[0], w[1], false) || !in_bounds(b[2], w[3], rd)) return fail("cap.buffer_bounds");
                 if (w[1] == 0 || w[1] > 4096) return fail("cap.sandbox_denied");
@@ -11115,6 +11239,7 @@ private:
                 if (!ch.results.empty()) {
                     if (!blk || yield_.size() != ch.results.size()) return bad(std::format("'{}' yields {} values for {} results", h, yield_.size(), ch.results.size())), St::Error;
                     for (size_t k = 0; k < ch.results.size(); ++k) F.env[ch.results[k].first] = yield_[k];
+                    yield_.clear();  // consumed: an enclosing loop without iter values yields nothing
                 }
                 continue;
             }
@@ -11144,6 +11269,7 @@ private:
                 if (!ch.results.empty()) {
                     if (!arm || yield_.size() != ch.results.size()) return bad("wave.switch arm yields the wrong arity (or no arm matched)"), St::Error;
                     for (size_t k = 0; k < ch.results.size(); ++k) F.env[ch.results[k].first] = yield_[k];
+                    yield_.clear();  // consumed: an enclosing loop without iter values yields nothing
                 }
                 continue;
             }
@@ -11353,6 +11479,13 @@ private:
             auto r = cap_op(F, std::string_view(op).substr(4), a);
             if (!r) return false;
             return puti(*r);
+        }
+        if (op == "const.load") {  // Phase S2: index < elements ? zext(const_pool[table + index * sizeof(T)]) : 0
+            const auto t = a.size() == 2 ? M_.const_load(a[0], T) : std::nullopt;
+            if (!t) return bad(std::format("'{}': not a const.load of an @const table", d.rhs));
+            auto ix = I(1);
+            if (!ix) return false;
+            return puti(M_.const_value(*t, *ix));
         }
         if (op.starts_with("const.")) {
             if (a.size() != 1) return bad("malformed const");
@@ -12548,11 +12681,20 @@ inline void fill_region(const UnitModel& M, RegionBuf& r, uint64_t count, int mo
     }
 }
 
+// Phase S2: KernelCtx::const_pool -> the unit's tables as a read-only segment (after the stack, KernelCtx, rodata and
+// region segments, whose positions the callers index).
+inline constexpr uint64_t kEmuConstPool = 0x3000'0000ull;
+inline void map_const_pool(const UnitModel& M, Emu& E) {
+    if (!M.pool) return;
+    E.segs.push_back(Emu::Seg{"const_pool", kEmuConstPool, M.pool->bytes, false, -1});
+    std::memcpy(E.segs[1].b.data() + abi::kCtxConstPoolOffset, &kEmuConstPool, 8);
+}
+
 struct DiffStats {
     uint64_t runs = 0, emu_steps = 0, calls = 0, ir_steps = 0, oracle_checks = 0, de_paths = 0, nonzero_regions = 0;
     // Phase 2.4: reference-host runs (gate calls, polls, failing operations, tripped watchdog runs, worst latency)
     uint64_t gate_calls = 0, polls = 0, cap_fails = 0, trips = 0, trip_latency_max = 0, stdout_bytes = 0;
-    std::array<uint64_t, 8> ok_by_op{}, fail_by_op{};
+    std::array<uint64_t, kCapOpMax + 1> ok_by_op{}, fail_by_op{};
 };
 
 // Phase 2.4: u64 parameters a capability unit uses as a region extent (cap_fs_checksum: PathLen) or as a wave.while
@@ -12772,7 +12914,7 @@ inline void differential(const UnitModel& M, std::span<const XInst> X0, TierRepo
             // ---- Phase 2.4: two identical reference hosts (one per side) --------------------------------
             std::optional<CapHost> host_ir, host_mc;
             if (p24) {
-                CapHost h(g.next(), M.ir_caps);
+                CapHost h(g.next(), M.ir_caps, kCapOpMax);
                 if (M.n_polls && rep % 3 != 0) h.trip_after = rep % 3 == 1 ? g.below(8) : g.below(512);
                 if (M.n_polls && h.trip_after == UINT64_MAX && std::ranges::any_of(roles.budget, [](bool b) { return b; })) {
                     h.trip_after = 1u << 10;  // a huge step budget: the watchdog ends the run (both sides alike)
@@ -12833,6 +12975,7 @@ inline void differential(const UnitModel& M, std::span<const XInst> X0, TierRepo
                 std::memcpy(E.segs[1].b.data() + abi::kCtxWatchdogFlagOffset, &kWdBase, 8);
                 E.segs[1].w = M.cap_gate;  // KernelCtx stays read-only for the unit, except cap_args (checked by Tiers 2 / 3)
             }
+            map_const_pool(M, E);
             for (int r = 0; r < 16; ++r) E.g[size_t(r)] = 0x5A5A'0000'0000'0000ull ^ (uint64_t(r) * 0x0101'0101'0101ull) ^ g.next();
             for (auto& y : E.y) {
                 for (auto& q : y) q = g.next();
@@ -12894,6 +13037,8 @@ inline void differential(const UnitModel& M, std::span<const XInst> X0, TierRepo
                         want = uint8_t(v >> (8 * ((k - size_t(abi::kCtxArgOffset)) % 8)));
                     } else if (k >= size_t(abi::kCtxWatchdogFlagOffset) && k < size_t(abi::kCtxWatchdogFlagOffset) + 8) {
                         want = uint8_t(uint64_t(0x4000'0000ull) >> (8 * (k - size_t(abi::kCtxWatchdogFlagOffset))));
+                    } else if (M.pool && k >= size_t(abi::kCtxConstPoolOffset) && k < size_t(abi::kCtxConstPoolOffset) + 8) {
+                        want = uint8_t(kEmuConstPool >> (8 * (k - size_t(abi::kCtxConstPoolOffset))));
                     }
                     if (!cap_args && ctxb[k] != want) why = std::format("KernelCtx byte {} modified (only cap_args[0..3] at +80..+111 is writable)", k);
                 }
@@ -12902,7 +13047,7 @@ inline void differential(const UnitModel& M, std::span<const XInst> X0, TierRepo
                     S.polls += hm.polls;
                     S.cap_fails += hm.fails;
                     S.stdout_bytes += hm.out.size();
-                    for (size_t k = 0; k < 8; ++k) {
+                    for (size_t k = 0; k < S.ok_by_op.size(); ++k) {
                         S.ok_by_op[k] += hm.ok_by_op[k];
                         S.fail_by_op[k] += hm.fail_by_op[k];
                     }
@@ -13367,7 +13512,12 @@ inline void tier1_constants(const UnitModel& M, std::span<const XInst> X0, TierR
     auto scan_dir = [&](const Directive* d) {
         if (!d) return;
         scan(d->header);
-        walk(d->body, [&](const Stmt& st, size_t) { scan(st.head); });
+        walk(d->body, [&](const Stmt& st, size_t) {
+            scan(st.head);
+            if (auto c = M.n_const ? parse_def(st.head) : std::nullopt; c && c->op == "const.load" && !c->args.empty()) {
+                if (const auto t = M.const_load(c->args[0], c->type)) add(t->count);  // Phase S2: the bound of its index
+            }
+        });
     };
     scan_dir(M.wave);
     for (const UnitModel::Fn& f : M.fns) scan_dir(f.dir);
@@ -14408,6 +14558,22 @@ private:
             putb(c64(trim(a[0]) == "true" ? 1 : 0));
             return;
         }
+        if (op == "const.load") {  // Phase S2: exact at a constant index, else any value up to the table's largest element
+            const ConstLoadOp t = a.size() == 2 ? M_.const_load(a[0], T).value_or(ConstLoadOp{}) : ConstLoadOp{};
+            auto i = B(1);
+            if (t.count == 0 || !i) return put(typed_fresh(d.lhs, T));
+            if (std::ranges::all_of(*i, [](bv::ALit b) { return b == bv::kFalse || b == bv::kTrue; })) {
+                uint64_t k = 0;
+                for (size_t b = 0; b < i->size() && b < 64; ++b) k |= uint64_t((*i)[b] == bv::kTrue) << b;
+                return putb(c64(M_.const_value(t, k)));
+            }
+            uint64_t top = 0;
+            for (uint32_t e = 0; e < t.count; ++e) top = std::max(top, M_.const_value(t, e));
+            const bv::BV v = fresh(d.lhs, T);
+            path_.push_back(S.ule(v, c64(top)));
+            path_.push_back(S.implies(S.uge(*i, c64(t.count)), S.eq(v, c64(0))));
+            return putb(v);
+        }
         if (op.starts_with("const.")) {
             auto v = a.size() == 1 ? parse_lit(a[0]) : std::nullopt;
             if (v && int_bits(T)) putb(c64(*v));
@@ -15020,6 +15186,7 @@ inline void tier3(const UnitModel& M, std::span<const XInst> X0, TierReport& R) 
     size_t mc_derived = 0;
     std::vector<FrameShape> shapes;
     std::vector<std::vector<size_t>> callees(spans.size());
+    std::vector<bool> calls_gate(spans.size(), false);  // the sealed __jot_cap_gate is no span view: a 40 B leaf frame
     for (size_t si = 0; si < spans.size(); ++si) {
         const SpanView& sv = spans[si];
         const auto& X = sv.X;
@@ -15203,6 +15370,7 @@ inline void tier3(const UnitModel& M, std::span<const XInst> X0, TierReport& R) 
             for (size_t k = 0; k < spans.size(); ++k) {
                 if (int64_t(spans[k].offset) == x.target) callees[si].push_back(k);
             }
+            if (M.cap_gate && x.target == int64_t(M.cap_gate_off)) calls_gate[si] = true;
         }
     }
     // the IR step budgets, in any order: constants exactly (multiset), a plain u64 parameter budget P by a counter loop
@@ -15282,7 +15450,7 @@ inline void tier3(const UnitModel& M, std::span<const XInst> X0, TierReport& R) 
     bool cyclic = false;
     std::function<void(size_t)> dfs = [&](size_t i) {
         color[i] = 1;
-        uint64_t dm = 0, sm = 0;
+        uint64_t dm = calls_gate[i] ? 1 : 0, sm = calls_gate[i] ? 8u + kCapGateFrameBytes : 0u;
         for (size_t j : callees[i]) {
             if (color[j] == 1) {
                 cyclic = true;
@@ -15638,6 +15806,7 @@ inline MRun run_machine(const UnitModel& M, std::span<const XInst> A, const Inpu
         std::memcpy(E.segs[1].b.data() + abi::kCtxWatchdogFlagOffset, &kWdBase, 8);
         E.segs[1].w = M.cap_gate;
     }
+    p22::map_const_pool(M, E);
     for (int r = 0; r < 16; ++r) E.g[size_t(r)] = 0x5A5A'0000'0000'0000ull ^ (uint64_t(r) * 0x0101'0101'0101ull) ^ g.next();
     for (auto& yv : E.y) {
         for (auto& q : yv) q = g.next();
@@ -15734,7 +15903,7 @@ inline HostedRun run_both(const UnitModel& M, std::span<const XInst> A, const In
 // The reference host of run `rep` (nullopt for a pure unit): now and then a small operation / byte quota or a watchdog trip.
 inline std::optional<CapHost> corpus_host(const UnitModel& M, Rng& g, int rep) {
     if (!M.phase24()) return std::nullopt;
-    CapHost h(g.next(), M.ir_caps);
+    CapHost h(g.next(), M.ir_caps, kCapOpMax);
     if (M.n_polls && rep % 3 != 0) h.trip_after = g.below(512);
     if (rep % 9 == 8) h.max_ops = g.below(4);
     if (rep % 11 == 10) h.max_bytes = g.below(24);
@@ -17329,7 +17498,7 @@ inline void tier3(const UnitModel& M, std::span<const XInst> X0, TierReport& R) 
 //     its cap_args stores and rdx = &KernelCtx in the same straight-line block, machine op ids == IR op ids) and of
 //     every poll (canonical `mov r, [ctx + 64] ; mov r, [r] ; test r, r ; setnz ; movzx`).
 //   * Tier 2: per gate call site, (required_cap_bit(op) & ~granted) != 0 is UNSAT for the symbolic op id bound to the
-//     decoded `mov ecx` immediate (with 1 <= op <= 6); every KernelCtx store lies inside cap_args [ctx + 80, ctx + 112)
+//     decoded `mov ecx` immediate (with 1 <= op <= 8); every KernelCtx store lies inside cap_args [ctx + 80, ctx + 112)
 //     and never overlaps the watchdog flag pointer [ctx + 64, ctx + 72) (UNSAT for a symbolic ctx); no store is based
 //     on a register holding the flag pointer (the flag word is only ever read).
 //   * Tier 3: the canonical 24-byte gate (the hybrid verifier's own byte copy, 64-byte aligned, ending the buffer, its
@@ -18052,7 +18221,8 @@ inline void tier1(const UnitModel& M, std::span<const XInst> X0, TierReport& R) 
         for (size_t i = 0; i < A.size(); ++i) {
             const XInst& x = A[i];
             calls += x.call && !std::ranges::any_of(M.spans, [&](const FunctionSpan& s) { return int64_t(s.offset) == x.target; });
-            cap_block += ctx_based(x, ctx[i]) && x.m.disp + int64_t(p22::access_width(x)) > int64_t(abi::kKernelCtxLegacyBytes);
+            cap_block += ctx_based(x, ctx[i]) && x.m.disp + int64_t(p22::access_width(x)) > int64_t(abi::kKernelCtxLegacyBytes) &&
+                         !M.site_at(&ConstSite::base, x.offset);  // Phase S2: the const_pool pointer of a const.load site
         }
         if (M.cap_gate || M.cert_used || M.cert_watchdog || M.n_cap_io || M.n_polls || calls || cap_block) {
             fail(R, "tier1.p24_isolation", "unit",
@@ -18062,7 +18232,7 @@ inline void tier1(const UnitModel& M, std::span<const XInst> X0, TierReport& R) 
         } else if (R.diagnostics.size() == d0) {
             R.proofs.push_back("Phase 2.4 pure-unit isolation: @cap.grant(none) == certificate (granted 0, used 0, no __jot_cap_gate, no watchdog), "
                                "zero cap.* operations, zero calls outside the verified helper spans, zero KernelCtx accesses beyond its "
-                               "64-byte Phase 1..2.3 prefix");
+                               "64-byte Phase 1..2.3 prefix" + std::string(M.const_sites.empty() ? "" : " except const_pool by const.load sites"));
             ++R.obligations;
         }
         return;
@@ -18142,7 +18312,7 @@ inline void tier2(const UnitModel& M, std::span<const XInst> X0, TierReport& R) 
         return false;
     };
     auto c64 = [](uint64_t v) { return bv::BvSolver::constant(v, 64); };
-    // (a) capability mask: bit(op) = table lookup over 1..6 (0 elsewhere); granted from the certificate (== IR, Tier 1)
+    // (a) capability mask: bit(op) = table lookup over 1..8 (0 elsewhere); granted from the certificate (== IR, Tier 1)
     size_t masks = 0;
     for (const GateSite& g : sites) {
         const bv::BV op = S.var(std::format("op@{:x}", A[g.call].offset), 64);
@@ -18197,7 +18367,7 @@ inline void tier2(const UnitModel& M, std::span<const XInst> X0, TierReport& R) 
     for (const auto& b : bad) fail(R, "tier2.p24_watchdog_ro", "machine code", b);
     if (R.diagnostics.size() == d0) {
         R.proofs.push_back(std::format("Phase 2.4 bit-precise capability proofs: {} gate call site(s) -- (required_cap_bit(op) & ~granted) != 0 "
-                                       "UNSAT for the symbolic op id bound to its `mov ecx` immediate (op in 1..6, bit table over CapOpId); "
+                                       "UNSAT for the symbolic op id bound to its `mov ecx` immediate (op in 1..8, bit table over CapOpId); "
                                        "{} KernelCtx store(s) proven inside cap_args [ctx+80, ctx+112) and disjoint from the watchdog flag "
                                        "pointer [ctx+64, ctx+72) for every ctx; {} poll dereference(s) read exactly *watchdog_flag, no store "
                                        "based on the flag pointer ({} SAT obligations)",
@@ -18289,7 +18459,7 @@ inline void tier3(const UnitModel& M, std::span<const XInst> X0, TierReport& R) 
             for (auto& r : in.regs) {
                 for (uint8_t& b : r.bytes) b = uint8_t(g.next());
             }
-            CapHost h(g.next(), M.ir_caps);
+            CapHost h(g.next(), M.ir_caps, kCapOpMax);
             h.trip_after = trip;
             const p23::MRun mr = p23::run_machine(M, A, in, g, 4'000'000, &h);
             ++runs;
@@ -18331,6 +18501,294 @@ inline void tier3(const UnitModel& M, std::span<const XInst> X0, TierReport& R) 
 }
 
 }  // namespace p24
+}  // namespace hv
+
+// =====================================================================================
+// Phase S2: read-only @const tables behind KernelCtx::const_pool
+// =====================================================================================
+// const.load<T>(<Table>, %idx) has exactly one lowering, the six-address idiom of ConstSite. preconditions() finds every
+// site and rejects the buffer unless, on every path,
+//   * each access to KernelCtx::const_pool [ctx + 312, ctx + 320) is the pointer load of such a site (so the pool pointer
+//     lives for one instruction in d and is never stored, returned or used at another address),
+//   * the site's base register provably holds &KernelCtx (a must-analysis over registers, stack slots and direct calls:
+//     @fn helpers receive it in r10), and
+//   * no branch lands inside a site, and its (table offset, element count, width) is a const.load<T> of that function's IR.
+// Tier 2 then proves the element address inside its table for every index the `cmp ; jae` guard lets through. The values
+// themselves are the pool bytes rebuilt from the IR: Tier 1 runs the code on them (IrInterp / Emu), Tier 3 reads them.
+namespace hv {
+namespace s2 {
+
+inline std::string at(const XInst& x) { return std::format("pc=0x{:04x}", x.offset); }
+
+struct CtxState {
+    bool reached = false;
+    uint16_t must = 0, may = 0;      // GPRs that hold / may hold &KernelCtx
+    std::set<int64_t> mslot, yslot;  // [rsp + disp] slots that hold / may hold it
+    bool escaped = false;            // it may lie in other memory or a vector register: any load may bring it back
+    bool operator==(const CtxState&) const = default;
+    bool join(const CtxState& o) {  // true when the state changed
+        if (!o.reached) return false;
+        if (!reached) {
+            *this = o;
+            return true;
+        }
+        const CtxState old = *this;
+        must = uint16_t(must & o.must);
+        may = uint16_t(may | o.may);
+        std::erase_if(mslot, [&](int64_t d) { return o.mslot.count(d) == 0; });
+        yslot.insert(o.yslot.begin(), o.yslot.end());
+        escaped = escaped || o.escaped;
+        return !(old == *this);
+    }
+};
+
+inline void ctx_step(const XInst& x, CtxState& s) {
+    const uint16_t d = gpr_defs(x);
+    auto in = [](uint16_t m, int r) { return r >= 0 && r < 16 && ((m >> r) & 1u); };
+    const bool legacy = !x.vex && !x.two_byte;
+    const bool slot = x.mem && x.m.base == 4 && x.m.index < 0 && !x.m.vsib;
+    if (p24::is_store(x)) {
+        const bool gpr = legacy && x.op == 0x89;
+        const bool full = gpr && x.opsize == 64;
+        if (slot) {
+            const int64_t lo = x.m.disp, hi = lo + int64_t(p22::access_width(x));
+            std::erase_if(s.mslot, [&](int64_t k) { return k < hi && lo < k + 8; });
+            if (full) s.yslot.erase(lo);
+            if (full && in(s.must, x.reg)) s.mslot.insert(lo);
+            if (full && in(s.may, x.reg)) s.yslot.insert(lo);
+        } else if (gpr && in(s.may, x.reg)) {
+            s.escaped = true;
+        }
+        return;
+    }
+    if (x.vex) {
+        if (x.map == 1 && x.opc == 0x6E && !x.mem && in(s.may, x.rm)) s.escaped = true;
+        s.must = uint16_t(s.must & ~d);
+        s.may = uint16_t(s.escaped ? s.may | d : s.may & ~d);
+        return;
+    }
+    if (!d) return;
+    bool must = false, may = false;
+    if (legacy && x.op == 0x8B && x.mem) {
+        must = x.opsize == 64 && slot && s.mslot.count(x.m.disp) != 0;
+        may = x.opsize == 64 && (s.escaped || (slot && s.yslot.count(x.m.disp) != 0));
+    } else if (legacy && (x.op == 0x8B || x.op == 0x89)) {
+        const int src = x.op == 0x8B ? x.rm : x.reg;
+        must = x.opsize == 64 && in(s.must, src);
+        may = x.opsize == 64 && in(s.may, src);
+    } else if (legacy && x.op == 0x8D) {
+        must = x.opsize == 64 && x.m.index < 0 && x.m.disp == 0 && in(s.must, x.m.base);
+        may = in(s.may, x.m.base) || in(s.may, x.m.index);
+    } else if (legacy && ((x.op >= 0xB8 && x.op <= 0xBF) || (x.op == 0xC7 && !x.mem) || (x.op >= 0x58 && x.op <= 0x5F) ||
+                          ((x.op == 0x31 || x.op == 0x33) && !x.mem && x.reg == x.rm))) {
+        // an immediate, a zero idiom, or an epilogue pop (the caller's own value)
+    } else if (x.two_byte && x.op2 >= 0xB6 && x.op2 <= 0xBF && x.op2 != 0xBA) {
+        // movzx / movsx / popcnt / tzcnt / lzcnt: no pointer
+    } else {  // arithmetic, exchanges, cmov: may combine or select any of its registers
+        may = (s.may & d) != 0 || in(s.may, x.reg) || (!x.mem && in(s.may, x.rm));
+    }
+    s.must = uint16_t(must ? s.must | d : s.must & ~d);
+    s.may = uint16_t(may ? s.may | d : s.may & ~d);
+}
+
+// The state in front of every instruction of X (nullopt: some function has no well-formed CFG).
+inline std::optional<std::vector<CtxState>> ctx_flow(const UnitModel& M, std::span<const XInst> X) {
+    struct Fn {
+        size_t first = 0, n = 0;
+        Cfg G;
+        CtxState entry, exit;
+    };
+    std::vector<Fn> fns;
+    std::map<int64_t, size_t> by_entry;
+    if (M.spans.size() <= 1) {
+        fns.push_back(Fn{0, X.size(), {}, {}, {}});
+    } else {
+        for (const FunctionSpan& sp : M.spans) {
+            Fn f;
+            while (f.first < X.size() && X[f.first].offset < sp.offset) ++f.first;
+            while (f.first + f.n < X.size() && X[f.first + f.n].offset < uint64_t(sp.offset) + sp.size) ++f.n;
+            by_entry[int64_t(sp.offset)] = fns.size();
+            fns.push_back(std::move(f));
+        }
+    }
+    std::vector<CtxState> out(X.size());
+    for (Fn& f : fns) {
+        std::string err;
+        if (f.n == 0 || !f.G.build(X.subspan(f.first, f.n), err)) return std::nullopt;
+    }
+    fns[0].entry.reached = true;
+    for (const auto& [name, reg] : M.reg_in) {
+        if (name == "ctx") fns[0].entry.must = fns[0].entry.may = uint16_t(1u << reg);
+    }
+    constexpr uint16_t kVolatile = 0x0F07;
+    for (bool changed = true; changed;) {  // monotone: must sets shrink, may sets grow
+        changed = false;
+        for (Fn& f : fns) {
+            if (!f.entry.reached) continue;
+            changed |= out[f.first].join(f.entry);
+            for (size_t b = 0; b < f.G.blocks.size(); ++b) {
+                const auto& B = f.G.blocks[b];
+                if (!out[f.first + B.first].reached) continue;
+                CtxState s = out[f.first + B.first];
+                for (size_t i = B.first; i <= B.last; ++i) {
+                    const XInst& x = X[f.first + i];
+                    if (i > B.first) changed |= out[f.first + i].join(s);
+                    if (x.call) {
+                        const auto callee = by_entry.find(x.target);
+                        if (callee != by_entry.end()) {
+                            CtxState e = s;  // registers pass through the call, stack slots are the caller's
+                            e.mslot.clear();
+                            e.yslot.clear();
+                            changed |= fns[callee->second].entry.join(e);
+                            s.may = uint16_t(s.may | fns[callee->second].exit.may);
+                            s.escaped = s.escaped || fns[callee->second].exit.escaped;
+                        }
+                        s.must = uint16_t(s.must & ~kVolatile);
+                    } else {
+                        ctx_step(x, s);
+                    }
+                    if (x.flow == Flow::Ret) changed |= f.exit.join(s);
+                }
+                for (size_t to : B.succ) changed |= out[f.first + f.G.blocks[to].first].join(s);
+            }
+        }
+    }
+    return out;
+}
+
+// The const.load idiom whose pointer load is X[i] (nullopt: another shape).
+inline std::optional<ConstSite> match_site(std::span<const XInst> X, size_t i) {
+    if (i < 3 || i + 2 >= X.size()) return std::nullopt;
+    const XInst &z = X[i - 3], &c = X[i - 2], &j = X[i - 1], &p = X[i], &l = X[i + 1], &s = X[i + 2];
+    auto legacy = [](const XInst& x) { return !x.vex && !x.two_byte; };
+    ConstSite r;
+    r.d = p.reg;
+    r.ctx = p.m.base;
+    const bool ptr = legacy(p) && p.op == 0x8B && p.opsize == 64 && p.mem && p.m.index < 0 && !p.m.vsib && p.m.disp == abi::kCtxConstPoolOffset;
+    const bool zero = legacy(z) && z.op == 0x31 && !z.mem && z.reg == r.d && z.rm == r.d && z.opsize == 32;
+    const bool cmp = legacy(c) && (c.op == 0x81 || c.op == 0x83) && c.digit == 7 && !c.mem && c.opsize == 64 && c.has_imm && c.imm > 0;
+    const bool jae = j.flow == Flow::Jcc && j.cc == 3 && j.target == int64_t(s.offset);
+    if (!ptr || !zero || !cmp || !jae) return std::nullopt;
+    r.idx = c.rm;
+    const bool elem = !l.vex && l.mem && l.reg == r.d && l.m.base == r.d && l.m.index == r.idx && !l.m.vsib && l.m.disp >= 0;
+    if (!elem || r.d < 0 || r.idx < 0 || r.ctx < 0 || r.d == r.idx || r.d == r.ctx || r.d == 4 || r.ctx == 4) return std::nullopt;
+    if (l.two_byte && (l.op2 == 0xB6 || l.op2 == 0xB7)) r.op.width = l.op2 == 0xB6 ? 1 : 2;  // zero-extends into 32 / 64 bits
+    else if (legacy(l) && l.op == 0x8B && (l.opsize == 32 || l.opsize == 64)) r.op.width = uint32_t(l.opsize) / 8;
+    else return std::nullopt;
+    if (uint32_t(l.m.scale) != r.op.width || (l.two_byte && l.opsize < 32)) return std::nullopt;
+    r.op.offset = uint32_t(l.m.disp);
+    r.op.count = uint32_t(c.imm);
+    const XInst* seq[] = {&z, &c, &j, &p, &l, &s};
+    for (size_t k = 0; k + 1 < std::size(seq); ++k) {
+        if (seq[k]->offset + seq[k]->length != seq[k + 1]->offset) return std::nullopt;
+    }
+    r.at = z.offset;
+    r.cmp = c.offset;
+    r.jae = j.offset;
+    r.base = p.offset;
+    r.load = l.offset;
+    r.skip = s.offset;
+    return r;
+}
+
+inline std::set<ConstLoadOp> ir_const_loads(const UnitModel& M, const std::vector<Stmt>& body) {
+    std::set<ConstLoadOp> out;
+    walk(body, [&](const Stmt& st, size_t) {
+        const auto d = parse_def(st.head);
+        if (!d || d->op != "const.load" || d->args.empty()) return;
+        if (const auto t = M.const_load(d->args[0], d->type)) out.insert(*t);
+    });
+    return out;
+}
+
+// Binds M.const_sites; false (with diagnostics) when const_pool is reachable in any other way.
+inline bool bind_const_sites(UnitModel& M, std::span<const XInst> X, TierReport& R) {
+    if (!M.pool) return true;  // without tables any access to ctx + 312 breaks the Phase 2.4 context rules
+    const auto flow = ctx_flow(M, X);
+    if (!flow) {
+        fail(R, "hybrid.const_pool", "listing", "no control-flow graph to trace &KernelCtx through");
+        return false;
+    }
+    std::set<int64_t> targets;
+    for (const XInst& x : X) {
+        if (x.flow == Flow::Jcc || x.flow == Flow::Jmp || x.call) targets.insert(x.target);
+    }
+    const size_t before = R.diagnostics.size();
+    constexpr int64_t kLo = abi::kCtxConstPoolOffset, kHi = kLo + 8;
+    for (size_t i = 0; i < X.size(); ++i) {
+        const XInst& x = X[i];
+        if (!x.mem || (!x.vex && !x.two_byte && x.op == 0x8D) || x.m.base < 0 || x.m.base == 4) continue;
+        const CtxState& s = (*flow)[i];
+        if (!((s.may >> x.m.base) & 1u)) continue;
+        if (x.m.index < 0 && (x.m.disp >= kHi || x.m.disp + int64_t(p22::access_width(x)) <= kLo)) continue;
+        const auto site = x.m.index < 0 ? match_site(X, i) : std::nullopt;
+        if (!site || !((s.must >> x.m.base) & 1u)) {
+            fail(R, "hybrid.const_pool", at(x),
+                 site ? std::format("{} does not hold &KernelCtx on every path to this const.load site", reg_name(x.m.base))
+                      : std::string("KernelCtx::const_pool may be accessed outside the const.load idiom"));
+            continue;
+        }
+        if (std::ranges::any_of(targets, [&](int64_t t) { return t > int64_t(site->at) && t < int64_t(site->skip); })) {
+            fail(R, "hybrid.const_pool", at(x), "a branch lands inside a const.load site");
+            continue;
+        }
+        const FunctionSpan* span = nullptr;
+        for (const FunctionSpan& sp : M.spans) {
+            if (x.offset >= sp.offset && x.offset < uint64_t(sp.offset) + sp.size) span = &sp;
+        }
+        const UnitModel::Fn* fn = span && span->offset != 0 ? M.find_fn(span->name) : nullptr;
+        if (span && span->offset != 0 && !fn) {
+            fail(R, "hybrid.const_pool", at(x), std::format("span '{}' is not an @fn", span->name));
+            continue;
+        }
+        if (!ir_const_loads(M, fn ? fn->dir->body : M.wave->body).contains(site->op)) {
+            fail(R, "hybrid.const_pool", at(x),
+                 std::format("site reads {} element(s) of {} B at const_pool+{}: no const.load of {} does", site->op.count, site->op.width, site->op.offset,
+                             fn ? "@fn " + fn->name : std::string("@wave")));
+            continue;
+        }
+        M.const_sites.push_back(*site);
+    }
+    return R.diagnostics.size() == before;
+}
+
+inline void tier1(const UnitModel& M, TierReport& R) {
+    if (!M.pool || !R.diagnostics.empty()) return;
+    R.proofs.push_back(std::format("Phase S2 const pool: {} @const table(s), {} B rebuilt from the IR; {} machine const.load site(s) (xor ; cmp ; jae ; "
+                                   "mov [ctx+312] ; zero-extending load) for {} const.load statement(s), each with its table's offset, element count "
+                                   "and width; &KernelCtx proven in the base register on every path; no other access to KernelCtx::const_pool",
+                                   M.pool->tables.size(), M.pool->bytes.size(), M.const_sites.size(), M.n_const));
+    ++R.obligations;
+}
+
+// For every 64-bit idx with idx < count: table <= table + idx * width, and the element ends inside the table (no wrap).
+inline void tier2(const UnitModel& M, TierReport& R) {
+    if (!M.pool) return;
+    std::set<ConstLoadOp> ops;
+    for (const ConstSite& s : M.const_sites) ops.insert(s.op);
+    bv::BvSolver S;
+    auto c64 = [](uint64_t v) { return bv::BvSolver::constant(v, 64); };
+    const size_t before = R.diagnostics.size();
+    for (const ConstLoadOp& o : ops) {
+        const uint64_t end = uint64_t(o.offset) + uint64_t(o.count) * o.width;
+        const bv::BV idx = S.var("idx", 64);
+        const bv::BV lo = S.add(S.shl(idx, size_t(std::countr_zero(o.width))), c64(o.offset));
+        S.clear_assumptions();
+        S.assume(S.ult(idx, c64(o.count)));
+        const auto pr = S.prove(S.g.and_(S.ule(c64(o.offset), lo), S.ule(lo, c64(end - o.width))), "const.load bounds");
+        if (!pr.proven || end + kConstPoolSentinel > M.pool->bytes.size()) {
+            fail(R, "tier2.s2_const_bounds", std::format("const_pool+{}", o.offset),
+                 std::format("index < {} does not keep a {}-byte element inside its table", o.count, o.width));
+        }
+    }
+    if (R.diagnostics.size() != before) return;
+    R.proofs.push_back(std::format("Phase S2 const bounds: for each of {} distinct (table, count, width) site shape(s), idx < count => the element lies in "
+                                   "its table for every 64-bit idx (UNSAT of the negation); idx >= count branches past the load and yields 0",
+                                   ops.size()));
+    ++R.obligations;
+}
+
+}  // namespace s2
 }  // namespace hv
 
 
@@ -18437,6 +18895,7 @@ inline bool preconditions(const UnitIR& ir, std::span<const uint8_t> code, const
         return false;
     }
     X = std::move(*xs);
+    if (!s2::bind_const_sites(M, X, R)) return false;
     // Non-temporal stores are licensed only by the IR itself (tier.residency(<region_mut>, nt_bypass)). Re-derive the
     // obligation here so a machine-only certificate (verify_machine_code without certify_unit) cannot bypass it.
     const bool nt_code = cert.uses_nt_stores || std::ranges::any_of(X, [](const XInst& x) { return axpy_aot::is_nt_store(x); });
@@ -18502,6 +18961,7 @@ inline TierReport verify_tier1_algebra(const UnitIR& ir, std::span<const uint8_t
             if (hv::is_axpy_aot(M)) hv::axpy_aot::tier1(M, X, R);
         }
         hv::p24::tier1(M, X, R);  // Phase 2.4: capability lattice / pure-unit isolation (every unit)
+        hv::s2::tier1(M, R);      // Phase S2: const pool sites (bound by preconditions())
     });
 }
 inline TierReport verify_tier2_smt(const UnitIR& ir, std::span<const uint8_t> code, const VerificationCertificate& cert) {
@@ -18517,6 +18977,7 @@ inline TierReport verify_tier2_smt(const UnitIR& ir, std::span<const uint8_t> co
             if (hv::is_axpy_aot(M)) hv::axpy_aot::tier2(M, X, R);
         }
         if (M.phase24()) hv::p24::tier2(M, X, R);
+        hv::s2::tier2(M, R);
     });
 }
 inline TierReport verify_tier3_loop(const UnitIR& ir, std::span<const uint8_t> code, const VerificationCertificate& cert) {

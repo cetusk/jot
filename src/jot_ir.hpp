@@ -29,10 +29,17 @@
 #include <cstdint>
 #include <cstring>
 #include <expected>
+#include <filesystem>
 #include <format>
+#include <fstream>
+#include <ios>
+#include <iterator>
+#include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -508,6 +515,220 @@ inline std::expected<void, std::string> validate_canonical(const UnitIR& ir) {
 }
 
 // -------------------------------------------------------------------------------------
+// Phase S2: @import "rel/path.jots" (PHASE_S2_SPEC section 1)
+// -------------------------------------------------------------------------------------
+inline constexpr size_t kImportMaxDepth = 32;  // nested @import levels below the entry file
+inline constexpr size_t kImportMaxFiles = 64;  // distinct imported files of one unit
+
+// The path of a canonical @import header ("rel/path.jots", with its quotes), or why it is refused.
+inline std::expected<std::string, std::string> parse_import_path(std::string_view header) {
+    auto bad = [](std::string_view why) { return std::unexpected(std::format("ir.import_bad_path: {}", why)); };
+    if (header.size() < 2 || header.front() != '"' || header.back() != '"') return bad("expected @import \"<rel/path.jots>\"");
+    const std::string_view p = header.substr(1, header.size() - 2);
+    if (p.empty()) return bad("empty path");
+    for (const char c : p) {
+        if (c <= ' ' || c > '~') return bad("whitespace, control or non-ASCII byte in the path");
+        if (c == '\\' || c == ':' || c == '"') return bad(std::format("character '{}' in the path", c));
+    }
+    if (p.front() == '/') return bad("absolute path");
+    for (size_t at = 0; at <= p.size();) {
+        const size_t next = std::min(p.find('/', at), p.size());
+        const std::string_view comp = p.substr(at, next - at);
+        if (comp.empty()) return bad("empty path component");
+        if (comp == "..") return bad("'..' path component");
+        at = next + 1;
+    }
+    if (!p.ends_with(".jots") || p.size() == 5 || p[p.size() - 6] == '/') return bad("the path must name a .jots file");
+    return std::string(p);
+}
+
+namespace ir_detail {
+
+inline std::expected<std::string, std::string> read_source(const std::filesystem::path& path) {
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(path, ec) || ec) return std::unexpected(std::string("not a readable file"));
+    std::ifstream f(path, std::ios::binary);
+    if (!f) return std::unexpected(std::string("cannot open file"));
+    std::string text{std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>()};
+    if (f.bad()) return std::unexpected(std::string("read error"));
+    return text;
+}
+
+struct ImportLoader {
+    std::vector<std::filesystem::path> active;  // canonical files on the DFS path (the entry file first)
+    std::vector<std::filesystem::path> seen;    // canonical imported files (each spliced at most once)
+    std::vector<Directive> spliced;             // their directives, DFS post-order
+
+    static std::string show(const std::filesystem::path& p) {
+        const std::u8string u = p.filename().generic_u8string();
+        return std::string(u.begin(), u.end());
+    }
+    static std::unexpected<ParseError> fail(std::string message) { return std::unexpected(ParseError{0, std::move(message)}); }
+
+    // Splices every @import of `ir` (read from active.back()) and returns the remaining directives.
+    std::expected<std::vector<Directive>, ParseError> resolve(UnitIR ir) {
+        namespace fs = std::filesystem;
+        const fs::path dir = active.back().parent_path();
+        const std::string from = show(active.back());
+        std::vector<Directive> own;
+        for (Directive& d : ir.directives) {
+            if (d.name != "import") {
+                own.push_back(std::move(d));
+                continue;
+            }
+            if (d.has_block || !d.target.empty()) return fail(std::format("ir.import_bad_path: {}: @import takes no target and no block", from));
+            const auto rel = parse_import_path(d.header);
+            if (!rel) return fail(std::format("{} ({}: @import {})", rel.error(), from, d.header));
+            std::error_code ec;
+            const fs::path file = fs::canonical(dir / fs::path(*rel), ec);
+            if (ec) return fail(std::format("ir.import_not_found: {}: cannot resolve @import {}", from, d.header));
+            if (std::find(active.begin(), active.end(), file) != active.end()) {
+                return fail(std::format("ir.import_cycle: {}: @import {} closes an import cycle", from, d.header));
+            }
+            if (active.size() > kImportMaxDepth) {
+                return fail(std::format("ir.import_depth: {}: @import {} is nested deeper than {} levels", from, d.header, kImportMaxDepth));
+            }
+            if (std::find(seen.begin(), seen.end(), file) != seen.end()) continue;  // diamond: already spliced
+            if (seen.size() == kImportMaxFiles) {
+                return fail(std::format("ir.import_limit: {}: @import {} exceeds {} imported files", from, d.header, kImportMaxFiles));
+            }
+            seen.push_back(file);
+            const auto text = read_source(file);
+            if (!text) return fail(std::format("ir.import_not_found: {}: @import {}: {}", from, d.header, text.error()));
+            auto child = parse_jots(*text);
+            if (!child) return std::unexpected(ParseError{child.error().line, std::format("{}: {}", show(file), child.error().message)});
+            for (const Directive& c : child->directives) {
+                if (c.name != "import" && c.name != "const" && c.name != "type" && c.name != "fn") {
+                    return fail(std::format("ir.import_bad_directive: {}: @{} is not allowed in an imported file (only @import, @const, "
+                                            "@type and @fn)", show(file), c.name));
+                }
+            }
+            active.push_back(file);
+            auto rest = resolve(std::move(*child));
+            active.pop_back();
+            if (!rest) return std::unexpected(std::move(rest.error()));
+            spliced.insert(spliced.end(), std::make_move_iterator(rest->begin()), std::make_move_iterator(rest->end()));
+        }
+        return own;
+    }
+};
+
+}  // namespace ir_detail
+
+// Splices the @import tree of a unit parsed from `path` (DFS post-order: dependencies before dependents, every canonical
+// file once). The imported directives follow the leading @module / @cap.grant of the entry file (a file without @module
+// starts with them), the entry's own directives keep their order, and no @import is left. `files` (optional) receives the
+// canonical paths of the imported files.
+inline std::expected<UnitIR, ParseError> resolve_imports(UnitIR entry, const std::filesystem::path& path,
+                                                         std::vector<std::filesystem::path>* files = nullptr) {
+    if (entry.count("import") == 0) return entry;
+    std::error_code ec;
+    ir_detail::ImportLoader L;
+    L.active.push_back(std::filesystem::canonical(path, ec));
+    if (ec) return ir_detail::ImportLoader::fail("ir.import_not_found: cannot resolve the entry file's path");
+    auto own = L.resolve(std::move(entry));
+    if (!own) return std::unexpected(std::move(own.error()));
+    if (files) *files = std::move(L.seen);
+    size_t at = 0;
+    while (at < own->size() && ((*own)[at].name == "module" || (at != 0 && (*own)[at].name == "cap.grant"))) ++at;
+    UnitIR out;
+    out.directives = std::move(*own);
+    out.directives.insert(out.directives.begin() + ptrdiff_t(at), std::make_move_iterator(L.spliced.begin()), std::make_move_iterator(L.spliced.end()));
+    if (out.directives.empty()) return ir_detail::ImportLoader::fail("empty unit");
+    return out;
+}
+
+// Reads, parses and fully resolves a .jots file: the result is self-contained (no @import), so .jotb, merkle_root,
+// certificates and caches cover every imported file.
+inline std::expected<UnitIR, ParseError> load_jots_with_imports(const std::filesystem::path& path,
+                                                                std::vector<std::filesystem::path>* files = nullptr) {
+    const auto text = ir_detail::read_source(path);
+    if (!text) return std::unexpected(ParseError{0, text.error()});
+    auto ir = parse_jots(*text);
+    if (!ir) return ir;
+    return resolve_imports(std::move(*ir), path, files);
+}
+
+// -------------------------------------------------------------------------------------
+// Phase S2: @const bytes <Name> = hex(<even lowercase hex>) (PHASE_S2_SPEC section 2)
+// -------------------------------------------------------------------------------------
+inline constexpr size_t kConstTableMaxBytes = 65536;
+inline constexpr size_t kConstPoolMaxBytes = 1048576;  // laid-out tables of one unit (without the sentinel)
+inline constexpr size_t kConstPoolSentinel = 8;        // zero bytes after the last table
+
+struct ConstTable {
+    std::string name;
+    uint32_t offset = 0;  // in ConstPool::bytes, a multiple of 8
+    uint32_t size = 0;    // declared byte length
+    // Elements of `width` bytes, 0 if const.load<width> is not defined on this table.
+    uint32_t elems(uint32_t width) const noexcept { return width != 0 && size >= width && size % width == 0 ? size / width : 0; }
+    friend bool operator==(const ConstTable&, const ConstTable&) = default;
+};
+
+// The read-only table pool KernelCtx::const_pool names: a pure function of the IR (tables in declaration order, each
+// 8-byte aligned and zero-padded, then one zero qword).
+struct ConstPool {
+    std::vector<ConstTable> tables;
+    std::vector<uint8_t> bytes;
+    const ConstTable* find(std::string_view name) const {
+        for (const ConstTable& t : tables) {
+            if (t.name == name) return &t;
+        }
+        return nullptr;
+    }
+    friend bool operator==(const ConstPool&, const ConstPool&) = default;
+};
+
+struct ConstError {
+    std::string code;   // ir.const_invalid | ir.const_duplicate
+    std::string where;
+    std::string message;
+};
+
+inline bool is_const_name(std::string_view s) {
+    auto alpha = [](char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'; };
+    return !s.empty() && alpha(s.front()) && std::all_of(s.begin(), s.end(), [&](char c) { return alpha(c) || (c >= '0' && c <= '9'); });
+}
+
+// Parses every @const of `ir`. A pool is returned only if all declarations are valid (nullptr: no @const).
+inline std::expected<std::shared_ptr<const ConstPool>, ConstError> build_const_pool(const UnitIR& ir) {
+    auto pool = std::make_shared<ConstPool>();
+    for (const Directive& d : ir.directives) {
+        if (d.name != "const") continue;
+        const std::string where = "@const " + d.header.substr(0, 48);
+        auto bad = [&](std::string code, std::string msg) { return std::unexpected(ConstError{std::move(code), where, std::move(msg)}); };
+        std::string_view h = d.header;
+        const size_t eq = h.find(" = ");
+        if (d.has_block || !d.target.empty() || !h.starts_with("bytes ") || eq == std::string_view::npos || eq < 6) {
+            return bad("ir.const_invalid", "expected '@const bytes <Name> = hex(<lowercase hex>)'");
+        }
+        const std::string_view name = h.substr(6, eq - 6);
+        if (!is_const_name(name)) return bad("ir.const_invalid", "the table name must match [A-Za-z_][A-Za-z0-9_]*");
+        std::string_view hex = h.substr(eq + 3);
+        if (!hex.starts_with("hex(") || !hex.ends_with(")")) return bad("ir.const_invalid", "the value must be hex(<lowercase hex>)");
+        hex = hex.substr(4, hex.size() - 5);
+        if (hex.empty() || hex.size() % 2 != 0 || hex.size() / 2 > kConstTableMaxBytes) {
+            return bad("ir.const_invalid", std::format("{} hex digits: a table holds 1..{} bytes (two digits each)", hex.size(), kConstTableMaxBytes));
+        }
+        auto nibble = [](char c) -> int { return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1; };
+        if (!std::all_of(hex.begin(), hex.end(), [&](char c) { return nibble(c) >= 0; })) {
+            return bad("ir.const_invalid", "only the digits [0-9a-f] are canonical");
+        }
+        if (pool->find(name) != nullptr) return bad("ir.const_duplicate", std::format("table '{}' is declared twice", name));
+        const size_t n = hex.size() / 2;
+        if (pool->bytes.size() + n > kConstPoolMaxBytes) {
+            return bad("ir.const_invalid", std::format("the tables of this unit exceed {} bytes", kConstPoolMaxBytes));
+        }
+        pool->tables.push_back(ConstTable{std::string(name), uint32_t(pool->bytes.size()), uint32_t(n)});
+        for (size_t i = 0; i < n; ++i) pool->bytes.push_back(uint8_t((nibble(hex[2 * i]) << 4) | nibble(hex[2 * i + 1])));
+        pool->bytes.resize((pool->bytes.size() + 7) & ~size_t(7), uint8_t(0));
+    }
+    if (pool->tables.empty()) return std::shared_ptr<const ConstPool>{};
+    pool->bytes.resize(pool->bytes.size() + kConstPoolSentinel, uint8_t(0));
+    return std::shared_ptr<const ConstPool>(std::move(pool));
+}
+
+// -------------------------------------------------------------------------------------
 // UnitIR <-> .jotb  (little endian; strict, canonical, bijective)
 //
 //   file  := "JOTB" u16 version(=1) u16 reserved(=0) u32 ndir dir*
@@ -750,6 +971,7 @@ static_assert(offsetof(FilterCtx, rodata) == 8);
 //   offset 80 + 8*i   cap_args[0..3]  (the only slots a capability unit stores before `call __jot_cap_gate`)
 //   offset 112 + 24*i region_bounds[0..7] (live region arguments: base, bytes, writable)
 //   offset 304        region_count
+//   offset 312        const_pool      (Phase S2: the unit's @const tables, nullptr without any; read only by const.load)
 struct alignas(64) KernelCtx {
     struct RegionBound {
         uintptr_t base = 0;
@@ -764,7 +986,9 @@ struct alignas(64) KernelCtx {
     uint64_t cap_args[4] = {};
     RegionBound region_bounds[8] = {};
     uint32_t region_count = 0;
-    uint32_t reserved[3] = {};  // explicit tail: sizeof == 320 with no implicit alignment padding
+    uint32_t reserved0 = 0;
+    // ---- Phase S2: read-only @const table pool (fills the last 8 bytes: sizeof stays 320) ----
+    const uint8_t* const_pool = nullptr;
 };
 static_assert(sizeof(KernelCtx::RegionBound) == 24);
 static_assert(offsetof(KernelCtx, rodata) == 0);
@@ -777,6 +1001,7 @@ inline constexpr int32_t kCtxCapCtxOffset = 72;
 inline constexpr int32_t kCtxCapArgsOffset = 80;
 inline constexpr int32_t kCtxRegionBoundsOffset = 112;
 inline constexpr int32_t kCtxRegionCountOffset = 304;
+inline constexpr int32_t kCtxConstPoolOffset = 312;
 inline constexpr size_t kKernelCtxMaxRegions = 8;
 inline constexpr size_t kKernelCtxLegacyBytes = 64;  // the Phase 1 .. 2.3 prefix (rodata + arg[7])
 static_assert(offsetof(KernelCtx, watchdog_flag) == size_t(kCtxWatchdogFlagOffset));
@@ -784,7 +1009,8 @@ static_assert(offsetof(KernelCtx, cap_ctx) == size_t(kCtxCapCtxOffset));
 static_assert(offsetof(KernelCtx, cap_args) == size_t(kCtxCapArgsOffset));
 static_assert(offsetof(KernelCtx, region_bounds) == size_t(kCtxRegionBoundsOffset));
 static_assert(offsetof(KernelCtx, region_count) == size_t(kCtxRegionCountOffset));
-static_assert(sizeof(KernelCtx) == 320 && alignof(KernelCtx) == 64);
+static_assert(sizeof(KernelCtx) == 320 && alignof(KernelCtx) == 64 && offsetof(KernelCtx, const_pool) == 312 &&
+              kCtxConstPoolOffset == 312);
 
 // Argument block for gemm_micro_6x16_f32_raw(rcx = &GemmMicroCtx) -> void (Phase 1.2).
 struct alignas(64) GemmMicroCtx {
@@ -865,9 +1091,9 @@ enum CapBit : uint32_t {
     kCapNone = 0,
     kCapStdio = 1u << 0,    // cap.stdio_write(Buf, %len), cap.stdio_read(Buf, %cap)
     kCapFsRead = 1u << 1,   // cap.fs_read(PathBuf, %path_len, OutBuf, %out_cap)
-    kCapFsWrite = 1u << 2,  // cap.fs_write(PathBuf, %path_len, DataBuf, %data_len)
+    kCapFsWrite = 1u << 2,  // cap.fs_write / cap.fs_write_exec(PathBuf, %path_len, DataBuf, %data_len)
     kCapClock = 1u << 3,    // cap.clock_ns()
-    kCapArgs = 1u << 4,     // cap.args_copy(%idx, OutBuf, %out_cap)
+    kCapArgs = 1u << 4,     // cap.args_copy(%idx, OutBuf, %out_cap), cap.args_count()
     kCapWatchdog = 1u << 5, // cap.watchdog_poll() (a pure load of KernelCtx::watchdog_flag: no gate call)
 };
 // Capabilities that perform host I/O through __jot_cap_gate (and therefore need abi.spill_frame).
@@ -882,19 +1108,23 @@ enum CapOpId : uint32_t {
     kOpFsWrite = 4,
     kOpClockNs = 5,
     kOpArgsCopy = 6,
+    kOpArgsCount = 7,    // Phase S2: cap.args_count()
+    kOpFsWriteExec = 8,  // Phase S2: cap.fs_write_exec(..): cap.fs_write + POSIX mode 0755
 };
 inline constexpr uint32_t kCapOpMin = kOpStdioWrite;
-inline constexpr uint32_t kCapOpMax = kOpArgsCopy;
+inline constexpr uint32_t kCapOpMax = kOpFsWriteExec;
 
-// The capability bit an operation requires (kCapNone for an id outside 1..6: never granted).
+// The capability bit an operation requires (kCapNone for an id outside 1..8: never granted).
 inline constexpr uint32_t required_cap_bit(uint32_t op_id) noexcept {
     switch (op_id) {
         case kOpStdioWrite:
         case kOpStdioRead: return kCapStdio;
         case kOpFsRead: return kCapFsRead;
-        case kOpFsWrite: return kCapFsWrite;
+        case kOpFsWrite:
+        case kOpFsWriteExec: return kCapFsWrite;
         case kOpClockNs: return kCapClock;
-        case kOpArgsCopy: return kCapArgs;
+        case kOpArgsCopy:
+        case kOpArgsCount: return kCapArgs;
         default: return kCapNone;
     }
 }
@@ -907,6 +1137,8 @@ inline constexpr const char* cap_op_name(uint32_t op_id) noexcept {
         case kOpFsWrite: return "fs_write";
         case kOpClockNs: return "clock_ns";
         case kOpArgsCopy: return "args_copy";
+        case kOpArgsCount: return "args_count";
+        case kOpFsWriteExec: return "fs_write_exec";
         default: return "?";
     }
 }

@@ -72,6 +72,9 @@
 //                            20 pure units compiled to AArch64 NEON, ARM64-TCB-verified and emulated against native x86-64 execution.
 //   Phase S1 bench extension ("phase_s1"): cli_hello_jot / cli_file_hash / cli_copy_upper emitted as native executables of the host and
 //                            run as child processes (stdout, written files and exit codes checked).
+//   Phase S2: verify / view / run / build splice @import files before anything else (load_jots_with_imports), so every hash and
+//                            certificate covers them. Bench extension ("phase_s2"): cli_multi_greet + cli_multi_lib as one native
+//                            executable with 0 / 1 / 2 arguments; on Linux the file of cap.fs_write_exec must have mode 0755 and run.
 #include "jot_aot_emit.hpp"
 #include "jot_arm64_encoder.hpp"
 #include "jot_arm64_wave_compiler.hpp"
@@ -561,16 +564,24 @@ std::expected<Pipeline, std::string> run_pipeline(const std::filesystem::path& p
     if (!src) return std::unexpected(src.error());
     auto ir = parse_jots(*src);
     if (!ir) return std::unexpected(std::format("parse error: {}", ir.error().str()));
-    P.ir = std::move(*ir);
+    std::string lf = *src;
+    std::erase(lf, '\r');
+    P.source_canonical = (lf == format_jots(*ir));
+    // Phase S2: from here on the unit is self-contained -- every digest, certificate and cache key covers its imports.
+    const size_t imports = ir->count("import"), own = ir->directives.size() - imports;
+    auto merged = resolve_imports(std::move(*ir), path);
+    if (!merged) return std::unexpected(std::format("import error: {}", merged.error().str()));
+    P.ir = std::move(*merged);
+    if (imports != 0) {
+        P.steps.push_back(std::format("[import]      OK  {} @import directive(s) resolved, {} imported directive(s) spliced", imports,
+                                      P.ir.directives.size() - own));
+    }
     P.steps.push_back(std::format("[parse]       OK  unit={}  directives={}  statements={}",
                                   P.ir.find("unit") ? P.ir.find("unit")->header : "?", P.ir.directives.size(),
                                   P.ir.statement_count()));
 
     // ---- bijection .jots <-> UnitIR <-> .jotb ------------------------------------------
     P.canonical = format_jots(P.ir);
-    std::string lf = *src;
-    std::erase(lf, '\r');
-    P.source_canonical = (lf == P.canonical);
     auto reparsed = parse_jots(P.canonical);
     if (!reparsed || *reparsed != P.ir) return std::unexpected(std::string("canonical text does not re-parse to the same IR"));
     P.jotb = serialize_jotb(P.ir);
@@ -989,7 +1000,7 @@ int cmd_verify(const std::filesystem::path& path, bool json, const CacheOptions&
 // =====================================================================================
 void print_usage(FILE* f) {
     jot_io::println(f, "usage: jot verify <file.jots> [--json] [--cache-dir <dir>] [--cache-max-bytes <n>] [--no-cache]");
-    jot_io::println(f, "           parse -> .jots/.jotb bijection -> verify_ir -> compile -> Minimal TCB (JOT-CERT/6) -> 3-tier hybrid (JOT-HYBRID/8)");
+    jot_io::println(f, "           resolve @import -> .jots/.jotb bijection -> verify_ir -> compile -> Minimal TCB (JOT-CERT/6) -> 3-tier hybrid (JOT-HYBRID/8)");
     jot_io::println(f, "       jot view <file.jots> [--markdown | --json] [--arch x86_64|arm64|both] [--format text|md|json] [--no-hybrid] [--no-emu]");
     jot_io::println(f, "           Human-View Projector: badges, decompiled C++23, live ranges, port model, provenance, x86-64 vs ARM64 NEON");
     jot_io::println(f, "       jot run <file.jots> [--sandbox <dir>] [--timeout-ms <N>] [--allow <csv>] [--file <relpath>] [--arg <val>...] [--set NAME=VALUE...] [--json]");
@@ -999,7 +1010,7 @@ void print_usage(FILE* f) {
     jot_io::println(f, "           pe-exe / elf-exe: standalone console program (x86-64; @cap.grant units allowed, no CRT / libc, no FFI headers);");
     jot_io::println(f, "           arm64: generic @wave -> AArch64 NEON + ARM64 Minimal TCB, --format elf-obj (EM_AARCH64)");
     jot_io::println(f, "       jot bench [examples-dir] [--json]");
-    jot_io::println(f, "           certify every unit, check correctness, benchmark vs MSVC / GCC baselines; phase2_5: live AOT .dll / .so + 20-unit ARM64 parity; phase_s1: standalone executables");
+    jot_io::println(f, "           certify every unit, check correctness, benchmark vs MSVC / GCC baselines; phase2_5: live AOT .dll / .so + 20-unit ARM64 parity; phase_s1 / phase_s2: standalone executables");
     jot_io::println(f, "       jot probe [--json]");
     jot_io::println(f, "           Live Silicon Physics Auto-Prober (CPUID topology, FMA latency / throughput, GEMM blocking)");
 }
@@ -1050,9 +1061,7 @@ int cmd_view(const std::vector<std::string>& args, bool json) {
         else jot_io::println(stderr, "jot view: {}", why);
         return 2;
     };
-    auto src = read_file(file);
-    if (!src) return fail(src.error());
-    auto ir = parse_jots(*src);
+    auto ir = load_jots_with_imports(file);
     if (!ir) return fail(std::format("parse error: {}", ir.error().str()));
     auto rep = project_unit(*ir, opt);
     if (!rep) return fail(rep.error());
@@ -2062,6 +2071,17 @@ int cmd_build(const std::vector<std::string>& args, bool json, const CacheOption
         return d.empty() ? std::string("no diagnostic") : std::format("{} {}: {}", d.front().code, d.front().where, d.front().message);
     };
 
+    // no output may overwrite an imported file either (a broken import is reported by the pipeline below)
+    if (std::vector<std::filesystem::path> imported; load_jots_with_imports(file, &imported)) {
+        for (const std::string& o : {out, c_header, rs}) {
+            for (const std::filesystem::path& f : imported) {
+                if (!o.empty() && paths_alias(std::filesystem::absolute(o).lexically_normal(), f)) {
+                    return fail(std::format("output '{}' would overwrite an imported file", o));
+                }
+            }
+        }
+    }
+
     // ---- parse -> verify_ir -> compile -> certify (-> hybrid-verify) ------------------------------
     std::optional<Pipeline> P;             // x86-64
     UnitIR arm_ir;                         // arm64
@@ -2083,9 +2103,7 @@ int cmd_build(const std::vector<std::string>& args, bool json, const CacheOption
         verify_line = std::format("verify_ir VERIFIED | {} VERIFIED ({} insts) | {} VERIFIED{}", kCertSchema, P->cert.inst_count, hybrid_schema_tag(),
                                   H.hit ? " (proof cache hit)" : "");
     } else {
-        auto src = read_file(file);
-        if (!src) return fail(src.error());
-        auto ir = parse_jots(*src);
+        auto ir = load_jots_with_imports(file);
         if (!ir) return fail(std::format("parse error: {}", ir.error().str()));
         arm_ir = std::move(*ir);
         arm_irc = verify_ir(arm_ir);
@@ -2811,15 +2829,139 @@ std::expected<ChildRun, std::string> run_child(const std::filesystem::path& exe,
     return r;
 }
 
+struct ExeCase {
+    const char* what;
+    std::vector<std::string> args;
+    uint32_t exit_code;
+    std::string out;
+    const char* file = nullptr;             // written file to check
+    std::optional<std::string> contents{};  // nullopt: must not exist
+    bool executable = false;                // written by cap.fs_write_exec: mode 0755 on POSIX
+    std::string file_out{};                 // ... and the stdout of running it there
+};
+struct ExeUnit {
+    const char* name;
+    std::vector<ExeCase> cases;
+};
+struct ExeTotals {
+    size_t units_passed = 0, runs = 0, runs_passed = 0;
+    JArr units;
+};
+
+// One certified unit -> native executable of the host in `tmp` (empty: none could be created) -> every case as a child process.
+void bench_exe_unit(const std::filesystem::path& examples, const std::filesystem::path& tmp, const ExeUnit& u,
+                    const std::function<void(const std::string&)>& line, ExeTotals& T) {
+    namespace fs = std::filesystem;
+    std::string why = tmp.empty() ? "no temporary directory" : "";
+    JArr runs_json;
+    size_t ok_runs = 0, bytes = 0, code_bytes = 0;
+    std::string grants, digest;
+    auto P = run_pipeline((examples / (std::string(u.name) + ".jots")).string());
+    if (why.empty() && !P) why = P.error();
+    if (why.empty() && !P->ok()) why = "rejected by verify_ir / the Minimal TCB";
+    if (why.empty()) {
+        const aot::EmitInput in = aot_input_x86(*P, verify_hybrid(P->ir, P->kernel.code, P->cert).verified);
+        code_bytes = in.code.size();
+        grants = cap_mask_text(in.contract.granted_caps);
+        digest = to_hex(in.cert_digest);
+        const auto a = aot::emit_binary(in, kNativeExeFormat), b = aot::emit_binary(in, kNativeExeFormat);
+        // the verified body is in the image byte for byte, except for the sealed gate slot
+        const auto body = in.code.first(in.code.size() - (in.uses_cap_gate ? 8 : 0));
+        if (!a || !b) why = !a ? a.error() : b.error();
+        else if (a->bytes != b->bytes) why = "two emissions differ";
+        else if (std::ranges::search(a->bytes, body).empty()) why = "the verified body is not in the image";
+        else why = artifact_header_check(a->bytes, kNativeExeFormat, aot::Arch::X86_64);
+        // no library format and no FFI header for a capability unit
+        size_t refused = 0;
+        for (aot::Format f : {aot::Format::CoffObj, aot::Format::PeDll, aot::Format::ElfObj, aot::Format::ElfSo}) {
+            const auto r = aot::emit_binary(in, f);
+            refused += !r && r.error().starts_with("aot.requires_pure_unit") ? 1 : 0;
+        }
+        const auto h = aot::emit_c_header(in);
+        const auto rs = aot::emit_rust_ffi(in);
+        refused += !h && h.error().starts_with("aot.requires_pure_unit") ? 1 : 0;
+        refused += !rs && rs.error().starts_with("aot.requires_pure_unit") ? 1 : 0;
+        if (why.empty() && refused != 6) why = "a library format or FFI header accepted a capability unit";
+        if (why.empty()) {
+            bytes = a->bytes.size();
+            const fs::path exe = tmp / (std::string(u.name) + kNativeExeExt);
+            if (auto w = write_files_atomically({{exe, std::string(a->bytes.begin(), a->bytes.end())}}, /*executable=*/true); !w) why = w.error();
+            for (const ExeCase& c : u.cases) {
+                if (!why.empty()) break;
+                ++T.runs;
+                std::string bad;
+                const auto t0 = std::chrono::steady_clock::now();
+                const auto r = run_child(exe, tmp, c.args);
+                const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                if (!r) bad = r.error();
+                else if (r->exit_code != c.exit_code) bad = std::format("exit code {} != {}", r->exit_code, c.exit_code);
+                else if (r->out != c.out) bad = "stdout differs";
+                if (bad.empty() && c.file != nullptr) {
+                    if (fs::exists(tmp / c.file) != c.contents.has_value()) bad = "output file presence";
+                    else if (c.contents) {
+                        std::ifstream f(tmp / c.file, std::ios::binary);
+                        if (std::string(std::istreambuf_iterator<char>(f), {}) != *c.contents) bad = "output file contents differ";
+                    }
+                }
+#if !defined(_WIN32)
+                if (bad.empty() && c.executable) {
+                    std::error_code se;
+                    const auto mode = fs::status(tmp / c.file, se).permissions() & fs::perms::mask;
+                    if (se || mode != fs::perms(0755)) bad = std::format("mode {:04o} != 0755", unsigned(mode));
+                    const auto x = bad.empty() ? run_child(tmp / c.file, tmp, {}) : std::unexpected(bad);
+                    if (!x) bad = x.error();
+                    else if (x->exit_code != 0 || x->out != c.file_out) bad = "the written program does not run as expected";
+                }
+#endif
+                ok_runs += bad.empty() ? 1 : 0;
+                line(std::format("   [run]  {:<15} {:<30} exit {}  {:.1f} ms  {}", u.name, c.what, r ? std::format("{}", r->exit_code) : "-", ms,
+                                 bad.empty() ? "PASS" : "FAIL: " + bad));
+                runs_json.add(JObj()
+                                  .add("case", jstr(c.what))
+                                  .add("exit_code", r ? jnum(uint64_t(r->exit_code)) : std::string("null"))
+                                  .add("expected_exit_code", jnum(uint64_t(c.exit_code)))
+                                  .add("stdout_bytes", jnum(uint64_t(r ? r->out.size() : 0)))
+                                  .add("ms", jnum(ms))
+                                  .add("error", bad.empty() ? std::string("null") : jstr(bad))
+                                  .add("passed", jbool(bad.empty()))
+                                  .str());
+            }
+        }
+    }
+    const bool ok = why.empty() && ok_runs == u.cases.size();
+    T.units_passed += ok ? 1 : 0;
+    T.runs_passed += ok_runs;
+    line(std::format("   [exe]  {:<15} @cap.grant({})  {} B, verified body {} B  {}/{} runs  {}", u.name, grants, bytes, code_bytes, ok_runs,
+                     u.cases.size(), ok ? "PASS" : "FAIL"));
+    if (!why.empty()) line("          ! " + why);
+    T.units.add(JObj()
+                    .add("unit", jstr(u.name))
+                    .add("granted_caps", jstr(grants))
+                    .add("bytes", jnum(uint64_t(bytes)))
+                    .add("code_bytes", jnum(uint64_t(code_bytes)))
+                    .add("cert_digest", jstr(digest))
+                    .add("runs", runs_json.str())
+                    .add("error", why.empty() ? std::string("null") : jstr(why))
+                    .add("passed", jbool(ok))
+                    .str());
+}
+
+// A fresh directory for one bench section (empty path: it could not be created).
+std::filesystem::path bench_temp_dir(const char* tag) {
+    std::error_code ec;
+    const auto p = std::filesystem::temp_directory_path(ec) /
+                   std::format("jot_{}_{:016x}", tag, splitmix64() ^ uint64_t(std::chrono::steady_clock::now().time_since_epoch().count()));
+    std::filesystem::create_directories(p, ec);
+    return ec ? std::filesystem::path() : p;
+}
+
 // Emits the three CLI examples as native executables of the host and runs them without any jot runtime: stdout, written
 // files and exit codes are checked against host-side references.
 bool bench_phase_s1(const std::filesystem::path& examples, const std::function<void(const std::string&)>& line, JObj& out) {
     namespace fs = std::filesystem;
     std::error_code ec;
-    const fs::path tmp = fs::temp_directory_path(ec) /
-                         std::format("jot_phase_s1_{:016x}", splitmix64() ^ uint64_t(std::chrono::steady_clock::now().time_since_epoch().count()));
-    fs::create_directories(tmp, ec);
-    const bool tmp_ok = !ec;
+    const fs::path tmp = bench_temp_dir("phase_s1");
+    const bool tmp_ok = !tmp.empty();
 
     std::string text = "The quick brown fox jumps over the lazy dog 0123456789 {|}~ `az` \n";
     for (int i = 0; i < 256; ++i) text.push_back(char(i));
@@ -2840,19 +2982,7 @@ bool bench_phase_s1(const std::filesystem::path& examples, const std::function<v
     put("big.txt", big);
     put("empty.txt", {});
 
-    struct Case {
-        const char* what;
-        std::vector<std::string> args;
-        uint32_t exit_code;
-        std::string out;
-        const char* file = nullptr;             // written file to check
-        std::optional<std::string> contents{};  // nullopt: must not exist
-    };
-    struct Unit {
-        const char* name;
-        std::vector<Case> cases;
-    };
-    const Unit units[] = {
+    const ExeUnit units[] = {
         {"cli_hello_jot", {{"no arguments", {}, 0, "hello from standalone jot\n"}, {"ignored argument", {"x"}, 0, "hello from standalone jot\n"}}},
         {"cli_file_hash",
          {{"file", {"in put.txt"}, 0, fnv_hex(text)},
@@ -2868,92 +2998,9 @@ bool bench_phase_s1(const std::filesystem::path& examples, const std::function<v
           {"missing input file", {"no such file", "never.txt"}, 2, "", "never.txt", std::nullopt}}},
     };
 
-    JArr units_json, rej_json;
-    size_t units_passed = 0, runs = 0, runs_passed = 0;
-    for (const Unit& u : units) {
-        std::string why = tmp_ok ? "" : "no temporary directory";
-        JArr runs_json;
-        size_t ok_runs = 0, bytes = 0, code_bytes = 0;
-        std::string grants, digest;
-        auto P = run_pipeline((examples / (std::string(u.name) + ".jots")).string());
-        if (why.empty() && !P) why = P.error();
-        if (why.empty() && !P->ok()) why = "rejected by verify_ir / the Minimal TCB";
-        if (why.empty()) {
-            const aot::EmitInput in = aot_input_x86(*P, verify_hybrid(P->ir, P->kernel.code, P->cert).verified);
-            code_bytes = in.code.size();
-            grants = cap_mask_text(in.contract.granted_caps);
-            digest = to_hex(in.cert_digest);
-            const auto a = aot::emit_binary(in, kNativeExeFormat), b = aot::emit_binary(in, kNativeExeFormat);
-            // the verified body is in the image byte for byte, except for the sealed gate slot
-            const auto body = in.code.first(in.code.size() - (in.uses_cap_gate ? 8 : 0));
-            if (!a || !b) why = !a ? a.error() : b.error();
-            else if (a->bytes != b->bytes) why = "two emissions differ";
-            else if (std::ranges::search(a->bytes, body).empty()) why = "the verified body is not in the image";
-            else why = artifact_header_check(a->bytes, kNativeExeFormat, aot::Arch::X86_64);
-            // no library format and no FFI header for a capability unit
-            size_t refused = 0;
-            for (aot::Format f : {aot::Format::CoffObj, aot::Format::PeDll, aot::Format::ElfObj, aot::Format::ElfSo}) {
-                const auto r = aot::emit_binary(in, f);
-                refused += !r && r.error().starts_with("aot.requires_pure_unit") ? 1 : 0;
-            }
-            const auto h = aot::emit_c_header(in);
-            const auto rs = aot::emit_rust_ffi(in);
-            refused += !h && h.error().starts_with("aot.requires_pure_unit") ? 1 : 0;
-            refused += !rs && rs.error().starts_with("aot.requires_pure_unit") ? 1 : 0;
-            if (why.empty() && refused != 6) why = "a library format or FFI header accepted a capability unit";
-            if (why.empty()) {
-                bytes = a->bytes.size();
-                const fs::path exe = tmp / (std::string(u.name) + kNativeExeExt);
-                if (auto w = write_files_atomically({{exe, std::string(a->bytes.begin(), a->bytes.end())}}, /*executable=*/true); !w) why = w.error();
-                for (const Case& c : u.cases) {
-                    if (!why.empty()) break;
-                    ++runs;
-                    std::string bad;
-                    const auto t0 = std::chrono::steady_clock::now();
-                    const auto r = run_child(exe, tmp, c.args);
-                    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-                    if (!r) bad = r.error();
-                    else if (r->exit_code != c.exit_code) bad = std::format("exit code {} != {}", r->exit_code, c.exit_code);
-                    else if (r->out != c.out) bad = "stdout differs";
-                    if (bad.empty() && c.file != nullptr) {
-                        if (fs::exists(tmp / c.file) != c.contents.has_value()) bad = "output file presence";
-                        else if (c.contents) {
-                            std::ifstream f(tmp / c.file, std::ios::binary);
-                            if (std::string(std::istreambuf_iterator<char>(f), {}) != *c.contents) bad = "output file contents differ";
-                        }
-                    }
-                    ok_runs += bad.empty() ? 1 : 0;
-                    line(std::format("   [run]  {:<15} {:<30} exit {}  {:.1f} ms  {}", u.name, c.what, r ? std::format("{}", r->exit_code) : "-", ms,
-                                     bad.empty() ? "PASS" : "FAIL: " + bad));
-                    runs_json.add(JObj()
-                                      .add("case", jstr(c.what))
-                                      .add("exit_code", r ? jnum(uint64_t(r->exit_code)) : std::string("null"))
-                                      .add("expected_exit_code", jnum(uint64_t(c.exit_code)))
-                                      .add("stdout_bytes", jnum(uint64_t(r ? r->out.size() : 0)))
-                                      .add("ms", jnum(ms))
-                                      .add("error", bad.empty() ? std::string("null") : jstr(bad))
-                                      .add("passed", jbool(bad.empty()))
-                                      .str());
-                }
-            }
-        }
-        const bool ok = why.empty() && ok_runs == u.cases.size();
-        units_passed += ok ? 1 : 0;
-        runs_passed += ok_runs;
-        line(std::format("   [exe]  {:<15} @cap.grant({})  {} B, verified body {} B  {}/{} runs  {}", u.name, grants, bytes, code_bytes, ok_runs,
-                         u.cases.size(), ok ? "PASS" : "FAIL"));
-        if (!why.empty()) line("          ! " + why);
-        units_json.add(JObj()
-                           .add("unit", jstr(u.name))
-                           .add("granted_caps", jstr(grants))
-                           .add("bytes", jnum(uint64_t(bytes)))
-                           .add("code_bytes", jnum(uint64_t(code_bytes)))
-                           .add("cert_digest", jstr(digest))
-                           .add("runs", runs_json.str())
-                           .add("error", why.empty() ? std::string("null") : jstr(why))
-                           .add("passed", jbool(ok))
-                           .str());
-    }
+    JArr rej_json;
+    ExeTotals T;
+    for (const ExeUnit& u : units) bench_exe_unit(examples, tmp, u, line, T);
 
     // units _start cannot enter
     struct Refusal {
@@ -2980,18 +3027,98 @@ bool bench_phase_s1(const std::filesystem::path& examples, const std::function<v
     }
     fs::remove_all(tmp, ec);
     const bool removed = tmp_ok && !fs::exists(tmp, ec);
-    const bool ok = units_passed == std::size(units) && rej_passed == std::size(kRefusals) && removed;
-    line(std::format("   phase_s1: {}/{} standalone {} programs, {}/{} child processes, {}/{} refusals; temporary directory removed: {} -> {}", units_passed,
-                     std::size(units), aot::format_name(kNativeExeFormat), runs_passed, runs, rej_passed, std::size(kRefusals), removed ? "yes" : "NO",
+    const bool ok = T.units_passed == std::size(units) && rej_passed == std::size(kRefusals) && removed;
+    line(std::format("   phase_s1: {}/{} standalone {} programs, {}/{} child processes, {}/{} refusals; temporary directory removed: {} -> {}", T.units_passed,
+                     std::size(units), aot::format_name(kNativeExeFormat), T.runs_passed, T.runs, rej_passed, std::size(kRefusals), removed ? "yes" : "NO",
                      ok ? "PASS" : "FAIL"));
     out.add("format", jstr(aot::format_name(kNativeExeFormat)))
         .add("runtime", jstr("_start + __jot_cap_dispatch (jot_aot_exe_runtime.hpp): zero CRT / libc, zero external assembler / linker"))
-        .add("units", units_json.str())
+        .add("units", T.units.str())
         .add("units_total", jnum(uint64_t(std::size(units))))
-        .add("units_passed", jnum(uint64_t(units_passed)))
-        .add("runs_total", jnum(uint64_t(runs)))
-        .add("runs_passed", jnum(uint64_t(runs_passed)))
+        .add("units_passed", jnum(uint64_t(T.units_passed)))
+        .add("runs_total", jnum(uint64_t(T.runs)))
+        .add("runs_passed", jnum(uint64_t(T.runs_passed)))
         .add("refusals", rej_json.str())
+        .add("temp_dir_removed", jbool(removed))
+        .add("passed", jbool(ok));
+    return ok;
+}
+
+// The multi-file demo: cli_multi_greet.jots + cli_multi_lib.jots (@import), @const tables in the image's read-only data,
+// cap.args_count and cap.fs_write_exec, as one standalone executable.
+bool bench_phase_s2(const std::filesystem::path& examples, const std::function<void(const std::string&)>& line, JObj& out) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const fs::path tmp = bench_temp_dir("phase_s2");
+    if (!tmp.empty()) std::ofstream(tmp / "old.sh", std::ios::binary) << std::string(4096, 'x');  // longer than the script, mode 0644
+    const std::string said = "This script was written and made executable by jot.\n";
+    const std::string script = "#!/bin/sh\necho 'This script was written and made executable by jot.'\n";
+    const ExeUnit unit{"cli_multi_greet",
+                       {{"0 arguments", {}, 0, "Hello, world!\n"},
+                        {"1 argument", {"Ada Lovelace"}, 0, "Hello, Ada Lovelace!\n"},
+                        {"2 arguments", {"Ada", "greet.sh"}, 0, "Hello, Ada!\n", "greet.sh", script, true, said},
+                        {"2 arguments, existing file", {"Ada", "old.sh"}, 0, "Hello, Ada!\n", "old.sh", script, true, said},
+                        {"longest name", {std::string(64, 'n')}, 0, "Hello, " + std::string(64, 'n') + "!\n"},
+                        {"name too long", {std::string(65, 'n'), "never.sh"}, 1, "", "never.sh", std::nullopt},
+                        {"empty name", {""}, 1, ""},
+                        {"empty path", {"Ada", ""}, 3, "Hello, Ada!\n"},
+                        {"missing directory", {"Ada", "no such dir/x.sh"}, 4, "Hello, Ada!\n"}}};
+    ExeTotals T;
+    bench_exe_unit(examples, tmp, unit, line, T);
+
+    // the spliced IR, against the two files
+    size_t imports = 0, consts = 0, fns = 0, pool = 0, const_ops = 0;
+    bool merged = false;
+    std::string why;
+    const auto file = examples / (std::string(unit.name) + ".jots");
+    const auto whole = load_jots_with_imports(file);
+    const auto lib = load_jots_with_imports(examples / "cli_multi_lib.jots");
+    if (!whole || !lib) {
+        why = !whole ? whole.error().message : lib.error().message;
+    } else {
+        std::ifstream f(file, std::ios::binary);
+        const auto entry = parse_jots(std::string(std::istreambuf_iterator<char>(f), {}));
+        if (entry) imports = size_t(std::ranges::count_if(entry->directives, [](const Directive& d) { return d.name == "import"; }));
+        for (const Directive& d : whole->directives) {
+            consts += d.name == "const" ? 1 : 0;
+            fns += d.name == "fn" ? 1 : 0;
+        }
+        const auto p = build_const_pool(*whole);
+        if (p && *p) pool = (*p)->bytes.size();
+        const std::string text = format_jots(*whole);
+        for (const char* op : {"const.len(", "const.load<"}) {
+            for (size_t at = text.find(op); at != text.npos; at = text.find(op, at + 1)) ++const_ops;
+        }
+        const IrCheckResult unresolved = entry ? verify_ir(*entry) : IrCheckResult{};
+        merged = entry && imports == 1 && whole->find("import") == nullptr && whole->directives.size() == entry->directives.size() - 1 + lib->directives.size() &&
+                 verify_ir(*whole).ok && !unresolved.ok &&
+                 std::ranges::any_of(unresolved.diagnostics, [](const auto& d) { return d.code == "ir.unresolved_import"; });
+    }
+    line(std::format("   [ir]   {} @import -> self-contained IR: {} @const table(s), const_pool {} B, {} @fn, {} const.len / const.load; unresolved entry "
+                     "rejected  {}{}",
+                     imports, consts, pool, fns, const_ops, merged ? "PASS" : "FAIL", why.empty() ? "" : ": " + why));
+    if (!tmp.empty()) fs::remove_all(tmp, ec);
+    const bool removed = !tmp.empty() && !fs::exists(tmp, ec);
+#if defined(_WIN32)
+    constexpr const char* kMode = "n/a (Windows has no mode bits)";
+#else
+    constexpr const char* kMode = "0755 checked, script executed";
+#endif
+    const bool ok = T.units_passed == 1 && merged && removed;
+    line(std::format("   phase_s2: {} as {}: {}/{} child processes; cap.fs_write_exec mode: {}; temporary directory removed: {} -> {}", unit.name,
+                     aot::format_name(kNativeExeFormat), T.runs_passed, T.runs, kMode, removed ? "yes" : "NO", ok ? "PASS" : "FAIL"));
+    out.add("format", jstr(aot::format_name(kNativeExeFormat)))
+        .add("units", T.units.str())
+        .add("units_total", jnum(uint64_t(1)))
+        .add("units_passed", jnum(uint64_t(T.units_passed)))
+        .add("runs_total", jnum(uint64_t(T.runs)))
+        .add("runs_passed", jnum(uint64_t(T.runs_passed)))
+        .add("imports", jnum(uint64_t(imports)))
+        .add("const_tables", jnum(uint64_t(consts)))
+        .add("const_pool_bytes", jnum(uint64_t(pool)))
+        .add("functions", jnum(uint64_t(fns)))
+        .add("self_contained_ir", jbool(merged))
+        .add("fs_write_exec_mode", jstr(kMode))
         .add("temp_dir_removed", jbool(removed))
         .add("passed", jbool(ok));
     return ok;
@@ -7067,6 +7194,12 @@ int cmd_bench(const std::filesystem::path& examples, bool json) {
     say("== phase_s1  standalone {} programs (zero CRT / libc, zero external linker), run as child processes", aot::format_name(kNativeExeFormat));
     all_ok &= bench_phase_s1(examples, [&](const std::string& l) { say("{}", l); }, s1_json);
 
+    // ---------------- Phase S2: @import + @const + cap.args_count / cap.fs_write_exec in one standalone executable ----------------
+    JObj s2_json;
+    say("");
+    say("== phase_s2  multi-file standalone {}: @import, @const tables, cap.args_count, cap.fs_write_exec", aot::format_name(kNativeExeFormat));
+    all_ok &= bench_phase_s2(examples, [&](const std::string& l) { say("{}", l); }, s2_json);
+
     // ---------------- Phase 2: multi-core P-core topology (channel, gemm_f32_mt, spmv_csr_f32_mt) ----------
     JObj mc_json;
     bool mc_ok = true;
@@ -7652,6 +7785,7 @@ int cmd_bench(const std::filesystem::path& examples, bool json) {
                                  .str())
             .add("phase2_5", p25_json.str())
             .add("phase_s1", s1_json.str())
+            .add("phase_s2", s2_json.str())
             .add("result", jstr(all_ok ? "ALL CHECKS PASSED" : "CHECK FAILURES"));
         jot_io::println("{}", doc.str());
     }

@@ -83,10 +83,17 @@
 //     entry is the canonical 24-byte __jot_cap_gate, the final 64-byte-aligned span of the buffer, verified
 //     byte-for-byte (cap.gate_malformed) and admitted only for an I/O grant (cap.gate_forbidden). Each
 //     `call __jot_cap_gate` (E8 rel32) comes from a 16-byte-aligned spill frame, is immediately preceded by
-//     `mov ecx, <CapOpId 1..6>` (B9 id; no branch lands on the call: cap.missing_op_id) and names a granted
+//     `mov ecx, <CapOpId 1..8>` (B9 id; no branch lands on the call: cap.missing_op_id) and names a granted
 //     operation (cap.ungranted_op). The gate adds 8 + 40 = 48 B to the caller's worst-case stack.
 //   * granted_caps, used_caps, uses_cap_gate, cap_gate_offset, cap_slot_offset and uses_watchdog are bound
 //     into the certificate digest.
+//
+// Phase S2 (PHASE_S2_SPEC.md, same certificate schema):
+//   * The IR is self-contained: an unresolved @import is refused (ir.unresolved_import), so sha256_ir covers every file.
+//   * @const bytes <Name> = hex(..) tables (ir.const_invalid / ir.const_duplicate) are laid out by build_const_pool(); the
+//     pool is part of the contract MAC and is the only memory KernelCtx::const_pool may name. const.len / const.load<T>
+//     statements need an existing table of whole T elements (ir.const_op).
+//   * cap.args_count (op 7, args) and cap.fs_write_exec (op 8, fs_write); up to 512 functions per buffer.
 #pragma once
 
 #include "jot_ir.hpp"
@@ -205,6 +212,8 @@ struct IrContract {
     size_t bounds_witnesses = 0;         // proof.bounds(<idx> < <len>) witnesses in @wave
     // ---- Phase 2.4: @cap.grant(none | c1, c2, ...) capability lattice (CapBit mask, 0 = none) ----------
     uint32_t granted_caps = 0;
+    // ---- Phase S2: the @const tables (nullptr: none), the memory KernelCtx::const_pool must name -----------
+    std::shared_ptr<const ConstPool> const_pool;
     // Process-private authenticator (HMAC-SHA256 under a per-process random key) over every field
     // ffi_call_wave_generic trusts. Minted only by verify_ir() for a contract that passed; a copied
     // contract whose params / disjoint_pairs / ... were edited carries no valid contract_mac.
@@ -223,7 +232,7 @@ inline constexpr uint32_t kCallGraphMaxDepth = 16;       // abi.call_graph(max_d
 inline constexpr uint32_t kCallGraphMaxStack = 4096;     // abi.call_graph(max_stack_bytes=S): 1 <= S <= 4096
 inline constexpr uint32_t kFnStackBoundMax = 4096;       // @fn proof.stack_bound(B): 0 <= B <= 4096
 inline constexpr uint64_t kWhileMaxSteps = 16777216;     // wave.while proof.terminates(max_steps = <const>)
-inline constexpr size_t kMaxFunctionSpans = 64;          // functions per verified code buffer
+inline constexpr size_t kMaxFunctionSpans = 512;         // functions per verified code buffer
 
 // Alignment pad of a canonical frame with P pushes and `scratch` (a multiple of 8) scratch bytes: the
 // 0 or 8 bytes that make (8 + 8*P + 16*X + scratch + pad) % 16 == 0.
@@ -350,6 +359,23 @@ inline void absorb_contract(Sha256& h, const IrContract& c) {
     // Phase 2.4: the granted capability set.
     str("JOT-CONTRACT/2.4");
     h.update_u32(c.granted_caps);
+    // Phase S2: the @const table pool.
+    str("JOT-CONTRACT/S2");
+    h.update_u64(c.const_pool ? c.const_pool->tables.size() : 0);
+    if (c.const_pool) {
+        for (const ConstTable& t : c.const_pool->tables) {
+            str(t.name);
+            h.update_u32(t.offset);
+            h.update_u32(t.size);
+        }
+        h.update_u64(c.const_pool->bytes.size());
+        h.update(c.const_pool->bytes);
+    }
+}
+
+// The same immutable pool, or pools of equal content.
+inline bool same_const_pool(const IrContract& a, const IrContract& b) {
+    return a.const_pool == b.const_pool || (a.const_pool && b.const_pool && *a.const_pool == *b.const_pool);
 }
 
 // HMAC-SHA256(contract_key, absorb_contract(c)).
@@ -421,7 +447,7 @@ inline bool same_authenticated_fields(const IrContract& a, const IrContract& b) 
     }
     // Phase 2.3 / 2.4 fields (absorb_contract order).
     return a.arena_reqs == b.arena_reqs && a.borrow_reqs == b.borrow_reqs && a.pow2_params == b.pow2_params &&
-           a.granted_caps == b.granted_caps;
+           a.granted_caps == b.granted_caps && same_const_pool(a, b);
 }
 
 // Phase 2.2 naming alias (PHASE_2_2_SPEC): field-wise equality of the authenticated contract fields.
@@ -1134,8 +1160,9 @@ inline std::optional<std::pair<uint32_t, size_t>> cap_op_signature(std::string_v
     if (name == "clock_ns") return std::pair<uint32_t, size_t>{kCapClock, 0};
     if (name == "stdio_write" || name == "stdio_read") return std::pair<uint32_t, size_t>{kCapStdio, 2};
     if (name == "fs_read") return std::pair<uint32_t, size_t>{kCapFsRead, 4};
-    if (name == "fs_write") return std::pair<uint32_t, size_t>{kCapFsWrite, 4};
+    if (name == "fs_write" || name == "fs_write_exec") return std::pair<uint32_t, size_t>{kCapFsWrite, 4};
     if (name == "args_copy") return std::pair<uint32_t, size_t>{kCapArgs, 3};
+    if (name == "args_count") return std::pair<uint32_t, size_t>{kCapArgs, 0};
     if (name == "watchdog_poll") return std::pair<uint32_t, size_t>{kCapWatchdog, 0};
     return std::nullopt;
 }
@@ -1209,6 +1236,54 @@ inline void check_byte_ops(const std::vector<Stmt>& body, const std::vector<IrCo
     }
 }
 
+// Phase S2 table operations (the only statements that name an @const table):
+//   %n:u64 = const.len(<Name>)                T in {u8, u16, u32, u64}; %idx an SSA value, a parameter or a literal
+//   %v:<T> = const.load<T>(<Name>, %idx)      the table holds size / sizeof(T) >= 1 whole elements
+template <class Add>
+inline void check_const_ops(const std::vector<Stmt>& body, const ConstPool* pool, const std::vector<IrContract::IrParamSpec>& params,
+                            const std::string& where0, Add& add) {
+    for (const Stmt& s : body) {
+        const std::string_view h = s.head;
+        for (const std::string_view op : {std::string_view("const.len"), std::string_view("const.load")}) {
+            const size_t p = h.find(op);
+            if (p == std::string_view::npos) continue;
+            const std::string where = where0 + ": " + s.head;
+            const bool load = op == "const.load";
+            const size_t eq = h.find(" = ");
+            const auto c = eq != std::string_view::npos && eq + 3 == p ? parse_call(h.substr(p), true) : std::nullopt;
+            const std::string_view lhs = trim(h.substr(0, eq == std::string_view::npos ? 0 : eq));
+            const size_t colon = lhs.find(':');
+            const std::string_view name = trim(lhs.substr(0, colon));
+            const std::string_view type = colon == std::string_view::npos ? std::string_view() : trim(lhs.substr(colon + 1));
+            const auto st = parse_scalar(type);
+            const bool unsigned_int = st && (*st == ScalarTy::U8 || *st == ScalarTy::U16 || *st == ScalarTy::U32 || *st == ScalarTy::U64);
+            const bool shape = c && !s.has_block && name.size() >= 2 && name.front() == '%' && is_ident(name.substr(1), false) && unsigned_int &&
+                               (load ? c->name == std::format("const.load<{}>", type) && c->args.size() == 2
+                                     : c->name == "const.len" && type == "u64" && c->args.size() == 1);
+            if (!shape) {
+                add("ir.const_op", where, "expected '%n:u64 = const.len(<Name>)' or '%v:T = const.load<T>(<Name>, %idx)', T in {u8, u16, u32, u64}");
+                break;
+            }
+            const ConstTable* t = pool ? pool->find(trim(c->args[0])) : nullptr;
+            if (!t) {
+                add("ir.const_op", where, std::format("'{}' is not an @const table of this unit", c->args[0]));
+                break;
+            }
+            if (!load) continue;
+            if (t->elems(uint32_t(scalar_size(*st))) == 0) {
+                add("ir.const_op", where, std::format("table '{}' ({} B) does not hold whole {} elements", t->name, t->size, type));
+                break;
+            }
+            const std::string_view ix = trim(c->args[1]);
+            const bool ok = (ix.size() >= 2 && ix.front() == '%' && is_ident(ix.substr(1), false)) || parse_uint(ix) ||
+                            std::any_of(params.begin(), params.end(),
+                                        [&](const auto& q) { return q.name == ix && !q.is_region && q.scalar == ScalarTy::U64; });
+            if (!ok) add("ir.const_op", where, std::format("index '{}' must be an SSA value, a u64 parameter or a literal", ix));
+        }
+        if (!s.body.empty()) check_const_ops(s.body, pool, params, where0, add);
+    }
+}
+
 }  // namespace tcb_detail
 
 inline constexpr std::string_view kHostSiliconTarget = "x86_64.avx2_golden_cove";
@@ -1233,6 +1308,11 @@ inline IrCheckResult verify_ir(const UnitIR& ir) {
             continue;
         }
         axiom_seen = axiom_seen || d.name == "axiom";
+        if (d.name == "const") continue;  // Phase S2: checked by build_const_pool below
+        if (d.name == "import") {         // Phase S2: load_jots_with_imports splices every @import before verification
+            add("ir.unresolved_import", "@import " + d.header.substr(0, 48), "the IR must be self-contained: resolve every @import first");
+            continue;
+        }
         // Phase 2.2: optional @module <ModName> and zero or more @fn helpers (multi-function modules).
         if (d.name == "module" || d.name == "fn") continue;
         if (std::find(std::begin(kKnown), std::end(kKnown), d.name) == std::end(kKnown)) {
@@ -1245,14 +1325,22 @@ inline IrCheckResult verify_ir(const UnitIR& ir) {
         for (TypeDiagnostic& t : tc.diagnostics) add(std::move(t.code), std::move(t.where), std::move(t.message));
         res.contract.types = std::move(tc.registry);
     }
+    if (auto pool = build_const_pool(ir)) {  // Phase S2
+        res.contract.const_pool = std::move(*pool);
+    } else {
+        add(pool.error().code, pool.error().where, pool.error().message);
+    }
     for (auto name : kKnown) {
         const size_t n = ir.count(name);
         if (n == 0) add("ir.missing_directive", std::format("@{}", name), "required directive is missing");
         if (n > 1) add("ir.duplicate_directive", std::format("@{}", name), "directive must appear exactly once");
     }
     if (!is_module) {
-        if (ir.directives.empty() || ir.directives.front().name != "unit") {
-            add("ir.unit_first", "@unit", "@unit must be the first directive");
+        // Phase S2: declarations spliced from imported files (@const / @type) may precede @unit.
+        const auto first = std::find_if(ir.directives.begin(), ir.directives.end(),
+                                        [](const Directive& d) { return d.name != "const" && d.name != "type" && d.name != "import"; });
+        if (first == ir.directives.end() || first->name != "unit") {
+            add("ir.unit_first", "@unit", "@unit must be the first directive (only @const / @type declarations may precede it)");
         }
     } else {
         // Phase 2.2 module: @module first (exactly once), then @cap.grant / @type / @fn ... / @unit <entry>.
@@ -1851,6 +1939,7 @@ inline IrCheckResult verify_ir(const UnitIR& ir) {
         const auto axiom_bound = [&](std::string_view n) { return axiom_size_bound(ir, n); };
         check_body(check_body, w->body, Cf::Top, std::string("@wave"), true, axiom_u64, axiom_bound);
         check_byte_ops(w->body, res.contract.params, "@wave", add);
+        check_const_ops(w->body, res.contract.const_pool.get(), res.contract.params, "@wave", add);
         const IrContract& c = res.contract;
         if (c.wave_loops == 0 && c.while_loops == 0) add("ir.wave_loop_missing", "@wave", "no wave.loop / wave.for found");
         if (c.affine_bounds == 0 && (c.wave_loops > 0 || c.while_loops == 0)) add("ir.affine_missing", "@wave", "no proof.affine_bounds witness");
@@ -1953,7 +2042,19 @@ inline IrCheckResult verify_ir(const UnitIR& ir) {
             const auto fn_bound = [](std::string_view) { return std::optional<uint64_t>{}; };
             check_body(check_body, d.body, Cf::Top, where, false, fn_u64, fn_bound);
             check_byte_ops(d.body, f.params, where, add);
+            check_const_ops(d.body, res.contract.const_pool.get(), f.params, where, add);
             res.contract.fns.push_back(std::move(f));
+        }
+    }
+    if (res.contract.const_pool) {  // Phase S2: a table name is unique among tables, types, functions and @axiom parameters
+        for (const ConstTable& t : res.contract.const_pool->tables) {
+            const bool type = res.contract.types.is_composite(t.name) || parse_scalar(t.name).has_value();
+            const bool fn = std::any_of(res.contract.fns.begin(), res.contract.fns.end(), [&](const auto& f) { return f.name == t.name; });
+            const bool param = std::any_of(res.contract.params.begin(), res.contract.params.end(), [&](const auto& p) { return p.name == t.name; });
+            if (type || fn || param) {
+                add("ir.const_duplicate", "@const " + t.name,
+                    std::format("'{}' already names {}", t.name, type ? "a type" : fn ? "an @fn" : "an @axiom parameter"));
+            }
         }
     }
 
@@ -3939,7 +4040,7 @@ inline VerificationCertificate verify_x64_multi(std::span<const uint8_t> code, c
                 }
                 if (gate && j == gi) {
                     // Phase 2.4 capability site: `mov ecx, <CapOpId>` (exactly B9 id) immediately before the call,
-                    // no branch landing on the call (it would skip the mov), op id 1..6 granted by @cap.grant.
+                    // no branch landing on the call (it would skip the mov), op id 1..8 granted by @cap.grant.
                     const DecodedInst& c = fc.listing[k];
                     const bool mov_ok = k > 0 && fc.listing[k - 1].length == 5 && fc.listing[k - 1].offset + 5 == c.offset &&
                                         code[fc.listing[k - 1].offset] == 0xB9;
@@ -3954,7 +4055,7 @@ inline VerificationCertificate verify_x64_multi(std::span<const uint8_t> code, c
                         const uint32_t bit = required_cap_bit(op);
                         if (bit == kCapNone || (bit & kIoCapsMask) == 0 || (bit & pol.granted_caps) == 0) {
                             fadd("cap.ungranted_op", at(c.offset),
-                                 bit == kCapNone ? std::format("capability operation id {} is not a CapOpId (1..6)", op)
+                                 bit == kCapNone ? std::format("capability operation id {} is not a CapOpId (1..8)", op)
                                                  : std::format("cap.{} requires @cap.grant({}), the unit grants @cap.grant({})", cap_op_name(op),
                                                                cap_mask_text(bit), cap_mask_text(pol.granted_caps)));
                         } else {

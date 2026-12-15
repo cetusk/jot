@@ -469,6 +469,8 @@ inline std::optional<std::string> render_wave_op(std::string_view rhs, std::stri
     if (base == "const.f32" && n(1)) return a[0] + (a[0].find('.') != std::string::npos ? "f" : ".0f");
     if (base == "const.u64" && n(1)) return std::format("UINT64_C({})", a[0]);
     if (base == "const.bool" && n(1)) return a[0];
+    if (base == "const.len" && n(1)) return std::format("uint64_t{{sizeof({})}}", a[0]);
+    if (base == "const.load" && n(2)) return std::format("jot::const_load<{}>({}, {})", t, a[0], a[1]);
     if (base.starts_with("const.") && n(1)) return std::format("{}({})", t, a[0]);
     if (base == "struct.load_field" && n(3)) return std::format("{}[{}].{}", a[0], a[1], a[2]);
     if (base == "enum.tag" && n(2)) return std::format("std::to_underlying({}[{}].tag)", a[0], a[1]);
@@ -565,6 +567,8 @@ inline std::string cap_decl(std::string_view name) {
     if (name == "fs_read") return "uint64_t fs_read(const uint8_t* path, uint64_t path_len, uint8_t* out, uint64_t out_cap);  // file bytes (<= out_cap)";
     if (name == "fs_write") return "uint64_t fs_write(const uint8_t* path, uint64_t path_len, const uint8_t* data, uint64_t len);  // bytes written";
     if (name == "clock_ns") return "uint64_t clock_ns();                                                 // monotonic nanoseconds";
+    if (name == "fs_write_exec") return "uint64_t fs_write_exec(const uint8_t* path, uint64_t path_len, const uint8_t* data, uint64_t len);  // fs_write + mode 0755 (POSIX)";
+    if (name == "args_count") return "uint64_t args_count();                                               // number of user arguments";
     if (name == "args_copy") return "uint64_t args_copy(uint64_t idx, uint8_t* out, uint64_t out_cap);   // full length of argument idx";
     if (name == "watchdog_poll") return "bool watchdog_poll();                                            // *ctx->watchdog_flag != 0 (plain load)";
     return std::format("/* unknown cap.{} */", name);
@@ -623,6 +627,23 @@ inline std::string decompile(const UnitIR& ir) {
                                     cap_mask_text(bit), (granted & bit) ? "" : " (NOT GRANTED)"));
             }
             line(0, "}  // namespace cap");
+        }
+    }
+    // Phase S2 @const tables: one read-only pool behind KernelCtx::const_pool
+    if (const auto pool = build_const_pool(ir); pool && *pool) {
+        line(0, std::format("// ---- Phase S2: {} @const table(s), {} B read-only const_pool at [ctx+{}] (covered by the IR Merkle root) ----", (*pool)->tables.size(),
+                            (*pool)->bytes.size(), abi::kCtxConstPoolOffset));
+        line(0, "// jot::const_load<T>(Table, i): i < sizeof(Table) / sizeof(T) ? little-endian element i : 0 (no read out of range)");
+        for (const ConstTable& c : (*pool)->tables) {
+            constexpr uint32_t kShown = 16;
+            std::string bytes, text;
+            for (uint32_t i = 0; i < c.size && i < kShown; ++i) {
+                const uint8_t b = (*pool)->bytes[c.offset + i];
+                bytes += std::format("{}0x{:02x}", i ? ", " : "", b);
+                text += b >= 0x20 && b < 0x7F ? char(b) : '.';
+            }
+            line(0, std::format("alignas(8) static constexpr uint8_t {}[{}] = {{{}{}}};  // const_pool+{}  |{}{}|", c.name, c.size, bytes,
+                                c.size > kShown ? ", /* ... */" : "", c.offset, text, c.size > kShown ? "..." : ""));
         }
     }
     if (!ax) {
@@ -2077,7 +2098,7 @@ inline std::expected<ProjectionReport, std::string> project_unit(const UnitIR& i
         req(kCapFsRead, "fs_read: CapPolicy.fs_sandbox_root required (jot run --sandbox <dir>); relative paths only: no absolute / drive / UNC / "
                         "'..' / NUL / device names, canonical target strictly inside the root (symlinks resolved), path <= 4096 B");
         req(kCapFsWrite, "fs_write: CapPolicy.fs_sandbox_root required (jot run --sandbox <dir>); same path rules as fs_read, writes stay "
-                         "inside the root");
+                         "inside the root; cap.fs_write_exec also sets mode 0755 on POSIX");
         req(kCapClock, "clock: monotonic nanoseconds (steady clock); no wall-clock / timezone access");
         req(kCapArgs, "args: CapPolicy.cli_args (jot run --arg <val> ...); cap.args_copy copies at most out_cap bytes");
         if (m.granted & kIoCapsMask) {
