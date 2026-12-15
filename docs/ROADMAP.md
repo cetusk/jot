@@ -57,7 +57,10 @@ C++23 製 Stage 0 処理系から脱却し、**`jot` 自身で書かれた独立
   - マルチファイル `@import`（決定論的合成・単一 Merkle ルート）、`.rodata` 静的バイトテーブル `@const`（`const.len` / 境界安全 `const.load<T>`）、CLI 向け `cap.args_count`・実行権限付き出力 `cap.fs_write_exec`、`jot fmt`、`kMaxFunctionSpans` 上限引き上げ（64 → 512）（33/33 スイート・475/475 Windows・475/475 Linux レビューチェック全通過）
 - **Phase S3（完了）**：純粋 `.jots` 製 Stage 1 コンパイラ `jotc` ＆ 3 段不動点ブートストラップ — [PHASE_S3_SPEC.md](PHASE_S3_SPEC.md)
   - `stage1/`（全 9 モジュール・125 `@fn` の純粋 `.jots` コンパイラ）が Stage 0 検証（`JOT-CERT/6` + `JOT-HYBRID/8`）を通過し、`jot0 → jotc1 → jotc2 → jotc3` で **`SHA-256(jotc2) == SHA-256(jotc3)`** および Windows / Linux 間のクロス OS ビット完全一致を達成（34/34 スイート・563/563 Windows・563/563 Linux レビューチェック全通過）
-- **Phase S4（次）**：`jotc` への AVX2 / Opt-B 最適化移植 ＆ **真のセルフホスト対決ベンチマーク（Colab Xeon 上で `jotc` vs GCC / Clang / Rustc）**
+- **Phase S4（着手中）**：`jotc` への最適化・AVX2 移植 ＆ **真のセルフホスト対決ベンチマーク（Colab Xeon 上で `jotc2` vs GCC / Clang / Rustc）** — [PHASE_S4_SPEC.md](PHASE_S4_SPEC.md)
+  - **S4A-1**：`stage1/jotc` にレジスタ割当・SIB アドレッシング・LICM・比較分岐融合・ブランチレス `cmov`・`dll` / `elf-so` 共有ライブラリ出力を搭載し、7 つのスカラ／標準コンテナユニットを `jotc2` 自身でネイティブ出力（不動点維持）
+  - **S4A-2**：`stage1/jotc` に `f32`/`f64`・AVX2 SIMD（4 並列 FMA ツリー分割）・32B バイト SIMD を搭載し、数値計算＋標準ライブラリ計 13 ユニットを完全自己ホスト出力
+  - **S4B**：Colab Xeon 上に純粋 `.jots` 製 `jotc2` のみを持ち込み、GCC 13 / Clang / Rustc と同一条件で実機対決ベンチマーク
 
 ---
 
