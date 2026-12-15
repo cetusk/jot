@@ -7,8 +7,9 @@
 #   2. jotc1 compiles stage1/jotc.jots -> jotc2, jotc2 compiles it       -> jotc3; SHA-256(jotc2) == SHA-256(jotc3)
 #   3. jotc2 and jotc3 emit the Windows pe-exe of jotc: the same bytes; under WSL that jotc2.exe also runs as a Windows
 #      process and must reproduce both images byte for byte
-#   4. jotc2 and jotc3 compile seven pure units to shared libraries, .dll and .so each: the same bytes, also from the
-#      Windows process; the format follows from the output name; a unit with capabilities is refused (error 5)
+#   4. jotc2 and jotc3 compile the thirteen pure units (scalar, f32 / f64, AVX2) to shared libraries, .dll and .so each:
+#      the same bytes, also from the Windows process; the format follows from the output name; a unit with capabilities
+#      is refused (error 5)
 #   5. jotc2 compiles the CLI examples: stdout, written files, file modes and exit codes equal those of the executables
 #      Stage 0 builds from the same sources
 #
@@ -63,7 +64,8 @@ fi
 echo "[stage1] shared libraries of the pure units"
 mkdir "${TMP}/lib2" "${TMP}/lib3" "${TMP}/win"
 units=(examples/binary_search_u64 examples/fnv1a_hash_u8 stdlib/vec_push_filter_u64 stdlib/ringbuf_u64 stdlib/hashmap_u64
-    stdlib/sort_radix_u64 stdlib/sort_shell_u64)
+    stdlib/sort_radix_u64 stdlib/sort_shell_u64 examples/dot_f64 examples/norm_l2_f64 examples/axpy_f32 examples/dot_f32
+    examples/clamp_sum_f32 stdlib/str_utf8_search)
 [[ "${windows}" == identical ]] && (cd "${ROOT}" && cp --parents "${units[@]/%/.jots}" "${TMP}")
 for u in "${units[@]}"; do
     b="${u##*/}"

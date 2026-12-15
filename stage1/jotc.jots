@@ -68,11 +68,12 @@
         %n:u64 = call.direct(path_out, Work, Src, Path, %file)
         %n_1:u64 = bit.and(%n, 4095)
         %room_t:u64 = load.scalar<u64>(Work, 5)
-        %room_t_1:u64 = isub(524272, %room_t)
+        %room_t_1:u64 = isub(%room_t, 16)
         %room:u64 = bit.and(%room_t_1, 524287)
-        %got:u64 = cap.fs_read(Path, %n_1, Out, %room)
-        call.direct(file_loaded, Work, Src, Out, %got)
+        %got:u64 = cap.fs_read(Path, %n_1, Src, %room)
+        call.direct(file_loaded, Work, Src, %got)
       }
+      call.direct(template_text, Work, Src)
       %count:u64 = call.direct(begin_segment, Work)
       wave.for %i = 0 to %count step 1 unroll(1) {
         proof.terminates(steps = %count)
@@ -80,6 +81,10 @@
         call.direct(source_step, Work, Src, Out, %i)
       }
       %before:u64 = load.scalar<u64>(Work, 1)
+      %tree:bool = cmp.eq(%before, 4)
+      wave.if (%tree) {
+        call.direct(root_step, Work, Src, Out)
+      }
       call.direct(end_segment, Work)
       %after:u64 = load.scalar<u64>(Work, 1)
       %loaded_t:bool = cmp.eq(%before, 1)
@@ -102,7 +107,7 @@
       }
     }
     %t:u64 = load.scalar<u64>(Work, 1)
-    %t_1:bool = cmp.eq(%t, 4)
+    %t_1:bool = cmp.eq(%t, 5)
     %k7:u64 = const.u64(7)
     call.direct(need, Work, %t_1, %k7)
     %c_3:u64 = load.scalar<u64>(Work, 0)

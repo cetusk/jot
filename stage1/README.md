@@ -1,8 +1,8 @@
 # `stage1/` — `jotc`, the self-hosted `jot` compiler
 
 `jotc` is written entirely in canonical `.jots` and compiles the Stage 1 subset of `.jots` (docs/PHASE_S3_SPEC.md §3,
-docs/PHASE_S4_SPEC.md §1) to standalone native executables and shared libraries, without any C++ / libc / assembler /
-linker. It optimizes scalar code and compiles itself to a fixed point.
+docs/PHASE_S4_SPEC.md §1–§2) to standalone native executables and shared libraries, without any C++ / libc / assembler /
+linker. It optimizes scalar, floating-point and AVX2 code and compiles itself to a fixed point.
 
 ```
 jotc <input.jots> <output> [pe-exe|elf-exe|dll|elf-so]
@@ -36,12 +36,14 @@ Canonical `.jots` has no comments, so this file documents the parts that are not
 | `jotc.jots` | Entry: CLI, the pass driver, error exit |
 | `layout.jots` | `Work` / `Src` / `Out` / `Path` access, first-error latch (`need`, `fail`), little-endian output |
 | `lexer.jots` | `CHAR_CLASS`, `KEYWORDS`, tokens, symbol table (64-bit FNV-1a, a collision is an error) |
-| `imports.jots` | `@import` depth-first search, file loading, pass segments, output format |
-| `parser.jots` | Directives: grants, `@const` tables, `@type struct`, `@fn` signatures, entry regions and capacities, region extents (`extent_code`) |
-| `codegen_x64.jots` | Statement table (`OP_*`), statements to IR (`op_*`, `gen_*`), IR (`ir_*`), optimizer and register allocation (`cg_*`, `live_*`, `color_*`), x86-64 encoder (`e_*`, `pm_*`) |
+| `imports.jots` | `@import` depth-first search, loading one file at a time, pass segments, output format |
+| `parser.jots` | Directives: grants, `@const` tables, `@type struct`, `@fn` signatures, entry regions and capacities, region extents (`extent_code`), `fp.mode`, `uop.template` |
+| `codegen_x64.jots` | Statement table (`OP_*`), statements to IR (`op_*`, `gen_*`), decimal literals (`big_*`), IR (`ir_*`), loop transformations (`loop_hoist`, `split_*`, `unroll_loop`) |
 | `sha256.jots` | SHA-256 for the sources, the IR root and the provenance record |
-| `runtime_x64.jots` | Machine code of `_start` and `__jot_cap_dispatch` for both systems, with fixups |
+| `runtime_x64.jots` | Machine code of `_start` and `__jot_cap_dispatch` for both systems, with fixups; and the back end: last passes over the IR and register allocation (`cg_*`, `live_*`, `color_*`), x86-64 and VEX encoder (`e_*`, `x_*`, `pm_*`) |
 | `emit_exe.jots` | Linking, core safety check, PE32+ / ELF64 executables and shared libraries, IR root, provenance record, status line |
+
+The tests pin these nine files and their order, so the back end shares a file with the runtime instead of having its own.
 
 ## Passes
 
@@ -51,12 +53,19 @@ The entry runs at most 512 segments; a segment reads (the rest of) one file line
 1. Follow `@import` (a segment stops at an import and resumes after it). `ORDER` is the depth-first post-order.
 2. Declarations of every file in `ORDER`.
 3. Code of every `@fn` and of the `@wave`, one function at a time.
-4. Done: patch calls, check the code, emit the image.
+4. Libraries only: the IR root, from the text of every file.
+5. Done: patch calls, check the code, emit the image.
 
-A file is hashed when it is read, and `Src` keeps it without the indentation of its lines.
+`Src` holds the text of one file. `end_segment` names the file of the next segment in `Work[38]`, and the entry loads it unless
+it is the one in `Src` already. So the size of a program is bounded per file, not in total. The first time, a file is hashed
+(SHA-256) for the record and for the check of the output path; every later time its length and a 64-bit checksum
+(`text_mark`) have to be the same, or it is error 2. What outlives a segment is copied out of the text: the spelling of every
+new symbol to the space below `Src[454656]`, and the bytes of the `@const` tables to `Out`, where they stay at the end of the
+space for code until the code is complete (`hold_pool`, `emit_pool`).
 
-Operands are checked by table: `OP_TYPES` holds the allowed result types of each keyword in its low 16 bits and the allowed
-types of the first operand in the high 16 (bit *t* for type *t*). A value is visible from the line after its definition to
+Operands are checked by table: `OP_TYPES` holds the allowed result types of each keyword in its low 32 bits and the allowed
+types of the first operand in the high 32 (bit *t* for type *t*). `fold_types` makes one token of `v<8, f32>`, `mask<8>` and
+the `<8>` of a vector operation before a line is read. A value is visible from the line after its definition to
 the end of its block: `leave_scope` hides the slots a block defined (bit 8 of the type word) and `mark_slots` hides the
 results of an `if`, `switch` or loop until it closes. Region extents are 32-bit codes, so the extents at a call can be
 compared without evaluating anything: a literal, `2^31 | symbol` for the entry capacity, or `3 << 30 | parameter` for a
@@ -69,7 +78,8 @@ The statements of a function become nodes of a linear IR as they are read; its c
 
 A node is one word in each of four arrays: the operation (bits 0–7), a condition, extension or type (8–11), a 32-bit flag or
 scale (12–15) and up to four operands of 12 bits; an immediate; the links of the list (a constant is in no list); uses,
-virtual register, loop depth, the number of bits the value can need, and its block.
+virtual register, loop depth, the number of bits the value can need, and its block. Values of type 10 (`f32`), 11 (`f64`), 12
+(eight lanes) and 13 (four lanes) live in `xmm` / `ymm` registers, everything else in general registers.
 
 1. While reading, `ir_op` folds constants, simplifies, decides comparisons by the widths of the operands and numbers values:
    an equal value in a block that is still open is reused. Loads are numbered with a memory epoch, which every store, call,
@@ -81,36 +91,61 @@ virtual register, loop depth, the number of bits the value can need, and its blo
    straight-line function of up to 21 nodes is expanded in place (`cg_record`, `ir_inline`).
 3. At the end of the function, unused nodes are removed (`cg_uses`), comparisons that only branches and selects read stay in
    the flags (`cg_fuse`), and constants that no immediate can hold get a register in front of the outermost loop without
-   calls (`keep_const`).
+   calls (`keep_const`). A load that one floating-point operation reads becomes its
+   memory operand, unless something in between can write memory (`load_fuse`).
 4. One backward walk computes liveness and interference (`cg_live`; a use weighs 8 per loop level), copies are coalesced
    from the inside out (`cg_merge`), and the values are colored in order. A value that finds no free register takes one from
-   cheaper values or lives in the frame (`cg_color`). A call clobbers what its callee really uses.
+   cheaper values or lives in the frame (`cg_color`). A call clobbers what its callee really uses. Both register classes go
+   through the same walk; only values of one class interfere.
 5. The encoder runs twice, first to measure the distances of the jumps, then to use the short forms. Moves at loop edges,
-   arms and calls are parallel (`pm_run`), with `r10` and `r11` as scratch registers.
+   arms and calls are parallel (`pm_run`), with `r10` and `r11` as scratch registers, and `xmm4` and `xmm5` for the other class.
 
 | | Executables | Libraries |
 | :--- | :--- | :--- |
 | Entry arguments | `KernelCtx`, pointer in `r9` | Win64 / System V: registers, then the stack |
-| `@fn` arguments and result | `rcx rdx r8 r9`, `rax` | the same |
-| Saved by the callee | `rbx rsi rdi r12 r13 r14 r15` | `rbx rbp r12 r13 r14 r15`, for `dll` also `rsi rdi` |
+| `@fn` arguments and result | `rcx rdx r8 r9`, `rax`; argument *k* of a floating-point or vector type in `xmm`*k*, such a result in `xmm0` | the same |
+| Saved by the callee | `rbx rsi rdi r12 r13 r14 r15` | `rbx rbp r12 r13 r14 r15`, for `dll` also `rsi rdi` and, by the entry, `xmm6`–`xmm15` |
 | Context | `r12 = &KernelCtx`, `r13 = const_pool`, if needed | `r12 = const_pool`, if needed |
 | Frame | `rbp`; saved registers and spilled values at `[rbp - 24 - 8k]` | pushes and `sub rsp`; nothing in a leaf that needs nothing |
 | Shifts by a variable | `cl` | `shlx` `shrx` `sarx` (BMI2, as in the code of Stage 0) |
+
+### Floating point and vectors
+
+Every floating-point and vector instruction is VEX encoded (`e_vex`); a function that touches a `ymm` register ends with
+`vzeroupper`. Without `fp.mode(bounded_reassoc)` the results are the ones of Stage 0, bit for bit up to the payload of a NaN:
+
+* Comparisons are ordered. `ucomis` sets one usable condition for `>` and `>=` only, so `<` and `<=` swap their operands, and
+  `==` is `a >= b and b >= a` (`gen_fcmp`). `fmin(a, b)` and `fmax(a, b)` are the instructions: `b` if one is a NaN.
+* `const.f32` / `const.f64` read a decimal literal exactly, with 96 digits of 32 bits, and round once, to even.
+* `mask.lt_*` compares lanes as signed numbers, so the count is clamped to 2^31 - 1 first. `iota` is a load from 32 bytes that
+  `hold_pool` puts behind the `@const` tables (`JotRodata` in the code of Stage 0).
+* `load.masked` / `store.masked` are `vmaskmov`: lanes that are off are not accessed. `align=32` becomes `vmovaps` / `vmovapd`,
+  which fault on other addresses, so it needs the `req proof.align(R, 32)` of that parameter in the `@axiom` and is refused in an `@fn`.
+
+Under `bounded_reassoc`, `unroll(U)` also splits sums (`split_table`): a loop variable that is only added to, by `fadd` or the
+addend of `ffma`, gets `U` partial sums, one per copy of the body, which are added in pairs behind the loop. With `unroll(4)` that
+is the four `ymm` accumulators of Stage 0. The extra ones start at -0.0, which changes no value, not even -0.0, or at +0.0 when the sum
+itself starts there. The remainder loop and the masked tail go on with the combined sum.
+
+`uop.template(dot_f32.fma4x8.masked_tail)` stands for code that is written in C++ in Stage 0. Here it is the text `DOT_BODY`, which
+pass 3 reads in place of the entry file. The template replaces one specific `@wave`; a fingerprint over its tokens (`wave_mark`)
+refuses every other one with error 6.
 
 ## `Work` (64-bit word indices)
 
 | Words | Contents |
 | :--- | :--- |
-| 0–72 | State: 0 error, 1 pass, 2 file, 3 files, 4 import depth, 5 source top, 6 output position, 8–13 lexer, 14 token cursor, 15/16 section and depth, 17 scope epoch, 18 slots, 19 block depth, 21 function, 24–27 operand, 28–31 counts of functions, constants, pool bytes, fixups, 32 capabilities, 33 format (0 `pe-exe`, 1 `elf-exe`, 2 `dll`, 3 `elf-so`), 49 the literal has a minus sign, 50–54 text layout, 58 directives seen, 59 top of the case values, 60 symbol of the last operand, 65 thunk of a library |
+| 0–72 | State: 0 error, 1 pass, 2 file, 3 files, 4 import depth, 5 source top, 6 output position, 8–13 lexer, 14 token cursor, 15/16 section and depth, 17 scope epoch, 18 slots, 19 block depth, 21 function, 24–27 operand, 28–31 counts of functions, constants, pool bytes, fixups, 32 capabilities, 33 format (0 `pe-exe`, 1 `elf-exe`, 2 `dll`, 3 `elf-so`), 49 the literal has a minus sign, 50–54 text layout, 58 directives seen, 59 top of the case values, 60 symbol of the last operand, 64 length of the text in `Src`, 65 thunk of a library, 73 what a vector operation has between `<` and `>`, 74 its `align`, 75 `bounded_reassoc`, 76/77 the unit uses `iota` / where its lanes are, 78/79 fingerprint of the `@wave` and state of the template |
 | 80–95 | Extent codes of the arguments of a call |
 | 96, 112 | IR values of the operands; initial value and variable of the loop-carried values |
+| 128–133, 181–191 | Code generator, `xmm` class: 128 class of a parallel copy, 129 volatile, 130 lost in calls, 131 classes with spilled values, 132 saved by the entry, 133 entry parameters with `proof.align`; 181 spilled, 182 used, 183 allocatable, 184–191 places of the parameters |
 | 144–180 | Code generator: 144 nodes, 145 insertion point, 146/147 memory epoch, 148 loop depth, 149/150 block, 151 calls, 152 size of the code before optimization, 153 result of the statement, 154/155 value numbering, 156 what the function needs, 157 virtual registers, 158–161 used, spilled, allocatable and saved registers, 162–164 encoder pass, labels, jumps, 166 inline records, 168 what the flags hold, 170 volatile registers, 176–179 memory operand, 180 a function is ready |
 | 192, 256, 320 | Open blocks (bit set); moves of a parallel copy; values the arms yield |
 | 352, 358, 364/365 | `@type struct`: sizes, field counts, current one and their number |
-| 384, 400 | Cost of evicting each register; constants that have a register |
+| 384, 400 | Cost of evicting each register; constants that have a register, and while a line is read the digits of a decimal literal (400–495) |
 | 512 | Tokens: `kind \| offset << 8 \| length << 40`, value |
 | 1024 | Open blocks (8 words): kind, first result slot, results, first loop slot, top, exit and end patch positions (word 3 of other blocks: first slot of the scope; of a `switch`: its first case value), auxiliary |
-| 1536 | Files (8 words): start, length, resume point, state, path length, directory length, size on disk, importer |
+| 1536 | Files (8 words): checksum, length, resume point, state, path length, directory length, size on disk, importer |
 | 2080, 2176 | `ORDER`; `@const` tables (4 words): pool offset, bytes, hex position |
 | 3200, 3328 | Parameters (4 words): name, type, extent, `max_bytes`; entry provisioning |
 | 3360, 3392, 3456, 3520 | Loop-carried types; header values (3432–3450 of a library: digest, IR root, record); read-only block; slots: `IR value << 16 \| type` (bit 8: out of scope) |
@@ -123,23 +158,24 @@ virtual register, loop depth, the number of bits the value can need, and its blo
 | 53248, 55296, 57344, 59392 | IR of the current function: operation, immediate, links, attributes (2048 nodes) |
 | 61440 | Interference matrix, 512 × 512 bits; then the pending jumps |
 
-`Src` holds the paths (1 KiB per file) followed by the sources; `Out` the image, and file data while it is being read. The
-last 64 KiB of `Out` are the other tables of the code generator during pass 3 (57344 value numbering, 58368 live sets,
-59392 map of a cloned body and label positions, 61440 weights and register masks, 61952 colors, 62976 inline records, 65024
-open blocks) and the byte string under the IR root afterwards.
-Types are 1 `bool`, 2–5 `u8`–`u64`, 6–9 `i8`–`i64`, 10 `void`; regions add 16 (`region`) or 32 (`region_mut`).
+`Src` (bytes): the text of one file at 0, the spellings of the symbols growing down from 454656, the paths (1 KiB per file)
+from there. `Out` holds the image. Its last 64 KiB are the other tables of the code generator during pass 3 (words: 57344
+value numbering, 58368 live sets or the partial sums of a loop, 59392 map of a cloned body and label positions, 61440 weights
+and register masks, 61952 colors, 62976 inline records, 65024 open blocks) and the byte string under the IR root afterwards.
+Types are 1 `bool`, 2–5 `u8`–`u64`, 6–9 `i8`–`i64`, 10 `void`, 11 `f32`, 12 `f64`, 13 `v<8, f32>`, 14 `v<4, f64>`, 15 `v<8, u32>`,
+16 `v<4, u64>`, 17 `mask<8>`, 18 `mask<4>`, 24–29 structs; regions add 64 (`region`) or 128 (`region_mut`).
 
 ## Shared libraries
 
 A pure unit (`@cap.grant(none)`) with up to seven parameters becomes a library that exports `jot_<unit>` (Win64 C ABI in a
-`dll`, System V C ABI in an `elf-so`; `region` and `region_mut` are pointers, lengths are not checked), and the 32-byte
+`dll`, System V C ABI in an `elf-so`, `f32` and `f64` included; `region` and `region_mut` are pointers, lengths are not checked), and the 32-byte
 objects `jot_<unit>_cert_digest` and `jot_<unit>_ir_root`. It imports nothing.
 
 * `dll`: `.text` (a `DllMain` that returns 1, then the code), `.rdata` (digest, IR root, constant pool, export directory,
   an empty relocation block), `.jotcert` (the record). The image is position independent, `DYNAMIC_BASE` and `NX_COMPAT`.
 * `elf-so`: headers, `.text`, read-only data with `.hash` `.dynsym` `.dynstr` `.note.jot.cert`, and `.dynamic`; the soname is
   `lib<unit>.so`. No relocations, no writable and executable page.
-* A unit with `@const` tables enters through a thunk `lea r10, [rip + pool]; jmp body`, the only RIP-relative instruction.
+* A unit with `@const` tables or `iota` enters through a thunk `lea r10, [rip + pool]; jmp body`, the only RIP-relative instruction.
 
 The IR root is the one Stage 0 gives the unit (`ir::merkle_root` in `src/jot_ir.hpp`): a SHA-256 tree over the lines of the
 canonical text, with the imported files behind the leading `@module` / `@cap.grant` lines. The certificate digest is the
@@ -172,8 +208,10 @@ value)` at 48 and 176, zero words at 304, the constant pool at 320.
 
 The core safety check decodes the emitted user code twice: every instruction must be on the whitelist `X64_DECODE` (which
 has no `syscall`, `int`, indirect branch or RIP-relative form), and every branch must land on an instruction boundary or on
-`__jot_cap_gate`. `shlx`, `shrx` and `sarx`, the only VEX instructions, are accepted in libraries. `DllMain` and the thunk are
-constants of the linker and outside the checked range.
+`__jot_cap_gate`. `VEX_DECODE` is the list for the three VEX opcode maps, with the prefixes each opcode may have: the moves,
+arithmetic, FMA, compares, conversions, broadcasts and byte operations above, `shlx` / `shrx` / `sarx` and `vzeroupper`. EVEX, XOP,
+gathers, `vzeroall`, `vldmxcsr` and RIP-relative operands are not on it. `DllMain` and the thunk are constants of the linker and
+outside the checked range.
 
 ## Errors
 
@@ -182,11 +220,14 @@ constants of the linker and outside the checked range.
 | Code | Meaning |
 | :--- | :--- |
 | 1 | Usage (prints the usage line), or an unknown format |
-| 2 | A source file cannot be read, or an empty / overlong path |
+| 2 | A source file cannot be read or changes during the compilation, or an empty / overlong path |
 | 3 | Import error: bad path, cycle, more than 32 levels or 64 files, a directive not allowed in an imported file |
 | 4 | Lexical or syntax error |
-| 5 | Semantic error: names, scopes, types, literal ranges, arity, region lengths, results, capabilities (any, in a library), more than seven parameters, recursion or call depth over 16 |
+| 5 | Semantic error: names, scopes, types, literal ranges, arity, region lengths, results, capabilities (any, in a library), more than seven parameters, an `f32` / `f64` result of an executable, a decimal literal that overflows or becomes 0, `align=32` without `proof.align`, recursion or call depth over 16 |
 | 6 | Construct outside the Stage 1 subset |
-| 7 | Capacity: about 440 KiB of source without indentation, 448 KiB of code, 512 KiB of image, 511 functions, 7168 distinct symbols, 254 tokens per line, 256 KiB of tables, 6 structs of 16 fields; per function 480 slots, 2038 IR nodes, 1022 labels (a `switch` case is one or two nodes and a label or two), 512 virtual registers, 62 nested blocks |
+| 7 | Capacity: about 440 KiB per source file (less the spellings of all symbols), 448 KiB of code and tables, 512 KiB of image, 511 functions, 7168 distinct symbols, 254 tokens per line, 256 KiB of tables, 6 structs of 16 fields; per function 480 slots, 2038 IR nodes, 1022 labels (a `switch` case is one or two nodes and a label or two), 512 virtual registers, 62 nested blocks, 3840 bytes of frame in a library; a loop of a `bounded_reassoc` unit whose sums have to be split and whose copies do not fit |
 | 8 | Core safety check |
 | 9 | The output cannot be written, or it is one of the source files |
+
+Narrower than Stage 0: an `@fn` has at most four parameters, whatever their types; decimal literals have at most 64 characters, and
+`inf` and `nan` are no literals (`bitcast.u32_f32` / `bitcast.u64_f64` make them).
