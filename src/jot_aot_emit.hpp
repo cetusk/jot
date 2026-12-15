@@ -8,6 +8,11 @@
 //   Format::ElfObj   Linux ELF64 ET_REL .o                  (EM_X86_64 or EM_AARCH64)         -> gcc / clang / ld
 //   Format::ElfSo    Linux ELF64 ET_DYN .so                 (EM_X86_64, dlopen + dlsym)       -> no linker at all
 //
+// and, Phase S1, one verified x86-64 unit (pure or @cap.grant(...)) into a complete program:
+//
+//   Format::PeExe    Windows x86-64 PE32+ console .exe      (kernel32.dll imports only)       -> run it
+//   Format::ElfExe   Linux static ELF64 ET_EXEC             (raw syscalls, no PT_INTERP)      -> run it
+//
 // plus emit_c_header() (C23 / C++23) and emit_rust_ffi() (Rust 2024 `unsafe extern "C"`) bindings whose @type layouts
 // are re-derived from parse_and_verify_types() and pinned with static assertions on size, alignment and every offset.
 //
@@ -45,18 +50,29 @@
 // Verified ARM64 units are AAPCS64 leaves (x0..x7 integer / pointer, s0..s7 / d0..d7 floating point, in @axiom order with
 // independent counters), so jot_<unit> IS the 64-byte aligned verified code: no thunk, no relocation.
 //
+// ---- standalone executables (PeExe, ElfExe; docs/PHASE_S1_SPEC.md) -------------------------------------------------
+// .text = _start + [__jot_cap_dispatch] + the byte-identical verified body; jot_aot_exe_runtime.hpp assembles the first two.
+// No caller supplies arguments, so make_exe_plan() accepts only units whose every @axiom parameter _start can provide:
+// region_mut<T, K> of constant length, and region_mut<T, Cap> + Cap:u64 under req arena.reserve_va(R, max_bytes = B, ..)
+// (Cap = B / sizeof(T)). Each `req` of the @axiom must hold for those values; an unknown one is refused. The only bytes
+// of the verified code that differ in the image are the 8-byte __jot_cap_gate slot: the address of __jot_cap_dispatch
+// (PeExe: one IMAGE_REL_BASED_DIR64 relocation). Library formats and FFI headers stay pure-unit only.
+//
 // ---- provenance ----------------------------------------------------------------------------------------------------
 // Every artifact embeds a deterministic ASCII record (".jotcert" on PE / COFF, SHT_NOTE ".note.jot.cert" owner "JOT"
 // on ELF) carrying the schemas, unit, symbol, arch, format, ir_root, sha256_code, cert_digest, code size and the record's
 // own SHA-256, and exports the 32-byte digests as jot_<unit>_cert_digest / jot_<unit>_ir_root. The emitter refuses an
-// unverified unit (aot.unverified_unit), any @cap.grant capability (aot.requires_pure_unit) and code whose SHA-256 is
-// not the certified sha256_code (aot.code_digest_mismatch). Output is a pure function of the input (zero timestamps).
+// unverified unit (aot.unverified_unit), any @cap.grant capability in a library format (aot.requires_pure_unit) and code
+// whose SHA-256 is not the certified sha256_code (aot.code_digest_mismatch). Output is a pure function of the input (zero
+// timestamps). The record of an executable also names its granted_caps.
 #pragma once
 
+#include "jot_aot_exe_runtime.hpp"
 #include "jot_tcb.hpp"
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -72,7 +88,7 @@
 
 namespace jot::aot {
 
-enum class Format : uint8_t { CoffObj, PeDll, ElfObj, ElfSo };
+enum class Format : uint8_t { CoffObj, PeDll, ElfObj, ElfSo, PeExe, ElfExe };
 enum class Arch : uint8_t { X86_64, Arm64 };
 
 inline constexpr const char* format_name(Format f) noexcept {
@@ -81,13 +97,17 @@ inline constexpr const char* format_name(Format f) noexcept {
         case Format::PeDll: return "dll";
         case Format::ElfObj: return "elf-obj";
         case Format::ElfSo: return "elf-so";
+        case Format::PeExe: return "pe-exe";
+        case Format::ElfExe: return "elf-exe";
     }
     return "?";
 }
+// A standalone program (Phase S1), not a library artifact.
+inline constexpr bool is_exe(Format f) noexcept { return f == Format::PeExe || f == Format::ElfExe; }
 inline constexpr const char* arch_name(Arch a) noexcept { return a == Arch::Arm64 ? "arm64" : "x86_64"; }
 
 inline std::optional<Format> parse_format(std::string_view s) noexcept {
-    for (Format f : {Format::CoffObj, Format::PeDll, Format::ElfObj, Format::ElfSo}) {
+    for (Format f : {Format::CoffObj, Format::PeDll, Format::ElfObj, Format::ElfSo, Format::PeExe, Format::ElfExe}) {
         if (s == format_name(f)) return f;
     }
     return std::nullopt;
@@ -112,6 +132,9 @@ struct EmitInput {
     std::string cert_schema;           // e.g. "JOT-CERT/6" or "JOT-ARM64-TCB/1"
     std::string hybrid_schema;         // optional, e.g. "JOT-HYBRID/8"
     bool verified = false;             // the caller's verdict: every required verifier passed for exactly these bytes
+    // Phase S1 (executables only): the certificate's __jot_cap_gate facts, re-checked against `code`
+    bool uses_cap_gate = false;        // `code` ends with the canonical 24-byte gate
+    size_t cap_slot_offset = 0;        // offset of its 8-byte (zero) slot: code.size() - 8
 };
 
 struct EmitResult {
@@ -253,7 +276,8 @@ inline std::expected<void, std::string> check_schemas(const EmitInput& in) {
     return {};
 }
 
-inline std::expected<Plan, std::string> make_plan(const EmitInput& in) {
+// `exe`: the checks make_exe_plan() shares; it allows capabilities and names its own ABI refusals.
+inline std::expected<Plan, std::string> make_plan(const EmitInput& in, bool exe = false) {
     if (in.arch != Arch::X86_64 && in.arch != Arch::Arm64) {
         return err("aot.bad_arch", "architecture value {} is neither x86_64 nor arm64", unsigned(in.arch));
     }
@@ -273,7 +297,7 @@ inline std::expected<Plan, std::string> make_plan(const EmitInput& in) {
     Plan P;
     P.contract = std::move(fresh.contract);
     const IrContract& c = P.contract;
-    if (c.granted_caps != 0) {
+    if (!exe && c.granted_caps != 0) {
         return err("aot.requires_pure_unit", "'{}' is @cap.grant({}): standalone AOT artifacts carry pure @cap.grant(none) units only",
                    in.unit_name, cap_mask_text(c.granted_caps));
     }
@@ -315,7 +339,7 @@ inline std::expected<Plan, std::string> make_plan(const EmitInput& in) {
         P.ret_void = false;
         P.ret = *r;
     } else {
-        return err("aot.unsupported_abi", "result type '{}' is neither void nor a scalar", c.ret_type);
+        return err(exe ? "aot.exe_bad_return_type" : "aot.unsupported_abi", "result type '{}' is neither void nor a scalar", c.ret_type);
     }
     std::set<std::string> names;
     for (const auto& p : c.params) {
@@ -326,8 +350,8 @@ inline std::expected<Plan, std::string> make_plan(const EmitInput& in) {
         q.in_gpr = p.in_gpr;
         if (p.is_region) {
             if (p.is_sealed || p.is_index) {
-                return err("aot.unsupported_abi", "'{}' is a sealed index region: it is only entered through the host's sealed-matrix gate",
-                           p.name);
+                return err(exe ? "aot.exe_requires_self_provisioned_params" : "aot.unsupported_abi",
+                           "'{}' is a sealed index region: it is only entered through the host's sealed-matrix gate", p.name);
             }
             q.is_region = true;
             q.is_mut = p.is_mut;
@@ -369,6 +393,149 @@ inline std::expected<Plan, std::string> make_plan(const EmitInput& in) {
         if (ni > 8 || nf > 8) return err("aot.unsupported_abi", "AAPCS64 register arguments exhausted ({} integer, {} FP)", ni, nf);
     }
     return P;
+}
+
+// ---- Phase S1: the standalone entry contract (PHASE_S1_SPEC section 2) ------------------------------------------------
+inline constexpr uint64_t kMaxRegionBytes = uint64_t(1) << 30;
+inline constexpr std::string_view kSelfProvisioned = "aot.exe_requires_self_provisioned_params";
+using Capacities = std::map<std::string, uint64_t, std::less<>>;  // capacity parameter -> the value _start gives it
+
+struct ExePlan {
+    Plan plan;
+    exe::ExeConfig cfg;
+};
+
+// Every `req` of the @axiom must hold for what _start provides: page-aligned, zeroed, pairwise disjoint and exclusively
+// owned regions, and the scalar values in `caps`. verify_ir() lets an unknown requirement through, the plan does not.
+inline std::expected<void, std::string> check_exe_reqs(const UnitIR& ir, const Capacities& caps) {
+    const Directive* ax = ir.find("axiom");
+    if (ax == nullptr) return err("aot.unverified_ir", "no @axiom");
+    const auto value = [&](std::string_view e) -> std::optional<uint64_t> {
+        e = tcb_detail::trim(e);
+        if (const auto it = caps.find(e); it != caps.end()) return it->second;
+        return tcb_detail::eval_size_bound(e);
+    };
+    for (const Stmt& s : ax->body) {
+        std::string_view h = tcb_detail::trim(s.head);
+        if (!h.starts_with("req ")) continue;
+        h = tcb_detail::trim(h.substr(4));
+        const size_t open = h.find('(');
+        const std::string_view name = h.substr(0, open);
+        // make_exe_plan() checks alignment, reservation and pow2 from the contract; disjointness and borrows hold for
+        // separate fresh mappings
+        if (name == "proof.align" || name == "arena.reserve_va" || name == "proof.pow2" || name == "region.disjoint" || name == "proof.borrow") {
+            continue;
+        }
+        const std::string_view a = name == "proof.size" && h.back() == ')' ? h.substr(open + 1, h.size() - open - 2) : std::string_view{};
+        const size_t op = a.find_first_of("<>");
+        if (op == std::string_view::npos) return err(kSelfProvisioned, "_start cannot establish 'req {}'", h);
+        const bool eq = op + 1 < a.size() && a[op + 1] == '=';
+        const auto l = value(a.substr(0, op)), r = value(a.substr(op + (eq ? 2 : 1)));
+        if (!l || !r || !(a[op] == '<' ? (eq ? *l <= *r : *l < *r) : (eq ? *l >= *r : *l > *r))) {
+            return err(kSelfProvisioned, "'req {}' does not hold for the values _start provides", h);
+        }
+    }
+    return {};
+}
+
+inline std::expected<ExePlan, std::string> make_exe_plan(const EmitInput& in) {
+    if (in.arch != Arch::X86_64) return err("aot.unsupported_format", "standalone executables are x86-64 only");
+    auto base = make_plan(in, /*exe=*/true);
+    if (!base) return std::unexpected(base.error());
+    ExePlan X;
+    X.plan = std::move(*base);
+    const IrContract& c = X.plan.contract;
+    exe::ExeConfig& cfg = X.cfg;
+
+    if (!X.plan.ret_void && scalar_is_float(X.plan.ret)) {
+        return err("aot.exe_bad_return_type", "'{}' returns {}: a process exit status needs void, bool or an integer", in.unit_name, c.ret_type);
+    }
+    // __jot_cap_gate: present exactly when an I/O capability is granted, canonical, last, with an unfilled slot
+    const bool needs_gate = (c.granted_caps & kIoCapsMask) != 0;
+    if (needs_gate != in.uses_cap_gate) {
+        return err("aot.cap_gate_mismatch", "'{}' is @cap.grant({}) but uses_cap_gate is {}", in.unit_name, cap_mask_text(c.granted_caps),
+                   in.uses_cap_gate);
+    }
+    if (needs_gate) {
+        if (in.code.size() < kCapGateBytes || in.cap_slot_offset != in.code.size() - 8 ||
+            !tcb_detail::cap_gate_bytes_ok(in.code.last(kCapGateBytes))) {
+            return err("aot.cap_gate_mismatch", "the {} B of code do not end with the canonical __jot_cap_gate (slot at {})", in.code.size(),
+                       in.cap_slot_offset);
+        }
+        if (X.plan.r9_rodata) return err("aot.unsupported_abi", "a capability unit needs r9 = &KernelCtx");
+    } else if (in.cap_slot_offset != 0) {
+        return err("aot.cap_gate_mismatch", "cap_slot_offset {} without a __jot_cap_gate", in.cap_slot_offset);
+    }
+
+    Capacities caps;
+    for (size_t i = 0; i < c.params.size(); ++i) {
+        const auto& p = c.params[i];
+        if (!p.is_region) continue;
+        if (!p.is_mut) return err(kSelfProvisioned, "'{}: {}' is read-only: _start has no contents for it", p.name, p.type_text);
+        if (p.elem_size == 0) return err(kSelfProvisioned, "'{}: {}' has no element size", p.name, p.type_text);
+        const auto ar = std::find_if(c.arena_reqs.begin(), c.arena_reqs.end(), [&](const auto& r) { return r.param_index == i; });
+        const bool arena = ar != c.arena_reqs.end();
+        const std::string_view len = tcb_detail::trim(p.len_expr);
+        uint64_t bytes = 0;
+        if (const auto k = tcb_detail::parse_uint(len)) {
+            if (*k == 0 || *k > kMaxRegionBytes / p.elem_size) {
+                return err(kSelfProvisioned, "'{}: {}' is not between 1 B and 1 GiB", p.name, p.type_text);
+            }
+            bytes = *k * p.elem_size;
+            if (arena && bytes > ar->max_bytes) {
+                return err(kSelfProvisioned, "'{}: {}' exceeds its arena.reserve_va max_bytes = {}", p.name, p.type_text, ar->max_bytes);
+            }
+        } else {
+            const auto cap = std::find_if(c.params.begin(), c.params.end(), [&](const auto& q) { return !q.is_region && q.name == len; });
+            if (cap == c.params.end() || cap->type_text != "u64" || !arena) {
+                return err(kSelfProvisioned, "'{0}: {1}' needs a constant length, or a u64 capacity parameter and req arena.reserve_va({0}, ..)",
+                           p.name, p.type_text);
+            }
+            bytes = ar->max_bytes;
+            const uint64_t n = bytes / p.elem_size;
+            if (n == 0 || bytes > kMaxRegionBytes || bytes % p.elem_size != 0) {
+                return err(kSelfProvisioned, "'{}: {}': max_bytes = {} is no whole number of elements up to 1 GiB", p.name, p.type_text, bytes);
+            }
+            const auto [it, fresh] = caps.emplace(cap->name, n);
+            if (!fresh && it->second != n) return err(kSelfProvisioned, "capacity '{}' would be both {} and {}", cap->name, it->second, n);
+        }
+        if (p.req_align > 4096 || (arena && ar->align > 4096)) {
+            return err(kSelfProvisioned, "'{}' requires more than page alignment", p.name);
+        }
+        cfg.regions.push_back({uint8_t(i), bytes});
+    }
+    if (cfg.regions.size() > abi::kKernelCtxMaxRegions) return err(kSelfProvisioned, "more than {} regions", abi::kKernelCtxMaxRegions);
+    for (size_t i = 0; i < c.params.size(); ++i) {
+        const auto& p = c.params[i];
+        if (p.is_region) continue;
+        const auto it = caps.find(p.name);
+        if (it == caps.end()) {
+            return err(kSelfProvisioned, "scalar '{}: {}' is not the capacity of an arena.reserve_va region", p.name, p.type_text);
+        }
+        cfg.scalars.push_back({uint8_t(i), it->second});
+    }
+    for (uint8_t pi : c.pow2_params) {
+        const auto it = pi < c.params.size() ? caps.find(c.params[pi].name) : caps.end();
+        if (it == caps.end() || !std::has_single_bit(it->second)) {
+            return err(kSelfProvisioned, "req proof.pow2 does not hold for the capacity _start provides");
+        }
+    }
+    if (auto r = check_exe_reqs(*in.ir, caps); !r) return std::unexpected(r.error());
+
+    for (size_t i = 0; i < X.plan.params.size(); ++i) {  // make_plan: distinct registers out of rcx / rdx / r8
+        switch (X.plan.params[i].in_gpr) {
+            case 1: cfg.rcx_arg = int8_t(i); break;
+            case 2: cfg.rdx_arg = int8_t(i); break;
+            case 8: cfg.r8_arg = int8_t(i); break;
+            default: break;
+        }
+    }
+    cfg.granted_caps = c.granted_caps;
+    cfg.uses_cap_gate = needs_gate;
+    cfg.r9_rodata = X.plan.r9_rodata;
+    cfg.ret_void = X.plan.ret_void;
+    cfg.ret = X.plan.ret;
+    return X;
 }
 
 // ---- x86-64 thunk encoder ---------------------------------------------------------------------------------------------
@@ -617,7 +784,7 @@ inline size_t ro_offset(const RoLayout& L, RoTarget t) { return t == RoTarget::R
 // ---- provenance record ----------------------------------------------------------------------------------------------
 inline const char* abi_tag(Arch a, Format f) {
     if (a == Arch::Arm64) return "aapcs64";
-    return (f == Format::CoffObj || f == Format::PeDll) ? "win64" : "sysv-amd64";
+    return (f == Format::CoffObj || f == Format::PeDll || f == Format::PeExe) ? "win64" : "sysv-amd64";
 }
 
 inline std::string cert_record(const EmitInput& in, Format f) {
@@ -634,6 +801,7 @@ inline std::string cert_record(const EmitInput& in, Format f) {
     s += std::format("sha256_code={}\n", to_hex(in.sha256_code));
     s += std::format("cert_digest={}\n", to_hex(in.cert_digest));
     s += std::format("code_bytes={}\n", in.code.size());
+    if (is_exe(f)) s += std::format("granted_caps={}\n", cap_mask_text(in.contract.granted_caps));
     s += std::format("record_sha256={}\n", to_hex(sha256(std::string_view(s))));
     return s;
 }
@@ -781,6 +949,17 @@ inline uint32_t pe_checksum(std::span<const uint8_t> b, size_t checksum_off) {
     return uint32_t(sum + b.size());
 }
 
+// DOS header + classic stub, padded to the PE signature at `lfanew`.
+inline void pe_dos_stub(Bytes& f, size_t lfanew) {
+    f.raw({'M', 'Z', 0x90, 0x00, 0x03, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0x00, 0x00,
+           0xB8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00});
+    f.pad_to(0x3C);
+    f.u32(lfanew);
+    f.raw({0x0E, 0x1F, 0xBA, 0x0E, 0x00, 0xB4, 0x09, 0xCD, 0x21, 0xB8, 0x01, 0x4C, 0xCD, 0x21});
+    f.str("This program cannot be run in DOS mode.\r\r\n$");
+    f.pad_to(lfanew);
+}
+
 inline std::expected<EmitResult, std::string> write_pe_dll(const EmitInput& in, const Plan& P) {
     constexpr uint64_t kImageBase = 0x180000000ull;
     constexpr size_t kSectAlign = 0x1000, kFileAlign = 0x200, kHeaders = 0x200, kLfanew = 0x80;
@@ -850,14 +1029,7 @@ inline std::expected<EmitResult, std::string> write_pe_dll(const EmitInput& in, 
     const size_t text_fo = kHeaders, ro_fo = text_fo + text_raw, cert_fo = ro_fo + ro_raw;
 
     Bytes f;
-    // DOS header + classic stub
-    f.raw({'M', 'Z', 0x90, 0x00, 0x03, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0x00, 0x00,
-           0xB8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00});
-    f.pad_to(0x3C);
-    f.u32(kLfanew);
-    f.raw({0x0E, 0x1F, 0xBA, 0x0E, 0x00, 0xB4, 0x09, 0xCD, 0x21, 0xB8, 0x01, 0x4C, 0xCD, 0x21});
-    f.str("This program cannot be run in DOS mode.\r\r\n$");
-    f.pad_to(kLfanew);
+    pe_dos_stub(f, kLfanew);
     f.str(std::string_view("PE\0\0", 4));
     // COFF file header
     f.u16(kMachineAmd64);
@@ -982,12 +1154,12 @@ struct ElfSym {
 };
 
 inline void elf_ehdr(Bytes& f, uint16_t type, uint16_t machine, uint64_t phoff, uint16_t phnum, uint64_t shoff, uint16_t shnum,
-                     uint16_t shstrndx) {
+                     uint16_t shstrndx, uint64_t entry = 0) {
     f.raw({0x7F, 'E', 'L', 'F', 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0});
     f.u16(type);
     f.u16(machine);
     f.u32(1);
-    f.u64(0);  // e_entry
+    f.u64(entry);
     f.u64(phoff);
     f.u64(shoff);
     f.u32(0);  // e_flags
@@ -1283,6 +1455,289 @@ inline std::expected<EmitResult, std::string> write_elf_so(const EmitInput& in, 
     R.bytes = std::move(f.v);
     R.symbol_name = P.sym;
     R.exports = {P.sym, P.cert_sym, P.root_sym};
+    R.text_bytes = T.bytes.size();
+    R.rodata_bytes = ro.size();
+    R.cert_bytes = note.size();
+    return R;
+}
+
+// =====================================================================================================================
+// Phase S1: standalone executables
+// =====================================================================================================================
+// .rodata of an executable: the x86-64 library layout, then the dispatcher's ExeConst. Fills in cfg's offsets.
+inline std::vector<uint8_t> exe_ro_bytes(const EmitInput& in, const RoLayout& L, exe::ExeConfig& cfg) {
+    Bytes ro;
+    ro.raw(ro_bytes(in, L));
+    ro.align(8);
+    cfg.ro_rodata = uint32_t(L.rodata);
+    cfg.ro_zero = uint32_t(L.zero);
+    cfg.ro_const = uint32_t(ro.size());
+    const exe::ExeConst k{exe::allowed_ops(cfg.granted_caps), cfg.granted_caps, exe::kMaxIoOps, exe::kMaxIoBytes};
+    ro.u64(k.allowed_ops);
+    ro.u64(k.granted_caps);
+    ro.u64(k.max_io_ops);
+    ro.u64(k.max_io_bytes);
+    return std::move(ro.v);
+}
+
+// Offset of the gate's 8-byte slot inside .text (nullopt: no gate).
+inline std::optional<size_t> exe_slot(const EmitInput& in, const ExePlan& X, const exe::ExeText& T) {
+    if (!X.cfg.uses_cap_gate) return std::nullopt;
+    return T.body_off + in.cap_slot_offset;
+}
+
+// Final .text bytes: the rel32 displacements to the data blocks, and the sealed gate slot.
+inline std::vector<uint8_t> exe_text_bytes(const exe::ExeText& T, uint64_t text_at, uint64_t ro_at, uint64_t data_at, uint64_t iat_at,
+                                           std::optional<size_t> slot, uint64_t slot_value) {
+    Bytes tb{T.bytes};
+    for (const exe::RipFix& r : T.fixes) {
+        const uint64_t base = r.sym == exe::Sym::Ro ? ro_at : r.sym == exe::Sym::Data ? data_at : iat_at;
+        tb.put32(r.at, uint32_t(int64_t(base + r.off) - int64_t(text_at + r.at + 4)));
+    }
+    if (slot) tb.put64(*slot, slot_value);
+    return std::move(tb.v);
+}
+
+inline std::expected<EmitResult, std::string> write_pe_exe(const EmitInput& in, ExePlan X) {
+    constexpr uint64_t kImageBase = 0x140000000ull;
+    constexpr size_t kSectAlign = 0x1000, kFileAlign = 0x200, kHeaders = 0x400, kLfanew = 0x80;
+    constexpr size_t kImports = exe::kWinImports.size();
+    Bytes ro{exe_ro_bytes(in, ro_layout(in.arch), X.cfg)};
+    const exe::ExeText T = exe::build_text(exe::Os::Windows, X.cfg, in.code, in.cap_slot_offset);
+    if (!T.ok) return err("aot.internal", "unresolved label in the standalone runtime");
+    const std::optional<size_t> slot = exe_slot(in, X, T);
+    const std::string rec = cert_record(in, Format::PeExe);
+
+    const size_t text_rva = kSectAlign;
+    const size_t ro_rva = align_up(text_rva + T.bytes.size(), kSectAlign);
+
+    // .rdata, continued: import directory (one descriptor + terminator) | ILT | hint / name table | DLL name | relocations
+    const size_t imp_off = ro.size();
+    const size_t ilt_off = align_up(imp_off + 2 * 20, 8);
+    ro.zeros(ilt_off + 8 * (kImports + 1) - imp_off);
+    std::vector<uint64_t> thunks;  // RVAs of the hint / name entries: the ILT and, until the loader binds it, the IAT
+    for (const std::string_view name : exe::kWinImports) {
+        ro.align(2);
+        thunks.push_back(ro_rva + ro.size());
+        ro.u16(0);  // Hint
+        ro.str(name);
+        ro.u8(0);
+    }
+    for (size_t i = 0; i < kImports; ++i) ro.put64(ilt_off + 8 * i, thunks[i]);
+    const size_t dll_name_off = ro.size();
+    ro.str("kernel32.dll");
+    ro.u8(0);
+    const size_t imp_end = ro.size();
+    ro.align(4);
+    // Base relocations: only the gate slot holds an absolute address, everything else is RIP-relative.
+    const size_t reloc_off = ro.size();
+    const size_t slot_rva = text_rva + slot.value_or(0);
+    ro.u32(slot_rva & ~size_t(0xFFF));
+    ro.u32(12);
+    ro.u16(slot ? (10u << 12) | (slot_rva & 0xFFF) : 0u);  // IMAGE_REL_BASED_DIR64
+    ro.u16(0);                                             // IMAGE_REL_BASED_ABSOLUTE (padding)
+    const size_t reloc_size = ro.size() - reloc_off;
+
+    // .data: IAT | zero-initialized KernelCtx, CapRuntimeState and argument bytes (only the IAT occupies the file)
+    const size_t data_rva = align_up(ro_rva + ro.size(), kSectAlign);
+    const size_t iat_size = 8 * (kImports + 1);
+    const size_t state_off = align_up(iat_size, 64);
+    const size_t data_vsize = state_off + exe::data_bytes(exe::Os::Windows);
+    const size_t cert_rva = align_up(data_rva + data_vsize, kSectAlign);
+    const size_t image_size = align_up(cert_rva + rec.size(), kSectAlign);
+    if (image_size > 0x7FFFFFFFu) return err("aot.image_too_large", "{} B image", image_size);
+    ro.put32(imp_off + 0, ro_rva + ilt_off);        // OriginalFirstThunk
+    ro.put32(imp_off + 12, ro_rva + dll_name_off);  // Name
+    ro.put32(imp_off + 16, data_rva);               // FirstThunk
+
+    const size_t text_raw = align_up(T.bytes.size(), kFileAlign), ro_raw = align_up(ro.size(), kFileAlign),
+                 data_raw = align_up(iat_size, kFileAlign), cert_raw = align_up(rec.size(), kFileAlign);
+    const size_t text_fo = kHeaders, ro_fo = text_fo + text_raw, data_fo = ro_fo + ro_raw, cert_fo = data_fo + data_raw;
+
+    Bytes f;
+    pe_dos_stub(f, kLfanew);
+    f.str(std::string_view("PE\0\0", 4));
+    f.u16(kMachineAmd64);
+    f.u16(4);
+    f.u32(0);                         // TimeDateStamp (deterministic)
+    f.u32(0);
+    f.u32(0);
+    f.u16(240);                       // SizeOfOptionalHeader (PE32+)
+    f.u16(0x0002 | 0x0020);           // EXECUTABLE_IMAGE | LARGE_ADDRESS_AWARE
+    f.u16(0x20B);
+    f.u8(14);                         // MajorLinkerVersion
+    f.u8(0);
+    f.u32(text_raw);                  // SizeOfCode
+    f.u32(ro_raw + data_raw + cert_raw);  // SizeOfInitializedData
+    f.u32(0);
+    f.u32(text_rva + T.start_off);    // AddressOfEntryPoint = _start
+    f.u32(text_rva);                  // BaseOfCode
+    f.u64(kImageBase);
+    f.u32(kSectAlign);
+    f.u32(kFileAlign);
+    f.u16(6);
+    f.u16(0);                         // OperatingSystemVersion 6.0
+    f.u16(0);
+    f.u16(0);                         // ImageVersion
+    f.u16(6);
+    f.u16(0);                         // SubsystemVersion 6.0
+    f.u32(0);
+    f.u32(image_size);
+    f.u32(kHeaders);
+    const size_t checksum_at = f.size();
+    f.u32(0);                         // CheckSum (patched below)
+    f.u16(3);                         // Subsystem: WINDOWS_CUI
+    f.u16(0x0020 | 0x0040 | 0x0100);  // HIGH_ENTROPY_VA | DYNAMIC_BASE | NX_COMPAT
+    f.u64(0x100000);                  // SizeOfStackReserve
+    f.u64(0x10000);                   // SizeOfStackCommit: no verified frame chain can step over the guard page
+    f.u64(0x100000);                  // SizeOfHeapReserve
+    f.u64(0x1000);                    // SizeOfHeapCommit
+    f.u32(0);
+    f.u32(16);                        // NumberOfRvaAndSizes
+    for (uint32_t d = 0; d < 16; ++d) {
+        if (d == 1) {                 // import directory
+            f.u32(ro_rva + imp_off);
+            f.u32(imp_end - imp_off);
+        } else if (d == 5) {          // base relocation directory
+            f.u32(ro_rva + reloc_off);
+            f.u32(reloc_size);
+        } else if (d == 12) {         // import address table
+            f.u32(data_rva);
+            f.u32(iat_size);
+        } else {
+            f.u64(0);
+        }
+    }
+    const auto section = [&](std::string_view name, size_t vsize, size_t rva, size_t raw, size_t fo, uint32_t ch) {
+        char nm[8] = {};
+        std::memcpy(nm, name.data(), std::min<size_t>(8, name.size()));
+        for (char c : nm) f.u8(uint8_t(c));
+        f.u32(vsize);
+        f.u32(rva);
+        f.u32(raw);
+        f.u32(fo);
+        f.zeros(12);
+        f.u32(ch);
+    };
+    section(".text", T.bytes.size(), text_rva, text_raw, text_fo, kScnCode | kScnExec | kScnRead);
+    section(".rdata", ro.size(), ro_rva, ro_raw, ro_fo, kScnData | kScnRead);
+    section(".data", data_vsize, data_rva, data_raw, data_fo, kScnData | kScnRead | 0x80000000u /*MEM_WRITE*/);
+    section(".jotcert", rec.size(), cert_rva, cert_raw, cert_fo, kScnData | kScnRead);
+    if (f.size() > kHeaders) return err("aot.internal", "PE headers overflow 0x{:x}", f.size());
+    f.pad_to(text_fo);
+    f.raw(exe_text_bytes(T, text_rva, ro_rva, data_rva + state_off, data_rva, slot, kImageBase + text_rva + T.dispatch_off));
+    f.pad_to(ro_fo);
+    f.raw(ro.v);
+    f.pad_to(data_fo);
+    for (uint64_t t : thunks) f.u64(t);
+    f.pad_to(cert_fo);
+    f.str(rec);
+    f.pad_to(cert_fo + cert_raw);
+    f.put32(checksum_at, pe_checksum(f.v, checksum_at));
+
+    EmitResult R;
+    R.bytes = std::move(f.v);
+    R.symbol_name = X.plan.sym;
+    R.text_bytes = T.bytes.size();
+    R.rodata_bytes = ro.size();
+    R.cert_bytes = rec.size();
+    return R;
+}
+
+inline std::expected<EmitResult, std::string> write_elf_exe(const EmitInput& in, ExePlan X) {
+    constexpr uint64_t kBase = 0x400000;
+    constexpr size_t kPage = 0x1000;
+    constexpr uint16_t kPhnum = 5;
+    const Plan& P = X.plan;
+    const RoLayout L = ro_layout(in.arch);
+    const std::vector<uint8_t> ro = exe_ro_bytes(in, L, X.cfg);
+    const exe::ExeText T = exe::build_text(exe::Os::Linux, X.cfg, in.code, in.cap_slot_offset);
+    if (!T.ok) return err("aot.internal", "unresolved label in the standalone runtime");
+    const std::vector<uint8_t> note = elf_note(cert_record(in, Format::ElfExe));
+    const size_t bss_size = exe::data_bytes(exe::Os::Linux);
+
+    // layout: [R] ehdr phdrs .rodata .note | [RX] .text | [RW] .bss (no file bytes) | .symtab .strtab .shstrtab shdrs
+    const size_t phoff = 64;
+    const size_t ro_off = align_up(phoff + 56 * kPhnum, 64);
+    const size_t note_off = align_up(ro_off + ro.size(), 4);
+    const size_t seg1_end = note_off + note.size();
+    const size_t text_off = align_up(seg1_end, kPage);
+    const size_t text_end = text_off + T.bytes.size();
+    const uint64_t ro_va = kBase + ro_off, text_va = kBase + text_off, bss_va = kBase + align_up(text_end, kPage);
+
+    Bytes f;
+    f.zeros(64);
+    const auto phdr = [&](uint32_t type, uint32_t flags, uint64_t off, uint64_t va, uint64_t filesz, uint64_t memsz, uint64_t align) {
+        f.u32(type);
+        f.u32(flags);
+        f.u64(off);
+        f.u64(va);
+        f.u64(va);  // p_paddr
+        f.u64(filesz);
+        f.u64(memsz);
+        f.u64(align);
+    };
+    phdr(1 /*PT_LOAD*/, 4 /*R*/, 0, kBase, seg1_end, seg1_end, kPage);
+    phdr(1, 5 /*R|X*/, text_off, text_va, T.bytes.size(), T.bytes.size(), kPage);
+    phdr(1, 6 /*R|W*/, 0, bss_va, 0, bss_size, kPage);  // .bss: p_offset 0 is congruent to the page-aligned p_vaddr
+    phdr(4 /*PT_NOTE*/, 4, note_off, kBase + note_off, note.size(), note.size(), 4);
+    phdr(0x6474E551 /*PT_GNU_STACK*/, 6, 0, 0, 0, 0, 16);
+    f.pad_to(ro_off);
+    f.raw(ro);
+    f.pad_to(note_off);
+    f.raw(note);
+    f.pad_to(text_off);
+    f.raw(exe_text_bytes(T, text_va, ro_va, bss_va, 0, exe_slot(in, X, T), text_va + T.dispatch_off));
+
+    // symbols and section headers, for readelf / objdump / gdb only
+    enum : uint16_t { sNull, sRo, sNote, sText, sBss, sSymtab, sStrtab, sShstr, kNsec };
+    StrTab strtab(1), shstr(1);
+    std::vector<ElfSym> syms(1);
+    const auto sym = [&](std::string_view name, uint8_t type, uint16_t sec, uint64_t va, uint64_t size) {
+        syms.push_back({strtab.add(name), st_info(kStbLocal, type), sec, va, size});
+    };
+    sym(P.rodata_sym, kSttObject, sRo, ro_va + L.rodata, sizeof(abi::JotRodata));
+    sym(P.zero_sym, kSttObject, sRo, ro_va + L.zero, 8);
+    sym(P.cert_sym, kSttObject, sRo, ro_va + L.cert, 32);
+    sym(P.root_sym, kSttObject, sRo, ro_va + L.root, 32);
+    sym("__jot_exe_const", kSttObject, sRo, ro_va + X.cfg.ro_const, sizeof(exe::ExeConst));
+    if (X.cfg.uses_cap_gate) {
+        sym("__jot_cap_dispatch_linux", kSttFunc, sText, text_va + T.dispatch_off, T.dispatch_size);
+        sym(kCapGateSpanName, kSttFunc, sText, text_va + T.body_off + in.code.size() - kCapGateBytes, kCapGateBytes);
+    }
+    sym(P.body_sym, kSttFunc, sText, text_va + T.body_off, in.code.size());
+    sym("__jot_kernel_ctx", kSttObject, sBss, bss_va + exe::kCtxAt, sizeof(abi::KernelCtx));
+    sym("__jot_cap_state", kSttObject, sBss, bss_va + exe::kStateAt, sizeof(exe::CapRuntimeState));
+    const uint32_t first_global = uint32_t(syms.size());
+    syms.push_back({strtab.add("_start"), st_info(kStbGlobal, kSttFunc), sText, text_va + T.start_off, T.start_size});
+
+    std::vector<ElfShdr> sh(kNsec);
+    const auto set = [&](uint16_t i, std::string_view nm, uint32_t type, uint64_t flags, uint64_t va, uint64_t off, uint64_t size,
+                         uint64_t align, uint64_t ent, uint32_t link, uint32_t info) {
+        sh[i] = ElfShdr{shstr.add(nm), type, flags, va, off, size, link, info, align, ent};
+    };
+    set(sRo, ".rodata", kShtProgbits, kShfAlloc, ro_va, ro_off, ro.size(), 64, 0, 0, 0);
+    set(sNote, ".note.jot.cert", kShtNote, kShfAlloc, kBase + note_off, note_off, note.size(), 4, 0, 0, 0);
+    set(sText, ".text", kShtProgbits, kShfAlloc | kShfExec, text_va, text_off, T.bytes.size(), 64, 0, 0, 0);
+    set(sBss, ".bss", 8 /*SHT_NOBITS*/, kShfAlloc | kShfWrite, bss_va, text_end, bss_size, 64, 0, 0, 0);
+    f.align(8);
+    set(sSymtab, ".symtab", kShtSymtab, 0, 0, f.size(), 24 * syms.size(), 8, 24, sStrtab, first_global);
+    for (const ElfSym& y : syms) elf_sym(f, y);
+    set(sStrtab, ".strtab", kShtStrtab, 0, 0, f.size(), strtab.data.size(), 1, 0, 0, 0);
+    f.str(strtab.data);
+    const uint32_t shstr_name = shstr.add(".shstrtab");
+    sh[sShstr] = ElfShdr{shstr_name, kShtStrtab, 0, 0, f.size(), shstr.data.size(), 0, 0, 1, 0};
+    f.str(shstr.data);
+    f.align(8);
+    const size_t shoff = f.size();
+    for (const ElfShdr& s : sh) elf_shdr(f, s);
+    Bytes h;
+    elf_ehdr(h, 2 /*ET_EXEC*/, kEmX86_64, phoff, kPhnum, shoff, kNsec, sShstr, text_va + T.start_off);
+    std::copy(h.v.begin(), h.v.end(), f.v.begin());
+
+    EmitResult R;
+    R.bytes = std::move(f.v);
+    R.symbol_name = P.sym;
     R.text_bytes = T.bytes.size();
     R.rodata_bytes = ro.size();
     R.cert_bytes = note.size();
@@ -1624,6 +2079,11 @@ inline std::expected<EmitResult, std::string> emit_binary(const EmitInput& in, F
     if (in.arch == Arch::Arm64 && fmt != Format::ElfObj) {
         return detail::err("aot.unsupported_format", "--format {} is x86-64 only (ARM64 emits elf-obj)", format_name(fmt));
     }
+    if (is_exe(fmt)) {
+        auto X = detail::make_exe_plan(in);
+        if (!X) return std::unexpected(X.error());
+        return fmt == Format::PeExe ? detail::write_pe_exe(in, std::move(*X)) : detail::write_elf_exe(in, std::move(*X));
+    }
     auto P = detail::make_plan(in);
     if (!P) return std::unexpected(P.error());
     switch (fmt) {
@@ -1631,6 +2091,8 @@ inline std::expected<EmitResult, std::string> emit_binary(const EmitInput& in, F
         case Format::PeDll: return detail::write_pe_dll(in, *P);
         case Format::ElfObj: return detail::write_elf_obj(in, *P);
         case Format::ElfSo: return detail::write_elf_so(in, *P);
+        case Format::PeExe:
+        case Format::ElfExe: break;  // handled above
     }
     return detail::err("aot.unsupported_format", "unknown format");
 }

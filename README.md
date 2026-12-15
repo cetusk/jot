@@ -36,7 +36,7 @@ C / C++ / Fortran、および既存のコンパイラ基盤（LLVM / GCC）が�
   - Gemini 4 Neon 窓口統括 × Gemini 4 Carbon 調査 × Claude Opus 5.5 実装 × GPT-6.3 Astra テスト/最適化・異種クロスレビューの開発体制プロトコル
 - **フェーズ別実装仕様**
   - [docs/MILESTONE_0_1_SPEC.md](docs/MILESTONE_0_1_SPEC.md) / [docs/PHASE_1_SPEC.md](docs/PHASE_1_SPEC.md) / [docs/PHASE_1_2_SPEC.md](docs/PHASE_1_2_SPEC.md) / [docs/PHASE_2_SPEC.md](docs/PHASE_2_SPEC.md)
-  - [docs/PHASE_2_1_SPEC.md](docs/PHASE_2_1_SPEC.md) / [docs/PHASE_2_2_SPEC.md](docs/PHASE_2_2_SPEC.md) / [docs/PHASE_2_3_SPEC.md](docs/PHASE_2_3_SPEC.md) / [docs/PHASE_2_4_SPEC.md](docs/PHASE_2_4_SPEC.md) / [docs/PHASE_2_5_SPEC.md](docs/PHASE_2_5_SPEC.md)
+  - [docs/PHASE_2_1_SPEC.md](docs/PHASE_2_1_SPEC.md) / [docs/PHASE_2_2_SPEC.md](docs/PHASE_2_2_SPEC.md) / [docs/PHASE_2_3_SPEC.md](docs/PHASE_2_3_SPEC.md) / [docs/PHASE_2_4_SPEC.md](docs/PHASE_2_4_SPEC.md) / [docs/PHASE_2_5_SPEC.md](docs/PHASE_2_5_SPEC.md) / [docs/PHASE_S1_SPEC.md](docs/PHASE_S1_SPEC.md)
 
 ## 現在の到達点（Phase 2.1〜2.5 完了）
 
@@ -44,6 +44,7 @@ C / C++ / Fortran、および既存のコンパイラ基盤（LLVM / GCC）が�
 - **メモリ安全と標準ライブラリ**：`ScopedVaArena` と借用／非重複／2冪証明、検証済み `stdlib/`（`Vec` / `Str` / `HashMap` / `RingBuf` / ソート）
 - **Capability I/O**：`@cap.grant(...)` と封印ゲート経由の `stdio` / `fs` / `clock` / `args`、`SupervisoryWatchdog` 監視下の `jot run`
 - **スタンドアロン AOT**：`jot build` が外部リンカなしで `.dll` / `.obj` / `.o`（x86-64・AArch64）/ `.so` と C23 / Rust FFI を出力（検証済み純粋ユニットのみ）
+- **スタンドアロン実行バイナリ（Phase S1）**：`jot build --format pe-exe / elf-exe` が CRT / libc・外部リンカなしの Windows `.exe`（`kernel32.dll` のみ）と Linux 静的 ELF を出力（`@cap.grant(...)` ユニット対応、例: `examples/cli_*.jots`）
 - **クロス ISA**：純粋計算 20 ユニットを汎用 `@wave` → AArch64 NEON で合成し、ARM64 Minimal TCB 検証＋ x86-64 ネイティブ実行との一致を確認
 
 ## Stage 0 クイックスタート（Windows x86-64 / MSVC）
@@ -61,7 +62,9 @@ powershell -ExecutionPolicy Bypass -File scripts\build.ps1        # bin\jot.exe 
 # build: スタンドアロン AOT（外部リンカ不要）+ C / Rust FFI
 .\bin\jot.exe build examples\dot_f64.jots --format dll -o dot_f64.dll --emit-c-header dot_f64.h --emit-rs dot_f64.rs
 .\bin\jot.exe build examples\dot_f64.jots --format elf-obj --arch arm64 -o dot_f64_arm64.o
-# bench: 全ユニット認証・正当性・実測比較（phase2_5: .dll ライブロード + ARM64 20 ユニット一致）
+# build: スタンドアロン実行バイナリ（Linux 用は --format elf-exe）
+.\bin\jot.exe build examples\cli_file_hash.jots --format pe-exe -o jothash.exe; .\jothash.exe README.md
+# bench: 全ユニット認証・正当性・実測比較（phase2_5: .dll ライブロード + ARM64 20 ユニット一致、phase_s1: 実行バイナリの子プロセス実行）
 .\bin\jot.exe bench --json
 ```
 

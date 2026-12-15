@@ -113,6 +113,10 @@
 //     * Tier 3: canonical gate span / slot / +48 B gate-frame stack accounting, the watchdog early exit reaching a
 //       canonical epilogue on the zero-trip paths (host failure and trip outcomes), polls inside ranked loops and a
 //       bounded cancellation latency.
+//
+//   Phase S1 -- standalone entry units: a unit without a u64 parameter is accepted when every region extent is a literal
+//   (it has no trip-count dimension), and a Phase 2.3 unit that also performs capability I/O runs its concrete checks on
+//   the same reference host (trace, stdout and poll count must agree; the oracle is owed whenever no operation failed).
 #pragma once
 
 #include "jot_ir.hpp"
@@ -206,7 +210,8 @@ inline constexpr std::string_view kHybridVerifierSchema =
     "+emu-diff(ref-host,trace,stdout,polls,trip)/cap-buffers(sat)+cap-mask(sat)+ctx-store(cap_args,flag-ro)+poll-deref"
     "/gate-span(24B,slot-ro)+gate-stack(+48B)+zt-host(fail,trip)+poll-in-ranked-loop+cancel-latency "
     "opt-c1=byte-mask32(ir-interp,emu-vpcmpeqb-vpmovmskb-tzcnt)/window32(sat)+ctz-exact/witness(+31) "
-    "opt-c2=const-mask(form,sat)+radix-iso(alpha)+const-bound-reload+const-for-trips(p23) report=bound(ir,code,cert)";
+    "opt-c2=const-mask(form,sat)+radix-iso(alpha)+const-bound-reload+const-for-trips(p23) "
+    "s1=const-extent-units+p23-ref-host(trace,stdout,polls,success-oracle)+cap-effects report=bound(ir,code,cert)";
 
 // Digest of a report's binding and contents (elapsed times are measurements, not proofs).
 inline Digest hybrid_report_digest(const HybridVerifyReport& r) {
@@ -827,6 +832,13 @@ struct UnitModel {
         return -1;
     }
     std::string trip_name() const { return trip >= 0 ? params[size_t(trip)].name : std::string("N"); }
+    // Phase S1: a unit without any u64 parameter (a standalone entry over constant-length regions) has no trip-count
+    // dimension: every extent is a literal, so the corpora and the abstract runs cover the whole input space shape.
+    bool const_extents() const {
+        return trip < 0 && std::ranges::all_of(params, [](const Param& p) {
+            return !p.region || (!p.size_expr.empty() && std::ranges::all_of(p.size_expr, [](char c) { return c >= '0' && c <= '9'; }));
+        });
+    }
 };
 
 inline uint32_t elem_size(std::string_view t) {
@@ -8308,7 +8320,7 @@ inline void verify_tier3(const UnitModel& M, std::span<const XInst> X, TierRepor
         R.proofs.push_back(std::format("zero-trip base case {} = 0 and bounded translation validation: Phase 2.3 container unit, discharged by "
                                        "the p23 concrete enumeration over every capacity / mode / header value class (see Phase 2.3 Tier 3)",
                                        M.trip_name()));
-    } else if (M.trip < 0) {
+    } else if (M.trip < 0 && !M.const_extents()) {
         fail(R, "tier3.zero_trip", "@axiom", "no u64 trip-count parameter");
     } else {
         TripRun zt(M, X, 0);
@@ -10742,6 +10754,13 @@ public:
     // configuration (set before the run; copied with the host)
     uint64_t trip_after = UINT64_MAX;  // cap.watchdog_poll() reads true from this 0-based poll index on
     uint64_t max_ops = 1024, max_bytes = uint64_t(1) << 20;
+    // At least `n` command line arguments, none of them empty: the host on which a unit's success oracle is stated.
+    void nonempty_args(size_t n) {
+        if (args_.size() < n) args_.resize(n);
+        for (std::string& a : args_) {
+            if (a.empty()) a = "a";
+        }
+    }
     // observations
     std::string out;                 // captured stdout
     std::vector<std::string> trace;  // every I/O operation: name(args)=result[:error]
@@ -12599,7 +12618,7 @@ inline void differential(const UnitModel& M, std::span<const XInst> X0, TierRepo
         fail(R, "tier1.p22_mc_binding", "@wave", "more parameters than the KernelCtx argument block holds");
         return;
     }
-    if (M.trip < 0) {
+    if (M.trip < 0 && !M.const_extents()) {
         fail(R, "tier1.p22_mc_binding", "@wave", "no u64 trip-count parameter");
         return;
     }
@@ -15357,6 +15376,13 @@ inline Effects body_effects(const UnitModel& M, const std::vector<Stmt>& body, i
         const std::string b = op_base(c->name);
         if (mem_read_op(b)) E.read.insert(std::string(trim(c->args[0])));
         if (mem_write_op(b)) E.written.insert(std::string(trim(c->args[0])));
+        if (b.starts_with("cap.")) {  // capability buffers: 'R' read by the host, 'W' written by the host
+            const std::string_view sig = cap_op_sig(cap_op_id(std::string_view(b).substr(4)));
+            for (size_t k = 0; sig != "?" && k < sig.size() && k < c->args.size(); ++k) {
+                if (sig[k] == 'R') E.read.insert(std::string(trim(c->args[k])));
+                if (sig[k] == 'W') E.written.insert(std::string(trim(c->args[k])));
+            }
+        }
         if (b == "call.direct" && depth < 16) {
             const UnitModel::Fn* fn = M.find_fn(trim(c->args[0]));
             if (!fn || fn->params.size() + 1 != c->args.size()) return;
@@ -15521,10 +15547,11 @@ struct IRun {
     uint64_t ret = 0, steps = 0;
     std::vector<RegionBuf> regs;
 };
-inline IRun run_ir(const UnitModel& M, const Inputs& in) {
+inline IRun run_ir(const UnitModel& M, const Inputs& in, CapHost* host = nullptr) {
     IRun out;
     out.regs = in.regs;
     IrInterp I(M, out.regs);
+    I.host = host;
     std::vector<IVal> args;
     for (size_t pi = 0; pi < M.params.size(); ++pi) {
         IVal v;
@@ -15605,9 +15632,17 @@ inline MRun run_machine(const UnitModel& M, std::span<const XInst> A, const Inpu
     std::memcpy(E.segs[0].b.data() + (rsp0 - kStackBase), &kSentinel, 8);
     const auto g0 = E.g;
     const auto y0 = E.y;
+    const std::vector<uint8_t> ctx0 = E.segs[1].b;
     if (!E.run(A, kSentinel, max_steps)) {
         out.err = E.err;
         return out;
+    }
+    for (size_t k = 0; host && k < ctx0.size(); ++k) {
+        const bool cap_args = k >= size_t(abi::kCtxCapArgsOffset) && k < size_t(abi::kCtxCapArgsOffset) + 32;
+        if (!cap_args && E.segs[1].b[k] != ctx0[k]) {
+            out.err = std::format("KernelCtx byte {} modified (only cap_args[0..3] at +80..+111 is writable)", k);
+            return out;
+        }
     }
     out.steps = E.steps;
     out.calls = E.calls;
@@ -15647,6 +15682,42 @@ inline std::string agree(const UnitModel& M, const IRun& I, const MRun& Mr) {
         }
     }
     return {};
+}
+
+// One machine run and one IR run of a capability unit, each on its own copy of the same deterministic reference host
+// (pure units: no host). Besides result and region bytes, the operation trace (op id, buffers, lengths, results), the
+// captured stdout and the poll count must agree.
+struct HostedRun {
+    IRun I;
+    MRun Mr;
+    std::optional<CapHost> host;  // the IR side's host after the run
+    std::string diff;             // "" when both sides agree
+};
+inline HostedRun run_both(const UnitModel& M, std::span<const XInst> A, const Inputs& in, Rng& g, std::optional<CapHost> host) {
+    HostedRun H;
+    std::optional<CapHost> hm = host;
+    H.host = std::move(host);
+    H.I = run_ir(M, in, H.host ? &*H.host : nullptr);
+    if (!H.I.ok) {
+        H.diff = "IR: " + H.I.err;
+        return H;
+    }
+    H.Mr = run_machine(M, A, in, g, 40'000'000, hm ? &*hm : nullptr);
+    H.diff = H.Mr.ok ? agree(M, H.I, H.Mr) : "machine: " + H.Mr.err;
+    if (!H.diff.empty() || !hm) return H;
+    if (H.host->trace != hm->trace) H.diff = "the capability operation trace differs from the @wave semantics";
+    else if (H.host->out != hm->out) H.diff = "captured stdout differs from the @wave semantics";
+    else if (H.host->polls != hm->polls) H.diff = "the watchdog poll count differs from the @wave semantics";
+    return H;
+}
+// The reference host of run `rep` (nullopt for a pure unit): now and then a small operation / byte quota or a watchdog trip.
+inline std::optional<CapHost> corpus_host(const UnitModel& M, Rng& g, int rep) {
+    if (!M.phase24()) return std::nullopt;
+    CapHost h(g.next(), M.ir_caps);
+    if (M.n_polls && rep % 3 != 0) h.trip_after = g.below(512);
+    if (rep % 9 == 8) h.max_ops = g.below(4);
+    if (rep % 11 == 10) h.max_bytes = g.below(24);
+    return h;
 }
 
 // ---- UTF-8 (Unicode 15, Table 3-7 well-formed byte sequences): the independent reference -------------------------
@@ -16330,6 +16401,7 @@ inline void differential(const UnitModel& M, std::span<const XInst> A, TierRepor
     static constexpr uint64_t kNs[] = {0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 33, 64, 100};
     Rng g{0xA5A5'5A5A'1234'5678ull ^ uint64_t(std::hash<std::string>{}(M.unit))};
     size_t failures = 0, runs = 0;
+    uint64_t cap_ops = 0, cap_fails = 0, out_bytes = 0;
     for (uint64_t n : kNs) {
         const int reps = n <= 9 ? 24 : 10;
         for (int rep = 0; rep < reps && failures == 0; ++rep) {
@@ -16339,16 +16411,16 @@ inline void differential(const UnitModel& M, std::span<const XInst> A, TierRepor
                 fail(R, "tier1.p23_mc_binding", "@axiom", std::format("N = {} run {}: a region extent is not evaluable", n, rep));
                 return;
             }
-            IRun I = run_ir(M, in);
-            S.ir_steps += I.steps;
-            if (!I.ok) {
-                fail(R, "tier1.p23_interp", "@wave", std::format("N = {} run {}: {}", n, rep, I.err));
+            const HostedRun H = run_both(M, A, in, g, corpus_host(M, g, rep));
+            S.ir_steps += H.I.steps;
+            if (!H.I.ok) {
+                fail(R, "tier1.p23_interp", "@wave", std::format("N = {} run {}: {}", n, rep, H.I.err));
                 ++failures;
                 continue;
             }
-            MRun Mr = run_machine(M, A, in, g);
-            S.emu_steps += Mr.steps;
-            const std::string d = Mr.ok ? agree(M, I, Mr) : Mr.err;
+            S.emu_steps += H.Mr.steps;
+            const std::string& d = H.diff;
+            if (H.host) cap_ops += H.host->io_ops, cap_fails += H.host->fails, out_bytes += H.host->out.size();
             if (!d.empty()) {
                 std::string args;
                 for (size_t pi = 0; pi < M.params.size(); ++pi) {
@@ -16368,6 +16440,13 @@ inline void differential(const UnitModel& M, std::span<const XInst> A, TierRepor
                                        "xmm6..xmm15)",
                                        runs, M.trip_name()));
         ++R.obligations;
+        if (M.phase24()) {
+            R.proofs.push_back(std::format("Phase 2.4 reference-host binding of a Phase 2.3 unit: {} admitted capability operations ({} failing outcomes), "
+                                           "{} B of captured stdout; operation trace, stdout and poll count == @wave semantics on every run; "
+                                           "KernelCtx untouched outside cap_args",
+                                           cap_ops, cap_fails, out_bytes));
+            ++R.obligations;
+        }
     }
 }
 
@@ -16978,7 +17057,7 @@ inline void tier2(const UnitModel& M, std::span<const XInst> X0, TierReport& R, 
     const std::vector<XInst>* all = M.xall;
     std::span<const XInst> A = all ? std::span<const XInst>(*all) : X0;
     for (const XInst& x : A) {
-        if (!x.call) continue;
+        if (!x.call || (M.cap_gate && x.target == int64_t(M.cap_gate_off))) continue;  // Phase 2.4 gate calls: hv::p24
         bool hit = false;
         for (size_t k = 1; k < M.spans.size(); ++k) hit = hit || (int64_t(M.spans[k].offset) == x.target && M.spans[k].offset % 64 == 0);
         bv::BvSolver S;
@@ -17013,7 +17092,7 @@ inline void tier3(const UnitModel& M, std::span<const XInst> X0, TierReport& R) 
     static constexpr uint64_t kExt[] = {0, 1, 5, 64};
     static constexpr uint64_t kScalar[] = {0, 1, 2, 3, 7, uint64_t(1) << 63, ~uint64_t(0)};
     static constexpr uint64_t kField[] = {0, 1, 5, uint64_t(1) << 63, ~uint64_t(0) - 1, ~uint64_t(0)};
-    size_t zt_runs = 0;
+    size_t zt_runs = 0, zt_oracle = 0;
     std::string zt_fail;
     for (int rep = 0; rep < 256 && zt_fail.empty(); ++rep) {
         Inputs in;
@@ -17046,6 +17125,27 @@ inline void tier3(const UnitModel& M, std::span<const XInst> X0, TierReport& R) 
                 for (auto& b : rb.bytes) b = uint8_t(g.next());
             }
         }
+        if (M.phase24()) {
+            // A capability unit runs against the reference host: both sides agree on every outcome (host operations may
+            // write region_mut buffers), and the oracle is the success oracle -- it is owed whenever no operation failed
+            // on a host with nonempty arguments.
+            std::optional<CapHost> h = corpus_host(M, g, rep % 4 == 3 ? rep : 0);
+            if (rep % 4 != 3) h->nonempty_args(4);
+            const HostedRun H = run_both(M, A, in, g, std::move(h));
+            if (!H.diff.empty()) {
+                zt_fail = std::format("({} ): {}", dims, H.diff);
+                break;
+            }
+            ++zt_runs;
+            if (rep % 4 == 3 || H.host->fails != 0 || H.host->tripped()) continue;
+            const int bits = int_bits(M.ret_type) ? int_bits(M.ret_type) : 64;
+            if (trunc_to(H.I.ret, bits) != trunc_to(*oracle, bits)) {
+                zt_fail = std::format("({} ): result {} != success oracle {} although every capability operation succeeded", dims, H.I.ret, *oracle);
+                break;
+            }
+            ++zt_oracle;
+            continue;
+        }
         IRun I = run_ir(M, in);
         MRun Mr = run_machine(M, A, in, g);
         if (!I.ok || !Mr.ok) {
@@ -17064,6 +17164,7 @@ inline void tier3(const UnitModel& M, std::span<const XInst> X0, TierReport& R) 
         }
         ++zt_runs;
     }
+    if (zt_fail.empty() && M.phase24() && zt_oracle == 0) zt_fail = "no run completed every capability operation: the success oracle is vacuous";
     if (!zt_fail.empty()) {
         std::string zs;
         for (const auto& z : M.oracle_zero) zs += (zs.empty() ? "" : ", ") + z + " = 0";
@@ -17071,9 +17172,16 @@ inline void tier3(const UnitModel& M, std::span<const XInst> X0, TierReport& R) 
     } else {
         std::string zs;
         for (const auto& z : M.oracle_zero) zs += (zs.empty() ? "" : ", ") + z + " = 0";
-        R.proofs.push_back(std::format("Phase 2.3 zero-trip base case {}: {} concrete runs over every capacity / extent / mode / header class on the "
-                                       "emulator and the IR: no fault, result == oracle {}, every region byte unchanged, Win64 state restored",
-                                       zs, zt_runs, *oracle));
+        if (M.phase24()) {
+            R.proofs.push_back(std::format("Phase 2.3 zero-trip base case {} of a capability unit: {} concrete runs on the reference host: no fault, "
+                                           "machine == IR (result, region bytes, operation trace, stdout), Win64 state restored; result == success "
+                                           "oracle {} on all {} runs in which every operation succeeded",
+                                           zs, zt_runs, *oracle, zt_oracle));
+        } else {
+            R.proofs.push_back(std::format("Phase 2.3 zero-trip base case {}: {} concrete runs over every capacity / extent / mode / header class on the "
+                                           "emulator and the IR: no fault, result == oracle {}, every region byte unchanged, Win64 state restored",
+                                           zs, zt_runs, *oracle));
+        }
         ++R.obligations;
     }
     // (b) bounded translation validation at small dimensions x capacity classes
@@ -17084,10 +17192,8 @@ inline void tier3(const UnitModel& M, std::span<const XInst> X0, TierReport& R) 
         for (int rep = 0; rep < 6 && bt_fail.empty(); ++rep) {
             Inputs in;
             fill_inputs(M, in, n, rep, g);
-            IRun I = run_ir(M, in);
-            MRun Mr = run_machine(M, A, in, g);
-            const std::string d = !I.ok ? "IR: " + I.err : !Mr.ok ? "machine: " + Mr.err : agree(M, I, Mr);
-            if (!d.empty()) bt_fail = std::format("{} = {} run {}: {}", M.trip_name(), n, rep, d);
+            const HostedRun H = run_both(M, A, in, g, corpus_host(M, g, rep));
+            if (!H.diff.empty()) bt_fail = std::format("{} = {} run {}: {}", M.trip_name(), n, rep, H.diff);
             ++bt;
         }
     }

@@ -57,17 +57,21 @@
 //                            loaded; stdio capture, sandboxed fs_read, `../` traversal / missing policy cap / byte quota
 //                            rejections, 20 ms DeadlineExceeded and cross-thread ManualCancel with Win64 non-volatile
 //                            register checks, watchdog_poll overhead (ns / poll) and per-call timings ("phase2_4").
-//   jot build <file.jots> --format <coff|dll|elf-obj|elf-so> [--arch x86_64|arm64] -o <out> [--emit-c-header <h>] [--emit-rs <rs>] [--json]
+//   jot build <file.jots> --format <coff|dll|elf-obj|elf-so|pe-exe|elf-exe> [--arch x86_64|arm64] -o <out> [--emit-c-header <h>] [--emit-rs <rs>] [--json]
 //                            Phase 2.5: parse -> verify_ir -> compile -> certify (JOT-CERT/6) -> hybrid-verify (JOT-HYBRID/8) ->
 //                            jot::aot::emit_binary (x86-64), or generic @wave -> AArch64 NEON -> ARM64 Minimal TCB -> ELF64 EM_AARCH64
 //                            .o (arm64); optional C23 / C++23 header and Rust FFI bindings. Every artifact is built in memory and
 //                            written all-or-nothing (sibling temporary + rename); capability units are refused (aot.requires_pure_unit).
+//                            Phase S1: pe-exe / elf-exe emit a standalone console program (x86-64, zero CRT / libc) from a pure or
+//                            capability unit whose parameters _start can provide; elf-exe is written with mode 0755.
 //   Phase 2.5 (Slice 2.5C) bench extensions ("phase2_5"): dot_f64 / vec3_scale_aos / eval_bytecode_switch / modular_hash_pipeline /
 //                            sort_shell_u64 emitted as standalone .dll (LoadLibraryW + GetProcAddress) / .so (dlopen + dlsym) into a
 //                            temporary directory, executed natively through jot_<unit> (parity vs the gated in-process unit and the
 //                            C++ reference, exported cert_digest / ir_root checked), COFF / ELF64 x86-64 / ELF64 AArch64 objects and
 //                            C / Rust bindings validated in memory (magic, sizes, determinism), cap_stdio_clock_report refused; and all
 //                            20 pure units compiled to AArch64 NEON, ARM64-TCB-verified and emulated against native x86-64 execution.
+//   Phase S1 bench extension ("phase_s1"): cli_hello_jot / cli_file_hash / cli_copy_upper emitted as native executables of the host and
+//                            run as child processes (stdout, written files and exit codes checked).
 #include "jot_aot_emit.hpp"
 #include "jot_arm64_encoder.hpp"
 #include "jot_arm64_wave_compiler.hpp"
@@ -107,9 +111,13 @@
 #include <vector>
 
 #ifndef _WIN32
+#include <cerrno>
+#include <csignal>
 #include <dlfcn.h>
+#include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #endif
 
@@ -986,11 +994,12 @@ void print_usage(FILE* f) {
     jot_io::println(f, "           Human-View Projector: badges, decompiled C++23, live ranges, port model, provenance, x86-64 vs ARM64 NEON");
     jot_io::println(f, "       jot run <file.jots> [--sandbox <dir>] [--timeout-ms <N>] [--allow <csv>] [--file <relpath>] [--arg <val>...] [--set NAME=VALUE...] [--json]");
     jot_io::println(f, "           verify + W^X load + execute under the host CapPolicy sandbox and a SupervisoryWatchdog");
-    jot_io::println(f, "       jot build <file.jots> --format <coff|dll|elf-obj|elf-so> [--arch x86_64|arm64] -o <out> [--emit-c-header <h>] [--emit-rs <rs>] [--json]");
+    jot_io::println(f, "       jot build <file.jots> --format <coff|dll|elf-obj|elf-so|pe-exe|elf-exe> [--arch x86_64|arm64] -o <out> [--emit-c-header <h>] [--emit-rs <rs>] [--json]");
     jot_io::println(f, "           standalone AOT artifact of a verified pure unit (zero external assembler / linker) + C23 / Rust FFI bindings;");
+    jot_io::println(f, "           pe-exe / elf-exe: standalone console program (x86-64; @cap.grant units allowed, no CRT / libc, no FFI headers);");
     jot_io::println(f, "           arm64: generic @wave -> AArch64 NEON + ARM64 Minimal TCB, --format elf-obj (EM_AARCH64)");
     jot_io::println(f, "       jot bench [examples-dir] [--json]");
-    jot_io::println(f, "           certify every unit, check correctness, benchmark vs MSVC / GCC baselines; phase2_5: live AOT .dll / .so + 20-unit ARM64 parity");
+    jot_io::println(f, "           certify every unit, check correctness, benchmark vs MSVC / GCC baselines; phase2_5: live AOT .dll / .so + 20-unit ARM64 parity; phase_s1: standalone executables");
     jot_io::println(f, "       jot probe [--json]");
     jot_io::println(f, "           Live Silicon Physics Auto-Prober (CPUID topology, FMA latency / throughput, GEMM blocking)");
 }
@@ -1834,6 +1843,8 @@ aot::EmitInput aot_input_x86(const Pipeline& P, bool hybrid_verified) {
     in.cert_schema = std::string(kCertSchema);
     in.hybrid_schema = hybrid_schema_tag();
     in.verified = P.ok() && hybrid_verified;
+    in.uses_cap_gate = P.cert.uses_cap_gate;
+    in.cap_slot_offset = P.cert.uses_cap_gate ? size_t(P.cert.cap_slot_offset) : 0;
     return in;
 }
 
@@ -1877,8 +1888,8 @@ bool paths_alias(const std::filesystem::path& a, const std::filesystem::path& b)
 // exist); every file is then staged to a sibling temporary and checked; only when all of them are complete are they
 // committed. A commit moves each existing target aside to a sibling backup before renaming its temporary over it, so a
 // failure at ANY rename rolls back every earlier one: newly installed outputs are removed, replaced ones restored from
-// their backups. No temporary or backup survives either outcome.
-std::expected<void, std::string> write_files_atomically(const std::vector<std::pair<std::filesystem::path, std::string>>& files) {
+// their backups. No temporary or backup survives either outcome. `executable`: files[0] is a program (mode 0755 on POSIX).
+std::expected<void, std::string> write_files_atomically(const std::vector<std::pair<std::filesystem::path, std::string>>& files, bool executable = false) {
     namespace fs = std::filesystem;
     for (const auto& file : files) {
         const fs::path& path = file.first;
@@ -1890,6 +1901,9 @@ std::expected<void, std::string> write_files_atomically(const std::vector<std::p
         const fs::path dir = fs::absolute(path, ec).parent_path();
         if (ec || !fs::is_directory(dir, ec)) return std::unexpected(std::format("output directory of '{}' does not exist", path.string()));
     }
+#ifdef _WIN32
+    static_cast<void>(executable);
+#endif
     const uint64_t tag = splitmix64() ^ uint64_t(std::chrono::steady_clock::now().time_since_epoch().count());
     std::vector<fs::path> tmps, baks;
     auto remove_all = [](const std::vector<fs::path>& ps) {
@@ -1917,6 +1931,15 @@ std::expected<void, std::string> write_files_atomically(const std::vector<std::p
             remove_all(tmps);
             return std::unexpected(std::format("short write to '{}'", path.string()));
         }
+#ifndef _WIN32
+        if (executable && i == 0) {
+            fs::permissions(tmp, fs::perms(0755), ec);
+            if (ec) {
+                remove_all(tmps);
+                return std::unexpected(std::format("cannot make '{}' executable: {}", path.string(), ec.message()));
+            }
+        }
+#endif
     }
     // commit: [backup existing target] -> rename temporary over it; any failure undoes steps 0..i-1 in reverse
     baks.assign(files.size(), fs::path());
@@ -1984,11 +2007,11 @@ int cmd_build(const std::vector<std::string>& args, bool json, const CacheOption
     std::optional<aot::Arch> arch = aot::Arch::X86_64;
     if (bad.empty()) {
         if (file.empty()) bad = "missing <file.jots>";
-        else if (!fmt_given) bad = "missing --format <coff|dll|elf-obj|elf-so>";
+        else if (!fmt_given) bad = "missing --format <coff|dll|elf-obj|elf-so|pe-exe|elf-exe>";
         else if (!out_given) bad = "missing -o <out>";
-        else if (!(fmt = aot::parse_format(fmt_s))) bad = std::format("invalid --format '{}' (coff|dll|elf-obj|elf-so)", fmt_s);
+        else if (!(fmt = aot::parse_format(fmt_s))) bad = std::format("invalid --format '{}' (coff|dll|elf-obj|elf-so|pe-exe|elf-exe)", fmt_s);
         else if (arch_given && !(arch = aot::parse_arch(arch_s))) bad = std::format("invalid --arch '{}' (x86_64|arm64)", arch_s);
-        else if (*arch == aot::Arch::Arm64 && *fmt != aot::Format::ElfObj) bad = std::format("--arch arm64 emits --format elf-obj only (got '{}')", fmt_s);
+        else if (*arch == aot::Arch::Arm64 && *fmt != aot::Format::ElfObj && !aot::is_exe(*fmt)) bad = std::format("--arch arm64 emits --format elf-obj only (got '{}')", fmt_s);
     }
     if (bad.empty()) {
         // every output must be a distinct path, and none may overwrite the source
@@ -2026,6 +2049,12 @@ int cmd_build(const std::vector<std::string>& args, bool json, const CacheOption
         }
         return 2;
     };
+    if (aot::is_exe(*fmt)) {
+        if (*arch != aot::Arch::X86_64) return fail(std::format("aot.unsupported_format: --format {} is x86-64 only", aot::format_name(*fmt)));
+        if (h_given || rs_given) {
+            return fail(std::format("aot.exe_no_ffi_headers: --format {} is a program, not a library: it has no FFI header", aot::format_name(*fmt)));
+        }
+    }
     if (!json) jot_io::println("jot build {}  --format {} --arch {}", file, aot::format_name(*fmt), aot::arch_name(*arch));
     auto first_diag = [](const std::vector<Diagnostic>& d) {
         return d.empty() ? std::string("no diagnostic") : std::format("{} {}: {}", d.front().code, d.front().where, d.front().message);
@@ -2090,9 +2119,9 @@ int cmd_build(const std::vector<std::string>& args, bool json, const CacheOption
         if (!r) return fail(r.error());
         files.emplace_back(rs, std::move(*r));
     }
-    if (auto w = write_files_atomically(files); !w) return fail(w.error());
+    if (auto w = write_files_atomically(files, aot::is_exe(*fmt)); !w) return fail(w.error());
 
-    const std::string cert_digest = to_hex(in.cert_digest), ir_root = to_hex(in.ir_root);
+    const std::string cert_digest = to_hex(in.cert_digest), ir_root = to_hex(in.ir_root), granted = cap_mask_text(in.contract.granted_caps);
     if (json) {
         JArr exports;
         for (const std::string& e : bin->exports) exports.add(jstr(e));
@@ -2107,6 +2136,7 @@ int cmd_build(const std::vector<std::string>& args, bool json, const CacheOption
                                   .add("text_bytes", jnum(uint64_t(bin->text_bytes)))
                                   .add("rodata_bytes", jnum(uint64_t(bin->rodata_bytes)))
                                   .add("cert_bytes", jnum(uint64_t(bin->cert_bytes)))
+                                  .add("granted_caps", jstr(granted))
                                   .add("symbol", jstr(bin->symbol_name))
                                   .add("exports", exports.str())
                                   .add("cert_schema", jstr(in.cert_schema))
@@ -2126,7 +2156,8 @@ int cmd_build(const std::vector<std::string>& args, bool json, const CacheOption
                     aot::arch_name(*arch), out, bin->bytes.size(), bin->text_bytes, bin->rodata_bytes, bin->cert_bytes, in.code.size());
     std::string ex;
     for (const std::string& e : bin->exports) ex += (ex.empty() ? "" : ", ") + e;
-    jot_io::println("  [exports]   {}", ex);
+    if (!ex.empty()) jot_io::println("  [exports]   {}", ex);
+    jot_io::println("  [caps]      @cap.grant({})", granted);
     jot_io::println("  [cert]      {}  cert_digest = {}", in.cert_schema, cert_digest);
     jot_io::println("  [ir_root]   {}", ir_root);
     if (h_given) jot_io::println("  [c_header]  {}  ({} B, C23 / C++23)", c_header, files[1].second.size());
@@ -2638,8 +2669,330 @@ std::string artifact_header_check(std::span<const uint8_t> b, aot::Format fmt, a
             if (u16(18) != (arch == aot::Arch::Arm64 ? 183u : 62u)) return "e_machine mismatch";
             return "";
         }
+        case aot::Format::PeExe: {
+            if (b.size() < 0x40 || b[0] != 'M' || b[1] != 'Z') return "missing MZ";
+            const size_t pe = u32(0x3C);
+            if (u32(pe) != 0x00004550u || u16(pe + 4) != 0x8664) return "not a PE image for AMD64";
+            if (u32(pe + 8) != 0) return "TimeDateStamp is not zero";
+            if ((u16(pe + 22) & 0x2002) != 0x0002) return "not an executable image (or IMAGE_FILE_DLL set)";
+            if (u16(pe + 24 + 68) != 3) return "subsystem is not WINDOWS_CUI";
+            if ((u16(pe + 24 + 70) & 0x0160) != 0x0160) return "HIGH_ENTROPY_VA | DYNAMIC_BASE | NX_COMPAT not set";
+            return "";
+        }
+        case aot::Format::ElfExe: {
+            if (b.size() < 64 || b[0] != 0x7F || b[1] != 'E' || b[2] != 'L' || b[3] != 'F' || b[4] != 2 || b[5] != 1) return "not a little-endian ELF64 file";
+            if (u16(16) != 2 || u16(18) != 62) return "not ET_EXEC for EM_X86_64";
+            for (size_t i = 0; i < u16(56); ++i) {
+                const size_t ph = u32(32) + i * u16(54);
+                const uint32_t type = u32(ph), flags = u32(ph + 4);
+                if (type == 2 || type == 3) return "PT_DYNAMIC / PT_INTERP in a static executable";
+                if (type == 1 && (flags & 3) == 3) return "a writable and executable PT_LOAD";
+                if (type == 0x6474E551u && (flags & 1) != 0) return "executable stack";
+            }
+            return "";
+        }
     }
     return "unknown format";
+}
+
+// =====================================================================================
+// Phase S1: standalone executables run as independent OS processes (bench "phase_s1")
+// =====================================================================================
+#ifdef _WIN32
+inline constexpr aot::Format kNativeExeFormat = aot::Format::PeExe;
+inline constexpr const char* kNativeExeExt = ".exe";
+#else
+inline constexpr aot::Format kNativeExeFormat = aot::Format::ElfExe;
+inline constexpr const char* kNativeExeExt = "";
+#endif
+
+struct ChildRun {
+    uint32_t exit_code = 0;
+    std::string out;  // stdout
+};
+
+// Runs `exe` with working directory `dir` and the given arguments (none may contain '"'), an empty stdin and captured
+// stdout (at most one pipe buffer: the examples print a line). A child still alive after 30 s is killed and reported.
+std::expected<ChildRun, std::string> run_child(const std::filesystem::path& exe, const std::filesystem::path& dir, const std::vector<std::string>& args) {
+    constexpr int kTimeoutMs = 30000;
+    ChildRun r;
+#ifdef _WIN32
+    struct Handle {
+        HANDLE h = nullptr;
+        Handle() = default;
+        Handle(const Handle&) = delete;
+        Handle& operator=(const Handle&) = delete;
+        ~Handle() { close(); }
+        void close() {
+            if (h != nullptr && h != INVALID_HANDLE_VALUE) CloseHandle(h);
+            h = nullptr;
+        }
+    };
+    SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
+    Handle rd, wr, nul, proc, thread;
+    if (!CreatePipe(&rd.h, &wr.h, &sa, 1u << 16) || !SetHandleInformation(rd.h, HANDLE_FLAG_INHERIT, 0)) {
+        return std::unexpected(std::format("CreatePipe failed (error {})", GetLastError()));
+    }
+    nul.h = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, nullptr);
+    if (nul.h == INVALID_HANDLE_VALUE) return std::unexpected(std::format("cannot open NUL (error {})", GetLastError()));
+    std::wstring cmd = L"\"" + exe.wstring() + L"\"";
+    for (const std::string& a : args) cmd += L" \"" + std::filesystem::path(a).wstring() + L"\"";
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdInput = nul.h;
+    si.hStdOutput = wr.h;
+    si.hStdError = wr.h;
+    PROCESS_INFORMATION pi{};
+    if (!CreateProcessW(exe.c_str(), cmd.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, dir.c_str(), &si, &pi)) {
+        return std::unexpected(std::format("CreateProcessW failed (error {})", GetLastError()));
+    }
+    proc.h = pi.hProcess;
+    thread.h = pi.hThread;
+    wr.close();
+    if (WaitForSingleObject(proc.h, DWORD(kTimeoutMs)) != WAIT_OBJECT_0) {
+        TerminateProcess(proc.h, 1);
+        WaitForSingleObject(proc.h, INFINITE);
+        return std::unexpected(std::string("timed out"));
+    }
+    DWORD code = 0;
+    if (!GetExitCodeProcess(proc.h, &code)) return std::unexpected(std::string("GetExitCodeProcess failed"));
+    r.exit_code = code;
+    char buf[4096];
+    for (DWORD n = 0; ReadFile(rd.h, buf, DWORD(sizeof(buf)), &n, nullptr) && n > 0;) r.out.append(buf, n);
+#else
+    std::vector<char*> argv;
+    std::string exe_s = exe.string();
+    std::vector<std::string> own = args;
+    argv.push_back(exe_s.data());
+    for (std::string& a : own) argv.push_back(a.data());
+    argv.push_back(nullptr);
+    char* const envp[] = {nullptr};
+    int fds[2] = {-1, -1};
+    if (pipe2(fds, O_CLOEXEC) != 0) return std::unexpected(std::format("pipe2 failed: {}", std::strerror(errno)));
+    const pid_t pid = fork();
+    if (pid == 0) {  // async-signal-safe calls only
+        const int null = ::open("/dev/null", O_RDWR);
+        if (null < 0 || dup2(null, 0) < 0 || dup2(fds[1], 1) < 0 || dup2(null, 2) < 0 || chdir(dir.c_str()) != 0) _exit(125);
+        execve(argv[0], argv.data(), envp);
+        _exit(125);
+    }
+    ::close(fds[1]);
+    if (pid < 0) {
+        ::close(fds[0]);
+        return std::unexpected(std::format("fork failed: {}", std::strerror(errno)));
+    }
+    int status = 0;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(kTimeoutMs);
+    bool timed_out = false;
+    for (pid_t w = 0; (w = waitpid(pid, &status, timed_out ? 0 : WNOHANG)) != pid;) {
+        if (w < 0 && errno != EINTR) {
+            ::close(fds[0]);
+            return std::unexpected(std::format("waitpid failed: {}", std::strerror(errno)));
+        }
+        if (!timed_out && std::chrono::steady_clock::now() > deadline) {
+            timed_out = true;
+            kill(pid, SIGKILL);
+        } else if (!timed_out) {
+            std::this_thread::sleep_for(std::chrono::microseconds(200));
+        }
+    }
+    char buf[4096];
+    for (ssize_t n = 0; (n = ::read(fds[0], buf, sizeof(buf))) > 0 || (n < 0 && errno == EINTR);) {
+        if (n > 0) r.out.append(buf, size_t(n));
+    }
+    ::close(fds[0]);
+    if (timed_out) return std::unexpected(std::string("timed out"));
+    if (!WIFEXITED(status)) return std::unexpected(std::format("killed by signal {}", WIFSIGNALED(status) ? WTERMSIG(status) : 0));
+    r.exit_code = uint32_t(WEXITSTATUS(status));
+#endif
+    return r;
+}
+
+// Emits the three CLI examples as native executables of the host and runs them without any jot runtime: stdout, written
+// files and exit codes are checked against host-side references.
+bool bench_phase_s1(const std::filesystem::path& examples, const std::function<void(const std::string&)>& line, JObj& out) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const fs::path tmp = fs::temp_directory_path(ec) /
+                         std::format("jot_phase_s1_{:016x}", splitmix64() ^ uint64_t(std::chrono::steady_clock::now().time_since_epoch().count()));
+    fs::create_directories(tmp, ec);
+    const bool tmp_ok = !ec;
+
+    std::string text = "The quick brown fox jumps over the lazy dog 0123456789 {|}~ `az` \n";
+    for (int i = 0; i < 256; ++i) text.push_back(char(i));
+    std::string big;  // larger than one 64 KiB hash buffer
+    while (big.size() < 100000) big += std::format("{:x}", splitmix64());
+    const auto fnv_hex = [](std::string_view s) {
+        uint64_t h = 0xcbf29ce484222325ull;
+        for (char c : s) h = (h ^ uint8_t(c)) * 0x100000001b3ull;
+        return std::format("{:016x}\n", h);
+    };
+    std::string upper = text;
+    for (char& c : upper) c = c >= 'a' && c <= 'z' ? char(c - 32) : c;
+    const auto put = [&](const char* name, const std::string& bytes) {
+        std::ofstream f(tmp / name, std::ios::binary | std::ios::trunc);
+        f.write(bytes.data(), std::streamsize(bytes.size()));
+    };
+    put("in put.txt", text);  // the blank exercises argument quoting
+    put("big.txt", big);
+    put("empty.txt", {});
+
+    struct Case {
+        const char* what;
+        std::vector<std::string> args;
+        uint32_t exit_code;
+        std::string out;
+        const char* file = nullptr;             // written file to check
+        std::optional<std::string> contents{};  // nullopt: must not exist
+    };
+    struct Unit {
+        const char* name;
+        std::vector<Case> cases;
+    };
+    const Unit units[] = {
+        {"cli_hello_jot", {{"no arguments", {}, 0, "hello from standalone jot\n"}, {"ignored argument", {"x"}, 0, "hello from standalone jot\n"}}},
+        {"cli_file_hash",
+         {{"file", {"in put.txt"}, 0, fnv_hex(text)},
+          {"first 64 KiB of a larger file", {"big.txt"}, 0, fnv_hex(std::string_view(big).substr(0, 65536))},
+          {"empty file", {"empty.txt"}, 0, fnv_hex({})},
+          {"missing argument", {}, 1, ""},
+          {"empty argument", {""}, 1, ""},
+          {"missing file", {"no such file"}, 2, ""}}},
+        {"cli_copy_upper",
+         {{"copy", {"in put.txt", "out put.txt"}, 0, "OK\n", "out put.txt", upper},
+          {"overwrite with an empty file", {"empty.txt", "out put.txt"}, 0, "OK\n", "out put.txt", std::string()},
+          {"missing output argument", {"in put.txt"}, 1, ""},
+          {"missing input file", {"no such file", "never.txt"}, 2, "", "never.txt", std::nullopt}}},
+    };
+
+    JArr units_json, rej_json;
+    size_t units_passed = 0, runs = 0, runs_passed = 0;
+    for (const Unit& u : units) {
+        std::string why = tmp_ok ? "" : "no temporary directory";
+        JArr runs_json;
+        size_t ok_runs = 0, bytes = 0, code_bytes = 0;
+        std::string grants, digest;
+        auto P = run_pipeline((examples / (std::string(u.name) + ".jots")).string());
+        if (why.empty() && !P) why = P.error();
+        if (why.empty() && !P->ok()) why = "rejected by verify_ir / the Minimal TCB";
+        if (why.empty()) {
+            const aot::EmitInput in = aot_input_x86(*P, verify_hybrid(P->ir, P->kernel.code, P->cert).verified);
+            code_bytes = in.code.size();
+            grants = cap_mask_text(in.contract.granted_caps);
+            digest = to_hex(in.cert_digest);
+            const auto a = aot::emit_binary(in, kNativeExeFormat), b = aot::emit_binary(in, kNativeExeFormat);
+            // the verified body is in the image byte for byte, except for the sealed gate slot
+            const auto body = in.code.first(in.code.size() - (in.uses_cap_gate ? 8 : 0));
+            if (!a || !b) why = !a ? a.error() : b.error();
+            else if (a->bytes != b->bytes) why = "two emissions differ";
+            else if (std::ranges::search(a->bytes, body).empty()) why = "the verified body is not in the image";
+            else why = artifact_header_check(a->bytes, kNativeExeFormat, aot::Arch::X86_64);
+            // no library format and no FFI header for a capability unit
+            size_t refused = 0;
+            for (aot::Format f : {aot::Format::CoffObj, aot::Format::PeDll, aot::Format::ElfObj, aot::Format::ElfSo}) {
+                const auto r = aot::emit_binary(in, f);
+                refused += !r && r.error().starts_with("aot.requires_pure_unit") ? 1 : 0;
+            }
+            const auto h = aot::emit_c_header(in);
+            const auto rs = aot::emit_rust_ffi(in);
+            refused += !h && h.error().starts_with("aot.requires_pure_unit") ? 1 : 0;
+            refused += !rs && rs.error().starts_with("aot.requires_pure_unit") ? 1 : 0;
+            if (why.empty() && refused != 6) why = "a library format or FFI header accepted a capability unit";
+            if (why.empty()) {
+                bytes = a->bytes.size();
+                const fs::path exe = tmp / (std::string(u.name) + kNativeExeExt);
+                if (auto w = write_files_atomically({{exe, std::string(a->bytes.begin(), a->bytes.end())}}, /*executable=*/true); !w) why = w.error();
+                for (const Case& c : u.cases) {
+                    if (!why.empty()) break;
+                    ++runs;
+                    std::string bad;
+                    const auto t0 = std::chrono::steady_clock::now();
+                    const auto r = run_child(exe, tmp, c.args);
+                    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                    if (!r) bad = r.error();
+                    else if (r->exit_code != c.exit_code) bad = std::format("exit code {} != {}", r->exit_code, c.exit_code);
+                    else if (r->out != c.out) bad = "stdout differs";
+                    if (bad.empty() && c.file != nullptr) {
+                        if (fs::exists(tmp / c.file) != c.contents.has_value()) bad = "output file presence";
+                        else if (c.contents) {
+                            std::ifstream f(tmp / c.file, std::ios::binary);
+                            if (std::string(std::istreambuf_iterator<char>(f), {}) != *c.contents) bad = "output file contents differ";
+                        }
+                    }
+                    ok_runs += bad.empty() ? 1 : 0;
+                    line(std::format("   [run]  {:<15} {:<30} exit {}  {:.1f} ms  {}", u.name, c.what, r ? std::format("{}", r->exit_code) : "-", ms,
+                                     bad.empty() ? "PASS" : "FAIL: " + bad));
+                    runs_json.add(JObj()
+                                      .add("case", jstr(c.what))
+                                      .add("exit_code", r ? jnum(uint64_t(r->exit_code)) : std::string("null"))
+                                      .add("expected_exit_code", jnum(uint64_t(c.exit_code)))
+                                      .add("stdout_bytes", jnum(uint64_t(r ? r->out.size() : 0)))
+                                      .add("ms", jnum(ms))
+                                      .add("error", bad.empty() ? std::string("null") : jstr(bad))
+                                      .add("passed", jbool(bad.empty()))
+                                      .str());
+                }
+            }
+        }
+        const bool ok = why.empty() && ok_runs == u.cases.size();
+        units_passed += ok ? 1 : 0;
+        runs_passed += ok_runs;
+        line(std::format("   [exe]  {:<15} @cap.grant({})  {} B, verified body {} B  {}/{} runs  {}", u.name, grants, bytes, code_bytes, ok_runs,
+                         u.cases.size(), ok ? "PASS" : "FAIL"));
+        if (!why.empty()) line("          ! " + why);
+        units_json.add(JObj()
+                           .add("unit", jstr(u.name))
+                           .add("granted_caps", jstr(grants))
+                           .add("bytes", jnum(uint64_t(bytes)))
+                           .add("code_bytes", jnum(uint64_t(code_bytes)))
+                           .add("cert_digest", jstr(digest))
+                           .add("runs", runs_json.str())
+                           .add("error", why.empty() ? std::string("null") : jstr(why))
+                           .add("passed", jbool(ok))
+                           .str());
+    }
+
+    // units _start cannot enter
+    struct Refusal {
+        const char* name;
+        const char* code;
+    };
+    size_t rej_passed = 0;
+    constexpr Refusal kRefusals[] = {{"dot_f64", "aot.exe_bad_return_type"}, {"axpy_f32", "aot.exe_requires_self_provisioned_params"}};
+    for (const Refusal& x : kRefusals) {
+        auto P = run_pipeline((examples / (std::string(x.name) + ".jots")).string());
+        std::string got = P ? "" : P.error();
+        bool ok = P.has_value() && P->ok();
+        if (ok) {
+            const aot::EmitInput in = aot_input_x86(*P, true);
+            for (aot::Format f : {aot::Format::PeExe, aot::Format::ElfExe}) {
+                const auto r = aot::emit_binary(in, f);
+                got = r ? "emitted" : r.error();
+                ok &= got.starts_with(x.code);
+            }
+        }
+        rej_passed += ok ? 1 : 0;
+        line(std::format("   [rej]  {:<15} -> {}  {}", x.name, got.substr(0, got.find(':')), ok ? "PASS" : "FAIL"));
+        rej_json.add(JObj().add("unit", jstr(x.name)).add("expected", jstr(x.code)).add("error", jstr(got)).add("passed", jbool(ok)).str());
+    }
+    fs::remove_all(tmp, ec);
+    const bool removed = tmp_ok && !fs::exists(tmp, ec);
+    const bool ok = units_passed == std::size(units) && rej_passed == std::size(kRefusals) && removed;
+    line(std::format("   phase_s1: {}/{} standalone {} programs, {}/{} child processes, {}/{} refusals; temporary directory removed: {} -> {}", units_passed,
+                     std::size(units), aot::format_name(kNativeExeFormat), runs_passed, runs, rej_passed, std::size(kRefusals), removed ? "yes" : "NO",
+                     ok ? "PASS" : "FAIL"));
+    out.add("format", jstr(aot::format_name(kNativeExeFormat)))
+        .add("runtime", jstr("_start + __jot_cap_dispatch (jot_aot_exe_runtime.hpp): zero CRT / libc, zero external assembler / linker"))
+        .add("units", units_json.str())
+        .add("units_total", jnum(uint64_t(std::size(units))))
+        .add("units_passed", jnum(uint64_t(units_passed)))
+        .add("runs_total", jnum(uint64_t(runs)))
+        .add("runs_passed", jnum(uint64_t(runs_passed)))
+        .add("refusals", rej_json.str())
+        .add("temp_dir_removed", jbool(removed))
+        .add("passed", jbool(ok));
+    return ok;
 }
 
 uint64_t norm_scalar_bits(ScalarTy t, uint64_t v) {
@@ -6706,6 +7059,12 @@ int cmd_bench(const std::filesystem::path& examples, bool json) {
     }
     all_ok &= p25_ok;
 
+    // ---------------- Phase S1: standalone executables as independent OS processes ----------------
+    JObj s1_json;
+    say("");
+    say("== phase_s1  standalone {} programs (zero CRT / libc, zero external linker), run as child processes", aot::format_name(kNativeExeFormat));
+    all_ok &= bench_phase_s1(examples, [&](const std::string& l) { say("{}", l); }, s1_json);
+
     // ---------------- Phase 2: multi-core P-core topology (channel, gemm_f32_mt, spmv_csr_f32_mt) ----------
     JObj mc_json;
     bool mc_ok = true;
@@ -7290,6 +7649,7 @@ int cmd_bench(const std::filesystem::path& examples, bool json) {
                                  .add("passed", jbool(p24_ok))
                                  .str())
             .add("phase2_5", p25_json.str())
+            .add("phase_s1", s1_json.str())
             .add("result", jstr(all_ok ? "ALL CHECKS PASSED" : "CHECK FAILURES"));
         jot_io::println("{}", doc.str());
     }

@@ -1,0 +1,99 @@
+@unit cli_file_hash
+@cap.grant(args, fs_read, stdio)
+@axiom spec(Cap:u64, Buf:region_mut<u8,Cap>, Path:region_mut<u8,4096>, Out:region_mut<u8,32>) -> u64 {
+  fp.mode(strict_ieee, ftz_daz=off)
+  axiom.grounding(dim: Path -> Buf -> Out, step: h(i+1) == (h(i) xor Buf[i]) * 1099511628211 mod 2^64, oracle: spec(0,Buf,Path,Out) == 0)
+  req region.disjoint(Path, Buf)
+  req region.disjoint(Path, Out)
+  req region.disjoint(Buf, Out)
+  req proof.align(Buf, 64)
+  req proof.align(Path, 1)
+  req proof.align(Out, 8)
+  req proof.size(Cap <= 65536)
+  req arena.reserve_va(Buf, max_bytes = 65536, align = 64)
+  req proof.borrow(Buf, exclusive)
+  req proof.borrow(Path, exclusive)
+  req proof.borrow(Out, exclusive)
+  ensures plen == cap.args_copy(0, Path, 4096) copies the first command line argument into Path[0..min(plen, 4096)]
+  ensures plen == 0 or plen > 4096 => result == 1 and stdout == empty
+  ensures n == cap.fs_read(Path, plen, Buf, Cap) reads the first min(size, Cap) bytes of the file named Path[0..plen] into Buf
+  ensures n == u64_max => result == 2 and stdout == empty
+  ensures n != u64_max => Out[0..16] == lower_hex16(h(n)) and Out[16] == 0x0a, h(0) == 14695981039346656037
+  ensures n != u64_max => stdout == Out[0..17]
+  ensures n != u64_max => result == 0 when all 17 bytes reach stdout, 3 otherwise
+  ensures writes(Buf, Path, Out)
+}
+@topology topo(Cap, Buf, Path, Out) {
+  tier.residency(Buf, l1_stream)
+  tier.residency(Path, l1_hot)
+  tier.residency(Out, l1_hot)
+  layout.synthesize(Buf, contiguous<align=64>)
+  layout.synthesize(Path, contiguous<align=1>)
+  layout.synthesize(Out, contiguous<align=8>)
+  core.pin(pcore, efficiency_class > 0)
+}
+@wave pipe<W=1>(Cap, Buf, Path, Out) verifies_algebraic(spec) {
+  %one:u64 = const.u64(1)
+  %plen:u64 = cap.args_copy(0, Path, 4096)
+  %pm1:u64 = isub(%plen, 1)
+  %named:bool = cmp.lt(%pm1, 4096)
+  wave.if (%named) -> (%r:u64) {
+    %n:u64 = cap.fs_read(Path, %plen, Buf, Cap)
+    %fail:u64 = const.u64(18446744073709551615)
+    %bad:bool = cmp.eq(%n, %fail)
+    wave.if (%bad) -> (%r1:u64) {
+      %two:u64 = const.u64(2)
+      wave.yield(%two)
+    }
+    wave.else {
+      %short:bool = cmp.lt(%n, Cap)
+      %m:u64 = select.scalar(%short, %n, Cap)
+      %h0:u64 = const.u64(14695981039346656037)
+      %p:u64 = const.u64(1099511628211)
+      wave.for %i = 0 to %m step 1 unroll(4) iter(%h = %h0) -> (%h1) {
+        proof.terminates(steps = %m)
+        proof.affine_bounds(%i < Cap)
+        %b:u8 = load.scalar<u8>(Buf, %i)
+        %bz:u64 = cast.zext<u64>(%b)
+        %x:u64 = bit.xor(%h, %bz)
+        %h2:u64 = imul(%x, %p)
+        wave.yield(%h2)
+      }
+      wave.for %k = 0 to 16 step 1 unroll(1) {
+        proof.terminates(steps = 16)
+        proof.affine_bounds(%k < 32)
+        %k4:u64 = bit.shl(%k, 2)
+        %sh:u64 = isub(60, %k4)
+        %v:u64 = bit.shr(%h1, %sh)
+        %nib:u64 = bit.and(%v, 15)
+        %dec:bool = cmp.lt(%nib, 10)
+        %c0:u64 = iadd(%nib, 48)
+        %c1:u64 = iadd(%nib, 87)
+        %c:u64 = select.scalar(%dec, %c0, %c1)
+        %byte:u8 = cast.trunc<u8>(%c)
+        store.scalar(Out, %k, %byte)
+      }
+      %nl:u64 = const.u64(10)
+      %nlb:u8 = cast.trunc<u8>(%nl)
+      store.scalar(Out, 16, %nlb)
+      %w:u64 = cap.stdio_write(Out, 17)
+      %ok:bool = cmp.eq(%w, 17)
+      %zero:u64 = const.u64(0)
+      %three:u64 = const.u64(3)
+      %r2:u64 = select.scalar(%ok, %zero, %three)
+      wave.yield(%r2)
+    }
+    wave.yield(%r1)
+  }
+  wave.else {
+    wave.yield(%one)
+  }
+  wave.return(%r)
+}
+@silicon[x86_64.avx2_golden_cove] lowers(pipe<W=1>) verifies_hybrid(spec) {
+  abi.reg_graph in(Cap=>rcx, Buf=>rdx, Path=>r8, ctx=>r9) out(result=>rax) clobber(rax, rcx, rdx, r8, r9, r10, r11, ymm0..ymm5) save(rbx, rsi, rdi, r12, r13, r14, r15) preserve(win64_nonvolatile)
+  abi.spill_frame(auto, max_scratch=64)
+  code.dsb_align(64)
+  uop.lower(wave_ssa)
+  proof.hazard_free(no_syscall, no_rowhammer, no_evex, no_indirect_branch, vzeroupper_before_ret, wx_cfi)
+}
