@@ -18596,7 +18596,11 @@ inline void ctx_step(const XInst& x, CtxState& s) {
     } else if (x.two_byte && x.op2 >= 0xB6 && x.op2 <= 0xBF && x.op2 != 0xBA) {
         // movzx / movsx / popcnt / tzcnt / lzcnt: no pointer
     } else {  // arithmetic, exchanges, cmov: may combine or select any of its registers
-        may = (s.may & d) != 0 || in(s.may, x.reg) || (!x.mem && in(s.may, x.rm));
+        // In the opcode groups 80..83 / C0 C1 D0..D3 / F6 F7 FE FF, ModRM.reg is the operation (x.digit), not an operand:
+        // `shr rax, 3` (C1 /5) must not inherit the taint of rbp.
+        const bool group = legacy && ((x.op >= 0x80 && x.op <= 0x83) || x.op == 0xC0 || x.op == 0xC1 || (x.op >= 0xD0 && x.op <= 0xD3) ||
+                                      x.op == 0xF6 || x.op == 0xF7 || x.op == 0xFE || x.op == 0xFF);
+        may = (s.may & d) != 0 || (!group && in(s.may, x.reg)) || (!x.mem && in(s.may, x.rm));
     }
     s.must = uint16_t(must ? s.must | d : s.must & ~d);
     s.may = uint16_t(may ? s.may | d : s.may & ~d);
@@ -18651,7 +18655,9 @@ inline std::optional<std::vector<CtxState>> ctx_flow(const UnitModel& M, std::sp
                             e.mslot.clear();
                             e.yslot.clear();
                             changed |= fns[callee->second].entry.join(e);
-                            s.may = uint16_t(s.may | fns[callee->second].exit.may);
+                            // Non-volatile registers come back with this caller's own values (as `must` assumes below); what
+                            // the callee's exit state says about them describes its other callers.
+                            s.may = uint16_t(s.may | (fns[callee->second].exit.may & kVolatile));
                             s.escaped = s.escaped || fns[callee->second].exit.escaped;
                         }
                         s.must = uint16_t(s.must & ~kVolatile);
