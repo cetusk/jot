@@ -1,4 +1,4 @@
-// Milestone 0.1.1 through Phase 2.5, Win64 / AVX2. Mutated machine code is for static checks only.
+// Milestone 0.1.1 through Phase S2, Win64 ABI / AVX2. Mutated machine code is for static checks only.
 #include "jot_aot_emit.hpp"
 #include "jot_cache.hpp"
 #include "jot_runtime_win64.hpp"
@@ -6877,10 +6877,510 @@ void review_phase_s1(const s1::Examples& x, Expect expect) {
            "src/jot_hybrid_verify.hpp:18121  after saving ctx to rsi and reusing r9 for Out, byte stores to Out are reported as ctx stores");
 }
 
+// 33. Phase S2: imports, byte tables, CLI operations and function span limits.
+namespace s2 {
+using s1::put;
+using F = aot::Format;
+using K = abi::KernelCtx;
+static_assert(sizeof(K) == 320 && alignof(K) == 64 && offsetof(K, rodata) == 0 && offsetof(K, arg) == 8 &&
+              offsetof(K, watchdog_flag) == 64 && offsetof(K, cap_ctx) == 72 && offsetof(K, cap_args) == 80 &&
+              offsetof(K, region_bounds) == 112 && offsetof(K, region_count) == 304 && offsetof(K, reserved0) == 308 &&
+              offsetof(K, const_pool) == 312 && abi::kCtxConstPoolOffset == 312);
+
+bool diagnostic(const UnitIR& ir, std::string_view code) {
+    const auto v = verify_ir(ir);
+    return !v.ok && std::ranges::any_of(v.diagnostics, [&](const auto& d) { return d.code == code; });
+}
+
+UnitIR load(const fs::path& file, std::vector<fs::path>* files = nullptr) {
+    auto ir = load_jots_with_imports(file, files);
+    if (!ir) throw std::runtime_error(ir.error().str());
+    return std::move(*ir);
+}
+
+bool import_error(const fs::path& file, std::string_view code) {
+    const auto ir = load_jots_with_imports(file);
+    return !ir && ir.error().message.contains(code);
+}
+
+void imports(const fs::path& dir) {
+    const auto root = dir / "root.jots", sub = dir / "sub";
+    fs::create_directory(sub);
+    for (const auto* path : {"", " ", "a b.jots", "a\tb.jots", "a\\b.jots", "d:x.jots", "/a.jots", "../b.jots",
+                             "a/../b.jots", "a.jots/", "a.jots.bak", "a.JOTS", "x.jotb", "x\"y.jots"}) {
+        put(root, std::format("@import \"{}\"\n", path));
+        check(import_error(root, "ir.import_bad_path"), std::format("bad import path '{}'", path));
+    }
+    for (const auto* bad : {"@import lib.jots", "@import[x] \"lib.jots\"", "@import \"lib.jots\" {\n}"}) {
+        put(root, bad);
+        check(import_error(root, "ir.import_bad_path"), bad);
+    }
+    put(root, "@import \"./root.jots\"\n");
+    check(import_error(root, "ir.import_cycle"), "canonical self import");
+    put(root, "@import \"lib.jots\"\n");
+    const auto lib = dir / "lib.jots";
+    check(import_error(root, "ir.import_not_found"), "missing library");
+    put(lib, "@import \"root.jots\"\n");
+    check(import_error(root, "ir.import_cycle"), "two-file cycle");
+    for (const auto* bad : {"unit x", "module m", "cap.grant(none)", "axiom spec", "topology t", "wave pipe", "silicon[x86]", "unknown"}) {
+        put(lib, std::format("@{}\n", bad));
+        check(import_error(root, "ir.import_bad_directive"), bad);
+    }
+
+    const std::string leaf = "@const bytes _a1 = hex(01)\n", left = "@const bytes L = hex(0203)\n",
+                      right = "@const bytes R = hex(04)\n", entry = s1::program("none", "wave.return(%z)");
+    put(sub / "a..b.jots", leaf);
+    put(sub / "l.jots", "@import \"a..b.jots\"\n" + left + std::string(nested_types));
+    put(sub / "r.jots", "@import \"./a..b.jots\"\n" + right);
+    put(root, "@import \"sub/l.jots\"\n@import \"sub/r.jots\"\n@import \"./sub/l.jots\"\n" + entry);
+    std::vector<fs::path> files;
+    const auto ir = load(root, &files);
+    check(files.size() == 3 && ir == parse(leaf + left + std::string(nested_types) + right + entry) && verify_ir(ir).ok && load(root) == ir,
+          "relative DFS post-order, canonical diamond and direct duplicate");
+    const auto bytes = serialize_jotb(ir);
+    const auto back = require(deserialize_jotb(bytes));
+    const auto hash = merkle_root(ir);
+    check(back == ir && serialize_jotb(back) == bytes && merkle_root(back) == hash && !back.count("import"), "merged IR bijection");
+    put(sub / "a..b.jots", "@const bytes _a1 = hex(ff)\n");
+    const auto changed = merkle_root(load(root));
+    check(changed != hash && ProofCache::cache_key(changed) != ProofCache::cache_key(hash), "transitive table changes proof identity");
+
+    auto edge = [](int i) { return std::format("@import \"f{}.jots\"\n", i); };
+    auto file = [&](int i) { return dir / std::format("f{}.jots", i); };
+    put(root, edge(1));
+    for (int i = 1; i < 32; ++i) put(file(i), edge(i + 1));
+    put(file(32), leaf);
+    check(load(root) == parse(leaf), "32 nested imports");
+    put(file(32), edge(33));
+    put(file(33), leaf);
+    check(import_error(root, "ir.import_depth"), "33 nested imports");
+    std::string fan;
+    for (int i = 1; i <= 65; ++i) {
+        put(file(i), std::format("@const bytes t{} = hex(00)\n", i));
+        if (i <= 64) fan += edge(i);
+    }
+    put(root, fan + edge(1));
+    check(load(root).count("const") == 64, "64 distinct files plus duplicate");
+    put(root, fan + edge(65));
+    check(import_error(root, "ir.import_limit"), "65 distinct files");
+}
+
+constexpr std::string_view tables = "@const bytes Pad = hex(ab)\n@const bytes T = hex(0182038405860788f9fafbfcfdfeff80)\n";
+UnitIR indexed(unsigned width) {
+    const auto ty = std::format("u{}", width * 8);
+    const auto ops = std::format("%v:{} = const.load<{}>(T, x)\n  %r:u64 = {}", ty, ty,
+                                 width == 8 ? "iadd(%v, 0)" : "cast.zext<u64>(%v)");
+    return parse(std::string(tables) + format_jots(scalar_ir("u64", "u64", "u64", ops)));
+}
+
+void tables_and_jit() {
+    const Bytes expected{0xab,0,0,0,0,0,0,0, 1,0x82,3,0x84,5,0x86,7,0x88, 0xf9,0xfa,0xfb,0xfc,0xfd,0xfe,0xff,0x80, 0,0,0,0,0,0,0,0};
+    const auto pool = build_const_pool(parse(tables)).value();
+    check(pool && pool->bytes == expected && pool->tables == std::vector<ConstTable>{{"Pad",0,1},{"T",8,16}}, "pool layout and sentinel");
+    uint8_t byte = 0;
+    for (unsigned width : {1u, 2u, 4u, 8u}) {
+        const OpUnit op(indexed(width));
+        const uint64_t n = 16 / width;
+        auto test = [&](uint64_t index) {
+            uint64_t want = 0;
+            if (index < n) std::memcpy(&want, expected.data() + 8 + index * width, width);
+            const auto r = op.call({GA::u64(1), GA::region(&byte, 1), GA::u64(index), GA::u64(0)});
+            check(r.gpr_bits == want, std::format("const.load<u{}> index {}", width * 8, index));
+        };
+        for (uint64_t i = 0; i <= n + 1; ++i) test(i);
+        test(UINT64_MAX);
+    }
+}
+
+void scale() {
+    check(kMaxFunctionSpans == 512 && kSpillMaxFrame == 4096 && kCallGraphMaxStack == 4096 && kCallGraphMaxDepth == 16 &&
+          kWhileMaxSteps == 16777216 && kCertSchema == "JOT-CERT/6" && kProofCacheSchema == "JOT-CACHE/6" &&
+          kHybridVerifierSchema.starts_with("JOT-HYBRID/8 "), "S2 budgets and schema compatibility");
+    Bytes code;
+    std::vector<FunctionSpan> spans;
+    X64Policy policy;
+    policy.call_graph = true;
+    for (uint32_t i = 0; i < 513; ++i) {
+        code.resize(i * 64, 0x90);
+        code.push_back(0xc3);
+        spans.push_back({std::format("f{}", i), i * 64, 1});
+        if (i == 511) {
+            const auto c = verify_x64(code, {}, policy, spans);
+            check(c.verified && c.fn_count == 512 && c.fn_spans == spans && certificate_intact(c), "512 aligned function spans");
+        }
+    }
+    const auto c = verify_x64(code, {}, policy, spans);
+    check(!c.verified && reports(c, "cfi.span_layout") && c.diagnostics.front().message.contains("512"), "513th function refused");
+}
+
+UnitIR table_program() {
+    auto text = s1::program("none", "%n:u64 = const.len(T)\n  %last:u64 = isub(%n, 1)\n"
+                                  "  %v:u8 = const.load<u8>(T, %last)\n  %r:u64 = cast.zext<u64>(%v)\n  wave.return(%r)");
+    const std::string zero = "cast.trunc<u8>(%z)";
+    text.replace(text.find(zero), zero.size(), "const.load<u8>(T, %k)");
+    return parse(std::string(tables) + text);
+}
+
+void aot_tables(const fs::path& dir, const s1::Entry& e) {
+    const auto in = e.input();
+    const auto& bytes = in.contract.const_pool->bytes;
+    const auto exe = dir / "table.exe";
+    for (const auto fmt : {F::CoffObj, F::PeDll, F::ElfObj, F::ElfSo, F::PeExe, F::ElfExe}) {
+        const auto out = require(aot::emit_binary(in, fmt));
+        const Image25 img(out.bytes);
+        const auto at = img.bytes.find(Image25(bytes).bytes);
+        check(at != img.bytes.npos && at % 8 == 0 && out.bytes == require(aot::emit_binary(in, fmt)).bytes,
+              "deterministic aligned AOT table bytes");
+        if (aot::is_exe(fmt)) {
+            const auto layout = fmt == F::PeExe ? s1::pe(img, out, false) : s1::elf(img, out);
+            check(at >= layout.ro && at + bytes.size() <= layout.ro + out.rodata_bytes && (at - layout.ro) % 64 == 0,
+                  "standalone read-only pool");
+            if (fmt != s1::native) continue;
+            put(exe, img.bytes);
+#ifndef _WIN32
+            fs::permissions(exe, fs::perms(0755));
+#endif
+            s1::run(exe, {}, 0x80);
+            continue;
+        }
+        const auto record = fmt == F::CoffObj || fmt == F::PeDll ? img.coff(fmt == F::PeDll, out.exports)
+                                                                : img.elf(fmt == F::ElfSo, false, out.exports);
+        check(record.contains(to_hex(in.ir_root)) && record.contains(to_hex(in.cert_digest)), "AOT merged provenance");
+        if (fmt == F::CoffObj || fmt == F::ElfObj)
+            check(img.bytes.contains("__jot_const_pool_" + in.unit_name), "relocatable pool symbol");
+        if (fmt == Library25::format) {
+            const auto path = dir / (fmt == F::PeDll ? "table.dll" : "table.so");
+            put(path, img.bytes);
+            const Library25 lib(path);
+            alignas(64) std::array<uint8_t, 32> data;
+            data.fill(0xcc);
+            const auto fn = lib.symbol<uint64_t (*)(uint8_t*)>("jot_" + in.unit_name);
+            check(fn(data.data()) == 0x80 && std::equal(bytes.begin() + 8, bytes.begin() + 24, data.begin()) &&
+                  std::all_of(data.begin() + 16, data.end(), [](auto b) { return b == 0; }), "live C ABI table lookup and zero tail");
+        }
+    }
+}
+
+constexpr std::string_view script = "#!/bin/sh\necho 'This script was written and made executable by jot.'\n";
+void old_file(const fs::path& path) {
+    put(path, std::string(512, 'x'));
+#ifndef _WIN32
+    fs::permissions(path, fs::perms(0644));
+#endif
+}
+void payload(const fs::path& path) {
+    check(file25(path) == script, "complete script, no old file tail");
+#ifndef _WIN32
+    check((fs::status(path).permissions() & fs::perms::mask) == fs::perms(0755), "fs_write_exec sets 0755");
+    s1::run(path, {}, 0, "This script was written and made executable by jot.\n");
+#endif
+}
+
+void greeting(const fs::path& dir) {
+    const auto src = fs::path(__FILE__).parent_path().parent_path() / "examples";
+    const auto main = dir / "cli_multi_greet.jots", lib = dir / "cli_multi_lib.jots";
+    fs::copy_file(src / main.filename(), main);
+    fs::copy_file(src / lib.filename(), lib);
+    const auto raw = file25(lib);
+    check(diagnostic(parse(file25(main)), "ir.unresolved_import"), "unresolved entry");
+    const s1::Entry e(load(main));
+    const auto in = e.input();
+    check(e.ir.directives[0].name == "module" && e.ir.directives[1].name == "cap.grant" && e.ir.directives[2].name == "const" &&
+          e.ir.count("const") == 4 && e.ir.count("fn") == 4 && !e.ir.count("import") && e.cert.fn_count == 6 &&
+          e.cert.used_caps == (kCapArgs | kCapFsWrite | kCapStdio), "merged entry, helpers and gate");
+    auto exe = dir / "greet.exe";
+    const auto [rc, meta] = review_cli_json(dir, s1::native == F::PeExe
+        ? L"jot.exe build cli_multi_greet.jots --format pe-exe -o greet.exe --no-cache --json"
+        : L"jot.exe build cli_multi_greet.jots --format elf-exe -o greet.exe --no-cache --json");
+    const auto image = require(aot::emit_binary(in, s1::native));
+    check(!rc && meta.contains(to_hex(in.ir_root)) && file25(exe) == Image25(image.bytes).bytes, "build merged CLI");
+    const auto [bad, why] = review_cli_json(dir, L"jot.exe build cli_multi_greet.jots --format elf-exe -o ./cli_multi_lib.jots --no-cache --json");
+    check(bad && why.contains("overwrite an imported file") && file25(lib) == raw, "build preserves imported inputs");
+    s1::run(exe, {}, 0, "Hello, world!\n");
+    s1::run(exe, {"Grace Hopper"}, 0, "Hello, Grace Hopper!\n");
+    s1::run(exe, {"Ada", "new.sh"}, 0, "Hello, Ada!\n");
+    payload(dir / "new.sh");
+    old_file(dir / "old.sh");
+    s1::run(exe, {"Ada", "old.sh"}, 0, "Hello, Ada!\n");
+    payload(dir / "old.sh");
+    s1::run(exe, {"", "unused.sh"}, 1);
+    s1::run(exe, {"Ada", ""}, 3, "Hello, Ada!\n");
+    check(!fs::exists(dir / "unused.sh"), "invalid name has no output");
+
+    const auto u = require(ExecutableUnit::load(e.code, e.cert, generic_abi, in.contract.min_align));
+    alignas(64) uint8_t arg[64]{}, path[4096]{}, out[128]{};
+    const std::array args{GA::region_mut(arg, 64), GA::region_mut(path, 4096), GA::region_mut(out, 128)};
+    CapPolicy policy;
+    policy.capture_stdio = true;
+    policy.fs_sandbox_root = dir;
+    policy.allowed_caps = in.contract.granted_caps;
+    const auto invoke = [&] { return require(ffi_call_wave_supervised(u, in.contract, args, policy)); };
+    const auto anon = invoke();
+    check(!anon.value.gpr_bits && anon.io.stdout_captured == "Hello, world!\n" && anon.io.io_ops == 2 && anon.io.io_bytes == 14,
+          "supervised helper reads WORLD through r10");
+    old_file(dir / "jit.sh");
+    policy.cli_args = {"Ada", "jit.sh"};
+    const auto named = invoke();
+    check(!named.value.gpr_bits && named.io.stdout_captured == "Hello, Ada!\n" && named.io.io_ops == 5 &&
+          named.io.io_bytes == 3 + 6 + 12 + script.size() && named.io.last_error.empty(), "supervised CLI accounting");
+    payload(dir / "jit.sh");
+    for (const auto missing : {kCapArgs, kCapFsWrite}) {
+        policy.allowed_caps = in.contract.granted_caps & ~uint32_t(missing);
+        check(!ffi_call_wave_supervised(u, in.contract, args, policy), "supervised missing grant");
+    }
+}
+}  // namespace s2
+
+void suite_phase_s2_self_hosting_extensions(const s1::Entry& table, std::string_view bench) {
+    const auto start = bench.find("\"phase_s2\":{");
+    check(start != bench.npos, "S2 benchmark section");
+    const auto section = bench.substr(start);
+    check(section.contains("\"unit\":\"cli_multi_greet\"") && section.contains("\"runs_total\":9,\"runs_passed\":9") &&
+          section.contains("\"self_contained_ir\":true") && section.contains("\"temp_dir_removed\":true,\"passed\":true"),
+          "S2 merged benchmark and native runs");
+    const TempCache dir;
+    s2::imports(dir.path);
+    s2::tables_and_jit();
+    s2::scale();
+    s2::aot_tables(dir.path, table);
+    s2::greeting(dir.path);
+}
+
+namespace s2 {
+template<class Expect>
+void review_imports(const fs::path& dir, Expect expect) {
+    const auto path = dir / "entry.jots";
+    for (char byte : {'\0', '\x1f', '\x7f', '\x80'}) {
+        const std::string header = std::string("\"x") + byte + ".jots\"";
+        put(path, "@import " + header + "\n");
+        const auto result = parse_import_path(header);
+        expect(!result && result.error().starts_with("ir.import_bad_path") && import_error(path, "ir.import_bad_path"),
+               std::format("S2 load_jots_with_imports: byte 0x{:02x} needs ir.import_bad_path", uint8_t(byte)).c_str());
+    }
+    put(path, "@import \"//server/lib.jots\"\n");
+    expect(import_error(path, "ir.import_bad_path"), "S2 absolute // path is reported as a comment instead of ir.import_bad_path");
+    put(path, "@import   \"missing.jots\"  \n");
+    auto [rc, out] = review_cli_json(dir, L"jot.exe fmt entry.jots");
+    std::erase(out, '\r');
+    const auto formatted = "@import \"missing.jots\"\n";
+    expect(!rc && (out == formatted || file25(path) == formatted), "S2 jot fmt must canonicalize without opening the imported file");
+
+    const auto examples = fs::path(__FILE__).parent_path().parent_path() / "examples";
+    const auto lib = dir / "cli_multi_lib.jots";
+    fs::copy_file(examples / lib.filename(), lib);
+    put(path, file25(examples / "cli_multi_greet.jots"));
+    std::vector<fs::path> dependencies;
+    const auto merged = load(path, &dependencies);
+    check(dependencies.size() == 1 && fs::equivalent(dependencies.front(), lib), "S2 canonical library dependency");
+    load(lib, &dependencies);
+    expect(dependencies.empty(), "S2 loading a file without imports leaves stale dependencies in the output vector");
+    const auto hash = to_hex(merkle_root(merged));
+    const auto [verified, meta] = review_cli_json(dir, L"jot.exe verify entry.jots --json --cache-dir cache");
+    expect(!verified && meta.contains(hash) && meta.contains("\"stored\":true"), "S2 jot verify must cache the merged unit");
+    const auto [viewed, view] = review_cli_json(dir, L"jot.exe view entry.jots --json --no-hybrid --no-emu");
+    expect(!viewed && view.contains("const_pool") && view.contains("const_load") && view.contains("args_count") &&
+           view.contains("fs_write_exec") && view.contains("greet_byte"), "S2 jot view must project the imported declarations and operations");
+    const auto [ran, run] = review_cli_json(dir, L"jot.exe run entry.jots --allow stdio,args,fs_write --sandbox . --arg Ada --json --cache-dir cache");
+    expect(!ran && run.contains("Hello, Ada!") && run.contains("\"io_ops\":3,\"io_bytes\":15"), "S2 jot run --arg on merged CLI");
+    const auto source = file25(lib);
+    auto changed = source;
+    changed.replace(changed.find("48656c6c6f"), 2, "68");
+    put(lib, changed);
+    const auto [reran, rerun] = review_cli_json(dir, L"jot.exe run entry.jots --allow stdio,args,fs_write --sandbox . --arg Ada --json --cache-dir cache");
+    expect(!reran && rerun.contains("hello, Ada!") && !rerun.contains("Hello, Ada!"), "S2 cached run must see a changed imported byte");
+    const Example demo{format_jots(merged), merged, generic_abi, {}};
+    for (auto name : {"HELLO", "Arg", "greet_len"}) {
+        const auto bad = mutate(demo, "@unit", std::format("@const bytes {} = hex(00)\n@unit", name));
+        expect(diagnostic(bad, "ir.const_duplicate"), std::format("S2 duplicate @const name {}", name).c_str());
+    }
+    expect(diagnostic(mutate(demo, "@unit", std::string(nested_types) + "@const bytes Packet = hex(01)\n@unit"), "ir.const_duplicate"),
+           "S2 @type and @const name collision");
+    expect(diagnostic(mutate(demo, "const.load<u8>(WORLD, j)", "const.load<u8>(Absent, j)"), "ir.const_op"),
+           "S2 missing table in helper");
+    expect(!compile_unit(mutate(demo, "r9, r10, r11", "r9, r11")), "S2 helper const.load without hidden context register");
+    for (auto grants : {"args, stdio", "fs_write, stdio"}) {
+        const auto denied = mutate(demo, "args, fs_write, stdio", grants);
+        expect(diagnostic(denied, "ir.cap_ungranted") && !compile_unit(denied), "S2 required capability missing");
+    }
+    expect(diagnostic(mutate(demo, " = cap.args_count()", " = cap.args_count(0)"), "ir.cap_op") &&
+           diagnostic(mutate(demo, "Path, %plen, Out, %slen", "Path, %plen, Out"), "ir.cap_op"), "S2 capability arity");
+    const auto module = [&](std::string_view from, std::string_view to) { return verify_ir(mutate(demo, from, to)).ok; };
+    expect(module("max_depth=1", "max_depth=16") && !module("max_depth=1", "max_depth=17"), "S2 depth limit");
+    expect(module("max_stack_bytes=512", "max_stack_bytes=4096") && !module("max_stack_bytes=512", "max_stack_bytes=4097"), "S2 stack limit");
+    expect(module("max_scratch=256", "max_scratch=4096") && !module("max_scratch=256", "max_scratch=4104"), "S2 scratch limit");
+    expect(verify_ir(swap22("16777216")).ok && !verify_ir(swap22("16777217")).ok, "S2 while budget limit");
+}
+
+template<class Expect>
+void review_tables(const s1::Entry& table, Expect expect) {
+    const auto body = s1::program("none", "wave.return(%z)");
+    for (auto bad : {"bytes T = hex(0A)", "bytes T = hex(012)", "bytes T = hex()", "bytes T = hex(gg)", "bytes T = hex(0x00)",
+                     "bytes 9x = hex(00)", "bytes a-b = hex(00)", "u8 T = hex(00)", "bytes T = hex(00) {\n}"}) {
+        expect(diagnostic(parse(std::format("@const {}\n{}", bad, body)), "ir.const_invalid"), bad);
+    }
+    const std::string full(2 * 65536, 'a');
+    expect(diagnostic(parse("@const bytes T = hex(" + full + "00)\n" + body), "ir.const_invalid"), "S2 table over 65536 bytes");
+    std::string text;
+    for (int i = 0; i < 16; ++i) text += std::format("@const bytes t{} = hex({})\n", i, full);
+    const auto exact = verify_ir(parse(text + body));
+    expect(exact.ok && exact.contract.const_pool && exact.contract.const_pool->bytes.size() == 1048576 + 8, "S2 1 MiB plus sentinel");
+    expect(diagnostic(parse(text + "@const bytes extra = hex(00)\n" + body), "ir.const_invalid"), "S2 pool over 1 MiB");
+
+    const auto source = [&](std::string_view line) {
+        return parse("@const bytes T = hex(010203)\n" + s1::program("none", std::string(line) + "\n  wave.return(%z)"));
+    };
+    for (auto bad : {"%x:u32 = const.load<u32>(T, 0)", "%x:u16 = const.load<u16>(T, 0)", "%x:i8 = const.load<i8>(T, 0)",
+                     "%x:u16 = const.load<u8>(T, 0)", "%x:u8 = const.load<u8>(Q, 0)", "%x:u8 = const.load<u8>(T)",
+                     "%x:u32 = const.len(T)", "%x:u64 = const.len(Q)", "%x:u64 = const.len(T, 0)"}) {
+        const auto ir = source(bad);
+        expect(diagnostic(ir, "ir.const_op") && !compile_unit(ir), bad);
+    }
+    const auto narrow = source("%i:u8 = const.u8(1)\n  %x:u8 = const.load<u8>(T, %i)");
+    expect(diagnostic(narrow, "ir.const_op") && !compile_unit(narrow), "S2 verify_ir accepts u8 SSA index for const.load");
+    const auto missing = source("%x:u8 = const.load<u8>(T, %missing)");
+    expect(diagnostic(missing, "ir.const_op") && !compile_unit(missing), "S2 verify_ir accepts an undefined const.load index");
+    const auto hi = source("%x:u8 = const.load<u8>(T, 18446744073709551615)");
+    expect(verify_ir(hi).ok && compile_unit(hi), "S2 UINT64_MAX literal index must be a valid out-of-range u64");
+    const auto in = table.input();
+    auto other = in;
+    auto altered = std::make_shared<ConstPool>(*in.contract.const_pool);
+    altered->bytes[8] ^= 1;
+    other.contract.const_pool = altered;
+    expect(!aot::emit_binary(other, F::ElfObj) && !aot::emit_binary(other, F::PeExe), "S2 AOT accepts a substituted pool");
+    const auto u = require(ExecutableUnit::load(table.code, table.cert, generic_abi, in.contract.min_align));
+    alignas(64) uint8_t bytes[32]{};
+    const std::array args{GA::region_mut(bytes, 32, 8)};
+    expect(!ffi_call_wave_generic(u, other.contract, args), "S2 JIT accepts a substituted pool");
+    hv::UnitModel model;
+    std::vector<hv::XInst> listing;
+    TierReport tier;
+    check(hv::preconditions(table.ir, table.code, table.cert, tier, model, listing) && !model.const_sites.empty(), "S2 bound sites");
+    const auto& site = model.const_sites.front();
+    expect(site.op.width == 1 && site.op.count == 16 && site.op.offset == 8 &&
+           std::ranges::any_of(table.report.tier2.proofs, [](const auto& p) { return p.contains("const bounds"); }),
+           "S2 table guard proof missing");
+    // Static verifier checks only. Re-certify each changed listing so stale hashes cannot explain rejection.
+    auto rejects = [&](size_t pc, uint8_t mask) {
+        auto code = table.code;
+        code.at(pc) ^= mask;
+        return !hybrid_accepts(table.ir, code);
+    };
+    expect(rejects(site.jae - 1, 1), "S2 wrong element count accepted");
+    expect(rejects(site.jae + (table.code.at(site.jae) == 0x0f ? 1 : 0), 1), "S2 wrong unsigned bound accepted");
+    expect(rejects(site.load - 4, 8), "S2 wrong context slot accepted");
+    expect(rejects(site.skip - 1, 8), "S2 wrong table offset accepted");
+}
+
+template<class Expect>
+void review_caps(const fs::path& dir, Expect expect) {
+    expect(kOpArgsCount == 7 && kOpFsWriteExec == 8 && kCapOpMax == 8 && required_cap_bit(7) == kCapArgs &&
+           required_cap_bit(8) == kCapFsWrite && std::string_view(cap_op_name(7)) == "args_count" &&
+           std::string_view(cap_op_name(8)) == "fs_write_exec", "S2 operation names, ids and permissions");
+    // Check the S1-compatible mask by the permissions it grants, including both single-grant cases.
+    bool masks_ok = true;
+    for (uint32_t mask = 0; mask <= kAllCapsMask; ++mask) {
+        const auto ops = s1::rt::allowed_ops(mask);
+        const auto allows = [&](uint32_t id) { return (ops & (uint64_t(1) << s1::rt::permission_op(id))) != 0; };
+        masks_ok &= allows(7) == bool(mask & kCapArgs) && allows(8) == bool(mask & kCapFsWrite) && !allows(0) && !allows(9);
+    }
+    expect(masks_ok, "S2 standalone operation permissions across all grant masks");
+    Bytes path{'a','.','s','h'}, data{'x',0,'y'};
+    hv::p22::CapHost host(17, kCapArgs | kCapFsWrite | kCapFsRead, kCapOpMax);
+    host.nonempty_args(5);
+    auto model = [&](uint32_t op) {
+        return host.io(op, {0, path.size(), 0, data.size()}, [&](size_t i) {
+            return i == 0 ? hv::p22::CapBuf{0, 0, &path, false} : hv::p22::CapBuf{1, 0, &data, true};
+        });
+    };
+    expect(model(0) == kCapFailure && model(9) == kCapFailure && model(UINT32_MAX) == kCapFailure && !host.io_ops,
+           "S2 out-of-range model op ids");
+    expect(model(7) == 5 && host.io_ops == 1 && !host.io_bytes && host.ok_by_op[7] == 1, "S2 reference args_count");
+    expect(model(8) == 3 && host.io_ops == 2 && host.io_bytes == 3 && host.ok_by_op[8] == 1, "S2 reference fs_write_exec");
+    data.assign(3, 0);
+    expect(model(kOpFsRead) == 3 && data == Bytes{'x',0,'y'}, "S2 model file readback");
+    host.max_ops = host.io_ops;
+    expect(model(7) == kCapFailure && model(8) == kCapFailure && host.fail_by_op[7] == 1 && host.fail_by_op[8] == 1,
+           "S2 per-op failure counts");
+
+    CapPolicy policy;
+    policy.fs_sandbox_root = dir;
+    policy.cli_args = {"", "a", "b c"};
+    policy.max_io_ops = 1;
+    policy.max_io_bytes = 0;
+    K ctx{};
+    CapContext cap;
+    cap.ctx = &ctx;
+    cap.policy = &policy;
+    ctx.cap_ctx = &cap;
+    cap.region_count = ctx.region_count = 2;
+    cap.regions[0] = ctx.region_bounds[0] = {uintptr_t(path.data()), path.size(), false};
+    cap.regions[1] = ctx.region_bounds[1] = {uintptr_t(data.data()), data.size(), false};
+    cap_detail::ActiveScope active(&ctx, &cap);
+    auto call = [&](uint32_t op, uint64_t n = 4, uint64_t len = 3) {
+        ctx.cap_args[0] = uintptr_t(path.data());
+        ctx.cap_args[1] = n;
+        ctx.cap_args[2] = uintptr_t(data.data());
+        ctx.cap_args[3] = len;
+        return cap_detail::dispatch(op, &ctx);
+    };
+    auto& io = cap.telemetry;
+    cap.effective_caps = kCapArgs;
+    expect(call(8) == kCapFailure && io.last_error == "cap.permission_denied" && !io.io_ops, "S2 write needs fs_write");
+    expect(call(7) == 3 && io.io_ops == 1 && !io.io_bytes && call(7) == kCapFailure && io.last_error == "cap.quota_exceeded",
+           "S2 args_count includes empty arguments, charges one operation and zero bytes");
+    cap.effective_caps = kCapFsWrite;
+    expect(call(7) == kCapFailure && io.last_error == "cap.permission_denied" && io.io_ops == 1, "S2 count needs args");
+    expect(call(8) == kCapFailure && io.last_error == "cap.quota_exceeded" && io.io_ops == 1, "S2 executable write operation quota");
+    policy.max_io_ops = 16;
+    expect(call(8, 5) == kCapFailure && io.last_error == "cap.buffer_bounds" && call(8, 4, UINT64_MAX) == kCapFailure &&
+           io.last_error == "cap.buffer_bounds", "S2 path and payload extents");
+    policy.max_io_bytes = 2;
+    expect(call(8) == kCapFailure && io.last_error == "cap.quota_exceeded" && !fs::exists(dir / "a.sh"), "S2 executable write byte quota");
+    policy.max_io_bytes = 3;
+    path[0] = 0;
+    expect(call(8) == kCapFailure && io.last_error == "cap.sandbox_denied", "S2 embedded NUL in output path");
+    path[0] = 'a';
+    expect(call(8, 0) == kCapFailure && io.last_error == "cap.sandbox_denied", "S2 empty output path");
+    expect(call(8) == 3 && io.io_bytes == 3 && file25(dir / "a.sh") == std::string("x\0y", 3), "S2 exact quota, binary payload");
+#ifndef _WIN32
+    expect((fs::status(dir / "a.sh").permissions() & fs::perms::mask) == fs::perms(0755), "S2 new supervised file mode");
+#endif
+}
+
+}  // namespace s2
+
+template<class Expect>
+void review_phase_s2(const s1::Entry& table, const Phase21& p, const AotFixture& nt, Expect expect) {
+    const TempCache dir;
+    s2::review_imports(dir.path, expect);
+    s2::review_tables(table, expect);
+    s2::review_caps(dir.path, expect);
+
+    // The byte forms ignore REX.W. Exercise both the generic and AOT verification paths.
+    const auto& hash = p.hash;
+    const auto& e = hash.entry;
+    expect(!hybrid_accepts(hash.input.ir, replace_instruction(e, {0x48, 0x85, 0xc9}, 1, 0x84)),
+           "S2 hybrid accepts test cl,cl in place of the 64-bit loop entry guard");
+    expect(!hybrid_accepts(hash.input.ir, replace_instruction(e, {0x48, 0xff, 0xc9}, 1, 0xfe)),
+           "S2 hybrid accepts dec cl in place of the 64-bit loop decrement");
+    const auto guard = replace_instruction(nt.entry, {0x48, 0x85, 0xc9}, 1, 0x84);
+    const auto latch = replace_instruction(nt.entry, {0x48, 0xff, 0xc8}, 1, 0xfe);
+    // Tier 2 specifically promises a u64 width proof. A later emulator rejection of an
+    // unsupported opcode must not hide a successful width proof on a byte instruction.
+    const auto width = [&](const Bytes& code, const char* what) {
+        const auto cert = certify_unit(nt.input.ir, code);
+        const auto h = verify_hybrid(nt.input.ir, code, cert);
+        expect(!h.verified, what);
+        expect(!cert.verified || !h.tier2.pass, std::format("S2 AOT Tier 2 width proof accepted {}", what).c_str());
+    };
+    width(guard, "test cl,cl instead of test rcx,rcx");
+    width(latch, "dec al instead of dec rax");
+}
+
 bool review_checks(const Example& dot, const Example& filter, std::span<const Example> lowerings, const WaveSuite& w,
                    const GemmFixture& gemm, const SiliconPhysicsProfile& profile, const AotFixture& nt, const Phase21& phase21,
                    const Phase22& phase22, const StdlibKernels& phase23, const Phase24& phase24, const s1::Examples& standalone,
-                   std::string_view bench) {
+                   const s1::Entry& table, std::string_view bench) {
     unsigned failures = 0, checks = 0;
     auto expect = [&](bool ok, const char* what) {
         ++checks;
@@ -7022,6 +7522,10 @@ bool review_checks(const Example& dot, const Example& filter, std::span<const Ex
     review_phase_s1(standalone, expect);
     const unsigned failed_s1 = failures - failed_before_s1;
     std::printf("[review] Phase S1: %u passed, %u failed\n", checks - before_s1 - failed_s1, failed_s1);
+    const unsigned before_s2 = checks, failed_before_s2 = failures;
+    review_phase_s2(table, phase21, nt, expect);
+    const unsigned failed_s2 = failures - failed_before_s2;
+    std::printf("[review] Phase S2: %u passed, %u failed\n", checks - before_s2 - failed_s2, failed_s2);
     std::printf("[review] total: %u passed, %u failed\n", checks - failures, failures);
     return failures == 0;
 }
@@ -7055,44 +7559,44 @@ int main(int argc, char** argv) {
         test_codec(dot);
         for (const Example& f : filters) test_codec(f);
         test_bad_binary();
-        std::puts("[1/32] PASS  IR codec, Merkle roots, SHA-256 and 4096 guarded decoder inputs");
+        std::puts("[1/33] PASS  IR codec, Merkle roots, SHA-256 and 4096 guarded decoder inputs");
         test_bad_code();
         test_decoder_buffers();
         const ExecutableUnit dot_unit = test_unit(dot);
         std::vector<ExecutableUnit> filter_units;
         for (const Example& f : filters) filter_units.push_back(test_unit(f));
-        std::puts("[2/32] PASS  validators, certificates, RX mappings and 8192 guarded decoder inputs (4 filter lowerings)");
+        std::puts("[2/33] PASS  validators, certificates, RX mappings and 8192 guarded decoder inputs (4 filter lowerings)");
         for (const auto& u : filter_units) test_guard_pages(Kernels{dot_unit, u});
-        std::puts("[3/32] PASS  PAGE_NOACCESS, canaries, 510 vector and tail masks, FFI gates");
+        std::puts("[3/33] PASS  PAGE_NOACCESS, canaries, 510 vector and tail masks, FFI gates");
         for (const auto& u : filter_units) test_ieee(Kernels{dot_unit, u});
-        std::puts("[4/32] PASS  IEEE-754, condition-scaled dot bounds and bit-exact stable filtering");
+        std::puts("[4/33] PASS  IEEE-754, condition-scaled dot bounds and bit-exact stable filtering");
         for (const auto& u : filter_units) test_abi(Kernels{dot_unit, u});
-        std::puts("[5/32] PASS  Win64 nonvolatile registers and MXCSR (every AOT regime entry)");
+        std::puts("[5/33] PASS  Win64 nonvolatile registers and MXCSR (every AOT regime entry)");
         static constexpr const char* kNames[] = {"aot_default", "v01", "c1", "a1"};
         for (size_t i = 0; i < filter_units.size(); ++i) test_regime_boundaries(filter_units[i], kNames[i]);
-        std::puts("[6/32] PASS  AOT regime boundaries: 15 N x out%64 in {0,32} x 6 selectivity patterns, PAGE_NOACCESS");
+        std::puts("[6/33] PASS  AOT regime boundaries: 15 N x out%64 in {0,32} x 6 selectivity patterns, PAGE_NOACCESS");
         test_vsib();
         const WaveSuite wave;
-        std::puts("[7/32] PASS  VSIB, four @wave examples, TCB, hybrid verification and RX loading");
+        std::puts("[7/33] PASS  VSIB, four @wave examples, TCB, hybrid verification and RX loading");
         test_wave_dense(wave);
-        std::puts("[8/32] PASS  dense @wave kernels, guard pages, IEEE-754, FFI, Win64 registers and MXCSR");
+        std::puts("[8/33] PASS  dense @wave kernels, guard pages, IEEE-754, FFI, Win64 registers and MXCSR");
         test_spmv(wave.spmv.unit);
-        std::puts("[9/32] PASS  sealed CSR, guarded SpMV rows 0..35, accuracy, immutability and ABI");
+        std::puts("[9/33] PASS  sealed CSR, guarded SpMV rows 0..35, accuracy, immutability and ABI");
         test_sat_bv();
         test_hybrid_rejections(wave);
-        std::puts("[10/32] PASS  SAT models, pigeonholes, BV proofs and counterexamples, Tier 1/2/3 rejections");
+        std::puts("[10/33] PASS  SAT models, pigeonholes, BV proofs and counterexamples, Tier 1/2/3 rejections");
         test_cache(wave);
-        std::puts("[11/32] PASS  proof cache reload, corruption recovery and LRU quota");
+        std::puts("[11/33] PASS  proof cache reload, corruption recovery and LRU quota");
         const GemmFixture gemm;
         test_frame_grammar();
         test_frame_binding(gemm);
         test_probe_abi();
-        std::puts("[12/32] PASS  abi.spill_frame, certificate and cache binding, three Win64 probe ABIs");
+        std::puts("[12/33] PASS  abi.spill_frame, certificate and cache binding, three Win64 probe ABIs");
         check_gemm_grid(gemm.unit);
         test_gemm_gates(gemm.unit);
         test_gemm_hybrid(gemm);
         const auto profile = test_silicon(gemm);
-        std::puts("[13/32] PASS  guarded GEMM, hybrid mutations, silicon probes and superopt winner");
+        std::puts("[13/33] PASS  guarded GEMM, hybrid mutations, silicon probes and superopt winner");
         const AotFixture nt;
         test_nt_exits();
         test_nt_axpy(nt.unit);
@@ -7103,59 +7607,62 @@ int main(int argc, char** argv) {
             test_mt_gemm(*pool, gemm.unit);
             test_mt_spmv(*pool, wave.spmv.unit);
         }
-        std::puts("[14/32] PASS  AOT NT exits, cache v4, guarded AXPY, SPSC, P-cores, GEMM and CSR partitions");
+        std::puts("[14/33] PASS  AOT NT exits, cache v4, guarded AXPY, SPSC, P-cores, GEMM and CSR partitions");
         test_arm_rejections();
         for (const auto* w : {&wave.axpy, &wave.clamp, &wave.dot, &wave.spmv})
             test_arm_unit(w->input, w->unit, dot.ir);
         test_arm_unit(dot, dot_unit, dot.ir);
         test_arm_unit(nt.input, nt.unit, dot.ir);
-        std::puts("[15/32] PASS  ARM64 TCB, AAPCS64, emulator guards and six native cross-ISA comparisons");
+        std::puts("[15/33] PASS  ARM64 TCB, AAPCS64, emulator guards and six native cross-ISA comparisons");
         for (const auto* e : {&dot, &wave.dot.input, &wave.spmv.input, &nt.input, &gemm.input}) test_projection(*e);
-        std::puts("[16/32] PASS  projector, three architectures, text, Markdown, JSON and unavailable GEMM");
+        std::puts("[16/33] PASS  projector, three architectures, text, Markdown, JSON and unavailable GEMM");
         const Phase21 p;
         test_types21(p.hash.input, p.dot.input);
         test_decoder21();
         test_gate21(p);
-        std::puts("[17/32] PASS  Phase 2.1 type layouts, decoder widths, division hazards and generic FFI ingress");
+        std::puts("[17/33] PASS  Phase 2.1 type layouts, decoder widths, division hazards and generic FFI ingress");
         test_examples21(p);
         test_ops21();
-        std::puts("[18/32] PASS  Phase 2.1 generic examples, cache, guard pages, numerical bounds and ABI");
+        std::puts("[18/33] PASS  Phase 2.1 generic examples, cache, guard pages, numerical bounds and ABI");
         test_projection21(p);
-        std::puts("[19/32] PASS  Phase 2.1 typed projections, JSON CLI and ARM64 unavailable reporting");
+        std::puts("[19/33] PASS  Phase 2.1 typed projections, JSON CLI and ARM64 unavailable reporting");
         const Phase22 q;
         test_contracts22(q);
-        std::puts("[20/32] PASS  Phase 2.2 IR, guarded division, call graphs, JOT-CERT/5 and JOT-CACHE/5");
+        std::puts("[20/33] PASS  Phase 2.2 IR, guarded division, call graphs, JOT-CERT/5 and JOT-CACHE/5");
         test_native22(q);
         test_ops22();
-        std::puts("[21/32] PASS  Phase 2.2 native control flow, checked arithmetic, spills, helpers and Win64 ABI");
+        std::puts("[21/33] PASS  Phase 2.2 native control flow, checked arithmetic, spills, helpers and Win64 ABI");
         test_hybrid22(q);
         test_projection22(q);
         const auto bench = test_bench22(q);
-        std::puts("[22/32] PASS  JOT-HYBRID/7 mutations, Phase 2.2 projections and benchmark JSON");
+        std::puts("[22/33] PASS  JOT-HYBRID/7 mutations, Phase 2.2 projections and benchmark JSON");
         const auto lib = require(StdlibKernels::build(std::filesystem::path(__FILE__).parent_path().parent_path() / "stdlib"));
         test_arena23(lib);
-        std::puts("[23/32] PASS  VA guards, growth, scope reclamation, contract authentication and FFI gates");
+        std::puts("[23/33] PASS  VA guards, growth, scope reclamation, contract authentication and FFI gates");
         test_native23(lib);
-        std::puts("[24/32] PASS  five certified RX stdlib containers, native edge cases and Win64 ABI");
+        std::puts("[24/33] PASS  five certified RX stdlib containers, native edge cases and Win64 ABI");
         test_audit23(lib, bench);
-        std::puts("[25/32] PASS  JOT-HYBRID/7 container mutations, audit projections and benchmark JSON");
+        std::puts("[25/33] PASS  JOT-HYBRID/7 container mutations, audit projections and benchmark JSON");
         const Phase24 caps;
         test_contract24(caps);
-        std::puts("[26/32] PASS  capability grants, sealed gates, JOT-CERT/6, JOT-CACHE/6, quotas and watchdog");
+        std::puts("[26/33] PASS  capability grants, sealed gates, JOT-CERT/6, JOT-CACHE/6, quotas and watchdog");
         test_native24(caps);
-        std::puts("[27/32] PASS  supervised WaveGeneric I/O, Newton cancellation and Win64 ABI");
+        std::puts("[27/33] PASS  supervised WaveGeneric I/O, Newton cancellation and Win64 ABI");
         test_audit24(caps, bench);
-        std::puts("[28/32] PASS  JOT-HYBRID/8 mutations, capability audit, jot run and benchmark JSON");
+        std::puts("[28/33] PASS  JOT-HYBRID/8 mutations, capability audit, jot run and benchmark JSON");
         test_aot25(p, q, lib, caps);
-        std::puts("[29/32] PASS  deterministic COFF/PE, ELF64, C/Rust bindings and five live native libraries");
+        std::puts("[29/33] PASS  deterministic COFF/PE, ELF64, C/Rust bindings and five live native libraries");
         test_arm25(dot, dot_unit, wave, nt, p, q, lib, caps);
-        std::puts("[30/32] PASS  20 ARM64 certificates, AAPCS64, emulator parity, frame and call rejections");
+        std::puts("[30/33] PASS  20 ARM64 certificates, AAPCS64, emulator parity, frame and call rejections");
         test_cli25(p, q, lib, caps, gemm, bench);
-        std::puts("[31/32] PASS  jot build, live ARM64 views and Phase 2.5 benchmark JSON");
+        std::puts("[31/33] PASS  jot build, live ARM64 views and Phase 2.5 benchmark JSON");
         const s1::Examples standalone;
         suite_phase_s1_standalone_executables(standalone, p, wave, bench);
-        std::puts("[32/32] PASS  standalone PE32+ and ELF64, gate sealing, CLI contracts and native child processes");
-        if (review && !review_checks(dot, filter, filters, wave, gemm, profile, nt, p, q, lib, caps, standalone, bench)) return 1;
+        std::puts("[32/33] PASS  standalone PE32+ and ELF64, gate sealing, CLI contracts and native child processes");
+        const s1::Entry table(s2::table_program());
+        suite_phase_s2_self_hosting_extensions(table, bench);
+        std::puts("[33/33] PASS  imports, constant tables, six AOT formats, supervised and standalone CLI, 512 spans");
+        if (review && !review_checks(dot, filter, filters, wave, gemm, profile, nt, p, q, lib, caps, standalone, table, bench)) return 1;
         return 0;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "FAIL  %s\n", e.what());
