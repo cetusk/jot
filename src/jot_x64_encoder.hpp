@@ -629,6 +629,19 @@ public:
         b_.u8(uint8_t(0xB8 + (d & 7)));
         for (int i = 0; i < 8; ++i) b_.u8(uint8_t(imm >> (8 * i)));
     }
+    void mov_r64_simm32(uint8_t d, int32_t imm) {  // REX.W C7 /0 id (sign-extended: 3 bytes shorter than mov r64, imm64)
+        b_.inst(std::format("mov {}, {}", x64::kGp64[d], imm));
+        b_.legacy(std::nullopt, true, {0xC7}, 0, RM::r(d));
+        b_.u32(uint32_t(imm));
+    }
+    void cmp_mem_r64(Mem m, uint8_t s) {  // REX.W 39 /r
+        b_.inst(std::format("cmp qword {}, {}", x64::mem_text(m), x64::kGp64[s]));
+        b_.legacy(std::nullopt, true, {0x39}, s, RM::m(m));
+    }
+    void cmp_r64_mem(uint8_t a, Mem m) {  // REX.W 3B /r
+        b_.inst(std::format("cmp {}, qword {}", x64::kGp64[a], x64::mem_text(m)));
+        b_.legacy(std::nullopt, true, {0x3B}, a, RM::m(m));
+    }
     void alu_rr(uint8_t opc, const char* name, uint8_t d, uint8_t s, bool w64) {
         b_.inst(std::format("{} {}, {}", name, w64 ? x64::kGp64[d] : x64::kGp32[d], w64 ? x64::kGp64[s] : x64::kGp32[s]));
         b_.legacy(std::nullopt, w64, {opc}, s, RM::r(d));

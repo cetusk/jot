@@ -30,7 +30,8 @@
 //                 volatiles only: 7 GPR + 6 YMM). Zero stack spills: when the graph is not
 //                 colorable, a rematerializable value (parameter in the immutable
 //                 KernelCtx, splat of a parameter, iota from rodata, constant) is split and
-//                 re-loaded next to its uses (leaf-loop uses: once in the loop preheader).
+//                 re-loaded next to its uses or once in a loop preheader -- whichever candidate
+//                 costs least under loop-weighted execution frequencies (relieve()).
 //   4. emit       through the shared Asm/CodeBuffer, with a Silicon Provenance Map entry
 //                 (exact @wave SSA statement + @axiom obligation) for every instruction.
 //
@@ -43,10 +44,20 @@
 // shifts / bswap / casts) re-normalize with movzx / movsx / mov r32 / movsxd. Variable shift
 // counts are precolored to rcx (cl) and reduced modulo the width; ctz / clz of a zero w-bit
 // value return w. Float compares are ordered (vucomis + seta / setae; eq = ZF & !PF, ne = !ZF |
-// PF); select.scalar is cmov (integers) or a 64-bit-lane vblendvpd (f32 / f64).
+// PF); select.scalar is cmov (integers) or a 64-bit-lane vblendvpd (f32 / f64; a +0.0 third operand: vandpd).
+//
+// Opt-B (generic codegen quality; every unit, no IR change):
+//   * a compare whose readers only branch or select is never materialized: it is fused with the jcc / cmovcc of
+//     each reader (lazy() / branch() / select_into()); bool bit.and / bit.or / not trees short-circuit
+//   * `%k = wave.if (%c1) { .. yield(%c2) } wave.else { yield(false) } ; wave.cond(%k)` exits on !%c1 or !%c2
+//   * a wave.if inside a loop whose arms are <= 3 pure integer operations is if-converted to cmp ; cmovcc
+//   * iadd / isub imm are three-address lea; loads, adds and logic of a straight-line run are shared (cse_)
+//   * scalar FP parameters, constants and sign masks read inside a loop are loaded once at entry
+//   * post-allocation peephole(): xor r, r for 0 where the flags are dead, test for cmp 0, imm32 moves,
+//     redundant KernelCtx / spill-slot reloads and re-tests removed
 //
 // Phase 2.2 (docs/PHASE_2_2_SPEC.md):
-//   * structured control flow: wave.if / wave.else (test; jz), wave.switch (cmp r, imm; je chains, zero
+//   * structured control flow: wave.if / wave.else (cmp; jcc or test; jz), wave.switch (cmp r, imm; je chains, zero
 //     jump tables), wave.while with a hardware step-budget counter (proof.terminates(max_steps = ..)):
 //     the loop exits when the budget is exhausted or wave.cond is false; the budget is decremented on
 //     every backedge after the parallel copy of wave.yield into the iter values
@@ -56,8 +67,8 @@
 //   * spill-frame units (abi.spill_frame(auto, max_scratch=K) or the explicit form): the allocator adds
 //     the Win64 callee-saved GPRs (rbx, rsi, rdi, rbp, r12..r15) and xmm6..xmm15, spills to typed
 //     [rsp + disp] scratch slots (8 B GPR / scalar f32 / f64, 32 B unaligned vmovups YMM) and emits the
-//     minimal canonical prologue / epilogue. Units without a frame keep the volatile-only zero-spill
-//     allocator unchanged (byte-identical code).
+//     minimal canonical prologue / epilogue. Units without a frame use the volatile registers only and
+//     never spill.
 //   * @module: the entry @unit at offset 0 and every @fn (64-byte aligned, canonical nop padding) in one
 //     buffer; call.direct is `call rel32` with the internal convention: k-th GPR-class argument (integer,
 //     bool, region pointer) in rcx, rdx, r8, r9; k-th f32 / f64 argument in xmm0..xmm3; result in rax /
@@ -2250,11 +2261,14 @@ enum class MOp : uint8_t {
     SpillStore,  // [rsp + 16*X + imm] <- u0; sub as SpillLoad
     // Phase 2.4
     CapCall,     // `mov ecx, imm ; call __jot_cap_gate` (imm = CapOpId); ex: rdx = &KernelCtx; def: fixed rax result
+    // Opt-B
+    CmpMem,      // 64-bit compare with a folded region load; sub: 0 cmp [m], u0 ; 1 cmp u0, [m]
 };
 
 enum class ExtK : uint8_t { ZX8, SX8, ZX16, SX16, ZX32, SX32, Q64 };
 
-enum class Remat : uint8_t { None, CtxQword, CtxF32, CtxBcast, Iota, Imm, CtxF64, CtxBcastSD, Iota4 };
+// VZero: vxorps ; ImmF: a scalar f32 / f64 bit pattern through a GPR (mov r, imm ; vmovd / vmovq)
+enum class Remat : uint8_t { None, CtxQword, CtxF32, CtxBcast, Iota, Imm, CtxF64, CtxBcastSD, Iota4, VZero, ImmF32, ImmF64 };
 
 struct VReg {
     bool vec = false;
@@ -2267,6 +2281,7 @@ struct VReg {
     bool narrow = false;    // scalar f32 / f64 value: only the low 64 bits are live (xmm6..15 survive a call)
     uint16_t forbid = 0;    // physical registers this vreg may never occupy (e.g. a divisor: rax, rdx)
     bool no_spill = false;  // spill temporary (never spilled again)
+    bool counter = false;   // Opt-B: loop induction value / bound / step budget (Tier 3 ranks the register itself)
 };
 
 struct MMem {
@@ -2294,6 +2309,9 @@ struct MInst {
     std::vector<int> defs_extra{};  // Entry: fixed parameter registers
     bool dbl = false;  // f64 / v<4,f64> form (pd / sd) of an FP instruction
     std::vector<int> ex{};  // Phase 2.2: additional uses (call.direct argument registers)
+    bool literal_cmp = false;  // Opt-B: keep `cmp r, 0` (the only compare of a one-literal wave.switch dispatch)
+    bool flags_dead = false;   // Opt-B (peephole()): no later instruction reads the flags this one would overwrite
+    bool skip = false;         // Opt-B (peephole()): redundant after register allocation, not encoded
 };
 
 struct MLoop {
@@ -2311,7 +2329,9 @@ struct Prov {
 // =====================================================================================
 class Lowerer {
 public:
-    explicit Lowerer(const Program& p) : P(p) {}
+    // thrifty: none of the Opt-B forms that lengthen a live range (fused compares, shared expressions, loop-invariant
+    // FP values in registers, if-conversion). compile_wave_unit() retries with it when no allocation exists otherwise.
+    explicit Lowerer(const Program& p, bool thrifty = false) : P(p), thrifty_(thrifty) {}
 
     std::vector<MInst> code;
     std::vector<VReg> vregs;
@@ -2326,6 +2346,7 @@ public:
         val_vreg_.assign(P.values.size(), -1);
         fold_.assign(P.values.size(), -1);
         param_vreg_.assign(P.params.size(), -1);
+        plan();
         // ---- entry: fixed ABI registers -> virtual registers ------------------------------
         cur_prov_ = add_prov(P.abi.text, P.abi.spill ? "abi.spill_frame: canonical Win64 prologue (callee-saved pushes, sub rsp, xmm saves)"
                                                      : "abi.reg_graph: Win64 volatile leaf (zero stack traffic)");
@@ -2374,7 +2395,7 @@ public:
                 else if (ctx >= 0) set_remat(v, Remat::CtxQword, off);
                 param_vreg_[i] = v;
             } else if (wp.k == WParam::K::Fp) {
-                if (!wp.scalar_use) continue;  // splats broadcast straight from the KernelCtx
+                if (!wp.scalar_use && !fp_loop_param_[i]) continue;  // splats broadcast straight from the KernelCtx
                 if (ctx < 0) fail(std::format("parameter '{}' is neither in a register nor in a KernelCtx", wp.name));
                 const bool d = wp.ty == Ty::F64;
                 const int v = new_vreg(true);
@@ -2396,6 +2417,7 @@ public:
                 param_vreg_[i] = v;
             }
         }
+        hoist_constants();
         lower_block(P.top, nullptr);
         // ---- epilogue -----------------------------------------------------------------
         cur_prov_ = add_prov("wave.return", "proof.hazard_free(vzeroupper_before_ret): no AVX-SSE transition for the caller");
@@ -2411,6 +2433,7 @@ public:
 
 private:
     const Program& P;
+    const bool thrifty_;
     std::vector<int> val_vreg_;
     std::vector<int> fold_;  // value -> load statement folded into its single user
     std::vector<int> param_vreg_;
@@ -2421,6 +2444,30 @@ private:
     std::vector<int>* yield_sink_ = nullptr;  // wave.while body / wave.if / wave.switch arm: where wave.yield goes
     std::map<std::pair<int, int>, int> stride_cse_;  // Phase 2.3: (index vreg, m) -> lea-scaled vreg of the current run
     int cap_ctx_ = -1;  // Phase 2.4: &KernelCtx for cap.* operations (entry: ctx; @fn: the hidden r10 argument)
+    // ---- Opt-B plan (plan()): facts about the whole statement tree, derived once before lowering ----------------
+    struct Home {
+        int stmt = -1, arm = 0;  // enclosing statement (-1: top level) ; arm 0 body, 1 body2, 2 + k cases[k]
+        bool operator==(const Home&) const = default;
+    };
+    std::vector<std::vector<int>> users_;  // value -> statements reading it (one entry per operand)
+    std::vector<Home> home_;               // statement -> its block
+    std::vector<int> depth_;               // statement -> loop nesting depth
+    std::vector<int8_t> lazy_;             // bool value -> 1: never materialized, evaluated into flags at its users
+    bool flow_ = false;                    // the unit has wave.if / wave.while / wave.switch
+    std::vector<char> cond_if_;            // wave.if folded into the exit test of its wave.while header
+    std::vector<char> tail_yield_;         // the wave.yield of a folded arm: a direct exit test
+    std::vector<char> fp_loop_param_;      // f32 / f64 parameter read by a scalar FP operation inside a loop
+    std::map<std::pair<uint64_t, bool>, int> fmask_;  // (sign / abs mask bits, f64) -> loop-invariant mask register
+    int zero_vreg_ = -1;                   // shared +0.0 for uses inside loops
+    int while_exit_ = -1;                  // exit label of the wave.while whose header is being lowered
+    // Available pure expressions and loads of the current straight-line run (extended over not-taken branches).
+    struct ExprKey {
+        int op = 0, a = -1, b = -1;
+        int64_t imm = 0;
+        int scale = 0;
+        auto operator<=>(const ExprKey&) const = default;
+    };
+    std::map<ExprKey, int> cse_;
 
     struct Copy {
         int iv_val = -1;
@@ -2447,7 +2494,233 @@ private:
         if (m.prov < 0) m.prov = cur_prov_;
         m.loop = cur_loop_;
         if (!stride_cse_.empty()) stride_cse_kill(m);
+        if (!cse_.empty()) cse_kill(m);
         code.push_back(std::move(m));
+    }
+
+    // ---- Opt-B: expression availability ---------------------------------------------------------
+    static constexpr int kCseLoad = 1000;  // ExprKey::op of a region load: kCseLoad + its scalar type
+    static bool writes_region(const MInst& m) {
+        switch (m.op) {
+            case MOp::StoreQ: case MOp::StoreD: case MOp::StoreInt: case MOp::VStore: case MOp::VStoreSS: case MOp::VStoreSD:
+            case MOp::VStorePD: case MOp::VMaskStore: case MOp::VMaskStorePD: case MOp::Call: case MOp::CapCall: return true;
+            default: return false;
+        }
+    }
+    // A fact survives a not-taken conditional branch (its block dominates the fall-through path) but no join, and
+    // no redefinition of a register it names; a store or a call additionally ends every load fact (any region may alias).
+    void cse_kill(const MInst& m) {
+        switch (m.op) {
+            case MOp::Entry: case MOp::Label: case MOp::Jmp: case MOp::Ret: case MOp::LoopMark: case MOp::DivGuard:
+                cse_.clear();
+                return;
+            default: break;
+        }
+        if (writes_region(m)) std::erase_if(cse_, [](const auto& e) { return e.first.op >= kCseLoad; });
+        auto kill = [&](int d) {
+            if (d >= 0) std::erase_if(cse_, [&](const auto& e) { return e.first.a == d || e.first.b == d || e.second == d; });
+        };
+        kill(m.def);
+        kill(m.clob);
+        for (int d : m.defs_extra) kill(d);
+    }
+    int cse_find(const ExprKey& k) const {
+        if (thrifty_) return -1;
+        const auto it = cse_.find(k);
+        return it == cse_.end() ? -1 : it->second;
+    }
+
+    // ---- Opt-B: plan ------------------------------------------------------------------------------
+    void plan() {
+        users_.assign(P.values.size(), {});
+        home_.assign(P.stmts.size(), {});
+        depth_.assign(P.stmts.size(), 0);
+        lazy_.assign(P.values.size(), -1);
+        cond_if_.assign(P.stmts.size(), 0);
+        tail_yield_.assign(P.stmts.size(), 0);
+        fp_loop_param_.assign(P.params.size(), 0);
+        plan_block(P.top, Home{}, 0);
+        if (thrifty_) {
+            fp_loop_param_.assign(P.params.size(), 0);
+            return;
+        }
+        flow_ = std::any_of(P.stmts.begin(), P.stmts.end(), [](const SStmt& s) { return s.op == Op::If || s.op == Op::While || s.op == Op::Switch; });
+        for (const SStmt& w : P.stmts) {
+            if (w.op == Op::While) plan_tail(w.body, w.cond);
+        }
+    }
+    void plan_block(const std::vector<int>& block, Home h, int depth) {
+        for (int id : block) {
+            const SStmt& s = P.stmts[size_t(id)];
+            home_[size_t(id)] = h;
+            depth_[size_t(id)] = depth;
+            auto use = [&](const Operand& o) {
+                if (o.k == Operand::K::Val) users_[size_t(o.id)].push_back(id);
+            };
+            for (const Operand& o : s.args) use(o);
+            for (const Operand& o : s.inits) use(o);
+            use(s.index.base);
+            use(s.lb);
+            use(s.ub);
+            use(s.cond);
+            if (depth > 0 && (s.op == Op::FAdd || s.op == Op::FSub || s.op == Op::FMul || s.op == Op::FMin || s.op == Op::FMax ||
+                              s.op == Op::FDiv || s.op == Op::FFma)) {
+                for (const Operand& o : s.args) {
+                    if (o.k == Operand::K::Param && P.params[size_t(o.id)].k == WParam::K::Fp) fp_loop_param_[size_t(o.id)] = 1;
+                }
+            }
+            const int d = depth + (s.op == Op::For || s.op == Op::While ? 1 : 0);
+            plan_block(s.body, Home{id, 0}, d);
+            plan_block(s.body2, Home{id, 1}, d);
+            for (size_t k = 0; k < s.cases.size(); ++k) plan_block(s.cases[k].second, Home{id, 2 + int(k)}, d);
+        }
+    }
+
+    const SStmt* def_of(const Operand& o) const {
+        if (o.k != Operand::K::Val || P.values[size_t(o.id)].def < 0) return nullptr;
+        return &P.stmts[size_t(P.values[size_t(o.id)].def)];
+    }
+    bool is_const(const Operand& o, int64_t v) const {
+        if (o.k == Operand::K::Imm) return o.imm == v;
+        const SStmt* d = def_of(o);
+        return d && (d->op == Op::ConstInt || d->op == Op::ConstU64) && int64_t(d->uimm) == v;
+    }
+    // An arm that only yields the literal false.
+    bool false_arm(const std::vector<int>& body) const {
+        if (body.empty()) return false;
+        for (size_t i = 0; i + 1 < body.size(); ++i) {
+            if (P.stmts[size_t(body[i])].op != Op::ConstInt) return false;
+        }
+        const SStmt& y = P.stmts[size_t(body.back())];
+        return y.op == Op::Yield && y.args.size() == 1 && is_const(y.args[0], 0);
+    }
+    // Short-circuit wave.while header: `%k = wave.if (%c1) { .. yield(%c2) } wave.else { yield(false) }` as the last
+    // statement before wave.cond(%k) (or before the yield of an already folded arm) is the conjunction %c1 && %c2:
+    // both tests branch straight to the loop exit.
+    void plan_tail(const std::vector<int>& block, const Operand& cond) {
+        size_t n = block.size();
+        while (n > 0 && P.stmts[size_t(block[n - 1])].op == Op::Yield) --n;
+        if (n == 0 || cond.k != Operand::K::Val) return;
+        const int id = block[n - 1];
+        const SStmt& s = P.stmts[size_t(id)];
+        if (s.op != Op::If || !s.has_else || s.results.size() != 1 || s.results[0] != cond.id || P.values[size_t(cond.id)].uses != 1) return;
+        const bool then_false = false_arm(s.body);
+        if (!then_false && !false_arm(s.body2)) return;
+        const std::vector<int>& arm = then_false ? s.body2 : s.body;
+        if (arm.empty() || P.stmts[size_t(arm.back())].op != Op::Yield) return;
+        cond_if_[size_t(id)] = 1;
+        tail_yield_[size_t(arm.back())] = 1;
+        plan_tail(arm, P.stmts[size_t(arm.back())].args[0]);
+    }
+
+    static bool is_bool_not(const SStmt& d, const Program& prog) {
+        if (d.op == Op::BitNot) return true;
+        return d.op == Op::BitXor && d.args[1].k == Operand::K::Imm && d.args[1].imm == 1 && prog.values[size_t(d.dst)].ty == Ty::Bool;
+    }
+    // The flags of one compare decide the value (an IEEE eq / ne needs ZF and PF: two conditions).
+    static bool flag_cmp(const SStmt& d) {
+        return d.op == Op::Cmp && !(is_fscalar(d.from_ty) && (CmpK(d.kind) == CmpK::Eq || CmpK(d.kind) == CmpK::Ne));
+    }
+    // A bool whose every reader consumes flags -- wave.cond, wave.if, an integer select.scalar, or a bool bit.and / bit.or /
+    // not that is itself such a value -- is never materialized: each reader re-evaluates the (pure) compare right where
+    // it branches or selects. Readers may sit in nested wave.if / wave.switch arms, never in a deeper or outer loop.
+    bool lazy(int v) {
+        int8_t& memo = lazy_[size_t(v)];
+        if (memo >= 0) return memo != 0;
+        memo = 0;
+        if (thrifty_) return false;
+        const WValue& w = P.values[size_t(v)];
+        if (w.ty != Ty::Bool || w.def < 0) return false;
+        const SStmt& d = P.stmts[size_t(w.def)];
+        const bool cmp_leaf = flag_cmp(d);
+        // Compound conditions (which may test an inverse) only in units with structured control flow: elsewhere the verifier
+        // binds every predicate and every bool bit.* operation to its own setcc / cmovcc / ALU instruction.
+        const bool tree = flow_ && (d.op == Op::BitAnd || d.op == Op::BitOr || is_bool_not(d, P));
+        const std::vector<int>& us = users_[size_t(v)];
+        if ((!cmp_leaf && !tree) || us.empty() || int(us.size()) != w.uses || us.size() > (cmp_leaf ? 3u : 1u)) {
+            // a two-compare conjunction / disjunction tested by up to three wave.if (two fused branches each)
+            const bool tests = tree && us.size() <= 3 && int(us.size()) == w.uses && leaves(v) <= 2 &&
+                               std::all_of(us.begin(), us.end(), [&](int u) { return P.stmts[size_t(u)].op == Op::If; });
+            if (!tests) return false;
+        }
+        for (int u : us) {
+            const SStmt& c = P.stmts[size_t(u)];
+            Home at = home_[size_t(u)];
+            switch (c.op) {
+                case Op::If: break;
+                case Op::While:
+                    if (!c.cond.is_val(v)) return false;
+                    at = Home{u, 0};
+                    break;
+                case Op::Yield:
+                    if (!tail_yield_[size_t(u)]) return false;
+                    break;
+                case Op::SelectScalar:
+                    if (!is_gpr_ty(P.values[size_t(c.dst)].ty) || !c.args[0].is_val(v) || c.args[1].is_val(v) || c.args[2].is_val(v)) return false;
+                    if (tree && leaves(v) > 3) return false;
+                    break;
+                case Op::BitAnd: case Op::BitOr: case Op::BitXor: case Op::BitNot:
+                    if (c.dst < 0 || !lazy(c.dst)) return false;
+                    break;
+                default: return false;
+            }
+            while (at != home_[size_t(w.def)]) {
+                if (at.stmt < 0) return false;
+                const Op o = P.stmts[size_t(at.stmt)].op;
+                if (o == Op::While && at.arm == 1) {  // the header of the same iteration dominates the body
+                    at.arm = 0;
+                    continue;
+                }
+                if (o != Op::If && o != Op::Switch) return false;
+                at = home_[size_t(at.stmt)];
+            }
+        }
+        memo = 1;
+        return true;
+    }
+    int leaves(int v) const {
+        const int def = P.values[size_t(v)].def;
+        if (def < 0) return 1;
+        const SStmt& d = P.stmts[size_t(def)];
+        if (d.op != Op::BitAnd && d.op != Op::BitOr && d.op != Op::BitXor && d.op != Op::BitNot) return 1;
+        int n = 0;
+        for (const Operand& o : d.args) n += o.k == Operand::K::Val ? leaves(o.id) : 0;
+        return std::max(n, 1);
+    }
+    const SStmt* lazy_def(const Operand& o) {
+        return o.k == Operand::K::Val && lazy(o.id) ? def_of(o) : nullptr;
+    }
+
+    // Loop-invariant scalar FP constants and the +0.0 register live in front of the first loop; what stays unused is
+    // deleted by dce(), and the allocator re-splits a value (Remat::ImmF* / VZero) when registers run short.
+    int fp_imm(uint64_t bits, bool dbl) {
+        const int x = vmov_from_gpr(mov_imm(int64_t(bits)), dbl);
+        set_remat(x, dbl ? Remat::ImmF64 : Remat::ImmF32, 0, int64_t(bits));
+        vregs[size_t(x)].narrow = true;
+        return x;
+    }
+    void hoist_constants() {
+        if (thrifty_) return;
+        for (size_t id = 0; id < P.stmts.size(); ++id) {
+            const SStmt& s = P.stmts[id];
+            if (depth_[id] == 0 || s.dst < 0) continue;
+            const bool dbl = P.values[size_t(s.dst)].ty == Ty::F64;
+            if ((s.op == Op::ConstF32 && s.fbits != 0) || (s.op == Op::ConstF64 && s.uimm != 0)) {
+                cur_prov_ = add_prov(s.text + "   [loop-invariant constant]", s.obligation);
+                val_vreg_[size_t(s.dst)] = fp_imm(s.op == Op::ConstF32 ? uint64_t(s.fbits) : s.uimm, s.op == Op::ConstF64);
+            } else if ((s.op == Op::FAbs || s.op == Op::FNeg) && is_fscalar(P.values[size_t(s.dst)].ty)) {
+                const uint64_t bits = sign_mask(s.op == Op::FAbs, dbl);
+                if (fmask_.contains({bits, dbl})) continue;
+                cur_prov_ = add_prov(s.text + "   [loop-invariant sign mask]", s.obligation);
+                fmask_[{bits, dbl}] = fp_imm(bits, dbl);
+            }
+        }
+        cur_prov_ = add_prov("const 0.0   [loop-invariant]", "fp.mode: +0.0 is the all-zero bit pattern");
+        zero_vreg_ = vzero();
+        set_remat(zero_vreg_, Remat::VZero, 0);
+    }
+    static uint64_t sign_mask(bool abs, bool dbl) {
+        return dbl ? (abs ? 0x7FFFFFFFFFFFFFFFull : 0x8000000000000000ull) : (abs ? 0x7FFFFFFFull : 0x80000000ull);
     }
 
     int mov_from(int src) {
@@ -2536,7 +2809,7 @@ private:
 
     int value(int v) {
         const WValue& w = P.values[size_t(v)];
-        if (w.zero_const) return vzero();
+        if (w.zero_const) return cur_loop_ >= 0 && zero_vreg_ >= 0 ? zero_vreg_ : vzero();
         if (w.ones_const) return vones();
         if (fold_[size_t(v)] >= 0) fail(std::format("internal: folded load {} used as a register", w.name));
         const int r = val_vreg_[size_t(v)];
@@ -2644,12 +2917,20 @@ private:
         return true;
     }
 
+    // Inside a loop the parameter is a register operand instead (loaded once at entry); the allocator folds it back
+    // into this r/m position when no register is left for it.
+    bool fp_param(const Operand& o) const {
+        MMem m;
+        return param_mem(o, m);
+    }
+
     // ---- folding ------------------------------------------------------------------------
     // A single-use v<8,f32> load folds into its user's memory operand when the user is a
     // later statement of the same block and no store to the same region lies in between.
     void plan_folds(const std::vector<int>& block) {
         for (size_t i = 0; i < block.size(); ++i) {
             const SStmt& ld = P.stmts[size_t(block[i])];
+            plan_cmp_fold(block, i);
             if (ld.op != Op::LoadVec || !is_fvec(P.values[size_t(ld.dst)].ty) || P.values[size_t(ld.dst)].uses != 1) continue;
             for (size_t j = i + 1; j < block.size(); ++j) {
                 const SStmt& us = P.stmts[size_t(block[j])];
@@ -2688,7 +2969,7 @@ private:
 
     MMem folded_mem(const Operand& o, const Copy* c) {
         const SStmt& ld = P.stmts[size_t(fold_[size_t(o.id)])];
-        return mem(ld.region, ld.index, c);
+        return mem(ld.region, ld.index, c, ld.field_off);
     }
 
     // ---- Phase 2.1 GPR helpers --------------------------------------------------------------
@@ -2709,6 +2990,30 @@ private:
         const int d = new_vreg(false);
         if (o.k == Operand::K::Imm) emit(MInst{.op = MOp::MovImm, .def = d, .imm = o.imm});
         else copy_into(d, gpr_of(o));
+        return d;
+    }
+    // a + b / a - b as one three-address `lea` (flag-neutral; the emitter shortens it to `add` when d == a), or mov ; sub.
+    int add_sub(bool add, Operand a, Operand b, Ty t) {
+        int64_t k = 0;
+        if (add && imm32(a) && !imm32(b)) std::swap(a, b);
+        const bool ik = imm32(b, &k) && (add || k != INT32_MIN);
+        const int ra = gpr_of(a), rb = ik ? -1 : gpr_of(b);
+        ExprKey key{add ? int(Op::IAdd) : int(Op::ISub), ra, rb, add ? k : -k, int(t)};
+        if (ik) key.op = int(Op::IAdd);
+        else if (add && ra > rb) std::swap(key.a, key.b);
+        if (const int r = cse_find(key); r >= 0) return r;
+        const int d = new_vreg(false);
+        if (ik || add) {
+            MInst m{.op = MOp::Lea, .def = d};
+            m.has_mem = true;
+            m.m = MMem{ra, rb, 1, ik ? int32_t(key.imm) : 0};
+            emit(std::move(m));
+        } else {
+            copy_into(d, ra);
+            alu_r(5, d, rb);
+        }
+        normalize(d, t);
+        cse_[key] = d;
         return d;
     }
     void unary(MOp op, int d) { emit(MInst{.op = op, .def = d, .rmw = true}); }
@@ -2779,6 +3084,122 @@ private:
         emit(std::move(m));
     }
 
+    // ---- Opt-B: compare fusion ----------------------------------------------------------------
+    static Cond negate(Cond c) { return Cond(uint8_t(c) ^ 1u); }
+
+    // Emits the compare of a flag_cmp() statement and returns the condition under which it holds.
+    Cond emit_flags(const SStmt& s, const Copy* c) {
+        const CmpK k = CmpK(s.kind);
+        if (is_fscalar(s.from_ty)) {  // ordered: lt / le swap the operands so that NaN (CF = ZF = 1) reads as false
+            const bool swap = k == CmpK::Lt || k == CmpK::Le;
+            MInst m{.op = MOp::Ucomis, .dbl = s.from_ty == Ty::F64};
+            m.u[0] = vec_of(s.args[swap ? 1 : 0]);
+            m.u[1] = vec_of(s.args[swap ? 0 : 1]);
+            emit(std::move(m));
+            return k == CmpK::Gt || k == CmpK::Lt ? Cond::A : Cond::AE;
+        }
+        // normalized 64-bit operands: one 64-bit compare orders every width correctly
+        int64_t kv = 0;
+        if (folded(s.args[0]) || folded(s.args[1])) {
+            const size_t f = folded(s.args[0]) ? 0 : 1;
+            MInst m{.op = MOp::CmpMem, .sub = uint8_t(f)};
+            m.has_mem = true;
+            m.m = folded_mem(s.args[f], c);
+            m.u[0] = gpr_of(s.args[1 - f]);
+            emit(std::move(m));
+        } else if (const int a = gpr_of(s.args[0]); imm32(s.args[1], &kv)) {
+            MInst m{.op = MOp::AluI, .imm = kv, .sub = 7};
+            m.u[0] = a;
+            emit(std::move(m));
+        } else {
+            cmp(a, gpr_of(s.args[1]));
+        }
+        static constexpr Cond kU[] = {Cond::Z, Cond::NZ, Cond::B, Cond::BE, Cond::A, Cond::AE};
+        static constexpr Cond kS[] = {Cond::Z, Cond::NZ, Cond::L, Cond::LE, Cond::G, Cond::GE};
+        return is_signed(s.from_ty) ? kS[s.kind] : kU[s.kind];
+    }
+    Cond emit_lazy_cmp(const SStmt& d, const Copy* c) {
+        const int saved = std::exchange(cur_prov_, add_prov(d.text, d.obligation));
+        const Cond cc = emit_flags(d, c);
+        cur_prov_ = saved;
+        return cc;
+    }
+
+    // Jumps to `l` iff the bool `b` equals `when`; falls through otherwise (short-circuit over lazy and / or / not).
+    void branch(const Operand& b, bool when, int l, const Copy* c) {
+        const SStmt* d = lazy_def(b);
+        if (!d) {
+            test(gpr_of(b));
+            jcc(when ? Cond::NZ : Cond::Z, l);
+        } else if (d->op == Op::Cmp) {
+            const Cond cc = emit_lazy_cmp(*d, c);
+            jcc(when ? cc : negate(cc), l);
+        } else if (d->op == Op::BitXor || d->op == Op::BitNot) {
+            branch(d->args[0], !when, l, c);
+        } else if ((d->op == Op::BitOr) == when) {
+            branch(d->args[0], when, l, c);
+            branch(d->args[1], when, l, c);
+        } else {
+            const int skip = new_label();
+            branch(d->args[0], !when, skip, c);
+            branch(d->args[1], when, l, c);
+            label(skip);
+        }
+    }
+
+    // d := (b == when) ? src : d
+    void select_into(int d, const Operand& b, int src, bool when, const Copy* c) {
+        auto cmov = [&](Cond cc) {
+            MInst m{.op = MOp::Cmov, .def = d, .rmw = true, .sub = uint8_t(cc)};
+            m.u[0] = src;
+            emit(std::move(m));
+        };
+        const SStmt* e = lazy_def(b);
+        if (!e) {
+            test(gpr_of(b));
+            cmov(when ? Cond::NZ : Cond::Z);
+        } else if (e->op == Op::Cmp) {
+            const Cond cc = emit_lazy_cmp(*e, c);
+            cmov(when ? cc : negate(cc));
+        } else if (e->op == Op::BitXor || e->op == Op::BitNot) {
+            select_into(d, e->args[0], src, !when, c);
+        } else if ((e->op == Op::BitOr) == when) {
+            select_into(d, e->args[0], src, when, c);
+            select_into(d, e->args[1], src, when, c);
+        } else {
+            const int t = mov_from(d);
+            select_into(t, e->args[1], src, when, c);
+            select_into(d, e->args[0], t, when, c);
+        }
+    }
+
+    // A single-use 64-bit integer load read by one compare of the same block, with no store, call or nested block in
+    // between, folds into `cmp [m], r`. Only register-starved leaf units: a spill-frame unit prefers the reusable load.
+    void plan_cmp_fold(const std::vector<int>& block, size_t i) {
+        const SStmt& ld = P.stmts[size_t(block[i])];
+        if (thrifty_ || P.abi.spill || ld.op != Op::LoadScalar || int_bits(ld.scalar_ty) != 64 || !is_int(ld.scalar_ty)) return;
+        if (P.values[size_t(ld.dst)].uses != 1 || users_[size_t(ld.dst)].size() != 1) return;
+        int at = users_[size_t(ld.dst)][0];
+        const SStmt& cm = P.stmts[size_t(at)];
+        if (cm.op != Op::Cmp || home_[size_t(at)] != home_[size_t(block[i])]) return;
+        const Operand& other = cm.args[cm.args[0].is_val(ld.dst) ? 1 : 0];
+        if (imm32(other) || folded(other)) return;
+        if (lazy(cm.dst)) {  // the compare is evaluated at its reader
+            if (users_[size_t(cm.dst)].size() != 1) return;
+            at = users_[size_t(cm.dst)][0];
+            const Op r = P.stmts[size_t(at)].op;
+            if (r != Op::If && r != Op::SelectScalar && r != Op::While && r != Op::Yield) return;
+        }
+        for (size_t j = i + 1; j < block.size() && block[j] != at; ++j) {
+            switch (P.stmts[size_t(block[j])].op) {
+                case Op::For: case Op::While: case Op::If: case Op::Switch: case Op::Call: case Op::CapCall: case Op::DivChk:
+                case Op::StoreScalar: case Op::StoreVec: case Op::StoreMasked: case Op::EnumStore: return;
+                default: break;
+            }
+        }
+        fold_[size_t(ld.dst)] = block[i];
+    }
+
     // ---- statements -------------------------------------------------------------------------
     void lower_block(const std::vector<int>& block, Copy* c) {
         plan_folds(block);
@@ -2799,6 +3220,8 @@ private:
             lower_while(id, c);
             return;
         }
+        if (s.dst >= 0 && (lazy(s.dst) || (s.op == Op::LoadScalar && fold_[size_t(s.dst)] >= 0))) return;  // evaluated at its reader
+        if (!thrifty_ && depth_[size_t(id)] > 0 && (s.op == Op::ConstF32 || s.op == Op::ConstF64)) return;  // hoist_constants()
         std::string l2 = s.text;
         if (c && c->leaf && c->elem_off != 0) l2 += std::format("   [unrolled copy +{}]", c->elem_off);
         cur_prov_ = add_prov(std::move(l2), s.obligation);
@@ -2810,17 +3233,12 @@ private:
         switch (s.op) {
             case Op::ConstF32: {
                 if (s.fbits == 0) return;  // zero_const: re-materialized at every use
-                const int t = mov_imm(int64_t(s.fbits));
-                const int x = new_vreg(true);
-                MInst m{.op = MOp::VMovD, .def = x};
-                m.u[0] = t;
-                emit(std::move(m));
-                def_g(x);
+                def_g(fp_imm(s.fbits, false));
                 return;
             }
             case Op::ConstF64: {
                 if (s.uimm == 0) return;  // zero_const
-                def_g(vmov_from_gpr(mov_imm(int64_t(s.uimm)), true));
+                def_g(fp_imm(s.uimm, true));
                 return;
             }
             case Op::ConstU64: def_g(mov_imm(int64_t(s.uimm))); return;
@@ -2872,14 +3290,7 @@ private:
                     def_g(vpint(1, s.op == Op::IAdd ? 0xFE : 0xFA, vec_of(s.args[0]), vec_of(s.args[1])));
                     return;
                 }
-                const int t = new_vreg(false);
-                copy_into(t, gpr_of(s.args[0]));
-                const uint8_t digit = s.op == Op::IAdd ? 0 : 5;
-                int64_t k = 0;
-                if (imm32(s.args[1], &k)) alu_i(digit, t, k);
-                else alu_r(digit, t, gpr_of(s.args[1]));
-                normalize(t, dty);
-                def_g(t);
+                def_g(add_sub(s.op == Op::IAdd, s.args[0], s.args[1], dty));
                 return;
             }
             case Op::IMul: {
@@ -2922,10 +3333,18 @@ private:
                 }
                 // and / or / xor of normalized operands is normalized (zero- or sign-extension is kept)
                 const uint8_t digit = s.op == Op::BitAnd ? 4 : s.op == Op::BitOr ? 1 : 6;
-                const int t = gpr_copy(s.args[0]);
                 int64_t k = 0;
-                if (imm32(s.args[1], &k)) alu_i(digit, t, k);
-                else alu_r(digit, t, gpr_of(s.args[1]));
+                const bool ik = imm32(s.args[1], &k);
+                const int a = gpr_of(s.args[0]), b = ik ? -1 : gpr_of(s.args[1]);
+                const ExprKey key{int(s.op), b >= 0 ? std::min(a, b) : a, b >= 0 ? std::max(a, b) : -1, k, 0};
+                if (const int r = cse_find(key); r >= 0) {
+                    def_g(r);
+                    return;
+                }
+                const int t = mov_from(a);
+                if (ik) alu_i(digit, t, k);
+                else alu_r(digit, t, b);
+                cse_[key] = t;
                 def_g(t);
                 return;
             }
@@ -3014,56 +3433,41 @@ private:
                     // vucomiss / vucomisd: unordered sets ZF = PF = CF = 1. Ordered lt / le / gt / ge
                     // (false on NaN) via seta / setae (operands swapped for lt / le); eq = ZF & !PF,
                     // ne = !ZF | PF (true on NaN), exactly IEEE-754 == / !=.
-                    const int a = vec_of(s.args[0]), b = vec_of(s.args[1]);
-                    auto ucomis = [&](int x, int y) {
+                    if (flag_cmp(s)) {
+                        setcc(emit_flags(s, c), d);
+                    } else {
                         MInst m{.op = MOp::Ucomis, .dbl = t == Ty::F64};
-                        m.u[0] = x;
-                        m.u[1] = y;
+                        m.u[0] = vec_of(s.args[0]);
+                        m.u[1] = vec_of(s.args[1]);
                         emit(std::move(m));
-                    };
-                    switch (k) {
-                        case CmpK::Gt: ucomis(a, b); setcc(Cond::A, d); break;
-                        case CmpK::Ge: ucomis(a, b); setcc(Cond::AE, d); break;
-                        case CmpK::Lt: ucomis(b, a); setcc(Cond::A, d); break;
-                        case CmpK::Le: ucomis(b, a); setcc(Cond::AE, d); break;
-                        case CmpK::Eq:
-                        case CmpK::Ne: {
-                            ucomis(a, b);
-                            const int p = new_vreg(false);
-                            setcc(k == CmpK::Eq ? Cond::Z : Cond::NZ, d);
-                            setcc(k == CmpK::Eq ? Cond::NP : Cond::P, p);
-                            alu_r(k == CmpK::Eq ? 4 : 1, d, p);
-                            break;
-                        }
+                        const int p = new_vreg(false);
+                        setcc(k == CmpK::Eq ? Cond::Z : Cond::NZ, d);
+                        setcc(k == CmpK::Eq ? Cond::NP : Cond::P, p);
+                        alu_r(k == CmpK::Eq ? 4 : 1, d, p);
                     }
                 } else {
-                    // normalized 64-bit operands: one 64-bit compare orders every width correctly
-                    const int a = gpr_of(s.args[0]);
-                    int64_t kv = 0;
-                    if (imm32(s.args[1], &kv)) {
-                        MInst cm{.op = MOp::AluI, .imm = kv, .sub = 7};
-                        cm.u[0] = a;
-                        emit(std::move(cm));
-                    } else {
-                        cmp(a, gpr_of(s.args[1]));
-                    }
-                    const bool sg = is_signed(t);
-                    static constexpr Cond kU[] = {Cond::Z, Cond::NZ, Cond::B, Cond::BE, Cond::A, Cond::AE};
-                    static constexpr Cond kS[] = {Cond::Z, Cond::NZ, Cond::L, Cond::LE, Cond::G, Cond::GE};
-                    setcc(sg ? kS[s.kind] : kU[s.kind], d);
+                    setcc(emit_flags(s, c), d);
                 }
                 ext(d, ExtK::ZX8);
                 def_g(d);
                 return;
             }
             case Op::SelectScalar: {
-                if (is_gpr_ty(dty)) {  // test c, c ; mov d, b ; cmovnz d, a
-                    const int ra = gpr_of(s.args[1]), rb = gpr_of(s.args[2]), rc = gpr_of(s.args[0]);
-                    const int d = new_vreg(false);
-                    copy_into(d, rb);
-                    test(rc);
-                    MInst m{.op = MOp::Cmov, .def = d, .rmw = true, .sub = uint8_t(Cond::NZ)};
+                if (is_gpr_ty(dty)) {  // mov d, b ; cmp / test ; cmovcc d, a
+                    const int ra = gpr_of(s.args[1]), rb = gpr_of(s.args[2]);
+                    const int d = mov_from(rb);
+                    select_into(d, s.args[0], ra, true, c);
+                    def_g(d);
+                } else if (s.args[2].k == Operand::K::Val && P.values[size_t(s.args[2].id)].zero_const) {
+                    // c ? a : +0.0  ==  a & -c (all-ones / zero qword): no +0.0 register, no blend
+                    const int ra = vec_of(s.args[1]);
+                    const int mk = gpr_copy(s.args[0]);
+                    unary(MOp::Neg, mk);
+                    const int x = vmov_from_gpr(mk, true);
+                    const int d = new_vreg(true);
+                    MInst m{.op = MOp::VBin, .def = d, .sub = 0x54, .l = false, .dbl = true};
                     m.u[0] = ra;
+                    m.u[1] = x;
                     emit(std::move(m));
                     def_g(d);
                 } else {  // mask = -c (all-ones / zero qword) ; vblendvpd d, b, a, mask
@@ -3085,6 +3489,11 @@ private:
                 const Ty t = s.scalar_ty;
                 const MMem mm = mem(s.region, s.index, c, s.field_off);
                 const bool f = is_fscalar(t);
+                const ExprKey key{kCseLoad + int(t), mm.base, mm.index, mm.disp, mm.scale};
+                if (const int r = cse_find(key); r >= 0) {
+                    def_g(r);
+                    return;
+                }
                 const int d = new_vreg(f);
                 MInst m{.def = d};
                 if (t == Ty::F32) m.op = MOp::VLoadSS;
@@ -3105,9 +3514,11 @@ private:
                     test(d);
                     setcc(Cond::NZ, b);
                     ext(b, ExtK::ZX8);
+                    cse_[key] = b;
                     def_g(b);
                     return;
                 }
+                cse_[key] = d;
                 def_g(d);
                 return;
             }
@@ -3198,14 +3609,14 @@ private:
                 Operand a = s.args[0], b = s.args[1];
                 MMem pm;
                 if (folded(a) && !folded(b) && comm) std::swap(a, b);
-                if (!packed && comm && param_mem(a, pm) && !param_mem(b, pm)) std::swap(a, b);
+                if (!packed && comm && fp_param(a) && !fp_param(b)) std::swap(a, b);
                 const int d = new_vreg(true);
                 MInst m{.op = packed ? MOp::VBin : MOp::VBinSS, .def = d, .sub = opc, .l = packed, .dbl = is_dbl(dty)};
                 m.u[0] = vec_of(a);
                 if (folded(b)) {
                     m.has_mem = true;
                     m.m = folded_mem(b, c);
-                } else if (!packed && param_mem(b, pm)) {
+                } else if (!packed && (cur_loop_ < 0 || thrifty_) && param_mem(b, pm)) {
                     m.has_mem = true;
                     m.m = pm;
                 } else {
@@ -3220,7 +3631,7 @@ private:
                 Operand a = s.args[0], b = s.args[1];
                 MMem pm;
                 if (folded(a) && !folded(b)) std::swap(a, b);
-                if (!packed && param_mem(a, pm) && !param_mem(b, pm)) std::swap(a, b);
+                if (!packed && fp_param(a) && !fp_param(b)) std::swap(a, b);
                 const int t = new_vreg(true);
                 const bool zero_addend = s.args[2].k == Operand::K::Val && P.values[size_t(s.args[2].id)].zero_const;
                 if (zero_addend) emit(MInst{.op = MOp::VZero, .def = t});
@@ -3231,7 +3642,7 @@ private:
                 if (folded(b)) {
                     m.has_mem = true;
                     m.m = folded_mem(b, c);
-                } else if (!packed && param_mem(b, pm)) {
+                } else if (!packed && (cur_loop_ < 0 || thrifty_) && param_mem(b, pm)) {
                     m.has_mem = true;
                     m.m = pm;
                 } else {
@@ -3253,8 +3664,9 @@ private:
             case Op::FNeg: {
                 // and with ~sign / xor with sign: the mask is built from an immediate (no rodata)
                 const bool dbl = is_dbl(dty), packed = is_fvec(dty), abs = s.op == Op::FAbs;
-                const uint64_t bits = dbl ? (abs ? 0x7FFFFFFFFFFFFFFFull : 0x8000000000000000ull) : (abs ? 0x7FFFFFFFull : 0x80000000ull);
-                int mk = vmov_from_gpr(mov_imm(int64_t(bits)), dbl);
+                const uint64_t bits = sign_mask(abs, dbl);
+                const auto hoisted = packed ? fmask_.end() : fmask_.find({bits, dbl});
+                int mk = hoisted != fmask_.end() && cur_loop_ >= 0 ? hoisted->second : vmov_from_gpr(mov_imm(int64_t(bits)), dbl);
                 if (packed) {
                     const int y = new_vreg(true);
                     MInst bc{.op = dbl ? MOp::VBcastRegSD : MOp::VPBcastD, .def = y};
@@ -3607,18 +4019,21 @@ private:
         return res;
     }
 
-    //   wave.if      test c, c ; jz else ; <then> ; jmp join ; else: <else> ; join:
+    //   wave.if      cmp a, b ; j!cc else (or test c, c ; jz else) ; <then> ; jmp join ; else: <else> ; join:
     //   wave.switch  cmp t, lit_k ; je case_k ... ; <default> ; jmp join ; case_k: <arm> ; jmp join ... join:
     void lower_branch(int id, Copy* c) {
         const SStmt& s = P.stmts[size_t(id)];
+        if (cond_if_[size_t(id)]) {
+            lower_cond_if(id, c);
+            return;
+        }
+        if (s.op == Op::If && lower_selected(id, c)) return;
         cur_prov_ = add_prov(s.text, s.obligation);
         const std::vector<int> res = result_regs(s);
         const int ljoin = new_label();
         if (s.op == Op::If) {
-            const int cond = gpr_of(s.args[0]);
             const int lelse = s.has_else ? new_label() : ljoin;
-            test(cond);
-            jcc(Cond::Z, lelse);
+            branch(s.args[0], false, lelse, c);
             lower_arm(s.body, c, res);
             if (s.has_else) {
                 cur_prov_ = add_prov(s.text + "   [wave.else]", s.obligation);
@@ -3634,7 +4049,7 @@ private:
                 lcase.push_back(new_label());
                 int64_t k = lit;
                 if (k >= INT32_MIN && k <= INT32_MAX) {
-                    MInst cm{.op = MOp::AluI, .imm = k, .sub = 7};
+                    MInst cm{.op = MOp::AluI, .imm = k, .sub = 7, .literal_cmp = s.cases.size() == 1};
                     cm.u[0] = t;
                     emit(std::move(cm));
                 } else {
@@ -3657,7 +4072,115 @@ private:
         for (size_t j = 0; j < res.size(); ++j) val_vreg_[size_t(s.results[j])] = res[j];
     }
 
-    //   rem = max_steps ; [test rem ; jz exit] ; head: <header> ; test b ; jz exit ; <body> ;
+    // `%k = wave.if (%c1) { .. yield(%c2) } wave.else { yield(false) }` feeding wave.cond: !%c1 -> exit ; <arm> ; !%c2 -> exit
+    void lower_cond_if(int id, Copy* c) {
+        const SStmt& s = P.stmts[size_t(id)];
+        cur_prov_ = add_prov(s.text + "   [short-circuit wave.cond]", s.obligation);
+        const bool then_false = false_arm(s.body);
+        branch(s.args[0], then_false, while_exit_, c);
+        std::vector<int> arm = then_false ? s.body2 : s.body;
+        const SStmt& y = P.stmts[size_t(arm.back())];
+        arm.pop_back();
+        lower_block(arm, c);
+        cur_prov_ = add_prov(y.text + "   [wave.cond: exit when false]", y.obligation);
+        cond_exit(y.args[0], arm, c);
+    }
+    void cond_exit(const Operand& cond, const std::vector<int>& block, Copy* c) {
+        if (!block.empty() && cond_if_[size_t(block.back())] && cond.is_val(P.stmts[size_t(block.back())].results[0])) return;
+        branch(cond, false, while_exit_, c);
+    }
+
+    // ---- Opt-B: if-conversion ------------------------------------------------------------------
+    // A value-producing wave.if inside a loop whose arms are at most three flag-free integer operations in total has no
+    // side effect to skip: both arms are evaluated and cmovcc picks the results (no mispredicted branch).
+    //   <non-lea arm operations> ; cmp ; { [lea src] ; mov d, base ; cmovcc d, src }*
+    bool lower_selected(int id, Copy* c) {
+        const SStmt& s = P.stmts[size_t(id)];
+        if (thrifty_ || cur_loop_ < 0 || !s.has_else || s.results.empty() || s.body.empty() || s.body2.empty()) return false;
+        int ops = 0;
+        auto cheap = [&](const std::vector<int>& arm) {
+            for (size_t i = 0; i + 1 < arm.size(); ++i) {
+                const SStmt& a = P.stmts[size_t(arm[i])];
+                switch (a.op) {
+                    case Op::ConstInt: case Op::ConstU64: break;
+                    case Op::IAdd: case Op::ISub: case Op::BitAnd: case Op::BitOr: case Op::BitXor:
+                        if (lazy(a.dst)) return false;
+                        ++ops;
+                        break;
+                    default: return false;
+                }
+            }
+            return P.stmts[size_t(arm.back())].op == Op::Yield;
+        };
+        if (!cheap(s.body) || !cheap(s.body2) || ops > 3) return false;
+        for (int r : s.results) {
+            if (!is_gpr_ty(P.values[size_t(r)].ty)) return false;
+        }
+        const SStmt* cond = lazy_def(s.args[0]);
+        if (cond && cond->op != Op::Cmp && s.results.size() > 1) return false;  // a compound test would be re-evaluated
+        const SStmt& ty = P.stmts[size_t(s.body.back())];
+        const SStmt& ey = P.stmts[size_t(s.body2.back())];
+        // an iter value kept by one arm is the base: its register is simply left alone
+        auto is_iter = [&](const Operand& o) { return o.k == Operand::K::Val && P.values[size_t(o.id)].def < 0; };
+        struct Sel {
+            Operand base, src;
+            bool when = true;
+            int sunk = -1;  // a lea-able single-use operation evaluated right before its cmov
+            size_t j = 0;
+        };
+        std::vector<Sel> sel;
+        for (size_t j = 0; j < s.results.size(); ++j) {
+            Sel e{ey.args[j], ty.args[j], true, -1, j};
+            if (is_iter(ty.args[j]) && !is_iter(ey.args[j])) e = Sel{ty.args[j], ey.args[j], false, -1, j};
+            const SStmt* d = def_of(e.src);
+            int64_t k = 0;
+            if (d && (d->op == Op::IAdd || (d->op == Op::ISub && imm32(d->args[1], &k) && k != INT32_MIN)) &&
+                P.values[size_t(d->dst)].uses == 1) {
+                const int sid = P.values[size_t(d->dst)].def;
+                const int in = home_[size_t(sid)].stmt;
+                if (in == id) e.sunk = sid;
+            }
+            sel.push_back(e);
+        }
+        std::stable_sort(sel.begin(), sel.end(), [](const Sel& a, const Sel& b) { return (a.sunk < 0) > (b.sunk < 0); });
+        for (const std::vector<int>* arm : {&s.body, &s.body2}) {
+            for (size_t i = 0; i + 1 < arm->size(); ++i) {
+                const int sid = (*arm)[i];
+                if (std::none_of(sel.begin(), sel.end(), [&](const Sel& e) { return e.sunk == sid; })) lower_stmt(sid, c);
+            }
+        }
+        std::vector<int> src(sel.size(), -1);
+        for (size_t q = 0; q < sel.size(); ++q) {
+            if (sel[q].sunk < 0) src[q] = gpr_of(sel[q].src);
+        }
+        cur_prov_ = add_prov(s.text + "   [if-converted]", s.obligation);
+        const std::vector<int> res = result_regs(s);
+        Cond cc = Cond::NZ;
+        const bool compound = cond && cond->op != Op::Cmp;
+        if (cond && !compound) cc = emit_lazy_cmp(*cond, c);
+        else if (!compound) test(gpr_of(s.args[0]));
+        for (size_t q = 0; q < sel.size(); ++q) {
+            const Sel& e = sel[q];
+            if (e.sunk >= 0) {
+                lower_stmt(e.sunk, c);
+                src[q] = gpr_of(e.src);
+                cur_prov_ = add_prov(s.text + "   [if-converted]", s.obligation);
+            }
+            const int d = res[e.j];
+            copy_into(d, gpr_of(e.base));
+            if (compound) {
+                select_into(d, s.args[0], src[q], e.when, c);
+            } else {
+                MInst m{.op = MOp::Cmov, .def = d, .rmw = true, .sub = uint8_t(e.when ? cc : negate(cc))};
+                m.u[0] = src[q];
+                emit(std::move(m));
+            }
+        }
+        for (size_t j = 0; j < res.size(); ++j) val_vreg_[size_t(s.results[j])] = res[j];
+        return true;
+    }
+
+    //   rem = max_steps ; [test rem ; jz exit] ; head: <header> ; !b -> exit ; <body> ;
     //   iters := yields (parallel copy) ; dec rem ; jnz head ; exit:
     // Every completed iteration consumes one unit of the hardware step budget: header and body run at most
     // max_steps times, and the loop exits with the current iter values when %b is false or the budget is 0.
@@ -3668,6 +4191,7 @@ private:
         std::vector<int> it(nit);
         for (size_t j = 0; j < nit; ++j) it[j] = init_value(W.inits[j], P.values[size_t(W.iters[j])].ty);
         const int rem = new_vreg(false);
+        vregs[size_t(rem)].counter = true;
         const int lexit = new_label(), lhead = new_label();
         if (W.steps_kind == 0) {
             emit(MInst{.op = MOp::MovImm, .def = rem, .imm = int64_t(W.steps_const)});
@@ -3707,10 +4231,12 @@ private:
         const auto saved_cont = cont_;
         std::vector<int> ys;
         yield_sink_ = &ys;
+        const int saved_exit = std::exchange(while_exit_, lexit);
         lower_block(W.body, c);
+        while_exit_ = lexit;
         cur_prov_ = add_prov(W.text + "   [wave.cond: exit when false]", W.obligation);
-        test(gpr_of(W.cond));
-        jcc(Cond::Z, lexit);
+        cond_exit(W.cond, W.body, c);
+        while_exit_ = saved_exit;
         lower_block(W.body2, c);
         yield_sink_ = saved_sink;
         cont_ = saved_cont;
@@ -3987,10 +4513,13 @@ private:
             alu_i(4, c2, int64_t(U - 1), false);
         }
         const int cnt = mov_from(d);
-        const int sh = std::countr_zero(S * U);
-        if (sh > 0) shr(cnt, sh);
-        else test(cnt);
-        jcc(Cond::Z, U > 1 ? lmid : lexit);
+        vregs[size_t(cnt)].counter = true;
+        if (c2 >= 0) vregs[size_t(c2)].counter = true;
+        // step 1 x 1: cnt == d, and the preheader guard already proved d != 0
+        if (const int sh = std::countr_zero(S * U); sh > 0) {
+            shr(cnt, sh);
+            jcc(Cond::Z, U > 1 ? lmid : lexit);
+        }
         // ---- main loop ------------------------------------------------------------------
         const int tag = int(loop_names.size());
         loop_names.push_back(std::format("{} [main x{}]", L.text.substr(0, L.text.find(" step ")), U));
@@ -4128,8 +4657,9 @@ private:
             m.m = MMem{gpr_of(L.ub), -1, 1, -int32_t(S - 1)};
             emit(std::move(m));
         }
+        vregs[size_t(ivr)].counter = vregs[size_t(lim)].counter = true;
         const int lexit = new_label(), lhead = new_label();
-        cmp(ivr, div ? lim : lim);
+        cmp(ivr, lim);
         jcc(div ? Cond::AE : Cond::GE, lexit);
         const int loop = new_loop(false, L.text);
         const int saved = cur_loop_;
@@ -4225,47 +4755,46 @@ public:
     uint32_t frame_bytes = 0;     // `sub rsp, frame_bytes`
     bool has_call = false;
 
+    // A graph that colors at once is done. Otherwise the same MIR is allocated with each relief strategy and the cheapest
+    // result under the loop-weighted frequencies is kept; Range (longest live range first) is the last resort.
     void run() {
-        if (A.spill) {
-            run_spill();
+        const std::vector<MInst> code0 = L.code;
+        const std::vector<VReg> vregs0 = L.vregs;
+        const size_t prov0 = L.prov.size();
+        std::string error;
+        auto attempt = [&](Strategy st) {
+            L.code = code0;
+            L.vregs = vregs0;
+            L.prov.resize(prov0);
+            remat_splits = spills = 0;
+            slot_bytes = 0;
+            strategy_ = st;
+            try {
+                return allocate();
+            } catch (const std::exception& e) {
+                error = e.what();
+                return false;
+            }
+        };
+        std::optional<std::pair<double, Strategy>> best;
+        Strategy last = Strategy::Single;
+        for (const Strategy st : {Strategy::Single, Strategy::Bundle}) {
+            if (st == Strategy::Bundle && !bundles_) break;
+            last = st;
+            if (!attempt(st)) continue;
+            if (remat_splits == 0 && spills == 0) return;
+            if (const double c = weighted_cost(); !best || c < best->first) best = {c, st};
+        }
+        if (best) {
+            if (best->second == last || attempt(best->second)) return;
+        } else if (attempt(Strategy::Range)) {
             return;
         }
-        for (int round = 0; round < 96; ++round) {
-            dce();
-            build();
-            if (color_all(false) || color_all(true)) {
-                ra_summary = std::format("{} GPR + {} YMM vregs, {} copies coalesced, {} remat splits, 0 stack spills",
-                                         nv_[0], nv_[1], coalesced_, remat_splits);
-                return;
-            }
-            if (!split_one(true)) {
-                fail(std::format("wave.ra: register pressure exceeds the declared Win64 volatile file ({} GPR + {} YMM) "
-                                 "with zero spills and no rematerializable value left",
-                                 std::popcount(A.gprs), std::popcount(A.vecs)));
-            }
-        }
-        fail("wave.ra: allocation did not converge");
+        throw std::runtime_error(error);
     }
 
     // Total stack bytes of the frame below the return address: pushes + sub rsp.
     uint32_t stack_bytes() const { return frame_bytes + 8u * uint32_t(std::popcount(save_gprs)); }
-
-private:
-    Lowerer& L;
-    const AbiSpec& A;
-    // per class (0 = GPR, 1 = VEC)
-    std::array<int, 2> nv_{};
-    std::vector<int> local_;                 // vreg -> class-local index (-1 if unused)
-    std::array<std::vector<int>, 2> global_; // class-local -> vreg
-    std::array<std::vector<NodeSet>, 2> adj_;
-    std::vector<int> range_len_;
-    std::vector<uint16_t> cross_;            // vreg -> registers clobbered by a call.direct it is live across
-    std::vector<std::pair<int, int>> copies_[2];
-    int coalesced_ = 0;
-
-    static constexpr uint16_t kVolatileGprs = (1u << 0) | (1u << 1) | (1u << 2) | (1u << 8) | (1u << 9) | (1u << 10) | (1u << 11);
-
-    int cls(int v) const { return L.vregs[size_t(v)].vec ? 1 : 0; }
 
     template <class F>
     void for_uses(const MInst& m, F&& f) const {
@@ -4286,6 +4815,24 @@ private:
         if (m.clob >= 0) f(m.clob);
         for (int x : m.defs_extra) f(x);
     }
+
+private:
+    Lowerer& L;
+    const AbiSpec& A;
+    // per class (0 = GPR, 1 = VEC)
+    std::array<int, 2> nv_{};
+    std::vector<int> local_;                 // vreg -> class-local index (-1 if unused)
+    std::array<std::vector<int>, 2> global_; // class-local -> vreg
+    std::array<std::vector<NodeSet>, 2> adj_;
+    std::vector<int> range_len_;
+    std::array<long, 2> excess_{};           // per class: sum over all instructions of (live values - registers), if positive
+    std::vector<uint16_t> cross_;            // vreg -> registers clobbered by a call.direct it is live across
+    std::vector<std::pair<int, int>> copies_[2];
+    int coalesced_ = 0;
+
+    static constexpr uint16_t kVolatileGprs = (1u << 0) | (1u << 1) | (1u << 2) | (1u << 8) | (1u << 9) | (1u << 10) | (1u << 11);
+
+    int cls(int v) const { return L.vregs[size_t(v)].vec ? 1 : 0; }
 
     static bool pure(const MInst& m) {
         switch (m.op) {
@@ -4409,6 +4956,7 @@ private:
         cross_.assign(L.vregs.size(), 0);
         copies_[0].clear();
         copies_[1].clear();
+        excess_ = {0, 0};
         auto edge = [&](int a, int b) {
             if (a == b || cls(a) != cls(b)) return;
             const int c = cls(a);
@@ -4432,6 +4980,9 @@ private:
                             const VReg& r = L.vregs[size_t(v)];
                             cross_[size_t(v)] |= !r.vec ? kVolatileGprs : r.narrow ? uint16_t(0x003F) : uint16_t(0xFFFF);
                         });
+                        const int across = live[size_t(c)].count() - (m.def >= 0 && cls(m.def) == c && live[size_t(c)].test(lidx(m.def)) ? 1 : 0);
+                        const int keep = std::popcount(uint32_t((c ? A.vecs : A.gprs) & ~(c ? 0x003Fu : uint32_t(kVolatileGprs))));
+                        excess_[size_t(c)] += std::max(0, across - keep);
                     }
                 }
                 for_defs(m, [&](int d) {
@@ -4457,6 +5008,7 @@ private:
                 for_uses(m, [&](int v) { live[size_t(cls(v))].set(lidx(v)); });
                 for (int c = 0; c < 2; ++c) {
                     live[size_t(c)].each([&](int k) { ++range_len_[size_t(global_[size_t(c)][size_t(k)])]; });
+                    excess_[size_t(c)] += std::max(0, live[size_t(c)].count() - std::popcount(uint32_t(c ? A.vecs : A.gprs)));
                 }
             }
         }
@@ -4464,6 +5016,7 @@ private:
 
     // ---- coalescing + exact coloring ----------------------------------------------------
     int failed_class_ = -1;
+    bool probing_ = false;  // relieve(): bound the search for a coloring of a speculative split
 
     bool color_all(bool conservative) {
         phys.assign(L.vregs.size(), -1);
@@ -4580,8 +5133,16 @@ private:
             g[size_t(i)].each([&](int k) { clash |= col[size_t(k)] == col[size_t(i)]; });
             if (clash) return false;
         }
+        // Loop-invariant scalar constants and parameters fill the volatile file from the top: temporaries keep the low registers.
+        std::vector<char> pinned(size_t(nv), c == 1);
+        for (int i = 0; i < nv; ++i) {
+            const Remat rk = L.vregs[size_t(global_[size_t(c)][size_t(i)])].remat;
+            if (rk != Remat::CtxF32 && rk != Remat::CtxF64 && rk < Remat::VZero) pinned[size_t(find(i))] = 0;
+        }
+        std::vector<int> regs_top = regs;
+        std::reverse(regs_top.begin(), std::partition_point(regs_top.begin(), regs_top.end(), [](int r) { return r < 6; }));
         long steps = 0;
-        const long step_limit = A.spill ? 50000 : 200000;
+        const long step_limit = probing_ ? 10 * nv + 200 : A.spill ? 50000 : 200000;
         auto used_of = [&](int i) {
             uint32_t used = 0;
             g[size_t(i)].each([&](int k) {
@@ -4604,7 +5165,7 @@ private:
             }
             if (best < 0) return true;
             const uint32_t blocked = used_of(best) | forbid[size_t(best)];
-            for (int r : regs) {
+            for (int r : pinned[size_t(best)] ? regs_top : regs) {
                 if (blocked & (1u << r)) continue;
                 col[size_t(best)] = r;
                 if (solve()) return true;
@@ -4618,7 +5179,7 @@ private:
     }
 
     // ---- Phase 2.2: spill-frame allocation ------------------------------------------------
-    // Rounds of: color; else rematerialize one value; else move one value to a typed [rsp + disp] slot
+    // Rounds of: color; else relieve(): rematerialize values or (spill-frame units) move one to a typed [rsp + disp] slot
     // (spill everywhere: a reload before every use, a store after every definition, each through a fresh
     // short-lived temporary). The frame (callee-saved pushes actually used, xmm6..15 saves, scratch) is
     // derived from the final coloring.
@@ -4626,30 +5187,53 @@ private:
     // or the declared explicit scratch.
     uint32_t scratch_limit() const { return A.max_scratch; }
 
-    void run_spill() {
-        for (int round = 0; round < 2048; ++round) {
+    bool allocate() {
+        for (int round = 0; round < (A.spill ? 2048 : 96); ++round) {
             dce();
             build();
             if (color_all(false) || color_all(true)) {
+                ra_summary = std::format("{} GPR + {} YMM vregs, {} copies coalesced, {} remat splits, ", nv_[0], nv_[1], coalesced_, remat_splits);
+                if (!A.spill) {
+                    ra_summary += "0 stack spills";
+                    return true;
+                }
                 finish_frame();
-                ra_summary = std::format("{} GPR + {} YMM vregs, {} copies coalesced, {} remat splits, {} stack spills ({} B spill slots); "
-                                         "frame: {} callee-saved pushes, {} xmm saves, sub rsp, {}",
-                                         nv_[0], nv_[1], coalesced_, remat_splits, spills, slot_bytes, std::popcount(save_gprs),
-                                         std::popcount(save_xmms), frame_bytes);
-                return;
+                ra_summary += std::format("{} stack spills ({} B spill slots); frame: {} callee-saved pushes, {} xmm saves, sub rsp, {}", spills,
+                                          slot_bytes, std::popcount(save_gprs), std::popcount(save_xmms), frame_bytes);
+                return true;
             }
-            // Re-deriving an immutable value (KernelCtx / rodata / immediate) needs no frame slot and no
-            // memory store: rematerialize first, spill to [rsp + disp] only when nothing is left to re-derive.
-            if (split_one(false)) continue;
-            if (spill_one()) continue;
+            if (!A.spill) {
+                if (relieve()) continue;
+                fail(std::format("wave.ra: register pressure exceeds the declared Win64 volatile file ({} GPR + {} YMM) "
+                                 "with zero spills and no rematerializable value left",
+                                 std::popcount(A.gprs), std::popcount(A.vecs)));
+            }
+            // a value no register can hold goes to memory first; then whatever costs least (relieve), and the
+            // longest-range value as the last resort
+            if (spill_one(true) || relieve() || spill_one(false)) continue;
             fail(std::format("wave.ra: register pressure exceeds the declared register file ({} GPR + {} YMM incl. callee-saved) "
                              "and no spillable or rematerializable value is left",
                              std::popcount(A.gprs), std::popcount(A.vecs)));
         }
-        fail("wave.ra: spill-frame allocation did not converge");
+        fail(A.spill ? "wave.ra: spill-frame allocation did not converge" : "wave.ra: allocation did not converge");
+        return false;
     }
 
-    bool spill_one() {
+    // Loop-weighted instruction count of the allocated code (coalesced copies are free, frame memory costs extra).
+    double weighted_cost() const {
+        const std::vector<double> freq = frequencies();
+        double cost = 12.0 * spills;  // every slot: frame bytes, store-forwarded data
+        for (size_t i = 0; i < L.code.size(); ++i) {
+            const MInst& m = L.code[i];
+            if (m.op == MOp::Label || m.op == MOp::LoopMark || m.op == MOp::Entry) continue;
+            if ((m.op == MOp::Mov || m.op == MOp::VCopy) && phys[size_t(m.def)] == phys[size_t(m.u[0])]) continue;
+            const bool slot = m.op == MOp::SpillStore || m.op == MOp::SpillLoad;
+            cost += freq[i] * (slot ? 2.0 : m.has_mem ? 1.5 : 1.0);  // an immutable KernelCtx reload beats frame traffic
+        }
+        return cost;
+    }
+
+    bool spill_one(bool forced_only) {
         const int c = failed_class_ < 0 ? 0 : failed_class_;
         const uint32_t avail = c ? A.vecs : A.gprs;
         std::vector<int> occ(L.vregs.size(), 0);
@@ -4669,16 +5253,20 @@ private:
             if (local_.size() <= v || local_[v] < 0 || cls(int(v)) != c || r.fixed >= 0 || r.no_spill || extra[v]) continue;
             // a value no register can hold (e.g. a 256-bit value live across a call) must live in memory
             const bool forced = (avail & ~(uint32_t(r.forbid) | uint32_t(cross_[v]))) == 0;
-            const double score = double(range_len_[v]) / double(1 + occ[v]);
+            const double score = double(range_len_[v]) / double(1 + occ[v]) * (r.counter ? 1e-6 : 1.0);
             if ((forced && !best_forced) || ((forced == best_forced) && score > best_score)) {
                 best = int(v);
                 best_score = score;
                 best_forced = forced;
             }
         }
-        if (best < 0) return false;
+        if (best < 0 || (forced_only && !best_forced)) return false;
         spill_vreg(best);
         return true;
+    }
+
+    static bool compares(const MInst& m) {
+        return m.op == MOp::Jcc || m.op == MOp::TestRR || m.op == MOp::CmpRR || (m.op == MOp::AluI && m.sub == 7);
     }
 
     void spill_vreg(int v) {
@@ -4694,21 +5282,27 @@ private:
         }
         std::vector<MInst> out;
         out.reserve(L.code.size() + 16);
+        int run = -1;  // the reload shared by a run of compares and branches (a wave.switch dispatch chain)
         for (MInst& m : L.code) {
             bool used = false;
             for_uses(m, [&](int x) { used |= x == v; });
             const bool defd = m.def == v || m.clob == v;
             if (!used && !defd) {
+                if (!compares(m)) run = -1;
                 out.push_back(std::move(m));
                 continue;
             }
-            L.vregs.push_back(VReg{o.vec});
-            const int t = int(L.vregs.size() - 1);
-            L.vregs.back().narrow = o.narrow;
-            L.vregs.back().forbid = o.forbid;
-            L.vregs.back().no_spill = true;
+            const bool share = run >= 0 && used && !defd;
+            if (!share) {
+                L.vregs.push_back(VReg{o.vec});
+                L.vregs.back().narrow = o.narrow;
+                L.vregs.back().forbid = o.forbid;
+                L.vregs.back().no_spill = true;
+            }
+            const int t = share ? run : int(L.vregs.size() - 1);
+            run = used && !defd && compares(m) ? t : -1;
             const int prov = m.prov, loop = m.loop;
-            if (used) {
+            if (used && !share) {
                 MInst ld{.op = MOp::SpillLoad, .def = t, .imm = int64_t(off), .sub = kind};
                 ld.prov = prov;
                 ld.loop = loop;
@@ -4773,13 +5367,10 @@ private:
     }
 
     // ---- rematerialization splitting ------------------------------------------------------
-    int leaf_of(int loop) const {
-        return (loop >= 0 && L.loops[size_t(loop)].leaf) ? loop : -1;
-    }
-
     // Emits the remat definition of `kind` into a fresh vreg (inserted at `pos`).
     // `o` is a copy: every vr() below grows L.vregs, which would invalidate a
     // reference into the old allocation (read again for provenance after it).
+    size_t inserted_ = 0;  // instructions added by the last remat_at()
     int remat_at(std::vector<MInst>& code, size_t pos, int src, int loop, int prov) {
         const VReg o = L.vregs[size_t(src)];
         std::vector<MInst> seq;
@@ -4790,6 +5381,7 @@ private:
             L.vregs.back().remat = o.remat;
             L.vregs.back().off = o.off;
             L.vregs.back().imm = o.imm;
+            L.vregs.back().counter = o.counter;
             return int(L.vregs.size() - 1);
         };
         int nv = -1;
@@ -4858,69 +5450,252 @@ private:
                 seq.push_back(m);
                 break;
             }
+            case Remat::VZero: {
+                nv = vr(true);
+                seq.push_back(MInst{.op = MOp::VZero, .def = nv});
+                break;
+            }
+            case Remat::ImmF32:
+            case Remat::ImmF64: {
+                L.vregs.push_back(VReg{false});
+                const int g = int(L.vregs.size() - 1);
+                seq.push_back(MInst{.op = MOp::MovImm, .def = g, .imm = o.imm});
+                nv = vr(true);
+                MInst m{.op = o.remat == Remat::ImmF64 ? MOp::VMovQ : MOp::VMovD, .def = nv};
+                m.u[0] = g;
+                seq.push_back(m);
+                break;
+            }
             case Remat::None: fail("internal: remat of a non-rematerializable value");
         }
         const int p = L.add_prov(std::format("remat: {} (re-derived from immutable {}; zero stack spills)",
                                              L.prov[size_t(prov)].l2.substr(0, 60),
-                                             o.remat == Remat::Imm ? "immediate" : (o.remat == Remat::Iota || o.remat == Remat::Iota4) ? "rodata.lane_iota" : "KernelCtx"),
+                                             o.remat == Remat::Imm || o.remat >= Remat::VZero ? "immediate" : (o.remat == Remat::Iota || o.remat == Remat::Iota4) ? "rodata.lane_iota" : "KernelCtx"),
                                  L.prov[size_t(prov)].l0);
         for (MInst& m : seq) {
             m.prov = p;
             m.loop = loop;
         }
         code.insert(code.begin() + std::ptrdiff_t(pos), seq.begin(), seq.end());
+        inserted_ = seq.size();
         return nv;
     }
 
-    bool split_one(bool speculative) {
-        // candidates: rematerializable, used, longest live range first
-        std::vector<int> cand;
-        for (size_t v = 0; v < L.vregs.size(); ++v) {
-            const VReg& r = L.vregs[v];
-            if (r.remat == Remat::None || r.fixed >= 0 || r.level >= 2 || local_.size() <= v || local_[v] < 0) continue;
-            if (failed_class_ >= 0 && cls(int(v)) != failed_class_) continue;
-            if (r.remat == Remat::CtxQword || r.remat == Remat::CtxF32 || r.remat == Remat::CtxBcast || r.remat == Remat::CtxF64 ||
-                r.remat == Remat::CtxBcastSD) {
-                if (L.ctx < 0) continue;
-            }
-            cand.push_back(int(v));
+    // One way to shorten a live range. group 0: spill to a slot ; 1: one remat per innermost loop, every other use its
+    // own ; 2: one remat per use (a scalar FP parameter folds into its user's memory operand) ; 3: one remat per loop.
+    struct Relief {
+        int v = -1, group = 0;
+        double cost = 0;
+        std::vector<std::pair<int, int>> also{};  // further (value, group) splits applied together with this one
+    };
+
+    // Estimated executions of every instruction: 8^(number of loops around it; a loop spans label .. back edge).
+    std::vector<double> frequencies() const {
+        const std::vector<MInst>& code = L.code;
+        std::map<int, size_t> at;
+        for (size_t i = 0; i < code.size(); ++i) {
+            if (code[i].op == MOp::Label) at[code[i].label] = i;
         }
-        std::sort(cand.begin(), cand.end(), [&](int a, int b) {
-            if (L.vregs[size_t(a)].level != L.vregs[size_t(b)].level) return L.vregs[size_t(a)].level < L.vregs[size_t(b)].level;
-            return range_len_[size_t(a)] > range_len_[size_t(b)];
-        });
-        // Speculative pass: keep the first single split that makes the graph colorable (the
-        // cheapest fix: e.g. re-broadcasting %vlo next to vmaxps frees a register, re-broadcasting
-        // %vhi does not because the vmaxps result is still live at that point).
+        std::vector<double> f(code.size(), 1.0);
+        for (size_t i = 0; i < code.size(); ++i) {
+            if (code[i].op != MOp::Jcc) continue;
+            const auto it = at.find(code[i].label);
+            if (it == at.end() || it->second > i) continue;
+            for (size_t k = it->second; k <= i; ++k) f[k] *= 8.0;
+        }
+        return f;
+    }
+    bool innermost(int loop) const {
+        return loop >= 0 && std::none_of(L.loops.begin(), L.loops.end(), [&](const MLoop& l) { return l.parent == loop; });
+    }
+    // The loop in whose preheader a use inside `loop` shares its remat (-1: the use gets its own).
+    int shared_loop(int loop, int def_loop, int group) const {
+        if (loop < 0 || loop == def_loop || group == 2) return -1;
+        return group == 3 || innermost(loop) ? loop : -1;
+    }
+    size_t loop_mark(int loop) const {
+        for (size_t i = 0; i < L.code.size(); ++i) {
+            if (L.code[i].op == MOp::LoopMark && L.code[i].imm == loop) return i;
+        }
+        fail("internal: loop mark missing");
+        return 0;
+    }
+    // vmulss x, a, s  ->  vmulss x, a, dword [ctx + off]: the reload costs no register and no extra instruction.
+    bool foldable(const MInst& m, int v) const {
+        const Remat rk = L.vregs[size_t(v)].remat;
+        if ((rk != Remat::CtxF32 && rk != Remat::CtxF64) || m.has_mem || m.def == v) return false;
+        if (m.op == MOp::VBinSS) return m.u[0] != m.u[1] && (m.u[1] == v || (m.u[0] == v && (m.sub == 0x58 || m.sub == 0x59)));
+        return m.op == MOp::VFma && !m.l && m.u[0] != m.u[1] && (m.u[0] == v || m.u[1] == v);
+    }
+
+    std::vector<Relief> reliefs() const {
+        const std::vector<MInst>& code = L.code;
+        const std::vector<double> freq = frequencies();
+        const size_t nv = L.vregs.size();
+        struct Info {
+            std::vector<size_t> uses;
+            size_t def = SIZE_MAX;
+            int defs = 0;
+            double def_cost = 0;
+            bool extra = false;
+        };
+        std::vector<Info> info(nv);
+        for (size_t i = 0; i < code.size(); ++i) {
+            for_uses(code[i], [&](int v) {
+                auto& u = info[size_t(v)].uses;
+                if (u.empty() || u.back() != i) u.push_back(i);
+            });
+            for_defs(code[i], [&](int v) {
+                Info& f = info[size_t(v)];
+                f.def = i;
+                ++f.defs;
+                f.def_cost += freq[i];
+            });
+            for (int v : code[i].defs_extra) info[size_t(v)].extra = true;
+        }
+        std::vector<Relief> out;
+        for (size_t v = 0; v < nv && v < local_.size(); ++v) {
+            const VReg& r = L.vregs[v];
+            const Info& f = info[v];
+            if (local_[v] < 0 || cls(int(v)) != failed_class_ || r.fixed >= 0 || f.uses.empty()) continue;
+            const bool ctx_kind = r.remat == Remat::CtxQword || r.remat == Remat::CtxF32 || r.remat == Remat::CtxBcast ||
+                                  r.remat == Remat::CtxF64 || r.remat == Remat::CtxBcastSD;
+            if (r.remat != Remat::None && r.level < 2 && f.defs == 1 && !code[f.def].rmw && !(ctx_kind && L.ctx < 0)) {
+                for (int group : {1, 3, 2}) {
+                    if (group != 2 && r.level >= 1) continue;
+                    double cost = -0.5 * freq[f.def];  // the original definition becomes dead
+                    std::set<int> shared;
+                    for (size_t u : f.uses) {
+                        const int l = shared_loop(code[u].loop, code[f.def].loop, group);
+                        if (l < 0) cost += freq[u] * (foldable(code[u], int(v)) ? 0.5 : 1.0) + 0.01;
+                        else if (shared.insert(l).second) cost += freq[loop_mark(l)] + 0.01;
+                    }
+                    if (group != 2 && shared.empty()) continue;  // identical to one remat per use
+                    out.push_back(Relief{int(v), group, std::max(cost, 0.01)});
+                }
+            }
+            // the KernelCtx pointer stays in a register: from a slot every parameter re-read would take two loads
+            const bool pointer = int(v) == L.ctx && strategy_ != Strategy::Range;
+            if (A.spill && !r.no_spill && !r.counter && !f.extra && !pointer) {
+                const uint32_t size = !r.vec || r.narrow ? 8u : 32u;
+                if ((slot_bytes + size - 1) / size * size + size > scratch_limit()) continue;
+                double cost = f.def_cost;
+                for (size_t u : f.uses) cost += freq[u];
+                out.push_back(Relief{int(v), 0, 2.0 * cost + 4.0});  // stores and a frame slot: dearer than a re-derivation
+            }
+        }
+        // Re-reading one KernelCtx value frees its register but keeps the KernelCtx pointer live instead: the gain only
+        // shows once several values give theirs up together. Offer the k cheapest as one candidate
+        // (once with preheader remats, which stay live across a loop, once with a remat at every use, which do not).
+        const size_t singles = out.size();
+        for (const int shared : {1, 2}) {
+            std::map<int, Relief> per_value;
+            for (size_t q = 0; q < singles; ++q) {
+                const Relief& r = out[q];
+                if (r.group == 0 || (shared == 2 && r.group != 2) || L.vregs[size_t(r.v)].remat != Remat::CtxQword) continue;
+                const auto [it, fresh] = per_value.emplace(r.v, r);
+                if (!fresh && r.cost < it->second.cost) it->second = r;
+            }
+            std::vector<Relief> ctx;
+            for (const auto& [v, r] : per_value) ctx.push_back(r);
+            if (ctx.size() >= 2) bundles_ = true;
+            if (strategy_ != Strategy::Bundle) break;
+            std::stable_sort(ctx.begin(), ctx.end(), [](const Relief& a, const Relief& b) { return a.cost < b.cost; });
+            for (size_t k = 2; k <= std::min<size_t>(ctx.size(), 7); ++k) {
+                Relief r = ctx[0];
+                for (size_t n = 1; n < k; ++n) {
+                    r.cost += ctx[n].cost;
+                    r.also.emplace_back(ctx[n].v, ctx[n].group);
+                }
+                out.push_back(std::move(r));
+            }
+        }
+        std::stable_sort(out.begin(), out.end(), [](const Relief& a, const Relief& b) { return a.cost < b.cost; });
+        return out;
+    }
+    bool apply(const Relief& r) {
+        if (r.group == 0) {
+            spill_vreg(r.v);
+            return true;
+        }
+        bool any = split(r.v, r.group);
+        for (const auto& [v, group] : r.also) any = split(v, group) || any;
+        return any;
+    }
+
+    // Cost-based choice. The cheapest single relief that makes the graph colorable wins; when none does, the one that
+    // removes most excess register pressure per unit of cost is applied and the caller iterates.
+    // Single: one value at a time. Bundle: also several KernelCtx values at once. Range: longest live range first, never
+    // trading cost against pressure.
+    enum class Strategy : uint8_t { Single, Bundle, Range };
+    Strategy strategy_ = Strategy::Single;
+    mutable bool bundles_ = false;  // the unit has values a Bundle attempt could treat differently
+    bool relieve() {
+        if (failed_class_ < 0) return false;
+        std::vector<Relief> cand = reliefs();
+        if (strategy_ == Strategy::Range) {
+            std::erase_if(cand, [](const Relief& r) { return r.group == 3; });
+            std::stable_sort(cand.begin(), cand.end(), [&](const Relief& a, const Relief& b) {
+                const int la = L.vregs[size_t(a.v)].level, lb = L.vregs[size_t(b.v)].level;
+                if (la != lb) return la < lb;
+                if (a.v != b.v && range_len_[size_t(a.v)] != range_len_[size_t(b.v)]) return range_len_[size_t(a.v)] > range_len_[size_t(b.v)];
+                return a.v != b.v ? a.v < b.v : a.group < b.group;
+            });
+        }
+        const size_t c = size_t(failed_class_);
+        const long excess0 = excess_[c];
+        auto edges = [&] {
+            long n = 0;
+            for (const NodeSet& a : adj_[c]) n += a.count();
+            return n;
+        };
+        const long edges0 = edges();
         const std::vector<MInst> code0 = L.code;
         const std::vector<VReg> vregs0 = L.vregs;
         const size_t prov0 = L.prov.size();
-        const int splits0 = remat_splits;
+        const int splits0 = remat_splits, spills0 = spills, failed0 = failed_class_;
+        const uint32_t slots0 = slot_bytes;
         auto restore = [&] {
             L.code = code0;
             L.vregs = vregs0;
             L.prov.resize(prov0);
             remat_splits = splits0;
+            spills = spills0;
+            slot_bytes = slots0;
+            failed_class_ = failed0;
         };
-        for (int v : cand) {
-            if (!speculative) break;
-            if (split(v, vregs0[size_t(v)].level + 1)) {
-                dce();
-                build();
-                if (color_all(false) || color_all(true)) return true;
+        const Relief* best = nullptr;
+        double best_score = 0;
+        int tried = 0;
+        for (const Relief& r : cand) {
+            if (!apply(r)) {
+                restore();
+                continue;
+            }
+            dce();
+            build();
+            if (excess_[0] == 0 && excess_[1] == 0 && tried < 48) {
+                ++tried;
+                probing_ = true;
+                const bool ok = color_all(false) || color_all(true);
+                probing_ = false;
+                if (ok) return true;
+            }
+            const double gain = excess0 > 0 ? double(excess0 - excess_[c]) : double(edges0 - edges());
+            if (gain > 0 && gain / r.cost > best_score) {
+                best_score = gain / r.cost;
+                best = &r;
             }
             restore();
         }
-        // No single split suffices: apply the heuristic choice (longest live range) and iterate.
-        for (int v : cand) {
-            if (split(v, L.vregs[size_t(v)].level + 1)) return true;
-            L.vregs[size_t(v)].level = 2;
+        if (best && strategy_ != Strategy::Range) return apply(*best);
+        for (const Relief& r : cand) {
+            if (apply(r)) return true;
+            restore();
         }
         return false;
     }
 
-    // level 1: uses inside a leaf loop share one remat in that loop's preheader; other uses
-    //          get a remat right before them.  level 2: every use gets its own remat.
     // A remat re-reads the KernelCtx (or rodata) base register. Its entry copy `base <- r9` is deleted by
     // dce() while nothing else reads it; restore it right after Entry before the first remat uses it.
     void ensure_base_def(int base, int fixed) {
@@ -4938,13 +5713,15 @@ private:
         L.code.insert(L.code.begin() + std::ptrdiff_t(at + 1), m);
     }
 
-    bool split(int v, int level) {
+    // Splits the live range of a rematerializable value (Relief::group 1 .. 3).
+    bool split(int v, int group) {
+        const int level = group == 2 ? 2 : 1;
         {
             const Remat rk = L.vregs[size_t(v)].remat;
             if (rk == Remat::Iota || rk == Remat::Iota4) {
                 if (L.rodata >= 0) ensure_base_def(L.rodata, L.rodata_fixed);
                 else ensure_base_def(L.ctx, L.ctx_fixed);
-            } else if (rk != Remat::Imm && rk != Remat::None) {
+            } else if (rk != Remat::Imm && rk != Remat::None && rk < Remat::VZero) {
                 ensure_base_def(L.ctx, L.ctx_fixed);
             }
         }
@@ -4971,21 +5748,18 @@ private:
         std::vector<Plan> plans;
         std::map<int, size_t> leaf_plan;
         for (size_t ui : uses) {
-            const int lf = level == 1 ? leaf_of(code[ui].loop) : -1;
-            const int def_leaf = leaf_of(code[def_pos].loop);
-            if (lf >= 0 && lf != def_leaf) {
+            const int lf = shared_loop(code[ui].loop, code[def_pos].loop, group);
+            if (lf >= 0) {
                 auto it = leaf_plan.find(lf);
                 if (it == leaf_plan.end()) {
-                    size_t mark = SIZE_MAX;
-                    for (size_t i = 0; i < code.size(); ++i) {
-                        if (code[i].op == MOp::LoopMark && code[i].imm == lf) mark = i;
-                    }
-                    if (mark == SIZE_MAX) fail("internal: loop mark missing");
                     leaf_plan[lf] = plans.size();
-                    plans.push_back(Plan{mark + 1, {ui}, lf});
+                    plans.push_back(Plan{loop_mark(lf) + 1, {ui}, lf});
                 } else {
                     plans[it->second].users.push_back(ui);
                 }
+            } else if (!plans.empty() && plans.back().pos == plans.back().users[0] &&
+                       std::all_of(code.begin() + std::ptrdiff_t(plans.back().pos), code.begin() + std::ptrdiff_t(ui), compares)) {
+                plans.back().users.push_back(ui);  // one remat per wave.switch dispatch chain
             } else {
                 plans.push_back(Plan{ui, {ui}, code[ui].loop});
             }
@@ -4998,10 +5772,17 @@ private:
         const int prov = code[def_pos].prov;
         std::sort(plans.begin(), plans.end(), [](const Plan& a, const Plan& b) { return a.pos > b.pos; });
         for (const Plan& p : plans) {
+            if (p.users.size() == 1 && p.pos == p.users[0] && foldable(code[p.pos], v)) {
+                MInst& m = code[p.pos];
+                if (m.u[0] == v) std::swap(m.u[0], m.u[1]);
+                m.u[1] = -1;
+                m.has_mem = true;
+                m.m = MMem{L.ctx, -1, 1, L.vregs[size_t(v)].off};
+                continue;
+            }
             // rename first (indices at/after p.pos shift once the remat is inserted)
             const int nv = remat_at(code, p.pos, v, p.loop, prov);
-            const Remat rk = L.vregs[size_t(v)].remat;
-            const size_t shift = ((rk == Remat::Iota || rk == Remat::Iota4) && L.rodata < 0) ? 2 : 1;
+            const size_t shift = inserted_;
             for (size_t ui : p.users) {
                 MInst& m = code[ui >= p.pos ? ui + shift : ui];
                 for (int& x : m.u) {
@@ -5105,10 +5886,120 @@ inline const char* vpint_name(uint8_t map, uint8_t opc) {
 // emitted exactly as in Phase 2.1; spill-frame functions get the canonical prologue at Entry and the
 // canonical epilogue at Ret (jot_tcb.hpp verify_spill_frame), [rsp + 16X + off] slot moves, direct calls
 // to `fn_labels[callee]` and the TCB's guarded div / idiv idioms.
+// Opt-B: post-allocation peepholes. Marks (never reorders) instructions over physical registers:
+//   * flags liveness, so that emit_function may pick flag-writing short forms (xor r, r ; add for lea) where no reader is left;
+//   * `test r, r` right behind the and / or / xor that already set the same flags, and a jmp to the next instruction;
+//   * reloads of an immutable KernelCtx argument slot or of a spill slot a register still holds, within an extended
+//     basic block (facts end at every label; a call ends those of the volatile registers).
+inline void peephole(Lowerer& L, const Allocator& RA) {
+    std::vector<MInst>& code = L.code;
+    auto ph = [&](int v) { return RA.phys[size_t(v)]; };
+    // ---- backward: flags. bit 0: CF is read later, bit 1: any other flag is ----------------------
+    unsigned live = 0;
+    for (size_t i = code.size(); i-- > 0;) {
+        MInst& m = code[i];
+        m.flags_dead = live == 0;
+        switch (m.op) {
+            case MOp::Label: case MOp::Jmp: case MOp::Ret: case MOp::Entry: case MOp::Call: case MOp::CapCall: case MOp::DivGuard:
+            case MOp::CmpRR: case MOp::CmpMem: case MOp::TestRR: case MOp::Ucomis: case MOp::Shr: case MOp::Neg:
+            case MOp::Imul: case MOp::ImulI: live = 0; break;
+            case MOp::Alu: case MOp::AluI: live = m.sub == 2 || m.sub == 3 ? 3u : 0u; break;
+            case MOp::ShiftI:
+                if (m.imm != 0) live = 0;
+                break;
+            case MOp::Dec: case MOp::Inc: live &= 1u; break;
+            case MOp::Jcc: case MOp::Setcc: case MOp::Cmov:
+                switch (x64::Cond(m.sub)) {
+                    case x64::Cond::B: case x64::Cond::AE: live |= 1u; break;
+                    case x64::Cond::BE: case x64::Cond::A: live |= 3u; break;
+                    default: live |= 2u; break;
+                }
+                break;
+            default: break;
+        }
+    }
+    // ---- forward: redundant instructions ----------------------------------------------------------
+    struct Fact {
+        int kind = -1;  // -1: none ; 0: KernelCtx argument slot (op tells the load form) ; 1: spill slot
+        int op = 0;
+        int64_t off = 0;
+        int vreg = -1;
+        bool operator==(const Fact& o) const { return kind == o.kind && op == o.op && off == o.off; }
+    };
+    std::array<std::array<Fact, 16>, 2> held{};
+    auto cls = [&](int v) { return L.vregs[size_t(v)].vec ? size_t(1) : size_t(0); };
+    const MInst* prev = nullptr;  // the previous encoded instruction of the straight-line run
+    for (size_t i = 0; i < code.size(); ++i) {
+        MInst& m = code[i];
+        if (m.op == MOp::Label) {
+            held = {};
+            prev = nullptr;
+            continue;
+        }
+        if (m.op == MOp::Jmp) {
+            size_t j = i + 1;
+            while (j < code.size() && (code[j].op == MOp::LoopMark || (code[j].op == MOp::Label && code[j].label != m.label))) ++j;
+            m.skip = j < code.size() && code[j].op == MOp::Label;
+            prev = nullptr;
+            continue;
+        }
+        if (m.op == MOp::TestRR && prev && (prev->op == MOp::Alu || prev->op == MOp::AluI) && prev->l && prev->def >= 0 &&
+            (prev->sub == 1 || prev->sub == 4 || prev->sub == 6) && ph(prev->def) == ph(m.u[0])) {
+            m.skip = true;
+            continue;
+        }
+        Fact f;
+        if ((m.op == MOp::LoadQ || m.op == MOp::VLoadSS || m.op == MOp::VLoadSD) && L.ctx >= 0 && m.m.base == L.ctx && m.m.index < 0 &&
+            m.m.disp >= abi::kCtxArgOffset && m.m.disp < abi::kCtxArgOffset + 8 * int32_t(abi::kKernelCtxMaxArgs)) {
+            f = Fact{0, int(m.op), m.m.disp, m.def};
+        } else if (m.op == MOp::SpillLoad) {
+            f = Fact{1, m.sub, m.imm, m.def};
+        }
+        if (f.kind >= 0 && !L.vregs[size_t(m.def)].counter) {
+            const size_t c = cls(m.def);
+            int src = -1;
+            for (int r = 0; r < 16; ++r) {
+                if (held[c][size_t(r)] == f && (src < 0 || r == ph(m.def))) src = r;
+            }
+            if (src == ph(m.def)) {
+                m.skip = true;
+                continue;
+            }
+            if (src >= 0) {  // a register-to-register copy instead of the reload
+                const int from = held[c][size_t(src)].vreg;
+                MInst mv{.op = c ? MOp::VCopy : MOp::Mov, .def = m.def, .prov = m.prov, .loop = m.loop, .flags_dead = m.flags_dead};
+                mv.u[0] = from;
+                m = std::move(mv);
+            }
+        }
+        if (m.op == MOp::Mov || m.op == MOp::VCopy) {
+            if (ph(m.def) == ph(m.u[0])) continue;  // not encoded
+            f = held[cls(m.def)][size_t(ph(m.u[0]))];
+            f.vreg = m.def;
+        }
+        RA.for_defs(m, [&](int d) { held[cls(d)][size_t(ph(d))] = Fact{}; });
+        if (m.op == MOp::Call || m.op == MOp::CapCall || m.op == MOp::DivGuard) {
+            for (int r : {0, 1, 2, 8, 9, 10, 11}) held[0][size_t(r)] = Fact{};
+            held[1] = {};
+        }
+        if (f.kind >= 0) held[cls(m.def)][size_t(ph(m.def))] = f;
+        if (m.op == MOp::SpillStore) {
+            for (auto& file : held) {
+                for (Fact& x : file) {
+                    if (x.kind == 1 && x.off < m.imm + 32 && m.imm < x.off + 32) x = Fact{};
+                }
+            }
+            held[cls(m.u[0])][size_t(ph(m.u[0]))] = Fact{1, m.sub, m.imm, m.u[0]};
+        }
+        prev = m.op == MOp::Jcc ? nullptr : &m;
+    }
+}
+
 inline void emit_function(CodeBuffer& b, const Program& P, Lowerer& L, const Allocator& RA,
                           const std::vector<CodeBuffer::Label>& fn_labels, std::vector<RegimeLoop>& loops,
                           const CodeBuffer::Label* cap_gate = nullptr) {
     using namespace x64;
+    peephole(L, RA);
     Asm a(b);
     std::vector<CodeBuffer::Label> labels;
     for (int i = 0; i < L.n_labels; ++i) labels.push_back(b.new_label());
@@ -5130,6 +6021,7 @@ inline void emit_function(CodeBuffer& b, const Program& P, Lowerer& L, const All
     const int32_t slot_base = 16 * std::popcount(RA.save_xmms);  // spill slots start above the xmm save area
     std::map<int, size_t> loop_start;
     for (const MInst& m : L.code) {
+        if (m.skip) continue;
         const Prov& pv = L.prov[size_t(m.prov)];
         b.context(pv.l2, pv.l0);
         switch (m.op) {
@@ -5190,22 +6082,46 @@ inline void emit_function(CodeBuffer& b, const Program& P, Lowerer& L, const All
                 if (R(m.def) != R(m.u[0])) a.mov_rr64(R(m.def), R(m.u[0]));
                 break;
             case MOp::MovImm:
-                if (m.imm >= 0 && m.imm <= 0xFFFFFFFFll) a.mov_r32_imm32(R(m.def), uint32_t(m.imm));
+                if (m.imm == 0 && m.flags_dead) a.xor_rr32(R(m.def), R(m.def));
+                else if (m.imm >= 0 && m.imm <= 0xFFFFFFFFll) a.mov_r32_imm32(R(m.def), uint32_t(m.imm));
+                else if (m.imm < 0 && m.imm >= INT32_MIN) a.mov_r64_simm32(R(m.def), int32_t(m.imm));
                 else a.mov_r64_imm64(R(m.def), uint64_t(m.imm));
                 break;
             case MOp::LoadQ: a.mov_r64_mem(R(m.def), M(m.m)); break;
             case MOp::LoadD: a.mov_r32_mem(R(m.def), M(m.m)); break;
             case MOp::StoreQ: a.mov_mem_r(M(m.m), R(m.u[0]), true); break;
             case MOp::StoreD: a.mov_mem_r(M(m.m), R(m.u[0]), false); break;
-            case MOp::Lea: a.lea_r64(R(m.def), M(m.m)); break;
+            case MOp::Lea: {
+                const Mem x = M(m.m);
+                const uint8_t d = R(m.def);
+                if (x.index < 0 && x.disp == 0) {
+                    if (d != x.base) a.mov_rr64(d, x.base);
+                } else if (m.flags_dead && x.index < 0 && x.base == d) {
+                    a.grp1_imm(0, d, x.disp, true);
+                } else if (m.flags_dead && x.index >= 0 && x.scale == 1 && x.disp == 0 && (x.base == d || uint8_t(x.index) == d)) {
+                    a.alu_rr(0x01, "add", d, x.base == d ? uint8_t(x.index) : uint8_t(x.base), true);
+                } else {
+                    a.lea_r64(d, x);
+                }
+                break;
+            }
             case MOp::Alu: {
                 static constexpr uint8_t kOpc[8] = {0x01, 0x09, 0x11, 0x19, 0x21, 0x29, 0x31, 0x39};
                 static constexpr const char* kName[8] = {"add", "or", "adc", "sbb", "and", "sub", "xor", "cmp"};
                 a.alu_rr(kOpc[m.sub & 7], kName[m.sub & 7], R(m.def), R(m.u[0]), m.l);
                 break;
             }
-            case MOp::AluI: a.grp1_imm(m.sub, m.def >= 0 ? R(m.def) : R(m.u[0]), m.imm, m.l); break;
+            case MOp::AluI:
+                if (m.sub == 7 && m.imm == 0 && m.l && !m.literal_cmp) {  // cmp r, 0: the same flags as test r, r
+                    a.test_rr64(R(m.u[0]), R(m.u[0]));
+                    break;
+                }
+                a.grp1_imm(m.sub, m.def >= 0 ? R(m.def) : R(m.u[0]), m.imm, m.l); break;
             case MOp::CmpRR: a.cmp_rr64(R(m.u[0]), R(m.u[1])); break;
+            case MOp::CmpMem:
+                if (m.sub == 0) a.cmp_mem_r64(M(m.m), R(m.u[0]));
+                else a.cmp_r64_mem(R(m.u[0]), M(m.m));
+                break;
             case MOp::TestRR: a.test_rr64(R(m.u[0]), R(m.u[0])); break;
             case MOp::Shr: a.shr_ri64(R(m.def), uint8_t(m.imm)); break;
             case MOp::Dec: a.dec_r(R(m.def), true); break;
@@ -5468,11 +6384,20 @@ inline std::expected<CompiledUnit, std::string> compile_wave_unit(const UnitIR& 
         std::vector<std::unique_ptr<wave::Lowerer>> lows;
         std::vector<std::unique_ptr<wave::Allocator>> ras;
         for (size_t i = 0; i < progs.size(); ++i) {
-            lows.push_back(std::make_unique<wave::Lowerer>(*progs[i]));
-            lows.back()->lower();
-            ras.push_back(std::make_unique<wave::Allocator>(*lows.back(), progs[i]->abi));
+            auto build = [&](bool thrifty) {
+                auto low = std::make_unique<wave::Lowerer>(*progs[i], thrifty);
+                low->lower();
+                auto ra = std::make_unique<wave::Allocator>(*low, progs[i]->abi);
+                ra->run();
+                lows.push_back(std::move(low));
+                ras.push_back(std::move(ra));
+            };
             try {
-                ras.back()->run();
+                try {
+                    build(false);
+                } catch (const std::exception&) {  // no allocation: retry without the pressure-raising forms
+                    build(true);
+                }
             } catch (const std::exception& e) {
                 if (i == 0) throw;
                 wave::fail(std::format("@fn {}: {}", progs[i]->unit, e.what()));
