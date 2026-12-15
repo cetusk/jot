@@ -396,10 +396,22 @@ inline std::expected<bool, ParseError> parse_block(const Lines& lines, size_t& i
     return false;
 }
 
+// Phase S2: a source line of the form `@import ...` (before whitespace normalization).
+inline bool is_import_line(std::string_view raw) {
+    static constexpr std::string_view kWord = "@import";
+    raw.remove_prefix(std::min(raw.find_first_not_of(" \t"), raw.size()));
+    return raw.starts_with(kWord) && (raw.size() == kWord.size() || !is_name_char(raw[kWord.size()]));
+}
+
 }  // namespace ir_detail
+
+inline std::expected<std::string, std::string> parse_import_path(std::string_view header);  // Phase S2, below
 
 // -------------------------------------------------------------------------------------
 // .jots -> UnitIR
+//
+// Text that is not canonical on an @import directive is reported as ir.import_bad_path: such a byte (or "//", or a brace)
+// can only belong to a malformed path or header, so it must not surface as a generic comment / byte diagnostic.
 // -------------------------------------------------------------------------------------
 inline std::expected<UnitIR, ParseError> parse_jots(std::string_view src) {
     using namespace ir_detail;
@@ -409,14 +421,20 @@ inline std::expected<UnitIR, ParseError> parse_jots(std::string_view src) {
     std::string norm;
     while (idx < lines.v.size()) {
         const size_t lineno = idx + 1;
-        if (!normalize_line(lines.v[idx++], norm)) {
-            return std::unexpected(ParseError{lineno, "non-printable or non-ASCII byte"});
+        const std::string_view raw = lines.v[idx++];
+        Directive d;
+        auto bad = [&](std::string why, size_t line) {
+            if (d.name == "import") why = "ir.import_bad_path: " + why;
+            return std::unexpected(ParseError{line, std::move(why)});
+        };
+        if (!normalize_line(raw, norm)) {
+            if (is_import_line(raw)) d.name = "import";
+            return bad("non-printable or non-ASCII byte", lineno);
         }
         if (norm.empty()) continue;
         if (norm.front() != '@') {
             return std::unexpected(ParseError{lineno, "expected a directive ('@name') at top level"});
         }
-        Directive d;
         size_t p = 1;
         while (p < norm.size() && is_name_char(norm[p])) ++p;
         d.name = norm.substr(1, p - 1);
@@ -425,23 +443,28 @@ inline std::expected<UnitIR, ParseError> parse_jots(std::string_view src) {
         }
         if (p < norm.size() && norm[p] == '[') {
             const size_t close = norm.find(']', p);
-            if (close == std::string::npos) return std::unexpected(ParseError{lineno, "unterminated '[' target"});
+            if (close == std::string::npos) return bad("unterminated '[' target", lineno);
             d.target = norm.substr(p + 1, close - p - 1);
             if (d.target.empty() || !is_canonical_target(d.target)) {
-                return std::unexpected(ParseError{lineno, std::format("invalid target '{}'", d.target)});
+                return bad(std::format("invalid target '{}'", d.target), lineno);
             }
             p = close + 1;
         }
         std::string rest = norm.substr(p);
         while (!rest.empty() && rest.front() == ' ') rest.erase(rest.begin());
         auto split = split_block_opener(rest);
-        if (!split) return std::unexpected(ParseError{lineno, split.error()});
+        if (!split) {
+            if (d.name == "import") {  // name the defect of the path itself ("//server/x.jots" is absolute, not a comment)
+                if (const auto rel = parse_import_path(rest); !rel) return std::unexpected(ParseError{lineno, rel.error()});
+            }
+            return bad(split.error(), lineno);
+        }
         d.header = std::move(split->first);
         d.has_block = split->second;
         if (d.has_block) {
             auto closed = parse_block(lines, idx, 1, d.body);
-            if (!closed) return std::unexpected(closed.error());
-            if (!*closed) return std::unexpected(ParseError{lineno, "unterminated directive block"});
+            if (!closed) return bad(closed.error().message, closed.error().line);
+            if (!*closed) return bad("unterminated directive block", lineno);
         }
         ir.directives.push_back(std::move(d));
     }
@@ -528,7 +551,7 @@ inline std::expected<std::string, std::string> parse_import_path(std::string_vie
     if (p.empty()) return bad("empty path");
     for (const char c : p) {
         if (c <= ' ' || c > '~') return bad("whitespace, control or non-ASCII byte in the path");
-        if (c == '\\' || c == ':' || c == '"') return bad(std::format("character '{}' in the path", c));
+        if (c == '\\' || c == ':' || c == '"' || c == '{' || c == '}') return bad(std::format("character '{}' in the path", c));
     }
     if (p.front() == '/') return bad("absolute path");
     for (size_t at = 0; at <= p.size();) {
@@ -617,14 +640,16 @@ struct ImportLoader {
 
 // Splices the @import tree of a unit parsed from `path` (DFS post-order: dependencies before dependents, every canonical
 // file once). The imported directives follow the leading @module / @cap.grant of the entry file (a file without @module
-// starts with them), the entry's own directives keep their order, and no @import is left. `files` (optional) receives the
-// canonical paths of the imported files.
+// starts with them), the entry's own directives keep their order, and no @import is left. `files` (optional) is replaced by
+// the canonical paths of the imported files (empty without imports and on failure).
 inline std::expected<UnitIR, ParseError> resolve_imports(UnitIR entry, const std::filesystem::path& path,
                                                          std::vector<std::filesystem::path>* files = nullptr) {
+    const std::filesystem::path root = path;  // a copy: `path` may name an element of *files
+    if (files) files->clear();
     if (entry.count("import") == 0) return entry;
     std::error_code ec;
     ir_detail::ImportLoader L;
-    L.active.push_back(std::filesystem::canonical(path, ec));
+    L.active.push_back(std::filesystem::canonical(root, ec));
     if (ec) return ir_detail::ImportLoader::fail("ir.import_not_found: cannot resolve the entry file's path");
     auto own = L.resolve(std::move(entry));
     if (!own) return std::unexpected(std::move(own.error()));
@@ -642,11 +667,13 @@ inline std::expected<UnitIR, ParseError> resolve_imports(UnitIR entry, const std
 // certificates and caches cover every imported file.
 inline std::expected<UnitIR, ParseError> load_jots_with_imports(const std::filesystem::path& path,
                                                                 std::vector<std::filesystem::path>* files = nullptr) {
-    const auto text = ir_detail::read_source(path);
+    const std::filesystem::path root = path;  // a copy: `path` may name an element of *files
+    if (files) files->clear();
+    const auto text = ir_detail::read_source(root);
     if (!text) return std::unexpected(ParseError{0, text.error()});
     auto ir = parse_jots(*text);
     if (!ir) return ir;
-    return resolve_imports(std::move(*ir), path, files);
+    return resolve_imports(std::move(*ir), root, files);
 }
 
 // -------------------------------------------------------------------------------------

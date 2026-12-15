@@ -21,6 +21,8 @@
 //   jot probe [--json]       Live Silicon Physics Auto-Prober on a pinned P-core: CPUID topology /
 //                            caches / ISA, verified FMA latency / throughput / load-bandwidth probes,
 //                            derived GEMM blocking (mc, kc, nc).
+//   jot fmt <file.jots> [--json]
+//                            Phase S2: canonical text of one .jots file on stdout; @import directives are kept, not expanded.
 //   jot view <file.jots> [--markdown|--json] [--arch x86_64|arm64|both] [--format text|md|json] [--no-hybrid] [--no-emu]
 //                            Phase 2 Human-View Projector (one-way audit view, never consumed by the
 //                            build): badges, decompiled C++23, register live ranges, port / roofline
@@ -113,7 +115,10 @@
 #include <unordered_map>
 #include <vector>
 
-#ifndef _WIN32
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#else
 #include <cerrno>
 #include <csignal>
 #include <dlfcn.h>
@@ -1001,6 +1006,8 @@ int cmd_verify(const std::filesystem::path& path, bool json, const CacheOptions&
 void print_usage(FILE* f) {
     jot_io::println(f, "usage: jot verify <file.jots> [--json] [--cache-dir <dir>] [--cache-max-bytes <n>] [--no-cache]");
     jot_io::println(f, "           resolve @import -> .jots/.jotb bijection -> verify_ir -> compile -> Minimal TCB (JOT-CERT/6) -> 3-tier hybrid (JOT-HYBRID/8)");
+    jot_io::println(f, "       jot fmt <file.jots> [--json]");
+    jot_io::println(f, "           canonical text of one .jots file on stdout (@import directives are kept, not expanded)");
     jot_io::println(f, "       jot view <file.jots> [--markdown | --json] [--arch x86_64|arm64|both] [--format text|md|json] [--no-hybrid] [--no-emu]");
     jot_io::println(f, "           Human-View Projector: badges, decompiled C++23, live ranges, port model, provenance, x86-64 vs ARM64 NEON");
     jot_io::println(f, "       jot run <file.jots> [--sandbox <dir>] [--timeout-ms <N>] [--allow <csv>] [--file <relpath>] [--arg <val>...] [--set NAME=VALUE...] [--json]");
@@ -1013,6 +1020,36 @@ void print_usage(FILE* f) {
     jot_io::println(f, "           certify every unit, check correctness, benchmark vs MSVC / GCC baselines; phase2_5: live AOT .dll / .so + 20-unit ARM64 parity; phase_s1 / phase_s2: standalone executables");
     jot_io::println(f, "       jot probe [--json]");
     jot_io::println(f, "           Live Silicon Physics Auto-Prober (CPUID topology, FMA latency / throughput, GEMM blocking)");
+}
+
+// Phase S2: the canonical text of ONE .jots file on stdout (LF line endings). @import directives are kept as they are and no
+// imported file is opened; the input file is never written.
+int cmd_fmt(const std::filesystem::path& path, bool json) {
+    auto fail = [&](const std::string& why) {
+        if (json) jot_io::println("{}", JObj().add("schema", jstr("jot.fmt/1")).add("result", jstr("ERROR")).add("error", jstr(why)).str());
+        else jot_io::println(stderr, "jot fmt: {}", why);
+        return 2;
+    };
+    const auto text = ir_detail::read_source(path);
+    if (!text) return fail(text.error());
+    const auto ir = parse_jots(*text);
+    if (!ir) return fail(std::format("parse error: {}", ir.error().str()));
+    const std::string out = format_jots(*ir);
+    if (json) {
+        jot_io::println("{}", JObj()
+                               .add("schema", jstr("jot.fmt/1"))
+                               .add("file", jstr(path.string()))
+                               .add("canonical", jbool(out == *text))
+                               .add("text", jstr(out))
+                               .str());
+        return 0;
+    }
+#ifdef _WIN32
+    std::fflush(stdout);
+    _setmode(_fileno(stdout), _O_BINARY);  // canonical bytes: no CRLF translation
+#endif
+    const bool ok = std::fwrite(out.data(), 1, out.size(), stdout) == out.size() && std::fflush(stdout) == 0;
+    return ok ? 0 : fail("write error");
 }
 
 // args[0] == "view". `--json` (already stripped by main) selects --format json unless --format is given.
@@ -7841,6 +7878,7 @@ int main(int argc, char** argv) {
     }
     try {
         if (!bad_opt && args.size() == 2 && args[0] == "verify") return cmd_verify(args[1], json, copt);
+        if (!bad_opt && args.size() == 2 && args[0] == "fmt") return cmd_fmt(args[1], json);
         if (!bad_opt && !args.empty() && args[0] == "view") return cmd_view(args, json);
         if (!bad_opt && !args.empty() && args[0] == "run") return cmd_run(args, json, copt);
         if (!bad_opt && !args.empty() && args[0] == "build") return cmd_build(args, json, copt);

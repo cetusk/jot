@@ -1464,7 +1464,7 @@ struct XInst {
     int64_t target = -1;
     bool vex = false;
     uint8_t map = 0, pp = 0, opc = 0;
-    bool W = false, L = false;
+    bool W = false, L = false;  // legacy: W <=> REX.W selects a 64-bit operand (false for the byte forms, which ignore REX.W)
     // legacy
     uint8_t op = 0, op2 = 0;
     bool two_byte = false, o66 = false, f3 = false;
@@ -1679,6 +1679,7 @@ inline bool decode_legacy(Cursor& c, XInst& x, uint8_t rex, bool o66, bool f3) {
                 }
         }
     }
+    if (x.opsize == 8) x.W = false;  // 48 84 C9 is test cl, cl: REX.W does not widen a byte form
     if (mrm) modrm(c, x, R, X, B, false);
     if ((op == 0xF6 || op == 0xF7) && x.digit == 0) imm = op == 0xF6 ? 1 : immz;
     if (imm) {
@@ -10175,22 +10176,32 @@ inline void tier2(const UnitModel& M, std::span<const XInst> X, TierReport& R) {
         }
     }
     // (b') GPR width: N is a u64, so every legacy GPR operation (the N == 0 gate `test rcx, rcx`, the trip-count copies
-    // `mov rax, rcx`, lea / shifts / sub / cmp) must be 64-bit (REX.W). A 32-bit form truncates N (e.g. N = 2^32 would
-    // skip all work). The only exceptions are `and r32, imm` with imm >= 0 (the result <= imm, so zero-extension is
-    // exact) and a 32-bit inc / dec of a register whose last definition is such an `and`.
+    // `mov rax, rcx`, lea / shifts / sub / cmp, the dec rax latches) must be 64-bit: an 8 / 16 / 32-bit form truncates N
+    // (e.g. N = 2^32 would skip all work). The operand width counts, not the REX.W bit: the byte forms ignore the prefix
+    // (48 84 C9 is test cl, cl; 48 FE C8 is dec al), and movsxd / movzx / movsx / setcc read or write a narrower value.
+    // The only exceptions are `and r32, imm` with imm >= 0 (the result <= imm, so zero-extension is exact) and a 32-bit
+    // inc / dec of a register whose last definition is such an `and`.
     {
+        auto width = [](const XInst& x) {
+            if (!x.two_byte) return x.op == 0x63 ? 32 : x.W ? 64 : std::min(x.opsize, 32);
+            const bool ext8 = x.op2 == 0xB6 || x.op2 == 0xBE, ext16 = x.op2 == 0xB7 || x.op2 == 0xBF;
+            return ext8 || (x.op2 >= 0x90 && x.op2 <= 0x9F) ? 8 : ext16 ? 16 : x.W ? 64 : x.opsize;
+        };
         std::array<bool, 16> bounded{};
         for (const XInst& x : X) {
-            if (!legacy(x) || x.flow != Flow::Seq || is_nop(x)) continue;
+            if (x.vex || x.flow != Flow::Seq || is_nop(x)) continue;
             const uint16_t defs = gpr_defs(x);
-            if (!x.W && (x.op == 0x81 || x.op == 0x83) && x.digit == 4 && !x.mem && x.has_imm && x.imm >= 0 && x.rm >= 0) {
+            if (x.two_byte && defs == 0) continue;  // prefetch, fence
+            const int w = width(x);
+            if (legacy(x) && w == 32 && (x.op == 0x81 || x.op == 0x83) && x.digit == 4 && !x.mem && x.has_imm && x.imm >= 0 && x.rm >= 0) {
                 bounded[size_t(x.rm)] = true;
                 continue;
             }
-            if (!x.W && x.op == 0xFF && !x.mem && x.digit <= 1 && x.rm >= 0 && bounded[size_t(x.rm)]) continue;
-            if (!x.W) {
+            if (legacy(x) && w == 32 && x.op == 0xFF && !x.mem && x.digit <= 1 && x.rm >= 0 && bounded[size_t(x.rm)]) continue;
+            if (w != 64) {
                 bad("tier2.aot_width", at(x),
-                    std::format("{}: 32-bit GPR operation on the u64 trip-count path (REX.W required; it truncates N >= 2^32)", x.mnemonic));
+                    std::format("{}: {}-bit GPR operation on the u64 trip-count path (a 64-bit operand is required; it truncates N >= 2^{})",
+                                x.mnemonic, w, w));
             }
             for (unsigned r = 0; r < 16; ++r) {
                 if ((defs >> r) & 1u) bounded[r] = false;

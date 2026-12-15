@@ -102,6 +102,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <charconv>
 #include <chrono>
 #include <cstdint>
 #include <cstring>
@@ -664,6 +665,15 @@ inline std::optional<uint64_t> parse_uint(std::string_view s) {
         if (c < '0' || c > '9') return std::nullopt;
         v = v * 10 + uint64_t(c - '0');
     }
+    return v;
+}
+
+// A decimal literal of the full u64 range, 0 .. 2^64 - 1 (parse_uint stops at 18 digits).
+inline std::optional<uint64_t> parse_u64_literal(std::string_view s) {
+    s = trim(s);
+    uint64_t v = 0;
+    const auto r = std::from_chars(s.data(), s.data() + s.size(), v);
+    if (s.empty() || r.ec != std::errc() || r.ptr != s.data() + s.size()) return std::nullopt;
     return v;
 }
 
@@ -1236,14 +1246,81 @@ inline void check_byte_ops(const std::vector<Stmt>& body, const std::vector<IrCo
     }
 }
 
+// Phase S2: the SSA values in scope and their types ("" when the IR text does not determine one).
+using SsaTypes = std::map<std::string, std::string, std::less<>>;
+
+// "%v" | "%v:T" -> (name, T)
+inline std::pair<std::string, std::string> split_ssa_decl(std::string_view s) {
+    s = trim(s);
+    const size_t colon = s.find(':');
+    return {std::string(trim(s.substr(0, colon))), colon == std::string_view::npos ? std::string() : std::string(trim(s.substr(colon + 1)))};
+}
+
+// The SSA values one statement binds: `inner` is visible in its block only, `results` from the next statement on.
+struct SsaBinds {
+    std::vector<std::pair<std::string, std::string>> inner, results;
+};
+
+//   %v:T = op(..)
+//   wave.for %i = LB to UB step S [unroll(U)] [iter(%a[:T] = <init>, ..) -> (%r, ..)]     (%i is u64)
+//   wave.while [iter(%a[:T] = <init>, ..) -> (%r, ..)]
+//   wave.if (%c) | wave.switch (%t)  [-> (%r:T, ..)]
+//   wave.loop iv(%i = LB .. UB step S)                                                    (%i is u64)
+inline SsaBinds ssa_binds(std::string_view h, const SsaTypes& scope, const std::vector<IrContract::IrParamSpec>& params) {
+    SsaBinds b;
+    const size_t eq = h.find(" = ");
+    if (starts_with(h, "%")) {
+        if (eq != std::string_view::npos) b.results.push_back(split_ssa_decl(h.substr(0, eq)));
+        return b;
+    }
+    if (!starts_with(h, "wave.")) return b;
+    for (const std::string_view loop : {std::string_view("wave.for "), std::string_view("wave.loop iv(")}) {
+        if (starts_with(h, loop) && eq != std::string_view::npos) {
+            b.inner.emplace_back(split_ssa_decl(h.substr(loop.size(), eq - loop.size())).first, "u64");
+        }
+    }
+    const size_t arrow = h.find(" -> (");
+    const size_t iter = h.find(" iter(");
+    if (iter != std::string_view::npos && arrow != std::string_view::npos && iter + 6 < arrow) {
+        for (const std::string& e : split_args(h.substr(iter + 6, arrow - iter - 7), true)) {
+            const size_t at = e.find(" = ");
+            auto v = split_ssa_decl(std::string_view(e).substr(0, at));
+            if (v.second.empty() && at != std::string::npos) {  // the type of the initial value
+                const std::string_view init = trim(std::string_view(e).substr(at + 3));
+                if (const auto t = scope.find(init); t != scope.end()) v.second = t->second;
+                else if (parse_u64_literal(init)) v.second = "u64";
+                for (const auto& q : params) {
+                    if (q.name == init && !q.is_region) v.second = q.type_text;
+                }
+            }
+            b.inner.push_back(std::move(v));
+        }
+    }
+    if (arrow != std::string_view::npos && h.back() == ')') {
+        const size_t iters = b.inner.size(), first = starts_with(h, "wave.for ") ? 1 : 0;
+        for (const std::string& r : split_args(h.substr(arrow + 5, h.size() - arrow - 6), true)) {
+            auto v = split_ssa_decl(r);
+            const size_t k = first + b.results.size();
+            if (v.second.empty() && k < iters) v.second = b.inner[k].second;
+            b.results.push_back(std::move(v));
+        }
+    }
+    return b;
+}
+
 // Phase S2 table operations (the only statements that name an @const table):
-//   %n:u64 = const.len(<Name>)                T in {u8, u16, u32, u64}; %idx an SSA value, a parameter or a literal
-//   %v:<T> = const.load<T>(<Name>, %idx)      the table holds size / sizeof(T) >= 1 whole elements
+//   %n:u64 = const.len(<Name>)                T in {u8, u16, u32, u64}; %idx a u64 SSA value in scope, a u64 parameter or
+//   %v:<T> = const.load<T>(<Name>, %idx)      a u64 literal; the table holds size / sizeof(T) >= 1 whole elements
 template <class Add>
 inline void check_const_ops(const std::vector<Stmt>& body, const ConstPool* pool, const std::vector<IrContract::IrParamSpec>& params,
-                            const std::string& where0, Add& add) {
+                            const std::string& where0, Add& add, SsaTypes scope = {}) {
+    std::vector<std::pair<std::string, std::string>> pending;  // bound by the previous statement
     for (const Stmt& s : body) {
         const std::string_view h = s.head;
+        if (h != "wave.else") {  // the results of a wave.if are not visible in its own wave.else
+            for (auto& [name, type] : pending) scope.insert_or_assign(std::move(name), std::move(type));
+            pending.clear();
+        }
         for (const std::string_view op : {std::string_view("const.len"), std::string_view("const.load")}) {
             const size_t p = h.find(op);
             if (p == std::string_view::npos) continue;
@@ -1275,12 +1352,27 @@ inline void check_const_ops(const std::vector<Stmt>& body, const ConstPool* pool
                 break;
             }
             const std::string_view ix = trim(c->args[1]);
-            const bool ok = (ix.size() >= 2 && ix.front() == '%' && is_ident(ix.substr(1), false)) || parse_uint(ix) ||
+            if (ix.starts_with('%')) {
+                const auto v = scope.find(ix);
+                if (v == scope.end()) {
+                    add("ir.const_op", where, std::format("index '{}' is not an SSA value in scope", ix));
+                } else if (v->second != "u64") {
+                    add("ir.const_op", where, std::format("index '{}' is {}, expected u64", ix, v->second.empty() ? "untyped" : v->second));
+                }
+                continue;
+            }
+            const bool ok = parse_u64_literal(ix) ||
                             std::any_of(params.begin(), params.end(),
                                         [&](const auto& q) { return q.name == ix && !q.is_region && q.scalar == ScalarTy::U64; });
-            if (!ok) add("ir.const_op", where, std::format("index '{}' must be an SSA value, a u64 parameter or a literal", ix));
+            if (!ok) add("ir.const_op", where, std::format("index '{}' must be a u64 SSA value, a u64 parameter or a u64 literal", ix));
         }
-        if (!s.body.empty()) check_const_ops(s.body, pool, params, where0, add);
+        SsaBinds b = ssa_binds(h, scope, params);
+        if (!s.body.empty()) {
+            SsaTypes inner = scope;
+            for (auto& [name, type] : b.inner) inner.insert_or_assign(std::move(name), std::move(type));
+            check_const_ops(s.body, pool, params, where0, add, std::move(inner));
+        }
+        pending.insert(pending.end(), std::make_move_iterator(b.results.begin()), std::make_move_iterator(b.results.end()));
     }
 }
 

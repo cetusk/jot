@@ -1690,7 +1690,11 @@ private:
             s.scalar_ty = *et;
             s.field_off = t.offset;
             s.uimm = n;
-            s.args.push_back(typed(a[1], Ty::U64, op));
+            if (const auto k = tcb_detail::parse_u64_literal(a[1])) {  // the full u64 range (an index >= n reads nothing)
+                s.args.push_back(Operand{Operand::K::Imm, -1, std::bit_cast<int64_t>(*k)});
+            } else {
+                s.args.push_back(typed(a[1], Ty::U64, op));
+            }
             ++P.const_loads;
             s.obligation = std::format("@const {}: index < {} ? const_pool[{} + index * {}] : 0 (no read out of range)", t.name, n, t.offset,
                                        int_bits(*et) / 8);
