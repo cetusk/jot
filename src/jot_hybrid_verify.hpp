@@ -1332,7 +1332,7 @@ inline std::optional<LoopHdr> parse_loop(std::string_view h) {
             for (const std::string& a : split_args(tail.substr(0, close), false)) {
                 const size_t e = a.find(" = ");
                 if (e == std::string::npos) return std::nullopt;
-                L.iters.emplace_back(a.substr(0, e), a.substr(e + 3));
+                L.iters.emplace_back(a.substr(0, std::min(e, a.find(':'))), a.substr(e + 3));  // the optional ":T" is value_types' business
             }
             const size_t arr = tail.find("-> (", close);
             if (arr != std::string_view::npos) {
@@ -1388,6 +1388,7 @@ inline std::optional<LoopHdr> parse_loop(std::string_view h) {
 // Phase 2.2: iter(...) / -> (...) lists of wave.for / wave.while / wave.if / wave.switch heads.
 struct CfHead {
     std::vector<std::pair<std::string, std::string>> iters;      // (%v, init)
+    std::vector<std::string> iter_types;                         // the declared type of each iter value, or ""
     std::vector<std::pair<std::string, std::string>> results;    // (%r, type or "")
 };
 inline CfHead parse_cf_head(std::string_view h) {
@@ -1403,7 +1404,10 @@ inline CfHead parse_cf_head(std::string_view h) {
     if (const size_t it = h.find(" iter("); it != std::string_view::npos) {
         for (const std::string& a : list(it + 5)) {
             const size_t e = a.find(" = ");
-            if (e != std::string::npos) c.iters.emplace_back(a.substr(0, e), a.substr(e + 3));
+            if (e == std::string::npos) continue;
+            const size_t name = std::min(e, a.find(':'));
+            c.iters.emplace_back(a.substr(0, name), a.substr(e + 3));
+            c.iter_types.push_back(name == e ? std::string{} : a.substr(name + 1, e - name - 1));
         }
     }
     if (const size_t ar = h.find("-> ("); ar != std::string_view::npos) {
@@ -1426,8 +1430,10 @@ inline std::map<std::string, std::string, std::less<>> value_types(const std::ve
             const bool loop = s.head.starts_with("wave.for ") || s.head.starts_with("wave.while ");
             if (loop || s.head.starts_with("wave.if (") || s.head.starts_with("wave.switch (")) {
                 const CfHead c = parse_cf_head(s.head);
-                for (const auto& [v, init] : c.iters) {
-                    if (auto it = t.find(trim(init)); it != t.end()) t[v] = it->second;
+                for (size_t k = 0; k < c.iters.size(); ++k) {
+                    const auto& [v, init] = c.iters[k];
+                    if (!c.iter_types[k].empty()) t[v] = c.iter_types[k];
+                    else if (auto it = t.find(trim(init)); it != t.end()) t[v] = it->second;
                 }
                 for (size_t k = 0; k < c.results.size(); ++k) {
                     if (!c.results[k].second.empty()) t[c.results[k].first] = c.results[k].second;
@@ -4586,6 +4592,7 @@ struct Tier2 {
     struct Scope {
         std::map<std::string, bv::BV, std::less<>> env;
         std::vector<bv::ALit> assumptions;
+        std::map<std::string, bv::BV, std::less<>> low;  // scalar integers other than u64: the w-bit pattern, zero-extended to 64 bits
         std::set<std::string, std::less<>> opaque;   // loop-carried template counters without an invariant
         std::set<std::string, std::less<>> defined;  // every SSA name in scope (any type)
     };
@@ -4722,6 +4729,79 @@ struct Tier2 {
         if (e.name == ">=") return s.uge(*a, *b);
         if (e.name == "==") return s.eq(*a, *b);
         why = "not a comparison";
+        return std::nullopt;
+    }
+
+    // ---- scalar integers other than u64 ----------------------------------------------
+    // The @wave grammar indexes a region with any unsigned scalar (u8 .. u64). Every value of another integer type is kept
+    // as its w-bit pattern zero-extended to 64 bits (Scope::low); an unsigned pattern is also an index value (Scope::env).
+    // A signed one becomes an index only through a cast, so it never enters env.
+    static unsigned int_width(std::string_view t) {
+        if (t == "bool") return 1;
+        if (t.size() < 2 || (t[0] != 'u' && t[0] != 'i')) return 0;
+        const std::string_view w = t.substr(1);
+        return w == "8" ? 8 : w == "16" ? 16 : w == "32" ? 32 : w == "64" ? 64 : 0;
+    }
+    static bool narrow_index(std::string_view t) { return t == "u8" || t == "u16" || t == "u32"; }
+    static void bind_int(Scope& sc, const std::string& name, std::string_view type, const bv::BV& bits) {
+        sc.low[name] = bits;
+        if (narrow_index(type)) sc.env[name] = bits;
+    }
+    static bv::BV free_int(bv::BvSolver& s, const std::string& name, std::string_view type) {
+        return s.zext(s.var(name, int_width(type)), 64);
+    }
+    std::map<std::string, std::string, std::less<>> types_ = value_types(M.params, M.wave->body);
+    std::string_view type_of(std::string_view name) const {
+        auto it = types_.find(name);
+        return it == types_.end() ? std::string_view() : std::string_view(it->second);
+    }
+    // A loop-carried value or a loop result: any value of its type (a full 64-bit symbol covers every type that is not a narrow index).
+    void bind_carried(bv::BvSolver& s, Scope& sc, const std::string& name) {
+        const std::string_view t = type_of(name);
+        if (narrow_index(t)) bind_int(sc, name, t, free_int(s, name, t));
+        else sc.env[name] = s.var(name, 64);
+    }
+    // The low w bits of an operand, zero-extended (w = the width of its type; an integer literal is taken mod 2^64).
+    std::optional<bv::BV> int_bits_of(bv::BvSolver& s, std::string_view text, Scope& sc) {
+        const std::string t(trim(text));
+        if (auto it = sc.low.find(t); it != sc.low.end()) return it->second;
+        if (t == "true" || t == "false") return bv::BvSolver::constant(t == "true", 64);
+        if (t.empty() || (t[0] != '-' && (t[0] < '0' || t[0] > '9') && type_of(t) != "u64")) return std::nullopt;
+        std::string why;
+        auto e = parse_ex(t);
+        return e ? bv_eval(s, *e, sc, why) : std::nullopt;
+    }
+    // Value of a scalar integer definition mod 2^w for the operations the bit-blaster folds exactly; nullopt: any w-bit value.
+    std::optional<bv::BV> int_value(bv::BvSolver& s, const Def& d, Scope& sc) {
+        const unsigned w = int_width(d.type);
+        const auto& a = d.args;
+        const auto cut = [&](const bv::BV& v, unsigned bits) { return s.zext(s.extract(v, 0, bits), 64); };
+        const auto arg = [&](size_t i) { return i < a.size() ? int_bits_of(s, a[i], sc) : std::nullopt; };
+        const auto x = arg(0);
+        if (!w || !x) return std::nullopt;
+        if (a.size() == 1) {
+            if (d.op.starts_with("const.") || d.op == "cast.zext" || d.op == "cast.trunc") return cut(*x, w);
+            if (d.op == "bit.not") return cut(s.not_(*x), w);
+            if (d.op == "cast.sext") {
+                const unsigned from = int_width(type_of(trim(a[0])));
+                if (!from) return std::nullopt;
+                return cut(s.ashr(s.shl(*x, 64 - from), 64 - from), w);
+            }
+            return std::nullopt;
+        }
+        if (a.size() != 2) return std::nullopt;
+        if (d.op == "bit.shl" || d.op == "bit.shr") {  // both are logical shifts of the w-bit pattern
+            const auto k = tcb_detail::parse_uint(trim(a[1]));
+            if (!k || *k >= w) return std::nullopt;
+            return cut(d.op == "bit.shl" ? s.shl(*x, size_t(*k)) : s.lshr(cut(*x, w), size_t(*k)), w);
+        }
+        const auto y = arg(1);
+        if (!y) return std::nullopt;
+        if (d.op == "iadd") return cut(s.add(*x, *y), w);
+        if (d.op == "isub") return cut(s.sub(*x, *y), w);
+        if (d.op == "bit.and") return cut(s.and_(*x, *y), w);
+        if (d.op == "bit.or") return cut(s.or_(*x, *y), w);
+        if (d.op == "bit.xor") return cut(s.xor_(*x, *y), w);
         return std::nullopt;
     }
 
@@ -5067,7 +5147,7 @@ struct Tier2 {
                 // results of a loop and every counter it re-assigns are opaque after it; a template
                 // induction variable stays visible (wave.loop iv(%i = %i .. ) continues it) but opaque
                 for (const auto& r : L->results) {
-                    sc.env[r] = s.var(r, 64);
+                    bind_carried(s, sc, r);
                     sc.defined.insert(r);
                 }
                 for (const auto& name : carried) {
@@ -5136,7 +5216,13 @@ struct Tier2 {
             } else if (d->op == "lane_lt" && a.size() == 2 && a[0].starts_with("iota<")) {
                 lane_masks[d->lhs] = a[1];
             }
-            if (!d->type.empty() && d->type != "u64") continue;  // vector / fp values carry no index algebra
+            if (!d->type.empty() && d->type != "u64") {  // vector / fp values carry no index algebra
+                if (int_width(d->type)) {
+                    const auto bits = int_value(s, *d, sc);
+                    bind_int(sc, d->lhs, d->type, bits ? *bits : free_int(s, d->lhs, d->type));
+                }
+                continue;
+            }
             std::optional<bv::BV> v;
             if (d->op == "idx.align_down" || d->op == "idx.rem") {
                 auto x = arg(0);
@@ -5183,6 +5269,8 @@ struct Tier2 {
                 }
             } else if (d->op == "const.u64") {
                 v = arg(0);
+            } else if (d->op == "cast.zext" || d->op == "cast.sext") {  // a narrow value widened to an index
+                v = int_value(s, *d, sc);
             } else if (M.phase23() && (d->op == "bit.and" || d->op == "bit.or" || d->op == "bit.xor") && a.size() == 2) {
                 // Phase 2.3 bitmask-wrapped indices (hash slots, ring positions): %slot = bit.and(%pos, %mask)
                 auto x = arg(0), y = arg(1);
@@ -5252,7 +5340,7 @@ struct Tier2 {
         // loop-carried values: iter names / template counters become fresh symbols
         std::vector<std::pair<size_t, std::string>> y2i;
         for (size_t q = 0; q < L.iters.size(); ++q) {
-            in.env[L.iters[q].first] = s.var(L.iters[q].first, 64);
+            bind_carried(s, in, L.iters[q].first);
             in.opaque.erase(L.iters[q].first);
             y2i.emplace_back(q, L.iters[q].first);
         }
@@ -5319,6 +5407,7 @@ struct Tier2 {
         for (size_t i = 0; i < M.params.size(); ++i) {
             const Param& p = M.params[i];
             if (p.u64) sc.env[p.name] = s.var(p.name, 64);
+            else if (!p.region && int_width(p.type)) bind_int(sc, p.name, p.type, free_int(s, p.name, p.type));
         }
         // req proof.size(X <= u64_max / 4) / (X <= u32_max)
         for (const std::string& req : M.size_reqs) {
@@ -7361,6 +7450,12 @@ private:
                 wr(s, x.reg, src, w);
                 return;
             }
+            if (o2 == 0xBE || o2 == 0xBF) {  // movsx r, r/m8 | r/m16
+                const GV src = operand(i, s, x, true, o2 == 0xBE ? 8 : 16);
+                const int64_t v = o2 == 0xBE ? int64_t(int8_t(uint8_t(src.c))) : int64_t(int16_t(uint16_t(src.c)));
+                wr(s, x.reg, src.k == GV::Const ? GV::C(uint64_t(v)) : GV{}, w);
+                return;
+            }
             if (o2 >= 0x40 && o2 <= 0x4F) {
                 const int8_t c = eval_cc(x.cc, s.f);
                 const GV src = operand(i, s, x, true, w);
@@ -7375,7 +7470,7 @@ private:
                 else wr(s, x.rm, c < 0 ? GV{} : GV::C(uint64_t(c)), 8);
                 return;
             }
-            // imul / movsx / bsf / bsr / tzcnt / lzcnt / bswap: value unknown
+            // imul / bsf / bsr / tzcnt / lzcnt / bswap: value unknown
             if (x.mem) access(i, s, x.m, w / 8, false);
             const uint16_t d = gpr_defs(x);
             for (int r = 0; r < 16; ++r) {
@@ -11531,8 +11626,7 @@ private:
             const int w = bits ? bits : 64;
             const unsigned sh = unsigned(*y & uint64_t(w - 1));
             if (op == "bit.shl") return puti(*x << sh);
-            if (is_signed_t(T)) return puti(uint64_t(sext_from(*x, w) >> sh));
-            return puti(trunc_to(*x, w) >> sh);
+            return puti(trunc_to(*x, w) >> sh);  // logical: zeros enter the w-bit pattern, also when T is signed
         }
         if (op.starts_with("cmp.") && a.size() == 2) {
             std::string t = type_of(F, a[0]);
@@ -14609,7 +14703,7 @@ private:
             auto k = a.size() == 2 ? parse_lit(a[1]) : std::nullopt;
             if (!x || !k || *k >= 64) return put(typed_fresh(d.lhs, T));
             if (op == "bit.shl") putb(S.shl(*x, size_t(*k)));
-            else putb(is_signed_t(T) ? S.ashr(*x, size_t(*k)) : S.lshr(*x, size_t(*k)));
+            else putb(S.lshr(extend(S.extract(*x, 0, size_t(int_bits(T))), false), size_t(*k)));  // logical: the w-bit pattern, also when signed
             return;
         }
         if (op.starts_with("cmp.") && a.size() == 2) {
