@@ -82,6 +82,17 @@
       %before:u64 = load.scalar<u64>(Work, 1)
       call.direct(end_segment, Work)
       %after:u64 = load.scalar<u64>(Work, 1)
+      %loaded_t:bool = cmp.eq(%before, 1)
+      %loaded_t_1:bool = cmp.eq(%after, 2)
+      %loaded:bool = bit.and(%loaded_t, %loaded_t_1)
+      wave.if (%loaded) {
+        %outraw_1:u64 = cap.args_copy(1, Path, 4096)
+        %outlen1_t:bool = cmp.lt(%outraw_1, 4097)
+        %k0_2:u64 = const.u64(0)
+        %outlen1:u64 = select.scalar(%outlen1_t, %outraw_1, %k0_2)
+        %held:u64 = cap.fs_read(Path, %outlen1, Out, 524272)
+        call.direct(output_alias, Work, Src, Out, %held)
+      }
       %c_t:bool = cmp.eq(%before, 2)
       %c_t_1:bool = cmp.eq(%after, 3)
       %c_2:bool = bit.and(%c_t, %c_t_1)

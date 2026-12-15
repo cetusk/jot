@@ -304,6 +304,44 @@
   store.scalar(Work, 5, %v)
   wave.return_void
 }
+@fn output_alias(Work:region_mut<u64, 65536>, Src:region_mut<u64, 65536>, Out:region_mut<u64, 65536>, n:u64) -> void {
+  proof.stack_bound(320)
+  %files:u64 = load.scalar<u64>(Work, 3)
+  %k1:u64 = const.u64(1)
+  wave.while iter(%f = %k1) -> (%f_2) {
+    proof.terminates(max_steps = 1048576)
+    %go:bool = cmp.lt(%f, %files)
+    wave.cond(%go)
+    %row_t:u64 = bit.shl(%f, 3)
+    %row:u64 = iadd(1536, %row_t)
+    %start:u64 = call.direct(ld, Work, %row)
+    %size_t:u64 = iadd(%row, 1)
+    %size:u64 = call.direct(ld, Work, %size_t)
+    %c:bool = cmp.eq(%size, n)
+    wave.if (%c) {
+      %is1:bool = const.bool(true)
+      %k0:u64 = const.u64(0)
+      wave.while iter(%same = %is1, %i = %k0) -> (%same_2, %i_2) {
+        proof.terminates(max_steps = 1048576)
+        %go_1:bool = cmp.lt(%i, %size)
+        wave.cond(%go_1)
+        %same_t:u64 = iadd(%start, %i)
+        %same_t_1:u64 = call.direct(byte_at, Src, %same_t)
+        %same_t_2:u64 = call.direct(byte_at, Out, %i)
+        %same_t_3:bool = cmp.eq(%same_t_1, %same_t_2)
+        %same_1:bool = bit.and(%same, %same_t_3)
+        %i_1:u64 = iadd(%i, 1)
+        wave.yield(%same_1, %i_1)
+      }
+      %t_t:bool = bit.xor(%same_2, 1)
+      %k9:u64 = const.u64(9)
+      call.direct(need, Work, %t_t, %k9)
+    }
+    %f_1:u64 = iadd(%f, 1)
+    wave.yield(%f_1)
+  }
+  wave.return_void
+}
 @fn begin_segment(Work:region_mut<u64, 65536>) -> u64 {
   proof.stack_bound(192)
   %pass:u64 = load.scalar<u64>(Work, 1)
@@ -463,7 +501,7 @@
     %y:u64 = bit.or(%y_t, %y_t_1)
     wave.yield(%y)
   }
-  %exe_t:bool = cmp.gt(len, 4)
+  %exe_t:bool = cmp.gt(len, 3)
   %exe_t_1:bool = cmp.eq(%tail, 778401893)
   %exe:bool = bit.and(%exe_t, %exe_t_1)
   %v_t:bool = bit.xor(%exe, 1)
