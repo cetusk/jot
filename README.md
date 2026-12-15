@@ -36,25 +36,30 @@ C / C++ / Fortran、および既存のコンパイラ基盤（LLVM / GCC）が�
   - Gemini 4 Neon 窓口統括 × Gemini 4 Carbon 調査 × Claude Opus 5.5 実装 × GPT-6.3 Astra テスト/最適化・異種クロスレビューの開発体制プロトコル
 - **フェーズ別実装仕様**
   - [docs/MILESTONE_0_1_SPEC.md](docs/MILESTONE_0_1_SPEC.md) / [docs/PHASE_1_SPEC.md](docs/PHASE_1_SPEC.md) / [docs/PHASE_1_2_SPEC.md](docs/PHASE_1_2_SPEC.md) / [docs/PHASE_2_SPEC.md](docs/PHASE_2_SPEC.md)
-  - [docs/PHASE_2_1_SPEC.md](docs/PHASE_2_1_SPEC.md) / [docs/PHASE_2_2_SPEC.md](docs/PHASE_2_2_SPEC.md) / [docs/PHASE_2_3_SPEC.md](docs/PHASE_2_3_SPEC.md) / [docs/PHASE_2_4_SPEC.md](docs/PHASE_2_4_SPEC.md) / [docs/PHASE_2_5_SPEC.md](docs/PHASE_2_5_SPEC.md) / [docs/PHASE_S1_SPEC.md](docs/PHASE_S1_SPEC.md)
+  - [docs/PHASE_2_1_SPEC.md](docs/PHASE_2_1_SPEC.md) / [docs/PHASE_2_2_SPEC.md](docs/PHASE_2_2_SPEC.md) / [docs/PHASE_2_3_SPEC.md](docs/PHASE_2_3_SPEC.md) / [docs/PHASE_2_4_SPEC.md](docs/PHASE_2_4_SPEC.md) / [docs/PHASE_2_5_SPEC.md](docs/PHASE_2_5_SPEC.md)
+  - [docs/PHASE_S1_SPEC.md](docs/PHASE_S1_SPEC.md) / [docs/PHASE_S2_SPEC.md](docs/PHASE_S2_SPEC.md) / [docs/PHASE_S3_SPEC.md](docs/PHASE_S3_SPEC.md)
 
-## 現在の到達点（Phase 2.1〜2.5 完了）
+## 現在の到達点（Phase 2.1〜2.5 ＋ Stage 1 セルフホスト Phase S1〜S3 完了）
 
 - **型・制御フロー**：全スカラ型＋ SIMD、`@type struct` / `enum`、`wave.if` / `switch` / `while`、検査付き除算、自動スピルフレーム、`@module` + `call.direct`（静的スタック上限証明）
-- **メモリ安全と標準ライブラリ**：`ScopedVaArena` と借用／非重複／2冪証明、検証済み `stdlib/`（`Vec` / `Str` / `HashMap` / `RingBuf` / ソート）
+- **メモリ安全と標準ライブラリ**：`ScopedVaArena` と借用／非重複／2冪証明、検証済み `stdlib/`（`Vec` / `Str` / `HashMap` / `RingBuf` / Shell & 8-bit LSD Radix ソート）
 - **Capability I/O**：`@cap.grant(...)` と封印ゲート経由の `stdio` / `fs` / `clock` / `args`、`SupervisoryWatchdog` 監視下の `jot run`
 - **スタンドアロン AOT**：`jot build` が外部リンカなしで `.dll` / `.obj` / `.o`（x86-64・AArch64）/ `.so` と C23 / Rust FFI を出力（検証済み純粋ユニットのみ）
-- **スタンドアロン実行バイナリ（Phase S1）**：`jot build --format pe-exe / elf-exe` が CRT / libc・外部リンカなしの Windows `.exe`（`kernel32.dll` のみ）と Linux 静的 ELF を出力（`@cap.grant(...)` ユニット対応、例: `examples/cli_*.jots`）
+- **スタンドアロン実行バイナリ（Phase S1〜S2）**：`jot build --format pe-exe / elf-exe` が CRT / libc・外部リンカなしの Windows `.exe`（`kernel32.dll` のみ）と Linux 静的 ELF を出力（`@import`・`@const` 静的バイト表・`cap.args_count`・`cap.fs_write_exec`・最大 512 関数対応）
+- **Stage 1 自己ホストコンパイラ（Phase S3）**：100% 純粋 `.jots` 記述のネイティブコンパイラ [stage1/jotc.jots](stage1/jotc.jots)（9 モジュール・125 `@fn`）が `jot0 → jotc1 → jotc2 → jotc3` の 3 段ブートストラップで **`SHA-256(jotc2) == SHA-256(jotc3)`** および Windows / Linux クロス OS ビット完全一致を達成
 - **クロス ISA**：純粋計算 20 ユニットを汎用 `@wave` → AArch64 NEON で合成し、ARM64 Minimal TCB 検証＋ x86-64 ネイティブ実行との一致を確認
 
-## Stage 0 クイックスタート（Windows x86-64 / MSVC）
+## Stage 0 / Stage 1 クイックスタート（Windows x86-64 / MSVC）
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts\build.ps1        # bin\jot.exe + bin\jot_tests.exe（/W4 /WX、中間生成物ゼロ）
-.\bin\jot_tests.exe --review                                    # 28 スイート + 323 レビュー検査
+.\bin\jot_tests.exe --review                                    # 34 スイート + 563 レビュー検査
+
+# Stage 1 自己ホスト 3 段不動点ブートストラップ（jot0 -> jotc1 -> jotc2 -> jotc3）
+powershell -ExecutionPolicy Bypass -File scripts\bootstrap_stage1.ps1
 
 # verify: parse → .jots/.jotb 双射 → verify_ir → Minimal TCB (JOT-CERT/6) → 3 段階ハイブリッド検証 (JOT-HYBRID/8)
-.\bin\jot.exe verify examples\gemm_micro_6x16_f32.jots
+.\bin\jot.exe verify stage1\jotc.jots
 # view: 片方向 Human-View Projector（C++23 監査コード・生存区間・ポートモデル・出自マップ・x86-64 / ARM64 比較）
 .\bin\jot.exe view stdlib\hashmap_u64.jots --arch both
 # run: Capability サンドボックス + SupervisoryWatchdog 下での実行
@@ -64,7 +69,7 @@ powershell -ExecutionPolicy Bypass -File scripts\build.ps1        # bin\jot.exe 
 .\bin\jot.exe build examples\dot_f64.jots --format elf-obj --arch arm64 -o dot_f64_arm64.o
 # build: スタンドアロン実行バイナリ（Linux 用は --format elf-exe）
 .\bin\jot.exe build examples\cli_file_hash.jots --format pe-exe -o jothash.exe; .\jothash.exe README.md
-# bench: 全ユニット認証・正当性・実測比較（phase2_5: .dll ライブロード + ARM64 20 ユニット一致、phase_s1: 実行バイナリの子プロセス実行）
+# bench: 全ユニット認証・正当性・実測比較（phase2_5 / phase_s1 / phase_s2 / phase_s3 自己ホスト不動点含む）
 .\bin\jot.exe bench --json
 ```
 
