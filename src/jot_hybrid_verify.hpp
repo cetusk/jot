@@ -723,6 +723,7 @@ struct Param {
     std::string elem;
     std::string size_expr;
     uint32_t elem_bytes = 4;
+    uint64_t req_align = 1;
     bool u64 = false;
     bool f32 = false;
     bool f64 = false;
@@ -1117,6 +1118,12 @@ inline UnitModel build_model(const UnitIR& source) {
                 M.borrows.emplace_back(c->args[0], c->args[1] == "exclusive");
             } else if (c->name == "proof.pow2" && c->args.size() == 1) {
                 M.pow2.push_back(c->args[0]);
+            } else if (c->name == "proof.align" && c->args.size() == 2) {
+                const int pi = M.param_index(c->args[0]);
+                const auto al = tcb_detail::parse_uint(c->args[1]);
+                if (pi >= 0 && al && *al > 0 && (*al & (*al - 1)) == 0) {
+                    M.params[size_t(pi)].req_align = std::max(M.params[size_t(pi)].req_align, *al);
+                }
             }
         }
     }
@@ -11629,6 +11636,7 @@ private:
             }
             if (yield_.size() != it.size()) return bad(std::format("loop yields {} values for {} iter values", yield_.size(), it.size()));
             it = yield_;
+            yield_.clear();
             return true;
         };
         if (s.head.starts_with("wave.for ")) {
@@ -11666,6 +11674,7 @@ private:
             }
         }
         bind();
+        yield_.clear();
         if (ch.results.size() != it.size()) return bad("loop result arity != iter arity");
         for (size_t k = 0; k < it.size(); ++k) F.env[ch.results[k].first] = it[k];
         return true;
@@ -13406,7 +13415,16 @@ inline void differential(const UnitModel& M, std::span<const XInst> X0, TierRepo
             Emu::Seg ro{"rodata", kRoBase, std::vector<uint8_t>(sizeof(abi::kRodata)), false, -1};
             std::memcpy(ro.b.data(), &abi::kRodata, sizeof(abi::kRodata));
             std::vector<uint64_t> base(regs.size(), 0);
-            for (size_t k = 0; k < regs.size(); ++k) base[k] = 0x1'0000'0000ull * (k + 1);  // disjoint from stack / ctx / rodata
+            for (size_t k = 0; k < regs.size(); ++k) {
+                uint64_t al = 1;
+                for (size_t pi = 0; pi < M.params.size(); ++pi) {
+                    if (region_of[pi] == int(k)) {
+                        al = M.params[pi].req_align;
+                        break;
+                    }
+                }
+                base[k] = 0x1'0000'0000ull * (k + 1) + (al < 32 ? al : 0ull);  // disjoint from stack / ctx / rodata; exact worst-case alignment mod 32
+            }
             const uint64_t robase = kRoBase;
             std::memcpy(ctx.b.data(), &robase, 8);
             for (size_t pi = 0; pi < M.params.size(); ++pi) {
@@ -16423,7 +16441,16 @@ inline MRun run_machine(const UnitModel& M, std::span<const XInst> A, const Inpu
     Emu::Seg ro{"rodata", kRoBase, std::vector<uint8_t>(sizeof(abi::kRodata)), false, -1};
     std::memcpy(ro.b.data(), &abi::kRodata, sizeof(abi::kRodata));
     std::vector<uint64_t> base(in.regs.size(), 0);
-    for (size_t k = 0; k < in.regs.size(); ++k) base[k] = 0x1'0000'0000ull * (k + 1);
+    for (size_t k = 0; k < in.regs.size(); ++k) {
+        uint64_t al = 1;
+        for (size_t pi = 0; pi < M.params.size(); ++pi) {
+            if (in.region_of[pi] == int(k)) {
+                al = M.params[pi].req_align;
+                break;
+            }
+        }
+        base[k] = 0x1'0000'0000ull * (k + 1) + (al < 32 ? al : 0ull);
+    }
     const uint64_t robase = kRoBase;
     std::memcpy(ctx.b.data(), &robase, 8);
     for (size_t pi = 0; pi < M.params.size() && pi < abi::kKernelCtxMaxArgs; ++pi) {

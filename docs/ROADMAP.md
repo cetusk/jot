@@ -66,9 +66,13 @@ C++23 製 Stage 0 処理系から脱却し、**`jot` 自身で書かれた独立
 
 ---
 
-## Phase 3：数値計算・科学技術計算・AIカーネル先鋭化
-- 密・疎テンソル代数、線形代数（BLAS/LAPACK超え）、FFT、物理微分方程式ソルバ、出力専用 NT ストリーム（Triad）の AI 自動合成ライブラリ構築
-- AI 推論・学習カーネル（INT8/FP16 量子化 GEMM・融合 FlashAttention 等）の極限合成
+## Phase 3：数値計算・科学技術計算・AIカーネル先鋭化（進行中）
+- **Phase 3.1（完了）**：密線形代数＆非時間的ストリーミング — [PHASE_3_SPEC.md](PHASE_3_SPEC.md)
+  - Stage 0 / Stage 1 共通で `store.vec_nt<8>`（`vmovntps`）＋ `fence.store()`（`sfence`）および `JOT-S1-CERT/1` 独立 NT フェンス検証、`vbroadcastss/d [mem]` 融合、15 YMM ゼロスピル割当、`kMaxFunctionSpans = 1024` を統合
+  - 100% 純粋 `.jots` 製カーネル 3 種を新規構築：`kernels/gemm_f32.jots`（BLIS ブロック化・パネルパック＋`6×16` レジスタタイリング SGEMM、K ループ 0 スピル・単一コア 144 GFLOP/s）、`kernels/gemv_f32.jots`（4 行共有 AVX2 FMA GEMV）、`kernels/triad_nt_f32.jots`（検証済み NT STREAM Triad、37.4 GB/s）
+  - Windows MSVC / Linux GCC 13.3 両環境で **37/37 スイート・767/767 レビュー検査全通過（警告 0）**、クロス OS 不動点＆全 3 カーネル＋ARM64 検証完了
+- **Phase 3.2（次期）**：疎行列 **SpMV**（Stage 1 `vgatherdps`）、**Radix-2/4 FFT**、**2D 熱拡散 PDE ステンシル**
+- **Phase 3.3〜3.4（計画）**：AI 推論カーネル（**INT8/Q8 量子化 GEMV/GEMM**、融合 **RMSNorm / Softmax / FlashAttention タイル**）＆ Google Colab（OpenBLAS / GCC / Clang / Rust / PyTorch CPU）実測対決
 
 ---
 
