@@ -37,23 +37,23 @@ C / C++ / Fortran、および既存のコンパイラ基盤（LLVM / GCC）が�
 - **フェーズ別実装仕様**
   - [docs/MILESTONE_0_1_SPEC.md](docs/MILESTONE_0_1_SPEC.md) / [docs/PHASE_1_SPEC.md](docs/PHASE_1_SPEC.md) / [docs/PHASE_1_2_SPEC.md](docs/PHASE_1_2_SPEC.md) / [docs/PHASE_2_SPEC.md](docs/PHASE_2_SPEC.md)
   - [docs/PHASE_2_1_SPEC.md](docs/PHASE_2_1_SPEC.md) / [docs/PHASE_2_2_SPEC.md](docs/PHASE_2_2_SPEC.md) / [docs/PHASE_2_3_SPEC.md](docs/PHASE_2_3_SPEC.md) / [docs/PHASE_2_4_SPEC.md](docs/PHASE_2_4_SPEC.md) / [docs/PHASE_2_5_SPEC.md](docs/PHASE_2_5_SPEC.md)
-  - [docs/PHASE_S1_SPEC.md](docs/PHASE_S1_SPEC.md) / [docs/PHASE_S2_SPEC.md](docs/PHASE_S2_SPEC.md) / [docs/PHASE_S3_SPEC.md](docs/PHASE_S3_SPEC.md)
+  - [docs/PHASE_S1_SPEC.md](docs/PHASE_S1_SPEC.md) / [docs/PHASE_S2_SPEC.md](docs/PHASE_S2_SPEC.md) / [docs/PHASE_S3_SPEC.md](docs/PHASE_S3_SPEC.md) / [docs/PHASE_S4_SPEC.md](docs/PHASE_S4_SPEC.md)
 
-## 現在の到達点（Phase 2.1〜2.5 ＋ Stage 1 セルフホスト Phase S1〜S3 完了）
+## 現在の到達点（Phase 2.1〜2.5 ＋ Stage 1 セルフホスト Phase S1〜S4A 完了）
 
 - **型・制御フロー**：全スカラ型＋ SIMD、`@type struct` / `enum`、`wave.if` / `switch` / `while`、検査付き除算、自動スピルフレーム、`@module` + `call.direct`（静的スタック上限証明）
 - **メモリ安全と標準ライブラリ**：`ScopedVaArena` と借用／非重複／2冪証明、検証済み `stdlib/`（`Vec` / `Str` / `HashMap` / `RingBuf` / Shell & 8-bit LSD Radix ソート）
 - **Capability I/O**：`@cap.grant(...)` と封印ゲート経由の `stdio` / `fs` / `clock` / `args`、`SupervisoryWatchdog` 監視下の `jot run`
 - **スタンドアロン AOT**：`jot build` が外部リンカなしで `.dll` / `.obj` / `.o`（x86-64・AArch64）/ `.so` と C23 / Rust FFI を出力（検証済み純粋ユニットのみ）
 - **スタンドアロン実行バイナリ（Phase S1〜S2）**：`jot build --format pe-exe / elf-exe` が CRT / libc・外部リンカなしの Windows `.exe`（`kernel32.dll` のみ）と Linux 静的 ELF を出力（`@import`・`@const` 静的バイト表・`cap.args_count`・`cap.fs_write_exec`・最大 512 関数対応）
-- **Stage 1 自己ホストコンパイラ（Phase S3）**：100% 純粋 `.jots` 記述のネイティブコンパイラ [stage1/jotc.jots](stage1/jotc.jots)（9 モジュール・125 `@fn`）が `jot0 → jotc1 → jotc2 → jotc3` の 3 段ブートストラップで **`SHA-256(jotc2) == SHA-256(jotc3)`** および Windows / Linux クロス OS ビット完全一致を達成
+- **Stage 1 自己ホスト最適化コンパイラ（Phase S3〜S4A）**：100% 純粋 `.jots` 記述のネイティブ最適化コンパイラ [stage1/jotc.jots](stage1/jotc.jots)（9 モジュール・379 `@fn`・GPR/YMM レジスタ割当・LICM・`cmov`・AVX2 4 並列 FMA・32B バイト SIMD・`pe-exe`/`elf-exe`/`dll`/`elf-so` 出力）が `jot0 → jotc1 → jotc2 → jotc3` の 3 段ブートストラップで **`SHA-256(jotc2) == SHA-256(jotc3)`** ＆全 13 数値／標準ライブラリユニットのライブ一致・Stage 0 同等性能を達成
 - **クロス ISA**：純粋計算 20 ユニットを汎用 `@wave` → AArch64 NEON で合成し、ARM64 Minimal TCB 検証＋ x86-64 ネイティブ実行との一致を確認
 
 ## Stage 0 / Stage 1 クイックスタート（Windows x86-64 / MSVC）
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts\build.ps1        # bin\jot.exe + bin\jot_tests.exe（/W4 /WX、中間生成物ゼロ）
-.\bin\jot_tests.exe --review                                    # 34 スイート + 563 レビュー検査
+.\bin\jot_tests.exe --review                                    # 35 スイート + 635 レビュー検査
 
 # Stage 1 自己ホスト 3 段不動点ブートストラップ（jot0 -> jotc1 -> jotc2 -> jotc3）
 powershell -ExecutionPolicy Bypass -File scripts\bootstrap_stage1.ps1
