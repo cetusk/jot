@@ -93,7 +93,7 @@
 //   * @const bytes <Name> = hex(..) tables (ir.const_invalid / ir.const_duplicate) are laid out by build_const_pool(); the
 //     pool is part of the contract MAC and is the only memory KernelCtx::const_pool may name. const.len / const.load<T>
 //     statements need an existing table of whole T elements (ir.const_op).
-//   * cap.args_count (op 7, args) and cap.fs_write_exec (op 8, fs_write); up to 512 functions per buffer.
+//   * cap.args_count (op 7, args) and cap.fs_write_exec (op 8, fs_write); up to 1024 functions per buffer.
 #pragma once
 
 #include "jot_ir.hpp"
@@ -233,7 +233,7 @@ inline constexpr uint32_t kCallGraphMaxDepth = 16;       // abi.call_graph(max_d
 inline constexpr uint32_t kCallGraphMaxStack = 4096;     // abi.call_graph(max_stack_bytes=S): 1 <= S <= 4096
 inline constexpr uint32_t kFnStackBoundMax = 4096;       // @fn proof.stack_bound(B): 0 <= B <= 4096
 inline constexpr uint64_t kWhileMaxSteps = 16777216;     // wave.while proof.terminates(max_steps = <const>)
-inline constexpr size_t kMaxFunctionSpans = 512;         // functions per verified code buffer
+inline constexpr size_t kMaxFunctionSpans = 1024;        // functions per verified code buffer
 
 // Alignment pad of a canonical frame with P pushes and `scratch` (a multiple of 8) scratch bytes: the
 // 0 or 8 bytes that make (8 + 8*P + 16*X + scratch + pad) % 16 == 0.
@@ -1638,14 +1638,15 @@ inline IrCheckResult verify_ir(const UnitIR& ir) {
         // Generalized alignment floor (PHASE_2_1_SPEC 1.3): unsealed dense f32 regions keep the ymm
         // vmovaps contract (>= 32); every other region needs a power of two >= alignof(element).
         // A uop.lower(wave_ssa) unit that touches an f32 region ONLY through exact-width scalar
-        // accesses (load.scalar / store.scalar) needs just the natural 4-byte alignment. Any other
-        // use (load.vec, store.vec, masked, gather, tiles, templates, ...) keeps the ymm floor.
+        // accesses (load.scalar / store.scalar), masked accesses (vmaskmovps never faults on alignment) or
+        // vector accesses that claim no more than `align=4` (vmovups) needs just the natural 4-byte alignment.
+        // Any other use (align=32 / unannotated vectors, store.vec_nt, gather, tiles, templates, ...) keeps the ymm floor.
         const bool wave_ssa_unit = [&] {
             const Directive* si = ir.find("silicon");
             if (!si) return false;
             return std::any_of(si->body.begin(), si->body.end(), [](const Stmt& s) { return s.head == "uop.lower(wave_ssa)"; });
         }();
-        auto scalar_only = [&](const std::string& n) {
+        auto natural_only = [&](const std::string& n) {
             const Directive* w = ir.find("wave");
             if (!wave_ssa_unit || !w) return false;
             auto ident = [](char ch) { return std::isalnum(static_cast<unsigned char>(ch)) || ch == '_' || ch == '%'; };
@@ -1656,13 +1657,16 @@ inline IrCheckResult verify_ir(const UnitIR& ir) {
                     for (size_t p = h.find(n); p != std::string::npos; p = h.find(n, p + 1)) {
                         if ((p > 0 && ident(h[p - 1])) || (p + n.size() < h.size() && ident(h[p + n.size()]))) continue;
                         used = true;
-                        // The occurrence must be the first argument of load.scalar<..>( / store.scalar<..>( / store.scalar(.
+                        // The occurrence must be the first argument of an access that needs no more than 4-byte alignment.
                         const size_t open = p > 0 ? p - 1 : std::string::npos;
                         if (open == std::string::npos || h[open] != '(') { ok = false; continue; }
                         size_t b = open;
                         while (b > 0 && (ident(h[b - 1]) || h[b - 1] == '.' || h[b - 1] == '<' || h[b - 1] == '>' || h[b - 1] == ',')) --b;
                         const std::string_view op = std::string_view(h).substr(b, open - b);
-                        if (!(op.starts_with("load.scalar<") || op.starts_with("store.scalar<") || op == "store.scalar")) ok = false;
+                        const bool scalar = op.starts_with("load.scalar<") || op.starts_with("store.scalar<") || op == "store.scalar";
+                        const bool masked = op == "load.masked<8>" || op == "store.masked<8>";
+                        const bool unaligned = (op == "load.vec<8>" || op == "store.vec<8>") && h.ends_with(", align=4)");
+                        if (!scalar && !masked && !unaligned) ok = false;
                     }
                     if (s.has_block) self(self, s.body);
                 }
@@ -1673,7 +1677,7 @@ inline IrCheckResult verify_ir(const UnitIR& ir) {
         auto align_floor = [&](const std::string& n) -> uint64_t {
             const IrContract::IrParamSpec* ps = param_of(n);
             if (!ps) return 32;
-            if (ps->elem_type == "f32" && !ps->is_sealed) return scalar_only(n) ? 4 : 32;
+            if (ps->elem_type == "f32" && !ps->is_sealed) return natural_only(n) ? 4 : 32;
             return std::max<uint64_t>(1, ps->elem_align);
         };
         for (const std::string& n : needs_seal) {

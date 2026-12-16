@@ -7,14 +7,14 @@
 #      SHA-256(jotc2.exe) == SHA-256(jotc3.exe)
 #   3. jotc2.exe and jotc3.exe emit the Linux elf-exe of jotc: the same bytes; with WSL that jotc2 also runs as a Linux
 #      process and must reproduce both images byte for byte
-#   4. jotc2.exe and jotc3.exe compile the thirteen pure units (scalar, f32 / f64, AVX2) to shared libraries, .dll and
-#      .so each: the same bytes, also from the Linux process; the format follows from the output name; a unit with
-#      capabilities is refused (error 5)
+#   4. jotc2.exe and jotc3.exe compile the thirteen pure units (scalar, f32 / f64, AVX2) and the three kernels (kernels/) to
+#      shared libraries, .dll and .so each: the same bytes, also from the Linux process; the format follows from the output
+#      name; a unit with capabilities is refused (error 5)
 #   5. jotc2.exe compiles the CLI examples: stdout, written files and exit codes equal those of the executables Stage 0
 #      builds from the same sources
 #   6. self-certification: jotc2.exe, jotc3.exe and the Linux process run `--verify` on stage1/jotc.jots, the thirteen pure
-#      units and the CLI examples: one VERIFIED line, the same cert and ir_root everywhere, the ir_root of `jot verify`
-#      (Stage 0), and no file written; a source that does not compile is an error with the same exit code
+#      units, the three kernels and the CLI examples: one VERIFIED line, the same cert and ir_root everywhere, the ir_root of
+#      `jot verify` (Stage 0), and no file written; a source that does not compile is an error with the same exit code
 #
 # Everything is written to a private %TEMP% directory that is deleted on exit; Stage 0 runs with --no-cache, so it leaves no
 # .jot-cache in the repository. Exit status 0: every check passed.
@@ -103,12 +103,15 @@ try {
         $linux = 'identical'
     }
 
-    Write-Host '[stage1] shared libraries of the pure units'
+    Write-Host '[stage1] shared libraries of the pure units and the kernels'
     $units = 'examples/binary_search_u64', 'examples/fnv1a_hash_u8', 'stdlib/vec_push_filter_u64', 'stdlib/ringbuf_u64', 'stdlib/hashmap_u64',
         'stdlib/sort_radix_u64', 'stdlib/sort_shell_u64', 'examples/dot_f64', 'examples/norm_l2_f64', 'examples/axpy_f32', 'examples/dot_f32',
         'examples/clamp_sum_f32', 'stdlib/str_utf8_search'
-    foreach ($d in 'lib2', 'lib3', 'linux', 'examples', 'stdlib') { New-Item -ItemType Directory (Join-Path $Tmp $d) | Out-Null }
-    foreach ($u in $units) {
+    $kernels = @('kernels/gemm_f32', 'kernels/gemv_f32', 'kernels/triad_nt_f32')
+    if (-not (Test-Path (Join-Path $Root 'kernels'))) { $kernels = @(); Write-Host '[stage1]   kernels skipped: this tree has no kernels directory' }
+    $libs = $units + $kernels
+    foreach ($d in 'lib2', 'lib3', 'linux', 'examples', 'stdlib', 'kernels') { New-Item -ItemType Directory (Join-Path $Tmp $d) | Out-Null }
+    foreach ($u in $libs) {
         Copy-Item (Join-Path $Root "$u.jots") (Join-Path $Tmp "$u.jots")
         foreach ($f in 'dll', 'elf-so') {
             $x = "$(Split-Path -Leaf $u).$($f -replace '^elf-', '')"
@@ -180,7 +183,7 @@ try {
     if (Test-Path -LiteralPath $stray) { throw "[stage1] $stray exists" }
     $sources = @('stage1/jotc') + $units + @($examples | ForEach-Object { "examples/$_" })
     foreach ($d in 'examples', 'stdlib') { Copy-Item (Join-Path $Root "$d\*.jots") (Join-Path $Tmp $d) -Force }   # with the imported files
-    foreach ($u in $sources) {
+    foreach ($u in $sources + $kernels) {
         $line = Get-Verdict $Jotc[2] "$u.jots"
         if ((Get-Verdict $Jotc[3] "$u.jots") -cne $line) { throw "[stage1] $u --verify: jotc2.exe and jotc3.exe differ" }
         if ($linux -eq 'identical') {
@@ -199,7 +202,7 @@ try {
     }
     if ((Test-Path -LiteralPath $stray) -or (Test-Path -LiteralPath (Join-Path $Tmp '--verify'))) { throw '[stage1] --verify wrote a file' }
 
-    Write-Host "[stage1] OK: pe-exe fixed point $(Get-Sha $Jotc[2]); elf-exe $(Get-Sha $Elf2); Linux re-run $linux; $($units.Count) units as .dll and .so; 4/4 examples, $($runs.Count) runs; $(@($sources).Count) sources certified"
+    Write-Host "[stage1] OK: pe-exe fixed point $(Get-Sha $Jotc[2]); elf-exe $(Get-Sha $Elf2); Linux re-run $linux; $($units.Count) units as .dll and .so; 4/4 examples, $($runs.Count) runs; $(@($sources).Count) sources certified; $($kernels.Count) kernels as .dll and .so, certified"
 } finally {
     if (Test-Path $Tmp) { Remove-Item -Recurse -Force $Tmp }
 }

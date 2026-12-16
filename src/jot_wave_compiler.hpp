@@ -327,6 +327,8 @@ enum class Op : uint8_t {
     ByteEqMask32,     // bit k (0..31) == (S[i + k] == args[0])
     // Phase S2
     ConstLoad,     // const.load<T>(Table, idx): field_off = pool offset; uimm = element count; args[0] = idx
+    // Phase 3.1 (store.vec_nt<8> is a StoreVec with SStmt::nt)
+    FenceStore,    // fence.store(): sfence
 };
 
 enum class DivK : uint8_t { UDiv, URem, SDiv, SRem };
@@ -353,6 +355,7 @@ struct SStmt {
     int region = -1;  // param index for memory ops
     Index index;
     uint32_t align = 4;
+    bool nt = false;         // store.vec_nt<8>: non-temporal (weakly ordered until fence.store())
     Ty scalar_ty = Ty::U64;  // load.scalar / store.scalar / struct / enum memory element type (exact width)
     int64_t field_off = 0;   // struct field / enum tag / enum payload byte offset inside the element
     uint8_t kind = 0;        // CmpK / CastK
@@ -1542,7 +1545,13 @@ private:
             parse_cap(st(), c->first, c->second, std::nullopt);
             return;
         }
-        if (h.starts_with("store.vec<8>(") || h.starts_with("store.vec<4>(") || h.starts_with("store.masked<8>(") ||
+        if (h == "fence.store()") {  // the Minimal TCB proves that it immediately precedes the epilogue of every function with NT stores
+            SStmt& s = st();
+            s.op = Op::FenceStore;
+            s.obligation = "fenced(writes): earlier non-temporal stores are globally visible before return";
+            return;
+        }
+        if (h.starts_with("store.vec<8>(") || h.starts_with("store.vec<4>(") || h.starts_with("store.vec_nt<8>(") || h.starts_with("store.masked<8>(") ||
             h.starts_with("store.masked<4>(") || h.starts_with("store.scalar(") || h.starts_with("store.scalar<") ||
             h.starts_with("struct.store_field(") || h.starts_with("enum.store(")) {
             auto c = split_call(h, false);
@@ -1550,7 +1559,20 @@ private:
             const std::string& nm = c->first;
             auto& a = c->second;
             SStmt& s = st();
-            if (nm == "store.vec<8>" || nm == "store.vec<4>") {
+            if (nm == "store.vec_nt<8>") {  // the 32-byte alignment vmovntps faults without is an @axiom witness, never a claim
+                expect_args(a, 3, nm);
+                s.op = Op::StoreVec;
+                s.nt = true;
+                s.align = 32;
+                s.region = region(a[0]);
+                s.index = index(a[1]);
+                const WParam& r = P.params[size_t(s.region)];
+                if (!r.mut) fail(std::format("{}: region '{}' is not region_mut", nm, r.name));
+                if (!r.elem_f32) fail("store.vec_nt<8> supports f32 regions");
+                if (!r.aligned32) fail(std::format("{} on region '{}' without proof.align({}, 32)", nm, r.name, r.name));
+                s.scalar_ty = *r.elem;
+                s.args.insert(s.args.begin(), typed(a[2], Ty::VF32, nm));
+            } else if (nm == "store.vec<8>" || nm == "store.vec<4>") {
                 expect_args(a, 4, nm);
                 s.op = Op::StoreVec;
                 s.region = region(a[0]);
@@ -2328,6 +2350,9 @@ enum class MOp : uint8_t {
     CapCall,     // `mov ecx, imm ; call __jot_cap_gate` (imm = CapOpId); ex: rdx = &KernelCtx; def: fixed rax result
     // Opt-B
     CmpMem,      // 64-bit compare with a folded region load; sub: 0 cmp [m], u0 ; 1 cmp u0, [m]
+    // Phase 3.1
+    VStoreNT,    // vmovntps [m], ymm u0 (32-byte aligned)
+    SFence,
     // Phase S2
     ConstLoad,   // Asm::const_load: def (early clobber) <- u0 < imm ? T const_pool[off + u0 * sub] : 0; u1: &KernelCtx ;
                  // m.disp: off ; sub: element bytes
@@ -2537,10 +2562,16 @@ private:
         auto operator<=>(const ExprKey&) const = default;
     };
     std::map<ExprKey, int> cse_;
+    std::set<int> dead_;  // index values replaced by the affine cursors of the leaf loop being lowered
 
     struct Copy {
         int iv_val = -1;
         std::map<int, int> cursor;  // region -> cursor vreg
+        struct Affine {
+            int cursor = -1;        // cursor vreg of the address group
+            int64_t coef = 0, add = 0;
+        };
+        std::map<std::pair<int, int>, Affine> affine;  // (region, index value) -> cursor + es * (add + coef * elem_off)
         int64_t elem_off = 0;
         int iv_vreg = -1;
         std::vector<int> yields;
@@ -2572,7 +2603,7 @@ private:
     static bool writes_region(const MInst& m) {
         switch (m.op) {
             case MOp::StoreQ: case MOp::StoreD: case MOp::StoreInt: case MOp::VStore: case MOp::VStoreSS: case MOp::VStoreSD:
-            case MOp::VStorePD: case MOp::VMaskStore: case MOp::VMaskStorePD: case MOp::Call: case MOp::CapCall: return true;
+            case MOp::VStorePD: case MOp::VStoreNT: case MOp::VMaskStore: case MOp::VMaskStorePD: case MOp::Call: case MOp::CapCall: return true;
             default: return false;
         }
     }
@@ -3001,6 +3032,11 @@ private:
                 if (c->iv_vreg < 0) fail("internal: leaf iv not materialized");
                 return scaled(region_base(region), c->iv_vreg, es, disp(ix.add));
             }
+            if (c && c->leaf) {
+                if (auto it = c->affine.find({region, v}); it != c->affine.end()) {
+                    return MMem{it->second.cursor, -1, 1, disp(ix.add + it->second.add + it->second.coef * c->elem_off)};
+                }
+            }
             if (auto it = cont_.find({region, v}); it != cont_.end()) return MMem{it->second, -1, 1, disp(ix.add)};
             return scaled(region_base(region), value(v), es, disp(ix.add));
         }
@@ -3025,12 +3061,32 @@ private:
     }
 
     // ---- folding ------------------------------------------------------------------------
+    // splat<8,f32>(load.scalar<f32>(..)) / splat<4,f64>(load.scalar<f64>(..)): the single-use load becomes the m32 / m64
+    // operand of vbroadcastss / vbroadcastsd when no store, call or nested block lies between the two.
+    void plan_splat_fold(const std::vector<int>& block, size_t i) {
+        const SStmt& ld = P.stmts[size_t(block[i])];
+        if (ld.op != Op::LoadScalar || !is_fscalar(ld.scalar_ty) || ld.dst < 0 || P.values[size_t(ld.dst)].uses != 1) return;
+        for (size_t j = i + 1; j < block.size(); ++j) {
+            const SStmt& us = P.stmts[size_t(block[j])];
+            if (us.op == Op::Splat && us.args[0].is_val(ld.dst)) {
+                fold_[size_t(ld.dst)] = block[i];
+                return;
+            }
+            switch (us.op) {
+                case Op::For: case Op::While: case Op::If: case Op::Switch: case Op::Call: case Op::CapCall: case Op::StoreScalar:
+                case Op::StoreVec: case Op::StoreMasked: case Op::EnumStore: return;
+                default: break;
+            }
+        }
+    }
+
     // A single-use v<8,f32> load folds into its user's memory operand when the user is a
     // later statement of the same block and no store to the same region lies in between.
     void plan_folds(const std::vector<int>& block) {
         for (size_t i = 0; i < block.size(); ++i) {
             const SStmt& ld = P.stmts[size_t(block[i])];
             plan_cmp_fold(block, i);
+            plan_splat_fold(block, i);
             if (ld.op != Op::LoadVec || !is_fvec(P.values[size_t(ld.dst)].ty) || P.values[size_t(ld.dst)].uses != 1) continue;
             for (size_t j = i + 1; j < block.size(); ++j) {
                 const SStmt& us = P.stmts[size_t(block[j])];
@@ -3040,8 +3096,8 @@ private:
                     for (const Operand& o : us.args) uses_here |= o.is_val(ld.dst);
                     if (!uses_here) break;
                 }
-                // Phase 2.4: the host may write any region_mut during a capability call: never fold across it
-                if (us.op == Op::CapCall) break;
+                // Phase 2.4: the host (or a callee) may write any region_mut during a call: never fold across it
+                if (us.op == Op::CapCall || us.op == Op::Call) break;
                 bool found = false;
                 for (size_t k = 0; k < us.args.size(); ++k) found |= us.args[k].is_val(ld.dst);
                 if (!found) {
@@ -3321,6 +3377,7 @@ private:
             return;
         }
         if (s.dst >= 0 && (lazy(s.dst) || (s.op == Op::LoadScalar && fold_[size_t(s.dst)] >= 0))) return;  // evaluated at its reader
+        if (s.dst >= 0 && dead_.contains(s.dst)) return;  // strength-reduced
         if (!thrifty_ && depth_[size_t(id)] > 0 && (s.op == Op::ConstF32 || s.op == Op::ConstF64)) return;  // hoist_constants()
         std::string l2 = s.text;
         if (c && c->leaf && c->elem_off != 0) l2 += std::format("   [unrolled copy +{}]", c->elem_off);
@@ -3360,6 +3417,11 @@ private:
                     m.m = MMem{ctx, -1, 1, off};
                     emit(std::move(m));
                     set_remat(y, d ? Remat::CtxBcastSD : Remat::CtxBcast, off);
+                } else if (folded(s.args[0])) {
+                    MInst m{.op = dty == Ty::V4F64 ? MOp::VBcastMemSD : MOp::VBcastMem, .def = y};
+                    m.has_mem = true;
+                    m.m = folded_mem(s.args[0], c);
+                    emit(std::move(m));
                 } else {
                     MInst m{.op = dty == Ty::V4F64 ? MOp::VBcastRegSD : MOp::VBcastReg, .def = y};
                     m.u[0] = vec_of(s.args[0]);
@@ -3690,13 +3752,14 @@ private:
                 return;
             }
             case Op::StoreVec: {
-                MInst m{.op = s.scalar_ty == Ty::F64 ? MOp::VStorePD : MOp::VStore};
+                MInst m{.op = s.nt ? MOp::VStoreNT : s.scalar_ty == Ty::F64 ? MOp::VStorePD : MOp::VStore};
                 m.u[0] = vec_of(s.args[0]);
                 m.has_mem = true;
                 m.m = mem(s.region, s.index, c);
                 emit(std::move(m));
                 return;
             }
+            case Op::FenceStore: emit(MInst{.op = MOp::SFence}); return;
             case Op::LoadMasked: {
                 const int t = new_vreg(true);
                 MInst m{.op = s.scalar_ty == Ty::F64 ? MOp::VMaskLoadPD : P.params[size_t(s.region)].elem_f32 ? MOp::VMaskLoad : MOp::VPMaskLoad,
@@ -4492,10 +4555,19 @@ private:
         return false;
     }
 
+    // Partial sums only pay while they stay in registers: a loop whose floating-point iter values would need more than
+    // kMaxPartialSums registers (the 12 accumulators of a 6x16 tile at unroll(2)) keeps its sequential accumulators.
+    static constexpr size_t kMaxPartialSums = 12;
+    bool split_fits(const SStmt& L) const {
+        size_t n = 0;
+        for (const int v : L.iters) n += is_float(P.values[size_t(v)].ty) ? 1u : 0u;
+        return n * L.unroll <= kMaxPartialSums;
+    }
+
     // iter value j is an accumulator: yield = fadd(acc, t) | fadd(t, acc) | ffma(a, b, acc),
     // acc used exactly once (by that statement).
     bool splittable(const SStmt& L, size_t j) const {
-        if (!P.reassoc || L.unroll == 1) return false;
+        if (!P.reassoc || L.unroll == 1 || !split_fits(L)) return false;
         const int acc = L.iters[j];
         const Ty t = P.values[size_t(acc)].ty;
         if (!is_float(t)) return false;
@@ -4531,6 +4603,198 @@ private:
         };
         walk(walk, L.body);
         value_uses = P.values[size_t(L.iv)].uses - addr;
+    }
+
+    // ---- affine cursors (Phase 3.1) -------------------------------------------------------------
+    // index = coef * iv + sum(inv) + add (mod 2^64), inv: values / parameters defined outside the loop
+    struct AffineIndex {
+        int64_t coef = 0, add = 0;
+        std::vector<std::pair<int, int>> inv;  // (operand kind, id), sorted
+    };
+    std::optional<AffineIndex> affine_index(const Operand& o, int iv, const std::set<int>& inside, int depth = 0) const {
+        AffineIndex r;
+        if (o.k == Operand::K::Imm) {
+            r.add = o.imm;
+            return r;
+        }
+        if (o.k == Operand::K::Param) {
+            r.inv.emplace_back(int(o.k), o.id);
+            return r;
+        }
+        if (o.k != Operand::K::Val || depth > 8) return std::nullopt;
+        const WValue& v = P.values[size_t(o.id)];
+        if (v.ty != Ty::U64) return std::nullopt;
+        if (o.id == iv) {
+            r.coef = 1;
+            return r;
+        }
+        if (!inside.contains(o.id)) {
+            r.inv.emplace_back(int(o.k), o.id);
+            return r;
+        }
+        if (v.def < 0) return std::nullopt;  // an iter value
+        const SStmt& d = P.stmts[size_t(v.def)];
+        int64_t k = 0;
+        if (d.op == Op::ConstInt || d.op == Op::ConstU64) {
+            r.add = int64_t(d.uimm);
+            return small(r) ? std::optional(r) : std::nullopt;
+        }
+        if (d.op == Op::IAdd || d.op == Op::ISub) {
+            const auto a = affine_index(d.args[0], iv, inside, depth + 1), b = affine_index(d.args[1], iv, inside, depth + 1);
+            if (!a || !b || (d.op == Op::ISub && (b->coef != 0 || !b->inv.empty()))) return std::nullopt;
+            r.coef = a->coef + b->coef;
+            r.add = d.op == Op::IAdd ? a->add + b->add : a->add - b->add;
+            r.inv = a->inv;
+            r.inv.insert(r.inv.end(), b->inv.begin(), b->inv.end());
+            std::ranges::sort(r.inv);
+        } else if (d.op == Op::IMul && (imm32(d.args[1], &k) || imm32(d.args[0], &k))) {
+            const auto a = affine_index(d.args[imm32(d.args[1]) ? 0 : 1], iv, inside, depth + 1);
+            if (!a || !a->inv.empty()) return std::nullopt;
+            r.coef = a->coef * k;
+            r.add = a->add * k;
+        } else if (d.op == Op::Shl && d.args[1].k == Operand::K::Imm && d.args[1].imm < 16) {
+            const auto a = affine_index(d.args[0], iv, inside, depth + 1);
+            if (!a || !a->inv.empty()) return std::nullopt;
+            r.coef = a->coef << d.args[1].imm;
+            r.add = a->add * (int64_t(1) << d.args[1].imm);
+        } else {
+            return std::nullopt;
+        }
+        return small(r) ? std::optional(r) : std::nullopt;
+    }
+    static bool small(const AffineIndex& a) {
+        constexpr int64_t k = int64_t(1) << 20;
+        return a.coef >= 0 && a.coef <= k && a.add > -k && a.add < k && a.inv.size() <= 4;
+    }
+
+    static bool is_access(const SStmt& s) {
+        return s.op == Op::LoadScalar || s.op == Op::StoreScalar || s.op == Op::LoadVec || s.op == Op::StoreVec || s.op == Op::LoadMasked ||
+               s.op == Op::StoreMasked;
+    }
+
+    // Strength reduction of every access of a leaf vector loop whose index is an affine function of the iv other than
+    // the iv itself (A[%row + %k], Pack[%panel + %k * 6 + r]): one pointer per (region, coefficient, invariant part),
+    // advanced by coef * step * es per iteration. The index arithmetic nothing else reads is never lowered (no imul,
+    // no lea inside the loop). Only units with a spill frame have the registers for it.
+    struct AffineGroup {
+        int region = -1;
+        AffineIndex ix;
+        int cursor = -1;
+    };
+    std::vector<AffineGroup> plan_affine(const SStmt& L, Copy& c, std::set<int>& dead, int& value_uses) const {
+        std::vector<AffineGroup> groups;
+        if (thrifty_ || !P.abi.spill) return groups;
+        std::set<int> inside;
+        std::vector<int> stmts;
+        bool vec = false;
+        auto walk = [&](auto&& self, const std::vector<int>& body) -> void {
+            for (int id : body) {
+                const SStmt& s = P.stmts[size_t(id)];
+                stmts.push_back(id);
+                if (s.dst >= 0) inside.insert(s.dst);
+                for (int r : s.results) inside.insert(r);
+                vec = vec || s.op == Op::LoadVec || s.op == Op::StoreVec || (is_access(s) && P.params[size_t(s.region)].elem && is_float(*P.params[size_t(s.region)].elem));
+                self(self, s.body);
+                self(self, s.body2);
+                for (const auto& cs : s.cases) self(self, cs.second);
+            }
+        };
+        walk(walk, L.body);
+        for (int v : L.iters) inside.insert(v);
+        if (!vec) return groups;
+        for (int id : stmts) {
+            const SStmt& s = P.stmts[size_t(id)];
+            if (!is_access(s) || s.index.base.k != Operand::K::Val || s.index.base.id == L.iv) continue;
+            const std::pair<int, int> key{s.region, s.index.base.id};
+            if (c.affine.contains(key)) continue;
+            const auto a = affine_index(s.index.base, L.iv, inside);
+            if (!a || a->coef == 0) continue;
+            auto it = std::ranges::find_if(groups, [&](const AffineGroup& g) { return g.region == s.region && g.ix.coef == a->coef && g.ix.inv == a->inv; });
+            if (it == groups.end()) {
+                groups.push_back(AffineGroup{s.region, *a, -1});
+                it = groups.end() - 1;
+            }
+            c.affine[key] = Copy::Affine{int(it - groups.begin()), a->coef, a->add};
+        }
+        // index arithmetic read by nothing but strength-reduced accesses (and other such arithmetic)
+        for (int id : stmts) {
+            const SStmt& s = P.stmts[size_t(id)];
+            if (s.dst >= 0 && P.values[size_t(s.dst)].ty == Ty::U64 &&
+                (s.op == Op::IAdd || s.op == Op::ISub || s.op == Op::IMul || s.op == Op::Shl || s.op == Op::ConstInt || s.op == Op::ConstU64)) {
+                dead.insert(s.dst);
+            }
+        }
+        for (bool changed = true; changed;) {
+            changed = false;
+            for (int id : stmts) {
+                const SStmt& s = P.stmts[size_t(id)];
+                if (s.dst >= 0 && dead.contains(s.dst)) continue;
+                auto keep = [&](const Operand& o) {
+                    if (o.k == Operand::K::Val && dead.erase(o.id)) changed = true;
+                };
+                for (const Operand& o : s.args) keep(o);
+                for (const Operand& o : s.inits) keep(o);
+                keep(s.lb);
+                keep(s.ub);
+                keep(s.cond);
+                if (!is_access(s) || s.index.base.k != Operand::K::Val || !c.affine.contains({s.region, s.index.base.id})) keep(s.index.base);
+            }
+        }
+        for (int id : stmts) {
+            const SStmt& s = P.stmts[size_t(id)];
+            if (s.dst < 0 || !dead.contains(s.dst)) continue;
+            for (const Operand& o : s.args) value_uses -= o.is_val(L.iv) ? 1 : 0;
+        }
+        return groups;
+    }
+
+    // p = region + es * (coef * lb + sum(inv))
+    int affine_cursor(const SStmt& L, const AffineGroup& g) {
+        int idx = -1;
+        for (const auto& [k, id] : g.ix.inv) {
+            const int v = k == int(Operand::K::Param) ? param_vreg_[size_t(id)] : value(id);
+            if (idx < 0) {
+                idx = v;
+                continue;
+            }
+            MInst m{.op = MOp::Lea, .def = new_vreg(false)};
+            m.has_mem = true;
+            m.m = MMem{idx, v, 1, 0};
+            idx = m.def;
+            emit(std::move(m));
+        }
+        const int64_t es = P.params[size_t(g.region)].es;
+        int64_t off = 0;
+        if (L.lb.k == Operand::K::Imm) {
+            off = L.lb.imm * g.ix.coef * es;
+            if (off < 0 || off > INT32_MAX) fail("loop lower bound offset exceeds disp32");
+        } else {
+            int t = gpr_of(L.lb);
+            if (g.ix.coef != 1) {
+                MInst m{.op = MOp::ImulI, .def = new_vreg(false), .imm = g.ix.coef};
+                m.u[0] = t;
+                t = m.def;
+                emit(std::move(m));
+            }
+            if (idx >= 0) {
+                MInst m{.op = MOp::Lea, .def = new_vreg(false)};
+                m.has_mem = true;
+                m.m = MMem{idx, t, 1, 0};
+                t = m.def;
+                emit(std::move(m));
+            }
+            idx = t;
+        }
+        const int p = new_vreg(false);
+        if (idx < 0 && off == 0) {
+            copy_into(p, region_base(g.region));
+            return p;
+        }
+        MInst m{.op = MOp::Lea, .def = p};
+        m.has_mem = true;
+        m.m = idx < 0 ? MMem{region_base(g.region), -1, 1, int32_t(off)} : scaled(region_base(g.region), idx, es, int32_t(off));
+        emit(std::move(m));
+        return p;
     }
 
     int new_loop(bool leaf, std::string name) {
@@ -4638,6 +4902,11 @@ private:
             }
             c.cursor[r] = p;
         }
+        std::set<int> dead;
+        std::vector<AffineGroup> groups = plan_affine(L, c, dead, value_uses);
+        for (AffineGroup& g : groups) g.cursor = affine_cursor(L, g);
+        for (auto& [key, a] : c.affine) a.cursor = groups[size_t(a.cursor)].cursor;
+        const std::set<int> saved_dead = std::exchange(dead_, dead);
         int ivr = -1;
         if (value_uses > 0) ivr = init_value(L.lb, Ty::U64);
         // ---- iter values (split accumulators: U partial sums, copies 1.. start at +0.0) ----
@@ -4735,6 +5004,7 @@ private:
             parallel_copy(pd, ps);
         }
         for (const auto& [r, p] : c.cursor) alu_i(0, p, int64_t(S) * U * P.params[size_t(r)].es);
+        for (const AffineGroup& g : groups) alu_i(0, g.cursor, int64_t(S) * U * g.ix.coef * P.params[size_t(g.region)].es);
         if (ivr >= 0) alu_i(0, ivr, int64_t(S) * U);
         emit(MInst{.op = MOp::Dec, .def = cnt, .rmw = true});
         jcc(Cond::NZ, lmain, tag);
@@ -4773,10 +5043,12 @@ private:
                 parallel_copy(pd, c.yields);
             }
             for (const auto& [r, p] : c.cursor) alu_i(0, p, int64_t(S) * P.params[size_t(r)].es);
+            for (const AffineGroup& g : groups) alu_i(0, g.cursor, int64_t(S) * g.ix.coef * P.params[size_t(g.region)].es);
             if (ivr >= 0) alu_i(0, ivr, int64_t(S));
             emit(MInst{.op = MOp::Dec, .def = c2, .rmw = true});
             jcc(Cond::NZ, lclean);
         }
+        dead_ = saved_dead;
         cur_loop_ = saved_loop;
         label(lexit);
         val_vreg_[size_t(L.iv)] = -1;  // the iv is not in scope after its loop
@@ -5360,6 +5632,7 @@ private:
             g[size_t(i)].each([&](int k) { clash |= col[size_t(k)] == col[size_t(i)]; });
             if (clash) return false;
         }
+        if (larger_clique(g, nodes, std::popcount(regmask))) return false;  // no coloring exists: skip the bounded search
         // Loop-invariant scalar constants and parameters fill the volatile file from the top: temporaries keep the low registers.
         std::vector<char> pinned(size_t(nv), c == 1);
         for (int i = 0; i < nv; ++i) {
@@ -5370,32 +5643,51 @@ private:
         std::reverse(regs_top.begin(), std::partition_point(regs_top.begin(), regs_top.end(), [](int r) { return r < 6; }));
         long steps = 0;
         const long step_limit = probing_ ? 10 * nv + 200 : A.spill ? 50000 : 200000;
-        auto used_of = [&](int i) {
-            uint32_t used = 0;
+        // Registers of the colored neighbours of every node, kept incrementally: a count per register and the mask of the
+        // non-zero counts; blocked[i] = used[i] | (forbid[i] & regmask) orders the search.
+        std::vector<std::array<uint16_t, 16>> taken(size_t(nv), std::array<uint16_t, 16>{});
+        std::vector<uint32_t> used(size_t(nv), 0);
+        std::vector<int> sat(size_t(nv), 0), deg(size_t(nv), 0);
+        auto mark = [&](int i, int color, bool on) {
             g[size_t(i)].each([&](int k) {
-                if (col[size_t(k)] >= 0) used |= 1u << col[size_t(k)];
+                uint16_t& n = taken[size_t(k)][size_t(color)];
+                n = uint16_t(on ? n + 1 : n - 1);
+                if (n == uint16_t(on ? 1 : 0)) {
+                    used[size_t(k)] ^= 1u << color;
+                    sat[size_t(k)] = std::popcount(used[size_t(k)] | (forbid[size_t(k)] & regmask));
+                }
             });
-            return used;
         };
+        for (int i : nodes) {
+            deg[size_t(i)] = g[size_t(i)].count();
+            sat[size_t(i)] = std::popcount(forbid[size_t(i)] & regmask);
+        }
+        for (int i : nodes) {
+            if (col[size_t(i)] >= 0) mark(i, col[size_t(i)], true);
+        }
+        std::vector<int> open;  // the uncolored nodes, in node order
+        for (int i : nodes) {
+            if (col[size_t(i)] < 0) open.push_back(i);
+        }
         std::function<bool()> solve = [&]() -> bool {
             if (++steps > step_limit) return false;
             int best = -1, best_sat = -1, best_deg = -1;
-            for (int i : nodes) {
-                if (col[size_t(i)] >= 0) continue;
-                const uint32_t used = used_of(i);
-                const int sat = std::popcount(used | (forbid[size_t(i)] & regmask)), deg = g[size_t(i)].count();
-                if (sat > best_sat || (sat == best_sat && deg > best_deg)) {
+            for (int i : open) {
+                const int d = deg[size_t(i)], n = sat[size_t(i)];
+                if (col[size_t(i)] < 0 && (n > best_sat || (n == best_sat && d > best_deg))) {
                     best = i;
-                    best_sat = sat;
-                    best_deg = deg;
+                    best_sat = n;
+                    best_deg = d;
                 }
             }
             if (best < 0) return true;
-            const uint32_t blocked = used_of(best) | forbid[size_t(best)];
+            const uint32_t blocked = used[size_t(best)] | forbid[size_t(best)];
             for (int r : pinned[size_t(best)] ? regs_top : regs) {
                 if (blocked & (1u << r)) continue;
                 col[size_t(best)] = r;
+                mark(best, r, true);
                 if (solve()) return true;
+                mark(best, r, false);
                 col[size_t(best)] = -1;
             }
             return false;
@@ -5403,6 +5695,29 @@ private:
         if (!solve()) return false;
         for (int i = 0; i < nv; ++i) phys[size_t(global_[size_t(c)][size_t(i)])] = col[size_t(find(i))];
         return true;
+    }
+
+    // A clique of more than k nodes, found greedily from every node (false: none found, which proves nothing).
+    static bool larger_clique(const std::vector<NodeSet>& g, const std::vector<int>& nodes, int k) {
+        for (int s : nodes) {
+            NodeSet cand = g[size_t(s)];
+            int n = 1;
+            for (int left = cand.count(); left > 0 && n + left > k;) {
+                int best = -1, most = -1;
+                cand.each([&](int v) {
+                    const int d = (g[size_t(v)] & cand).count();
+                    if (d > most) {
+                        best = v;
+                        most = d;
+                    }
+                });
+                cand = cand & g[size_t(best)];
+                left = most;
+                ++n;
+            }
+            if (n > k) return true;
+        }
+        return false;
     }
 
     // ---- Phase 2.2: spill-frame allocation ------------------------------------------------
@@ -6401,6 +6716,8 @@ inline void emit_function(CodeBuffer& b, const Program& P, Lowerer& L, const All
             case MOp::VLoad: a.vmovups_load(R(m.def), M(m.m)); break;
             case MOp::VLoadDQ: a.vmovdqu_load(R(m.def), M(m.m)); break;
             case MOp::VStore: a.vmovups_store(M(m.m), R(m.u[0])); break;
+            case MOp::VStoreNT: a.vmovntps_store(M(m.m), R(m.u[0])); break;
+            case MOp::SFence: a.sfence(); break;
             case MOp::VLoadSS: a.vmovss_load(R(m.def), M(m.m)); break;
             case MOp::VStoreSS: a.vmovss_store(M(m.m), R(m.u[0])); break;
             case MOp::VBcastMem: a.vbroadcastss(R(m.def), M(m.m)); break;

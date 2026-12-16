@@ -249,7 +249,7 @@ namespace arm64_detail {
 
 enum class Op : uint8_t {
     Invalid,
-    MovWide, AddSubImm, AddSubReg, LogImm, LogReg, Ubfm, Sbfm, Csel, Csinc, Nop, Prfm,
+    MovWide, AddSubImm, AddSubReg, LogImm, LogReg, Ubfm, Sbfm, Csel, Csinc, Nop, Dmb, Prfm,
     DivUS, ShiftV, MaddSub, Mulh, Rbit, Rev, Clz,
     B, Bcond, Cbz, Ret, Bl,
     LdSt, LdpStp,
@@ -415,6 +415,11 @@ inline Inst decode(uint32_t w, int64_t pc) {
         I.mnem = "nop";
         return I;
     }
+    if (w == 0xD5033ABFu) {  // the store fence of fence.store(): the one barrier of the subset, no register or memory effect
+        I.op = Op::Dmb;
+        I.mnem = "dmb ishst";
+        return I;
+    }
     if (w == 0xD65F03C0u) {
         I.op = Op::Ret;
         I.mnem = "ret";
@@ -464,7 +469,7 @@ inline Inst decode(uint32_t w, int64_t pc) {
             if (hint == 2 || hint == 3) return D.reject("hazard.privileged", hint == 2 ? "wfe" : "wfi", "wait-for-event/interrupt hint is not allowed");
             return D.reject("isa.unsupported", std::format("hint #{}", hint), "hint instruction outside the verified subset (only nop)");
         }
-        if (crn == 3) return D.reject("isa.unsupported", "barrier", "barrier / clrex outside the verified subset");
+        if (crn == 3) return D.reject("isa.unsupported", "barrier", "barrier / clrex outside the verified subset (only dmb ishst)");
         return D.reject("decode.unallocated", std::format(".word 0x{:08x}", w), "unallocated system encoding");
     }
     // ---------------------------------------------------------------- branch (register)
@@ -1933,6 +1938,7 @@ inline std::expected<uint64_t, Diagnostic> emulate_arm64(std::span<const uint8_t
         uint64_t next = pc + 4;
         switch (I.op) {
             case Op::Nop:
+            case Op::Dmb:          // one observer: every earlier store is already visible
             case Op::Prfm: break;  // prefetch hints never fault
             case Op::Ret: {
                 if (!calls.empty()) {

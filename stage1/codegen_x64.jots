@@ -1,12 +1,12 @@
-@const bytes OP_CLASS = hex(0000000000000000000000000000000000000000000000000000000000000000000000000000000000000001010101010101010101020101010101010101010101010101010101010101010101010101010103040404040404040405060708090a0b0c0d0e0f1011111111111100131300001515141414141414141414141414141414141414141414141414141414141414141414141414)
-@const bytes OP_ARITY = hex(000000000000000000000000000000000000000000000000000000000000000000000000000000000000000101010101010101010102020302020202020201010202020101010101010202020202020303030f02020404000300040101000000000000010f010000000000000000000000000000020202020202010101030100020202020003040304030102030101010101010101010101)
-@const bytes OP_RESULT = hex(00000000000000000000000000000000000000000000000000000000000000000000000000000000000000010203040506070809050f0f0f00000000000000000000000000000f0f0f0101010101010000000e050505050505050500000000000000000000000000000000000000000000000b0c000000000000000000000000050511120000000000000004040b0c0c0c0b0809040b050c)
-@const bytes OP_FLAGS = hex(0000000000000000000000000000000000000000000000000000000000000000000000000000000000000080808080808080808000004848000000000000000008090a09090101020004040404040400000000101010101010101000000000000000000020000000000000000000000000000000000000000000000000000201000000000101010101000000000000000000000000000000)
-@const bytes OP_OPERANDS = hex(0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001000000010000000100000001000000010000000100000001000000010000000100000007000000ce000000a5010000a825000021000000210000002100000021000000210000002100000001000000010000006100000061000000610000000100000001000000010000000000000000000000000000008000000080000000800000008000000080000000800000002204000021040000210400006aadb500c5000000c8000000c5200300c5140300000000000619000000000000c5140300020000000000000000000000000000000000000000000000000000000000000002000000000000000c0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000210000002100000021000000210000002100000021000000010000000100000001000000210400001a000000000000006102000061020000d7000000d800000000000000a5490000a8510900a5590000a8590a003104000019000000a5010000a55500000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000)
-@const bytes OP_TYPES = hex(0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000fe03000000000000fe03000000000000fe03000000000000fe03000000000000fe03000000000000fe03000000000000fe03000000000000fe03000000000000fe03000000000000fe03000000000000fe03000000000000fe1b0000fe1b0000fe1b0000fe1b0000fc03000000000000fc03000000000000fc03000000000000fe03000000000000fe03000000000000fe03000000000000fe03000000000000fc03000000000000fc03000000000000fc03000000000000fc03000000000000fc03000000000000fc03000000000000fc03000000000000fc030000fe030000fc030000fc030000fc030000fc03000002000000fe1b000002000000fe1b000002000000fc1b000002000000fc1b000002000000fc1b000002000000fc1b0000fe1b000000000000300000000000000030000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000007800000000000000780000000000000078000000000000007800000000000000780000000000000078000000000000007800000000000000780000000000000078000000000000007800000000000000600000000000000080010000000000200000000000000020000000000000000000020000000000000004000000000000000600000000000060000000180000006000000018000000600000001800000060000000180000006000000000000000180000000000001000000004000000100000000400000000080000000100000010000000020000001000000001000000100000000800000008000000100000000100000008000000020000001000001000000000080000000800001000000020000000001000000010000020000000)
+@const bytes OP_CLASS = hex(0000000000000000000000000000000000000000000000000000000000000000000000000000000000000001010101010101010101020101010101010101010101010101010101010101010101010101010103040404040404040405060708090a0b0c0d0e0f10111111111111001313000015151414141414141414141414141414141414141414141414141414141414141414141414141414)
+@const bytes OP_ARITY = hex(000000000000000000000000000000000000000000000000000000000000000000000000000000000000000101010101010101010102020302020202020201010202020101010101010202020202020303030f02020404000300040101000000000000010f0100000000000000000000000000000202020202020101010301000202020200030403040301020301010101010101010101010300)
+@const bytes OP_RESULT = hex(00000000000000000000000000000000000000000000000000000000000000000000000000000000000000010203040506070809050f0f0f00000000000000000000000000000f0f0f0101010101010000000e050505050505050500000000000000000000000000000000000000000000000b0c000000000000000000000000050511120000000000000004040b0c0c0c0b0809040b050c0000)
+@const bytes OP_FLAGS = hex(0000000000000000000000000000000000000000000000000000000000000000000000000000000000000080808080808080808000004848000000000000000008090a090901010200040404040404000000001010101010101010000000000000000000200000000000000000000000000000000000000000000000000002010000000001010101010000000000000000000000000000000100)
+@const bytes OP_OPERANDS = hex(0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001000000010000000100000001000000010000000100000001000000010000000100000007000000ce000000a5010000a825000021000000210000002100000021000000210000002100000001000000010000006100000061000000610000000100000001000000010000000000000000000000000000008000000080000000800000008000000080000000800000002204000021040000210400006aadb500c5000000c8000000c5200300c5140300000000000619000000000000c5140300020000000000000000000000000000000000000000000000000000000000000002000000000000000c0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000210000002100000021000000210000002100000021000000010000000100000001000000210400001a000000000000006102000061020000d7000000d800000000000000a5490000a8510900a5590000a8590a003104000019000000a5010000a55500000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000a851000000000000)
+@const bytes OP_TYPES = hex(0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000fe03000000000000fe03000000000000fe03000000000000fe03000000000000fe03000000000000fe03000000000000fe03000000000000fe03000000000000fe03000000000000fe03000000000000fe03000000000000fe1b0000fe1b0000fe1b0000fe1b0000fc03000000000000fc03000000000000fc03000000000000fe03000000000000fe03000000000000fe03000000000000fe03000000000000fc03000000000000fc03000000000000fc03000000000000fc03000000000000fc03000000000000fc03000000000000fc03000000000000fc030000fe030000fc030000fc030000fc030000fc03000002000000fe1b000002000000fe1b000002000000fc1b000002000000fc1b000002000000fc1b000002000000fc1b0000fe1b00000000000030000000000000003000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000780000000000000078000000000000007800000000000000780000000000000078000000000000007800000000000000780000000000000078000000000000007800000000000000780000000000000060000000000000008001000000000020000000000000002000000000000000000002000000000000000400000000000000060000000000006000000018000000600000001800000060000000180000006000000018000000600000000000000018000000000000100000000400000010000000040000000008000000010000001000000002000000100000000100000010000000080000000800000010000000010000000800000002000000100000100000000008000000080000100000002000000000100000001000002000000000600000000800000000000000000000)
 @const bytes TYPE_MAX = hex(ffffffffffffffff0100000000000000ff00000000000000ffff000000000000ffffffff00000000ffffffffffffffff7f00000000000000ff7f000000000000ffffff7f00000000ffffffffffffff7f)
 @const bytes CAP_NEEDS = hex(000101020408101004)
-@const bytes OP_RECIPE = hex(000000000000000000000000000000000000000000000000000000000000000000000000000000000000001e1e1e1e1e1e1e1e1e1e0014160304050607081f20090a0b0d0e0f212223101010101010111213000102030405060708000000000000000000000000000000000000000000000000002b2c2d2e2f3035646538666768696a6a706b6c6d6e6f427172737473373775767779787a)
+@const bytes OP_RECIPE = hex(000000000000000000000000000000000000000000000000000000000000000000000000000000000000001e1e1e1e1e1e1e1e1e1e0014160304050607081f20090a0b0d0e0f212223101010101010111213000102030405060708000000000000000000000000000000000000000000000000002b2c2d2e2f3035646538666768696a6a706b6c6d6e6f427172737473373775767779787a7b45)
 @const bytes TYPE_IR = hex(00010203040506070809000a0b0c0d0c0d0c0d)
 @const bytes TYPE_WIDTH = hex(40010810204040404040404040404040)
 @const bytes TYPE_MASK = hex(00000000000000000100000000000000ff00000000000000ffff000000000000ffffffff00000000ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff)
@@ -2146,7 +2146,31 @@
   }
   wave.return_void
 }
-@fn split_table(Work:region_mut<u64, 65536>, Out:region_mut<u64, 65536>, loop:u64) -> u64 {
+@fn split_room(Work:region_mut<u64, 65536>, loop:u64, times:u64) -> bool {
+  proof.stack_bound(448)
+  %t1:u64 = call.direct(nl, Work, loop)
+  %t2:u64 = bit.shr(%t1, 12)
+  %id:u64 = bit.and(%t2, 4095)
+  %k0:u64 = const.u64(0)
+  wave.while iter(%id_1 = %id, %n = %k0) -> (%id_end, %n_2) {
+    proof.terminates(max_steps = 1048576)
+    %t3:u64 = call.direct(op_at, Work, %id_1)
+    %go:bool = cmp.eq(%t3, 27)
+    wave.cond(%go)
+    %t4:u64 = call.direct(ny, Work, %id_1)
+    %t5:bool = call.direct(is_x, Work, %t4)
+    %t6:u64 = cast.zext<u64>(%t5)
+    %n_1:u64 = iadd(%n, %t6)
+    %t7:u64 = call.direct(nl, Work, %id_1)
+    %t8:u64 = bit.shr(%t7, 12)
+    %id_2:u64 = bit.and(%t8, 4095)
+    wave.yield(%id_2, %n_1)
+  }
+  %t9:u64 = imul(%n_2, times)
+  %ret:bool = cmp.lt(%t9, 13)
+  wave.return(%ret)
+}
+@fn split_table(Work:region_mut<u64, 65536>, Out:region_mut<u64, 65536>, loop:u64, times:u64) -> u64 {
   proof.stack_bound(832)
   %t1:u64 = call.direct(ny, Work, loop)
   %t2:u64 = bit.shr(%t1, 40)
@@ -2165,48 +2189,50 @@
     wave.yield(%k_1)
   }
   %t5:u64 = load.scalar<u64>(Work, 75)
-  %relaxed:bool = cmp.ne(%t5, 0)
-  %t6:u64 = call.direct(nl, Work, %pre)
-  %id:u64 = bit.and(%t6, 4095)
+  %t6:bool = cmp.ne(%t5, 0)
+  %t7:bool = call.direct(split_room, Work, loop, times)
+  %relaxed:bool = bit.and(%t6, %t7)
+  %t8:u64 = call.direct(nl, Work, %pre)
+  %id:u64 = bit.and(%t8, 4095)
   wave.while iter(%id_1 = %id, %n = %k0, %split = %k0) -> (%id_end, %n_2, %split_2) {
     proof.terminates(max_steps = 1048576)
     %go_1:bool = cmp.ne(%id_1, loop)
     wave.cond(%go_1)
     %old:u64 = call.direct(ny, Work, %id_1)
-    %t7:u64 = call.direct(split_kind, Work, loop, %end, %old)
-    %kind:u64 = select.scalar(%relaxed, %t7, %k0)
-    %t8:u64 = bit.and(%n, 31)
-    %at_1:u64 = iadd(58912, %t8)
+    %t9:u64 = call.direct(split_kind, Work, loop, %end, %old)
+    %kind:u64 = select.scalar(%relaxed, %t9, %k0)
+    %t10:u64 = bit.and(%n, 31)
+    %at_1:u64 = iadd(58912, %t10)
     call.direct(st, Out, %at_1, %old)
     %c:bool = cmp.ne(%kind, 0)
     wave.if (%c) -> (%split_1:u64, %unit_1:u64) {
-      %t9:u64 = call.direct(nx, Work, %id_1)
-      %start:u64 = call.direct(fa, %t9)
-      %t10:u64 = bit.and(%kind, 1)
-      %t11:bool = cmp.eq(%t10, 0)
+      %t11:u64 = call.direct(nx, Work, %id_1)
+      %start:u64 = call.direct(fa, %t11)
+      %t12:u64 = bit.and(%kind, 1)
+      %t13:bool = cmp.eq(%t12, 0)
       %k01:u64 = const.u64(9223372039002259456)
       %k02:u64 = const.u64(9223372036854775808)
-      %sign:u64 = select.scalar(%t11, %k01, %k02)
-      %t12:u64 = call.direct(op_at, Work, %start)
-      %t13:bool = cmp.eq(%t12, 58)
-      %t14:u64 = call.direct(ny, Work, %start)
-      %t15:bool = cmp.eq(%t14, 0)
-      %t16:bool = bit.and(%t13, %t15)
-      %sign_1:u64 = select.scalar(%t16, %k0, %sign)
-      %t17:u64 = bit.shl(%kind, 8)
-      %t18:u64 = bit.or(58, %t17)
-      %unit:u64 = call.direct(ir_node, Work, Out, %t18, %sign_1)
+      %sign:u64 = select.scalar(%t13, %k01, %k02)
+      %t14:u64 = call.direct(op_at, Work, %start)
+      %t15:bool = cmp.eq(%t14, 58)
+      %t16:u64 = call.direct(ny, Work, %start)
+      %t17:bool = cmp.eq(%t16, 0)
+      %t18:bool = bit.and(%t15, %t17)
+      %sign_1:u64 = select.scalar(%t18, %k0, %sign)
+      %t19:u64 = bit.shl(%kind, 8)
+      %t20:u64 = bit.or(58, %t19)
+      %unit:u64 = call.direct(ir_node, Work, Out, %t20, %sign_1)
       %k256:u64 = const.u64(256)
       wave.yield(%k256, %unit)
     }
     wave.else {
       wave.yield(%split, %k0)
     }
-    %at_2:u64 = iadd(58880, %t8)
+    %at_2:u64 = iadd(58880, %t10)
     call.direct(st, Out, %at_2, %unit_1)
     %n_1:u64 = iadd(%n, 1)
-    %t19:u64 = call.direct(nl, Work, %id_1)
-    %id_2:u64 = bit.and(%t19, 4095)
+    %t21:u64 = call.direct(nl, Work, %id_1)
+    %id_2:u64 = bit.and(%t21, 4095)
     wave.yield(%id_2, %n_1, %split_1)
   }
   %ret:u64 = iadd(%n_2, %split_2)
@@ -2392,7 +2418,7 @@
   %step:u64 = bit.and(%info, 65535)
   %i:u64 = call.direct(fa, %x)
   store.scalar(Work, 145, %pre)
-  %n:u64 = call.direct(split_table, Work, Out, loop)
+  %n:u64 = call.direct(split_table, Work, Out, loop, times)
   %split:bool = cmp.gt(%n, 255)
   %n_1:u64 = bit.and(%n, 255)
   %t3:u64 = cast.zext<u64>(%split)
@@ -3937,66 +3963,80 @@
   %t18:u64 = load.scalar<u64>(Work, 97)
   %t19:u64 = bit.shl(%t18, 28)
   %w:u64 = bit.or(%t17, %t19)
-  %t20:u64 = load.scalar<u64>(Work, 74)
-  %t21:bool = cmp.gt(%t20, 31)
+  %t20:bool = cmp.eq(op, 123)
+  %k49152:u64 = const.u64(49152)
+  %t21:u64 = load.scalar<u64>(Work, 74)
+  %t22:bool = cmp.gt(%t21, 31)
   %k16384:u64 = const.u64(16384)
   %k0:u64 = const.u64(0)
-  %flag:u64 = select.scalar(%t21, %k16384, %k0)
-  %t22:u64 = load.scalar<u64>(Work, 96)
-  %k:u64 = call.direct(ny, Work, %t22)
-  %t23:bool = cmp.eq(%flag, 0)
-  %t24:u64 = load.scalar<u64>(Work, 21)
-  %t25:bool = cmp.eq(%t24, 0)
-  %t26:bool = cmp.lt(%k, 8)
-  %t27:bool = bit.and(%t25, %t26)
-  %t28:u64 = load.scalar<u64>(Work, 133)
-  %t29:u64 = bit.shr(%t28, %k)
-  %t30:u64 = bit.and(%t29, 1)
-  %t31:bool = cmp.eq(%t30, 1)
-  %t32:bool = bit.and(%t27, %t31)
-  %t33:bool = bit.or(%t23, %t32)
-  call.direct(need, Work, %t33, %k5)
+  %t23:u64 = select.scalar(%t22, %k16384, %k0)
+  %flag:u64 = select.scalar(%t20, %k49152, %t23)
+  %t24:u64 = load.scalar<u64>(Work, 96)
+  %k:u64 = call.direct(ny, Work, %t24)
+  %t25:bool = cmp.eq(%flag, 0)
+  %t26:u64 = load.scalar<u64>(Work, 21)
+  %t27:bool = cmp.eq(%t26, 0)
+  %t28:bool = cmp.lt(%k, 8)
+  %t29:bool = bit.and(%t27, %t28)
+  %t30:u64 = load.scalar<u64>(Work, 133)
+  %t31:u64 = bit.shr(%t30, %k)
+  %t32:u64 = bit.and(%t31, 1)
+  %t33:bool = cmp.eq(%t32, 1)
+  %t34:bool = bit.and(%t29, %t33)
+  %t35:bool = bit.or(%t25, %t34)
+  call.direct(need, Work, %t35, %k5)
   store.scalar(Work, 179, 0)
   %c_1:bool = cmp.eq(op, 107)
-  wave.if (%c_1) -> (%r_4:u64) {
-    %t34:u64 = bit.or(%w, 20)
-    %t35:u64 = bit.or(%t34, %flag)
-    %r:u64 = call.direct(ir_load, Work, Out, %t35)
+  wave.if (%c_1) -> (%r_5:u64) {
+    %t36:u64 = bit.or(%w, 20)
+    %t37:u64 = bit.or(%t36, %flag)
+    %r:u64 = call.direct(ir_load, Work, Out, %t37)
     wave.yield(%r)
   }
   wave.else {
     %c_2:bool = cmp.eq(op, 108)
-    wave.if (%c_2) -> (%r_3:u64) {
-      %t36:u64 = bit.or(%w, 22)
-      %t37:u64 = bit.or(%t36, %flag)
-      %t38:u64 = bit.shl(%c, 40)
-      %t39:u64 = bit.or(%t37, %t38)
-      call.direct(ir_store, Work, Out, %t39)
+    wave.if (%c_2) -> (%r_4:u64) {
+      %t38:u64 = bit.or(%w, 22)
+      %t39:u64 = bit.or(%t38, %flag)
+      %t40:u64 = bit.shl(%c, 40)
+      %t41:u64 = bit.or(%t39, %t40)
+      call.direct(ir_store, Work, Out, %t41)
       wave.yield(%k0)
     }
     wave.else {
-      %c_3:bool = cmp.eq(op, 109)
-      wave.if (%c_3) -> (%r_2:u64) {
-        %t40:u64 = bit.or(%w, 67)
-        %t41:u64 = bit.shl(%c, 40)
-        %t42:u64 = bit.or(%t40, %t41)
-        %r_1:u64 = call.direct(ir_load, Work, Out, %t42)
-        wave.yield(%r_1)
-      }
-      wave.else {
-        %t43:u64 = bit.or(%w, 68)
-        %t44:u64 = bit.shl(%d, 40)
+      wave.if (%t20) -> (%r_3:u64) {
+        %t42:u64 = bit.or(%w, 22)
+        %t43:u64 = bit.or(%t42, %flag)
+        %t44:u64 = bit.shl(%c, 40)
         %t45:u64 = bit.or(%t43, %t44)
-        %t46:u64 = bit.shl(%c, 52)
-        %t47:u64 = bit.or(%t45, %t46)
-        call.direct(ir_mstore, Work, %t47)
+        call.direct(ir_store, Work, Out, %t45)
         wave.yield(%k0)
       }
-      wave.yield(%r_2)
+      wave.else {
+        %c_3:bool = cmp.eq(op, 109)
+        wave.if (%c_3) -> (%r_2:u64) {
+          %t46:u64 = bit.or(%w, 67)
+          %t47:u64 = bit.shl(%c, 40)
+          %t48:u64 = bit.or(%t46, %t47)
+          %r_1:u64 = call.direct(ir_load, Work, Out, %t48)
+          wave.yield(%r_1)
+        }
+        wave.else {
+          %t49:u64 = bit.or(%w, 68)
+          %t50:u64 = bit.shl(%d, 40)
+          %t51:u64 = bit.or(%t49, %t50)
+          %t52:u64 = bit.shl(%c, 52)
+          %t53:u64 = bit.or(%t51, %t52)
+          call.direct(ir_mstore, Work, %t53)
+          wave.yield(%k0)
+        }
+        wave.yield(%r_2)
+      }
+      wave.yield(%r_3)
     }
-    wave.yield(%r_3)
+    wave.yield(%r_4)
   }
-  wave.return(%r_4)
+  wave.return(%r_5)
 }
 @fn gen_bytes(Work:region_mut<u64, 65536>, Out:region_mut<u64, 65536>, op:u64) -> u64 {
   proof.stack_bound(960)
@@ -4124,9 +4164,9 @@
   %w:u64 = bit.or(%t12, %t13)
   %t14:u64 = load.scalar<u64>(Work, 0)
   %c_1:bool = cmp.eq(%t14, 0)
-  wave.if (%c_1) -> (%r_29:u64) {
+  wave.if (%c_1) -> (%r_30:u64) {
     %c_2:bool = cmp.eq(%op, 100)
-    wave.if (%c_2) -> (%r_28:u64) {
+    wave.if (%c_2) -> (%r_29:u64) {
       %t15:u64 = bit.or(58, %t11)
       %t16:u64 = bit.and(%t, 1)
       %t17:bool = cmp.eq(%t16, 0)
@@ -4143,7 +4183,7 @@
     }
     wave.else {
       %c_3:bool = cmp.eq(%op, 101)
-      wave.if (%c_3) -> (%r_27:u64) {
+      wave.if (%c_3) -> (%r_28:u64) {
         %t23:u64 = bit.or(58, %t11)
         %t24:u64 = bit.and(%t, 1)
         %t25:bool = cmp.eq(%t24, 0)
@@ -4160,7 +4200,7 @@
       }
       wave.else {
         %c_4:bool = cmp.eq(%op, 102)
-        wave.if (%c_4) -> (%r_26:u64) {
+        wave.if (%c_4) -> (%r_27:u64) {
           %t31:u64 = call.direct(op_at, Work, %a)
           %c_5:bool = cmp.eq(%t31, 58)
           wave.if (%c_5) -> (%r_4:u64) {
@@ -4179,7 +4219,7 @@
         }
         wave.else {
           %c_6:bool = cmp.eq(%op, 103)
-          wave.if (%c_6) -> (%r_25:u64) {
+          wave.if (%c_6) -> (%r_26:u64) {
             %t36:u64 = iadd(%type, 5)
             %t37:bool = cmp.eq(%given, %t36)
             call.direct(need, Work, %t37, %k5)
@@ -4189,7 +4229,7 @@
           }
           wave.else {
             %c_7:bool = cmp.eq(%op, 104)
-            wave.if (%c_7) -> (%r_24:u64) {
+            wave.if (%c_7) -> (%r_25:u64) {
               %t39:u64 = bit.or(6, %t13)
               %t40:u64 = call.direct(ny, Work, %b)
               %t41:u64 = isub(0, %t40)
@@ -4201,7 +4241,7 @@
             }
             wave.else {
               %c_8:bool = cmp.eq(%op, 105)
-              wave.if (%c_8) -> (%r_23:u64) {
+              wave.if (%c_8) -> (%r_24:u64) {
                 %t45:u64 = bit.or(6, %t13)
                 %t46:u64 = call.direct(ny, Work, %b)
                 %t47:u64 = isub(%t46, 1)
@@ -4213,13 +4253,13 @@
               }
               wave.else {
                 %c_9:bool = cmp.eq(%op, 106)
-                wave.if (%c_9) -> (%r_22:u64) {
+                wave.if (%c_9) -> (%r_23:u64) {
                   %r_8:u64 = call.direct(gen_mask, Work, Out, %t)
                   wave.yield(%r_8)
                 }
                 wave.else {
                   %c_10:bool = cmp.eq(%op, 111)
-                  wave.if (%c_10) -> (%r_21:u64) {
+                  wave.if (%c_10) -> (%r_22:u64) {
                     %t51:u64 = bit.or(57, %t11)
                     %t52:u64 = bit.shl(%c, 16)
                     %t53:u64 = bit.or(%t51, %t52)
@@ -4232,7 +4272,7 @@
                   }
                   wave.else {
                     %c_11:bool = cmp.eq(%op, 112)
-                    wave.if (%c_11) -> (%r_20:u64) {
+                    wave.if (%c_11) -> (%r_21:u64) {
                       %t58:u64 = iadd(%type, 3)
                       %t59:bool = cmp.eq(%given, %t58)
                       call.direct(need, Work, %t59, %k5)
@@ -4247,78 +4287,90 @@
                     }
                     wave.else {
                       %c_12:bool = cmp.eq(%op, 113)
-                      wave.if (%c_12) -> (%r_19:u64) {
+                      wave.if (%c_12) -> (%r_20:u64) {
                         %r_11:u64 = call.direct(gen_bytes, Work, Out, %op)
                         wave.yield(%r_11)
                       }
                       wave.else {
                         %c_13:bool = cmp.eq(%op, 114)
-                        wave.if (%c_13) -> (%r_18:u64) {
+                        wave.if (%c_13) -> (%r_19:u64) {
                           %r_12:u64 = call.direct(gen_bytes, Work, Out, %op)
                           wave.yield(%r_12)
                         }
                         wave.else {
-                          %t65:u64 = isub(%op, 107)
-                          %c_14:bool = cmp.lt(%t65, 4)
-                          wave.if (%c_14) -> (%r_17:u64) {
-                            %r_13:u64 = call.direct(gen_vmem, Work, Out, %op)
-                            wave.yield(%r_13)
+                          %c_14:bool = cmp.eq(%op, 69)
+                          wave.if (%c_14) -> (%r_18:u64) {
+                            %k69:u64 = const.u64(69)
+                            %k0:u64 = const.u64(0)
+                            %unused:u64 = call.direct(ir_ctl, Work, %k69, %k0)
+                            wave.yield(%k0)
                           }
                           wave.else {
-                            %t66:u64 = isub(%op, 115)
-                            %c_15:bool = cmp.lt(%t66, 8)
-                            wave.if (%c_15) -> (%r_16:u64) {
-                              %r_14:u64 = call.direct(gen_cast, Work, Out, %op, %t)
-                              wave.yield(%r_14)
+                            %t65:u64 = isub(%op, 107)
+                            %t66:bool = cmp.lt(%t65, 4)
+                            %t67:bool = cmp.eq(%op, 123)
+                            %c_15:bool = bit.or(%t66, %t67)
+                            wave.if (%c_15) -> (%r_17:u64) {
+                              %r_13:u64 = call.direct(gen_vmem, Work, Out, %op)
+                              wave.yield(%r_13)
                             }
                             wave.else {
-                              %t67:bool = cmp.ne(%op, 53)
-                              %t68:bool = cmp.ne(%op, 55)
-                              %t69:bool = bit.and(%t67, %t68)
-                              %t70:bool = cmp.ne(%op, 66)
-                              %t71:bool = bit.and(%t69, %t70)
-                              %k0:u64 = const.u64(0)
-                              %t72:u64 = select.scalar(%t71, %b, %k0)
-                              %t73:u64 = bit.shl(%t72, 28)
-                              %t74:u64 = bit.or(%w, %t73)
-                              %t75:bool = cmp.eq(%op, 56)
-                              %t76:u64 = select.scalar(%t75, %c, %k0)
-                              %t77:u64 = bit.shl(%t76, 40)
-                              %t78:u64 = bit.or(%t74, %t77)
-                              %r_15:u64 = call.direct(ir_op, Work, Out, %t78)
-                              wave.yield(%r_15)
+                              %t68:u64 = isub(%op, 115)
+                              %c_16:bool = cmp.lt(%t68, 8)
+                              wave.if (%c_16) -> (%r_16:u64) {
+                                %r_14:u64 = call.direct(gen_cast, Work, Out, %op, %t)
+                                wave.yield(%r_14)
+                              }
+                              wave.else {
+                                %t69:bool = cmp.ne(%op, 53)
+                                %t70:bool = cmp.ne(%op, 55)
+                                %t71:bool = bit.and(%t69, %t70)
+                                %t72:bool = cmp.ne(%op, 66)
+                                %t73:bool = bit.and(%t71, %t72)
+                                %k0_1:u64 = const.u64(0)
+                                %t74:u64 = select.scalar(%t73, %b, %k0_1)
+                                %t75:u64 = bit.shl(%t74, 28)
+                                %t76:u64 = bit.or(%w, %t75)
+                                %t77:bool = cmp.eq(%op, 56)
+                                %t78:u64 = select.scalar(%t77, %c, %k0_1)
+                                %t79:u64 = bit.shl(%t78, 40)
+                                %t80:u64 = bit.or(%t76, %t79)
+                                %r_15:u64 = call.direct(ir_op, Work, Out, %t80)
+                                wave.yield(%r_15)
+                              }
+                              wave.yield(%r_16)
                             }
-                            wave.yield(%r_16)
+                            wave.yield(%r_17)
                           }
-                          wave.yield(%r_17)
+                          wave.yield(%r_18)
                         }
-                        wave.yield(%r_18)
+                        wave.yield(%r_19)
                       }
-                      wave.yield(%r_19)
+                      wave.yield(%r_20)
                     }
-                    wave.yield(%r_20)
+                    wave.yield(%r_21)
                   }
-                  wave.yield(%r_21)
+                  wave.yield(%r_22)
                 }
-                wave.yield(%r_22)
+                wave.yield(%r_23)
               }
-              wave.yield(%r_23)
+              wave.yield(%r_24)
             }
-            wave.yield(%r_24)
+            wave.yield(%r_25)
           }
-          wave.yield(%r_25)
+          wave.yield(%r_26)
         }
-        wave.yield(%r_26)
+        wave.yield(%r_27)
       }
-      wave.yield(%r_27)
+      wave.yield(%r_28)
     }
-    wave.yield(%r_28)
+    wave.yield(%r_29)
   }
   wave.else {
-    %k0_1:u64 = const.u64(0)
-    wave.yield(%k0_1)
+    %k0_2:u64 = const.u64(0)
+    wave.yield(%k0_2)
   }
-  store.scalar(Work, 153, %r_29)
+  store.scalar(Work, 153, %r_30)
   wave.return_void
 }
 @fn big_step(Work:region_mut<u64, 65536>, m:u64, add:u64) -> void {
@@ -6514,7 +6566,7 @@
     %c_4:bool = bit.and(%t27, %t29)
     wave.if (%c_4) -> (%full_2:bool, %times_5:u64) {
       store.scalar(Work, 145, %pre)
-      %t30:u64 = call.direct(split_table, Work, Out, %loop)
+      %t30:u64 = call.direct(split_table, Work, Out, %loop, times)
       %split:u64 = bit.shr(%t30, 8)
       store.scalar(Work, 145, 1)
       %t31:bool = cmp.eq(%split, 0)
@@ -7053,41 +7105,44 @@
   %t25:bool = cmp.eq(%kw, 134)
   %t26:bool = bit.or(%t14, %t25)
   %t27:bool = cmp.eq(%kw, 136)
-  %stores:bool = bit.or(%t26, %t27)
-  %t28:u64 = isub(%cls, 1)
-  %t29:bool = cmp.lt(%t28, 2)
-  %t30:u64 = isub(%cls, 20)
-  %t31:bool = cmp.lt(%t30, 2)
-  %t32:bool = bit.or(%t29, %t31)
-  %t33:bool = bit.xor(%stores, 1)
-  %value:bool = bit.and(%t32, %t33)
-  %t34:u64 = isub(%cls, 3)
-  %t35:bool = cmp.lt(%t34, 2)
-  %t36:bool = cmp.eq(%cls, 0)
-  %t37:bool = bit.or(%t35, %t36)
-  %t38:bool = cmp.eq(%cls, 19)
-  %free:bool = bit.or(%t37, %t38)
-  %t39:bool = cmp.eq(%def_, %value)
-  %t40:bool = bit.or(%free, %t39)
+  %t28:bool = bit.or(%t26, %t27)
+  %t29:u64 = isub(%kw, 152)
+  %t30:bool = cmp.lt(%t29, 2)
+  %stores:bool = bit.or(%t28, %t30)
+  %t31:u64 = isub(%cls, 1)
+  %t32:bool = cmp.lt(%t31, 2)
+  %t33:u64 = isub(%cls, 20)
+  %t34:bool = cmp.lt(%t33, 2)
+  %t35:bool = bit.or(%t32, %t34)
+  %t36:bool = bit.xor(%stores, 1)
+  %value:bool = bit.and(%t35, %t36)
+  %t37:u64 = isub(%cls, 3)
+  %t38:bool = cmp.lt(%t37, 2)
+  %t39:bool = cmp.eq(%cls, 0)
+  %t40:bool = bit.or(%t38, %t39)
+  %t41:bool = cmp.eq(%cls, 19)
+  %free:bool = bit.or(%t40, %t41)
+  %t42:bool = cmp.eq(%def_, %value)
+  %t43:bool = bit.or(%free, %t42)
   %k5:u64 = const.u64(5)
-  call.direct(need, Work, %t40, %k5)
+  call.direct(need, Work, %t43, %k5)
   wave.if (%def_) {
     %k58:u64 = const.u64(58)
     call.direct(expect, Work, %k1, %k58)
     %k3:u64 = const.u64(3)
     %k61:u64 = const.u64(61)
     call.direct(expect, Work, %k3, %k61)
-    %t41:bool = cmp.eq(%type, %declared)
-    %t42:bool = call.direct(value_type, %type)
-    %t43:bool = bit.and(%t41, %t42)
-    call.direct(need, Work, %t43, %k5)
+    %t44:bool = cmp.eq(%type, %declared)
+    %t45:bool = call.direct(value_type, %type)
+    %t46:bool = bit.and(%t44, %t45)
+    call.direct(need, Work, %t46, %k5)
   }
-  %t44:u8 = const.load<u8>(OP_ARITY, %kw)
-  %t45:u64 = cast.zext<u64>(%t44)
-  %t46:bool = cmp.ne(%t45, 0)
-  %t47:bool = cmp.eq(%cls, 4)
-  %t48:bool = bit.or(%t46, %t47)
-  %c:bool = bit.or(%t48, %vector)
+  %t47:u8 = const.load<u8>(OP_ARITY, %kw)
+  %t48:u64 = cast.zext<u64>(%t47)
+  %t49:bool = cmp.ne(%t48, 0)
+  %t50:bool = cmp.eq(%cls, 4)
+  %t51:bool = bit.or(%t49, %t50)
+  %c:bool = bit.or(%t51, %vector)
   wave.if (%c) {
     call.direct(operand_list, Work, Out, %kw)
   }
@@ -7099,18 +7154,18 @@
     call.direct(op_finish, Work, Out, %cls, %kw)
   }
   wave.if (%def_) {
-    %t49:bool = cmp.ne(%cls, 3)
-    %t50:u64 = load.scalar<u64>(Work, 46)
-    %t51:u64 = bit.shl(%t50, 3)
-    %t52:u64 = iadd(4099, %t51)
-    %t53:u64 = call.direct(ld, Work, %t52)
-    %t54:bool = cmp.eq(%t53, %type)
-    %t55:bool = bit.or(%t49, %t54)
-    call.direct(need, Work, %t55, %k5)
-    %t56:u64 = call.direct(tok_val, Work, %k0)
-    %slot:u64 = call.direct(bind_var, Work, %t56, %type)
-    %t57:u64 = load.scalar<u64>(Work, 153)
-    call.direct(slot_bind, Work, %slot, %t57)
+    %t52:bool = cmp.ne(%cls, 3)
+    %t53:u64 = load.scalar<u64>(Work, 46)
+    %t54:u64 = bit.shl(%t53, 3)
+    %t55:u64 = iadd(4099, %t54)
+    %t56:u64 = call.direct(ld, Work, %t55)
+    %t57:bool = cmp.eq(%t56, %type)
+    %t58:bool = bit.or(%t52, %t57)
+    call.direct(need, Work, %t58, %k5)
+    %t59:u64 = call.direct(tok_val, Work, %k0)
+    %slot:u64 = call.direct(bind_var, Work, %t59, %type)
+    %t60:u64 = load.scalar<u64>(Work, 153)
+    call.direct(slot_bind, Work, %slot, %t60)
   }
   call.direct(line_end, Work, %cls)
   wave.return_void

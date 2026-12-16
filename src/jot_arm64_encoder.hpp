@@ -1646,6 +1646,7 @@ public:
     void rbit(unsigned rd, unsigned rn) { dp1(0xDAC00000u, "rbit", rd, rn); }
     void rev(unsigned rd, unsigned rn) { dp1(0xDAC00C00u, "rev", rd, rn); }
     void clz(unsigned rd, unsigned rn) { dp1(0xDAC01000u, "clz", rd, rn); }
+    void dmb_ishst() { b_.emit(0xD5033ABFu, "dmb ishst"); }
     void nop() { b_.emit(0xD503201Fu, "nop"); }
 
     // ---- branches -------------------------------------------------------------------------

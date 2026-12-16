@@ -153,6 +153,7 @@
 #include <string>
 #include <string_view>
 #include <tuple>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -851,6 +852,17 @@ struct UnitModel {
     std::vector<std::string> oracle_zero;              // parameters the zero-trip oracle spec(..) binds to literal 0
     size_t n_bounds = 0;                               // proof.bounds witnesses in @wave / @fn bodies
     bool phase23() const { return !arena.empty() || !borrows.empty() || !pow2.empty(); }
+    // ---- Phase 3.1: a region<T, ROWS * F> over two u64 parameters (dense matrices): the single-dimension corpora and the
+    // linear obligations of the generic Tier 1 / Tier 2 do not apply; hv::p31 discharges them over all dimensions.
+    bool phase31() const {
+        return phase22() && !phase23() && !phase24() && std::ranges::any_of(params, [&](const Param& p) {
+            const size_t at = p.region ? p.size_expr.find('*') : std::string::npos;
+            if (at == std::string::npos || p.size_expr.find('*', at + 1) != std::string::npos) return false;
+            const int a = param_index(tcb_detail::trim(std::string_view(p.size_expr).substr(0, at)));
+            const int b = param_index(tcb_detail::trim(std::string_view(p.size_expr).substr(at + 1)));
+            return a >= 0 && b >= 0 && params[size_t(a)].u64 && params[size_t(b)].u64;
+        });
+    }
     bool is_pow2_param(std::string_view n) const { return std::ranges::find(pow2, n) != pow2.end(); }
     // The Minimal TCB's own parse of the same preconditions (verify_ir, bound by preconditions() for Phase 2.3 units).
     bool tcb_contract_ok = false;
@@ -1397,7 +1409,7 @@ inline CfHead parse_cf_head(std::string_view h) {
         int depth = 0;
         for (size_t k = open; k < h.size(); ++k) {
             if (h[k] == '(') ++depth;
-            if (h[k] == ')' && --depth == 0) return split_args(h.substr(open + 1, k - open - 1), false);
+            if (h[k] == ')' && --depth == 0) return split_args(h.substr(open + 1, k - open - 1), true);  // v<8,f32> is one type
         }
         return {};
     };
@@ -4091,7 +4103,7 @@ inline void verify_tier1(const UnitModel& M, std::span<const XInst> X, TierRepor
                 if (!c) return;
                 const std::string base = c->name.substr(0, c->name.find('<'));
                 std::string val, region;
-                if (base == "store.vec" && c->args.size() >= 3) {
+                if ((base == "store.vec" || base == "store.vec_nt") && c->args.size() >= 3) {
                     region = c->args[0];
                     val = c->args[2];
                 } else if (base == "store.masked" && c->args.size() >= 4) {
@@ -4988,7 +5000,7 @@ struct Tier2 {
                                base == "enum.payload" || base == "enum.store";
         if (composite) {
             if (!field_bytes(c->name, c->args, where)) return;
-        } else if (base == "load.vec" || base == "store.vec" || base == "load.masked" || base == "store.masked") {
+        } else if (base == "load.vec" || base == "store.vec" || base == "store.vec_nt" || base == "load.masked" || base == "store.masked") {
             auto w = lt == std::string::npos ? std::nullopt : tcb_detail::parse_uint(std::string_view(c->name).substr(lt + 1, c->name.size() - lt - 2));
             if (!w || *w == 0 || *w > 64) {
                 fail(R, "tier2.access_bounds", where, std::format("'{}': vector width not stated", h));
@@ -5046,6 +5058,13 @@ struct Tier2 {
         if (lanes > 1) {
             ok &= prove_memo(s, local.assumptions, s.ule(*idx, last),
                              std::format("access {} {}[{} ..] lane offsets do not wrap  @ {}", base, region, itext, where), "tier2.access_bounds");
+        }
+        // vmovntps / vmovaps fault on a misaligned address: R itself is 32-byte aligned (req proof.align), so the index must
+        // be a multiple of 32 / sizeof(element)
+        const uint32_t es = M.params[size_t(pi)].elem_bytes;
+        if ((base == "store.vec_nt" || trim(c->args.back()) == "align=32") && es != 0 && 32 % es == 0) {
+            ok &= prove_memo(s, local.assumptions, s.eq(s.and_(*idx, c64(32 / es - 1)), c64(0)),
+                             std::format("access {} {}[{} ..] is 32-byte aligned  @ {}", base, region, itext, where), "tier2.access_alignment");
         }
         if (ok && composite) ok &= prove_field_bytes(s, local, *idx, *ext, region, base, where);
         if (ok) ++access_proven;
@@ -7470,7 +7489,15 @@ private:
                 else wr(s, x.rm, c < 0 ? GV{} : GV::C(uint64_t(c)), 8);
                 return;
             }
-            // imul / bsf / bsr / tzcnt / lzcnt / bswap: value unknown
+            if (o2 == 0xAF) {  // imul r, r/m: exact for two known factors, 0 for a zero one
+                const GV b = operand(i, s, x, true, w), a = rd(s, x.reg, w);
+                const bool known = a.k == GV::Const && b.k == GV::Const;
+                const bool zero = (a.k == GV::Const && (a.c & wmask(w)) == 0) || (b.k == GV::Const && (b.c & wmask(w)) == 0);
+                wr(s, x.reg, zero ? GV::C(0) : known ? GV::C((a.c * b.c) & wmask(w)) : GV{}, w);
+                s.f = Flags{};
+                return;
+            }
+            // bsf / bsr / tzcnt / lzcnt / bswap: value unknown
             if (x.mem) access(i, s, x.m, w / 8, false);
             const uint16_t d = gpr_defs(x);
             for (int r = 0; r < 16; ++r) {
@@ -11170,7 +11197,8 @@ struct IVal {
     enum K : uint8_t { Int, F64, Vec, Region };
     K k = Int;
     uint64_t u = 0;                  // Int / F64 bits
-    std::array<uint64_t, 4> v{};     // Vec: 4 x 64-bit lanes (v<4,f64> bits, v<4,u64>, mask<4> all-ones / zero)
+    std::array<uint64_t, 4> v{};     // Vec: 4 x 64-bit lanes (v<4,f64> bits, v<4,u64>, mask<4> all-ones / zero), or the
+                                     // 8 x 32-bit lanes of v<8,f32> / v<8,u32> / mask<8> in memory order (two per word)
     int region = -1;                 // Region: index into the region table
 };
 
@@ -11182,12 +11210,33 @@ struct RegionBuf {
     std::string elem;
 };
 
+// Statements are text: each one is parsed at its first execution only. A cache may be shared by every interpreter run
+// over the same UnitModel (the keys are its statement addresses).
+struct Split {  // the canonical partial sums of an unroll(U) loop (IrInterp::split_plan)
+    uint64_t unroll = 1;
+    std::vector<char> acc;  // per iter value: kept as `unroll` partial sums
+};
+struct ParseCache {
+    struct Entry {
+        std::optional<decltype(parse_call(std::string_view{}, true))> call;
+        std::optional<std::optional<Def>> def;
+        std::optional<CfHead> head;
+        std::optional<Split> split;
+    };
+    std::unordered_map<const Stmt*, Entry> at;
+    std::map<std::string, std::optional<ArithExpr>, std::less<>> expr;
+};
+
 class IrInterp {
 public:
-    IrInterp(const UnitModel& M, std::vector<RegionBuf>& regs) : M_(M), regs_(regs) {}
+    IrInterp(const UnitModel& M, std::vector<RegionBuf>& regs, ParseCache* cache = nullptr) : M_(M), regs_(regs), cache_(cache ? cache : &own_) {}
     std::string err;
     uint64_t steps = 0;
     CapHost* host = nullptr;  // Phase 2.4: the reference host of cap.<op>(...) / cap.watchdog_poll()
+    // Phase 3.1: interpret binary32 values in the rounding-depth algebra instead of IEEE arithmetic. A lane holds 0 for an
+    // exact zero, else 1 + the largest number of roundings on any path from an input to the value (an input is 1):
+    // fadd rounds once unless one side is an exact zero; ffma rounds its product and its sum together, once.
+    bool depth_mode = false;
 
     // Runs @wave with the unit parameters bound in signature order (regions by index into regs_).
     std::optional<IVal> run_unit(const std::vector<IVal>& args) {
@@ -11206,8 +11255,31 @@ private:
     enum class St { Normal, CondFalse, Returned, Error };
     const UnitModel& M_;
     std::vector<RegionBuf>& regs_;
+    ParseCache own_;
+    ParseCache* cache_;
     std::optional<IVal> ret_;
     std::vector<IVal> yield_;
+
+    const auto& call_of(const Stmt& s) {
+        auto& c = cache_->at[&s].call;
+        if (!c) c.emplace(parse_call(s.head, true));
+        return *c;
+    }
+    const std::optional<Def>& def_of(const Stmt& s) {
+        auto& d = cache_->at[&s].def;
+        if (!d) d.emplace(parse_def(s.head));
+        return *d;
+    }
+    const CfHead& head_of(const Stmt& s) {
+        auto& h = cache_->at[&s].head;
+        if (!h) h.emplace(parse_cf_head(s.head));
+        return *h;
+    }
+    const std::optional<ArithExpr>& expr_of(std::string_view t) {
+        auto it = cache_->expr.find(t);
+        if (it == cache_->expr.end()) it = cache_->expr.emplace(std::string(t), arith_expr(t)).first;
+        return it->second;
+    }
 
     bool bad(std::string m) {
         if (err.empty()) err = std::move(m);
@@ -11232,7 +11304,7 @@ private:
         if (auto it = F.env.find(tok); it != F.env.end()) return it->second;
         if (auto n = parse_lit(tok)) return IVal{IVal::Int, *n, {}, -1};
         if (tok == "true" || tok == "false") return IVal{IVal::Int, tok == "true" ? 1u : 0u, {}, -1};
-        if (auto e = arith_expr(tok)) {  // Phase 2.3 computed index `%i + 1`: exact u64 (mod 2^64) arithmetic
+        if (const auto& e = expr_of(tok)) {  // Phase 2.3 computed index `%i + 1`: exact u64 (mod 2^64) arithmetic
             uint64_t acc = 0;
             for (size_t t = 0; t < e->terms.size(); ++t) {
                 uint64_t prod = 1;
@@ -11277,13 +11349,125 @@ private:
         if (a != 0 && b > UINT64_MAX / a) ovf = true;
         return a * b;
     }
+    // ---- Phase 3.1: 8 x 32-bit lanes ----
+    static uint32_t lane32(const IVal& x, size_t l) { return uint32_t(x.v[l / 2] >> (32 * (l % 2))); }
+    static void put32(IVal& x, size_t l, uint32_t b) {
+        x.v[l / 2] = (x.v[l / 2] & (l % 2 ? 0xFFFFFFFFull : 0xFFFFFFFF00000000ull)) | (uint64_t(b) << (32 * (l % 2)));
+    }
+    uint32_t add32(uint32_t x, uint32_t y) const {
+        if (depth_mode) return x == 0 ? y : y == 0 ? x : std::max(x, y) + 1;
+        return uint32_t(fbits(std::bit_cast<float>(x) + std::bit_cast<float>(y)));
+    }
+    uint32_t fma32(uint32_t x, uint32_t y, uint32_t z) const {
+        if (depth_mode) return x == 0 || y == 0 ? z : std::max(x + y - 1, z) + 1;
+        return uint32_t(fbits(std::fma(std::bit_cast<float>(x), std::bit_cast<float>(y), std::bit_cast<float>(z))));
+    }
+    static float flane(const IVal& x, size_t l) { return std::bit_cast<float>(lane32(x, l)); }
+    static bool is_vec8(std::string_view t) { return t == "v<8,f32>" || t == "v<8,u32>" || t == "mask<8>"; }
+    // store.vec<W> / store.vec_nt<8> / store.masked<W>: every (active) lane in lane order
+    bool store_vec(Frame& F, const std::string& name, const std::vector<std::string>& a) {
+        const bool masked = name.starts_with("store.masked<"), nt = name == "store.vec_nt<8>";
+        const size_t lanes = name.ends_with("<8>") ? 8 : name.ends_with("<4>") ? 4 : 0;
+        if (lanes == 0 || a.size() != (nt ? 3u : 4u)) return bad(std::format("malformed {}", name));
+        RegionBuf* r = region(F, a[0]);
+        auto ix = ival(F, a[1]);
+        auto m = masked ? val(F, a[2]) : std::optional<IVal>{};
+        auto v = val(F, a[masked ? 3 : 2]);
+        if (!r || !ix || !v || (masked && !m)) return false;
+        if (v->k != IVal::Vec || r->es * lanes != 32) return bad(std::format("{} of a value / region of another width", name));
+        if (nt && *ix % 8 != 0) return bad(std::format("{}: element index {} of a 32-byte-aligned region is not a multiple of 8", name, *ix));
+        for (size_t l = 0; l < lanes; ++l) {
+            if (m && (lanes == 8 ? lane32(*m, l) >> 31 : m->v[l] >> 63) == 0) continue;
+            bool ovf = false;
+            const uint64_t off = mul_ck(*ix + l, r->es, ovf);
+            if (ovf || !wr_bytes(*r, off, r->es, lanes == 8 ? lane32(*v, l) : v->v[l])) return bad(err.empty() ? "vector store offset overflows" : err);
+        }
+        return true;
+    }
+    // Definitions over v<8,f32> / v<8,u32> / mask<8> (nullopt: not an 8-lane operation).
+    std::optional<bool> def8(const Def& d, Frame& F) {
+        const std::string& op = d.op;
+        const auto& a = d.args;
+        const bool reduce = op == "reduce.add" && d.type == "f32";
+        if (!is_vec8(d.type) && !reduce) return std::nullopt;
+        IVal r{IVal::Vec, 0, {}, -1};
+        auto put = [&] {
+            F.env[d.lhs] = r;
+            return true;
+        };
+        if (reduce && a.size() == 1) {  // the Tier 2 reduction window ((v0 + v4) + (v2 + v6)) + ((v1 + v5) + (v3 + v7))
+            auto x = val(F, a[0]);
+            if (!x || x->k != IVal::Vec) return bad("reduce.add of a non-vector");
+            std::array<uint32_t, 4> e{};
+            for (size_t l = 0; l < 4; ++l) e[l] = add32(lane32(*x, l), lane32(*x, l + 4));
+            F.env[d.lhs] = IVal{IVal::Int, add32(add32(e[0], e[2]), add32(e[1], e[3])), {}, -1};
+            return true;
+        }
+        if (op == "iota") {
+            for (size_t l = 0; l < 8; ++l) put32(r, l, uint32_t(l));
+            return put();
+        }
+        if (op == "splat" && a.size() == 1) {
+            auto x = val(F, a[0]);
+            if (!x) return false;
+            for (size_t l = 0; l < 8; ++l) put32(r, l, uint32_t(x->u));
+            return put();
+        }
+        if (op == "mask.lt_u32" && a.size() == 2) {
+            auto x = val(F, a[0]);
+            auto n = ival(F, a[1]);
+            if (!x || !n) return false;
+            for (size_t l = 0; l < 8; ++l) put32(r, l, lane32(*x, l) < *n ? 0xFFFFFFFFu : 0u);
+            return put();
+        }
+        if ((op == "load.vec" || op == "load.masked") && a.size() >= 2) {
+            RegionBuf* rb = region(F, a[0]);
+            auto ix = ival(F, a[1]);
+            const bool masked = op == "load.masked";
+            auto m = masked && a.size() == 3 ? val(F, a[2]) : std::optional<IVal>{};
+            if (!rb || !ix || (masked && !m)) return false;
+            if (rb->es != 4) return bad(std::format("{} <8> over a region of another element width", op));
+            for (size_t l = 0; l < 8; ++l) {
+                if (m && lane32(*m, l) >> 31 == 0) continue;
+                uint64_t v = 0;
+                bool ovf = false;
+                const uint64_t off = mul_ck(*ix + l, 4, ovf);
+                if (ovf || !rd_bytes(*rb, off, 4, v)) return bad(err.empty() ? "vector load offset overflows" : err);
+                put32(r, l, uint32_t(v));
+            }
+            return put();
+        }
+        if (d.type == "v<8,f32>" && (op == "fadd" || op == "fsub" || op == "fmul") && a.size() == 2) {
+            auto x = val(F, a[0]), y = val(F, a[1]);
+            if (!x || !y) return false;
+            if (depth_mode && op != "fadd") return bad(std::format("'{}' has no rounding-depth rule", op));
+            for (size_t l = 0; l < 8; ++l) {
+                const float p = flane(*x, l), q = flane(*y, l);
+                put32(r, l, op == "fadd" ? add32(lane32(*x, l), lane32(*y, l)) : uint32_t(fbits(op == "fsub" ? p - q : p * q)));
+            }
+            return put();
+        }
+        if (d.type == "v<8,f32>" && op == "ffma" && a.size() == 3) {
+            auto x = val(F, a[0]), y = val(F, a[1]), z = val(F, a[2]);
+            if (!x || !y || !z) return false;
+            for (size_t l = 0; l < 8; ++l) put32(r, l, fma32(lane32(*x, l), lane32(*y, l), lane32(*z, l)));
+            return put();
+        }
+        return bad(std::format("operation '{}' on {} is outside the interpreted subset", op, d.type));
+    }
 
     St block(const std::vector<Stmt>& body, Frame& F) {
         for (size_t j = 0; j < body.size(); ++j) {
             if (++steps > 50'000'000) return bad("interpreter step budget exhausted"), St::Error;
             const Stmt& s = body[j];
             const std::string& h = s.head;
-            if (h.starts_with("proof.")) continue;
+            if (h.starts_with('%')) {
+                const auto& d = def_of(s);
+                if (!d) return bad(std::format("statement '{}' is outside the interpreted Phase 2.2 subset", h)), St::Error;
+                if (!def(*d, F)) return St::Error;
+                continue;
+            }
+            if (h.starts_with("proof.") || h == "fence.store()") continue;
             if (h == "wave.return_void") {  // a void @fn: no value (the caller discards it)
                 ret_ = IVal{IVal::Int, 0, {}, -1};
                 return St::Returned;
@@ -11307,7 +11491,7 @@ private:
                 return St::Returned;
             }
             if (h.starts_with("wave.yield(")) {
-                auto c = parse_call(h);
+                const auto& c = call_of(s);
                 if (!c) return bad("malformed wave.yield"), St::Error;
                 yield_.clear();
                 for (const auto& a : c->args) {
@@ -11334,7 +11518,7 @@ private:
                 if (els) ++j;
                 auto c = ival(F, cond_of(h));
                 if (!c) return St::Error;
-                const CfHead ch = parse_cf_head(h);
+                const CfHead& ch = head_of(s);
                 yield_.clear();
                 const Stmt* blk = (*c & 1u) ? &s : els;
                 if (blk) {
@@ -11365,7 +11549,7 @@ private:
                     if (trunc_to(*k, bits ? bits : 64) == trunc_to(*t, bits ? bits : 64) && !arm) arm = &c;
                 }
                 if (!arm) arm = def;
-                const CfHead ch = parse_cf_head(h);
+                const CfHead& ch = head_of(s);
                 yield_.clear();
                 if (arm) {
                     const St st = block(arm->body, F);
@@ -11379,7 +11563,7 @@ private:
                 }
                 continue;
             }
-            if (auto c = parse_call(h, true); c && c->name == "struct.store_field") {  // Phase 2.3 container headers / slots
+            if (const auto& c = call_of(s); c && c->name == "struct.store_field") {  // Phase 2.3 container headers / slots
                 if (c->args.size() != 4) return bad("malformed struct.store_field"), St::Error;
                 RegionBuf* r = region(F, c->args[0]);
                 auto ix = ival(F, c->args[1]);
@@ -11398,7 +11582,7 @@ private:
                 if (ovf || !wr_bytes(*r, off, fld->size, v->u)) return bad(err.empty() ? "field store offset overflows" : err), St::Error;
                 continue;
             }
-            if (auto c = parse_call(h, true); c && (c->name == "store.scalar" || c->name.starts_with("store.scalar<"))) {
+            if (const auto& c = call_of(s); c && (c->name == "store.scalar" || c->name.starts_with("store.scalar<"))) {
                 if (c->args.size() != 3) return bad("malformed store.scalar"), St::Error;
                 RegionBuf* r = region(F, c->args[0]);
                 auto ix = ival(F, c->args[1]);
@@ -11409,7 +11593,11 @@ private:
                 if (ovf || !wr_bytes(*r, off, r->es, v->u)) return bad(err.empty() ? "store offset overflows" : err), St::Error;
                 continue;
             }
-            if (auto d = parse_def(h)) {
+            if (const auto& c = call_of(s); c && (c->name.starts_with("store.vec<") || c->name.starts_with("store.masked<") || c->name == "store.vec_nt<8>")) {
+                if (!store_vec(F, c->name, c->args)) return St::Error;
+                continue;
+            }
+            if (const auto& d = def_of(s)) {
                 if (!def(*d, F)) return St::Error;
                 continue;
             }
@@ -11419,7 +11607,7 @@ private:
     }
 
     bool loop(const Stmt& s, Frame& F) {
-        const CfHead ch = parse_cf_head(s.head);
+        const CfHead& ch = head_of(s);
         std::vector<IVal> it;
         for (const auto& [v, init] : ch.iters) {
             auto x = val(F, init);
@@ -11448,6 +11636,7 @@ private:
             if (!L) return bad("malformed wave.for");
             auto lb = ival(F, L->lb), ub = ival(F, L->ub), st = ival(F, L->step);
             if (!lb || !ub || !st || *st == 0) return bad("wave.for bounds are not evaluable");
+            if (const Split& sp = split_of(s); sp.unroll > 1) return split_loop(s, F, ch, L->iv, *lb, *ub, *st, sp, std::move(it));
             for (uint64_t i = *lb; i < *ub; i += *st) {
                 F.env[L->iv] = IVal{IVal::Int, i, {}, -1};
                 bool stop = false;
@@ -11479,6 +11668,98 @@ private:
         bind();
         if (ch.results.size() != it.size()) return bad("loop result arity != iter arity");
         for (size_t k = 0; k < it.size(); ++k) F.env[ch.results[k].first] = it[k];
+        return true;
+    }
+
+    // fp.mode(bounded_reassoc) licenses unroll(U) to keep U partial sums of a floating-point accumulator. The canonical
+    // reading, which the compilers implement: an iter value is split when its yield is fadd(acc, t) | fadd(t, acc) |
+    // ffma(a, b, acc), its only use, and U times the number of floating-point iter values is at most 12. Copy u of the
+    // unrolled body accumulates trips k == u (mod U) of the first trips - trips % U, starting from the iter value (u = 0)
+    // or +0.0; the partial sums are combined by the pairwise fadd tree and the remaining trips continue from it.
+    const Split& split_of(const Stmt& s) {
+        auto& m = cache_->at[&s].split;
+        if (!m) m.emplace(split_plan(s));
+        return *m;
+    }
+    Split split_plan(const Stmt& s) const {
+        const size_t at = s.head.find(" unroll(");
+        const size_t to = at == std::string::npos ? at : s.head.find(')', at);
+        const uint64_t U = to == std::string::npos ? 1 : parse_lit(std::string_view(s.head).substr(at + 8, to - at - 8)).value_or(1);
+        const CfHead ch = parse_cf_head(s.head);
+        Split r;
+        r.acc.assign(ch.iters.size(), 0);
+        const auto y = s.body.empty() ? std::nullopt : parse_call(s.body.back().head);
+        if (M_.fp_mode != "bounded_reassoc" || U < 2 || !y || y->name != "wave.yield" || y->args.size() != ch.iters.size()) return r;
+        size_t floats = 0;
+        for (size_t j = 0; j < ch.iters.size(); ++j) {
+            const std::string& acc = ch.iters[j].first;
+            size_t uses = 0;
+            walk(s.body, [&](const Stmt& b, size_t) {
+                for (size_t p = b.head.find(acc); p != std::string::npos; p = b.head.find(acc, p + 1)) {
+                    const char n = p + acc.size() < b.head.size() ? b.head[p + acc.size()] : ' ';
+                    if (!std::isalnum(static_cast<unsigned char>(n)) && n != '_' && n != '.') ++uses;
+                }
+            });
+            for (const Stmt& b : s.body) {
+                const auto d = parse_def(b.head);
+                if (!d || trim(d->lhs) != trim(y->args[j])) continue;
+                if (d->type != "f32" && d->type != "f64" && d->type != "v<8,f32>" && d->type != "v<4,f64>") continue;
+                ++floats;
+                const bool sum = (d->op == "fadd" && d->args.size() == 2 && (trim(d->args[0]) == acc || trim(d->args[1]) == acc)) ||
+                                 (d->op == "ffma" && d->args.size() == 3 && trim(d->args[2]) == acc);
+                r.acc[j] = sum && uses == 1;
+            }
+        }
+        if (floats * U <= 12 && std::ranges::find(r.acc, char(1)) != r.acc.end()) r.unroll = U;
+        return r;
+    }
+    IVal fp_sum(const IVal& a, const IVal& b, const std::string& t) const {
+        if (t == "f32") return IVal{IVal::Int, add32(uint32_t(a.u), uint32_t(b.u)), {}, -1};
+        if (t == "f64") return IVal{IVal::F64, dbits(bitsd(a.u) + bitsd(b.u)), {}, -1};
+        IVal r{IVal::Vec, 0, {}, -1};
+        if (t == "v<8,f32>") {
+            for (size_t l = 0; l < 8; ++l) put32(r, l, add32(lane32(a, l), lane32(b, l)));
+        } else {
+            for (size_t l = 0; l < 4; ++l) r.v[l] = dbits(bitsd(a.v[l]) + bitsd(b.v[l]));
+        }
+        return r;
+    }
+    bool split_loop(const Stmt& s, Frame& F, const CfHead& ch, const std::string& iv, uint64_t lb, uint64_t ub, uint64_t st, const Split& sp,
+                    std::vector<IVal> it) {
+        const size_t n = it.size(), U = size_t(sp.unroll);
+        std::vector<std::string> ty;
+        for (const auto& [v, init] : ch.iters) ty.push_back(type_of(F, v).empty() ? type_of(F, init) : type_of(F, v));
+        const uint64_t trips = ub > lb ? (ub - lb - 1) / st + 1 : 0;
+        std::vector<std::vector<IVal>> part(U, it);  // part[u][j]: partial sum u of the split iter value j
+        for (size_t u = 1; u < U; ++u) {
+            for (size_t j = 0; j < n; ++j) part[u][j] = IVal{it[j].k, 0, {}, -1};
+        }
+        auto once = [&](uint64_t k, size_t u) {  // one body execution; the iter values that are not split run on in `it`
+            F.env[iv] = IVal{IVal::Int, lb + k * st, {}, -1};
+            for (size_t j = 0; j < n; ++j) F.env[ch.iters[j].first] = sp.acc[j] ? part[u][j] : it[j];
+            yield_.clear();
+            if (const St x = block(s.body, F); x != St::Normal) return x == St::Error ? false : bad("a split accumulator loop leaves its body");
+            if (yield_.size() != n) return bad("a split accumulator loop yields the wrong arity");
+            for (size_t j = 0; j < n; ++j) (sp.acc[j] ? part[u][j] : it[j]) = yield_[j];
+            return true;
+        };
+        const uint64_t main = trips - trips % U;
+        for (uint64_t k = 0; k < main; ++k) {
+            if (!once(k, size_t(k % U))) return false;
+        }
+        for (size_t w = 1; trips != 0 && w < U; w *= 2) {
+            for (size_t u = 0; u + w < U; u += 2 * w) {
+                for (size_t j = 0; j < n; ++j) {
+                    if (sp.acc[j]) part[u][j] = fp_sum(part[u][j], part[u + w][j], ty[j]);
+                }
+            }
+        }
+        for (uint64_t k = main; k < trips; ++k) {
+            if (!once(k, 0)) return false;
+        }
+        yield_.clear();
+        if (ch.results.size() != n) return bad("loop result arity != iter arity");
+        for (size_t j = 0; j < n; ++j) F.env[ch.results[j].first] = sp.acc[j] ? part[0][j] : it[j];
         return true;
     }
 
@@ -11581,6 +11862,7 @@ private:
         auto puti = [&](uint64_t v) { return put(IVal{IVal::Int, trunc_to(v, bits ? bits : 64), {}, -1}); };
         const bool vec = T.starts_with("v<") || T.starts_with("mask<");
         if (op.empty()) return bad(std::format("'{}' is not a single operation", d.rhs));
+        if (const auto r8 = def8(d, F)) return *r8;
         if (op.starts_with("cap.")) {  // Phase 2.4: u64 result (cap.watchdog_poll(): bool)
             auto r = cap_op(F, std::string_view(op).substr(4), a);
             if (!r) return false;
@@ -11781,20 +12063,23 @@ private:
             a.size() == 2) {
             auto x = val(F, a[0]), y = val(F, a[1]);
             if (!x || !y) return false;
+            if (op == "fadd") return put(IVal{IVal::Int, add32(uint32_t(x->u), uint32_t(y->u)), {}, -1});
+            if (depth_mode) return bad(std::format("'{}' has no rounding-depth rule", op));
             const float p = bitsf(x->u), q = bitsf(y->u);
             // vminss / vmaxss semantics (as for binary64): the second operand is returned unless the comparison holds.
-            const float r = op == "fadd" ? p + q : op == "fsub" ? p - q : op == "fmul" ? p * q : op == "fdiv" ? p / q
+            const float r = op == "fsub" ? p - q : op == "fmul" ? p * q : op == "fdiv" ? p / q
                           : op == "fmin" ? (p < q ? p : q) : (p > q ? p : q);
             return put(IVal{IVal::Int, fbits(r), {}, -1});
         }
         if (T == "f32" && !vec && op == "ffma" && a.size() == 3) {
             auto x = val(F, a[0]), y = val(F, a[1]), z = val(F, a[2]);
             if (!x || !y || !z) return false;
-            return put(IVal{IVal::Int, fbits(std::fma(bitsf(x->u), bitsf(y->u), bitsf(z->u))), {}, -1});
+            return put(IVal{IVal::Int, fma32(uint32_t(x->u), uint32_t(y->u), uint32_t(z->u)), {}, -1});
         }
         if (T == "f32" && !vec && (op == "fabs" || op == "fneg" || op == "fsqrt") && a.size() == 1) {
             auto x = val(F, a[0]);
             if (!x) return false;
+            if (depth_mode) return bad(std::format("'{}' has no rounding-depth rule", op));
             const uint64_t u = x->u & 0xFFFFFFFFull;
             const uint64_t r = op == "fabs" ? (u & 0x7FFFFFFFull) : op == "fneg" ? (u ^ 0x80000000ull) : fbits(std::sqrt(bitsf(u)));
             return put(IVal{IVal::Int, r, {}, -1});
@@ -11924,6 +12209,9 @@ public:
     int64_t gate = -1;
     uint64_t ctx_addr = 0, wd_addr = 0;
     uint64_t gate_calls = 0, trip_step = 0;  // trip_step: emulated steps at the first tripped poll (0: never)
+    // Phase 3.1: weakly ordered vmovntps stores and the sfence that orders them before ret
+    uint64_t nt_stores = 0, sfences = 0;
+    bool nt_pending = false;
 
     bool run(std::span<const XInst> X, uint64_t ret_sentinel, uint64_t max_steps) {
         std::map<int64_t, size_t> idx;
@@ -11938,6 +12226,7 @@ public:
                 uint64_t ra = 0;
                 if (!ld(g[4], 8, ra)) return false;
                 g[4] += 8;
+                if (nt_pending) return fail(at(x) + ": ret with a non-temporal store not yet ordered by sfence");
                 if (ra == ret_sentinel) return true;
                 auto it = idx.find(int64_t(ra));
                 if (it == idx.end()) return fail(at(x) + ": ret to a non-instruction address");
@@ -12124,6 +12413,11 @@ private:
         if (x.two_byte) {
             const uint8_t o2 = x.op2;
             if (o2 == 0x1F) return true;  // nop
+            if (o2 == 0xAE && !x.mem && x.digit == 7 && x.rm == 0) {  // sfence
+                ++sfences;
+                nt_pending = false;
+                return true;
+            }
             if (o2 == 0xAF) {  // imul r, r/m
                 uint64_t b = 0;
                 if (!rm_val(x, w, b)) return false;
@@ -12454,6 +12748,41 @@ private:
                 put(x.reg, v, L);
                 return true;
             }
+            if (o == 0x2B && x.pp == 0 && x.mem) {  // vmovntps
+                if ((addr(x.m) % P) != 0) return fail("#GP: misaligned vmovntps");
+                ++nt_stores;
+                nt_pending = true;
+                return vst(addr(x.m), y[size_t(x.reg)], P);
+            }
+            if (o == 0x66 && x.pp == 1) {  // vpcmpgtd
+                Y b;
+                if (!vld(x, P, b)) return false;
+                const Y& a = y[size_t(x.vvvv)];
+                Y r{};
+                for (size_t q = 0; q < size_t(lanes); ++q) {
+                    for (int h = 0; h < 64; h += 32) {
+                        if (int32_t(uint32_t(a[q] >> h)) > int32_t(uint32_t(b[q] >> h))) r[q] |= uint64_t(0xFFFFFFFFu) << h;
+                    }
+                }
+                put(x.reg, r, L);
+                return true;
+            }
+            if (o == 0xC6 && x.pp == 0) {  // vshufps
+                Y b;
+                if (!vld(x, P, b)) return false;
+                const Y& a = y[size_t(x.vvvv)];
+                Y r{};
+                auto dw = [](const Y& s, size_t k) { return uint32_t(s[k / 2] >> (32 * (k % 2))); };
+                for (size_t c = 0; c < P / 16; ++c) {
+                    const size_t o4 = 4 * c;
+                    const uint32_t w0 = dw(a, o4 + size_t(x.imm & 3)), w1 = dw(a, o4 + size_t((x.imm >> 2) & 3));
+                    const uint32_t w2 = dw(b, o4 + size_t((x.imm >> 4) & 3)), w3 = dw(b, o4 + size_t((x.imm >> 6) & 3));
+                    r[2 * c] = w0 | uint64_t(w1) << 32;
+                    r[2 * c + 1] = w2 | uint64_t(w3) << 32;
+                }
+                put(x.reg, r, L);
+                return true;
+            }
             if ((o == 0x11 || o == 0x29) && !scalar) {
                 if (x.mem) {
                     if (o == 0x29 && (addr(x.m) % P) != 0) return fail("#GP: misaligned vmovaps / vmovapd store");
@@ -12624,6 +12953,24 @@ private:
                 }
                 return true;
             }
+            if ((o == 0x2C || o == 0x2E) && x.pp == 1 && x.mem) {  // vmaskmovps load / store: only active dword lanes touch memory
+                const uint64_t a = addr(x.m);
+                const Y m = y[size_t(x.vvvv)];
+                Y r{};
+                for (uint64_t l = 0; l < uint64_t(P) / 4; ++l) {
+                    const size_t q = size_t(l / 2), sh = size_t(32 * (l % 2));
+                    if (((m[q] >> sh) & 0x80000000u) == 0) continue;
+                    uint64_t v = (y[size_t(x.reg)][q] >> sh) & 0xFFFFFFFFull;
+                    if (o == 0x2E) {
+                        if (!st(a + 4 * l, 4, v)) return false;
+                        continue;
+                    }
+                    if (!ld(a + 4 * l, 4, v)) return false;
+                    r[q] |= v << sh;
+                }
+                if (o == 0x2C) put(x.reg, r, L);
+                return true;
+            }
             if ((o == 0xB8 || o == 0xB9) && x.pp == 1) {  // vfmadd231 pd / ps / sd / ss: dst = a * b + dst, one rounding
                 const bool sc = o == 0xB9;
                 Y b;
@@ -12738,7 +13085,7 @@ inline std::optional<uint64_t> eval_extent(const UnitModel& M, std::string_view 
 
 // A literal extent (region_mut<u8, 4097>) does not grow with the corpus dimensions, so it may exceed their allocation
 // limit; past kCorpusElems elements it trades corpus repetitions for region size (corpus_reps), keeping the work bounded.
-inline constexpr uint64_t kCorpusElems = 4096, kMaxLiteralElems = uint64_t(1) << 16;
+inline constexpr uint64_t kCorpusElems = 4096, kMaxLiteralElems = uint64_t(1) << 17;
 inline uint64_t max_corpus_elems(const Param& p) { return parse_lit(p.size_expr) ? kMaxLiteralElems : kCorpusElems; }
 inline int corpus_reps(const UnitModel& M, int reps, int floor) {
     uint64_t scale = 1;
@@ -13626,6 +13973,9 @@ inline void tier1_constants(const UnitModel& M, std::span<const XInst> X0, TierR
     };
     scan_dir(M.wave);
     for (const UnitModel::Fn& f : M.fns) scan_dir(f.dir);
+    bool mask32 = false;  // mask.lt_u32 saturates its bound at INT32_MAX before the signed lane compare
+    walk(M.wave->body, [&](const Stmt& st, size_t) { mask32 |= st.head.find("= mask.lt_u32(") != std::string::npos; });
+    if (mask32) add(uint64_t(INT32_MAX));
     std::string foreign;
     size_t checked = 0;
     for (const SpanView& sv : span_views(M, X0)) {
@@ -14062,6 +14412,8 @@ public:
     bool failed = false;
     // Phase 2.4: capability operations walked (buffer / length pairs proven inside their regions) and polls
     size_t cap_ops = 0, cap_buffers = 0, cap_buffers_proven = 0, cap_polls = 0;
+    // Phase 3.1: symbolic products, row-major accesses (row * F + col) and align=32 / non-temporal accesses proven aligned
+    size_t products = 0, row_major = 0, aligned = 0, loop_proofs = 0;
 
     void run() {
         Frame F;
@@ -14072,7 +14424,9 @@ public:
         }
         for (const Param& p : M_.params) {
             if (!p.region) continue;
-            SymRegion r{p.name, region_size(F, p.size_expr), p.elem_bytes, p.mut, p.elem};
+            SymRegion r{p.name, {}, p.elem_bytes, p.mut, p.elem, {}, {}};
+            r.size = region_size(F, p.size_expr, &r);
+            if (!r.stride.empty() && !is_stride(r.stride)) strides_.push_back(r.stride);
             regs_.push_back(std::move(r));
             SymV v;
             v.k = SymV::Reg;
@@ -14102,12 +14456,16 @@ public:
     }
 
 private:
+    struct RowCol {
+        bv::BV f, row, col;
+    };
     struct SymV {
         enum K : uint8_t { None, Bv, Reg, Vec, Mask } k = None;
-        bv::BV b;
+        bv::BV b;  // Bv: the value; Mask: the limit (lane l is active iff l < limit)
         int region = -1;
-        std::array<bv::BV, 4> lanes{};
-        std::array<bv::ALit, 4> m{};
+        size_t n = 4;  // Vec / Mask: lanes in use
+        std::array<bv::BV, 8> lanes{};
+        std::vector<RowCol> rc;  // Bv: equal to row * f + col (mod 2^64), for each listed stride f
     };
     struct SymRegion {
         std::string name;
@@ -14115,6 +14473,7 @@ private:
         uint32_t es = 8;
         bool mut = false;
         std::string elem;
+        bv::BV rows, stride;  // a region<T, ROWS * F> (both empty otherwise)
     };
     struct Frame {
         std::map<std::string, SymV, std::less<>> env;
@@ -14131,6 +14490,45 @@ private:
     std::optional<bv::ALit> last_cond_;
     int fresh_ = 0;
     std::optional<uint64_t> trip_bound_;
+    // Phase 3.1: the u64 products of two symbolic factors met so far (region extents A * B first). A product is never
+    // bit-blasted: it is an unconstrained variable, shared by every occurrence of the same two factors.
+    struct Product {
+        bv::BV x, y, p;
+    };
+    std::vector<Product> products_;
+
+    bv::BV product(const bv::BV& x, const bv::BV& y, const std::string& name) {
+        for (const Product& q : products_) {
+            if ((q.x == x && q.y == y) || (q.x == y && q.y == x)) return q.p;
+        }
+        const bv::BV p = S.var(std::format("{}#{}", name, fresh_++), 64);
+        products_.push_back(Product{x, y, p});
+        ++products;
+        return p;
+    }
+    // The u64 parameters that are the row length F of some region<T, ROWS * F>; such a region is row-major, and an index of
+    // the form  row * F + col  (tracked through imul / iadd below, modulo 2^64) lies inside it when
+    //     row < ROWS,  col + lanes <= F,  ROWS <= 2^31 and F <= 2^31:
+    // then row * F + col + lanes <= (row + 1) * F <= ROWS * F < 2^64 over the integers, so nothing wraps.
+    std::vector<bv::BV> strides_;
+    static const RowCol* row_col(const SymV& v, const bv::BV& f) {
+        for (const RowCol& q : v.rc) {
+            if (q.f == f) return &q;
+        }
+        return nullptr;
+    }
+    bool is_stride(const bv::BV& f) const { return std::ranges::find(strides_, f) != strides_.end(); }
+    // x + y: a whole row for y == F, else a column offset
+    std::vector<RowCol> row_col_sum(const SymV& x, const SymV& y) {
+        std::vector<RowCol> out;
+        for (const auto& [u, v] : {std::pair{&x, &y}, std::pair{&y, &x}}) {
+            for (const RowCol& q : u->rc) {
+                if (v->b == q.f) out.push_back(RowCol{q.f, S.add(q.row, c64(1)), q.col});
+                else if (v->rc.empty()) out.push_back(RowCol{q.f, q.row, S.add(q.col, v->b)});
+            }
+        }
+        return out;
+    }
 
     static SymV bvs(bv::BV b) {
         SymV v;
@@ -14174,10 +14572,18 @@ private:
         }
         return std::nullopt;
     }
-    bv::BV region_size(Frame& F, std::string_view e) {
+    bv::BV region_size(Frame& F, std::string_view e, SymRegion* reg) {
         if (auto n = parse_lit(e)) return c64(*n);
         auto it = F.env.find(trim(e));
         if (it != F.env.end() && it->second.k == SymV::Bv) return it->second.b;
+        if (const size_t star = e.find('*'); star != std::string_view::npos && e.find('*', star + 1) == std::string_view::npos) {
+            const auto a = F.env.find(trim(e.substr(0, star))), b = F.env.find(trim(e.substr(star + 1)));
+            if (a != F.env.end() && b != F.env.end() && a->second.k == SymV::Bv && b->second.k == SymV::Bv) {
+                reg->rows = a->second.b;
+                reg->stride = b->second.b;
+                return product(a->second.b, b->second.b, std::format("extent({})", e));
+            }
+        }
         return S.var(std::format("extent({})#{}", e, fresh_++), 64);
     }
     SymV val(Frame& F, std::string_view tok) {
@@ -14202,7 +14608,12 @@ private:
                 const bv::BV term = prod ? (*k == 1 ? *prod : S.mul_const(*prod, *k)) : c64(*k);
                 acc = e->neg[t] ? S.sub(acc, term) : S.add(acc, term);
             }
-            return bvs(acc);
+            SymV out = bvs(acc);
+            if (const auto f0 = e->terms.empty() || e->neg[0] || e->terms[0].size() != 1 ? F.env.end() : F.env.find(e->terms[0][0]);
+                f0 != F.env.end() && !f0->second.rc.empty() && e->terms.size() == 2 && e->terms[1].size() == 1 && !e->neg[1]) {
+                if (const auto k = parse_lit(e->terms[1][0])) out.rc = row_col_sum(f0->second, bvs(c64(*k)));  // %row_base + literal
+            }
+            return out;
         }
         return SymV{};
     }
@@ -14211,17 +14622,19 @@ private:
         return it == F.types.end() ? std::string{} : it->second;
     }
     SymV typed_fresh(const std::string& name, const std::string& t) { return int_bits(t) ? bvs(fresh(name, t)) : SymV{}; }
-    bool holds(bv::ALit claim) {
+    void assume_context() {
         S.clear_assumptions();
         for (bv::ALit a : path_) S.assume(a);
+    }
+    bool holds(bv::ALit claim) {
+        assume_context();
         const auto pr = S.prove(claim, "p22", 2'000'000);
         ++sat_calls;
         return pr.proven;
     }
     void oblige(bv::ALit claim, const std::string& what) {
         if (!emit_) return;
-        S.clear_assumptions();
-        for (bv::ALit a : path_) S.assume(a);
+        assume_context();
         const auto pr = S.prove(claim, what, 4'000'000);
         ++sat_calls;
         if (pr.proven) {
@@ -14261,10 +14674,57 @@ private:
         }
         bv::ALit c = S.ult(*i, r->size);
         if (lanes > 1) c = S.g.and_(c, S.uge(S.sub(r->size, *i), c64(lanes)));
+        const SymV iv = val(F, itok);
+        if (const RowCol* q = r->stride.empty() ? nullptr : row_col(iv, r->stride)) {
+            c = S.g.and_(rows_fit(*r, *q), S.g.and_(S.ult(q->col, r->stride), S.uge(S.sub(r->stride, q->col), c64(lanes))));
+            ++row_major;
+        }
         const size_t before = proven;
         const bool emitting = emit_;
         oblige(c, std::format("'{}': {} + {} <= |{}|", head, itok, lanes, r->name));
         if (emitting) log.push_back(AccessLog{head, r->name, std::string(trim(itok)), store, proven > before});
+    }
+
+    // ROWS and F are small enough for ROWS * F not to wrap, and the row exists
+    bv::ALit rows_fit(const SymRegion& r, const RowCol& q) {
+        const bv::BV lim = c64(uint64_t(1) << 31);
+        return S.g.and_(S.ult(q.row, r.rows), S.g.and_(S.ule(r.rows, lim), S.ule(r.stride, lim)));
+    }
+    // Phase 3.1: a masked access touches exactly the active lanes
+    void masked_access(Frame& F, const std::string& head, std::string_view rtok, std::string_view itok, std::string_view mtok, bool store) {
+        SymRegion* r = region(F, rtok);
+        auto base = idx(F, itok);
+        const SymV m = val(F, mtok);
+        ++accesses;
+        if (!r || !base || m.k != SymV::Mask || (store && !r->mut)) {
+            if (emit_) {
+                failed = true;
+                fail(R_, "tier2.p22_bounds", head, std::format("masked {} over an untracked region / base / mask", store ? "store" : "load"));
+            }
+            return;
+        }
+        const SymV bv0 = val(F, itok);
+        const RowCol* q = r->stride.empty() ? nullptr : row_col(bv0, r->stride);
+        row_major += q != nullptr;
+        // the lanes l < min(limit, lanes) are active: an empty mask, or limit' = min(limit, lanes) elements that fit
+        const bv::BV from = q ? q->col : *base, len = q ? r->stride : r->size;
+        const bv::BV n = S.ite(S.ult(m.b, c64(m.n)), m.b, c64(m.n));
+        bv::ALit in = S.g.and_(S.ult(from, len), S.uge(S.sub(len, from), n));
+        if (q) in = S.g.and_(in, rows_fit(*r, *q));
+        oblige(S.g.or_(S.eq(m.b, c64(0)), in), std::format("'{}': every active lane inside |{}|", head, r->name));
+    }
+    // An align=32 claim / vmovntps on R[i ..]: R is 32-byte aligned (req proof.align, checked by the compiler and the Minimal
+    // TCB), so i * sizeof(element) == 0 (mod 32) is what remains.
+    void aligned_access(Frame& F, const std::string& head, std::string_view rtok, std::string_view itok) {
+        SymRegion* r = region(F, rtok);
+        auto i = idx(F, itok);
+        if (!r || !i || r->es == 0 || 32 % r->es != 0) return;  // reported by access()
+        const size_t before = proven;
+        oblige(S.eq(S.and_(*i, c64(32 / r->es - 1)), c64(0)), std::format("'{}': {} * {} == 0 (mod 32)", head, itok, r->es));
+        aligned += proven > before;
+    }
+    static size_t lane_count(std::string_view head) {  // <8> / <4> of the vector operation
+        return head.find("<8>(") != std::string_view::npos || head.find("<8,") != std::string_view::npos ? 8 : 4;
     }
 
     // Returns false when the block ended in wave.return.
@@ -14374,6 +14834,15 @@ private:
                 access(F, h, c->args[0], c->args[1], 1, true);
                 continue;
             }
+            if (auto c = parse_call(h, true); c && (c->name.starts_with("store.vec<") || c->name == "store.vec_nt<8>") && c->args.size() >= 3) {
+                access(F, h, c->args[0], c->args[1], lane_count(h), true);
+                if (c->name == "store.vec_nt<8>" || trim(c->args.back()) == "align=32") aligned_access(F, h, c->args[0], c->args[1]);
+                continue;
+            }
+            if (auto c = parse_call(h, true); c && c->name.starts_with("store.masked<") && c->args.size() == 4) {
+                masked_access(F, h, c->args[0], c->args[1], c->args[2], true);
+                continue;
+            }
             if (h.starts_with("cap.")) {  // Phase 2.4 statement form (result discarded)
                 if (auto c = parse_call(h)) cap_io(F, h, std::string_view(c->name).substr(4), c->args);
                 continue;
@@ -14408,12 +14877,64 @@ private:
             F.env[L->iv] = bvs(iv);
         }
         for (const auto& [v, init] : ch.iters) F.env[v] = typed_fresh(v, ty(F, init));
+        if (L && !strides_.empty() && emit_) loop_witnesses(s, *L, F);
         block(s.body, F, true);
         path_.resize(mark);
         for (size_t k = 0; k < ch.results.size(); ++k) {
             const std::string t = k < ch.iters.size() ? ty(F, ch.iters[k].second) : std::string{};
             F.env[ch.results[k].first] = typed_fresh(ch.results[k].first, t);
         }
+    }
+
+    // Phase 3.1 (units over a region<T, ROWS * F>): the loop's own witnesses, proven under its path condition.
+    //   proof.terminates(steps = E)      the trip count ceil((ub - lb) / step) <= E for every input
+    //   proof.affine_bounds(X < Y)       at the top of the body
+    SymV witness_value(Frame& F, std::string_view e) {
+        e = trim(e);
+        const size_t at = e.find_first_of("*/");
+        if (at == std::string_view::npos || e.find_first_of("+-") != std::string_view::npos) return val(F, e);
+        if (e.find_first_of("*/", at + 1) != std::string_view::npos) return SymV{};
+        const SymV x = val(F, e.substr(0, at)), y = val(F, e.substr(at + 1));
+        const auto k = parse_lit(trim(e.substr(at + 1)));
+        if (x.k != SymV::Bv || y.k != SymV::Bv) return SymV{};
+        if (e[at] == '*') return bvs(k ? S.mul_const(x.b, *k) : product(x.b, y.b, std::string(e)));
+        return k && std::has_single_bit(*k) ? bvs(S.lshr(x.b, size_t(std::countr_zero(*k)))) : SymV{};
+    }
+    void loop_witnesses(const Stmt& s, const LoopHdr& L, Frame& F) {
+        const auto unknown = [&](const std::string& h, const char* why) {
+            failed = true;
+            fail(R_, "tier2.p31_witness", h, why);
+        };
+        size_t ranks = 0;
+        for (const Stmt& b : s.body) {
+            const std::string& h = b.head;
+            const auto c = h.starts_with("proof.") ? parse_call(h) : std::nullopt;
+            if (!c) continue;
+            if (c->name == "proof.terminates" && c->args.size() == 1 && trim(c->args[0]).starts_with("steps = ")) {
+                const SymV lb = val(F, L.lb), ub = val(F, L.ub), e = witness_value(F, trim(c->args[0]).substr(8));
+                const auto st = parse_lit(L.step);
+                if (lb.k != SymV::Bv || ub.k != SymV::Bv || e.k != SymV::Bv || !st || !std::has_single_bit(*st)) {
+                    unknown(h, "the loop range or the step count is outside the tracked fragment");
+                    continue;
+                }
+                const bv::BV last = S.lshr(S.sub(S.sub(ub.b, lb.b), c64(1)), size_t(std::countr_zero(*st)));  // trips - 1, when lb < ub
+                oblige(S.implies(S.ult(lb.b, ub.b), S.ult(last, e.b)), std::format("'{}': trip count of {}", h, trim(L.iv)));
+                ++ranks;
+                ++loop_proofs;
+            }
+            if (c->name == "proof.affine_bounds" && h.find('<') != std::string::npos) {
+                const std::string_view all = std::string_view(h).substr(20, h.size() - 21);
+                const size_t lt = all.rfind('<');
+                const SymV lo = witness_value(F, all.substr(0, lt)), hi = witness_value(F, all.substr(lt + 1));
+                if (lo.k != SymV::Bv || hi.k != SymV::Bv) {
+                    unknown(h, "a side of the witness is outside the tracked fragment");
+                    continue;
+                }
+                oblige(S.ult(lo.b, hi.b), std::format("'{}'", h));
+                ++loop_proofs;
+            }
+        }
+        if (ranks != 1) unknown(s.head, "the loop needs exactly one proof.terminates(steps = E)");
     }
 
     void loop_while(const Stmt& s, Frame& F) {
@@ -14689,11 +15210,21 @@ private:
             auto x = B(0), y = B(1);
             if (!x || !y) return put(typed_fresh(d.lhs, T));
             putb(op == "iadd" ? S.add(*x, *y) : op == "isub" ? S.sub(*x, *y) : op == "bit.xor" ? S.xor_(*x, *y) : op == "bit.or" ? S.or_(*x, *y) : S.and_(*x, *y));
+            if (op == "iadd" && T == "u64" && !strides_.empty()) F.env[d.lhs].rc = row_col_sum(val(F, a[0]), val(F, a[1]));
             return;
         }
         if (op == "imul" && a.size() == 2 && int_bits(T)) {  // by a literal: exact (mod 2^64) ; otherwise unconstrained
             const auto k0 = parse_lit(a[0]), k1 = parse_lit(a[1]);
             auto x = k1 ? B(0) : k0 ? B(1) : std::nullopt;
+            if (!x && !k0 && !k1 && T == "u64" && !products_.empty()) {  // Phase 3.1: a row offset of a region<T, A * B>
+                const auto p = B(0), q = B(1);
+                if (p && q) {
+                    putb(product(*p, *q, d.lhs));
+                    if (is_stride(*q)) F.env[d.lhs].rc.push_back(RowCol{*q, *p, c64(0)});
+                    if (is_stride(*p)) F.env[d.lhs].rc.push_back(RowCol{*p, *q, c64(0)});
+                    return;
+                }
+            }
             if (!x) return put(typed_fresh(d.lhs, T));
             putb(S.mul_const(*x, k1 ? *k1 : *k0));
             return;
@@ -14746,17 +15277,23 @@ private:
         if (op == "iota") {
             SymV v;
             v.k = SymV::Vec;
-            for (size_t l = 0; l < 4; ++l) v.lanes[l] = c64(l);
+            v.n = T.starts_with("v<8,") ? 8 : 4;
+            for (size_t l = 0; l < v.n; ++l) v.lanes[l] = c64(l);
             put(v);
             return;
         }
-        if (op == "mask.lt_u64" && a.size() == 2) {
+        if ((op == "mask.lt_u64" || op == "mask.lt_u32") && a.size() == 2) {
             SymV io = val(F, a[0]);
             auto r = B(1);
             if (io.k != SymV::Vec || !r) return put(SymV{});
             SymV m;
             m.k = SymV::Mask;
-            for (size_t l = 0; l < 4; ++l) m.m[l] = S.ult(io.lanes[l], *r);
+            m.n = io.n;
+            const bv::BV lim = op == "mask.lt_u32" ? extend(S.extract(*r, 0, 32), false) : *r;  // the low 32 bits are compared
+            for (size_t l = 0; l < m.n; ++l) {
+                if (io.lanes[l] != c64(l)) return put(SymV{});
+            }
+            m.b = lim;  // lane l is active iff l < lim
             put(m);
             return;
         }
@@ -14784,26 +15321,13 @@ private:
             return;
         }
         if (op == "load.vec" && a.size() >= 2) {
-            access(F, head, a[0], a[1], 4, false);
+            access(F, head, a[0], a[1], lane_count(T), false);
+            if (trim(a.back()) == "align=32") aligned_access(F, head, a[0], a[1]);
             put(SymV{});
             return;
         }
         if (op == "load.masked" && a.size() == 3) {
-            SymRegion* r = region(F, a[0]);
-            auto base = B(1);
-            SymV m = val(F, a[2]);
-            ++accesses;
-            if (!r || !base || m.k != SymV::Mask) {
-                if (emit_) {
-                    failed = true;
-                    fail(R_, "tier2.p22_bounds", head, "masked load over an untracked region / base / mask");
-                }
-            } else {
-                for (size_t l = 0; l < 4; ++l) {
-                    const bv::BV e = S.add(*base, c64(l));
-                    oblige(S.implies(m.m[l], S.g.and_(S.ult(e, r->size), S.uge(e, *base))), std::format("'{}': active lane {} inside |{}|", head, l, r->name));
-                }
-            }
+            masked_access(F, head, a[0], a[1], a[2], false);
             put(SymV{});
             return;
         }
@@ -14835,6 +15359,15 @@ private:
             yield_ = saved_y;
             put(r.k == SymV::Bv ? bvs(canon(r.b, T)) : typed_fresh(d.lhs, T));
             return;
+        }
+        if (op == "udiv.checked" && a.size() == 3 && T == "u64" && !strides_.empty()) {  // q = x / k <= x >> floor(log2 k)
+            auto x = B(0);
+            const auto k = parse_lit(a[1]);
+            if (x && k && *k) {
+                const bv::BV q = fresh(d.lhs, T);
+                path_.push_back(S.ule(q, S.lshr(*x, size_t(std::bit_width(*k) - 1))));
+                return put(bvs(q));
+            }
         }
         put(typed_fresh(d.lhs, T));  // imul / checked division / fp: an unconstrained value of the right width
     }
@@ -15651,7 +16184,7 @@ inline bool mem_read_op(std::string_view op) {
 // Elements read from the index on: 32 for the byte-mask ops, 1 otherwise (a proof.bounds witness covers the last one).
 inline int64_t op_span(std::string_view op) { return op == "byte.ascii_mask32" || op == "byte.eq_mask32" ? 32 : 1; }
 inline bool mem_write_op(std::string_view op) {
-    return op == "store.scalar" || op == "store.vec" || op == "store.masked" || op == "struct.store_field" || op == "enum.store";
+    return op == "store.scalar" || op == "store.vec" || op == "store.vec_nt" || op == "store.masked" || op == "struct.store_field" || op == "enum.store";
 }
 inline std::string op_base(std::string_view name) { return std::string(name.substr(0, name.find('<'))); }
 
@@ -15841,10 +16374,10 @@ struct IRun {
     uint64_t ret = 0, steps = 0;
     std::vector<RegionBuf> regs;
 };
-inline IRun run_ir(const UnitModel& M, const Inputs& in, CapHost* host = nullptr) {
+inline IRun run_ir(const UnitModel& M, const Inputs& in, CapHost* host = nullptr, p22::ParseCache* cache = nullptr) {
     IRun out;
     out.regs = in.regs;
-    IrInterp I(M, out.regs);
+    IrInterp I(M, out.regs, cache);
     I.host = host;
     std::vector<IVal> args;
     for (size_t pi = 0; pi < M.params.size(); ++pi) {
@@ -18906,6 +19439,392 @@ inline void tier2(const UnitModel& M, TierReport& R) {
 // =====================================================================================
 // Public entry points
 // =====================================================================================
+// =====================================================================================
+// Phase 3.1: dense linear algebra units (region<T, ROWS * F> over several u64 dimensions)
+// =====================================================================================
+// Units such as kernels/gemm_f32.jots and kernels/gemv_f32.jots. The generic Tier 1 / Tier 2 reason about one trip-count
+// dimension and linear extents; here
+//   Tier 1  the @axiom ensures is one of the canonical matrix contracts below (anything else is rejected), the machine code
+//           equals the @wave semantics bit for bit on every dimension class (0, 1, odd, tile, cache-block boundaries), and
+//           on the same runs the contract itself holds: exact on small integers (every product summed exactly once), the
+//           Higham bound against a binary64 reference on random data, and a rounding depth of at most the stated n
+//   Tier 2  SymWalk: every access (row-major lemma), alignment claim, trip-count and affine witness for all inputs
+//   Tier 3  the generic CFG / ranking / zero-trip obligations plus every combination of empty dimensions, and independence
+//           of the result from the initial contents of every written region
+namespace hv {
+namespace p31 {
+using p22::RegionBuf;
+using p22::Rng;
+using p23::Inputs;
+
+struct Contract {
+    enum K : uint8_t { None, Gemv, Gemm } k = None;
+    std::array<int, 3> dim{-1, -1, -1};      // parameter indices of M, N, K (Gemv: M, N)
+    std::array<int, 4> reg{-1, -1, -1, -1};  // A, B | X, C | Y, scratch
+    std::string gamma;                       // n of gamma_f32(n)
+};
+
+inline bool sized(const Param& p, std::string_view extent) {
+    return p.region && p.elem == "f32" && p22::norm_ws(p.size_expr) == p22::norm_ws(extent);
+}
+
+// The canonical contracts, up to the names of the parameters:
+//   Gemv  (M, N, A: M*N, X: N, Y: M)                 |Y'[r] - sum_k A[r*N+k] X[k]| <= gamma_f32(n) sum_k |A[r*N+k] X[k]|
+//   Gemm  (M, N, K, A: M*K, B: K*N, C: M*N[, Pack])  |C'[i*N+j] - sum_k A[i*K+k] B[k*N+j]| <= gamma_f32(n) sum_k |..|
+// plus writes(<every region_mut>). n is `<inner dimension> + c` or `ceil_div(<inner dimension>, d) + c`.
+inline Contract contract(const UnitModel& M, std::string& why) {
+    Contract C;
+    std::vector<int> u, rg;
+    std::string muts;
+    for (size_t i = 0; i < M.params.size(); ++i) {
+        const Param& p = M.params[i];
+        if (p.region) {
+            rg.push_back(int(i));
+            if (p.mut) muts += (muts.empty() ? "" : ", ") + p.name;
+        } else if (p.u64) {
+            u.push_back(int(i));
+        } else {
+            why = std::format("parameter {} is neither a u64 dimension nor a region", p.name);
+            return C;
+        }
+    }
+    const auto P = [&](int i) -> const Param& { return M.params[size_t(i)]; };
+    std::string inner, head, sum;
+    if (u.size() == 2 && rg.size() == 3) {
+        const std::string &m = P(u[0]).name, &n = P(u[1]).name, &A = P(rg[0]).name, &X = P(rg[1]).name, &Y = P(rg[2]).name;
+        if (!sized(P(rg[0]), m + "*" + n) || !sized(P(rg[1]), n) || !sized(P(rg[2]), m) || P(rg[0]).mut || P(rg[1]).mut || !P(rg[2]).mut) {
+            why = "the regions are not A: M*N, X: N, Y: region_mut M over f32";
+            return C;
+        }
+        C.k = Contract::Gemv;
+        inner = n;
+        sum = std::format("real({}[r*{}+k]) * real({}[k])", A, n, X);
+        head = std::format("forall(r in 0..{}: abs(real({}'[r]) - sum_real(k in 0..{}: {})) <= gamma_f32(", m, Y, n, sum);
+    } else if (u.size() == 3 && (rg.size() == 3 || rg.size() == 4)) {
+        const std::string &m = P(u[0]).name, &n = P(u[1]).name, &k = P(u[2]).name;
+        const std::string &A = P(rg[0]).name, &B = P(rg[1]).name, &O = P(rg[2]).name;
+        if (!sized(P(rg[0]), m + "*" + k) || !sized(P(rg[1]), k + "*" + n) || !sized(P(rg[2]), m + "*" + n) || P(rg[0]).mut || P(rg[1]).mut ||
+            !P(rg[2]).mut || (rg.size() == 4 && (!P(rg[3]).mut || !p22::parse_lit(P(rg[3]).size_expr)))) {
+            why = "the regions are not A: M*K, B: K*N, C: region_mut M*N [, a region_mut scratch of constant size] over f32";
+            return C;
+        }
+        C.k = Contract::Gemm;
+        inner = k;
+        sum = std::format("real({}[i*{}+k]) * real({}[k*{}+j])", A, k, B, n);
+        head = std::format("forall(i in 0..{}, j in 0..{}: abs(real({}'[i*{}+j]) - sum_real(k in 0..{}: {})) <= gamma_f32(", m, n, O, n, k, sum);
+    } else {
+        why = "the signature is not a matrix-vector or matrix-matrix product";
+        return C;
+    }
+    for (size_t i = 0; i < u.size(); ++i) C.dim[i] = u[i];
+    for (size_t i = 0; i < rg.size(); ++i) C.reg[i] = rg[i];
+    const std::string h = p22::norm_ws(head), t = p22::norm_ws(std::format(") * sum_real(k in 0..{}: abs({})))", inner, sum));
+    const std::string w = p22::norm_ws(std::format("writes({})", muts));
+    size_t bounds = 0, writes = 0;
+    for (const std::string& e0 : M.ensures) {
+        const std::string e = p22::norm_ws(e0);
+        if (e == w) {
+            ++writes;
+        } else if (e.size() > h.size() + t.size() && e.starts_with(h) && e.ends_with(t)) {
+            C.gamma = e.substr(h.size(), e.size() - h.size() - t.size());
+            ++bounds;
+        } else if (why.empty()) {
+            why = std::format("ensures '{}' is not part of the canonical contract '{}<n>{}' / '{}'", e0, h, t, w);
+        }
+    }
+    if (why.empty() && (bounds != 1 || writes != 1)) why = std::format("the contract needs exactly '{}<n>{}' and '{}'", h, t, w);
+    const auto g = parse_ex(C.gamma);
+    const auto num = [](const Ex& e) { return e.k == Ex::K::Num; };
+    const auto dim = [&](const Ex& e) { return e.k == Ex::K::Sym && e.name == inner; };
+    const bool shape = g && g->k == Ex::K::Bin && g->name == "+" && num(g->kids[1]) &&
+                       (dim(g->kids[0]) || (g->kids[0].k == Ex::K::Call && g->kids[0].name == "ceil_div" && g->kids[0].kids.size() == 2 &&
+                                            dim(g->kids[0].kids[0]) && num(g->kids[0].kids[1]) && g->kids[0].kids[1].num != 0));
+    if (why.empty() && !shape) why = std::format("gamma_f32({}): n must be {} + c or ceil_div({}, d) + c", C.gamma, inner, inner);
+    if (why.empty()) {
+        const auto cap = p22::size_bound_of(M, inner);
+        IntEnv env;
+        env[inner] = int64_t(std::min<uint64_t>(cap.value_or(UINT64_MAX), uint64_t(1) << 40));
+        const auto top = eval_int(*g, env);
+        if (!top || *top >= (int64_t(1) << 24)) {
+            why = std::format("gamma_f32({}) is undefined (n * 2^-24 >= 1) at the req proof.size bound of {}", C.gamma, inner);
+        }
+    }
+    if (!why.empty()) C.k = Contract::None;
+    return C;
+}
+
+inline std::string dims_text(const UnitModel& M, const Inputs& in) {
+    std::string t;
+    for (size_t i = 0; i < M.params.size(); ++i) {
+        if (!M.params[i].region) t += std::format("{}{} = {}", t.empty() ? "" : ", ", M.params[i].name, in.argv[i]);
+    }
+    return t;
+}
+inline bool shape(const UnitModel& M, const std::vector<uint64_t>& dims, Inputs& in, std::string& why) {
+    in.argv.assign(M.params.size(), 0);
+    size_t d = 0;
+    for (size_t i = 0; i < M.params.size(); ++i) {
+        if (!M.params[i].region) in.argv[i] = d < dims.size() ? dims[d++] : 0;
+    }
+    return p23::shape_regions(M, in, why, uint64_t(1) << 20);
+}
+inline uint32_t u32_at(const std::vector<uint8_t>& b, uint64_t i) {
+    uint32_t v = 0;
+    std::memcpy(&v, b.data() + 4 * i, 4);
+    return v;
+}
+inline float f32_at(const std::vector<uint8_t>& b, uint64_t i) { return std::bit_cast<float>(u32_at(b, i)); }
+
+enum class Fill : uint8_t { Float, Integer, Special, Depth };
+inline void fill(const UnitModel& M, Inputs& in, Fill f, Rng& g) {
+    static constexpr uint32_t kSpecial[] = {0x80000000u, 0x7F800000u, 0xFF800000u, 0x7FC00000u, 0x7F7FFFFFu, 0x00000001u, 0x3F800000u, 0xBF800000u};
+    for (size_t pi = 0; pi < M.params.size(); ++pi) {
+        if (in.region_of[pi] < 0) continue;
+        RegionBuf& r = in.regs[size_t(in.region_of[pi])];
+        const bool input = !M.params[pi].mut;
+        for (size_t i = 0; i + 4 <= r.bytes.size(); i += 4) {
+            uint32_t v = uint32_t(g.next() >> 16);  // region_mut: arbitrary old contents
+            if (f == Fill::Depth) v = input ? 1u : uint32_t(1) << 30;
+            else if (input && f == Fill::Integer) v = std::bit_cast<uint32_t>(float(int32_t(v % 31) - 15));
+            else if (input && f == Fill::Special && v % 4) v = kSpecial[(v >> 8) % std::size(kSpecial)];
+            else if (input) v = std::bit_cast<uint32_t>(float(int32_t(v % 2000001) - 1000000) * 0x1p-17f);
+            std::memcpy(r.bytes.data() + i, &v, 4);
+        }
+    }
+}
+// `nan_ok`: the payload and sign of a NaN depend on the operand order of the hardware, which the contract leaves open.
+inline std::string differs(const p23::IRun& I, const p23::MRun& X, bool nan_ok) {
+    const auto nan = [](uint32_t v) { return (v & 0x7FFFFFFFu) > 0x7F800000u; };
+    for (size_t k = 0; k < I.regs.size(); ++k) {
+        const auto &a = I.regs[k].bytes, &b = X.bytes[k];
+        if (a == b) continue;
+        for (size_t i = 0; 4 * i + 4 <= a.size(); ++i) {
+            const uint32_t x = u32_at(a, i), y = u32_at(b, i);
+            if (x != y && !(nan_ok && nan(x) && nan(y))) return std::format("{}[{}]: machine 0x{:08x}, @wave 0x{:08x}", I.regs[k].name, i, y, x);
+        }
+    }
+    return {};
+}
+// Visits every result element with its terms: f(element, sum of products, sum of |products|), both in binary64.
+template <class F>
+inline void products(const Contract& C, const Inputs& in, F f) {
+    const auto reg = [&](size_t i) -> const std::vector<uint8_t>& { return in.regs[size_t(in.region_of[size_t(C.reg[i])])].bytes; };
+    const auto d = [&](size_t i) { return in.argv[size_t(C.dim[i])]; };
+    const bool gemm = C.k == Contract::Gemm;
+    const uint64_t m = d(0), n = gemm ? d(1) : 1, k = gemm ? d(2) : d(1);
+    const auto &A = reg(0), &B = reg(1);
+    for (uint64_t i = 0; i < m; ++i) {
+        for (uint64_t j = 0; j < n; ++j) {
+            double s = 0, a = 0;
+            for (uint64_t q = 0; q < k; ++q) {
+                const double t = double(f32_at(A, i * k + q)) * double(f32_at(B, q * n + j));
+                s += t;
+                a += std::fabs(t);
+            }
+            f(i * n + j, s, a);
+        }
+    }
+}
+
+// Dimension classes: every combination of the small sizes around the vector / tile widths, then the cache-block boundaries.
+inline std::vector<std::vector<uint64_t>> corpus(const Contract& C) {
+    std::vector<std::vector<uint64_t>> out;
+    if (C.k == Contract::Gemm) {
+        for (uint64_t m : {0, 1, 2, 5, 6, 7, 13}) {
+            for (uint64_t n : {0, 1, 7, 8, 9, 16, 17}) {
+                for (uint64_t k : {0, 1, 2, 3, 8}) out.push_back({m, n, k});
+            }
+        }
+        static constexpr uint64_t kBlocks[][3] = {{3, 31, 33},  {12, 32, 16}, {71, 5, 4},  {72, 16, 3},  {73, 17, 5},  {79, 3, 2},
+                                                  {145, 2, 3},  {6, 16, 255}, {5, 9, 256}, {7, 17, 257}, {1, 1, 513},  {2, 255, 2},
+                                                  {3, 256, 3},  {7, 257, 2},  {1, 513, 1}, {73, 3, 257}, {2, 259, 258}};
+        for (const auto& t : kBlocks) out.push_back({t[0], t[1], t[2]});
+    } else {
+        for (uint64_t m = 0; m <= 9; ++m) {
+            for (uint64_t n : {0, 1, 2, 3, 7, 8, 9, 15, 16, 17, 23, 24, 25, 31, 32, 33, 63, 64, 65, 100}) out.push_back({m, n});
+        }
+        static constexpr uint64_t kLarge[][2] = {{64, 64}, {127, 33}, {3, 1031}, {130, 257}, {1, 4099}, {1031, 3}};
+        for (const auto& t : kLarge) out.push_back({t[0], t[1]});
+    }
+    return out;
+}
+
+inline void tier1(const UnitModel& M, std::span<const XInst> X0, TierReport& R) {
+    const std::vector<XInst>* all = M.xall;
+    std::span<const XInst> A = all ? std::span<const XInst>(*all) : X0;
+    p22::WfCounts W;
+    p22::tier1_structure(M, R, W);
+    p22::tier1_dispatch(M, X0, R, W);
+    p22::tier1_constants(M, X0, R);
+    if (M.fp_mode != "bounded_reassoc") {
+        fail(R, "tier1.p31_contract", "@axiom", std::format("a gamma_f32 contract needs fp.mode(bounded_reassoc), not {}", M.fp_mode));
+        return;
+    }
+    std::string why;
+    const Contract C = contract(M, why);
+    if (C.k == Contract::None) {
+        fail(R, "tier1.p31_contract", "@axiom ensures", why);
+        return;
+    }
+    const auto gamma = parse_ex(C.gamma);
+    const size_t out = size_t(C.reg[2]);
+    Rng g{0x3131'0000'0000'0001ull ^ uint64_t(std::hash<std::string>{}(M.unit))};
+    size_t runs = 0, elems = 0, deepest = 0;
+    uint64_t emu = 0, ir = 0;
+    double worst = 0;
+    p22::ParseCache cache;
+    for (const auto& dims : corpus(C)) {
+        Inputs in;
+        if (!shape(M, dims, in, why)) {
+            fail(R, "tier1.p31_mc_binding", "@axiom", why);
+            return;
+        }
+        const std::string at = dims_text(M, in);
+        IntEnv env;
+        for (size_t i = 0; i < M.params.size(); ++i) {
+            if (!M.params[i].region) env[M.params[i].name] = int64_t(in.argv[i]);
+        }
+        const int64_t n = gamma ? eval_int(*gamma, env).value_or(-1) : -1;
+        const double gm = double(n) * 0x1p-24 / (1 - double(n) * 0x1p-24);
+        const uint64_t work = dims[0] * dims[1] * (dims.size() > 2 ? dims[2] : 1);
+        for (const Fill f : {Fill::Float, Fill::Integer, Fill::Special}) {
+            if (f == Fill::Special && work > 5'000) continue;
+            fill(M, in, f, g);
+            const p23::IRun I = p23::run_ir(M, in, nullptr, &cache);
+            if (!I.ok) {
+                fail(R, "tier1.p31_interp", "@wave", at + ": " + I.err);
+                return;
+            }
+            const p23::MRun X = p23::run_machine(M, A, in, g);
+            const std::string d = X.ok ? differs(I, X, f == Fill::Special) : "machine: " + X.err;
+            if (!d.empty()) {
+                fail(R, "tier1.p31_mc_binding", "machine code", at + ": " + d);
+                return;
+            }
+            ++runs;
+            emu += X.steps;
+            ir += I.steps;
+            if (f == Fill::Special) continue;
+            const auto& res = X.bytes[size_t(in.region_of[out])];
+            products(C, in, [&](uint64_t e, double s, double a) {
+                const double v = double(f32_at(res, e)), err = std::fabs(v - s);
+                const bool ok = f == Fill::Integer ? v == s : err <= gm * a * (1 + 0x1p-20);  // the reference is off by n * 2^-52 * a
+                if (!ok && why.empty()) {
+                    why = std::format("{}: {}'[{}] = {} but the exact sum is {}{}", at, M.params[out].name, e, v, s,
+                                      f == Fill::Integer ? "" : std::format(", outside gamma_f32({}) * {}", n, a));
+                }
+                if (f == Fill::Float && a > 0 && gm > 0) worst = std::max(worst, err / (gm * a));
+                ++elems;
+            });
+            if (!why.empty()) {
+                fail(R, "tier1.p31_contract_oracle", "@wave", why);
+                return;
+            }
+        }
+        // the rounding depth of every result element
+        fill(M, in, Fill::Depth, g);
+        p22::IrInterp D(M, in.regs, &cache);
+        D.depth_mode = true;
+        std::vector<p22::IVal> args;
+        for (size_t i = 0; i < M.params.size(); ++i) {
+            p22::IVal v;
+            v.k = in.region_of[i] >= 0 ? p22::IVal::Region : p22::IVal::Int;
+            v.region = in.region_of[i];
+            v.u = in.argv[i];
+            args.push_back(v);
+        }
+        if (!D.run_unit(args)) {
+            fail(R, "tier1.p31_depth", "@wave", at + ": " + D.err);
+            return;
+        }
+        const auto& res = in.regs[size_t(in.region_of[out])].bytes;
+        for (size_t i = 0; 4 * i + 4 <= res.size(); ++i) {
+            const uint32_t v = u32_at(res, i), depth = v == 0 ? 0 : v - 1;
+            if (int64_t(depth) > n) {
+                fail(R, "tier1.p31_depth", "@wave",
+                     v >= (1u << 30) ? std::format("{}: element {} depends on the old contents of a region_mut", at, i)
+                                     : std::format("{}: element {} passes through {} roundings, more than the stated {} = {}", at, i, depth, C.gamma, n));
+                return;
+            }
+            deepest = std::max<size_t>(deepest, depth);
+        }
+    }
+    const char* name = C.k == Contract::Gemm ? "matrix product" : "matrix-vector product";
+    R.proofs.push_back(std::format("{} contract: ensures == the canonical gamma_f32({}) bound and writes(<every region_mut>); n * 2^-24 < 1 under "
+                                   "req proof.size", name, C.gamma));
+    R.proofs.push_back(std::format("{} differential binding: {} runs over every dimension class (0, 1, odd, tile and cache-block boundaries; random, "
+                                   "integer and special data): machine == @wave semantics bit-exactly ({} IR steps, {} emulated instructions)",
+                                   name, runs, ir, emu));
+    R.proofs.push_back(std::format("{} contract oracle: {} result elements exact on integer data (every product summed exactly once) or within the "
+                                   "bound on random data (worst error / bound = {:.3f}); rounding depth <= {} on every element (deepest {})",
+                                   name, elems, worst, C.gamma, deepest));
+    R.obligations += 3;
+}
+
+inline void tier2(const UnitModel& M, std::span<const XInst> X0, TierReport& R) {
+    p22::SymWalk W(M, R);
+    W.run();
+    if (!W.failed) {
+        R.proofs.push_back(std::format("dense matrix bounds: {} region accesses proven in bounds for every input ({} through the row-major lemma "
+                                       "row < ROWS, col + lanes <= F |- row*F + col + lanes <= ROWS*F without wrap), {} align=32 / non-temporal "
+                                       "accesses proven 32-byte aligned, {} loop witnesses (trip counts, affine bounds) proven ({} SAT obligations, "
+                                       "{} solver calls)",
+                                       W.accesses, W.row_major, W.aligned, W.loop_proofs, W.proven, W.sat_calls));
+        R.obligations += W.proven;
+    }
+    p22::tier2_machine(M, X0, R);
+}
+
+inline void tier3(const UnitModel& M, std::span<const XInst> X0, TierReport& R) {
+    const std::vector<XInst>* all = M.xall;
+    std::span<const XInst> A = all ? std::span<const XInst>(*all) : X0;
+    static constexpr uint64_t k[] = {0, 1, 3, 8, 17};
+    size_t nd = 0, runs = 0, zero = 0, total = 1;
+    for (const Param& p : M.params) nd += !p.region;
+    if (nd == 0 || nd > 3) {
+        fail(R, "tier3.p31_dims", "@axiom", std::format("{} scalar dimensions (1 to 3 supported)", nd));
+        return;
+    }
+    for (size_t i = 0; i < nd; ++i) total *= std::size(k);
+    Rng g{0x3131'0000'0000'0003ull ^ uint64_t(std::hash<std::string>{}(M.unit))};
+    for (size_t c = 0; c < total; ++c) {
+        std::vector<uint64_t> dims;
+        for (size_t i = 0, q = c; i < nd; ++i, q /= std::size(k)) dims.push_back(k[q % std::size(k)]);
+        Inputs a;
+        std::string bad;
+        if (!shape(M, dims, a, bad)) {
+            fail(R, "tier3.p31_dims", "@axiom", bad);
+            return;
+        }
+        fill(M, a, Fill::Float, g);
+        Inputs b = a;
+        for (size_t pi = 0; pi < M.params.size(); ++pi) {
+            if (a.region_of[pi] < 0 || !M.params[pi].mut) continue;
+            for (uint8_t& v : b.regs[size_t(a.region_of[pi])].bytes) v = uint8_t(~v);
+        }
+        const p23::MRun x = p23::run_machine(M, A, a, g), y = p23::run_machine(M, A, b, g);
+        bad = !x.ok ? x.err : y.err;
+        for (size_t pi = 0; pi < M.params.size() && bad.empty(); ++pi) {
+            if (a.region_of[pi] < 0 || p22::parse_lit(M.params[pi].size_expr)) continue;  // a constant-size scratch region is no result
+            if (x.bytes[size_t(a.region_of[pi])] != y.bytes[size_t(a.region_of[pi])]) {
+                bad = std::format("{} is not fully written, or depends on old contents", M.params[pi].name);
+            }
+        }
+        if (!bad.empty()) {
+            fail(R, "tier3.p31_dims", dims_text(M, a), bad);
+            return;
+        }
+        ++runs;
+        zero += std::ranges::find(dims, uint64_t(0)) != dims.end();
+    }
+    R.proofs.push_back(std::format("dimension enumeration: {} size combinations ({} with an empty dimension) run on the emulator: every access inside "
+                                   "its region, the ABI state restored, every result element written independently of the old contents",
+                                   runs, zero));
+    ++R.obligations;
+}
+}  // namespace p31
+}  // namespace hv
+
 namespace hv {
 inline bool is_gemm_micro(const UnitModel& M) { return M.uop_template == kGemmMicroTemplateName; }
 inline bool is_axpy_aot(const UnitModel& M) { return M.uop_template == kAxpyAotTemplateName; }
@@ -19066,8 +19985,9 @@ inline TierReport verify_tier1_algebra(const UnitIR& ir, std::span<const uint8_t
         if (hv::is_gemm_micro(M)) {
             hv::gemm_tier1(M, X, R);
         } else {
-            hv::verify_tier1(M, X, R);
-            if (M.phase22()) hv::p22::tier1(M, X, R);
+            if (!M.phase31()) hv::verify_tier1(M, X, R);
+            if (M.phase31()) hv::p31::tier1(M, X, R);
+            else if (M.phase22()) hv::p22::tier1(M, X, R);
             if (M.phase23()) hv::p23::tier1(M, X, R);
             if (hv::is_axpy_aot(M)) hv::axpy_aot::tier1(M, X, R);
         }
@@ -19080,10 +20000,11 @@ inline TierReport verify_tier2_smt(const UnitIR& ir, std::span<const uint8_t> co
         if (hv::is_gemm_micro(M)) {
             hv::gemm_tier2(M, X, R);
         } else {
-            hv::verify_tier2(M, X, R);
+            if (!M.phase31()) hv::verify_tier2(M, X, R);
             std::vector<hv::p22::SymWalk::AccessLog> log;
             std::pair<size_t, size_t> witnesses{0, 0};
-            if (M.phase22()) hv::p22::tier2(M, X, R, &log, &witnesses);
+            if (M.phase31()) hv::p31::tier2(M, X, R);
+            else if (M.phase22()) hv::p22::tier2(M, X, R, &log, &witnesses);
             if (M.phase23()) hv::p23::tier2(M, X, R, log, witnesses);
             if (hv::is_axpy_aot(M)) hv::axpy_aot::tier2(M, X, R);
         }
@@ -19098,6 +20019,7 @@ inline TierReport verify_tier3_loop(const UnitIR& ir, std::span<const uint8_t> c
         } else {
             hv::verify_tier3(M, X, R);
             if (M.phase22()) hv::p22::tier3(M, X, R);
+            if (M.phase31()) hv::p31::tier3(M, X, R);
             if (M.phase23()) hv::p23::tier3(M, X, R);
             if (hv::is_axpy_aot(M)) hv::axpy_aot::tier3(M, X, R);
         }

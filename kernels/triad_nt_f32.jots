@@ -1,0 +1,53 @@
+@unit triad_nt_f32
+@cap.grant(none)
+@axiom spec(N:u64, A:region_mut<f32, N>, B:region<f32, N>, C:region<f32, N>, scalar:f32) -> void {
+  fp.mode(strict_ieee, ftz_daz=off)
+  axiom.grounding(dim: B + scalar * C -> A, linearity: spec(N,A,B,C,s) == B + s*C, oracle: spec(0,A,B,C,s) == A)
+  req region.disjoint(A, B)
+  req region.disjoint(A, C)
+  req region.disjoint(B, C)
+  req proof.align(A, 32)
+  req proof.align(B, 32)
+  req proof.align(C, 32)
+  req proof.size(N <= u64_max / 4)
+  ensures forall(i in 0..N: A'[i] == fma(scalar, C[i], B[i]))
+  ensures fenced(writes(A)) before return
+  ensures writes(A)
+}
+@topology topo(N, A, B, C, scalar) {
+  tier.residency(A, nt_bypass)
+  tier.residency(B, l1_stream)
+  tier.residency(C, l1_stream)
+  layout.synthesize(A, contiguous<align=32>)
+  layout.synthesize(B, contiguous<align=32>)
+  layout.synthesize(C, contiguous<align=32>)
+  core.pin(pcore, efficiency_class > 0)
+}
+@wave pipe<W=8>(N, A, B, C, scalar) verifies_algebraic(spec) {
+  %s:v<8,f32> = splat<8,f32>(scalar)
+  %n8:u64 = idx.align_down(N, 8)
+  wave.for %i = 0 to %n8 step 8 unroll(4) {
+    proof.terminates(steps = N / 8)
+    proof.affine_bounds(%i + 7 < N)
+    %c:v<8,f32> = load.vec<8>(C, %i, align=32)
+    %b:v<8,f32> = load.vec<8>(B, %i, align=32)
+    %r:v<8,f32> = ffma(%s, %c, %b)
+    store.vec_nt<8>(A, %i, %r)
+  }
+  %io:v<8,u32> = iota<8>()
+  %rem:u64 = idx.rem(N, 8)
+  %m:mask<8> = mask.lt_u32(%io, %rem)
+  proof.affine_bounds(masked(%m, %n8 + lane) < N)
+  %ct:v<8,f32> = load.masked<8>(C, %n8, %m)
+  %bt:v<8,f32> = load.masked<8>(B, %n8, %m)
+  %rt:v<8,f32> = ffma(%s, %ct, %bt)
+  store.masked<8>(A, %n8, %m, %rt)
+  fence.store()
+  wave.return_void
+}
+@silicon[x86_64.avx2_golden_cove] lowers(pipe<W=8>) verifies_hybrid(spec) {
+  abi.reg_graph in(N=>rcx, A=>rdx, B=>r8, ctx=>r9) out(none) clobber(rax, rcx, rdx, r8, r9, r10, r11, ymm0..ymm5) preserve(win64_nonvolatile)
+  code.dsb_align(64)
+  uop.lower(wave_ssa)
+  proof.hazard_free(no_syscall, no_rowhammer, no_evex, no_indirect_branch, vzeroupper_before_ret, wx_cfi)
+}

@@ -1,7 +1,7 @@
 # `stage1/` — `jotc`, the self-hosted `jot` compiler
 
 `jotc` is written entirely in canonical `.jots` and compiles the Stage 1 subset of `.jots` (docs/PHASE_S3_SPEC.md §3,
-docs/PHASE_S4_SPEC.md §1–§2) to standalone native executables and shared libraries, without any C++ / libc / assembler /
+docs/PHASE_S4_SPEC.md §1–§2, docs/PHASE_3_SPEC.md slice 3.1 §1) to standalone native executables and shared libraries, without any C++ / libc / assembler /
 linker. It optimizes scalar, floating-point and AVX2 code, compiles itself to a fixed point, and certifies the machine code it
 emits, its own included (`JOT-S1-CERT/1`, docs/PHASE_S5_SPEC.md §1).
 
@@ -34,7 +34,7 @@ file that happens to hold the same bytes as a source is refused too.
 calls, block structure, capabilities, the form of `req proof.align(R, n)` and `uop.template(name)`, and the call graph, and
 it relies on two lines of the `@axiom`: `req proof.align(R, 32)` and `req region.disjoint(A, B)`. It also
 certifies the code it emits (below). Bounds proofs, borrows, contracts, termination arguments, the other lines of `@axiom` / `@topology` /
-`@silicon`, the parameter list of the `@wave` (the one of the `@axiom` counts) and canonical spelling and spacing are Stage 0's
+`@silicon` (`ensures fenced(..)` too), the parameter list of the `@wave` (the one of the `@axiom` counts) and canonical spelling and spacing are Stage 0's
 job. Run `jot verify <input.jots>` first. `jotc` itself
 is verified by Stage 0 (`verify_ir`, `JOT-CERT/6`, `JOT-HYBRID/8`). `JOT-S1-CERT/1` is about machine code only: which
 instructions there are, frames and saved registers, control flow, the call graph, capabilities. It does not say that the code
@@ -84,7 +84,9 @@ the `<8>` of a vector operation before a line is read. A value is visible from t
 the end of its block: `leave_scope` hides the slots a block defined (bit 8 of the type word) and `mark_slots` hides the
 results of an `if`, `switch` or loop until it closes. Region extents are 32-bit codes, so the extents at a call can be
 compared without evaluating anything: a literal, `2^31 | symbol` for the entry capacity, or `3 << 30 | parameter` for a
-length parameter of the function.
+length parameter of the function. The entry of a library may also have regions of `M*N` elements, as in `kernels/gemm_f32.jots`;
+both names have to be `u64` parameters. `jotc` does not evaluate the product: that the regions are that long is up to the caller, as
+for every other length in a library, and that the accesses stay inside is Stage 0's proof.
 
 ## Code generation
 
@@ -108,24 +110,29 @@ virtual register, loop depth, the number of bits the value can need, and its blo
    straight-line function of up to 21 nodes is expanded in place (`cg_record`, `ir_inline`).
 3. At the end of the function, unused nodes are removed (`cg_uses`), unrolled loops are taken back, first to last, while more
    than 480 values want a register (`cg_trim`; `unroll(U)` never makes a function too big, but sums that were split stay
-   split), the counter of a vector loop gives way to pointers (`cg_cursors`, below), comparisons that only branches and
+   split), the counter of a vector loop gives way to pointers (`cg_cursors`, below, while there are fewer than 496 values), comparisons that only branches and
    selects read stay in the flags (`cg_fuse`), and constants that no immediate can hold get a register in front of the
    outermost loop without calls (`keep_const`). If no register is left for one that takes a `movabs`, it gets a place in the
    frame there and is a memory operand in the loop (`in_frame`), like some of the multipliers of `hashmap_u64`.
-   A load that one floating-point operation or one 64-bit comparison reads becomes its memory operand, unless something in between can write memory (`load_fuse`, `cg_memory`). `c ? b + 1 : b` with
+   A load that one floating-point operation or one 64-bit comparison reads becomes its memory operand, unless something in between can write memory (`load_fuse`, `cg_memory`);
+   with a `splat` as the reader that is `vbroadcastss ymm, dword ptr [m]` or `vbroadcastsd ymm, qword ptr [m]`. `c ? b + 1 : b` with
    an unsigned comparison is `adc b, 0` or `sbb b, -1` (`cg_carry`), and `x >> k == c` compares `x - (c << k)` with `1 << k`
    when nothing else reads the shift (`cg_ranges`). Exits of `wave.while` loops skip tests they have made (`cg_threads`, below).
-4. One backward walk computes liveness and interference (`cg_live`; a use weighs 2 to 4, by what it costs in memory, times 8
-   for each of up to five loop levels), copies are coalesced from the inside out (`cg_merge`), and the values are colored in
+4. One backward walk computes liveness and interference (`cg_live`; a use weighs 1 to 4, by what it costs in memory, times 8
+   for each of the five innermost loop levels of the function, `heat`: the loop that matters in `gemm_f32` is at depth 6), copies are coalesced from the inside out (`cg_merge`), and the values are colored in
    order. A value that finds no free register takes one from cheaper values or lives in the frame. `cg_color` tries two orders
    of cheapness, the weight and the weight per conflicting value, and keeps the better result; `r10` holds values too, unless
    a value in the frame needs it as the second scratch register (`hand_free`; `hand` stops the compiler with error 8 should
-   the two ever disagree). A call clobbers what its callee really uses. Both register classes go
+   the two ever disagree). `ymm5` is the same in the other class: `x_free` looks for an instruction that needs two values from
+   the frame in registers, such as `vmaskmovps` with mask and data there. Without one, 15 registers `ymm0`–`ymm3` and `ymm5`–`ymm15`
+   hold values, otherwise 14; `x_rd` is the check that stops with error 8. A call clobbers what its callee really uses. Both register classes go
    through the same walk; only values of one class interfere.
 5. The encoder runs twice, first to measure the distances of the jumps, then to use the short forms. Multiplications by 3, 5
    or 9 times a power of two are `lea` and `shl`, and a test of a value against 0 is left out when the instruction in front
    has set the zero flag by it (`zero_set`, `zero_kept`). Moves at loop edges,
-   arms and calls are parallel (`pm_run`), with `r10` and `r11` as scratch registers, and `xmm4` and `xmm5` for the other class.
+   arms and calls are parallel (`pm_run`), with `r10` and `r11` as scratch registers. The other class has `ymm4` only: it carries
+   frame to frame and breaks cycles of registers, and a cycle in a copy that also moves values in the frame is broken
+   with one more 32-byte slot behind the spilled ones.
 
 | | Executables | Libraries |
 | :--- | :--- | :--- |
@@ -171,9 +178,12 @@ store; `keep` one comparison that depends on no loop variable but the counter; a
 extent, or the smaller one of that and another value, `capped`); every load of the body from a region that `req region.disjoint`
 separates from `Out`; everything else the arms yield either stays or is selected by `keep`.
 
-**Pointer cursors** (`cursor_loop`). A loop that uses its counter only to address vectors and floating-point values, four or more
-per region and scale on average and at most four of these pairs, gets one pointer per pair and a count of iterations: `[rX + 0]`, `[rX + 32]`, .., `add rX, 128`, `sub count, 1`,
-`jne`. Stores move behind the loads when those read neither what is stored in front of them nor a region that may overlap
+**Pointer cursors** (`cursor_loop`). A loop without branches and calls that uses its counter `i` only to address vectors and floating-point
+values gets pointers and a count of iterations: `[rX + 0]`, `[rX + 32]`, .., `add rX, 128`, `sub count, 1`,
+`jne`. An index is `v + c * i + k` (`affine_row`, `affine_node`) with one value `v` from outside of the loop and constants `c` and `k`; accesses with the
+same region, `v`, scale and `c` share a pointer (`cursor_key`), `k` goes into the displacement, and the pointer advances by `c` times the step. So the
+two panels of the `6x16` loop of `gemm_f32` have a pointer each, 48 and 128 bytes per round of `unroll(2)`, and no multiplication is left in the loop. There may be up to
+seven pointers when they replace more index computations than there are pointers, otherwise up to four, with four or more accesses each on average. Stores move behind the loads when those read neither what is stored in front of them nor a region that may overlap
 (`cursor_sink`), so `axpy_f32` does its four loads and `vfmadd231ps` with a memory operand first, then four `vmovaps`.
 
 **Exits that decide the next branch** (`cg_thread`). Behind a `wave.while` whose condition tests what it loaded there is often an `if`
@@ -197,10 +207,16 @@ Every floating-point and vector instruction is VEX encoded (`e_vex`); a function
 * `load.masked` / `store.masked` are `vmaskmov`: lanes that are off are not accessed. `align=32` becomes `vmovaps` / `vmovapd`,
   which fault on other addresses, so it needs the `req proof.align(R, 32)` (or a larger power of two) of that parameter in the
   `@axiom` and is refused in an `@fn`.
+* `store.vec_nt<8>(R, i, v)` is `vmovntps`, for `f32` and under the same conditions as `align=32`. `fence.store()` is `sfence`. The one
+  in front of `wave.return_void` is emitted directly in front of the epilogue (`e_return`), where the certifier wants it in every function
+  with `vmovntps`; without it the unit is error 8. A fence elsewhere stays where it is and does not count. No store moves
+  across a fence.
 
 Under `bounded_reassoc`, `unroll(U)` also splits sums (`split_table`): a loop variable that is only added to, by `fadd` or the
 addend of `ffma`, gets `U` partial sums, one per copy of the body, which are added in pairs behind the loop. With `unroll(4)` that
-is the four `ymm` accumulators of Stage 0. The extra ones start at -0.0, which changes no value, not even -0.0, or at +0.0 when the sum
+is the four `ymm` accumulators of Stage 0. A loop whose copies would need more than twelve partial sums together keeps its sums as they are
+and adds in the order of the source (`split_room`), because the sums would not fit into the registers: the twelve accumulators of `gemm_f32` with `unroll(2)`
+stay twelve. Stage 0 has the same rule for x86-64 and ARM64, so the results are the same bit for bit. The extra ones start at -0.0, which changes no value, not even -0.0, or at +0.0 when the sum
 itself starts there. The remainder loop and the masked tail go on with the combined sum.
 
 `uop.template(dot_f32.fma4x8.masked_tail)` stands for code that is written in C++ in Stage 0. Here it is the text `DOT_BODY`, which
@@ -217,7 +233,7 @@ refuses every other one with error 6.
 | 128–133, 181–191 | Code generator, `xmm` class: 128 class of a parallel copy, 129 volatile, 130 lost in calls, 131 classes with spilled values, 132 saved by the function, 133 entry parameters with `proof.align`; 181 spilled, 182 used, 183 allocatable, 184–191 places of the parameters |
 | 134, 135 | SHA-256: bytes of the message that are hashed already; IR root: where the next 4 KiB of a line are complete |
 | 136, 137 | `--verify`; `region.disjoint`: bit 8*a* + *b* for the entry parameters *a* and *b* |
-| 138–142 | Code generator: 138/139 position and register of the zero flag, 140 exits that skip a test (their number), 141/142 the one that is being emitted and the nodes of its copy |
+| 138–143 | Code generator: 143 loop levels that are too far out to count (`heat`), 138/139 position and register of the zero flag, 140 exits that skip a test (their number), 141/142 the one that is being emitted and the nodes of its copy |
 | 144–180 | Code generator: 144 nodes, 145 insertion point, 146/147 memory epoch, 148 loop depth, 149/150 block, 151 calls, 152 estimated size of the code before optimization, 153 result of the statement, 154/155 value numbering, 156 what the function needs, 157 virtual registers, 158–161 used, spilled, allocatable and saved registers, 162–164 encoder pass, labels, jumps, 166 inline records, 168 what the flags hold, 170 volatile registers, 176–179 memory operand, 180 a function is ready |
 | 192, 256, 320 | Open blocks (bit set); moves of a parallel copy; values the arms yield |
 | 352, 358, 364/365 | `@type struct`: sizes, field counts, current one and their number |
@@ -302,7 +318,7 @@ outside the certified range.
 and the three VEX maps: operands, immediate, allowed prefixes, `W`, `L` and digits, register or memory forms, what the
 instruction writes. `adc` and `sbb` are there with an immediate only. An instruction without a matching entry is a violation, so are repeated prefixes, unused `vvvv` bits and byte
 registers without REX that would be `ah`–`bh`. Not in it: `syscall`, `sysenter`, `int`, `in` / `out`, `rdtsc(p)`, indirect `jmp` / `call`,
-RIP-relative operands, `vzeroall`, gathers, `vldmxcsr`, EVEX, XOP. `idiv` is not in it either, since the subset has no signed
+RIP-relative operands, `vzeroall`, gathers, `vldmxcsr`, `ldmxcsr` and the rest of `0F AE`, EVEX, XOP. `idiv` is not in it either, since the subset has no signed
 division; there is no guard that would make it pass. `div r` has to be the last of `test r, r; jz; xor edx, edx; div r` (same register and
 width, not `rax` / `rdx` / `rsp`), and no branch may enter that sequence behind its first instruction (`cert_divide`).
 
@@ -314,6 +330,11 @@ saves, or of the arguments on the stack in the entry function. Nonvolatile are `
 `xmm6`–`xmm15`, in an `elf-so` without `rsi rdi` and the `xmm` registers. There is one `ret`, at the end, so every path runs
 through that epilogue; if any instruction of the function has `L = 1`, `vzeroupper` is the one in front of the `ret`. At every call
 `rsp` is a multiple of 16. A frame has at most 4096 bytes.
+
+**Non-temporal stores** (`cert_body`, `cert_step`). `vmovntps` is in the table with a memory operand, `L = 1` and `W = 0` only, and of
+`0F AE` only the bytes `0F AE F8`. If a function contains a `vmovntps`, wherever it is, the instruction in front of the first one of the epilogue has to be
+`sfence`, and no branch may go to the epilogue, not even to its first instruction; the `sfence` itself is a place to land. There is
+one `ret`, so every path from a non-temporal store to the caller runs through that `sfence`.
 
 **Control flow** (`cfi.call_graph`; `cert_body`, `cert_call`, `cert_graph`). A branch stays in its function and reaches the first byte of an
 instruction that is not part of the prologue, of the epilogue behind its first instruction, or of one of the fixed
@@ -350,10 +371,10 @@ same for both systems. `ir_root` is the one of Stage 0, for units with capabilit
 | 2 | A source file cannot be read or changes during the compilation, or an empty / overlong path |
 | 3 | Import error: bad path, cycle, more than 32 levels or 64 files, a directive not allowed in an imported file |
 | 4 | Lexical or syntax error |
-| 5 | Semantic error: names, scopes, types, literal ranges, arity, region lengths, results, capabilities (any, in a library), more than seven parameters, an `f32` / `f64` result of an executable, a decimal literal that overflows or is rounded to 0, a `proof.align` of something else than a region and a power of two, `align=32` without `proof.align`, recursion or call depth over 16 |
+| 5 | Semantic error: names, scopes, types, literal ranges, arity, region lengths, results, capabilities (any, in a library), more than seven parameters, an `f32` / `f64` result of an executable, a decimal literal that overflows or is rounded to 0, a `proof.align` of something else than a region and a power of two, `align=32` or `store.vec_nt` without `proof.align` 32, a region of `M*N` elements whose factors are not both `u64` parameters, recursion or call depth over 16 |
 | 6 | Construct outside the Stage 1 subset |
 | 7 | Capacity: about 440 KiB per source file (less the spellings of all symbols), 448 KiB of code and tables, 512 KiB of image, 600 000 bytes of code as estimated before optimization, 511 functions, 7168 distinct symbols, 254 tokens per line, 256 KiB of tables, 6 structs of 16 fields; per function 480 slots, 2038 IR nodes, 1022 labels (a `switch` case is one or two nodes and a label or two), 512 virtual registers, 62 nested blocks, 3840 bytes of frame; a loop of a `bounded_reassoc` unit whose sums have to be split and whose copies do not fit |
-| 8 | The certifier refuses the code: a hazard, a frame, a branch or call, recursion, depth over 16 or more than 4096 bytes of stack in the machine code, the gate; or the code generator contradicts itself about `r10` |
+| 8 | The certifier refuses the code: a hazard, a frame, a branch or call, recursion, depth over 16 or more than 4096 bytes of stack in the machine code, the gate, a `vmovntps` without `sfence` in front of the epilogue; or the code generator contradicts itself about `r10` or `xmm5` |
 | 9 | The output cannot be written, or it is one of the source files |
 
 Narrower than Stage 0: an `@fn` has at most four parameters, whatever their types; decimal literals have at most 64 characters, and

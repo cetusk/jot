@@ -7,14 +7,14 @@
 #   2. jotc1 compiles stage1/jotc.jots -> jotc2, jotc2 compiles it       -> jotc3; SHA-256(jotc2) == SHA-256(jotc3)
 #   3. jotc2 and jotc3 emit the Windows pe-exe of jotc: the same bytes; under WSL that jotc2.exe also runs as a Windows
 #      process and must reproduce both images byte for byte
-#   4. jotc2 and jotc3 compile the thirteen pure units (scalar, f32 / f64, AVX2) to shared libraries, .dll and .so each:
-#      the same bytes, also from the Windows process; the format follows from the output name; a unit with capabilities
-#      is refused (error 5)
+#   4. jotc2 and jotc3 compile the thirteen pure units (scalar, f32 / f64, AVX2) and the three kernels (kernels/) to shared
+#      libraries, .dll and .so each: the same bytes, also from the Windows process; the format follows from the output name;
+#      a unit with capabilities is refused (error 5)
 #   5. jotc2 compiles the CLI examples: stdout, written files, file modes and exit codes equal those of the executables
 #      Stage 0 builds from the same sources
-#   6. self-certification: jotc2, jotc3 and the Windows process run `--verify` on stage1/jotc.jots, the thirteen pure units
-#      and the CLI examples: one VERIFIED line, the same cert and ir_root everywhere, the ir_root of `jot verify` (Stage 0),
-#      and no file written; a source that does not compile is an error with the same exit code
+#   6. self-certification: jotc2, jotc3 and the Windows process run `--verify` on stage1/jotc.jots, the thirteen pure units,
+#      the three kernels and the CLI examples: one VERIFIED line, the same cert and ir_root everywhere, the ir_root of
+#      `jot verify` (Stage 0), and no file written; a source that does not compile is an error with the same exit code
 #
 # Everything is written to a private temporary directory that is deleted on exit; Stage 0 runs with --no-cache, so it leaves no
 # .jot-cache in the repository. Exit status 0: every check passed.
@@ -65,13 +65,16 @@ if command -v cmd.exe >/dev/null 2>&1 && (cd /mnt/c && cmd.exe /c exit 0) >/dev/
     windows="identical"
 fi
 
-echo "[stage1] shared libraries of the pure units"
+echo "[stage1] shared libraries of the pure units and the kernels"
 mkdir "${TMP}/lib2" "${TMP}/lib3" "${TMP}/win"
 units=(examples/binary_search_u64 examples/fnv1a_hash_u8 stdlib/vec_push_filter_u64 stdlib/ringbuf_u64 stdlib/hashmap_u64
     stdlib/sort_radix_u64 stdlib/sort_shell_u64 examples/dot_f64 examples/norm_l2_f64 examples/axpy_f32 examples/dot_f32
     examples/clamp_sum_f32 stdlib/str_utf8_search)
-[[ "${windows}" == identical ]] && (cd "${ROOT}" && cp --parents "${units[@]/%/.jots}" "${TMP}")
-for u in "${units[@]}"; do
+kernels=(kernels/gemm_f32 kernels/gemv_f32 kernels/triad_nt_f32)
+[[ -d kernels ]] || { kernels=(); echo "[stage1]   kernels skipped: this tree has no kernels directory"; }
+libs=("${units[@]}" "${kernels[@]}")
+[[ "${windows}" == identical ]] && (cd "${ROOT}" && cp --parents "${libs[@]/%/.jots}" "${TMP}")
+for u in "${libs[@]}"; do
     b="${u##*/}"
     for f in dll elf-so; do
         x="${b}.${f#elf-}"
@@ -141,7 +144,7 @@ echo "[stage1] certificates (--verify)"
 [[ ! -e "${ROOT}/--verify" ]] || fail "${ROOT}/--verify exists"
 sources=(stage1/jotc "${units[@]}" "${examples[@]/#/examples/}")
 [[ "${windows}" == identical ]] && (cd "${ROOT}" && cp --parents examples/*.jots stdlib/*.jots "${TMP}")  # with the imported files
-for u in "${sources[@]}"; do
+for u in "${sources[@]}" "${kernels[@]}"; do
     line="$("${TMP}/jotc2" "${u}.jots" --verify)" || fail "jotc2 ${u}.jots --verify: ${line}"
     [[ "${line}" =~ ^VERIFIED\ [a-z0-9_]+\ \([0-9]+\ insts,\ [0-9]+\ fns,\ depth\ [0-9]+,\ stack\ [0-9]+\ B\)\ cert=[0-9a-f]{64}\ ir_root=([0-9a-f]{64})$ ]] ||
         fail "unexpected verdict: ${line}"
@@ -162,4 +165,4 @@ for n in 2 3; do
 done
 [[ ! -e "${ROOT}/--verify" && ! -e "${TMP}/--verify" ]] || fail "--verify wrote a file"
 
-echo "[stage1] OK: elf-exe fixed point $(sha "${TMP}/jotc2"); pe-exe $(sha "${TMP}/jotc2.exe"); Windows re-run ${windows}; ${#units[@]} units as .dll and .so; 4/4 examples, ${runs} runs; ${#sources[@]} sources certified"
+echo "[stage1] OK: elf-exe fixed point $(sha "${TMP}/jotc2"); pe-exe $(sha "${TMP}/jotc2.exe"); Windows re-run ${windows}; ${#units[@]} units as .dll and .so; 4/4 examples, ${runs} runs; ${#sources[@]} sources certified; ${#kernels[@]} kernels as .dll and .so, certified"

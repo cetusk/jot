@@ -245,8 +245,12 @@ private:
     }
 
     // iter value j is an accumulator: yield = fadd(acc, t) | fadd(t, acc) | ffma(a, b, acc), acc used once
+    // (the partial sums of all floating-point iter values together: at most 12, as in the x86-64 back end's `split_fits`)
     bool splittable(const wave::SStmt& L, size_t j) const {
         if (!P.reassoc || L.unroll == 1) return false;
+        size_t floats = 0;
+        for (const int v : L.iters) floats += wave::is_float(P.values[size_t(v)].ty) ? 1u : 0u;
+        if (floats * L.unroll > 12) return false;
         const int acc = L.iters[j];
         const Ty t = P.values[size_t(acc)].ty;
         if (!wave::is_float(t)) return false;
@@ -1660,6 +1664,9 @@ private:
                 }
                 return;
             }
+            case Op::FenceStore:  // store.vec_nt<8> is the StoreVec above: two q-register stores
+                A.dmb_ishst();
+                return;
             case Op::LoadMasked:
             case Op::StoreMasked: {
                 const bool load = s.op == Op::LoadMasked;
