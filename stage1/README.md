@@ -21,9 +21,10 @@ before anything is written: the check compares contents, so links and other spel
 file that happens to hold the same bytes as a source is refused too.
 
 **Trust.** `jotc` does not verify programs: it checks names, lexical scopes, types, literal ranges, arity, region lengths of
-calls, block structure, capabilities and the call graph, and scans the code it emits. Bounds proofs, borrows, contracts,
-termination arguments, the other lines of `@axiom` / `@topology` / `@silicon`, the parameter list of the `@wave` (the one of
-the `@axiom` counts) and canonical spelling and spacing are Stage 0's job. Run `jot verify <input.jots>` first. `jotc` itself
+calls, block structure, capabilities, the form of `req proof.align(R, n)` and `uop.template(name)`, and the call graph, and
+scans the code it emits. Bounds proofs, borrows, contracts, termination arguments, the other lines of `@axiom` / `@topology` /
+`@silicon`, the parameter list of the `@wave` (the one of the `@axiom` counts) and canonical spelling and spacing are Stage 0's
+job. Run `jot verify <input.jots>` first. `jotc` itself
 is verified by Stage 0 (`verify_ir`, `JOT-CERT/6`, `JOT-HYBRID/8`); the images it emits are tested against Stage 0's, not
 certified, and their record says `producer=jotc-stage1/1` (executables) or `producer=jotc-stage1/2` (libraries).
 
@@ -87,9 +88,12 @@ virtual register, loop depth, the number of bits the value can need, and its blo
    constant part of an index into the displacement.
 2. At the end of a block, `if` arms that only compute a few values become `cmov` (`if_select`), invariant nodes leave loops
    without calls (`loop_hoist`), and `unroll(U)` puts a loop of `U` copies of the body in front of the original one, which
-   does the rest (`unroll_loop`). `cond(if c { … y } else { false })` becomes two conditions (`split_cond`). A call of a
+   does the rest (`unroll_loop`). A body gets all its copies when they are fewer than 160 nodes or the function stays below
+   512 nodes, otherwise `U` is halved until they fit (`for_close`); a body with calls or branches is not copied. `cond(if c { … y } else { false })` becomes two conditions (`split_cond`). A call of a
    straight-line function of up to 21 nodes is expanded in place (`cg_record`, `ir_inline`).
-3. At the end of the function, unused nodes are removed (`cg_uses`), comparisons that only branches and selects read stay in
+3. At the end of the function, unused nodes are removed (`cg_uses`), unrolled loops are taken back, first to last, while more
+   than 480 values want a register (`cg_trim`; `unroll(U)` never makes a function too big, but sums that were split stay
+   split), comparisons that only branches and selects read stay in
    the flags (`cg_fuse`), and constants that no immediate can hold get a register in front of the outermost loop without
    calls (`keep_const`). A load that one floating-point operation reads becomes its
    memory operand, unless something in between can write memory (`load_fuse`).
@@ -116,11 +120,13 @@ Every floating-point and vector instruction is VEX encoded (`e_vex`); a function
 
 * Comparisons are ordered. `ucomis` sets one usable condition for `>` and `>=` only, so `<` and `<=` swap their operands, and
   `==` is `a >= b and b >= a` (`gen_fcmp`). `fmin(a, b)` and `fmax(a, b)` are the instructions: `b` if one is a NaN.
-* `const.f32` / `const.f64` read a decimal literal exactly, with 96 digits of 32 bits, and round once, to even.
+* `const.f32` / `const.f64` read a decimal literal exactly, with 96 digits of 32 bits, and round once, to even. A literal
+  without a digit other than 0 is ±0 whatever its exponent.
 * `mask.lt_*` compares lanes as signed numbers, so the count is clamped to 2^31 - 1 first. `iota` is a load from 32 bytes that
   `hold_pool` puts behind the `@const` tables (`JotRodata` in the code of Stage 0).
 * `load.masked` / `store.masked` are `vmaskmov`: lanes that are off are not accessed. `align=32` becomes `vmovaps` / `vmovapd`,
-  which fault on other addresses, so it needs the `req proof.align(R, 32)` of that parameter in the `@axiom` and is refused in an `@fn`.
+  which fault on other addresses, so it needs the `req proof.align(R, 32)` (or a larger power of two) of that parameter in the
+  `@axiom` and is refused in an `@fn`.
 
 Under `bounded_reassoc`, `unroll(U)` also splits sums (`split_table`): a loop variable that is only added to, by `fadd` or the
 addend of `ffma`, gets `U` partial sums, one per copy of the body, which are added in pairs behind the loop. With `unroll(4)` that
@@ -139,6 +145,7 @@ refuses every other one with error 6.
 | 80–95 | Extent codes of the arguments of a call |
 | 96, 112 | IR values of the operands; initial value and variable of the loop-carried values |
 | 128–133, 181–191 | Code generator, `xmm` class: 128 class of a parallel copy, 129 volatile, 130 lost in calls, 131 classes with spilled values, 132 saved by the entry, 133 entry parameters with `proof.align`; 181 spilled, 182 used, 183 allocatable, 184–191 places of the parameters |
+| 134, 135 | SHA-256: bytes of the message that are hashed already; IR root: where the next 4 KiB of a line are complete |
 | 144–180 | Code generator: 144 nodes, 145 insertion point, 146/147 memory epoch, 148 loop depth, 149/150 block, 151 calls, 152 size of the code before optimization, 153 result of the statement, 154/155 value numbering, 156 what the function needs, 157 virtual registers, 158–161 used, spilled, allocatable and saved registers, 162–164 encoder pass, labels, jumps, 166 inline records, 168 what the flags hold, 170 volatile registers, 176–179 memory operand, 180 a function is ready |
 | 192, 256, 320 | Open blocks (bit set); moves of a parallel copy; values the arms yield |
 | 352, 358, 364/365 | `@type struct`: sizes, field counts, current one and their number |
@@ -178,7 +185,9 @@ objects `jot_<unit>_cert_digest` and `jot_<unit>_ir_root`. It imports nothing.
 * A unit with `@const` tables or `iota` enters through a thunk `lea r10, [rip + pool]; jmp body`, the only RIP-relative instruction.
 
 The IR root is the one Stage 0 gives the unit (`ir::merkle_root` in `src/jot_ir.hpp`): a SHA-256 tree over the lines of the
-canonical text, with the imported files behind the leading `@module` / `@cap.grant` lines. The certificate digest is the
+canonical text, with the imported files behind the leading `@module` / `@cap.grant` lines, between which `@import` lines may
+stand (`root_step`). A line without a block, such as a `@const` table, is hashed in pieces of 4 KiB (`node_byte`), so its length
+does not matter. The certificate digest is the
 SHA-256 of the record, not Stage 0's certificate digest: `jotc` issues no certificate. The record:
 
 ```
@@ -223,7 +232,7 @@ outside the checked range.
 | 2 | A source file cannot be read or changes during the compilation, or an empty / overlong path |
 | 3 | Import error: bad path, cycle, more than 32 levels or 64 files, a directive not allowed in an imported file |
 | 4 | Lexical or syntax error |
-| 5 | Semantic error: names, scopes, types, literal ranges, arity, region lengths, results, capabilities (any, in a library), more than seven parameters, an `f32` / `f64` result of an executable, a decimal literal that overflows or becomes 0, `align=32` without `proof.align`, recursion or call depth over 16 |
+| 5 | Semantic error: names, scopes, types, literal ranges, arity, region lengths, results, capabilities (any, in a library), more than seven parameters, an `f32` / `f64` result of an executable, a decimal literal that overflows or is rounded to 0, a `proof.align` of something else than a region and a power of two, `align=32` without `proof.align`, recursion or call depth over 16 |
 | 6 | Construct outside the Stage 1 subset |
 | 7 | Capacity: about 440 KiB per source file (less the spellings of all symbols), 448 KiB of code and tables, 512 KiB of image, 511 functions, 7168 distinct symbols, 254 tokens per line, 256 KiB of tables, 6 structs of 16 fields; per function 480 slots, 2038 IR nodes, 1022 labels (a `switch` case is one or two nodes and a label or two), 512 virtual registers, 62 nested blocks, 3840 bytes of frame in a library; a loop of a `bounded_reassoc` unit whose sums have to be split and whose copies do not fit |
 | 8 | Core safety check |

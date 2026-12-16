@@ -145,7 +145,9 @@
 @fn sha_chunk(Work:region_mut<u64, 65536>, Src:region_mut<u64, 65536>, b:u64, final:u64) -> void {
   proof.stack_bound(448)
   %bits:u64 = load.scalar<u64>(Work, 70)
-  %bits_1:u64 = bit.shl(%bits, 3)
+  %past:u64 = load.scalar<u64>(Work, 134)
+  %all:u64 = iadd(%bits, %past)
+  %bits_1:u64 = bit.shl(%all, 3)
   wave.for %t = 0 to 16 step 1 unroll(1) {
     proof.terminates(steps = 16)
     proof.affine_bounds(%t < 16)
@@ -182,20 +184,54 @@
   }
   wave.return_void
 }
-@fn sha256(Work:region_mut<u64, 65536>, Src:region_mut<u64, 65536>, from:u64, len:u64) -> void {
-  proof.stack_bound(704)
+@fn sha_start(Work:region_mut<u64, 65536>) -> void {
+  proof.stack_bound(192)
   wave.for %i = 0 to 8 step 1 unroll(1) {
     proof.terminates(steps = 8)
     proof.affine_bounds(%i < 8)
     %at:u64 = iadd(49232, %i)
-    %v_b:u32 = const.load<u32>(SHA256_H, %i)
-    %v:u64 = cast.zext<u64>(%v_b)
+    %t1:u32 = const.load<u32>(SHA256_H, %i)
+    %v:u64 = cast.zext<u64>(%t1)
     call.direct(st, Work, %at, %v)
   }
-  store.scalar(Work, 69, from)
+  wave.return_void
+}
+@fn sha_blocks(Work:region_mut<u64, 65536>, Src:region_mut<u64, 65536>, at:u64, n:u64) -> void {
+  proof.stack_bound(576)
+  %t1:u64 = load.scalar<u64>(Work, 134)
+  %c:bool = cmp.eq(%t1, 0)
+  wave.if (%c) {
+    call.direct(sha_start, Work)
+  }
+  store.scalar(Work, 69, at)
+  %v:u64 = bit.shl(n, 6)
+  store.scalar(Work, 70, %v)
+  %k0:u64 = const.u64(0)
+  wave.while iter(%i = %k0) -> (%i_end) {
+    proof.terminates(max_steps = 1048576)
+    %go:bool = cmp.lt(%i, n)
+    wave.cond(%go)
+    call.direct(sha_chunk, Work, Src, %i, %k0)
+    %i_1:u64 = iadd(%i, 1)
+    wave.yield(%i_1)
+  }
+  %t2:u64 = load.scalar<u64>(Work, 134)
+  %v_1:u64 = iadd(%t2, %v)
+  store.scalar(Work, 134, %v_1)
+  wave.return_void
+}
+@fn sha256(Work:region_mut<u64, 65536>, Src:region_mut<u64, 65536>, at:u64, len:u64) -> void {
+  proof.stack_bound(704)
+  %t1:u64 = load.scalar<u64>(Work, 134)
+  %c:bool = cmp.eq(%t1, 0)
+  wave.if (%c) {
+    call.direct(sha_start, Work)
+  }
+  store.scalar(Work, 69, at)
   store.scalar(Work, 70, len)
-  %t:u64 = iadd(len, 72)
-  %t1:u64 = bit.shr(%t, 6)
-  call.direct(sha_message, Work, Src, %t1)
+  %t2:u64 = iadd(len, 72)
+  %t3:u64 = bit.shr(%t2, 6)
+  call.direct(sha_message, Work, Src, %t3)
+  store.scalar(Work, 134, 0)
   wave.return_void
 }
