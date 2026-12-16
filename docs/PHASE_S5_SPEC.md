@@ -25,7 +25,7 @@ Upgrade `stage1`'s post-emission safety pass from a decode-only whitelist into a
    - Runs an independent 3-color DFS over the **decoded machine-code call graph** proving acyclicity, worst-case call depth `<= 16`, and worst-case cumulative stack usage `<= 4096 B` (including the 48 B frame cost of calling `__jot_cap_gate` when present).
 4. **Capability Gate Isolation Proof (`cap.gate_verify`)**:
    - Pure units (`@cap.grant(none)`): zero `__jot_cap_gate` span and zero capability calls.
-   - Capability units (`(granted_caps & kIoCapsMask) != 0`): the final 64B-aligned span MUST be the exact canonical 24-byte `__jot_cap_gate` stub (16-byte `kCapGateStub` + 8 zero bytes before sealing); every `call __jot_cap_gate` MUST be immediately preceded by `mov ecx, <op_id>` (`B9 imm32`) with `op_id in [1..8]` and `(required_cap_bit(op_id) & granted_caps) != 0`, and NO branch may land directly on `call __jot_cap_gate` bypassing `mov ecx, <op_id>`.
+   - Capability units (`(granted_caps & kIoCapsMask) != 0`): the dedicated runtime-prefix `__jot_cap_gate` span (aligned directly after `_start` + `__jot_cap_dispatch`, preserving Stage 1 S3 layout compatibility) MUST be the exact canonical 24B `__jot_cap_gate` stub (16B `kCapGateStub` + 8 zero bytes pre-seal); every `call __jot_cap_gate` MUST be immediately preceded by `mov ecx, <op_id>` (`B9 imm32`) with `op_id in [1..8]` and `(required_cap_bit(op_id) & granted_caps) != 0`, and NO branch may target `call __jot_cap_gate` directly bypassing `mov ecx, <op_id>`.
 5. **Cryptographic Certificate Digest (`JOT-S1-CERT/1`) & Existing Provenance Compatibility**:
    - Computes deterministic `cert_digest` via `stage1/sha256.jots`:
      ```

@@ -9361,7 +9361,8 @@ void review_phase_s5(const fs::path& dir, Expect expect) {
     certifier(dir, expect);
     const auto image = s3::build(dir, "cli_hello_jot.jots", "gate.exe", "pe-exe");
     const auto text = pe_text(image);
-    expect(gate_offset(text) + 24 == text.size(), "S5 section 1.1 requires the gate as the final aligned span (conflicts with S3)");
+    expect(gate_offset(text) > 0 && gate_offset(text) % 16 == 0 && gate_offset(text) + 24 < text.size(),
+           "S5 section 1.1 canonical runtime-prefix aligned __jot_cap_gate span");
     const auto large = stack_chain(true);
     s1::put(dir / "stack.jots", large);
     s1::put(dir / "--verify", "keep");
