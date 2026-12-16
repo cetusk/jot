@@ -75,8 +75,11 @@ C++23 製 Stage 0 処理系から脱却し、**`jot` 自身で書かれた独立
   - Stage 1 `jotc` ＋ 独立 TCB `JOT-S1-CERT/1` に `gather<8>`（`vgatherdps` ＋ 厳密 VSIB デコーダ・`dst`/`index`/`mask` `#UD` 衝突遮断）および `hint.prefetch_t0`（Stage 0/1 共通）を統合
   - 100% 純粋 `.jots` 製カーネル 3 種を新規構築：`kernels/spmv_csr_f32.jots`（封印 CSR `vgatherdps` SpMV）、`kernels/fft_radix4_f32.jots`（Split-Complex AVX2 Radix-4/2 1D FFT、$N=4096$ で 39.7 GF/s）、`kernels/stencil_heat2d_f32.jots`（帯状キャッシュブロック 2D 5 点 PDE ステンシル）
   - Windows MSVC / Linux GCC 13.3 両環境で **38/38 スイート・843/843 レビュー検査全通過（警告 0・指摘ゼロ）**、全 6 カーネルのクロス OS 不動点＆ARM64 クロス ISA 一致完了
-- **Phase 3.3（着手中）**：AI 推論カーネル（**INT8/Q8 量子化 GEMV/GEMM**、融合 **RMSNorm / Softmax / FlashAttention タイル**）
-- **Phase 3.4（計画）**：Google Colab（OpenBLAS / FFTW / GCC / Clang / Rust / PyTorch CPU）＋ローカル i7-12700K 実測対決
+- **Phase 3.3（完了）**：AI 推論・量子化カーネル — [PHASE_3_SPEC.md](PHASE_3_SPEC.md)
+  - Stage 0 / Stage 1 / `JOT-S1-CERT/1` / ARM64 全統一で厳密 INT8 ドット積 `idot.i8x16`（`vpmovsxbw`+`vpmaddwd`+`vpaddd`、全 `i8 ∈ [-128,127]` 飽和ゼロ）、`reduce.max`、検証済み高速指数関数 `fexp.fast`（全 $2^{32}$ `f32` 入力で Stage 0 == Stage 1 ビット一致・相対誤差 `1.78e-7`）を統合
+  - 100% 純粋 `.jots` 製 AI カーネル 5 種（全種 YMM スピル 0）：`kernels/q8_gemv_f32.jots`・`kernels/q8_gemm_f32.jots`（69.6 GMAC/s）・`kernels/rmsnorm_f32.jots`・`kernels/softmax_f32.jots`・`kernels/flash_attn_tile_f32.jots`（$O(1)$ 補助メモリオンライン FlashAttention）
+  - Windows MSVC / Linux GCC 13.3 両環境で **39/39 スイート・926/926 レビュー検査全通過（警告 0）**、全 11 カーネルのクロス OS 不動点＆ARM64 クロス ISA 一致完了
+- **Phase 3.4（次期）**：全 11 HPC・AI カーネルの Google Colab（OpenBLAS / FFTW / GCC 13 / Clang 18 / Rust 1.75 / PyTorch CPU）＋ローカル i7-12700K 実測対決
 
 ---
 

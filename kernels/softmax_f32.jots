@@ -98,7 +98,7 @@
 }
 @silicon[x86_64.avx2_golden_cove] lowers(pipe<W=8>) verifies_hybrid(spec) {
   abi.reg_graph in(Rows=>rcx, D=>rdx, X=>r8, ctx=>r9) out(none) clobber(rax, rcx, rdx, r8, r9, r10, r11, ymm0..ymm5) save(rbx, rbp, rsi, rdi, r12, r13, r14, r15, ymm6..ymm15) preserve(win64_nonvolatile)
-  abi.spill_frame(auto, max_scratch=512)
+  abi.spill_frame(auto, max_scratch=0)
   code.dsb_align(64)
   uop.lower(wave_ssa)
   proof.hazard_free(no_syscall, no_rowhammer, no_evex, no_indirect_branch, vzeroupper_before_ret, wx_cfi)
