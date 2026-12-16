@@ -131,3 +131,106 @@ All three kernels MUST be **100% pure canonical `.jots`** (`@cap.grant(none)`), 
      - `triad_nt_f32` actually emits `vmovntps` (`0F 2B`) and `sfence` (`0F AE F8`) before epilogue/ret, AND negative TCB tests verify `JOT-S1-CERT/1` rejects: (a) `store.vec_nt<8>` without `proof.align(R, 32)`, (b) tampered/missing `sfence` when `vmovntps` is present, (c) branch bypassing `sfence`!
      - `gemm_f32` actually emits `vbroadcastss ymm, [mem]` (`0F38 18` memory form) and has **zero YMM stack spills** inside the `6×16` inner K-loop!
    - `scripts/bootstrap_stage1.ps1` and `scripts/bootstrap_stage1.sh` extended (or clean verification step) to also certify & cross-check the 3 `kernels/*.jots` libraries!
+
+---
+
+## Slice 3.2 Detailed Specification — Sparse Linear Algebra (`vgatherdps`), Radix-4 FFT & 2D PDE Stencil
+
+### 1. Stage 0 & Stage 1 Compiler / TCB Extensions
+
+#### 1.1 Stage 1 `gather<8>` (`vgatherdps`) + Sealed CSR Region Syntax + `JOT-S1-CERT/1` VSIB Verification
+Bring `jot`'s verified zero-bounds-check `vgatherdps` SpMV path natively into self-hosted **Stage 1 `jotc`** (`stage1/`):
+- **Parser (`stage1/parser.jots`)**:
+  - Accept `region<csr_ptr<...>, ...>` and `region<index<...>, ...>` in `@axiom` parameter lists (lowering element type to `u32`, matching Stage 0's `src/jot_wave_compiler.hpp`).
+  - Parse `%v:v<8,f32> = gather<8>(R, %idx, %mask)` where `R` is `region<f32, ...>` (or `region_mut<f32, ...>`), `%idx` is `v<8,u32>`, and `%mask` is `mask<8>`.
+- **Codegen & Register Allocation (`stage1/codegen_x64.jots`, `stage1/runtime_x64.jots`)**:
+  - Lower `gather<8>(R, %idx, %mask)` to:
+    1. Zero `dst` (`vxorps ymm_dst, ymm_dst, ymm_dst`) so inactive lanes deterministically evaluate to `+0.0`.
+    2. Materialize a private scratch mask register (all-ones via `vpcmpeqd ymm_msk, ymm_msk, ymm_msk` when `%mask` is `mask.all_true<8>()`, or `vmovdqa ymm_msk, ymm_mask` otherwise, since `vgatherdps` clears the mask register as lanes complete).
+    3. Emit **`vgatherdps ymm_dst, dword ptr [rBase + ymm_idx*4], ymm_msk`** (`VEX.256.66.0F38.W0 92 /r` with VSIB byte `scale=2 (4B), index=ymm_idx, base=rBase`).
+  - **Strict Hardware `#UD` Prevention**: enforce pairwise-distinct YMM coloring `(dst != idx && dst != msk && idx != msk)` in interference/coloring (if `rBase` is `rbp`/`r13`, encode `mod=01 disp8=0` so VSIB never uses `mod=00, base=101b`).
+- **Stage 1 Independent Minimal TCB (`JOT-S1-CERT/1` in `stage1/emit_exe.jots`)**:
+  - Decode `vgatherdps` (`map=2 [0F38], pp=1 [66], opc=0x92, W=0, L=1`) with dedicated VSIB validation matching Stage 0 (`src/jot_tcb.hpp`):
+    - Reject non-memory ModRM (`mod == 3`), missing SIB (`rm != 4`), baseless `mod == 0 && base == 5` (no absolute disp32 gather), or `W == 1`.
+    - Reject hardware `#UD` aliasing: `reg == vvvv || reg == vsib_index || vvvv == vsib_index` -> `ERROR 8`!
+    - Track both `reg` (`dst`) and `vvvv` (`mask`) as written by `vgatherdps` for Win64 non-volatile `xmm6..15` preservation checks!
+- **Stage 1 Compatibility Check**:
+  - Both the existing **`examples/spmv_csr_f32.jots`** AND the new **`kernels/spmv_csr_f32.jots`** MUST compile and pass `jotc2 <file> --verify` (`JOT-S1-CERT/1`) and produce `dll` + `elf-so` matching Stage 0 bit-for-bit!
+
+#### 1.2 Software Prefetch Hint (`hint.prefetch_t0`) in Stage 0, Stage 1 & `JOT-S1-CERT/1`
+Add a clean, non-faulting software prefetch statement to **Stage 0** (`src/jot_wave_compiler.hpp`, `src/jot_tcb.hpp`, `src/jot_hybrid_verify.hpp`, `src/jot_arm64_wave_compiler.hpp`, `src/jot_projector.hpp`) AND **Stage 1** (`stage1/`):
+- **Syntax**: `hint.prefetch_t0(R, idx)` — prefetches `&R[idx]` into L1/L2 cache using `prefetcht0 byte ptr [R + idx*elem_bytes]` (`0F 18 /1`).
+- **Safety**: `prefetcht0` is architecturally non-faulting on x86-64 (never raises `#PF`/`#GP` even past region end, never writes memory, never changes observable state).
+- **Stage 0 & Stage 1 TCB**: whitelist `0F 18 /1` (`prefetcht0`, memory operand only, never RIP-relative in Stage 1) in `JOT-S1-CERT/1` (`X64_FACTS`), and confirm `src/jot_tcb.hpp` / `src/jot_hybrid_verify.hpp` accept and emulate `prefetcht0` as a side-effect-free no-op! On ARM64 (`src/jot_arm64_wave_compiler.hpp`), lower cleanly as a side-effect-free no-op (or `prfm` if whitelisted in `jot_arm64_tcb.hpp`).
+
+---
+
+### 2. Pure `.jots` Certified Phase 3.2 Kernels (`kernels/`)
+
+All three kernels MUST be **100% pure canonical `.jots`** (`@cap.grant(none)`), pass **Stage 0 `jot verify --no-cache`** (`JOT-CERT/6` + `JOT-HYBRID/8`), pass **Stage 1 `jotc <file> --verify`** (`JOT-S1-CERT/1`), emit **cross-OS bit-identical `dll` and `elf-so`**, AND pass ARM64 compilation + ARM64 TCB + ARM64 emulator parity (where supported by Stage 0 ARM64)!
+
+#### 2.1 `kernels/spmv_csr_f32.jots` — High-Throughput Sealed-CSR `vgatherdps` SpMV
+- **Unit & Signature**:
+  ```
+  @unit spmv_csr_f32
+  @cap.grant(none)
+  @axiom spec(NRows:u64, row_ptr:region<csr_ptr<NNZ>, NRows+1>, col_idx:region<index<X>, NNZ>, val:region<f32, NNZ>, X:region<f32, NCols>, Y:region_mut<f32, NRows>) -> void
+  ```
+  - `fp.mode(bounded_reassoc, ftz_daz=off)`, sealed `row_ptr` / `col_idx` / `val`, `req region.disjoint` for all pairs.
+- **Optimization Architecture**:
+  - 2× unrolled `vgatherdps` + `ffma` inner vector loop (`step 8 unroll(2)`) with `hint.prefetch_t0(col_idx, %k + 32)` and `hint.prefetch_t0(val, %k + 32)` for long rows, plus clean masked tail (`load.masked<8>` + `gather<8>` + `ffma` + `reduce.add`) for `row_len % 8 != 0`.
+  - Handles empty rows (`row_len == 0` -> `Y[r] = 0.0`), short rows (`1..7`), long rows (`> 1000`), and `NRows == 0`.
+
+#### 2.2 `kernels/fft_radix4_f32.jots` — Split-Complex AVX2 Radix-4 / Radix-2 1D FFT
+- **Unit & Signature**:
+  ```
+  @unit fft_radix4_f32
+  @cap.grant(none)
+  @axiom spec(N:u64, Re:region_mut<f32, N>, Im:region_mut<f32, N>, TwRe:region<f32, N>, TwIm:region<f32, N>) -> void
+  ```
+  - `fp.mode(bounded_reassoc, ftz_daz=off)`, `req proof.pow2(N)`, `req proof.align(Re, 32)`, `req proof.align(Im, 32)`, `req proof.align(TwRe, 32)`, `req proof.align(TwIm, 32)`, `req region.disjoint(...)`, `req proof.size(N <= 1048576)`.
+  - **Twiddle Table Contract (standard packed power-of-two table, `N` floats each)**:
+    - For every butterfly half-size `h = 1, 2, 4, ..., N/2` and `j in 0..h`:
+      `TwRe[h + j] = cos(-2*pi*j / (2*h))`, `TwIm[h + j] = sin(-2*pi*j / (2*h))` (`TwRe[0] = 1, TwIm[0] = 0`).
+    - Notice for every `h >= 8`, `TwRe[h .. h + h)` is **contiguous and 32-byte aligned**!
+- **Algorithm & Optimization Architecture**:
+  - Computes in-place forward DFT: `X[k] = sum_{n=0..N-1} x[n] * exp(-2*pi*i * k * n / N)` for any power-of-two `N >= 1` (`N = 1, 2, 4, 8, 16, 32, ..., 65536+`).
+  - Step 1: In-place bit-reversal permutation (`N >= 2`).
+  - Step 2: Small stages (`h = 1, 2, 4`, scalar/fused in-cache passes).
+  - Step 3: Large stages (`h >= 8`):
+    - **AVX2 Radix-4 stages** (`q = h`, span `4*q` whenever `4*q <= N`): processes 8 butterflies in parallel using contiguous 32B-aligned `load.vec<8>` for `(a0, a1, a2, a3)` and loads ONLY `W1 = (TwRe[2*q + j], TwIm[2*q + j])`, deriving `W2 = W1*W1` and `W3 = W1*W2` in YMM registers (or reading `TwRe[q + j]` / `TwRe[2*q + j]`) — **2× less memory traffic than Radix-2**, zero YMM spills inside Stage 1's 15 YMMs!
+    - Final **AVX2 Radix-2 stage** when remaining `2*h == N` (odd `log2(N)`).
+  - Verified against double-precision O(N²) DFT oracle (`max_rel_err <= 1e-4` across `N = 1, 2, 4, 8, 16, 32, 64, 256, 1024, 4096`, plus Parseval energy preservation!).
+
+#### 2.3 `kernels/stencil_heat2d_f32.jots` — Cache-Blocked 2D 5-Point Heat / Poisson PDE Stencil
+- **Unit & Signature**:
+  ```
+  @unit stencil_heat2d_f32
+  @cap.grant(none)
+  @axiom spec(H:u64, W:u64, U_in:region<f32, H*W>, U_out:region_mut<f32, H*W>, c_center:f32, c_orth:f32) -> void
+  ```
+  - `fp.mode(bounded_reassoc, ftz_daz=off)`, `req region.disjoint(U_in, U_out)`, `req proof.align(U_in, 4)`, `req proof.align(U_out, 4)`.
+- **Contract & Optimization Architecture**:
+  - Boundary cells (`r == 0 || r == H-1 || c == 0 || c == W-1`): copied unchanged `U_out[r*W + c] = U_in[r*W + c]`.
+  - Interior cells (`1 <= r < H-1`, `1 <= c < W-1`):
+    `U_out[r*W + c] = c_center * U_in[r*W + c] + c_orth * (U_in[(r-1)*W + c] + U_in[(r+1)*W + c] + U_in[r*W + c - 1] + U_in[r*W + c + 1])`.
+  - **Horizontal Strip Cache Blocking (`BW = 256`) + AVX2 FMA**:
+    - Sweeps interior column strips of width `BW = 256` vertically over `r = 1 .. H - 2` so rows `r-1`, `r`, `r+1` remain L1d-resident!
+    - Vector inner loop (`step 8 unroll(2)`) with `load.vec<8>(U_in, ..., align=4)` + `hint.prefetch_t0(U_in, (r + 2)*W + c)` + `ffma` + `store.vec<8>(U_out, ..., align=4)` + masked tail for `(c_end - c) % 8 != 0`.
+  - Handles degenerate shapes cleanly: `H = 0`, `W = 0`, `1×1`, `2×2`, `3×3`, `3×17`, `19×33`, `128×128`, `512×512`.
+
+---
+
+### 3. Quality, Verification & Cross-Review Gates (Slice 3.2)
+
+1. **Zero Regressions**:
+   - All existing **37/37 suites** and **767/767 review checks** PASS on Windows MSVC (`/W4 /WX`, 0 warnings) and Linux GCC 13.3 (`-Wall -Wextra -Werror`, 0 warnings).
+   - Stage 1 3-stage fixed-point bootstrap (`scripts/bootstrap_stage1.ps1` & `scripts/bootstrap_stage1.sh`) PASSES with `SHA-256(jotc2) == SHA-256(jotc3)`, cross-OS byte equality, and `stage1/jotc` staying well within limits (`fn_count <= 511`, `depth <= 16`, `stack <= 4096 B`).
+2. **New Phase 3.2 Verification & Tests (Suite 38 + `review_phase_3_2`, written independently by GPT-6.3 Astra)**:
+   - Stage 0 `jot verify --no-cache` AND Stage 1 `jotc2 <kernel> --verify` PASS on all 3 new `kernels/*.jots` AND `examples/spmv_csr_f32.jots`, with cross-OS identical `cert=` / `ir_root=` and `.dll` / `.so`!
+   - Machine-code & TCB checks:
+     - `spmv_csr_f32` emits `vgatherdps` (`0F38 92`) with pairwise-distinct `(dst, index, mask)` AND `prefetcht0` (`0F 18 /1`).
+     - `JOT-S1-CERT/1` rejects tampered/invalid VSIB encodings (`dst == mask`, `dst == index`, `index == mask`, `W == 1`, baseless `mod=0, base=5`) with `ERROR 8`!
+     - `fft_radix4_f32` matches double-precision O(N²) DFT oracle across `N = 1, 2, 4, 8, 16, 32, 64, 256, 1024, 4096` (including odd and even `log2(N)`!), preserves Parseval's identity, and leaves canaries untouched.
+     - `stencil_heat2d_f32` matches exact 5-point PDE reference across degenerate (`0×0`, `1×5`, `2×2`, `3×3`), prime (`19×37`), and large (`256×256`, `512×512`) grids, preserving boundary cells and canaries.
+   - ARM64 parity verified for all Phase 3.2 kernels supported by Stage 0 ARM64 compiler!
