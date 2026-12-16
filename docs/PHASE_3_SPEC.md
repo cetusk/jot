@@ -264,9 +264,9 @@ Add two clean primitives for Softmax & FlashAttention across **Stage 0**, **Stag
 - **`%e:v<8,f32> = fexp.fast(%x:v<8,f32>)`** (and scalar `%es:f32 = fexp.fast(%xs:f32)` if needed):
   - **Exact Mathematical Contract**:
     - Clamps input to `[-87.33654f, 88.72284f]` (`x <= -87.33654f` produces `0.0f` or `<= 1.2e-38f`, no `NaN`/`Inf` on valid attention/softmax logits `x <= 0.0f`!).
-    - Uses Cody-Waite range reduction (`k = round(x * log2(e))`, `r = x - k*ln2_hi - k*ln2_lo`) + degree-5 minimax polynomial on `r in [-ln2/2, ln2/2]` + IEEE exponent scaling `2^k = bitcast_f32((i32(k) + 127) << 23)` via `vcvttps2dq` (`0F 5B`, `pp=1`) + `vpaddd` (`0F FE`, `pp=1`) + `vpslld imm8` (`0F 72 /6`, `pp=1`) + `vmulps`!
+    - Uses Cody-Waite range reduction (`k = round(x * log2(e))`, `r = x - k*ln2_hi - k*ln2_lo`) + degree-5 minimax polynomial on `r in [-ln2/2, ln2/2]` + IEEE exponent scaling `2^k = bitcast_f32((i32(k) + 127) << 23)` via `vcvttps2dq` (`0F 5B`, `pp=2` / `F3`) + `vpaddd` (`0F FE`, `pp=1`) + `vpslld imm8` (`0F 72 /6`, `pp=1`) + `vmulps`!
     - **Accuracy Bound**: relative error `|fexp.fast(x) - exp(x)| / exp(x) <= 2e-6` for all `x in [-80.0f, 80.0f]` (and bit-identical between Stage 0, Stage 1, and ARM64!).
-  - **`JOT-S1-CERT/1`**: whitelist `vcvttps2dq` (`0F 5B`, `pp=1`) and `vpslld ymm, ymm, imm8` (`0F 72 /6`, `pp=1`) in `X64_FACTS`, and ensure constant pool holds the polynomial / magic constants cleanly for both executables and shared libraries (`dll` / `elf-so`).
+  - **`JOT-S1-CERT/1`**: whitelist `vcvttps2dq` (`0F 5B`, `pp=2` / `F3`) and `vpslld ymm, ymm, imm8` (`0F 72 /6`, `pp=1`) in `X64_FACTS`, and ensure constant pool holds the polynomial / magic constants cleanly for both executables and shared libraries (`dll` / `elf-so`).
 
 ---
 
