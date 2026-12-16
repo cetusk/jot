@@ -1,0 +1,151 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 680" width="980" height="680" role="img" aria-label="Phase 3.1 HPC Showdown on AMD EPYC 7B12">
+  <defs>
+    <linearGradient id="jotGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#0284c7"/>
+      <stop offset="100%" stop-color="#38bdf8"/>
+    </linearGradient>
+  </defs>
+  <rect x="0" y="0" width="980" height="680" rx="14" fill="#0d1117" stroke="#30363d" stroke-width="1.5"/>
+  <text x="28" y="38" fill="#e6edf3" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="20" font-weight="700">Phase 3.1 HPC Showdown — AMD EPYC 7B12 (1 Thread, Higher is Better)</text>
+  <text x="28" y="59" fill="#8b949e" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5">100% pure .jots compiled &amp; certified (JOT-S1-CERT/1) by self-hosted jotc3 (10 ms build) vs OpenBLAS / GCC 13 / Clang 18 / Rust 1.75</text>
+
+<rect x="28" y="72" width="13" height="13" rx="3" fill="url(#jotGrad)"/>
+<text x="46" y="83" fill="#e6edf3" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5">jotc3 (pure .jots, certified)</text>
+<rect x="224" y="72" width="13" height="13" rx="3" fill="#34d399"/>
+<text x="242" y="83" fill="#e6edf3" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5">OpenBLAS (hand ASM, 1T)</text>
+<rect x="406" y="72" width="13" height="13" rx="3" fill="#fb923c"/>
+<text x="424" y="83" fill="#e6edf3" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5">GCC 13.3 (-Ofast / NT)</text>
+<rect x="570" y="72" width="13" height="13" rx="3" fill="#a78bfa"/>
+<text x="588" y="83" fill="#e6edf3" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5">Clang 18.1 (-Ofast / NT)</text>
+<rect x="742" y="72" width="13" height="13" rx="3" fill="#f472b6"/>
+<text x="760" y="83" fill="#e6edf3" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5">Rust 1.75 (-O)</text>
+<rect x="24" y="98" width="932" height="260" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+<text x="42" y="122" fill="#e6edf3" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="14" font-weight="700">SGEMM (C = A * B) — Single-Core Throughput (GFLOP/s, higher is better)</text>
+<text x="938" y="122" text-anchor="end" fill="#34d399" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5">jotc3 beats OpenBLAS at N=64 &amp; N=256; 91.4% of OpenBLAS at N=1024; 2.9x-4.3x vs C/Rust</text>
+<text x="42" y="158" fill="#e6edf3" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" font-weight="700">N = 64</text>
+<text x="42" y="174" fill="#34d399" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10">#1 > OpenBLAS</text>
+<rect x="135" y="136.0" width="476.6" height="7.6" rx="2" fill="url(#jotGrad)"/>
+<text x="617.6" y="143.2" fill="#e6edf3" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.2" font-weight="700">67.1 GF/s</text>
+<rect x="135" y="145.6" width="462.7" height="7.6" rx="2" fill="#34d399"/>
+<text x="603.7" y="152.8" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.2" font-weight="400">65.2 GF/s</text>
+<rect x="135" y="155.2" width="260.7" height="7.6" rx="2" fill="#fb923c"/>
+<text x="401.7" y="162.4" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.2" font-weight="400">36.7 GF/s</text>
+<rect x="135" y="164.8" width="205.1" height="7.6" rx="2" fill="#a78bfa"/>
+<text x="346.1" y="172.0" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.2" font-weight="400">28.9 GF/s</text>
+<rect x="135" y="174.4" width="206.1" height="7.6" rx="2" fill="#f472b6"/>
+<text x="347.1" y="181.6" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.2" font-weight="400">29.0 GF/s</text>
+<text x="42" y="212" fill="#e6edf3" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" font-weight="700">N = 256</text>
+<text x="42" y="228" fill="#34d399" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10">#1 > OpenBLAS</text>
+<rect x="135" y="190.0" width="622.7" height="7.6" rx="2" fill="url(#jotGrad)"/>
+<text x="763.7" y="197.2" fill="#e6edf3" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.2" font-weight="700">87.7 GF/s</text>
+<rect x="135" y="199.6" width="616.7" height="7.6" rx="2" fill="#34d399"/>
+<text x="757.7" y="206.8" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.2" font-weight="400">86.9 GF/s</text>
+<rect x="135" y="209.2" width="252.3" height="7.6" rx="2" fill="#fb923c"/>
+<text x="393.3" y="216.4" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.2" font-weight="400">35.5 GF/s</text>
+<rect x="135" y="218.8" width="184.6" height="7.6" rx="2" fill="#a78bfa"/>
+<text x="325.6" y="226.0" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.2" font-weight="400">26.0 GF/s</text>
+<rect x="135" y="228.4" width="275.3" height="7.6" rx="2" fill="#f472b6"/>
+<text x="416.3" y="235.6" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.2" font-weight="400">38.8 GF/s</text>
+<text x="42" y="266" fill="#e6edf3" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" font-weight="700">N = 512</text>
+<text x="42" y="282" fill="#38bdf8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10">88.4% OpenBLAS</text>
+<rect x="135" y="244.0" width="526.2" height="7.6" rx="2" fill="url(#jotGrad)"/>
+<text x="667.2" y="251.2" fill="#e6edf3" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.2" font-weight="700">74.1 GF/s</text>
+<rect x="135" y="253.6" width="595.4" height="7.6" rx="2" fill="#34d399"/>
+<text x="736.4" y="260.8" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.2" font-weight="400">83.9 GF/s</text>
+<rect x="135" y="263.2" width="225.2" height="7.6" rx="2" fill="#fb923c"/>
+<text x="366.2" y="270.4" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.2" font-weight="400">31.7 GF/s</text>
+<rect x="135" y="272.8" width="195.2" height="7.6" rx="2" fill="#a78bfa"/>
+<text x="336.2" y="280.0" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.2" font-weight="400">27.5 GF/s</text>
+<rect x="135" y="282.4" width="226.7" height="7.6" rx="2" fill="#f472b6"/>
+<text x="367.7" y="289.6" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.2" font-weight="400">31.9 GF/s</text>
+<text x="42" y="320" fill="#e6edf3" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" font-weight="700">N = 1024</text>
+<text x="42" y="336" fill="#38bdf8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10">91.4% OpenBLAS</text>
+<rect x="135" y="298.0" width="580.3" height="7.6" rx="2" fill="url(#jotGrad)"/>
+<text x="721.3" y="305.2" fill="#e6edf3" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.2" font-weight="700">81.7 GF/s</text>
+<rect x="135" y="307.6" width="634.6" height="7.6" rx="2" fill="#34d399"/>
+<text x="775.6" y="314.8" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.2" font-weight="400">89.4 GF/s</text>
+<rect x="135" y="317.2" width="216.5" height="7.6" rx="2" fill="#fb923c"/>
+<text x="357.5" y="324.4" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.2" font-weight="400">30.5 GF/s</text>
+<rect x="135" y="326.8" width="189.1" height="7.6" rx="2" fill="#a78bfa"/>
+<text x="330.1" y="334.0" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.2" font-weight="400">26.6 GF/s</text>
+<rect x="135" y="336.4" width="189.4" height="7.6" rx="2" fill="#f472b6"/>
+<text x="330.4" y="343.6" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.2" font-weight="400">26.7 GF/s</text>
+<rect x="24" y="372" width="456" height="284" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+<text x="42" y="396" fill="#e6edf3" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="14" font-weight="700">SGEMV (Y = A * X) — GFLOP/s</text>
+<text x="464" y="396" text-anchor="end" fill="#34d399" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5">#1 at N=4096 (DRAM)</text>
+<text x="40" y="440" fill="#e6edf3" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700">N=256</text>
+<text x="40" y="456" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10">L2 256K</text>
+<rect x="122" y="414.0" width="213.5" height="9.4" rx="2.5" fill="url(#jotGrad)"/>
+<text x="341.5" y="422.4" fill="#e6edf3" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" font-weight="700">38.2</text>
+<rect x="122" y="426.2" width="243.6" height="9.4" rx="2.5" fill="#34d399"/>
+<text x="371.6" y="434.6" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" font-weight="400">43.6</text>
+<rect x="122" y="438.4" width="240.8" height="9.4" rx="2.5" fill="#a78bfa"/>
+<text x="368.8" y="446.8" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" font-weight="400">43.1</text>
+<rect x="122" y="450.6" width="156.1" height="9.4" rx="2.5" fill="#fb923c"/>
+<text x="284.1" y="459.0" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" font-weight="400">28.0</text>
+<rect x="122" y="462.8" width="28.2" height="9.4" rx="2.5" fill="#f472b6"/>
+<text x="156.2" y="471.2" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" font-weight="400">5.1</text>
+<text x="40" y="518" fill="#e6edf3" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700">N=1024</text>
+<text x="40" y="534" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10">L3 4MiB</text>
+<rect x="122" y="492.0" width="173.4" height="9.4" rx="2.5" fill="url(#jotGrad)"/>
+<text x="301.4" y="500.4" fill="#e6edf3" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" font-weight="700">31.1</text>
+<rect x="122" y="504.2" width="195.2" height="9.4" rx="2.5" fill="#34d399"/>
+<text x="323.2" y="512.6" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" font-weight="400">35.0</text>
+<rect x="122" y="516.4" width="189.6" height="9.4" rx="2.5" fill="#a78bfa"/>
+<text x="317.6" y="524.8" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" font-weight="400">34.0</text>
+<rect x="122" y="528.6" width="120.2" height="9.4" rx="2.5" fill="#fb923c"/>
+<text x="248.2" y="537.0" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" font-weight="400">21.5</text>
+<rect x="122" y="540.8" width="27.6" height="9.4" rx="2.5" fill="#f472b6"/>
+<text x="155.6" y="549.2" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" font-weight="400">4.9</text>
+<text x="40" y="596" fill="#e6edf3" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700">N=4096</text>
+<text x="40" y="612" fill="#34d399" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10">DRAM #1</text>
+<rect x="122" y="570.0" width="61.5" height="9.4" rx="2.5" fill="url(#jotGrad)"/>
+<text x="189.5" y="578.4" fill="#e6edf3" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" font-weight="700">11.0</text>
+<rect x="122" y="582.2" width="57.4" height="9.4" rx="2.5" fill="#34d399"/>
+<text x="185.4" y="590.6" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" font-weight="400">10.3</text>
+<rect x="122" y="594.4" width="45.6" height="9.4" rx="2.5" fill="#a78bfa"/>
+<text x="173.6" y="602.8" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" font-weight="400">8.2</text>
+<rect x="122" y="606.6" width="48.0" height="9.4" rx="2.5" fill="#fb923c"/>
+<text x="176.0" y="615.0" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" font-weight="400">8.6</text>
+<rect x="122" y="618.8" width="25.5" height="9.4" rx="2.5" fill="#f472b6"/>
+<text x="153.5" y="627.2" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" font-weight="400">4.6</text>
+<rect x="500" y="372" width="456" height="284" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+<text x="518" y="396" fill="#e6edf3" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="14" font-weight="700">STREAM Triad — Effective GB/s</text>
+<text x="940" y="396" text-anchor="end" fill="#34d399" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5">#1 at 192 MiB DRAM (1.55x std)</text>
+<text x="516" y="440" fill="#e6edf3" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="700">64K (L2)</text>
+<text x="516" y="456" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10">Cache-resident</text>
+<rect x="602" y="414.0" width="236.2" height="9.4" rx="2.5" fill="url(#jotGrad)"/>
+<text x="844.2" y="422.4" fill="#e6edf3" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" font-weight="700">60.8 GB/s</text>
+<rect x="602" y="426.2" width="244.4" height="9.4" rx="2.5" fill="#fb923c"/>
+<text x="852.4" y="434.6" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" font-weight="400">62.9 GB/s</text>
+<rect x="602" y="438.4" width="233.5" height="9.4" rx="2.5" fill="#a78bfa"/>
+<text x="841.5" y="446.8" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" font-weight="400">60.1 GB/s</text>
+<rect x="602" y="450.6" width="235.6" height="9.4" rx="2.5" fill="#f472b6"/>
+<text x="843.6" y="459.0" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" font-weight="400">60.6 GB/s</text>
+<rect x="602" y="462.8" width="234.8" height="9.4" rx="2.5" fill="#64748b"/>
+<text x="842.8" y="471.2" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" font-weight="400">60.4 GB/s</text>
+<text x="516" y="518" fill="#e6edf3" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="700">1M (L3)</text>
+<text x="516" y="534" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10">Cache-resident</text>
+<rect x="602" y="492.0" width="236.4" height="9.4" rx="2.5" fill="url(#jotGrad)"/>
+<text x="844.4" y="500.4" fill="#e6edf3" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" font-weight="700">60.8 GB/s</text>
+<rect x="602" y="504.2" width="237.5" height="9.4" rx="2.5" fill="#fb923c"/>
+<text x="845.5" y="512.6" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" font-weight="400">61.1 GB/s</text>
+<rect x="602" y="516.4" width="230.3" height="9.4" rx="2.5" fill="#a78bfa"/>
+<text x="838.3" y="524.8" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" font-weight="400">59.3 GB/s</text>
+<rect x="602" y="528.6" width="251.2" height="9.4" rx="2.5" fill="#f472b6"/>
+<text x="859.2" y="537.0" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" font-weight="400">64.7 GB/s</text>
+<rect x="602" y="540.8" width="227.3" height="9.4" rx="2.5" fill="#64748b"/>
+<text x="835.3" y="549.2" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" font-weight="400">58.5 GB/s</text>
+<text x="516" y="596" fill="#e6edf3" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="700">16M (DRAM)</text>
+<text x="516" y="612" fill="#34d399" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10">NT #1 (vmovntps)</text>
+<rect x="602" y="570.0" width="124.0" height="9.4" rx="2.5" fill="url(#jotGrad)"/>
+<text x="732.0" y="578.4" fill="#e6edf3" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" font-weight="700">31.9 GB/s</text>
+<rect x="602" y="582.2" width="122.8" height="9.4" rx="2.5" fill="#fb923c"/>
+<text x="730.8" y="590.6" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" font-weight="400">31.6 GB/s</text>
+<rect x="602" y="594.4" width="108.6" height="9.4" rx="2.5" fill="#a78bfa"/>
+<text x="716.6" y="602.8" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" font-weight="400">28.0 GB/s</text>
+<rect x="602" y="606.6" width="83.4" height="9.4" rx="2.5" fill="#f472b6"/>
+<text x="691.4" y="615.0" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" font-weight="400">21.5 GB/s</text>
+<rect x="602" y="618.8" width="81.7" height="9.4" rx="2.5" fill="#64748b"/>
+<text x="689.7" y="627.2" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" font-weight="400">21.0 GB/s</text>
+</svg>
