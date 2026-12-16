@@ -1,4 +1,4 @@
-// Milestone 0.1.1 through Phase 3.2, Win64 and SysV / AVX2. Mutated machine code is for static checks only.
+// Milestone 0.1.1 through Phase 3.3, Win64 and SysV / AVX2. Mutated machine code is for static checks only.
 #include "jot_aot_emit.hpp"
 #include "jot_cache.hpp"
 #include "jot_runtime_win64.hpp"
@@ -21,6 +21,7 @@
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <functional>
 #include <future>
 #include <initializer_list>
 #include <iterator>
@@ -10169,6 +10170,498 @@ void review_phase_3_2(const fs::path& dir, Expect expect) {
     expect(rejects(change(grid, "bit.shl(%b, 8)", "bit.shl(%b, 7)"), oracle), "3.2 overlapping horizontal strips");
 }
 
+// 39. AI inference. Compare the two native ABIs bit for bit. On representative
+// shapes generic25 also certifies and emulates the NEON code, checking every
+// region and the AAPCS64 nonvolatile registers against the Stage 0 call.
+namespace phase33 {
+using dense::Buffer;
+using s4::U;
+using s5::Ins;
+
+struct Case {
+    const s4::Kernel& k;
+    const UnitIR& ir;
+    std::string where;
+    Buffer ref, out;
+
+    Case(const s4::Kernel& kernel, const UnitIR& unit, std::string dims, U size)
+        : k(kernel), ir(unit), where(kernel.symbol + " " + dims), ref(size), out(size) {
+        ref.fill(-111);
+        out.fill(-222);
+    }
+    void run(std::initializer_list<GA> args, bool arm) const {
+        if (arm) generic25(ir, k.stage0, args);
+        else require(ffi_call_wave_generic(k.stage0, verify_ir(ir).contract, args));
+    }
+    void parity() const {
+        check(ref.intact() && out.intact(), where + " output red zones");
+        for (U i = 0; i < ref.n; ++i)
+            if (!same_f32(ref.p[i], out.p[i]))
+                throw std::runtime_error(std::format("{} [{}] Stage 0 {} Stage 1 {}", where, i, ref.p[i], out.p[i]));
+    }
+    void compare(U i, double want, double tolerance) const {
+        if (!(std::abs(ref.p[i] - want) <= tolerance))
+            throw std::runtime_error(std::format("{} [{}] got {}, expected {} within {}", where, i, ref.p[i], want, tolerance));
+    }
+};
+
+void quantized(const s4::Kernel& k, const UnitIR& ir, bool matrix, U m, U n, U nb, int extreme = 0) {
+    Case c(k, ir, std::format("{}x{} NB={} extreme={}", m, n, nb, extreme), m*n);
+    const U width = nb * 32;
+    // Offset the two signed-byte inputs independently. Keep non-null pointers
+    // even for zero extents and make any use of padding visible in the result.
+    std::vector<int8_t> a(m*width + 17, 43), b(n*width + 19, 71);
+    int8_t* const x = a.data() + 1;
+    int8_t* const y = b.data() + 3;
+    Buffer s(matrix ? m+n : m*nb), t(matrix ? 0 : nb);
+    std::mt19937 g(3301);
+    for (U i = 0; i < m*width; ++i) x[i] = int8_t(extreme ? -128 : int(g()%256)-128);
+    for (U i = 0; i < n*width; ++i) y[i] = int8_t(extreme ? extreme : int(g()%256)-128);
+    for (auto* z : {&s, &t})
+        for (U i = 0; i < z->n; ++i) z->p[i] = extreme ? 1.0f : float(1 + g()%997) / 65521.0f;
+    const auto orig_a = a, orig_b = b;
+    const auto scales = s.storage, blocks = t.storage;
+    const auto ra = GA::region(x, m*width), rb = GA::region(y, n*width);
+    if (matrix) {
+        c.run({GA::u64(m), GA::u64(n), GA::u64(nb), ra, rb, s.read(), c.ref.write()}, m <= 7 && nb <= 17);
+        k.call<void>(m, n, nb, x, y, s.p, c.out.p);
+    } else {
+        c.run({GA::u64(m), GA::u64(nb), ra, s.read(), rb, t.read(), c.ref.write()}, m <= 5);
+        k.call<void>(m, nb, x, s.p, y, t.p, c.out.p);
+    }
+    c.parity();
+    check(a == orig_a && b == orig_b && scales == s.storage && blocks == t.storage, c.where + " read-only inputs");
+    for (U r = 0; r < m; ++r) for (U j = 0; j < n; ++j) {
+        int64_t total = 0;
+        double sum = 0;
+        for (U h = 0; h < nb; ++h) {
+            int dot = 0;
+            for (U i = 32*h; i < 32*(h+1); ++i) dot += int(x[r*width+i]) * int(y[j*width+i]);
+            total += dot;
+            if (!matrix) sum += double(s.p[r*nb+h]) * t.p[h] * dot;
+        }
+        if (matrix) {
+            // The GEMM contract rounds the scale product and the integer
+            // conversion separately before the final f32 multiplication.
+            const float scale = float(double(s.p[r]) * s.p[m+j]);
+            c.compare(r*n+j, float(double(scale) * float(total)), 0);
+        } else c.compare(r, sum, extreme ? 0 : 1e-5);
+    }
+}
+
+void rms(const s4::Kernel& k, const UnitIR& ir, U rows, U d, float eps) {
+    Case c(k, ir, std::format("{}x{} eps={}", rows, d, eps), rows*d);
+    Buffer x(rows*d), w(d);  // X, W and both outputs are 4 mod 32
+    std::mt19937 g(3302);
+    w.random(g);
+    for (U i = 0; i < x.n; ++i)
+        x.p[i] = i < d ? 0.f : float(int(g()%2049)-1024) * (i < 2*d ? 0x1p-19f : 0x1p-10f);
+    const auto input = x.storage, weights = w.storage;
+    c.run({GA::u64(rows), GA::u64(d), x.read(), w.read(), c.ref.write(), GA::f32(eps)}, d <= 128);
+    k.call<void>(rows, d, x.p, w.p, c.out.p, eps);
+    c.parity();
+    check(input == x.storage && weights == w.storage, c.where + " read-only inputs");
+    for (U r = 0; d && r < rows; ++r) {
+        const auto p = x.p + r*d;
+        const double squares = std::inner_product(p, p+d, p, 0., std::plus<>(), std::multiplies<double>());
+        const double inv = 1 / std::sqrt(squares / double(d) + eps);
+        for (U i = 0; i < d; ++i) {
+            const double want = p[i] * inv * w.p[i];
+            c.compare(r*d+i, want, 1e-5 * std::abs(want));
+        }
+    }
+}
+
+// Two-pass binary64 reference, independent of the online attention recurrence.
+void probabilities(std::vector<double>& row) {
+    if (row.empty()) return;
+    const double hi = *std::ranges::max_element(row);
+    double sum = 0;
+    for (double& v : row) sum += (v = std::exp(v-hi));
+    for (double& v : row) v /= sum;
+}
+
+void softmax(const s4::Kernel& k, const UnitIR& ir, U rows, U d) {
+    Buffer x(rows*d);
+    std::vector<float> baseline(x.n);
+    for (int shift : {0, 1000, -1000}) {
+        Case c(k, ir, std::format("{}x{} shift={}", rows, d, shift), x.n);
+        // A constant row and an exactly shift-invariant dyadic grid.
+        std::mt19937 g(3303);
+        for (U i = 0; i < x.n; ++i) x.p[i] = float(shift) + (i < d ? 1.f : float(int(g()%513)-256)/32);
+        const auto input = x.storage;
+        c.run({GA::u64(rows), GA::u64(d), x.read(), c.ref.write()}, d <= 257);
+        k.call<void>(rows, d, x.p, c.out.p);
+        c.parity();
+        check(input == x.storage, c.where + " read-only logits");
+        for (U r = 0; d && r < rows; ++r) {
+            std::vector<double> row(x.p+r*d, x.p+(r+1)*d);
+            probabilities(row);
+            double mass = 0;
+            for (U j = 0; j < d; ++j) {
+                const U i = r*d+j;
+                const float p = c.ref.p[i];
+                c.compare(i, r ? row[j] : 1.0/double(d), 1e-5);
+                if (!shift) baseline[i] = p;
+                if (p < 0 || p > 1 || !same_f32(p, baseline[i]))
+                    throw std::runtime_error(std::format("{} [{}] probability {} vs unshifted {}", c.where, i, p, baseline[i]));
+                mass += p;
+            }
+            check(std::abs(mass-1) <= 1e-5, std::format("{} row {} sum {}", c.where, r, mass));
+        }
+    }
+}
+
+void attention(const s4::Kernel& k, const UnitIR& ir, U nq, U nk, U d, bool large = false) {
+    Case c(k, ir, std::format("{}x{}x{} large={}", nq, nk, d, large), nq*d);
+    Buffer q(nq*d), keys(nk*d), v(nk*d);
+    std::mt19937 g(3304);
+    for (auto* x : {&q, &keys, &v})
+        for (U i = 0; i < x->n; ++i) x->p[i] = float(int(g()%2049)-1024)/1024;
+    if (large) {
+        // Successively higher block maxima, then a new maximum in the tail.
+        // The second query reverses the order, retaining the first block.
+        for (U i = 0; i < nq; ++i) std::fill_n(q.p+i*d, d, i%2 ? -16.f : 16.f);
+        for (U j = 0; j < nk; ++j) std::fill_n(keys.p+j*d, d, 16.f + float(j)/64);
+    }
+    const auto queries = q.storage, saved = keys.storage, values = v.storage;
+    c.run({GA::u64(nq), GA::u64(nk), GA::u64(d), q.read(), keys.read(), v.read(), c.ref.write()}, nk <= 17);
+    k.call<void>(nq, nk, d, q.p, keys.p, v.p, c.out.p);
+    c.parity();
+    check(queries == q.storage && saved == keys.storage && values == v.storage, c.where + " read-only Q/K/V");
+    for (U i = 0; d && i < nq; ++i) {
+        std::vector<double> scores(nk);
+        for (U j = 0; j < nk; ++j) {
+            double dot = 0;
+            for (U h = 0; h < d; ++h) dot += double(q.p[i*d+h]) * keys.p[j*d+h];
+            scores[j] = dot / std::sqrt(double(d));
+        }
+        probabilities(scores);
+        for (U h = 0; h < d; ++h) {
+            double want = 0;
+            for (U j = 0; j < nk; ++j) want += scores[j] * v.p[j*d+h];
+            c.compare(i*d+h, want, nk ? 1e-4 : 0);
+        }
+    }
+}
+
+bool opcode(const hv::XInst& x, int map, int pp, int op, bool wide = true) {
+    return x.vex && x.map == map && x.pp == pp && x.opc == op && x.L == wide;
+}
+
+void integer_loops(const Ins& ins, const std::string& where) {
+    // Find every innermost back edge carrying a dot product, including
+    // both remainders. Count all static dots so a skipped loop cannot pass.
+    size_t covered = 0, total = 0, tile = 0;
+    for (const auto& back : ins) {
+        if (opcode(back, 1, 1, 0xf5)) ++total;
+        if (back.target < 0 || size_t(back.target) >= back.offset) continue;
+        const auto inside = [&](const auto& x) { return x.offset >= size_t(back.target) && x.offset < back.offset; };
+        if (std::ranges::any_of(ins, [&](const auto& x) {
+                return inside(x) && x.target >= back.target && size_t(x.target) < x.offset;
+            })) continue;
+        size_t dots = 0, adds = 0;
+        std::string unexpected;
+        for (const auto& x : ins) {
+            if (!inside(x) || !x.vex) continue;
+            if (opcode(x, 1, 1, 0xf5)) ++dots;
+            else if (opcode(x, 1, 1, 0xfe)) ++adds;
+            else if (!opcode(x, 2, 1, 0x20) && !opcode(x, 1, 0, 0x28) && !opcode(x, 1, 1, 0x6f))
+                unexpected = std::format("{} at {:#x}", x.mnemonic, x.offset);
+        }
+        if (!dots) continue;
+        check(unexpected.empty() && adds >= dots, where + " integer-only K loop " + unexpected);
+        tile = std::max(tile, dots);
+        covered += dots;
+    }
+    check(tile >= 8 && covered == total, where + " 4x2 tile and every dot in a checked K loop");
+}
+
+void inspect(const Ins& ins, const std::string& unit, const std::string& format) {
+    const auto where = unit + " " + format;
+    const auto has = [&](int map, int pp, int op, bool wide = true) {
+        return std::ranges::any_of(ins, [&](const auto& x) { return opcode(x, map, pp, op, wide); });
+    };
+    if (unit.starts_with("q8_")) {
+        check(std::ranges::count_if(ins, [](const auto& x) { return opcode(x, 2, 1, 0x20) && x.mem; }) >= 2 &&
+              has(1,1,0xf5) && has(1,1,0xfe) && !has(2,1,0x04), where + " exact signed byte products and vpaddd");
+        check((has(3,1,0x39) || has(3,1,0x19)) && has(1,1,0x70,false) && has(1,1,0xfe,false) &&
+              has(1,1,0x7e,false), where + " integer horizontal sum");
+        if (unit == "q8_gemm_f32") integer_loops(ins, where);
+        else check(std::ranges::any_of(ins, [](const auto& x) {
+            return x.two_byte && x.op2 == 0x18 && x.digit == 1 && x.mem;
+        }), where + " block prefetch");
+    } else if (unit == "rmsnorm_f32") {
+        check(has(2,1,0xb8) && has(1,0,0x59) && has(2,1,0x2c) && has(2,1,0x2e), where + " FMA and masked tails");
+    } else {
+        check(has(1,2,0x5b) && has(1,1,0xfe) && has(1,0,0x59) &&
+              std::ranges::any_of(ins, [](const auto& x) {
+                  return opcode(x, 1, 1, 0x72) && x.digit == 6 && !x.mem && x.imm == 23;
+              }), where + " fexp.fast conversion, shift by 23, bias and scaling");
+        if (unit == "softmax_f32")
+            check(has(3,1,0x19) && has(1,0,0x5f) && has(1,0,0x5f,false) && has(1,0,0xc6,false) && has(1,2,0x5f,false),
+                  where + " vector and horizontal maxima");
+        else check(has(1,2,0x5f,false) && has(2,1,0xb8), where + " online scalar maximum and vector FMA");
+    }
+}
+
+void target(const fs::path& dir, const std::string& unit) {
+    const auto input = unit + ".jots";
+    const auto src = file25(fs::path(__FILE__).parent_path().parent_path() / "kernels" / input);
+    const auto ir = parse(src);
+    const auto ic = verify_ir(ir);
+    const auto obj = require(compile_unit(ir));
+    const auto cert = certify_unit(ir, obj.code);
+    check(ic.ok && !ic.contract.granted_caps && ic.contract.lowering == "wave_ssa" && format_jots(ir) == src &&
+          obj.abi == generic_abi && cert.verified && certificate_intact(cert) && cert.sha256_ir == merkle_root(ir),
+          unit + " pure canonical wave and JOT-CERT/6");
+    s1::put(dir / input, src);
+    const auto [rc, report] = review_cli_json(dir, L"jot.exe verify --no-cache " + fs::path(input).wstring());
+    check(!rc && report.contains("RESULT: VERIFIED") && report.contains("JOT-HYBRID/8 ") && report.contains("(--no-cache)") &&
+          report.contains(to_hex(cert.sha256_ir)) && report.contains(to_hex(cert.cert_digest)), unit + " uncached Stage 0");
+    inspect(require(hv::recover_operands(obj.code, cert.listing)), unit, "Stage 0");
+    for (bool win : {true,false}) {
+        const auto fmt = win ? "dll" : "elf-so";
+        const auto name = unit + (win ? ".dll" : ".so");
+        const auto image = s3::build(dir, input, name, fmt);
+        check(image == s3::build(dir, input, "third_" + name, fmt, s4::third), name + " fixed point");
+        inspect(s5::instructions(dir, unit, win), unit, fmt);
+    }
+    const auto verdict = s5::verdict(dir, input);
+    for (auto driver : {s3::compiler, s4::third}) s1::run(dir / driver, {input, "--verify"}, 0, verdict);
+    check(!fs::exists(dir / "--verify") && verdict.contains("ir_root=" + to_hex(cert.sha256_ir)), unit + " JOT-S1-CERT/1");
+    const auto exe = require(ExecutableUnit::load(obj.code, cert, obj.abi, ic.contract.min_align));
+    const Library25 lib(dir / (unit + s4::suffix));
+    const s4::Kernel k{lib, "jot_" + unit, exe};
+    check(!std::memcmp(lib.symbol<const void*>(k.symbol + "_ir_root"), cert.sha256_ir.data(), 32), unit + " exported root");
+    if (unit == "q8_gemv_f32") {
+        constexpr U shapes[][2]{{0,3},{5,0},{1,1},{3,5},{4,2},{5,7},{17,17}};
+        for (const auto& [m,nb] : shapes) quantized(k, ir, false, m, 1, nb);
+        for (int e : {-128,127}) quantized(k, ir, false, 5, 1, 3, e);
+    } else if (unit == "q8_gemm_f32") {
+        constexpr U shapes[][3]{{0,5,2},{7,0,3},{5,3,0},{1,1,1},{3,5,2},{4,2,4},{7,9,17},{32,32,32}};
+        for (const auto& [m,n,nb] : shapes) quantized(k, ir, true, m, n, nb);
+        for (int e : {-128,127}) quantized(k, ir, true, 5, 3, 2, e);
+        quantized(k, ir, true, 1, 1, 4095, -128);
+    } else if (unit == "rmsnorm_f32") {
+        rms(k, ir, 0, 9, 1e-5f);
+        for (U d : {0,1,7,8,9,33,128,1025,4096})
+            for (float eps : {1e-5f,1e-6f}) rms(k, ir, 3, d, eps);
+    } else if (unit == "softmax_f32") {
+        softmax(k, ir, 0, 9);
+        for (U d : {0,1,7,8,9,33,257,1024,4096,32000}) softmax(k, ir, 3, d);
+    } else {
+        constexpr U shapes[][3]{{0,3,7},{3,0,9},{3,5,0},{1,1,1},{2,5,7},{2,7,9},{3,8,16},{5,17,33},
+                                {16,65,64},{8,33,128},{2,129,64},{1,256,16},{1,512,7}};
+        for (const auto& [q,n,d] : shapes) attention(k, ir, q, n, d);
+        attention(k, ir, 2, 17, 64, true);
+    }
+}
+
+// Exercise the primitive outside softmax. Its positive half and clamp
+// endpoints are otherwise invisible after subtracting the row maximum.
+void exponential(const fs::path& dir) {
+    const auto src = R"(@unit exp_probe
+@cap.grant(none)
+@axiom spec(N:u64, X:region<f32, N>, Y:region_mut<f32, N>) -> void {
+  fp.mode(strict_ieee, ftz_daz=off)
+  axiom.grounding(dim: X -> Y, oracle: spec(0,X,Y) == Y)
+  req region.disjoint(X, Y)
+  req proof.align(X, 4)
+  req proof.align(Y, 4)
+  ensures writes(Y)
+}
+@topology topo(N, X, Y) {
+  tier.residency(X, l1_stream)
+  tier.residency(Y, l1_stream)
+}
+@wave pipe<W=8>(N, X, Y) verifies_algebraic(spec) {
+  %end:u64 = idx.align_down(N, 8)
+  wave.for %i = 0 to %end step 8 {
+    proof.terminates(steps = N / 8)
+    proof.affine_bounds(%i + 7 < N)
+    %x:v<8,f32> = load.vec<8>(X, %i, align=4)
+    %e:v<8,f32> = fexp.fast(%x)
+    store.vec<8>(Y, %i, %e, align=4)
+  }
+  wave.return_void
+}
+@silicon[x86_64.avx2_golden_cove] lowers(pipe<W=8>) verifies_hybrid(spec) {
+  abi.reg_graph in(N=>rcx, X=>rdx, Y=>r8, ctx=>r9) out(none) clobber(rax, rcx, rdx, r8, r9, r10, r11, ymm0..ymm5) save(rbx, rbp, rsi, rdi, r12, r13, r14, r15, ymm6..ymm15) preserve(win64_nonvolatile)
+  abi.spill_frame(auto, max_scratch=512)
+  code.dsb_align(64)
+  uop.lower(wave_ssa)
+  proof.hazard_free(no_syscall, no_rowhammer, no_evex, no_indirect_branch, vzeroupper_before_ret, wx_cfi)
+}
+)";
+    const auto ir = parse(src);
+    const auto obj = require(compile_unit(ir));
+    const auto cert = certify_unit(ir, obj.code);
+    check(cert.verified && obj.abi == generic_abi, "fexp.fast probe certificate");
+    const auto exe = require(ExecutableUnit::load(obj.code, cert, obj.abi, verify_ir(ir).contract.min_align));
+    s1::put(dir / "exp_probe.jots", src);
+    const auto name = std::string("exp_probe") + s4::suffix;
+    s3::build(dir, "exp_probe.jots", name, s4::format);
+    const Library25 lib(dir / name);
+    const s4::Kernel k{lib, "jot_exp_probe", exe};
+    // Chunk the full grid so every ARM64 invocation stays below the step budget.
+    constexpr U n = 8192;
+    Buffer x(n);
+    Case c(k, ir, "1/1024 grid", n);
+    const auto run = [&] {
+        c.run({GA::u64(n), x.read(), c.ref.write()}, true);
+        k.call<void>(n, x.p, c.out.p);
+        c.parity();
+    };
+    for (int base = -80; base < 80; base += 8) {
+        for (U i = 0; i < n; ++i) x.p[i] = float(base) + float(i)/1024;
+        run();
+        for (U i = 0; i < n; ++i) {
+            const double e = std::exp(double(x.p[i]));
+            c.compare(i, e, 2e-6 * e);
+        }
+    }
+    const float limits[]{-1000, -87.33654f, -80, 0, 1, 80, 88.72284f, 1000};
+    std::ranges::copy(limits, x.p);
+    run();
+    const auto p = c.ref.p;
+    check(p[0] >= 0 && p[0] <= 1.2e-38f && same_f32(p[0], p[1]) && p[3] == 1.f &&
+          p[7] > p[5] && std::isfinite(p[7]) && same_f32(p[6], p[7]), "fexp.fast finite endpoint clamps");
+    const double hi = std::exp(80.);
+    c.compare(5, hi, 2e-6 * hi);
+}
+}  // namespace phase33
+
+void test_phase_3_3_ai_inference_kernels(const fs::path& dir) {
+    // S3 and S5 verify jotc itself and reconstruct its certificate, including
+    // depth and stack. Suites 37 and 38 build the other six DLL and SO pairs.
+    for (auto unit : {"q8_gemv_f32", "q8_gemm_f32", "rmsnorm_f32", "softmax_f32", "flash_attn_tile_f32"})
+        phase33::target(dir, unit);
+    phase33::exponential(dir);
+}
+
+template<class Expect>
+void review_phase_3_3(const fs::path& dir, Expect expect) {
+    s5::with_certifier(dir, [&](const auto& run, const auto&) {
+        // These byte strings are only decoded. Pair each malformed encoding
+        // with a live control and check both independent instruction tables.
+        const auto trial = [&](Bytes body, bool valid, const char* what) {
+            body.insert(body.end(), {0xc5,0xf8,0x77,0xc3});
+            expect(verify_machine_code(body).verified == valid, std::format("3.3 Stage 0 {}", what).c_str());
+            expect(run({body}) == (valid ? 0u : 8u), std::format("3.3 Stage 1 {}", what).c_str());
+        };
+        trial({0xc4,0xe2,0x7d,0x20,0x01}, true, "vpmovsxbw ymm0,[rcx]");
+        trial({0xc4,0xe2,0x79,0x20,0x01}, false, "vpmovsxbw L=0");
+        trial({0xc4,0xe2,0x7c,0x20,0x01}, false, "vpmovsxbw pp=0");
+        trial({0xc4,0xe2,0x75,0x20,0x01}, false, "vpmovsxbw reserved vvvv");
+        trial({0xc5,0xf5,0xf5,0xc2}, true, "vpmaddwd ymm0,ymm1,ymm2");
+        trial({0xc5,0xf1,0xf5,0xc2}, false, "vpmaddwd L=0");
+        trial({0xc5,0xf4,0xf5,0xc2}, false, "vpmaddwd pp=0");
+        trial({0xc5,0xf5,0xfe,0xc2}, true, "vpaddd ymm0,ymm1,ymm2");
+        trial({0xc5,0xf4,0xfe,0xc2}, false, "vpaddd pp=0");
+        trial({0xc5,0xfe,0x5b,0xc1}, true, "vcvttps2dq F3");
+        trial({0xc5,0xff,0x5b,0xc1}, false, "vcvttps2dq invalid F2");
+        trial({0xc5,0xf6,0x5b,0xc1}, false, "vcvttps2dq reserved vvvv");
+        trial({0xc5,0xfd,0x72,0xf1,23}, true, "vpslld /6");
+        trial({0xc5,0xfd,0x72,0xc1,23}, false, "vpslld reserved /0");
+        trial({0xc5,0xfd,0x72,0x31,23}, false, "vpslld memory operand");
+        // vvvv names the destination of the immediate shift, unlike the
+        // other four. Unsaved Win64 destinations must fail self-certification.
+        expect(run({{0xc5,0xcd,0x72,0xf1,23,0xc5,0xf8,0x77,0xc3}}) == 8, "3.3 vpslld unsaved ymm6");
+        expect(run({{0xc5,0xfa,0x5b,0xc1,0xc3}}) == 8, "3.3 S1 vcvttps2dq L=0 outside vocabulary");
+        expect(run({{0xc5,0xfd,0x72,0xd1,23,0xc5,0xf8,0x77,0xc3}}) == 8, "3.3 S1 vpsrld /2 outside vocabulary");
+    });
+
+    using s4::change;
+    const s4::Probes probes{dir};
+    const auto mv = file25(dir / "q8_gemv_f32.jots"), mm = file25(dir / "q8_gemm_f32.jots");
+    const auto rms = file25(dir / "rmsnorm_f32.jots"), soft = file25(dir / "softmax_f32.jots");
+    const auto flash = file25(dir / "flash_attn_tile_f32.jots");
+    const auto invalid = [&](const std::string& src, const char* before, const char* after) {
+        const auto changed = change(src, before, after);
+        expect(!compile_unit(parse(changed)), std::format("3.3 Stage 0 rejects {}", after).c_str());
+        expect(probes.reject(changed, 5), std::format("3.3 Stage 1 rejects {}", after).c_str());
+    };
+    constexpr auto dot = "idot.i8x16(W_q, %w0, X_q, %x)";
+    for (auto bad : {"idot.i8x16(W_s, %w0, X_q, %x)", "idot.i8x16(W_q, %w0, X_s, %x)",
+                     "idot.i8x16(W_q, %xs, X_q, %x)", "idot.i8x16(W_q, %w0, X_q, %xs)"})
+        invalid(mv, dot, bad);
+    invalid(mv, "%l0:v<8,i32> = idot", "%l0:v<8,f32> = idot");
+    invalid(soft, "reduce.max(%c4)", "reduce.max(%io)");
+    invalid(soft, "reduce.max(%c4)", "reduce.max(%z)");
+    invalid(soft, "fexp.fast(%dh)", "fexp.fast(%io)");
+    invalid(soft, "fexp.fast(%dh)", "fexp.fast(%m)");
+    invalid(flash, "fexp.fast(%gb)", "fexp.fast(%di)");
+    invalid(mm, "reduce.add(%rm00)", "reduce.max(%rm00)");
+
+    // Both 16-byte windows end exactly at no-access pages. Cover all 65536
+    // signed byte pairs, a mutable source, unequal indices and a nonzero splat.
+    expect(probes.live<void (*)(int8_t*,int8_t*,int32_t*)>(s4::program(
+        "A:region_mut<i8, 17>, B:region<i8, 19>, Y:region_mut<i32, 8>", "void",
+        R"(%d:v<8,i32> = idot.i8x16(A, 1, B, 3)
+  %v:v<8,i32> = splat<8,i32>(7)
+  %p:v<8,i32> = iadd(%v, %d)
+  %s:i32 = reduce.add(%p)
+  store.scalar(Y, 0, %s)
+  wave.return_void)"), [](auto fn, const auto&) {
+            Guarded ga(17), gb(19);
+            auto* a = ga.tail<int8_t>(17);
+            auto* b = gb.tail<int8_t>(19);
+            std::fill_n(a, 17, int8_t(41));
+            std::fill_n(b, 19, int8_t(73));
+            for (int x = -128; x < 128; ++x) for (int y = -128; y < 128; y += 16) {
+                std::fill_n(a+1, 16, int8_t(x));
+                int32_t result[8]{};
+                int want = 8*7;
+                for (int i = 0; i < 16; ++i) {
+                    b[3+i] = int8_t(y+i);
+                    want += x*(y+i);
+                }
+                s4::invoke(fn, a, b, result);
+                if (result[0] != want) return false;
+            }
+            return true;
+        }), "3.3 signed byte domain, guarded loads and nonzero i32 splat");
+
+    // Each mutant must compile and get a fresh machine certificate. Only
+    // rejection by the corresponding hybrid tier counts as a success.
+    const auto rejects = [](const std::string& src, std::string_view reason = "tier1.p33_contract_oracle") {
+        const auto ir = parse(src);
+        const auto obj = require(compile_unit(ir));
+        const auto cert = certify_unit(ir, obj.code);
+        check(cert.verified, "3.3 mutant must reach hybrid verification");
+        const auto report = verify_tier1_algebra(ir, obj.code, cert);
+        return !report.pass && std::ranges::any_of(report.diagnostics, [&](const auto& d) { return d.code == reason; });
+    };
+    expect(rejects(change(mv, "ffma(%c0, %f0, %s0)", "ffma(%v0, %f0, %s0)")), "3.3 GEMV omitted activation scale");
+    expect(rejects(change(mv, "iadd(%le, %he)", "iadd(%le, %le)")), "3.3 GEMV repeated low half in tail");
+    expect(rejects(change(mm, "fmul(%em00, %fm00)", "fmul(%um0, %fm00)")), "3.3 GEMM omitted weight scale");
+    expect(rejects(change(mm, "NB <= 4095", "NB <= 4096"), "tier1.p33_contract"), "3.3 GEMM possible i32 overflow");
+    expect(rejects(change(mm, "  req proof.size(NB <= 4095)\n", ""), "tier1.p33_contract"), "3.3 GEMM unbounded K");
+    expect(rejects(change(rms, "fadd(%ms, eps)", "fadd(%ms, %z)")), "3.3 RMSNorm omitted epsilon");
+    expect(rejects(change(rms, "reduce.add(%s2)", "reduce.max(%s2)")), "3.3 RMSNorm wrong reduction");
+    expect(rejects(change(soft, "fsub(%xh, %mv)", "fsub(%mv, %xh)")), "3.3 softmax reversed exponent");
+    expect(rejects(change(soft, "fsub(%xt, %mv)", "fsub(%xt, %zv)")), "3.3 softmax unshifted tail");
+    expect(rejects(change(flash, "fdiv(%one, %dr)", "fdiv(%one, %df)")), "3.3 attention divided by D");
+    expect(rejects(change(flash, "fsub(%mb, %nb3)", "fsub(%nb3, %mb)")), "3.3 attention reversed block rescaling");
+    expect(rejects(change(flash, "fmul(%es, %fs)", "fmul(%es, %one)")), "3.3 attention stale tail denominator");
+
+    for (const auto& src : {&mv, &mm, &rms, &soft, &flash}) {
+        const auto ir = parse(*src);
+        const auto unit = verify_ir(ir).contract.unit;
+        const auto obj = require(compile_unit(ir));
+        const auto cert = certify_unit(ir, obj.code);
+        const auto spills = [&](const s5::Ins& ins, const char* stage) {
+            const auto count = std::ranges::count_if(ins, [](const auto& x) {
+                return x.vex && x.L && x.mem && x.m.base == 4;
+            });
+            expect(count == 0, std::format("3.3 {} {} expected zero YMM stack accesses, found {}", unit, stage, count).c_str());
+        };
+        spills(require(hv::recover_operands(obj.code, cert.listing)), "Stage 0");
+        for (bool win : {true,false}) spills(s5::instructions(dir, unit, win), win ? "DLL" : "SO");
+    }
+}
+
 bool review_checks(const Example& dot, const Example& filter, std::span<const Example> lowerings, const WaveSuite& w,
                    const GemmFixture& gemm, const SiliconPhysicsProfile& profile, const AotFixture& nt, const Phase21& phase21,
                    const Phase22& phase22, const StdlibKernels& phase23, const Phase24& phase24, const s1::Examples& standalone,
@@ -10338,6 +10831,10 @@ bool review_checks(const Example& dot, const Example& filter, std::span<const Ex
     review_phase_3_2(bootstrap_dir, expect);
     const unsigned failed_32 = failures - failed_before_32;
     std::printf("[review] Phase 3.2: %u passed, %u failed\n", checks - before_32 - failed_32, failed_32);
+    const unsigned before_33 = checks, failed_before_33 = failures;
+    review_phase_3_3(bootstrap_dir, expect);
+    const unsigned failed_33 = failures - failed_before_33;
+    std::printf("[review] Phase 3.3: %u passed, %u failed\n", checks - before_33 - failed_33, failed_33);
     std::printf("[review] total: %u passed, %u failed\n", checks - failures, failures);
     return failures == 0;
 }
@@ -10371,44 +10868,44 @@ int main(int argc, char** argv) {
         test_codec(dot);
         for (const Example& f : filters) test_codec(f);
         test_bad_binary();
-        std::puts("[1/38] PASS  IR codec, Merkle roots, SHA-256 and 4096 guarded decoder inputs");
+        std::puts("[1/39] PASS  IR codec, Merkle roots, SHA-256 and 4096 guarded decoder inputs");
         test_bad_code();
         test_decoder_buffers();
         const ExecutableUnit dot_unit = test_unit(dot);
         std::vector<ExecutableUnit> filter_units;
         for (const Example& f : filters) filter_units.push_back(test_unit(f));
-        std::puts("[2/38] PASS  validators, certificates, RX mappings and 8192 guarded decoder inputs (4 filter lowerings)");
+        std::puts("[2/39] PASS  validators, certificates, RX mappings and 8192 guarded decoder inputs (4 filter lowerings)");
         for (const auto& u : filter_units) test_guard_pages(Kernels{dot_unit, u});
-        std::puts("[3/38] PASS  PAGE_NOACCESS, canaries, 510 vector and tail masks, FFI gates");
+        std::puts("[3/39] PASS  PAGE_NOACCESS, canaries, 510 vector and tail masks, FFI gates");
         for (const auto& u : filter_units) test_ieee(Kernels{dot_unit, u});
-        std::puts("[4/38] PASS  IEEE-754, condition-scaled dot bounds and bit-exact stable filtering");
+        std::puts("[4/39] PASS  IEEE-754, condition-scaled dot bounds and bit-exact stable filtering");
         for (const auto& u : filter_units) test_abi(Kernels{dot_unit, u});
-        std::puts("[5/38] PASS  Win64 nonvolatile registers and MXCSR (every AOT regime entry)");
+        std::puts("[5/39] PASS  Win64 nonvolatile registers and MXCSR (every AOT regime entry)");
         static constexpr const char* kNames[] = {"aot_default", "v01", "c1", "a1"};
         for (size_t i = 0; i < filter_units.size(); ++i) test_regime_boundaries(filter_units[i], kNames[i]);
-        std::puts("[6/38] PASS  AOT regime boundaries: 15 N x out%64 in {0,32} x 6 selectivity patterns, PAGE_NOACCESS");
+        std::puts("[6/39] PASS  AOT regime boundaries: 15 N x out%64 in {0,32} x 6 selectivity patterns, PAGE_NOACCESS");
         test_vsib();
         const WaveSuite wave;
-        std::puts("[7/38] PASS  VSIB, four @wave examples, TCB, hybrid verification and RX loading");
+        std::puts("[7/39] PASS  VSIB, four @wave examples, TCB, hybrid verification and RX loading");
         test_wave_dense(wave);
-        std::puts("[8/38] PASS  dense @wave kernels, guard pages, IEEE-754, FFI, Win64 registers and MXCSR");
+        std::puts("[8/39] PASS  dense @wave kernels, guard pages, IEEE-754, FFI, Win64 registers and MXCSR");
         test_spmv(wave.spmv.unit);
-        std::puts("[9/38] PASS  sealed CSR, guarded SpMV rows 0..35, accuracy, immutability and ABI");
+        std::puts("[9/39] PASS  sealed CSR, guarded SpMV rows 0..35, accuracy, immutability and ABI");
         test_sat_bv();
         test_hybrid_rejections(wave);
-        std::puts("[10/38] PASS  SAT models, pigeonholes, BV proofs and counterexamples, Tier 1/2/3 rejections");
+        std::puts("[10/39] PASS  SAT models, pigeonholes, BV proofs and counterexamples, Tier 1/2/3 rejections");
         test_cache(wave);
-        std::puts("[11/38] PASS  proof cache reload, corruption recovery and LRU quota");
+        std::puts("[11/39] PASS  proof cache reload, corruption recovery and LRU quota");
         const GemmFixture gemm;
         test_frame_grammar();
         test_frame_binding(gemm);
         test_probe_abi();
-        std::puts("[12/38] PASS  abi.spill_frame, certificate and cache binding, three Win64 probe ABIs");
+        std::puts("[12/39] PASS  abi.spill_frame, certificate and cache binding, three Win64 probe ABIs");
         check_gemm_grid(gemm.unit);
         test_gemm_gates(gemm.unit);
         test_gemm_hybrid(gemm);
         const auto profile = test_silicon(gemm);
-        std::puts("[13/38] PASS  guarded GEMM, hybrid mutations, silicon probes and superopt winner");
+        std::puts("[13/39] PASS  guarded GEMM, hybrid mutations, silicon probes and superopt winner");
         const AotFixture nt;
         test_nt_exits();
         test_nt_axpy(nt.unit);
@@ -10419,72 +10916,74 @@ int main(int argc, char** argv) {
             test_mt_gemm(*pool, gemm.unit);
             test_mt_spmv(*pool, wave.spmv.unit);
         }
-        std::puts("[14/38] PASS  AOT NT exits, cache v4, guarded AXPY, SPSC, P-cores, GEMM and CSR partitions");
+        std::puts("[14/39] PASS  AOT NT exits, cache v4, guarded AXPY, SPSC, P-cores, GEMM and CSR partitions");
         test_arm_rejections();
         for (const auto* w : {&wave.axpy, &wave.clamp, &wave.dot, &wave.spmv})
             test_arm_unit(w->input, w->unit, dot.ir);
         test_arm_unit(dot, dot_unit, dot.ir);
         test_arm_unit(nt.input, nt.unit, dot.ir);
-        std::puts("[15/38] PASS  ARM64 TCB, AAPCS64, emulator guards and six native cross-ISA comparisons");
+        std::puts("[15/39] PASS  ARM64 TCB, AAPCS64, emulator guards and six native cross-ISA comparisons");
         for (const auto* e : {&dot, &wave.dot.input, &wave.spmv.input, &nt.input, &gemm.input}) test_projection(*e);
-        std::puts("[16/38] PASS  projector, three architectures, text, Markdown, JSON and unavailable GEMM");
+        std::puts("[16/39] PASS  projector, three architectures, text, Markdown, JSON and unavailable GEMM");
         const Phase21 p;
         test_types21(p.hash.input, p.dot.input);
         test_decoder21();
         test_gate21(p);
-        std::puts("[17/38] PASS  Phase 2.1 type layouts, decoder widths, division hazards and generic FFI ingress");
+        std::puts("[17/39] PASS  Phase 2.1 type layouts, decoder widths, division hazards and generic FFI ingress");
         test_examples21(p);
         test_ops21();
-        std::puts("[18/38] PASS  Phase 2.1 generic examples, cache, guard pages, numerical bounds and ABI");
+        std::puts("[18/39] PASS  Phase 2.1 generic examples, cache, guard pages, numerical bounds and ABI");
         test_projection21(p);
-        std::puts("[19/38] PASS  Phase 2.1 typed projections, JSON CLI and ARM64 unavailable reporting");
+        std::puts("[19/39] PASS  Phase 2.1 typed projections, JSON CLI and ARM64 unavailable reporting");
         const Phase22 q;
         test_contracts22(q);
-        std::puts("[20/38] PASS  Phase 2.2 IR, guarded division, call graphs, JOT-CERT/5 and JOT-CACHE/5");
+        std::puts("[20/39] PASS  Phase 2.2 IR, guarded division, call graphs, JOT-CERT/5 and JOT-CACHE/5");
         test_native22(q);
         test_ops22();
-        std::puts("[21/38] PASS  Phase 2.2 native control flow, checked arithmetic, spills, helpers and Win64 ABI");
+        std::puts("[21/39] PASS  Phase 2.2 native control flow, checked arithmetic, spills, helpers and Win64 ABI");
         test_hybrid22(q);
         test_projection22(q);
         const auto bench = test_bench22(q);
-        std::puts("[22/38] PASS  JOT-HYBRID/7 mutations, Phase 2.2 projections and benchmark JSON");
+        std::puts("[22/39] PASS  JOT-HYBRID/7 mutations, Phase 2.2 projections and benchmark JSON");
         const auto lib = require(StdlibKernels::build(std::filesystem::path(__FILE__).parent_path().parent_path() / "stdlib"));
         test_arena23(lib);
-        std::puts("[23/38] PASS  VA guards, growth, scope reclamation, contract authentication and FFI gates");
+        std::puts("[23/39] PASS  VA guards, growth, scope reclamation, contract authentication and FFI gates");
         test_native23(lib);
-        std::puts("[24/38] PASS  five certified RX stdlib containers, native edge cases and Win64 ABI");
+        std::puts("[24/39] PASS  five certified RX stdlib containers, native edge cases and Win64 ABI");
         test_audit23(lib, bench);
-        std::puts("[25/38] PASS  JOT-HYBRID/7 container mutations, audit projections and benchmark JSON");
+        std::puts("[25/39] PASS  JOT-HYBRID/7 container mutations, audit projections and benchmark JSON");
         const Phase24 caps;
         test_contract24(caps);
-        std::puts("[26/38] PASS  capability grants, sealed gates, JOT-CERT/6, JOT-CACHE/6, quotas and watchdog");
+        std::puts("[26/39] PASS  capability grants, sealed gates, JOT-CERT/6, JOT-CACHE/6, quotas and watchdog");
         test_native24(caps);
-        std::puts("[27/38] PASS  supervised WaveGeneric I/O, Newton cancellation and Win64 ABI");
+        std::puts("[27/39] PASS  supervised WaveGeneric I/O, Newton cancellation and Win64 ABI");
         test_audit24(caps, bench);
-        std::puts("[28/38] PASS  JOT-HYBRID/8 mutations, capability audit, jot run and benchmark JSON");
+        std::puts("[28/39] PASS  JOT-HYBRID/8 mutations, capability audit, jot run and benchmark JSON");
         test_aot25(p, q, lib, caps);
-        std::puts("[29/38] PASS  deterministic COFF/PE, ELF64, C/Rust bindings and five live native libraries");
+        std::puts("[29/39] PASS  deterministic COFF/PE, ELF64, C/Rust bindings and five live native libraries");
         test_arm25(dot, dot_unit, wave, nt, p, q, lib, caps);
-        std::puts("[30/38] PASS  20 ARM64 certificates, AAPCS64, emulator parity, frame and call rejections");
+        std::puts("[30/39] PASS  20 ARM64 certificates, AAPCS64, emulator parity, frame and call rejections");
         test_cli25(p, q, lib, caps, gemm, bench);
-        std::puts("[31/38] PASS  jot build, live ARM64 views and Phase 2.5 benchmark JSON");
+        std::puts("[31/39] PASS  jot build, live ARM64 views and Phase 2.5 benchmark JSON");
         const s1::Examples standalone;
         suite_phase_s1_standalone_executables(standalone, p, wave, bench);
-        std::puts("[32/38] PASS  standalone PE32+ and ELF64, gate sealing, CLI contracts and native child processes");
+        std::puts("[32/39] PASS  standalone PE32+ and ELF64, gate sealing, CLI contracts and native child processes");
         const s1::Entry table(s2::table_program());
         suite_phase_s2_self_hosting_extensions(table, bench);
-        std::puts("[33/38] PASS  imports, constant tables, six AOT formats, supervised and standalone CLI, 1024 spans");
+        std::puts("[33/39] PASS  imports, constant tables, six AOT formats, supervised and standalone CLI, 1024 spans");
         const TempCache bootstrap;
         suite_phase_s3_self_hosted_bootstrap(bootstrap.path, bench);
-        std::puts("[34/38] PASS  self-hosted compiler, three-stage bootstrap, PE/ELF provenance and CLI parity");
+        std::puts("[34/39] PASS  self-hosted compiler, three-stage bootstrap, PE/ELF provenance and CLI parity");
         suite_phase_s4a_optimizing_stage1(bootstrap.path, dot_unit, wave, p, q, lib);
-        std::puts("[35/38] PASS  optimizing stage1, 13 PE/ELF library pairs, native ABI and Stage 0 parity");
+        std::puts("[35/39] PASS  optimizing stage1, 13 PE/ELF library pairs, native ABI and Stage 0 parity");
         suite_phase_s5_self_cert_and_codegen(bootstrap.path, wave, lib);
-        std::puts("[36/38] PASS  JOT-S1-CERT/1, self-verification, guarded append, FMA cursors, hash map and UTF-8");
+        std::puts("[36/39] PASS  JOT-S1-CERT/1, self-verification, guarded append, FMA cursors, hash map and UTF-8");
         test_phase_3_1_dense_linalg_streaming(bootstrap.path);
-        std::puts("[37/38] PASS  certified GEMM, GEMV and non-temporal triad, native and ARM64 parity");
+        std::puts("[37/39] PASS  certified GEMM, GEMV and non-temporal triad, native and ARM64 parity");
         test_phase_3_2_sparse_fft_stencil(bootstrap.path);
-        std::puts("[38/38] PASS  sealed SpMV, radix-4 FFT and heat stencil, Stage 0, Stage 1 and ARM64 parity");
+        std::puts("[38/39] PASS  sealed SpMV, radix-4 FFT and heat stencil, Stage 0, Stage 1 and ARM64 parity");
+        test_phase_3_3_ai_inference_kernels(bootstrap.path);
+        std::puts("[39/39] PASS  Q8 GEMV/GEMM, RMSNorm, softmax, online attention and fexp.fast on both stages and ARM64");
         if (review && !review_checks(dot, filter, filters, wave, gemm, profile, nt, p, q, lib, caps, standalone, table, bench, bootstrap.path)) return 1;
         return 0;
     } catch (const std::exception& e) {
