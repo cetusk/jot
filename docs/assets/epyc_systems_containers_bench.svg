@@ -1,0 +1,141 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 680" width="980" height="680" role="img" aria-label="AMD EPYC 7B12 Systems, Containers &amp; String Benchmark">
+  <defs>
+    <linearGradient id="jotGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#0284c7"/>
+      <stop offset="100%" stop-color="#38bdf8"/>
+    </linearGradient>
+    <linearGradient id="greenGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#059669"/>
+      <stop offset="100%" stop-color="#34d399"/>
+    </linearGradient>
+  </defs>
+  <rect x="0" y="0" width="980" height="680" rx="14" fill="#0d1117" stroke="#30363d" stroke-width="1.5"/>
+
+<text x="28" y="38" fill="#e6edf3" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="20" font-weight="700">Systems, Containers &amp; String Kernels — AMD EPYC 7B12 (Phase S5)</text>
+<text x="28" y="59" fill="#8b949e" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5">Normalized execution time relative to jotc3 = 1.00x (shorter bar is faster). Includes stdlib / STL baselines.</text>
+<rect x="28" y="72" width="13" height="13" rx="3" fill="url(#jotGrad)"/>
+<text x="46" y="83" fill="#e6edf3" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12">jotc3 (Stage 1)</text>
+<rect x="173" y="72" width="13" height="13" rx="3" fill="#a78bfa"/>
+<text x="191" y="83" fill="#e6edf3" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12">Clang 18</text>
+<rect x="318" y="72" width="13" height="13" rx="3" fill="#fb923c"/>
+<text x="336" y="83" fill="#e6edf3" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12">GCC 13</text>
+<rect x="463" y="72" width="13" height="13" rx="3" fill="#f472b6"/>
+<text x="481" y="83" fill="#e6edf3" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12">Rust 1.75</text>
+<rect x="608" y="72" width="13" height="13" rx="3" fill="#94a3b8"/>
+<text x="626" y="83" fill="#e6edf3" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12">C++ STL / Rust std</text>
+<line x1="348.4" y1="98" x2="348.4" y2="660" stroke="#38bdf8" stroke-width="1" stroke-dasharray="4 4" opacity="0.5"/>
+<rect x="24" y="102" width="932" height="64" rx="8" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+<text x="36" y="124" fill="#e6edf3" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="600">binary_search_u64 (64K)</text>
+<rect x="36" y="132" width="84" height="18" rx="4" fill="#34d399" opacity="0.16"/>
+<text x="78" y="145" text-anchor="middle" fill="#34d399" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" font-weight="700">#1 FASTEST</text>
+<text x="36" y="160" fill="#8b949e" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10">Branchless cmov search</text>
+<rect x="246" y="107.0" width="102.4" height="10.5" rx="2.5" fill="url(#jotGrad)"/>
+<text x="355.4" y="117.0" fill="#e6edf3" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" font-weight="700">51.92 ns</text>
+<rect x="246" y="120.5" width="193.4" height="10.5" rx="2.5" fill="#a78bfa"/>
+<text x="446.4" y="130.5" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" font-weight="400">Clang: 98.08 ns (1.89x)</text>
+<rect x="246" y="134.0" width="204.8" height="10.5" rx="2.5" fill="#fb923c"/>
+<text x="457.8" y="144.0" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" font-weight="400">GCC: 103.8 ns (2.00x)</text>
+<rect x="246" y="147.5" width="189.6" height="10.5" rx="2.5" fill="#f472b6"/>
+<text x="442.6" y="157.5" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" font-weight="400">Rust: 96.15 ns (1.85x)</text>
+<rect x="24" y="172" width="932" height="64" rx="8" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+<text x="36" y="194" fill="#e6edf3" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="600">Vec&lt;u64&gt; filter+push (4K)</text>
+<rect x="36" y="202" width="84" height="18" rx="4" fill="#34d399" opacity="0.16"/>
+<text x="78" y="215" text-anchor="middle" fill="#34d399" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" font-weight="700">#1 FASTEST</text>
+<text x="36" y="230" fill="#8b949e" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10">S5B branchless store-append</text>
+<rect x="246" y="177.0" width="102.4" height="8.8" rx="2.5" fill="url(#jotGrad)"/>
+<text x="355.4" y="185.3" fill="#e6edf3" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" font-weight="700">2.17 us</text>
+<rect x="246" y="188.2" width="183.5" height="8.8" rx="2.5" fill="#a78bfa"/>
+<text x="436.5" y="196.5" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" font-weight="400">Clang: 3.89 us (1.79x)</text>
+<rect x="246" y="199.4" width="182.2" height="8.8" rx="2.5" fill="#fb923c"/>
+<text x="435.2" y="207.7" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" font-weight="400">GCC: 3.87 us (1.78x)</text>
+<rect x="246" y="210.6" width="183.9" height="8.8" rx="2.5" fill="#f472b6"/>
+<text x="436.9" y="218.9" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" font-weight="400">Rust: 3.90 us (1.80x)</text>
+<rect x="246" y="221.8" width="231.3" height="8.8" rx="2.5" fill="#94a3b8"/>
+<text x="484.3" y="230.1" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" font-weight="400">C++ STL: 4.91 us (2.26x)</text>
+<rect x="24" y="242" width="932" height="64" rx="8" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+<text x="36" y="264" fill="#e6edf3" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="600">RadixSort&lt;u64&gt; (16K)</text>
+<rect x="36" y="272" width="84" height="18" rx="4" fill="#34d399" opacity="0.16"/>
+<text x="78" y="285" text-anchor="middle" fill="#34d399" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" font-weight="700">#1 FASTEST</text>
+<text x="36" y="300" fill="#8b949e" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10">8-bit LSD Radix in pure .jots</text>
+<rect x="246" y="247.0" width="102.4" height="8.8" rx="2.5" fill="url(#jotGrad)"/>
+<text x="355.4" y="255.3" fill="#e6edf3" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" font-weight="700">236.8 us</text>
+<rect x="246" y="258.2" width="172.0" height="8.8" rx="2.5" fill="#a78bfa"/>
+<text x="425.0" y="266.5" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" font-weight="400">Clang rdx: 397.7 us (1.68x)</text>
+<rect x="246" y="269.4" width="158.0" height="8.8" rx="2.5" fill="#fb923c"/>
+<text x="411.0" y="277.7" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" font-weight="400">GCC rdx: 365.4 us (1.54x)</text>
+<rect x="246" y="280.6" width="153.1" height="8.8" rx="2.5" fill="#f472b6"/>
+<text x="406.1" y="288.9" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" font-weight="400">Rust rdx: 354.0 us (1.50x)</text>
+<rect x="246" y="291.8" width="322.2" height="8.8" rx="2.5" fill="#94a3b8"/>
+<text x="575.2" y="300.1" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" font-weight="400">std::sort: 745.2 us (3.15x)</text>
+<rect x="24" y="312" width="932" height="64" rx="8" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+<text x="36" y="334" fill="#e6edf3" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="600">Str UTF-8 + search (64K ASCII)</text>
+<rect x="36" y="342" width="84" height="18" rx="4" fill="#34d399" opacity="0.16"/>
+<text x="78" y="355" text-anchor="middle" fill="#34d399" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" font-weight="700">#1 FASTEST</text>
+<text x="36" y="370" fill="#8b949e" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10">32B AVX2 byte-SIMD fast path</text>
+<rect x="246" y="317.0" width="102.4" height="8.8" rx="2.5" fill="url(#jotGrad)"/>
+<text x="355.4" y="325.3" fill="#e6edf3" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" font-weight="700">3.64 us</text>
+<rect x="246" y="328.2" width="430.0" height="8.8" rx="2.5" fill="#a78bfa"/>
+<text x="683.0" y="336.5" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" font-weight="400">Clang: 21.43 us (5.88x) &gt;&gt;</text>
+<rect x="246" y="339.4" width="430.0" height="8.8" rx="2.5" fill="#fb923c"/>
+<text x="683.0" y="347.7" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" font-weight="400">GCC: 21.29 us (5.84x) &gt;&gt;</text>
+<rect x="246" y="350.6" width="145.9" height="8.8" rx="2.5" fill="#f472b6"/>
+<text x="398.9" y="358.9" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" font-weight="400">Rust std: 5.19 us (1.43x)</text>
+<rect x="246" y="361.8" width="430.0" height="8.8" rx="2.5" fill="#94a3b8"/>
+<text x="683.0" y="370.1" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" font-weight="400">C++ STL: 21.27 us (5.84x) &gt;&gt;</text>
+<rect x="24" y="382" width="932" height="64" rx="8" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+<text x="36" y="404" fill="#e6edf3" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="600">RingBuf&lt;u64&gt; push+pop (4K)</text>
+<rect x="36" y="412" width="84" height="18" rx="4" fill="#fbbf24" opacity="0.16"/>
+<text x="78" y="425" text-anchor="middle" fill="#fbbf24" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" font-weight="700">+1.1% vs #1</text>
+<text x="36" y="440" fill="#8b949e" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10">C++ std::deque: 7.17 us (2.07x)</text>
+<rect x="246" y="387.0" width="102.4" height="8.8" rx="2.5" fill="url(#jotGrad)"/>
+<text x="355.4" y="395.3" fill="#e6edf3" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" font-weight="700">3.46 us</text>
+<rect x="246" y="398.2" width="111.5" height="8.8" rx="2.5" fill="#a78bfa"/>
+<text x="364.5" y="406.5" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" font-weight="400">Clang: 3.76 us (1.09x)</text>
+<rect x="246" y="409.4" width="101.3" height="8.8" rx="2.5" fill="#fb923c"/>
+<text x="354.3" y="417.7" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" font-weight="400">GCC: 3.42 us (0.99x)</text>
+<rect x="246" y="420.6" width="102.6" height="8.8" rx="2.5" fill="#f472b6"/>
+<text x="355.6" y="428.9" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" font-weight="400">Rust: 3.46 us (1.00x)</text>
+<rect x="246" y="431.8" width="372.1" height="8.8" rx="2.5" fill="#94a3b8"/>
+<text x="625.1" y="440.1" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" font-weight="400">VecDeque: 12.56 us (3.63x)</text>
+<rect x="24" y="452" width="932" height="64" rx="8" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+<text x="36" y="474" fill="#e6edf3" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="600">HashMap&lt;u64,u64&gt; (2048)</text>
+<rect x="36" y="482" width="84" height="18" rx="4" fill="#fbbf24" opacity="0.16"/>
+<text x="78" y="495" text-anchor="middle" fill="#fbbf24" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" font-weight="700">+6.3% vs #1</text>
+<text x="36" y="510" fill="#8b949e" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10">Rust open-addr: 14.92 us (0.98x)</text>
+<rect x="246" y="457.0" width="102.4" height="8.8" rx="2.5" fill="url(#jotGrad)"/>
+<text x="355.4" y="465.3" fill="#e6edf3" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" font-weight="700">15.22 us</text>
+<rect x="246" y="468.2" width="96.3" height="8.8" rx="2.5" fill="#a78bfa"/>
+<text x="349.3" y="476.5" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" font-weight="400">Clang: 14.32 us (0.94x)</text>
+<rect x="246" y="479.4" width="106.1" height="8.8" rx="2.5" fill="#fb923c"/>
+<text x="359.1" y="487.7" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" font-weight="400">GCC: 15.78 us (1.04x)</text>
+<rect x="246" y="490.6" width="314.1" height="8.8" rx="2.5" fill="#f472b6"/>
+<text x="567.1" y="498.9" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" font-weight="400">Rust std: 46.70 us (3.07x)</text>
+<rect x="246" y="501.8" width="430.0" height="8.8" rx="2.5" fill="#94a3b8"/>
+<text x="683.0" y="510.1" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" font-weight="400">unordered_map: 95.41 us (6.27x) &gt;&gt;</text>
+<rect x="24" y="522" width="932" height="64" rx="8" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+<text x="36" y="544" fill="#e6edf3" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="600">fnv1a_hash_u8 (64 KiB)</text>
+<rect x="36" y="552" width="84" height="18" rx="4" fill="#34d399" opacity="0.16"/>
+<text x="78" y="565" text-anchor="middle" fill="#34d399" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" font-weight="700">#1 FASTEST</text>
+<text x="36" y="580" fill="#8b949e" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10">Dependency-chain latency bound</text>
+<rect x="246" y="527.0" width="102.4" height="10.5" rx="2.5" fill="url(#jotGrad)"/>
+<text x="355.4" y="537.0" fill="#e6edf3" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" font-weight="700">81.67 us</text>
+<rect x="246" y="540.5" width="102.6" height="10.5" rx="2.5" fill="#a78bfa"/>
+<text x="355.6" y="550.5" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" font-weight="400">Clang: 81.87 us (1.00x)</text>
+<rect x="246" y="554.0" width="102.6" height="10.5" rx="2.5" fill="#fb923c"/>
+<text x="355.6" y="564.0" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" font-weight="400">GCC: 81.86 us (1.00x)</text>
+<rect x="246" y="567.5" width="102.7" height="10.5" rx="2.5" fill="#f472b6"/>
+<text x="355.7" y="577.5" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" font-weight="400">Rust: 81.96 us (1.00x)</text>
+<rect x="24" y="592" width="932" height="64" rx="8" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+<text x="36" y="614" fill="#e6edf3" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="600">Str UTF-8 + search (64K mixed)</text>
+<rect x="36" y="622" width="84" height="18" rx="4" fill="#f87171" opacity="0.16"/>
+<text x="78" y="635" text-anchor="middle" fill="#f87171" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" font-weight="700">1.90x vs #1</text>
+<text x="36" y="650" fill="#8b949e" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10">Known gap: multi-byte FSM</text>
+<rect x="246" y="597.0" width="102.4" height="10.5" rx="2.5" fill="url(#jotGrad)"/>
+<text x="355.4" y="607.0" fill="#e6edf3" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" font-weight="700">55.14 us</text>
+<rect x="246" y="610.5" width="54.0" height="10.5" rx="2.5" fill="#a78bfa"/>
+<text x="307.0" y="620.5" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" font-weight="400">Clang: 29.06 us (0.53x)</text>
+<rect x="246" y="624.0" width="74.8" height="10.5" rx="2.5" fill="#fb923c"/>
+<text x="327.8" y="634.0" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" font-weight="400">GCC: 40.30 us (0.73x)</text>
+<rect x="246" y="637.5" width="99.9" height="10.5" rx="2.5" fill="#f472b6"/>
+<text x="352.9" y="647.5" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" font-weight="400">Rust std: 53.82 us (0.98x)</text>
+</svg>

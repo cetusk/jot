@@ -1,0 +1,68 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 420" width="980" height="420" role="img" aria-label="jot Stage 1 Compile Speed &amp; Self-Hosting Fixed Point">
+  <defs>
+    <linearGradient id="jotGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#0284c7"/>
+      <stop offset="100%" stop-color="#38bdf8"/>
+    </linearGradient>
+    <linearGradient id="greenGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#059669"/>
+      <stop offset="100%" stop-color="#34d399"/>
+    </linearGradient>
+  </defs>
+  <rect x="0" y="0" width="980" height="420" rx="14" fill="#0d1117" stroke="#30363d" stroke-width="1.5"/>
+
+<text x="28" y="38" fill="#e6edf3" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="20" font-weight="700">Compile Speed &amp; Zero-C++ Self-Hosting Snapshot (Phase S5)</text>
+<text x="28" y="59" fill="#8b949e" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5">12 certified native .so kernels built end-to-end on Google Colab (Ubuntu 24.04) — lower is faster</text>
+<rect x="24" y="76" width="560" height="320" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+<text x="42" y="102" fill="#e6edf3" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="14" font-weight="600">12-Kernel Shared Library Build Time (ms)</text>
+<rect x="355" y="90" width="12" height="12" rx="3" fill="url(#jotGrad)"/>
+<text x="373" y="101" fill="#e6edf3" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5">AMD EPYC 7B12 (S5)</text>
+<rect x="495" y="90" width="12" height="12" rx="3" fill="#475569"/>
+<text x="513" y="101" fill="#8b949e" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5">Xeon (S4B)</text>
+<text x="42" y="146" fill="#e6edf3" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="700">jotc3 (Stage 1)</text>
+<text x="42" y="162" fill="#38bdf8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5">+ JOT-S1-CERT/1</text>
+<rect x="166" y="130" width="8.0" height="18" rx="4" fill="url(#jotGrad)"/>
+<text x="182.0" y="143" fill="#38bdf8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700">21 ms</text>
+<rect x="166" y="152" width="9.6" height="12" rx="3" fill="#475569" opacity="0.85"/>
+<text x="183.6" y="162" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11">28 ms (Xeon)</text>
+<text x="42" y="210" fill="#e6edf3" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="500">Clang 18.1 (-O3)</text>
+<text x="42" y="226" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5">6.9x slower (EPYC)</text>
+<rect x="166" y="194" width="49.3" height="18" rx="4" fill="#a78bfa"/>
+<text x="223.3" y="207" fill="#e6edf3" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700">144 ms</text>
+<rect x="166" y="216" width="74.9" height="12" rx="3" fill="#475569" opacity="0.85"/>
+<text x="248.9" y="226" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11">219 ms (Xeon)</text>
+<text x="42" y="274" fill="#e6edf3" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="500">GCC 13.3 (-O3)</text>
+<text x="42" y="290" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5">9.8x slower (EPYC)</text>
+<rect x="166" y="258" width="70.5" height="18" rx="4" fill="#fb923c"/>
+<text x="244.5" y="271" fill="#e6edf3" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700">206 ms</text>
+<rect x="166" y="280" width="98.2" height="12" rx="3" fill="#475569" opacity="0.85"/>
+<text x="272.2" y="290" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11">287 ms (Xeon)</text>
+<text x="42" y="338" fill="#e6edf3" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="500">Rust 1.75 (-O)</text>
+<text x="42" y="354" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5">33.2x slower (EPYC)</text>
+<rect x="166" y="322" width="238.8" height="18" rx="4" fill="#f472b6"/>
+<text x="412.8" y="335" fill="#e6edf3" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700">698 ms</text>
+<rect x="166" y="344" width="320.9" height="12" rx="3" fill="#475569" opacity="0.85"/>
+<text x="494.9" y="354" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11">938 ms (Xeon)</text>
+<rect x="602" y="76" width="354" height="320" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+<text x="620" y="102" fill="#e6edf3" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="14" font-weight="600">Stage 1 Self-Hosting &amp; TCB Proof</text>
+<rect x="618" y="118" width="322" height="46" rx="7" fill="#0d1117" stroke="#30363d" stroke-width="1"/>
+<text x="630" y="135" fill="#8b949e" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11">Self-Compile (jotc2 -> jotc3)</text>
+<text x="928" y="136" text-anchor="end" fill="#38bdf8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700">77 ms</text>
+<text x="630" y="153" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10">EPYC 7B12 (97 ms on Xeon) — 0 C++ / 0 LLVM</text>
+<rect x="618" y="172" width="322" height="46" rx="7" fill="#0d1117" stroke="#30363d" stroke-width="1"/>
+<text x="630" y="189" fill="#8b949e" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11">3-Stage Fixed Point</text>
+<text x="928" y="190" text-anchor="end" fill="#34d399" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700">BIT-IDENTICAL</text>
+<text x="630" y="207" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10">SHA-256(jotc2) == SHA-256(jotc3) Win &amp; Linux</text>
+<rect x="618" y="226" width="322" height="46" rx="7" fill="#0d1117" stroke="#30363d" stroke-width="1"/>
+<text x="630" y="243" fill="#8b949e" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11">Standalone Binary Size</text>
+<text x="928" y="244" text-anchor="end" fill="#e6edf3" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700">209 KB ELF / 207 KB PE</text>
+<text x="630" y="261" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10">0 libc / 0 CRT / 0 external linker</text>
+<rect x="618" y="280" width="322" height="46" rx="7" fill="#0d1117" stroke="#30363d" stroke-width="1"/>
+<text x="630" y="297" fill="#8b949e" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11">Self-Certified TCB (JOT-S1-CERT/1)</text>
+<text x="928" y="298" text-anchor="end" fill="#fbbf24" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700">44,047 insts / 459 @fn</text>
+<text x="630" y="315" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10">Max call depth 14 (&lt;=16) | Stack 1,256 B (&lt;=4096 B)</text>
+<rect x="618" y="334" width="322" height="46" rx="7" fill="#0d1117" stroke="#30363d" stroke-width="1"/>
+<text x="630" y="351" fill="#8b949e" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11">Verification Gate (Win + Linux)</text>
+<text x="928" y="352" text-anchor="end" fill="#34d399" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700">36/36 suites | 699/699</text>
+<text x="630" y="369" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10">0 warnings (MSVC /W4 /WX &amp; GCC 13 -Werror)</text>
+</svg>

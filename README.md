@@ -26,6 +26,8 @@ C / C++ / Fortran、および既存のコンパイラ基盤（LLVM / GCC）が�
 
 ## ドキュメント構成
 
+- **[docs/SELF_HOSTING_BENCHMARK_REPORT.md](docs/SELF_HOSTING_BENCHMARK_REPORT.md)** ★ **成果・ベンチマーク総括（図解付き）**
+  - Stage 1 純粋 `.jots` 自己ホスト（3 段不動点・`JOT-S1-CERT/1` 自己認証）、x86-64 / ARM64 対応状況、Google Colab（AMD EPYC 7B12 & Intel Xeon）での GCC 13 / Clang 18 / Rust 1.75 / C++ STL 実測比較グラフと全データ
 - **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**
   - 4層AI合成パイプライン（L0〜L3）、3段階ハイブリッド検証、汎用データ構造・スパース対応、権限分離型シリコン保護＆ゼロトラスト悪用防止、ゼロ肥大化＆ブートストラップ方針の全体設計（v0.3）
 - **[docs/PROTOCOL_SPEC.md](docs/PROTOCOL_SPEC.md)**

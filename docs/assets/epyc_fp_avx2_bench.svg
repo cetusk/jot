@@ -1,0 +1,103 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 560" width="980" height="560" role="img" aria-label="AMD EPYC 7B12 Floating-Point &amp; AVX2 Benchmark">
+  <defs>
+    <linearGradient id="jotGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#0284c7"/>
+      <stop offset="100%" stop-color="#38bdf8"/>
+    </linearGradient>
+    <linearGradient id="greenGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#059669"/>
+      <stop offset="100%" stop-color="#34d399"/>
+    </linearGradient>
+  </defs>
+  <rect x="0" y="0" width="980" height="560" rx="14" fill="#0d1117" stroke="#30363d" stroke-width="1.5"/>
+
+<text x="28" y="38" fill="#e6edf3" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="20" font-weight="700">Floating-Point &amp; AVX2 Kernels — AMD EPYC 7B12 (Phase S5)</text>
+<text x="28" y="59" fill="#8b949e" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5">Normalized execution time relative to jotc3 = 1.00x (shorter bar is faster). Strict IEEE-754 ratios noted on right.</text>
+<rect x="28" y="72" width="13" height="13" rx="3" fill="url(#jotGrad)"/>
+<text x="46" y="83" fill="#e6edf3" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12">jotc3 (Stage 1, certified)</text>
+<rect x="218" y="72" width="13" height="13" rx="3" fill="#a78bfa"/>
+<text x="236" y="83" fill="#e6edf3" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12">Clang 18 (-Ofast)</text>
+<rect x="378" y="72" width="13" height="13" rx="3" fill="#fb923c"/>
+<text x="396" y="83" fill="#e6edf3" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12">GCC 13 (-Ofast)</text>
+<rect x="538" y="72" width="13" height="13" rx="3" fill="#f472b6"/>
+<text x="556" y="83" fill="#e6edf3" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12">Rust 1.75 (-O)</text>
+<line x1="347.1" y1="98" x2="347.1" y2="536" stroke="#38bdf8" stroke-width="1" stroke-dasharray="4 4" opacity="0.5"/>
+<rect x="24" y="104" width="932" height="66" rx="8" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+<text x="38" y="128" fill="#e6edf3" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="600">norm_l2_f64 (4K f64)</text>
+<rect x="38" y="138" width="84" height="19" rx="4" fill="#34d399" opacity="0.16"/>
+<text x="80" y="151" text-anchor="middle" fill="#34d399" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="700">#1 FASTEST</text>
+<rect x="240" y="111.0" width="107.1" height="10.5" rx="3" fill="url(#jotGrad)"/>
+<text x="354.1" y="120.0" fill="#e6edf3" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="700">319.1 ns</text>
+<rect x="240" y="124.5" width="153.8" height="10.5" rx="3" fill="#a78bfa"/>
+<text x="400.8" y="133.5" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="400">458.1 ns (1.44x)</text>
+<rect x="240" y="138.0" width="313.2" height="10.5" rx="3" fill="#fb923c"/>
+<text x="560.2" y="147.0" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="400">932.6 ns (2.92x)</text>
+<rect x="240" y="151.5" width="429.7" height="10.5" rx="3" fill="#f472b6"/>
+<text x="676.7" y="160.5" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="400">1.28 us (4.01x)</text>
+<text x="944" y="160" text-anchor="end" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10">Strict: GCC 11.9x / Clang 16.0x</text>
+<rect x="24" y="178" width="932" height="66" rx="8" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+<text x="38" y="202" fill="#e6edf3" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="600">dot_f64 (4K f64, L1/L2)</text>
+<rect x="38" y="212" width="84" height="19" rx="4" fill="#34d399" opacity="0.16"/>
+<text x="80" y="225" text-anchor="middle" fill="#34d399" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="700">#1 FASTEST</text>
+<rect x="240" y="185.0" width="107.1" height="10.5" rx="3" fill="url(#jotGrad)"/>
+<text x="354.1" y="194.0" fill="#e6edf3" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="700">643.0 ns</text>
+<rect x="240" y="198.5" width="121.6" height="10.5" rx="3" fill="#a78bfa"/>
+<text x="368.6" y="207.5" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="400">729.9 ns (1.14x)</text>
+<rect x="240" y="212.0" width="155.6" height="10.5" rx="3" fill="#fb923c"/>
+<text x="402.6" y="221.0" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="400">933.5 ns (1.45x)</text>
+<rect x="240" y="225.5" width="223.9" height="10.5" rx="3" fill="#f472b6"/>
+<text x="470.9" y="234.5" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="400">1.34 us (2.09x)</text>
+<text x="944" y="234" text-anchor="end" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10">Strict: GCC 5.9x / Clang 7.9x</text>
+<rect x="24" y="252" width="932" height="66" rx="8" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+<text x="38" y="276" fill="#e6edf3" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="600">dot_f64 (32K f64, L2/L3)</text>
+<rect x="38" y="286" width="84" height="19" rx="4" fill="#34d399" opacity="0.16"/>
+<text x="80" y="299" text-anchor="middle" fill="#34d399" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="700">#1 FASTEST</text>
+<rect x="240" y="259.0" width="107.1" height="10.5" rx="3" fill="url(#jotGrad)"/>
+<text x="354.1" y="268.0" fill="#e6edf3" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="700">5.81 us</text>
+<rect x="240" y="272.5" width="114.0" height="10.5" rx="3" fill="#a78bfa"/>
+<text x="361.0" y="281.5" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="400">6.18 us (1.06x)</text>
+<rect x="240" y="286.0" width="145.5" height="10.5" rx="3" fill="#fb923c"/>
+<text x="392.5" y="295.0" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="400">7.89 us (1.36x)</text>
+<rect x="240" y="299.5" width="195.9" height="10.5" rx="3" fill="#f472b6"/>
+<text x="442.9" y="308.5" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="400">10.62 us (1.83x)</text>
+<text x="944" y="308" text-anchor="end" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10">Strict: GCC 5.3x / Clang 7.1x</text>
+<rect x="24" y="326" width="932" height="66" rx="8" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+<text x="38" y="350" fill="#e6edf3" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="600">dot_f32 (8K f32)</text>
+<rect x="38" y="360" width="84" height="19" rx="4" fill="#34d399" opacity="0.16"/>
+<text x="80" y="373" text-anchor="middle" fill="#34d399" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="700">#1 FASTEST</text>
+<rect x="240" y="333.0" width="107.1" height="10.5" rx="3" fill="url(#jotGrad)"/>
+<text x="354.1" y="342.0" fill="#e6edf3" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="700">641.8 ns</text>
+<rect x="240" y="346.5" width="128.0" height="10.5" rx="3" fill="#a78bfa"/>
+<text x="375.0" y="355.5" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="400">766.7 ns (1.19x)</text>
+<rect x="240" y="360.0" width="186.6" height="10.5" rx="3" fill="#fb923c"/>
+<text x="433.6" y="369.0" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="400">1.12 us (1.74x)</text>
+<rect x="240" y="373.5" width="429.8" height="10.5" rx="3" fill="#f472b6"/>
+<text x="676.8" y="382.5" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="400">2.57 us (4.01x)</text>
+<text x="944" y="382" text-anchor="end" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10">Strict: GCC 11.9x / Clang 15.9x</text>
+<rect x="24" y="400" width="932" height="66" rx="8" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+<text x="38" y="424" fill="#e6edf3" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="600">axpy_f32 (8K f32, L2 cap)</text>
+<rect x="38" y="434" width="84" height="19" rx="4" fill="#34d399" opacity="0.16"/>
+<text x="80" y="447" text-anchor="middle" fill="#34d399" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="700">#1 FASTEST</text>
+<rect x="240" y="407.0" width="107.1" height="10.5" rx="3" fill="url(#jotGrad)"/>
+<text x="354.1" y="416.0" fill="#e6edf3" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="700">642.5 ns</text>
+<rect x="240" y="420.5" width="107.2" height="10.5" rx="3" fill="#a78bfa"/>
+<text x="354.2" y="429.5" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="400">642.6 ns (1.00x)</text>
+<rect x="240" y="434.0" width="107.3" height="10.5" rx="3" fill="#fb923c"/>
+<text x="354.3" y="443.0" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="400">643.6 ns (1.00x)</text>
+<rect x="240" y="447.5" width="107.2" height="10.5" rx="3" fill="#f472b6"/>
+<text x="354.2" y="456.5" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="400">642.8 ns (1.00x)</text>
+<text x="944" y="456" text-anchor="end" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10">All hit L2 bandwidth floor (~642 ns)</text>
+<rect x="24" y="474" width="932" height="66" rx="8" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+<text x="38" y="498" fill="#e6edf3" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="600">clamp_sum_f32 (8K f32)</text>
+<rect x="38" y="508" width="84" height="19" rx="4" fill="#fbbf24" opacity="0.16"/>
+<text x="80" y="521" text-anchor="middle" fill="#fbbf24" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="700">+3.1% vs #1</text>
+<rect x="240" y="481.0" width="107.1" height="10.5" rx="3" fill="url(#jotGrad)"/>
+<text x="354.1" y="490.0" fill="#e6edf3" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="700">498.5 ns</text>
+<rect x="240" y="494.5" width="103.9" height="10.5" rx="3" fill="#a78bfa"/>
+<text x="350.9" y="503.5" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="400">483.6 ns (0.97x)</text>
+<rect x="240" y="508.0" width="201.5" height="10.5" rx="3" fill="#fb923c"/>
+<text x="448.5" y="517.0" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="400">937.4 ns (1.88x)</text>
+<rect x="240" y="521.5" width="450.0" height="10.5" rx="3" fill="#f472b6"/>
+<text x="697.0" y="530.5" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="400">7.67 us (15.38x) >></text>
+<text x="944" y="530" text-anchor="end" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10">Strict: GCC/Clang/Rust ~15.4x</text>
+</svg>

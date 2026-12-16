@@ -48,8 +48,8 @@ C / C++ / Rust と同等の表現力・実用性を、UB・スタック破壊・
 
 ---
 
-## Phase S1〜S4：脱 C++・スタンドアロン実行バイナリ ＆ Stage 1 セルフホスティング（進行中）
-C++23 製 Stage 0 処理系から脱却し、**`jot` 自身で書かれた独立ネイティブコンパイラ `jotc` による不動点ブートストラップ（`SHA-256(jotc2) == SHA-256(jotc3)`）** を確立したうえで、真のマルチコンパイラ比較へ進むトラックです。
+## Phase S1〜S5：脱 C++・スタンドアロン実行バイナリ ＆ Stage 1 セルフホスティング（完了）
+C++23 製 Stage 0 処理系から脱却し、**`jot` 自身で書かれた独立ネイティブコンパイラ `jotc` による不動点ブートストラップ（`SHA-256(jotc2) == SHA-256(jotc3)`）と自己認証（`JOT-S1-CERT/1`）** を確立しました。全体の詳細結果・実測グラフは **[SELF_HOSTING_BENCHMARK_REPORT.md](SELF_HOSTING_BENCHMARK_REPORT.md)** にまとめています。
 - **Phase S1（完了）**：スタンドアロン実行バイナリ出力（`jot build --format pe-exe / elf-exe`）— [PHASE_S1_SPEC.md](PHASE_S1_SPEC.md)
   - 外部リンカ・CRT/libc・LLVM ゼロで Windows PE32+ `.exe`（`kernel32.dll` 最小 IAT のみ）および Linux 静的 ELF64 `ET_EXEC`（直 `syscall`・libc ゼロ）を直接生成
   - 検証済み本体コードは `no_syscall` / `no_indirect_branch` を維持し、封印 `__jot_cap_gate` + 極小 `_start`（`arena.reserve_va` 自動確保＋ガードページ）経由で `stdio` / `fs_read` / `fs_write` / `clock` / `args` を安全提供（32/32 スイート・398/398 Windows・397/397 Linux レビューチェック全通過）
