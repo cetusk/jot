@@ -1647,6 +1647,10 @@ public:
     void rev(unsigned rd, unsigned rn) { dp1(0xDAC00C00u, "rev", rd, rn); }
     void clz(unsigned rd, unsigned rn) { dp1(0xDAC01000u, "clz", rd, rn); }
     void dmb_ishst() { b_.emit(0xD5033ABFu, "dmb ishst"); }
+    void prfm(unsigned rn, uint32_t off) {  // prfm pldl1keep, [xn, #off]
+        a64::need(uimm_ok(M::X, off), "prfm offset");
+        b_.emit(0xF9800000u | ((off / 8) << 10) | (a64::R(rn) << 5), std::format("prfm pldl1keep, [{}, #{}]", a64::gx(rn), off));
+    }
     void nop() { b_.emit(0xD503201Fu, "nop"); }
 
     // ---- branches -------------------------------------------------------------------------

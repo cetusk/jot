@@ -329,6 +329,8 @@ enum class Op : uint8_t {
     ConstLoad,     // const.load<T>(Table, idx): field_off = pool offset; uimm = element count; args[0] = idx
     // Phase 3.1 (store.vec_nt<8> is a StoreVec with SStmt::nt)
     FenceStore,    // fence.store(): sfence
+    // Phase 3.2
+    Prefetch,      // hint.prefetch_t0(R, idx): prefetcht0, no architectural effect, any address
 };
 
 enum class DivK : uint8_t { UDiv, URem, SDiv, SRem };
@@ -1551,6 +1553,17 @@ private:
             s.obligation = "fenced(writes): earlier non-temporal stores are globally visible before return";
             return;
         }
+        if (h.starts_with("hint.prefetch_t0(")) {  // never faults, never writes: the index needs no bounds witness
+            auto c = split_call(h, false);
+            if (!c || c->first != "hint.prefetch_t0") fail(std::format("malformed '{}'", h));
+            expect_args(c->second, 2, c->first);
+            SStmt& s = st();
+            s.op = Op::Prefetch;
+            s.region = region(c->second[0]);
+            s.index = index(c->second[1]);
+            s.obligation = "prefetcht0 is a hint: no fault, no write, no access obligation";
+            return;
+        }
         if (h.starts_with("store.vec<8>(") || h.starts_with("store.vec<4>(") || h.starts_with("store.vec_nt<8>(") || h.starts_with("store.masked<8>(") ||
             h.starts_with("store.masked<4>(") || h.starts_with("store.scalar(") || h.starts_with("store.scalar<") ||
             h.starts_with("struct.store_field(") || h.starts_with("enum.store(")) {
@@ -2353,6 +2366,8 @@ enum class MOp : uint8_t {
     // Phase 3.1
     VStoreNT,    // vmovntps [m], ymm u0 (32-byte aligned)
     SFence,
+    // Phase 3.2
+    Prefetch,    // prefetcht0 [m]
     // Phase S2
     ConstLoad,   // Asm::const_load: def (early clobber) <- u0 < imm ? T const_pool[off + u0 * sub] : 0; u1: &KernelCtx ;
                  // m.disp: off ; sub: element bytes
@@ -3760,6 +3775,13 @@ private:
                 return;
             }
             case Op::FenceStore: emit(MInst{.op = MOp::SFence}); return;
+            case Op::Prefetch: {
+                MInst m{.op = MOp::Prefetch};
+                m.has_mem = true;
+                m.m = mem(s.region, s.index, c);
+                emit(std::move(m));
+                return;
+            }
             case Op::LoadMasked: {
                 const int t = new_vreg(true);
                 MInst m{.op = s.scalar_ty == Ty::F64 ? MOp::VMaskLoadPD : P.params[size_t(s.region)].elem_f32 ? MOp::VMaskLoad : MOp::VPMaskLoad,
@@ -4589,7 +4611,7 @@ private:
                 const SStmt& s = P.stmts[size_t(id)];
                 const bool memop = s.op == Op::LoadScalar || s.op == Op::StoreScalar || s.op == Op::LoadVec ||
                                    s.op == Op::StoreVec || s.op == Op::LoadMasked || s.op == Op::StoreMasked || s.op == Op::EnumStore ||
-                                   s.op == Op::ByteAsciiMask32 || s.op == Op::ByteEqMask32;
+                                   s.op == Op::ByteAsciiMask32 || s.op == Op::ByteEqMask32 || s.op == Op::Prefetch;
                 if (memop && s.index.base.is_val(L.iv)) {
                     regions.insert(s.region);
                     ++addr;
@@ -4669,7 +4691,7 @@ private:
 
     static bool is_access(const SStmt& s) {
         return s.op == Op::LoadScalar || s.op == Op::StoreScalar || s.op == Op::LoadVec || s.op == Op::StoreVec || s.op == Op::LoadMasked ||
-               s.op == Op::StoreMasked;
+               s.op == Op::StoreMasked || s.op == Op::Prefetch;
     }
 
     // Strength reduction of every access of a leaf vector loop whose index is an affine function of the iv other than
@@ -6718,6 +6740,7 @@ inline void emit_function(CodeBuffer& b, const Program& P, Lowerer& L, const All
             case MOp::VStore: a.vmovups_store(M(m.m), R(m.u[0])); break;
             case MOp::VStoreNT: a.vmovntps_store(M(m.m), R(m.u[0])); break;
             case MOp::SFence: a.sfence(); break;
+            case MOp::Prefetch: a.prefetcht0(M(m.m)); break;
             case MOp::VLoadSS: a.vmovss_load(R(m.def), M(m.m)); break;
             case MOp::VStoreSS: a.vmovss_store(M(m.m), R(m.u[0])); break;
             case MOp::VBcastMem: a.vbroadcastss(R(m.def), M(m.m)); break;

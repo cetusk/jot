@@ -1737,7 +1737,11 @@ inline std::string arm64_generic_parity(const UnitIR& ir, const Arm64CompiledUni
     if (M.params.size() != u.params.size()) return "FAIL: the reference model and the AAPCS64 signature disagree on the parameter count";
     const bool reassoc = M.fp_mode.find("bounded_reassoc") != std::string::npos;
     const size_t n_regions = size_t(std::ranges::count_if(M.params, [](const hv::Param& p) { return p.region; }));
-    static constexpr uint64_t kNs[] = {0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 33, 64};
+    static constexpr uint64_t kAnyNs[] = {0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 33, 64};
+    // req proof.pow2 on the trip dimension: any other size is outside the contract (the FFI gate refuses it)
+    static constexpr uint64_t kPow2Ns[] = {1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024};
+    const bool pow2_trip = M.trip >= 0 && M.is_pow2_param(M.params[size_t(M.trip)].name);
+    const std::span<const uint64_t> kNs = pow2_trip ? std::span<const uint64_t>(kPow2Ns) : std::span<const uint64_t>(kAnyNs);
     std::vector<std::vector<std::pair<size_t, unsigned>>> slots(M.params.size());
     for (size_t pi = 0; pi < M.params.size(); ++pi) {
         if (M.params[pi].region) float_slots(M.types, M.params[pi].elem, 0, slots[pi]);
@@ -1807,9 +1811,9 @@ inline std::string arm64_generic_parity(const UnitIR& ir, const Arm64CompiledUni
             else return std::format("FAIL: N = {} run {}: result differs from the @wave reference semantics", n, rep);
         }
     }
-    std::string s = std::format("PASS {} emulator runs (N in 0..64, {} steps): AAPCS64 callee-saved x19..x29 / d8..d15 / sp intact at every ret, "
+    std::string s = std::format("PASS {} emulator runs (N in {}, {} steps): AAPCS64 callee-saved x19..x29 / d8..d15 / sp intact at every ret, "
                                 "stack high-water {} B <= certified {} B, max bl depth {}",
-                                runs, steps, max_hw, cert.call_graph_max_stack ? cert.call_graph_max_stack : cert.frame_bytes, max_depth);
+                                runs, pow2_trip ? "1..1024, powers of two" : "0..64", steps, max_hw, cert.call_graph_max_stack ? cert.call_graph_max_stack : cert.frame_bytes, max_depth);
     if (ref_runs) {
         s += std::format("; {}/{} == @wave reference semantics ({} bit-exact{}{})", exact + bounded + nan_payload, ref_runs, exact,
                          bounded ? std::format(", {} within the bounded_reassoc ulp bound", bounded) : std::string(),

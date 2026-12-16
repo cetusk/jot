@@ -1,7 +1,7 @@
 # `stage1/` — `jotc`, the self-hosted `jot` compiler
 
 `jotc` is written entirely in canonical `.jots` and compiles the Stage 1 subset of `.jots` (docs/PHASE_S3_SPEC.md §3,
-docs/PHASE_S4_SPEC.md §1–§2, docs/PHASE_3_SPEC.md slice 3.1 §1) to standalone native executables and shared libraries, without any C++ / libc / assembler /
+docs/PHASE_S4_SPEC.md §1–§2, docs/PHASE_3_SPEC.md slices 3.1 §1 and 3.2 §1) to standalone native executables and shared libraries, without any C++ / libc / assembler /
 linker. It optimizes scalar, floating-point and AVX2 code, compiles itself to a fixed point, and certifies the machine code it
 emits, its own included (`JOT-S1-CERT/1`, docs/PHASE_S5_SPEC.md §1).
 
@@ -87,6 +87,13 @@ compared without evaluating anything: a literal, `2^31 | symbol` for the entry c
 length parameter of the function. The entry of a library may also have regions of `M*N` elements, as in `kernels/gemm_f32.jots`;
 both names have to be `u64` parameters. `jotc` does not evaluate the product: that the regions are that long is up to the caller, as
 for every other length in a library, and that the accesses stay inside is Stage 0's proof.
+
+**Sealed CSR regions.** The entry of a library may have regions with elements of the domain types `csr_ptr<NNZ>` and `index<X>`, which are `u32`
+in memory (`sealed_at`), and regions of `N+k` elements for the row pointers (`k` from 1 to 8190). `plan_domain` has the rules: such a region is read-only
+and has its `req proof.sealed(R)`; `X` is another region parameter; `NNZ` is the length of another region and of every `index` region. `NNZ`
+and the length of `X` need not be parameters: these two are the only lengths that may be free symbols. The seal is a precondition: row pointers that
+ascend up to `NNZ`, and indices below the length of `X`. In the JIT the gate of Stage 0 checks it (`SealedCsrMatrix`); whoever calls the `.dll` or `.so`
+has to have checked it, and Stage 0 itself writes no library for such a unit.
 
 ## Code generation
 
@@ -211,6 +218,14 @@ Every floating-point and vector instruction is VEX encoded (`e_vex`); a function
   in front of `wave.return_void` is emitted directly in front of the epilogue (`e_return`), where the certifier wants it in every function
   with `vmovntps`; without it the unit is error 8. A fence elsewhere stays where it is and does not count. No store moves
   across a fence.
+* `gather<8>(R, idx, m)` is `vgatherdps` (`x_gather`): `R[idx[l]]` in the lanes of the mask, +0.0 in the others. `idx` has to be a load from a
+  sealed `region<index<R>, ..>` of the entry, and if that was a `load.masked`, the mask has to be the same one (`gen_gather`). The instruction
+  clears its mask register, so the mask is made anew in `ymm4` every time: `vpcmpeqd` for `mask.all_true<8>()`, a copy for every other one. Then the
+  destination is zeroed. `ymm4` is never allocated and the indices are live in front of the definition of the result (`live_value`), so
+  the three registers differ, as the instruction demands. If the result or the indices have no register, `ymm5` stands in, which `x_free` keeps
+  free then; if neither has one, the result goes through `ymm0`, whose value waits in the frame. `load.vec` and `load.masked` also load `v<8,u32>`.
+* `hint.prefetch_t0(R, i)` is `prefetcht0` of the address of `R[i]`. It is no access: it cannot fault, nothing is ordered by it, and the index
+  needs no bound. Every copy of an unrolled body has its own, and cursors address it like a load.
 
 Under `bounded_reassoc`, `unroll(U)` also splits sums (`split_table`): a loop variable that is only added to, by `fadd` or the
 addend of `ffma`, gets `U` partial sums, one per copy of the body, which are added in pairs behind the loop. With `unroll(4)` that
@@ -318,7 +333,7 @@ outside the certified range.
 and the three VEX maps: operands, immediate, allowed prefixes, `W`, `L` and digits, register or memory forms, what the
 instruction writes. `adc` and `sbb` are there with an immediate only. An instruction without a matching entry is a violation, so are repeated prefixes, unused `vvvv` bits and byte
 registers without REX that would be `ah`–`bh`. Not in it: `syscall`, `sysenter`, `int`, `in` / `out`, `rdtsc(p)`, indirect `jmp` / `call`,
-RIP-relative operands, `vzeroall`, gathers, `vldmxcsr`, `ldmxcsr` and the rest of `0F AE`, EVEX, XOP. `idiv` is not in it either, since the subset has no signed
+RIP-relative operands, `vzeroall`, the gathers other than `vgatherdps`, the prefetches other than `prefetcht0`, `vldmxcsr`, `ldmxcsr` and the rest of `0F AE`, EVEX, XOP. `idiv` is not in it either, since the subset has no signed
 division; there is no guard that would make it pass. `div r` has to be the last of `test r, r; jz; xor edx, edx; div r` (same register and
 width, not `rax` / `rdx` / `rsp`), and no branch may enter that sequence behind its first instruction (`cert_divide`).
 
@@ -335,6 +350,11 @@ through that epilogue; if any instruction of the function has `L = 1`, `vzeroupp
 `0F AE` only the bytes `0F AE F8`. If a function contains a `vmovntps`, wherever it is, the instruction in front of the first one of the epilogue has to be
 `sfence`, and no branch may go to the epilogue, not even to its first instruction; the `sfence` itself is a place to land. There is
 one `ret`, so every path from a non-temporal store to the caller runs through that `sfence`.
+
+**Gathers and prefetches** (`cert_decode`). `vgatherdps` is the one instruction with a vector index (VSIB): `66`, map `0F38`, `W = 0`, `L = 1`, a memory
+operand with a SIB byte and a base, where index 4 is `ymm4` and not "none". Destination, mask and index have to be three different registers,
+since the processor raises `#UD` otherwise. It writes two registers, the destination and the mask in `vvvv`, and both count for the nonvolatile `xmm6`–`xmm15`. Its base is
+never `rsp` or the frame pointer. `0F 18` is in the table with the digit 1, a memory operand and no prefix; like every other operand, that one is never relative to `rip`.
 
 **Control flow** (`cfi.call_graph`; `cert_body`, `cert_call`, `cert_graph`). A branch stays in its function and reaches the first byte of an
 instruction that is not part of the prologue, of the epilogue behind its first instruction, or of one of the fixed
@@ -371,7 +391,7 @@ same for both systems. `ir_root` is the one of Stage 0, for units with capabilit
 | 2 | A source file cannot be read or changes during the compilation, or an empty / overlong path |
 | 3 | Import error: bad path, cycle, more than 32 levels or 64 files, a directive not allowed in an imported file |
 | 4 | Lexical or syntax error |
-| 5 | Semantic error: names, scopes, types, literal ranges, arity, region lengths, results, capabilities (any, in a library), more than seven parameters, an `f32` / `f64` result of an executable, a decimal literal that overflows or is rounded to 0, a `proof.align` of something else than a region and a power of two, `align=32` or `store.vec_nt` without `proof.align` 32, a region of `M*N` elements whose factors are not both `u64` parameters, recursion or call depth over 16 |
+| 5 | Semantic error: names, scopes, types, literal ranges, arity, region lengths, results, capabilities (any, in a library), more than seven parameters, an `f32` / `f64` result of an executable, a decimal literal that overflows or is rounded to 0, a `proof.align` of something else than a region and a power of two, `align=32` or `store.vec_nt` without `proof.align` 32, a region of `M*N` or `N+k` elements whose factors or `N` are not `u64` parameters, a `csr_ptr` or `index` region that is written, not sealed, or whose domain is not there, a `gather` whose indices are no load from the sealed `index` region of its source, recursion or call depth over 16 |
 | 6 | Construct outside the Stage 1 subset |
 | 7 | Capacity: about 440 KiB per source file (less the spellings of all symbols), 448 KiB of code and tables, 512 KiB of image, 600 000 bytes of code as estimated before optimization, 511 functions, 7168 distinct symbols, 254 tokens per line, 256 KiB of tables, 6 structs of 16 fields; per function 480 slots, 2038 IR nodes, 1022 labels (a `switch` case is one or two nodes and a label or two), 512 virtual registers, 62 nested blocks, 3840 bytes of frame; a loop of a `bounded_reassoc` unit whose sums have to be split and whose copies do not fit |
 | 8 | The certifier refuses the code: a hazard, a frame, a branch or call, recursion, depth over 16 or more than 4096 bytes of stack in the machine code, the gate, a `vmovntps` without `sfence` in front of the epilogue; or the code generator contradicts itself about `r10` or `xmm5` |

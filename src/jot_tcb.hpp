@@ -1666,7 +1666,8 @@ inline IrCheckResult verify_ir(const UnitIR& ir) {
                         const bool scalar = op.starts_with("load.scalar<") || op.starts_with("store.scalar<") || op == "store.scalar";
                         const bool masked = op == "load.masked<8>" || op == "store.masked<8>";
                         const bool unaligned = (op == "load.vec<8>" || op == "store.vec<8>") && h.ends_with(", align=4)");
-                        if (!scalar && !masked && !unaligned) ok = false;
+                        const bool hint = op == "hint.prefetch_t0";  // never faults, whatever the address
+                        if (!scalar && !masked && !unaligned && !hint) ok = false;
                     }
                     if (s.has_block) self(self, s.body);
                 }

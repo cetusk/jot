@@ -145,6 +145,7 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <numbers>
 #include <numeric>
 #include <optional>
 #include <random>
@@ -220,6 +221,8 @@ inline constexpr std::string_view kHybridVerifierSchema =
     "s1=const-extent-units(dimensionless-oracle,literal<=64Ki)+p23-ref-host(trace,stdout,polls,success-oracle)+cap-effects+void-units"
     "+const-for-trips(all)+ctx-flow(spill,vec) "
     "s2=const-pool(idiom-sites,ctx-must-flow,index-bound(sat),ro-seg,ir-interp,ctx312-sites-only)+const.len(literal)+cap-ops(args_count,fs_write_exec) "
+    "p31=matrix-contract(gemv,gemm)+emu-diff+oracle(exact,gamma)+depth/row-major(sat)+align32(sat)/dims-enum+old-contents "
+    "p32=csr-frame,dft,stencil5(canonical-signature+ensures)+emu-diff(gather,prefetch)+oracle(binary64,impulses)+depth(fsub,fmul,const)+step-budget(N<=size)/shapes-enum "
     "report=bound(ir,code,cert)";
 
 // Digest of a report's binding and contents (elapsed times are measurements, not proofs).
@@ -750,6 +753,8 @@ struct ConstSite {
     ConstLoadOp op;
 };
 
+enum class Phase32 : uint8_t { None, Csr, Fft, Stencil };  // UnitModel::phase32()
+
 struct UnitModel {
     std::string unit;
     std::vector<Param> params;
@@ -855,7 +860,8 @@ struct UnitModel {
     bool phase23() const { return !arena.empty() || !borrows.empty() || !pow2.empty(); }
     // ---- Phase 3.1: a region<T, ROWS * F> over two u64 parameters (dense matrices): the single-dimension corpora and the
     // linear obligations of the generic Tier 1 / Tier 2 do not apply; hv::p31 discharges them over all dimensions.
-    bool phase31() const {
+    bool phase31() const { return matrix_extents() && phase32() == Phase32::None; }
+    bool matrix_extents() const {
         return phase22() && !phase23() && !phase24() && std::ranges::any_of(params, [&](const Param& p) {
             const size_t at = p.region ? p.size_expr.find('*') : std::string::npos;
             if (at == std::string::npos || p.size_expr.find('*', at + 1) != std::string::npos) return false;
@@ -863,6 +869,20 @@ struct UnitModel {
             const int b = param_index(tcb_detail::trim(std::string_view(p.size_expr).substr(at + 1)));
             return a >= 0 && b >= 0 && params[size_t(a)].u64 && params[size_t(b)].u64;
         });
+    }
+    // ---- Phase 3.2: units whose corpora and contracts are those of hv::p32. Csr: a sealed CSR unit that needs a spill frame and
+    // nothing else of Phase 2.2 (without one, the generic tiers are complete). Stencil: matrix extents plus scalar f32 weights.
+    Phase32 phase32() const {
+        if (!pow2.empty()) {
+            const bool dft = std::ranges::any_of(ensures, [](const std::string& e) { return e.find("twiddle_table(") != std::string::npos; });
+            return dft && arena.empty() && borrows.empty() && !phase24() ? Phase32::Fft : Phase32::None;
+        }
+        if (matrix_extents()) {
+            return std::ranges::any_of(params, [](const Param& p) { return !p.region && !p.u64; }) ? Phase32::Stencil : Phase32::None;
+        }
+        const bool only_frame = spill_auto && !(n_while || n_if || n_switch || n_checked || n_call || n_byte || n_const || call_graph || !fns.empty());
+        const bool csr = std::ranges::any_of(params, [](const Param& p) { return p.region && p.elem.starts_with("csr_ptr<"); });
+        return only_frame && csr && !phase23() && !phase24() ? Phase32::Csr : Phase32::None;
     }
     bool is_pow2_param(std::string_view n) const { return std::ranges::find(pow2, n) != pow2.end(); }
     // The Minimal TCB's own parse of the same preconditions (verify_ir, bound by preconditions() for Phase 2.3 units).
@@ -8571,6 +8591,10 @@ inline void verify_tier3(const UnitModel& M, std::span<const XInst> X, TierRepor
         R.proofs.push_back(std::format("zero-trip base case {} = 0 and bounded translation validation: Phase 2.3 container unit, discharged by "
                                        "the p23 concrete enumeration over every capacity / mode / header value class (see Phase 2.3 Tier 3)",
                                        M.trip_name()));
+    } else if (M.phase32() == Phase32::Stencil) {
+        // One dimension at 0 leaves the other one symbolic, with a strip loop over it: hv::p32 enumerates both concretely.
+        R.proofs.push_back("zero-trip base case and bounded translation validation: two-dimensional stencil, discharged by the p32 concrete "
+                           "enumeration of the degenerate shapes (see Phase 3.2 Tier 3)");
     } else if (M.trip < 0 && !M.const_extents()) {
         fail(R, "tier3.zero_trip", "@axiom", "no u64 trip-count parameter");
     } else {
@@ -11244,6 +11268,9 @@ public:
     // exact zero, else 1 + the largest number of roundings on any path from an input to the value (an input is 1):
     // fadd rounds once unless one side is an exact zero; ffma rounds its product and its sum together, once.
     bool depth_mode = false;
+    // Phase 3.2: follow the control flow only. A wave.for without a wave.while inside is skipped (its results are undefined, so
+    // a later use is an error), and a wave.while that its max_steps budget ends, not its wave.cond, is an error.
+    bool control_mode = false;
 
     // Runs @wave with the unit parameters bound in signature order (regions by index into regs_).
     std::optional<IVal> run_unit(const std::vector<IVal>& args) {
@@ -11365,11 +11392,17 @@ private:
         if (depth_mode) return x == 0 ? y : y == 0 ? x : std::max(x, y) + 1;
         return uint32_t(fbits(std::bit_cast<float>(x) + std::bit_cast<float>(y)));
     }
+    uint32_t sub32(uint32_t x, uint32_t y) const {  // the depth of x + y: a negation is exact
+        return depth_mode ? add32(x, y) : uint32_t(fbits(std::bit_cast<float>(x) - std::bit_cast<float>(y)));
+    }
+    uint32_t mul32(uint32_t x, uint32_t y) const {  // the roundings of both factors and its own
+        if (depth_mode) return x == 0 || y == 0 ? 0 : x + y;
+        return uint32_t(fbits(std::bit_cast<float>(x) * std::bit_cast<float>(y)));
+    }
     uint32_t fma32(uint32_t x, uint32_t y, uint32_t z) const {
         if (depth_mode) return x == 0 || y == 0 ? z : std::max(x + y - 1, z) + 1;
         return uint32_t(fbits(std::fma(std::bit_cast<float>(x), std::bit_cast<float>(y), std::bit_cast<float>(z))));
     }
-    static float flane(const IVal& x, size_t l) { return std::bit_cast<float>(lane32(x, l)); }
     static bool is_vec8(std::string_view t) { return t == "v<8,f32>" || t == "v<8,u32>" || t == "mask<8>"; }
     // store.vec<W> / store.vec_nt<8> / store.masked<W>: every (active) lane in lane order
     bool store_vec(Frame& F, const std::string& name, const std::vector<std::string>& a) {
@@ -11420,6 +11453,23 @@ private:
             for (size_t l = 0; l < 8; ++l) put32(r, l, uint32_t(x->u));
             return put();
         }
+        if (op == "mask.all_true" && d.type == "mask<8>") {
+            for (size_t l = 0; l < 8; ++l) put32(r, l, 0xFFFFFFFFu);
+            return put();
+        }
+        if (op == "gather" && d.type == "v<8,f32>" && a.size() == 3) {  // active lanes in lane order; masked-off lanes are +0.0
+            RegionBuf* rb = region(F, a[0]);
+            auto ix = val(F, a[1]), m = val(F, a[2]);
+            if (!rb || !ix || !m) return false;
+            if (rb->es != 4 || ix->k != IVal::Vec || m->k != IVal::Vec) return bad("gather<8> needs a 32-bit region, an index vector and a mask");
+            for (size_t l = 0; l < 8; ++l) {
+                uint64_t v = 0;
+                if (lane32(*m, l) >> 31 == 0) continue;
+                if (!rd_bytes(*rb, 4 * uint64_t(lane32(*ix, l)), 4, v)) return false;
+                put32(r, l, uint32_t(v));
+            }
+            return put();
+        }
         if (op == "mask.lt_u32" && a.size() == 2) {
             auto x = val(F, a[0]);
             auto n = ival(F, a[1]);
@@ -11447,10 +11497,9 @@ private:
         if (d.type == "v<8,f32>" && (op == "fadd" || op == "fsub" || op == "fmul") && a.size() == 2) {
             auto x = val(F, a[0]), y = val(F, a[1]);
             if (!x || !y) return false;
-            if (depth_mode && op != "fadd") return bad(std::format("'{}' has no rounding-depth rule", op));
             for (size_t l = 0; l < 8; ++l) {
-                const float p = flane(*x, l), q = flane(*y, l);
-                put32(r, l, op == "fadd" ? add32(lane32(*x, l), lane32(*y, l)) : uint32_t(fbits(op == "fsub" ? p - q : p * q)));
+                const uint32_t p = lane32(*x, l), q = lane32(*y, l);
+                put32(r, l, op == "fadd" ? add32(p, q) : op == "fsub" ? sub32(p, q) : mul32(p, q));
             }
             return put();
         }
@@ -11474,7 +11523,7 @@ private:
                 if (!def(*d, F)) return St::Error;
                 continue;
             }
-            if (h.starts_with("proof.") || h == "fence.store()") continue;
+            if (h.starts_with("proof.") || h == "fence.store()" || h.starts_with("hint.prefetch_t0(")) continue;
             if (h == "wave.return_void") {  // a void @fn: no value (the caller discards it)
                 ret_ = IVal{IVal::Int, 0, {}, -1};
                 return St::Returned;
@@ -11644,6 +11693,14 @@ private:
             if (!L) return bad("malformed wave.for");
             auto lb = ival(F, L->lb), ub = ival(F, L->ub), st = ival(F, L->step);
             if (!lb || !ub || !st || *st == 0) return bad("wave.for bounds are not evaluable");
+            if (control_mode) {
+                bool nested = false;
+                walk(s.body, [&](const Stmt& b, size_t) { nested |= b.head.starts_with("wave.while"); });
+                if (!nested) {
+                    for (const auto& r : ch.results) F.env.erase(r.first);
+                    return true;
+                }
+            }
             if (const Split& sp = split_of(s); sp.unroll > 1) return split_loop(s, F, ch, L->iv, *lb, *ub, *st, sp, std::move(it));
             for (uint64_t i = *lb; i < *ub; i += *st) {
                 F.env[L->iv] = IVal{IVal::Int, i, {}, -1};
@@ -11667,10 +11724,13 @@ private:
                 if (!budget) return bad(std::format("wave.while max_steps '{}' is not an evaluable u64 budget", e));
             }
             if (!budget) return bad("wave.while without proof.terminates(max_steps = ..)");
-            for (uint64_t rem = *budget; rem > 0; --rem) {
-                bool stop = false;
+            bool stop = false;
+            for (uint64_t rem = *budget; rem > 0 && !stop; --rem) {
                 if (!body_once(stop)) return false;
-                if (stop) break;
+            }
+            if (control_mode && !stop) {
+                if (!body_once(stop)) return false;
+                if (!stop) return bad(std::format("max_steps ends '{}' after {} iterations while its wave.cond still holds", s.head, *budget));
             }
         }
         bind();
@@ -11899,6 +11959,7 @@ private:
             if (T == "f32") {
                 auto f = parse_f64(a[0]);
                 if (!f) return bad("bad f32 literal");
+                if (depth_mode) return put(IVal{IVal::Int, *f == 0 ? 0u : double(float(*f)) == *f ? 1u : 2u, {}, -1});  // 2: rounded once
                 return put(IVal{IVal::Int, fbits(float(*f)), {}, -1});
             }
             auto v = parse_lit(a[0]);
@@ -12073,10 +12134,12 @@ private:
             auto x = val(F, a[0]), y = val(F, a[1]);
             if (!x || !y) return false;
             if (op == "fadd") return put(IVal{IVal::Int, add32(uint32_t(x->u), uint32_t(y->u)), {}, -1});
+            if (op == "fsub") return put(IVal{IVal::Int, sub32(uint32_t(x->u), uint32_t(y->u)), {}, -1});
+            if (op == "fmul") return put(IVal{IVal::Int, mul32(uint32_t(x->u), uint32_t(y->u)), {}, -1});
             if (depth_mode) return bad(std::format("'{}' has no rounding-depth rule", op));
             const float p = bitsf(x->u), q = bitsf(y->u);
             // vminss / vmaxss semantics (as for binary64): the second operand is returned unless the comparison holds.
-            const float r = op == "fsub" ? p - q : op == "fmul" ? p * q : op == "fdiv" ? p / q
+            const float r = op == "fdiv" ? p / q
                           : op == "fmin" ? (p < q ? p : q) : (p > q ? p : q);
             return put(IVal{IVal::Int, fbits(r), {}, -1});
         }
@@ -12422,6 +12485,7 @@ private:
         if (x.two_byte) {
             const uint8_t o2 = x.op2;
             if (o2 == 0x1F) return true;  // nop
+            if (o2 == 0x18 && x.mem && x.digit == 1) return true;  // prefetcht0: no fault and no effect, whatever the address
             if (o2 == 0xAE && !x.mem && x.digit == 7 && x.rm == 0) {  // sfence
                 ++sfences;
                 nt_pending = false;
@@ -12743,6 +12807,19 @@ private:
                 put(x.reg, r, L);
                 return true;
             }
+            if (o == 0x76 && x.pp == 1) {  // vpcmpeqd
+                Y b;
+                if (!vld(x, P, b)) return false;
+                const Y& a = y[size_t(x.vvvv)];
+                Y r{};
+                for (size_t q = 0; q < size_t(lanes); ++q) {
+                    for (int h = 0; h < 64; h += 32) {
+                        if (uint32_t(a[q] >> h) == uint32_t(b[q] >> h)) r[q] |= uint64_t(0xFFFFFFFFu) << h;
+                    }
+                }
+                put(x.reg, r, L);
+                return true;
+            }
             if (o == 0xD7 && x.pp == 1 && !x.mem) {  // vpmovmskb r32, x/ymm
                 const Y& s = y[size_t(x.rm)];
                 uint64_t m = 0;
@@ -12962,7 +13039,25 @@ private:
                 }
                 return true;
             }
-            if ((o == 0x2C || o == 0x2E) && x.pp == 1 && x.mem) {  // vmaskmovps load / store: only active dword lanes touch memory
+            if (o == 0x92 && x.pp == 1 && !x.W && L && x.mem && x.m.vsib) {  // vgatherdps ymm, [base + ymm * scale + disp], ymm
+                if (x.reg == x.vvvv || x.reg == x.m.index || x.vvvv == x.m.index) return fail("#UD: vgatherdps with overlapping registers");
+                if (x.m.base < 0) return fail("vgatherdps without a base register");
+                const Y ix = y[size_t(x.m.index)], m = y[size_t(x.vvvv)];
+                Y r = y[size_t(x.reg)];
+                for (uint64_t l = 0; l < 8; ++l) {
+                    const size_t q = size_t(l / 2), sh = size_t(32 * (l % 2));
+                    if (((m[q] >> sh) & 0x80000000u) == 0) continue;
+                    const int64_t idx = int32_t(uint32_t(ix[q] >> sh));  // dword indices are sign-extended
+                    uint64_t v = 0;
+                    if (!ld(g[size_t(x.m.base)] + uint64_t(idx * x.m.scale) + uint64_t(x.m.disp), 4, v)) return false;
+                    r[q] = (r[q] & ~(uint64_t(0xFFFFFFFFu) << sh)) | (v << sh);
+                }
+                put(x.reg, r, true);
+                put(x.vvvv, Y{}, true);  // a completed gather clears its mask
+                return true;
+            }
+            if ((o == 0x2C || o == 0x2E || ((o == 0x8C || o == 0x8E) && !x.W)) && x.pp == 1 && x.mem) {
+                // vmaskmovps / vpmaskmovd load / store: only active dword lanes touch memory
                 const uint64_t a = addr(x.m);
                 const Y m = y[size_t(x.vvvv)];
                 Y r{};
@@ -12970,14 +13065,14 @@ private:
                     const size_t q = size_t(l / 2), sh = size_t(32 * (l % 2));
                     if (((m[q] >> sh) & 0x80000000u) == 0) continue;
                     uint64_t v = (y[size_t(x.reg)][q] >> sh) & 0xFFFFFFFFull;
-                    if (o == 0x2E) {
+                    if (o == 0x2E || o == 0x8E) {
                         if (!st(a + 4 * l, 4, v)) return false;
                         continue;
                     }
                     if (!ld(a + 4 * l, 4, v)) return false;
                     r[q] |= v << sh;
                 }
-                if (o == 0x2C) put(x.reg, r, L);
+                if (o == 0x2C || o == 0x8C) put(x.reg, r, L);
                 return true;
             }
             if ((o == 0xB8 || o == 0xB9) && x.pp == 1) {  // vfmadd231 pd / ps / sd / ss: dst = a * b + dst, one rounding
@@ -14770,7 +14865,7 @@ private:
                 }
                 continue;
             }
-            if (h.starts_with("proof.") || h == "wave.else") continue;
+            if (h.starts_with("proof.") || h == "wave.else" || h.starts_with("hint.prefetch_t0(")) continue;
             if (h.starts_with("wave.return(")) {
                 auto c = parse_call(h);
                 ret_ = c && c->args.size() == 1 ? val(F, c->args[0]) : SymV{};
@@ -19852,6 +19947,566 @@ inline void tier3(const UnitModel& M, std::span<const XInst> X0, TierReport& R) 
 }  // namespace p31
 }  // namespace hv
 
+// =====================================================================================
+// Phase 3.2: sealed CSR units with a spill frame, the split-complex FFT and the 2D heat stencil
+// =====================================================================================
+// kernels/spmv_csr_f32.jots, kernels/fft_radix4_f32.jots and kernels/stencil_heat2d_f32.jots (UnitModel::phase32()):
+//   Tier 1  the @axiom ensures is the canonical contract of the kind (anything else is rejected); the machine code equals
+//           the @wave semantics bit for bit on every shape class; on the same runs the contract holds against a binary64
+//           reference (CSR: random sealed matrices with empty, short and long rows; FFT: the O(N^2) DFT on random data and on
+//           every unit impulse; stencil: exact on integer data, boundary cells bit-equal); the structural rounding depth of
+//           every result element is at most the stated n
+//   Tier 2  the bounds obligations of the generic tiers and of p22::SymWalk, for all inputs
+//   Tier 3  the generic CFG / ranking / frame obligations plus a concrete enumeration of the degenerate shapes, and
+//           independence of the result from the old contents of every region that is only written
+namespace hv {
+namespace p32 {
+inline constexpr uint64_t kMaxDft = uint64_t(1) << 24;  // largest supported req proof.size of a DFT
+using p22::bitsf;
+using p22::IrInterp;
+using p22::IVal;
+using p22::RegionBuf;
+using p22::Rng;
+using p23::Inputs;
+using p31::f32_at;
+using p31::Fill;
+using p31::u32_at;
+
+struct Contract {
+    Phase32 k = Phase32::None;
+    uint64_t a = 0, b = 0;  // Csr: gamma_f32(ceil_div(row_len(r), a) + b); Fft: gamma_f32(a * log2(N)); Stencil: gamma_f32(a)
+    uint64_t cap = 0;       // Fft: N <= cap
+    std::string why;
+    uint64_t n_csr(uint64_t len) const { return len / a + (len % a != 0) + b; }
+};
+inline const char* kind_name(Phase32 k) {
+    return k == Phase32::Csr ? "sealed CSR SpMV" : k == Phase32::Fft ? "split-complex DFT" : "5-point stencil";
+}
+
+// Parameter types and ensures clauses of each kind ($k = the name of parameter k, # = an integer literal >= 1). The free extents
+// of a CSR signature (NNZ, NCols) are not parameters: ~n and ~c stand for the identifiers found in their places.
+inline Contract contract(const UnitModel& M) {
+    Contract C;
+    const Phase32 k = M.phase32();
+    std::vector<std::string> types, ens;
+    if (k == Phase32::Csr) {
+        types = {"u64", "region<csr_ptr<~n>,$0+1>", "region<index<$4>,~n>", "region<f32,~n>", "region<f32,~c>", "region_mut<f32,$0>"};
+        ens = {"forall(r in 0..$0: abs(real($5'[r]) - sum_real(k in $1[r]..$1[r+1]: real($3[k]) * real($4[$2[k]]))) <= "
+               "gamma_f32(ceil_div(row_len(r), #) + #) * sum_real(k in $1[r]..$1[r+1]: abs(real($3[k]) * real($4[$2[k]]))))",
+               "writes($5)"};
+    } else if (k == Phase32::Fft) {
+        types = {"u64", "region_mut<f32,$0>", "region_mut<f32,$0>", "region<f32,$0>", "region<f32,$0>"};
+        ens = {"twiddle_table($3, $4, $0) implies forall(k in 0..$0: cabs(cplx($1'[k], $2'[k]) - sum_cplx(n in 0..$0: cplx($1[n], $2[n]) * "
+               "cis(-2*pi*k*n/$0))) <= gamma_f32(# * log2($0)) * sum_real(n in 0..$0: cabs(cplx($1[n], $2[n]))))",
+               "writes($1, $2)"};
+    } else if (k == Phase32::Stencil) {
+        types = {"u64", "u64", "region<f32,$0*$1>", "region_mut<f32,$0*$1>", "f32", "f32"};
+        ens = {"forall(r in 1..$0-1, c in 1..$1-1: abs(real($3'[r*$1+c]) - (real($4) * real($2[r*$1+c]) + real($5) * (real($2[(r-1)*$1+c]) + "
+               "real($2[(r+1)*$1+c]) + real($2[r*$1+c-1]) + real($2[r*$1+c+1])))) <= gamma_f32(#) * (abs(real($4) * real($2[r*$1+c])) + "
+               "abs(real($5)) * (abs(real($2[(r-1)*$1+c])) + abs(real($2[(r+1)*$1+c])) + abs(real($2[r*$1+c-1])) + abs(real($2[r*$1+c+1])))))",
+               "forall(r in 0..$0, c in 0..$1: r == 0 or r == $0-1 or c == 0 or c == $1-1 implies $3'[r*$1+c] == $2[r*$1+c])", "writes($3)"};
+    }
+    if (M.fp_mode != "bounded_reassoc") {
+        C.why = std::format("a gamma_f32 contract needs fp.mode(bounded_reassoc), not {}", M.fp_mode);
+        return C;
+    }
+    std::string nnz, cols;
+    std::vector<uint64_t> lits;
+    const auto ident = [](char c) { return std::isalnum(static_cast<unsigned char>(c)) || c == '_'; };
+    const auto tight = [&](const std::string& x) {  // white space only where it separates two words
+        std::string o;
+        for (size_t i = 0; i < x.size(); ++i) {
+            const size_t n = x.find_first_not_of(" \t\r\n", i);
+            if (n == std::string::npos) break;
+            const auto word = [&](char c) { return ident(c) || c == '#' || c == '~'; };
+            if (n != i && !o.empty() && word(o.back()) && word(x[n])) o.push_back(' ');
+            o.push_back(x[i = n]);
+        }
+        return o;
+    };
+    const auto match = [&](const std::string& t0, const std::string& s0) {  // equality up to white space and the placeholders
+        const std::string t = tight(p23::subst(t0, M, "")), s = tight(s0);
+        size_t j = 0;
+        for (size_t i = 0; i < t.size(); ++i) {
+            if (t[i] != '#' && t[i] != '~') {
+                if (j >= s.size() || s[j++] != t[i]) return false;
+                continue;
+            }
+            size_t e = j;
+            while (e < s.size() && ident(s[e])) ++e;
+            const std::string w = s.substr(j, e - j);
+            j = e;
+            if (t[i] == '#') {
+                const auto v = p22::parse_lit(w);
+                if (!v || *v == 0 || *v > (1u << 20)) return false;
+                lits.push_back(*v);
+                continue;
+            }
+            std::string& name = t[++i] == 'n' ? nnz : cols;
+            if (w.empty() || std::isdigit(static_cast<unsigned char>(w[0])) || M.param_index(w) >= 0 || (!name.empty() && name != w)) return false;
+            name = w;
+        }
+        return j == s.size();
+    };
+    if (M.params.size() != types.size() || M.ret_type != "void") {
+        C.why = std::format("the signature is not the canonical {} signature of {} parameters and a void result", kind_name(k), types.size());
+        return C;
+    }
+    for (size_t i = 0; i < types.size(); ++i) {
+        if (match(types[i], M.params[i].type)) continue;
+        C.why = std::format("parameter {} is {}, expected {} ({})", M.params[i].name, M.params[i].type, p23::subst(types[i], M, ""), kind_name(k));
+        return C;
+    }
+    if (M.ensures.size() != ens.size()) {
+        C.why = std::format("the {} contract has {} ensures clauses, found {}", kind_name(k), ens.size(), M.ensures.size());
+        return C;
+    }
+    for (size_t i = 0; i < ens.size(); ++i) {
+        if (match(ens[i], M.ensures[i])) continue;
+        C.why = std::format("ensures '{}' is not the canonical {} clause '{}' (# = an integer literal)", M.ensures[i], kind_name(k),
+                            p23::subst(ens[i], M, ""));
+        return C;
+    }
+    C.a = lits[0];
+    C.b = lits.size() > 1 ? lits[1] : 0;
+    if (k != Phase32::Fft && M.n_while != 0) {
+        C.why = std::format("a {} unit may not depend on a wave.while step budget", kind_name(k));
+        return C;
+    }
+    if (k == Phase32::Fft) {  // the req proof.pow2 of the model is the one the Minimal TCB has parsed
+        const bool bound = M.tcb_contract_ok && M.pow2.size() == 1 && M.tcb_contract.pow2_params == std::vector<uint8_t>{0} && M.pow2[0] == M.params[0].name;
+        if (!bound) {
+            C.why = std::format("the {} contract needs exactly req proof.pow2({})", kind_name(k), M.params[0].name);
+            return C;
+        }
+        const auto cap = p22::size_bound_of(M, M.params[0].name);
+        if (!cap || *cap > kMaxDft) {
+            C.why = std::format("the {} contract needs req proof.size({} <= B), B <= {}: the step budgets are checked up to it", kind_name(k),
+                                M.params[0].name, kMaxDft);
+            return C;
+        }
+        C.cap = *cap;
+    }
+    // gamma_f32(n) needs n * 2^-24 < 1. A row of a sealed CSR matrix may be longer than that: the bound is then void for that row.
+    if (C.b + C.a * (k == Phase32::Fft ? 64 : 1) >= (uint64_t(1) << 24)) {
+        C.why = "gamma_f32(n) is undefined (n * 2^-24 >= 1) within the stated sizes";
+        return C;
+    }
+    C.k = k;
+    return C;
+}
+inline double gamma32(uint64_t n) { return n < (uint64_t(1) << 24) ? double(n) * 0x1p-24 / (1 - double(n) * 0x1p-24) : INFINITY; }
+
+// ---- input shapes ------------------------------------------------------------------------------------------------
+inline Inputs csr_inputs(const UnitModel& M, const std::vector<uint32_t>& lens, uint32_t ncols, Rng& g) {
+    Inputs in;
+    const uint64_t rows = lens.size();
+    uint64_t nnz = 0;
+    for (uint32_t l : lens) nnz += l;
+    in.argv = {rows, 0, 0, 0, 0, 0};
+    in.region_of = {-1, 0, 1, 2, 3, 4};
+    const std::array<uint64_t, 5> count{rows + 1, nnz, nnz, ncols, rows};
+    for (size_t i = 0; i < count.size(); ++i) {
+        const Param& p = M.params[i + 1];
+        RegionBuf r;
+        r.name = p.name;
+        r.es = 4;
+        r.mut = p.mut;
+        r.elem = p.elem;
+        r.bytes.assign(size_t(4 * count[i]), 0);
+        in.regs.push_back(std::move(r));
+    }
+    uint32_t at = 0;
+    for (uint64_t i = 0; i < rows; ++i) {
+        at += lens[size_t(i)];
+        std::memcpy(in.regs[0].bytes.data() + 4 * (i + 1), &at, 4);
+    }
+    for (uint64_t i = 0; i < nnz; ++i) {
+        const uint32_t c = uint32_t(g.below(ncols));
+        std::memcpy(in.regs[1].bytes.data() + 4 * i, &c, 4);
+    }
+    return in;
+}
+inline void fill_shape(const UnitModel& M, Inputs& in, Fill f, Rng& g) {
+    if (M.phase32() == Phase32::Csr) {  // the sealed index regions keep their contents
+        const auto ptr = in.regs[0].bytes, idx = in.regs[1].bytes;
+        p31::fill(M, in, f, g);
+        in.regs[0].bytes = ptr;
+        in.regs[1].bytes = idx;
+        return;
+    }
+    p31::fill(M, in, f, g);
+    const auto scalar = [&]() -> uint32_t {
+        const uint32_t v = uint32_t(g.next() >> 16);
+        if (f == Fill::Depth) return 1;
+        if (f == Fill::Integer) return std::bit_cast<uint32_t>(float(int32_t(v % 31) - 15));
+        return std::bit_cast<uint32_t>(float(int32_t(v % 2000001) - 1000000) * 0x1p-20f);
+    };
+    if (M.phase32() == Phase32::Stencil) {
+        in.argv[4] = scalar();
+        in.argv[5] = scalar();
+        return;
+    }
+    // Fft: the region_mut are inputs as well; TwRe / TwIm hold the packed table unless the data is adversarial
+    for (size_t r = 0; r < 2; ++r) {
+        for (size_t i = 0; i + 4 <= in.regs[r].bytes.size(); i += 4) {
+            const uint32_t v = scalar();
+            std::memcpy(in.regs[r].bytes.data() + i, &v, 4);
+        }
+    }
+    if (f == Fill::Special) return;
+    const uint64_t n = in.argv[0];
+    for (uint64_t h = 1; h < n; h *= 2) {
+        for (uint64_t j = 0; j < h; ++j) {
+            const double t = -std::numbers::pi * double(j) / double(h);
+            const uint32_t c = f == Fill::Depth ? 2u : std::bit_cast<uint32_t>(float(std::cos(t)));  // a table entry is rounded once
+            const uint32_t s = f == Fill::Depth ? 2u : std::bit_cast<uint32_t>(float(std::sin(t)));
+            std::memcpy(in.regs[2].bytes.data() + 4 * (h + j), &c, 4);
+            std::memcpy(in.regs[3].bytes.data() + 4 * (h + j), &s, 4);
+        }
+    }
+    const uint32_t one = f == Fill::Depth ? 1u : 0x3F800000u, zero = 0;
+    std::memcpy(in.regs[2].bytes.data(), &one, 4);
+    std::memcpy(in.regs[3].bytes.data(), &zero, 4);
+}
+
+// ---- contract oracles: "" or the first result element outside the contract; `worst` collects error / bound ---------
+using Bytes = std::vector<std::vector<uint8_t>>;
+inline std::string check_csr(const Contract& C, const Inputs& in, const Bytes& out, bool exact, double& worst, uint64_t& elems) {
+    for (uint64_t r = 0; r < in.argv[0]; ++r) {
+        const uint32_t k0 = u32_at(in.regs[0].bytes, r), k1 = u32_at(in.regs[0].bytes, r + 1);
+        double s = 0, a = 0;
+        for (uint32_t k = k0; k < k1; ++k) {
+            const double t = double(f32_at(in.regs[2].bytes, k)) * double(f32_at(in.regs[3].bytes, u32_at(in.regs[1].bytes, k)));
+            s += t;
+            a += std::fabs(t);
+        }
+        const double v = double(f32_at(out[4], r)), err = std::fabs(v - s), lim = gamma32(C.n_csr(k1 - k0)) * a;
+        ++elems;
+        if (exact ? v != s : !(err <= lim * (1 + 0x1p-20))) return std::format("row {} ({} entries): {} but the exact sum is {}", r, k1 - k0, v, s);
+        if (lim > 0) worst = std::max(worst, err / lim);
+    }
+    return {};
+}
+inline std::string check_stencil(const Contract& C, const Inputs& in, const Bytes& out, bool exact, double& worst, uint64_t& elems) {
+    const uint64_t h = in.argv[0], w = in.argv[1];
+    const double cc = double(bitsf(in.argv[4])), co = double(bitsf(in.argv[5]));
+    const auto &U = in.regs[0].bytes, &V = out[1];
+    for (uint64_t r = 0; r < h; ++r) {
+        for (uint64_t c = 0; c < w; ++c) {
+            const uint64_t i = r * w + c;
+            ++elems;
+            if (r == 0 || r == h - 1 || c == 0 || c == w - 1) {
+                if (u32_at(U, i) != u32_at(V, i)) return std::format("boundary cell ({}, {}) is not copied unchanged", r, c);
+                continue;
+            }
+            const double u = double(f32_at(U, i)), n = double(f32_at(U, i - w)), s = double(f32_at(U, i + w)), l = double(f32_at(U, i - 1)),
+                         e = double(f32_at(U, i + 1));
+            const double want = cc * u + co * (n + s + l + e), v = double(f32_at(V, i)), err = std::fabs(v - want);
+            const double lim = gamma32(C.a) * (std::fabs(cc * u) + std::fabs(co) * (std::fabs(n) + std::fabs(s) + std::fabs(l) + std::fabs(e)));
+            if (exact ? v != want : !(err <= lim * (1 + 0x1p-20))) return std::format("cell ({}, {}) = {} but the exact value is {}", r, c, v, want);
+            if (lim > 0) worst = std::max(worst, err / lim);
+        }
+    }
+    return {};
+}
+// |X'[k] - sum_n x[n] cis(-2 pi k n / N)| <= gamma(a log2 N) sum |x[n]|, the sum in binary64 over the N-th roots of unity
+inline std::string check_dft(const Contract& C, const Inputs& in, const Bytes& out, double& worst, uint64_t& elems) {
+    const uint64_t n = in.argv[0];
+    std::vector<double> c(n), s(n), xr(n), xi(n);
+    std::vector<uint64_t> nz;
+    double sum = 0;
+    for (uint64_t i = 0; i < n; ++i) {
+        const double t = 2 * std::numbers::pi * double(i) / double(n);
+        c[i] = std::cos(t);
+        s[i] = -std::sin(t);
+        xr[i] = double(f32_at(in.regs[0].bytes, i));
+        xi[i] = double(f32_at(in.regs[1].bytes, i));
+        sum += std::hypot(xr[i], xi[i]);
+        if (xr[i] != 0 || xi[i] != 0) nz.push_back(i);
+    }
+    const double lim = gamma32(C.a * uint64_t(std::bit_width(n) - 1)) * sum;
+    for (uint64_t k = 0; k < n; ++k) {
+        double re = 0, im = 0;
+        for (const uint64_t i : nz) {
+            const uint64_t q = (k * i) & (n - 1);
+            re += xr[i] * c[q] - xi[i] * s[q];
+            im += xr[i] * s[q] + xi[i] * c[q];
+        }
+        const double err = std::hypot(double(f32_at(out[0], k)) - re, double(f32_at(out[1], k)) - im);
+        ++elems;
+        if (!(err <= lim * (1 + 0x1p-20))) {
+            return std::format("X[{}] = ({}, {}) but the DFT is ({}, {}): error {} > {}", k, f32_at(out[0], k), f32_at(out[1], k), re, im, err, lim);
+        }
+        if (lim > 0) worst = std::max(worst, err / lim);
+    }
+    return {};
+}
+
+inline std::string at(const UnitModel& M, const Inputs& in) {
+    std::string t = std::format("{} = {}", M.params[0].name, in.argv[0]);
+    if (M.phase32() == Phase32::Stencil) t += std::format(", {} = {}", M.params[1].name, in.argv[1]);
+    return t;
+}
+// The shape classes of a kind, without contents.
+inline std::vector<Inputs> corpus(const UnitModel& M, Rng& g, std::string& why) {
+    std::vector<Inputs> out;
+    if (M.phase32() == Phase32::Csr) {
+        static constexpr uint32_t kLens[] = {0,  1,  2,  3,  4,  5,  6,  7,  8,  9,  10, 12, 15, 16,  17,
+                                             23, 24, 25, 31, 32, 33, 47, 48, 49, 63, 64, 65, 100, 129};
+        for (const uint32_t l : kLens) {
+            for (const uint32_t rows : {1u, 3u}) out.push_back(csr_inputs(M, std::vector<uint32_t>(rows, l), 1 + l % 5 * 9, g));
+        }
+        for (uint64_t rows : {0, 1, 2, 5, 8, 9, 16, 33, 64}) {
+            for (int rep = 0; rep < 4; ++rep) {  // empty rows first, last and between long and short ones
+                std::vector<uint32_t> lens(rows);
+                for (auto& l : lens) l = g.below(3) == 0 ? 0 : uint32_t(g.below(rep == 0 ? 8 : rep == 1 ? 20 : rep == 2 ? 70 : 3));
+                out.push_back(csr_inputs(M, lens, uint32_t(1 + g.below(200)), g));
+            }
+        }
+        out.push_back(csr_inputs(M, {0, 1031, 0, 0, 515, 7, 0}, 700, g));
+        return out;
+    }
+    std::vector<std::vector<uint64_t>> dims;
+    if (M.phase32() == Phase32::Fft) {
+        for (uint64_t n = 1; n <= 4096; n *= 2) dims.push_back({n});
+    } else {
+        for (uint64_t h : {0, 1, 2, 3, 4, 5, 8}) {
+            for (uint64_t w : {0, 1, 2, 3, 4, 7, 8, 9, 10, 11, 16, 17, 18, 19, 25, 26, 27, 33, 34, 35, 67}) dims.push_back({h, w});
+        }
+        static constexpr uint64_t kBlocks[][2] = {{3, 257}, {4, 258}, {3, 259},  {5, 265}, {4, 266},  {3, 274}, {3, 513},
+                                                  {4, 514}, {3, 515}, {17, 100}, {67, 5},  {131, 3}, {33, 31}};
+        for (const auto& t : kBlocks) dims.push_back({t[0], t[1]});
+    }
+    for (const auto& d : dims) {
+        Inputs in;
+        if (!p31::shape(M, d, in, why)) return out;
+        out.push_back(std::move(in));
+    }
+    return out;
+}
+
+inline void tier1(const UnitModel& M, std::span<const XInst> X0, TierReport& R) {
+    const std::vector<XInst>* all = M.xall;
+    std::span<const XInst> A = all ? std::span<const XInst>(*all) : X0;
+    p22::WfCounts W;
+    p22::tier1_structure(M, R, W);
+    p22::tier1_dispatch(M, X0, R, W);
+    p22::tier1_constants(M, X0, R);
+    const Contract C = contract(M);
+    if (C.k == Phase32::None) {
+        fail(R, "tier1.p32_contract", "@axiom", C.why);
+        return;
+    }
+    const bool csr = C.k == Phase32::Csr, fft = C.k == Phase32::Fft;
+    Rng g{0x3232'0000'0000'0001ull ^ uint64_t(std::hash<std::string>{}(M.unit))};
+    uint64_t runs = 0, elems = 0, emu = 0, ir = 0, deepest = 0;
+    double worst = 0;
+    p22::ParseCache cache;
+    std::string why;
+    // one input on both sides; `oracle` evaluates the contract on the machine's result
+    const auto run = [&](const Inputs& in, Fill f, bool oracle) {
+        const p23::IRun I = p23::run_ir(M, in, nullptr, &cache);
+        if (!I.ok) {
+            fail(R, "tier1.p32_interp", "@wave", at(M, in) + ": " + I.err);
+            return false;
+        }
+        const p23::MRun X = p23::run_machine(M, A, in, g);
+        const std::string d = X.ok ? p31::differs(I, X, f == Fill::Special) : "machine: " + X.err;
+        if (!d.empty()) {
+            fail(R, "tier1.p32_mc_binding", "machine code", at(M, in) + ": " + d);
+            return false;
+        }
+        ++runs;
+        emu += X.steps;
+        ir += I.steps;
+        if (!oracle) return true;
+        const std::string o = csr   ? check_csr(C, in, X.bytes, f == Fill::Integer, worst, elems)
+                              : fft ? check_dft(C, in, X.bytes, worst, elems)
+                                    : check_stencil(C, in, X.bytes, f == Fill::Integer, worst, elems);
+        if (!o.empty()) fail(R, "tier1.p32_contract_oracle", "@wave", at(M, in) + ": " + o);
+        return o.empty();
+    };
+    std::vector<Inputs> shapes = corpus(M, g, why);
+    if (!why.empty()) {
+        fail(R, "tier1.p32_mc_binding", "@axiom", why);
+        return;
+    }
+    for (Inputs& in : shapes) {
+        for (const Fill f : {Fill::Float, Fill::Integer, Fill::Special}) {
+            fill_shape(M, in, f, g);
+            if (!run(in, f, f != Fill::Special)) return;
+        }
+        if (fft && in.argv[0] <= 64) {  // every column of the DFT matrix, and i times it
+            fill_shape(M, in, Fill::Integer, g);
+            for (uint64_t i = 0; i < 2 * in.argv[0]; ++i) {
+                const float one = 1;
+                for (size_t r = 0; r < 2; ++r) std::ranges::fill(in.regs[r].bytes, uint8_t(0));
+                std::memcpy(in.regs[size_t(i % 2)].bytes.data() + 4 * (i / 2), &one, 4);
+                if (!run(in, Fill::Integer, true)) return;
+            }
+        }
+        // the structural rounding depth of every result element
+        fill_shape(M, in, Fill::Depth, g);
+        const std::vector<RegionBuf> before = in.regs;
+        IrInterp D(M, in.regs, &cache);
+        D.depth_mode = true;
+        std::vector<IVal> args;
+        for (size_t i = 0; i < M.params.size(); ++i) {
+            IVal v;
+            v.k = in.region_of[i] >= 0 ? IVal::Region : IVal::Int;
+            v.region = in.region_of[i];
+            v.u = in.argv[i];
+            args.push_back(v);
+        }
+        if (!D.run_unit(args)) {
+            fail(R, "tier1.p32_depth", "@wave", at(M, in) + ": " + D.err);
+            return;
+        }
+        for (size_t r = 0; r < in.regs.size(); ++r) {
+            if (!in.regs[r].mut) continue;
+            const auto& res = in.regs[r].bytes;
+            for (uint64_t i = 0; 4 * i + 4 <= res.size(); ++i) {
+                const uint32_t v = u32_at(res, i), depth = v == 0 ? 0 : v - 1;
+                const uint64_t n = csr   ? C.n_csr(u32_at(before[0].bytes, i + 1) - u32_at(before[0].bytes, i))
+                                   : fft ? C.a * uint64_t(std::bit_width(in.argv[0]) - 1)
+                                         : C.a;
+                if (depth > n) {
+                    fail(R, "tier1.p32_depth", "@wave",
+                         v >= (1u << 30) ? std::format("{}: {}[{}] depends on the old contents of a region_mut", at(M, in), in.regs[r].name, i)
+                                         : std::format("{}: {}[{}] passes through {} roundings, more than the stated {}", at(M, in),
+                                                       in.regs[r].name, i, depth, n));
+                    return;
+                }
+                deepest = std::max<uint64_t>(deepest, depth);
+            }
+        }
+    }
+    // Every power of two beyond the corpus, up to req proof.size: the control flow alone, on empty regions (an access, or control
+    // that depends on one, is an error). No wave.while may be ended by its step budget.
+    uint64_t controls = 0;
+    for (uint64_t n = fft ? 1 : C.cap + 1; n <= C.cap; n *= 2) {
+        std::vector<RegionBuf> none;
+        std::vector<IVal> args{IVal{IVal::Int, n, {}, -1}};
+        for (size_t i = 1; i < M.params.size(); ++i) {
+            RegionBuf r;
+            r.name = M.params[i].name;
+            r.es = 4;
+            r.mut = M.params[i].mut;
+            r.elem = M.params[i].elem;
+            IVal v;
+            v.k = IVal::Region;
+            v.region = int(none.size());
+            none.push_back(std::move(r));
+            args.push_back(v);
+        }
+        if (n <= 4096) {
+            Inputs in;
+            if (!p31::shape(M, {n}, in, why)) {
+                fail(R, "tier1.p32_budget", "@axiom", why);
+                return;
+            }
+            none = std::move(in.regs);
+        }
+        IrInterp D(M, none, &cache);
+        D.control_mode = true;
+        if (!D.run_unit(args)) {
+            fail(R, "tier1.p32_budget", "@wave", std::format("{} = {}: {}", M.params[0].name, n, D.err));
+            return;
+        }
+        ir += D.steps;
+        ++controls;
+    }
+    const char* name = kind_name(C.k);
+    if (fft) {
+        R.proofs.push_back(std::format("{} step budgets: every wave.while leaves through its wave.cond for each of the {} powers of two {} <= {}", name,
+                                       controls, M.params[0].name, C.cap));
+        ++R.obligations;
+    }
+    R.proofs.push_back(std::format("{} contract: the signature and every ensures clause are the canonical ones", name));
+    R.proofs.push_back(std::format("{} differential binding: {} runs over every shape class ({}; random, integer and special data): machine == @wave "
+                                   "semantics bit-exactly ({} IR steps, {} emulated instructions)",
+                                   name, runs,
+                                   csr   ? "0..129, 515 and 1031 entries per row, empty rows anywhere"
+                                   : fft ? "N = 1, 2, 4, .., 4096"
+                                         : "0, 1, 2, 3, odd, vector and strip boundaries",
+                                   ir, emu));
+    R.proofs.push_back(std::format("{} contract oracle (binary64): {} result elements {} (worst error / bound = {:.4f}); structural rounding depth of "
+                                   "every element within the stated n (deepest {})",
+                                   name, elems,
+                                   csr   ? "exact on integer data, within the bound on random data"
+                                   : fft ? "within the bound against the O(N^2) DFT on random data and every unit impulse up to N = 64"
+                                         : "exact on integer data, within the bound on random data, boundary cells bit-equal to the input",
+                                   worst, deepest));
+    R.obligations += 3;
+}
+
+inline void tier2(const UnitModel& M, std::span<const XInst> X0, TierReport& R) {
+    if (M.phase32() == Phase32::Stencil) p31::tier2(M, X0, R);
+    else p22::tier2_machine(M, X0, R);  // Csr: hv::verify_tier2 has proven every access from the sealed facts
+}
+
+inline void tier3(const UnitModel& M, std::span<const XInst> X0, TierReport& R) {
+    const std::vector<XInst>* all = M.xall;
+    std::span<const XInst> A = all ? std::span<const XInst>(*all) : X0;
+    const Phase32 k = M.phase32();
+    if (const Contract C = contract(M); C.k == Phase32::None) {
+        fail(R, "tier3.p32_shapes", "@axiom", C.why);
+        return;
+    }
+    Rng g{0x3232'0000'0000'0003ull ^ uint64_t(std::hash<std::string>{}(M.unit))};
+    std::vector<Inputs> in;
+    std::string bad;
+    const auto dims = [&](const std::vector<uint64_t>& d) {
+        Inputs x;
+        if (bad.empty() && p31::shape(M, d, x, bad)) in.push_back(std::move(x));
+    };
+    if (k == Phase32::Csr) {
+        const std::vector<std::vector<uint32_t>> rows{{}, {0}, {0, 0, 0}, {1}, {0, 8, 0}, {17, 0}, {0, 33}, {16, 15, 1, 0}};
+        for (const auto& l : rows) in.push_back(csr_inputs(M, l, 13, g));
+    } else if (k == Phase32::Fft) {
+        for (uint64_t n = 1; n <= 16384; n *= 2) dims({n});
+    } else {
+        for (uint64_t h : {0, 1, 2, 3, 9}) {
+            for (uint64_t w : {0, 1, 2, 3, 10, 19}) dims({h, w});
+        }
+        dims({0, uint64_t(1) << 30});
+        dims({64, 0});
+        dims({1, 4099});
+        dims({4099, 1});
+        dims({2, 1031});
+        dims({1031, 2});
+    }
+    size_t runs = 0, empty = 0;
+    for (Inputs& a : in) {
+        if (!bad.empty()) break;
+        fill_shape(M, a, Fill::Float, g);
+        Inputs b = a;
+        for (RegionBuf& r : b.regs) {
+            if (k == Phase32::Fft || !r.mut) continue;  // the FFT works in place: its region_mut are inputs
+            for (uint8_t& v : r.bytes) v = uint8_t(~v);
+        }
+        const p23::MRun x = p23::run_machine(M, A, a, g), y = p23::run_machine(M, A, b, g);
+        if (!x.ok || !y.ok) bad = !x.ok ? x.err : y.err;
+        else if (x.bytes != y.bytes) bad = "the result is not fully written, or depends on old contents";
+        else if (k == Phase32::Fft && a.argv[0] == 1 && (x.bytes[0] != a.regs[0].bytes || x.bytes[1] != a.regs[1].bytes)) bad = "the 1-point DFT is not the identity";
+        if (!bad.empty()) bad = at(M, a) + ": " + bad;
+        ++runs;
+        empty += a.argv[0] == 0 || (k == Phase32::Stencil && a.argv[1] == 0);
+    }
+    if (!bad.empty()) {
+        fail(R, "tier3.p32_shapes", "machine code", bad);
+        return;
+    }
+    R.proofs.push_back(std::format("{} shape enumeration: {} shapes ({}) run on the emulator: every access inside its region, the Win64 state restored, {}",
+                                   kind_name(k), runs,
+                                   k == Phase32::Fft ? std::string("N = 1, 2, 4, .., 16384; N = 1 is the identity") : std::format("{} without elements", empty),
+                                   k == Phase32::Fft ? "the result independent of registers and stack" : "every result element written independently of the old contents"));
+    ++R.obligations;
+}
+}  // namespace p32
+}  // namespace hv
+
 namespace hv {
 inline bool is_gemm_micro(const UnitModel& M) { return M.uop_template == kGemmMicroTemplateName; }
 inline bool is_axpy_aot(const UnitModel& M) { return M.uop_template == kAxpyAotTemplateName; }
@@ -20012,10 +20667,12 @@ inline TierReport verify_tier1_algebra(const UnitIR& ir, std::span<const uint8_t
         if (hv::is_gemm_micro(M)) {
             hv::gemm_tier1(M, X, R);
         } else {
-            if (!M.phase31()) hv::verify_tier1(M, X, R);
-            if (M.phase31()) hv::p31::tier1(M, X, R);
+            const hv::Phase32 k = M.phase32();
+            if (!M.phase31() && (k == hv::Phase32::None || k == hv::Phase32::Csr)) hv::verify_tier1(M, X, R);
+            if (k != hv::Phase32::None) hv::p32::tier1(M, X, R);
+            else if (M.phase31()) hv::p31::tier1(M, X, R);
             else if (M.phase22()) hv::p22::tier1(M, X, R);
-            if (M.phase23()) hv::p23::tier1(M, X, R);
+            if (M.phase23() && k == hv::Phase32::None) hv::p23::tier1(M, X, R);
             if (hv::is_axpy_aot(M)) hv::axpy_aot::tier1(M, X, R);
         }
         hv::p24::tier1(M, X, R);  // Phase 2.4: capability lattice / pure-unit isolation (every unit)
@@ -20027,10 +20684,12 @@ inline TierReport verify_tier2_smt(const UnitIR& ir, std::span<const uint8_t> co
         if (hv::is_gemm_micro(M)) {
             hv::gemm_tier2(M, X, R);
         } else {
-            if (!M.phase31()) hv::verify_tier2(M, X, R);
+            const hv::Phase32 k = M.phase32();
+            if (!M.phase31() && k != hv::Phase32::Stencil) hv::verify_tier2(M, X, R);
             std::vector<hv::p22::SymWalk::AccessLog> log;
             std::pair<size_t, size_t> witnesses{0, 0};
-            if (M.phase31()) hv::p31::tier2(M, X, R);
+            if (k == hv::Phase32::Csr || k == hv::Phase32::Stencil) hv::p32::tier2(M, X, R);
+            else if (M.phase31()) hv::p31::tier2(M, X, R);
             else if (M.phase22()) hv::p22::tier2(M, X, R, &log, &witnesses);
             if (M.phase23()) hv::p23::tier2(M, X, R, log, witnesses);
             if (hv::is_axpy_aot(M)) hv::axpy_aot::tier2(M, X, R);
@@ -20047,7 +20706,8 @@ inline TierReport verify_tier3_loop(const UnitIR& ir, std::span<const uint8_t> c
             hv::verify_tier3(M, X, R);
             if (M.phase22()) hv::p22::tier3(M, X, R);
             if (M.phase31()) hv::p31::tier3(M, X, R);
-            if (M.phase23()) hv::p23::tier3(M, X, R);
+            if (M.phase32() != hv::Phase32::None) hv::p32::tier3(M, X, R);
+            else if (M.phase23()) hv::p23::tier3(M, X, R);
             if (hv::is_axpy_aot(M)) hv::axpy_aot::tier3(M, X, R);
         }
         if (M.phase24()) hv::p24::tier3(M, X, R);

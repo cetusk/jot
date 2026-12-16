@@ -1667,6 +1667,11 @@ private:
             case Op::FenceStore:  // store.vec_nt<8> is the StoreVec above: two q-register stores
                 A.dmb_ishst();
                 return;
+            case Op::Prefetch: {  // hint.prefetch_t0: prfm pldl1keep, whose offsets are multiples of 8 as those of an x register
+                const Addr ad = addr(s.region, s.index, 0, M::X);
+                A.prfm(ad.base, ad.off);
+                return;
+            }
             case Op::LoadMasked:
             case Op::StoreMasked: {
                 const bool load = s.op == Op::LoadMasked;
