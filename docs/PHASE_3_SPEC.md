@@ -234,3 +234,122 @@ All three kernels MUST be **100% pure canonical `.jots`** (`@cap.grant(none)`), 
      - `fft_radix4_f32` matches double-precision O(N²) DFT oracle across `N = 1, 2, 4, 8, 16, 32, 64, 256, 1024, 4096` (including odd and even `log2(N)`!), preserves Parseval's identity, and leaves canaries untouched.
      - `stencil_heat2d_f32` matches exact 5-point PDE reference across degenerate (`0×0`, `1×5`, `2×2`, `3×3`), prime (`19×37`), and large (`256×256`, `512×512`) grids, preserving boundary cells and canaries.
    - ARM64 parity verified for all Phase 3.2 kernels supported by Stage 0 ARM64 compiler!
+
+---
+
+## Slice 3.3 Detailed Specification — AI Inference & Quantized Kernels (`Q8`, `RMSNorm`, `Softmax`, `FlashAttention`)
+
+### 1. Stage 0 & Stage 1 Compiler / TCB Extensions
+
+Keep `stage1/jotc` strictly within `fn_count <= 511` (currently 474), `max_depth <= 16`, `max_stack_bytes <= 4096`.
+
+#### 1.1 Exact 16-Element INT8 Dot-Product Intrinsic (`idot.i8x16`) + `v<8,i32>` Arithmetic & Reduction
+Add exact hardware INT8×INT8→INT32 vector dot-product support across **Stage 0** (`src/jot_wave_compiler.hpp`, `src/jot_tcb.hpp`, `src/jot_hybrid_verify.hpp`, `src/jot_arm64_wave_compiler.hpp`, `src/jot_arm64_encoder.hpp`, `src/jot_arm64_tcb.hpp`, `src/jot_projector.hpp`) AND **Stage 1** (`stage1/` + `JOT-S1-CERT/1`):
+- **Syntax & Semantics**:
+  - `%p:v<8,i32> = idot.i8x16(A, a_off, B, b_off)` where `A`, `B` are `region<i8, ...>` (or `region_mut<i8, ...>`) and `a_off`, `b_off` are `u64` byte indices.
+  - Semantics (exact for ALL `i8 in [-128, 127]`, zero saturation):
+    `p[lane] = i32(A[a_off + 2*lane]) * i32(B[b_off + 2*lane]) + i32(A[a_off + 2*lane + 1]) * i32(B[b_off + 2*lane + 1])` for `lane in 0..7`.
+  - x86-64 AVX2 lowering:
+    1. `vpmovsxbw ymm_a, xmmword ptr [rA + a_off]` (`VEX.256.66.0F38.WIG 20 /r`)
+    2. `vpmovsxbw ymm_b, xmmword ptr [rB + b_off]` (`VEX.256.66.0F38.WIG 20 /r`)
+    3. `vpmaddwd ymm_p, ymm_a, ymm_b` (`VEX.256.66.0F.WIG F5 /r`)
+  - Also support `v<8,i32>` in Stage 1 (`splat<8,i32>`, `iadd` → `vpaddd` [`0F FE`], and `reduce.add(%v:v<8,i32>) -> i32`) — and ensure Stage 0 supports all three cleanly as well!
+  - ARM64 NEON lowering: exact sign-extending `sxtl` + `smull`/`smlal` + `addp`/`addv` (bit-exact with x86-64!).
+  - **`JOT-S1-CERT/1` (`stage1/emit_exe.jots`)**: whitelist `vpmovsxbw` (`0F38 20`, `pp=1, L=1`), `vpmaddwd` (`0F F5`, `pp=1, L=1`), `vpaddd` (`0F FE`, `pp=1`), and integer horizontal reduction ops (`vextracti128`/`vextractf128`, `vpshufd`, `vmovd`) in `X64_FACTS`.
+
+#### 1.2 Vector Reduction Max (`reduce.max`) & Verified Fast Exponential (`fexp.fast`)
+Add two clean primitives for Softmax & FlashAttention across **Stage 0**, **Stage 1**, **`JOT-S1-CERT/1`**, and **ARM64**:
+- **`%m:f32 = reduce.max(%v:v<8,f32>)`**:
+  - Computes horizontal max across all 8 lanes using `vextractf128` + `vmaxps` + `vshufps` + `vmaxss` (exact IEEE `vmax` reduction order matching Stage 0 and Stage 1).
+- **`%e:v<8,f32> = fexp.fast(%x:v<8,f32>)`** (and scalar `%es:f32 = fexp.fast(%xs:f32)` if needed):
+  - **Exact Mathematical Contract**:
+    - Clamps input to `[-87.33654f, 88.72284f]` (`x <= -87.33654f` produces `0.0f` or `<= 1.2e-38f`, no `NaN`/`Inf` on valid attention/softmax logits `x <= 0.0f`!).
+    - Uses Cody-Waite range reduction (`k = round(x * log2(e))`, `r = x - k*ln2_hi - k*ln2_lo`) + degree-5 minimax polynomial on `r in [-ln2/2, ln2/2]` + IEEE exponent scaling `2^k = bitcast_f32((i32(k) + 127) << 23)` via `vcvttps2dq` (`0F 5B`, `pp=1`) + `vpaddd` (`0F FE`, `pp=1`) + `vpslld imm8` (`0F 72 /6`, `pp=1`) + `vmulps`!
+    - **Accuracy Bound**: relative error `|fexp.fast(x) - exp(x)| / exp(x) <= 2e-6` for all `x in [-80.0f, 80.0f]` (and bit-identical between Stage 0, Stage 1, and ARM64!).
+  - **`JOT-S1-CERT/1`**: whitelist `vcvttps2dq` (`0F 5B`, `pp=1`) and `vpslld ymm, ymm, imm8` (`0F 72 /6`, `pp=1`) in `X64_FACTS`, and ensure constant pool holds the polynomial / magic constants cleanly for both executables and shared libraries (`dll` / `elf-so`).
+
+---
+
+### 2. Five Pure `.jots` Certified Phase 3.3 AI Inference Kernels (`kernels/`)
+
+All 5 kernels MUST be **100% pure canonical `.jots`** (`@cap.grant(none)`), pass **Stage 0 `jot verify --no-cache`** (`JOT-CERT/6` + `JOT-HYBRID/8`), pass **Stage 1 `jotc2 <kernel> --verify`** (`JOT-S1-CERT/1`), emit **cross-OS bit-identical `dll` and `elf-so`**, AND pass ARM64 compilation + ARM64 Minimal TCB + ARM64 emulator parity!
+
+#### 2.1 `kernels/q8_gemv_f32.jots` — Block-Quantized INT8 (`Q8_0`, group=32) GEMV (LLM Decode)
+- **Signature**:
+  ```
+  @unit q8_gemv_f32
+  @cap.grant(none)
+  @axiom spec(M:u64, NB:u64, W_q:region<i8, M*NB*32>, W_s:region<f32, M*NB>, X_q:region<i8, NB*32>, X_s:region<f32, NB>, Y:region_mut<f32, M>) -> void
+  ```
+- **Contract**:
+  - `Y[r] = sum_{b=0..NB-1} (W_s[r*NB + b] * X_s[b]) * sum_{t=0..31} (i32(W_q[(r*NB + b)*32 + t]) * i32(X_q[b*32 + t]))`
+  - `fp.mode(bounded_reassoc, ftz_daz=off)`, `req region.disjoint` for all pairs.
+- **Optimization**: 4-row unrolled outer loop sharing `X_q`/`X_s` across 4 rows, two `idot.i8x16` + `vpaddd` per 32-byte block + `hint.prefetch_t0` + clean 1-row tail for `M % 4 != 0`. Handles `M = 0`, `NB = 0`, odd `M`.
+
+#### 2.2 `kernels/q8_gemm_f32.jots` — W8A8 Per-Token / Per-Channel INT8 GEMM (LLM Prefill)
+- **Signature**:
+  ```
+  @unit q8_gemm_f32
+  @cap.grant(none)
+  @axiom spec(M:u64, N:u64, NB:u64, A_q:region<i8, M*NB*32>, B_q:region<i8, N*NB*32>, Scales:region<f32, M+N>, C:region_mut<f32, M*N>) -> void
+  ```
+- **Contract**:
+  - `B_q` is stored transposed (`N` rows of `NB*32` `i8` elements, standard weight layout for `A * B^T`).
+  - `Scales[0..M)` holds per-row activation scales `s_A[i]`; `Scales[M..M+N)` holds per-column weight scales `s_B[j]`.
+  - `C[i*N + j] = (Scales[i] * Scales[M + j]) * f32(sum_{k=0..NB*32-1} i32(A_q[i*NB*32 + k]) * i32(B_q[j*NB*32 + k]))`.
+- **Optimization**: `4×2` (or `4×3`) output register-tiled inner K-loop accumulating **100% in `v<8,i32>`** (`idot.i8x16` + `vpaddd`, zero FP ops inside the K-loop, zero YMM spills!), single `reduce.add` + `cast.i32_to_f32` + scale multiply at the end of K, plus clean edge tiles for `M % 4 != 0` / `N % 2 != 0` and `M=0`/`N=0`/`NB=0`.
+
+#### 2.3 `kernels/rmsnorm_f32.jots` — Fused Multi-Row AVX2 RMSNorm
+- **Signature**:
+  ```
+  @unit rmsnorm_f32
+  @cap.grant(none)
+  @axiom spec(Rows:u64, D:u64, X:region<f32, Rows*D>, W:region<f32, D>, Y:region_mut<f32, Rows*D>, eps:f32) -> void
+  ```
+- **Contract**:
+  - For each `r in 0..Rows` (when `D > 0`): `inv_rms = 1.0 / sqrt((sum_{d=0..D-1} X[r*D+d]^2) / f32(D) + eps)`, `Y[r*D+d] = X[r*D+d] * inv_rms * W[d]`.
+  - `fp.mode(bounded_reassoc, ftz_daz=off)`, `req proof.align(..., 4)` (no 32B requirement!).
+- **Optimization**: 4× unrolled AVX2 `ffma` sum-of-squares pass + 4× unrolled AVX2 scale-multiply pass + masked tail for `D % 8 != 0`. Handles `Rows=0`, `D=0`, `D=1`, odd `D`, `D=4096`.
+
+#### 2.4 `kernels/softmax_f32.jots` — Numerically Stable Vectorized AVX2 Softmax
+- **Signature**:
+  ```
+  @unit softmax_f32
+  @cap.grant(none)
+  @axiom spec(Rows:u64, D:u64, X:region<f32, Rows*D>, Y:region_mut<f32, Rows*D>) -> void
+  ```
+- **Contract**:
+  - For each `r in 0..Rows` (when `D > 0`): `m = max_d X[r*D+d]`, `Y[r*D+d] = exp(X[r*D+d] - m) / sum_k exp(X[r*D+k] - m)`.
+  - Numerically stable even for large positive/negative shifts (e.g., `X[i] in [+900, +1000]` or `[-1000, -900]`).
+- **Optimization**: 3-pass vectorized AVX2 (`fmax` + `reduce.max` -> `fexp.fast(x - m)` + sum -> multiply by `1.0 / sum`, with masked tails for `D % 8 != 0`). Handles `Rows=0`, `D=0`, `D=1`, `D=7`, `D=1024`, `D=32000`.
+
+#### 2.5 `kernels/flash_attn_tile_f32.jots` — Single-Head Online-Softmax Tiled FlashAttention
+- **Signature**:
+  ```
+  @unit flash_attn_tile_f32
+  @cap.grant(none)
+  @axiom spec(Nq:u64, Nkv:u64, D:u64, Q:region<f32, Nq*D>, K:region<f32, Nkv*D>, V:region<f32, Nkv*D>, O:region_mut<f32, Nq*D>) -> void
+  ```
+- **Contract**:
+  - Computes exact single-head scaled dot-product attention `O = softmax(Q * K^T / sqrt(D)) * V` using **O(1) extra memory** (ZERO `Nq × Nkv` score matrix allocation!).
+  - When `Nkv == 0`, writes `0.0f` to `O[0..Nq*D)`.
+- **Optimization**:
+  - Online FlashAttention-2 streaming over `K, V` in blocks (e.g., 4 or 8 KV rows per step) with running `(m_i, l_i)` and AVX2 FMA for both `Q·K^T` dot products and `O = alpha * O + p * V` updates, using `fexp.fast`!
+  - Works for arbitrary `Nq >= 0, Nkv >= 0, D >= 0` (including `D = 1, 7, 16, 64, 128`, `Nkv = 0, 1, 5, 16, 64, 256, 512`).
+
+---
+
+### 3. Quality, Verification & Cross-Review Gates (Slice 3.3)
+
+1. **Zero Regressions**:
+   - All existing **38/38 suites** and **843/843 review checks** PASS on Windows MSVC (`/W4 /WX`, 0 warnings) and Linux GCC 13.3 (`-Wall -Wextra -Werror`, 0 warnings).
+   - Stage 1 3-stage fixed-point bootstrap (`scripts/bootstrap_stage1.ps1` & `scripts/bootstrap_stage1.sh`) PASSES with `SHA-256(jotc2) == SHA-256(jotc3)`, cross-OS byte equality across all **11 `kernels/*.jots`**, and `stage1/jotc` within `fn_count <= 511`, `depth <= 16`, `stack <= 4096 B`!
+2. **New Phase 3.3 Verification & Tests (Suite 39 + `review_phase_3_3`, written independently by GPT-6.3 Astra)**:
+   - Stage 0 `jot verify --no-cache` AND Stage 1 `jotc2 <kernel> --verify` PASS on all 5 new AI kernels with matching `ir_root` and cross-OS identical `dll`/`elf-so`.
+   - Machine-code checks: `q8_gemv_f32` & `q8_gemm_f32` emit `vpmovsxbw` (`0F38 20`) + `vpmaddwd` (`0F F5`) + `vpaddd` (`0F FE`); `softmax_f32` & `flash_attn_tile_f32` emit vectorized `fexp.fast` (`vcvttps2dq` + `vpslld`); `q8_gemm_f32` inner K-loop has zero FP ops and zero YMM spills.
+   - Numerical oracle accuracy:
+     - `q8_gemv_f32` & `q8_gemm_f32`: exact INT8 extreme values (`-128 * -128 = +16384`, `-128 * 127 = -16256` — verifying zero `vpsignb` saturation bug!), random matrices, odd dimensions, canary safety.
+     - `rmsnorm_f32`: `<= 1e-5` rel error across `D = 0, 1, 7, 8, 33, 128, 4096`.
+     - `softmax_f32`: probability sum `1.0 ± 1e-5`, max error `<= 1e-5`, overflow-safe for `X + 1000.0f` and `X - 1000.0f`.
+     - `flash_attn_tile_f32`: matches double-precision naive `softmax(Q K^T / sqrt(D)) V` within `<= 1e-4` across `Nq, Nkv, D` including `D=64, 128`, `Nkv=0, 1, 7, 17, 129`, large logits, and canary safety!
+   - ARM64 compilation + ARM64 Minimal TCB + ARM64 emulator parity across all 5 new AI kernels!
