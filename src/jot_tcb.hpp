@@ -2632,6 +2632,8 @@ inline constexpr VexOp kVexOps[] = {
     {1, 1, 0xDF, kLany, kWany, Vec, Vec, Vec, kAnyRm, false, false, 0, "vpandn", nullptr},
     {1, 1, 0xEB, kLany, kWany, Vec, Vec, Vec, kAnyRm, false, false, 0, "vpor", nullptr},
     {1, 1, 0xEF, kLany, kWany, Vec, Vec, Vec, kAnyRm, false, false, 0, "vpxor", nullptr},
+    // Phase 3.3 idot.i8x16: the 16 x i16 pair sums vpmaddwd(sxbw(a), sxbw(b)) cannot overflow an i32 lane.
+    {1, 1, 0xF5, kL1, kWany, Vec, Vec, Vec, kAnyRm, false, false, 0, "vpmaddwd", nullptr},
     // ---- map 0F38 ----------------------------------------------------------------------
     {2, 1, 0x0C, kLany, kW0, Vec, Vec, Vec, kAnyRm, false, false, 0, "vpermilps", nullptr},
     {2, 1, 0x16, kL1, kW0, Vec, Vec, Vec, kAnyRm, false, false, 0, "vpermps", nullptr},
@@ -2647,6 +2649,7 @@ inline constexpr VexOp kVexOps[] = {
     {2, 1, 0x8C, kLany, kWany, Vec, Vec, Vec, kMemRm, false, false, 0, "vpmaskmovd", "vpmaskmovq"},
     {2, 1, 0x8E, kLany, kWany, Vec, Vec, Vec, kMemRm, false, false, 0, "vpmaskmovd", "vpmaskmovq"},
     {2, 1, 0x31, kLany, kWany, Vec, None, Vec, kAnyRm, false, false, 0, "vpmovzxbd", nullptr},
+    {2, 1, 0x20, kL1, kWany, Vec, None, Vec, kAnyRm, false, false, 0, "vpmovsxbw", nullptr},
     {2, 1, 0x21, kLany, kWany, Vec, None, Vec, kAnyRm, false, false, 0, "vpmovsxbd", nullptr},
     {2, 1, 0x25, kLany, kWany, Vec, None, Vec, kAnyRm, false, false, 0, "vpmovsxdq", nullptr},
     {2, 1, 0x37, kLany, kWany, Vec, Vec, Vec, kAnyRm, false, false, 0, "vpcmpgtq", nullptr},
@@ -3045,7 +3048,7 @@ private:
                 case 0x78: return 1u;             // vpbroadcastb m8
                 case 0x18: case 0x58: return 4u;  // vbroadcastss / vpbroadcastd m32
                 case 0x19: case 0x59: return 8u;  // vbroadcastsd / vpbroadcastq m64
-                case 0x25: return L ? 16u : 8u;   // vpmovsxdq m128 / m64
+                case 0x20: case 0x25: return L ? 16u : 8u;  // vpmovsxbw / vpmovsxdq m128 / m64
                 case 0x99: case 0xA9: case 0xB9: return W ? 8u : 4u;  // scalar FMA
                 case 0x21: case 0x31: return L ? 8u : 4u;             // vpmov{s,z}xbd m32 / m64
                 default: return vec;

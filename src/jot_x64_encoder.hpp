@@ -863,6 +863,27 @@ public:
     void vpor(uint8_t d, uint8_t a, RM c, bool l = true) { vpi_op("vpor", 1, 0xEB, d, a, c, l); }
     void vpxor(uint8_t d, uint8_t a, RM c, bool l = true) { vpi_op("vpxor", 1, 0xEF, d, a, c, l); }
     void vpmulld(uint8_t d, uint8_t a, RM c, bool l = true) { vpi_op("vpmulld", 2, 0x40, d, a, c, l); }
+    // Phase 3.3 (idot.i8x16, fexp.fast, reduce.add of v<8,i32>)
+    void vpmovsxbw(uint8_t d, RM src) {  // VEX.256.66.0F38.WIG 20 /r: 16 x i8 (m128 or xmm) -> 16 x i16
+        b_.inst(std::format("vpmovsxbw ymm{}, {}", d, rm_text_w(src, false, "xmmword")));
+        b_.vex(2, 1, false, true, 0x20, d, 0, src);
+    }
+    void vpslld_imm(uint8_t d, uint8_t s, uint8_t imm) {  // VEX.256.66.0F.WIG 72 /6 ib (vvvv = destination)
+        b_.inst(std::format("vpslld ymm{}, ymm{}, {}", d, s, imm));
+        b_.vex(1, 1, false, true, 0x72, 6, d, RM::r(s), imm);
+    }
+    void vcvttps2dq(uint8_t d, uint8_t s) {  // VEX.256.F3.0F.WIG 5B /r
+        b_.inst(std::format("vcvttps2dq ymm{}, ymm{}", d, s));
+        b_.vex(1, 2, false, true, 0x5B, d, 0, RM::r(s));
+    }
+    void vpshufd(uint8_t d, uint8_t s, uint8_t imm) {  // VEX.128.66.0F.WIG 70 /r ib
+        b_.inst(std::format("vpshufd xmm{}, xmm{}, 0x{:02x}", d, s, imm));
+        b_.vex(1, 1, false, false, 0x70, d, 0, RM::r(s), imm);
+    }
+    void vextracti128(uint8_t dst_xmm, uint8_t src_ymm, uint8_t imm) {  // VEX.256.66.0F3A.W0 39 /r ib
+        b_.inst(std::format("vextracti128 xmm{}, ymm{}, {}", dst_xmm, src_ymm, imm));
+        b_.vex(3, 1, false, true, 0x39, src_ymm, 0, RM::r(dst_xmm), imm);
+    }
     void vpcmpgtq(uint8_t d, uint8_t a, RM c, bool l = true) { vpi_op("vpcmpgtq", 2, 0x37, d, a, c, l); }
     void vpmovsxbd(uint8_t d, RM src, bool l = true) {  // VEX.66.0F38 21: m32 (xmm) / m64 (ymm)
         b_.inst(std::format("vpmovsxbd {}, {}", x64::vname(d, l), rm_text_w(src, false, l ? "qword" : "dword")));

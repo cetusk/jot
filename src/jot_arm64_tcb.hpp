@@ -29,6 +29,7 @@
 //             cmgt (4s/2d), mul (4s); 16B: eor orr(mov) and bsl mvn; 8B: cnt, addv b; dup (element / general,
 //             s / d), ins (general / element, s / d), umov (w <- s, x <- d), movi v.2d #ones, faddp s / d (pairwise)
 //             16B bytes (byte.ascii_mask32 / byte.eq_mask32): cmeq, addp, cmlt #0, dup v.16b, w
+//             Phase 3.3 (idot.i8x16, fexp.fast): smull / smull2 (8h), saddlp (4s <- 8h), addv s, fcvtzs (4s), shl #imm (4s)
 //   scalar FP fadd fsub fmul fdiv fmadd fminnm fmaxnm fmin fmax fabs fneg fsqrt fcmp fcsel (s / d), fmov (s<-s,
 //             d<-d, s<-w, w<-s, d<-x, x<-d), fcvt (s<->d), scvtf (s / d <- x), fcvtzs (x <- s / d)
 //
@@ -255,7 +256,7 @@ enum class Op : uint8_t {
     LdSt, LdpStp,
     V3,                     // vector three-same (vk: VK)
     V2,                     // vector two-register misc (vk: VK)
-    DupElem, DupGen, InsGen, InsElem, Umov, MoviOnes, FaddpS, Addv8b,
+    DupElem, DupGen, InsGen, InsElem, Umov, MoviOnes, FaddpS, Addv8b, Addv4s, ShlV,
     // scalar FP (fd: double)
     FaddS, FsubS, FmulS, FdivS, FmaddS, FminnmS, FmaxnmS, FminS, FmaxS, FmovSS, FmovSW, FmovWS,
     FabsS, FnegS, FsqrtS, FcvtSD, FcvtDS, Fcmp, Fcsel, Scvtf, Fcvtzs, FmovXD, FmovDX,
@@ -267,6 +268,7 @@ enum class VK : uint8_t {
     Add, Sub, Mul, Cmhi, Cmgt, And, Orr, Eor, Bsl,
     Fsqrt, Fabs, Fneg, Not, Cnt,
     CmeqB, AddpB, CmltB0,   // 16 byte lanes
+    Smull, Smull2, Saddlp, FcvtzsV,  // Phase 3.3: 8b / 16b -> 8h, 8h -> 4s, 4s -> 4s
 };
 
 enum class AddrMode : uint8_t { UImm, Reg, Post, Pre };
@@ -398,6 +400,10 @@ inline const char* vk_name(VK k) {
         case VK::CmeqB: return "cmeq";
         case VK::AddpB: return "addp";
         case VK::CmltB0: return "cmlt";
+        case VK::Smull: return "smull";
+        case VK::Smull2: return "smull2";
+        case VK::Saddlp: return "saddlp";
+        case VK::FcvtzsV: return "fcvtzs";
     }
     return "?";
 }
@@ -932,6 +938,7 @@ inline Inst decode(uint32_t w, int64_t pc) {
         {0x6E201C00u, VK::Eor, false, true},     {0x4EA01C00u, VK::Orr, false, true},
         {0x4E201C00u, VK::And, false, true},     {0x6E601C00u, VK::Bsl, false, true},
         {0x6E208C00u, VK::CmeqB, false, true},   {0x4E20BC00u, VK::AddpB, false, true},
+        {0x0E20C000u, VK::Smull, false, false},  {0x4E20C000u, VK::Smull2, false, false},
     };
     for (const Same3& s : kSame3) {
         if ((w & 0xFFE0FC00u) == s.value) {
@@ -945,6 +952,8 @@ inline Inst decode(uint32_t w, int64_t pc) {
             if (s.b16) {
                 if (s.k == VK::Orr && rn == rm) I.mnem = std::format("mov v{}.16b, v{}.16b", rd, rn);
                 else I.mnem = std::format("{} v{}.16b, v{}.16b, v{}.16b", vk_name(s.k), rd, rn, rm);
+            } else if (s.k == VK::Smull || s.k == VK::Smull2) {
+                I.mnem = std::format("{0} v{1}.8h, v{2}.{4}, v{3}.{4}", vk_name(s.k), rd, rn, rm, s.k == VK::Smull ? "8b" : "16b");
             } else {
                 I.mnem = std::format("{} {}, {}, {}", vk_name(s.k), varr(rd, s.dbl), varr(rn, s.dbl), varr(rm, s.dbl));
             }
@@ -959,7 +968,7 @@ inline Inst decode(uint32_t w, int64_t pc) {
     static constexpr Misc2 kMisc2[] = {
         {0x6EA1F800u, VK::Fsqrt, false}, {0x6EE1F800u, VK::Fsqrt, true}, {0x4EA0F800u, VK::Fabs, false}, {0x4EE0F800u, VK::Fabs, true},
         {0x6EA0F800u, VK::Fneg, false},  {0x6EE0F800u, VK::Fneg, true},  {0x6E205800u, VK::Not, false},  {0x0E205800u, VK::Cnt, false},
-        {0x4E20A800u, VK::CmltB0, false},
+        {0x4E20A800u, VK::CmltB0, false}, {0x4E602800u, VK::Saddlp, false}, {0x4EA1B800u, VK::FcvtzsV, false},
     };
     for (const Misc2& s : kMisc2) {
         if ((w & 0xFFFFFC00u) == s.value) {
@@ -971,6 +980,7 @@ inline Inst decode(uint32_t w, int64_t pc) {
             if (s.k == VK::Not) I.mnem = std::format("mvn v{}.16b, v{}.16b", rd, rn);
             else if (s.k == VK::Cnt) I.mnem = std::format("cnt v{}.8b, v{}.8b", rd, rn);
             else if (s.k == VK::CmltB0) I.mnem = std::format("cmlt v{}.16b, v{}.16b, #0", rd, rn);
+            else if (s.k == VK::Saddlp) I.mnem = std::format("saddlp v{}.4s, v{}.8h", rd, rn);
             else I.mnem = std::format("{} {}, {}", vk_name(s.k), varr(rd, s.dbl), varr(rn, s.dbl));
             return I;
         }
@@ -980,6 +990,21 @@ inline Inst decode(uint32_t w, int64_t pc) {
         D.v(rd);
         D.v(rn);
         I.mnem = std::format("addv b{}, v{}.8b", rd, rn);
+        return I;
+    }
+    if ((w & 0xFFFFFC00u) == 0x4EB1B800u) {  // addv s, v.4s
+        I.op = Op::Addv4s;
+        D.v(rd);
+        D.v(rn);
+        I.mnem = std::format("addv s{}, v{}.4s", rd, rn);
+        return I;
+    }
+    if ((w & 0xFFE0FC00u) == 0x4F205400u) {  // shl v.4s, v.4s, #k  (immh:immb = 32 + k)
+        I.op = Op::ShlV;
+        I.amount = uint8_t(rm);
+        D.v(rd);
+        D.v(rn);
+        I.mnem = std::format("shl v{}.4s, v{}.4s, #{}", rd, rn, rm);
         return I;
     }
     if ((w & 0xFFFFFFE0u) == 0x6F07E7E0u) {  // movi v.2d, #0xffffffffffffffff
@@ -2224,6 +2249,12 @@ inline std::expected<uint64_t, Diagnostic> emulate_arm64(std::span<const uint8_t
                         else o[l] = l < 8 ? uint8_t(x[2 * l] + x[2 * l + 1]) : uint8_t(y[2 * (l - 8)] + y[2 * (l - 8) + 1]);
                     }
                     std::memcpy(r.data(), o.data(), 16);
+                } else if (I.vk == VK::Smull || I.vk == VK::Smull2) {  // 8 signed byte products, each within i16
+                    for (unsigned l = 0; l < 8; ++l) {
+                        const unsigned k = l + (I.vk == VK::Smull2 ? 8 : 0), sh = 8 * (k % 4);
+                        const int32_t p = int32_t(int8_t(a[k / 4] >> sh)) * int32_t(int8_t(b[k / 4] >> sh));
+                        r[l / 2] |= uint32_t(uint16_t(int16_t(p))) << (16 * (l % 2));
+                    }
                 } else if (I.b16) {
                     for (unsigned l = 0; l < 4; ++l) {
                         switch (I.vk) {
@@ -2289,6 +2320,13 @@ inline std::expected<uint64_t, Diagnostic> emulate_arm64(std::span<const uint8_t
                 std::array<uint32_t, 4> r{};
                 if (I.vk == VK::CmltB0) {  // 0xFF in every byte lane whose sign bit is set
                     for (unsigned l = 0; l < 4; ++l) r[l] = ((a[l] >> 7) & 0x01010101u) * 0xFFu;
+                } else if (I.vk == VK::Saddlp) {
+                    for (unsigned l = 0; l < 4; ++l) r[l] = uint32_t(int32_t(int16_t(a[l])) + int32_t(int16_t(a[l] >> 16)));
+                } else if (I.vk == VK::FcvtzsV) {  // towards zero, saturating; a NaN gives 0
+                    for (unsigned l = 0; l < 4; ++l) {
+                        const float v = std::bit_cast<float>(a[l]);
+                        r[l] = v != v ? 0u : v >= 0x1p31f ? 0x7FFFFFFFu : v < -0x1p31f ? 0x80000000u : uint32_t(int32_t(v));
+                    }
                 } else if (I.vk == VK::Not) {
                     for (unsigned l = 0; l < 4; ++l) r[l] = ~a[l];
                 } else if (I.vk == VK::Cnt) {
@@ -2318,6 +2356,17 @@ inline std::expected<uint64_t, Diagnostic> emulate_arm64(std::span<const uint8_t
                     for (unsigned b = 0; b < 4; ++b) s += (a[l] >> (8 * b)) & 0xFFu;
                 }
                 ws(I.rd, s & 0xFFu);
+                break;
+            }
+            case Op::Addv4s: {
+                const auto a = state.v[I.rn];
+                ws(I.rd, a[0] + a[1] + a[2] + a[3]);
+                break;
+            }
+            case Op::ShlV: {
+                auto a = state.v[I.rn];
+                for (uint32_t& x : a) x <<= I.amount;
+                wq(I.rd, a);
                 break;
             }
             case Op::FaddpS: {

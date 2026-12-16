@@ -331,6 +331,25 @@ enum class Op : uint8_t {
     FenceStore,    // fence.store(): sfence
     // Phase 3.2
     Prefetch,      // hint.prefetch_t0(R, idx): prefetcht0, no architectural effect, any address
+    // Phase 3.3
+    IDot,          // idot.i8x16(A, i, B, j): lane l = sum_{t<2} i32(A[i+2l+t]) * i32(B[j+2l+t]); index2 / region2: the B access
+    ReduceMax,     // reduce.max over v<8,f32>: the reduce.add tree with fmax
+    FExp,          // fexp.fast: kExpFast below, every step one IEEE operation or one exact i32 lane operation
+};
+
+// fexp.fast(x), bit for bit the same on every back end (max / min return their second operand when one side is NaN):
+//   x' = min(hi, max(lo, x)) ; k = min(127, fma(x', log2e, 3 * 2^22) - 3 * 2^22)        nearest integer, 2^k finite
+//   r  = fma(k, -ln2_lo, fma(k, -ln2_hi, x'))                                           Cody-Waite, |r| <= ln2 / 2 (x <= 88.376)
+//   p  = fma(fma(fma(fma(fma(c5, r, c4), r, c3), r, c2), r, 1), r, 1)                   degree-5 minimax
+//   exp(x) = p * bits((i32(k) << 23) + bits(1.0f))
+// Relative error over [-80, 80]: 1.79e-7 (every binary32 input).
+struct ExpFast {
+    static constexpr uint32_t lo = 0xC2AEAC4Fu, hi = 0x42B17218u;             // -87.33654f, 88.72284f
+    static constexpr uint32_t log2e = 0x3FB8AA3Bu, magic = 0x4B400000u;       // 1.442695, 12582912
+    static constexpr uint32_t k_max = 0x42FE0000u;                            // 127
+    static constexpr uint32_t neg_ln2_hi = 0xBF317200u, neg_ln2_lo = 0xB5BFBE8Eu;
+    static constexpr uint32_t c5 = 0x3C083128u, c4 = 0x3D2B9532u, c3 = 0x3E2AABD8u, c2 = 0x3EFFFEFEu, one = 0x3F800000u;
+    static constexpr std::array<uint32_t, 12> all{lo, hi, log2e, magic, k_max, neg_ln2_hi, neg_ln2_lo, c5, c4, c3, c2, one};
 };
 
 enum class DivK : uint8_t { UDiv, URem, SDiv, SRem };
@@ -356,6 +375,8 @@ struct SStmt {
     std::vector<Operand> args;
     int region = -1;  // param index for memory ops
     Index index;
+    int region2 = -1;        // idot.i8x16: the second access
+    Index index2;
     uint32_t align = 4;
     bool nt = false;         // store.vec_nt<8>: non-temporal (weakly ordered until fence.store())
     Ty scalar_ty = Ty::U64;  // load.scalar / store.scalar / struct / enum memory element type (exact width)
@@ -1883,12 +1904,40 @@ private:
             s.op = Op::MaskAllTrue;
         } else if (op == "reduce.add") {
             expect_args(a, 1, op);
-            if (*ty != Ty::F64) result(Ty::F32);
+            if (*ty != Ty::F64 && *ty != Ty::I32) result(Ty::F32);
             s.op = Op::ReduceAdd;
-            s.args.push_back(typed(a[0], *ty == Ty::F64 ? Ty::V4F64 : Ty::VF32, op));
+            s.args.push_back(typed(a[0], *ty == Ty::F64 ? Ty::V4F64 : *ty == Ty::I32 ? Ty::V8I32 : Ty::VF32, op));
+            if (*ty == Ty::I32) s.obligation = "exact: the sum of the 8 lanes mod 2^32";
+            else
             s.obligation = P.fp_text +
                            (*ty == Ty::F64 ? "; reduce.add tree (v0+v2)+(v1+v3); " : "; reduce.add tree ((v0+v4)+(v2+v6))+((v1+v5)+(v3+v7)); ") +
                            P.first_ensures;
+        } else if (op == "reduce.max") {
+            expect_args(a, 1, op);
+            result(Ty::F32);
+            s.op = Op::ReduceMax;
+            s.args.push_back(typed(a[0], Ty::VF32, op));
+            s.obligation = "exact: reduce.max tree fmax(fmax(m0, m2), fmax(m1, m3)), m_l = fmax(v_l, v_(l+4))";
+        } else if (op == "fexp.fast") {
+            expect_args(a, 1, op);
+            if (*ty != Ty::F32) result(Ty::VF32);
+            s.op = Op::FExp;
+            s.args.push_back(typed(a[0], *ty, op));
+            s.obligation = "fexp.fast: Cody-Waite reduction + degree-5 minimax, |error| <= 2e-6 * exp(x) over [-80, 80]";
+        } else if (op == "idot.i8x16") {
+            expect_args(a, 4, op);
+            result(Ty::V8I32);
+            s.op = Op::IDot;
+            s.region = region(a[0]);
+            s.index = index(a[1]);
+            s.region2 = region(a[2]);
+            s.index2 = index(a[3]);
+            for (const int rg : {s.region, s.region2}) {
+                const WParam& r = P.params[size_t(rg)];
+                if (r.elem != Ty::I8 || r.es != 1) fail(std::format("{} needs region<i8, Len> operands, '{}' is {}", op, r.name, r.type_text));
+            }
+            s.scalar_ty = Ty::I8;
+            s.obligation = mem_obligation(s.region, affine) + "; " + mem_obligation(s.region2, affine) + "; exact in i32 (no saturation)";
         } else if (op.starts_with("load.scalar<")) {
             expect_args(a, 2, op);
             s.op = Op::LoadScalar;
@@ -2368,6 +2417,12 @@ enum class MOp : uint8_t {
     SFence,
     // Phase 3.2
     Prefetch,    // prefetcht0 [m]
+    // Phase 3.3
+    VPMovSxBW,   // ymm = 16 x sign-extended i8 [m]
+    VPSllDI,     // ymm = u0 << imm per dword
+    VCvtTPS2DQ,  // ymm = 8 x i32 trunc(f32 u0)
+    VPShufD,     // xmm = vpshufd(u0, imm)
+    VExtractI,   // xmm = upper 128 bits of the integer ymm u0
     // Phase S2
     ConstLoad,   // Asm::const_load: def (early clobber) <- u0 < imm ? T const_pool[off + u0 * sub] : 0; u1: &KernelCtx ;
                  // m.disp: off ; sub: element bytes
@@ -2376,7 +2431,8 @@ enum class MOp : uint8_t {
 enum class ExtK : uint8_t { ZX8, SX8, ZX16, SX16, ZX32, SX32, Q64 };
 
 // VZero: vxorps ; ImmF: a scalar f32 / f64 bit pattern through a GPR (mov r, imm ; vmovd / vmovq)
-enum class Remat : uint8_t { None, CtxQword, CtxF32, CtxBcast, Iota, Imm, CtxF64, CtxBcastSD, Iota4, VZero, ImmF32, ImmF64 };
+// ImmBcast: 8 copies of a 32-bit pattern (mov r, imm ; vmovd ; vbroadcastss)
+enum class Remat : uint8_t { None, CtxQword, CtxF32, CtxBcast, Iota, Imm, CtxF64, CtxBcastSD, Iota4, VZero, ImmF32, ImmF64, ImmBcast };
 
 struct VReg {
     bool vec = false;
@@ -2577,6 +2633,7 @@ private:
         auto operator<=>(const ExprKey&) const = default;
     };
     std::map<ExprKey, int> cse_;
+    std::map<uint32_t, int> exp_const_;  // fexp.fast constant -> its broadcast in front of the first loop
     std::set<int> dead_;  // index values replaced by the affine cursors of the leaf loop being lowered
 
     struct Copy {
@@ -2675,6 +2732,7 @@ private:
             for (const Operand& o : s.args) use(o);
             for (const Operand& o : s.inits) use(o);
             use(s.index.base);
+            use(s.index2.base);
             use(s.lb);
             use(s.ub);
             use(s.cond);
@@ -2814,8 +2872,65 @@ private:
         vregs[size_t(x)].narrow = true;
         return x;
     }
+    int bcast_imm(uint32_t bits) {
+        MInst m{.op = MOp::VBcastReg, .def = new_vreg(true)};
+        m.u[0] = vmov_from_gpr(mov_imm(int64_t(bits)), false);
+        const int y = m.def;
+        emit(std::move(m));
+        set_remat(y, Remat::ImmBcast, 0, int64_t(bits));
+        return y;
+    }
+    int exp_const(uint32_t bits) {
+        const auto it = exp_const_.find(bits);
+        return it != exp_const_.end() ? it->second : bcast_imm(bits);
+    }
+    // fexp.fast (struct ExpFast): 8 lanes; the scalar form is lane 0 of the same instruction sequence.
+    int exp_fast(int x) {
+        using E = ExpFast;
+        auto bin = [&](uint8_t opc, int a, int b) {
+            MInst m{.op = MOp::VBin, .def = new_vreg(true), .sub = opc};
+            m.u[0] = a;
+            m.u[1] = b;
+            const int d = m.def;
+            emit(std::move(m));
+            return d;
+        };
+        auto fma = [&](int a, int b, int c) {  // a fresh copy of c accumulates a * b
+            const int d = mov_from(c);
+            MInst m{.op = MOp::VFma, .def = d, .rmw = true, .sub = 1};
+            m.u[0] = a;
+            m.u[1] = b;
+            emit(std::move(m));
+            return d;
+        };
+        auto unary_v = [&](MOp op, int a, int64_t imm) {
+            MInst m{.op = op, .def = new_vreg(true), .imm = imm};
+            m.u[0] = a;
+            const int d = m.def;
+            emit(std::move(m));
+            return d;
+        };
+        const int lo = bin(0x5F, exp_const(E::lo), x);
+        const int c = bin(0x5D, exp_const(E::hi), lo);
+        const int magic = exp_const(E::magic);
+        const int t = fma(c, exp_const(E::log2e), magic);
+        const int k = bin(0x5D, exp_const(E::k_max), bin(0x5C, t, magic));
+        const int r = fma(k, exp_const(E::neg_ln2_lo), fma(k, exp_const(E::neg_ln2_hi), c));
+        int p = exp_const(E::c5);
+        const int one = exp_const(E::one);
+        for (const uint32_t q : {E::c4, E::c3, E::c2}) p = fma(p, r, exp_const(q));
+        p = fma(fma(p, r, one), r, one);
+        const int e = vpint(1, 0xFE, unary_v(MOp::VPSllDI, unary_v(MOp::VCvtTPS2DQ, k, 0), 23), one);
+        return bin(0x59, p, e);
+    }
     void hoist_constants() {
         if (thrifty_) return;
+        for (size_t id = 0; id < P.stmts.size(); ++id) {
+            if (P.stmts[id].op != Op::FExp) continue;
+            cur_prov_ = add_prov("fexp.fast constants   [loop-invariant]", P.stmts[id].obligation);
+            for (const uint32_t bits : ExpFast::all) exp_const_[bits] = bcast_imm(bits);
+            break;
+        }
         for (size_t id = 0; id < P.stmts.size(); ++id) {
             const SStmt& s = P.stmts[id];
             if (depth_[id] == 0 || s.dst < 0) continue;
@@ -3226,9 +3341,21 @@ private:
         m.u[0] = cnt;
         emit(std::move(m));
     }
-    int vpint(uint8_t map, uint8_t opc, int a, int b) {
+    // The sign-extended bytes of one idot.i8x16 operand: a row shared by several dot products is loaded once.
+    int load_sxbw(int region, const Index& ix, const Copy* c) {
+        const MMem mm = mem(region, ix, c);
+        const ExprKey key{kCseLoad + 500, mm.base, mm.index, mm.disp, mm.scale};
+        if (const int r = cse_find(key); r >= 0) return r;
+        MInst m{.op = MOp::VPMovSxBW, .def = new_vreg(true)};
+        m.has_mem = true;
+        m.m = mm;
+        const int d = m.def;
+        emit(std::move(m));
+        return cse_[key] = d;
+    }
+    int vpint(uint8_t map, uint8_t opc, int a, int b, bool l = true) {
         const int d = new_vreg(true);
-        MInst m{.op = MOp::VPInt, .def = d, .imm = map, .sub = opc};
+        MInst m{.op = MOp::VPInt, .def = d, .imm = map, .sub = opc, .l = l};
         m.u[0] = a;
         m.u[1] = b;
         emit(std::move(m));
@@ -3964,7 +4091,32 @@ private:
                 return;
             }
             case Op::MaskAllTrue: return;  // re-materialized at every use
-            case Op::ReduceAdd: {
+            case Op::IDot: {  // vpmovsxbw x 2 ; vpmaddwd: |pair sum| <= 2 * 128 * 128 = 2^15, exact in i32
+                const int x = load_sxbw(s.region, s.index, c), y = load_sxbw(s.region2, s.index2, c);
+                def_g(vpint(1, 0xF5, x, y));
+                return;
+            }
+            case Op::FExp: def_g(exp_fast(vec_of(s.args[0]))); return;
+            case Op::ReduceAdd:
+            case Op::ReduceMax: {
+                if (dty == Ty::I32) {
+                    int v = vec_of(s.args[0]);
+                    for (const int k : {-1, 0x4E, 0xB1}) {  // fold the upper half, the upper qword, the odd dword
+                        MInst m{.op = k < 0 ? MOp::VExtractI : MOp::VPShufD, .def = new_vreg(true), .imm = std::max(k, 0)};
+                        m.u[0] = v;
+                        const int h = m.def;
+                        emit(std::move(m));
+                        v = vpint(1, 0xFE, v, h, false);
+                    }
+                    const int d = new_vreg(false);
+                    MInst m{.op = MOp::VMovToGp, .def = d, .sub = 4};
+                    m.u[0] = v;
+                    emit(std::move(m));
+                    ext(d, ExtK::SX32);
+                    def_g(d);
+                    return;
+                }
+                const uint8_t opc = s.op == Op::ReduceMax ? 0x5F : 0x58;
                 const bool dbl = dty == Ty::F64;
                 const int src = vec_of(s.args[0]);
                 const int t1 = new_vreg(true);
@@ -3972,7 +4124,7 @@ private:
                 ex.u[0] = src;
                 emit(std::move(ex));
                 const int d1 = new_vreg(true);
-                MInst a1{.op = MOp::VBin, .def = d1, .sub = 0x58, .l = false, .dbl = dbl};
+                MInst a1{.op = MOp::VBin, .def = d1, .sub = opc, .l = false, .dbl = dbl};
                 a1.u[0] = src;
                 a1.u[1] = t1;
                 emit(std::move(a1));
@@ -3983,7 +4135,7 @@ private:
                     s1.u[0] = d1;
                     emit(std::move(s1));
                     const int d2 = new_vreg(true);
-                    MInst a2{.op = MOp::VBin, .def = d2, .sub = 0x58, .l = false};
+                    MInst a2{.op = MOp::VBin, .def = d2, .sub = opc, .l = false};
                     a2.u[0] = d1;
                     a2.u[1] = t2;
                     emit(std::move(a2));
@@ -3994,7 +4146,7 @@ private:
                 s2.u[0] = last;
                 emit(std::move(s2));
                 const int d3 = new_vreg(true);
-                MInst a3{.op = MOp::VBinSS, .def = d3, .sub = 0x58, .l = false, .dbl = dbl};
+                MInst a3{.op = MOp::VBinSS, .def = d3, .sub = opc, .l = false, .dbl = dbl};
                 a3.u[0] = last;
                 a3.u[1] = t3;
                 emit(std::move(a3));
@@ -4612,8 +4764,12 @@ private:
                 const bool memop = s.op == Op::LoadScalar || s.op == Op::StoreScalar || s.op == Op::LoadVec ||
                                    s.op == Op::StoreVec || s.op == Op::LoadMasked || s.op == Op::StoreMasked || s.op == Op::EnumStore ||
                                    s.op == Op::ByteAsciiMask32 || s.op == Op::ByteEqMask32 || s.op == Op::Prefetch;
-                if (memop && s.index.base.is_val(L.iv)) {
+                if ((memop || s.op == Op::IDot) && s.index.base.is_val(L.iv)) {
                     regions.insert(s.region);
+                    ++addr;
+                }
+                if (s.op == Op::IDot && s.index2.base.is_val(L.iv)) {
+                    regions.insert(s.region2);
                     ++addr;
                 }
                 if (s.op == Op::If || s.op == Op::Switch) {  // arms of a leaf loop share its cursors
@@ -4691,7 +4847,11 @@ private:
 
     static bool is_access(const SStmt& s) {
         return s.op == Op::LoadScalar || s.op == Op::StoreScalar || s.op == Op::LoadVec || s.op == Op::StoreVec || s.op == Op::LoadMasked ||
-               s.op == Op::StoreMasked || s.op == Op::Prefetch;
+               s.op == Op::StoreMasked || s.op == Op::Prefetch || s.op == Op::IDot;
+    }
+    // (region, index) of every access of an is_access() statement
+    static std::array<std::pair<int, const Index*>, 2> accesses(const SStmt& s) {
+        return {{{s.region, &s.index}, {s.op == Op::IDot ? s.region2 : -1, &s.index2}}};
     }
 
     // Strength reduction of every access of a leaf vector loop whose index is an affine function of the iv other than
@@ -4715,7 +4875,7 @@ private:
                 stmts.push_back(id);
                 if (s.dst >= 0) inside.insert(s.dst);
                 for (int r : s.results) inside.insert(r);
-                vec = vec || s.op == Op::LoadVec || s.op == Op::StoreVec || (is_access(s) && P.params[size_t(s.region)].elem && is_float(*P.params[size_t(s.region)].elem));
+                vec = vec || s.op == Op::LoadVec || s.op == Op::StoreVec || s.op == Op::IDot || (is_access(s) && P.params[size_t(s.region)].elem && is_float(*P.params[size_t(s.region)].elem));
                 self(self, s.body);
                 self(self, s.body2);
                 for (const auto& cs : s.cases) self(self, cs.second);
@@ -4726,17 +4886,20 @@ private:
         if (!vec) return groups;
         for (int id : stmts) {
             const SStmt& s = P.stmts[size_t(id)];
-            if (!is_access(s) || s.index.base.k != Operand::K::Val || s.index.base.id == L.iv) continue;
-            const std::pair<int, int> key{s.region, s.index.base.id};
-            if (c.affine.contains(key)) continue;
-            const auto a = affine_index(s.index.base, L.iv, inside);
-            if (!a || a->coef == 0) continue;
-            auto it = std::ranges::find_if(groups, [&](const AffineGroup& g) { return g.region == s.region && g.ix.coef == a->coef && g.ix.inv == a->inv; });
-            if (it == groups.end()) {
-                groups.push_back(AffineGroup{s.region, *a, -1});
-                it = groups.end() - 1;
+            if (!is_access(s)) continue;
+            for (const auto& [region, ix] : accesses(s)) {
+                if (region < 0 || ix->base.k != Operand::K::Val || ix->base.id == L.iv) continue;
+                const std::pair<int, int> key{region, ix->base.id};
+                if (c.affine.contains(key)) continue;
+                const auto a = affine_index(ix->base, L.iv, inside);
+                if (!a || a->coef == 0) continue;
+                auto it = std::ranges::find_if(groups, [&](const AffineGroup& g) { return g.region == region && g.ix.coef == a->coef && g.ix.inv == a->inv; });
+                if (it == groups.end()) {
+                    groups.push_back(AffineGroup{region, *a, -1});
+                    it = groups.end() - 1;
+                }
+                c.affine[key] = Copy::Affine{int(it - groups.begin()), a->coef, a->add};
             }
-            c.affine[key] = Copy::Affine{int(it - groups.begin()), a->coef, a->add};
         }
         // index arithmetic read by nothing but strength-reduced accesses (and other such arithmetic)
         for (int id : stmts) {
@@ -4759,7 +4922,9 @@ private:
                 keep(s.lb);
                 keep(s.ub);
                 keep(s.cond);
-                if (!is_access(s) || s.index.base.k != Operand::K::Val || !c.affine.contains({s.region, s.index.base.id})) keep(s.index.base);
+                for (const auto& [region, ix] : accesses(s)) {
+                    if (!is_access(s) || ix->base.k != Operand::K::Val || !c.affine.contains({region, ix->base.id})) keep(ix->base);
+                }
             }
         }
         for (int id : stmts) {
@@ -5324,6 +5489,7 @@ private:
             case MOp::VPBcastQ: case MOp::VPCmpGtQ: case MOp::VPMovSxDQ: case MOp::VLoadPD: case MOp::VMaskLoadPD:
             case MOp::VSqrt: case MOp::VCvtSI: case MOp::VCvtF: case MOp::VCvtT: case MOp::VPInt: case MOp::SpillLoad:
             case MOp::VPBcastB: case MOp::VPCmpEqB: case MOp::VPMovMskB: case MOp::ConstLoad:
+            case MOp::VPMovSxBW: case MOp::VPSllDI: case MOp::VCvtTPS2DQ: case MOp::VPShufD: case MOp::VExtractI:
                 return m.def >= 0;
             default: return false;
         }
@@ -6019,6 +6185,20 @@ private:
                 seq.push_back(MInst{.op = MOp::VZero, .def = nv});
                 break;
             }
+            case Remat::ImmBcast: {
+                L.vregs.push_back(VReg{false});
+                const int g = int(L.vregs.size() - 1);
+                seq.push_back(MInst{.op = MOp::MovImm, .def = g, .imm = o.imm});
+                L.vregs.push_back(VReg{true});
+                MInst m{.op = MOp::VMovD, .def = int(L.vregs.size() - 1)};
+                m.u[0] = g;
+                seq.push_back(m);
+                nv = vr(true);
+                MInst b{.op = MOp::VBcastReg, .def = nv};
+                b.u[0] = m.def;
+                seq.push_back(b);
+                break;
+            }
             case Remat::ImmF32:
             case Remat::ImmF64: {
                 L.vregs.push_back(VReg{false});
@@ -6438,6 +6618,7 @@ inline const char* vpint_name(uint8_t map, uint8_t opc) {
     if (map == 1) {
         switch (opc) {
             case 0xFE: return "vpaddd";
+            case 0xF5: return "vpmaddwd";
             case 0xFA: return "vpsubd";
             case 0xDB: return "vpand";
             case 0xEB: return "vpor";
@@ -6880,7 +7061,12 @@ inline void emit_function(CodeBuffer& b, const Program& P, Lowerer& L, const All
                 if (m.sub == 0) a.vcvttss2si(R(m.def), RM::r(R(m.u[0])), m.l);
                 else a.vcvttsd2si(R(m.def), RM::r(R(m.u[0])), m.l);
                 break;
-            case MOp::VPInt: a.vpi_op(vpint_name(uint8_t(m.imm), m.sub), uint8_t(m.imm), m.sub, R(m.def), R(m.u[0]), rm(m, 1), true); break;
+            case MOp::VPInt: a.vpi_op(vpint_name(uint8_t(m.imm), m.sub), uint8_t(m.imm), m.sub, R(m.def), R(m.u[0]), rm(m, 1), m.l); break;
+            case MOp::VPMovSxBW: a.vpmovsxbw(R(m.def), RM::m(M(m.m))); break;
+            case MOp::VPSllDI: a.vpslld_imm(R(m.def), R(m.u[0]), uint8_t(m.imm)); break;
+            case MOp::VCvtTPS2DQ: a.vcvttps2dq(R(m.def), R(m.u[0])); break;
+            case MOp::VPShufD: a.vpshufd(R(m.def), R(m.u[0]), uint8_t(m.imm)); break;
+            case MOp::VExtractI: a.vextracti128(R(m.def), R(m.u[0]), 1); break;
             case MOp::Ucomis:
                 if (m.dbl) a.vucomisd(R(m.u[0]), RM::r(R(m.u[1])));
                 else a.vucomiss(R(m.u[0]), RM::r(R(m.u[1])));

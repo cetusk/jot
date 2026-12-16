@@ -1718,6 +1718,18 @@ public:
     void cmlt0_16b(unsigned d, unsigned n) {  // cmlt vd.16b, vn.16b, #0: 0xFF where the byte's sign bit is set
         b_.emit(0x4E20A800u | (a64::R(n) << 5) | a64::R(d), std::format("cmlt v{}.16b, v{}.16b, #0", d, n));
     }
+    // Phase 3.3: widening i8 products, pairwise i16 -> i32 sums, i32 reduction, f32 -> i32 truncation, lane shift
+    void smull_8h(unsigned d, unsigned n, unsigned m, bool hi) {  // smull vd.8h, vn.8b, vm.8b / smull2 vd.8h, vn.16b, vm.16b
+        b_.emit((hi ? 0x4E20C000u : 0x0E20C000u) | (a64::R(m) << 16) | (a64::R(n) << 5) | a64::R(d),
+                std::format("smull{0} v{1}.8h, v{2}.{4}, v{3}.{4}", hi ? "2" : "", d, n, m, hi ? "16b" : "8b"));
+    }
+    void saddlp_4s(unsigned d, unsigned n) { b_.emit(0x4E602800u | (a64::R(n) << 5) | a64::R(d), std::format("saddlp v{}.4s, v{}.8h", d, n)); }
+    void addv_4s(unsigned d, unsigned n) { b_.emit(0x4EB1B800u | (a64::R(n) << 5) | a64::R(d), std::format("addv s{}, v{}.4s", d, n)); }
+    void fcvtzs_4s(unsigned d, unsigned n) { v2(0x4EA1B800u, "fcvtzs", d, n, false); }
+    void shl_4s(unsigned d, unsigned n, unsigned k) {
+        a64::need(k < 32, "shl amount");
+        b_.emit(0x4F205400u | (k << 16) | (a64::R(n) << 5) | a64::R(d), std::format("shl v{}.4s, v{}.4s, #{}", d, n, k));
+    }
     void dup_gen_16b(unsigned d, unsigned rn) {  // dup vd.16b, wn (the low byte)
         b_.emit(0x4E010C00u | (a64::R(rn) << 5) | a64::R(d), std::format("dup v{}.16b, {}", d, a64::gw(rn)));
     }

@@ -1,0 +1,80 @@
+@unit rmsnorm_f32
+@cap.grant(none)
+@axiom spec(Rows:u64, D:u64, X:region<f32, Rows*D>, W:region<f32, D>, Y:region_mut<f32, Rows*D>, eps:f32) -> void {
+  fp.mode(bounded_reassoc, ftz_daz=off)
+  axiom.grounding(dim: X / rms(X) * W -> W, linearity: spec(Rows,D,X,a*W,Y,eps) == a*spec(Rows,D,X,W,Y,eps), oracle: spec(0,D,X,W,Y,eps) == Y)
+  req region.disjoint(X, W)
+  req region.disjoint(X, Y)
+  req region.disjoint(W, Y)
+  req proof.align(X, 4)
+  req proof.align(W, 4)
+  req proof.align(Y, 4)
+  req proof.size(Rows <= 1073741824)
+  req proof.size(D <= 16777216)
+  ensures real(eps) >= 0 implies forall(r in 0..Rows, d in 0..D: abs(real(Y'[r*D+d]) - real(X[r*D+d]) * real(W[d]) / sqrt_real(sum_real(k in 0..D: real(X[r*D+k]) * real(X[r*D+k])) / D + real(eps))) <= gamma_f32(ceil_div(D, 32) + 12) * abs(real(X[r*D+d]) * real(W[d]) / sqrt_real(sum_real(k in 0..D: real(X[r*D+k]) * real(X[r*D+k])) / D + real(eps))))
+  ensures writes(Y)
+}
+@topology topo(Rows, D, X, W, Y, eps) {
+  tier.residency(X, l1_stream)
+  tier.residency(W, l1_hot)
+  tier.residency(Y, l1_stream)
+  tier.residency(lane_iota, l1_hot)
+  core.pin(pcore, efficiency_class > 0)
+}
+@wave pipe<W=8>(Rows, D, X, W, Y, eps) verifies_algebraic(spec) {
+  %z:f32 = const.f32(0.0)
+  %one:f32 = const.f32(1.0)
+  %zv:v<8,f32> = splat<8,f32>(%z)
+  %io:v<8,u32> = iota<8>()
+  %d8:u64 = idx.align_down(D, 8)
+  %rem:u64 = idx.rem(D, 8)
+  %mk:mask<8> = mask.lt_u32(%io, %rem)
+  %di:i32 = cast.trunc<i32>(D)
+  %df:f32 = cast.i32_to_f32(%di)
+  %empty:bool = cmp.eq(D, 0)
+  %rows:u64 = select.scalar(%empty, 0, Rows)
+  wave.for %r = 0 to %rows step 1 {
+    proof.terminates(steps = Rows)
+    proof.affine_bounds(%r < %rows)
+    %b:u64 = imul(%r, D)
+    wave.for %k = 0 to %d8 step 8 unroll(4) iter(%s = %zv) -> (%s1) {
+      proof.terminates(steps = D / 8)
+      proof.affine_bounds(%k + 7 < D)
+      %i:u64 = iadd(%b, %k)
+      %x:v<8,f32> = load.vec<8>(X, %i, align=4)
+      %t:v<8,f32> = ffma(%x, %x, %s)
+      wave.yield(%t)
+    }
+    %j:u64 = iadd(%b, %d8)
+    %xt:v<8,f32> = load.masked<8>(X, %j, %mk)
+    %s2:v<8,f32> = ffma(%xt, %xt, %s1)
+    %ss:f32 = reduce.add(%s2)
+    %ms:f32 = fdiv(%ss, %df)
+    %me:f32 = fadd(%ms, eps)
+    %rt:f32 = fsqrt(%me)
+    %inv:f32 = fdiv(%one, %rt)
+    %iv:v<8,f32> = splat<8,f32>(%inv)
+    wave.for %h = 0 to %d8 step 8 unroll(4) {
+      proof.terminates(steps = D / 8)
+      proof.affine_bounds(%h + 7 < D)
+      %g:u64 = iadd(%b, %h)
+      %xh:v<8,f32> = load.vec<8>(X, %g, align=4)
+      %wh:v<8,f32> = load.vec<8>(W, %h, align=4)
+      %xn:v<8,f32> = fmul(%iv, %xh)
+      %y:v<8,f32> = fmul(%xn, %wh)
+      store.vec<8>(Y, %g, %y, align=4)
+    }
+    %wt:v<8,f32> = load.masked<8>(W, %d8, %mk)
+    %xm:v<8,f32> = fmul(%iv, %xt)
+    %yt:v<8,f32> = fmul(%xm, %wt)
+    store.masked<8>(Y, %j, %mk, %yt)
+  }
+  wave.return_void
+}
+@silicon[x86_64.avx2_golden_cove] lowers(pipe<W=8>) verifies_hybrid(spec) {
+  abi.reg_graph in(Rows=>rcx, D=>rdx, X=>r8, ctx=>r9) out(none) clobber(rax, rcx, rdx, r8, r9, r10, r11, ymm0..ymm5) save(rbx, rbp, rsi, rdi, r12, r13, r14, r15, ymm6..ymm15) preserve(win64_nonvolatile)
+  abi.spill_frame(auto, max_scratch=512)
+  code.dsb_align(64)
+  uop.lower(wave_ssa)
+  proof.hazard_free(no_syscall, no_rowhammer, no_evex, no_indirect_branch, vzeroupper_before_ret, wx_cfi)
+}

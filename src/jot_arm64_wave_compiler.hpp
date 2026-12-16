@@ -407,6 +407,8 @@ private:
         for (const Operand& o : s.args) use_op(o, p);
         if (s.index.base.k != Operand::K::None) use_op(s.index.base, p);
         if (s.region >= 0) use(nv_ + s.region, p);
+        if (s.index2.base.k != Operand::K::None) use_op(s.index2.base, p);
+        if (s.region2 >= 0) use(nv_ + s.region2, p);
         if (s.op == Op::Call) {
             call_pos_.push_back(p);
             has_calls_ = true;
@@ -1295,6 +1297,49 @@ private:
     }
 
     // ---- simple statements ----------------------------------------------------------------------------
+    void vconst(unsigned v, uint32_t bits) {  // v<v>.4s = bits
+        gnext_ = 0;
+        const unsigned t = tg();
+        A.mov_imm(t, bits);
+        A.dup_gen(v, t, false);
+    }
+    // fexp.fast of the four lanes of v<a>, in the scratch registers v28..v31 (a may be v28): the result is v31 * v29. The steps
+    // are those of the x86-64 lowering, so the lanes agree bit for bit.
+    void exp_lanes(unsigned a) {
+        using E = wave::ExpFast;
+        constexpr unsigned t0 = kScrV0, t1 = kScrV0 + 1, x = kScrV0 + 2, c = kScrV0 + 3;
+        vconst(c, E::lo);
+        A.fcmgt_v(t1, c, a, false);
+        A.bsl_16b(t1, c, a);  // lo > a ? lo : a
+        vconst(c, E::hi);
+        A.fcmgt_v(x, t1, c, false);
+        A.bsl_16b(x, c, t1);  // hi < t1 ? hi : t1
+        vconst(t0, E::magic);
+        vconst(c, E::log2e);
+        A.fmla_v(t0, x, c, false);
+        vconst(c, E::magic);
+        A.fsub_v(t0, t0, c, false);
+        vconst(c, E::k_max);
+        A.fcmgt_v(t1, t0, c, false);
+        A.bsl_16b(t1, c, t0);  // k = 127 < t0 ? 127 : t0
+        vconst(c, E::neg_ln2_hi);
+        A.fmla_v(x, t1, c, false);
+        vconst(c, E::neg_ln2_lo);
+        A.fmla_v(x, t1, c, false);  // r
+        A.fcvtzs_4s(t1, t1);
+        A.shl_4s(t1, t1, 23);
+        vconst(c, E::one);
+        A.add_v(t1, t1, c, false);  // the bits of 2^k
+        unsigned p = t0, q = c;
+        vconst(p, E::c5);
+        for (const uint32_t k : {E::c4, E::c3, E::c2, E::one, E::one}) {
+            vconst(q, k);
+            A.fmla_v(q, p, x, false);
+            std::swap(p, q);
+        }
+        if (p != c) fail("internal: fexp.fast leaves its polynomial in the wrong register");
+    }
+
     void emit_simple(const wave::SStmt& s) {
         const Ty dty = s.dst >= 0 ? P.values[size_t(s.dst)].ty : Ty::U64;
         switch (s.op) {
@@ -1867,7 +1912,68 @@ private:
                 }
                 return;
             }
+            case Op::IDot: {  // lane l: A[2l] * B[2l] + A[2l + 1] * B[2l + 1] over sign-extended bytes, exact
+                const unsigned a = kScrV0, b = kScrV0 + 1;
+                const Addr pa = addr(s.region, s.index, 0, M::Q);
+                A.ldr(M::Q, a, pa.base, pa.off);
+                gnext_ = 0;
+                const Addr pb = addr(s.region2, s.index2, 0, M::Q);
+                A.ldr(M::Q, b, pb.base, pb.off);
+                for (int p = 0; p < 2; ++p) {
+                    vnext_ = 2;
+                    const unsigned d = qd(s.dst, p);
+                    A.smull_8h(d, a, b, p == 1);
+                    A.saddlp_4s(d, d);
+                    qput(s.dst, p, d);
+                }
+                return;
+            }
+            case Op::FExp: {
+                if (wave::is_fscalar(dty)) {
+                    exp_lanes(fs(s.args[0]));
+                    vnext_ = 0;
+                    const unsigned d = fd(s.dst);
+                    A.fmul_s(d, kScrV0 + 3, kScrV0 + 1, false);
+                    fput(s.dst, d);
+                    return;
+                }
+                for (int p = 0; p < 2; ++p) {
+                    reset_scratch();
+                    exp_lanes(qs(s.args[0], p));
+                    vnext_ = 0;
+                    const unsigned d = qd(s.dst, p);
+                    A.fmul_v(d, kScrV0 + 3, kScrV0 + 1, false);
+                    qput(s.dst, p, d);
+                }
+                return;
+            }
+            case Op::ReduceMax: {  // the tree of reduce.add, with (a > b) ? a : b
+                const unsigned lo = qs(s.args[0], 0), hi = qs(s.args[0], 1);
+                const unsigned a = kScrV0 + 3, b = kScrV0 + 2, c = kScrV0 + 1;
+                A.fcmgt_v(a, lo, hi, false);
+                A.bsl_16b(a, lo, hi);
+                A.dup_elem(b, a, 1, true);
+                A.fcmgt_v(c, a, b, false);
+                A.bsl_16b(c, a, b);
+                A.dup_elem(b, c, 1, false);
+                vnext_ = 0;
+                const unsigned d = fd(s.dst);
+                A.fcmp(c, b, false);
+                A.fcsel(d, c, b, a64::GT, false);
+                fput(s.dst, d);
+                return;
+            }
             case Op::ReduceAdd: {
+                if (dty == Ty::I32) {  // v<8,i32>: exact modulo 2^32
+                    const unsigned t = kScrV0 + 3;
+                    A.add_v(t, qs(s.args[0], 0), qs(s.args[0], 1), false);
+                    A.addv_4s(t, t);
+                    const unsigned d = gd(s.dst);
+                    A.fmov_w_s(d, t);
+                    norm(d, dty);
+                    gput(s.dst, d);
+                    return;
+                }
                 const bool dbl = dty == Ty::F64;
                 const unsigned lo = qs(s.args[0], 0), hi = qs(s.args[0], 1);
                 const unsigned a = kScrV0 + 3;  // v31 (lo / hi use at most v28, v29)

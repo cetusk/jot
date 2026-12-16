@@ -7,13 +7,13 @@
 #      SHA-256(jotc2.exe) == SHA-256(jotc3.exe)
 #   3. jotc2.exe and jotc3.exe emit the Linux elf-exe of jotc: the same bytes; with WSL that jotc2 also runs as a Linux
 #      process and must reproduce both images byte for byte
-#   4. jotc2.exe and jotc3.exe compile the thirteen pure units (scalar, f32 / f64, AVX2) and the six kernels (kernels/) to
+#   4. jotc2.exe and jotc3.exe compile the thirteen pure units (scalar, f32 / f64, AVX2) and the eleven kernels (kernels/) to
 #      shared libraries, .dll and .so each: the same bytes, also from the Linux process; the format follows from the output
 #      name; a unit with capabilities is refused (error 5)
 #   5. jotc2.exe compiles the CLI examples: stdout, written files and exit codes equal those of the executables Stage 0
 #      builds from the same sources
 #   6. self-certification: jotc2.exe, jotc3.exe and the Linux process run `--verify` on stage1/jotc.jots, the thirteen pure
-#      units, the six kernels, the CLI examples and examples/spmv_csr_f32: one VERIFIED line, the same cert and ir_root everywhere, the ir_root of
+#      units, the eleven kernels, the CLI examples and examples/spmv_csr_f32: one VERIFIED line, the same cert and ir_root everywhere, the ir_root of
 #      `jot verify` (Stage 0), and no file written; a source that does not compile is an error with the same exit code
 #
 # Everything is written to a private %TEMP% directory that is deleted on exit; Stage 0 runs with --no-cache, so it leaves no
@@ -109,8 +109,9 @@ try {
         'examples/clamp_sum_f32', 'stdlib/str_utf8_search'
     $dense = @('kernels/gemm_f32', 'kernels/gemv_f32', 'kernels/triad_nt_f32')
     $sparse = @('kernels/spmv_csr_f32', 'kernels/fft_radix4_f32', 'kernels/stencil_heat2d_f32')
-    if (-not (Test-Path (Join-Path $Root 'kernels'))) { $dense = @(); $sparse = @(); Write-Host '[stage1]   kernels skipped: this tree has no kernels directory' }
-    $kernels = $dense + $sparse
+    $ai = @('kernels/q8_gemv_f32', 'kernels/q8_gemm_f32', 'kernels/rmsnorm_f32', 'kernels/softmax_f32', 'kernels/flash_attn_tile_f32')
+    if (-not (Test-Path (Join-Path $Root 'kernels'))) { $dense = @(); $sparse = @(); $ai = @(); Write-Host '[stage1]   kernels skipped: this tree has no kernels directory' }
+    $kernels = $dense + $sparse + $ai
     $libs = $units + $kernels
     foreach ($d in 'lib2', 'lib3', 'linux', 'examples', 'stdlib', 'kernels') { New-Item -ItemType Directory (Join-Path $Tmp $d) | Out-Null }
     foreach ($u in $libs) {
@@ -204,7 +205,7 @@ try {
     }
     if ((Test-Path -LiteralPath $stray) -or (Test-Path -LiteralPath (Join-Path $Tmp '--verify'))) { throw '[stage1] --verify wrote a file' }
 
-    Write-Host "[stage1] OK: pe-exe fixed point $(Get-Sha $Jotc[2]); elf-exe $(Get-Sha $Elf2); Linux re-run $linux; $($units.Count) units as .dll and .so; 4/4 examples, $($runs.Count) runs; $(@($sources).Count) sources certified; Phase 3.1: $($dense.Count) kernels as .dll and .so, certified; Phase 3.2: $($sparse.Count) kernels as .dll and .so, certified; $($kernels.Count) kernels in all"
+    Write-Host "[stage1] OK: pe-exe fixed point $(Get-Sha $Jotc[2]); elf-exe $(Get-Sha $Elf2); Linux re-run $linux; $($units.Count) units as .dll and .so; 4/4 examples, $($runs.Count) runs; $(@($sources).Count) sources certified; Phase 3.1: $($dense.Count) kernels as .dll and .so, certified; Phase 3.2: $($sparse.Count) kernels as .dll and .so, certified; Phase 3.3: $($ai.Count) kernels as .dll and .so, certified; $($kernels.Count) kernels in all"
 } finally {
     if (Test-Path $Tmp) { Remove-Item -Recurse -Force $Tmp }
 }

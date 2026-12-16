@@ -1,7 +1,7 @@
 # `stage1/` — `jotc`, the self-hosted `jot` compiler
 
 `jotc` is written entirely in canonical `.jots` and compiles the Stage 1 subset of `.jots` (docs/PHASE_S3_SPEC.md §3,
-docs/PHASE_S4_SPEC.md §1–§2, docs/PHASE_3_SPEC.md slices 3.1 §1 and 3.2 §1) to standalone native executables and shared libraries, without any C++ / libc / assembler /
+docs/PHASE_S4_SPEC.md §1–§2, docs/PHASE_3_SPEC.md slices 3.1 §1, 3.2 §1 and 3.3 §1) to standalone native executables and shared libraries, without any C++ / libc / assembler /
 linker. It optimizes scalar, floating-point and AVX2 code, compiles itself to a fixed point, and certifies the machine code it
 emits, its own included (`JOT-S1-CERT/1`, docs/PHASE_S5_SPEC.md §1).
 
@@ -84,12 +84,13 @@ the `<8>` of a vector operation before a line is read. A value is visible from t
 the end of its block: `leave_scope` hides the slots a block defined (bit 8 of the type word) and `mark_slots` hides the
 results of an `if`, `switch` or loop until it closes. Region extents are 32-bit codes, so the extents at a call can be
 compared without evaluating anything: a literal, `2^31 | symbol` for the entry capacity, or `3 << 30 | parameter` for a
-length parameter of the function. The entry of a library may also have regions of `M*N` elements, as in `kernels/gemm_f32.jots`;
-both names have to be `u64` parameters. `jotc` does not evaluate the product: that the regions are that long is up to the caller, as
+length parameter of the function. The entry of a library may also have regions of `M*N` or `M+N` elements, with a literal
+from 1 to 8191 as one more operand (`N+1`, `NB*32`, `M*NB*32`), as in `kernels/gemm_f32.jots` and `kernels/q8_gemm_f32.jots`;
+the names have to be `u64` parameters. `jotc` does not evaluate the length: that the regions are that long is up to the caller, as
 for every other length in a library, and that the accesses stay inside is Stage 0's proof.
 
 **Sealed CSR regions.** The entry of a library may have regions with elements of the domain types `csr_ptr<NNZ>` and `index<X>`, which are `u32`
-in memory (`sealed_at`), and regions of `N+k` elements for the row pointers (`k` from 1 to 8190). `plan_domain` has the rules: such a region is read-only
+in memory (`sealed_at`), and regions of `N+k` elements for the row pointers. `plan_domain` has the rules: such a region is read-only
 and has its `req proof.sealed(R)`; `X` is another region parameter; `NNZ` is the length of another region and of every `index` region. `NNZ`
 and the length of `X` need not be parameters: these two are the only lengths that may be free symbols. The seal is a precondition: row pointers that
 ascend up to `NNZ`, and indices below the length of `X`. In the JIT the gate of Stage 0 checks it (`SealedCsrMatrix`); whoever calls the `.dll` or `.so`
@@ -101,9 +102,9 @@ The statements of a function become nodes of a linear IR as they are read; its c
 (`cg_function`). Every table has a fixed size and every choice a fixed order, so the code is a function of the source.
 
 A node is one word in each of four arrays: the operation (bits 0–7), a condition, extension or type (8–11), a 32-bit flag or
-scale (12–15) and up to four operands of 12 bits; an immediate; the links of the list (a constant is in no list); uses,
+scale (12–15; `INT` is bit 12 of a vector operation on integers) and up to four operands of 12 bits; an immediate; the links of the list (a constant is in no list); uses,
 virtual register, loop depth, the number of bits the value can need, and its block. Values of type 10 (`f32`), 11 (`f64`), 12
-(eight lanes) and 13 (four lanes) live in `xmm` / `ymm` registers, everything else in general registers.
+(eight lanes, also of integers) and 13 (four lanes) live in `xmm` / `ymm` registers, everything else in general registers.
 
 1. While reading, `ir_op` folds constants, simplifies, decides comparisons by the widths of the operands and numbers values:
    an equal value in a block that is still open is reused. Loads are numbered with a memory epoch, which every store, call,
@@ -226,6 +227,21 @@ Every floating-point and vector instruction is VEX encoded (`e_vex`); a function
   free then; if neither has one, the result goes through `ymm0`, whose value waits in the frame. `load.vec` and `load.masked` also load `v<8,u32>`.
 * `hint.prefetch_t0(R, i)` is `prefetcht0` of the address of `R[i]`. It is no access: it cannot fault, nothing is ordered by it, and the index
   needs no bound. Every copy of an unrolled body has its own, and cursors address it like a load.
+* `idot.i8x16(A, i, B, j)` is eight `i32`, each the sum of two neighbouring products of the 16 signed bytes at `A[i]` and `B[j]`
+  (`gen_bytes_dot`): both sides are extended to 16 bits (`vpmovsxbw`, a load), then multiplied and added in pairs (`vpmaddwd`, which is
+  `FMUL` with `INT`). The sums are at most 2 · 128² = 32768, so they are exact for every byte, -128 · -128 included; `vpmaddubsw`, which saturates, is not used. The extended loads are
+  nodes of their own with a value number, so rows that share an operand extend it once. `iadd` of `v<8,i32>` is `vpaddd`
+  (`FADD` with `INT`), and wraps. `splat<8,i32>` takes an `i32`.
+* `reduce.add` of `v<8,i32>` and `reduce.max` of `v<8,f32>` (`gen_sum`, `x_reduce`) go the way of `reduce.add` of `v<8,f32>`: the upper half onto the lower one, then pairs, then the last
+  two. The integers are shuffled by `vpshufd` and stay in the integer domain. The maximum is `vmaxps` with the operands in
+  the order of Stage 0, so a NaN or a zero of either sign comes out the same.
+* `fexp.fast(x)` of `v<8,f32>` and of `f32` is e^x without a call or a table (`gen_exp`): `x` is clamped to [-87.33654, 88.72284], `k` is `x · log2 e`
+  rounded to even by adding and subtracting 1.5 · 2^23, at most 127, `r = x - k · ln 2` with `ln 2` in two parts (Cody and Waite, two `vfmadd`), `p(r)` a polynomial of degree 5
+  by Horner's rule, and the result `p(r) · 2^k`, where 2^k is `vcvttps2dq`, `vpslld 23` and `vpaddd` of the bits of 1.0 (`CVTF` with `INT`). These are the operations of Stage 0 in its order,
+  without reassociation in either mode, so the bits are the same for x86-64, ARM64 and both stages; the relative error over [-80, 80] is below 2e-7. A NaN stays a NaN.
+  The scalar form runs the same steps on lane 0; only its 2^k uses a `ymm` register.
+* The twelve constants of `fexp.fast` (`EXP_LANES`, `exp_const`) follow the lane numbers of `iota` in the constant pool, eight times each. They are always memory operands
+  (`x_pool`), never values in registers: in `softmax_f32` and `flash_attn_tile_f32` no register is left for twelve of them. A unit that does not use `fexp.fast` does not get them, and its bytes do not change.
 
 Under `bounded_reassoc`, `unroll(U)` also splits sums (`split_table`): a loop variable that is only added to, by `fadd` or the
 addend of `ffma`, gets `U` partial sums, one per copy of the body, which are added in pairs behind the loop. With `unroll(4)` that
@@ -242,7 +258,7 @@ refuses every other one with error 6.
 
 | Words | Contents |
 | :--- | :--- |
-| 0–72 | State: 0 error, 1 pass, 2 file, 3 files, 4 import depth, 5 source top, 6 output position, 8–13 lexer, 14 token cursor, 15/16 section and depth, 17 scope epoch, 18 slots, 19 block depth, 21 function, 24–27 operand, 28–31 counts of functions, constants, pool bytes, fixups, 32 capabilities, 33 format (0 `pe-exe`, 1 `elf-exe`, 2 `dll`, 3 `elf-so`), 49 the literal has a minus sign, 50–54 text layout, 58 directives seen, 59 top of the case values, 60 symbol of the last operand, 64 length of the text in `Src`, 65 thunk of a library, 73 what a vector operation has between `<` and `>`, 74 its `align`, 75 `bounded_reassoc`, 76/77 the unit uses `iota` / where its lanes are, 78/79 fingerprint of the `@wave` and state of the template |
+| 0–72 | State: 0 error, 1 pass, 2 file, 3 files, 4 import depth, 5 source top, 6 output position, 8–13 lexer, 14 token cursor, 15/16 section and depth, 17 scope epoch, 18 slots, 19 block depth, 21 function, 24–27 operand, 28–31 counts of functions, constants, pool bytes, fixups, 32 capabilities, 33 format (0 `pe-exe`, 1 `elf-exe`, 2 `dll`, 3 `elf-so`), 49 the literal has a minus sign, 50–54 text layout, 58 directives seen, 59 top of the case values, 60 symbol of the last operand, 64 length of the text in `Src`, 65 thunk of a library, 73 what a vector operation has between `<` and `>`, 74 its `align`, 75 `bounded_reassoc`, 76/77 the unit uses `iota` (bit 0) or `fexp.fast` (bit 1) / where its lanes are, 78/79 fingerprint of the `@wave` and state of the template |
 | 80–95 | Extent codes of the arguments of a call |
 | 96, 112 | IR values of the operands; initial value and variable of the loop-carried values |
 | 128–133, 181–191 | Code generator, `xmm` class: 128 class of a parallel copy, 129 volatile, 130 lost in calls, 131 classes with spilled values, 132 saved by the function, 133 entry parameters with `proof.align`; 181 spilled, 182 used, 183 allocatable, 184–191 places of the parameters |
@@ -275,7 +291,7 @@ from there. `Out` holds the image. Its last 64 KiB are the other tables of the c
 value numbering, 58368 live sets or the partial sums of a loop, 59392 map of a cloned body and label positions, 61440 weights
 and register masks, 61952 colors, 62464 costs, 62976 inline records, 65024 open blocks) and the byte string under the IR root afterwards.
 Types are 1 `bool`, 2–5 `u8`–`u64`, 6–9 `i8`–`i64`, 10 `void`, 11 `f32`, 12 `f64`, 13 `v<8, f32>`, 14 `v<4, f64>`, 15 `v<8, u32>`,
-16 `v<4, u64>`, 17 `mask<8>`, 18 `mask<4>`, 24–29 structs; regions add 64 (`region`) or 128 (`region_mut`).
+16 `v<4, u64>`, 17 `mask<8>`, 18 `mask<4>`, 19 `v<8, i32>`, 24–29 structs; regions add 64 (`region`) or 128 (`region_mut`).
 
 ## Shared libraries
 
@@ -287,7 +303,7 @@ objects `jot_<unit>_cert_digest` and `jot_<unit>_ir_root`. It imports nothing.
   an empty relocation block), `.jotcert` (the record). The image is position independent, `DYNAMIC_BASE` and `NX_COMPAT`.
 * `elf-so`: headers, `.text`, read-only data with `.hash` `.dynsym` `.dynstr` `.note.jot.cert`, and `.dynamic`; the soname is
   `lib<unit>.so`. No relocations, no writable and executable page.
-* A unit with `@const` tables or `iota` enters through a thunk `lea r10, [rip + pool]; jmp body`, the only RIP-relative instruction.
+* A unit with `@const` tables, `iota` or `fexp.fast` enters through a thunk `lea r10, [rip + pool]; jmp body`, the only RIP-relative instruction.
 
 The IR root is the one Stage 0 gives the unit (`ir::merkle_root` in `src/jot_ir.hpp`): a SHA-256 tree over the lines of the
 canonical text, with the imported files behind the leading `@module` / `@cap.grant` lines, between which `@import` lines may
@@ -356,6 +372,10 @@ operand with a SIB byte and a base, where index 4 is `ymm4` and not "none". Dest
 since the processor raises `#UD` otherwise. It writes two registers, the destination and the mask in `vvvv`, and both count for the nonvolatile `xmm6`–`xmm15`. Its base is
 never `rsp` or the frame pointer. `0F 18` is in the table with the digit 1, a memory operand and no prefix; like every other operand, that one is never relative to `rip`.
 
+**Integer vectors** (`X64_FACTS`). `vpmovsxbw` is in the table with a memory operand, `L = 1` and `W = 0` only; `vpaddd` of both widths; `vpmaddwd`, `vcvttps2dq` (`0F 5B` with `F3`:
+with `66` the same opcode rounds instead, and that one is not in the table) and `vpslld` by an immediate (`0F 72 /6`) with `L = 1`; `vpshufd` with registers and `L = 0`. `vpslld` is the one
+instruction with a digit whose destination is `vvvv`, and it counts there for the nonvolatile `xmm6`–`xmm15`.
+
 **Control flow** (`cfi.call_graph`; `cert_body`, `cert_call`, `cert_graph`). A branch stays in its function and reaches the first byte of an
 instruction that is not part of the prologue, of the epilogue behind its first instruction, or of one of the fixed
 sequences here. A call goes to the first byte of a function, on a 64-byte line, or to the gate. Between the functions there are
@@ -391,7 +411,7 @@ same for both systems. `ir_root` is the one of Stage 0, for units with capabilit
 | 2 | A source file cannot be read or changes during the compilation, or an empty / overlong path |
 | 3 | Import error: bad path, cycle, more than 32 levels or 64 files, a directive not allowed in an imported file |
 | 4 | Lexical or syntax error |
-| 5 | Semantic error: names, scopes, types, literal ranges, arity, region lengths, results, capabilities (any, in a library), more than seven parameters, an `f32` / `f64` result of an executable, a decimal literal that overflows or is rounded to 0, a `proof.align` of something else than a region and a power of two, `align=32` or `store.vec_nt` without `proof.align` 32, a region of `M*N` or `N+k` elements whose factors or `N` are not `u64` parameters, a `csr_ptr` or `index` region that is written, not sealed, or whose domain is not there, a `gather` whose indices are no load from the sealed `index` region of its source, recursion or call depth over 16 |
+| 5 | Semantic error: names, scopes, types, literal ranges, arity, region lengths, results, capabilities (any, in a library), more than seven parameters, an `f32` / `f64` result of an executable, a decimal literal that overflows or is rounded to 0, a `proof.align` of something else than a region and a power of two, `align=32` or `store.vec_nt` without `proof.align` 32, a region whose extent is a product or a sum of names that are not `u64` parameters, a `csr_ptr` or `index` region that is written, not sealed, or whose domain is not there, a `gather` whose indices are no load from the sealed `index` region of its source, recursion or call depth over 16 |
 | 6 | Construct outside the Stage 1 subset |
 | 7 | Capacity: about 440 KiB per source file (less the spellings of all symbols), 448 KiB of code and tables, 512 KiB of image, 600 000 bytes of code as estimated before optimization, 511 functions, 7168 distinct symbols, 254 tokens per line, 256 KiB of tables, 6 structs of 16 fields; per function 480 slots, 2038 IR nodes, 1022 labels (a `switch` case is one or two nodes and a label or two), 512 virtual registers, 62 nested blocks, 3840 bytes of frame; a loop of a `bounded_reassoc` unit whose sums have to be split and whose copies do not fit |
 | 8 | The certifier refuses the code: a hazard, a frame, a branch or call, recursion, depth over 16 or more than 4096 bytes of stack in the machine code, the gate, a `vmovntps` without `sfence` in front of the epilogue; or the code generator contradicts itself about `r10` or `xmm5` |

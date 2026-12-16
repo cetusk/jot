@@ -7,13 +7,13 @@
 #   2. jotc1 compiles stage1/jotc.jots -> jotc2, jotc2 compiles it       -> jotc3; SHA-256(jotc2) == SHA-256(jotc3)
 #   3. jotc2 and jotc3 emit the Windows pe-exe of jotc: the same bytes; under WSL that jotc2.exe also runs as a Windows
 #      process and must reproduce both images byte for byte
-#   4. jotc2 and jotc3 compile the thirteen pure units (scalar, f32 / f64, AVX2) and the six kernels (kernels/) to shared
+#   4. jotc2 and jotc3 compile the thirteen pure units (scalar, f32 / f64, AVX2) and the eleven kernels (kernels/) to shared
 #      libraries, .dll and .so each: the same bytes, also from the Windows process; the format follows from the output name;
 #      a unit with capabilities is refused (error 5)
 #   5. jotc2 compiles the CLI examples: stdout, written files, file modes and exit codes equal those of the executables
 #      Stage 0 builds from the same sources
 #   6. self-certification: jotc2, jotc3 and the Windows process run `--verify` on stage1/jotc.jots, the thirteen pure units,
-#      the six kernels, the CLI examples and examples/spmv_csr_f32: one VERIFIED line, the same cert and ir_root everywhere, the ir_root of
+#      the eleven kernels, the CLI examples and examples/spmv_csr_f32: one VERIFIED line, the same cert and ir_root everywhere, the ir_root of
 #      `jot verify` (Stage 0), and no file written; a source that does not compile is an error with the same exit code
 #
 # Everything is written to a private temporary directory that is deleted on exit; Stage 0 runs with --no-cache, so it leaves no
@@ -72,8 +72,9 @@ units=(examples/binary_search_u64 examples/fnv1a_hash_u8 stdlib/vec_push_filter_
     examples/clamp_sum_f32 stdlib/str_utf8_search)
 dense=(kernels/gemm_f32 kernels/gemv_f32 kernels/triad_nt_f32)
 sparse=(kernels/spmv_csr_f32 kernels/fft_radix4_f32 kernels/stencil_heat2d_f32)
-[[ -d kernels ]] || { dense=(); sparse=(); echo "[stage1]   kernels skipped: this tree has no kernels directory"; }
-kernels=("${dense[@]}" "${sparse[@]}")
+ai=(kernels/q8_gemv_f32 kernels/q8_gemm_f32 kernels/rmsnorm_f32 kernels/softmax_f32 kernels/flash_attn_tile_f32)
+[[ -d kernels ]] || { dense=(); sparse=(); ai=(); echo "[stage1]   kernels skipped: this tree has no kernels directory"; }
+kernels=("${dense[@]}" "${sparse[@]}" "${ai[@]}")
 libs=("${units[@]}" "${kernels[@]}")
 [[ "${windows}" == identical ]] && (cd "${ROOT}" && cp --parents "${libs[@]/%/.jots}" "${TMP}")
 for u in "${libs[@]}"; do
@@ -167,4 +168,4 @@ for n in 2 3; do
 done
 [[ ! -e "${ROOT}/--verify" && ! -e "${TMP}/--verify" ]] || fail "--verify wrote a file"
 
-echo "[stage1] OK: elf-exe fixed point $(sha "${TMP}/jotc2"); pe-exe $(sha "${TMP}/jotc2.exe"); Windows re-run ${windows}; ${#units[@]} units as .dll and .so; 4/4 examples, ${runs} runs; ${#sources[@]} sources certified; Phase 3.1: ${#dense[@]} kernels as .dll and .so, certified; Phase 3.2: ${#sparse[@]} kernels as .dll and .so, certified; ${#kernels[@]} kernels in all"
+echo "[stage1] OK: elf-exe fixed point $(sha "${TMP}/jotc2"); pe-exe $(sha "${TMP}/jotc2.exe"); Windows re-run ${windows}; ${#units[@]} units as .dll and .so; 4/4 examples, ${runs} runs; ${#sources[@]} sources certified; Phase 3.1: ${#dense[@]} kernels as .dll and .so, certified; Phase 3.2: ${#sparse[@]} kernels as .dll and .so, certified; Phase 3.3: ${#ai[@]} kernels as .dll and .so, certified; ${#kernels[@]} kernels in all"
