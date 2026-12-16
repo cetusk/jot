@@ -2747,8 +2747,229 @@
   %ret:u64 = select.scalar(%good_7, %put__2, %k0)
   wave.return(%ret)
 }
+@fn same_value(Work:region_mut<u64, 65536>, a:u64, b:u64) -> bool {
+  proof.stack_bound(320)
+  %t1:bool = cmp.eq(a, b)
+  %t2:bool = call.direct(is_const, Work, a)
+  %t3:bool = call.direct(is_const, Work, b)
+  %t4:bool = bit.and(%t2, %t3)
+  %t5:u64 = call.direct(ny, Work, a)
+  %t6:u64 = call.direct(ny, Work, b)
+  %t7:bool = cmp.eq(%t5, %t6)
+  %t8:bool = bit.and(%t4, %t7)
+  %ret:bool = bit.or(%t1, %t8)
+  wave.return(%ret)
+}
+@fn inner_if(Work:region_mut<u64, 65536>, loop:u64, ifn:u64) -> u64 {
+  proof.stack_bound(448)
+  %x:u64 = call.direct(nx, Work, loop)
+  %i:u64 = call.direct(fa, %x)
+  %is1:bool = const.bool(true)
+  wave.while iter(%go = %is1, %id = ifn) -> (%go_end, %id_2) {
+    proof.terminates(max_steps = 1048576)
+    wave.cond(%go)
+    %t1:u64 = call.direct(nl, Work, %id)
+    %id_1:u64 = bit.and(%t1, 4095)
+    %y:u64 = call.direct(nx, Work, %id_1)
+    %t2:u64 = bit.and(%y, 255)
+    %t3:bool = cmp.eq(%t2, 20)
+    %t4:u64 = call.direct(fb, %y)
+    %t5:bool = cmp.eq(%t4, %i)
+    %t6:bool = bit.and(%t3, %t5)
+    %t7:u64 = call.direct(ny, Work, %id_1)
+    %t8:u64 = bit.and(%t7, 4294967295)
+    %t9:bool = cmp.eq(%t8, 0)
+    %t10:bool = bit.and(%t6, %t9)
+    %t11:u64 = call.direct(fa, %y)
+    %t12:u64 = call.direct(op_at, Work, %t11)
+    %t13:bool = cmp.eq(%t12, 2)
+    %near:bool = bit.and(%t10, %t13)
+    %t14:bool = call.direct(pure_op, %t2)
+    %t15:u64 = call.direct(fb, %x)
+    %t16:bool = call.direct(within, Work, %t15, %t11)
+    %t17:bool = bit.and(%near, %t16)
+    %go_1:bool = bit.or(%t14, %t17)
+    wave.yield(%go_1, %id_1)
+  }
+  %t18:u64 = call.direct(op_at, Work, %id_2)
+  %t19:bool = cmp.eq(%t18, 34)
+  %k0:u64 = const.u64(0)
+  %ret:u64 = select.scalar(%t19, %id_2, %k0)
+  wave.return(%ret)
+}
+@fn result_of(Work:region_mut<u64, 65536>, id:u64, end:u64) -> u64 {
+  proof.stack_bound(320)
+  %t1:u64 = call.direct(op_at, Work, id)
+  %c:bool = cmp.eq(%t1, 27)
+  wave.if (%c) -> (%r_1:u64) {
+    %v:u64 = call.direct(ny, Work, id)
+    %t2:u64 = call.direct(op_at, Work, %v)
+    %t3:bool = cmp.eq(%t2, 26)
+    %t4:u64 = call.direct(ny, Work, %v)
+    %t5:bool = cmp.eq(%t4, end)
+    %t6:bool = bit.and(%t3, %t5)
+    %k0:u64 = const.u64(0)
+    %r:u64 = select.scalar(%t6, %v, %k0)
+    wave.yield(%r)
+  }
+  wave.else {
+    %k0_1:u64 = const.u64(0)
+    wave.yield(%k0_1)
+  }
+  wave.return(%r_1)
+}
+@fn yields_same(Work:region_mut<u64, 65536>, inner:u64, els:u64, end:u64) -> bool {
+  proof.stack_bound(448)
+  %t1:u64 = call.direct(ny, Work, inner)
+  %mid:u64 = bit.and(%t1, 4095)
+  %t2:u64 = call.direct(ny, Work, inner)
+  %t3:u64 = bit.shr(%t2, 12)
+  %out:u64 = bit.and(%t3, 4095)
+  %good:bool = cmp.ne(%mid, 0)
+  %t4:u64 = call.direct(nl, Work, %mid)
+  %t5:u64 = bit.and(%t4, 4095)
+  %id:u64 = select.scalar(%good, %t5, end)
+  wave.while iter(%good_1 = %good, %id_1 = %id) -> (%good_5, %id_end) {
+    proof.terminates(max_steps = 1048576)
+    %t6:bool = cmp.ne(%id_1, end)
+    %go:bool = bit.and(%t6, %good_1)
+    wave.cond(%go)
+    %t7:u64 = call.direct(op_at, Work, %id_1)
+    %t8:bool = cmp.eq(%t7, 27)
+    %t9:bool = cmp.eq(%id_1, %out)
+    %t10:bool = bit.or(%t8, %t9)
+    %t11:bool = cmp.eq(%id_1, els)
+    %good_2:bool = bit.or(%t10, %t11)
+    %v:u64 = call.direct(result_of, Work, %id_1, end)
+    %c:bool = cmp.ne(%v, 0)
+    wave.if (%c) -> (%good_4:bool) {
+      %t12:u64 = call.direct(nx, Work, %id_1)
+      %a:u64 = call.direct(fa, %t12)
+      %t13:u64 = call.direct(op_at, Work, %a)
+      %t14:bool = cmp.eq(%t13, 26)
+      %t15:u64 = call.direct(ny, Work, %a)
+      %t16:bool = cmp.eq(%t15, %out)
+      %c_1:bool = bit.and(%t14, %t16)
+      wave.if (%c_1) -> (%a_2:u64) {
+        %a_1:u64 = call.direct(copy_source, Work, %mid, %out, %a)
+        wave.yield(%a_1)
+      }
+      wave.else {
+        wave.yield(%a)
+      }
+      %t17:u64 = call.direct(copy_source, Work, els, end, %v)
+      %good_3:bool = call.direct(same_value, Work, %a_2, %t17)
+      wave.yield(%good_3)
+    }
+    wave.else {
+      wave.yield(%good_2)
+    }
+    %t18:u64 = call.direct(nl, Work, %id_1)
+    %id_2:u64 = bit.and(%t18, 4095)
+    wave.yield(%good_4, %id_2)
+  }
+  wave.return(%good_5)
+}
+@fn append_merge(Work:region_mut<u64, 65536>, loop:u64, ifn:u64) -> void {
+  proof.stack_bound(704)
+  %inner:u64 = call.direct(inner_if, Work, loop, ifn)
+  %t1:u64 = call.direct(ny, Work, ifn)
+  %els:u64 = bit.and(%t1, 4095)
+  %t2:bool = cmp.ne(%inner, 0)
+  %t3:bool = cmp.ne(%els, 0)
+  %good:bool = bit.and(%t2, %t3)
+  wave.if (%good) -> (%good_2:bool) {
+    %t4:u64 = call.direct(ny, Work, ifn)
+    %t5:u64 = bit.shr(%t4, 12)
+    %t6:u64 = bit.and(%t5, 4095)
+    %good_1:bool = call.direct(yields_same, Work, %inner, %els, %t6)
+    wave.yield(%good_1)
+  }
+  wave.else {
+    wave.yield(%good)
+  }
+  wave.if (%good_2) {
+    %t7:u64 = call.direct(ny, Work, %inner)
+    %mid:u64 = bit.and(%t7, 4095)
+    %t8:u64 = call.direct(ny, Work, %inner)
+    %t9:u64 = bit.shr(%t8, 12)
+    %out:u64 = bit.and(%t9, 4095)
+    %t10:u64 = call.direct(nl, Work, %out)
+    %id:u64 = bit.and(%t10, 4095)
+    wave.while iter(%id_1 = %id) -> (%id_end) {
+      proof.terminates(max_steps = 1048576)
+      %go:bool = cmp.ne(%id_1, %els)
+      wave.cond(%go)
+      %t11:u64 = call.direct(nx, Work, %id_1)
+      %a:u64 = call.direct(fa, %t11)
+      %t12:u64 = call.direct(op_at, Work, %a)
+      %t13:bool = cmp.eq(%t12, 26)
+      %t14:u64 = call.direct(ny, Work, %a)
+      %t15:bool = cmp.eq(%t14, %out)
+      %c:bool = bit.and(%t13, %t15)
+      wave.if (%c) {
+        %t16:u64 = call.direct(copy_source, Work, %inner, %mid, %a)
+        %t17:u64 = bit.shl(%t16, 16)
+        %t18:u64 = bit.or(27, %t17)
+        call.direct(set_x, Work, %id_1, %t18)
+      }
+      %t19:u64 = call.direct(nl, Work, %id_1)
+      %id_2:u64 = bit.and(%t19, 4095)
+      wave.yield(%id_2)
+    }
+    store.scalar(Work, 145, ifn)
+    %t20:u64 = call.direct(nl, Work, ifn)
+    %id_3:u64 = bit.and(%t20, 4095)
+    %is1:bool = const.bool(true)
+    wave.while iter(%early = %is1, %id_4 = %id_3) -> (%early_end, %id_end_1) {
+      proof.terminates(max_steps = 1048576)
+      %go_1:bool = cmp.ne(%id_4, %els)
+      wave.cond(%go_1)
+      %t21:u64 = call.direct(nl, Work, %id_4)
+      %next:u64 = bit.and(%t21, 4095)
+      %t22:bool = cmp.ne(%id_4, %inner)
+      %early_1:bool = bit.and(%early, %t22)
+      %t23:bool = cmp.eq(%id_4, %inner)
+      %t24:bool = bit.or(%early_1, %t23)
+      %t25:bool = cmp.eq(%id_4, %mid)
+      %t26:bool = bit.or(%t24, %t25)
+      %t27:bool = cmp.eq(%id_4, %out)
+      %t28:bool = bit.or(%t26, %t27)
+      %t29:u64 = call.direct(result_of, Work, %id_4, %out)
+      %t30:bool = cmp.ne(%t29, 0)
+      %c_1:bool = bit.or(%t28, %t30)
+      wave.if (%c_1) {
+        call.direct(ir_unlink, Work, %id_4)
+      }
+      wave.if (%early_1) {
+        call.direct(ir_link, Work, %id_4)
+      }
+      wave.yield(%early_1, %next)
+    }
+    %t31:u64 = call.direct(depth_at, Work, loop)
+    %v:u64 = iadd(%t31, 1)
+    store.scalar(Work, 148, %v)
+    %t32:u64 = call.direct(nx, Work, ifn)
+    %t33:u64 = call.direct(fa, %t32)
+    %t34:u64 = bit.shl(%t33, 16)
+    %t35:u64 = bit.or(6, %t34)
+    %t36:u64 = call.direct(nx, Work, %inner)
+    %t37:u64 = call.direct(fa, %t36)
+    %t38:u64 = bit.shl(%t37, 28)
+    %t39:u64 = bit.or(%t35, %t38)
+    %k0:u64 = const.u64(0)
+    %both:u64 = call.direct(ir_ctl, Work, %t39, %k0)
+    %t40:u64 = bit.shl(%both, 16)
+    %t41:u64 = bit.or(34, %t40)
+    call.direct(set_x, Work, ifn, %t41)
+    %v_1:u64 = call.direct(depth_at, Work, loop)
+    store.scalar(Work, 148, %v_1)
+    store.scalar(Work, 145, 1)
+  }
+  wave.return_void
+}
 @fn append_shape(Work:region_mut<u64, 65536>, Out:region_mut<u64, 65536>, loop:u64) -> u64 {
-  proof.stack_bound(576)
+  proof.stack_bound(832)
   %info:u64 = call.direct(ny, Work, loop)
   %t1:u64 = bit.shr(%info, 40)
   %end:u64 = bit.and(%t1, 4095)
@@ -2791,6 +3012,7 @@
   %t26:bool = cmp.lt(%t25, 1500)
   %c:bool = bit.and(%t24, %t26)
   wave.if (%c) -> (%r_3:u64) {
+    call.direct(append_merge, Work, loop, %ifn_3)
     %store:u64 = call.direct(append_arm, Work, loop, %ifn_3)
     %c_1:bool = cmp.ne(%store, 0)
     wave.if (%c_1) -> (%r_2:u64) {

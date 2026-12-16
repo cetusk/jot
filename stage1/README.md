@@ -110,8 +110,9 @@ virtual register, loop depth, the number of bits the value can need, and its blo
    than 480 values want a register (`cg_trim`; `unroll(U)` never makes a function too big, but sums that were split stay
    split), the counter of a vector loop gives way to pointers (`cg_cursors`, below), comparisons that only branches and
    selects read stay in the flags (`cg_fuse`), and constants that no immediate can hold get a register in front of the
-   outermost loop without calls (`keep_const`). A load that one floating-point operation or one 64-bit comparison reads
-   becomes its memory operand, unless something in between can write memory (`load_fuse`, `cg_memory`). `c ? b + 1 : b` with
+   outermost loop without calls (`keep_const`). If no register is left for one that takes a `movabs`, it gets a place in the
+   frame there and is a memory operand in the loop (`in_frame`), like some of the multipliers of `hashmap_u64`.
+   A load that one floating-point operation or one 64-bit comparison reads becomes its memory operand, unless something in between can write memory (`load_fuse`, `cg_memory`). `c ? b + 1 : b` with
    an unsigned comparison is `adc b, 0` or `sbb b, -1` (`cg_carry`), and `x >> k == c` compares `x - (c << k)` with `1 << k`
    when nothing else reads the shift (`cg_ranges`). Exits of `wave.while` loops skip tests they have made (`cg_threads`, below).
 4. One backward walk computes liveness and interference (`cg_live`; a use weighs 2 to 4, by what it costs in memory, times 8
@@ -160,6 +161,11 @@ for i = 0 to n { if (len < limit) { Out[len] = v; len = len + keep(i) } }
 `%len < %limit` stays a branch, which is taken until the space is used up, so nothing is stored at or behind `%limit`, not even
 for a limit of 0. A rejected element is stored only at the place of the next kept one, and there is a next one, because the last
 iteration keeps its element: the memory afterwards is the same as without the change, the free space included (Suites 24 and 35 compare it).
+
+Nested tests are the same loop. `append_merge` first turns `if (a) { if (b) { S } else { Y } } else { Y }`, where `Y` only yields
+values and both yield the same ones, into `if (a and b) { S } else { Y }`, whichever of the two is `keep`. What stands between the
+two `if`s is then computed in every iteration, so it has to be pure, or a load at `%i` from a region that is as long as the loop.
+
 The conditions: the entry, not an `@fn`; a counter from 0 in steps of 1; nothing in the body with an effect except this one
 store; `keep` one comparison that depends on no loop variable but the counter; a `%limit` that does not change in the loop and is at most the length of `Out` (its
 extent, or the smaller one of that and another value, `capped`); every load of the body from a region that `req region.disjoint`
@@ -312,8 +318,10 @@ through that epilogue; if any instruction of the function has `L = 1`, `vzeroupp
 **Control flow** (`cfi.call_graph`; `cert_body`, `cert_call`, `cert_graph`). A branch stays in its function and reaches the first byte of an
 instruction that is not part of the prologue, of the epilogue behind its first instruction, or of one of the fixed
 sequences here. A call goes to the first byte of a function, on a 64-byte line, or to the gate. Between the functions there are
-only `nop`s. A depth-first search with three colors over the calls in the machine code finds cycles, the depth (the entry
-has 0, at most 16) and the deepest stack use (frames, return addresses and 48 bytes for the gate, at most 4096 bytes).
+only `nop`s. A depth-first search with three colors over the calls in the machine code finds cycles and, for every function,
+the depth of the calls below it (at most 16) and the deepest stack use from it on (frames, return addresses and 48 bytes for
+the gate, at most 4096 bytes). Both limits hold for every function of the unit, also for an `@fn` that nothing calls; `<D>` and
+`<S>` are those of the entry.
 
 **Capabilities** (`cap.gate_verify`; `cert_gate`, `cert_call`). A unit without capabilities has no gate and no call of one. Otherwise the
 24 bytes of `__jot_cap_gate`, its slot still 0, are the first span behind the runtime, where Suite 34 expects it, and not

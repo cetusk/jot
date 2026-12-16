@@ -2958,8 +2958,30 @@
   }
   wave.return(%r_2)
 }
-@fn cg_place(Work:region_mut<u64, 65536>, Out:region_mut<u64, 65536>) -> void {
+@fn in_frame(Work:region_mut<u64, 65536>, id:u64) -> bool {
   proof.stack_bound(320)
+  %op:u64 = call.direct(op_at, Work, id)
+  %k:u64 = call.direct(ny, Work, id)
+  %t1:u64 = call.direct(nl, Work, id)
+  %t2:u64 = bit.and(%t1, 4095)
+  %after:u64 = call.direct(op_at, Work, %t2)
+  %t3:bool = cmp.ne(%op, 42)
+  %t4:bool = cmp.lt(%k, 4294967296)
+  %t5:bool = call.direct(fit32, %k)
+  %t6:bool = bit.or(%t4, %t5)
+  %t7:bool = cmp.eq(%after, 20)
+  %t8:bool = bit.or(%t6, %t7)
+  %t9:bool = cmp.eq(%after, 22)
+  %t10:bool = bit.or(%t8, %t9)
+  %t11:u64 = isub(%after, 67)
+  %t12:bool = cmp.lt(%t11, 2)
+  %t13:bool = bit.or(%t10, %t12)
+  %t14:bool = bit.xor(%t13, 1)
+  %ret:bool = bit.or(%t3, %t14)
+  wave.return(%ret)
+}
+@fn cg_place(Work:region_mut<u64, 65536>, Out:region_mut<u64, 65536>) -> void {
+  proof.stack_bound(448)
   wave.for %k = 0 to 4 step 1 unroll(1) {
     proof.terminates(steps = 4)
     proof.affine_bounds(%k < 4)
@@ -2989,47 +3011,46 @@
       %t9:u64 = bit.shr(%t8, 12)
       %c_1:u64 = bit.and(%t9, 4095)
       %t10:bool = cmp.eq(%c_1, 4095)
-      %t11:u64 = call.direct(op_at, Work, %id)
-      %t12:bool = cmp.ne(%t11, 42)
-      %c_2:bool = bit.and(%t10, %t12)
+      %t11:bool = call.direct(in_frame, Work, %id)
+      %c_2:bool = bit.and(%t10, %t11)
       wave.if (%c_2) -> (%c_4:u64) {
-        %t13:u64 = call.direct(pick_slot, Work, Out, %r)
-        %c_3:u64 = iadd(%t13, 17)
-        %t14:u64 = call.direct(ld, Out, %t4)
+        %t12:u64 = call.direct(pick_slot, Work, Out, %r)
+        %c_3:u64 = iadd(%t12, 17)
+        %t13:u64 = call.direct(ld, Out, %t4)
         %k01:u64 = const.u64(18446744073692778495)
-        %t15:u64 = bit.and(%t14, %k01)
-        %t16:u64 = bit.shl(%c_3, 12)
-        %v_1:u64 = bit.or(%t15, %t16)
+        %t14:u64 = bit.and(%t13, %k01)
+        %t15:u64 = bit.shl(%c_3, 12)
+        %v_1:u64 = bit.or(%t14, %t15)
         call.direct(st, Out, %t4, %v_1)
         wave.yield(%c_3)
       }
       wave.else {
         wave.yield(%c_1)
       }
-      %t17:bool = cmp.eq(%c_4, 4095)
+      %t16:bool = cmp.eq(%c_4, 4095)
       %k0_1:u64 = const.u64(0)
-      %c_5:u64 = select.scalar(%t17, %k0_1, %c_4)
-      %t18:u64 = iadd(%at_1, 1)
-      %top:u64 = call.direct(ld, Work, %t18)
-      %t19:u64 = call.direct(ld, Work, %at_1)
-      %t20:u64 = isub(%c_5, 1)
-      %t21:bool = cmp.lt(%t20, 16)
+      %c_5:u64 = select.scalar(%t16, %k0_1, %c_4)
+      %t17:u64 = iadd(%at_1, 1)
+      %top:u64 = call.direct(ld, Work, %t17)
+      %t18:u64 = call.direct(ld, Work, %at_1)
+      %t19:u64 = isub(%c_5, 1)
+      %t20:bool = cmp.lt(%t19, 16)
       %k1:u64 = const.u64(1)
-      %t22:u64 = bit.shl(%k1, %t20)
-      %t23:u64 = select.scalar(%t21, %t22, %k0_1)
-      %v_2:u64 = bit.or(%t19, %t23)
+      %t21:u64 = bit.shl(%k1, %t19)
+      %t22:u64 = select.scalar(%t20, %t21, %k0_1)
+      %v_2:u64 = bit.or(%t18, %t22)
       call.direct(st, Work, %at_1, %v_2)
-      %t24:bool = cmp.gt(%c_5, 16)
-      %t25:u64 = isub(%c_5, 16)
-      %t26:bool = cmp.gt(%t25, %top)
-      %t27:bool = bit.and(%t24, %t26)
-      %v_3:u64 = select.scalar(%t27, %t25, %top)
-      call.direct(st, Work, %t18, %v_3)
+      %t23:bool = cmp.gt(%c_5, 16)
+      %t24:u64 = isub(%c_5, 16)
+      %t25:bool = cmp.gt(%t24, %top)
+      %t26:bool = bit.and(%t23, %t25)
+      %v_3:u64 = select.scalar(%t26, %t24, %top)
+      call.direct(st, Work, %t17, %v_3)
       %k02:u64 = const.u64(18446744005006852095)
-      %t28:u64 = bit.and(%a, %k02)
-      %t29:u64 = bit.shl(%c_5, 24)
-      %t30:u64 = bit.or(%t28, %t29)
-      call.direct(set_a, Work, %id, %t30)
+      %t27:u64 = bit.and(%a, %k02)
+      %t28:u64 = bit.shl(%c_5, 24)
+      %t29:u64 = bit.or(%t27, %t28)
+      call.direct(set_a, Work, %id, %t29)
     }
     %id_1:u64 = iadd(%id, 1)
     wave.yield(%id_1)
@@ -7012,71 +7033,86 @@
         wave.else {
           %c_4:bool = cmp.eq(%op, 42)
           wave.if (%c_4) {
-            %c_5:bool = bit.xor(%lost, 1)
+            %t2:u64 = call.direct(loc_of, Work, id)
+            %c_5:bool = cmp.lt(%t2, 16)
             wave.if (%c_5) {
-              %t2:u64 = call.direct(ny, Work, id)
-              call.direct(e_imm, Work, Out, %d, %t2)
+              %t3:u64 = call.direct(ny, Work, id)
+              call.direct(e_imm, Work, Out, %d, %t3)
+            }
+            wave.else {
+              %c_6:bool = bit.xor(%lost, 1)
+              wave.if (%c_6) {
+                %k11:u64 = const.u64(11)
+                %t4:u64 = call.direct(ny, Work, id)
+                call.direct(e_imm, Work, Out, %k11, %t4)
+                %t5:u64 = call.direct(vreg_at, Work, id)
+                %t6:u64 = isub(%t5, 17)
+                call.direct(e_slot, Work, %t6)
+                %k01:u64 = const.u64(185663625)
+                %k16:u64 = const.u64(16)
+                call.direct(e_op, Work, Out, %k01, %k16)
+              }
             }
           }
           wave.else {
-            %t3:u64 = isub(%op, 3)
-            %c_6:bool = cmp.lt(%t3, 6)
-            wave.if (%c_6) {
+            %t7:u64 = isub(%op, 3)
+            %c_7:bool = cmp.lt(%t7, 6)
+            wave.if (%c_7) {
               call.direct(e_arith, Work, Out, id)
             }
             wave.else {
-              %t4:u64 = isub(%op, 9)
-              %c_7:bool = cmp.lt(%t4, 3)
-              wave.if (%c_7) {
+              %t8:u64 = isub(%op, 9)
+              %c_8:bool = cmp.lt(%t8, 3)
+              wave.if (%c_8) {
                 call.direct(e_shift, Work, Out, id)
               }
               wave.else {
-                %c_8:bool = cmp.eq(%op, 16)
-                wave.if (%c_8) {
+                %c_9:bool = cmp.eq(%op, 16)
+                wave.if (%c_9) {
                   call.direct(e_compare, Work, Out, id)
                 }
                 wave.else {
-                  %c_9:bool = cmp.eq(%op, 17)
-                  wave.if (%c_9) {
+                  %c_10:bool = cmp.eq(%op, 17)
+                  wave.if (%c_10) {
                     call.direct(e_select, Work, Out, id)
                   }
                   wave.else {
-                    %c_10:bool = cmp.eq(%op, 20)
-                    wave.if (%c_10) {
+                    %c_11:bool = cmp.eq(%op, 20)
+                    wave.if (%c_11) {
                       call.direct(e_load, Work, Out, id)
                     }
                     wave.else {
-                      %c_11:bool = cmp.eq(%op, 21)
-                      wave.if (%c_11) {
+                      %c_12:bool = cmp.eq(%op, 21)
+                      wave.if (%c_12) {
                         call.direct(e_table, Work, Out, id)
                       }
                       wave.else {
-                        %t5:u64 = isub(%op, 18)
-                        %c_12:bool = cmp.lt(%t5, 2)
-                        wave.if (%c_12) {
+                        %t9:u64 = isub(%op, 18)
+                        %c_13:bool = cmp.lt(%t9, 2)
+                        wave.if (%c_13) {
                           call.direct(e_divide, Work, Out, id)
                         }
                         wave.else {
-                          %t6:u64 = call.direct(fa, %x)
-                          %k11:u64 = const.u64(11)
-                          %s:u64 = call.direct(rm_of, Work, Out, %t6, %k11)
-                          %t7:u64 = bit.shr(%x, 8)
-                          %t8:u64 = bit.and(%t7, 15)
-                          %t9:u32 = const.load<u32>(X64_LOAD, %t8)
-                          %f:u64 = cast.zext<u64>(%t9)
-                          %t10:bool = cmp.ne(%op, 12)
-                          %t11:bool = cmp.eq(%op, 13)
+                          %t10:u64 = call.direct(fa, %x)
+                          %k11_1:u64 = const.u64(11)
+                          %s:u64 = call.direct(rm_of, Work, Out, %t10, %k11_1)
+                          %t11:u64 = bit.shr(%x, 8)
+                          %t12:u64 = bit.and(%t11, 15)
+                          %t13:u32 = const.load<u32>(X64_LOAD, %t12)
+                          %f:u64 = cast.zext<u64>(%t13)
+                          %t14:bool = cmp.ne(%op, 12)
+                          %t15:bool = cmp.eq(%op, 13)
                           %k48143:u64 = const.u64(48143)
-                          %t12:bool = cmp.eq(%op, 14)
+                          %t16:bool = cmp.eq(%op, 14)
                           %k48399:u64 = const.u64(48399)
                           %k47119:u64 = const.u64(47119)
-                          %t13:u64 = select.scalar(%t12, %k48399, %k47119)
-                          %t14:u64 = select.scalar(%t11, %k48143, %t13)
-                          %t15:u64 = bit.or(3276800, %t14)
-                          %f_1:u64 = select.scalar(%t10, %t15, %f)
-                          %t16:u64 = bit.shl(%d, 24)
-                          %t17:u64 = bit.or(%f_1, %t16)
-                          call.direct(e_op, Work, Out, %t17, %s)
+                          %t17:u64 = select.scalar(%t16, %k48399, %k47119)
+                          %t18:u64 = select.scalar(%t15, %k48143, %t17)
+                          %t19:u64 = bit.or(3276800, %t18)
+                          %f_1:u64 = select.scalar(%t14, %t19, %f)
+                          %t20:u64 = bit.shl(%d, 24)
+                          %t21:u64 = bit.or(%f_1, %t20)
+                          call.direct(e_op, Work, Out, %t21, %s)
                         }
                       }
                     }

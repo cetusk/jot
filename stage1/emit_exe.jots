@@ -2581,45 +2581,50 @@
 }
 @fn cert_graph(Work:region_mut<u64, 65536>) -> bool {
   proof.stack_bound(448)
+  %is1:bool = const.bool(true)
   %k0:u64 = const.u64(0)
-  wave.while iter(%f = %k0, %sp = %k0) -> (%f_end, %sp_end) {
+  wave.while iter(%f = %k0, %good = %is1, %sp = %k0) -> (%f_end, %good_4, %sp_end) {
     proof.terminates(max_steps = 1048576)
     %go:bool = cmp.lt(%f, 512)
     wave.cond(%go)
     %t1:u64 = bit.shl(%f, 3)
     %at:u64 = iadd(45058, %t1)
     %c:bool = cmp.ne(%sp, 0)
-    wave.if (%c) -> (%f_3:u64, %sp_3:u64) {
+    wave.if (%c) -> (%f_3:u64, %good_3:bool, %sp_3:u64) {
       %sp_1:u64 = call.direct(cert_visit, Work, %sp)
-      wave.yield(%f, %sp_1)
+      wave.yield(%f, %good, %sp_1)
     }
     wave.else {
       %t2:u64 = call.direct(ld, Work, %at)
       %c_1:bool = cmp.eq(%t2, 0)
-      wave.if (%c_1) -> (%f_2:u64, %sp_2:u64) {
+      wave.if (%c_1) -> (%f_2:u64, %good_2:bool, %sp_2:u64) {
         %k1:u64 = const.u64(1)
         call.direct(st, Work, %at, %k1)
         store.scalar(Work, 61568, %f)
-        wave.yield(%f, %k1)
+        wave.yield(%f, %good, %k1)
       }
       wave.else {
+        %t3:u64 = iadd(%at, 1)
+        %t4:u64 = call.direct(ld, Work, %t3)
+        %t5:bool = cmp.lt(%t4, 17)
+        %t6:bool = bit.and(%good, %t5)
+        %t7:u64 = isub(%at, 2)
+        %t8:u64 = call.direct(ld, Work, %t7)
+        %t9:u64 = isub(%at, 1)
+        %t10:u64 = call.direct(ld, Work, %t9)
+        %t11:u64 = iadd(%t8, %t10)
+        %t12:bool = cmp.lt(%t11, 4097)
+        %good_1:bool = bit.and(%t6, %t12)
         %f_1:u64 = iadd(%f, 1)
-        wave.yield(%f_1, %sp)
+        wave.yield(%f_1, %good_1, %sp)
       }
-      wave.yield(%f_2, %sp_2)
+      wave.yield(%f_2, %good_2, %sp_2)
     }
-    wave.yield(%f_3, %sp_3)
+    wave.yield(%f_3, %good_3, %sp_3)
   }
-  %t3:u64 = load.scalar<u64>(Work, 61461)
-  %t4:bool = cmp.eq(%t3, 0)
-  %t5:u64 = load.scalar<u64>(Work, 45059)
-  %t6:bool = cmp.lt(%t5, 17)
-  %t7:bool = bit.and(%t4, %t6)
-  %t8:u64 = load.scalar<u64>(Work, 45056)
-  %t9:u64 = load.scalar<u64>(Work, 45057)
-  %t10:u64 = iadd(%t8, %t9)
-  %t11:bool = cmp.lt(%t10, 4097)
-  %ret:bool = bit.and(%t7, %t11)
+  %t13:u64 = load.scalar<u64>(Work, 61461)
+  %t14:bool = cmp.eq(%t13, 0)
+  %ret:bool = bit.and(%t14, %good_4)
   wave.return(%ret)
 }
 @fn cert_gate(Work:region_mut<u64, 65536>, Out:region_mut<u64, 65536>) -> bool {

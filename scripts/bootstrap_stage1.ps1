@@ -16,7 +16,8 @@
 #      units and the CLI examples: one VERIFIED line, the same cert and ir_root everywhere, the ir_root of `jot verify`
 #      (Stage 0), and no file written; a source that does not compile is an error with the same exit code
 #
-# Everything is written to a private %TEMP% directory that is deleted on exit. Exit status 0: every check passed.
+# Everything is written to a private %TEMP% directory that is deleted on exit; Stage 0 runs with --no-cache, so it leaves no
+# .jot-cache in the repository. Exit status 0: every check passed.
 $ErrorActionPreference = 'Stop'
 
 $Root = Split-Path -Parent $PSScriptRoot
@@ -66,7 +67,7 @@ function Get-Verdict([string]$Compiler, [string]$Source) {
 }
 
 function Invoke-Stage0([string]$Source, [string]$Output) {
-    $r = Invoke-Exe $Jot @('build', $Source, '--format', 'pe-exe', '-o', $Output) $Root
+    $r = Invoke-Exe $Jot @('build', '--no-cache', $Source, '--format', 'pe-exe', '-o', $Output) $Root
     if ($r.ExitCode -ne 0) { Write-Host $r.Out; throw "[stage1] jot build $Source failed (exit $($r.ExitCode))" }
 }
 

@@ -16,7 +16,8 @@
 #      and the CLI examples: one VERIFIED line, the same cert and ir_root everywhere, the ir_root of `jot verify` (Stage 0),
 #      and no file written; a source that does not compile is an error with the same exit code
 #
-# Everything is written to a private temporary directory that is deleted on exit. Exit status 0: every check passed.
+# Everything is written to a private temporary directory that is deleted on exit; Stage 0 runs with --no-cache, so it leaves no
+# .jot-cache in the repository. Exit status 0: every check passed.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -39,7 +40,7 @@ compile() {  # compile <jotc> <input.jots> <output> <format>
     [[ "$(stat -c %a "$3")" == 755 ]] || fail "$3 is not mode 0755"
 }
 stage0() {  # stage0 <input.jots> <output>
-    "${JOT}" build "$1" --format elf-exe -o "$2" >"${TMP}/log" 2>&1 || { cat "${TMP}/log" >&2; fail "jot build $1"; }
+    "${JOT}" build --no-cache "$1" --format elf-exe -o "$2" >"${TMP}/log" 2>&1 || { cat "${TMP}/log" >&2; fail "jot build $1"; }
 }
 
 echo "[stage1] jot -> jotc1 (verify_ir + JOT-CERT + JOT-HYBRID, then elf-exe)"
