@@ -32,6 +32,7 @@ file that happens to hold the same bytes as a source is refused too.
 
 **Trust.** `jotc` does not verify programs: it checks names, lexical scopes, types, literal ranges, arity, region lengths of
 calls, block structure, capabilities, the form of `req proof.align(R, n)` and `uop.template(name)`, and the call graph, and
+it relies on two lines of the `@axiom`: `req proof.align(R, 32)` and `req region.disjoint(A, B)`. It also
 certifies the code it emits (below). Bounds proofs, borrows, contracts, termination arguments, the other lines of `@axiom` / `@topology` /
 `@silicon`, the parameter list of the `@wave` (the one of the `@axiom` counts) and canonical spelling and spacing are Stage 0's
 job. Run `jot verify <input.jots>` first. `jotc` itself
@@ -52,9 +53,9 @@ Canonical `.jots` has no comments, so this file documents the parts that are not
 | `lexer.jots` | `CHAR_CLASS`, `KEYWORDS`, tokens, symbol table (64-bit FNV-1a, a collision is an error) |
 | `imports.jots` | `@import` depth-first search, loading one file at a time, pass segments, output format |
 | `parser.jots` | Directives: grants, `@const` tables, `@type struct`, `@fn` signatures, entry regions and capacities, region extents (`extent_code`), `fp.mode`, `uop.template` |
-| `codegen_x64.jots` | Statement table (`OP_*`), statements to IR (`op_*`, `gen_*`), decimal literals (`big_*`), IR (`ir_*`), loop transformations (`loop_hoist`, `split_*`, `unroll_loop`) |
+| `codegen_x64.jots` | Statement table (`OP_*`), statements to IR (`op_*`, `gen_*`), decimal literals (`big_*`), IR (`ir_*`), loop transformations (`loop_hoist`, `append_*`, `split_*`, `unroll_*`) |
 | `sha256.jots` | SHA-256 for the sources, the IR root and the provenance record |
-| `runtime_x64.jots` | Machine code of `_start` and `__jot_cap_dispatch` for both systems, with fixups; and the back end: last passes over the IR and register allocation (`cg_*`, `live_*`, `color_*`), x86-64 and VEX encoder (`e_*`, `x_*`, `pm_*`) |
+| `runtime_x64.jots` | Machine code of `_start` and `__jot_cap_dispatch` for both systems, with fixups; and the back end: last passes over the IR and register allocation (`cg_*`, `cursor_*`, `thread_*`, `live_*`, `color_*`), x86-64 and VEX encoder (`e_*`, `x_*`, `pm_*`) |
 | `emit_exe.jots` | Linking, the certifier (`cert_*`, `tcb_certify`) and its vocabulary `X64_FACTS`, PE32+ / ELF64 executables and shared libraries, IR root, provenance record, status line |
 
 The tests pin these nine files and their order, so the back end shares a file with the runtime instead of having its own.
@@ -100,21 +101,29 @@ virtual register, loop depth, the number of bits the value can need, and its blo
    loop and branch that stores renews; a store provides the value of the next load from its address. `mem_fold` moves the
    constant part of an index into the displacement.
 2. At the end of a block, `if` arms that only compute a few values become `cmov` (`if_select`), invariant nodes leave loops
-   without calls (`loop_hoist`), and `unroll(U)` puts a loop of `U` copies of the body in front of the original one, which
+   without calls (`loop_hoist`), a loop that appends what it filters loses its unpredictable branch (`append_loop`, below),
+   and `unroll(U)` puts a loop of `U` copies of the body in front of the original one, which
    does the rest (`unroll_loop`). A body gets all its copies when they are fewer than 160 nodes or the function stays below
    512 nodes, otherwise `U` is halved until they fit (`for_close`); a body with calls or branches is not copied. `cond(if c { … y } else { false })` becomes two conditions (`split_cond`). A call of a
    straight-line function of up to 21 nodes is expanded in place (`cg_record`, `ir_inline`).
 3. At the end of the function, unused nodes are removed (`cg_uses`), unrolled loops are taken back, first to last, while more
    than 480 values want a register (`cg_trim`; `unroll(U)` never makes a function too big, but sums that were split stay
-   split), comparisons that only branches and selects read stay in
-   the flags (`cg_fuse`), and constants that no immediate can hold get a register in front of the outermost loop without
-   calls (`keep_const`). A load that one floating-point operation reads becomes its
-   memory operand, unless something in between can write memory (`load_fuse`).
-4. One backward walk computes liveness and interference (`cg_live`; a use weighs 8 per loop level), copies are coalesced
-   from the inside out (`cg_merge`), and the values are colored in order. A value that finds no free register takes one from
-   cheaper values or lives in the frame (`cg_color`). A call clobbers what its callee really uses. Both register classes go
+   split), the counter of a vector loop gives way to pointers (`cg_cursors`, below), comparisons that only branches and
+   selects read stay in the flags (`cg_fuse`), and constants that no immediate can hold get a register in front of the
+   outermost loop without calls (`keep_const`). A load that one floating-point operation or one 64-bit comparison reads
+   becomes its memory operand, unless something in between can write memory (`load_fuse`, `cg_memory`). `c ? b + 1 : b` with
+   an unsigned comparison is `adc b, 0` or `sbb b, -1` (`cg_carry`), and `x >> k == c` compares `x - (c << k)` with `1 << k`
+   when nothing else reads the shift (`cg_ranges`). Exits of `wave.while` loops skip tests they have made (`cg_threads`, below).
+4. One backward walk computes liveness and interference (`cg_live`; a use weighs 2 to 4, by what it costs in memory, times 8
+   for each of up to five loop levels), copies are coalesced from the inside out (`cg_merge`), and the values are colored in
+   order. A value that finds no free register takes one from cheaper values or lives in the frame. `cg_color` tries two orders
+   of cheapness, the weight and the weight per conflicting value, and keeps the better result; `r10` holds values too, unless
+   a value in the frame needs it as the second scratch register (`hand_free`; `hand` stops the compiler with error 8 should
+   the two ever disagree). A call clobbers what its callee really uses. Both register classes go
    through the same walk; only values of one class interfere.
-5. The encoder runs twice, first to measure the distances of the jumps, then to use the short forms. Moves at loop edges,
+5. The encoder runs twice, first to measure the distances of the jumps, then to use the short forms. Multiplications by 3, 5
+   or 9 times a power of two are `lea` and `shl`, and a test of a value against 0 is left out when the instruction in front
+   has set the zero flag by it (`zero_set`, `zero_kept`). Moves at loop edges,
    arms and calls are parallel (`pm_run`), with `r10` and `r11` as scratch registers, and `xmm4` and `xmm5` for the other class.
 
 | | Executables | Libraries |
@@ -130,6 +139,43 @@ A function has one `ret`, at its end. Its epilogue undoes the prologue step by s
 in all of them (`e_prologue`, `e_return`). `rsp` is a multiple of 16 at every call. Functions start on 64-byte lines, with `nop`s
 of the canonical forms (`e_nops`) in front. `udiv` / `urem` by anything but a constant power of two are always
 `test r, r; jz; xor edx, edx; div r` with the divisor in a register (`e_divide`); a divisor of 0 gives the fallback.
+
+### Loops
+
+**Append loops** (`append_shape`, `append_loop`). In
+
+```
+wave.for %i = 0 to %n step 1 iter(%len = ..) {  .. if (keep(i) and %len < %limit) { Out[%len] = v; %len + 1 } else { %len }  }
+```
+
+the branch on `keep` is as unpredictable as the data. Two changes remove it. A loop in front walks `%n` down to behind the last
+`%i` with `keep(%i)`; the dropped iterations would not change anything. Then the body stores whenever there is room, and `%len`
+advances by `keep`:
+
+```
+while n != 0 and not keep(n - 1) { n = n - 1 }
+for i = 0 to n { if (len < limit) { Out[len] = v; len = len + keep(i) } }
+```
+
+`%len < %limit` stays a branch, which is taken until the space is used up, so nothing is stored at or behind `%limit`, not even
+for a limit of 0. A rejected element is stored only at the place of the next kept one, and there is a next one, because the last
+iteration keeps its element: the memory afterwards is the same as without the change, the free space included (Suites 24 and 35 compare it).
+The conditions: the entry, not an `@fn`; a counter from 0 in steps of 1; nothing in the body with an effect except this one
+store; `keep` one comparison that depends on no loop variable but the counter; a `%limit` that does not change in the loop and is at most the length of `Out` (its
+extent, or the smaller one of that and another value, `capped`); every load of the body from a region that `req region.disjoint`
+separates from `Out`; everything else the arms yield either stays or is selected by `keep`.
+
+**Pointer cursors** (`cursor_loop`). A loop that uses its counter only to address vectors and floating-point values, four or more
+per region and scale on average and at most four of these pairs, gets one pointer per pair and a count of iterations: `[rX + 0]`, `[rX + 32]`, .., `add rX, 128`, `sub count, 1`,
+`jne`. Stores move behind the loads when those read neither what is stored in front of them nor a region that may overlap
+(`cursor_sink`), so `axpy_f32` does its four loads and `vfmadd231ps` with a memory operand first, then four `vmovaps`.
+
+**Exits that decide the next branch** (`cg_thread`). Behind a `wave.while` whose condition tests what it loaded there is often an `if`
+on the same tests (the probe loops of `hashmap_u64`). Up to four tests make 16 cases. A condition is the set of cases in which it holds,
+so the sets at each exit of the loop (`thread_exit`) show which arm follows, if the values in front of the `if` are the ones the loop
+computed last: the same operations on the same loop variables, and no store in between (`thread_twin`). Such an exit goes to
+its arm directly, behind a second copy of those values that the arm reads (`thread_needs`). The exit without tests, when
+`max_steps` is used up, takes the ordinary way.
 
 ### Floating point and vectors
 
@@ -164,7 +210,8 @@ refuses every other one with error 6.
 | 96, 112 | IR values of the operands; initial value and variable of the loop-carried values |
 | 128–133, 181–191 | Code generator, `xmm` class: 128 class of a parallel copy, 129 volatile, 130 lost in calls, 131 classes with spilled values, 132 saved by the function, 133 entry parameters with `proof.align`; 181 spilled, 182 used, 183 allocatable, 184–191 places of the parameters |
 | 134, 135 | SHA-256: bytes of the message that are hashed already; IR root: where the next 4 KiB of a line are complete |
-| 136 | `--verify` |
+| 136, 137 | `--verify`; `region.disjoint`: bit 8*a* + *b* for the entry parameters *a* and *b* |
+| 138–142 | Code generator: 138/139 position and register of the zero flag, 140 exits that skip a test (their number), 141/142 the one that is being emitted and the nodes of its copy |
 | 144–180 | Code generator: 144 nodes, 145 insertion point, 146/147 memory epoch, 148 loop depth, 149/150 block, 151 calls, 152 estimated size of the code before optimization, 153 result of the statement, 154/155 value numbering, 156 what the function needs, 157 virtual registers, 158–161 used, spilled, allocatable and saved registers, 162–164 encoder pass, labels, jumps, 166 inline records, 168 what the flags hold, 170 volatile registers, 176–179 memory operand, 180 a function is ready |
 | 192, 256, 320 | Open blocks (bit set); moves of a parallel copy; values the arms yield |
 | 352, 358, 364/365 | `@type struct`: sizes, field counts, current one and their number |
@@ -181,6 +228,7 @@ refuses every other one with error 6.
 | 8192, 32768, 40960, 45056, 53248, 61440 | Certifier, when the code is complete: bitmaps of the places a branch may reach and of the branch targets; callees of each function (8 words); frame, deepest use below it, color and depth of each function (8 words); function + 1 on each 64-byte line; state of the span, from 61472 `sha256_code`, from 61504 the epilogue that is due, from 61568 the stack of the search |
 | 16384, 24576, 32768, 40960 | Symbols: hash, spelling, global value, `epoch << 32 \| type << 16 \| slot` |
 | 49152 | Values of the cases of the open `switch` blocks, the work stack of the code generator, and (49152–49239, outside pass 3) SHA-256 schedule and state |
+| 51200 | Exits that skip a test (4 words, 48 at most): nodes and labels, sets of cases, nodes that the arms read (2) |
 | 51400, 52000 | SHA-256 of every file; open nodes of the IR root |
 | 53248, 55296, 57344, 59392 | IR of the current function: operation, immediate, links, attributes (2048 nodes) |
 | 61440 | Interference matrix, 512 × 512 bits; then the pending jumps |
@@ -188,7 +236,7 @@ refuses every other one with error 6.
 `Src` (bytes): the text of one file at 0, the spellings of the symbols growing down from 454656, the paths (1 KiB per file)
 from there. `Out` holds the image. Its last 64 KiB are the other tables of the code generator during pass 3 (words: 57344
 value numbering, 58368 live sets or the partial sums of a loop, 59392 map of a cloned body and label positions, 61440 weights
-and register masks, 61952 colors, 62976 inline records, 65024 open blocks) and the byte string under the IR root afterwards.
+and register masks, 61952 colors, 62464 costs, 62976 inline records, 65024 open blocks) and the byte string under the IR root afterwards.
 Types are 1 `bool`, 2–5 `u8`–`u64`, 6–9 `i8`–`i64`, 10 `void`, 11 `f32`, 12 `f64`, 13 `v<8, f32>`, 14 `v<4, f64>`, 15 `v<8, u32>`,
 16 `v<4, u64>`, 17 `mask<8>`, 18 `mask<4>`, 24–29 structs; regions add 64 (`region`) or 128 (`region_mut`).
 
@@ -246,7 +294,7 @@ outside the certified range.
 
 **Vocabulary** (`hazard.filter`; `cert_decode`, `cert_facts`). `X64_FACTS` has a word per opcode of the one-byte and `0F` maps
 and the three VEX maps: operands, immediate, allowed prefixes, `W`, `L` and digits, register or memory forms, what the
-instruction writes. An instruction without a matching entry is a violation, so are repeated prefixes, unused `vvvv` bits and byte
+instruction writes. `adc` and `sbb` are there with an immediate only. An instruction without a matching entry is a violation, so are repeated prefixes, unused `vvvv` bits and byte
 registers without REX that would be `ah`–`bh`. Not in it: `syscall`, `sysenter`, `int`, `in` / `out`, `rdtsc(p)`, indirect `jmp` / `call`,
 RIP-relative operands, `vzeroall`, gathers, `vldmxcsr`, EVEX, XOP. `idiv` is not in it either, since the subset has no signed
 division; there is no guard that would make it pass. `div r` has to be the last of `test r, r; jz; xor edx, edx; div r` (same register and
@@ -297,7 +345,7 @@ same for both systems. `ir_root` is the one of Stage 0, for units with capabilit
 | 5 | Semantic error: names, scopes, types, literal ranges, arity, region lengths, results, capabilities (any, in a library), more than seven parameters, an `f32` / `f64` result of an executable, a decimal literal that overflows or is rounded to 0, a `proof.align` of something else than a region and a power of two, `align=32` without `proof.align`, recursion or call depth over 16 |
 | 6 | Construct outside the Stage 1 subset |
 | 7 | Capacity: about 440 KiB per source file (less the spellings of all symbols), 448 KiB of code and tables, 512 KiB of image, 600 000 bytes of code as estimated before optimization, 511 functions, 7168 distinct symbols, 254 tokens per line, 256 KiB of tables, 6 structs of 16 fields; per function 480 slots, 2038 IR nodes, 1022 labels (a `switch` case is one or two nodes and a label or two), 512 virtual registers, 62 nested blocks, 3840 bytes of frame; a loop of a `bounded_reassoc` unit whose sums have to be split and whose copies do not fit |
-| 8 | The certifier refuses the code: a hazard, a frame, a branch or call, recursion, depth over 16 or more than 4096 bytes of stack in the machine code, the gate |
+| 8 | The certifier refuses the code: a hazard, a frame, a branch or call, recursion, depth over 16 or more than 4096 bytes of stack in the machine code, the gate; or the code generator contradicts itself about `r10` |
 | 9 | The output cannot be written, or it is one of the source files |
 
 Narrower than Stage 0: an `@fn` has at most four parameters, whatever their types; decimal literals have at most 64 characters, and

@@ -561,6 +561,74 @@
   }
   wave.return_void
 }
+@fn disjoint_line(Work:region_mut<u64, 65536>) -> void {
+  proof.stack_bound(448)
+  %t1:u64 = load.scalar<u64>(Work, 13)
+  %t2:bool = cmp.eq(%t1, 7)
+  %k2:u64 = const.u64(2)
+  %t3:u64 = call.direct(tok_kind, Work, %k2)
+  %t4:bool = cmp.eq(%t3, 40)
+  %t5:bool = bit.and(%t2, %t4)
+  %k4:u64 = const.u64(4)
+  %t6:u64 = call.direct(tok_kind, Work, %k4)
+  %t7:bool = cmp.eq(%t6, 44)
+  %t8:bool = bit.and(%t5, %t7)
+  %k6:u64 = const.u64(6)
+  %t9:u64 = call.direct(tok_kind, Work, %k6)
+  %t10:bool = cmp.eq(%t9, 41)
+  %form:bool = bit.and(%t8, %t10)
+  %k1:u64 = const.u64(1)
+  %t11:u64 = call.direct(word_hash, Work, %k1)
+  %k01:u64 = const.u64(17964239598834668365)
+  %t12:bool = cmp.eq(%t11, %k01)
+  %c:bool = bit.and(%form, %t12)
+  wave.if (%c) {
+    %k8:u64 = const.u64(8)
+    wave.for %j = 0 to 8 step 1 unroll(1) iter(%a = %k8, %b = %k8) -> (%a_2, %b_2) {
+      proof.terminates(steps = 8)
+      proof.affine_bounds(%j < 8)
+      %t13:u64 = bit.shl(%j, 2)
+      %row:u64 = iadd(3232, %t13)
+      %t14:u64 = load.scalar<u64>(Work, 35)
+      %t15:bool = cmp.lt(%j, %t14)
+      %t16:u64 = iadd(%row, 1)
+      %t17:u64 = call.direct(ld, Work, %t16)
+      %t18:bool = cmp.gt(%t17, 63)
+      %own:bool = bit.and(%t15, %t18)
+      %t19:u64 = call.direct(ld, Work, %row)
+      %k3:u64 = const.u64(3)
+      %t20:u64 = call.direct(tok_val, Work, %k3)
+      %t21:bool = cmp.eq(%t19, %t20)
+      %t22:bool = bit.and(%own, %t21)
+      %a_1:u64 = select.scalar(%t22, %j, %a)
+      %t23:u64 = call.direct(ld, Work, %row)
+      %k5:u64 = const.u64(5)
+      %t24:u64 = call.direct(tok_val, Work, %k5)
+      %t25:bool = cmp.eq(%t23, %t24)
+      %t26:bool = bit.and(%own, %t25)
+      %b_1:u64 = select.scalar(%t26, %j, %b)
+      wave.yield(%a_1, %b_1)
+    }
+    %t27:bool = cmp.lt(%a_2, 8)
+    %t28:bool = cmp.lt(%b_2, 8)
+    %t29:bool = bit.and(%t27, %t28)
+    %t30:bool = cmp.ne(%a_2, %b_2)
+    %c_1:bool = bit.and(%t29, %t30)
+    wave.if (%c_1) {
+      %t31:u64 = load.scalar<u64>(Work, 137)
+      %t32:u64 = bit.shl(%a_2, 3)
+      %t33:u64 = bit.or(%t32, %b_2)
+      %t34:u64 = bit.shl(%k1, %t33)
+      %t35:u64 = bit.or(%t31, %t34)
+      %t36:u64 = bit.shl(%b_2, 3)
+      %t37:u64 = bit.or(%t36, %a_2)
+      %t38:u64 = bit.shl(%k1, %t37)
+      %v:u64 = bit.or(%t35, %t38)
+      store.scalar(Work, 137, %v)
+    }
+  }
+  wave.return_void
+}
 @fn plan_param(Work:region_mut<u64, 65536>, i:u64, n:u64) -> void {
   proof.stack_bound(320)
   %t1:u64 = bit.shl(i, 2)
@@ -1126,6 +1194,7 @@
     wave.if (%c_1) {
       call.direct(reserve_line, Work)
       call.direct(align_line, Work)
+      call.direct(disjoint_line, Work)
     }
     %c_2:bool = cmp.eq(%sect, 17)
     wave.if (%c_2) {
