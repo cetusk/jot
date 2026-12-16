@@ -60,9 +60,9 @@ C++23 製 Stage 0 処理系から脱却し、**`jot` 自身で書かれた独立
 - **Phase S4（完了）**：`jotc` への最適化・AVX2 移植 ＆ **真のセルフホスト対決ベンチマーク（Colab Xeon 上で `jotc2` vs GCC 13 / Clang 18 / Rust 1.75）** — [PHASE_S4_SPEC.md](PHASE_S4_SPEC.md)
   - **S4A（完了）**：`stage1/jotc`（386 `@fn`・純粋 `.jots`）に GPR/YMM グラフ彩色・LICM・`cmov`・`unroll(U)`・AVX2 4 並列 FMA・32B バイト SIMD・`dll`/`elf-so` 出力を統合（35/35 スイート・635/635 チェック全通過、`SHA-256(jotc2) == SHA-256(jotc3)` クロス OS 一致）
   - **S4B（完了）**：Colab Xeon 上で純粋 `.jots` 製 `jotc2 → jotc3` のライブ不動点実証後、`jotc3` 出力 12 `.so` を GCC 13.3 / Clang 18.1 / Rust 1.75 と実測比較（ビルド 28 ms＝Clang 7.8× / GCC 10.3× / Rust 33.5×；`norm_l2_f64`・`binary_search_u64`・`str_utf8_search` ASCII 最速、`dot_f64`/`dot_f32` で Clang `-ffast-math` と互角）
-- **Phase S5（着手中）**：自己ホスト Minimal TCB 検証器（`JOT-S1-CERT/1`）＆ コード生成基盤の底上げ — [PHASE_S5_SPEC.md](PHASE_S5_SPEC.md)
-  - **S5A**：独立マシン語検証器（ハザード遮断・検査付き除算・フレーム＆非揮発レジスタ・`vzeroupper`・CFI＆非巡回コールグラフ・Capability ゲート隔離・SHA-256 証明書 `JOT-S1-CERT/1`）と `jotc <file> --verify` を純粋 `.jots` に統合し、`jotc2` の自己認証を達成
-  - **S5B**：Colab 実測で見えた 3 点のコード生成改善（`vec_push_filter_u64` ブランチレス条件追記、`axpy_f32` 4× ポインタカーソル展開、`hashmap_u64` / 混在 UTF-8 の強度低減＆内側ループ配置最適化）
+- **Phase S5（完了）**：自己ホスト Minimal TCB 検証器（`JOT-S1-CERT/1`）＆ コード生成基盤の底上げ — [PHASE_S5_SPEC.md](PHASE_S5_SPEC.md)
+  - **S5A（完了）**：独立マシン語検証器（ハザード遮断・検査付き除算・フレーム＆非揮発レジスタ・`vzeroupper`・CFI＆全関数非巡回コールグラフ深さ/スタック上限・Capability ゲート隔離・SHA-256 証明書 `JOT-S1-CERT/1`）と `jotc <file> --verify` を純粋 `.jots`（459 `@fn`）に完全統合し、`jotc2` による完全脱 C++ の自己認証（44,047 命令・深さ 14・スタック 1,256 B）を達成
+  - **S5B（完了）**：`vec_push_filter_u64` ブランチレス条件追記（ガードページ安全・最大 9.0× 高速化）・`axpy_f32` 4× ポインタカーソル展開・`hashmap_u64` / 混在 UTF-8 の `lea+shl` 強度低減＆乗数ホイスティングを統合（36/36 スイート・699/699 Windows・699/699 Linux レビューチェック全通過、クロス OS 不動点＆18 証明書・26 ライブラリ完全一致）
 
 ---
 
