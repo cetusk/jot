@@ -26,7 +26,7 @@ Upgrade `stage1`'s post-emission safety pass from a decode-only whitelist into a
 4. **Capability Gate Isolation Proof (`cap.gate_verify`)**:
    - Pure units (`@cap.grant(none)`): zero `__jot_cap_gate` span and zero capability calls.
    - Capability units (`(granted_caps & kIoCapsMask) != 0`): the final 64B-aligned span MUST be the exact canonical 24-byte `__jot_cap_gate` stub (16-byte `kCapGateStub` + 8 zero bytes before sealing); every `call __jot_cap_gate` MUST be immediately preceded by `mov ecx, <op_id>` (`B9 imm32`) with `op_id in [1..8]` and `(required_cap_bit(op_id) & granted_caps) != 0`, and NO branch may land directly on `call __jot_cap_gate` bypassing `mov ecx, <op_id>`.
-5. **Cryptographic Certificate Digest (`JOT-S1-CERT/1`)**:
+5. **Cryptographic Certificate Digest (`JOT-S1-CERT/1`) & Existing Provenance Compatibility**:
    - Computes deterministic `cert_digest` via `stage1/sha256.jots`:
      ```
      cert_digest = SHA-256(
@@ -36,7 +36,8 @@ Upgrade `stage1`'s post-emission safety pass from a decode-only whitelist into a
        le32(inst_count) || le32(fn_count)
      )
      ```
-   - Embeds `cert_schema=JOT-S1-CERT/1` and `cert_digest=<64-hex>` into `.jotcert` / `.note.jot.cert` of EVERY emitted executable and shared library, and exports the real 32-byte `cert_digest` as `jot_<unit>_cert_digest` in `.dll` and `.so` (non-zero, deterministically bound to IR + machine code + verified TCB metrics)!
+   - Preserves the exact `.jotcert` / `.note.jot.cert` `JOT-AOT/1` record format (`producer=jotc-stage1/1` for executables, `producer=jotc-stage1/2` and `jot_<unit>_cert_digest = sha256(record)` for libraries) pinned by Suites 34 & 35 — now gated unconditionally by the full Minimal TCB Certifier (`core_check=pass` is emitted ONLY after every TCB check passes; any failure aborts with `ERROR 8` and writes nothing!).
+   - Exposes the full `JOT-S1-CERT/1` certificate metrics and `cert=<64-hex>` digest via `jotc <input.jots> --verify`!
 
 ### 1.2 Standalone Verification CLI Mode (`jotc <input.jots> --verify`)
 - Accepts 2 arguments where `argv[1]` is literally `"--verify"` (preserving existing usage text and all S3/S4 CLI tests!).
