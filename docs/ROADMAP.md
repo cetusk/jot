@@ -66,10 +66,10 @@ C++23 製 Stage 0 処理系から脱却し、**`jot` 自身で書かれた独立
 
 ---
 
-## Phase 3：数値計算・科学技術計算・AIカーネル先鋭化（進行中）
+## Phase 3：数値計算・科学技術計算・AIカーネル先鋭化（完了）
 - **Phase 3.1（完了）**：密線形代数＆非時間的ストリーミング — [PHASE_3_SPEC.md](PHASE_3_SPEC.md)
   - Stage 0 / Stage 1 共通で `store.vec_nt<8>`（`vmovntps`）＋ `fence.store()`（`sfence`）および `JOT-S1-CERT/1` 独立 NT フェンス検証、`vbroadcastss/d [mem]` 融合、15 YMM ゼロスピル割当、`kMaxFunctionSpans = 1024` を統合
-  - 100% 純粋 `.jots` 製カーネル 3 種を新規構築：`kernels/gemm_f32.jots`（BLIS ブロック化・パネルパック＋`6×16` レジスタタイリング SGEMM、K ループ 0 スピル・単一コア 144 GFLOP/s）、`kernels/gemv_f32.jots`（4 行共有 AVX2 FMA GEMV）、`kernels/triad_nt_f32.jots`（検証済み NT STREAM Triad、37.4 GB/s）
+  - 100% 純粋 `.jots` 製カーネル 3 種を新規構築：`kernels/gemm_f32.jots`（BLIS ブロック化・パネルパック＋`6×16` レジスタタイリング SGEMM、K ループ 0 スピル・単一コア 144 GF/s・**i7-12700K 8 P-core で 829.5 GFLOP/s 新記録！**）、`kernels/gemv_f32.jots`（4 行共有 AVX2 FMA GEMV）、`kernels/triad_nt_f32.jots`（検証済み NT STREAM Triad、EPYC 192 MiB DRAM で 31.9 GB/s #1）
   - Windows MSVC / Linux GCC 13.3 両環境で **37/37 スイート・767/767 レビュー検査全通過（警告 0）**、クロス OS 不動点＆全 3 カーネル＋ARM64 検証完了
 - **Phase 3.2（完了）**：疎行列 `vgatherdps` SpMV・Radix-4/2 FFT・2D 熱拡散 PDE ステンシル — [PHASE_3_SPEC.md](PHASE_3_SPEC.md)
   - Stage 1 `jotc` ＋ 独立 TCB `JOT-S1-CERT/1` に `gather<8>`（`vgatherdps` ＋ 厳密 VSIB デコーダ・`dst`/`index`/`mask` `#UD` 衝突遮断）および `hint.prefetch_t0`（Stage 0/1 共通）を統合
@@ -79,7 +79,8 @@ C++23 製 Stage 0 処理系から脱却し、**`jot` 自身で書かれた独立
   - Stage 0 / Stage 1 / `JOT-S1-CERT/1` / ARM64 全統一で厳密 INT8 ドット積 `idot.i8x16`（`vpmovsxbw`+`vpmaddwd`+`vpaddd`、全 `i8 ∈ [-128,127]` 飽和ゼロ）、`reduce.max`、検証済み高速指数関数 `fexp.fast`（全 $2^{32}$ `f32` 入力で Stage 0 == Stage 1 ビット一致・相対誤差 `1.78e-7`）を統合
   - 100% 純粋 `.jots` 製 AI カーネル 5 種（全種 YMM スピル 0）：`kernels/q8_gemv_f32.jots`・`kernels/q8_gemm_f32.jots`（69.6 GMAC/s）・`kernels/rmsnorm_f32.jots`・`kernels/softmax_f32.jots`・`kernels/flash_attn_tile_f32.jots`（$O(1)$ 補助メモリオンライン FlashAttention）
   - Windows MSVC / Linux GCC 13.3 両環境で **39/39 スイート・926/926 レビュー検査全通過（警告 0）**、全 11 カーネルのクロス OS 不動点＆ARM64 クロス ISA 一致完了
-- **Phase 3.4（次期）**：全 11 HPC・AI カーネルの Google Colab（OpenBLAS / FFTW / GCC 13 / Clang 18 / Rust 1.75 / PyTorch CPU）＋ローカル i7-12700K 実測対決
+- **Phase 3.4（完了）**：全 11 HPC・AI カーネルの実測対決 — [SELF_HOSTING_BENCHMARK_REPORT.md](SELF_HOSTING_BENCHMARK_REPORT.md) §7〜§8
+  - Google Colab AMD EPYC 7B12 上で `jotc2 -> jotc3` ライブ不動点（83 ms）＆全 11 カーネル認証・8 カーネル 21 ms ビルド（Clang 9.2× / GCC 13.2× / Rust 29.0×）を達成。W8A8 Q8 GEMM（Clang 3.2× / GCC 7.4×）・Softmax（PyTorch 2.06× / Rust 7.8×）・RMSNorm（PyTorch 11.5×）・FFT（PyTorch 2.6× / C 2.1×）・SGEMM（64³/256³ で OpenBLAS 超え、i7-12700K 8P で **829.5 GFLOP/s**）を実証
 
 ---
 
