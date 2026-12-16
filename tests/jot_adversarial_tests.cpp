@@ -1,4 +1,4 @@
-// Milestone 0.1.1 through Phase 3.1, Win64 and SysV / AVX2. Mutated machine code is for static checks only.
+// Milestone 0.1.1 through Phase 3.2, Win64 and SysV / AVX2. Mutated machine code is for static checks only.
 #include "jot_aot_emit.hpp"
 #include "jot_cache.hpp"
 #include "jot_runtime_win64.hpp"
@@ -26,6 +26,8 @@
 #include <iterator>
 #include <memory>
 #include <limits>
+#include <numbers>
+#include <numeric>
 #include <random>
 #include <source_location>
 #include <span>
@@ -9820,6 +9822,353 @@ void review_phase_3_1(const fs::path& dir, Expect expect) {
     dense::frontends(dir, expect);
 }
 
+// 38. Both CSR sources export the same symbol. Run them in turn, unloading
+// the first library before replacing it, and keep the kernel for review.
+namespace phase32 {
+using dense::Buffer;
+using s4::U;
+using s5::Ins;
+
+void spmv(const s4::Kernel& k, const UnitIR& ir, const std::vector<uint32_t>& lengths) {
+    constexpr U cols = 257;
+    const U rows = lengths.size();
+    Buffer x(cols, true), y(rows, true), out(rows, true);
+    std::mt19937 rng(1234);
+    x.random(rng);
+    const auto original = x.storage;
+    y.fill(-11);
+    out.fill(-23);
+    std::vector<uint32_t> rp{0}, ci;
+    std::vector<float> val;
+    for (uint32_t len : lengths) {
+        for (uint32_t j = 0; j < len; ++j) {
+            ci.push_back(j + 1 == len ? uint32_t(cols - 1) : uint32_t(rng() % cols));
+            val.push_back(float(int(rng() % 997) - 498) / 127.0f);
+        }
+        rp.push_back(uint32_t(ci.size()));
+    }
+    const auto a = require(SealedCsrMatrix::seal(rows, cols, rp.data(), ci.data(), val.data()));
+    if (k.stage0.abi() == KernelAbi::SpmvCsrF32) {
+        require(ffi_call_spmv_csr_f32(k.stage0, a, x.p, cols, y.p));
+    } else {
+        // A spill frame selects WaveGeneric. NNZ and NCols are sealed
+        // extents, so marshal the same KernelCtx as the leaf CSR gate.
+        using s4::ptr_bits;
+        check(k.stage0.abi() == generic_abi && a.intact(), "framed CSR ABI and sealed data");
+        k.reference({rows, ptr_bits(a.row_ptr()), ptr_bits(a.col_idx()), ptr_bits(a.val()), ptr_bits(x.p), ptr_bits(y.p)});
+    }
+    k.call<void>(rows, a.row_ptr(), a.col_idx(), a.val(), x.p, out.p);
+    check(a.intact() && x.storage == original && y.intact() && out.intact(), "CSR inputs and Y guards");
+
+    const auto arm = require(compile_arm64_unit(ir));
+    const auto cert = certified25(arm, ir);
+    using A = Arm64Arg;
+    const auto result = run_arm64_unit(arm, cert, {A::u64(rows), A::region(arm_bytes(rp.data(), rp.size())),
+        A::region(arm_bytes(ci.data(), ci.size())), A::region(arm_bytes(val.data(), val.size())),
+        A::region(arm_bytes(x.p, cols)), A::region(Bytes(rows * 4, 0xff), true)});
+    if (!result) throw std::runtime_error("ARM64 CSR: " + result.error().message);
+    for (U r = 0; r < rows; ++r) {
+        double sum = 0, mag = 0;
+        for (U j = rp[r]; j < rp[r+1]; ++j) {
+            const double term = double(val[j]) * x.p[ci[j]];
+            sum += term;
+            mag += std::abs(term);
+        }
+        float neon;
+        std::memcpy(&neon, result->regions.at(5).data() + 4*r, 4);
+        const double nu = double((lengths[r]+7)/8 + 8) * 0x1p-24;
+        const double bound = mag * nu / (1 - nu);
+        check(same_f32(y.p[r], out.p[r]) && std::abs(sum - y.p[r]) <= bound && std::abs(sum - neon) <= bound &&
+              (lengths[r] || (same_f32(y.p[r], 0) && same_f32(neon, 0))),
+              std::format("CSR row {} length {}: Stage 0 {}, Stage 1 {}, ARM64 {}, reference {}", r, lengths[r],
+                          y.p[r], out.p[r], neon, sum));
+    }
+}
+
+enum class Signal { Complex, Impulse, Tone };
+
+void fft(const s4::Kernel& k, const UnitIR& ir, U n, Signal signal) {
+    const auto where = std::format("FFT N={} signal={}", n, int(signal));
+    Buffer re(n,true), im(n,true), tr(n,true), ti(n,true), a(n,true), b(n,true);
+    std::vector<double> xr(n), xi(n), cosines(n), sines(n);
+    const U tone = n/2 + (n > 2);
+    const double amplitude = 1 / std::sqrt(double(n));  // unit energy, like the impulse
+    std::mt19937 rng(31415);
+    const auto sample = [&] { return float(int(rng()%65537) - 32768) / 32768.0f; };
+    double energy = 0;
+    for (U j = 0; j < n; ++j) {
+        const double phase = -2 * std::numbers::pi * double(j) / double(n);
+        cosines[j] = std::cos(phase);
+        sines[j] = std::sin(phase);
+        float x = sample(), y = sample();
+        if (signal == Signal::Impulse) {
+            x = j == n-1 ? 1.0f : 0.0f;
+            y = 0;
+        } else if (signal == Signal::Tone) {
+            x = float(amplitude * std::cos(-phase * double(tone)));
+            y = float(amplitude * std::sin(-phase * double(tone)));
+        }
+        xr[j] = re.p[j] = a.p[j] = x;
+        xi[j] = im.p[j] = b.p[j] = y;
+        energy += double(x)*x + double(y)*y;
+    }
+    tr.p[0] = 1;
+    ti.p[0] = 0;
+    for (U h = 1; h < n; h *= 2) for (U j = 0; j < h; ++j) {
+        const double t = -std::numbers::pi * double(j) / double(h);
+        tr.p[h+j] = float(std::cos(t));
+        ti.p[h+j] = float(std::sin(t));
+    }
+    const auto real_table = tr.storage, imag_table = ti.storage;
+    const std::initializer_list<GA> args{GA::u64(n), re.write(), im.write(), tr.read(), ti.read()};
+    if (signal == Signal::Complex && n <= 256) generic25(ir, k.stage0, args);
+    else require(ffi_call_wave_generic(k.stage0, verify_ir(ir).contract, args));
+    check(tr.storage == real_table && ti.storage == imag_table, where + " Stage 0 twiddles");
+    k.call<void>(n, a.p, b.p, tr.p, ti.p);
+    check(re.intact() && im.intact() && a.intact() && b.intact() && tr.storage == real_table &&
+          ti.storage == imag_table, where + " guards and read-only tables");
+    double total = 0;
+    for (U bin = 0; bin < n; ++bin) {
+        double r = 0, i = 0;
+        for (U j = 0; j < n; ++j) {
+            const U t = (bin*j) % n;
+            r += xr[j]*cosines[t] - xi[j]*sines[t];
+            i += xr[j]*sines[t] + xi[j]*cosines[t];
+        }
+        const double err = std::hypot(a.p[bin]-r, b.p[bin]-i);
+        // The ideal off-tone bins vanish. Use absolute error there.
+        const bool null_bin = signal == Signal::Tone && bin != tone;
+        const double limit = 1e-4 * (null_bin ? 1.0 : std::hypot(r,i));
+        if (!(err <= limit && same_f32(re.p[bin], a.p[bin]) && same_f32(im.p[bin], b.p[bin])))
+            throw std::runtime_error(std::format("{} bin {}: Stage 0 ({},{}), Stage 1 ({},{}), DFT ({},{})",
+                where, bin, re.p[bin], im.p[bin], a.p[bin], b.p[bin], r, i));
+        total += double(a.p[bin])*a.p[bin] + double(b.p[bin])*b.p[bin];
+    }
+    check(std::abs(total - double(n)*energy) <= 1e-5*double(n)*energy, where + " Parseval");
+}
+
+void stencil(const s4::Kernel& k, const UnitIR& ir, U h, U w) {
+    const auto where = std::format("stencil {}x{}", h, w);
+    Buffer in(h*w), ref(h*w), out(h*w);  // all exactly 4 mod 32
+    std::mt19937 rng(2026);
+    in.random(rng, true);
+    if (h*w != 0) in.p[0] = -0.0f;
+    // For 3x21 the input ends exactly at a no-access page. The last
+    // interior row prefetches the next row beyond the bottom edge.
+    Guarded guard(63 * sizeof(float));
+    if (h == 3 && w == 21) {
+        float* const end = guard.floats(63);
+        std::copy_n(in.p, 63, end);
+        in.p = end;
+    }
+    const auto original = arm_bytes(in.p, in.n);
+    ref.fill(-111);
+    out.fill(-222);
+    // Dyadic weights on small integers make every operation exact.
+    constexpr float cc = -0.75f, co = 0.125f;
+    const std::initializer_list<GA> args{GA::u64(h), GA::u64(w), in.read(), ref.write(), GA::f32(cc), GA::f32(co)};
+    if (h <= 19) generic25(ir, k.stage0, args);
+    else require(ffi_call_wave_generic(k.stage0, verify_ir(ir).contract, args));
+    check(arm_bytes(in.p, in.n) == original, where + " Stage 0 input");
+    k.call<void>(h, w, in.p, out.p, cc, co);
+    check(arm_bytes(in.p, in.n) == original && ref.intact() && out.intact(), where + " guards and input");
+    for (U r = 0; r < h; ++r) for (U c = 0; c < w; ++c) {
+        const U i = r*w+c;
+        const bool edge = !r || !c || r+1 == h || c+1 == w;
+        const float want = edge ? in.p[i] : cc*in.p[i] + co*(in.p[i-w]+in.p[i+w]+in.p[i-1]+in.p[i+1]);
+        if (!same_f32(ref.p[i], want) || !same_f32(out.p[i], want))
+            throw std::runtime_error(std::format("{} ({},{}): Stage 0 {}, Stage 1 {}, expected {}",
+                                                 where, r, c, ref.p[i], out.p[i], want));
+    }
+}
+
+void inspect(const Ins& ins, const std::string& where, bool stage1, bool csr, bool example, bool transform) {
+    unsigned gathers = 0, masks = 0, hints = 0, fmas = 0;
+    for (size_t i = 0; i < ins.size(); ++i) {
+        const auto& x = ins[i];
+        if (x.two_byte && x.op2 == 0x18) {
+            check(x.mem && x.digit == 1 && x.m.base >= 0, where + " prefetcht0 memory operand");
+            ++hints;
+        }
+        if (!x.vex || !x.L) continue;
+        if (stage1 && transform) check(!x.mem || x.m.base != 4, where + " YMM spill");
+        if (x.map != 2) continue;
+        if (x.opc == 0xb8 && x.pp == 1 && !x.W) ++fmas;
+        if (x.opc != 0x92) continue;
+        check(x.pp == 1 && !x.W && x.mem && x.m.vsib && x.m.base >= 0 && x.m.index >= 0 && x.m.scale == 4 &&
+              x.reg != x.vvvv && x.reg != x.m.index && x.m.index != x.vvvv, where + " vgatherdps encoding");
+        ++gathers;
+        if (!stage1) continue;
+        check(i >= 2, where + " gather setup");
+        const auto& zero = ins[i-1];
+        const auto& mask = ins[i-2];
+        // VEX.128 vxorps also clears the high half. The copy, in
+        // contrast, needs L=1 or the last four tail lanes disappear.
+        check(zero.vex && zero.map == 1 && !zero.pp && zero.opc == 0x57 && zero.reg == x.reg &&
+              zero.rm == x.reg && zero.vvvv == x.reg, where + " zero gather destination");
+        check(mask.vex && mask.map == 1 && mask.L && !mask.mem && mask.reg == x.vvvv, where + " private YMM mask");
+        if (mask.opc == 0x76) {
+            check(mask.pp == 1 && mask.vvvv == mask.rm, where + " vpcmpeqd all lanes");
+        } else {
+            check(!mask.pp && mask.opc == 0x28 && mask.rm != mask.reg && i >= 3 &&
+                  ins[i-3].vvvv == mask.rm && ins[i-3].reg == x.m.index, where + " 256-bit copy of index load mask");
+            ++masks;
+        }
+    }
+    if (csr) {
+        check(gathers >= (example ? 2u : 3u) && (!stage1 || masks == 1), where + " full and tail gathers");
+        if (!example) check(hints >= 4, where + " unrolled column and value prefetches");
+    } else if (transform) {
+        check(fmas >= 10, where + " vector radix-4 and radix-2 butterflies");
+    } else {
+        check(hints >= 2 && fmas >= 2, where + " unrolled stencil prefetch and FMA");
+    }
+}
+
+void target(const fs::path& dir, const std::string& unit, bool example = false) {
+    const auto input = unit + ".jots";
+    const auto root = fs::path(__FILE__).parent_path().parent_path();
+    const auto src = file25(root / (example ? "examples" : "kernels") / input);
+    const auto label = (example ? "examples/" : "kernels/") + input;
+    const auto ir = parse(src);
+    const auto ic = verify_ir(ir);
+    const auto obj = require(compile_unit(ir));
+    const auto cert = certify_unit(ir, obj.code);
+    check(ic.ok && !ic.contract.granted_caps && ic.contract.lowering == "wave_ssa" && format_jots(ir) == src &&
+          cert.verified && certificate_intact(cert) && cert.sha256_ir == merkle_root(ir), label + " pure wave and JOT-CERT/6");
+    s1::put(dir / input, src);
+    const auto [rc, report] = review_cli_json(dir, L"jot.exe verify --no-cache " + fs::path(input).wstring());
+    check(!rc && report.contains("RESULT: VERIFIED") && report.contains("JOT-HYBRID/8 ") && report.contains("(--no-cache)") &&
+          report.contains(to_hex(cert.sha256_ir)) && report.contains(to_hex(cert.cert_digest)), label + " uncached Stage 0");
+    const bool csr = unit == "spmv_csr_f32", transform = unit == "fft_radix4_f32";
+    inspect(require(hv::recover_operands(obj.code, cert.listing)), label + " Stage 0", false, csr, example, transform);
+    for (bool win : {true,false}) {
+        const auto fmt = win ? "dll" : "elf-so";
+        const auto name = unit + (win ? ".dll" : ".so");
+        const auto image = s3::build(dir, input, name, fmt);
+        check(image == s3::build(dir, input, "third_" + name, fmt, s4::third), label + " " + fmt + " fixed point");
+        inspect(s5::instructions(dir, unit, win), label + " " + fmt, true, csr, example, transform);
+    }
+    const auto verdict = s5::verdict(dir, input);
+    for (auto driver : {s3::compiler, s4::third}) s1::run(dir / driver, {input, "--verify"}, 0, verdict);
+    check(!fs::exists(dir / "--verify") && verdict.contains("ir_root=" + to_hex(cert.sha256_ir)), label + " JOT-S1-CERT/1");
+    const auto exe = require(ExecutableUnit::load(obj.code, cert, obj.abi, ic.contract.min_align));
+    const Library25 lib(dir / (unit + s4::suffix));
+    const s4::Kernel kernel{lib, "jot_" + unit, exe};
+    check(!std::memcmp(lib.symbol<const void*>(kernel.symbol + "_ir_root"), cert.sha256_ir.data(), 32), label + " exported root");
+    if (csr) {
+        spmv(kernel, ir, {});
+        spmv(kernel, ir, {0,0,0});
+        spmv(kernel, ir, {0,1,2,3,4,5,6,7,8,16,0,17,65,131,1027,0});
+    } else if (transform) {
+        for (U n = 1; n <= 4096; n *= 2)
+            for (Signal s : {Signal::Complex, Signal::Impulse, Signal::Tone}) fft(kernel, ir, n, s);
+    } else {
+        constexpr U shapes[][2]{{0,0},{0,17},{17,0},{1,1},{1,17},{17,1},{2,2},{2,9},{3,3},{3,17},{3,21},
+                                {19,37},{4,257},{4,258},{4,259},{65,260},{256,256},{512,512}};
+        for (const auto& [h,w] : shapes) stencil(kernel, ir, h, w);
+    }
+}
+}  // namespace phase32
+
+void test_phase_3_2_sparse_fft_stencil(const fs::path& dir) {
+    // S3 checks both compiler images, S5 reconstructs jotc's self-certificate,
+    // and Suite 37 checks the other three kernel DLL/SO pairs in this directory.
+    phase32::target(dir, "spmv_csr_f32", true);
+    for (auto unit : {"spmv_csr_f32", "fft_radix4_f32", "stencil_heat2d_f32"}) phase32::target(dir, unit);
+}
+
+template<class Expect>
+void review_phase_3_2(const fs::path& dir, Expect expect) {
+    s5::with_certifier(dir, [&](const auto& run, const auto&) {
+        // Feed complete instructions to the real tcb_certify, never to the CPU.
+        // The suffix satisfies the wide-return rule even for negative cases.
+        const auto trial = [&](Bytes body, bool valid, const char* what) {
+            body.insert(body.end(), {0xc5,0xf8,0x77,0xc3});
+            expect(run({body}) == (valid ? 0u : 8u), what);
+        };
+        // vgatherdps ymm0, [rcx + ymm2*4], ymm1
+        trial({0xc4,0xe2,0x75,0x92,0x04,0x91}, true, "3.2 VSIB control");
+        trial({0xc4,0xe2,0x75,0x92,0x04,0xa1}, true, "3.2 VSIB index 4 is ymm4");
+        trial({0xc4,0xa2,0x75,0x92,0x04,0x81}, true, "3.2 VEX.X distinguishes ymm8 from ymm0");
+        trial({0xc4,0xc2,0x75,0x92,0x44,0x95,0}, true, "3.2 r13 with disp8 zero");
+        trial({0xc4,0xe2,0x75,0x92,0x44,0x95,0}, true, "3.2 rbp with disp8 zero");
+        trial({0xc4,0xe2,0x7d,0x92,0x04,0x91}, false, "3.2 VSIB dst == mask");
+        trial({0xc4,0xe2,0x75,0x92,0x04,0x81}, false, "3.2 VSIB dst == index");
+        trial({0xc4,0xe2,0x75,0x92,0x04,0x89}, false, "3.2 VSIB mask == index");
+        trial({0xc4,0xe2,0xf5,0x92,0x04,0x91}, false, "3.2 VSIB W=1");
+        trial({0xc4,0xe2,0x71,0x92,0x04,0x91}, false, "3.2 VSIB L=0");
+        trial({0xc4,0xe2,0x74,0x92,0x04,0x91}, false, "3.2 VSIB pp=0");
+        trial({0xc4,0xe2,0x75,0x92,0xc4}, false, "3.2 VSIB mod=3");
+        trial({0xc4,0xe2,0x75,0x92,0x01}, false, "3.2 VSIB missing SIB");
+        trial({0xc4,0xe2,0x75,0x92,0x04,0x95,0x90,0x90,0x90,0x90}, false, "3.2 VSIB baseless disp32");
+        for (unsigned r = 6; r <= 15; ++r) {
+            const auto reg = uint8_t((r & 7) << 3);
+            const auto prefix = uint8_t(r < 8 ? 0xe2 : 0x62);
+            trial({0xc4,prefix,0x75,0x92,uint8_t(reg|4),0x91}, false, std::format("3.2 unsaved gather dst xmm{}", r).c_str());
+            trial({0xc4,0xe2,uint8_t(0x7d ^ (r<<3)),0x92,0x04,0x91}, false, std::format("3.2 unsaved gather mask xmm{}", r).c_str());
+            trial({0xc4,uint8_t(r < 8 ? 0xe2 : 0xa2),0x75,0x92,0x04,uint8_t(reg|0x81)}, true,
+                  std::format("3.2 read-only gather index xmm{}", r).c_str());
+        }
+        trial({0x0f,0x18,0x09}, true, "3.2 prefetcht0 [rcx]");
+        trial({0x0f,0x18,0xc9}, false, "3.2 prefetcht0 register");
+        trial({0x0f,0x18,0x0d,0x90,0x90,0x90,0x90}, false, "3.2 RIP-relative prefetcht0");
+        for (uint8_t digit : std::array<uint8_t,7>{0,2,3,4,5,6,7})
+            trial({0x0f,0x18,uint8_t(1 | (digit<<3))}, false, std::format("3.2 unsupported prefetch /{}", digit).c_str());
+    });
+
+    using s4::change;
+    const s4::Probes p{dir};
+    const auto csr = file25(dir / "spmv_csr_f32.jots");
+    const auto fft = file25(dir / "fft_radix4_f32.jots");
+    const auto grid = file25(dir / "stencil_heat2d_f32.jots");
+    for (auto bad : {"hint.prefetch_t0(NRows, %k + 32)", "hint.prefetch_t0(val)", "hint.prefetch_t0(val, %k, %k)"}) {
+        const auto src = change(csr, "hint.prefetch_t0(val, %k + 32)", bad);
+        expect(!compile_unit(parse(src)), std::format("3.2 Stage 0 rejects {}", bad).c_str());
+        expect(p.reject(src, 5), std::format("3.2 Stage 1 rejects {}", bad).c_str());
+    }
+    expect(p.reject(change(csr, "  req proof.sealed(col_idx)\n", ""), 5), "3.2 unsealed indices");
+    expect(p.reject(change(csr, "region<index<X>", "region_mut<index<X>"), 5), "3.2 writable indices");
+    expect(p.reject(change(csr, "gather<8>(X, %ci, %all)", "gather<8>(val, %ci, %all)"), 5), "3.2 wrong gather domain");
+    expect(p.reject(change(csr, "gather<8>(X, %ci, %all)", "gather<8>(X, %io, %all)"), 5), "3.2 unsealed iota index");
+    expect(p.reject(change(csr, "gather<8>(X, %ct, %m)", "gather<8>(X, %ct, %all)"), 5), "3.2 gather widens index mask");
+    s1::put(dir / "mutable_x.jots", change(csr, "X:region<f32", "X:region_mut<f32"));
+    expect(!s1::child(dir / s3::compiler, {"mutable_x.jots", "--verify"}).first, "3.2 mutable f32 gather source");
+    expect(p.live<void (*)(uint64_t,float*)>(s4::program("N:u64, A:region_mut<f32, 8>", "void",
+        "hint.prefetch_t0(A, N)\n  wave.return_void"), [](auto fn, const auto& ins) {
+            Guarded g(32);
+            float* const a = g.floats(8);
+            std::iota(a, a+8, 1.0f);
+            for (uint64_t i : {0,7,8,32,511}) s4::invoke(fn, i, a);
+            for (int i = 0; i < 8; ++i) if (a[i] != float(i+1)) return false;
+            return std::ranges::any_of(ins, [](const auto& x) {
+                return x.two_byte && x.op2 == 0x18 && x.digit == 1 && x.mem && x.m.scale == 4 && x.m.index >= 0;
+            });
+        }), "3.2 prefetcht0 at, before and beyond the guard page boundary");
+
+    // Require a hybrid diagnostic on the newly compiled mutant. A stale
+    // machine-code hash or a front-end parse error cannot satisfy this test.
+    const auto rejects = [&](const std::string& src, std::string_view reason) {
+        const auto ir = parse(src);
+        const auto obj = require(compile_unit(ir));
+        const auto cert = certify_unit(ir, obj.code);
+        check(cert.verified, "3.2 mutant must reach hybrid verification");
+        const auto report = verify_tier1_algebra(ir, obj.code, cert);
+        return !report.pass && std::ranges::any_of(report.diagnostics,
+            [&](const auto& d) { return d.code == reason; });
+    };
+    constexpr auto oracle = "tier1.p32_contract_oracle";
+    expect(rejects(change(fft, "fsub(%b1i, %sr)", "fadd(%b1i, %sr)"), oracle), "3.2 radix-4 butterfly sign");
+    expect(rejects(change(fft, "fsub(%e0r, %rr)", "fadd(%e0r, %rr)"), oracle), "3.2 trailing radix-2 sign");
+    expect(rejects(change(fft, "  req proof.size(N <= 1048576)\n", ""), "tier1.p32_contract"), "3.2 FFT missing size bound");
+    expect(rejects(change(fft, "N <= 1048576", "N <= 4194304"), "tier1.p32_budget"), "3.2 FFT size exceeds inner loop budget");
+    expect(rejects(change(fft, "max_steps = 65536", "max_steps = 32767"), "tier1.p32_budget"), "3.2 FFT one step short at cap");
+    expect(rejects(change(grid, "%p1 + 2, align=4", "%p1 + 1, align=4"), oracle), "3.2 east neighbor replaced by center");
+    expect(rejects(change(grid, "%q2 + 1, %m", "%n2 + 1, %m"), oracle), "3.2 masked south replaced by north");
+    expect(rejects(change(grid, "      store.scalar(U_out, %s1, %sl)\n", ""), oracle), "3.2 missing left boundary");
+    expect(rejects(change(grid, "bit.shl(%b, 8)", "bit.shl(%b, 7)"), oracle), "3.2 overlapping horizontal strips");
+}
+
 bool review_checks(const Example& dot, const Example& filter, std::span<const Example> lowerings, const WaveSuite& w,
                    const GemmFixture& gemm, const SiliconPhysicsProfile& profile, const AotFixture& nt, const Phase21& phase21,
                    const Phase22& phase22, const StdlibKernels& phase23, const Phase24& phase24, const s1::Examples& standalone,
@@ -9985,6 +10334,10 @@ bool review_checks(const Example& dot, const Example& filter, std::span<const Ex
     review_phase_3_1(bootstrap_dir, expect);
     const unsigned failed_31 = failures - failed_before_31;
     std::printf("[review] Phase 3.1: %u passed, %u failed\n", checks - before_31 - failed_31, failed_31);
+    const unsigned before_32 = checks, failed_before_32 = failures;
+    review_phase_3_2(bootstrap_dir, expect);
+    const unsigned failed_32 = failures - failed_before_32;
+    std::printf("[review] Phase 3.2: %u passed, %u failed\n", checks - before_32 - failed_32, failed_32);
     std::printf("[review] total: %u passed, %u failed\n", checks - failures, failures);
     return failures == 0;
 }
@@ -10018,44 +10371,44 @@ int main(int argc, char** argv) {
         test_codec(dot);
         for (const Example& f : filters) test_codec(f);
         test_bad_binary();
-        std::puts("[1/37] PASS  IR codec, Merkle roots, SHA-256 and 4096 guarded decoder inputs");
+        std::puts("[1/38] PASS  IR codec, Merkle roots, SHA-256 and 4096 guarded decoder inputs");
         test_bad_code();
         test_decoder_buffers();
         const ExecutableUnit dot_unit = test_unit(dot);
         std::vector<ExecutableUnit> filter_units;
         for (const Example& f : filters) filter_units.push_back(test_unit(f));
-        std::puts("[2/37] PASS  validators, certificates, RX mappings and 8192 guarded decoder inputs (4 filter lowerings)");
+        std::puts("[2/38] PASS  validators, certificates, RX mappings and 8192 guarded decoder inputs (4 filter lowerings)");
         for (const auto& u : filter_units) test_guard_pages(Kernels{dot_unit, u});
-        std::puts("[3/37] PASS  PAGE_NOACCESS, canaries, 510 vector and tail masks, FFI gates");
+        std::puts("[3/38] PASS  PAGE_NOACCESS, canaries, 510 vector and tail masks, FFI gates");
         for (const auto& u : filter_units) test_ieee(Kernels{dot_unit, u});
-        std::puts("[4/37] PASS  IEEE-754, condition-scaled dot bounds and bit-exact stable filtering");
+        std::puts("[4/38] PASS  IEEE-754, condition-scaled dot bounds and bit-exact stable filtering");
         for (const auto& u : filter_units) test_abi(Kernels{dot_unit, u});
-        std::puts("[5/37] PASS  Win64 nonvolatile registers and MXCSR (every AOT regime entry)");
+        std::puts("[5/38] PASS  Win64 nonvolatile registers and MXCSR (every AOT regime entry)");
         static constexpr const char* kNames[] = {"aot_default", "v01", "c1", "a1"};
         for (size_t i = 0; i < filter_units.size(); ++i) test_regime_boundaries(filter_units[i], kNames[i]);
-        std::puts("[6/37] PASS  AOT regime boundaries: 15 N x out%64 in {0,32} x 6 selectivity patterns, PAGE_NOACCESS");
+        std::puts("[6/38] PASS  AOT regime boundaries: 15 N x out%64 in {0,32} x 6 selectivity patterns, PAGE_NOACCESS");
         test_vsib();
         const WaveSuite wave;
-        std::puts("[7/37] PASS  VSIB, four @wave examples, TCB, hybrid verification and RX loading");
+        std::puts("[7/38] PASS  VSIB, four @wave examples, TCB, hybrid verification and RX loading");
         test_wave_dense(wave);
-        std::puts("[8/37] PASS  dense @wave kernels, guard pages, IEEE-754, FFI, Win64 registers and MXCSR");
+        std::puts("[8/38] PASS  dense @wave kernels, guard pages, IEEE-754, FFI, Win64 registers and MXCSR");
         test_spmv(wave.spmv.unit);
-        std::puts("[9/37] PASS  sealed CSR, guarded SpMV rows 0..35, accuracy, immutability and ABI");
+        std::puts("[9/38] PASS  sealed CSR, guarded SpMV rows 0..35, accuracy, immutability and ABI");
         test_sat_bv();
         test_hybrid_rejections(wave);
-        std::puts("[10/37] PASS  SAT models, pigeonholes, BV proofs and counterexamples, Tier 1/2/3 rejections");
+        std::puts("[10/38] PASS  SAT models, pigeonholes, BV proofs and counterexamples, Tier 1/2/3 rejections");
         test_cache(wave);
-        std::puts("[11/37] PASS  proof cache reload, corruption recovery and LRU quota");
+        std::puts("[11/38] PASS  proof cache reload, corruption recovery and LRU quota");
         const GemmFixture gemm;
         test_frame_grammar();
         test_frame_binding(gemm);
         test_probe_abi();
-        std::puts("[12/37] PASS  abi.spill_frame, certificate and cache binding, three Win64 probe ABIs");
+        std::puts("[12/38] PASS  abi.spill_frame, certificate and cache binding, three Win64 probe ABIs");
         check_gemm_grid(gemm.unit);
         test_gemm_gates(gemm.unit);
         test_gemm_hybrid(gemm);
         const auto profile = test_silicon(gemm);
-        std::puts("[13/37] PASS  guarded GEMM, hybrid mutations, silicon probes and superopt winner");
+        std::puts("[13/38] PASS  guarded GEMM, hybrid mutations, silicon probes and superopt winner");
         const AotFixture nt;
         test_nt_exits();
         test_nt_axpy(nt.unit);
@@ -10066,70 +10419,72 @@ int main(int argc, char** argv) {
             test_mt_gemm(*pool, gemm.unit);
             test_mt_spmv(*pool, wave.spmv.unit);
         }
-        std::puts("[14/37] PASS  AOT NT exits, cache v4, guarded AXPY, SPSC, P-cores, GEMM and CSR partitions");
+        std::puts("[14/38] PASS  AOT NT exits, cache v4, guarded AXPY, SPSC, P-cores, GEMM and CSR partitions");
         test_arm_rejections();
         for (const auto* w : {&wave.axpy, &wave.clamp, &wave.dot, &wave.spmv})
             test_arm_unit(w->input, w->unit, dot.ir);
         test_arm_unit(dot, dot_unit, dot.ir);
         test_arm_unit(nt.input, nt.unit, dot.ir);
-        std::puts("[15/37] PASS  ARM64 TCB, AAPCS64, emulator guards and six native cross-ISA comparisons");
+        std::puts("[15/38] PASS  ARM64 TCB, AAPCS64, emulator guards and six native cross-ISA comparisons");
         for (const auto* e : {&dot, &wave.dot.input, &wave.spmv.input, &nt.input, &gemm.input}) test_projection(*e);
-        std::puts("[16/37] PASS  projector, three architectures, text, Markdown, JSON and unavailable GEMM");
+        std::puts("[16/38] PASS  projector, three architectures, text, Markdown, JSON and unavailable GEMM");
         const Phase21 p;
         test_types21(p.hash.input, p.dot.input);
         test_decoder21();
         test_gate21(p);
-        std::puts("[17/37] PASS  Phase 2.1 type layouts, decoder widths, division hazards and generic FFI ingress");
+        std::puts("[17/38] PASS  Phase 2.1 type layouts, decoder widths, division hazards and generic FFI ingress");
         test_examples21(p);
         test_ops21();
-        std::puts("[18/37] PASS  Phase 2.1 generic examples, cache, guard pages, numerical bounds and ABI");
+        std::puts("[18/38] PASS  Phase 2.1 generic examples, cache, guard pages, numerical bounds and ABI");
         test_projection21(p);
-        std::puts("[19/37] PASS  Phase 2.1 typed projections, JSON CLI and ARM64 unavailable reporting");
+        std::puts("[19/38] PASS  Phase 2.1 typed projections, JSON CLI and ARM64 unavailable reporting");
         const Phase22 q;
         test_contracts22(q);
-        std::puts("[20/37] PASS  Phase 2.2 IR, guarded division, call graphs, JOT-CERT/5 and JOT-CACHE/5");
+        std::puts("[20/38] PASS  Phase 2.2 IR, guarded division, call graphs, JOT-CERT/5 and JOT-CACHE/5");
         test_native22(q);
         test_ops22();
-        std::puts("[21/37] PASS  Phase 2.2 native control flow, checked arithmetic, spills, helpers and Win64 ABI");
+        std::puts("[21/38] PASS  Phase 2.2 native control flow, checked arithmetic, spills, helpers and Win64 ABI");
         test_hybrid22(q);
         test_projection22(q);
         const auto bench = test_bench22(q);
-        std::puts("[22/37] PASS  JOT-HYBRID/7 mutations, Phase 2.2 projections and benchmark JSON");
+        std::puts("[22/38] PASS  JOT-HYBRID/7 mutations, Phase 2.2 projections and benchmark JSON");
         const auto lib = require(StdlibKernels::build(std::filesystem::path(__FILE__).parent_path().parent_path() / "stdlib"));
         test_arena23(lib);
-        std::puts("[23/37] PASS  VA guards, growth, scope reclamation, contract authentication and FFI gates");
+        std::puts("[23/38] PASS  VA guards, growth, scope reclamation, contract authentication and FFI gates");
         test_native23(lib);
-        std::puts("[24/37] PASS  five certified RX stdlib containers, native edge cases and Win64 ABI");
+        std::puts("[24/38] PASS  five certified RX stdlib containers, native edge cases and Win64 ABI");
         test_audit23(lib, bench);
-        std::puts("[25/37] PASS  JOT-HYBRID/7 container mutations, audit projections and benchmark JSON");
+        std::puts("[25/38] PASS  JOT-HYBRID/7 container mutations, audit projections and benchmark JSON");
         const Phase24 caps;
         test_contract24(caps);
-        std::puts("[26/37] PASS  capability grants, sealed gates, JOT-CERT/6, JOT-CACHE/6, quotas and watchdog");
+        std::puts("[26/38] PASS  capability grants, sealed gates, JOT-CERT/6, JOT-CACHE/6, quotas and watchdog");
         test_native24(caps);
-        std::puts("[27/37] PASS  supervised WaveGeneric I/O, Newton cancellation and Win64 ABI");
+        std::puts("[27/38] PASS  supervised WaveGeneric I/O, Newton cancellation and Win64 ABI");
         test_audit24(caps, bench);
-        std::puts("[28/37] PASS  JOT-HYBRID/8 mutations, capability audit, jot run and benchmark JSON");
+        std::puts("[28/38] PASS  JOT-HYBRID/8 mutations, capability audit, jot run and benchmark JSON");
         test_aot25(p, q, lib, caps);
-        std::puts("[29/37] PASS  deterministic COFF/PE, ELF64, C/Rust bindings and five live native libraries");
+        std::puts("[29/38] PASS  deterministic COFF/PE, ELF64, C/Rust bindings and five live native libraries");
         test_arm25(dot, dot_unit, wave, nt, p, q, lib, caps);
-        std::puts("[30/37] PASS  20 ARM64 certificates, AAPCS64, emulator parity, frame and call rejections");
+        std::puts("[30/38] PASS  20 ARM64 certificates, AAPCS64, emulator parity, frame and call rejections");
         test_cli25(p, q, lib, caps, gemm, bench);
-        std::puts("[31/37] PASS  jot build, live ARM64 views and Phase 2.5 benchmark JSON");
+        std::puts("[31/38] PASS  jot build, live ARM64 views and Phase 2.5 benchmark JSON");
         const s1::Examples standalone;
         suite_phase_s1_standalone_executables(standalone, p, wave, bench);
-        std::puts("[32/37] PASS  standalone PE32+ and ELF64, gate sealing, CLI contracts and native child processes");
+        std::puts("[32/38] PASS  standalone PE32+ and ELF64, gate sealing, CLI contracts and native child processes");
         const s1::Entry table(s2::table_program());
         suite_phase_s2_self_hosting_extensions(table, bench);
-        std::puts("[33/37] PASS  imports, constant tables, six AOT formats, supervised and standalone CLI, 1024 spans");
+        std::puts("[33/38] PASS  imports, constant tables, six AOT formats, supervised and standalone CLI, 1024 spans");
         const TempCache bootstrap;
         suite_phase_s3_self_hosted_bootstrap(bootstrap.path, bench);
-        std::puts("[34/37] PASS  self-hosted compiler, three-stage bootstrap, PE/ELF provenance and CLI parity");
+        std::puts("[34/38] PASS  self-hosted compiler, three-stage bootstrap, PE/ELF provenance and CLI parity");
         suite_phase_s4a_optimizing_stage1(bootstrap.path, dot_unit, wave, p, q, lib);
-        std::puts("[35/37] PASS  optimizing stage1, 13 PE/ELF library pairs, native ABI and Stage 0 parity");
+        std::puts("[35/38] PASS  optimizing stage1, 13 PE/ELF library pairs, native ABI and Stage 0 parity");
         suite_phase_s5_self_cert_and_codegen(bootstrap.path, wave, lib);
-        std::puts("[36/37] PASS  JOT-S1-CERT/1, self-verification, guarded append, FMA cursors, hash map and UTF-8");
+        std::puts("[36/38] PASS  JOT-S1-CERT/1, self-verification, guarded append, FMA cursors, hash map and UTF-8");
         test_phase_3_1_dense_linalg_streaming(bootstrap.path);
-        std::puts("[37/37] PASS  certified GEMM, GEMV and non-temporal triad, native and ARM64 parity");
+        std::puts("[37/38] PASS  certified GEMM, GEMV and non-temporal triad, native and ARM64 parity");
+        test_phase_3_2_sparse_fft_stencil(bootstrap.path);
+        std::puts("[38/38] PASS  sealed SpMV, radix-4 FFT and heat stencil, Stage 0, Stage 1 and ARM64 parity");
         if (review && !review_checks(dot, filter, filters, wave, gemm, profile, nt, p, q, lib, caps, standalone, table, bench, bootstrap.path)) return 1;
         return 0;
     } catch (const std::exception& e) {
