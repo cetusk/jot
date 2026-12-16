@@ -6047,7 +6047,7 @@
   %k5:u64 = const.u64(5)
   call.direct(need, Work, %t3, %k5)
   %t4:u64 = load.scalar<u64>(Work, 152)
-  %t5:bool = cmp.lt(%t4, 524273)
+  %t5:bool = cmp.lt(%t4, 600000)
   %k7:u64 = const.u64(7)
   call.direct(need, Work, %t5, %k7)
   store.scalar(Work, 180, 1)

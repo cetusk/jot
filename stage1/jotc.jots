@@ -59,6 +59,11 @@
       %taglen:u64 = cap.args_copy(2, Path, 4096)
       call.direct(format_by_tag, Work, Path, %taglen)
     }
+    wave.else {
+      call.direct(verify_mode, Work, Path, %outlen)
+    }
+    %verify:u64 = load.scalar<u64>(Work, 136)
+    %write:bool = cmp.eq(%verify, 0)
     wave.for %seg = 0 to 512 step 1 unroll(1) {
       proof.terminates(steps = 512)
       proof.affine_bounds(%seg < 512)
@@ -89,7 +94,8 @@
       %after:u64 = load.scalar<u64>(Work, 1)
       %loaded_t:bool = cmp.eq(%before, 1)
       %loaded_t_1:bool = cmp.eq(%after, 2)
-      %loaded:bool = bit.and(%loaded_t, %loaded_t_1)
+      %loaded_t_2:bool = bit.and(%loaded_t, %loaded_t_1)
+      %loaded:bool = bit.and(%loaded_t_2, %write)
       wave.if (%loaded) {
         %outraw_1:u64 = cap.args_copy(1, Path, 4096)
         %outlen1_t:bool = cmp.lt(%outraw_1, 4097)
@@ -110,8 +116,10 @@
     %t_1:bool = cmp.eq(%t, 5)
     %k7:u64 = const.u64(7)
     call.direct(need, Work, %t_1, %k7)
+    call.direct(link_code, Work, Out)
     %c_3:u64 = load.scalar<u64>(Work, 0)
-    %c_4:bool = cmp.eq(%c_3, 0)
+    %c_t_2:bool = cmp.eq(%c_3, 0)
+    %c_4:bool = bit.and(%c_t_2, %write)
     wave.if (%c_4) {
       call.direct(link_image, Work, Src, Out)
     }
@@ -122,14 +130,22 @@
     %k0:u64 = const.u64(0)
     %outlen2:u64 = select.scalar(%outlen2_t, %outraw, %k0)
     %c_5:u64 = load.scalar<u64>(Work, 0)
-    %c_6:bool = cmp.eq(%c_5, 0)
+    %sound:bool = cmp.eq(%c_5, 0)
+    %c_6:bool = bit.and(%sound, %write)
     wave.if (%c_6) {
       %wrote:u64 = cap.fs_write_exec(Path, %outlen2, Out, %size_1)
       %t_2:bool = cmp.eq(%wrote, %size_1)
       %k9:u64 = const.u64(9)
       call.direct(need, Work, %t_2, %k9)
     }
-    call.direct(report, Work, Path, Out, %outlen2)
+    %certified:bool = bit.xor(%write, %sound)
+    %c_7:bool = bit.and(%certified, %sound)
+    wave.if (%c_7) {
+      call.direct(report_cert, Work, Src, Out)
+    }
+    wave.else {
+      call.direct(report, Work, Path, Out, %outlen2)
+    }
     %len:u64 = load.scalar<u64>(Work, 6)
     %len_1:u64 = bit.and(%len, 524287)
     %said:u64 = cap.stdio_write(Out, %len_1)

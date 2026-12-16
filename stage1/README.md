@@ -2,10 +2,12 @@
 
 `jotc` is written entirely in canonical `.jots` and compiles the Stage 1 subset of `.jots` (docs/PHASE_S3_SPEC.md §3,
 docs/PHASE_S4_SPEC.md §1–§2) to standalone native executables and shared libraries, without any C++ / libc / assembler /
-linker. It optimizes scalar, floating-point and AVX2 code and compiles itself to a fixed point.
+linker. It optimizes scalar, floating-point and AVX2 code, compiles itself to a fixed point, and certifies the machine code it
+emits, its own included (`JOT-S1-CERT/1`, docs/PHASE_S5_SPEC.md §1).
 
 ```
 jotc <input.jots> <output> [pe-exe|elf-exe|dll|elf-so]
+jotc <input.jots> --verify
 
 scripts\bootstrap_stage1.ps1      Windows: jot.exe -> jotc1.exe -> jotc2.exe -> jotc3.exe, jotc2 == jotc3
 scripts/bootstrap_stage1.sh       Linux:   jot     -> jotc1     -> jotc2     -> jotc3,     jotc2 == jotc3
@@ -16,17 +18,28 @@ everything else is `elf-exe`. Every format can be emitted on both systems, and t
 prints `BUILT <output> (<bytes> B)`. The usage line of `jotc` itself still lists the two executable formats only, because the
 Phase S3 tests pin its text.
 
+`--verify` as the second of exactly two arguments compiles and certifies without writing a file:
+
+```
+VERIFIED <unit> (<inst_count> insts, <fn_count> fns, depth <D>, stack <S> B) cert=<64 hex digits> ir_root=<64 hex digits>
+```
+
+With a format behind it, `--verify` is an output name like any other.
+
 A name that is just `.exe` ends in `.exe` too. An output that is one of the source files, by whatever path, is refused
 before anything is written: the check compares contents, so links and other spellings are covered, and an unrelated output
 file that happens to hold the same bytes as a source is refused too.
 
 **Trust.** `jotc` does not verify programs: it checks names, lexical scopes, types, literal ranges, arity, region lengths of
 calls, block structure, capabilities, the form of `req proof.align(R, n)` and `uop.template(name)`, and the call graph, and
-scans the code it emits. Bounds proofs, borrows, contracts, termination arguments, the other lines of `@axiom` / `@topology` /
+certifies the code it emits (below). Bounds proofs, borrows, contracts, termination arguments, the other lines of `@axiom` / `@topology` /
 `@silicon`, the parameter list of the `@wave` (the one of the `@axiom` counts) and canonical spelling and spacing are Stage 0's
 job. Run `jot verify <input.jots>` first. `jotc` itself
-is verified by Stage 0 (`verify_ir`, `JOT-CERT/6`, `JOT-HYBRID/8`); the images it emits are tested against Stage 0's, not
-certified, and their record says `producer=jotc-stage1/1` (executables) or `producer=jotc-stage1/2` (libraries).
+is verified by Stage 0 (`verify_ir`, `JOT-CERT/6`, `JOT-HYBRID/8`). `JOT-S1-CERT/1` is about machine code only: which
+instructions there are, frames and saved registers, control flow, the call graph, capabilities. It does not say that the code
+does what the source says, nor that its region accesses stay in bounds; the former is tested against Stage 0's images, the
+latter follows from Stage 0's proofs and that. The records in the images say `producer=jotc-stage1/1` (executables) or
+`producer=jotc-stage1/2` (libraries), as before.
 
 ## Files
 
@@ -42,7 +55,7 @@ Canonical `.jots` has no comments, so this file documents the parts that are not
 | `codegen_x64.jots` | Statement table (`OP_*`), statements to IR (`op_*`, `gen_*`), decimal literals (`big_*`), IR (`ir_*`), loop transformations (`loop_hoist`, `split_*`, `unroll_loop`) |
 | `sha256.jots` | SHA-256 for the sources, the IR root and the provenance record |
 | `runtime_x64.jots` | Machine code of `_start` and `__jot_cap_dispatch` for both systems, with fixups; and the back end: last passes over the IR and register allocation (`cg_*`, `live_*`, `color_*`), x86-64 and VEX encoder (`e_*`, `x_*`, `pm_*`) |
-| `emit_exe.jots` | Linking, core safety check, PE32+ / ELF64 executables and shared libraries, IR root, provenance record, status line |
+| `emit_exe.jots` | Linking, the certifier (`cert_*`, `tcb_certify`) and its vocabulary `X64_FACTS`, PE32+ / ELF64 executables and shared libraries, IR root, provenance record, status line |
 
 The tests pin these nine files and their order, so the back end shares a file with the runtime instead of having its own.
 
@@ -54,8 +67,8 @@ The entry runs at most 512 segments; a segment reads (the rest of) one file line
 1. Follow `@import` (a segment stops at an import and resumes after it). `ORDER` is the depth-first post-order.
 2. Declarations of every file in `ORDER`.
 3. Code of every `@fn` and of the `@wave`, one function at a time.
-4. Libraries only: the IR root, from the text of every file.
-5. Done: patch calls, check the code, emit the image.
+4. Libraries and `--verify`: the IR root, from the text of every file.
+5. Done: patch calls and certify the code (`link_code`), then emit the image, or with `--verify` the certificate.
 
 `Src` holds the text of one file. `end_segment` names the file of the next segment in `Work[38]`, and the entry loads it unless
 it is the one in `Src` already. So the size of a program is bounded per file, not in total. The first time, a file is hashed
@@ -108,15 +121,20 @@ virtual register, loop depth, the number of bits the value can need, and its blo
 | :--- | :--- | :--- |
 | Entry arguments | `KernelCtx`, pointer in `r9` | Win64 / System V: registers, then the stack |
 | `@fn` arguments and result | `rcx rdx r8 r9`, `rax`; argument *k* of a floating-point or vector type in `xmm`*k*, such a result in `xmm0` | the same |
-| Saved by the callee | `rbx rsi rdi r12 r13 r14 r15` | `rbx rbp r12 r13 r14 r15`, for `dll` also `rsi rdi` and, by the entry, `xmm6`–`xmm15` |
+| Saved by the callee | `rbx rsi rdi r12 r13 r14 r15`, `xmm6`–`xmm15` | `rbx rbp r12 r13 r14 r15`, for `dll` also `rsi rdi` and `xmm6`–`xmm15` |
 | Context | `r12 = &KernelCtx`, `r13 = const_pool`, if needed | `r12 = const_pool`, if needed |
-| Frame | `rbp`; saved registers and spilled values at `[rbp - 24 - 8k]` | pushes and `sub rsp`; nothing in a leaf that needs nothing |
+| Frame | `push rbp; mov rbp, rsp; push r12; push r13; sub rsp, n`; then general registers, `xmm` registers and spilled values from `[rbp - 24]` down | pushes and `sub rsp, n`, `xmm` registers from the top of it down; nothing in a leaf that needs nothing |
 | Shifts by a variable | `cl` | `shlx` `shrx` `sarx` (BMI2, as in the code of Stage 0) |
+
+A function has one `ret`, at its end. Its epilogue undoes the prologue step by step in reverse and stays in the same form
+in all of them (`e_prologue`, `e_return`). `rsp` is a multiple of 16 at every call. Functions start on 64-byte lines, with `nop`s
+of the canonical forms (`e_nops`) in front. `udiv` / `urem` by anything but a constant power of two are always
+`test r, r; jz; xor edx, edx; div r` with the divisor in a register (`e_divide`); a divisor of 0 gives the fallback.
 
 ### Floating point and vectors
 
 Every floating-point and vector instruction is VEX encoded (`e_vex`); a function that touches a `ymm` register ends with
-`vzeroupper`. Without `fp.mode(bounded_reassoc)` the results are the ones of Stage 0, bit for bit up to the payload of a NaN:
+`vzeroupper; ret`. Without `fp.mode(bounded_reassoc)` the results are the ones of Stage 0, bit for bit up to the payload of a NaN:
 
 * Comparisons are ordered. `ucomis` sets one usable condition for `>` and `>=` only, so `<` and `<=` swap their operands, and
   `==` is `a >= b and b >= a` (`gen_fcmp`). `fmin(a, b)` and `fmax(a, b)` are the instructions: `b` if one is a NaN.
@@ -144,9 +162,10 @@ refuses every other one with error 6.
 | 0–72 | State: 0 error, 1 pass, 2 file, 3 files, 4 import depth, 5 source top, 6 output position, 8–13 lexer, 14 token cursor, 15/16 section and depth, 17 scope epoch, 18 slots, 19 block depth, 21 function, 24–27 operand, 28–31 counts of functions, constants, pool bytes, fixups, 32 capabilities, 33 format (0 `pe-exe`, 1 `elf-exe`, 2 `dll`, 3 `elf-so`), 49 the literal has a minus sign, 50–54 text layout, 58 directives seen, 59 top of the case values, 60 symbol of the last operand, 64 length of the text in `Src`, 65 thunk of a library, 73 what a vector operation has between `<` and `>`, 74 its `align`, 75 `bounded_reassoc`, 76/77 the unit uses `iota` / where its lanes are, 78/79 fingerprint of the `@wave` and state of the template |
 | 80–95 | Extent codes of the arguments of a call |
 | 96, 112 | IR values of the operands; initial value and variable of the loop-carried values |
-| 128–133, 181–191 | Code generator, `xmm` class: 128 class of a parallel copy, 129 volatile, 130 lost in calls, 131 classes with spilled values, 132 saved by the entry, 133 entry parameters with `proof.align`; 181 spilled, 182 used, 183 allocatable, 184–191 places of the parameters |
+| 128–133, 181–191 | Code generator, `xmm` class: 128 class of a parallel copy, 129 volatile, 130 lost in calls, 131 classes with spilled values, 132 saved by the function, 133 entry parameters with `proof.align`; 181 spilled, 182 used, 183 allocatable, 184–191 places of the parameters |
 | 134, 135 | SHA-256: bytes of the message that are hashed already; IR root: where the next 4 KiB of a line are complete |
-| 144–180 | Code generator: 144 nodes, 145 insertion point, 146/147 memory epoch, 148 loop depth, 149/150 block, 151 calls, 152 size of the code before optimization, 153 result of the statement, 154/155 value numbering, 156 what the function needs, 157 virtual registers, 158–161 used, spilled, allocatable and saved registers, 162–164 encoder pass, labels, jumps, 166 inline records, 168 what the flags hold, 170 volatile registers, 176–179 memory operand, 180 a function is ready |
+| 136 | `--verify` |
+| 144–180 | Code generator: 144 nodes, 145 insertion point, 146/147 memory epoch, 148 loop depth, 149/150 block, 151 calls, 152 estimated size of the code before optimization, 153 result of the statement, 154/155 value numbering, 156 what the function needs, 157 virtual registers, 158–161 used, spilled, allocatable and saved registers, 162–164 encoder pass, labels, jumps, 166 inline records, 168 what the flags hold, 170 volatile registers, 176–179 memory operand, 180 a function is ready |
 | 192, 256, 320 | Open blocks (bit set); moves of a parallel copy; values the arms yield |
 | 352, 358, 364/365 | `@type struct`: sizes, field counts, current one and their number |
 | 384, 400 | Cost of evicting each register; constants that have a register, and while a line is read the digits of a decimal literal (400–495) |
@@ -158,7 +177,8 @@ refuses every other one with error 6.
 | 3360, 3392, 3456, 3520 | Loop-carried types; header values (3432–3450 of a library: digest, IR root, record); read-only block; slots: `IR value << 16 \| type` (bit 8: out of scope) |
 | 4000 | Fields of the `@type struct`s (16 each): `name \| type << 16 \| offset << 32` |
 | 4096 | Functions (8 words): code position, parameters, parameter types, result type, call depth, extent codes of the parameters (2 words), `clobbered registers \| inline record << 20` |
-| 8192 | Call fixups; then the instruction boundary bitmap of the core safety check |
+| 8192 | Call fixups |
+| 8192, 32768, 40960, 45056, 53248, 61440 | Certifier, when the code is complete: bitmaps of the places a branch may reach and of the branch targets; callees of each function (8 words); frame, deepest use below it, color and depth of each function (8 words); function + 1 on each 64-byte line; state of the span, from 61472 `sha256_code`, from 61504 the epilogue that is due, from 61568 the stack of the search |
 | 16384, 24576, 32768, 40960 | Symbols: hash, spelling, global value, `epoch << 32 \| type << 16 \| slot` |
 | 49152 | Values of the cases of the open `switch` blocks, the work stack of the code generator, and (49152–49239, outside pass 3) SHA-256 schedule and state |
 | 51400, 52000 | SHA-256 of every file; open nodes of the IR root |
@@ -187,8 +207,9 @@ objects `jot_<unit>_cert_digest` and `jot_<unit>_ir_root`. It imports nothing.
 The IR root is the one Stage 0 gives the unit (`ir::merkle_root` in `src/jot_ir.hpp`): a SHA-256 tree over the lines of the
 canonical text, with the imported files behind the leading `@module` / `@cap.grant` lines, between which `@import` lines may
 stand (`root_step`). A line without a block, such as a `@const` table, is hashed in pieces of 4 KiB (`node_byte`), so its length
-does not matter. The certificate digest is the
-SHA-256 of the record, not Stage 0's certificate digest: `jotc` issues no certificate. The record:
+does not matter. `jot_<unit>_cert_digest` is the
+SHA-256 of the record, neither Stage 0's certificate digest nor the `cert` of `--verify`. `core_check=pass` stands for the
+certifier. The record:
 
 ```
 JOT-AOT/1
@@ -215,12 +236,53 @@ A `*_FIX` row is `position | symbol << 16 | offset << 32`; the symbols are 0 rea
 3 entry function. Read-only block: `ExeConst` at 0, region count at 32, scalar count at 40, rows `(KernelCtx offset, bytes or
 value)` at 48 and 176, zero words at 304, the constant pool at 320.
 
-The core safety check decodes the emitted user code twice: every instruction must be on the whitelist `X64_DECODE` (which
-has no `syscall`, `int`, indirect branch or RIP-relative form), and every branch must land on an instruction boundary or on
-`__jot_cap_gate`. `VEX_DECODE` is the list for the three VEX opcode maps, with the prefixes each opcode may have: the moves,
-arithmetic, FMA, compares, conversions, broadcasts and byte operations above, `shlx` / `shrx` / `sarx` and `vzeroupper`. EVEX, XOP,
-gathers, `vzeroall`, `vldmxcsr` and RIP-relative operands are not on it. `DllMain` and the thunk are constants of the linker and
-outside the checked range.
+## The certifier: `JOT-S1-CERT/1`
+
+`link_code` runs `tcb_certify` on the finished code before anything is laid out, for every format and for `--verify`. A
+violation is error 8 and no file is written. It decodes every byte from the first function to the end of the code and asks the
+rest of the compiler three things only: where the functions and the gate start, which capabilities the unit has, and which calling
+convention holds. `_start`, `__jot_cap_dispatch`, `DllMain` and the thunk of a library are constants of the linker and
+outside the certified range.
+
+**Vocabulary** (`hazard.filter`; `cert_decode`, `cert_facts`). `X64_FACTS` has a word per opcode of the one-byte and `0F` maps
+and the three VEX maps: operands, immediate, allowed prefixes, `W`, `L` and digits, register or memory forms, what the
+instruction writes. An instruction without a matching entry is a violation, so are repeated prefixes, unused `vvvv` bits and byte
+registers without REX that would be `ah`–`bh`. Not in it: `syscall`, `sysenter`, `int`, `in` / `out`, `rdtsc(p)`, indirect `jmp` / `call`,
+RIP-relative operands, `vzeroall`, gathers, `vldmxcsr`, EVEX, XOP. `idiv` is not in it either, since the subset has no signed
+division; there is no guard that would make it pass. `div r` has to be the last of `test r, r; jz; xor edx, edx; div r` (same register and
+width, not `rax` / `rdx` / `rsp`), and no branch may enter that sequence behind its first instruction (`cert_divide`).
+
+**Frames** (`abi.frame_check`; `cert_open`, `cert_step`, `cert_memory`). The prologue is read as pushes, `mov rbp, rsp`, `sub rsp, n` and
+saves of nonvolatile registers from the top of the frame down; each step leaves the instruction that undoes it on a stack, and the
+epilogue has to be exactly that stack. Between them nothing writes `rsp`, the frame pointer, or a nonvolatile register that was
+not saved, or overwrites a saved one's slot: `rsp` and the frame pointer may only be the base of operands between `rsp` and the
+saves, or of the arguments on the stack in the entry function. Nonvolatile are `rbx rbp rsi rdi r12`–`r15` and
+`xmm6`–`xmm15`, in an `elf-so` without `rsi rdi` and the `xmm` registers. There is one `ret`, at the end, so every path runs
+through that epilogue; if any instruction of the function has `L = 1`, `vzeroupper` is the one in front of the `ret`. At every call
+`rsp` is a multiple of 16. A frame has at most 4096 bytes.
+
+**Control flow** (`cfi.call_graph`; `cert_body`, `cert_call`, `cert_graph`). A branch stays in its function and reaches the first byte of an
+instruction that is not part of the prologue, of the epilogue behind its first instruction, or of one of the fixed
+sequences here. A call goes to the first byte of a function, on a 64-byte line, or to the gate. Between the functions there are
+only `nop`s. A depth-first search with three colors over the calls in the machine code finds cycles, the depth (the entry
+has 0, at most 16) and the deepest stack use (frames, return addresses and 48 bytes for the gate, at most 4096 bytes).
+
+**Capabilities** (`cap.gate_verify`; `cert_gate`, `cert_call`). A unit without capabilities has no gate and no call of one. Otherwise the
+24 bytes of `__jot_cap_gate`, its slot still 0, are the first span behind the runtime, where Suite 34 expects it, and not
+the last one as in the code of Stage 0. A call of the gate follows `mov ecx, 1..8` with a granted capability directly, and no branch reaches the call.
+
+**Certificate** (`report_cert`). `cert` is the SHA-256 of
+
+```
+"JOT-S1-CERT/1\n"  ir_root (32 bytes)  sha256_code (32 bytes)
+le32: granted_caps  used_caps  max_depth  max_stack_bytes  inst_count  fn_count
+```
+
+`sha256_code` covers the certified bytes, from the gate, if there is one, to the end of the code. `used_caps` are those of the
+operations the code calls the gate with. `inst_count` counts every decoded instruction, `nop`s included, and five for the gate;
+`fn_count` counts the spans: the functions, the entry and the gate. The certificate does not depend on a format:
+a unit without capabilities is certified as the code of its `dll`, every other unit as the code of its executables, which is the
+same for both systems. `ir_root` is the one of Stage 0, for units with capabilities too.
 
 ## Errors
 
@@ -234,8 +296,8 @@ outside the checked range.
 | 4 | Lexical or syntax error |
 | 5 | Semantic error: names, scopes, types, literal ranges, arity, region lengths, results, capabilities (any, in a library), more than seven parameters, an `f32` / `f64` result of an executable, a decimal literal that overflows or is rounded to 0, a `proof.align` of something else than a region and a power of two, `align=32` without `proof.align`, recursion or call depth over 16 |
 | 6 | Construct outside the Stage 1 subset |
-| 7 | Capacity: about 440 KiB per source file (less the spellings of all symbols), 448 KiB of code and tables, 512 KiB of image, 511 functions, 7168 distinct symbols, 254 tokens per line, 256 KiB of tables, 6 structs of 16 fields; per function 480 slots, 2038 IR nodes, 1022 labels (a `switch` case is one or two nodes and a label or two), 512 virtual registers, 62 nested blocks, 3840 bytes of frame in a library; a loop of a `bounded_reassoc` unit whose sums have to be split and whose copies do not fit |
-| 8 | Core safety check |
+| 7 | Capacity: about 440 KiB per source file (less the spellings of all symbols), 448 KiB of code and tables, 512 KiB of image, 600 000 bytes of code as estimated before optimization, 511 functions, 7168 distinct symbols, 254 tokens per line, 256 KiB of tables, 6 structs of 16 fields; per function 480 slots, 2038 IR nodes, 1022 labels (a `switch` case is one or two nodes and a label or two), 512 virtual registers, 62 nested blocks, 3840 bytes of frame; a loop of a `bounded_reassoc` unit whose sums have to be split and whose copies do not fit |
+| 8 | The certifier refuses the code: a hazard, a frame, a branch or call, recursion, depth over 16 or more than 4096 bytes of stack in the machine code, the gate |
 | 9 | The output cannot be written, or it is one of the source files |
 
 Narrower than Stage 0: an `@fn` has at most four parameters, whatever their types; decimal literals have at most 64 characters, and

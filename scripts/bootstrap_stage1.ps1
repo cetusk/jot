@@ -12,6 +12,9 @@
 #      capabilities is refused (error 5)
 #   5. jotc2.exe compiles the CLI examples: stdout, written files and exit codes equal those of the executables Stage 0
 #      builds from the same sources
+#   6. self-certification: jotc2.exe, jotc3.exe and the Linux process run `--verify` on stage1/jotc.jots, the thirteen pure
+#      units and the CLI examples: one VERIFIED line, the same cert and ir_root everywhere, the ir_root of `jot verify`
+#      (Stage 0), and no file written; a source that does not compile is an error with the same exit code
 #
 # Everything is written to a private %TEMP% directory that is deleted on exit. Exit status 0: every check passed.
 $ErrorActionPreference = 'Stop'
@@ -50,6 +53,16 @@ function Invoke-Jotc([string]$Compiler, [string]$Source, [string]$Output, [strin
     $r = Invoke-Exe $Compiler @($Source, $Output, $Format) $Root
     if ($r.ExitCode -ne 0) { throw "[stage1] $(Split-Path -Leaf $Compiler) $Source ($Format): $($r.Out.Trim()) (exit $($r.ExitCode))" }
     if ($r.Out -cne "BUILT $Output ($((Get-Item -LiteralPath $Output).Length) B)`n") { throw "[stage1] unexpected status line: $($r.Out)" }
+}
+
+# The line of <jotc> <input.jots> --verify
+function Get-Verdict([string]$Compiler, [string]$Source) {
+    $r = Invoke-Exe $Compiler @($Source, '--verify') $Root
+    if ($r.ExitCode -ne 0) { throw "[stage1] $(Split-Path -Leaf $Compiler) $Source --verify: $($r.Out.Trim()) (exit $($r.ExitCode))" }
+    if ($r.Out -cnotmatch '\AVERIFIED \w+ \(\d+ insts, \d+ fns, depth \d+, stack \d+ B\) cert=[0-9a-f]{64} ir_root=[0-9a-f]{64}\n\z') {
+        throw "[stage1] unexpected verdict: $($r.Out)"
+    }
+    $r.Out
 }
 
 function Invoke-Stage0([string]$Source, [string]$Output) {
@@ -133,7 +146,8 @@ try {
         [System.IO.File]::WriteAllBytes((Join-Path $d 'big.bin'), $big)
         [System.IO.File]::WriteAllText((Join-Path $d 'empty.txt'), '')
     }
-    foreach ($e in 'cli_hello_jot', 'cli_file_hash', 'cli_copy_upper', 'cli_multi_greet') {
+    $examples = 'cli_hello_jot', 'cli_file_hash', 'cli_copy_upper', 'cli_multi_greet'
+    foreach ($e in $examples) {
         Invoke-Stage0 "examples/$e.jots" (Join-Path $S0 "$e.exe")
         Invoke-Jotc $Jotc[2] "examples/$e.jots" (Join-Path $S2 "$e.exe") 'pe-exe'
     }
@@ -160,7 +174,31 @@ try {
         Write-Host "[stage1]   $($run -join ' ') -> exit $($b.ExitCode): $($b.Out.Trim())"
     }
 
-    Write-Host "[stage1] OK: pe-exe fixed point $(Get-Sha $Jotc[2]); elf-exe $(Get-Sha $Elf2); Linux re-run $linux; $($units.Count) units as .dll and .so; 4/4 examples, $($runs.Count) runs"
+    Write-Host '[stage1] certificates (--verify)'
+    $stray = Join-Path $Root '--verify'
+    if (Test-Path -LiteralPath $stray) { throw "[stage1] $stray exists" }
+    $sources = @('stage1/jotc') + $units + @($examples | ForEach-Object { "examples/$_" })
+    foreach ($d in 'examples', 'stdlib') { Copy-Item (Join-Path $Root "$d\*.jots") (Join-Path $Tmp $d) -Force }   # with the imported files
+    foreach ($u in $sources) {
+        $line = Get-Verdict $Jotc[2] "$u.jots"
+        if ((Get-Verdict $Jotc[3] "$u.jots") -cne $line) { throw "[stage1] $u --verify: jotc2.exe and jotc3.exe differ" }
+        if ($linux -eq 'identical') {
+            $r = Invoke-Exe $wsl @('--cd', $Tmp, '--', './jotc2', "$u.jots", '--verify') $Tmp
+            if ($r.ExitCode -ne 0 -or $r.Out -cne $line) { throw "[stage1] $u --verify: Windows jotc2.exe and Linux jotc2 differ: $($r.Out.Trim()) (exit $($r.ExitCode))" }
+        }
+        $r = Invoke-Exe $Jot @('verify', '--no-cache', "$u.jots") $Root
+        if ($r.ExitCode -ne 0 -or $r.Out -cnotmatch 'sha256_ir +([0-9a-f]{64})' -or -not $line.EndsWith("ir_root=$($Matches[1])`n")) { throw "[stage1] $u --verify: not the IR root of jot verify" }
+        Write-Host "[stage1]   $($line.Trim())"
+    }
+    $bad = Join-Path $Tmp 'bad.jots'
+    [System.IO.File]::WriteAllText($bad, "@module(bad)`n")
+    foreach ($n in 2, 3) {
+        $r = Invoke-Exe $Jotc[$n] @($bad, '--verify') $Root
+        if ($r.ExitCode -lt 2 -or $r.Out -cne "ERROR $($r.ExitCode)`n") { throw "[stage1] jotc$n.exe bad.jots --verify: $($r.Out.Trim()) (exit $($r.ExitCode))" }
+    }
+    if ((Test-Path -LiteralPath $stray) -or (Test-Path -LiteralPath (Join-Path $Tmp '--verify'))) { throw '[stage1] --verify wrote a file' }
+
+    Write-Host "[stage1] OK: pe-exe fixed point $(Get-Sha $Jotc[2]); elf-exe $(Get-Sha $Elf2); Linux re-run $linux; $($units.Count) units as .dll and .so; 4/4 examples, $($runs.Count) runs; $(@($sources).Count) sources certified"
 } finally {
     if (Test-Path $Tmp) { Remove-Item -Recurse -Force $Tmp }
 }

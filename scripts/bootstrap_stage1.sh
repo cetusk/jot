@@ -12,6 +12,9 @@
 #      is refused (error 5)
 #   5. jotc2 compiles the CLI examples: stdout, written files, file modes and exit codes equal those of the executables
 #      Stage 0 builds from the same sources
+#   6. self-certification: jotc2, jotc3 and the Windows process run `--verify` on stage1/jotc.jots, the thirteen pure units
+#      and the CLI examples: one VERIFIED line, the same cert and ir_root everywhere, the ir_root of `jot verify` (Stage 0),
+#      and no file written; a source that does not compile is an error with the same exit code
 #
 # Everything is written to a private temporary directory that is deleted on exit. Exit status 0: every check passed.
 set -euo pipefail
@@ -93,7 +96,8 @@ done
 
 echo "[stage1] CLI examples compiled by jotc2, against the executables of Stage 0"
 mkdir "${TMP}/s0" "${TMP}/s2"
-for e in cli_hello_jot cli_file_hash cli_copy_upper cli_multi_greet; do
+examples=(cli_hello_jot cli_file_hash cli_copy_upper cli_multi_greet)
+for e in "${examples[@]}"; do
     stage0 "examples/${e}.jots" "${TMP}/s0/${e}"
     compile "${TMP}/jotc2" "examples/${e}.jots" "${TMP}/s2/${e}" elf-exe
 done
@@ -132,4 +136,29 @@ run cli_multi_greet Ada greet.sh
 run cli_multi_greet Ada 'no such dir/x.sh'
 [[ "$("${TMP}/s2/greet.sh")" == "$("${TMP}/s0/greet.sh")" ]] || fail "greet.sh"
 
-echo "[stage1] OK: elf-exe fixed point $(sha "${TMP}/jotc2"); pe-exe $(sha "${TMP}/jotc2.exe"); Windows re-run ${windows}; ${#units[@]} units as .dll and .so; 4/4 examples, ${runs} runs"
+echo "[stage1] certificates (--verify)"
+[[ ! -e "${ROOT}/--verify" ]] || fail "${ROOT}/--verify exists"
+sources=(stage1/jotc "${units[@]}" "${examples[@]/#/examples/}")
+[[ "${windows}" == identical ]] && (cd "${ROOT}" && cp --parents examples/*.jots stdlib/*.jots "${TMP}")  # with the imported files
+for u in "${sources[@]}"; do
+    line="$("${TMP}/jotc2" "${u}.jots" --verify)" || fail "jotc2 ${u}.jots --verify: ${line}"
+    [[ "${line}" =~ ^VERIFIED\ [a-z0-9_]+\ \([0-9]+\ insts,\ [0-9]+\ fns,\ depth\ [0-9]+,\ stack\ [0-9]+\ B\)\ cert=[0-9a-f]{64}\ ir_root=([0-9a-f]{64})$ ]] ||
+        fail "unexpected verdict: ${line}"
+    root="${BASH_REMATCH[1]}"
+    [[ "$("${TMP}/jotc3" "${u}.jots" --verify)" == "${line}" ]] || fail "${u} --verify: jotc2 and jotc3 differ"
+    if [[ "${windows}" == identical ]]; then
+        [[ "$(cd "${TMP}" && ./jotc2.exe "${u}.jots" --verify)" == "${line}" ]] || fail "${u} --verify: Linux jotc2 and Windows jotc2.exe differ"
+    fi
+    "${JOT}" verify --no-cache "${u}.jots" >"${TMP}/log" 2>&1 || fail "jot verify ${u}.jots"
+    grep -q "sha256_ir  *${root}" "${TMP}/log" || fail "${u} --verify: not the IR root of jot verify"
+    echo "[stage1]   ${line}"
+done
+printf '@module(bad)\n' >"${TMP}/bad.jots"
+for n in 2 3; do
+    code=0
+    said="$("${TMP}/jotc${n}" "${TMP}/bad.jots" --verify)" || code=$?
+    [[ "${code}" -ge 2 && "${said}" == "ERROR ${code}" ]] || fail "jotc${n} bad.jots --verify: ${said} (exit ${code})"
+done
+[[ ! -e "${ROOT}/--verify" && ! -e "${TMP}/--verify" ]] || fail "--verify wrote a file"
+
+echo "[stage1] OK: elf-exe fixed point $(sha "${TMP}/jotc2"); pe-exe $(sha "${TMP}/jotc2.exe"); Windows re-run ${windows}; ${#units[@]} units as .dll and .so; 4/4 examples, ${runs} runs; ${#sources[@]} sources certified"
