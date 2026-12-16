@@ -57,9 +57,12 @@ C++23 製 Stage 0 処理系から脱却し、**`jot` 自身で書かれた独立
   - マルチファイル `@import`（決定論的合成・単一 Merkle ルート）、`.rodata` 静的バイトテーブル `@const`（`const.len` / 境界安全 `const.load<T>`）、CLI 向け `cap.args_count`・実行権限付き出力 `cap.fs_write_exec`、`jot fmt`、`kMaxFunctionSpans` 上限引き上げ（64 → 512）（33/33 スイート・475/475 Windows・475/475 Linux レビューチェック全通過）
 - **Phase S3（完了）**：純粋 `.jots` 製 Stage 1 コンパイラ `jotc` ＆ 3 段不動点ブートストラップ — [PHASE_S3_SPEC.md](PHASE_S3_SPEC.md)
   - `stage1/`（全 9 モジュール・125 `@fn` の純粋 `.jots` コンパイラ）が Stage 0 検証（`JOT-CERT/6` + `JOT-HYBRID/8`）を通過し、`jot0 → jotc1 → jotc2 → jotc3` で **`SHA-256(jotc2) == SHA-256(jotc3)`** および Windows / Linux 間のクロス OS ビット完全一致を達成（34/34 スイート・563/563 Windows・563/563 Linux レビューチェック全通過）
-- **Phase S4（S4A 完了 / S4B 準備完了）**：`jotc` への最適化・AVX2 移植 ＆ **真のセルフホスト対決ベンチマーク（Colab Xeon 上で `jotc2` vs GCC / Clang / Rustc）** — [PHASE_S4_SPEC.md](PHASE_S4_SPEC.md)
-  - **S4A-1 & S4A-2（完了）**：`stage1/jotc`（379 `@fn`・純粋 `.jots` 記述）に GPR/YMM グラフ彩色レジスタ割当・LICM・比較分岐融合・ブランチレス `cmov`・`unroll(U)`・`f32`/`f64`・AVX2 4 並列 FMA ツリー分割・32B バイト SIMD・`dll` / `elf-so` 共有ライブラリ出力を完全統合。数値計算＋標準コンテナ全 **13 ユニット（26 ライブラリ）** のライブ実行一致・Stage 0 同等〜逆転速度・**`SHA-256(jotc2) == SHA-256(jotc3)`** クロス OS 完全一致を達成（35/35 スイート・635/635 Windows・635/635 Linux レビューチェック全通過）
-  - **S4B（次）**：Colab Xeon 上に純粋 `.jots` 製 `jotc2` のみを持ち込み、GCC 13 / Clang / Rustc と同一条件で実機対決ベンチマーク
+- **Phase S4（完了）**：`jotc` への最適化・AVX2 移植 ＆ **真のセルフホスト対決ベンチマーク（Colab Xeon 上で `jotc2` vs GCC 13 / Clang 18 / Rust 1.75）** — [PHASE_S4_SPEC.md](PHASE_S4_SPEC.md)
+  - **S4A（完了）**：`stage1/jotc`（386 `@fn`・純粋 `.jots`）に GPR/YMM グラフ彩色・LICM・`cmov`・`unroll(U)`・AVX2 4 並列 FMA・32B バイト SIMD・`dll`/`elf-so` 出力を統合（35/35 スイート・635/635 チェック全通過、`SHA-256(jotc2) == SHA-256(jotc3)` クロス OS 一致）
+  - **S4B（完了）**：Colab Xeon 上で純粋 `.jots` 製 `jotc2 → jotc3` のライブ不動点実証後、`jotc3` 出力 12 `.so` を GCC 13.3 / Clang 18.1 / Rust 1.75 と実測比較（ビルド 28 ms＝Clang 7.8× / GCC 10.3× / Rust 33.5×；`norm_l2_f64`・`binary_search_u64`・`str_utf8_search` ASCII 最速、`dot_f64`/`dot_f32` で Clang `-ffast-math` と互角）
+- **Phase S5（着手中）**：自己ホスト Minimal TCB 検証器（`JOT-S1-CERT/1`）＆ コード生成基盤の底上げ — [PHASE_S5_SPEC.md](PHASE_S5_SPEC.md)
+  - **S5A**：独立マシン語検証器（ハザード遮断・検査付き除算・フレーム＆非揮発レジスタ・`vzeroupper`・CFI＆非巡回コールグラフ・Capability ゲート隔離・SHA-256 証明書 `JOT-S1-CERT/1`）と `jotc <file> --verify` を純粋 `.jots` に統合し、`jotc2` の自己認証を達成
+  - **S5B**：Colab 実測で見えた 3 点のコード生成改善（`vec_push_filter_u64` ブランチレス条件追記、`axpy_f32` 4× ポインタカーソル展開、`hashmap_u64` / 混在 UTF-8 の強度低減＆内側ループ配置最適化）
 
 ---
 
