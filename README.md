@@ -39,7 +39,7 @@ C / C++ / Fortran、および既存のコンパイラ基盤（LLVM / GCC）が�
 - **フェーズ別実装仕様**
   - [docs/MILESTONE_0_1_SPEC.md](docs/MILESTONE_0_1_SPEC.md) / [docs/PHASE_1_SPEC.md](docs/PHASE_1_SPEC.md) / [docs/PHASE_1_2_SPEC.md](docs/PHASE_1_2_SPEC.md) / [docs/PHASE_2_SPEC.md](docs/PHASE_2_SPEC.md)
   - [docs/PHASE_2_1_SPEC.md](docs/PHASE_2_1_SPEC.md) / [docs/PHASE_2_2_SPEC.md](docs/PHASE_2_2_SPEC.md) / [docs/PHASE_2_3_SPEC.md](docs/PHASE_2_3_SPEC.md) / [docs/PHASE_2_4_SPEC.md](docs/PHASE_2_4_SPEC.md) / [docs/PHASE_2_5_SPEC.md](docs/PHASE_2_5_SPEC.md)
-  - [docs/PHASE_S1_SPEC.md](docs/PHASE_S1_SPEC.md) / [docs/PHASE_S2_SPEC.md](docs/PHASE_S2_SPEC.md) / [docs/PHASE_S3_SPEC.md](docs/PHASE_S3_SPEC.md) / [docs/PHASE_S4_SPEC.md](docs/PHASE_S4_SPEC.md) / [docs/PHASE_S5_SPEC.md](docs/PHASE_S5_SPEC.md) / [docs/PHASE_3_SPEC.md](docs/PHASE_3_SPEC.md) / [docs/PHASE_3_5_SPEC.md](docs/PHASE_3_5_SPEC.md)
+  - [docs/PHASE_S1_SPEC.md](docs/PHASE_S1_SPEC.md) / [docs/PHASE_S2_SPEC.md](docs/PHASE_S2_SPEC.md) / [docs/PHASE_S3_SPEC.md](docs/PHASE_S3_SPEC.md) / [docs/PHASE_S4_SPEC.md](docs/PHASE_S4_SPEC.md) / [docs/PHASE_S5_SPEC.md](docs/PHASE_S5_SPEC.md) / [docs/PHASE_3_SPEC.md](docs/PHASE_3_SPEC.md) / [docs/PHASE_3_5_SPEC.md](docs/PHASE_3_5_SPEC.md) / [docs/PHASE_4_1_SPEC.md](docs/PHASE_4_1_SPEC.md)
 
 ## 現在の到達点（Phase 2.1〜2.5 ＋ Stage 1 セルフホスト S1〜S5 ＋ Phase 3 / 3.5 完了）
 
@@ -47,10 +47,11 @@ C / C++ / Fortran、および既存のコンパイラ基盤（LLVM / GCC）が�
 - **メモリ安全と標準ライブラリ**：`ScopedVaArena` と借用／非重複／2冪証明、検証済み `stdlib/`（`Vec` / `Str` [320B `@const` UTF-8 DFA] / `HashMap` / `RingBuf` / Shell & 8-bit LSD Radix ソート）
 - **Capability I/O**：`@cap.grant(...)` と封印ゲート経由の `stdio` / `fs` / `clock` / `args`、`SupervisoryWatchdog` 監視下の `jot run`
 - **スタンドアロン AOT**：`jot build` が外部リンカなしで `.dll` / `.obj` / `.o`（x86-64・AArch64）/ `.so` と C23 / Rust FFI を出力（検証済み純粋ユニットのみ）
-- **スタンドアロン実行バイナリ（Phase S1〜S2）**：`jot build --format pe-exe / elf-exe` が CRT / libc・外部リンカなしの Windows `.exe`（`kernel32.dll` のみ）と Linux 静的 ELF を出力（`@import`・`@const` 静的バイト表・`cap.args_count`・`cap.fs_write_exec`・最大 1,024 関数対応）
-- **Stage 1 自己ホスト最適化コンパイラ＋独立 Minimal TCB 検証器（Phase S3〜3.5）**：100% 純粋 `.jots` 記述のネイティブ最適化コンパイラ [stage1/jotc.jots](stage1/jotc.jots)（491 `@fn`・GPR/YMM グラフ彩色・15 YMM ゼロスピル・`vgatherdps` / `vmovntps`+`sfence` / `idot.i8x16` / `fexp.fast`・独立 Minimal TCB 検証器 `JOT-S1-CERT/1`・`--verify` 自己認証・`pe-exe`/`elf-exe`/`dll`/`elf-so` 出力）が `jot0 → jotc1 → jotc2 → jotc3` で **`SHA-256(jotc2) == SHA-256(jotc3)`** ＆ **Peak RSS 384 KiB（単体カーネル）／1,152 KiB（491 関数自己コンパイル）** を達成
+- **スタンドアロン実行バイナリ（Phase S1〜S2）**：`jot build --format pe-exe / elf-exe` が CRT / libc・外部リンカなしの Windows `.exe`（`kernel32.dll` のみ）と Linux 静的 ELF を出力（`@import`・`@const` 静的バイト表・`cap.args_count`・`cap.fs_write_exec`・最大 2,047 関数対応）
+- **Stage 1 自己ホスト最適化コンパイラ＋独立 Minimal TCB 検証器（Phase S3〜3.5）**：100% 純粋 `.jots` 記述のネイティブ最適化コンパイラ [stage1/jotc.jots](stage1/jotc.jots)（509 関数・最大 2,047 関数のモジュール対応・GPR/YMM グラフ彩色・15 YMM ゼロスピル・`vgatherdps` / `vmovntps`+`sfence` / `idot.i8x16` / `fexp.fast`・独立 Minimal TCB 検証器 `JOT-S1-CERT/1`・`--verify` 自己認証・`pe-exe`/`elf-exe`/`dll`/`elf-so` 出力）が `jot0 → jotc1 → jotc2 → jotc3` で **`SHA-256(jotc2) == SHA-256(jotc3)`** ＆ **Peak RSS 384 KiB（単体カーネル）／1,152 KiB（491 関数自己コンパイル）** を達成
 - **純粋 `.jots` HPC・AI カーネル 11 種（Phase 3 / 3.5）**：`gemm_f32`（**Core i7-12700K 8 P-core で 950.4 GFLOP/s**・6,144 B 検証済 DLL・EPYC `256³` OpenBLAS 超え）、`flash_attn_tile_f32`（4 クエリ K/V 再利用・0 B 追加ヒープ・Clang/GCC 比 2.4–3.3×）、`fft_radix4_f32`（64K で FFTW3 の 87.6%・PyTorch 比 2.5–4.5×）、`q8_gemm_f32` / `q8_gemv_f32`（#1）、`softmax_f32`（PyTorch 比 2.06×）、`rmsnorm_f32`（PyTorch 比 11.5×）、`triad_nt_f32`（#1）、`stencil_heat2d_f32`、`spmv_csr_f32`、`gemv_f32`
-- **クロス ISA**：純粋計算ユニット＋全 11 カーネルを汎用 `@wave` → AArch64 NEON（認証リテラルプール対応）で合成し、ARM64 Minimal TCB 検証＋ x86-64 ネイティブ実行との一致を確認
+- **ハードリアルタイム核（Phase 4.0 / 4.1）**：`req proof.zero_alloc()` と `req proof.wcet_cycles(N)` を Stage 0 / Stage 1 の独立したマシン語 WCET 解析器が静的に検証（コストモデル上の上限。L1 外ミス・割り込みは含まない）。純粋 `.jots` カーネル 3 種（`rt_pid_control_f32` / `rt_rigid_step_f32` / `rt_audio_biquad_f32`）とホスト側ヘッダ [src/jot_realtime.hpp](src/jot_realtime.hpp)（`RtClock` / `RtTripleBuffer` / `RtFixedStep` / `RtFramePacer`）
+- **クロス ISA**：純粋計算ユニット＋全 14 カーネルを汎用 `@wave` → AArch64 NEON（認証リテラルプール対応）で合成し、ARM64 Minimal TCB 検証＋ x86-64 ネイティブ実行との一致を確認
 
 ## Stage 0 / Stage 1 クイックスタート（Windows x86-64 / MSVC）
 

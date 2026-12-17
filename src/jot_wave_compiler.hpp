@@ -335,6 +335,8 @@ enum class Op : uint8_t {
     IDot,          // idot.i8x16(A, i, B, j): lane l = sum_{t<2} i32(A[i+2l+t]) * i32(B[j+2l+t]); index2 / region2: the B access
     ReduceMax,     // reduce.max over v<8,f32>: the reduce.add tree with fmax
     FExp,          // fexp.fast: kExpFast below, every step one IEEE operation or one exact i32 lane operation
+    // Phase 4.1
+    MaskLtF,       // mask.lt_f32(x, y): lane l = x_l < y_l (ordered: a NaN lane compares false)
 };
 
 // fexp.fast(x), bit for bit the same on every back end (max / min return their second operand when one side is NaN):
@@ -1898,6 +1900,13 @@ private:
                        : "mask.lt_u32: the vector operand must be iota<8>() (lanes compared as signed dwords)");
             }
             s.obligation = affine.empty() ? P.size_text : affine;
+        } else if (op == "mask.lt_f32") {
+            expect_args(a, 2, op);
+            result(Ty::Mask);
+            s.op = Op::MaskLtF;
+            s.args.push_back(typed(a[0], Ty::VF32, op));
+            s.args.push_back(typed(a[1], Ty::VF32, op));
+            s.obligation = "exact: lane l = x_l < y_l, ordered (NaN compares false)";
         } else if (op == "mask.all_true<8>" || op == "mask.all_true<4>") {
             expect_args(a, 0, op);
             result(op == "mask.all_true<8>" ? Ty::Mask : Ty::Mask4);
@@ -2423,6 +2432,7 @@ enum class MOp : uint8_t {
     VCvtTPS2DQ,  // ymm = 8 x i32 trunc(f32 u0)
     VCvtDQ2PS,   // ymm = 8 x f32(i32 u0)
     VPShufD,     // xmm = vpshufd(u0, imm)
+    VCmpPS,      // ymm = per lane (u0 <pred imm> u1) ? all ones : 0  (Phase 4.1: 0x11 LT_OQ)
     VExtractI,   // xmm = upper 128 bits of the integer ymm u0
     // Phase S2
     ConstLoad,   // Asm::const_load: def (early clobber) <- u0 < imm ? T const_pool[off + u0 * sub] : 0; u1: &KernelCtx ;
@@ -4094,6 +4104,15 @@ private:
                 def_g(mk);
                 return;
             }
+            case Op::MaskLtF: {
+                const int d = new_vreg(true);
+                MInst m{.op = MOp::VCmpPS, .def = d, .imm = 0x11};
+                m.u[0] = vec_of(s.args[0]);
+                m.u[1] = vec_of(s.args[1]);
+                emit(std::move(m));
+                def_g(d);
+                return;
+            }
             case Op::MaskAllTrue: return;  // re-materialized at every use
             case Op::IDot: {  // vpmovsxbw x 2 ; vpmaddwd: |pair sum| <= 2 * 128 * 128 = 2^15, exact in i32
                 const int x = load_sxbw(s.region, s.index, c), y = load_sxbw(s.region2, s.index2, c);
@@ -5514,6 +5533,7 @@ private:
             case MOp::VSqrt: case MOp::VCvtSI: case MOp::VCvtF: case MOp::VCvtT: case MOp::VPInt: case MOp::SpillLoad:
             case MOp::VPBcastB: case MOp::VPCmpEqB: case MOp::VPMovMskB: case MOp::ConstLoad:
             case MOp::VPMovSxBW: case MOp::VPSllDI: case MOp::VCvtTPS2DQ: case MOp::VCvtDQ2PS: case MOp::VPShufD: case MOp::VExtractI:
+            case MOp::VCmpPS:
                 return m.def >= 0;
             default: return false;
         }
@@ -7031,6 +7051,7 @@ inline void emit_function(CodeBuffer& b, const Program& P, Lowerer& L, const All
             case MOp::VBcastReg: a.vbroadcastss_rr(R(m.def), R(m.u[0])); break;
             case MOp::VMovD: a.vmovd_from_gp32(R(m.def), R(m.u[0])); break;
             case MOp::VPBcastD: a.vpbroadcastd(R(m.def), R(m.u[0])); break;
+            case MOp::VCmpPS: a.vcmpps(R(m.def), R(m.u[0]), R(m.u[1]), uint8_t(m.imm)); break;
             case MOp::VPCmpGtD: a.vpcmpgtd(R(m.def), R(m.u[0]), rm(m, 1)); break;
             case MOp::VMaskLoad: a.vmaskmovps_load(R(m.def), R(m.u[0]), M(m.m)); break;
             case MOp::VPMaskLoad: a.vpmaskmovd_load(R(m.def), R(m.u[0]), M(m.m)); break;

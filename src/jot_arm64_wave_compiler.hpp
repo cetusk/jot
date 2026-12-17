@@ -1875,6 +1875,16 @@ private:
                 }
                 return;
             }
+            case Op::MaskLtF: {  // x < y  ==  fcmgt(y, x), lane-wise all ones / zero
+                for (int p = 0; p < 2; ++p) {
+                    reset_scratch();
+                    const unsigned x = qs(s.args[0], p), y = qs(s.args[1], p);
+                    const unsigned d = qd(s.dst, p);
+                    A.fcmgt_v(d, y, x, false);
+                    qput(s.dst, p, d);
+                }
+                return;
+            }
             case Op::MaskLt:
             case Op::MaskLt64: {
                 const bool q4 = s.op == Op::MaskLt64;

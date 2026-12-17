@@ -672,6 +672,13 @@ std::expected<Pipeline, std::string> run_pipeline(const std::filesystem::path& p
                                       P.cert.call_graph_depth, P.cert.call_graph_max_stack, spans.empty() ? " (entry only)" : spans));
     }
 
+    if (c.wcet_budget != 0) {  // Phase 4.1A
+        const uint64_t w = P.cert.wcet_upper_cycles;
+        P.steps.push_back(w == 0 ? std::format("[tcb.wcet]    wcet_upper=? / {} cycles (FAIL)", c.wcet_budget)
+                                 : std::format("[tcb.wcet]    wcet_upper={} / {} cycles ({})", w, c.wcet_budget, w <= c.wcet_budget ? "PASS" : "FAIL"));
+    }
+    if (c.zero_alloc) P.steps.push_back(std::format("[tcb.rt]      zero_alloc={}", (c.granted_caps & ~kRtAllowedCaps) == 0 ? "PASS" : "FAIL"));
+
     // ---- provenance cross-check: encoder PCs == independently decoded boundaries ----------
     std::set<size_t> tcb_pcs, prov_pcs;
     for (const auto& i : P.cert.listing) tcb_pcs.insert(i.offset);
@@ -712,6 +719,9 @@ void print_certificate(const Pipeline& P) {
     jot_io::println("  code_size      {} bytes", c.code_size);
     jot_io::println("  inst_count     {}", c.inst_count);
     jot_io::println("  cert_digest    {}", to_hex(c.cert_digest));
+    if (c.rt.wcet_budget != 0 && c.wcet_upper_cycles != 0) {
+        jot_io::println("  wcet_upper     {} of {} cycles declared", c.wcet_upper_cycles, c.rt.wcet_budget);
+    }
     jot_io::println("  verdict        {}", P.ok() ? "VERIFIED" : "REJECTED");
     if (!c.diagnostics.empty()) print_diagnostics(c.diagnostics);
 }
@@ -936,6 +946,13 @@ std::string pipeline_json(const Pipeline& P, const HybridRun* H = nullptr) {
         .add("mnemonic_agreement", jnum(uint64_t(P.mnemonic_agree)))
         .add("diagnostics_count", jnum(uint64_t(diags.size())))
         .add("diagnostics", diagnostics_json(diags));
+    if (P.cert.rt.any()) {  // Phase 4.1A (absent for every other unit)
+        o.add("realtime", JObj()
+                              .add("zero_alloc", jbool(P.cert.rt.zero_alloc))
+                              .add("wcet_budget_cycles", P.cert.rt.wcet_budget ? jnum(P.cert.rt.wcet_budget) : std::string("null"))
+                              .add("wcet_upper_cycles", P.cert.wcet_upper_cycles ? jnum(P.cert.wcet_upper_cycles) : std::string("null"))
+                              .str());
+    }
     if (H) o.add("hybrid_verify", hybrid_json(H->rep)).add("cache", cache_json(*H));
     o.add("verdict", jstr(P.ok() && (!H || H->rep.verified) ? "VERIFIED" : "REJECTED"));
     return o.str();

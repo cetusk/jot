@@ -64,9 +64,9 @@
     }
     %verify:u64 = load.scalar<u64>(Work, 136)
     %write:bool = cmp.eq(%verify, 0)
-    wave.for %seg = 0 to 512 step 1 unroll(1) {
-      proof.terminates(steps = 512)
-      proof.affine_bounds(%seg < 512)
+    wave.for %seg = 0 to 1024 step 1 unroll(1) {
+      proof.terminates(steps = 1024)
+      proof.affine_bounds(%seg < 1024)
       %file:u64 = load.scalar<u64>(Work, 38)
       %c_1:bool = cmp.ne(%file, 0)
       wave.if (%c_1) {
@@ -116,7 +116,7 @@
     %t_1:bool = cmp.eq(%t, 5)
     %k7:u64 = const.u64(7)
     call.direct(need, Work, %t_1, %k7)
-    call.direct(link_code, Work, Out)
+    call.direct(link_code, Work, Src, Out)
     %c_3:u64 = load.scalar<u64>(Work, 0)
     %c_t_2:bool = cmp.eq(%c_3, 0)
     %c_4:bool = bit.and(%c_t_2, %write)

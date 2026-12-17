@@ -7,14 +7,14 @@
 #   2. jotc1 compiles stage1/jotc.jots -> jotc2, jotc2 compiles it       -> jotc3; SHA-256(jotc2) == SHA-256(jotc3)
 #   3. jotc2 and jotc3 emit the Windows pe-exe of jotc: the same bytes; under WSL that jotc2.exe also runs as a Windows
 #      process and must reproduce both images byte for byte
-#   4. jotc2 and jotc3 compile the thirteen pure units (scalar, f32 / f64, AVX2) and the eleven kernels (kernels/) to shared
+#   4. jotc2 and jotc3 compile the thirteen pure units (scalar, f32 / f64, AVX2) and the fourteen kernels (kernels/) to shared
 #      libraries, .dll and .so each: the same bytes, also from the Windows process; the format follows from the output name;
 #      a unit with capabilities is refused (error 5)
 #   5. jotc2 compiles the CLI examples: stdout, written files, file modes and exit codes equal those of the executables
 #      Stage 0 builds from the same sources
 #   6. self-certification: jotc2, jotc3 and the Windows process run `--verify` on stage1/jotc.jots, the thirteen pure units,
-#      the eleven kernels, the CLI examples and examples/spmv_csr_f32: one VERIFIED line, the same cert and ir_root everywhere, the ir_root of
-#      `jot verify` (Stage 0), and no file written; a source that does not compile is an error with the same exit code
+#      the fourteen kernels, the CLI examples and examples/spmv_csr_f32: one VERIFIED line, the same cert and ir_root everywhere, the ir_root of
+#      `jot verify` (Stage 0), and no file written; the rt_* kernels also prove wcet and zero_alloc in both stages; a source that does not compile is an error with the same exit code
 #
 # Everything is written to a private temporary directory that is deleted on exit; Stage 0 runs with --no-cache, so it leaves no
 # .jot-cache in the repository. Exit status 0: every check passed.
@@ -73,8 +73,9 @@ units=(examples/binary_search_u64 examples/fnv1a_hash_u8 stdlib/vec_push_filter_
 dense=(kernels/gemm_f32 kernels/gemv_f32 kernels/triad_nt_f32)
 sparse=(kernels/spmv_csr_f32 kernels/fft_radix4_f32 kernels/stencil_heat2d_f32)
 ai=(kernels/q8_gemv_f32 kernels/q8_gemm_f32 kernels/rmsnorm_f32 kernels/softmax_f32 kernels/flash_attn_tile_f32)
-[[ -d kernels ]] || { dense=(); sparse=(); ai=(); echo "[stage1]   kernels skipped: this tree has no kernels directory"; }
-kernels=("${dense[@]}" "${sparse[@]}" "${ai[@]}")
+rt=(kernels/rt_pid_control_f32 kernels/rt_rigid_step_f32 kernels/rt_audio_biquad_f32)
+[[ -d kernels ]] || { dense=(); sparse=(); ai=(); rt=(); echo "[stage1]   kernels skipped: this tree has no kernels directory"; }
+kernels=("${dense[@]}" "${sparse[@]}" "${ai[@]}" "${rt[@]}")
 libs=("${units[@]}" "${kernels[@]}")
 [[ "${windows}" == identical ]] && (cd "${ROOT}" && cp --parents "${libs[@]/%/.jots}" "${TMP}")
 for u in "${libs[@]}"; do
@@ -149,15 +150,18 @@ sources=(stage1/jotc "${units[@]}" "${examples[@]/#/examples/}")
 [[ "${windows}" == identical ]] && (cd "${ROOT}" && cp --parents examples/*.jots stdlib/*.jots "${TMP}")  # with the imported files
 for u in "${sources[@]}" "${kernels[@]}" examples/spmv_csr_f32; do
     line="$("${TMP}/jotc2" "${u}.jots" --verify)" || fail "jotc2 ${u}.jots --verify: ${line}"
-    [[ "${line}" =~ ^VERIFIED\ [a-z0-9_]+\ \([0-9]+\ insts,\ [0-9]+\ fns,\ depth\ [0-9]+,\ stack\ [0-9]+\ B\)\ cert=[0-9a-f]{64}\ ir_root=([0-9a-f]{64})$ ]] ||
+    [[ "${line}" =~ ^VERIFIED\ [a-z0-9_]+\ \([0-9]+\ insts,\ [0-9]+\ fns,\ depth\ [0-9]+,\ stack\ [0-9]+\ B\)\ cert=[0-9a-f]{64}\ ir_root=([0-9a-f]{64})(\ wcet=[0-9]+/[0-9]+\ zero_alloc)?$ ]] ||
         fail "unexpected verdict: ${line}"
     root="${BASH_REMATCH[1]}"
+    realtime="${BASH_REMATCH[2]}"
+    if [[ "${u}" == kernels/rt_* ]]; then [[ -n "${realtime}" ]]; else [[ -z "${realtime}" ]]; fi || fail "${u} --verify: real-time proofs: ${line}"
     [[ "$("${TMP}/jotc3" "${u}.jots" --verify)" == "${line}" ]] || fail "${u} --verify: jotc2 and jotc3 differ"
     if [[ "${windows}" == identical ]]; then
         [[ "$(cd "${TMP}" && ./jotc2.exe "${u}.jots" --verify)" == "${line}" ]] || fail "${u} --verify: Linux jotc2 and Windows jotc2.exe differ"
     fi
     "${JOT}" verify --no-cache "${u}.jots" >"${TMP}/log" 2>&1 || fail "jot verify ${u}.jots"
     grep -q "sha256_ir  *${root}" "${TMP}/log" || fail "${u} --verify: not the IR root of jot verify"
+    [[ -z "${realtime}" ]] || { grep -q 'wcet_upper=[0-9]* / [0-9]* cycles (PASS)' "${TMP}/log" && grep -q 'zero_alloc=PASS' "${TMP}/log"; } || fail "${u}: real-time proofs of jot verify"
     echo "[stage1]   ${line}"
 done
 printf '@module(bad)\n' >"${TMP}/bad.jots"
@@ -168,4 +172,4 @@ for n in 2 3; do
 done
 [[ ! -e "${ROOT}/--verify" && ! -e "${TMP}/--verify" ]] || fail "--verify wrote a file"
 
-echo "[stage1] OK: elf-exe fixed point $(sha "${TMP}/jotc2"); pe-exe $(sha "${TMP}/jotc2.exe"); Windows re-run ${windows}; ${#units[@]} units as .dll and .so; 4/4 examples, ${runs} runs; ${#sources[@]} sources certified; Phase 3.1: ${#dense[@]} kernels as .dll and .so, certified; Phase 3.2: ${#sparse[@]} kernels as .dll and .so, certified; Phase 3.3: ${#ai[@]} kernels as .dll and .so, certified; ${#kernels[@]} kernels in all"
+echo "[stage1] OK: elf-exe fixed point $(sha "${TMP}/jotc2"); pe-exe $(sha "${TMP}/jotc2.exe"); Windows re-run ${windows}; ${#units[@]} units as .dll and .so; 4/4 examples, ${runs} runs; ${#sources[@]} sources certified; Phase 3.1: ${#dense[@]} kernels as .dll and .so, certified; Phase 3.2: ${#sparse[@]} kernels as .dll and .so, certified; Phase 3.3: ${#ai[@]} kernels as .dll and .so, certified; Phase 4.1: ${#rt[@]} kernels as .dll and .so, certified with wcet and zero_alloc; ${#kernels[@]} kernels in all"

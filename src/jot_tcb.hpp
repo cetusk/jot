@@ -93,7 +93,13 @@
 //   * @const bytes <Name> = hex(..) tables (ir.const_invalid / ir.const_duplicate) are laid out by build_const_pool(); the
 //     pool is part of the contract MAC and is the only memory KernelCtx::const_pool may name. const.len / const.load<T>
 //     statements need an existing table of whole T elements (ir.const_op).
-//   * cap.args_count (op 7, args) and cap.fs_write_exec (op 8, fs_write); up to 1024 functions per buffer.
+//   * cap.args_count (op 7, args) and cap.fs_write_exec (op 8, fs_write); up to 2048 functions per buffer.
+//
+// Phase 4.1A (PHASE_4_1_SPEC.md section 2): hard real-time requirements, each at most once per unit.
+//   * req proof.zero_alloc(): only @cap.grant(none) / clock / watchdog; stdio, fs_read, fs_write and args are rt.forbidden_cap.
+//   * req proof.wcet_cycles(N), 1 <= N <= 10^12: WcetAnalyzer derives an upper bound of the cycles of one invocation from the
+//     machine code and the req proof.size bounds alone (wcet.unbounded_loop, wcet.irreducible, wcet.budget_exceeded).
+//   Both are recorded in the certificate (RtPolicy, wcet_upper_cycles) and bound into its digest iff declared.
 #pragma once
 
 #include "jot_ir.hpp"
@@ -213,6 +219,9 @@ struct IrContract {
     size_t bounds_witnesses = 0;         // proof.bounds(<idx> < <len>) witnesses in @wave
     // ---- Phase 2.4: @cap.grant(none | c1, c2, ...) capability lattice (CapBit mask, 0 = none) ----------
     uint32_t granted_caps = 0;
+    // ---- Phase 4.1A: hard real-time requirements ---------------------------------------------------------
+    bool zero_alloc = false;         // req proof.zero_alloc()
+    uint64_t wcet_budget = 0;        // req proof.wcet_cycles(N); 0: not declared
     // ---- Phase S2: the @const tables (nullptr: none), the memory KernelCtx::const_pool must name -----------
     std::shared_ptr<const ConstPool> const_pool;
     // Process-private authenticator (HMAC-SHA256 under a per-process random key) over every field
@@ -233,7 +242,8 @@ inline constexpr uint32_t kCallGraphMaxDepth = 16;       // abi.call_graph(max_d
 inline constexpr uint32_t kCallGraphMaxStack = 4096;     // abi.call_graph(max_stack_bytes=S): 1 <= S <= 4096
 inline constexpr uint32_t kFnStackBoundMax = 4096;       // @fn proof.stack_bound(B): 0 <= B <= 4096
 inline constexpr uint64_t kWhileMaxSteps = 16777216;     // wave.while proof.terminates(max_steps = <const>)
-inline constexpr size_t kMaxFunctionSpans = 1024;        // functions per verified code buffer
+inline constexpr size_t kMaxFunctionSpans = 1024;        // functions per verified code buffer, default of X64Policy
+inline constexpr size_t kMaxUnitFunctionSpans = 2048;    // the same for a compiled unit (x64_policy; Phase 4.0)
 
 // Alignment pad of a canonical frame with P pushes and `scratch` (a multiple of 8) scratch bytes: the
 // 0 or 8 bytes that make (8 + 8*P + 16*X + scratch + pad) % 16 == 0.
@@ -261,6 +271,10 @@ inline uint32_t spill_frame_bytes(uint16_t save_gprs, uint16_t save_xmms, uint32
     if (X == 0 && scratch == 0) return 0;
     return 16u * X + scratch + spill_frame_pad(P, scratch);
 }
+
+// Phase 4.1A: req proof.wcet_cycles(N) range, and the capabilities a req proof.zero_alloc() unit may hold.
+inline constexpr uint64_t kWcetMaxBudget = 1'000'000'000'000ull;
+inline constexpr uint32_t kRtAllowedCaps = kCapClock | kCapWatchdog;
 
 struct IrCheckResult {
     bool ok = false;
@@ -360,6 +374,9 @@ inline void absorb_contract(Sha256& h, const IrContract& c) {
     // Phase 2.4: the granted capability set.
     str("JOT-CONTRACT/2.4");
     h.update_u32(c.granted_caps);
+    // Phase 4.1A: real-time requirements.
+    h.update_u8(c.zero_alloc ? 1 : 0);
+    h.update_u64(c.wcet_budget);
     // Phase S2: the @const table pool.
     str("JOT-CONTRACT/S2");
     h.update_u64(c.const_pool ? c.const_pool->tables.size() : 0);
@@ -448,7 +465,7 @@ inline bool same_authenticated_fields(const IrContract& a, const IrContract& b) 
     }
     // Phase 2.3 / 2.4 fields (absorb_contract order).
     return a.arena_reqs == b.arena_reqs && a.borrow_reqs == b.borrow_reqs && a.pow2_params == b.pow2_params &&
-           a.granted_caps == b.granted_caps && same_const_pool(a, b);
+           a.granted_caps == b.granted_caps && a.zero_alloc == b.zero_alloc && a.wcet_budget == b.wcet_budget && same_const_pool(a, b);
 }
 
 // Phase 2.2 naming alias (PHASE_2_2_SPEC): field-wise equality of the authenticated contract fields.
@@ -1809,6 +1826,24 @@ inline IrCheckResult verify_ir(const UnitIR& ir) {
                     } else {
                         res.contract.pow2_params.push_back(uint8_t(idx));
                     }
+                } else if (c->name == "proof.zero_alloc") {
+                    // req proof.zero_alloc()
+                    if (s.head != "req proof.zero_alloc()") {
+                        add("ir.zero_alloc_invalid", where, "proof.zero_alloc() takes no argument");
+                    } else if (res.contract.zero_alloc) {
+                        add("ir.zero_alloc_invalid", where, "duplicate proof.zero_alloc()");
+                    }
+                    res.contract.zero_alloc = true;
+                } else if (c->name == "proof.wcet_cycles") {
+                    // req proof.wcet_cycles(<N>): a canonical decimal literal, 1 <= N <= 10^12
+                    const auto n = c->args.size() == 1 ? parse_uint(c->args[0]) : std::nullopt;
+                    if (!n || *n == 0 || *n > kWcetMaxBudget || s.head != std::format("req proof.wcet_cycles({})", *n)) {
+                        add("ir.wcet_invalid", where, std::format("proof.wcet_cycles(<N>) expected with a decimal 1 <= N <= {}", kWcetMaxBudget));
+                    } else if (res.contract.wcet_budget != 0) {
+                        add("ir.wcet_invalid", where, "duplicate proof.wcet_cycles(..)");
+                    } else {
+                        res.contract.wcet_budget = *n;
+                    }
                 }
             }
         }
@@ -2322,6 +2357,12 @@ inline IrCheckResult verify_ir(const UnitIR& ir) {
             std::format("@cap.grant({}) performs host I/O through __jot_cap_gate and requires abi.spill_frame(...)",
                         cap_mask_text(res.contract.granted_caps)));
     }
+    // Phase 4.1A: a zero-allocation unit holds no blocking / unbounded I/O capability.
+    if (res.contract.zero_alloc && (res.contract.granted_caps & ~kRtAllowedCaps) != 0) {
+        add("rt.forbidden_cap", "@cap.grant",
+            std::format("req proof.zero_alloc() forbids @cap.grant({}): only none, clock and watchdog are admissible",
+                        cap_mask_text(res.contract.granted_caps & ~kRtAllowedCaps)));
+    }
     // Helpers are reachable only through verified direct calls: a module with @fn must bound its call graph.
     if (!res.contract.fns.empty() && !res.contract.has_call_graph) {
         add("ir.call_graph_missing", "@silicon",
@@ -2403,6 +2444,19 @@ struct FunctionSpan {
     bool operator==(const FunctionSpan&) const = default;
 };
 
+// Phase 4.1A: what a unit declared, and what the WCET analysis may assume about its arguments. Derived from the IR by
+// x64_policy() and digest-bound into the certificate, so reverify_machine_code() repeats exactly the same proof.
+struct RtPolicy {
+    bool zero_alloc = false;             // req proof.zero_alloc()
+    uint64_t wcet_budget = 0;            // req proof.wcet_cycles(N); 0: not declared
+    int8_t ctx_gpr = -1;                 // the GPR holding &KernelCtx at entry (-1: none)
+    std::array<uint64_t, 16> gpr_max{};  // largest entry value of each GPR (UINT64_MAX: unknown)
+    std::vector<uint64_t> arg_max;       // largest KernelCtx::arg[i] (UINT64_MAX: unknown)
+    RtPolicy() { gpr_max.fill(UINT64_MAX); }
+    bool any() const { return zero_alloc || wcet_budget != 0; }
+    bool operator==(const RtPolicy&) const = default;
+};
+
 struct VerificationCertificate {
     Digest sha256_code{};
     Digest sha256_ir{};
@@ -2439,6 +2493,9 @@ struct VerificationCertificate {
     uint32_t cap_gate_offset = 0;      // gate span offset (64-byte aligned; 0 without a gate)
     uint32_t cap_slot_offset = 0;      // its 8-byte sealed pointer slot (= cap_gate_offset + 16 = code_size - 8)
     bool uses_watchdog = false;        // @cap.grant(.. watchdog ..): the unit may poll KernelCtx::watchdog_flag
+    // Phase 4.1A: hard real-time facts (digest-bound iff rt.any()).
+    RtPolicy rt;                       // req proof.zero_alloc() / req proof.wcet_cycles(N) + argument bounds (verifier input)
+    uint64_t wcet_upper_cycles = 0;    // proven upper bound of one invocation (0: not analysed / not derivable)
     bool verified = false;
     std::vector<Diagnostic> diagnostics;
     std::vector<DecodedInst> listing;  // the TCB's own decode (for provenance cross-check)
@@ -2482,6 +2539,16 @@ inline Digest compute_cert_digest(const VerificationCertificate& c) {
     h.update_u8(uint8_t((c.uses_cap_gate ? 1u : 0u) | (c.uses_watchdog ? 2u : 0u)));
     h.update_u32(c.cap_gate_offset);
     h.update_u32(c.cap_slot_offset);
+    if (c.rt.any()) {  // Phase 4.1A (absent: the digest of every other unit is unchanged)
+        h.update("JOT-RT/1");
+        h.update_u8(c.rt.zero_alloc ? 1 : 0);
+        h.update_u64(c.rt.wcet_budget);
+        h.update_u8(uint8_t(c.rt.ctx_gpr));
+        for (uint64_t v : c.rt.gpr_max) h.update_u64(v);
+        h.update_u64(c.rt.arg_max.size());
+        for (uint64_t v : c.rt.arg_max) h.update_u64(v);
+        h.update_u64(c.wcet_upper_cycles);
+    }
     h.update_u8(c.verified ? 1 : 0);
     h.update_u32(static_cast<uint32_t>(c.diagnostics.size()));
     for (const Diagnostic& d : c.diagnostics) {
@@ -2734,6 +2801,12 @@ struct InstInfo {
     int8_t emb_reg = -1;           // register encoded in the opcode byte (B8+r mov, push / pop, ...)
     int8_t div = -1;               // 6: div r32/r64, 7: idiv r32/r64 (register form; #DE guard checked later)
     bool is_call = false;          // E8 rel32 (call-graph mode only); target in DecodedInst::target
+    // Phase 4.1A (WcetAnalyzer)
+    uint8_t op2 = 0;               // second opcode byte of a two-byte legacy opcode
+    bool rep = false;              // F3 prefix
+    int8_t mem_base = -1;          // memory operand [base + idx * 2^scale + disp] (-1: none; rsp: mem_rsp)
+    int8_t mem_idx = -1;
+    uint8_t mem_scale = 0;
 };
 
 // Alignment-faulting VEX moves (#GP on a misaligned address): returns the required alignment, 0 otherwise.
@@ -2817,7 +2890,10 @@ private:
     void use_base(unsigned r) {
         used_gprs |= uint16_t(1u << (r & 15u));
         if ((r & 15u) == 4) ci_.mem_rsp = true;
-        else ci_.gprs |= uint16_t(1u << (r & 15u));
+        else {
+            ci_.gprs |= uint16_t(1u << (r & 15u));
+            ci_.mem_base = int8_t(r & 15u);
+        }
         if (!spill_ && gpr_nonvolatile(r)) {
             diag("abi.nonvolatile_reg",
                  std::format("{}: references Win64 non-volatile register {}", cur_.mnemonic, kGpr64[r & 15]));
@@ -2865,6 +2941,8 @@ private:
             if (index != 4) {  // index field 100b without REX.X means "no index"
                 use_gpr(index);
                 ci_.mem_index = true;
+                ci_.mem_idx = int8_t(index);
+                ci_.mem_scale = uint8_t(sib >> 6);
             }
             if (base == 5 && m.mod == 0) disp = 4;  // [index*s + disp32], no base
             else use_base(base | (B << 3));
@@ -3187,6 +3265,7 @@ private:
         ci_.rex_w = W != 0;
         ci_.o66 = o66;
         ci_.two_byte = (op == 0x0F);
+        ci_.rep = f3;
         // Description filled per opcode.
         bool has_modrm = false;
         RK reg_kind = RK::None;
@@ -3218,6 +3297,7 @@ private:
         if (op == 0x0F) {
             if (!avail(1)) return reject("decode.truncated", "truncated two-byte opcode");
             op2 = code_[p_++];
+            ci_.op2 = op2;
             switch (op2) {
                 case 0x05: cur_.mnemonic = "syscall"; hazard("hazard.syscall", "raw syscall forbidden by @cap.grant(none)"); break;
                 case 0x34: cur_.mnemonic = "sysenter"; hazard("hazard.syscall", "raw sysenter forbidden by @cap.grant(none)"); break;
@@ -3850,6 +3930,7 @@ struct X64Policy {
     bool call_graph = false;       // abi.call_graph: admit E8 rel32 to helper entries, bound depth / stack
     uint32_t max_depth = kCallGraphMaxDepth;
     uint32_t max_stack_bytes = kCallGraphMaxStack;
+    size_t max_functions = kMaxFunctionSpans;
     // Phase 2.2 per-function proof.stack_bound(B), one entry per FunctionSpan (UINT32_MAX: unbounded, the
     // entry unit is bounded by max_stack_bytes). A non-empty vector must hold exactly one bound per span:
     //   stack[i] <= fn_stack_bounds[i]
@@ -3862,6 +3943,7 @@ struct X64Policy {
     uint32_t granted_caps = 0;
     bool has_cap_gate = false;
     uint32_t cap_gate_offset = 0;
+    RtPolicy rt;  // Phase 4.1A
 };
 
 // Phase 2.2: the frame policy of a @fn helper span. Every helper is verified as an automatic canonical
@@ -3870,6 +3952,732 @@ struct X64Policy {
 inline uint32_t fn_span_max_scratch(uint32_t stack_bound) { return std::min(kSpillAutoMaxScratch, stack_bound & ~7u); }
 
 namespace tcb_detail {
+
+// ---- Phase 4.1A: static WCET of one decoded function ----------------------------------------------------------
+// Two independent parts, both on the decoded bytes only:
+//
+//   ranges   an interval analysis of the 16 GPRs and the 8-byte spill slots (unsigned 64-bit [lo, hi], refined by the
+//            branch conditions) started from the req proof.size bounds of the arguments. It yields, for every loop, a
+//            bound H on the number of times its header runs per entry. A loop must end in one of the two counted
+//            latches `dec cnt; jnz head` (H <= max cnt at entry, cnt >= 1 proven) or `add iv, s; cmp iv, lim; jb head`
+//            (H <= ceil((max lim - min iv) / s)), with no other write to cnt / iv in the loop. Witness text of the IR
+//            is never trusted: what cannot be derived is wcet.unbounded_loop.
+//   paths    the most expensive forward path. Every backward branch spans [head, latch]; a branch from outside into the
+//            interior is wcet.irreducible. Innermost first, a loop costs (H - 1) * (most expensive path from head through
+//            latch), charged on entry to the head, plus whatever forward path finally leaves it.
+//
+// Cost model (cycles, upper bounds, no speculation credit): scalar ALU / mov / lea / cmov / jcc / jmp / push / pop / ret /
+// nop 1; mul, imul, popcnt, bit scans 4; checked div / idiv 26; VEX vector 4; vdiv* / vsqrt* 16; vgatherdps 20; vmovntps
+// 4; prefetch 4; fences 16; pause 160; each + 4 with a memory operand (lea, nop, prefetch, vgatherdps and vmovntps: none).
+// Internal call 2 + wcet(callee); call __jot_cap_gate 120.
+inline constexpr uint64_t kWcetGateCall = 120;
+inline constexpr uint64_t kWcetMaxIters = kWcetMaxBudget;  // more iterations than any admissible budget: unbounded
+
+inline uint64_t sat_add(uint64_t a, uint64_t b) { return a > UINT64_MAX - b ? UINT64_MAX : a + b; }
+inline uint64_t sat_mul(uint64_t a, uint64_t b) { return a != 0 && b > UINT64_MAX / a ? UINT64_MAX : a * b; }
+
+inline uint64_t inst_cost(const InstInfo& x) {
+    const uint64_t mem = x.has_mem ? 4 : 0;
+    if (x.vex) {
+        if (x.map == 2 && (x.opc == 0xF2 || x.opc == 0xF5 || x.opc == 0xF7)) return 1 + mem;  // andn, bzhi, shlx / sarx / shrx
+        if (x.map == 2 && x.opc == 0x92) return 20;                                           // vgatherdps
+        if (x.map == 1 && x.opc == 0x2B) return 4;                                            // vmovntps
+        if (x.map == 1 && (x.opc == 0x5E || x.opc == 0x51)) return 16 + mem;                  // vdiv*, vsqrt*
+        return 4 + mem;
+    }
+    if (x.is_lea) return 1;
+    if (x.two_byte) {
+        if (x.op2 == 0x1F) return 1;                                                           // nop r/m
+        if (x.op2 == 0x18) return 4;                                                           // prefetch*
+        if (x.op2 == 0xAE) return 16;                                                          // sfence / lfence / mfence
+        if (x.op2 == 0xAF || x.op2 == 0xB8 || x.op2 == 0xBC || x.op2 == 0xBD) return 4 + mem;  // imul, popcnt, tzcnt, lzcnt
+        return 1 + mem;
+    }
+    if (x.op == 0x69 || x.op == 0x6B) return 4 + mem;  // imul r, r/m, imm
+    if (x.op == 0x90 && x.rep) return 160;             // pause
+    if (x.op == 0xF6 || x.op == 0xF7) {
+        if (x.digit >= 6) return 26 + mem;             // div / idiv
+        if (x.digit >= 4) return 4 + mem;              // mul / imul
+    }
+    return 1 + mem;
+}
+
+class WcetAnalyzer {
+public:
+    struct Result {
+        uint64_t cycles = 0;  // meaningful iff diagnostics is empty
+        std::vector<Diagnostic> diagnostics;
+    };
+
+    // L / I: the decoded function (absolute offsets). call_cost[k]: 2 + wcet(callee), or the gate, for call instruction k.
+    // entry: the argument facts (nullptr: a helper, nothing is known about its arguments).
+    WcetAnalyzer(const std::vector<DecodedInst>& L, const std::vector<InstInfo>& I, const std::map<size_t, uint64_t>& call_cost,
+                 const RtPolicy* entry, std::string_view name)
+        : L_(L), I_(I), calls_(call_cost), entry_(entry), name_(name) {}
+
+    Result run() {
+        const size_t n = L_.size();
+        if (n == 0) return std::move(R_);
+        std::map<int64_t, size_t> at;
+        for (size_t k = 0; k < n; ++k) at[int64_t(L_[k].offset)] = k;
+        tgt_.assign(n, SIZE_MAX);
+        for (size_t k = 0; k < n; ++k) {
+            if (L_[k].flow != Flow::Jcc && L_[k].flow != Flow::Jmp) continue;
+            const auto it = at.find(L_[k].target);
+            if (it == at.end()) {
+                diag("wcet.irreducible", k, "branch target is not an instruction of the function");
+                return std::move(R_);
+            }
+            tgt_[k] = it->second;
+            if (it->second <= k) heads_[it->second].push_back(k);
+        }
+        for (const auto& [h, ls] : heads_) {
+            for (size_t k = 0; k < n; ++k) {
+                if (tgt_[k] != SIZE_MAX && tgt_[k] > h && tgt_[k] <= ls.back() && (k < h || k > ls.back())) {
+                    diag("wcet.irreducible", k, std::format("branch into the interior of the loop at pc=0x{:04x}", L_[h].offset));
+                    return std::move(R_);
+                }
+            }
+        }
+        extra_.assign(n, 0);
+        if (!heads_.empty()) ranges();
+        // Innermost first: a nested head lies behind its outer head.
+        for (auto it = heads_.rbegin(); it != heads_.rend(); ++it) {
+            const size_t h = it->first, last = it->second.back();
+            const std::optional<uint64_t> H = it->second.size() == 1 ? iterations(h, last) : std::nullopt;
+            if (!H || *H > kWcetMaxIters) {
+                diag("wcet.unbounded_loop", last,
+                     std::format("function '{}': the loop at pc=0x{:04x} has no statically derivable finite iteration bound (its counter "
+                                 "must follow from constants and req proof.size(<parameter> <= <C>))", name_, L_[h].offset));
+                continue;
+            }
+            extra_[h] = sat_mul(*H - 1, paths(h, last)[last]);
+        }
+        if (!R_.diagnostics.empty()) return std::move(R_);
+        const std::vector<uint64_t> d = paths(0, n - 1);
+        for (size_t k = 0; k < n; ++k) {
+            if (L_[k].flow == Flow::Ret) R_.cycles = std::max(R_.cycles, d[k]);
+        }
+        return std::move(R_);
+    }
+
+private:
+    const std::vector<DecodedInst>& L_;
+    const std::vector<InstInfo>& I_;
+    const std::map<size_t, uint64_t>& calls_;
+    const RtPolicy* entry_;
+    std::string name_;
+    Result R_;
+    std::vector<size_t> tgt_;                       // branch target index (SIZE_MAX: not a branch)
+    std::map<size_t, std::vector<size_t>> heads_;  // loop head -> its latches, ascending
+    std::vector<uint64_t> extra_;                   // loop head: cycles of its repeated iterations
+
+    void diag(const char* code, size_t k, std::string msg) {
+        R_.diagnostics.push_back(Diagnostic{code, std::format("pc=0x{:04x}", L_[k].offset), std::move(msg)});
+    }
+
+    // Most expensive forward path from instruction a to every k in [a, b], k included (0: not reachable from a).
+    std::vector<uint64_t> paths(size_t a, size_t b) const {
+        std::vector<uint64_t> d(L_.size(), 0);
+        std::vector<char> seen(L_.size(), 0);
+        seen[a] = 1;
+        for (size_t k = a; k <= b; ++k) {
+            if (!seen[k]) continue;
+            const auto c = calls_.find(k);
+            d[k] = sat_add(sat_add(d[k], extra_[k]), c != calls_.end() ? c->second : inst_cost(I_[k]));
+            auto flow = [&](size_t t) {
+                if (t <= k || t > b) return;
+                seen[t] = 1;
+                d[t] = std::max(d[t], d[k]);
+            };
+            if (tgt_[k] != SIZE_MAX) flow(tgt_[k]);
+            if (L_[k].flow == Flow::Seq || L_[k].flow == Flow::Jcc) flow(k + 1);
+        }
+        return d;
+    }
+
+    // ---- interval domain -----------------------------------------------------------------------------------------
+    static constexpr uint64_t kTop = UINT64_MAX;
+    static constexpr int64_t kNoSlot = INT64_MIN;
+    struct Val {
+        uint64_t lo = 0, hi = kTop;
+        bool ctx = false;        // exactly the &KernelCtx of the call
+        int64_t slot = kNoSlot;  // currently equal to this spill slot
+        bool operator==(const Val&) const = default;
+        static Val range(uint64_t l, uint64_t h) {
+            Val v;
+            v.lo = l;
+            v.hi = h;
+            return v;
+        }
+        static Val exact(uint64_t v) { return range(v, v); }
+    };
+    struct Flags {  // what the current flags say: nothing, `a ? b` of a cmp, or ZF == (a == 0)
+        enum Kind : uint8_t { None, Cmp, Zero } kind = None;
+        int a = -1, b = -1;  // registers; b < 0: the interval bv
+        Val bv{};
+        bool operator==(const Flags&) const = default;
+    };
+    struct State {
+        std::array<Val, 16> r{};
+        std::map<int64_t, Val> slot;
+        Flags f;
+        bool operator==(const State&) const = default;
+    };
+    std::map<size_t, State> in_;                       // block leader -> state
+    std::map<std::pair<size_t, size_t>, State> edge_;  // (last instruction, leader) -> state, of the last sweep
+    std::vector<char> leader_;
+
+    static Val join(const Val& a, const Val& b) {
+        Val v = Val::range(std::min(a.lo, b.lo), std::max(a.hi, b.hi));
+        v.ctx = a.ctx && b.ctx;
+        v.slot = a.slot == b.slot ? a.slot : kNoSlot;
+        return v;
+    }
+    static State join(const State& a, const State& b) {
+        State o;
+        for (size_t i = 0; i < 16; ++i) o.r[i] = join(a.r[i], b.r[i]);
+        for (const auto& [k, v] : a.slot) {
+            if (const auto it = b.slot.find(k); it != b.slot.end()) o.slot.emplace(k, join(v, it->second));
+        }
+        if (a.f == b.f) o.f = a.f;
+        return o;
+    }
+
+    static void set(State& s, int r, Val v) {
+        if (s.f.a == r || s.f.b == r) s.f = Flags{};
+        s.r[size_t(r)] = v;
+    }
+    static void drop_slots(State& s, int64_t lo, int64_t bytes) {
+        for (auto it = s.slot.begin(); it != s.slot.end();) {
+            if (it->first < lo + bytes && lo < it->first + 8) {
+                for (Val& v : s.r) {
+                    if (v.slot == it->first) v.slot = kNoSlot;
+                }
+                it = s.slot.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+    // Register r is known to lie in [lo, hi] as well (a branch condition); false: impossible.
+    static bool refine(State& s, int r, uint64_t lo, uint64_t hi) {
+        Val& v = s.r[size_t(r)];
+        v.lo = std::max(v.lo, lo);
+        v.hi = std::min(v.hi, hi);
+        if (v.slot != kNoSlot) {
+            if (const auto it = s.slot.find(v.slot); it != s.slot.end()) {
+                it->second.lo = std::max(it->second.lo, lo);
+                it->second.hi = std::min(it->second.hi, hi);
+            }
+        }
+        return v.lo <= v.hi;
+    }
+    // Assumes condition cc holds (false: impossible). Only unsigned and equality conditions of 64-bit comparisons refine.
+    static bool assume(State& s, unsigned cc) {
+        const Flags f = s.f;
+        if (f.kind == Flags::None) return true;
+        if (f.kind == Flags::Zero) {
+            if (cc == 4) return refine(s, f.a, 0, 0);
+            if (cc == 5) return refine(s, f.a, 1, kTop);
+            return true;
+        }
+        const Val a = s.r[size_t(f.a)], b = f.b >= 0 ? s.r[size_t(f.b)] : f.bv;
+        auto both = [&](uint64_t alo, uint64_t ahi, uint64_t blo, uint64_t bhi) {
+            return refine(s, f.a, alo, ahi) && (f.b < 0 || refine(s, f.b, blo, bhi));
+        };
+        switch (cc) {
+            case 2: return b.hi != 0 && a.lo != kTop && both(0, b.hi - 1, a.lo + 1, kTop);  // a < b
+            case 3: return both(b.lo, kTop, 0, a.hi);                                        // a >= b
+            case 4: return both(b.lo, b.hi, a.lo, a.hi);                                     // a == b
+            case 5:                                                                          // a != b
+                if (b.lo == b.hi && a.lo == b.lo) return a.lo != kTop && refine(s, f.a, a.lo + 1, kTop);
+                return true;
+            case 6: return both(0, b.hi, a.lo, kTop);                                        // a <= b
+            case 7: return b.lo != kTop && a.hi != 0 && both(b.lo + 1, kTop, 0, a.hi - 1);  // a > b
+            default: return true;
+        }
+    }
+
+    static Val trunc32(const Val& v) { return v.hi <= UINT32_MAX ? Val::range(v.lo, v.hi) : Val::range(0, UINT32_MAX); }
+    static uint64_t ones(uint64_t v) { return v == 0 ? 0 : kTop >> std::countl_zero(v); }  // smallest 2^k - 1 >= v
+    static Val add(const Val& a, const Val& b) { return a.hi > kTop - b.hi ? Val{} : Val::range(a.lo + b.lo, a.hi + b.hi); }
+    static Val sub(const Val& a, const Val& b) { return a.lo < b.hi ? Val{} : Val::range(a.lo - b.hi, a.hi - b.lo); }
+    static Val mul(const Val& a, const Val& b) {
+        return a.hi != 0 && b.hi > kTop / a.hi ? Val{} : Val::range(a.lo * b.lo, a.hi * b.hi);
+    }
+    static Val shl(const Val& a, unsigned k) { return a.hi > (kTop >> k) ? Val{} : Val::range(a.lo << k, a.hi << k); }
+
+    // The load of instruction x, zero-extended.
+    Val load(const State& s, const InstInfo& x) const {
+        if (x.access_bytes == 8 && !x.mem_index) {
+            if (x.mem_rsp) {
+                if (const auto it = s.slot.find(x.disp); it != s.slot.end()) {
+                    Val v = it->second;
+                    v.slot = x.disp;
+                    return v;
+                }
+            } else if (x.mem_base >= 0 && s.r[size_t(x.mem_base)].ctx && entry_ != nullptr && x.disp >= 8 && x.disp % 8 == 0 &&
+                       size_t(x.disp / 8 - 1) < entry_->arg_max.size()) {
+                return Val::range(0, entry_->arg_max[size_t(x.disp / 8 - 1)]);
+            }
+        }
+        return x.access_bytes < 8 ? Val::range(0, (1ull << (8 * x.access_bytes)) - 1) : Val{};
+    }
+    static Val address(const State& s, const InstInfo& x) {  // lea
+        if (x.mem_rsp) return Val{};
+        Val v = Val::exact(0);
+        if (x.mem_base >= 0) v = Val::range(s.r[size_t(x.mem_base)].lo, s.r[size_t(x.mem_base)].hi);
+        if (x.mem_idx >= 0) v = add(v, shl(s.r[size_t(x.mem_idx)], x.mem_scale));
+        return x.disp >= 0 ? add(v, Val::exact(uint64_t(x.disp))) : sub(v, Val::exact(uint64_t(-x.disp)));
+    }
+    static bool is_mov(const InstInfo& x) {
+        return !x.vex && !x.two_byte && (x.op == 0x88 || x.op == 0x89 || x.op == 0x8A || x.op == 0x8B || x.op == 0xC6 || x.op == 0xC7);
+    }
+
+    // Transfer of one instruction. Anything not modelled sends every register it names to the full range.
+    void step(State& s, size_t k) const {
+        const InstInfo& x = I_[k];
+        if (x.has_mem && x.writes_mem && x.mem_rsp) {  // a store into the frame
+            const bool plain = !x.vex && !x.two_byte && x.rex_w && !x.mem_index;
+            const bool r64 = plain && x.op == 0x89;
+            Val v;
+            if (r64) v = s.r[size_t(x.modrm_reg)];
+            else if (plain && x.op == 0xC7) v = Val::exact(uint64_t(x.imm));
+            else if (plain && x.op == 0xFF && x.digit <= 1) v = x.digit == 0 ? add(load(s, x), Val::exact(1)) : sub(load(s, x), Val::exact(1));
+            if (x.mem_index) {
+                s.slot.clear();
+                for (Val& q : s.r) q.slot = kNoSlot;
+            } else {
+                drop_slots(s, x.disp, int64_t(x.access_bytes));
+                if (x.access_bytes == 8) {
+                    v.slot = kNoSlot;
+                    s.slot[x.disp] = v;
+                    if (r64) s.r[size_t(x.modrm_reg)].slot = x.disp;
+                }
+            }
+            if (!x.vex && !is_mov(x)) s.f = Flags{};
+            return;
+        }
+        if (x.is_call) {
+            for (int r : {0, 1, 2, 8, 9, 10, 11}) set(s, r, Val{});
+            s.f = Flags{};
+            return;
+        }
+        if (x.stack != 0) {
+            if (x.stack < 0) set(s, x.stack_reg, Val{});
+            return;
+        }
+        auto havoc = [&](bool flags) {
+            for (int r = 0; r < 16; ++r) {
+                if ((x.gprs >> r) & 1u) set(s, r, Val{});
+            }
+            if (flags) s.f = Flags{};
+        };
+        if (x.vex) {
+            havoc(x.map == 2 || (x.map == 1 && (x.opc == 0x2E || x.opc == 0x2F)));
+            return;
+        }
+        const bool wide = x.rex_w;
+        if (x.o66 && !(x.two_byte && x.op2 == 0x1F) && x.op != 0x90) {  // 16-bit operations (66 nops are padding)
+            havoc(true);
+            set(s, 0, Val{});
+            set(s, 2, Val{});
+            return;
+        }
+        auto narrow = [&](const Val& v) { return wide ? v : trunc32(v); };
+        auto rm = [&]() { return narrow(x.has_mem ? load(s, x) : s.r[size_t(x.rm_reg)]); };
+        auto reg = [&](int r) { return narrow(s.r[size_t(r)]); };
+        auto imm = [&]() { return Val::exact(wide ? uint64_t(x.imm) : uint64_t(uint32_t(x.imm))); };
+        auto put = [&](int r, const Val& v, bool zf) {  // an arithmetic result; its flags describe it (ZF) or nothing
+            const Val n = narrow(v);
+            s.r[size_t(r)] = Val::range(n.lo, n.hi);
+            s.f = Flags{};
+            if (zf) s.f = Flags{Flags::Zero, r, -1, Val{}};
+        };
+        auto alu = [&](unsigned op, int dst, const Val& a, const Val& b, bool same) {
+            switch (op) {
+                case 0: put(dst, add(a, b), true); return;
+                case 1: put(dst, Val::range(std::max(a.lo, b.lo), ones(a.hi | b.hi)), true); return;
+                case 4: put(dst, Val::range(0, std::min(a.hi, b.hi)), true); return;
+                case 5: put(dst, same ? Val::exact(0) : sub(a, b), true); return;
+                case 6: put(dst, same ? Val::exact(0) : Val::range(0, ones(a.hi | b.hi)), true); return;
+                default: put(dst, Val{}, false); return;  // adc, sbb
+            }
+        };
+        if (x.two_byte) {
+            if (x.op2 == 0x1F || x.op2 == 0x18 || x.op2 == 0xAE || (x.op2 >= 0x80 && x.op2 <= 0x8F)) return;
+            if (x.op2 == 0xB6 || x.op2 == 0xB7) {  // movzx
+                set(s, x.modrm_reg, Val::range(0, x.op2 == 0xB6 ? 0xFFu : 0xFFFFu));
+                return;
+            }
+            if (x.op2 == 0xAF) {
+                put(x.modrm_reg, mul(reg(x.modrm_reg), rm()), false);
+                return;
+            }
+            if (x.op2 >= 0x40 && x.op2 <= 0x4F) {  // cmovcc: each side under its own condition
+                const unsigned cc = x.op2 & 15u;
+                State t = s, e = s;
+                const bool ct = assume(t, cc), ce = assume(e, cc ^ 1u);
+                const Val taken = x.has_mem ? load(t, x) : t.r[size_t(x.rm_reg)], kept = e.r[size_t(x.modrm_reg)];
+                const Val v = narrow(ct && ce ? join(taken, kept) : ct ? taken : kept);
+                set(s, x.modrm_reg, Val::range(v.lo, v.hi));
+                return;
+            }
+            if (x.op2 >= 0x90 && x.op2 <= 0x9F) {  // setcc r8 merges into the register; the flags stay
+                if (!x.has_mem) set(s, x.rm_reg, Val{});
+                return;
+            }
+            if (x.op2 == 0xB8 || x.op2 == 0xBC || x.op2 == 0xBD) {
+                put(x.modrm_reg, x.rep ? Val::range(0, wide ? 64 : 32) : Val{}, false);
+                return;
+            }
+            havoc(true);
+            return;
+        }
+        if (x.op < 0x40 && (x.op & 7u) <= 5u) {
+            const unsigned op = x.op >> 3, form = x.op & 7u;
+            if (form == 0 || form == 2 || form == 4) {  // byte forms
+                havoc(true);
+                if (form == 4) set(s, 0, Val{});
+                return;
+            }
+            const bool mem_dst = form == 1 && x.has_mem;
+            const int d = form == 5 ? 0 : form == 1 ? x.rm_reg : x.modrm_reg;
+            const Val b = form == 5 ? imm() : form == 1 ? reg(x.modrm_reg) : rm();
+            if (mem_dst || (op == 7 && !wide)) {
+                s.f = Flags{};
+                if (op == 7 || mem_dst) return;
+            }
+            if (op == 7) {
+                const int br = form == 5 || (form == 3 && x.has_mem) ? -1 : form == 1 ? x.modrm_reg : x.rm_reg;
+                s.f = Flags{Flags::Cmp, d, br, br < 0 ? Val::range(b.lo, b.hi) : Val{}};
+                return;
+            }
+            alu(op, d, reg(d), b, !x.has_mem && form != 5 && x.rm_reg == x.modrm_reg);
+            return;
+        }
+        switch (x.op) {
+            case 0x63: {  // movsxd
+                const Val v = trunc32(x.has_mem ? load(s, x) : s.r[size_t(x.rm_reg)]);
+                set(s, x.modrm_reg, v.hi <= uint64_t(INT32_MAX) ? v : Val{});
+                return;
+            }
+            case 0x69: case 0x6B: put(x.modrm_reg, x.imm >= 0 ? mul(rm(), imm()) : Val{}, false); return;
+            case 0x81: case 0x83: {
+                if (x.has_mem || x.rm_reg == 4) {  // memory destination / compare, or the frame's sub / add rsp
+                    s.f = Flags{};
+                    return;
+                }
+                if (x.digit == 7) {
+                    s.f = wide ? Flags{Flags::Cmp, x.rm_reg, -1, imm()} : Flags{};
+                } else if ((x.digit == 0 || x.digit == 5) && x.imm < 0) {  // add r, -c == sub r, c
+                    alu(x.digit == 0 ? 5 : 0, x.rm_reg, rm(), Val::exact(uint64_t(-x.imm)), false);
+                } else {
+                    alu(unsigned(x.digit), x.rm_reg, rm(), imm(), false);
+                }
+                return;
+            }
+            case 0x84: case 0xA8: case 0xA9: s.f = Flags{}; return;
+            case 0x85:
+                s.f = Flags{};
+                if (!x.has_mem && x.rm_reg == x.modrm_reg && wide) s.f = Flags{Flags::Zero, x.rm_reg, -1, Val{}};
+                return;
+            case 0x88: case 0xC6:
+                if (!x.has_mem) set(s, x.rm_reg, Val{});
+                return;
+            case 0x89: case 0xC7:
+                if (!x.has_mem) set(s, x.rm_reg, x.op == 0x89 ? reg(x.modrm_reg) : imm());
+                return;
+            case 0x8A: set(s, x.modrm_reg, Val{}); return;
+            case 0x8B: set(s, x.modrm_reg, rm()); return;
+            case 0x8D: set(s, x.modrm_reg, narrow(address(s, x))); return;
+            case 0x90:
+                if (x.emb_reg >= 0) break;  // xchg r8, rax
+                return;
+            case 0xC1: {
+                if (x.has_mem) break;
+                const unsigned c = unsigned(x.imm) & (wide ? 63u : 31u);
+                const Val a = rm();
+                const bool nonneg = a.hi <= (wide ? uint64_t(INT64_MAX) : uint64_t(INT32_MAX));
+                if (x.digit == 4) put(x.rm_reg, shl(a, c), c != 0);
+                else if (x.digit == 5 || (x.digit == 7 && nonneg)) put(x.rm_reg, Val::range(a.lo >> c, a.hi >> c), c != 0);
+                else put(x.rm_reg, Val{}, false);
+                return;
+            }
+            case 0xD3:
+                if (x.has_mem) break;
+                put(x.rm_reg, x.digit == 5 ? Val::range(0, rm().hi) : Val{}, false);
+                return;
+            case 0xF7: {
+                if (x.has_mem || x.digit < 2) {
+                    s.f = Flags{};
+                    return;
+                }
+                if (x.digit < 4) {  // not, neg
+                    put(x.rm_reg, Val{}, false);
+                    return;
+                }
+                // div with rdx == 0: quotient <= rax, remainder < divisor
+                const Val d = rm(), q = x.digit == 6 && reg(2).hi == 0 ? Val::range(0, reg(0).hi) : Val{};
+                s.f = Flags{};
+                s.r[0] = narrow(q);
+                s.r[2] = x.digit == 6 && d.hi != 0 ? Val::range(0, d.hi - 1) : Val{};
+                return;
+            }
+            case 0xFF:
+                if (x.has_mem) break;
+                put(x.rm_reg, x.digit == 0 ? add(rm(), Val::exact(1)) : sub(rm(), Val::exact(1)), true);
+                return;
+            default:
+                if ((x.op >= 0x70 && x.op <= 0x7F) || x.op == 0xE9 || x.op == 0xEB || x.op == 0xC3) return;
+                if (x.op >= 0xB8 && x.op <= 0xBF) {
+                    set(s, x.emb_reg, imm());
+                    return;
+                }
+                break;
+        }
+        havoc(true);
+        set(s, 0, Val{});  // implicit accumulator operands
+        set(s, 2, Val{});
+    }
+
+    // One pass over all blocks: the state on every edge, from the current block entry states.
+    void sweep() {
+        edge_.clear();
+        for (const auto& [b, st] : in_) {
+            State s = st;
+            size_t k = b;
+            for (;; ++k) {
+                step(s, k);
+                if (L_[k].flow != Flow::Seq || k + 1 == L_.size() || leader_[k + 1]) break;
+            }
+            auto out = [&](size_t t, int cc) {
+                State o = s;
+                if (cc >= 0 && !assume(o, unsigned(cc))) return;
+                const auto [it, fresh] = edge_.try_emplace({k, t}, o);
+                if (!fresh) it->second = join(it->second, o);  // jcc to the next instruction
+            };
+            const Flow f = L_[k].flow;
+            if (f == Flow::Jmp) out(tgt_[k], -1);
+            if (f == Flow::Jcc) out(tgt_[k], I_[k].cc);
+            if (k + 1 < L_.size() && (f == Flow::Seq || f == Flow::Jcc)) out(k + 1, f == Flow::Jcc ? I_[k].cc ^ 1 : -1);
+        }
+    }
+
+    State entry_state() const {
+        State s;
+        if (entry_) {
+            for (size_t i = 0; i < 16; ++i) s.r[i].hi = entry_->gpr_max[i];
+            if (entry_->ctx_gpr >= 0) s.r[size_t(entry_->ctx_gpr)].ctx = true;
+        }
+        return s;
+    }
+
+    // Fixpoint with widening at loop heads (every cycle passes one), then decreasing sweeps. A sweep maps an assignment that
+    // covers every reachable state to another one that does, so the result is sound after any number of them.
+    void ranges() {
+        const size_t n = L_.size();
+        leader_.assign(n, 0);
+        leader_[0] = 1;
+        for (size_t k = 0; k < n; ++k) {
+            if (tgt_[k] == SIZE_MAX) continue;
+            leader_[tgt_[k]] = 1;
+            if (k + 1 < n) leader_[k + 1] = 1;
+        }
+        in_[0] = entry_state();
+        std::map<size_t, int> changes;
+        for (bool again = true; again;) {
+            again = false;
+            sweep();
+            for (const auto& [e, st] : edge_) {
+                const auto [it, fresh] = in_.try_emplace(e.second, st);
+                if (fresh) {
+                    again = true;
+                    continue;
+                }
+                State j = join(it->second, st);
+                if (j == it->second) continue;
+                if (heads_.count(e.second) && ++changes[e.second] > 2) {
+                    auto widen = [](Val& v, const Val& old) {
+                        if (v.lo < old.lo) v.lo = 0;
+                        if (v.hi > old.hi) v.hi = kTop;
+                    };
+                    for (size_t i = 0; i < 16; ++i) widen(j.r[i], it->second.r[i]);
+                    for (auto& [d, v] : j.slot) widen(v, it->second.slot.at(d));
+                }
+                it->second = std::move(j);
+                again = true;
+            }
+        }
+        for (int round = 0; round < 4; ++round) {
+            std::map<size_t, State> next;
+            next[0] = entry_state();
+            for (const auto& [e, st] : edge_) {
+                const auto [it, fresh] = next.try_emplace(e.second, st);
+                if (!fresh) it->second = join(it->second, st);
+            }
+            in_ = std::move(next);
+            sweep();
+        }
+    }
+
+    // ---- loop bounds ---------------------------------------------------------------------------------------------
+    uint16_t writes(size_t k) const {  // every register instruction k may write
+        const InstInfo& x = I_[k];
+        auto bit = [](int r) { return r >= 0 ? uint16_t(1u << r) : uint16_t(0); };
+        if (x.is_call) return uint16_t(0x0F07);  // rax, rcx, rdx, r8 .. r11
+        if (x.stack != 0) return x.stack < 0 ? bit(x.stack_reg) : uint16_t(0);
+        if (x.vex) {
+            if (x.map == 1 && (x.opc == 0x50 || x.opc == 0xD7 || x.opc == 0x2C)) return bit(x.modrm_reg);
+            if (x.map == 1 && x.opc == 0x7E) return bit(x.rm_reg);
+            return x.map == 2 && (x.opc == 0xF2 || x.opc == 0xF5 || x.opc == 0xF7) ? bit(x.modrm_reg) : uint16_t(0);
+        }
+        if (x.two_byte) {
+            if (x.op2 == 0x1F || x.op2 == 0x18 || x.op2 == 0xAE || (x.op2 >= 0x80 && x.op2 <= 0x8F)) return 0;
+            return x.op2 >= 0x90 && x.op2 <= 0x9F ? bit(x.rm_reg) : uint16_t(bit(x.modrm_reg) | bit(x.emb_reg));
+        }
+        if (x.op < 0x40 && (x.op & 7u) <= 5u) {
+            if ((x.op >> 3) == 7) return 0;
+            return (x.op & 7u) >= 4 ? uint16_t(1) : (x.op & 2u) ? bit(x.modrm_reg) : bit(x.rm_reg);
+        }
+        switch (x.op) {
+            case 0x8A: case 0x8B: case 0x8D: case 0x63: case 0x69: case 0x6B: return bit(x.modrm_reg);
+            case 0x84: case 0x85: case 0xA8: case 0xA9: case 0xC3: case 0xE9: case 0xEB: return 0;
+            case 0x80: case 0x81: case 0x83: return x.digit == 7 ? uint16_t(0) : bit(x.rm_reg);
+            case 0x88: case 0x89: case 0xC6: case 0xC7: case 0xC0: case 0xC1: case 0xD0: case 0xD1: case 0xD2: case 0xD3:
+            case 0xFE: case 0xFF: return bit(x.rm_reg);
+            case 0xF6: case 0xF7: return x.digit < 2 ? uint16_t(0) : x.digit < 4 ? bit(x.rm_reg) : uint16_t(5);
+            default: break;
+        }
+        if (x.op >= 0x70 && x.op <= 0x7F) return 0;
+        if (x.op >= 0xB0 && x.op <= 0xBF) return bit(x.emb_reg);
+        if (x.op == 0x90 && x.emb_reg < 0) return 0;
+        return uint16_t(x.gprs | 5u);  // everything else: all its registers, rax and rdx
+    }
+    bool stores_slot(size_t k, int64_t d) const {
+        const InstInfo& x = I_[k];
+        return x.has_mem && x.writes_mem && x.mem_rsp && (x.mem_index || (x.disp < d + 8 && d < x.disp + int64_t(x.access_bytes)));
+    }
+    static bool is_mov_slot(const InstInfo& x, uint8_t op, int r) {  // 8B: mov r64, [rsp + d]; 89: mov [rsp + d], r64
+        return !x.vex && !x.two_byte && x.op == op && x.rex_w && !x.o66 && x.has_mem && x.mem_rsp && !x.mem_index && x.modrm_reg == r;
+    }
+
+    // The range, on entry to the loop [h, latch], of a counter updated exactly once per iteration by instruction `at` of the
+    // latch block [b, latch]: a register, or a spill slot reloaded before and stored back after the update.
+    std::optional<Val> counter_entry(size_t h, size_t latch, size_t b, size_t at) const {
+        const InstInfo& u = I_[at];
+        int64_t slot = kNoSlot;
+        const int r = u.rm_reg;
+        size_t store_at = at;
+        if (u.has_mem) {  // dec / inc / add qword [rsp + d]
+            if (!u.mem_rsp || u.mem_index || u.access_bytes != 8) return std::nullopt;
+            slot = u.disp;
+        } else {
+            size_t defs = 0;
+            for (size_t k = h; k <= latch; ++k) defs += (writes(k) >> r) & 1u;
+            if (defs != 1) {
+                size_t k = at;
+                while (k > b && !((writes(k - 1) >> r) & 1u)) --k;
+                if (k == b || !is_mov_slot(I_[k - 1], 0x8B, r)) return std::nullopt;
+                slot = I_[k - 1].disp;
+                for (++store_at; store_at < latch && !is_mov_slot(I_[store_at], 0x89, r); ++store_at) {
+                    if ((writes(store_at) >> r) & 1u) return std::nullopt;
+                }
+                if (store_at >= latch || I_[store_at].disp != slot) return std::nullopt;
+            }
+        }
+        for (size_t k = h; slot != kNoSlot && k <= latch; ++k) {
+            if (k != store_at && stores_slot(k, slot)) return std::nullopt;
+        }
+        std::optional<Val> v;
+        for (const auto& [e, st] : edge_) {
+            if (e.second != h || e.first == latch) continue;
+            Val q;
+            if (slot == kNoSlot) q = st.r[size_t(r)];
+            else if (const auto it = st.slot.find(slot); it != st.slot.end()) q = it->second;
+            v = v ? join(*v, q) : q;
+        }
+        return v ? v : Val::exact(1);  // no edge: the loop is never entered
+    }
+
+    // Upper bound of the header executions per entry of the loop [h, latch].
+    std::optional<uint64_t> iterations(size_t h, size_t latch) const {
+        if (L_[latch].flow != Flow::Jcc) return std::nullopt;
+        size_t b = latch;
+        while (b > h && !leader_[b]) --b;
+        uint64_t s = 0;
+        bool down = false;
+        auto is_step = [&](const InstInfo& x) {  // inc / dec / add imm / sub imm of 64 bits
+            if (x.vex || x.two_byte || x.o66 || !x.rex_w) return false;
+            if (x.op == 0xFF && x.digit <= 1) {
+                s = 1;
+                down = x.digit == 1;
+                return true;
+            }
+            if ((x.op == 0x83 || x.op == 0x81) && (x.digit == 0 || x.digit == 5) && x.imm != 0 && x.rm_reg != 4) {
+                down = (x.digit == 5) == (x.imm > 0);
+                s = x.imm > 0 ? uint64_t(x.imm) : uint64_t(-x.imm);
+                return true;
+            }
+            return false;
+        };
+        auto keeps_flags = [&](const InstInfo& x) {
+            if (x.vex) return x.map != 2 && !(x.map == 1 && (x.opc == 0x2E || x.opc == 0x2F));
+            return x.two_byte ? x.op2 == 0x1F : is_mov(x) || x.op == 0x8D || x.op == 0x90;
+        };
+        size_t f = latch;  // the instruction that sets the latch's flags
+        do {
+            if (f == b) return std::nullopt;
+            --f;
+        } while (keeps_flags(I_[f]));
+        const int cc = I_[latch].cc;
+        if (cc == 5 && is_step(I_[f]) && down && s == 1) {  // dec cnt ; jnz head
+            const auto c = counter_entry(h, latch, b, f);
+            return c && c->lo != 0 ? std::optional<uint64_t>(c->hi) : std::nullopt;
+        }
+        // add iv, s ; cmp iv, lim ; jb head
+        const InstInfo& c = I_[f];
+        if (cc != 2 || c.vex || c.two_byte || !c.rex_w || c.o66) return std::nullopt;
+        const bool imm = (c.op == 0x81 || c.op == 0x83) && c.digit == 7 && !c.has_mem;
+        const bool rm_r = c.op == 0x39 && !c.has_mem, r_rm = c.op == 0x3B;
+        if (!imm && !rm_r && !r_rm) return std::nullopt;
+        const int iv = r_rm ? c.modrm_reg : c.rm_reg;
+        size_t u = f;
+        do {
+            if (u == b) return std::nullopt;
+            --u;
+        } while (!((writes(u) >> iv) & 1u));
+        if (!is_step(I_[u]) || down || I_[u].has_mem) return std::nullopt;
+        const uint64_t stride = s;
+        const auto v0 = counter_entry(h, latch, b, u);
+        if (!v0) return std::nullopt;
+        State st;
+        if (const auto it = in_.find(b); it != in_.end()) st = it->second;
+        for (size_t k = b; k < f; ++k) step(st, k);
+        const uint64_t lim = imm    ? uint64_t(c.imm)
+                             : rm_r ? st.r[size_t(c.modrm_reg)].hi
+                                    : (c.has_mem ? load(st, c) : st.r[size_t(c.rm_reg)]).hi;
+        if (v0->hi > kTop - stride || lim > kTop - stride) return std::nullopt;  // iv could wrap
+        return lim <= v0->lo ? 1 : (lim - v0->lo - 1) / stride + 1;
+    }
+};
+
+// Phase 4.1A verdicts shared by the single- and multi-function verifiers.
+inline void check_rt_caps(const X64Policy& pol, uint32_t used_caps, std::vector<Diagnostic>& out) {
+    const uint32_t bad = (pol.granted_caps | used_caps) & ~kRtAllowedCaps;
+    if (pol.rt.zero_alloc && bad != 0) {
+        out.push_back(Diagnostic{"rt.forbidden_cap", "unit", std::format("req proof.zero_alloc() forbids the capabilities {}", cap_mask_text(bad))});
+    }
+}
+inline void check_wcet_budget(const X64Policy& pol, uint64_t cycles, VerificationCertificate& cert) {
+    cert.wcet_upper_cycles = cycles;
+    if (cycles > pol.rt.wcet_budget) {
+        cert.diagnostics.push_back(Diagnostic{"wcet.budget_exceeded", "req proof.wcet_cycles",
+                                              std::format("wcet_upper_cycles = {} exceeds the declared budget of {} cycles", cycles,
+                                                          pol.rt.wcet_budget)});
+    }
+}
 
 // Phase 2.4 canonical __jot_cap_gate (PHASE_2_4_SPEC section 2), the TCB's own copy (never the encoder's):
 //   48 83 EC 28            sub  rsp, 40               ; 32 B Win64 home space + 8 B: rsp % 16 == 0 at the call
@@ -3915,6 +4723,7 @@ inline VerificationCertificate verify_x64_single(std::span<const uint8_t> code, 
     cert.fn_count = 1;
     cert.granted_caps = pol.granted_caps;
     cert.uses_watchdog = (pol.granted_caps & kCapWatchdog) != 0;
+    cert.rt = pol.rt;
 
     Decoder dec(code, pol.spill_frame);
     dec.run();
@@ -3964,6 +4773,12 @@ inline VerificationCertificate verify_x64_single(std::span<const uint8_t> code, 
         }
     }
     check_div_guards(cert.listing, dec.info, cert.diagnostics);
+    check_rt_caps(pol, 0, cert.diagnostics);
+    if (pol.rt.wcet_budget != 0 && cert.diagnostics.empty()) {
+        auto w = WcetAnalyzer(cert.listing, dec.info, {}, &pol.rt, "entry").run();
+        if (w.diagnostics.empty()) check_wcet_budget(pol, w.cycles, cert);
+        cert.diagnostics.insert(cert.diagnostics.end(), w.diagnostics.begin(), w.diagnostics.end());
+    }
     cert.verified = cert.diagnostics.empty();
     cert.cert_digest = compute_cert_digest(cert);
     return cert;
@@ -3988,6 +4803,7 @@ inline VerificationCertificate verify_x64_multi(std::span<const uint8_t> code, c
     cert.fn_spans = spans;
     cert.granted_caps = pol.granted_caps;
     cert.uses_watchdog = (pol.granted_caps & kCapWatchdog) != 0;
+    cert.rt = pol.rt;
     // Phase 2.4: the canonical capability gate is exactly the final span named __jot_cap_gate (never the entry).
     const size_t gi = spans.size() > 1 && spans.back().name == kCapGateSpanName ? spans.size() - 1 : spans.size();
     const bool gate = gi < spans.size();
@@ -4008,8 +4824,8 @@ inline VerificationCertificate verify_x64_multi(std::span<const uint8_t> code, c
         layout = "empty code buffer";
     } else if (code.size() >= UINT32_MAX) {
         layout = "code buffer exceeds 4 GiB";
-    } else if (spans.size() > kMaxFunctionSpans) {
-        layout = std::format("{} functions exceed the limit of {}", spans.size(), kMaxFunctionSpans);
+    } else if (spans.size() > pol.max_functions) {
+        layout = std::format("{} functions exceed the limit of {}", spans.size(), pol.max_functions);
     } else {
         std::set<std::string> names;
         uint64_t end = 0;
@@ -4040,6 +4856,10 @@ inline VerificationCertificate verify_x64_multi(std::span<const uint8_t> code, c
         uint16_t gprs = 0;
         uint32_t frame = 0;
         std::vector<size_t> callees;
+        // Phase 4.1A (req proof.wcet_cycles only): the decoded body and the callee of each call instruction
+        std::vector<DecodedInst> listing;
+        std::vector<InstInfo> info;
+        std::map<size_t, size_t> calls;
     };
     std::vector<Fn> fns(spans.size());
     size_t pos = 0;
@@ -4134,10 +4954,10 @@ inline VerificationCertificate verify_x64_multi(std::span<const uint8_t> code, c
             for (size_t k = 0; k < fc.listing.size(); ++k) {
                 if (!dec.info[k].is_call) continue;
                 const int64_t t = fc.listing[k].target;
-                size_t j = spans.size();
-                for (size_t q = 1; q < spans.size(); ++q) {
-                    if (int64_t(spans[q].offset) == t) j = q;
-                }
+                // spans are ascending and disjoint (layout check above)
+                const auto hit = std::lower_bound(spans.begin() + 1, spans.end(), t, [](const FunctionSpan& q, int64_t v) { return int64_t(q.offset) < v; });
+                const size_t j = hit != spans.end() && int64_t(hit->offset) == t ? size_t(hit - spans.begin()) : spans.size();
+                fns[fi].calls[k] = j;
                 if (gate && j == gi) {
                     // Phase 2.4 capability site: `mov ecx, <CapOpId>` (exactly B9 id) immediately before the call,
                     // no branch landing on the call (it would skip the mov), op id 1..8 granted by @cap.grant.
@@ -4195,6 +5015,10 @@ inline VerificationCertificate verify_x64_multi(std::span<const uint8_t> code, c
         cert.uses_nt_stores = cert.uses_nt_stores || dec.nt_stores_used;
         cert.listing.insert(cert.listing.end(), fc.listing.begin(), fc.listing.end());
         D.insert(D.end(), FD.begin(), FD.end());
+        if (pol.rt.wcet_budget != 0) {
+            fns[fi].listing = std::move(fc.listing);
+            fns[fi].info = std::move(dec.info);
+        }
     }
 
     // ---- (2b) Phase 2.4: the gate is licensed only by an I/O capability -----------------------------
@@ -4272,6 +5096,24 @@ inline VerificationCertificate verify_x64_multi(std::span<const uint8_t> code, c
             }
         }
     }
+
+    // ---- (4) Phase 4.1A: wcet[i] = the function's own paths with 2 + wcet[callee] per call ------------
+    check_rt_caps(pol, cert.used_caps, D);
+    if (pol.rt.wcet_budget != 0 && D.empty()) {
+        std::vector<std::optional<uint64_t>> wcet(n);
+        auto visit = [&](auto&& self, size_t i) -> uint64_t {  // acyclic, checked above
+            if (!wcet[i]) {
+                std::map<size_t, uint64_t> cost;
+                for (const auto& [k, j] : fns[i].calls) cost[k] = j == gi ? kWcetGateCall : sat_add(2, self(self, j));
+                auto w = WcetAnalyzer(fns[i].listing, fns[i].info, cost, i == 0 ? &pol.rt : nullptr, spans[i].name).run();
+                D.insert(D.end(), w.diagnostics.begin(), w.diagnostics.end());
+                wcet[i] = w.cycles;
+            }
+            return *wcet[i];
+        };
+        const uint64_t cycles = visit(visit, 0);
+        if (D.empty()) check_wcet_budget(pol, cycles, cert);
+    }
     return finish();
 }
 
@@ -4287,14 +5129,27 @@ inline VerificationCertificate verify_x64(std::span<const uint8_t> code, const D
 }
 
 // Verification policy an IR contract licenses.
-inline X64Policy x64_policy(const IrContract& ct) {
+// ir: the unit itself (its req proof.size bounds feed the WCET analysis); without it every argument is unbounded.
+inline X64Policy x64_policy(const IrContract& ct, const UnitIR* ir = nullptr) {
     X64Policy p;
+    p.rt.zero_alloc = ct.zero_alloc;
+    p.rt.wcet_budget = ct.wcet_budget;
+    if (ct.wcet_budget != 0) {
+        p.rt.ctx_gpr = ct.ctx_gpr;
+        for (const auto& q : ct.params) {
+            const bool u64 = !q.is_region && q.scalar == ScalarTy::U64 && q.type_text == "u64";
+            const uint64_t hi = u64 && ir ? tcb_detail::axiom_size_bound(*ir, q.name).value_or(UINT64_MAX) : UINT64_MAX;
+            p.rt.arg_max.push_back(hi);
+            if (q.in_gpr >= 0) p.rt.gpr_max[size_t(q.in_gpr)] = hi;
+        }
+    }
     p.spill_frame = ct.has_spill_frame;
     p.spill_auto = ct.spill_auto;
     p.max_scratch = ct.spill_auto ? ct.spill_max_scratch : ct.spill_scratch_bytes;
     p.spill_gprs = ct.spill_save_gprs;
     p.spill_xmms = ct.spill_save_xmms;
     p.call_graph = ct.has_call_graph;
+    p.max_functions = kMaxUnitFunctionSpans;
     p.granted_caps = ct.granted_caps;
     if (ct.has_call_graph) {
         p.max_depth = ct.call_max_depth;
@@ -4388,9 +5243,11 @@ inline VerificationCertificate reverify_machine_code(std::span<const uint8_t> co
     X64Policy pol;
     pol.spill_frame = c.uses_spill_frame;
     pol.call_graph = c.uses_call_graph;
+    pol.max_functions = kMaxUnitFunctionSpans;
     pol.granted_caps = c.granted_caps;  // Phase 2.4: digest-bound grant and gate position
     pol.has_cap_gate = c.uses_cap_gate;
     pol.cap_gate_offset = c.cap_gate_offset;
+    pol.rt = c.rt;  // Phase 4.1A: digest-bound requirements and argument bounds
     return verify_x64(code, c.sha256_ir, pol, c.fn_spans);
 }
 
@@ -4399,7 +5256,7 @@ inline VerificationCertificate reverify_machine_code(std::span<const uint8_t> co
 inline VerificationCertificate certify_unit(const UnitIR& ir, std::span<const uint8_t> code, std::span<const FunctionSpan> spans = {}) {
     const IrCheckResult irc = verify_ir(ir);
     const IrContract& ct = irc.contract;
-    X64Policy pol = x64_policy(ct);
+    X64Policy pol = x64_policy(ct, &ir);
     std::vector<FunctionSpan> synth;
     bool derive_failed = false;
     // Phase 2.4: a buffer ending in the canonical gate is split into its functions + the __jot_cap_gate span (the

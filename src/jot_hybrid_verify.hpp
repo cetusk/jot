@@ -223,6 +223,7 @@ inline constexpr std::string_view kHybridVerifierSchema =
     "s2=const-pool(idiom-sites,ctx-must-flow,index-bound(sat),ro-seg,ir-interp,ctx312-sites-only)+const.len(literal)+cap-ops(args_count,fs_write_exec) "
     "p31=matrix-contract(gemv,gemm)+emu-diff+oracle(exact,gamma)+depth/row-major(sat)+align32(sat)/dims-enum+old-contents "
     "p32=csr-frame,dft,stencil5(canonical-signature+ensures)+emu-diff(gather,prefetch)+oracle(binary64,impulses)+depth(fsub,fmul,const)+step-budget(N<=size)/shapes-enum "
+    "p41=extent(c*N)+mask-lt-f32(vcmpps-lt-oq,fcmgt)+multi-store-iso+frame-clause(writes) "
     "report=bound(ir,code,cert)";
 
 // Digest of a report's binding and contents (elapsed times are measurements, not proofs).
@@ -2042,7 +2043,7 @@ private:
             if (!x || !y) return err(std::format("'{}': unknown operand", d.rhs));
             return set_all(DVal{true, std::max(*x, *y), std::nullopt});
         }
-        if (op == "const.f32" || op == "iota" || op == "mask.lt_u32" || op == "mask.all_true" || op == "lane_lt" ||
+        if (op == "const.f32" || op == "iota" || op == "mask.lt_u32" || op == "mask.lt_f32" || op == "mask.all_true" || op == "lane_lt" ||
             op == "load.vec" || op == "load.masked" || op == "gather" || op == "load" || op == "masked_load" ||
             op == "broadcast" || op == "ctrl.select" || op == "and") {
             return set_all(DVal{true, 0, std::nullopt});
@@ -3080,6 +3081,7 @@ struct WaveTermCtx {
     std::map<std::string, iso::Term, std::less<>> subst{};         // @fn parameter -> caller argument term
     std::set<std::string, std::less<>> opaque{};                   // @fn names the contract keeps as calls
     int inline_depth = 0;
+    bool lanes = false;  // Phase 4.1: 8-lane values render as the term of their lane l, the induction variable as `i`
 };
 
 inline iso::Term wave_term(const WaveTermCtx& C, std::string_view v, int depth = 0) {
@@ -3136,6 +3138,12 @@ inline iso::Term wave_term(const WaveTermCtx& C, std::string_view v, int depth =
     }
     if (op == "enum.tag" && a.size() == 2) return node("call:tag", {elem(0, 1)});
     if (op == "load.scalar" && a.size() == 2) return elem(0, 1);
+    if (C.lanes) {
+        if ((op == "load.vec" && a.size() >= 2) || (op == "load.masked" && a.size() == 3)) return elem(0, 1);
+        if (op == "splat" && a.size() == 1) return r(0);
+        if (op == "mask.lt_f32" && a.size() == 2) return node("<", {r(0), r(1)});
+        if (op == "select" && a.size() == 3) return node("?:", {r(0), r(1), r(2)});
+    }
     if (op == "cast.zext" && a.size() == 1) return node(d.type == "u64" ? "call:zext64" : "call:zext_" + d.type, {r(0)});
     if (op == "cast.sext" && a.size() == 1) return node(d.type == "i64" ? "call:sext64" : "call:sext_" + d.type, {r(0)});
     static const std::map<std::string, std::string, std::less<>> kBin = {
@@ -4053,10 +4061,138 @@ inline void tier1_machine_binding(const UnitModel& M, const std::map<std::string
     }
 }
 
+// ---- Phase 4.1: several elementwise outputs (rt_pid_control_f32, rt_rigid_step_f32) --------------------------------
+// With two or more clauses  forall(i in 0..N: R'[E] == T)  every 8-lane store is bound to the one clause of its own
+// region element. A store at base B writes the elements B + l; its value is rendered for lane l with the base
+// (the induction variable of the enclosing loop, or idx.align_down(N, 8) in the masked tail) standing for `i`.
+// Element forms are i and N + i only: with i < N they never alias, and a lane of one iteration is never another's, so a
+// load that precedes every store to its region inside its block reads the pre-state the clause speaks about.
+inline std::vector<std::pair<std::string, std::string>> elementwise_clauses(const UnitModel& M) {
+    std::vector<std::pair<std::string, std::string>> v;
+    for (const std::string& e : M.ensures) {
+        const std::string pre = "forall(i in 0.." + M.trip_name() + ": ";
+        if (!e.starts_with(pre) || e.back() != ')' || e.find("gamma_f32") != std::string::npos) continue;
+        const std::string body = e.substr(pre.size(), e.size() - pre.size() - 1);
+        const size_t eq = body.find(" == ");
+        if (eq == std::string::npos || body.find("']") != std::string::npos || body.substr(0, eq).find("'[") == std::string::npos) continue;
+        v.emplace_back(body.substr(0, eq), body.substr(eq + 4));
+    }
+    return v;
+}
+inline void tier1_multi_store_iso(const UnitModel& M, const std::map<std::string, Def, std::less<>>& defs, TierReport& R) {
+    auto mismatch = [&](std::string where, std::string msg) { fail(R, "tier1.strict_tree_mismatch", std::move(where), std::move(msg)); };
+    const auto atoms = iso_atoms(M, "i");
+    struct Clause {
+        std::string text, lhs, rhs;
+        size_t stores = 0;
+    };
+    std::vector<Clause> cl;
+    for (const auto& [l, r] : elementwise_clauses(M)) {
+        const auto lt = iso::parse(l), rt = iso::parse(r);
+        if (!lt || !rt) return mismatch("@axiom ensures", std::format("cannot parse '{} == {}'", l, r));
+        cl.push_back(Clause{l, iso::canon(*lt, atoms), iso::canon(*rt, atoms)});
+    }
+    const std::string e1 = "i", e2 = iso::canon(iso::node("+", {iso::leaf(M.trip_name()), iso::leaf("i")}), atoms);
+    bool ok = true;
+    size_t stores = 0;
+    std::function<void(const std::vector<Stmt>&, const std::string&)> block = [&](const std::vector<Stmt>& body, const std::string& iv) {
+        std::set<std::string> written;  // regions stored to so far in this block
+        for (const Stmt& s : body) {
+            if (const auto d = parse_def(s.head); d && (d->op == "load.vec" || d->op == "load.masked" || d->op == "load.scalar") && !d->args.empty() &&
+                                                  written.contains(std::string(trim(d->args[0])))) {
+                ok = false;
+                mismatch(s.head, "a load after a store to the same region: the clause speaks about the pre-state");
+            }
+            if (const auto L = parse_loop(s.head)) {
+                block(s.body, L->iv);
+                for (const std::string& r : written) {
+                    (void)r;
+                    ok = false;
+                    mismatch(s.head, "a loop after a store in the same block");
+                }
+                continue;
+            }
+            if (!s.body.empty()) {
+                ok = false;
+                mismatch(s.head, "control flow inside an elementwise unit");
+                continue;
+            }
+            const auto c = parse_call(s.head, true);
+            if (!c || !c->name.starts_with("store")) continue;
+            const std::string base = c->name.substr(0, c->name.find('<'));
+            const bool masked = base == "store.masked" && c->args.size() == 4;
+            if (!masked && !((base == "store.vec" || base == "store.vec_nt") && c->args.size() >= 3)) {
+                ok = false;
+                mismatch(s.head, "not an 8-lane store");
+                continue;
+            }
+            const std::string region(trim(c->args[0])), index(trim(c->args[1]));
+            written.insert(region);
+            std::string b = iv;
+            if (b.empty()) {  // the masked tail: idx.align_down(N, 8), or N + it
+                b = index;
+                if (const auto it = defs.find(b); it != defs.end() && it->second.op == "iadd" && it->second.args.size() == 2) {
+                    b = std::string(trim(it->second.args[trim(it->second.args[0]) == M.trip_name() ? 1 : 0]));
+                }
+                const auto it = defs.find(b);
+                if (it == defs.end() || it->second.op != "idx.align_down" || it->second.args.size() != 2 ||
+                    trim(it->second.args[0]) != M.trip_name() || trim(it->second.args[1]) != "8") {
+                    ok = false;
+                    mismatch(s.head, std::format("the store index {} is not the tail base idx.align_down({}, 8)", index, M.trip_name()));
+                    continue;
+                }
+            }
+            WaveTermCtx C{M, defs, b, "i", "", {}};
+            C.lanes = true;
+            const iso::Term at = wave_term(C, index), got = wave_term(C, c->args[masked ? 3 : 2]);
+            const std::string ats = iso::canon(at, atoms);
+            std::function<bool(const iso::Term&)> plain = [&](const iso::Term& t) {  // every 8-lane element form is i or N + i
+                if (t.op == "idx" && t.k.size() == 2) {
+                    const std::string x = iso::canon(t.k[1], atoms);
+                    return x == e1 || x == e2 || tcb_detail::parse_uint(x).has_value();
+                }
+                return std::ranges::all_of(t.k, plain);
+            };
+            if ((ats != e1 && ats != e2) || !plain(got)) {
+                ok = false;
+                mismatch(s.head, std::format("element {} or a loaded element is neither i nor {} + i", iso::show(at), M.trip_name()));
+                continue;
+            }
+            const iso::Term post = iso::node("idx", {iso::leaf(region + "'"), at});
+            const std::string lhs = iso::canon(post, atoms), rhs = iso::canon(got, atoms);
+            Clause* hit = nullptr;
+            for (Clause& k : cl) {
+                if (k.lhs == lhs) hit = &k;
+            }
+            ++stores;
+            if (!hit || hit->rhs != rhs) {
+                ok = false;
+                mismatch(s.head, std::format("stored value {} = {} is not tree-isomorphic to {}", iso::show(post), iso::show(got),
+                                             hit ? "its ensures clause" : "any ensures clause"));
+                continue;
+            }
+            ++hit->stores;
+        }
+    };
+    block(M.wave->body, "");
+    for (const Clause& k : cl) {
+        if (k.stores < 2) {
+            ok = false;
+            mismatch("@axiom ensures", std::format("{} is not realised by both the vector loop and the masked tail", k.text));
+        }
+    }
+    if (ok && stores) {
+        R.proofs.push_back(std::format("strict tree isomorphism: {} 8-lane stores realise exactly the {} elementwise ensures clauses of their "
+                                       "regions (pre-state loads, elements i and {} + i, one IEEE rounding per operation)",
+                                       stores, cl.size(), M.trip_name()));
+        R.obligations += cl.size();
+    }
+}
+
 inline void verify_tier1(const UnitModel& M, std::span<const XInst> X, TierReport& R) {
     const std::string& mode = M.fp_mode;
     std::map<std::string, Def, std::less<>> defs;
-    size_t n_ffma = 0, n_reduce = 0, n_cmp_gt = 0;
+    size_t n_ffma = 0, n_reduce = 0, n_cmp_gt = 0, n_mask_lt = 0;
     std::vector<std::string> unrolled_fp_acc;      // unrolled loops carrying a SIMD fp accumulator
     std::vector<std::string> unrolled_scalar_acc;  // unrolled loops carrying only scalar f32 / f64 accumulators
     walk(M.wave->body, [&](const Stmt& s, size_t) {
@@ -4067,6 +4203,7 @@ inline void verify_tier1(const UnitModel& M, std::span<const XInst> X, TierRepor
         }
         if (s.head.find("tree_reduce(") != std::string::npos && s.head.starts_with("return ")) ++n_reduce;
         if (s.head.find("cmp_gt_oq(") != std::string::npos) ++n_cmp_gt;
+        if (s.head.find("mask.lt_f32(") != std::string::npos) ++n_mask_lt;
         if (auto L = parse_loop(s.head); L && L->unroll > 1) {
             bool fp_acc = false, scalar_acc = false;
             for (const auto& [it, init] : L->iters) {
@@ -4129,7 +4266,10 @@ inline void verify_tier1(const UnitModel& M, std::span<const XInst> X, TierRepor
         }
         tier1_fold_iso(M, defs, R);
         // Stored values must be tree-isomorphic to the elementwise ensures clause.
+        const bool multi = elementwise_clauses(M).size() >= 2;
+        if (multi) tier1_multi_store_iso(M, defs, R);
         for (const auto& e : M.ensures) {
+            if (multi) break;
             if (!e.starts_with("forall(") || e.find(" == ") == std::string::npos || e.find("gamma_f32") != std::string::npos) continue;
             const size_t colon = e.find(": ");
             if (colon == std::string::npos || e.back() != ')') continue;
@@ -4170,15 +4310,26 @@ inline void verify_tier1(const UnitModel& M, std::span<const XInst> X, TierRepor
     bool compaction = false;
     for (const auto& e : M.ensures) compaction |= e.find("stable_compact(") != std::string::npos;
     if (compaction) tier1_compaction(R);
+    // Phase 4.1: clauses that state a recurrence `z(n+1) == ..` (rt_audio_biquad_f32) are outside every tier; say so.
+    if (std::ranges::any_of(M.ensures, [](const std::string& e) { return e.find("(n+1) == ") != std::string::npos; })) {
+        const auto recurrences = std::ranges::count_if(M.ensures, [](const std::string& e) { return !e.starts_with("writes("); });
+        R.proofs.push_back(std::format("NOT PROVEN: {} ensures clauses state or use a recurrence and are documentation only; the machine code is bound to the "
+                                       "@wave, the @wave to the recurrence by review and tests", recurrences));
+    }
     // predicate binding: cmp_gt_oq == vcmpps imm8 0x1E (GT_OQ: ordered, quiet, NaN -> false)
-    size_t vcmp = 0, vcmp_gt = 0;
+    // Phase 4.1: mask.lt_f32 == vcmpps imm8 0x11 (LT_OQ: ordered, quiet, NaN -> false)
+    size_t vcmp = 0, vcmp_gt = 0, vcmp_lt = 0;
     for (const XInst& x : X) {
         if (is_vex_op(x, 1, 0, 0xC2)) {
             ++vcmp;
             vcmp_gt += x.has_imm && x.imm == 0x1E;
+            vcmp_lt += x.has_imm && x.imm == 0x11;
         }
     }
-    if (vcmp && (n_cmp_gt == 0 || vcmp_gt != vcmp)) {
+    if (vcmp && n_mask_lt && n_cmp_gt == 0 && vcmp_lt == vcmp) {
+        R.proofs.push_back(std::format("predicate binding: @wave mask.lt_f32 == all {} vcmpps imm8 0x11 (LT_OQ: NaN compares false)", vcmp));
+        ++R.obligations;
+    } else if (vcmp && (n_cmp_gt == 0 || vcmp_gt != vcmp)) {
         fail(R, "tier1.predicate_binding", "machine code",
              std::format("{} vcmpps, {} with GT_OQ (0x1E); @wave cmp_gt_oq uses: {}", vcmp, vcmp_gt, n_cmp_gt));
     } else if (vcmp) {
@@ -6666,6 +6817,14 @@ public:
                         }
                     }
                 }
+                if (!M_.phase24()) {  // a frame clause: nothing outside it may be written
+                    int64_t outside = 0;
+                    for (int64_t b = 0; b < region_bytes_[r]; ++b) {
+                        const bool in = std::ranges::any_of(st, [&](const auto& q) { return b >= q.first && b < q.second; });
+                        outside += !in && cv.gaps(b + 1).second == cv.gaps(b).second;
+                    }
+                    if (outside) gaps.push_back(std::format("{} byte(s) of region_mut {} outside its ensures writes(..) range are written", outside, p.name));
+                }
                 if (missing == 0) covered.push_back(std::format("{} (written: every byte its ensures state)", p.name));
                 else gaps.push_back(std::format("{} stated byte(s) of region_mut {} are never written (first unwritten byte {})", missing, p.name, first));
                 continue;
@@ -6697,11 +6856,13 @@ public:
 
     // Phase 2.4: absolute byte ranges [a * es, b * es) of a capability unit's region_mut named by its ensures clauses as
     // <name>[a..b] with literal bounds (cap_stdio_clock_report: Out[0..8], Out[8..16]); empty otherwise.
+    // Phase 4.1: for every other unit only a frame clause counts, `ensures writes(.., State[0..4])`.
     std::vector<std::pair<int64_t, int64_t>> stated_ranges(const Param& p) const {
         std::vector<std::pair<int64_t, int64_t>> v;
-        if (!M_.phase24() || !p.mut) return v;
+        if (!p.mut) return v;
         const std::string key = p.name + "[";
         for (const std::string& e : M_.ensures) {
+            if (!M_.phase24() && !e.starts_with("writes(")) continue;
             for (size_t at = e.find(key); at != std::string::npos; at = e.find(key, at + 1)) {
                 if (at > 0 && is_ident_char(e[at - 1])) continue;
                 const size_t close = e.find(']', at);
@@ -7993,7 +8154,12 @@ private:
                 }
                 return;
             }
-            // other map-1 ops (vcmpps, vsqrt*, conversions, unpck, vpshufd, shifts): unknown result
+            if (o == 0xC2 && x.pp == 0 && (x.imm & 0x1F) == 0x11) {  // Phase 4.1: vcmpps LT_OQ
+                const VV b = src_rm(packed);
+                vreg(x.reg) = lanewise(a, b, [](int64_t p, int64_t q) -> int64_t { return lf(p) < lf(q) ? 0xFFFFFFFFll : 0; });
+                return;
+            }
+            // other map-1 ops (other vcmpps predicates, vsqrt*, conversions, unpck, vpshufd, shifts): unknown result
             if (x.mem) access(i, s, x.m, scalar ? sw : packed, false);
             if (x.reg >= 0 && o != 0x72) vreg(x.reg) = unknown_vec(L);
             else if (o == 0x72 && x.vvvv >= 0) vreg(x.vvvv) = unknown_vec(L);
@@ -11546,6 +11712,13 @@ private:
             }
             return put();
         }
+        if (op == "mask.lt_f32" && a.size() == 2 && !depth_mode) {  // Phase 4.1: ordered, a NaN lane is false
+            auto x = val(F, a[0]), y = val(F, a[1]);
+            if (!x || !y) return false;
+            if (x->k != IVal::Vec || y->k != IVal::Vec) return bad("mask.lt_f32 of a non-vector");
+            for (size_t l = 0; l < 8; ++l) put32(r, l, std::bit_cast<float>(lane32(*x, l)) < std::bit_cast<float>(lane32(*y, l)) ? 0xFFFFFFFFu : 0u);
+            return put();
+        }
         if (op == "mask.lt_u32" && a.size() == 2) {
             auto x = val(F, a[0]);
             auto n = ival(F, a[1]);
@@ -13146,6 +13319,17 @@ private:
                 // vminsd / vmaxsd return the second (source) operand unless the strict comparison holds.
                 a[0] = o == 0x51 ? dbits(std::sqrt(q)) : o == 0x5D ? (p < q ? a[0] : b[0]) : (p > q ? a[0] : b[0]);
                 put(x.reg, a, false);
+                return true;
+            }
+            if (o == 0xC2 && x.pp == 0 && (x.imm & 0x1F) == 0x11) {  // Phase 4.1: vcmpps LT_OQ (a NaN lane compares false)
+                Y b;
+                if (!vld(x, P, b)) return false;
+                const Y& a = y[size_t(x.vvvv)];
+                Y r{};
+                for (int q = 0; q < lanes; ++q) {
+                    for (int h = 0; h < 2; ++h) r[size_t(q)] |= f32(a[size_t(q)], h) < f32(b[size_t(q)], h) ? uint64_t(0xFFFFFFFFu) << (32 * h) : 0;
+                }
+                put(x.reg, r, L);
                 return true;
             }
             return fail(std::format("VEX map1 '{}' (opc {:02X} pp {}) outside the emulated subset", x.mnemonic, o, x.pp));
@@ -14906,6 +15090,12 @@ private:
         if (const size_t plus = e.find('+'); plus != std::string_view::npos) {
             const auto x = param(e.substr(0, plus)), y = param(e.substr(plus + 1));
             if (x && y) return S.add(*x, *y);
+        }
+        // Phase 4.1 extents: C * N (C fields or channels of N elements each)
+        if (const size_t star = e.find('*'); star != std::string_view::npos && e.find('*', star + 1) == std::string_view::npos) {
+            if (const auto k = parse_lit(trim(e.substr(0, star))); k && *k && *k <= 4096) {
+                if (const auto f = param(e.substr(star + 1))) return S.mul_const(*f, *k);
+            }
         }
         if (const size_t star = e.find('*'); star != std::string_view::npos && e.find('*', star + 1) == std::string_view::npos) {
             const auto a = F.env.find(trim(e.substr(0, star))), b = F.env.find(trim(e.substr(star + 1)));

@@ -295,9 +295,18 @@ inline std::vector<uint8_t> encode_blob(const CacheEntry& e) {
     // JOT-CERT/6: capability lattice + sealed capability gate
     w.u32(c.granted_caps);
     w.u32(c.used_caps);
-    w.u8(uint8_t((c.uses_cap_gate ? 1u : 0u) | (c.uses_watchdog ? 2u : 0u)));
+    w.u8(uint8_t((c.uses_cap_gate ? 1u : 0u) | (c.uses_watchdog ? 2u : 0u) | (c.rt.any() ? 4u : 0u)));
     w.u32(c.cap_gate_offset);
     w.u32(c.cap_slot_offset);
+    if (c.rt.any()) {  // Phase 4.1A: real-time requirements (flag bit 4)
+        w.u8(c.rt.zero_alloc ? 1 : 0);
+        w.u64(c.rt.wcet_budget);
+        w.u8(uint8_t(c.rt.ctx_gpr));
+        for (uint64_t v : c.rt.gpr_max) w.u64(v);
+        w.u32(uint32_t(c.rt.arg_max.size()));
+        for (uint64_t v : c.rt.arg_max) w.u64(v);
+        w.u64(c.wcet_upper_cycles);
+    }
     w.u8(c.verified ? 1 : 0);
     w.digest(c.cert_digest);
     // Hybrid verifier verdicts
@@ -374,7 +383,7 @@ inline std::optional<CacheEntry> decode_blob(std::span<const uint8_t> blob) {
     c.call_graph_depth = r.u32();
     c.call_graph_max_stack = r.u32();
     if (auto n = r.count(4 + 4 + 4 + 1 + 4 + 4)) {
-        if (*n > kMaxFunctionSpans) return std::nullopt;
+        if (*n > kMaxUnitFunctionSpans) return std::nullopt;
         for (uint32_t i = 0; i < *n && r.ok; ++i) {
             FunctionSpan s;
             s.name = r.str();
@@ -392,17 +401,32 @@ inline std::optional<CacheEntry> decode_blob(std::span<const uint8_t> blob) {
         }
     }
     if (auto n = r.count(4)) {
-        if (*n > kMaxFunctionSpans) return std::nullopt;
+        if (*n > kMaxUnitFunctionSpans) return std::nullopt;
         for (uint32_t i = 0; i < *n && r.ok; ++i) c.fn_stack_bytes.push_back(r.u32());
     }
     c.granted_caps = r.u32();
     c.used_caps = r.u32();
     const uint8_t cap_flags = r.u8();
-    if (cap_flags > 3) return std::nullopt;
+    if (cap_flags > 7) return std::nullopt;
     c.uses_cap_gate = (cap_flags & 1u) != 0;
     c.uses_watchdog = (cap_flags & 2u) != 0;
     c.cap_gate_offset = r.u32();
     c.cap_slot_offset = r.u32();
+    if ((cap_flags & 4u) != 0) {
+        const uint8_t za = r.u8();
+        if (za > 1) return std::nullopt;
+        c.rt.zero_alloc = za != 0;
+        c.rt.wcet_budget = r.u64();
+        const uint8_t ctx = r.u8();
+        if (ctx > 15 && ctx != 0xFF) return std::nullopt;
+        c.rt.ctx_gpr = int8_t(ctx);
+        for (uint64_t& v : c.rt.gpr_max) v = r.u64();
+        if (auto n = r.count(8)) {
+            for (uint32_t i = 0; i < *n && r.ok; ++i) c.rt.arg_max.push_back(r.u64());
+        }
+        c.wcet_upper_cycles = r.u64();
+        if (!c.rt.any() || c.rt.wcet_budget > kWcetMaxBudget) return std::nullopt;
+    }
     // Structural sanity (the re-derived certificate below is the real check): only known capability bits, used
     // within granted, and a gate exactly when its slot is the last 8 code bytes.
     if ((c.granted_caps & ~kAllCapsMask) != 0 || (c.used_caps & ~c.granted_caps) != 0 ||
@@ -864,7 +888,8 @@ private:
             fresh.call_graph_max_stack != c.call_graph_max_stack || fresh.fn_spans != c.fn_spans ||
             fresh.granted_caps != c.granted_caps || fresh.used_caps != c.used_caps || fresh.uses_cap_gate != c.uses_cap_gate ||
             fresh.cap_gate_offset != c.cap_gate_offset || fresh.cap_slot_offset != c.cap_slot_offset ||
-            fresh.uses_watchdog != c.uses_watchdog || fresh.code_size != e->code.size()) {
+            fresh.uses_watchdog != c.uses_watchdog || fresh.rt != c.rt || fresh.wcet_upper_cycles != c.wcet_upper_cycles ||
+            fresh.code_size != e->code.size()) {
             return std::nullopt;
         }
         e->cert = std::move(fresh);

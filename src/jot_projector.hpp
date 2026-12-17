@@ -207,6 +207,19 @@ struct Phase24Meta {
     std::vector<std::string> sandbox;  // host sandbox policy requirements
 };
 
+// Phase 4.1A: req proof.zero_alloc() / req proof.wcet_cycles(N) and the Minimal TCB's machine-code bound.
+struct RealTimeMeta {
+    bool zero_alloc = false;
+    uint64_t budget = 0;      // declared cycles (0: no proof.wcet_cycles)
+    uint32_t granted = 0;     // @cap.grant mask
+    bool analysed = false;    // the x86-64 code was certified (view available)
+    uint64_t upper = 0;       // proven worst-case cycles (0: none derivable)
+    std::vector<std::pair<std::string, std::string>> bounds;  // u64 parameter -> largest value the proof assumes
+    bool present() const { return zero_alloc || budget != 0; }
+    bool caps_ok() const { return (granted & ~kRtAllowedCaps) == 0; }
+    double headroom() const { return budget == 0 ? 0.0 : 100.0 * (double(budget) - double(upper)) / double(budget); }
+};
+
 struct ProjectionReport {
     std::string unit;
     std::string merkle_root;
@@ -221,6 +234,7 @@ struct ProjectionReport {
     std::vector<TypeDiagnostic> type_diagnostics;
     Phase23Meta p23;
     Phase24Meta p24;
+    RealTimeMeta rt;
     std::vector<ArchView> arches;
     std::vector<CrossIsaRow> cross;
 };
@@ -1279,7 +1293,7 @@ inline std::string phase22_constructs(const UnitIR& ir) {
     return s;
 }
 
-inline void build_x86(const UnitIR& ir, const ProjectOptions& opt, ArchView& v, Phase24Meta* p24 = nullptr) {
+inline void build_x86(const UnitIR& ir, const ProjectOptions& opt, ArchView& v, Phase24Meta* p24 = nullptr, RealTimeMeta* rt = nullptr) {
     v.arch = "x86_64";
     v.target = "x86_64.avx2_golden_cove";
     v.vector_width_f32 = 8;
@@ -1359,6 +1373,10 @@ inline void build_x86(const UnitIR& ir, const ProjectOptions& opt, ArchView& v, 
     v.tcb_verified = cert.verified;
     v.tcb_diagnostics = cert.diagnostics;
     v.cert_digest = to_hex(cert.cert_digest);
+    if (rt) {
+        rt->analysed = true;
+        rt->upper = cert.wcet_upper_cycles;
+    }
     v.frame_mode = cert.uses_spill_frame
                        ? std::format("abi.spill_frame (saved gprs=0x{:04x}, xmms=0x{:04x}, frame={} B)", cert.saved_gprs, cert.saved_xmms, cert.frame_bytes)
                        : std::string("leaf (zero-stack, Win64 volatile-only)");
@@ -2061,6 +2079,14 @@ inline std::expected<ProjectionReport, std::string> project_unit(const UnitIR& i
             }
         };
         for (const Directive& d : ir.directives) count(d.body);
+        rep.rt.zero_alloc = c.zero_alloc;
+        rep.rt.budget = c.wcet_budget;
+        rep.rt.granted = c.granted_caps;
+        for (const auto& p : c.params) {
+            if (c.wcet_budget == 0 || p.is_region || p.type_text != "u64") continue;
+            const auto b = tcb_detail::axiom_size_bound(ir, p.name);
+            rep.rt.bounds.emplace_back(p.name, b ? std::to_string(*b) : std::string("unbounded"));
+        }
         rep.p23.present = !rep.p23.arena.empty() || !rep.p23.borrows.empty() || !rep.p23.pow2.empty() || rep.p23.bounds > 0;
     }
     {
@@ -2122,7 +2148,7 @@ inline std::expected<ProjectionReport, std::string> project_unit(const UnitIR& i
     }
     if (opt.arch == ProjectArch::X86_64 || opt.arch == ProjectArch::Both) {
         ArchView v;
-        build_x86(ir, opt, v, &rep.p24);
+        build_x86(ir, opt, v, &rep.p24, &rep.rt);
         rep.arches.push_back(std::move(v));
     }
     if (opt.arch == ProjectArch::Arm64 || opt.arch == ProjectArch::Both) {
@@ -2359,6 +2385,16 @@ inline std::string render_json(const ProjectionReport& r) {
                                    "\"ops\": [{}], \"ir_io_sites\": {}, \"ir_polls\": {}, \"x86_64\": {}, \"sandbox_policy\": [{}]}}",
                                    m.present ? "true" : "false", caps(m.granted), caps(m.used), caps(m.granted & ~m.used & kAllCapsMask),
                                    json_str(m.unused_note), ops, m.io_sites, m.polls_ir, mc, sb));
+    }
+    if (r.rt.present()) {  // Phase 4.1A (key absent for every other unit)
+        std::string b;
+        for (const auto& [n, v] : r.rt.bounds) b += std::format("{}{{\"param\": {}, \"max\": {}}}", b.empty() ? "" : ", ", json_str(n), json_str(v));
+        kv("realtime", std::format("{{\"zero_alloc\": {}, \"zero_alloc_pass\": {}, \"wcet_budget_cycles\": {}, \"wcet_upper_cycles\": {}, "
+                                   "\"wcet_pass\": {}, \"headroom_percent\": {}, \"assumed_bounds\": [{}]}}",
+                                   r.rt.zero_alloc ? "true" : "false", r.rt.zero_alloc && r.rt.caps_ok() ? "true" : "false",
+                                   r.rt.budget ? std::to_string(r.rt.budget) : std::string("null"), r.rt.upper ? std::to_string(r.rt.upper) : std::string("null"),
+                                   r.rt.budget && r.rt.upper && r.rt.upper <= r.rt.budget ? "true" : "false",
+                                   r.rt.budget && r.rt.upper ? num(r.rt.headroom()) : std::string("null"), b));
     }
     {
         // Phase 2.1 @type layouts: every field's byte offset / size, enum tag + payload placement
@@ -2652,6 +2688,24 @@ inline std::string render_doc(const ProjectionReport& r, bool md) {
                 : "\n  sandbox policy requirements (host side, enforced by jot_cap_dispatch / ffi_call_wave_supervised):\n";
         if (r.p24.sandbox.empty()) o += md ? "- none (no host capability granted)\n" : "    - none (no host capability granted)\n";
         for (const std::string& x : r.p24.sandbox) o += (md ? "- " : "    - ") + x + "\n";
+    }
+    if (r.rt.present()) {
+        h2("Real-Time WCET Analysis (Phase 4.1)");
+        std::vector<std::vector<std::string>> rows;
+        if (r.rt.budget != 0) {
+            const bool pass = r.rt.upper != 0 && r.rt.upper <= r.rt.budget;
+            rows.push_back({"declared budget", std::format("{} cycles (req proof.wcet_cycles)", r.rt.budget)});
+            rows.push_back({"proven worst case", !r.rt.analysed     ? std::string("not analysed (x86-64 view unavailable)")
+                                                 : r.rt.upper == 0 ? std::string("NONE: no finite bound is derivable from the machine code")
+                                                                   : std::format("{} cycles per invocation (Minimal TCB, x86-64 machine code)", r.rt.upper)});
+            rows.push_back({"headroom", r.rt.upper == 0 ? std::string("-") : std::format("{:.2f}%", r.rt.headroom())});
+            rows.push_back({"wcet verdict", !r.rt.analysed ? std::string("-") : pass ? std::string("PASS") : std::string("FAIL")});
+            for (const auto& [n, v] : r.rt.bounds) rows.push_back({"assumed " + n, v == "unbounded" ? v : "<= " + v});
+        }
+        rows.push_back({"zero_alloc", !r.rt.zero_alloc    ? std::string("not declared")
+                                      : r.rt.caps_ok() ? std::format("PASS (0 B heap; capabilities: {})", cap_mask_text(r.rt.granted))
+                                                       : std::format("FAIL (forbidden capabilities: {})", cap_mask_text(r.rt.granted & ~kRtAllowedCaps))});
+        o += table({"item", "value"}, rows, md);
     }
     for (const ArchView& v : r.arches) {
         if (!v.available) continue;
