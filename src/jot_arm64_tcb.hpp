@@ -39,7 +39,8 @@
 //   dc (cache maintenance by VA / set-way: dc civac, dc cvac, ...)  -> hazard.rowhammer
 //   br / braa / ret Xn (n != 30) / retaa / retab                     -> hazard.indirect_branch
 //   blr / blraa; bl outside the call-graph policy                    -> abi.call
-//   adr / adrp / ldr (literal) / prfm (literal)                      -> abi.pc_relative
+//   adr / adrp / ldr (literal) / prfm (literal)                      -> abi.pc_relative (except adr into the policy's
+//                                                                       constant pool, see below)
 //   x19..x29, x30 (lr; only the implicit read of `ret`), v8..v15     -> abi.nonvolatile_reg (unless saved by
 //                                                                       the span's verified frame)
 //   x18 (platform register: TEB on Windows-on-ARM, reserved on Apple) -> abi.platform_reg
@@ -67,6 +68,10 @@
 //   (cfi.cross_span_branch); bl only from a framed span that saves x30 (abi.call_without_lr) to the exact start
 //   of a helper span j >= 1 (cfi.arm64_call_target); 3-colour DFS acyclicity (cfi.arm64_call_cycle), depth <=
 //   max_depth (cfi.arm64_call_depth), worst-case stack sum(F) <= max_stack_bytes <= 4096 (abi.arm64_stack_bound).
+// Constant pool (Arm64VerifyPolicy::pool_offset / pool_size, the read-only @const tables of the unit): the tail
+//   [pool_offset, pool_offset + pool_size) of the buffer is data. It starts right behind the last ret, ends with the buffer
+//   (abi.pool) and is never decoded, branched to or fallen into; every span and every branch target lies in front of it. `adr`
+//   may form addresses inside of it and nowhere else. Its bounds are part of the certificate; stores into it fail.
 #pragma once
 
 #include "jot_ir.hpp"
@@ -102,6 +107,9 @@ inline const char* arm64_flow_name(Arm64Flow f) {
     return "?";
 }
 
+// The listing text of one word of a constant pool.
+inline std::string arm64_pool_word(uint32_t w) { return std::format(".word 0x{:08x}", w); }
+
 struct Arm64DecodedInst {
     size_t offset = 0;
     uint32_t word = 0;
@@ -129,7 +137,8 @@ struct Arm64VerifyPolicy {
     uint32_t max_depth = 0;
     uint32_t max_stack_bytes = 0;            // <= 4096
     std::vector<Arm64FunctionSpan> spans;    // empty: one span [0, size) without a frame
-    bool extended() const { return allow_frame || call_graph || !spans.empty(); }
+    uint32_t pool_offset = 0, pool_size = 0;  // @const tables behind the code (pool_size 0: none)
+    bool extended() const { return allow_frame || call_graph || !spans.empty() || pool_size != 0; }
 };
 
 inline constexpr uint32_t kArm64MaxFrameBytes = 4096;
@@ -173,6 +182,7 @@ struct Arm64Certificate {
     uint32_t saved_vecs = 0;     // entry span
     uint32_t policy_max_depth = 0, policy_max_stack = 0;
     std::vector<Arm64SpanCert> spans;
+    uint32_t pool_offset = 0, pool_size = 0;  // constant pool behind the code (hashed if there is one)
     Digest cert_digest{};
 };
 
@@ -232,6 +242,11 @@ inline Digest compute_arm64_cert_digest(const Arm64Certificate& c) {
             h.update_u32(static_cast<uint32_t>(s.callees.size()));
             for (uint32_t k : s.callees) h.update_u32(k);
         }
+        if (c.pool_size != 0) {
+            h.update("const-pool");
+            h.update_u32(c.pool_offset);
+            h.update_u32(c.pool_size);
+        }
     }
     return h.finish();
 }
@@ -250,6 +265,7 @@ namespace arm64_detail {
 
 enum class Op : uint8_t {
     Invalid,
+    Adr,                    // adr xd, <constant pool>: imm = byte offset in the code buffer
     MovWide, AddSubImm, AddSubReg, LogImm, LogReg, Ubfm, Sbfm, Csel, Csinc, Nop, Dmb, Prfm,
     DivUS, ShiftV, MaddSub, Mulh, Rbit, Rev, Clz,
     B, Bcond, Cbz, Ret, Bl,
@@ -1238,6 +1254,19 @@ inline Inst decode(uint32_t w, int64_t pc) {
     return D.reject("isa.unsupported", std::format(".word 0x{:08x}", w), "encoding outside the verified AArch64 subset");
 }
 
+// decode(), except that `adr` to a byte of the constant pool [lo, hi) of the buffer is an instruction, too.
+inline Inst decode_with_pool(uint32_t w, int64_t pc, int64_t lo, int64_t hi) {
+    const int64_t target = pc + sext((uint64_t(bits(w, 23, 5)) << 2) | bits(w, 30, 29), 21);
+    if ((w & 0x9F000000u) != 0x10000000u || bits(w, 4, 0) == 31 || target < lo || target >= hi) return decode(w, pc);
+    Dec D;
+    D.I.op = Op::Adr;
+    D.I.rd = uint8_t(bits(w, 4, 0));
+    D.I.imm = uint64_t(target);
+    D.g(D.I.rd);
+    D.I.mnem = std::format("adr {}, 0x{:04x}", gname(D.I.rd, true), target);
+    return D.I;
+}
+
 inline uint32_t read_word(std::span<const uint8_t> code, size_t off) {
     return uint32_t(code[off]) | (uint32_t(code[off + 1]) << 8) | (uint32_t(code[off + 2]) << 16) | (uint32_t(code[off + 3]) << 24);
 }
@@ -1284,10 +1313,21 @@ inline Arm64Certificate verify_arm64_machine_code(std::span<const uint8_t> code,
         add("decode.truncated", std::format("pc=0x{:04x}", code.size() & ~size_t(3)),
             std::format("code size {} is not a multiple of 4 (AArch64 instructions are fixed 32-bit words)", code.size()));
     }
-    const size_t n = code.size() / 4;
+    const uint64_t pool_lo = policy.pool_offset, pool_hi = pool_lo + policy.pool_size;
+    const bool has_pool = policy.pool_size != 0 && pool_lo != 0 && pool_lo % 4 == 0 && pool_hi == code.size();
+    if (policy.pool_size != 0 && !has_pool) {
+        add("abi.pool", "policy", std::format("constant pool [{}, {}) is not the 4-byte aligned tail of a code unit of {} B", pool_lo, pool_hi, code.size()));
+    }
+    if (has_pool) {
+        cert.pool_offset = policy.pool_offset;
+        cert.pool_size = policy.pool_size;
+    }
+    const size_t n = (has_pool ? size_t(pool_lo) : code.size()) / 4;  // instructions: everything in front of the pool
     std::vector<Inst> insts;
     insts.reserve(n);
-    for (size_t k = 0; k < n; ++k) insts.push_back(decode(read_word(code, 4 * k), static_cast<int64_t>(4 * k)));
+    for (size_t k = 0; k < n; ++k) {
+        insts.push_back(decode_with_pool(read_word(code, 4 * k), static_cast<int64_t>(4 * k), int64_t(has_pool ? pool_lo : 0), int64_t(has_pool ? pool_hi : 0)));
+    }
 
     // ---- span table (extended policy) ---------------------------------------------------------
     std::vector<Arm64FunctionSpan> spans = policy.spans;
@@ -1608,6 +1648,14 @@ inline Arm64Certificate verify_arm64_machine_code(std::span<const uint8_t> code,
         }
     }
     cert.verified = cert.diagnostics.empty();
+    // the words of the constant pool end the listing; they are data and not counted as instructions
+    for (size_t off = cert.pool_offset; has_pool && off < code.size(); off += 4) {
+        Arm64DecodedInst d;
+        d.offset = off;
+        d.word = read_word(code, off);
+        d.mnemonic = arm64_pool_word(d.word);
+        cert.listing.push_back(std::move(d));
+    }
     cert.cert_digest = compute_arm64_cert_digest(cert);
     return cert;
 }
@@ -1641,6 +1689,7 @@ struct Arm64EmuState {
 inline uint64_t arm64_gpr_canary(unsigned r) { return 0xC0DE5AFE00000000ull ^ (uint64_t(r) * 0x9E3779B97F4A7C15ull); }
 inline constexpr uint64_t kArm64SpCanary = 0x00007FFFFFFF0000ull;   // 16B aligned, never mapped
 inline constexpr uint64_t kArm64LrCanary = 0x00007FF7DEAD0000ull;   // caller return address sentinel
+inline constexpr uint64_t kArm64CodeBase = 0x00006FF000000000ull;   // where adr sees the code buffer (only its pool is mapped)
 inline constexpr uint64_t kArm64StackBytes = 8192;                  // emulator stack below kArm64SpCanary
 inline uint32_t arm64_vec_canary(unsigned r, unsigned lane) { return 0x5EED0000u ^ (r << 8) ^ (lane * 0x01010101u) ^ 0xA5A50000u; }
 
@@ -1851,13 +1900,15 @@ inline std::expected<uint64_t, Diagnostic> emulate_arm64(std::span<const uint8_t
     if (sha256(code) != cert.sha256_code || code.size() != cert.code_size) {
         return fail("emu.code_mismatch", 0, "code bytes do not match the certified SHA-256");
     }
-    const size_t n = code.size() / 4;
+    const size_t n = (cert.pool_size != 0 ? size_t(cert.pool_offset) : code.size()) / 4;
     std::vector<Inst> prog;
     prog.reserve(n);
     for (size_t k = 0; k < n; ++k) {
-        prog.push_back(decode(read_word(code, 4 * k), static_cast<int64_t>(4 * k)));
+        prog.push_back(decode_with_pool(read_word(code, 4 * k), static_cast<int64_t>(4 * k), int64_t(cert.pool_offset), int64_t(cert.pool_offset) + int64_t(cert.pool_size)));
         if (prog.back().op == Op::Invalid) return fail("emu.decode", 4 * k, "certified word failed to decode");
     }
+    Arm64MemRegion pool{"const_pool", kArm64CodeBase + cert.pool_offset, {}, false};
+    if (cert.pool_size != 0) pool.data.assign(code.begin() + cert.pool_offset, code.end());
     // Plant canaries.
     for (unsigned r = 18; r <= 29; ++r) state.x[r] = arm64_gpr_canary(r);
     state.x[30] = kArm64LrCanary;
@@ -1889,6 +1940,7 @@ inline std::expected<uint64_t, Diagnostic> emulate_arm64(std::span<const uint8_t
         for (Arm64MemRegion& m : mem) {
             if (addr >= m.base && addr - m.base <= m.data.size() && m.data.size() - (addr - m.base) >= width) return &m;
         }
+        if (addr >= pool.base && addr - pool.base <= pool.data.size() && pool.data.size() - (addr - pool.base) >= width) return &pool;
         return nullptr;
     };
     auto shift_val = [](uint64_t v, unsigned type, unsigned amt, bool sf) -> uint64_t {
@@ -1965,6 +2017,7 @@ inline std::expected<uint64_t, Diagnostic> emulate_arm64(std::span<const uint8_t
             case Op::Nop:
             case Op::Dmb:          // one observer: every earlier store is already visible
             case Op::Prfm: break;  // prefetch hints never fault
+            case Op::Adr: wg(I.rd, kArm64CodeBase + I.imm, true); break;
             case Op::Ret: {
                 if (!calls.empty()) {
                     const CalleeSnapshot& s = calls.back();

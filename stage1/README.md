@@ -113,12 +113,13 @@ virtual register, loop depth, the number of bits the value can need, and its blo
 2. At the end of a block, `if` arms that only compute a few values become `cmov` (`if_select`), invariant nodes leave loops
    without calls (`loop_hoist`), a loop that appends what it filters loses its unpredictable branch (`append_loop`, below),
    and `unroll(U)` puts a loop of `U` copies of the body in front of the original one, which
-   does the rest (`unroll_loop`). A body gets all its copies when they are fewer than 160 nodes or the function stays below
+   does the rest (`unroll_loop`). A body gets all its copies when they are fewer than 256 nodes (in a function below 1100) or the function stays below
    512 nodes, otherwise `U` is halved until they fit (`for_close`); a body with calls or branches is not copied. `cond(if c { … y } else { false })` becomes two conditions (`split_cond`). A call of a
    straight-line function of up to 21 nodes is expanded in place (`cg_record`, `ir_inline`).
 3. At the end of the function, unused nodes are removed (`cg_uses`), unrolled loops are taken back, first to last, while more
    than 480 values want a register (`cg_trim`; `unroll(U)` never makes a function too big, but sums that were split stay
-   split), the counter of a vector loop gives way to pointers (`cg_cursors`, below, while there are fewer than 496 values), comparisons that only branches and
+   split; a step of a sum that continues the one before it counts once, `chained`), a loop for the rest that provably never runs is taken out
+   (`idle_rest`: from 0 to a multiple of the main loop's step), the counter of a vector loop gives way to pointers (`cg_cursors`, below, while there are fewer than 570 values), comparisons that only branches and
    selects read stay in the flags (`cg_fuse`), and constants that no immediate can hold get a register in front of the
    outermost loop without calls (`keep_const`). If no register is left for one that takes a `movabs`, it gets a place in the
    frame there and is a memory operand in the loop (`in_frame`), like some of the multipliers of `hashmap_u64`.
@@ -132,7 +133,8 @@ virtual register, loop depth, the number of bits the value can need, and its blo
    of cheapness, the weight and the weight per conflicting value, and keeps the better result; `r10` holds values too, unless
    a value in the frame needs it as the second scratch register (`hand_free`; `hand` stops the compiler with error 8 should
    the two ever disagree). `ymm5` is the same in the other class: `x_free` looks for an instruction that needs two values from
-   the frame in registers, such as `vmaskmovps` with mask and data there. Without one, 15 registers `ymm0`–`ymm3` and `ymm5`–`ymm15`
+   the frame in registers, such as `vmaskmovps` with mask and data there. Eight-byte slots hold the scalars of this class and four of them in a row a vector; the
+   constant 0.0 and the lanes of `iota` never get a slot: without a register they are made again, or read from the constant pool, at each use (`x_again`). Without one, 15 registers `ymm0`–`ymm3` and `ymm5`–`ymm15`
    hold values, otherwise 14; `x_rd` is the check that stops with error 8. A call clobbers what its callee really uses. Both register classes go
    through the same walk; only values of one class interfere.
 5. The encoder runs twice, first to measure the distances of the jumps, then to use the short forms. Multiplications by 3, 5
@@ -140,7 +142,7 @@ virtual register, loop depth, the number of bits the value can need, and its blo
    has set the zero flag by it (`zero_set`, `zero_kept`). Moves at loop edges,
    arms and calls are parallel (`pm_run`), with `r10` and `r11` as scratch registers. The other class has `ymm4` only: it carries
    frame to frame and breaks cycles of registers, and a cycle in a copy that also moves values in the frame is broken
-   with one more 32-byte slot behind the spilled ones.
+   with one more vector slot behind the spilled ones.
 
 | | Executables | Libraries |
 | :--- | :--- | :--- |
@@ -190,8 +192,9 @@ separates from `Out`; everything else the arms yield either stays or is selected
 values gets pointers and a count of iterations: `[rX + 0]`, `[rX + 32]`, .., `add rX, 128`, `sub count, 1`,
 `jne`. An index is `v + c * i + k` (`affine_row`, `affine_node`) with one value `v` from outside of the loop and constants `c` and `k`; accesses with the
 same region, `v`, scale and `c` share a pointer (`cursor_key`), `k` goes into the displacement, and the pointer advances by `c` times the step. So the
-two panels of the `6x16` loop of `gemm_f32` have a pointer each, 48 and 128 bytes per round of `unroll(2)`, and no multiplication is left in the loop. There may be up to
-seven pointers when they replace more index computations than there are pointers, otherwise up to four, with four or more accesses each on average. Stores move behind the loads when those read neither what is stored in front of them nor a region that may overlap
+two panels of the `6x16` loop of `gemm_f32` have a pointer each, 96 and 256 bytes per round of `unroll(4)`, and no multiplication is left in the loop. There may be up to
+eleven pointers when they replace more index computations than there are pointers, or as many and more than four (the six rows of the `4x2` tile of `q8_gemm_f32`, whose loop then
+has no access to the frame), otherwise up to four, with four or more accesses each on average. Stores move behind the loads when those read neither what is stored in front of them nor a region that may overlap
 (`cursor_sink`), so `axpy_f32` does its four loads and `vfmadd231ps` with a memory operand first, then four `vmovaps`.
 
 **Exits that decide the next branch** (`cg_thread`). Behind a `wave.while` whose condition tests what it loaded there is often an `if`
@@ -234,7 +237,8 @@ Every floating-point and vector instruction is VEX encoded (`e_vex`); a function
   (`FADD` with `INT`), and wraps. `splat<8,i32>` takes an `i32`.
 * `reduce.add` of `v<8,i32>` and `reduce.max` of `v<8,f32>` (`gen_sum`, `x_reduce`) go the way of `reduce.add` of `v<8,f32>`: the upper half onto the lower one, then pairs, then the last
   two. The integers are shuffled by `vpshufd` and stay in the integer domain. The maximum is `vmaxps` with the operands in
-  the order of Stage 0, so a NaN or a zero of either sign comes out the same.
+  the order of Stage 0, so a NaN or a zero of either sign comes out the same. In the copies of an unrolled body, `cast.i32_to_f32` of such an
+  integer sum is `vcvtdq2ps` in the register the sum is in (`sum_stays`), without the way through a general register (`vmovd`, `vcvtsi2ss`) that it takes elsewhere.
 * `fexp.fast(x)` of `v<8,f32>` and of `f32` is e^x without a call or a table (`gen_exp`): `x` is clamped to [-87.33654, 88.72284], `k` is `x · log2 e`
   rounded to even by adding and subtracting 1.5 · 2^23, at most 127, `r = x - k · ln 2` with `ln 2` in two parts (Cody and Waite, two `vfmadd`), `p(r)` a polynomial of degree 5
   by Horner's rule, and the result `p(r) · 2^k`, where 2^k is `vcvttps2dq`, `vpslld 23` and `vpaddd` of the bits of 1.0 (`CVTF` with `INT`). These are the operations of Stage 0 in its order,
@@ -246,7 +250,7 @@ Every floating-point and vector instruction is VEX encoded (`e_vex`); a function
 Under `bounded_reassoc`, `unroll(U)` also splits sums (`split_table`): a loop variable that is only added to, by `fadd` or the
 addend of `ffma`, gets `U` partial sums, one per copy of the body, which are added in pairs behind the loop. With `unroll(4)` that
 is the four `ymm` accumulators of Stage 0. A loop whose copies would need more than twelve partial sums together keeps its sums as they are
-and adds in the order of the source (`split_room`), because the sums would not fit into the registers: the twelve accumulators of `gemm_f32` with `unroll(2)`
+and adds in the order of the source (`split_room`), because the sums would not fit into the registers: the twelve accumulators of `gemm_f32` with `unroll(4)`
 stay twelve. Stage 0 has the same rule for x86-64 and ARM64, so the results are the same bit for bit. The extra ones start at -0.0, which changes no value, not even -0.0, or at +0.0 when the sum
 itself starts there. The remainder loop and the masked tail go on with the combined sum.
 
@@ -286,6 +290,10 @@ refuses every other one with error 6.
 | 53248, 55296, 57344, 59392 | IR of the current function: operation, immediate, links, attributes (2048 nodes) |
 | 61440 | Interference matrix, 512 × 512 bits; then the pending jumps |
 
+`Work` and `Out` are fresh mappings, and what a small unit does not need of them never becomes resident: tables that have to be empty are only written
+where they are not zero (`wipe`), and a symbol is looked for in the first 512 places, then 512, 1024, 2048 and 4096 more (`sym_find`), so a few
+hundred symbols share a few pages. On Linux a kernel takes about 0.6 MiB of resident memory and the compiler itself 1.3 MiB.
+
 `Src` (bytes): the text of one file at 0, the spellings of the symbols growing down from 454656, the paths (1 KiB per file)
 from there. `Out` holds the image. Its last 64 KiB are the other tables of the code generator during pass 3 (words: 57344
 value numbering, 58368 live sets or the partial sums of a loop, 59392 map of a cloned body and label positions, 61440 weights
@@ -301,7 +309,8 @@ objects `jot_<unit>_cert_digest` and `jot_<unit>_ir_root`. It imports nothing.
 
 * `dll`: `.text` (a `DllMain` that returns 1, then the code), `.rdata` (digest, IR root, constant pool, export directory,
   an empty relocation block), `.jotcert` (the record). The image is position independent, `DYNAMIC_BASE` and `NX_COMPAT`.
-* `elf-so`: headers, `.text`, read-only data with `.hash` `.dynsym` `.dynstr` `.note.jot.cert`, and `.dynamic`; the soname is
+* `elf-so`: headers, read-only data with `.hash` `.dynsym` `.dynstr` `.note.jot.cert`, `.text`, and `.dynamic`. The read-only data shares the
+  first page with the headers; if it is larger than 3.5 KiB, it has pages of its own behind `.text` (`link_lib`; `lib_data` writes it once to measure it). The soname is
   `lib<unit>.so`. No relocations, no writable and executable page.
 * A unit with `@const` tables, `iota` or `fexp.fast` enters through a thunk `lea r10, [rip + pool]; jmp body`, the only RIP-relative instruction.
 
@@ -372,7 +381,7 @@ operand with a SIB byte and a base, where index 4 is `ymm4` and not "none". Dest
 since the processor raises `#UD` otherwise. It writes two registers, the destination and the mask in `vvvv`, and both count for the nonvolatile `xmm6`–`xmm15`. Its base is
 never `rsp` or the frame pointer. `0F 18` is in the table with the digit 1, a memory operand and no prefix; like every other operand, that one is never relative to `rip`.
 
-**Integer vectors** (`X64_FACTS`). `vpmovsxbw` is in the table with a memory operand, `L = 1` and `W = 0` only; `vpaddd` of both widths; `vpmaddwd`, `vcvttps2dq` (`0F 5B` with `F3`:
+**Integer vectors** (`X64_FACTS`). `vpmovsxbw` is in the table with a memory operand, `L = 1` and `W = 0` only; `vpaddd` of both widths; `vpmaddwd`, `vcvttps2dq` and `vcvtdq2ps` (`0F 5B` with `F3` and without a prefix:
 with `66` the same opcode rounds instead, and that one is not in the table) and `vpslld` by an immediate (`0F 72 /6`) with `L = 1`; `vpshufd` with registers and `L = 0`. `vpslld` is the one
 instruction with a digit whose destination is `vvvv`, and it counts there for the nonvolatile `xmm6`–`xmm15`.
 

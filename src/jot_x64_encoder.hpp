@@ -872,6 +872,10 @@ public:
         b_.inst(std::format("vpslld ymm{}, ymm{}, {}", d, s, imm));
         b_.vex(1, 1, false, true, 0x72, 6, d, RM::r(s), imm);
     }
+    void vcvtdq2ps(uint8_t d, uint8_t s) {  // VEX.256.0F.WIG 5B /r
+        b_.inst(std::format("vcvtdq2ps ymm{}, ymm{}", d, s));
+        b_.vex(1, 0, false, true, 0x5B, d, 0, RM::r(s));
+    }
     void vcvttps2dq(uint8_t d, uint8_t s) {  // VEX.256.F3.0F.WIG 5B /r
         b_.inst(std::format("vcvttps2dq ymm{}, ymm{}", d, s));
         b_.vex(1, 2, false, true, 0x5B, d, 0, RM::r(s));

@@ -127,7 +127,7 @@ struct FnResult {
 
 class FnCodegen {
 public:
-    FnCodegen(const wave::Program& p, Arm64GenAsm& a, const std::vector<Label>& fn_labels) : P(p), A(a), fn_labels_(fn_labels) {}
+    FnCodegen(const wave::Program& p, Arm64GenAsm& a, const std::vector<Label>& fn_labels, Label pool) : P(p), A(a), fn_labels_(fn_labels), pool_(pool) {}
 
     FnResult run() {
         nv_ = int(P.values.size());
@@ -150,6 +150,7 @@ private:
     const wave::Program& P;
     Arm64GenAsm& A;
     const std::vector<Label>& fn_labels_;
+    Label pool_;  // the @const tables behind the code
     FnResult res_;
     int nv_ = 0, np_ = 0;
 
@@ -1904,6 +1905,50 @@ private:
                 }
                 return;
             }
+            case Op::ConstLoad: {  // index < elements ? pool[table + index * width] : 0 (no read)
+                const unsigned w = unsigned(wave::int_bits(s.scalar_ty)) / 8;
+                const M m = w == 1 ? M::B : w == 2 ? M::H : w == 4 ? M::W : M::X;
+                const uint64_t count = s.uimm;
+                const bool fixed = s.args[0].k == Operand::K::Imm;
+                const uint64_t at = fixed ? uint64_t(s.args[0].imm) : 0;
+                const unsigned a = fixed ? 0 : gs(s.args[0]);
+                const unsigned d = gd(s.dst);
+                if (fixed && at >= count) {
+                    A.mov_imm(d, 0);
+                    gput(s.dst, d);
+                    return;
+                }
+                const unsigned t = tg();
+                uint64_t off = uint64_t(s.field_off) + at * w;
+                A.adr(t, pool_);
+                if (off / w >= 4096) {
+                    const unsigned o = tg();
+                    A.mov_imm(o, off);
+                    A.add(t, t, o);
+                    off = 0;
+                    --gnext_;
+                }
+                if (fixed) {
+                    A.ldr(m, d, t, uint32_t(off));
+                } else {
+                    const Label skip = A.buf().new_label();
+                    A.add(t, t, a, 0, unsigned(std::countr_zero(w)));  // d may be the register of the index: address and flags first
+                    if (count < 4096) {
+                        A.cmp_imm(a, uint32_t(count));
+                    } else {
+                        const unsigned c = tg();
+                        A.mov_imm(c, count);
+                        A.cmp(a, c);
+                        --gnext_;
+                    }
+                    A.mov_imm(d, 0);
+                    A.b_cond(a64::HS, skip);
+                    A.ldr(m, d, t, uint32_t(off));
+                    A.buf().bind(skip);
+                }
+                gput(s.dst, d);
+                return;
+            }
             case Op::MaskAllTrue: {
                 for (int p = 0; p < 2; ++p) {
                     const unsigned d = qd(s.dst, p);
@@ -2211,6 +2256,7 @@ inline std::expected<Arm64CompiledUnit, std::string> compile_arm64_wave(const Un
         Arm64GenAsm A(B);
         std::vector<Arm64CodeBuffer::Label> labels;
         for (size_t i = 0; i < progs.size(); ++i) labels.push_back(B.new_label());
+        const Arm64CodeBuffer::Label pool_label = B.new_label();
         std::vector<arm64_wave::FnResult> fr;
         for (size_t i = 0; i < progs.size(); ++i) {
             if (i > 0) {
@@ -2219,7 +2265,7 @@ inline std::expected<Arm64CompiledUnit, std::string> compile_arm64_wave(const Un
             }
             B.bind(labels[i]);
             const uint32_t start = uint32_t(B.pc());
-            arm64_wave::FnCodegen cg(*progs[i], A, labels);
+            arm64_wave::FnCodegen cg(*progs[i], A, labels, pool_label);
             arm64_wave::FnResult r;
             try {
                 r = cg.run();
@@ -2231,6 +2277,17 @@ inline std::expected<Arm64CompiledUnit, std::string> compile_arm64_wave(const Un
             r.size = uint32_t(B.pc()) - start;
             fr.push_back(std::move(r));
         }
+        const size_t pool_at = B.pc();
+        B.bind(pool_label);
+        if (std::ranges::any_of(progs, [](const auto& p) { return p->const_loads > 0; })) {
+            const auto pool = build_const_pool(ir);
+            if (!pool || !*pool) wave::fail("const.load without a valid @const table");
+            const auto& bytes = (*pool)->bytes;  // a multiple of 8 bytes
+            for (size_t i = 0; i + 4 <= bytes.size(); i += 4) {
+                const uint32_t w = uint32_t(bytes[i]) | uint32_t(bytes[i + 1]) << 8 | uint32_t(bytes[i + 2]) << 16 | uint32_t(bytes[i + 3]) << 24;
+                B.emit(w, arm64_pool_word(w));
+            }
+        }
         B.finalize();
 
         Arm64CompiledUnit u;
@@ -2238,6 +2295,10 @@ inline std::expected<Arm64CompiledUnit, std::string> compile_arm64_wave(const Un
         u.generic = true;
         u.lowering = "wave_ssa.generic";
         u.code = B.bytes;
+        if (B.bytes.size() > pool_at) {
+            u.policy.pool_offset = uint32_t(pool_at);
+            u.policy.pool_size = uint32_t(B.bytes.size() - pool_at);
+        }
         u.provenance = B.provenance;
         u.params = arm64_wave::params_of(E);
         u.ret_type = E.ret_type;

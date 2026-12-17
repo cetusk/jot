@@ -397,7 +397,6 @@ inline std::expected<Plan, std::string> make_plan(const EmitInput& in, bool exe 
             used[size_t(q.in_gpr)] = true;
         }
     } else {
-        if (c.const_pool) return err("aot.unsupported_abi", "'{}' has @const tables: only x86-64 units carry a const pool", in.unit_name);
         if (in.code.size() % 4 != 0) return err("aot.bad_code", "ARM64 code size {} is not a multiple of 4", in.code.size());
         size_t ni = 0, nf = 0;
         for (const auto& q : P.params) (q.cls == PClass::Int ? ni : nf) += 1;

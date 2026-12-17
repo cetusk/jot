@@ -21,9 +21,10 @@
   proof.stack_bound(192)
   %t1:u64 = bit.shr(hash, 29)
   %t2:u64 = bit.xor(hash, %t1)
-  %start:u64 = bit.and(%t2, 8191)
-  wave.while iter(%slot = %start) -> (%found) {
-    proof.terminates(max_steps = 8192)
+  %start:u64 = bit.and(%t2, 511)
+  %k1:u64 = const.u64(1)
+  wave.while iter(%slot = %start, %level = %k1) -> (%found, %levels) {
+    proof.terminates(max_steps = 8200)
     %t3:u64 = iadd(16384, %slot)
     %cur:u64 = call.direct(ld, Work, %t3)
     %t4:bool = cmp.ne(%cur, 0)
@@ -31,8 +32,17 @@
     %busy:bool = bit.and(%t4, %t5)
     wave.cond(%busy)
     %t6:u64 = iadd(%slot, 1)
-    %y:u64 = bit.and(%t6, 8191)
-    wave.yield(%y)
+    %next:u64 = bit.and(%t6, 8191)
+    %size:u64 = bit.shl(256, %level)
+    %t7:u64 = imul(%level, 9)
+    %t8:u64 = bit.shr(%t2, %t7)
+    %t9:u64 = isub(%size, 1)
+    %t10:u64 = bit.and(%t8, %t9)
+    %t11:u64 = iadd(%size, %t10)
+    %t12:bool = cmp.lt(%level, 5)
+    %y:u64 = select.scalar(%t12, %t11, %next)
+    %y_1:u64 = iadd(%level, 1)
+    wave.yield(%y, %y_1)
   }
   wave.return(%found)
 }

@@ -1867,6 +1867,40 @@
   %ret:u64 = select.scalar(%t3, %n, id)
   wave.return(%ret)
 }
+@fn sum_stays(Work:region_mut<u64, 65536>, w:u64) -> u64 {
+  proof.stack_bound(320)
+  %v:u64 = call.direct(fa, w)
+  %t1:u64 = call.direct(nx, Work, %v)
+  %t2:u64 = call.direct(fa, %t1)
+  %t3:u64 = call.direct(nx, Work, %t2)
+  %low:u64 = call.direct(fa, %t3)
+  %t4:u64 = bit.and(w, 65535)
+  %t5:bool = cmp.eq(%t4, 2621)
+  %t6:u64 = call.direct(op_at, Work, %v)
+  %t7:bool = cmp.eq(%t6, 12)
+  %t8:bool = bit.and(%t5, %t7)
+  %t9:u64 = call.direct(nx, Work, %v)
+  %t10:u64 = call.direct(fa, %t9)
+  %t11:u64 = call.direct(op_at, Work, %t10)
+  %t12:bool = cmp.eq(%t11, 65)
+  %t13:bool = bit.and(%t8, %t12)
+  %t14:u64 = call.direct(op_at, Work, %low)
+  %t15:bool = cmp.eq(%t14, 66)
+  %t16:bool = bit.and(%t13, %t15)
+  %t17:u64 = call.direct(nx, Work, %low)
+  %t18:u64 = bit.and(%t17, 4096)
+  %t19:bool = cmp.ne(%t18, 0)
+  %c:bool = bit.and(%t16, %t19)
+  wave.if (%c) -> (%w_2:u64) {
+    %t20:u64 = bit.shl(%low, 16)
+    %w_1:u64 = bit.or(10807, %t20)
+    wave.yield(%w_1)
+  }
+  wave.else {
+    wave.yield(w)
+  }
+  wave.return(%w_2)
+}
 @fn clone_body(Work:region_mut<u64, 65536>, Out:region_mut<u64, 65536>, loop:u64, end:u64) -> void {
   proof.stack_bound(960)
   %t1:u64 = call.direct(nl, Work, loop)
@@ -1951,7 +1985,8 @@
           wave.yield(%r_3)
         }
         wave.else {
-          %r_4:u64 = call.direct(ir_op, Work, Out, %w)
+          %t32:u64 = call.direct(sum_stays, Work, %w)
+          %r_4:u64 = call.direct(ir_op, Work, Out, %t32)
           wave.yield(%r_4)
         }
         wave.yield(%r_5)
@@ -1960,8 +1995,8 @@
     }
     %at_1:u64 = iadd(59392, %id_1)
     call.direct(st, Out, %at_1, %r_7)
-    %t32:u64 = call.direct(nl, Work, %id_1)
-    %id_2:u64 = bit.and(%t32, 4095)
+    %t33:u64 = call.direct(nl, Work, %id_1)
+    %id_2:u64 = bit.and(%t33, 4095)
     wave.yield(%id_2)
   }
   %n:u64 = load.scalar<u64>(Work, 165)
@@ -1970,10 +2005,10 @@
     proof.terminates(max_steps = 1048576)
     %go_1:bool = cmp.lt(%k, %n)
     wave.cond(%go_1)
-    %t33:u64 = isub(61439, %k)
-    %e:u64 = call.direct(ld, Out, %t33)
-    %t34:u64 = bit.shr(%e, 12)
-    %at_2:u64 = iadd(59392, %t34)
+    %t34:u64 = isub(61439, %k)
+    %e:u64 = call.direct(ld, Out, %t34)
+    %t35:u64 = bit.shr(%e, 12)
+    %at_2:u64 = iadd(59392, %t35)
     %v_3:u64 = bit.and(%e, 4095)
     call.direct(st, Out, %at_2, %v_3)
     %k_1:u64 = iadd(%k, 1)
@@ -5192,8 +5227,8 @@
   %t20:bool = cmp.eq(kw, 81)
   %t21:bool = bit.or(%t19, %t20)
   %k23:u64 = const.u64(23)
-  %k12:u64 = const.u64(12)
-  %t22:u64 = select.scalar(%t21, %k23, %k12)
+  %k10:u64 = const.u64(10)
+  %t22:u64 = select.scalar(%t21, %k23, %k10)
   %v_5:u64 = iadd(%t18, %t22)
   store.scalar(Work, 152, %v_5)
   wave.return_void
@@ -6895,9 +6930,9 @@
     wave.while iter(%times_1 = times) -> (%times_3) {
       proof.terminates(max_steps = 1048576)
       %t18:bool = cmp.gt(%times_1, 1)
-      %t19:bool = cmp.lt(%n, 700)
+      %t19:bool = cmp.lt(%n, 1100)
       %t20:u64 = imul(%size_1, %times_1)
-      %t21:bool = cmp.lt(%t20, 160)
+      %t21:bool = cmp.lt(%t20, 256)
       %t22:bool = bit.and(%t19, %t21)
       %t23:u64 = iadd(%n, %t20)
       %t24:bool = cmp.lt(%t23, 512)

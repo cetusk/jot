@@ -2421,6 +2421,7 @@ enum class MOp : uint8_t {
     VPMovSxBW,   // ymm = 16 x sign-extended i8 [m]
     VPSllDI,     // ymm = u0 << imm per dword
     VCvtTPS2DQ,  // ymm = 8 x i32 trunc(f32 u0)
+    VCvtDQ2PS,   // ymm = 8 x f32(i32 u0)
     VPShufD,     // xmm = vpshufd(u0, imm)
     VExtractI,   // xmm = upper 128 bits of the integer ymm u0
     // Phase S2
@@ -2508,6 +2509,7 @@ public:
 
     void lower() {
         val_vreg_.assign(P.values.size(), -1);
+        isum_.clear();
         fold_.assign(P.values.size(), -1);
         param_vreg_.assign(P.params.size(), -1);
         plan();
@@ -2599,6 +2601,8 @@ private:
     const Program& P;
     const bool thrifty_;
     std::vector<int> val_vreg_;
+    std::map<int, int> isum_;  // reduce.add of i32 lanes: its gpr -> the xmm register with the same value in lane 0
+    bool unrolled_ = false;    // inside the main loop of an unroll(U > 1)
     std::vector<int> fold_;  // value -> load statement folded into its single user
     std::vector<int> param_vreg_;
     std::map<std::pair<int, int>, int> cont_;  // (region, ub value) -> final cursor
@@ -4113,6 +4117,7 @@ private:
                     m.u[0] = v;
                     emit(std::move(m));
                     ext(d, ExtK::SX32);
+                    isum_[d] = v;
                     def_g(d);
                     return;
                 }
@@ -4181,6 +4186,17 @@ private:
                     case CastK::I32F32:
                     case CastK::I64F64:
                     case CastK::I32F64: {
+                        if (unrolled_ && k == CastK::I32F32 && s.args[0].k == Operand::K::Val) {  // a sum of lanes is still in its xmm register
+                            const auto sum = isum_.find(val_vreg_[size_t(s.args[0].id)]);
+                            if (sum != isum_.end()) {
+                                MInst m{.op = MOp::VCvtDQ2PS, .def = new_vreg(true)};
+                                m.u[0] = sum->second;
+                                const int f = m.def;
+                                emit(std::move(m));
+                                def_g(f);
+                                return;
+                            }
+                        }
                         const int d = new_vreg(true);
                         MInst m{.op = MOp::VCvtSI, .def = d, .sub = uint8_t(k == CastK::I32F32 ? 0 : 1), .l = k == CastK::I64F64};
                         m.u[0] = gpr_of(s.args[0]);
@@ -5145,6 +5161,7 @@ private:
         label(lmain, true, tag);
         std::vector<int> cur(nit);
         for (size_t j = 0; j < nit; ++j) cur[j] = acc[j][0];
+        unrolled_ = U > 1;
         for (uint32_t u = 0; u < U; ++u) {
             c.elem_off = int64_t(u) * S;
             if (ivr >= 0) {
@@ -5179,6 +5196,7 @@ private:
                 }
             }
         }
+        unrolled_ = false;
         cur_prov_ = add_prov(L.text + "   [latch: cursors += step*unroll, dec; jnz]", L.obligation);
         {
             std::vector<int> pd, ps;
@@ -5320,7 +5338,7 @@ private:
 // Fixed-capacity bitset over class-local node indices (iteration in ascending index order, exactly as
 // the single uint64_t of the Phase 1 .. 2.1 allocator: leaf units keep their 64-node limit).
 struct NodeSet {
-    static constexpr int kWords = 8;
+    static constexpr int kWords = 16;
     std::array<uint64_t, kWords> w{};
     void set(int i) { w[size_t(i >> 6)] |= uint64_t(1) << (i & 63); }
     void reset(int i) { w[size_t(i >> 6)] &= ~(uint64_t(1) << (i & 63)); }
@@ -5398,6 +5416,12 @@ public:
                 return false;
             }
         };
+        build();
+        large_ = std::max(nv_[0], nv_[1]) > kLarge;
+        if (large_) {
+            if (attempt(Strategy::Single) || attempt(Strategy::Range)) return;
+            throw std::runtime_error(error);
+        }
         std::optional<std::pair<double, Strategy>> best;
         Strategy last = Strategy::Single;
         for (const Strategy st : {Strategy::Single, Strategy::Bundle}) {
@@ -5489,7 +5513,7 @@ private:
             case MOp::VPBcastQ: case MOp::VPCmpGtQ: case MOp::VPMovSxDQ: case MOp::VLoadPD: case MOp::VMaskLoadPD:
             case MOp::VSqrt: case MOp::VCvtSI: case MOp::VCvtF: case MOp::VCvtT: case MOp::VPInt: case MOp::SpillLoad:
             case MOp::VPBcastB: case MOp::VPCmpEqB: case MOp::VPMovMskB: case MOp::ConstLoad:
-            case MOp::VPMovSxBW: case MOp::VPSllDI: case MOp::VCvtTPS2DQ: case MOp::VPShufD: case MOp::VExtractI:
+            case MOp::VPMovSxBW: case MOp::VPSllDI: case MOp::VCvtTPS2DQ: case MOp::VCvtDQ2PS: case MOp::VPShufD: case MOp::VExtractI:
                 return m.def >= 0;
             default: return false;
         }
@@ -5915,7 +5939,8 @@ private:
     // derived from the final coloring.
     // Scratch bytes the frame may carry: auto K (a multiple of 8; the 0 / 8 alignment pad is not scratch)
     // or the declared explicit scratch.
-    uint32_t scratch_limit() const { return A.max_scratch; }
+    // A large function shares its slots after the coloring (share_slots); until then it may hand out more of them.
+    uint32_t scratch_limit() const { return large_ ? 4 * A.max_scratch : A.max_scratch; }
 
     bool allocate() {
         for (int round = 0; round < (A.spill ? 2048 : 96); ++round) {
@@ -5927,6 +5952,7 @@ private:
                     ra_summary += "0 stack spills";
                     return true;
                 }
+                if (large_) share_slots();
                 finish_frame();
                 ra_summary += std::format("{} stack spills ({} B spill slots); frame: {} callee-saved pushes, {} xmm saves, sub rsp, {}", spills,
                                           slot_bytes, std::popcount(save_gprs), std::popcount(save_xmms), frame_bytes);
@@ -6061,6 +6087,60 @@ private:
         }
         L.code = std::move(out);
         ++spills;
+    }
+
+    // Slots of values that are never live together get the same place: backward liveness over the slots, then the lowest
+    // free offset for each, vectors first.
+    void share_slots() {
+        std::map<int64_t, uint32_t> size;
+        for (const MInst& m : L.code) {
+            if (m.op == MOp::SpillLoad || m.op == MOp::SpillStore) size[m.imm] = m.sub == 2 ? 32u : 8u;
+        }
+        std::map<int64_t, std::set<int64_t>> clash;
+        std::map<int, std::set<int64_t>> at;  // live slots at every label
+        for (bool changed = true; changed;) {
+            changed = false;
+            std::set<int64_t> live;
+            for (size_t i = L.code.size(); i-- > 0;) {
+                const MInst& m = L.code[i];
+                if (m.op == MOp::Ret || m.op == MOp::Jmp) live.clear();
+                if (m.op == MOp::Jmp || m.op == MOp::Jcc || m.op == MOp::DivGuard) live.insert(at[m.label].begin(), at[m.label].end());
+                if (m.op == MOp::Label && at[m.label] != live) {
+                    at[m.label] = live;
+                    changed = true;
+                }
+                if (m.op == MOp::SpillLoad) live.insert(m.imm);
+                if (m.op == MOp::SpillStore) {
+                    live.erase(m.imm);
+                    for (const int64_t k : live) {
+                        clash[k].insert(m.imm);
+                        clash[m.imm].insert(k);
+                    }
+                }
+            }
+        }
+        std::map<int64_t, int64_t> place;
+        slot_bytes = 0;
+        for (const uint32_t bytes : {32u, 8u}) {
+            for (const auto& [slot, n] : size) {
+                if (n != bytes) continue;
+                int64_t to = 0;
+                const auto taken = [&](int64_t k) {
+                    const auto it = place.find(k);
+                    return it != place.end() && it->second < to + int64_t(n) && to < it->second + int64_t(size[k]);
+                };
+                while (std::ranges::any_of(clash[slot], taken)) to += n;
+                place[slot] = to;
+                slot_bytes = std::max(slot_bytes, uint32_t(to) + n);
+            }
+        }
+        for (MInst& m : L.code) {
+            if (m.op == MOp::SpillLoad || m.op == MOp::SpillStore) m.imm = place[m.imm];
+        }
+        if (slot_bytes > A.max_scratch) {
+            fail(std::format("wave.ra: {} B of spill slots exceed abi.spill_frame {}={} (raise it or lower the register pressure)", slot_bytes,
+                             A.spill_auto ? "max_scratch" : "scratch", A.max_scratch));
+        }
     }
 
     // Canonical frame of the final coloring (jot_tcb.hpp verify_spill_frame):
@@ -6325,6 +6405,7 @@ private:
                 if ((slot_bytes + size - 1) / size * size + size > scratch_limit()) continue;
                 double cost = f.def_cost;
                 for (size_t u : f.uses) cost += freq[u];
+                if (large_ && size == 32u) cost *= 4.0;  // its vectors stay in registers, its scalars go to memory
                 out.push_back(Relief{int(v), 0, 2.0 * cost + 4.0});  // stores and a frame slot: dearer than a re-derivation
             }
         }
@@ -6374,6 +6455,10 @@ private:
     enum class Strategy : uint8_t { Single, Bundle, Range };
     Strategy strategy_ = Strategy::Single;
     mutable bool bundles_ = false;  // the unit has values a Bundle attempt could treat differently
+    // A function with more values of one class than this is allocated with one strategy, relieve() takes several values per
+    // round, and values that never live at the same time share a slot.
+    static constexpr int kLarge = 448;
+    bool large_ = false;
     bool relieve() {
         if (failed_class_ < 0) return false;
         std::vector<Relief> cand = reliefs();
@@ -6411,6 +6496,12 @@ private:
         const Relief* best = nullptr;
         double best_score = 0;
         int tried = 0;
+        struct Scored {
+            double score = 0;
+            long gain = 0;
+            const Relief* r = nullptr;
+        };
+        std::vector<Scored> scored;  // large functions only
         for (const Relief& r : cand) {
             if (!apply(r)) {
                 restore();
@@ -6426,11 +6517,23 @@ private:
                 if (ok) return true;
             }
             const double gain = excess0 > 0 ? double(excess0 - excess_[c]) : double(edges0 - edges());
+            if (large_ && excess0 > 0 && gain > 0) scored.push_back({gain / r.cost, long(gain), &r});
             if (gain > 0 && gain / r.cost > best_score) {
                 best_score = gain / r.cost;
                 best = &r;
             }
             restore();
+        }
+        if (!scored.empty() && strategy_ != Strategy::Range) {
+            // the best values of this round together, up to a quarter of the excess pressure
+            std::stable_sort(scored.begin(), scored.end(), [](const Scored& a, const Scored& b) { return a.score > b.score; });
+            std::set<int> done;
+            long gain = 0;
+            for (const Scored& k : scored) {
+                if (!done.empty() && gain * 4 >= excess0) break;
+                if (done.insert(k.r->v).second && apply(*k.r)) gain += k.gain;
+            }
+            return true;
         }
         if (best && strategy_ != Strategy::Range) return apply(*best);
         for (const Relief& r : cand) {
@@ -7065,6 +7168,7 @@ inline void emit_function(CodeBuffer& b, const Program& P, Lowerer& L, const All
             case MOp::VPMovSxBW: a.vpmovsxbw(R(m.def), RM::m(M(m.m))); break;
             case MOp::VPSllDI: a.vpslld_imm(R(m.def), R(m.u[0]), uint8_t(m.imm)); break;
             case MOp::VCvtTPS2DQ: a.vcvttps2dq(R(m.def), R(m.u[0])); break;
+            case MOp::VCvtDQ2PS: a.vcvtdq2ps(R(m.def), R(m.u[0])); break;
             case MOp::VPShufD: a.vpshufd(R(m.def), R(m.u[0]), uint8_t(m.imm)); break;
             case MOp::VExtractI: a.vextracti128(R(m.def), R(m.u[0]), 1); break;
             case MOp::Ucomis:

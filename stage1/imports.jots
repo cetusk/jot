@@ -520,20 +520,29 @@
   store.scalar(Work, 38, %v_6)
   wave.return_void
 }
-@fn prepare(Work:region_mut<u64, 65536>, Src:region_mut<u64, 65536>) -> void {
+@fn wipe(Work:region_mut<u64, 65536>, at:u64) -> void {
   proof.stack_bound(192)
+  %t1:u64 = call.direct(ld, Work, at)
+  %c:bool = cmp.ne(%t1, 0)
+  wave.if (%c) {
+    %k0:u64 = const.u64(0)
+    call.direct(st, Work, at, %k0)
+  }
+  wave.return_void
+}
+@fn prepare(Work:region_mut<u64, 65536>, Src:region_mut<u64, 65536>) -> void {
+  proof.stack_bound(320)
   wave.for %i = 0 to 16384 step 1 unroll(1) {
     proof.terminates(steps = 16384)
     proof.affine_bounds(%i < 16384)
-    %k0:u64 = const.u64(0)
-    call.direct(st, Work, %i, %k0)
-    %at:u64 = iadd(16384, %i)
-    call.direct(st, Work, %at, %k0)
+    call.direct(wipe, Work, %i)
+    %t1:u64 = iadd(16384, %i)
+    call.direct(wipe, Work, %t1)
   }
   %n:u64 = const.len(KEYWORDS)
   %words:u64 = bit.shr(%n, 3)
-  %k0_1:u64 = const.u64(0)
-  wave.while iter(%j = %k0_1) -> (%j_end) {
+  %k0:u64 = const.u64(0)
+  wave.while iter(%j = %k0) -> (%j_end) {
     proof.terminates(max_steps = 1048576)
     %go:bool = cmp.lt(%j, %words)
     wave.cond(%go)

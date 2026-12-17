@@ -1564,6 +1564,8 @@ public:
     }
     void mov(unsigned rd, unsigned rm) { log_reg(0xAA000000u, "orr", rd, a64::ZR, rm, true); }   // orr xd, xzr, xm
     void mov_w(unsigned rd, unsigned rm) { log_reg(0x2A000000u, "orr", rd, a64::ZR, rm, false); }  // zero-extends 32 -> 64
+    // adr xd, label (a multiple of 4 away: immlo = 0, immhi is the word displacement)
+    void adr(unsigned rd, Label l) { b_.emit_fix(0x10000000u | a64::R(rd), l, Arm64CodeBuffer::Fix::Imm19, std::format("adr {},", a64::gx(rd))); }
 
     // ---- add / sub ------------------------------------------------------------------------
     void add_imm(unsigned rd, unsigned rn, uint32_t imm12) { addsub_imm(false, false, rd, rn, imm12); }

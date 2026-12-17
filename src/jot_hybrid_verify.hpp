@@ -12979,6 +12979,15 @@ private:
                 put(x.vvvv, r, L);
                 return true;
             }
+            if (o == 0x5B && x.pp == 0) {  // vcvtdq2ps
+                Y b;
+                if (!vld(x, P, b)) return false;
+                const auto cvt = [](uint64_t v) { return uint64_t(std::bit_cast<uint32_t>(float(int32_t(uint32_t(v))))); };
+                Y r{};
+                for (size_t q = 0; q < size_t(lanes); ++q) r[q] = cvt(b[q]) | cvt(b[q] >> 32) << 32;
+                put(x.reg, r, L);
+                return true;
+            }
             if (o == 0x5B && x.pp == 2) {  // vcvttps2dq: NaN and out-of-range values give INT32_MIN
                 Y b;
                 if (!vld(x, P, b)) return false;
@@ -13114,11 +13123,15 @@ private:
                 put(x.reg, r, L);
                 return true;
             }
-            // Phase 2.4: vucomisd / vcomisd (flags only; unordered -> ZF = CF = 1), scalar vsqrtsd / vminsd / vmaxsd.
-            if ((o == 0x2E || o == 0x2F) && x.pp == 1) {
+            // Phase 2.4: vucomisd / vcomisd, Phase 3.5: vucomiss / vcomiss (flags only; unordered -> ZF = CF = 1), scalar
+            // vsqrtsd / vminsd / vmaxsd.
+            if ((o == 0x2E || o == 0x2F) && x.pp <= 1) {
+                const bool dbl = x.pp == 1;
                 Y b;
-                if (!vld(x, 8, b)) return false;
-                const double p = bitsd(y[size_t(x.reg)][0]), q = bitsd(b[0]);
+                if (!vld(x, dbl ? 8 : 4, b)) return false;
+                const uint64_t u = y[size_t(x.reg)][0];
+                const double p = dbl ? bitsd(u) : double(std::bit_cast<float>(uint32_t(u)));
+                const double q = dbl ? bitsd(b[0]) : double(std::bit_cast<float>(uint32_t(b[0])));
                 const bool un = std::isnan(p) || std::isnan(q);
                 zf = un || p == q;
                 cf = un || p < q;
@@ -16984,6 +16997,30 @@ inline std::vector<uint8_t> utf8_long_text(Rng& g, size_t bytes, int kind) {
     return o;
 }
 
+// At least `bytes` bytes of which one sequence is ill formed. k < 15: every kind of it (a lone or missing continuation,
+// overlong, surrogate, above U+10FFFF, a byte that never occurs) between the characters of a mixed text. k in 15..29: a
+// character whose last byte is missing ends a block of plain ASCII and the missing byte begins the block after the next one,
+// in blocks of 128 and of 32 bytes and in the last 128 bytes: a validator must not carry its state over the ASCII block.
+inline std::vector<uint8_t> utf8_ill_formed(Rng& g, size_t bytes, size_t k) {
+    static constexpr std::string_view kBad[] = {"\x80", "\xBF", "\xC0\xAF", "\xC1\xBF", "\xC2", "\xDF\x41", "\xE0\x9F\xBF", "\xE0\xA0", "\xED\xA0\x80",
+                                                "\xED\x9F", "\xF0\x8F\xBF\xBF", "\xF0\x90\x80", "\xF4\x90\x80\x80", "\xF5\x80\x80\x80", "\xFF"};
+    static constexpr std::string_view kCut[] = {"\xC2", "\xE0\xA0", "\xED\x9F", "\xF0\x90\x80", "\xF4\x8F\xBF"};
+    if (k < std::size(kBad)) {
+        std::vector<uint8_t> o = utf8_long_text(g, bytes, 0);
+        size_t p = size_t(g.below(o.size()));
+        while (p < o.size() && (o[p] & 0xC0) == 0x80) ++p;
+        o.insert(o.begin() + std::ptrdiff_t(p), kBad[k].begin(), kBad[k].end());
+        return o;
+    }
+    const size_t where = (k - std::size(kBad)) / std::size(kCut) % 3, blocks = bytes / 128;
+    const std::string_view cut = kCut[k % std::size(kCut)];
+    std::vector<uint8_t> o(128 * blocks + 96 + size_t(g.below(32)), uint8_t(0x61));
+    const size_t end = 128 * (where == 2 ? blocks : 1 + size_t(g.below(blocks - 2))) + (where == 0 ? 0 : 32);
+    std::copy(cut.begin(), cut.end(), o.begin() + std::ptrdiff_t(end - cut.size()));
+    o[end + (where == 0 ? 128 : 32)] = 0x80;
+    return o;
+}
+
 // ---- the six canonical container contracts ---------------------------------------------------------------------
 enum class Kind : uint8_t { None, Vec, Str, HashMap, RingBuf, Sort, RadixSort };
 inline const char* kind_name(Kind k) {
@@ -17204,16 +17241,23 @@ public:
     }
 
     void str(Rng& g) {
-        // runs 220..299: 96..607-byte haystacks, so that every SIMD block loop and its hand-over to the scalar tail runs
-        static constexpr int kShortRuns = 220, kRuns = 300;
+        // runs 220..299: 96..607-byte haystacks, so that every SIMD block loop and its hand-over to the scalar tail runs;
+        // runs 300..359: 4000..4799 bytes, half of them ill formed, on both sides of the length from which a validator may take its tables, at times in the needle, too
+        static constexpr int kShortRuns = 220, kLongRuns = 300, kRuns = 360;
         for (int run = 0; run < kRuns && !failed; ++run) {
             const bool wide = run >= kShortRuns;
             const int hmode = run % 4;
             const size_t hl = run % 11 == 0 ? 0 : size_t(g.below(run % 5 == 0 ? 160 : 24));
-            std::vector<uint8_t> hay = wide ? utf8_long_text(g, 96 + size_t(g.below(512)), run % 4) : utf8_text(g, hl, hmode);
+            const bool ill = run >= kLongRuns && run % 2 == 0;  // each of the 30 ill-formed texts once
+            const size_t wl = run >= kLongRuns ? (ill ? 4100 : 4000) + size_t(g.below(700)) : 96 + size_t(g.below(512));
+            std::vector<uint8_t> hay = ill ? utf8_ill_formed(g, wl, size_t(run - kLongRuns) / 2) : wide ? utf8_long_text(g, wl, run % 4) : utf8_text(g, hl, hmode);
             std::vector<uint8_t> need;
             const int nm = wide && run % 3 ? 5 : int(g.below(5));
-            if (nm == 0 && !hay.empty()) {
+            if (ill) {
+                need = utf8_long_text(g, size_t(g.below(20)), 0);  // well formed: the verdict is the one of the haystack
+            } else if (run >= kLongRuns && run % 6 == 1) {
+                need = run % 12 == 1 ? hay : utf8_long_text(g, 4000 + size_t(g.below(800)), int(g.below(4)));
+            } else if (nm == 0 && !hay.empty()) {
                 const size_t p = size_t(g.below(hay.size())), l = size_t(1 + g.below(std::min<uint64_t>(6, hay.size() - p)));
                 need.assign(hay.begin() + std::ptrdiff_t(p), hay.begin() + std::ptrdiff_t(p + l));
             } else if (nm == 5) {  // a whole-character slice of the haystack, up to 47 bytes
@@ -20500,7 +20544,8 @@ inline std::vector<Inputs> corpus(const UnitModel& M, Rng& g, std::string& why) 
             for (uint64_t w : {0, 1, 2, 3, 4, 7, 8, 9, 10, 11, 16, 17, 18, 19, 25, 26, 27, 33, 34, 35, 67}) dims.push_back({h, w});
         }
         static constexpr uint64_t kBlocks[][2] = {{3, 257}, {4, 258}, {3, 259},  {5, 265}, {4, 266},  {3, 274}, {3, 513},
-                                                  {4, 514}, {3, 515}, {17, 100}, {67, 5},  {131, 3}, {33, 31}};
+                                                  {4, 514}, {3, 515}, {17, 100}, {67, 5},  {131, 3}, {33, 31},
+                                                  {3, 1023}, {3, 1024}, {3, 1025}, {4, 1026}, {3, 1027}, {4, 1034}, {3, 2051}, {4, 3100}};
         for (const auto& t : kBlocks) dims.push_back({t[0], t[1]});
     }
     for (const auto& d : dims) {
@@ -21014,7 +21059,8 @@ inline std::vector<Dims> corpus(Phase33 k) {
                 for (uint64_t d : {0, 1, 7, 8, 9, 17, 33}) out.push_back({nq, kv, d});
             }
         }
-        for (const Dims& d : {Dims{1, 17, 64}, {2, 129, 64}, {1, 33, 128}, {3, 10, 100}, {1, 1, 515}, {1, 257, 3}, {9, 6, 16}}) out.push_back(d);
+        for (const Dims& d : {Dims{1, 17, 64}, {2, 129, 64}, {1, 33, 128}, {3, 10, 100}, {1, 1, 515}, {1, 257, 3}, {9, 6, 16},
+                              {4, 8, 16}, {4, 9, 9}, {5, 5, 17}, {6, 13, 33}, {7, 3, 8}, {8, 17, 64}}) out.push_back(d);
     } else {
         for (uint64_t rows : {0, 1, 3}) {
             for (uint64_t d : {0, 1, 2, 3, 7, 8, 9, 15, 16, 17, 24, 25, 31, 32, 33, 39, 40, 41, 63, 64, 65, 71, 100, 128, 129}) out.push_back({rows, d});
