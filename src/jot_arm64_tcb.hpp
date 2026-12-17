@@ -242,16 +242,20 @@ inline Digest compute_arm64_cert_digest(const Arm64Certificate& c) {
             h.update_u32(static_cast<uint32_t>(s.callees.size()));
             for (uint32_t k : s.callees) h.update_u32(k);
         }
-        if (c.pool_size != 0) {
-            h.update("const-pool");
-            h.update_u32(c.pool_offset);
-            h.update_u32(c.pool_size);
-        }
+    }
+    if (c.pool_offset != 0 || c.pool_size != 0) {  // both formats; without a pool the digest stays that of a certificate without one
+        h.update("const-pool");
+        h.update_u32(c.pool_offset);
+        h.update_u32(c.pool_size);
     }
     return h.finish();
 }
 
-inline bool arm64_certificate_intact(const Arm64Certificate& c) { return compute_arm64_cert_digest(c) == c.cert_digest; }
+// A legacy certificate (JOT-ARM64-CERT/1) never has a constant pool, whatever its digest says.
+inline bool arm64_certificate_intact(const Arm64Certificate& c) {
+    if (!c.extended && (c.pool_offset != 0 || c.pool_size != 0)) return false;
+    return compute_arm64_cert_digest(c) == c.cert_digest;
+}
 
 // AAPCS64 register classes enforced by the TCB.
 inline constexpr uint32_t kArm64CalleeSavedGprs = 0x3FF80000u;  // x19..x28 + x29 (fp)
@@ -1314,7 +1318,7 @@ inline Arm64Certificate verify_arm64_machine_code(std::span<const uint8_t> code,
             std::format("code size {} is not a multiple of 4 (AArch64 instructions are fixed 32-bit words)", code.size()));
     }
     const uint64_t pool_lo = policy.pool_offset, pool_hi = pool_lo + policy.pool_size;
-    const bool has_pool = policy.pool_size != 0 && pool_lo != 0 && pool_lo % 4 == 0 && pool_hi == code.size();
+    const bool has_pool = policy.pool_size != 0 && pool_lo != 0 && pool_lo % 4 == 0 && policy.pool_size % 4 == 0 && pool_hi == code.size();
     if (policy.pool_size != 0 && !has_pool) {
         add("abi.pool", "policy", std::format("constant pool [{}, {}) is not the 4-byte aligned tail of a code unit of {} B", pool_lo, pool_hi, code.size()));
     }
@@ -1649,7 +1653,7 @@ inline Arm64Certificate verify_arm64_machine_code(std::span<const uint8_t> code,
     }
     cert.verified = cert.diagnostics.empty();
     // the words of the constant pool end the listing; they are data and not counted as instructions
-    for (size_t off = cert.pool_offset; has_pool && off < code.size(); off += 4) {
+    for (size_t off = cert.pool_offset; has_pool && off + 4 <= code.size(); off += 4) {
         Arm64DecodedInst d;
         d.offset = off;
         d.word = read_word(code, off);
