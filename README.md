@@ -39,23 +39,24 @@ C / C++ / Fortran、および既存のコンパイラ基盤（LLVM / GCC）が�
 - **フェーズ別実装仕様**
   - [docs/MILESTONE_0_1_SPEC.md](docs/MILESTONE_0_1_SPEC.md) / [docs/PHASE_1_SPEC.md](docs/PHASE_1_SPEC.md) / [docs/PHASE_1_2_SPEC.md](docs/PHASE_1_2_SPEC.md) / [docs/PHASE_2_SPEC.md](docs/PHASE_2_SPEC.md)
   - [docs/PHASE_2_1_SPEC.md](docs/PHASE_2_1_SPEC.md) / [docs/PHASE_2_2_SPEC.md](docs/PHASE_2_2_SPEC.md) / [docs/PHASE_2_3_SPEC.md](docs/PHASE_2_3_SPEC.md) / [docs/PHASE_2_4_SPEC.md](docs/PHASE_2_4_SPEC.md) / [docs/PHASE_2_5_SPEC.md](docs/PHASE_2_5_SPEC.md)
-  - [docs/PHASE_S1_SPEC.md](docs/PHASE_S1_SPEC.md) / [docs/PHASE_S2_SPEC.md](docs/PHASE_S2_SPEC.md) / [docs/PHASE_S3_SPEC.md](docs/PHASE_S3_SPEC.md) / [docs/PHASE_S4_SPEC.md](docs/PHASE_S4_SPEC.md) / [docs/PHASE_S5_SPEC.md](docs/PHASE_S5_SPEC.md) / [docs/PHASE_3_SPEC.md](docs/PHASE_3_SPEC.md)
+  - [docs/PHASE_S1_SPEC.md](docs/PHASE_S1_SPEC.md) / [docs/PHASE_S2_SPEC.md](docs/PHASE_S2_SPEC.md) / [docs/PHASE_S3_SPEC.md](docs/PHASE_S3_SPEC.md) / [docs/PHASE_S4_SPEC.md](docs/PHASE_S4_SPEC.md) / [docs/PHASE_S5_SPEC.md](docs/PHASE_S5_SPEC.md) / [docs/PHASE_3_SPEC.md](docs/PHASE_3_SPEC.md) / [docs/PHASE_3_5_SPEC.md](docs/PHASE_3_5_SPEC.md)
 
-## 現在の到達点（Phase 2.1〜2.5 ＋ Stage 1 セルフホスト S1〜S5 ＋ Phase 3 完了）
+## 現在の到達点（Phase 2.1〜2.5 ＋ Stage 1 セルフホスト S1〜S5 ＋ Phase 3 / 3.5 完了）
 
 - **型・制御フロー**：全スカラ型＋ SIMD、`@type struct` / `enum`、`wave.if` / `switch` / `while`、検査付き除算、自動スピルフレーム、`@module` + `call.direct`（静的スタック上限証明）
-- **メモリ安全と標準ライブラリ**：`ScopedVaArena` と借用／非重複／2冪証明、検証済み `stdlib/`（`Vec` / `Str` / `HashMap` / `RingBuf` / Shell & 8-bit LSD Radix ソート）
+- **メモリ安全と標準ライブラリ**：`ScopedVaArena` と借用／非重複／2冪証明、検証済み `stdlib/`（`Vec` / `Str` [320B `@const` UTF-8 DFA] / `HashMap` / `RingBuf` / Shell & 8-bit LSD Radix ソート）
 - **Capability I/O**：`@cap.grant(...)` と封印ゲート経由の `stdio` / `fs` / `clock` / `args`、`SupervisoryWatchdog` 監視下の `jot run`
 - **スタンドアロン AOT**：`jot build` が外部リンカなしで `.dll` / `.obj` / `.o`（x86-64・AArch64）/ `.so` と C23 / Rust FFI を出力（検証済み純粋ユニットのみ）
-- **スタンドアロン実行バイナリ（Phase S1〜S2）**：`jot build --format pe-exe / elf-exe` が CRT / libc・外部リンカなしの Windows `.exe`（`kernel32.dll` のみ）と Linux 静的 ELF を出力（`@import`・`@const` 静的バイト表・`cap.args_count`・`cap.fs_write_exec`・最大 512 関数対応）
-- **Stage 1 自己ホスト最適化コンパイラ＋独立 Minimal TCB 検証器（Phase S3〜S5）**：100% 純粋 `.jots` 記述のネイティブ最適化コンパイラ [stage1/jotc.jots](stage1/jotc.jots)（9 モジュール・459 `@fn`・GPR/YMM グラフ彩色・ブランチレス条件追記・`cmov`・AVX2 4 並列 FMA・32B バイト SIMD・独立 Minimal TCB 検証器 `JOT-S1-CERT/1`・`--verify` 自己認証・`pe-exe`/`elf-exe`/`dll`/`elf-so` 出力）が `jot0 → jotc1 → jotc2 → jotc3` で **`SHA-256(jotc2) == SHA-256(jotc3)`** ＆全 13 ユニット＋4 CLI の自己認証・クロス OS 一致を達成
-- **クロス ISA**：純粋計算 20 ユニットを汎用 `@wave` → AArch64 NEON で合成し、ARM64 Minimal TCB 検証＋ x86-64 ネイティブ実行との一致を確認
+- **スタンドアロン実行バイナリ（Phase S1〜S2）**：`jot build --format pe-exe / elf-exe` が CRT / libc・外部リンカなしの Windows `.exe`（`kernel32.dll` のみ）と Linux 静的 ELF を出力（`@import`・`@const` 静的バイト表・`cap.args_count`・`cap.fs_write_exec`・最大 1,024 関数対応）
+- **Stage 1 自己ホスト最適化コンパイラ＋独立 Minimal TCB 検証器（Phase S3〜3.5）**：100% 純粋 `.jots` 記述のネイティブ最適化コンパイラ [stage1/jotc.jots](stage1/jotc.jots)（491 `@fn`・GPR/YMM グラフ彩色・15 YMM ゼロスピル・`vgatherdps` / `vmovntps`+`sfence` / `idot.i8x16` / `fexp.fast`・独立 Minimal TCB 検証器 `JOT-S1-CERT/1`・`--verify` 自己認証・`pe-exe`/`elf-exe`/`dll`/`elf-so` 出力）が `jot0 → jotc1 → jotc2 → jotc3` で **`SHA-256(jotc2) == SHA-256(jotc3)`** ＆ **Peak RSS 384 KiB（単体カーネル）／1,152 KiB（491 関数自己コンパイル）** を達成
+- **純粋 `.jots` HPC・AI カーネル 11 種（Phase 3 / 3.5）**：`gemm_f32`（**Core i7-12700K 8 P-core で 950.4 GFLOP/s**・6,144 B 検証済 DLL・EPYC `256³` OpenBLAS 超え）、`flash_attn_tile_f32`（4 クエリ K/V 再利用・0 B 追加ヒープ・Clang/GCC 比 2.4–3.3×）、`fft_radix4_f32`（64K で FFTW3 の 87.6%・PyTorch 比 2.5–4.5×）、`q8_gemm_f32` / `q8_gemv_f32`（#1）、`softmax_f32`（PyTorch 比 2.06×）、`rmsnorm_f32`（PyTorch 比 11.5×）、`triad_nt_f32`（#1）、`stencil_heat2d_f32`、`spmv_csr_f32`、`gemv_f32`
+- **クロス ISA**：純粋計算ユニット＋全 11 カーネルを汎用 `@wave` → AArch64 NEON（認証リテラルプール対応）で合成し、ARM64 Minimal TCB 検証＋ x86-64 ネイティブ実行との一致を確認
 
 ## Stage 0 / Stage 1 クイックスタート（Windows x86-64 / MSVC）
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts\build.ps1        # bin\jot.exe + bin\jot_tests.exe（/W4 /WX、中間生成物ゼロ）
-.\bin\jot_tests.exe --review                                    # 36 スイート + 699 レビュー検査
+.\bin\jot_tests.exe --review                                    # 40 スイート + 992 レビュー検査
 
 # Stage 1 自己ホスト 3 段不動点ブートストラップ（jot0 -> jotc1 -> jotc2 -> jotc3）
 powershell -ExecutionPolicy Bypass -File scripts\bootstrap_stage1.ps1

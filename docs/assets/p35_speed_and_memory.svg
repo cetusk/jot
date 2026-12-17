@@ -1,0 +1,197 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 760" width="1120" height="760">
+  <defs>
+    <style>
+      .bg { fill: #0d1117; }
+      .card { fill: #161b22; stroke: #30363d; stroke-width: 1.2; rx: 10; }
+      .title { fill: #f0f6fc; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; font-size: 20px; font-weight: 700; }
+      .sub { fill: #8b949e; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; font-size: 12.5px; }
+      .sec { fill: #f0f6fc; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; font-size: 15px; font-weight: 700; }
+      .lbl { fill: #c9d1d9; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; font-size: 12.5px; font-weight: 600; }
+      .lbl-sub { fill: #8b949e; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; font-size: 10.5px; }
+      .mono { fill: #e6edf3; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; font-weight: 600; }
+      .kpi-lbl { fill: #8b949e; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; font-size: 11px; font-weight: 600; }
+      .kpi-val { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 23px; font-weight: 700; }
+      .track { fill: #21262d; rx: 4; }
+      .bar-before { fill: #484f58; rx: 4; }
+      .bar-jot { fill: #388bfd; rx: 4; }
+      .bar-green { fill: #3fb950; rx: 4; }
+      .bar-amber { fill: #d29922; rx: 4; }
+      .bar-purple { fill: #a371f7; rx: 4; }
+      .bar-red { fill: #f85149; rx: 4; }
+      .pill { fill: #1f2937; rx: 9; }
+      .pill-txt { fill: #3fb950; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11.5px; font-weight: 700; }
+      .pill-warn { fill: #f85149; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11.5px; font-weight: 700; }
+    </style>
+  </defs>
+
+  <rect class="bg" x="0" y="0" width="1120" height="760"/>
+
+  <!-- Header -->
+  <text class="title" x="28" y="38">jot Phase 3.5 — Extreme x86-64 Speed &amp; Ultra-Low-Memory (Peak RSS) Showdown</text>
+  <text class="sub" x="28" y="60">Zero C++ Stage 1 self-hosted compiler (jotc3 · 225.7 KB · 491 fns · JOT-S1-CERT/1 verified) · Live on AMD EPYC 7B12, Intel Xeon &amp; Core i7-12700K (8 P-core)</text>
+
+  <!-- KPI Strip -->
+  <rect class="card" x="28" y="76" width="252" height="84"/>
+  <text class="kpi-lbl" x="44" y="99">8 P-CORE SGEMM (i7-12700K)</text>
+  <text class="kpi-val" x="44" y="128" fill="#3fb950">950.4 GFLOP/s</text>
+  <text class="lbl-sub" x="44" y="148">512³ (+14.6%) · 937.4 GF/s @1024³ (+20.5%)</text>
+
+  <rect class="card" x="296" y="76" width="252" height="84"/>
+  <text class="kpi-lbl" x="312" y="99">COMPILER PEAK RSS (KERNEL)</text>
+  <text class="kpi-val" x="312" y="128" fill="#58a6ff">384 KiB</text>
+  <text class="lbl-sub" x="312" y="148">107×–356× less RAM vs GCC / Clang / Rust</text>
+
+  <rect class="card" x="564" y="76" width="252" height="84"/>
+  <text class="kpi-lbl" x="580" y="99">SELF-HOST PEAK RSS (491 FNS)</text>
+  <text class="kpi-val" x="580" y="128" fill="#a371f7">1,152 KiB</text>
+  <text class="lbl-sub" x="580" y="148">jotc2 → jotc3 fixed point · 0 B C++ runtime</text>
+
+  <rect class="card" x="832" y="76" width="260" height="84"/>
+  <text class="kpi-lbl" x="848" y="99">EPYC 7B12 TOP SPEEDUPS</text>
+  <text class="kpi-val" x="848" y="128" fill="#d29922">1.93× / 1.82×</text>
+  <text class="lbl-sub" x="848" y="148">FFT 64K (87.6% FFTW3) &amp; FlashAttn (0B heap)</text>
+
+  <!-- Left Panel: Before vs After Speedup -->
+  <rect class="card" x="28" y="178" width="532" height="556"/>
+  <text class="sec" x="48" y="208">1. Phase 3.5 Before → After Speedup (Same-Silicon)</text>
+  <text class="sub" x="48" y="226">Gray = Phase 3.1 / 3.4 baseline (1.00×) · Blue/Green = Phase 3.5 verified jotc3</text>
+
+  <!-- Row 1: FFT 65536 -->
+  <text class="lbl" x="48" y="264">FFT Radix-4 (65536)</text>
+  <text class="lbl-sub" x="48" y="279">EPYC 7B12 · 441.8 → 229.0 µs (87.6% FFTW3)</text>
+  <rect class="track" x="260" y="251" width="218" height="12"/>
+  <rect class="bar-before" x="260" y="251" width="98" height="12"/>
+  <rect class="track" x="260" y="267" width="218" height="14"/>
+  <rect class="bar-jot" x="260" y="267" width="189" height="14"/>
+  <rect class="pill" x="488" y="258" width="56" height="20"/>
+  <text class="pill-txt" x="516" y="272" text-anchor="middle">1.93×</text>
+
+  <!-- Row 2: FlashAttn 64x512x64 -->
+  <text class="lbl" x="48" y="324">FlashAttention 64×512×64</text>
+  <text class="lbl-sub" x="48" y="339">EPYC 7B12 · 432.8 → 237.2 µs (2.41× Clang)</text>
+  <rect class="track" x="260" y="311" width="218" height="12"/>
+  <rect class="bar-before" x="260" y="311" width="98" height="12"/>
+  <rect class="track" x="260" y="327" width="218" height="14"/>
+  <rect class="bar-jot" x="260" y="327" width="179" height="14"/>
+  <rect class="pill" x="488" y="318" width="56" height="20"/>
+  <text class="pill-txt" x="516" y="332" text-anchor="middle">1.82×</text>
+
+  <!-- Row 3: FFT 4096 -->
+  <text class="lbl" x="48" y="384">FFT Radix-4 (4096)</text>
+  <text class="lbl-sub" x="48" y="399">EPYC 7B12 · 11.6 → 7.1 µs (4.54× PyTorch)</text>
+  <rect class="track" x="260" y="371" width="218" height="12"/>
+  <rect class="bar-before" x="260" y="371" width="98" height="12"/>
+  <rect class="track" x="260" y="387" width="218" height="14"/>
+  <rect class="bar-jot" x="260" y="387" width="160" height="14"/>
+  <rect class="pill" x="488" y="378" width="56" height="20"/>
+  <text class="pill-txt" x="516" y="392" text-anchor="middle">1.63×</text>
+
+  <!-- Row 4: Stencil 1024^2 -->
+  <text class="lbl" x="48" y="444">2D Heat Stencil (1024²)</text>
+  <text class="lbl-sub" x="48" y="459">EPYC 7B12 · 343.9 → 245.1 µs (beats Rust)</text>
+  <rect class="track" x="260" y="431" width="218" height="12"/>
+  <rect class="bar-before" x="260" y="431" width="98" height="12"/>
+  <rect class="track" x="260" y="447" width="218" height="14"/>
+  <rect class="bar-jot" x="260" y="447" width="138" height="14"/>
+  <rect class="pill" x="488" y="438" width="56" height="20"/>
+  <text class="pill-txt" x="516" y="452" text-anchor="middle">1.40×</text>
+
+  <!-- Row 5: Q8 GEMV -->
+  <text class="lbl" x="48" y="504">Q8_0 GEMV (2048×2048)</text>
+  <text class="lbl-sub" x="48" y="519">EPYC 7B12 · 296.2 → 222.1 µs (#1 Overall)</text>
+  <rect class="track" x="260" y="491" width="218" height="12"/>
+  <rect class="bar-before" x="260" y="491" width="98" height="12"/>
+  <rect class="track" x="260" y="507" width="218" height="14"/>
+  <rect class="bar-jot" x="260" y="507" width="131" height="14"/>
+  <rect class="pill" x="488" y="498" width="56" height="20"/>
+  <text class="pill-txt" x="516" y="512" text-anchor="middle">1.33×</text>
+
+  <!-- Row 6: SGEMM 1024^3 8P -->
+  <text class="lbl" x="48" y="564">SGEMM 1024³ (8 P-core)</text>
+  <text class="lbl-sub" x="48" y="579">i7-12700K · 777.7 → 937.4 GF/s (7.68× scale)</text>
+  <rect class="track" x="260" y="551" width="218" height="12"/>
+  <rect class="bar-before" x="260" y="551" width="98" height="12"/>
+  <rect class="track" x="260" y="567" width="218" height="14"/>
+  <rect class="bar-green" x="260" y="567" width="118" height="14"/>
+  <rect class="pill" x="488" y="558" width="56" height="20"/>
+  <text class="pill-txt" x="516" y="572" text-anchor="middle">1.21×</text>
+
+  <!-- Row 7: SGEMM 512^3 EPYC 1T -->
+  <text class="lbl" x="48" y="624">SGEMM 512³ (EPYC 1T)</text>
+  <text class="lbl-sub" x="48" y="639">EPYC 7B12 · 74.1 → 87.0 GF/s (99.2% BLAS)</text>
+  <rect class="track" x="260" y="611" width="218" height="12"/>
+  <rect class="bar-before" x="260" y="611" width="98" height="12"/>
+  <rect class="track" x="260" y="627" width="218" height="14"/>
+  <rect class="bar-jot" x="260" y="627" width="115" height="14"/>
+  <rect class="pill" x="488" y="618" width="56" height="20"/>
+  <text class="pill-txt" x="516" y="632" text-anchor="middle">1.17×</text>
+
+  <!-- Row 8: UTF-8 64K Mixed -->
+  <text class="lbl" x="48" y="684">UTF-8 64K Mixed Multi-Byte</text>
+  <text class="lbl-sub" x="48" y="699">320B @const DFA · beats Rust &amp; GCC (EPYC/Xeon)</text>
+  <rect class="track" x="260" y="671" width="218" height="12"/>
+  <rect class="bar-before" x="260" y="671" width="98" height="12"/>
+  <rect class="track" x="260" y="687" width="218" height="14"/>
+  <rect class="bar-green" x="260" y="687" width="206" height="14"/>
+  <rect class="pill" x="488" y="678" width="56" height="20"/>
+  <text class="pill-txt" x="516" y="692" text-anchor="middle">~2.1×</text>
+
+  <!-- Right Panel: Peak RSS Log10 Scale -->
+  <rect class="card" x="576" y="178" width="516" height="556"/>
+  <text class="sec" x="596" y="208">2. Ultra-Low Memory Footprint — Linux Peak RSS</text>
+  <text class="sub" x="596" y="226">Measured via /usr/bin/time -f '%M' on Colab · Log₁₀ scale · Shorter = less RAM</text>
+
+  <!-- RSS Row 1: jotc3 gemm -->
+  <text class="lbl" x="596" y="264">jotc3 · gemm_f32</text>
+  <text class="lbl-sub" x="596" y="279">Compile + JOT-S1-CERT/1 verify → 13 KB .so</text>
+  <rect class="track" x="804" y="255" width="186" height="20"/>
+  <rect class="bar-green" x="804" y="255" width="24" height="20"/>
+  <text class="mono" x="1076" y="269" text-anchor="end">384 KiB (1×)</text>
+
+  <!-- RSS Row 2: jotc3 flash_attn -->
+  <text class="lbl" x="596" y="324">jotc3 · flash_attn</text>
+  <text class="lbl-sub" x="596" y="339">Compile + verify · 0 B extra heap · 584 B stack</text>
+  <rect class="track" x="804" y="315" width="186" height="20"/>
+  <rect class="bar-green" x="804" y="315" width="32" height="20"/>
+  <text class="mono" x="1076" y="329" text-anchor="end">512 KiB (1.3×)</text>
+
+  <!-- RSS Row 3: jotc3 self-compile -->
+  <text class="lbl" x="596" y="384">jotc3 · self-compile</text>
+  <text class="lbl-sub" x="596" y="399">491 fns → 225.7 KB static ELF (fixed point)</text>
+  <rect class="track" x="804" y="375" width="186" height="20"/>
+  <rect class="bar-green" x="804" y="375" width="52" height="20"/>
+  <text class="mono" x="1076" y="389" text-anchor="end">1,152 KiB (3.0×)</text>
+
+  <!-- RSS Row 4: GCC -O3 -->
+  <text class="lbl" x="596" y="454">GCC 13.3 -O3</text>
+  <text class="lbl-sub" x="596" y="469">Compile C kernels (.so) · 305–482 ms</text>
+  <rect class="track" x="804" y="445" width="186" height="20"/>
+  <rect class="bar-amber" x="804" y="445" width="136" height="20"/>
+  <text class="mono" x="1076" y="459" text-anchor="end" fill="#d29922">40.1 MiB (107×)</text>
+
+  <!-- RSS Row 5: Clang -O3 -->
+  <text class="lbl" x="596" y="514">Clang 18.1 -O3</text>
+  <text class="lbl-sub" x="596" y="529">Compile C kernels (.so) · 214–324 ms</text>
+  <rect class="track" x="804" y="505" width="186" height="20"/>
+  <rect class="bar-jot" x="804" y="505" width="158" height="20"/>
+  <text class="mono" x="1076" y="519" text-anchor="end" fill="#58a6ff">100.6 MiB (268×)</text>
+
+  <!-- RSS Row 6: Rust -O3 -->
+  <text class="lbl" x="596" y="574">Rust 1.75 -O3</text>
+  <text class="lbl-sub" x="596" y="589">Compile Rust kernels (.so) · 599–847 ms</text>
+  <rect class="track" x="804" y="565" width="186" height="20"/>
+  <rect class="bar-purple" x="804" y="565" width="166" height="20"/>
+  <text class="mono" x="1076" y="579" text-anchor="end" fill="#a371f7">133.3 MiB (356×)</text>
+
+  <!-- RSS Row 7: PyTorch Runtime -->
+  <text class="lbl" x="596" y="634">PyTorch 2.14 1T</text>
+  <text class="lbl-sub" x="596" y="649">Runtime Peak RSS (FlashAttention + FFT)</text>
+  <rect class="track" x="804" y="625" width="186" height="20"/>
+  <rect class="bar-red" x="804" y="625" width="180" height="20"/>
+  <text class="mono" x="1076" y="639" text-anchor="end" fill="#f85149">230.5 MiB (615×)</text>
+
+  <!-- Footer callout inside Right Panel -->
+  <rect x="596" y="672" width="476" height="44" rx="8" fill="#0d1117" stroke="#238636" stroke-width="1"/>
+  <text class="lbl" x="610" y="691" fill="#3fb950">Memory + Binary Efficiency Summary</text>
+  <text class="lbl-sub" x="610" y="707">Verified kernels: 9–13 KB ELF .so (6 KB Win DLL) · 0 B heap · 40/40 suites · 992/992 checks PASS</text>
+</svg>

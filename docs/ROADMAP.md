@@ -81,6 +81,9 @@ C++23 製 Stage 0 処理系から脱却し、**`jot` 自身で書かれた独立
   - Windows MSVC / Linux GCC 13.3 両環境で **39/39 スイート・926/926 レビュー検査全通過（警告 0）**、全 11 カーネルのクロス OS 不動点＆ARM64 クロス ISA 一致完了
 - **Phase 3.4（完了）**：全 11 HPC・AI カーネルの実測対決 — [SELF_HOSTING_BENCHMARK_REPORT.md](SELF_HOSTING_BENCHMARK_REPORT.md) §7〜§8
   - Google Colab AMD EPYC 7B12 上で `jotc2 -> jotc3` ライブ不動点（83 ms）＆全 11 カーネル認証・8 カーネル 21 ms ビルド（Clang 9.2× / GCC 13.2× / Rust 29.0×）を達成。W8A8 Q8 GEMM（Clang 3.2× / GCC 7.4×）・Softmax（PyTorch 2.06× / Rust 7.8×）・RMSNorm（PyTorch 11.5×）・FFT（PyTorch 2.6× / C 2.1×）・SGEMM（64³/256³ で OpenBLAS 超え、i7-12700K 8P で **829.5 GFLOP/s**）を実証
+- **Phase 3.5（完了）**：x86-64 極限高速化 ＆ 超省メモリ（Peak RSS）最適化 — [PHASE_3_5_SPEC.md](PHASE_3_5_SPEC.md) / [SELF_HOSTING_BENCHMARK_REPORT.md](SELF_HOSTING_BENCHMARK_REPORT.md) §9
+  - 4 クエリ K/V 再利用 `flash_attn_tile_f32`（EPYC **1.82×**・0 B 追加ヒープ・Clang 2.4〜3.3×）、`unroll(4)`＋`prefetcht0` `gemm_f32`（**i7-12700K 8 P-core で 950.4 GFLOP/s / 1024³ で 937.4 GFLOP/s [+20.5%]**・EPYC `512³` で OpenBLAS の 99.2%）、8 点インレジスタ基底＋タイル反転 `fft_radix4_f32`（EPYC 64K **1.93×**・**FFTW3 の 87.6%**）、適応的 `stencil_heat2d_f32`（**1.40×**）、2× 展開＋プリフェッチ `q8_gemv_f32`（**1.33×・#1 逆転勝利**）、0 スピル `q8_gemm_f32`（#1）、320B `@const` DFA `str_utf8_search`（混在 UTF-8 **~2.1×**・Xeon で Clang/GCC/Rust 全撃破 #1）、ARM64 認証リテラルプールを統合
+  - Stage 1 コンパイラ Peak RSS を単体カーネル **384–512 KiB**（GCC/Clang/Rust 比 **107×–356× 省メモリ**）、491 `@fn` 自己コンパイル **1,152 KiB (1.13 MiB)** まで削減。Windows MSVC / Linux GCC 13.3 両環境で **40/40 スイート・992/992 レビュー検査全通過（警告 0）**、クロス OS 不動点完全一致
 
 ---
 
