@@ -383,7 +383,7 @@ inline std::optional<CacheEntry> decode_blob(std::span<const uint8_t> blob) {
     c.call_graph_depth = r.u32();
     c.call_graph_max_stack = r.u32();
     if (auto n = r.count(4 + 4 + 4 + 1 + 4 + 4)) {
-        if (*n > kMaxUnitFunctionSpans) return std::nullopt;
+        if (*n > kMaxUnitFunctionSpans + 1) return std::nullopt;  // + 1: the capability gate
         for (uint32_t i = 0; i < *n && r.ok; ++i) {
             FunctionSpan s;
             s.name = r.str();
@@ -401,7 +401,7 @@ inline std::optional<CacheEntry> decode_blob(std::span<const uint8_t> blob) {
         }
     }
     if (auto n = r.count(4)) {
-        if (*n > kMaxUnitFunctionSpans) return std::nullopt;
+        if (*n > kMaxUnitFunctionSpans + 1) return std::nullopt;
         for (uint32_t i = 0; i < *n && r.ok; ++i) c.fn_stack_bytes.push_back(r.u32());
     }
     c.granted_caps = r.u32();

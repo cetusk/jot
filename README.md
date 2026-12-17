@@ -57,7 +57,7 @@ C / C++ / Fortran、および既存のコンパイラ基盤（LLVM / GCC）が�
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts\build.ps1        # bin\jot.exe + bin\jot_tests.exe（/W4 /WX、中間生成物ゼロ）
-.\bin\jot_tests.exe --review                                    # 40 スイート + 992 レビュー検査
+.\bin\jot_tests.exe --review                                    # 41 スイート + 1034 レビュー検査
 
 # Stage 1 自己ホスト 3 段不動点ブートストラップ（jot0 -> jotc1 -> jotc2 -> jotc3）
 powershell -ExecutionPolicy Bypass -File scripts\bootstrap_stage1.ps1

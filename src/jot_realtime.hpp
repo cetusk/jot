@@ -270,7 +270,7 @@ struct RtStep {
 };
 
 // Integer nanoseconds throughout: after any number of calls, ticks() * step_ns + dropped_steps() * step_ns + remainder_ns()
-// is exactly the time put in.
+// is exactly the time put in, as long as neither counter has reached UINT64_MAX: there it stays (`UINT64_MAX or more`).
 class RtFixedStep {
 public:
     explicit constexpr RtFixedStep(uint64_t step_ns, uint32_t max_substeps = 4) noexcept
@@ -289,8 +289,8 @@ public:
         RtStep r;
         r.clamped = due > max_substeps_;
         r.substeps_to_run = r.clamped ? max_substeps_ : uint32_t(due);
-        ticks_ += r.substeps_to_run;
-        dropped_ += due - r.substeps_to_run;
+        ticks_ = saturating_add(ticks_, r.substeps_to_run);
+        dropped_ = saturating_add(dropped_, due - r.substeps_to_run);
         // a quotient just below 1 may round up to 1.0f
         r.alpha_f32 = std::min(float(double(acc_ns_) / double(step_ns_)), 0.99999994f);
         return r;
@@ -304,6 +304,11 @@ public:
     constexpr uint64_t dropped_steps() const noexcept { return dropped_; }
 
 private:
+    static constexpr uint64_t saturating_add(uint64_t a, uint64_t b) noexcept {
+        constexpr uint64_t top = std::numeric_limits<uint64_t>::max();
+        return a > top - b ? top : a + b;
+    }
+
     uint64_t step_ns_;
     uint32_t max_substeps_;
     uint64_t acc_ns_ = 0, ticks_ = 0, dropped_ = 0;
@@ -324,6 +329,7 @@ struct RtFrameStats {
     uint64_t period_ns = 0;
     uint64_t wcet_budget_cycles = 0;  // req proof.wcet_cycles(N)
     uint64_t proven_wcet_cycles = 0;  // wcet_upper of the certificate
+    bool schedule_overflow = false;   // the deadline of the last frame is no 64-bit time: no frame was run
 };
 
 struct RtPacerConfig {
@@ -348,7 +354,7 @@ public:
 
     // Calls kernel(frame) or kernel() once per period. Frame k is scheduled at t0 + k * period_ns whatever the frames before
     // it did, so a late frame cannot shift the ones behind it. Allocates only before the first frame, and only when num_frames
-    // exceeds capacity().
+    // exceeds capacity(). Runs nothing and sets schedule_overflow if t0 + num_frames * period_ns does not fit into 64 bits.
     template <class Kernel>
     RtFrameStats run(size_t num_frames, Kernel&& kernel) {
         RtFrameStats s;
@@ -356,11 +362,18 @@ public:
         s.wcet_budget_cycles = cfg_.wcet_budget_cycles;
         s.proven_wcet_cycles = cfg_.proven_wcet_cycles;
         if (num_frames == 0) return s;
+        // every due time and every deadline below is at most t0 + num_frames * period_ns; a minute is for reserve()
+        constexpr uint64_t kTop = std::numeric_limits<uint64_t>::max();
+        const uint64_t lead = std::max<uint64_t>(cfg_.period_ns, 1'000'000), now = RtClock::now_ns() + 60'000'000'000ull;
+        if (lead > kTop - now || uint64_t(num_frames) > (kTop - now - lead) / cfg_.period_ns) {
+            s.schedule_overflow = true;
+            return s;
+        }
         reserve(num_frames);
         {
             // a loop that only spins would run into the real-time throttling of Linux (50 ms per second): it stays as it is
             const Priority boost(cfg_.raise_priority && cfg_.period_ns / 4 >= cfg_.spin_margin_ns);
-            const uint64_t t0 = RtClock::now_ns() + std::max<uint64_t>(cfg_.period_ns, 1'000'000);
+            const uint64_t t0 = RtClock::now_ns() + lead;
             for (size_t k = 0; k < num_frames; ++k) {
                 const uint64_t due = t0 + uint64_t(k) * cfg_.period_ns;
                 const uint64_t start = RtClock::wait_until_ns(due, cfg_.spin_margin_ns);

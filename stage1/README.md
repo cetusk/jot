@@ -422,7 +422,8 @@ or `args`. With `req proof.wcet_cycles(N)` the certifier counts the cycles of th
   as often as the loop table says, less the one time that the way through it counts already (`cert_loop`). A backward jump that is not in the table, one without a bound, and a jump into a loop from above or out
   of one backwards are unbounded, and all sums saturate at 2^42, so each of them is error 8.
 * *Iterations* (`trip_value`, `trip_loop`) come from the code generator: an upper bound of every value of the final IR from constants, widths and the lines `req proof.size(P <= C)` and `(P < C)` with a decimal
-  literal `C`; other forms of `proof.size` give no bound. A `wave.for` runs at most ⌈(limit - start) / step⌉ times, a `wave.while` at most `max_steps` times, and the rest behind an unrolled loop less than `U` times.
+  literal `C`; other forms of `proof.size` give no bound. 2^62 and more is the mark for a value without a bound: nothing is computed from it, only its width still counts, so
+  `bit.shr(N, 62)` is at most 3 for every `N`. A `wave.for` runs at most ⌈(limit - start) / step⌉ times, a `wave.while` at most `max_steps` times, and the rest behind an unrolled loop less than `U` times.
   **So the cycles of a path are checked against the bytes, the number of rounds is not**: it is trusted like the rest of the code generator. Stage 0 derives its own from the machine code.
 * A library does not check its arguments: the bound holds for calls that keep the `proof.size` lines.
 

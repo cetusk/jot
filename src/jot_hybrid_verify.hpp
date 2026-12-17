@@ -223,7 +223,7 @@ inline constexpr std::string_view kHybridVerifierSchema =
     "s2=const-pool(idiom-sites,ctx-must-flow,index-bound(sat),ro-seg,ir-interp,ctx312-sites-only)+const.len(literal)+cap-ops(args_count,fs_write_exec) "
     "p31=matrix-contract(gemv,gemm)+emu-diff+oracle(exact,gamma)+depth/row-major(sat)+align32(sat)/dims-enum+old-contents "
     "p32=csr-frame,dft,stencil5(canonical-signature+ensures)+emu-diff(gather,prefetch)+oracle(binary64,impulses)+depth(fsub,fmul,const)+step-budget(N<=size)/shapes-enum "
-    "p41=extent(c*N)+mask-lt-f32(vcmpps-lt-oq,fcmgt)+multi-store-iso+frame-clause(writes) "
+    "p41=extent(c*N)+mask-lt-f32(vcmpps-lt-oq,fcmgt)+multi-store-iso+frame-clause(writes)+sequence-disclosure(tokens) "
     "report=bound(ir,code,cert)";
 
 // Digest of a report's binding and contents (elapsed times are measurements, not proofs).
@@ -4189,6 +4189,71 @@ inline void tier1_multi_store_iso(const UnitModel& M, const std::map<std::string
     }
 }
 
+// ---- Phase 4.1: clauses over auxiliary sequences (rt_audio_biquad_f32) -----------------------------------------------
+// `z(n + 1) == E`, `y(n) == E`, `z(k+1)(0) == State[k]`: a name that is no function of the contract vocabulary, applied to an
+// index. Nothing but its own clauses gives it a meaning, and no tier binds it to the @wave. The one exception is the sequence of a
+// grounding recurrence `x(k+1) == STEP with x(0) == INIT`: the Phase 2.4 binding proves that one or refuses the unit.
+// Works on tokens, so neither spaces nor the order of `n + 1` matter. Returns the number of ensures clauses that state or use
+// such a sequence.
+inline size_t count_sequence_clauses(const UnitModel& M) {
+    static constexpr std::string_view kKnown[] = {
+        // words of the clause grammar that may stand in front of a parenthesis
+        "and", "or", "not", "implies", "iff", "in", "mod", "xor", "if", "then", "else", "when", "where", "with", "is",
+        // functions with a fixed meaning
+        "real", "abs", "min", "max", "fma", "fmin", "fmax", "fl32", "fl64", "sqrt", "sqrt_real", "exp_real", "log2", "gamma_f32", "gamma_f64",
+        "ceil_div", "row_len", "len", "zext64", "bitcast_u64", "le64", "upper", "lower_hex16", "cabs", "cplx", "cis", "sum", "count",
+        "utf8_valid", "tag", "call", "oracle", "writes", "reads", "fenced"};
+    using Tokens = std::vector<std::string>;
+    auto word = [](const std::string& t) { return std::isalpha(static_cast<unsigned char>(t[0])) || t[0] == '_'; };
+    auto lex = [](std::string_view s) {
+        Tokens v;
+        for (size_t i = 0; i < s.size();) {
+            const auto in_word = [&](size_t j) { return j < s.size() && (std::isalnum(static_cast<unsigned char>(s[j])) || s[j] == '_'); };
+            size_t j = i + 1;
+            if (in_word(i)) while (in_word(j)) ++j;
+            if (s[i] != ' ' && s[i] != '\t') v.emplace_back(s.substr(i, j - i));
+            i = j;
+        }
+        return v;
+    };
+    std::vector<Tokens> clauses;
+    for (const std::string& e : M.ensures) clauses.push_back(lex(e));
+    std::set<std::string, std::less<>> names;
+    for (const Tokens& t : clauses) {
+        std::set<std::string, std::less<>> bound;  // `v in lo..hi`
+        for (size_t i = 0; i + 1 < t.size(); ++i) {
+            if (word(t[i]) && t[i + 1] == "in") bound.insert(t[i]);
+        }
+        for (size_t i = 0; i + 1 < t.size(); ++i) {
+            if (!word(t[i]) || t[i + 1] != "(" || std::ranges::find(kKnown, t[i]) != std::end(kKnown)) continue;
+            // the argument: names, numbers, + - * and parentheses only, over a bound variable or shifted by something
+            bool index = true, over = false, named = false, shifted = false;
+            size_t depth = 1, j = i + 2;
+            for (; j < t.size() && index; ++j) {
+                if (t[j] == ")" && --depth == 0) break;
+                depth += t[j] == "(";
+                over |= bound.contains(t[j]);
+                named |= word(t[j]);
+                shifted |= t[j] == "+" || t[j] == "-";
+                index = std::isalnum(static_cast<unsigned char>(t[j][0])) || std::string_view("_+-*(),").find(t[j][0]) != std::string_view::npos;
+            }
+            if (index && j < t.size() && (over || (named && shifted))) names.insert(t[i]);
+        }
+    }
+    for (const auto& [key, text] : M.grounding) {
+        const size_t open = text.find('('), plus = text.find("+1) == ");  // as the binding reads it
+        if (open == std::string::npos || plus == std::string::npos || plus < open) continue;
+        const std::string x = text.substr(0, open);
+        if (text.find(std::format(" with {}(0) == ", x)) != std::string::npos) names.erase(x);
+    }
+    return size_t(std::ranges::count_if(clauses, [&](const Tokens& t) {
+        for (size_t i = 0; i + 1 < t.size(); ++i) {
+            if (t[i + 1] == "(" && names.contains(t[i])) return true;
+        }
+        return false;
+    }));
+}
+
 inline void verify_tier1(const UnitModel& M, std::span<const XInst> X, TierReport& R) {
     const std::string& mode = M.fp_mode;
     std::map<std::string, Def, std::less<>> defs;
@@ -4311,8 +4376,7 @@ inline void verify_tier1(const UnitModel& M, std::span<const XInst> X, TierRepor
     for (const auto& e : M.ensures) compaction |= e.find("stable_compact(") != std::string::npos;
     if (compaction) tier1_compaction(R);
     // Phase 4.1: clauses that state a recurrence `z(n+1) == ..` (rt_audio_biquad_f32) are outside every tier; say so.
-    if (std::ranges::any_of(M.ensures, [](const std::string& e) { return e.find("(n+1) == ") != std::string::npos; })) {
-        const auto recurrences = std::ranges::count_if(M.ensures, [](const std::string& e) { return !e.starts_with("writes("); });
+    if (const size_t recurrences = count_sequence_clauses(M)) {
         R.proofs.push_back(std::format("NOT PROVEN: {} ensures clauses state or use a recurrence and are documentation only; the machine code is bound to the "
                                        "@wave, the @wave to the recurrence by review and tests", recurrences));
     }

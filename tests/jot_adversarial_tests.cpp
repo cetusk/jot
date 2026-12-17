@@ -11172,6 +11172,14 @@ void runtime() {
           huge.remainder_ns() == UINT64_MAX-1, "carry without nanosecond overflow");
     RtFixedStep tiny(0,0);
     check(tiny.advance(UINT64_MAX).clamped && tiny.dropped_steps() == UINT64_MAX-1, "zero configuration and maximum dt");
+    RtFixedStep full(1,1);
+    for (U i = 1; i <= 3; ++i) {
+        const auto r = full.advance(UINT64_MAX);
+        check(r.clamped && r.substeps_to_run == 1 && full.ticks() == i && !full.remainder_ns() &&
+              full.dropped_steps() == (i == 1 ? UINT64_MAX-1 : UINT64_MAX), "dropped steps saturate");
+    }
+    full.reset();
+    check(!full.dropped_steps() && !full.advance(1).clamped && full.ticks() == 1, "reset after saturation");
     const U t = RtClock::now_ns(), cycles = RtClock::rdtscp();
     check(RtClock::calibrate_tsc_hz() && RtClock::rdtscp() > cycles && RtClock::wait_until_ns(t) >= t, "monotonic clocks");
     const U target = RtClock::now_ns() + 2500000;
@@ -11179,7 +11187,17 @@ void runtime() {
     RtFramePacer p(0,0);
     check(!p.run(0,[]{}).total_frames && !p.capacity(), "empty run");
     const auto late = p.run(3,[] { RtClock::wait_until_ns(RtClock::now_ns()+5000); });
-    check(p.capacity() >= 3 && late.deadline_misses == 3 && late.period_ns == 1, "deliberate misses");
+    check(p.capacity() >= 3 && late.deadline_misses == 3 && late.period_ns == 1 && !late.schedule_overflow, "deliberate misses");
+    // A schedule whose deadlines do not fit into 64 bits must neither wrap into the past nor start.
+    for (const auto& [period,frames] : std::initializer_list<std::pair<U,size_t>>{
+            {UINT64_MAX,1},{UINT64_MAX,3},{UINT64_MAX/2,2},{UINT64_MAX/4+1,4},{UINT64_MAX-RtClock::now_ns(),1}}) {
+        RtFramePacer endless(period,0);
+        size_t calls = 0;
+        const auto s = endless.run(frames,[&] { ++calls; });
+        check(s.schedule_overflow && !calls && !s.total_frames && !s.deadline_misses && !s.work_ns.max && s.period_ns == period &&
+              !endless.capacity(), std::format("unrepresentable schedule {} ns x {}",period,frames));
+        check(!endless.run(0,[&] { ++calls; }).schedule_overflow && !calls, "no frames, no schedule");
+    }
     for (U n : {0,1,2,99,100,101,999,1000,1001}) {
         std::vector<U> v(n);
         std::iota(v.rbegin(),v.rend(),U(1));
@@ -11355,6 +11373,166 @@ void contracts(const fs::path& dir) {
     }
 }
 
+// sum(i in 0..E) for a bound E computed from N; the sum starts at a loaded byte, so nothing of it can be folded.
+std::string summed(std::string_view bound, U budget) {
+    const auto src = format_jots(op_ir("","","u64",std::format(R"({}
+  %b:u8 = load.scalar<u8>(B, 0)
+  %z:u64 = cast.zext<u64>(%b)
+  wave.for %i = 0 to %e step 1 iter(%a = %z) -> (%s) {{
+    proof.terminates(steps = %e)
+    proof.affine_bounds(%i < %e)
+    %n:u64 = iadd(%a, %i)
+    wave.yield(%n)
+  }}
+  wave.return(%s))",bound),"region<u8,1>"));
+    return s4::change(src,"req proof.size(N <= u64_max / 32)",std::format("req proof.wcet_cycles({})",budget));
+}
+
+// A value without an upper bound stays one: no constant may come out of the mark that stands for it.
+void unknown_bounds(const fs::path& dir) {
+    struct Row { const char* bound; U most; bool bounded; };  // most: iterations at the worst N
+    const Row rows[] = {
+        {"  %e:u64 = bit.shr(N, 62)",3,true},
+        {"  %e:u64 = bit.shr(N, 60)",15,true},
+        {"  %e:u64 = bit.shr(N, 30)",(U(1) << 34)-1,true},
+        {"  %e:u64 = bit.shr(N, 1)",UINT64_MAX/2,false},
+        {"  %h:u64 = bit.shr(N, 1)\n  %e:u64 = bit.shr(%h, 61)",3,true},
+        {"  %e:u64 = udiv.checked(N, 2305843009213693953, 0)",7,false},
+        {"  %e:u64 = bit.and(N, 7)",7,true},
+        {"  %e:u64 = urem.checked(N, 7, 0)",6,true},
+        {"  %e:u64 = bit.or(N, 1)",UINT64_MAX,false},
+        {"  %c:bool = cmp.lt(N, 9)\n  %e:u64 = select.scalar(%c, N, 9)",9,true},
+        // a constant at or above the mark is not above every N
+        {"  %k:u64 = const.u64(4611686018427387904)\n  %c:bool = cmp.lt(%k, N)\n  %e:u64 = select.scalar(%c, 1000, 2)",1000,true},
+        {"  %k:u64 = const.u64(9223372036854775808)\n  %c:bool = cmp.gt(N, %k)\n  %e:u64 = select.scalar(%c, 1000, 2)",1000,true},
+        // the sign of an i8 fills the upper bits
+        {"  %t:i8 = cast.trunc<i8>(N)\n  %w:i32 = cast.sext<i32>(%t)\n  %e:u64 = cast.zext<u64>(%w)",UINT32_MAX,true},
+        {"  %t:u8 = cast.trunc<u8>(N)\n  %e:u64 = cast.zext<u64>(%t)",255,true},
+    };
+    const auto stage0 = [](const std::string& src) {
+        const auto ir = parse(src);
+        check(verify_ir(ir).ok,"loop bound IR");
+        return certify_unit(ir,require(compile_unit(ir)).code);
+    };
+    for (const auto& [bound,most,bounded] : rows) {
+        const auto src = summed(bound,kWcetMaxBudget);
+        s1::put(dir / "bound41.jots",src);
+        if (!bounded) {
+            s1::run(dir / s3::compiler,{"bound41.jots","--verify"},8,"ERROR 8\n");
+            check(s4::Probes{dir}.reject(src,8),"Stage 1 writes no image for an unbounded loop");
+        } else {
+            // 4 cycles per iteration: iadd, inc / add, cmp, jcc or iadd, add, dec, jnz
+            const U cost = verified(dir,"bound41.jots",kWcetMaxBudget);
+            check(cost >= 4*most+10,std::format("Stage 1 wcet {} for {} iterations of {}",cost,most,bound));
+            s1::put(dir / "bound41.jots",summed(bound,cost-1));
+            s1::run(dir / s3::compiler,{"bound41.jots","--verify"},8,"ERROR 8\n");
+        }
+        const auto c = stage0(src);
+        check(c.verified ? c.wcet_upper_cycles >= 3*most : reports(c,"wcet.unbounded_loop") || reports(c,"wcet.budget_exceeded"),
+              std::format("Stage 0 wcet {} for {}",c.wcet_upper_cycles,bound));
+    }
+    // The unit of the QA report: 25 cycles at N = UINT64_MAX, once accepted with 17.
+    for (U budget : {17,24,25}) {
+        const auto src = summed(rows[0].bound,budget);
+        s1::put(dir / "shr62.jots",src);
+        if (budget == 25) check(verified(dir,"shr62.jots",25) == 25,"exact Stage 1 bound of N >> 62");
+        else s1::run(dir / s3::compiler,{"shr62.jots","--verify"},8,"ERROR 8\n");
+        check(budget == 25 || !stage0(src).verified,"Stage 0 refuses fewer cycles than N >> 62 needs");
+    }
+}
+
+// Loops whose header is the first instruction: the call enters them, and no edge of the code shows it.
+void entry_loops() {
+    const auto raw = [](const Bytes& code, U rcx, U budget) {
+        X64Policy pol;
+        pol.rt.wcet_budget = budget;
+        pol.rt.gpr_max[1] = rcx;
+        return verify_x64(code,{},pol);
+    };
+    const Bytes count{0x48,0xff,0xc9, 0x75,0xfb, 0xc3};  // dec rcx ; jnz 0 ; ret
+    for (U most : {U(UINT64_MAX),U(5)}) for (U budget : {U(3),U(kWcetMaxBudget)}) {
+        const auto c = raw(count,most,budget);  // rcx = 0 counts through all of 2^64
+        check(!c.verified && reports(c,"wcet.unbounded_loop"),"countdown at offset 0 from an unrestricted rcx");
+    }
+    // add rcx,1 ; cmp rcx,10 ; jb 0 ; ret
+    const Bytes up{0x48,0x83,0xc1,1, 0x48,0x83,0xf9,10, 0x72,0xf6, 0xc3};
+    check(reports(raw(up,UINT64_MAX,kWcetMaxBudget),"wcet.unbounded_loop"),"rcx may wrap");
+    const auto c = raw(up,5,31);
+    check(c.verified && c.wcet_upper_cycles == 31 && reports(raw(up,5,30),"wcet.budget_exceeded"),"ten iterations from rcx = 0");
+    // mov ecx,3 in front makes the same countdown finite
+    Bytes set{0xb9,3,0,0,0};
+    set.insert(set.end(),count.begin(),count.end());
+    check(raw(set,UINT64_MAX,8).verified && raw(set,UINT64_MAX,8).wcet_upper_cycles == 8,"constant countdown");
+}
+
+// The capability gate is no function: 2,047 helpers, the entry and the gate are 2,049 spans.
+void gated_scale(const fs::path& dir) {
+    for (size_t count : {2047,2048}) {
+        auto src = s4::change(module(count),"@cap.grant(none)","@cap.grant(clock)");
+        src = s4::change(src,"  wave.return(%v)\n}\n@silicon",std::format(R"(  %t:u64 = cap.clock_ns()
+  %late:bool = cmp.ne(%t, 0)
+  %last:bool = cmp.eq(%v, {})
+  %good:bool = bit.and(%late, %last)
+  %rc:u64 = select.scalar(%good, 41, 1)
+  wave.return(%rc)
+}}
+@silicon)",count));
+        const auto ir = parse(src);
+        check(verify_ir(ir).ok,"gated module IR");
+        const auto obj = require(compile_unit(ir));
+        const auto cert = certify_unit(ir,obj.code);
+        s1::put(dir / "gated41.jots",src);
+        if (count == 2048) {
+            check(!cert.verified && reports(cert,"cfi.span_layout") && cert.fn_spans.size() == count+2,"2048 helpers and the gate");
+            s1::run(dir / s3::compiler,{"gated41.jots","--verify"},7,"ERROR 7\n");
+            continue;
+        }
+        check(cert.verified && certificate_intact(cert) && cert.uses_cap_gate && cert.fn_spans.size() == count+2 &&
+              reverify_machine_code(obj.code,cert).cert_digest == cert.cert_digest,"Stage 0 accepts 2047 helpers and the gate");
+        // a plain function in the place of the gate is the 2,049th one
+        auto spans = cert.fn_spans;
+        spans.back().name = "leaf_2048";
+        X64Policy pol;
+        pol.call_graph = true;
+        pol.max_functions = kMaxUnitFunctionSpans;
+        check(reports(verify_x64(obj.code,{},pol,spans),"cfi.span_layout"),"only the gate is free");
+        const auto [rc,line] = s1::child(dir / s3::compiler,{"gated41.jots","--verify"});
+        check(!rc && line.contains(std::format(", {} fns, ",count+2)) && line.contains(to_hex(merkle_root(ir))),line);
+        s3::build(dir,"gated41.jots",s3::windows ? "gated41.exe" : "gated41",s3::windows ? "pe-exe" : "elf-exe");
+        s1::run(dir / (s3::windows ? "gated41.exe" : "gated41"),{},41);
+        // the second run takes the certificate with its 2,049 spans from the proof cache
+        for (bool hit : {false,true}) {
+            const auto [status,report] = review_cli_json(dir,L"jot.exe verify gated41.jots");
+            check(!status && report.contains("RESULT: VERIFIED") && report.contains("[cache]        HIT") == hit,"gated module in the proof cache");
+        }
+    }
+}
+
+// No tier binds the recurrence of the biquad contract: every spelling of it must be disclosed, right or wrong.
+void disclosure(const std::string& name) {
+    const auto src = file25(fs::path(__FILE__).parent_path().parent_path() / "kernels" / (name+".jots"));
+    const auto notes = [](const UnitIR& ir) {
+        const auto code = require(compile_unit(ir)).code;
+        const auto cert = certify_unit(ir,code);
+        const auto h = verify_hybrid(ir,code,cert);
+        check(cert.verified && h.verified,"biquad variant");
+        return std::ranges::count_if(h.tier1.proofs,[](const auto& p) { return p.starts_with("NOT PROVEN: 4 ensures"); });
+    };
+    const auto respell = [&](std::string_view index) {
+        auto s = src;
+        for (size_t at; (at = s.find("(n+1)")) != s.npos;) s.replace(at,5,index);
+        return s;
+    };
+    for (std::string_view index : {"(n+1)","(n + 1)","( n+1 )","(n +1)","(1+n)","(1 + n)"}) {
+        const auto s = index == "(n+1)" ? src : respell(index);
+        check(notes(parse(s)) == 1,std::format("recurrence over {}",index));
+        check(notes(parse(s4::change(s,"Coeff[3] * y1(n)","Coeff[4] * y1(n)"))) == 1,std::format("wrong recurrence over {}",index));
+    }
+    check(notes(parse(s4::change(respell("(n + 1)"),"z1(n + 1) == fma(Coeff[1], In[n], z2(n)) - Coeff[3] * y1(n)",
+                                 "fma(Coeff[1], In[n], z2( n )) - Coeff[3] * y1( n ) == ( z1( n + 1 ) )"))) == 1,"recurrence with its sides exchanged");
+    check(parse(respell("(n + 1)")) != parse(src),"the spelling is part of the unit");
+}
+
 void target(const fs::path& dir, const std::string& name, Kind kind) {
     const auto input = name + ".jots";
     const auto src = file25(fs::path(__FILE__).parent_path().parent_path() / "kernels" / input);
@@ -11416,8 +11594,12 @@ void target(const fs::path& dir, const std::string& name, Kind kind) {
 
 void test_phase_4_1_realtime(const fs::path& dir) {
     phase41::scale(dir);
+    phase41::gated_scale(dir);
     phase41::runtime();
     phase41::contracts(dir);
+    phase41::unknown_bounds(dir);
+    phase41::entry_loops();
+    phase41::disclosure("rt_audio_biquad_f32");
     phase41::target(dir,"rt_pid_control_f32",phase41::Kind::Pid);
     phase41::target(dir,"rt_rigid_step_f32",phase41::Kind::Rigid);
     phase41::target(dir,"rt_audio_biquad_f32",phase41::Kind::Audio);
@@ -11860,7 +12042,7 @@ int main(int argc, char** argv) {
         test_phase_3_5_perf_and_low_memory(bootstrap.path, lib);
         std::puts("[40/41] PASS  Phase 3.5 numerical grids, long UTF-8, ARM64 parity and memory budgets");
         test_phase_4_1_realtime(bootstrap.path);
-        std::puts("[41/41] PASS  2047 helpers, real-time proofs, SPSC, fixed steps, pacing and three cross-ISA replays");
+        std::puts("[41/41] PASS  2047 helpers with and without a gate, sound loop bounds, real-time proofs, SPSC, fixed steps, pacing and three cross-ISA replays");
         if (review && !review_checks(dot, filter, filters, wave, gemm, profile, nt, p, q, lib, caps, standalone, table, bench, bootstrap.path)) return 1;
         return 0;
     } catch (const std::exception& e) {

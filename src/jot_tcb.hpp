@@ -93,7 +93,7 @@
 //   * @const bytes <Name> = hex(..) tables (ir.const_invalid / ir.const_duplicate) are laid out by build_const_pool(); the
 //     pool is part of the contract MAC and is the only memory KernelCtx::const_pool may name. const.len / const.load<T>
 //     statements need an existing table of whole T elements (ir.const_op).
-//   * cap.args_count (op 7, args) and cap.fs_write_exec (op 8, fs_write); up to 2048 functions per buffer.
+//   * cap.args_count (op 7, args) and cap.fs_write_exec (op 8, fs_write); up to 2048 functions per buffer (+ the gate).
 //
 // Phase 4.1A (PHASE_4_1_SPEC.md section 2): hard real-time requirements, each at most once per unit.
 //   * req proof.zero_alloc(): only @cap.grant(none) / clock / watchdog; stdio, fs_read, fs_write and args are rt.forbidden_cap.
@@ -242,6 +242,7 @@ inline constexpr uint32_t kCallGraphMaxDepth = 16;       // abi.call_graph(max_d
 inline constexpr uint32_t kCallGraphMaxStack = 4096;     // abi.call_graph(max_stack_bytes=S): 1 <= S <= 4096
 inline constexpr uint32_t kFnStackBoundMax = 4096;       // @fn proof.stack_bound(B): 0 <= B <= 4096
 inline constexpr uint64_t kWhileMaxSteps = 16777216;     // wave.while proof.terminates(max_steps = <const>)
+// Limits of functions: the __jot_cap_gate span of a buffer is none and comes on top.
 inline constexpr size_t kMaxFunctionSpans = 1024;        // functions per verified code buffer, default of X64Policy
 inline constexpr size_t kMaxUnitFunctionSpans = 2048;    // the same for a compiled unit (x64_policy; Phase 4.0)
 
@@ -4591,14 +4592,17 @@ private:
             if (k != store_at && stores_slot(k, slot)) return std::nullopt;
         }
         std::optional<Val> v;
-        for (const auto& [e, st] : edge_) {
-            if (e.second != h || e.first == latch) continue;
+        const auto enter = [&](const State& st) {
             Val q;
             if (slot == kNoSlot) q = st.r[size_t(r)];
             else if (const auto it = st.slot.find(slot); it != st.slot.end()) q = it->second;
             v = v ? join(*v, q) : q;
+        };
+        if (h == 0) enter(entry_state());  // the call itself enters a loop that starts the function: no edge stands for it
+        for (const auto& [e, st] : edge_) {
+            if (e.second == h && e.first != latch) enter(st);
         }
-        return v ? v : Val::exact(1);  // no edge: the loop is never entered
+        return v ? v : Val::exact(1);  // no way into the loop: it is never entered
     }
 
     // Upper bound of the header executions per entry of the loop [h, latch].
@@ -4824,8 +4828,8 @@ inline VerificationCertificate verify_x64_multi(std::span<const uint8_t> code, c
         layout = "empty code buffer";
     } else if (code.size() >= UINT32_MAX) {
         layout = "code buffer exceeds 4 GiB";
-    } else if (spans.size() > pol.max_functions) {
-        layout = std::format("{} functions exceed the limit of {}", spans.size(), pol.max_functions);
+    } else if (spans.size() - size_t(gate) > pol.max_functions) {
+        layout = std::format("{} functions exceed the limit of {}", spans.size() - size_t(gate), pol.max_functions);
     } else {
         std::set<std::string> names;
         uint64_t end = 0;
