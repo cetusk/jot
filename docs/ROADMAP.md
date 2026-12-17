@@ -87,6 +87,18 @@ C++23 製 Stage 0 処理系から脱却し、**`jot` 自身で書かれた独立
 
 ---
 
-## Phase 4：リアルタイム／ゲームエンジン基盤と GPU・RISC-V への拡張
-- **ハードリアルタイム＆ゲームエンジン基盤**：ジッターゼロ決定論的フレームパイプライン、大規模 ECS／物理シミュレーション空間トポロジ合成
-- **次世代シリコンターゲット拡張**：GPU（ワープ/シェアードメモリ直接スケジュール合成）、RISC-V（RVV 標準ベクトル拡張・カスタム命令）
+## Phase 4：ハードリアルタイム核 → GPU バックエンド → マルチアーキ → ゲームエンジン基盤
+依存関係・手戻りゼロの順序で、時間軸の形式保証から異種シリコン（GPU・ARM64・RISC-V）、そして最終応用基盤（ゲーム／物理エンジン）までを純粋 `.jots` ＋ 自己ホスト `jotc` 上に段階的に積み上げます。
+
+- **Phase 4.0（進行中）**：Stage 1 スケール基盤拡張 — [PHASE_4_1_SPEC.md](PHASE_4_1_SPEC.md) §1
+  - Stage 0 `kMaxFunctionSpans` および Stage 1 `stage1/jotc` の関数テーブル・証明書検証器上限を **511 → 2,047 関数**へ拡張（デマンドページング維持により単体カーネル Peak RSS < 1 MiB・自己コンパイル < 2 MiB の超省メモリを維持）
+- **Phase 4.1（進行中）**：ハードリアルタイム核（決定論的時間予算・静的 WCET 証明・ゼロジッター実行基盤）— [PHASE_4_1_SPEC.md](PHASE_4_1_SPEC.md) §2〜§5
+  - 静的サイクル上限契約 `proof.wcet_cycles(max_cycles = N)`・`proof.zero_alloc()`・Stage 0 / Stage 1 独立マシン語 WCET 解析器（超過・非有界ループ・禁止 I/O を TCB が静的に拒否）
+  - ゼロアロケーション・サブマイクロ秒決定論フレームペーサ（`RtClock` / `RtFrameBudget` / `RtTripleBuffer` / `RtFixedStep`）
+  - 純粋 `.jots` ハードリアルタイムカーネル 3 種：`kernels/rt_pid_control_f32.jots`（10 kHz 多チャネル PID＋Biquad 制御）、`kernels/rt_rigid_step_f32.jots`（完全ブランチレス SoA シンプレクティック剛体／粒子積分）、`kernels/rt_audio_biquad_f32.jots`（多段 Biquad EQ＋リミッタ DSP）
+- **Phase 4.2（予定）**：GPU バックエンド合成（ワープ／シェアードメモリ直接スケジュール合成・独立 GPU Minimal TCB・PTX / SPIR-V 実機検証）
+  - CPU（ハードリアルタイム時間契約）＋ GPU 非同期コマンド／フェンス協調トポロジ、バンク衝突・シェアードメモリ境界・ワープ発散の静的検証
+- **Phase 4.3（予定）**：マルチアーキテクチャ Stage 1 展開（`stage1/jotc` からの直接 ARM64 NEON / RISC-V RVV 出力＋独立証明書）
+  - x86-64 ＋ GPU の 2 異種バックエンドで固めた共通 IR 層を活かし、Stage 1 のバックエンド分離と ARM64 / RISC-V ネイティブ生成・検証を完結
+- **Phase 4.4（予定）**：リアルタイム・ゲームエンジン基盤（大規模 SoA ECS・決定論的物理シミュレーション・CPU＋GPU 協調フレームパイプライン）
+  - 4.1（ゼロジッター時間契約）＋ 4.2（GPU 合成）＋ 4.3（クロス ISA）を統合した実用ゲーム／物理シミュレーション基盤
