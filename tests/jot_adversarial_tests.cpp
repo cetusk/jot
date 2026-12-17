@@ -1,4 +1,4 @@
-// Milestone 0.1.1 through Phase 3.3, Win64 and SysV / AVX2. Mutated machine code is for static checks only.
+// Milestone 0.1.1 through Phase 3.5, Win64 and SysV / AVX2. Mutated machine code is for static checks only.
 #include "jot_aot_emit.hpp"
 #include "jot_cache.hpp"
 #include "jot_runtime_win64.hpp"
@@ -8836,7 +8836,8 @@ struct Frame {
 
 // All fixtures declare their @wave last. Recover the frame sizes and
 // edges independently of both compilers' IR-level call graphs.
-std::string verdict(const fs::path& dir, const std::string& input) {
+struct Metrics { size_t functions, depth, stack; };
+std::string verdict(const fs::path& dir, const std::string& input, Metrics* metrics = nullptr) {
     const auto ir = s2::load(dir / input);
     const auto root = merkle_root(ir);
     const auto contract = verify_ir(ir).contract;
@@ -8897,6 +8898,7 @@ std::string verdict(const fs::path& dir, const std::string& input) {
     for (auto& item : graph) visit(visit, item.second);
     const auto& entry = graph.rbegin()->second;
     const size_t insts = ins.size() + (gated ? 5 : 0), fns = graph.size() + gated;
+    if (metrics) *metrics = {fns, entry.depth, entry.stack};
     check(!(used & ~caps) && entry.depth <= 16 && entry.stack <= 4096 && fns == ir.count("fn") + 1 + gated,
           "S5 code metrics " + unit);
     std::string message = "JOT-S1-CERT/1\n";
@@ -9888,7 +9890,7 @@ void spmv(const s4::Kernel& k, const UnitIR& ir, const std::vector<uint32_t>& le
 
 enum class Signal { Complex, Impulse, Tone };
 
-void fft(const s4::Kernel& k, const UnitIR& ir, U n, Signal signal) {
+void fft(const s4::Kernel& k, const UnitIR& ir, U n, Signal signal, bool absolute = false) {
     const auto where = std::format("FFT N={} signal={}", n, int(signal));
     Buffer re(n,true), im(n,true), tr(n,true), ti(n,true), a(n,true), b(n,true);
     std::vector<double> xr(n), xi(n), cosines(n), sines(n);
@@ -9922,7 +9924,7 @@ void fft(const s4::Kernel& k, const UnitIR& ir, U n, Signal signal) {
     }
     const auto real_table = tr.storage, imag_table = ti.storage;
     const std::initializer_list<GA> args{GA::u64(n), re.write(), im.write(), tr.read(), ti.read()};
-    if (signal == Signal::Complex && n <= 256) generic25(ir, k.stage0, args);
+    if (signal == Signal::Complex && (n <= 256 || (absolute && n == 1024))) generic25(ir, k.stage0, args);
     else require(ffi_call_wave_generic(k.stage0, verify_ir(ir).contract, args));
     check(tr.storage == real_table && ti.storage == imag_table, where + " Stage 0 twiddles");
     k.call<void>(n, a.p, b.p, tr.p, ti.p);
@@ -9930,6 +9932,11 @@ void fft(const s4::Kernel& k, const UnitIR& ir, U n, Signal signal) {
           ti.storage == imag_table, where + " guards and read-only tables");
     double total = 0;
     for (U bin = 0; bin < n; ++bin) {
+        if (absolute && n > 4096) {
+            check(same_f32(re.p[bin], a.p[bin]) && same_f32(im.p[bin], b.p[bin]), where + " bin parity");
+            total += double(a.p[bin])*a.p[bin] + double(b.p[bin])*b.p[bin];
+            continue;
+        }
         double r = 0, i = 0;
         for (U j = 0; j < n; ++j) {
             const U t = (bin*j) % n;
@@ -9939,7 +9946,7 @@ void fft(const s4::Kernel& k, const UnitIR& ir, U n, Signal signal) {
         const double err = std::hypot(a.p[bin]-r, b.p[bin]-i);
         // The ideal off-tone bins vanish. Use absolute error there.
         const bool null_bin = signal == Signal::Tone && bin != tone;
-        const double limit = 1e-4 * (null_bin ? 1.0 : std::hypot(r,i));
+        const double limit = 1e-4 * (absolute || null_bin ? 1.0 : std::hypot(r,i));
         if (!(err <= limit && same_f32(re.p[bin], a.p[bin]) && same_f32(im.p[bin], b.p[bin])))
             throw std::runtime_error(std::format("{} bin {}: Stage 0 ({},{}), Stage 1 ({},{}), DFT ({},{})",
                 where, bin, re.p[bin], im.p[bin], a.p[bin], b.p[bin], r, i));
@@ -10312,7 +10319,7 @@ void softmax(const s4::Kernel& k, const UnitIR& ir, U rows, U d) {
     }
 }
 
-void attention(const s4::Kernel& k, const UnitIR& ir, U nq, U nk, U d, bool large = false) {
+void attention(const s4::Kernel& k, const UnitIR& ir, U nq, U nk, U d, bool large = false, bool emulate = true) {
     Case c(k, ir, std::format("{}x{}x{} large={}", nq, nk, d, large), nq*d);
     Buffer q(nq*d), keys(nk*d), v(nk*d);
     std::mt19937 g(3304);
@@ -10325,7 +10332,7 @@ void attention(const s4::Kernel& k, const UnitIR& ir, U nq, U nk, U d, bool larg
         for (U j = 0; j < nk; ++j) std::fill_n(keys.p+j*d, d, 16.f + float(j)/64);
     }
     const auto queries = q.storage, saved = keys.storage, values = v.storage;
-    c.run({GA::u64(nq), GA::u64(nk), GA::u64(d), q.read(), keys.read(), v.read(), c.ref.write()}, nk <= 17);
+    c.run({GA::u64(nq), GA::u64(nk), GA::u64(d), q.read(), keys.read(), v.read(), c.ref.write()}, emulate && nk <= 17);
     k.call<void>(nq, nk, d, q.p, keys.p, v.p, c.out.p);
     c.parity();
     check(queries == q.storage && saved == keys.storage && values == v.storage, c.where + " read-only Q/K/V");
@@ -10662,6 +10669,387 @@ void review_phase_3_3(const fs::path& dir, Expect expect) {
     }
 }
 
+// 40. Reuse the verified images from S3-S5 and Suites 37-39. Those suites
+// compare both library formats from jotc2 and jotc3 on each host. The WSL
+// bootstrap additionally compares these files with the Windows producer.
+namespace phase35 {
+using s4::U;
+constexpr const char* kernels[] = {
+    "gemm_f32", "gemv_f32", "triad_nt_f32", "spmv_csr_f32", "fft_radix4_f32", "stencil_heat2d_f32",
+    "q8_gemv_f32", "q8_gemm_f32", "rmsnorm_f32", "softmax_f32", "flash_attn_tile_f32"
+};
+
+#ifndef _WIN32
+// GNU time collects wait4 for one child. Running it in a fresh process
+// avoids inheriting jot_tests' pre-exec RSS in the measured high-water mark.
+long resident(const fs::path& dir, const std::string& input, const std::string& verdict) {
+    const auto log = dir / "rss.txt", out = dir / "rss-verdict.txt";
+    const pid_t pid = fork();
+    if (!pid) {
+        const int fd = open(out.c_str(), O_WRONLY|O_CREAT|O_TRUNC, 0600);
+        if (fd < 0 || dup2(fd, STDOUT_FILENO) < 0 || chdir(dir.c_str())) _exit(127);
+        alarm(15);
+        execl("/usr/bin/time", "time", "-f", "%M", "-o", log.c_str(), "./jotc2", input.c_str(), "--verify", nullptr);
+        _exit(127);
+    }
+    check(pid > 0, "RSS launch GNU time");
+    int rc = 0;
+    pid_t done;
+    do { done = waitpid(pid, &rc, 0); } while (done < 0 && errno == EINTR);
+    check(done == pid && WIFEXITED(rc) && !WEXITSTATUS(rc) && file25(out) == verdict,
+          input + " RSS verification via /usr/bin/time");
+    return std::stol(file25(log));  // KiB on Linux
+}
+#endif
+
+// Decode scalar values directly. No byte-class table or block boundaries.
+bool valid(std::string_view s) {
+    size_t i = 0;
+    while (i < s.size()) {
+        const uint8_t first = uint8_t(s[i++]);
+        if (first < 128) continue;
+        if (first < 0xc2 || first > 0xf4) return false;
+        const unsigned extra = first < 0xe0 ? 1 : first < 0xf0 ? 2 : 3;
+        uint32_t cp = first & (0x3fu >> extra);
+        for (unsigned j = 0; j < extra; ++j) {
+            if (i == s.size()) return false;
+            const uint8_t next = uint8_t(s[i++]);
+            if ((next & 0xc0) != 0x80) return false;
+            cp = (cp << 6) | (next & 63);
+        }
+        if ((extra == 2 && cp < 0x800) || (extra == 3 && cp < 0x10000) ||
+            (cp >= 0xd800 && cp <= 0xdfff) || cp > 0x10ffff) return false;
+    }
+    return true;
+}
+
+void strings(const fs::path& dir, const StdlibKernels& lib) {
+    const auto& str = lib.unit(StdlibId::Str);
+    const Library25 dll(dir / ("str_utf8_search" + std::string(s4::suffix)));
+    const s4::Kernel k{dll, "jot_str_utf8_search", str.exe};
+    const auto arm = require(compile_arm64_unit(str.ir));
+    const auto cert = certified25(arm, str.ir);
+    const auto& pool = str.contract.const_pool;
+    check(pool && cert.pool_size == pool->bytes.size() && cert.pool_offset == 4*cert.inst_count &&
+          cert.pool_offset + cert.pool_size == arm.code.size() &&
+          std::ranges::equal(pool->bytes, View(arm.code).subspan(cert.pool_offset)), "ARM64 UTF-8 table bytes and extent");
+    const auto run = [&](const std::string& hay, const std::string& needle, bool neon = false) {
+        const U want = valid(hay) && valid(needle) ? hay.find(needle) : kStrInvalid;
+        const auto found = JotStr::find_utf8(lib, hay, needle);
+        if (!found) check(found.error().starts_with("utf8.invalid"), found.error());
+        const U zero = found ? found->value_or(kStrNotFound) : kStrInvalid;
+        const U one = k.call<U>(hay.size(), hay.data(), needle.size(), needle.data());
+        if (zero != want || one != want)
+            throw std::runtime_error(std::format("UTF-8 lengths {}/{} Stage 0 {} Stage 1 {} reference {} tail {}",
+                hay.size(), needle.size(), zero, one, want, to_hex(View(reinterpret_cast<const uint8_t*>(hay.data()), hay.size()).last(8))));
+        if (neon) {
+            using A = Arm64Arg;
+            const auto result = run_arm64_unit(arm, cert, {A::u64(hay.size()), A::region(arm_bytes(hay.data(), hay.size())),
+                A::u64(needle.size()), A::region(arm_bytes(needle.data(), needle.size()))}, 20'000'000);
+            if (!result) throw std::runtime_error("ARM64 UTF-8 " + result.error().message);
+            check(result->x0 == want, "ARM64 UTF-8 classification and first offset");
+        }
+    };
+    const std::string mixed = "\xc2\x80\xdf\xbf\xe0\xa0\x80\xe6\x97\xa5\xed\x9f\xbf\xee\x80\x80"
+                              "\xef\xbf\xbf\xf0\x90\x80\x80\xf0\x9f\x98\x80\xf4\x8f\xbf\xbf";
+    std::string text(4097, 'a');
+    while (text.size() + mixed.size() <= 65530) text += mixed;
+    text.resize(65530, 'b');
+    text += std::string("\0Z\xf0\x9f\x98\x80", 6);
+    run(text, text.substr(65530), true);
+    run(text, "\xe6\x97\xa5", true);
+    run(text, "\xf0\x9f\x98\x81");
+    run(text, text.substr(60000 - (60000-4097)%mixed.size()), true);
+    run(text, "");
+    for (size_t n : {4095,4096,4097,8192,65536}) {
+        run(std::string(n-mixed.size(), 'a') + mixed, mixed);
+        run(std::string(n-1, 'a') + "\xc2", "");
+    }
+    for (const std::string bad : {"\x80","\xc0\x80","\xc1\xbf","\xe0\x80\xaf","\xed\xa0\x80","\xed\xbf\xbf",
+                                  "\xf0\x80\x80\xaf","\xf4\x90\x80\x80","\xf5\x80\x80\x80","\xff",
+                                  "\xc2","\xe6","\xe6\x97","\xf0","\xf0\x9f","\xf0\x9f\x98"}) {
+        const std::string cut = std::string(8192-bad.size(), 'x') + bad;
+        run(cut, "x", true);
+        run(text, cut, true);
+        for (size_t at : {4127,4159,4221,4222,4223,4224,8191})
+            run(std::string(at,'a') + bad + std::string(160,'b'), "a");
+    }
+    // A continuation after a whole ASCII block must not repair a cut.
+    for (size_t gap : {32,128}) run(std::string(4222,'x') + "\xf0\x90" + std::string(gap,'a') + "\x80\x80", "x", true);
+    // Every possible second byte for the restricted lead classes, at a
+    // 128-byte split. Include ordinary 2/3/4-byte classes as controls.
+    for (int lead : {0xc2,0xdf,0xe0,0xe1,0xed,0xf0,0xf1,0xf4}) for (int next = 0; next < 256; ++next) {
+        std::string sample(4223,'x');
+        sample += char(lead);
+        sample += char(next);
+        sample.append(lead < 0xe0 ? 0 : lead < 0xf0 ? 1 : 2, '\x80');
+        sample.resize(8192, 'a');
+        run(sample, "a");
+    }
+}
+
+void numeric(const std::string& unit, const s4::Kernel& k, const UnitIR& ir) {
+    if (unit == "gemm_f32") {
+        for (U inner : {0,1,2,3,4,5,7,8,15,255,256,257,260})
+            dense::product(k, ir, true, 13, 35, inner, inner == 7 || inner == 8);
+        dense::product(k, ir, true, 73, 259, 257, false);
+    } else if (unit == "q8_gemv_f32") {
+        for (U m : {0,1,3,4,5,17}) for (U nb : {0,1,2,3,4,5,17,65})
+            for (int extreme : {0,-128,127}) phase33::quantized(k, ir, false, m, 1, nb, extreme);
+    } else if (unit == "stencil_heat2d_f32") {
+        constexpr U grids[][2]{{3,3},{19,37},{64,512},{32,1024},{16,1025},{12,1033},{8,2050},{9,2051}};
+        for (auto& [h,w] : grids) phase32::stencil(k, ir, h, w);
+    } else if (unit == "fft_radix4_f32") {
+        for (U n = 1; n <= 16384; n *= 2) phase32::fft(k, ir, n, phase32::Signal::Complex, true);
+    } else if (unit == "flash_attn_tile_f32") {
+        for (U q : {0,1,2,3,4,5,7,8,9,17,64}) for (U n : {0,1,3,4,5,7,8,9,17,65,129})
+            for (U d : {1,7,8,16,33,64,128})
+                phase33::attention(k, ir, q, n, d, false, (q == 4 || q == 7) && (n == 8 || n == 9));
+        for (U i = 1; i <= 131; ++i) phase33::attention(k, ir, i%68, i, 1+i%128, false, false);
+        for (U d : {1,16,64}) phase33::attention(k, ir, 9, 17, d, true);
+        phase33::attention(k, ir, 67, 131, 128);
+    }
+}
+
+template<class Expect>
+void inspect(const s5::Ins& ins, const std::string& unit, const std::string& stage, Expect expect) {
+    const auto where = "3.5 " + unit + " " + stage + " ";
+    const auto test = [&](bool ok, const std::string& what) { expect(ok, (where + what).c_str()); };
+    const auto hint = [](const auto& x) { return x.two_byte && x.op2 == 0x18 && x.digit == 1 && x.mem; };
+    const bool gemm = unit == "gemm_f32", quant = unit == "q8_gemm_f32", flash = unit == "flash_attn_tile_f32";
+    // GEMM keeps an iota vector for tail masks outside its K loop. Check
+    // every stack operand inside that loop below, including vector loads.
+    if (flash || quant)
+        test(std::ranges::none_of(ins, [](const auto& x) { return x.vex && x.L && x.mem && x.m.base == 4; }),
+             "zero YMM stack operands");
+    int rounds = 0, covered = 0, stack = 0, score = 0, value = 0, max_dots = 0;
+    using phase33::opcode;
+    for (const auto& back : ins) {
+        if (back.target < 0 || size_t(back.target) >= back.offset) continue;
+        const auto inside = [&](const auto& x) { return x.offset >= size_t(back.target) && x.offset < back.offset; };
+        if (std::ranges::any_of(ins, [&](const auto& x) { return inside(x) && x.target >= 0; })) continue;
+        int dots = 0, fmas = 0, stores = 0, broadcasts = 0, hints = 0, mul = 0, frame = 0;
+        std::map<int,int64_t> steps;
+        std::set<int> accum;
+        std::set<int64_t> a, b;
+        int ar = -1, br = -1;
+        // Track each loaded vector separately across register reuse. A
+        // 4-query score/update loop consumes each K/V load in four FMAs.
+        std::map<int,size_t> live;
+        std::vector<int> uses;
+        for (const auto& x : ins) if (inside(x)) {
+            frame += x.mem && x.m.base == 4 && x.op != 0x8d;
+            mul += x.op == 0x69 || x.op == 0x6b || (x.two_byte && x.op2 == 0xaf) || (x.op == 0xf7 && x.digit == 5);
+            hints += hint(x);
+            if ((x.op == 0x81 || x.op == 0x83) && x.digit == 0) steps[x.rm] = x.imm;
+            if (opcode(x,1,1,0xf5)) ++dots;
+            if (dense::broadcast(x)) {
+                ++broadcasts;
+                ar = x.m.base;
+                a.insert(x.m.disp);
+            }
+            if (!x.vex || !x.L) continue;
+            if (x.mem && (opcode(x,1,0,0x11) || opcode(x,1,0,0x29))) { ++stores; continue; }
+            if (!x.W && (opcode(x,2,1,0xb8) || opcode(x,2,1,0xa8) || opcode(x,2,1,0x98))) {
+                ++fmas;
+                accum.insert(x.reg);
+                // The addend of 231, 213 and 132 is respectively the
+                // destination, r/m and vvvv. Count the other two operands.
+                const int lhs = x.opc == 0xb8 ? x.vvvv : x.reg;
+                const int rhs = x.opc == 0xa8 ? x.vvvv : x.rm;
+                for (int r : {lhs,rhs}) if (live.contains(r)) ++uses[live.at(r)];
+            }
+            live.erase(x.reg);
+            if (x.mem && (opcode(x,1,0,0x10) || opcode(x,1,0,0x28))) {
+                br = x.m.base;
+                b.insert(x.m.disp);
+                live[x.reg] = uses.size();
+                uses.push_back(0);
+            }
+        }
+        max_dots = std::max(max_dots, dots);
+        if (quant && dots) {
+            covered += dots;
+            stack += frame;
+        }
+        if (gemm && fmas == 48) {
+            ++rounds;
+            test(accum.size() == 12 && broadcasts == 24 && a.size() == 24 && b.size() == 8 &&
+                 steps[ar] == 96 && steps[br] == 256, "48 FMAs, 24 memory broadcasts and 96/256 B cursor advances");
+            test(hints >= 2, "A and B prefetcht0 in K loop");
+            test(!mul && !frame, std::format("K loop imul={} GPR/vector stack accesses={}", mul, frame));
+        }
+        if (flash && fmas >= 8) {
+            // Ignore loads of O (the initial addend, never a multiplier).
+            int reuse = 0;
+            for (int count : uses) if (count) reuse = reuse ? std::min(reuse,count) : count;
+            auto& best = stores ? value : score;
+            best = std::max(best,reuse);
+        }
+    }
+    if (gemm) {
+        test(rounds == 1, "one straight-line unroll(4) K loop");
+        test(std::ranges::count_if(ins, hint) >= 8, "panel and six output row prefetches");
+    }
+    if (quant) {
+        test(max_dots >= 8 && covered == std::ranges::count_if(ins, [](const auto& x) { return opcode(x,1,1,0xf5); }),
+             "all dot products in inspected K loops, including 4x2");
+        test(!stack, std::format("zero K-loop stack accesses, found {}", stack));
+    }
+    if (unit == "q8_gemv_f32") test(max_dots >= 16, "two blocks of four rows with two signed half-block dots each");
+    if (flash) {
+        test(score >= 2 && value >= 2, "tiled score and update loops");
+        test(score >= 4 && value >= 4, std::format("four-query K/V reuse required, observed {}/{} FMAs per load", score, value));
+    }
+}
+
+template<class Expect>
+void literals(Expect expect) {
+    // Exercise fixed-width dynamic indices on both sides of each bound,
+    // with a nonzero table offset and a wrapping address if unchecked.
+    uint8_t byte = 0;
+    for (unsigned w : {1u,2u,4u,8u}) {
+        const auto ir = s2::indexed(w);
+        const OpUnit op(ir);
+        const U count = 16/w;
+        for (U i : {U(0),count-1,count,count+1,UINT64_MAX})
+            generic25(ir, op.unit, {GA::u64(1),GA::region(&byte,1),GA::u64(i),GA::u64(0)});
+    }
+    // Force both non-immediate address formation and a non-immediate
+    // length comparison. The bytes past T are from a different table.
+    const std::string tables = "@const bytes Pad = hex(" + std::string(8192,'0') +
+        ")\n@const bytes T = hex(" + std::string(8192,'a') + "7f)\n@const bytes End = hex(ff)\n";
+    for (const std::string index : {"x","4096","4097"}) {
+        const auto ir = parse(tables + format_jots(scalar_ir("u64","u64","u64",
+            "%v:u8 = const.load<u8>(T, " + index + ")\n  %r:u64 = cast.zext<u64>(%v)")));
+        const auto arm = require(compile_arm64_unit(ir));
+        const auto cert = certified25(arm, ir);
+        using A = Arm64Arg;
+        for (U i : {4095,4096,4097,4104}) {
+            const auto run = run_arm64_unit(arm, cert, {A::u64(1),A::region({0}),A::u64(i),A::u64(0)});
+            const U at = index == "x" ? i : std::stoull(index);
+            expect(run && run->x0 == (at < 4096 ? 0xaa : at == 4096 ? 0x7f : 0),
+                   std::format("3.5 ARM64 large table index {} x={}", index, i).c_str());
+        }
+    }
+    constexpr uint32_t ret = 0xd65f03c0u, adr = 0x10000061u, load = 0xb9400020u;
+    Arm64VerifyPolicy policy;
+    policy.pool_offset = 12;
+    policy.pool_size = 4;
+    // adr x1,+12 ; ldr w0,[x1] ; ret ; .word <not an instruction>
+    const auto verify = [&](uint32_t addr, uint32_t op, uint32_t last = 0xd65f03c0u) {
+        const uint32_t words[]{addr,op,last,0xd4000001u};
+        return verify_arm64_machine_code(arm_bytes(words,4), {}, policy);
+    };
+    const auto rejected = [](const auto& c, std::string_view reason) {
+        return !c.verified && std::ranges::any_of(c.diagnostics, [&](const auto& d) { return d.code == reason; });
+    };
+    auto good = verify(adr,load);
+    expect(good.verified && good.inst_count == 3 && good.listing.size() == 4 && good.listing.back().mnemonic.starts_with(".word") &&
+           arm64_certificate_intact(good), "3.5 ARM64 pool data excluded from instruction stream");
+    good.pool_offset -= 4;
+    expect(!arm64_certificate_intact(good), "3.5 ARM64 pool start bound by digest");
+    good = verify(adr,load);
+    ++good.pool_size;
+    expect(!arm64_certificate_intact(good), "3.5 ARM64 pool length bound by digest");
+    auto legacy = verify_arm64_machine_code(arm_bytes(&ret,1));
+    expect(legacy.verified && !legacy.extended && arm64_certificate_intact(legacy), "3.5 ARM64 leaf control");
+    legacy.pool_size = 4;
+    expect(!arm64_certificate_intact(legacy), "3.5 ARM64 legacy certificate must reject injected pool metadata");
+    for (uint32_t bad : {0x10000041u,0x10000081u,0x90000061u,0x58000061u,0x1000007fu})
+        expect(rejected(verify(bad,load),"abi.pc_relative"), std::format("3.5 ARM64 rejects PC-relative word {:#x}", bad).c_str());
+    expect(rejected(verify(adr+17,load),"abi.platform_reg"), "3.5 ARM64 no ADR into x18");
+    expect(rejected(verify(adr,0x14000002u),"cfi.branch_out_of_bounds"), "3.5 ARM64 no branch to pool");
+    expect(rejected(verify(adr,load,0xd503201fu),"abi.no_ret"), "3.5 ARM64 no fallthrough to pool");
+    policy.pool_size = 8;
+    expect(rejected(verify(adr,load),"abi.pool"), "3.5 ARM64 pool extends beyond image");
+    policy.pool_offset = 11;
+    policy.pool_size = 5;
+    expect(rejected(verify(adr,load),"abi.pool"), "3.5 ARM64 misaligned pool");
+    policy.pool_offset = 12;
+    // Supply storage for the final word, but expose only its first three
+    // bytes. A rejected image must never list a word beyond the input.
+    policy.pool_size = 3;
+    const uint32_t words[]{adr,load,ret,0x76543210u};
+    const auto storage = arm_bytes(words,4);
+    const auto short_code = View(storage).first(15);
+    const auto truncated = verify_arm64_machine_code(short_code, {}, policy);
+    expect(!truncated.verified && std::ranges::all_of(truncated.listing, [&](const auto& d) {
+        return d.offset + 4 <= short_code.size();
+    }), "3.5 ARM64 truncated pool must not read or list a partial word");
+    policy.pool_size = 4;
+    policy.spans.push_back({"entry",0,16,false,0});
+    expect(rejected(verify(adr,load),"abi.span"), "3.5 ARM64 span includes pool data");
+}
+}  // namespace phase35
+
+void test_phase_3_5_perf_and_low_memory(const fs::path& dir, const StdlibKernels& lib) {
+    // S3 verifies the compiler uncached, S5 checks its two self-verdicts.
+    s5::Metrics self{};
+    const auto compiler = s5::verdict(dir, s3::source, &self);
+    s1::run(dir / s3::compiler, {s3::source,"--verify"}, 0, compiler);
+    check(self.functions <= 511 && self.depth <= 16 && self.stack <= 4096, compiler);
+    size_t stack = 0;
+    uintmax_t dll = 0, so = 0;
+#ifndef _WIN32
+    const long self_rss = phase35::resident(dir, s3::source, compiler);
+    long peak = 0;
+    check(self_rss > 0 && self_rss < 6144, std::format("jotc self-verify peak RSS {} KiB", self_rss));
+#endif
+    for (const std::string unit : phase35::kernels) {
+        const auto input = unit + ".jots";
+        const auto ir = parse(file25(dir / input));
+        const auto ic = verify_ir(ir);
+        const auto obj = require(compile_unit(ir));
+        const auto cert = certify_unit(ir, obj.code);
+        check(ic.ok && !ic.contract.granted_caps && cert.verified && certificate_intact(cert) &&
+              cert.frame_bytes <= 640, unit + " pure certified Stage 0 frame");
+        s5::Metrics m{};
+        const auto verdict = s5::verdict(dir, input, &m);
+        s1::run(dir / s3::compiler, {input,"--verify"}, 0, verdict);
+        check(m.stack <= 640 && verdict.contains("ir_root=" + to_hex(cert.sha256_ir)), verdict);
+        stack = std::max(stack,m.stack);
+        dll = std::max(dll,fs::file_size(dir / (unit+".dll")));
+        so = std::max(so,fs::file_size(dir / (unit+".so")));
+        check(dll <= 8192 && so <= 16384, unit + " library size budget");
+#ifndef _WIN32
+        const long rss = phase35::resident(dir, input, verdict);
+        check(rss > 0 && rss < 4096, std::format("{} peak RSS {} KiB", unit, rss));
+        peak = std::max(peak,rss);
+#endif
+        // All eleven have emulator parity cases in 37-39. Re-certify the
+        // current kernel (the example and kernel CSR share a basename).
+        certified25(require(compile_arm64_unit(ir)), ir);
+        const auto exe = require(ExecutableUnit::load(obj.code, cert, obj.abi, ic.contract.min_align));
+        const Library25 native(dir / (unit + s4::suffix));
+        phase35::numeric(unit, {native,"jot_"+unit,exe}, ir);
+    }
+    const auto [rc, report] = review_cli_json(dir, L"jot.exe verify --no-cache str_utf8_search.jots");
+    check(!rc && report.contains("RESULT: VERIFIED") && report.contains("JOT-HYBRID/8 ") &&
+          report.contains(to_hex(lib.unit(StdlibId::Str).merkle)), "uncached UTF-8 certificate and IR root");
+    phase35::strings(dir, lib);
+    std::printf("[3.5] jotc %zu functions, depth %zu, stack %zu B. Kernel maxima: stack %zu B, DLL %ju B, SO %ju B\n",
+                self.functions,self.depth,self.stack,stack,dll,so);
+#ifndef _WIN32
+    std::printf("[3.5] jotc2 --verify peak RSS: kernels %ld KiB, self %ld KiB\n", peak, self_rss);
+#endif
+}
+
+template<class Expect>
+void review_phase_3_5(const fs::path& dir, Expect expect) {
+    phase35::literals(expect);
+    for (const std::string unit : {"gemm_f32","q8_gemm_f32","q8_gemv_f32","flash_attn_tile_f32"}) {
+        const auto ir = parse(file25(dir / (unit+".jots")));
+        const auto obj = require(compile_unit(ir));
+        const auto cert = certify_unit(ir, obj.code);
+        phase35::inspect(require(hv::recover_operands(obj.code,cert.listing)),unit,"Stage 0",expect);
+        for (bool win : {true,false}) phase35::inspect(s5::instructions(dir,unit,win),unit,win ? "DLL" : "SO",expect);
+    }
+    const auto pool = build_const_pool(parse(file25(dir / "str_utf8_search.jots"))).value();
+    expect(pool && pool->tables.size() == 2 && pool->tables[0].size == 256 && pool->tables[1].size <= 108,
+           "3.5 compact UTF-8 byte classes and transitions within 364 bytes");
+}
+
 bool review_checks(const Example& dot, const Example& filter, std::span<const Example> lowerings, const WaveSuite& w,
                    const GemmFixture& gemm, const SiliconPhysicsProfile& profile, const AotFixture& nt, const Phase21& phase21,
                    const Phase22& phase22, const StdlibKernels& phase23, const Phase24& phase24, const s1::Examples& standalone,
@@ -10835,6 +11223,10 @@ bool review_checks(const Example& dot, const Example& filter, std::span<const Ex
     review_phase_3_3(bootstrap_dir, expect);
     const unsigned failed_33 = failures - failed_before_33;
     std::printf("[review] Phase 3.3: %u passed, %u failed\n", checks - before_33 - failed_33, failed_33);
+    const unsigned before_35 = checks, failed_before_35 = failures;
+    review_phase_3_5(bootstrap_dir, expect);
+    const unsigned failed_35 = failures - failed_before_35;
+    std::printf("[review] Phase 3.5: %u passed, %u failed\n", checks - before_35 - failed_35, failed_35);
     std::printf("[review] total: %u passed, %u failed\n", checks - failures, failures);
     return failures == 0;
 }
@@ -10868,44 +11260,44 @@ int main(int argc, char** argv) {
         test_codec(dot);
         for (const Example& f : filters) test_codec(f);
         test_bad_binary();
-        std::puts("[1/39] PASS  IR codec, Merkle roots, SHA-256 and 4096 guarded decoder inputs");
+        std::puts("[1/40] PASS  IR codec, Merkle roots, SHA-256 and 4096 guarded decoder inputs");
         test_bad_code();
         test_decoder_buffers();
         const ExecutableUnit dot_unit = test_unit(dot);
         std::vector<ExecutableUnit> filter_units;
         for (const Example& f : filters) filter_units.push_back(test_unit(f));
-        std::puts("[2/39] PASS  validators, certificates, RX mappings and 8192 guarded decoder inputs (4 filter lowerings)");
+        std::puts("[2/40] PASS  validators, certificates, RX mappings and 8192 guarded decoder inputs (4 filter lowerings)");
         for (const auto& u : filter_units) test_guard_pages(Kernels{dot_unit, u});
-        std::puts("[3/39] PASS  PAGE_NOACCESS, canaries, 510 vector and tail masks, FFI gates");
+        std::puts("[3/40] PASS  PAGE_NOACCESS, canaries, 510 vector and tail masks, FFI gates");
         for (const auto& u : filter_units) test_ieee(Kernels{dot_unit, u});
-        std::puts("[4/39] PASS  IEEE-754, condition-scaled dot bounds and bit-exact stable filtering");
+        std::puts("[4/40] PASS  IEEE-754, condition-scaled dot bounds and bit-exact stable filtering");
         for (const auto& u : filter_units) test_abi(Kernels{dot_unit, u});
-        std::puts("[5/39] PASS  Win64 nonvolatile registers and MXCSR (every AOT regime entry)");
+        std::puts("[5/40] PASS  Win64 nonvolatile registers and MXCSR (every AOT regime entry)");
         static constexpr const char* kNames[] = {"aot_default", "v01", "c1", "a1"};
         for (size_t i = 0; i < filter_units.size(); ++i) test_regime_boundaries(filter_units[i], kNames[i]);
-        std::puts("[6/39] PASS  AOT regime boundaries: 15 N x out%64 in {0,32} x 6 selectivity patterns, PAGE_NOACCESS");
+        std::puts("[6/40] PASS  AOT regime boundaries: 15 N x out%64 in {0,32} x 6 selectivity patterns, PAGE_NOACCESS");
         test_vsib();
         const WaveSuite wave;
-        std::puts("[7/39] PASS  VSIB, four @wave examples, TCB, hybrid verification and RX loading");
+        std::puts("[7/40] PASS  VSIB, four @wave examples, TCB, hybrid verification and RX loading");
         test_wave_dense(wave);
-        std::puts("[8/39] PASS  dense @wave kernels, guard pages, IEEE-754, FFI, Win64 registers and MXCSR");
+        std::puts("[8/40] PASS  dense @wave kernels, guard pages, IEEE-754, FFI, Win64 registers and MXCSR");
         test_spmv(wave.spmv.unit);
-        std::puts("[9/39] PASS  sealed CSR, guarded SpMV rows 0..35, accuracy, immutability and ABI");
+        std::puts("[9/40] PASS  sealed CSR, guarded SpMV rows 0..35, accuracy, immutability and ABI");
         test_sat_bv();
         test_hybrid_rejections(wave);
-        std::puts("[10/39] PASS  SAT models, pigeonholes, BV proofs and counterexamples, Tier 1/2/3 rejections");
+        std::puts("[10/40] PASS  SAT models, pigeonholes, BV proofs and counterexamples, Tier 1/2/3 rejections");
         test_cache(wave);
-        std::puts("[11/39] PASS  proof cache reload, corruption recovery and LRU quota");
+        std::puts("[11/40] PASS  proof cache reload, corruption recovery and LRU quota");
         const GemmFixture gemm;
         test_frame_grammar();
         test_frame_binding(gemm);
         test_probe_abi();
-        std::puts("[12/39] PASS  abi.spill_frame, certificate and cache binding, three Win64 probe ABIs");
+        std::puts("[12/40] PASS  abi.spill_frame, certificate and cache binding, three Win64 probe ABIs");
         check_gemm_grid(gemm.unit);
         test_gemm_gates(gemm.unit);
         test_gemm_hybrid(gemm);
         const auto profile = test_silicon(gemm);
-        std::puts("[13/39] PASS  guarded GEMM, hybrid mutations, silicon probes and superopt winner");
+        std::puts("[13/40] PASS  guarded GEMM, hybrid mutations, silicon probes and superopt winner");
         const AotFixture nt;
         test_nt_exits();
         test_nt_axpy(nt.unit);
@@ -10916,74 +11308,76 @@ int main(int argc, char** argv) {
             test_mt_gemm(*pool, gemm.unit);
             test_mt_spmv(*pool, wave.spmv.unit);
         }
-        std::puts("[14/39] PASS  AOT NT exits, cache v4, guarded AXPY, SPSC, P-cores, GEMM and CSR partitions");
+        std::puts("[14/40] PASS  AOT NT exits, cache v4, guarded AXPY, SPSC, P-cores, GEMM and CSR partitions");
         test_arm_rejections();
         for (const auto* w : {&wave.axpy, &wave.clamp, &wave.dot, &wave.spmv})
             test_arm_unit(w->input, w->unit, dot.ir);
         test_arm_unit(dot, dot_unit, dot.ir);
         test_arm_unit(nt.input, nt.unit, dot.ir);
-        std::puts("[15/39] PASS  ARM64 TCB, AAPCS64, emulator guards and six native cross-ISA comparisons");
+        std::puts("[15/40] PASS  ARM64 TCB, AAPCS64, emulator guards and six native cross-ISA comparisons");
         for (const auto* e : {&dot, &wave.dot.input, &wave.spmv.input, &nt.input, &gemm.input}) test_projection(*e);
-        std::puts("[16/39] PASS  projector, three architectures, text, Markdown, JSON and unavailable GEMM");
+        std::puts("[16/40] PASS  projector, three architectures, text, Markdown, JSON and unavailable GEMM");
         const Phase21 p;
         test_types21(p.hash.input, p.dot.input);
         test_decoder21();
         test_gate21(p);
-        std::puts("[17/39] PASS  Phase 2.1 type layouts, decoder widths, division hazards and generic FFI ingress");
+        std::puts("[17/40] PASS  Phase 2.1 type layouts, decoder widths, division hazards and generic FFI ingress");
         test_examples21(p);
         test_ops21();
-        std::puts("[18/39] PASS  Phase 2.1 generic examples, cache, guard pages, numerical bounds and ABI");
+        std::puts("[18/40] PASS  Phase 2.1 generic examples, cache, guard pages, numerical bounds and ABI");
         test_projection21(p);
-        std::puts("[19/39] PASS  Phase 2.1 typed projections, JSON CLI and ARM64 unavailable reporting");
+        std::puts("[19/40] PASS  Phase 2.1 typed projections, JSON CLI and ARM64 unavailable reporting");
         const Phase22 q;
         test_contracts22(q);
-        std::puts("[20/39] PASS  Phase 2.2 IR, guarded division, call graphs, JOT-CERT/5 and JOT-CACHE/5");
+        std::puts("[20/40] PASS  Phase 2.2 IR, guarded division, call graphs, JOT-CERT/5 and JOT-CACHE/5");
         test_native22(q);
         test_ops22();
-        std::puts("[21/39] PASS  Phase 2.2 native control flow, checked arithmetic, spills, helpers and Win64 ABI");
+        std::puts("[21/40] PASS  Phase 2.2 native control flow, checked arithmetic, spills, helpers and Win64 ABI");
         test_hybrid22(q);
         test_projection22(q);
         const auto bench = test_bench22(q);
-        std::puts("[22/39] PASS  JOT-HYBRID/7 mutations, Phase 2.2 projections and benchmark JSON");
+        std::puts("[22/40] PASS  JOT-HYBRID/7 mutations, Phase 2.2 projections and benchmark JSON");
         const auto lib = require(StdlibKernels::build(std::filesystem::path(__FILE__).parent_path().parent_path() / "stdlib"));
         test_arena23(lib);
-        std::puts("[23/39] PASS  VA guards, growth, scope reclamation, contract authentication and FFI gates");
+        std::puts("[23/40] PASS  VA guards, growth, scope reclamation, contract authentication and FFI gates");
         test_native23(lib);
-        std::puts("[24/39] PASS  five certified RX stdlib containers, native edge cases and Win64 ABI");
+        std::puts("[24/40] PASS  five certified RX stdlib containers, native edge cases and Win64 ABI");
         test_audit23(lib, bench);
-        std::puts("[25/39] PASS  JOT-HYBRID/7 container mutations, audit projections and benchmark JSON");
+        std::puts("[25/40] PASS  JOT-HYBRID/7 container mutations, audit projections and benchmark JSON");
         const Phase24 caps;
         test_contract24(caps);
-        std::puts("[26/39] PASS  capability grants, sealed gates, JOT-CERT/6, JOT-CACHE/6, quotas and watchdog");
+        std::puts("[26/40] PASS  capability grants, sealed gates, JOT-CERT/6, JOT-CACHE/6, quotas and watchdog");
         test_native24(caps);
-        std::puts("[27/39] PASS  supervised WaveGeneric I/O, Newton cancellation and Win64 ABI");
+        std::puts("[27/40] PASS  supervised WaveGeneric I/O, Newton cancellation and Win64 ABI");
         test_audit24(caps, bench);
-        std::puts("[28/39] PASS  JOT-HYBRID/8 mutations, capability audit, jot run and benchmark JSON");
+        std::puts("[28/40] PASS  JOT-HYBRID/8 mutations, capability audit, jot run and benchmark JSON");
         test_aot25(p, q, lib, caps);
-        std::puts("[29/39] PASS  deterministic COFF/PE, ELF64, C/Rust bindings and five live native libraries");
+        std::puts("[29/40] PASS  deterministic COFF/PE, ELF64, C/Rust bindings and five live native libraries");
         test_arm25(dot, dot_unit, wave, nt, p, q, lib, caps);
-        std::puts("[30/39] PASS  20 ARM64 certificates, AAPCS64, emulator parity, frame and call rejections");
+        std::puts("[30/40] PASS  20 ARM64 certificates, AAPCS64, emulator parity, frame and call rejections");
         test_cli25(p, q, lib, caps, gemm, bench);
-        std::puts("[31/39] PASS  jot build, live ARM64 views and Phase 2.5 benchmark JSON");
+        std::puts("[31/40] PASS  jot build, live ARM64 views and Phase 2.5 benchmark JSON");
         const s1::Examples standalone;
         suite_phase_s1_standalone_executables(standalone, p, wave, bench);
-        std::puts("[32/39] PASS  standalone PE32+ and ELF64, gate sealing, CLI contracts and native child processes");
+        std::puts("[32/40] PASS  standalone PE32+ and ELF64, gate sealing, CLI contracts and native child processes");
         const s1::Entry table(s2::table_program());
         suite_phase_s2_self_hosting_extensions(table, bench);
-        std::puts("[33/39] PASS  imports, constant tables, six AOT formats, supervised and standalone CLI, 1024 spans");
+        std::puts("[33/40] PASS  imports, constant tables, six AOT formats, supervised and standalone CLI, 1024 spans");
         const TempCache bootstrap;
         suite_phase_s3_self_hosted_bootstrap(bootstrap.path, bench);
-        std::puts("[34/39] PASS  self-hosted compiler, three-stage bootstrap, PE/ELF provenance and CLI parity");
+        std::puts("[34/40] PASS  self-hosted compiler, three-stage bootstrap, PE/ELF provenance and CLI parity");
         suite_phase_s4a_optimizing_stage1(bootstrap.path, dot_unit, wave, p, q, lib);
-        std::puts("[35/39] PASS  optimizing stage1, 13 PE/ELF library pairs, native ABI and Stage 0 parity");
+        std::puts("[35/40] PASS  optimizing stage1, 13 PE/ELF library pairs, native ABI and Stage 0 parity");
         suite_phase_s5_self_cert_and_codegen(bootstrap.path, wave, lib);
-        std::puts("[36/39] PASS  JOT-S1-CERT/1, self-verification, guarded append, FMA cursors, hash map and UTF-8");
+        std::puts("[36/40] PASS  JOT-S1-CERT/1, self-verification, guarded append, FMA cursors, hash map and UTF-8");
         test_phase_3_1_dense_linalg_streaming(bootstrap.path);
-        std::puts("[37/39] PASS  certified GEMM, GEMV and non-temporal triad, native and ARM64 parity");
+        std::puts("[37/40] PASS  certified GEMM, GEMV and non-temporal triad, native and ARM64 parity");
         test_phase_3_2_sparse_fft_stencil(bootstrap.path);
-        std::puts("[38/39] PASS  sealed SpMV, radix-4 FFT and heat stencil, Stage 0, Stage 1 and ARM64 parity");
+        std::puts("[38/40] PASS  sealed SpMV, radix-4 FFT and heat stencil, Stage 0, Stage 1 and ARM64 parity");
         test_phase_3_3_ai_inference_kernels(bootstrap.path);
-        std::puts("[39/39] PASS  Q8 GEMV/GEMM, RMSNorm, softmax, online attention and fexp.fast on both stages and ARM64");
+        std::puts("[39/40] PASS  Q8 GEMV/GEMM, RMSNorm, softmax, online attention and fexp.fast on both stages and ARM64");
+        test_phase_3_5_perf_and_low_memory(bootstrap.path, lib);
+        std::puts("[40/40] PASS  Phase 3.5 numerical grids, long UTF-8, ARM64 parity and memory budgets");
         if (review && !review_checks(dot, filter, filters, wave, gemm, profile, nt, p, q, lib, caps, standalone, table, bench, bootstrap.path)) return 1;
         return 0;
     } catch (const std::exception& e) {
