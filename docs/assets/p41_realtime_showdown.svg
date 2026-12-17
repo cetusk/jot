@@ -1,0 +1,107 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 640" width="1120" height="640">
+  <defs>
+    <style>
+      .bg { fill: #0d1117; }
+      .card { fill: #161b22; stroke: #30363d; stroke-width: 1.2; rx: 10; }
+      .title { fill: #f0f6fc; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; font-size: 20px; font-weight: 700; }
+      .sub { fill: #8b949e; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; font-size: 12.5px; }
+      .sec { fill: #f0f6fc; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; font-size: 15px; font-weight: 700; }
+      .lbl { fill: #c9d1d9; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; font-size: 12.5px; font-weight: 600; }
+      .lbl-sub { fill: #8b949e; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; font-size: 10.5px; }
+      .mono { fill: #e6edf3; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; font-weight: 600; }
+      .kpi-lbl { fill: #8b949e; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; font-size: 11px; font-weight: 600; }
+      .kpi-val { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 22px; font-weight: 700; }
+      .track { fill: #21262d; rx: 4; }
+      .bar-green { fill: #3fb950; rx: 4; }
+      .bar-blue { fill: #388bfd; rx: 4; }
+      .bar-amber { fill: #d29922; rx: 4; }
+      .bar-purple { fill: #a371f7; rx: 4; }
+    </style>
+  </defs>
+
+  <rect class="bg" x="0" y="0" width="1120" height="640"/>
+  <text class="title" x="28" y="38">jot Phase 4.0 + 4.1 — Hard Real-Time (Static WCET) &amp; 2,047-Function Scale Showdown</text>
+  <text class="sub" x="28" y="60">Google Colab Intel Xeon @ 2.20GHz · Zero C++ Stage 1 jotc3 (233.9 KB · 509 fns · JOT-S1-CERT/1 + Static WCET) · 41/41 suites · 1,034/1,034 checks PASS</text>
+
+  <!-- KPI Strip -->
+  <rect class="card" x="28" y="76" width="252" height="84"/>
+  <text class="kpi-lbl" x="44" y="99">4 kHz HARD RT PACED LOOP</text>
+  <text class="kpi-val" x="44" y="128" fill="#3fb950">0 / 1,000 misses</text>
+  <text class="lbl-sub" x="44" y="148">work p50: 8.7 µs · wake jitter p50: 101 ns</text>
+
+  <rect class="card" x="296" y="76" width="252" height="84"/>
+  <text class="kpi-lbl" x="312" y="99">2,047-FUNCTION SCALE</text>
+  <text class="kpi-val" x="312" y="128" fill="#a371f7">1,024 KiB RSS</text>
+  <text class="lbl-sub" x="312" y="148">18,546 insts verified in 61 ms (1.00 MiB)</text>
+
+  <rect class="card" x="564" y="76" width="252" height="84"/>
+  <text class="kpi-lbl" x="580" y="99">RT KERNEL PEAK RSS</text>
+  <text class="kpi-val" x="580" y="128" fill="#58a6ff">384 KiB</text>
+  <text class="lbl-sub" x="580" y="148">87×–342× less RAM · 9 ms build (3 kernels)</text>
+
+  <rect class="card" x="832" y="76" width="260" height="84"/>
+  <text class="kpi-lbl" x="848" y="99">RT PID 4096ch (5,000 FRAMES)</text>
+  <text class="kpi-val" x="848" y="128" fill="#d29922">2.46 µs (#1)</text>
+  <text class="lbl-sub" x="848" y="148">Beats Clang (2.66), GCC (2.71) &amp; Rust (3.49)</text>
+
+  <!-- Left Panel: 5,000-Frame Latency -->
+  <rect class="card" x="28" y="178" width="536" height="436"/>
+  <text class="sec" x="48" y="208">1. 5,000-Frame Real-Time Kernel Latency (p50 µs, Lower = Better)</text>
+  <text class="sub" x="48" y="226">All 3 jotc3 kernels: 8,952 B .so · 0 B heap · 0 YMM spills · static WCET proven</text>
+
+  <!-- PID -->
+  <text class="lbl" x="48" y="262">rt_pid_control (4096 ch · WCET 49,169 / 60K cyc)</text>
+  <text class="lbl-sub" x="48" y="282">jotc3</text><rect class="track" x="108" y="271" width="320" height="14"/><rect class="bar-green" x="108" y="271" width="211" height="14"/><text class="mono" x="544" y="282" text-anchor="end" fill="#3fb950">2.46 µs (#1)</text>
+  <text class="lbl-sub" x="48" y="301">Clang</text><rect class="track" x="108" y="290" width="320" height="14"/><rect class="bar-blue" x="108" y="290" width="228" height="14"/><text class="mono" x="544" y="301" text-anchor="end">2.66 µs</text>
+  <text class="lbl-sub" x="48" y="320">GCC</text><rect class="track" x="108" y="309" width="320" height="14"/><rect class="bar-amber" x="108" y="309" width="233" height="14"/><text class="mono" x="544" y="320" text-anchor="end">2.71 µs</text>
+  <text class="lbl-sub" x="48" y="339">Rust</text><rect class="track" x="108" y="328" width="320" height="14"/><rect class="bar-purple" x="108" y="328" width="300" height="14"/><text class="mono" x="544" y="339" text-anchor="end">3.49 µs</text>
+
+  <!-- Rigid -->
+  <text class="lbl" x="48" y="378">rt_rigid_step (65,536 bodies · Branchless · WCET 1.20M / 1.5M)</text>
+  <text class="lbl-sub" x="48" y="398">jotc3</text><rect class="track" x="108" y="387" width="320" height="14"/><rect class="bar-green" x="108" y="387" width="195" height="14"/><text class="mono" x="544" y="398" text-anchor="end" fill="#3fb950">58.2 µs (1.54× Rs)</text>
+  <text class="lbl-sub" x="48" y="417">Clang</text><rect class="track" x="108" y="406" width="320" height="14"/><rect class="bar-blue" x="108" y="406" width="192" height="14"/><text class="mono" x="544" y="417" text-anchor="end">57.3 µs</text>
+  <text class="lbl-sub" x="48" y="436">GCC</text><rect class="track" x="108" y="425" width="320" height="14"/><rect class="bar-amber" x="108" y="425" width="164" height="14"/><text class="mono" x="544" y="436" text-anchor="end">48.9 µs</text>
+  <text class="lbl-sub" x="48" y="455">Rust</text><rect class="track" x="108" y="444" width="320" height="14"/><rect class="bar-purple" x="108" y="444" width="300" height="14"/><text class="mono" x="544" y="455" text-anchor="end">89.5 µs</text>
+
+  <!-- Biquad -->
+  <text class="lbl" x="48" y="494">rt_audio_biquad (4096 samples · 2-Stage EQ · WCET 455K / 600K)</text>
+  <text class="lbl-sub" x="48" y="514">jotc3</text><rect class="track" x="108" y="503" width="320" height="14"/><rect class="bar-green" x="108" y="503" width="227" height="14"/><text class="mono" x="544" y="514" text-anchor="end" fill="#3fb950">18.8 µs (1.32× GCC)</text>
+  <text class="lbl-sub" x="48" y="533">Clang</text><rect class="track" x="108" y="522" width="320" height="14"/><rect class="bar-blue" x="108" y="522" width="202" height="14"/><text class="mono" x="544" y="533" text-anchor="end">16.7 µs</text>
+  <text class="lbl-sub" x="48" y="552">GCC</text><rect class="track" x="108" y="541" width="320" height="14"/><rect class="bar-amber" x="108" y="541" width="300" height="14"/><text class="mono" x="544" y="552" text-anchor="end">24.9 µs</text>
+  <text class="lbl-sub" x="48" y="571">Rust</text><rect class="track" x="108" y="560" width="320" height="14"/><rect class="bar-purple" x="108" y="560" width="296" height="14"/><text class="mono" x="544" y="571" text-anchor="end">24.5 µs</text>
+
+  <!-- Right Panel: Peak RSS & Build Speed -->
+  <rect class="card" x="580" y="178" width="512" height="436"/>
+  <text class="sec" x="600" y="208">2. Compiler Peak RSS (Log₁₀ KiB) &amp; Build Time</text>
+  <text class="sub" x="600" y="226">Measured via /usr/bin/time -f '%M' · Shorter = dramatically less RAM</text>
+
+  <text class="lbl" x="600" y="266">jotc3 · 3 RT kernels</text>
+  <text class="lbl-sub" x="600" y="281">Compile + WCET + CERT · 9 ms total</text>
+  <rect class="track" x="802" y="257" width="176" height="20"/><rect class="bar-green" x="802" y="257" width="25" height="20"/>
+  <text class="mono" x="1076" y="271" text-anchor="end" fill="#3fb950">384 KiB (1×)</text>
+
+  <text class="lbl" x="600" y="324">jotc3 · 2,047 functions</text>
+  <text class="lbl-sub" x="600" y="339">18,546 insts verified · 61 ms</text>
+  <rect class="track" x="802" y="315" width="176" height="20"/><rect class="bar-green" x="802" y="315" width="46" height="20"/>
+  <text class="mono" x="1076" y="329" text-anchor="end" fill="#3fb950">1,024 KiB (2.7×)</text>
+
+  <text class="lbl" x="600" y="382">jotc3 · self-compile</text>
+  <text class="lbl-sub" x="600" y="397">509 fns → 233.9 KB ELF · 147 ms</text>
+  <rect class="track" x="802" y="373" width="176" height="20"/><rect class="bar-green" x="802" y="373" width="50" height="20"/>
+  <text class="mono" x="1076" y="387" text-anchor="end" fill="#3fb950">1,152 KiB (3.0×)</text>
+
+  <text class="lbl" x="600" y="440">GCC 13.3 -O3</text>
+  <text class="lbl-sub" x="600" y="455">3 RT kernels · 176 ms (19.6× slower)</text>
+  <rect class="track" x="802" y="431" width="176" height="20"/><rect class="bar-amber" x="802" y="431" width="130" height="20"/>
+  <text class="mono" x="1076" y="445" text-anchor="end" fill="#d29922">32.6 MiB (87×)</text>
+
+  <text class="lbl" x="600" y="498">Clang 18.1 -O3</text>
+  <text class="lbl-sub" x="600" y="513">3 RT kernels · 126 ms (14.0× slower)</text>
+  <rect class="track" x="802" y="489" width="176" height="20"/><rect class="bar-blue" x="802" y="489" width="156" height="20"/>
+  <text class="mono" x="1076" y="503" text-anchor="end" fill="#58a6ff">98.0 MiB (261×)</text>
+
+  <text class="lbl" x="600" y="556">Rust 1.75 -O3</text>
+  <text class="lbl-sub" x="600" y="571">3 RT kernels · 467 ms (51.9× slower)</text>
+  <rect class="track" x="802" y="547" width="176" height="20"/><rect class="bar-purple" x="802" y="547" width="168" height="20"/>
+  <text class="mono" x="1076" y="561" text-anchor="end" fill="#a371f7">128.4 MiB (342×)</text>
+</svg>
