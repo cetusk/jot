@@ -287,11 +287,33 @@ Phase 4 の第 1 段階として、Stage 1 自己ホストコンパイラの関�
 
 ---
 
-## 11. 正直な残課題と Phase 4.2〜4.4 への展望
+## 11. Phase 4.2 — ゼロ CUDA SDK・PTX 直接合成 ＆ 実機 NVIDIA Tesla T4 対決
+
+Phase 4.2（仕様：[PHASE_4_2_SPEC.md](PHASE_4_2_SPEC.md)）では、**CUDA SDK・`nvcc`・LLVM に一切依存せず**、`.jots` `@wave` IR から直接 PTX 7.0+ を合成し、独立 GPU Minimal TCB（**`JOT-PTX-CERT/1`**）が **バリア一様性（発散デッドロック静的遮断）・32 バンク衝突フリー・シェアードメモリ境界・レジスタ型幅・非可約ループ遮断・GPU WCET・起動契約ハッシュ束縛** を検証し、動的 `libcuda.so.1` / `nvcuda.dll` ロードにより実機 NVIDIA GPU へ直接投入するバックエンドを確立しました。Windows MSVC / WSL GCC 13.3 双方で **42/42 スイート・1,100/1,100 レビュー検査全通過（警告 0）**、エミュレータ 41/41 ＆ 実機 CUDA 41/41 ビット完全一致を確認したうえで、Google Colab **NVIDIA Tesla T4（`sm_75`, 40 SMs）** 上で `nvcc 13.0 -O3` および PyTorch 2.14.1+cu130 と実測対決を行いました。
+
+![Phase 4.2 GPU PTX 直接合成 & NVIDIA Tesla T4 実機対決](assets/p42_gpu_showdown.svg)
+
+### 11.1 実機 NVIDIA Tesla T4（`sm_75`）カーネル性能比較（`jot` 検証済 PTX vs `nvcc 13.0 -O3` vs PyTorch CUDA）
+
+| GPU カーネル（すべて `JOT-PTX-CERT/1` 証明済） | **`jot` 検証済 PTX** | `nvcc 13.0 -O3` | PyTorch 2.14 CUDA | 勝敗・ハイライト |
+|---|---:|---:|---:|---|
+| **`gpu_rigid_step_f32`**（65,536 剛体・WCET 9,860 cyc） | **4.53 µs** | 4.51 µs | 371.51 µs | **PyTorch 比 82.0×！** `nvcc -O3` と完全同速（220,000 FPS） |
+| **`gpu_rigid_step_f32`**（**1,048,576 = 100 万剛体**） | **139.42 µs** | 139.47 µs | 635.67 µs | **総合 #1！PyTorch 比 4.56×**・100 万体を **7,170 FPS**（240 GB/s） |
+| **`triad_nt_f32`**（**同一 CPU `.jots` 自動 `--arch ptx`**・192 MiB） | **782.5 µs (257.3 GB/s)** | 783.3 µs | 844.4 µs | **総合 #1！** `nvcc`・PyTorch 双方撃破・CPU 比 **21.8×** |
+| **`gpu_reduce_sum_f32`**（16M `f32`・`shfl.sync.bfly`＋1-way） | **431.9 µs (156.0 GB/s)** | 437.0 µs | 255.2 µs | **`nvcc 13.0 -O3` 撃破（1.01×）**・WCET 1,864 cyc・1-way バンク |
+| **`gpu_gemm_f32`**（`1024³` / `2048³`・`16×17` パディングタイル） | **3.87 / 36.36 ms**<br>(555 / 473 GF/s) | 3.38 / 31.86 ms<br>(635 / 539 GF/s) | 0.69 / 4.15 ms<br>(cuBLAS) | 同一タイルアルゴリズムで **`nvcc` の 87.4%〜87.6%**（RTX 3070 Ti で **~1.1 TFLOP/s**） |
+| **`gpu_flash_attn_f32`**（`512²×64` / `1024²×64`・0 B スコア行列） | **257.2 / 770.5 µs**<br>(312 GF/s) | 149.5 / 529.7 µs<br>(`__expf` SFU) | 128.4 / 232.5 µs<br>(SDPA) | 決定的多項式 `fexp.fast`（fp64 誤差 `1.07e-7`）・1-way バンク（3070 Ti で **~600 GF/s**） |
+
+- **コンパイル速度 ＆ Peak RSS（5 カーネル → PTX・Colab 実測）**：`jot` **`19 ms`（Peak RSS `7.1 MiB`・全件 `JOT-PTX-CERT/1` 検証込み）** vs `nvcc 13.0 -O3` **`743 ms`（Peak RSS `93.6 MiB`）** — **`39.1×` 高速・`13.1×` 省メモリ**！
+- **CPU/GPU ハードリアルタイム協調ブリッジ（`GpuRtBridge<256 KiB>`）**：Tesla T4 上で 16,384 剛体 × 300 連続フレームを `RtTripleBuffer`＋非同期ストリームで実行し、**GPU ステップ＋リードバック中央値 `37.1 µs`（p99 `44.9 µs`）・第 300 フレームが CPU JIT × 300 とビット完全一致**。
+
+---
+
+## 12. 正直な残課題と Phase 4.3〜4.4 への展望
 
 ### 現時点で正直に残っている課題
-- **`rt_audio_biquad_f32` の漸化式 `ensures` 記号証明**：機械語 WCET・境界・ゼロアロケーション・数値精度（誤差 `1.1e-6`）は完全検証済みだが、IIR 漸化式自体の記号等価性は `jot verify` 上で明示的に `NOT PROVEN` と開示している（空白差で隠蔽されない構造的開示を実装済み）。
-- **Stage 1 `jotc` 自身の旧 511 関数ピン**：Phase 4.0 でコンパイラ自体の対応能力は 2,047 関数まで拡張完了したが、`jotc` 自身の関数数（現在 509）は旧 Suite 37/40 の 511 ピン内に収めている。Phase 4.2（GPU バックエンド）で `stage1/jotc` をさらに拡張する際、当該テストピンを 2,047 基準へ更新する。
+- **GPU GEMM / Reduction の高度タイリング余地**：`gpu_gemm_f32` は基本の `16×16` スレッドタイル（1 スレッド 1 出力）で `nvcc` 同一タイル比 88%・1-way バンク衝突フリーを達成しているが、cuBLAS 級の `64×64` / `128×128` レジスタタイリング＋`float4` ベクトルロード・Tensor Core（`mma.sync`）対応は今後の拡張余地。
+- **Stage 1 `jotc` からの直接マルチアーキ出力**：現在 ARM64 NEON と GPU PTX は Stage 0 に統合済み。次ステップの **Phase 4.3** で Stage 1 `stage1/jotc` 自身のバックエンドを分離し、自己ホスト `jotc` から ARM64 / RISC-V（および PTX）を直接出力できるようにする。
 
-### 次ステップ：Phase 4.2（GPU バックエンド合成）→ 4.3（マルチアーキ）→ 4.4（ゲームエンジン基盤）
-ハードリアルタイム核（4.1）と 2,047 関数スケール（4.0）が整った今、次は **Phase 4.2（GPU バックエンド：PTX 直接合成＋独立 GPU Minimal TCB 検証器＋CPU/GPU 協調トポロジ）** へ進みます！
+### 次ステップ：Phase 4.3（マルチアーキ Stage 1：ARM64 / RISC-V RVV）→ 4.4（ゲーム／物理エンジン基盤）
+ハードリアルタイム核（4.1）と GPU PTX バックエンド（4.2）という 2 大支柱が実機検証まで完結した今、次は **Phase 4.3（マルチアーキテクチャ Stage 1 展開）**、そして総仕上げの **Phase 4.4（大規模 SoA ECS・CPU＋GPU 協調リアルタイム物理・ゲームエンジン基盤）** へ進みます！
