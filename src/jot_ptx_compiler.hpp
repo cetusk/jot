@@ -979,11 +979,13 @@ private:
         return r;
     }
 
-    // fexp.fast under fp.mode(bounded_reassoc) (Phase 4.2.5): the SFU. x is clamped to [-87.33654, 88.72284] (the range of
-    // the IEEE sequence below: NaN -> the lower bound through max.f32, no Inf / underflow escapes), scaled by log2(e) and
-    // raised with ex2.approx.f32 (2 ulp on sm_75+). Only a bounded_reassoc unit may carry it (gpu.approx_requires_bounded_reassoc).
+    // fexp.fast under fp.mode(bounded_reassoc) (Phase 4.2.5): the SFU. x is clamped to [-87.33654, 88.72283] (NaN -> the
+    // lower bound through max.f32, no Inf / underflow escapes), scaled by log2(e) and raised with ex2.approx.f32 (2 ulp on
+    // sm_75+). The upper bound is one ulp below the 88.72284 of the IEEE sequence: 88.72284f * log2(e) rounds to 128.0f and
+    // 2^128 is +Inf in binary32, whereas 88.72283f * log2(e) = 127.999985f (0f42FFFFFE) gives the finite 3.40279e38.
+    // Only a bounded_reassoc unit may carry it (gpu.approx_requires_bounded_reassoc).
     int exp_sfu(int x) {
-        static constexpr uint32_t lo = 0xC2AEAC4Fu, hi = 0x42B17218u, log2e = 0x3FB8AA3Bu;
+        static constexpr uint32_t lo = 0xC2AEAC4Fu, hi = 0x42B17217u, log2e = 0x3FB8AA3Bu;
         const int cl = newv(RC::F), c = newv(RC::F), t = newv(RC::F), r = newv(RC::F);
         ins("max.f32", {V(cl), V(x), T(f32_hex(lo))}, true);
         ins("min.f32", {V(c), V(cl), T(f32_hex(hi))}, true);

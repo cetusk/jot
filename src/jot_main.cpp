@@ -8662,7 +8662,7 @@ Out ref_reduce(uint64_t N, const std::vector<float>& X, std::vector<float> out) 
 // fexp.fast of a bounded_reassoc GPU unit (Phase 4.2.5): clamp, * log2(e), ex2.approx (the emulator's deterministic model)
 float exp_sfu_ref(float x) {
     auto F = [](uint32_t u) { return std::bit_cast<float>(u); };
-    const float c = std::fmin(std::fmax(x, F(0xC2AEAC4Fu)), F(0x42B17218u));
+    const float c = std::fmin(std::fmax(x, F(0xC2AEAC4Fu)), F(0x42B17217u));
     return ptx_detail::ptx_ex2_approx_model(c * F(0x3FB8AA3Bu));
 }
 // exact model of the kernel; *max_err = max |O - softmax(Q K^T / sqrt(D)) V| against a double-precision evaluation

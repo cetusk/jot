@@ -278,9 +278,12 @@ inline Digest compute_arm64_cert_digest(const Arm64Certificate& c) {
     return h.finish();
 }
 
-// A legacy certificate (JOT-ARM64-CERT/1) never has a constant pool, whatever its digest says.
+// A legacy certificate (JOT-ARM64-CERT/1) never has a constant pool, whatever its digest says. The real-time fields are
+// hashed only when real-time requirements were declared (extended && rt.any()); every other certificate carries the
+// default policy and no WCET bound, so an injected rt.* or wcet_upper_cycles can never ride along unhashed.
 inline bool arm64_certificate_intact(const Arm64Certificate& c) {
     if (!c.extended && (c.pool_offset != 0 || c.pool_size != 0)) return false;
+    if (!(c.extended && c.rt.any()) && (c.rt != Arm64RtPolicy{} || c.wcet_upper_cycles != 0)) return false;
     return compute_arm64_cert_digest(c) == c.cert_digest;
 }
 
@@ -1506,6 +1509,7 @@ private:
         bool operator==(const State&) const = default;
     };
     std::vector<State> in_;
+    State init_{};  // the state on function entry (flows into instruction 0)
 
     static Val join(const Val& a, const Val& b) { return Val::range(std::min(a.lo, b.lo), std::max(a.hi, b.hi)); }
     static State join(const State& a, const State& b) {
@@ -1760,9 +1764,10 @@ private:
 
     void ranges() {
         in_.assign(n_, State{});
-        State& e = in_[0];
-        e.reach = true;
-        for (unsigned r = 0; r < 31; ++r) e.r[r] = Val::range(0, entry_ ? entry_->gpr_max[r] : kTop);
+        init_ = State{};
+        init_.reach = true;
+        for (unsigned r = 0; r < 31; ++r) init_.r[r] = Val::range(0, entry_ ? entry_->gpr_max[r] : kTop);
+        in_[0] = init_;
         std::vector<uint32_t> visits(n_, 0);
         std::set<size_t> work{0};
         size_t guard = 0;
@@ -1788,8 +1793,9 @@ private:
     // Header executions of the loop [h, last] per entry (nullopt: not derivable; `why` says why).
     std::optional<uint64_t> iterations(size_t h, size_t last, std::string& why) const {
         if (last < h + 1) return std::nullopt;
-        // the join of every edge that enters the head from in front of the loop
-        State entry;
+        // the join of every edge that enters the head from in front of the loop, and the function entry itself when
+        // the head is instruction 0 (the call falls straight into the loop)
+        State entry = h == 0 ? init_ : State{};
         for (size_t i = 0; i < h; ++i) {
             if (!in_[i].reach) continue;
             State out = in_[i];
@@ -1808,12 +1814,26 @@ private:
             }
             return false;
         };
+        // Instruction p in [h, last) dominates the latch: every path from the head to the latch executes p (no forward
+        // edge from [h, p) lands in (p, last]; branches from outside into the loop are already irreducible).
+        auto dominates_latch = [&](size_t p) {
+            for (size_t i = h; i < p; ++i) {
+                for (size_t t : succ(i)) {
+                    if (t > p && t <= last) return false;
+                }
+            }
+            return true;
+        };
         // subs xC, xC, #1 ; b.ne head   |   sub xC, xC, #1 ; cbnz xC, head
         const bool subs_ne = L.op == Op::Bcond && L.cond == 1 && P.op == Op::AddSubImm && P.sub && P.setflags && P.sf && P.imm == 1 && P.rd == P.rn && P.rd < 31;
         const bool sub_cbnz = L.op == Op::Cbz && L.sub && L.sf && P.op == Op::AddSubImm && P.sub && !P.setflags && P.sf && P.imm == 1 && P.rd == P.rn &&
                               P.rd == L.rd && P.rd < 31;
         if (subs_ne || sub_cbnz) {
             const unsigned c = P.rd;
+            if (!dominates_latch(last - 1)) {
+                why = std::format("the decrement of x{} at pc=0x{:04x} can be skipped on the way to the latch", c, pc(last - 1));
+                return std::nullopt;
+            }
             if (last >= 2 && h <= last - 2 && written_in(h, last - 2, c)) {
                 why = std::format("x{} is written inside the loop besides its latch", c);
                 return std::nullopt;
@@ -1844,13 +1864,13 @@ private:
                 why = std::format("x{} is never advanced in the loop", iv);
                 return std::nullopt;
             }
-            for (size_t i = h; i < p; ++i) {  // the add dominates the latch: no forward edge jumps over it
-                for (size_t t : succ(i)) {
-                    if (t > p && t <= last) {
-                        why = std::format("the advance of x{} at pc=0x{:04x} can be skipped", iv, pc(p));
-                        return std::nullopt;
-                    }
-                }
+            if (!dominates_latch(p)) {  // the add dominates the compare and the latch
+                why = std::format("the advance of x{} at pc=0x{:04x} can be skipped", iv, pc(p));
+                return std::nullopt;
+            }
+            if (!dominates_latch(last - 1)) {  // the compare dominates the latch: no stale NZCV reaches the b.lo
+                why = std::format("the compare of x{} at pc=0x{:04x} can be skipped on the way to the latch", iv, pc(last - 1));
+                return std::nullopt;
             }
             if (cmp_reg && written_in(h, last, P.rm)) {
                 why = std::format("the limit x{} changes inside the loop", P.rm);
@@ -2225,7 +2245,7 @@ inline Arm64Certificate verify_arm64_machine_code(std::span<const uint8_t> code,
     }
 
     // ---- real-time contract: zero_alloc capability gate + static WCET (JOT-ARM64-CERT/2) ------------------------
-    cert.rt = policy.rt;
+    if (cert.extended && policy.rt.any()) cert.rt = policy.rt;  // otherwise the (unhashed) default
     if (policy.rt.zero_alloc && (policy.rt.granted_caps & ~kRtAllowedCaps) != 0) {
         add("rt.forbidden_cap", "unit",
             std::format("zero_alloc unit is granted capabilities outside clock/watchdog: {}", cap_mask_text(policy.rt.granted_caps & ~kRtAllowedCaps)));
