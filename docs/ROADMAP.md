@@ -97,8 +97,9 @@ C++23 製 Stage 0 処理系から脱却し、**`jot` 自身で書かれた独立
   - ゼロアロケーション・サブマイクロ秒決定論フレームペーサ（`src/jot_realtime.hpp`: `RtClock` / `RtFramePacer` / `RtTripleBuffer` / `RtFixedStep`）
   - 純粋 `.jots` ハードリアルタイムカーネル 3 種（全種 8,952 B `.so`・0 YMM スピル・0 B ヒープ・ARM64 一致）：`rt_pid_control_f32`（Colab 2.46 µs **#1**）、`rt_rigid_step_f32`（58.2 µs・Rust 比 1.54×・p99.9 Clang 比 1.71×）、`rt_audio_biquad_f32`（18.8 µs・GCC/Rust 比 1.3×）、4 kHz 1,000 フレーム実測で **デッドライン逸脱 0/1,000・起動ジッター中央値 101 ns**
   - Windows MSVC / Linux GCC 13.3 両環境で **41/41 スイート・1,034/1,034 レビュー検査全通過（警告 0）**、クロス OS 不動点完全一致
-- **Phase 4.2（予定）**：GPU バックエンド合成（ワープ／シェアードメモリ直接スケジュール合成・独立 GPU Minimal TCB・PTX / SPIR-V 実機検証）
-  - CPU（ハードリアルタイム時間契約）＋ GPU 非同期コマンド／フェンス協調トポロジ、バンク衝突・シェアードメモリ境界・ワープ発散の静的検証
+- **Phase 4.2（進行中）**：GPU バックエンド合成（PTX 直接生成＋独立 GPU Minimal TCB `JOT-PTX-CERT/1`＋ゼロ依存 CUDA Driver API ランタイム）— [PHASE_4_2_SPEC.md](PHASE_4_2_SPEC.md)
+  - ゼロ LLVM・ゼロ `nvcc` で `.jots` `@wave` から PTX 7.0+ を直接合成し、独立 TCB が **バリア一様性（デッドロック遮断）・シェアードメモリ境界・32 バンク衝突フリー・レジスタ占有・WCET** を静的証明、決定的ワープ／CTA エミュレータ＆動的 `libcuda.so.1` / `nvcuda.dll` 実機実行・Phase 4.1 `RtTripleBuffer` 協調ブリッジを提供
+  - 純粋 `.jots` GPU カーネル 4 種（`gpu_gemm_f32` / `gpu_flash_attn_f32` / `gpu_rigid_step_f32` / `gpu_reduce_sum_f32`）＋既存 1D CPU カーネルの自動 `--arch ptx` クロス ISA 生成、Google Colab GPU（T4 / L4）実機対決
 - **Phase 4.3（予定）**：マルチアーキテクチャ Stage 1 展開（`stage1/jotc` からの直接 ARM64 NEON / RISC-V RVV 出力＋独立証明書）
   - x86-64 ＋ GPU の 2 異種バックエンドで固めた共通 IR 層を活かし、Stage 1 のバックエンド分離と ARM64 / RISC-V ネイティブ生成・検証を完結
 - **Phase 4.4（予定）**：リアルタイム・ゲームエンジン基盤（大規模 SoA ECS・決定論的物理シミュレーション・CPU＋GPU 協調フレームパイプライン）
