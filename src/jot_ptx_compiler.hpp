@@ -62,6 +62,16 @@ struct PtxParamInfo {
     bool is_region() const { return kind == Kind::Region || kind == Kind::RegionMut; }
 };
 
+// The canonical launch contract of a build's parameter metadata; its digest must equal the certificate's params_digest
+// (which the TCB derives independently from the @axiom contract) before a launcher may trust the metadata.
+inline Digest ptx_params_digest(std::span<const PtxParamInfo> ps) {
+    static constexpr std::string_view kKind[] = {"u64", "i64", "u32", "i32", "f32", "f64", "region", "region_mut"};
+    std::vector<PtxParamContract> c;
+    c.reserve(ps.size());
+    for (const PtxParamInfo& p : ps) c.push_back({p.name, std::string(kKind[size_t(p.kind)]), p.elem, p.count, p.max_value});
+    return compute_ptx_params_digest(c);
+}
+
 // One dimension of a launch grid: a constant, a u64 parameter, or ceil(parameter / k).
 struct PtxGridExpr {
     enum class K : uint8_t { Const, Param, CeilDiv } k = K::Const;

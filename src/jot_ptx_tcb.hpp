@@ -25,11 +25,16 @@
 //                                      tid / laneid / ntid / constants, `U + offset[lane]` for warp-uniform unknowns), the
 //                                      worst n-way 32-bank conflict over every warp of the CTA (assuming all lanes
 //                                      active: an upper bound); rejected when require_bank_conflict_free and way > 1
+//          gpu.hazard_shared_oob       a direct [array + disp] .shared access outside [0, sizeof array) or misaligned
+//          gpu.illegal_instruction     also: an operand register whose class / width does not fit the instruction type
+//                                      (.pred only where a predicate belongs, .xN registers for .xN types, wide forms)
+//          gpu.hazard_unbounded_loop   an irreducible cycle (a cycle that is not a natural loop), always
 //          gpu.hazard_wcet_exceeded (+ gpu.hazard_unbounded_loop when no finite bound exists)
 //                                      when max_wcet_cycles > 0: sum over blocks of cost(block) * product of the
 //                                      (trip bound + 1) of every natural loop containing it (per-thread issue bound)
 //     3. PtxCertificate: unit, target_sm, block_dim, shared_bytes, inst_count, reg_count, barrier_count, barrier_uniform,
-//        worst_bank_conflict_way, wcet_upper_cycles, ir_root, sha256_ptx, cert_digest.
+//        worst_bank_conflict_way, wcet_upper_cycles, ir_root, params_digest (the @axiom launch contract), sha256_ptx,
+//        cert_digest.
 //
 //   emulate_ptx_grid(ptx, launch, args)   -> PtxEmuResult
 //     Deterministic architectural CTA / warp emulator: every thread runs to its next synchronisation point
@@ -69,6 +74,36 @@ inline constexpr uint64_t kPtxDefaultMaxSharedBytes = 49152;
 inline constexpr uint32_t kPtxDefaultMaxRegs = 128;
 inline constexpr uint32_t kPtxMaxThreadsPerBlock = 1024;
 
+// One kernel parameter of the @axiom launch contract, in the canonical form the certificate binds (params_digest).
+// kind: "u64" "i64" "u32" "i32" "f32" "f64" "region" "region_mut"; elem / count: the region element type and
+// element-count expression ("f32", "M*K"), empty for scalars; max_value: a u64 scalar's `req proof.size(P <= B)`
+// bound (UINT64_MAX when none). The host launcher enforces exactly this contract before a kernel reaches hardware.
+struct PtxParamContract {
+    std::string name;
+    std::string kind;
+    std::string elem;
+    std::string count;
+    uint64_t max_value = UINT64_MAX;
+};
+
+inline Digest compute_ptx_params_digest(std::span<const PtxParamContract> ps) {
+    Sha256 h;
+    auto str = [&](std::string_view s) {
+        h.update_u64(s.size());
+        h.update(s);
+    };
+    str("JOT-PTX-PARAMS/1");
+    h.update_u64(ps.size());
+    for (const PtxParamContract& p : ps) {
+        str(p.name);
+        str(p.kind);
+        str(p.elem);
+        str(p.count);
+        h.update_u64(p.max_value);
+    }
+    return h.finish();
+}
+
 // What the verifier demands of one PTX kernel. ptx_policy_for_unit() derives it from a unit's @axiom / @topology /
 // @silicon; an empty `unit` accepts any `jot_*` entry and an empty `param_types` skips the signature binding.
 struct PtxPolicy {
@@ -81,6 +116,7 @@ struct PtxPolicy {
     bool require_bank_conflict_free = false;  // req proof.bank_conflict_free()
     uint64_t max_wcet_cycles = 0;            // req proof.wcet_cycles(N); 0: no budget
     Digest ir_root{};
+    Digest params_digest{};  // compute_ptx_params_digest of the @axiom launch contract (all zero: no contract bound)
 };
 
 struct PtxSharedInfo {
@@ -117,6 +153,7 @@ struct PtxCertificate {
     uint64_t wcet_budget_cycles = 0;
     bool require_bank_conflict_free = false;
     Digest ir_root{};
+    Digest params_digest{};  // the launch contract (parameter kinds, region extents, proof.size bounds) the proofs assume
     Digest sha256_ptx{};
     Digest cert_digest{};
     std::vector<Diagnostic> diagnostics;
@@ -160,6 +197,7 @@ inline Digest compute_ptx_cert_digest(const PtxCertificate& c) {
     h.update_u64(c.wcet_budget_cycles);
     h.update_u8(c.require_bank_conflict_free ? 1 : 0);
     h.update(std::span<const uint8_t>(c.ir_root));
+    h.update(std::span<const uint8_t>(c.params_digest));
     h.update(std::span<const uint8_t>(c.sha256_ptx));
     h.update_u64(c.diagnostics.size());
     for (const Diagnostic& d : c.diagnostics) {
@@ -948,8 +986,81 @@ private:
         }
         ++i_;
         if (!decode(in, opc, ops)) return false;
+        if (!type_check(in, opc)) return false;
         P.insts.push_back(std::move(in));
         return true;
+    }
+
+    // PTX operand type rules for the instruction's declared type T: a .pred T takes .pred registers only and a .pred
+    // register is never a data operand; otherwise the register is exactly as wide as T, and of a compatible kind
+    // (.fN takes .fN / .bN, .uN / .sN take .bN / .uN / .sN, .bN takes any N-bit register).
+    static bool reg_fits(Ty T, Ty R) {
+        if (T == Ty::Pred || R == Ty::Pred) return T == R;
+        if (ty_bytes(T) != ty_bytes(R)) return false;
+        if (ty_float(T)) return ty_float(R) || R == Ty::B32 || R == Ty::B64;
+        if (ty_int(T) && T != Ty::B32 && T != Ty::B64) return !ty_float(R);
+        return true;
+    }
+    bool type_check(const Inst& in, const std::string& opc) {
+        auto rty = [&](size_t k) { return P.reg_ty[size_t(in.o[k].reg)]; };
+        auto mismatch = [&](size_t k, std::string_view want) {
+            return illegal(opc, std::format("operand {} '{}' (.{}) does not fit {}", k, P.reg_names[size_t(in.o[k].reg)], ty_name(rty(k)), want));
+        };
+        // a value operand of type T: registers by reg_fits; special registers are 32-bit unsigned
+        auto val = [&](size_t k, Ty T) {
+            const Opnd& o = in.o[k];
+            if (o.k == Opnd::K::Reg && !reg_fits(T, rty(k))) return mismatch(k, std::format(".{}", ty_name(T)));
+            if (o.k == Opnd::K::Special && (ty_bytes(T) != 4 || !ty_int(T))) {
+                return illegal(opc, std::format("operand {} is a 32-bit special register, the instruction type is .{}", k, ty_name(T)));
+            }
+            if (o.k == Opnd::K::Imm && T == Ty::Pred) return illegal(opc, "a .pred operand cannot be an immediate");
+            return true;
+        };
+        auto int_reg = [&](size_t k, unsigned bytes, std::string_view what) {  // an integer register of `bytes` (or an immediate)
+            const Opnd& o = in.o[k];
+            if (o.k == Opnd::K::Reg && (ty_bytes(rty(k)) != bytes || !ty_int(rty(k)))) return mismatch(k, what);
+            if (o.k == Opnd::K::Special && bytes != 4) return illegal(opc, std::format("operand {}: {}", k, what));
+            return true;
+        };
+        auto addr = [&](size_t k, bool global) {  // [reg + disp]: a 64-bit global address, a 32- or 64-bit shared one
+            const Opnd& m = in.o[k];
+            if (m.reg < 0) return true;
+            const Ty R = P.reg_ty[size_t(m.reg)];
+            if (!ty_int(R) || (global ? ty_bytes(R) != 8 : ty_bytes(R) == 0)) {
+                return illegal(opc, std::format("address register '{}' (.{}) is not a {} address", P.reg_names[size_t(m.reg)], ty_name(R),
+                                                global ? "64-bit .global" : "32- / 64-bit .shared"));
+            }
+            return true;
+        };
+        auto all = [&](Ty T, size_t from = 0) {
+            for (size_t k = from; k < in.n; ++k) {
+                if (!val(k, T)) return false;
+            }
+            return true;
+        };
+        const Ty wide = in.ty == Ty::S32 ? Ty::S64 : Ty::U64;
+        switch (in.op) {
+            case Op::Mov:
+                if (in.o[1].k == Opnd::K::Sym) return val(0, in.ty);  // a .shared array address: as wide as the mov type
+                return all(in.ty);
+            case Op::LdParam: return val(0, in.ty);
+            case Op::LdGlobal: return val(0, in.ty) && addr(1, true);
+            case Op::StGlobal: return addr(0, true) && val(1, in.ty);
+            case Op::LdShared: return val(0, in.ty) && addr(1, false);
+            case Op::StShared: return addr(0, false) && val(1, in.ty);
+            case Op::Shl: case Op::Shr: return val(0, in.ty) && val(1, in.ty) && int_reg(2, 4, "a .u32 shift amount");
+            case Op::MulWide: return val(0, wide) && val(1, in.ty) && val(2, in.ty);
+            case Op::MadWide: return val(0, wide) && val(1, in.ty) && val(2, in.ty) && val(3, wide);
+            case Op::Setp: return val(0, Ty::Pred) && val(1, in.ty2) && val(2, in.ty2);
+            case Op::Selp: return val(0, in.ty) && val(1, in.ty) && val(2, in.ty) && val(3, Ty::Pred);
+            case Op::Cvt: return val(0, in.ty) && val(1, in.ty2);
+            case Op::Cvta: return int_reg(0, 8, "a 64-bit address") && int_reg(1, 8, "a 64-bit address");
+            case Op::ShflBfly: case Op::ShflDown:
+                return val(0, Ty::B32) && val(1, Ty::B32) && int_reg(2, 4, "a 32-bit lane operand") && int_reg(3, 4, "a 32-bit clamp operand") &&
+                       int_reg(4, 4, "a 32-bit member mask");
+            case Op::Bra: case Op::Bar: case Op::Membar: case Op::Ret: return true;
+            default: return all(in.ty);
+        }
     }
 
     bool illegal(const std::string& opc, std::string_view why = {}) {
@@ -1473,7 +1584,12 @@ inline UniformityResult uniformity(const Program& P, const Cfg& G, const std::ve
     U.block_varying.assign(size_t(G.nblocks), false);
     U.branch_varying.assign(size_t(G.nblocks), false);
     std::vector<int> uses;
-    for (int round = 0; round < 64; ++round) {
+    // The regions only grow from round to round (a varying region taints more definitions, which can only make more
+    // branches varying), so the iteration reaches its fixpoint within 2 * nblocks + 1 rounds. It runs to that fixpoint:
+    // a round cap that stopped early would certify the not-yet-tainted tail of a deep chain of joins as uniform.
+    const int max_rounds = 2 * G.nblocks + 4;
+    bool converged = false;
+    for (int round = 0; round < max_rounds; ++round) {
         // 1. flow-sensitive taint with the current varying regions
         std::vector<std::vector<uint8_t>> in(size_t(G.nblocks), std::vector<uint8_t>(R, 0)), out = in;
         bool changed = true;
@@ -1546,7 +1662,18 @@ inline UniformityResult uniformity(const Program& P, const Cfg& G, const std::ve
         U.block_varying = std::move(bv);
         U.branch_varying = std::move(brv);
         U.in_state = std::move(in);
-        if (stable) break;
+        if (stable) {
+            converged = true;
+            break;
+        }
+    }
+    if (!converged) {  // fail closed (unreachable by the monotonicity argument): everything is thread_varying
+        for (int b = 0; b < G.nblocks; ++b) {
+            if (!G.reachable[size_t(b)]) continue;
+            U.block_varying[size_t(b)] = true;
+            U.branch_varying[size_t(b)] = G.succ[size_t(b)].size() >= 2;
+            std::fill(U.in_state[size_t(b)].begin(), U.in_state[size_t(b)].end(), uint8_t(1));
+        }
     }
     for (int b = 0; b < G.nblocks; ++b) U.varying_branches += U.branch_varying[size_t(b)] ? 1u : 0u;
     return U;
@@ -1563,8 +1690,61 @@ struct AV {
 
 class BankAnalyzer {
 public:
-    BankAnalyzer(const Program& prog, const Cfg& cfg, std::array<uint32_t, 3> block, std::vector<uint64_t> sym_shared_off)
-        : P(prog), G(cfg), blk_(block), shared_off_(std::move(sym_shared_off)) {}
+    // `U` (the uniformity proof) and the immediate post-dominators say where lanes that took different paths meet again.
+    // For every thread_varying branch c, its region is what the successors of c reach before ipdom(c). Lanes of one warp
+    // merge (a) at ipdom(c) -- also the exit of a loop whose lanes leave at different iterations -- and (b) at a region
+    // block reachable from two successors of c. There a register written inside the region holds, in each lane, the
+    // value of the path THAT lane took: an exact per-lane value survives, a `U + offset` form (which assumes the whole
+    // warp took one path) does not.
+    BankAnalyzer(const Program& prog, const Cfg& cfg, std::array<uint32_t, 3> block, std::vector<uint64_t> sym_shared_off, const UniformityResult& U,
+                 const std::vector<int>& ipdom)
+        : P(prog), G(cfg), blk_(block), shared_off_(std::move(sym_shared_off)) {
+        merge_regs_.assign(size_t(G.nblocks), {});
+        const int EXIT = G.nblocks;
+        std::vector<uint8_t> seen;
+        for (int c = 0; c < G.nblocks; ++c) {
+            if (!G.reachable[size_t(c)] || !U.branch_varying[size_t(c)]) continue;
+            const int j = ipdom[size_t(c)];
+            std::vector<uint8_t> hits(size_t(G.nblocks), 0);  // how many successors of c reach the block
+            std::vector<bool> region(size_t(G.nblocks), false);
+            for (int s : G.succ[size_t(c)]) {
+                seen.assign(size_t(G.nblocks), 0);
+                std::vector<int> st;
+                if (s != EXIT && s != j) st.push_back(s);
+                while (!st.empty()) {
+                    const int b = st.back();
+                    st.pop_back();
+                    if (seen[size_t(b)]) continue;
+                    seen[size_t(b)] = 1;
+                    region[size_t(b)] = true;
+                    if (hits[size_t(b)] < 255) ++hits[size_t(b)];
+                    for (int t : G.succ[size_t(b)]) {
+                        if (t != EXIT && t != j && !seen[size_t(t)]) st.push_back(t);
+                    }
+                }
+            }
+            std::vector<int> defs;
+            for (int b = 0; b < G.nblocks; ++b) {
+                if (!region[size_t(b)]) continue;
+                for (int i = G.range[size_t(b)].first; i <= G.range[size_t(b)].second; ++i) {
+                    if (const int d = inst_def(P.insts[size_t(i)]); d >= 0) defs.push_back(d);
+                }
+            }
+            if (defs.empty()) continue;
+            auto mark = [&](int b) {
+                auto& m = merge_regs_[size_t(b)];
+                m.insert(m.end(), defs.begin(), defs.end());
+            };
+            if (j >= 0 && j != EXIT) mark(j);
+            for (int b = 0; b < G.nblocks; ++b) {
+                if (hits[size_t(b)] >= 2) mark(b);
+            }
+        }
+        for (auto& m : merge_regs_) {
+            std::sort(m.begin(), m.end());
+            m.erase(std::unique(m.begin(), m.end()), m.end());
+        }
+    }
 
     // Worst conflict way of every shared access, over every warp of the CTA (0 for a kernel without shared accesses).
     uint32_t run(std::vector<std::pair<int, uint32_t>>& per_inst) {
@@ -1612,6 +1792,7 @@ private:
     int lanes_ = 32;
     std::array<std::array<int64_t, 32>, 3> tid_{};
     std::vector<std::vector<AV>> in_;
+    std::vector<std::vector<int>> merge_regs_;  // block -> registers whose lanes may come from different paths at its entry
 
     AV top() const {
         AV a;
@@ -1656,6 +1837,26 @@ private:
         ca = canon(ca);
         cb = canon(cb);
         return ca == cb ? ca : top();
+    }
+    // At a divergent merge each lane holds the value of the path IT took: after the ordinary join only an exact per-lane
+    // value (identical on every incoming path) survives; `U + offset` -- e.g. two different broadcasts -- is a per-lane mix.
+    AV merged(const AV& a) const { return a.k == 2 ? top() : a; }
+    // A guarded write: lane l keeps `old` unless its guard bit selects `now`.
+    AV guarded(const AV& g, bool neg, const AV& old, const AV& now) const {
+        if (old.k == 1 && old == now) return now;
+        if (g.k == 1 || g.k == 2) {
+            if (lane_uniform(g)) {  // one choice for the whole warp
+                if (g.k == 1) return ((g.v[0] != 0) != neg) ? now : (old.k == 0 ? top() : old);
+                return join(old, now);
+            }
+            if (g.k == 1 && old.k == 1 && now.k == 1) {
+                AV r;
+                r.k = 1;
+                for (int l = 0; l < 32; ++l) r.v[size_t(l)] = ((g.v[size_t(l)] != 0) != neg) ? now.v[size_t(l)] : old.v[size_t(l)];
+                return canon(r);
+            }
+        }
+        return top();
     }
     AV special(Sp s) const {
         AV a;
@@ -1866,7 +2067,12 @@ private:
             }
             default: r = top(); break;
         }
-        s[size_t(d)] = x.guard >= 0 ? join(s[size_t(d)], r) : r;
+        if (x.guard >= 0) {
+            const AV& g = s[size_t(x.guard)];
+            s[size_t(d)] = guarded(g.k == 0 ? top() : g, x.guard_neg, s[size_t(d)], r);
+        } else {
+            s[size_t(d)] = r;
+        }
     }
     void solve() {
         const size_t R = P.reg_names.size();
@@ -1883,6 +2089,7 @@ private:
                     if (!G.reachable[size_t(p)]) continue;
                     for (size_t r = 0; r < R; ++r) s[r] = join(s[r], out[size_t(p)][r]);
                 }
+                for (int r : merge_regs_[size_t(b)]) s[size_t(r)] = merged(s[size_t(r)]);
                 in_[size_t(b)] = s;
                 for (int i = G.range[size_t(b)].first; i <= G.range[size_t(b)].second; ++i) step(P.insts[size_t(i)], s);
                 if (s != out[size_t(b)]) {
@@ -1938,6 +2145,7 @@ struct WcetResult {
     uint64_t cycles = 0;
     std::string why;  // first unbounded loop
     uint32_t loops = 0;
+    int irreducible_at = -1;  // a block on a cycle that is not a natural loop (-1: the CFG is reducible)
 };
 
 inline WcetResult ptx_wcet(const Program& P, const Cfg& G) {
@@ -1950,6 +2158,41 @@ inline WcetResult ptx_wcet(const Program& P, const Cfg& G) {
         if (!G.reachable[size_t(b)]) continue;
         for (int s : G.succ[size_t(b)]) {
             if (s < G.nblocks && dominates(s, b)) latches[s].push_back(b);
+        }
+    }
+    // Every cycle must be a natural loop: with the back edges (target dominates source) removed, the reachable CFG has
+    // to be acyclic. A cycle that survives has two entries (irreducible control flow); no header dominates it, so it
+    // has no trip bound at all and is rejected as unbounded.
+    {
+        std::vector<uint8_t> color(size_t(G.nblocks), 0);  // 0 new, 1 on the DFS stack, 2 done
+        std::vector<std::pair<int, size_t>> st;
+        for (int root = 0; root < G.nblocks && W.irreducible_at < 0; ++root) {
+            if (!G.reachable[size_t(root)] || color[size_t(root)] != 0) continue;
+            st.emplace_back(root, 0);
+            color[size_t(root)] = 1;
+            while (!st.empty() && W.irreducible_at < 0) {
+                auto& [b, k] = st.back();
+                if (k == G.succ[size_t(b)].size()) {
+                    color[size_t(b)] = 2;
+                    st.pop_back();
+                    continue;
+                }
+                const int s = G.succ[size_t(b)][k++];
+                if (s >= G.nblocks || !G.reachable[size_t(s)] || dominates(s, b)) continue;
+                if (color[size_t(s)] == 1) {
+                    W.irreducible_at = s;
+                } else if (color[size_t(s)] == 0) {
+                    color[size_t(s)] = 1;
+                    st.emplace_back(s, 0);
+                }
+            }
+        }
+        if (W.irreducible_at >= 0) {
+            W.bounded = false;
+            W.cycles = UINT64_MAX;
+            W.why = std::format("irreducible cycle through line {} (a loop with more than one entry has no trip bound)",
+                                P.insts[size_t(G.range[size_t(W.irreducible_at)].first)].line);
+            return W;
         }
     }
     std::vector<uint64_t> mult(size_t(G.nblocks), 1);
@@ -2027,9 +2270,11 @@ inline WcetResult ptx_wcet(const Program& P, const Cfg& G) {
             Cmp c = cmp->cmp;
             int ivr = -1;
             Opnd bound;
+            int inc_at = -1;  // instruction index of the increment
             auto inc_of = [&](int reg) -> std::optional<int64_t> {  // the single in-loop definition: reg = reg + imm (> 0)
                 std::optional<int64_t> step;
                 int defs = 0;
+                inc_at = -1;
                 for (int b = 0; b < G.nblocks; ++b) {
                     if (!in[size_t(b)]) continue;
                     for (int i = G.range[size_t(b)].first; i <= G.range[size_t(b)].second; ++i) {
@@ -2043,6 +2288,7 @@ inline WcetResult ptx_wcet(const Program& P, const Cfg& G) {
                         const int64_t s = int64_t(x.o[1].k == Opnd::K::Imm ? x.o[1].imm : x.o[2].imm);
                         if (s <= 0) return std::nullopt;
                         step = s;
+                        inc_at = i;
                     }
                 }
                 return defs == 1 ? step : std::nullopt;
@@ -2105,7 +2351,16 @@ inline WcetResult ptx_wcet(const Program& P, const Cfg& G) {
                 if (bits == 32) return sg ? int64_t(int32_t(uint32_t(v))) : int64_t(uint32_t(v));
                 return v;
             };
-            const int64_t B = norm(*bnd), I = norm(*init), S = *stp;
+            // Both the increment and the exit test dominate every latch, so one of them dominates the other and the
+            // order inside an iteration is fixed. When the increment runs first, the first comparison already sees
+            // init + step (wrapped to the type width), not init: `r = 0; L: r += 1; setp.ne r, 0` runs 2^32 times.
+            const int cmp_at = int(cmp - P.insts.data());
+            const int inc_block = G.block_of[size_t(inc_at)];
+            const bool inc_first = inc_block == e ? inc_at < cmp_at : dominates(inc_block, e);
+            if (inc_block != e && !inc_first && !dominates(e, inc_block)) continue;  // no fixed order: no bound
+            if (bits == 32 && (*stp < 0 || uint64_t(*stp) > UINT32_MAX)) continue;   // the 32-bit add wraps the step itself
+            const int64_t B = norm(*bnd), S = *stp;
+            const int64_t I = norm(inc_first ? int64_t(uint64_t(*init) + uint64_t(S)) : *init);
             const uint64_t tmax = bits == 32 ? (sg ? uint64_t(INT32_MAX) : uint64_t(UINT32_MAX)) : (sg ? uint64_t(INT64_MAX) : UINT64_MAX);
             auto less = [&](int64_t a, int64_t b) { return sg ? a < b : uint64_t(a) < uint64_t(b); };
             auto span = [&](int64_t lo, int64_t hi) { return uint64_t(hi) - uint64_t(lo); };  // hi >= lo
@@ -2153,6 +2408,7 @@ inline PtxCertificate verify_impl(std::string_view ptx, const PtxPolicy& pol) {
     PtxCertificate C;
     C.sha256_ptx = sha256(ptx);
     C.ir_root = pol.ir_root;
+    C.params_digest = pol.params_digest;
     C.wcet_budget_cycles = pol.max_wcet_cycles;
     C.require_bank_conflict_free = pol.require_bank_conflict_free;
     auto finish = [&]() {
@@ -2221,6 +2477,21 @@ inline PtxCertificate verify_impl(std::string_view ptx, const PtxPolicy& pol) {
         C.branch_count += (x.op == Op::Bra && x.guard >= 0) ? 1u : 0u;
         if (x.op == Op::LdParam && x.ty != P.params[size_t(P.syms[size_t(x.o[1].sym)].index)].ty) {
             D.push_back({"gpu.bad_entry", where_line(x.line), std::format("'{}' reads .param '{}' with a different type", x.text, P.syms[size_t(x.o[1].sym)].name)});
+        }
+        // a direct [array + disp] access is static: it must lie inside its own .shared array, naturally aligned
+        if (x.op == Op::LdShared || x.op == Op::StShared) {
+            const Opnd& m = x.o[x.op == Op::LdShared ? 1 : 0];
+            if (m.reg < 0 && m.sym >= 0 && P.syms[size_t(m.sym)].k == Sym::K::Shared) {
+                const SharedDecl& sd = P.shared[size_t(P.syms[size_t(m.sym)].index)];
+                const uint64_t bytes = ty_bytes(x.ty);
+                if (m.off < 0 || uint64_t(m.off) > sd.bytes || bytes > sd.bytes - uint64_t(m.off)) {
+                    D.push_back({"gpu.hazard_shared_oob", where_line(x.line),
+                                 std::format("'{}' accesses [{}{:+}] ({} B), outside {}[0, {})", x.text, sd.name, m.off, bytes, sd.name, sd.bytes)});
+                } else if ((sd.offset + uint64_t(m.off)) % bytes != 0) {
+                    D.push_back({"gpu.hazard_shared_oob", where_line(x.line),
+                                 std::format("'{}' accesses [{}{:+}] misaligned for a {}-byte access", x.text, sd.name, m.off, bytes)});
+                }
+            }
         }
     }
     if (!D.empty()) return finish();
@@ -2294,7 +2565,7 @@ inline PtxCertificate verify_impl(std::string_view ptx, const PtxPolicy& pol) {
         for (size_t k = 0; k < P.syms.size(); ++k) {
             if (P.syms[k].k == Sym::K::Shared) off[k] = P.shared[size_t(P.syms[k].index)].offset;
         }
-        BankAnalyzer B(P, G, P.maxntid, std::move(off));
+        BankAnalyzer B(P, G, P.maxntid, std::move(off), U, ipd);
         std::vector<std::pair<int, uint32_t>> per;
         C.worst_bank_conflict_way = B.run(per);
         C.bank_conflict_free = C.worst_bank_conflict_way <= 1;
@@ -2312,9 +2583,12 @@ inline PtxCertificate verify_impl(std::string_view ptx, const PtxPolicy& pol) {
         const WcetResult W = ptx_wcet(P, G);
         C.wcet_bounded = W.bounded;
         C.wcet_upper_cycles = W.cycles;
+        if (W.irreducible_at >= 0) {  // never a natural loop: rejected with or without a WCET budget
+            D.push_back({"gpu.hazard_unbounded_loop", where_line(P.insts[size_t(G.range[size_t(W.irreducible_at)].first)].line), W.why});
+        }
         if (pol.max_wcet_cycles > 0) {
             if (!W.bounded) {
-                D.push_back({"gpu.hazard_unbounded_loop", "wcet", W.why});
+                if (W.irreducible_at < 0) D.push_back({"gpu.hazard_unbounded_loop", "wcet", W.why});
                 D.push_back({"gpu.hazard_wcet_exceeded", "wcet", std::format("no finite cycle bound for proof.wcet_cycles({}): {}", pol.max_wcet_cycles, W.why)});
             } else if (W.cycles > pol.max_wcet_cycles) {
                 D.push_back({"gpu.hazard_wcet_exceeded", "wcet",
@@ -2344,21 +2618,47 @@ inline std::expected<PtxPolicy, std::string> ptx_policy_for_unit(const UnitIR& i
     const size_t arrow = h.rfind("->");
     const auto call = parse_call(h.substr(0, arrow == std::string_view::npos ? h.size() : arrow), true);
     if (!call) return std::unexpected(std::string("malformed @axiom signature"));
+    std::vector<PtxParamContract> contract;
     for (const std::string& a : call->args) {
         const size_t colon = a.find(':');
         if (colon == std::string::npos) return std::unexpected(std::format("malformed @axiom parameter '{}'", a));
         const std::string_view t = trim(std::string_view(a).substr(colon + 1));
+        PtxParamContract pc;
+        pc.name = std::string(trim(std::string_view(a).substr(0, colon)));
         std::string pt;
-        if (t.starts_with("region<") || t.starts_with("region_mut<")) pt = ".u64";
-        else if (t == "u64") pt = ".u64";
-        else if (t == "i64") pt = ".s64";
-        else if (t == "u32") pt = ".u32";
-        else if (t == "i32") pt = ".s32";
-        else if (t == "f32") pt = ".f32";
-        else if (t == "f64") pt = ".f64";
-        else return std::unexpected(std::format("@axiom parameter type '{}' has no PTX .param form", t));
+        if (t.starts_with("region<") || t.starts_with("region_mut<")) {
+            pt = ".u64";
+            const size_t lt = t.find('<'), comma = t.find(',');
+            if (comma == std::string_view::npos || !t.ends_with(">")) return std::unexpected(std::format("malformed region type '{}'", t));
+            pc.kind = t.starts_with("region_mut<") ? "region_mut" : "region";
+            pc.elem = std::string(trim(t.substr(lt + 1, comma - lt - 1)));
+            pc.count = std::string(trim(t.substr(comma + 1, t.size() - comma - 2)));
+        } else if (t == "u64") {
+            pt = ".u64";
+            pc.kind = "u64";
+            if (const auto b = axiom_size_bound(ir, pc.name)) pc.max_value = *b;
+        } else if (t == "i64") {
+            pt = ".s64";
+            pc.kind = "i64";
+        } else if (t == "u32") {
+            pt = ".u32";
+            pc.kind = "u32";
+        } else if (t == "i32") {
+            pt = ".s32";
+            pc.kind = "i32";
+        } else if (t == "f32") {
+            pt = ".f32";
+            pc.kind = "f32";
+        } else if (t == "f64") {
+            pt = ".f64";
+            pc.kind = "f64";
+        } else {
+            return std::unexpected(std::format("@axiom parameter type '{}' has no PTX .param form", t));
+        }
         pol.param_types.push_back(std::move(pt));
+        contract.push_back(std::move(pc));
     }
+    pol.params_digest = compute_ptx_params_digest(contract);
     for (const Stmt& st : ax->body) {
         const std::string_view s = trim(st.head);
         if (s == "req proof.bank_conflict_free()") pol.require_bank_conflict_free = true;
@@ -3019,8 +3319,12 @@ private:
                 trap("emu.shfl_divergence", std::format("line {}: '{}' member mask 0x{:x} (only the full-warp mask is emulated)", x.line, x.text, mval[l]));
                 return;
             }
+            // PTX ISA shfl.sync: c packs clamp = c[4:0] and segmask = c[12:8]; a lane's segment bound is
+            // maxLane = (lane & segmask) | (clamp & ~segmask). With c = 0x100f the warp is two 16-lane segments.
             const uint32_t b = uint32_t(bval[l]) & 31u;
-            const uint32_t maxlane = uint32_t(cval[l]) & 31u;
+            const uint32_t clamp = uint32_t(cval[l]) & 31u;
+            const uint32_t segmask = (uint32_t(cval[l]) >> 8) & 31u;
+            const uint32_t maxlane = (uint32_t(l) & segmask) | (clamp & ~segmask);
             uint32_t j;
             if (x.op == Op::ShflBfly) j = uint32_t(l) ^ b;
             else j = uint32_t(l) + b;

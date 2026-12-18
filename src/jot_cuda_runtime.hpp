@@ -582,7 +582,20 @@ public:
         if (auto c = d.check(d.api().cuModuleGetFunction(&k.fn_, k.mod_, k.cert_.entry.c_str()), "cuModuleGetFunction"); !c) return std::unexpected(c.error());
         return k;
     }
+    // The launch contract (`b.params`: kinds, region extents, proof.size bounds) is what launch() enforces; it is trusted
+    // only when it is exactly the contract the certificate was issued under (params_digest, bound into cert_digest and
+    // re-derived by the TCB from the @axiom signature). Dropped, reordered or relaxed metadata is refused here.
     static std::expected<CudaKernel, std::string> load_verified_ptx(const PtxBuildResult& b) {
+        if (b.params.size() != b.cert.param_count) {
+            return std::unexpected(std::format("cuda.refused_contract: {} parameter descriptions for a certified kernel with {} .param", b.params.size(),
+                                               b.cert.param_count));
+        }
+        if (b.cert.params_digest == Digest{} || ptx_params_digest(b.params) != b.cert.params_digest) {
+            return std::unexpected("cuda.refused_contract: the launch contract metadata differs from the certified params_digest");
+        }
+        if (b.policy.params_digest != b.cert.params_digest) {
+            return std::unexpected("cuda.refused_contract: the verification policy binds a different launch contract");
+        }
         auto k = load_verified_ptx(b.cert, b.ptx, b.policy);
         if (k) k->params_ = b.params;
         return k;
