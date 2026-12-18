@@ -32,13 +32,18 @@
 
 ## 3. バックグラウンド実行・プロセス衛生規約（Zero-Zombie Execution Hygiene）
 
-プローブや失敗コマンドがバックグラウンドに残留し、待機状態と誤認されて時間を浪費する事態を構造的に防ぐため、以下を厳守します。
+過去の実行ログ監査で、**「短時間プローブに `NotificationTimeoutSeconds` を付け忘れる → PowerShell による `wsl bash -c '... | ...'` の誤分割でハング → 代替手段へ移る際に元の `task-*` を `kill` し忘れる → 終了前チェックなしで返答する」** という連鎖が長時間放置の根本原因と判明しました。再発を構造的に根絶するため、以下 5 層ガードを厳守します。
 
-1. **失敗・放棄タスクの即時回収（No Abandoned Tasks）**
-   - コマンドがバックグラウンド化（`task-*`）された際、すでにエラーが出ている／別コマンドへ切り替えた場合は、次処理へ移る前に **必ず即座に `manage_task(kill)` で終了** させます。
-2. **PowerShell → WSL 複合コマンド直書き禁止＋`timeout` 必須**
-   - PowerShell から `wsl bash -c '... | ...'` のようにパイプや複雑なクォートを直接渡すと PowerShell が構文を誤分割しハングする原因になります。WSL 側の複合処理は必ず **LF の `.sh` スクリプトファイルへ書き出し、`timeout <秒>` 付きで実行** します。
-3. **非同期コマンドへの期限設定（Mandatory Notification Timeout）**
-   - 終了を期待するすべてのコマンドには必ず適切な `NotificationTimeoutSeconds` を設定し、想定時間を超えてハングしたプロセスを放置しません。
-4. **フェーズ完了・ユーザー応答前の 0 件確認ゲート**
-   - ユーザーへ最終報告を返す前（作業待機に入る前）に、必ず **`manage_task(list)` で残留バックグラウンドタスク 0 件**、および Colab 使用時は **`colab ls` で担当セッション（`jot-cpu` / `jot-gpu`）が終了済み** であることを確認します（他セッション保護のため `colab stop --all` は厳禁）。
+1. **全 `run_command` への `NotificationTimeoutSeconds` 必須化（例外ゼロ）**
+   - 1〜2 秒で終わる想定のコマンド（プローブ・`git`・`ls` 等）であっても、非デーモンの全 `run_command` に必ず `NotificationTimeoutSeconds`（短時間 15〜30 秒、ビルド 120〜180 秒、Colab 300〜420 秒）を設定します。
+2. **安全ラッパー経由の実行とハードタイムアウト強制**
+   - Windows PowerShell から WSL へパイプ・複合コマンドを直接渡すこと（`wsl bash -c '... | ...'`）を禁止し、必ず **[scripts/safe_wsl.ps1](../scripts/safe_wsl.ps1)**（LF 変換＋`timeout --signal=TERM --kill-after=5` 強制・危険メタ文字拒否）を経由します。
+   - Google Colab の実行は必ず **[scripts/safe_colab.sh](../scripts/safe_colab.sh)**（全サブコマンド `new/upload/exec/download/stop` にハード `timeout -k 5`＋`EXIT/INT/TERM` trap で担当セッションのみ自動停止・`--all` 物理拒否）を使用します。
+3. **予期せぬバックグラウンド化・エラー発生時の即時 `kill`（No Abandoned Tasks）**
+   - 同期完了を想定したコマンドが `Tool is running as a background task` になった場合、あるいはログに既にエラーが出ている場合は、代替コマンドを実行する **前** に必ず `manage_task(kill)` で即座に回収します。
+4. **フェーズ完了・ユーザー応答前の 2 段 0 件確認ゲート**
+   - 作業区切り・ユーザーへの最終応答を返す直前に、必ず以下 2 つを実行して **全件 0 / PASS** を確認します：
+     1. `manage_task(list)` でバックグラウンドタスク **0 件**
+     2. `powershell -ExecutionPolicy Bypass -File scripts\check_hygiene.ps1` で WSL 残留プロセス **0 件**・`jot-*` Colab セッション **0 件**・リポジトリ中間生成物 **0 件**
+5. **他セッション保護の厳守**
+   - `colab stop --all` は永久禁止。停止対象は常に `-s jot-cpu` または `-s jot-gpu` のみとします。
