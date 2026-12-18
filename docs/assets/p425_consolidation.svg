@@ -1,0 +1,107 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 430" width="920" height="430">
+  <defs>
+    <style>
+      .bg { fill: #0d1117; }
+      .panel { fill: #161b22; stroke: #30363d; stroke-width: 1; rx: 10; }
+      .title { font: 700 18px system-ui, -apple-system, sans-serif; fill: #f0f6fc; }
+      .sub { font: 400 12px system-ui, -apple-system, sans-serif; fill: #8b949e; }
+      .sec { font: 700 13.5px system-ui, -apple-system, sans-serif; fill: #e6edf3; }
+      .lbl { font: 600 11.5px ui-monospace, SFMono-Regular, monospace; fill: #c9d1d9; }
+      .muted { font: 400 11px system-ui, -apple-system, sans-serif; fill: #8b949e; }
+      .val { font: 700 12px ui-monospace, SFMono-Regular, monospace; fill: #f0f6fc; }
+      .green { fill: #3fb950; }
+      .blue { fill: #58a6ff; }
+      .amber { fill: #d29922; }
+      .purple { fill: #bc8cff; }
+      .gray { fill: #484f58; }
+      .track { fill: #21262d; }
+    </style>
+  </defs>
+  <rect class="bg" width="920" height="430" rx="12"/>
+  <text class="title" x="28" y="38">jot Phase 4.2.5 — GPU Register-Tiling Boost, ARM64 Zero-Linker AOT &amp; 1 MiB Stage 1</text>
+  <text class="sub" x="28" y="58">Live NVIDIA Tesla T4 (Colab sm_75) &amp; RTX 3070 Ti (sm_86) · Independent QEMU 8.2.2 AArch64 Execution · 43/43 Suites · 1,139/1,139 Review Checks</text>
+
+  <!-- KPI strip -->
+  <rect class="panel" x="28" y="74" width="206" height="68"/>
+  <text class="muted" x="42" y="94">TESLA T4 GEMM 2048³</text>
+  <text class="val green" style="font-size:20px" x="42" y="118">2,095 GF/s</text>
+  <text class="muted" x="42" y="134">4.43× vs Phase 4.2 (473 GF/s)</text>
+
+  <rect class="panel" x="246" y="74" width="206" height="68"/>
+  <text class="muted" x="260" y="94">RTX 3070 Ti GEMM 1024³</text>
+  <text class="val blue" style="font-size:20px" x="260" y="118">4,145 GF/s</text>
+  <text class="muted" x="260" y="134">3.91× vs Phase 4.2 (1,060 GF/s)</text>
+
+  <rect class="panel" x="464" y="74" width="206" height="68"/>
+  <text class="muted" x="478" y="94">REDUCE 16M DRAM PEAK</text>
+  <text class="val amber" style="font-size:20px" x="478" y="118">90% – 91%</text>
+  <text class="muted" x="478" y="134">T4 288 GB/s · 3070 Ti 556 GB/s</text>
+
+  <rect class="panel" x="682" y="74" width="210" height="68"/>
+  <text class="muted" x="696" y="94">STAGE 1 (1 MiB VA) RSS</text>
+  <text class="val purple" style="font-size:20px" x="696" y="118">384 / 1,024 KiB</text>
+  <text class="muted" x="696" y="134">2× VA capacity · 0 RSS bloat</text>
+
+  <!-- Left panel: Tesla T4 Before/After -->
+  <rect class="panel" x="28" y="156" width="430" height="248"/>
+  <text class="sec" x="44" y="182">Colab NVIDIA Tesla T4 (sm_75) — Phase 4.2 → 4.2.5</text>
+
+  <!-- Row 1: GEMM 2048 -->
+  <text class="lbl" x="44" y="210">gpu_gemm_f32 (2048³)</text>
+  <rect class="track" x="200" y="198" width="170" height="10" rx="3"/>
+  <rect class="gray"  x="200" y="198" width="36"  height="10" rx="3"/>
+  <rect class="track" x="200" y="212" width="170" height="11" rx="3"/>
+  <rect class="green" x="200" y="212" width="162" height="11" rx="3"/>
+  <text class="val" x="378" y="221">2,095 GF/s</text>
+  <text class="muted" x="44" y="224">473 → 2,095 GF/s (4.43×)</text>
+
+  <!-- Row 2: GEMM 1024 -->
+  <text class="lbl" x="44" y="256">gpu_gemm_f32 (1024³)</text>
+  <rect class="track" x="200" y="244" width="170" height="10" rx="3"/>
+  <rect class="gray"  x="200" y="244" width="43"  height="10" rx="3"/>
+  <rect class="track" x="200" y="258" width="170" height="11" rx="3"/>
+  <rect class="green" x="200" y="258" width="138" height="11" rx="3"/>
+  <text class="val" x="378" y="267">1,782 GF/s</text>
+  <text class="muted" x="44" y="270">555 → 1,782 GF/s (3.21×)</text>
+
+  <!-- Row 3: Reduce 16M -->
+  <text class="lbl" x="44" y="302">gpu_reduce_sum (16M)</text>
+  <rect class="track" x="200" y="290" width="170" height="10" rx="3"/>
+  <rect class="gray"  x="200" y="290" width="83"  height="10" rx="3"/>
+  <rect class="track" x="200" y="304" width="170" height="11" rx="3"/>
+  <rect class="amber" x="200" y="304" width="153" height="11" rx="3"/>
+  <text class="val" x="378" y="313">287.9 GB/s</text>
+  <text class="muted" x="44" y="316">156 → 288 GB/s (90.0% peak)</text>
+
+  <!-- Row 4: FlashAttn 1024 -->
+  <text class="lbl" x="44" y="348">gpu_flash_attn (1024²)</text>
+  <rect class="track" x="200" y="336" width="170" height="10" rx="3"/>
+  <rect class="gray"  x="200" y="336" width="132" height="10" rx="3"/>
+  <rect class="track" x="200" y="350" width="170" height="11" rx="3"/>
+  <rect class="blue"  x="200" y="350" width="144" height="11" rx="3"/>
+  <text class="val" x="378" y="359">378.2 GF/s</text>
+  <text class="muted" x="44" y="362">770.5 → 709.9 µs (SFU ex2)</text>
+
+  <rect class="gray" x="44" y="382" width="10" height="10" rx="2"/>
+  <text class="muted" x="60" y="391">Phase 4.2 baseline</text>
+  <rect class="green" x="180" y="382" width="10" height="10" rx="2"/>
+  <text class="muted" x="196" y="391">Phase 4.2.5 (1-way bank, zero CUDA SDK)</text>
+
+  <!-- Right panel: RTX 3070 Ti + ARM64 QEMU/WCET -->
+  <rect class="panel" x="472" y="156" width="420" height="122"/>
+  <text class="sec" x="488" y="180">Local NVIDIA RTX 3070 Ti (sm_86) — Live CUDA</text>
+  <text class="lbl" x="488" y="206">gpu_gemm_f32 (1024³)</text>
+  <text class="val blue" x="688" y="206">4,145 GF/s  (518 µs · 3.91×)</text>
+  <text class="lbl" x="488" y="230">gpu_reduce_sum (16M)</text>
+  <text class="val amber" x="688" y="230">556 GB/s   (121 µs · 91.4%)</text>
+  <text class="lbl" x="488" y="254">gpu_flash_attn (1024²)</text>
+  <text class="val green" x="688" y="254">620 GF/s   (433 µs · SFU ex2)</text>
+
+  <rect class="panel" x="472" y="290" width="420" height="114"/>
+  <text class="sec" x="488" y="314">ARM64 Zero-Linker AOT + JOT-ARM64-CERT/2 WCET</text>
+  <text class="lbl" x="488" y="338">arm64_exit42 (elf-exe 5,136 B)</text>
+  <text class="val green" x="720" y="338">QEMU 8.2.2 rc=42</text>
+  <text class="lbl" x="488" y="360">rt_pid / rt_rigid / rt_biquad</text>
+  <text class="val" x="720" y="360">8,952 B elf-so</text>
+  <text class="muted" x="488" y="384">WCET: 54,968/60K · 1.33M/1.5M · 225K/600K cycles (0 relocs, W^X)</text>
+</svg>

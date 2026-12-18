@@ -309,11 +309,47 @@ Phase 4.2（仕様：[PHASE_4_2_SPEC.md](PHASE_4_2_SPEC.md)）では、**CUDA SD
 
 ---
 
-## 12. 正直な残課題と Phase 4.3〜4.4 への展望
+## 12. Phase 4.2.5：マルチアーキ前段整備・ARM64 ゼロリンカ AOT/WCET・GPU レジスタタイリング最適化（Colab Tesla T4 & RTX 3070 Ti 実測）
+
+Phase 4.3（マルチアーキ Stage 1 展開）へ進む前に、構造ブロッカーを完全に解除し、ARM64 スタンドアロン出力と GPU カーネル性能を底上げしました（仕様：[PHASE_4_2_5_SPEC.md](PHASE_4_2_5_SPEC.md)）。
+
+![jot Phase 4.2.5 GPU Boost, ARM64 AOT/WCET & 1 MiB Stage 1](assets/p425_consolidation.svg)
+
+### 12.1 GPU 最適化 Before → After 実測（ゼロ CUDA SDK・`JOT-PTX-CERT/1` 1-way バンク衝突フリー）
+- **`gpu_gemm_f32`**：`16×16` スレッド（1 出力/スレッド）から **`64×64×16` レジスタタイリング（1 スレッド `4×4` マイクロタイル・16 FMA/step・`TileA[64×17]` + `TileB[16×65]` = `8,512 B` 1-way バンク衝突フリー・87 レジスタ）** へ刷新。
+- **`gpu_reduce_sum_f32`**：1 スレッド **4× コアレス読み込み**（1,024 要素/ブロック、`JOT-PTX-CERT/1` 静的 WCET 有界）へ刷新し、両 GPU で GDDR ハードウェア理論帯域の **90%〜91.4%** に到達。
+- **`gpu_flash_attn_f32`**：`fp.mode(bounded_reassoc)` 下で上限クランプ付きハードウェア SFU **`ex2.approx.f32`**（`88.72283f` クランプで `+Inf` を防止、`strict_ieee` 時は厳密多項式を維持）を合成。
+
+| カーネル・サイズ | GPU 環境 | Phase 4.2 | Phase 4.2.5 | 高速化倍率 | 備考 |
+|---|---|---:|---:|---:|---|
+| **`gpu_gemm_f32` (`2048³`)** | **Colab Tesla T4 (`sm_75`)** | 36,362 µs (472.5 GF/s) | **8,200.8 µs (2,094.9 GF/s)** | **4.43×** | 70W T4 で **2.09 TFLOP/s**・1-way バンク |
+| **`gpu_gemm_f32` (`1024³`)** | **Colab Tesla T4 (`sm_75`)** | 3,869.0 µs (555.0 GF/s) | **1,205.5 µs (1,781.5 GF/s)** | **3.21×** | 13,216 B 検証済 PTX |
+| **`gpu_reduce_sum_f32` (16M)** | **Colab Tesla T4 (`sm_75`)** | 431.9 µs (156.0 GB/s) | **233.3 µs (287.9 GB/s)** | **1.85×** | **T4 理論帯域 320 GB/s の 90.0%** |
+| **`gpu_flash_attn_f32` (`1024²×64`)** | **Colab Tesla T4 (`sm_75`)** | 770.5 µs (348.4 GF/s) | **709.9 µs (378.2 GF/s)** | **1.09×** | クランプ付 SFU `ex2.approx`（`512²`: 243.0 µs） |
+| **`gpu_gemm_f32` (`1024³`)** | **RTX 3070 Ti (`sm_86`)** | 2,026 µs (1,060 GF/s) | **518.1 µs (4,145 GF/s)** | **3.91×** | **4.15 TFLOP/s**・1-way バンク |
+| **`gpu_reduce_sum_f32` (16M)** | **RTX 3070 Ti (`sm_86`)** | 192 µs (350 GB/s) | **120.8 µs (556 GB/s)** | **1.59×** | **608 GB/s GDDR6X 理論帯域の 91.4%** |
+| **`gpu_flash_attn_f32` (`1024²×64`)** | **RTX 3070 Ti (`sm_86`)** | 482 µs (560 GF/s) | **432.9 µs (620 GF/s)** | **1.11×** | fp64 参照差 `7.4e-8` |
+
+### 12.2 ARM64 ゼロリンカ `elf-so`/`elf-exe`・`JOT-ARM64-CERT/2` 静的 WCET・独立 QEMU 8.2.2 実機実行
+- **ゼロリンカ `EM_AARCH64` 出力**：外部リンカ・libc なしで `ET_DYN`（`elf-so`、0 リロケーション・W^X・64 KiB セグメント整合・`.note.jot.cert`）と `ET_EXEC`（`elf-exe`、`svc #0` を `_start`/`__jot_cap_dispatch` に隔離し本体は `svc`/`hvc`/`smc` 禁止）を直接合成。
+- **独立 `qemu-aarch64-static` 8.2.2 実行検証（Colab）**：純粋 `@cap.grant(none)` の `arm64_exit42`（**5,136 B**・検証済み本体 88 B）を `qemu-aarch64-static` で実実行し、ループ和 `sum(1..12) - 36 = 42` を終了コード **`42`** として正常返却することを確認。
+- **`JOT-ARM64-CERT/2` 静的 WCET（全 3 RT カーネル `8,952 B` `elf-so`、`readelf` 検証済）**：
+  - `rt_pid_control_f32`：**54,968 / 60,000 cycles**
+  - `rt_rigid_step_f32`：**1,327,980 / 1,500,000 cycles**
+  - `rt_audio_biquad_f32`：**225,346 / 600,000 cycles**
+
+### 12.3 Stage 1 `1 MiB` VA アリーナ拡張と Peak RSS ゼロ悪化（Colab 実測）
+- `stage1/jotc.jots` の `Src`/`Work`/`Out` 仮想アドレス空間を `512 KiB → 1 MiB`（2 倍）へ拡張し、旧 `<= 511` 関数・`9` ファイル固定のテストピンを解除。
+- **Colab Linux 実測**：不動点 `jotc2 == jotc3`（SHA-256 `81be8026…26e3`）を維持したまま、遅延デマンドページングにより **単体カーネル Peak RSS `384 KiB`（8 ms）・自己コンパイル Peak RSS `1,024 KiB`（140 ms）** と実質メモリ増大ゼロを達成。
+- **Dual-OS 品質ゲート**：Windows MSVC (`/W4 /WX`)・WSL GCC 13.3 (`-Wall -Wextra -Werror`) ともに **警告 0・43/43 スイート・1,139/1,139 レビュー検査全通過**。
+
+---
+
+## 13. 正直な残課題と Phase 4.3〜4.4 への展望
 
 ### 現時点で正直に残っている課題
-- **GPU GEMM / Reduction の高度タイリング余地**：`gpu_gemm_f32` は基本の `16×16` スレッドタイル（1 スレッド 1 出力）で `nvcc` 同一タイル比 88%・1-way バンク衝突フリーを達成しているが、cuBLAS 級の `64×64` / `128×128` レジスタタイリング＋`float4` ベクトルロード・Tensor Core（`mma.sync`）対応は今後の拡張余地。
-- **Stage 1 `jotc` からの直接マルチアーキ出力**：現在 ARM64 NEON と GPU PTX は Stage 0 に統合済み。次ステップの **Phase 4.3** で Stage 1 `stage1/jotc` 自身のバックエンドを分離し、自己ホスト `jotc` から ARM64 / RISC-V（および PTX）を直接出力できるようにする。
+- **Tensor Core（`mma.sync`）および fp16/bf16 混合精度**：`gpu_gemm_f32` は FP32 CUDA Core ベースの `64×64×16` レジスタタイルで RTX 3070 Ti 4.15 TFLOP/s・Tesla T4 2.09 TFLOP/s まで到達したが、Tensor Core（`mma.sync`）やダブルバッファ非同期コピー（`cp.async`）は今後の拡張余地。
+- **Stage 1 `jotc` からの直接マルチアーキ出力**：現在 ARM64 NEON（`elf-obj`/`elf-so`/`elf-exe`＋WCET）と GPU PTX は Stage 0 で完結済み。次ステップの **Phase 4.3** で Stage 1 `stage1/jotc` 自身のバックエンドを分離し、自己ホスト `jotc` から ARM64 / RISC-V 64（RVV 1.0）を直接出力・認証できるようにする。
 
-### 次ステップ：Phase 4.3（マルチアーキ Stage 1：ARM64 / RISC-V RVV）→ 4.4（ゲーム／物理エンジン基盤）
-ハードリアルタイム核（4.1）と GPU PTX バックエンド（4.2）という 2 大支柱が実機検証まで完結した今、次は **Phase 4.3（マルチアーキテクチャ Stage 1 展開）**、そして総仕上げの **Phase 4.4（大規模 SoA ECS・CPU＋GPU 協調リアルタイム物理・ゲームエンジン基盤）** へ進みます！
+### 次ステップ：Phase 4.3（マルチアーキ Stage 1：RISC-V 64/RVV ＋ Stage 1 ARM64）→ 4.4（ゲーム／物理エンジン基盤）
+ブロッカー解除・ARM64 ゼロリンカ AOT/WCET・GPU 4.43× 高速化（4.2.5）まで完結した今、次は **Phase 4.3（マルチアーキテクチャ展開：RISC-V 64/RVV ＋ Stage 1 バックエンド分離）**、そして総仕上げの **Phase 4.4（大規模 SoA ECS・CPU＋GPU 協調リアルタイム物理・ゲームエンジン基盤）** へ進みます！
