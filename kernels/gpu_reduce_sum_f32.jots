@@ -1,0 +1,59 @@
+@unit gpu_reduce_sum_f32
+@cap.grant(none)
+@axiom spec(N:u64, X:region<f32, N>, BlockOut:region_mut<f32, N>) -> void {
+  fp.mode(strict_ieee, ftz_daz=off)
+  axiom.grounding(dim: X -> BlockOut, oracle: spec(0,X,BlockOut) == BlockOut)
+  req region.disjoint(X, BlockOut)
+  req proof.align(X, 4)
+  req proof.align(BlockOut, 4)
+  req proof.size(N <= 2147483647)
+  req proof.barrier_uniform()
+  req proof.bank_conflict_free()
+  req proof.zero_alloc()
+  ensures forall(b in 0..ceil_div(N, 256): BlockOut'[b] == warp_tree_sum(i in b*256..min(N, b*256+256): X[i]))
+  ensures writes(BlockOut)
+}
+@topology topo(N, X, BlockOut) {
+  gpu.block(256, 1, 1)
+  gpu.grid(ceil_div(N, 256), 1, 1)
+  gpu.shared(WarpSums, f32, 32)
+  tier.residency(X, gpu_global)
+  tier.residency(BlockOut, gpu_global)
+  tier.residency(WarpSums, gpu_shared)
+}
+@wave pipe<W=32>(N, X, BlockOut) verifies_algebraic(spec) {
+  %tx:u64 = gpu.tid_x()
+  %bx:u64 = gpu.bid_x()
+  %b8:u64 = bit.shl(%bx, 8)
+  %i:u64 = iadd(%b8, %tx)
+  %zf:f32 = const.f32(0.0)
+  %in:bool = cmp.lt(%i, N)
+  wave.if (%in) -> (%x:f32) {
+    %xv:f32 = load.scalar<f32>(X, %i)
+    wave.yield(%xv)
+  }
+  wave.else {
+    wave.yield(%zf)
+  }
+  %ws:f32 = gpu.warp_reduce_add(%x)
+  %lane:u64 = bit.and(%tx, 31)
+  %warp:u64 = bit.shr(%tx, 5)
+  %l0:bool = cmp.eq(%lane, 0)
+  wave.if (%l0) {
+    shared.store<f32>(WarpSums, %warp, %ws)
+  }
+  gpu.barrier()
+  %lt8:bool = cmp.lt(%lane, 8)
+  %p0:f32 = shared.load<f32>(WarpSums, %lane)
+  %p:f32 = select.scalar(%lt8, %p0, %zf)
+  %tot:f32 = gpu.warp_reduce_add(%p)
+  %t0:bool = cmp.eq(%tx, 0)
+  wave.if (%t0) {
+    store.scalar(BlockOut, %bx, %tot)
+  }
+  wave.return_void
+}
+@silicon[nvidia.ptx_sm75] lowers(pipe<W=32>) verifies_hybrid(spec) {
+  gpu.max_regs(32)
+  proof.hazard_free(no_trap, no_syscall, no_indirect_branch, barrier_uniform, shared_bounds)
+}

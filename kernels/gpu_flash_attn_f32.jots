@@ -1,0 +1,156 @@
+@unit gpu_flash_attn_f32
+@cap.grant(none)
+@axiom spec(Nq:u64, Nkv:u64, D:u64, Q:region<f32, Nq*D>, K:region<f32, Nkv*D>, V:region<f32, Nkv*D>, O:region_mut<f32, Nq*D>) -> void {
+  fp.mode(bounded_reassoc, ftz_daz=off)
+  axiom.grounding(dim: softmax(Q K^T / sqrt(D)) V -> O, oracle: spec(0,Nkv,D,Q,K,V,O) == O)
+  req region.disjoint(Q, K)
+  req region.disjoint(Q, V)
+  req region.disjoint(Q, O)
+  req region.disjoint(K, V)
+  req region.disjoint(K, O)
+  req region.disjoint(V, O)
+  req proof.align(Q, 4)
+  req proof.align(K, 4)
+  req proof.align(V, 4)
+  req proof.align(O, 4)
+  req proof.size(Nq <= 1048576)
+  req proof.size(Nkv <= 1048576)
+  req proof.size(D <= 64)
+  req proof.barrier_uniform()
+  req proof.bank_conflict_free()
+  req proof.zero_alloc()
+  ensures forall(i in 0..Nq, d in 0..D: O'[i*D+d] ~= sum(j in 0..Nkv: softmax_j(dot(Q[i], K[j]) / sqrt(D)) * V[j*D+d]))
+  ensures scratch_bytes(score_matrix) == 0
+  ensures writes(O)
+}
+@topology topo(Nq, Nkv, D, Q, K, V, O) {
+  gpu.block(32, 4, 1)
+  gpu.grid(ceil_div(Nq, 4), 1, 1)
+  gpu.shared(Ks, f32, 2048)
+  gpu.shared(Vs, f32, 2048)
+  tier.residency(Q, gpu_global)
+  tier.residency(K, gpu_global)
+  tier.residency(V, gpu_global)
+  tier.residency(O, gpu_global)
+  tier.residency(Ks, gpu_shared)
+  tier.residency(Vs, gpu_shared)
+}
+@wave pipe<W=32>(Nq, Nkv, D, Q, K, V, O) verifies_algebraic(spec) {
+  %lane:u64 = gpu.tid_x()
+  %wy:u64 = gpu.tid_y()
+  %bq:u64 = gpu.bid_x()
+  %w32:u64 = bit.shl(%wy, 5)
+  %t:u64 = iadd(%w32, %lane)
+  %q4:u64 = bit.shl(%bq, 2)
+  %row:u64 = iadd(%q4, %wy)
+  %valid:bool = cmp.lt(%row, Nq)
+  %zf:f32 = const.f32(0.0)
+  %one:f32 = const.f32(1.0)
+  %low:f32 = const.f32(-3.4028234e38)
+  %di:i32 = cast.trunc<i32>(D)
+  %df:f32 = cast.i32_to_f32(%di)
+  %dr:f32 = fsqrt(%df)
+  %scale:f32 = fdiv(%one, %dr)
+  %l32:u64 = iadd(%lane, 32)
+  %in0:bool = cmp.lt(%lane, D)
+  %in1:bool = cmp.lt(%l32, D)
+  %qb:u64 = imul(%row, D)
+  %qi0:u64 = iadd(%qb, %lane)
+  %qi1:u64 = iadd(%qb, %l32)
+  %ok0:bool = bit.and(%valid, %in0)
+  %ok1:bool = bit.and(%valid, %in1)
+  wave.if (%ok0) -> (%q0:f32) {
+    %qv0:f32 = load.scalar<f32>(Q, %qi0)
+    wave.yield(%qv0)
+  }
+  wave.else {
+    wave.yield(%zf)
+  }
+  wave.if (%ok1) -> (%q1:f32) {
+    %qv1:f32 = load.scalar<f32>(Q, %qi1)
+    wave.yield(%qv1)
+  }
+  wave.else {
+    wave.yield(%zf)
+  }
+  %n31:u64 = iadd(Nkv, 31)
+  %ntile:u64 = bit.shr(%n31, 5)
+  %tsz:u64 = bit.shl(D, 5)
+  %kvn:u64 = imul(Nkv, D)
+  %c32:u64 = const.u64(32)
+  wave.for %jt = 0 to %ntile step 1 iter(%m = %low, %l = %zf, %a0 = %zf, %a1 = %zf) -> (%mf, %lf, %a0f, %a1f) {
+    proof.terminates(steps = (Nkv + 31) / 32)
+    %base:u64 = bit.shl(%jt, 5)
+    %gb:u64 = imul(%base, D)
+    wave.for %s = 0 to 16 step 1 {
+      proof.terminates(steps = 16)
+      %s7:u64 = bit.shl(%s, 7)
+      %e:u64 = iadd(%s7, %t)
+      %ein:bool = cmp.lt(%e, %tsz)
+      %g:u64 = iadd(%gb, %e)
+      %gin:bool = cmp.lt(%g, %kvn)
+      %lok:bool = bit.and(%ein, %gin)
+      wave.if (%lok) -> (%kx:f32, %vx:f32) {
+        %kl:f32 = load.scalar<f32>(K, %g)
+        %vl:f32 = load.scalar<f32>(V, %g)
+        wave.yield(%kl, %vl)
+      }
+      wave.else {
+        wave.yield(%zf, %zf)
+      }
+      shared.store<f32>(Ks, %e, %kx)
+      shared.store<f32>(Vs, %e, %vx)
+    }
+    gpu.barrier()
+    %rem:u64 = isub(Nkv, %base)
+    %part:bool = cmp.lt(%rem, %c32)
+    %nj:u64 = select.scalar(%part, %rem, %c32)
+    wave.for %j = 0 to %nj step 1 iter(%mj = %m, %lj = %l, %b0 = %a0, %b1 = %a1) -> (%mo, %lo, %b0o, %b1o) {
+      proof.terminates(steps = 32)
+      %jd:u64 = imul(%j, D)
+      %i0:u64 = iadd(%jd, %lane)
+      %i1:u64 = iadd(%jd, %l32)
+      %kr0:f32 = shared.load<f32>(Ks, %i0)
+      %kr1:f32 = shared.load<f32>(Ks, %i1)
+      %vr0:f32 = shared.load<f32>(Vs, %i0)
+      %vr1:f32 = shared.load<f32>(Vs, %i1)
+      %k0:f32 = select.scalar(%in0, %kr0, %zf)
+      %k1:f32 = select.scalar(%in1, %kr1, %zf)
+      %v0:f32 = select.scalar(%in0, %vr0, %zf)
+      %v1:f32 = select.scalar(%in1, %vr1, %zf)
+      %pd0:f32 = fmul(%q0, %k0)
+      %pd:f32 = ffma(%q1, %k1, %pd0)
+      %dot:f32 = gpu.warp_reduce_add(%pd)
+      %sc:f32 = fmul(%dot, %scale)
+      %mn:f32 = fmax(%mj, %sc)
+      %dm:f32 = fsub(%mj, %mn)
+      %al:f32 = fexp.fast(%dm)
+      %ds:f32 = fsub(%sc, %mn)
+      %p:f32 = fexp.fast(%ds)
+      %ln:f32 = ffma(%lj, %al, %p)
+      %x0:f32 = fmul(%b0, %al)
+      %n0:f32 = ffma(%p, %v0, %x0)
+      %x1:f32 = fmul(%b1, %al)
+      %n1:f32 = ffma(%p, %v1, %x1)
+      wave.yield(%mn, %ln, %n0, %n1)
+    }
+    gpu.barrier()
+    wave.yield(%mo, %lo, %b0o, %b1o)
+  }
+  %pos:bool = cmp.gt(%lf, %zf)
+  wave.if (%ok0) {
+    %o0:f32 = fdiv(%a0f, %lf)
+    %w0:f32 = select.scalar(%pos, %o0, %zf)
+    store.scalar(O, %qi0, %w0)
+  }
+  wave.if (%ok1) {
+    %o1:f32 = fdiv(%a1f, %lf)
+    %w1:f32 = select.scalar(%pos, %o1, %zf)
+    store.scalar(O, %qi1, %w1)
+  }
+  wave.return_void
+}
+@silicon[nvidia.ptx_sm75] lowers(pipe<W=32>) verifies_hybrid(spec) {
+  gpu.max_regs(96)
+  proof.hazard_free(no_trap, no_syscall, no_indirect_branch, barrier_uniform, shared_bounds)
+}

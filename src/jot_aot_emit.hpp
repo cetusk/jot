@@ -67,9 +67,17 @@
 // unverified unit (aot.unverified_unit), any @cap.grant capability in a library format (aot.requires_pure_unit) and code
 // whose SHA-256 is not the certified sha256_code (aot.code_digest_mismatch). Output is a pure function of the input (zero
 // timestamps). The record of an executable also names its granted_caps.
+//
+// ---- Phase 4.2: --format ptx ------------------------------------------------------------------------------------------
+// emit_ptx() compiles a GPU-native @wave unit (gpu.block in @topology) or a 1D-parallel pure CPU unit (cross-ISA lowering)
+// with compile_ptx_unit(), which certifies the PTX with the independent JOT-PTX-CERT/1 TCB, and returns the artifact text:
+// six `// JOT-PTX-CERT/1 ...` provenance lines (unit, target, block, insts / regs / shared_B / bank_way / barrier
+// uniformity / WCET, sha256_ptx, cert_digest, ir_root) followed by exactly the certified PTX bytes, re-checked against
+// sha256_ptx before return (aot.ptx_digest_mismatch). Deterministic: a pure function of the IR and the target.
 #pragma once
 
 #include "jot_aot_exe_runtime.hpp"
+#include "jot_ptx_compiler.hpp"
 #include "jot_tcb.hpp"
 
 #include <algorithm>
@@ -2338,6 +2346,28 @@ inline std::expected<std::string, std::string> emit_rust_ffi(const EmitInput& in
     r += std::format("    pub static {}: [u8; 32];\n", P.root_sym);
     r += "}\n";
     return r;
+}
+
+// ---- Phase 4.2: certified PTX artifact ------------------------------------------------------------------------------
+inline constexpr std::string_view kPtxFormatName = "ptx";
+
+struct PtxArtifact {
+    PtxBuildResult build;  // the certified build (cert.verified, cert.sha256_ptx == sha256(build.ptx))
+    std::string text;      // the bytes written by `jot build --format ptx`: provenance header + build.ptx
+};
+
+inline std::expected<PtxArtifact, std::string> emit_ptx(const UnitIR& ir, const PtxBuildOptions& opt = {}) {
+    auto b = compile_ptx_unit(ir, opt);
+    if (!b) return std::unexpected(b.error());
+    PtxArtifact a;
+    a.build = std::move(*b);
+    if (!a.build.cert.verified || !ptx_certificate_intact(a.build.cert)) return detail::err("aot.unverified_unit", "the PTX certificate is not VERIFIED");
+    a.text = ptx_artifact_text(a.build);
+    const auto body = ptx_artifact_body(a.text);
+    if (!body || !ptx_certificate_binds(a.build.cert, *body)) {
+        return detail::err("aot.ptx_digest_mismatch", "the artifact body is not the certified PTX (sha256_ptx)");
+    }
+    return a;
 }
 
 }  // namespace jot::aot

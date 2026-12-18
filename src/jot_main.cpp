@@ -80,10 +80,16 @@
 //   Phase S3 bench extension ("phase_s3"): stage1/jotc.jots through the 3-stage bootstrap jot -> jotc1 -> jotc2 -> jotc3
 //                            (jotc2 == jotc3 byte for byte, the other system's format included), then the four CLI examples
 //                            compiled by jotc2 and compared with the executables Stage 0 emits for them.
+//   Phase 4.2 (docs/PHASE_4_2_SPEC.md): GPU PTX backend. `jot verify <unit> [--arch ptx]` (automatic for gpu.block units)
+//                            certifies the emitted PTX with the independent JOT-PTX-CERT/1 TCB and runs the CTA/warp emulator;
+//                            `jot build <unit> --format ptx [--arch ptx] [--sm sm_XX] -o <out.ptx>` writes the certified PTX
+//                            behind a `// JOT-PTX-CERT/1` provenance header; `jot view <unit> --arch ptx` projects it;
+//                            `jot bench --gpu` checks emulator / CPU JIT / live CUDA (nvcuda.dll, libcuda.so.1) parity and times it.
 #include "jot_aot_emit.hpp"
 #include "jot_arm64_encoder.hpp"
 #include "jot_arm64_wave_compiler.hpp"
 #include "jot_cache.hpp"
+#include "jot_cuda_runtime.hpp"
 #include "jot_hybrid_verify.hpp"
 #include "jot_ir.hpp"
 #include "jot_multicore.hpp"
@@ -96,6 +102,7 @@
 #include "jot_x64_encoder.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <chrono>
 #include <cmath>
@@ -965,7 +972,173 @@ void print_tier(std::string_view tag, const TierReport& t, bool cached) {
     if (!t.diagnostics.empty()) print_diagnostics(t.diagnostics);
 }
 
-int cmd_verify(const std::filesystem::path& path, bool json, const CacheOptions& copt) {
+// =====================================================================================
+// Phase 4.2: PTX verification (`jot verify <unit> [--arch ptx]`)
+// =====================================================================================
+// Front end shared by verify / bench: parse (+ @import) -> canonical -> .jots/.jotb bijection -> Merkle root.
+struct PtxFrontEnd {
+    UnitIR ir;
+    bool source_canonical = false;
+    size_t jotb_bytes = 0;
+    Digest merkle{};
+    std::vector<std::string> steps;
+};
+
+std::expected<PtxFrontEnd, std::string> ptx_front_end(const std::filesystem::path& path) {
+    PtxFrontEnd F;
+    if (!sha256_self_test()) return std::unexpected(std::string("SHA-256 known-answer self-test FAILED"));
+    F.steps.push_back("[sha256]      FIPS 180-4 known-answer self-test: OK");
+    auto src = read_file(path);
+    if (!src) return std::unexpected(src.error());
+    auto ir = parse_jots(*src);
+    if (!ir) return std::unexpected(std::format("parse error: {}", ir.error().str()));
+    std::string lf = *src;
+    std::erase(lf, '\r');
+    F.source_canonical = lf == format_jots(*ir);
+    auto merged = resolve_imports(std::move(*ir), path);
+    if (!merged) return std::unexpected(std::format("import error: {}", merged.error().str()));
+    F.ir = std::move(*merged);
+    F.steps.push_back(std::format("[parse]       OK  unit={}  directives={}  statements={}", F.ir.find("unit") ? F.ir.find("unit")->header : "?",
+                                  F.ir.directives.size(), F.ir.statement_count()));
+    const std::string canonical = format_jots(F.ir);
+    auto reparsed = parse_jots(canonical);
+    if (!reparsed || *reparsed != F.ir) return std::unexpected(std::string("canonical text does not re-parse to the same IR"));
+    const std::vector<uint8_t> jotb = serialize_jotb(F.ir);
+    auto back = deserialize_jotb(jotb);
+    if (!back) return std::unexpected(std::format(".jotb decode failed: {}", back.error()));
+    if (*back != F.ir || serialize_jotb(*back) != jotb || format_jots(*back) != canonical) return std::unexpected(std::string(".jotb round trip is not identical"));
+    F.merkle = merkle_root(F.ir);
+    if (merkle_root(*back) != F.merkle) return std::unexpected(std::string("Merkle root differs after round trip"));
+    F.jotb_bytes = jotb.size();
+    F.steps.push_back(std::format("[canonical]   source is byte-canonical .jots: {}", F.source_canonical ? "yes" : "NO (normalized)"));
+    F.steps.push_back(std::format("[bijection]   .jots -> UnitIR -> .jotb ({} B) -> UnitIR -> .jots : IDENTICAL", F.jotb_bytes));
+    F.steps.push_back(std::format("[merkle]      root = {}", to_hex(F.merkle)));
+    return F;
+}
+
+std::string ptx_cert_line(const PtxCertificate& c) {
+    return std::format("{} {}  insts={} shared_B={} regs={} bank_way={} barrier_uniform={} cert_digest={}", kPtxCertSchema, c.verified ? "VERIFIED" : "REJECTED",
+                       c.inst_count, c.shared_bytes, c.reg_count, c.worst_bank_conflict_way, c.barrier_uniform ? "PASS" : "FAIL", to_hex(c.cert_digest));
+}
+
+int cmd_verify_ptx(const std::filesystem::path& path, bool json, bool explicit_arch) {
+    auto reject = [&](const std::string& why) {
+        if (json) {
+            jot_io::println("{}", JObj()
+                                      .add("schema", jstr("jot.verify.ptx/1"))
+                                      .add("file", jstr(path.string()))
+                                      .add("verdict", jstr("REJECTED"))
+                                      .add("error", jstr(why))
+                                      .str());
+        } else {
+            jot_io::println("  REJECTED: {}", why);
+            jot_io::println("");
+            jot_io::println("RESULT: REJECTED  ({})", path.string());
+        }
+        return 2;
+    };
+    if (!json) jot_io::println("jot verify {}  --arch ptx{}", path.string(), explicit_arch ? "" : "  (GPU-native unit: gpu.block in @topology)");
+    auto F = ptx_front_end(path);
+    if (!F) return reject(F.error());
+    if (!json) {
+        for (const auto& st : F->steps) jot_io::println("  {}", st);
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    auto b = compile_ptx_unit(F->ir);
+    const double compile_us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+    if (!b) return reject(b.error());
+    const PtxCertificate& c = b->cert;
+    // the independent TCB, re-run on the exact bytes under the contract re-derived from the IR
+    const PtxCertificate again = verify_ptx_kernel(F->ir, b->ptx);
+    const bool reverified = again.verified && again.cert_digest == c.cert_digest && ptx_certificate_binds(c, b->ptx) && ptx_certificate_intact(c);
+    if (!reverified) return reject("independent re-verification of the emitted PTX did not reproduce the certificate");
+    // deterministic emulator smoke: empty, 1-element and 37-element launches; the 37 run twice (bit-identical outputs)
+    std::vector<PtxSmokeRun> smoke;
+    for (uint64_t v : {uint64_t(0), uint64_t(1), uint64_t(37), uint64_t(37)}) smoke.push_back(ptx_emulator_smoke(*b, F->ir, v));
+    bool emu_ok = true;
+    for (const PtxSmokeRun& r : smoke) emu_ok &= r.ok();
+    const bool deterministic = smoke[2].checksum == smoke[3].checksum && smoke[2].emu.steps == smoke[3].emu.steps;
+    emu_ok &= deterministic;
+    const bool ok = c.verified && emu_ok;
+    if (json) {
+        JArr runs;
+        for (size_t i = 0; i + 1 < smoke.size(); ++i) {
+            const PtxSmokeRun& r = smoke[i];
+            runs.add(JObj()
+                         .add("u64_params", jnum(r.scalar))
+                         .add("grid", std::format("[{},{},{}]", r.launch.grid_dim[0], r.launch.grid_dim[1], r.launch.grid_dim[2]))
+                         .add("code", jstr(r.error.empty() ? r.emu.code : std::string("error")))
+                         .add("message", jstr(r.error.empty() ? r.emu.message : r.error))
+                         .add("steps", jnum(r.emu.steps))
+                         .add("barriers", jnum(r.emu.barriers))
+                         .add("shuffles", jnum(r.emu.shuffles))
+                         .add("checksum", jstr(std::format("{:016x}", r.checksum)))
+                         .str());
+        }
+        jot_io::println("{}", JObj()
+                                  .add("schema", jstr("jot.verify.ptx/1"))
+                                  .add("file", jstr(path.string()))
+                                  .add("unit", jstr(b->unit))
+                                  .add("lowering", jstr(b->gpu_native ? "gpu-native" : "cross-isa-1d"))
+                                  .add("target", jstr(c.target_sm))
+                                  .add("ptx_version", jstr(c.ptx_version))
+                                  .add("block", std::format("[{},{},{}]", c.block_dim[0], c.block_dim[1], c.block_dim[2]))
+                                  .add("ir_root", jstr(to_hex(F->merkle)))
+                                  .add("source_canonical", jbool(F->source_canonical))
+                                  .add("jotb_bytes", jnum(uint64_t(F->jotb_bytes)))
+                                  .add("cert_schema", jstr(kPtxCertSchema))
+                                  .add("cert_verified", jbool(c.verified))
+                                  .add("insts", jnum(c.inst_count))
+                                  .add("shared_B", jnum(c.shared_bytes))
+                                  .add("regs", jnum(uint64_t(c.reg_count)))
+                                  .add("bank_way", jnum(uint64_t(c.worst_bank_conflict_way)))
+                                  .add("barrier_uniform", jstr(c.barrier_uniform ? "PASS" : "FAIL"))
+                                  .add("barriers", jnum(uint64_t(c.barrier_count)))
+                                  .add("shfl", jnum(uint64_t(c.shfl_count)))
+                                  .add("wcet_upper_cycles", c.wcet_bounded ? jnum(c.wcet_upper_cycles) : std::string("null"))
+                                  .add("wcet_budget_cycles", jnum(c.wcet_budget_cycles))
+                                  .add("sha256_ptx", jstr(to_hex(c.sha256_ptx)))
+                                  .add("cert_digest", jstr(to_hex(c.cert_digest)))
+                                  .add("compile_us", jnum(compile_us))
+                                  .add("emulator", runs.str())
+                                  .add("emulator_deterministic", jbool(deterministic))
+                                  .add("verdict", jstr(ok ? "VERIFIED" : "REJECTED"))
+                                  .str());
+        return ok ? 0 : 2;
+    }
+    jot_io::println("  [compile]     {} -> PTX {} {} ({} lines, {:.0f} us): {}", b->gpu_native ? "gpu-native @wave" : "cross-ISA 1D", c.ptx_version, c.target_sm,
+                    std::count(b->ptx.begin(), b->ptx.end(), '\n'), compile_us, b->lowering);
+    jot_io::println("  [launch]      block {}x{}x{}  grid ({}, {}, {})", c.block_dim[0], c.block_dim[1], c.block_dim[2], b->grid[0].text,
+                    b->grid[1].text.empty() ? "1" : b->grid[1].text, b->grid[2].text.empty() ? "1" : b->grid[2].text);
+    jot_io::println("  [tcb]         barriers={} (uniform: {}) shfl={} branches={} (thread-varying {}) shared accesses={} wcet={}{}", c.barrier_count,
+                    c.barrier_uniform ? "PASS" : "FAIL", c.shfl_count, c.branch_count, c.varying_branch_count, c.shared_access_count,
+                    c.wcet_bounded ? std::format("{} cycles/thread", c.wcet_upper_cycles) : std::string("unbounded"),
+                    c.wcet_budget_cycles ? std::format(" <= budget {}", c.wcet_budget_cycles) : std::string());
+    for (const PtxSharedInfo& x : c.shared) {
+        jot_io::println("  [shared]      {:<10} {}[{}]  bytes [{}, {})", x.name, x.type, x.count, x.offset, x.offset + x.bytes);
+    }
+    jot_io::println("  [re-verify]   independent verify_ptx_kernel(IR contract, PTX bytes): identical cert_digest, sha256_ptx bound");
+    for (size_t i = 0; i + 1 < smoke.size(); ++i) {
+        const PtxSmokeRun& r = smoke[i];
+        jot_io::println("  [emulator]    u64 params={:<3} grid {}x{}x{}  {}  steps={} barriers={} shuffles={} out={:016x}", r.scalar, r.launch.grid_dim[0],
+                        r.launch.grid_dim[1], r.launch.grid_dim[2], r.error.empty() ? r.emu.code : "error: " + r.error, r.emu.steps, r.emu.barriers, r.emu.shuffles,
+                        r.checksum);
+        if (r.error.empty() && !r.emu.ok) jot_io::println("                {}", r.emu.message);
+    }
+    jot_io::println("  [emulator]    deterministic re-run: {}", deterministic ? "bit-identical" : "DIFFERS");
+    jot_io::println("");
+    jot_io::println("{}", ptx_cert_line(c));
+    jot_io::println("");
+    jot_io::println("RESULT: {}  ({})", ok ? "VERIFIED" : "REJECTED", b->unit);
+    return ok ? 0 : 2;
+}
+
+int cmd_verify(const std::filesystem::path& path, bool json, const CacheOptions& copt, std::string_view arch = {}) {
+    if (arch == "ptx") return cmd_verify_ptx(path, json, true);
+    if (arch.empty()) {
+        // Phase 4.2: a GPU-native unit (gpu.block in @topology) has no CPU lowering: verify its PTX
+        if (auto ir = load_jots_with_imports(path); ir && is_gpu_native_unit(*ir)) return cmd_verify_ptx(path, json, false);
+    }
     if (json) {
         auto P = run_pipeline(path);
         if (!P) {
@@ -1036,6 +1209,12 @@ void print_usage(FILE* f) {
     jot_io::println(f, "           standalone AOT artifact of a verified pure unit (zero external assembler / linker) + C23 / Rust FFI bindings;");
     jot_io::println(f, "           pe-exe / elf-exe: standalone console program (x86-64; @cap.grant units allowed, no CRT / libc, no FFI headers);");
     jot_io::println(f, "           arm64: generic @wave -> AArch64 NEON + ARM64 Minimal TCB, --format elf-obj (EM_AARCH64)");
+    jot_io::println(f, "       jot build <file.jots> --format ptx [--arch ptx] [--sm sm_75|sm_80|sm_86|sm_89] -o <out.ptx> [--json]");
+    jot_io::println(f, "           Phase 4.2: GPU-native @wave or cross-ISA 1D unit -> JOT-PTX-CERT/1-certified PTX with a // JOT-PTX-CERT/1 provenance header");
+    jot_io::println(f, "       jot verify <file.jots> --arch ptx   (automatic for gpu.block units)   |   jot view <file.jots> --arch ptx");
+    jot_io::println(f, "           JOT-PTX-CERT/1 (barrier uniformity, 32-bank conflicts, shared / register budgets, GPU WCET) + CTA/warp emulator");
+    jot_io::println(f, "       jot bench --gpu [examples-dir] [--json]");
+    jot_io::println(f, "           Phase 4.2: 4 GPU kernels + 4 cross-ISA units: emulator / CPU parity, live CUDA (nvcuda.dll / libcuda.so.1) parity + timing");
     jot_io::println(f, "       jot bench [examples-dir] [--json]");
     jot_io::println(f, "           certify every unit, check correctness, benchmark vs MSVC / GCC baselines; phase2_5: live AOT .dll / .so + 20-unit ARM64 parity; phase_s1 / phase_s2: standalone executables; phase_s3: self-hosted bootstrap");
     jot_io::println(f, "       jot probe [--json]");
@@ -1078,6 +1257,7 @@ int cmd_view(const std::vector<std::string>& args, bool json) {
     ProjectFormat fmt = json ? ProjectFormat::Json : ProjectFormat::Text;
     std::string file;
     bool bad = false;
+    bool ptx_arch = false, arch_given = false;  // Phase 4.2: --arch ptx (default for GPU-native units)
     for (size_t i = 1; i < args.size() && !bad; ++i) {
         const std::string& a = args[i];
         if (a == "--arch" || a == "--format") {
@@ -1087,9 +1267,11 @@ int cmd_view(const std::vector<std::string>& args, bool json) {
             }
             const std::string& v = args[++i];
             if (a == "--arch") {
-                if (v == "x86_64" || v == "x86-64" || v == "x64") opt.arch = ProjectArch::X86_64;
-                else if (v == "arm64" || v == "aarch64") opt.arch = ProjectArch::Arm64;
-                else if (v == "both") opt.arch = ProjectArch::Both;
+                ptx_arch = v == "ptx";
+                if (ptx_arch) arch_given = true;
+                else if (v == "x86_64" || v == "x86-64" || v == "x64") opt.arch = ProjectArch::X86_64, arch_given = true;
+                else if (v == "arm64" || v == "aarch64") opt.arch = ProjectArch::Arm64, arch_given = true;
+                else if (v == "both") opt.arch = ProjectArch::Both, arch_given = true;
                 else bad = true;
             } else {
                 if (v == "text") fmt = ProjectFormat::Text;
@@ -1120,6 +1302,15 @@ int cmd_view(const std::vector<std::string>& args, bool json) {
     };
     auto ir = load_jots_with_imports(file);
     if (!ir) return fail(std::format("parse error: {}", ir.error().str()));
+    if (ptx_arch || (!arch_given && is_gpu_native_unit(*ir))) {
+        PtxProjectOptions popt;
+        popt.run_emulator = opt.run_emulator;
+        auto view = project_ptx_unit(*ir, fmt, popt);
+        if (!view) return fail(view.error());
+        std::fwrite(view->data(), 1, view->size(), stdout);
+        if (view->empty() || view->back() != '\n') std::fputc('\n', stdout);
+        return 0;
+    }
     auto rep = project_unit(*ir, opt);
     if (!rep) return fail(rep.error());
     const std::string out = render_projection(*rep, fmt);
@@ -2046,9 +2237,78 @@ std::expected<void, std::string> write_files_atomically(const std::vector<std::p
 }
 
 // args[0] == "build". `--json` was already stripped by main.
+// Phase 4.2: jot build <unit> --format ptx [--arch ptx] [--sm sm_75|sm_80|sm_86|sm_89] -o <out.ptx>
+int cmd_build_ptx(const std::string& file, const std::string& out, const std::string& sm, bool json) {
+    auto fail = [&](const std::string& why) {
+        if (json) {
+            jot_io::println("{}", JObj()
+                                      .add("schema", jstr("jot.build/1"))
+                                      .add("file", jstr(file))
+                                      .add("arch", jstr("ptx"))
+                                      .add("format", jstr(aot::kPtxFormatName))
+                                      .add("result", jstr("REJECTED"))
+                                      .add("error", jstr(why))
+                                      .str());
+        } else {
+            jot_io::println("  REJECTED: {}", why);
+            jot_io::println("");
+            jot_io::println("RESULT: REJECTED  (no artifact written)");
+        }
+        return 2;
+    };
+    if (!json) jot_io::println("jot build {}  --format ptx --arch ptx{}", file, sm.empty() ? std::string() : " --sm " + sm);
+    std::vector<std::filesystem::path> imported;
+    auto ir = load_jots_with_imports(file, &imported);
+    if (!ir) return fail(std::format("parse error: {}", ir.error().str()));
+    for (const std::filesystem::path& f : imported) {
+        if (paths_alias(std::filesystem::absolute(out).lexically_normal(), f)) return fail(std::format("output '{}' would overwrite an imported file", out));
+    }
+    PtxBuildOptions opt;
+    opt.sm = sm;
+    auto art = aot::emit_ptx(*ir, opt);
+    if (!art) return fail(art.error());
+    if (auto w = write_files_atomically({{out, art->text}}); !w) return fail(w.error());
+    const PtxCertificate& c = art->build.cert;
+    if (json) {
+        jot_io::println("{}", JObj()
+                                  .add("schema", jstr("jot.build/1"))
+                                  .add("file", jstr(file))
+                                  .add("unit", jstr(art->build.unit))
+                                  .add("arch", jstr("ptx"))
+                                  .add("format", jstr(aot::kPtxFormatName))
+                                  .add("target", jstr(c.target_sm))
+                                  .add("ptx_version", jstr(c.ptx_version))
+                                  .add("lowering", jstr(art->build.gpu_native ? "gpu-native" : "cross-isa-1d"))
+                                  .add("output", jstr(out))
+                                  .add("bytes", jnum(uint64_t(art->text.size())))
+                                  .add("ptx_bytes", jnum(uint64_t(art->build.ptx.size())))
+                                  .add("entry", jstr(art->build.entry))
+                                  .add("cert_schema", jstr(kPtxCertSchema))
+                                  .add("insts", jnum(c.inst_count))
+                                  .add("shared_B", jnum(c.shared_bytes))
+                                  .add("regs", jnum(uint64_t(c.reg_count)))
+                                  .add("bank_way", jnum(uint64_t(c.worst_bank_conflict_way)))
+                                  .add("barrier_uniform", jstr(c.barrier_uniform ? "PASS" : "FAIL"))
+                                  .add("sha256_ptx", jstr(to_hex(c.sha256_ptx)))
+                                  .add("cert_digest", jstr(to_hex(c.cert_digest)))
+                                  .add("ir_root", jstr(to_hex(c.ir_root)))
+                                  .add("result", jstr("BUILT"))
+                                  .str());
+        return 0;
+    }
+    jot_io::println("  [verify]    {}", ptx_cert_line(c));
+    jot_io::println("  [emit]      ptx {} -> {}  ({} B: provenance header {} B + certified PTX {} B, entry {})", c.target_sm, out, art->text.size(),
+                    art->text.size() - art->build.ptx.size(), art->build.ptx.size(), art->build.entry);
+    jot_io::println("  [sha256]    ptx = {}", to_hex(c.sha256_ptx));
+    jot_io::println("  [ir_root]   {}", to_hex(c.ir_root));
+    jot_io::println("");
+    jot_io::println("RESULT: BUILT  {} ({})", out, art->build.entry);
+    return 0;
+}
+
 int cmd_build(const std::vector<std::string>& args, bool json, const CacheOptions& copt) {
-    std::string file, out, c_header, rs, fmt_s, arch_s;
-    bool fmt_given = false, arch_given = false, out_given = false, h_given = false, rs_given = false;
+    std::string file, out, c_header, rs, fmt_s, arch_s, sm_s;
+    bool fmt_given = false, arch_given = false, out_given = false, h_given = false, rs_given = false, sm_given = false;
     std::string bad;
     for (size_t i = 1; i < args.size() && bad.empty(); ++i) {
         const std::string& a = args[i];
@@ -2059,6 +2319,7 @@ int cmd_build(const std::vector<std::string>& args, bool json, const CacheOption
         else if (a == "-o" || a == "--output") dst = &out, seen = &out_given;
         else if (a == "--emit-c-header") dst = &c_header, seen = &h_given;
         else if (a == "--emit-rs") dst = &rs, seen = &rs_given;
+        else if (a == "--sm") dst = &sm_s, seen = &sm_given;
         if (dst) {
             if (*seen) bad = std::format("{} given twice", a);
             else if (i + 1 >= args.size() || args[i + 1].empty() || args[i + 1].starts_with("--")) bad = std::format("{} needs a value", a);
@@ -2071,6 +2332,21 @@ int cmd_build(const std::vector<std::string>& args, bool json, const CacheOption
             file = a;
         }
     }
+    // Phase 4.2: --format ptx (optionally --arch ptx, --sm sm_75|sm_80|sm_86|sm_89)
+    const bool ptx = fmt_given && fmt_s == aot::kPtxFormatName;
+    if (bad.empty() && (ptx || (arch_given && arch_s == "ptx"))) {
+        if (file.empty()) bad = "missing <file.jots>";
+        else if (!ptx) bad = "--arch ptx emits --format ptx only";
+        else if (!out_given) bad = "missing -o <out>";
+        else if (arch_given && arch_s != "ptx") bad = std::format("--format ptx needs --arch ptx (got '{}')", arch_s);
+        else if (h_given || rs_given) bad = "--format ptx has no C / Rust FFI bindings (load it through jot_cuda_runtime.hpp)";
+        else if (sm_given && sm_s != "sm_75" && sm_s != "sm_80" && sm_s != "sm_86" && sm_s != "sm_89") bad = std::format("invalid --sm '{}' (sm_75|sm_80|sm_86|sm_89)", sm_s);
+        else if (paths_alias(std::filesystem::absolute(out).lexically_normal(), std::filesystem::absolute(file).lexically_normal())) {
+            bad = std::format("output '{}' would overwrite the source", out);
+        }
+        if (bad.empty()) return cmd_build_ptx(file, out, sm_s, json);
+    }
+    if (bad.empty() && sm_given) bad = "--sm applies to --format ptx only";
     std::optional<aot::Format> fmt;
     std::optional<aot::Arch> arch = aot::Arch::X86_64;
     if (bad.empty()) {
@@ -2147,6 +2423,9 @@ int cmd_build(const std::vector<std::string>& args, bool json, const CacheOption
     Arm64Certificate arm_cert;
     aot::EmitInput in;
     std::string verify_line;
+    if (auto gir = load_jots_with_imports(file); gir && is_gpu_native_unit(*gir)) {
+        return fail("aot.gpu_native_unit: a gpu.block(...) unit has no CPU lowering; build it with --format ptx");
+    }
     if (*arch == aot::Arch::X86_64) {
         auto p = run_pipeline(file);
         if (!p) return fail(p.error());
@@ -8041,6 +8320,718 @@ int cmd_bench(const std::filesystem::path& examples, bool json) {
     return all_ok ? 0 : 3;
 }
 
+// =====================================================================================
+// Phase 4.2: jot bench --gpu
+// =====================================================================================
+// Every GPU-native kernel and cross-ISA unit is compiled and JOT-PTX-CERT/1-certified, then run on the deterministic
+// CTA/warp emulator and checked bit for bit against a reference: the Stage 0 CPU JIT of the same unit (for
+// gpu_rigid_step_f32: the Phase 4.1 rt_rigid_step_f32), or an exact C++ model of the kernel's IEEE operation order.
+// With a CUDA driver the same cases run live (CudaKernel::load_verified_ptx -> cuLaunchKernel) and must match the
+// emulator bit for bit; then CUevent timings and a GpuRtBridge -> RtTripleBuffer frame loop.
+namespace gpu_bench {
+
+struct Arg {
+    enum K { U64, F32, RO, RW } k = U64;
+    uint64_t u = 0;
+    float f = 0;
+    std::vector<float> v;
+    static Arg u64(uint64_t x) { return {U64, x, 0, {}}; }
+    static Arg f32(float x) { return {F32, 0, x, {}}; }
+    static Arg ro(std::vector<float> x) { return {RO, 0, 0, std::move(x)}; }
+    static Arg rw(std::vector<float> x) { return {RW, 0, 0, std::move(x)}; }
+};
+using Args = std::vector<Arg>;
+
+struct Out {
+    bool ok = false;
+    std::string err;
+    std::vector<std::vector<float>> rw;  // writable regions after the run, in parameter order
+};
+
+Out failed(std::string why) {
+    Out o;
+    o.err = std::move(why);
+    return o;
+}
+
+std::vector<float> rnd(size_t n, uint64_t seed, float lo = -1.0f, float hi = 1.0f) {
+    uint64_t st = seed * 0x9E3779B97F4A7C15ull + 1;
+    std::vector<float> v(n);
+    for (float& x : v) {
+        uint64_t z = (st += 0x9E3779B97F4A7C15ull);
+        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+        z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+        z ^= z >> 31;
+        x = lo + (hi - lo) * float(double(z >> 40) * 0x1.0p-24);
+    }
+    return v;
+}
+
+Out run_emu(const PtxBuildResult& b, Args a) {
+    std::vector<PtxEmuArg> e;
+    for (Arg& x : a) {
+        if (x.k == Arg::U64) e.push_back(PtxEmuArg::u64(x.u));
+        else if (x.k == Arg::F32) e.push_back(PtxEmuArg::f32(x.f));
+        else if (x.k == Arg::RO) e.push_back(PtxEmuArg::region(std::span<const float>(x.v)));
+        else e.push_back(PtxEmuArg::region(std::span<float>(x.v)));
+    }
+    auto L = ptx_launch_dims(b, std::span<const PtxEmuArg>(e));
+    if (!L) return failed(L.error());
+    const PtxEmuResult r = emulate_ptx_grid(b.cert, b.ptx, *L, std::span<const PtxEmuArg>(e));
+    if (!r.ok) return failed(r.code + ": " + r.message);
+    Out o;
+    o.ok = true;
+    for (Arg& x : a) {
+        if (x.k == Arg::RW) o.rw.push_back(std::move(x.v));
+    }
+    return o;
+}
+
+Out run_cpu(const Pipeline& P, const ExecutableUnit& u, Args a) {
+    std::vector<AlignedBuf> bufs;
+    std::vector<GenericArg> g;
+    bufs.reserve(a.size());
+    for (Arg& x : a) {
+        if (x.k == Arg::U64) {
+            g.push_back(GenericArg::u64(x.u));
+        } else if (x.k == Arg::F32) {
+            g.push_back(GenericArg::f32(x.f));
+        } else {
+            AlignedBuf& b = bufs.emplace_back(x.v.size() * sizeof(float), 64);
+            if (!x.v.empty()) std::memcpy(b.p, x.v.data(), x.v.size() * sizeof(float));
+            g.push_back(x.k == Arg::RO ? GenericArg::region(b.as<const float>(), x.v.size(), 64) : GenericArg::region_mut(b.as<float>(), x.v.size(), 64));
+        }
+    }
+    auto r = ffi_call_wave_generic(u, P.irc.contract, std::span<const GenericArg>(g));
+    if (!r) return failed(r.error());
+    Out o;
+    o.ok = true;
+    size_t bi = 0;
+    for (const Arg& x : a) {
+        if (x.k != Arg::RO && x.k != Arg::RW) continue;
+        const AlignedBuf& b = bufs[bi++];
+        if (x.k == Arg::RW) {
+            std::vector<float> v(x.v.size());
+            if (!v.empty()) std::memcpy(v.data(), b.p, v.size() * sizeof(float));
+            o.rw.push_back(std::move(v));
+        }
+    }
+    return o;
+}
+
+// Live CUDA run; reps > 0: also the median kernel time over `reps` CUevent-timed launches (outputs from the first launch).
+Out run_cuda(const PtxBuildResult& b, const CudaKernel& k, const Args& a, int reps = 0, double* median_ms = nullptr) {
+    std::vector<CudaBuffer<float>> bufs;
+    std::vector<CudaArg> ca;
+    std::vector<PtxEmuArg> dims;
+    for (const Arg& x : a) {
+        if (x.k == Arg::U64) {
+            ca.push_back(CudaArg::u64(x.u));
+            dims.push_back(PtxEmuArg::u64(x.u));
+        } else if (x.k == Arg::F32) {
+            ca.push_back(CudaArg::f32(x.f));
+            dims.push_back(PtxEmuArg::f32(x.f));
+        } else {
+            auto buf = CudaBuffer<float>::from(std::span<const float>(x.v));
+            if (!buf) return failed(buf.error());
+            ca.push_back(CudaArg::buffer(*buf));
+            dims.push_back(PtxEmuArg::u64(0));
+            bufs.push_back(std::move(*buf));
+        }
+    }
+    auto L = ptx_launch_dims(b, std::span<const PtxEmuArg>(dims));
+    if (!L) return failed(L.error());
+    auto st = CudaStream::create();
+    if (!st) return failed(st.error());
+    if (auto r = k.launch(*L, std::span<const CudaArg>(ca), st->get()); !r) return failed(r.error());
+    if (auto r = st->synchronize(); !r) return failed(r.error());
+    Out o;
+    size_t bi = 0;
+    for (const Arg& x : a) {
+        if (x.k != Arg::RO && x.k != Arg::RW) continue;
+        const CudaBuffer<float>& buf = bufs[bi++];
+        if (x.k == Arg::RW) {
+            std::vector<float> v(x.v.size());
+            if (auto r = buf.download(std::span<float>(v)); !r) return failed(r.error());
+            o.rw.push_back(std::move(v));
+        }
+    }
+    if (reps > 0 && median_ms) {
+        auto e0 = CudaEvent::create();
+        auto e1 = CudaEvent::create();
+        if (!e0) return failed(e0.error());
+        if (!e1) return failed(e1.error());
+        std::vector<double> ms;
+        for (int i = 0; i < reps + 3; ++i) {
+            if (auto r = e0->record(st->get()); !r) return failed(r.error());
+            if (auto r = k.launch(*L, std::span<const CudaArg>(ca), st->get()); !r) return failed(r.error());
+            if (auto r = e1->record(st->get()); !r) return failed(r.error());
+            if (auto r = e1->synchronize(); !r) return failed(r.error());
+            auto t = e1->elapsed_ms_since(*e0);
+            if (!t) return failed(t.error());
+            if (i >= 3) ms.push_back(*t);  // 3 warm-up launches
+        }
+        std::sort(ms.begin(), ms.end());
+        *median_ms = ms[ms.size() / 2];
+    }
+    o.ok = true;
+    return o;
+}
+
+// first bit difference between two runs ("" when identical)
+std::string diff(const Out& x, const Out& y) {
+    if (!x.ok) return "lhs failed: " + x.err;
+    if (!y.ok) return "rhs failed: " + y.err;
+    if (x.rw.size() != y.rw.size()) return "output count differs";
+    for (size_t r = 0; r < x.rw.size(); ++r) {
+        if (x.rw[r].size() != y.rw[r].size()) return std::format("output {} size differs", r);
+        for (size_t i = 0; i < x.rw[r].size(); ++i) {
+            if (std::bit_cast<uint32_t>(x.rw[r][i]) != std::bit_cast<uint32_t>(y.rw[r][i])) {
+                return std::format("output {}[{}]: {:a} vs {:a}", r, i, x.rw[r][i], y.rw[r][i]);
+            }
+        }
+    }
+    return {};
+}
+size_t elems(const Out& o) {
+    size_t n = 0;
+    for (const auto& v : o.rw) n += v.size();
+    return n;
+}
+
+// ---- exact C++ models of the GPU-native kernels (same IEEE operation order) ----
+Out ref_gemm(uint64_t M, uint64_t N, uint64_t K, const std::vector<float>& A, const std::vector<float>& B) {
+    std::vector<float> C(M * N);
+    for (uint64_t i = 0; i < M; ++i) {
+        for (uint64_t j = 0; j < N; ++j) {
+            float acc = 0.0f;
+            for (uint64_t k0 = 0; k0 < K; k0 += 16) {
+                for (uint64_t k = k0; k < k0 + 16; ++k) acc = std::fma(k < K ? A[i * K + k] : 0.0f, k < K ? B[k * N + j] : 0.0f, acc);
+            }
+            C[i * N + j] = acc;
+        }
+    }
+    Out o;
+    o.ok = true;
+    o.rw.push_back(std::move(C));
+    return o;
+}
+void warp_bfly_sum(float (&v)[32]) {
+    for (int off = 16; off >= 1; off >>= 1) {
+        float n[32];
+        for (int l = 0; l < 32; ++l) n[l] = v[l] + v[l ^ off];
+        std::copy(n, n + 32, v);
+    }
+}
+Out ref_reduce(uint64_t N, const std::vector<float>& X, std::vector<float> out) {
+    for (uint64_t b = 0; b < (N + 255) / 256; ++b) {
+        float ws[32] = {};
+        for (int w = 0; w < 8; ++w) {
+            float v[32];
+            for (int l = 0; l < 32; ++l) {
+                const uint64_t i = b * 256 + uint64_t(w) * 32 + uint64_t(l);
+                v[l] = i < N ? X[i] : 0.0f;
+            }
+            warp_bfly_sum(v);
+            ws[w] = v[0];
+        }
+        warp_bfly_sum(ws);  // lanes >= 8 contribute 0
+        out[b] = ws[0];
+    }
+    Out o;
+    o.ok = true;
+    o.rw.push_back(std::move(out));
+    return o;
+}
+float exp_fast_ref(float x) {
+    auto F = [](uint32_t u) { return std::bit_cast<float>(u); };
+    const float c = std::fmin(std::fmax(x, F(0xC2AEAC4Fu)), F(0x42B17218u));
+    const float t = std::fma(c, F(0x3FB8AA3Bu), F(0x4B400000u));
+    const float tk = t - F(0x4B400000u);
+    const float k = std::fmin(tk, F(0x42FE0000u));
+    float r = std::fma(k, F(0xBF317200u), c);
+    r = std::fma(k, F(0xB5BFBE8Eu), r);
+    float p = std::fma(F(0x3C083128u), r, F(0x3D2B9532u));
+    p = std::fma(p, r, F(0x3E2AABD8u));
+    p = std::fma(p, r, F(0x3EFFFEFEu));
+    p = std::fma(p, r, 1.0f);
+    p = std::fma(p, r, 1.0f);
+    const float e = std::bit_cast<float>(uint32_t(uint32_t(int32_t(k)) << 23) + 0x3F800000u);
+    return p * e;
+}
+// exact model of the kernel; *max_err = max |O - softmax(Q K^T / sqrt(D)) V| against a double-precision evaluation
+Out ref_flash(uint64_t Nq, uint64_t Nkv, uint64_t D, const std::vector<float>& Q, const std::vector<float>& K, const std::vector<float>& V, double* max_err) {
+    std::vector<float> O(Nq * D);
+    const float scale = 1.0f / std::sqrt(float(int32_t(D)));
+    double worst = 0;
+    for (uint64_t i = 0; i < Nq; ++i) {
+        float m = -3.4028234e38f, l = 0.0f, a0[32] = {}, a1[32] = {};
+        for (uint64_t j = 0; j < Nkv; ++j) {
+            float pd[32];
+            for (uint64_t lane = 0; lane < 32; ++lane) {
+                const bool i0 = lane < D, i1 = lane + 32 < D;
+                const float q0 = i0 ? Q[i * D + lane] : 0.0f, q1 = i1 ? Q[i * D + lane + 32] : 0.0f;
+                const float k0 = i0 ? K[j * D + lane] : 0.0f, k1 = i1 ? K[j * D + lane + 32] : 0.0f;
+                const float prod = q0 * k0;
+                pd[lane] = std::fma(q1, k1, prod);
+            }
+            warp_bfly_sum(pd);
+            const float sc = pd[0] * scale, mn = std::fmax(m, sc);
+            const float al = exp_fast_ref(m - mn), p = exp_fast_ref(sc - mn);
+            l = std::fma(l, al, p);
+            for (uint64_t lane = 0; lane < 32; ++lane) {
+                const float v0 = lane < D ? V[j * D + lane] : 0.0f, v1 = lane + 32 < D ? V[j * D + lane + 32] : 0.0f;
+                const float x0 = a0[lane] * al, x1 = a1[lane] * al;
+                a0[lane] = std::fma(p, v0, x0);
+                a1[lane] = std::fma(p, v1, x1);
+            }
+            m = mn;
+        }
+        std::vector<double> sc(Nkv);
+        double mx = -1e300, den = 0;
+        for (uint64_t j = 0; j < Nkv; ++j) {
+            double dot = 0;
+            for (uint64_t d = 0; d < D; ++d) dot += double(Q[i * D + d]) * double(K[j * D + d]);
+            sc[j] = dot / std::sqrt(double(D));
+            mx = std::max(mx, sc[j]);
+        }
+        for (double x : sc) den += std::exp(x - mx);
+        for (uint64_t d = 0; d < D; ++d) {
+            O[i * D + d] = l > 0.0f ? (d < 32 ? a0[d] : a1[d - 32]) / l : 0.0f;
+            double num = 0;
+            for (uint64_t j = 0; j < Nkv; ++j) num += std::exp(sc[j] - mx) * double(V[j * D + d]);
+            worst = std::max(worst, std::fabs(double(O[i * D + d]) - num / den));
+        }
+    }
+    if (max_err) *max_err = worst;
+    Out o;
+    o.ok = true;
+    o.rw.push_back(std::move(O));
+    return o;
+}
+
+struct Unit {
+    std::string rel, key;
+    bool native = false;
+    std::optional<PtxBuildResult> b;
+    std::string error;
+    double compile_us = 0;
+    bool deterministic = false;
+    std::optional<Pipeline> cpu;  // Stage 0 CPU pipeline (cross-ISA units)
+    ExecutableUnit cpu_u;
+    std::optional<CudaKernel> k;
+    std::string k_error;
+    Unit(std::string r, std::string k_, bool n) : rel(std::move(r)), key(std::move(k_)), native(n) {}
+};
+
+struct Case {
+    std::string unit, shape, reference;
+    bool emu_ok = false, cuda_run = false, cuda_ok = false;
+    size_t elements = 0;
+    std::string detail;
+};
+
+}  // namespace gpu_bench
+
+int cmd_bench_gpu(const std::filesystem::path& examples, bool json) {
+    using namespace gpu_bench;
+    g_json = json;
+    const std::filesystem::path root = examples.parent_path().empty() ? std::filesystem::path(".") : examples.parent_path();
+    const CudaDriver& drv = CudaDriver::instance();
+    say("jot bench --gpu  (Phase 4.2: {} PTX backend, deterministic CTA/warp emulator, live CUDA driver)", kPtxCertSchema);
+    if (drv.available()) {
+        const CudaDeviceInfo& d = drv.device();
+        say("  [cuda]   LIVE via {}: {} ({}), {} SMs, {} MiB, driver {}.{}, {} threads/block, {} B shared/block", drv.library(), d.name, d.sm(), d.sm_count,
+            d.total_mem >> 20, d.driver_version / 1000, (d.driver_version % 1000) / 10, d.max_threads_per_block, d.max_shared_per_block);
+    } else {
+        say("  [cuda]   unavailable ({}): emulator-only run", drv.status());
+    }
+    std::vector<Unit> U;
+    U.emplace_back("kernels/gpu_gemm_f32.jots", "gpu_gemm_f32", true);
+    U.emplace_back("kernels/gpu_flash_attn_f32.jots", "gpu_flash_attn_f32", true);
+    U.emplace_back("kernels/gpu_rigid_step_f32.jots", "gpu_rigid_step_f32", true);
+    U.emplace_back("kernels/gpu_reduce_sum_f32.jots", "gpu_reduce_sum_f32", true);
+    U.emplace_back("examples/axpy_f32.jots", "axpy_f32", false);
+    U.emplace_back("kernels/rt_pid_control_f32.jots", "rt_pid_control_f32", false);
+    U.emplace_back("kernels/rt_rigid_step_f32.jots", "rt_rigid_step_f32", false);
+    U.emplace_back("kernels/triad_nt_f32.jots", "triad_nt_f32", false);
+    bool all_ok = true;
+    JArr units_j;
+    for (Unit& u : U) {
+        const std::filesystem::path path = root / u.rel;
+        auto ir = load_jots_with_imports(path);
+        if (!ir) {
+            u.error = std::format("parse error: {}", ir.error().str());
+        } else {
+            double best = 1e300;
+            for (int rep = 0; rep < 5; ++rep) {
+                const auto t0 = std::chrono::steady_clock::now();
+                auto r = compile_ptx_unit(*ir);
+                best = std::min(best, std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count());
+                if (!r) {
+                    u.error = r.error();
+                    break;
+                }
+                if (!u.b) {
+                    u.b = std::move(*r);
+                    u.deterministic = true;
+                } else {
+                    u.deterministic &= r->ptx == u.b->ptx && r->cert.cert_digest == u.b->cert.cert_digest;
+                }
+            }
+            u.compile_us = best;
+        }
+        if (!u.native) {
+            if (auto p = run_pipeline(path); p && p->ok()) {
+                if (auto x = load_verified(*p)) {
+                    u.cpu_u = std::move(*x);
+                    u.cpu = std::move(*p);
+                }
+            }
+            if (!u.cpu) u.error += (u.error.empty() ? "" : "; ") + std::string("Stage 0 CPU pipeline unavailable");
+        }
+        if (u.b && drv.available()) {
+            auto k = CudaKernel::load_verified_ptx(*u.b);
+            if (k) u.k = std::move(*k);
+            else u.k_error = k.error();
+        }
+        all_ok &= u.b.has_value() && u.error.empty() && u.deterministic && (!drv.available() || u.k.has_value());
+        if (u.b) {
+            const PtxCertificate& c = u.b->cert;
+            say("  [cert]   {:<20} {} {:<10} insts={:<4} shared_B={:<5} regs={:<3} bank_way={} barrier_uniform={} wcet={} compile {:.0f} us{}{}", u.key,
+                c.verified ? "VERIFIED" : "REJECTED", u.native ? "gpu-native" : "cross-isa", c.inst_count, c.shared_bytes, c.reg_count, c.worst_bank_conflict_way,
+                c.barrier_uniform ? "PASS" : "FAIL", c.wcet_bounded ? std::to_string(c.wcet_upper_cycles) : std::string("unbounded"), u.compile_us,
+                u.deterministic ? ", deterministic" : ", NOT DETERMINISTIC", u.k ? ", cuModuleLoadDataEx OK" : (u.k_error.empty() ? "" : ", load: " + u.k_error));
+            units_j.add(JObj()
+                            .add("unit", jstr(u.key))
+                            .add("lowering", jstr(u.native ? "gpu-native" : "cross-isa-1d"))
+                            .add("verified", jbool(c.verified))
+                            .add("insts", jnum(c.inst_count))
+                            .add("shared_B", jnum(c.shared_bytes))
+                            .add("regs", jnum(uint64_t(c.reg_count)))
+                            .add("bank_way", jnum(uint64_t(c.worst_bank_conflict_way)))
+                            .add("barrier_uniform", jstr(c.barrier_uniform ? "PASS" : "FAIL"))
+                            .add("wcet_upper_cycles", c.wcet_bounded ? jnum(c.wcet_upper_cycles) : std::string("null"))
+                            .add("compile_us", jnum(u.compile_us))
+                            .add("deterministic", jbool(u.deterministic))
+                            .add("cuda_loaded", jbool(u.k.has_value()))
+                            .add("cert_digest", jstr(to_hex(c.cert_digest)))
+                            .add("error", u.error.empty() ? std::string("null") : jstr(u.error))
+                            .str());
+        } else {
+            say("  [cert]   {:<20} FAILED: {}", u.key, u.error);
+            units_j.add(JObj().add("unit", jstr(u.key)).add("verified", jbool(false)).add("error", jstr(u.error)).str());
+        }
+    }
+    auto unit = [&](std::string_view key) -> Unit& {
+        for (Unit& u : U) {
+            if (u.key == key) return u;
+        }
+        return U.front();
+    };
+
+    // ---- parity: emulator vs reference, live CUDA vs emulator ---------------------------------------------------------
+    std::vector<Case> cases;
+    size_t emu_pass = 0, cuda_pass = 0, cuda_total = 0;
+    auto check = [&](Unit& u, const std::string& shape, const Args& a, const Out& ref, const std::string& refname) {
+        Case c;
+        c.unit = u.key;
+        c.shape = shape;
+        c.reference = refname;
+        if (!u.b) {
+            c.detail = "no build";
+        } else {
+            const Out e = run_emu(*u.b, a);
+            const std::string d = diff(e, ref);
+            c.emu_ok = d.empty();
+            c.elements = elems(e);
+            if (!d.empty()) c.detail = "emulator vs " + refname + ": " + d;
+            if (u.k) {
+                c.cuda_run = true;
+                const Out g = run_cuda(*u.b, *u.k, a);
+                const std::string dg = diff(g, e);
+                c.cuda_ok = dg.empty();
+                if (!dg.empty()) c.detail += (c.detail.empty() ? "" : "; ") + std::string("cuda vs emulator: ") + dg;
+            }
+        }
+        emu_pass += c.emu_ok ? 1 : 0;
+        cuda_total += c.cuda_run ? 1 : 0;
+        cuda_pass += c.cuda_ok ? 1 : 0;
+        say("  [parity] {:<20} {:<14} emulator == {:<27} {}{} ({} outputs){}", c.unit, shape, refname, c.emu_ok ? "BIT-EXACT" : "MISMATCH",
+            c.cuda_run ? (c.cuda_ok ? " | live CUDA == emulator BIT-EXACT" : " | live CUDA MISMATCH") : "", c.elements, c.detail.empty() ? "" : "  " + c.detail);
+        cases.push_back(std::move(c));
+    };
+    for (const auto& [M, N, K] : {std::array<uint64_t, 3>{17, 19, 23}, {32, 32, 32}, {1, 1, 1}, {0, 5, 3}, {64, 48, 80}}) {
+        const auto A = rnd(M * K, 11), B = rnd(K * N, 12);
+        check(unit("gpu_gemm_f32"), std::format("{}x{}x{}", M, N, K),
+              {Arg::u64(M), Arg::u64(N), Arg::u64(K), Arg::ro(A), Arg::ro(B), Arg::rw(std::vector<float>(M * N, -7.0f))}, ref_gemm(M, N, K, A, B),
+              "C++ tiled-fma model");
+    }
+    double flash_err = 0;
+    for (const auto& [Nq, Nkv, D] : {std::array<uint64_t, 3>{4, 37, 32}, {8, 64, 64}, {5, 33, 17}, {3, 1, 1}}) {
+        const auto Q = rnd(Nq * D, 21), K = rnd(Nkv * D, 22), V = rnd(Nkv * D, 23);
+        double err = 0;
+        const Out ref = ref_flash(Nq, Nkv, D, Q, K, V, &err);
+        flash_err = std::max(flash_err, err);
+        check(unit("gpu_flash_attn_f32"), std::format("{}x{}x{}", Nq, Nkv, D),
+              {Arg::u64(Nq), Arg::u64(Nkv), Arg::u64(D), Arg::ro(Q), Arg::ro(K), Arg::ro(V), Arg::rw(std::vector<float>(Nq * D, -5.0f))}, ref,
+              "C++ online-softmax model");
+    }
+    say("  [parity] gpu_flash_attn_f32   max |O - softmax(Q K^T / sqrt(D)) V| vs double-precision reference = {:.3e}", flash_err);
+    if (!(flash_err < 1e-5)) all_ok = false;
+    const std::vector<float> rigid_params = {0.004f, 0.5f, -9.81f, 0.999f, -10.0f, 10.0f, -10.0f, 10.0f};
+    auto rigid_args = [&](uint64_t N, uint64_t seed) {
+        return Args{Arg::u64(N),
+                    Arg::rw(rnd(N, seed, -12, 12)),
+                    Arg::rw(rnd(N, seed + 1, -12, 12)),
+                    Arg::rw(rnd(N, seed + 2, -30, 30)),
+                    Arg::rw(rnd(N, seed + 3, -30, 30)),
+                    Arg::ro(rigid_params)};
+    };
+    Unit& rt_rigid = unit("rt_rigid_step_f32");
+    for (const char* key : {"gpu_rigid_step_f32", "rt_rigid_step_f32"}) {
+        for (uint64_t N : {0, 1, 255, 256, 257, 1024}) {
+            const Args a = rigid_args(N, 31);
+            check(unit(key), std::format("N={}", N), a, rt_rigid.cpu ? run_cpu(*rt_rigid.cpu, rt_rigid.cpu_u, a) : failed("no CPU unit"), "CPU JIT rt_rigid_step_f32");
+        }
+    }
+    for (uint64_t N : {0, 1, 31, 32, 257, 1024, 100000}) {
+        const auto X = rnd(N, 41);
+        check(unit("gpu_reduce_sum_f32"), std::format("N={}", N), {Arg::u64(N), Arg::ro(X), Arg::rw(std::vector<float>(N, -9.0f))},
+              ref_reduce(N, X, std::vector<float>(N, -9.0f)), "C++ warp-shuffle model");
+    }
+    for (uint64_t N : {0, 1, 7, 257, 1000}) {
+        Unit& u = unit("axpy_f32");
+        const Args a{Arg::u64(N), Arg::ro(rnd(N, 51)), Arg::rw(rnd(N, 52)), Arg::f32(1.75f)};
+        check(u, std::format("N={}", N), a, u.cpu ? run_cpu(*u.cpu, u.cpu_u, a) : failed("no CPU unit"), "CPU JIT axpy_f32");
+    }
+    for (uint64_t N : {0, 1, 257, 1000}) {
+        Unit& u = unit("triad_nt_f32");
+        const Args a{Arg::u64(N), Arg::rw(std::vector<float>(N, 0.0f)), Arg::ro(rnd(N, 61)), Arg::ro(rnd(N, 62)), Arg::f32(-0.5f)};
+        check(u, std::format("N={}", N), a, u.cpu ? run_cpu(*u.cpu, u.cpu_u, a) : failed("no CPU unit"), "CPU JIT triad_nt_f32");
+    }
+    const std::vector<float> gains = {1.2f, 0.3f, 0.05f, -2.0f, 2.0f, -5.0f, 5.0f, 0.9f};
+    for (uint64_t N : {0, 1, 257, 4096}) {
+        Unit& u = unit("rt_pid_control_f32");
+        const Args a{Arg::u64(N), Arg::ro(rnd(N, 71)), Arg::ro(rnd(N, 72)), Arg::ro(gains), Arg::rw(rnd(2 * N, 73)), Arg::rw(std::vector<float>(N, 0.0f))};
+        check(u, std::format("N={}", N), a, u.cpu ? run_cpu(*u.cpu, u.cpu_u, a) : failed("no CPU unit"), "CPU JIT rt_pid_control_f32");
+    }
+    all_ok &= emu_pass == cases.size() && cuda_pass == cuda_total;
+    say("  [parity] emulator: {}/{} cases bit-exact; live CUDA: {}", emu_pass, cases.size(),
+        drv.available() ? std::format("{}/{} cases bit-exact vs emulator", cuda_pass, cuda_total) : std::string("skipped (no driver)"));
+    JArr cases_j;
+    for (const Case& c : cases) {
+        cases_j.add(JObj()
+                        .add("unit", jstr(c.unit))
+                        .add("shape", jstr(c.shape))
+                        .add("reference", jstr(c.reference))
+                        .add("outputs", jnum(uint64_t(c.elements)))
+                        .add("emulator_bit_exact", jbool(c.emu_ok))
+                        .add("cuda_bit_exact", c.cuda_run ? jbool(c.cuda_ok) : std::string("null"))
+                        .add("detail", c.detail.empty() ? std::string("null") : jstr(c.detail))
+                        .str());
+    }
+
+    // ---- live timing (CUevent, median of 20) + GpuRtBridge ------------------------------------------------------------
+    JArr timing_j;
+    std::string bridge_j = "null";
+    if (drv.available()) {
+        auto timed = [&](Unit& u, const std::string& shape, const Args& a, double bytes_or_flops, const char* rate_unit, double cpu_us) {
+            if (!u.k) return;
+            double ms = 0;
+            const Out o = run_cuda(*u.b, *u.k, a, 20, &ms);
+            if (!o.ok) {
+                say("  [cuda]   {:<20} {:<16} FAILED: {}", u.key, shape, o.err);
+                all_ok = false;
+                return;
+            }
+            const double rate = ms > 0 ? bytes_or_flops / (ms * 1e-3) / 1e9 : 0.0;
+            say("  [cuda]   {:<20} {:<16} {:>10.1f} us {:>9.1f} {}{}", u.key, shape, ms * 1e3, rate, rate_unit,
+                cpu_us > 0 ? std::format("   (Stage 0 CPU JIT, 1 core: {:.1f} us -> GPU {:.1f}x)", cpu_us, cpu_us / (ms * 1e3)) : std::string());
+            timing_j.add(JObj()
+                             .add("unit", jstr(u.key))
+                             .add("shape", jstr(shape))
+                             .add("median_us", jnum(ms * 1e3))
+                             .add("rate", jnum(rate))
+                             .add("rate_unit", jstr(rate_unit))
+                             .add("cpu_jit_us", cpu_us > 0 ? jnum(cpu_us) : std::string("null"))
+                             .str());
+        };
+        auto cpu_time = [&](Unit& u, const Args& a) {  // median of 21 verified FFI calls (buffers prepared once, not timed)
+            if (!u.cpu) return 0.0;
+            std::vector<AlignedBuf> bufs;
+            std::vector<GenericArg> g;
+            bufs.reserve(a.size());
+            for (const Arg& x : a) {
+                if (x.k == Arg::U64) {
+                    g.push_back(GenericArg::u64(x.u));
+                } else if (x.k == Arg::F32) {
+                    g.push_back(GenericArg::f32(x.f));
+                } else {
+                    AlignedBuf& b = bufs.emplace_back(x.v.size() * sizeof(float), 64);
+                    if (!x.v.empty()) std::memcpy(b.p, x.v.data(), x.v.size() * sizeof(float));
+                    g.push_back(x.k == Arg::RO ? GenericArg::region(b.as<const float>(), x.v.size(), 64) : GenericArg::region_mut(b.as<float>(), x.v.size(), 64));
+                }
+            }
+            std::vector<double> us;
+            for (int i = 0; i < 24; ++i) {
+                const auto t0 = std::chrono::steady_clock::now();
+                const auto r = ffi_call_wave_generic(u.cpu_u, u.cpu->irc.contract, std::span<const GenericArg>(g));
+                const double t = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+                if (!r) return 0.0;
+                if (i >= 3) us.push_back(t);  // 3 warm-up calls
+            }
+            std::sort(us.begin(), us.end());
+            return us[us.size() / 2];
+        };
+        {
+            const uint64_t n = 1024;
+            timed(unit("gpu_gemm_f32"), "1024x1024x1024",
+                  {Arg::u64(n), Arg::u64(n), Arg::u64(n), Arg::ro(rnd(n * n, 1)), Arg::ro(rnd(n * n, 2)), Arg::rw(std::vector<float>(n * n))},
+                  2.0 * double(n) * double(n) * double(n), "GFLOP/s", 0);
+        }
+        {
+            const uint64_t nq = 1024, nkv = 1024, d = 64;
+            timed(unit("gpu_flash_attn_f32"), "1024x1024x64",
+                  {Arg::u64(nq), Arg::u64(nkv), Arg::u64(d), Arg::ro(rnd(nq * d, 3)), Arg::ro(rnd(nkv * d, 4)), Arg::ro(rnd(nkv * d, 5)),
+                   Arg::rw(std::vector<float>(nq * d))},
+                  4.0 * double(nq) * double(nkv) * double(d), "GFLOP/s", 0);
+        }
+        timed(unit("gpu_rigid_step_f32"), "N=1048576", rigid_args(1048576, 7), 1048576.0 * 4 * 8, "GB/s", 0);
+        const Args r64 = rigid_args(65536, 7);
+        const double rigid_cpu = cpu_time(rt_rigid, r64);
+        timed(unit("gpu_rigid_step_f32"), "N=65536", r64, 65536.0 * 4 * 8, "GB/s", rigid_cpu);
+        timed(rt_rigid, "N=65536", r64, 65536.0 * 4 * 8, "GB/s", rigid_cpu);
+        {
+            const uint64_t n = uint64_t(1) << 24;
+            timed(unit("gpu_reduce_sum_f32"), "N=16777216", {Arg::u64(n), Arg::ro(rnd(n, 8)), Arg::rw(std::vector<float>(n))}, double(n) * 4, "GB/s", 0);
+            const Args ax{Arg::u64(n), Arg::ro(rnd(n, 9)), Arg::rw(rnd(n, 10)), Arg::f32(1.75f)};
+            timed(unit("axpy_f32"), "N=16777216", ax, double(n) * 12, "GB/s", cpu_time(unit("axpy_f32"), ax));
+            const Args tr{Arg::u64(n), Arg::rw(std::vector<float>(n)), Arg::ro(rnd(n, 11)), Arg::ro(rnd(n, 12)), Arg::f32(-0.5f)};
+            timed(unit("triad_nt_f32"), "N=16777216", tr, double(n) * 12, "GB/s", cpu_time(unit("triad_nt_f32"), tr));
+        }
+        {
+            const uint64_t n = 4096;
+            const Args pid{Arg::u64(n), Arg::ro(rnd(n, 13)), Arg::ro(rnd(n, 14)), Arg::ro(gains), Arg::rw(rnd(2 * n, 15)), Arg::rw(std::vector<float>(n))};
+            timed(unit("rt_pid_control_f32"), "N=4096", pid, double(n) * 24, "GB/s", cpu_time(unit("rt_pid_control_f32"), pid));
+        }
+        // GpuRtBridge: gpu_rigid_step_f32 frames (state resident in the bridge's frame buffer) -> RtTripleBuffer -> reader thread
+        Unit& g = unit("gpu_rigid_step_f32");
+        if (g.k && rt_rigid.cpu) {
+            constexpr uint64_t kN = 16384;
+            constexpr int kFrames = 300;
+            struct Frame {
+                float px[kN], py[kN], vx[kN], vy[kN];
+            };
+            const Args a0 = rigid_args(kN, 91);
+            auto init = std::make_unique<Frame>();
+            std::copy(a0[1].v.begin(), a0[1].v.end(), init->px);
+            std::copy(a0[2].v.begin(), a0[2].v.end(), init->py);
+            std::copy(a0[3].v.begin(), a0[3].v.end(), init->vx);
+            std::copy(a0[4].v.begin(), a0[4].v.end(), init->vy);
+            auto br = GpuRtBridge<Frame>::create(*init);
+            auto params = CudaBuffer<float>::from(std::span<const float>(rigid_params));
+            std::string err = !br ? br.error() : !params ? params.error() : std::string();
+            std::vector<double> ms;
+            uint64_t acquired = 0, published = 0;
+            bool frames_ok = true, exact = false;
+            if (err.empty()) {
+                GpuRtBridge<Frame>& bridge = *br;
+                std::atomic<bool> done{false}, bad_frame{false};
+                std::atomic<uint64_t> got{0};
+                std::thread reader([&] {
+                    // the hard-real-time side: wait-free acquire of the newest complete frame
+                    while (!done.load(std::memory_order_acquire)) {
+                        if (bridge.acquire_latest()) {
+                            got.fetch_add(1, std::memory_order_relaxed);
+                            const Frame& f = bridge.read_slot();
+                            if (!(std::isfinite(f.px[0]) && std::isfinite(f.vy[kN - 1]))) bad_frame = true;
+                        }
+                        std::this_thread::yield();
+                    }
+                });
+                PtxLaunchDims L;
+                L.grid_dim = {uint32_t((kN + 255) / 256), 1, 1};
+                L.block_dim = {256, 1, 1};
+                const cu::CUdeviceptr pp = params->ptr();
+                for (int f = 0; f < kFrames && err.empty(); ++f) {
+                    auto t = bridge.step([&](cu::CUstream s, cu::CUdeviceptr fr) {
+                        return g.k->launch(L,
+                                           {CudaArg::u64(kN), CudaArg::ptr(fr), CudaArg::ptr(fr + kN * 4), CudaArg::ptr(fr + 2 * kN * 4), CudaArg::ptr(fr + 3 * kN * 4),
+                                            CudaArg::ptr(pp)},
+                                           s);
+                    });
+                    if (!t) err = t.error();
+                    else ms.push_back(*t);
+                }
+                done.store(true, std::memory_order_release);
+                reader.join();
+                acquired = got.load();
+                frames_ok = !bad_frame.load();
+                published = bridge.published();
+                // the Stage 0 CPU JIT of rt_rigid_step_f32, stepped kFrames times, must reach the same bits
+                Args cpu = a0;
+                for (int f = 0; f < kFrames && err.empty(); ++f) {
+                    Out o = run_cpu(*rt_rigid.cpu, rt_rigid.cpu_u, cpu);
+                    if (!o.ok) {
+                        err = o.err;
+                        break;
+                    }
+                    for (size_t r = 0; r < 4; ++r) cpu[r + 1].v = std::move(o.rw[r]);
+                }
+                if (err.empty()) {
+                    bridge.acquire_latest();
+                    const Frame& last = bridge.read_slot();
+                    exact = std::memcmp(last.px, cpu[1].v.data(), kN * 4) == 0 && std::memcmp(last.py, cpu[2].v.data(), kN * 4) == 0 &&
+                            std::memcmp(last.vx, cpu[3].v.data(), kN * 4) == 0 && std::memcmp(last.vy, cpu[4].v.data(), kN * 4) == 0;
+                }
+            }
+            std::sort(ms.begin(), ms.end());
+            const double p50 = ms.empty() ? 0 : ms[ms.size() / 2], p99 = ms.empty() ? 0 : ms[std::min(ms.size() - 1, ms.size() * 99 / 100)];
+            const bool ok = err.empty() && exact && frames_ok && published == uint64_t(kFrames);
+            all_ok &= ok;
+            say("  [bridge] GpuRtBridge<{} KiB frame> gpu_rigid_step_f32 N={}: {}/{} frames published, reader acquired {} (wait-free), "
+                "GPU step + readback p50 {:.1f} us / p99 {:.1f} us; frame {} == Stage 0 CPU JIT rt_rigid_step_f32 x{}: {}{}",
+                sizeof(Frame) >> 10, kN, published, kFrames, acquired, p50 * 1e3, p99 * 1e3, kFrames, kFrames, exact ? "BIT-EXACT" : "MISMATCH",
+                err.empty() ? std::string() : "  error: " + err);
+            bridge_j = JObj()
+                           .add("frames", jnum(uint64_t(kFrames)))
+                           .add("bodies", jnum(kN))
+                           .add("published", jnum(published))
+                           .add("reader_acquired", jnum(acquired))
+                           .add("p50_us", jnum(p50 * 1e3))
+                           .add("p99_us", jnum(p99 * 1e3))
+                           .add("cpu_bit_exact", jbool(exact))
+                           .add("error", err.empty() ? std::string("null") : jstr(err))
+                           .str();
+        }
+    }
+    say("");
+    say("RESULT: {}", all_ok ? "PASS" : "FAIL");
+    if (json) {
+        const CudaDeviceInfo& d = drv.device();
+        jot_io::println("{}", JObj()
+                                  .add("schema", jstr("jot.bench.gpu/1"))
+                                  .add("cert_schema", jstr(kPtxCertSchema))
+                                  .add("cuda_available", jbool(drv.available()))
+                                  .add("cuda_status", jstr(drv.status()))
+                                  .add("device", drv.available() ? jstr(d.name) : std::string("null"))
+                                  .add("device_sm", drv.available() ? jstr(d.sm()) : std::string("null"))
+                                  .add("units", units_j.str())
+                                  .add("parity", cases_j.str())
+                                  .add("emulator_bit_exact", jnum(uint64_t(emu_pass)))
+                                  .add("cases", jnum(uint64_t(cases.size())))
+                                  .add("cuda_bit_exact", jnum(uint64_t(cuda_pass)))
+                                  .add("cuda_cases", jnum(uint64_t(cuda_total)))
+                                  .add("flash_max_abs_err", jnum(flash_err))
+                                  .add("timing", timing_j.str())
+                                  .add("bridge", bridge_j)
+                                  .add("result", jstr(all_ok ? "PASS" : "FAIL"))
+                                  .str());
+    }
+    return all_ok ? 0 : 2;
+}
+
 std::filesystem::path find_examples() {
     namespace fs = std::filesystem;
     if (fs::exists(fs::path("examples") / "dot_f32.jots")) return "examples";
@@ -8090,11 +9081,20 @@ int main(int argc, char** argv) {
     }
     try {
         if (!bad_opt && args.size() == 2 && args[0] == "verify") return cmd_verify(args[1], json, copt);
+        if (!bad_opt && args.size() == 4 && args[0] == "verify") {
+            // Phase 4.2: jot verify <unit> --arch ptx  (either order)
+            const bool tail = args[2] == "--arch", head = args[1] == "--arch";
+            if ((tail || head) && args[tail ? 3 : 2] == "ptx") return cmd_verify(args[tail ? 1 : 3], json, copt, "ptx");
+        }
         if (!bad_opt && args.size() == 2 && args[0] == "fmt") return cmd_fmt(args[1], json);
         if (!bad_opt && !args.empty() && args[0] == "view") return cmd_view(args, json);
         if (!bad_opt && !args.empty() && args[0] == "run") return cmd_run(args, json, copt);
         if (!bad_opt && !args.empty() && args[0] == "build") return cmd_build(args, json, copt);
         if (args.size() == 1 && args[0] == "probe") return cmd_probe(json);
+        if (!args.empty() && args[0] == "bench" && std::find(args.begin(), args.end(), std::string("--gpu")) != args.end()) {
+            std::erase(args, std::string("--gpu"));
+            if (args.size() <= 2) return cmd_bench_gpu(args.size() == 2 ? std::filesystem::path(args[1]) : find_examples(), json);
+        }
         if (!args.empty() && args[0] == "bench" && args.size() <= 2) {
             return cmd_bench(args.size() == 2 ? std::filesystem::path(args[1]) : find_examples(), json);
         }

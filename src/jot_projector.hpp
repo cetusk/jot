@@ -45,6 +45,11 @@
 // hybrid verifier's input classes, compared with the @wave reference interpreter where it covers the unit. Only
 // x86-64-only units stay "unavailable": the filter_gt_f32* / gemm_micro_6x16_f32 templates and the Phase 2.4
 // capability / watchdog units.
+//
+// Phase 4.2 (docs/PHASE_4_2_SPEC.md): project_ptx_unit() is the `--arch ptx` view (and the default view of GPU-native
+// units): JOT-PTX-CERT/1 badges, kernel parameters, the CTA shared-memory layout, the hazard / proof table (barrier
+// uniformity, 32-bank conflict way, register / shared budgets, GPU WCET), deterministic emulator smoke runs, the certified
+// PTX listing and its provenance (PTX line -> @wave statement). Text, Markdown or strict JSON.
 #pragma once
 
 #include "jot_arm64_encoder.hpp"
@@ -52,6 +57,7 @@
 #include "jot_arm64_wave_compiler.hpp"
 #include "jot_hybrid_verify.hpp"
 #include "jot_ir.hpp"
+#include "jot_ptx_compiler.hpp"
 #include "jot_tcb.hpp"
 #include "jot_x64_encoder.hpp"
 
@@ -2763,6 +2769,189 @@ inline std::string render_projection(const ProjectionReport& r, ProjectFormat f)
         case ProjectFormat::Text: return proj_detail::render_doc(r, false);
     }
     return {};
+}
+
+// =====================================================================================
+// Phase 4.2: the PTX view (`jot view <unit> --arch ptx`)
+// =====================================================================================
+struct PtxProjectOptions {
+    PtxBuildOptions build;
+    bool run_emulator = true;
+};
+
+// Renders the audit view of the certified PTX of `ir`. An error is a compile failure or a JOT-PTX-CERT/1 rejection.
+inline std::expected<std::string, std::string> project_ptx_unit(const UnitIR& ir, ProjectFormat fmt, const PtxProjectOptions& opt = {}) {
+    using namespace proj_detail;
+    auto built = compile_ptx_unit(ir, opt.build);
+    if (!built) return std::unexpected(built.error());
+    const PtxBuildResult& b = *built;
+    const PtxCertificate& c = b.cert;
+    std::vector<PtxSmokeRun> smoke;
+    if (opt.run_emulator) {
+        for (uint64_t v : {uint64_t(0), uint64_t(1), uint64_t(37)}) smoke.push_back(ptx_emulator_smoke(b, ir, v));
+    }
+    auto grid_text = [&] { return std::format("({}, {}, {})", b.grid[0].text.empty() ? "1" : b.grid[0].text, b.grid[1].text.empty() ? "1" : b.grid[1].text,
+                                              b.grid[2].text.empty() ? "1" : b.grid[2].text); };
+    const std::string wcet = c.wcet_bounded ? std::format("{} cycles/thread", c.wcet_upper_cycles) : std::string("unbounded (data-dependent loop trip count)");
+    const std::string regs = std::format("{} (pred {}, b32 {}, b64 {}, f32 {}, f64 {}); budget {}", c.reg_count, b.regs_by_class[0], b.regs_by_class[1],
+                                         b.regs_by_class[2], b.regs_by_class[3], b.regs_by_class[4], b.policy.max_regs);
+    const std::string bank = c.worst_bank_conflict_way == 0 ? std::string("n/a (no shared access)") : std::format("{}-way", c.worst_bank_conflict_way);
+    // hazard table: class | requirement | result
+    std::vector<std::vector<std::string>> hz = {
+        {"gpu.hazard_trap", "no trap / brkpt / exit", "PASS"},
+        {"gpu.hazard_syscall", "no call / vprintf / malloc / free", "PASS"},
+        {"gpu.hazard_indirect_branch", "no brx.idx, every label defined", "PASS"},
+        {"gpu.hazard_shared_limit", std::format("shared <= {} B", b.policy.max_shared_bytes), std::format("PASS ({} B)", c.shared_bytes)},
+        {"gpu.hazard_reg_limit", std::format("registers <= {}", b.policy.max_regs), std::format("PASS ({})", c.reg_count)},
+        {"gpu.hazard_barrier_divergence", std::format("{} bar.sync under uniform control{}", c.barrier_count, b.policy.require_barrier_uniform ? " (required)" : ""),
+         std::format("{} ({} branches, {} thread-varying)", c.barrier_uniform ? "PASS" : "FAIL", c.branch_count, c.varying_branch_count)},
+        {"gpu.hazard_bank_conflict", std::format("{} shared accesses{}", c.shared_access_count, c.require_bank_conflict_free ? ", 1-way required" : ""),
+         std::format("{} (worst {})", c.bank_conflict_free || c.worst_bank_conflict_way == 0 ? "PASS" : "INFO", bank)},
+        {"gpu.hazard_wcet_exceeded", c.wcet_budget_cycles ? std::format("proof.wcet_cycles({})", c.wcet_budget_cycles) : std::string("(no budget)"),
+         c.wcet_budget_cycles ? std::format("PASS ({})", wcet) : wcet},
+    };
+    if (fmt == ProjectFormat::Json) {
+        std::string o = "{";
+        auto kv = [&](std::string_view k, const std::string& v) { o += (o.size() > 1 ? "," : "") + json_str(k) + ":" + v; };
+        auto num = [](uint64_t v) { return std::to_string(v); };
+        kv("schema", json_str("jot.view.ptx/1"));
+        kv("unit", json_str(b.unit));
+        kv("entry", json_str(b.entry));
+        kv("ir_root", json_str(to_hex(b.ir_root)));
+        kv("lowering", json_str(b.lowering));
+        kv("gpu_native", b.gpu_native ? "true" : "false");
+        kv("target", json_str(c.target_sm));
+        kv("ptx_version", json_str(c.ptx_version));
+        kv("block", std::format("[{},{},{}]", c.block_dim[0], c.block_dim[1], c.block_dim[2]));
+        kv("grid", json_str(grid_text()));
+        std::string cert = "{";
+        auto ck = [&](std::string_view k, const std::string& v) { cert += (cert.size() > 1 ? "," : "") + json_str(k) + ":" + v; };
+        ck("schema", json_str(c.schema));
+        ck("verified", c.verified ? "true" : "false");
+        ck("insts", num(c.inst_count));
+        ck("regs", num(c.reg_count));
+        ck("shared_B", num(c.shared_bytes));
+        ck("bank_way", num(c.worst_bank_conflict_way));
+        ck("barrier_uniform", json_str(c.barrier_uniform ? "PASS" : "FAIL"));
+        ck("barriers", num(c.barrier_count));
+        ck("shfl", num(c.shfl_count));
+        ck("branches", num(c.branch_count));
+        ck("varying_branches", num(c.varying_branch_count));
+        ck("wcet_bounded", c.wcet_bounded ? "true" : "false");
+        ck("wcet_upper_cycles", c.wcet_bounded ? num(c.wcet_upper_cycles) : std::string("null"));
+        ck("wcet_budget_cycles", num(c.wcet_budget_cycles));
+        ck("sha256_ptx", json_str(to_hex(c.sha256_ptx)));
+        ck("cert_digest", json_str(to_hex(c.cert_digest)));
+        cert += "}";
+        kv("certificate", cert);
+        std::string params = "[";
+        for (const PtxParamInfo& p : b.params) {
+            params += std::format("{}{{\"name\":{},\"ptx_type\":{},\"elem\":{},\"count\":{}}}", params.size() > 1 ? "," : "", json_str(p.name), json_str(p.ptx_type),
+                                  json_str(p.elem), json_str(p.count));
+        }
+        kv("params", params + "]");
+        std::string sh = "[";
+        for (const PtxSharedInfo& x : c.shared) {
+            sh += std::format("{}{{\"name\":{},\"type\":{},\"count\":{},\"offset\":{},\"bytes\":{}}}", sh.size() > 1 ? "," : "", json_str(x.name), json_str(x.type), x.count,
+                              x.offset, x.bytes);
+        }
+        kv("shared", sh + "]");
+        std::string hzj = "[";
+        for (const auto& r : hz) hzj += std::format("{}{{\"class\":{},\"requirement\":{},\"result\":{}}}", hzj.size() > 1 ? "," : "", json_str(r[0]), json_str(r[1]), json_str(r[2]));
+        kv("hazards", hzj + "]");
+        std::string em = "[";
+        for (const PtxSmokeRun& r : smoke) {
+            em += std::format("{}{{\"scalar\":{},\"grid\":[{},{},{}],\"code\":{},\"steps\":{},\"barriers\":{},\"shuffles\":{},\"checksum\":{},\"error\":{}}}",
+                              em.size() > 1 ? "," : "", r.scalar, r.launch.grid_dim[0], r.launch.grid_dim[1], r.launch.grid_dim[2], json_str(r.error.empty() ? r.emu.code : "error"),
+                              r.emu.steps, r.emu.barriers, r.emu.shuffles, json_str(std::format("{:016x}", r.checksum)), r.error.empty() ? std::string("null") : json_str(r.error));
+        }
+        kv("emulator", em + "]");
+        std::string pv = "[";
+        for (const PtxProvenance& x : b.provenance) pv += std::format("{}{{\"line\":{},\"ptx\":{},\"wave\":{}}}", pv.size() > 1 ? "," : "", x.line, json_str(x.ptx), json_str(x.wave));
+        kv("provenance", pv + "]");
+        kv("ptx", json_str(b.ptx));
+        return o + "}\n";
+    }
+    const bool md = fmt == ProjectFormat::Markdown;
+    std::string o;
+    auto h1 = [&](const std::string& t) { o += md ? "# " + t + "\n\n" : t + "\n" + std::string(t.size(), '=') + "\n\n"; };
+    auto h2 = [&](const std::string& t) { o += md ? "\n## " + t + "\n\n" : "\n" + t + "\n" + std::string(t.size(), '-') + "\n"; };
+    h1(std::format("jot Human-View Projector (PTX): {}", b.unit));
+    o += md ? "> One-way audit view of the JOT-PTX-CERT/1-certified PTX. Never compiled.\n" : "One-way audit view of the JOT-PTX-CERT/1-certified PTX. Never compiled.\n";
+    h2("1. Audit header & JOT-PTX-CERT/1 badges");
+    o += table({"badge", "value"},
+               {{"unit / entry", std::format("{} / {}", b.unit, b.entry)},
+                {"IR Merkle root", to_hex(b.ir_root)},
+                {"lowering", b.lowering},
+                {"target", std::format("{} (PTX {})", c.target_sm, c.ptx_version)},
+                {"CTA block", std::format("{} x {} x {} ({} threads, {} warps)", c.block_dim[0], c.block_dim[1], c.block_dim[2],
+                                          uint64_t(c.block_dim[0]) * c.block_dim[1] * c.block_dim[2],
+                                          (uint64_t(c.block_dim[0]) * c.block_dim[1] * c.block_dim[2] + 31) / 32)},
+                {"grid", grid_text()},
+                {"JOT-PTX-CERT/1", c.verified ? "VERIFIED" : "REJECTED"},
+                {"instructions", std::to_string(c.inst_count)},
+                {"registers", regs},
+                {"shared memory", std::format("{} B in {} tile(s)", c.shared_bytes, c.shared.size())},
+                {"bar.sync / shfl.sync", std::format("{} / {}", c.barrier_count, c.shfl_count)},
+                {"barrier uniformity", c.barrier_uniform ? "PASS" : "FAIL"},
+                {"worst bank conflict", bank},
+                {"GPU WCET", wcet},
+                {"sha256_ptx", to_hex(c.sha256_ptx)},
+                {"cert_digest", to_hex(c.cert_digest)}},
+               md);
+    h2("2. Kernel parameters (.param)");
+    {
+        std::vector<std::vector<std::string>> rows;
+        for (const PtxParamInfo& p : b.params) {
+            rows.push_back({p.name, p.ptx_type, p.is_region() ? std::format("{}<{}> global pointer", p.kind == PtxParamInfo::Kind::RegionMut ? "region_mut" : "region", p.elem) : "scalar",
+                            p.count.empty() ? "-" : p.count});
+        }
+        o += table({"name", ".param", "kind", "elements"}, rows, md);
+    }
+    h2("3. CTA shared-memory layout");
+    if (c.shared.empty()) {
+        o += md ? "_No `.shared` arrays._\n" : "  (no .shared arrays)\n";
+    } else {
+        std::vector<std::vector<std::string>> rows;
+        for (const PtxSharedInfo& x : c.shared) {
+            rows.push_back({x.name, x.type, std::to_string(x.count), std::format("[{}, {})", x.offset, x.offset + x.bytes), std::to_string(x.bytes),
+                            std::format("{}..{}", (x.offset / 4) % 32, ((x.offset + x.bytes - 1) / 4) % 32)});
+        }
+        o += table({"tile", "type", "count", "byte range", "bytes", "first..last bank"}, rows, md);
+    }
+    h2("4. Hazard & proof analysis (independent TCB)");
+    o += table({"class", "requirement", "result"}, hz, md);
+    h2("5. Deterministic CTA/warp emulator smoke runs");
+    if (smoke.empty()) {
+        o += md ? "_Skipped (--no-emu)._\n" : "  (skipped: --no-emu)\n";
+    } else {
+        std::vector<std::vector<std::string>> rows;
+        for (const PtxSmokeRun& r : smoke) {
+            rows.push_back({std::to_string(r.scalar), std::format("{}x{}x{}", r.launch.grid_dim[0], r.launch.grid_dim[1], r.launch.grid_dim[2]),
+                            r.error.empty() ? r.emu.code : "error: " + r.error, std::to_string(r.emu.steps), std::to_string(r.emu.barriers), std::to_string(r.emu.shuffles),
+                            std::format("{:016x}", r.checksum)});
+        }
+        o += table({"u64 params", "grid", "result", "steps", "barriers", "shuffles", "checksum(out)"}, rows, md);
+    }
+    h2("6. Certified PTX");
+    if (md) {
+        o += "```ptx\n" + b.ptx + "```\n";
+    } else {
+        size_t p = 0, n = 1;
+        while (p < b.ptx.size()) {
+            const size_t nl = b.ptx.find('\n', p);
+            o += std::format("  {:4} | {}\n", n++, b.ptx.substr(p, nl == std::string::npos ? std::string::npos : nl - p));
+            if (nl == std::string::npos) break;
+            p = nl + 1;
+        }
+    }
+    h2("7. Provenance (PTX line -> @wave statement)");
+    {
+        std::vector<std::vector<std::string>> rows;
+        for (const PtxProvenance& x : b.provenance) rows.push_back({std::to_string(x.line), x.ptx, x.wave});
+        o += table({"line", "PTX", "L2 @wave"}, rows, md);
+    }
+    return o;
 }
 
 }  // namespace jot
