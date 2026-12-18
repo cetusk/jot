@@ -1,5 +1,6 @@
-// Milestone 0.1.1 through Phase 4.1, Win64 and SysV / AVX2. Mutated machine code is for static checks only.
+// Milestone 0.1.1 through Phase 4.2, Win64 and SysV / AVX2. Mutated machine code is for static checks only.
 #include "jot_realtime.hpp"
+#include "jot_cuda_runtime.hpp"
 #include "jot_aot_emit.hpp"
 #include "jot_cache.hpp"
 #include "jot_runtime_win64.hpp"
@@ -11709,6 +11710,519 @@ void review_phase_4_1(const fs::path& dir, Expect expect) {
     }
 }
 
+// 42. The verifier tests below use hand-written PTX, independent of the emitter.
+namespace phase42 {
+using Arg = PtxEmuArg;
+using Floats = std::vector<float>;
+using Dims = std::array<uint32_t,3>;
+const fs::path root = fs::path(__FILE__).parent_path().parent_path();
+
+std::string module(std::string_view body, std::string_view block = "32,1,1", std::string_view params = "") {
+    return std::format(".version 7.0\n.target sm_75\n.address_size 64\n.visible .entry jot_qa({})\n.maxntid {}\n{{\n{}\n}}\n",
+                       params,block,body);
+}
+
+bool rejected(const PtxCertificate& c, std::string_view code) {
+    return !c.verified && std::ranges::any_of(c.diagnostics,[&](const auto& d){ return d.code == code; });
+}
+
+constexpr std::string_view regs = ".reg .pred %p; .reg .u32 %r<4>; .reg .u64 %d<2>; ";
+constexpr std::string_view tid = "mov.u32 %r0,%tid.x; setp.eq.u32 %p,%r0,0; ";
+constexpr std::string_view ptr = ".param .u64 addr";
+constexpr PtxLaunchDims warp{{1,1,1},{32,1,1},1024};
+
+void verifier() {
+    const auto tcb = file25(root / "src/jot_ptx_tcb.hpp");
+    check(tcb.contains("#include \"jot_ir.hpp\"") && tcb.contains("#include \"jot_tcb.hpp\"") &&
+          !tcb.contains("#include \"jot_ptx_compiler.hpp\"") && !tcb.contains("compile_ptx_unit("), "PTX verifier isolation");
+    const auto bad = [](std::string_view body, std::string_view code) {
+        const auto c = verify_ptx_kernel(module(std::string(regs) + std::string(body) + " ret;"));
+        check(rejected(c,code),std::format("expected {} for {}",code,body));
+    };
+    for (auto op : {"trap;", "brkpt;", "exit;", "mov.u32 %r0,1; /* ret; */ trap;"}) bad(op,"gpu.hazard_trap");
+    for (auto op : {"vprintf;", "malloc;", "free;", "call f;", "call.uni ( %r0 ), vprintf, ( %d0 );"})
+        bad(op,"gpu.hazard_syscall");
+    for (auto op : {"brx.idx %r0, table;", "bra %r0;", "bra missing;"}) bad(op,"gpu.hazard_indirect_branch");
+    bad(".local .u32 scratch[4];","gpu.hazard_local_memory");
+    bad("mov.u32 %r4,1;","gpu.undeclared_register");
+    for (auto op : {"add.u32 %r0,1;", "add.f17 %r0,1,2;", "ld.global.u32 %r0,%d0;", "bar.sync 1;"})
+        bad(op,"gpu.illegal_instruction");
+    bad("/* unterminated","gpu.malformed");
+    check(rejected(verify_ptx_kernel(module("membar.cta;")),"gpu.malformed"),"missing ret");
+    const auto valid = module("// trap; exit;\n/* brkpt; */ membar.cta; bar.sync 0; ret;");
+    const auto c = verify_ptx_kernel(valid);
+    check(c.verified && c.inst_count == 3 && c.barrier_count == 1 && c.barrier_uniform && c.wcet_bounded &&
+          c.wcet_upper_cycles > 1, "comments, multiple instructions and uniform barrier");
+    PtxPolicy policy;
+    policy.max_wcet_cycles = c.wcet_upper_cycles;
+    check(verify_ptx_kernel(valid,policy).verified,"inclusive WCET budget");
+    --policy.max_wcet_cycles;
+    check(rejected(verify_ptx_kernel(valid,policy),"gpu.hazard_wcet_exceeded"),"one cycle over budget");
+    policy.max_wcet_cycles = 100000;
+    const auto spin = module(std::string(regs) + std::string(tid) + "L: @%p bra L; ret;");
+    const auto unbounded = verify_ptx_kernel(spin,policy);
+    check(rejected(unbounded,"gpu.hazard_unbounded_loop") && rejected(unbounded,"gpu.hazard_wcet_exceeded") &&
+          emulate_ptx_grid(spin,warp,{}).code == "emu.watchdog","unbounded loop and dynamic step limit");
+    for (auto dims : {"0,1,1", "1025,1,1", "32,33,1", "1,32,33"})
+        check(rejected(verify_ptx_kernel(module("ret;",dims)),"gpu.bad_maxntid"),dims);
+    check(verify_ptx_kernel(module(".reg .b32 %r<128>; .shared .u32 S[12288]; ret;","32,32,1")).verified,
+          "exact register, shared and block limits");
+    check(rejected(verify_ptx_kernel(module(".reg .b32 %r<129>; ret;")),"gpu.hazard_reg_limit"),"129 registers");
+    bad(".shared .u32 S[12289];","gpu.hazard_shared_limit");
+    bad(".shared .align 3 .u32 S[2];","gpu.hazard_shared_limit");
+}
+
+void divergence() {
+    const auto divergent = [](std::string body, uint32_t by = 1) {
+        const auto src = module(std::string(regs) + body,std::format("32,{},1",by));
+        const auto c = verify_ptx_kernel(src);
+        auto dims = warp;
+        dims.block_dim[1] = by;
+        check(rejected(c,"gpu.hazard_barrier_divergence") && !c.barrier_uniform &&
+              emulate_ptx_grid(src,dims,{}).code == "emu.barrier_divergence",body);
+    };
+    for (auto tail : {"@%p bra End; bar.sync 0; End: ret;", "@%p bar.sync 0; ret;", "@%p ret; bar.sync 0; ret;",
+                      "@!%p bra Join; ret; Join: bar.sync 0; ret;",
+                      "@%p bra B; bar.sync 0; ret; B: bar.sync 0; ret;"})
+        divergent(std::string(tid) + tail);
+    divergent("mov.u32 %r0,%tid.y; setp.eq.u32 %p,%r0,0; @%p bra End; bar.sync 0; End: ret;",2);
+    divergent("mov.u32 %r0,%tid.x; mov.u32 %r1,0; L: bar.sync 0; add.u32 %r1,%r1,1; "
+              "setp.lt.u32 %p,%r1,%r0; @%p bra L; ret;");
+    const auto data = module(std::string(regs) + "ld.param.u64 %d0,[addr]; mov.u32 %r0,%tid.x; "
+        "mad.wide.u32 %d1,%r0,4,%d0; ld.global.u32 %r1,[%d1]; setp.eq.u32 %p,%r1,0; @%p bra End; bar.sync 0; End: ret;",
+        "32,1,1",ptr);
+    std::vector<uint32_t> values(32);
+    values.front() = 1;
+    check(rejected(verify_ptx_kernel(data),"gpu.hazard_barrier_divergence") &&
+          emulate_ptx_grid(data,warp,{Arg::region(values)}).code == "emu.barrier_divergence","varying global data");
+    const auto join = module(std::string(regs) + std::string(tid) + "@%p bra L; mov.u32 %r1,1; L: bar.sync 0; ret;");
+    check(verify_ptx_kernel(join).verified && emulate_ptx_grid(join,warp,{}).barriers == 1,"reconverged barrier");
+}
+
+void memory() {
+    const std::vector<uint32_t> ro{7};
+    for (auto [op,code] : {std::pair{"ld.global.u32 %r0,[%d0+4];","emu.global_oob"},
+                           {"st.global.u32 [%d0+4],0;","emu.global_oob"}, {"st.global.u32 [%d0],0;","emu.readonly_write"},
+                           {"ld.global.u32 %r0,[%d0+1];","emu.misaligned"}}) {
+        const auto src = module(std::string(regs) + "ld.param.u64 %d0,[addr]; " + op + " ret;","32,1,1",ptr);
+        check(emulate_ptx_grid(src,warp,{Arg::region(ro)}).code == code,op);
+    }
+    for (auto op : {"ld.shared.u32 %r0,[%r1];","st.shared.u32 [%r1],0;"}) {
+        const auto src = module(std::string(regs) + ".shared .u32 S[32]; mov.u32 %r1,S; add.u32 %r1,%r1,128; " + op + " ret;");
+        check(emulate_ptx_grid(src,warp,{}).code == "emu.shared_oob",op);
+    }
+}
+
+void bank_patterns(const std::function<void(bool,const char*)>& expect) {
+    PtxPolicy strict;
+    strict.require_bank_conflict_free = true;
+    for (unsigned stride : {0u,1u,2u,4u,17u,32u}) {
+        const auto way = stride ? std::gcd(stride,32u) : 1u;
+        std::vector<std::string> offsets{
+            std::format("mul.lo.u32 %r2,%r0,{}; add.u32 %r2,%r1,%r2;",4*stride),
+            std::format("mad.lo.u32 %r2,%r0,{},%r1;",4*stride),
+            std::format("mul.lo.u32 %r2,%r0,{}; shl.b32 %r2,%r2,2; add.u32 %r2,%r1,%r2;",stride)};
+        if (std::has_single_bit(stride))
+            offsets.push_back(std::format("shl.b32 %r2,%r0,{}; add.u32 %r2,%r1,%r2;",2+std::countr_zero(stride)));
+        for (const auto& offset : offsets) for (auto op : {"ld.shared.u32 %r3,[%r2];","st.shared.u32 [%r2],%r0;"}) {
+            const auto src = module(std::string(regs) + ".shared .u32 S[1024]; mov.u32 %r0,%tid.x; mov.u32 %r1,S; " +
+                                    offset + " " + op + " ret;");
+            const auto advisory = verify_ptx_kernel(src), enforced = verify_ptx_kernel(src,strict);
+            expect(advisory.verified && advisory.worst_bank_conflict_way == way && advisory.bank_conflict_free == (way == 1) &&
+                   enforced.worst_bank_conflict_way == way && (way == 1 ? enforced.verified : rejected(enforced,"gpu.hazard_bank_conflict")),
+                   std::format("4.2 {}-way {} {}",way,offset,op).c_str());
+        }
+    }
+}
+
+void cli(const fs::path& dir, const UnitIR& ir, const PtxBuildResult& b) {
+    const auto canonical = format_jots(ir);
+    const auto bytes = serialize_jotb(ir);
+    const auto decoded = require(deserialize_jotb(bytes));
+    check(format_jots(decoded) == canonical && serialize_jotb(decoded) == bytes && merkle_root(decoded) == b.ir_root,
+          b.unit + " .jots/.jotb bijection");
+    s1::put(dir/"qa42.jots","\n" + canonical);
+    for (int i = 0; i < 2; ++i) {
+        const auto [rc,out] = review_cli_json(dir,L"jot.exe fmt qa42.jots");
+        check(!rc && out == canonical,b.unit + " fmt idempotency");
+        s1::put(dir/"qa42.jots",out);
+    }
+    const auto [rc,view] = review_cli_json(dir,L"jot.exe view qa42.jots --arch ptx --format json");
+    check(!rc && view.contains("jot.view.ptx/1") && view.contains(to_hex(b.cert.cert_digest)) &&
+          view.contains("\"barrier_uniform\":\"PASS\"") && view.contains("\"provenance\":[{") &&
+          view.contains(std::format("\"bank_way\":{}",b.cert.worst_bank_conflict_way)) && view.contains(b.entry),
+          b.unit + " PTX view");
+    for (const auto& tile : b.cert.shared) check(view.contains("\"name\":\""+tile.name+"\""),"projected shared tile");
+    const auto [status,verification] = review_cli_json(dir,b.gpu_native ? L"jot.exe verify qa42.jots" : L"jot.exe verify qa42.jots --arch ptx");
+    check(!status && verification.contains("JOT-PTX-CERT/1 VERIFIED") && verification.contains(to_hex(b.cert.cert_digest)),
+          b.unit + " CLI verification");
+    for (const std::string sm : {"sm_75","sm_86"}) {
+        const auto art = require(aot::emit_ptx(ir,PtxBuildOptions{sm}));
+        const auto body = ptx_artifact_body(art.text);
+        check(art.text.starts_with("// JOT-PTX-CERT/1 VERIFIED") && art.text.contains("target="+sm) &&
+              art.text.contains(to_hex(art.build.cert.cert_digest)) && body && body->contains(".target "+sm) &&
+              ptx_certificate_binds(art.build.cert,*body) && verify_ptx_kernel(ir,*body).cert_digest == art.build.cert.cert_digest,
+              b.unit + " certified artifact " + sm);
+        for (auto output : {L"qa42a.ptx",L"qa42b.ptx"}) {
+            const auto command = L"jot.exe build qa42.jots --format ptx --sm " + std::wstring(sm.begin(),sm.end()) + L" -o " + output;
+            s1::put(dir/output,"stale");
+            check(!review_cli_json(dir,command).first && file25(dir/output) == art.text,b.unit + " build bytes " + sm);
+        }
+    }
+}
+
+Floats samples(size_t n, unsigned seed) {
+    std::mt19937 gen(seed);
+    Floats v(n);
+    for (auto& x : v) x = float(int(gen()%2001)-1000)/997.f;
+    return v;
+}
+
+bool same(std::span<const float> a, std::span<const float> b) {
+    return a.size() == b.size() && (a.empty() || !std::memcmp(a.data(),b.data(),a.size_bytes()));
+}
+
+// Snapshot all inputs on the device before running the emulator. Compare every byte,
+// including read-only inputs and the unused tail of BlockOut, after the live launch.
+struct Runner {
+    const PtxBuildResult& build;
+    const CudaKernel* kernel;
+
+    void run(std::initializer_list<Arg> args, Dims grid) const {
+        const auto dims = require(ptx_launch_dims(build,args));
+        check(dims.grid_dim == grid && dims.block_dim == build.cert.block_dim,build.unit + " grid and block");
+        std::vector<CudaBuffer<float>> buffers;
+        std::vector<CudaArg> gpu;
+        if (kernel) for (const auto& a : args) {
+            if (a.kind == Arg::Kind::Region) {
+                buffers.push_back(require(CudaBuffer<float>::from({static_cast<const float*>(a.data),a.bytes/sizeof(float)})));
+                gpu.push_back(CudaArg::buffer(buffers.back()));
+            } else if (a.kind == Arg::Kind::F32) gpu.push_back(CudaArg::f32(std::bit_cast<float>(uint32_t(a.bits))));
+            else gpu.push_back(CudaArg::u64(a.bits));
+        }
+        const auto r = emulate_ptx_grid(build.cert,build.ptx,dims,std::span(args.begin(),args.size()));
+        check(r.ok && r.ctas == uint64_t(grid[0])*grid[1]*grid[2] && (r.steps == 0) == (r.ctas == 0),
+              build.unit + " " + r.code + " " + r.message);
+        if (!kernel) return;
+        const auto live = require(ptx_launch_dims(build,std::span<const CudaArg>(gpu)));
+        check(live.grid_dim == grid && live.block_dim == dims.block_dim,"CUDA launch geometry");
+        require(kernel->launch(live,gpu));
+        size_t index = 0;
+        for (const auto& a : args) if (a.kind == Arg::Kind::Region) {
+            Floats device(a.bytes/sizeof(float));
+            require(buffers[index++].download(device));
+            check(same(device,{static_cast<const float*>(a.data),device.size()}),
+                  std::format("{} live vs emulator, region {}",build.unit,index));
+        }
+    }
+};
+
+void gemm(const Runner& run) {
+    for (auto [m,n,k] : {Dims{0,0,0}, {0,19,23}, {17,0,23}, {3,5,0}, {1,1,1}, {17,19,23}, {32,32,32}}) {
+        const auto a = samples(m*k,7), b = samples(k*n,12);
+        Floats c(m*n,-999.f), ref(m*n);
+        for (size_t i = 0; i < m; ++i) for (size_t j = 0; j < n; ++j)
+            for (size_t l = 0; l < k; ++l) ref[i*n+j] = std::fma(a[i*k+l],b[l*n+j],ref[i*n+j]);
+        run.run({Arg::u64(m),Arg::u64(n),Arg::u64(k),Arg::region(a),Arg::region(b),Arg::region(c)},
+                {(n+15)/16,(m+15)/16,1});
+        check(same(c,ref),std::format("GEMM {}x{}x{}",m,n,k));
+    }
+}
+
+void attention(const Runner& run) {
+    for (auto [rows,keys,d] : {Dims{0,0,0}, {0,1,32}, {1,0,32}, {1,1,32}, {4,37,32}, {5,33,47}, {8,64,64}}) {
+        const auto q = samples(rows*d,1), k = samples(keys*d,2), v = samples(keys*d,3);
+        Floats o(rows*d,-999.f);
+        run.run({Arg::u64(rows),Arg::u64(keys),Arg::u64(d),Arg::region(q),Arg::region(k),Arg::region(v),Arg::region(o)},
+                {(rows+3)/4,1,1});
+        // Independent dense, double precision softmax, without the online recurrence.
+        for (size_t i = 0; i < rows; ++i) {
+            std::vector<double> score(keys);
+            for (size_t j = 0; j < keys; ++j) {
+                for (size_t x = 0; x < d; ++x) score[j] += double(q[i*d+x])*k[j*d+x];
+                score[j] /= std::sqrt(double(d));
+            }
+            const double peak = keys ? std::ranges::max(score) : 0.;
+            double sum = 0.;
+            for (auto& x : score) { x = std::exp(x-peak); sum += x; }
+            for (size_t x = 0; x < d; ++x) {
+                double ref = 0.;
+                for (size_t j = 0; j < keys; ++j) ref += score[j]*v[j*d+x];
+                if (keys) ref /= sum;
+                check(std::abs(o[i*d+x]-ref) <= 2.e-6,std::format("attention {}x{}x{} [{},{}]",rows,keys,d,i,x));
+            }
+        }
+    }
+}
+
+float tree(std::array<float,32> lanes) {
+    for (size_t step = 16; step; step /= 2)
+        for (size_t i = 0; i < step; ++i) lanes[i] += lanes[i+step];
+    return lanes[0];
+}
+
+void reduction(const Runner& run) {
+    for (uint32_t n : {0,1,31,32,33,255,256,257,513,1024}) {
+        const auto x = samples(n,41);
+        Floats y(n,-999.f), ref = y;
+        for (size_t base = 0; base < n; base += 256) {
+            std::array<float,32> partial{};
+            for (size_t w = 0; w < 8; ++w) {
+                std::array<float,32> lanes{};
+                const size_t start = base+32*w;
+                for (size_t l = 0; l < 32 && start+l < n; ++l) lanes[l] = x[start+l];
+                partial[w] = tree(lanes);
+            }
+            ref[base/256] = tree(partial);
+        }
+        run.run({Arg::u64(n),Arg::region(x),Arg::region(y)},{(n+255)/256,1,1});
+        check(same(y,ref),std::format("block reduction and untouched tail N={}",n));
+    }
+}
+
+void linear(const Runner& run) {
+    const auto& unit = run.build.unit;
+    for (uint32_t n : {0,1,7,8,31,255,256,257,513,1024}) {
+        const Dims grid{(n+255)/256,1,1};
+        if (unit == "axpy_f32" || unit == "triad_nt_f32") {
+            const auto x = samples(n,5), y = samples(n,6);
+            const float scale = -.732f;
+            Floats ref(n), result = y;
+            for (size_t i = 0; i < n; ++i) ref[i] = std::fma(scale,x[i],y[i]);
+            if (unit == "axpy_f32")
+                run.run({Arg::u64(n),Arg::region(x),Arg::region(result),Arg::f32(scale)},grid);
+            else
+                run.run({Arg::u64(n),Arg::region(result),Arg::region(y),Arg::region(x),Arg::f32(scale)},grid);
+            check(same(result,ref),std::format("{} N={}",unit,n));
+        } else {
+            const bool pid = unit == "rt_pid_control_f32";
+            const auto kind = pid ? phase41::Kind::Pid : phase41::Kind::Rigid;
+            auto data = phase41::initial(kind,n), ref = data;
+            auto region = [&](size_t j) {
+                auto s = std::span<float>(data[j]).first(data[j].size()-8);
+                return (pid ? j < 3 : j == 4) ? Arg::region(std::span<const float>(s)) : Arg::region(s);
+            };
+            for (int frame = 0; frame < 3; ++frame) {
+                phase41::oracle(kind,n,ref);
+                run.run({Arg::u64(n),region(0),region(1),region(2),region(3),region(4)},grid);
+                for (size_t j = 0; j < data.size(); ++j)
+                    check(same(data[j],ref[j]),std::format("{} N={} frame {} region {}",unit,n,frame,j));
+            }
+        }
+    }
+}
+
+void refused(const PtxBuildResult& b) {
+    const auto reject = [&](const PtxCertificate& c, const std::string& text, std::string_view code) {
+        const auto k = CudaKernel::load_verified_ptx(c,text,b.policy);
+        check(!k && k.error().starts_with(code) && emulate_ptx_grid(c,text,warp,{}).code == "emu.unverified",code);
+    };
+    auto c = b.cert;
+    c.verified = false;
+    reject(c,b.ptx,"cuda.refused_unverified");
+    reject(b.cert,b.ptx + "\n","cuda.refused_digest_mismatch");
+    c = b.cert;
+    c.cert_digest[0] ^= 1;
+    reject(c,b.ptx,"cuda.refused_tampered");
+    c = b.cert;
+    ++c.reg_count;
+    c.cert_digest = compute_ptx_cert_digest(c);
+    const auto fresh = CudaKernel::load_verified_ptx(c,b.ptx,b.policy);
+    check(!fresh && fresh.error().starts_with("cuda.refused_digest_mismatch"),"CUDA checks fresh TCB result");
+}
+
+void launch_contract(const CudaKernel& k, Dims block) {
+    auto buf = require(CudaBuffer<float>::create(8));
+    const auto p = CudaArg::buffer(buf);
+    // Argument validation must precede even the empty-grid fast path. No invalid work reaches hardware.
+    PtxLaunchDims dims{{0,1,1},block};
+    std::array args{CudaArg::u64(8),p,p,p,p,p};
+    const auto reject = [&](std::string_view code) {
+        const auto r = k.launch(dims,args);
+        check(!r && r.error().starts_with(code),code);
+    };
+    require(k.launch(dims,args));
+    args[0] = CudaArg::u64(16777217);
+    reject("cuda.contract_violation");
+    args[0] = CudaArg::u32(8);
+    reject("cuda.bad_args");
+    args[0] = CudaArg::u64(8);
+    for (size_t i = 1; i < args.size(); ++i) {
+        args[i] = CudaArg::buffer(buf,1);
+        reject("cuda.region_too_small");
+        args[i] = p;
+    }
+    check(!k.launch(dims,std::span(args).first(5)),"wrong argument count");
+    dims.block_dim = {128,2,1};
+    reject("cuda.bad_launch");
+}
+
+void bridge(const CudaKernel& k, Dims block) {
+    using Frame = std::array<float,33>;
+    const auto x = samples(33,57);
+    for (unsigned pass = 0; pass < 3; ++pass) {
+        Frame ref{};
+        ref.fill(float(pass)+.25f);
+        auto b = require(GpuRtBridge<Frame>::create(ref));
+        auto src = require(CudaBuffer<float>::from(x));
+        auto dev = std::move(src);
+        check(!src.ptr() && !src.size() && dev.ptr() && b.stream() && b.frame_ptr() &&
+              !b.acquire_latest() && b.read_slot() == ref,"bridge initial state and buffer ownership");
+        for (unsigned frame = 1; frame <= 12; ++frame) {
+            const float scale = float(frame)/13.f;
+            const auto ms = require(b.step([&](cu::CUstream stream, cu::CUdeviceptr out) {
+                return k.launch({{1,1,1},block},{CudaArg::u64(x.size()),CudaArg::buffer(dev),
+                                 CudaArg::ptr(out,sizeof(Frame)),CudaArg::f32(scale)},stream);
+            }));
+            for (size_t i = 0; i < x.size(); ++i) ref[i] = std::fma(scale,x[i],ref[i]);
+            check(std::isfinite(ms) && ms >= 0 && b.published() == frame,"event timing and publication count");
+            if (frame%3 != 1) check(b.acquire_latest() && same(b.read_slot(),ref) && !b.acquire_latest(),"latest complete frame");
+        }
+        const auto failed = b.step([](cu::CUstream,cu::CUdeviceptr) -> std::expected<void,std::string> {
+            return std::unexpected("enqueue failed");
+        });
+        check(!failed && failed.error() == "enqueue failed" && b.published() == 12 && !b.acquire_latest(),"failed frame not published");
+    } // Destroy and reacquire the stream, events, pinned and device buffers on each pass.
+}
+
+UnitIR unit_ir(const std::string& name) {
+    return parse(file25(root/(name == "axpy_f32" ? "examples" : "kernels")/(name+".jots")));
+}
+
+void exercise(const fs::path& dir, const std::string& name) {
+    const auto ir = unit_ir(name);
+    const auto b = require(compile_ptx_unit(ir));
+    const auto cert = verify_ptx_kernel(ir,b.ptx);
+    const bool native = name.starts_with("gpu_");
+    check(b.gpu_native == native && cert.verified && cert.schema == "JOT-PTX-CERT/1" && cert.unit == name &&
+          cert.cert_digest == b.cert.cert_digest && cert.ir_root == merkle_root(ir) && cert.target_sm == "sm_75" &&
+          ptx_certificate_binds(cert,b.ptx) && cert.reg_count && cert.inst_count && cert.barrier_uniform &&
+          cert.reg_count <= b.policy.max_regs && cert.param_count == b.params.size() && !b.provenance.empty(),name+" PTX certificate");
+    const bool gem = name == "gpu_gemm_f32", flash = name == "gpu_flash_attn_f32", reduce = name == "gpu_reduce_sum_f32";
+    const Dims block = gem ? Dims{16,16,1} : flash ? Dims{32,4,1} : Dims{256,1,1};
+    const unsigned bytes = gem ? 2176 : flash ? 16384 : reduce ? 128 : 0;
+    check(cert.block_dim == block && cert.shared_bytes == bytes && cert.barrier_count == (reduce ? 1u : bytes ? 2u : 0u) &&
+          cert.shfl_count == (flash ? 5u : reduce ? 10u : 0u) && cert.worst_bank_conflict_way == unsigned(bytes != 0) &&
+          cert.require_bank_conflict_free == (bytes != 0),name+" CTA resources and collectives");
+    if (name == "gpu_rigid_step_f32")
+        check(cert.wcet_bounded && cert.wcet_budget_cycles == 16000 && cert.wcet_upper_cycles <= 16000,"GPU rigid WCET");
+    cli(dir,ir,b);
+    refused(b);
+    auto k = CudaKernel::load_verified_ptx(b);
+    if (CudaDriver::instance().available()) {
+        if (!k) throw std::runtime_error(name+" "+k.error());
+        if (name == "gpu_rigid_step_f32") launch_contract(*k,block);
+        if (name == "axpy_f32") bridge(*k,block);
+    } else {
+        check(!k && k.error().starts_with("cuda.unavailable"),"CPU fallback after certificate checks");
+    }
+    const Runner runner{b,k ? &*k : nullptr};
+    if (gem) gemm(runner);
+    else if (flash) attention(runner);
+    else if (reduce) reduction(runner);
+    else linear(runner);
+}
+}  // namespace phase42
+
+void test_phase_4_2_gpu_ptx(const fs::path& dir) {
+    phase42::verifier();
+    phase42::divergence();
+    phase42::memory();
+    const auto& driver = CudaDriver::instance();
+    std::printf("[4.2] CUDA: %s\n",driver.available() ? driver.device().name.c_str() : driver.status().c_str());
+    if (driver.available()) {
+        const auto& info = driver.device();
+        check(!info.name.empty() && info.sm_count > 0 && info.warp_size == 32 && info.total_mem &&
+              info.max_threads_per_block >= 256 && info.max_shared_per_block >= 16384,"CUDA device metadata");
+    } else {
+        check(!driver.status().empty() && !CudaBuffer<float>::create(1) && !CudaPinned<float>::create(1) &&
+              !CudaStream::create() && !CudaEvent::create() && !GpuRtBridge<float>::create(),"unavailable CUDA resources");
+    }
+    for (auto name : {"gpu_gemm_f32","gpu_flash_attn_f32","gpu_rigid_step_f32","gpu_reduce_sum_f32",
+                      "axpy_f32","rt_pid_control_f32","rt_rigid_step_f32","triad_nt_f32"})
+        phase42::exercise(dir,name);
+}
+
+template<class Expect>
+void review_phase_4_2(Expect expect) {
+    using namespace phase42;
+    bank_patterns(expect);
+    const auto plain = module("ret;");
+    for (auto [from,to] : {std::pair{"7.0","6.0"},{"sm_75","sm_50"},{"64","32"}})
+        expect(rejected(verify_ptx_kernel(s4::change(plain,from,to)),"gpu.bad_header"),"4.2 bad PTX header");
+    expect(!verify_ptx_kernel(s4::change(plain,".maxntid 32,1,1","")).verified,"4.2 missing block");
+    expect(!verify_ptx_kernel(plain+".visible .entry jot_other() .maxntid 1,1,1 { ret; }").verified,"4.2 multiple entries");
+    PtxPolicy policy;
+    policy.param_types = {".f32"};
+    expect(rejected(verify_ptx_kernel(module("ret;","32,1,1",ptr),policy),"gpu.bad_entry"),"4.2 wrong signature");
+    policy.param_types.clear();
+    policy.max_shared_bytes = 15;
+    policy.max_regs = 2;
+    expect(rejected(verify_ptx_kernel(module(".shared .u32 S[4]; ret;"),policy),"gpu.hazard_shared_limit"),"4.2 custom shared budget");
+    expect(rejected(verify_ptx_kernel(module(".reg .u32 %r<3>; ret;"),policy),"gpu.hazard_reg_limit"),"4.2 custom register budget");
+    for (auto bad : {"mov.u64 %r1,1;", "add.u64 %p,%r0,1;", "ld.shared.u32 %r1,[S+256];", "st.shared.u32 [S-4],0;"}) {
+        const auto text = module(std::string(regs)+".shared .u32 S[64]; mov.u32 %r0,%tid.x; "+bad+" ret;");
+        expect(!verify_ptx_kernel(text).verified,std::format("4.2 reject {}",bad).c_str());
+    }
+
+    // Each side is a broadcast on its own. After the merge, words 0 and 32 alias bank 0.
+    PtxPolicy strict;
+    strict.require_bank_conflict_free = true;
+    for (auto branch : {"@%p add.u32 %r1,%r1,128;", "@%p bra L; add.u32 %r1,%r1,128; L:"}) {
+        const auto text = module(std::string(regs)+".shared .u32 S[64]; mov.u32 %r0,%tid.x; mov.u32 %r1,S; "
+                                 "setp.lt.u32 %p,%r0,16; "+branch+" ld.shared.u32 %r2,[%r1]; ret;");
+        expect(rejected(verify_ptx_kernel(text,strict),"gpu.hazard_bank_conflict"),branch);
+    }
+
+    // Each diamond turns the last guard into an implicit input of the next guard.
+    std::string deep = std::string(regs)+std::string(tid);
+    for (unsigned i = 0; i < 65; ++i)
+        deep += std::format("mov.u32 %r1,0; @!%p bra L{}; mov.u32 %r1,1; L{}: setp.eq.u32 %p,%r1,1;\n",i,i);
+    const auto divergent = module(deep+"@%p bra Done; bar.sync 0; Done: ret;");
+    expect(emulate_ptx_grid(divergent,warp,{}).code == "emu.barrier_divergence" &&
+           rejected(verify_ptx_kernel(divergent),"gpu.hazard_barrier_divergence"),"4.2 barrier taint past 64 joins");
+
+    PtxPolicy budget;
+    budget.max_wcet_cycles = 100000;
+    // Two entries into a cycle. Separately, a post-increment loop first hits zero on wraparound.
+    for (auto loop : {"@%p bra B; A: bra B; B: @%p bra A;",
+                      "mov.u32 %r1,0; L: add.u32 %r1,%r1,1; setp.ne.u32 %p,%r1,0; @%p bra L;"}) {
+        const auto text = module(std::string(regs)+std::string(tid)+loop+" ret;");
+        const auto cert = verify_ptx_kernel(text,budget);
+        expect(emulate_ptx_grid(text,warp,{}).code == "emu.watchdog" && !cert.verified &&
+               (rejected(cert,"gpu.hazard_wcet_exceeded") || rejected(cert,"gpu.hazard_unbounded_loop")),loop);
+    }
+
+    // Full member mask, two 16-lane segments. Lane 16 must read 17, not itself.
+    const auto down = module(std::string(regs)+"mov.u32 %r0,%tid.x; shfl.sync.down.b32 %r1,%r0,1,0x100f,0xffffffff; "
+                             "ld.param.u64 %d0,[addr]; mad.wide.u32 %d1,%r0,4,%d0; st.global.u32 [%d1],%r1; ret;","32,1,1",ptr);
+    std::vector<uint32_t> out(32);
+    const auto emu = emulate_ptx_grid(down,warp,{Arg::region(out)});
+    bool correct = verify_ptx_kernel(down).verified && emu.ok && emu.shuffles == 1;
+    for (uint32_t i = 0; i < 32; ++i) correct &= out[i] == (i%16 == 15 ? i : i+1);
+    expect(correct,"4.2 segmented shfl.sync.down");
+
+    const auto reduce = format_jots(unit_ir("gpu_reduce_sum_f32"));
+    const auto small = compile_ptx_unit(parse(s4::change(reduce,"WarpSums, f32, 32","WarpSums, f32, 31")));
+    expect(!small && small.error().contains("gpu.shared_bounds"),"4.2 static shared index proof");
+    const auto rigid = require(compile_ptx_unit(unit_ir("gpu_rigid_step_f32")));
+    auto limit = rigid.policy;
+    limit.max_wcet_cycles = rigid.cert.wcet_upper_cycles-1;
+    expect(rejected(verify_ptx_kernel(rigid.ptx,limit),"gpu.hazard_wcet_exceeded"),"4.2 rigid one cycle over budget");
+    if (CudaDriver::instance().available()) {
+        // No launch work: test whether changing metadata can silently relax proof.size.
+        for (bool clear : {false,true}) {
+            auto modified = rigid;
+            if (clear) modified.params.clear();
+            else modified.params[0].max_value = UINT64_MAX;
+            const auto k = CudaKernel::load_verified_ptx(modified);
+            const auto p = CudaArg::ptr(0);
+            expect(!k || !k->launch({{0,1,1},rigid.block},{CudaArg::u64(16777217),p,p,p,p,p}),
+                   clear ? "4.2 dropped CUDA contract" : "4.2 altered CUDA scalar bound");
+        }
+    }
+}
+
 bool review_checks(const Example& dot, const Example& filter, std::span<const Example> lowerings, const WaveSuite& w,
                    const GemmFixture& gemm, const SiliconPhysicsProfile& profile, const AotFixture& nt, const Phase21& phase21,
                    const Phase22& phase22, const StdlibKernels& phase23, const Phase24& phase24, const s1::Examples& standalone,
@@ -11890,6 +12404,10 @@ bool review_checks(const Example& dot, const Example& filter, std::span<const Ex
     review_phase_4_1(bootstrap_dir, expect);
     const unsigned failed_41 = failures - failed_before_41;
     std::printf("[review] Phase 4.1: %u passed, %u failed\n", checks - before_41 - failed_41, failed_41);
+    const unsigned before_42 = checks, failed_before_42 = failures;
+    review_phase_4_2(expect);
+    const unsigned failed_42 = failures - failed_before_42;
+    std::printf("[review] Phase 4.2: %u passed, %u failed\n", checks - before_42 - failed_42, failed_42);
     std::printf("[review] total: %u passed, %u failed\n", checks - failures, failures);
     return failures == 0;
 }
@@ -11923,44 +12441,44 @@ int main(int argc, char** argv) {
         test_codec(dot);
         for (const Example& f : filters) test_codec(f);
         test_bad_binary();
-        std::puts("[1/41] PASS  IR codec, Merkle roots, SHA-256 and 4096 guarded decoder inputs");
+        std::puts("[1/42] PASS  IR codec, Merkle roots, SHA-256 and 4096 guarded decoder inputs");
         test_bad_code();
         test_decoder_buffers();
         const ExecutableUnit dot_unit = test_unit(dot);
         std::vector<ExecutableUnit> filter_units;
         for (const Example& f : filters) filter_units.push_back(test_unit(f));
-        std::puts("[2/41] PASS  validators, certificates, RX mappings and 8192 guarded decoder inputs (4 filter lowerings)");
+        std::puts("[2/42] PASS  validators, certificates, RX mappings and 8192 guarded decoder inputs (4 filter lowerings)");
         for (const auto& u : filter_units) test_guard_pages(Kernels{dot_unit, u});
-        std::puts("[3/41] PASS  PAGE_NOACCESS, canaries, 510 vector and tail masks, FFI gates");
+        std::puts("[3/42] PASS  PAGE_NOACCESS, canaries, 510 vector and tail masks, FFI gates");
         for (const auto& u : filter_units) test_ieee(Kernels{dot_unit, u});
-        std::puts("[4/41] PASS  IEEE-754, condition-scaled dot bounds and bit-exact stable filtering");
+        std::puts("[4/42] PASS  IEEE-754, condition-scaled dot bounds and bit-exact stable filtering");
         for (const auto& u : filter_units) test_abi(Kernels{dot_unit, u});
-        std::puts("[5/41] PASS  Win64 nonvolatile registers and MXCSR (every AOT regime entry)");
+        std::puts("[5/42] PASS  Win64 nonvolatile registers and MXCSR (every AOT regime entry)");
         static constexpr const char* kNames[] = {"aot_default", "v01", "c1", "a1"};
         for (size_t i = 0; i < filter_units.size(); ++i) test_regime_boundaries(filter_units[i], kNames[i]);
-        std::puts("[6/41] PASS  AOT regime boundaries: 15 N x out%64 in {0,32} x 6 selectivity patterns, PAGE_NOACCESS");
+        std::puts("[6/42] PASS  AOT regime boundaries: 15 N x out%64 in {0,32} x 6 selectivity patterns, PAGE_NOACCESS");
         test_vsib();
         const WaveSuite wave;
-        std::puts("[7/41] PASS  VSIB, four @wave examples, TCB, hybrid verification and RX loading");
+        std::puts("[7/42] PASS  VSIB, four @wave examples, TCB, hybrid verification and RX loading");
         test_wave_dense(wave);
-        std::puts("[8/41] PASS  dense @wave kernels, guard pages, IEEE-754, FFI, Win64 registers and MXCSR");
+        std::puts("[8/42] PASS  dense @wave kernels, guard pages, IEEE-754, FFI, Win64 registers and MXCSR");
         test_spmv(wave.spmv.unit);
-        std::puts("[9/41] PASS  sealed CSR, guarded SpMV rows 0..35, accuracy, immutability and ABI");
+        std::puts("[9/42] PASS  sealed CSR, guarded SpMV rows 0..35, accuracy, immutability and ABI");
         test_sat_bv();
         test_hybrid_rejections(wave);
-        std::puts("[10/41] PASS  SAT models, pigeonholes, BV proofs and counterexamples, Tier 1/2/3 rejections");
+        std::puts("[10/42] PASS  SAT models, pigeonholes, BV proofs and counterexamples, Tier 1/2/3 rejections");
         test_cache(wave);
-        std::puts("[11/41] PASS  proof cache reload, corruption recovery and LRU quota");
+        std::puts("[11/42] PASS  proof cache reload, corruption recovery and LRU quota");
         const GemmFixture gemm;
         test_frame_grammar();
         test_frame_binding(gemm);
         test_probe_abi();
-        std::puts("[12/41] PASS  abi.spill_frame, certificate and cache binding, three Win64 probe ABIs");
+        std::puts("[12/42] PASS  abi.spill_frame, certificate and cache binding, three Win64 probe ABIs");
         check_gemm_grid(gemm.unit);
         test_gemm_gates(gemm.unit);
         test_gemm_hybrid(gemm);
         const auto profile = test_silicon(gemm);
-        std::puts("[13/41] PASS  guarded GEMM, hybrid mutations, silicon probes and superopt winner");
+        std::puts("[13/42] PASS  guarded GEMM, hybrid mutations, silicon probes and superopt winner");
         const AotFixture nt;
         test_nt_exits();
         test_nt_axpy(nt.unit);
@@ -11971,78 +12489,80 @@ int main(int argc, char** argv) {
             test_mt_gemm(*pool, gemm.unit);
             test_mt_spmv(*pool, wave.spmv.unit);
         }
-        std::puts("[14/41] PASS  AOT NT exits, cache v4, guarded AXPY, SPSC, P-cores, GEMM and CSR partitions");
+        std::puts("[14/42] PASS  AOT NT exits, cache v4, guarded AXPY, SPSC, P-cores, GEMM and CSR partitions");
         test_arm_rejections();
         for (const auto* w : {&wave.axpy, &wave.clamp, &wave.dot, &wave.spmv})
             test_arm_unit(w->input, w->unit, dot.ir);
         test_arm_unit(dot, dot_unit, dot.ir);
         test_arm_unit(nt.input, nt.unit, dot.ir);
-        std::puts("[15/41] PASS  ARM64 TCB, AAPCS64, emulator guards and six native cross-ISA comparisons");
+        std::puts("[15/42] PASS  ARM64 TCB, AAPCS64, emulator guards and six native cross-ISA comparisons");
         for (const auto* e : {&dot, &wave.dot.input, &wave.spmv.input, &nt.input, &gemm.input}) test_projection(*e);
-        std::puts("[16/41] PASS  projector, three architectures, text, Markdown, JSON and unavailable GEMM");
+        std::puts("[16/42] PASS  projector, three architectures, text, Markdown, JSON and unavailable GEMM");
         const Phase21 p;
         test_types21(p.hash.input, p.dot.input);
         test_decoder21();
         test_gate21(p);
-        std::puts("[17/41] PASS  Phase 2.1 type layouts, decoder widths, division hazards and generic FFI ingress");
+        std::puts("[17/42] PASS  Phase 2.1 type layouts, decoder widths, division hazards and generic FFI ingress");
         test_examples21(p);
         test_ops21();
-        std::puts("[18/41] PASS  Phase 2.1 generic examples, cache, guard pages, numerical bounds and ABI");
+        std::puts("[18/42] PASS  Phase 2.1 generic examples, cache, guard pages, numerical bounds and ABI");
         test_projection21(p);
-        std::puts("[19/41] PASS  Phase 2.1 typed projections, JSON CLI and ARM64 unavailable reporting");
+        std::puts("[19/42] PASS  Phase 2.1 typed projections, JSON CLI and ARM64 unavailable reporting");
         const Phase22 q;
         test_contracts22(q);
-        std::puts("[20/41] PASS  Phase 2.2 IR, guarded division, call graphs, JOT-CERT/5 and JOT-CACHE/5");
+        std::puts("[20/42] PASS  Phase 2.2 IR, guarded division, call graphs, JOT-CERT/5 and JOT-CACHE/5");
         test_native22(q);
         test_ops22();
-        std::puts("[21/41] PASS  Phase 2.2 native control flow, checked arithmetic, spills, helpers and Win64 ABI");
+        std::puts("[21/42] PASS  Phase 2.2 native control flow, checked arithmetic, spills, helpers and Win64 ABI");
         test_hybrid22(q);
         test_projection22(q);
         const auto bench = test_bench22(q);
-        std::puts("[22/41] PASS  JOT-HYBRID/7 mutations, Phase 2.2 projections and benchmark JSON");
+        std::puts("[22/42] PASS  JOT-HYBRID/7 mutations, Phase 2.2 projections and benchmark JSON");
         const auto lib = require(StdlibKernels::build(std::filesystem::path(__FILE__).parent_path().parent_path() / "stdlib"));
         test_arena23(lib);
-        std::puts("[23/41] PASS  VA guards, growth, scope reclamation, contract authentication and FFI gates");
+        std::puts("[23/42] PASS  VA guards, growth, scope reclamation, contract authentication and FFI gates");
         test_native23(lib);
-        std::puts("[24/41] PASS  five certified RX stdlib containers, native edge cases and Win64 ABI");
+        std::puts("[24/42] PASS  five certified RX stdlib containers, native edge cases and Win64 ABI");
         test_audit23(lib, bench);
-        std::puts("[25/41] PASS  JOT-HYBRID/7 container mutations, audit projections and benchmark JSON");
+        std::puts("[25/42] PASS  JOT-HYBRID/7 container mutations, audit projections and benchmark JSON");
         const Phase24 caps;
         test_contract24(caps);
-        std::puts("[26/41] PASS  capability grants, sealed gates, JOT-CERT/6, JOT-CACHE/6, quotas and watchdog");
+        std::puts("[26/42] PASS  capability grants, sealed gates, JOT-CERT/6, JOT-CACHE/6, quotas and watchdog");
         test_native24(caps);
-        std::puts("[27/41] PASS  supervised WaveGeneric I/O, Newton cancellation and Win64 ABI");
+        std::puts("[27/42] PASS  supervised WaveGeneric I/O, Newton cancellation and Win64 ABI");
         test_audit24(caps, bench);
-        std::puts("[28/41] PASS  JOT-HYBRID/8 mutations, capability audit, jot run and benchmark JSON");
+        std::puts("[28/42] PASS  JOT-HYBRID/8 mutations, capability audit, jot run and benchmark JSON");
         test_aot25(p, q, lib, caps);
-        std::puts("[29/41] PASS  deterministic COFF/PE, ELF64, C/Rust bindings and five live native libraries");
+        std::puts("[29/42] PASS  deterministic COFF/PE, ELF64, C/Rust bindings and five live native libraries");
         test_arm25(dot, dot_unit, wave, nt, p, q, lib, caps);
-        std::puts("[30/41] PASS  20 ARM64 certificates, AAPCS64, emulator parity, frame and call rejections");
+        std::puts("[30/42] PASS  20 ARM64 certificates, AAPCS64, emulator parity, frame and call rejections");
         test_cli25(p, q, lib, caps, gemm, bench);
-        std::puts("[31/41] PASS  jot build, live ARM64 views and Phase 2.5 benchmark JSON");
+        std::puts("[31/42] PASS  jot build, live ARM64 views and Phase 2.5 benchmark JSON");
         const s1::Examples standalone;
         suite_phase_s1_standalone_executables(standalone, p, wave, bench);
-        std::puts("[32/41] PASS  standalone PE32+ and ELF64, gate sealing, CLI contracts and native child processes");
+        std::puts("[32/42] PASS  standalone PE32+ and ELF64, gate sealing, CLI contracts and native child processes");
         const s1::Entry table(s2::table_program());
         suite_phase_s2_self_hosting_extensions(table, bench);
-        std::puts("[33/41] PASS  imports, constant tables, six AOT formats, supervised and standalone CLI, 1024 spans");
+        std::puts("[33/42] PASS  imports, constant tables, six AOT formats, supervised and standalone CLI, 1024 spans");
         const TempCache bootstrap;
         suite_phase_s3_self_hosted_bootstrap(bootstrap.path, bench);
-        std::puts("[34/41] PASS  self-hosted compiler, three-stage bootstrap, PE/ELF provenance and CLI parity");
+        std::puts("[34/42] PASS  self-hosted compiler, three-stage bootstrap, PE/ELF provenance and CLI parity");
         suite_phase_s4a_optimizing_stage1(bootstrap.path, dot_unit, wave, p, q, lib);
-        std::puts("[35/41] PASS  optimizing stage1, 13 PE/ELF library pairs, native ABI and Stage 0 parity");
+        std::puts("[35/42] PASS  optimizing stage1, 13 PE/ELF library pairs, native ABI and Stage 0 parity");
         suite_phase_s5_self_cert_and_codegen(bootstrap.path, wave, lib);
-        std::puts("[36/41] PASS  JOT-S1-CERT/1, self-verification, guarded append, FMA cursors, hash map and UTF-8");
+        std::puts("[36/42] PASS  JOT-S1-CERT/1, self-verification, guarded append, FMA cursors, hash map and UTF-8");
         test_phase_3_1_dense_linalg_streaming(bootstrap.path);
-        std::puts("[37/41] PASS  certified GEMM, GEMV and non-temporal triad, native and ARM64 parity");
+        std::puts("[37/42] PASS  certified GEMM, GEMV and non-temporal triad, native and ARM64 parity");
         test_phase_3_2_sparse_fft_stencil(bootstrap.path);
-        std::puts("[38/41] PASS  sealed SpMV, radix-4 FFT and heat stencil, Stage 0, Stage 1 and ARM64 parity");
+        std::puts("[38/42] PASS  sealed SpMV, radix-4 FFT and heat stencil, Stage 0, Stage 1 and ARM64 parity");
         test_phase_3_3_ai_inference_kernels(bootstrap.path);
-        std::puts("[39/41] PASS  Q8 GEMV/GEMM, RMSNorm, softmax, online attention and fexp.fast on both stages and ARM64");
+        std::puts("[39/42] PASS  Q8 GEMV/GEMM, RMSNorm, softmax, online attention and fexp.fast on both stages and ARM64");
         test_phase_3_5_perf_and_low_memory(bootstrap.path, lib);
-        std::puts("[40/41] PASS  Phase 3.5 numerical grids, long UTF-8, ARM64 parity and memory budgets");
+        std::puts("[40/42] PASS  Phase 3.5 numerical grids, long UTF-8, ARM64 parity and memory budgets");
         test_phase_4_1_realtime(bootstrap.path);
-        std::puts("[41/41] PASS  2047 helpers with and without a gate, sound loop bounds, real-time proofs, SPSC, fixed steps, pacing and three cross-ISA replays");
+        std::puts("[41/42] PASS  2047 helpers with and without a gate, sound loop bounds, real-time proofs, SPSC, fixed steps, pacing and three cross-ISA replays");
+        test_phase_4_2_gpu_ptx(bootstrap.path);
+        std::puts("[42/42] PASS  PTX certificates, CTA/warp emulation, eight numerical oracles, AOT, projector and CUDA runtime");
         if (review && !review_checks(dot, filter, filters, wave, gemm, profile, nt, p, q, lib, caps, standalone, table, bench, bootstrap.path)) return 1;
         return 0;
     } catch (const std::exception& e) {
