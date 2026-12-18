@@ -87,6 +87,9 @@
 #include <format>
 #include <immintrin.h>
 #include <limits>
+#include <map>
+#include <optional>
+#include <set>
 #include <span>
 #include <string>
 #include <string_view>
@@ -130,6 +133,18 @@ struct Arm64FunctionSpan {
     uint32_t max_scratch = 0;  // bound on the [sp, #imm] scratch area F - saved_end
 };
 
+// Phase 4.2.5: what a unit declared for real time, and what the static WCET analysis may assume about its arguments.
+// Derived from the IR alone (arm64_rt_policy) and bound into the JOT-ARM64-CERT/2 digest iff declared.
+struct Arm64RtPolicy {
+    bool zero_alloc = false;              // req proof.zero_alloc()
+    uint64_t wcet_budget = 0;             // req proof.wcet_cycles(N); 0: not declared
+    uint32_t granted_caps = 0;            // @cap.grant(..) mask of the unit
+    std::array<uint64_t, 31> gpr_max{};   // largest entry value of x<r> (UINT64_MAX: unknown)
+    Arm64RtPolicy() { gpr_max.fill(UINT64_MAX); }
+    bool any() const { return zero_alloc || wcet_budget != 0; }
+    bool operator==(const Arm64RtPolicy&) const = default;
+};
+
 // Opt-in verification policy. The default (no frame, no call graph, no spans) is the zero-stack leaf.
 struct Arm64VerifyPolicy {
     bool allow_frame = false;
@@ -138,7 +153,8 @@ struct Arm64VerifyPolicy {
     uint32_t max_stack_bytes = 0;            // <= 4096
     std::vector<Arm64FunctionSpan> spans;    // empty: one span [0, size) without a frame
     uint32_t pool_offset = 0, pool_size = 0;  // @const tables behind the code (pool_size 0: none)
-    bool extended() const { return allow_frame || call_graph || !spans.empty() || pool_size != 0; }
+    Arm64RtPolicy rt{};                         // Phase 4.2.5: req proof.zero_alloc() / proof.wcet_cycles(N) (JOT-ARM64-CERT/2)
+    bool extended() const { return allow_frame || call_graph || !spans.empty() || pool_size != 0 || rt.any(); }
 };
 
 inline constexpr uint32_t kArm64MaxFrameBytes = 4096;
@@ -183,6 +199,9 @@ struct Arm64Certificate {
     uint32_t policy_max_depth = 0, policy_max_stack = 0;
     std::vector<Arm64SpanCert> spans;
     uint32_t pool_offset = 0, pool_size = 0;  // constant pool behind the code (hashed if there is one)
+    // ---- Phase 4.2.5 real time (JOT-ARM64-CERT/2; hashed iff rt.any()) ----
+    Arm64RtPolicy rt{};                  // the policy the certificate was verified under
+    uint64_t wcet_upper_cycles = 0;    // proven upper bound of one invocation (0: not analysed / not derivable)
     Digest cert_digest{};
 };
 
@@ -247,6 +266,14 @@ inline Digest compute_arm64_cert_digest(const Arm64Certificate& c) {
         h.update("const-pool");
         h.update_u32(c.pool_offset);
         h.update_u32(c.pool_size);
+    }
+    if (c.extended && c.rt.any()) {  // Phase 4.2.5: without real-time requirements the digest is unchanged
+        h.update("rt-wcet");
+        h.update_u8(c.rt.zero_alloc ? 1 : 0);
+        h.update_u64(c.rt.wcet_budget);
+        h.update_u32(c.rt.granted_caps);
+        for (uint64_t m : c.rt.gpr_max) h.update_u64(m);
+        h.update_u64(c.wcet_upper_cycles);
     }
     return h.finish();
 }
@@ -1296,6 +1323,551 @@ inline bool is_fp_lr_pop(const Inst& I, uint32_t F) {
     return I.op == Op::LdpStp && I.load && !I.vreg && I.am == AddrMode::Post && I.rd == 29 && I.rt2 == 30 && I.ofs == int64_t(F);
 }
 
+// ---- Phase 4.2.5: static WCET of one verified span (JOT-ARM64-CERT/2) --------------------------------------------
+// The AArch64 counterpart of the x86-64 WcetAnalyzer (jot_tcb.hpp), on the TCB's own decode of the bytes:
+//
+//   ranges   an interval analysis of x0..x30 and the 8-byte [sp, #imm] spill slots (unsigned 64-bit [lo, hi], refined by
+//            cbz / cbnz and the unsigned / equality conditions of 64-bit cmp / subs), started from the req proof.size
+//            bounds of the AAPCS64 argument registers (helpers: nothing known), widened at loop heads. A loop must end in
+//            one of the three counted latches the compiler emits, with no other write to the counter in the loop:
+//              subs xC, xC, #1 ; b.ne head       H = max xC at entry, xC >= 1 proven on every entry edge
+//              sub  xC, xC, #1 ; cbnz xC, head   (the same)
+//              add  iv, iv, #s ... cmp iv, lim|#lim ; b.lo head   (the add dominates the latch, lim invariant)
+//                                                H = max(1, ceil((max lim - min iv) / s)), lim, iv < 2^63
+//            A counter that may be 0 on entry wraps around (2^64 iterations): wcet.unbounded_loop. So is every loop whose
+//            bound does not follow from constants and req proof.size: IR witnesses are never trusted.
+//   paths    the most expensive forward path; every backward branch spans [head, latch], and a branch from outside into the
+//            interior of a loop (an irreducible cycle) is wcet.unbounded_loop (plus wcet.irreducible). Innermost first, a
+//            loop costs (H - 1) * (most expensive path from head through latch), charged on entry to the head.
+//
+// Cost model (cycles of a Neoverse-V2-class core, L1-resident data, no overlap or speculation credit): integer ALU / move /
+// logical / bitfield / csel / adr / nop / b / b.cond / cbz / ret 1; mul / madd / msub 2; smulh / umulh 3; udiv / sdiv 20;
+// loads and stores (single, pair) 2; prfm 1; dmb 16; NEON and scalar FP arithmetic, compares, conversions and lane moves 2;
+// fdiv / fsqrt (scalar, vector) 16; bl 2 + wcet(callee).
+inline constexpr uint64_t kArm64WcetMaxIters = 1'000'000'000'000ull;  // more iterations than any admissible budget
+
+inline uint64_t arm64_wcet_cost(const Inst& I) {
+    switch (I.op) {
+        case Op::MaddSub: return 2;
+        case Op::Mulh: return 3;
+        case Op::DivUS: return 20;
+        case Op::LdSt:
+        case Op::LdpStp: return 2;
+        case Op::Prfm: return 1;
+        case Op::Dmb: return 16;
+        case Op::FdivS:
+        case Op::FsqrtS: return 16;
+        case Op::V3: return I.vk == VK::Fdiv ? 16 : 2;
+        case Op::V2: return I.vk == VK::Fsqrt ? 16 : 2;
+        case Op::DupElem: case Op::DupGen: case Op::InsGen: case Op::InsElem: case Op::Umov: case Op::MoviOnes: case Op::FaddpS:
+        case Op::Addv8b: case Op::Addv4s: case Op::ShlV: case Op::FaddS: case Op::FsubS: case Op::FmulS: case Op::FmaddS:
+        case Op::FminnmS: case Op::FmaxnmS: case Op::FminS: case Op::FmaxS: case Op::FmovSS: case Op::FmovSW: case Op::FmovWS:
+        case Op::FabsS: case Op::FnegS: case Op::FcvtSD: case Op::FcvtDS: case Op::Fcmp: case Op::Fcsel: case Op::Scvtf:
+        case Op::Fcvtzs: case Op::FmovXD: case Op::FmovDX: return 2;
+        default: return 1;
+    }
+}
+
+class Arm64WcetAnalyzer {
+public:
+    struct Result {
+        uint64_t cycles = 0;  // meaningful iff diagnostics is empty
+        std::vector<Diagnostic> diagnostics;
+    };
+
+    // insts[k0, k1): one verified span (absolute byte offset 4k). call_cost[k]: 2 + wcet(callee) of the bl at k.
+    // entry: the argument facts (nullptr: a helper, nothing is known about its arguments).
+    Arm64WcetAnalyzer(const std::vector<Inst>& insts, size_t k0, size_t k1, const std::map<size_t, uint64_t>& call_cost, const Arm64RtPolicy* entry,
+                      std::string_view name)
+        : I_(insts), k0_(k0), n_(k1 - k0), calls_(call_cost), entry_(entry), name_(name) {}
+
+    Result run() {
+        if (n_ == 0) return std::move(R_);
+        tgt_.assign(n_, SIZE_MAX);
+        for (size_t i = 0; i < n_; ++i) {
+            const Inst& x = at(i);
+            if (x.op != Op::B && x.op != Op::Bcond && x.op != Op::Cbz) continue;
+            const int64_t t = int64_t(k0_ + i) + x.boff / 4;
+            if ((x.boff & 3) != 0 || t < int64_t(k0_) || t >= int64_t(k0_ + n_)) {
+                irreducible(i, "branch target is not an instruction of the function");
+                return std::move(R_);
+            }
+            tgt_[i] = size_t(t) - k0_;
+            if (tgt_[i] <= i) heads_[tgt_[i]].push_back(i);
+        }
+        for (const auto& [h, ls] : heads_) {
+            for (size_t i = 0; i < n_; ++i) {
+                if (tgt_[i] != SIZE_MAX && tgt_[i] > h && tgt_[i] <= ls.back() && (i < h || i > ls.back())) {
+                    irreducible(i, std::format("branch into the interior of the loop at pc=0x{:04x} (irreducible cycle)", pc(h)));
+                    return std::move(R_);
+                }
+            }
+        }
+        extra_.assign(n_, 0);
+        if (!heads_.empty()) ranges();
+        if (!converged_) {
+            diag("wcet.unbounded_loop", 0, std::format("function '{}': the interval analysis did not converge: no iteration bound is derived", name_));
+            return std::move(R_);
+        }
+        // Innermost first: a nested head lies behind its outer head.
+        for (auto it = heads_.rbegin(); it != heads_.rend(); ++it) {
+            const size_t h = it->first, last = it->second.back();
+            std::string why;
+            const std::optional<uint64_t> H = it->second.size() == 1 ? iterations(h, last, why) : std::nullopt;
+            if (!H || *H > kArm64WcetMaxIters) {
+                if (why.empty() && H) why = std::format("its counter may reach {} (more than {} iterations)", *H, kArm64WcetMaxIters);
+                if (why.empty()) why = it->second.size() == 1 ? "its latch is not a counted latch" : "it has more than one latch";
+                diag("wcet.unbounded_loop", last,
+                     std::format("function '{}': the loop at pc=0x{:04x} has no statically derivable finite iteration bound ({}; its counter must "
+                                 "follow from constants and req proof.size(<parameter> <= <C>))", name_, pc(h), why));
+                continue;
+            }
+            if (*H != 0) extra_[h] = sat(*H - 1, paths(h, last)[last]);
+        }
+        if (!R_.diagnostics.empty()) return std::move(R_);
+        const std::vector<uint64_t> d = paths(0, n_ - 1);
+        for (size_t i = 0; i < n_; ++i) {
+            if (at(i).op == Op::Ret) R_.cycles = std::max(R_.cycles, d[i]);
+        }
+        return std::move(R_);
+    }
+
+private:
+    static constexpr uint64_t kTop = UINT64_MAX;
+    const std::vector<Inst>& I_;
+    size_t k0_, n_;
+    const std::map<size_t, uint64_t>& calls_;
+    const Arm64RtPolicy* entry_;
+    std::string name_;
+    Result R_;
+    std::vector<size_t> tgt_;                       // branch target (local index; SIZE_MAX: not a branch)
+    std::map<size_t, std::vector<size_t>> heads_;  // loop head -> its latches, ascending
+    std::vector<uint64_t> extra_;                   // loop head: cycles of its repeated iterations
+    bool converged_ = true;                         // the interval fixpoint was reached (fail closed otherwise)
+
+    const Inst& at(size_t i) const { return I_[k0_ + i]; }
+    size_t pc(size_t i) const { return 4 * (k0_ + i); }
+    static uint64_t add_sat(uint64_t a, uint64_t b) { return a > kTop - b ? kTop : a + b; }
+    static uint64_t sat(uint64_t a, uint64_t b) { return a != 0 && b > kTop / a ? kTop : a * b; }
+
+    void diag(const char* code, size_t i, std::string msg) {
+        R_.diagnostics.push_back(Diagnostic{code, std::format("pc=0x{:04x}", pc(i)), std::move(msg)});
+    }
+    void irreducible(size_t i, const std::string& msg) {
+        diag("wcet.unbounded_loop", i, std::format("function '{}': {}: no finite iteration bound exists for an irreducible cycle", name_, msg));
+        diag("wcet.irreducible", i, std::format("function '{}': {}", name_, msg));
+    }
+
+    // successors of i inside the span (forward / backward), the branch target first
+    std::vector<size_t> succ(size_t i) const {
+        std::vector<size_t> s;
+        const Op op = at(i).op;
+        if (tgt_[i] != SIZE_MAX) s.push_back(tgt_[i]);
+        if (op != Op::B && op != Op::Ret && i + 1 < n_ && tgt_[i] != i + 1) s.push_back(i + 1);
+        return s;
+    }
+
+    // Most expensive forward path from instruction a to every k in [a, b], k included (0: not reachable from a).
+    std::vector<uint64_t> paths(size_t a, size_t b) const {
+        std::vector<uint64_t> d(n_, 0);
+        std::vector<char> seen(n_, 0);
+        seen[a] = 1;
+        for (size_t k = a; k <= b; ++k) {
+            if (!seen[k]) continue;
+            const auto c = calls_.find(k0_ + k);
+            d[k] = add_sat(add_sat(d[k], extra_[k]), c != calls_.end() ? c->second : arm64_wcet_cost(at(k)));
+            for (size_t t : succ(k)) {
+                if (t <= k || t > b) continue;
+                seen[t] = 1;
+                d[t] = std::max(d[t], d[k]);
+            }
+        }
+        return d;
+    }
+
+    // ---- interval domain -----------------------------------------------------------------------------------------
+    struct Val {
+        uint64_t lo = 0, hi = kTop;
+        bool operator==(const Val&) const = default;
+        static Val range(uint64_t l, uint64_t h) { return Val{l, h}; }
+        static Val exact(uint64_t v) { return Val{v, v}; }
+    };
+    struct Flags {  // what NZCV says: nothing, `a ? b` of a 64-bit cmp / subs, or Z == (a == 0)
+        enum Kind : uint8_t { None, Cmp, Zero } kind = None;
+        int a = -1, b = -1;  // registers; b < 0: the interval bv
+        Val bv{};
+        bool operator==(const Flags&) const = default;
+    };
+    struct State {
+        bool reach = false;
+        std::array<Val, 31> r{};
+        std::map<int64_t, Val> slot;
+        Flags f;
+        bool operator==(const State&) const = default;
+    };
+    std::vector<State> in_;
+
+    static Val join(const Val& a, const Val& b) { return Val::range(std::min(a.lo, b.lo), std::max(a.hi, b.hi)); }
+    static State join(const State& a, const State& b) {
+        if (!a.reach) return b;
+        if (!b.reach) return a;
+        State o;
+        o.reach = true;
+        for (size_t i = 0; i < 31; ++i) o.r[i] = join(a.r[i], b.r[i]);
+        for (const auto& [k, v] : a.slot) {
+            if (const auto it = b.slot.find(k); it != b.slot.end()) o.slot.emplace(k, join(v, it->second));
+        }
+        if (a.f == b.f) o.f = a.f;
+        return o;
+    }
+    static Val widen(const Val& o, const Val& n) { return Val::range(n.lo < o.lo ? 0 : o.lo, n.hi > o.hi ? kTop : o.hi); }
+    static State widen(const State& o, const State& n) {
+        if (!o.reach) return n;
+        State w = n;
+        for (size_t i = 0; i < 31; ++i) w.r[i] = widen(o.r[i], n.r[i]);
+        w.slot.clear();
+        for (const auto& [k, v] : n.slot) {
+            if (const auto it = o.slot.find(k); it != o.slot.end()) w.slot.emplace(k, widen(it->second, v));
+        }
+        if (!(o.f == n.f)) w.f = Flags{};
+        return w;
+    }
+
+    static Val trunc32(const Val& v) { return v.hi <= UINT32_MAX ? v : Val::range(0, UINT32_MAX); }
+    static uint64_t ones(uint64_t v) { return v == 0 ? 0 : kTop >> std::countl_zero(v); }  // smallest 2^k - 1 >= v
+    static Val add(const Val& a, const Val& b) { return a.hi > kTop - b.hi ? Val{} : Val::range(a.lo + b.lo, a.hi + b.hi); }
+    static Val sub(const Val& a, const Val& b) { return a.lo < b.hi ? Val{} : Val::range(a.lo - b.hi, a.hi - b.lo); }
+    static Val mul(const Val& a, const Val& b) { return a.hi != 0 && b.hi > kTop / a.hi ? Val{} : Val::range(a.lo * b.lo, a.hi * b.hi); }
+    static Val shl(const Val& a, unsigned k) { return k >= 64 || a.hi > (kTop >> k) ? Val{} : Val::range(a.lo << k, a.hi << k); }
+    static Val shr(const Val& a, unsigned k) { return k >= 64 ? Val::exact(0) : Val::range(a.lo >> k, a.hi >> k); }
+
+    static void set(State& s, unsigned r, Val v, bool sf) {
+        if (r >= 31) return;  // xzr / sp
+        if (s.f.a == int(r) || s.f.b == int(r)) s.f = Flags{};
+        s.r[r] = sf ? v : trunc32(v);
+    }
+    static Val get(const State& s, unsigned r, bool sf) {
+        if (r >= 31) return Val::exact(0);  // xzr
+        return sf ? s.r[r] : trunc32(s.r[r]);
+    }
+    static void drop_slots(State& s, int64_t lo, int64_t bytes) {
+        for (auto it = s.slot.begin(); it != s.slot.end();) {
+            if (it->first < lo + bytes && lo < it->first + 8) it = s.slot.erase(it);
+            else ++it;
+        }
+    }
+    // Register r is known to lie in [lo, hi] as well; false: impossible.
+    static bool refine(State& s, int r, uint64_t lo, uint64_t hi) {
+        if (r < 0 || r >= 31) return lo == 0;  // xzr == 0
+        Val& v = s.r[size_t(r)];
+        v.lo = std::max(v.lo, lo);
+        v.hi = std::min(v.hi, hi);
+        return v.lo <= v.hi;
+    }
+    // Assumes condition cc holds (false: impossible). Only unsigned and equality conditions of 64-bit comparisons refine.
+    static bool assume(State& s, unsigned cc) {
+        const Flags f = s.f;
+        if (f.kind == Flags::None) return true;
+        if (f.kind == Flags::Zero) {
+            if (cc == 0) return refine(s, f.a, 0, 0);
+            if (cc == 1) return refine(s, f.a, 1, kTop);
+            return true;
+        }
+        const Val a = get(s, unsigned(f.a), true), b = f.b >= 0 ? get(s, unsigned(f.b), true) : f.bv;
+        auto both = [&](uint64_t alo, uint64_t ahi, uint64_t blo, uint64_t bhi) { return refine(s, f.a, alo, ahi) && (f.b < 0 || refine(s, f.b, blo, bhi)); };
+        switch (cc) {
+            case 0: return both(b.lo, b.hi, a.lo, a.hi);                                       // eq
+            case 1:                                                                             // ne
+                if (b.lo == b.hi && a.lo == b.lo) return a.lo != kTop && refine(s, f.a, a.lo + 1, kTop);
+                return true;
+            case 2: return both(b.lo, kTop, 0, a.hi);                                          // hs: a >= b
+            case 3: return b.hi != 0 && a.lo != kTop && both(0, b.hi - 1, a.lo + 1, kTop);    // lo: a < b
+            case 8: return b.lo != kTop && a.hi != 0 && both(b.lo + 1, kTop, 0, a.hi - 1);    // hi: a > b
+            case 9: return both(0, b.hi, a.lo, kTop);                                          // ls: a <= b
+            default: return true;
+        }
+    }
+
+    // The registers instruction x may write (sp and xzr excluded), conservatively.
+    static uint32_t writes(const Inst& x) {
+        auto one = [](unsigned r) { return r < 31 ? (1u << r) : 0u; };
+        switch (x.op) {
+            case Op::B: case Op::Bcond: case Op::Cbz: case Op::Ret: case Op::Nop: case Op::Dmb: case Op::Prfm: case Op::DupGen: case Op::InsGen:
+            case Op::FmovSW: case Op::FmovDX: case Op::Scvtf: case Op::V3: case Op::V2: case Op::DupElem: case Op::InsElem: case Op::MoviOnes:
+            case Op::FaddpS: case Op::Addv8b: case Op::Addv4s: case Op::ShlV: case Op::FaddS: case Op::FsubS: case Op::FmulS: case Op::FdivS:
+            case Op::FmaddS: case Op::FminnmS: case Op::FmaxnmS: case Op::FminS: case Op::FmaxS: case Op::FmovSS: case Op::FabsS: case Op::FnegS:
+            case Op::FsqrtS: case Op::FcvtSD: case Op::FcvtDS: case Op::Fcmp: case Op::Fcsel: return 0;
+            case Op::Bl: return 0x3FFFFu | (1u << 30);  // x0..x17 (AAPCS64 caller-saved) and lr
+            case Op::LdSt: return ((x.load && !x.vreg) ? one(x.rd) : 0u) | ((x.am == AddrMode::Post || x.am == AddrMode::Pre) && !x.sp_base ? one(x.rn) : 0u);
+            case Op::LdpStp: return x.load && !x.vreg ? one(x.rd) | one(x.rt2) : 0u;
+            case Op::AddSubImm: case Op::AddSubReg: case Op::LogImm: case Op::LogReg:
+                return x.setflags && x.rd == 31 ? 0u : one(x.rd);
+            case Op::Adr: case Op::MovWide: case Op::Ubfm: case Op::Sbfm: case Op::Csel: case Op::Csinc: case Op::DivUS: case Op::ShiftV:
+            case Op::MaddSub: case Op::Mulh: case Op::Rbit: case Op::Rev: case Op::Clz: case Op::Umov: case Op::FmovWS: case Op::FmovXD:
+            case Op::Fcvtzs: return one(x.rd);
+            default: return x.gprs & 0x7FFFFFFFu;
+        }
+    }
+
+    // Transfer of one instruction. Anything not modelled sends every register it may write to the full range.
+    void step(State& s, size_t i) const {
+        const Inst& x = at(i);
+        const bool sf = x.sf;
+        auto havoc = [&](uint32_t m) {
+            for (unsigned r = 0; r < 31; ++r) {
+                if ((m >> r) & 1u) set(s, r, Val{}, true);
+            }
+        };
+        switch (x.op) {
+            case Op::MovWide: {
+                const uint64_t sh = x.imm << x.amount;
+                if (x.opc == 2) set(s, x.rd, Val::exact(sf ? sh : (sh & 0xFFFFFFFFull)), sf);
+                else if (x.opc == 0) set(s, x.rd, Val::exact(sf ? ~sh : (~sh & 0xFFFFFFFFull)), sf);
+                else {
+                    const Val o = get(s, x.rd, sf);
+                    const uint64_t keep = ~(uint64_t(0xFFFF) << x.amount);
+                    set(s, x.rd, o.lo == o.hi ? Val::exact((o.lo & keep) | sh) : Val{}, sf);
+                }
+                return;
+            }
+            case Op::AddSubImm: {
+                if (x.rd == 31 && !x.setflags) return;  // sp arithmetic: frame only
+                const Val a = x.rn == 31 ? Val{} : get(s, x.rn, sf), b = Val::exact(x.imm);
+                const Val v = x.sub ? sub(a, b) : add(a, b);
+                if (x.setflags) {
+                    if (x.rd != 31) set(s, x.rd, v, sf);
+                    s.f = Flags{};
+                    if (x.sub && sf && x.rn != 31) {
+                        if (x.rd == x.rn) s.f = Flags{Flags::Zero, int(x.rd), -1, Val{}};
+                        else s.f = Flags{Flags::Cmp, int(x.rn), -1, b};
+                    }
+                    return;
+                }
+                set(s, x.rd, v, sf);
+                return;
+            }
+            case Op::AddSubReg: {
+                const Val a = get(s, x.rn, sf);
+                Val b = get(s, x.rm, sf);
+                if (x.amount != 0) b = x.shift == 0 ? shl(b, x.amount) : x.shift == 1 ? shr(b, x.amount) : Val{};
+                if (!sf && b.hi > UINT32_MAX) b = Val{};
+                const Val v = x.sub ? sub(a, b) : add(a, b);
+                if (x.setflags) {
+                    if (x.rd != 31) set(s, x.rd, v, sf);
+                    s.f = Flags{};
+                    if (x.sub && sf && x.amount == 0 && x.rn != 31) {
+                        if (x.rd == x.rn) s.f = Flags{Flags::Zero, int(x.rd), -1, Val{}};
+                        else if (x.rm == 31) s.f = Flags{Flags::Cmp, int(x.rn), -1, Val::exact(0)};
+                        else if (x.rd != x.rm) s.f = Flags{Flags::Cmp, int(x.rn), int(x.rm), Val{}};
+                    }
+                    return;
+                }
+                set(s, x.rd, v, sf);
+                return;
+            }
+            case Op::LogImm:
+            case Op::LogReg: {
+                if (x.setflags) {  // tst: flags only
+                    s.f = Flags{};
+                    return;
+                }
+                const Val a = get(s, x.rn, sf);
+                Val b = x.op == Op::LogImm ? Val::exact(sf ? x.imm : (x.imm & 0xFFFFFFFFull)) : get(s, x.rm, sf);
+                if (x.op == Op::LogReg && x.amount != 0) b = x.shift == 0 ? shl(b, x.amount) : x.shift == 1 ? shr(b, x.amount) : Val{};
+                if (x.op == Op::LogReg && x.neg) {
+                    set(s, x.rd, Val{}, sf);
+                    return;
+                }
+                if (x.opc == 1 && x.rn == 31) set(s, x.rd, b, sf);                                     // mov
+                else if (x.opc == 0) set(s, x.rd, Val::range(0, std::min(a.hi, b.hi)), sf);            // and
+                else set(s, x.rd, Val::range(x.opc == 1 ? std::max(a.lo, b.lo) : 0, ones(a.hi | b.hi)), sf);  // orr / eor
+                return;
+            }
+            case Op::Ubfm: {
+                const unsigned ds = sf ? 64 : 32;
+                const Val a = get(s, x.rn, sf);
+                if (x.imms == ds - 1) set(s, x.rd, shr(a, x.immr), sf);  // lsr
+                else if (x.imms + 1u == x.immr) {                        // lsl
+                    const Val v = shl(a, ds - 1 - x.imms);
+                    set(s, x.rd, !sf && v.hi > UINT32_MAX ? Val::range(0, UINT32_MAX) : v, sf);
+                } else if (x.imms >= x.immr) {                           // ubfx: (a >> immr) & ones(width)
+                    const uint64_t field = ones(uint64_t(1) << (x.imms - x.immr)) | (uint64_t(1) << (x.imms - x.immr));
+                    const Val v = shr(a, x.immr);
+                    set(s, x.rd, v.hi <= field ? v : Val::range(0, field), sf);
+                } else {
+                    set(s, x.rd, Val::range(0, sf ? kTop : UINT32_MAX), sf);
+                }
+                return;
+            }
+            case Op::Csel: set(s, x.rd, join(get(s, x.rn, sf), get(s, x.rm, sf)), sf); return;
+            case Op::Csinc: set(s, x.rd, join(get(s, x.rn, sf), add(get(s, x.rm, sf), Val::exact(1))), sf); return;
+            case Op::DivUS: {
+                const Val a = get(s, x.rn, sf), b = get(s, x.rm, sf);
+                if (x.opc != 2) set(s, x.rd, Val{}, sf);
+                else set(s, x.rd, b.lo >= 1 ? Val::range(a.lo / b.hi, a.hi / b.lo) : Val::range(0, a.hi), sf);  // x / 0 = 0
+                return;
+            }
+            case Op::ShiftV: set(s, x.rd, x.opc == 9 ? Val::range(0, get(s, x.rn, sf).hi) : Val{}, sf); return;
+            case Op::MaddSub: set(s, x.rd, x.neg ? Val{} : add(mul(get(s, x.rn, sf), get(s, x.rm, sf)), get(s, x.ra, sf)), sf); return;
+            case Op::Clz: set(s, x.rd, Val::range(0, sf ? 64 : 32), sf); return;
+            case Op::LdSt: {
+                if (x.sp_base && x.am == AddrMode::UImm) {
+                    if (x.load && !x.vreg) {
+                        const auto it = x.width == 8 ? s.slot.find(x.ofs) : s.slot.end();
+                        set(s, x.rd, it != s.slot.end() ? it->second : x.width < 8 ? Val::range(0, ones(uint64_t(1) << (8 * x.width - 1))) : Val{}, true);
+                    } else if (!x.load) {
+                        drop_slots(s, x.ofs, x.width);
+                        if (!x.vreg && x.width == 8) s.slot[x.ofs] = get(s, x.rd, true);
+                    }
+                    return;
+                }
+                havoc(writes(x));
+                if (x.load && !x.vreg && x.width < 8) set(s, x.rd, Val::range(0, ones(uint64_t(1) << (8 * x.width - 1))), true);
+                return;
+            }
+            case Op::LdpStp:
+                if (!x.load && x.sp_base) drop_slots(s, x.ofs, 2 * int64_t(x.width));
+                havoc(writes(x));
+                return;
+            case Op::Bl:
+                havoc(writes(x));
+                s.f = Flags{};
+                return;
+            case Op::Fcmp:  // NZCV of a floating-point compare
+                s.f = Flags{};
+                return;
+            default: havoc(writes(x)); return;
+        }
+    }
+
+    // The state on the edge i -> t (nullopt: the edge cannot be taken). A conditional branch to the next instruction
+    // has one edge that refines nothing.
+    std::optional<State> edge(const State& out, size_t i, size_t t) const {
+        const Inst& x = at(i);
+        State s = out;
+        if (tgt_[i] == i + 1) return s;
+        const bool taken = tgt_[i] == t;
+        if (x.op == Op::Cbz) {
+            const bool zero = taken != x.sub;  // cbz taken / cbnz not taken: the tested register is 0
+            // a 32-bit test says something about the 64-bit register only when its upper half is known to be 0
+            const bool exact = x.sf || (x.rd < 31 && s.r[x.rd].hi <= UINT32_MAX);
+            if (exact && !(zero ? refine(s, x.rd, 0, 0) : refine(s, x.rd, 1, kTop))) return std::nullopt;
+        } else if (x.op == Op::Bcond && x.cond < 14) {
+            if (!assume(s, taken ? x.cond : x.cond ^ 1u)) return std::nullopt;
+        }
+        return s;
+    }
+
+    void ranges() {
+        in_.assign(n_, State{});
+        State& e = in_[0];
+        e.reach = true;
+        for (unsigned r = 0; r < 31; ++r) e.r[r] = Val::range(0, entry_ ? entry_->gpr_max[r] : kTop);
+        std::vector<uint32_t> visits(n_, 0);
+        std::set<size_t> work{0};
+        size_t guard = 0;
+        while (!work.empty() && ++guard < 4'000'000) {
+            const size_t i = *work.begin();
+            work.erase(work.begin());
+            State out = in_[i];
+            step(out, i);
+            for (size_t t : succ(i)) {
+                const std::optional<State> es = edge(out, i, t);
+                if (!es) continue;
+                State nx = join(in_[t], *es);
+                if (heads_.count(t) && ++visits[t] > 3) nx = widen(in_[t], nx);
+                if (!(nx == in_[t])) {
+                    in_[t] = std::move(nx);
+                    work.insert(t);
+                }
+            }
+        }
+        converged_ = work.empty();
+    }
+
+    // Header executions of the loop [h, last] per entry (nullopt: not derivable; `why` says why).
+    std::optional<uint64_t> iterations(size_t h, size_t last, std::string& why) const {
+        if (last < h + 1) return std::nullopt;
+        // the join of every edge that enters the head from in front of the loop
+        State entry;
+        for (size_t i = 0; i < h; ++i) {
+            if (!in_[i].reach) continue;
+            State out = in_[i];
+            step(out, i);
+            for (size_t t : succ(i)) {
+                if (t != h) continue;
+                if (const auto es = edge(out, i, t)) entry = join(entry, *es);
+            }
+        }
+        if (!entry.reach) return 0;  // never entered
+        const Inst& L = at(last);
+        const Inst& P = at(last - 1);
+        auto written_in = [&](size_t a, size_t b, unsigned r) {  // some instruction of [a, b] may write x<r>
+            for (size_t i = a; i <= b && i < n_; ++i) {
+                if ((writes(at(i)) >> r) & 1u) return true;
+            }
+            return false;
+        };
+        // subs xC, xC, #1 ; b.ne head   |   sub xC, xC, #1 ; cbnz xC, head
+        const bool subs_ne = L.op == Op::Bcond && L.cond == 1 && P.op == Op::AddSubImm && P.sub && P.setflags && P.sf && P.imm == 1 && P.rd == P.rn && P.rd < 31;
+        const bool sub_cbnz = L.op == Op::Cbz && L.sub && L.sf && P.op == Op::AddSubImm && P.sub && !P.setflags && P.sf && P.imm == 1 && P.rd == P.rn &&
+                              P.rd == L.rd && P.rd < 31;
+        if (subs_ne || sub_cbnz) {
+            const unsigned c = P.rd;
+            if (last >= 2 && h <= last - 2 && written_in(h, last - 2, c)) {
+                why = std::format("x{} is written inside the loop besides its latch", c);
+                return std::nullopt;
+            }
+            const Val v = entry.r[c];
+            if (v.lo == 0) {
+                why = std::format("the counter x{} may be 0 on entry: the decrement wraps around to 2^64 - 1", c);
+                return std::nullopt;
+            }
+            return v.hi;
+        }
+        // add iv, iv, #s ... cmp iv, lim ; b.lo head
+        const bool cmp_reg = P.op == Op::AddSubReg && P.sub && P.setflags && P.sf && P.rd == 31 && P.amount == 0 && P.rn < 31 && P.rm < 31;
+        const bool cmp_imm = P.op == Op::AddSubImm && P.sub && P.setflags && P.sf && P.rd == 31 && P.rn < 31;
+        if (L.op == Op::Bcond && L.cond == 3 && (cmp_reg || cmp_imm)) {
+            const unsigned iv = P.rn;
+            size_t p = SIZE_MAX;
+            for (size_t i = h; i + 1 < last; ++i) {
+                if (!((writes(at(i)) >> iv) & 1u)) continue;
+                const Inst& A = at(i);
+                if (p != SIZE_MAX || A.op != Op::AddSubImm || A.sub || A.setflags || !A.sf || A.rd != iv || A.rn != iv || A.imm == 0) {
+                    why = std::format("x{0} is not advanced by exactly one add x{0}, x{0}, #s in the loop", iv);
+                    return std::nullopt;
+                }
+                p = i;
+            }
+            if (p == SIZE_MAX) {
+                why = std::format("x{} is never advanced in the loop", iv);
+                return std::nullopt;
+            }
+            for (size_t i = h; i < p; ++i) {  // the add dominates the latch: no forward edge jumps over it
+                for (size_t t : succ(i)) {
+                    if (t > p && t <= last) {
+                        why = std::format("the advance of x{} at pc=0x{:04x} can be skipped", iv, pc(p));
+                        return std::nullopt;
+                    }
+                }
+            }
+            if (cmp_reg && written_in(h, last, P.rm)) {
+                why = std::format("the limit x{} changes inside the loop", P.rm);
+                return std::nullopt;
+            }
+            const Val lim = cmp_reg ? entry.r[P.rm] : Val::exact(P.imm), v = entry.r[iv];
+            if (lim.hi >= (uint64_t(1) << 63) || v.hi >= (uint64_t(1) << 63)) {
+                why = "the induction variable or its limit is not below 2^63";
+                return std::nullopt;
+            }
+            const uint64_t s = at(p).imm;
+            return lim.hi > v.lo ? std::max<uint64_t>(1, (lim.hi - v.lo + s - 1) / s) : 1;
+        }
+        return std::nullopt;
+    }
+};
+
 }  // namespace arm64_detail
 
 // =====================================================================================
@@ -1648,6 +2220,54 @@ inline Arm64Certificate verify_arm64_machine_code(std::span<const uint8_t> code,
             const uint32_t bound = policy.call_graph ? std::min(policy.max_stack_bytes, kArm64MaxFrameBytes) : kArm64MaxFrameBytes;
             if (!cycle && e.stack_bytes > bound) {
                 add("abi.arm64_stack_bound", e.name, std::format("worst-case stack {} B exceeds the bound {} B", e.stack_bytes, bound));
+            }
+        }
+    }
+
+    // ---- real-time contract: zero_alloc capability gate + static WCET (JOT-ARM64-CERT/2) ------------------------
+    cert.rt = policy.rt;
+    if (policy.rt.zero_alloc && (policy.rt.granted_caps & ~kRtAllowedCaps) != 0) {
+        add("rt.forbidden_cap", "unit",
+            std::format("zero_alloc unit is granted capabilities outside clock/watchdog: {}", cap_mask_text(policy.rt.granted_caps & ~kRtAllowedCaps)));
+    }
+    if (policy.rt.wcet_budget != 0 && cert.extended && spans_ok && cert.diagnostics.empty()) {
+        // bottom-up over the (acyclic, verified) call graph: a bl costs 2 + the WCET of its callee span
+        std::vector<std::optional<uint64_t>> span_wcet(spans.size());
+        bool wcet_failed = false;
+        auto span_cost = [&](auto&& self, size_t j) -> uint64_t {
+            if (span_wcet[j]) return *span_wcet[j];
+            const size_t k0 = spans[j].offset / 4, k1 = (spans[j].offset + spans[j].size) / 4;
+            std::map<size_t, uint64_t> call_cost;
+            for (size_t k = k0; k < k1; ++k) {
+                if (insts[k].op != Op::Bl) continue;
+                const int64_t tgt = int64_t(4 * k) + insts[k].boff;
+                uint64_t c = UINT64_MAX;
+                for (size_t m = 1; m < spans.size(); ++m) {
+                    if (int64_t(spans[m].offset) == tgt) {
+                        const uint64_t w = self(self, m);
+                        c = w >= UINT64_MAX - 2 ? UINT64_MAX : w + 2;
+                    }
+                }
+                call_cost[k] = c;
+            }
+            Arm64WcetAnalyzer a(insts, k0, k1, call_cost, j == 0 ? &policy.rt : nullptr, spans[j].name);
+            Arm64WcetAnalyzer::Result r = a.run();
+            if (!r.diagnostics.empty()) {
+                if (!wcet_failed) {
+                    for (Diagnostic& d : r.diagnostics) cert.diagnostics.push_back(std::move(d));
+                }
+                wcet_failed = true;
+                r.cycles = UINT64_MAX;
+            }
+            span_wcet[j] = r.cycles;
+            return r.cycles;
+        };
+        const uint64_t w = span_cost(span_cost, 0);
+        if (!wcet_failed) {
+            cert.wcet_upper_cycles = w;
+            if (w > policy.rt.wcet_budget) {
+                add("wcet.budget_exceeded", spans[0].name,
+                    std::format("worst-case execution time {} cycles exceeds the proof.wcet_cycles budget {}", w, policy.rt.wcet_budget));
             }
         }
     }

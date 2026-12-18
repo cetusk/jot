@@ -287,7 +287,7 @@ inline std::expected<void, std::string> check_schemas(const EmitInput& in, bool 
     if (!in.hybrid_schema.empty() && !is_versioned_schema(in.hybrid_schema, "JOT-HYBRID/")) {
         return err("aot.bad_schema", "hybrid_schema is not of the form JOT-HYBRID/<n>");
     }
-    if (exe && in.hybrid_schema != kExeHybridSchema) {
+    if (exe && in.arch == Arch::X86_64 && in.hybrid_schema != kExeHybridSchema) {
         return err("aot.hybrid_schema_mismatch", "standalone executables require the current {} provenance (got {})", kExeHybridSchema, in.hybrid_schema);
     }
     return {};
@@ -457,7 +457,15 @@ inline std::expected<void, std::string> check_exe_reqs(const UnitIR& ir, const C
 }
 
 inline std::expected<ExePlan, std::string> make_exe_plan(const EmitInput& in) {
-    if (in.arch != Arch::X86_64) return err("aot.unsupported_format", "standalone executables are x86-64 only");
+    if (in.arch == Arch::Arm64) {
+        // Phase 4.2.5: an ARM64 executable carries a pure unit; its only runtime services are _start's own mmap /
+        // mprotect / exit_group through __jot_cap_dispatch (no capability gate, no KernelCtx)
+        if (in.uses_cap_gate || in.cap_slot_offset != 0 || in.contract.granted_caps != 0) {
+            return err("aot.unsupported_format", "--arch arm64 executables carry pure @cap.grant(none) units only (capability programs are x86-64 only)");
+        }
+    } else if (in.arch != Arch::X86_64) {
+        return err("aot.unsupported_format", "standalone executables are x86-64 or arm64");
+    }
     auto base = make_plan(in, /*exe=*/true);
     if (!base) return std::unexpected(base.error());
     ExePlan X;
@@ -540,7 +548,7 @@ inline std::expected<ExePlan, std::string> make_exe_plan(const EmitInput& in) {
     }
     if (auto r = check_exe_reqs(*in.ir, caps); !r) return std::unexpected(r.error());
 
-    for (size_t i = 0; i < X.plan.params.size(); ++i) {  // make_plan: distinct registers out of rcx / rdx / r8
+    for (size_t i = 0; i < X.plan.params.size() && in.arch == Arch::X86_64; ++i) {  // make_plan: distinct registers out of rcx / rdx / r8
         switch (X.plan.params[i].in_gpr) {
             case 1: cfg.rcx_arg = int8_t(i); break;
             case 2: cfg.rdx_arg = int8_t(i); break;
@@ -1347,10 +1355,27 @@ inline uint32_t elf_hash(std::string_view s) noexcept {
     return h;
 }
 
+// Phase 4.2.5: ARM64 segments. File offsets stay 4 KiB aligned; the virtual address of a segment is its file offset shifted
+// by whole 64 KiB pages, so that it starts in a 64 KiB page of its own above the previous segment (the GNU ld layout for
+// AArch64): p_vaddr == p_offset modulo both 4 KiB and 64 KiB, and no page of a 4 KiB, 16 KiB or 64 KiB page-size kernel
+// is mapped with two different protections (W^X holds on every AArch64 Linux).
+inline constexpr uint64_t kA64MaxPage = 0x10000;
+inline uint64_t a64_seg_va(uint64_t prev_va_end, uint64_t off) { return align_up(prev_va_end, kA64MaxPage) + off % kA64MaxPage; }
+
 inline std::expected<EmitResult, std::string> write_elf_so(const EmitInput& in, const Plan& P) {
     constexpr size_t kPage = 0x1000;
     constexpr uint16_t kPhnum = 6;
-    const TextImage T = build_text_x64(P, in.code, /*sysv=*/true, /*with_dllmain=*/false);
+    const bool a64 = in.arch == Arch::Arm64;
+    TextImage T;
+    if (a64) {
+        T.bytes.assign(in.code.begin(), in.code.end());  // AAPCS64 direct entry: jot_<unit> is the verified code itself
+        T.thunk_off = 0;
+        T.thunk_size = in.code.size();
+        T.body_off = 0;
+    } else {
+        T = build_text_x64(P, in.code, /*sysv=*/true, /*with_dllmain=*/false);
+    }
+    const uint64_t seg_align = a64 ? kA64MaxPage : kPage;
     const RoLayout L = ro_layout(in);
     const std::vector<uint8_t> ro = ro_bytes(in, L);
     const std::string rec = cert_record(in, Format::ElfSo);
@@ -1391,27 +1416,30 @@ inline std::expected<EmitResult, std::string> write_elf_so(const EmitInput& in, 
     constexpr size_t kNdyn = 7;
     const size_t dyn_size = 16 * kNdyn;
     const size_t dyn_end = dyn_off + dyn_size;
-    auto sec_addr = [&](uint16_t s) -> uint64_t { return s == sText ? text_off : ro_off; };
+    // x86-64: p_vaddr == p_offset; ARM64: 64 KiB-separated segments (a64_seg_va)
+    const uint64_t text_va = a64 ? a64_seg_va(seg1_end, text_off) : text_off;
+    const uint64_t dyn_va = a64 ? a64_seg_va(text_va + T.bytes.size(), dyn_off) : dyn_off;
+    auto sec_addr = [&](uint16_t s) -> uint64_t { return s == sText ? text_va : ro_off; };
 
     Bytes f;
     f.zeros(64);
     // program headers
-    auto phdr = [&](uint32_t type, uint32_t flags, uint64_t o, uint64_t sz, uint64_t align) {
+    auto phdr = [&](uint32_t type, uint32_t flags, uint64_t o, uint64_t va, uint64_t sz, uint64_t align) {
         f.u32(type);
         f.u32(flags);
         f.u64(o);
-        f.u64(o);  // p_vaddr == p_offset
-        f.u64(o);  // p_paddr
+        f.u64(va);
+        f.u64(va);  // p_paddr
         f.u64(sz);
         f.u64(sz);
         f.u64(align);
     };
-    phdr(1 /*PT_LOAD*/, 4 /*R*/, 0, seg1_end, kPage);
-    phdr(1, 5 /*R|X*/, text_off, T.bytes.size(), kPage);
-    phdr(1, 6 /*R|W*/, dyn_off, dyn_size, kPage);
-    phdr(2 /*PT_DYNAMIC*/, 6, dyn_off, dyn_size, 8);
-    phdr(4 /*PT_NOTE*/, 4, note_off, note.size(), 4);
-    phdr(0x6474E551 /*PT_GNU_STACK*/, 6, 0, 0, 16);
+    phdr(1 /*PT_LOAD*/, 4 /*R*/, 0, 0, seg1_end, seg_align);
+    phdr(1, 5 /*R|X*/, text_off, text_va, T.bytes.size(), seg_align);
+    phdr(1, 6 /*R|W*/, dyn_off, dyn_va, dyn_size, seg_align);
+    phdr(2 /*PT_DYNAMIC*/, 6, dyn_off, dyn_va, dyn_size, 8);
+    phdr(4 /*PT_NOTE*/, 4, note_off, note_off, note.size(), 4);
+    phdr(0x6474E551 /*PT_GNU_STACK*/, 6, 0, 0, 0, 16);
     // .hash (SysV ELF hash)
     f.pad_to(hash_off);
     {
@@ -1444,7 +1472,7 @@ inline std::expected<EmitResult, std::string> write_elf_so(const EmitInput& in, 
         Bytes tb{T.bytes};
         for (const RipFixup& r : T.fixups) {
             const int64_t target = int64_t(ro_off + ro_offset(L, r.target));
-            const int64_t next = int64_t(text_off + r.at + 4);
+            const int64_t next = int64_t(text_va + r.at + 4);
             tb.put32(r.at, uint32_t(target - next));
         }
         f.raw(tb.v);
@@ -1467,7 +1495,8 @@ inline std::expected<EmitResult, std::string> write_elf_so(const EmitInput& in, 
     std::vector<ElfShdr> sh(kNsec);
     auto set = [&](uint16_t i, std::string_view nm, uint32_t type, uint64_t flags, uint64_t o, uint64_t sz, uint64_t align, uint64_t ent,
                    uint32_t link, uint32_t info, bool alloc) {
-        sh[i] = ElfShdr{shstr.add(nm), type, flags, alloc ? o : 0, o, sz, link, info, align, ent};
+        const uint64_t va = i == sText ? text_va : i == sDyn ? dyn_va : o;
+        sh[i] = ElfShdr{shstr.add(nm), type, flags, alloc ? va : 0, o, sz, link, info, align, ent};
     };
     set(sHash, ".hash", kShtHash, kShfAlloc, hash_off, hash_size, 8, 4, sDynsym, 0, true);
     set(sDynsym, ".dynsym", kShtDynsym, kShfAlloc, dynsym_off, 24 * nsym, 8, 24, sDynstr, 1, true);
@@ -1484,7 +1513,7 @@ inline std::expected<EmitResult, std::string> write_elf_so(const EmitInput& in, 
     const size_t shoff = f.size();
     for (const ElfShdr& s : sh) elf_shdr(f, s);
     Bytes h;
-    elf_ehdr(h, 3 /*ET_DYN*/, kEmX86_64, phoff, kPhnum, shoff, kNsec, sShstr);
+    elf_ehdr(h, 3 /*ET_DYN*/, a64 ? kEmAarch64 : kEmX86_64, phoff, kPhnum, shoff, kNsec, sShstr);
     std::copy(h.v.begin(), h.v.end(), f.v.begin());
 
     EmitResult R;
@@ -1772,6 +1801,104 @@ inline std::expected<EmitResult, std::string> write_elf_exe(const EmitInput& in,
     for (const ElfShdr& s : sh) elf_shdr(f, s);
     Bytes h;
     elf_ehdr(h, 2 /*ET_EXEC*/, kEmX86_64, phoff, kPhnum, shoff, kNsec, sShstr, text_va + T.start_off);
+    std::copy(h.v.begin(), h.v.end(), f.v.begin());
+
+    EmitResult R;
+    R.bytes = std::move(f.v);
+    R.symbol_name = P.sym;
+    R.text_bytes = T.bytes.size();
+    R.rodata_bytes = ro.size();
+    R.cert_bytes = note.size();
+    return R;
+}
+
+// Phase 4.2.5: ARM64 ELF executable (ET_EXEC, EM_AARCH64, no libc, no dynamic section, no relocation).
+// layout: [R] ehdr phdrs .rodata .note | [RX] .text = _start, __jot_cap_dispatch, the verified body | .symtab .strtab .shstrtab
+// shdrs. No segment is writable: W^X holds trivially (the regions are anonymous mappings made by _start).
+inline std::expected<EmitResult, std::string> write_elf_exe_a64(const EmitInput& in, const ExePlan& X) {
+    constexpr uint64_t kBase = 0x400000;
+    constexpr size_t kPage = 0x1000;
+    constexpr uint16_t kPhnum = 4;
+    const Plan& P = X.plan;
+    exe::a64::A64ExeConfig cfg;
+    cfg.regions = X.cfg.regions;
+    cfg.scalars = X.cfg.scalars;
+    cfg.ret_void = X.plan.ret_void;
+    for (size_t i = 0; i < P.params.size(); ++i) {
+        if (P.params[i].cls != PClass::Int) return err(kSelfProvisioned, "'{}' is a floating-point argument: _start provisions integer arguments only", P.params[i].name);
+        cfg.int_params.push_back(uint8_t(i));
+    }
+    const exe::a64::A64Text T = exe::a64::build_text(cfg, in.code);
+    if (!T.ok) return err("aot.internal", "the AArch64 standalone runtime could not be built");
+    const RoLayout L = ro_layout(in);
+    const std::vector<uint8_t> ro = ro_bytes(in, L);
+    const std::vector<uint8_t> note = elf_note(cert_record(in, Format::ElfExe));
+
+    const size_t phoff = 64;
+    const size_t ro_off = align_up(phoff + 56 * kPhnum, 64);
+    const size_t note_off = align_up(ro_off + ro.size(), 4);
+    const size_t seg1_end = note_off + note.size();
+    const size_t text_off = align_up(seg1_end, kPage);
+    const uint64_t ro_va = kBase + ro_off, text_va = a64_seg_va(kBase + seg1_end, text_off);
+
+    Bytes f;
+    f.zeros(64);
+    const auto phdr = [&](uint32_t type, uint32_t flags, uint64_t off, uint64_t va, uint64_t filesz, uint64_t align) {
+        f.u32(type);
+        f.u32(flags);
+        f.u64(off);
+        f.u64(va);
+        f.u64(va);  // p_paddr
+        f.u64(filesz);
+        f.u64(filesz);
+        f.u64(align);
+    };
+    phdr(1 /*PT_LOAD*/, 4 /*R*/, 0, kBase, seg1_end, kA64MaxPage);
+    phdr(1, 5 /*R|X*/, text_off, text_va, T.bytes.size(), kA64MaxPage);
+    phdr(4 /*PT_NOTE*/, 4, note_off, kBase + note_off, note.size(), 4);
+    phdr(0x6474E551 /*PT_GNU_STACK*/, 6, 0, 0, 0, 16);
+    f.pad_to(ro_off);
+    f.raw(ro);
+    f.pad_to(note_off);
+    f.raw(note);
+    f.pad_to(text_off);
+    f.raw(T.bytes);
+
+    // symbols and section headers, for readelf / objdump / gdb only
+    enum : uint16_t { sNull, sRo, sNote, sText, sSymtab, sStrtab, sShstr, kNsec };
+    StrTab strtab(1), shstr(1);
+    std::vector<ElfSym> syms(1);
+    const auto sym = [&](std::string_view name, uint8_t type, uint16_t sec, uint64_t va, uint64_t size) {
+        syms.push_back({strtab.add(name), st_info(kStbLocal, type), sec, va, size});
+    };
+    sym(P.cert_sym, kSttObject, sRo, ro_va + L.cert, 32);
+    sym(P.root_sym, kSttObject, sRo, ro_va + L.root, 32);
+    sym("__jot_cap_dispatch", kSttFunc, sText, text_va + T.dispatch_off, T.dispatch_size);
+    sym(P.body_sym, kSttFunc, sText, text_va + T.body_off, in.code.size());
+    const uint32_t first_global = uint32_t(syms.size());
+    syms.push_back({strtab.add("_start"), st_info(kStbGlobal, kSttFunc), sText, text_va + T.start_off, T.start_size});
+
+    std::vector<ElfShdr> sh(kNsec);
+    const auto set = [&](uint16_t i, std::string_view nm, uint32_t type, uint64_t flags, uint64_t va, uint64_t off, uint64_t size,
+                         uint64_t align, uint64_t ent, uint32_t link, uint32_t info) {
+        sh[i] = ElfShdr{shstr.add(nm), type, flags, va, off, size, link, info, align, ent};
+    };
+    set(sRo, ".rodata", kShtProgbits, kShfAlloc, ro_va, ro_off, ro.size(), 64, 0, 0, 0);
+    set(sNote, ".note.jot.cert", kShtNote, kShfAlloc, kBase + note_off, note_off, note.size(), 4, 0, 0, 0);
+    set(sText, ".text", kShtProgbits, kShfAlloc | kShfExec, text_va, text_off, T.bytes.size(), 64, 0, 0, 0);
+    f.align(8);
+    set(sSymtab, ".symtab", kShtSymtab, 0, 0, f.size(), 24 * syms.size(), 8, 24, sStrtab, first_global);
+    for (const ElfSym& y : syms) elf_sym(f, y);
+    set(sStrtab, ".strtab", kShtStrtab, 0, 0, f.size(), strtab.data.size(), 1, 0, 0, 0);
+    f.str(strtab.data);
+    const uint32_t shstr_name = shstr.add(".shstrtab");
+    sh[sShstr] = ElfShdr{shstr_name, kShtStrtab, 0, 0, f.size(), shstr.data.size(), 0, 0, 1, 0};
+    f.str(shstr.data);
+    f.align(8);
+    const size_t shoff = f.size();
+    for (const ElfShdr& s : sh) elf_shdr(f, s);
+    Bytes h;
+    elf_ehdr(h, 2 /*ET_EXEC*/, kEmAarch64, phoff, kPhnum, shoff, kNsec, sShstr, text_va + T.start_off);
     std::copy(h.v.begin(), h.v.end(), f.v.begin());
 
     EmitResult R;
@@ -2115,12 +2242,13 @@ inline std::vector<std::string> doc_lines(const EmitInput& in, const Plan& P) {
 // Public API
 // =====================================================================================================================
 inline std::expected<EmitResult, std::string> emit_binary(const EmitInput& in, Format fmt) {
-    if (in.arch == Arch::Arm64 && fmt != Format::ElfObj) {
-        return detail::err("aot.unsupported_format", "--format {} is x86-64 only (ARM64 emits elf-obj)", format_name(fmt));
+    if (in.arch == Arch::Arm64 && fmt != Format::ElfObj && fmt != Format::ElfSo && fmt != Format::ElfExe) {
+        return detail::err("aot.unsupported_format", "--format {} is x86-64 only (ARM64 emits elf-obj, elf-so and elf-exe)", format_name(fmt));
     }
     if (is_exe(fmt)) {
         auto X = detail::make_exe_plan(in);
         if (!X) return std::unexpected(X.error());
+        if (in.arch == Arch::Arm64) return detail::write_elf_exe_a64(in, *X);
         return fmt == Format::PeExe ? detail::write_pe_exe(in, std::move(*X)) : detail::write_elf_exe(in, std::move(*X));
     }
     auto P = detail::make_plan(in);

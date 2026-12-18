@@ -10,12 +10,12 @@
   req proof.barrier_uniform()
   req proof.bank_conflict_free()
   req proof.zero_alloc()
-  ensures forall(b in 0..ceil_div(N, 256): BlockOut'[b] == warp_tree_sum(i in b*256..min(N, b*256+256): X[i]))
+  ensures forall(b in 0..ceil_div(N, 1024): BlockOut'[b] == warp_tree_sum(t in 0..256: X[b*1024+t] + X[b*1024+t+256] + X[b*1024+t+512] + X[b*1024+t+768]))
   ensures writes(BlockOut)
 }
 @topology topo(N, X, BlockOut) {
   gpu.block(256, 1, 1)
-  gpu.grid(ceil_div(N, 256), 1, 1)
+  gpu.grid(ceil_div(N, 1024), 1, 1)
   gpu.shared(WarpSums, f32, 32)
   tier.residency(X, gpu_global)
   tier.residency(BlockOut, gpu_global)
@@ -24,17 +24,47 @@
 @wave pipe<W=32>(N, X, BlockOut) verifies_algebraic(spec) {
   %tx:u64 = gpu.tid_x()
   %bx:u64 = gpu.bid_x()
-  %b8:u64 = bit.shl(%bx, 8)
-  %i:u64 = iadd(%b8, %tx)
+  %b10:u64 = bit.shl(%bx, 10)
+  %i0:u64 = iadd(%b10, %tx)
+  %i1:u64 = iadd(%i0, 256)
+  %i2:u64 = iadd(%i0, 512)
+  %i3:u64 = iadd(%i0, 768)
   %zf:f32 = const.f32(0.0)
-  %in:bool = cmp.lt(%i, N)
-  wave.if (%in) -> (%x:f32) {
-    %xv:f32 = load.scalar<f32>(X, %i)
-    wave.yield(%xv)
+  %in0:bool = cmp.lt(%i0, N)
+  %in1:bool = cmp.lt(%i1, N)
+  %in2:bool = cmp.lt(%i2, N)
+  %in3:bool = cmp.lt(%i3, N)
+  wave.if (%in0) -> (%x0:f32) {
+    %xv0:f32 = load.scalar<f32>(X, %i0)
+    wave.yield(%xv0)
   }
   wave.else {
     wave.yield(%zf)
   }
+  wave.if (%in1) -> (%x1:f32) {
+    %xv1:f32 = load.scalar<f32>(X, %i1)
+    wave.yield(%xv1)
+  }
+  wave.else {
+    wave.yield(%zf)
+  }
+  wave.if (%in2) -> (%x2:f32) {
+    %xv2:f32 = load.scalar<f32>(X, %i2)
+    wave.yield(%xv2)
+  }
+  wave.else {
+    wave.yield(%zf)
+  }
+  wave.if (%in3) -> (%x3:f32) {
+    %xv3:f32 = load.scalar<f32>(X, %i3)
+    wave.yield(%xv3)
+  }
+  wave.else {
+    wave.yield(%zf)
+  }
+  %s01:f32 = fadd(%x0, %x1)
+  %s012:f32 = fadd(%s01, %x2)
+  %x:f32 = fadd(%s012, %x3)
   %ws:f32 = gpu.warp_reduce_add(%x)
   %lane:u64 = bit.and(%tx, 31)
   %warp:u64 = bit.shr(%tx, 5)

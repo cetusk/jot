@@ -1133,8 +1133,93 @@ int cmd_verify_ptx(const std::filesystem::path& path, bool json, bool explicit_a
     return ok ? 0 : 2;
 }
 
+std::string arm64_cert_schema(const Arm64Certificate& c) { return c.extended ? "JOT-ARM64-CERT/2" : "JOT-ARM64-CERT/1"; }
+
+// Phase 4.2.5: jot verify <unit> --arch arm64 -- verify_ir, the ARM64 compiler (untrusted), then the ARM64 Minimal TCB
+// (JOT-ARM64-CERT/1 leaf, /2 frame / call graph / real-time contract) re-run twice on the exact bytes. A unit with an
+// @rt contract carries its zero_alloc capability gate and the static WCET bound of the machine code in the certificate.
+int cmd_verify_arm64(const std::filesystem::path& path, bool json) {
+    auto first_diag = [](const std::vector<Diagnostic>& d) {
+        return d.empty() ? std::string("no diagnostic") : std::format("{} {}: {}", d.front().code, d.front().where, d.front().message);
+    };
+    auto reject = [&](const std::string& why, const std::vector<Diagnostic>& diags = {}) {
+        if (json) {
+            JArr ds;
+            for (const Diagnostic& d : diags) ds.add(JObj().add("code", jstr(d.code)).add("where", jstr(d.where)).add("message", jstr(d.message)).str());
+            jot_io::println("{}", JObj()
+                                      .add("schema", jstr("jot.verify.arm64/1"))
+                                      .add("file", jstr(path.string()))
+                                      .add("verdict", jstr("REJECTED"))
+                                      .add("error", jstr(why))
+                                      .add("diagnostics", ds.str())
+                                      .str());
+        } else {
+            for (const Diagnostic& d : diags) jot_io::println("  [diag]        {} {}: {}", d.code, d.where, d.message);
+            jot_io::println("  REJECTED: {}", why);
+            jot_io::println("");
+            jot_io::println("RESULT: REJECTED  ({})", path.string());
+        }
+        return 2;
+    };
+    if (!json) jot_io::println("jot verify {}  --arch arm64", path.string());
+    auto ir = load_jots_with_imports(path);
+    if (!ir) return reject(std::format("parse error: {}", ir.error().str()));
+    if (is_gpu_native_unit(*ir)) return reject("a gpu.block(...) unit has no CPU lowering: verify it with --arch ptx");
+    const IrCheckResult irc = verify_ir(*ir);
+    if (!irc.ok) return reject("verify_ir rejected the IR: " + first_diag(irc.diagnostics), irc.diagnostics);
+    if (!json) jot_io::println("  [verify_ir]   VERIFIED  unit '{}'", irc.contract.unit);
+    const auto t0 = std::chrono::steady_clock::now();
+    auto u = compile_arm64_unit(*ir);
+    const double compile_us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+    if (!u) return reject(u.error());
+    const Digest root = merkle_root(*ir);
+    const Arm64Certificate c = verify_arm64_unit(*u, root);
+    // the independent TCB, re-run under the policy re-derived from the IR alone
+    Arm64VerifyPolicy pol = u->policy;
+    pol.rt = arm64_rt_policy(*ir, u->params);
+    const Arm64Certificate again = verify_arm64_machine_code(u->code, root, pol);
+    const bool ok = c.verified && c.diagnostics.empty() && again.verified && again.cert_digest == c.cert_digest;
+    if (!ok) return reject(std::format("ARM64 Minimal TCB rejected the machine code: {}", first_diag(c.diagnostics)), c.diagnostics);
+    const bool has_wcet = c.rt.wcet_budget != 0;
+    if (json) {
+        jot_io::println("{}", JObj()
+                                  .add("schema", jstr("jot.verify.arm64/1"))
+                                  .add("file", jstr(path.string()))
+                                  .add("unit", jstr(irc.contract.unit))
+                                  .add("lowering", jstr(u->lowering))
+                                  .add("cert_schema", jstr(arm64_cert_schema(c)))
+                                  .add("cert_verified", jbool(c.verified))
+                                  .add("code_bytes", jnum(uint64_t(u->code.size())))
+                                  .add("insts", jnum(uint64_t(c.inst_count)))
+                                  .add("functions", jnum(uint64_t(c.fn_count)))
+                                  .add("frame_bytes", jnum(uint64_t(c.frame_bytes)))
+                                  .add("zero_alloc", jbool(c.rt.zero_alloc))
+                                  .add("granted_caps", jstr(cap_mask_text(c.rt.granted_caps)))
+                                  .add("wcet_upper_cycles", has_wcet ? jnum(c.wcet_upper_cycles) : std::string("null"))
+                                  .add("wcet_budget_cycles", jnum(c.rt.wcet_budget))
+                                  .add("ir_root", jstr(to_hex(root)))
+                                  .add("sha256_code", jstr(to_hex(c.sha256_code)))
+                                  .add("cert_digest", jstr(to_hex(c.cert_digest)))
+                                  .add("compile_us", jnum(compile_us))
+                                  .add("verdict", jstr("VERIFIED"))
+                                  .str());
+        return 0;
+    }
+    jot_io::println("  [compile]     arm64 {} ({} B, {:.0f} us)", u->lowering, u->code.size(), compile_us);
+    jot_io::println("  [tcb]         {} VERIFIED  insts={} functions={} frame={} B", arm64_cert_schema(c), c.inst_count, c.fn_count, c.frame_bytes);
+    if (c.rt.zero_alloc) jot_io::println("  [tcb.rt]      zero_alloc: PASS  (capabilities {}; no allocator, no syscall)", cap_mask_text(c.rt.granted_caps));
+    if (has_wcet) jot_io::println("  [tcb.wcet]    wcet_upper={} / {} cycles (PASS)", c.wcet_upper_cycles, c.rt.wcet_budget);
+    jot_io::println("  [re-verify]   independent verify_arm64_machine_code(IR policy, code bytes): identical cert_digest");
+    jot_io::println("  [sha256]      code = {}", to_hex(c.sha256_code));
+    jot_io::println("  [cert]        {}", to_hex(c.cert_digest));
+    jot_io::println("");
+    jot_io::println("RESULT: VERIFIED  ({})", irc.contract.unit);
+    return 0;
+}
+
 int cmd_verify(const std::filesystem::path& path, bool json, const CacheOptions& copt, std::string_view arch = {}) {
     if (arch == "ptx") return cmd_verify_ptx(path, json, true);
+    if (arch == "arm64") return cmd_verify_arm64(path, json);
     if (arch.empty()) {
         // Phase 4.2: a GPU-native unit (gpu.block in @topology) has no CPU lowering: verify its PTX
         if (auto ir = load_jots_with_imports(path); ir && is_gpu_native_unit(*ir)) return cmd_verify_ptx(path, json, false);
@@ -1208,11 +1293,12 @@ void print_usage(FILE* f) {
     jot_io::println(f, "       jot build <file.jots> --format <coff|dll|elf-obj|elf-so|pe-exe|elf-exe> [--arch x86_64|arm64] -o <out> [--emit-c-header <h>] [--emit-rs <rs>] [--json]");
     jot_io::println(f, "           standalone AOT artifact of a verified pure unit (zero external assembler / linker) + C23 / Rust FFI bindings;");
     jot_io::println(f, "           pe-exe / elf-exe: standalone console program (x86-64; @cap.grant units allowed, no CRT / libc, no FFI headers);");
-    jot_io::println(f, "           arm64: generic @wave -> AArch64 NEON + ARM64 Minimal TCB, --format elf-obj (EM_AARCH64)");
+    jot_io::println(f, "           arm64: generic @wave -> AArch64 NEON + ARM64 Minimal TCB, --format elf-obj | elf-so (AAPCS64 direct entry) | elf-exe (pure units; AArch64 _start, no libc) (EM_AARCH64)");
     jot_io::println(f, "       jot build <file.jots> --format ptx [--arch ptx] [--sm sm_75|sm_80|sm_86|sm_89] -o <out.ptx> [--json]");
     jot_io::println(f, "           Phase 4.2: GPU-native @wave or cross-ISA 1D unit -> JOT-PTX-CERT/1-certified PTX with a // JOT-PTX-CERT/1 provenance header");
     jot_io::println(f, "       jot verify <file.jots> --arch ptx   (automatic for gpu.block units)   |   jot view <file.jots> --arch ptx");
     jot_io::println(f, "           JOT-PTX-CERT/1 (barrier uniformity, 32-bank conflicts, shared / register budgets, GPU WCET) + CTA/warp emulator");
+    jot_io::println(f, "       jot verify <file.jots> --arch arm64  (ARM64 Minimal TCB: JOT-ARM64-CERT, zero_alloc + static WCET of @rt units)");
     jot_io::println(f, "       jot bench --gpu [examples-dir] [--json]");
     jot_io::println(f, "           Phase 4.2: 4 GPU kernels + 4 cross-ISA units: emulator / CPU parity, live CUDA (nvcuda.dll / libcuda.so.1) parity + timing");
     jot_io::println(f, "       jot bench [examples-dir] [--json]");
@@ -2086,7 +2172,6 @@ struct RunBuf {
 std::string hybrid_schema_tag() { return std::string(kHybridVerifierSchema.substr(0, kHybridVerifierSchema.find(' '))); }
 static_assert(kHybridVerifierSchema.substr(0, kHybridVerifierSchema.find(' ')) == aot::detail::kExeHybridSchema,
               "the executable emitter must require the provenance of this build's hybrid verifier");
-std::string arm64_cert_schema(const Arm64Certificate& c) { return c.extended ? "JOT-ARM64-CERT/2" : "JOT-ARM64-CERT/1"; }
 
 // EmitInput of a TCB-certified (JOT-CERT/6) x86-64 pipeline; `hybrid_verified` is the JOT-HYBRID/8 verdict on the same bytes.
 aot::EmitInput aot_input_x86(const Pipeline& P, bool hybrid_verified) {
@@ -2355,7 +2440,9 @@ int cmd_build(const std::vector<std::string>& args, bool json, const CacheOption
         else if (!out_given) bad = "missing -o <out>";
         else if (!(fmt = aot::parse_format(fmt_s))) bad = std::format("invalid --format '{}' (coff|dll|elf-obj|elf-so|pe-exe|elf-exe)", fmt_s);
         else if (arch_given && !(arch = aot::parse_arch(arch_s))) bad = std::format("invalid --arch '{}' (x86_64|arm64)", arch_s);
-        else if (*arch == aot::Arch::Arm64 && *fmt != aot::Format::ElfObj && !aot::is_exe(*fmt)) bad = std::format("--arch arm64 emits --format elf-obj only (got '{}')", fmt_s);
+        else if (*arch == aot::Arch::Arm64 && *fmt != aot::Format::ElfObj && *fmt != aot::Format::ElfSo && !aot::is_exe(*fmt)) {
+            bad = std::format("--arch arm64 emits --format elf-obj, elf-so or elf-exe (got '{}')", fmt_s);
+        }
     }
     if (bad.empty()) {
         // every output must be a distinct path, and none may overwrite the source
@@ -2394,7 +2481,9 @@ int cmd_build(const std::vector<std::string>& args, bool json, const CacheOption
         return 2;
     };
     if (aot::is_exe(*fmt)) {
-        if (*arch != aot::Arch::X86_64) return fail(std::format("aot.unsupported_format: --format {} is x86-64 only", aot::format_name(*fmt)));
+        if (*arch != aot::Arch::X86_64 && *fmt != aot::Format::ElfExe) {
+            return fail(std::format("aot.unsupported_format: --format {} is x86-64 only", aot::format_name(*fmt)));
+        }
         if (h_given || rs_given) {
             return fail(std::format("aot.exe_no_ffi_headers: --format {} is a program, not a library: it has no FFI header", aot::format_name(*fmt)));
         }
@@ -2444,6 +2533,10 @@ int cmd_build(const std::vector<std::string>& args, bool json, const CacheOption
         arm_ir = std::move(*ir);
         arm_irc = verify_ir(arm_ir);
         if (!arm_irc.ok) return fail("verify_ir rejected the IR: " + first_diag(arm_irc.diagnostics));
+        if (arm_irc.contract.granted_caps != 0 && aot::is_exe(*fmt)) {
+            return fail(std::format("aot.unsupported_format: '{}' is @cap.grant({}): --arch arm64 executables carry pure @cap.grant(none) units only "
+                                    "(capability programs are x86-64 only)", arm_irc.contract.unit, cap_mask_text(arm_irc.contract.granted_caps)));
+        }
         if (arm_irc.contract.granted_caps != 0) {
             return fail(std::format("aot.requires_pure_unit: '{}' is @cap.grant({}): standalone AOT artifacts carry pure @cap.grant(none) units only",
                                     arm_irc.contract.unit, cap_mask_text(arm_irc.contract.granted_caps)));
@@ -2456,8 +2549,10 @@ int cmd_build(const std::vector<std::string>& args, bool json, const CacheOption
             return fail(std::format("ARM64 Minimal TCB rejected the machine code: {}", first_diag(arm_cert.diagnostics)));
         }
         in = aot_input_arm64(arm_ir, arm_irc, *arm_u, arm_cert);
-        verify_line = std::format("verify_ir VERIFIED | ARM64 Minimal TCB {} VERIFIED ({} insts, {}, frame {} B, {} function(s))", arm64_cert_schema(arm_cert),
-                                  arm_cert.inst_count, arm_u->lowering, arm_cert.frame_bytes, arm_cert.fn_count);
+        verify_line = std::format("verify_ir VERIFIED | ARM64 Minimal TCB {} VERIFIED ({} insts, {}, frame {} B, {} function(s){})", arm64_cert_schema(arm_cert),
+                                  arm_cert.inst_count, arm_u->lowering, arm_cert.frame_bytes, arm_cert.fn_count,
+                                  arm_cert.rt.wcet_budget != 0 ? std::format(", wcet {} / {} cycles", arm_cert.wcet_upper_cycles, arm_cert.rt.wcet_budget)
+                                                               : std::string());
     }
 
     // ---- emit (in memory) -> write every artifact or none ----------------------------------------
@@ -8493,6 +8588,25 @@ std::string diff(const Out& x, const Out& y) {
     }
     return {};
 }
+// Phase 4.2.5: largest |x - y| of two runs of a bounded_reassoc unit whose PTX uses ex2.approx (the SFU result is within
+// 2 ulp of the emulator's model, not bit-identical); "" when every output is within `tol`
+std::string diff_tol(const Out& x, const Out& y, double tol, double* worst = nullptr) {
+    if (!x.ok) return "lhs failed: " + x.err;
+    if (!y.ok) return "rhs failed: " + y.err;
+    if (x.rw.size() != y.rw.size()) return "output count differs";
+    double w = 0;
+    std::string first;
+    for (size_t r = 0; r < x.rw.size(); ++r) {
+        if (x.rw[r].size() != y.rw[r].size()) return std::format("output {} size differs", r);
+        for (size_t i = 0; i < x.rw[r].size(); ++i) {
+            const double d = std::fabs(double(x.rw[r][i]) - double(y.rw[r][i]));
+            if (!(d <= tol) && first.empty()) first = std::format("output {}[{}]: {:a} vs {:a} (|diff| {:.3e} > {:.0e})", r, i, x.rw[r][i], y.rw[r][i], d, tol);
+            if (d == d) w = std::max(w, d);
+        }
+    }
+    if (worst) *worst = w;
+    return first;
+}
 size_t elems(const Out& o) {
     size_t n = 0;
     for (const auto& v : o.rw) n += v.size();
@@ -8524,13 +8638,15 @@ void warp_bfly_sum(float (&v)[32]) {
     }
 }
 Out ref_reduce(uint64_t N, const std::vector<float>& X, std::vector<float> out) {
-    for (uint64_t b = 0; b < (N + 255) / 256; ++b) {
+    // Phase 4.2.5: 1024 elements per CTA, thread t sums X[i], X[i + 256], X[i + 512], X[i + 768] (i = 1024 b + t) left to right
+    auto x = [&](uint64_t i) { return i < N ? X[i] : 0.0f; };
+    for (uint64_t b = 0; b < (N + 1023) / 1024; ++b) {
         float ws[32] = {};
         for (int w = 0; w < 8; ++w) {
             float v[32];
             for (int l = 0; l < 32; ++l) {
-                const uint64_t i = b * 256 + uint64_t(w) * 32 + uint64_t(l);
-                v[l] = i < N ? X[i] : 0.0f;
+                const uint64_t i = b * 1024 + uint64_t(w) * 32 + uint64_t(l);
+                v[l] = ((x(i) + x(i + 256)) + x(i + 512)) + x(i + 768);
             }
             warp_bfly_sum(v);
             ws[w] = v[0];
@@ -8543,21 +8659,11 @@ Out ref_reduce(uint64_t N, const std::vector<float>& X, std::vector<float> out) 
     o.rw.push_back(std::move(out));
     return o;
 }
-float exp_fast_ref(float x) {
+// fexp.fast of a bounded_reassoc GPU unit (Phase 4.2.5): clamp, * log2(e), ex2.approx (the emulator's deterministic model)
+float exp_sfu_ref(float x) {
     auto F = [](uint32_t u) { return std::bit_cast<float>(u); };
     const float c = std::fmin(std::fmax(x, F(0xC2AEAC4Fu)), F(0x42B17218u));
-    const float t = std::fma(c, F(0x3FB8AA3Bu), F(0x4B400000u));
-    const float tk = t - F(0x4B400000u);
-    const float k = std::fmin(tk, F(0x42FE0000u));
-    float r = std::fma(k, F(0xBF317200u), c);
-    r = std::fma(k, F(0xB5BFBE8Eu), r);
-    float p = std::fma(F(0x3C083128u), r, F(0x3D2B9532u));
-    p = std::fma(p, r, F(0x3E2AABD8u));
-    p = std::fma(p, r, F(0x3EFFFEFEu));
-    p = std::fma(p, r, 1.0f);
-    p = std::fma(p, r, 1.0f);
-    const float e = std::bit_cast<float>(uint32_t(uint32_t(int32_t(k)) << 23) + 0x3F800000u);
-    return p * e;
+    return ptx_detail::ptx_ex2_approx_model(c * F(0x3FB8AA3Bu));
 }
 // exact model of the kernel; *max_err = max |O - softmax(Q K^T / sqrt(D)) V| against a double-precision evaluation
 Out ref_flash(uint64_t Nq, uint64_t Nkv, uint64_t D, const std::vector<float>& Q, const std::vector<float>& K, const std::vector<float>& V, double* max_err) {
@@ -8577,7 +8683,7 @@ Out ref_flash(uint64_t Nq, uint64_t Nkv, uint64_t D, const std::vector<float>& Q
             }
             warp_bfly_sum(pd);
             const float sc = pd[0] * scale, mn = std::fmax(m, sc);
-            const float al = exp_fast_ref(m - mn), p = exp_fast_ref(sc - mn);
+            const float al = exp_sfu_ref(m - mn), p = exp_sfu_ref(sc - mn);
             l = std::fma(l, al, p);
             for (uint64_t lane = 0; lane < 32; ++lane) {
                 const float v0 = lane < D ? V[j * D + lane] : 0.0f, v1 = lane + 32 < D ? V[j * D + lane + 32] : 0.0f;
@@ -8627,6 +8733,8 @@ struct Unit {
 struct Case {
     std::string unit, shape, reference;
     bool emu_ok = false, cuda_run = false, cuda_ok = false;
+    bool approx = false;        // Phase 4.2.5: the PTX uses ex2.approx: live CUDA is compared within 1e-5, not bit for bit
+    double cuda_max_diff = 0;   // largest |live - emulator| of an approx unit
     size_t elements = 0;
     std::string detail;
 };
@@ -8749,7 +8857,8 @@ int cmd_bench_gpu(const std::filesystem::path& examples, bool json) {
             if (u.k) {
                 c.cuda_run = true;
                 const Out g = run_cuda(*u.b, *u.k, a);
-                const std::string dg = diff(g, e);
+                c.approx = u.b->ptx.find("ex2.approx") != std::string::npos;
+                const std::string dg = c.approx ? diff_tol(g, e, 1e-5, &c.cuda_max_diff) : diff(g, e);
                 c.cuda_ok = dg.empty();
                 if (!dg.empty()) c.detail += (c.detail.empty() ? "" : "; ") + std::string("cuda vs emulator: ") + dg;
             }
@@ -8758,10 +8867,14 @@ int cmd_bench_gpu(const std::filesystem::path& examples, bool json) {
         cuda_total += c.cuda_run ? 1 : 0;
         cuda_pass += c.cuda_ok ? 1 : 0;
         say("  [parity] {:<20} {:<14} emulator == {:<27} {}{} ({} outputs){}", c.unit, shape, refname, c.emu_ok ? "BIT-EXACT" : "MISMATCH",
-            c.cuda_run ? (c.cuda_ok ? " | live CUDA == emulator BIT-EXACT" : " | live CUDA MISMATCH") : "", c.elements, c.detail.empty() ? "" : "  " + c.detail);
+            c.cuda_run ? (!c.cuda_ok ? std::string(" | live CUDA MISMATCH")
+                          : c.approx ? std::format(" | live CUDA ~= emulator (ex2.approx, max |diff| {:.2e} <= 1e-5)", c.cuda_max_diff)
+                                     : std::string(" | live CUDA == emulator BIT-EXACT"))
+                       : std::string(),
+            c.elements, c.detail.empty() ? "" : "  " + c.detail);
         cases.push_back(std::move(c));
     };
-    for (const auto& [M, N, K] : {std::array<uint64_t, 3>{17, 19, 23}, {32, 32, 32}, {1, 1, 1}, {0, 5, 3}, {64, 48, 80}}) {
+    for (const auto& [M, N, K] : {std::array<uint64_t, 3>{17, 19, 23}, {32, 32, 32}, {1, 1, 1}, {0, 5, 3}, {64, 48, 80}, {64, 64, 32}, {65, 67, 33}}) {
         const auto A = rnd(M * K, 11), B = rnd(K * N, 12);
         check(unit("gpu_gemm_f32"), std::format("{}x{}x{}", M, N, K),
               {Arg::u64(M), Arg::u64(N), Arg::u64(K), Arg::ro(A), Arg::ro(B), Arg::rw(std::vector<float>(M * N, -7.0f))}, ref_gemm(M, N, K, A, B),
@@ -8795,7 +8908,7 @@ int cmd_bench_gpu(const std::filesystem::path& examples, bool json) {
             check(unit(key), std::format("N={}", N), a, rt_rigid.cpu ? run_cpu(*rt_rigid.cpu, rt_rigid.cpu_u, a) : failed("no CPU unit"), "CPU JIT rt_rigid_step_f32");
         }
     }
-    for (uint64_t N : {0, 1, 31, 32, 257, 1024, 100000}) {
+    for (uint64_t N : {0, 1, 31, 32, 255, 257, 1023, 1024, 1025, 4099, 100000}) {
         const auto X = rnd(N, 41);
         check(unit("gpu_reduce_sum_f32"), std::format("N={}", N), {Arg::u64(N), Arg::ro(X), Arg::rw(std::vector<float>(N, -9.0f))},
               ref_reduce(N, X, std::vector<float>(N, -9.0f)), "C++ warp-shuffle model");
@@ -8817,8 +8930,12 @@ int cmd_bench_gpu(const std::filesystem::path& examples, bool json) {
         check(u, std::format("N={}", N), a, u.cpu ? run_cpu(*u.cpu, u.cpu_u, a) : failed("no CPU unit"), "CPU JIT rt_pid_control_f32");
     }
     all_ok &= emu_pass == cases.size() && cuda_pass == cuda_total;
+    size_t cuda_approx = 0;
+    for (const Case& c : cases) cuda_approx += c.cuda_run && c.cuda_ok && c.approx ? 1 : 0;
     say("  [parity] emulator: {}/{} cases bit-exact; live CUDA: {}", emu_pass, cases.size(),
-        drv.available() ? std::format("{}/{} cases bit-exact vs emulator", cuda_pass, cuda_total) : std::string("skipped (no driver)"));
+        drv.available() ? std::format("{}/{} cases match the emulator ({} bit-exact, {} ex2.approx within 1e-5)", cuda_pass, cuda_total,
+                                      cuda_pass - cuda_approx, cuda_approx)
+                        : std::string("skipped (no driver)"));
     JArr cases_j;
     for (const Case& c : cases) {
         cases_j.add(JObj()
@@ -8827,7 +8944,9 @@ int cmd_bench_gpu(const std::filesystem::path& examples, bool json) {
                         .add("reference", jstr(c.reference))
                         .add("outputs", jnum(uint64_t(c.elements)))
                         .add("emulator_bit_exact", jbool(c.emu_ok))
-                        .add("cuda_bit_exact", c.cuda_run ? jbool(c.cuda_ok) : std::string("null"))
+                        .add("cuda_bit_exact", c.cuda_run ? jbool(c.cuda_ok && !c.approx) : std::string("null"))
+                        .add("cuda_parity", !c.cuda_run ? std::string("null") : !c.cuda_ok ? jstr("MISMATCH") : c.approx ? jstr("ex2.approx<=1e-5") : jstr("bit_exact"))
+                        .add("cuda_max_abs_diff", c.cuda_run && c.approx ? jnum(c.cuda_max_diff) : std::string("null"))
                         .add("detail", c.detail.empty() ? std::string("null") : jstr(c.detail))
                         .str());
     }
@@ -9085,6 +9204,7 @@ int main(int argc, char** argv) {
             // Phase 4.2: jot verify <unit> --arch ptx  (either order)
             const bool tail = args[2] == "--arch", head = args[1] == "--arch";
             if ((tail || head) && args[tail ? 3 : 2] == "ptx") return cmd_verify(args[tail ? 1 : 3], json, copt, "ptx");
+            if ((tail || head) && args[tail ? 3 : 2] == "arm64") return cmd_verify(args[tail ? 1 : 3], json, copt, "arm64");
         }
         if (!bad_opt && args.size() == 2 && args[0] == "fmt") return cmd_fmt(args[1], json);
         if (!bad_opt && !args.empty() && args[0] == "view") return cmd_view(args, json);

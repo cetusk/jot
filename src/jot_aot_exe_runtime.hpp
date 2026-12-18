@@ -1084,4 +1084,171 @@ inline ExeText build_text(Os os, const ExeConfig& cfg, std::span<const uint8_t> 
     return T;
 }
 
+// =====================================================================================================================
+// Phase 4.2.5: the AArch64 Linux runtime of a standalone ARM64 executable (--arch arm64 --format elf-exe)
+// =====================================================================================================================
+// Pure @cap.grant(none) units only: the body has no capability gate, so the runtime is _start, which provisions the unit's
+// memory, and __jot_cap_dispatch, the ONE place in the image that holds an `svc #0`. The verified body itself never
+// contains svc / hvc / smc (the ARM64 Minimal TCB rejects them); it is copied byte-identically, 64-byte aligned.
+//
+// ---- _start (the initial sp is 16-byte aligned; argc / argv / envp are not consulted) -------------------------------------
+//   1. every region_mut parameter r (at most 8): x19+r = mmap(0, align_up(bytes, 4096) + 4096, PROT_READ|PROT_WRITE,
+//      MAP_PRIVATE|MAP_ANONYMOUS, -1, 0) (zeroed), then mprotect(x19+r + align_up(bytes, 4096), 4096, PROT_NONE): one
+//      inaccessible guard page behind the region. A failed mmap / mprotect exits with status 126.
+//   2. the AAPCS64 integer argument registers in parameter order: a region gets its base x19+r, a capacity its constant
+//   3. bl __jot_body_<unit>; void: x0 = 0
+//   4. exit_group(x0) (the kernel keeps the low 8 bits as the exit status); never returns
+//
+// ---- __jot_cap_dispatch(x8 = syscall number, x0..x5 = arguments) -> x0 ------------------------------------------------------
+//   x8 must be one of read 63, write 64, openat 56, close 57, exit_group 94, mmap 222, mprotect 226, clock_gettime 113;
+//   any other number returns -38 (-ENOSYS) without entering the kernel. Then `svc #0; ret`.
+namespace a64 {
+
+inline constexpr uint32_t kSysRead = 63, kSysWrite = 64, kSysOpenat = 56, kSysClose = 57, kSysExitGroup = 94, kSysMmap = 222,
+                          kSysMprotect = 226, kSysClockGettime = 113;
+inline constexpr std::array<uint32_t, 8> kAllowedSyscalls = {kSysRead,      kSysWrite, kSysOpenat,   kSysClose,
+                                                             kSysExitGroup, kSysMmap,  kSysMprotect, kSysClockGettime};
+inline constexpr uint32_t kMaxRegions = 8;  // x19 .. x26 hold the region bases across the body call
+inline constexpr uint32_t kSvc0 = 0xD4000001u;
+
+struct A64ExeConfig {
+    std::vector<RegionProvision> regions;  // KernelCtx argument index + usable bytes
+    std::vector<ScalarProvision> scalars;  // capacities
+    std::vector<uint8_t> int_params;       // parameter index of x0, x1, ... (every parameter is an integer-class argument)
+    bool ret_void = true;
+};
+
+struct A64Text {
+    std::vector<uint8_t> bytes;
+    size_t start_off = 0, start_size = 0;
+    size_t dispatch_off = 0, dispatch_size = 0;
+    size_t body_off = 0;
+    bool ok = false;
+};
+
+class A64 {
+public:
+    std::vector<uint32_t> w;
+    void ins(uint32_t x) { w.push_back(x); }
+    size_t pc() const { return w.size(); }
+    void movz(unsigned rd, uint16_t imm, unsigned hw) { ins(0xD2800000u | (hw << 21) | (uint32_t(imm) << 5) | rd); }
+    void movk(unsigned rd, uint16_t imm, unsigned hw) { ins(0xF2800000u | (hw << 21) | (uint32_t(imm) << 5) | rd); }
+    void movn(unsigned rd, uint16_t imm) { ins(0x92800000u | (uint32_t(imm) << 5) | rd); }
+    void mov_imm(unsigned rd, uint64_t v) {  // movz + movk of every further non-zero halfword
+        movz(rd, uint16_t(v), 0);
+        for (unsigned hw = 1; hw < 4; ++hw) {
+            if (const uint16_t h = uint16_t(v >> (16 * hw)); h != 0) movk(rd, h, hw);
+        }
+    }
+    void mov(unsigned rd, unsigned rm) { ins(0xAA0003E0u | (rm << 16) | rd); }                   // orr xd, xzr, xm
+    void add(unsigned rd, unsigned rn, unsigned rm) { ins(0x8B000000u | (rm << 16) | (rn << 5) | rd); }
+    void cmn_4095(unsigned rn) { ins(0xB1000000u | (0xFFFu << 10) | (rn << 5) | 31); }          // adds xzr, xn, #4095
+    void cmp_imm(unsigned rn, uint32_t imm12) { ins(0xF1000000u | (imm12 << 10) | (rn << 5) | 31); }  // subs xzr, xn, #imm
+    size_t bcond(unsigned cond) { ins(0x54000000u | cond); return pc() - 1; }                       // target patched later
+    size_t cbnz(unsigned rt) { ins(0xB5000000u | rt); return pc() - 1; }
+    size_t bl() { ins(0x94000000u); return pc() - 1; }
+    void b_self() { ins(0x14000000u); }  // b . (exit_group never returns)
+    void svc0() { ins(kSvc0); }
+    void ret() { ins(0xD65F03C0u); }
+    void nop() { ins(0xD503201Fu); }
+    void patch19(size_t at, size_t target) {
+        const int64_t d = int64_t(target) - int64_t(at);
+        w[at] |= (uint32_t(d) & 0x7FFFFu) << 5;
+    }
+    void patch26(size_t at, size_t target) {
+        const int64_t d = int64_t(target) - int64_t(at);
+        w[at] |= uint32_t(d) & 0x3FFFFFFu;
+    }
+};
+
+// .text = _start | __jot_cap_dispatch (16-byte aligned) | body (64-byte aligned). A pure function of cfg and the body bytes.
+inline A64Text build_text(const A64ExeConfig& cfg, std::span<const uint8_t> code) {
+    A64Text T;
+    if (cfg.regions.size() > kMaxRegions || cfg.int_params.size() > 8 || code.empty() || code.size() % 4 != 0) return T;
+    A64 a;
+    std::vector<size_t> to_fail, to_dispatch, to_body;
+    auto call_dispatch = [&] { to_dispatch.push_back(a.bl()); };
+    // 1. regions
+    for (size_t r = 0; r < cfg.regions.size(); ++r) {
+        const uint64_t alloc = cfg.regions[r].alloc();
+        a.movz(0, 0, 0);
+        a.mov_imm(1, alloc + kGuardBytes);
+        a.movz(2, 3, 0);     // PROT_READ | PROT_WRITE
+        a.movz(3, 0x22, 0);  // MAP_PRIVATE | MAP_ANONYMOUS
+        a.movn(4, 0);        // fd = -1
+        a.movz(5, 0, 0);
+        a.movz(8, uint16_t(kSysMmap), 0);
+        call_dispatch();
+        a.cmn_4095(0);
+        to_fail.push_back(a.bcond(2));  // b.hs fail: -4095 <= x0 <= -1
+        a.mov(unsigned(19 + r), 0);
+        a.mov_imm(1, alloc);
+        a.add(0, 0, 1);      // guard page = base + align_up(bytes, 4096)
+        a.mov_imm(1, kGuardBytes);
+        a.movz(2, 0, 0);     // PROT_NONE
+        a.movz(8, uint16_t(kSysMprotect), 0);
+        call_dispatch();
+        to_fail.push_back(a.cbnz(0));
+    }
+    // 2. AAPCS64 integer argument registers
+    for (size_t k = 0; k < cfg.int_params.size(); ++k) {
+        const uint8_t pi = cfg.int_params[k];
+        bool done = false;
+        for (size_t r = 0; r < cfg.regions.size() && !done; ++r) {
+            if (cfg.regions[r].arg == pi) a.mov(unsigned(k), unsigned(19 + r)), done = true;
+        }
+        for (size_t q = 0; q < cfg.scalars.size() && !done; ++q) {
+            if (cfg.scalars[q].arg == pi) a.mov_imm(unsigned(k), cfg.scalars[q].value), done = true;
+        }
+        if (!done) return T;  // make_exe_plan provisions every parameter
+    }
+    // 3. the verified body
+    to_body.push_back(a.bl());
+    if (cfg.ret_void) a.movz(0, 0, 0);
+    // 4. exit_group(x0)
+    a.movz(8, uint16_t(kSysExitGroup), 0);
+    call_dispatch();
+    a.b_self();
+    const size_t fail = a.pc();
+    a.movz(0, kExitNoMemory, 0);
+    a.movz(8, uint16_t(kSysExitGroup), 0);
+    call_dispatch();
+    a.b_self();
+    T.start_off = 0;
+    T.start_size = 4 * a.pc();
+    while (a.pc() % 4 != 0) a.nop();
+    // __jot_cap_dispatch
+    const size_t dispatch = a.pc();
+    std::vector<size_t> to_svc;
+    for (uint32_t nr : kAllowedSyscalls) {
+        a.cmp_imm(8, nr);
+        to_svc.push_back(a.bcond(0));  // b.eq svc
+    }
+    a.movn(0, 37);  // x0 = -38 (-ENOSYS): not on the allow-list, the kernel is never entered
+    a.ret();
+    const size_t svc = a.pc();
+    a.svc0();
+    a.ret();
+    T.dispatch_off = 4 * dispatch;
+    T.dispatch_size = 4 * (a.pc() - dispatch);
+    while (a.pc() % 16 != 0) a.nop();
+    const size_t body = a.pc();
+    for (size_t at : to_fail) a.patch19(at, fail);
+    for (size_t at : to_svc) a.patch19(at, svc);
+    for (size_t at : to_dispatch) a.patch26(at, dispatch);
+    for (size_t at : to_body) a.patch26(at, body);
+    T.body_off = 4 * body;
+    for (uint32_t x : a.w) {
+        for (unsigned i = 0; i < 4; ++i) T.bytes.push_back(uint8_t(x >> (8 * i)));
+    }
+    T.bytes.insert(T.bytes.end(), code.begin(), code.end());
+    // exactly one svc in the runtime: the dispatcher's
+    size_t svcs = 0;
+    for (uint32_t x : a.w) svcs += x == kSvc0;
+    T.ok = svcs == 1;
+    return T;
+}
+
+}  // namespace a64
+
 }  // namespace jot::aot::exe

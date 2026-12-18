@@ -1,6 +1,6 @@
 @const bytes SHA256_K = hex(982f8a4291443771cffbc0b5a5dbb5e95bc25639f111f159a4823f92d55e1cab98aa07d8015b8312be853124c37d0c55745dbe72feb1de80a706dc9b74f19bc1c1699be48647beefc69dc10fcca10c246f2ce92daa84744adca9b05cda88f97652513e986dc631a8c82703b0c77f59bff30be0c64791a7d55163ca0667292914850ab72738211b2efc6d2c4d130d385354730a65bb0a6a762ec9c281852c7292a1e8bfa24b661aa8708b4bc2a3516cc719e892d1240699d685350ef470a06a1016c1a419086c371e4c774827b5bcb034b30c1c394aaad84e4fca9c5bf36f2e68ee828f746f63a5781478c8840802c78cfaffbe90eb6c50a4f7a3f9bef27871c6)
 @const bytes SHA256_H = hex(67e6096a85ae67bb72f36e3c3af54fa57f520e518c68059babd9831f19cde05b)
-@fn sha_word(Work:region_mut<u64, 65536>, Src:region_mut<u64, 65536>, i:u64) -> u64 {
+@fn sha_word(Work:region_mut<u64, 131072>, Src:region_mut<u64, 131072>, i:u64) -> u64 {
   proof.stack_bound(320)
   %from:u64 = load.scalar<u64>(Work, 69)
   %len:u64 = load.scalar<u64>(Work, 70)
@@ -30,7 +30,7 @@
   %ret:u64 = bit.and(%t2, 4294967295)
   wave.return(%ret)
 }
-@fn sha_expand(Work:region_mut<u64, 65536>, t:u64) -> u64 {
+@fn sha_expand(Work:region_mut<u64, 131072>, t:u64) -> u64 {
   proof.stack_bound(192)
   %t1:u64 = iadd(49166, t)
   %a:u64 = call.direct(ld, Work, %t1)
@@ -60,7 +60,7 @@
   %ret:u64 = bit.and(%t13, 4294967295)
   wave.return(%ret)
 }
-@fn sha_block(Work:region_mut<u64, 65536>) -> void {
+@fn sha_block(Work:region_mut<u64, 131072>) -> void {
   proof.stack_bound(192)
   wave.for %i = 0 to 8 step 1 unroll(1) {
     proof.terminates(steps = 8)
@@ -142,7 +142,7 @@
   }
   wave.return_void
 }
-@fn sha_chunk(Work:region_mut<u64, 65536>, Src:region_mut<u64, 65536>, b:u64, final:u64) -> void {
+@fn sha_chunk(Work:region_mut<u64, 131072>, Src:region_mut<u64, 131072>, b:u64, final:u64) -> void {
   proof.stack_bound(448)
   %bits:u64 = load.scalar<u64>(Work, 70)
   %past:u64 = load.scalar<u64>(Work, 134)
@@ -172,7 +172,7 @@
   call.direct(sha_block, Work)
   wave.return_void
 }
-@fn sha_message(Work:region_mut<u64, 65536>, Src:region_mut<u64, 65536>, blocks:u64) -> void {
+@fn sha_message(Work:region_mut<u64, 131072>, Src:region_mut<u64, 131072>, blocks:u64) -> void {
   proof.stack_bound(576)
   wave.for %b = 0 to blocks step 1 unroll(1) {
     proof.terminates(steps = blocks)
@@ -184,7 +184,7 @@
   }
   wave.return_void
 }
-@fn sha_start(Work:region_mut<u64, 65536>) -> void {
+@fn sha_start(Work:region_mut<u64, 131072>) -> void {
   proof.stack_bound(192)
   wave.for %i = 0 to 8 step 1 unroll(1) {
     proof.terminates(steps = 8)
@@ -196,7 +196,7 @@
   }
   wave.return_void
 }
-@fn sha_blocks(Work:region_mut<u64, 65536>, Src:region_mut<u64, 65536>, at:u64, n:u64) -> void {
+@fn sha_blocks(Work:region_mut<u64, 131072>, Src:region_mut<u64, 131072>, at:u64, n:u64) -> void {
   proof.stack_bound(576)
   %t1:u64 = load.scalar<u64>(Work, 134)
   %c:bool = cmp.eq(%t1, 0)
@@ -220,7 +220,7 @@
   store.scalar(Work, 134, %v_1)
   wave.return_void
 }
-@fn sha256(Work:region_mut<u64, 65536>, Src:region_mut<u64, 65536>, at:u64, len:u64) -> void {
+@fn sha256(Work:region_mut<u64, 131072>, Src:region_mut<u64, 131072>, at:u64, len:u64) -> void {
   proof.stack_bound(704)
   %t1:u64 = load.scalar<u64>(Work, 134)
   %c:bool = cmp.eq(%t1, 0)

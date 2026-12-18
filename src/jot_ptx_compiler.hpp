@@ -311,6 +311,12 @@ public:
         }
         if (ir_.count("wave") != 1) fail("exactly one @wave kernel is required");
         native_ = is_gpu_native_unit(ir_);
+        if (const Directive* ax = ir_.find("axiom")) {  // Phase 4.2.5: fp.mode(bounded_reassoc) licenses ex2.approx for fexp.fast
+            for (const Stmt& st : ax->body) {
+                const std::string_view h = trim(st.head);
+                if (h.starts_with("fp.mode(") && trim(h.substr(8, h.find_first_of(",)", 8) - 8)) == "bounded_reassoc") fast_exp_ = true;
+            }
+        }
         parse_signature(R);
         parse_silicon(R);
         if (!opt_.sm.empty()) R.sm = opt_.sm;
@@ -339,6 +345,7 @@ private:
     const PtxBuildOptions& opt_;
     std::string unit_;
     bool native_ = false;
+    bool fast_exp_ = false;  // fp.mode(bounded_reassoc): fexp.fast -> ex2.approx.f32
     bool cross_ = false;
     std::array<uint32_t, 3> block_{1, 1, 1};
     std::vector<PtxParamInfo> pinfo_;
@@ -972,8 +979,22 @@ private:
         return r;
     }
 
+    // fexp.fast under fp.mode(bounded_reassoc) (Phase 4.2.5): the SFU. x is clamped to [-87.33654, 88.72284] (the range of
+    // the IEEE sequence below: NaN -> the lower bound through max.f32, no Inf / underflow escapes), scaled by log2(e) and
+    // raised with ex2.approx.f32 (2 ulp on sm_75+). Only a bounded_reassoc unit may carry it (gpu.approx_requires_bounded_reassoc).
+    int exp_sfu(int x) {
+        static constexpr uint32_t lo = 0xC2AEAC4Fu, hi = 0x42B17218u, log2e = 0x3FB8AA3Bu;
+        const int cl = newv(RC::F), c = newv(RC::F), t = newv(RC::F), r = newv(RC::F);
+        ins("max.f32", {V(cl), V(x), T(f32_hex(lo))}, true);
+        ins("min.f32", {V(c), V(cl), T(f32_hex(hi))}, true);
+        ins("mul.rn.f32", {V(t), V(c), T(f32_hex(log2e))}, true);
+        ins("ex2.approx.f32", {V(r), V(t)}, true);
+        return r;
+    }
+
     // fexp.fast: the exact Cody-Waite + degree-5 sequence of the CPU back ends (struct ExpFast), one IEEE op per step.
     int exp_fast(int x) {
+        if (fast_exp_) return exp_sfu(x);
         static constexpr uint32_t lo = 0xC2AEAC4Fu, hi = 0x42B17218u, log2e = 0x3FB8AA3Bu, magic = 0x4B400000u, k_max = 0x42FE0000u,
                                   neg_ln2_hi = 0xBF317200u, neg_ln2_lo = 0xB5BFBE8Eu, c5 = 0x3C083128u, c4 = 0x3D2B9532u, c3 = 0x3E2AABD8u,
                                   c2 = 0x3EFFFEFEu, one = 0x3F800000u;

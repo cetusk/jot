@@ -2389,6 +2389,29 @@ inline std::expected<Arm64CompiledUnit, std::string> compile_arm64_wave(const Un
 
 // Unified ARM64 dispatcher: the six Phase 2.0 template kernels keep their hand-derived lowering (byte-identical);
 // every other pure @wave unit / @module compiles through the generic SSA compiler.
+// Real-time contract of an ARM64 unit (JOT-ARM64-CERT/2): @rt.zero_alloc / req proof.wcet_cycles(N) of the IR contract,
+// and the entry facts of the WCET analysis: an integer AAPCS64 argument x<r> of @axiom type u64 is bounded by its
+// req proof.size(<name> <= C); every other register is unknown. Nothing the generator computed is trusted.
+inline Arm64RtPolicy arm64_rt_policy(const UnitIR& ir, const std::vector<Arm64ParamAbi>& params) {
+    Arm64RtPolicy rt;
+    const IrCheckResult r = verify_ir(ir);
+    rt.zero_alloc = r.contract.zero_alloc;
+    rt.wcet_budget = r.contract.wcet_budget;
+    rt.granted_caps = r.contract.granted_caps;
+    if (rt.wcet_budget != 0) {
+        for (const Arm64ParamAbi& p : params) {
+            if (p.k != Arm64ParamAbi::K::Gpr || p.reg >= 8) continue;
+            const IrContract::IrParamSpec* q = nullptr;
+            for (const auto& c : r.contract.params) {
+                if (c.name == p.name) q = &c;
+            }
+            if (!q || q->is_region || q->scalar != ScalarTy::U64 || q->type_text != "u64") continue;
+            rt.gpr_max[p.reg] = tcb_detail::axiom_size_bound(ir, p.name).value_or(UINT64_MAX);
+        }
+    }
+    return rt;
+}
+
 inline std::expected<Arm64CompiledUnit, std::string> compile_arm64_unit(const UnitIR& ir) {
     // Capability grants are checked before ANY lowering is chosen: a template kernel whose IR matches but which carries
     // @cap.grant(...) (or a malformed grant) is refused exactly like a generic unit (ARM64 units are pure).
@@ -2431,9 +2454,12 @@ inline std::expected<Arm64CompiledUnit, std::string> compile_arm64_unit(const Un
         }
         u.summary = k->summary;
         u.kernel = std::move(*k);
+        u.policy.rt = arm64_rt_policy(ir, u.params);
         return u;
     }
-    return compile_arm64_wave(ir);
+    auto g = compile_arm64_wave(ir);
+    if (g) g->policy.rt = arm64_rt_policy(ir, g->params);
+    return g;
 }
 
 inline Arm64Certificate verify_arm64_unit(const Arm64CompiledUnit& u, const Digest& ir_hash) {

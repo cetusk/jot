@@ -220,6 +220,8 @@ struct RealTimeMeta {
     uint32_t granted = 0;     // @cap.grant mask
     bool analysed = false;    // the x86-64 code was certified (view available)
     uint64_t upper = 0;       // proven worst-case cycles (0: none derivable)
+    bool arm64_analysed = false;  // Phase 4.2.5: the ARM64 code was certified under JOT-ARM64-CERT/2 (view available)
+    uint64_t arm64_upper = 0;     // its proven worst-case cycles (0: none derivable)
     std::vector<std::pair<std::string, std::string>> bounds;  // u64 parameter -> largest value the proof assumes
     bool present() const { return zero_alloc || budget != 0; }
     bool caps_ok() const { return (granted & ~kRtAllowedCaps) == 0; }
@@ -1855,7 +1857,7 @@ inline std::string arm64_generic_parity(const UnitIR& ir, const Arm64CompiledUni
     return s;
 }
 
-inline void build_arm64(const UnitIR& ir, const ProjectOptions& opt, ArchView& v) {
+inline void build_arm64(const UnitIR& ir, const ProjectOptions& opt, ArchView& v, RealTimeMeta* rt = nullptr) {
     v.arch = "arm64";
     v.target = std::string(kArm64Target);
     v.vector_width_f32 = 4;
@@ -1913,6 +1915,10 @@ inline void build_arm64(const UnitIR& ir, const ProjectOptions& opt, ArchView& v
     }
     const Arm64CompiledUnit& u = *cu;
     const Arm64Certificate cert = verify_arm64_unit(u, merkle_root(ir));
+    if (rt && cert.rt.wcet_budget != 0) {
+        rt->arm64_analysed = true;
+        rt->arm64_upper = cert.wcet_upper_cycles;
+    }
     v.available = true;
     v.code_bytes = u.code.size();
     v.inst_count = cert.inst_count;
@@ -2159,7 +2165,7 @@ inline std::expected<ProjectionReport, std::string> project_unit(const UnitIR& i
     }
     if (opt.arch == ProjectArch::Arm64 || opt.arch == ProjectArch::Both) {
         ArchView v;
-        build_arm64(ir, opt, v);
+        build_arm64(ir, opt, v, &rep.rt);
         rep.arches.push_back(std::move(v));
     }
     for (ArchView& v : rep.arches) {
@@ -2396,11 +2402,14 @@ inline std::string render_json(const ProjectionReport& r) {
         std::string b;
         for (const auto& [n, v] : r.rt.bounds) b += std::format("{}{{\"param\": {}, \"max\": {}}}", b.empty() ? "" : ", ", json_str(n), json_str(v));
         kv("realtime", std::format("{{\"zero_alloc\": {}, \"zero_alloc_pass\": {}, \"wcet_budget_cycles\": {}, \"wcet_upper_cycles\": {}, "
-                                   "\"wcet_pass\": {}, \"headroom_percent\": {}, \"assumed_bounds\": [{}]}}",
+                                   "\"wcet_pass\": {}, \"headroom_percent\": {}, \"arm64_wcet_upper_cycles\": {}, \"arm64_wcet_pass\": {}, "
+                                   "\"assumed_bounds\": [{}]}}",
                                    r.rt.zero_alloc ? "true" : "false", r.rt.zero_alloc && r.rt.caps_ok() ? "true" : "false",
                                    r.rt.budget ? std::to_string(r.rt.budget) : std::string("null"), r.rt.upper ? std::to_string(r.rt.upper) : std::string("null"),
                                    r.rt.budget && r.rt.upper && r.rt.upper <= r.rt.budget ? "true" : "false",
-                                   r.rt.budget && r.rt.upper ? num(r.rt.headroom()) : std::string("null"), b));
+                                   r.rt.budget && r.rt.upper ? num(r.rt.headroom()) : std::string("null"),
+                                   r.rt.arm64_upper ? std::to_string(r.rt.arm64_upper) : std::string("null"),
+                                   r.rt.budget && r.rt.arm64_upper && r.rt.arm64_upper <= r.rt.budget ? "true" : "false", b));
     }
     {
         // Phase 2.1 @type layouts: every field's byte offset / size, enum tag + payload placement
@@ -2706,6 +2715,13 @@ inline std::string render_doc(const ProjectionReport& r, bool md) {
                                                                    : std::format("{} cycles per invocation (Minimal TCB, x86-64 machine code)", r.rt.upper)});
             rows.push_back({"headroom", r.rt.upper == 0 ? std::string("-") : std::format("{:.2f}%", r.rt.headroom())});
             rows.push_back({"wcet verdict", !r.rt.analysed ? std::string("-") : pass ? std::string("PASS") : std::string("FAIL")});
+            if (r.rt.arm64_analysed) {
+                const bool apass = r.rt.arm64_upper != 0 && r.rt.arm64_upper <= r.rt.budget;
+                rows.push_back({"proven worst case (arm64)", r.rt.arm64_upper == 0
+                                                                 ? std::string("NONE: no finite bound is derivable from the machine code")
+                                                                 : std::format("{} cycles per invocation (ARM64 Minimal TCB, JOT-ARM64-CERT/2)", r.rt.arm64_upper)});
+                rows.push_back({"wcet verdict (arm64)", apass ? std::string("PASS") : std::string("FAIL")});
+            }
             for (const auto& [n, v] : r.rt.bounds) rows.push_back({"assumed " + n, v == "unbounded" ? v : "<= " + v});
         }
         rows.push_back({"zero_alloc", !r.rt.zero_alloc    ? std::string("not declared")

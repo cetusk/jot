@@ -79,7 +79,7 @@ The entry runs at most 1,024 segments; a segment reads (the rest of) one file li
 it is the one in `Src` already. So the size of a program is bounded per file, not in total. The first time, a file is hashed
 (SHA-256) for the record and for the check of the output path; every later time its length and a 64-bit checksum
 (`text_mark`) have to be the same, or it is error 2. What outlives a segment is copied out of the text: the spelling of every
-new symbol to the space below `Src[454656]`, and the bytes of the `@const` tables to `Out`, where they stay at the end of the
+new symbol to the space below `Src[978944]`, and the bytes of the `@const` tables to `Out`, where they stay at the end of the
 space for code until the code is complete (`hold_pool`, `emit_pool`).
 
 Operands are checked by table: `OP_TYPES` holds the allowed result types of each keyword in its low 32 bits and the allowed
@@ -301,18 +301,19 @@ refuses every other one with error 6.
 
 `Work` and `Out` are fresh mappings, and what a small unit does not need of them never becomes resident: tables that have to be empty are only written
 where they are not zero (`wipe`), and a symbol is looked for in the first 512 places, then 512, 1024, 2048 and 4096 more (`sym_find`), so a few
-hundred symbols share a few pages. On Linux a kernel takes about 0.6 MiB of resident memory, a module of 2,047 small functions 1.1 MiB and the compiler itself 1.3 MiB.
+hundred symbols share a few pages. With 1 MiB arenas, on Linux a kernel takes about 0.55 MiB (540–560 KiB peak RSS) of resident memory, a module of 2,047 small functions 1.1 MiB and the compiler compiling itself 1.3 MiB (1,312 KiB).
 
 **2,047 functions.** The rows of the functions take 16,384 words and are the only table that grows with the number of functions
 while a unit is read; calls are packed two to a word, and a symbol has one word for what used to be two. The tables of the certifier lie over
-those of the compiler, and over the digests of the files, which wait in `Src` meanwhile (`link_code`). So `Work` and `Out` stay at 512 KiB of
-address space, as the S3 tests demand, and a small unit touches a few pages of each table. The tree of the IR root has 32 bytes per line and function:
+those of the compiler, and over the digests of the files, which wait in `Src` meanwhile (`link_code`). Since Phase 4.2.5 `Src`, `Work` and `Out`
+are 1 MiB of address space each (`region_mut<u64, 131072>`, `arena.reserve_va(.., max_bytes = 1048576)`); the S3 tests pin these sizes. They
+are fresh demand-paged mappings, so the larger arenas cost address space, not memory: a small unit still touches a few pages of each table. The tree of the IR root has 32 bytes per line and function:
 it goes between code and tables if there are more than 64 KiB, otherwise to the last 64 KiB of `Out`.
 
-`Src` (bytes): the text of one file at 0, the spellings of the symbols growing down from 454656, the paths (1 KiB per file)
-from there. `Out` holds the image. Its last 64 KiB are the other tables of the code generator during pass 3 (words: 57344
-value numbering, 58368 live sets or the partial sums of a loop, 59392 map of a cloned body and label positions, 61440 weights
-and register masks, 61952 colors, 62464 costs, 62976 inline records, 65024 open blocks) and the byte string under the IR root afterwards.
+`Src` (bytes): the text of one file at 0, the spellings of the symbols growing down from 978944, the paths (1 KiB per file)
+from there. `Out` holds the image. Its last 64 KiB are the other tables of the code generator during pass 3 (words: 122880
+value numbering, 123904 live sets or the partial sums of a loop, 124928 map of a cloned body and label positions, 126976 weights
+and register masks, 127488 colors, 128000 costs, 128512 inline records, 130560 open blocks) and the byte string under the IR root afterwards.
 Types are 1 `bool`, 2–5 `u8`–`u64`, 6–9 `i8`–`i64`, 10 `void`, 11 `f32`, 12 `f64`, 13 `v<8, f32>`, 14 `v<4, f64>`, 15 `v<8, u32>`,
 16 `v<4, u64>`, 17 `mask<8>`, 18 `mask<4>`, 19 `v<8, i32>`, 24–29 structs; regions add 64 (`region`) or 128 (`region_mut`).
 
@@ -453,7 +454,7 @@ same for both systems. `ir_root` is the one of Stage 0, for units with capabilit
 | 4 | Lexical or syntax error, also in `proof.zero_alloc()` and `proof.wcet_cycles(N)` |
 | 5 | Semantic error: names, scopes, types, literal ranges, arity, region lengths, results, capabilities (any, in a library), more than seven parameters, an `f32` / `f64` result of an executable, a decimal literal that overflows or is rounded to 0, a `proof.wcet_cycles` outside of 1 to 10^12, a second `proof.wcet_cycles` or `proof.zero_alloc`, a `proof.align` of something else than a region and a power of two, `align=32` or `store.vec_nt` without `proof.align` 32, a region whose extent is a product or a sum of names that are not `u64` parameters, a `csr_ptr` or `index` region that is written, not sealed, or whose domain is not there, a `gather` whose indices are no load from the sealed `index` region of its source, recursion or call depth over 16 |
 | 6 | Construct outside the Stage 1 subset |
-| 7 | Capacity: about 440 KiB per source file (less the spellings of all symbols), 448 KiB of code and tables, 512 KiB of image, 600 000 bytes of code as estimated before optimization and 128 more per function, 2,047 functions, about 8,000 calls, 7168 distinct symbols, 254 tokens per line, 256 KiB of tables, 6 structs of 16 fields; per function 480 slots, 2038 IR nodes, 1022 labels (a `switch` case is one or two nodes and a label or two), 512 virtual registers, 62 nested blocks, 3840 bytes of frame; a loop of a `bounded_reassoc` unit whose sums have to be split and whose copies do not fit |
+| 7 | Capacity: about 950 KiB per source file (less the spellings of all symbols), 960 KiB of code and tables, 1 MiB of image, 600 000 bytes of code as estimated before optimization and 128 more per function, 2,047 functions, about 8,000 calls, 7168 distinct symbols, 254 tokens per line, 256 KiB of tables, 6 structs of 16 fields; per function 480 slots, 2038 IR nodes, 1022 labels (a `switch` case is one or two nodes and a label or two), 512 virtual registers, 62 nested blocks, 3840 bytes of frame; a loop of a `bounded_reassoc` unit whose sums have to be split and whose copies do not fit |
 | 8 | The certifier refuses the code: a hazard, a frame, a branch or call, recursion, depth over 16 or more than 4096 bytes of stack in the machine code, the gate, a `vmovntps` without `sfence` in front of the epilogue, more cycles than `proof.wcet_cycles`, a loop without a bound there, a capability that `proof.zero_alloc` forbids; or the code generator contradicts itself about `r10` or `xmm5` |
 | 9 | The output cannot be written, or it is one of the source files |
 

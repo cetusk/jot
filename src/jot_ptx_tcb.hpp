@@ -115,6 +115,7 @@ struct PtxPolicy {
     bool require_barrier_uniform = true;     // req proof.barrier_uniform() (divergent barriers are rejected regardless)
     bool require_bank_conflict_free = false;  // req proof.bank_conflict_free()
     uint64_t max_wcet_cycles = 0;            // req proof.wcet_cycles(N); 0: no budget
+    bool allow_approx = true;                // ex2.approx admitted; ptx_policy_for_unit: only under fp.mode(bounded_reassoc)
     Digest ir_root{};
     Digest params_digest{};  // compute_ptx_params_digest of the @axiom launch contract (all zero: no contract bound)
 };
@@ -216,6 +217,26 @@ inline bool ptx_certificate_binds(const PtxCertificate& c, std::string_view ptx)
 }
 
 namespace ptx_detail {
+
+// Phase 4.2.5: the emulator's model of ex2.approx.f32 -- a deterministic, host-independent 2^x (no libm call): IEEE double
+// arithmetic only (exact split x = n + r, r in [0, 1); degree-13 Taylor series of e^(r ln 2) in Horner form with std::fma,
+// relative error < 2^-43; exact scaling by 2^n), rounded once to f32. It is the correctly rounded 2^x except in vanishingly
+// rare near-midpoint cases; the hardware SFU result lies within 2 ulp of it (measured on sm_86 over every negative input
+// down to -126), so emulator and device agree to the ulp tolerance of a bounded_reassoc unit, not bit for bit.
+// Special values follow the PTX ISA: NaN -> canonical NaN, -Inf -> +0, +Inf -> +Inf; subnormal results are kept.
+inline float ptx_ex2_approx_model(float x) {
+    if (x != x) return std::bit_cast<float>(0x7FFFFFFFu);
+    if (x >= 128.0f) return std::bit_cast<float>(0x7F800000u);
+    if (x < -152.0f) return 0.0f;
+    const double xd = double(x);
+    const double n = std::floor(xd);
+    const double t = (xd - n) * 0.69314718055994530942;  // r * ln 2 in [0, 0.6932)
+    static constexpr double inv_fact[14] = {1.0, 1.0, 1.0 / 2, 1.0 / 6, 1.0 / 24, 1.0 / 120, 1.0 / 720, 1.0 / 5040, 1.0 / 40320, 1.0 / 362880,
+                                            1.0 / 3628800, 1.0 / 39916800, 1.0 / 479001600, 1.0 / 6227020800.0};
+    double p = inv_fact[13];
+    for (int k = 12; k >= 0; --k) p = std::fma(p, t, inv_fact[k]);
+    return float(std::ldexp(p, int(n)));
+}
 
 // =====================================================================================
 // Types, operands, instructions
@@ -2470,6 +2491,15 @@ inline PtxCertificate verify_impl(std::string_view ptx, const PtxPolicy& pol) {
     if (P.reg_names.size() > pol.max_regs) {
         D.push_back({"gpu.hazard_reg_limit", "entry", std::format("{} declared virtual registers exceed max_regs = {}", P.reg_names.size(), pol.max_regs)});
     }
+    if (!pol.allow_approx) {
+        for (const Inst& x : P.insts) {
+            if (x.rnd == Rnd::Approx) {
+                D.push_back({"gpu.approx_requires_bounded_reassoc", where_line(x.line),
+                             std::format("'{}' is an approximate SFU instruction: only a fp.mode(bounded_reassoc) unit may use it", x.text)});
+                break;
+            }
+        }
+    }
     for (const Inst& x : P.insts) {
         C.barrier_count += x.op == Op::Bar ? 1u : 0u;
         C.shfl_count += (x.op == Op::ShflBfly || x.op == Op::ShflDown) ? 1u : 0u;
@@ -2659,8 +2689,14 @@ inline std::expected<PtxPolicy, std::string> ptx_policy_for_unit(const UnitIR& i
         contract.push_back(std::move(pc));
     }
     pol.params_digest = compute_ptx_params_digest(contract);
+    // Phase 4.2.5: an approximate SFU instruction (ex2.approx) is admitted only in a unit that opts out of strict IEEE-754
+    // semantics with fp.mode(bounded_reassoc, ...); a strict_ieee / ftz_daz unit must keep the exact IEEE sequences.
+    pol.allow_approx = false;
     for (const Stmt& st : ax->body) {
         const std::string_view s = trim(st.head);
+        if (const auto fm = parse_call(s); fm && fm->name == "fp.mode" && !fm->args.empty() && trim(fm->args[0]) == "bounded_reassoc") {
+            pol.allow_approx = true;
+        }
         if (s == "req proof.bank_conflict_free()") pol.require_bank_conflict_free = true;
         if (s == "req proof.barrier_uniform()") pol.require_barrier_uniform = true;
         if (s.starts_with("req proof.wcet_cycles(") && s.back() == ')') {
@@ -3135,7 +3171,7 @@ private:
                 break;
             }
             case Op::Sqrt: wr(ti, dreg, t == Ty::F32 ? bf(std::sqrt(f(a(1)))) : bd(std::sqrt(d(a(1)))), t); break;
-            case Op::Ex2: wr(ti, dreg, bf(std::exp2(f(a(1)))), t); break;
+            case Op::Ex2: wr(ti, dreg, bf(ptx_ex2_approx_model(f(a(1)))), t); break;
             case Op::Min: case Op::Max: {
                 const bool mn = x.op == Op::Min;
                 uint64_t r;
