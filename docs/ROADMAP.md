@@ -101,6 +101,10 @@ C++23 製 Stage 0 処理系から脱却し、**`jot` 自身で書かれた独立
   - ゼロ LLVM・ゼロ CUDA SDK・ゼロ `nvcc` で `.jots` `@wave` から PTX 7.0+ を直接合成（`src/jot_ptx_compiler.hpp`）、独立 TCB（`src/jot_ptx_tcb.hpp`）が **バリア一様性・32 バンク衝突フリー・シェアードメモリ境界・レジスタ型幅・非可約ループ遮断・WCET・起動契約ハッシュ束縛** を静的証明し、決定的 CTA/ワープエミュレータ＋動的 `libcuda.so.1`/`nvcuda.dll` ランタイム＆`GpuRtBridge`（`src/jot_cuda_runtime.hpp`）を提供
   - 純粋 `.jots` GPU カーネル 4 種（`gpu_gemm_f32` / `gpu_flash_attn_f32` / `gpu_rigid_step_f32` / `gpu_reduce_sum_f32`）＋既存 CPU 4 カーネルの自動 `--arch ptx` 下げを実装。Google Colab **NVIDIA Tesla T4（`sm_75`）** 実測で 5 カーネル PTX ビルド **19 ms（`nvcc 13.0` 743 ms 比 39.1× 高速・Peak RSS 13.1× 省メモリ）**、100 万剛体 **139.4 µs（PyTorch 比 4.56×・7,170 FPS）**、自動変換 Triad **257.3 GB/s（`nvcc`・PyTorch 撃破 #1）**、41/41 エミュレータ＆実機ビット完全一致を達成
   - Windows MSVC / Linux GCC 13.3 両環境で **42/42 スイート・1,100/1,100 レビュー検査全通過（警告 0）**、クロス OS PTX バイト完全一致
+- **Phase 4.2.5（進行中）**：マルチアーキ前段整備（ブロッカー解除・ARM64 完結・GPU レジスタタイリング最適化）— [PHASE_4_2_5_SPEC.md](PHASE_4_2_5_SPEC.md)
+  - Stage 1 `Src`/`Work`/`Out` VA 上限の 1 MiB 拡張＋旧 511 関数／9 ファイル固定テストピン解除（単体 Peak RSS <= 768 KiB 維持）
+  - ARM64 スタンドアロン `elf-so` / `elf-exe`（ゼロリンカ・ゼロ libc）＋ `JOT-ARM64-CERT/2` 静的 WCET 証明＋Colab `qemu-aarch64` 独立実行検証
+  - GPU 最適化パス：`64×64×16` レジスタタイル `gpu_gemm_f32`（1 スレッド `4×4` 出力・1-way バンク）・4× コアレス `gpu_reduce_sum_f32`・`bounded_reassoc` 下での `ex2.approx` `gpu_flash_attn_f32`、Colab Tesla T4 Before/After 実測対決
 - **Phase 4.3（予定）**：マルチアーキテクチャ Stage 1 展開（`stage1/jotc` からの直接 ARM64 NEON / RISC-V RVV 出力＋独立証明書）
   - x86-64 ＋ GPU の 2 異種バックエンドで固めた共通 IR 層を活かし、Stage 1 のバックエンド分離と ARM64 / RISC-V ネイティブ生成・検証を完結
 - **Phase 4.4（予定）**：リアルタイム・ゲームエンジン基盤（大規模 SoA ECS・決定論的物理シミュレーション・CPU＋GPU 協調フレームパイプライン）
