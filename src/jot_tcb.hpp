@@ -198,9 +198,11 @@ struct IrContract {
         std::string ret_type;        // void | bool | i8..i64 | u8..u64 | f32 | f64
         uint32_t stack_bound = 0;    // B (0..4096)
         std::vector<IrParamSpec> params;
+        uint32_t local_bytes = 0;    // Phase 4.3: sum of its local.buf sizes (each rounded up to 32 B)
     };
     std::vector<IrFnSpec> fns;       // in directive order (== FunctionSpan order 1..n)
     size_t while_loops = 0;          // number of wave.while loops in @wave
+    uint32_t local_bytes = 0;        // Phase 4.3: local.buf bytes of the @wave (each rounded up to 32 B)
     // ---- Phase 2.3: arena / borrow / pow2 preconditions (enforced by ffi_call_wave_generic) ----------
     struct ArenaReq {                // req arena.reserve_va(<region_mut>, max_bytes = B, align = A)
         uint8_t param_index = 0;
@@ -241,6 +243,12 @@ inline constexpr uint32_t kSpillAutoMaxScratch = 4096;   // abi.spill_frame(auto
 inline constexpr uint32_t kCallGraphMaxDepth = 16;       // abi.call_graph(max_depth=D): 1 <= D <= 16
 inline constexpr uint32_t kCallGraphMaxStack = 4096;     // abi.call_graph(max_stack_bytes=S): 1 <= S <= 4096
 inline constexpr uint32_t kFnStackBoundMax = 4096;       // @fn proof.stack_bound(B): 0 <= B <= 4096
+// Phase 4.3 local.buf<T, N>: one buffer <= 2048 B; each buffer occupies its size rounded up to 32 B at the bottom of the
+// function's automatic frame scratch ([rsp + 16X, rsp + 16X + L)). The local bytes L of every function are added to its
+// proof.stack_bound and (along the deepest chain) to abi.call_graph(max_stack_bytes) -- never above 16384 B in total, and
+// every single frame stays <= kSpillMaxFrame (4096 B: no __chkstk / guard-page probing).
+inline constexpr uint32_t kLocalBufMaxBytes = 2048;
+inline constexpr uint32_t kCallGraphMaxStackLocal = 16384;
 inline constexpr uint64_t kWhileMaxSteps = 16777216;     // wave.while proof.terminates(max_steps = <const>)
 // Limits of functions: the __jot_cap_gate span of a buffer is none and comes on top.
 inline constexpr size_t kMaxFunctionSpans = 1024;        // functions per verified code buffer, default of X64Policy
@@ -1398,6 +1406,57 @@ inline void check_const_ops(const std::vector<Stmt>& body, const ConstPool* pool
 
 inline constexpr std::string_view kHostSiliconTarget = "x86_64.avx2_golden_cove";
 
+// Phase 4.3: the local.buf<T, N> declarations of one body:  %name:local_mut<T, N> = local.buf<T, N>()
+// T a scalar or a declared @type, 1 <= N, sizeof(T) * N <= 2048. Returns the function's local area in bytes (every
+// buffer rounded up to 32 B, declaration order) -- the layout the compiler must use and the x86 pass admits.
+template <class Add>
+inline uint32_t local_buf_bytes(const std::vector<Stmt>& body, const TypeRegistry& types, const std::string& where, Add&& add) {
+    uint64_t total = 0;
+    const auto squash = [](std::string_view x) {
+        std::string o;
+        for (char c : x) {
+            if (c != ' ') o.push_back(c);
+        }
+        return o;
+    };
+    const auto go = [&](const auto& self, const std::vector<Stmt>& b) -> void {
+        for (const Stmt& st : b) {
+            const size_t eq = st.head.find(" = local.buf<");
+            if (eq == std::string::npos) {
+                if (st.head.find("local.buf<") != std::string::npos || st.head.find(":local_mut<") != std::string::npos) {
+                    add("ir.local_buf", where, std::format("'{}': expected %name:local_mut<T, N> = local.buf<T, N>()", st.head));
+                }
+                self(self, st.body);
+                continue;
+            }
+            const std::string_view lhs = std::string_view(st.head).substr(0, eq), rhs = std::string_view(st.head).substr(eq + 3);
+            const size_t colon = lhs.find(':');
+            const std::string lt = colon == std::string_view::npos ? std::string() : squash(lhs.substr(colon + 1));
+            const std::string rt = squash(rhs);
+            if (colon == std::string_view::npos || !lt.starts_with("local_mut<") || !rt.starts_with("local.buf<") || !rt.ends_with(">()") ||
+                lt.substr(9) != rt.substr(9, rt.size() - 11) || !st.body.empty()) {
+                add("ir.local_buf", where, std::format("'{}': expected %name:local_mut<T, N> = local.buf<T, N>()", st.head));
+                continue;
+            }
+            const std::string args = lt.substr(10, lt.size() - 11);
+            const size_t comma = args.rfind(',');
+            const std::string elem = comma == std::string::npos ? std::string() : args.substr(0, comma);
+            // plain values (0: absent) rather than std::optional: GCC 13 -O3 reports a false maybe-uninitialized otherwise
+            const uint64_t n = comma == std::string::npos ? 0 : tcb_detail::parse_uint(std::string_view(args).substr(comma + 1)).value_or(0);
+            const uint64_t es = parse_vec(elem) ? 0 : types.sizeof_type(elem).value_or(0);
+            if (es == 0 || parse_array_type(elem) || n < 1 || n > kLocalBufMaxBytes || es * n > kLocalBufMaxBytes) {
+                add("ir.local_buf", where,
+                    std::format("'{}': local.buf<T, N> needs a scalar or declared @type T, 1 <= N and sizeof(T) * N <= {} B", st.head,
+                                kLocalBufMaxBytes));
+                continue;
+            }
+            total += (es * n + 31) / 32 * 32;
+        }
+    };
+    go(go, body);
+    return uint32_t(std::min<uint64_t>(total, UINT32_MAX));
+}
+
 inline IrCheckResult verify_ir(const UnitIR& ir) {
     using namespace tcb_detail;
     IrCheckResult res;
@@ -2071,6 +2130,7 @@ inline IrCheckResult verify_ir(const UnitIR& ir) {
         };
         const auto axiom_bound = [&](std::string_view n) { return axiom_size_bound(ir, n); };
         check_body(check_body, w->body, Cf::Top, std::string("@wave"), true, axiom_u64, axiom_bound);
+        res.contract.local_bytes = local_buf_bytes(w->body, res.contract.types, "@wave", add);
         check_byte_ops(w->body, res.contract.params, "@wave", add);
         check_const_ops(w->body, res.contract.const_pool.get(), res.contract.params, "@wave", add);
         const IrContract& c = res.contract;
@@ -2149,8 +2209,11 @@ inline IrCheckResult verify_ir(const UnitIR& ir) {
                 }
                 f.params.push_back(std::move(ps));
             }
-            if (gpr_args > 4 || fp_args > 4) {
-                add("ir.fn_abi", where, std::format("@fn passes {} GPR / {} FP arguments (max 4 GPR: rcx, rdx, r8, r9 + 4 FP: xmm0..xmm3)",
+            // Phase 4.3: at most 12 parameters (GPR class in rcx, rdx, r8, r9, r11, rsi, rdi, rbx, r12..r15; f32 / f64 in
+            // xmm0..xmm11); the frame / non-volatile register discipline of every span is checked by the x86 pass
+            if (gpr_args + fp_args > 12) {
+                add("ir.fn_abi", where, std::format("@fn passes {} GPR / {} FP arguments (at most 12 parameters: GPR rcx, rdx, r8, r9, "
+                                                    "r11, rsi, rdi, rbx, r12..r15 + FP xmm0..xmm11)",
                                                     gpr_args, fp_args));
             }
             size_t bounds = 0;
@@ -2174,9 +2237,33 @@ inline IrCheckResult verify_ir(const UnitIR& ir) {
             // @fn parameters carry no req proof.size: a helper budget is a constant or a plain parameter.
             const auto fn_bound = [](std::string_view) { return std::optional<uint64_t>{}; };
             check_body(check_body, d.body, Cf::Top, where, false, fn_u64, fn_bound);
+            f.local_bytes = local_buf_bytes(d.body, res.contract.types, where, add);
             check_byte_ops(d.body, f.params, where, add);
             check_const_ops(d.body, res.contract.const_pool.get(), f.params, where, add);
             res.contract.fns.push_back(std::move(f));
+        }
+    }
+    // Phase 4.3: every call.direct names an @fn of this module with exactly its parameter count (the compiler binds
+    // arguments positionally; a call whose arity disagrees with the callee signature is rejected here, in the TCB)
+    if (!res.contract.fns.empty()) {
+        const auto check_calls = [&](const auto& self, const std::vector<Stmt>& body, const std::string& where) -> void {
+            for (const Stmt& st : body) {
+                const size_t at = st.head.find("call.direct(");
+                if (at != std::string::npos) {
+                    if (auto c = parse_call(std::string_view(st.head).substr(at)); c && !c->args.empty()) {
+                        const std::string_view callee = trim(c->args[0]);
+                        const auto it = std::find_if(res.contract.fns.begin(), res.contract.fns.end(), [&](const auto& f) { return f.name == callee; });
+                        if (it != res.contract.fns.end() && c->args.size() - 1 != it->params.size()) {
+                            add("ir.fn_call_arity", where, std::format("call.direct({}): {} argument(s) for {} parameter(s)", callee,
+                                                                       c->args.size() - 1, it->params.size()));
+                        }
+                    }
+                }
+                self(self, st.body, where);
+            }
+        };
+        for (const Directive& d : ir.directives) {
+            if (d.name == "fn" || d.name == "wave") check_calls(check_calls, d.body, std::format("@{} {}", d.name, d.header));
         }
     }
     if (res.contract.const_pool) {  // Phase S2: a table name is unique among tables, types, functions and @axiom parameters
@@ -2406,6 +2493,11 @@ inline IrCheckResult verify_ir(const UnitIR& ir) {
             }
         }
     }
+    // Phase 4.3: a local.buf lives in the compiler-synthesized frame of its function: the entry unit needs
+    // abi.spill_frame(auto, ..) (every @fn span is an automatic frame)
+    if (res.contract.local_bytes != 0 && !(res.contract.has_spill_frame && res.contract.spill_auto)) {
+        add("ir.local_buf", "@wave", "local.buf in the @wave requires abi.spill_frame(auto, max_scratch=K)");
+    }
     res.ok = D.empty();
     if (res.ok) mint_contract(res.contract);
     return res;
@@ -2442,6 +2534,7 @@ struct FunctionSpan {
     uint32_t max_scratch = 0;
     uint16_t expected_gprs = 0;
     uint16_t expected_xmms = 0;
+    uint32_t local_bytes = 0;  // Phase 4.3: the local.buf area [16X, 16X + local_bytes) at the bottom of the frame scratch
     bool operator==(const FunctionSpan&) const = default;
 };
 
@@ -2484,6 +2577,7 @@ struct VerificationCertificate {
     uint32_t call_graph_depth = 0;     // worst-case call depth from the entry
     uint32_t call_graph_max_stack = 0; // worst-case stack bytes below the entry's return address
     std::vector<FunctionSpan> fn_spans;  // the verified spans (verifier input, digest-bound)
+    uint32_t local_bytes = 0;            // Phase 4.3: local.buf area of a single-function unit (digest-bound when != 0)
     // Measured transitive worst-case stack of each span (stack[i] of the call graph, same order as
     // fn_spans; empty for a single-function unit). Bound per call against each @fn proof.stack_bound.
     std::vector<uint32_t> fn_stack_bytes;
@@ -2531,6 +2625,11 @@ inline Digest compute_cert_digest(const VerificationCertificate& c) {
         h.update_u8(uint8_t((s.has_spill_frame ? 1u : 0u) | (s.spill_auto ? 2u : 0u)));
         h.update_u32(s.max_scratch);
         h.update_u32(uint32_t(s.expected_gprs) | (uint32_t(s.expected_xmms) << 16));
+    }
+    if (c.local_bytes != 0 || std::any_of(c.fn_spans.begin(), c.fn_spans.end(), [](const FunctionSpan& s) { return s.local_bytes != 0; })) {
+        h.update(std::string_view("local.buf"));  // Phase 4.3
+        h.update_u32(c.local_bytes);
+        for (const FunctionSpan& s : c.fn_spans) h.update_u32(s.local_bytes);
     }
     h.update_u32(static_cast<uint32_t>(c.fn_stack_bytes.size()));
     for (uint32_t b : c.fn_stack_bytes) h.update_u32(b);
@@ -2695,6 +2794,9 @@ inline constexpr VexOp kVexOps[] = {
     {1, 1, 0x74, kL1, kWany, Vec, Vec, Vec, kAnyRm, false, false, 0, "vpcmpeqb", nullptr},
     {1, 1, 0xD7, kL1, kWany, Gpr, None, Vec, kRegRm, false, false, 0, "vpmovmskb", nullptr},
     {1, 1, 0xFE, kLany, kWany, Vec, Vec, Vec, kAnyRm, false, false, 0, "vpaddd", nullptr},
+    // Phase 4.3: iadd / isub of v<4,i64> / v<4,u64>
+    {1, 1, 0xD4, kLany, kWany, Vec, Vec, Vec, kAnyRm, false, false, 0, "vpaddq", nullptr},
+    {1, 1, 0xFB, kLany, kWany, Vec, Vec, Vec, kAnyRm, false, false, 0, "vpsubq", nullptr},
     {1, 1, 0xFA, kLany, kWany, Vec, Vec, Vec, kAnyRm, false, false, 0, "vpsubd", nullptr},
     {1, 1, 0xDB, kLany, kWany, Vec, Vec, Vec, kAnyRm, false, false, 0, "vpand", nullptr},
     {1, 1, 0xDF, kLany, kWany, Vec, Vec, Vec, kAnyRm, false, false, 0, "vpandn", nullptr},
@@ -2753,6 +2855,13 @@ inline constexpr VexOp kVexOps[] = {
     {3, 1, 0x46, kL1, kW0, Vec, Vec, Vec, kAnyRm, true, false, 0, "vperm2i128", nullptr},
     {3, 1, 0x00, kL1, kW1, Vec, None, Vec, kAnyRm, true, false, 0, "vpermq", nullptr},
     {3, 1, 0x01, kL1, kW1, Vec, None, Vec, kAnyRm, true, false, 0, "vpermpd", nullptr},
+    // Phase 4.3: SSE4.1 rounding (VEX.66.0F3A 08 ps / 09 pd / 0A ss / 0B sd ib). decode_vex admits the imm8 values
+    // 0x08..0x0B only: an explicit rounding mode (nearest-even / down / up / toward zero) with the precision exception
+    // suppressed -- never the MXCSR-dependent mode (bit 2) or a signalling form.
+    {3, 1, 0x08, kLany, kWany, Vec, None, Vec, kAnyRm, true, false, 0, "vroundps", nullptr},
+    {3, 1, 0x09, kLany, kWany, Vec, None, Vec, kAnyRm, true, false, 0, "vroundpd", nullptr},
+    {3, 1, 0x0A, kLany, kWany, Vec, Vec, Vec, kAnyRm, true, false, 0, "vroundss", nullptr},
+    {3, 1, 0x0B, kLany, kWany, Vec, Vec, Vec, kAnyRm, true, false, 0, "vroundsd", nullptr},
     {3, 1, 0x4A, kLany, kW0, Vec, Vec, Vec, kAnyRm, true, true, 0, "vblendvps", nullptr},
     {3, 1, 0x4B, kLany, kW0, Vec, Vec, Vec, kAnyRm, true, true, 0, "vblendvpd", nullptr},
 };
@@ -3134,6 +3243,7 @@ private:
             }
         }
         if (map == 2 && (opc == 0xF2 || opc == 0xF5 || opc == 0xF7)) return W ? 8u : 4u;  // BMI r/m32 / r/m64
+        if (map == 3 && pp == 1 && (opc == 0x0A || opc == 0x0B)) return opc == 0x0A ? 4u : 8u;  // vroundss m32 / vroundsd m64
         return vec;
     }
 
@@ -3232,6 +3342,15 @@ private:
         if (e->vvvv == RK::Gpr) use_gpr(vvvv);
         if (e->imm8) {
             if (!avail(1)) return reject("decode.truncated", "truncated imm8");
+            if (map == 3 && opc >= 0x08 && opc <= 0x0B) {  // Phase 4.3: vround* with an explicit, exception-free mode only
+                const uint8_t ri = code_[p_];
+                if (ri < 0x08 || ri > 0x0B) {
+                    return reject("decode.vex_unknown",
+                                  std::format("{} imm8=0x{:02x}: only 0x08..0x0B (explicit rounding, precision exception suppressed)",
+                                              cur_.mnemonic, ri));
+                }
+                if ((opc == 0x0A || opc == 0x0B) && L) return reject("decode.ud", std::format("{} with VEX.L=1", cur_.mnemonic));
+            }
             if (e->is4) use_vec(unsigned(code_[p_]) >> 4);
             ++p_;
         }
@@ -3560,7 +3679,7 @@ namespace tcb_detail {
 // area are the function's own spill slots, not caller-memory writes, so they stay out of writes_memory. The
 // explicit Phase 1.2 frame keeps its original classification (every body store is a memory write).
 inline void verify_spill_frame(const Decoder& dec, VerificationCertificate& cert, const std::set<int64_t>& targets,
-                               bool private_scratch = false) {
+                               bool private_scratch = false, uint32_t local_bytes = 0) {
     const auto& L = cert.listing;
     const auto& I = dec.info;
     const size_t n = L.size();
@@ -3735,7 +3854,12 @@ inline void verify_spill_frame(const Decoder& dec, VerificationCertificate& cert
         if (x.stack != 0) add("abi.stack", i, std::format("{}: push/pop outside the canonical prologue / epilogue", mn));
         if (x.rsp_reg) add("abi.spill_rsp", i, std::format("{}: rsp may only appear as a frame memory base in the body", mn));
         if (x.mem_rsp) {
-            if (x.is_lea) {
+            if (x.is_lea && local_bytes != 0 && !x.mem_index && x.disp >= 16 * int64_t(X) && x.disp < 16 * int64_t(X) + int64_t(local_bytes) &&
+                16 * int64_t(X) + int64_t(local_bytes) <= int64_t(frame)) {
+                // Phase 4.3: the base address of a local.buf inside this frame's local area (its uses are bounded by the
+                // IR bounds proofs; the hybrid verifier rejects storing or returning a frame address)
+                accessed = std::max(accessed, local_bytes);
+            } else if (x.is_lea) {
                 add("abi.spill_rsp", i, "lea from [rsp + disp] would leak a frame address");
             } else if (x.mem_index) {
                 add("abi.spill_scratch", i, std::format("{}: indexed [rsp + ...] access is not statically bounded", mn));
@@ -3945,6 +4069,7 @@ struct X64Policy {
     bool has_cap_gate = false;
     uint32_t cap_gate_offset = 0;
     RtPolicy rt;  // Phase 4.1A
+    uint32_t local_bytes = 0;  // Phase 4.3: local.buf area of a single-function (span-less) unit
 };
 
 // Phase 2.2: the frame policy of a @fn helper span. Every helper is verified as an automatic canonical
@@ -4218,9 +4343,9 @@ private:
                     v.slot = x.disp;
                     return v;
                 }
-            } else if (x.mem_base >= 0 && s.r[size_t(x.mem_base)].ctx && entry_ != nullptr && x.disp >= 8 && x.disp % 8 == 0 &&
-                       size_t(x.disp / 8 - 1) < entry_->arg_max.size()) {
-                return Val::range(0, entry_->arg_max[size_t(x.disp / 8 - 1)]);
+            } else if (x.mem_base >= 0 && s.r[size_t(x.mem_base)].ctx && entry_ != nullptr &&
+                       abi::ctx_arg_index(x.disp, entry_->arg_max.size()) >= 0) {  // Phase 4.3: arg[7..11] in the ctx extension
+                return Val::range(0, entry_->arg_max[size_t(abi::ctx_arg_index(x.disp, entry_->arg_max.size()))]);
             }
         }
         return x.access_bytes < 8 ? Val::range(0, (1ull << (8 * x.access_bytes)) - 1) : Val{};
@@ -4763,10 +4888,11 @@ inline VerificationCertificate verify_x64_single(std::span<const uint8_t> code, 
                 "final instruction must be ret (no fall-through out of the unit)");
         }
         if (pol.spill_frame) {
-            verify_spill_frame(dec, cert, targets, pol.spill_auto);
+            verify_spill_frame(dec, cert, targets, pol.spill_auto, pol.spill_auto ? pol.local_bytes : 0u);
+            cert.local_bytes = pol.spill_auto ? pol.local_bytes : 0u;
             if (pol.spill_auto) {
                 const uint32_t used = cert.scratch_bytes;
-                if (used > pol.max_scratch) {
+                if (used > pol.max_scratch + pol.local_bytes) {
                     add("abi.spill_scratch_exceeded", "@silicon: abi.spill_frame(auto)",
                         std::format("frame of {} B carries {} B of scratch (P={}, X={}), above max_scratch={}", cert.frame_bytes, used,
                                     std::popcount(cert.saved_gprs), std::popcount(cert.saved_xmms), pol.max_scratch));
@@ -4932,10 +5058,10 @@ inline VerificationCertificate verify_x64_multi(std::span<const uint8_t> code, c
                      std::format("final instruction of function '{}' must be ret (no fall-through)", sp.name));
             }
             if (sp.has_spill_frame) {
-                verify_spill_frame(dec, fc, targets, sp.spill_auto);
+                verify_spill_frame(dec, fc, targets, sp.spill_auto, sp.spill_auto ? sp.local_bytes : 0u);
                 if (sp.spill_auto) {
                     const uint32_t used = fc.scratch_bytes;
-                    if (used > sp.max_scratch) {
+                    if (used > sp.max_scratch + sp.local_bytes) {
                         fadd("abi.spill_scratch_exceeded", at(sp.offset),
                              std::format("function '{}': frame of {} B carries {} B of scratch, above max_scratch={}", sp.name,
                                          fc.frame_bytes, used, sp.max_scratch));
@@ -5078,10 +5204,25 @@ inline VerificationCertificate verify_x64_multi(std::span<const uint8_t> code, c
             add("abi.call_depth_exceeded", "call graph",
                 std::format("worst-case call depth {} exceeds abi.call_graph(max_depth={})", depth[0], pol.max_depth));
         }
-        const uint64_t limit = pol.call_graph ? std::min<uint64_t>(pol.max_stack_bytes, kCallGraphMaxStack) : kCallGraphMaxStack;
+        // Phase 4.3: the local.buf bytes along the deepest chain are added to the declared bounds (<= 16384 B in total)
+        std::vector<uint64_t> lreach(n, 0);
+        for (size_t i = n; i-- > 0;) {
+            std::vector<char> seen(n, 0);
+            auto lr = [&](auto&& self, size_t k) -> uint64_t {
+                if (seen[k]) return lreach[k];
+                seen[k] = 1;
+                uint64_t m = 0;
+                for (size_t j : fns[k].callees) m = std::max(m, self(self, j));
+                return lreach[k] = uint64_t(spans[k].local_bytes) + m;
+            };
+            lr(lr, i);
+        }
+        uint64_t limit = pol.call_graph ? std::min<uint64_t>(pol.max_stack_bytes, kCallGraphMaxStack) : kCallGraphMaxStack;
+        if (lreach[0] != 0) limit = std::min<uint64_t>(limit + lreach[0], kCallGraphMaxStackLocal);
         if (stack[0] > limit) {
             add("abi.stack_bound_exceeded", "call graph",
-                std::format("worst-case stack of {} B exceeds the bound of {} B (max_stack_bytes, one 4 KiB guard page)", stack[0], limit));
+                std::format("worst-case stack of {} B exceeds the bound of {} B (max_stack_bytes{}, one 4 KiB guard page per frame)", stack[0],
+                            limit, lreach[0] != 0 ? std::format(" + {} B of local.buf", lreach[0]) : std::string()));
         }
         // Phase 2.2 @fn proof.stack_bound(B): transitive worst-case stack of each helper (see X64Policy).
         const size_t nb = gate ? n - 1 : n;  // the gate carries no proof.stack_bound (its 40 B frame is fixed)
@@ -5091,7 +5232,10 @@ inline VerificationCertificate verify_x64_multi(std::span<const uint8_t> code, c
                             pol.fn_stack_bounds.size(), nb));
         } else if (!pol.fn_stack_bounds.empty()) {
             for (size_t i = 0; i < nb; ++i) {
-                if (stack[i] > pol.fn_stack_bounds[i]) {
+                const uint64_t fb = lreach[i] != 0 && pol.fn_stack_bounds[i] != UINT32_MAX
+                                        ? std::min<uint64_t>(uint64_t(pol.fn_stack_bounds[i]) + lreach[i], kCallGraphMaxStackLocal)
+                                        : uint64_t(pol.fn_stack_bounds[i]);
+                if (stack[i] > fb) {
                     add("abi.fn_stack_bound_exceeded", std::format("@fn {}", spans[i].name),
                         std::format("function '{}' needs {} B of stack below its return address (frame {} B + {} pushes + "
                                     "deepest callee chain), above its proof.stack_bound({})",
@@ -5155,6 +5299,7 @@ inline X64Policy x64_policy(const IrContract& ct, const UnitIR* ir = nullptr) {
     p.call_graph = ct.has_call_graph;
     p.max_functions = kMaxUnitFunctionSpans;
     p.granted_caps = ct.granted_caps;
+    p.local_bytes = ct.local_bytes;  // Phase 4.3
     if (ct.has_call_graph) {
         p.max_depth = ct.call_max_depth;
         p.max_stack_bytes = ct.call_max_stack_bytes;
@@ -5216,10 +5361,11 @@ inline std::optional<std::vector<FunctionSpan>> derive_module_spans(const IrCont
     if (bounds.size() != 1 + ct.fns.size() || uint64_t(bounds.back().first) + bounds.back().second != code.size()) return std::nullopt;
     std::vector<FunctionSpan> spans;
     spans.push_back(FunctionSpan{ct.unit, 0, bounds[0].second, ct.has_spill_frame, ct.spill_auto,
-                                 ct.spill_auto ? ct.spill_max_scratch : ct.spill_scratch_bytes, ct.spill_save_gprs, ct.spill_save_xmms});
+                                 ct.spill_auto ? ct.spill_max_scratch : ct.spill_scratch_bytes, ct.spill_save_gprs, ct.spill_save_xmms,
+                                 ct.spill_auto ? ct.local_bytes : 0u});
     for (size_t i = 0; i < ct.fns.size(); ++i) {
         spans.push_back(FunctionSpan{ct.fns[i].name, bounds[i + 1].first, bounds[i + 1].second, true, true,
-                                     fn_span_max_scratch(ct.fns[i].stack_bound), 0, 0});
+                                     fn_span_max_scratch(ct.fns[i].stack_bound), 0, 0, ct.fns[i].local_bytes});
     }
     return spans;
 }
@@ -5252,6 +5398,7 @@ inline VerificationCertificate reverify_machine_code(std::span<const uint8_t> co
     pol.has_cap_gate = c.uses_cap_gate;
     pol.cap_gate_offset = c.cap_gate_offset;
     pol.rt = c.rt;  // Phase 4.1A: digest-bound requirements and argument bounds
+    pol.local_bytes = c.local_bytes;  // Phase 4.3
     return verify_x64(code, c.sha256_ir, pol, c.fn_spans);
 }
 
@@ -5311,10 +5458,15 @@ inline VerificationCertificate certify_unit(const UnitIR& ir, std::span<const ui
         }
         // Phase 2.2 module: the verified spans are exactly the entry unit + every @fn (in order), and the
         // entry span's frame policy is the IR's abi.spill_frame.
+        if (cert.fn_spans.empty() && cert.local_bytes != (ct.spill_auto ? ct.local_bytes : 0u)) {
+            cert.diagnostics.push_back(Diagnostic{"abi.spill_frame_mismatch", "@wave: local.buf",
+                                                  std::format("certificate local area {} B != IR local.buf area {} B", cert.local_bytes, ct.local_bytes)});
+        }
         if (!cert.fn_spans.empty()) {
             const FunctionSpan& e = cert.fn_spans.front();
             const bool policy_ok =
                 e.has_spill_frame == ct.has_spill_frame && e.spill_auto == ct.spill_auto &&
+                e.local_bytes == (ct.spill_auto ? ct.local_bytes : 0u) &&
                 (!ct.has_spill_frame || (ct.spill_auto ? e.max_scratch == ct.spill_max_scratch
                                                        : e.max_scratch == ct.spill_scratch_bytes && e.expected_gprs == ct.spill_save_gprs &&
                                                              e.expected_xmms == ct.spill_save_xmms));
@@ -5329,7 +5481,7 @@ inline VerificationCertificate certify_unit(const UnitIR& ir, std::span<const ui
                 // Phase 2.2: each helper is verified under the IR-derived helper policy (automatic frame,
                 // scratch bounded by its proof.stack_bound) -- never a weaker caller-chosen policy.
                 const FunctionSpan& h = cert.fn_spans[i + 1];
-                names_ok = h.name == ct.fns[i].name && h.has_spill_frame && h.spill_auto &&
+                names_ok = h.name == ct.fns[i].name && h.has_spill_frame && h.spill_auto && h.local_bytes == ct.fns[i].local_bytes &&
                            h.max_scratch == fn_span_max_scratch(ct.fns[i].stack_bound) && h.expected_gprs == 0 && h.expected_xmms == 0;
             }
             if (!names_ok) {

@@ -343,6 +343,10 @@ inline std::expected<Plan, std::string> make_plan(const EmitInput& in, bool exe 
     if (c.params.size() > abi::kKernelCtxMaxArgs) {
         return err("aot.too_many_params", "{} parameters (KernelCtx carries at most {})", c.params.size(), abi::kKernelCtxMaxArgs);
     }
+    if (exe && c.params.size() > abi::kKernelCtxCoreArgs) {  // Phase 4.3: the standalone .data KernelCtx has no extension tail
+        return err("aot.too_many_params", "{} parameters: a standalone executable entry carries at most {} (KernelCtx without the "
+                   "KernelCtxExt tail; 8..12 parameters are dll / so / FFI only)", c.params.size(), abi::kKernelCtxCoreArgs);
+    }
 
     P.sym = "jot_" + in.unit_name;
     P.body_sym = "__jot_body_" + in.unit_name;
@@ -581,8 +585,10 @@ struct TextImage {
 
 inline constexpr int32_t kCtxOff = 64;            // KernelCtx at [rsp + 64] (rsp 64-byte aligned)
 inline constexpr uint32_t kThunkFrame = 384;      // sub rsp, 384 ; and rsp, -64  =>  ctx end <= rbp
+inline constexpr uint32_t kThunkFrameExt = 448;   // Phase 4.3: 8..12 parameters -- the 384-byte KernelCtxExt
 static_assert(kCtxOff + sizeof(abi::KernelCtx) <= kThunkFrame);
-static_assert(sizeof(abi::KernelCtx) % 32 == 0);
+static_assert(kCtxOff + sizeof(abi::KernelCtxExt) <= kThunkFrameExt);
+static_assert(sizeof(abi::KernelCtx) % 32 == 0 && sizeof(abi::KernelCtxExt) % 32 == 0);
 
 struct X64 {
     Bytes& b;
@@ -684,8 +690,9 @@ inline TextImage build_text_x64(const Plan& P, std::span<const uint8_t> code, bo
     // prologue: 64-byte aligned frame
     b.raw({0x55});                                    // push rbp
     b.raw({0x48, 0x89, 0xE5});                        // mov rbp, rsp
+    const size_t ctx_bytes = abi::kernel_ctx_bytes(P.params.size());
     b.raw({0x48, 0x81, 0xEC});                        // sub rsp, imm32
-    b.u32(kThunkFrame);
+    b.u32(ctx_bytes > sizeof(abi::KernelCtx) ? kThunkFrameExt : kThunkFrame);
     b.raw({0x48, 0x83, 0xE4, 0xC0});                  // and rsp, -64
     // KernelCtx{} : 10 x 32-byte stores of a zero ymm that is neither an argument register nor a Win64 non-volatile
     if (sysv) {
@@ -693,7 +700,7 @@ inline TextImage build_text_x64(const Plan& P, std::span<const uint8_t> code, bo
     } else {
         b.raw({0xC5, 0xD8, 0x57, 0xE4});              // vxorps xmm4, xmm4, xmm4
     }
-    for (int32_t k = 0; k < int32_t(sizeof(abi::KernelCtx) / 32); ++k) {
+    for (int32_t k = 0; k < int32_t(ctx_bytes / 32); ++k) {
         b.raw({0xC5, uint8_t(sysv ? 0x7C : 0xFC), 0x29, uint8_t(sysv ? 0x84 : 0xA4), 0x24});  // vmovaps [rsp + d32], ymm8 | ymm4
         b.u32(uint32_t(kCtxOff + 32 * k));
     }
@@ -751,7 +758,7 @@ inline TextImage build_text_x64(const Plan& P, std::span<const uint8_t> code, bo
             x.load_rax_rbp(sdisp);
             x.rax_from(q.norm, RAX);
         }
-        x.store_rsp_rax(kCtxOff + abi::kCtxArgOffset + int32_t(8 * i));
+        x.store_rsp_rax(kCtxOff + abi::ctx_arg_offset(i));
     }
     // abi.reg_graph registers (unbound slots are zero, exactly like ffi_call_wave_generic)
     for (int r : {RCX, RDX, R8}) {
@@ -759,7 +766,7 @@ inline TextImage build_text_x64(const Plan& P, std::span<const uint8_t> code, bo
         for (size_t i = 0; i < P.params.size(); ++i) {
             if (P.params[i].in_gpr == r) bound = int(i);
         }
-        if (bound >= 0) x.load_reg_rsp(r, kCtxOff + abi::kCtxArgOffset + 8 * bound);
+        if (bound >= 0) x.load_reg_rsp(r, kCtxOff + abi::ctx_arg_offset(size_t(bound)));
         else x.xor_r32(r);
     }
     if (P.r9_rodata) {

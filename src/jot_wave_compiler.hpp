@@ -246,6 +246,15 @@ inline const char* ty_name(Ty t) {
     return "?";
 }
 
+// Phase 4.3: the internal @fn convention takes up to 12 parameters. The k-th GPR-class argument travels in
+// kFnArgGpr[k] (Win64 argument registers first, then r11 and the callee-saved registers, r10 stays reserved for the
+// hidden &KernelCtx of cap.* modules), the k-th f32 / f64 argument in xmm<k>. A callee-saved argument register is
+// written by the caller (whose frame saves it) and saved / restored by the callee's canonical prologue / epilogue
+// like any other non-volatile register it uses, so it is unchanged across the call -- no rsp-relative argument area,
+// no address of the frame ever escapes (the Minimal TCB's abi.spill_rsp discipline is untouched).
+inline constexpr size_t kFnMaxParams = 12;
+inline constexpr int kFnArgGpr[kFnMaxParams] = {x64::RCX, x64::RDX, x64::R8,  x64::R9,  x64::R11, x64::RSI,
+                                                x64::RDI, x64::RBX, x64::R12, x64::R13, x64::R14, x64::R15};
 inline constexpr Ty kAllTys[] = {Ty::U64,  Ty::F32, Ty::VF32, Ty::VU32, Ty::Mask,  Ty::Bool,  Ty::I8,    Ty::I16,   Ty::I32,  Ty::I64,
                                  Ty::U8,   Ty::U16, Ty::U32,  Ty::F64,  Ty::V4F64, Ty::V8I32, Ty::V4I64, Ty::V4U64, Ty::Mask4};
 
@@ -337,6 +346,12 @@ enum class Op : uint8_t {
     FExp,          // fexp.fast: kExpFast below, every step one IEEE operation or one exact i32 lane operation
     // Phase 4.1
     MaskLtF,       // mask.lt_f32(x, y): lane l = x_l < y_l (ordered: a NaN lane compares false)
+    // Phase 4.3
+    FRound,        // ffloor / fceil / ftrunc / fround: vround* with imm8 (uimm) 0x09 / 0x0A / 0x0B / 0x08
+    LocalBuf,      // local.buf<T, N>(): (re)zero the local area of region `region` (a hidden local WParam)
+    MulHi,         // imul.hi_u64 / imul.hi_i64 (kind 1: signed): the high 64 bits of the 128-bit product
+    Rot,           // bit.rol / bit.ror (kind 1: ror) of u64 / u32, the count taken modulo the width
+    MaskLtF64,     // mask.lt_f64(x, y): vcmppd LT_OQ (ordered: a NaN lane compares false)
 };
 
 // fexp.fast(x), bit for bit the same on every back end (max / min return their second operand when one side is NaN):
@@ -357,7 +372,11 @@ struct ExpFast {
 enum class DivK : uint8_t { UDiv, URem, SDiv, SRem };
 
 enum class CmpK : uint8_t { Eq, Ne, Lt, Le, Gt, Ge };
-enum class CastK : uint8_t { Zext, Sext, Trunc, I32F32, I64F64, I32F64, F32F64, F64F32, F32I32, F64I64, BitF32U32, BitU32F32, BitF64U64, BitU64F64 };
+enum class CastK : uint8_t {
+    Zext, Sext, Trunc, I32F32, I64F64, I32F64, F32F64, F64F32, F32I32, F64I64, BitF32U32, BitU32F32, BitF64U64, BitU64F64,
+    // Phase 4.3: unsigned conversions (exact / correctly rounded; saturating truncation) and lane-wise v<8,i32> <-> v<8,f32>
+    U64F64, U32F32, U64F32, U32F64, F64U64, F32U32, V8I32F32, V8F32I32,
+};
 
 struct Operand {
     enum class K : uint8_t { None, Val, Param, Imm } k = K::None;
@@ -431,6 +450,10 @@ struct WParam {
     int fp_reg = -1;         // @fn: f32 / f64 parameter arrives in xmm<fp_reg>
     std::string elem_text;   // region element type text (call.direct argument compatibility)
     std::string len_text;    // region length expression (call.direct length binding)
+    // Phase 4.3 local.buf<T, N>: a frame-resident region of the function (never an ABI parameter); its base is
+    // `lea r, [rsp + 16X + local_off]`, its local area bytes local_size (sizeof(T) * N rounded up to 32)
+    bool local = false;
+    uint32_t local_off = 0, local_size = 0;
 };
 
 // Signature of one @fn of a @module (call.direct type checking).
@@ -473,6 +496,7 @@ struct AbiSpec {
     bool call_graph = false;          // abi.call_graph(...) declared
     uint32_t call_max_depth = 0, call_max_stack = 0;  // abi.call_graph(max_depth = D, max_stack_bytes = S)
     uint16_t decl_gprs = 0, decl_vecs = 0;  // every register abi.reg_graph names (module-wide register file)
+    uint32_t local_bytes = 0;         // Phase 4.3: local.buf area at [rsp + 16X, rsp + 16X + local_bytes)
 };
 
 struct Program {
@@ -583,7 +607,7 @@ public:
         P.dsb_align = entry.dsb_align;
         P.granted_caps = entry.granted_caps;  // Phase 2.4: @cap.grant(...) is module-wide
         AbiSpec& A = P.abi;
-        A.text = std::format("@fn {}: internal convention (rcx, rdx, r8, r9 | xmm0..xmm3 -> rax | xmm0)", f.name);
+        A.text = std::format("@fn {}: internal convention (rcx, rdx, r8, r9, r11, rsi, rdi, rbx, r12..r15 | xmm0..xmm11 -> rax | xmm0)", f.name);
         A.decl_gprs = entry.abi.decl_gprs;
         A.decl_vecs = entry.abi.decl_vecs;
         A.spill = true;
@@ -594,8 +618,8 @@ public:
         A.vecs = A.decl_vecs;
         A.out_reg = f.void_ret ? -1 : 0;
         A.out_vec = !f.void_ret && is_fscalar(f.ret_ty);
-        static constexpr int kArgG[4] = {x64::RCX, x64::RDX, x64::R8, x64::R9};
         int ng = 0, nf = 0;
+        if (f.params.size() > kFnMaxParams) fail(std::format("@fn {}: {} parameters (at most {})", f.name, f.params.size(), kFnMaxParams));
         for (const FnSig::Param& fp : f.params) {
             WParam wp;
             wp.name = fp.name;
@@ -616,11 +640,11 @@ public:
                 wp.k = is_fscalar(fp.ty) ? WParam::K::Fp : WParam::K::Gpr;
             }
             if (wp.k == WParam::K::Fp) {
-                if (nf >= 4) fail(std::format("@fn {}: more than 4 f32 / f64 arguments (xmm0..xmm3)", f.name));
+                if (nf >= int(kFnMaxParams)) fail(std::format("@fn {}: more than {} f32 / f64 arguments (xmm0..xmm11)", f.name, kFnMaxParams));
                 wp.fp_reg = nf++;
             } else {
-                if (ng >= 4) fail(std::format("@fn {}: more than 4 GPR arguments (rcx, rdx, r8, r9)", f.name));
-                wp.in_reg = kArgG[ng++];
+                if (ng >= int(kFnMaxParams)) fail(std::format("@fn {}: more than {} GPR arguments", f.name, kFnMaxParams));
+                wp.in_reg = kFnArgGpr[size_t(ng++)];
             }
             if (P.param_index(wp.name) >= 0) fail(std::format("@fn {}: duplicate parameter '{}'", f.name, wp.name));
             P.params.push_back(std::move(wp));
@@ -767,7 +791,7 @@ private:
             if (P.param_index(wp.name) >= 0) fail(std::format("duplicate parameter '{}'", wp.name));
             P.params.push_back(std::move(wp));
         }
-        if (P.params.size() > abi::kKernelCtxMaxArgs) fail("more than 7 parameters do not fit the KernelCtx");
+        if (P.params.size() > abi::kKernelCtxMaxArgs) fail("more than 12 parameters do not fit the KernelCtx (+ KernelCtxExt)");
         for (WParam& wp : P.params) {
             if (!wp.is_index) continue;
             const std::string_view t = wp.type_text;
@@ -1083,15 +1107,78 @@ private:
         return *r.elem;
     }
 
-    const StructField& struct_field(const WParam& r, std::string_view f, std::string_view op) const {
-        if (!r.sdecl) fail(std::format("{}: region '{}' is not a region of a @type struct", op, r.name));
-        for (const StructField& x : r.sdecl->fields) {
-            if (x.name == trim(f)) {
-                if (!parse_scalar(x.type_name)) fail(std::format("{}: field '{}' is a nested @type (load its scalar fields)", op, x.name));
-                return x;
+    // Phase 4.3: %name:local_mut<T, N> = local.buf<T, N>() -- a hidden region parameter living in the frame
+    void parse_local_buf(int id, std::string_view name, std::string_view ty, std::string_view rhs) {
+        auto squash = [](std::string_view x) {
+            std::string o;
+            for (char ch : x) {
+                if (ch != ' ') o.push_back(ch);
             }
+            return o;
+        };
+        const std::string lt = squash(ty), rt = squash(rhs);
+        if (!lt.starts_with("local_mut<") || !rt.ends_with(">()") || lt.substr(9) != rt.substr(9, rt.size() - 11)) {
+            fail(std::format("'{} = {}': expected %name:local_mut<T, N> = local.buf<T, N>()", name, rhs));
         }
-        fail(std::format("{}: struct {} has no field '{}'", op, r.sdecl->name, f));
+        if (name.size() < 2 || name[0] != '%' || !is_ident(name.substr(1))) fail(std::format("bad local.buf name '{}'", name));
+        if (P.param_index(name) >= 0 || names_.count(std::string(name))) fail(std::format("'{}' is declared twice", name));
+        const auto targs = split_top(std::string_view(lt).substr(10, lt.size() - 11), true);
+        if (targs.size() != 2) fail(std::format("local.buf: expected <T, N> in '{}'", ty));
+        const auto n = parse_int(targs[1]);
+        WParam wp;
+        wp.name = std::string(name);
+        wp.k = WParam::K::Region;
+        wp.mut = true;
+        wp.local = true;
+        if (targs[0].starts_with("index<") || targs[0].starts_with("csr_ptr<") || parse_vec(targs[0])) {
+            fail(std::format("local.buf<{}, ..>: T must be a scalar or a declared @type", targs[0]));
+        }
+        region_elem(wp, targs[0]);
+        if (!n || *n < 1 || uint64_t(*n) * wp.es > kLocalBufMaxBytes) {
+            fail(std::format("local.buf<{}, {}>: 1 <= N and sizeof(T) * N <= {} B", targs[0], targs[1], kLocalBufMaxBytes));
+        }
+        wp.type_text = std::format("region_mut<{}, {}>", targs[0], *n);
+        wp.elem_text = targs[0];
+        wp.len_text = std::to_string(*n);
+        wp.aligned32 = false;  // rsp + 16X + off: 16-byte aligned (canonical frame), 32 never claimed
+        wp.local_off = P.abi.local_bytes;
+        wp.local_size = uint32_t((uint64_t(*n) * wp.es + 31) / 32 * 32);
+        wp.req_align = 16;
+        P.abi.local_bytes += wp.local_size;
+        wp.slot = -1;
+        const int pi = int(P.params.size());
+        P.params.push_back(std::move(wp));
+        SStmt& s = P.stmts[size_t(id)];
+        s.op = Op::LocalBuf;
+        s.region = pi;
+        P.params[size_t(pi)].used = true;
+        s.obligation = std::format("local.buf {}: {} B zeroed in the frame's local area at [rsp + 16X + {}]", name,
+                                   P.params[size_t(pi)].local_size, P.params[size_t(pi)].local_off);
+    }
+
+    // Phase 4.3: a scalar addressed by a field path (nested struct fields `a.b`, literal array elements `a[2]`)
+    StructField struct_field(const WParam& r, std::string_view f, std::string_view op) const {
+        if (!r.sdecl) fail(std::format("{}: region '{}' is not a region of a @type struct", op, r.name));
+        std::string why;
+        const auto ref = P.types.resolve_field_path(*r.sdecl, trim(f), &why);
+        if (!ref) fail(std::format("{}: {}", op, why));
+        if (!parse_scalar(ref->type_name)) {
+            fail(std::format("{}: field path '{}' names a {} (load / store its scalar fields or elements)", op, trim(f), ref->type_name));
+        }
+        StructField x;
+        x.name = std::string(trim(f));
+        x.type_name = ref->type_name;
+        x.offset = ref->offset;
+        return x;
+    }
+    // struct.load_elem / struct.store_elem: the element path `path[k]` of an array<Elem,K> field (k a literal 0..K-1)
+    static std::string elem_path(std::string_view path, std::string_view k, std::string_view op) {
+        const std::string_view kt = trim(k);
+        if (kt.empty() || kt.size() > 4 || !std::all_of(kt.begin(), kt.end(), [](char c) { return c >= '0' && c <= '9'; })) {
+            fail(std::format("{}: the element index '{}' must be a literal 0..K-1 (a data-dependent index into an array field is "
+                             "not supported: unroll the loop or use a separate region)", op, kt));
+        }
+        return std::format("{}[{}]", trim(path), kt);
     }
 
     const EnumVariant& enum_variant(const WParam& r, std::string_view v, std::string_view op) const {
@@ -1589,7 +1676,7 @@ private:
         }
         if (h.starts_with("store.vec<8>(") || h.starts_with("store.vec<4>(") || h.starts_with("store.vec_nt<8>(") || h.starts_with("store.masked<8>(") ||
             h.starts_with("store.masked<4>(") || h.starts_with("store.scalar(") || h.starts_with("store.scalar<") ||
-            h.starts_with("struct.store_field(") || h.starts_with("enum.store(")) {
+            h.starts_with("struct.store_field(") || h.starts_with("struct.store_elem(") || h.starts_with("enum.store(")) {
             auto c = split_call(h, false);
             if (!c) fail(std::format("malformed '{}'", h));
             const std::string& nm = c->first;
@@ -1649,7 +1736,12 @@ private:
                 }
                 s.scalar_ty = et;
                 s.args.push_back(typed(a[2], et, nm));
-            } else if (nm == "struct.store_field") {
+            } else if (nm == "struct.store_field" || nm == "struct.store_elem") {
+                if (nm == "struct.store_elem") {  // struct.store_elem(R, %i, path, k, %v) == struct.store_field(R, %i, path[k], %v)
+                    expect_args(a, 5, nm);
+                    a[2] = elem_path(a[2], a[3], nm);
+                    a.erase(a.begin() + 3);
+                }
                 expect_args(a, 4, nm);
                 s.op = Op::StoreScalar;
                 s.region = region(a[0]);
@@ -1691,6 +1783,10 @@ private:
         const std::string_view lhs = h.substr(0, eq);
         const size_t colon = lhs.find(':');
         if (colon == std::string_view::npos) fail(std::format("'{}': SSA definitions need a type (%name:type)", lhs));
+        if (h.substr(eq + 3).starts_with("local.buf<")) {
+            parse_local_buf(id, lhs.substr(0, colon), lhs.substr(colon + 1), h.substr(eq + 3));
+            return;
+        }
         const auto ty = parse_ty(lhs.substr(colon + 1));
         if (!ty) fail(std::format("unknown type '{}'", lhs.substr(colon + 1)));
         auto c = split_call(h.substr(eq + 3), false);
@@ -1801,7 +1897,10 @@ private:
             s.obligation = P.size_text;
         } else if (op == "iadd" || op == "isub" || op == "imul") {
             expect_args(a, 2, op);
-            if (!is_int(*ty) && *ty != Ty::VU32 && *ty != Ty::V8I32) fail(std::format("{} is an integer scalar / v<8,i32> / v<8,u32> op", op));
+            const bool q4 = (*ty == Ty::V4I64 || *ty == Ty::V4U64) && op != "imul";  // Phase 4.3: vpaddq / vpsubq
+            if (!is_int(*ty) && *ty != Ty::VU32 && *ty != Ty::V8I32 && !q4) {
+                fail(std::format("{} is an integer scalar / v<8,i32> / v<8,u32> op (iadd / isub also v<4,i64> / v<4,u64>)", op));
+            }
             s.op = op == "iadd" ? Op::IAdd : op == "isub" ? Op::ISub : Op::IMul;
             two(*ty);
             s.obligation = P.size_text;
@@ -1836,6 +1935,36 @@ private:
             }
             s.args.push_back(k);
             s.obligation = P.size_text;
+        } else if (op == "bit.rol" || op == "bit.ror") {  // Phase 4.3: rotates of u64 / u32, the count masked to 6 / 5 bits
+            expect_args(a, 2, op);
+            if (*ty != Ty::U64 && *ty != Ty::U32) fail(std::format("{} is defined on u64 / u32 (declared {})", op, ty_name(*ty)));
+            s.op = Op::Rot;
+            s.kind = uint8_t(op == "bit.ror" ? 1 : 0);
+            s.args.push_back(typed(a[0], *ty, op));
+            Operand k = operand(a[1]);
+            if (k.k == Operand::K::Imm) {
+                if (k.imm < 0) fail(std::format("{}: negative rotate count {}", op, k.imm));
+                k.imm &= int64_t(int_bits(*ty) - 1);
+            } else if (!is_unsigned(operand_ty(k))) {
+                fail(std::format("{}: the rotate count must be an unsigned integer (taken modulo {})", op, int_bits(*ty)));
+            }
+            s.args.push_back(k);
+            s.obligation = "exact: rotate of the w-bit pattern, count mod w";
+        } else if (op == "imul.hi_u64" || op == "imul.hi_i64") {  // Phase 4.3: mul / imul r64 -> rdx
+            expect_args(a, 2, op);
+            const bool sg = op == "imul.hi_i64";
+            result(sg ? Ty::I64 : Ty::U64);
+            s.op = Op::MulHi;
+            s.kind = uint8_t(sg ? 1 : 0);
+            two(*ty);
+            s.obligation = sg ? "exact: floor(a * b / 2^64), signed 128-bit product" : "exact: floor(a * b / 2^64), unsigned 128-bit product";
+        } else if (op == "ffloor" || op == "fceil" || op == "ftrunc" || op == "fround") {  // Phase 4.3: vround*
+            expect_args(a, 1, op);
+            if (!is_float(*ty)) fail(std::format("{} is f32 / f64 / v<8,f32> / v<4,f64>", op));
+            s.op = Op::FRound;
+            s.uimm = op == "fround" ? 0x08 : op == "ffloor" ? 0x09 : op == "fceil" ? 0x0A : 0x0B;
+            s.args.push_back(typed(a[0], *ty, op));
+            s.obligation = "exact: IEEE-754 roundToIntegral (nearest-even / floor / ceil / trunc), no exception";
         } else if (op == "bit.popcnt" || op == "bit.ctz" || op == "bit.clz" || op == "bit.bswap") {
             expect_args(a, 1, op);
             if (!is_int(*ty)) fail(std::format("{} is an integer scalar op", op));
@@ -1875,7 +2004,7 @@ private:
             if (!is_float(*ty)) fail(std::format("{} is f32 / f64 / v<8,f32> / v<4,f64>", op));
             s.op = op == "fsqrt" ? Op::FSqrt : op == "fabs" ? Op::FAbs : Op::FNeg;
             s.args.push_back(typed(a[0], *ty, op));
-        } else if (op == "select") {
+        } else if (op == "select" || op == "select.vec") {  // Phase 4.3: select.vec spells the same operation
             expect_args(a, 3, op);
             if (*ty != Ty::VF32 && *ty != Ty::V4F64 && *ty != Ty::VU32 && *ty != Ty::V8I32) result(Ty::VF32);
             s.op = Op::Select;
@@ -1907,6 +2036,13 @@ private:
             s.args.push_back(typed(a[0], Ty::VF32, op));
             s.args.push_back(typed(a[1], Ty::VF32, op));
             s.obligation = "exact: lane l = x_l < y_l, ordered (NaN compares false)";
+        } else if (op == "mask.lt_f64") {  // Phase 4.3: vcmppd LT_OQ
+            expect_args(a, 2, op);
+            result(Ty::Mask4);
+            s.op = Op::MaskLtF64;
+            s.args.push_back(typed(a[0], Ty::V4F64, op));
+            s.args.push_back(typed(a[1], Ty::V4F64, op));
+            s.obligation = "exact: lane l = x_l < y_l, ordered (NaN compares false)";
         } else if (op == "mask.all_true<8>" || op == "mask.all_true<4>") {
             expect_args(a, 0, op);
             result(op == "mask.all_true<8>" ? Ty::Mask : Ty::Mask4);
@@ -1923,10 +2059,11 @@ private:
                            P.first_ensures;
         } else if (op == "reduce.max") {
             expect_args(a, 1, op);
-            result(Ty::F32);
+            if (*ty != Ty::F64) result(Ty::F32);
             s.op = Op::ReduceMax;
-            s.args.push_back(typed(a[0], Ty::VF32, op));
-            s.obligation = "exact: reduce.max tree fmax(fmax(m0, m2), fmax(m1, m3)), m_l = fmax(v_l, v_(l+4))";
+            s.args.push_back(typed(a[0], *ty == Ty::F64 ? Ty::V4F64 : Ty::VF32, op));
+            s.obligation = *ty == Ty::F64 ? "exact: reduce.max tree fmax(fmax(v0, v2), fmax(v1, v3))"
+                                          : "exact: reduce.max tree fmax(fmax(m0, m2), fmax(m1, m3)), m_l = fmax(v_l, v_(l+4))";
         } else if (op == "fexp.fast") {
             expect_args(a, 1, op);
             if (*ty != Ty::F32) result(Ty::VF32);
@@ -2027,7 +2164,12 @@ private:
             const WParam& ir = P.params[size_t(d->region)];
             s.obligation = std::format("req proof.sealed({}); {}:{} => every lane < len({}) (SealedCsrMatrix)", ir.name, ir.name,
                                        ir.type_text, a[0]);
-        } else if (op == "struct.load_field") {
+        } else if (op == "struct.load_field" || op == "struct.load_elem") {
+            if (op == "struct.load_elem") {  // struct.load_elem(R, %i, path, k) == struct.load_field(R, %i, path[k])
+                expect_args(a, 4, op);
+                a[2] = elem_path(a[2], a[3], op);
+                a.pop_back();
+            }
             expect_args(a, 3, op);
             s.op = Op::LoadScalar;
             s.region = region(a[0]);
@@ -2114,6 +2256,13 @@ private:
                 {"cast.f64_to_i64_trunc", CastK::F64I64, Ty::F64, Ty::I64}, {"bitcast.f32_u32", CastK::BitF32U32, Ty::F32, Ty::U32},
                 {"bitcast.u32_f32", CastK::BitU32F32, Ty::U32, Ty::F32},    {"bitcast.f64_u64", CastK::BitF64U64, Ty::F64, Ty::U64},
                 {"bitcast.u64_f64", CastK::BitU64F64, Ty::U64, Ty::F64},
+                // Phase 4.3
+                {"cast.u64_to_f64", CastK::U64F64, Ty::U64, Ty::F64},       {"cast.u32_to_f32", CastK::U32F32, Ty::U32, Ty::F32},
+                {"cast.u64_to_f32", CastK::U64F32, Ty::U64, Ty::F32},       {"cast.u32_to_f64", CastK::U32F64, Ty::U32, Ty::F64},
+                {"cast.f64_to_u64_trunc", CastK::F64U64, Ty::F64, Ty::U64}, {"cast.f32_to_u32_trunc", CastK::F32U32, Ty::F32, Ty::U32},
+                {"cast.bitcast_f32_to_u32", CastK::BitF32U32, Ty::F32, Ty::U32}, {"cast.bitcast_u32_to_f32", CastK::BitU32F32, Ty::U32, Ty::F32},
+                {"cast.bitcast_f64_to_u64", CastK::BitF64U64, Ty::F64, Ty::U64}, {"cast.bitcast_u64_to_f64", CastK::BitU64F64, Ty::U64, Ty::F64},
+                {"cast.v8i32_to_v8f32", CastK::V8I32F32, Ty::V8I32, Ty::VF32}, {"cast.v8f32_to_v8i32_trunc", CastK::V8F32I32, Ty::VF32, Ty::V8I32},
             };
             const C* cv = nullptr;
             for (const C& x : kCasts) {
@@ -2437,6 +2586,11 @@ enum class MOp : uint8_t {
     // Phase S2
     ConstLoad,   // Asm::const_load: def (early clobber) <- u0 < imm ? T const_pool[off + u0 * sub] : 0; u1: &KernelCtx ;
                  // m.disp: off ; sub: element bytes
+    // Phase 4.3
+    VRound,      // vround{ss,sd,ps,pd} def, u0, u0, sub (imm8 0x08..0x0B); l: packed (VEX.L), dbl
+    MulHi,       // mul / imul u1 (one operand): u0 fixed rax, def fixed rdx (high half), defs_extra: rax (low half); sub: signed
+    LocalLea,    // def = rsp + 16*X + imm: the base of a local.buf (its local-area offset imm)
+    LocalStore,  // [rsp + 16*X + imm] <- ymm u0 (vmovups, 32 B): local.buf zero initialization
 };
 
 enum class ExtK : uint8_t { ZX8, SX8, ZX16, SX16, ZX32, SX32, Q64 };
@@ -2562,7 +2716,14 @@ public:
         for (size_t i = 0; i < P.params.size(); ++i) {
             const WParam& wp = P.params[i];
             if (!wp.used) continue;
-            const int32_t off = abi::kCtxArgOffset + 8 * wp.slot;
+            if (wp.local) {  // Phase 4.3: lea r, [rsp + 16X + off] (the TCB admits it only inside the local area)
+                cur_prov_ = add_prov(std::format("local.buf {} : {}", wp.name, wp.type_text), "abi.spill_frame(auto): frame local area");
+                const int v = new_vreg(false);
+                emit(MInst{.op = MOp::LocalLea, .def = v, .imm = int64_t(wp.local_off)});
+                param_vreg_[i] = v;
+                continue;
+            }
+            const int32_t off = abi::ctx_arg_offset(size_t(wp.slot));
             cur_prov_ = add_prov(std::format("param {} : {}", wp.name, wp.type_text),
                                  fparam[i] >= 0 ? P.abi.text : std::format("abi.reg_graph ctx: immutable KernelCtx.arg[{}]", wp.slot));
             if (fparam[i] >= 0) {
@@ -2689,7 +2850,8 @@ private:
     static bool writes_region(const MInst& m) {
         switch (m.op) {
             case MOp::StoreQ: case MOp::StoreD: case MOp::StoreInt: case MOp::VStore: case MOp::VStoreSS: case MOp::VStoreSD:
-            case MOp::VStorePD: case MOp::VStoreNT: case MOp::VMaskStore: case MOp::VMaskStorePD: case MOp::Call: case MOp::CapCall: return true;
+            case MOp::VStorePD: case MOp::VStoreNT: case MOp::VMaskStore: case MOp::VMaskStorePD: case MOp::Call: case MOp::CapCall:
+            case MOp::LocalStore: return true;
             default: return false;
         }
     }
@@ -3193,7 +3355,7 @@ private:
         if (o.k != Operand::K::Param || ctx < 0) return false;
         const WParam& wp = P.params[size_t(o.id)];
         if (wp.k != WParam::K::Fp) return false;
-        m = MMem{ctx, -1, 1, abi::kCtxArgOffset + 8 * wp.slot};
+        m = MMem{ctx, -1, 1, abi::ctx_arg_offset(size_t(wp.slot))};
         return true;
     }
 
@@ -3374,6 +3536,33 @@ private:
         m.u[1] = b;
         emit(std::move(m));
         return d;
+    }
+    // Phase 4.3: exact split u64 -> binary64: f64(x >> 32) * 2^32 (exact) + f64(x mod 2^32) (exact): one correct rounding.
+    int u64_to_f64(int x) {
+        const int hi = mov_from(x);
+        shr(hi, 32);
+        const int lo = new_vreg(false);
+        ext(lo, ExtK::ZX32, x);
+        auto cvt = [&](int g) {
+            const int d = new_vreg(true);
+            MInst m{.op = MOp::VCvtSI, .def = d, .sub = 1, .l = true};
+            m.u[0] = g;
+            emit(std::move(m));
+            return d;
+        };
+        const int fh = cvt(hi), fl = cvt(lo);
+        const int c32 = vmov_from_gpr(mov_imm(int64_t(0x41F0000000000000ll)), true);
+        const int p = new_vreg(true);
+        MInst mu{.op = MOp::VBinSS, .def = p, .sub = 0x59, .l = false, .dbl = true};
+        mu.u[0] = fh;
+        mu.u[1] = c32;
+        emit(std::move(mu));
+        const int r = new_vreg(true);
+        MInst ad{.op = MOp::VBinSS, .def = r, .sub = 0x58, .l = false, .dbl = true};
+        ad.u[0] = p;
+        ad.u[1] = fl;
+        emit(std::move(ad));
+        return r;
     }
     int vmov_from_gpr(int g, bool q) {
         const int x = new_vreg(true);
@@ -3565,7 +3754,7 @@ private:
                     bc.u[0] = vmov_from_gpr(gpr_of(s.args[0]), false);
                     emit(std::move(bc));
                 } else if (s.args[0].k == Operand::K::Param && ctx >= 0) {
-                    const int32_t off = abi::kCtxArgOffset + 8 * P.params[size_t(s.args[0].id)].slot;
+                    const int32_t off = abi::ctx_arg_offset(size_t(P.params[size_t(s.args[0].id)].slot));
                     if (ctx < 0) fail("splat of a parameter needs a KernelCtx");
                     const bool d = dty == Ty::V4F64;
                     MInst m{.op = d ? MOp::VBcastMemSD : MOp::VBcastMem, .def = y};
@@ -3605,7 +3794,8 @@ private:
             case Op::IAdd:
             case Op::ISub: {
                 if (vec_class(dty)) {
-                    def_g(vpint(1, s.op == Op::IAdd ? 0xFE : 0xFA, vec_of(s.args[0]), vec_of(s.args[1])));
+                    const bool q = dty == Ty::V4I64 || dty == Ty::V4U64;  // Phase 4.3: vpaddq / vpsubq
+                    def_g(vpint(1, s.op == Op::IAdd ? (q ? 0xD4 : 0xFE) : (q ? 0xFB : 0xFA), vec_of(s.args[0]), vec_of(s.args[1])));
                     return;
                 }
                 def_g(add_sub(s.op == Op::IAdd, s.args[0], s.args[1], dty));
@@ -4104,13 +4294,59 @@ private:
                 def_g(mk);
                 return;
             }
-            case Op::MaskLtF: {
+            case Op::MaskLtF:
+            case Op::MaskLtF64: {
                 const int d = new_vreg(true);
-                MInst m{.op = MOp::VCmpPS, .def = d, .imm = 0x11};
+                MInst m{.op = MOp::VCmpPS, .def = d, .imm = 0x11, .dbl = s.op == Op::MaskLtF64};
                 m.u[0] = vec_of(s.args[0]);
                 m.u[1] = vec_of(s.args[1]);
                 emit(std::move(m));
                 def_g(d);
+                return;
+            }
+            // ---- Phase 4.3 ----------------------------------------------------------------------
+            case Op::FRound: {
+                const int d = new_vreg(true);
+                MInst m{.op = MOp::VRound, .def = d, .sub = uint8_t(s.uimm), .l = is_fvec(dty), .dbl = is_dbl(dty)};
+                m.u[0] = vec_of(s.args[0]);
+                emit(std::move(m));
+                def_g(d);
+                return;
+            }
+            case Op::MulHi: {
+                // rax = a ; mul / imul b ; result = rdx (rax holds the low half, discarded)
+                const uint16_t kRaxRdx = uint16_t((1u << x64::RAX) | (1u << x64::RDX));
+                if ((P.abi.gprs & kRaxRdx) != kRaxRdx) fail("imul.hi_* writes rdx:rax: declare rax and rdx in abi.reg_graph");
+                const int ax = new_vreg(false);
+                vregs[size_t(ax)].fixed = x64::RAX;
+                copy_into(ax, gpr_of(s.args[0]));
+                const int b = gpr_copy(s.args[1]);
+                vregs[size_t(b)].forbid = kRaxRdx;
+                const int hi = new_vreg(false), lo = new_vreg(false);
+                vregs[size_t(hi)].fixed = x64::RDX;
+                vregs[size_t(lo)].fixed = x64::RAX;
+                MInst m{.op = MOp::MulHi, .def = hi, .sub = uint8_t(s.kind)};
+                m.u[0] = ax;
+                m.u[1] = b;
+                m.defs_extra.push_back(lo);
+                emit(std::move(m));
+                def_g(mov_from(hi));
+                return;
+            }
+            case Op::Rot: {
+                const bool w64 = int_bits(dty) == 64;
+                const uint8_t digit = uint8_t(s.kind == 1 ? 1 : 0);
+                const int t = gpr_copy(s.args[0]);
+                const Operand& k = s.args[1];
+                if (k.k == Operand::K::Imm) {
+                    if (k.imm != 0) emit(MInst{.op = MOp::ShiftI, .def = t, .rmw = true, .imm = k.imm, .sub = digit, .l = w64});
+                } else {
+                    const int cnt = rcx_count(k, 64);  // the hardware masks the count to 6 (r64) / 5 (r32) bits
+                    MInst m{.op = MOp::ShiftCL, .def = t, .rmw = true, .sub = digit, .l = w64};
+                    m.u[0] = cnt;
+                    emit(std::move(m));
+                }
+                def_g(t);
                 return;
             }
             case Op::MaskAllTrue: return;  // re-materialized at every use
@@ -4255,6 +4491,101 @@ private:
                     }
                     case CastK::BitU32F32:
                     case CastK::BitU64F64: def_g(vmov_from_gpr(gpr_of(s.args[0]), k == CastK::BitU64F64)); return;
+                    // ---- Phase 4.3 ----------------------------------------------------------------
+                    case CastK::U32F32:
+                    case CastK::U32F64: {  // a zero-extended u32 is a non-negative i64: one exact / correctly rounded vcvtsi2s{s,d} r64
+                        const int d = new_vreg(true);
+                        MInst m{.op = MOp::VCvtSI, .def = d, .sub = uint8_t(k == CastK::U32F32 ? 0 : 1), .l = true};
+                        m.u[0] = gpr_of(s.args[0]);
+                        emit(std::move(m));
+                        def_g(d);
+                        return;
+                    }
+                    case CastK::U64F64: def_g(u64_to_f64(gpr_of(s.args[0]))); return;
+                    case CastK::U64F32: {
+                        // round to odd at bit 11 for x >= 2^53 (the sticky bits of 0..10 into bit 11): the value is then exact in
+                        // binary64 and rounds to the same binary32 as x (one correct rounding, no double rounding)
+                        const int x = gpr_of(s.args[0]);
+                        const int st = mov_from(x);
+                        alu_i(4, st, 0x7FF);
+                        alu_i(0, st, 0x7FF);
+                        const int z = mov_from(x);
+                        alu_r(1, z, st);
+                        alu_i(4, z, -2048);
+                        const int sel = mov_from(x);
+                        const int big = mov_from(x);
+                        shr(big, 53);
+                        test(big);
+                        MInst cm{.op = MOp::Cmov, .def = sel, .rmw = true, .sub = uint8_t(Cond::NZ)};
+                        cm.u[0] = z;
+                        emit(std::move(cm));
+                        const int dd = u64_to_f64(sel);
+                        const int d = new_vreg(true);
+                        MInst m{.op = MOp::VCvtF, .def = d, .sub = 1};
+                        m.u[0] = dd;
+                        emit(std::move(m));
+                        def_g(d);
+                        return;
+                    }
+                    case CastK::F64U64:
+                    case CastK::F32U32: {
+                        // !(x >= 1) (NaN, negative, < 1) -> 0 ; x >= 2^64 / 2^32 -> all ones ; x >= 2^63 (f64) -> trunc(x - 2^63) + 2^63
+                        const bool dbl = k == CastK::F64U64;
+                        const int x = vec_of(s.args[0]);
+                        const int one = vmov_from_gpr(mov_imm(dbl ? int64_t(0x3FF0000000000000ll) : int64_t(0x3F800000)), dbl);
+                        const int top = vmov_from_gpr(mov_imm(dbl ? int64_t(0x43F0000000000000ll) : int64_t(0x4F800000)), dbl);
+                        const int ones = mov_imm(dbl ? -1 : int64_t(0xFFFFFFFFll));
+                        const int zero = mov_imm(0);
+                        const int t = new_vreg(false);
+                        {
+                            MInst m{.op = MOp::VCvtT, .def = t, .sub = uint8_t(dbl ? 1 : 0), .l = true};
+                            m.u[0] = x;
+                            emit(std::move(m));
+                        }
+                        auto ucom = [&](int a, int b) {
+                            MInst m{.op = MOp::Ucomis, .dbl = dbl};
+                            m.u[0] = a;
+                            m.u[1] = b;
+                            emit(std::move(m));
+                        };
+                        auto cmov = [&](Cond cc, int src) {
+                            MInst m{.op = MOp::Cmov, .def = t, .rmw = true, .sub = uint8_t(cc)};
+                            m.u[0] = src;
+                            emit(std::move(m));
+                        };
+                        if (dbl) {
+                            // x + (-2^63) is exact for x in [2^63, 2^64); trunc of it is in [0, 2^63), so + 2^63 sets bit 63 only
+                            const int c63 = vmov_from_gpr(mov_imm(int64_t(0x43E0000000000000ll)), true);
+                            const int m63 = vmov_from_gpr(mov_imm(int64_t(0xC3E0000000000000ull)), true);
+                            const int y = new_vreg(true);
+                            MInst sb{.op = MOp::VBinSS, .def = y, .sub = 0x58, .l = false, .dbl = true};
+                            sb.u[0] = x;
+                            sb.u[1] = m63;
+                            emit(std::move(sb));
+                            const int t2 = new_vreg(false);
+                            MInst cv{.op = MOp::VCvtT, .def = t2, .sub = 1, .l = true};
+                            cv.u[0] = y;
+                            emit(std::move(cv));
+                            alu_r(0, t2, mov_imm(INT64_MIN));
+                            ucom(x, c63);
+                            cmov(Cond::AE, t2);
+                        }
+                        ucom(x, top);
+                        cmov(Cond::AE, ones);
+                        ucom(x, one);
+                        cmov(Cond::B, zero);
+                        def_g(t);
+                        return;
+                    }
+                    case CastK::V8I32F32:
+                    case CastK::V8F32I32: {
+                        MInst m{.op = k == CastK::V8I32F32 ? MOp::VCvtDQ2PS : MOp::VCvtTPS2DQ, .def = new_vreg(true)};
+                        m.u[0] = vec_of(s.args[0]);
+                        const int d = m.def;
+                        emit(std::move(m));
+                        def_g(d);
+                        return;
+                    }
                 }
                 return;
             }
@@ -4281,6 +4612,17 @@ private:
                 return;
             }
             case Op::ReturnVoid: return;
+            case Op::LocalBuf: {  // deterministic zero initialization: vxorps + one vmovups per 32 bytes (no rep stos)
+                const WParam& wp = P.params[size_t(s.region)];
+                const int z = new_vreg(true);
+                emit(MInst{.op = MOp::VZero, .def = z});
+                for (uint32_t off = 0; off < wp.local_size; off += 32) {
+                    MInst m{.op = MOp::LocalStore, .imm = int64_t(wp.local_off + off)};
+                    m.u[0] = z;
+                    emit(std::move(m));
+                }
+                return;
+            }
             case Op::For: return;
             case Op::If:
             case Op::Switch:
@@ -4289,7 +4631,7 @@ private:
                 // Internal convention: k-th GPR-class argument in rcx, rdx, r8, r9; k-th f32 / f64 in xmm0..xmm3.
                 // All argument values are computed first, then copied into their fixed registers right before
                 // the call (each fixed register lives only up to the call).
-                static constexpr int kArgG[4] = {x64::RCX, x64::RDX, x64::R8, x64::R9};
+                static constexpr const int* kArgG = kFnArgGpr;
                 const FnSig& f = P.fns[size_t(s.callee - 1)];
                 std::vector<std::pair<int, int>> moves;  // (src vreg, fixed register)
                 int ng = 0, nf = 0;
@@ -5533,7 +5875,7 @@ private:
             case MOp::VSqrt: case MOp::VCvtSI: case MOp::VCvtF: case MOp::VCvtT: case MOp::VPInt: case MOp::SpillLoad:
             case MOp::VPBcastB: case MOp::VPCmpEqB: case MOp::VPMovMskB: case MOp::ConstLoad:
             case MOp::VPMovSxBW: case MOp::VPSllDI: case MOp::VCvtTPS2DQ: case MOp::VCvtDQ2PS: case MOp::VPShufD: case MOp::VExtractI:
-            case MOp::VCmpPS:
+            case MOp::VCmpPS: case MOp::VRound: case MOp::MulHi: case MOp::LocalLea:
                 return m.def >= 0;
             default: return false;
         }
@@ -6180,8 +6522,9 @@ private:
         if (A.spill_auto) {
             save_gprs = uint16_t(used_g & kSpillSavableGprs);
             save_xmms = uint16_t(used_v & kNonvolatileVecs);
-            scratch = slots;
+            scratch = A.local_bytes + slots;  // Phase 4.3: local area [16X, 16X + L), spill slots above it
         } else {
+            if (A.local_bytes != 0) fail("local.buf requires abi.spill_frame(auto, max_scratch=K)");
             save_gprs = A.save_gprs;
             save_xmms = A.save_xmms;
             scratch = A.max_scratch;
@@ -6741,6 +7084,8 @@ inline const char* vpint_name(uint8_t map, uint8_t opc) {
     if (map == 1) {
         switch (opc) {
             case 0xFE: return "vpaddd";
+            case 0xD4: return "vpaddq";
+            case 0xFB: return "vpsubq";
             case 0xF5: return "vpmaddwd";
             case 0xFA: return "vpsubd";
             case 0xDB: return "vpand";
@@ -6772,7 +7117,7 @@ inline void peephole(Lowerer& L, const Allocator& RA) {
         switch (m.op) {
             case MOp::Label: case MOp::Jmp: case MOp::Ret: case MOp::Entry: case MOp::Call: case MOp::CapCall: case MOp::DivGuard:
             case MOp::CmpRR: case MOp::CmpMem: case MOp::TestRR: case MOp::Ucomis: case MOp::Shr: case MOp::Neg:
-            case MOp::Imul: case MOp::ImulI: case MOp::ConstLoad: live = 0; break;
+            case MOp::Imul: case MOp::ImulI: case MOp::ConstLoad: case MOp::MulHi: live = 0; break;
             case MOp::Alu: case MOp::AluI: live = m.sub == 2 || m.sub == 3 ? 3u : 0u; break;
             case MOp::ShiftI:
                 if (m.imm != 0) live = 0;
@@ -6857,7 +7202,7 @@ inline void peephole(Lowerer& L, const Allocator& RA) {
         }
         Fact f;
         if ((m.op == MOp::LoadQ || m.op == MOp::VLoadSS || m.op == MOp::VLoadSD) && L.ctx >= 0 && m.m.base == L.ctx && m.m.index < 0 &&
-            m.m.disp >= abi::kCtxArgOffset && m.m.disp < abi::kCtxArgOffset + 8 * int32_t(abi::kKernelCtxMaxArgs)) {
+            abi::ctx_arg_index(m.m.disp, abi::kKernelCtxMaxArgs) >= 0) {
             f = Fact{0, int(m.op), m.m.disp, m.def};
         } else if (m.op == MOp::SpillLoad) {
             f = Fact{1, m.sub, m.imm, m.def};
@@ -6925,7 +7270,8 @@ inline void emit_function(CodeBuffer& b, const Program& P, Lowerer& L, const All
         return x;
     };
     auto rm = [&](const MInst& m, int ui) { return m.has_mem ? RM::m(M(m.m)) : RM::r(R(m.u[size_t(ui)])); };
-    const int32_t slot_base = 16 * std::popcount(RA.save_xmms);  // spill slots start above the xmm save area
+    const int32_t local_base = 16 * std::popcount(RA.save_xmms);                    // Phase 4.3: local.buf area
+    const int32_t slot_base = local_base + int32_t(P.abi.local_bytes);              // spill slots start above it
     std::map<int, size_t> loop_start;
     for (const MInst& m : L.code) {
         if (m.skip) continue;
@@ -7038,6 +7384,8 @@ inline void emit_function(CodeBuffer& b, const Program& P, Lowerer& L, const All
                 if (R(m.def) != R(m.u[0])) a.vmovaps_rr(R(m.def), R(m.u[0]), true);
                 break;
             case MOp::VZero: a.vxorps(R(m.def), R(m.def), R(m.def), false); break;
+            case MOp::LocalLea: a.lea_r64(R(m.def), Asm::rsp_mem(local_base + int32_t(m.imm))); break;
+            case MOp::LocalStore: a.vmovups_store_rsp(local_base + int32_t(m.imm), R(m.u[0])); break;
             case MOp::VOnes: a.vpcmpeqd_allones(R(m.def)); break;
             case MOp::VLoad: a.vmovups_load(R(m.def), M(m.m)); break;
             case MOp::VLoadDQ: a.vmovdqu_load(R(m.def), M(m.m)); break;
@@ -7051,7 +7399,16 @@ inline void emit_function(CodeBuffer& b, const Program& P, Lowerer& L, const All
             case MOp::VBcastReg: a.vbroadcastss_rr(R(m.def), R(m.u[0])); break;
             case MOp::VMovD: a.vmovd_from_gp32(R(m.def), R(m.u[0])); break;
             case MOp::VPBcastD: a.vpbroadcastd(R(m.def), R(m.u[0])); break;
-            case MOp::VCmpPS: a.vcmpps(R(m.def), R(m.u[0]), R(m.u[1]), uint8_t(m.imm)); break;
+            case MOp::VCmpPS:
+                if (m.dbl) a.vcmppd(R(m.def), R(m.u[0]), RM::r(R(m.u[1])), uint8_t(m.imm), true);
+                else a.vcmpps(R(m.def), R(m.u[0]), R(m.u[1]), uint8_t(m.imm));
+                break;
+            case MOp::VRound: a.vround(R(m.def), R(m.u[0]), RM::r(R(m.u[0])), m.sub, m.l, m.dbl, m.l); break;
+            case MOp::MulHi:
+                if (R(m.u[0]) != RAX || R(m.def) != RDX || R(m.defs_extra.front()) != RAX) fail("internal: imul.hi operands not in rdx:rax");
+                if (m.sub) a.imul1_r64(R(m.u[1]));
+                else a.mul_r64(R(m.u[1]));
+                break;
             case MOp::VPCmpGtD: a.vpcmpgtd(R(m.def), R(m.u[0]), rm(m, 1)); break;
             case MOp::VMaskLoad: a.vmaskmovps_load(R(m.def), R(m.u[0]), M(m.m)); break;
             case MOp::VPMaskLoad: a.vpmaskmovd_load(R(m.def), R(m.u[0]), M(m.m)); break;
@@ -7122,14 +7479,16 @@ inline void emit_function(CodeBuffer& b, const Program& P, Lowerer& L, const All
             case MOp::Bswap: a.bswap_r64(R(m.def)); break;
             case MOp::ShiftI: {
                 static constexpr const char* kSh[8] = {"rol", "ror", "rcl", "rcr", "shl", "shr", "sal", "sar"};
-                a.shift_ri64(m.sub, kSh[m.sub & 7], R(m.def), uint8_t(m.imm));
+                if (!m.l) a.shift_ri32(m.sub, kSh[m.sub & 7], R(m.def), uint8_t(m.imm));
+                else a.shift_ri64(m.sub, kSh[m.sub & 7], R(m.def), uint8_t(m.imm));
                 break;
             }
             case MOp::ShiftX: a.shift_x64(m.sub, R(m.def), R(m.u[0]), R(m.u[1])); break;
             case MOp::ShiftCL: {
                 static constexpr const char* kSh[8] = {"rol", "ror", "rcl", "rcr", "shl", "shr", "sal", "sar"};
                 if (R(m.u[0]) != RCX) fail("internal: variable shift count not in rcx");
-                a.shift_cl64(m.sub, kSh[m.sub & 7], R(m.def));
+                if (!m.l) a.shift_cl32(m.sub, kSh[m.sub & 7], R(m.def));
+                else a.shift_cl64(m.sub, kSh[m.sub & 7], R(m.def));
                 break;
             }
             case MOp::Imul: a.imul_rr64(R(m.def), R(m.u[0])); break;
@@ -7386,8 +7745,25 @@ inline std::expected<CompiledUnit, std::string> compile_wave_unit(const UnitIR& 
         for (size_t i = 0; i < progs.size(); ++i) {
             if (color[i] == 0) dfs(dfs, i);
         }
+        // Phase 4.3: local.buf bytes along the deepest chain are added to the declared bounds (the TCB's rule)
+        std::vector<uint64_t> lreach(progs.size(), 0);
+        std::vector<char> lseen(progs.size(), 0);
+        auto lr = [&](auto&& self, size_t i) -> uint64_t {
+            if (lseen[i]) return lreach[i];
+            lseen[i] = 1;
+            uint64_t m = 0;
+            for (int j : st[i].callees) m = std::max(m, self(self, size_t(j)));
+            return lreach[i] = uint64_t(progs[i]->abi.local_bytes) + m;
+        };
+        for (size_t i = 0; i < progs.size(); ++i) lr(lr, i);
+        std::vector<uint64_t> fn_limit(progs.size(), 0);
         for (size_t i = 1; i < progs.size(); ++i) {
-            if (st[i].stack_bytes > st[i].stack_bound) {
+            fn_limit[i] = lreach[i] != 0 ? std::min<uint64_t>(uint64_t(st[i].stack_bound) + lreach[i], kCallGraphMaxStackLocal) : st[i].stack_bound;
+        }
+        const uint32_t call_max_stack =
+            lreach[0] != 0 ? uint32_t(std::min<uint64_t>(uint64_t(E.abi.call_max_stack) + lreach[0], kCallGraphMaxStackLocal)) : E.abi.call_max_stack;
+        for (size_t i = 1; i < progs.size(); ++i) {
+            if (st[i].stack_bytes > fn_limit[i]) {
                 wave::fail(std::format("@fn {}: needs {} B of stack below its return address (frame {} B + {} pushes + deepest callee chain), "
                                  "above its proof.stack_bound({})",
                                  st[i].name, st[i].stack_bytes, st[i].frame_bytes, std::popcount(st[i].save_gprs), st[i].stack_bound));
@@ -7397,8 +7773,9 @@ inline std::expected<CompiledUnit, std::string> compile_wave_unit(const UnitIR& 
             if (st[0].depth > E.abi.call_max_depth) {
                 wave::fail(std::format("worst-case call depth {} exceeds abi.call_graph(max_depth={})", st[0].depth, E.abi.call_max_depth));
             }
-            if (st[0].stack_bytes > E.abi.call_max_stack) {
-                wave::fail(std::format("worst-case stack of {} B exceeds abi.call_graph(max_stack_bytes={})", st[0].stack_bytes, E.abi.call_max_stack));
+            if (st[0].stack_bytes > call_max_stack) {
+                wave::fail(std::format("worst-case stack of {} B exceeds abi.call_graph(max_stack_bytes={}{})", st[0].stack_bytes, E.abi.call_max_stack,
+                                       lreach[0] != 0 ? std::format(" + {} B local.buf", lreach[0]) : std::string()));
             }
         }
         // emission: entry at offset 0, then each @fn on a 64-byte boundary (canonical nop padding)
@@ -7446,10 +7823,10 @@ inline std::expected<CompiledUnit, std::string> compile_wave_unit(const UnitIR& 
         if (module || E.abi.call_graph || gate) {
             const wave::AbiSpec& A = E.abi;
             u.fn_spans.push_back(FunctionSpan{E.unit, 0, st[0].size, A.spill, A.spill_auto, A.max_scratch,
-                                              A.save_gprs, A.save_xmms});
+                                              A.save_gprs, A.save_xmms, A.spill_auto ? A.local_bytes : 0u});
             for (size_t i = 1; i < progs.size(); ++i) {
                 u.fn_spans.push_back(FunctionSpan{st[i].name, st[i].offset, st[i].size, true, true,
-                                                  fn_span_max_scratch(st[i].stack_bound), 0, 0});
+                                                  fn_span_max_scratch(st[i].stack_bound), 0, 0, progs[i]->abi.local_bytes});
             }
             // Phase 2.4: the sealed gate is the final span (verified byte-for-byte, never decoded as user code).
             if (gate) u.fn_spans.push_back(FunctionSpan{std::string(kCapGateSpanName), gate_offset, kCapGateBytes, false, false, 0, 0, 0});

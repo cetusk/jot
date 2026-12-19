@@ -817,6 +817,19 @@ public:
         b_.inst(std::format("vucomisd xmm{}, {}", a, rm_text_w(c, false, "qword")));
         b_.vex(1, 1, false, false, 0x2E, a, 0, c);
     }
+    // Phase 4.3: SSE4.1 rounding, VEX.66.0F3A 08 ps / 09 pd / 0A ss / 0B sd ib; imm8 0x08..0x0B (nearest-even, floor, ceil,
+    // trunc with the precision exception suppressed). Scalar forms merge the upper lanes from `a`.
+    void vround(uint8_t d, uint8_t a, RM c, uint8_t imm, bool packed, bool dbl, bool l) {
+        const uint8_t op = uint8_t(packed ? (dbl ? 0x09 : 0x08) : (dbl ? 0x0B : 0x0A));
+        const char* name = packed ? (dbl ? "vroundpd" : "vroundps") : (dbl ? "vroundsd" : "vroundss");
+        if (packed) {
+            b_.inst(std::format("{} {}, {}, 0x{:02x}", name, x64::vname(d, l), rm_text(c, l), imm));
+            b_.vex(3, 1, false, l, op, d, 0, c, imm);
+        } else {
+            b_.inst(std::format("{} xmm{}, xmm{}, {}, 0x{:02x}", name, d, a, rm_text_w(c, false, dbl ? "qword" : "dword"), imm));
+            b_.vex(3, 1, false, false, op, d, a, c, imm);
+        }
+    }
     void vcmppd(uint8_t d, uint8_t a, RM c, uint8_t pred, bool l) {  // VEX.66.0F C2 /r ib
         b_.inst(std::format("vcmppd {}, {}, {}, 0x{:02x}", x64::vname(d, l), x64::vname(a, l), rm_text(c, l), pred));
         b_.vex(1, 1, false, l, 0xC2, d, a, c, pred);
@@ -1019,6 +1032,26 @@ public:
         b_.u8(imm);
     }
     void sar_ri64(uint8_t d, uint8_t imm) { shift_ri64(7, "sar", d, imm); }
+    // Phase 4.3: 32-bit rotates (bit.rol / bit.ror of u32: the count is masked to 5 bits, the result zero-extends).
+    void shift_ri32(uint8_t digit, const char* name, uint8_t d, uint8_t imm) {  // C1 /digit ib
+        b_.inst(std::format("{} {}, {}", name, x64::kGp32[d], imm));
+        b_.legacy(std::nullopt, false, {0xC1}, digit, RM::r(d));
+        b_.u8(imm);
+    }
+    void shift_cl32(uint8_t digit, const char* name, uint8_t d) {  // D3 /digit
+        b_.inst(std::format("{} {}, cl", name, x64::kGp32[d]));
+        b_.legacy(std::nullopt, false, {0xD3}, digit, RM::r(d));
+    }
+    // Phase 4.3: one-operand 128-bit products (imul.hi_u64 / imul.hi_i64): rdx:rax = rax * s.
+    void mul_r64(uint8_t s) {  // REX.W F7 /4
+        b_.inst(std::format("mul {}", x64::kGp64[s]));
+        b_.legacy(std::nullopt, true, {0xF7}, 4, RM::r(s));
+    }
+    void imul1_r64(uint8_t s) {  // REX.W F7 /5
+        b_.inst(std::format("imul {}", x64::kGp64[s]));
+        b_.legacy(std::nullopt, true, {0xF7}, 5, RM::r(s));
+    }
+
     void rol_ri64(uint8_t d, uint8_t imm) { shift_ri64(0, "rol", d, imm); }
     void ror_ri64(uint8_t d, uint8_t imm) { shift_ri64(1, "ror", d, imm); }
     void tzcnt_r64(uint8_t d, uint8_t s) {  // F3 REX.W 0F BC (BMI1)

@@ -146,6 +146,37 @@ static_assert(vec_lanes(VecTy::V4F64) * scalar_size(vec_elem(VecTy::V4F64)) == 3
 static_assert(vec_lanes(VecTy::Mask8) * scalar_size(vec_elem(VecTy::Mask8)) == 32);
 
 // =====================================================================================
+// Phase 4.3: fixed-length array field types  array<Elem,K>  (no spaces, 1 <= K <= 4096; Elem a scalar or a
+// declared @type -- never another array)
+// =====================================================================================
+inline constexpr size_t kArrayFieldMaxLen = 4096;
+inline constexpr size_t kFieldPathMaxDepth = 8;
+
+struct ArrayType {
+    std::string elem;
+    size_t len = 0;
+};
+
+inline std::optional<ArrayType> parse_array_type(std::string_view t) {
+    if (!t.starts_with("array<") || !t.ends_with(">")) return std::nullopt;
+    const std::string_view in = t.substr(6, t.size() - 7);
+    const size_t comma = in.rfind(',');
+    if (comma == std::string_view::npos || comma == 0) return std::nullopt;
+    const std::string_view e = in.substr(0, comma), k = in.substr(comma + 1);
+    if (k.empty() || k.size() > 4 || (k.size() > 1 && k.front() == '0')) return std::nullopt;
+    size_t n = 0;
+    for (char c : k) {
+        if (c < '0' || c > '9') return std::nullopt;
+        n = n * 10 + size_t(c - '0');
+    }
+    if (n < 1 || n > kArrayFieldMaxLen) return std::nullopt;
+    for (char c : e) {
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_')) return std::nullopt;
+    }
+    return ArrayType{std::string(e), n};
+}
+
+// =====================================================================================
 // Composite type descriptors
 // =====================================================================================
 struct StructField {
@@ -219,6 +250,7 @@ struct TypeRegistry {
         if (depth > 64) return false;  // cyclic declarations are rejected separately
         if (auto s = parse_scalar(n)) return scalar_is_float(*s);
         if (auto v = parse_vec(n)) return scalar_is_float(vec_elem(*v));
+        if (auto a = parse_array_type(n)) return has_float(a->elem, depth + 1);
         if (const StructDecl* s = find_struct(n)) {
             for (const auto& f : s->fields) {
                 if (has_float(f.type_name, depth + 1)) return true;
@@ -240,6 +272,9 @@ struct TypeRegistry {
         if (auto v = parse_vec(n)) return vec_size(*v);
         if (const StructDecl* s = find_struct(n)) return s->size;
         if (const EnumDecl* e = find_enum(n)) return e->size;
+        if (auto a = parse_array_type(n); a && !parse_array_type(a->elem)) {
+            if (auto es = sizeof_type(a->elem)) return *es * a->len;
+        }
         return std::nullopt;
     }
     std::optional<size_t> alignof_type(std::string_view n) const {
@@ -247,7 +282,61 @@ struct TypeRegistry {
         if (auto v = parse_vec(n)) return vec_align(*v);
         if (const StructDecl* s = find_struct(n)) return s->align;
         if (const EnumDecl* e = find_enum(n)) return e->align;
+        if (auto a = parse_array_type(n); a && !parse_array_type(a->elem)) return alignof_type(a->elem);
         return std::nullopt;
+    }
+
+    // Phase 4.3: a field path inside one element of a struct region:  seg ( '.' seg )*  with  seg = field ( '[' k ']' )?
+    // (at most kFieldPathMaxDepth segments). Every segment but the last names a struct-typed field (or an array of
+    // structs indexed by a literal k); `[k]` requires an array<Elem,K> field with k < K. Returns the byte offset of
+    // the addressed value from the start of the element and its type name (scalar, @type or array<..>).
+    struct FieldRef {
+        size_t offset = 0;
+        std::string type_name;
+    };
+    std::optional<FieldRef> resolve_field_path(const StructDecl& root, std::string_view path, std::string* why = nullptr) const {
+        auto err = [&](std::string m) -> std::optional<FieldRef> {
+            if (why) *why = std::move(m);
+            return std::nullopt;
+        };
+        FieldRef r;
+        const StructDecl* cur = &root;
+        size_t depth = 0, pos = 0;
+        while (true) {
+            if (++depth > kFieldPathMaxDepth) return err(std::format("field path '{}' is deeper than {}", path, kFieldPathMaxDepth));
+            if (!cur) return err(std::format("'{}': '{}' is not a struct", path, r.type_name));
+            size_t end = pos;
+            while (end < path.size() && path[end] != '.' && path[end] != '[') ++end;
+            const std::string_view name = path.substr(pos, end - pos);
+            const StructField* f = nullptr;
+            for (const StructField& x : cur->fields) {
+                if (x.name == name) f = &x;
+            }
+            if (!f) return err(std::format("struct {} has no field '{}'", cur->name, name));
+            r.offset += f->offset;
+            r.type_name = f->type_name;
+            if (end < path.size() && path[end] == '[') {
+                const size_t close = path.find(']', end);
+                const auto at = parse_array_type(r.type_name);
+                if (!at) return err(std::format("'{}': field '{}' ({}) is not an array", path, name, r.type_name));
+                if (close == std::string_view::npos || close == end + 1 || close - end - 1 > 4) return err(std::format("'{}': malformed element index", path));
+                size_t k = 0;
+                for (size_t i = end + 1; i < close; ++i) {
+                    if (path[i] < '0' || path[i] > '9') return err(std::format("'{}': the element index must be a literal", path));
+                    k = k * 10 + size_t(path[i] - '0');
+                }
+                if (k >= at->len) return err(std::format("'{}': element {} is outside {} (statically out of bounds)", path, k, r.type_name));
+                const auto es = sizeof_type(at->elem);
+                if (!es) return err(std::format("'{}': unknown element type {}", path, at->elem));
+                r.offset += k * *es;
+                r.type_name = at->elem;
+                end = close + 1;
+            }
+            if (end == path.size()) return r;
+            if (path[end] != '.') return err(std::format("'{}': expected '.' after '{}'", path, name));
+            pos = end + 1;
+            cur = find_struct(r.type_name);
+        }
     }
 };
 
@@ -345,6 +434,7 @@ struct FieldTypeInfo {
     bool known = false;
     bool composite = false;
     size_t size = 0, align = 1;
+    std::string elem;  // Phase 4.3: the @type element of an array<Elem,K> field (cycle edges)
 };
 
 }  // namespace types_detail
@@ -545,6 +635,22 @@ inline TypeCheckResult parse_and_verify_types(const UnitIR& ir) {
             fi.known = fi.composite = true;
             fi.size = e->size;
             fi.align = e->align;
+        } else if (const auto at = parse_array_type(t); at && !parse_array_type(at->elem)) {  // Phase 4.3: array<Elem,K>
+            if (auto es = parse_scalar(at->elem)) {
+                fi.known = true;
+                fi.size = scalar_size(*es) * at->len;
+                fi.align = scalar_align(*es);
+            } else if (const StructDecl* es_d = res.registry.find_struct(at->elem)) {
+                fi.known = fi.composite = true;
+                fi.size = es_d->size * at->len;
+                fi.align = es_d->align;
+                fi.elem = at->elem;
+            } else if (const EnumDecl* ee_d = res.registry.find_enum(at->elem)) {
+                fi.known = fi.composite = true;
+                fi.size = ee_d->size * at->len;
+                fi.align = ee_d->align;
+                fi.elem = at->elem;
+            }
         }
         return fi;
     };
@@ -561,7 +667,7 @@ inline TypeCheckResult parse_and_verify_types(const UnitIR& ir) {
                 fields_ok = false;
                 continue;
             }
-            if (fi.composite) edges[sd.name].push_back(f.type_name);
+            if (fi.composite) edges[sd.name].push_back(fi.elem.empty() ? f.type_name : fi.elem);
             if (!is_pow2(fi.align) || fi.align > 64) {
                 // The nested declaration failed its own layout check (align=0 or not a power
                 // of two). Never divide by, or align to, its alignment.
@@ -629,7 +735,7 @@ inline TypeCheckResult parse_and_verify_types(const UnitIR& ir) {
                     fields_ok = false;
                     continue;
                 }
-                if (fi.composite) edges[ed.name].push_back(f.type_name);
+                if (fi.composite) edges[ed.name].push_back(fi.elem.empty() ? f.type_name : fi.elem);
                 if (!is_pow2(fi.align) || fi.align > 64) {
                     add("ir.type_align", name,
                         std::format("variant {}: field '{}' nested type '{}' has invalid align={}", v.name, f.name, f.type_name, fi.align));

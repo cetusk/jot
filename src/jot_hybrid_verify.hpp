@@ -160,6 +160,34 @@
 
 namespace jot {
 
+// ---- Phase 4.3: x86 SSE / AVX NaN propagation, made explicit for the reference interpreter AND the emulator ----
+// Host `p + q` leaves the NaN of a two-NaN operation to the host compiler's operand order (and differs between MSVC and GCC
+// builds); the rule of the hardware (Intel SDM vol. 1, 4.8.3.5, table 4-7) is: the first source operand if it is a NaN,
+// else the second one, each quieted; an invalid operation on numbers gives the default NaN (sign set).
+inline double x86_nan_bin(double p, double q, double r) {
+    if (std::isnan(p)) return std::bit_cast<double>(std::bit_cast<uint64_t>(p) | 0x0008'0000'0000'0000ull);
+    if (std::isnan(q)) return std::bit_cast<double>(std::bit_cast<uint64_t>(q) | 0x0008'0000'0000'0000ull);
+    if (std::isnan(r)) return std::bit_cast<double>(0xFFF8'0000'0000'0000ull);
+    return r;
+}
+inline float x86_nan_bin(float p, float q, float r) {
+    if (std::isnan(p)) return std::bit_cast<float>(std::bit_cast<uint32_t>(p) | 0x0040'0000u);
+    if (std::isnan(q)) return std::bit_cast<float>(std::bit_cast<uint32_t>(q) | 0x0040'0000u);
+    if (std::isnan(r)) return std::bit_cast<float>(0xFFC0'0000u);
+    return r;
+}
+inline double x86_sqrt(double q) {
+    if (std::isnan(q)) return std::bit_cast<double>(std::bit_cast<uint64_t>(q) | 0x0008'0000'0000'0000ull);
+    if (q < 0) return std::bit_cast<double>(0xFFF8'0000'0000'0000ull);
+    return std::sqrt(q);
+}
+inline float x86_sqrt(float q) {
+    if (std::isnan(q)) return std::bit_cast<float>(std::bit_cast<uint32_t>(q) | 0x0040'0000u);
+    if (q < 0) return std::bit_cast<float>(0xFFC0'0000u);
+    return std::sqrt(q);
+}
+
+
 // Tier 2 decision procedures, exported for adversarial tests (feed FALSE identities, observe SAT).
 using bv::bv_prove_equal;
 using sat::sat_solve;
@@ -785,11 +813,19 @@ struct UnitModel {
     // Region parameter whose element type is the @type struct / enum `R` refers to (nullptr otherwise).
     const StructDecl* struct_of(std::string_view region) const {
         const int pi = param_index(region);
-        return pi >= 0 && params[size_t(pi)].region ? types.find_struct(params[size_t(pi)].elem) : nullptr;
+        if (pi < 0) {
+            const LocalBuf* l = local_of("@wave", region);
+            return l ? types.find_struct(l->elem) : nullptr;
+        }
+        return params[size_t(pi)].region ? types.find_struct(params[size_t(pi)].elem) : nullptr;
     }
     const EnumDecl* enum_of(std::string_view region) const {
         const int pi = param_index(region);
-        return pi >= 0 && params[size_t(pi)].region ? types.find_enum(params[size_t(pi)].elem) : nullptr;
+        if (pi < 0) {
+            const LocalBuf* l = local_of("@wave", region);
+            return l ? types.find_enum(l->elem) : nullptr;
+        }
+        return params[size_t(pi)].region ? types.find_enum(params[size_t(pi)].elem) : nullptr;
     }
     // Does the unit compute in binary64 (f64 parameters / elements / result / SSA values)?
     bool uses_f64 = false, uses_f32 = false;
@@ -811,6 +847,29 @@ struct UnitModel {
     const Fn* find_fn(std::string_view n) const {
         for (const Fn& f : fns) {
             if (f.name == n) return &f;
+        }
+        return nullptr;
+    }
+    // Phase 4.3: %name:local_mut<T, N> = local.buf<T, N>() of each body ("@wave" or the @fn name)
+    struct LocalBuf {
+        std::string name, elem, size_expr;  // size_expr: the literal N
+        uint32_t es = 0;
+        uint64_t n = 0;
+    };
+    std::map<std::string, std::vector<LocalBuf>, std::less<>> locals;
+    const LocalBuf* local_of(std::string_view body, std::string_view name) const {
+        if (auto it = locals.find(body); it != locals.end()) {
+            for (const LocalBuf& l : it->second) {
+                if (l.name == name) return &l;
+            }
+        }
+        return nullptr;
+    }
+    const LocalBuf* any_local(std::string_view name) const {
+        for (const auto& [b, v] : locals) {
+            for (const LocalBuf& l : v) {
+                if (l.name == name) return &l;
+            }
         }
         return nullptr;
     }
@@ -977,6 +1036,83 @@ inline bool lower_const_len(UnitIR& ir, const ConstPool* pool, std::string& erro
     return true;
 }
 
+// Phase 4.3: struct.load_elem(R, i, path, k) / struct.store_elem(R, i, path, k, v) with a literal element index are
+// exactly struct.load_field(R, i, path[k]) / struct.store_field(R, i, path[k], v); the model sees only field paths.
+inline bool has_elem_ops(const UnitIR& ir) {
+    std::function<bool(const std::vector<Stmt>&)> go = [&](const std::vector<Stmt>& body) {
+        for (const Stmt& s : body) {
+            if (s.head.find("struct.load_elem(") != std::string::npos || s.head.find("struct.store_elem(") != std::string::npos) return true;
+            if (go(s.body)) return true;
+        }
+        return false;
+    };
+    for (const Directive& d : ir.directives) {
+        if ((d.name == "wave" || d.name == "fn") && go(d.body)) return true;
+    }
+    return false;
+}
+inline bool lower_elem_ops(UnitIR& ir, std::string& error) {
+    std::function<bool(std::vector<Stmt>&)> go = [&](std::vector<Stmt>& body) {
+        for (Stmt& s : body) {
+            for (const bool store : {false, true}) {
+                const std::string_view op = store ? "struct.store_elem(" : "struct.load_elem(";
+                const size_t at = s.head.find(op);
+                if (at == std::string::npos) continue;
+                auto c = tcb_detail::parse_call(std::string_view(s.head).substr(at), true);
+                if (!c || c->args.size() != (store ? 5u : 4u)) {
+                    error = std::format("'{}': malformed {}..)", s.head, op);
+                    return false;
+                }
+                const std::string_view k = tcb_detail::trim(c->args[3]);
+                if (k.empty() || !std::all_of(k.begin(), k.end(), [](char ch) { return ch >= '0' && ch <= '9'; })) {
+                    error = std::format("'{}': the element index must be a literal", s.head);
+                    return false;
+                }
+                std::string t = std::format("struct.{}_field({}, {}, {}[{}]", store ? "store" : "load", tcb_detail::trim(c->args[0]),
+                                            tcb_detail::trim(c->args[1]), tcb_detail::trim(c->args[2]), k);
+                if (store) t += std::format(", {}", tcb_detail::trim(c->args[4]));
+                s.head = s.head.substr(0, at) + t + ")";
+            }
+            if (!go(s.body)) return false;
+        }
+        return true;
+    };
+    for (Directive& d : ir.directives) {
+        if ((d.name == "wave" || d.name == "fn") && !go(d.body)) return false;
+    }
+    return true;
+}
+// Phase 4.3: "local_mut<T, N>" -> (T, N)
+inline std::optional<std::pair<std::string, uint64_t>> parse_local_type(std::string_view t) {
+    std::string o;
+    for (char c : t) {
+        if (c != ' ') o.push_back(c);
+    }
+    if (!o.starts_with("local_mut<") || !o.ends_with(">")) return std::nullopt;
+    const std::string in = o.substr(10, o.size() - 11);
+    const size_t comma = in.rfind(',');
+    if (comma == std::string::npos) return std::nullopt;
+    const auto n = tcb_detail::parse_uint(std::string_view(in).substr(comma + 1));
+    if (!n) return std::nullopt;
+    return std::pair<std::string, uint64_t>{in.substr(0, comma), *n};
+}
+
+// A scalar struct field addressed by a (Phase 4.3) field path: `name`, `a.b`, `a[k]`, `a[k].b`, ...
+inline std::optional<StructField> field_path(const TypeRegistry& T, const StructDecl* sd, std::string_view path) {
+    if (!sd) return std::nullopt;
+    const auto r = T.resolve_field_path(*sd, tcb_detail::trim(path));
+    if (!r) return std::nullopt;
+    const auto st = parse_scalar(r->type_name);
+    if (!st) return std::nullopt;
+    StructField f;
+    f.name = std::string(tcb_detail::trim(path));
+    f.type_name = r->type_name;
+    f.offset = r->offset;
+    f.size = scalar_size(*st);
+    f.align = scalar_align(*st);
+    return f;
+}
+
 inline UnitModel build_model(const UnitIR& source) {
     UnitModel M;
     {
@@ -987,9 +1123,10 @@ inline UnitModel build_model(const UnitIR& source) {
         }
         M.pool = std::move(*pool);
     }
-    if (M.pool) {
+    if (M.pool || has_elem_ops(source)) {
         auto own = std::make_shared<UnitIR>(source);
-        if (!lower_const_len(*own, M.pool.get(), M.error)) return M;
+        if (M.pool && !lower_const_len(*own, M.pool.get(), M.error)) return M;
+        if (!lower_elem_ops(*own, M.error)) return M;
         M.lowered = std::move(own);
     }
     const UnitIR& ir = M.lowered ? *M.lowered : source;
@@ -1302,6 +1439,26 @@ inline UnitModel build_model(const UnitIR& source) {
     };
     count22(M.wave->body);
     for (const UnitModel::Fn& f : M.fns) count22(f.dir->body);
+    // Phase 4.3: local.buf declarations per body
+    auto collect_locals = [&](const std::vector<Stmt>& body, const std::string& key) {
+        walk(body, [&](const Stmt& st, size_t) {
+            // "%n:local_mut<T, N> = local.buf<T, N>()" (parse_def is defined below this point)
+            const size_t eq = st.head.find(" = ");
+            if (eq == std::string::npos || !trim(std::string_view(st.head).substr(eq + 3)).starts_with("local.buf")) return;
+            const std::string_view lhs_ty = trim(std::string_view(st.head).substr(0, eq));
+            const size_t colon = lhs_ty.find(':');
+            const auto lt = colon == std::string_view::npos ? std::nullopt : parse_local_type(lhs_ty.substr(colon + 1));
+            const auto es = lt ? region_elem_bytes(lt->first, M.types) : std::nullopt;
+            if (!lt || !es) {
+                M.error = std::format("'{}': malformed local.buf", st.head);
+                return;
+            }
+            M.locals[key].push_back(UnitModel::LocalBuf{std::string(trim(lhs_ty.substr(0, colon))), lt->first, std::to_string(lt->second), *es, lt->second});
+        });
+    };
+    collect_locals(M.wave->body, "@wave");
+    for (const UnitModel::Fn& f : M.fns) collect_locals(f.dir->body, f.name);
+    if (!M.error.empty()) return M;
     M.ok = true;
     return M;
 }
@@ -1345,6 +1502,12 @@ inline std::optional<Def> parse_def(std::string_view head) {
         }
         if (close == d.rhs.size() - 1 && base.find(' ') == std::string::npos) {
             d.op = base;
+            // Phase 4.3: spellings of existing operations (one semantics, one rule set)
+            if (d.op == "select.vec") d.op = "select";
+            else if (d.op == "cast.bitcast_f32_to_u32") d.op = "bitcast.f32_u32";
+            else if (d.op == "cast.bitcast_u32_to_f32") d.op = "bitcast.u32_f32";
+            else if (d.op == "cast.bitcast_f64_to_u64") d.op = "bitcast.f64_u64";
+            else if (d.op == "cast.bitcast_u64_to_f64") d.op = "bitcast.u64_f64";
             d.args = split_args(std::string_view(d.rhs).substr(paren + 1, d.rhs.size() - paren - 2), true);
         }
     }
@@ -1849,7 +2012,8 @@ inline uint16_t gpr_defs(const XInst& x) {
 
 inline bool writes_flags(const XInst& x) {
     if (x.call) return true;  // Phase 2.2: RFLAGS is volatile across a call
-    if (x.vex) return (x.map == 1 && x.pp == 0 && (x.opc == 0x2E || x.opc == 0x2F)) || (x.map == 2 && x.pp == 0 && (x.opc == 0xF2 || x.opc == 0xF5));
+    // (v)ucomiss / (v)comiss (pp 0) and (v)ucomisd / (v)comisd (pp 1, Phase 4.3: was missing) write ZF / PF / CF
+    if (x.vex) return (x.map == 1 && x.pp <= 1 && (x.opc == 0x2E || x.opc == 0x2F)) || (x.map == 2 && x.pp == 0 && (x.opc == 0xF2 || x.opc == 0xF5));
     const uint8_t op = x.op;
     if (x.two_byte) return x.op2 == 0xAF || x.op2 == 0xB8 || x.op2 == 0xBC || x.op2 == 0xBD;
     if (op < 0x40 && (op & 7u) <= 5u) return true;
@@ -3796,11 +3960,7 @@ inline void tier1_machine_binding(const UnitModel& M, const std::map<std::string
             const Def& d = it->second;
             if (d.op == "struct.load_field" && d.args.size() == 3) {
                 const std::string rg(trim(d.args[0]));
-                if (const StructDecl* sd = M.struct_of(rg)) {
-                    for (const auto& f : sd->fields) {
-                        if (f.name == trim(d.args[2])) out.insert({rg, int64_t(f.offset)});
-                    }
-                }
+                if (const auto f = field_path(M.types, M.struct_of(rg), d.args[2])) out.insert({rg, int64_t(f->offset)});
                 return;
             }
             for (const auto& a : d.args) fields_of(a, out, depth + 1);
@@ -3808,13 +3968,10 @@ inline void tier1_machine_binding(const UnitModel& M, const std::map<std::string
     walk(M.wave->body, [&](const Stmt& st, size_t) {
         if (auto c = parse_call(st.head, true); c && c->name == "struct.store_field" && c->args.size() == 4) {
             const std::string rg(trim(c->args[0]));
-            if (const StructDecl* sd = M.struct_of(rg)) {
-                for (const auto& f : sd->fields) {
-                    if (f.name != trim(c->args[2]) || (f.type_name != "f32" && f.type_name != "f64")) continue;
-                    std::set<std::pair<std::string, int64_t>> fs;
-                    fields_of(c->args[3], fs, 0);
-                    want_store[{rg, int64_t(f.offset)}] = fs;
-                }
+            if (const auto f = field_path(M.types, M.struct_of(rg), c->args[2]); f && (f->type_name == "f32" || f->type_name == "f64")) {
+                std::set<std::pair<std::string, int64_t>> fs;
+                fields_of(c->args[3], fs, 0);
+                want_store[{rg, int64_t(f->offset)}] = fs;
             }
         }
         const auto d = parse_def(st.head);
@@ -3848,6 +4005,10 @@ inline void tier1_machine_binding(const UnitModel& M, const std::map<std::string
         if (d->op == "bit.or" && !vec) ++(d->type == "bool" && M.phase22() ? n_bool_or : n_or);
         if (d->op == "bit.not" && d->type == "bool") ++ok_xor;
         if ((d->op == "bit.ctz" || d->op == "bit.clz") && !vec) ++ok_or;
+        // Phase 4.3: the saturating truncations select with ucomis + cmovae / cmovb (x >= 2^63 / 2^w, !(x >= 1)), and
+        // u64 -> f32 ors a sticky bit into the operand before its two-step conversion (round to odd)
+        if (d->op == "cast.f64_to_u64_trunc" || d->op == "cast.f32_to_u32_trunc") want_cc.insert({0x3, 0x2});
+        if (d->op == "cast.u64_to_f32") ++ok_or;
         if (d->op == "fsqrt") ++n_sqrt;
     });
     // ---- machine facts ----
@@ -5267,17 +5428,19 @@ struct Tier2 {
         }
         const std::string& region = c->args[0];
         const int pi = M.param_index(region);
-        if (pi < 0 || !M.params[size_t(pi)].region) {
+        const UnitModel::LocalBuf* lb = pi < 0 ? M.local_of("@wave", region) : nullptr;  // Phase 4.3: a local.buf
+        if ((pi < 0 && !lb) || (pi >= 0 && !M.params[size_t(pi)].region)) {
             fail(R, "tier2.access_bounds", where, std::format("'{}' accesses '{}', which is not a region parameter", h, region));
             return;
         }
+        const std::string& size_expr = lb ? lb->size_expr : M.params[size_t(pi)].size_expr;
         const std::string& itext = c->args[1];
         if (!witness_defined(itext, sc.defined, where, "tier2.access_bounds")) return;
         Scope local = sc;
         std::string why;
         nonindex_ = false;
         auto ix = parse_ex(itext);
-        auto ex = parse_ex(M.params[size_t(pi)].size_expr);
+        auto ex = parse_ex(size_expr);
         auto idx = ix ? bv_eval(s, *ix, local, why) : std::nullopt;
         auto ext = idx && ex ? bv_eval(s, *ex, local, why) : std::nullopt;
         if (!idx || !ext) {
@@ -5290,8 +5453,8 @@ struct Tier2 {
             return;
         }
         bv::BV last = s.add(*idx, c64(lanes - 1));
-        std::string shape = lanes == 1 ? std::format("{} < len({}) = {}", itext, region, M.params[size_t(pi)].size_expr)
-                                       : std::format("{} + {} < len({}) = {}", itext, lanes - 1, region, M.params[size_t(pi)].size_expr);
+        std::string shape = lanes == 1 ? std::format("{} < len({}) = {}", itext, region, size_expr)
+                                       : std::format("{} + {} < len({}) = {}", itext, lanes - 1, region, size_expr);
         if (masked && c->args.size() >= 3) {
             if (auto lm = lane_masks.find(trim(c->args[2])); lm != lane_masks.end()) {
                 auto remx = parse_ex(lm->second);
@@ -5302,7 +5465,7 @@ struct Tier2 {
                     local.assumptions.push_back(s.ult(lane, *rem));
                     last = s.add(*idx, lane);
                     shape = std::format("{} + lane < len({}) = {} for every lane < {} (mask {})", itext, region,
-                                        M.params[size_t(pi)].size_expr, lm->second, c->args[2]);
+                                        size_expr, lm->second, c->args[2]);
                 }
             }
         }
@@ -5315,7 +5478,7 @@ struct Tier2 {
         }
         // vmovntps / vmovaps fault on a misaligned address: R itself is 32-byte aligned (req proof.align), so the index must
         // be a multiple of 32 / sizeof(element)
-        const uint32_t es = M.params[size_t(pi)].elem_bytes;
+        const uint32_t es = lb ? lb->es : M.params[size_t(pi)].elem_bytes;
         if ((base == "store.vec_nt" || trim(c->args.back()) == "align=32") && es != 0 && 32 % es == 0) {
             ok &= prove_memo(s, local.assumptions, s.eq(s.and_(*idx, c64(32 / es - 1)), c64(0)),
                              std::format("access {} {}[{} ..] is 32-byte aligned  @ {}", base, region, itext, where), "tier2.access_alignment");
@@ -5336,14 +5499,11 @@ struct Tier2 {
             fail(R, "tier2.access_bounds", where, std::format("{}: {}", op, msg));
             return false;
         };
-        if (pi < 0) return bad(std::format("'{}' is not a region parameter", region));
+        if (pi < 0 && !M.local_of("@wave", region)) return bad(std::format("'{}' is not a region parameter", region));
         if (op.starts_with("struct.")) {
             if (!sd || a.size() < 3) return bad(std::format("'{}' is not a region of a @type struct", region));
-            const StructField* f = nullptr;
-            for (const StructField& x : sd->fields) {
-                if (x.name == trim(a[2])) f = &x;
-            }
-            if (!f) return bad(std::format("{} has no field '{}'", sd->name, a[2]));
+            const auto f = field_path(M.types, sd, a[2]);
+            if (!f) return bad(std::format("{} has no scalar field path '{}'", sd->name, a[2]));
             field_ranges_.emplace_back(f->offset, f->size);
         } else {
             if (!ed) return bad(std::format("'{}' is not a region of a @type enum", region));
@@ -5368,7 +5528,9 @@ struct Tier2 {
                            const std::string& op, const std::string& where) {
         auto c64 = [](uint64_t v) { return bv::BvSolver::constant(v, 64); };
         const int pi = M.param_index(region);
-        const uint64_t es = M.params[size_t(pi)].elem_bytes;
+        const UnitModel::LocalBuf* lb = pi < 0 ? M.local_of("@wave", region) : nullptr;
+        const uint64_t es = lb ? lb->es : M.params[size_t(pi)].elem_bytes;
+        if (es == 0) return false;
         bool ok = prove_memo(s, local.assumptions, s.ule(len, c64(~uint64_t(0) / es)),
                              std::format("access {} len({}) * {} fits u64 (req proof.size)  @ {}", op, region, es, where), "tier2.access_bounds");
         // idx < len (proven above as the element obligation) and len * es <= u64_max give idx * es <= (len - 1) * es by
@@ -5544,10 +5706,22 @@ struct Tier2 {
                 v = arg(0);
             } else if (d->op == "cast.zext" || d->op == "cast.sext") {  // a narrow value widened to an index
                 v = int_value(s, *d, sc);
-            } else if (M.phase23() && (d->op == "bit.and" || d->op == "bit.or" || d->op == "bit.xor") && a.size() == 2) {
+            } else if ((M.phase23() || !M.locals.empty()) && (d->op == "bit.and" || d->op == "bit.or" || d->op == "bit.xor") && a.size() == 2) {
                 // Phase 2.3 bitmask-wrapped indices (hash slots, ring positions): %slot = bit.and(%pos, %mask)
                 auto x = arg(0), y = arg(1);
                 if (x && y) v = d->op == "bit.and" ? s.and_(*x, *y) : d->op == "bit.or" ? s.or_(*x, *y) : s.xor_(*x, *y);
+            } else if (M.phase23() && (d->op == "iadd" || d->op == "isub") && a.size() == 2 && d->type == "u64") {
+                // Phase 4.3: wrapping u64 sums / differences of tracked values (pass counts, butterfly offsets)
+                auto x = arg(0), y = arg(1);
+                if (x && y) v = d->op == "iadd" ? s.add(*x, *y) : s.sub(*x, *y);
+            } else if (M.phase23() && (d->op == "bit.shr" || d->op == "bit.shl") && a.size() == 2 && d->type == "u64") {
+                auto x = arg(0);
+                const auto k = tcb_detail::parse_uint(trim(a[1]));
+                if (x && k && *k < 64) v = d->op == "bit.shr" ? s.lshr(*x, size_t(*k)) : s.shl(*x, size_t(*k));
+            } else if (M.phase23() && (d->op == "bit.ctz" || d->op == "bit.clz" || d->op == "bit.popcnt") && a.size() == 1 && d->type == "u64") {
+                const bv::BV f = s.var(d->lhs, 64);  // a bit count of a 64-bit value: 0 ..= 64
+                sc.assumptions.push_back(s.ule(f, c64(64)));
+                v = f;
             }
             if (v) sc.env[d->lhs] = *v;
             else sc.env[d->lhs] = s.var(d->lhs, 64);
@@ -5887,7 +6061,7 @@ struct Tier2 {
             if (op == 0) {
                 if (a >= 0 && a < 8) ++cnt[size_t(a)];
                 else ++foreign;
-            } else if (op == 1) {
+            } else if (op == 1 || op == 3) {
                 leaves(a, cnt, foreign);
                 leaves(b, cnt, foreign);
             } else {
@@ -5899,7 +6073,8 @@ struct Tier2 {
     void prove_reductions() {
         size_t reduce_ops = 0;
         walk(M.wave->body, [&](const Stmt& st, size_t) {
-            reduce_ops += st.head.find("reduce.add(") != std::string::npos || st.head.find("tree_reduce(") != std::string::npos;
+            reduce_ops += st.head.find("reduce.add(") != std::string::npos || st.head.find("tree_reduce(") != std::string::npos ||
+                          st.head.find("reduce.max(") != std::string::npos;
         });
         size_t windows = 0;
         for (size_t i = 0; i < X.size(); ++i) {
@@ -5913,12 +6088,17 @@ struct Tier2 {
             }
             const int src = x0.reg;
             // Phase 2.1: a v<4,f64> window (vaddpd / vshufpd / vunpckhpd / vaddsd) reduces 4 qword lanes.
-            bool pd = false;
+            // Phase 4.3: a reduce.max window (vmaxps / vmaxpd ... vmaxss / vmaxsd) is the same tree with the ordered,
+            // non-commutative fmax(p, q) = p > q ? p : q (term op 3; the operand order is part of the proof).
+            bool pd = false, mx = false;
             for (size_t q = i + 1; q < X.size() && X[q].flow == Flow::Seq; ++q) {
                 if (is_vex_op(X[q], 3, 1, 0x19)) continue;
-                pd = is_vex_op(X[q], 1, 1, 0x58) || is_vex_op(X[q], 1, 3, 0x58);
+                pd = is_vex_op(X[q], 1, 1, 0x58) || is_vex_op(X[q], 1, 3, 0x58) || is_vex_op(X[q], 1, 1, 0x5F) || is_vex_op(X[q], 1, 3, 0x5F);
+                mx = is_vex_op(X[q], 1, pd ? 1 : 0, 0x5F);
                 break;
             }
+            const int jop = mx ? 3 : 1;
+            const uint8_t jopc = mx ? 0x5F : 0x58;
             const int nl = pd ? 4 : 8;
             for (int l = 0; l < nl; ++l) v[size_t(src)][size_t(l)] = T.mk(0, l, 0);
             int result_reg = -1;
@@ -5935,8 +6115,8 @@ struct Tier2 {
                         const int h = int(x.imm & 1);
                         for (int l = 0; l < 2; ++l) d[size_t(l)] = v[size_t(x.reg)][size_t(2 * h + l)];
                         v[size_t(x.rm)] = d;
-                    } else if (is_vex_op(x, 1, 1, 0x58) && !x.mem && !x.L) {  // vaddpd xmm
-                        for (int l = 0; l < 2; ++l) d[size_t(l)] = T.mk(1, v[size_t(x.vvvv)][size_t(l)], v[size_t(x.rm)][size_t(l)]);
+                    } else if (is_vex_op(x, 1, 1, jopc) && !x.mem && !x.L) {  // vaddpd / vmaxpd xmm
+                        for (int l = 0; l < 2; ++l) d[size_t(l)] = T.mk(jop, v[size_t(x.vvvv)][size_t(l)], v[size_t(x.rm)][size_t(l)]);
                         v[size_t(x.reg)] = d;
                     } else if (is_vex_op(x, 1, 1, 0xC6) && !x.mem && !x.L) {  // vshufpd xmm
                         d[0] = v[size_t(x.vvvv)][size_t(x.imm & 1)];
@@ -5946,8 +6126,8 @@ struct Tier2 {
                         d[0] = v[size_t(x.vvvv)][1];
                         d[1] = v[size_t(x.rm)][1];
                         v[size_t(x.reg)] = d;
-                    } else if (is_vex_op(x, 1, 3, 0x58) && !x.mem) {  // vaddsd: lane 0 sum, lane 1 from vvvv
-                        d[0] = T.mk(1, v[size_t(x.vvvv)][0], v[size_t(x.rm)][0]);
+                    } else if (is_vex_op(x, 1, 3, jopc) && !x.mem) {  // vaddsd / vmaxsd: lane 0, lane 1 from vvvv
+                        d[0] = T.mk(jop, v[size_t(x.vvvv)][0], v[size_t(x.rm)][0]);
                         d[1] = v[size_t(x.vvvv)][1];
                         v[size_t(x.reg)] = d;
                         result_reg = x.reg;
@@ -5964,9 +6144,9 @@ struct Tier2 {
                     for (int l = 0; l < 4; ++l) d[size_t(l)] = v[size_t(x.reg)][size_t(4 * h + l)];
                     for (int l = 4; l < 8; ++l) d[size_t(l)] = T.mk(2, opaque_id++, 0);
                     v[size_t(x.rm)] = d;
-                } else if (is_vex_op(x, 1, 0, 0x58) && !x.mem && !x.L) {  // vaddps xmm
+                } else if (is_vex_op(x, 1, 0, jopc) && !x.mem && !x.L) {  // vaddps / vmaxps xmm
                     std::array<int, 8> d{};
-                    for (int l = 0; l < 4; ++l) d[size_t(l)] = T.mk(1, v[size_t(x.vvvv)][size_t(l)], v[size_t(x.rm)][size_t(l)]);
+                    for (int l = 0; l < 4; ++l) d[size_t(l)] = T.mk(jop, v[size_t(x.vvvv)][size_t(l)], v[size_t(x.rm)][size_t(l)]);
                     for (int l = 4; l < 8; ++l) d[size_t(l)] = T.mk(2, opaque_id++, 0);
                     v[size_t(x.reg)] = d;
                 } else if (is_vex_op(x, 1, 0, 0xC6) && !x.mem && !x.L) {  // vshufps xmm
@@ -5978,9 +6158,9 @@ struct Tier2 {
                     d[3] = v[size_t(x.rm)][size_t((im >> 6) & 3)];
                     for (int l = 4; l < 8; ++l) d[size_t(l)] = T.mk(2, opaque_id++, 0);
                     v[size_t(x.reg)] = d;
-                } else if (is_vex_op(x, 1, 2, 0x58) && !x.mem) {  // vaddss: lane 0 sum, lanes 1..3 from vvvv
+                } else if (is_vex_op(x, 1, 2, jopc) && !x.mem) {  // vaddss / vmaxss: lane 0, lanes 1..3 from vvvv
                     std::array<int, 8> d = v[size_t(x.vvvv)];
-                    d[0] = T.mk(1, v[size_t(x.vvvv)][0], v[size_t(x.rm)][0]);
+                    d[0] = T.mk(jop, v[size_t(x.vvvv)][0], v[size_t(x.rm)][0]);
                     for (int l = 4; l < 8; ++l) d[size_t(l)] = T.mk(2, opaque_id++, 0);
                     v[size_t(x.reg)] = d;
                     result_reg = x.reg;
@@ -6001,12 +6181,12 @@ struct Tier2 {
             // the specified reduce tree: ((v0+v4)+(v2+v6)) + ((v1+v5)+(v3+v7)) (f32) / (v0+v2) + (v1+v3) (f64)
             int want = 0;
             if (pd) {
-                want = T.mk(1, T.mk(1, T.mk(0, 0, 0), T.mk(0, 2, 0)), T.mk(1, T.mk(0, 1, 0), T.mk(0, 3, 0)));
+                want = T.mk(jop, T.mk(jop, T.mk(0, 0, 0), T.mk(0, 2, 0)), T.mk(jop, T.mk(0, 1, 0), T.mk(0, 3, 0)));
             } else {
                 int h1[4], h2[2];
-                for (int l = 0; l < 4; ++l) h1[l] = T.mk(1, T.mk(0, l, 0), T.mk(0, l + 4, 0));
-                for (int l = 0; l < 2; ++l) h2[l] = T.mk(1, h1[l], h1[l + 2]);
-                want = T.mk(1, h2[0], h2[1]);
+                for (int l = 0; l < 4; ++l) h1[l] = T.mk(jop, T.mk(0, l, 0), T.mk(0, l + 4, 0));
+                for (int l = 0; l < 2; ++l) h2[l] = T.mk(jop, h1[l], h1[l + 2]);
+                want = T.mk(jop, h2[0], h2[1]);
             }
             const int got = v[size_t(result_reg)][0];
             std::array<int, 8> cnt{};
@@ -6015,9 +6195,10 @@ struct Tier2 {
             bool once = foreign == 0;
             for (int l = 0; l < 8; ++l) once &= cnt[size_t(l)] == (l < nl ? 1 : 0);
             if (pd && once && got == want) {
-                R.proofs.push_back(std::format("congruence closure {} (QF_UF, fp add commutative): ymm{} qword lanes 0..3 reduce into xmm{}[0] == "
-                                               "(v0+v2)+(v1+v3), every lane exactly once ({} hash-consed terms)",
-                                               where, src, result_reg, T.nodes.size()));
+                R.proofs.push_back(std::format("congruence closure {} (QF_UF, {}): ymm{} qword lanes 0..3 reduce into xmm{}[0] == "
+                                               "{}, every lane exactly once ({} hash-consed terms)",
+                                               where, mx ? "ordered fmax, operand order kept" : "fp add commutative", src, result_reg,
+                                               mx ? "fmax(fmax(v0,v2),fmax(v1,v3))" : "(v0+v2)+(v1+v3)", T.nodes.size()));
                 ++R.obligations;
                 continue;
             }
@@ -6026,9 +6207,11 @@ struct Tier2 {
                      std::format("xmm{}[0] is not the specified reduce tree (every lane exactly once: {})", result_reg, once ? "yes" : "NO"));
                 continue;
             }
-            R.proofs.push_back(std::format("congruence closure {} (QF_UF, fp add commutative): ymm{} lanes 0..7 reduce into xmm{}[0] == "
-                                           "((v0+v4)+(v2+v6))+((v1+v5)+(v3+v7)), every lane exactly once ({} hash-consed terms)",
-                                           where, src, result_reg, T.nodes.size()));
+            R.proofs.push_back(std::format("congruence closure {} (QF_UF, {}): ymm{} lanes 0..7 reduce into xmm{}[0] == "
+                                           "{}, every lane exactly once ({} hash-consed terms)",
+                                           where, mx ? "ordered fmax, operand order kept" : "fp add commutative", src, result_reg,
+                                           mx ? "fmax(fmax(m0,m2),fmax(m1,m3)), m_l = fmax(v_l,v_l+4)" : "((v0+v4)+(v2+v6))+((v1+v5)+(v3+v7))",
+                                           T.nodes.size()));
             ++R.obligations;
         }
         if (reduce_ops && windows == 0) {
@@ -6652,6 +6835,7 @@ struct VV {
 };
 struct Flags {
     int8_t zf = -1, cf = -1, sf = -1, of = -1;
+    bool cf_nzf = false;  // Phase 4.3: `cmp 0, x` (unknown x): CF == !ZF, so CF|ZF is 1 and !CF&!ZF is 0
     bool operator==(const Flags&) const = default;
 };
 struct AState {
@@ -6670,6 +6854,7 @@ struct AState {
     mutable std::map<int64_t, GV> stk;                       // 8-byte GPR stack slots (offset -> value)
     mutable std::map<int64_t, std::pair<int64_t, VV>> vstk;  // vector stack slots (offset -> (bytes, value))
     mutable std::map<int64_t, int8_t> xtag;                  // 16-byte xmm save slots: offset -> saved xmmK (entry value)
+    std::set<int64_t> pushed;                                // Phase 4.3: offsets of live prologue push slots
     uint16_t xclean = 0xFFFF;                          // bit K: xmmK[127:0] still holds its entry value
     std::vector<CallFrame> calls;
     // Phase 2.4: the values stored to KernelCtx::cap_args[0..3] since the last `call __jot_cap_gate` (Unk: not stored)
@@ -6694,8 +6879,8 @@ inline int8_t eval_cc(int cc, const Flags& f) {
         case 0x3: return tv_not(f.cf);
         case 0x4: return f.zf;
         case 0x5: return tv_not(f.zf);
-        case 0x6: return tv_or(f.cf, f.zf);
-        case 0x7: return tv_and(tv_not(f.cf), tv_not(f.zf));
+        case 0x6: return f.cf_nzf ? int8_t(1) : tv_or(f.cf, f.zf);
+        case 0x7: return f.cf_nzf ? int8_t(0) : tv_and(tv_not(f.cf), tv_not(f.zf));
         case 0x8: return f.sf;
         case 0x9: return tv_not(f.sf);
         case 0xC: return tv_ne(f.sf, f.of);
@@ -6812,7 +6997,7 @@ public:
         : M_(M), X_(M.xall && M.spans.size() > 1 ? std::span<const XInst>(*M.xall) : X), n_(n), concrete_(n > 0),
           probe_(step_budget != 0), budget_(step_budget) {
         for (size_t i = 0; i < X_.size(); ++i) idx_[X_[i].offset] = i;
-        ctx_bytes_ = M.kernel_ctx ? int64_t(sizeof(abi::KernelCtx)) : int64_t(sizeof(abi::FilterCtx));
+        ctx_bytes_ = M.kernel_ctx ? int64_t(abi::kernel_ctx_bytes(M.params.size())) : int64_t(sizeof(abi::FilterCtx));
         // Phase 2.4: a u64 parameter used as a region extent besides the trip count (cap_fs_checksum: PathLen) is
         // symbolic at N = 0 (a host buffer length equal to its region's extent parameter is in bounds for EVERY value)
         // and bound to a fixed sample in the concrete runs, so the bounded translation validation covers its region.
@@ -7214,7 +7399,17 @@ private:
             }
             return r;
         }
-        if (flags) s.f = Flags{};
+        if (flags) {
+            s.f = Flags{};
+            // Phase 4.3: unsigned facts of a subtraction / compare against a known zero (a bounds guard `i < N` on the
+            // zero-trip path, N == 0): x - 0 never borrows nor overflows; 0 - x borrows exactly when it is non-zero
+            if (sub && b.k == GV::Const && (b.c & wmask(w)) == 0) {
+                s.f.cf = 0;
+                s.f.of = 0;
+            } else if (sub && a.k == GV::Const && (a.c & wmask(w)) == 0) {
+                s.f.cf_nzf = true;
+            }
+        }
         if (w == 64) {
             if (!sub && a.pointer() && b.k == GV::Const) {
                 a.off += int64_t(b.c);
@@ -7248,6 +7443,8 @@ private:
         bool known = true;
         int64_t off = 0;
     };
+    static constexpr int kLocalRegion = -2;  // Phase 4.3: GV::Stk derived from `lea r, [rsp + d]` (a local.buf base)
+    static bool slot_addr(const std::optional<Addr>& a) { return a && a->known && a->base.k == GV::Stk && a->base.region != kLocalRegion; }
     static std::optional<Addr> address(const AState& s, const MemOperand& m) {
         if (m.base < 0) return std::nullopt;
         Addr a;
@@ -7285,6 +7482,27 @@ private:
         if (!a) {
             violation(i, std::format("{} through an address that is not a region/ctx/rodata pointer ({})", write ? "store" : "load", run_name()));
             return false;
+        }
+        if (!a->known && a->base.k == GV::Stk && a->base.region == kLocalRegion) {
+            // Phase 4.3: an element of a frame-local local.buf region at a data-dependent index -- the TCB confines the
+            // lea to the verified local area, Tier 2 proves the index below the constant length N. The slot records of
+            // the whole frame are dropped (a local store never aliases a spill slot when Tier 2 holds; this keeps the
+            // abstract state sound regardless).
+            if (write) {
+                // the owner frame: the innermost active frame whose entry rsp lies above the buffer base; its push slots
+                // sit above its `sub rsp, F` frame (which holds the whole local area), the rest of [base, entry) may hold it
+                int64_t top = 0;
+                for (const AState::CallFrame& cf : s.calls) {
+                    if (cf.rsp_off > a->base.off) top = std::min(top, cf.rsp_off);
+                }
+                auto hit = [&](int64_t lo) { return lo >= a->base.off && lo < top && !s.pushed.contains(lo); };
+                std::erase_if(s.stk, [&](const auto& e) { return hit(e.first); });
+                std::erase_if(s.vstk, [&](const auto& e) { return hit(e.first); });
+                std::erase_if(s.xtag, [&](const auto& e) { return hit(e.first); });
+            }
+            ++dd_accesses;
+            ++stack_accesses;
+            return true;
         }
         if (!a->known && a->base.k == GV::Stk) {
             violation(i, std::format("{} the stack at a data-dependent offset", write ? "store to" : "load from"));
@@ -7353,7 +7571,8 @@ private:
                                              ctx_bytes_));
                     return false;
                 }
-                if (M_.kernel_ctx && a->off + width > int64_t(abi::kKernelCtxLegacyBytes)) {
+                if (M_.kernel_ctx && a->off + width > int64_t(abi::kKernelCtxLegacyBytes) &&
+                    !(a->off >= abi::kCtxArgExtOffset && abi::ctx_arg_index(a->off, M_.params.size()) >= 0 && width <= 8)) {
                     // Phase 2.4 capability block: a pure unit never touches it; a capability unit reads only the watchdog
                     // flag pointer (and only under @cap.grant(.. watchdog ..)).
                     const bool wd = a->off == abi::kCtxWatchdogFlagOffset && width == 8 && (M_.ir_caps & kCapWatchdog) != 0;
@@ -7564,6 +7783,7 @@ private:
         auto a = address(s, m);
         if (!a || !a->known) return GV{};
         if (a->base.k == GV::Stk) {
+            if (a->base.region == kLocalRegion) return GV{};
             auto it = s.stk.find(a->off);
             return it != s.stk.end() && w == 64 ? it->second : GV{};
         }
@@ -7572,9 +7792,9 @@ private:
                 if (a->off == 0) return GV{GV::Rod, 0, -1, 0, false};
                 if (a->off == abi::kCtxWatchdogFlagOffset && M_.phase24()) return GV{GV::Wdg, 0, -1, 0, false};
                 if (a->off == abi::kCtxConstPoolOffset && M_.pool) return GV{GV::Cst, 0, -1, 0, false};
-                if (a->off >= abi::kCtxArgOffset && (a->off - abi::kCtxArgOffset) % 8 == 0) {
-                    const size_t pi = size_t((a->off - abi::kCtxArgOffset) / 8);
-                    if (pi < M_.params.size()) {
+                if (const int ai = abi::ctx_arg_index(a->off, M_.params.size()); ai >= 0) {
+                    const size_t pi = size_t(ai);
+                    {
                         if (int(pi) == M_.trip) return GV::C(n_);
                         if (M_.params[pi].region) return GV{GV::Ptr, 0, int(pi), 0, false};
                         return param_value(pi);
@@ -7604,6 +7824,7 @@ private:
         }
         if (!access(i, s, m, width, false)) return out;
         auto a = address(s, m);
+        if (a && a->known && a->base.k == GV::Stk && a->base.region == kLocalRegion) return out;
         if (a && a->known && a->base.k == GV::Stk) {  // Phase 2.2 spill slot reload
             if (auto it = s.vstk.find(a->off); it != s.vstk.end() && it->second.first >= width) {
                 for (int l = 0; l * 4 < width && l < 8; ++l) out.lane[size_t(l)] = it->second.second.lane[size_t(l)];
@@ -7629,8 +7850,14 @@ private:
     }
     void store_or_write(size_t i, AState& s, const XInst& x, GV v, int w) {
         if (x.mem) {
+            if (v.k == GV::Stk) {  // Phase 4.3: a stack address never escapes into memory
+                if (auto a = address(s, x.m); !a || a->base.k != GV::Stk || a->base.region == kLocalRegion) {
+                    violation(i, "store of a stack address to memory outside the unit's own spill slots");
+                    return;
+                }
+            }
             if (access(i, s, x.m, w / 8, true) && w == 64) {
-                if (auto a = address(s, x.m); a && a->known && a->base.k == GV::Stk) s.stk[a->off] = v;
+                if (auto a = address(s, x.m); slot_addr(a)) s.stk[a->off] = v;
                 if (auto a = address(s, x.m); a && a->known && a->base.k == GV::Ctx && a->off >= abi::kCtxCapArgsOffset) {
                     const size_t k = size_t((a->off - abi::kCtxCapArgsOffset) / 8);
                     if (k < 4) {
@@ -7687,7 +7914,7 @@ private:
         const bool xmm_mov = x.vex && x.map == 1 && x.pp == 0 && !x.L && x.mem && x.reg >= 0 && x.reg < 16;
         std::optional<int64_t> slot;
         if (xmm_mov && (x.opc == 0x28 || x.opc == 0x29)) {
-            if (auto a = address(s, x.m); a && a->known && a->base.k == GV::Stk) slot = a->off;
+            if (auto a = address(s, x.m); slot_addr(a)) slot = a->off;
         }
         const bool save = slot && x.opc == 0x29 && ((s.xclean >> x.reg) & 1u);
         bool restore = false;
@@ -7855,6 +8082,7 @@ private:
                         else r = add_sub(s, r, GV{}, 64, false, false);  // pointer + data-dependent index
                     }
                     r = add_sub(s, r, GV::C(uint64_t(x.m.disp)), 64, false, false);
+                    if (x.m.base == 4 && x.m.index < 0 && r.k == GV::Stk) r.region = kLocalRegion;  // Phase 4.3: a local.buf base
                 }
                 wr(s, x.reg, r, w);
                 return;
@@ -7954,12 +8182,16 @@ private:
             if (op <= 0x57) {
                 const GV v = s.g[size_t(x.embedded)];
                 s.g[4].off -= 8;
-                if (access(i, s, top, 8, true)) s.stk[s.g[4].off] = v;
+                if (access(i, s, top, 8, true)) {
+                    s.stk[s.g[4].off] = v;
+                    s.pushed.insert(s.g[4].off);
+                }
             } else {
                 GV v;
                 if (access(i, s, top, 8, false)) {
                     if (auto it = s.stk.find(s.g[4].off); it != s.stk.end()) v = it->second;
                 }
+                s.pushed.erase(s.g[4].off);
                 s.g[4].off += 8;
                 s.g[size_t(x.embedded)] = v;
             }
@@ -8034,7 +8266,7 @@ private:
             if ((o == 0x11 || o == 0x29 || (o == 0x7F && int_mov)) && !scalar) {
                 if (x.mem) {
                     if (access(i, s, x.m, packed, true)) {
-                        if (auto a = address(s, x.m); a && a->known && a->base.k == GV::Stk) s.vstk[a->off] = {packed, vreg(x.reg)};
+                        if (auto a = address(s, x.m); slot_addr(a)) s.vstk[a->off] = {packed, vreg(x.reg)};
                     }
                 } else {
                     vreg(x.rm) = finish(vreg(x.reg));
@@ -8129,13 +8361,13 @@ private:
                 auto dop = [&](std::optional<double> p, std::optional<double> q) -> std::optional<double> {
                     if (!q || (o != 0x51 && !p)) return std::nullopt;
                     switch (o) {
-                        case 0x58: return *p + *q;
-                        case 0x59: return *p * *q;
-                        case 0x5C: return *p - *q;
-                        case 0x5E: return *p / *q;
+                        case 0x58: return x86_nan_bin(*p, *q, *p + *q);
+                        case 0x59: return x86_nan_bin(*p, *q, *p * *q);
+                        case 0x5C: return x86_nan_bin(*p, *q, *p - *q);
+                        case 0x5E: return x86_nan_bin(*p, *q, *p / *q);
                         case 0x5D: return *p < *q ? *p : *q;  // vminpd: second operand on equality / NaN
                         case 0x5F: return *p > *q ? *p : *q;
-                        case 0x51: return std::sqrt(*q);
+                        case 0x51: return x86_sqrt(*q);
                         default: return std::nullopt;
                     }
                 };
@@ -11198,6 +11430,66 @@ inline double bitsd(uint64_t u) { return std::bit_cast<double>(u); }
 inline uint64_t fbits(float f) { return uint64_t(std::bit_cast<uint32_t>(f)); }
 inline float bitsf(uint64_t u) { return std::bit_cast<float>(uint32_t(u)); }
 
+// ---- Phase 4.3 reference semantics, written from the definitions (independent of the emitted instruction sequences) ----
+// The high 64 bits of the 128-bit product, from 32-bit limbs (no compiler 128-bit type).
+inline uint64_t ref_mulhi_u64(uint64_t a, uint64_t b) {
+    const uint64_t al = a & 0xFFFFFFFFu, ah = a >> 32, bl = b & 0xFFFFFFFFu, bh = b >> 32;
+    const uint64_t ll = al * bl, lh = al * bh, hl = ah * bl, hh = ah * bh;
+    const uint64_t mid = (ll >> 32) + (lh & 0xFFFFFFFFu) + (hl & 0xFFFFFFFFu);
+    return hh + (lh >> 32) + (hl >> 32) + (mid >> 32);
+}
+// Signed: hi_s(a, b) = hi_u(a, b) - (a < 0 ? b : 0) - (b < 0 ? a : 0)  (mod 2^64)
+inline uint64_t ref_mulhi_i64(uint64_t a, uint64_t b) {
+    uint64_t h = ref_mulhi_u64(a, b);
+    if (a >> 63) h -= b;
+    if (b >> 63) h -= a;
+    return h;
+}
+// An unsigned integer rounded to `p` significant bits, to nearest, ties to even, as an exactly representable double.
+inline double ref_u64_round(uint64_t x, int p) {
+    if (x == 0) return 0.0;
+    const int top = 63 - std::countl_zero(x);
+    if (top < p) return double(x);  // exact: fewer than p significant bits (p <= 53)
+    const int s = top + 1 - p;
+    uint64_t m = x >> s;
+    const uint64_t rem = x & ((uint64_t(1) << s) - 1), half = uint64_t(1) << (s - 1);
+    if (rem > half || (rem == half && (m & 1))) ++m;
+    return std::ldexp(double(m), s);
+}
+// Saturating truncation toward zero: NaN and v < 1 (incl. negatives) -> 0, v >= 2^w -> 2^w - 1, else trunc(v).
+inline uint64_t ref_sat_trunc_u(double v, int w) {
+    if (!(v >= 1.0)) return 0;
+    if (v >= std::ldexp(1.0, w)) return w == 64 ? ~uint64_t(0) : (uint64_t(1) << w) - 1;
+    return uint64_t(std::trunc(v));
+}
+// vround* imm8 0x08..0x0B: nearest-even / floor / ceil / trunc (precision exception suppressed; NaN stays NaN)
+inline double ref_round_d(double x, uint64_t mode) {
+    if (std::isnan(x)) return bitsd(dbits(x) | (uint64_t(1) << 51));
+    switch (mode & 3) {
+        case 0: return std::nearbyint(x);
+        case 1: return std::floor(x);
+        case 2: return std::ceil(x);
+        default: return std::trunc(x);
+    }
+}
+inline uint32_t ref_round_f(uint32_t u, uint64_t mode) {
+    const float x = std::bit_cast<float>(u);
+    if (std::isnan(x)) return u | 0x00400000u;
+    switch (mode & 3) {
+        case 0: return std::bit_cast<uint32_t>(std::nearbyint(x));
+        case 1: return std::bit_cast<uint32_t>(std::floor(x));
+        case 2: return std::bit_cast<uint32_t>(std::ceil(x));
+        default: return std::bit_cast<uint32_t>(std::trunc(x));
+    }
+}
+inline uint64_t ref_round_mode(std::string_view op) { return op == "fround" ? 0 : op == "ffloor" ? 1 : op == "fceil" ? 2 : 3; }
+inline bool is_round_op(std::string_view op) { return op == "ffloor" || op == "fceil" || op == "ftrunc" || op == "fround"; }
+// cvttss2si / cvttsd2si 32-bit: out of range and NaN -> the integer indefinite 0x80000000
+inline uint32_t ref_cvtt_i32(double v) { return v != v || v >= 2147483648.0 || v <= -2147483649.0 ? 0x80000000u : uint32_t(int32_t(v)); }
+inline uint64_t ref_cvtt_i64(double v) {
+    return v != v || v >= 9223372036854775808.0 || v < -9223372036854775808.0 ? uint64_t(1) << 63 : uint64_t(int64_t(v));
+}
+
 // Phase 2.3: an index / bound expression "t0 op t1 op .. tn" (op in + - *, operands and operators separated by spaces,
 // '*' binding tighter than '+' / '-'), as admitted by the compiler for computed indices (`%i + 1`) and proof.bounds
 // sides. Evaluated as a sum of signed products over a per-tier operand domain. nullopt: a single token (no operator).
@@ -11650,14 +11942,18 @@ private:
     }
     uint32_t add32(uint32_t x, uint32_t y) const {
         if (depth_mode) return x == 0 ? y : y == 0 ? x : std::max(x, y) + 1;
-        return uint32_t(fbits(std::bit_cast<float>(x) + std::bit_cast<float>(y)));
+        const float p = std::bit_cast<float>(x), q = std::bit_cast<float>(y);
+        return uint32_t(fbits(x86_nan_bin(p, q, p + q)));
     }
     uint32_t sub32(uint32_t x, uint32_t y) const {  // the depth of x + y: a negation is exact
-        return depth_mode ? add32(x, y) : uint32_t(fbits(std::bit_cast<float>(x) - std::bit_cast<float>(y)));
+        if (depth_mode) return add32(x, y);
+        const float p = std::bit_cast<float>(x), q = std::bit_cast<float>(y);
+        return uint32_t(fbits(x86_nan_bin(p, q, p - q)));
     }
     uint32_t mul32(uint32_t x, uint32_t y) const {  // the roundings of both factors and its own
         if (depth_mode) return x == 0 || y == 0 ? 0 : x + y;
-        return uint32_t(fbits(std::bit_cast<float>(x) * std::bit_cast<float>(y)));
+        const float p = std::bit_cast<float>(x), q = std::bit_cast<float>(y);
+        return uint32_t(fbits(x86_nan_bin(p, q, p * q)));
     }
     uint32_t fma32(uint32_t x, uint32_t y, uint32_t z) const {
         if (depth_mode) return x == 0 || y == 0 ? z : std::max(x + y - 1, z) + 1;
@@ -11698,6 +11994,29 @@ private:
             F.env[d.lhs] = r;
             return true;
         };
+        if (op == "reduce.max" && d.type == "f64" && a.size() == 1) {  // Phase 4.3: fmax(fmax(v0, v2), fmax(v1, v3)), vmaxpd semantics
+            auto x = val(F, a[0]);
+            if (!x || x->k != IVal::Vec) return bad("reduce.max of a non-vector");
+            const auto mx = [](double p, double q) { return p > q ? p : q; };
+            const double v = mx(mx(bitsd(x->v[0]), bitsd(x->v[2])), mx(bitsd(x->v[1]), bitsd(x->v[3])));
+            F.env[d.lhs] = IVal{IVal::F64, dbits(v), {}, -1};
+            return true;
+        }
+        if (is_round_op(op) && d.type == "v<8,f32>" && a.size() == 1 && !depth_mode) {
+            auto x = val(F, a[0]);
+            if (!x) return false;
+            for (size_t l = 0; l < 8; ++l) put32(r, l, ref_round_f(lane32(*x, l), ref_round_mode(op)));
+            return put();
+        }
+        if ((op == "cast.v8i32_to_v8f32" || op == "cast.v8f32_to_v8i32_trunc") && a.size() == 1 && !depth_mode) {
+            auto x = val(F, a[0]);
+            if (!x) return false;
+            for (size_t l = 0; l < 8; ++l) {
+                const uint32_t p = lane32(*x, l);
+                put32(r, l, op == "cast.v8i32_to_v8f32" ? uint32_t(fbits(float(int32_t(p)))) : ref_cvtt_i32(double(std::bit_cast<float>(p))));
+            }
+            return put();
+        }
         if (reduce && a.size() == 1) {  // the Tier 2 reduction window ((v0 + v4) + (v2 + v6)) + ((v1 + v5) + (v3 + v7))
             auto x = val(F, a[0]);
             if (!x || x->k != IVal::Vec) return bad("reduce.add of a non-vector");
@@ -11938,13 +12257,7 @@ private:
                 auto ix = ival(F, c->args[1]);
                 auto v = val(F, c->args[3]);
                 if (!r || !ix || !v) return St::Error;
-                const StructDecl* sd = M_.types.find_struct(r->elem);
-                const StructField* fld = nullptr;
-                if (sd) {
-                    for (const auto& f : sd->fields) {
-                        if (f.name == trim(c->args[2])) fld = &f;
-                    }
-                }
+                const auto fld = field_path(M_.types, M_.types.find_struct(r->elem), c->args[2]);
                 if (!fld) return bad("struct.store_field of an unknown field"), St::Error;
                 bool ovf = false;
                 const uint64_t off = mul_ck(*ix, r->es, ovf) + fld->offset;
@@ -12230,7 +12543,32 @@ private:
         return r;
     }
 
+    // Phase 4.3: one zeroed buffer per local.buf statement (the call graph is acyclic: no two live frames of one @fn)
+    std::map<std::string, size_t, std::less<>> local_slot_;
     bool def(const Def& d, Frame& F) {
+        if (d.op == "local.buf") {
+            const auto lt = parse_local_type(d.type);
+            const auto es = lt ? region_elem_bytes(lt->first, M_.types) : std::nullopt;
+            if (!lt || !es) return bad(std::format("malformed local.buf '{}'", d.lhs));
+            const std::string key = std::format("{}#{}", F.depth, d.lhs);
+            auto it = local_slot_.find(key);
+            if (it != local_slot_.end() && (it->second >= regs_.size() || regs_[it->second].name != d.lhs)) {  // a fresh region table
+                local_slot_.erase(it);
+                it = local_slot_.end();
+            }
+            if (it == local_slot_.end()) {
+                RegionBuf r;
+                r.name = d.lhs;
+                r.es = *es;
+                r.mut = true;
+                r.elem = lt->first;
+                regs_.push_back(std::move(r));
+                it = local_slot_.emplace(key, regs_.size() - 1).first;
+            }
+            regs_[it->second].bytes.assign(size_t(*es * lt->second), 0);
+            F.env[d.lhs] = IVal{IVal::Region, 0, {}, int(it->second)};
+            return true;
+        }
         const std::string& op = d.op;
         const auto& a = d.args;
         const std::string T = d.type;
@@ -12394,10 +12732,7 @@ private:
             if (!r || !ix) return false;
             const StructDecl* sd = M_.types.find_struct(r->elem);
             if (!sd) return bad("struct.load_field on a non-struct region");
-            const StructField* fld = nullptr;
-            for (const auto& f : sd->fields) {
-                if (f.name == trim(a[2])) fld = &f;
-            }
+            const auto fld = field_path(M_.types, sd, a[2]);
             if (!fld) return bad("unknown struct field");
             bool ovf = false;
             const uint64_t off = mul_ck(*ix, r->es, ovf) + fld->offset;
@@ -12452,7 +12787,7 @@ private:
             if (depth_mode) return bad(std::format("'{}' has no rounding-depth rule", op));
             const float p = bitsf(x->u), q = bitsf(y->u);
             // vminss / vmaxss semantics (as for binary64): the second operand is returned unless the comparison holds.
-            const float r = op == "fdiv" ? p / q
+            const float r = op == "fdiv" ? x86_nan_bin(p, q, p / q)
                           : op == "fmin" ? (p < q ? p : q) : (p > q ? p : q);
             return put(IVal{IVal::Int, fbits(r), {}, -1});
         }
@@ -12466,7 +12801,7 @@ private:
             if (!x) return false;
             if (depth_mode) return bad(std::format("'{}' has no rounding-depth rule", op));
             const uint64_t u = x->u & 0xFFFFFFFFull;
-            const uint64_t r = op == "fabs" ? (u & 0x7FFFFFFFull) : op == "fneg" ? (u ^ 0x80000000ull) : fbits(std::sqrt(bitsf(u)));
+            const uint64_t r = op == "fabs" ? (u & 0x7FFFFFFFull) : op == "fneg" ? (u ^ 0x80000000ull) : fbits(x86_sqrt(bitsf(u)));
             return put(IVal{IVal::Int, r, {}, -1});
         }
         if (T == "f32" && op == "fexp.fast" && a.size() == 1) {
@@ -12486,7 +12821,7 @@ private:
         if ((op == "fadd" || op == "fsub" || op == "fmul") && a.size() == 2) {
             auto x = val(F, a[0]), y = val(F, a[1]);
             if (!x || !y) return false;
-            auto f = [&](double p, double q) { return op == "fadd" ? p + q : op == "fsub" ? p - q : p * q; };
+            auto f = [&](double p, double q) { return x86_nan_bin(p, q, op == "fadd" ? p + q : op == "fsub" ? p - q : p * q); };
             if (!vec) return put(IVal{IVal::F64, dbits(f(bitsd(x->u), bitsd(y->u))), {}, -1});
             IVal r{IVal::Vec, 0, {}, -1};
             for (int l = 0; l < 4; ++l) r.v[size_t(l)] = dbits(f(bitsd(x->v[size_t(l)]), bitsd(y->v[size_t(l)])));
@@ -12498,14 +12833,14 @@ private:
             if (!x || !y) return false;
             const double p = bitsd(x->u), q = bitsd(y->u);
             // vminsd / vmaxsd semantics: the second operand is returned unless the comparison holds.
-            const double r = op == "fdiv" ? p / q : op == "fmin" ? (p < q ? p : q) : (p > q ? p : q);
+            const double r = op == "fdiv" ? x86_nan_bin(p, q, p / q) : op == "fmin" ? (p < q ? p : q) : (p > q ? p : q);
             return put(IVal{IVal::F64, dbits(r), {}, -1});
         }
         if ((op == "fabs" || op == "fneg" || op == "fsqrt") && a.size() == 1 && !vec) {
             auto x = val(F, a[0]);
             if (!x) return false;
             const uint64_t u = x->u;
-            const uint64_t r = op == "fabs" ? (u & ~(uint64_t(1) << 63)) : op == "fneg" ? (u ^ (uint64_t(1) << 63)) : dbits(std::sqrt(bitsd(u)));
+            const uint64_t r = op == "fabs" ? (u & ~(uint64_t(1) << 63)) : op == "fneg" ? (u ^ (uint64_t(1) << 63)) : dbits(x86_sqrt(bitsd(u)));
             return put(IVal{IVal::F64, r, {}, -1});
         }
         if ((op == "bitcast.f64_u64" || op == "bitcast.u64_f64") && a.size() == 1) {
@@ -12575,6 +12910,86 @@ private:
             }
             return put(out2);
         }
+        // ---- Phase 4.3: rounding, high products, rotates, unsigned / saturating / bit casts, f64 / i64 vector forms ----
+        if (is_round_op(op) && a.size() == 1 && !depth_mode) {
+            auto x = val(F, a[0]);
+            if (!x) return false;
+            const uint64_t md = ref_round_mode(op);
+            if (T == "f64") return put(IVal{IVal::F64, dbits(ref_round_d(bitsd(x->u), md)), {}, -1});
+            if (T == "f32") return put(IVal{IVal::Int, ref_round_f(uint32_t(x->u), md), {}, -1});
+            if (T == "v<4,f64>") {
+                IVal r{IVal::Vec, 0, {}, -1};
+                for (size_t l = 0; l < 4; ++l) r.v[l] = dbits(ref_round_d(bitsd(x->v[l]), md));
+                return put(r);
+            }
+        }
+        if ((op == "imul.hi_u64" || op == "imul.hi_i64") && a.size() == 2) {
+            auto x = I(0), y = I(1);
+            if (!x || !y) return false;
+            return puti(op == "imul.hi_u64" ? ref_mulhi_u64(*x, *y) : ref_mulhi_i64(*x, *y));
+        }
+        if ((op == "bit.rol" || op == "bit.ror") && a.size() == 2) {
+            auto x = I(0), y = I(1);
+            if (!x || !y) return false;
+            const int w = bits == 32 ? 32 : 64;
+            const unsigned sh = unsigned(*y & uint64_t(w - 1));
+            const uint64_t v = trunc_to(*x, w);
+            const unsigned l = op == "bit.rol" ? sh : (unsigned(w) - sh) % unsigned(w);
+            return puti(l == 0 ? v : trunc_to((v << l) | (v >> (unsigned(w) - l)), w));
+        }
+        if ((op == "bitcast.f32_u32" || op == "bitcast.u32_f32") && a.size() == 1) {
+            auto x = val(F, a[0]);
+            if (!x) return false;
+            return put(IVal{IVal::Int, x->u & 0xFFFFFFFFu, {}, -1});
+        }
+        if (op.starts_with("cast.") && a.size() == 1 && !vec && !depth_mode) {
+            auto x = val(F, a[0]);
+            if (!x) return false;
+            const uint64_t u = x->u;
+            if (op == "cast.u64_to_f64") return put(IVal{IVal::F64, dbits(ref_u64_round(u, 53)), {}, -1});
+            if (op == "cast.u32_to_f64") return put(IVal{IVal::F64, dbits(double(uint32_t(u))), {}, -1});
+            if (op == "cast.u64_to_f32") return put(IVal{IVal::Int, fbits(float(ref_u64_round(u, 24))), {}, -1});
+            if (op == "cast.u32_to_f32") return put(IVal{IVal::Int, fbits(float(ref_u64_round(uint32_t(u), 24))), {}, -1});
+            if (op == "cast.f64_to_u64_trunc") return puti(ref_sat_trunc_u(bitsd(u), 64));
+            if (op == "cast.f32_to_u32_trunc") return puti(ref_sat_trunc_u(double(bitsf(u)), 32));
+            if (op == "cast.f32_to_f64") return put(IVal{IVal::F64, dbits(double(bitsf(u))), {}, -1});
+            if (op == "cast.f64_to_f32") return put(IVal{IVal::Int, fbits(float(bitsd(u))), {}, -1});
+            if (op == "cast.i64_to_f64") return put(IVal{IVal::F64, dbits(double(int64_t(u))), {}, -1});
+            if (op == "cast.i32_to_f64") return put(IVal{IVal::F64, dbits(double(int32_t(uint32_t(u)))), {}, -1});
+            if (op == "cast.f64_to_i64_trunc") return puti(ref_cvtt_i64(bitsd(u)));
+            if (op == "cast.f32_to_i32_trunc") return puti(ref_cvtt_i32(double(bitsf(u))));
+        }
+        if ((op == "iadd" || op == "isub") && a.size() == 2 && (T == "v<4,i64>" || T == "v<4,u64>")) {
+            auto x = val(F, a[0]), y = val(F, a[1]);
+            if (!x || !y) return false;
+            IVal r{IVal::Vec, 0, {}, -1};
+            for (size_t l = 0; l < 4; ++l) r.v[l] = op == "iadd" ? x->v[l] + y->v[l] : x->v[l] - y->v[l];
+            return put(r);
+        }
+        if (op == "mask.lt_f64" && a.size() == 2) {  // ordered: a NaN lane is false
+            auto x = val(F, a[0]), y = val(F, a[1]);
+            if (!x || !y) return false;
+            IVal r{IVal::Vec, 0, {}, -1};
+            for (size_t l = 0; l < 4; ++l) r.v[l] = bitsd(x->v[l]) < bitsd(y->v[l]) ? ~uint64_t(0) : 0;
+            return put(r);
+        }
+        if (op == "select" && a.size() == 3 && T == "v<4,f64>") {  // vblendvpd: the qword sign bit of the mask selects
+            auto m = val(F, a[0]), x = val(F, a[1]), y = val(F, a[2]);
+            if (!m || !x || !y) return false;
+            IVal r{IVal::Vec, 0, {}, -1};
+            for (size_t l = 0; l < 4; ++l) r.v[l] = (m->v[l] >> 63) ? x->v[l] : y->v[l];
+            return put(r);
+        }
+        if ((op == "fdiv" || op == "fmin" || op == "fmax") && a.size() == 2 && T == "v<4,f64>") {
+            auto x = val(F, a[0]), y = val(F, a[1]);
+            if (!x || !y) return false;
+            IVal r{IVal::Vec, 0, {}, -1};
+            for (size_t l = 0; l < 4; ++l) {
+                const double p = bitsd(x->v[l]), q = bitsd(y->v[l]);
+                r.v[l] = dbits(op == "fdiv" ? x86_nan_bin(p, q, p / q) : op == "fmin" ? (p < q ? p : q) : (p > q ? p : q));
+            }
+            return put(r);
+        }
         return bad(std::format("operation '{}' is outside the interpreted Phase 2.2 subset", op));
     }
 };
@@ -12595,6 +13010,9 @@ public:
     std::array<uint64_t, 16> g{};
     std::array<std::array<uint64_t, 4>, 16> y{};
     bool cf = false, zf = false, sf = false, of = false;
+    // Phase 4.3: PF is modelled only as (v)ucomis* defines it (unordered); any other flag writer leaves it unknown, and a
+    // condition that reads it then stops the run (setnp / jp of an f32 / f64 cmp.eq / cmp.ne)
+    bool pf = false, pf_known = false;
     std::string err;
     uint64_t steps = 0;
     uint64_t calls = 0;
@@ -12738,6 +13156,8 @@ private:
     }
     bool cond(int cc) const {
         switch (cc) {
+            case 0xA: return pf;
+            case 0xB: return !pf;
             case 0x0: return of;
             case 0x1: return !of;
             case 0x2: return cf;
@@ -12806,6 +13226,11 @@ private:
 
     bool exec(const XInst& x) {
         cur_ = &x;
+        if (!x.vex && (x.two_byte ? ((x.op2 & 0xF0) == 0x40 || (x.op2 & 0xF0) == 0x80 || (x.op2 & 0xF0) == 0x90) : (x.op & 0xF0) == 0x70) &&
+            ((x.two_byte ? x.op2 : x.op) & 0x0E) == 0x0A && !pf_known) {
+            return fail("a parity condition reads PF that no (v)ucomis* defined");
+        }
+        if (writes_flags(x)) pf_known = false;
         if (x.vex) return exec_vex(x);
         const int w = x.opsize;
         if (x.two_byte) {
@@ -12951,6 +13376,12 @@ private:
                 } else if (x.digit == 7) {
                     r = trunc_to(uint64_t(sext_from(a, w) >> cnt), w);
                     cf = (a >> (cnt - 1)) & 1u;
+                } else if (x.digit == 0 || x.digit == 1) {  // Phase 4.3: rol / ror (CF / OF only; ZF / SF unchanged)
+                    const unsigned l = x.digit == 0 ? cnt : unsigned(w) - cnt;
+                    r = trunc_to((a << l) | (a >> (unsigned(w) - l)), w);
+                    cf = x.digit == 0 ? (r & 1u) : ((r >> (w - 1)) & 1u);
+                    of = false;
+                    return rm_put(x, w, r);
                 } else {
                     return fail("rotate outside the emulated subset");
                 }
@@ -13007,6 +13438,14 @@ private:
                     }
                     wr(0, w, trunc_to(q, w), true);
                     wr(2, w, trunc_to(r, w), true);
+                    return true;
+                }
+                if ((x.digit == 4 || x.digit == 5) && w == 64) {  // Phase 4.3: rdx:rax = rax * r/m64
+                    const uint64_t lo = g[0] * a;
+                    const uint64_t hi = x.digit == 4 ? ref_mulhi_u64(g[0], a) : ref_mulhi_i64(g[0], a);
+                    g[0] = lo;
+                    g[2] = hi;
+                    cf = of = x.digit == 4 ? hi != 0 : hi != ((lo >> 63) ? ~uint64_t(0) : 0);
                     return true;
                 }
                 return fail("mul / imul (one operand) outside the emulated subset");
@@ -13250,7 +13689,7 @@ private:
                 if (o == 0x51) {
                     Y b;
                     if (!vld(x, 4, b)) return false;
-                    v = std::sqrt(f32(b[0], 0));
+                    v = x86_sqrt(f32(b[0], 0));
                 } else {
                     uint64_t s = 0;
                     if (!rm_val(x, x.W ? 64 : 32, s)) return false;
@@ -13321,8 +13760,8 @@ private:
                 return true;
             }
             if (o == 0x58 || o == 0x59 || o == 0x5C || o == 0x5E) {  // add / mul / sub / div ps pd ss sd
-                auto f = [&](double p, double q) { return o == 0x58 ? p + q : o == 0x59 ? p * q : o == 0x5C ? p - q : p / q; };
-                auto ff = [&](float p, float q) { return o == 0x58 ? p + q : o == 0x59 ? p * q : o == 0x5C ? p - q : p / q; };
+                auto f = [&](double p, double q) { return x86_nan_bin(p, q, o == 0x58 ? p + q : o == 0x59 ? p * q : o == 0x5C ? p - q : p / q); };
+                auto ff = [&](float p, float q) { return x86_nan_bin(p, q, o == 0x58 ? p + q : o == 0x59 ? p * q : o == 0x5C ? p - q : p / q); };
                 Y b;
                 if (!vld(x, x.pp == 3 ? 8 : x.pp == 2 ? 4 : P, b)) return false;
                 Y a = y[size_t(x.vvvv)];
@@ -13372,6 +13811,8 @@ private:
                 const bool un = std::isnan(p) || std::isnan(q);
                 zf = un || p == q;
                 cf = un || p < q;
+                pf = un;
+                pf_known = true;
                 sf = of = false;
                 return true;
             }
@@ -13381,7 +13822,7 @@ private:
                 Y a = y[size_t(x.vvvv)];
                 const double p = bitsd(a[0]), q = bitsd(b[0]);
                 // vminsd / vmaxsd return the second (source) operand unless the strict comparison holds.
-                a[0] = o == 0x51 ? dbits(std::sqrt(q)) : o == 0x5D ? (p < q ? a[0] : b[0]) : (p > q ? a[0] : b[0]);
+                a[0] = o == 0x51 ? dbits(x86_sqrt(q)) : o == 0x5D ? (p < q ? a[0] : b[0]) : (p > q ? a[0] : b[0]);
                 put(x.reg, a, false);
                 return true;
             }
@@ -13394,6 +13835,61 @@ private:
                     for (int h = 0; h < 2; ++h) r[size_t(q)] |= f32(a[size_t(q)], h) < f32(b[size_t(q)], h) ? uint64_t(0xFFFFFFFFu) << (32 * h) : 0;
                 }
                 put(x.reg, r, L);
+                return true;
+            }
+            // ---- Phase 4.3 ----
+            if (o == 0xC2 && x.pp == 1 && (x.imm & 0x1F) == 0x11) {  // vcmppd LT_OQ
+                Y b;
+                if (!vld(x, P, b)) return false;
+                const Y& a = y[size_t(x.vvvv)];
+                Y r{};
+                for (int q = 0; q < lanes; ++q) r[size_t(q)] = bitsd(a[size_t(q)]) < bitsd(b[size_t(q)]) ? ~uint64_t(0) : 0;
+                put(x.reg, r, L);
+                return true;
+            }
+            if ((o == 0xD4 || o == 0xFB) && x.pp == 1) {  // vpaddq / vpsubq
+                Y b;
+                if (!vld(x, P, b)) return false;
+                const Y& a = y[size_t(x.vvvv)];
+                Y r{};
+                for (int q = 0; q < lanes; ++q) r[size_t(q)] = o == 0xD4 ? a[size_t(q)] + b[size_t(q)] : a[size_t(q)] - b[size_t(q)];
+                put(x.reg, r, L);
+                return true;
+            }
+            if ((o == 0x5D || o == 0x5F) && x.pp == 1) {  // vminpd / vmaxpd: the source unless strict
+                Y b;
+                if (!vld(x, P, b)) return false;
+                const Y& a = y[size_t(x.vvvv)];
+                Y r{};
+                for (int q = 0; q < lanes; ++q) {
+                    const double p = bitsd(a[size_t(q)]), qq = bitsd(b[size_t(q)]);
+                    r[size_t(q)] = (o == 0x5D ? p < qq : p > qq) ? a[size_t(q)] : b[size_t(q)];
+                }
+                put(x.reg, r, L);
+                return true;
+            }
+            if (o == 0x2A && x.pp == 3) {  // vcvtsi2sd xmm, vvvv, r/m32|64
+                uint64_t sv = 0;
+                if (!rm_val(x, x.W ? 64 : 32, sv)) return false;
+                Y a = y[size_t(x.vvvv)];
+                a[0] = dbits(x.W ? double(int64_t(sv)) : double(int32_t(uint32_t(sv))));
+                put(x.reg, a, false);
+                return true;
+            }
+            if (o == 0x2C && (x.pp == 2 || x.pp == 3)) {  // vcvttss2si / vcvttsd2si r32|64, xmm/m
+                Y b;
+                if (!vld(x, x.pp == 3 ? 8 : 4, b)) return false;
+                const double v = x.pp == 3 ? bitsd(b[0]) : double(f32(b[0], 0));
+                wr(x.reg, x.W ? 64 : 32, x.W ? ref_cvtt_i64(v) : uint64_t(ref_cvtt_i32(v)), true);
+                return true;
+            }
+            if (o == 0x5A && (x.pp == 2 || x.pp == 3)) {  // vcvtss2sd / vcvtsd2ss
+                Y b;
+                if (!vld(x, x.pp == 2 ? 4 : 8, b)) return false;
+                Y a = y[size_t(x.vvvv)];
+                if (x.pp == 2) a[0] = dbits(double(f32(b[0], 0)));
+                else a[0] = set32(a[0], 0, float(bitsd(b[0])));
+                put(x.reg, a, false);
                 return true;
             }
             return fail(std::format("VEX map1 '{}' (opc {:02X} pp {}) outside the emulated subset", x.mnemonic, o, x.pp));
@@ -13533,6 +14029,35 @@ private:
                 const size_t sh = 32 * (l & 1);
                 r[l / 2] |= uint64_t(uint32_t(((m[l / 2] >> sh) & 0x80000000u ? b : a)[l / 2] >> sh)) << sh;
             }
+            put(x.reg, r, L);
+            return true;
+        }
+        if (x.map == 3 && x.opc == 0x4B && x.pp == 1) {  // Phase 4.3: vblendvpd dst, vvvv, rm, is4 (qword sign bit)
+            Y b;
+            if (!vld(x, P, b)) return false;
+            const Y a = y[size_t(x.vvvv)], m = y[size_t((x.imm >> 4) & 15)];
+            Y r{};
+            for (int q = 0; q < lanes; ++q) r[size_t(q)] = (m[size_t(q)] >> 63) ? b[size_t(q)] : a[size_t(q)];
+            put(x.reg, r, L);
+            return true;
+        }
+        if (x.map == 3 && x.opc >= 0x08 && x.opc <= 0x0B && x.pp == 1) {  // Phase 4.3: vroundps / vroundpd / vroundss / vroundsd
+            const bool sc = x.opc >= 0x0A, dbl = (x.opc & 1) != 0;
+            if ((x.imm & 0xFC) != 0x08) return fail("vround* with a rounding control outside 0x08..0x0B");
+            Y b;
+            if (!vld(x, sc ? (dbl ? 8 : 4) : P, b)) return false;
+            const uint64_t md = uint64_t(x.imm) & 3;
+            const uint64_t mode = md == 0 ? 0 : md == 1 ? 1 : md == 2 ? 2 : 3;
+            const auto rd = [&](uint64_t u) { return dbits(ref_round_d(bitsd(u), mode)); };
+            const auto rf = [&](uint64_t u, int h) { return uint64_t(ref_round_f(uint32_t(u >> (32 * h)), mode)); };
+            if (sc) {
+                Y a = y[size_t(x.vvvv)];
+                a[0] = dbl ? rd(b[0]) : ((a[0] & ~0xFFFFFFFFull) | rf(b[0], 0));
+                put(x.reg, a, false);
+                return true;
+            }
+            Y r{};
+            for (int q = 0; q < lanes; ++q) r[size_t(q)] = dbl ? rd(b[size_t(q)]) : (rf(b[size_t(q)], 0) | rf(b[size_t(q)], 1) << 32);
             put(x.reg, r, L);
             return true;
         }
@@ -13767,6 +14292,8 @@ inline SearchContract search_contract(const UnitModel& M, TierReport& R) {
 
 // Differential binding: every run executes the TCB listing on the concrete emulator and the @wave semantics on the
 // independent interpreter; results, region_mut bytes and the Win64 non-volatile state must agree bit-exactly.
+inline std::optional<uint64_t> size_bound_of(const UnitModel& M, std::string_view p);
+
 inline void differential(const UnitModel& M, std::span<const XInst> X0, TierReport& R, DiffStats& S, const SearchContract& SC) {
     const std::vector<XInst>* all = M.xall;
     std::span<const XInst> A = all ? std::span<const XInst>(*all) : X0;
@@ -13909,6 +14436,17 @@ inline void differential(const UnitModel& M, std::span<const XInst> X0, TierRepo
                 }
                 ++enum_runs;
             }
+            // Phase 4.3: an unsigned scalar under req proof.size(P <= B) is drawn inside its contract (the caller guarantees
+            // the bound; e.g. the step count of an RK4 integrator would otherwise drive the reference interpreter through
+            // 2^63 iterations). Out-of-contract draws fold into [0, B]; every fourth run takes the boundary B itself.
+            for (size_t pi = 0; pi < M.params.size(); ++pi) {
+                const Param& p = M.params[pi];
+                if (p.region || p.fp() || int(pi) == M.trip || roles.extent[pi] || roles.budget[pi] || !int_bits(p.type) ||
+                    is_signed_t(p.type)) {
+                    continue;
+                }
+                if (const auto b = size_bound_of(M, p.name); b && argv[pi] > *b) argv[pi] = rep % 4 == 3 ? *b : argv[pi] % (*b + 1);
+            }
             const bool sorted_run = SC.region >= 0 && region_of[size_t(SC.region)] >= 0 && rep % 2 == 1;
             // ---- Phase 2.4: two identical reference hosts (one per side) --------------------------------
             std::optional<CapHost> host_ir, host_mc;
@@ -13949,7 +14487,7 @@ inline void differential(const UnitModel& M, std::span<const XInst> X0, TierRepo
             // ---- the machine code on the emulator -------------------------------------------------------
             Emu E;
             Emu::Seg st{"stack", kStackBase, std::vector<uint8_t>(kStackBytes, 0xCC), true, -1};
-            Emu::Seg ctx{"ctx", kCtxBase, std::vector<uint8_t>(sizeof(abi::KernelCtx), 0), false, -1};
+            Emu::Seg ctx{"ctx", kCtxBase, std::vector<uint8_t>(abi::kernel_ctx_bytes(M.params.size()), 0), false, -1};
             Emu::Seg ro{"rodata", kRoBase, std::vector<uint8_t>(sizeof(abi::kRodata)), false, -1};
             std::memcpy(ro.b.data(), &abi::kRodata, sizeof(abi::kRodata));
             std::vector<uint64_t> base(regs.size(), 0);
@@ -13967,7 +14505,7 @@ inline void differential(const UnitModel& M, std::span<const XInst> X0, TierRepo
             std::memcpy(ctx.b.data(), &robase, 8);
             for (size_t pi = 0; pi < M.params.size(); ++pi) {
                 const uint64_t v = region_of[pi] >= 0 ? base[size_t(region_of[pi])] : argv[pi];
-                std::memcpy(ctx.b.data() + abi::kCtxArgOffset + 8 * pi, &v, 8);
+                std::memcpy(ctx.b.data() + abi::ctx_arg_offset(pi), &v, 8);
             }
             E.segs.push_back(std::move(st));
             E.segs.push_back(std::move(ctx));
@@ -14039,10 +14577,10 @@ inline void differential(const UnitModel& M, std::span<const XInst> X0, TierRepo
                     const bool cap_args = k >= size_t(abi::kCtxCapArgsOffset) && k < size_t(abi::kCtxCapArgsOffset) + 32;
                     uint8_t want = 0;
                     if (k < 8) want = uint8_t(robase >> (8 * k));
-                    else if (k >= size_t(abi::kCtxArgOffset) && k < size_t(abi::kCtxArgOffset) + 8 * M.params.size()) {
-                        const size_t pi = (k - size_t(abi::kCtxArgOffset)) / 8;
+                    else if (const int ai = abi::ctx_arg_index(int64_t(k & ~size_t(7)), M.params.size()); ai >= 0) {
+                        const size_t pi = size_t(ai);
                         const uint64_t v = region_of[pi] >= 0 ? base[size_t(region_of[pi])] : argv[pi];
-                        want = uint8_t(v >> (8 * ((k - size_t(abi::kCtxArgOffset)) % 8)));
+                        want = uint8_t(v >> (8 * (k % 8)));
                     } else if (k >= size_t(abi::kCtxWatchdogFlagOffset) && k < size_t(abi::kCtxWatchdogFlagOffset) + 8) {
                         want = uint8_t(uint64_t(0x4000'0000ull) >> (8 * (k - size_t(abi::kCtxWatchdogFlagOffset))));
                     } else if (M.pool && k >= size_t(abi::kCtxConstPoolOffset) && k < size_t(abi::kCtxConstPoolOffset) + 8) {
@@ -14250,8 +14788,9 @@ inline void wf_body(const UnitModel& M, const std::vector<Param>& params, const 
                 }
                 for (size_t k = 0; k < ch.iters.size(); ++k) {
                     // Phase 2.4: a capability unit may carry binary64 loop state (e.g. a Newton iterate) through a wave.while.
+                    // Phase 4.3: so may any unit (an @fn helper has no wave.for: its f64 accumulators ride a step-budget loop).
                     const std::string it_ty = ty(ch.iters[k].second);
-                    if (!int_bits(it_ty) && !(M.phase24() && it_ty == "f64")) {
+                    if (!int_bits(it_ty) && it_ty != "f64") {
                         fail(R, "tier1.p22_while", where, std::format("'{}': iter {} is not an integer value", h, ch.iters[k].first));
                     }
                 }
@@ -14346,10 +14885,15 @@ inline void wf_body(const UnitModel& M, const std::vector<Param>& params, const 
                                 for (const Param& q : params) {
                                     if (q.name == a) ap = &q;
                                 }
-                                if (!ap || !ap->region || ap->elem != fp.elem || (fp.mut && !ap->mut)) {
+                                const auto lt = ap ? std::nullopt : parse_local_type(ty(a));  // Phase 4.3: a local.buf argument
+                                if (lt ? lt->first != fp.elem : (!ap || !ap->region || ap->elem != fp.elem || (fp.mut && !ap->mut))) {
                                     fail(R, "tier1.p22_call", where, std::format("'{}': argument {} is not a region<{}>", h, a, fp.elem));
                                 }
-                            } else if (ty(a) != fp.type) {
+                            } else if (ty(a) != fp.type &&
+                                       !(ty(a).empty() && parse_lit(a) && (fp.type == "u64" || fp.type == "u32" || fp.type == "i64" ||
+                                                                           fp.type == "i32"))) {
+                                // Phase 4.3: an integer literal argument (needed to bind a callee region length to a constant
+                                // region extent, e.g. call.direct(f, A, N, C, 4) for C:region<u8,4>) is typed by the parameter
                                 fail(R, "tier1.p22_call", where,
                                      std::format("'{}': argument {} : {} != parameter {} : {}", h, a, ty(a), fp.name, fp.type));
                             }
@@ -15038,6 +15582,7 @@ private:
     };
     const UnitModel& M_;
     TierReport& R_;
+    std::map<std::string, int, std::less<>> local_reg_;  // Phase 4.3: "depth#lhs" -> regs_ index of a local.buf
     std::vector<bv::ALit> path_;
     std::vector<SymRegion> regs_;
     bool emit_ = true;
@@ -15747,13 +16292,7 @@ private:
     void field_check(Frame& F, const std::string& head, std::string_view rtok, std::string_view field) {
         SymRegion* r = region(F, rtok);
         if (!r) return;
-        const StructDecl* sd = M_.types.find_struct(r->elem);
-        const StructField* fld = nullptr;
-        if (sd) {
-            for (const StructField& f : sd->fields) {
-                if (f.name == trim(field)) fld = &f;
-            }
-        }
+        const auto fld = field_path(M_.types, M_.types.find_struct(r->elem), field);
         if ((!fld || fld->offset + fld->size > r->es) && emit_) {
             failed = true;
             fail(R_, "tier2.p22_bounds", head, "field outside its element");
@@ -15772,6 +16311,28 @@ private:
         };
         auto put = [&](SymV v) { F.env[d.lhs] = std::move(v); };
         auto putb = [&](const bv::BV& b) { put(bvs(canon(b, T))); };
+        if (op.starts_with("local.buf")) {  // Phase 4.3: a zeroed frame-local region of constant length N
+            const auto lt = parse_local_type(T);
+            if (!lt) {
+                put(SymV{});
+                return;
+            }
+            const std::string key = std::format("{}#{}", F.depth, d.lhs);
+            int ri = -1;
+            if (auto it = local_reg_.find(key); it != local_reg_.end()) ri = it->second;
+            if (ri < 0) {
+                SymRegion r{d.lhs, c64(lt->second), elem_size(lt->first), true, lt->first, {}, {}};
+                if (auto eb = region_elem_bytes(lt->first, M_.types)) r.es = *eb;
+                regs_.push_back(std::move(r));
+                ri = int(regs_.size() - 1);
+                local_reg_[key] = ri;
+            }
+            SymV v;
+            v.k = SymV::Reg;
+            v.region = ri;
+            put(v);
+            return;
+        }
         if (op == "const.bool" && a.size() == 1 && (trim(a[0]) == "true" || trim(a[0]) == "false")) {
             putb(c64(trim(a[0]) == "true" ? 1 : 0));
             return;
@@ -16248,8 +16809,14 @@ inline void tier2_machine(const UnitModel& M, std::span<const XInst> X0, TierRep
                 ++slots;
             }
         }
-        if (entry && M.spill_auto && scratch_hi > 16ull * XS && scratch_hi - 16ull * XS > M.spill_max_scratch) {
-            fail(R, "tier2.p22_spill_slot", sv.name, std::format("{} scratch bytes exceed abi.spill_frame(auto, max_scratch={})", scratch_hi - 16ull * XS, M.spill_max_scratch));
+        // Phase 4.3: the local.buf area of the @wave sits below the spill slots, on top of max_scratch (as in the TCB)
+        uint64_t wave_locals = 0;
+        if (auto it = M.locals.find("@wave"); it != M.locals.end()) {
+            for (const UnitModel::LocalBuf& l : it->second) wave_locals += (uint64_t(l.es) * l.n + 31) / 32 * 32;
+        }
+        if (entry && M.spill_auto && scratch_hi > 16ull * XS && scratch_hi - 16ull * XS > M.spill_max_scratch + wave_locals) {
+            fail(R, "tier2.p22_spill_slot", sv.name, std::format("{} scratch bytes exceed abi.spill_frame(auto, max_scratch={}){}", scratch_hi - 16ull * XS,
+                                                                 M.spill_max_scratch, wave_locals ? std::format(" + {} local.buf bytes", wave_locals) : std::string()));
         }
     }
     R.proofs.push_back(std::format("Phase 2.2 machine SAT: {} div / idiv guard windows #DE-free on every path, {} rsp-relative accesses confined "
@@ -16328,7 +16895,9 @@ inline std::vector<CounterLoop> counter_loops(const UnitModel& M, std::span<cons
     std::vector<CounterLoop> out;
     // Phase 2.3: KernelCtx reloads through the entry's prologue copy of r9 (see ctx_alias_regs)
     const uint16_t alias = entry ? ctx_alias_regs(M, X) : uint16_t(0);
-    static constexpr int kFnArgRegs[4] = {1, 2, 8, 9};  // @fn internal convention: rcx, rdx, r8, r9 (positional)
+    // @fn internal convention (Phase 4.3: 12 parameters): the k-th GPR-class parameter in rcx, rdx, r8, r9, r11, rsi, rdi,
+    // rbx, r12..r15 (f32 / f64 parameters travel in xmm registers and do not advance k)
+    static constexpr int kFnArgRegs[12] = {1, 2, 8, 9, 11, 6, 7, 3, 12, 13, 14, 15};
     for (size_t i = 1; i < X.size(); ++i) {
         const XInst& j = X[i];
         if (j.flow != Flow::Jcc || j.cc != 5 || j.target > int64_t(j.offset) || !is_dec(X[i - 1]) || X[i - 1].mem) continue;
@@ -16367,9 +16936,11 @@ inline std::vector<CounterLoop> counter_loops(const UnitModel& M, std::span<cons
                     }
                 } else if (fn) {
                     // Phase 2.3: an @fn helper budget max_steps = P over its own u64 parameter P (positional GPR argument)
-                    for (size_t k = 0; k < 4 && k < fn->params.size(); ++k) {
+                    size_t g = 0;
+                    for (size_t k = 0; k < fn->params.size() && g < 12; ++k) {
                         const Param& fp = fn->params[k];
-                        if (kFnArgRegs[k] == reg && !fp.region && fp.type == "u64") L.param = fn->name + "." + fp.name;
+                        if (!fp.region && (fp.type == "f32" || fp.type == "f64")) continue;
+                        if (kFnArgRegs[g++] == reg && !fp.region && fp.type == "u64") L.param = fn->name + "." + fp.name;
                     }
                 }
                 break;
@@ -16388,9 +16959,9 @@ inline std::vector<CounterLoop> counter_loops(const UnitModel& M, std::span<cons
                 from = *d;
                 continue;
             }
-            if (entry && !x.two_byte && !x.vex && x.op == 0x8B && x.mem && x.opsize == 64 && x.m.index < 0 && x.m.disp >= abi::kCtxArgOffset &&
-                (x.m.disp - abi::kCtxArgOffset) % 8 == 0) {
-                const size_t pi = size_t((x.m.disp - abi::kCtxArgOffset) / 8);
+            if (entry && !x.two_byte && !x.vex && x.op == 0x8B && x.mem && x.opsize == 64 && x.m.index < 0 &&
+                abi::ctx_arg_index(x.m.disp, abi::kKernelCtxMaxArgs) >= 0) {
+                const size_t pi = size_t(abi::ctx_arg_index(x.m.disp, abi::kKernelCtxMaxArgs));
                 bool ctx = x.m.base >= 0 && ((alias >> x.m.base) & 1u);
                 for (const auto& [name, g] : M.reg_in) ctx = ctx || (name == "ctx" && int(g) == x.m.base);
                 if (ctx && pi < M.params.size()) L.param = M.params[pi].name;
@@ -16706,7 +17277,34 @@ inline void tier3(const UnitModel& M, std::span<const XInst> X0, TierReport& R) 
     std::string fn_bounds;
     if (cyclic) fail(R, "tier3.p22_call_graph", "machine code", "the static call graph has a cycle");
     if (n > 1 || !M.fns.empty()) {
-        const uint64_t limit = std::min<uint64_t>(M.cg_max_stack ? M.cg_max_stack : 4096, 4096);
+        // Phase 4.3: local.buf bytes (each rounded to 32) widen the stack budgets: the IR bound plus the largest local
+        // area reachable from the span, capped at 16 KiB (the TCB applies the same rule).
+        std::vector<uint64_t> lreach(n, 0);
+        auto own_local = [&](size_t i) {
+            uint64_t b = 0;
+            if (auto it = M.locals.find(i == 0 ? std::string("@wave") : spans[i].name); it != M.locals.end()) {
+                for (const UnitModel::LocalBuf& l : it->second) b += (uint64_t(l.es) * l.n + 31) / 32 * 32;
+            }
+            return b;
+        };
+        {
+            std::vector<int> lc(n, 0);
+            std::function<void(size_t)> lr = [&](size_t i) {
+                lc[i] = 1;
+                uint64_t m = 0;
+                for (size_t j : callees[i]) {
+                    if (lc[j] == 0) lr(j);
+                    if (lc[j] == 2) m = std::max(m, lreach[j]);
+                }
+                lreach[i] = own_local(i) + m;
+                lc[i] = 2;
+            };
+            for (size_t i = 0; i < n; ++i) {
+                if (!lc[i]) lr(i);
+            }
+        }
+        uint64_t limit = std::min<uint64_t>(M.cg_max_stack ? M.cg_max_stack : 4096, 4096);
+        if (lreach[0] != 0) limit = std::min<uint64_t>(limit + lreach[0], 16384);
         if (!M.call_graph || depth[0] > M.cg_max_depth || stack[0] > limit) {
             fail(R, "tier3.p22_call_graph", "machine code", std::format("depth {} / stack {} B vs abi.call_graph(max_depth={}, max_stack_bytes={})", depth[0], stack[0], M.cg_max_depth, M.cg_max_stack));
         }
@@ -16715,8 +17313,10 @@ inline void tier3(const UnitModel& M, std::span<const XInst> X0, TierReport& R) 
         }
         for (size_t i = 1; i < n; ++i) {
             const UnitModel::Fn* f = M.find_fn(spans[i].name);
-            if (!f || !f->has_stack_bound || stack[i] > f->stack_bound) {
-                fail(R, "tier3.p22_call_graph", spans[i].name, std::format("worst-case stack {} B exceeds proof.stack_bound({})", stack[i], f ? f->stack_bound : 0));
+            const uint64_t fb = f ? (lreach[i] ? std::min<uint64_t>(uint64_t(f->stack_bound) + lreach[i], 16384) : f->stack_bound) : 0;
+            if (!f || !f->has_stack_bound || stack[i] > fb) {
+                fail(R, "tier3.p22_call_graph", spans[i].name, std::format("worst-case stack {} B exceeds proof.stack_bound({}){}", stack[i], f ? f->stack_bound : 0,
+                                                                            lreach[i] ? std::format(" + {} local.buf bytes", lreach[i]) : std::string()));
             } else {
                 fn_bounds += std::format(" {}={}<={}", f->name, stack[i], f->stack_bound);
             }
@@ -17017,7 +17617,7 @@ inline MRun run_machine(const UnitModel& M, std::span<const XInst> A, const Inpu
     MRun out;
     Emu E;
     Emu::Seg st{"stack", kStackBase, std::vector<uint8_t>(kStackBytes, 0xCC), true, -1};
-    Emu::Seg ctx{"ctx", kCtxBase, std::vector<uint8_t>(sizeof(abi::KernelCtx), 0), false, -1};
+    Emu::Seg ctx{"ctx", kCtxBase, std::vector<uint8_t>(abi::kernel_ctx_bytes(M.params.size()), 0), false, -1};
     Emu::Seg ro{"rodata", kRoBase, std::vector<uint8_t>(sizeof(abi::kRodata)), false, -1};
     std::memcpy(ro.b.data(), &abi::kRodata, sizeof(abi::kRodata));
     std::vector<uint64_t> base(in.regs.size(), 0);
@@ -17035,7 +17635,7 @@ inline MRun run_machine(const UnitModel& M, std::span<const XInst> A, const Inpu
     std::memcpy(ctx.b.data(), &robase, 8);
     for (size_t pi = 0; pi < M.params.size() && pi < abi::kKernelCtxMaxArgs; ++pi) {
         const uint64_t v = in.region_of[pi] >= 0 ? base[size_t(in.region_of[pi])] : in.argv[pi];
-        std::memcpy(ctx.b.data() + abi::kCtxArgOffset + 8 * pi, &v, 8);
+        std::memcpy(ctx.b.data() + abi::ctx_arg_offset(pi), &v, 8);
     }
     E.segs.push_back(std::move(st));
     E.segs.push_back(std::move(ctx));
@@ -19498,7 +20098,9 @@ inline void tier1(const UnitModel& M, std::span<const XInst> X0, TierReport& R) 
             const XInst& x = A[i];
             calls += x.call && !std::ranges::any_of(M.spans, [&](const FunctionSpan& s) { return int64_t(s.offset) == x.target; });
             cap_block += ctx_based(x, ctx[i]) && x.m.disp + int64_t(p22::access_width(x)) > int64_t(abi::kKernelCtxLegacyBytes) &&
-                         !M.site_at(&ConstSite::base, x.offset);  // Phase S2: the const_pool pointer of a const.load site
+                         !M.site_at(&ConstSite::base, x.offset) &&  // Phase S2: the const_pool pointer of a const.load site
+                         !(x.m.index < 0 && x.m.disp >= abi::kCtxArgExtOffset && abi::ctx_arg_index(x.m.disp, M.params.size()) >= 0 &&
+                           p22::access_width(x) <= 8);  // Phase 4.3: arg[7..11] in the KernelCtxExt tail
         }
         if (M.cap_gate || M.cert_used || M.cert_watchdog || M.n_cap_io || M.n_polls || calls || cap_block) {
             fail(R, "tier1.p24_isolation", "unit",

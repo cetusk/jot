@@ -2411,7 +2411,7 @@ JOT_NOINLINE inline std::expected<GatePlan*, std::string> bind_unit(const Execut
 
 JOT_NOINLINE inline std::unexpected<std::string> explain_arity(const IrContract& contract, const GatePlan& P, size_t nargs) {
     if (nargs != contract.params.size()) return refuse("{} arguments for {} @axiom parameters", nargs, contract.params.size());
-    if (nargs > abi::kKernelCtxMaxArgs) return refuse("more than 7 parameters do not fit the KernelCtx");
+    if (nargs > abi::kKernelCtxMaxArgs) return refuse("more than 12 parameters do not fit the KernelCtx (+ KernelCtxExt)");
     if (!P.plan.reqs_ok) return refuse("arena / borrow / pow2 precondition names no parameter of the required kind");
     return refuse("a proof.align / arena.reserve_va alignment is not a power of two");
 }
@@ -2701,8 +2701,10 @@ inline std::expected<GenericResult, std::string> wave_generic_call(const Executa
     // KernelCtx is an implicit-lifetime aggregate. A pure unit may read only rodata, arg[0..6], *watchdog_flag and
     // const_pool, so exactly the first cache line and the four host words below are initialized; a capability unit's dispatcher also
     // reads cap_args / region_bounds, so a supervised call starts from an all-zero context.
-    alignas(abi::KernelCtx) std::byte ctx_mem[sizeof(abi::KernelCtx)];
-    std::memset(ctx_mem, 0, Supervised ? sizeof(ctx_mem) : abi::kKernelCtxLegacyBytes);  // unused arg[] slots read as zero
+    // Phase 4.3: a unit with 8..12 parameters reads arg[7..11] from the KernelCtxExt tail (ctx + 320), zeroed here too.
+    alignas(abi::KernelCtxExt) std::byte ctx_mem[sizeof(abi::KernelCtxExt)];
+    std::memset(ctx_mem, 0, Supervised ? sizeof(abi::KernelCtx) : abi::kKernelCtxLegacyBytes);  // unused arg[] slots read as zero
+    if (n > abi::kKernelCtxCoreArgs) std::memset(ctx_mem + abi::kCtxArgExtOffset, 0, abi::kKernelCtxExtBytes - abi::kCtxArgExtOffset);
     abi::KernelCtx& ctx = *std::launder(reinterpret_cast<abi::KernelCtx*>(ctx_mem));
     ctx.rodata = &abi::kRodata;
     ctx.watchdog_flag = watchdog_flag;  // Phase 2.4: always a readable u64 (a static zero or the live watchdog flag)
@@ -2712,7 +2714,7 @@ inline std::expected<GenericResult, std::string> wave_generic_call(const Executa
     ctx.const_pool = contract.const_pool ? contract.const_pool->bytes.data() : nullptr;
     uint64_t reg[4] = {0, 0, 0, 0};  // rcx, rdx, r8, (GateParam::kNoSlot: KernelCtx only, never passed)
     for (size_t i = 0; i < n; ++i) {
-        ctx.arg[i] = args[i].raw;
+        std::memcpy(ctx_mem + abi::ctx_arg_offset(i), &args[i].raw, 8);
         reg[P.param[i].slot] = args[i].raw;
     }
     const void* r9 = P.r9_rodata ? static_cast<const void*>(&abi::kRodata) : static_cast<const void*>(&ctx);

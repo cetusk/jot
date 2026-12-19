@@ -569,6 +569,81 @@ struct Pipeline {
     bool ok() const { return irc.ok && cert.verified && provenance_ok; }
 };
 
+// ---- Phase 4.3 §2.6: developer diagnostics ------------------------------------------------------------------------------
+// "file:line:col: error: ..." + source excerpt + caret for parse / import errors, and the source line of each verify_ir
+// finding. Printed to stderr after the command's own output and never with --json (whose fields are unchanged).
+std::string g_source_diag;
+void note_parse_error(const ParseError& e, const std::filesystem::path& entry) {
+    if (g_source_diag.empty()) g_source_diag = render_parse_error(e, entry);
+}
+void note_ir_diagnostics(const UnitIR& ir, const std::vector<Diagnostic>& diags, const std::filesystem::path& entry) {
+    size_t shown = 0;
+    for (const Diagnostic& d : diags) {
+        if (shown == 8) break;
+        const std::string hay = d.where + " " + d.message;
+        size_t line = 0, best = 0;
+        std::string file;
+        for (const Directive& D : ir.directives) {
+            auto walk = [&](auto&& self, const std::vector<Stmt>& body) -> void {
+                for (const Stmt& st : body) {
+                    if (st.line != 0 && st.head.size() >= 6 && st.head.size() > best && hay.find(st.head) != std::string::npos) {
+                        best = st.head.size();
+                        line = st.line;
+                        file = D.file;
+                    }
+                    self(self, st.body);
+                }
+            };
+            walk(walk, D.body);
+        }
+        if (line == 0) {  // a directive-level finding: "@fn name", "@wave", "@axiom", ...
+            for (const Directive& D : ir.directives) {
+                if (D.line == 0) continue;
+                const std::string word = D.header.substr(0, D.header.find_first_of(" (<"));
+                const std::string tag = "@" + D.name;
+                const bool named = !word.empty() && (d.where == tag + " " + word || d.where.starts_with(tag + " " + word + " ") ||
+                                                     d.where.starts_with(tag + " " + word + ":"));
+                if (named || (line == 0 && d.where == tag)) {
+                    line = D.line;
+                    file = D.file;
+                    if (named) break;
+                }
+            }
+        }
+        if (line == 0) continue;
+        g_source_diag += render_source_excerpt(file.empty() ? entry : std::filesystem::path(file), line, 0, d.code + ": " + d.message);
+        ++shown;
+    }
+}
+
+// A compiler error: the statement its text quotes ('operand', 'callee', ...), with the caret under that token.
+void note_compile_error(const UnitIR& ir, const std::string& msg, const std::filesystem::path& entry) {
+    const size_t before = g_source_diag.size();
+    note_ir_diagnostics(ir, {Diagnostic{"compile", "", msg}}, entry);
+    if (g_source_diag.size() != before) return;
+    for (size_t q = msg.find('\''); q != std::string::npos; q = msg.find('\'', q + 1)) {
+        const size_t e = msg.find('\'', q + 1);
+        if (e == std::string::npos) break;
+        const std::string tok = msg.substr(q + 1, e - q - 1);
+        q = e;
+        if (tok.empty() || tok.size() > 80) continue;
+        for (const Directive& D : ir.directives) {
+            size_t line = 0;
+            auto walk = [&](auto&& self, const std::vector<Stmt>& body) -> void {
+                for (const Stmt& st : body) {
+                    if (line == 0 && st.line != 0 && st.head.find(tok) != std::string::npos) line = st.line;
+                    self(self, st.body);
+                }
+            };
+            walk(walk, D.body);
+            if (line != 0) {
+                g_source_diag += render_source_excerpt(D.file.empty() ? entry : std::filesystem::path(D.file), line, 0, msg, tok);
+                return;
+            }
+        }
+    }
+}
+
 std::expected<Pipeline, std::string> run_pipeline(const std::filesystem::path& path) {
     Pipeline P;
     P.path = path.string();
@@ -578,14 +653,20 @@ std::expected<Pipeline, std::string> run_pipeline(const std::filesystem::path& p
     auto src = read_file(path);
     if (!src) return std::unexpected(src.error());
     auto ir = parse_jots(*src);
-    if (!ir) return std::unexpected(std::format("parse error: {}", ir.error().str()));
+    if (!ir) {
+        note_parse_error(ir.error(), path);
+        return std::unexpected(std::format("parse error: {}", ir.error().str()));
+    }
     std::string lf = *src;
     std::erase(lf, '\r');
     P.source_canonical = (lf == format_jots(*ir));
     // Phase S2: from here on the unit is self-contained -- every digest, certificate and cache key covers its imports.
     const size_t imports = ir->count("import"), own = ir->directives.size() - imports;
     auto merged = resolve_imports(std::move(*ir), path);
-    if (!merged) return std::unexpected(std::format("import error: {}", merged.error().str()));
+    if (!merged) {
+        note_parse_error(merged.error(), path);
+        return std::unexpected(std::format("import error: {}", merged.error().str()));
+    }
     P.ir = std::move(*merged);
     if (imports != 0) {
         P.steps.push_back(std::format("[import]      OK  {} @import directive(s) resolved, {} imported directive(s) spliced", imports,
@@ -626,6 +707,7 @@ std::expected<Pipeline, std::string> run_pipeline(const std::filesystem::path& p
 
     // ---- Minimal TCB: IR obligations ---------------------------------------------------
     P.irc = verify_ir(P.ir);
+    if (!P.irc.ok) note_ir_diagnostics(P.ir, P.irc.diagnostics, path);
     const IrContract& c = P.irc.contract;
     if (P.irc.ok) {
         std::string regions;
@@ -651,7 +733,10 @@ std::expected<Pipeline, std::string> run_pipeline(const std::filesystem::path& p
     }
     if (n_lower == 1 && n_tmpl == 0 && P.ir.find("unit")) {
         auto cu = compile_wave_unit(P.ir);
-        if (!cu) return std::unexpected(std::format("encoder: wave compiler: {}", cu.error()));
+        if (!cu) {
+            note_compile_error(P.ir, cu.error(), path);
+            return std::unexpected(std::format("encoder: wave compiler: {}", cu.error()));
+        }
         P.kernel = std::move(cu->kernel);
         P.fn_spans = std::move(cu->fn_spans);
         P.fns = std::move(cu->fns);
@@ -659,7 +744,10 @@ std::expected<Pipeline, std::string> run_pipeline(const std::filesystem::path& p
         P.call_stack_bytes = cu->call_stack_bytes;
     } else {
         auto k = compile_unit(P.ir);
-        if (!k) return std::unexpected(std::format("encoder: {}", k.error()));
+        if (!k) {
+            note_compile_error(P.ir, k.error(), path);
+            return std::unexpected(std::format("encoder: {}", k.error()));
+        }
         P.kernel = std::move(*k);
     }
     P.steps.push_back(std::format("[encode]      template={}  code={} B  hot loop @0x{:04x} ({} B, {}B-aligned: {})",
@@ -668,6 +756,25 @@ std::expected<Pipeline, std::string> run_pipeline(const std::filesystem::path& p
 
     // ---- Minimal TCB: machine code -------------------------------------------------------
     P.cert = certify_unit(P.ir, P.kernel.code, P.fn_spans);
+    if (!P.cert.verified) {  // Phase 4.3 §2.6: a machine-code finding names the wave op (provenance) of its pc, hence its line
+        std::vector<Diagnostic> linked;
+        for (const Diagnostic& d : P.cert.diagnostics) {
+            Diagnostic l = d;
+            if (d.where.starts_with("pc=0x")) {
+                uint64_t pc = 0;
+                const std::string_view hx = std::string_view(d.where).substr(5);
+                if (const auto r = std::from_chars(hx.data(), hx.data() + hx.size(), pc, 16); r.ec == std::errc{} && r.ptr != hx.data()) {
+                    const ProvenanceEntry* best = nullptr;
+                    for (const auto& e : P.kernel.provenance) {
+                        if (e.pc_offset <= pc && (!best || e.pc_offset >= best->pc_offset)) best = &e;
+                    }
+                    if (best) l.where = d.where + " " + best->layer2_op;
+                }
+            }
+            linked.push_back(std::move(l));
+        }
+        note_ir_diagnostics(P.ir, linked, path);
+    }
     P.steps.push_back(std::format("[tcb.x64]     {}  insts={}  diagnostics={}", P.cert.verified ? "VERIFIED" : "REJECTED",
                                   P.cert.inst_count, P.cert.diagnostics.size()));
     if (P.fn_spans.size() > 1 || P.cert.uses_spill_frame) {
@@ -991,12 +1098,18 @@ std::expected<PtxFrontEnd, std::string> ptx_front_end(const std::filesystem::pat
     auto src = read_file(path);
     if (!src) return std::unexpected(src.error());
     auto ir = parse_jots(*src);
-    if (!ir) return std::unexpected(std::format("parse error: {}", ir.error().str()));
+    if (!ir) {
+        note_parse_error(ir.error(), path);
+        return std::unexpected(std::format("parse error: {}", ir.error().str()));
+    }
     std::string lf = *src;
     std::erase(lf, '\r');
     F.source_canonical = lf == format_jots(*ir);
     auto merged = resolve_imports(std::move(*ir), path);
-    if (!merged) return std::unexpected(std::format("import error: {}", merged.error().str()));
+    if (!merged) {
+        note_parse_error(merged.error(), path);
+        return std::unexpected(std::format("import error: {}", merged.error().str()));
+    }
     F.ir = std::move(*merged);
     F.steps.push_back(std::format("[parse]       OK  unit={}  directives={}  statements={}", F.ir.find("unit") ? F.ir.find("unit")->header : "?",
                                   F.ir.directives.size(), F.ir.statement_count()));
@@ -1163,9 +1276,13 @@ int cmd_verify_arm64(const std::filesystem::path& path, bool json) {
     };
     if (!json) jot_io::println("jot verify {}  --arch arm64", path.string());
     auto ir = load_jots_with_imports(path);
-    if (!ir) return reject(std::format("parse error: {}", ir.error().str()));
+    if (!ir) {
+        note_parse_error(ir.error(), path);
+        return reject(std::format("parse error: {}", ir.error().str()));
+    }
     if (is_gpu_native_unit(*ir)) return reject("a gpu.block(...) unit has no CPU lowering: verify it with --arch ptx");
     const IrCheckResult irc = verify_ir(*ir);
+    if (!irc.ok) note_ir_diagnostics(*ir, irc.diagnostics, path);
     if (!irc.ok) return reject("verify_ir rejected the IR: " + first_diag(irc.diagnostics), irc.diagnostics);
     if (!json) jot_io::println("  [verify_ir]   VERIFIED  unit '{}'", irc.contract.unit);
     const auto t0 = std::chrono::steady_clock::now();
@@ -1318,7 +1435,10 @@ int cmd_fmt(const std::filesystem::path& path, bool json) {
     const auto text = ir_detail::read_source(path);
     if (!text) return fail(text.error());
     const auto ir = parse_jots(*text);
-    if (!ir) return fail(std::format("parse error: {}", ir.error().str()));
+    if (!ir) {
+        note_parse_error(ir.error(), path);
+        return fail(std::format("parse error: {}", ir.error().str()));
+    }
     const std::string out = format_jots(*ir);
     if (json) {
         jot_io::println("{}", JObj()
@@ -1387,7 +1507,10 @@ int cmd_view(const std::vector<std::string>& args, bool json) {
         return 2;
     };
     auto ir = load_jots_with_imports(file);
-    if (!ir) return fail(std::format("parse error: {}", ir.error().str()));
+    if (!ir) {
+        note_parse_error(ir.error(), file);
+        return fail(std::format("parse error: {}", ir.error().str()));
+    }
     if (ptx_arch || (!arch_given && is_gpu_native_unit(*ir))) {
         PtxProjectOptions popt;
         popt.run_emulator = opt.run_emulator;
@@ -1753,7 +1876,8 @@ inline std::expected<NvRun, std::string> nv_supervised_call(const NvProbe& probe
         wd.finish();
         return std::unexpected(std::string("cap.policy_denied (nv probe)"));
     }
-    alignas(64) abi::KernelCtx ctx{};
+    abi::KernelCtxExt ctx_ext{};  // Phase 4.3: arg[7..11] in the extension tail
+    abi::KernelCtx& ctx = ctx_ext.base;
     ctx.rodata = &abi::kRodata;
     ctx.watchdog_flag = wd.raw_flag();
     NvFrame f;
@@ -1763,7 +1887,8 @@ inline std::expected<NvRun, std::string> nv_supervised_call(const NvProbe& probe
     cap.watchdog = &wd;
     uint32_t nr = 0;
     for (size_t i = 0; i < args.size(); ++i) {
-        ctx.arg[i] = args[i].raw;
+        if (i < abi::kKernelCtxCoreArgs) ctx.arg[i] = args[i].raw;
+        else ctx_ext.arg_ext[i - abi::kKernelCtxCoreArgs] = args[i].raw;
         const int g = c.params[i].in_gpr;
         if (g == 1 || g == 2 || g == 8) f.a[g == 1 ? 0 : g == 2 ? 1 : 2] = args[i].raw;
         if (c.params[i].is_region && args[i].count != 0 && nr < abi::kKernelCtxMaxRegions) {
@@ -2344,7 +2469,10 @@ int cmd_build_ptx(const std::string& file, const std::string& out, const std::st
     if (!json) jot_io::println("jot build {}  --format ptx --arch ptx{}", file, sm.empty() ? std::string() : " --sm " + sm);
     std::vector<std::filesystem::path> imported;
     auto ir = load_jots_with_imports(file, &imported);
-    if (!ir) return fail(std::format("parse error: {}", ir.error().str()));
+    if (!ir) {
+        note_parse_error(ir.error(), file);
+        return fail(std::format("parse error: {}", ir.error().str()));
+    }
     for (const std::filesystem::path& f : imported) {
         if (paths_alias(std::filesystem::absolute(out).lexically_normal(), f)) return fail(std::format("output '{}' would overwrite an imported file", out));
     }
@@ -2529,9 +2657,13 @@ int cmd_build(const std::vector<std::string>& args, bool json, const CacheOption
                                   H.hit ? " (proof cache hit)" : "");
     } else {
         auto ir = load_jots_with_imports(file);
-        if (!ir) return fail(std::format("parse error: {}", ir.error().str()));
+        if (!ir) {
+            note_parse_error(ir.error(), file);
+            return fail(std::format("parse error: {}", ir.error().str()));
+        }
         arm_ir = std::move(*ir);
         arm_irc = verify_ir(arm_ir);
+        if (!arm_irc.ok) note_ir_diagnostics(arm_ir, arm_irc.diagnostics, file);
         if (!arm_irc.ok) return fail("verify_ir rejected the IR: " + first_diag(arm_irc.diagnostics));
         if (arm_irc.contract.granted_caps != 0 && aot::is_exe(*fmt)) {
             return fail(std::format("aot.unsupported_format: '{}' is @cap.grant({}): --arch arm64 executables carry pure @cap.grant(none) units only "
@@ -9198,6 +9330,16 @@ int main(int argc, char** argv) {
             ++i;
         }
     }
+    struct SourceDiagFlush {  // Phase 4.3 §2.6: the source excerpts, after the command's own output (stderr, never --json)
+        bool json;
+        ~SourceDiagFlush() {
+            if (!json && !g_source_diag.empty()) {
+                std::fflush(stdout);
+                std::fputs(g_source_diag.c_str(), stderr);
+                std::fflush(stderr);
+            }
+        }
+    } source_diag_flush{json};
     try {
         if (!bad_opt && args.size() == 2 && args[0] == "verify") return cmd_verify(args[1], json, copt);
         if (!bad_opt && args.size() == 4 && args[0] == "verify") {

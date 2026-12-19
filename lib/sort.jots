@@ -1,0 +1,204 @@
+@fn sort_sift_u64(A:region_mut<u64,N>, N:u64, root:u64, end:u64) -> u64 {
+  proof.stack_bound(128)
+  %b1:bool = cmp.lt(end, N)
+  %t2:u64 = select.scalar(%b1, end, N)
+  wave.while iter(%i3 = root) -> (%o4) {
+    proof.terminates(max_steps = 64)
+    %t5:u64 = bit.shl(%i3, 1)
+    %t6:u64 = iadd(%t5, 1)
+    %b7:bool = cmp.lt(%t6, %t2)
+    %b8:bool = cmp.lt(%i3, %t6)
+    %t9:bool = bit.and(%b7, %b8)
+    wave.cond(%t9)
+    proof.bounds(%t6 < N)
+    proof.bounds(%i3 < N)
+    %l10:u64 = load.scalar<u64>(A, %t6)
+    %l11:u64 = load.scalar<u64>(A, %i3)
+    %t12:u64 = iadd(%t6, 1)
+    %b13:bool = cmp.lt(%t12, %t2)
+    %b14:bool = cmp.lt(%t6, %t12)
+    %t15:bool = bit.and(%b13, %b14)
+    wave.if (%t15) -> (%y16:u64, %y17:u64) {
+      proof.bounds(%t12 < N)
+      %l18:u64 = load.scalar<u64>(A, %t12)
+      %b19:bool = cmp.gt(%l18, %l10)
+      %t20:u64 = select.scalar(%b19, %t12, %t6)
+      %t21:u64 = select.scalar(%b19, %l18, %l10)
+      wave.yield(%t20, %t21)
+    }
+    wave.else {
+      wave.yield(%t6, %l10)
+    }
+    %b22:bool = cmp.gt(%y17, %l11)
+    wave.if (%b22) {
+      proof.bounds(%y16 < N)
+      proof.bounds(%i3 < N)
+      store.scalar(A, %i3, %y17)
+      store.scalar(A, %y16, %l11)
+    }
+    %t23:u64 = select.scalar(%b22, %y16, %t2)
+    wave.yield(%t23)
+  }
+  %c24:u64 = const.u64(0)
+  wave.return(%c24)
+}
+@fn sort_u64_asc(A:region_mut<u64,N>, N:u64) -> u64 {
+  proof.stack_bound(256)
+  %t1:u64 = bit.shr(N, 1)
+  wave.while iter(%i2 = %t1) -> (%o3) {
+    proof.terminates(max_steps = N)
+    %b4:bool = cmp.gt(%i2, 0)
+    wave.cond(%b4)
+    %t5:u64 = isub(%i2, 1)
+    %r6:u64 = call.direct(sort_sift_u64, A, N, %t5, N)
+    wave.yield(%t5)
+  }
+  wave.while iter(%i7 = N) -> (%o8) {
+    proof.terminates(max_steps = N)
+    %t9:u64 = isub(%i7, 1)
+    %b10:bool = cmp.gt(%i7, 1)
+    %b11:bool = cmp.lt(%t9, N)
+    %t12:bool = bit.and(%b10, %b11)
+    wave.cond(%t12)
+    proof.bounds(%t9 < N)
+    %l13:u64 = load.scalar<u64>(A, 0)
+    %l14:u64 = load.scalar<u64>(A, %t9)
+    store.scalar(A, 0, %l14)
+    store.scalar(A, %t9, %l13)
+    %r15:u64 = call.direct(sort_sift_u64, A, N, 0, %t9)
+    wave.yield(%t9)
+  }
+  wave.return(N)
+}
+@fn sort_sift_f64(A:region_mut<f64,N>, N:u64, root:u64, end:u64) -> u64 {
+  proof.stack_bound(128)
+  %b1:bool = cmp.lt(end, N)
+  %t2:u64 = select.scalar(%b1, end, N)
+  wave.while iter(%i3 = root) -> (%o4) {
+    proof.terminates(max_steps = 64)
+    %t5:u64 = bit.shl(%i3, 1)
+    %t6:u64 = iadd(%t5, 1)
+    %b7:bool = cmp.lt(%t6, %t2)
+    %b8:bool = cmp.lt(%i3, %t6)
+    %t9:bool = bit.and(%b7, %b8)
+    wave.cond(%t9)
+    proof.bounds(%t6 < N)
+    proof.bounds(%i3 < N)
+    %l10:f64 = load.scalar<f64>(A, %t6)
+    %l11:f64 = load.scalar<f64>(A, %i3)
+    %t12:u64 = iadd(%t6, 1)
+    %b13:bool = cmp.lt(%t12, %t2)
+    %b14:bool = cmp.lt(%t6, %t12)
+    %t15:bool = bit.and(%b13, %b14)
+    wave.if (%t15) -> (%y16:u64, %y17:f64) {
+      proof.bounds(%t12 < N)
+      %l18:f64 = load.scalar<f64>(A, %t12)
+      %t19:u64 = cast.bitcast_f64_to_u64(%l18)
+      %t20:u64 = bit.shr(%t19, 63)
+      %c21:u64 = const.u64(0)
+      %t22:u64 = isub(%c21, %t20)
+      %c23:u64 = const.u64(9223372036854775808)
+      %t24:u64 = bit.or(%t22, %c23)
+      %t25:u64 = bit.xor(%t19, %t24)
+      %t26:u64 = cast.bitcast_f64_to_u64(%l10)
+      %t27:u64 = bit.shr(%t26, 63)
+      %c28:u64 = const.u64(0)
+      %t29:u64 = isub(%c28, %t27)
+      %c30:u64 = const.u64(9223372036854775808)
+      %t31:u64 = bit.or(%t29, %c30)
+      %t32:u64 = bit.xor(%t26, %t31)
+      %b33:bool = cmp.gt(%t25, %t32)
+      %t34:u64 = select.scalar(%b33, %t12, %t6)
+      %t35:f64 = select.scalar(%b33, %l18, %l10)
+      wave.yield(%t34, %t35)
+    }
+    wave.else {
+      wave.yield(%t6, %l10)
+    }
+    %t36:u64 = cast.bitcast_f64_to_u64(%y17)
+    %t37:u64 = bit.shr(%t36, 63)
+    %c38:u64 = const.u64(0)
+    %t39:u64 = isub(%c38, %t37)
+    %c40:u64 = const.u64(9223372036854775808)
+    %t41:u64 = bit.or(%t39, %c40)
+    %t42:u64 = bit.xor(%t36, %t41)
+    %t43:u64 = cast.bitcast_f64_to_u64(%l11)
+    %t44:u64 = bit.shr(%t43, 63)
+    %c45:u64 = const.u64(0)
+    %t46:u64 = isub(%c45, %t44)
+    %c47:u64 = const.u64(9223372036854775808)
+    %t48:u64 = bit.or(%t46, %c47)
+    %t49:u64 = bit.xor(%t43, %t48)
+    %b50:bool = cmp.gt(%t42, %t49)
+    wave.if (%b50) {
+      proof.bounds(%y16 < N)
+      proof.bounds(%i3 < N)
+      store.scalar(A, %i3, %y17)
+      store.scalar(A, %y16, %l11)
+    }
+    %t51:u64 = select.scalar(%b50, %y16, %t2)
+    wave.yield(%t51)
+  }
+  %c52:u64 = const.u64(0)
+  wave.return(%c52)
+}
+@fn sort_f64_asc(A:region_mut<f64,N>, N:u64) -> u64 {
+  proof.stack_bound(256)
+  %t1:u64 = bit.shr(N, 1)
+  wave.while iter(%i2 = %t1) -> (%o3) {
+    proof.terminates(max_steps = N)
+    %b4:bool = cmp.gt(%i2, 0)
+    wave.cond(%b4)
+    %t5:u64 = isub(%i2, 1)
+    %r6:u64 = call.direct(sort_sift_f64, A, N, %t5, N)
+    wave.yield(%t5)
+  }
+  wave.while iter(%i7 = N) -> (%o8) {
+    proof.terminates(max_steps = N)
+    %t9:u64 = isub(%i7, 1)
+    %b10:bool = cmp.gt(%i7, 1)
+    %b11:bool = cmp.lt(%t9, N)
+    %t12:bool = bit.and(%b10, %b11)
+    wave.cond(%t12)
+    proof.bounds(%t9 < N)
+    %l13:f64 = load.scalar<f64>(A, 0)
+    %l14:f64 = load.scalar<f64>(A, %t9)
+    store.scalar(A, 0, %l14)
+    store.scalar(A, %t9, %l13)
+    %r15:u64 = call.direct(sort_sift_f64, A, N, 0, %t9)
+    wave.yield(%t9)
+  }
+  wave.return(N)
+}
+@fn bsearch_u64(A:region<u64,N>, N:u64, key:u64) -> u64 {
+  proof.stack_bound(64)
+  %c1:u64 = const.u64(18446744073709551615)
+  %c2:u64 = const.u64(0)
+  wave.while iter(%i3 = %c2, %i4 = N) -> (%o5, %o6) {
+    proof.terminates(max_steps = 64)
+    %b7:bool = cmp.lt(%i3, %i4)
+    wave.cond(%b7)
+    %t8:u64 = isub(%i4, %i3)
+    %t9:u64 = bit.shr(%t8, 1)
+    %t10:u64 = iadd(%i3, %t9)
+    proof.bounds(%t10 < N)
+    %l11:u64 = load.scalar<u64>(A, %t10)
+    %b12:bool = cmp.lt(%l11, key)
+    %t13:u64 = iadd(%t10, 1)
+    %t14:u64 = select.scalar(%b12, %t13, %i3)
+    %t15:u64 = select.scalar(%b12, %i4, %t10)
+    wave.yield(%t14, %t15)
+  }
+  %b16:bool = cmp.lt(%o5, N)
+  wave.if (%b16) -> (%y17:u64) {
+    proof.bounds(%o5 < N)
+    %l18:u64 = load.scalar<u64>(A, %o5)
+    %b19:bool = cmp.eq(%l18, key)
+    %t20:u64 = select.scalar(%b19, %o5, %c1)
+    wave.yield(%t20)
+  }
+  wave.else {
+    wave.yield(%c1)
+  }
+  wave.return(%y17)
+}

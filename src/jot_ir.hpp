@@ -235,7 +235,8 @@ struct Stmt {
     std::string head;  // canonical single-spaced text of the statement line
     bool has_block = false;
     std::vector<Stmt> body;
-    bool operator==(const Stmt&) const = default;
+    size_t line = 0;   // Phase 4.3: 1-based source line (0: not from a parsed .jots); never part of IR identity
+    bool operator==(const Stmt& o) const { return head == o.head && has_block == o.has_block && body == o.body; }
 };
 
 struct Directive {
@@ -244,7 +245,11 @@ struct Directive {
     std::string header;  // remainder of the directive line (without the trailing " {")
     bool has_block = false;
     std::vector<Stmt> body;
-    bool operator==(const Directive&) const = default;
+    size_t line = 0;     // Phase 4.3: 1-based source line of the directive (diagnostics only, not IR identity)
+    std::string file{};  // Phase 4.3: the imported file it was spliced from ("": the entry file)
+    bool operator==(const Directive& o) const {
+        return name == o.name && target == o.target && header == o.header && has_block == o.has_block && body == o.body;
+    }
 };
 
 struct UnitIR {
@@ -281,6 +286,8 @@ inline constexpr size_t kMaxNesting = 16;
 struct ParseError {
     size_t line = 0;
     std::string message;
+    size_t column = 0;  // Phase 4.3: 1-based column (0: derived from the line when rendered)
+    std::string file{};  // Phase 4.3: the file `line` belongs to ("": the entry file)
     std::string str() const { return std::format("line {}: {}", line, message); }
 };
 
@@ -331,6 +338,107 @@ inline bool is_canonical_name(std::string_view s) {
 inline bool is_canonical_target(std::string_view s) {
     if (s.empty()) return true;
     return std::all_of(s.begin(), s.end(), is_name_char);
+}
+
+// ---- Phase 4.3: `@const bytes NAME = utf8("...")` string literals ------------------------------------------------------
+// The literal is printable ASCII between double quotes; escapes \n \r \t \\ \" \0 \xHH name every other byte (raw control
+// bytes, DEL and non-ASCII bytes are refused: canonical .jots stays printable ASCII). The canonical spelling, which the
+// parser writes back into the header (as it collapses whitespace), is: a printable byte other than '"' / '\' as itself, the
+// six short escapes where they apply, and \xhh (lowercase) for every other byte. Inside the quotes spaces, braces and "//"
+// are bytes of the literal, not syntax.
+inline std::expected<std::string, std::string> utf8_literal_decode(std::string_view lit) {
+    std::string out;
+    auto hexv = [](char c) -> int {
+        return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;
+    };
+    for (size_t i = 0; i < lit.size(); ++i) {
+        const unsigned char u = static_cast<unsigned char>(lit[i]);
+        if (u < 0x20 || u > 0x7E) return std::unexpected(std::format("raw byte 0x{:02x} in a utf8(...) literal (write an escape)", unsigned(u)));
+        if (lit[i] == '"') return std::unexpected(std::string("unescaped '\"' inside a utf8(...) literal"));
+        if (lit[i] != '\\') {
+            out.push_back(lit[i]);
+            continue;
+        }
+        if (++i >= lit.size()) return std::unexpected(std::string("a utf8(...) literal ends in a lone '\\'"));
+        switch (lit[i]) {
+            case 'n': out.push_back('\n'); break;
+            case 'r': out.push_back('\r'); break;
+            case 't': out.push_back('\t'); break;
+            case '\\': out.push_back('\\'); break;
+            case '"': out.push_back('"'); break;
+            case '0': out.push_back('\0'); break;
+            case 'x': {
+                const int h = i + 1 < lit.size() ? hexv(lit[i + 1]) : -1, l = i + 2 < lit.size() ? hexv(lit[i + 2]) : -1;
+                if (h < 0 || l < 0) return std::unexpected(std::string("\\x needs two hex digits in a utf8(...) literal"));
+                out.push_back(char((h << 4) | l));
+                i += 2;
+                break;
+            }
+            default: return std::unexpected(std::format("unknown escape '\\{}' in a utf8(...) literal", lit[i]));
+        }
+    }
+    return out;
+}
+inline std::string utf8_literal_encode(std::string_view bytes) {
+    std::string out;
+    for (const char c : bytes) {
+        const unsigned char u = static_cast<unsigned char>(c);
+        switch (c) {
+            case '\n': out += "\\n"; continue;
+            case '\r': out += "\\r"; continue;
+            case '\t': out += "\\t"; continue;
+            case '\\': out += "\\\\"; continue;
+            case '"': out += "\\\""; continue;
+            case '\0': out += "\\0"; continue;
+            default: break;
+        }
+        if (u >= 0x20 && u <= 0x7E) out.push_back(c);
+        else out += std::format("\\x{:02x}", unsigned(u));
+    }
+    return out;
+}
+// The span [open, close) of the literal text of a `bytes NAME = utf8("...")` header (between the quotes), if it has one.
+inline std::optional<std::pair<size_t, size_t>> utf8_literal_span(std::string_view h) {
+    if (!h.starts_with("bytes ")) return std::nullopt;
+    const size_t at = h.find(" = utf8(\"");
+    if (at == std::string_view::npos) return std::nullopt;
+    const size_t open = at + 9;
+    if (h.size() < open + 2 || !h.ends_with("\")")) return std::nullopt;
+    return std::pair<size_t, size_t>{open, h.size() - 2};
+}
+// Whitespace normalization of a source line that may hold one double-quoted literal: outside the quotes as normalize_line,
+// inside them every byte is kept (a backslash keeps the byte behind it). Returns false on a non-printable byte outside.
+inline bool normalize_line_literal(std::string_view raw, std::string& out) {
+    out.clear();
+    bool pending_space = false, in = false;
+    for (size_t i = 0; i < raw.size(); ++i) {
+        const char c = raw[i];
+        const unsigned char u = static_cast<unsigned char>(c);
+        if (in) {
+            out.push_back(c);  // validated by utf8_literal_decode
+            if (c == '\\' && i + 1 < raw.size()) out.push_back(raw[++i]);
+            else if (c == '"') in = false;
+            continue;
+        }
+        if (c == ' ' || c == '\t') {
+            pending_space = !out.empty();
+            continue;
+        }
+        if (u < 0x20 || u > 0x7E) return false;
+        if (pending_space) out.push_back(' ');
+        pending_space = false;
+        out.push_back(c);
+        if (c == '"') in = true;
+    }
+    return true;
+}
+// A header with a utf8(...) literal is canonical iff the text around the literal is canonical and the literal is spelled
+// canonically.
+inline bool is_canonical_literal_header(std::string_view h) {
+    const auto sp = utf8_literal_span(h);
+    if (!sp) return false;
+    const auto dec = utf8_literal_decode(h.substr(sp->first, sp->second - sp->first));
+    return dec && !dec->empty() && utf8_literal_encode(*dec) == h.substr(sp->first, sp->second - sp->first);
 }
 
 struct Lines {
@@ -385,6 +493,7 @@ inline std::expected<bool, ParseError> parse_block(const Lines& lines, size_t& i
         Stmt s;
         s.head = std::move(split->first);
         s.has_block = split->second;
+        s.line = lineno;
         if (s.head.empty()) return std::unexpected(ParseError{lineno, "empty statement head"});
         if (s.has_block) {
             auto closed = parse_block(lines, idx, depth + 1, s.body);
@@ -423,11 +532,17 @@ inline std::expected<UnitIR, ParseError> parse_jots(std::string_view src) {
         const size_t lineno = idx + 1;
         const std::string_view raw = lines.v[idx++];
         Directive d;
+        d.line = lineno;
         auto bad = [&](std::string why, size_t line) {
             if (d.name == "import") why = "ir.import_bad_path: " + why;
             return std::unexpected(ParseError{line, std::move(why)});
         };
-        if (!normalize_line(raw, norm)) {
+        const bool const_line = [&] {
+            std::string_view r = raw;
+            r.remove_prefix(std::min(r.find_first_not_of(" \t"), r.size()));
+            return r.starts_with("@const") && r.find("utf8(\"") != std::string_view::npos;
+        }();
+        if (!(const_line ? normalize_line_literal(raw, norm) : normalize_line(raw, norm))) {
             if (is_import_line(raw)) d.name = "import";
             return bad("non-printable or non-ASCII byte", lineno);
         }
@@ -452,6 +567,19 @@ inline std::expected<UnitIR, ParseError> parse_jots(std::string_view src) {
         }
         std::string rest = norm.substr(p);
         while (!rest.empty() && rest.front() == ' ') rest.erase(rest.begin());
+        if (d.name == "const" && const_line) {  // Phase 4.3: the literal is data; the header gets its canonical spelling
+            const auto sp = utf8_literal_span(rest);
+            if (!sp) return bad("ir.const_invalid: expected '@const bytes <Name> = utf8(\"<text>\")' with nothing behind the literal", lineno);
+            const auto dec = utf8_literal_decode(std::string_view(rest).substr(sp->first, sp->second - sp->first));
+            if (!dec) return bad("ir.const_invalid: " + dec.error(), lineno);
+            const std::string pre = rest.substr(0, sp->first);
+            if (pre.find('{') != std::string::npos || pre.find('}') != std::string::npos || pre.find("//") != std::string::npos) {
+                return bad("brace characters are only allowed as a trailing ' {' or a lone '}'", lineno);
+            }
+            d.header = pre + utf8_literal_encode(*dec) + "\")";
+            ir.directives.push_back(std::move(d));
+            continue;
+        }
         auto split = split_block_opener(rest);
         if (!split) {
             if (d.name == "import") {  // name the defect of the path itself ("//server/x.jots" is absolute, not a comment)
@@ -530,7 +658,10 @@ inline std::expected<void, std::string> validate_canonical(const UnitIR& ir) {
     for (const Directive& d : ir.directives) {
         if (!is_canonical_name(d.name)) return std::unexpected(std::format("non-canonical directive name '{}'", d.name));
         if (!is_canonical_target(d.target)) return std::unexpected(std::format("non-canonical target '{}'", d.target));
-        if (!is_canonical_text(d.header, true)) return std::unexpected(std::format("non-canonical header '{}'", d.header));
+        if (!is_canonical_text(d.header, true) && !(d.name == "const" && !d.has_block && is_canonical_literal_header(d.header) &&
+                                                    is_canonical_text(std::string_view(d.header).substr(0, utf8_literal_span(d.header)->first), false))) {
+            return std::unexpected(std::format("non-canonical header '{}'", d.header));
+        }
         if (!d.has_block && !d.body.empty()) return std::unexpected(std::string("block body without block flag"));
         if (auto r = check_body(check_body, d.body, 1); !r) return r;
     }
@@ -541,7 +672,9 @@ inline std::expected<void, std::string> validate_canonical(const UnitIR& ir) {
 // Phase S2: @import "rel/path.jots" (PHASE_S2_SPEC section 1)
 // -------------------------------------------------------------------------------------
 inline constexpr size_t kImportMaxDepth = 32;  // nested @import levels below the entry file
-inline constexpr size_t kImportMaxFiles = 64;  // distinct imported files of one unit
+inline constexpr size_t kImportMaxFiles = 256;     // distinct imported files of one unit (Phase 4.3: 64 -> 256)
+inline constexpr size_t kImportMaxLocalFiles = 64; // of them, files imported by a path that does not start with "lib/"
+inline constexpr size_t kImportLibAncestors = 4;   // "lib/..." fallback: the entry file's directory and 4 ancestors
 
 // The path of a canonical @import header ("rel/path.jots", with its quotes), or why it is refused.
 inline std::expected<std::string, std::string> parse_import_path(std::string_view header) {
@@ -581,12 +714,21 @@ struct ImportLoader {
     std::vector<std::filesystem::path> active;  // canonical files on the DFS path (the entry file first)
     std::vector<std::filesystem::path> seen;    // canonical imported files (each spliced at most once)
     std::vector<Directive> spliced;             // their directives, DFS post-order
+    size_t local_files = 0;                     // distinct files imported by a path outside "lib/"
 
     static std::string show(const std::filesystem::path& p) {
         const std::u8string u = p.filename().generic_u8string();
         return std::string(u.begin(), u.end());
     }
     static std::unexpected<ParseError> fail(std::string message) { return std::unexpected(ParseError{0, std::move(message)}); }
+    static std::unexpected<ParseError> fail_child(const Directive& c, std::string message) {
+        return std::unexpected(ParseError{c.line, std::move(message), 0, c.file});
+    }
+    // Phase 4.3: an error of one @import directive, located at its line in the importing file
+    std::unexpected<ParseError> fail_at(const Directive& d, std::string message) const {
+        const std::u8string u = active.back().generic_u8string();
+        return std::unexpected(ParseError{d.line, std::move(message), 0, active.size() > 1 ? std::string(u.begin(), u.end()) : std::string()});
+    }
 
     // Splices every @import of `ir` (read from active.back()) and returns the remaining directives.
     std::expected<std::vector<Directive>, ParseError> resolve(UnitIR ir) {
@@ -599,30 +741,56 @@ struct ImportLoader {
                 own.push_back(std::move(d));
                 continue;
             }
-            if (d.has_block || !d.target.empty()) return fail(std::format("ir.import_bad_path: {}: @import takes no target and no block", from));
+            if (d.has_block || !d.target.empty()) return fail_at(d, std::format("ir.import_bad_path: {}: @import takes no target and no block", from));
             const auto rel = parse_import_path(d.header);
-            if (!rel) return fail(std::format("{} ({}: @import {})", rel.error(), from, d.header));
+            if (!rel) return fail_at(d, std::format("{} ({}: @import {})", rel.error(), from, d.header));
             std::error_code ec;
-            const fs::path file = fs::canonical(dir / fs::path(*rel), ec);
-            if (ec) return fail(std::format("ir.import_not_found: {}: cannot resolve @import {}", from, d.header));
+            fs::path file = fs::canonical(dir / fs::path(*rel), ec);
+            if (ec && rel->starts_with("lib/")) {
+                // Phase 4.3 §3.1: "lib/..." falls back to the entry file's directory and up to kImportLibAncestors
+                // ancestors of it (the path itself never contains '..': parse_import_path refuses it).
+                fs::path anc = active.front().parent_path();
+                for (size_t up = 0; up <= kImportLibAncestors; ++up) {
+                    std::error_code e2;
+                    const fs::path cand = anc / fs::path(*rel);
+                    if (fs::is_regular_file(cand, e2) && !e2) {
+                        file = fs::canonical(cand, e2);
+                        if (!e2) {
+                            ec.clear();
+                            break;
+                        }
+                    }
+                    if (!anc.has_parent_path() || anc.parent_path() == anc) break;
+                    anc = anc.parent_path();
+                }
+            }
+            if (ec) return fail_at(d, std::format("ir.import_not_found: {}: cannot resolve @import {}", from, d.header));
             if (std::find(active.begin(), active.end(), file) != active.end()) {
-                return fail(std::format("ir.import_cycle: {}: @import {} closes an import cycle", from, d.header));
+                return fail_at(d, std::format("ir.import_cycle: {}: @import {} closes an import cycle", from, d.header));
             }
             if (active.size() > kImportMaxDepth) {
-                return fail(std::format("ir.import_depth: {}: @import {} is nested deeper than {} levels", from, d.header, kImportMaxDepth));
+                return fail_at(d, std::format("ir.import_depth: {}: @import {} is nested deeper than {} levels", from, d.header, kImportMaxDepth));
             }
             if (std::find(seen.begin(), seen.end(), file) != seen.end()) continue;  // diamond: already spliced
-            if (seen.size() == kImportMaxFiles) {
-                return fail(std::format("ir.import_limit: {}: @import {} exceeds {} imported files", from, d.header, kImportMaxFiles));
+            const bool lib_import = rel->starts_with("lib/");
+            if (seen.size() == kImportMaxFiles || (!lib_import && local_files == kImportMaxLocalFiles)) {
+                return fail_at(d, std::format("ir.import_limit: {}: @import {} exceeds {} imported files", from, d.header,
+                                              lib_import ? kImportMaxFiles : kImportMaxLocalFiles));
             }
+            if (!lib_import) ++local_files;
             seen.push_back(file);
             const auto text = read_source(file);
-            if (!text) return fail(std::format("ir.import_not_found: {}: @import {}: {}", from, d.header, text.error()));
+            if (!text) return fail_at(d, std::format("ir.import_not_found: {}: @import {}: {}", from, d.header, text.error()));
             auto child = parse_jots(*text);
-            if (!child) return std::unexpected(ParseError{child.error().line, std::format("{}: {}", show(file), child.error().message)});
+            const std::u8string fu = file.generic_u8string();
+            if (!child) {
+                return std::unexpected(ParseError{child.error().line, std::format("{}: {}", show(file), child.error().message), child.error().column,
+                                                  std::string(fu.begin(), fu.end())});
+            }
+            for (Directive& c : child->directives) c.file = std::string(fu.begin(), fu.end());
             for (const Directive& c : child->directives) {
                 if (c.name != "import" && c.name != "const" && c.name != "type" && c.name != "fn") {
-                    return fail(std::format("ir.import_bad_directive: {}: @{} is not allowed in an imported file (only @import, @const, "
+                    return fail_child(c, std::format("ir.import_bad_directive: {}: @{} is not allowed in an imported file (only @import, @const, "
                                             "@type and @fn)", show(file), c.name));
                 }
             }
@@ -674,6 +842,82 @@ inline std::expected<UnitIR, ParseError> load_jots_with_imports(const std::files
     auto ir = parse_jots(*text);
     if (!ir) return ir;
     return resolve_imports(std::move(*ir), root, files);
+}
+
+// -------------------------------------------------------------------------------------
+// Phase 4.3 §2.6: developer diagnostics -- "file:line:col: error: message", the source line and a caret. The one-line
+// error texts (ParseError::str(), --json "error") are unchanged; this rendering is printed in addition (stderr).
+// -------------------------------------------------------------------------------------
+namespace ir_detail {
+inline size_t diag_column(std::string_view text, std::string_view msg) {
+    auto at = [](size_t p) { return p == std::string_view::npos ? size_t(0) : p + 1; };
+    if (msg.find("non-printable") != std::string_view::npos) {
+        for (size_t i = 0; i < text.size(); ++i) {
+            const unsigned char c = static_cast<unsigned char>(text[i]);
+            if ((c < 0x20 && c != '\t') || c >= 0x7f) return i + 1;
+        }
+    }
+    if (msg.find("brace characters") != std::string_view::npos) {
+        const size_t b = text.find_first_of("{}");
+        // a trailing " {" is legal: point at the first brace that is not the block opener
+        if (b != std::string_view::npos && !(text[b] == '{' && b + 1 == text.find_last_not_of(" \t") + 1)) return b + 1;
+    }
+    if (msg.find("comments are not") != std::string_view::npos) return at(text.find("//"));
+    return at(text.find_first_not_of(" \t"));
+}
+inline std::string path_text(const std::filesystem::path& p) {
+    const std::u8string u = p.generic_u8string();
+    return std::string(u.begin(), u.end());
+}
+}  // namespace ir_detail
+
+inline std::string render_source_excerpt(const std::filesystem::path& file, size_t line, size_t column, std::string_view message,
+                                         std::string_view token = {}) {
+    std::string src_line;
+    bool have = false;
+    if (line != 0) {
+        if (const auto text = ir_detail::read_source(file)) {
+            size_t n = 1, start = 0;
+            const std::string_view t = *text;
+            while (n < line && start <= t.size()) {
+                const size_t nl = t.find('\n', start);
+                if (nl == std::string_view::npos) {
+                    start = t.size() + 1;
+                    break;
+                }
+                start = nl + 1;
+                ++n;
+            }
+            if (n == line && start <= t.size()) {
+                const size_t nl = t.find('\n', start);
+                src_line = std::string(t.substr(start, nl == std::string_view::npos ? std::string_view::npos : nl - start));
+                if (!src_line.empty() && src_line.back() == '\r') src_line.pop_back();
+                have = true;
+            }
+        }
+    }
+    if (column == 0 && !token.empty()) {  // the caret under the named token (an operand, a type, a callee, ...)
+        if (const size_t at = src_line.find(token); at != std::string::npos) column = at + 1;
+    }
+    if (column == 0) column = std::max<size_t>(1, ir_detail::diag_column(src_line, message));
+    std::string out = line != 0 ? std::format("{}:{}:{}: error: {}\n", ir_detail::path_text(file), line, column, message)
+                                : std::format("{}: error: {}\n", ir_detail::path_text(file), message);
+    if (have) {
+        std::string clean;
+        for (char c : src_line) {
+            const unsigned char u = static_cast<unsigned char>(c);
+            clean.push_back(c == '\t' ? ' ' : (u < 0x20 || u >= 0x7f) ? '?' : c);
+        }
+        if (clean.size() > 160) clean = clean.substr(0, 160) + " ...";
+        const std::string num = std::to_string(line);
+        out += std::format(" {} | {}\n", num, clean);
+        out += std::format(" {} | {}^\n", std::string(num.size(), ' '), std::string(std::min<size_t>(column - 1, 160), ' '));
+    }
+    return out;
+}
+// The rendering of a ParseError of a unit read from `entry` (an imported file's error names that file).
+inline std::string render_parse_error(const ParseError& e, const std::filesystem::path& entry) {
+    return render_source_excerpt(e.file.empty() ? entry : std::filesystem::path(e.file), e.line, e.column, e.message);
 }
 
 // -------------------------------------------------------------------------------------
@@ -732,7 +976,22 @@ inline std::expected<std::shared_ptr<const ConstPool>, ConstError> build_const_p
         const std::string_view name = h.substr(6, eq - 6);
         if (!is_const_name(name)) return bad("ir.const_invalid", "the table name must match [A-Za-z_][A-Za-z0-9_]*");
         std::string_view hex = h.substr(eq + 3);
-        if (!hex.starts_with("hex(") || !hex.ends_with(")")) return bad("ir.const_invalid", "the value must be hex(<lowercase hex>)");
+        if (const auto sp = ir_detail::utf8_literal_span(h); sp && eq + 3 == sp->first - 6) {  // Phase 4.3: utf8("...")
+            const auto dec = ir_detail::utf8_literal_decode(h.substr(sp->first, sp->second - sp->first));
+            if (!dec) return bad("ir.const_invalid", dec.error());
+            if (dec->empty() || dec->size() > kConstTableMaxBytes) {
+                return bad("ir.const_invalid", std::format("{} bytes: a table holds 1..{} bytes", dec->size(), kConstTableMaxBytes));
+            }
+            if (pool->find(name) != nullptr) return bad("ir.const_duplicate", std::format("table '{}' is declared twice", name));
+            if (pool->bytes.size() + dec->size() > kConstPoolMaxBytes) {
+                return bad("ir.const_invalid", std::format("the tables of this unit exceed {} bytes", kConstPoolMaxBytes));
+            }
+            pool->tables.push_back(ConstTable{std::string(name), uint32_t(pool->bytes.size()), uint32_t(dec->size())});
+            for (const char c : *dec) pool->bytes.push_back(uint8_t(c));
+            pool->bytes.resize((pool->bytes.size() + 7) & ~size_t(7), uint8_t(0));
+            continue;
+        }
+        if (!hex.starts_with("hex(") || !hex.ends_with(")")) return bad("ir.const_invalid", "the value must be hex(<lowercase hex>) or utf8(\"<text>\")");
         hex = hex.substr(4, hex.size() - 5);
         if (hex.empty() || hex.size() % 2 != 0 || hex.size() / 2 > kConstTableMaxBytes) {
             return bad("ir.const_invalid", std::format("{} hex digits: a table holds 1..{} bytes (two digits each)", hex.size(), kConstTableMaxBytes));
@@ -1020,8 +1279,24 @@ struct alignas(64) KernelCtx {
 static_assert(sizeof(KernelCtx::RegionBound) == 24);
 static_assert(offsetof(KernelCtx, rodata) == 0);
 static_assert(offsetof(KernelCtx, arg) == 8);
-inline constexpr size_t kKernelCtxMaxArgs = 7;
+inline constexpr size_t kKernelCtxMaxArgs = 12;     // Phase 4.3: 7 -> 12 (arg[7..11] in the KernelCtxExt tail)
+inline constexpr size_t kKernelCtxCoreArgs = 7;     // arg[0..6] inside the 320-byte KernelCtx
 inline constexpr int32_t kCtxArgOffset = 8;
+inline constexpr int32_t kCtxArgExtOffset = 320;    // Phase 4.3: arg[7 + k] at ctx + 320 + 8k (KernelCtxExt only)
+inline constexpr size_t kKernelCtxExtBytes = 384;   // KernelCtx + arg_ext[5] + 24 reserved bytes (64-byte multiple)
+// Byte offset of KernelCtx argument i (i < kKernelCtxMaxArgs).
+constexpr int32_t ctx_arg_offset(size_t i) noexcept {
+    return i < kKernelCtxCoreArgs ? kCtxArgOffset + int32_t(8 * i) : kCtxArgExtOffset + int32_t(8 * (i - kKernelCtxCoreArgs));
+}
+// The argument index a ctx displacement names (-1: none of the first n arguments).
+constexpr int ctx_arg_index(int64_t disp, size_t n) noexcept {
+    for (size_t i = 0; i < n && i < kKernelCtxMaxArgs; ++i) {
+        if (disp == ctx_arg_offset(i)) return int(i);
+    }
+    return -1;
+}
+// The bytes of context a unit with n parameters may read: the KernelCtx, plus the extension tail beyond 7 arguments.
+constexpr size_t kernel_ctx_bytes(size_t n) noexcept { return n > kKernelCtxCoreArgs ? kKernelCtxExtBytes : 320; }
 // Phase 2.4 fixed offsets (documented ABI; the capability gate and cap.watchdog_poll() lowering use them).
 inline constexpr int32_t kCtxWatchdogFlagOffset = 64;
 inline constexpr int32_t kCtxCapCtxOffset = 72;
@@ -1038,6 +1313,14 @@ static_assert(offsetof(KernelCtx, region_bounds) == size_t(kCtxRegionBoundsOffse
 static_assert(offsetof(KernelCtx, region_count) == size_t(kCtxRegionCountOffset));
 static_assert(sizeof(KernelCtx) == 320 && alignof(KernelCtx) == 64 && offsetof(KernelCtx, const_pool) == 312 &&
               kCtxConstPoolOffset == 312);
+// Phase 4.3: the context of a unit with 8..12 parameters (arg[7..11] follow the unchanged 320-byte KernelCtx).
+struct alignas(64) KernelCtxExt {
+    KernelCtx base;
+    uint64_t arg_ext[kKernelCtxMaxArgs - kKernelCtxCoreArgs] = {};
+    uint64_t reserved_ext[3] = {};
+};
+static_assert(sizeof(KernelCtxExt) == kKernelCtxExtBytes && offsetof(KernelCtxExt, arg_ext) == size_t(kCtxArgExtOffset) &&
+              ctx_arg_offset(6) == 56 && ctx_arg_offset(7) == 320 && ctx_arg_offset(11) == 352);
 
 // Argument block for gemm_micro_6x16_f32_raw(rcx = &GemmMicroCtx) -> void (Phase 1.2).
 struct alignas(64) GemmMicroCtx {
