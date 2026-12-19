@@ -1138,7 +1138,8 @@ inline std::optional<uint32_t> parse_cap_grant(std::string_view hdr, Bad&& bad) 
         }
         const auto it = std::find(std::begin(kCapTokens), std::end(kCapTokens), std::string_view(t));
         if (it == std::end(kCapTokens)) {
-            bad("ir.cap_unknown", std::format("unknown capability '{}' (none, stdio, fs_read, fs_write, clock, args, watchdog)", t));
+            bad("ir.cap_unknown", std::format("unknown capability '{}' (none, stdio, fs_read, fs_write, clock, args, watchdog, env, alloc, "
+                                              "net, parallel, ffi)", t));
             ok = false;
             continue;
         }
@@ -1192,14 +1193,10 @@ inline std::vector<CapOpUse> find_cap_ops(std::string_view h) {
 }
 
 // cap.<name> -> (required capability, arity); nullopt for an unknown operation.
+// Phase 4.4: the operations of jot_ir.hpp's kCapOps table (an any-of capability set for cap.fs_open / fs_seek / fs_close).
 inline std::optional<std::pair<uint32_t, size_t>> cap_op_signature(std::string_view name) {
-    if (name == "clock_ns") return std::pair<uint32_t, size_t>{kCapClock, 0};
-    if (name == "stdio_write" || name == "stdio_read") return std::pair<uint32_t, size_t>{kCapStdio, 2};
-    if (name == "fs_read") return std::pair<uint32_t, size_t>{kCapFsRead, 4};
-    if (name == "fs_write" || name == "fs_write_exec") return std::pair<uint32_t, size_t>{kCapFsWrite, 4};
-    if (name == "args_copy") return std::pair<uint32_t, size_t>{kCapArgs, 3};
-    if (name == "args_count") return std::pair<uint32_t, size_t>{kCapArgs, 0};
     if (name == "watchdog_poll") return std::pair<uint32_t, size_t>{kCapWatchdog, 0};
+    if (const CapOpInfo* o = cap_op_info(name)) return std::pair<uint32_t, size_t>{o->bits, o->sig.size()};
     return std::nullopt;
 }
 
@@ -5281,11 +5278,11 @@ inline VerificationCertificate verify_x64_multi(std::span<const uint8_t> code, c
                         const uint32_t bit = required_cap_bit(op);
                         if (bit == kCapNone || (bit & kIoCapsMask) == 0 || (bit & pol.granted_caps) == 0) {
                             fadd("cap.ungranted_op", at(c.offset),
-                                 bit == kCapNone ? std::format("capability operation id {} is not a CapOpId (1..8)", op)
+                                 bit == kCapNone ? std::format("capability operation id {} is not a CapOpId (1..{})", op, kCapOpLast)
                                                  : std::format("cap.{} requires @cap.grant({}), the unit grants @cap.grant({})", cap_op_name(op),
                                                                cap_mask_text(bit), cap_mask_text(pol.granted_caps)));
                         } else {
-                            cert.used_caps |= bit;
+                            cert.used_caps |= cap_used_bits(bit, pol.granted_caps);
                         }
                     }
                     fns[fi].callees.push_back(j);

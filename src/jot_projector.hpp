@@ -565,9 +565,7 @@ inline std::optional<std::string> render_wave_store(std::string_view h, const st
 
 // Phase 2.4: cap.<name> -> CapOpId (0 for cap.watchdog_poll: a plain load, no gate call; UINT32_MAX if unknown)
 inline uint32_t cap_op_id_of(std::string_view name) {
-    for (uint32_t id = kCapOpMin; id <= kCapOpMax; ++id) {
-        if (name == cap_op_name(id)) return id;
-    }
+    if (const CapOpInfo* o = cap_op_info(name)) return o->id;  // Phase 4.4: ids 1..37
     return name == "watchdog_poll" ? 0u : UINT32_MAX;
 }
 // The audit note of one cap.<name>(..) call.
@@ -593,6 +591,16 @@ inline std::string cap_decl(std::string_view name) {
     if (name == "args_count") return "uint64_t args_count();                                               // number of user arguments";
     if (name == "args_copy") return "uint64_t args_copy(uint64_t idx, uint8_t* out, uint64_t out_cap);   // full length of argument idx";
     if (name == "watchdog_poll") return "bool watchdog_poll();                                            // *ctx->watchdog_flag != 0 (plain load)";
+    if (const CapOpInfo* o = cap_op_info(name)) {  // Phase 4.4: generated from the kCapOps argument kinds
+        std::string ps;
+        for (size_t k = 0; k < o->sig.size(); ++k) {
+            const char c = o->sig[k];
+            ps += k ? ", " : "";
+            ps += c == 'u' ? std::format("uint64_t a{}", k) : c == 'R' ? std::format("const uint8_t* buf{}", k)
+                : c == 'X' ? std::format("uint64_t /* or region */ a{}", k) : std::format("uint8_t* out{}", k);
+        }
+        return std::format("uint64_t {}({});  // UINT64_MAX on failure", o->name, ps);
+    }
     return std::format("/* unknown cap.{} */", name);
 }
 
@@ -627,7 +635,7 @@ inline std::string decompile(const UnitIR& ir) {
             if (d.name == "wave" || d.name == "fn") scan(d.body);
         }
     }
-    if (cap && (granted & kAllCapsMask) == 0 && cap_used.empty()) {
+    if (cap && (granted & kKnownCapsMask) == 0 && cap_used.empty()) {
         line(0, std::format("// @cap.grant{}: no syscalls, no heap, no I/O, no indirect control flow", cap->header));
     } else if (cap || !cap_used.empty()) {
         const uint32_t io = granted & kIoCapsMask;
@@ -721,7 +729,7 @@ inline std::string decompile(const UnitIR& ir) {
         // A capability unit (any @cap.grant bit, watchdog-only included) is refused by ffi_call_wave_generic: its region
         // contract is enforced by the supervised ingress. The proofs are those of the current hybrid verifier schema.
         line(0, std::format("// ---- Phase 2.3 ScopedVaArena contract (enforced per call by {}; proven by {}) ----",
-                            (granted & kAllCapsMask) != 0 || !cap_used.empty() ? "ffi_call_wave_supervised" : "ffi_call_wave_generic",
+                            (granted & kKnownCapsMask) != 0 || !cap_used.empty() ? "ffi_call_wave_supervised" : "ffi_call_wave_generic",
                             kHybridVerifierSchema.substr(0, kHybridVerifierSchema.find(' '))));
         for (const auto& [r, ba] : arena_va) {
             line(0, std::format("//   arena.reserve_va  {}: mutable, base aligned to {} when non-NULL, spans <= {} B; plain aligned memory is accepted, "
@@ -1879,7 +1887,7 @@ inline void build_arm64(const UnitIR& ir, const ProjectOptions& opt, ArchView& v
         for (const Directive& d : ir.directives) {
             if (d.name == "wave" || d.name == "fn") scan(d.body);
         }
-        if ((caps & kAllCapsMask) != 0 || !first_op.empty()) {
+        if ((caps & kKnownCapsMask) != 0 || !first_op.empty()) {
             v.unavailable_reason = std::format(
                 "arm64: no {} lowering for Phase 2.4 capability unit '{}' (@cap.grant({}){}; __jot_cap_gate, jot_cap_dispatch and the "
                 "KernelCtx watchdog flag are x86-64 Win64 only; Phase 2.4 targets x86_64.avx2_golden_cove only)",
@@ -2110,7 +2118,7 @@ inline std::expected<ProjectionReport, std::string> project_unit(const UnitIR& i
                 for (const tcb_detail::CapOpUse& u : tcb_detail::find_cap_ops(st.head)) {
                     const uint32_t id = cap_op_id_of(u.name);
                     const uint32_t bit = id == 0 ? uint32_t(kCapWatchdog) : id == UINT32_MAX ? 0u : required_cap_bit(id);
-                    m.used |= bit;
+                    m.used |= cap_used_bits(bit, m.granted);
                     if (id == 0) ++m.polls_ir;
                     else ++m.io_sites;
                     auto it = std::ranges::find_if(m.ops, [&](const Phase24Meta::Op& o) { return o.name == u.name; });
@@ -2123,8 +2131,8 @@ inline std::expected<ProjectionReport, std::string> project_unit(const UnitIR& i
         for (const Directive& d : ir.directives) {
             if (d.name == "wave" || d.name == "fn") scan(d.body);
         }
-        m.present = (m.granted & kAllCapsMask) != 0 || !m.ops.empty();
-        const uint32_t unused = m.granted & ~m.used & kAllCapsMask, ungranted = m.used & ~m.granted & kAllCapsMask;
+        m.present = (m.granted & kKnownCapsMask) != 0 || !m.ops.empty();
+        const uint32_t unused = m.granted & ~m.used & kKnownCapsMask, ungranted = m.used & ~m.granted & kKnownCapsMask;
         if (ungranted) m.unused_note = std::format("USED BUT NOT GRANTED: {} (the Minimal TCB rejects the unit)", cap_mask_text(ungranted));
         else if (unused) m.unused_note = std::format("granted but statically unused: {} (least privilege: drop it from @cap.grant)", cap_mask_text(unused));
         else m.unused_note = m.present ? "none: every granted capability is statically used" : "none (pure unit: @cap.grant(none))";
@@ -2368,7 +2376,7 @@ inline std::string render_json(const ProjectionReport& r) {
         const Phase24Meta& m = r.p24;
         auto caps = [](uint32_t mask) {
             std::string s;
-            for (size_t i = 0; i < 6; ++i) {
+            for (size_t i = 0; i < kCapTokenCount; ++i) {
                 if ((mask >> i) & 1u) s += (s.empty() ? "" : ", ") + json_str(kCapTokens[i]);
             }
             return "[" + s + "]";
@@ -2395,7 +2403,7 @@ inline std::string render_json(const ProjectionReport& r) {
                  : std::string("null");
         kv("phase2_4", std::format("{{\"present\": {}, \"granted\": {}, \"used\": {}, \"unused_grants\": {}, \"unused_note\": {}, "
                                    "\"ops\": [{}], \"ir_io_sites\": {}, \"ir_polls\": {}, \"x86_64\": {}, \"sandbox_policy\": [{}]}}",
-                                   m.present ? "true" : "false", caps(m.granted), caps(m.used), caps(m.granted & ~m.used & kAllCapsMask),
+                                   m.present ? "true" : "false", caps(m.granted), caps(m.used), caps(m.granted & ~m.used & kKnownCapsMask),
                                    json_str(m.unused_note), ops, m.io_sites, m.polls_ir, mc, sb));
     }
     if (r.rt.present()) {  // Phase 4.1A (key absent for every other unit)

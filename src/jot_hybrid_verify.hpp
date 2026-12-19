@@ -965,7 +965,8 @@ struct UnitModel {
     std::string cap_grant_error;
     uint32_t ir_caps = 0;               // granted CapBit mask
     uint32_t ir_used_caps = 0;          // capabilities of every cap.<op>(...) of @wave / @fn bodies
-    uint32_t ir_io_ops_mask = 0;        // bit k: CapOpId k appears in some body
+    uint64_t ir_io_ops_mask = 0;        // bit k: CapOpId k appears in some body (Phase 4.4: ids up to 37)
+    bool wide_caps = false;             // Phase 4.4: a cap.* operation with more than 4 arguments (384-byte context)
     size_t n_cap_io = 0, n_polls = 0;   // cap.<io op>(...) / cap.watchdog_poll() statements
     // certificate side (bound by preconditions()): the gate span is split off the listing the generic tiers reason about
     uint32_t cert_granted = 0, cert_used = 0;
@@ -1332,14 +1333,15 @@ inline UnitModel build_model(const UnitIR& source) {
                 for (const tcb_detail::CapOpUse& u : tcb_detail::find_cap_ops(s.head)) {
                     const auto sig = tcb_detail::cap_op_signature(u.name);
                     if (!sig) continue;
-                    M.ir_used_caps |= sig->first;
+                    M.ir_used_caps |= cap_used_bits(sig->first, M.ir_caps);
                     if (u.name == "watchdog_poll") {
                         ++M.n_polls;
                         continue;
                     }
                     ++M.n_cap_io;
-                    for (uint32_t op = kCapOpMin; op <= kCapOpMax; ++op) {
-                        if (u.name == cap_op_name(op)) M.ir_io_ops_mask |= 1u << op;
+                    if (const CapOpInfo* o = cap_op_info(u.name)) {
+                        M.ir_io_ops_mask |= uint64_t(1) << o->id;
+                        M.wide_caps = M.wide_caps || o->sig.size() > abi::kCapArgsCore;
                     }
                 }
                 caps(s.body);
@@ -6831,24 +6833,15 @@ inline void itv_refine(std::span<const XInst> X, size_t first, size_t last, bool
 
 // CapOpId -> argument kinds: 'R' read buffer, 'W' written buffer, 'u' u64 (pointer arguments are paired with the
 // following u64 length / capacity; cap.args_copy(idx, Out, cap) pairs Out with cap).
+// Phase 4.4: jot_ir.hpp's kCapOps table; also 'Q' / 'P' (a region_mut of 32 / 16 B the host fills, no length argument) and
+// 'X' (cap.ffi_call: a u64 or any region, checked by the host against the slot's argument policy).
 inline std::string_view cap_op_sig(uint32_t op) {
-    switch (op) {
-        case kOpStdioWrite: return "Ru";
-        case kOpStdioRead: return "Wu";
-        case kOpFsRead: return "RuWu";
-        case kOpFsWrite:
-        case kOpFsWriteExec: return "RuRu";
-        case kOpClockNs:
-        case kOpArgsCount: return "";
-        case kOpArgsCopy: return "uWu";
-        default: return "?";
-    }
+    const CapOpInfo* o = cap_op_info(op);
+    return o ? o->sig : std::string_view("?");
 }
 inline uint32_t cap_op_id(std::string_view name) {
-    for (uint32_t op = kCapOpMin; op <= kCapOpMax; ++op) {
-        if (name == cap_op_name(op)) return op;
-    }
-    return 0;
+    const CapOpInfo* o = cap_op_info(name);
+    return o ? o->id : 0;
 }
 
 // ---- zero-trip abstract interpreter -------------------------------------------------
@@ -6897,9 +6890,10 @@ struct AState {
     std::set<int64_t> pushed;                                // Phase 4.3: offsets of live prologue push slots
     uint16_t xclean = 0xFFFF;                          // bit K: xmmK[127:0] still holds its entry value
     std::vector<CallFrame> calls;
-    // Phase 2.4: the values stored to KernelCtx::cap_args[0..3] since the last `call __jot_cap_gate` (Unk: not stored)
-    std::array<GV, 4> cap_args{};
-    std::array<bool, 4> cap_set{};
+    // Phase 2.4: the values stored to KernelCtx::cap_args[0..3] since the last `call __jot_cap_gate` (Unk: not stored);
+    // Phase 4.4: cap_args[4..5] at ctx + 360 / 368 (units with the 384-byte context)
+    std::array<GV, abi::kCapArgsMax> cap_args{};
+    std::array<bool, abi::kCapArgsMax> cap_set{};
     bool cap_failed = false;  // this path took a failing capability result (u64_max): the zero-trip oracle is the success oracle
     bool tripped = false;     // this path read a tripped cap.watchdog_poll()
     bool operator==(const AState&) const = default;
@@ -7037,7 +7031,7 @@ public:
         : M_(M), X_(M.xall && M.spans.size() > 1 ? std::span<const XInst>(*M.xall) : X), n_(n), concrete_(n > 0),
           probe_(step_budget != 0), budget_(step_budget) {
         for (size_t i = 0; i < X_.size(); ++i) idx_[X_[i].offset] = i;
-        ctx_bytes_ = M.kernel_ctx ? int64_t(abi::kernel_ctx_bytes(M.params.size())) : int64_t(sizeof(abi::FilterCtx));
+        ctx_bytes_ = M.kernel_ctx ? int64_t(abi::kernel_ctx_bytes(M.params.size(), M.wide_caps)) : int64_t(sizeof(abi::FilterCtx));
         // Phase 2.4: a u64 parameter used as a region extent besides the trip count (cap_fs_checksum: PathLen) is
         // symbolic at N = 0 (a host buffer length equal to its region's extent parameter is in bounds for EVERY value)
         // and bound to a fixed sample in the concrete runs, so the bounded translation validation covers its region.
@@ -7601,9 +7595,8 @@ private:
                 return true;
             }
             case GV::Ctx:
-                if (write && M_.cap_gate && width == 8 && a->off >= abi::kCtxCapArgsOffset && a->off + width <= abi::kCtxCapArgsOffset + 32 &&
-                    (a->off - abi::kCtxCapArgsOffset) % 8 == 0) {
-                    ++cap_arg_stores;  // Phase 2.4: KernelCtx::cap_args[0..3], the only unit-writable context words
+                if (write && M_.cap_gate && width == 8 && abi::cap_arg_index(a->off, M_.wide_caps) >= 0) {
+                    ++cap_arg_stores;  // Phase 2.4: KernelCtx::cap_args[0..3] (Phase 4.4: + [4..5]), the only unit-writable context words
                     return true;
                 }
                 if (write || !check_lanes(ctx_bytes_)) {
@@ -7745,16 +7738,17 @@ private:
         }
         std::optional<uint64_t> cap_len;  // known capacity of the written buffer (success value of a read)
         for (size_t k = 0; k < sig.size(); ++k) {
-            if (sig[k] == 'u') continue;
+            if (sig[k] == 'u' || sig[k] == 'X') continue;  // 'X' (cap.ffi_call): the host checks it against the slot policy
             const GV b = s.cap_args[k];
-            const GV len = k + 1 < 4 ? s.cap_args[k + 1] : GV{};
+            const uint64_t fixed = cap_fixed_bytes(sig[k]);
+            const GV len = fixed ? GV::C(fixed) : k + 1 < abi::kCapArgsMax ? s.cap_args[k + 1] : GV{};
             if (b.k != GV::Ptr || b.region < 0 || size_t(b.region) >= M_.params.size()) {
                 violation(i, std::format("{}: argument {} is not a region pointer", name, k));
                 return false;
             }
             const size_t r = size_t(b.region);
             const Param& P = M_.params[r];
-            const bool write = sig[k] == 'W';
+            const bool write = sig[k] == 'W' || sig[k] == 'Q' || sig[k] == 'P';
             if (write && !P.mut) {
                 violation(i, std::format("{}: the host writes argument {} but {} is a read-only region", name, k, P.name));
                 return false;
@@ -7771,7 +7765,7 @@ private:
                     Cover& c = write ? wcov_[r] : rcov_[r];
                     c.add(b.off, b.off + int64_t(len.c));
                 }
-                if (write) cap_len = len.c;
+                if (write && !fixed) cap_len = len.c;
             } else if (!own_extent) {
                 if (!concrete_ || region_bytes_[r] >= 0) {
                     violation(i, std::format("{}: the length of buffer {} is neither a constant inside its extent nor {}'s own extent parameter",
@@ -7898,11 +7892,10 @@ private:
             }
             if (access(i, s, x.m, w / 8, true) && w == 64) {
                 if (auto a = address(s, x.m); slot_addr(a)) s.stk[a->off] = v;
-                if (auto a = address(s, x.m); a && a->known && a->base.k == GV::Ctx && a->off >= abi::kCtxCapArgsOffset) {
-                    const size_t k = size_t((a->off - abi::kCtxCapArgsOffset) / 8);
-                    if (k < 4) {
-                        s.cap_args[k] = v;
-                        s.cap_set[k] = true;
+                if (auto a = address(s, x.m); a && a->known && a->base.k == GV::Ctx) {
+                    if (const int k = abi::cap_arg_index(a->off, M_.wide_caps); k >= 0) {
+                        s.cap_args[size_t(k)] = v;
+                        s.cap_set[size_t(k)] = true;
                     }
                 }
             }
@@ -8742,11 +8735,9 @@ private:
 // by the call convention of its helpers) into a callee-saved register once, in its straight-line prologue, and reloads
 // parameters through that copy: `mov rbx, r9` before any control transfer and before any redefinition of r9, and the
 // copy written nowhere else in X (callee-saved, so preserved across every direct call). Returns the GPR bit mask.
-inline uint16_t ctx_alias_regs(const UnitModel& M, std::span<const XInst> X) {
-    int ctx = -1;
-    for (const auto& [name, reg] : M.reg_in) {
-        if (name == "ctx") ctx = int(reg);
-    }
+// The callee-saved registers the straight-line prologue of X copies from `ctx` (before `ctx` is redefined) and that are defined
+// nowhere else in X but by the epilogue's restoring pops.
+inline uint16_t reg_alias_regs(int ctx, std::span<const XInst> X) {
     if (ctx < 0) return 0;
     constexpr uint16_t kCalleeSaved = uint16_t((1u << 3) | (1u << 5) | (1u << 6) | (1u << 7) | (0xFu << 12));
     uint16_t out = 0;
@@ -8771,6 +8762,13 @@ inline uint16_t ctx_alias_regs(const UnitModel& M, std::span<const XInst> X) {
         if (defs == 1) out = uint16_t(out | (1u << r));
     }
     return out;
+}
+inline uint16_t ctx_alias_regs(const UnitModel& M, std::span<const XInst> X) {
+    int ctx = -1;
+    for (const auto& [name, reg] : M.reg_in) {
+        if (name == "ctx") ctx = int(reg);
+    }
+    return reg_alias_regs(ctx, X);
 }
 
 inline void verify_tier3(const UnitModel& M, std::span<const XInst> X, TierReport& R) {
@@ -11628,19 +11626,20 @@ public:
     }
     // observations
     std::string out;                 // captured stdout
+    std::string err_out;             // Phase 4.4: captured stderr (cap.stderr_write)
     std::vector<std::string> trace;  // every I/O operation: name(args)=result[:error]
     uint64_t io_ops = 0, io_bytes = 0, polls = 0, fails = 0;
-    std::array<uint64_t, kCapOpMax + 1> ok_by_op{}, fail_by_op{};
+    std::array<uint64_t, kCapOpLast + 1> ok_by_op{}, fail_by_op{};
     bool tripped() const { return trip_after != UINT64_MAX && polls > trip_after; }
 
     uint64_t poll() { return polls++ >= trip_after ? 1u : 0u; }
 
     // One gate call: `w` are the four KernelCtx::cap_args words, `buf(k)` resolves pointer argument k.
     template <class Resolve>
-    uint64_t io(uint32_t op, const std::array<uint64_t, 4>& w, Resolve&& buf) {
+    uint64_t io(uint32_t op, const std::array<uint64_t, abi::kCapArgsMax>& w, Resolve&& buf) {
         const std::string_view sig = cap_op_sig(op);
         std::string args;
-        std::array<CapBuf, 4> b{};
+        std::array<CapBuf, abi::kCapArgsMax> b{};
         for (size_t k = 0; k < sig.size() && sig != "?"; ++k) {
             if (!args.empty()) args += ',';
             if (sig[k] == 'u') {
@@ -11648,18 +11647,22 @@ public:
                 continue;
             }
             b[k] = buf(k);
+            if (sig[k] == 'X' && b[k].region < 0) {  // Phase 4.4 cap.ffi_call: a u64 operand
+                args += std::to_string(w[k]);
+                continue;
+            }
             args += b[k].region >= 0 ? std::format("R{}+{}", b[k].region, b[k].off) : std::format("?{:x}", w[k]);
         }
         std::string err;
         const uint64_t r = dispatch(op, w, b, err);
-        const size_t slot = op <= kCapOpMax ? size_t(op) : 0;
+        const size_t slot = op <= kCapOpLast ? size_t(op) : 0;
         if (err.empty()) {
             ++ok_by_op[slot];
         } else {
             ++fails;
             ++fail_by_op[slot];
         }
-        trace.push_back(std::format("{}({})={}{}{}", op >= kCapOpMin && op <= kCapOpMax ? cap_op_name(op) : "op?", args, r,
+        trace.push_back(std::format("{}({})={}{}{}", op >= kCapOpMin && op <= kCapOpLast ? cap_op_name(op) : "op?", args, r,
                                     err.empty() ? "" : ":", err));
         return r;
     }
@@ -11672,6 +11675,38 @@ private:
     size_t stdin_pos_ = 0;
     std::vector<std::string> args_;
     std::map<std::string, std::vector<uint8_t>> written_;
+    // ---- Phase 4.4 model state: 64-slot fd / arena / socket tables (handles 1..64), removed paths ----
+    struct ModelFd {
+        bool used = false;
+        std::string path;
+        uint64_t pos = 0;
+        uint64_t flags = 0;
+    };
+    struct ModelArena {
+        bool used = false;
+        std::vector<uint8_t> bytes;
+        uint64_t max = 0;
+    };
+    // The model network is one loopback host: a listener queues the server ends of connect()s until accept(); a stream
+    // end appends what it sends to its peer's inbox; a UDP socket queues the datagrams sent to its port.
+    struct ModelStream {
+        std::string inbox;
+        int peer = -1;
+        bool closed = false;
+    };
+    struct ModelSock {
+        uint8_t kind = 0;  // 0 free, 1 TCP listener, 2 TCP stream, 3 UDP socket
+        uint64_t port = 0;
+        int stream = -1;                                         // kind 2: index into streams_
+        std::deque<int> pending;                                 // kind 1: server ends not yet accepted
+        std::deque<std::pair<uint64_t, std::string>> dgrams;     // kind 3: (source port, payload)
+    };
+    std::array<ModelFd, 64> fds_{};
+    std::array<ModelArena, 64> arenas_{};
+    std::array<ModelSock, 64> socks_{};
+    std::vector<ModelStream> streams_;
+    std::set<std::string> removed_;
+    uint64_t arena_bytes_ = 0;
 
     uint64_t next() {
         s_ ^= s_ << 13;
@@ -11732,7 +11767,319 @@ private:
         }
         return v;
     }
-    uint64_t dispatch(uint32_t op, const std::array<uint64_t, 4>& w, std::array<CapBuf, 4>& b, std::string& err) {
+    std::optional<std::vector<uint8_t>> model_file(const std::string& path) const {
+        if (removed_.count(path) && !written_.count(path)) return std::nullopt;
+        return file_of(path);
+    }
+    // Phase 4.4: the model of the new operations (deterministic, bounded; the real hosts are jot_cap_io.hpp and the standalone
+    // runtime). A path is checked like cap.fs_read's; the model network is one loopback host (127.0.0.1 only: listeners,
+    // connect / accept pairs, stream inboxes, UDP datagram queues; an empty queue times out), the model FFI table admits
+    // slots 0..63 (a deterministic mix of the arguments), env values derive from the name.
+    uint64_t dispatch44(uint32_t op, const std::array<uint64_t, abi::kCapArgsMax>& w, std::array<CapBuf, abi::kCapArgsMax>& b,
+                        const std::function<uint64_t(const char*)>& fail) {
+        auto data = [](const CapBuf& x) { return x.bytes->data() + x.off; };
+        auto text = [&](size_t k, uint64_t n) { return std::string(reinterpret_cast<const char*>(data(b[k])), size_t(n)); };
+        auto path_of = [&](size_t k, uint64_t n, std::string& out) {
+            if (n == 0 || n > 4096) return false;
+            out = text(k, n);
+            return path_denied(out).empty();
+        };
+        auto fd = [&](uint64_t h) -> ModelFd* { return h >= 1 && h <= 64 && fds_[size_t(h - 1)].used ? &fds_[size_t(h - 1)] : nullptr; };
+        auto arena = [&](uint64_t h) -> ModelArena* {
+            return h >= 1 && h <= 64 && arenas_[size_t(h - 1)].used ? &arenas_[size_t(h - 1)] : nullptr;
+        };
+        auto sock = [&](uint64_t h) { return h >= 1 && h <= 64 ? socks_[size_t(h - 1)].kind : uint8_t(0); };
+        auto free_sock = [&]() -> size_t {
+            for (size_t i = 0; i < 64; ++i) {
+                if (socks_[i].kind == 0) return i;
+            }
+            return 64;
+        };
+        auto net_addr_ok = [&](uint64_t ip, uint64_t port) { return ip == 0x7F000001u && port <= 65535; };
+        switch (op) {
+            case kOpStderrWrite: {
+                if (!in_bounds(b[0], w[1], false)) return fail("cap.buffer_bounds");
+                if (!bytes_ok(w[1])) return fail("cap.quota_exceeded");
+                if (w[1]) err_out.append(reinterpret_cast<const char*>(data(b[0])), size_t(w[1]));
+                io_bytes += w[1];
+                return w[1];
+            }
+            case kOpEnvGet: {
+                if (!in_bounds(b[0], w[1], false) || !in_bounds(b[2], w[3], true)) return fail("cap.buffer_bounds");
+                if (w[1] == 0 || w[1] > 4096) return fail("cap.env_missing");
+                const std::string name = text(0, w[1]);
+                if (name.find('\0') != std::string::npos || name.find('=') != std::string::npos) return fail("cap.env_missing");
+                uint64_t h = 14695981039346656037ull ^ file_seed_;
+                for (unsigned char c : name) h = (h ^ c) * 1099511628211ull;
+                if (h % 2 == 0) return fail("cap.env_missing");
+                const size_t n = size_t((h >> 8) % 17);
+                if (n > w[3]) return fail("cap.buffer_bounds");
+                if (!bytes_ok(n)) return fail("cap.quota_exceeded");
+                for (size_t i = 0; i < n; ++i) data(b[2])[i] = uint8_t('a' + (h >> (i % 48)) % 26);
+                io_bytes += n;
+                return n;
+            }
+            case kOpSleepNs: return 0;
+            case kOpFsOpen: {
+                if (!in_bounds(b[0], w[1], false)) return fail("cap.buffer_bounds");
+                const uint64_t fl = w[2];
+                if ((fl & ~uint64_t(31)) != 0 || (fl & 3) == 0 || ((fl & 28) != 0 && (fl & 2) == 0)) return fail("cap.bad_flags");
+                if (((fl & 1) && !(granted_ & kCapFsRead)) || ((fl & 30) && !(granted_ & kCapFsWrite))) return fail("cap.permission_denied");
+                std::string path;
+                if (!path_of(0, w[1], path)) return fail("cap.sandbox_denied");
+                auto f = model_file(path);
+                if (!f && !(fl & 4)) return fail("cap.io_error");
+                size_t slot = 64;
+                for (size_t i = 0; i < 64 && slot == 64; ++i) {
+                    if (!fds_[i].used) slot = i;
+                }
+                if (slot == 64) return fail("cap.handles_exhausted");
+                if (!f || (fl & 8)) written_[path] = {};
+                else if (!written_.count(path)) written_[path] = *f;
+                removed_.erase(path);
+                fds_[slot] = ModelFd{true, path, 0, fl};
+                return slot + 1;
+            }
+            case kOpFsFdRead: {
+                if (!in_bounds(b[1], w[2], true)) return fail("cap.buffer_bounds");
+                ModelFd* d = fd(w[0]);
+                if (!d || !(d->flags & 1)) return fail("cap.bad_handle");
+                if (!bytes_ok(w[2])) return fail("cap.quota_exceeded");
+                const std::vector<uint8_t>& f = written_[d->path];
+                const uint64_t left = d->pos < f.size() ? f.size() - d->pos : 0;
+                const size_t n = size_t(std::min<uint64_t>(left, w[2]));
+                if (n) std::memcpy(data(b[1]), f.data() + d->pos, n);
+                d->pos += n;
+                io_bytes += n;
+                return n;
+            }
+            case kOpFsFdWrite: {
+                if (!in_bounds(b[1], w[2], false)) return fail("cap.buffer_bounds");
+                ModelFd* d = fd(w[0]);
+                if (!d || !(d->flags & 2)) return fail("cap.bad_handle");
+                if (!bytes_ok(w[2])) return fail("cap.quota_exceeded");
+                std::vector<uint8_t>& f = written_[d->path];
+                if (d->flags & 16) d->pos = f.size();
+                if (d->pos + w[2] > (uint64_t(1) << 24)) return fail("cap.io_error");
+                if (f.size() < d->pos + w[2]) f.resize(size_t(d->pos + w[2]));
+                if (w[2]) std::memcpy(f.data() + d->pos, data(b[1]), size_t(w[2]));
+                d->pos += w[2];
+                io_bytes += w[2];
+                return w[2];
+            }
+            case kOpFsSeek: {
+                ModelFd* d = fd(w[0]);
+                if (!d) return fail("cap.bad_handle");
+                if (w[2] > 2) return fail("cap.bad_whence");
+                const int64_t base = w[2] == 0 ? 0 : w[2] == 1 ? int64_t(d->pos) : int64_t(written_[d->path].size());
+                const int64_t off = int64_t(w[1]);
+                if ((off > 0 && base > INT64_MAX - off) || base + off < 0) return fail("cap.bad_seek");
+                d->pos = uint64_t(base + off);
+                return d->pos;
+            }
+            case kOpFsClose: {
+                ModelFd* d = fd(w[0]);
+                if (!d) return fail("cap.bad_handle");
+                *d = ModelFd{};
+                return 0;
+            }
+            case kOpFsStat: {
+                if (!in_bounds(b[0], w[1], false) || !in_bounds(b[2], 32, true)) return fail("cap.buffer_bounds");
+                std::string path;
+                if (!path_of(0, w[1], path)) return fail("cap.sandbox_denied");
+                const auto f = written_.count(path) ? std::optional(written_[path]) : model_file(path);
+                if (!f) return fail("cap.io_error");
+                const uint64_t meta[4] = {f->size(), 0, 1'700'000'000'000'000'000ull, 0644};
+                std::memcpy(data(b[2]), meta, 32);
+                return 0;
+            }
+            case kOpFsMkdir:
+            case kOpFsRemove: {
+                if (!in_bounds(b[0], w[1], false)) return fail("cap.buffer_bounds");
+                std::string path;
+                if (!path_of(0, w[1], path)) return fail("cap.sandbox_denied");
+                if (op == kOpFsMkdir) return 0;
+                if (!written_.count(path) && !model_file(path)) return fail("cap.io_error");
+                written_.erase(path);
+                removed_.insert(path);
+                return 0;
+            }
+            case kOpFsReaddir: {
+                if (!in_bounds(b[0], w[1], false) || !in_bounds(b[2], w[3], true)) return fail("cap.buffer_bounds");
+                std::string path;
+                if (!path_of(0, w[1], path)) return fail("cap.sandbox_denied");
+                return 0;  // the model directories are empty
+            }
+            case kOpArenaCreate: {
+                if (w[0] == 0 || w[0] > w[1] || w[1] > (uint64_t(1) << 32)) return fail("cap.alloc_args");
+                if (w[0] > (uint64_t(16) << 20) - arena_bytes_) return fail("cap.quota_exceeded");
+                size_t slot = 64;
+                for (size_t i = 0; i < 64 && slot == 64; ++i) {
+                    if (!arenas_[i].used) slot = i;
+                }
+                if (slot == 64) return fail("cap.handles_exhausted");
+                arenas_[slot] = ModelArena{true, std::vector<uint8_t>(size_t(w[0]), 0), w[1]};
+                arena_bytes_ += w[0];
+                return slot + 1;
+            }
+            case kOpArenaGrow: {
+                ModelArena* a = arena(w[0]);
+                if (!a) return fail("cap.bad_handle");
+                const uint64_t cur = a->bytes.size();
+                if (w[1] <= cur) return cur;
+                if (w[1] > a->max || w[1] - cur > (uint64_t(16) << 20) - arena_bytes_) return fail("cap.quota_exceeded");
+                a->bytes.resize(size_t(w[1]), 0);
+                arena_bytes_ += w[1] - cur;
+                return w[1];
+            }
+            case kOpArenaLen: {
+                ModelArena* a = arena(w[0]);
+                if (!a) return fail("cap.bad_handle");
+                return a->bytes.size();
+            }
+            case kOpArenaRead:
+            case kOpArenaWrite: {
+                const bool rd = op == kOpArenaRead;
+                if (!in_bounds(b[2], w[3], rd)) return fail("cap.buffer_bounds");
+                ModelArena* a = arena(w[0]);
+                if (!a) return fail("cap.bad_handle");
+                if (w[1] > a->bytes.size() || w[3] > a->bytes.size() - w[1]) return fail("cap.arena_bounds");
+                if (w[3]) {
+                    if (rd) std::memcpy(data(b[2]), a->bytes.data() + w[1], size_t(w[3]));
+                    else std::memcpy(a->bytes.data() + w[1], data(b[2]), size_t(w[3]));
+                }
+                return w[3];
+            }
+            case kOpArenaFree: {
+                ModelArena* a = arena(w[0]);
+                if (!a) return fail("cap.bad_handle");
+                arena_bytes_ -= a->bytes.size();
+                *a = ModelArena{};
+                return 0;
+            }
+            case kOpNetTcpListen:
+            case kOpNetUdpBind: {
+                if (!net_addr_ok(w[0], w[1])) return fail("cap.sandbox_denied");
+                const uint8_t kind = op == kOpNetTcpListen ? 1 : 3;
+                for (const ModelSock& k : socks_) {
+                    if (w[1] != 0 && k.kind != 0 && k.kind != 2 && (k.kind == 3) == (kind == 3) && k.port == w[1]) return fail("cap.io_error");
+                }
+                const size_t slot = free_sock();
+                if (slot == 64) return fail("cap.handles_exhausted");
+                socks_[slot] = ModelSock{};
+                socks_[slot].kind = kind;
+                socks_[slot].port = w[1] != 0 ? w[1] : 40000 + slot;
+                return slot + 1;
+            }
+            case kOpNetLocalPort: return sock(w[0]) && socks_[size_t(w[0] - 1)].kind != 2 ? socks_[size_t(w[0] - 1)].port
+                                         : sock(w[0]) ? 50000 + w[0] : fail("cap.bad_handle");
+            case kOpNetTcpAccept: {
+                if (sock(w[0]) != 1) return fail("cap.bad_handle");
+                ModelSock& l = socks_[size_t(w[0] - 1)];
+                if (l.pending.empty()) return 0;  // timeout
+                const size_t slot = free_sock();
+                if (slot == 64) return fail("cap.handles_exhausted");
+                socks_[slot] = ModelSock{};
+                socks_[slot].kind = 2;
+                socks_[slot].stream = l.pending.front();
+                l.pending.pop_front();
+                return slot + 1;
+            }
+            case kOpNetTcpConnect: {
+                if (!net_addr_ok(w[0], w[1]) || w[1] == 0) return fail("cap.sandbox_denied");
+                ModelSock* l = nullptr;
+                for (ModelSock& k : socks_) {
+                    if (k.kind == 1 && k.port == w[1]) l = &k;
+                }
+                if (!l || l->pending.size() >= 64 || streams_.size() >= 4096) return fail("cap.net_unreachable");
+                const size_t slot = free_sock();
+                if (slot == 64) return fail("cap.handles_exhausted");
+                const int c = int(streams_.size()), sv = c + 1;
+                streams_.push_back(ModelStream{{}, sv, false});
+                streams_.push_back(ModelStream{{}, c, false});
+                l->pending.push_back(sv);
+                socks_[slot] = ModelSock{};
+                socks_[slot].kind = 2;
+                socks_[slot].stream = c;
+                return slot + 1;
+            }
+            case kOpNetSend: {
+                if (!in_bounds(b[1], w[2], false)) return fail("cap.buffer_bounds");
+                if (sock(w[0]) != 2) return fail("cap.bad_handle");
+                if (!bytes_ok(w[2])) return fail("cap.quota_exceeded");
+                ModelStream& me = streams_[size_t(socks_[size_t(w[0] - 1)].stream)];
+                ModelStream& peer = streams_[size_t(me.peer)];
+                if (peer.closed || peer.inbox.size() + w[2] > (uint64_t(1) << 20)) return fail("cap.io_error");
+                if (w[2]) peer.inbox.append(reinterpret_cast<const char*>(data(b[1])), size_t(w[2]));
+                io_bytes += w[2];
+                return w[2];
+            }
+            case kOpNetRecv: {
+                if (!in_bounds(b[1], w[2], true)) return fail("cap.buffer_bounds");
+                if (sock(w[0]) != 2) return fail("cap.bad_handle");
+                if (!bytes_ok(w[2])) return fail("cap.quota_exceeded");
+                if (w[2] == 0) return 0;
+                ModelStream& me = streams_[size_t(socks_[size_t(w[0] - 1)].stream)];
+                if (me.inbox.empty()) return streams_[size_t(me.peer)].closed ? 0 : ~uint64_t(0) - 1;  // EOF | timeout
+                const size_t n = size_t(std::min<uint64_t>(w[2], me.inbox.size()));
+                std::memcpy(data(b[1]), me.inbox.data(), n);
+                me.inbox.erase(0, n);
+                io_bytes += n;
+                return n;
+            }
+            case kOpNetClose: {
+                if (!sock(w[0])) return fail("cap.bad_handle");
+                ModelSock& k = socks_[size_t(w[0] - 1)];
+                if (k.kind == 2) streams_[size_t(k.stream)].closed = true;
+                for (const int pend : k.pending) streams_[size_t(pend)].closed = true;
+                k = ModelSock{};
+                return 0;
+            }
+            case kOpNetUdpSendTo: {
+                if (!in_bounds(b[3], w[4], false)) return fail("cap.buffer_bounds");
+                if (sock(w[0]) != 3) return fail("cap.bad_handle");
+                if (!net_addr_ok(w[1], w[2]) || w[2] == 0) return fail("cap.sandbox_denied");
+                if (w[4] > 65507) return fail("cap.io_error");
+                if (!bytes_ok(w[4])) return fail("cap.quota_exceeded");
+                for (ModelSock& k : socks_) {  // a datagram to a port nobody bound is lost, as on a real host
+                    if (k.kind == 3 && k.port == w[2] && k.dgrams.size() < 64) {
+                        k.dgrams.emplace_back(socks_[size_t(w[0] - 1)].port, std::string(reinterpret_cast<const char*>(data(b[3])), size_t(w[4])));
+                        break;
+                    }
+                }
+                io_bytes += w[4];
+                return w[4];
+            }
+            case kOpNetUdpRecvFrom: {
+                if (!in_bounds(b[1], w[2], true) || !in_bounds(b[3], 16, true)) return fail("cap.buffer_bounds");
+                if (sock(w[0]) != 3) return fail("cap.bad_handle");
+                if (!bytes_ok(w[2])) return fail("cap.quota_exceeded");
+                ModelSock& k = socks_[size_t(w[0] - 1)];
+                if (k.dgrams.empty()) return ~uint64_t(0) - 1;  // timeout
+                auto [from, payload] = std::move(k.dgrams.front());
+                k.dgrams.pop_front();
+                const size_t n = std::min<size_t>(size_t(std::min<uint64_t>(w[2], 65535)), payload.size());
+                if (n) std::memcpy(data(b[1]), payload.data(), n);
+                const uint64_t peer[2] = {0x7F000001u, from};
+                std::memcpy(data(b[3]), peer, 16);
+                io_bytes += n;
+                return n;
+            }
+            case kOpFfiCall: {  // the model table admits slots 0..63: a deterministic mix of the slot and its scalar / buffer words
+                if (w[0] >= 64) return fail("cap.ffi_denied");
+                uint64_t h = 0x9E3779B97F4A7C15ull ^ w[0];
+                for (size_t k = 1; k < 5; ++k) {
+                    const uint64_t v = b[k].region >= 0 ? (uint64_t(b[k].region) << 32) ^ b[k].off : w[k];
+                    h = (h ^ v) * 0xBF58476D1CE4E5B9ull;
+                    h ^= h >> 31;
+                }
+                return h;
+            }
+            default: return fail("cap.permission_denied");
+        }
+    }
+    uint64_t dispatch(uint32_t op, const std::array<uint64_t, abi::kCapArgsMax>& w, std::array<CapBuf, abi::kCapArgsMax>& b,
+                      std::string& err) {
         auto fail = [&](const char* code) {
             err = code;
             return ~uint64_t(0);
@@ -11794,7 +12141,7 @@ private:
                 io_bytes += n;
                 return s.size();
             }
-            default: return fail("cap.permission_denied");
+            default: return dispatch44(op, w, b, fail);
         }
     }
 };
@@ -12574,10 +12921,15 @@ private:
             bad(std::format("cap.{} is not a capability operation of the stated arity", name));
             return std::nullopt;
         }
-        std::array<uint64_t, 4> w{};
-        std::array<CapBuf, 4> b{};
+        std::array<uint64_t, abi::kCapArgsMax> w{};
+        std::array<CapBuf, abi::kCapArgsMax> b{};
         for (size_t k = 0; k < sig.size(); ++k) {
-            if (sig[k] == 'u') {
+            bool is_region = false;
+            if (sig[k] == 'X') {  // Phase 4.4 cap.ffi_call: a u64 or any region
+                const auto v = val(F, a[k]);
+                is_region = v && v->k == IVal::Region;
+            }
+            if (sig[k] == 'u' || (sig[k] == 'X' && !is_region)) {
                 auto v = ival(F, a[k]);
                 if (!v) return std::nullopt;
                 w[k] = *v;
@@ -13211,9 +13563,10 @@ private:
         }
         if (g[2] != ctx_addr) return fail(std::format("rdx = 0x{:x} != &KernelCtx at call __jot_cap_gate", g[2]));
         const uint32_t op = uint32_t(g[1]);
-        std::array<uint64_t, 4> w{};
-        for (size_t k = 0; k < 4; ++k) {
-            if (!ld(ctx_addr + uint64_t(abi::kCtxCapArgsOffset) + 8 * k, 8, w[k])) return false;
+        std::array<uint64_t, abi::kCapArgsMax> w{};
+        const size_t nw = cap_op_wide(op) ? abi::kCapArgsMax : abi::kCapArgsCore;  // Phase 4.4: cap_args[4..5] at ctx + 360 / 368
+        for (size_t k = 0; k < nw; ++k) {
+            if (!ld(ctx_addr + uint64_t(abi::cap_arg_offset(k)), 8, w[k])) return false;
         }
         // the gate's frame: return address, then the dispatcher's home space (scribbled)
         const uint64_t ra = uint64_t(x.offset + x.length);
@@ -14314,7 +14667,7 @@ struct DiffStats {
     uint64_t runs = 0, emu_steps = 0, calls = 0, ir_steps = 0, oracle_checks = 0, de_paths = 0, nonzero_regions = 0;
     // Phase 2.4: reference-host runs (gate calls, polls, failing operations, tripped watchdog runs, worst latency)
     uint64_t gate_calls = 0, polls = 0, cap_fails = 0, trips = 0, trip_latency_max = 0, stdout_bytes = 0;
-    std::array<uint64_t, kCapOpMax + 1> ok_by_op{}, fail_by_op{};
+    std::array<uint64_t, kCapOpLast + 1> ok_by_op{}, fail_by_op{};
 };
 
 // Phase 2.4: u64 parameters a capability unit uses as a region extent (cap_fs_checksum: PathLen) or as a wave.while
@@ -14548,7 +14901,7 @@ inline void differential(const UnitModel& M, std::span<const XInst> X0, TierRepo
             // ---- Phase 2.4: two identical reference hosts (one per side) --------------------------------
             std::optional<CapHost> host_ir, host_mc;
             if (p24) {
-                CapHost h(g.next(), M.ir_caps, kCapOpMax);
+                CapHost h(g.next(), M.ir_caps, kCapOpLast);
                 if (M.n_polls && rep % 3 != 0) h.trip_after = rep % 3 == 1 ? g.below(8) : g.below(512);
                 if (M.n_polls && h.trip_after == UINT64_MAX && std::ranges::any_of(roles.budget, [](bool b) { return b; })) {
                     h.trip_after = 1u << 10;  // a huge step budget: the watchdog ends the run (both sides alike)
@@ -14584,7 +14937,7 @@ inline void differential(const UnitModel& M, std::span<const XInst> X0, TierRepo
             // ---- the machine code on the emulator -------------------------------------------------------
             Emu E;
             Emu::Seg st{"stack", kStackBase, std::vector<uint8_t>(kStackBytes, 0xCC), true, -1};
-            Emu::Seg ctx{"ctx", kCtxBase, std::vector<uint8_t>(abi::kernel_ctx_bytes(M.params.size()), 0), false, -1};
+            Emu::Seg ctx{"ctx", kCtxBase, std::vector<uint8_t>(abi::kernel_ctx_bytes(M.params.size(), M.wide_caps), 0), false, -1};
             Emu::Seg ro{"rodata", kRoBase, std::vector<uint8_t>(sizeof(abi::kRodata)), false, -1};
             std::memcpy(ro.b.data(), &abi::kRodata, sizeof(abi::kRodata));
             std::vector<uint64_t> base(regs.size(), 0);
@@ -14666,12 +15019,14 @@ inline void differential(const UnitModel& M, std::span<const XInst> X0, TierRepo
                                       d < hm.trace.size() ? hm.trace[d] : std::string("<none>"), d < hi.trace.size() ? hi.trace[d] : std::string("<none>"));
                 } else if (hi.out != hm.out) {
                     why = "captured stdout differs from the @wave semantics";
+                } else if (hi.err_out != hm.err_out) {
+                    why = "captured stderr differs from the @wave semantics";
                 } else if (hi.polls != hm.polls) {
                     why = std::format("{} cap.watchdog_poll() reads of the machine code != {} @wave polls", hm.polls, hi.polls);
                 }
                 const auto& ctxb = E.segs[1].b;
                 for (size_t k = 0; k < ctxb.size() && why.empty(); ++k) {
-                    const bool cap_args = k >= size_t(abi::kCtxCapArgsOffset) && k < size_t(abi::kCtxCapArgsOffset) + 32;
+                    const bool cap_args = abi::cap_arg_index(int64_t(k & ~size_t(7)), M.wide_caps) >= 0;
                     uint8_t want = 0;
                     if (k < 8) want = uint8_t(robase >> (8 * k));
                     else if (const int ai = abi::ctx_arg_index(int64_t(k & ~size_t(7)), M.params.size()); ai >= 0) {
@@ -14747,7 +15102,7 @@ inline void differential(const UnitModel& M, std::span<const XInst> X0, TierRepo
         ++R.obligations;
         if (p24) {
             std::string ops;
-            for (uint32_t op = kCapOpMin; op <= kCapOpMax; ++op) {
+            for (uint32_t op = kCapOpMin; op <= kCapOpLast; ++op) {
                 if (S.ok_by_op[op] + S.fail_by_op[op]) ops += std::format(" {}={}ok/{}fail", cap_op_name(op), S.ok_by_op[op], S.fail_by_op[op]);
             }
             R.proofs.push_back(std::format("Phase 2.4 reference-host binding: {} `call __jot_cap_gate` executed atomically on a deterministic host "
@@ -16354,9 +16709,10 @@ private:
         }
         std::optional<bv::BV> read_cap;
         for (size_t k = 0; k < sig.size(); ++k) {
-            if (sig[k] == 'u') continue;
+            if (sig[k] == 'u' || sig[k] == 'X') continue;  // 'X' (cap.ffi_call): the host checks it against the slot's argument policy
             SymRegion* r = region(F, a[k]);
-            SymV len = k + 1 < a.size() ? val(F, a[k + 1]) : SymV{};
+            const uint64_t fixed = cap_fixed_bytes(sig[k]);
+            SymV len = fixed ? bvs(c64(fixed)) : k + 1 < a.size() ? val(F, a[k + 1]) : SymV{};
             ++cap_buffers;
             if (!r || len.k != SymV::Bv) {
                 if (emit_) {
@@ -16365,7 +16721,7 @@ private:
                 }
                 continue;
             }
-            if (sig[k] == 'W' && !r->mut && emit_) {
+            if ((sig[k] == 'W' || fixed) && !r->mut && emit_) {
                 failed = true;
                 fail(R_, "tier2.p24_cap_bounds", head, std::format("the host writes {} but it is a read-only region", r->name));
             }
@@ -16375,7 +16731,7 @@ private:
             if (es > 1) c = S.g.and_(c, S.ule(r->size, c64(UINT64_MAX / es)));
             const size_t before = proven;
             const bool emitting = emit_;
-            oblige(c, std::format("'{}': length {} <= |{}| bytes", head, trim(a[k + 1]), r->name));
+            oblige(c, std::format("'{}': length {} <= |{}| bytes", head, fixed ? std::to_string(fixed) : std::string(trim(a[k + 1])), r->name));
             if (emitting) cap_buffers_proven += proven > before;
             if (sig[k] == 'W') read_cap = len.b;
         }
@@ -17500,8 +17856,8 @@ inline Effects body_effects(const UnitModel& M, const std::vector<Stmt>& body, i
         if (b.starts_with("cap.")) {  // capability buffers: 'R' read by the host, 'W' written by the host
             const std::string_view sig = cap_op_sig(cap_op_id(std::string_view(b).substr(4)));
             for (size_t k = 0; sig != "?" && k < sig.size() && k < c->args.size(); ++k) {
-                if (sig[k] == 'R') E.read.insert(std::string(trim(c->args[k])));
-                if (sig[k] == 'W') E.written.insert(std::string(trim(c->args[k])));
+                if (sig[k] == 'R' || sig[k] == 'X') E.read.insert(std::string(trim(c->args[k])));
+                if (sig[k] == 'W' || sig[k] == 'Q' || sig[k] == 'P' || sig[k] == 'X') E.written.insert(std::string(trim(c->args[k])));
             }
         }
         if (b == "call.direct" && depth < 16) {
@@ -17714,7 +18070,7 @@ inline MRun run_machine(const UnitModel& M, std::span<const XInst> A, const Inpu
     MRun out;
     Emu E;
     Emu::Seg st{"stack", kStackBase, std::vector<uint8_t>(kStackBytes, 0xCC), true, -1};
-    Emu::Seg ctx{"ctx", kCtxBase, std::vector<uint8_t>(abi::kernel_ctx_bytes(M.params.size()), 0), false, -1};
+    Emu::Seg ctx{"ctx", kCtxBase, std::vector<uint8_t>(abi::kernel_ctx_bytes(M.params.size(), M.wide_caps), 0), false, -1};
     Emu::Seg ro{"rodata", kRoBase, std::vector<uint8_t>(sizeof(abi::kRodata)), false, -1};
     std::memcpy(ro.b.data(), &abi::kRodata, sizeof(abi::kRodata));
     std::vector<uint64_t> base(in.regs.size(), 0);
@@ -17770,7 +18126,7 @@ inline MRun run_machine(const UnitModel& M, std::span<const XInst> A, const Inpu
         return out;
     }
     for (size_t k = 0; host && k < ctx0.size(); ++k) {
-        const bool cap_args = k >= size_t(abi::kCtxCapArgsOffset) && k < size_t(abi::kCtxCapArgsOffset) + 32;
+        const bool cap_args = abi::cap_arg_index(int64_t(k & ~size_t(7)), M.wide_caps) >= 0;
         if (!cap_args && E.segs[1].b[k] != ctx0[k]) {
             out.err = std::format("KernelCtx byte {} modified (only cap_args[0..3] at +80..+111 is writable)", k);
             return out;
@@ -17845,7 +18201,7 @@ inline HostedRun run_both(const UnitModel& M, std::span<const XInst> A, const In
 // The reference host of run `rep` (nullopt for a pure unit): now and then a small operation / byte quota or a watchdog trip.
 inline std::optional<CapHost> corpus_host(const UnitModel& M, Rng& g, int rep) {
     if (!M.phase24()) return std::nullopt;
-    CapHost h(g.next(), M.ir_caps, kCapOpMax);
+    CapHost h(g.next(), M.ir_caps, kCapOpLast);
     if (M.n_polls && rep % 3 != 0) h.trip_after = g.below(512);
     if (rep % 9 == 8) h.max_ops = g.below(4);
     if (rep % 11 == 10) h.max_bytes = g.below(24);
@@ -19578,29 +19934,170 @@ inline std::vector<uint16_t> ctx_holders(std::span<const XInst> X, uint16_t entr
     if (escaped) solve();
     return out;
 }
+// Phase 4.4: per instruction of one @fn span, which GPRs MUST hold &KernelCtx there (forward must-analysis: intersection at
+// joins), given the registers that hold it on entry. A register gains it only from an exact 64-bit register copy of a holder
+// or an 8-byte reload of one of `slots` ([rsp + d] proven to hold the entry context for the whole span); any other
+// definition removes it, and a call removes every volatile GPR (rax, rcx, rdx, r8..r11). No CFG: nothing holds it.
+inline std::vector<uint16_t> ctx_must_holders(std::span<const XInst> X, uint16_t entry, const std::set<int64_t>& slots) {
+    std::vector<uint16_t> out(X.size(), uint16_t(0));
+    Cfg G;
+    std::string err;
+    if (X.empty() || !G.build(X, err)) return out;
+    constexpr uint16_t kVolatile = uint16_t(0x0F07u);  // rax rcx rdx r8 r9 r10 r11
+    auto flow = [&](const XInst& x, uint16_t in) -> uint16_t {
+        if (x.call) return uint16_t(in & ~kVolatile);
+        const uint16_t d = gpr_defs(x);
+        if (!d) return in;
+        auto held = [&](int r) { return r >= 0 && r < 16 && ((in >> r) & 1u); };
+        bool gain = false;
+        if (legacy(x) && x.W && !x.mem && x.op == 0x89) gain = held(x.reg);
+        if (legacy(x) && x.W && !x.mem && x.op == 0x8B) gain = held(x.rm);
+        if (legacy(x) && x.W && x.mem && x.op == 0x8B && x.m.base == 4 && x.m.index < 0 && !x.m.vsib && slots.count(x.m.disp)) gain = true;
+        return gain ? uint16_t(in | d) : uint16_t(in & ~d);
+    };
+    std::vector<uint16_t> bin(G.blocks.size(), uint16_t(0xFFFF));
+    bin[0] = entry;
+    for (bool changed = true; changed;) {
+        changed = false;
+        for (size_t b = 0; b < G.blocks.size(); ++b) {
+            if (!G.blocks[b].reachable) continue;
+            uint16_t st = bin[b];
+            for (size_t i = G.blocks[b].first; i <= G.blocks[b].last; ++i) {
+                out[i] = st;
+                st = flow(X[i], st);
+            }
+            for (size_t to : G.blocks[b].succ) {
+                const uint16_t meet = uint16_t(bin[to] & st);
+                if (meet != bin[to]) {
+                    bin[to] = meet;
+                    changed = true;
+                }
+            }
+        }
+    }
+    return out;
+}
 // Per instruction of the whole buffer A: which of ctx_regs() may hold &KernelCtx there. r9 is an ordinary register once the
 // entry has copied it or read its arguments (it may then address a region), and the fourth integer argument of a helper.
 inline std::vector<uint16_t> ctx_map(const UnitModel& M, std::span<const XInst> X0, std::span<const XInst> A) {
     const uint16_t ctx = M.kernel_ctx ? ctx_regs(M, X0) : uint16_t(0);
     std::vector<uint16_t> out(A.size(), ctx);
     if (!ctx) return out;
-    auto trace = [&](size_t first, size_t n, uint16_t entry) {
+    auto trace = [&](size_t first, size_t n, uint16_t entry, uint16_t mask) {
         const std::vector<uint16_t> h = ctx_holders(A.subspan(first, n), entry);
-        for (size_t i = 0; i < n; ++i) out[first + i] = uint16_t(h[i] & ctx);
+        for (size_t i = 0; i < n; ++i) out[first + i] = uint16_t(h[i] & mask);
     };
     const uint16_t alias = ctx_alias_regs(M, X0);
     uint16_t entry = 0;
     for (const auto& [name, reg] : M.reg_in) {
         if (name == "ctx") entry = uint16_t(entry | (1u << reg));
     }
-    trace(0, X0.size(), entry);  // X0 is the prefix of A
+    trace(0, X0.size(), entry, ctx);  // X0 is the prefix of A
+    struct HelperSpan {
+        size_t first = 0, n = 0;
+        int64_t offset = 0;
+        uint16_t entry = 0;
+        bool hidden = false;            // r10 = &KernelCtx on entry (Phase 4.4: proven at every call site)
+        std::set<int64_t> ctx_slots;    // [rsp + d] holding the entry r10 for the whole span (see spill_slots)
+    };
+    std::vector<HelperSpan> hs;
     for (const FunctionSpan& sp : M.spans) {
         const UnitModel::Fn* f = sp.offset ? M.find_fn(sp.name) : nullptr;
         if (!f) continue;
         const auto lo = std::ranges::find_if(A, [&](const XInst& x) { return x.offset >= sp.offset; });
         const auto hi = std::find_if(lo, A.end(), [&](const XInst& x) { return x.offset >= size_t(sp.offset) + sp.size; });
         const bool r9_arg = std::ranges::count_if(f->params, [](const Param& p) { return p.type != "f32" && p.type != "f64"; }) >= 4;
-        if (lo != hi) trace(size_t(lo - A.begin()), size_t(hi - lo), r9_arg ? alias : ctx);  // the entry's callee-saved copies still count
+        if (lo == hi) continue;
+        hs.push_back(HelperSpan{size_t(lo - A.begin()), size_t(hi - lo), int64_t(sp.offset), r9_arg ? alias : ctx, false, {}});
+        trace(hs.back().first, hs.back().n, hs.back().entry, ctx);  // the entry's callee-saved copies still count
+    }
+    // Phase 4.4: a @module hands &KernelCtx to its @fn helpers in r10 (the hidden argument). A helper span receives it only when
+    // EVERY call to the span passes it: in the call's straight-line block r10 is last set by `mov r10, c` from a register c that
+    // holds the context there, or the block runs from the entry of a helper span that received it with r10 untouched (no
+    // definition, no call) up to the call. Inside the span r10 and its single-definition callee-saved prologue copies then
+    // hold it, and r10 stops holding it at any call (the host gate and the helpers may clobber it). Monotone: iterate until no
+    // span changes.
+    constexpr int kR10 = 10;
+    std::set<int64_t> jump_targets;
+    for (const XInst& x : A) {
+        if (x.flow == Flow::Jcc || x.flow == Flow::Jmp) jump_targets.insert(x.target);
+    }
+    std::set<size_t> hidden_first;  // first instruction index of every span proven to receive the context in r10
+    // A hidden span's spill slots of the entry r10: [rsp + d] stored by an 8-byte `mov [rsp + d], r10` of the straight-line
+    // prologue (before any definition of r10, call or branch), where every other instruction of the span that touches
+    // [rsp + d, rsp + d + 8) is an 8-byte `mov r64, [rsp + d]` reload, and no instruction derives a pointer from rsp (lea / mov
+    // of rsp): the slot then holds the context wherever the span reads it (callee frames lie below the span's rsp).
+    auto spill_slots = [&](const HelperSpan& h) {
+        std::set<int64_t> slots;
+        const std::span<const XInst> X = A.subspan(h.first, h.n);
+        for (const XInst& x : X) {
+            const bool rsp_ptr = !x.vex && !x.two_byte && !x.mem &&
+                                 ((x.op == 0x8D && x.m.base == 4) || (x.op == 0x89 && x.reg == 4) || (x.op == 0x8B && x.rm == 4));
+            const bool lea_rsp = !x.vex && !x.two_byte && x.op == 0x8D && x.mem && x.m.base == 4;
+            if (rsp_ptr || lea_rsp) return slots;
+        }
+        size_t store_at = X.size();
+        for (size_t q = 0; q < X.size(); ++q) {
+            const XInst& x = X[q];
+            if (x.flow != Flow::Seq || x.call || ((gpr_defs(x) >> kR10) & 1u)) break;
+            if (legacy(x) && x.op == 0x89 && x.W && x.mem && x.reg == kR10 && x.m.base == 4 && x.m.index < 0 && !x.m.vsib) {
+                store_at = q;
+                slots.insert(x.m.disp);
+            }
+        }
+        for (auto it = slots.begin(); it != slots.end();) {
+            const int64_t d = *it;
+            bool ok = true;
+            for (size_t q = 0; q < X.size() && ok; ++q) {
+                const XInst& x = X[q];
+                if (!x.mem || x.m.base != 4 || x.m.index >= 0) continue;
+                const int64_t w = int64_t(std::max<size_t>(p22::access_width(x), 8));
+                if (x.m.disp + w <= d || x.m.disp >= d + 8) continue;
+                const bool reload = legacy(x) && x.op == 0x8B && x.W && x.m.disp == d;
+                const bool the_store = legacy(x) && x.op == 0x89 && x.W && x.reg == kR10 && x.m.disp == d && q <= store_at;
+                ok = reload || the_store;
+            }
+            it = ok ? std::next(it) : slots.erase(it);
+        }
+        return slots;
+    };
+    auto passes_ctx = [&](size_t call) {
+        const HelperSpan* in_span = nullptr;
+        for (const HelperSpan& h : hs) {
+            if (h.hidden && call >= h.first && call < h.first + h.n) in_span = &h;
+        }
+        for (size_t j = call; j-- > 0;) {
+            if (jump_targets.count(int64_t(A[j + 1].offset))) return false;
+            if (hidden_first.count(j + 1)) return true;
+            const XInst& y = A[j];
+            if (y.flow != Flow::Seq || y.call) return false;
+            if (!((gpr_defs(y) >> kR10) & 1u)) continue;
+            if (in_span && legacy(y) && y.op == 0x8B && y.W && y.mem && y.reg == kR10 && y.m.base == 4 && y.m.index < 0 && !y.m.vsib &&
+                in_span->ctx_slots.count(y.m.disp)) {
+                return true;  // a reload of the span's context spill slot
+            }
+            return legacy(y) && !y.mem && y.W &&
+                   ((y.op == 0x89 && y.rm == kR10 && y.reg >= 0 && ((out[j] >> y.reg) & 1u)) ||
+                    (y.op == 0x8B && y.reg == kR10 && y.rm >= 0 && ((out[j] >> y.rm) & 1u)));
+        }
+        return false;
+    };
+    for (bool changed = true; changed;) {
+        changed = false;
+        for (HelperSpan& h : hs) {
+            if (h.hidden || jump_targets.count(h.offset)) continue;
+            bool all = true;  // vacuously true without any call (and no jump to it): an unreachable helper
+            for (size_t i = 0; i < A.size() && all; ++i) {
+                if (A[i].call && A[i].target == h.offset) all = passes_ctx(i);
+            }
+            if (!all) continue;
+            h.hidden = true;
+            h.ctx_slots = spill_slots(h);
+            hidden_first.insert(h.first);
+            changed = true;
+            const std::vector<uint16_t> mh = ctx_must_holders(A.subspan(h.first, h.n), uint16_t(1u << kR10), h.ctx_slots);
+            for (size_t i = 0; i < h.n; ++i) out[h.first + i] = mh[i];
+        }
     }
     return out;
 }
@@ -19668,16 +20165,23 @@ inline std::vector<GateSite> gate_sites(const UnitModel& M, std::span<const XIns
             continue;
         }
         g.op = *op;
-        // walk back through the straight-line block: cap_args stores and rdx = &KernelCtx
+        // walk back through the straight-line block: cap_args stores and rdx = &KernelCtx. A store through rdx itself counts
+        // once the walk reaches the block's `mov rdx, ctx` with no redefinition of rdx in between (Phase 4.4: the helpers' form).
+        std::set<int64_t> via_rdx;
         for (size_t j = i - 1; j-- > 0;) {
             const XInst& y = X[j];
             if (y.flow != Flow::Seq || y.call || targets.count(int64_t(X[j + 1].offset))) break;
             if (is_store(y) && ctx_based(y, ctx[j]) && legacy(y) && y.op == 0x89 && y.W) g.stores.insert(y.m.disp);
+            if (!g.rdx_ctx && is_store(y) && legacy(y) && y.op == 0x89 && y.W && y.m.base == 2 && y.m.index < 0 && !y.m.vsib) via_rdx.insert(y.m.disp);
             const bool mov_rdx = legacy(y) && !y.mem && y.W &&
                                  ((y.op == 0x89 && y.rm == 2 && y.reg >= 0 && ((ctx[j] >> y.reg) & 1u)) ||
                                   (y.op == 0x8B && y.reg == 2 && y.rm >= 0 && ((ctx[j] >> y.rm) & 1u)));
-            if (mov_rdx && !g.rdx_ctx) g.rdx_ctx = true;
-            else if (!g.rdx_ctx && ((gpr_defs(y) >> 2) & 1u)) break;  // rdx redefined after its last ctx copy
+            if (mov_rdx && !g.rdx_ctx) {
+                g.rdx_ctx = true;
+                g.stores.insert(via_rdx.begin(), via_rdx.end());
+            } else if (!g.rdx_ctx && ((gpr_defs(y) >> 2) & 1u)) {
+                break;  // rdx redefined after its last ctx copy
+            }
         }
         out.push_back(std::move(g));
     }
@@ -19766,7 +20270,7 @@ inline void ir_cap_ops(const std::vector<Param>& params, const std::vector<Stmt>
                 }
                 if (d && d->type != "u64") fail(R, "tier1.p24_cap_args", where, std::format("'{}': cap.{} returns u64", s.head, u.name));
                 for (size_t q = 0; q < k.size(); ++q) {
-                    if (k[q] == 'u') {
+                    if (k[q] == 'u' || (k[q] == 'X' && !region_param(a[q]))) {
                         if (!u64_operand(a[q])) {
                             fail(R, "tier1.p24_cap_args", where, std::format("'{}': argument {} ('{}') is not a u64 operand", s.head, q, trim(a[q])));
                         }
@@ -19775,7 +20279,7 @@ inline void ir_cap_ops(const std::vector<Param>& params, const std::vector<Stmt>
                     const Param* rp = region_param(a[q]);
                     if (!rp) {
                         fail(R, "tier1.p24_cap_args", where, std::format("'{}': argument {} ('{}') is not a region parameter", s.head, q, trim(a[q])));
-                    } else if (k[q] == 'W' && !rp->mut) {
+                    } else if ((k[q] == 'W' || k[q] == 'Q' || k[q] == 'P') && !rp->mut) {
                         fail(R, "tier1.p24_cap_mut", where,
                              std::format("'{}': cap.{} writes argument {} ('{}'), which must be a region_mut", s.head, u.name, q, rp->name));
                     }
@@ -20222,13 +20726,13 @@ inline void tier1(const UnitModel& M, std::span<const XInst> X0, TierReport& R) 
     const auto sites = gate_sites(M, A, ctx, bad);
     const auto polls = poll_sites(A, ctx, bad);
     for (const auto& b : bad) fail(R, "tier1.p24_mc_binding", "machine code", b);
-    uint32_t mc_ops = 0;
+    uint64_t mc_ops = 0;
     size_t full_sites = 0;
     for (const GateSite& g : sites) {
-        mc_ops |= 1u << std::min<uint32_t>(g.op, 31);
+        mc_ops |= uint64_t(1) << std::min<uint32_t>(g.op, 63);
         const std::string_view k = cap_op_sig(g.op);
         bool ok = k != "?" && g.rdx_ctx;
-        for (size_t q = 0; ok && q < k.size(); ++q) ok = g.stores.count(int64_t(abi::kCtxCapArgsOffset) + 8 * int64_t(q)) != 0;
+        for (size_t q = 0; ok && q < k.size(); ++q) ok = g.stores.count(int64_t(abi::cap_arg_offset(q))) != 0;
         if (!ok) {
             fail(R, "tier1.p24_mc_binding", at(A[g.call]),
                  std::format("cap.{} site: {} of its {} cap_args stores, rdx = &KernelCtx {} in the call's straight-line block",
@@ -20239,7 +20743,7 @@ inline void tier1(const UnitModel& M, std::span<const XInst> X0, TierReport& R) 
     }
     if (mc_ops != M.ir_io_ops_mask) {
         std::string a, b;
-        for (uint32_t op = 0; op < 32; ++op) {
+        for (uint32_t op = 0; op < 64; ++op) {
             if ((mc_ops >> op) & 1u) a += std::format(" {}", op);
             if ((M.ir_io_ops_mask >> op) & 1u) b += std::format(" {}", op);
         }
@@ -20292,9 +20796,13 @@ inline void tier2(const UnitModel& M, std::span<const XInst> X0, TierReport& R) 
     for (const GateSite& g : sites) {
         const bv::BV op = S.var(std::format("op@{:x}", A[g.call].offset), 64);
         bv::BV bit = c64(0);
-        for (uint32_t k = kCapOpMin; k <= kCapOpMax; ++k) bit = S.ite(S.eq(op, c64(k)), c64(required_cap_bit(k)), bit);
-        const bv::ALit in_range = S.g.and_(S.ule(c64(kCapOpMin), op), S.ule(op, c64(kCapOpMax)));
-        const bv::ALit granted = S.eq(S.and_(bit, S.not_(c64(M.cert_granted))), c64(0));
+        for (uint32_t k = kCapOpMin; k <= kCapOpLast; ++k) bit = S.ite(S.eq(op, c64(k)), c64(required_cap_bit(k)), bit);
+        const bv::ALit in_range = S.g.and_(S.ule(c64(kCapOpMin), op), S.ule(op, c64(kCapOpLast)));
+        // Phase 4.4: an any-of set (cap.fs_open: fs_read | fs_write) needs one granted bit; for one bit this is the Phase 2.4
+        // claim (bit & ~granted) == 0
+        const bv::ALit granted = (std::popcount(required_cap_bit(g.op)) > 1)
+                                     ? bv::a_not(S.eq(S.and_(bit, c64(M.cert_granted)), c64(0)))
+                                     : S.eq(S.and_(bit, S.not_(c64(M.cert_granted))), c64(0));
         const bv::ALit nonzero = bv::a_not(S.eq(bit, c64(0)));
         masks += prove(S.g.and_(S.g.and_(in_range, granted), nonzero), {S.eq(op, c64(g.op))}, "tier2.p24_cap_mask", at(A[g.call]),
                        std::format("mov ecx, {} ; call __jot_cap_gate: (required_cap_bit(op) & ~granted) != 0 is UNSAT", g.op));
@@ -20324,8 +20832,12 @@ inline void tier2(const UnitModel& M, std::span<const XInst> X0, TierReport& R) 
         const uint64_t w = p22::access_width(x);
         const bv::BV lo = S.add(cbase, c64(uint64_t(x.m.disp)));
         const bv::BV off = S.sub(lo, cbase);
-        const bv::ALit inside =
+        bv::ALit inside =
             S.g.and_(S.ule(c64(uint64_t(abi::kCtxCapArgsOffset)), off), S.ule(S.add(off, c64(w)), c64(uint64_t(abi::kCtxCapArgsOffset) + 32)));
+        if (M.wide_caps) {  // Phase 4.4: or cap_args[4..5] [ctx+360, ctx+376) of the 384-byte context
+            inside = S.g.or_(inside, S.g.and_(S.ule(c64(uint64_t(abi::kCtxCapArgsExtOffset)), off),
+                                              S.ule(S.add(off, c64(w)), c64(uint64_t(abi::kCtxCapArgsExtOffset) + 16))));
+        }
         const bv::ALit flag_overlap = S.g.and_(S.ult(off, c64(uint64_t(abi::kCtxWatchdogFlagOffset) + 8)),
                                                S.ult(c64(uint64_t(abi::kCtxWatchdogFlagOffset)), S.add(off, c64(w))));
         prove(S.g.and_(inside, bv::a_not(flag_overlap)), {}, "tier2.p24_ctx_store", at(x),
@@ -20434,7 +20946,7 @@ inline void tier3(const UnitModel& M, std::span<const XInst> X0, TierReport& R) 
             for (auto& r : in.regs) {
                 for (uint8_t& b : r.bytes) b = uint8_t(g.next());
             }
-            CapHost h(g.next(), M.ir_caps, kCapOpMax);
+            CapHost h(g.next(), M.ir_caps, kCapOpLast);
             h.trip_after = trip;
             const p23::MRun mr = p23::run_machine(M, A, in, g, 4'000'000, &h);
             ++runs;

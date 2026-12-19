@@ -1,0 +1,463 @@
+@import "lib/json.jots"
+@import "lib/strconv.jots"
+@import "lib/dynvec.jots"
+@module cli_stream_log
+@cap.grant(args, fs_read, fs_write, stdio, env, alloc)
+@const bytes TEXT = utf8("latency_msJOT_SLOW_MSusage: cli_stream_log_analyzer <log.ndjson> <summary.txt>   (env JOT_SLOW_MS: slow threshold, default 500)\nerror: cannot stat or open the log file\nerror: cannot write the summary file\nerror: cannot allocate the latency arena\nwarning: invalid JSON lines skipped: analyzed lines: file_bytes=lines=records=invalid=too_long=latency_count=latency_sum_ms=latency_mean_ms=latency_stddev_ms=latency_min_ms=latency_max_ms=slow_threshold_ms=slow_count=arena_bytes=")
+@fn lg_put(D:region_mut<u8,M>, M:u64, at:u64, off:u64, len:u64) -> u64 {
+  proof.stack_bound(64)
+  %tl:u64 = const.len(TEXT)
+  %end:u64 = iadd(at, len)
+  %fits:bool = cmp.le(%end, M)
+  %src:u64 = iadd(off, len)
+  %ins:bool = cmp.le(%src, %tl)
+  %wrap:bool = cmp.ge(%end, at)
+  %ok0:bool = bit.and(%fits, %ins)
+  %ok:bool = bit.and(%ok0, %wrap)
+  %z:u64 = const.u64(0)
+  %cnt:u64 = select.scalar(%ok, len, 0)
+  wave.while iter(%k = %z) -> (%kE) {
+    proof.terminates(max_steps = len)
+    %go:bool = cmp.lt(%k, %cnt)
+    wave.cond(%go)
+    %si:u64 = iadd(off, %k)
+    %di:u64 = iadd(at, %k)
+    proof.bounds(%si < %tl)
+    proof.bounds(%di < M)
+    %ch:u8 = const.load<u8>(TEXT, %si)
+    store.scalar(D, %di, %ch)
+    %k1:u64 = iadd(%k, 1)
+    wave.yield(%k1)
+  }
+  %r:u64 = iadd(at, %cnt)
+  wave.return(%r)
+}
+@fn lg_kv_u64(D:region_mut<u8,M>, M:u64, at:u64, off:u64, len:u64, v:u64) -> u64 {
+  proof.stack_bound(320)
+  %a1:u64 = call.direct(lg_put, D, M, at, off, len)
+  %n:u64 = call.direct(strconv_fmt_u64, D, M, %a1, v)
+  %a2:u64 = iadd(%a1, %n)
+  %b:u64 = call.direct(strconv_put_byte, D, M, %a2, 10)
+  %a3:u64 = iadd(%a2, %b)
+  wave.return(%a3)
+}
+@fn lg_kv_f64(D:region_mut<u8,M>, M:u64, at:u64, off:u64, len:u64, x:f64) -> u64 {
+  proof.stack_bound(512)
+  %a1:u64 = call.direct(lg_put, D, M, at, off, len)
+  %n:u64 = call.direct(strconv_fmt_f64_fixed, D, M, %a1, x, 3)
+  %a2:u64 = iadd(%a1, %n)
+  %b:u64 = call.direct(strconv_put_byte, D, M, %a2, 10)
+  %a3:u64 = iadd(%a2, %b)
+  wave.return(%a3)
+}
+@fn lg_line(L:region<u8,N>, N:u64, len:u64, K:region<u8,M>, M:u64, R:region_mut<u64,2>) -> u64 {
+  proof.stack_bound(1024)
+  %z:u64 = const.u64(0)
+  %none:u64 = const.u64(18446744073709551615)
+  %lm1:u64 = isub(len, 1)
+  %lc:u64 = call.direct(strconv_peek, L, N, %lm1)
+  %cr:bool = cmp.eq(%lc, 13)
+  %hasl:bool = cmp.ne(len, 0)
+  %crl:bool = bit.and(%cr, %hasl)
+  %ln:u64 = select.scalar(%crl, %lm1, len)
+  %blank:bool = cmp.eq(%ln, 0)
+  wave.if (%blank) -> (%r:u64) {
+    %c3:u64 = const.u64(3)
+    wave.yield(%c3)
+  }
+  wave.else {
+    %v:u64 = call.direct(json_validate, L, N, 0, %ln)
+    %bad:bool = cmp.ne(%v, 0)
+    wave.if (%bad) -> (%r1:u64) {
+      %c2:u64 = const.u64(2)
+      wave.yield(%c2)
+    }
+    wave.else {
+      %k:u64 = call.direct(json_find_key, L, N, 0, %ln, K, M, 10)
+      %e:u64 = call.direct(json_number_end, L, N, %k, %ln)
+      %used:u64 = call.direct(strconv_parse_f64, L, N, %k, R)
+      %span:u64 = isub(%e, %k)
+      %nk:bool = cmp.eq(%k, %none)
+      %ne:bool = cmp.eq(%e, %none)
+      %nu:bool = cmp.ne(%used, %span)
+      %m0:bool = bit.or(%nk, %ne)
+      %miss:bool = bit.or(%m0, %nu)
+      %c1:u64 = select.scalar(%miss, 1, 0)
+      wave.yield(%c1)
+    }
+    wave.yield(%r1)
+  }
+  wave.return(%r)
+}
+@fn lg_flush(L:region<u8,N>, N:u64, K:region<u8,M>, M:u64, R:region_mut<u64,2>, T:region_mut<u64,1>, St:region_mut<u64,16>, h:u64, thr:f64) -> u64 {
+  proof.stack_bound(2048)
+  %z:u64 = const.u64(0)
+  %none:u64 = const.u64(18446744073709551615)
+  %ll:u64 = load.scalar<u64>(St, 10)
+  %ov:u64 = load.scalar<u64>(St, 11)
+  %lines:u64 = load.scalar<u64>(St, 0)
+  %lines1:u64 = iadd(%lines, 1)
+  store.scalar(St, 0, %lines1)
+  %long:bool = cmp.ne(%ov, 0)
+  wave.if (%long) {
+    %tl:u64 = load.scalar<u64>(St, 3)
+    %tl1:u64 = iadd(%tl, 1)
+    store.scalar(St, 3, %tl1)
+  }
+  wave.else {
+    %code:u64 = call.direct(lg_line, L, N, %ll, K, M, R)
+    %isinv:bool = cmp.eq(%code, 2)
+    %isrec0:bool = cmp.eq(%code, 0)
+    %isrec1:bool = cmp.eq(%code, 1)
+    %isrec:bool = bit.or(%isrec0, %isrec1)
+    %inv:u64 = load.scalar<u64>(St, 2)
+    %inv1:u64 = iadd(%inv, 1)
+    %inv2:u64 = select.scalar(%isinv, %inv1, %inv)
+    store.scalar(St, 2, %inv2)
+    %rec:u64 = load.scalar<u64>(St, 1)
+    %rec1:u64 = iadd(%rec, 1)
+    %rec2:u64 = select.scalar(%isrec, %rec1, %rec)
+    store.scalar(St, 1, %rec2)
+    wave.if (%isrec0) {
+      %xb:u64 = load.scalar<u64>(R, 0)
+      %x:f64 = cast.bitcast_u64_to_f64(%xb)
+      %vl:u64 = load.scalar<u64>(St, 9)
+      %vl1:u64 = call.direct(dyn_push_f64, h, %vl, %x, T)
+      %pushed:bool = cmp.ne(%vl1, %none)
+      wave.if (%pushed) {
+        store.scalar(St, 9, %vl1)
+        %cnt:u64 = load.scalar<u64>(St, 4)
+        %cnt1:u64 = iadd(%cnt, 1)
+        store.scalar(St, 4, %cnt1)
+        %sb:u64 = load.scalar<u64>(St, 5)
+        %s:f64 = cast.bitcast_u64_to_f64(%sb)
+        %s1:f64 = fadd(%s, %x)
+        %sb1:u64 = cast.bitcast_f64_to_u64(%s1)
+        store.scalar(St, 5, %sb1)
+        %mnb:u64 = load.scalar<u64>(St, 6)
+        %mn:f64 = cast.bitcast_u64_to_f64(%mnb)
+        %lt:bool = cmp.lt(%x, %mn)
+        %mn1:u64 = select.scalar(%lt, %xb, %mnb)
+        store.scalar(St, 6, %mn1)
+        %mxb:u64 = load.scalar<u64>(St, 7)
+        %mx:f64 = cast.bitcast_u64_to_f64(%mxb)
+        %gt:bool = cmp.gt(%x, %mx)
+        %mx1:u64 = select.scalar(%gt, %xb, %mxb)
+        store.scalar(St, 7, %mx1)
+        %sl:u64 = load.scalar<u64>(St, 8)
+        %sl1:u64 = iadd(%sl, 1)
+        %slow:bool = cmp.ge(%x, thr)
+        %sl2:u64 = select.scalar(%slow, %sl1, %sl)
+        store.scalar(St, 8, %sl2)
+      }
+      wave.else {
+        %af:u64 = load.scalar<u64>(St, 12)
+        %af1:u64 = iadd(%af, 1)
+        store.scalar(St, 12, %af1)
+      }
+    }
+  }
+  store.scalar(St, 10, %z)
+  store.scalar(St, 11, %z)
+  wave.return(%z)
+}
+@unit cli_stream_log_analyzer
+@axiom spec(Path:region_mut<u8,4096>, Chunk:region_mut<u8,4096>, Line:region_mut<u8,8192>, R:region_mut<u64,2>, T:region_mut<u64,1>, St:region_mut<u64,16>, Out:region_mut<u8,2048>) -> u64 {
+  fp.mode(strict_ieee, ftz_daz=off)
+  axiom.grounding(dim: Path -> Chunk -> Line -> Out, map: latency_summary(ndjson(Chunk*)), oracle: spec(Path,Chunk,Line,R,T,St,Out) == 0)
+  req region.disjoint(Path, Chunk)
+  req region.disjoint(Path, Line)
+  req region.disjoint(Path, R)
+  req region.disjoint(Path, T)
+  req region.disjoint(Path, St)
+  req region.disjoint(Path, Out)
+  req region.disjoint(Chunk, Line)
+  req region.disjoint(Chunk, R)
+  req region.disjoint(Chunk, T)
+  req region.disjoint(Chunk, St)
+  req region.disjoint(Chunk, Out)
+  req region.disjoint(Line, R)
+  req region.disjoint(Line, T)
+  req region.disjoint(Line, St)
+  req region.disjoint(Line, Out)
+  req region.disjoint(R, T)
+  req region.disjoint(R, St)
+  req region.disjoint(R, Out)
+  req region.disjoint(T, St)
+  req region.disjoint(T, Out)
+  req region.disjoint(St, Out)
+  req proof.align(Path, 1)
+  req proof.align(Chunk, 64)
+  req proof.align(Line, 64)
+  req proof.align(R, 8)
+  req proof.align(T, 8)
+  req proof.align(St, 8)
+  req proof.align(Out, 8)
+  req proof.borrow(Path, exclusive)
+  req proof.borrow(Chunk, exclusive)
+  req proof.borrow(Line, exclusive)
+  req proof.borrow(R, exclusive)
+  req proof.borrow(T, exclusive)
+  req proof.borrow(St, exclusive)
+  req proof.borrow(Out, exclusive)
+  ensures argc < 2 => stderr == USAGE and result == 1
+  ensures cap.fs_stat(argv[0]) != 0 or kind != file or cap.fs_open(argv[0], READ) == u64_max => stderr == E_STAT and result == 2
+  ensures cap.arena_create(4096, 64 MiB) == u64_max => stderr == E_ALLOC and result == 4
+  ensures every '\n'-terminated line of argv[0] (read in 4 KiB chunks, at most 8192 bytes a line) is classified: valid JSON (json_validate) with a numeric "latency_ms" member (pushed to a DynArena of f64), valid JSON without it, invalid JSON, or too long
+  ensures stdout == the summary (file_bytes, lines, records, invalid, too_long, latency count / sum / mean / stddev / min / max, slow_count >= JOT_SLOW_MS (default 500), arena_bytes); argv[1] holds the same bytes (fs_open WRITE|CREATE|TRUNC), else stderr == E_OUT and result == 3
+  ensures result == 0 otherwise; stderr reports the line count and the invalid lines
+  ensures writes(Path, Chunk, Line, R, T, St, Out)
+}
+@topology topo(Path, Chunk, Line, R, T, St, Out) {
+  tier.residency(Path, l1_hot)
+  tier.residency(Chunk, l1_stream)
+  tier.residency(Line, l1_stream)
+  tier.residency(R, l1_hot)
+  tier.residency(T, l1_hot)
+  tier.residency(St, l1_hot)
+  tier.residency(Out, l1_hot)
+  layout.synthesize(Path, contiguous<align=1>)
+  layout.synthesize(Chunk, contiguous<align=64>)
+  layout.synthesize(Line, contiguous<align=64>)
+  layout.synthesize(R, contiguous<align=8>)
+  layout.synthesize(T, contiguous<align=8>)
+  layout.synthesize(St, contiguous<align=8>)
+  layout.synthesize(Out, contiguous<align=8>)
+  core.pin(pcore, efficiency_class > 0)
+}
+@wave pipe<W=1>(Path, Chunk, Line, R, T, St, Out) verifies_algebraic(spec) {
+  %z:u64 = const.u64(0)
+  %none:u64 = const.u64(18446744073709551615)
+  %argc:u64 = cap.args_count()
+  %two:bool = cmp.ge(%argc, 2)
+  wave.if (%two) -> (%res:u64) {
+    %plen:u64 = cap.args_copy(0, Path, 4096)
+    %pm1:u64 = isub(%plen, 1)
+    %named:bool = cmp.lt(%pm1, 4096)
+    wave.if (%named) -> (%st:u64, %fd:u64) {
+      %st0:u64 = cap.fs_stat(Path, %plen, St)
+      %fd0:u64 = cap.fs_open(Path, %plen, 1)
+      wave.yield(%st0, %fd0)
+    }
+    wave.else {
+      wave.yield(%none, %none)
+    }
+    %size:u64 = load.scalar<u64>(St, 0)
+    %kind:u64 = load.scalar<u64>(St, 1)
+    %s0:bool = cmp.eq(%st, 0)
+    %s1:bool = cmp.eq(%kind, 0)
+    %s2:bool = cmp.ne(%fd, %none)
+    %s01:bool = bit.and(%s0, %s1)
+    %okst:bool = bit.and(%s01, %s2)
+    wave.if (%okst) -> (%r2:u64) {
+      %k0:u64 = call.direct(lg_put, Path, 4096, 0, 0, 10)
+      %e0:u64 = call.direct(lg_put, Out, 2048, 0, 10, 11)
+      %ev:u64 = cap.env_get(Out, 11, Chunk, 4096)
+      %evok:bool = cmp.lt(%ev, 4096)
+      wave.if (%evok) -> (%thr:u64) {
+        proof.bounds(%ev < 4096)
+        %nul:u8 = const.u8(0)
+        store.scalar(Chunk, %ev, %nul)
+        %pu:u64 = call.direct(strconv_parse_u64, Chunk, 4096, 0, R)
+        %pv:u64 = load.scalar<u64>(R, 0)
+        %ps:u64 = load.scalar<u64>(R, 1)
+        %q0:bool = cmp.eq(%pu, %ev)
+        %q1:bool = cmp.ne(%pu, 0)
+        %q2:bool = cmp.eq(%ps, 0)
+        %q01:bool = bit.and(%q0, %q1)
+        %q:bool = bit.and(%q01, %q2)
+        %tv:u64 = select.scalar(%q, %pv, 500)
+        wave.yield(%tv)
+      }
+      wave.else {
+        %dflt:u64 = const.u64(500)
+        wave.yield(%dflt)
+      }
+      %thrf:f64 = cast.u64_to_f64(%thr)
+      wave.for %si = 0 to 16 step 1 unroll(1) {
+        proof.terminates(steps = 16)
+        proof.affine_bounds(%si < 16)
+        store.scalar(St, %si, %z)
+      }
+      %pinf:u64 = const.u64(9218868437227405312)
+      %ninf:u64 = const.u64(18442240474082181120)
+      store.scalar(St, 6, %pinf)
+      store.scalar(St, 7, %ninf)
+      %h:u64 = cap.arena_create(4096, 67108864)
+      %hok:bool = cmp.ne(%h, %none)
+      wave.if (%hok) -> (%r3:u64) {
+        wave.while iter(%eof = %z) -> (%eofE) {
+          proof.terminates(max_steps = 65536)
+          %live:bool = cmp.eq(%eof, 0)
+          wave.cond(%live)
+          %n:u64 = cap.fs_fd_read(%fd, Chunk, 4096)
+          %n0:bool = cmp.eq(%n, 0)
+          %nx:bool = cmp.eq(%n, %none)
+          %stop:bool = bit.or(%n0, %nx)
+          %nin:bool = cmp.lt(%n, 4096)
+          %nn0:u64 = select.scalar(%nin, %n, 4096)
+          %nn:u64 = select.scalar(%stop, %z, %nn0)
+          wave.for %b = 0 to %nn step 1 unroll(1) {
+            proof.terminates(steps = %nn)
+            proof.affine_bounds(%b < %nn)
+            proof.bounds(%b < 4096)
+            %c:u8 = load.scalar<u8>(Chunk, %b)
+            %nl:bool = cmp.eq(%c, 10)
+            wave.if (%nl) {
+              %fl:u64 = call.direct(lg_flush, Line, 8192, Path, 4096, R, T, St, %h, %thrf)
+            }
+            wave.else {
+              %ll:u64 = load.scalar<u64>(St, 10)
+              %room:bool = cmp.lt(%ll, 8192)
+              wave.if (%room) {
+                proof.bounds(%ll < 8192)
+                store.scalar(Line, %ll, %c)
+                %ll1:u64 = iadd(%ll, 1)
+                store.scalar(St, 10, %ll1)
+              }
+              wave.else {
+                %one:u64 = const.u64(1)
+                store.scalar(St, 11, %one)
+              }
+            }
+          }
+          %eof1:u64 = select.scalar(%stop, 1, 0)
+          wave.yield(%eof1)
+        }
+        %cl:u64 = cap.fs_close(%fd)
+        %tll:u64 = load.scalar<u64>(St, 10)
+        %tov:u64 = load.scalar<u64>(St, 11)
+        %tail0:u64 = bit.or(%tll, %tov)
+        %tail:bool = cmp.ne(%tail0, 0)
+        wave.if (%tail) {
+          %fl2:u64 = call.direct(lg_flush, Line, 8192, Path, 4096, R, T, St, %h, %thrf)
+        }
+        %cnt:u64 = load.scalar<u64>(St, 4)
+        %sumb:u64 = load.scalar<u64>(St, 5)
+        %sum:f64 = cast.bitcast_u64_to_f64(%sumb)
+        %zf:f64 = const.f64(0.0)
+        %have:bool = cmp.ne(%cnt, 0)
+        %cntf:f64 = cast.u64_to_f64(%cnt)
+        %onef:f64 = const.f64(1.0)
+        %den:f64 = select.scalar(%have, %cntf, %onef)
+        %mean:f64 = fdiv(%sum, %den)
+        wave.for %i = 0 to %cnt step 1 unroll(1) iter(%ss = %zf) -> (%ssE) {
+          proof.terminates(steps = %cnt)
+          proof.affine_bounds(%i < %cnt)
+          %xi:f64 = call.direct(dyn_get_f64, %h, %i, T)
+          %dv:f64 = fsub(%xi, %mean)
+          %dq:f64 = fmul(%dv, %dv)
+          %ss1:f64 = fadd(%ss, %dq)
+          wave.yield(%ss1)
+        }
+        %var:f64 = fdiv(%ssE, %den)
+        %sd:f64 = fsqrt(%var)
+        %mnb:u64 = load.scalar<u64>(St, 6)
+        %mxb:u64 = load.scalar<u64>(St, 7)
+        %mn0:f64 = cast.bitcast_u64_to_f64(%mnb)
+        %mx0:f64 = cast.bitcast_u64_to_f64(%mxb)
+        %mn:f64 = select.scalar(%have, %mn0, %zf)
+        %mx:f64 = select.scalar(%have, %mx0, %zf)
+        %lines:u64 = load.scalar<u64>(St, 0)
+        %recs:u64 = load.scalar<u64>(St, 1)
+        %invs:u64 = load.scalar<u64>(St, 2)
+        %longs:u64 = load.scalar<u64>(St, 3)
+        %slows:u64 = load.scalar<u64>(St, 8)
+        %ab:u64 = load.scalar<u64>(St, 9)
+        %o1:u64 = call.direct(lg_kv_u64, Out, 2048, 0, 299, 11, %size)
+        %o2:u64 = call.direct(lg_kv_u64, Out, 2048, %o1, 310, 6, %lines)
+        %o3:u64 = call.direct(lg_kv_u64, Out, 2048, %o2, 316, 8, %recs)
+        %o4:u64 = call.direct(lg_kv_u64, Out, 2048, %o3, 324, 8, %invs)
+        %o5:u64 = call.direct(lg_kv_u64, Out, 2048, %o4, 332, 9, %longs)
+        %o6:u64 = call.direct(lg_kv_u64, Out, 2048, %o5, 341, 14, %cnt)
+        %o7:u64 = call.direct(lg_kv_f64, Out, 2048, %o6, 355, 15, %sum)
+        %o8:u64 = call.direct(lg_kv_f64, Out, 2048, %o7, 370, 16, %mean)
+        %o9:u64 = call.direct(lg_kv_f64, Out, 2048, %o8, 386, 18, %sd)
+        %o10:u64 = call.direct(lg_kv_f64, Out, 2048, %o9, 404, 15, %mn)
+        %o11:u64 = call.direct(lg_kv_f64, Out, 2048, %o10, 419, 15, %mx)
+        %o12:u64 = call.direct(lg_kv_u64, Out, 2048, %o11, 434, 18, %thr)
+        %o13:u64 = call.direct(lg_kv_u64, Out, 2048, %o12, 452, 11, %slows)
+        %o14:u64 = call.direct(lg_kv_u64, Out, 2048, %o13, 463, 12, %ab)
+        %fits:bool = cmp.le(%o14, 2048)
+        %wlen:u64 = select.scalar(%fits, %o14, 0)
+        %wo:u64 = cap.stdio_write(Out, %wlen)
+        %e1:u64 = call.direct(lg_kv_u64, Chunk, 4096, 0, 283, 16, %lines)
+        %hasinv:bool = cmp.ne(%invs, 0)
+        wave.if (%hasinv) -> (%e2:u64) {
+          %e3:u64 = call.direct(lg_kv_u64, Chunk, 4096, %e1, 246, 37, %invs)
+          wave.yield(%e3)
+        }
+        wave.else {
+          wave.yield(%e1)
+        }
+        %efit:bool = cmp.le(%e2, 4096)
+        %elen:u64 = select.scalar(%efit, %e2, 0)
+        %we:u64 = cap.stderr_write(Chunk, %elen)
+        %fr:u64 = cap.arena_free(%h)
+        %plen2:u64 = cap.args_copy(1, Path, 4096)
+        %pm2:u64 = isub(%plen2, 1)
+        %named2:bool = cmp.lt(%pm2, 4096)
+        wave.if (%named2) -> (%fo:u64) {
+          %fo0:u64 = cap.fs_open(Path, %plen2, 14)
+          wave.yield(%fo0)
+        }
+        wave.else {
+          wave.yield(%none)
+        }
+        %fook:bool = cmp.ne(%fo, %none)
+        wave.if (%fook) -> (%wf:u64, %cf:u64) {
+          %wf0:u64 = cap.fs_fd_write(%fo, Out, %wlen)
+          %cf0:u64 = cap.fs_close(%fo)
+          wave.yield(%wf0, %cf0)
+        }
+        wave.else {
+          wave.yield(%none, %none)
+        }
+        %w0:bool = cmp.eq(%fo, %none)
+        %w1:bool = cmp.ne(%wf, %wlen)
+        %w2:bool = cmp.ne(%cf, 0)
+        %w01:bool = bit.or(%w0, %w1)
+        %wbad:bool = bit.or(%w01, %w2)
+        wave.if (%wbad) -> (%r4:u64) {
+          %x0:u64 = call.direct(lg_put, Out, 2048, 0, 168, 37)
+          %x1:u64 = cap.stderr_write(Out, 37)
+          %c3:u64 = const.u64(3)
+          wave.yield(%c3)
+        }
+        wave.else {
+          wave.yield(%z)
+        }
+        wave.yield(%r4)
+      }
+      wave.else {
+        %x2:u64 = call.direct(lg_put, Out, 2048, 0, 205, 41)
+        %x3:u64 = cap.stderr_write(Out, 41)
+        %c4:u64 = const.u64(4)
+        wave.yield(%c4)
+      }
+      wave.yield(%r3)
+    }
+    wave.else {
+      %x4:u64 = call.direct(lg_put, Out, 2048, 0, 128, 40)
+      %x5:u64 = cap.stderr_write(Out, 40)
+      %c2:u64 = const.u64(2)
+      wave.yield(%c2)
+    }
+    wave.yield(%r2)
+  }
+  wave.else {
+    %x6:u64 = call.direct(lg_put, Out, 2048, 0, 21, 107)
+    %x7:u64 = cap.stderr_write(Out, 107)
+    %c1:u64 = const.u64(1)
+    wave.yield(%c1)
+  }
+  wave.return(%res)
+}
+@silicon[x86_64.avx2_golden_cove] lowers(pipe<W=1>) verifies_hybrid(spec) {
+  abi.reg_graph in(Path=>rcx, Chunk=>rdx, Line=>r8, ctx=>r9) out(result=>rax) clobber(rax, rcx, rdx, r8, r9, r10, r11, ymm0..ymm5) save(rbx, rsi, rdi, r12, r13, r14, r15, ymm6..ymm15) preserve(win64_nonvolatile)
+  abi.spill_frame(auto, max_scratch=512)
+  abi.call_graph(max_depth=8, max_stack_bytes=4096, acyclic=true)
+  code.dsb_align(64)
+  uop.lower(wave_ssa)
+  proof.hazard_free(no_syscall, no_rowhammer, no_evex, no_indirect_branch, vzeroupper_before_ret, wx_cfi)
+}

@@ -523,6 +523,7 @@ struct Program {
     uint32_t used_caps = 0;    // capabilities of this function's cap.* operations
     int cap_io_ops = 0;        // cap.* I/O operations (each a `call __jot_cap_gate`)
     int cap_polls = 0;         // cap.watchdog_poll() operations
+    bool wide_cap_args = false; // Phase 4.4: a cap.* operation with more than 4 arguments (cap_args[4..5] at ctx + 360 / 368)
     bool hidden_ctx = false;   // @module: &KernelCtx is passed to / received by @fn helpers in r10
     // Phase S2
     std::shared_ptr<const ConstPool> consts;  // @const tables of the unit / module (nullptr: none)
@@ -1057,6 +1058,10 @@ private:
         return o;
     }
 
+    bool is_region_name(std::string_view s) const {
+        const int pi = P.param_index(trim(s));
+        return pi >= 0 && P.params[size_t(pi)].k == WParam::K::Region;
+    }
     int region(std::string_view s) {
         const int pi = P.param_index(trim(s));
         if (pi < 0 || P.params[size_t(pi)].k != WParam::K::Region) fail(std::format("'{}' is not a region parameter", s));
@@ -2295,30 +2300,25 @@ private:
     // lengths are byte counts), 'W' a region_mut parameter (the host writes into it), 'u' a u64 operand. The
     // operation's capability must be granted by @cap.grant(...): the compiler never emits an ungranted call.
     void parse_cap(SStmt& s, std::string_view op, const std::vector<std::string>& a, std::optional<Ty> result) {
+        // Phase 4.4: the operation table is jot_ir.hpp's kCapOps (ids 1..37, argument kinds u / R / W / Q / P / X).
         struct Sig {
-            std::string_view name;
             uint32_t id;    // CapOpId (0: cap.watchdog_poll, no gate call)
-            uint32_t bit;   // required CapBit
+            uint32_t bit;   // required CapBit (several: any one of them)
             std::string_view args;
         };
-        static constexpr Sig kSigs[] = {
-            {"cap.stdio_write", kOpStdioWrite, kCapStdio, "Ru"}, {"cap.stdio_read", kOpStdioRead, kCapStdio, "Wu"},
-            {"cap.fs_read", kOpFsRead, kCapFsRead, "RuWu"},      {"cap.fs_write", kOpFsWrite, kCapFsWrite, "RuRu"},
-            {"cap.clock_ns", kOpClockNs, kCapClock, ""},          {"cap.args_copy", kOpArgsCopy, kCapArgs, "uWu"},
-            {"cap.args_count", kOpArgsCount, kCapArgs, ""},       {"cap.fs_write_exec", kOpFsWriteExec, kCapFsWrite, "RuRu"},
-            {"cap.watchdog_poll", 0, kCapWatchdog, ""},
-        };
-        const Sig* sig = nullptr;
-        for (const Sig& x : kSigs) {
-            if (x.name == op) sig = &x;
+        std::optional<Sig> found;
+        if (op == "cap.watchdog_poll") found = Sig{0, kCapWatchdog, ""};
+        else if (op.starts_with("cap.")) {
+            if (const CapOpInfo* o = cap_op_info(op.substr(4))) found = Sig{o->id, o->bits, o->sig};
         }
-        if (!sig) fail(std::format("unknown capability operation '{}' (cap.ungranted_op)", op));
+        if (!found) fail(std::format("unknown capability operation '{}' (cap.ungranted_op)", op));
+        const Sig* sig = &*found;
         if (a.size() != sig->args.size()) fail(std::format("{} takes exactly {} argument(s)", op, sig->args.size()));
         if ((sig->bit & P.granted_caps) == 0) {
             fail(std::format("{} requires @cap.grant({}), the unit grants @cap.grant({}) (cap.ungranted_op)", op, cap_mask_text(sig->bit),
                              cap_mask_text(P.granted_caps)));
         }
-        P.used_caps |= sig->bit;
+        P.used_caps |= cap_used_bits(sig->bit, P.granted_caps);
         if (sig->id == 0) {
             if (!result || *result != Ty::Bool) fail(std::format("{} defines a bool (%stop:bool = {}())", op, op));
             s.op = Op::WatchdogPoll;
@@ -2332,15 +2332,16 @@ private:
         s.op = Op::CapCall;
         s.uimm = sig->id;
         ++P.cap_io_ops;
+        if (sig->args.size() > abi::kCapArgsCore) P.wide_cap_args = true;
         for (size_t i = 0; i < a.size(); ++i) {
             const char k = sig->args[i];
-            if (k == 'u') {
+            if (k == 'u' || (k == 'X' && !is_region_name(a[i]))) {
                 s.args.push_back(typed(a[i], Ty::U64, op));
                 s.arg_region.push_back(0);
                 continue;
             }
             const int pi = region(a[i]);
-            if (k == 'W' && !P.params[size_t(pi)].mut) {
+            if ((k == 'W' || k == 'Q' || k == 'P') && !P.params[size_t(pi)].mut) {
                 fail(std::format("{}: region '{}' is written by the host and must be region_mut", op, trim(a[i])));
             }
             s.args.push_back(Operand{Operand::K::Param, pi});
@@ -4677,7 +4678,7 @@ private:
                     MInst st{.op = MOp::StoreQ};
                     st.u[0] = v;
                     st.has_mem = true;
-                    st.m = MMem{cap_ctx_, -1, 1, abi::kCtxCapArgsOffset + 8 * int32_t(i)};
+                    st.m = MMem{cap_ctx_, -1, 1, abi::cap_arg_offset(i)};  // Phase 4.4: cap_args[4..5] at ctx + 360 / 368
                     emit(std::move(st));
                 }
                 const int rdx = new_vreg(false);
@@ -7313,7 +7314,7 @@ inline void emit_function(CodeBuffer& b, const Program& P, Lowerer& L, const All
             case MOp::CapCall:  // Phase 2.4: `mov ecx, <CapOpId>` (B9 id) immediately followed by `call rel32 __jot_cap_gate`
                 if (!cap_gate) fail("internal: capability call without a __jot_cap_gate");
                 if (R(m.def) != RAX || m.ex.size() != 1 || R(m.ex[0]) != RDX) fail("internal: capability call registers (rdx = ctx, rax = result)");
-                if (m.imm < int64_t(kCapOpMin) || m.imm > int64_t(kCapOpMax)) fail("internal: capability operation id out of range");
+                if (m.imm < int64_t(kCapOpMin) || m.imm > int64_t(kCapOpLast)) fail("internal: capability operation id out of range");
                 emit_cap_call(a, *cap_gate, uint32_t(m.imm));
                 break;
             case MOp::ConstLoad: a.const_load(R(m.def), R(m.u[0]), R(m.u[1]), uint32_t(m.imm), m.sub, uint32_t(m.m.disp)); break;

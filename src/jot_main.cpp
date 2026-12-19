@@ -1406,8 +1406,11 @@ void print_usage(FILE* f) {
     jot_io::println(f, "       jot view <file.jots> [--markdown | --json] [--arch x86_64|arm64|both] [--format text|md|json] [--no-hybrid] [--no-emu]");
     jot_io::println(f, "           Human-View Projector: badges, decompiled C++23, live ranges, port model, provenance, x86-64 vs ARM64 NEON");
     jot_io::println(f, "       jot run <file.jots> [--sandbox <dir>] [--timeout-ms <N>] [--allow <csv>] [--file <relpath>] [--arg <val>...] [--set NAME=VALUE...] [--json]");
+    jot_io::println(f, "               [--stdin-file <path>] [--env K=V...] [--env-pass NAME...] [--max-io-mb <MB>] [--max-io-ops <N>] [--max-alloc-mb <MB>]");
+    jot_io::println(f, "               [--ffi SLOT=add_u64|fnv1a64|fill_u8...]   (Phase 4.4 host policy; 0 = unlimited)");
     jot_io::println(f, "           verify + W^X load + execute under the host CapPolicy sandbox and a SupervisoryWatchdog");
     jot_io::println(f, "       jot build <file.jots> --format <coff|dll|elf-obj|elf-so|pe-exe|elf-exe> [--arch x86_64|arm64] -o <out> [--emit-c-header <h>] [--emit-rs <rs>] [--json]");
+    jot_io::println(f, "               pe-exe / elf-exe: [--max-io-mb <MB> (256)] [--max-io-ops <N> (65536)] [--max-alloc-mb <MB> (512)]   (0 = unlimited)");
     jot_io::println(f, "           standalone AOT artifact of a verified pure unit (zero external assembler / linker) + C23 / Rust FFI bindings;");
     jot_io::println(f, "           pe-exe / elf-exe: standalone console program (x86-64; @cap.grant units allowed, no CRT / libc, no FFI headers);");
     jot_io::println(f, "           arm64: generic @wave -> AArch64 NEON + ARM64 Minimal TCB, --format elf-obj | elf-so (AAPCS64 direct entry) | elf-exe (pure units; AArch64 _start, no libc) (EM_AARCH64)");
@@ -2523,8 +2526,18 @@ int cmd_build(const std::vector<std::string>& args, bool json, const CacheOption
     std::string file, out, c_header, rs, fmt_s, arch_s, sm_s;
     bool fmt_given = false, arch_given = false, out_given = false, h_given = false, rs_given = false, sm_given = false;
     std::string bad;
+    // Phase 4.4: standalone executable quotas (0: unlimited)
+    std::optional<uint64_t> max_io_mb, max_io_ops, max_alloc_mb;
     for (size_t i = 1; i < args.size() && bad.empty(); ++i) {
         const std::string& a = args[i];
+        if (a == "--max-io-mb" || a == "--max-io-ops" || a == "--max-alloc-mb") {
+            auto& dst = a == "--max-io-mb" ? max_io_mb : a == "--max-io-ops" ? max_io_ops : max_alloc_mb;
+            const auto v = i + 1 < args.size() ? tcb_detail::parse_uint(args[i + 1]) : std::nullopt;
+            if (dst) bad = std::format("{} given twice", a);
+            else if (!v || (a != "--max-io-ops" && *v > (1ULL << 20))) bad = std::format("{} needs a decimal value{}", a, a == "--max-io-ops" ? "" : " (MiB, 0..1048576)");
+            else dst = *v, ++i;
+            continue;
+        }
         std::string* dst = nullptr;
         bool* seen = nullptr;
         if (a == "--format") dst = &fmt_s, seen = &fmt_given;
@@ -2560,6 +2573,9 @@ int cmd_build(const std::vector<std::string>& args, bool json, const CacheOption
         if (bad.empty()) return cmd_build_ptx(file, out, sm_s, json);
     }
     if (bad.empty() && sm_given) bad = "--sm applies to --format ptx only";
+    if (bad.empty() && (max_io_mb || max_io_ops || max_alloc_mb) && fmt_given && fmt_s != "pe-exe" && fmt_s != "elf-exe") {
+        bad = "--max-io-mb / --max-io-ops / --max-alloc-mb apply to --format pe-exe / elf-exe only";
+    }
     std::optional<aot::Format> fmt;
     std::optional<aot::Arch> arch = aot::Arch::X86_64;
     if (bad.empty()) {
@@ -2688,6 +2704,9 @@ int cmd_build(const std::vector<std::string>& args, bool json, const CacheOption
     }
 
     // ---- emit (in memory) -> write every artifact or none ----------------------------------------
+    if (max_io_mb) in.exe_max_io_bytes = *max_io_mb ? (*max_io_mb << 20) : UINT64_MAX;
+    if (max_io_ops) in.exe_max_io_ops = *max_io_ops ? *max_io_ops : UINT64_MAX;
+    if (max_alloc_mb) in.exe_max_alloc_bytes = *max_alloc_mb ? (*max_alloc_mb << 20) : UINT64_MAX;
     auto bin = aot::emit_binary(in, *fmt);
     if (!bin) return fail(bin.error());
     std::vector<std::pair<std::filesystem::path, std::string>> files;
@@ -2750,25 +2769,89 @@ int cmd_build(const std::vector<std::string>& args, bool json, const CacheOption
     return 0;
 }
 
+// ---- Phase 4.4: built-in host functions `jot run --ffi SLOT=NAME` can register for cap.ffi_call ---------------------
+namespace run_ffi {
+inline uint64_t fn_add_u64(uint64_t a, uint64_t b, uint64_t, uint64_t) { return a + b; }
+inline uint64_t fn_fnv1a64(uint64_t buf, uint64_t len, uint64_t, uint64_t) {
+    uint64_t h = 1469598103934665603ULL;
+    const auto* p = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(buf));
+    for (uint64_t i = 0; i < len; ++i) h = (h ^ p[i]) * 1099511628211ULL;
+    return h;
+}
+inline uint64_t fn_fill_u8(uint64_t buf, uint64_t len, uint64_t v, uint64_t) {
+    if (len) std::memset(reinterpret_cast<void*>(static_cast<uintptr_t>(buf)), int(v & 0xff), size_t(len));
+    return len;
+}
+// add_u64(a, b) | fnv1a64(ReadBuf a0 [len a1]) | fill_u8(WriteBuf a0 [len a1], byte a2)
+inline std::optional<FfiSlot> builtin(std::string_view name) {
+    FfiSlot f;
+    f.name = std::string(name);
+    if (name == "add_u64") {
+        f.fn = &fn_add_u64;
+    } else if (name == "fnv1a64") {
+        f.fn = &fn_fnv1a64;
+        f.args[0] = FfiArgPolicy{FfiArgKind::ReadBuf, 1};
+    } else if (name == "fill_u8") {
+        f.fn = &fn_fill_u8;
+        f.args[0] = FfiArgPolicy{FfiArgKind::WriteBuf, 1};
+    } else {
+        return std::nullopt;
+    }
+    return f;
+}
+}  // namespace run_ffi
+
 int cmd_run(const std::vector<std::string>& args, bool json, const CacheOptions& copt) {
-    std::string file, sandbox, relpath, allow_csv;
+    std::string file, sandbox, relpath, allow_csv, stdin_file;
     bool allow_given = false, have_file = false;
     uint64_t timeout_ms = 0;
     std::vector<std::string> cli;
     std::map<std::string, std::string> sets;  // --set NAME=VALUE scalar overrides
+    // Phase 4.4 host policy knobs (0 / unset: the CapPolicy default)
+    std::map<std::string, std::string> envs;  // --env K=V
+    std::vector<std::string> env_pass;        // --env-pass NAME (read from the live environment)
+    std::optional<uint64_t> max_io_mb, max_io_ops, max_alloc_mb;
+    std::vector<std::pair<uint64_t, FfiSlot>> ffis;  // --ffi SLOT=NAME
     for (size_t i = 1; i < args.size(); ++i) {
         const std::string& a = args[i];
         auto next = [&]() -> std::optional<std::string> {
             if (i + 1 >= args.size()) return std::nullopt;
             return args[++i];
         };
-        if (a == "--sandbox" || a == "--timeout-ms" || a == "--allow" || a == "--file" || a == "--arg" || a == "--set") {
+        if (a == "--sandbox" || a == "--timeout-ms" || a == "--allow" || a == "--file" || a == "--arg" || a == "--set" || a == "--stdin-file" ||
+            a == "--env" || a == "--env-pass" || a == "--max-io-mb" || a == "--max-io-ops" || a == "--max-alloc-mb" || a == "--ffi") {
             auto v = next();
             if (!v) {
                 jot_io::println(stderr, "jot run: {} needs a value", a);
                 return 1;
             }
             if (a == "--sandbox") sandbox = *v;
+            else if (a == "--stdin-file") stdin_file = *v;
+            else if (a == "--env-pass") env_pass.push_back(*v);
+            else if (a == "--env") {
+                const size_t eq = v->find('=');
+                if (eq == std::string::npos || eq == 0) {
+                    jot_io::println(stderr, "jot run: --env expects NAME=VALUE");
+                    return 1;
+                }
+                envs[v->substr(0, eq)] = v->substr(eq + 1);
+            } else if (a == "--max-io-mb" || a == "--max-io-ops" || a == "--max-alloc-mb") {
+                auto t = tcb_detail::parse_uint(*v);
+                if (!t || (a != "--max-io-ops" && *t > (1ULL << 20))) {
+                    jot_io::println(stderr, "jot run: {} expects a decimal integer{}", a, a == "--max-io-ops" ? "" : " (MiB, 0..1048576)");
+                    return 1;
+                }
+                (a == "--max-io-mb" ? max_io_mb : a == "--max-io-ops" ? max_io_ops : max_alloc_mb) = *t;
+            } else if (a == "--ffi") {
+                const size_t eq = v->find('=');
+                const auto slot = eq == std::string::npos ? std::nullopt : tcb_detail::parse_uint(std::string_view(*v).substr(0, eq));
+                const auto fn = eq == std::string::npos ? std::nullopt : run_ffi::builtin(std::string_view(*v).substr(eq + 1));
+                if (!slot || *slot >= kFfiSlots || !fn) {
+                    jot_io::println(stderr, "jot run: --ffi expects SLOT=NAME (SLOT 0..63, NAME one of add_u64, fnv1a64, fill_u8)");
+                    return 1;
+                }
+                ffis.emplace_back(*slot, *fn);
+            }
             else if (a == "--allow") allow_csv = *v, allow_given = true;
             else if (a == "--file") relpath = *v, have_file = true;
             else if (a == "--arg") cli.push_back(*v);
@@ -2801,7 +2884,7 @@ int cmd_run(const std::vector<std::string>& args, bool json, const CacheOptions&
     }
     const auto allowed = parse_allow_csv(allow_csv);
     if (!allowed || (allow_given && allow_csv.empty())) {
-        jot_io::println(stderr, "jot run: --allow '{}': {} (expected 'none' or distinct tokens of stdio, fs_read, fs_write, clock, args, watchdog)",
+        jot_io::println(stderr, "jot run: --allow '{}': {} (expected 'none' or distinct tokens of stdio, fs_read, fs_write, clock, args, watchdog, env, alloc, net, parallel, ffi)",
                         allow_csv, allowed ? std::string("empty capability list") : allowed.error());
         return 1;
     }
@@ -2967,6 +3050,17 @@ int cmd_run(const std::vector<std::string>& args, bool json, const CacheOptions&
     if (!sandbox.empty()) pol.fs_sandbox_root = sandbox;
     pol.capture_stdio = true;
     pol.cli_args = cli;
+    pol.env_overrides = envs;
+    pol.env_allowlist = env_pass;
+    if (max_io_mb) pol.max_io_bytes = *max_io_mb ? (*max_io_mb << 20) : UINT64_MAX;
+    if (max_io_ops) pol.max_io_ops = *max_io_ops ? *max_io_ops : UINT64_MAX;
+    if (max_alloc_mb) pol.max_alloc_bytes = *max_alloc_mb ? (*max_alloc_mb << 20) : UINT64_MAX;
+    for (const auto& [slot, f] : ffis) pol.ffi_table[size_t(slot)] = f;
+    if (!stdin_file.empty()) {
+        std::ifstream sf(stdin_file, std::ios::binary);
+        if (!sf) return fail_json(1, "--stdin-file", std::format("cannot read '{}'", stdin_file));
+        pol.stdin_data.assign(std::istreambuf_iterator<char>(sf), std::istreambuf_iterator<char>());
+    }
     WatchdogConfig wc;
     wc.deadline_ms = timeout_ms;
     std::string argline;
@@ -3018,6 +3112,8 @@ int cmd_run(const std::vector<std::string>& args, bool json, const CacheOptions&
                                   .add("stdout_bytes", jnum(uint64_t(io.stdout_captured.size())))
                                   .add("stdout_hex", jstr(bytes_hex(io.stdout_captured, 4096)))
                                   .add("stdout_text", jstr(bytes_text(io.stdout_captured, 4096)))
+                                  .add("stderr_bytes", jnum(uint64_t(io.stderr_captured.size())))
+                                  .add("stderr_text", jstr(bytes_text(io.stderr_captured, 4096)))
                                   .add("io_ops", jnum(io.io_ops))
                                   .add("io_bytes", jnum(io.io_bytes))
                                   .add("last_error", jstr(io.last_error))
@@ -3042,6 +3138,10 @@ int cmd_run(const std::vector<std::string>& args, bool json, const CacheOptions&
     if (!io.stdout_captured.empty()) {
         jot_io::println("              hex : {}", bytes_hex(io.stdout_captured));
         jot_io::println("              text: \"{}\"", bytes_text(io.stdout_captured));
+    }
+    if (!io.stderr_captured.empty()) {
+        jot_io::println("  [stderr]    {} B captured", io.stderr_captured.size());
+        jot_io::println("              text: \"{}\"", bytes_text(io.stderr_captured));
     }
     jot_io::println("  [io]        io_ops={}  io_bytes={}  last_error={}", io.io_ops, io.io_bytes, io.last_error.empty() ? std::string("(none)") : io.last_error);
     jot_io::println("  [watchdog]  tripped={}  reason={}  elapsed={} us{}", w.tripped ? "yes" : "no", watchdog_reason_name(w.reason), w.elapsed_us,

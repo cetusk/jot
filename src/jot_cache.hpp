@@ -429,7 +429,7 @@ inline std::optional<CacheEntry> decode_blob(std::span<const uint8_t> blob) {
     }
     // Structural sanity (the re-derived certificate below is the real check): only known capability bits, used
     // within granted, and a gate exactly when its slot is the last 8 code bytes.
-    if ((c.granted_caps & ~kAllCapsMask) != 0 || (c.used_caps & ~c.granted_caps) != 0 ||
+    if ((c.granted_caps & ~kKnownCapsMask) != 0 || (c.used_caps & ~c.granted_caps) != 0 ||
         c.uses_watchdog != ((c.granted_caps & kCapWatchdog) != 0) ||
         (c.uses_cap_gate ? (c.cap_slot_offset != c.cap_gate_offset + kCapGateSlotOffset || uint64_t(c.cap_slot_offset) + 8 != c.code_size)
                          : (c.cap_gate_offset != 0 || c.cap_slot_offset != 0 || c.used_caps != 0))) {

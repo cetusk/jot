@@ -1314,13 +1314,35 @@ static_assert(offsetof(KernelCtx, region_count) == size_t(kCtxRegionCountOffset)
 static_assert(sizeof(KernelCtx) == 320 && alignof(KernelCtx) == 64 && offsetof(KernelCtx, const_pool) == 312 &&
               kCtxConstPoolOffset == 312);
 // Phase 4.3: the context of a unit with 8..12 parameters (arg[7..11] follow the unchanged 320-byte KernelCtx).
+// Phase 4.4: cap_args[4..5] of the 5- and 6-argument capability operations (cap.net_udp_send_to, cap.net_udp_recv_from,
+// cap.ffi_call) live in the first two reserved words of the tail (ctx + 360, ctx + 368): every Phase 2.4 .. 4.3 offset,
+// including cap_args[0..3] at ctx + 80, is unchanged, and a unit that uses such an operation gets the 384-byte context.
 struct alignas(64) KernelCtxExt {
     KernelCtx base;
     uint64_t arg_ext[kKernelCtxMaxArgs - kKernelCtxCoreArgs] = {};
-    uint64_t reserved_ext[3] = {};
+    uint64_t cap_args_ext[2] = {};  // Phase 4.4 (was reserved_ext[0..1])
+    uint64_t reserved_ext[1] = {};
 };
+inline constexpr size_t kCapArgsMax = 6;
+inline constexpr size_t kCapArgsCore = 4;            // cap_args[0..3] inside the 320-byte KernelCtx
+inline constexpr int32_t kCtxCapArgsExtOffset = 360; // cap_args[4..5] in the KernelCtxExt tail
+// Byte offset of cap_args[k] (k < kCapArgsMax).
+constexpr int32_t cap_arg_offset(size_t k) noexcept {
+    return k < kCapArgsCore ? 80 + int32_t(8 * k) : kCtxCapArgsExtOffset + int32_t(8 * (k - kCapArgsCore));
+}
+// The cap_args index an aligned 8-byte ctx displacement names (-1: none). `wide`: the unit has the 384-byte context.
+constexpr int cap_arg_index(int64_t disp, bool wide) noexcept {
+    for (size_t k = 0; k < (wide ? kCapArgsMax : kCapArgsCore); ++k) {
+        if (disp == cap_arg_offset(k)) return int(k);
+    }
+    return -1;
+}
+// The bytes of context a unit with n parameters may read; `wide_caps`: it calls a capability operation with more than four
+// arguments (cap_args[4..5] in the tail).
+constexpr size_t kernel_ctx_bytes(size_t n, bool wide_caps) noexcept { return wide_caps ? kKernelCtxExtBytes : kernel_ctx_bytes(n); }
 static_assert(sizeof(KernelCtxExt) == kKernelCtxExtBytes && offsetof(KernelCtxExt, arg_ext) == size_t(kCtxArgExtOffset) &&
-              ctx_arg_offset(6) == 56 && ctx_arg_offset(7) == 320 && ctx_arg_offset(11) == 352);
+              ctx_arg_offset(6) == 56 && ctx_arg_offset(7) == 320 && ctx_arg_offset(11) == 352 &&
+              offsetof(KernelCtxExt, cap_args_ext) == size_t(kCtxCapArgsExtOffset) && cap_arg_offset(3) == 104 && cap_arg_offset(5) == 368);
 
 // Argument block for gemm_micro_6x16_f32_raw(rcx = &GemmMicroCtx) -> void (Phase 1.2).
 struct alignas(64) GemmMicroCtx {
@@ -1405,10 +1427,20 @@ enum CapBit : uint32_t {
     kCapClock = 1u << 3,    // cap.clock_ns()
     kCapArgs = 1u << 4,     // cap.args_copy(%idx, OutBuf, %out_cap), cap.args_count()
     kCapWatchdog = 1u << 5, // cap.watchdog_poll() (a pure load of KernelCtx::watchdog_flag: no gate call)
+    // ---- Phase 4.4 (PHASE_4_4_SPEC section 1) ----
+    kCapEnv = 1u << 6,      // cap.env_get(Name, %name_len, Out, %out_cap)
+    kCapAlloc = 1u << 7,    // cap.arena_*: handle-based verified dynamic arenas
+    kCapNet = 1u << 8,      // cap.net_*: TCP / UDP sockets (loopback-only under jot run by default)
+    kCapParallel = 1u << 9, // cap.parallel_for (Phase 4.4B; the bit and its token are reserved here)
+    kCapFfi = 1u << 10,     // cap.ffi_call(slot, a0, a1, a2, a3): the allowlisted sealed outbound C-FFI gate
 };
 // Capabilities that perform host I/O through __jot_cap_gate (and therefore need abi.spill_frame).
-inline constexpr uint32_t kIoCapsMask = kCapStdio | kCapFsRead | kCapFsWrite | kCapClock | kCapArgs;
-inline constexpr uint32_t kAllCapsMask = kIoCapsMask | kCapWatchdog;
+inline constexpr uint32_t kIoCapsMask = kCapStdio | kCapFsRead | kCapFsWrite | kCapClock | kCapArgs | kCapEnv | kCapAlloc | kCapNet |
+                                        kCapParallel | kCapFfi;
+// The Phase 2.4 .. 4.3 grant lattice (six tokens); kKnownCapsMask adds the Phase 4.4 capabilities.
+inline constexpr uint32_t kAllCapsMask = kCapStdio | kCapFsRead | kCapFsWrite | kCapClock | kCapArgs | kCapWatchdog;
+inline constexpr uint32_t kKnownCapsMask = kAllCapsMask | kCapEnv | kCapAlloc | kCapNet | kCapParallel | kCapFfi;
+inline constexpr size_t kCapTokenCount = 11;
 
 // `mov ecx, <CapOpId>` immediately before every `call __jot_cap_gate`.
 enum CapOpId : uint32_t {
@@ -1420,47 +1452,142 @@ enum CapOpId : uint32_t {
     kOpArgsCopy = 6,
     kOpArgsCount = 7,    // Phase S2: cap.args_count()
     kOpFsWriteExec = 8,  // Phase S2: cap.fs_write_exec(..): cap.fs_write + POSIX mode 0755
+    // ---- Phase 4.4A (PHASE_4_4_SPEC sections 2-5); ids 1..8 keep their Phase 2.4 / S2 meaning ----
+    kOpStderrWrite = 9,
+    kOpEnvGet = 10,
+    kOpSleepNs = 11,
+    kOpFsOpen = 12,
+    kOpFsFdRead = 13,
+    kOpFsFdWrite = 14,
+    kOpFsSeek = 15,
+    kOpFsClose = 16,
+    kOpFsStat = 17,
+    kOpFsMkdir = 18,
+    kOpFsRemove = 19,
+    kOpFsReaddir = 20,
+    kOpArenaCreate = 21,
+    kOpArenaGrow = 22,
+    kOpArenaLen = 23,
+    kOpArenaRead = 24,
+    kOpArenaWrite = 25,
+    kOpArenaFree = 26,
+    kOpNetTcpListen = 27,
+    kOpNetLocalPort = 28,
+    kOpNetTcpAccept = 29,
+    kOpNetTcpConnect = 30,
+    kOpNetSend = 31,
+    kOpNetRecv = 32,
+    kOpNetClose = 33,
+    kOpNetUdpBind = 34,
+    kOpNetUdpSendTo = 35,
+    kOpNetUdpRecvFrom = 36,
+    kOpFfiCall = 37,
 };
+// The Phase 2.4 / S2 range (the standalone S1 permission mask and the Stage 1 runtime are defined over it) ...
 inline constexpr uint32_t kCapOpMin = kOpStdioWrite;
 inline constexpr uint32_t kCapOpMax = kOpFsWriteExec;
+// ... and every CapOpId a Phase 4.4 compiler, TCB, verifier and dispatcher knows.
+inline constexpr uint32_t kCapOpExtMin = kOpStderrWrite;
+inline constexpr uint32_t kCapOpLast = kOpFfiCall;
 
-// The capability bit an operation requires (kCapNone for an id outside 1..8: never granted).
-inline constexpr uint32_t required_cap_bit(uint32_t op_id) noexcept {
-    switch (op_id) {
-        case kOpStdioWrite:
-        case kOpStdioRead: return kCapStdio;
-        case kOpFsRead: return kCapFsRead;
-        case kOpFsWrite:
-        case kOpFsWriteExec: return kCapFsWrite;
-        case kOpClockNs: return kCapClock;
-        case kOpArgsCopy:
-        case kOpArgsCount: return kCapArgs;
-        default: return kCapNone;
+// One capability operation: its id, `cap.<name>`, the capability bits that admit it (several bits: any ONE of them,
+// e.g. cap.fs_open under fs_read or fs_write) and its argument kinds:
+//   'u' a u64 operand            'R' a region the host reads   'W' a region_mut the host writes (both paired with the
+//   'Q' a region_mut of >= 32 B the host fills (u64[4])            following u64 length / capacity)
+//   'P' a region_mut of >= 16 B the host fills (u64[2])            'X' a u64 operand or any region (cap.ffi_call: the
+//                                                                       host checks it against the slot's argument policy)
+struct CapOpInfo {
+    uint32_t id;
+    std::string_view name;
+    uint32_t bits;
+    std::string_view sig;
+};
+inline constexpr CapOpInfo kCapOps[] = {
+    {kOpStdioWrite, "stdio_write", kCapStdio, "Ru"},
+    {kOpStdioRead, "stdio_read", kCapStdio, "Wu"},
+    {kOpFsRead, "fs_read", kCapFsRead, "RuWu"},
+    {kOpFsWrite, "fs_write", kCapFsWrite, "RuRu"},
+    {kOpClockNs, "clock_ns", kCapClock, ""},
+    {kOpArgsCopy, "args_copy", kCapArgs, "uWu"},
+    {kOpArgsCount, "args_count", kCapArgs, ""},
+    {kOpFsWriteExec, "fs_write_exec", kCapFsWrite, "RuRu"},
+    {kOpStderrWrite, "stderr_write", kCapStdio, "Ru"},
+    {kOpEnvGet, "env_get", kCapEnv, "RuWu"},
+    {kOpSleepNs, "sleep_ns", kCapClock, "u"},
+    {kOpFsOpen, "fs_open", kCapFsRead | kCapFsWrite, "Ruu"},
+    {kOpFsFdRead, "fs_fd_read", kCapFsRead, "uWu"},
+    {kOpFsFdWrite, "fs_fd_write", kCapFsWrite, "uRu"},
+    {kOpFsSeek, "fs_seek", kCapFsRead | kCapFsWrite, "uuu"},
+    {kOpFsClose, "fs_close", kCapFsRead | kCapFsWrite, "u"},
+    {kOpFsStat, "fs_stat", kCapFsRead, "RuQ"},
+    {kOpFsMkdir, "fs_mkdir", kCapFsWrite, "Ru"},
+    {kOpFsRemove, "fs_remove", kCapFsWrite, "Ru"},
+    {kOpFsReaddir, "fs_readdir", kCapFsRead, "RuWu"},
+    {kOpArenaCreate, "arena_create", kCapAlloc, "uu"},
+    {kOpArenaGrow, "arena_grow", kCapAlloc, "uu"},
+    {kOpArenaLen, "arena_len", kCapAlloc, "u"},
+    {kOpArenaRead, "arena_read", kCapAlloc, "uuWu"},
+    {kOpArenaWrite, "arena_write", kCapAlloc, "uuRu"},
+    {kOpArenaFree, "arena_free", kCapAlloc, "u"},
+    {kOpNetTcpListen, "net_tcp_listen", kCapNet, "uu"},
+    {kOpNetLocalPort, "net_local_port", kCapNet, "u"},
+    {kOpNetTcpAccept, "net_tcp_accept", kCapNet, "uu"},
+    {kOpNetTcpConnect, "net_tcp_connect", kCapNet, "uuu"},
+    {kOpNetSend, "net_send", kCapNet, "uRu"},
+    {kOpNetRecv, "net_recv", kCapNet, "uWuu"},
+    {kOpNetClose, "net_close", kCapNet, "u"},
+    {kOpNetUdpBind, "net_udp_bind", kCapNet, "uu"},
+    {kOpNetUdpSendTo, "net_udp_send_to", kCapNet, "uuuRu"},
+    {kOpNetUdpRecvFrom, "net_udp_recv_from", kCapNet, "uWuPu"},
+    {kOpFfiCall, "ffi_call", kCapFfi, "uXXXX"},
+};
+static_assert([] {
+    uint32_t id = kCapOpMin;
+    for (const CapOpInfo& o : kCapOps) {
+        if (o.id != id++ || o.sig.size() > abi::kCapArgsMax) return false;
     }
+    return id == kCapOpLast + 1;
+}());
+inline constexpr const CapOpInfo* cap_op_info(uint32_t op_id) noexcept {
+    return op_id >= kCapOpMin && op_id <= kCapOpLast ? &kCapOps[op_id - kCapOpMin] : nullptr;
+}
+inline constexpr const CapOpInfo* cap_op_info(std::string_view name) noexcept {
+    for (const CapOpInfo& o : kCapOps) {
+        if (o.name == name) return &o;
+    }
+    return nullptr;
+}
+// Byte length of a fixed-size written buffer kind ('Q' u64[4], 'P' u64[2]); 0 for the other kinds.
+inline constexpr uint64_t cap_fixed_bytes(char kind) noexcept { return kind == 'Q' ? 32 : kind == 'P' ? 16 : 0; }
+// The capabilities a use of an operation with `bits` under `granted` marks as used: the granted subset of an any-of set, or
+// (nothing granted) the whole set, which then exceeds the grant and is reported.
+inline constexpr uint32_t cap_used_bits(uint32_t bits, uint32_t granted) noexcept { return (bits & granted) != 0 ? (bits & granted) : bits; }
+// An operation with more than four arguments: cap_args[4..5] in the KernelCtxExt tail.
+inline constexpr bool cap_op_wide(uint32_t op_id) noexcept {
+    const CapOpInfo* o = cap_op_info(op_id);
+    return o != nullptr && o->sig.size() > abi::kCapArgsCore;
+}
+
+// The capability bits an operation requires (any one of them; kCapNone for an id outside 1..kCapOpLast: never granted).
+inline constexpr uint32_t required_cap_bit(uint32_t op_id) noexcept {
+    const CapOpInfo* o = cap_op_info(op_id);
+    return o ? o->bits : uint32_t(kCapNone);
 }
 
 inline constexpr const char* cap_op_name(uint32_t op_id) noexcept {
-    switch (op_id) {
-        case kOpStdioWrite: return "stdio_write";
-        case kOpStdioRead: return "stdio_read";
-        case kOpFsRead: return "fs_read";
-        case kOpFsWrite: return "fs_write";
-        case kOpClockNs: return "clock_ns";
-        case kOpArgsCopy: return "args_copy";
-        case kOpArgsCount: return "args_count";
-        case kOpFsWriteExec: return "fs_write_exec";
-        default: return "?";
-    }
+    const CapOpInfo* o = cap_op_info(op_id);
+    return o ? o->name.data() : "?";
 }
 
 // @cap.grant(...) tokens, in bit order.
-inline constexpr std::string_view kCapTokens[6] = {"stdio", "fs_read", "fs_write", "clock", "args", "watchdog"};
+inline constexpr std::string_view kCapTokens[kCapTokenCount] = {"stdio", "fs_read", "fs_write", "clock", "args", "watchdog",
+                                                                "env",   "alloc",   "net",      "parallel", "ffi"};
 
 // "none" or the granted tokens joined by ", " (bit order).
 inline std::string cap_mask_text(uint32_t caps) {
-    if ((caps & kAllCapsMask) == 0) return "none";
+    if ((caps & kKnownCapsMask) == 0) return "none";
     std::string out;
-    for (size_t i = 0; i < 6; ++i) {
+    for (size_t i = 0; i < kCapTokenCount; ++i) {
         if ((caps >> i) & 1u) {
             if (!out.empty()) out += ", ";
             out += kCapTokens[i];

@@ -2718,7 +2718,10 @@ inline std::expected<GenericResult, std::string> wave_generic_call(const Executa
     // Phase 4.3: a unit with 8..12 parameters reads arg[7..11] from the KernelCtxExt tail (ctx + 320), zeroed here too.
     alignas(abi::KernelCtxExt) std::byte ctx_mem[sizeof(abi::KernelCtxExt)];
     std::memset(ctx_mem, 0, Supervised ? sizeof(abi::KernelCtx) : abi::kKernelCtxLegacyBytes);  // unused arg[] slots read as zero
-    if (n > abi::kKernelCtxCoreArgs) std::memset(ctx_mem + abi::kCtxArgExtOffset, 0, abi::kKernelCtxExtBytes - abi::kCtxArgExtOffset);
+    // Phase 4.4: a supervised call also zeroes the tail (cap_args[4..5] of the 5- / 6-argument capability operations).
+    bool zero_tail = n > abi::kKernelCtxCoreArgs;
+    if constexpr (Supervised) zero_tail = true;
+    if (zero_tail) std::memset(ctx_mem + abi::kCtxArgExtOffset, 0, abi::kKernelCtxExtBytes - abi::kCtxArgExtOffset);
     abi::KernelCtx& ctx = *std::launder(reinterpret_cast<abi::KernelCtx*>(ctx_mem));
     ctx.rodata = &abi::kRodata;
     ctx.watchdog_flag = watchdog_flag;  // Phase 2.4: always a readable u64 (a static zero or the live watchdog flag)
@@ -2813,10 +2816,10 @@ struct SupervisedResult {
 inline std::expected<SupervisedResult, std::string> ffi_call_wave_supervised(const ExecutableUnit& unit, const IrContract& contract,
                                                                              std::span<const GenericArg> args, const CapPolicy& policy,
                                                                              SupervisoryWatchdog& wd) {
-    if ((policy.allowed_caps & ~kAllCapsMask) != 0) {
+    if ((policy.allowed_caps & ~kKnownCapsMask) != 0) {
         wd.finish();
         return std::unexpected(std::format("cap.policy_denied: unknown capability bits 0x{:x} in CapPolicy::allowed_caps",
-                                           policy.allowed_caps & ~kAllCapsMask));
+                                           policy.allowed_caps & ~kKnownCapsMask));
     }
     if ((contract.granted_caps & ~policy.allowed_caps) != 0) {
         wd.finish();

@@ -1,0 +1,127 @@
+@fn dyn_reserve(h:u64, need:u64) -> u64 {
+  proof.stack_bound(128)
+  %none:u64 = const.u64(18446744073709551615)
+  %cur:u64 = cap.arena_len(h)
+  %bad:bool = cmp.eq(%cur, %none)
+  %fits:bool = cmp.le(need, %cur)
+  %keep:bool = bit.or(%bad, %fits)
+  wave.if (%keep) -> (%r:u64) {
+    wave.yield(%cur)
+  }
+  wave.else {
+    %dbl:u64 = iadd(%cur, %cur)
+    %ovf:bool = cmp.lt(%dbl, %cur)
+    %big:bool = cmp.gt(need, %dbl)
+    %wide:bool = bit.or(%ovf, %big)
+    %want:u64 = select.scalar(%wide, need, %dbl)
+    %g1:u64 = cap.arena_grow(h, %want)
+    %miss:bool = cmp.eq(%g1, %none)
+    wave.if (%miss) -> (%g:u64) {
+      %g2:u64 = cap.arena_grow(h, need)
+      wave.yield(%g2)
+    }
+    wave.else {
+      wave.yield(%g1)
+    }
+    wave.yield(%g)
+  }
+  wave.return(%r)
+}
+@fn dyn_push_bytes(h:u64, len:u64, S:region<u8,N>, N:u64, n:u64) -> u64 {
+  proof.stack_bound(256)
+  %none:u64 = const.u64(18446744073709551615)
+  %end:u64 = iadd(len, n)
+  %wrap:bool = cmp.lt(%end, len)
+  %over:bool = cmp.gt(n, N)
+  %bad0:bool = bit.or(%wrap, %over)
+  wave.if (%bad0) -> (%r:u64) {
+    wave.yield(%none)
+  }
+  wave.else {
+    %cap:u64 = call.direct(dyn_reserve, h, %end)
+    %short:bool = cmp.lt(%cap, %end)
+    %nocap:bool = cmp.eq(%cap, %none)
+    %fail:bool = bit.or(%short, %nocap)
+    wave.if (%fail) -> (%r1:u64) {
+      wave.yield(%none)
+    }
+    wave.else {
+      %w:u64 = cap.arena_write(h, len, S, n)
+      %ok:bool = cmp.eq(%w, n)
+      %r2:u64 = select.scalar(%ok, %end, %none)
+      wave.yield(%r2)
+    }
+    wave.yield(%r1)
+  }
+  wave.return(%r)
+}
+@fn dyn_push_u64(h:u64, len:u64, v:u64, T:region_mut<u64,1>) -> u64 {
+  proof.stack_bound(256)
+  %none:u64 = const.u64(18446744073709551615)
+  %end:u64 = iadd(len, 8)
+  %wrap:bool = cmp.lt(%end, len)
+  wave.if (%wrap) -> (%r:u64) {
+    wave.yield(%none)
+  }
+  wave.else {
+    %cap:u64 = call.direct(dyn_reserve, h, %end)
+    %short:bool = cmp.lt(%cap, %end)
+    %nocap:bool = cmp.eq(%cap, %none)
+    %fail:bool = bit.or(%short, %nocap)
+    wave.if (%fail) -> (%r1:u64) {
+      wave.yield(%none)
+    }
+    wave.else {
+      store.scalar(T, 0, v)
+      %w:u64 = cap.arena_write(h, len, T, 8)
+      %ok:bool = cmp.eq(%w, 8)
+      %r2:u64 = select.scalar(%ok, %end, %none)
+      wave.yield(%r2)
+    }
+    wave.yield(%r1)
+  }
+  wave.return(%r)
+}
+@fn dyn_push_f64(h:u64, len:u64, x:f64, T:region_mut<u64,1>) -> u64 {
+  proof.stack_bound(384)
+  %v:u64 = cast.bitcast_f64_to_u64(x)
+  %r:u64 = call.direct(dyn_push_u64, h, len, %v, T)
+  wave.return(%r)
+}
+@fn dyn_get_u64(h:u64, idx:u64, T:region_mut<u64,1>) -> u64 {
+  proof.stack_bound(128)
+  %none:u64 = const.u64(18446744073709551615)
+  %lim:u64 = const.u64(2305843009213693951)
+  %big:bool = cmp.gt(idx, %lim)
+  wave.if (%big) -> (%r:u64) {
+    wave.yield(%none)
+  }
+  wave.else {
+    %off:u64 = bit.shl(idx, 3)
+    %n:u64 = cap.arena_read(h, %off, T, 8)
+    %ok:bool = cmp.eq(%n, 8)
+    %v:u64 = load.scalar<u64>(T, 0)
+    %r1:u64 = select.scalar(%ok, %v, %none)
+    wave.yield(%r1)
+  }
+  wave.return(%r)
+}
+@fn dyn_get_f64(h:u64, idx:u64, T:region_mut<u64,1>) -> f64 {
+  proof.stack_bound(128)
+  %nanu:u64 = const.u64(9221120237041090560)
+  %lim:u64 = const.u64(2305843009213693951)
+  %big:bool = cmp.gt(idx, %lim)
+  wave.if (%big) -> (%r:u64) {
+    wave.yield(%nanu)
+  }
+  wave.else {
+    %off:u64 = bit.shl(idx, 3)
+    %n:u64 = cap.arena_read(h, %off, T, 8)
+    %ok:bool = cmp.eq(%n, 8)
+    %v:u64 = load.scalar<u64>(T, 0)
+    %r1:u64 = select.scalar(%ok, %v, %nanu)
+    wave.yield(%r1)
+  }
+  %x:f64 = cast.bitcast_u64_to_f64(%r)
+  wave.return(%x)
+}

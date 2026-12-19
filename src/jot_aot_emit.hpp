@@ -145,6 +145,10 @@ struct EmitInput {
     // Phase S1 (executables only): the certificate's __jot_cap_gate facts, re-checked against `code`
     bool uses_cap_gate = false;        // `code` ends with the canonical 24-byte gate
     size_t cap_slot_offset = 0;        // offset of its 8-byte (zero) slot: code.size() - 8
+    // Phase 4.4 (executables only): runtime quotas (jot build --max-io-ops / --max-io-mb / --max-alloc-mb; UINT64_MAX: none)
+    uint64_t exe_max_io_ops = exe::kMaxIoOps;
+    uint64_t exe_max_io_bytes = exe::kMaxIoBytes;
+    uint64_t exe_max_alloc_bytes = exe::kMaxAllocBytes;
 };
 
 struct EmitResult {
@@ -562,6 +566,22 @@ inline std::expected<ExePlan, std::string> make_exe_plan(const EmitInput& in) {
     }
     cfg.granted_caps = c.granted_caps;
     cfg.uses_cap_gate = needs_gate;
+    // Phase 4.4A: the operations 9..37 the unit uses (each one's capability is granted: verify_ir / the TCB checked it)
+    if (needs_gate && in.ir != nullptr) {
+        const auto walk = [&](auto&& self, const std::vector<Stmt>& body) -> void {
+            for (const Stmt& stmt : body) {
+                for (const tcb_detail::CapOpUse& u : tcb_detail::find_cap_ops(stmt.head)) {
+                    const CapOpInfo* o = cap_op_info(u.name);
+                    if (o != nullptr && o->id >= kCapOpExtMin && (o->bits & c.granted_caps) != 0) cfg.ext_ops |= uint64_t(1) << o->id;
+                }
+                self(self, stmt.body);
+            }
+        };
+        for (const Directive& d : in.ir->directives) walk(walk, d.body);
+    }
+    cfg.max_io_ops = in.exe_max_io_ops;
+    cfg.max_io_bytes = in.exe_max_io_bytes;
+    cfg.max_alloc_bytes = in.exe_max_alloc_bytes;
     cfg.r9_rodata = X.plan.r9_rodata;
     cfg.ret_void = X.plan.ret_void;
     cfg.ret = X.plan.ret;
@@ -1546,7 +1566,7 @@ inline std::vector<uint8_t> exe_ro_bytes(const EmitInput& in, const RoLayout& L,
     cfg.has_const_pool = L.pool_size != 0;
     cfg.ro_const_pool = uint32_t(L.pool);
     cfg.ro_const = uint32_t(ro.size());
-    const exe::ExeConst k{exe::allowed_ops(cfg.granted_caps), cfg.granted_caps, exe::kMaxIoOps, exe::kMaxIoBytes};
+    const exe::ExeConst k{exe::allowed_ops(cfg.granted_caps), cfg.granted_caps, cfg.max_io_ops, cfg.max_io_bytes};
     ro.u64(k.allowed_ops);
     ro.u64(k.granted_caps);
     ro.u64(k.max_io_ops);
@@ -1575,8 +1595,9 @@ inline std::vector<uint8_t> exe_text_bytes(const exe::ExeText& T, uint64_t text_
 inline std::expected<EmitResult, std::string> write_pe_exe(const EmitInput& in, ExePlan X) {
     constexpr uint64_t kImageBase = 0x140000000ull;
     constexpr size_t kSectAlign = 0x1000, kFileAlign = 0x200, kHeaders = 0x400, kLfanew = 0x80;
-    constexpr size_t kImports = exe::kWinImports.size();
     Bytes ro{exe_ro_bytes(in, ro_layout(in), X.cfg)};
+    const std::span<const std::string_view> imports = exe::win_imports(X.cfg);
+    const size_t kImports = imports.size();
     const exe::ExeText T = exe::build_text(exe::Os::Windows, X.cfg, in.code, in.cap_slot_offset);
     if (!T.ok) return err("aot.internal", "unresolved label in the standalone runtime");
     const std::optional<size_t> slot = exe_slot(in, X, T);
@@ -1590,7 +1611,7 @@ inline std::expected<EmitResult, std::string> write_pe_exe(const EmitInput& in, 
     const size_t ilt_off = align_up(imp_off + 2 * 20, 8);
     ro.zeros(ilt_off + 8 * (kImports + 1) - imp_off);
     std::vector<uint64_t> thunks;  // RVAs of the hint / name entries: the ILT and, until the loader binds it, the IAT
-    for (const std::string_view name : exe::kWinImports) {
+    for (const std::string_view name : imports) {
         ro.align(2);
         thunks.push_back(ro_rva + ro.size());
         ro.u16(0);  // Hint
@@ -1616,7 +1637,7 @@ inline std::expected<EmitResult, std::string> write_pe_exe(const EmitInput& in, 
     const size_t data_rva = align_up(ro_rva + ro.size(), kSectAlign);
     const size_t iat_size = 8 * (kImports + 1);
     const size_t state_off = align_up(iat_size, 64);
-    const size_t data_vsize = state_off + exe::data_bytes(exe::Os::Windows);
+    const size_t data_vsize = state_off + exe::data_bytes(exe::Os::Windows, X.cfg);
     const size_t cert_rva = align_up(data_rva + data_vsize, kSectAlign);
     const size_t image_size = align_up(cert_rva + rec.size(), kSectAlign);
     if (image_size > 0x7FFFFFFFu) return err("aot.image_too_large", "{} B image", image_size);
@@ -1728,7 +1749,7 @@ inline std::expected<EmitResult, std::string> write_elf_exe(const EmitInput& in,
     const exe::ExeText T = exe::build_text(exe::Os::Linux, X.cfg, in.code, in.cap_slot_offset);
     if (!T.ok) return err("aot.internal", "unresolved label in the standalone runtime");
     const std::vector<uint8_t> note = elf_note(cert_record(in, Format::ElfExe));
-    const size_t bss_size = exe::data_bytes(exe::Os::Linux);
+    const size_t bss_size = exe::data_bytes(exe::Os::Linux, X.cfg);
 
     // layout: [R] ehdr phdrs .rodata .note | [RX] .text | [RW] .bss (no file bytes) | .symtab .strtab .shstrtab shdrs
     const size_t phoff = 64;
@@ -1782,7 +1803,7 @@ inline std::expected<EmitResult, std::string> write_elf_exe(const EmitInput& in,
     }
     sym(P.body_sym, kSttFunc, sText, text_va + T.body_off, in.code.size());
     sym("__jot_kernel_ctx", kSttObject, sBss, bss_va + exe::kCtxAt, sizeof(abi::KernelCtx));
-    sym("__jot_cap_state", kSttObject, sBss, bss_va + exe::kStateAt, sizeof(exe::CapRuntimeState));
+    sym("__jot_cap_state", kSttObject, sBss, bss_va + exe::state_at(X.cfg), sizeof(exe::CapRuntimeState));
     const uint32_t first_global = uint32_t(syms.size());
     syms.push_back({strtab.add("_start"), st_info(kStbGlobal, kSttFunc), sText, text_va + T.start_off, T.start_size});
 
