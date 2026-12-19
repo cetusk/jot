@@ -73,9 +73,9 @@
     }
     %verify:u64 = load.scalar<u64>(Work, 136)
     %write:bool = cmp.eq(%verify, 0)
-    wave.for %seg = 0 to 1024 step 1 unroll(1) {
-      proof.terminates(steps = 1024)
-      proof.affine_bounds(%seg < 1024)
+    wave.for %seg = 0 to 4096 step 1 unroll(1) {
+      proof.terminates(steps = 4096)
+      proof.affine_bounds(%seg < 4096)
       %file:u64 = load.scalar<u64>(Work, 38)
       %c_1:bool = cmp.ne(%file, 0)
       wave.if (%c_1) {

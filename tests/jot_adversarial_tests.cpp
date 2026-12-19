@@ -7829,12 +7829,12 @@ void imports(const fs::path& dir) {
 
     const auto directive = [](int i) { return std::format("@import \"lib{}.jots\"\n", i); };
     std::string all;
-    for (int i = 1; i <= 65; ++i) {
+    for (int i = 1; i <= 257; ++i) {
         put(dir / std::format("lib{}.jots", i), i < 32 ? directive(i + 1) : "\n");
-        if (i <= 64) all += directive(i);
+        if (i <= 256) all += directive(i);
     }
     live(dir, all + base, 0);
-    reject(all + directive(65) + base, 3);
+    reject(all + directive(257) + base, 3);
     put(dir / "lib32.jots", directive(33));
     reject(directive(1) + base, 3);
     reject("@const bytes X = hex(zz)\n" + base, 4);
@@ -8681,9 +8681,26 @@ void review_phase_s4(const fs::path& dir, Expect expect) {
         for (auto file : {"cli_hello_jot.jots", "cli_file_hash.jots", "cli_copy_upper.jots"}) {
             expect(p.reject(file25(dir / file), 5, fmt), std::format("S4 {} accepts capabilities in {}", fmt, file).c_str());
         }
-        expect(p.reject(program("a:u64, b:u64, c:u64, d:u64, e:u64, f:u64, g:u64, h:u64", "u64", "wave.return(h)"), 5, fmt),
-               std::format("S4 {} eighth argument", fmt).c_str());
+        const auto params = [](int n) {
+            std::string s;
+            for (int i = 0; i < n; ++i) s += std::format("{}a{}:u64", i ? ", " : "", i);
+            return s;
+        };
+        s1::put(dir / "s4check.jots", program(params(12), "u64", "wave.return(a11)"));
+        fs::remove(dir / p.output);
+        const auto [rc, line] = s1::child(dir / s3::compiler, {"s4check.jots", p.output, fmt});
+        expect(!rc && fs::is_regular_file(dir / p.output) &&
+               line == std::format("BUILT {} ({} B)\n", p.output, fs::file_size(dir / p.output)),
+               std::format("S4 {} twelfth argument accepted", fmt).c_str());
+        expect(p.reject(program(params(13), "u64", "wave.return(a12)"), 5, fmt),
+               std::format("S4 {} thirteenth argument", fmt).c_str());
     }
+    expect(p.live<U (*)(U,U,U,U,U,U,U,U,U,U,U,U)>(program(
+        "a:u64, b:u64, c:u64, d:u64, e:u64, f:u64, g:u64, h:u64, i:u64, j:u64, k:u64, l:u64", "u64",
+        "%x:u64 = isub(h, i)\n  %y:u64 = imul(%x, j)\n  %z:u64 = isub(k, l)\n  %w:u64 = iadd(%y, %z)\n"
+        "  %v:u64 = iadd(%w, a)\n  wave.return(%v)"), [](auto fn, const auto&) {
+        return invoke(fn, U(1), U(0), U(0), U(0), U(0), U(0), U(0), U(20), U(3), U(5), U(100), U(7)) == 179;
+    }), "S4 eighth through twelfth integer arguments from the native stack");
     expect(s3::build(dir, "dot_f64.jots", ".dLl", "") == file25(dir / "dot_f64.dll") &&
            s3::build(dir, "dot_f64.jots", ".So", "") == file25(dir / "dot_f64.so"), "S4 bare mixed-case extensions");
     expect(p.reject(change(dot, "proof.align(A, 32)", "proof.align(A, 8)"), 5), "S4 aligned load without sufficient proof");

@@ -65,7 +65,7 @@ Canonical `.jots` has no comments, so this file documents the parts that are not
 | `layout.jots` | `Work` / `Src` / `Out` / `Path` access, first-error latch (`need`, `fail`), little-endian output |
 | `lexer.jots` | `CHAR_CLASS`, `KEYWORDS`, tokens, symbol table (64-bit FNV-1a, a collision is an error) |
 | `imports.jots` | `@import` depth-first search, loading one file at a time, pass segments, output format |
-| `parser.jots` | Directives: grants, `@const` tables, `@type struct`, `@fn` signatures, entry regions and capacities, region extents (`extent_code`), the real-time lines (`rt_line`), `fp.mode`, `uop.template` |
+| `parser.jots` | Directives: grants, `@const` tables, `@type struct` / `enum`, `@fn` signatures, entry regions and capacities, region extents (`extent_code`), the real-time lines (`rt_line`), `fp.mode`, `uop.template` |
 | `codegen_x64.jots` | Statement table (`OP_*`), statements to IR (`op_*`, `gen_*`), decimal literals (`big_*`), IR (`ir_*`), loop transformations (`loop_hoist`, `append_*`, `split_*`, `unroll_*`) and loop bounds (`trip_*`, `ub_of`) |
 | `sha256.jots` | SHA-256 for the sources, the IR root and the provenance record |
 | `runtime_x64.jots` | Machine code of `_start` and `__jot_cap_dispatch` for both systems, with fixups; and the back end: last passes over the IR and register allocation (`cg_*`, `cursor_*`, `thread_*`, `live_*`, `color_*`), x86-64 and VEX encoder (`e_*`, `x_*`, `pm_*`) |
@@ -81,8 +81,8 @@ The entry runs at most 1,024 segments; a segment reads (the rest of) one file li
 1. Follow `@import` (a segment stops at an import and resumes after it). `ORDER` is the depth-first post-order.
    A path that starts with `lib/` (Phase 4.3) is read from the importer's directory first, as every other one; if it is not there,
    from the directory of the entry file and up to four directories above it (`lib_path`, `..` stays refused in the path itself).
-   Such a file is known by the path as written, so `lib/math.jots` imported from anywhere is one file. The limit of 64 imported
-   files is unchanged (Stage 0 allows 256 when the others come from `lib/`).
+   Such a file is known by the path as written, so `lib/math.jots` imported from anywhere is one file. Up to 256 files may be
+   imported (Phase 4.3, as Stage 0); the entry loop runs at most 4096 segments, a few per file.
 2. Declarations of every file in `ORDER`.
 3. Code of every `@fn` and of the `@wave`, one function at a time.
 4. Libraries and `--verify`: the IR root, from the text of every file.
@@ -92,7 +92,7 @@ The entry runs at most 1,024 segments; a segment reads (the rest of) one file li
 it is the one in `Src` already. So the size of a program is bounded per file, not in total. The first time, a file is hashed
 (SHA-256) for the record and for the check of the output path; every later time its length and a 64-bit checksum
 (`text_mark`) have to be the same, or it is error 2. What outlives a segment is copied out of the text: the spelling of every
-new symbol to the space below `Src[978944]`, and the bytes of the `@const` tables to `Out`, where they stay at the end of the
+new symbol to the space below `Src[782336]`, and the bytes of the `@const` tables to `Out`, where they stay at the end of the
 space for code until the code is complete (`hold_pool`, `emit_pool`).
 
 Operands are checked by table: `OP_TYPES` holds the allowed result types of each keyword in its low 32 bits and the allowed
@@ -240,6 +240,34 @@ certifier, the register allocator and the cost model see nothing new, and the re
   negative if the signs differ, the remainder with the sign of the dividend); a zero divisor and MIN / -1 give the fallback.
 * `cast.bitcast_f32_to_u32`, `cast.bitcast_u32_to_f32`, `cast.bitcast_f64_to_u64` and `cast.bitcast_u64_to_f64` are other spellings of
   the `bitcast.*` operations.
+* `imul.hi_i64` (recipe 142): the unsigned high product less `b` if `a < 0` and less `a` if `b < 0`. `cast.u32_to_f32` / `cast.u32_to_f64`
+  convert the zero-extended value as an `i64` (one rounding). `cast.f32_to_u32_trunc` (144) saturates as `cast.f64_to_u64_trunc` does
+  (NaN and below 1 give 0, 2^32 and above 2^32 - 1). `mask.lt_f64` (145) is `vcmppd` with predicate `LT_OQ`; `cast.v8i32_to_v8f32` (146)
+  and `cast.v8f32_to_v8i32_trunc` (147) are `vcvtdq2ps` and `vcvttps2dq`. `select.vec` is `select`; `reduce.max` takes `v<4, f64>` as well
+  as `v<8, f32>`. `iadd` / `isub` of `v<8, i32>`, `v<8, u32>`, `v<4, i64>` and `v<4, u64>` are `vpaddd` / `vpaddq` / `vpsubd` / `vpsubq`, and
+  `load.vec` / `store.vec` move them.
+
+### Phase 4.3 data: structs, enums, local buffers, text constants
+
+* `@type struct` (`type_line`): up to 64 fields; a field is a scalar, another complete `@type`, or `array<T,K>` of a scalar
+  (`K` ≤ 4096); fields have to be naturally aligned, inside the size and must not overlap. A field row is
+  `name | type << 16 | offset << 32 | K << 48`. A path `a.b[k].c` (at most 8 names, `field_path`) adds up the offsets;
+  `struct.load_elem` / `struct.store_elem` take the array path and an index that is a literal below `K` or an unsigned value
+  (its bound is Stage 0's `proof.bounds`): the address is `R + i·size + off + k·elem`, one scaled index each.
+* `@type enum` (`enum_line`): `tag_type u8|u16|u32`, `variant Name[(f:T, ...)] @tag(n)` with scalar fields laid out one after the
+  other with natural alignment, and `layout tag_offset=.. payload_offset=.. size=.. align=..` (Stage 0's rules: tags unique and
+  in range, tag aligned and in front of the payload, every payload inside the size, `align` a power of two up to 64 and at least
+  every alignment). `ENM + s` holds `1 | tag type << 8 | tag_offset << 16 | payload_offset << 32`; the rows of an enum are a
+  header `name | tag << 32` (type 0) for each variant followed by its fields. `enum.tag` loads the tag, `enum.payload(E, i, V, f)`
+  one field, `enum.store(E, i, V, v...)` stores the tag and then every field of `V`, in order (`op_enum`).
+* `%B:local_mut<T, N> = local.buf<T, N>()` (`op_local`): at most 2048 bytes, at most four per function, a scalar or a complete
+  `@type` element. The buffers lie at the bottom of the frame above the outgoing arguments; the address is a parameter 12..15
+  that the prologue makes with `lea`, the bytes are zeroed with vector stores where the line stands, and the value may be passed
+  as a `region_mut` of `N` elements. A function with a `local.buf` is not inlined. The certifier counts the frames along every
+  call chain twice: all of them below 16 KiB, and without the local buffers below 4 KiB.
+* `@const bytes NAME = utf8("...")` (`utf8_text`): printable ASCII with `\n \r \t \\ \" \0 \xHH`; anything else is error 4.
+* `@fn` has up to 12 parameters and an entry of a `dll` / `elf-so` up to 12 (an executable keeps 7). Beyond the registers they are
+  passed on the stack, at `rsp + 32` and up (Win64) or `rsp + 0` and up (System V) of the caller (`e_xarg`, `e_params`).
 
 ### Floating point and vectors
 
@@ -311,17 +339,15 @@ refuses every other one with error 6.
 | 144–180 | Code generator: 144 nodes, 145 insertion point, 146/147 memory epoch, 148 loop depth, 149/150 block, 151 calls, 152 estimated size of the code before optimization, 153 result of the statement, 154/155 value numbering, 156 what the function needs, 157 virtual registers, 158–161 used, spilled, allocatable and saved registers, 162–164 encoder pass, labels, jumps, 166 inline records, 168 what the flags hold, 170 volatile registers, 176–179 memory operand, 180 a function is ready |
 | 187, 188 | Outside pass 3: place and length of the unit name in the spellings; end of the space for the tree of the IR root |
 | 192, 256, 320 | Open blocks (bit set); moves of a parallel copy; values the arms yield |
-| 352, 358, 364/365 | `@type struct`: sizes, field counts, current one and their number |
+| 364/365 | `@type`: the current one and their number |
 | 384, 400 | Cost of evicting each register; constants that have a register, and while a line is read the digits of a decimal literal (400–495) |
 | 496–510 | Real time: 496–503 largest value + 1 of each parameter, 504 the cycles of `proof.wcet_cycles`, 505 `proof.zero_alloc`, 506 loops in the table, 507 the first one of this function, 508 cycles of the entry, 509/510 function and loop the certifier is at |
 | 512 | Tokens: `kind \| offset << 8 \| length << 40`, value |
 | 1024 | Open blocks (8 words): kind, first result slot, results, first loop slot, top, exit and end patch positions (word 3 of other blocks: first slot of the scope; of a `switch`: its first case value), auxiliary |
-| 1536 | Files (8 words): checksum, length, resume point, state, path length, directory length, size on disk, importer |
 | 2064–2066 | `--diag`: given; file + 1 and line of the first error |
-| 2080, 2176 | `ORDER`; `@const` tables (4 words): pool offset, bytes, hex position; words 2 and 3 of row *f* also serve file *f*: where the path as written starts + 1 if it starts with `lib/`, the fallback it was found by + 1 |
+| 2176 | `@const` tables (4 words): pool offset, bytes, hex position; words 2 and 3 of row *f* also serve file *f*: where the path as written starts + 1 if it starts with `lib/`, the fallback it was found by + 1 |
 | 3200, 3328 | Parameters (4 words): name, type, extent, `max_bytes`; entry provisioning |
 | 3360, 3392, 3456, 3520 | Loop-carried types; header values (3432–3450 of a library: digest, IR root, record); read-only block; slots: `IR value << 16 \| type` (bit 8: out of scope) |
-| 4000 | Fields of the `@type struct`s (16 each): `name \| type << 16 \| offset << 32` |
 | 4096 | Functions (8 words): code position, parameters, parameter types, result type, `call depth \| first call << 32 \| behind the last call << 48`, extent codes of the parameters (2 words), `clobbered registers \| inline record << 20` |
 | 20480 | Calls, two per word: `called function << 20 \| position` |
 | 24575 down | Loops of a unit with `proof.wcet_cycles`: `iterations << 21 \| 1 << 20 \| position behind the backward jump` |
@@ -329,13 +355,17 @@ refuses every other one with error 6.
 | 20480, 28672, 36864, 45056, 61440 | Certifier, when the code is complete: bitmaps of the places a branch may reach and of the branch targets; function + 1 on each 64-byte line; frame, deepest use below it, color and depth of each function, and in the other four of its 8 words the calls of all functions, one after another (`edge_at`); state of the span, from 61472 `sha256_code`, from 61504 the epilogue that is due, from 61568 the stack of the search |
 | 49152 | Values of the cases of the open `switch` blocks, the work stack of the code generator, and (49152–49239, outside pass 3) SHA-256 schedule and state |
 | 51200 | Exits that skip a test (4 words, 48 at most): nodes and labels, sets of cases, nodes that the arms read (2) |
-| 51400, 52000 | SHA-256 of every file; open nodes of the IR root |
+| 52000 | Open nodes of the IR root |
 | 53248, 55296, 57344, 59392 | IR of the current function: operation, immediate, links, attributes (2048 nodes) |
 | 61440 | Interference matrix, 512 × 512 bits; then the pending jumps |
+| 65536 | Functions, more (8 words): extent codes of parameters 4–11, types of parameters 8–11, bottom of the frame (outgoing arguments and local buffers), bytes of local buffers, and for the certifier the deepest stack use below the function without local buffers |
+| 81920–81951 | Places of the parameters of the current function; outgoing argument bytes, local buffer bytes; `local.buf` lengths, offsets and count; the field path being read (offset, type, `K`, end, count) |
+| 81952, 82120, 82176 | `@type` *s* (40 at most): size at + *s*, number of rows at + 64 + *s*, align at + 128 + *s*; `ENM`; rows (64 each) |
+| 86272, 88352, 88896 | Files (8 words, 258): checksum, length, resume point, state, path length, directory length, size on disk, importer; `ORDER`; SHA-256 of every file (8 words) |
 
 `Work` and `Out` are fresh mappings, and what a small unit does not need of them never becomes resident: tables that have to be empty are only written
 where they are not zero (`wipe`), and a symbol is looked for in the first 512 places, then 512, 1024, 2048 and 4096 more (`sym_find`), so a few
-hundred symbols share a few pages. With 1 MiB arenas, on Linux a kernel takes about 0.55 MiB (540–560 KiB peak RSS) of resident memory, a module of 2,047 small functions 1.1 MiB and the compiler compiling itself 1.3 MiB (1,312 KiB).
+hundred symbols share a few pages. With 1 MiB arenas, on Linux a kernel takes about 0.55–0.7 MiB (570–730 KiB peak RSS for the Phase 4.3 demos) of resident memory, a module of 2,047 small functions 1.1 MiB and the compiler compiling itself 1.4 MiB (1,428 KiB).
 
 **2,047 functions.** The rows of the functions take 16,384 words and are the only table that grows with the number of functions
 while a unit is read; calls are packed two to a word, and a symbol has one word for what used to be two. The tables of the certifier lie over
@@ -344,16 +374,17 @@ are 1 MiB of address space each (`region_mut<u64, 131072>`, `arena.reserve_va(..
 are fresh demand-paged mappings, so the larger arenas cost address space, not memory: a small unit still touches a few pages of each table. The tree of the IR root has 32 bytes per line and function:
 it goes between code and tables if there are more than 64 KiB, otherwise to the last 64 KiB of `Out`.
 
-`Src` (bytes): the text of one file at 0, the spellings of the symbols growing down from 978944, the paths (1 KiB per file)
-from there. `Out` holds the image. Its last 64 KiB are the other tables of the code generator during pass 3 (words: 122880
+`Src` (bytes): the text of one file at 0, the spellings of the symbols growing down from 782336, the paths (1 KiB per file,
+258 files) from there. `Out` holds the image. Its last 64 KiB are the other tables of the code generator during pass 3 (words: 122880
 value numbering, 123904 live sets or the partial sums of a loop, 124928 map of a cloned body and label positions, 126976 weights
 and register masks, 127488 colors, 128000 costs, 128512 inline records, 130560 open blocks) and the byte string under the IR root afterwards.
 Types are 1 `bool`, 2–5 `u8`–`u64`, 6–9 `i8`–`i64`, 10 `void`, 11 `f32`, 12 `f64`, 13 `v<8, f32>`, 14 `v<4, f64>`, 15 `v<8, u32>`,
-16 `v<4, u64>`, 17 `mask<8>`, 18 `mask<4>`, 19 `v<8, i32>`, 24–29 structs; regions add 64 (`region`) or 128 (`region_mut`).
+16 `v<4, u64>`, 17 `mask<8>`, 18 `mask<4>`, 19 `v<8, i32>`, 22 `v<4, i64>`, 24–63 structs and enums; regions add 64 (`region`) or 128
+(`region_mut`), a `local.buf` is 128 as well.
 
 ## Shared libraries
 
-A pure unit (`@cap.grant(none)`) with up to seven parameters becomes a library that exports `jot_<unit>` (Win64 C ABI in a
+A pure unit (`@cap.grant(none)`) with up to twelve parameters becomes a library that exports `jot_<unit>` (Win64 C ABI in a
 `dll`, System V C ABI in an `elf-so`, `f32` and `f64` included; `region` and `region_mut` are pointers, lengths are not checked), and the 32-byte
 objects `jot_<unit>_cert_digest` and `jot_<unit>_ir_root`. It imports nothing.
 
@@ -484,16 +515,17 @@ same for both systems. `ir_root` is the one of Stage 0, for units with capabilit
 | :--- | :--- |
 | 1 | Usage (prints the usage line), or an unknown format |
 | 2 | A source file cannot be read or changes during the compilation, or an empty / overlong path |
-| 3 | Import error: bad path, cycle, more than 32 levels or 64 files, a directive not allowed in an imported file |
+| 3 | Import error: bad path, cycle, more than 32 levels or 256 files, a directive not allowed in an imported file |
 | 4 | Lexical or syntax error, also in `proof.zero_alloc()` and `proof.wcet_cycles(N)` |
-| 5 | Semantic error: names, scopes, types, literal ranges, arity, region lengths, results, capabilities (any, in a library), more than seven parameters, an `f32` / `f64` result of an executable, a decimal literal that overflows or is rounded to 0, a `proof.wcet_cycles` outside of 1 to 10^12, a second `proof.wcet_cycles` or `proof.zero_alloc`, a `proof.align` of something else than a region and a power of two, `align=32` or `store.vec_nt` without `proof.align` 32, a region whose extent is a product or a sum of names that are not `u64` parameters, a `csr_ptr` or `index` region that is written, not sealed, or whose domain is not there, a `gather` whose indices are no load from the sealed `index` region of its source, recursion or call depth over 16 |
+| 5 | Semantic error: names, scopes, types, literal ranges, arity, region lengths, results, capabilities (any, in a library), more than seven parameters of an executable or twelve of a library or an `@fn`, an `f32` / `f64` result of an executable, a decimal literal that overflows or is rounded to 0, a `proof.wcet_cycles` outside of 1 to 10^12, a second `proof.wcet_cycles` or `proof.zero_alloc`, a `proof.align` of something else than a region and a power of two, `align=32` or `store.vec_nt` without `proof.align` 32, a region whose extent is a product or a sum of names that are not `u64` parameters, a `csr_ptr` or `index` region that is written, not sealed, or whose domain is not there, a `gather` whose indices are no load from the sealed `index` region of its source, recursion or call depth over 16 |
 | 6 | Construct outside the Stage 1 subset |
-| 7 | Capacity: about 950 KiB per source file (less the spellings of all symbols), 960 KiB of code and tables, 1 MiB of image, 600 000 bytes of code as estimated before optimization and 128 more per function, 2,047 functions, about 8,000 calls, 7168 distinct symbols, 254 tokens per line, 256 KiB of tables, 6 structs of 16 fields; per function 480 slots, 2038 IR nodes, 1022 labels (a `switch` case is one or two nodes and a label or two), 512 virtual registers, 62 nested blocks, 3840 bytes of frame; a loop of a `bounded_reassoc` unit whose sums have to be split and whose copies do not fit |
-| 8 | The certifier refuses the code: a hazard, a frame, a branch or call, recursion, depth over 16 or more than 4096 bytes of stack in the machine code, the gate, a `vmovntps` without `sfence` in front of the epilogue, more cycles than `proof.wcet_cycles`, a loop without a bound there, a capability that `proof.zero_alloc` forbids; or the code generator contradicts itself about `r10` or `xmm5` |
+| 7 | Capacity: about 950 KiB per source file (less the spellings of all symbols), 960 KiB of code and tables, 1 MiB of image, 600 000 bytes of code as estimated before optimization and 128 more per function, 2,047 functions, about 8,000 calls, 7168 distinct symbols, 254 tokens per line, 256 KiB of tables, 40 `@type`s (structs and enums together) of 64 fields or rows; per function 480 slots, 2038 IR nodes, 1022 labels, four `local.buf` (a `switch` case is one or two nodes and a label or two), 512 virtual registers, 62 nested blocks, 3840 bytes of frame; a loop of a `bounded_reassoc` unit whose sums have to be split and whose copies do not fit |
+| 8 | The certifier refuses the code: a hazard, a frame, a branch or call, recursion, depth over 16 or more than 4096 bytes of stack in the machine code (16384 with the `local.buf`s), the gate, a `vmovntps` without `sfence` in front of the epilogue, more cycles than `proof.wcet_cycles`, a loop without a bound there, a capability that `proof.zero_alloc` forbids; or the code generator contradicts itself about `r10` or `xmm5` |
 | 9 | The output cannot be written, or it is one of the source files |
 
-Narrower than Stage 0: an `@fn` has at most four parameters, whatever their types; decimal literals have at most 64 characters, and
-`inf` and `nan` are no literals (`bitcast.u32_f32` / `bitcast.u64_f64` make them). Of Phase 4.3 (docs/PHASE_4_3_SPEC.md), Stage 1
-has the operations below ("Phase 4.3 operations"), `@import "lib/..."` and `--diag`; nested and array fields of a `@type struct`,
-`struct.load_elem` / `struct.store_elem`, `local.buf`, `utf8(...)` constants, `@type enum`, `@fn` with more than four parameters,
-entries with more than seven and the larger limits (64 structs, 64 fields, 256 imported files) are error 4, 5, 6 or 7 as before.
+Narrower than Stage 0: decimal literals have at most 64 characters, and `inf` and `nan` are no literals (`bitcast.u32_f32` /
+`bitcast.u64_f64` make them). Of Phase 4.3 (docs/PHASE_4_3_SPEC.md) Stage 1 has the operations, `@import "lib/..."`, `--diag`,
+nested and array fields, `struct.load_elem` / `struct.store_elem`, `@type enum`, `local.buf`, `utf8(...)`, twelve parameters and
+256 imported files; it differs in this: at most 40 `@type` declarations (structs and enums together, type codes 24–63; Stage 0
+allows 64), at most four `local.buf` per function, and the fields of an enum variant are scalars (Stage 0 accepts a nested `@type`
+there but cannot load or store it either).
