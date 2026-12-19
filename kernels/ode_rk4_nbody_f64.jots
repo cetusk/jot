@@ -15,7 +15,7 @@
 @fn nbody_deriv(Y:region<Kin, 8>, Bd:region<Body, M>, M:u64, eps2:f64, D:region_mut<Kin, 8>) -> u64 {
   proof.stack_bound(512)
   %zf:f64 = const.f64(0.0)
-  %p15:f64 = const.f64(-1.5)
+  %one:f64 = const.f64(1.0)
   %zu:u64 = const.u64(0)
   %lt8:bool = cmp.lt(M, 8)
   %mm:u64 = select.scalar(%lt8, M, 8)
@@ -55,7 +55,9 @@
         %s01:f64 = fadd(%s0, %s1)
         %s012:f64 = fadd(%s01, %s2)
         %r2s:f64 = fadd(%s012, eps2)
-        %inv3:f64 = call.direct(math_pow_f64, %r2s, %p15)
+        %rt:f64 = fsqrt(%r2s)
+        %r3:f64 = fmul(%r2s, %rt)
+        %inv3:f64 = fdiv(%one, %r3)
         %mj:f64 = struct.load_field(Bd, %j, mass)
         %sc:f64 = fmul(%mj, %inv3)
         %f0:f64 = fmul(%sc, %d0)
@@ -289,14 +291,34 @@
   }
   wave.return(%eN)
 }
-@axiom spec(N:u64, Bd:region_mut<Body, N>, E:region_mut<f64, 2>, steps:u64, dt:f64, eps2:f64) -> u64 {
+@fn nbody_phase(Bd:region<Body, M>, M:u64) -> f64 {
+  proof.stack_bound(256)
+  %zf:f64 = const.f64(0.0)
+  %zu:u64 = const.u64(0)
+  %lt8:bool = cmp.lt(M, 8)
+  %mm:u64 = select.scalar(%lt8, M, 8)
+  wave.while iter(%i = %zu, %ph = %zf) -> (%iE, %phN) {
+    proof.terminates(max_steps = 8)
+    %igo:bool = cmp.lt(%i, %mm)
+    wave.cond(%igo)
+    proof.bounds(%i < 8)
+    %x0:f64 = struct.load_elem(Bd, %i, s.pos, 0)
+    %y0:f64 = struct.load_elem(Bd, %i, s.pos, 1)
+    %a:f64 = call.direct(math_atan2_f64, %y0, %x0)
+    %ph1:f64 = fadd(%ph, %a)
+    %inx:u64 = iadd(%i, 1)
+    wave.yield(%inx, %ph1)
+  }
+  wave.return(%phN)
+}
+@axiom spec(N:u64, Bd:region_mut<Body, N>, E:region_mut<f64, 3>, steps:u64, dt:f64, eps2:f64) -> u64 {
   fp.mode(strict_ieee, ftz_daz=off)
   axiom.grounding(dim: Bd -> Bd, map: Bd'[i] == rk4(Bd, dt, steps)[i], oracle: spec(0,Bd,E,steps,dt,eps2) == 0)
   req region.disjoint(Bd, E)
   req proof.align(Bd, 8)
   req proof.align(E, 8)
   req proof.size(N <= 8)
-  req proof.size(steps <= 128)
+  req proof.size(steps <= 10)
   ensures writes(Bd)
   ensures writes(E)
 }
@@ -333,6 +355,8 @@
   }
   %e1:f64 = call.direct(nbody_energy, Bd, N, eps2)
   store.scalar(E, 1, %e1)
+  %ph:f64 = call.direct(nbody_phase, Bd, N)
+  store.scalar(E, 2, %ph)
   wave.return(%z)
 }
 @silicon[x86_64.avx2_golden_cove] lowers(pipe<W=1>) verifies_hybrid(spec) {

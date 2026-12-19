@@ -2254,8 +2254,15 @@ inline std::vector<Arm64ParamAbi> params_of(const wave::Program& P) {
 }  // namespace arm64_wave
 
 // Generic @wave SSA -> AArch64 NEON compilation of a pure (capability-free) @unit / @module.
-inline std::expected<Arm64CompiledUnit, std::string> compile_arm64_wave(const UnitIR& ir) {
+inline std::expected<Arm64CompiledUnit, std::string> compile_arm64_wave(const UnitIR& ir0) {
     try {
+        // Phase 4.3: struct.load_elem / store_elem with an SSA element index -> literal-element form (lower_elem_index)
+        std::optional<UnitIR> lowered;
+        {
+            const TypeCheckResult tc = parse_and_verify_types(ir0);
+            lowered = lower_elem_index(ir0, tc.registry, [](const std::string& where, const std::string& m) { wave::fail(std::format("{}: {}", where, m)); });
+        }
+        const UnitIR& ir = lowered ? *lowered : ir0;
         std::vector<std::unique_ptr<wave::Program>> progs;
         progs.push_back(std::make_unique<wave::Program>());
         wave::Parser(*progs.front()).parse(ir);

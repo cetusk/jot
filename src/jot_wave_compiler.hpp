@@ -1171,12 +1171,12 @@ private:
         x.offset = ref->offset;
         return x;
     }
-    // struct.load_elem / struct.store_elem: the element path `path[k]` of an array<Elem,K> field (k a literal 0..K-1)
+    // struct.load_elem / struct.store_elem: the element path `path[k]` of an array<Elem,K> field (k a literal 0..K-1; an SSA
+    // index was lowered to literal elements by lower_elem_index before parsing)
     static std::string elem_path(std::string_view path, std::string_view k, std::string_view op) {
         const std::string_view kt = trim(k);
         if (kt.empty() || kt.size() > 4 || !std::all_of(kt.begin(), kt.end(), [](char c) { return c >= '0' && c <= '9'; })) {
-            fail(std::format("{}: the element index '{}' must be a literal 0..K-1 (a data-dependent index into an array field is "
-                             "not supported: unroll the loop or use a separate region)", op, kt));
+            fail(std::format("{}: the element index '{}' must be a literal 0..K-1 or an SSA value %k under proof.bounds(%k < K)", op, kt));
         }
         return std::format("{}[{}]", trim(path), kt);
     }
@@ -7613,8 +7613,15 @@ struct CompiledUnit {
     uint32_t watchdog_polls = 0;         // cap.watchdog_poll() statements of the unit / module
 };
 
-inline std::expected<CompiledUnit, std::string> compile_wave_unit(const UnitIR& ir) {
+inline std::expected<CompiledUnit, std::string> compile_wave_unit(const UnitIR& ir0) {
     try {
+        // Phase 4.3: struct.load_elem / store_elem with an SSA element index -> literal-element form (lower_elem_index)
+        std::optional<UnitIR> lowered;
+        {
+            const TypeCheckResult tc = parse_and_verify_types(ir0);
+            lowered = lower_elem_index(ir0, tc.registry, [](const std::string& where, const std::string& m) { wave::fail(std::format("{}: {}", where, m)); });
+        }
+        const UnitIR& ir = lowered ? *lowered : ir0;
         // Programs / lowerers / allocators are heap-pinned: Lowerer and Allocator keep references into them
         // (and the Program's TypeRegistry hands out stable StructDecl pointers).
         std::vector<std::unique_ptr<wave::Program>> progs;

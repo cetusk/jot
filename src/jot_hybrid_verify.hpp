@@ -1037,7 +1037,8 @@ inline bool lower_const_len(UnitIR& ir, const ConstPool* pool, std::string& erro
 }
 
 // Phase 4.3: struct.load_elem(R, i, path, k) / struct.store_elem(R, i, path, k, v) with a literal element index are
-// exactly struct.load_field(R, i, path[k]) / struct.store_field(R, i, path[k], v); the model sees only field paths.
+// exactly struct.load_field(R, i, path[k]) / struct.store_field(R, i, path[k], v); the model sees only field paths (an SSA
+// element index has been lowered to literal elements by lower_elem_index first, exactly as the compilers lower it).
 inline bool has_elem_ops(const UnitIR& ir) {
     std::function<bool(const std::vector<Stmt>&)> go = [&](const std::vector<Stmt>& body) {
         for (const Stmt& s : body) {
@@ -1126,6 +1127,14 @@ inline UnitModel build_model(const UnitIR& source) {
     if (M.pool || has_elem_ops(source)) {
         auto own = std::make_shared<UnitIR>(source);
         if (M.pool && !lower_const_len(*own, M.pool.get(), M.error)) return M;
+        {  // Phase 4.3: SSA element indices -> the literal-element form every compiler lowers them to (bounds witness required)
+            const TypeCheckResult tc = parse_and_verify_types(*own);
+            auto low = lower_elem_index(*own, tc.registry, [&M](const std::string& where, const std::string& m) {
+                if (M.error.empty()) M.error = std::format("{}: {} (hybrid.elem_bounds)", where, m);
+            });
+            if (!M.error.empty()) return M;
+            if (low) *own = std::move(*low);
+        }
         if (!lower_elem_ops(*own, M.error)) return M;
         M.lowered = std::move(own);
     }
@@ -12697,6 +12706,14 @@ private:
             if (u == 0) return puti(uint64_t(w));
             return puti(op == "bit.ctz" ? uint64_t(std::countr_zero(u)) : uint64_t(std::countl_zero(u) - (64 - w)));
         }
+        // Phase 4.3: the bytes of the w-bit pattern reversed (w = 8: the value itself), as the wave compiler's bswap + shr
+        if (op == "bit.bswap" && a.size() == 1 && !vec) {
+            auto x = I(0);
+            if (!x) return false;
+            const int w = bits ? bits : 64;
+            const uint64_t u = trunc_to(*x, w);
+            return puti(w <= 8 ? u : std::byteswap(u) >> (64 - w));
+        }
         // Opt-C1: bit k (0..31) of the result describes byte S[i + k]; all 32 bytes must lie inside the region
         if ((op == "byte.ascii_mask32" && a.size() == 2) || (op == "byte.eq_mask32" && a.size() == 3)) {
             RegionBuf* r = region(F, a[0]);
@@ -13285,6 +13302,11 @@ private:
                 cf = o2 != 0xB8 && v == 0;
                 zf = o2 == 0xB8 ? v == 0 : r == 0;
                 sf = of = false;
+                return true;
+            }
+            if (o2 >= 0xC8 && o2 <= 0xCF && w != 16) {  // bswap r32 / r64 (Phase 4.3 bit.bswap); flags unchanged
+                const uint64_t v = rr(x.embedded, w, true);
+                wr(x.embedded, w, w == 64 ? std::byteswap(v) : uint64_t(std::byteswap(uint32_t(v))), true);
                 return true;
             }
             return fail(std::format("'{}' (0F {:02X}) outside the emulated subset", x.mnemonic, o2));

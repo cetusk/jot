@@ -1457,6 +1457,180 @@ inline uint32_t local_buf_bytes(const std::vector<Stmt>& body, const TypeRegistr
     return uint32_t(std::min<uint64_t>(total, UINT32_MAX));
 }
 
+// Phase 4.3: struct.load_elem(R, %i, path, %k) / struct.store_elem(R, %i, path, %k, %v) with an SSA element index %k.
+// `path` names an array<Elem, K> field (Elem a scalar, 1 <= K <= kElemIndexMaxLen) of R's @type struct, and a
+// proof.bounds(%k < L) or proof.affine_bounds(%k < L) with a literal L <= K must be in scope (earlier in the same block or
+// in an enclosing one). Every consumer (verify_ir, the x86-64 / AArch64 front end, the hybrid verifier's model) lowers
+// the access to the same literal-element form, so no address ever depends on %k:
+//   load : %x:T = select.scalar chain over the K literal loads path[0..K-1] keyed by cmp.eq(%k, j)  (branch-free)
+//   store: for every j: %c_j = cmp.eq(%k, j); wave.if (%c_j) { struct.store_field(R, %i, path[j], %v) }
+// A literal k keeps the Phase 4.3 Stage 0 form (folded to path[k] by each consumer). `diag(where, message)` receives
+// every violation; the result is the lowered copy, or nullopt when nothing had to be lowered (or on a violation).
+inline constexpr uint64_t kElemIndexMaxLen = 64;
+
+template <class Diag>
+inline std::optional<UnitIR> lower_elem_index(const UnitIR& ir, const TypeRegistry& types, Diag&& diag) {
+    using namespace tcb_detail;
+    bool changed = false, failed = false;
+    size_t serial = 0;
+    // region name -> element type, for the signature of one function plus its local.buf declarations
+    using Regions = std::map<std::string, std::string, std::less<>>;
+    const auto elem_of_type = [](std::string_view t) -> std::string {
+        std::string o;
+        for (char c : t) {
+            if (c != ' ') o.push_back(c);
+        }
+        for (std::string_view p : {std::string_view("region<"), std::string_view("region_mut<"), std::string_view("local_mut<")}) {
+            if (o.starts_with(p) && o.ends_with(">")) {
+                const std::string in = o.substr(p.size(), o.size() - p.size() - 1);
+                const size_t comma = in.rfind(',');
+                return comma == std::string::npos ? std::string() : in.substr(0, comma);
+            }
+        }
+        return {};
+    };
+    const auto sig_regions = [&](std::string_view header, Regions& out) {
+        const size_t arrow = header.rfind(" -> ");
+        const auto c = parse_call(arrow == std::string_view::npos ? header : header.substr(0, arrow), true);
+        if (!c) return;
+        for (const std::string& p : c->args) {
+            const size_t colon = p.find(':');
+            if (colon == std::string::npos) continue;
+            const std::string e = elem_of_type(std::string_view(p).substr(colon + 1));
+            if (!e.empty()) out[std::string(trim(std::string_view(p).substr(0, colon)))] = e;
+        }
+    };
+    struct Wit {
+        std::string name;
+        uint64_t bound;
+    };
+    const auto lower_body = [&](const auto& self, const std::vector<Stmt>& in, std::vector<Stmt>& out, Regions& regs,
+                                std::vector<Wit>& wit, const std::string& where0) -> void {
+        const size_t wit_mark = wit.size();
+        for (const Stmt& s : in) {
+            const std::string_view h = s.head;
+            if (starts_with(h, "proof.bounds(") || starts_with(h, "proof.affine_bounds(")) {
+                if (const auto c = parse_call(h); c && c->args.size() == 1) {
+                    const std::string_view e = c->args[0];
+                    const size_t lt = e.find('<');
+                    if (lt != std::string_view::npos && e.find('<', lt + 1) == std::string_view::npos) {
+                        const std::string_view l = trim(e.substr(0, lt));
+                        if (const auto b = parse_uint(e.substr(lt + 1)); b && l.size() > 1 && l.front() == '%' && is_ident(l.substr(1), false)) {
+                            wit.push_back(Wit{std::string(l), *b});
+                        }
+                    }
+                }
+            }
+            if (const size_t lb = h.find(" = local.buf<"); lb != std::string_view::npos && starts_with(h, "%")) {
+                const std::string_view lhs = h.substr(0, lb);
+                const size_t colon = lhs.find(':');
+                if (colon != std::string_view::npos) {
+                    const std::string e = elem_of_type(lhs.substr(colon + 1));
+                    if (!e.empty()) regs[std::string(trim(lhs.substr(0, colon)))] = e;
+                }
+            }
+            const size_t eq = h.find(" = ");
+            const bool store = starts_with(h, "struct.store_elem(");
+            const bool load = !store && eq != std::string_view::npos && starts_with(h.substr(eq + 3), "struct.load_elem(");
+            std::optional<Call> c;
+            if (load || store) c = parse_call(store ? h : h.substr(eq + 3), true);
+            if (!c || c->args.size() != (store ? 5u : 4u) || !starts_with(trim(c->args[3]), "%")) {
+                Stmt t = s;
+                t.body.clear();
+                self(self, s.body, t.body, regs, wit, where0);
+                out.push_back(std::move(t));
+                continue;
+            }
+            const std::string where = where0 + ": " + s.head;
+            const std::string R(trim(c->args[0])), I(trim(c->args[1])), path(trim(c->args[2])), k(trim(c->args[3]));
+            const auto bad = [&](std::string m) {
+                failed = true;
+                diag(where, std::move(m));
+            };
+            const auto rit = regs.find(R);
+            const StructDecl* sd = rit == regs.end() ? nullptr : types.find_struct(rit->second);
+            std::string why;
+            const auto ref = sd ? types.resolve_field_path(*sd, path, &why) : std::nullopt;
+            const auto at = ref ? parse_array_type(ref->type_name) : std::nullopt;
+            if (!sd) {
+                bad(std::format("'{}' is not a region / local.buf of a @type struct", R));
+                continue;
+            }
+            if (!at) {
+                bad(ref ? std::format("field path '{}' is a {}, not an array<Elem, K>", path, ref->type_name) : why);
+                continue;
+            }
+            if (at->len > kElemIndexMaxLen) {
+                bad(std::format("an SSA element index into {} needs K <= {} (use a literal index or a region of its own)", ref->type_name,
+                                kElemIndexMaxLen));
+                continue;
+            }
+            const bool proven = std::any_of(wit.begin(), wit.end(), [&](const Wit& w) { return w.name == k && w.bound <= at->len; });
+            if (!proven) {
+                bad(std::format("the element index {} of {} ({}) needs proof.bounds({} < {}) (or proof.affine_bounds) in scope", k, path,
+                                ref->type_name, k, at->len));
+                continue;
+            }
+            changed = true;
+            const std::string tag = std::format("%__ek{}_", serial++);
+            const auto emit = [&](std::string head, bool block = false) -> Stmt& {
+                Stmt t;
+                t.head = std::move(head);
+                t.has_block = block;
+                t.line = s.line;
+                out.push_back(std::move(t));
+                return out.back();
+            };
+            if (load) {
+                const std::string_view lhs = h.substr(0, eq);
+                const size_t colon = lhs.find(':');
+                if (colon == std::string_view::npos) {
+                    bad("SSA definitions need a type (%name:type)");
+                    continue;
+                }
+                const std::string name(trim(lhs.substr(0, colon))), ty(trim(lhs.substr(colon + 1)));
+                std::string acc = at->len == 1 ? name : tag + "v0";
+                emit(std::format("{}:{} = struct.load_field({}, {}, {}[0])", acc, ty, R, I, path));
+                for (uint64_t j = 1; j < at->len; ++j) {
+                    const std::string v = std::format("{}v{}", tag, j), cnd = std::format("{}c{}", tag, j);
+                    const std::string sel = j + 1 == at->len ? name : std::format("{}s{}", tag, j);
+                    emit(std::format("{}:{} = struct.load_field({}, {}, {}[{}])", v, ty, R, I, path, j));
+                    emit(std::format("{}:bool = cmp.eq({}, {})", cnd, k, j));
+                    emit(std::format("{}:{} = select.scalar({}, {}, {})", sel, ty, cnd, v, acc));
+                    acc = sel;
+                }
+            } else {
+                const std::string v(trim(c->args[4]));
+                for (uint64_t j = 0; j < at->len; ++j) {
+                    const std::string cnd = std::format("{}c{}", tag, j);
+                    emit(std::format("{}:bool = cmp.eq({}, {})", cnd, k, j));
+                    Stmt& blk = emit(std::format("wave.if ({})", cnd), true);
+                    Stmt st;
+                    st.head = std::format("struct.store_field({}, {}, {}[{}], {})", R, I, path, j, v);
+                    st.line = s.line;
+                    blk.body.push_back(std::move(st));
+                }
+            }
+        }
+        wit.resize(wit_mark);
+    };
+    UnitIR o = ir;
+    Regions wave_regs;
+    if (const Directive* ax = ir.find("axiom")) sig_regions(ax->header, wave_regs);
+    for (Directive& d : o.directives) {
+        if (d.name != "wave" && d.name != "fn") continue;
+        Regions regs;
+        if (d.name == "wave") regs = wave_regs;
+        else sig_regions(d.header, regs);
+        std::vector<Wit> wit;
+        std::vector<Stmt> body;
+        lower_body(lower_body, d.body, body, regs, wit, d.name == "wave" ? std::string("@wave") : "@fn " + d.header.substr(0, d.header.find('(')));
+        d.body = std::move(body);
+    }
+    if (failed || !changed) return std::nullopt;
+    return o;
+}
+
 inline IrCheckResult verify_ir(const UnitIR& ir) {
     using namespace tcb_detail;
     IrCheckResult res;
@@ -1494,6 +1668,8 @@ inline IrCheckResult verify_ir(const UnitIR& ir) {
         for (TypeDiagnostic& t : tc.diagnostics) add(std::move(t.code), std::move(t.where), std::move(t.message));
         res.contract.types = std::move(tc.registry);
     }
+    // Phase 4.3: an SSA element index of struct.load_elem / struct.store_elem needs a static bounds witness
+    (void)lower_elem_index(ir, res.contract.types, [&](const std::string& where, std::string msg) { add("ir.elem_bounds", where, std::move(msg)); });
     if (auto pool = build_const_pool(ir)) {  // Phase S2
         res.contract.const_pool = std::move(*pool);
     } else {

@@ -1763,6 +1763,12 @@
       %v:u64 = iadd(%pos_1, 1)
       store.scalar(Work, 63, %v)
     }
+    %late:u64 = load.scalar<u64>(Work, 0)
+    %hit:bool = cmp.ne(%late, 0)
+    wave.if (%hit) {
+      %here:u64 = load.scalar<u64>(Work, 2)
+      call.direct(diag_at, Work, Src, %here, %pos_1)
+    }
   }
   wave.return_void
 }

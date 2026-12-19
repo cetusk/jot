@@ -6,8 +6,8 @@ linker. It optimizes scalar, floating-point and AVX2 code, compiles itself to a 
 emits, its own included (`JOT-S1-CERT/1`, docs/PHASE_S5_SPEC.md §1).
 
 ```
-jotc <input.jots> <output> [pe-exe|elf-exe|dll|elf-so]
-jotc <input.jots> --verify
+jotc <input.jots> <output> [pe-exe|elf-exe|dll|elf-so] [--diag]
+jotc <input.jots> --verify [--diag]
 
 scripts\bootstrap_stage1.ps1      Windows: jot.exe -> jotc1.exe -> jotc2.exe -> jotc3.exe, jotc2 == jotc3
 scripts/bootstrap_stage1.sh       Linux:   jot     -> jotc1     -> jotc2     -> jotc3,     jotc2 == jotc3
@@ -28,6 +28,15 @@ A unit with `req proof.wcet_cycles(N)` has ` wcet=<C>/<N>` at the end of that li
 `req proof.zero_alloc()` has ` zero_alloc` ("Real time" below). The line of every other unit is the one above.
 
 With a format behind it, `--verify` is an output name like any other.
+
+**`--diag` (Phase 4.3).** When the last of three or more arguments is `--diag`, it is taken away before the arguments are read,
+and an error line says where the first error is: `ERROR <code> (<category>) <file>:<line>`, with the categories `usage`, `io`,
+`import`, `parse`, `semantic`, `subset`, `capacity`, `certifier` and `output` for the codes 1 to 9. Without `--diag` every byte
+of the output is what it was (`ERROR <code>` and a line feed). The file and line are those of the first `need` / `fail` that
+fired: the byte the lexer or `source_line` was at (`diag_at`, called from `source_step`), the last line of a file when the
+error comes at its end (an open block), and the `@import` line of the importer when an imported file cannot be read
+(`diag_load`). An error of the whole unit (the call graph, the certifier, the output) names the entry file with line 0. A
+library that was found above the entry file is shown with the path it was read from (`diag_tail`).
 
 A name that is just `.exe` ends in `.exe` too. An output that is one of the source files, by whatever path, is refused
 before anything is written: the check compares contents, so links and other spellings are covered, and an unrelated output
@@ -70,6 +79,10 @@ The entry runs at most 1,024 segments; a segment reads (the rest of) one file li
 
 0. Lex `KEYWORDS`: the keyword with ordinal *k* gets the global value *k*, which indexes every `OP_*` table.
 1. Follow `@import` (a segment stops at an import and resumes after it). `ORDER` is the depth-first post-order.
+   A path that starts with `lib/` (Phase 4.3) is read from the importer's directory first, as every other one; if it is not there,
+   from the directory of the entry file and up to four directories above it (`lib_path`, `..` stays refused in the path itself).
+   Such a file is known by the path as written, so `lib/math.jots` imported from anywhere is one file. The limit of 64 imported
+   files is unchanged (Stage 0 allows 256 when the others come from `lib/`).
 2. Declarations of every file in `ORDER`.
 3. Code of every `@fn` and of the `@wave`, one function at a time.
 4. Libraries and `--verify`: the IR root, from the text of every file.
@@ -208,6 +221,26 @@ computed last: the same operations on the same loop variables, and no store in b
 its arm directly, behind a second copy of those values that the arm reads (`thread_needs`). The exit without tests, when
 `max_steps` is used up, takes the ordinary way.
 
+### Phase 4.3 operations
+
+Each of these is made of nodes the code generator already has (`gen_access` sends recipes 130 and up to them), so the
+certifier, the register allocator and the cost model see nothing new, and the results are those of Stage 0 bit for bit:
+
+* `fround` / `ffloor` / `fceil` / `ftrunc` of `f32` / `f64` (`gen_round`), without `vroundss` / `vroundsd`: below 2^p (2^23, 2^52) the
+  magnitude rounds to even as `(|x| + 2^p) - 2^p`; floor and ceiling of the magnitude are one away where that went the other way;
+  the result gets the sign of `x` (`-0.0` stays, `ceil(-0.3)` is `-0.0`). From 2^p on, and for a NaN, it is `x · 1`, which quiets a
+  signaling NaN as `vround` does.
+* `cast.u64_to_f64` / `cast.u64_to_f32` (`gen_u2f`): the signed conversion below 2^63, else half the value with the lost bit kept
+  (sticky) and doubled, so it is rounded once. `cast.f64_to_u64_trunc` (`gen_f2u`) saturates: a NaN and everything below 1 is 0,
+  2^64 and above is 2^64 - 1, between 2^63 and 2^64 it converts `x - 2^63` and sets the top bit.
+* `imul.hi_u64` (`gen_mulhi`): four 32 × 32 products and their carries. `bit.rol` / `bit.ror` of `u64` / `u32` (`gen_rot`): the count
+  modulo the width, `(x << l) | (x >> ((w - l) mod w))`. `bit.bswap` (`gen_bswap`): three rounds of byte, half-word and word swaps of
+  the 64-bit pattern, shifted down to the width and normalized (a signed result is sign-extended).
+* `sdiv.checked` / `srem.checked` of `i8`..`i64` (`gen_sdiv`): `udiv` / `urem` of the magnitudes and the sign put back (the quotient
+  negative if the signs differ, the remainder with the sign of the dividend); a zero divisor and MIN / -1 give the fallback.
+* `cast.bitcast_f32_to_u32`, `cast.bitcast_u32_to_f32`, `cast.bitcast_f64_to_u64` and `cast.bitcast_u64_to_f64` are other spellings of
+  the `bitcast.*` operations.
+
 ### Floating point and vectors
 
 Every floating-point and vector instruction is VEX encoded (`e_vex`); a function that touches a `ymm` register ends with
@@ -284,7 +317,8 @@ refuses every other one with error 6.
 | 512 | Tokens: `kind \| offset << 8 \| length << 40`, value |
 | 1024 | Open blocks (8 words): kind, first result slot, results, first loop slot, top, exit and end patch positions (word 3 of other blocks: first slot of the scope; of a `switch`: its first case value), auxiliary |
 | 1536 | Files (8 words): checksum, length, resume point, state, path length, directory length, size on disk, importer |
-| 2080, 2176 | `ORDER`; `@const` tables (4 words): pool offset, bytes, hex position |
+| 2064–2066 | `--diag`: given; file + 1 and line of the first error |
+| 2080, 2176 | `ORDER`; `@const` tables (4 words): pool offset, bytes, hex position; words 2 and 3 of row *f* also serve file *f*: where the path as written starts + 1 if it starts with `lib/`, the fallback it was found by + 1 |
 | 3200, 3328 | Parameters (4 words): name, type, extent, `max_bytes`; entry provisioning |
 | 3360, 3392, 3456, 3520 | Loop-carried types; header values (3432–3450 of a library: digest, IR root, record); read-only block; slots: `IR value << 16 \| type` (bit 8: out of scope) |
 | 4000 | Fields of the `@type struct`s (16 each): `name \| type << 16 \| offset << 32` |
@@ -459,4 +493,7 @@ same for both systems. `ir_root` is the one of Stage 0, for units with capabilit
 | 9 | The output cannot be written, or it is one of the source files |
 
 Narrower than Stage 0: an `@fn` has at most four parameters, whatever their types; decimal literals have at most 64 characters, and
-`inf` and `nan` are no literals (`bitcast.u32_f32` / `bitcast.u64_f64` make them).
+`inf` and `nan` are no literals (`bitcast.u32_f32` / `bitcast.u64_f64` make them). Of Phase 4.3 (docs/PHASE_4_3_SPEC.md), Stage 1
+has the operations below ("Phase 4.3 operations"), `@import "lib/..."` and `--diag`; nested and array fields of a `@type struct`,
+`struct.load_elem` / `struct.store_elem`, `local.buf`, `utf8(...)` constants, `@type enum`, `@fn` with more than four parameters,
+entries with more than seven and the larger limits (64 structs, 64 fields, 256 imported files) are error 4, 5, 6 or 7 as before.

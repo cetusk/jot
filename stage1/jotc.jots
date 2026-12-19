@@ -29,7 +29,7 @@
   req proof.borrow(Src, exclusive)
   req proof.borrow(Work, exclusive)
   req proof.borrow(Out, exclusive)
-  ensures argc == cap.args_count() and argc != 2 and argc != 3 => stdout == usage and result == 1
+  ensures argc == cap.args_count() - diag and argc != 2 and argc != 3 => stdout == usage and result == 1
   ensures writes(Path, Src, Work, Out)
 }
 @topology topo(Path, Src, Work, Out) {
@@ -44,12 +44,21 @@
   core.pin(pcore, efficiency_class > 0)
 }
 @wave pipe<W=1>(Path, Src, Work, Out) verifies_algebraic(spec) {
-  %argc:u64 = cap.args_count()
+  %argc_all:u64 = cap.args_count()
+  %many:bool = cmp.gt(%argc_all, 2)
+  %last_t:u64 = isub(%argc_all, 1)
+  %k0_d:u64 = const.u64(0)
+  %last:u64 = select.scalar(%many, %last_t, %k0_d)
+  %dlen:u64 = cap.args_copy(%last, Path, 4096)
+  %dflag_t:u64 = call.direct(diag_arg, Path, %dlen)
+  %dflag:u64 = select.scalar(%many, %dflag_t, %k0_d)
+  %argc:u64 = isub(%argc_all, %dflag)
   %good_t:bool = cmp.eq(%argc, 2)
   %good_t_1:bool = cmp.eq(%argc, 3)
   %good:bool = bit.or(%good_t, %good_t_1)
   wave.if (%good) -> (%r:u64) {
     call.direct(prepare, Work, Src)
+    store.scalar(Work, 2064, %dflag)
     %inlen:u64 = cap.args_copy(0, Path, 4096)
     call.direct(root_path, Work, Src, Path, %inlen)
     %outlen:u64 = cap.args_copy(1, Path, 4096)
@@ -76,7 +85,33 @@
         %room_t_1:u64 = isub(%room_t, 16)
         %room:u64 = bit.and(%room_t_1, 1048575)
         %got:u64 = cap.fs_read(Path, %n_1, Src, %room)
-        call.direct(file_loaded, Work, Src, %got)
+        wave.for %try = 0 to 5 step 1 unroll(1) iter(%lg = %got) -> (%lg_end) {
+          proof.terminates(steps = 5)
+          proof.affine_bounds(%try < 5)
+          %ones:u64 = const.u64(18446744073709551615)
+          %miss:bool = cmp.eq(%lg, %ones)
+          wave.if (%miss) -> (%lg_2:u64) {
+            %fk_t:u64 = bit.shl(%try, 8)
+            %fk:u64 = bit.or(%file, %fk_t)
+            %lm:u64 = call.direct(lib_path, Work, Src, Path, %fk)
+            %lm_1:u64 = bit.and(%lm, 4095)
+            %some:bool = cmp.ne(%lm_1, 0)
+            wave.if (%some) -> (%lg_3:u64) {
+              %lr:u64 = cap.fs_read(Path, %lm_1, Src, %room)
+              wave.yield(%lr)
+            }
+            wave.else {
+              wave.yield(%lg)
+            }
+            wave.yield(%lg_3)
+          }
+          wave.else {
+            wave.yield(%lg)
+          }
+          wave.yield(%lg_2)
+        }
+        call.direct(file_loaded, Work, Src, %lg_end)
+        call.direct(diag_load, Work, Src, %file)
       }
       call.direct(template_text, Work, Src)
       %count:u64 = call.direct(begin_segment, Work)
@@ -90,7 +125,16 @@
       wave.if (%tree) {
         call.direct(root_step, Work, Src, Out)
       }
+      %fseg:u64 = load.scalar<u64>(Work, 2)
       call.direct(end_segment, Work)
+      %late:u64 = load.scalar<u64>(Work, 0)
+      %hit_t:bool = cmp.ne(%late, 0)
+      %hit_t_1:bool = cmp.ne(%before, 0)
+      %hit:bool = bit.and(%hit_t, %hit_t_1)
+      wave.if (%hit) {
+        %eot:u64 = load.scalar<u64>(Work, 64)
+        call.direct(diag_at, Work, Src, %fseg, %eot)
+      }
       %after:u64 = load.scalar<u64>(Work, 1)
       %loaded_t:bool = cmp.eq(%before, 1)
       %loaded_t_1:bool = cmp.eq(%after, 2)
@@ -145,6 +189,7 @@
     }
     wave.else {
       call.direct(report, Work, Path, Out, %outlen2)
+      call.direct(diag_tail, Work, Src, Path, Out)
     }
     %len:u64 = load.scalar<u64>(Work, 6)
     %len_1:u64 = bit.and(%len, 1048575)
