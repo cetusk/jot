@@ -5131,19 +5131,21 @@
     %t12:u64 = call.direct(x_kind, Work, id)
     %t13:bool = cmp.gt(%t12, 11)
     %t14:bool = bit.and(%t11, %t13)
-    %c_2:bool = bit.or(%t10, %t14)
+    %t15:u64 = bit.and(%x, 61440)
+    %t16:bool = cmp.eq(%t15, 0)
+    %t17:bool = bit.and(%t14, %t16)
+    %c_2:bool = bit.or(%t10, %t17)
     wave.if (%c_2) {
       %unused_1:bool = call.direct(load_fuse, Work, id, %a)
     }
     wave.else {
-      %t15:bool = cmp.eq(%op, 59)
-      %t16:u64 = bit.and(%x, 61440)
-      %t17:bool = cmp.ne(%t16, 0)
-      %c_3:bool = bit.and(%t15, %t17)
+      %t18:bool = cmp.eq(%op, 59)
+      %t19:bool = cmp.ne(%t15, 0)
+      %c_3:bool = bit.and(%t18, %t19)
       wave.if (%c_3) {
-        %t18:u64 = call.direct(na, Work, id)
-        %t19:u64 = bit.or(%t18, 2305843009213693952)
-        call.direct(set_a, Work, id, %t19)
+        %t20:u64 = call.direct(na, Work, id)
+        %t21:u64 = bit.or(%t20, 2305843009213693952)
+        call.direct(set_a, Work, id, %t21)
       }
     }
   }
@@ -5732,69 +5734,86 @@
         wave.else {
           %t27:bool = cmp.eq(%op, 53)
           %t28:bool = cmp.gt(%t, 11)
-          %c_4:bool = bit.and(%t27, %t28)
+          %t29:bool = bit.and(%t27, %t28)
+          %t30:u64 = bit.and(%x, 61440)
+          %t31:bool = cmp.ne(%t30, 0)
+          %c_4:bool = bit.and(%t29, %t31)
           wave.if (%c_4) {
-            %t29:u64 = bit.and(%t, 1)
-            %t30:u64 = bit.shl(%t29, 10)
-            %t31:u64 = bit.or(8529, %t30)
-            %t32:u64 = bit.or(%t31, %r)
-            %t33:u64 = call.direct(x_rm, Work, Out, %a)
-            call.direct(e_vex, Work, Out, %t32, %t33)
+            %t32:u64 = bit.and(%t, 1)
+            %t33:u64 = iadd(8, %t32)
+            %t34:u64 = bit.or(9984, %t33)
+            %t35:u64 = bit.or(%t34, %r)
+            %t36:u64 = call.direct(x_rm, Work, Out, %a)
+            call.direct(e_vex, Work, Out, %t35, %t36)
+            %t37:u64 = bit.and(%t2, 15)
+            %t38:u64 = iadd(%t37, 7)
+            %k1_1:u64 = const.u64(1)
+            call.direct(put, Work, Out, %t38, %k1_1)
           }
           wave.else {
-            %c_5:bool = cmp.eq(%op, 64)
-            wave.if (%c_5) {
-              %t34:u64 = bit.and(%flag, 1)
-              %t35:bool = cmp.ne(%t34, 0)
-              %k3072:u64 = const.u64(3072)
-              %k2048:u64 = const.u64(2048)
-              %t36:u64 = select.scalar(%t35, %k3072, %k2048)
-              %t37:u64 = bit.or(300, %t36)
-              %t38:u64 = bit.and(%flag, 2)
-              %t39:u64 = bit.shl(%t38, 11)
-              %t40:u64 = bit.or(%t37, %t39)
-              %t41:u64 = bit.or(%t40, %r)
-              %t42:u64 = call.direct(x_rm, Work, Out, %a)
-              call.direct(e_vex, Work, Out, %t41, %t42)
+            wave.if (%t29) {
+              %t39:u64 = bit.and(%t, 1)
+              %t40:u64 = bit.shl(%t39, 10)
+              %t41:u64 = bit.or(8529, %t40)
+              %t42:u64 = bit.or(%t41, %r)
+              %t43:u64 = call.direct(x_rm, Work, Out, %a)
+              call.direct(e_vex, Work, Out, %t42, %t43)
             }
             wave.else {
-              %k4_3:u64 = const.u64(4)
-              %s:u64 = call.direct(x_rd, Work, Out, %a, %k4_3)
-              %c_6:bool = cmp.eq(%op, 63)
-              wave.if (%c_6) {
-                %t43:u64 = bit.or(9687, %r)
-                call.direct(e_vex, Work, Out, %t43, %s)
+              %c_5:bool = cmp.eq(%op, 64)
+              wave.if (%c_5) {
+                %t44:u64 = bit.and(%flag, 1)
+                %t45:bool = cmp.ne(%t44, 0)
+                %k3072:u64 = const.u64(3072)
+                %k2048:u64 = const.u64(2048)
+                %t46:u64 = select.scalar(%t45, %k3072, %k2048)
+                %t47:u64 = bit.or(300, %t46)
+                %t48:u64 = bit.and(%flag, 2)
+                %t49:u64 = bit.shl(%t48, 11)
+                %t50:u64 = bit.or(%t47, %t49)
+                %t51:u64 = bit.or(%t50, %r)
+                %t52:u64 = call.direct(x_rm, Work, Out, %a)
+                call.direct(e_vex, Work, Out, %t51, %t52)
               }
               wave.else {
-                %c_7:bool = cmp.eq(%op, 65)
-                wave.if (%c_7) {
-                  %t44:u64 = bit.and(%flag, 1)
-                  %t45:u64 = bit.shl(%t44, 12)
-                  %t46:u64 = bit.or(126, %t45)
-                  %t47:u64 = bit.shl(%s, 16)
-                  %t48:u64 = bit.or(%t46, %t47)
-                  call.direct(x_bits, Work, Out, %t48, d)
+                %k4_3:u64 = const.u64(4)
+                %s:u64 = call.direct(x_rd, Work, Out, %a, %k4_3)
+                %c_6:bool = cmp.eq(%op, 63)
+                wave.if (%c_6) {
+                  %t53:u64 = bit.or(9687, %r)
+                  call.direct(e_vex, Work, Out, %t53, %s)
                 }
                 wave.else {
-                  wave.if (%t8) {
-                    %t49:bool = cmp.eq(%t, 11)
-                    %k2048_1:u64 = const.u64(2048)
-                    %k3072_1:u64 = const.u64(3072)
-                    %t50:u64 = select.scalar(%t49, %k2048_1, %k3072_1)
-                    %t51:u64 = bit.or(346, %t50)
-                    %t52:u64 = bit.or(%t51, %r)
-                    %t53:u64 = bit.shl(%s, 20)
-                    %t54:u64 = bit.or(%t52, %t53)
-                    call.direct(e_vex, Work, Out, %t54, %s)
+                  %c_7:bool = cmp.eq(%op, 65)
+                  wave.if (%c_7) {
+                    %t54:u64 = bit.and(%flag, 1)
+                    %t55:u64 = bit.shl(%t54, 12)
+                    %t56:u64 = bit.or(126, %t55)
+                    %t57:u64 = bit.shl(%s, 16)
+                    %t58:u64 = bit.or(%t56, %t57)
+                    call.direct(x_bits, Work, Out, %t58, d)
                   }
                   wave.else {
-                    %t55:u64 = isub(%t, 8)
-                    %t56:u64 = bit.shl(%t55, 10)
-                    %t57:u64 = bit.or(337, %t56)
-                    %t58:u64 = bit.or(%t57, %r)
-                    %t59:u64 = bit.shl(%s, 20)
-                    %t60:u64 = bit.or(%t58, %t59)
-                    call.direct(e_vex, Work, Out, %t60, %s)
+                    wave.if (%t8) {
+                      %t59:bool = cmp.eq(%t, 11)
+                      %k2048_1:u64 = const.u64(2048)
+                      %k3072_1:u64 = const.u64(3072)
+                      %t60:u64 = select.scalar(%t59, %k2048_1, %k3072_1)
+                      %t61:u64 = bit.or(346, %t60)
+                      %t62:u64 = bit.or(%t61, %r)
+                      %t63:u64 = bit.shl(%s, 20)
+                      %t64:u64 = bit.or(%t62, %t63)
+                      call.direct(e_vex, Work, Out, %t64, %s)
+                    }
+                    wave.else {
+                      %t65:u64 = isub(%t, 8)
+                      %t66:u64 = bit.shl(%t65, 10)
+                      %t67:u64 = bit.or(337, %t66)
+                      %t68:u64 = bit.or(%t67, %r)
+                      %t69:u64 = bit.shl(%s, 20)
+                      %t70:u64 = bit.or(%t68, %t69)
+                      call.direct(e_vex, Work, Out, %t70, %s)
+                    }
                   }
                 }
               }

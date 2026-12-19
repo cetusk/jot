@@ -4031,9 +4031,25 @@ inline void tier1_machine_binding(const UnitModel& M, const std::map<std::string
     };
     std::array<VT, 16> vt{};
     std::set<int64_t> targets;
+    // Phase 4.3: a branch target keeps the provenance its incoming edges agree on. Forward jcc / jmp edges carry the state
+    // at the jump (a jump writes no xmm register) and the fall-through edge the state in front of the target; a register
+    // keeps its facts only if every edge has the same ones. A target of a backward jump (a loop head), of a call or of an
+    // edge that is not a jcc / jmp starts from nothing, as before. (lower_elem_index's guarded dynamic stores are forward
+    // branches around one store each, which used to forget every value live across them.)
+    std::set<int64_t> cold;
+    std::map<int64_t, std::array<VT, 16>> incoming;
     for (const XInst& x : X) {
-        if (x.target >= 0) targets.insert(x.target);
+        if (x.target < 0) continue;
+        targets.insert(x.target);
+        if ((x.flow != Flow::Jcc && x.flow != Flow::Jmp) || x.target <= int64_t(x.offset)) cold.insert(x.target);
     }
+    const auto same_vt = [](const VT& p, const VT& q) { return p.load == q.load && p.fields == q.fields; };
+    const auto meet = [&](std::array<VT, 16>& into, const std::array<VT, 16>& from) {
+        for (size_t r = 0; r < 16; ++r) {
+            if (!same_vt(into[r], from[r])) into[r] = VT{};
+        }
+    };
+    bool falls_in = true;  // the instruction in front of this one can fall through to it
     auto es_of = [&](const std::string& rg) -> int64_t {
         const int pi = M.param_index(rg);
         return pi >= 0 ? std::max<int64_t>(1, M.params[size_t(pi)].elem_bytes) : 1;
@@ -4053,7 +4069,22 @@ inline void tier1_machine_binding(const UnitModel& M, const std::map<std::string
     int last_xmm0_writer = -1;  // index into X
     for (size_t i = 0; i < X.size(); ++i) {
         const XInst& x = X[i];
-        if (targets.contains(int64_t(x.offset))) vt.fill(VT{});
+        if (targets.contains(int64_t(x.offset))) {
+            const auto in = incoming.find(int64_t(x.offset));
+            if (cold.contains(int64_t(x.offset)) || in == incoming.end()) {
+                vt.fill(VT{});
+            } else if (falls_in) {
+                meet(vt, in->second);
+            } else {
+                vt = in->second;
+            }
+        } else if (!falls_in) {
+            vt.fill(VT{});
+        }
+        falls_in = x.flow != Flow::Jmp && x.flow != Flow::Ret;
+        if ((x.flow == Flow::Jcc || x.flow == Flow::Jmp) && x.target > int64_t(x.offset) && !cold.contains(x.target)) {
+            if (const auto [at, fresh] = incoming.try_emplace(x.target, vt); !fresh) meet(at->second, vt);
+        }
         if (x.flow == Flow::Ret) {
             if (n_sqrt && M.ret_type.starts_with("f")) {
                 const bool sq = last_xmm0_writer >= 0 && X[size_t(last_xmm0_writer)].vex && X[size_t(last_xmm0_writer)].map == 1 &&
@@ -12017,6 +12048,16 @@ private:
             for (size_t l = 0; l < 8; ++l) put32(r, l, ref_round_f(lane32(*x, l), ref_round_mode(op)));
             return put();
         }
+        if ((op == "fneg" || op == "fabs") && d.type == "v<8,f32>" && a.size() == 1) {  // Phase 4.3: vxorps / vandps of the sign bits
+            auto x = val(F, a[0]);
+            if (!x || x->k != IVal::Vec) return bad(std::format("{} of a non-vector", op));
+            if (depth_mode) {  // exact: a sign change rounds nothing, and a zero stays a zero
+                r = *x;
+                return put();
+            }
+            for (size_t l = 0; l < 8; ++l) put32(r, l, op == "fneg" ? lane32(*x, l) ^ 0x80000000u : lane32(*x, l) & 0x7FFFFFFFu);
+            return put();
+        }
         if ((op == "cast.v8i32_to_v8f32" || op == "cast.v8f32_to_v8i32_trunc") && a.size() == 1 && !depth_mode) {
             auto x = val(F, a[0]);
             if (!x) return false;
@@ -12271,6 +12312,30 @@ private:
                 bool ovf = false;
                 const uint64_t off = mul_ck(*ix, r->es, ovf) + fld->offset;
                 if (ovf || !wr_bytes(*r, off, fld->size, v->u)) return bad(err.empty() ? "field store offset overflows" : err), St::Error;
+                continue;
+            }
+            if (const auto& c = call_of(s); c && c->name == "enum.store") {  // Phase 4.3: the tag, then every payload field
+                if (c->args.size() < 3) return bad("malformed enum.store"), St::Error;
+                RegionBuf* r = region(F, c->args[0]);
+                auto ix = ival(F, c->args[1]);
+                if (!r || !ix) return St::Error;
+                const EnumDecl* ed = M_.types.find_enum(r->elem);
+                const EnumVariant* v = ed ? ed->find_variant(trim(c->args[2])) : nullptr;
+                if (!v) return bad("enum.store of an unknown @type enum variant"), St::Error;
+                if (c->args.size() - 3 != v->fields.size()) return bad("enum.store with the wrong number of payload values"), St::Error;
+                bool ovf = false;
+                const uint64_t base = mul_ck(*ix, r->es, ovf);
+                if (ovf || base > UINT64_MAX - ed->tag_offset || !wr_bytes(*r, base + ed->tag_offset, scalar_size(ed->tag_type), v->tag)) {
+                    return bad(err.empty() ? "enum tag offset overflows" : err), St::Error;
+                }
+                for (size_t k = 0; k < v->fields.size(); ++k) {
+                    auto x = val(F, c->args[3 + k]);
+                    if (!x) return St::Error;
+                    const uint64_t at = uint64_t(ed->payload_offset) + v->fields[k].offset;
+                    if (base > UINT64_MAX - at || !wr_bytes(*r, base + at, v->fields[k].size, x->u)) {
+                        return bad(err.empty() ? "enum payload offset overflows" : err), St::Error;
+                    }
+                }
                 continue;
             }
             if (const auto& c = call_of(s); c && (c->name == "store.scalar" || c->name.starts_with("store.scalar<"))) {
@@ -12995,6 +13060,15 @@ private:
             if (!m || !x || !y) return false;
             IVal r{IVal::Vec, 0, {}, -1};
             for (size_t l = 0; l < 4; ++l) r.v[l] = (m->v[l] >> 63) ? x->v[l] : y->v[l];
+            return put(r);
+        }
+        if ((op == "fneg" || op == "fabs") && a.size() == 1 && T == "v<4,f64>") {  // Phase 4.3: vxorpd / vandpd of the sign bits
+            auto x = val(F, a[0]);
+            if (!x) return false;
+            if (x->k != IVal::Vec) return bad(std::format("{} of a non-vector", op));
+            IVal r{IVal::Vec, 0, {}, -1};
+            constexpr uint64_t sign = uint64_t(1) << 63;
+            for (size_t l = 0; l < 4; ++l) r.v[l] = op == "fneg" ? x->v[l] ^ sign : x->v[l] & ~sign;
             return put(r);
         }
         if ((op == "fdiv" || op == "fmin" || op == "fmax") && a.size() == 2 && T == "v<4,f64>") {
@@ -14328,9 +14402,10 @@ inline void differential(const UnitModel& M, std::span<const XInst> X0, TierRepo
         return;
     }
     const bool f64ret = M.ret_type == "f64";
+    const bool f32ret = M.ret_type == "f32";  // Phase 4.3: the low 32 bits of xmm0 (an f32 IVal holds its raw bits)
     const int rbits = int_bits(M.ret_type);
     const bool void_ret = M.ret_type == "void";  // no result: rax is unspecified at ret, the effects alone are compared
-    if (!f64ret && rbits == 0 && !void_ret) {
+    if (!f64ret && !f32ret && rbits == 0 && !void_ret) {
         fail(R, "tier1.p22_mc_binding", "@axiom", std::format("result type '{}' outside the differential subset", M.ret_type));
         return;
     }
@@ -14569,8 +14644,8 @@ inline void differential(const UnitModel& M, std::span<const XInst> X0, TierRepo
             ++S.runs;
             // ---- agreement ------------------------------------------------------------------------------
             std::string why;
-            const uint64_t mret = f64ret ? E.y[0][0] : trunc_to(E.g[0], rbits);
-            const uint64_t iref = f64ret ? iret->u : trunc_to(iret->u, rbits);
+            const uint64_t mret = f64ret ? E.y[0][0] : f32ret ? (E.y[0][0] & 0xFFFF'FFFFull) : trunc_to(E.g[0], rbits);
+            const uint64_t iref = f64ret ? iret->u : f32ret ? (iret->u & 0xFFFF'FFFFull) : trunc_to(iret->u, rbits);
             if (!void_ret && mret != iref) why = std::format("result 0x{:x} != @wave semantics 0x{:x}", mret, iref);
             for (size_t k = 0; k < regs.size() && why.empty(); ++k) {
                 const auto& mb = E.segs[3 + k].b;

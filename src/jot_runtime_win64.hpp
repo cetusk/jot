@@ -2368,20 +2368,32 @@ JOT_NOINLINE inline std::expected<GatePlan*, std::string> bind_unit(const Execut
     }
     // The certificate's measured frame and call graph must lie within the limits this contract declares
     // (the unit may have been certified under a looser IR that shares the same bytes).
+    // Phase 4.3: local.buf areas come on top of the declared bounds, exactly as the certifier admits them: the entry's
+    // own area on its scratch (one frame stays <= kSpillMaxFrame), and the areas along a call chain on the call graph's
+    // and every @fn's stack bound, never above kCallGraphMaxStackLocal in total. The contract does not carry the call
+    // graph, so a chain is bounded here by every area of the unit (the certificate proved the bound of the deepest chain).
+    const uint64_t entry_local = contract.spill_auto ? contract.local_bytes : 0u;
+    uint64_t fn_local = 0;
+    for (const auto& f : contract.fns) fn_local += f.local_bytes;
+    const uint64_t chain_local = uint64_t(contract.local_bytes) + fn_local;
     if (contract.has_spill_frame) {
         const uint32_t limit = contract.spill_auto ? contract.spill_max_scratch : contract.spill_scratch_bytes;
-        if (unit.scratch_bytes() > limit) {
-            return refuse("certified frame uses {} B of scratch, above the IR's abi.spill_frame {}={}", unit.scratch_bytes(),
-                          contract.spill_auto ? "max_scratch" : "scratch", limit);
+        const uint64_t room = entry_local != 0 ? std::min<uint64_t>(limit + entry_local, kSpillMaxFrame) : limit;
+        if (unit.scratch_bytes() > room) {
+            return refuse("certified frame uses {} B of scratch, above the IR's abi.spill_frame {}={}{}", unit.scratch_bytes(),
+                          contract.spill_auto ? "max_scratch" : "scratch", limit,
+                          entry_local ? std::format(" + {} B of local.buf", entry_local) : std::string());
         }
     }
     if (contract.has_call_graph) {
         if (unit.call_graph_depth() > contract.call_max_depth) {
             return refuse("certified call depth {} exceeds abi.call_graph(max_depth={})", unit.call_graph_depth(), contract.call_max_depth);
         }
-        if (unit.call_graph_max_stack() > std::min(contract.call_max_stack_bytes, kCallGraphMaxStack)) {
-            return refuse("certified worst-case stack {} B exceeds abi.call_graph(max_stack_bytes={})", unit.call_graph_max_stack(),
-                          contract.call_max_stack_bytes);
+        uint64_t limit = std::min(contract.call_max_stack_bytes, kCallGraphMaxStack);
+        if (chain_local != 0) limit = std::min<uint64_t>(limit + chain_local, kCallGraphMaxStackLocal);
+        if (unit.call_graph_max_stack() > limit) {
+            return refuse("certified worst-case stack {} B exceeds abi.call_graph(max_stack_bytes={}){}", unit.call_graph_max_stack(),
+                          contract.call_max_stack_bytes, chain_local ? std::format(" + {} B of local.buf", chain_local) : std::string());
         }
     }
     if (!contract.fns.empty()) {
@@ -2396,8 +2408,10 @@ JOT_NOINLINE inline std::expected<GatePlan*, std::string> bind_unit(const Execut
             if (h.name != f.name || !h.has_spill_frame || !h.spill_auto || h.max_scratch != fn_span_max_scratch(f.stack_bound)) {
                 return refuse("certified span '{}' is not @fn {} under its proof.stack_bound({}) frame policy", h.name, f.name, f.stack_bound);
             }
-            if (stack[i + 1] > f.stack_bound) {
-                return refuse("@fn {} needs {} B of stack, above its proof.stack_bound({})", f.name, stack[i + 1], f.stack_bound);
+            const uint64_t bound = fn_local != 0 ? std::min<uint64_t>(uint64_t(f.stack_bound) + fn_local, kCallGraphMaxStackLocal) : f.stack_bound;
+            if (stack[i + 1] > bound) {
+                return refuse("@fn {} needs {} B of stack, above its proof.stack_bound({}){}", f.name, stack[i + 1], f.stack_bound,
+                              fn_local ? std::format(" + {} B of local.buf", fn_local) : std::string());
             }
         }
     }

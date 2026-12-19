@@ -229,7 +229,9 @@ certifier, the register allocator and the cost model see nothing new, and the re
 * `fround` / `ffloor` / `fceil` / `ftrunc` of `f32` / `f64` (`gen_round`), without `vroundss` / `vroundsd`: below 2^p (2^23, 2^52) the
   magnitude rounds to even as `(|x| + 2^p) - 2^p`; floor and ceiling of the magnitude are one away where that went the other way;
   the result gets the sign of `x` (`-0.0` stays, `ceil(-0.3)` is `-0.0`). From 2^p on, and for a NaN, it is `x · 1`, which quiets a
-  signaling NaN as `vround` does.
+  signaling NaN as `vround` does. Of `v<8, f32>` / `v<4, f64>` they are `vroundps` / `vroundpd` (`gen_access`, an `FSQRT` node whose
+  flags 1..4 are the rounding control less 7: `0x08` nearest even, `0x09` floor, `0x0A` ceiling, `0x0B` toward zero, precision
+  exception suppressed), as in Stage 0.
 * `cast.u64_to_f64` / `cast.u64_to_f32` (`gen_u2f`): the signed conversion below 2^63, else half the value with the lost bit kept
   (sticky) and doubled, so it is rounded once. `cast.f64_to_u64_trunc` (`gen_f2u`) saturates: a NaN and everything below 1 is 0,
   2^64 and above is 2^64 - 1, between 2^63 and 2^64 it converts `x - 2^63` and sets the top bit.
@@ -252,8 +254,11 @@ certifier, the register allocator and the cost model see nothing new, and the re
 * `@type struct` (`type_line`): up to 64 fields; a field is a scalar, another complete `@type`, or `array<T,K>` of a scalar
   (`K` ≤ 4096); fields have to be naturally aligned, inside the size and must not overlap. A field row is
   `name | type << 16 | offset << 32 | K << 48`. A path `a.b[k].c` (at most 8 names, `field_path`) adds up the offsets;
-  `struct.load_elem` / `struct.store_elem` take the array path and an index that is a literal below `K` or an unsigned value
-  (its bound is Stage 0's `proof.bounds`): the address is `R + i·size + off + k·elem`, one scaled index each.
+  `struct.load_elem` / `struct.store_elem` take the array path and an index that is a literal below `K` or an SSA value `%k`
+  with `K` ≤ 64 and a `proof.bounds(%k < L)` or `proof.affine_bounds(%k < L)`, `L` a literal ≤ `K`, in scope (Stage 0's rule):
+  earlier in the same block or in an enclosing one. `op_witness` keeps those witnesses at `WIT` (88704: their number, then
+  `slot | L << 16 | block level << 32`, at most 128 with `L` < 65536), `}` drops the ones of the block that ends (`wit_drop`), so
+  the witness of a closed `wave.if` arm proves nothing behind it. The address is `R + i·size + off + k·elem`, one scaled index each.
 * `@type enum` (`enum_line`): `tag_type u8|u16|u32`, `variant Name[(f:T, ...)] @tag(n)` with scalar fields laid out one after the
   other with natural alignment, and `layout tag_offset=.. payload_offset=.. size=.. align=..` (Stage 0's rules: tags unique and
   in range, tag aligned and in front of the payload, every payload inside the size, `align` a power of two up to 64 and at least
@@ -263,9 +268,13 @@ certifier, the register allocator and the cost model see nothing new, and the re
 * `%B:local_mut<T, N> = local.buf<T, N>()` (`op_local`): at most 2048 bytes, at most four per function, a scalar or a complete
   `@type` element. The buffers lie at the bottom of the frame above the outgoing arguments; the address is a parameter 12..15
   that the prologue makes with `lea`, the bytes are zeroed with vector stores where the line stands, and the value may be passed
-  as a `region_mut` of `N` elements. A function with a `local.buf` is not inlined. The certifier counts the frames along every
+  as a `region_mut` of `N` elements. Its index in `load.scalar` / `store.scalar` (and the row index of `struct.*` / `enum.*` on a
+  `local.buf`) is a literal below `N` or a value with a witness `L` ≤ `N` less its addend (`local_index`). A function with a `local.buf` is not inlined. The certifier counts the frames along every
   call chain twice: all of them below 16 KiB, and without the local buffers below 4 KiB.
 * `@const bytes NAME = utf8("...")` (`utf8_text`): printable ASCII with `\n \r \t \\ \" \0 \xHH`; anything else is error 4.
+  For the IR root every `\xHH` is written as Stage 0's canonical text does (`put_canon`, `canon_x`): a short escape, the
+  printable byte itself, or `\x` with lowercase digits, so `\xFf` and `\xff` give the same root.
+* `field name:array<T,K>` is one word: blanks between its six tokens are error 4, as in Stage 0.
 * `@fn` has up to 12 parameters and an entry of a `dll` / `elf-so` up to 12 (an executable keeps 7). Beyond the registers they are
   passed on the stack, at `rsp + 32` and up (Win64) or `rsp + 0` and up (System V) of the caller (`e_xarg`, `e_params`).
 
@@ -360,8 +369,9 @@ refuses every other one with error 6.
 | 61440 | Interference matrix, 512 × 512 bits; then the pending jumps |
 | 65536 | Functions, more (8 words): extent codes of parameters 4–11, types of parameters 8–11, bottom of the frame (outgoing arguments and local buffers), bytes of local buffers, and for the certifier the deepest stack use below the function without local buffers |
 | 81920–81951 | Places of the parameters of the current function; outgoing argument bytes, local buffer bytes; `local.buf` lengths, offsets and count; the field path being read (offset, type, `K`, end, count) |
-| 81952, 82120, 82176 | `@type` *s* (40 at most): size at + *s*, number of rows at + 64 + *s*, align at + 128 + *s*; `ENM`; rows (64 each) |
+| 81952, 82176 | `@type` *s* (64 at most): size at + *s*, number of rows at + 64 + *s*, align at + 128 + *s*; rows (64 each) |
 | 86272, 88352, 88896 | Files (8 words, 258): checksum, length, resume point, state, path length, directory length, size on disk, importer; `ORDER`; SHA-256 of every file (8 words) |
+| 88640, 88704 | `ENM` of the 64 `@type`s; `WIT`: the `proof.bounds` witnesses in scope (number, then up to 128) |
 
 `Work` and `Out` are fresh mappings, and what a small unit does not need of them never becomes resident: tables that have to be empty are only written
 where they are not zero (`wipe`), and a symbol is looked for in the first 512 places, then 512, 1024, 2048 and 4096 more (`sym_find`), so a few
@@ -379,8 +389,9 @@ it goes between code and tables if there are more than 64 KiB, otherwise to the 
 value numbering, 123904 live sets or the partial sums of a loop, 124928 map of a cloned body and label positions, 126976 weights
 and register masks, 127488 colors, 128000 costs, 128512 inline records, 130560 open blocks) and the byte string under the IR root afterwards.
 Types are 1 `bool`, 2–5 `u8`–`u64`, 6–9 `i8`–`i64`, 10 `void`, 11 `f32`, 12 `f64`, 13 `v<8, f32>`, 14 `v<4, f64>`, 15 `v<8, u32>`,
-16 `v<4, u64>`, 17 `mask<8>`, 18 `mask<4>`, 19 `v<8, i32>`, 22 `v<4, i64>`, 24–63 structs and enums; regions add 64 (`region`) or 128
-(`region_mut`), a `local.buf` is 128 as well.
+16 `v<4, u64>`, 17 `mask<8>`, 18 `mask<4>`, 19 `v<8, i32>`, 22 `v<4, i64>`, 24–87 structs and enums; regions add 128 (`region`) or 256
+(`region_mut`), a `local.buf` is 256 as well, and bit 9 of a slot word marks a hidden slot. An `@fn` row packs the types of
+parameters 0–6 in 9 bits each, those of 7–11 are in word 4 of its `SIGX` row.
 
 ## Shared libraries
 
@@ -466,6 +477,10 @@ never `rsp` or the frame pointer. `0F 18` is in the table with the digit 1, a me
 with `66` the same opcode rounds instead, and that one is not in the table) and `vpslld` by an immediate (`0F 72 /6`) with `L = 1`; `vpshufd` with registers and `L = 0`. `vpslld` is the one
 instruction with a digit whose destination is `vvvv`, and it counts there for the nonvolatile `xmm6`–`xmm15`.
 
+**Rounding** (`X64_FACTS`, `cert_decode`). `vroundps` / `vroundpd` (`66 0F3A 08` / `09`, `W = 0`, either `L`, `vvvv` unused) and
+`vroundss` / `vroundsd` (`0A` / `0B`, `W = 0`, `L = 0`) are in the table with an immediate, and only the explicit rounding controls
+`0x08`–`0x0B` (precision exception suppressed) pass; `0x00`–`0x07` (the MXCSR mode, or exceptions) and `0x0C` and up are violations.
+
 **Control flow** (`cfi.call_graph`; `cert_body`, `cert_call`, `cert_graph`). A branch stays in its function and reaches the first byte of an
 instruction that is not part of the prologue, of the epilogue behind its first instruction, or of one of the fixed
 sequences here. A call goes to the first byte of a function, on a 64-byte line, or to the gate. Between the functions there are
@@ -519,13 +534,12 @@ same for both systems. `ir_root` is the one of Stage 0, for units with capabilit
 | 4 | Lexical or syntax error, also in `proof.zero_alloc()` and `proof.wcet_cycles(N)` |
 | 5 | Semantic error: names, scopes, types, literal ranges, arity, region lengths, results, capabilities (any, in a library), more than seven parameters of an executable or twelve of a library or an `@fn`, an `f32` / `f64` result of an executable, a decimal literal that overflows or is rounded to 0, a `proof.wcet_cycles` outside of 1 to 10^12, a second `proof.wcet_cycles` or `proof.zero_alloc`, a `proof.align` of something else than a region and a power of two, `align=32` or `store.vec_nt` without `proof.align` 32, a region whose extent is a product or a sum of names that are not `u64` parameters, a `csr_ptr` or `index` region that is written, not sealed, or whose domain is not there, a `gather` whose indices are no load from the sealed `index` region of its source, recursion or call depth over 16 |
 | 6 | Construct outside the Stage 1 subset |
-| 7 | Capacity: about 950 KiB per source file (less the spellings of all symbols), 960 KiB of code and tables, 1 MiB of image, 600 000 bytes of code as estimated before optimization and 128 more per function, 2,047 functions, about 8,000 calls, 7168 distinct symbols, 254 tokens per line, 256 KiB of tables, 40 `@type`s (structs and enums together) of 64 fields or rows; per function 480 slots, 2038 IR nodes, 1022 labels, four `local.buf` (a `switch` case is one or two nodes and a label or two), 512 virtual registers, 62 nested blocks, 3840 bytes of frame; a loop of a `bounded_reassoc` unit whose sums have to be split and whose copies do not fit |
+| 7 | Capacity: about 950 KiB per source file (less the spellings of all symbols), 960 KiB of code and tables, 1 MiB of image, 600 000 bytes of code as estimated before optimization and 192 more per function, 2,047 functions, about 8,000 calls, 7168 distinct symbols, 254 tokens per line, 256 KiB of tables, 64 `@type`s (structs and enums together) of 64 fields or rows; per function 480 slots, 2038 IR nodes, 1022 labels, four `local.buf` (a `switch` case is one or two nodes and a label or two), 512 virtual registers, 62 nested blocks, 3840 bytes of frame; a loop of a `bounded_reassoc` unit whose sums have to be split and whose copies do not fit |
 | 8 | The certifier refuses the code: a hazard, a frame, a branch or call, recursion, depth over 16 or more than 4096 bytes of stack in the machine code (16384 with the `local.buf`s), the gate, a `vmovntps` without `sfence` in front of the epilogue, more cycles than `proof.wcet_cycles`, a loop without a bound there, a capability that `proof.zero_alloc` forbids; or the code generator contradicts itself about `r10` or `xmm5` |
 | 9 | The output cannot be written, or it is one of the source files |
 
 Narrower than Stage 0: decimal literals have at most 64 characters, and `inf` and `nan` are no literals (`bitcast.u32_f32` /
 `bitcast.u64_f64` make them). Of Phase 4.3 (docs/PHASE_4_3_SPEC.md) Stage 1 has the operations, `@import "lib/..."`, `--diag`,
 nested and array fields, `struct.load_elem` / `struct.store_elem`, `@type enum`, `local.buf`, `utf8(...)`, twelve parameters and
-256 imported files; it differs in this: at most 40 `@type` declarations (structs and enums together, type codes 24–63; Stage 0
-allows 64), at most four `local.buf` per function, and the fields of an enum variant are scalars (Stage 0 accepts a nested `@type`
+256 imported files; it differs in this: at most four `local.buf` per function, and the fields of an enum variant are scalars (Stage 0 accepts a nested `@type`
 there but cannot load or store it either).
