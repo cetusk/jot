@@ -1,4 +1,4 @@
-# jot 開発ロードマップ（v0.5）
+# jot 開発ロードマップ（v0.6）
 
 いきなり巨大な基盤を横並びに作る「水平展開の罠」を避け、**まずは1つの極小縦貫スライス（Milestone 0.1）を実機上で動かし、C / C++ / Fortran に対する実測サイクル比較を最短で立ち上げたうえで**、段階的に検証器・超最適化・マルチコア・異種ISA・そして**汎用システムプログラミング言語としての基礎（Phase 2.1〜2.5）**を入念に固めてから応用領域へ進みます。
 
@@ -87,8 +87,8 @@ C++23 製 Stage 0 処理系から脱却し、**`jot` 自身で書かれた独立
 
 ---
 
-## Phase 4：ハードリアルタイム核 → GPU バックエンド → マルチアーキ → ゲームエンジン基盤
-依存関係・手戻りゼロの順序で、時間軸の形式保証から異種シリコン（GPU・ARM64・RISC-V）、そして最終応用基盤（ゲーム／物理エンジン）までを純粋 `.jots` ＋ 自己ホスト `jotc` 上に段階的に積み上げます。
+## Phase 4：ハードリアルタイム核 → GPU バックエンド → 実用言語完成（単体アーキ） → リアルタイム物理／ゲーム基盤
+マルチアーキ横展開の前に、まずは単体アーキ（x86-64 ＋ GPU）上で **「複雑な科学技術計算と実用アプリケーションを純粋 `.jots` で普通に開発できる」** 言語・標準ライブラリ・OS インターフェースを完成させます。仕様を完全に固めてから Phase 5 でマルチアーキへ展開することで、全バックエンド一斉修正の手戻りをゼロにします。
 
 - **Phase 4.0（完了）**：Stage 1 スケール基盤拡張 — [PHASE_4_1_SPEC.md](PHASE_4_1_SPEC.md) §1
   - Stage 0 `kMaxUnitFunctionSpans` および Stage 1 `stage1/jotc` の関数テーブル・証明書検証器上限を **511 → 2,047 関数**へ拡張（Colab 実測：2,047 関数合成・検証 **61 ms・Peak RSS 1,024 KiB [1.00 MiB]**、単体カーネル **384 KiB**、自己コンパイル **1,152 KiB**）
@@ -106,7 +106,21 @@ C++23 製 Stage 0 処理系から脱却し、**`jot` 自身で書かれた独立
   - ARM64 スタンドアロン `elf-so` / `elf-exe`（ゼロリンカ・ゼロ libc・W^X・0 リロケーション）＋ `JOT-ARM64-CERT/2` 静的 WCET（全 3 RT カーネル認証：`rt_pid` 54,968/60K・`rt_rigid` 1.33M/1.5M・`rt_audio_biquad` 225K/600K）＋ Colab `qemu-aarch64-static` 8.2.2 独立実行検証（5,136 B `arm64_exit42` 正常終了コード `42`）
   - GPU 最適化パス（1-way バンク衝突フリー・ゼロ CUDA SDK）：`64×64×16` レジスタタイル `gpu_gemm_f32`（Colab **Tesla T4 `2048³`: 2,094.9 GF/s [4.43×]**・`1024³`: 1,781.5 GF/s [3.21×] / **RTX 3070 Ti `1024³`: 4,145 GF/s [3.91×]**）、4× コアレス `gpu_reduce_sum_f32`（T4 **287.9 GB/s [90.0% 理論帯域]**・RTX 3070 Ti **556 GB/s [91.4%]**）、クランプ付 SFU `ex2.approx` `gpu_flash_attn_f32`（T4 378.2 GF/s・RTX 3070 Ti 620 GF/s）
   - Windows MSVC / Linux GCC 13.3 両環境で **43/43 スイート・1,139/1,139 レビュー検査全通過（警告 0）**
-- **Phase 4.3（予定）**：マルチアーキテクチャ Stage 1 展開（`stage1/jotc` からの直接 ARM64 NEON / RISC-V RVV 出力＋独立証明書）
-  - x86-64 ＋ GPU の 2 異種バックエンドで固めた共通 IR 層を活かし、Stage 1 のバックエンド分離と ARM64 / RISC-V ネイティブ生成・検証を完結
-- **Phase 4.4（予定）**：リアルタイム・ゲームエンジン基盤（大規模 SoA ECS・決定論的物理シミュレーション・CPU＋GPU 協調フレームパイプライン）
-  - 4.1（ゼロジッター時間契約）＋ 4.2（GPU 合成）＋ 4.3（クロス ISA）を統合した実用ゲーム／物理シミュレーション基盤
+- **Phase 4.3（進行中）**：数値・初等数学 ＆ 言語表現力・`@import` 標準ライブラリ基盤 — [PHASE_4_3_SPEC.md](PHASE_4_3_SPEC.md)
+  - 浮動小数点丸め（`ffloor`/`fceil`/`ftrunc`/`fround`）・上位乗算（`imul.hi_u64`/`i64`）・ビット回転（`bit.rol`/`ror`）・unsigned↔float / SIMD キャスト・`f64` SIMD 拡充（`mask.lt_f64`/`reduce.max`/`v<4,i64|u64>` 加減算）
+  - ネスト構造体フィールド＆固定長配列フィールド（`array<T,K>`）・`@const bytes ... = utf8("...")` 文字列リテラル・ローカル検証済み作業領域（`local.buf<T,N>`）・引数上限引き上げ（`@axiom` 12 引数 / Stage 0・1 `@fn` 12 引数）・Stage 1 パリティ拡充（`enum`/`sdiv.checked`/`srem.checked`/`bit.bswap`・構造体 64 個・`--diag` ソース位置診断）＆ Stage 0 行・列番号付き診断
+  - どの `.jots` からも `@import "lib/..."` で直接利用できる純粋 `.jots` 標準ライブラリ群 `lib/`（`lib/math.jots` [検証済み `sin`/`cos`/`tan`/`atan2`/`exp`/`log`/`log2`/`pow`/`tanh` `f32`/`f64`]、`lib/prng.jots`、`lib/strconv.jots`、`lib/bytes.jots`、`lib/sort.jots`）
+  - 複雑計算・実用アプリ実証：自前回転因子 FFT（`kernels/fft_self_contained_f32.jots`）・RK4 重力 N-body 数値積分（`kernels/ode_rk4_nbody_f64.jots`）・CSV 数値統計 CLI（`examples/cli_csv_stats.jots`）
+- **Phase 4.4（予定）**：実用 OS I/O・動的アリーナ・並行実行 ＆ 封印 Outbound FFI（普通のアプリを純粋 `.jots` で完結）
+  - ストリーミングファイル記述子 I/O（`open`/`read`/`write`/`seek`/`append`/`close`/`stat`/`readdir`/`mkdir`）・`stderr`・環境変数・`sleep`・I/O クォータ解除オプション
+  - `.jots` 内からの安全な動的アリーナ確保／拡張（`cap.arena_alloc` / `grow`、境界・リークゼロ保証維持）
+  - `.jots` 内からのマルチコア並列ディスパッチ（`wave.parallel_for`）・封印 Outbound C-FFI ゲート（`@cap.grant(ffi)`）・TCP/UDP ソケット capability、および実用 CLI / データ処理 / 小型ネットワークツールの実測実証
+- **Phase 4.5（予定）**：リアルタイム・ゲーム／物理エンジン基盤
+  - Phase 4.1（ゼロジッター時間契約・静的 WCET）＋ 4.2/4.2.5（GPU 合成）＋ 4.3/4.4（数学・構造体・並列・I/O・封印 FFI）を統合した大規模 SoA ECS・決定論的物理シミュレーション・CPU＋GPU 協調フレームパイプライン
+
+---
+
+## Phase 5：マルチアーキテクチャ完全展開（予定）
+単体アーキ上で言語仕様・標準ライブラリ・OS インターフェースを完全に確定したあと、全バックエンド一斉修正の手戻りゼロでマルチアーキへ展開します。
+- **Phase 5.1（予定）**：Stage 1 `stage1/jotc` バックエンド分離 ＆ ARM64 NEON 直接出力＋独立証明書（脱 C++ クロスコンパイル）
+- **Phase 5.2（予定）**：RISC-V 64（RV64GC + RVV 1.0）ネイティブコード生成・独立 Minimal TCB（＋WCET）・スタンドアロン ELF（`elf-obj`/`elf-so`/`elf-exe`）・独立 `qemu-riscv64-static` 実機実証
