@@ -112,7 +112,7 @@ C++23 製 Stage 0 処理系から脱却し、**`jot` 自身で書かれた独立
   - 純粋 `.jots` `@import "lib/..."` 標準ライブラリ 5 種（`lib/math.jots` [1 ULP `<= 2.22e-16` `sin`/`cos`/`exp`/`log`/`atan2`/`tan`/`pow`/`tanh`]、`lib/prng.jots`、`lib/strconv.jots`、`lib/bytes.jots`、`lib/sort.jots`）
   - Colab AMD EPYC 7B12 実測（すべて Stage 1 `jotc3` 生成）：自前回転因子 FFT 4096 **372.8 µs（GCC 13 `-O3` の 98%・`1.09e-7`）**・8 体 RK4 N-body **133.3 µs（`dE/E = 1.15e-16` = 0.5 ULP）**・8,000 行 CSV 統計 CLI **3.15 ms（Python 比 13.3×・30 KB zero-libc・全桁一致）**・ビルド **11–15 ms / Peak RSS 640 KiB（GCC 比 72.8× 省メモリ）**
   - Windows MSVC / Linux GCC 13.3 両環境で **44/44 スイート・1,249/1,249 レビュー検査全通過（警告 0）**、Stage 1 不動点 `155619df…0f24` クロス OS バイト完全一致
-- **Phase 4.4（予定）**：実用 OS I/O・動的アリーナ・並行実行 ＆ 封印 Outbound FFI（普通のアプリを純粋 `.jots` で完結）
+- **Phase 4.4（進行中）**：実用 OS I/O・動的アリーナ・並行実行 ＆ 封印 Outbound FFI（普通のアプリを純粋 `.jots` で完結）— [PHASE_4_4_SPEC.md](PHASE_4_4_SPEC.md)
   - ストリーミングファイル記述子 I/O（`open`/`read`/`write`/`seek`/`append`/`close`/`stat`/`readdir`/`mkdir`）・`stderr`・環境変数・`sleep`・I/O クォータ解除オプション
   - `.jots` 内からの安全な動的アリーナ確保／拡張（`cap.arena_alloc` / `grow`、境界・リークゼロ保証維持）
   - `.jots` 内からのマルチコア並列ディスパッチ（`wave.parallel_for`）・封印 Outbound C-FFI ゲート（`@cap.grant(ffi)`）・TCP/UDP ソケット capability、および実用 CLI / データ処理 / 小型ネットワークツールの実測実証
