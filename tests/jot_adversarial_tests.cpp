@@ -1,4 +1,4 @@
-// Milestone 0.1.1 through Phase 4.2.5, Win64 and SysV / AVX2. Mutated machine code is for static checks only.
+// Milestone 0.1.1 through Phase 4.3, Win64 and SysV / AVX2. Mutated machine code is for static checks only.
 #include "jot_realtime.hpp"
 #include "jot_cuda_runtime.hpp"
 #include "jot_aot_emit.hpp"
@@ -3139,7 +3139,7 @@ void review_workspace_gate(const GemmFixture& g, Expect expect) {
 // Linux: fork + execv of bin/jot (no shell). `command` keeps the Windows spelling ("jot.exe view ...");
 // its first word names the program and the rest are space-separated arguments (no quoting is used).
 std::pair<DWORD, std::string> review_cli_json(const fs::path& dir, std::wstring command,
-        const fs::path& exe = fs::absolute(fs::path(__FILE__).parent_path().parent_path() / "bin" / "jot")) {
+        const fs::path& exe = fs::absolute(fs::path(__FILE__).parent_path().parent_path() / "bin" / "jot"), bool capture_error = false) {
     const auto path = dir / "result.json";
     std::vector<std::string> args{exe.string()};
     std::string word;
@@ -3162,7 +3162,8 @@ std::pair<DWORD, std::string> review_cli_json(const fs::path& dir, std::wstring 
     if (pid == 0) {  // child: async-signal-safe calls only
         const int o = open(out.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
         const int sink = open("/dev/null", O_RDWR);
-        if (o < 0 || sink < 0 || chdir(cwd.c_str()) != 0 || dup2(sink, 0) < 0 || dup2(o, 1) < 0 || dup2(sink, 2) < 0) _exit(127);
+        if (o < 0 || sink < 0 || chdir(cwd.c_str()) != 0 || dup2(sink, 0) < 0 ||
+            dup2(capture_error ? sink : o, 1) < 0 || dup2(capture_error ? o : sink, 2) < 0) _exit(127);
         execv(argv[0], argv.data());
         _exit(127);
     }
@@ -3178,7 +3179,7 @@ std::pair<DWORD, std::string> review_cli_json(const fs::path& dir, std::wstring 
 }
 #else
 std::pair<DWORD, std::string> review_cli_json(const fs::path& dir, std::wstring command,
-        const fs::path& exe = fs::path(__FILE__).parent_path().parent_path() / "bin" / "jot.exe") {
+        const fs::path& exe = fs::path(__FILE__).parent_path().parent_path() / "bin" / "jot.exe", bool capture_error = false) {
     const auto path = dir / "result.json";
     SECURITY_ATTRIBUTES sa{sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE};
     HANDLE output = CreateFileW(path.c_str(), GENERIC_WRITE, 0, &sa, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -3188,8 +3189,9 @@ std::pair<DWORD, std::string> review_cli_json(const fs::path& dir, std::wstring 
     STARTUPINFOW si{};
     si.cb = sizeof(si);
     si.dwFlags = STARTF_USESTDHANDLES;
-    si.hStdInput = si.hStdError = sink;
-    si.hStdOutput = output;
+    si.hStdInput = sink;
+    si.hStdError = capture_error ? output : sink;
+    si.hStdOutput = capture_error ? sink : output;
     PROCESS_INFORMATION pi{};
     const BOOL started = sink != INVALID_HANDLE_VALUE &&
         CreateProcessW(exe.c_str(), command.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, dir.c_str(), &si, &pi);
@@ -12702,6 +12704,1072 @@ void review_phase_4_2_5(Expect expect) {
     phase425::exponentials(expect);
 }
 
+// 44. Compile the same source twice. Load only successful, certified native builds.
+// All fixtures live in the private bootstrap tree (including the import hierarchy).
+namespace phase43 {
+using s4::U;
+using s4::change;
+using s1::put;
+using Status = std::pair<DWORD, std::string>;
+
+Status cli(const fs::path& dir, const std::string& args) {
+    return review_cli_json(dir, L"jot.exe " + std::wstring(args.begin(), args.end()));
+}
+
+std::string program(std::string params, std::string names, std::string regs, std::string body,
+                    std::string req, std::string decl = {}, std::string ret = "u64", int width = 1) {
+    return std::format(R"(@module test43
+@unit qa43
+@cap.grant(none)
+{}@axiom spec({}) -> {} {{
+  fp.mode(strict_ieee, ftz_daz=off)
+  axiom.grounding(dim: V -> scalar)
+  {}
+}}
+@topology topo({}) {{
+  core.pin(pcore, efficiency_class > 0)
+}}
+@wave pipe<W={}>({}) verifies_algebraic(spec) {{
+  {}
+}}
+@silicon[x86_64.avx2_golden_cove] lowers(pipe<W={}>) verifies_hybrid(spec) {{
+  abi.reg_graph in({}, ctx=>r9) out(result=>{}) clobber(rax, rcx, rdx, r8, r9, r10, r11, ymm0..ymm5) save(rbx, rsi, rdi, r12, r13, r14, r15, ymm6..ymm15) preserve(win64_nonvolatile)
+  abi.spill_frame(auto, max_scratch=512)
+  abi.call_graph(max_depth=8, max_stack_bytes=4096, acyclic=true)
+  code.dsb_align(64)
+  uop.lower(wave_ssa)
+  proof.hazard_free(no_syscall, no_rowhammer, no_evex, no_indirect_branch, vzeroupper_before_ret, wx_cfi)
+}}
+)",decl,params,ret,req,names,width,names,body,width,regs,ret.starts_with("f") ? "xmm0" : "rax");
+}
+
+const std::string scalar_req = "req proof.align(V, 1)\n  req proof.size(N <= u64_max / 32)\n  ensures writes(V)";
+const std::string touch = R"(wave.for %i = 0 to N step 1 {
+    proof.terminates(steps = N)
+    proof.affine_bounds(%i < N)
+    %byte:u8 = load.scalar<u8>(V, %i)
+    %flip:u8 = bit.xor(%byte, 1)
+    store.scalar(V, %i, %flip)
+  }
+  )";
+
+std::string scalar(std::string t, std::string r, std::string expr, std::string decl = {}) {
+    return program("N:u64, V:region_mut<u8,N>, x:"+t+", y:"+t, "N, V, x, y", "N=>rcx, V=>rdx",
+                   touch+"%r:"+r+" = "+expr+"\n  wave.return(%r)",scalar_req,decl,r);
+}
+
+void native(const fs::path& dir, std::string input, std::string unit,
+            const std::function<void(const Library25&,const Library25&,const std::string&)>& test) {
+    const std::string zero = std::string("zero43")+s4::suffix, one = std::string("one43")+s4::suffix;
+    fs::remove(dir/zero);
+    const auto [rc,log] = cli(dir,"build --no-cache "+input+" --format "+s4::format+" -o "+zero);
+    check(!rc && log.contains("JOT-CERT/6 VERIFIED") && log.contains("JOT-HYBRID/8 VERIFIED"),unit+" "+log);
+    s3::build(dir,input,one,s4::format);
+    const Library25 a(dir/zero), b(dir/one);
+    const std::string sym = "jot_"+unit;
+    check(!std::memcmp(a.symbol<const void*>(sym+"_ir_root"),b.symbol<const void*>(sym+"_ir_root"),32),
+          "4.3 different IR roots for "+unit);
+    test(a,b,sym);
+}
+
+template<class F>
+void both(const fs::path& dir, const std::string& source, auto test) {
+    put(dir/"qa43.jots",source);
+    native(dir,"qa43.jots","qa43",[&](const Library25& a, const Library25& b, const auto& sym) {
+        test(a.symbol<F>(sym),b.symbol<F>(sym));
+    });
+}
+
+template<class T> std::string type() {
+    return std::string(std::is_floating_point_v<T> ? "f" : std::is_signed_v<T> ? "i" : "u")+std::to_string(sizeof(T)*8);
+}
+
+template<class T, class R = T>
+void operation(const fs::path& dir, std::string expr, std::vector<T> xs, std::vector<T> ys, auto oracle) {
+    using Out = std::conditional_t<std::is_same_v<R,float>,uint32_t,R>;
+    using F = Out (*)(U,uint8_t*,T,T);
+    auto src = scalar(type<T>(),type<R>(),expr);
+    if constexpr (std::is_same_v<R,float>) {
+        src = change(change(src," -> f32 {"," -> u32 {"),"result=>xmm0","result=>rax");
+        src = change(src,"wave.return(%r)","%bits:u32 = cast.bitcast_f32_to_u32(%r)\n  wave.return(%bits)");
+    }
+    both<F>(dir,src,[&](F a,F b) {
+        uint8_t v = 42;
+        for (T x : xs) for (T y : ys) {
+            const R want = oracle(x,y), l = std::bit_cast<R>(a(1,&v,x,y)), r = std::bit_cast<R>(b(1,&v,x,y));
+            check(!std::memcmp(&l,&r,sizeof(R)) && !std::memcmp(&l,&want,sizeof(R)),
+                  std::format("{} {} x={} y={} expected {}, got {} / {}",type<T>(),expr,x,y,want,l,r));
+        }
+    });
+}
+
+template<class T> T rounded(int op, T x) {
+    if (std::isnan(x)) {
+        using B = std::conditional_t<sizeof(T)==4,uint32_t,U>;
+        return std::bit_cast<T>(std::bit_cast<B>(x) | (B(1) << (std::numeric_limits<T>::digits-2)));
+    }
+    return op==0 ? std::floor(x) : op==1 ? std::ceil(x) : op==2 ? std::trunc(x) : std::nearbyint(x);
+}
+
+template<class T> std::vector<T> edges() {
+    const T inf = std::numeric_limits<T>::infinity();
+    return {T(-0.),T(0.),T(-.3),T(.3),T(-.5),T(.5),T(1.5),T(2.5),T(-1.5),T(-2.5),T(0x1p52),T(-0x1p52),
+            inf,-inf,std::numeric_limits<T>::signaling_NaN(),std::numeric_limits<T>::quiet_NaN()};
+}
+
+template<class T> void rounding(const fs::path& dir) {
+    int op = 0;
+    for (std::string name : {"ffloor","fceil","ftrunc","fround"}) {
+        operation<T>(dir,name+"(x)",edges<T>(),{0},[&](T x,T) { return rounded(op,x); });
+        ++op;
+    }
+}
+
+template<class T> void swap_bytes(const fs::path& dir) {
+    operation<T>(dir,"bit.bswap(x)",{T(0),T(-1),T(0xf1debc9785642301ULL & U(std::numeric_limits<std::make_unsigned_t<T>>::max())),T(0x0180)},{0},[](T x,T) { return std::byteswap(x); });
+}
+
+template<class T> void rotate(const fs::path& dir) {
+    const T w = sizeof(T)*8;
+    for (bool left : {true,false})
+        operation<T>(dir,left ? "bit.rol(x, y)" : "bit.ror(x, y)",{T(0x87654321fedcba09ULL & U(std::numeric_limits<std::make_unsigned_t<T>>::max())),1,T(-1)},
+                     {0,1,T(w-1),w,T(w+5)},[&](T x,T y) { return left ? std::rotl(x,int(y)) : std::rotr(x,int(y)); });
+}
+
+template<class T> void division(const fs::path& dir) {
+    constexpr T low = std::numeric_limits<T>::min();
+    for (bool rem : {false,true})
+        operation<T>(dir,rem ? "srem.checked(x, y, 37)" : "sdiv.checked(x, y, 37)",{low,-19,0,21},{0,-1,3,-4},
+            [&](T x,T y) { return !y || (x==low && y==-1) ? T(37) : rem ? x%y : x/y; });
+}
+
+template<class T,class R> void conversions(const fs::path& dir) {
+    const std::vector<T> xs{0,1,T(-1),T(-2),T(1)<<(sizeof(T)*8-1),T(0x8000008000000001ULL & U(std::numeric_limits<std::make_unsigned_t<T>>::max())),T(0x8000000000000401ULL & U(std::numeric_limits<std::make_unsigned_t<T>>::max()))};
+    operation<T,R>(dir,"cast."+type<T>()+"_to_"+type<R>()+"(x)",xs,{0},[](T x,T) { return R(x); });
+    if constexpr (sizeof(T)==sizeof(R)) {
+        auto values = edges<R>();
+        const R hi = std::ldexp(R(1),sizeof(T)*8);
+        for (R v : {hi/2,std::nextafter(hi,R(0)),hi,hi*2,R(42.875)}) values.push_back(v);
+        operation<R,T>(dir,"cast."+type<R>()+"_to_"+type<T>()+"_trunc(x)",values,{0},[&](R x,R) {
+            return !(x>0) ? T(0) : x>=hi ? T(-1) : T(x);
+        });
+        operation<R,T>(dir,"cast.bitcast_"+type<R>()+"_to_"+type<T>()+"(x)",values,{0},[](R x,R) { return std::bit_cast<T>(x); });
+        operation<T,R>(dir,"cast.bitcast_"+type<T>()+"_to_"+type<R>()+"(x)",xs,{0},[](T x,T) { return std::bit_cast<R>(x); });
+    }
+}
+
+// Schoolbook 32-bit limbs, including the carry out of the two cross products.
+U high(U x,U y) {
+    const U a = x>>32, b = uint32_t(x), c = y>>32, d = uint32_t(y);
+    const U mid = a*d+((b*d)>>32);
+    return a*c+(mid>>32)+((b*c+uint32_t(mid))>>32);
+}
+
+void numbers(const fs::path& dir) {
+    rounding<float>(dir);
+    rounding<double>(dir);
+    const std::vector<U> v{0,1,2,U(-1),U(-7),U(1)<<63,0xdeadbeefcafe1234ULL};
+    operation<U>(dir,"imul.hi_u64(x, y)",v,v,high);
+    const std::vector<int64_t> sv(v.begin(),v.end());
+    operation<int64_t>(dir,"imul.hi_i64(x, y)",sv,sv,[](int64_t x,int64_t y) {
+        return int64_t(high(U(x),U(y))-(x<0 ? U(y) : 0)-(y<0 ? U(x) : 0));
+    });
+    rotate<uint32_t>(dir);
+    rotate<U>(dir);
+    swap_bytes<uint16_t>(dir);
+    swap_bytes<uint32_t>(dir);
+    swap_bytes<U>(dir);
+    swap_bytes<int16_t>(dir);
+    swap_bytes<int32_t>(dir);
+    swap_bytes<int64_t>(dir);
+    conversions<U,double>(dir);
+    conversions<U,float>(dir);
+    conversions<uint32_t,float>(dir);
+    conversions<uint32_t,double>(dir);
+    division<int32_t>(dir);
+    division<int64_t>(dir);
+}
+
+
+template<class T,class R=T>
+std::string vector_source(std::string code) {
+    constexpr int w = 32/sizeof(T);
+    std::string fallback = "%z:"+type<R>()+" = ";
+    if constexpr (std::is_same_v<T,R>) fallback += (std::is_floating_point_v<T> ? "fneg(%v)" : "iadd(%v, %v)");
+    else fallback += std::is_same_v<T,float> ? "cast.f32_to_i32_trunc(%v)" : "cast.i32_to_f32(%v)";
+    return program("N:u64, V:region<"+type<T>()+",N>, B:region_mut<"+type<R>()+",N>",
+        "N, V, B","N=>rcx, V=>rdx, B=>r8",std::format(R"(wave.for %j = 0 to N step 1 {{
+    proof.terminates(steps = N)
+    proof.affine_bounds(%j < N)
+    %v:{2} = load.scalar<{2}>(V, %j)
+    {3}
+    store.scalar(B, %j, %z)
+  }}
+  %end:u64 = idx.align_down(N, {0})
+  wave.for %i = 0 to %end step {0} {{
+    proof.terminates(steps = N / {0})
+    proof.affine_bounds(%i + {1} < N)
+    %a:v<{0},{2}> = load.vec<{0}>(V, %i, align=32)
+    {4}
+    store.vec<{0}>(B, %i, %b, align=32)
+  }}
+  wave.return(N))",w,w-1,type<T>(),fallback,code),
+        "req proof.align(V, 32)\n  req proof.align(B, 32)\n  req region.disjoint(V, B)\n  req proof.size(N <= u64_max / 32)\n  ensures writes(B)",{},"u64",w);
+}
+
+template<class T,class R=T>
+bool lanes(const fs::path& dir, std::string code, const std::vector<T>& xs, auto oracle, bool stage1) {
+    using F = U (*)(U,const T*,R*);
+    put(dir/"qa43.jots",vector_source<T,R>(code));
+    const auto output = std::string("vec43")+s4::suffix;
+    fs::remove(dir/output);
+    const auto [rc,line] = stage1 ? s1::child(dir/s3::compiler,{"qa43.jots",output,s4::format}) :
+        cli(dir,"build qa43.jots --no-cache --format "+std::string(s4::format)+" -o "+output);
+    if (rc) return false;
+    const Library25 lib(dir/output);
+    alignas(32) T in[32]{};
+    alignas(32) R x[32]{};
+    std::ranges::copy(xs,in);
+    if (lib.symbol<F>("jot_qa43")(xs.size(),in,x)!=xs.size()) return false;
+    for (size_t i=0;i<xs.size();++i) {
+        const R want = oracle(in[i],i);
+        if (std::memcmp(&want,x+i,sizeof(R))) return false;
+    }
+    return true;
+}
+
+template<class T> void vector_round(const fs::path& dir, bool stage1, auto expect) {
+    int op = 0;
+    for (std::string name : {"ffloor","fceil","ftrunc","fround"}) {
+        const auto code = std::format("%b:v<{},{}> = {}(%a)",32/sizeof(T),type<T>(),name);
+        expect(lanes<T>(dir,code,edges<T>(),[&](T x,size_t) { return rounded(op,x); },stage1),
+               ("4.3 SIMD "+type<T>()+" "+name).c_str());
+        ++op;
+    }
+}
+
+template<class T> void qwords(const fs::path& dir,bool stage1,auto expect) {
+    const std::vector<T> xs{T(1),T(-1),T(0),T(INT64_MIN),T(INT64_MAX),T(3),T(-3),T(9)};
+    for (std::string op : {"iadd","isub"}) {
+        const auto code = std::format("%two:v<4,{0}> = iadd(%a, %a)\n    %b:v<4,{0}> = {1}(%two, %a)",type<T>(),op);
+        expect(lanes<T>(dir,code,xs,[&](T x,size_t) { return T(U(x)*(op=="iadd" ? 3 : 1)); },stage1),
+               ("4.3 SIMD "+type<T>()+" "+op).c_str());
+    }
+}
+
+void vectors(const fs::path& dir,bool stage1,auto expect) {
+
+    qwords<U>(dir,stage1,expect);
+    qwords<int64_t>(dir,stage1,expect);
+    expect(lanes<int32_t,float>(dir,"%b:v<8,f32> = cast.v8i32_to_v8f32(%a)",{INT32_MIN,INT32_MAX,16777217,-7,0,42,123,-99},
+                         [](int32_t x,size_t) { return float(x); },stage1),"4.3 SIMD i32 to f32");
+    expect(lanes<float,int32_t>(dir,"%b:v<8,i32> = cast.v8f32_to_v8i32_trunc(%a)",edges<float>(),[](float x,size_t) {
+        return x>=-0x1p31f && x<0x1p31f ? int32_t(x) : INT32_MIN;
+    },stage1),"4.3 SIMD f32 to i32");
+    const auto code = R"(%c:f64 = const.f64(1.0)
+    %neg:v<4,f64> = splat<4,f64>(%c)
+    %m:mask<4> = mask.lt_f64(%a, %neg)
+    %b:v<4,f64> = select.vec(%m, %neg, %a))";
+    expect(lanes<double>(dir,code,edges<double>(),[](double x,size_t) { return x < 1 ? 1. : x; },stage1),"4.3 SIMD f64 mask and select");
+    expect(lanes<double>(dir,"%max:f64 = reduce.max(%a)\n    %b:v<4,f64> = splat<4,f64>(%max)",
+        {-12,-9,-1,-3,7,2,5,6},[](double,size_t i) { return i<4 ? -1. : 7.; },stage1),"4.3 SIMD f64 reduce.max");
+}
+
+
+const std::string layout43 = R"(@type struct Inner {
+  field pos:array<f64,3> @offset(0)
+  layout size=24 align=8
+}
+@type struct Row {
+  field dst:f64 @offset(8)
+  field data:Inner @offset(24)
+  layout size=64 align=8
+}
+)";
+
+std::string rows(std::string body, std::string decl = layout43) {
+    return program("N:u64, V:region_mut<Row,N>","N, V","N=>rcx, V=>rdx",
+        R"(wave.for %i = 0 to N step 1 {
+    proof.terminates(steps = N)
+    proof.affine_bounds(%i < N)
+    )"+body+R"(
+  }
+  wave.return(N))","req proof.align(V, 8)\n  req proof.size(N <= u64_max / 1024)\n  ensures writes(V)",decl);
+}
+
+const std::string copy_fields = R"(%x:f64 = struct.load_elem(V, %i, data.pos, 2)
+    struct.store_field(V, %i, dst, %x)
+    struct.store_elem(V, %i, data.pos, 0, %x)
+    struct.store_elem(V, %i, data.pos, 1, %x)
+    struct.store_elem(V, %i, data.pos, 2, %x))";
+
+const std::string indexed = R"(wave.for %k = 0 to 3 step 1 {
+      proof.terminates(steps = 3)
+      proof.affine_bounds(%k < 3)
+      %x:f64 = struct.load_elem(V, %i, data.pos, %k)
+      %y:f64 = struct.load_field(V, %i, dst)
+      struct.store_field(V, %i, dst, %x)
+      struct.store_elem(V, %i, data.pos, %k, %y)
+    })";
+
+void fields(const fs::path& dir,std::string body,bool dynamic) {
+    using F = U (*)(U,double*);
+    both<F>(dir,rows(body),[&](F a,F b) {
+        std::array<double,32> orig{};
+        std::iota(orig.begin(),orig.end(),1.);
+        auto x = orig, y = orig, want = orig;
+        for (size_t i=0;i<4;++i) {
+            auto p = want.data()+8*i;
+            if (dynamic) {
+                for (int j=3;j<=5;++j) std::swap(p[1],p[j]);
+            }
+            else p[1] = p[3] = p[4] = p[5];
+        }
+        check(a(4,x.data())==4 && b(4,y.data())==4 && x==want && y==want,"4.3 nested fields and padding");
+    });
+}
+
+std::string local(int n,std::string body,std::string decl = {}) {
+    return program("N:u64, V:region_mut<u8,N>","N, V","N=>rcx, V=>rdx",touch+
+        std::format("%s:local_mut<u64, {0}> = local.buf<u64, {0}>()\n  ",n)+body,scalar_req,decl);
+}
+
+const std::string bump = R"(@fn bump(S:region_mut<u64, 256>) -> u64 {
+  proof.stack_bound(256)
+  %a:u64 = load.scalar<u64>(S, 255)
+  %b:u64 = iadd(%a, 17)
+  store.scalar(S, 255, %b)
+  wave.return(%a)
+}
+)";
+const std::string local_body = R"(%a:u64 = call.direct(bump, %s)
+  %b:u64 = load.scalar<u64>(%s, 255)
+  %c:u64 = iadd(%a, %b)
+  wave.return(%c))";
+
+void run_local(const fs::path& dir) {
+    using F = U (*)(U,uint8_t*);
+    both<F>(dir,local(256,local_body,bump),[](F a,F b) {
+        uint8_t v = 0;
+        for (int i=0;i<5;++i) check(a(1,&v)==17 && b(1,&v)==17 && !v,"4.3 local zero-init and @fn writes");
+    });
+}
+
+std::string enum_unit() {
+    return program("N:u64, V:region_mut<Item,N>, x:u64","N, V, x","N=>rcx, V=>rdx, x=>r8",
+        R"(%z:u64 = const.u64(0)
+  wave.for %i = 0 to N step 1 iter(%s = %z) -> (%out) {
+    proof.terminates(steps = N)
+    proof.affine_bounds(%i < N)
+    enum.store(V, %i, Some, x)
+    %t:u8 = enum.tag(V, %i)
+    %p:u64 = enum.payload(V, %i, Some, val)
+    %u:u64 = cast.zext<u64>(%t)
+    %v:u64 = iadd(%p, %u)
+    %sum:u64 = iadd(%s, %v)
+    wave.yield(%sum)
+  }
+  wave.return(%out))","req proof.align(V, 8)\n  req proof.size(N <= u64_max / 16)\n  ensures writes(V)",
+        R"(@type enum Item {
+  tag_type u8
+  variant Some(val:u64) @tag(37)
+  variant Empty @tag(0)
+  layout tag_offset=0 payload_offset=8 size=16 align=8
+}
+)");
+}
+
+void enums(const fs::path& dir) {
+    // Exercise the Stage 0 machine certificate independently of the hybrid
+    // interpreter (its enum coverage is checked separately in review mode).
+    const auto ir = parse(enum_unit());
+    const auto v = verify_ir(ir);
+    check(v.ok,"4.3 enum IR");
+    const auto obj = require(compile_unit(ir));
+    const auto cert = certify_unit(ir,obj.code);
+    check(cert.verified && certificate_intact(cert),"4.3 enum certificate");
+    const auto exe = require(ExecutableUnit::load(obj.code,cert,obj.abi,v.contract.min_align));
+    put(dir/"enum43.jots",enum_unit());
+    const std::string lib = std::string("enum43")+s4::suffix;
+    s3::build(dir,"enum43.jots",lib,s4::format);
+    const Library25 dll(dir/lib);
+    const s4::Kernel k{dll,"jot_qa43",exe};
+    U x[4]{~U(0),0,~U(0),0},y[4]{~U(0),0,~U(0),0};
+    check(k.reference({2,s4::ptr_bits(x),123})==320 && k.call<U>(U(2),y,U(123))==320 &&
+          !std::memcmp(x,y,sizeof(x)) && x[0]==~U(218) && x[1]==123 && x[2]==x[0] && x[3]==123,
+          "4.3 enum round trip preserves padding");
+}
+
+std::string many(int count,int arity) {
+    std::string params = "N:u64, V:region_mut<u8,N>", names = "N, V", formal, actual, sum;
+    for (int i=2;i<count;++i) {
+        names += std::format(", p{}",i);
+        params += std::format(", p{}:u64",i);
+    }
+    for (int i=0;i<arity;++i) {
+        formal += std::format("{}a{}:u64",i ? ", " : "",i);
+        actual += i<2 || i>=count ? std::format(", {}",i+1) : std::format(", p{}",i);
+        if (i) sum += std::format("  %m{}:u64 = imul({}, 17)\n  %s{}:u64 = iadd(%m{}, a{})\n",i,
+                                  i==1 ? "a0" : "%s"+std::to_string(i-1),i,i,i);
+    }
+    const std::string decl = "@fn all("+formal+") -> u64 {\n  proof.stack_bound(512)\n"+sum+
+                             std::format("  wave.return(%s{})\n}}\n",arity-1);
+    return program(params,names,"N=>rcx, V=>rdx, p2=>r8",touch+"%r:u64 = call.direct(all"+actual+")\n  wave.return(%r)",scalar_req,decl);
+}
+
+void arguments(const fs::path& dir) {
+    using F = U (*)(U,uint8_t*,U,U,U,U,U,U,U,U,U,U);
+    both<F>(dir,many(12,12),[](F a,F b) {
+        uint8_t v = 0;
+        U want = 0;
+        for (U i=1;i<=12;++i) want = want*17+i;
+        for (auto f : {a,b}) check(f(1,&v,3,4,5,6,7,8,9,10,11,12)==want,"4.3 twelve arguments preserve order");
+    });
+}
+
+
+template<class T>
+void math_grid(const fs::path& dir,auto expect) {
+    const std::string t = type<T>();
+    const std::array<std::string,10> names{"sin","cos","tan","atan","atan2","exp","log","log2","pow","tanh"};
+    std::string code = touch;
+    for (size_t i=0;i<names.size();++i)
+        code += std::format("%r{0}:{1} = call.direct(math_{2}_{1}, x{3})\n  store.scalar(B, {0}, %r{0})\n  ",
+                            i,t,names[i],i==4 || i==8 ? ", y" : "");
+    const auto src = "@import \"lib/math.jots\"\n"+program(
+        "N:u64, V:region_mut<u8,N>, B:region_mut<"+t+",10>, x:"+t+", y:"+t,
+        "N, V, B, x, y","N=>rcx, V=>rdx, B=>r8",code+"wave.return(N)",
+        scalar_req+"\n  req proof.align(B, "+std::to_string(sizeof(T))+")\n  req region.disjoint(V, B)\n  ensures writes(B)");
+    using F = U (*)(U,uint8_t*,T*,T,T);
+    both<F>(dir,src,[&](F a,F b) {
+        std::array<double,10> worst{};
+        const auto run = [&](T x,T y,bool normal) {
+            T l[10]{}, r[10]{};
+            uint8_t v = 0;
+            check(a(1,&v,l,x,y)==1 && b(1,&v,r,x,y)==1 && !std::memcmp(l,r,sizeof(l)),"4.3 math stage parity "+t);
+            if (!normal) return;
+            const double d = double(x), e = double(y);
+            const double ref[]{std::sin(d),std::cos(d),std::tan(d),std::atan(d),std::atan2(d,e),std::exp(d),
+                               std::log(d),std::log2(d),std::pow(d,e),std::tanh(d)};
+            for (size_t i=0;i<10;++i) {
+                if ((i<=2 && std::abs(d)>1e6) || (i==5 && std::abs(d)>700) || (i==8 && d<=0) ||
+                    !std::isnormal(T(ref[i])) || !std::isfinite(ref[i])) continue;
+                const double err = std::abs((double(l[i])-ref[i])/ref[i]);
+                if (!std::isfinite(err) || err>worst[i]) worst[i] = std::isfinite(err) ? err : 1.;
+            }
+        };
+        for (int i=-128;i<=128;++i) {
+            const T x = T(i)/T(16);
+            for (T y : {T(-3),T(2)}) run(x,y,true);
+        }
+        for (double d : {-1e6,-700.,-45.,.01,45.,700.,1e6,1e-300,1e300}) if (std::isnormal(T(d))) run(T(d),T(1),true);
+        for (T x : edges<T>()) run(x,T(-1),false);
+        for (T x : {std::numeric_limits<T>::max(),-std::numeric_limits<T>::max(),std::numeric_limits<T>::denorm_min()})
+            run(x,T(2),false);
+        for (size_t i=0;i<10;++i)
+            expect(worst[i]<=(sizeof(T)==4 ? 1e-6 : 1e-12),std::format("4.3 math_{}_{} relative error {:.4g}",names[i],t,worst[i]).c_str());
+    });
+}
+
+
+void randoms(const fs::path& dir) {
+    auto src = "@import \"lib/prng.jots\"\n"+program("N:u64, V:region_mut<u8,N>, B:region_mut<u64,4>, seed:u64",
+        "N, V, B, seed","N=>rcx, V=>rdx, B=>r8",touch+R"(%s:local_mut<u64, 4> = local.buf<u64, 4>()
+  %r:u64 = call.direct(xoshiro256ss_seed, %s, seed)
+  %a:u64 = call.direct(xoshiro256ss_next_u64, %s)
+  %b:f64 = call.direct(xoshiro256ss_uniform_f64, %s)
+  %c:f32 = call.direct(xoshiro256ss_uniform_f32, %s)
+  %d:f64 = call.direct(xoshiro256ss_normal_f64, %s)
+  %bb:u64 = cast.bitcast_f64_to_u64(%b)
+  %cc:u32 = cast.bitcast_f32_to_u32(%c)
+  %ccc:u64 = cast.zext<u64>(%cc)
+  %dd:u64 = cast.bitcast_f64_to_u64(%d)
+  store.scalar(B, 0, %a)
+  store.scalar(B, 1, %bb)
+  store.scalar(B, 2, %ccc)
+  store.scalar(B, 3, %dd)
+  %q:local_mut<u64, 1> = local.buf<u64, 1>()
+  store.scalar(%q, 0, seed)
+  %m:u64 = call.direct(splitmix64_next, %q)
+  wave.return(%m))",scalar_req+"\n  req proof.align(B, 8)\n  req region.disjoint(V, B)\n  ensures writes(B)");
+    using F = U (*)(U,uint8_t*,U*,U);
+    both<F>(dir,src,[](F a,F b) {
+        for (U seed : {U(0),U(17),U(-1),U(1)<<63}) {
+            U s[4],l[4]{},r[4]{}, state = seed;
+            for (U& q : s) {
+                U z = (state += 0x9e3779b97f4a7c15ULL);
+                z = (z^(z>>30))*0xbf58476d1ce4e5b9ULL;
+                z = (z^(z>>27))*0x94d049bb133111ebULL;
+                q = z^(z>>31);
+            }
+            auto next = [&] {
+                const U out = std::rotl(s[1]*5,7)*9, t = s[1]<<17;
+                s[2] ^= s[0]; s[3] ^= s[1]; s[1] ^= s[2]; s[0] ^= s[3];
+                s[2] ^= t; s[3] = std::rotl(s[3],45);
+                return out;
+            };
+            uint8_t v = 0;
+            check(a(1,&v,l,seed)==s[0] && b(1,&v,r,seed)==s[0] && !std::memcmp(l,r,sizeof(l)),"4.3 splitmix and PRNG parity");
+            check(l[0]==next() && std::bit_cast<double>(l[1])==double(next()>>11)*0x1p-53 &&
+                  std::bit_cast<float>(uint32_t(l[2]))==float(next()>>40)*0x1p-24f,"4.3 xoshiro256** and uniforms");
+            const double radius = std::sqrt(-2*std::log(1-double(next()>>11)*0x1p-53));
+            const double normal = radius*std::cos(2*std::numbers::pi*double(next()>>11)*0x1p-53);
+            check(std::abs(std::bit_cast<double>(l[3])-normal)<1e-12,"4.3 Box-Muller");
+        }
+    });
+}
+
+
+void strings(const fs::path& dir) {
+    using Parse = U (*)(U,const char*,U*);
+    const std::string req = "req proof.align(V, 1)\n  req proof.align(B, 8)\n  req region.disjoint(V, B)\n"
+                            "  req proof.size(N <= 4096)\n  ensures writes(B)";
+    const std::string loop = R"(wave.for %i = 0 to N step 1 {
+    proof.terminates(steps = N)
+    proof.affine_bounds(%i < N)
+    %v:u8 = load.scalar<u8>(V, %i)
+  }
+  )";
+    const std::string imp = "@import \"lib/strconv.jots\"\n";
+    for (std::string t : {"u64","i64","f64"}) {
+        auto src = imp+program("N:u64, V:region<u8,N>, B:region_mut<u64,2>","N, V, B","N=>rcx, V=>rdx, B=>r8",
+            loop+"%r:u64 = call.direct(strconv_parse_"+t+", V, N, 0, B)\n  wave.return(%r)",req);
+        both<Parse>(dir,src,[&](Parse a,Parse b) {
+            auto parse_one = [&](std::string s,U used,U val,U status) {
+                U x[2]{},y[2]{};
+                const U n = a(s.size(),s.data(),x), m = b(s.size(),s.data(),y);
+                check(n==used && m==n && x[1]==status && (!status || !used) && (status || x[0]==val) &&
+                      !std::memcmp(x,y,sizeof(x)),std::format("4.3 parse {} '{}' got {} {} {}",t,s,n,x[0],x[1]));
+            };
+            parse_one("+",0,0,1);
+            parse_one("xyz",0,0,1);
+            if (t=="u64") {
+                parse_one("+18446744073709551615!",21,U(-1),0);
+                parse_one("18446744073709551616",0,0,2);
+                parse_one("-1",0,0,1);
+            } else if (t=="i64") {
+                parse_one("-9223372036854775808",20,U(1)<<63,0);
+                parse_one("9223372036854775808",0,0,2);
+                parse_one("-9223372036854775809",0,0,2);
+            } else {
+                parse_one("-1.25E+2,",8,std::bit_cast<U>(-125.),0);
+                parse_one(".5e-1",5,std::bit_cast<U>(.05),0);
+                parse_one("-0",2,U(1)<<63,0);
+                parse_one("1e+",1,std::bit_cast<U>(1.),0);
+                parse_one("1e400",0,0,2);
+                parse_one("-Inf",4,0xfff0000000000000ULL,0);
+                parse_one("NaN",3,0x7ff8000000000000ULL,0);
+                parse_one(".",0,0,1);
+            }
+        });
+    }
+    using Format = U (*)(U,char*,U,U);
+    for (std::string name : {"u64","i64","hex_u64","f64_fixed"}) {
+        const std::string arg = name=="i64" ? "%val:i64 = cast.trunc<i64>(x)\n  " :
+                                name=="f64_fixed" ? "%val:f64 = cast.bitcast_u64_to_f64(x)\n  " : "";
+        const auto src = imp+program("N:u64, V:region_mut<u8,N>, x:u64, d:u64","N, V, x, d","N=>rcx, V=>rdx, x=>r8",
+            loop+arg+"%r:u64 = call.direct(strconv_fmt_"+name+", V, N, 0, "+(arg.empty() ? "x" : "%val")+
+            (name=="f64_fixed" ? ", d" : "")+")\n  wave.return(%r)",scalar_req);
+        both<Format>(dir,src,[&](Format a,Format b) {
+            auto fmt = [&](U value,U digits,std::string want) {
+                for (auto f : {a,b}) {
+                    std::array<char,64> buf{};
+                    const U n = f(buf.size(),buf.data(),value,digits);
+                    check(n==want.size() && std::string_view(buf.data(),want.size())==want && !buf[want.size()],
+                          "4.3 fmt "+name+" "+want);
+                    buf.fill('!');
+                    check(!f(want.size()-1,buf.data(),value,digits) && std::ranges::all_of(buf,[](char c){return c=='!';}),
+                          "4.3 short buffer "+name);
+                }
+            };
+            if (name=="u64") fmt(U(-1),0,"18446744073709551615");
+            else if (name=="hex_u64") fmt(0xabcdef1234567890ULL,0,"abcdef1234567890");
+            else if (name=="i64") fmt(U(1)<<63,0,"-9223372036854775808");
+            else {
+                for (int d=0;d<=9;++d) fmt(std::bit_cast<U>(-12.75),U(d),d==1 ? "-12.8" : std::format("{:.{}f}",-12.75,d));
+                fmt(std::bit_cast<U>(9.999),2,"10.00");
+                fmt(U(1)<<63,2,"-0.00");
+                fmt(0xfff0000000000000ULL,6,"-inf");
+                fmt(0x7ff8000000000000ULL,6,"nan");
+            }
+        });
+    }
+    using BytesFn = U (*)(U,const char*,U*,char*,const char*);
+    const auto src = "@import \"lib/bytes.jots\"\n"+program(
+        "N:u64, V:region<u8,N>, B:region_mut<u64,6>, D:region_mut<u8,N>, P:region<u8,2>",
+        "N, V, B, D, P","N=>rcx, V=>rdx, B=>r8",loop+R"(%t:local_mut<u64, 2> = local.buf<u64, 2>()
+  %n:u64 = call.direct(bytes_trim_ascii_ws, V, N, %t)
+  %i0:u64 = load.scalar<u64>(%t, 0)
+  %i1:u64 = load.scalar<u64>(%t, 1)
+  %eq:u64 = call.direct(bytes_eq, V, P, N, 2)
+  %fb:u64 = call.direct(bytes_find_byte, V, N, 98, 0)
+  %fs:u64 = call.direct(bytes_find_sub, V, N, P, 2)
+  %ok:u64 = call.direct(bytes_utf8_valid, V, N)
+  %nc:u64 = call.direct(bytes_copy, D, V, N, N)
+  store.scalar(B, 0, %i0)
+  store.scalar(B, 1, %i1)
+  store.scalar(B, 2, %eq)
+  store.scalar(B, 3, %fb)
+  store.scalar(B, 4, %fs)
+  store.scalar(B, 5, %ok)
+  %sum:u64 = iadd(%n, %nc)
+  wave.return(%sum))",req+R"(
+  req proof.align(P, 1)
+  req proof.align(D, 1)
+  req region.disjoint(V, P)
+  req region.disjoint(V, D)
+  req region.disjoint(D, B)
+  req region.disjoint(D, P)
+  req region.disjoint(B, P)
+  ensures writes(D))");
+    both<BytesFn>(dir,src,[](BytesFn a,BytesFn b) {
+        const std::string needle = "ab";
+        for (std::string s : {"ab","  aab\t\r\n","  ","\xf0\x9f\x8c\x8d","\xc0\x80","\xed\xa0\x80","\xf4\x90\x80\x80","\xe2\x82"}) {
+            const auto lo = s.find_first_not_of(" \r\t\n"), hi = s.find_last_not_of(" \r\t\n");
+            const U l = lo==s.npos ? s.size() : lo, r = hi==s.npos ? l : hi+1;
+            for (auto f : {a,b}) {
+                std::string copy(s.size(),'!');
+                std::array<U,6> out{},want{l,r,U(s==needle),s.find('b'),s.find(needle),U(phase35::valid(s))};
+                check(f(s.size(),s.data(),out.data(),copy.data(),needle.data())==r-l+s.size() &&
+                      out==want && copy==s,"4.3 bytes");
+            }
+        }
+    });
+}
+
+void sorts(const fs::path& dir) {
+    using F = U (*)(U,U*,double*,U);
+    const auto src = "@import \"lib/sort.jots\"\n"+program("N:u64, V:region_mut<u64,N>, B:region_mut<f64,N>, k:u64",
+        "N, V, B, k","N=>rcx, V=>rdx, B=>r8",R"(wave.for %i = 0 to N step 1 {
+    proof.terminates(steps = N)
+    proof.affine_bounds(%i < N)
+    %v:u64 = load.scalar<u64>(V, %i)
+  }
+  %a:u64 = call.direct(sort_u64_asc, V, N)
+  %b:u64 = call.direct(sort_f64_asc, B, N)
+  %r:u64 = call.direct(bsearch_u64, V, N, k)
+  wave.return(%r))",R"(req proof.align(V, 8)
+  req proof.align(B, 8)
+  req region.disjoint(V, B)
+  req proof.size(N <= 4096)
+  ensures writes(V, B))");
+    both<F>(dir,src,[](F a,F b) {
+        for (auto f : {a,b}) for (U k : {U(2),U(9)}) {
+            std::array<U,9> v{U(-1),5,2,7,1,U(1)<<63,2,2,0};
+            std::array<double,9> d{0.,std::bit_cast<double>(0x7ff8000000000002ULL),-0.,-1.,3.,
+                std::bit_cast<double>(0xfff8000000000001ULL),-INFINITY,INFINITY,std::bit_cast<double>(0x7ff8000000000001ULL)};
+            auto sorted = d;
+            std::ranges::sort(sorted,{},[](double x) { const U bits = std::bit_cast<U>(x); return bits>>63 ? ~bits : bits^(U(1)<<63); });
+            auto u = v;
+            std::ranges::sort(u);
+            check(f(v.size(),v.data(),d.data(),k)==(k==2 ? 2 : U(-1)) && v==u && !std::memcmp(d.data(),sorted.data(),sizeof(d)),
+                  "4.3 total order, NaN payloads and lower bound");
+        }
+    });
+}
+
+
+void fft(const fs::path& dir) {
+    const std::string name = "fft_self_contained_f32";
+    native(dir,"kernels/"+name+".jots",name,[](const Library25& a,const Library25& b,const auto& sym) {
+        using F = U (*)(U,float*,float*);
+        for (size_t n=16;n<=4096;n*=2) {
+            std::vector<float> re(n),im(n);
+            std::vector<double> c(n),s(n);
+            for (size_t i=0;i<n;++i) {
+                re[i] = float(int((i*109+5)%251)-125)/128;
+                im[i] = float(int((i*23+3)%173)-86)/128;
+                const double phase = -2*std::numbers::pi*double(i)/double(n);
+                c[i] = std::cos(phase);
+                s[i] = std::sin(phase);
+            }
+            auto x = re, y = im, u = re, v = im;
+            check(!a.symbol<F>(sym)(n,x.data(),y.data()) && !b.symbol<F>(sym)(n,u.data(),v.data()) &&
+                  !std::memcmp(x.data(),u.data(),4*n) && !std::memcmp(y.data(),v.data(),4*n),"4.3 FFT stage parity");
+            double error = 0, power = 0;
+            for (size_t k=0;k<n;++k) {
+                double r = 0, t = 0;
+                for (size_t j=0;j<n;++j) {
+                    const size_t h = (j*k)%n;
+                    r += re[j]*c[h]-im[j]*s[h];
+                    t += re[j]*s[h]+im[j]*c[h];
+                }
+                error += (x[k]-r)*(x[k]-r)+(y[k]-t)*(y[k]-t);
+                power += r*r+t*t;
+            }
+            check(std::sqrt(error/power)<=1e-5,std::format("4.3 DFT relative L2 N={}",n));
+        }
+    });
+}
+
+using State = std::array<std::array<double,7>,3>;
+constexpr double dt = .001, eps2 = .0001;
+double distance2(const State& y,size_t i,size_t j) {
+    double r = eps2;
+    for (int d=0;d<3;++d) {
+        const double q = y[i][d]-y[j][d];
+        r += q*q;
+    }
+    return r;
+}
+
+double energy(const State& y) {
+    double e = 0;
+    for (size_t i=0;i<y.size();++i) {
+        for (int d=3;d<6;++d) e += .5*y[i][6]*y[i][d]*y[i][d];
+        for (size_t j=0;j<i;++j) e -= y[i][6]*y[j][6]/std::sqrt(distance2(y,i,j));
+    }
+    return e;
+}
+
+State derivative(const State& y) {
+    State out{};
+    for (size_t i=0;i<y.size();++i) {
+        for (int d=0;d<3;++d) out[i][d] = y[i][d+3];
+        for (size_t j=0;j<y.size();++j) if (i!=j) {
+            const double scale = y[j][6]/std::pow(distance2(y,i,j),1.5);
+            for (int d=0;d<3;++d) out[i][d+3] += scale*(y[j][d]-y[i][d]);
+        }
+    }
+    return out;
+}
+
+void rk4(State& y) {
+    const auto stage = [&](const State& k,double h) {
+        State z = y;
+        for (size_t i=0;i<z.size();++i) for (int j=0;j<6;++j) z[i][j] += h*k[i][j];
+        return derivative(z);
+    };
+    const auto a = derivative(y), b = stage(a,dt/2), c = stage(b,dt/2), d = stage(c,dt);
+    for (size_t i=0;i<y.size();++i) for (int j=0;j<6;++j)
+        y[i][j] += dt/6*(a[i][j]+2*(b[i][j]+c[i][j])+d[i][j]);
+}
+
+void ode(const fs::path& dir) {
+    const std::string name = "ode_rk4_nbody_f64";
+    native(dir,"kernels/"+name+".jots",name,[](const Library25& a,const Library25& b,const auto& sym) {
+        using F = U (*)(U,State*,double*,U,double,double);
+        State y{{{-.6,.2,.1,.2,-.7,.1,1.},{.7,-.1,.2,-.3,.6,-.1,.8},{.3,1.4,-.5,-.1,.1,.3,.25}}};
+        State x = y, z = y;
+        const double initial = energy(y);
+        for (int block=0;block<10;++block) {
+            double l[3]{},r[3]{};
+            check(!a.symbol<F>(sym)(3,&x,l,10,dt,eps2) && !b.symbol<F>(sym)(3,&z,r,10,dt,eps2) &&
+                  !std::memcmp(&x,&z,sizeof(x)) && !std::memcmp(l,r,sizeof(l)),"4.3 RK4 stage parity");
+            check(std::abs(l[0]-energy(y))<1e-12,"4.3 RK4 initial energy");
+            for (int i=0;i<10;++i) rk4(y);
+            double phase = 0;
+            for (size_t i=0;i<y.size();++i) {
+                phase += std::atan2(y[i][1],y[i][0]);
+                for (int j=0;j<7;++j) check(std::abs(x[i][j]-y[i][j])<1e-12,"4.3 RK4 state");
+            }
+            check(std::abs(l[2]-phase)<1e-12 && std::abs(l[1]-energy(y))<1e-12 &&
+                  std::abs(energy(x)-initial)<1e-9,"4.3 RK4 phase and energy conservation");
+        }
+    });
+}
+
+void csv(const fs::path& dir) {
+    const std::string input = "examples/cli_csv_stats.jots";
+    const std::string zero = s3::windows ? "csv0.exe" : "csv0", one = s3::windows ? "csv1.exe" : "csv1";
+    const auto [rc,log] = cli(dir,"build --no-cache "+input+" --format "+s3::native+" -o "+zero);
+    check(!rc && log.contains("JOT-HYBRID/8 VERIFIED"),log);
+    s3::build(dir,input,one);
+    put(dir/"data.csv","id,x\r\na,1\r\n\r\nb,4\r\n");
+    put(dir/"signed.csv","-1\n\n1");
+    put(dir/"none.csv","x,y\n\n");
+    for (auto exe : {dir/zero,dir/one}) {
+        s1::run(exe,{"data.csv","1"},0,"count=2\nmean=2.500000\nstddev=2.121320\nmedian=2.500000\ngeomean=2.000000\n");
+        s1::run(exe,{"signed.csv"},0,"count=2\nmean=0.000000\nstddev=1.414214\nmedian=0.000000\ngeomean=nan\n");
+        s1::run(exe,{},1,"usage: cli_csv_stats <file.csv> [column]\n");
+        s1::run(exe,{"absent43.csv"},2,"error: cannot read the file\n");
+        s1::run(exe,{"data.csv","bad"},3,"error: no numeric values in the column\n");
+        s1::run(exe,{"none.csv"},3,"error: no numeric values in the column\n");
+    }
+}
+
+
+bool accepted(const fs::path& dir,const std::string& src,bool stage1,const std::string& file="qa43.jots") {
+    put(dir/file,src);
+    if (stage1) {
+        const auto [rc,line] = s1::child(dir/s3::compiler,{file,"--verify"});
+        check(rc ? rc<=9 && line==std::format("ERROR {}\n",rc) : line.starts_with("VERIFIED qa43 ("),file+" "+line);
+        return !rc;
+    }
+    const auto [rc,line] = cli(dir,"verify --no-cache "+file);
+    check(rc ? line.contains("REJECTED") : line.contains("RESULT: VERIFIED"),file+" "+line);
+    return !rc;
+}
+
+std::string simple() {
+    return local(2,"%a:u64 = load.scalar<u64>(%s, 1)\n  wave.return(%a)");
+}
+
+std::string chain(int count) {
+    std::string helpers;
+    for (int i=0;i<count;++i)
+        helpers += std::format("@fn f{}() -> u64 {{\n  proof.stack_bound(1024)\n"
+            "  %b:local_mut<u64, 256> = local.buf<u64, 256>()\n  %x:u64 = {}\n  wave.return(%x)\n}}\n",
+            i,i ? std::format("call.direct(f{})",i-1) : "load.scalar<u64>(%b, 0)");
+    return local(2,std::format("%a:u64 = call.direct(f{})\n  wave.return(%a)",count-1),helpers);
+}
+
+std::string declarations(int n) {
+    std::string s;
+    for (int i=0;i<n;++i)
+        s += std::format("@type struct T{} {{\n  field x:u64 @offset(0)\n  layout size=8 align=8\n}}\n",i);
+    return change(simple(),"@axiom",s+"@axiom");
+}
+
+const std::string raw_index = R"(%k:u64 = iadd(%i, 0)
+    proof.bounds(%k < 3)
+    %x:f64 = struct.load_elem(V, %i, data.pos, %k)
+    struct.store_elem(V, %i, data.pos, %k, %x))";
+
+auto bad_indices() {
+    const auto s = rows(raw_index);
+    const auto large = change(change(change(s,"f64,3","f64,65"),"size=24","size=520"),"size=64","size=544");
+    return std::array<std::pair<std::string,std::string>,4>{{
+        {"missing witness",change(s,"    proof.bounds(%k < 3)\n","")},
+        {"L greater than K",change(s,"%k < 3","%k < 4")},
+        {"closed sibling witness",change(s,"proof.bounds(%k < 3)",
+             "%c:bool = cmp.lt(%k, 3)\n    wave.if (%c) {\n      proof.bounds(%k < 3)\n    }")},
+        {"dynamic K=65",large}
+    }};
+}
+
+void negative(const fs::path& dir) {
+    const auto e = enum_unit();
+    for (bool stage1 : {false,true}) {
+        auto reject = [&](const std::string& src,std::string what) {
+            check(!accepted(dir,src,stage1),std::format("4.3 Stage {} accepts {}",int(stage1),what));
+        };
+        reject(change(e,"@tag(0)","@tag(37)"),"duplicate enum tag");
+        reject(change(e,"@tag(37)","@tag(256)"),"oversize enum tag");
+        reject(change(e,"payload_offset=8","payload_offset=0"),"overlapping enum");
+        reject(change(e,"Some, val","Empty, val"),"missing variant payload");
+        reject(change(e,"Some, val","Some, bad"),"unknown payload");
+        reject(change(rows(copy_fields),"data.pos, 2)","data.pos, 3)"),"literal overrun");
+        reject(change(rows(copy_fields),"data.pos, 2)","data.bad, 2)"),"unknown path");
+        reject(local(0,"wave.return(N)"),"zero local");
+        reject(local(257,"wave.return(N)"),"2056 byte local");
+        reject(local(256,"%t:local_mut<u64, 256> = local.buf<u64, 256>()\n"
+                    "  %u:local_mut<u64, 8> = local.buf<u64, 8>()\n  wave.return(N)"),"oversized frame");
+        reject(local(2,"wave.return(%s)"),"return local");
+        reject(program("N:u64, V:region_mut<u64,N>","N, V","N=>rcx, V=>rdx",R"(%s:local_mut<u64, 2> = local.buf<u64, 2>()
+  wave.for %i = 0 to N step 1 {
+    proof.terminates(steps = N)
+    proof.affine_bounds(%i < N)
+    store.scalar(V, %i, %s)
+  }
+  wave.return(N))",change(scalar_req,"V, 1","V, 8")),"local address in external region");
+        check(accepted(dir,chain(7),stage1),"4.3 seven-frame chain");
+        reject(chain(8),"over 16384 byte chain");
+        reject(many(13,12),"13 entry arguments");
+        reject(many(12,13),"13 helper arguments");
+        check(accepted(dir,declarations(40),stage1),"4.3 forty type declarations");
+        check(accepted(dir,many(8,8),stage1),"4.3 eight arguments in library mode");
+        for (std::string fmt : {"pe-exe","elf-exe"}) {
+            const auto [rc,line] = stage1 ? s1::child(dir/s3::compiler,{"qa43.jots","eight43",fmt}) :
+                cli(dir,"build --no-cache qa43.jots --format "+fmt+" -o eight43");
+            check(rc && (stage1 ? line=="ERROR 5\n" : line.contains("at most 7")),"4.3 "+fmt+" eight args "+line);
+        }
+    }
+    for (const auto& [what,src] : bad_indices())
+        check(s2::diagnostic(parse(src),"ir.elem_bounds") && !compile_unit(parse(src)),what);
+    check(accepted(dir,declarations(64),false),"4.3 Stage 0 64 types");
+    check(!accepted(dir,local(2,"%x:u64 = load.scalar<u64>(%s, 2)\n  wave.return(%x)"),false),"4.3 local OOB");
+    check(!accepted(dir,change(rows(copy_fields),"array<f64,3>","array<f64, 3>"),false),"4.3 whitespace inside array");
+    put(dir/"stack43.jots",chain(8));
+    s1::run(dir/s3::compiler,{"stack43.jots","--verify"},8,"ERROR 8\n");
+}
+
+void imports(const fs::path& dir) {
+    fs::create_directories(dir/"a43/b/c/d/e");
+    const std::string edge = "@import \"lib/z43_0.jots\"\n";
+    std::string fan;
+    for (int i=0;i<257;++i) {
+        const auto path = std::format("lib/z43_{}.jots",i);
+        put(dir/path,std::format("@fn help{}() -> u64 {{\n  proof.stack_bound(64)\n  %x:u64 = const.u64({})\n  wave.return(%x)\n}}\n",i,i));
+        if (i<256) fan += "@import \""+path+"\"\n";
+    }
+    for (bool stage1 : {false,true}) {
+        check(accepted(dir,edge+edge+simple(),stage1,"a43/b/c/d/f.jots"),"4.3 ancestor four and duplicate");
+        check(!accepted(dir,edge+simple(),stage1,"a43/b/c/d/e/f.jots"),"4.3 ancestor five");
+        check(!accepted(dir,"@import \"../lib/z43_0.jots\"\n"+simple(),stage1,"a43/f.jots"),"4.3 traversal");
+        check(accepted(dir,fan+simple(),stage1),"4.3 256 imports");
+        check(!accepted(dir,fan+"@import \"lib/z43_256.jots\"\n"+simple(),stage1),"4.3 257 imports");
+    }
+}
+
+void literals(const fs::path& dir) {
+    const auto src = local(2,R"(%b:u8 = const.load<u8>(MSG, N)
+  %t:u64 = cast.zext<u64>(%b)
+  %n:u64 = const.len(MSG)
+  %a:u64 = iadd(%t, %n)
+  wave.return(%a))",R"j(@const bytes MSG = utf8("a\n\r\t\\\"\0\xFf")
+)j");
+    const auto ir = parse(src);
+    const auto bytes = serialize_jotb(ir);
+    check(serialize_jotb(require(deserialize_jotb(bytes)))==bytes && parse(format_jots(ir))==ir,"4.3 utf8 bijection");
+    put(dir/"lit43.jots",src);
+    const auto [rc,fmt] = cli(dir,"fmt lit43.jots");
+    check(!rc && fmt==format_jots(ir) && parse(fmt)==ir,"4.3 fmt preserves escaped bytes");
+    using F = U (*)(U,uint8_t*);
+    both<F>(dir,fmt,[](F a,F b) {
+        const uint8_t want[]{'a',10,13,9,92,34,0,255,0};
+        uint8_t v[9]{};
+        for (U i=0;i<9;++i) check(a(i,v)==8u+want[i] && b(i,v)==8u+want[i],"4.3 const.len and const.load");
+    });
+    for (int c : {1,9,31,127,128,255}) for (bool stage1 : {false,true})
+        check(!accepted(dir,change(src,"\"a","\""+std::string(1,char(c))),stage1),"4.3 raw control / non-ASCII");
+}
+
+void diagnostics(const fs::path& dir) {
+    put(dir/"diag43.jots","@unit qa43\nbroken\n");
+    s1::run(dir/s3::compiler,{"diag43.jots","--verify"},4,"ERROR 4\n");
+    s1::run(dir/s3::compiler,{"diag43.jots","--verify","--diag"},4,"ERROR 4 (parse) diag43.jots:2\n");
+    const auto [rc,json] = cli(dir,"verify --no-cache diag43.jots --json");
+    check(rc && json.contains("\"schema\":\"jot.verify/1\"") && json.contains("\"verdict\":\"REJECTED\"") &&
+          !json.contains('^') && !json.contains(" | "),json);
+    const auto exe = fs::path(__FILE__).parent_path().parent_path()/"bin"/(s3::windows ? "jot.exe" : "jot");
+    for (auto verb : {L"verify",L"fmt",L"build --format dll -o diag43.dll",L"run"}) {
+        const auto [status,err] = review_cli_json(dir,std::wstring(L"jot.exe ")+verb+L" diag43.jots",exe,true);
+        check(status && err.contains("diag43.jots:2:1:") && err.contains("2 | broken") && err.contains("| ^"),"4.3 diagnostic "+err);
+    }
+}
+
+
+std::string provenance() {
+    return rows(R"(%k:u64 = bit.and(%i, 1)
+    proof.bounds(%k < 2)
+    %x:f64 = struct.load_elem(V, %i, pos, 2)
+    %y:f64 = struct.load_field(V, %i, dst)
+    struct.store_elem(V, %i, pos, 0, %y)
+    struct.store_elem(V, %i, pos, 1, %y)
+    struct.store_elem(V, %i, pos, 2, %y)
+    struct.store_elem(V, %i, pos, %k, %y)
+    struct.store_field(V, %i, dst, %x))",R"(@type struct Row {
+  field dst:f64 @offset(8)
+  field pos:array<f64,3> @offset(24)
+  layout size=64 align=8
+}
+)");
+}
+
+void decoder(const fs::path& dir,auto expect) {
+    s5::with_certifier(dir,[&](const auto& run,const auto&) {
+        const auto test = [&](Bytes code,bool valid,const char* name) {
+            code.insert(code.end(),{0xc5,0xf8,0x77,0xc3});
+            expect(verify_machine_code(code).verified==valid,std::format("4.3 Stage 0 {}",name).c_str());
+            expect(run({code})==(valid ? 0u : 8u),std::format("4.3 Stage 1 {}",name).c_str());
+        };
+        // Invalid streams are supplied only to the two decoders.
+        for (uint8_t op=8;op<=11;++op) {
+            const uint8_t prefix = op<10 ? 0x7d : 0x79;
+            for (uint8_t mode=8;mode<=11;++mode)
+                test({0xc4,0xe3,prefix,op,0xc1,mode},true,std::format("vround opcode {} mode {}",op,mode).c_str());
+            test({0xc4,0xe3,prefix,op,0xc1,4},false,"vround MXCSR mode");
+            test({0xc4,0xe3,prefix,op,0xc1,12},false,"vround reserved mode");
+            test({0xc4,0xe3,uint8_t(prefix-1),op,0xc1,8},false,"vround bad pp");
+            if (op<10) test({0xc4,0xe3,0x75,op,0xc1,8},false,"packed vround reserved vvvv");
+            else test({0xc4,0xe3,0x7d,op,0xc1,8},false,"scalar vround L=1");
+        }
+        test({0xc5,0xf5,0xd4,0xc2},true,"vpaddq");
+        test({0xc5,0xf5,0xfb,0xc2},true,"vpsubq");
+        test({0xc5,0xf4,0xd4,0xc2},false,"vpaddq invalid pp");
+        test({0xc5,0xfc,0x5b,0xc1},true,"vcvtdq2ps");
+        test({0xc5,0xf4,0x5b,0xc1},false,"vcvtdq2ps reserved vvvv");
+        test({0xc5,0xf5,0xc2,0xc2,1},true,"vcmppd");
+        test({0xc4,0xe3,0x75,0x4b,0xc2,0x30},true,"vblendvpd");
+        test({0xc4,0xe3,0x74,0x4b,0xc2,0x30},false,"vblendvpd invalid pp");
+        test({0xc4,0xe3,0x7d,0xff,0xc1,8},false,"unverified opcode");
+    });
+}
+
+void gate(const UnitIR& ir,std::initializer_list<GA> args,U want,const char* label,auto expect) {
+    const auto obj = require(compile_unit(ir));
+    const auto cert = certify_unit(ir,obj.code);
+    const auto v = verify_ir(ir);
+    check(cert.verified && v.ok,"4.3 certified gate fixture");
+    const auto exe = require(ExecutableUnit::load(obj.code,cert,obj.abi,v.contract.min_align));
+    const auto result = ffi_call_wave_generic(exe,v.contract,args);
+    expect(result && result->gpr_bits==want,label);
+}
+} // namespace phase43
+
+void test_phase_4_3(const fs::path& dir) {
+    using namespace phase43;
+    const auto root = fs::path(__FILE__).parent_path().parent_path();
+    fs::create_directories(dir/"lib");
+    fs::create_directories(dir/"kernels");
+    fs::create_directories(dir/"examples");
+    for (const auto& e : fs::directory_iterator(root/"lib"))
+        if (e.path().extension()==".jots") fs::copy_file(e.path(),dir/"lib"/e.path().filename(),fs::copy_options::overwrite_existing);
+    for (const auto* f : {"kernels/fft_self_contained_f32.jots","kernels/ode_rk4_nbody_f64.jots","examples/cli_csv_stats.jots"})
+        fs::copy_file(root/f,dir/f,fs::copy_options::overwrite_existing);
+    const auto must = [](bool ok,const char* name) { check(ok,name); };
+    numbers(dir);
+    vector_round<float>(dir,false,must);
+    vector_round<double>(dir,false,must);
+    vectors(dir,false,must);
+    vectors(dir,true,must);
+    fields(dir,copy_fields,false);
+    fields(dir,indexed,true);
+    fields(dir,change(indexed,"proof.affine_bounds(%k < 3)","proof.affine_bounds(%k + 0 < 3)\n      proof.bounds(%k < 3)"),true);
+    run_local(dir);
+    arguments(dir);
+    enums(dir);
+    negative(dir);
+    literals(dir);
+    imports(dir);
+    diagnostics(dir);
+    math_grid<double>(dir,must);
+    math_grid<float>(dir,must);
+    randoms(dir);
+    strings(dir);
+    sorts(dir);
+    fft(dir);
+    ode(dir);
+    csv(dir);
+}
+
+template<class Expect>
+void review_phase_4_3(const fs::path& dir,Expect expect) {
+    using namespace phase43;
+    for (const auto& [name,src] : bad_indices())
+        expect(!accepted(dir,src,true),("4.3 Stage 1 element index "+name).c_str());
+    for (std::string op : {"%v:u64 = load.scalar<u64>(%s, 2)","store.scalar(%s, 2, N)"}) {
+        const bool load = op.starts_with("%");
+        const auto src = local(2,op+(load ? "\n  wave.return(%v)" : "\n  wave.return(N)"));
+        expect(!accepted(dir,src,true),load ? "4.3 Stage 1 local load at N" : "4.3 Stage 1 local store at N");
+    }
+    expect(!accepted(dir,change(rows(copy_fields),"array<f64,3>","array<f64, 3>"),true),"4.3 Stage 1 whitespace in array");
+    const bool forty_one = accepted(dir,declarations(41),true);
+    if (!forty_one) s1::run(dir/s3::compiler,{"qa43.jots","--verify"},7,"ERROR 7\n");
+    expect(forty_one,"4.3 Stage 1 type declaration 41");
+    expect(accepted(dir,declarations(64),true),"4.3 Stage 1 type declaration 64");
+    const auto lit = file25(dir/"lit43.jots");
+    const auto [rc,line] = s1::child(dir/s3::compiler,{"lit43.jots","--verify"});
+    expect(!rc && line.contains("ir_root="+to_hex(merkle_root(parse(lit)))),"4.3 Stage 1 mixed-case hex escape IR root");
+    expect(accepted(dir,provenance(),false),"4.3 Stage 0 pos[2] to V@8 across dynamic store");
+    expect(accepted(dir,enum_unit(),false),"4.3 Stage 0 hybrid enum.store");
+    expect(accepted(dir,scalar("f32","f32","fceil(x)"),false),"4.3 Stage 0 hybrid f32 result");
+    expect(accepted(dir,vector_source<double>("%b:v<4,f64> = fneg(%a)"),false),"4.3 Stage 0 hybrid vector fneg");
+    vector_round<float>(dir,true,expect);
+    vector_round<double>(dir,true,expect);
+    uint8_t v = 0;
+    const auto args = GA::region_mut(&v,1);
+    gate(parse(local(256,local_body,bump)),{GA::u64(1),args},17,"4.3 FFI entry local area",expect);
+    gate(parse(chain(7)),{GA::u64(1),args},0,"4.3 FFI local call graph",expect);
+    static_assert(offsetof(abi::KernelCtxExt,arg_ext)==320 && sizeof(abi::KernelCtxExt)==384);
+    U want = 0;
+    for (U i=1;i<=12;++i) want = want*17+i;
+    gate(parse(many(12,12)),{GA::u64(1),args,GA::u64(3),GA::u64(4),GA::u64(5),GA::u64(6),GA::u64(7),
+         GA::u64(8),GA::u64(9),GA::u64(10),GA::u64(11),GA::u64(12)},want,"4.3 FFI KernelCtxExt slots",expect);
+    decoder(dir,expect);
+}
+
 bool review_checks(const Example& dot, const Example& filter, std::span<const Example> lowerings, const WaveSuite& w,
                    const GemmFixture& gemm, const SiliconPhysicsProfile& profile, const AotFixture& nt, const Phase21& phase21,
                    const Phase22& phase22, const StdlibKernels& phase23, const Phase24& phase24, const s1::Examples& standalone,
@@ -12891,6 +13959,10 @@ bool review_checks(const Example& dot, const Example& filter, std::span<const Ex
     review_phase_4_2_5(expect);
     const unsigned failed_425 = failures - failed_before_425;
     std::printf("[review] Phase 4.2.5: %u passed, %u failed\n", checks - before_425 - failed_425, failed_425);
+    const unsigned before_43 = checks, failed_before_43 = failures;
+    review_phase_4_3(bootstrap_dir,expect);
+    const unsigned failed_43 = failures - failed_before_43;
+    std::printf("[review] Phase 4.3: %u passed, %u failed\n", checks - before_43 - failed_43, failed_43);
     std::printf("[review] total: %u passed, %u failed\n", checks - failures, failures);
     return failures == 0;
 }
@@ -12924,44 +13996,44 @@ int main(int argc, char** argv) {
         test_codec(dot);
         for (const Example& f : filters) test_codec(f);
         test_bad_binary();
-        std::puts("[1/43] PASS  IR codec, Merkle roots, SHA-256 and 4096 guarded decoder inputs");
+        std::puts("[1/44] PASS  IR codec, Merkle roots, SHA-256 and 4096 guarded decoder inputs");
         test_bad_code();
         test_decoder_buffers();
         const ExecutableUnit dot_unit = test_unit(dot);
         std::vector<ExecutableUnit> filter_units;
         for (const Example& f : filters) filter_units.push_back(test_unit(f));
-        std::puts("[2/43] PASS  validators, certificates, RX mappings and 8192 guarded decoder inputs (4 filter lowerings)");
+        std::puts("[2/44] PASS  validators, certificates, RX mappings and 8192 guarded decoder inputs (4 filter lowerings)");
         for (const auto& u : filter_units) test_guard_pages(Kernels{dot_unit, u});
-        std::puts("[3/43] PASS  PAGE_NOACCESS, canaries, 510 vector and tail masks, FFI gates");
+        std::puts("[3/44] PASS  PAGE_NOACCESS, canaries, 510 vector and tail masks, FFI gates");
         for (const auto& u : filter_units) test_ieee(Kernels{dot_unit, u});
-        std::puts("[4/43] PASS  IEEE-754, condition-scaled dot bounds and bit-exact stable filtering");
+        std::puts("[4/44] PASS  IEEE-754, condition-scaled dot bounds and bit-exact stable filtering");
         for (const auto& u : filter_units) test_abi(Kernels{dot_unit, u});
-        std::puts("[5/43] PASS  Win64 nonvolatile registers and MXCSR (every AOT regime entry)");
+        std::puts("[5/44] PASS  Win64 nonvolatile registers and MXCSR (every AOT regime entry)");
         static constexpr const char* kNames[] = {"aot_default", "v01", "c1", "a1"};
         for (size_t i = 0; i < filter_units.size(); ++i) test_regime_boundaries(filter_units[i], kNames[i]);
-        std::puts("[6/43] PASS  AOT regime boundaries: 15 N x out%64 in {0,32} x 6 selectivity patterns, PAGE_NOACCESS");
+        std::puts("[6/44] PASS  AOT regime boundaries: 15 N x out%64 in {0,32} x 6 selectivity patterns, PAGE_NOACCESS");
         test_vsib();
         const WaveSuite wave;
-        std::puts("[7/43] PASS  VSIB, four @wave examples, TCB, hybrid verification and RX loading");
+        std::puts("[7/44] PASS  VSIB, four @wave examples, TCB, hybrid verification and RX loading");
         test_wave_dense(wave);
-        std::puts("[8/43] PASS  dense @wave kernels, guard pages, IEEE-754, FFI, Win64 registers and MXCSR");
+        std::puts("[8/44] PASS  dense @wave kernels, guard pages, IEEE-754, FFI, Win64 registers and MXCSR");
         test_spmv(wave.spmv.unit);
-        std::puts("[9/43] PASS  sealed CSR, guarded SpMV rows 0..35, accuracy, immutability and ABI");
+        std::puts("[9/44] PASS  sealed CSR, guarded SpMV rows 0..35, accuracy, immutability and ABI");
         test_sat_bv();
         test_hybrid_rejections(wave);
-        std::puts("[10/43] PASS  SAT models, pigeonholes, BV proofs and counterexamples, Tier 1/2/3 rejections");
+        std::puts("[10/44] PASS  SAT models, pigeonholes, BV proofs and counterexamples, Tier 1/2/3 rejections");
         test_cache(wave);
-        std::puts("[11/43] PASS  proof cache reload, corruption recovery and LRU quota");
+        std::puts("[11/44] PASS  proof cache reload, corruption recovery and LRU quota");
         const GemmFixture gemm;
         test_frame_grammar();
         test_frame_binding(gemm);
         test_probe_abi();
-        std::puts("[12/43] PASS  abi.spill_frame, certificate and cache binding, three Win64 probe ABIs");
+        std::puts("[12/44] PASS  abi.spill_frame, certificate and cache binding, three Win64 probe ABIs");
         check_gemm_grid(gemm.unit);
         test_gemm_gates(gemm.unit);
         test_gemm_hybrid(gemm);
         const auto profile = test_silicon(gemm);
-        std::puts("[13/43] PASS  guarded GEMM, hybrid mutations, silicon probes and superopt winner");
+        std::puts("[13/44] PASS  guarded GEMM, hybrid mutations, silicon probes and superopt winner");
         const AotFixture nt;
         test_nt_exits();
         test_nt_axpy(nt.unit);
@@ -12972,82 +14044,84 @@ int main(int argc, char** argv) {
             test_mt_gemm(*pool, gemm.unit);
             test_mt_spmv(*pool, wave.spmv.unit);
         }
-        std::puts("[14/43] PASS  AOT NT exits, cache v4, guarded AXPY, SPSC, P-cores, GEMM and CSR partitions");
+        std::puts("[14/44] PASS  AOT NT exits, cache v4, guarded AXPY, SPSC, P-cores, GEMM and CSR partitions");
         test_arm_rejections();
         for (const auto* w : {&wave.axpy, &wave.clamp, &wave.dot, &wave.spmv})
             test_arm_unit(w->input, w->unit, dot.ir);
         test_arm_unit(dot, dot_unit, dot.ir);
         test_arm_unit(nt.input, nt.unit, dot.ir);
-        std::puts("[15/43] PASS  ARM64 TCB, AAPCS64, emulator guards and six native cross-ISA comparisons");
+        std::puts("[15/44] PASS  ARM64 TCB, AAPCS64, emulator guards and six native cross-ISA comparisons");
         for (const auto* e : {&dot, &wave.dot.input, &wave.spmv.input, &nt.input, &gemm.input}) test_projection(*e);
-        std::puts("[16/43] PASS  projector, three architectures, text, Markdown, JSON and unavailable GEMM");
+        std::puts("[16/44] PASS  projector, three architectures, text, Markdown, JSON and unavailable GEMM");
         const Phase21 p;
         test_types21(p.hash.input, p.dot.input);
         test_decoder21();
         test_gate21(p);
-        std::puts("[17/43] PASS  Phase 2.1 type layouts, decoder widths, division hazards and generic FFI ingress");
+        std::puts("[17/44] PASS  Phase 2.1 type layouts, decoder widths, division hazards and generic FFI ingress");
         test_examples21(p);
         test_ops21();
-        std::puts("[18/43] PASS  Phase 2.1 generic examples, cache, guard pages, numerical bounds and ABI");
+        std::puts("[18/44] PASS  Phase 2.1 generic examples, cache, guard pages, numerical bounds and ABI");
         test_projection21(p);
-        std::puts("[19/43] PASS  Phase 2.1 typed projections, JSON CLI and ARM64 unavailable reporting");
+        std::puts("[19/44] PASS  Phase 2.1 typed projections, JSON CLI and ARM64 unavailable reporting");
         const Phase22 q;
         test_contracts22(q);
-        std::puts("[20/43] PASS  Phase 2.2 IR, guarded division, call graphs, JOT-CERT/5 and JOT-CACHE/5");
+        std::puts("[20/44] PASS  Phase 2.2 IR, guarded division, call graphs, JOT-CERT/5 and JOT-CACHE/5");
         test_native22(q);
         test_ops22();
-        std::puts("[21/43] PASS  Phase 2.2 native control flow, checked arithmetic, spills, helpers and Win64 ABI");
+        std::puts("[21/44] PASS  Phase 2.2 native control flow, checked arithmetic, spills, helpers and Win64 ABI");
         test_hybrid22(q);
         test_projection22(q);
         const auto bench = test_bench22(q);
-        std::puts("[22/43] PASS  JOT-HYBRID/7 mutations, Phase 2.2 projections and benchmark JSON");
+        std::puts("[22/44] PASS  JOT-HYBRID/7 mutations, Phase 2.2 projections and benchmark JSON");
         const auto lib = require(StdlibKernels::build(std::filesystem::path(__FILE__).parent_path().parent_path() / "stdlib"));
         test_arena23(lib);
-        std::puts("[23/43] PASS  VA guards, growth, scope reclamation, contract authentication and FFI gates");
+        std::puts("[23/44] PASS  VA guards, growth, scope reclamation, contract authentication and FFI gates");
         test_native23(lib);
-        std::puts("[24/43] PASS  five certified RX stdlib containers, native edge cases and Win64 ABI");
+        std::puts("[24/44] PASS  five certified RX stdlib containers, native edge cases and Win64 ABI");
         test_audit23(lib, bench);
-        std::puts("[25/43] PASS  JOT-HYBRID/7 container mutations, audit projections and benchmark JSON");
+        std::puts("[25/44] PASS  JOT-HYBRID/7 container mutations, audit projections and benchmark JSON");
         const Phase24 caps;
         test_contract24(caps);
-        std::puts("[26/43] PASS  capability grants, sealed gates, JOT-CERT/6, JOT-CACHE/6, quotas and watchdog");
+        std::puts("[26/44] PASS  capability grants, sealed gates, JOT-CERT/6, JOT-CACHE/6, quotas and watchdog");
         test_native24(caps);
-        std::puts("[27/43] PASS  supervised WaveGeneric I/O, Newton cancellation and Win64 ABI");
+        std::puts("[27/44] PASS  supervised WaveGeneric I/O, Newton cancellation and Win64 ABI");
         test_audit24(caps, bench);
-        std::puts("[28/43] PASS  JOT-HYBRID/8 mutations, capability audit, jot run and benchmark JSON");
+        std::puts("[28/44] PASS  JOT-HYBRID/8 mutations, capability audit, jot run and benchmark JSON");
         test_aot25(p, q, lib, caps);
-        std::puts("[29/43] PASS  deterministic COFF/PE, ELF64, C/Rust bindings and five live native libraries");
+        std::puts("[29/44] PASS  deterministic COFF/PE, ELF64, C/Rust bindings and five live native libraries");
         test_arm25(dot, dot_unit, wave, nt, p, q, lib, caps);
-        std::puts("[30/43] PASS  20 ARM64 certificates, AAPCS64, emulator parity, frame and call rejections");
+        std::puts("[30/44] PASS  20 ARM64 certificates, AAPCS64, emulator parity, frame and call rejections");
         test_cli25(p, q, lib, caps, gemm, bench);
-        std::puts("[31/43] PASS  jot build, live ARM64 views and Phase 2.5 benchmark JSON");
+        std::puts("[31/44] PASS  jot build, live ARM64 views and Phase 2.5 benchmark JSON");
         const s1::Examples standalone;
         suite_phase_s1_standalone_executables(standalone, p, wave, bench);
-        std::puts("[32/43] PASS  standalone PE32+ and ELF64, gate sealing, CLI contracts and native child processes");
+        std::puts("[32/44] PASS  standalone PE32+ and ELF64, gate sealing, CLI contracts and native child processes");
         const s1::Entry table(s2::table_program());
         suite_phase_s2_self_hosting_extensions(table, bench);
-        std::puts("[33/43] PASS  imports, constant tables, six AOT formats, supervised and standalone CLI, 1024 spans");
+        std::puts("[33/44] PASS  imports, constant tables, six AOT formats, supervised and standalone CLI, 1024 spans");
         const TempCache bootstrap;
         suite_phase_s3_self_hosted_bootstrap(bootstrap.path, bench);
-        std::puts("[34/43] PASS  self-hosted compiler, three-stage bootstrap, PE/ELF provenance and CLI parity");
+        std::puts("[34/44] PASS  self-hosted compiler, three-stage bootstrap, PE/ELF provenance and CLI parity");
         suite_phase_s4a_optimizing_stage1(bootstrap.path, dot_unit, wave, p, q, lib);
-        std::puts("[35/43] PASS  optimizing stage1, 13 PE/ELF library pairs, native ABI and Stage 0 parity");
+        std::puts("[35/44] PASS  optimizing stage1, 13 PE/ELF library pairs, native ABI and Stage 0 parity");
         suite_phase_s5_self_cert_and_codegen(bootstrap.path, wave, lib);
-        std::puts("[36/43] PASS  JOT-S1-CERT/1, self-verification, guarded append, FMA cursors, hash map and UTF-8");
+        std::puts("[36/44] PASS  JOT-S1-CERT/1, self-verification, guarded append, FMA cursors, hash map and UTF-8");
         test_phase_3_1_dense_linalg_streaming(bootstrap.path);
-        std::puts("[37/43] PASS  certified GEMM, GEMV and non-temporal triad, native and ARM64 parity");
+        std::puts("[37/44] PASS  certified GEMM, GEMV and non-temporal triad, native and ARM64 parity");
         test_phase_3_2_sparse_fft_stencil(bootstrap.path);
-        std::puts("[38/43] PASS  sealed SpMV, radix-4 FFT and heat stencil, Stage 0, Stage 1 and ARM64 parity");
+        std::puts("[38/44] PASS  sealed SpMV, radix-4 FFT and heat stencil, Stage 0, Stage 1 and ARM64 parity");
         test_phase_3_3_ai_inference_kernels(bootstrap.path);
-        std::puts("[39/43] PASS  Q8 GEMV/GEMM, RMSNorm, softmax, online attention and fexp.fast on both stages and ARM64");
+        std::puts("[39/44] PASS  Q8 GEMV/GEMM, RMSNorm, softmax, online attention and fexp.fast on both stages and ARM64");
         test_phase_3_5_perf_and_low_memory(bootstrap.path, lib);
-        std::puts("[40/43] PASS  Phase 3.5 numerical grids, long UTF-8, ARM64 parity and memory budgets");
+        std::puts("[40/44] PASS  Phase 3.5 numerical grids, long UTF-8, ARM64 parity and memory budgets");
         test_phase_4_1_realtime(bootstrap.path);
-        std::puts("[41/43] PASS  2047 helpers with and without a gate, sound loop bounds, real-time proofs, SPSC, fixed steps, pacing and three cross-ISA replays");
+        std::puts("[41/44] PASS  2047 helpers with and without a gate, sound loop bounds, real-time proofs, SPSC, fixed steps, pacing and three cross-ISA replays");
         test_phase_4_2_gpu_ptx(bootstrap.path);
-        std::puts("[42/43] PASS  PTX certificates, CTA/warp emulation, eight numerical oracles, AOT, projector and CUDA runtime");
+        std::puts("[42/44] PASS  PTX certificates, CTA/warp emulation, eight numerical oracles, AOT, projector and CUDA runtime");
         test_phase_4_2_5_consolidation(bootstrap.path);
-        std::puts("[43/43] PASS  Stage 1 arenas, ARM64 WCET and ELF, optimized GPU tiles, reductions and attention");
+        std::puts("[43/44] PASS  Stage 1 arenas, ARM64 WCET and ELF, optimized GPU tiles, reductions and attention");
+        test_phase_4_3(bootstrap.path);
+        std::puts("[44/44] PASS  Phase 4.3 numerics, structures, local buffers, ABI, diagnostics, libraries, FFT, RK4 and CSV");
         if (review && !review_checks(dot, filter, filters, wave, gemm, profile, nt, p, q, lib, caps, standalone, table, bench, bootstrap.path)) return 1;
         return 0;
     } catch (const std::exception& e) {
