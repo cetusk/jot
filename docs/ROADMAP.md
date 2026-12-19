@@ -106,11 +106,12 @@ C++23 製 Stage 0 処理系から脱却し、**`jot` 自身で書かれた独立
   - ARM64 スタンドアロン `elf-so` / `elf-exe`（ゼロリンカ・ゼロ libc・W^X・0 リロケーション）＋ `JOT-ARM64-CERT/2` 静的 WCET（全 3 RT カーネル認証：`rt_pid` 54,968/60K・`rt_rigid` 1.33M/1.5M・`rt_audio_biquad` 225K/600K）＋ Colab `qemu-aarch64-static` 8.2.2 独立実行検証（5,136 B `arm64_exit42` 正常終了コード `42`）
   - GPU 最適化パス（1-way バンク衝突フリー・ゼロ CUDA SDK）：`64×64×16` レジスタタイル `gpu_gemm_f32`（Colab **Tesla T4 `2048³`: 2,094.9 GF/s [4.43×]**・`1024³`: 1,781.5 GF/s [3.21×] / **RTX 3070 Ti `1024³`: 4,145 GF/s [3.91×]**）、4× コアレス `gpu_reduce_sum_f32`（T4 **287.9 GB/s [90.0% 理論帯域]**・RTX 3070 Ti **556 GB/s [91.4%]**）、クランプ付 SFU `ex2.approx` `gpu_flash_attn_f32`（T4 378.2 GF/s・RTX 3070 Ti 620 GF/s）
   - Windows MSVC / Linux GCC 13.3 両環境で **43/43 スイート・1,139/1,139 レビュー検査全通過（警告 0）**
-- **Phase 4.3（進行中）**：数値・初等数学 ＆ 言語表現力・`@import` 標準ライブラリ基盤 — [PHASE_4_3_SPEC.md](PHASE_4_3_SPEC.md)
-  - 浮動小数点丸め（`ffloor`/`fceil`/`ftrunc`/`fround`）・上位乗算（`imul.hi_u64`/`i64`）・ビット回転（`bit.rol`/`ror`）・unsigned↔float / SIMD キャスト・`f64` SIMD 拡充（`mask.lt_f64`/`reduce.max`/`v<4,i64|u64>` 加減算）
-  - ネスト構造体フィールド＆固定長配列フィールド（`array<T,K>`）・`@const bytes ... = utf8("...")` 文字列リテラル・ローカル検証済み作業領域（`local.buf<T,N>`）・引数上限引き上げ（`@axiom` 12 引数 / Stage 0・1 `@fn` 12 引数）・Stage 1 パリティ拡充（`enum`/`sdiv.checked`/`srem.checked`/`bit.bswap`・構造体 64 個・`--diag` ソース位置診断）＆ Stage 0 行・列番号付き診断
-  - どの `.jots` からも `@import "lib/..."` で直接利用できる純粋 `.jots` 標準ライブラリ群 `lib/`（`lib/math.jots` [検証済み `sin`/`cos`/`tan`/`atan2`/`exp`/`log`/`log2`/`pow`/`tanh` `f32`/`f64`]、`lib/prng.jots`、`lib/strconv.jots`、`lib/bytes.jots`、`lib/sort.jots`）
-  - 複雑計算・実用アプリ実証：自前回転因子 FFT（`kernels/fft_self_contained_f32.jots`）・RK4 重力 N-body 数値積分（`kernels/ode_rk4_nbody_f64.jots`）・CSV 数値統計 CLI（`examples/cli_csv_stats.jots`）
+- **Phase 4.3（完了）**：数値・初等数学 ＆ 言語表現力・`@import` 標準ライブラリ基盤 — [PHASE_4_3_SPEC.md](PHASE_4_3_SPEC.md) / [SELF_HOSTING_BENCHMARK_REPORT.md](SELF_HOSTING_BENCHMARK_REPORT.md) §13
+  - 浮動小数点丸め（`ffloor`/`fceil`/`ftrunc`/`fround` スカラ＋SIMD）・上位乗算（`imul.hi_u64`/`i64`）・ビット回転（`bit.rol`/`ror`）・unsigned↔float / 飽和 / bitcast / SIMD キャスト・`f64` SIMD 拡充（`mask.lt_f64`/`select.vec`/`reduce.max`/`v<4,i64|u64>` 加減算）を Stage 0 / Stage 1 / 独立 TCB 全統一で実装
+  - ネスト構造体フィールド＆固定長配列フィールド（`array<T,K>`＋リテラル＆証明付き動的 `%k` アクセス）・`@const bytes ... = utf8("...")` 文字列リテラル・ローカル検証済み作業領域（`local.buf<T,N>`、フレーム `<= 4 KiB` / コールグラフ `<= 16 KiB`）・12 引数 `@axiom`/`@fn`・Stage 1 完全パリティ（`enum`/`sdiv.checked`/`srem.checked`/`bit.bswap`・64 `@type`・256 `@import`・`--diag` ソース位置診断）＆ Stage 0 `file:line:col`＋抜粋キャレット診断
+  - 純粋 `.jots` `@import "lib/..."` 標準ライブラリ 5 種（`lib/math.jots` [1 ULP `<= 2.22e-16` `sin`/`cos`/`exp`/`log`/`atan2`/`tan`/`pow`/`tanh`]、`lib/prng.jots`、`lib/strconv.jots`、`lib/bytes.jots`、`lib/sort.jots`）
+  - Colab AMD EPYC 7B12 実測（すべて Stage 1 `jotc3` 生成）：自前回転因子 FFT 4096 **372.8 µs（GCC 13 `-O3` の 98%・`1.09e-7`）**・8 体 RK4 N-body **133.3 µs（`dE/E = 1.15e-16` = 0.5 ULP）**・8,000 行 CSV 統計 CLI **3.15 ms（Python 比 13.3×・30 KB zero-libc・全桁一致）**・ビルド **11–15 ms / Peak RSS 640 KiB（GCC 比 72.8× 省メモリ）**
+  - Windows MSVC / Linux GCC 13.3 両環境で **44/44 スイート・1,249/1,249 レビュー検査全通過（警告 0）**、Stage 1 不動点 `155619df…0f24` クロス OS バイト完全一致
 - **Phase 4.4（予定）**：実用 OS I/O・動的アリーナ・並行実行 ＆ 封印 Outbound FFI（普通のアプリを純粋 `.jots` で完結）
   - ストリーミングファイル記述子 I/O（`open`/`read`/`write`/`seek`/`append`/`close`/`stat`/`readdir`/`mkdir`）・`stderr`・環境変数・`sleep`・I/O クォータ解除オプション
   - `.jots` 内からの安全な動的アリーナ確保／拡張（`cap.arena_alloc` / `grow`、境界・リークゼロ保証維持）

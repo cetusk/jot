@@ -1,0 +1,108 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 430" width="920" height="430">
+  <defs>
+    <style>
+      .bg { fill: #0d1117; }
+      .panel { fill: #161b22; stroke: #30363d; stroke-width: 1; rx: 10; }
+      .title { font: 700 18px system-ui, -apple-system, sans-serif; fill: #f0f6fc; }
+      .sub { font: 400 12px system-ui, -apple-system, sans-serif; fill: #8b949e; }
+      .sec { font: 700 13.5px system-ui, -apple-system, sans-serif; fill: #e6edf3; }
+      .lbl { font: 600 11.5px ui-monospace, SFMono-Regular, monospace; fill: #c9d1d9; }
+      .muted { font: 400 11px system-ui, -apple-system, sans-serif; fill: #8b949e; }
+      .val { font: 700 12px ui-monospace, SFMono-Regular, monospace; fill: #f0f6fc; }
+      .green { fill: #3fb950; }
+      .blue { fill: #58a6ff; }
+      .amber { fill: #d29922; }
+      .purple { fill: #bc8cff; }
+      .track { fill: #21262d; }
+    </style>
+  </defs>
+  <rect class="bg" width="920" height="430" rx="12"/>
+  <text class="title" x="28" y="38">jot Phase 4.3 — Practical Pure-.jots Math, Language Expressiveness &amp; Self-Hosted Apps</text>
+  <text class="sub" x="28" y="58">Google Colab AMD EPYC 7B12 (GCC 13.3.0) · Stage 1 jotc3 Self-Hosted Builds · 44/44 Suites · 1,249/1,249 Review Checks · 0 Warnings</text>
+
+  <!-- KPI strip -->
+  <rect class="panel" x="28" y="74" width="206" height="68"/>
+  <text class="muted" x="42" y="94">SELF-CONTAINED FFT 4096</text>
+  <text class="val green" style="font-size:20px" x="42" y="118">98% of GCC -O3</text>
+  <text class="muted" x="42" y="134">372.8 vs 364.7 µs · err 1.1e-7</text>
+
+  <rect class="panel" x="246" y="74" width="206" height="68"/>
+  <text class="muted" x="260" y="94">CSV STATS CLI (8K ROWS)</text>
+  <text class="val blue" style="font-size:20px" x="260" y="118">3.15 ms (13.3×)</text>
+  <text class="muted" x="260" y="134">vs Python 41.98 ms · 30 KB exe</text>
+
+  <rect class="panel" x="464" y="74" width="206" height="68"/>
+  <text class="muted" x="478" y="94">PURE .JOTS lib/math.jots</text>
+  <text class="val amber" style="font-size:20px" x="478" y="118">≤ 2.22e-16 (1 ULP)</text>
+  <text class="muted" x="478" y="134">sin/cos/exp/log/atan2 f64</text>
+
+  <rect class="panel" x="682" y="74" width="210" height="68"/>
+  <text class="muted" x="696" y="94">STAGE 1 BUILD &amp; PEAK RSS</text>
+  <text class="val purple" style="font-size:20px" x="696" y="118">640 KiB · 11-15ms</text>
+  <text class="muted" x="696" y="134">72.8× less RAM vs GCC (46.6M)</text>
+
+  <!-- Left panel: 3 real apps latency -->
+  <rect class="panel" x="28" y="156" width="430" height="248"/>
+  <text class="sec" x="44" y="182">Self-Hosted Stage 1 Apps vs GCC 13.3 -O3 / Python (Lower is Faster)</text>
+
+  <text class="lbl" x="44" y="210">fft_self_contained (4096)</text>
+  <rect class="track" x="220" y="198" width="150" height="10" rx="3"/>
+  <rect class="green" x="220" y="198" width="140" height="10" rx="3"/>
+  <rect class="track" x="220" y="212" width="150" height="10" rx="3"/>
+  <rect class="blue"  x="220" y="212" width="137" height="10" rx="3"/>
+  <text class="val" x="378" y="213">373 / 365 µs</text>
+  <text class="muted" x="44" y="224">98% of GCC -O3 · own cos/sin</text>
+
+  <text class="lbl" x="44" y="256">fft_self_contained (1024)</text>
+  <rect class="track" x="220" y="244" width="150" height="10" rx="3"/>
+  <rect class="green" x="220" y="244" width="128" height="10" rx="3"/>
+  <rect class="track" x="220" y="258" width="150" height="10" rx="3"/>
+  <rect class="blue"  x="220" y="258" width="124" height="10" rx="3"/>
+  <text class="val" x="378" y="259">76.9 / 74.6 µs</text>
+  <text class="muted" x="44" y="270">97% of GCC -O3 · err 9.3e-8</text>
+
+  <text class="lbl" x="44" y="302">ode_rk4_nbody (8×100)</text>
+  <rect class="track" x="220" y="290" width="150" height="10" rx="3"/>
+  <rect class="green" x="220" y="290" width="133" height="10" rx="3"/>
+  <rect class="track" x="220" y="304" width="150" height="10" rx="3"/>
+  <rect class="blue"  x="220" y="304" width="106" height="10" rx="3"/>
+  <text class="val" x="378" y="305">133 / 106 µs</text>
+  <text class="muted" x="44" y="316">dE/E = 1.15e-16 (0.5 ULP)</text>
+
+  <text class="lbl" x="44" y="348">cli_csv_stats (8,000 rows)</text>
+  <rect class="track" x="220" y="336" width="150" height="10" rx="3"/>
+  <rect class="green" x="220" y="336" width="11"  height="10" rx="3"/>
+  <rect class="track" x="220" y="350" width="150" height="10" rx="3"/>
+  <rect class="blue"  x="220" y="350" width="144" height="10" rx="3"/>
+  <text class="val green" x="378" y="351">3.15 / 42.0 ms</text>
+  <text class="muted" x="44" y="362">13.3× faster than Python 3</text>
+
+  <rect class="green" x="44" y="382" width="10" height="10" rx="2"/>
+  <text class="muted" x="60" y="391">jot Stage 1 (jotc3 built)</text>
+  <rect class="blue" x="210" y="382" width="10" height="10" rx="2"/>
+  <text class="muted" x="226" y="391">GCC 13.3 -O3 / Python 3</text>
+
+  <!-- Right panel: lib/math.jots accuracy & speed + Stage 1 build -->
+  <rect class="panel" x="472" y="156" width="420" height="134"/>
+  <text class="sec" x="488" y="180">Pure .jots lib/math.jots (65,536 f64, Colab EPYC)</text>
+  <text class="lbl" x="488" y="204">exp / log</text>
+  <text class="val green" x="612" y="204">13.6 / 14.6 ns/el</text>
+  <text class="muted" x="760" y="204">err ≤ 2.22e-16</text>
+  <text class="lbl" x="488" y="226">sin / cos</text>
+  <text class="val green" x="612" y="226">22.2 / 22.0 ns/el</text>
+  <text class="muted" x="760" y="226">err ≤ 2.22e-16</text>
+  <text class="lbl" x="488" y="248">atan2</text>
+  <text class="val blue" x="612" y="248">25.0 ns/el (70%)</text>
+  <text class="muted" x="760" y="248">err ≤ 2.22e-16</text>
+  <text class="lbl" x="488" y="270">pow</text>
+  <text class="val amber" x="612" y="270">65.4 ns/el</text>
+  <text class="muted" x="760" y="270">err ≤ 1.21e-15</text>
+
+  <rect class="panel" x="472" y="302" width="420" height="102"/>
+  <text class="sec" x="488" y="326">Stage 1 Fixed Point &amp; Language Capabilities</text>
+  <text class="lbl" x="488" y="348">jotc2==jotc3 (155619df…0f24)</text>
+  <text class="val purple" x="720" y="348">108 ms · 1,408 KiB</text>
+  <text class="lbl" x="488" y="370">5 @import lib/ modules</text>
+  <text class="val" x="720" y="370">math/prng/strconv/…</text>
+  <text class="muted" x="488" y="392">Nested/array structs · local.buf · utf8("…") · 12 args · 64 @types · --diag</text>
+</svg>

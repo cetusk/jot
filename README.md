@@ -39,16 +39,17 @@ C / C++ / Fortran、および既存のコンパイラ基盤（LLVM / GCC）が�
 - **フェーズ別実装仕様**
   - [docs/MILESTONE_0_1_SPEC.md](docs/MILESTONE_0_1_SPEC.md) / [docs/PHASE_1_SPEC.md](docs/PHASE_1_SPEC.md) / [docs/PHASE_1_2_SPEC.md](docs/PHASE_1_2_SPEC.md) / [docs/PHASE_2_SPEC.md](docs/PHASE_2_SPEC.md)
   - [docs/PHASE_2_1_SPEC.md](docs/PHASE_2_1_SPEC.md) / [docs/PHASE_2_2_SPEC.md](docs/PHASE_2_2_SPEC.md) / [docs/PHASE_2_3_SPEC.md](docs/PHASE_2_3_SPEC.md) / [docs/PHASE_2_4_SPEC.md](docs/PHASE_2_4_SPEC.md) / [docs/PHASE_2_5_SPEC.md](docs/PHASE_2_5_SPEC.md)
-  - [docs/PHASE_S1_SPEC.md](docs/PHASE_S1_SPEC.md) / [docs/PHASE_S2_SPEC.md](docs/PHASE_S2_SPEC.md) / [docs/PHASE_S3_SPEC.md](docs/PHASE_S3_SPEC.md) / [docs/PHASE_S4_SPEC.md](docs/PHASE_S4_SPEC.md) / [docs/PHASE_S5_SPEC.md](docs/PHASE_S5_SPEC.md) / [docs/PHASE_3_SPEC.md](docs/PHASE_3_SPEC.md) / [docs/PHASE_3_5_SPEC.md](docs/PHASE_3_5_SPEC.md) / [docs/PHASE_4_1_SPEC.md](docs/PHASE_4_1_SPEC.md) / [docs/PHASE_4_2_SPEC.md](docs/PHASE_4_2_SPEC.md) / [docs/PHASE_4_2_5_SPEC.md](docs/PHASE_4_2_5_SPEC.md)
+  - [docs/PHASE_S1_SPEC.md](docs/PHASE_S1_SPEC.md) / [docs/PHASE_S2_SPEC.md](docs/PHASE_S2_SPEC.md) / [docs/PHASE_S3_SPEC.md](docs/PHASE_S3_SPEC.md) / [docs/PHASE_S4_SPEC.md](docs/PHASE_S4_SPEC.md) / [docs/PHASE_S5_SPEC.md](docs/PHASE_S5_SPEC.md) / [docs/PHASE_3_SPEC.md](docs/PHASE_3_SPEC.md) / [docs/PHASE_3_5_SPEC.md](docs/PHASE_3_5_SPEC.md) / [docs/PHASE_4_1_SPEC.md](docs/PHASE_4_1_SPEC.md) / [docs/PHASE_4_2_SPEC.md](docs/PHASE_4_2_SPEC.md) / [docs/PHASE_4_2_5_SPEC.md](docs/PHASE_4_2_5_SPEC.md) / [docs/PHASE_4_3_SPEC.md](docs/PHASE_4_3_SPEC.md)
 
-## 現在の到達点（Phase 2.1〜2.5 ＋ Stage 1 セルフホスト ＋ Phase 3 / 3.5 ＋ Phase 4.0〜4.2.5 完了）
+## 現在の到達点（Phase 2.1〜2.5 ＋ Stage 1 セルフホスト ＋ Phase 3 / 3.5 ＋ Phase 4.0〜4.3 完了）
 
-- **型・制御フロー**：全スカラ型＋ SIMD、`@type struct` / `enum`、`wave.if` / `switch` / `while`、検査付き除算、自動スピルフレーム、`@module` + `call.direct`（静的スタック上限証明）
-- **メモリ安全と標準ライブラリ**：`ScopedVaArena` と借用／非重複／2冪証明、検証済み `stdlib/`（`Vec` / `Str` [320B `@const` UTF-8 DFA] / `HashMap` / `RingBuf` / Shell & 8-bit LSD Radix ソート）
+- **型・制御フロー・言語表現力（Phase 2.1〜4.3）**：全スカラ型＋ SIMD、`@type struct`（ネストパス＆固定長配列 `array<T,K>`＋動的 `%k` 境界証明）/ `enum`（最大 64 `@type`）、`utf8("...")` 文字列リテラル、`local.buf<T,N>` 検証済みローカル領域、12 引数 `@axiom`/`@fn`、`wave.if` / `switch` / `while`、検査付き除算、自動スピルフレーム、`@module` + `call.direct`、ソース位置付き診断（Stage 0 `file:line:col` / Stage 1 `--diag`）
+- **純粋 `.jots` `@import` 標準ライブラリ `lib/` ＆ 実用アプリ実証（Phase 4.3）**：外部 `libm` なしの `lib/math.jots`（`sin`/`cos`/`tan`/`atan2`/`exp`/`log`/`log2`/`pow`/`tanh`、`f64` **1 ULP `<= 2.22e-16`**）・`lib/prng.jots`・`lib/strconv.jots`・`lib/bytes.jots`・`lib/sort.jots`。Stage 1 (`jotc3`) 単独ビルドで自前回転因子 FFT 4096（**GCC 13 `-O3` の 98%**）・8 体 RK4 N-body（**`dE/E = 1.15e-16`**）・8,000 行 CSV 統計 CLI（**3.15 ms / Python 比 13.3× / 30 KB zero-libc**）を実測実証
+- **メモリ安全とホスト連携コンテナ**：`ScopedVaArena` と借用／非重複／2冪証明、検証済み `stdlib/`（`Vec` / `Str` [320B `@const` UTF-8 DFA] / `HashMap` / `RingBuf` / Shell & 8-bit LSD Radix ソート）
 - **Capability I/O**：`@cap.grant(...)` と封印ゲート経由の `stdio` / `fs` / `clock` / `args`、`SupervisoryWatchdog` 監視下の `jot run`
 - **スタンドアロン AOT**：`jot build` が外部リンカなしで `.dll` / `.obj` / `.o` / `.so` / `elf-exe`（x86-64・AArch64）/ `.ptx` と C23 / Rust FFI を出力（検証済み純粋ユニットのみ）
-- **スタンドアロン実行バイナリ（Phase S1〜S2）**：`jot build --format pe-exe / elf-exe` が CRT / libc・外部リンカなしの Windows `.exe`（`kernel32.dll` のみ）と Linux 静的 ELF（x86-64・AArch64）を出力（`@import`・`@const` 静的バイト表・`cap.args_count`・`cap.fs_write_exec`・最大 2,047 関数対応）
-- **Stage 1 自己ホスト最適化コンパイラ＋独立 Minimal TCB 検証器（Phase S3〜4.2.5）**：100% 純粋 `.jots` 記述のネイティブ最適化コンパイラ [stage1/jotc.jots](stage1/jotc.jots)（509 関数・`1 MiB` VA アリーナ・最大 2,047 関数対応・GPR/YMM グラフ彩色・15 YMM ゼロスピル・独立 Minimal TCB 検証器 `JOT-S1-CERT/1`＋静的 WCET 証明・`--verify` 自己認証・`pe-exe`/`elf-exe`/`dll`/`elf-so` 出力）が `jot0 → jotc1 → jotc2 → jotc3` で **`SHA-256(jotc2) == SHA-256(jotc3)`** ＆ **Peak RSS 384 KiB（単体カーネル）／1,024 KiB（自己コンパイル＆2,047 関数モジュール）** を達成
+- **スタンドアロン実行バイナリ（Phase S1〜S2）**：`jot build --format pe-exe / elf-exe` が CRT / libc・外部リンカなしの Windows `.exe`（`kernel32.dll` のみ）と Linux 静的 ELF（x86-64・AArch64）を出力（`@import` 最大 256 ファイル・`@const`・`cap.args_count`・`cap.fs_write_exec`・最大 2,047 関数対応）
+- **Stage 1 自己ホスト最適化コンパイラ＋独立 Minimal TCB 検証器（Phase S3〜4.3）**：100% 純粋 `.jots` 記述のネイティブ最適化コンパイラ [stage1/jotc.jots](stage1/jotc.jots)（541 関数・`1 MiB` VA アリーナ・最大 2,047 関数対応・Stage 0 完全パリティ・独立 Minimal TCB 検証器 `JOT-S1-CERT/1`＋静的 WCET 証明・`--verify`/`--diag`・`pe-exe`/`elf-exe`/`dll`/`elf-so` 出力）が `jot0 → jotc1 → jotc2 → jotc3` で **`SHA-256(jotc2) == SHA-256(jotc3)`** ＆ **Peak RSS 640 KiB（実アプリ 11–15 ms ビルド）／1,408 KiB（自己コンパイル 108 ms）** を達成
 - **純粋 `.jots` HPC・AI カーネル 11 種（Phase 3 / 3.5）**：`gemm_f32`（**Core i7-12700K 8 P-core で 950.4 GFLOP/s**・6,144 B 検証済 DLL・EPYC `256³` OpenBLAS 超え）、`flash_attn_tile_f32`（4 クエリ K/V 再利用・0 B 追加ヒープ）、`fft_radix4_f32`（64K で FFTW3 の 87.6%）、`q8_gemm_f32` / `q8_gemv_f32`（#1）、`softmax_f32`（PyTorch 比 2.06×）、`rmsnorm_f32`（PyTorch 比 11.5×）、`triad_nt_f32`（#1）、`stencil_heat2d_f32`、`spmv_csr_f32`、`gemv_f32`
 - **ハードリアルタイム核（Phase 4.0 / 4.1）**：`req proof.zero_alloc()` と `req proof.wcet_cycles(N)` を Stage 0 / Stage 1 / ARM64（`JOT-ARM64-CERT/2`）の独立マシン語 WCET 解析器が静的検証。純粋 `.jots` カーネル 3 種（`rt_pid_control_f32` 2.46 µs #1・`rt_rigid_step_f32`・`rt_audio_biquad_f32`）と [src/jot_realtime.hpp](src/jot_realtime.hpp)（`RtClock` / `RtTripleBuffer` / `RtFixedStep` / `RtFramePacer`、4 kHz 1,000 フレーム **0 デッドライン逸脱**）
 - **ゼロ CUDA SDK・GPU PTX バックエンド＆独立 GPU TCB（Phase 4.2 / 4.2.5）**：ゼロ `nvcc`・ゼロ LLVM で PTX 7.0+ を直接合成し、独立 `JOT-PTX-CERT/1`（[src/jot_ptx_tcb.hpp](src/jot_ptx_tcb.hpp)：バリア一様性・32 バンク衝突フリー・シェアードメモリ境界・WCET）＋CTA/ワープエミュレータ＋動的 `libcuda.so.1`/`nvcuda.dll` 実機実行・`GpuRtBridge`（[src/jot_cuda_runtime.hpp](src/jot_cuda_runtime.hpp)）を提供（**RTX 3070 Ti GEMM `4,145 GF/s`・Reduce `556 GB/s` [91.4% 理論帯域]**、**Colab Tesla T4 GEMM `2048³` `2,095 GF/s` [4.43×]・Reduce `288 GB/s` [90.0%]・5 カーネル PTX ビルド 19 ms [nvcc 比 39.1×]**、100 万剛体 139.4 µs [PyTorch 比 4.56×]、41/41 実機ビット一致）
@@ -58,7 +59,7 @@ C / C++ / Fortran、および既存のコンパイラ基盤（LLVM / GCC）が�
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts\build.ps1        # bin\jot.exe + bin\jot_tests.exe（/W4 /WX、中間生成物ゼロ）
-.\bin\jot_tests.exe --review                                    # 43 スイート + 1,139 レビュー検査
+.\bin\jot_tests.exe --review                                    # 44 スイート + 1,249 レビュー検査
 
 # Stage 1 自己ホスト 3 段不動点ブートストラップ（jot0 -> jotc1 -> jotc2 -> jotc3）
 powershell -ExecutionPolicy Bypass -File scripts\bootstrap_stage1.ps1

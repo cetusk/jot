@@ -345,11 +345,37 @@ Phase 4.3（マルチアーキ Stage 1 展開）へ進む前に、構造ブロ�
 
 ---
 
-## 13. 正直な残課題と Phase 4.3〜4.4 への展望
+## 13. Phase 4.3：数値・初等数学・言語表現力 ＆ `@import "lib/..."` 実用アプリ実証（Colab AMD EPYC 7B12 実測）
+
+マルチアーキ展開（Phase 5）に進む前に、単体アーキ（x86-64）上で **「複雑な科学計算と実用プログラムを純粋 `.jots` で普通に開発できる」** 言語基盤・初等数学・標準ライブラリ・Stage 1 完全パリティを確立しました（仕様：[PHASE_4_3_SPEC.md](PHASE_4_3_SPEC.md)）。
+
+![jot Phase 4.3 Practical Pure-.jots Math, Expressiveness & Self-Hosted Apps](assets/p43_practical_language.svg)
+
+### 13.1 Stage 1 (`jotc3`) ライブ不動点・ビルド速度・Peak RSS（Colab AMD EPYC 7B12）
+- 自己ホストコンパイラ `stage1/jotc`（541 関数・Stage 0 完全パリティ：`utf8("...")`・`@type enum`・ネスト/配列構造体＋動的 `%k` 境界証明・`local.buf`・12 引数・64 `@type`・256 `@import`・`--diag`）が Colab 上で不動点 `SHA-256(jotc2) == SHA-256(jotc3)`（`155619df…0f24`・クロス OS バイト完全一致）を達成。
+- **ビルド速度＆省メモリ**：3 本の実証アプリ＋`lib/math` ベンチ合計 **48 ms・Peak RSS 640 KiB**（GCC 13.3 `-O3` の `821 ms`・`46,592 KiB` 比で **17.1× 高速・72.8× 省メモリ**）。自己コンパイルも **108 ms・1,408 KiB**。
+
+### 13.2 純粋 `.jots` 実用アプリ・複雑科学計算 3 本（Stage 1 `jotc3` 生成バイナリ vs GCC 13.3 / Python 3）
+
+| プログラム（すべて `@import "lib/..."` 純粋 `.jots`） | バイナリサイズ | `jot` Stage 1 (`jotc3`) | 参照（GCC 13.3 `-O3` / Python） | 比率 / 精度 |
+|---|---:|---:|---:|---|
+| **`kernels/fft_self_contained_f32.jots`** (`N=4096`, 自前 `cos`/`sin`) | 17,144 B (`.so`) | **372.8 µs** | 364.7 µs (GCC 13) | **GCC の 98%** · `rel_l2 = 1.09e-7` |
+| **`kernels/fft_self_contained_f32.jots`** (`N=1024`, 自前 `cos`/`sin`) | 17,144 B (`.so`) | **76.9 µs** | 74.6 µs (GCC 13) | **GCC の 97%** · `rel_l2 = 9.33e-8` |
+| **`kernels/ode_rk4_nbody_f64.jots`** (8 体×100 ステップ RK4) | 17,144 B (`.so`) | **133.3 µs** | 106.4 µs (GCC 13) | **GCC の 80%** · 状態誤差 `1.11e-16` · **エネルギー保存 `1.15e-16` (0.5 ULP)** |
+| **`examples/cli_csv_stats.jots`** (8,000 行 CSV 統計 CLI) | **30,264 B** (zero-libc `elf-exe`) | **3.15 ms** | 41.98 ms (Python 3) | **13.3× 高速** · `count`/`mean`/`stddev`/`median`/`geomean` 全桁一致 |
+
+### 13.3 純粋 `.jots` 初等数学ライブラリ `lib/math.jots`（65,536 `f64` 要素・Colab EPYC 7B12）
+- 外部 `libm` 一切なしの純粋 `.jots` `@fn` ライブラリ（Stage 1 `jotc3` で生成）で、**`sin`/`cos`/`exp`/`log`/`atan2` 全関数が最大相対誤差 `<= 2.22e-16`（1 ULP）**、`pow` も `1.21e-15` を達成。
+- 実行速度：`exp` **13.6 ns/el**、`log` **14.6 ns/el**、`cos`/`sin` **22.0–22.2 ns/el**、`atan2` **25.0 ns/el**（glibc `libm` の 70%）、`pow` **65.4 ns/el**（※GCC `-O3 -march=native` は 65K ループを 4-wide AVX2 `libmvec` へ自動ベクトル化するため、スカラ `@fn` の `jot` はスカラ glibc `libm` と実質同等のスループット）。
+- **Dual-OS 品質ゲート**：GPT-6.3 Astra の独立クロスレビュー（Suite 44）指摘 12 件（40 チェック）を全件修正し、Windows MSVC (`/W4 /WX`)・WSL GCC 13.3 (`-Wall -Wextra -Werror`) ともに **警告 0・44/44 スイート・1,249/1,249 レビュー検査全通過**。
+
+---
+
+## 14. 正直な残課題と Phase 4.4〜5 への展望
 
 ### 現時点で正直に残っている課題
+- **実用 OS I/O・動的アリーナ・言語内並列＆封印 Outbound FFI**：ファイル記述子ストリーミング（`open`/`seek`/`append`/`stat`/`readdir`/`mkdir`）、`stderr`/環境変数/`sleep`、`.jots` 内からの動的アリーナ拡張・マルチコア並列・TCP/UDP ソケット・封印 Outbound C-FFI ゲートは次ステップ **Phase 4.4** で実装予定。
 - **Tensor Core（`mma.sync`）および fp16/bf16 混合精度**：`gpu_gemm_f32` は FP32 CUDA Core ベースの `64×64×16` レジスタタイルで RTX 3070 Ti 4.15 TFLOP/s・Tesla T4 2.09 TFLOP/s まで到達したが、Tensor Core（`mma.sync`）やダブルバッファ非同期コピー（`cp.async`）は今後の拡張余地。
-- **Stage 1 `jotc` からの直接マルチアーキ出力**：現在 ARM64 NEON（`elf-obj`/`elf-so`/`elf-exe`＋WCET）と GPU PTX は Stage 0 で完結済み。次ステップの **Phase 4.3** で Stage 1 `stage1/jotc` 自身のバックエンドを分離し、自己ホスト `jotc` から ARM64 / RISC-V 64（RVV 1.0）を直接出力・認証できるようにする。
 
-### 次ステップ：Phase 4.3（マルチアーキ Stage 1：RISC-V 64/RVV ＋ Stage 1 ARM64）→ 4.4（ゲーム／物理エンジン基盤）
-ブロッカー解除・ARM64 ゼロリンカ AOT/WCET・GPU 4.43× 高速化（4.2.5）まで完結した今、次は **Phase 4.3（マルチアーキテクチャ展開：RISC-V 64/RVV ＋ Stage 1 バックエンド分離）**、そして総仕上げの **Phase 4.4（大規模 SoA ECS・CPU＋GPU 協調リアルタイム物理・ゲームエンジン基盤）** へ進みます！
+### 次ステップ：Phase 4.4（実用 OS I/O・動的メモリ・並列・封印 FFI）→ 4.5（リアルタイム物理／ゲーム基盤）→ Phase 5（マルチアーキ完全展開）
+単体アーキで複雑な科学計算と実用 CLI を純粋 `.jots`＋自己ホスト `jotc` で完結できるようになった今、次は **Phase 4.4（実用 OS I/O・動的アリーナ・マルチコア並列・封印 Outbound FFI・ネットワーク）** へ進み、単体アーキ上の実用言語を完成させたうえで **Phase 4.5（ゲーム／物理基盤）** → **Phase 5（Stage 1 ARM64 / RISC-V RVV 一斉展開）** へ向かいます！
