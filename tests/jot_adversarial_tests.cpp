@@ -13575,7 +13575,7 @@ void negative(const fs::path& dir) {
         for (std::string fmt : {"pe-exe","elf-exe"}) {
             const auto [rc,line] = stage1 ? s1::child(dir/s3::compiler,{"qa43.jots","eight43",fmt}) :
                 cli(dir,"build --no-cache qa43.jots --format "+fmt+" -o eight43");
-            check(rc && (stage1 ? line=="ERROR 5\n" : line.contains("at most 7")),"4.3 "+fmt+" eight args "+line);
+            check(rc && (stage1 ? line=="ERROR 5\n" : line.contains("aot.exe_requires_self_provisioned_params")),"4.3 "+fmt+" eight args "+line);
         }
     }
     for (const auto& [what,src] : bad_indices())

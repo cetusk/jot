@@ -350,10 +350,6 @@ inline std::expected<Plan, std::string> make_plan(const EmitInput& in, bool exe 
     if (c.params.size() > abi::kKernelCtxMaxArgs) {
         return err("aot.too_many_params", "{} parameters (KernelCtx carries at most {})", c.params.size(), abi::kKernelCtxMaxArgs);
     }
-    if (exe && c.params.size() > abi::kKernelCtxCoreArgs) {  // Phase 4.3: the standalone .data KernelCtx has no extension tail
-        return err("aot.too_many_params", "{} parameters: a standalone executable entry carries at most {} (KernelCtx without the "
-                   "KernelCtxExt tail; 8..12 parameters are dll / so / FFI only)", c.params.size(), abi::kKernelCtxCoreArgs);
-    }
 
     P.sym = "jot_" + in.unit_name;
     P.body_sym = "__jot_body_" + in.unit_name;

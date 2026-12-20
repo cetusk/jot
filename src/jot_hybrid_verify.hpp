@@ -6167,9 +6167,19 @@ struct Tier2 {
             // Phase 2.1: a v<4,f64> window (vaddpd / vshufpd / vunpckhpd / vaddsd) reduces 4 qword lanes.
             // Phase 4.3: a reduce.max window (vmaxps / vmaxpd ... vmaxss / vmaxsd) is the same tree with the ordered,
             // non-commutative fmax(p, q) = p > q ? p : q (term op 3; the operand order is part of the proof).
+            // Phase 4.4.5: a spilled YMM source can be reloaded from its canonical [rsp + disp] slot between
+            // vextractf128 and the first binary step; track exact [rsp + disp] spill slots soundly.
+            auto is_rsp_vec_load = [](const XInst& inst) {
+                return inst.mem && inst.m.base == 4 && inst.m.index < 0 &&
+                       (is_vex_op(inst, 1, 0, 0x10) || is_vex_op(inst, 1, 1, 0x10) || is_vex_op(inst, 1, 0, 0x28) || is_vex_op(inst, 1, 1, 0x28));
+            };
+            auto is_rsp_vec_store = [](const XInst& inst) {
+                return inst.mem && inst.m.base == 4 && inst.m.index < 0 &&
+                       (is_vex_op(inst, 1, 0, 0x11) || is_vex_op(inst, 1, 1, 0x11) || is_vex_op(inst, 1, 0, 0x29) || is_vex_op(inst, 1, 1, 0x29));
+            };
             bool pd = false, mx = false;
             for (size_t q = i + 1; q < X.size() && X[q].flow == Flow::Seq; ++q) {
-                if (is_vex_op(X[q], 3, 1, 0x19)) continue;
+                if (is_vex_op(X[q], 3, 1, 0x19) || is_rsp_vec_load(X[q]) || is_rsp_vec_store(X[q])) continue;
                 pd = is_vex_op(X[q], 1, 1, 0x58) || is_vex_op(X[q], 1, 3, 0x58) || is_vex_op(X[q], 1, 1, 0x5F) || is_vex_op(X[q], 1, 3, 0x5F);
                 mx = is_vex_op(X[q], 1, pd ? 1 : 0, 0x5F);
                 break;
@@ -6178,12 +6188,47 @@ struct Tier2 {
             const uint8_t jopc = mx ? 0x5F : 0x58;
             const int nl = pd ? 4 : 8;
             for (int l = 0; l < nl; ++l) v[size_t(src)][size_t(l)] = T.mk(0, l, 0);
+            std::map<int64_t, std::array<int, 8>> spill_slots;
+            for (size_t k = i; k-- > 0;) {
+                const XInst& p = X[k];
+                if (p.flow != Flow::Seq || p.call) break;
+                if ((is_rsp_vec_load(p) || is_rsp_vec_store(p)) && p.L && p.reg == src) {
+                    spill_slots[p.m.disp] = v[size_t(src)];
+                    break;
+                }
+                if (x86_vec_dst(p) == src) break;
+                if (p.mem && p.m.base == 4 && !is_rsp_vec_load(p)) break;
+                if (!p.vex && (p.reg == 4 || p.rm == 4 || p.embedded == 4)) break;
+            }
             int result_reg = -1;
             bool broken = false;
             size_t j = i;
             for (; j < X.size(); ++j) {
                 const XInst& x = X[j];
                 if (x.flow != Flow::Seq) break;
+                if (is_rsp_vec_store(x)) {
+                    const int64_t lo = x.m.disp, hi = x.m.disp + (x.L ? 32 : 16);
+                    for (auto it = spill_slots.begin(); it != spill_slots.end();) {
+                        if (it->first < hi && it->first + 32 > lo) it = spill_slots.erase(it);
+                        else ++it;
+                    }
+                    std::array<int, 8> d = v[size_t(x.reg)];
+                    if (!x.L) {
+                        for (int l = nl / 2; l < 8; ++l) d[size_t(l)] = T.mk(2, opaque_id++, 0);
+                    }
+                    spill_slots[x.m.disp] = d;
+                    continue;
+                }
+                if (is_rsp_vec_load(x)) {
+                    std::array<int, 8> d{};
+                    for (auto& l : d) l = T.mk(2, opaque_id++, 0);
+                    if (auto it = spill_slots.find(x.m.disp); it != spill_slots.end()) {
+                        const int keep = x.L ? nl : (nl / 2);
+                        for (int l = 0; l < keep; ++l) d[size_t(l)] = it->second[size_t(l)];
+                    }
+                    v[size_t(x.reg)] = d;
+                    continue;
+                }
                 if (pd) {
                     // lanes are qwords: an xmm holds lanes 0..1, a ymm 0..3
                     std::array<int, 8> d{};

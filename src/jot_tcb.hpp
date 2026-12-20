@@ -5557,7 +5557,7 @@ inline VerificationCertificate verify_x64_multi(std::span<const uint8_t> code, c
     cert.uses_call_graph = pol.call_graph;
     if (spans.empty()) {
         spans.push_back(FunctionSpan{"entry", 0, uint32_t(std::min<size_t>(code.size(), UINT32_MAX)), pol.spill_frame, pol.spill_auto,
-                                     pol.max_scratch, pol.spill_gprs, pol.spill_xmms});
+                                     pol.max_scratch, pol.spill_gprs, pol.spill_xmms, pol.spill_auto ? pol.local_bytes : 0u});
     }
     cert.fn_count = uint32_t(spans.size());
     cert.uses_spill_frame = spans.front().has_spill_frame;
@@ -6075,6 +6075,10 @@ inline VerificationCertificate reverify_machine_code(std::span<const uint8_t> co
     pol.cap_gate_offset = c.cap_gate_offset;
     pol.rt = c.rt;  // Phase 4.1A: digest-bound requirements and argument bounds
     pol.local_bytes = c.local_bytes;  // Phase 4.3
+    if (c.uses_spill_frame && c.local_bytes != 0 && c.fn_spans.empty()) {
+        pol.spill_auto = true;
+        pol.max_scratch = kSpillAutoMaxScratch;
+    }
     pol.parallel = c.parallel_workers;  // Phase 4.4B
     return verify_x64(code, c.sha256_ir, pol, c.fn_spans);
 }
@@ -6102,7 +6106,7 @@ inline VerificationCertificate certify_unit(const UnitIR& ir, std::span<const ui
     }
     if (spans.empty() && synth.empty() && (ct.has_call_graph || gate)) {
         synth.push_back(FunctionSpan{ct.unit.empty() ? std::string("entry") : ct.unit, 0, body_end, ct.has_spill_frame, ct.spill_auto,
-                                     pol.max_scratch, ct.spill_save_gprs, ct.spill_save_xmms});
+                                     pol.max_scratch, ct.spill_save_gprs, ct.spill_save_xmms, ct.spill_auto ? ct.local_bytes : 0u});
     }
     if (gate) synth.push_back(FunctionSpan{std::string(kCapGateSpanName), *gate, kCapGateBytes, false, false, 0, 0, 0});
     if (!synth.empty()) spans = synth;

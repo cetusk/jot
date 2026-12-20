@@ -2777,7 +2777,7 @@ int cmd_build(const std::vector<std::string>& args, bool json, const CacheOption
 namespace run_ffi {
 inline uint64_t fn_add_u64(uint64_t a, uint64_t b, uint64_t, uint64_t) { return a + b; }
 inline uint64_t fn_fnv1a64(uint64_t buf, uint64_t len, uint64_t, uint64_t) {
-    uint64_t h = 1469598103934665603ULL;
+    uint64_t h = 14695981039346656037ULL;
     const auto* p = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(buf));
     for (uint64_t i = 0; i < len; ++i) h = (h ^ p[i]) * 1099511628211ULL;
     return h;
