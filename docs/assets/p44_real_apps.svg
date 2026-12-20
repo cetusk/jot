@@ -1,0 +1,98 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 430" width="920" height="430">
+  <defs>
+    <style>
+      .bg { fill: #0d1117; }
+      .panel { fill: #161b22; stroke: #30363d; stroke-width: 1; rx: 10; }
+      .title { font: 700 18px system-ui, -apple-system, sans-serif; fill: #f0f6fc; }
+      .sub { font: 400 12px system-ui, -apple-system, sans-serif; fill: #8b949e; }
+      .sec { font: 700 13.5px system-ui, -apple-system, sans-serif; fill: #e6edf3; }
+      .lbl { font: 600 11.5px ui-monospace, SFMono-Regular, monospace; fill: #c9d1d9; }
+      .muted { font: 400 11px system-ui, -apple-system, sans-serif; fill: #8b949e; }
+      .val { font: 700 12px ui-monospace, SFMono-Regular, monospace; fill: #f0f6fc; }
+      .green { fill: #3fb950; }
+      .blue { fill: #58a6ff; }
+      .amber { fill: #d29922; }
+      .purple { fill: #bc8cff; }
+      .gray { fill: #484f58; }
+      .track { fill: #21262d; }
+    </style>
+  </defs>
+  <rect class="bg" width="920" height="430" rx="12"/>
+  <text class="title" x="28" y="38">jot Phase 4.4 — Zero-Libc Real Apps: Streaming OS I/O, DynArena, HTTP/JSON &amp; Multi-Core</text>
+  <text class="sub" x="28" y="58">Google Colab Intel Xeon (8 vCPU) &amp; Local 20-Thread CPU · Stage 1 jotc3 Self-Hosted Builds · 45/45 Suites · 1,263/1,263 Review Checks</text>
+
+  <!-- KPI strip -->
+  <rect class="panel" x="28" y="74" width="206" height="68"/>
+  <text class="muted" x="42" y="94">ZERO-LIBC HTTP/1.1 SERVER</text>
+  <text class="val green" style="font-size:20px" x="42" y="118">21,660 req/s</text>
+  <text class="muted" x="42" y="134">Linux · Colab 6,901 rps · 48 KB</text>
+
+  <rect class="panel" x="246" y="74" width="206" height="68"/>
+  <text class="muted" x="260" y="94">PARALLEL MC (clone+futex)</text>
+  <text class="val blue" style="font-size:20px" x="260" y="118">14.38× / 6.81×</text>
+  <text class="muted" x="260" y="134">20T local / 8-vCPU · bit-exact</text>
+
+  <rect class="panel" x="464" y="74" width="206" height="68"/>
+  <text class="muted" x="478" y="94">NDJSON STREAM ANALYZER</text>
+  <text class="val amber" style="font-size:20px" x="478" y="118">11.44 ms (4.7×)</text>
+  <text class="muted" x="478" y="134">vs Python 54 ms · 40 KB exe</text>
+
+  <rect class="panel" x="682" y="74" width="210" height="68"/>
+  <text class="muted" x="696" y="94">STAGE 1 BUILD &amp; PEAK RSS</text>
+  <text class="val purple" style="font-size:20px" x="696" y="118">20–32 ms · 768K</text>
+  <text class="muted" x="696" y="134">Self: 187 ms · 1,408 KiB RSS</text>
+
+  <!-- Left panel: Multi-core scaling -->
+  <rect class="panel" x="28" y="156" width="430" height="248"/>
+  <text class="sec" x="44" y="182">cap.parallel_for Multi-Core Scaling (Bit-Exact Across All T)</text>
+
+  <text class="lbl" x="44" y="214">Colab 8-vCPU (T=1)</text>
+  <rect class="track" x="210" y="202" width="165" height="12" rx="3"/>
+  <rect class="gray"  x="210" y="202" width="12"  height="12" rx="3"/>
+  <text class="val" x="384" y="213">1.00×</text>
+  <text class="muted" x="44" y="228">23.18 s (10M samples)</text>
+
+  <text class="lbl" x="44" y="256">Colab 8-vCPU (T=2)</text>
+  <rect class="track" x="210" y="244" width="165" height="12" rx="3"/>
+  <rect class="blue"  x="210" y="244" width="23"  height="12" rx="3"/>
+  <text class="val" x="384" y="255">1.99×</text>
+  <text class="muted" x="44" y="270">11.67 s · 99.5% linear</text>
+
+  <text class="lbl" x="44" y="298">Colab 8-vCPU (T=all)</text>
+  <rect class="track" x="210" y="286" width="165" height="12" rx="3"/>
+  <rect class="green" x="210" y="286" width="76"  height="12" rx="3"/>
+  <text class="val green" x="384" y="297">6.81×</text>
+  <text class="muted" x="44" y="312">3.41 s · raw clone+futex</text>
+
+  <text class="lbl" x="44" y="340">Local Linux 20T (S1)</text>
+  <rect class="track" x="210" y="328" width="165" height="12" rx="3"/>
+  <rect class="green" x="210" y="328" width="153" height="12" rx="3"/>
+  <text class="val green" x="384" y="339">13.74×</text>
+  <text class="muted" x="44" y="354">20M samples · 0x6f1b…071a</text>
+
+  <text class="lbl" x="44" y="382">Local Win64 20T (S1)</text>
+  <rect class="track" x="210" y="370" width="165" height="12" rx="3"/>
+  <rect class="amber" x="210" y="370" width="160" height="12" rx="3"/>
+  <text class="val amber" x="384" y="381">14.38×</text>
+  <text class="muted" x="44" y="396">20M samples · CreateThread</text>
+
+  <!-- Right panel: Real apps & capabilities -->
+  <rect class="panel" x="472" y="156" width="420" height="128"/>
+  <text class="sec" x="488" y="180">3 Zero-Libc Pure-.jots Apps (Stage 1 jotc3 Built)</text>
+  <text class="lbl" x="488" y="206">cli_http_json_server</text>
+  <text class="val green" x="660" y="206">48.4 KB · 21,660 / 6,901 rps</text>
+  <text class="lbl" x="488" y="230">cli_stream_log_analyzer</text>
+  <text class="val amber" x="660" y="230">40.0 KB · 11.44 ms (4.7× Py)</text>
+  <text class="lbl" x="488" y="254">cli_parallel_mc</text>
+  <text class="val blue" x="660" y="254">38.5 KB · 14.38× / 6.81×</text>
+  <text class="muted" x="488" y="274">Exact Stage 0 == Stage 1 ir_root &amp; runtime parity on Win64 &amp; Linux</text>
+
+  <rect class="panel" x="472" y="296" width="420" height="108"/>
+  <text class="sec" x="488" y="320">Zero-Trust Minimal TCB Capabilities (Ops 1..38)</text>
+  <text class="lbl" x="488" y="344">OS I/O &amp; DynArena</text>
+  <text class="val" x="640" y="344">64 FD · stat/readdir · 4 GiB</text>
+  <text class="lbl" x="488" y="366">Net &amp; Sealed FFI</text>
+  <text class="val" x="640" y="366">TCP/UDP · allowlist C-FFI</text>
+  <text class="lbl" x="488" y="388">Fixed Point &amp; Gate</text>
+  <text class="val purple" x="640" y="388">c46c29f3… · 45/45 · 1,263</text>
+</svg>

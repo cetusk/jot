@@ -112,10 +112,12 @@ C++23 製 Stage 0 処理系から脱却し、**`jot` 自身で書かれた独立
   - 純粋 `.jots` `@import "lib/..."` 標準ライブラリ 5 種（`lib/math.jots` [1 ULP `<= 2.22e-16` `sin`/`cos`/`exp`/`log`/`atan2`/`tan`/`pow`/`tanh`]、`lib/prng.jots`、`lib/strconv.jots`、`lib/bytes.jots`、`lib/sort.jots`）
   - Colab AMD EPYC 7B12 実測（すべて Stage 1 `jotc3` 生成）：自前回転因子 FFT 4096 **372.8 µs（GCC 13 `-O3` の 98%・`1.09e-7`）**・8 体 RK4 N-body **133.3 µs（`dE/E = 1.15e-16` = 0.5 ULP）**・8,000 行 CSV 統計 CLI **3.15 ms（Python 比 13.3×・30 KB zero-libc・全桁一致）**・ビルド **11–15 ms / Peak RSS 640 KiB（GCC 比 72.8× 省メモリ）**
   - Windows MSVC / Linux GCC 13.3 両環境で **44/44 スイート・1,249/1,249 レビュー検査全通過（警告 0）**、Stage 1 不動点 `155619df…0f24` クロス OS バイト完全一致
-- **Phase 4.4（進行中）**：実用 OS I/O・動的アリーナ・並行実行 ＆ 封印 Outbound FFI（普通のアプリを純粋 `.jots` で完結）— [PHASE_4_4_SPEC.md](PHASE_4_4_SPEC.md)
-  - ストリーミングファイル記述子 I/O（`open`/`read`/`write`/`seek`/`append`/`close`/`stat`/`readdir`/`mkdir`）・`stderr`・環境変数・`sleep`・I/O クォータ解除オプション
-  - `.jots` 内からの安全な動的アリーナ確保／拡張（`cap.arena_alloc` / `grow`、境界・リークゼロ保証維持）
-  - `.jots` 内からのマルチコア並列ディスパッチ（`wave.parallel_for`）・封印 Outbound C-FFI ゲート（`@cap.grant(ffi)`）・TCP/UDP ソケット capability、および実用 CLI / データ処理 / 小型ネットワークツールの実測実証
+- **Phase 4.4（完了）**：実用 OS I/O・動的アリーナ・並行実行 ＆ 封印 Outbound FFI（普通のアプリを純粋 `.jots` で完結）— [PHASE_4_4_SPEC.md](PHASE_4_4_SPEC.md) / [SELF_HOSTING_BENCHMARK_REPORT.md](SELF_HOSTING_BENCHMARK_REPORT.md) §14
+  - ストリーミング FD I/O（64 ハンドル：`fs_open`/`fd_read`/`fd_write`/`seek`/`close`/`stat`/`mkdir`/`readdir`/`remove`）・`stderr_write`・`env_get`・`sleep_ns`・`--max-io-mb`/`--max-io-ops`/`--stdin-file`/`--env`/`--arg`
+  - ハンドルベース動的アリーナ `DynArena`（`@cap.grant(alloc)`：最大 4 GiB・UAF/二重解放ゼロ・`lib/dynvec.jots`）、RFC-8259 JSON ライブラリ `lib/json.jots`（200,027 ケースファズ済）、TCP/UDP ネットワーク（`@cap.grant(net)`）、許可リスト制封印 Outbound C-FFI（`@cap.grant(ffi)`）
+  - 言語内決定論的マルチコア並列ディスパッチ `cap.parallel_for`（`@cap.grant(parallel)`：Windows `CreateThread`・Linux 生 `clone`+`futex`・`jot run` `std::thread`）＋ Stage 1 (`stage1/jotc`) フルパリティ＆クロス OS 不動点（`c46c29f3…5cf5`・既存 208 成果物バイト完全一致）
+  - ゼロ libc 実アプリ 3 本（すべて Stage 1 `jotc3` 生成＆Stage 0 完全一致）：`cli_http_json_server`（48 KB・Linux **21,660 req/s** / Colab **6,901 req/s** / Win **4,270 req/s [Python 比 10.6×]**）、`cli_stream_log_analyzer`（40 KB・Colab **11.44 ms [Python 比 4.7×]**）、`cli_parallel_mc`（38 KB・**Win 14.38× / Linux 13.74× / Colab 8-vCPU 6.81×・全スレッド数ビット完全一致**）
+  - Windows MSVC / Linux GCC 13.3 両環境で **45/45 スイート・1,263/1,263 レビュー検査全通過（警告 0）**
 - **Phase 4.5（予定）**：リアルタイム・ゲーム／物理エンジン基盤
   - Phase 4.1（ゼロジッター時間契約・静的 WCET）＋ 4.2/4.2.5（GPU 合成）＋ 4.3/4.4（数学・構造体・並列・I/O・封印 FFI）を統合した大規模 SoA ECS・決定論的物理シミュレーション・CPU＋GPU 協調フレームパイプライン
 

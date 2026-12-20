@@ -371,11 +371,33 @@ Phase 4.3（マルチアーキ Stage 1 展開）へ進む前に、構造ブロ�
 
 ---
 
-## 14. 正直な残課題と Phase 4.4〜5 への展望
+## 14. Phase 4.4：実用 OS I/O・動的アリーナ・ネットワーク・封印 FFI・マルチコア並列 ＆ ゼロ libc 実アプリ 3 本（Colab 8-vCPU Xeon 実測）
+
+単体アーキ（x86-64）上での実用プログラミング言語完成として、ゼロトラスト Minimal TCB の安全性（本体 `no_syscall`・`no_indirect_branch`・UAF/境界外ゼロ）を一切緩めずに、実用 OS I/O・ハンドルベース動的アリーナ・TCP/UDP ネットワーク・許可リスト制封印 C-FFI・決定論的マルチコア並列を Stage 0 / Stage 1 全統一で完成させました（仕様：[PHASE_4_4_SPEC.md](PHASE_4_4_SPEC.md)）。
+
+![jot Phase 4.4 Zero-Libc Real Apps, Streaming I/O, HTTP/JSON & Multi-Core](assets/p44_real_apps.svg)
+
+### 14.1 Stage 1 (`jotc3`) ライブ不動点・実アプリビルド速度＆Peak RSS（Colab Intel Xeon 8 vCPU）
+- 自己ホストコンパイラ `stage1/jotc`（新 Capability `env`/`alloc`/`net`/`parallel`/`ffi`・ゲート操作 ID 9〜38・`JOT-S1-CERT/1` 完全対応）が Colab 上で不動点 `SHA-256(jotc2) == SHA-256(jotc3)`（`c46c29f3…5cf5`・クロス OS バイト完全一致）を達成。既存 208 成果物も旧 `jotc` とバイト完全一致を維持。
+- **自己コンパイル**：**187 ms / Peak RSS 1,408 KiB**。実アプリ 3 本も各 **20–32 ms / Peak RSS 768 KiB** でゼロ libc 静的 `elf-exe`（38–48 KB）を直接生成。
+
+### 14.2 ゼロ libc 純粋 `.jots` 実アプリ 3 本の実測結果（すべて Stage 1 `jotc3` 生成バイナリ）
+
+| 実アプリ（すべてゼロ libc・ゼロ `libpthread`） | バイナリサイズ | Colab 8-vCPU Xeon 実測 | ローカル実測（i7-12700K 20T） | 備考・検証結果 |
+|---|---:|---|---|---|
+| **`examples/cli_http_json_server.jots`**（HTTP/1.1＋JSON サーバ） | **48,384 B** (`elf-exe`) / **36,864 B** (`pe-exe` S0) | **6,901 req/s**（Python `http.server` 2,740 rps 比 **2.5×**） | **Linux 21,660 req/s** / **Windows 4,270 req/s**（Python 401 rps 比 **10.6×**） | `/health`・`/stats`・400/404/405/413・`/shutdown` 全 13 項目通過 |
+| **`examples/cli_stream_log_analyzer.jots`**（NDJSON ストリーミング解析） | **40,008 B** (`elf-exe`) / **29,184 B** (`pe-exe` S0) | **11.44 ms**（Python 54.02 ms 比 **4.7×**） | 247 KiB ログ 4–16 ms（Win/Linux・S0/S1 全バイト一致） | 4 KiB チャンク・`fs_stat`・`env_get`・`DynArena`・`lib/json.jots` |
+| **`examples/cli_parallel_mc.jots`**（マルチコア並列モンテカルロ） | **38,520 B** (`elf-exe`) | 10M サンプル `T=1`: 23.18 s → `T=2`: **1.99×** → `T=all`: **6.81×** | 20M サンプル **Win S1: 14.38×** / **Linux S1: 13.74×** | 生 `clone`+`futex` / `CreateThread`・**全スレッド数でダイジェスト完全一致** |
+
+- **Dual-OS 品質ゲート**：GPT-6.3 Astra の独立クロスレビュー（Suite 45）でコンパイラ・ランタイム・TCB・並列・ネットワーク本体は **不具合ゼロ**、純粋 `.jots` ライブラリ＆アプリ側の指摘 7 件（14 チェック）を全件修正し、Windows MSVC (`/W4 /WX`)・WSL GCC 13.3 (`-Wall -Wextra -Werror`) ともに **警告 0・45/45 スイート・1,263/1,263 レビュー検査全通過**。
+
+---
+
+## 15. 正直な残課題と Phase 4.5〜5 への展望
 
 ### 現時点で正直に残っている課題
-- **実用 OS I/O・動的アリーナ・言語内並列＆封印 Outbound FFI**：ファイル記述子ストリーミング（`open`/`seek`/`append`/`stat`/`readdir`/`mkdir`）、`stderr`/環境変数/`sleep`、`.jots` 内からの動的アリーナ拡張・マルチコア並列・TCP/UDP ソケット・封印 Outbound C-FFI ゲートは次ステップ **Phase 4.4** で実装予定。
 - **Tensor Core（`mma.sync`）および fp16/bf16 混合精度**：`gpu_gemm_f32` は FP32 CUDA Core ベースの `64×64×16` レジスタタイルで RTX 3070 Ti 4.15 TFLOP/s・Tesla T4 2.09 TFLOP/s まで到達したが、Tensor Core（`mma.sync`）やダブルバッファ非同期コピー（`cp.async`）は今後の拡張余地。
+- **TLS / HTTPS および非同期イベント多重化（`epoll`/`IOCP`）**：Phase 4.4 でブロッキング＋タイムアウト付き TCP/UDP と HTTP/1.1 サーバをゼロ libc で実現済み。高同時接続サーバ向けの `epoll`/`IOCP` イベントループや TLS は将来のライブラリ／Capability 拡張余地。
 
-### 次ステップ：Phase 4.4（実用 OS I/O・動的メモリ・並列・封印 FFI）→ 4.5（リアルタイム物理／ゲーム基盤）→ Phase 5（マルチアーキ完全展開）
-単体アーキで複雑な科学計算と実用 CLI を純粋 `.jots`＋自己ホスト `jotc` で完結できるようになった今、次は **Phase 4.4（実用 OS I/O・動的アリーナ・マルチコア並列・封印 Outbound FFI・ネットワーク）** へ進み、単体アーキ上の実用言語を完成させたうえで **Phase 4.5（ゲーム／物理基盤）** → **Phase 5（Stage 1 ARM64 / RISC-V RVV 一斉展開）** へ向かいます！
+### 次ステップ：Phase 4.5（リアルタイム物理／ゲームエンジン基盤）→ Phase 5（マルチアーキ完全展開）
+単体アーキ上で「初等数学・標準ライブラリ・OS ストリーミング I/O・動的アリーナ・ネットワーク・封印 FFI・マルチコア並列」まで実用プログラミング言語として完結した今、次は **Phase 4.5（大規模 SoA ECS・決定論的物理シミュレーション・CPU＋GPU 協調フレームパイプライン）**、そして確定した全仕様を一気に横展開する **Phase 5（Stage 1 バックエンド分離による ARM64 直接出力 ＋ RISC-V 64/RVV 1.0）** へ進みます！
