@@ -1,0 +1,204 @@
+@fn ecs_make_handle(id:u64, gen:u64) -> u64 {
+  proof.stack_bound(64)
+  %a:u64 = bit.shl(id, 32)
+  %lo:u64 = bit.shr(%a, 32)
+  %hi:u64 = bit.shl(gen, 32)
+  %h:u64 = bit.or(%hi, %lo)
+  wave.return(%h)
+}
+@fn ecs_handle_id(h:u64) -> u64 {
+  proof.stack_bound(64)
+  %a:u64 = bit.shl(h, 32)
+  %id:u64 = bit.shr(%a, 32)
+  wave.return(%id)
+}
+@fn ecs_handle_gen(h:u64) -> u64 {
+  proof.stack_bound(64)
+  %g:u64 = bit.shr(h, 32)
+  wave.return(%g)
+}
+@fn ecs_init(Meta:region_mut<u64,4>, SparseToDense:region_mut<u64,Cap>, DenseToSparse:region_mut<u64,Cap>, Gen:region_mut<u64,Cap>, FreeList:region_mut<u64,Cap>, Cap:u64) -> u64 {
+  proof.stack_bound(64)
+  %z:u64 = const.u64(0)
+  %one:u64 = const.u64(1)
+  %none:u64 = const.u64(18446744073709551615)
+  store.scalar(Meta, 0, %z)
+  store.scalar(Meta, 1, %z)
+  store.scalar(Meta, 2, Cap)
+  store.scalar(Meta, 3, %z)
+  wave.while iter(%i = %z) -> (%iE) {
+    proof.terminates(max_steps = Cap)
+    %go:bool = cmp.lt(%i, Cap)
+    wave.cond(%go)
+    proof.bounds(%i < Cap)
+    store.scalar(SparseToDense, %i, %none)
+    store.scalar(DenseToSparse, %i, %none)
+    store.scalar(Gen, %i, %one)
+    store.scalar(FreeList, %i, %z)
+    %i1:u64 = iadd(%i, 1)
+    wave.yield(%i1)
+  }
+  wave.return(%iE)
+}
+@fn ecs_count(Meta:region<u64,4>) -> u64 {
+  proof.stack_bound(64)
+  %n:u64 = load.scalar<u64>(Meta, 0)
+  wave.return(%n)
+}
+@fn ecs_alive(Meta:region<u64,4>, SparseToDense:region<u64,Cap>, Gen:region<u64,Cap>, h:u64, Cap:u64) -> u64 {
+  proof.stack_bound(64)
+  %a:u64 = bit.shl(h, 32)
+  %id:u64 = bit.shr(%a, 32)
+  %g:u64 = bit.shr(h, 32)
+  %next:u64 = load.scalar<u64>(Meta, 3)
+  %inc:bool = cmp.lt(%id, Cap)
+  %inn:bool = cmp.lt(%id, %next)
+  %in:bool = bit.and(%inc, %inn)
+  %z:u64 = const.u64(0)
+  %none:u64 = const.u64(18446744073709551615)
+  wave.if (%in) -> (%r:u64) {
+    proof.bounds(%id < Cap)
+    %cg:u64 = load.scalar<u64>(Gen, %id)
+    %d:u64 = load.scalar<u64>(SparseToDense, %id)
+    %same:bool = cmp.eq(%cg, %g)
+    %live:bool = cmp.ne(%d, %none)
+    %ok:bool = bit.and(%same, %live)
+    %v:u64 = select.scalar(%ok, 1, 0)
+    wave.yield(%v)
+  }
+  wave.else {
+    wave.yield(%z)
+  }
+  wave.return(%r)
+}
+@fn ecs_dense_slot(Meta:region<u64,4>, SparseToDense:region<u64,Cap>, Gen:region<u64,Cap>, h:u64, Cap:u64) -> u64 {
+  proof.stack_bound(64)
+  %a:u64 = bit.shl(h, 32)
+  %id:u64 = bit.shr(%a, 32)
+  %g:u64 = bit.shr(h, 32)
+  %next:u64 = load.scalar<u64>(Meta, 3)
+  %inc:bool = cmp.lt(%id, Cap)
+  %inn:bool = cmp.lt(%id, %next)
+  %in:bool = bit.and(%inc, %inn)
+  %none:u64 = const.u64(18446744073709551615)
+  wave.if (%in) -> (%r:u64) {
+    proof.bounds(%id < Cap)
+    %cg:u64 = load.scalar<u64>(Gen, %id)
+    %d:u64 = load.scalar<u64>(SparseToDense, %id)
+    %same:bool = cmp.eq(%cg, %g)
+    %v:u64 = select.scalar(%same, %d, %none)
+    wave.yield(%v)
+  }
+  wave.else {
+    wave.yield(%none)
+  }
+  wave.return(%r)
+}
+@fn ecs_spawn(Meta:region_mut<u64,4>, SparseToDense:region_mut<u64,Cap>, DenseToSparse:region_mut<u64,Cap>, Gen:region_mut<u64,Cap>, FreeList:region_mut<u64,Cap>, Cap:u64) -> u64 {
+  proof.stack_bound(64)
+  %z:u64 = const.u64(0)
+  %count:u64 = load.scalar<u64>(Meta, 0)
+  %ftop:u64 = load.scalar<u64>(Meta, 1)
+  %next:u64 = load.scalar<u64>(Meta, 3)
+  %room:bool = cmp.lt(%count, Cap)
+  wave.if (%room) -> (%r:u64) {
+    %hasf:bool = cmp.ne(%ftop, 0)
+    %ft1:u64 = isub(%ftop, 1)
+    %ftin:bool = cmp.lt(%ft1, Cap)
+    %usef:bool = bit.and(%hasf, %ftin)
+    wave.if (%usef) -> (%id:u64, %nf:u64, %nn:u64) {
+      proof.bounds(%ft1 < Cap)
+      %fid:u64 = load.scalar<u64>(FreeList, %ft1)
+      wave.yield(%fid, %ft1, %next)
+    }
+    wave.else {
+      %n1:u64 = iadd(%next, 1)
+      wave.yield(%next, %ftop, %n1)
+    }
+    %idok:bool = cmp.lt(%id, Cap)
+    wave.if (%idok) -> (%r2:u64) {
+      proof.bounds(%id < Cap)
+      proof.bounds(%count < Cap)
+      store.scalar(SparseToDense, %id, %count)
+      store.scalar(DenseToSparse, %count, %id)
+      %g:u64 = load.scalar<u64>(Gen, %id)
+      %c1:u64 = iadd(%count, 1)
+      store.scalar(Meta, 0, %c1)
+      store.scalar(Meta, 1, %nf)
+      store.scalar(Meta, 3, %nn)
+      %h:u64 = call.direct(ecs_make_handle, %id, %g)
+      wave.yield(%h)
+    }
+    wave.else {
+      wave.yield(%z)
+    }
+    wave.yield(%r2)
+  }
+  wave.else {
+    wave.yield(%z)
+  }
+  wave.return(%r)
+}
+@fn ecs_despawn(Meta:region_mut<u64,4>, SparseToDense:region_mut<u64,Cap>, DenseToSparse:region_mut<u64,Cap>, Gen:region_mut<u64,Cap>, FreeList:region_mut<u64,Cap>, Cap:u64, h:u64) -> u64 {
+  proof.stack_bound(64)
+  %none:u64 = const.u64(18446744073709551615)
+  %id:u64 = call.direct(ecs_handle_id, h)
+  %g:u64 = call.direct(ecs_handle_gen, h)
+  %count:u64 = load.scalar<u64>(Meta, 0)
+  %ftop:u64 = load.scalar<u64>(Meta, 1)
+  %inc:bool = cmp.lt(%id, Cap)
+  wave.if (%inc) -> (%r:u64) {
+    proof.bounds(%id < Cap)
+    %cg:u64 = load.scalar<u64>(Gen, %id)
+    %d:u64 = load.scalar<u64>(SparseToDense, %id)
+    %last:u64 = isub(%count, 1)
+    %same:bool = cmp.eq(%cg, %g)
+    %gnz:bool = cmp.ne(%g, 0)
+    %dlive:bool = cmp.lt(%d, %count)
+    %dok:bool = cmp.lt(%d, Cap)
+    %lok:bool = cmp.lt(%last, Cap)
+    %fok:bool = cmp.lt(%ftop, Cap)
+    %k1:bool = bit.and(%same, %gnz)
+    %k2:bool = bit.and(%dlive, %dok)
+    %k3:bool = bit.and(%lok, %fok)
+    %k4:bool = bit.and(%k1, %k2)
+    %ok:bool = bit.and(%k4, %k3)
+    wave.if (%ok) -> (%r1:u64) {
+      proof.bounds(%last < Cap)
+      %lid:u64 = load.scalar<u64>(DenseToSparse, %last)
+      %lidok:bool = cmp.lt(%lid, Cap)
+      wave.if (%lidok) -> (%r2:u64) {
+        proof.bounds(%d < Cap)
+        proof.bounds(%lid < Cap)
+        proof.bounds(%id < Cap)
+        proof.bounds(%last < Cap)
+        proof.bounds(%ftop < Cap)
+        store.scalar(DenseToSparse, %d, %lid)
+        store.scalar(SparseToDense, %lid, %d)
+        store.scalar(SparseToDense, %id, %none)
+        store.scalar(DenseToSparse, %last, %none)
+        %ng:u64 = iadd(%cg, 1)
+        %wrap:bool = cmp.gt(%ng, 4294967295)
+        %ng2:u64 = select.scalar(%wrap, 1, %ng)
+        store.scalar(Gen, %id, %ng2)
+        store.scalar(FreeList, %ftop, %id)
+        %f1:u64 = iadd(%ftop, 1)
+        store.scalar(Meta, 1, %f1)
+        store.scalar(Meta, 0, %last)
+        wave.yield(%last)
+      }
+      wave.else {
+        wave.yield(%none)
+      }
+      wave.yield(%r2)
+    }
+    wave.else {
+      wave.yield(%none)
+    }
+    wave.yield(%r1)
+  }
+  wave.else {
+    wave.yield(%none)
+  }
+  wave.return(%r)
+}

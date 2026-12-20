@@ -1,0 +1,164 @@
+@fn spatial_clamp_coord(v:f32, inv_cell:f32, g:u64) -> u64 {
+  proof.stack_bound(64)
+  %zf:f32 = const.f32(0.0)
+  %g1:u64 = isub(g, 1)
+  %gi:i32 = cast.trunc<i32>(%g1)
+  %gf:f32 = cast.i32_to_f32(%gi)
+  %t:f32 = fmul(v, inv_cell)
+  %t0:f32 = fmax(%t, %zf)
+  %t1:f32 = fmin(%t0, %gf)
+  %c32:i32 = cast.f32_to_i32_trunc(%t1)
+  %c:u64 = cast.sext<u64>(%c32)
+  wave.return(%c)
+}
+@fn spatial_cell_id(px:f32, py:f32, pz:f32, inv_cell:f32, g:u64) -> u64 {
+  proof.stack_bound(64)
+  %zf:f32 = const.f32(0.0)
+  %g1:u64 = isub(g, 1)
+  %gi:i32 = cast.trunc<i32>(%g1)
+  %gf:f32 = cast.i32_to_f32(%gi)
+  %tx:f32 = fmul(px, inv_cell)
+  %ty:f32 = fmul(py, inv_cell)
+  %tz:f32 = fmul(pz, inv_cell)
+  %ax:f32 = fmax(%tx, %zf)
+  %ay:f32 = fmax(%ty, %zf)
+  %az:f32 = fmax(%tz, %zf)
+  %bx:f32 = fmin(%ax, %gf)
+  %by:f32 = fmin(%ay, %gf)
+  %bz:f32 = fmin(%az, %gf)
+  %cx:i32 = cast.f32_to_i32_trunc(%bx)
+  %cy:i32 = cast.f32_to_i32_trunc(%by)
+  %cz:i32 = cast.f32_to_i32_trunc(%bz)
+  %ux:u64 = cast.sext<u64>(%cx)
+  %uy:u64 = cast.sext<u64>(%cy)
+  %uz:u64 = cast.sext<u64>(%cz)
+  %m0:u64 = imul(%uz, g)
+  %m1:u64 = iadd(%m0, %uy)
+  %m2:u64 = imul(%m1, g)
+  %id:u64 = iadd(%m2, %ux)
+  wave.return(%id)
+}
+@fn spatial_build_grid(N:u64, Pos:region<f32,PosLen>, Grid:region_mut<u64,GridLen>, Bodies:region_mut<u64,BodLen>, inv_cell:f32, g:u64, PosLen:u64, GridLen:u64, BodLen:u64) -> u64 {
+  proof.stack_bound(256)
+  %z:u64 = const.u64(0)
+  %cells:u64 = bit.shr(GridLen, 1)
+  %p0:bool = cmp.le(N, PosLen)
+  %pr1:u64 = isub(PosLen, N)
+  %p1:bool = cmp.le(N, %pr1)
+  %pr2:u64 = isub(%pr1, N)
+  %p2:bool = cmp.le(N, %pr2)
+  %b0:bool = cmp.le(N, BodLen)
+  %br1:u64 = isub(BodLen, N)
+  %b1:bool = cmp.le(N, %br1)
+  %f0:bool = bit.and(%p0, %p1)
+  %f1:bool = bit.and(%p2, %b0)
+  %f2:bool = bit.and(%f0, %f1)
+  %fit:bool = bit.and(%f2, %b1)
+  wave.if (%fit) -> (%res:u64) {
+    wave.while iter(%c = %z) -> (%cE) {
+      proof.terminates(max_steps = GridLen)
+      %go:bool = cmp.lt(%c, GridLen)
+      wave.cond(%go)
+      proof.bounds(%c < GridLen)
+      store.scalar(Grid, %c, %z)
+      %c1:u64 = iadd(%c, 1)
+      wave.yield(%c1)
+    }
+    %last:u64 = isub(%cells, 1)
+    wave.while iter(%i = %z) -> (%iE) {
+      proof.terminates(max_steps = N)
+      %go1:bool = cmp.lt(%i, N)
+      wave.cond(%go1)
+      proof.bounds(%i < N)
+      %iy:u64 = iadd(%i, N)
+      %iz:u64 = iadd(%iy, N)
+      proof.bounds(%i < PosLen)
+      proof.bounds(%iy < PosLen)
+      proof.bounds(%iz < PosLen)
+      %px:f32 = load.scalar<f32>(Pos, %i)
+      %py:f32 = load.scalar<f32>(Pos, %iy)
+      %pz:f32 = load.scalar<f32>(Pos, %iz)
+      %id0:u64 = call.direct(spatial_cell_id, %px, %py, %pz, inv_cell, g)
+      %over:bool = cmp.lt(%id0, %cells)
+      %id:u64 = select.scalar(%over, %id0, %last)
+      %idok:bool = cmp.lt(%id, %cells)
+      wave.if (%idok) {
+        proof.bounds(%id < %cells)
+        proof.bounds(%id < GridLen)
+        proof.bounds(%i < BodLen)
+        store.scalar(Bodies, %i, %id)
+        %n0:u64 = load.scalar<u64>(Grid, %id)
+        %n1:u64 = iadd(%n0, 1)
+        store.scalar(Grid, %id, %n1)
+      }
+      %i1:u64 = iadd(%i, 1)
+      wave.yield(%i1)
+    }
+    wave.while iter(%k = %z, %run = %z) -> (%kE, %runE) {
+      proof.terminates(max_steps = GridLen)
+      %go2:bool = cmp.lt(%k, GridLen)
+      wave.cond(%go2)
+      %kc:bool = cmp.lt(%k, %cells)
+      wave.if (%kc) -> (%run2:u64) {
+        proof.bounds(%k < %cells)
+        proof.bounds(%k < GridLen)
+        %cnt:u64 = load.scalar<u64>(Grid, %k)
+        %ko:u64 = iadd(%k, %cells)
+        proof.bounds(%ko < GridLen)
+        store.scalar(Grid, %ko, %run)
+        store.scalar(Grid, %k, %z)
+        %run1:u64 = iadd(%run, %cnt)
+        wave.yield(%run1)
+      }
+      wave.else {
+        wave.yield(%run)
+      }
+      %k1:u64 = iadd(%k, 1)
+      wave.yield(%k1, %run2)
+    }
+    wave.while iter(%j = %z, %placed = %z) -> (%jE, %placedE) {
+      proof.terminates(max_steps = N)
+      %go3:bool = cmp.lt(%j, N)
+      wave.cond(%go3)
+      proof.bounds(%j < N)
+      proof.bounds(%j < BodLen)
+      %cell:u64 = load.scalar<u64>(Bodies, %j)
+      %cok:bool = cmp.lt(%cell, %cells)
+      wave.if (%cok) -> (%q1:u64) {
+        proof.bounds(%cell < %cells)
+        proof.bounds(%cell < GridLen)
+        %co:u64 = iadd(%cell, %cells)
+        proof.bounds(%co < GridLen)
+        %base:u64 = load.scalar<u64>(Grid, %co)
+        %fill:u64 = load.scalar<u64>(Grid, %cell)
+        %slot:u64 = iadd(%base, %fill)
+        %sin:bool = cmp.lt(%slot, N)
+        wave.if (%sin) -> (%q2:u64) {
+          proof.bounds(%slot < N)
+          proof.bounds(%cell < GridLen)
+          %sd:u64 = iadd(%slot, N)
+          proof.bounds(%sd < BodLen)
+          store.scalar(Bodies, %sd, %j)
+          %fill1:u64 = iadd(%fill, 1)
+          store.scalar(Grid, %cell, %fill1)
+          %pl:u64 = iadd(%placed, 1)
+          wave.yield(%pl)
+        }
+        wave.else {
+          wave.yield(%placed)
+        }
+        wave.yield(%q2)
+      }
+      wave.else {
+        wave.yield(%placed)
+      }
+      %j1:u64 = iadd(%j, 1)
+      wave.yield(%j1, %q1)
+    }
+    wave.yield(%placedE)
+  }
+  wave.else {
+    wave.yield(%z)
+  }
+  wave.return(%res)
+}

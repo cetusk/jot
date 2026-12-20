@@ -92,6 +92,7 @@
 //     argument in r10 on every call.direct (r10 must be declared in abi.reg_graph).
 #pragma once
 
+#include "jot_inline.hpp"  // Phase 4.5: deterministic @fn inlining (shared with the hybrid verifier's unit model)
 #include "jot_tcb.hpp"  // FunctionSpan, spill-frame / call-graph IR helpers (the TCB never includes this file)
 #include "jot_types.hpp"
 #include "jot_x64_encoder.hpp"
@@ -2749,6 +2750,12 @@ public:
         // Phase 2.4: the KernelCtx capability operations address (never `ctx` inside a @fn: its parameters are
         // registers, not KernelCtx slots, so no parameter is ever folded or rematerialized from it).
         cap_ctx_ = fhid >= 0 ? mov_from(fhid) : ctx;
+        // Phase 4.5: &KernelCtx never lives in rax. A call result is defined there, and the hybrid verifier's KernelCtx
+        // flow (bind_const_sites) conservatively keeps a volatile register's pre-call taint across the call, so a ctx
+        // copy left in rax before a call.direct would taint the returned value (and every store derived from it).
+        for (const int v : {ctx, cap_ctx_}) {
+            if (v >= 0) vregs[size_t(v)].forbid = uint16_t(vregs[size_t(v)].forbid | (1u << x64::RAX));
+        }
         for (size_t i = 0; i < P.params.size(); ++i) {
             const WParam& wp = P.params[i];
             if (!wp.used) continue;
@@ -4787,7 +4794,13 @@ private:
                     m.defs_extra.push_back(t);
                 }
                 emit(std::move(m));
-                copy_into(r, rem ? rr : q);
+                // The quotient / remainder leaves rax / rdx through a register copy (`mov t, rax|rdx` right after the
+                // div: the hybrid's checked-division binding), never through a spill store of the result r.
+                const int out = new_vreg(false);
+                vregs[size_t(out)].forbid = kRaxRdx;
+                vregs[size_t(out)].no_spill = true;
+                copy_into(out, rem ? rr : q);
+                copy_into(r, out);
                 label(skip);
                 if (sg && !w64) normalize(r, dty);  // idiv r32 leaves eax / edx zero-extended: re-sign-extend
                 def_g(r);
@@ -7651,13 +7664,17 @@ struct CompiledUnit {
 
 inline std::expected<CompiledUnit, std::string> compile_wave_unit(const UnitIR& ir0) {
     try {
+        // Phase 4.5 §2: small leaf @fn call.direct sites -> their renamed bodies (jot_inline.hpp; the hybrid verifier's unit
+        // model applies the same deterministic rewrite). Every @fn body is still emitted: the FunctionSpan layout is unchanged.
+        const std::optional<inl::Result> inlined = inline_module_calls(ir0);
+        const UnitIR& irA = inlined ? inlined->ir : ir0;
         // Phase 4.3: struct.load_elem / store_elem with an SSA element index -> literal-element form (lower_elem_index)
         std::optional<UnitIR> lowered;
         {
-            const TypeCheckResult tc = parse_and_verify_types(ir0);
-            lowered = lower_elem_index(ir0, tc.registry, [](const std::string& where, const std::string& m) { wave::fail(std::format("{}: {}", where, m)); });
+            const TypeCheckResult tc = parse_and_verify_types(irA);
+            lowered = lower_elem_index(irA, tc.registry, [](const std::string& where, const std::string& m) { wave::fail(std::format("{}: {}", where, m)); });
         }
-        const UnitIR& ir = lowered ? *lowered : ir0;
+        const UnitIR& ir = lowered ? *lowered : irA;
         // Programs / lowerers / allocators are heap-pinned: Lowerer and Allocator keep references into them
         // (and the Program's TypeRegistry hands out stable StructDecl pointers).
         std::vector<std::unique_ptr<wave::Program>> progs;

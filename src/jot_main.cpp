@@ -1396,11 +1396,290 @@ int cmd_verify(const std::filesystem::path& path, bool json, const CacheOptions&
 }
 
 // =====================================================================================
+// Phase 4.5 §1.2: jot verify <file.jots> --only <name> -- focused single-function verification
+// =====================================================================================
+// The same front end, verify_ir, compiler and Minimal TCB (JOT-CERT/6) over the whole buffer, then the facts of ONE span:
+// its instructions, frame, local.buf area, proof.stack_bound / call-graph bound, measured worst-case stack, static WCET and
+// the diagnostics that belong to it. The 3-tier hybrid verifier (JOT-HYBRID/8) is not run (`jot verify <file>` runs it).
+namespace only {
+struct Target {
+    size_t span = 0;          // FunctionSpan index (0: the entry unit)
+    std::string name;         // the matched function name
+    std::string match;        // "exact" | "prefix"
+};
+
+// The @fn names of a unit in directive order (== FunctionSpan order 1..n).
+inline std::vector<std::string> fn_names(const UnitIR& ir) {
+    std::vector<std::string> v;
+    for (const Directive& d : ir.directives) {
+        if (d.name == "fn") v.push_back(tcb_detail::fn_directive_name(d));
+    }
+    return v;
+}
+
+// exact match (the entry: "entry" or the unit name; then an @fn name), else the unique prefix match
+inline std::expected<Target, std::string> resolve(const std::string& unit, const std::vector<std::string>& fns, const std::string& want) {
+    if (want.empty()) return std::unexpected(std::string("--only needs a function name"));
+    if (want == "entry" || want == unit) return Target{0, unit, "exact"};
+    for (size_t i = 0; i < fns.size(); ++i) {
+        if (fns[i] == want) return Target{i + 1, fns[i], "exact"};
+    }
+    std::vector<Target> hits;
+    if (unit.starts_with(want)) hits.push_back(Target{0, unit, "prefix"});
+    for (size_t i = 0; i < fns.size(); ++i) {
+        if (fns[i].starts_with(want)) hits.push_back(Target{i + 1, fns[i], "prefix"});
+    }
+    if (hits.size() == 1) return hits.front();
+    if (hits.empty()) {
+        std::string known = "entry, " + unit;
+        for (const std::string& f : fns) known += ", " + f;
+        return std::unexpected(std::format("no function '{}' in unit '{}' (functions: {})", want, unit, known));
+    }
+    std::string c;
+    for (const Target& t : hits) c += (c.empty() ? "" : ", ") + t.name;
+    return std::unexpected(std::format("'{}' is ambiguous in unit '{}': {} candidates ({})", want, unit, hits.size(), c));
+}
+
+// Static WCET of one span (the Minimal TCB's own WcetAnalyzer over its own decode; a call costs 2 + wcet(callee), the gate
+// 120). The entry uses the certificate's argument facts; a helper knows nothing about its arguments (as in certify_unit).
+inline std::optional<uint64_t> span_wcet(std::span<const uint8_t> code, const VerificationCertificate& cert, size_t si) {
+    const std::vector<FunctionSpan>& S = cert.fn_spans;
+    if (S.empty()) return cert.wcet_upper_cycles ? std::optional<uint64_t>(cert.wcet_upper_cycles) : std::nullopt;
+    if (si == 0 && cert.wcet_upper_cycles != 0) return cert.wcet_upper_cycles;
+    std::vector<std::optional<uint64_t>> memo(S.size());
+    std::vector<uint8_t> busy(S.size(), 0);
+    bool ok = true;
+    const auto visit = [&](auto&& self, size_t i) -> uint64_t {
+        if (memo[i]) return *memo[i];
+        if (S[i].name == kCapGateSpanName) return memo[i].emplace(tcb_detail::kWcetGateCall);
+        if (busy[i]) {
+            ok = false;
+            return 0;
+        }
+        busy[i] = 1;
+        tcb_detail::Decoder dec(code.subspan(S[i].offset, S[i].size), S[i].has_spill_frame, S[i].offset, true);
+        dec.run();
+        if (dec.fatal || !dec.diags.empty()) ok = false;
+        std::map<size_t, uint64_t> cost;
+        for (size_t k = 0; ok && k < dec.insts.size(); ++k) {
+            if (!dec.info[k].is_call) continue;
+            size_t j = S.size();
+            for (size_t q = 1; q < S.size(); ++q) {
+                if (int64_t(S[q].offset) == dec.insts[k].target) j = q;
+            }
+            if (j == S.size()) {
+                ok = false;
+                break;
+            }
+            cost[k] = S[j].name == kCapGateSpanName ? tcb_detail::kWcetGateCall : tcb_detail::sat_add(2, self(self, j));
+        }
+        uint64_t c = 0;
+        if (ok) {
+            auto w = tcb_detail::WcetAnalyzer(dec.insts, dec.info, cost, i == 0 && cert.rt.any() ? &cert.rt : nullptr, S[i].name).run();
+            if (!w.diagnostics.empty()) ok = false;
+            c = w.cycles;
+        }
+        busy[i] = 0;
+        return memo[i].emplace(c);
+    };
+    const uint64_t c = visit(visit, si);
+    if (!ok || c == 0) return std::nullopt;
+    return c;
+}
+
+// IR obligations of the target body (the proof.* statements it carries)
+struct Obligations {
+    size_t terminates = 0, affine_bounds = 0, bounds = 0, loops = 0;
+    std::optional<uint32_t> stack_bound;  // @fn proof.stack_bound(B)
+};
+inline Obligations obligations(const UnitIR& ir, size_t span) {
+    Obligations o;
+    const Directive* body = nullptr;
+    size_t k = 0;
+    for (const Directive& d : ir.directives) {
+        if (span == 0 && d.name == "wave") body = &d;
+        if (d.name == "fn" && ++k == span) body = &d;
+    }
+    if (!body) return o;
+    const auto walk = [&](const auto& self, const std::vector<Stmt>& b) -> void {
+        for (const Stmt& s : b) {
+            o.terminates += s.head.starts_with("proof.terminates(");
+            o.affine_bounds += s.head.starts_with("proof.affine_bounds(");
+            o.bounds += s.head.starts_with("proof.bounds(");
+            o.loops += s.head.starts_with("wave.for ") || s.head.starts_with("wave.while");
+            if (s.head.starts_with("proof.stack_bound(")) {
+                if (const auto v = tcb_detail::parse_uint(std::string_view(s.head).substr(18, s.head.size() - 19))) o.stack_bound = uint32_t(*v);
+            }
+            self(self, s.body);
+        }
+    };
+    walk(walk, body->body);
+    return o;
+}
+
+// Does diagnostic `d` belong to span `si` of `names` (pc inside the span, or a where / message naming the function)?
+inline bool belongs(const Diagnostic& d, const std::vector<FunctionSpan>& S, size_t si, const std::vector<std::string>& names) {
+    if (d.where.starts_with("pc=0x")) {
+        uint64_t pc = 0;
+        const std::string_view hx = std::string_view(d.where).substr(5);
+        const auto r = std::from_chars(hx.data(), hx.data() + hx.size(), pc, 16);
+        if (r.ec == std::errc{} && r.ptr != hx.data()) {
+            if (S.empty()) return si == 0;
+            for (size_t i = 0; i < S.size(); ++i) {
+                if (pc >= S[i].offset && pc < uint64_t(S[i].offset) + S[i].size) return i == si;
+            }
+            return false;
+        }
+    }
+    const auto names_fn = [&](const std::string& n) {
+        const std::string tag = "@fn " + n;
+        const auto hit = [&](const std::string& t) {
+            for (size_t p = t.find(tag); p != std::string::npos; p = t.find(tag, p + 1)) {
+                const size_t e = p + tag.size();
+                if (e == t.size() || !(std::isalnum(static_cast<unsigned char>(t[e])) || t[e] == '_')) return true;
+            }
+            return false;
+        };
+        return hit(d.where) || hit(d.message) || d.message.find("function '" + n + "'") != std::string::npos;
+    };
+    if (si > 0) return si < names.size() && names_fn(names[si]);
+    for (size_t i = 1; i < names.size(); ++i) {
+        if (names_fn(names[i])) return false;  // a helper's finding
+    }
+    return true;  // @wave / @axiom / @silicon / unit-level findings belong to the entry
+}
+}  // namespace only
+
+int cmd_verify_only(const std::filesystem::path& path, const std::string& want, bool json) {
+    const auto reject = [&](const std::string& why, const std::string& target = {}) {
+        if (json) {
+            jot_io::println("{}", JObj()
+                                   .add("schema", jstr("jot.verify.only/1"))
+                                   .add("file", jstr(path.string()))
+                                   .add("target", jstr(want))
+                                   .add("matched_span", target.empty() ? std::string("null") : jstr(target))
+                                   .add("verdict", jstr("REJECTED"))
+                                   .add("error", jstr(why))
+                                   .str());
+        } else {
+            jot_io::println("jot verify {} --only {}", path.string(), want);
+            jot_io::println("  REJECTED: {}", why);
+        }
+        return 2;
+    };
+    if (auto ir = load_jots_with_imports(path); ir && is_gpu_native_unit(*ir)) {
+        return reject("--only verifies one x86-64 function span; a gpu.block(...) unit is verified with `jot verify <file> --arch ptx`");
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    auto P = run_pipeline(path);
+    if (!P) return reject(P.error());
+    const std::vector<std::string> fns = only::fn_names(P->ir);
+    const std::string unit = P->kernel.unit_name;
+    const auto T = only::resolve(unit, fns, want);
+    if (!T) return reject(T.error());
+    const VerificationCertificate& C = P->cert;
+    std::vector<std::string> names{unit};
+    names.insert(names.end(), fns.begin(), fns.end());
+    // the target span (a single-function unit: the whole buffer up to the capability gate)
+    FunctionSpan sp;
+    if (!C.fn_spans.empty()) {
+        if (T->span >= C.fn_spans.size()) return reject(std::format("certificate has no span for '{}'", T->name), T->name);
+        sp = C.fn_spans[T->span];
+    } else {
+        sp = FunctionSpan{unit, 0, uint32_t(C.uses_cap_gate ? C.cap_gate_offset : C.code_size)};
+        sp.local_bytes = C.local_bytes;
+    }
+    uint64_t insts = 0;
+    for (const DecodedInst& d : C.listing) insts += d.offset >= sp.offset && d.offset < uint64_t(sp.offset) + sp.size;
+    const wave::FnStats* fs = T->span < P->fns.size() ? &P->fns[T->span] : nullptr;
+    const uint32_t frame = T->span == 0 ? C.frame_bytes : fs ? fs->frame_bytes : 0u;
+    const only::Obligations ob = only::obligations(P->ir, T->span);
+    const IrContract& K = P->irc.contract;
+    // stack bound: an @fn's proof.stack_bound(B); the entry's abi.call_graph(max_stack_bytes = S) (0: none declared)
+    uint64_t stack_bound = 0;
+    if (T->span == 0) stack_bound = K.has_call_graph ? K.call_max_stack_bytes : 0;
+    else if (ob.stack_bound) stack_bound = *ob.stack_bound;
+    else if (T->span - 1 < K.fns.size()) stack_bound = K.fns[T->span - 1].stack_bound;
+    uint64_t worst = 0;
+    if (T->span < C.fn_stack_bytes.size()) worst = C.fn_stack_bytes[T->span];
+    else if (T->span == 0) worst = C.fn_spans.empty() ? uint64_t(C.frame_bytes) + 8u * uint64_t(std::popcount(C.saved_gprs)) : C.call_graph_max_stack;
+    else if (fs) worst = fs->stack_bytes;
+    const std::optional<uint64_t> wcet = only::span_wcet(P->kernel.code, C, T->span);
+    std::vector<Diagnostic> diags;
+    for (const Diagnostic& d : P->irc.diagnostics) {
+        if (only::belongs(d, C.fn_spans, T->span, names)) diags.push_back(d);
+    }
+    for (const Diagnostic& d : C.diagnostics) {
+        if (only::belongs(d, C.fn_spans, T->span, names)) diags.push_back(d);
+    }
+    // the TCB accepted the buffer, or it rejected it only for findings of other functions
+    const bool tcb_ok = C.verified || diags.empty();
+    const bool ok = tcb_ok && diags.empty() && P->provenance_ok;
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    const std::string span_name = T->span == 0 ? unit : T->name;
+    if (json) {
+        JObj o;
+        o.add("schema", jstr("jot.verify.only/1"))
+            .add("file", jstr(path.string()))
+            .add("unit", jstr(unit))
+            .add("target", jstr(want))
+            .add("matched_span", jstr(span_name))
+            .add("match", jstr(T->match))
+            .add("span_index", jnum(uint64_t(T->span)))
+            .add("span_offset", jnum(uint64_t(sp.offset)))
+            .add("span_bytes", jnum(uint64_t(sp.size)))
+            .add("verdict", jstr(ok ? "VERIFIED" : "REJECTED"))
+            .add("tcb_ir", jstr(P->irc.ok ? "VERIFIED" : "REJECTED"))
+            .add("tcb_x64", jstr(C.verified ? "VERIFIED" : "REJECTED"))
+            .add("cert_schema", jstr(kCertSchema))
+            .add("inst_count", jnum(insts))
+            .add("frame_bytes", jnum(uint64_t(frame)))
+            .add("local_bytes", jnum(uint64_t(sp.local_bytes)))
+            .add("stack_bound", jnum(stack_bound))
+            .add("worst_stack_bytes", jnum(worst))
+            .add("wcet_cycles", wcet ? jnum(*wcet) : std::string("null"))
+            .add("obligations", JObj()
+                                    .add("proof_terminates", jnum(uint64_t(ob.terminates)))
+                                    .add("proof_affine_bounds", jnum(uint64_t(ob.affine_bounds)))
+                                    .add("proof_bounds", jnum(uint64_t(ob.bounds)))
+                                    .add("loops", jnum(uint64_t(ob.loops)))
+                                    .add("proof_stack_bound", ob.stack_bound ? jnum(uint64_t(*ob.stack_bound)) : std::string("null"))
+                                    .add("proof_zero_alloc", jbool(K.zero_alloc))
+                                    .add("proof_wcet_cycles", K.wcet_budget ? jnum(K.wcet_budget) : std::string("null"))
+                                    .str())
+            .add("hybrid", jstr("SKIPPED"))
+            .add("elapsed_ms", jnum(ms))
+            .add("diagnostics_count", jnum(uint64_t(diags.size())))
+            .add("diagnostics", diagnostics_json(diags));
+        jot_io::println("{}", o.str());
+        return ok ? 0 : 2;
+    }
+    jot_io::println("jot verify {} --only {}", path.string(), want);
+    jot_io::println("  [match]       {} match: '{}' -> span {} '{}' @0x{:04x} +{} B", T->match, want, T->span, span_name, sp.offset, sp.size);
+    jot_io::println("  [tcb.ir]      {}", P->irc.ok ? "VERIFIED" : "REJECTED");
+    jot_io::println("  [tcb.x64]     {} {}  (whole buffer: {} insts, {} span(s))", kCertSchema, C.verified ? "VERIFIED" : "REJECTED", C.inst_count,
+                    C.fn_spans.empty() ? size_t(1) : C.fn_spans.size());
+    jot_io::println("  [span]        insts={}  frame={} B  local={} B  stack_bound={} B  worst_stack={} B  wcet={}", insts, frame, sp.local_bytes,
+                    stack_bound, worst, wcet ? std::format("{} cycles", *wcet) : std::string("n/a"));
+    jot_io::println("  [obligations] terminates x{}  affine_bounds x{}  bounds x{}  loops x{}{}{}", ob.terminates, ob.affine_bounds, ob.bounds, ob.loops,
+                    K.zero_alloc ? "  zero_alloc" : "", K.wcet_budget ? std::format("  wcet_budget={}", K.wcet_budget) : std::string());
+    jot_io::println("  [hybrid]      SKIPPED (focused run; `jot verify {}` runs {} over every span)", path.string(),
+                    std::string_view(kHybridVerifierSchema).substr(0, std::string_view(kHybridVerifierSchema).find(' ')));
+    if (!diags.empty()) print_diagnostics(diags);
+    jot_io::println("");
+    jot_io::println("RESULT: {}  ({}::{}, {} insts, stack {} B, {:.1f} ms)", ok ? "VERIFIED" : "REJECTED", unit, span_name, insts, worst, ms);
+    return ok ? 0 : 2;
+}
+
+// =====================================================================================
 // view (Phase 2 Human-View Projector)
 // =====================================================================================
 void print_usage(FILE* f) {
     jot_io::println(f, "usage: jot verify <file.jots> [--json] [--cache-dir <dir>] [--cache-max-bytes <n>] [--no-cache]");
     jot_io::println(f, "           resolve @import -> .jots/.jotb bijection -> verify_ir -> compile -> Minimal TCB (JOT-CERT/6) -> 3-tier hybrid (JOT-HYBRID/8)");
+    jot_io::println(f, "       jot verify <file.jots> --only <fn | entry> [--json] [--no-cache]");
+    jot_io::println(f, "           Phase 4.5: focused single-function run -- verify_ir -> compile -> JOT-CERT/6, then one span's insts / frame / stack / WCET /");
+    jot_io::println(f, "           diagnostics (exact name, else a unique prefix; unknown or ambiguous: exit 2); the hybrid tiers are skipped");
     jot_io::println(f, "       jot fmt <file.jots> [--json]");
     jot_io::println(f, "           canonical text of one .jots file on stdout (@import directives are kept, not expanded)");
     jot_io::println(f, "       jot view <file.jots> [--markdown | --json] [--arch x86_64|arm64|both] [--format text|md|json] [--no-hybrid] [--no-emu]");
@@ -1420,7 +1699,7 @@ void print_usage(FILE* f) {
     jot_io::println(f, "           JOT-PTX-CERT/1 (barrier uniformity, 32-bank conflicts, shared / register budgets, GPU WCET) + CTA/warp emulator");
     jot_io::println(f, "       jot verify <file.jots> --arch arm64  (ARM64 Minimal TCB: JOT-ARM64-CERT, zero_alloc + static WCET of @rt units)");
     jot_io::println(f, "       jot bench --gpu [examples-dir] [--json]");
-    jot_io::println(f, "           Phase 4.2: 4 GPU kernels + 4 cross-ISA units: emulator / CPU parity, live CUDA (nvcuda.dll / libcuda.so.1) parity + timing");
+    jot_io::println(f, "           Phase 4.2 / 4.5: 5 GPU kernels + 4 cross-ISA units: emulator / CPU parity, live CUDA (nvcuda.dll / libcuda.so.1) parity + timing");
     jot_io::println(f, "       jot bench [examples-dir] [--json]");
     jot_io::println(f, "           certify every unit, check correctness, benchmark vs MSVC / GCC baselines; phase2_5: live AOT .dll / .so + 20-unit ARM64 parity; phase_s1 / phase_s2: standalone executables; phase_s3: self-hosted bootstrap");
     jot_io::println(f, "       jot probe [--json]");
@@ -8934,6 +9213,48 @@ Out ref_reduce(uint64_t N, const std::vector<float>& X, std::vector<float> out) 
     o.rw.push_back(std::move(out));
     return o;
 }
+// Phase 4.5: exact model of gpu_physics_broadphase_f32 (IEEE operation order of the kernel, no contraction): Jacobi
+// all-pairs sphere repulsion in ascending j (the CTA tiles visit j in order; out-of-range tile slots never hit), then
+// gravity on y, damping, symplectic Euler and the reflecting box [r, W - r]. P / V / P' / V' are three SoA planes.
+void ref_broadphase_step(uint64_t N, const std::vector<float>& P, const std::vector<float>& V, std::vector<float>& Po, std::vector<float>& Vo,
+                         const std::vector<float>& prm) {
+    const float dt = prm[0], gy = prm[1], dm = prm[2], wd = prm[3], rad = prm[4], stf = prm[5], re = prm[6];
+    const float eps = 0.000000001f, dia = rad + rad, r2 = dia * dia, kdt = stf * dt, gyd = gy * dt, hi = wd - rad;
+    for (uint64_t i = 0; i < N; ++i) {
+        float a[3] = {0.0f, 0.0f, 0.0f};
+        for (uint64_t j = 0; j < N; ++j) {
+            const float dx = P[i] - P[j], dy = P[N + i] - P[N + j], dz = P[2 * N + i] - P[2 * N + j];
+            const float q0 = dx * dx, q1 = dy * dy, q2 = dz * dz;
+            const float q3 = q0 + q1;
+            const float d2 = q3 + q2;
+            if (!(j != i && d2 < r2 && eps < d2)) continue;
+            const float dd = std::sqrt(d2);
+            const float ov = dia - dd;
+            const float fo = kdt * ov;
+            const float sc = fo / std::fmax(dd, eps);
+            const float f[3] = {dx * sc, dy * sc, dz * sc};
+            for (int c = 0; c < 3; ++c) a[c] = a[c] + f[c];
+        }
+        for (uint64_t c = 0; c < 3; ++c) {
+            float u = V[c * N + i] + a[c];
+            if (c == 1) u = u + gyd;
+            const float w = u * dm;
+            const float m = w * dt;
+            const float q = P[c * N + i] + m;
+            const float b = w * re;
+            const float s = q < rad ? b : w;
+            Vo[c * N + i] = hi < q ? b : s;
+            Po[c * N + i] = std::fmin(std::fmax(q, rad), hi);
+        }
+    }
+}
+Out ref_broadphase(uint64_t N, const std::vector<float>& P, const std::vector<float>& V, const std::vector<float>& prm) {
+    Out o;
+    o.ok = true;
+    o.rw.assign(2, std::vector<float>(3 * N));
+    ref_broadphase_step(N, P, V, o.rw[0], o.rw[1], prm);
+    return o;
+}
 // fexp.fast of a bounded_reassoc GPU unit (Phase 4.2.5): clamp, * log2(e), ex2.approx (the emulator's deterministic model)
 float exp_sfu_ref(float x) {
     auto F = [](uint32_t u) { return std::bit_cast<float>(u); };
@@ -9034,6 +9355,7 @@ int cmd_bench_gpu(const std::filesystem::path& examples, bool json) {
     U.emplace_back("kernels/gpu_flash_attn_f32.jots", "gpu_flash_attn_f32", true);
     U.emplace_back("kernels/gpu_rigid_step_f32.jots", "gpu_rigid_step_f32", true);
     U.emplace_back("kernels/gpu_reduce_sum_f32.jots", "gpu_reduce_sum_f32", true);
+    U.emplace_back("kernels/gpu_physics_broadphase_f32.jots", "gpu_physics_broadphase_f32", true);
     U.emplace_back("examples/axpy_f32.jots", "axpy_f32", false);
     U.emplace_back("kernels/rt_pid_control_f32.jots", "rt_pid_control_f32", false);
     U.emplace_back("kernels/rt_rigid_step_f32.jots", "rt_rigid_step_f32", false);
@@ -9204,6 +9526,16 @@ int cmd_bench_gpu(const std::filesystem::path& examples, bool json) {
         const Args a{Arg::u64(N), Arg::ro(rnd(N, 71)), Arg::ro(rnd(N, 72)), Arg::ro(gains), Arg::rw(rnd(2 * N, 73)), Arg::rw(std::vector<float>(N, 0.0f))};
         check(u, std::format("N={}", N), a, u.cpu ? run_cpu(*u.cpu, u.cpu_u, a) : failed("no CPU unit"), "CPU JIT rt_pid_control_f32");
     }
+    // Phase 4.5: gpu_physics_broadphase_f32 (Jacobi double buffer PosIn / VelIn -> PosOut / VelOut) vs its exact C++ model
+    const std::vector<float> bp_params = {0.004f, -9.81f, 0.999f, 16.0f, 0.25f, 40.0f, -0.5f, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    auto bp_args = [&](uint64_t N, uint64_t seed, float extent) {
+        return Args{Arg::u64(N), Arg::ro(rnd(3 * N, seed, 0.5f, 0.5f + extent)), Arg::ro(rnd(3 * N, seed + 1, -2.0f, 2.0f)),
+                    Arg::rw(std::vector<float>(3 * N, -3.0f)), Arg::rw(std::vector<float>(3 * N, -3.0f)), Arg::ro(bp_params)};
+    };
+    for (const auto& [N, extent] : {std::pair<uint64_t, float>{0, 1.0f}, {1, 1.0f}, {2, 0.3f}, {127, 3.0f}, {128, 3.0f}, {129, 3.0f}, {300, 4.0f}, {1000, 15.0f}}) {
+        const Args a = bp_args(N, 101 + N, extent);
+        check(unit("gpu_physics_broadphase_f32"), std::format("N={}", N), a, ref_broadphase(N, a[1].v, a[2].v, bp_params), "C++ all-pairs Jacobi model");
+    }
     all_ok &= emu_pass == cases.size() && cuda_pass == cuda_total;
     size_t cuda_approx = 0;
     for (const Case& c : cases) cuda_approx += c.cuda_run && c.cuda_ok && c.approx ? 1 : 0;
@@ -9229,6 +9561,7 @@ int cmd_bench_gpu(const std::filesystem::path& examples, bool json) {
     // ---- live timing (CUevent, median of 20) + GpuRtBridge ------------------------------------------------------------
     JArr timing_j;
     std::string bridge_j = "null";
+    std::string bridge_physics_j = "null";
     if (drv.available()) {
         auto timed = [&](Unit& u, const std::string& shape, const Args& a, double bytes_or_flops, const char* rate_unit, double cpu_us) {
             if (!u.k) return;
@@ -9308,6 +9641,9 @@ int cmd_bench_gpu(const std::filesystem::path& examples, bool json) {
             const uint64_t n = 4096;
             const Args pid{Arg::u64(n), Arg::ro(rnd(n, 13)), Arg::ro(rnd(n, 14)), Arg::ro(gains), Arg::rw(rnd(2 * n, 15)), Arg::rw(std::vector<float>(n))};
             timed(unit("rt_pid_control_f32"), "N=4096", pid, double(n) * 24, "GB/s", cpu_time(unit("rt_pid_control_f32"), pid));
+        }
+        for (uint64_t n : {uint64_t(16384), uint64_t(65536)}) {  // all-pairs: N^2 sphere tests per step
+            timed(unit("gpu_physics_broadphase_f32"), std::format("N={}", n), bp_args(n, 7, 15.0f), double(n) * double(n), "Gpair/s", 0);
         }
         // GpuRtBridge: gpu_rigid_step_f32 frames (state resident in the bridge's frame buffer) -> RtTripleBuffer -> reader thread
         Unit& g = unit("gpu_rigid_step_f32");
@@ -9399,6 +9735,94 @@ int cmd_bench_gpu(const std::filesystem::path& examples, bool json) {
                            .add("error", err.empty() ? std::string("null") : jstr(err))
                            .str();
         }
+        // Phase 4.5: GpuRtBridge real-time frame loop of gpu_physics_broadphase_f32. The frame holds both Jacobi buffers;
+        // frame f reads buffer f % 2 and writes the other, so the state stays resident on the GPU and every published
+        // frame carries the newest step. After kFrames (even) steps buffer 0 must equal the C++ model stepped kFrames times.
+        Unit& bp = unit("gpu_physics_broadphase_f32");
+        if (bp.k) {
+            constexpr uint64_t kN = 2048;
+            constexpr int kFrames = 60;
+            struct Frame {
+                float p[2][3 * kN], v[2][3 * kN];
+            };
+            const Args a0 = bp_args(kN, 97, 15.0f);
+            auto init = std::make_unique<Frame>();
+            std::copy(a0[1].v.begin(), a0[1].v.end(), init->p[0]);
+            std::copy(a0[2].v.begin(), a0[2].v.end(), init->v[0]);
+            std::fill(std::begin(init->p[1]), std::end(init->p[1]), 0.0f);
+            std::fill(std::begin(init->v[1]), std::end(init->v[1]), 0.0f);
+            auto br = GpuRtBridge<Frame>::create(*init);
+            auto params = CudaBuffer<float>::from(std::span<const float>(bp_params));
+            std::string err = !br ? br.error() : !params ? params.error() : std::string();
+            std::vector<double> ms;
+            uint64_t acquired = 0, published = 0;
+            bool frames_ok = true, exact = false;
+            if (err.empty()) {
+                GpuRtBridge<Frame>& bridge = *br;
+                std::atomic<bool> done{false}, bad_frame{false};
+                std::atomic<uint64_t> got{0};
+                std::thread reader([&] {
+                    while (!done.load(std::memory_order_acquire)) {
+                        if (bridge.acquire_latest()) {
+                            got.fetch_add(1, std::memory_order_relaxed);
+                            const Frame& f = bridge.read_slot();
+                            if (!(std::isfinite(f.p[0][0]) && std::isfinite(f.v[1][3 * kN - 1]))) bad_frame = true;
+                        }
+                        std::this_thread::yield();
+                    }
+                });
+                PtxLaunchDims L;
+                L.grid_dim = {uint32_t((kN + 127) / 128), 1, 1};
+                L.block_dim = {128, 1, 1};
+                const cu::CUdeviceptr pp = params->ptr();
+                constexpr uint64_t kPlane = 3 * kN * sizeof(float);
+                for (int f = 0; f < kFrames && err.empty(); ++f) {
+                    const uint64_t src = uint64_t(f % 2), dst = 1 - src;
+                    auto t = bridge.step([&](cu::CUstream s, cu::CUdeviceptr fr) {
+                        return bp.k->launch(L,
+                                            {CudaArg::u64(kN), CudaArg::ptr(fr + src * kPlane), CudaArg::ptr(fr + (2 + src) * kPlane),
+                                             CudaArg::ptr(fr + dst * kPlane), CudaArg::ptr(fr + (2 + dst) * kPlane), CudaArg::ptr(pp)},
+                                            s);
+                    });
+                    if (!t) err = t.error();
+                    else ms.push_back(*t);
+                }
+                done.store(true, std::memory_order_release);
+                reader.join();
+                acquired = got.load();
+                frames_ok = !bad_frame.load();
+                published = bridge.published();
+                if (err.empty()) {
+                    std::vector<float> P = a0[1].v, V = a0[2].v, P2(3 * kN), V2(3 * kN);
+                    for (int f = 0; f < kFrames; ++f) {
+                        ref_broadphase_step(kN, P, V, P2, V2, bp_params);
+                        std::swap(P, P2);
+                        std::swap(V, V2);
+                    }
+                    bridge.acquire_latest();
+                    const Frame& last = bridge.read_slot();
+                    exact = std::memcmp(last.p[0], P.data(), 3 * kN * 4) == 0 && std::memcmp(last.v[0], V.data(), 3 * kN * 4) == 0;
+                }
+            }
+            std::sort(ms.begin(), ms.end());
+            const double p50 = ms.empty() ? 0 : ms[ms.size() / 2], p99 = ms.empty() ? 0 : ms[std::min(ms.size() - 1, ms.size() * 99 / 100)];
+            const bool ok = err.empty() && exact && frames_ok && published == uint64_t(kFrames);
+            all_ok &= ok;
+            say("  [bridge] GpuRtBridge<{} KiB frame> gpu_physics_broadphase_f32 N={}: {}/{} frames published, reader acquired {} (wait-free), "
+                "GPU step + readback p50 {:.1f} us / p99 {:.1f} us; frame {} == C++ Jacobi model x{}: {}{}",
+                sizeof(Frame) >> 10, kN, published, kFrames, acquired, p50 * 1e3, p99 * 1e3, kFrames, kFrames, exact ? "BIT-EXACT" : "MISMATCH",
+                err.empty() ? std::string() : "  error: " + err);
+            bridge_physics_j = JObj()
+                                   .add("frames", jnum(uint64_t(kFrames)))
+                                   .add("bodies", jnum(kN))
+                                   .add("published", jnum(published))
+                                   .add("reader_acquired", jnum(acquired))
+                                   .add("p50_us", jnum(p50 * 1e3))
+                                   .add("p99_us", jnum(p99 * 1e3))
+                                   .add("model_bit_exact", jbool(exact))
+                                   .add("error", err.empty() ? std::string("null") : jstr(err))
+                                   .str();
+        }
     }
     say("");
     say("RESULT: {}", all_ok ? "PASS" : "FAIL");
@@ -9420,6 +9844,7 @@ int cmd_bench_gpu(const std::filesystem::path& examples, bool json) {
                                   .add("flash_max_abs_err", jnum(flash_err))
                                   .add("timing", timing_j.str())
                                   .add("bridge", bridge_j)
+                                  .add("bridge_physics", bridge_physics_j)
                                   .add("result", jstr(all_ok ? "PASS" : "FAIL"))
                                   .str());
     }
@@ -9484,6 +9909,23 @@ int main(int argc, char** argv) {
         }
     } source_diag_flush{json};
     try {
+        if (!bad_opt && !args.empty() && args[0] == "verify") {
+            // Phase 4.5: jot verify <file.jots> --only <name> (any flag order)
+            if (const auto it = std::find(args.begin(), args.end(), std::string("--only")); it != args.end()) {
+                if (it + 1 == args.end()) {
+                    print_usage(stderr);
+                    return 1;
+                }
+                const std::string want = *(it + 1);
+                std::vector<std::string> rest(args.begin(), it);
+                rest.insert(rest.end(), it + 2, args.end());
+                if (rest.size() != 2) {
+                    print_usage(stderr);
+                    return 1;
+                }
+                return cmd_verify_only(rest[1], want, json);
+            }
+        }
         if (!bad_opt && args.size() == 2 && args[0] == "verify") return cmd_verify(args[1], json, copt);
         if (!bad_opt && args.size() == 4 && args[0] == "verify") {
             // Phase 4.2: jot verify <unit> --arch ptx  (either order)

@@ -124,6 +124,7 @@
 //   table for every index the guard admits; the interpreter / emulator differentials run on the pool rebuilt from the IR.
 #pragma once
 
+#include "jot_inline.hpp"
 #include "jot_ir.hpp"
 #include "jot_sat.hpp"
 #include "jot_tcb.hpp"
@@ -924,6 +925,7 @@ struct UnitModel {
     }
     // Phase 2.2 constructs used anywhere in @wave / @fn bodies
     size_t n_while = 0, n_if = 0, n_switch = 0, n_checked = 0, n_call = 0, n_byte = 0;  // n_byte: byte.*_mask32 (Opt-C1)
+    size_t inlined_sites = 0;  // Phase 4.5: call.direct sites the deterministic inliner (jot_inline.hpp) expanded
     bool phase22() const { return n_while || n_if || n_switch || n_checked || n_call || n_byte || n_const || spill_auto || call_graph || !fns.empty(); }
     // ---- Phase 2.3: req arena.reserve_va / proof.borrow / proof.pow2 (parsed from the @axiom text, cross-checked
     // against the Minimal TCB's own IrContract by p23::tier1) and proof.bounds witnesses ------------------------------
@@ -1145,8 +1147,12 @@ inline UnitModel build_model(const UnitIR& source) {
         }
         M.pool = std::move(*pool);
     }
-    if (M.pool || has_elem_ops(source)) {
-        auto own = std::make_shared<UnitIR>(source);
+    // Phase 4.5 §2: the compilers lower small leaf call.direct sites to the callee body (jot_inline.hpp, a deterministic
+    // function of this IR); the model reasons about exactly that lowered program, every @fn body included.
+    std::optional<inl::Result> inlined = inline_module_calls(source);
+    if (inlined) M.inlined_sites = inlined->sites;
+    if (inlined || M.pool || has_elem_ops(source)) {
+        auto own = std::make_shared<UnitIR>(inlined ? std::move(inlined->ir) : source);
         if (M.pool && !lower_const_len(*own, M.pool.get(), M.error)) return M;
         {  // Phase 4.3: SSA element indices -> the literal-element form every compiler lowers them to (bounds witness required)
             const TypeCheckResult tc = parse_and_verify_types(*own);
@@ -15938,8 +15944,11 @@ inline void tier1_dispatch(const UnitModel& M, std::span<const XInst> X0, TierRe
         if (!ok) {
             fail(R, "tier1.p22_call_binding", "machine code", why);
         } else {
-            R.proofs.push_back(std::format("call binding: {} E8 calls across {} spans land on the callee spans in exactly the IR call.direct order",
-                                           ncalls, spans.size()));
+            R.proofs.push_back(std::format("call binding: {} E8 calls across {} spans land on the callee spans in exactly the IR call.direct order{}",
+                                           ncalls, spans.size(),
+                                           M.inlined_sites ? std::format(" ({} leaf call.direct site(s) lowered to their callee body by the "
+                                                                         "deterministic Phase 4.5 inliner)", M.inlined_sites)
+                                                           : std::string()));
             ++R.obligations;
         }
     }

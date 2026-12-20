@@ -63,7 +63,9 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -342,6 +344,117 @@ struct CapResources {
     }
 };
 
+// ---- Phase 4.5 §3: the persistent cap.parallel_for worker pool ------------------------------------------------------------
+// Owned by a CapContext and created by its first cap.parallel_for. Worker k (1 .. T-1) is a thread spawned the first time a
+// call needs it and reused by every later call: a call publishes a new generation (gen_) after stamping the slot of every
+// participating worker, wakes sleepers only when one is parked, runs k = 0 on the calling thread and waits for done_ ==
+// T - 1 (2 000 _mm_pause() spins, then a condition variable). A parked worker spins the same 2 000 pauses before it sleeps.
+// The destructor (i.e. ~CapContext) stops and joins every thread. Partitions, worker order and the wrapping sum are those of
+// the per-call threads it replaces.
+class ParallelPool {
+public:
+    using Job = void (*)(void* arg, uint64_t k);
+    static constexpr int kSpin = 2000;
+
+    ParallelPool() = default;
+    ParallelPool(const ParallelPool&) = delete;
+    ParallelPool& operator=(const ParallelPool&) = delete;
+    ~ParallelPool() { shutdown(); }
+
+    // job(arg, k) for every k < T (k = 0 on the caller); returns when all of them finished. false: a worker thread could
+    // not be created (then no job ran).
+    bool run(uint64_t T, Job job, void* arg) {
+        if (T == 0) return true;
+        const uint64_t need = T - 1;
+        if (need >= kSlots) return false;
+        try {
+            while (threads_.size() < need) {
+                const uint64_t k = threads_.size() + 1;
+                const uint64_t seen = gen_.load(std::memory_order_acquire);
+                threads_.emplace_back([this, k, seen] { loop(k, seen); });
+                ++spawned_;
+            }
+        } catch (...) {
+            return false;
+        }
+        job_.store(job, std::memory_order_relaxed);
+        arg_.store(arg, std::memory_order_relaxed);
+        need_.store(need, std::memory_order_relaxed);
+        done_.store(0, std::memory_order_relaxed);
+        const uint64_t g = gen_.load(std::memory_order_relaxed) + 1;
+        for (uint64_t k = 1; k <= need; ++k) slot_[k].store(g, std::memory_order_relaxed);
+        gen_.store(g, std::memory_order_seq_cst);
+        if (need != 0 && sleepers_.load(std::memory_order_seq_cst) != 0) {
+            std::lock_guard<std::mutex> lk(m_);
+            go_.notify_all();
+        }
+        job(arg, 0);
+        for (int s = 0; done_.load(std::memory_order_acquire) != need; ++s) {
+            if (s < kSpin) {
+                _mm_pause();
+                continue;
+            }
+            std::unique_lock<std::mutex> lk(m_);
+            fin_.wait(lk, [&] { return done_.load(std::memory_order_acquire) == need; });
+            break;
+        }
+        ++dispatches_;
+        return true;
+    }
+    uint64_t threads() const noexcept { return threads_.size(); }        // live pool threads (workers 1 .. n)
+    uint64_t spawned() const noexcept { return spawned_; }               // threads ever created (== threads())
+    uint64_t dispatches() const noexcept { return dispatches_; }         // completed run() calls
+
+private:
+    static constexpr uint64_t kSlots = 64;  // > kParallelMaxThreads
+
+    void loop(uint64_t k, uint64_t seen) {
+        for (;;) {
+            uint64_t g = gen_.load(std::memory_order_acquire);
+            for (int s = 0; g == seen && s < kSpin && !stop_.load(std::memory_order_relaxed); ++s) {
+                _mm_pause();
+                g = gen_.load(std::memory_order_acquire);
+            }
+            if (g == seen) {
+                std::unique_lock<std::mutex> lk(m_);
+                sleepers_.fetch_add(1, std::memory_order_seq_cst);
+                go_.wait(lk, [&] { return gen_.load(std::memory_order_seq_cst) != seen || stop_.load(std::memory_order_seq_cst); });
+                sleepers_.fetch_sub(1, std::memory_order_seq_cst);
+                g = gen_.load(std::memory_order_acquire);
+            }
+            if (stop_.load(std::memory_order_acquire)) return;
+            seen = g;
+            if (slot_[k].load(std::memory_order_acquire) != g) continue;  // not a worker of this generation
+            job_.load(std::memory_order_relaxed)(arg_.load(std::memory_order_relaxed), k);
+            if (done_.fetch_add(1, std::memory_order_acq_rel) + 1 == need_.load(std::memory_order_relaxed)) {
+                std::lock_guard<std::mutex> lk(m_);
+                fin_.notify_one();
+            }
+        }
+    }
+    void shutdown() noexcept {
+        {
+            std::lock_guard<std::mutex> lk(m_);
+            stop_.store(true, std::memory_order_seq_cst);
+        }
+        go_.notify_all();
+        for (std::thread& t : threads_) {
+            if (t.joinable()) t.join();
+        }
+        threads_.clear();
+    }
+
+    std::vector<std::thread> threads_;
+    std::array<std::atomic<uint64_t>, kSlots> slot_{};
+    std::atomic<uint64_t> gen_{0}, done_{0}, need_{0}, sleepers_{0};
+    std::atomic<Job> job_{nullptr};
+    std::atomic<void*> arg_{nullptr};
+    std::atomic<bool> stop_{false};
+    std::mutex m_;
+    std::condition_variable go_, fin_;
+    uint64_t spawned_ = 0, dispatches_ = 0;
+};
+
 struct CapContext {
     const CapPolicy* policy = nullptr;
     uint32_t effective_caps = 0;               // contract.granted_caps & policy.allowed_caps
@@ -359,6 +472,16 @@ struct CapContext {
         uint64_t in_bytes = 0, out_bytes = 0;
     };
     std::vector<ParallelEntry> parallel{};
+    // Phase 4.5: the persistent worker pool and the per-call scratch it reuses (created by the first cap.parallel_for;
+    // its destructor joins every worker thread)
+    struct ParallelScratch {
+        std::vector<abi::KernelCtxExt> ctxs;
+        std::vector<cap_detail::WorkerCall> calls;
+        std::vector<uint64_t> ret;
+        unsigned csr = 0;
+    };
+    std::unique_ptr<ParallelScratch> parallel_scratch{};
+    std::unique_ptr<ParallelPool> parallel_pool{};
 };
 
 namespace cap_detail {
@@ -624,35 +747,31 @@ inline uint64_t parallel_for(CapContext& c, const std::array<uint64_t, abi::kCap
     if (!parallel_ready()) return fail(c, "cap.parallel_spawn");
     const uint64_t T = parallel_threads(count, a[2], std::max(1u, std::thread::hardware_concurrency()));
     try {
-        std::vector<abi::KernelCtxExt> ctxs(static_cast<size_t>(T));
-        std::vector<WorkerCall> calls(static_cast<size_t>(T));
-        std::vector<uint64_t> ret(size_t(T), 0);
-        const unsigned csr = _mm_getcsr();
+        if (!c.parallel_scratch) c.parallel_scratch = std::make_unique<CapContext::ParallelScratch>();
+        if (!c.parallel_pool) c.parallel_pool = std::make_unique<ParallelPool>();
+        CapContext::ParallelScratch& S = *c.parallel_scratch;
+        if (S.ctxs.size() < T) {
+            S.ctxs.resize(size_t(T));
+            S.calls.resize(size_t(T));
+            S.ret.resize(size_t(T));
+        }
+        S.csr = _mm_getcsr();
         for (uint64_t k = 0; k < T; ++k) {
-            std::memcpy(static_cast<void*>(&ctxs[size_t(k)]), c.ctx, sizeof(abi::KernelCtxExt));
-            ctxs[size_t(k)].base.cap_ctx = nullptr;
-            calls[size_t(k)] = WorkerCall{W.entry, parallel_bound(count, k, T), parallel_bound(count, k + 1, T), in, out, a[5],
-                                          uint64_t(reinterpret_cast<uintptr_t>(&ctxs[size_t(k)]))};
+            std::memcpy(static_cast<void*>(&S.ctxs[size_t(k)]), c.ctx, sizeof(abi::KernelCtxExt));
+            S.ctxs[size_t(k)].base.cap_ctx = nullptr;
+            S.calls[size_t(k)] = WorkerCall{W.entry, parallel_bound(count, k, T), parallel_bound(count, k + 1, T), in, out, a[5],
+                                            uint64_t(reinterpret_cast<uintptr_t>(&S.ctxs[size_t(k)]))};
+            S.ret[size_t(k)] = 0;
         }
-        std::vector<std::thread> pool;
-        pool.reserve(size_t(T - 1));
-        bool spawned = true;
-        for (uint64_t k = 1; k < T && spawned; ++k) {
-            try {
-                pool.emplace_back([&calls, &ret, csr, k] {
-                    _mm_setcsr(csr);
-                    ret[size_t(k)] = enter_worker(calls[size_t(k)]);
-                });
-            } catch (...) {
-                spawned = false;
-            }
-        }
-        if (spawned) ret[0] = enter_worker(calls[0]);
-        for (std::thread& t : pool) t.join();
-        if (!spawned) return fail(c, "cap.parallel_spawn");
+        const ParallelPool::Job job = [](void* arg, uint64_t k) {
+            CapContext::ParallelScratch& J = *static_cast<CapContext::ParallelScratch*>(arg);
+            _mm_setcsr(J.csr);
+            J.ret[size_t(k)] = enter_worker(J.calls[size_t(k)]);
+        };
+        if (!c.parallel_pool->run(T, job, &S)) return fail(c, "cap.parallel_spawn");
         if (c.watchdog != nullptr && c.watchdog->tripped()) return fail(c, "cap.watchdog_tripped");
         uint64_t sum = 0;
-        for (uint64_t r : ret) sum += r;
+        for (uint64_t k = 0; k < T; ++k) sum += S.ret[size_t(k)];
         return sum;
     } catch (...) {
         return fail(c, "cap.parallel_spawn");
