@@ -29,7 +29,8 @@ A unit with `req proof.wcet_cycles(N)` has ` wcet=<C>/<N>` at the end of that li
 
 With a format behind it, `--verify` is an output name like any other.
 
-**`--diag` (Phase 4.3).** When the last of three or more arguments is `--diag`, it is taken away before the arguments are read,
+**`--diag` (Phase 4.3).** When the last of two or more arguments is `--diag`, it is taken away before the arguments are read
+(Phase 4.4.5B: so `jotc <input.jots> --diag` is a usage error, never an output file named `--diag`),
 and an error line says where the first error is: `ERROR <code> (<category>) <file>:<line>`, with the categories `usage`, `io`,
 `import`, `parse`, `semantic`, `subset`, `capacity`, `certifier` and `output` for the codes 1 to 9. Without `--diag` every byte
 of the output is what it was (`ERROR <code>` and a line feed). The file and line are those of the first `need` / `fail` that
@@ -164,7 +165,7 @@ virtual register, loop depth, the number of bits the value can need, and its blo
 | | Executables | Libraries |
 | :--- | :--- | :--- |
 | Entry arguments | `KernelCtx`, pointer in `r9` | Win64 / System V: registers, then the stack |
-| `@fn` arguments and result | `rcx rdx r8 r9`, `rax`; argument *k* of a floating-point or vector type in `xmm`*k*, such a result in `xmm0` | the same |
+| `@fn` arguments and result | `rcx rdx r8 r9`, `rax`; argument *k* < 4 of a floating-point, vector or mask type in `xmm`*k* / `ymm`*k*; arguments 4–11 on the stack, 8 bytes each, a vector or mask 32 bytes at a multiple of 32 from the first (Phase 4.4.5B); a floating-point result in `xmm0`, no vector or mask result (as in Stage 0) | the same |
 | Saved by the callee | `rbx rsi rdi r12 r13 r14 r15`, `xmm6`–`xmm15` | `rbx rbp r12 r13 r14 r15`, for `dll` also `rsi rdi` and `xmm6`–`xmm15` |
 | Context | `r12 = &KernelCtx`, `r13 = const_pool`, if needed | `r12 = const_pool`, if needed |
 | Frame | `push rbp; mov rbp, rsp; push r12; push r13; sub rsp, n`; then general registers, `xmm` registers and spilled values from `[rbp - 24]` down | pushes and `sub rsp, n`, `xmm` registers from the top of it down; nothing in a leaf that needs nothing |
@@ -255,7 +256,8 @@ certifier, the register allocator and the cost model see nothing new, and the re
   (`K` ≤ 4096); fields have to be naturally aligned, inside the size and must not overlap. A field row is
   `name | type << 16 | offset << 32 | K << 48`. A path `a.b[k].c` (at most 8 names, `field_path`) adds up the offsets;
   `struct.load_elem` / `struct.store_elem` take the array path and an index that is a literal below `K` or an SSA value `%k`
-  with `K` ≤ 64 and a `proof.bounds(%k < L)` or `proof.affine_bounds(%k < L)`, `L` a literal ≤ `K`, in scope (Stage 0's rule):
+  with `K` ≤ 64 and a `proof.bounds(%k < L)` or `proof.affine_bounds(%k < L)`, `L` a literal ≤ `K`, in scope (Stage 0's rule;
+  Phase 4.4.5B: `k` may also be a parameter of the function written without `%`, which Stage 0 does not take):
   earlier in the same block or in an enclosing one. `op_witness` keeps those witnesses at `WIT` (88704: their number, then
   `slot | L << 16 | block level << 32`, at most 128 with `L` < 65536), `}` drops the ones of the block that ends (`wit_drop`), so
   the witness of a closed `wave.if` arm proves nothing behind it. The address is `R + i·size + off + k·elem`, one scaled index each.
@@ -265,18 +267,27 @@ certifier, the register allocator and the cost model see nothing new, and the re
   every alignment). `ENM + s` holds `1 | tag type << 8 | tag_offset << 16 | payload_offset << 32`; the rows of an enum are a
   header `name | tag << 32` (type 0) for each variant followed by its fields. `enum.tag` loads the tag, `enum.payload(E, i, V, f)`
   one field, `enum.store(E, i, V, v...)` stores the tag and then every field of `V`, in order (`op_enum`).
-* `%B:local_mut<T, N> = local.buf<T, N>()` (`op_local`): at most 2048 bytes, at most four per function, a scalar or a complete
+* `%B:local_mut<T, N> = local.buf<T, N>()` (`op_local`): at most 2048 bytes, at most four per function and 4064 bytes together
+  (room for the three pushes of an executable), a scalar or a complete
   `@type` element. The buffers lie at the bottom of the frame above the outgoing arguments; the address is a parameter 12..15
   that the prologue makes with `lea`, the bytes are zeroed with vector stores where the line stands, and the value may be passed
   as a `region_mut` of `N` elements. Its index in `load.scalar` / `store.scalar` (and the row index of `struct.*` / `enum.*` on a
   `local.buf`) is a literal below `N` or a value with a witness `L` ≤ `N` less its addend (`local_index`). A function with a `local.buf` is not inlined. The certifier counts the frames along every
-  call chain twice: all of them below 16 KiB, and without the local buffers below 4 KiB.
+  call chain twice: all of them below 16 KiB, and without the local buffers below 4 KiB. Phase 4.4.5B: `e_frame` refuses a frame
+  of more than 4096 bytes with its pushes, local buffers, spill slots and saves with error 7, the very limit `cert_function` checks,
+  so a frame is refused once and with one code: 2 × 1024 bytes and 2048 + 1984 bytes pass, as in Stage 0, 2 × 2048 bytes do not.
 * `@const bytes NAME = utf8("...")` (`utf8_text`): printable ASCII with `\n \r \t \\ \" \0 \xHH`; anything else is error 4.
   For the IR root every `\xHH` is written as Stage 0's canonical text does (`put_canon`, `canon_x`): a short escape, the
   printable byte itself, or `\x` with lowercase digits, so `\xFf` and `\xff` give the same root.
 * `field name:array<T,K>` is one word: blanks between its six tokens are error 4, as in Stage 0.
 * `@fn` has up to 12 parameters and an entry of a `dll` / `elf-so` up to 12 (an executable keeps 7). Beyond the registers they are
   passed on the stack, at `rsp + 32` and up (Win64) or `rsp + 0` and up (System V) of the caller (`e_xarg`, `e_params`).
+* Phase 4.4.5B: an `@fn` takes `v<8,f32>`, `v<4,f64>`, `v<8,u32>`, `v<4,u64>`, `v<8,i32>`, `v<4,i64>`, `mask<8>` and `mask<4>`
+  parameters (`fold_types` runs on its header line): `ymm0`–`ymm3` by position, and behind the fourth 32 bytes at a multiple of
+  32 from the first stack argument (`fn_begin` places them, `op_call` packs the place of each argument 4..11 into the `XARG` nodes,
+  6 bits of 8-byte units each, `e_xarg` stores there; scalars keep their 8 bytes, so code without vector arguments is unchanged).
+  The certifier lets a function read 256 bytes of stack arguments. Neither results nor entry parameters are vectors (Stage 0 has
+  neither), and Stage 0 has no vector parameters at all.
 
 ### Phase 4.4: operations 9–38 and `cap.parallel_for`
 
@@ -302,8 +313,9 @@ certifier, the register allocator and the cost model see nothing new, and the re
 * `cap.parallel_for(worker, count, threads, In, Out, extra)` is admitted only in the `@wave` (`par_site`):
   * The worker is an `@fn (begin:u64, end:u64, In:region<T1, N1>, Out:region_mut<T2, N2>, extra:u64) -> u64` with literal
     `N1`, `N2` below 2^30.
-  * `In` and `Out` are two different entry parameters with `req region.disjoint`, the same element types and at least `N1` /
-    `N2` elements.
+  * `In` and `Out` are two different entry parameters (any of the 12) with `req region.disjoint`, the same element types and at
+    least `N1` / `N2` elements; a region of symbolic length counts with the bytes its `arena.reserve_va` gives it (Phase 4.4.5B:
+    the check is never skipped, and no worker touches more than 2^40 bytes).
   * A unit has at most 64 workers (error 7).
   * The code passes only the worker's row in `kParallelTable` as an integer. That table is in `.rodata`: count, then rows of
     (worker offset from the entry function, `In` bytes, `Out` bytes), FIX symbol 4. Every extended image has one; its count is 0
@@ -378,20 +390,21 @@ refuses every other one with error 6.
 | 96, 112 | IR values of the operands; initial value and variable of the loop-carried values |
 | 128–133, 181–191 | Code generator, `xmm` class: 128 class of a parallel copy, 129 volatile, 130 lost in calls, 131 classes with spilled values, 132 saved by the function, 133 entry parameters with `proof.align`; 181 spilled, 182 used, 183 allocatable, 184–191 places of the parameters |
 | 134, 135 | SHA-256: bytes of the message that are hashed already; IR root: where the next 4 KiB of a line are complete |
-| 136, 137 | `--verify`; `region.disjoint`: bit 8*a* + *b* for the entry parameters *a* and *b* |
+| 136 | `--verify` (137: free since Phase 4.4.5B, see 3496) |
 | 138–143 | Code generator: 143 loop levels that are too far out to count (`heat`), 138/139 position and register of the zero flag, 140 exits that skip a test (their number), 141/142 the one that is being emitted and the nodes of its copy |
 | 144–180 | Code generator: 144 nodes, 145 insertion point, 146/147 memory epoch, 148 loop depth, 149/150 block, 151 calls, 152 estimated size of the code before optimization, 153 result of the statement, 154/155 value numbering, 156 what the function needs, 157 virtual registers, 158–161 used, spilled, allocatable and saved registers, 162–164 encoder pass, labels, jumps, 166 inline records, 168 what the flags hold, 170 volatile registers, 176–179 memory operand, 180 a function is ready |
 | 187, 188 | Outside pass 3: place and length of the unit name in the spellings; end of the space for the tree of the IR root |
 | 192, 256, 320 | Open blocks (bit set); moves of a parallel copy; values the arms yield |
 | 364/365 | `@type`: the current one and their number |
 | 384, 400 | Cost of evicting each register; constants that have a register, and while a line is read the digits of a decimal literal (400–495) |
-| 496–510 | Real time: 496–503 largest value + 1 of each parameter, 504 the cycles of `proof.wcet_cycles`, 505 `proof.zero_alloc`, 506 loops in the table, 507 the first one of this function, 508 cycles of the entry, 509/510 function and loop the certifier is at |
+| 496–510 | Real time: 496–503 free (Phase 4.4.5B, see 3496), 504 the cycles of `proof.wcet_cycles`, 505 `proof.zero_alloc`, 506 loops in the table, 507 the first one of this function, 508 cycles of the entry, 509/510 function and loop the certifier is at |
 | 512 | Tokens: `kind \| offset << 8 \| length << 40`, value |
 | 1024 | Open blocks (8 words): kind, first result slot, results, first loop slot, top, exit and end patch positions (word 3 of other blocks: first slot of the scope; of a `switch`: its first case value), auxiliary |
 | 2064–2066 | `--diag`: given; file + 1 and line of the first error |
 | 2176 | `@const` tables (4 words): pool offset, bytes, hex position; words 2 and 3 of row *f* also serve file *f*: where the path as written starts + 1 if it starts with `lib/`, the fallback it was found by + 1 |
 | 3200, 3328 | Parameters (4 words): name, type, extent, `max_bytes`; entry provisioning |
-| 3360, 3392, 3456, 3520 | Loop-carried types; header values (3432–3450 of a library: digest, IR root, record); read-only block; slots: `IR value << 16 \| type` (bit 8: out of scope) |
+| 3360, 3392, 3456, 3520 | Loop-carried types; header values (3432–3450 of a library: digest, IR root, record); read-only block (3495: the `cap.arena_*` budget of an extended image, `ExeConfig::ro_alloc`); slots: `IR value << 16 \| type` (bit 8: out of scope) |
+| 3496–3519 | Phase 4.4.5B: 3496–3507 largest value + 1 of each of the 12 entry parameters (`proof.size`), 3508–3519 `region.disjoint`: bit *b* of row *a* |
 | 4096 | Functions (8 words): code position, parameters, parameter types, result type, `call depth \| first call << 32 \| behind the last call << 48`, extent codes of the parameters (2 words), `clobbered registers \| inline record << 20` |
 | 20480 | Calls, two per word: `called function << 20 \| position` |
 | 24575 down | Loops of a unit with `proof.wcet_cycles`: `iterations << 21 \| 1 << 20 \| position behind the backward jump` |
@@ -413,10 +426,12 @@ refuses every other one with error 6.
 | 121088, 121121 | `GAT`: one bit per function that reaches the gate (itself or through its callees); offset of `kParallelTable` in `.rodata` |
 
 `Work` and `Out` are fresh mappings, and what a small unit does not need of them never becomes resident: tables that have to be empty are only written
-where they are not zero (`wipe`), and a symbol is looked for in the first 512 places, then 512, 1024, 2048 and 4096 more (`sym_find`), so a few
-hundred symbols share a few pages. With 1 MiB arenas, on Linux a kernel takes about 0.55–0.75 MiB of resident memory (peak RSS at most 760 KiB
-for `kernels/`, `fft_radix4_f32`), a Phase 4.4 application about 0.8 MiB, a module of 2,047 small functions 1.1 MiB and the compiler compiling itself 1.5 MiB
-(1,532 KiB). The image of `jotc` is resident whole, read-only data included. The words of Phase 4.4 that every unit writes therefore lie in pages
+where they are not zero (`wipe`), and a symbol is looked for by 16 probes in a row in the first 1024 places, 16 in the next 1024, 16 in
+2048 more, then from a place in the last 4096 on through the whole table (`sym_find`, Phase 4.4.5B: before it hashed into levels of
+512, 512, 1024, 2048 and 4096 places once each, which spread a kernel's symbols over 14 pages of each of the three tables), so a few
+hundred symbols share a few pages. With 1 MiB arenas, on Linux a kernel takes about 0.6–0.65 MiB of resident memory (peak RSS at most
+672 KiB for `kernels/`, `fft_radix4_f32`; 764 KiB before Phase 4.4.5B), a Phase 4.4 application about 0.75 MiB, a module of 2,047 small
+functions 1.1 MiB and the compiler compiling itself 1.5 MiB (1,528 KiB). The image of `jotc` is resident whole, read-only data included. The words of Phase 4.4 that every unit writes therefore lie in pages
 other tables use already (61465), and `kParallelTable` and the extended blobs cost nothing more than their bytes.
 
 **2,047 functions.** The rows of the functions take 16,384 words and are the only table that grows with the number of functions
@@ -473,7 +488,10 @@ core_check=pass
 `DISPATCH_WIN` / `DISPATCH_LINUX` are the bytes Stage 0 assembles for a unit granted every capability
 (`aot::exe::emit_dispatch` in `src/jot_aot_exe_runtime.hpp`); `jot bench` (`phase_s3`) fails if they differ. The same holds for
 `DISPATCH_EXT_WIN` / `DISPATCH_EXT_LINUX` in `emit_exe.jots` (Phase 4.4: `emit_dispatch(.., stage1_ext_config())`, every operation 9–38,
-padded with `int3` to a 64-byte line). `START_EXT_*` are `START_*` with every displacement into the state 64 bytes further, behind
+padded with `int3` to a 64-byte line; Phase 4.4.5B: it refuses at run time every operation 9–38 whose bit is not set in
+`ExeConst::allowed_ops`, which `plan_rodata` sets for an operation one of whose capabilities is granted (`allowed_ext_ops`), reads the
+`cap.arena_*` budget from word 3495 of the read-only block (`ExeConfig::ro_alloc`), and closes the socket of a `net_tcp_connect`
+that fails while it waits). `START_EXT_*` are `START_*` with every displacement into the state 64 bytes further, behind
 `KernelCtxExt`; the Linux one also stores `envp` for `cap.env_get`. `START_*` come
 from the same assembler and follow `emit_start`, except that they read what to provision from the read-only block, so one
 blob serves every program. They copy the command line, map each region with a guard page behind it (`VirtualAlloc`;
@@ -544,8 +562,10 @@ A leaf may use `r12` for values. `cap.parallel_for` (Phase 4.4): every function 
 and neither it nor anything it calls reaches the gate (`GAT`, merged along the calls in `cert_graph`), so a worker is pure in the
 machine code too.
 
-**Real time** (`rt_line`, `trip_*`, `cert_wcet`; docs/PHASE_4_1_SPEC.md §2). `req proof.zero_alloc()` refuses a unit that is granted `stdio`, `fs_read`, `fs_write`
-or `args`. With `req proof.wcet_cycles(N)` the certifier counts the cycles of the longest path through the machine code and refuses the unit if there are more than `N`.
+**Real time** (`rt_line`, `trip_*`, `cert_wcet`; docs/PHASE_4_1_SPEC.md §2). `req proof.zero_alloc()` refuses a unit that is granted anything but
+`clock` and `watchdog` (Phase 4.4.5B: Stage 0's whitelist; before, `env`, `alloc`, `net`, `parallel` and `ffi` passed), in `rt_line` and again in
+`tcb_certify`. With `req proof.wcet_cycles(N)` the certifier counts the cycles of the longest path through the machine code and refuses the unit if there are more than `N`,
+and every call of the gate but `cap.clock_ns` (operation 5): the others may block (Stage 0's `wcet.blocking_cap`, `cert_call`).
 
 * *Costs* (`cert_cost`) depend on the decoded instruction alone, by the model of Stage 0 (`WcetAnalyzer` in `src/jot_tcb.hpp`): 1 for a general instruction, 4 for `imul`, 26 for `div`,
   4 for VEX, 16 for a floating-point division or square root and for `sfence`, 20 for `vgatherdps`, 120 for a call of the gate, 2 and the callee for every other call, and 4 more for a memory
@@ -583,10 +603,10 @@ same for both systems. `ir_root` is the one of Stage 0, for units with capabilit
 | 2 | A source file cannot be read or changes during the compilation, or an empty / overlong path |
 | 3 | Import error: bad path, cycle, more than 32 levels or 256 files, a directive not allowed in an imported file |
 | 4 | Lexical or syntax error, also in `proof.zero_alloc()` and `proof.wcet_cycles(N)` |
-| 5 | Semantic error: names, scopes, types, literal ranges, arity, region lengths, results, capabilities (any, in a library), more than seven parameters of an executable or twelve of a library or an `@fn`, an `f32` / `f64` result of an executable, a decimal literal that overflows or is rounded to 0, a `proof.wcet_cycles` outside of 1 to 10^12, a second `proof.wcet_cycles` or `proof.zero_alloc`, a `proof.align` of something else than a region and a power of two, `align=32` or `store.vec_nt` without `proof.align` 32, a region whose extent is a product or a sum of names that are not `u64` parameters, a `csr_ptr` or `index` region that is written, not sealed, or whose domain is not there, a `gather` whose indices are no load from the sealed `index` region of its source, recursion or call depth over 16; `cap.parallel_for` outside the `@wave`, with a worker that is not such an `@fn`, `In` / `Out` that are not two disjoint entry regions of the worker's element types and extents, or without 6 arguments |
+| 5 | Semantic error: names, scopes, types, literal ranges, arity, region lengths, results, capabilities (any, in a library), more than seven parameters of an executable or twelve of a library or an `@fn`, an `f32` / `f64` result of an executable, a decimal literal that overflows or is rounded to 0, a `proof.wcet_cycles` outside of 1 to 10^12, a second `proof.wcet_cycles` or `proof.zero_alloc`, a `proof.align` of something else than a region and a power of two, `align=32` or `store.vec_nt` without `proof.align` 32, a region whose extent is a product or a sum of names that are not `u64` parameters, a `csr_ptr` or `index` region that is written, not sealed, or whose domain is not there, a `gather` whose indices are no load from the sealed `index` region of its source, recursion or call depth over 16; `cap.parallel_for` outside the `@wave`, with a worker that is not such an `@fn`, `In` / `Out` that are not two disjoint entry regions of the worker's element types and extents (reserved bytes for a symbolic one), or without 6 arguments; a vector or mask result, or one in an entry |
 | 6 | Construct outside the Stage 1 subset |
-| 7 | Capacity: about 950 KiB per source file (less the spellings of all symbols), 960 KiB of code and tables, 1 MiB of image, 600 000 bytes of code as estimated before optimization and 192 more per function, 2,047 functions, about 8,000 calls, 7168 distinct symbols, 254 tokens per line, 256 KiB of tables, 64 `@type`s (structs and enums together) of 64 fields or rows; per function 480 slots, 2038 IR nodes, 1022 labels, four `local.buf`, 64 `cap.parallel_for` workers (a `switch` case is one or two nodes and a label or two), 512 virtual registers, 62 nested blocks, 3840 bytes of frame; a loop of a `bounded_reassoc` unit whose sums have to be split and whose copies do not fit |
-| 8 | The certifier refuses the code: a hazard, a frame, a branch or call, recursion, depth over 16 or more than 4096 bytes of stack in the machine code (16384 with the `local.buf`s), the gate, a `vmovntps` without `sfence` in front of the epilogue, more cycles than `proof.wcet_cycles`, a loop without a bound there, a capability that `proof.zero_alloc` forbids, a `cap.parallel_for` worker that reaches the gate, `r12` clobbered in a function that calls; or the code generator contradicts itself about `r10` or `xmm5` |
+| 7 | Capacity: about 950 KiB per source file (less the spellings of all symbols), 960 KiB of code and tables, 1 MiB of image, 600 000 bytes of code as estimated before optimization and 192 more per function, 2,047 functions, about 8,000 calls, 7168 distinct symbols, 254 tokens per line, 256 KiB of tables, 64 `@type`s (structs and enums together) of 64 fields or rows; per function 480 slots, 2038 IR nodes, 1022 labels, four `local.buf` of 4064 bytes together, 64 `cap.parallel_for` workers (a `switch` case is one or two nodes and a label or two), 512 virtual registers, 62 nested blocks, 3840 bytes of spill slots, 4096 bytes of frame with the pushes; a loop of a `bounded_reassoc` unit whose sums have to be split and whose copies do not fit |
+| 8 | The certifier refuses the code: a hazard, a frame, a branch or call, recursion, depth over 16 or more than 4096 bytes of stack in the machine code (16384 with the `local.buf`s), the gate, a `vmovntps` without `sfence` in front of the epilogue, more cycles than `proof.wcet_cycles`, a loop without a bound there, a capability that `proof.zero_alloc` forbids, a gate call other than `cap.clock_ns` under `proof.wcet_cycles`, a `cap.parallel_for` worker that reaches the gate, `r12` clobbered in a function that calls; or the code generator contradicts itself about `r10` or `xmm5` |
 | 9 | The output cannot be written, or it is one of the source files |
 
 Narrower than Stage 0: decimal literals have at most 64 characters, and `inf` and `nan` are no literals (`bitcast.u32_f32` /

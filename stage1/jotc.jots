@@ -45,7 +45,7 @@
 }
 @wave pipe<W=1>(Path, Src, Work, Out) verifies_algebraic(spec) {
   %argc_all:u64 = cap.args_count()
-  %many:bool = cmp.gt(%argc_all, 2)
+  %many:bool = cmp.gt(%argc_all, 1)
   %last_t:u64 = isub(%argc_all, 1)
   %k0_d:u64 = const.u64(0)
   %last:u64 = select.scalar(%many, %last_t, %k0_d)
@@ -91,7 +91,7 @@
           %ones:u64 = const.u64(18446744073709551615)
           %miss:bool = cmp.eq(%lg, %ones)
           wave.if (%miss) -> (%lg_2:u64) {
-            %fk_t:u64 = bit.shl(%try, 8)
+            %fk_t:u64 = bit.shl(%try, 16)
             %fk:u64 = bit.or(%file, %fk_t)
             %lm:u64 = call.direct(lib_path, Work, Src, Path, %fk)
             %lm_1:u64 = bit.and(%lm, 4095)

@@ -1581,11 +1581,17 @@ inline std::vector<uint8_t> exe_ro_bytes(const EmitInput& in, const RoLayout& L,
     cfg.has_const_pool = L.pool_size != 0;
     cfg.ro_const_pool = uint32_t(L.pool);
     cfg.ro_const = uint32_t(ro.size());
-    const exe::ExeConst k{exe::allowed_ops(cfg.granted_caps), cfg.granted_caps, cfg.max_io_ops, cfg.max_io_bytes};
+    const bool ext = cfg.ext_ops != 0;
+    const exe::ExeConst k{exe::allowed_ops(cfg.granted_caps) | (ext ? exe::allowed_ext_ops(cfg.granted_caps) : 0), cfg.granted_caps,
+                          cfg.max_io_ops, cfg.max_io_bytes};
     ro.u64(k.allowed_ops);
     ro.u64(k.granted_caps);
     ro.u64(k.max_io_ops);
     ro.u64(k.max_io_bytes);
+    if (ext) {  // Phase 4.4.5B: ExeConstExt::max_alloc_bytes, read by the dispatcher at run time
+        cfg.ro_alloc = uint32_t(ro.size());
+        ro.u64(cfg.max_alloc_bytes);
+    }
     cfg.ro_parallel = uint32_t(ro.size());  // Phase 4.4B: kParallelTable {count, rows {offset, in_bytes, out_bytes}} (absent: empty)
     if (!cfg.parallel.empty()) ro.u64(cfg.parallel.size());
     for (const exe::ParallelRow& r : cfg.parallel) {

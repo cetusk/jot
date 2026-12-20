@@ -32,7 +32,8 @@
 // vector register, and re-checks on every call, in the order of jot_cap_io.hpp:
 //   1. rdx == &standalone KernelCtx, cap_ctx and region_bounds / region_count unmodified
 //   2. 1 <= op_id <= 8 and the operation's capability was granted (ExeConst::allowed_ops; the handler of an operation that
-//      was not granted is not even emitted)
+//      was not granted is not even emitted); an extended image (Phase 4.4.5B): 1 <= op_id <= 38, an operation 9..38 by its own
+//      allowed_ops bit (allowed_ext_ops), cap.fs_open's flags by ExeConst::granted_caps, cap.arena_* by ExeConstExt::max_alloc_bytes
 //   3. io_ops < max_io_ops
 //   4. every buffer inside ONE region (writable for buffers the OS fills), with no address wrap (an empty buffer touches
 //      nothing and is in bounds)
@@ -110,10 +111,7 @@ struct ExeConfig {
     uint32_t ro_const_pool = 0;
     std::vector<ParallelRow> parallel{};   // Phase 4.4B: kParallelTable (worker id order)
     uint32_t ro_parallel = 0;              // its .rodata offset
-    // Phase 4.4.5A: assemble the Phase 4.4B dispatcher byte for byte (the DISPATCH_EXT_* blobs stage1/*.jots embeds, see
-    // stage1_ext_config): a failed cap.net_tcp_connect wait then leaves through `fail` without closing its new socket.
-    // Phase 4.4.5B regenerates the Stage 1 blobs and drops this switch.
-    bool stage1_blob_compat = false;
+    uint32_t ro_alloc = 0;                 // Phase 4.4.5B: .rodata offset of the max_alloc_bytes qword (extended images)
 };
 
 // Read-only constants of the dispatcher (placed in .rodata / .rdata by the emitter).
@@ -124,6 +122,13 @@ struct ExeConst {
     uint64_t max_io_bytes = kMaxIoBytes;
 };
 static_assert(sizeof(ExeConst) == 32);
+// Phase 4.4.5B: an extended image (ext_ops != 0) follows its ExeConst with the cap.arena_* budget, which the dispatcher reads at
+// run time (ExeConfig::ro_alloc; a Stage 1 image keeps it in the last qword of its 320-byte start-up table, kStage1AllocRo).
+struct ExeConstExt {
+    ExeConst base;
+    uint64_t max_alloc_bytes = kMaxAllocBytes;
+};
+static_assert(sizeof(ExeConstExt) == 40 && offsetof(ExeConstExt, max_alloc_bytes) == sizeof(ExeConst));
 
 // The operation whose ExeConst::allowed_ops bit admits `op`. The mask keeps its Phase S1 layout (one bit per operation 1..6);
 // a Phase S2 operation is admitted by the bit of the S1 operation with the same capability.
@@ -143,6 +148,17 @@ inline constexpr uint64_t allowed_ops(uint32_t granted_caps) noexcept {
     }
     return m;
 }
+// Phase 4.4.5B: the ExeConst::allowed_ops of an extended image also sets bit op for every operation 9..38 one of whose
+// capabilities was granted; its dispatcher tests that bit on every call (bits 1..8 keep their Phase S1 meaning).
+inline constexpr uint64_t allowed_ext_ops(uint32_t granted_caps) noexcept {
+    uint64_t m = 0;
+    for (uint32_t op = kCapOpExtMin; op <= kCapOpLast; ++op) {
+        if ((required_cap_bit(op) & granted_caps) != 0) m |= uint64_t(1) << op;
+    }
+    return m;
+}
+static_assert(allowed_ext_ops(kCapStdio) == (uint64_t(1) << kOpStderrWrite) && (allowed_ext_ops(kKnownCapsMask) >> kCapOpExtMin) == 0x3FFFFFFFu &&
+              (allowed_ext_ops(kAllCapsMask) & (uint64_t(1) << kOpArenaCreate)) == 0 && (allowed_ops(kKnownCapsMask) >> kCapOpExtMin) == 0);
 
 // ---- zero-initialized runtime data (.bss / .data) -----------------------------------------------------------------------
 struct CapRuntimeState {
@@ -277,13 +293,14 @@ inline constexpr std::array<std::string_view, kImportCountPar> kWinImportsPar = 
 // kStage1ParallelRo (its fixup rows name Stage 1 symbol 4; every extended Stage 1 image has one, count 0 without workers) and the
 // worker offsets relative to the entry function (Sym::Entry, Stage 1 symbol 3). Permission: ExeConst, the certificate and the gate.
 inline constexpr uint32_t kStage1ParallelRo = 0x10000;
+inline constexpr uint32_t kStage1AllocRo = 312;  // Phase 4.4.5B: word 39 of the Stage 1 start-up table (Work[3495])
 inline ExeConfig stage1_ext_config() {
     ExeConfig c;
     c.granted_caps = 31;
     c.uses_cap_gate = true;
     for (uint32_t op = kCapOpExtMin; op <= kCapOpLast; ++op) c.ext_ops |= uint64_t(1) << op;
     c.ro_parallel = kStage1ParallelRo;
-    c.stage1_blob_compat = true;
+    c.ro_alloc = kStage1AllocRo;
     return c;
 }
 inline bool uses_parallel(const ExeConfig& cfg) noexcept { return ((cfg.ext_ops >> kOpParallelFor) & 1u) != 0; }
@@ -617,26 +634,27 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
     a.alu(Alu::Cmp, rcx, int32_t(3 * abi::kKernelCtxMaxRegions));
     a.jcc(CC::B, cmp_loop);
 
-    // 2. op_id in 1..8 (extended: 1..37) and granted (an extended operation: its handler exists)
-    const Asm::Label after_perm = a.label();
+    // 2. op_id in 1..8 (extended: 1..38) and granted: bit permission_op(op_id) of ExeConst::allowed_ops (an extended operation
+    //    tests its own bit, allowed_ext_ops: the Stage 1 dispatcher has a handler for every operation)
+    const Asm::Label perm_bit = a.label();
     a.lea(rax, M{rbp, -int32_t(kCapOpMin)});
     a.alu(Alu::Cmp, rax, int32_t((ext ? kCapOpLast : kCapOpMax) - kCapOpMin));
     a.jcc(CC::A, fail);
     a.lea(r11, Sym::Ro, cfg.ro_const);
+    a.mov(rax, rbp);  // permission_op(op_id); an S2 operation that was not granted keeps its own, always clear, bit
     if (ext) {
         a.alu(Alu::Cmp, rbp, int32_t(kCapOpMax));
-        a.jcc(CC::A, after_perm);
+        a.jcc(CC::A, perm_bit);
     }
-    a.mov(rax, rbp);  // permission_op(op_id); an S2 operation that was not granted keeps its own, always clear, bit
     for (uint32_t op = kCapOpMin; op <= kCapOpMax; ++op) {
         if (permission_op(op) == op || !granted(op)) continue;
         a.imm(rcx, permission_op(op));
         a.alu(Alu::Cmp, rbp, int32_t(op));
         a.cmov(CC::E, rax, rcx);
     }
+    if (ext) a.bind(perm_bit);
     a.bt(M{r11, int32_t(offsetof(ExeConst, allowed_ops))}, rax);
     a.jcc(CC::AE, fail);
-    if (ext) a.bind(after_perm);
 
     // 3. operation quota
     a.load(rax, st(offsetof(CapRuntimeState, io_ops)));
@@ -1820,7 +1838,8 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
             a.imm(rax, uint64_t(1) << 32);
             a.alu(Alu::Cmp, r13, rax);
             a.jcc(CC::A, fail);
-            a.imm(rcx, cfg.max_alloc_bytes);
+            a.lea(rcx, Sym::Ro, cfg.ro_alloc);
+            a.load(rcx, M{rcx, 0});  // ExeConstExt::max_alloc_bytes
             a.alu(Alu::Cmp, r12, rcx);
             a.jcc(CC::A, fail);
             a.mov(rax, rcx);
@@ -1904,7 +1923,8 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
             a.jcc(CC::A, fail);
             a.mov(rsi, r13);
             a.alu(Alu::Sub, rsi, rax);  // more
-            a.imm(rcx, cfg.max_alloc_bytes);
+            a.lea(rcx, Sym::Ro, cfg.ro_alloc);
+            a.load(rcx, M{rcx, 0});  // ExeConstExt::max_alloc_bytes
             a.alu(Alu::Cmp, rsi, rcx);
             a.jcc(CC::A, fail);
             a.alu(Alu::Sub, rcx, rsi);
@@ -2123,7 +2143,7 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
                 a.load_teb_last_error(rax);
                 a.alu(Alu::Cmp, rax, 10035);  // WSAEWOULDBLOCK
                 a.jcc(CC::NE, sock_close_fail);
-                wait_sock(r14, 4, cfg.stage1_blob_compat ? std::optional<Asm::Label>{} : std::optional<Asm::Label>{sock_close_fail});
+                wait_sock(r14, 4, sock_close_fail);
                 a.test(rax, rax);
                 a.jcc(CC::E, sock_close_fail);
                 a.bind(connected);
@@ -2152,7 +2172,7 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
                 a.jcc(CC::E, connected);
                 a.alu(Alu::Cmp, rax, -115);  // EINPROGRESS
                 a.jcc(CC::NE, sock_close_fail);
-                wait_sock(r14, 4, cfg.stage1_blob_compat ? std::optional<Asm::Label>{} : std::optional<Asm::Label>{sock_close_fail});
+                wait_sock(r14, 4, sock_close_fail);
                 a.test(rax, rax);
                 a.jcc(CC::E, sock_close_fail);
                 a.store_imm(ex(offsetof(ExtState, tmp)), 0);
