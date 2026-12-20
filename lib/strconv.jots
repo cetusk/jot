@@ -596,3 +596,163 @@
   %t184:u64 = select.scalar(%t155, %t179, %t183)
   wave.return(%t184)
 }
+@fn strconv_fmt_f64_sci(D:region_mut<u8,M>, M:u64, at:u64, x:f64, digits:u64) -> u64 {
+  proof.stack_bound(448)
+  %z:u64 = const.u64(0)
+  %c1:u64 = const.u64(1)
+  %bits:u64 = cast.bitcast_f64_to_u64(x)
+  %sgn:u64 = bit.shr(%bits, 63)
+  %neg:bool = cmp.ne(%sgn, 0)
+  %mask:u64 = const.u64(9223372036854775807)
+  %abits:u64 = bit.and(%bits, %mask)
+  %a:f64 = cast.bitcast_u64_to_f64(%abits)
+  %infb:u64 = const.u64(9218868437227405312)
+  %finb:bool = cmp.lt(%abits, %infb)
+  %bigd:bool = cmp.gt(digits, 9)
+  %one:f64 = const.f64(1.0)
+  %ten:f64 = const.f64(10.0)
+  %e16:f64 = const.f64(1e+16)
+  %em15:f64 = const.f64(1e-15)
+  %zf:f64 = const.f64(0.0)
+  %bias:u64 = const.u64(1000)
+  %v0:f64 = select.scalar(%finb, %a, %zf)
+  wave.while iter(%v1 = %v0, %e1 = %bias) -> (%v1E, %e1E) {
+    proof.terminates(max_steps = 24)
+    %g1:bool = cmp.ge(%v1, %e16)
+    wave.cond(%g1)
+    %v1n:f64 = fdiv(%v1, %e16)
+    %e1n:u64 = iadd(%e1, 16)
+    wave.yield(%v1n, %e1n)
+  }
+  wave.while iter(%v2 = %v1E, %e2 = %e1E) -> (%v2E, %e2E) {
+    proof.terminates(max_steps = 24)
+    %g2:bool = cmp.ge(%v2, %ten)
+    wave.cond(%g2)
+    %v2n:f64 = fdiv(%v2, %ten)
+    %e2n:u64 = iadd(%e2, 1)
+    wave.yield(%v2n, %e2n)
+  }
+  wave.while iter(%v3 = %v2E, %e3 = %e2E) -> (%v3E, %e3E) {
+    proof.terminates(max_steps = 64)
+    %p3:bool = cmp.gt(%v3, %zf)
+    %l3:bool = cmp.lt(%v3, %one)
+    %g3:bool = bit.and(%p3, %l3)
+    wave.cond(%g3)
+    %tiny:bool = cmp.lt(%v3, %em15)
+    %v3a:f64 = fmul(%v3, %e16)
+    %v3b:f64 = fmul(%v3, %ten)
+    %v3n:f64 = select.scalar(%tiny, %v3a, %v3b)
+    %e3a:u64 = isub(%e3, 16)
+    %e3b:u64 = isub(%e3, 1)
+    %e3n:u64 = select.scalar(%tiny, %e3a, %e3b)
+    wave.yield(%v3n, %e3n)
+  }
+  %dg:u64 = select.scalar(%bigd, %z, digits)
+  wave.while iter(%i4 = %z, %pw = %c1) -> (%i4E, %pwE) {
+    proof.terminates(max_steps = 10)
+    %g4:bool = cmp.lt(%i4, %dg)
+    wave.cond(%g4)
+    %i4n:u64 = iadd(%i4, 1)
+    %pwn:u64 = imul(%pw, 10)
+    wave.yield(%i4n, %pwn)
+  }
+  %pwf:f64 = cast.u64_to_f64(%pwE)
+  %t:f64 = fmul(%v3E, %pwf)
+  %tf:f64 = ffloor(%t)
+  %fr:f64 = fsub(%t, %tf)
+  %half:f64 = const.f64(0.5)
+  %up:bool = cmp.ge(%fr, %half)
+  %q0:u64 = cast.f64_to_u64_trunc(%tf)
+  %rup:u64 = select.scalar(%up, %c1, %z)
+  %q1:u64 = iadd(%q0, %rup)
+  %pw10:u64 = imul(%pwE, 10)
+  %carry:bool = cmp.ge(%q1, %pw10)
+  %q:u64 = select.scalar(%carry, %pwE, %q1)
+  %cy:u64 = select.scalar(%carry, %c1, %z)
+  %e4:u64 = iadd(%e3E, %cy)
+  wave.while iter(%ip = %z, %rem = %q) -> (%ipE, %remE) {
+    proof.terminates(max_steps = 10)
+    %g5:bool = cmp.ge(%rem, %pwE)
+    wave.cond(%g5)
+    %ipn:u64 = iadd(%ip, 1)
+    %remn:u64 = isub(%rem, %pwE)
+    wave.yield(%ipn, %remn)
+  }
+  %eneg:bool = cmp.lt(%e4, %bias)
+  %en:u64 = isub(%bias, %e4)
+  %ep:u64 = isub(%e4, %bias)
+  %eabs:u64 = select.scalar(%eneg, %en, %ep)
+  %ndE:u64 = call.direct(strconv_ndigits_u64, %eabs)
+  %small:bool = cmp.lt(%ndE, 2)
+  %ne:u64 = select.scalar(%small, 2, %ndE)
+  %sg:u64 = select.scalar(%neg, %c1, %z)
+  %hasf:bool = cmp.gt(%dg, 0)
+  %fl0:u64 = iadd(%dg, 1)
+  %fl:u64 = select.scalar(%hasf, %fl0, %z)
+  %l0:u64 = iadd(%sg, 3)
+  %l1:u64 = iadd(%l0, %fl)
+  %len:u64 = iadd(%l1, %ne)
+  %b77:bool = cmp.le(at, M)
+  %room:u64 = isub(M, at)
+  %b79:bool = cmp.le(%len, %room)
+  %nbd:bool = bit.xor(%bigd, 1)
+  %fit0:bool = bit.and(%b77, %b79)
+  %fit:bool = bit.and(%fit0, %nbd)
+  wave.if (%finb) -> (%y:u64) {
+    wave.if (%fit) -> (%y2:u64) {
+      wave.if (%neg) {
+        %m45:u64 = const.u64(45)
+        %r1:u64 = call.direct(strconv_put_byte, D, M, at, %m45)
+      }
+      %p0:u64 = iadd(at, %sg)
+      %r2:u64 = call.direct(strconv_put_dec, D, M, %p0, %ipE, %c1)
+      wave.if (%hasf) {
+        %pd:u64 = iadd(%p0, 1)
+        %c46:u64 = const.u64(46)
+        %r3:u64 = call.direct(strconv_put_byte, D, M, %pd, %c46)
+        %pf:u64 = iadd(%p0, 2)
+        %r4:u64 = call.direct(strconv_put_dec, D, M, %pf, %remE, %dg)
+      }
+      %pe0:u64 = iadd(%p0, 1)
+      %pe:u64 = iadd(%pe0, %fl)
+      %c101:u64 = const.u64(101)
+      %r5:u64 = call.direct(strconv_put_byte, D, M, %pe, %c101)
+      %ps:u64 = iadd(%pe, 1)
+      %esg:u64 = select.scalar(%eneg, 45, 43)
+      %r6:u64 = call.direct(strconv_put_byte, D, M, %ps, %esg)
+      %px:u64 = iadd(%pe, 2)
+      %r7:u64 = call.direct(strconv_put_dec, D, M, %px, %eabs, %ne)
+      wave.yield(%len)
+    }
+    wave.else {
+      wave.yield(%z)
+    }
+    wave.yield(%y2)
+  }
+  wave.else {
+    %rf:u64 = call.direct(strconv_fmt_f64_fixed, D, M, at, x, digits)
+    wave.yield(%rf)
+  }
+  wave.return(%y)
+}
+@fn strconv_fmt_f64_general(D:region_mut<u8,M>, M:u64, at:u64, x:f64, digits:u64) -> u64 {
+  proof.stack_bound(576)
+  %bits:u64 = cast.bitcast_f64_to_u64(x)
+  %mask:u64 = const.u64(9223372036854775807)
+  %abits:u64 = bit.and(%bits, %mask)
+  %a:f64 = cast.bitcast_u64_to_f64(%abits)
+  %infb:u64 = const.u64(9218868437227405312)
+  %fin:bool = cmp.lt(%abits, %infb)
+  %lim:f64 = const.f64(1.8446744073709552e+19)
+  %big:bool = cmp.ge(%a, %lim)
+  %sci:bool = bit.and(%fin, %big)
+  wave.if (%sci) -> (%r:u64) {
+    %rs:u64 = call.direct(strconv_fmt_f64_sci, D, M, at, x, digits)
+    wave.yield(%rs)
+  }
+  wave.else {
+    %rx:u64 = call.direct(strconv_fmt_f64_fixed, D, M, at, x, digits)
+    wave.yield(%rx)
+  }
+  wave.return(%r)
+}

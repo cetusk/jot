@@ -42,9 +42,9 @@
   wave.return(%a3)
 }
 @fn lg_kv_f64(D:region_mut<u8,M>, M:u64, at:u64, off:u64, len:u64, x:f64) -> u64 {
-  proof.stack_bound(512)
+  proof.stack_bound(640)
   %a1:u64 = call.direct(lg_put, D, M, at, off, len)
-  %n:u64 = call.direct(strconv_fmt_f64_fixed, D, M, %a1, x, 3)
+  %n:u64 = call.direct(strconv_fmt_f64_general, D, M, %a1, x, 3)
   %a2:u64 = iadd(%a1, %n)
   %b:u64 = call.direct(strconv_put_byte, D, M, %a2, 10)
   %a3:u64 = iadd(%a2, %b)
