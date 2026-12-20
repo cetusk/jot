@@ -122,8 +122,9 @@ C++23 製 Stage 0 処理系から脱却し、**`jot` 自身で書かれた独立
   - 3 系統コードベース総合監査で摘出された全 CRITICAL 6 件・HIGH 8 件・MEDIUM 実バグ＋独立 QA 指摘 5 件を完全修正（`parallel_for` 64-bit オーバーフロー＆スレッド間書き込み区間検証、スタンドアロン 8–12 引数 `KernelCtxExt`、WCET/`zero_alloc` の `cap.sleep_ns`・新 cap 遮断、Stage 1 ベクトル引数 ABI & `local.buf` & `lib_path`/`par_site`/`op_witness`/`DISPATCH_EXT_*` 原子同期、`ProofCache` スキーマ＋単一スパン `local.buf` 再検証、ハイブリッド `reduce.max` スピルリロード追跡、`store.vec`/`bit.sar`/`ffma`、`net_tcp_connect` ソケットリーク、`GpuRtBridge` atomic、`cli_http_json_server` オーバーフロー、`lib/math`/`strconv`/`json`/`sort`/`cli_csv_stats`/CLI `--ffi fnv1a64` 修正）
   - Stage 1 Peak RSS 余力回復（`sym_find` ページ局所化により `fft_radix4_f32` **668–672 KiB** [上限 768 KiB・-96 KiB 削減]、自己コンパイル **1,528 KiB** [上限 1,800 KiB]）、`bootstrap_stage1.sh`/`.ps1`・`check_hygiene.ps1`・`safe_wsl.ps1`・`build.ps1` 強化、GitHub Actions Dual-OS CI（`.github/workflows/ci.yml`）新設、盲点解消の Suite 46 追加
   - Windows MSVC（`/W4 /WX`）/ Linux GCC 13.3（`-Wall -Wextra -Werror`）両環境で **警告 0・46/46 スイート・1,310/1,310 レビュー検査全通過**、Stage 1 不動点（PE `b7d75064…51b3` / ELF `0f0c20e5…953e`）クロス OS バイト完全一致
-- **Phase 4.5（予定）**：リアルタイム・ゲーム／物理エンジン基盤
-  - Phase 4.1（ゼロジッター時間契約・静的 WCET）＋ 4.2/4.2.5（GPU 合成）＋ 4.3/4.4（数学・構造体・並列・I/O・封印 FFI）を統合した大規模 SoA ECS・決定論的物理シミュレーション・CPU＋GPU 協調フレームパイプライン
+- **Phase 4.5（進行中）**：リアルタイム・ゲーム／物理エンジン基盤 ＋ AI 開発体験・最適化強化 — [PHASE_4_5_SPEC.md](PHASE_4_5_SPEC.md)
+  - AI エージェント向け `AGENTS.md`＋`skills/jot/SKILL.md` 同梱、単一関数局所検証 `jot verify --only <fn>`（Stage 0/1）、`@fn` 関数跨ぎインライニング（Zero-Trust TCB 維持）
+  - 常駐マルチコア並列プール（`cap.parallel_for` ゼロスレッド生成・サブ 25 µs フレームディスパッチ）、純粋 `.jots` SoA ECS（`lib/ecs.jots`）＆ 3D 空間ハッシュ（`lib/spatial.jots`）、決定論的 3D 物理カーネル（`kernels/ecs_physics_step_f32.jots` [WCET＋`zero_alloc`＋ARM64] & `kernels/gpu_physics_broadphase_f32.jots` [`JOT-PTX-CERT/1`＋`GpuRtBridge`]）、ゼロ libc 物理エンジンアプリ（`examples/app_realtime_physics_sim.jots`）
 
 ---
 
