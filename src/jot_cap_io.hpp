@@ -81,6 +81,46 @@
 #include <thread>
 #include <vector>
 
+#include <immintrin.h>  // Phase 4.4B: _mm_getcsr / _mm_setcsr (a worker runs under the caller's MXCSR)
+
+// ---- Phase 4.4B: the sealed parallel worker entry -------------------------------------------------------------------
+// A cap.parallel_for worker is a verified @fn helper: internal convention rcx = begin, rdx = end, r8 = &In, r9 = &Out,
+// r11 = extra, r10 = &KernelCtx (its own private copy), result in rax, Win64 non-volatiles preserved, rsp % 16 == 8 at
+// entry. Only this trampoline enters it, with the address the host takes from the certificate's parallel table (code
+// base + fn_spans[span].offset) -- the verified code itself never holds or branches to a function address.
+//   sub rsp, 40 ; mov rax, rcx(Win64) | rdi(SysV) ; mov rcx, [rax+8] ; mov rdx, [rax+16] ; mov r8, [rax+24] ;
+//   mov r9, [rax+32] ; mov r11, [rax+40] ; mov r10, [rax+48] ; call [rax] ; add rsp, 40 ; ret
+namespace jot::cap_detail {
+struct WorkerCall {
+    uint64_t entry, begin, end, in, out, extra, ctx;
+};
+static_assert(sizeof(WorkerCall) == 56 && offsetof(WorkerCall, ctx) == 48);
+}  // namespace jot::cap_detail
+#ifndef _WIN32
+extern "C" uint64_t jot_parallel_enter(const jot::cap_detail::WorkerCall* call);
+asm(R"(
+    .pushsection .text.jot_parallel_enter,"axG",@progbits,jot_parallel_enter,comdat
+    .weak jot_parallel_enter
+    .type jot_parallel_enter, @function
+    .p2align 4
+jot_parallel_enter:
+    endbr64
+    sub $40, %rsp
+    mov %rdi, %rax
+    mov 8(%rax), %rcx
+    mov 16(%rax), %rdx
+    mov 24(%rax), %r8
+    mov 32(%rax), %r9
+    mov 40(%rax), %r11
+    mov 48(%rax), %r10
+    call *(%rax)
+    add $40, %rsp
+    ret
+    .size jot_parallel_enter, .-jot_parallel_enter
+    .popsection
+)");
+#endif
+
 namespace jot {
 
 static_assert(kCapStdio == 1u && kCapFsRead == 2u && kCapFsWrite == 4u && kCapClock == 8u && kCapArgs == 16u &&
@@ -312,6 +352,13 @@ struct CapContext {
     uint32_t region_count = 0;
     size_t stdin_pos = 0;
     std::unique_ptr<CapResources> res;  // Phase 4.4: created by the first fd / arena / socket operation
+    // Phase 4.4B: the unit's verified parallel worker table (worker id -> entry address, region extents), set by the
+    // loader from the re-verified certificate; empty: every cap.parallel_for is denied
+    struct ParallelEntry {
+        uint64_t entry = 0;
+        uint64_t in_bytes = 0, out_bytes = 0;
+    };
+    std::vector<ParallelEntry> parallel{};
 };
 
 namespace cap_detail {
@@ -533,7 +580,87 @@ using SockLen = int;
 using SockLen = socklen_t;
 #endif
 
+// ---- Phase 4.4B: cap.parallel_for --------------------------------------------------------------------------------------
+#ifdef _WIN32
+// The Windows trampoline: the bytes above (rcx form) in a private page sealed read+execute once.
+inline uint64_t (*parallel_trampoline())(const WorkerCall*) {
+    static uint64_t (*const fn)(const WorkerCall*) = []() -> uint64_t (*)(const WorkerCall*) {
+        static constexpr uint8_t kCode[] = {0x48, 0x83, 0xEC, 0x28, 0x48, 0x89, 0xC8, 0x48, 0x8B, 0x48, 0x08, 0x48, 0x8B, 0x50, 0x10,
+                                            0x4C, 0x8B, 0x40, 0x18, 0x4C, 0x8B, 0x48, 0x20, 0x4C, 0x8B, 0x58, 0x28, 0x4C, 0x8B, 0x50,
+                                            0x30, 0xFF, 0x10, 0x48, 0x83, 0xC4, 0x28, 0xC3};
+        void* mem = VirtualAlloc(nullptr, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        if (mem == nullptr) return nullptr;
+        std::memset(mem, 0xCC, 4096);
+        std::memcpy(mem, kCode, sizeof(kCode));
+        DWORD old = 0;
+        if (!VirtualProtect(mem, 4096, PAGE_EXECUTE_READ, &old) || !FlushInstructionCache(GetCurrentProcess(), mem, sizeof(kCode))) {
+            VirtualFree(mem, 0, MEM_RELEASE);
+            return nullptr;
+        }
+        return reinterpret_cast<uint64_t (*)(const WorkerCall*)>(mem);
+    }();
+    return fn;
+}
+inline uint64_t enter_worker(const WorkerCall& w) { return parallel_trampoline()(&w); }
+inline bool parallel_ready() { return parallel_trampoline() != nullptr; }
+#else
+inline uint64_t enter_worker(const WorkerCall& w) { return jot_parallel_enter(&w); }
+inline bool parallel_ready() { return true; }
+#endif
+
+// (worker id, count, threads, In, Out, extra) -> the wrapping u64 sum of the T worker results (count == 0: 0, nothing runs).
+// The worker's extents come from the certificate's table: [In, In + in_bytes) inside one live region, [Out, Out + out_bytes)
+// inside one writable region, the two byte ranges disjoint. Each worker gets a private copy of the KernelCtx (cap_ctx
+// cleared: a pure worker never reaches the gate) and the caller's MXCSR; worker 0 runs on the calling thread.
+inline uint64_t parallel_for(CapContext& c, const std::array<uint64_t, abi::kCapArgsMax>& a) noexcept {
+    if (a[0] >= c.parallel.size()) return fail(c, "cap.parallel_denied");
+    const CapContext::ParallelEntry& W = c.parallel[size_t(a[0])];
+    const uint64_t in = a[3], out = a[4];
+    if (W.entry == 0 || !in_bounds(c, in, W.in_bytes, false) || !in_bounds(c, out, W.out_bytes, true)) return fail(c, "cap.buffer_bounds");
+    if (!(in + W.in_bytes <= out || out + W.out_bytes <= in)) return fail(c, "cap.parallel_alias");
+    const uint64_t count = a[1];
+    if (count == 0) return 0;
+    if (c.watchdog != nullptr && c.watchdog->tripped()) return fail(c, "cap.watchdog_tripped");
+    if (!parallel_ready()) return fail(c, "cap.parallel_spawn");
+    const uint64_t T = parallel_threads(count, a[2], std::max(1u, std::thread::hardware_concurrency()));
+    try {
+        std::vector<abi::KernelCtxExt> ctxs(static_cast<size_t>(T));
+        std::vector<WorkerCall> calls(static_cast<size_t>(T));
+        std::vector<uint64_t> ret(size_t(T), 0);
+        const unsigned csr = _mm_getcsr();
+        for (uint64_t k = 0; k < T; ++k) {
+            std::memcpy(static_cast<void*>(&ctxs[size_t(k)]), c.ctx, sizeof(abi::KernelCtxExt));
+            ctxs[size_t(k)].base.cap_ctx = nullptr;
+            calls[size_t(k)] = WorkerCall{W.entry, parallel_bound(count, k, T), parallel_bound(count, k + 1, T), in, out, a[5],
+                                          uint64_t(reinterpret_cast<uintptr_t>(&ctxs[size_t(k)]))};
+        }
+        std::vector<std::thread> pool;
+        pool.reserve(size_t(T - 1));
+        bool spawned = true;
+        for (uint64_t k = 1; k < T && spawned; ++k) {
+            try {
+                pool.emplace_back([&calls, &ret, csr, k] {
+                    _mm_setcsr(csr);
+                    ret[size_t(k)] = enter_worker(calls[size_t(k)]);
+                });
+            } catch (...) {
+                spawned = false;
+            }
+        }
+        if (spawned) ret[0] = enter_worker(calls[0]);
+        for (std::thread& t : pool) t.join();
+        if (!spawned) return fail(c, "cap.parallel_spawn");
+        if (c.watchdog != nullptr && c.watchdog->tripped()) return fail(c, "cap.watchdog_tripped");
+        uint64_t sum = 0;
+        for (uint64_t r : ret) sum += r;
+        return sum;
+    } catch (...) {
+        return fail(c, "cap.parallel_spawn");
+    }
+}
+
 inline uint64_t dispatch44(CapContext& c, uint32_t op_id, const std::array<uint64_t, abi::kCapArgsMax>& a) noexcept {
+    if (op_id == kOpParallelFor) return parallel_for(c, a);
     const CapPolicy& P = *c.policy;
     auto ptr = [](uint64_t v) { return reinterpret_cast<uint8_t*>(uintptr_t(v)); };
     auto bytes_ok = [&](uint64_t len) {

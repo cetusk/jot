@@ -967,6 +967,7 @@ struct UnitModel {
     uint32_t ir_used_caps = 0;          // capabilities of every cap.<op>(...) of @wave / @fn bodies
     uint64_t ir_io_ops_mask = 0;        // bit k: CapOpId k appears in some body (Phase 4.4: ids up to 37)
     bool wide_caps = false;             // Phase 4.4: a cap.* operation with more than 4 arguments (384-byte context)
+    std::vector<std::string> parallel_workers{};  // Phase 4.4B: worker id -> @fn name (tcb_detail::parallel_worker_fns order)
     size_t n_cap_io = 0, n_polls = 0;   // cap.<io op>(...) / cap.watchdog_poll() statements
     // certificate side (bound by preconditions()): the gate span is split off the listing the generic tiers reason about
     uint32_t cert_granted = 0, cert_used = 0;
@@ -1311,6 +1312,15 @@ inline UnitModel build_model(const UnitIR& source) {
         const auto args = split_args(std::string_view(M.oracle).substr(open + 1, close - open - 1), false);
         for (size_t k = 0; k < args.size() && k < M.params.size(); ++k) {
             if (trim(args[k]) == "0" && !M.params[k].region) M.oracle_zero.push_back(M.params[k].name);
+        }
+    }
+    {  // Phase 4.4B: the parallel worker table (the one rule every layer shares)
+        std::vector<std::string> names;
+        for (const Directive& d : ir.directives) {
+            if (d.name == "fn") names.push_back(tcb_detail::fn_directive_name(d));
+        }
+        for (uint32_t k : tcb_detail::parallel_worker_fns(ir)) {
+            if (k >= 1 && k <= names.size()) M.parallel_workers.push_back(names[k - 1]);
         }
     }
     // Phase 2.4: @cap.grant(...) (the TCB's own lattice parser; verify_ir already rejected malformed grants) and every
@@ -7738,7 +7748,19 @@ private:
         }
         std::optional<uint64_t> cap_len;  // known capacity of the written buffer (success value of a read)
         for (size_t k = 0; k < sig.size(); ++k) {
-            if (sig[k] == 'u' || sig[k] == 'X') continue;  // 'X' (cap.ffi_call): the host checks it against the slot policy
+            if (sig[k] == 'u' || sig[k] == 'X' || sig[k] == 'F') continue;  // 'X' (cap.ffi_call): the host checks it against the slot policy
+            if (sig[k] == 'I' || sig[k] == 'O') {  // Phase 4.4B cap.parallel_for: a whole region (offset 0) handed to the workers
+                const GV b = s.cap_args[k];
+                if (b.k != GV::Ptr || b.region < 0 || size_t(b.region) >= M_.params.size() || b.unk_off || b.off != 0) {
+                    violation(i, std::format("{}: argument {} is not the base of a region parameter", name, k));
+                    return false;
+                }
+                if (sig[k] == 'O' && !M_.params[size_t(b.region)].mut) {
+                    violation(i, std::format("{}: the workers write argument {} but {} is a read-only region", name, k, M_.params[size_t(b.region)].name));
+                    return false;
+                }
+                continue;
+            }
             const GV b = s.cap_args[k];
             const uint64_t fixed = cap_fixed_bytes(sig[k]);
             const GV len = fixed ? GV::C(fixed) : k + 1 < abi::kCapArgsMax ? s.cap_args[k + 1] : GV{};
@@ -11642,7 +11664,7 @@ public:
         std::array<CapBuf, abi::kCapArgsMax> b{};
         for (size_t k = 0; k < sig.size() && sig != "?"; ++k) {
             if (!args.empty()) args += ',';
-            if (sig[k] == 'u') {
+            if (sig[k] == 'u' || sig[k] == 'F') {  // 'F' (cap.parallel_for): the worker id
                 args += std::to_string(w[k]);
                 continue;
             }
@@ -12072,6 +12094,19 @@ private:
                     const uint64_t v = b[k].region >= 0 ? (uint64_t(b[k].region) << 32) ^ b[k].off : w[k];
                     h = (h ^ v) * 0xBF58476D1CE4E5B9ull;
                     h ^= h >> 31;
+                }
+                return h;
+            }
+            case kOpParallelFor: {  // Phase 4.4B: the model runs no worker -- a deterministic mix of id, count and extra (never threads)
+                if (w[0] >= kParallelMaxWorkers) return fail("cap.parallel_denied");
+                if (b[3].region < 0 || b[4].region < 0 || !b[4].writable || b[3].region == b[4].region || b[3].off != 0 || b[4].off != 0) {
+                    return fail("cap.buffer_bounds");
+                }
+                if (w[1] == 0) return 0;
+                uint64_t h = 0xD1B54A32D192ED03ull ^ w[0];
+                for (const uint64_t v : {w[1], w[5]}) {
+                    h = (h ^ v) * 0x94D049BB133111EBull;
+                    h ^= h >> 29;
                 }
                 return h;
             }
@@ -12924,6 +12959,15 @@ private:
         std::array<uint64_t, abi::kCapArgsMax> w{};
         std::array<CapBuf, abi::kCapArgsMax> b{};
         for (size_t k = 0; k < sig.size(); ++k) {
+            if (sig[k] == 'F') {  // Phase 4.4B cap.parallel_for: the worker's id in the unit's table
+                const auto it = std::find(M_.parallel_workers.begin(), M_.parallel_workers.end(), std::string(trim(a[k])));
+                if (it == M_.parallel_workers.end()) {
+                    bad(std::format("cap.{}: '{}' is not a parallel worker of the unit", name, trim(a[k])));
+                    return std::nullopt;
+                }
+                w[k] = uint64_t(it - M_.parallel_workers.begin());
+                continue;
+            }
             bool is_region = false;
             if (sig[k] == 'X') {  // Phase 4.4 cap.ffi_call: a u64 or any region
                 const auto v = val(F, a[k]);
@@ -16709,7 +16753,18 @@ private:
         }
         std::optional<bv::BV> read_cap;
         for (size_t k = 0; k < sig.size(); ++k) {
-            if (sig[k] == 'u' || sig[k] == 'X') continue;  // 'X' (cap.ffi_call): the host checks it against the slot's argument policy
+            if (sig[k] == 'u' || sig[k] == 'X' || sig[k] == 'F') continue;  // 'X' (cap.ffi_call): the host checks it against the slot's argument policy
+            if (sig[k] == 'I' || sig[k] == 'O') {  // Phase 4.4B: a whole region; the workers' extents are the TCB's table
+                SymRegion* r = region(F, a[k]);
+                ++cap_buffers;
+                if ((!r || (sig[k] == 'O' && !r->mut)) && emit_) {
+                    failed = true;
+                    fail(R_, "tier2.p24_cap_bounds", head, std::format("argument {} is not a {} region", k, sig[k] == 'O' ? "writable" : "readable"));
+                } else if (r && emit_) {
+                    ++cap_buffers_proven;
+                }
+                continue;
+            }
             SymRegion* r = region(F, a[k]);
             const uint64_t fixed = cap_fixed_bytes(sig[k]);
             SymV len = fixed ? bvs(c64(fixed)) : k + 1 < a.size() ? val(F, a[k + 1]) : SymV{};
@@ -17856,8 +17911,8 @@ inline Effects body_effects(const UnitModel& M, const std::vector<Stmt>& body, i
         if (b.starts_with("cap.")) {  // capability buffers: 'R' read by the host, 'W' written by the host
             const std::string_view sig = cap_op_sig(cap_op_id(std::string_view(b).substr(4)));
             for (size_t k = 0; sig != "?" && k < sig.size() && k < c->args.size(); ++k) {
-                if (sig[k] == 'R' || sig[k] == 'X') E.read.insert(std::string(trim(c->args[k])));
-                if (sig[k] == 'W' || sig[k] == 'Q' || sig[k] == 'P' || sig[k] == 'X') E.written.insert(std::string(trim(c->args[k])));
+                if (sig[k] == 'R' || sig[k] == 'X' || sig[k] == 'I') E.read.insert(std::string(trim(c->args[k])));
+                if (cap_kind_written(sig[k]) || sig[k] == 'X') E.written.insert(std::string(trim(c->args[k])));
             }
         }
         if (b == "call.direct" && depth < 16) {
@@ -20192,7 +20247,8 @@ inline std::vector<GateSite> gate_sites(const UnitModel& M, std::span<const XIns
 struct IrCapStats {
     size_t io = 0, polls = 0, polls_exit = 0;
 };
-inline void ir_cap_ops(const std::vector<Param>& params, const std::vector<Stmt>& body, const std::string& where, TierReport& R, IrCapStats& S) {
+inline void ir_cap_ops(const UnitModel& M, const std::vector<Param>& params, const std::vector<Stmt>& body, const std::string& where, TierReport& R,
+                       IrCapStats& S) {
     const auto types = value_types(params, body);
     auto region_param = [&](std::string_view n) -> const Param* {
         for (const Param& p : params) {
@@ -20270,6 +20326,12 @@ inline void ir_cap_ops(const std::vector<Param>& params, const std::vector<Stmt>
                 }
                 if (d && d->type != "u64") fail(R, "tier1.p24_cap_args", where, std::format("'{}': cap.{} returns u64", s.head, u.name));
                 for (size_t q = 0; q < k.size(); ++q) {
+                    if (k[q] == 'F') {  // Phase 4.4B: a worker @fn of the parallel table
+                        if (std::find(M.parallel_workers.begin(), M.parallel_workers.end(), std::string(trim(a[q]))) == M.parallel_workers.end()) {
+                            fail(R, "tier1.p24_cap_args", where, std::format("'{}': argument {} ('{}') is not a parallel worker @fn", s.head, q, trim(a[q])));
+                        }
+                        continue;
+                    }
                     if (k[q] == 'u' || (k[q] == 'X' && !region_param(a[q]))) {
                         if (!u64_operand(a[q])) {
                             fail(R, "tier1.p24_cap_args", where, std::format("'{}': argument {} ('{}') is not a u64 operand", s.head, q, trim(a[q])));
@@ -20279,7 +20341,7 @@ inline void ir_cap_ops(const std::vector<Param>& params, const std::vector<Stmt>
                     const Param* rp = region_param(a[q]);
                     if (!rp) {
                         fail(R, "tier1.p24_cap_args", where, std::format("'{}': argument {} ('{}') is not a region parameter", s.head, q, trim(a[q])));
-                    } else if ((k[q] == 'W' || k[q] == 'Q' || k[q] == 'P') && !rp->mut) {
+                    } else if (cap_kind_written(k[q]) && !rp->mut) {
                         fail(R, "tier1.p24_cap_mut", where,
                              std::format("'{}': cap.{} writes argument {} ('{}'), which must be a region_mut", s.head, u.name, q, rp->name));
                     }
@@ -20720,8 +20782,8 @@ inline void tier1(const UnitModel& M, std::span<const XInst> X0, TierReport& R) 
     if (M.n_cap_io && !M.cap_gate) fail(R, "tier1.p24_gate", "certificate", "capability I/O operations without a __jot_cap_gate");
     if (M.cap_gate && (M.ir_caps & kIoCapsMask) == 0) fail(R, "tier1.p24_gate", "certificate", "a __jot_cap_gate in a unit without an I/O grant");
     IrCapStats S;
-    ir_cap_ops(M.params, M.wave->body, "@wave", R, S);
-    for (const UnitModel::Fn& f : M.fns) ir_cap_ops(f.params, f.dir->body, "@fn " + f.name, R, S);
+    ir_cap_ops(M, M.params, M.wave->body, "@wave", R, S);
+    for (const UnitModel::Fn& f : M.fns) ir_cap_ops(M, f.params, f.dir->body, "@fn " + f.name, R, S);
     std::vector<std::string> bad;
     const auto sites = gate_sites(M, A, ctx, bad);
     const auto polls = poll_sites(A, ctx, bad);

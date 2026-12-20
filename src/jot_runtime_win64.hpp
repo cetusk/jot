@@ -426,6 +426,7 @@ public:
             cap_gate_ = o.cap_gate_;
             cap_slot_ = o.cap_slot_;
             watchdog_ = o.watchdog_;
+            parallel_ = std::move(o.parallel_);
             load_id_ = o.load_id_;
         }
         return *this;
@@ -604,6 +605,7 @@ public:
         u.cap_gate_ = again.uses_cap_gate;
         u.cap_slot_ = again.cap_slot_offset;
         u.watchdog_ = again.uses_watchdog;
+        u.parallel_ = again.parallel_workers;  // Phase 4.4B: the re-verified worker table
         static std::atomic<uint64_t> next_load_id{1};
         u.load_id_ = next_load_id.fetch_add(1, std::memory_order_relaxed);
         return u;
@@ -642,6 +644,8 @@ public:
     bool uses_cap_gate() const noexcept { return cap_gate_; }
     uint32_t cap_slot_offset() const noexcept { return cap_slot_; }
     bool uses_watchdog() const noexcept { return watchdog_; }
+    // Phase 4.4B: the re-verified cap.parallel_for worker table (span indices into fn_spans()).
+    const std::vector<ParallelSlot>& parallel_workers() const noexcept { return parallel_; }
     // Functions of the IR (the trailing __jot_cap_gate span is not one).
     uint32_t ir_fn_count() const noexcept { return fn_count_ - (cap_gate_ && fn_count_ > 1 ? 1u : 0u); }
 
@@ -693,6 +697,7 @@ private:
     bool cap_gate_ = false;
     uint32_t cap_slot_ = 0;
     bool watchdog_ = false;
+    std::vector<ParallelSlot> parallel_;
     uint64_t load_id_ = 0;
 };
 
@@ -2830,6 +2835,13 @@ inline std::expected<SupervisedResult, std::string> ffi_call_wave_supervised(con
     cap.policy = &policy;
     cap.effective_caps = contract.granted_caps & policy.allowed_caps;
     cap.watchdog = &wd;
+    for (const ParallelSlot& w : unit.parallel_workers()) {  // Phase 4.4B: worker id -> verified helper entry
+        const auto& spans = unit.fn_spans();
+        const uint64_t entry = w.span < spans.size() && spans[w.span].offset < unit.size()
+                                   ? uint64_t(reinterpret_cast<uintptr_t>(unit.address())) + spans[w.span].offset
+                                   : 0;
+        cap.parallel.push_back(CapContext::ParallelEntry{entry, w.in_bytes, w.out_bytes});
+    }
     auto r = ffi_detail::wave_generic_call<true>(unit, contract, args, &cap, wd.raw_flag());
     const WatchdogReport report = wd.finish();
     if (!r) return std::unexpected(r.error());

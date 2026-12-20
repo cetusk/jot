@@ -1482,13 +1482,15 @@ enum CapOpId : uint32_t {
     kOpNetUdpSendTo = 35,
     kOpNetUdpRecvFrom = 36,
     kOpFfiCall = 37,
+    // ---- Phase 4.4B (PHASE_4_4_SPEC section 6) ----
+    kOpParallelFor = 38,
 };
 // The Phase 2.4 / S2 range (the standalone S1 permission mask and the Stage 1 runtime are defined over it) ...
 inline constexpr uint32_t kCapOpMin = kOpStdioWrite;
 inline constexpr uint32_t kCapOpMax = kOpFsWriteExec;
 // ... and every CapOpId a Phase 4.4 compiler, TCB, verifier and dispatcher knows.
 inline constexpr uint32_t kCapOpExtMin = kOpStderrWrite;
-inline constexpr uint32_t kCapOpLast = kOpFfiCall;
+inline constexpr uint32_t kCapOpLast = kOpParallelFor;
 
 // One capability operation: its id, `cap.<name>`, the capability bits that admit it (several bits: any ONE of them,
 // e.g. cap.fs_open under fs_read or fs_write) and its argument kinds:
@@ -1496,6 +1498,11 @@ inline constexpr uint32_t kCapOpLast = kOpFfiCall;
 //   'Q' a region_mut of >= 32 B the host fills (u64[4])            following u64 length / capacity)
 //   'P' a region_mut of >= 16 B the host fills (u64[2])            'X' a u64 operand or any region (cap.ffi_call: the
 //                                                                       host checks it against the slot's argument policy)
+// Phase 4.4B cap.parallel_for(worker_fn, count, threads, SharedIn, MutOut, extra):
+//   'F' the name of a pure @fn of the unit: the code stores its worker id (a u64 constant, the index of the @fn in the
+//       unit's read-only parallel worker table kParallelTable) -- never an address
+//   'I' a whole region (offset 0) the workers read      'O' a whole region_mut (offset 0) the workers write
+//       (no length argument: the worker's own region<T, N> / region_mut<T, N> declares the bytes it may touch)
 struct CapOpInfo {
     uint32_t id;
     std::string_view name;
@@ -1540,6 +1547,7 @@ inline constexpr CapOpInfo kCapOps[] = {
     {kOpNetUdpSendTo, "net_udp_send_to", kCapNet, "uuuRu"},
     {kOpNetUdpRecvFrom, "net_udp_recv_from", kCapNet, "uWuPu"},
     {kOpFfiCall, "ffi_call", kCapFfi, "uXXXX"},
+    {kOpParallelFor, "parallel_for", kCapParallel, "FuuIOu"},
 };
 static_assert([] {
     uint32_t id = kCapOpMin;
@@ -1567,6 +1575,35 @@ inline constexpr bool cap_op_wide(uint32_t op_id) noexcept {
     const CapOpInfo* o = cap_op_info(op_id);
     return o != nullptr && o->sig.size() > abi::kCapArgsCore;
 }
+
+// A region argument kind ('R' 'W' 'Q' 'P' 'I' 'O'; 'X' only when it names a region) and whether the host writes it.
+inline constexpr bool cap_kind_region(char kind) noexcept {
+    return kind == 'R' || kind == 'W' || kind == 'Q' || kind == 'P' || kind == 'I' || kind == 'O';
+}
+inline constexpr bool cap_kind_written(char kind) noexcept { return kind == 'W' || kind == 'Q' || kind == 'P' || kind == 'O'; }
+
+// ---- Phase 4.4B: deterministic multi-core parallel dispatch (PHASE_4_4_SPEC section 6) ----------------------------------
+// cap.parallel_for(worker, count, threads, In, Out, extra) runs `worker(b_k, e_k, In, Out, extra)` on T threads and returns
+// the wrapping u64 sum of the T results. The partition depends on count and T only:
+//   T   = count == 0 ? 0 : min(threads == 0 ? min(hw_threads, 32) : min(threads, 32), count)
+//   b_k = floor(count * k / T), e_k = floor(count * (k + 1) / T)   (exact: q*k + floor(r*k / T) with count = q*T + r)
+inline constexpr uint64_t kParallelMaxThreads = 32;
+inline constexpr uint64_t kParallelMaxWorkers = 64;  // distinct worker functions of one unit (kParallelTable rows)
+constexpr uint64_t parallel_threads(uint64_t count, uint64_t threads, uint64_t hw_threads) noexcept {
+    if (count == 0) return 0;
+    uint64_t t = threads == 0 ? (hw_threads == 0 ? 1 : hw_threads) : threads;
+    t = t < kParallelMaxThreads ? t : kParallelMaxThreads;
+    return t < count ? t : count;
+}
+constexpr uint64_t parallel_bound(uint64_t count, uint64_t k, uint64_t t) noexcept {
+    if (t == 0) return 0;
+    const uint64_t q = count / t, r = count % t;
+    return q * k + (r * k) / t;  // r, k < t <= 32: no overflow; q * k <= count
+}
+static_assert(parallel_bound(10, 0, 3) == 0 && parallel_bound(10, 1, 3) == 3 && parallel_bound(10, 2, 3) == 6 &&
+              parallel_bound(10, 3, 3) == 10 && parallel_bound(~uint64_t(0), 31, 32) == (~uint64_t(0) / 32) * 31 + (31 * 31) / 32 &&
+              parallel_threads(0, 8, 16) == 0 && parallel_threads(5, 8, 16) == 5 && parallel_threads(100, 0, 64) == 32 &&
+              parallel_threads(100, 99, 4) == 32 && parallel_threads(100, 3, 4) == 3);
 
 // The capability bits an operation requires (any one of them; kCapNone for an id outside 1..kCapOpLast: never granted).
 inline constexpr uint32_t required_cap_bit(uint32_t op_id) noexcept {

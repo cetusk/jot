@@ -526,6 +526,10 @@ struct Program {
     bool wide_cap_args = false; // Phase 4.4: a cap.* operation with more than 4 arguments (cap_args[4..5] at ctx + 360 / 368)
     bool hidden_ctx = false;   // @module: &KernelCtx is passed to / received by @fn helpers in r10
     // Phase S2
+    // Phase 4.4B: the unit's parallel worker table (1-based @fn indices, worker id = position; tcb_detail rule) and
+    // the workers this function's cap.parallel_for sites name
+    std::vector<uint32_t> parallel_fns{};
+    std::vector<uint32_t> parallel_used{};
     std::shared_ptr<const ConstPool> consts;  // @const tables of the unit / module (nullptr: none)
     int const_loads = 0;       // const.load<T> operations (each addresses KernelCtx::const_pool)
     int param_index(std::string_view n) const {
@@ -568,6 +572,7 @@ public:
         parse_cap_grant(ir);
         parse_wave_header(w->header);
         parse_fn_sigs(ir);
+        P.parallel_fns = tcb_detail::parallel_worker_fns(ir);  // Phase 4.4B
         parse_body(w->body, "@wave");
     }
 
@@ -2300,7 +2305,7 @@ private:
     // lengths are byte counts), 'W' a region_mut parameter (the host writes into it), 'u' a u64 operand. The
     // operation's capability must be granted by @cap.grant(...): the compiler never emits an ungranted call.
     void parse_cap(SStmt& s, std::string_view op, const std::vector<std::string>& a, std::optional<Ty> result) {
-        // Phase 4.4: the operation table is jot_ir.hpp's kCapOps (ids 1..37, argument kinds u / R / W / Q / P / X).
+        // Phase 4.4: the operation table is jot_ir.hpp's kCapOps (ids 1..38, argument kinds u / R / W / Q / P / X / F / I / O).
         struct Sig {
             uint32_t id;    // CapOpId (0: cap.watchdog_poll, no gate call)
             uint32_t bit;   // required CapBit (several: any one of them)
@@ -2333,15 +2338,45 @@ private:
         s.uimm = sig->id;
         ++P.cap_io_ops;
         if (sig->args.size() > abi::kCapArgsCore) P.wide_cap_args = true;
+        if (sig->id == kOpParallelFor) {
+            if (P.is_fn) fail(std::format("{}: admitted only in the @wave (the entry owns SharedIn / MutOut) (cap.parallel_site)", op));
+            if (trim(a[3]) == trim(a[4])) fail(std::format("{}: SharedIn and MutOut alias ('{}') (cap.parallel_alias)", op, trim(a[3])));
+        }
         for (size_t i = 0; i < a.size(); ++i) {
             const char k = sig->args[i];
+            if (k == 'F') {  // Phase 4.4B: the worker id (its row in the read-only kParallelTable), never an address
+                const std::string wn(trim(a[i]));
+                int fi = -1;
+                for (size_t j = 0; j < P.fns.size(); ++j) {
+                    if (P.fns[j].name == wn) fi = int(j);
+                }
+                if (fi < 0) fail(std::format("{}: worker '{}' is not an @fn of this module (cap.parallel_worker)", op, wn));
+                const FnSig& w = P.fns[size_t(fi)];
+                const auto lit = [](const std::string& t) { return !t.empty() && std::all_of(t.begin(), t.end(), [](char ch) { return ch >= '0' && ch <= '9'; }); };
+                const bool ok = !w.void_ret && w.ret_ty == Ty::U64 && w.params.size() == 5 && !w.params[0].region && w.params[0].ty == Ty::U64 &&
+                                !w.params[1].region && w.params[1].ty == Ty::U64 && w.params[2].region && !w.params[2].mut && lit(w.params[2].len) &&
+                                w.params[3].region && w.params[3].mut && lit(w.params[3].len) && !w.params[4].region && w.params[4].ty == Ty::U64;
+                if (!ok) {
+                    fail(std::format("{}: worker '{}' must be (begin:u64, end:u64, In:region<T1, N1>, Out:region_mut<T2, N2>, extra:u64) -> u64 "
+                                     "with literal N1, N2 (cap.parallel_worker)",
+                                     op, wn));
+                }
+                const auto at = std::find(P.parallel_fns.begin(), P.parallel_fns.end(), uint32_t(fi + 1));
+                if (at == P.parallel_fns.end()) fail("internal: parallel worker table");
+                s.args.push_back(Operand{Operand::K::Imm, -1, int64_t(at - P.parallel_fns.begin())});
+                s.arg_region.push_back(0);
+                if (std::find(P.parallel_used.begin(), P.parallel_used.end(), uint32_t(fi + 1)) == P.parallel_used.end()) {
+                    P.parallel_used.push_back(uint32_t(fi + 1));
+                }
+                continue;
+            }
             if (k == 'u' || (k == 'X' && !is_region_name(a[i]))) {
                 s.args.push_back(typed(a[i], Ty::U64, op));
                 s.arg_region.push_back(0);
                 continue;
             }
             const int pi = region(a[i]);
-            if ((k == 'W' || k == 'Q' || k == 'P') && !P.params[size_t(pi)].mut) {
+            if (cap_kind_written(k) && !P.params[size_t(pi)].mut) {
                 fail(std::format("{}: region '{}' is written by the host and must be region_mut", op, trim(a[i])));
             }
             s.args.push_back(Operand{Operand::K::Param, pi});
@@ -7752,6 +7787,27 @@ inline std::expected<CompiledUnit, std::string> compile_wave_unit(const UnitIR& 
         };
         for (size_t i = 0; i < progs.size(); ++i) {
             if (color[i] == 0) dfs(dfs, i);
+        }
+        // Phase 4.4B: a cap.parallel_for worker reaches no cap.* operation (gate call or watchdog poll) through any call
+        for (uint32_t w : E.parallel_used) {
+            std::vector<uint8_t> seen(progs.size(), 0);
+            std::vector<size_t> todo{size_t(w)};
+            seen[w] = 1;
+            while (!todo.empty()) {
+                const size_t f = todo.back();
+                todo.pop_back();
+                if (st[f].cap_calls > 0 || st[f].watchdog_polls > 0) {
+                    wave::fail(std::format("cap.parallel_for: worker '{}' must be pure (@cap.grant(none)), but '{}' performs a cap.* operation "
+                                           "(cap.parallel_impure)",
+                                           st[w].name, st[f].name));
+                }
+                for (int j : st[f].callees) {
+                    if (!seen[size_t(j)]) {
+                        seen[size_t(j)] = 1;
+                        todo.push_back(size_t(j));
+                    }
+                }
+            }
         }
         // Phase 4.3: local.buf bytes along the deepest chain are added to the declared bounds (the TCB's rule)
         std::vector<uint64_t> lreach(progs.size(), 0);

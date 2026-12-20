@@ -149,6 +149,9 @@ struct EmitInput {
     uint64_t exe_max_io_ops = exe::kMaxIoOps;
     uint64_t exe_max_io_bytes = exe::kMaxIoBytes;
     uint64_t exe_max_alloc_bytes = exe::kMaxAllocBytes;
+    // Phase 4.4B (executables only): the certificate's cap.parallel_for worker table (worker id order), each row's span
+    // offset taken from the certificate's fn_spans; becomes kParallelTable in .rodata
+    std::vector<exe::ParallelRow> parallel{};
 };
 
 struct EmitResult {
@@ -579,6 +582,18 @@ inline std::expected<ExePlan, std::string> make_exe_plan(const EmitInput& in) {
         };
         for (const Directive& d : in.ir->directives) walk(walk, d.body);
     }
+    // Phase 4.4B: kParallelTable rows must name verified helper spans inside the body
+    if (in.parallel.size() > kParallelMaxWorkers) return err("aot.parallel_table", "{} cap.parallel_for workers (max {})", in.parallel.size(), kParallelMaxWorkers);
+    for (const exe::ParallelRow& r : in.parallel) {
+        if (r.offset == 0 || r.offset >= in.code.size() || r.in_bytes == 0 || r.out_bytes == 0) {
+            return err("aot.parallel_table", "a cap.parallel_for worker row (offset {}, {} B in, {} B out) is not a verified helper span",
+                       r.offset, r.in_bytes, r.out_bytes);
+        }
+    }
+    if (((cfg.ext_ops >> kOpParallelFor) & 1u) != 0 && in.parallel.empty()) {
+        return err("aot.parallel_table", "'{}' uses cap.parallel_for but the certificate has no worker table", in.unit_name);
+    }
+    cfg.parallel = in.parallel;
     cfg.max_io_ops = in.exe_max_io_ops;
     cfg.max_io_bytes = in.exe_max_io_bytes;
     cfg.max_alloc_bytes = in.exe_max_alloc_bytes;
@@ -1571,6 +1586,13 @@ inline std::vector<uint8_t> exe_ro_bytes(const EmitInput& in, const RoLayout& L,
     ro.u64(k.granted_caps);
     ro.u64(k.max_io_ops);
     ro.u64(k.max_io_bytes);
+    cfg.ro_parallel = uint32_t(ro.size());  // Phase 4.4B: kParallelTable {count, rows {offset, in_bytes, out_bytes}} (absent: empty)
+    if (!cfg.parallel.empty()) ro.u64(cfg.parallel.size());
+    for (const exe::ParallelRow& r : cfg.parallel) {
+        ro.u64(r.offset);
+        ro.u64(r.in_bytes);
+        ro.u64(r.out_bytes);
+    }
     return std::move(ro.v);
 }
 
@@ -1797,6 +1819,7 @@ inline std::expected<EmitResult, std::string> write_elf_exe(const EmitInput& in,
     sym(P.root_sym, kSttObject, sRo, ro_va + L.root, 32);
     if (L.pool_size != 0) sym(P.pool_sym, kSttObject, sRo, ro_va + L.pool, L.pool_size);
     sym("__jot_exe_const", kSttObject, sRo, ro_va + X.cfg.ro_const, sizeof(exe::ExeConst));
+    if (!X.cfg.parallel.empty()) sym("kParallelTable", kSttObject, sRo, ro_va + X.cfg.ro_parallel, 8 + 24 * X.cfg.parallel.size());
     if (X.cfg.uses_cap_gate) {
         sym("__jot_cap_dispatch_linux", kSttFunc, sText, text_va + T.dispatch_off, T.dispatch_size);
         sym(kCapGateSpanName, kSttFunc, sText, text_va + T.body_off + in.code.size() - kCapGateBytes, kCapGateBytes);

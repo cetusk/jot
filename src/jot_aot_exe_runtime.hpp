@@ -80,9 +80,19 @@ struct ScalarProvision {
 
 inline constexpr uint64_t kMaxAllocBytes = 512ull << 20;   // Phase 4.4: committed cap.arena_* bytes (jot build --max-alloc-mb)
 
+// Phase 4.4B: one row of kParallelTable (.rodata): a cap.parallel_for worker, indexed by its worker id
+struct ParallelRow {
+    uint64_t offset = 0;     // the worker's verified span, from the start of the body
+    uint64_t in_bytes = 0;   // extent of its In region parameter
+    uint64_t out_bytes = 0;  // extent of its Out region_mut parameter
+};
+inline constexpr uint32_t kParallelBlockBytes = 512;           // per worker: WorkerBlock (128 B) + a private KernelCtxExt
+inline constexpr uint64_t kParallelStackBytes = 8ull << 20;    // Linux worker stack (MAP_NORESERVE) / Windows reservation
+inline constexpr uint32_t kParallelCloneFlags = 0x210F00u;     // CLONE_VM|FS|FILES|SIGHAND|THREAD|CHILD_CLEARTID
+
 struct ExeConfig {
     uint32_t granted_caps = 0;
-    uint64_t ext_ops = 0;                    // Phase 4.4: bit k set: the unit uses CapOpId k (9..37); 0: the Phase S1 image
+    uint64_t ext_ops = 0;                    // Phase 4.4: bit k set: the unit uses CapOpId k (9..38); 0: the Phase S1 image
     uint64_t max_io_ops = kMaxIoOps;         // ExeConst quotas (jot build --max-io-ops / --max-io-mb; UINT64_MAX: unlimited)
     uint64_t max_io_bytes = kMaxIoBytes;
     uint64_t max_alloc_bytes = kMaxAllocBytes;
@@ -97,6 +107,8 @@ struct ExeConfig {
     uint32_t ro_rodata = 0, ro_zero = 0, ro_const = 0;
     bool has_const_pool = false;           // Phase S2: the unit declares @const tables
     uint32_t ro_const_pool = 0;
+    std::vector<ParallelRow> parallel{};   // Phase 4.4B: kParallelTable (worker id order)
+    uint32_t ro_parallel = 0;              // its .rodata offset
 };
 
 // Read-only constants of the dispatcher (placed in .rodata / .rdata by the emitter).
@@ -229,8 +241,33 @@ inline constexpr std::array<std::string_view, kImportCountExt> kWinImportsExt = 
     "QueryPerformanceCounter", "QueryPerformanceFrequency", "GetFileType", "SetFilePointerEx", "GetFileAttributesExA",
     "CreateDirectoryA", "DeleteFileA", "RemoveDirectoryA", "FindFirstFileA", "FindNextFileA", "FindClose", "Sleep",
     "GetEnvironmentVariableA", "VirtualFree", "LoadLibraryA", "GetProcAddress"};
+// Phase 4.4B: appended after kWinImportsExt (Stage 0: only in an image that uses cap.parallel_for; every extended Stage 1 image)
+enum ImportPar : uint32_t { kCreateThread = kImportCountExt, kWaitForMultipleObjects, kGetActiveProcessorCount, kImportCountPar };
+inline constexpr std::array<std::string_view, kImportCountPar> kWinImportsPar = [] {
+    std::array<std::string_view, kImportCountPar> r{};
+    for (size_t i = 0; i < kImportCountExt; ++i) r[i] = kWinImportsExt[i];
+    r[kCreateThread] = "CreateThread";
+    r[kWaitForMultipleObjects] = "WaitForMultipleObjects";
+    r[kGetActiveProcessorCount] = "GetActiveProcessorCount";
+    return r;
+}();
+// Phase 4.4B: the extended dispatchers the Stage 1 compiler embeds (stage1/emit_exe.jots DISPATCH_EXT_WIN / DISPATCH_EXT_LINUX):
+// every Phase S1 / S2 operation and every extended one, ExeConst at .rodata + 0, kParallelTable at the marker offset
+// kStage1ParallelRo (its fixup rows name Stage 1 symbol 4; every extended Stage 1 image has one, count 0 without workers) and the
+// worker offsets relative to the entry function (Sym::Entry, Stage 1 symbol 3). Permission: ExeConst, the certificate and the gate.
+inline constexpr uint32_t kStage1ParallelRo = 0x10000;
+inline ExeConfig stage1_ext_config() {
+    ExeConfig c;
+    c.granted_caps = 31;
+    c.uses_cap_gate = true;
+    for (uint32_t op = kCapOpExtMin; op <= kCapOpLast; ++op) c.ext_ops |= uint64_t(1) << op;
+    c.ro_parallel = kStage1ParallelRo;
+    return c;
+}
+inline bool uses_parallel(const ExeConfig& cfg) noexcept { return ((cfg.ext_ops >> kOpParallelFor) & 1u) != 0; }
 // The kernel32 imports of an image, in IAT slot order.
 inline std::span<const std::string_view> win_imports(const ExeConfig& cfg) noexcept {
+    if (uses_parallel(cfg)) return std::span<const std::string_view>(kWinImportsPar);
     return cfg.ext_ops != 0 ? std::span<const std::string_view>(kWinImportsExt) : std::span<const std::string_view>(kWinImports);
 }
 
@@ -240,7 +277,8 @@ inline std::span<const std::string_view> win_imports(const ExeConfig& cfg) noexc
 enum Reg : int { rax = 0, rcx, rdx, rbx, rsp, rbp, rsi, rdi, r8, r9, r10, r11, r12, r13, r14, r15 };
 enum class Alu : uint8_t { Add = 0, Or = 1, And = 4, Sub = 5, Xor = 6, Cmp = 7 };
 enum class CC : uint8_t { B = 2, AE = 3, E = 4, NE = 5, BE = 6, A = 7, S = 8, NS = 9, LE = 14 };
-enum class Sym : uint8_t { Ro, Data, Iat };
+// Entry: the user entry function (only in a dispatcher assembled without a body: the Stage 1 DISPATCH_* blobs)
+enum class Sym : uint8_t { Ro, Data, Iat, Entry };
 
 struct RipFix {
     size_t at = 0;       // disp32 field (the next instruction starts at at + 4)
@@ -413,6 +451,17 @@ public:
     void ud2() { raw({0x0F, 0x0B}); }
     void syscall() { raw({0x0F, 0x05}); }
     void rep_movsb() { raw({0xFC, 0xF3, 0xA4}); }                     // cld ; rep movsb
+    // ---- Phase 4.4B additions (cap.parallel_for only)
+    void ldmxcsr(const M& m) { rm(false, {0x0F, 0xAE}, 2, m); }
+    void movdqu_store(const M& m, int x) {                            // movdqu [m], xmm x
+        u8(0xF3);
+        rm(false, {0x0F, 0x7F}, x, m);
+    }
+    void movdqu_load(int x, const M& m) {                             // movdqu xmm x, [m]
+        u8(0xF3);
+        rm(false, {0x0F, 0x6F}, x, m);
+    }
+    void stmxcsr(const M& m) { rm(false, {0x0F, 0xAE}, 3, m); }
     void load_teb_last_error(Reg d) {                                 // mov r32, gs:[0x68] (TEB::LastErrorValue)
         u8(0x65);
         if (d & 8) u8(0x44);
@@ -494,6 +543,8 @@ private:
     }
 };
 
+inline constexpr Asm::Label kNoLabel = ~Asm::Label(0);  // emit_dispatch without a body (DISPATCH_* comparisons)
+
 // ---- field addresses relative to rbx = &standalone data block ---------------------------------------------------------------
 inline constexpr int32_t kCapCtxAt = int32_t(offsetof(abi::KernelCtx, cap_ctx));
 inline constexpr int32_t kCapArgsAt = int32_t(offsetof(abi::KernelCtx, cap_args));
@@ -508,7 +559,7 @@ inline M st(size_t field, int index = -1, int scale = 8) { return M{rbx, int32_t
 // Frame (both systems): 8 pushes + sub rsp, 72 => rsp % 16 == 0 at every call:
 //   [rsp + 0, 32) callee shadow space   [rsp + 32, 56) stack arguments 5..7   [rsp + 56, 72) two local qwords
 // Registers: rbx = &data block, ebp = op id, then the OS handle / fd, r12..r15 = cap_args[0..3] (each read once).
-inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg) {
+inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_label = kNoLabel) {
     static constexpr Reg kSaved[8] = {rbx, rbp, rsi, rdi, r12, r13, r14, r15};
     const bool ext = cfg.ext_ops != 0;
     const Layout L = exe_layout(os, ext);
@@ -899,7 +950,6 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg) {
     if (ext) {
         const auto ex = [&](size_t field, int index = -1, int scale = 8) { return M{rbx, int32_t(L.ext_at + field), index, scale}; };
         const auto has = [&](uint32_t op) { return ((cfg.ext_ops >> op) & 1u) != 0; };
-        const auto fs_granted = [&](uint32_t bit) { return (cfg.granted_caps & bit) != 0; };
         const auto sys = [&](uint32_t nr) {
             a.imm(rax, nr);
             a.syscall();
@@ -1244,13 +1294,20 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg) {
             a.test_imm(r14, 2);
             a.jcc(CC::E, fail);
             a.bind(flags_ok);
-            if (!fs_granted(kCapFsRead)) {
+            {  // read needs fs_read, the write / create / truncate / append bits need fs_write: ExeConst::granted_caps
+                const Asm::Label can_read = a.label(), can_write = a.label();
+                a.lea(r11, Sym::Ro, cfg.ro_const);
+                a.load(rax, M{r11, int32_t(offsetof(ExeConst, granted_caps))});
+                a.test_imm(rax, int32_t(kCapFsRead));
+                a.jcc(CC::NE, can_read);
                 a.test_imm(r14, 1);
                 a.jcc(CC::NE, fail);
-            }
-            if (!fs_granted(kCapFsWrite)) {
+                a.bind(can_read);
+                a.test_imm(rax, int32_t(kCapFsWrite));
+                a.jcc(CC::NE, can_write);
                 a.test_imm(r14, -2);
                 a.jcc(CC::NE, fail);
+                a.bind(can_write);
             }
             a.call(take_path);
             free_slot(offsetof(ExtState, fds), 4, 8, fail);
@@ -2282,6 +2339,358 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg) {
             a.mov(rax, r12);
             a.jmp(leave);
         }
+        if (has(kOpParallelFor)) {  // (worker_id, count, threads, In, Out, extra) -> the wrapping sum of the worker results
+            // Workspace (one VirtualAlloc / mmap per call): T blocks of 512 bytes {entry, begin, end, In, Out, extra, &ctx,
+            // result, tid | 0, mxcsr, .., a private KernelCtxExt copy at +128 with cap_ctx = 0}, then (Windows) the thread
+            // handles, (Linux) page-aligned: per spawned worker a PROT_NONE guard page + an 8 MiB MAP_NORESERVE stack.
+            // Worker 0 runs on this thread; workers 1..T-1 on CreateThread / raw clone threads, joined before returning.
+            constexpr int32_t bEntry = 0, bBegin = 8, bEnd = 16, bIn = 24, bOut = 32, bExtra = 40, bCtx = 48, bRes = 56,
+                              bTid = 64, bCsr = 72, bCopy = 128;
+            constexpr int32_t kCtxBytes = int32_t(sizeof(abi::KernelCtxExt));
+            static_assert(bCopy + sizeof(abi::KernelCtxExt) <= kParallelBlockBytes && kParallelBlockBytes == 512);
+            static_assert(kParallelMaxThreads * 8 <= 256 && kParallelMaxThreads * kParallelBlockBytes + 256 <= (1u << 30));
+            const Asm::Label tramp = a.label(), child = a.label(), disjoint = a.label(), have_t = a.label(), fill = a.label(),
+                             spawn = a.label(), spawn_fail = a.label(), spawned = a.label(), join = a.label(),
+                             joined = a.label(), release = a.label();
+            const auto blk = [&](Reg d, Reg k) {  // d = workspace + k * 512
+                a.mov(d, k);
+                a.shl(d, 9);
+                a.alu(Alu::Add, d, M{rsp, kL2});
+            };
+            // rax = parallel_bound(count, k, T) = q * k + (r * k) / T without a 128-bit product (clobbers rcx, rdx, r9, r10)
+            const auto bound = [&](Reg k) {
+                a.mov(rax, r13);
+                a.imm(rdx, 0);
+                a.load(rcx, M{rsp, kL3});
+                a.div(rcx);
+                a.mov(r9, rdx);
+                a.mul(k);
+                a.mov(r10, rax);
+                a.mov(rax, r9);
+                a.mul(k);
+                a.imm(rdx, 0);
+                a.div(rcx);
+                a.alu(Alu::Add, rax, r10);
+            };
+            a.bind(xh[kOpParallelFor]);
+            // 1. worker id -> kParallelTable row (read-only: {count, rows}); In / Out inside the unit's regions, Out writable, disjoint
+            a.lea(rdi, Sym::Ro, cfg.ro_parallel);
+            a.alu(Alu::Cmp, r12, M{rdi, 0});
+            a.jcc(CC::AE, fail);
+            a.lea(rax, M{r12, 0, r12, 2});
+            a.lea(rdi, M{rdi, 8, rax, 8});
+            a.store(M{rsp, kLocal1}, rdi);
+            a.load(rbp, M{rdi, 8});
+            check_buffer(r15, rbp, false);
+            a.load(rdi, M{rsp, kLocal1});
+            a.load(rbp, M{rdi, 16});
+            a.load(rcx, M{rsp, kX0});
+            check_buffer(rcx, rbp, true);
+            a.load(rdi, M{rsp, kLocal1});
+            a.mov(rax, r15);
+            a.alu(Alu::Add, rax, M{rdi, 8});
+            a.load(rcx, M{rsp, kX0});
+            a.alu(Alu::Cmp, rax, rcx);
+            a.jcc(CC::BE, disjoint);
+            a.mov(rax, rcx);
+            a.alu(Alu::Add, rax, M{rdi, 16});
+            a.alu(Alu::Cmp, rax, r15);
+            a.jcc(CC::BE, disjoint);
+            a.jmp(fail);
+            a.bind(disjoint);
+            a.imm(rax, 0);  // count == 0: nothing runs
+            a.test(r13, r13);
+            a.jcc(CC::E, leave);
+            if (body_label != kNoLabel) a.lea(rax, body_label);  // row offsets: from the start of the body ...
+            else a.lea(rax, Sym::Entry, 0);                       // ... or (Stage 1 blobs) from the entry function
+            a.alu(Alu::Add, rax, M{rdi, 0});
+            a.store(M{rsp, kLocal0}, rax);
+            // 2. T = min(threads == 0 ? max(hw, 1) : threads, 32, count)
+            a.mov(rax, r14);
+            a.test(rax, rax);
+            a.jcc(CC::NE, have_t);
+            if (win) {
+                a.imm(rcx, 0xFFFF);  // ALL_PROCESSOR_GROUPS
+                a.call_iat(kGetActiveProcessorCount);
+                a.mov32(rax, rax);
+            } else {  // popcount of sched_getaffinity(0, 256, stat)
+                const Asm::Label q = a.label(), bits = a.label(), next = a.label(), done = a.label();
+                a.imm(rdi, 0);
+                a.imm(rsi, 256);
+                a.lea(rdx, ex(offsetof(ExtState, stat)));
+                sys(204);
+                a.mov(rcx, rax);
+                a.imm(r8, 0);
+                a.test(rcx, rcx);
+                a.jcc(CC::LE, done);
+                a.shr(rcx, 3);
+                a.imm(r9, 0);
+                a.bind(q);
+                a.alu(Alu::Cmp, r9, rcx);
+                a.jcc(CC::AE, done);
+                a.load(rdx, ex(offsetof(ExtState, stat), r9, 8));
+                a.bind(bits);
+                a.test(rdx, rdx);
+                a.jcc(CC::E, next);
+                a.lea(rax, M{rdx, -1});
+                a.alu(Alu::And, rdx, rax);
+                a.inc(r8);
+                a.jmp(bits);
+                a.bind(next);
+                a.inc(r9);
+                a.jmp(q);
+                a.bind(done);
+                a.mov(rax, r8);
+            }
+            a.imm(rcx, 1);
+            a.test(rax, rax);
+            a.cmov(CC::E, rax, rcx);
+            a.bind(have_t);
+            a.imm(rcx, kParallelMaxThreads);
+            a.alu(Alu::Cmp, rax, rcx);
+            a.cmov(CC::A, rax, rcx);
+            a.alu(Alu::Cmp, rax, r13);
+            a.cmov(CC::A, rax, r13);
+            a.store(M{rsp, kL3}, rax);
+            // 3. the workspace
+            a.shl(rax, 9);
+            a.alu(Alu::Add, rax, 256);
+            if (!win) {
+                a.alu(Alu::Add, rax, 4095);
+                a.alu(Alu::And, rax, -4096);
+                a.store(M{rsp, kL6}, rax);  // block + handle bytes, page aligned
+                a.mov(r8, rax);
+                a.load(rax, M{rsp, kL3});
+                a.alu(Alu::Sub, rax, 1);
+                a.imm(rcx, 4096 + kParallelStackBytes);
+                a.mul(rcx);
+                a.alu(Alu::Add, rax, r8);
+            }
+            a.store(M{rsp, kL5}, rax);
+            if (win) {
+                a.imm(rcx, 0);
+                a.mov(rdx, rax);
+                a.imm(r8, 0x3000);  // MEM_COMMIT | MEM_RESERVE
+                a.imm(r9, 4);       // PAGE_READWRITE
+                a.call_iat(kVirtualAlloc);
+                a.test(rax, rax);
+                a.jcc(CC::E, fail);
+            } else {
+                a.imm(rdi, 0);
+                a.mov(rsi, rax);
+                a.imm(rdx, 3);       // PROT_READ | PROT_WRITE
+                a.imm(r10, 0x4022);  // MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE
+                a.imm(r8, UINT64_MAX);
+                a.imm(r9, 0);
+                sys(9);
+                a.alu(Alu::Cmp, rax, -4096);
+                a.jcc(CC::A, fail);
+            }
+            a.store(M{rsp, kL2}, rax);
+            // 4. every block: [b_k, e_k), the regions, extra, a private context copy (cap_ctx = 0), this thread's MXCSR
+            a.imm(rbp, 0);
+            a.bind(fill);
+            blk(rdi, rbp);
+            a.load(rax, M{rsp, kLocal0});
+            a.store(M{rdi, bEntry}, rax);
+            bound(rbp);
+            a.store(M{rdi, bBegin}, rax);
+            a.lea(rsi, M{rbp, 1});
+            bound(rsi);
+            a.store(M{rdi, bEnd}, rax);
+            a.store(M{rdi, bIn}, r15);
+            a.load(rax, M{rsp, kX0});
+            a.store(M{rdi, bOut}, rax);
+            a.load(rax, M{rsp, kX1});
+            a.store(M{rdi, bExtra}, rax);
+            a.lea(rax, M{rdi, bCopy});
+            a.store(M{rdi, bCtx}, rax);
+            a.stmxcsr(M{rdi, bCsr});
+            a.lea(rdi, M{rdi, bCopy});
+            a.lea(rsi, M{rbx, int32_t(kCtxAt)});
+            a.imm(rcx, uint64_t(kCtxBytes));
+            a.rep_movsb();
+            a.store_imm(M{rdi, kCapCtxAt - kCtxBytes}, 0);
+            a.inc(rbp);
+            a.alu(Alu::Cmp, rbp, M{rsp, kL3});
+            a.jcc(CC::B, fill);
+            // 5. workers 1..T-1 on their own threads (kL4 = spawned, kLocal1 = a spawn failed); r12 = block, rbp = k
+            a.store_imm(M{rsp, kL4}, 0);
+            a.store_imm(M{rsp, kLocal1}, 0);
+            a.imm(rbp, 1);
+            a.bind(spawn);
+            a.alu(Alu::Cmp, rbp, M{rsp, kL3});
+            a.jcc(CC::AE, spawned);
+            blk(r12, rbp);
+            if (win) {
+                a.imm(rcx, 0);
+                a.imm(rdx, kParallelStackBytes);
+                a.lea(r8, tramp);
+                a.mov(r9, r12);
+                a.store_imm(M{rsp, 32}, 0x10000);  // STACK_SIZE_PARAM_IS_A_RESERVATION
+                a.store_imm(M{rsp, 40}, 0);
+                a.call_iat(kCreateThread);
+                a.test(rax, rax);
+                a.jcc(CC::E, spawn_fail);
+                a.load(rcx, M{rsp, kL3});
+                a.shl(rcx, 9);
+                a.alu(Alu::Add, rcx, M{rsp, kL2});
+                a.load(rdx, M{rsp, kL4});
+                a.store(M{rcx, 0, rdx, 8}, rax);
+            } else {
+                a.lea(rax, M{rbp, -1});
+                a.imm(rcx, 4096 + kParallelStackBytes);
+                a.mul(rcx);
+                a.alu(Alu::Add, rax, M{rsp, kL6});
+                a.alu(Alu::Add, rax, M{rsp, kL2});
+                a.mov(r13, rax);
+                a.mov(rdi, rax);
+                a.imm(rsi, 4096);
+                a.imm(rdx, 0);  // PROT_NONE guard page below the stack
+                sys(10);
+                a.test(rax, rax);
+                a.jcc(CC::NE, spawn_fail);
+                a.imm(rsi, 4096 + kParallelStackBytes - 16);
+                a.alu(Alu::Add, rsi, r13);
+                a.store(M{rsi, 0}, r12);     // the child pops its block from its new stack
+                a.store_imm(M{r12, bTid}, 1);  // cleared (and futex-woken) by the kernel when the thread exits
+                a.imm(rdi, kParallelCloneFlags);
+                a.imm(rdx, 0);
+                a.lea(r10, M{r12, bTid});
+                a.imm(r8, 0);
+                sys(56);  // clone
+                a.test(rax, rax);
+                a.jcc(CC::E, child);
+                a.jcc(CC::S, spawn_fail);
+            }
+            a.load(rax, M{rsp, kL4});
+            a.inc(rax);
+            a.store(M{rsp, kL4}, rax);
+            a.inc(rbp);
+            a.jmp(spawn);
+            a.bind(spawn_fail);
+            a.store_imm(M{rsp, kLocal1}, 1);
+            a.bind(spawned);
+            // 6. worker 0 here (not after a failed spawn), then join every spawned worker
+            a.load(rax, M{rsp, kLocal1});
+            a.test(rax, rax);
+            a.jcc(CC::NE, join);
+            a.load(rcx, M{rsp, kL2});
+            a.call(tramp);
+            a.bind(join);
+            if (win) {
+                const Asm::Label close = a.label();
+                a.load(rcx, M{rsp, kL4});
+                a.test(rcx, rcx);
+                a.jcc(CC::E, joined);
+                a.load(rdx, M{rsp, kL3});
+                a.shl(rdx, 9);
+                a.alu(Alu::Add, rdx, M{rsp, kL2});
+                a.imm(r8, 1);           // bWaitAll
+                a.imm(r9, 0xFFFFFFFFu);  // INFINITE
+                a.call_iat(kWaitForMultipleObjects);
+                a.mov32(rax, rax);
+                a.alu(Alu::Cmp, rax, int32_t(kParallelMaxThreads));
+                a.jcc(CC::AE, fail);    // WAIT_FAILED: the workspace stays mapped (a worker may still run)
+                a.imm(rbp, 0);
+                a.bind(close);
+                a.load(rcx, M{rsp, kL3});
+                a.shl(rcx, 9);
+                a.alu(Alu::Add, rcx, M{rsp, kL2});
+                a.load(rcx, M{rcx, 0, rbp, 8});
+                a.call_iat(kCloseHandle);
+                a.inc(rbp);
+                a.alu(Alu::Cmp, rbp, M{rsp, kL4});
+                a.jcc(CC::B, close);
+            } else {
+                const Asm::Label wait = a.label(), next = a.label();
+                a.imm(rbp, 1);  // workers 1..spawned
+                a.jmp(next);
+                a.bind(wait);
+                a.load32(rdx, M{r12, bTid});
+                a.test32(rdx, rdx);
+                const Asm::Label gone = a.label();
+                a.jcc(CC::E, gone);
+                a.lea(rdi, M{r12, bTid});
+                a.imm(rsi, 0);  // FUTEX_WAIT (the kernel's CLONE_CHILD_CLEARTID wake is not private)
+                a.imm(r10, 0);
+                sys(202);
+                a.jmp(wait);
+                a.bind(gone);
+                a.inc(rbp);
+                a.bind(next);
+                a.lea(rax, M{rbp, -1});
+                a.alu(Alu::Cmp, rax, M{rsp, kL4});
+                a.jcc(CC::AE, joined);
+                blk(r12, rbp);
+                a.jmp(wait);
+            }
+            a.bind(joined);
+            // 7. the deterministic sum (worker order), release the workspace
+            a.imm(r13, 0);
+            a.load(rax, M{rsp, kLocal1});
+            a.test(rax, rax);
+            a.jcc(CC::NE, release);
+            a.imm(rbp, 0);
+            {
+                const Asm::Label sum = a.here();
+                blk(r12, rbp);
+                a.alu(Alu::Add, r13, M{r12, bRes});
+                a.inc(rbp);
+                a.alu(Alu::Cmp, rbp, M{rsp, kL3});
+                a.jcc(CC::B, sum);
+            }
+            a.bind(release);
+            if (win) {
+                a.load(rcx, M{rsp, kL2});
+                a.imm(rdx, 0);
+                a.imm(r8, 0x8000);  // MEM_RELEASE
+                a.call_iat(kVirtualFree);
+            } else {
+                a.load(rdi, M{rsp, kL2});
+                a.load(rsi, M{rsp, kL5});
+                sys(11);  // munmap
+            }
+            a.load(rax, M{rsp, kLocal1});
+            a.test(rax, rax);
+            a.jcc(CC::NE, fail);
+            a.mov(rax, r13);
+            a.jmp(leave);
+            if (!win) {  // a clone child: rsp = its own stack, [rsp] = its block; exit(0) clears and wakes bTid
+                a.bind(child);
+                a.load(rcx, M{rsp, 0});
+                a.call(tramp);
+                a.imm(rdi, 0);
+                sys(60);
+                a.ud2();
+            }
+            // tramp(rcx = block): the worker call with the internal @fn convention (extra in r11 and, for a Stage 1 @fn, as its
+            // fifth argument at [rsp]); preserves the Win64 non-volatiles, xmm6..xmm15 included (also the Windows thread start
+            // routine: returns 0)
+            constexpr int32_t kTrampFrame = 40 + 160;
+            a.bind(tramp);
+            for (Reg r : kSaved) a.push(r);
+            a.alu(Alu::Sub, rsp, kTrampFrame);
+            a.store(M{rsp, 32}, rcx);
+            for (int x = 6; x < 16; ++x) a.movdqu_store(M{rsp, 40 + 16 * (x - 6)}, x);
+            a.ldmxcsr(M{rcx, bCsr});
+            a.mov(rax, rcx);
+            a.load(rcx, M{rax, bBegin});
+            a.load(rdx, M{rax, bEnd});
+            a.load(r8, M{rax, bIn});
+            a.load(r9, M{rax, bOut});
+            a.load(r11, M{rax, bExtra});
+            a.store(M{rsp, 0}, r11);
+            a.load(r10, M{rax, bCtx});
+            a.call_mem(M{rax, bEntry});
+            a.load(rcx, M{rsp, 32});
+            a.store(M{rcx, bRes}, rax);
+            for (int x = 6; x < 16; ++x) a.movdqu_load(x, M{rsp, 40 + 16 * (x - 6)});
+            a.imm(rax, 0);
+            a.alu(Alu::Add, rsp, kTrampFrame);
+            for (size_t i = std::size(kSaved); i-- > 0;) a.pop(kSaved[i]);
+            a.ret();
+        }
         if (has(kOpFfiCall)) {  // a standalone executable has no host function table: every slot is denied
             a.bind(xh[kOpFfiCall]);
             a.jmp(fail);
@@ -2689,7 +3098,7 @@ inline ExeText build_text(Os os, const ExeConfig& cfg, std::span<const uint8_t> 
     if (cfg.uses_cap_gate) {
         a.align(16);
         T.dispatch_off = a.b.size();
-        emit_dispatch(a, os, cfg);
+        emit_dispatch(a, os, cfg, body);
         T.dispatch_size = a.b.size() - T.dispatch_off;
     }
     a.align(64);

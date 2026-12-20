@@ -19,7 +19,8 @@
 //                    SHA-256 trailer): code bytes, VerificationCertificate fields + digest (JOT-CERT/6:
 //                    incl. uses_call_graph, fn_count, call_graph_depth, call_graph_max_stack, fn_spans, and the
 //                    Phase 2.4 granted_caps, used_caps, uses_cap_gate, cap_gate_offset, cap_slot_offset,
-//                    uses_watchdog), Tier 1/2/3 verdicts / proofs /
+//                    uses_watchdog; Phase 4.3 local.buf bytes and Phase 4.4B parallel worker table when
+//                    present), Tier 1/2/3 verdicts / proofs /
 //                    timings, the report binding (IR root, code hash, certificate digest, report
 //                    digest), the Silicon Provenance Map (interned L2/L0 strings) and build provenance.
 //   .jot-*.tmp       in-flight atomic writes of this cache (the only temp files it ever deletes).
@@ -252,6 +253,10 @@ inline TierReport get_tier(Reader& r) {
     return t;
 }
 
+inline bool has_local(const VerificationCertificate& c) noexcept {
+    return c.local_bytes != 0 || std::any_of(c.fn_spans.begin(), c.fn_spans.end(), [](const FunctionSpan& s) { return s.local_bytes != 0; });
+}
+
 inline std::vector<uint8_t> encode_blob(const CacheEntry& e) {
     Writer w;
     w.raw(std::string_view("JOTCERT1"));
@@ -295,7 +300,7 @@ inline std::vector<uint8_t> encode_blob(const CacheEntry& e) {
     // JOT-CERT/6: capability lattice + sealed capability gate
     w.u32(c.granted_caps);
     w.u32(c.used_caps);
-    w.u8(uint8_t((c.uses_cap_gate ? 1u : 0u) | (c.uses_watchdog ? 2u : 0u) | (c.rt.any() ? 4u : 0u)));
+    w.u8(uint8_t((c.uses_cap_gate ? 1u : 0u) | (c.uses_watchdog ? 2u : 0u) | (c.rt.any() ? 4u : 0u) | (c.parallel_workers.empty() ? 0u : 8u) | (has_local(c) ? 16u : 0u)));
     w.u32(c.cap_gate_offset);
     w.u32(c.cap_slot_offset);
     if (c.rt.any()) {  // Phase 4.1A: real-time requirements (flag bit 4)
@@ -306,6 +311,18 @@ inline std::vector<uint8_t> encode_blob(const CacheEntry& e) {
         w.u32(uint32_t(c.rt.arg_max.size()));
         for (uint64_t v : c.rt.arg_max) w.u64(v);
         w.u64(c.wcet_upper_cycles);
+    }
+    if (!c.parallel_workers.empty()) {  // Phase 4.4B: the parallel worker table (flag bit 8)
+        w.u32(uint32_t(c.parallel_workers.size()));
+        for (const ParallelSlot& p : c.parallel_workers) {
+            w.u32(p.span);
+            w.u64(p.in_bytes);
+            w.u64(p.out_bytes);
+        }
+    }
+    if (has_local(c)) {  // Phase 4.3 local.buf areas (flag bit 16; digest-bound, re-derived by reverify_machine_code)
+        w.u32(c.local_bytes);
+        for (const FunctionSpan& s : c.fn_spans) w.u32(s.local_bytes);
     }
     w.u8(c.verified ? 1 : 0);
     w.digest(c.cert_digest);
@@ -407,7 +424,7 @@ inline std::optional<CacheEntry> decode_blob(std::span<const uint8_t> blob) {
     c.granted_caps = r.u32();
     c.used_caps = r.u32();
     const uint8_t cap_flags = r.u8();
-    if (cap_flags > 7) return std::nullopt;
+    if (cap_flags > 31) return std::nullopt;
     c.uses_cap_gate = (cap_flags & 1u) != 0;
     c.uses_watchdog = (cap_flags & 2u) != 0;
     c.cap_gate_offset = r.u32();
@@ -426,6 +443,23 @@ inline std::optional<CacheEntry> decode_blob(std::span<const uint8_t> blob) {
         }
         c.wcet_upper_cycles = r.u64();
         if (!c.rt.any() || c.rt.wcet_budget > kWcetMaxBudget) return std::nullopt;
+    }
+    if ((cap_flags & 8u) != 0) {  // Phase 4.4B
+        if (auto n = r.count(4 + 8 + 8)) {
+            if (*n == 0 || *n > kParallelMaxWorkers) return std::nullopt;
+            for (uint32_t i = 0; i < *n && r.ok; ++i) {
+                ParallelSlot p;
+                p.span = r.u32();
+                p.in_bytes = r.u64();
+                p.out_bytes = r.u64();
+                c.parallel_workers.push_back(p);
+            }
+        }
+    }
+    if ((cap_flags & 16u) != 0) {  // Phase 4.3 local.buf areas
+        c.local_bytes = r.u32();
+        for (FunctionSpan& s : c.fn_spans) s.local_bytes = r.u32();
+        if (!has_local(c)) return std::nullopt;
     }
     // Structural sanity (the re-derived certificate below is the real check): only known capability bits, used
     // within granted, and a gate exactly when its slot is the last 8 code bytes.
@@ -889,6 +923,7 @@ private:
             fresh.granted_caps != c.granted_caps || fresh.used_caps != c.used_caps || fresh.uses_cap_gate != c.uses_cap_gate ||
             fresh.cap_gate_offset != c.cap_gate_offset || fresh.cap_slot_offset != c.cap_slot_offset ||
             fresh.uses_watchdog != c.uses_watchdog || fresh.rt != c.rt || fresh.wcet_upper_cycles != c.wcet_upper_cycles ||
+            fresh.parallel_workers != c.parallel_workers ||
             fresh.code_size != e->code.size()) {
             return std::nullopt;
         }

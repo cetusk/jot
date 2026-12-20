@@ -2317,6 +2317,10 @@ aot::EmitInput aot_input_x86(const Pipeline& P, bool hybrid_verified) {
     in.verified = P.ok() && hybrid_verified;
     in.uses_cap_gate = P.cert.uses_cap_gate;
     in.cap_slot_offset = P.cert.uses_cap_gate ? size_t(P.cert.cap_slot_offset) : 0;
+    for (const ParallelSlot& w : P.cert.parallel_workers) {  // Phase 4.4B: kParallelTable (0 offset: rejected by the emitter)
+        const uint64_t off = w.span < P.cert.fn_spans.size() ? P.cert.fn_spans[w.span].offset : 0;
+        in.parallel.push_back(aot::exe::ParallelRow{off, w.in_bytes, w.out_bytes});
+    }
     return in;
 }
 
@@ -3858,8 +3862,18 @@ bool bench_phase_s3(const std::filesystem::path& examples, const std::function<v
                 d.b.resize((d.b.size() + 7) / 8 * 8, 0xCC);
                 const ConstTable* t = runtime_ok ? (*tables)->find(os == aot::exe::Os::Windows ? "DISPATCH_WIN" : "DISPATCH_LINUX") : nullptr;
                 runtime_ok = t != nullptr && std::ranges::equal(std::span((*tables)->bytes).subspan(t->offset, t->size), d.b);
+                // Phase 4.4B: the extended dispatcher (every operation 9..38), padded with int3 to a 64-byte line
+                aot::exe::Asm x;
+                aot::exe::emit_dispatch(x, os, aot::exe::stage1_ext_config());
+                runtime_ok = runtime_ok && x.resolve();
+                const ConstTable* e = runtime_ok ? (*tables)->find(os == aot::exe::Os::Windows ? "DISPATCH_EXT_WIN" : "DISPATCH_EXT_LINUX") : nullptr;
+                runtime_ok = e != nullptr && e->size >= x.b.size() && e->size % 64 == 0 &&
+                             std::ranges::equal(std::span((*tables)->bytes).subspan(e->offset, x.b.size()), x.b) &&
+                             std::ranges::all_of(std::span((*tables)->bytes).subspan(e->offset + x.b.size(), e->size - x.b.size()),
+                                                 [](uint8_t c) { return c == 0xCC; }) &&
+                             e->size - x.b.size() < 64;
             }
-            if (!runtime_ok) why = "stage1/runtime_x64.jots: DISPATCH_* is not the code of jot_aot_exe_runtime.hpp";
+            if (!runtime_ok) why = "stage1/runtime_x64.jots / emit_exe.jots: DISPATCH_* is not the code of jot_aot_exe_runtime.hpp";
         }
     }
     for (int i = 1; i < 3 && why.empty(); ++i) {

@@ -597,7 +597,8 @@ inline std::string cap_decl(std::string_view name) {
             const char c = o->sig[k];
             ps += k ? ", " : "";
             ps += c == 'u' ? std::format("uint64_t a{}", k) : c == 'R' ? std::format("const uint8_t* buf{}", k)
-                : c == 'X' ? std::format("uint64_t /* or region */ a{}", k) : std::format("uint8_t* out{}", k);
+                : c == 'X' ? std::format("uint64_t /* or region */ a{}", k) : c == 'F' ? std::format("uint64_t worker_id{}", k)
+                : c == 'I' ? std::format("const uint8_t* shared_in{}", k) : std::format("uint8_t* out{}", k);
         }
         return std::format("uint64_t {}({});  // UINT64_MAX on failure", o->name, ps);
     }

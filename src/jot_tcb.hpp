@@ -221,6 +221,14 @@ struct IrContract {
     size_t bounds_witnesses = 0;         // proof.bounds(<idx> < <len>) witnesses in @wave
     // ---- Phase 2.4: @cap.grant(none | c1, c2, ...) capability lattice (CapBit mask, 0 = none) ----------
     uint32_t granted_caps = 0;
+    // ---- Phase 4.4B: the cap.parallel_for worker table (kParallelTable order: worker id = index) -------------
+    struct ParallelWorker {
+        uint32_t fn_index = 0;       // 1-based @fn index (== FunctionSpan index of the worker)
+        uint64_t in_bytes = 0;       // the worker's region<T1, N1>: N1 * sizeof(T1) bytes it may read
+        uint64_t out_bytes = 0;      // the worker's region_mut<T2, N2>: N2 * sizeof(T2) bytes it may write
+        friend bool operator==(const ParallelWorker&, const ParallelWorker&) = default;
+    };
+    std::vector<ParallelWorker> parallel_workers{};
     // ---- Phase 4.1A: hard real-time requirements ---------------------------------------------------------
     bool zero_alloc = false;         // req proof.zero_alloc()
     uint64_t wcet_budget = 0;        // req proof.wcet_cycles(N); 0: not declared
@@ -386,6 +394,16 @@ inline void absorb_contract(Sha256& h, const IrContract& c) {
     // Phase 4.1A: real-time requirements.
     h.update_u8(c.zero_alloc ? 1 : 0);
     h.update_u64(c.wcet_budget);
+    // Phase 4.4B: the parallel worker table (absent: every earlier contract hashes as before).
+    if (!c.parallel_workers.empty()) {
+        str("JOT-CONTRACT/4.4B");
+        h.update_u64(c.parallel_workers.size());
+        for (const auto& w : c.parallel_workers) {
+            h.update_u32(w.fn_index);
+            h.update_u64(w.in_bytes);
+            h.update_u64(w.out_bytes);
+        }
+    }
     // Phase S2: the @const table pool.
     str("JOT-CONTRACT/S2");
     h.update_u64(c.const_pool ? c.const_pool->tables.size() : 0);
@@ -474,7 +492,8 @@ inline bool same_authenticated_fields(const IrContract& a, const IrContract& b) 
     }
     // Phase 2.3 / 2.4 fields (absorb_contract order).
     return a.arena_reqs == b.arena_reqs && a.borrow_reqs == b.borrow_reqs && a.pow2_params == b.pow2_params &&
-           a.granted_caps == b.granted_caps && a.zero_alloc == b.zero_alloc && a.wcet_budget == b.wcet_budget && same_const_pool(a, b);
+           a.granted_caps == b.granted_caps && a.zero_alloc == b.zero_alloc && a.wcet_budget == b.wcet_budget &&
+           a.parallel_workers == b.parallel_workers && same_const_pool(a, b);
 }
 
 // Phase 2.2 naming alias (PHASE_2_2_SPEC): field-wise equality of the authenticated contract fields.
@@ -1198,6 +1217,64 @@ inline std::optional<std::pair<uint32_t, size_t>> cap_op_signature(std::string_v
     if (name == "watchdog_poll") return std::pair<uint32_t, size_t>{kCapWatchdog, 0};
     if (const CapOpInfo* o = cap_op_info(name)) return std::pair<uint32_t, size_t>{o->bits, o->sig.size()};
     return std::nullopt;
+}
+
+// Phase 4.4B: every `cap.parallel_for(<args>)` of a statement head -> its argument texts (nullopt: no balanced list).
+inline std::vector<std::optional<std::vector<std::string>>> parallel_for_args(std::string_view h) {
+    std::vector<std::optional<std::vector<std::string>>> out;
+    constexpr std::string_view kTok = "cap.parallel_for";
+    auto ident = [](char ch) { return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_'; };
+    for (size_t p = h.find(kTok); p != std::string_view::npos; p = h.find(kTok, p + kTok.size())) {
+        if (p > 0 && (ident(h[p - 1]) || h[p - 1] == '%' || h[p - 1] == '.' || h[p - 1] == '@')) continue;
+        const size_t e = p + kTok.size();
+        if (e < h.size() && ident(h[e])) continue;
+        std::optional<std::vector<std::string>> a;
+        if (e < h.size() && h[e] == '(') {
+            int depth = 0;
+            for (size_t k = e; k < h.size(); ++k) {
+                if (h[k] == '(') ++depth;
+                else if (h[k] == ')' && --depth == 0) {
+                    const std::string_view inner = trim(h.substr(e + 1, k - e - 1));
+                    a = inner.empty() ? std::vector<std::string>{} : split_args(inner, false);
+                    break;
+                }
+            }
+        }
+        out.push_back(std::move(a));
+    }
+    return out;
+}
+
+// The name of the k-th (0-based) @fn directive: the text of its header in front of '(' ("" if malformed).
+inline std::string fn_directive_name(const Directive& d) {
+    const size_t open = d.header.find('(');
+    return open == std::string::npos ? std::string() : std::string(trim(std::string_view(d.header).substr(0, open)));
+}
+
+// Phase 4.4B: the worker table of a unit (kParallelTable order). A worker id is the index of its @fn among the distinct
+// @fn names that appear as the first argument of a cap.parallel_for anywhere in the unit, in @fn declaration order.
+// Compiler, TCB, hybrid verifier and both runtimes derive the id with this one rule. Returns the 1-based @fn indices.
+inline std::vector<uint32_t> parallel_worker_fns(const UnitIR& ir) {
+    std::set<std::string> named;
+    const auto walk = [&](const auto& self, const std::vector<Stmt>& body) -> void {
+        for (const Stmt& s : body) {
+            for (const auto& a : parallel_for_args(s.head)) {
+                if (a && !a->empty()) named.insert(std::string(trim((*a)[0])));
+            }
+            self(self, s.body);
+        }
+    };
+    for (const Directive& d : ir.directives) {
+        if (d.name == "wave" || d.name == "fn") walk(walk, d.body);
+    }
+    std::vector<uint32_t> out;
+    uint32_t k = 0;
+    for (const Directive& d : ir.directives) {
+        if (d.name != "fn") continue;
+        ++k;
+        if (named.count(fn_directive_name(d))) out.push_back(k);
+    }
+    return out;
 }
 
 // `%v` or `%v + <decimal literal>`: the SSA base and its constant offset.
@@ -2671,6 +2748,137 @@ inline IrCheckResult verify_ir(const UnitIR& ir) {
     if (res.contract.local_bytes != 0 && !(res.contract.has_spill_frame && res.contract.spill_auto)) {
         add("ir.local_buf", "@wave", "local.buf in the @wave requires abi.spill_frame(auto, max_scratch=K)");
     }
+    // ---- Phase 4.4B: cap.parallel_for(worker_fn, count, threads, SharedIn, MutOut, extra) -----------------------------
+    // Sites only in the @wave (the entry owns the regions it hands out); the worker a pure @fn of this unit with exactly
+    // (begin:u64, end:u64, In:region<T1, N1>, Out:region_mut<T2, N2>, extra:u64) -> u64 and literal N1 / N2; no cap.*
+    // (watchdog_poll included) in it or in anything it reaches through call.direct; SharedIn / MutOut two different
+    // @axiom regions, MutOut a region_mut, with req region.disjoint(SharedIn, MutOut); worker element types equal and
+    // worker extents inside the caller's (when the caller's length is a literal). The table becomes the contract's.
+    {
+        IrContract& c = res.contract;
+        std::map<std::string, const Directive*> fn_dirs;
+        for (const Directive& d : ir.directives) {
+            if (d.name == "fn") fn_dirs.emplace(fn_directive_name(d), &d);
+        }
+        const auto fn_spec = [&](std::string_view n) -> const IrContract::IrFnSpec* {
+            const auto it = std::find_if(c.fns.begin(), c.fns.end(), [&](const auto& f) { return f.name == n; });
+            return it == c.fns.end() ? nullptr : &*it;
+        };
+        const auto has_cap = [&](const auto& self, const std::vector<Stmt>& body) -> bool {
+            for (const Stmt& st : body) {
+                if (!find_cap_ops(st.head).empty() || self(self, st.body)) return true;
+            }
+            return false;
+        };
+        const auto callees = [&](const auto& self, const std::vector<Stmt>& body, std::vector<std::string>& out) -> void {
+            for (const Stmt& st : body) {
+                const size_t at = st.head.find("call.direct(");
+                if (at != std::string::npos) {
+                    if (auto cl = parse_call(std::string_view(st.head).substr(at)); cl && !cl->args.empty()) out.emplace_back(trim(cl->args[0]));
+                }
+                self(self, st.body, out);
+            }
+        };
+        // first reason a worker is impure ("" if pure): a cap.* in it or in a function it reaches
+        const auto impure = [&](const std::string& root) -> std::string {
+            std::set<std::string> seen{root};
+            std::vector<std::string> todo{root};
+            while (!todo.empty()) {
+                const std::string f = todo.back();
+                todo.pop_back();
+                const auto it = fn_dirs.find(f);
+                if (it == fn_dirs.end()) continue;
+                if (has_cap(has_cap, it->second->body)) return f;
+                std::vector<std::string> next;
+                callees(callees, it->second->body, next);
+                for (std::string& n : next) {
+                    if (seen.insert(n).second) todo.push_back(std::move(n));
+                }
+            }
+            return std::string();
+        };
+        const auto region_bytes = [](const IrContract::IrParamSpec& p) -> std::optional<uint64_t> {
+            const auto n = parse_uint(p.len_expr);
+            if (!n || p.elem_size == 0 || *n > (uint64_t(1) << 40)) return std::nullopt;
+            return *n * p.elem_size;
+        };
+        const auto param = [&](std::string_view n) -> const IrContract::IrParamSpec* {
+            const auto it = std::find_if(c.params.begin(), c.params.end(), [&](const auto& q) { return q.name == n; });
+            return it == c.params.end() ? nullptr : &*it;
+        };
+        bool any = false;
+        const auto sites = [&](const auto& self, const std::vector<Stmt>& body, const std::string& where0, bool entry) -> void {
+            for (const Stmt& st : body) {
+                for (const auto& a : parallel_for_args(st.head)) {
+                    any = true;
+                    const std::string where = where0 + ": " + st.head;
+                    if (!entry) {
+                        add("ir.parallel_site", where, "cap.parallel_for is admitted only in the @wave (the entry owns SharedIn / MutOut)");
+                        continue;
+                    }
+                    if (!a || a->size() != 6) continue;  // arity: ir.cap_op
+                    const std::string wn(trim((*a)[0]));
+                    const IrContract::IrFnSpec* w = fn_spec(wn);
+                    if (w == nullptr) {
+                        add("ir.parallel_worker", where, std::format("cap.parallel_for: worker '{}' is not an @fn of this unit", wn));
+                        continue;
+                    }
+                    const auto u64p = [](const IrContract::IrParamSpec& p) { return !p.is_region && p.type_text == "u64"; };
+                    const bool sig_ok = w->ret_type == "u64" && w->params.size() == 5 && u64p(w->params[0]) && u64p(w->params[1]) &&
+                                        w->params[2].is_region && !w->params[2].is_mut && w->params[3].is_region && w->params[3].is_mut &&
+                                        u64p(w->params[4]) && region_bytes(w->params[2]) && region_bytes(w->params[3]);
+                    if (!sig_ok) {
+                        add("ir.parallel_worker", where,
+                            std::format("cap.parallel_for: worker '{}' must be (begin:u64, end:u64, In:region<T1, N1>, Out:region_mut<T2, N2>, "
+                                        "extra:u64) -> u64 with literal N1, N2 (N * sizeof(T) <= 2^40)",
+                                        wn));
+                        continue;
+                    }
+                    if (const std::string f = impure(wn); !f.empty()) {
+                        add("ir.parallel_impure", where,
+                            std::format("cap.parallel_for: worker '{}' must be pure (@cap.grant(none)), but '{}' performs a cap.* operation", wn, f));
+                    }
+                    const std::string in(trim((*a)[3])), out(trim((*a)[4]));
+                    const IrContract::IrParamSpec *pi = param(in), *po = param(out);
+                    if (pi == nullptr || !pi->is_region || po == nullptr || !po->is_region || !po->is_mut || in == out) {
+                        add("ir.parallel_region", where,
+                            "cap.parallel_for: SharedIn and MutOut must be two different @axiom regions, MutOut a region_mut");
+                        continue;
+                    }
+                    if (!c.disjoint_pairs.count({std::min(in, out), std::max(in, out)})) {
+                        add("ir.parallel_alias", where, std::format("cap.parallel_for: requires req region.disjoint({}, {})", in, out));
+                    }
+                    for (int k = 0; k < 2; ++k) {
+                        const IrContract::IrParamSpec& wp = w->params[size_t(2 + k)];
+                        const IrContract::IrParamSpec& cp = k == 0 ? *pi : *po;
+                        const auto cb = region_bytes(cp);
+                        if (wp.elem_type != cp.elem_type || (cb && *cb < *region_bytes(wp))) {
+                            add("ir.parallel_region", where,
+                                std::format("cap.parallel_for: {} '{}: {}' does not provide the worker's {} ({})", k == 0 ? "SharedIn" : "MutOut",
+                                            cp.name, cp.type_text, wp.name, wp.type_text));
+                        }
+                    }
+                }
+                self(self, st.body, where0, entry);
+            }
+        };
+        for (const Directive& d : ir.directives) {
+            if (d.name == "wave") sites(sites, d.body, "@wave", true);
+            if (d.name == "fn") sites(sites, d.body, "@fn " + d.header.substr(0, 48), false);
+        }
+        if (any) {
+            for (uint32_t k : parallel_worker_fns(ir)) {
+                if (k == 0 || k > c.fns.size()) continue;
+                const IrContract::IrFnSpec& w = c.fns[k - 1];
+                if (w.params.size() != 5) continue;
+                const auto ib = region_bytes(w.params[2]), ob = region_bytes(w.params[3]);
+                if (ib && ob) c.parallel_workers.push_back(IrContract::ParallelWorker{k, *ib, *ob});
+            }
+            if (c.parallel_workers.size() > kParallelMaxWorkers) {
+                add("ir.parallel_worker", "@wave", std::format("more than {} distinct cap.parallel_for workers", kParallelMaxWorkers));
+            }
+        }
+    }
     res.ok = D.empty();
     if (res.ok) mint_contract(res.contract);
     return res;
@@ -2724,6 +2932,15 @@ struct RtPolicy {
     bool operator==(const RtPolicy&) const = default;
 };
 
+// Phase 4.4B: one row of a unit's read-only parallel worker table (kParallelTable): the worker's FunctionSpan index and
+// the extents of the regions it may read / write. The TCB proves the span is a helper from which no call path reaches
+// __jot_cap_gate; the runtimes enter fn_spans[span].offset only through this table, indexed by the worker id.
+struct ParallelSlot {
+    uint32_t span = 0;
+    uint64_t in_bytes = 0, out_bytes = 0;
+    friend bool operator==(const ParallelSlot&, const ParallelSlot&) = default;
+};
+
 struct VerificationCertificate {
     Digest sha256_code{};
     Digest sha256_ir{};
@@ -2764,6 +2981,8 @@ struct VerificationCertificate {
     // Phase 4.1A: hard real-time facts (digest-bound iff rt.any()).
     RtPolicy rt;                       // req proof.zero_alloc() / req proof.wcet_cycles(N) + argument bounds (verifier input)
     uint64_t wcet_upper_cycles = 0;    // proven upper bound of one invocation (0: not analysed / not derivable)
+    // Phase 4.4B: the verified cap.parallel_for worker table (digest-bound iff non-empty)
+    std::vector<ParallelSlot> parallel_workers{};
     bool verified = false;
     std::vector<Diagnostic> diagnostics;
     std::vector<DecodedInst> listing;  // the TCB's own decode (for provenance cross-check)
@@ -2821,6 +3040,15 @@ inline Digest compute_cert_digest(const VerificationCertificate& c) {
         h.update_u64(c.rt.arg_max.size());
         for (uint64_t v : c.rt.arg_max) h.update_u64(v);
         h.update_u64(c.wcet_upper_cycles);
+    }
+    if (!c.parallel_workers.empty()) {  // Phase 4.4B (absent: the digest of every other unit is unchanged)
+        h.update("JOT-PARALLEL/1");
+        h.update_u32(uint32_t(c.parallel_workers.size()));
+        for (const ParallelSlot& w : c.parallel_workers) {
+            h.update_u32(w.span);
+            h.update_u64(w.in_bytes);
+            h.update_u64(w.out_bytes);
+        }
     }
     h.update_u8(c.verified ? 1 : 0);
     h.update_u32(static_cast<uint32_t>(c.diagnostics.size()));
@@ -4243,6 +4471,7 @@ struct X64Policy {
     uint32_t cap_gate_offset = 0;
     RtPolicy rt;  // Phase 4.1A
     uint32_t local_bytes = 0;  // Phase 4.3: local.buf area of a single-function (span-less) unit
+    std::vector<ParallelSlot> parallel{};  // Phase 4.4B: the cap.parallel_for worker table to prove (needs a gate)
 };
 
 // Phase 2.2: the frame policy of a @fn helper span. Every helper is verified as an automatic canonical
@@ -5342,6 +5571,42 @@ inline VerificationCertificate verify_x64_multi(std::span<const uint8_t> code, c
         add("cap.gate_malformed", "unit", "the policy declares a __jot_cap_gate, but the final span is not one");
     }
 
+    // ---- (2c) Phase 4.4B: the parallel worker table: helper spans from which no call path reaches the gate ----------
+    if (!pol.parallel.empty()) {
+        if (!gate || (pol.granted_caps & kCapParallel) == 0) {
+            add("cap.parallel_ungranted", "unit", "a parallel worker table needs @cap.grant(parallel) and a __jot_cap_gate");
+        }
+        if (pol.parallel.size() > kParallelMaxWorkers) add("cap.parallel_table", "unit", "more than 64 parallel workers");
+        for (const ParallelSlot& w : pol.parallel) {
+            const size_t j = w.span;
+            if (j == 0 || j >= spans.size() || (gate && j == gi) || w.in_bytes == 0 || w.out_bytes == 0 ||
+                w.in_bytes > (uint64_t(1) << 40) || w.out_bytes > (uint64_t(1) << 40)) {
+                add("cap.parallel_table", "unit", std::format("parallel worker span {} is not a helper function with region extents", j));
+                continue;
+            }
+            std::vector<uint8_t> seen(spans.size(), 0);
+            std::vector<size_t> todo{j};
+            seen[j] = 1;
+            bool reaches_gate = false;
+            while (!todo.empty() && !reaches_gate) {
+                const size_t f = todo.back();
+                todo.pop_back();
+                for (size_t q : fns[f].callees) {
+                    if (gate && q == gi) reaches_gate = true;
+                    if (q < spans.size() && !seen[q]) {
+                        seen[q] = 1;
+                        todo.push_back(q);
+                    }
+                }
+            }
+            if (reaches_gate) {
+                add("cap.parallel_impure", at(spans[j].offset),
+                    std::format("parallel worker '{}' reaches __jot_cap_gate: a worker must be pure (@cap.grant(none))", spans[j].name));
+            }
+        }
+        cert.parallel_workers = pol.parallel;
+    }
+
     // ---- (3) static call graph: acyclic, worst-case depth and stack ----------------------------------
     //   stack[i] = frame_bytes[i] + 8*P_i + max_{i -> j} (8 + stack[j])   (bytes below i's return address)
     const size_t n = spans.size();
@@ -5481,6 +5746,7 @@ inline X64Policy x64_policy(const IrContract& ct, const UnitIR* ir = nullptr) {
         p.fn_stack_bounds.push_back(UINT32_MAX);  // entry unit: bounded by abi.call_graph(max_stack_bytes)
         for (const auto& f : ct.fns) p.fn_stack_bounds.push_back(f.stack_bound);
     }
+    for (const auto& w : ct.parallel_workers) p.parallel.push_back(ParallelSlot{w.fn_index, w.in_bytes, w.out_bytes});  // Phase 4.4B
     return p;
 }
 
@@ -5572,6 +5838,7 @@ inline VerificationCertificate reverify_machine_code(std::span<const uint8_t> co
     pol.cap_gate_offset = c.cap_gate_offset;
     pol.rt = c.rt;  // Phase 4.1A: digest-bound requirements and argument bounds
     pol.local_bytes = c.local_bytes;  // Phase 4.3
+    pol.parallel = c.parallel_workers;  // Phase 4.4B
     return verify_x64(code, c.sha256_ir, pol, c.fn_spans);
 }
 
