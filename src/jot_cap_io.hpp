@@ -707,11 +707,12 @@ inline uint64_t dispatch44(CapContext& c, uint32_t op_id, const std::array<uint6
             sa.sin_addr.s_addr = htonl(uint32_t(ip));
             return sa;
         };
-        // poll one socket for `events` for at most timeout_ms (watchdog-interruptible in <= 5 ms slices): 1 ready, 0 timeout, -1 error
+        // poll one socket for `events` for at most timeout_ms (watchdog-interruptible in <= 5 ms slices): 1 ready, 0 timeout,
+        // -1 error, -2 the watchdog tripped (Phase 4.4.5: reported as cap.watchdog_tripped, wait_fail)
         auto wait_sock = [&](CapResources::OsSock s, short events, uint64_t timeout_ms) -> int {
             const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(std::min(timeout_ms, kNetTimeoutMaxMs));
             for (;;) {
-                if (tripped()) return -1;
+                if (tripped()) return -2;
                 const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(until - std::chrono::steady_clock::now()).count();
                 const int slice = int(std::clamp<int64_t>(left, 0, 5));
 #ifdef _WIN32
@@ -726,6 +727,17 @@ inline uint64_t dispatch44(CapContext& c, uint32_t op_id, const std::array<uint6
                 if (r > 0) return 1;
                 if (left <= 0) return 0;
             }
+        };
+        auto wait_fail = [&](int w) { return fail(c, w == -2 ? "cap.watchdog_tripped" : "cap.io_error"); };
+        // Phase 4.4.5: a socket switched to non-blocking around one accept / send, so the call never blocks past its wait
+        auto set_nonblocking = [](CapResources::OsSock s, bool on) {
+#ifdef _WIN32
+            u_long nb = on ? 1 : 0;
+            ioctlsocket(s, FIONBIO, &nb);
+#else
+            const int fl = ::fcntl(s, F_GETFL, 0);
+            if (fl >= 0) ::fcntl(s, F_SETFL, on ? (fl | O_NONBLOCK) : (fl & ~O_NONBLOCK));
+#endif
         };
         auto new_sock = [&](int type) -> CapResources::OsSock {
 #ifdef _WIN32
@@ -764,6 +776,7 @@ inline uint64_t dispatch44(CapContext& c, uint32_t op_id, const std::array<uint6
             }
             case kOpEnvGet: {  // (name, name_len, out, out_cap) -> value length
                 if (!in_bounds(c, a[0], a[1], false) || !in_bounds(c, a[2], a[3], true)) return fail(c, "cap.buffer_bounds");
+                if (a[1] == 0 || a[1] > 4096) return fail(c, "cap.env_missing");  // Phase 4.4.5: before any allocation
                 const std::string name(reinterpret_cast<const char*>(ptr(a[0])), size_t(a[1]));
                 if (name.empty() || name.size() > 4096 || name.find('\0') != std::string::npos || name.find('=') != std::string::npos) {
                     return fail(c, "cap.env_missing");
@@ -956,7 +969,16 @@ inline uint64_t dispatch44(CapContext& c, uint32_t op_id, const std::array<uint6
             }
             case kOpFsReaddir: {  // (path, path_len, out, out_cap) -> bytes; every name + '\n', byte-wise sorted, no . / ..
                 if (!in_bounds(c, a[2], a[3], true)) return fail(c, "cap.buffer_bounds");
-                auto path = path_arg(a[0], a[1]);
+                // Phase 4.4.5: "." lists the sandbox root itself (every other path must name something inside it)
+                std::expected<std::filesystem::path, const char*> path = std::unexpected("cap.sandbox_denied");
+                if (in_bounds(c, a[0], a[1], false) && a[1] == 1 && *ptr(a[0]) == '.') {
+                    std::error_code rc;
+                    const std::filesystem::path root = P.fs_sandbox_root.empty() ? std::filesystem::path() : std::filesystem::canonical(P.fs_sandbox_root, rc);
+                    if (root.empty() || rc || !std::filesystem::is_directory(root, rc) || rc) return fail(c, "cap.sandbox_denied");
+                    path = root;
+                } else {
+                    path = path_arg(a[0], a[1]);
+                }
                 if (!path) return fail(c, path.error());
                 std::error_code ec;
                 std::vector<std::string> names;
@@ -1085,11 +1107,28 @@ inline uint64_t dispatch44(CapContext& c, uint32_t op_id, const std::array<uint6
             case kOpNetTcpAccept: {  // (listen, timeout_ms) -> handle | 0 on timeout
                 CapResources::Sock* k = sock(a[0], 1);
                 if (!k) return fail(c, "cap.bad_handle");
-                const int w = wait_sock(k->s, POLLIN, a[1]);
-                if (w < 0) return fail(c, "cap.io_error");
-                if (w == 0) return 0;
-                const CapResources::OsSock s = ::accept(k->s, nullptr, nullptr);
-                if (s == CapResources::kNoSock) return fail(c, "cap.io_error");
+                // Phase 4.4.5: a non-blocking accept after the watchdog-monitored wait (a connection reset between poll and
+                // accept waits again instead of blocking); EINTR / EAGAIN retry while the timeout lasts
+                const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(std::min(a[1], kNetTimeoutMaxMs));
+                CapResources::OsSock s = CapResources::kNoSock;
+                for (;;) {
+                    const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(until - std::chrono::steady_clock::now()).count();
+                    const int w = wait_sock(k->s, POLLIN, uint64_t(std::max<int64_t>(left, 0)));
+                    if (w < 0) return wait_fail(w);
+                    if (w == 0) return 0;
+                    set_nonblocking(k->s, true);
+                    s = ::accept(k->s, nullptr, nullptr);
+#ifdef _WIN32
+                    const bool again = s == CapResources::kNoSock && (WSAGetLastError() == WSAEWOULDBLOCK || WSAGetLastError() == WSAECONNRESET);
+#else
+                    const bool again = s == CapResources::kNoSock && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK || errno == ECONNABORTED);
+#endif
+                    set_nonblocking(k->s, false);
+                    if (s != CapResources::kNoSock) break;
+                    if (!again) return fail(c, "cap.io_error");
+                    if (left <= 0) return 0;
+                }
+                set_nonblocking(s, false);  // Windows: an accepted socket inherits the listener's non-blocking mode
                 const uint64_t h = put_sock(s, 2);
                 return h ? h : fail(c, "cap.handles_exhausted");
             }
@@ -1116,9 +1155,10 @@ inline uint64_t dispatch44(CapContext& c, uint32_t op_id, const std::array<uint6
                 if (pending) {
                     int err = 0;
                     SockLen n = sizeof(err);
-                    if (wait_sock(s, POLLOUT, a[2]) != 1 || ::getsockopt(s, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&err), &n) != 0 || err != 0) {
+                    const int w = wait_sock(s, POLLOUT, a[2]);
+                    if (w != 1 || ::getsockopt(s, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&err), &n) != 0 || err != 0) {
                         CapResources::close_sock(s);
-                        return fail(c, "cap.io_error");
+                        return wait_fail(w == -2 ? -2 : -1);
                     }
                 }
 #ifdef _WIN32
@@ -1135,15 +1175,24 @@ inline uint64_t dispatch44(CapContext& c, uint32_t op_id, const std::array<uint6
                 CapResources::Sock* k = sock(a[0], 2);
                 if (!k) return fail(c, "cap.bad_handle");
                 if (!bytes_ok(a[2])) return fail(c, "cap.quota_exceeded");
+                // Phase 4.4.5: each chunk waits (watchdog-monitored, at most 60 s) for buffer space, then a non-blocking
+                // send; a short write continues, EINTR / EAGAIN wait again
                 uint64_t done = 0;
                 while (done < a[2]) {
+                    const int w = wait_sock(k->s, POLLOUT, kNetTimeoutMaxMs);
+                    if (w < 0) return wait_fail(w);
+                    if (w == 0) return fail(c, "cap.io_error");
                     const int chunk = int(std::min<uint64_t>(a[2] - done, 1u << 20));
 #ifdef _WIN32
+                    set_nonblocking(k->s, true);
                     const int r = ::send(k->s, reinterpret_cast<const char*>(ptr(a[1]) + done), chunk, 0);
+                    const bool again = r < 0 && WSAGetLastError() == WSAEWOULDBLOCK;
+                    set_nonblocking(k->s, false);
 #else
-                    const ssize_t r = ::send(k->s, ptr(a[1]) + done, size_t(chunk), MSG_NOSIGNAL);
-                    if (r < 0 && errno == EINTR) continue;
+                    const ssize_t r = ::send(k->s, ptr(a[1]) + done, size_t(chunk), MSG_NOSIGNAL | MSG_DONTWAIT);
+                    const bool again = r < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK);
 #endif
+                    if (again) continue;
                     if (r <= 0) return fail(c, "cap.io_error");
                     done += uint64_t(r);
                 }
@@ -1157,7 +1206,7 @@ inline uint64_t dispatch44(CapContext& c, uint32_t op_id, const std::array<uint6
                 if (!bytes_ok(a[2])) return fail(c, "cap.quota_exceeded");
                 if (a[2] == 0) return 0;
                 const int w = wait_sock(k->s, POLLIN, a[3]);
-                if (w < 0) return fail(c, "cap.io_error");
+                if (w < 0) return wait_fail(w);
                 if (w == 0) return kNetTimeout;
                 const int cap = int(std::min<uint64_t>(a[2], 1u << 20));
 #ifdef _WIN32
@@ -1201,7 +1250,7 @@ inline uint64_t dispatch44(CapContext& c, uint32_t op_id, const std::array<uint6
                 if (!k) return fail(c, "cap.bad_handle");
                 if (!bytes_ok(a[2])) return fail(c, "cap.quota_exceeded");
                 const int w = wait_sock(k->s, POLLIN, a[4]);
-                if (w < 0) return fail(c, "cap.io_error");
+                if (w < 0) return wait_fail(w);
                 if (w == 0) return kNetTimeout;
                 sockaddr_in sa{};
                 SockLen n = sizeof(sa);
@@ -1227,7 +1276,12 @@ inline uint64_t dispatch44(CapContext& c, uint32_t op_id, const std::array<uint6
                     if (q.len_idx >= 4 || q.len_idx == i || f.args[q.len_idx].kind != FfiArgKind::Scalar) return fail(c, "cap.ffi_denied");
                     if (!in_bounds(c, a[1 + i], a[1 + q.len_idx], q.kind == FfiArgKind::WriteBuf)) return fail(c, "cap.buffer_bounds");
                 }
-                return f.fn(a[1], a[2], a[3], a[4]);
+                // Phase 4.4.5: a zero-length buffer is checked against nothing, so its raw pointer is never forwarded
+                std::array<uint64_t, 4> v{a[1], a[2], a[3], a[4]};
+                for (size_t i = 0; i < 4; ++i) {
+                    if (f.args[i].kind != FfiArgKind::Scalar && a[1 + f.args[i].len_idx] == 0) v[i] = 0;
+                }
+                return f.fn(v[0], v[1], v[2], v[3]);
             }
             default: return fail(c, "cap.permission_denied");
         }

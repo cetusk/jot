@@ -10,10 +10,14 @@
 #   4. jotc2 and jotc3 compile the thirteen pure units (scalar, f32 / f64, AVX2) and the fourteen kernels (kernels/) to shared
 #      libraries, .dll and .so each: the same bytes, also from the Windows process; the format follows from the output name;
 #      a unit with capabilities is refused (error 5)
-#   5. jotc2 compiles the CLI examples: stdout, written files, file modes and exit codes equal those of the executables
+#   5. jotc2 compiles the CLI examples: stdout, stderr, written files, file modes and exit codes equal those of the executables
 #      Stage 0 builds from the same sources
+#   5b. with lib/: jotc2 and jotc3 compile the Phase 4.3 kernels (fft_self_contained_f32, ode_rk4_nbody_f64) to .dll and .so,
+#      and the Phase 4.3 / 4.4 applications (cli_csv_stats, cli_stream_log_analyzer, cli_http_json_server, cli_parallel_mc) to
+#      elf-exe and pe-exe: the same bytes, also from the Windows process; the elf-exe images behave like Stage 0's, and
+#      cli_parallel_mc gives the same results for every thread count. A tree without lib/ skips this step
 #   6. self-certification: jotc2, jotc3 and the Windows process run `--verify` on stage1/jotc.jots, the thirteen pure units,
-#      the fourteen kernels, the CLI examples and examples/spmv_csr_f32: one VERIFIED line, the same cert and ir_root everywhere, the ir_root of
+#      the fourteen kernels, the CLI examples, examples/spmv_csr_f32 and the Phase 4.3 / 4.4 sources: one VERIFIED line, the same cert and ir_root everywhere, the ir_root of
 #      `jot verify` (Stage 0), and no file written; the rt_* kernels also prove wcet and zero_alloc in both stages; a source that does not compile is an error with the same exit code
 #
 # Everything is written to a private temporary directory that is deleted on exit; Stage 0 runs with --no-cache, so it leaves no
@@ -120,7 +124,7 @@ run() {  # run <example> <args...>: same exit code, stdout and written files (wi
     shift
     for d in s0 s2; do
         code=0
-        (cd "${TMP}/${d}" && "./${e}" "$@" >stdout </dev/null) || code=$?
+        (cd "${TMP}/${d}" && "./${e}" "$@" >stdout 2>stderr </dev/null) || code=$?
         (cd "${TMP}/${d}" && echo "exit ${code}" >code && find . -type f ! -name 'cli_*' -printf '%p %m %s\n' | sort >modes)
     done
     diff -r -x 'cli_*' "${TMP}/s0" "${TMP}/s2" >/dev/null || fail "${e} $*: behaviour differs from the Stage 0 executable"
@@ -143,12 +147,105 @@ run cli_multi_greet 'Ada Lovelace'
 run cli_multi_greet Ada greet.sh
 run cli_multi_greet Ada 'no such dir/x.sh'
 [[ "$("${TMP}/s2/greet.sh")" == "$("${TMP}/s0/greet.sh")" ]] || fail "greet.sh"
+ex_runs=${runs}
+
+# Phase 4.3 (lib/ math kernels, cli_csv_stats) and Phase 4.4 (verified arenas, net, cap.parallel_for) by jotc2, against Stage 0.
+# A tree without lib/ skips both (the S5 isolation tree: stage1/, examples/ and stdlib/ only).
+p43k=(kernels/fft_self_contained_f32 kernels/ode_rk4_nbody_f64)
+p43a=(cli_csv_stats)
+p44a=(cli_stream_log_analyzer cli_http_json_server cli_parallel_mc)
+phase43="skipped (this tree has no lib directory)"
+phase44="${phase43}"
+if [[ ! -d lib ]]; then
+    p43k=(); p43a=(); p44a=()
+    echo "[stage1] Phase 4.3 / 4.4 ${phase43}"
+else
+    [[ -d kernels ]] || { p43k=(); echo "[stage1]   Phase 4.3 kernels skipped: this tree has no kernels directory"; }
+    if [[ "${windows}" == identical ]]; then  # jotc2.exe resolves @import "lib/..." against its working directory
+        p4src=("${p43k[@]/%/.jots}")
+        for e in "${p43a[@]}" "${p44a[@]}"; do p4src+=("examples/${e}.jots"); done
+        (cd "${ROOT}" && cp -r lib "${TMP}/" && cp --parents "${p4src[@]}" "${TMP}")
+    fi
+    echo "[stage1] Phase 4.3 kernels (lib/math.jots) as shared libraries"
+    for u in "${p43k[@]}"; do
+        b="${u##*/}"
+        for f in dll elf-so; do
+            x="${b}.${f#elf-}"
+            compile "${TMP}/jotc2" "${u}.jots" "${TMP}/lib2/${x}" "${f}"
+            compile "${TMP}/jotc3" "${u}.jots" "${TMP}/lib3/${x}" "${f}"
+            cmp -s "${TMP}/lib2/${x}" "${TMP}/lib3/${x}" || fail "${x} from jotc2 and jotc3 differ"
+            if [[ "${windows}" == identical ]]; then
+                (cd "${TMP}" && ./jotc2.exe "${u}.jots" "win/${x}" "${f}" >/dev/null) || fail "jotc2.exe as a Windows process: ${u} (${f})"
+                cmp -s "${TMP}/lib2/${x}" "${TMP}/win/${x}" || fail "${x} from Linux jotc2 and Windows jotc2.exe differ"
+            fi
+            echo "[stage1]   $(sha "${TMP}/lib2/${x}")  ${x} ($(stat -c %s "${TMP}/lib2/${x}") B)"
+        done
+    done
+    echo "[stage1] Phase 4.3 / 4.4 applications compiled by jotc2, against the executables of Stage 0"
+    for e in "${p43a[@]}" "${p44a[@]}"; do
+        stage0 "examples/${e}.jots" "${TMP}/s0/${e}"
+        for f in elf-exe pe-exe; do
+            x="${e}"; [[ "${f}" == pe-exe ]] && x="${e}.exe"
+            compile "${TMP}/jotc2" "examples/${e}.jots" "${TMP}/s2/${x}" "${f}"
+            compile "${TMP}/jotc3" "examples/${e}.jots" "${TMP}/lib3/${x}" "${f}"
+            cmp -s "${TMP}/s2/${x}" "${TMP}/lib3/${x}" || fail "${x} from jotc2 and jotc3 differ"
+            if [[ "${windows}" == identical ]]; then
+                (cd "${TMP}" && ./jotc2.exe "examples/${e}.jots" "win/${x}" "${f}" >/dev/null) || fail "jotc2.exe as a Windows process: ${e} (${f})"
+                cmp -s "${TMP}/s2/${x}" "${TMP}/win/${x}" || fail "${x} from Linux jotc2 and Windows jotc2.exe differ"
+            fi
+            echo "[stage1]   $(sha "${TMP}/s2/${x}")  ${x} ($(stat -c %s "${TMP}/s2/${x}") B)"
+        done
+        rm -f "${TMP}/s2/${e}.exe"  # the runs below compare the elf-exe images only
+    done
+    for d in s0 s2; do
+        printf 'a,b\n1,2\n4,3\nx,y\n' >"${TMP}/${d}/data.csv"
+        printf 'v\n7\n' >"${TMP}/${d}/one.csv"
+        printf 'inf\nnan\n2\n-inf\n0.00001\n' >"${TMP}/${d}/special.csv"
+        for i in $(seq 0 2999); do
+            if (( i % 97 == 5 )); then echo '{"latency_ms": oops'
+            elif (( i % 89 == 7 )); then echo '{"path":"/x","status":200}'
+            else echo "{\"ts\":${i},\"path\":\"/api/$((i % 7))\",\"latency_ms\":$(( (i * 7919) % 1500 )),\"status\":200}"; fi
+        done >"${TMP}/${d}/log.ndjson"
+    done
+    p43runs=${runs}
+    if (( ${#p43a[@]} )); then
+        run cli_csv_stats data.csv
+        run cli_csv_stats data.csv 1
+        run cli_csv_stats one.csv
+        run cli_csv_stats special.csv
+        run cli_csv_stats data.csv x
+        run cli_csv_stats
+        run cli_csv_stats 'no such file'
+        phase43="${#p43k[@]} kernels as .dll and .so, ${#p43a[@]} application as elf-exe and pe-exe, $((runs - p43runs)) runs, certified"
+    fi
+    p44runs=${runs}
+    run cli_stream_log_analyzer log.ndjson summary.txt
+    run cli_stream_log_analyzer
+    run cli_stream_log_analyzer --help x
+    run cli_stream_log_analyzer 'no such file' never.txt
+    run cli_parallel_mc 0
+    run cli_parallel_mc x y
+    run cli_parallel_mc --help
+    run cli_parallel_mc -5
+    digest=""
+    for t in 1 2 4 0; do
+        for d in s0 s2; do
+            out="$(cd "${TMP}/${d}" && ./cli_parallel_mc 300000 "${t}")" || fail "cli_parallel_mc 300000 ${t} (${d})"
+            [[ "${out}" =~ digest=0x[0-9a-f]+ ]] || fail "cli_parallel_mc 300000 ${t}: ${out}"
+            body="$(grep -Ev '^(threads|elapsed_ms)=' <<<"${out}")"
+            [[ -z "${digest}" ]] && digest="${body}"
+            [[ "${body}" == "${digest}" ]] || fail "cli_parallel_mc 300000 ${t}: results differ (${d})"
+        done
+        echo "[stage1]   cli_parallel_mc 300000 ${t} -> $(grep '^digest=' <<<"${digest}")"
+    done
+    phase44="${#p44a[@]} applications as elf-exe and pe-exe, $((runs - p44runs)) runs, cli_parallel_mc thread-count invariant, certified"
+fi
 
 echo "[stage1] certificates (--verify)"
 [[ ! -e "${ROOT}/--verify" ]] || fail "${ROOT}/--verify exists"
 sources=(stage1/jotc "${units[@]}" "${examples[@]/#/examples/}")
 [[ "${windows}" == identical ]] && (cd "${ROOT}" && cp --parents examples/*.jots stdlib/*.jots "${TMP}")  # with the imported files
-for u in "${sources[@]}" "${kernels[@]}" examples/spmv_csr_f32; do
+for u in "${sources[@]}" "${kernels[@]}" examples/spmv_csr_f32 "${p43k[@]}" "${p43a[@]/#/examples/}" "${p44a[@]/#/examples/}"; do
     line="$("${TMP}/jotc2" "${u}.jots" --verify)" || fail "jotc2 ${u}.jots --verify: ${line}"
     [[ "${line}" =~ ^VERIFIED\ [a-z0-9_]+\ \([0-9]+\ insts,\ [0-9]+\ fns,\ depth\ [0-9]+,\ stack\ [0-9]+\ B\)\ cert=[0-9a-f]{64}\ ir_root=([0-9a-f]{64})(\ wcet=[0-9]+/[0-9]+\ zero_alloc)?$ ]] ||
         fail "unexpected verdict: ${line}"
@@ -172,4 +269,4 @@ for n in 2 3; do
 done
 [[ ! -e "${ROOT}/--verify" && ! -e "${TMP}/--verify" ]] || fail "--verify wrote a file"
 
-echo "[stage1] OK: elf-exe fixed point $(sha "${TMP}/jotc2"); pe-exe $(sha "${TMP}/jotc2.exe"); Windows re-run ${windows}; ${#units[@]} units as .dll and .so; 4/4 examples, ${runs} runs; ${#sources[@]} sources certified; Phase 3.1: ${#dense[@]} kernels as .dll and .so, certified; Phase 3.2: ${#sparse[@]} kernels as .dll and .so, certified; Phase 3.3: ${#ai[@]} kernels as .dll and .so, certified; Phase 4.1: ${#rt[@]} kernels as .dll and .so, certified with wcet and zero_alloc; ${#kernels[@]} kernels in all"
+echo "[stage1] OK: elf-exe fixed point $(sha "${TMP}/jotc2"); pe-exe $(sha "${TMP}/jotc2.exe"); Windows re-run ${windows}; ${#units[@]} units as .dll and .so; 4/4 examples, ${ex_runs} runs; Phase 4.3: ${phase43}; Phase 4.4: ${phase44}; ${#sources[@]} sources certified; Phase 3.1: ${#dense[@]} kernels as .dll and .so, certified; Phase 3.2: ${#sparse[@]} kernels as .dll and .so, certified; Phase 3.3: ${#ai[@]} kernels as .dll and .so, certified; Phase 4.1: ${#rt[@]} kernels as .dll and .so, certified with wcet and zero_alloc; ${#kernels[@]} kernels in all"

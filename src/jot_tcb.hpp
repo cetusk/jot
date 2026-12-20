@@ -2701,6 +2701,28 @@ inline IrCheckResult verify_ir(const UnitIR& ir) {
             std::format("req proof.zero_alloc() forbids @cap.grant({}): only none, clock and watchdog are admissible",
                         cap_mask_text(res.contract.granted_caps & ~kRtAllowedCaps)));
     }
+    // Phase 4.4.5: a req proof.wcet_cycles(N) unit reaches the gate only for the bounded, non-blocking cap.clock_ns
+    // (cap.watchdog_poll is a flag load, not a gate call). cap.sleep_ns and every I/O / allocation / thread operation
+    // may block or run unboundedly, whatever @cap.grant admits (the TCB checks each `mov ecx, <op>` site as well).
+    if (res.contract.wcet_budget != 0) {
+        const auto scan = [&](const auto& self, const std::vector<Stmt>& body, const std::string& where) -> void {
+            for (const Stmt& st : body) {
+                for (const CapOpUse& u : find_cap_ops(st.head)) {
+                    if (u.name != "clock_ns" && u.name != "watchdog_poll") {
+                        add("wcet.blocking_cap", where + ": " + st.head,
+                            std::format("req proof.wcet_cycles forbids cap.{}: only cap.clock_ns (and cap.watchdog_poll) are bounded and "
+                                        "non-blocking",
+                                        u.name));
+                    }
+                }
+                self(self, st.body, where);
+            }
+        };
+        for (const Directive& d : ir.directives) {
+            if (d.name == "wave") scan(scan, d.body, "@wave");
+            if (d.name == "fn") scan(scan, d.body, "@fn " + fn_directive_name(d));
+        }
+    }
     // Helpers are reachable only through verified direct calls: a module with @fn must bound its call graph.
     if (!res.contract.fns.empty() && !res.contract.has_call_graph) {
         add("ir.call_graph_missing", "@silicon",
@@ -2799,12 +2821,216 @@ inline IrCheckResult verify_ir(const UnitIR& ir) {
         };
         const auto region_bytes = [](const IrContract::IrParamSpec& p) -> std::optional<uint64_t> {
             const auto n = parse_uint(p.len_expr);
-            if (!n || p.elem_size == 0 || *n > (uint64_t(1) << 40)) return std::nullopt;
+            // Phase 4.4.5: N * sizeof(T) <= 2^40 checked by division first (an @type element can be large: no 64-bit wrap)
+            if (!n || p.elem_size == 0 || *n > (uint64_t(1) << 40) / uint64_t(p.elem_size)) return std::nullopt;
             return *n * p.elem_size;
         };
         const auto param = [&](std::string_view n) -> const IrContract::IrParamSpec* {
             const auto it = std::find_if(c.params.begin(), c.params.end(), [&](const auto& q) { return q.name == n; });
             return it == c.params.end() ? nullptr : &*it;
+        };
+        // ---- Phase 4.4.5: cross-thread write safety (parallel.race_write) ------------------------------------------------
+        // Every store into the worker's MutOut (store.scalar / struct.store_* / enum.store) names an element index proven
+        // inside the worker's own partition [begin, end): `begin` itself or an SSA value with both facts idx >= begin and
+        // idx < end, where the facts come from
+        //   * the guards dominating the store: wave.if (%c) bodies and the statements after a wave.cond(%c), %c a
+        //     conjunction (bit.and) of cmp.lt(idx, end) / cmp.gt(end, idx) / cmp.ge(idx, begin) / cmp.le(begin, idx);
+        //   * induction: wave.while iter(%i = begin | x>=begin, ..) whose every top-level wave.yield passes iadd(%i, 1)
+        //     (the yield runs after the wave.cond, so %i + 1 <= end never wraps) gives %i >= begin in its body;
+        //     wave.for %i = begin | x>=begin to end step 1 gives both.
+        // Only names with exactly one definition carry facts. Vector stores (several elements, possibly past end) into
+        // MutOut and MutOut handed to a helper that writes it (transitively) are refused: no helper sees begin / end.
+        const auto race = [&](const IrContract::IrFnSpec& w) -> std::string {
+            const auto wd = fn_dirs.find(w.name);
+            if (wd == fn_dirs.end() || w.params.size() != 5) return std::string();
+            const std::string& B = w.params[0].name;
+            const std::string& E = w.params[1].name;
+            const std::string& O = w.params[3].name;
+            const auto store_of = [](std::string_view h) -> std::optional<Call> {
+                for (std::string_view k : {"store.scalar(", "store.scalar<", "store.vec<", "store.vec_nt<", "store.masked<",
+                                           "struct.store_field(", "struct.store_elem(", "enum.store("}) {
+                    if (starts_with(h, k)) {
+                        auto c = parse_call(h, true);
+                        if (c && c->args.size() >= 2) return c;
+                        return Call{std::string(h), {}};
+                    }
+                }
+                return std::nullopt;
+            };
+            const auto inner = [](std::string_view h, std::string_view open) -> std::optional<std::string_view> {
+                const size_t p = h.find(open);
+                if (p == std::string_view::npos) return std::nullopt;
+                int depth = 0;
+                for (size_t k = p + open.size() - 1; k < h.size(); ++k) {
+                    if (h[k] == '(') ++depth;
+                    else if (h[k] == ')' && --depth == 0) return h.substr(p + open.size(), k - p - open.size());
+                }
+                return std::nullopt;
+            };
+            // helper `f` writes its region parameter `k` (directly or through its own callees); unknown: assume it does
+            const auto writes_param = [&](const auto& self, const std::string& f, size_t k, int depth) -> bool {
+                const IrContract::IrFnSpec* s = fn_spec(f);
+                const auto it = fn_dirs.find(f);
+                if (depth > 32 || s == nullptr || it == fn_dirs.end() || k >= s->params.size()) return true;
+                const std::string& p = s->params[k].name;
+                const auto scan = [&](const auto& me, const std::vector<Stmt>& body) -> bool {
+                    for (const Stmt& st : body) {
+                        if (auto c = store_of(st.head); c && (c->args.empty() || trim(c->args[0]) == p)) return true;
+                        if (const size_t at = st.head.find("call.direct("); at != std::string::npos) {
+                            const auto cl = parse_call(std::string_view(st.head).substr(at));
+                            if (!cl) return true;
+                            for (size_t j = 1; j < cl->args.size(); ++j) {
+                                if (trim(cl->args[j]) == p && self(self, std::string(trim(cl->args[0])), j - 1, depth + 1)) return true;
+                            }
+                        }
+                        if (me(me, st.body)) return true;
+                    }
+                    return false;
+                };
+                return scan(scan, it->second->body);
+            };
+            // definitions of the worker: "%x:T = rhs", iter bindings, loop / if results, wave.for variables
+            std::map<std::string, std::string, std::less<>> defs;
+            std::map<std::string, int, std::less<>> count;
+            const auto collect = [&](const auto& self, const std::vector<Stmt>& body) -> void {
+                for (const Stmt& st : body) {
+                    const std::string_view h = st.head;
+                    const size_t eq = h.find(" = ");
+                    if (!h.empty() && h[0] == '%' && eq != std::string_view::npos) {
+                        const std::string_view lhs = h.substr(0, eq);
+                        const std::string n(trim(lhs.substr(0, lhs.find(':'))));
+                        ++count[n];
+                        defs[n] = std::string(trim(h.substr(eq + 3)));
+                    }
+                    if (starts_with(h, "wave.for ")) {
+                        const size_t e = h.find(" = ");
+                        if (e != std::string_view::npos) ++count[std::string(trim(h.substr(9, e - 9)))];
+                    }
+                    for (std::string_view open : {std::string_view("iter("), std::string_view("-> (")}) {
+                        if (auto in = inner(h, open)) {
+                            for (const std::string& b : split_args(*in, true)) {
+                                std::string_view n = trim(b);
+                                n = n.substr(0, std::min(n.find(" = "), n.find(':')));
+                                ++count[std::string(trim(n))];
+                            }
+                        }
+                    }
+                    self(self, st.body);
+                }
+            };
+            collect(collect, wd->second->body);
+            const auto unique = [&](std::string_view n) {
+                const auto it = count.find(n);
+                return it != count.end() && it->second == 1;
+            };
+            struct Facts {
+                std::set<std::string, std::less<>> ge, lt;
+            };
+            const auto conj = [&](const auto& self, std::string_view c, Facts& f, int depth) -> void {
+                c = trim(c);
+                const auto it = defs.find(c);
+                if (depth > 16 || it == defs.end() || !unique(c)) return;
+                const auto cl = parse_call(it->second);
+                if (!cl || cl->args.size() != 2) return;
+                const std::string a0(trim(cl->args[0])), a1(trim(cl->args[1]));
+                if (cl->name == "bit.and") {
+                    self(self, a0, f, depth + 1);
+                    self(self, a1, f, depth + 1);
+                } else if (cl->name == "cmp.lt" && a1 == E) {
+                    f.lt.insert(a0);
+                } else if (cl->name == "cmp.gt" && a0 == E) {
+                    f.lt.insert(a1);
+                } else if (cl->name == "cmp.ge" && a1 == B) {
+                    f.ge.insert(a0);
+                } else if (cl->name == "cmp.le" && a0 == B) {
+                    f.ge.insert(a1);
+                }
+            };
+            const auto ge = [&](const Facts& f, std::string_view x) { return x == B || (unique(x) && f.ge.count(x)); };
+            const auto is_succ = [&](std::string_view y, std::string_view v) {  // y = iadd(v, 1) | iadd(1, v)
+                const auto it = defs.find(trim(y));
+                if (it == defs.end() || !unique(trim(y))) return false;
+                const auto cl = parse_call(it->second);
+                if (!cl || cl->name != "iadd" || cl->args.size() != 2) return false;
+                const std::string_view a0 = trim(cl->args[0]), a1 = trim(cl->args[1]);
+                return (a0 == v && a1 == "1") || (a0 == "1" && a1 == v);
+            };
+            std::string why;
+            const auto walk = [&](const auto& self, const std::vector<Stmt>& body, Facts f) -> void {
+                for (const Stmt& st : body) {
+                    if (!why.empty()) return;
+                    const std::string_view h = st.head;
+                    if (starts_with(h, "wave.cond(")) {
+                        if (auto in = inner(h, "wave.cond(")) conj(conj, *in, f, 0);
+                        continue;
+                    }
+                    if (auto c = store_of(h)) {
+                        if (c->args.empty()) {
+                            if (h.find(O) != std::string_view::npos) why = std::format("malformed store '{}'", h);
+                            continue;
+                        }
+                        if (trim(c->args[0]) != O) continue;
+                        const std::string_view idx = trim(c->args[1]);
+                        if (!starts_with(c->name, "store.scalar") && !starts_with(c->name, "struct.store_") && c->name != "enum.store") {
+                            why = std::format("'{}' writes several elements of MutOut '{}' (only element stores are partition-checked)", h, O);
+                        } else if (!ge(f, idx) || !f.lt.count(idx) || (idx != B && !unique(idx))) {
+                            why = std::format("'{}': the MutOut index '{}' is not proven inside the worker's partition [{}, {}) (other threads "
+                                              "may write the same element)",
+                                              h, idx, B, E);
+                        }
+                        continue;
+                    }
+                    if (const size_t at = h.find("call.direct("); at != std::string_view::npos) {
+                        if (const auto cl = parse_call(h.substr(at))) {
+                            for (size_t j = 1; j < cl->args.size(); ++j) {
+                                if (trim(cl->args[j]) == O && writes_param(writes_param, std::string(trim(cl->args[0])), j - 1, 0)) {
+                                    why = std::format("'{}' hands MutOut '{}' to a helper that writes it (stores must stay in the worker, "
+                                                      "under [{}, {}))",
+                                                      h, O, B, E);
+                                }
+                            }
+                        }
+                    }
+                    Facts g = f;
+                    if (starts_with(h, "wave.if")) {
+                        if (auto in = inner(h, "(")) conj(conj, *in, g, 0);
+                    } else if (starts_with(h, "wave.while")) {
+                        if (auto in = inner(h, "iter(")) {
+                            const auto binds = split_args(*in, true);
+                            for (size_t k = 0; k < binds.size(); ++k) {
+                                const size_t e = binds[k].find(" = ");
+                                if (e == std::string::npos) continue;
+                                const std::string v(trim(std::string_view(binds[k]).substr(0, e)));
+                                const std::string_view init = trim(std::string_view(binds[k]).substr(e + 3));
+                                if (!unique(v) || !ge(f, init)) continue;
+                                bool ok = true, seen = false;
+                                for (const Stmt& y : st.body) {
+                                    if (!starts_with(y.head, "wave.yield(")) continue;
+                                    seen = true;
+                                    const auto yc = parse_call(y.head);
+                                    ok = ok && yc && k < yc->args.size() && is_succ(yc->args[k], v);
+                                }
+                                if (ok && seen) g.ge.insert(v);
+                            }
+                        }
+                    } else if (starts_with(h, "wave.for ")) {
+                        const size_t e = h.find(" = "), to = h.find(" to "), sp = h.find(" step ");
+                        if (e != std::string_view::npos && to != std::string_view::npos && sp != std::string_view::npos && e < to && to < sp) {
+                            const std::string v(trim(h.substr(9, e - 9)));
+                            const std::string_view lo = trim(h.substr(e + 3, to - e - 3)), hi = trim(h.substr(to + 4, sp - to - 4));
+                            std::string_view step = h.substr(sp + 6);
+                            step = trim(step.substr(0, step.find(' ')));
+                            if (unique(v) && step == "1") {
+                                if (ge(f, lo)) g.ge.insert(v);
+                                if (hi == E) g.lt.insert(v);
+                            }
+                        }
+                    }
+                    self(self, st.body, g);
+                }
+            };
+            walk(walk, wd->second->body, Facts{});
+            return why;
         };
         bool any = false;
         const auto sites = [&](const auto& self, const std::vector<Stmt>& body, const std::string& where0, bool entry) -> void {
@@ -2837,6 +3063,9 @@ inline IrCheckResult verify_ir(const UnitIR& ir) {
                     if (const std::string f = impure(wn); !f.empty()) {
                         add("ir.parallel_impure", where,
                             std::format("cap.parallel_for: worker '{}' must be pure (@cap.grant(none)), but '{}' performs a cap.* operation", wn, f));
+                    }
+                    if (const std::string why = race(*w); !why.empty()) {
+                        add("parallel.race_write", where, std::format("cap.parallel_for: worker '{}': {}", wn, why));
                     }
                     const std::string in(trim((*a)[3])), out(trim((*a)[4]));
                     const IrContract::IrParamSpec *pi = param(in), *po = param(out);
@@ -5505,6 +5734,14 @@ inline VerificationCertificate verify_x64_multi(std::span<const uint8_t> code, c
                         const uint32_t op = uint32_t(code[m + 1]) | (uint32_t(code[m + 2]) << 8) | (uint32_t(code[m + 3]) << 16) |
                                             (uint32_t(code[m + 4]) << 24);
                         const uint32_t bit = required_cap_bit(op);
+                        if (pol.rt.wcet_budget != 0 && op != kOpClockNs) {
+                            // Phase 4.4.5: the 120-cycle gate charge holds for cap.clock_ns only; every other operation
+                            // (cap.sleep_ns included, even under @cap.grant(clock)) may block or run unboundedly
+                            fadd("wcet.blocking_cap", at(c.offset),
+                                 std::format("req proof.wcet_cycles: call __jot_cap_gate with op id {} ({}): only cap.clock_ns is a bounded, "
+                                             "non-blocking gate operation",
+                                             op, bit == kCapNone ? std::string_view("?") : cap_op_name(op)));
+                        }
                         if (bit == kCapNone || (bit & kIoCapsMask) == 0 || (bit & pol.granted_caps) == 0) {
                             fadd("cap.ungranted_op", at(c.offset),
                                  bit == kCapNone ? std::format("capability operation id {} is not a CapOpId (1..{})", op, kCapOpLast)

@@ -658,8 +658,12 @@ inline std::expected<void, std::string> validate_canonical(const UnitIR& ir) {
     for (const Directive& d : ir.directives) {
         if (!is_canonical_name(d.name)) return std::unexpected(std::format("non-canonical directive name '{}'", d.name));
         if (!is_canonical_target(d.target)) return std::unexpected(std::format("non-canonical target '{}'", d.target));
-        if (!is_canonical_text(d.header, true) && !(d.name == "const" && !d.has_block && is_canonical_literal_header(d.header) &&
-                                                    is_canonical_text(std::string_view(d.header).substr(0, utf8_literal_span(d.header)->first), false))) {
+        // Phase 4.4.5: a `@const bytes NAME = utf8("...")` header is canonical only with the canonical spelling of its literal,
+        // even when the text happens to be printable ASCII (utf8("\x41") and utf8("A") are one constant: one .jotb, one root)
+        const bool literal = d.name == "const" && !d.has_block && utf8_literal_span(d.header).has_value();
+        if (literal ? !(is_canonical_literal_header(d.header) &&
+                        is_canonical_text(std::string_view(d.header).substr(0, utf8_literal_span(d.header)->first), false))
+                    : !is_canonical_text(d.header, true)) {
             return std::unexpected(std::format("non-canonical header '{}'", d.header));
         }
         if (!d.has_block && !d.body.empty()) return std::unexpected(std::string("block body without block flag"));

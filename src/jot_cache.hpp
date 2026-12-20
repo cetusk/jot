@@ -106,6 +106,10 @@ inline Digest verifier_build_digest() {
     h.update(kCertSchema);
     h.update(kHybridVerifierSchema);
     h.update(kProofCacheSchema);
+    // Phase 4.4.5: the Phase 4.3 / 4.4 obligations (local.buf frames, cap ops 9..38, the cap.parallel_for worker table and
+    // its race / WCET-blocking rules) change "what was proven" without a certificate schema bump: entries of earlier
+    // builds miss (the record schema JOT-CACHE/6 itself is unchanged).
+    h.update("p43_p44 local.buf parallel_for(race_write,model-run) wcet(blocking_cap)");
     return h.finish();
 }
 
@@ -923,7 +927,7 @@ private:
             fresh.granted_caps != c.granted_caps || fresh.used_caps != c.used_caps || fresh.uses_cap_gate != c.uses_cap_gate ||
             fresh.cap_gate_offset != c.cap_gate_offset || fresh.cap_slot_offset != c.cap_slot_offset ||
             fresh.uses_watchdog != c.uses_watchdog || fresh.rt != c.rt || fresh.wcet_upper_cycles != c.wcet_upper_cycles ||
-            fresh.parallel_workers != c.parallel_workers ||
+            fresh.parallel_workers != c.parallel_workers || fresh.local_bytes != c.local_bytes ||
             fresh.code_size != e->code.size()) {
             return std::nullopt;
         }

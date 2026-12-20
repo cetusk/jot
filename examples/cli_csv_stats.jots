@@ -55,9 +55,9 @@
   req proof.borrow(Out, exclusive)
   ensures plen == cap.args_copy(0, Path, 4096), plen == 0 or plen > 4096 => stdout == USAGE and result == 1
   ensures n == cap.fs_read(Path, plen, Buf, Cap) == u64_max => stdout == E_READ and result == 2
-  ensures col == (argc >= 2 ? (argv[1] is all decimal digits ? parse_u64(argv[1]) : u64_max) : 0); values == the numeric field col of every line of Buf[0..min(n, Cap)], at most 8192
+  ensures col == (argc >= 2 ? (argv[1] is all decimal digits ? parse_u64(argv[1]) : u64_max) : 0); values == the finite numeric field col of every line of Buf[0..min(n, Cap)], at most 8192
   ensures values == empty => stdout == E_NONE and result == 3
-  ensures stdout == count, mean, sample stddev, median, exp(mean(log x)) with 6 decimals; result == 0, 4 when stdout is short
+  ensures stdout == count, mean, sample stddev (0 for one value), median, exp(mean(log x)) with 6 decimals; result == 0, 4 when stdout is short
   ensures writes(Buf, Path, Vals, Out)
 }
 @topology topo(Cap, Buf, Path, Vals, Out) {
@@ -114,13 +114,6 @@
       wave.else {
         wave.yield(%z)
       }
-      %padu:u64 = const.u64(9223372036854775807)
-      %pad:f64 = cast.bitcast_u64_to_f64(%padu)
-      wave.for %q = 0 to 8192 step 1 unroll(1) {
-        proof.terminates(steps = 8192)
-        proof.affine_bounds(%q < 8192)
-        store.scalar(Vals, %q, %pad)
-      }
       wave.while iter(%pos = %z, %cnt = %z) -> (%posE, %cntE) {
         proof.terminates(max_steps = Cap)
         %more:bool = cmp.lt(%pos, %m)
@@ -174,7 +167,12 @@
         %valid:bool = cmp.ne(%st, 1)
         %ok0:bool = bit.and(%parsed, %valid)
         %ok1:bool = bit.and(%ok0, %clean)
-        %okv:bool = bit.and(%ok1, %found)
+        %absm:u64 = const.u64(9223372036854775807)
+        %infb:u64 = const.u64(9218868437227405312)
+        %vabs:u64 = bit.and(%vb, %absm)
+        %vfin:bool = cmp.lt(%vabs, %infb)
+        %ok2:bool = bit.and(%ok1, %vfin)
+        %okv:bool = bit.and(%ok2, %found)
         wave.if (%okv) {
           proof.bounds(%cnt < 8192)
           %xv:f64 = cast.bitcast_u64_to_f64(%vb)
@@ -221,10 +219,12 @@
         %onef:f64 = const.f64(1.0)
         %nm1:f64 = fsub(%nf, %onef)
         %var:f64 = fdiv(%ssE, %nm1)
-        %sd:f64 = fsqrt(%var)
+        %sd0:f64 = fsqrt(%var)
+        %one_row:bool = cmp.eq(%cntc, 1)
+        %sd:f64 = select.scalar(%one_row, %zf, %sd0)
         %lmean:f64 = fdiv(%lsumE, %nf)
         %gm:f64 = call.direct(math_exp_f64, %lmean)
-        %srt:u64 = call.direct(sort_f64_asc, Vals, 8192)
+        %srt:u64 = call.direct(sort_f64_asc_n, Vals, 8192, %cntc)
         %mid:u64 = bit.shr(%cntc, 1)
         proof.bounds(%mid < 8192)
         %hi:f64 = load.scalar<f64>(Vals, %mid)
@@ -243,22 +243,22 @@
         %b10:u64 = call.direct(strconv_put_byte, Out, 1024, %a9, 10)
         %a11:u64 = iadd(%a9, %b10)
         %w12:u64 = call.direct(csv_put_text, Out, 1024, %a11, 6, 5)
-        %f13:u64 = call.direct(strconv_fmt_f64_fixed, Out, 1024, %w12, %mean, 6)
+        %f13:u64 = call.direct(strconv_fmt_f64_general, Out, 1024, %w12, %mean, 6)
         %a14:u64 = iadd(%w12, %f13)
         %b15:u64 = call.direct(strconv_put_byte, Out, 1024, %a14, 10)
         %a16:u64 = iadd(%a14, %b15)
         %w17:u64 = call.direct(csv_put_text, Out, 1024, %a16, 11, 7)
-        %f18:u64 = call.direct(strconv_fmt_f64_fixed, Out, 1024, %w17, %sd, 6)
+        %f18:u64 = call.direct(strconv_fmt_f64_general, Out, 1024, %w17, %sd, 6)
         %a19:u64 = iadd(%w17, %f18)
         %b20:u64 = call.direct(strconv_put_byte, Out, 1024, %a19, 10)
         %a21:u64 = iadd(%a19, %b20)
         %w22:u64 = call.direct(csv_put_text, Out, 1024, %a21, 18, 7)
-        %f23:u64 = call.direct(strconv_fmt_f64_fixed, Out, 1024, %w22, %med, 6)
+        %f23:u64 = call.direct(strconv_fmt_f64_general, Out, 1024, %w22, %med, 6)
         %a24:u64 = iadd(%w22, %f23)
         %b25:u64 = call.direct(strconv_put_byte, Out, 1024, %a24, 10)
         %a26:u64 = iadd(%a24, %b25)
         %w27:u64 = call.direct(csv_put_text, Out, 1024, %a26, 25, 8)
-        %f28:u64 = call.direct(strconv_fmt_f64_fixed, Out, 1024, %w27, %gm, 6)
+        %f28:u64 = call.direct(strconv_fmt_f64_general, Out, 1024, %w27, %gm, 6)
         %a29:u64 = iadd(%w27, %f28)
         %b30:u64 = call.direct(strconv_put_byte, Out, 1024, %a29, 10)
         %a31:u64 = iadd(%a29, %b30)

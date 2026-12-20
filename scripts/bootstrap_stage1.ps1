@@ -12,11 +12,14 @@
 #      name; a unit with capabilities is refused (error 5)
 #   5. jotc2.exe compiles the CLI examples: stdout, written files and exit codes equal those of the executables Stage 0
 #      builds from the same sources
+#   5b. Phase 4.3 (a tree with lib/): jotc2.exe, jotc3.exe and the Linux process build the lib/math.jots kernels
+#      (fft_self_contained_f32, ode_rk4_nbody_f64) as .dll and .so and cli_csv_stats as pe-exe and elf-exe, byte for byte the
+#      same; cli_csv_stats behaves like the Stage 0 executable
 #   6. Phase 4.4 (a tree with lib/): jotc2.exe, jotc3.exe and the Linux process build the three applications (cli_stream_log_analyzer,
 #      cli_http_json_server, cli_parallel_mc) as pe-exe and elf-exe, byte for byte the same; the analyzer and cli_parallel_mc
 #      behave like the Stage 0 executables, and cli_parallel_mc gives the same results for 1, 2, 4 and all threads
 #   7. self-certification: jotc2.exe, jotc3.exe and the Linux process run `--verify` on stage1/jotc.jots, the thirteen pure
-#      units, the fourteen kernels, the CLI examples, the Phase 4.4 applications and examples/spmv_csr_f32: one VERIFIED line, the same cert and ir_root everywhere, the ir_root of
+#      units, the fourteen kernels, the CLI examples, the Phase 4.3 / 4.4 sources and examples/spmv_csr_f32: one VERIFIED line, the same cert and ir_root everywhere, the ir_root of
 #      `jot verify` (Stage 0), and no file written; the rt_* kernels also prove wcet and zero_alloc in both stages; a source that does not compile is an error with the same exit code
 #
 # Everything is written to a private %TEMP% directory that is deleted on exit; Stage 0 runs with --no-cache, so it leaves no
@@ -185,12 +188,74 @@ try {
         Write-Host "[stage1]   $($run -join ' ') -> exit $($b.ExitCode): $($b.Out.Trim())"
     }
 
+    Write-Host '[stage1] Phase 4.3 (lib/math.jots kernels, cli_csv_stats) by jotc2.exe, against Stage 0'
+    $p43k = @('kernels/fft_self_contained_f32', 'kernels/ode_rk4_nbody_f64')
+    $p43a = @('cli_csv_stats')
+    $p43Runs = @()
+    $phase43 = 'skipped (this tree has no lib directory)'
+    $hasLib = Test-Path (Join-Path $Root 'lib')
+    if (-not $hasLib) { $p43k = @(); $p43a = @(); Write-Host "[stage1]   Phase 4.3 $phase43" }
+    else { Copy-Item -Recurse (Join-Path $Root 'lib') (Join-Path $Tmp 'lib') }
+    if (-not (Test-Path (Join-Path $Root 'kernels'))) { $p43k = @() }
+    foreach ($u in $p43k) {
+        Copy-Item (Join-Path $Root "$u.jots") (Join-Path $Tmp "$u.jots")
+        foreach ($f in 'dll', 'elf-so') {
+            $x = "$(Split-Path -Leaf $u).$($f -replace '^elf-', '')"
+            $lib = Join-Path $Tmp "lib2\$x"
+            Invoke-Jotc $Jotc[2] "$u.jots" $lib $f
+            Invoke-Jotc $Jotc[3] "$u.jots" (Join-Path $Tmp "lib3\$x") $f
+            if ((Get-Sha $lib) -ne (Get-Sha (Join-Path $Tmp "lib3\$x"))) { throw "[stage1] $x from jotc2.exe and jotc3.exe differ" }
+            if ($linux -eq 'identical') {
+                $r = Invoke-Exe $wsl @('--cd', $Tmp, '--', './jotc2', "$u.jots", "linux/$x", $f) $Tmp
+                if ($r.ExitCode -ne 0) { throw "[stage1] jotc2 as a Linux process: $u ($f): $($r.Out.Trim()) (exit $($r.ExitCode))" }
+                if ((Get-Sha $lib) -ne (Get-Sha (Join-Path $Tmp "linux\$x"))) { throw "[stage1] $x from Windows jotc2.exe and Linux jotc2 differ" }
+            }
+            Write-Host "[stage1]   $(Get-Sha $lib)  $x ($((Get-Item $lib).Length) B)"
+        }
+    }
+    foreach ($e in $p43a) {
+        Copy-Item (Join-Path $Root "examples\$e.jots") (Join-Path $Tmp "examples\$e.jots")
+        Invoke-Stage0 "examples/$e.jots" (Join-Path $S0 "$e.exe")
+        foreach ($f in 'pe-exe', 'elf-exe') {
+            $x = if ($f -eq 'pe-exe') { "$e.exe" } else { "$e.elf" }
+            Invoke-Jotc $Jotc[2] "examples/$e.jots" (Join-Path $S2 $x) $f
+            Invoke-Jotc $Jotc[3] "examples/$e.jots" (Join-Path $Tmp "lib3\$x") $f
+            if ((Get-Sha (Join-Path $S2 $x)) -ne (Get-Sha (Join-Path $Tmp "lib3\$x"))) { throw "[stage1] $x from jotc2.exe and jotc3.exe differ" }
+            if ($linux -eq 'identical') {
+                $r = Invoke-Exe $wsl @('--cd', $Tmp, '--', './jotc2', "examples/$e.jots", "linux/$x", $f) $Tmp
+                if ($r.ExitCode -ne 0) { throw "[stage1] jotc2 as a Linux process: $e ($f): $($r.Out.Trim()) (exit $($r.ExitCode))" }
+                if ((Get-Sha (Join-Path $S2 $x)) -ne (Get-Sha (Join-Path $Tmp "linux\$x"))) { throw "[stage1] $x from Windows jotc2.exe and Linux jotc2 differ" }
+            }
+            Write-Host "[stage1]   $(Get-Sha (Join-Path $S2 $x))  $x ($((Get-Item (Join-Path $S2 $x)).Length) B)"
+        }
+    }
+    if ($p43a.Count -gt 0) {
+        foreach ($d in $S0, $S2) {
+            [System.IO.File]::WriteAllText((Join-Path $d 'data.csv'), "a,b`n1,2`n4,3`nx,y`n")
+            [System.IO.File]::WriteAllText((Join-Path $d 'one.csv'), "v`n7`n")
+            [System.IO.File]::WriteAllText((Join-Path $d 'special.csv'), "inf`nnan`n2`n-inf`n0.00001`n")
+        }
+        $p43Runs = @(
+            @('cli_csv_stats', 'data.csv'), @('cli_csv_stats', 'data.csv', '1'), @('cli_csv_stats', 'one.csv'), @('cli_csv_stats', 'special.csv'),
+            @('cli_csv_stats', 'data.csv', 'x'), @('cli_csv_stats'), @('cli_csv_stats', 'no such file')
+        )
+        foreach ($run in $p43Runs) {
+            $argv = @($run | Select-Object -Skip 1)
+            $a = Invoke-Exe (Join-Path $S0 "$($run[0]).exe") $argv $S0
+            $b = Invoke-Exe (Join-Path $S2 "$($run[0]).exe") $argv $S2
+            if ($a.ExitCode -ne $b.ExitCode -or $a.Out -cne $b.Out -or (Get-Files $S0) -cne (Get-Files $S2)) {
+                throw "[stage1] $($run -join ' '): behaviour differs from the Stage 0 executable (exit $($a.ExitCode) / $($b.ExitCode))"
+            }
+            Write-Host "[stage1]   $($run -join ' ') -> exit $($b.ExitCode)"
+        }
+        $phase43 = "$($p43k.Count) kernels as .dll and .so, $($p43a.Count) application as pe-exe and elf-exe, $($p43Runs.Count) runs, certified"
+    }
+
     Write-Host '[stage1] Phase 4.4 applications (verified arenas, net, cap.parallel_for) by jotc2.exe, against Stage 0'
     $apps = @('cli_stream_log_analyzer', 'cli_http_json_server', 'cli_parallel_mc')
     $appRuns = @()
     $phase44 = 'skipped (this tree has no lib directory)'
-    if (-not (Test-Path (Join-Path $Root 'lib'))) { $apps = @(); Write-Host "[stage1]   Phase 4.4 applications $phase44" }
-    else { Copy-Item -Recurse (Join-Path $Root 'lib') (Join-Path $Tmp 'lib') }
+    if (-not $hasLib) { $apps = @(); Write-Host "[stage1]   Phase 4.4 applications $phase44" }
     foreach ($e in $apps) {
         Copy-Item (Join-Path $Root "examples\$e.jots") (Join-Path $Tmp "examples\$e.jots")
         Invoke-Stage0 "examples/$e.jots" (Join-Path $S0 "$e.exe")
@@ -217,7 +282,8 @@ try {
         foreach ($d in $S0, $S2) { [System.IO.File]::WriteAllText((Join-Path $d 'log.ndjson'), $log.ToString()) }
         $appRuns = @(
             @('cli_stream_log_analyzer', 'log.ndjson', 'summary.txt'), @('cli_stream_log_analyzer'), @('cli_stream_log_analyzer', 'no such file', 'never.txt'),
-            @('cli_parallel_mc', '0'), @('cli_parallel_mc', 'x', 'y')
+            @('cli_stream_log_analyzer', '--help', 'x'),
+            @('cli_parallel_mc', '0'), @('cli_parallel_mc', 'x', 'y'), @('cli_parallel_mc', '--help'), @('cli_parallel_mc', '-5')
         )
         foreach ($run in $appRuns) {
             $argv = @($run | Select-Object -Skip 1)
@@ -248,7 +314,7 @@ try {
     if (Test-Path -LiteralPath $stray) { throw "[stage1] $stray exists" }
     $sources = @('stage1/jotc') + $units + @($examples | ForEach-Object { "examples/$_" })
     foreach ($d in 'examples', 'stdlib') { Copy-Item (Join-Path $Root "$d\*.jots") (Join-Path $Tmp $d) -Force }   # with the imported files
-    foreach ($u in $sources + @($apps | ForEach-Object { "examples/$_" }) + $kernels + 'examples/spmv_csr_f32') {
+    foreach ($u in $sources + @($apps | ForEach-Object { "examples/$_" }) + $kernels + 'examples/spmv_csr_f32' + $p43k + @($p43a | ForEach-Object { "examples/$_" })) {
         $line = Get-Verdict $Jotc[2] "$u.jots"
         if ((Get-Verdict $Jotc[3] "$u.jots") -cne $line) { throw "[stage1] $u --verify: jotc2.exe and jotc3.exe differ" }
         if ($linux -eq 'identical') {
@@ -270,7 +336,7 @@ try {
     }
     if ((Test-Path -LiteralPath $stray) -or (Test-Path -LiteralPath (Join-Path $Tmp '--verify'))) { throw '[stage1] --verify wrote a file' }
 
-    Write-Host "[stage1] OK: pe-exe fixed point $(Get-Sha $Jotc[2]); elf-exe $(Get-Sha $Elf2); Linux re-run $linux; $($units.Count) units as .dll and .so; 4/4 examples, $($runs.Count) runs; Phase 4.4: $phase44; $(@($sources).Count) sources certified; Phase 3.1: $($dense.Count) kernels as .dll and .so, certified; Phase 3.2: $($sparse.Count) kernels as .dll and .so, certified; Phase 3.3: $($ai.Count) kernels as .dll and .so, certified; Phase 4.1: $($rt.Count) kernels as .dll and .so, certified with wcet and zero_alloc; $($kernels.Count) kernels in all"
+    Write-Host "[stage1] OK: pe-exe fixed point $(Get-Sha $Jotc[2]); elf-exe $(Get-Sha $Elf2); Linux re-run $linux; $($units.Count) units as .dll and .so; 4/4 examples, $($runs.Count) runs; Phase 4.3: $phase43; Phase 4.4: $phase44; $(@($sources).Count) sources certified; Phase 3.1: $($dense.Count) kernels as .dll and .so, certified; Phase 3.2: $($sparse.Count) kernels as .dll and .so, certified; Phase 3.3: $($ai.Count) kernels as .dll and .so, certified; Phase 4.1: $($rt.Count) kernels as .dll and .so, certified with wcet and zero_alloc; $($kernels.Count) kernels in all"
 } finally {
     if (Test-Path $Tmp) { Remove-Item -Recurse -Force $Tmp }
 }

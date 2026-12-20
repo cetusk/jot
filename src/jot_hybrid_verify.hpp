@@ -357,6 +357,25 @@ inline bool hybrid_report_minted(const HybridVerifyReport& r) {
 
 namespace hv {
 
+// Phase 4.4.5: x86 FMA NaN propagation (Intel SDM 4.8.3.5), whatever the 132 / 213 / 231 form: the first NaN among
+// src1 = the destination register, src2 = vvvv, src3 = r/m, quieted; an invalid operation without a NaN input (inf * 0,
+// inf - inf) gives the default QNaN (real indefinite). Otherwise `fused`, the singly rounded result. The IR's ffma(a, b, c)
+// lowers to vfmadd231 (dst = c, vvvv = a, r/m = b): its precedence is c, a, b.
+inline double x86_fma_nan_d(double s1, double s2, double s3, double fused) {
+    for (const double v : {s1, s2, s3}) {
+        if (std::isnan(v)) return std::bit_cast<double>(std::bit_cast<uint64_t>(v) | (uint64_t(1) << 51));
+    }
+    return std::isnan(fused) ? std::bit_cast<double>(0xFFF8000000000000ull) : fused;
+}
+inline float x86_fma_nan_f(float s1, float s2, float s3, float fused) {
+    for (const float v : {s1, s2, s3}) {
+        if (std::isnan(v)) return std::bit_cast<float>(std::bit_cast<uint32_t>(v) | 0x00400000u);
+    }
+    return std::isnan(fused) ? std::bit_cast<float>(0xFFC00000u) : fused;
+}
+inline double ffma_d(double a, double b, double c) { return x86_fma_nan_d(c, a, b, std::fma(a, b, c)); }  // IR ffma(a, b, c)
+inline float ffma_f(float a, float b, float c) { return x86_fma_nan_f(c, a, b, std::fma(a, b, c)); }
+
 // =====================================================================================
 // Small utilities
 // =====================================================================================
@@ -3340,6 +3359,7 @@ inline iso::Term wave_term(const WaveTermCtx& C, std::string_view v, int depth =
     // ---- Phase 2.2 ----
     if (op == "bit.shl" && a.size() == 2) return node("<<", {r(0), r(1)});
     if (op == "bit.shr" && a.size() == 2) return node(">>", {r(0), r(1)});
+    if (op == "bit.sar" && a.size() == 2) return node("call:sar_" + d.type, {r(0), r(1)});  // Phase 4.4.5: arithmetic shift
     if ((op == "udiv.checked" || op == "urem.checked" || op == "sdiv.checked" || op == "srem.checked") && a.size() == 3) {
         const std::string nm = op.substr(1, 3) == "div" ? (op[0] == 'u' ? "udiv_or" : "sdiv_or") : (op[0] == 'u' ? "urem_or" : "srem_or");
         return node("call:" + nm, {r(0), r(1), r(2)});
@@ -5274,6 +5294,11 @@ struct Tier2 {
             if (!k || *k >= w) return std::nullopt;
             return cut(d.op == "bit.shl" ? s.shl(*x, size_t(*k)) : s.lshr(cut(*x, w), size_t(*k)), w);
         }
+        if (d.op == "bit.sar") {  // Phase 4.4.5: arithmetic shift of the sign-extended w-bit pattern
+            const auto k = tcb_detail::parse_uint(trim(a[1]));
+            if (!k || *k >= w) return std::nullopt;
+            return cut(s.ashr(s.ashr(s.shl(*x, 64 - w), 64 - w), size_t(*k)), w);
+        }
         const auto y = arg(1);
         if (!y) return std::nullopt;
         if (d.op == "iadd") return cut(s.add(*x, *y), w);
@@ -5766,10 +5791,10 @@ struct Tier2 {
                 // Phase 4.3: wrapping u64 sums / differences of tracked values (pass counts, butterfly offsets)
                 auto x = arg(0), y = arg(1);
                 if (x && y) v = d->op == "iadd" ? s.add(*x, *y) : s.sub(*x, *y);
-            } else if (M.phase23() && (d->op == "bit.shr" || d->op == "bit.shl") && a.size() == 2 && d->type == "u64") {
+            } else if (M.phase23() && (d->op == "bit.shr" || d->op == "bit.shl" || d->op == "bit.sar") && a.size() == 2 && d->type == "u64") {
                 auto x = arg(0);
                 const auto k = tcb_detail::parse_uint(trim(a[1]));
-                if (x && k && *k < 64) v = d->op == "bit.shr" ? s.lshr(*x, size_t(*k)) : s.shl(*x, size_t(*k));
+                if (x && k && *k < 64) v = d->op == "bit.shr" ? s.lshr(*x, size_t(*k)) : d->op == "bit.sar" ? s.ashr(*x, size_t(*k)) : s.shl(*x, size_t(*k));
             } else if (M.phase23() && (d->op == "bit.ctz" || d->op == "bit.clz" || d->op == "bit.popcnt") && a.size() == 1 && d->type == "u64") {
                 const bv::BV f = s.var(d->lhs, 64);  // a bit count of a 64-bit value: 0 ..= 64
                 sc.assumptions.push_back(s.ule(f, c64(64)));
@@ -8586,14 +8611,15 @@ private:
                 if (sd) {
                     const auto p = qd(a, 0), q = qd(b, 0), c = qd(vreg(x.reg), 0);
                     std::optional<double> v;
-                    if (p && q && c) v = o == 0xB9 ? std::fma(*p, *q, *c) : o == 0xA9 ? std::fma(*c, *p, *q) : std::fma(*c, *q, *p);
+                    if (p && q && c) v = x86_fma_nan_d(*c, *p, *q, o == 0xB9 ? std::fma(*p, *q, *c) : o == 0xA9 ? std::fma(*c, *p, *q) : std::fma(*c, *q, *p));
                     put_d(r, 0, v);
                 } else {
                     const int64_t p = a.lane[0], q = b.lane[0], c = r.lane[0];
                     r.lane[0] = (p < 0 || q < 0 || c < 0) ? -1
-                                : o == 0xB9               ? lb(std::fma(lf(p), lf(q), lf(c)))
-                                : o == 0xA9               ? lb(std::fma(lf(c), lf(p), lf(q)))
-                                                          : lb(std::fma(lf(c), lf(q), lf(p)));
+                                : lb(x86_fma_nan_f(lf(c), lf(p), lf(q),
+                                                   o == 0xB9   ? std::fma(lf(p), lf(q), lf(c))
+                                                   : o == 0xA9 ? std::fma(lf(c), lf(p), lf(q))
+                                                               : std::fma(lf(c), lf(q), lf(p))));
                 }
                 for (int l = 4; l < 8; ++l) r.lane[size_t(l)] = 0;  // VEX.128 scalar op zeroes bits 255:128
                 r.gpr.reset();
@@ -8618,7 +8644,7 @@ private:
                     for (int k = 0; k < (L ? 4 : 2); ++k) {
                         const auto p = qd(a, k), q = qd(b, k), c = qd(acc, k);
                         std::optional<double> v;
-                        if (p && q && c) v = o == 0xB8 ? std::fma(*p, *q, *c) : o == 0xA8 ? std::fma(*c, *p, *q) : std::fma(*c, *q, *p);
+                        if (p && q && c) v = x86_fma_nan_d(*c, *p, *q, o == 0xB8 ? std::fma(*p, *q, *c) : o == 0xA8 ? std::fma(*c, *p, *q) : std::fma(*c, *q, *p));
                         put_d(r, k, v);
                     }
                     vreg(x.reg) = finish(r);
@@ -8627,9 +8653,8 @@ private:
                 for (int l = 0; l < 8; ++l) {
                     const int64_t p = a.lane[size_t(l)], q = b.lane[size_t(l)], c = acc.lane[size_t(l)];
                     if (p < 0 || q < 0 || c < 0) continue;
-                    if (o == 0xB8) r.lane[size_t(l)] = lb(std::fma(lf(p), lf(q), lf(c)));
-                    else if (o == 0xA8) r.lane[size_t(l)] = lb(std::fma(lf(c), lf(p), lf(q)));
-                    else r.lane[size_t(l)] = lb(std::fma(lf(c), lf(q), lf(p)));
+                    const float fused = o == 0xB8 ? std::fma(lf(p), lf(q), lf(c)) : o == 0xA8 ? std::fma(lf(c), lf(p), lf(q)) : std::fma(lf(c), lf(q), lf(p));
+                    r.lane[size_t(l)] = lb(x86_fma_nan_f(lf(c), lf(p), lf(q), fused));
                 }
                 vreg(x.reg) = finish(r);
                 return;
@@ -9662,7 +9687,7 @@ private:
             }
             if (x.map == 2 && x.pp == 1 && x.opc == 0xB8 && !x.W) {  // vfmadd231ps: reg = vvvv * src + reg (one rounding)
                 if (!vsrc(x, s, vbytes, 1)) return false;
-                for (int l = 0; l < lanes; ++l) d[l] = u(std::fma(f(ymm[x.vvvv][l]), f(s[l]), f(ymm[x.reg][l])));
+                for (int l = 0; l < lanes; ++l) d[l] = u(ffma_f(f(ymm[x.vvvv][l]), f(s[l]), f(ymm[x.reg][l])));
                 std::memcpy(ymm[x.reg], d, 32);
                 return true;
             }
@@ -11146,7 +11171,7 @@ private:
                 } else {
                     std::memcpy(s, ymm[x.rm], 32);
                 }
-                for (int l = 0; l < 8; ++l) ymm[x.reg][l] = u(std::fma(f(ymm[x.vvvv][l]), f(s[l]), f(ymm[x.reg][l])));
+                for (int l = 0; l < 8; ++l) ymm[x.reg][l] = u(ffma_f(f(ymm[x.vvvv][l]), f(s[l]), f(ymm[x.reg][l])));
                 return true;
             }
             if (is_vex_op(x, 1, 1, 0x6E) && !x.mem && !x.W) {  // vmovd xmm, r32 (zeroes bits 32..255)
@@ -11639,6 +11664,17 @@ public:
     // configuration (set before the run; copied with the host)
     uint64_t trip_after = UINT64_MAX;  // cap.watchdog_poll() reads true from this 0-based poll index on
     uint64_t max_ops = 1024, max_bytes = uint64_t(1) << 20;
+    // Phase 4.4.5: cap.parallel_for run for real (attach_parallel_model: the worker's IR over the deterministic partitions).
+    // nullopt (no model, or beyond its work budget): the deterministic mix of id, count and extra. `fault` (a worker IR
+    // error or a write outside its own partition) makes the IR side of the run fail (IrInterp::cap_op).
+    struct ParallelRun {
+        uint64_t value = 0;
+        const char* err = nullptr;
+        std::string fault;
+    };
+    std::function<std::optional<ParallelRun>(const std::array<uint64_t, abi::kCapArgsMax>&, std::array<CapBuf, abi::kCapArgsMax>&)>
+        parallel_model;
+    std::string model_fault;  // the first fault the parallel model reported
     // At least `n` command line arguments, none of them empty: the host on which a unit's success oracle is stated.
     void nonempty_args(size_t n) {
         if (args_.size() < n) args_.resize(n);
@@ -12097,12 +12133,18 @@ private:
                 }
                 return h;
             }
-            case kOpParallelFor: {  // Phase 4.4B: the model runs no worker -- a deterministic mix of id, count and extra (never threads)
+            case kOpParallelFor: {  // Phase 4.4B / 4.4.5: the worker run by parallel_model, else a deterministic mix of id, count and extra
                 if (w[0] >= kParallelMaxWorkers) return fail("cap.parallel_denied");
                 if (b[3].region < 0 || b[4].region < 0 || !b[4].writable || b[3].region == b[4].region || b[3].off != 0 || b[4].off != 0) {
                     return fail("cap.buffer_bounds");
                 }
                 if (w[1] == 0) return 0;
+                if (parallel_model) {
+                    if (auto run = parallel_model(w, b)) {
+                        if (!run->fault.empty() && model_fault.empty()) model_fault = run->fault;
+                        return run->err ? fail(run->err) : run->value;
+                    }
+                }
                 uint64_t h = 0xD1B54A32D192ED03ull ^ w[0];
                 for (const uint64_t v : {w[1], w[5]}) {
                     h = (h ^ v) * 0x94D049BB133111EBull;
@@ -12237,6 +12279,8 @@ public:
     IrInterp(const UnitModel& M, std::vector<RegionBuf>& regs, ParseCache* cache = nullptr) : M_(M), regs_(regs), cache_(cache ? cache : &own_) {}
     std::string err;
     uint64_t steps = 0;
+    uint64_t step_limit = 50'000'000;  // Phase 4.4.5: lowered for a parallel-model worker run
+    bool budget_hit = false;           // the run ended at step_limit
     CapHost* host = nullptr;  // Phase 2.4: the reference host of cap.<op>(...) / cap.watchdog_poll()
     // Phase 3.1: interpret binary32 values in the rounding-depth algebra instead of IEEE arithmetic. A lane holds 0 for an
     // exact zero, else 1 + the largest number of roundings on any path from an input to the value (an input is 1):
@@ -12252,6 +12296,14 @@ public:
         F.types = value_types(M_.params, M_.wave->body);
         for (size_t i = 0; i < M_.params.size() && i < args.size(); ++i) F.env[M_.params[i].name] = args[i];
         return run_body(M_.wave->body, F);
+    }
+    // Phase 4.4.5: runs one @fn as if the entry called it (the parallel model's worker invocations).
+    std::optional<IVal> run_fn(const UnitModel::Fn& fn, const std::vector<IVal>& args) {
+        Frame G;
+        G.depth = 1;
+        G.types = value_types(fn.params, fn.dir->body);
+        for (size_t k = 0; k < fn.params.size() && k < args.size(); ++k) G.env[fn.params[k].name] = args[k];
+        return run_body(fn.dir->body, G);
     }
 
 private:
@@ -12379,7 +12431,7 @@ private:
     }
     uint32_t fma32(uint32_t x, uint32_t y, uint32_t z) const {
         if (depth_mode) return x == 0 || y == 0 ? z : std::max(x + y - 1, z) + 1;
-        return uint32_t(fbits(std::fma(std::bit_cast<float>(x), std::bit_cast<float>(y), std::bit_cast<float>(z))));
+        return uint32_t(fbits(ffma_f(std::bit_cast<float>(x), std::bit_cast<float>(y), std::bit_cast<float>(z))));
     }
     static bool is_vec8(std::string_view t) { return t == "v<8,f32>" || t == "v<8,u32>" || t == "v<8,i32>" || t == "mask<8>"; }
     // x86 / IR fmax and fmin: the second operand unless the first one is strictly greater / less
@@ -12389,7 +12441,9 @@ private:
     bool store_vec(Frame& F, const std::string& name, const std::vector<std::string>& a) {
         const bool masked = name.starts_with("store.masked<"), nt = name == "store.vec_nt<8>";
         const size_t lanes = name.ends_with("<8>") ? 8 : name.ends_with("<4>") ? 4 : 0;
-        if (lanes == 0 || a.size() != (nt ? 3u : 4u)) return bad(std::format("malformed {}", name));
+        // store.vec<W>(R, i, v[, align=K]) | store.vec_nt<8>(R, i, v) | store.masked<W>(R, i, mask, v)
+        const bool arity = masked ? a.size() == 4 : nt ? a.size() == 3 : (a.size() == 3 || a.size() == 4);
+        if (lanes == 0 || !arity) return bad(std::format("malformed {}", name));
         RegionBuf* r = region(F, a[0]);
         auto ix = ival(F, a[1]);
         auto m = masked ? val(F, a[2]) : std::optional<IVal>{};
@@ -12578,7 +12632,7 @@ private:
 
     St block(const std::vector<Stmt>& body, Frame& F) {
         for (size_t j = 0; j < body.size(); ++j) {
-            if (++steps > 50'000'000) return bad("interpreter step budget exhausted"), St::Error;
+            if (++steps > step_limit) return budget_hit = true, bad("interpreter step budget exhausted"), St::Error;
             const Stmt& s = body[j];
             const std::string& h = s.head;
             if (h.starts_with('%')) {
@@ -12983,7 +13037,12 @@ private:
             if (!r) return std::nullopt;
             b[k] = CapBuf{int(r - regs_.data()), 0, &r->bytes, r->mut};
         }
-        return host->io(op, w, [&](size_t k) { return b[k]; });
+        const uint64_t r = host->io(op, w, [&](size_t k) { return b[k]; });
+        if (!host->model_fault.empty()) {  // Phase 4.4.5: a worker fault of the parallel model
+            bad(host->model_fault);
+            return std::nullopt;
+        }
+        return r;
     }
 
     // call.direct(fn, args...): binds the callee parameters and runs its body in a fresh frame.
@@ -13100,6 +13159,15 @@ private:
             const unsigned sh = unsigned(*y & uint64_t(w - 1));
             if (op == "bit.shl") return puti(*x << sh);
             return puti(trunc_to(*x, w) >> sh);  // logical: zeros enter the w-bit pattern, also when T is signed
+        }
+        if (op == "bit.sar" && a.size() == 2) {  // Phase 4.4.5: arithmetic: copies of bit w-1 enter, also when T is unsigned
+            auto x = I(0), y = I(1);
+            if (!x || !y) return false;
+            const int w = bits ? bits : 64;
+            const unsigned sh = unsigned(*y & uint64_t(w - 1));
+            const uint64_t t = trunc_to(*x, w);
+            const uint64_t sx = w == 64 || ((t >> (w - 1)) & 1u) == 0 ? t : t | (~uint64_t(0) << w);
+            return puti(uint64_t(int64_t(sx) >> sh));
         }
         if (op.starts_with("cmp.") && a.size() == 2) {
             std::string t = type_of(F, a[0]);
@@ -13335,9 +13403,9 @@ private:
         if (op == "ffma" && a.size() == 3) {
             auto x = val(F, a[0]), y = val(F, a[1]), z = val(F, a[2]);
             if (!x || !y || !z) return false;
-            if (!vec) return put(IVal{IVal::F64, dbits(std::fma(bitsd(x->u), bitsd(y->u), bitsd(z->u))), {}, -1});
+            if (!vec) return put(IVal{IVal::F64, dbits(ffma_d(bitsd(x->u), bitsd(y->u), bitsd(z->u))), {}, -1});
             IVal r{IVal::Vec, 0, {}, -1};
-            for (int l = 0; l < 4; ++l) r.v[size_t(l)] = dbits(std::fma(bitsd(x->v[size_t(l)]), bitsd(y->v[size_t(l)]), bitsd(z->v[size_t(l)])));
+            for (int l = 0; l < 4; ++l) r.v[size_t(l)] = dbits(ffma_d(bitsd(x->v[size_t(l)]), bitsd(y->v[size_t(l)]), bitsd(z->v[size_t(l)])));
             return put(r);
         }
         if (op == "splat" && a.size() == 1) {
@@ -13480,6 +13548,63 @@ private:
         return bad(std::format("operation '{}' is outside the interpreted Phase 2.2 subset", op));
     }
 };
+
+// Phase 4.4.5: the reference host runs cap.parallel_for for real. T = parallel_threads(count, threads, 4) partitions
+// [b_k, e_k) (jot_ir.hpp, the runtimes' rule with a fixed 4-thread host), in k order, each the worker's IR on the caller's
+// In bytes and the shared Out bytes; the result is the wrapping sum of the T worker results. A worker that writes an Out
+// byte outside its own elements [b_k, e_k) or whose IR fails is a model fault (the IR side of the run fails with it). A call
+// with count > 64, or one whose workers need more than 200 000 interpreter steps, keeps the deterministic mix (and leaves
+// Out untouched), so a corpus run stays fast; both sides of a differential run take the same branch.
+inline void attach_parallel_model(CapHost& h, const UnitModel& M) {
+    if (M.parallel_workers.empty()) return;
+    h.parallel_model = [&M](const std::array<uint64_t, abi::kCapArgsMax>& w,
+                            std::array<CapBuf, abi::kCapArgsMax>& b) -> std::optional<CapHost::ParallelRun> {
+        constexpr uint64_t kMaxCount = 64, kMaxSteps = 200'000;
+        const uint64_t count = w[1];
+        if (count == 0 || count > kMaxCount || w[0] >= M.parallel_workers.size()) return std::nullopt;
+        const UnitModel::Fn* fn = M.find_fn(M.parallel_workers[size_t(w[0])]);
+        if (fn == nullptr || fn->params.size() != 5 || !fn->params[2].region || !fn->params[3].region) return std::nullopt;
+        const Param &pi = fn->params[2], &po = fn->params[3];
+        const auto ni = tcb_detail::parse_uint(pi.size_expr), no = tcb_detail::parse_uint(po.size_expr);
+        if (!ni || !no || pi.elem_bytes == 0 || po.elem_bytes == 0 || *ni > (1u << 20) || *no > (1u << 20)) return std::nullopt;
+        const uint64_t ib = *ni * pi.elem_bytes, ob = *no * po.elem_bytes;
+        if (b[3].bytes == nullptr || b[4].bytes == nullptr || b[3].bytes->size() < ib || b[4].bytes->size() < ob) {
+            return CapHost::ParallelRun{~uint64_t(0), "cap.buffer_bounds", {}};
+        }
+        std::vector<RegionBuf> regs(2);
+        regs[0] = RegionBuf{pi.name, std::vector<uint8_t>(b[3].bytes->begin(), b[3].bytes->begin() + ptrdiff_t(ib)), pi.elem_bytes, false, pi.elem};
+        regs[1] = RegionBuf{po.name, std::vector<uint8_t>(b[4].bytes->begin(), b[4].bytes->begin() + ptrdiff_t(ob)), po.elem_bytes, true, po.elem};
+        const uint64_t T = parallel_threads(count, w[2], 4);
+        uint64_t sum = 0, steps = 0;
+        const auto fault = [&](std::string why) { return CapHost::ParallelRun{~uint64_t(0), "cap.parallel_fault", std::move(why)}; };
+        for (uint64_t k = 0; k < T; ++k) {
+            const uint64_t lo = parallel_bound(count, k, T), hi = parallel_bound(count, k + 1, T);
+            regs.resize(2);  // the previous partition's local.buf regions
+            const std::vector<uint8_t> before = regs[1].bytes;
+            IrInterp I(M, regs);
+            I.step_limit = kMaxSteps - steps;
+            const std::vector<IVal> args{IVal{IVal::Int, lo, {}, -1}, IVal{IVal::Int, hi, {}, -1}, IVal{IVal::Region, 0, {}, 0},
+                                         IVal{IVal::Region, 0, {}, 1}, IVal{IVal::Int, w[5], {}, -1}};
+            const auto r = I.run_fn(*fn, args);
+            steps += I.steps;
+            if (!r) {
+                if (I.budget_hit) return std::nullopt;
+                return fault(std::format("cap.parallel_for worker '{}' on [{}, {}): {}", fn->name, lo, hi, I.err));
+            }
+            const uint64_t es = po.elem_bytes;
+            for (size_t i = 0; i < before.size(); ++i) {
+                if (before[i] != regs[1].bytes[i] && (i < lo * es || i >= hi * es)) {
+                    return fault(std::format("parallel.race_write: cap.parallel_for worker '{}' on [{}, {}) wrote byte {} of {}, outside its "
+                                             "elements",
+                                             fn->name, lo, hi, i, po.name));
+                }
+            }
+            sum += r->u;
+        }
+        std::copy(regs[1].bytes.begin(), regs[1].bytes.end(), b[4].bytes->begin());
+        return CapHost::ParallelRun{sum, nullptr, {}};
+    };
+}
 
 // =====================================================================================
 // Concrete x86-64 emulator of the TCB listing (the decoded subset the Phase 2.2 lowering emits)
@@ -14502,10 +14627,10 @@ private:
                 const Y& a = y[size_t(x.vvvv)];
                 Y d = y[size_t(x.reg)];
                 if (x.W) {
-                    for (int q = 0; q < (sc ? 1 : lanes); ++q) d[size_t(q)] = dbits(std::fma(bitsd(a[size_t(q)]), bitsd(b[size_t(q)]), bitsd(d[size_t(q)])));
+                    for (int q = 0; q < (sc ? 1 : lanes); ++q) d[size_t(q)] = dbits(ffma_d(bitsd(a[size_t(q)]), bitsd(b[size_t(q)]), bitsd(d[size_t(q)])));
                 } else {
                     for (int q = 0; q < (sc ? 1 : lanes); ++q) {
-                        for (int h = 0; h < (sc ? 1 : 2); ++h) d[size_t(q)] = set32(d[size_t(q)], h, std::fma(f32(a[size_t(q)], h), f32(b[size_t(q)], h), f32(d[size_t(q)], h)));
+                        for (int h = 0; h < (sc ? 1 : 2); ++h) d[size_t(q)] = set32(d[size_t(q)], h, ffma_f(f32(a[size_t(q)], h), f32(b[size_t(q)], h), f32(d[size_t(q)], h)));
                     }
                 }
                 put(x.reg, d, sc ? false : L);
@@ -14946,6 +15071,7 @@ inline void differential(const UnitModel& M, std::span<const XInst> X0, TierRepo
             std::optional<CapHost> host_ir, host_mc;
             if (p24) {
                 CapHost h(g.next(), M.ir_caps, kCapOpLast);
+                p22::attach_parallel_model(h, M);  // Phase 4.4.5
                 if (M.n_polls && rep % 3 != 0) h.trip_after = rep % 3 == 1 ? g.below(8) : g.below(512);
                 if (M.n_polls && h.trip_after == UINT64_MAX && std::ranges::any_of(roles.budget, [](bool b) { return b; })) {
                     h.trip_after = 1u << 10;  // a huge step budget: the watchdog ends the run (both sides alike)
@@ -16890,11 +17016,12 @@ private:
             putb(S.mul_const(*x, k1 ? *k1 : *k0));
             return;
         }
-        if ((op == "bit.shl" || op == "bit.shr") && int_bits(T)) {
+        if ((op == "bit.shl" || op == "bit.shr" || op == "bit.sar") && int_bits(T)) {
             auto x = B(0);
             auto k = a.size() == 2 ? parse_lit(a[1]) : std::nullopt;
             if (!x || !k || *k >= 64) return put(typed_fresh(d.lhs, T));
             if (op == "bit.shl") putb(S.shl(*x, size_t(*k)));
+            else if (op == "bit.sar") putb(S.ashr(extend(S.extract(*x, 0, size_t(int_bits(T))), true), size_t(*k)));  // Phase 4.4.5
             else putb(S.lshr(extend(S.extract(*x, 0, size_t(int_bits(T))), false), size_t(*k)));  // logical: the w-bit pattern, also when signed
             return;
         }
@@ -18257,6 +18384,7 @@ inline HostedRun run_both(const UnitModel& M, std::span<const XInst> A, const In
 inline std::optional<CapHost> corpus_host(const UnitModel& M, Rng& g, int rep) {
     if (!M.phase24()) return std::nullopt;
     CapHost h(g.next(), M.ir_caps, kCapOpLast);
+    p22::attach_parallel_model(h, M);  // Phase 4.4.5
     if (M.n_polls && rep % 3 != 0) h.trip_after = g.below(512);
     if (rep % 9 == 8) h.max_ops = g.below(4);
     if (rep % 11 == 10) h.max_bytes = g.below(24);
@@ -21009,6 +21137,7 @@ inline void tier3(const UnitModel& M, std::span<const XInst> X0, TierReport& R) 
                 for (uint8_t& b : r.bytes) b = uint8_t(g.next());
             }
             CapHost h(g.next(), M.ir_caps, kCapOpLast);
+            p22::attach_parallel_model(h, M);  // Phase 4.4.5
             h.trip_after = trip;
             const p23::MRun mr = p23::run_machine(M, A, in, g, 4'000'000, &h);
             ++runs;

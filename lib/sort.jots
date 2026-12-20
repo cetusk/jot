@@ -70,6 +70,36 @@
   }
   wave.return(N)
 }
+@fn sort_u64_asc_n(A:region_mut<u64,N>, N:u64, count:u64) -> u64 {
+  proof.stack_bound(256)
+  %b0:bool = cmp.lt(count, N)
+  %c:u64 = select.scalar(%b0, count, N)
+  %t1:u64 = bit.shr(%c, 1)
+  wave.while iter(%i2 = %t1) -> (%o3) {
+    proof.terminates(max_steps = N)
+    %b4:bool = cmp.gt(%i2, 0)
+    wave.cond(%b4)
+    %t5:u64 = isub(%i2, 1)
+    %r6:u64 = call.direct(sort_sift_u64, A, N, %t5, %c)
+    wave.yield(%t5)
+  }
+  wave.while iter(%i7 = %c) -> (%o8) {
+    proof.terminates(max_steps = N)
+    %t9:u64 = isub(%i7, 1)
+    %b10:bool = cmp.gt(%i7, 1)
+    %b11:bool = cmp.lt(%t9, N)
+    %t12:bool = bit.and(%b10, %b11)
+    wave.cond(%t12)
+    proof.bounds(%t9 < N)
+    %l13:u64 = load.scalar<u64>(A, 0)
+    %l14:u64 = load.scalar<u64>(A, %t9)
+    store.scalar(A, 0, %l14)
+    store.scalar(A, %t9, %l13)
+    %r15:u64 = call.direct(sort_sift_u64, A, N, 0, %t9)
+    wave.yield(%t9)
+  }
+  wave.return(%c)
+}
 @fn sort_sift_f64(A:region_mut<f64,N>, N:u64, root:u64, end:u64) -> u64 {
   proof.stack_bound(128)
   %b1:bool = cmp.lt(end, N)
@@ -169,6 +199,36 @@
     wave.yield(%t9)
   }
   wave.return(N)
+}
+@fn sort_f64_asc_n(A:region_mut<f64,N>, N:u64, count:u64) -> u64 {
+  proof.stack_bound(256)
+  %b0:bool = cmp.lt(count, N)
+  %c:u64 = select.scalar(%b0, count, N)
+  %t1:u64 = bit.shr(%c, 1)
+  wave.while iter(%i2 = %t1) -> (%o3) {
+    proof.terminates(max_steps = N)
+    %b4:bool = cmp.gt(%i2, 0)
+    wave.cond(%b4)
+    %t5:u64 = isub(%i2, 1)
+    %r6:u64 = call.direct(sort_sift_f64, A, N, %t5, %c)
+    wave.yield(%t5)
+  }
+  wave.while iter(%i7 = %c) -> (%o8) {
+    proof.terminates(max_steps = N)
+    %t9:u64 = isub(%i7, 1)
+    %b10:bool = cmp.gt(%i7, 1)
+    %b11:bool = cmp.lt(%t9, N)
+    %t12:bool = bit.and(%b10, %b11)
+    wave.cond(%t12)
+    proof.bounds(%t9 < N)
+    %l13:f64 = load.scalar<f64>(A, 0)
+    %l14:f64 = load.scalar<f64>(A, %t9)
+    store.scalar(A, 0, %l14)
+    store.scalar(A, %t9, %l13)
+    %r15:u64 = call.direct(sort_sift_f64, A, N, 0, %t9)
+    wave.yield(%t9)
+  }
+  wave.return(%c)
 }
 @fn bsearch_u64(A:region<u64,N>, N:u64, key:u64) -> u64 {
   proof.stack_bound(64)

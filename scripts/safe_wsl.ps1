@@ -5,8 +5,8 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-if ($TimeoutSec -lt 1 -or $TimeoutSec -gt 900) {
-    throw "TimeoutSec must be between 1 and 900 (got $TimeoutSec)."
+if ($TimeoutSec -lt 1 -or $TimeoutSec -gt 3600) {
+    throw "TimeoutSec must be between 1 and 3600 (got $TimeoutSec)."
 }
 
 function Convert-ToWslPath([string]$winPath) {

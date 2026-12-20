@@ -8,7 +8,7 @@ $failed = $false
 
 Write-Host "=== [hygiene 1/3] Git working tree & zero-bloat check ==="
 $gitStatus = & git -C $RepoRoot status --short
-$badFiles = @($gitStatus | Where-Object { $_ -match '(^.. bin/|obj$|\.exe$|\.dll$|\.so$|\.ptx$|\.pdb$|\.ilk$)' })
+$badFiles = @($gitStatus | Where-Object { $_ -match '(^.. bin/|\.jot-cache/|\.obj$|\.o$|\.a$|\.lib$|\.exe$|\.dll$|\.so$|\.ptx$|\.pdb$|\.ilk$)' })
 if ($badFiles.Count -gt 0) {
     Write-Host "[FAIL] Build artifacts detected in git status:" -ForegroundColor Red
     $badFiles | ForEach-Object { Write-Host "  $_" -ForegroundColor Red }
@@ -42,7 +42,9 @@ if ($CheckColab) {
     Write-Host "=== [hygiene 3/3] Colab session check (jot-* sessions) ==="
     $prevEap = $ErrorActionPreference
     $ErrorActionPreference = "Continue"
-    $colabOut = & wsl timeout --signal=TERM --kill-after=3 15 /home/keiichi/.local/bin/colab ls 2>&1
+    # $env:JOT_COLAB_BIN: the colab CLI inside WSL (default /home/keiichi/.local/bin/colab)
+    $colabBin = if ($env:JOT_COLAB_BIN) { $env:JOT_COLAB_BIN } else { '/home/keiichi/.local/bin/colab' }
+    $colabOut = & wsl timeout --signal=TERM --kill-after=3 15 $colabBin ls 2>&1
     $ErrorActionPreference = $prevEap
     $colabText = ($colabOut | Out-String)
     if ($colabText -match 'jot-(cpu|gpu)') {

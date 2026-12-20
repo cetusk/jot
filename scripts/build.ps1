@@ -7,9 +7,36 @@
 $ErrorActionPreference = 'Stop'
 
 $Root   = Split-Path -Parent $PSScriptRoot
-$Msvc   = 'C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Tools\MSVC\14.38.33130'
-$SdkVer = '10.0.22621.0'
 $Sdk    = 'C:\Program Files (x86)\Windows Kits\10'
+
+# MSVC discovery: vswhere.exe first (any VS 2019+/Build Tools install with the x64 C++ tools),
+# then the historical hard-coded VS 2022 Community 14.38 path.
+$Msvc = $null
+$Vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+if (Test-Path $Vswhere) {
+    $VsRoot = & $Vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath 2>$null |
+              Select-Object -First 1
+    if ($VsRoot) {
+        $VerFile = Join-Path $VsRoot 'VC\Auxiliary\Build\Microsoft.VCToolsVersion.default.txt'
+        if (Test-Path $VerFile) {
+            $Cand = Join-Path $VsRoot ("VC\Tools\MSVC\" + (Get-Content $VerFile -TotalCount 1).Trim())
+            if (Test-Path (Join-Path $Cand 'bin\Hostx64\x64\cl.exe')) { $Msvc = $Cand }
+        }
+    }
+}
+if (-not $Msvc) { $Msvc = 'C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Tools\MSVC\14.38.33130' }
+
+# Windows SDK: 10.0.22621.0 when installed, else the newest version with um headers and x64 libs.
+$SdkVer = '10.0.22621.0'
+$SdkInc = Join-Path $Sdk 'Include'
+if ((-not (Test-Path (Join-Path $SdkInc "$SdkVer\um"))) -and (Test-Path $SdkInc)) {
+    $Found = Get-ChildItem $SdkInc -Directory -ErrorAction SilentlyContinue |
+             Where-Object { $_.Name -match '^10\.' -and
+                            (Test-Path (Join-Path $_.FullName 'um')) -and
+                            (Test-Path (Join-Path $Sdk ("Lib\" + $_.Name + "\um\x64"))) } |
+             Sort-Object { [version]$_.Name } -Descending | Select-Object -First 1
+    if ($Found) { $SdkVer = $Found.Name }
+}
 $Cl     = Join-Path $Msvc 'bin\Hostx64\x64\cl.exe'
 
 foreach ($p in @($Cl, (Join-Path $Sdk "Include\$SdkVer\um"), (Join-Path $Sdk "Lib\$SdkVer\um\x64"))) {

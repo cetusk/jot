@@ -49,6 +49,7 @@
 #include <cstdint>
 #include <initializer_list>
 #include <iterator>
+#include <optional>
 #include <span>
 #include <string_view>
 #include <type_traits>
@@ -109,6 +110,10 @@ struct ExeConfig {
     uint32_t ro_const_pool = 0;
     std::vector<ParallelRow> parallel{};   // Phase 4.4B: kParallelTable (worker id order)
     uint32_t ro_parallel = 0;              // its .rodata offset
+    // Phase 4.4.5A: assemble the Phase 4.4B dispatcher byte for byte (the DISPATCH_EXT_* blobs stage1/*.jots embeds, see
+    // stage1_ext_config): a failed cap.net_tcp_connect wait then leaves through `fail` without closing its new socket.
+    // Phase 4.4.5B regenerates the Stage 1 blobs and drops this switch.
+    bool stage1_blob_compat = false;
 };
 
 // Read-only constants of the dispatcher (placed in .rodata / .rdata by the emitter).
@@ -199,9 +204,11 @@ static_assert(std::is_standard_layout_v<ExtState> && sizeof(ExtState) % 8 == 0);
 struct Layout {
     uint32_t state_at = kStateAt, tokens_at = kTokensAt, ext_at = 0, bytes = 0;
 };
-inline constexpr Layout exe_layout(Os os, bool ext) noexcept {
+// `wide` (Phase 4.4.5): a parameter index >= 7 lives in the KernelCtxExt tail (ctx + 320 + 8k), so CapRuntimeState moves past
+// it exactly as in an extended image; a non-extended unit with <= 7 parameters keeps the 320-byte layout byte for byte.
+inline constexpr Layout exe_layout(Os os, bool ext, bool wide = false) noexcept {
     Layout L;
-    L.state_at = ext ? uint32_t(sizeof(abi::KernelCtxExt)) : kStateAt;
+    L.state_at = ext || wide ? uint32_t(sizeof(abi::KernelCtxExt)) : kStateAt;
     L.tokens_at = L.state_at + uint32_t(sizeof(CapRuntimeState));
     const uint32_t end = L.tokens_at + (os == Os::Windows ? kTokenStoreBytes : 0u);
     L.ext_at = ext ? (end + 63u) & ~63u : 0u;
@@ -210,8 +217,22 @@ inline constexpr Layout exe_layout(Os os, bool ext) noexcept {
 }
 static_assert(sizeof(abi::KernelCtxExt) % 64 == 0 && exe_layout(Os::Linux, false).bytes == data_bytes(Os::Linux) &&
               exe_layout(Os::Windows, false).bytes == data_bytes(Os::Windows));
-inline uint32_t data_bytes(Os os, const ExeConfig& cfg) noexcept { return exe_layout(os, cfg.ext_ops != 0).bytes; }
-inline uint32_t state_at(const ExeConfig& cfg) noexcept { return exe_layout(Os::Linux, cfg.ext_ops != 0).state_at; }
+// Phase 4.4.5: the unit binds a KernelCtx argument >= 7 (arg[7..11] at ctx + 320 .. 352, abi::ctx_arg_offset)
+inline bool wide_args(const ExeConfig& cfg) noexcept {
+    for (const RegionProvision& r : cfg.regions) {
+        if (r.arg >= abi::kKernelCtxCoreArgs) return true;
+    }
+    for (const ScalarProvision& s : cfg.scalars) {
+        if (s.arg >= abi::kKernelCtxCoreArgs) return true;
+    }
+    for (const int8_t a : {cfg.rcx_arg, cfg.rdx_arg, cfg.r8_arg}) {
+        if (a >= int8_t(abi::kKernelCtxCoreArgs)) return true;
+    }
+    return false;
+}
+inline Layout exe_layout(Os os, const ExeConfig& cfg) noexcept { return exe_layout(os, cfg.ext_ops != 0, wide_args(cfg)); }
+inline uint32_t data_bytes(Os os, const ExeConfig& cfg) noexcept { return exe_layout(os, cfg).bytes; }
+inline uint32_t state_at(const ExeConfig& cfg) noexcept { return exe_layout(Os::Linux, cfg).state_at; }
 // The layout the emitters below address (set for the duration of one build_text / emit_dispatch).
 inline thread_local Layout t_layout = exe_layout(Os::Linux, false);
 struct LayoutScope {
@@ -262,6 +283,7 @@ inline ExeConfig stage1_ext_config() {
     c.uses_cap_gate = true;
     for (uint32_t op = kCapOpExtMin; op <= kCapOpLast; ++op) c.ext_ops |= uint64_t(1) << op;
     c.ro_parallel = kStage1ParallelRo;
+    c.stage1_blob_compat = true;
     return c;
 }
 inline bool uses_parallel(const ExeConfig& cfg) noexcept { return ((cfg.ext_ops >> kOpParallelFor) & 1u) != 0; }
@@ -562,7 +584,7 @@ inline M st(size_t field, int index = -1, int scale = 8) { return M{rbx, int32_t
 inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_label = kNoLabel) {
     static constexpr Reg kSaved[8] = {rbx, rbp, rsi, rdi, r12, r13, r14, r15};
     const bool ext = cfg.ext_ops != 0;
-    const Layout L = exe_layout(os, ext);
+    const Layout L = exe_layout(os, cfg);
     const LayoutScope scope(L);
     // Phase 4.4A: the extended frame adds cap_args[4..5] (kX0, kX1) and six local qwords
     const int32_t kFrame = ext ? 136 : 72;
@@ -1083,9 +1105,11 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
             a.mov(rax, rsi);
             a.jmp(leave);
         };
-        // rax = 1 when socket rbp is ready for `events` within min(ms, 60000) ms, 0 on timeout; fails out on error.
-        // Windows: `events` 1 waits for readability, 4 for a finished connect (writable; an exception fails).
-        const auto wait_sock = [&](Reg ms, int events) {
+        // rax = 1 when socket rbp is ready for `events` within min(ms, 60000) ms, 0 on timeout; leaves through `on_error`
+        // (default: fail) on an error. Windows: `events` 1 waits for readability, 4 for a finished connect (writable; an
+        // exception fails).
+        const auto wait_sock = [&](Reg ms, int events, std::optional<Asm::Label> on_error = std::nullopt) {
+            const Asm::Label err = on_error.value_or(fail);
             a.mov(rax, ms);
             a.imm(rcx, 60000);
             a.alu(Alu::Cmp, rax, rcx);
@@ -1118,13 +1142,13 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
                 ws2(kWs2Select);
                 a.normalize_rax(ScalarTy::I32);
                 a.test(rax, rax);
-                a.jcc(CC::S, fail);
+                a.jcc(CC::S, err);
                 if (events != 1) {
                     const Asm::Label done = a.label();
                     a.jcc(CC::E, done);
                     a.load32(rax, ex(offsetof(ExtState, fde)));
                     a.test32(rax, rax);
-                    a.jcc(CC::NE, fail);
+                    a.jcc(CC::NE, err);
                     a.load32(rax, ex(offsetof(ExtState, fdw)));
                     a.bind(done);
                 }
@@ -1142,14 +1166,14 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
                 a.alu(Alu::Cmp, rax, -4);
                 a.jcc(CC::E, again);
                 a.test(rax, rax);
-                a.jcc(CC::S, fail);
+                a.jcc(CC::S, err);
                 if (events != 1) {
                     const Asm::Label done = a.label();
                     a.jcc(CC::E, done);
                     a.load(rax, ex(offsetof(ExtState, pfd)));
                     a.shr(rax, 48);
                     a.test_imm(rax, 0x18);  // POLLERR | POLLHUP
-                    a.jcc(CC::NE, fail);
+                    a.jcc(CC::NE, err);
                     a.imm(rax, 1);
                     a.bind(done);
                 }
@@ -2099,7 +2123,7 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
                 a.load_teb_last_error(rax);
                 a.alu(Alu::Cmp, rax, 10035);  // WSAEWOULDBLOCK
                 a.jcc(CC::NE, sock_close_fail);
-                wait_sock(r14, 4);
+                wait_sock(r14, 4, cfg.stage1_blob_compat ? std::optional<Asm::Label>{} : std::optional<Asm::Label>{sock_close_fail});
                 a.test(rax, rax);
                 a.jcc(CC::E, sock_close_fail);
                 a.bind(connected);
@@ -2128,7 +2152,7 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
                 a.jcc(CC::E, connected);
                 a.alu(Alu::Cmp, rax, -115);  // EINPROGRESS
                 a.jcc(CC::NE, sock_close_fail);
-                wait_sock(r14, 4);
+                wait_sock(r14, 4, cfg.stage1_blob_compat ? std::optional<Asm::Label>{} : std::optional<Asm::Label>{sock_close_fail});
                 a.test(rax, rax);
                 a.jcc(CC::E, sock_close_fail);
                 a.store_imm(ex(offsetof(ExtState, tmp)), 0);
@@ -2964,7 +2988,7 @@ inline void emit_args_windows(Asm& a, Asm::Label no_memory) {
 
 inline void emit_start(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body) {
     const bool win = os == Os::Windows;
-    const LayoutScope scope(exe_layout(os, cfg.ext_ops != 0));
+    const LayoutScope scope(exe_layout(os, cfg));
     const Asm::Label no_memory = a.label();
     const auto exit_with_rax = [&] {  // status = eax (Windows) | al (Linux)
         if (win) {
@@ -3031,7 +3055,7 @@ inline void emit_start(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body) {
             a.test(rax, rax);
             a.jcc(CC::NE, no_memory);
         }
-        a.store(M{rbx, kArgAt + 8 * int32_t(R.arg)}, r13);
+        a.store(M{rbx, abi::ctx_arg_offset(R.arg)}, r13);
         a.imm(rcx, R.bytes);
         a.imm(rdx, 1);                // writable
         for (const M& m : {M{rbx, kBoundsAt + 24 * int32_t(r)}, st(offsetof(CapRuntimeState, shadow) + 24 * r)}) {
@@ -3042,7 +3066,7 @@ inline void emit_start(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body) {
     }
     for (const ScalarProvision& s : cfg.scalars) {
         a.imm(rax, s.value);
-        a.store(M{rbx, kArgAt + 8 * int32_t(s.arg)}, rax);
+        a.store(M{rbx, abi::ctx_arg_offset(s.arg)}, rax);
     }
     a.imm(rax, cfg.regions.size());
     a.store32(M{rbx, kCountAt}, rax);
@@ -3059,7 +3083,7 @@ inline void emit_start(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body) {
     }
 
     const auto bind_reg = [&](Reg r, int8_t arg) {
-        if (arg >= 0) a.load(r, M{rbx, kArgAt + 8 * int32_t(arg)});
+        if (arg >= 0) a.load(r, M{rbx, abi::ctx_arg_offset(size_t(arg))});
         else a.imm(r, 0);
     };
     bind_reg(rcx, cfg.rcx_arg);

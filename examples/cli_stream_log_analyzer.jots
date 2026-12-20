@@ -161,6 +161,16 @@
   store.scalar(St, 11, %z)
   wave.return(%z)
 }
+@fn lg_optlike(Path:region_mut<u8,4096>, k:u64) -> u64 {
+  proof.stack_bound(128)
+  %oplen:u64 = cap.args_copy(k, Path, 4096)
+  %opc0:u64 = call.direct(strconv_peek, Path, 4096, 0)
+  %opempty:bool = cmp.eq(%oplen, 0)
+  %opdash:bool = cmp.eq(%opc0, 45)
+  %opbad:bool = bit.or(%opempty, %opdash)
+  %opr:u64 = select.scalar(%opbad, 1, 0)
+  wave.return(%opr)
+}
 @unit cli_stream_log_analyzer
 @axiom spec(Path:region_mut<u8,4096>, Chunk:region_mut<u8,4096>, Line:region_mut<u8,8192>, R:region_mut<u64,2>, T:region_mut<u64,1>, St:region_mut<u64,16>, Out:region_mut<u8,2048>) -> u64 {
   fp.mode(strict_ieee, ftz_daz=off)
@@ -200,7 +210,7 @@
   req proof.borrow(T, exclusive)
   req proof.borrow(St, exclusive)
   req proof.borrow(Out, exclusive)
-  ensures argc < 2 => stderr == USAGE and result == 1
+  ensures argc < 2, or argv[0] / argv[1] empty or starting with '-' (--help, -5) => stderr == USAGE and result == 1
   ensures cap.fs_stat(argv[0]) != 0 or kind != file or cap.fs_open(argv[0], READ) == u64_max => stderr == E_STAT and result == 2
   ensures cap.arena_create(4096, 64 MiB) == u64_max => stderr == E_ALLOC and result == 4
   ensures every '\n'-terminated line of argv[0] (read in 4 KiB chunks, at most 8192 bytes a line) is classified: valid JSON (json_validate) with a numeric "latency_ms" member (pushed to a DynArena of f64), valid JSON without it, invalid JSON, or too long
@@ -229,7 +239,18 @@
   %z:u64 = const.u64(0)
   %none:u64 = const.u64(18446744073709551615)
   %argc:u64 = cap.args_count()
-  %two:bool = cmp.ge(%argc, 2)
+  %argok:bool = cmp.ge(%argc, 2)
+  wave.if (%argok) -> (%optarg:u64) {
+    %opt_a:u64 = call.direct(lg_optlike, Path, 0)
+    %opt_b:u64 = call.direct(lg_optlike, Path, 1)
+    %opt_ab:u64 = bit.or(%opt_a, %opt_b)
+    wave.yield(%opt_ab)
+  }
+  wave.else {
+    %opt_n:u64 = const.u64(1)
+    wave.yield(%opt_n)
+  }
+  %two:bool = cmp.eq(%optarg, 0)
   wave.if (%two) -> (%res:u64) {
     %plen:u64 = cap.args_copy(0, Path, 4096)
     %pm1:u64 = isub(%plen, 1)

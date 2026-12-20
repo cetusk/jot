@@ -25,6 +25,7 @@
 #include "jot_realtime.hpp"
 
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cstdint>
 #include <cstdlib>
@@ -34,6 +35,7 @@
 #include <initializer_list>
 #include <map>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -532,6 +534,15 @@ struct CudaArg {
     }
 };
 
+// Phase 4.4.5: byte size of a PTX region element type (nullopt: unknown -- the launch is refused rather than guessed).
+inline std::optional<uint64_t> ptx_elem_bytes(std::string_view e) {
+    if (e == "f64" || e == "u64" || e == "i64") return 8;
+    if (e == "f32" || e == "u32" || e == "i32") return 4;
+    if (e == "f16" || e == "bf16" || e == "u16" || e == "i16") return 2;
+    if (e == "u8" || e == "i8" || e == "bool") return 1;
+    return std::nullopt;
+}
+
 // ---- a module loaded from certified PTX only -------------------------------------------------------------------------
 class CudaKernel {
 public:
@@ -617,6 +628,11 @@ public:
             }
         }
         if (args.size() != cert_.param_count) return std::unexpected(std::format("cuda.bad_args: {} arguments for {} parameters", args.size(), cert_.param_count));
+        // Phase 4.4.5: a kernel loaded without its certified launch contract (the 3-argument load_verified_ptx) cannot have its
+        // argument kinds, proof.size bounds or region extents checked: it launches only when it has no parameter at all.
+        if (params_.empty() && cert_.param_count != 0) {
+            return std::unexpected("cuda.refused_contract: kernel loaded without its certified launch contract (use load_verified_ptx(PtxBuildResult))");
+        }
         if (!params_.empty()) {
             for (size_t i = 0; i < args.size(); ++i) {
                 using PK = PtxParamInfo::Kind;
@@ -647,8 +663,11 @@ public:
                 const PtxParamInfo& p = params_[i];
                 if (!p.is_region() || args[i].bytes == UINT64_MAX) continue;
                 const auto n = ptx_eval_count(p.count, vals);
-                const uint64_t esz = p.elem == "f64" || p.elem == "u64" || p.elem == "i64" ? 8 : 4;
-                if (!n || *n > args[i].bytes / esz) {
+                const auto esz = ptx_elem_bytes(p.elem);  // Phase 4.4.5: the exact element size (1 / 2 / 4 / 8 B)
+                if (!esz) {
+                    return std::unexpected(std::format("cuda.bad_args: region {} has element type '{}' of no known size", p.name, p.elem));
+                }
+                if (!n || *n > args[i].bytes / *esz) {
                     return std::unexpected(std::format("cuda.region_too_small: {} needs {} x {} ({} elements), the buffer has {} B", p.name, p.count, p.elem,
                                                        n ? std::to_string(*n) : std::string("?"), args[i].bytes));
                 }
@@ -749,14 +768,31 @@ public:
         if (!ms) return ms;
         std::memcpy(static_cast<void*>(&tb_->write_slot()), pinned_.data(), sizeof(T));
         tb_->publish();
-        ++published_;
+        published_.fetch_add(1, std::memory_order_release);
         return *ms;
     }
 
     // Reader thread (wait-free).
     bool acquire_latest() noexcept { return tb_->acquire_latest(); }
     const T& read_slot() const noexcept { return tb_->read_slot(); }
-    uint64_t published() const noexcept { return published_; }
+    // Phase 4.4.5: atomic, so a reader thread may poll the count while the producer steps
+    uint64_t published() const noexcept { return published_.load(std::memory_order_acquire); }
+
+    GpuRtBridge(GpuRtBridge&& o) noexcept
+        : tb_(std::move(o.tb_)), stream_(std::move(o.stream_)), start_(std::move(o.start_)), stop_(std::move(o.stop_)),
+          frame_(std::move(o.frame_)), pinned_(std::move(o.pinned_)), published_(o.published_.load(std::memory_order_relaxed)) {}
+    GpuRtBridge& operator=(GpuRtBridge&& o) noexcept {
+        if (this != &o) {
+            tb_ = std::move(o.tb_);
+            stream_ = std::move(o.stream_);
+            start_ = std::move(o.start_);
+            stop_ = std::move(o.stop_);
+            frame_ = std::move(o.frame_);
+            pinned_ = std::move(o.pinned_);
+            published_.store(o.published_.load(std::memory_order_relaxed), std::memory_order_relaxed);
+        }
+        return *this;
+    }
 
 private:
     GpuRtBridge() = default;
@@ -765,7 +801,7 @@ private:
     CudaEvent start_, stop_;
     CudaBuffer<unsigned char> frame_;
     CudaPinned<unsigned char> pinned_;
-    uint64_t published_ = 0;
+    std::atomic<uint64_t> published_{0};
 };
 
 }  // namespace jot

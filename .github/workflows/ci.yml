@@ -1,0 +1,62 @@
+# Phase 4.4.5: dual-OS gate -- Stage 0 builds with zero warnings (GCC 13 -Wall -Wextra -Werror, MSVC /W4 /WX),
+# the adversarial suites pass, and the self-hosted Stage 1 compiler reaches its fixed point.
+# The long --review sweep (~1 h on Windows) is run locally before a release, not on every push.
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux-gcc13:
+    name: Ubuntu 24.04 / GCC 13
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y g++-13
+          g++-13 --version
+      - name: Build (0 warnings, -Werror)
+        run: CXX=g++-13 bash scripts/build_linux.sh
+      - name: Adversarial suites
+        run: ./bin/jot_tests
+      - name: Stage 1 fixed point
+        run: bash scripts/bootstrap_stage1.sh
+      - name: Clean tree
+        run: |
+          rm -rf bin .jot-cache
+          test -z "$(git status --porcelain)" || { git status --short; exit 1; }
+
+  windows-msvc:
+    name: Windows / MSVC
+    runs-on: windows-2022
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build (0 warnings, /W4 /WX; MSVC found by vswhere)
+        shell: pwsh
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build.ps1
+      - name: Adversarial suites
+        shell: pwsh
+        run: .\bin\jot_tests.exe
+      - name: Stage 1 fixed point
+        shell: pwsh
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts\bootstrap_stage1.ps1
+      - name: Clean tree
+        shell: pwsh
+        run: |
+          Remove-Item -Recurse -Force bin, .jot-cache -ErrorAction SilentlyContinue
+          $s = git status --porcelain
+          if ($s) { git status --short; exit 1 }

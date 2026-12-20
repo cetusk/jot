@@ -204,7 +204,7 @@
     %ok2:bool = cmp.eq(%st, 0)
     %ok3:bool = bit.and(%ok0, %ok1)
     %ok:bool = bit.and(%ok3, %ok2)
-    %r:u64 = select.scalar(%ok, %val, dflt)
+    %r:u64 = select.scalar(%ok, %val, %none)
     wave.yield(%r)
   }
   wave.else {
@@ -215,7 +215,7 @@
 @unit cli_parallel_mc
 @axiom spec(Arg:region_mut<u8,64>, Par:region_mut<u64,4>, Part:region_mut<f64,4096>, R:region_mut<u64,2>, Out:region_mut<u8,1024>) -> u64 {
   fp.mode(strict_ieee, ftz_daz=off)
-  axiom.grounding(dim: Arg -> Par -> Part -> Out, map: parallel_mc(samples, threads), oracle: spec(Arg,Par,Part,R,Out) == 0)
+  axiom.grounding(dim: Arg -> Par -> Part -> Out, map: parallel_mc(samples, threads), oracle: spec(Arg,Par,Part,R,Out) == 1)
   req region.disjoint(Arg, Par)
   req region.disjoint(Arg, Part)
   req region.disjoint(Arg, R)
@@ -236,7 +236,7 @@
   req proof.borrow(Part, exclusive)
   req proof.borrow(R, exclusive)
   req proof.borrow(Out, exclusive)
-  ensures samples == (argc >= 1 ? parse_u64(argv[0]) : 1000000), threads == (argc >= 2 ? parse_u64(argv[1]) : 0); a missing or non-decimal argument takes its default, samples is clamped to 2^36; samples == 0 => stdout == USAGE and result == 1
+  ensures samples == (argc >= 1 ? parse_u64(argv[0]) : 1000000), threads == (argc >= 2 ? parse_u64(argv[1]) : 0); a missing argument takes its default, samples is clamped to 2^36 and threads to 32; samples == 0, a non-decimal argument (--help, abc, -5, empty) or more than 2 arguments => stderr == USAGE and result == 1
   ensures hits == count(i < samples with u(2i)^2 + u(2i+1)^2 < 1) (u = splitmix64 of seed + k * golden gamma, 53-bit), inside == count(Mandelbrot grid points, G = clamp(samples / 1000, 16, 8192), that stay bounded for 256 steps), gauss == sum over 4096 fixed chunks (in order) of the midpoint exp(-x^2) sums on [0, 2]
   ensures every value is independent of threads: cap.parallel_for partitions [0, count) into disjoint ranges and sums integer results; floating partial sums land in Part[chunk] and are added in chunk order
   ensures stdout == pi_estimate, mandelbrot_area, gauss_integral, digest, samples, threads, elapsed_ms; result == 0, 2 when a cap.parallel_for fails, 4 when stdout is short
@@ -260,12 +260,20 @@
   %none:u64 = const.u64(18446744073709551615)
   %argc:u64 = cap.args_count()
   %ns0:u64 = call.direct(pmc_arg_u64, Arg, R, 0, %argc, 1000000)
-  %th:u64 = call.direct(pmc_arg_u64, Arg, R, 1, %argc, 0)
+  %th0:u64 = call.direct(pmc_arg_u64, Arg, R, 1, %argc, 0)
+  %thhi:bool = cmp.gt(%th0, 32)
+  %th:u64 = select.scalar(%thhi, 32, %th0)
   %nlo:bool = cmp.eq(%ns0, 0)
   %ns1:u64 = select.scalar(%nlo, 1, %ns0)
   %nhi:bool = cmp.gt(%ns1, 68719476736)
   %ns:u64 = select.scalar(%nhi, 68719476736, %ns1)
-  %nz:bool = cmp.ne(%ns0, 0)
+  %nz0:bool = cmp.ne(%ns0, 0)
+  %nsok:bool = cmp.ne(%ns0, %none)
+  %thok:bool = cmp.ne(%th0, %none)
+  %few:bool = cmp.le(%argc, 2)
+  %nz1:bool = bit.and(%nz0, %nsok)
+  %nz2:bool = bit.and(%thok, %few)
+  %nz:bool = bit.and(%nz1, %nz2)
   wave.if (%nz) -> (%res:u64) {
     %S:local_mut<u64, 1> = local.buf<u64, 1>()
     %s0:u64 = const.u64(5040919227412468211)
@@ -383,7 +391,7 @@
   }
   wave.else {
     %wu:u64 = call.direct(pmc_put_text, Out, 1024, 0, 0, 79)
-    %su:u64 = cap.stdio_write(Out, %wu)
+    %su:u64 = cap.stderr_write(Out, %wu)
     %c1:u64 = const.u64(1)
     wave.yield(%c1)
   }

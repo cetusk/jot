@@ -2978,16 +2978,31 @@ int cmd_run(const std::vector<std::string>& args, bool json, const CacheOptions&
             }
             bits = t == "f64" ? std::bit_cast<uint64_t>(d) : uint64_t(std::bit_cast<uint32_t>(float(d)));
         } else if (t == "bool") {
+            // Phase 4.4.5: exactly true / false / 1 / 0 (anything else was silently false)
+            if (v != "true" && v != "false" && v != "1" && v != "0") {
+                return fail_json(1, "arguments", std::format("--set {}={}: bool expects true, false, 1 or 0", name, v));
+            }
             bits = v == "true" || v == "1";
-        } else if (!v.empty() && v[0] == '-') {
-            if (t.starts_with("u")) return fail_json(1, "arguments", std::format("--set {}={}: {} is unsigned", name, v, t));
-            auto m = tcb_detail::parse_uint(std::string_view(v).substr(1));
-            if (!m || *m > (uint64_t(1) << 63)) return fail_json(1, "arguments", std::format("--set {}={}: not an integer", name, v));
-            bits = uint64_t(0) - *m;  // two's complement of the magnitude (INT64_MIN included)
         } else {
-            auto m = v == "u64_max" ? std::optional<uint64_t>(UINT64_MAX) : tcb_detail::parse_uint(v);
+            // Phase 4.4.5: the value must fit the declared integer width (u8..u64 / i8..i64), all 20 u64 digits accepted
+            const bool sgn = t.starts_with("i");
+            unsigned width = 64;
+            if ((t.starts_with("u") || sgn) && t.size() > 1 && std::all_of(t.begin() + 1, t.end(), [](char ch) { return ch >= '0' && ch <= '9'; })) {
+                width = unsigned(std::stoul(t.substr(1)));
+                if (width != 8 && width != 16 && width != 32 && width != 64) width = 64;
+            }
+            const uint64_t umax = width == 64 ? UINT64_MAX : (uint64_t(1) << width) - 1;
+            const uint64_t smag = uint64_t(1) << (width - 1);  // |min| of the signed type; max is smag - 1
+            const bool neg = !v.empty() && v[0] == '-';
+            if (neg && !sgn) return fail_json(1, "arguments", std::format("--set {}={}: {} is unsigned", name, v, t));
+            const std::string_view digits = neg ? std::string_view(v).substr(1) : std::string_view(v);
+            const bool plain = !digits.empty() && std::all_of(digits.begin(), digits.end(), [](char ch) { return ch >= '0' && ch <= '9'; });
+            auto m = v == "u64_max" ? std::optional<uint64_t>(UINT64_MAX) : plain ? tcb_detail::parse_u64_literal(digits) : std::nullopt;
             if (!m) return fail_json(1, "arguments", std::format("--set {}={}: not an integer", name, v));
-            bits = *m;
+            if (neg ? *m > smag : *m > (sgn ? smag - 1 : umax)) {
+                return fail_json(1, "arguments", std::format("--set {}={}: out of range for {}", name, v, t));
+            }
+            bits = neg ? uint64_t(0) - *m : *m;  // two's complement of the magnitude (the type's minimum included)
         }
         sval[size_t(i)] = bits;
         sset[size_t(i)] = true;
@@ -3061,9 +3076,23 @@ int cmd_run(const std::vector<std::string>& args, bool json, const CacheOptions&
     if (max_alloc_mb) pol.max_alloc_bytes = *max_alloc_mb ? (*max_alloc_mb << 20) : UINT64_MAX;
     for (const auto& [slot, f] : ffis) pol.ffi_table[size_t(slot)] = f;
     if (!stdin_file.empty()) {
+        // Phase 4.4.5: a regular file of at most 64 MiB (no FIFO / device / directory that blocks or never ends), read
+        // completely (a read error is reported, never a silently truncated stdin)
+        constexpr uintmax_t kStdinFileMax = uintmax_t(64) << 20;
+        std::error_code fec;
+        if (!std::filesystem::is_regular_file(stdin_file, fec) || fec) {
+            return fail_json(1, "--stdin-file", std::format("'{}' is not a regular file", stdin_file));
+        }
+        const uintmax_t fsz = std::filesystem::file_size(stdin_file, fec);
+        if (fec || fsz > kStdinFileMax) {
+            return fail_json(1, "--stdin-file", std::format("'{}' exceeds the 64 MiB limit or has no size", stdin_file));
+        }
         std::ifstream sf(stdin_file, std::ios::binary);
         if (!sf) return fail_json(1, "--stdin-file", std::format("cannot read '{}'", stdin_file));
         pol.stdin_data.assign(std::istreambuf_iterator<char>(sf), std::istreambuf_iterator<char>());
+        if (sf.bad() || pol.stdin_data.size() > kStdinFileMax) {
+            return fail_json(1, "--stdin-file", std::format("read error on '{}'", stdin_file));
+        }
     }
     WatchdogConfig wc;
     wc.deadline_ms = timeout_ms;

@@ -745,7 +745,12 @@
   %fin:bool = cmp.lt(%abits, %infb)
   %lim:f64 = const.f64(1.8446744073709552e+19)
   %big:bool = cmp.ge(%a, %lim)
-  %sci:bool = bit.and(%fin, %big)
+  %tiny:f64 = const.f64(0.0001)
+  %small:bool = cmp.lt(%a, %tiny)
+  %nz:bool = cmp.ne(%abits, 0)
+  %sub:bool = bit.and(%small, %nz)
+  %far:bool = bit.or(%big, %sub)
+  %sci:bool = bit.and(%fin, %far)
   wave.if (%sci) -> (%r:u64) {
     %rs:u64 = call.direct(strconv_fmt_f64_sci, D, M, at, x, digits)
     wave.yield(%rs)
