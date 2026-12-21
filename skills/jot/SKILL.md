@@ -104,7 +104,7 @@ Top-level directives appear in canonical order: `@import` → `@module` → `@un
   Access fields and array elements via `struct.load_field`, `struct.store_field`, `struct.load_elem`, `struct.store_elem` (nested paths supported; dynamic indices require `proof.bounds`).
 - **Static byte tables & local stack buffers**:
   - `@const bytes Msg = utf8("hello\n")` with `const.len(Msg)` / bounds-safe `const.load<T>(Msg, %i)`.
-  - `%buf:local_mut<u64,N> = local.buf<u64,N>()` requires `abi.spill_frame(auto, ...)` and frame `<= 4096 B` (call graph `<= 16384 B`); local pointers cannot escape to external regions or return values.
+  - `%buf:local_mut<u64,N> = local.buf<u64,N>()` requires `abi.spill_frame(auto, ...)` and frame `<= 4096 B` (call graph `<= 16384 B`); local pointers cannot escape to external regions or return values. A `local.buf` (or a slice handed down to an `@fn`) may be a `cap.*` buffer when its length is a constant inside it.
 - **Cross-function `@fn` inlining (Stage 0 & Stage 1)**:
   - Leaf pure `@fn` helpers (`<= 24` statements, `<= 8` scalar/region args, single exit, no `cap.*`/`local.buf`/`wave.while`/`wave.switch`/SIMD args/parallel worker) inline automatically at `call.direct` sites up to 32 sites and 512 caller statements (including materialized integer literals) while preserving all `FunctionSpan` definitions for TCB verification.
 - **Capabilities & hard real-time (`@cap.grant(...)`)**:

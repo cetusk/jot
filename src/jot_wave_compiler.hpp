@@ -7841,7 +7841,9 @@ struct CompiledUnit {
     uint32_t watchdog_polls = 0;         // cap.watchdog_poll() statements of the unit / module
 };
 
-inline std::expected<CompiledUnit, std::string> compile_wave_unit(const UnitIR& ir0) {
+// pass_ctx (jot verify --only): call.direct passes &KernelCtx in r10 although no @fn of `ir0` needs it, as in the module `ir0` was
+// taken from.
+inline std::expected<CompiledUnit, std::string> compile_wave_unit(const UnitIR& ir0, bool pass_ctx = false) {
     try {
         // Phase 4.5 §2: small leaf @fn call.direct sites -> their renamed bodies (jot_inline.hpp; the hybrid verifier's unit
         // model applies the same deterministic rewrite). Every @fn body is still emitted: the FunctionSpan layout is unchanged.
@@ -7919,6 +7921,9 @@ inline std::expected<CompiledUnit, std::string> compile_wave_unit(const UnitIR& 
             if ((E.abi.decl_gprs & (1u << x64::R10)) == 0) {
                 wave::fail("@fn helpers with const.load receive &KernelCtx in r10: declare r10 in abi.reg_graph");
             }
+            for (auto& p : progs) p->hidden_ctx = true;
+        }
+        if (pass_ctx && E.abi.ctx_reg >= 0 && (E.abi.decl_gprs & (1u << x64::R10)) != 0) {
             for (auto& p : progs) p->hidden_ctx = true;
         }
         std::vector<std::unique_ptr<wave::Lowerer>> lows;

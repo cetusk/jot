@@ -370,7 +370,9 @@ certifier, the register allocator and the cost model see nothing new, and the re
 
   The dispatcher partitions `[0, count)` into `T = min(threads == 0 ? min(hw, 32) : min(threads, 32), count)` ranges
   `b_k = count·k / T`, runs the worker on Windows threads or `clone` + futex threads, joins them all and returns the wrapping
-  sum (`u64` max on failure).
+  sum (`u64` max on failure). Phase 4.6R: when a pool thread cannot be created, the workers the same call did start are stopped
+  and released (exit flag, wake-up, wait for the thread, its event and handle or its stack) before the call fails; the pool is what
+  it was, and a later call tries again.
 
 ### Floating point and vectors
 
@@ -471,6 +473,7 @@ refuses every other one with error 6.
 | 61465 | Certifier: bit 0 the function writes `r12` with something other than its context register, bit 1 it calls |
 | 120799, 120800, 120832 | Phase 4.4: `EXTW` the operations 9–38 the unit uses (bit per recipe); `PSC` the region operands of the operation being read (index, then type at + 8); `PARW` the number of workers, then 3 words each: function, `In` bytes, `Out` bytes |
 | 121088, 121121 | `GAT`: one bit per function that reaches the gate (itself or through its callees); offset of `kParallelTable` in `.rodata` |
+| 121122, 121124, 121125, 121128 | Phase 4.6R, `cap.*` buffers in `local.buf` areas: `LUS` the unit has a `local.buf`, `LXB` a constant length is too long, `LWN` the stack window, `LBB` bytes of the `local.buf`s of the current function (4) |
 | 96000–96063 | Phase 4.5B, the `@fn` inliner (`prepare` wipes 96000–104447): 96000–96002 pending expansion (callee, epoch, result symbol + 1), 96003 expansions, 96004/96005 undo log length / logging on, 96006/96007 expansions and statements of the caller, 96008–96018 the `@fn` pass 2 is reading (function, statements, flags, returns, start + 1, start of the last statement, returned symbol + 1, structural parameters, `proof.stack_bound`s, `bit.and` values), 96020 arguments, 96028–96031 `--only`: length + 1 of the name, spelling, span and result of the match, 96032 `bit.and` values (32) |
 | 96064, 96256 | Undo log of the names a replay binds (96 pairs: symbol, old binding); one row of 4 words per function (0: the `@wave`): `text \| length << 20 \| eligible << 32 \| loop << 33 \| void << 34 \| never << 35 \| structural << 40 \| emitted statements << 48`, `returned symbol + 1 \| statements << 16`, the symbols of parameters 0–3 and 4–7 (16 bits each) |
 | 104448, 104480 | `--only`: the name (32 words); instructions of each span (2048 words, from the certifier) |
@@ -556,6 +559,13 @@ per operation, handles that carry a generation, arenas between two guard pages. 
 `--net-loopback-only`, `--env-allow`, `--max-parallel-threads`) is a feature of `jot build`; its code is only assembled for an
 image that has one, so the blobs do not contain it.
 
+**Phase 4.6R: `cap.*` buffers in `local.buf` areas.** The dispatchers accept a buffer in one region or, for a unit that uses
+`local.buf`, between the `rsp` of the function that called the gate and the return address of the entry function, at most the
+certified worst-case stack `<S>` below it. `plan_rodata` puts that number in the high half of the scalar count (`LWN`,
+`local_window`), `START_*` turns it into `CapRuntimeState::stack_hi` / `stack_min`; 0 leaves the window empty: a unit without
+`local.buf`, or one that names a `local.buf` with a constant length above its size (`LXB`). That a buffer ends inside its own
+`local.buf` is a bounds proof, so it is Stage 0's job like the others.
+
 An `elf-exe` is a static PIE: `ET_DYN` at base 0 without interpreter and relocations, `.bss` at 2 MiB. The 48 bytes at the end of
 `.rodata` (`PT_DYNAMIC`: `DF_BIND_NOW`, `DF_1_NOW | DF_1_PIE`) are for tools only. The one absolute address, the slot of the gate, is
 written by `_start`: it fills a copy of the page of the slot, makes it read-execute and moves it over the page (`mremap`), so no
@@ -564,7 +574,7 @@ in the read-only block (`& 2015`) say whether there is a gate. A `pe-exe` has it
 makes it read-only once it is bound), nothing of `.data` in the file, and `NO_SEH`.
 
 A `*_FIX` row is `position | symbol << 16 | offset << 32`; the symbols are 0 read-only block, 1 data, 2 import address table,
-3 entry function, 4 `kParallelTable`. Read-only block: `ExeConst` at 0, region count at 32, scalar count at 40, rows `(KernelCtx offset, bytes or
+3 entry function, 4 `kParallelTable`. Read-only block: `ExeConst` at 0, region count at 32, scalar count at 40 (le32; at 44 the bytes of the stack window), rows `(KernelCtx offset, bytes or
 value)` at 48 and 176, zero words at 304, the constant pool at 320.
 
 ## The certifier: `JOT-S1-CERT/1`

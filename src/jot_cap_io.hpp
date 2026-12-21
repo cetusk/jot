@@ -22,8 +22,9 @@
 //      the (unit-writable) KernelCtx still equal the host's own copy               -> cap.bad_context
 //   2. op_id in 1..8 and required_cap_bit(op_id) in effective_caps = granted & allowed -> cap.permission_denied
 //   3. io_ops < max_io_ops (else the watchdog, if any, trips QuotaExceeded)         -> cap.quota_exceeded
-//   4. every (ptr, len) lies inside ONE live region argument; output buffers inside a writable one
-//                                                                                    -> cap.buffer_bounds
+//   4. every (ptr, len) lies inside ONE live region argument; output buffers inside a writable one. Phase 4.6R: for a unit
+//      that uses local.buf also inside the verified frames on the stack, [stack_lo, stack_hi): from the rsp of the function
+//      that called the gate up to, not including, the unit's own return address     -> cap.buffer_bounds
 //   5. io_bytes + len <= max_io_bytes before the transfer                           -> cap.quota_exceeded
 //   6. fs paths: SandboxFs (jot_cap_fs.hpp): no absolute / drive / UNC / '..' / NUL / device names, walked component by
 //      component from the open root, no symbolic links or reparse points; data operations open regular files only
@@ -403,6 +404,11 @@ struct CapContext {
     const abi::KernelCtx* ctx = nullptr;       // the one KernelCtx this context serves
     std::array<abi::KernelCtx::RegionBound, abi::kKernelCtxMaxRegions> regions{};  // host copy (authoritative)
     uint32_t region_count = 0;
+    // Phase 4.6R: the stack window of cap.* buffers in local.buf areas. stack_bytes: the certified worst-case stack of the unit
+    // when it uses local.buf, else 0 (no window). stack_hi: the address of the unit's return address while it runs, else 0.
+    // stack_lo: set by the dispatcher on every call, clamped to [stack_hi - stack_bytes, stack_hi].
+    uint32_t stack_bytes = 0;
+    uint64_t stack_hi = 0, stack_lo = 0;
     size_t stdin_pos = 0;
     std::unique_ptr<CapResources> res;  // Phase 4.4: created by the first fd / arena / socket operation
     // Phase 4.4B: the unit's verified parallel worker table (worker id -> entry address, region extents), set by the
@@ -467,8 +473,8 @@ inline uint64_t fail(CapContext& c, const char* code) noexcept {
     return kCapFailure;
 }
 
-// [ptr, ptr + len) lies inside one live region argument (and a writable one when `write`). len == 0 touches
-// nothing and is always in bounds.
+// [ptr, ptr + len) lies inside one live region argument (and a writable one when `write`), or inside the stack window of a
+// unit that uses local.buf (always writable). len == 0 touches nothing and is always in bounds.
 inline bool in_bounds(const CapContext& c, uint64_t ptr, uint64_t len, bool write) noexcept {
     if (len == 0) return true;
     if (ptr > std::numeric_limits<uint64_t>::max() - len) return false;
@@ -478,7 +484,15 @@ inline bool in_bounds(const CapContext& c, uint64_t ptr, uint64_t len, bool writ
         if (n == 0 || lo > std::numeric_limits<uint64_t>::max() - n) continue;
         if (ptr >= lo && ptr + len <= lo + n && (!write || r.writable)) return true;
     }
-    return false;
+    return c.stack_bytes != 0 && ptr >= c.stack_lo && ptr + len <= c.stack_hi;
+}
+
+// The stack window of one capability call: `caller_rsp` is the rsp of the verified function that called __jot_cap_gate (above
+// the gate's and the dispatcher's frames and return addresses), 0 when unknown: the window is then empty.
+inline void open_stack_window(CapContext& c, uint64_t caller_rsp) noexcept {
+    c.stack_lo = c.stack_hi;
+    if (c.stack_bytes == 0 || c.stack_hi <= c.stack_bytes || caller_rsp == 0) return;
+    c.stack_lo = std::clamp(caller_rsp, c.stack_hi - c.stack_bytes, c.stack_hi);
 }
 
 inline bool regions_intact(const CapContext& c, const abi::KernelCtx& k) noexcept {
@@ -530,7 +544,7 @@ inline bool file_write(OsFd::Raw h, const uint8_t* from, uint64_t len, uint64_t&
 
 inline uint64_t dispatch44(CapContext& c, uint32_t op_id, const std::array<uint64_t, abi::kCapArgsMax>& a) noexcept;
 
-inline uint64_t dispatch(uint32_t op_id, abi::KernelCtx* ctx) noexcept {
+inline uint64_t dispatch(uint32_t op_id, abi::KernelCtx* ctx, uint64_t caller_rsp = 0) noexcept {
     // ---- 1. this thread's live supervised context, unmodified bounds -------------------------
     const Active a = active();
     if (ctx == nullptr || a.cap == nullptr || ctx != a.ctx) {
@@ -542,6 +556,7 @@ inline uint64_t dispatch(uint32_t op_id, abi::KernelCtx* ctx) noexcept {
         return fail(c, "cap.bad_context");
     }
     if (a.in_ffi) return fail(c, "cap.reentrant");
+    open_stack_window(c, caller_rsp);
     const CapPolicy& P = *c.policy;
     // ---- 2. permission -------------------------------------------------------------------------
     const uint32_t need = required_cap_bit(op_id);
@@ -1379,19 +1394,21 @@ inline uint64_t dispatch44(CapContext& c, uint32_t op_id, const std::array<uint6
 // =====================================================================================
 #ifdef _WIN32
 // Win64 ABI natively: ecx = op_id, rdx = ctx, 32 B home space provided by the gate's `sub rsp, 40`.
-extern "C" inline uint64_t jot_cap_dispatch(uint32_t op_id, jot::abi::KernelCtx* ctx) noexcept {
-    return jot::cap_detail::dispatch(op_id, ctx);
+// Phase 4.6R: above this function's return address lie the gate's 40 bytes and the gate's return address, then the caller's rsp.
+extern "C" __declspec(noinline) inline uint64_t jot_cap_dispatch(uint32_t op_id, jot::abi::KernelCtx* ctx) noexcept {
+    return jot::cap_detail::dispatch(op_id, ctx, uint64_t(reinterpret_cast<uintptr_t>(_AddressOfReturnAddress())) + 8 + 40 + 8);
 }
 #else
 // Plain System V function: never compiled as ms_abi. `used` forces its emission in every translation unit
 // (the asm thunk below references it by name; COMDAT keeps one copy).
-extern "C" __attribute__((used)) inline uint64_t jot_cap_dispatch_impl(uint32_t op_id, jot::abi::KernelCtx* ctx) noexcept {
-    return jot::cap_detail::dispatch(op_id, ctx);
+extern "C" __attribute__((used)) inline uint64_t jot_cap_dispatch_impl(uint32_t op_id, jot::abi::KernelCtx* ctx, uint64_t caller_rsp) noexcept {
+    return jot::cap_detail::dispatch(op_id, ctx, caller_rsp);
 }
 // Win64 -> SysV entry thunk (called by `call qword ptr [rip + 6]` in __jot_cap_gate with rsp % 16 == 8):
 //   ecx = op_id, rdx = ctx  ->  edi = op_id, rsi = ctx. System V treats rsi, rdi and xmm6..xmm15 as volatile,
 //   Win64 as non-volatile: they are saved here (rbx, rbp, r12..r15 are callee-saved in both ABIs).
 //   push rdi; push rsi (rsp % 16 == 8); sub 168 (rsp % 16 == 0: movaps slots and the SysV call are aligned).
+//   Phase 4.6R: rdx = the rsp of the gate's caller = rsp + 184 + our return address, the gate's 40 bytes and return address.
 extern "C" void jot_cap_dispatch_win64_thunk();
 asm(R"(
     .pushsection .text.jot_cap_dispatch_win64_thunk,"axG",@progbits,jot_cap_dispatch_win64_thunk,comdat
@@ -1415,6 +1432,7 @@ jot_cap_dispatch_win64_thunk:
     movaps %xmm15, 144(%rsp)
     mov %ecx, %edi
     mov %rdx, %rsi
+    lea 240(%rsp), %rdx
     call jot_cap_dispatch_impl@PLT
     movaps 0(%rsp), %xmm6
     movaps 16(%rsp), %xmm7

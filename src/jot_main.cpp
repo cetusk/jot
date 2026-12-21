@@ -562,6 +562,7 @@ struct Pipeline {
     std::vector<wave::FnStats> fns;
     uint32_t call_depth = 0, call_stack_bytes = 0;
     size_t skipped_fns = 0;  // --only: @fn bodies out of reach, checked by verify_ir alone
+    bool focused = false;    // --only <@fn>: `ir` is the target and its callees behind a stub entry
     VerificationCertificate cert;
     size_t provenance_matched = 0;
     size_t mnemonic_agree = 0;
@@ -734,61 +735,122 @@ const DecodedInst* listing_at(const std::vector<DecodedInst>& listing, size_t pc
     return it != listing.end() && it->offset == pc ? &*it : nullptr;
 }
 
-// Phase 4.6: `ir` without the @fn bodies that neither the entry nor `only` reaches (any mention of a function name counts as
-// a use). std::nullopt: nothing to leave out, or leaving it out would change the code of the functions that stay (a
-// capability call or a const.load anywhere in a helper gives every helper the hidden KernelCtx argument).
-std::optional<UnitIR> reachable_module(const UnitIR& ir, const std::string& only) {
-    std::map<std::string, size_t> fns;
-    for (size_t i = 0; i < ir.directives.size(); ++i) {
-        if (ir.directives[i].name == "fn") fns.emplace(tcb_detail::fn_directive_name(ir.directives[i]), i);
+// Phase 4.6: the functions of a module that some of its bodies need (any mention of a function name counts as a use).
+class ModuleScope {
+public:
+    explicit ModuleScope(const UnitIR& ir) : ir_(ir) {
+        for (size_t i = 0; i < ir.directives.size(); ++i) {
+            if (ir.directives[i].name == "fn") fns_.emplace(tcb_detail::fn_directive_name(ir.directives[i]), i);
+        }
     }
-    std::set<size_t> keep;
-    std::vector<size_t> todo;
-    const auto reach = [&](const std::string& name) {
-        if (const auto it = fns.find(name); it != fns.end() && keep.insert(it->second).second) todo.push_back(it->second);
-    };
-    const auto scan = [&](const std::string& text, const auto& use) {
+    // `name` (when it is an @fn) and everything it reaches
+    void reach(const std::string& name) {
+        const auto it = fns_.find(name);
+        if (it == fns_.end() || !keep_.insert(it->second).second) return;
+        walk(ir_.directives[it->second].body, [&](const std::string& h) { scan(h); });
+    }
+    // everything the entry reaches
+    void reach_entry() {
+        for (const Directive& D : ir_.directives) {
+            if (D.name == "fn") continue;
+            scan(D.header);
+            walk(D.body, [&](const std::string& h) { scan(h); });
+        }
+    }
+    bool is_fn(const std::string& name) const { return fns_.contains(name); }
+    size_t skipped() const { return fns_.size() - keep_.size(); }
+    // The hidden KernelCtx argument of the helpers (a capability call or a const.load in any of them) is needed only by a
+    // function that is left out: a module without it would compile the others differently.
+    bool drops_ctx() const {
+        bool kept = false, dropped = false;
+        for (const auto& [name, i] : fns_) {
+            walk(ir_.directives[i].body, [&](const std::string& h) {
+                if (h.find("cap.") != std::string::npos || h.find("const.load") != std::string::npos) (keep_.contains(i) ? kept : dropped) = true;
+            });
+        }
+        return dropped && !kept;
+    }
+    UnitIR module() const {
+        UnitIR out;
+        for (size_t i = 0; i < ir_.directives.size(); ++i) {
+            if (ir_.directives[i].name != "fn" || keep_.contains(i)) out.directives.push_back(ir_.directives[i]);
+        }
+        return out;
+    }
+
+private:
+    template <class F>
+    static void walk(const std::vector<Stmt>& body, const F& f) {
+        for (const Stmt& s : body) {
+            f(s.head);
+            walk(s.body, f);
+        }
+    }
+    void scan(const std::string& text) {
         for (size_t i = 0; i < text.size();) {
             size_t e = i;
             while (e < text.size() && (std::isalnum(static_cast<unsigned char>(text[e])) || text[e] == '_')) ++e;
-            if (e > i) use(text.substr(i, e - i));
+            // %name, .name and @name are an SSA value, an operation or field and a directive, never a function
+            if (e > i && (i == 0 || (text[i - 1] != '%' && text[i - 1] != '.' && text[i - 1] != '@'))) reach(text.substr(i, e - i));
             i = std::max(e, i + 1);
         }
+    }
+
+    const UnitIR& ir_;
+    std::map<std::string, size_t> fns_;
+    std::set<size_t> keep_;
+};
+
+// Phase 4.6R: an entry body that calls nothing, under the unit's own @axiom, @topology and @silicon: one loop, one store when
+// the unit has a region_mut (the TCB wants to see it written) and a constant result. std::nullopt: no region_mut element it can
+// store to.
+std::optional<std::vector<Stmt>> stub_entry(const IrContract& c) {
+    const auto zero = [](ScalarTy t) -> std::string {
+        return std::format("const.{}({})", scalar_name(t), t == ScalarTy::Bool ? "false" : scalar_is_float(t) ? "0.0" : "0");
     };
-    const auto walk = [&](const auto& self, const std::vector<Stmt>& body, const auto& f) -> void {
-        for (const Stmt& s : body) {
-            f(s.head);
-            self(self, s.body, f);
+    std::vector<Stmt> body;
+    Stmt loop{"wave.for %jot_i = 0 to 1 step 1 unroll(1)", true, {}, 0};
+    loop.body.push_back(Stmt{"proof.terminates(steps = 1)", false, {}, 0});
+    loop.body.push_back(Stmt{"proof.affine_bounds(%jot_i < 1)", false, {}, 0});
+    if (c.has_mut_region) {
+        std::string store;
+        const auto with = [&](ScalarTy t, std::string text) {
+            body.push_back(Stmt{std::format("%jot_v:{} = {}", scalar_name(t), zero(t)), false, {}, 0});
+            store = std::move(text);
+        };
+        for (const auto& p : c.params) {
+            if (!store.empty()) break;
+            if (!p.is_mut || p.is_index) continue;
+            if (const auto t = parse_scalar(p.elem_type)) {
+                with(*t, std::format("store.scalar({}, %jot_i, %jot_v)", p.name));
+            } else if (const StructDecl* d = c.types.find_struct(p.elem_type)) {
+                for (const StructField& f : d->fields) {
+                    if (const auto ft = parse_scalar(f.type_name)) {
+                        with(*ft, std::format("struct.store_field({}, %jot_i, {}, %jot_v)", p.name, f.name));
+                        break;
+                    }
+                }
+            }
         }
-    };
-    reach(only);
-    for (const Directive& D : ir.directives) {
-        if (D.name == "fn") continue;
-        scan(D.header, reach);
-        walk(walk, D.body, [&](const std::string& h) { scan(h, reach); });
+        if (store.empty()) return std::nullopt;
+        loop.body.push_back(Stmt{std::move(store), false, {}, 0});
     }
-    while (!todo.empty()) {
-        const Directive& D = ir.directives[todo.back()];
-        todo.pop_back();
-        walk(walk, D.body, [&](const std::string& h) { scan(h, reach); });
+    body.push_back(std::move(loop));
+    if (c.ret_type != "void") {
+        const auto t = parse_scalar(c.ret_type);
+        if (!t) return std::nullopt;
+        body.push_back(Stmt{std::format("%jot_r:{} = {}", c.ret_type, zero(*t)), false, {}, 0});
+        body.push_back(Stmt{"wave.return(%jot_r)", false, {}, 0});
     }
-    if (keep.size() == fns.size()) return std::nullopt;
-    bool kept = false, dropped = false;
-    for (const auto& [name, i] : fns) {
-        walk(walk, ir.directives[i].body, [&](const std::string& h) {
-            if (h.find("cap.") != std::string::npos || h.find("const.load") != std::string::npos) (keep.contains(i) ? kept : dropped) = true;
-        });
-    }
-    if (dropped && !kept) return std::nullopt;
-    UnitIR out;
-    for (size_t i = 0; i < ir.directives.size(); ++i) {
-        if (ir.directives[i].name != "fn" || keep.contains(i)) out.directives.push_back(ir.directives[i]);
-    }
-    return out;
+    return body;
 }
 
+std::expected<Pipeline, std::string> finish_pipeline(Pipeline P, const std::filesystem::path& path, bool pass_ctx);
+std::optional<Pipeline> focused_pipeline(const Pipeline& whole, const std::filesystem::path& path, const std::string& target);
+
 // `only` (jot verify --only): the function under test. The .jotb tamper trials are skipped and, once the whole IR passed
-// verify_ir, only the functions reachable from it or from the entry are compiled and certified.
+// verify_ir, only the functions it needs are compiled and certified: an @fn and its callees (focused_pipeline), the entry and
+// everything it reaches.
 std::expected<Pipeline, std::string> run_pipeline(const std::filesystem::path& path, const std::string* only = nullptr) {
     Pipeline P;
     P.path = path.string();
@@ -852,13 +914,24 @@ std::expected<Pipeline, std::string> run_pipeline(const std::filesystem::path& p
 
     // ---- Minimal TCB: IR obligations ---------------------------------------------------
     P.irc = verify_ir(P.ir);
+    bool pass_ctx = false;
     if (P.irc.ok && only != nullptr) {
-        if (auto scoped = reachable_module(P.ir, *only)) {
-            P.skipped_fns = P.ir.directives.size() - scoped->directives.size();
-            P.ir = std::move(*scoped);
+        if (auto focused = focused_pipeline(P, path, *only)) return std::move(*focused);
+        ModuleScope scope(P.ir);
+        scope.reach(*only);
+        scope.reach_entry();
+        if (scope.skipped() != 0) {
+            pass_ctx = scope.drops_ctx();
+            P.skipped_fns = scope.skipped();
+            P.ir = scope.module();
             P.irc = verify_ir(P.ir);
         }
     }
+    return finish_pipeline(std::move(P), path, pass_ctx);
+}
+
+// The steps from a checked IR to its certificate: compile, certify, compare the provenance.
+std::expected<Pipeline, std::string> finish_pipeline(Pipeline P, const std::filesystem::path& path, bool pass_ctx) {
     if (!P.irc.ok) note_ir_diagnostics(P.ir, P.irc.diagnostics, path);
     const IrContract& c = P.irc.contract;
     if (P.irc.ok) {
@@ -884,7 +957,7 @@ std::expected<Pipeline, std::string> run_pipeline(const std::filesystem::path& p
         }
     }
     if (n_lower == 1 && n_tmpl == 0 && P.ir.find("unit")) {
-        auto cu = compile_wave_unit(P.ir);
+        auto cu = compile_wave_unit(P.ir, pass_ctx);
         if (!cu) {
             note_compile_error(P.ir, cu.error(), path);
             return std::unexpected(std::format("encoder: wave compiler: {}", cu.error()));
@@ -1552,7 +1625,8 @@ int cmd_verify(const std::filesystem::path& path, bool json, const CacheOptions&
 // =====================================================================================
 // Phase 4.5 §1.2: jot verify <file.jots> --only <name> -- focused single-function verification
 // =====================================================================================
-// The same front end, verify_ir, compiler and Minimal TCB (JOT-CERT/6) over the whole buffer, then the facts of ONE span:
+// The same front end and verify_ir over the whole unit, the same compiler and Minimal TCB (JOT-CERT/6) over the target and its
+// callees (Phase 4.6R: neither its callers nor the entry; the entry's own totals need `jot verify <file>`), then the facts of ONE span:
 // its instructions, frame, local.buf area, proof.stack_bound / call-graph bound, measured worst-case stack, static WCET and
 // the diagnostics that belong to it. The 3-tier hybrid verifier (JOT-HYBRID/8) is not run (`jot verify <file>` runs it).
 namespace only {
@@ -1704,7 +1778,87 @@ inline bool belongs(const Diagnostic& d, const std::vector<FunctionSpan>& S, siz
     }
     return true;  // @wave / @axiom / @silicon / unit-level findings belong to the entry
 }
+// What certify_unit checks from the entry down, for a target the entry does not call here: its depth and stack one call below an
+// entry, its static WCET, and that a cap.parallel_for worker reaches no gate. Everything is decoded from the certified bytes.
+// `whole` is the contract of the whole unit.
+inline bool closure_ok(const Pipeline& P, const IrContract& whole, size_t target) {
+    const std::vector<FunctionSpan>& S = P.cert.fn_spans;
+    if (target == 0 || target >= S.size() || P.cert.fn_stack_bytes.size() != S.size()) return false;
+    std::vector<std::optional<uint64_t>> depth(S.size()), local(S.size());
+    std::vector<uint8_t> busy(S.size(), 0);
+    bool ok = true, gate = false;
+    const auto visit = [&](const auto& self, size_t i) -> void {
+        if (depth[i]) return;
+        if (busy[i]) {
+            ok = false;
+            return;
+        }
+        busy[i] = 1;
+        uint64_t d = 0, l = 0;
+        gate = gate || S[i].name == kCapGateSpanName;
+        for (const DecodedInst& x : P.cert.listing) {
+            if (S[i].name == kCapGateSpanName || x.offset < S[i].offset || x.offset >= uint64_t(S[i].offset) + S[i].size || !x.mnemonic.starts_with("call")) continue;
+            size_t j = 0;
+            for (size_t q = 1; q < S.size(); ++q) {
+                if (int64_t(S[q].offset) == x.target) j = q;
+            }
+            if (j == 0) {
+                ok = false;
+                break;
+            }
+            self(self, j);
+            if (!ok) break;
+            d = std::max(d, *depth[j] + 1);
+            l = std::max(l, *local[j]);
+        }
+        depth[i] = d;
+        local[i] = l + S[i].local_bytes;
+        busy[i] = 0;
+    };
+    visit(visit, target);
+    if (!ok || !whole.has_call_graph || *depth[target] + 1 > whole.call_max_depth) return false;
+    uint64_t limit = std::min<uint64_t>(whole.call_max_stack_bytes, kCallGraphMaxStack);
+    if (*local[target] != 0) limit = std::min<uint64_t>(limit + *local[target], kCallGraphMaxStackLocal);
+    if (uint64_t(P.cert.fn_stack_bytes[target]) + 8 > limit) return false;
+    if (gate && std::ranges::any_of(whole.parallel_workers, [&](const auto& w) { return w.fn_index - 1 < whole.fns.size() && whole.fns[w.fn_index - 1].name == S[target].name; })) {
+        return false;
+    }
+    if (whole.wcet_budget != 0) {
+        const auto w = span_wcet(P.kernel.code, P.cert, target);
+        if (!w || *w > whole.wcet_budget) return false;
+    }
+    return true;
+}
 }  // namespace only
+
+// Phase 4.6R: the target @fn and its transitive callees alone, behind an entry that calls none of them (stub_entry). The result
+// counts only when the whole reduced unit is certified and the target stays within the limits the entry is held to (closure_ok);
+// otherwise std::nullopt, and the caller compiles the real entry too, so every rejection comes from the unit as written.
+std::optional<Pipeline> focused_pipeline(const Pipeline& whole, const std::filesystem::path& path, const std::string& target) {
+    ModuleScope scope(whole.ir);
+    if (!scope.is_fn(target)) return std::nullopt;
+    auto entry = stub_entry(whole.irc.contract);
+    if (!entry) return std::nullopt;
+    scope.reach(target);
+    Pipeline P = whole;
+    P.ir = scope.module();
+    P.skipped_fns = scope.skipped();
+    P.focused = true;
+    for (Directive& D : P.ir.directives) {
+        if (D.name == "wave") D.body = std::move(*entry);
+    }
+    P.irc = verify_ir(P.ir);
+    if (!P.irc.ok) return std::nullopt;
+    const std::string notes = g_source_diag;
+    auto r = finish_pipeline(std::move(P), path, scope.drops_ctx());
+    if (r && r->ok()) {
+        const std::vector<std::string> fns = only::fn_names(r->ir);
+        const auto at = std::ranges::find(fns, target);
+        if (at != fns.end() && only::closure_ok(*r, whole.irc.contract, size_t(at - fns.begin()) + 1)) return std::move(*r);
+    }
+    g_source_diag = notes;
+    return std::nullopt;
+}
 
 int cmd_verify_only(const std::filesystem::path& path, const std::string& want, bool json) {
     const auto reject = [&](const std::string& why, const std::string& target = {}) {
@@ -1724,7 +1878,7 @@ int cmd_verify_only(const std::filesystem::path& path, const std::string& want, 
         return 2;
     };
     const auto t0 = std::chrono::steady_clock::now();
-    // the target is a name of the whole module; the pipeline then drops what neither it nor the entry reaches
+    // the target is a name of the whole module; the pipeline then drops what it does not reach
     only::Target T;
     if (auto ir = load_jots_with_imports(path)) {
         if (is_gpu_native_unit(*ir)) {
@@ -1826,7 +1980,8 @@ int cmd_verify_only(const std::filesystem::path& path, const std::string& want, 
     jot_io::println("jot verify {} --only {}", path.string(), want);
     jot_io::println("  [match]       {} match: '{}' -> span {} '{}' @0x{:04x} +{} B", T.match, want, T.span, span_name, sp.offset, sp.size);
     if (P->skipped_fns != 0) {
-        jot_io::println("  [scope]       {} function(s) compiled; {} out of reach of '{}' and the entry: verify_ir only", fns.size() + 1, P->skipped_fns, span_name);
+        jot_io::println("  [scope]       {} function(s) compiled; {} out of reach of '{}'{}: verify_ir only", fns.size() + (P->focused ? 0 : 1),
+                        P->skipped_fns, span_name, P->focused || T.span == 0 ? "" : " and the entry");
     }
     jot_io::println("  [tcb.ir]      {}", P->irc.ok ? "VERIFIED" : "REJECTED");
     jot_io::println("  [tcb.x64]     {} {}  (whole buffer: {} insts, {} span(s))", kCertSchema, C.verified ? "VERIFIED" : "REJECTED", C.inst_count,
@@ -2769,6 +2924,7 @@ aot::EmitInput aot_input_x86(const Pipeline& P, bool hybrid_verified) {
     in.verified = P.ok() && hybrid_verified;
     in.uses_cap_gate = P.cert.uses_cap_gate;
     in.cap_slot_offset = P.cert.uses_cap_gate ? size_t(P.cert.cap_slot_offset) : 0;
+    in.max_stack_bytes = P.cert.call_graph_max_stack;
     for (const ParallelSlot& w : P.cert.parallel_workers) {  // Phase 4.4B: kParallelTable (0 offset: rejected by the emitter)
         const uint64_t off = w.span < P.cert.fn_spans.size() ? P.cert.fn_spans[w.span].offset : 0;
         in.parallel.push_back(aot::exe::ParallelRow{off, w.in_bytes, w.out_bytes});

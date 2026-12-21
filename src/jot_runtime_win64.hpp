@@ -134,6 +134,35 @@ jot_win64_enter:                 # rdi = fn, rsi/rdx/rcx/r8 = a0..a3, r9 = xmm0_
     .size jot_win64_enter, .-jot_win64_enter
     .popsection
 )");
+// Phase 4.6R: jot_win64_enter for a unit whose cap.* buffers may lie in its local.buf areas: *stack_hi (the 7th argument) is the
+// address of the unit's return address, the exclusive upper end of its frames.
+extern "C" uint64_t jot_win64_enter_tracked(const void* fn, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t* xmm0_bits,
+                                            uint64_t* stack_hi);
+asm(R"(
+    .pushsection .text.jot_win64_enter_tracked,"axG",@progbits,jot_win64_enter_tracked,comdat
+    .weak jot_win64_enter_tracked
+    .type jot_win64_enter_tracked, @function
+    .p2align 4
+jot_win64_enter_tracked:         # as above; 8(%rsp) = stack_hi
+    endbr64
+    mov 8(%rsp), %r10
+    push %rbx
+    mov %r9, %rbx
+    sub $32, %rsp
+    lea -8(%rsp), %r11           # where the call below puts the return address
+    mov %r11, (%r10)
+    mov %rdi, %rax
+    mov %r8, %r9
+    mov %rcx, %r8
+    mov %rsi, %rcx
+    call *%rax
+    movq %xmm0, (%rbx)
+    add $32, %rsp
+    pop %rbx
+    ret
+    .size jot_win64_enter_tracked, .-jot_win64_enter_tracked
+    .popsection
+)");
 #endif
 
 namespace jot {
@@ -359,10 +388,30 @@ inline void restore_thread_affinity(const cpu_set_t& mask) noexcept {
 // =====================================================================================
 // fn is a JOT_MS_ABI function pointer from ExecutableUnit::entry<Fn>(). Windows: the native call.
 // Linux: jot_win64_enter (above) with up to four integer / pointer register arguments.
-template <class Fn, class... Args>
-JOT_FORCEINLINE auto invoke_unit(Fn fn, Args... args) {
+// invoke_unit_tracked (Phase 4.6R) also stores the address of the unit's return address in stack_hi while the unit runs, and 0 when
+// it is back. Windows: rsp is constant between the prolog and the epilog of a function (Win64 ABI; there is no alloca here), so a
+// probe called from the same function finds its return address where the unit's will be; the store after the call rules a tail
+// call out.
 #ifdef _WIN32
-    return fn(args...);
+JOT_NOINLINE inline uint64_t own_return_slot() noexcept { return uint64_t(reinterpret_cast<uintptr_t>(_AddressOfReturnAddress())); }
+#endif
+template <bool Tracked, class Fn, class... Args>
+JOT_FORCEINLINE auto invoke_unit_impl([[maybe_unused]] uint64_t* stack_hi, Fn fn, Args... args) {
+#ifdef _WIN32
+    if constexpr (Tracked) {
+        const std::atomic_ref<uint64_t> hi(*stack_hi);
+        hi.store(own_return_slot(), std::memory_order_relaxed);
+        if constexpr (std::is_void_v<std::invoke_result_t<Fn, Args...>>) {
+            fn(args...);
+            hi.store(0, std::memory_order_relaxed);
+        } else {
+            const auto r = fn(args...);
+            hi.store(0, std::memory_order_relaxed);
+            return r;
+        }
+    } else {
+        return fn(args...);
+    }
 #else
     using R = std::invoke_result_t<Fn, Args...>;
     static_assert(sizeof...(Args) <= 4, "verified units take at most four register arguments");
@@ -379,7 +428,13 @@ JOT_FORCEINLINE auto invoke_unit(Fn fn, Args... args) {
     };
     ((a[i++] = bits(args)), ...);
     uint64_t xmm0 = 0;
-    const uint64_t rax = jot_win64_enter(reinterpret_cast<const void*>(fn), a[0], a[1], a[2], a[3], &xmm0);
+    uint64_t rax;
+    if constexpr (Tracked) {
+        rax = jot_win64_enter_tracked(reinterpret_cast<const void*>(fn), a[0], a[1], a[2], a[3], &xmm0, stack_hi);
+        *stack_hi = 0;
+    } else {
+        rax = jot_win64_enter(reinterpret_cast<const void*>(fn), a[0], a[1], a[2], a[3], &xmm0);
+    }
     if constexpr (std::is_void_v<R>) {
         (void)rax;
         return;
@@ -392,6 +447,14 @@ JOT_FORCEINLINE auto invoke_unit(Fn fn, Args... args) {
         return static_cast<R>(rax);
     }
 #endif
+}
+template <class Fn, class... Args>
+JOT_FORCEINLINE auto invoke_unit(Fn fn, Args... args) {
+    return invoke_unit_impl<false>(nullptr, fn, args...);
+}
+template <class Fn, class... Args>
+JOT_NOINLINE auto invoke_unit_tracked(uint64_t* stack_hi, Fn fn, Args... args) {
+    return invoke_unit_impl<true>(stack_hi, fn, args...);
 }
 
 // =====================================================================================
@@ -2761,8 +2824,19 @@ inline std::expected<GenericResult, std::string> wave_generic_call(const Executa
         cap->region_count = nr;
         ctx.cap_ctx = cap;
         cap->ctx = &ctx;
+        // Phase 4.6R: only a unit that uses local.buf gets a stack window (bind_unit checked the contract against the certificate)
+        bool local = contract.local_bytes != 0;
+        for (const auto& f : contract.fns) local = local || f.local_bytes != 0;
+        cap->stack_bytes = local ? unit.call_graph_max_stack() : 0u;
+        cap->stack_hi = cap->stack_lo = 0;
         active.emplace(&ctx, cap);
     }
+    const auto enter = [&](auto fn) {
+        if constexpr (Supervised) {
+            if (cap->stack_bytes != 0) return invoke_unit_tracked(&cap->stack_hi, fn, reg[0], reg[1], reg[2], r9);
+        }
+        return invoke_unit(fn, reg[0], reg[1], reg[2], r9);
+    };
     // The plan is not touched after the call: a host callback of the unit could re-enter the gate on this thread.
     const GateRet ret = P.ret;
     const ScalarTy ret_scalar = P.ret_scalar;
@@ -2770,15 +2844,15 @@ inline std::expected<GenericResult, std::string> wave_generic_call(const Executa
     GenericResult out;
     _mm_lfence();  // no speculative entry into the unit with unchecked arguments
     switch (ret) {
-        case GateRet::Void: invoke_unit(unit.entry<GenericVoidFn>(), reg[0], reg[1], reg[2], r9); break;
+        case GateRet::Void: enter(unit.entry<GenericVoidFn>()); break;
         case GateRet::F32:
-            out.xmm0_bits = uint64_t(std::bit_cast<uint32_t>(invoke_unit(unit.entry<GenericF32Fn>(), reg[0], reg[1], reg[2], r9)));
+            out.xmm0_bits = uint64_t(std::bit_cast<uint32_t>(enter(unit.entry<GenericF32Fn>())));
             break;
         case GateRet::F64:
-            out.xmm0_bits = std::bit_cast<uint64_t>(invoke_unit(unit.entry<GenericF64Fn>(), reg[0], reg[1], reg[2], r9));
+            out.xmm0_bits = std::bit_cast<uint64_t>(enter(unit.entry<GenericF64Fn>()));
             break;
         case GateRet::Gpr:
-            out.gpr_bits = normalize_gpr(invoke_unit(unit.entry<GenericGprFn>(), reg[0], reg[1], reg[2], r9), ret_scalar);
+            out.gpr_bits = normalize_gpr(enter(unit.entry<GenericGprFn>()), ret_scalar);
             break;
     }
 

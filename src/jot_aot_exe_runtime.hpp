@@ -40,7 +40,8 @@
 //   2. every region_mut parameter: align_up(bytes, 4096) zeroed read-write bytes + one inaccessible 4 KiB guard page (Linux:
 //      one below the region as well)
 //   3. KernelCtx{rodata, arg[], watchdog_flag = &zero qword, cap_ctx = &CapRuntimeState, region_bounds[], region_count}
-//      (and const_pool = the read-only copy of the unit's @const pool, if it has one) and the dispatcher's own copy of region_bounds
+//      (and const_pool = the read-only copy of the unit's @const pool, if it has one) and the dispatcher's own copy of region_bounds;
+//      for a unit that uses local.buf also its stack window (Phase 4.6R)
 //   4. the Win64 entry registers of abi.reg_graph (rcx, rdx, r8; r9 = &KernelCtx | &kRodata), call __jot_body_<unit>
 //   5. exit with the result normalized to its declared width (void: 0). A failed allocation exits with status 126.
 //
@@ -53,7 +54,8 @@
 //      allowed_ops bit (allowed_ext_ops), cap.fs_open's flags by ExeConst::granted_caps, cap.arena_* by ExeConstExt::max_alloc_bytes
 //   3. io_ops < max_io_ops
 //   4. every buffer inside ONE region (writable for buffers the OS fills), with no address wrap (an empty buffer touches
-//      nothing and is in bounds)
+//      nothing and is in bounds); for a unit that uses local.buf also inside the frames of the verified functions on the stack:
+//      from the rsp of the gate's caller up to the body's return address, at most the certified worst-case stack
 //   5. paths: 1..4096 bytes without NUL, copied into private memory before the OS sees them
 //   6. io_bytes + len <= max_io_bytes
 // Any failure returns UINT64_MAX (kCapFailure) and transfers nothing further.
@@ -154,6 +156,9 @@ struct ExeConfig {
     // Phase 4.5 §3: cap.parallel_for runs on a persistent worker pool (PoolState after ExtState, kWinImportsPool). Phase 4.5B:
     // the Stage 1 DISPATCH_EXT_* blobs carry the same pool (stage1_ext_config), so every extended Stage 1 image has it too.
     bool persistent_pool = true;
+    // Phase 4.6R: the unit uses local.buf: the certified worst-case stack bytes below its return address, all of them inside
+    // [stack_min, stack_hi) of CapRuntimeState. 0: no local.buf, and no cap.* buffer may lie on the stack.
+    uint32_t local_stack_bytes = 0;
     ExePolicy policy{};                    // Phase 4.6B
     uint32_t ro_policy = 0;                // .rodata offset of its ExePolicyBlock (policy.any())
 };
@@ -241,7 +246,11 @@ struct CapRuntimeState {
     uint64_t argc_user;
     uint64_t argv_ptrs[kMaxUserArgs];
     uint64_t argv_lens[kMaxUserArgs];
-    uint64_t scratch[4];                 // timespec
+    uint64_t scratch[2];                 // timespec
+    // Phase 4.6R: the part of the calling thread's stack that belongs to the verified body, for cap.* buffers in local.buf
+    // areas. _start sets it only for a unit that uses local.buf (ExeConfig::local_stack_bytes); otherwise it stays [0, 0): empty.
+    uint64_t stack_hi;                   // the address of the body's return address (exclusive end)
+    uint64_t stack_min;                  // stack_hi - the certified worst-case stack bytes of the whole call graph
     uint8_t path_buf[kMaxPathBytes + 8]; // NUL-terminated private copy of the path
 };
 static_assert(std::is_standard_layout_v<CapRuntimeState>);
@@ -319,14 +328,14 @@ inline bool nt_sandbox(Os os, const ExeConfig& cfg) noexcept {
 // ---- Phase 4.5 §3: the persistent cap.parallel_for pool (an extended image with cfg.persistent_pool) ----------------------
 // PoolState follows ExtState (64-byte aligned). The workspace (kParallelMaxThreads blocks of kParallelBlockBytes, mapped once)
 // keeps one block per worker: the Phase 4.4B fields {entry, begin, end, In, Out, extra, &ctx, result, tid, mxcsr} plus
-// {generation stamp, parked flag, event, first generation, &PoolState} and the private KernelCtxExt at +128. gen, done and
+// {generation stamp, parked flag, event | stack, first generation, &PoolState, exit flag} and the private KernelCtxExt at +128. gen, done and
 // main_sleep sit on their own cache lines; the futex words are their low 32 bits (Linux FUTEX_WAIT_PRIVATE / WAKE_PRIVATE).
 struct PoolState {
     uint64_t ws;          // +0    workspace base (0: not mapped yet)
     uint64_t spawned;     // +8    live worker threads: workers 1 .. spawned
     uint64_t need;        // +16   workers of the current generation (T - 1)
     uint64_t done_event;  // +24   Windows: auto-reset event the calling thread parks on
-    uint64_t shutdown;    // +32   reserved, always 0 (exit_group / ExitProcess end every parked worker)
+    uint64_t shutdown;    // +32   reserved, always 0 (a worker is stopped by its own kPoolBlkExit; exit ends every parked one)
     uint64_t dispatches;  // +40   completed generations
     uint64_t pad0[2];
     uint64_t gen;         // +64   generation counter (written by the calling thread only)
@@ -339,7 +348,9 @@ struct PoolState {
 static_assert(sizeof(PoolState) == 256 && offsetof(PoolState, gen) == 64 && offsetof(PoolState, done) == 128 &&
               offsetof(PoolState, main_sleep) == 192 && offsetof(PoolState, done_event) == 24);
 // Block fields added by the pool (the Phase 4.4B ones keep their offsets 0..72 and the KernelCtxExt copy at +128)
-inline constexpr int32_t kPoolBlkGen = 80, kPoolBlkSleep = 88, kPoolBlkEvent = 96, kPoolBlkSeen = 104, kPoolBlkPool = 112;
+inline constexpr int32_t kPoolBlkGen = 80, kPoolBlkSleep = 88, kPoolBlkEvent = 96, kPoolBlkSeen = 104, kPoolBlkPool = 112,
+                         kPoolBlkExit = 120;
+inline constexpr int32_t kPoolBlkStack = kPoolBlkEvent;  // Linux: base of the stack mapping (its workers park on a futex, not an event)
 inline constexpr int kPoolSpin = 2000;                 // _mm_pause() spins before a thread parks
 inline constexpr uint32_t kFutexWaitPrivate = 128, kFutexWakePrivate = 129;
 
@@ -2901,7 +2912,8 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
                 const Asm::Label have_ws = a.label(), pfill = a.label(), pspawn = a.label(), pspawned = a.label(), pwake = a.label(),
                                  pwoken = a.label(), pwait = a.label(), pspin = a.label(), ppark = a.label(), pdone = a.label(),
                                  wentry_linux = a.label(), wentry_win = a.label(), wloop = a.label(), wspin = a.label(), wpark = a.label(),
-                                 wreload = a.label(), wgo = a.label(), undo_event = a.label(), undo_spawn = a.label();
+                                 wreload = a.label(), wgo = a.label(), wexit = a.label(), undo_event = a.label(), undo_spawn = a.label(),
+                                 undo_new = a.label();
                 constexpr int32_t kWsBytes = int32_t(kParallelMaxThreads * kParallelBlockBytes);
                 // 3. the workspace (mapped once) and, on Windows, the caller's done event
                 a.load(rax, po(offsetof(PoolState, ws)));
@@ -2937,7 +2949,76 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
                 a.store(po(offsetof(PoolState, ws)), rax);
                 a.bind(have_ws);
                 a.store(M{rsp, kL2}, rax);
-                // 4. every block of this call: [b_k, e_k), regions, extra, context copy, MXCSR, generation stamp gen + 1, &PoolState
+                // 4. spawn workers spawned + 1 .. T - 1 (once per process); each starts at the current generation. Nothing of this
+                // call is in any block yet: when one cannot start, its event or stack and every worker this call started before
+                // it are released (undo_new), `spawned` is what it was, and the call fails before anything ran.
+                a.load(rbp, po(offsetof(PoolState, spawned)));
+                a.store(M{rsp, kL4}, rbp);
+                a.inc(rbp);
+                a.bind(pspawn);
+                a.alu(Alu::Cmp, rbp, M{rsp, kL3});
+                a.jcc(CC::AE, pspawned);
+                blk(r12, rbp);
+                a.lea(rax, po(0));
+                a.store(M{r12, kPoolBlkPool}, rax);
+                a.load(rax, po(offsetof(PoolState, gen)));
+                a.store(M{r12, kPoolBlkSeen}, rax);
+                a.store_imm(M{r12, kPoolBlkSleep}, 0);
+                a.store_imm(M{r12, kPoolBlkExit}, 0);
+                if (win) {
+                    a.imm(rcx, 0);
+                    a.imm(rdx, 0);
+                    a.imm(r8, 0);
+                    a.imm(r9, 0);
+                    a.call_iat(kCreateEventA);
+                    a.test(rax, rax);
+                    a.jcc(CC::E, undo_new);
+                    a.store(M{r12, kPoolBlkEvent}, rax);
+                    a.imm(rcx, 0);
+                    a.imm(rdx, kParallelStackBytes);
+                    a.lea(r8, wentry_win);
+                    a.mov(r9, r12);
+                    a.store_imm(M{rsp, 32}, 0x10000);  // STACK_SIZE_PARAM_IS_A_RESERVATION
+                    a.store_imm(M{rsp, 40}, 0);
+                    a.call_iat(kCreateThread);
+                    a.test(rax, rax);
+                    a.jcc(CC::E, undo_spawn);
+                    a.store(M{r12, bTid}, rax);  // the thread handle: undo_new waits on it
+                } else {
+                    a.imm(rdi, 0);
+                    a.imm(rsi, 4096 + kParallelStackBytes);
+                    a.imm(rdx, 3);       // PROT_READ | PROT_WRITE
+                    a.imm(r10, 0x4022);  // MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE
+                    a.imm(r8, UINT64_MAX);
+                    a.imm(r9, 0);
+                    sys(9);
+                    a.alu(Alu::Cmp, rax, -4096);
+                    a.jcc(CC::A, undo_new);
+                    a.store(M{r12, kPoolBlkStack}, rax);
+                    a.mov(rdi, rax);
+                    a.imm(rsi, 4096);
+                    a.imm(rdx, 0);  // PROT_NONE guard page below the stack
+                    sys(10);
+                    a.test(rax, rax);
+                    a.jcc(CC::NE, undo_spawn);
+                    a.imm(rsi, 4096 + kParallelStackBytes - 16);
+                    a.alu(Alu::Add, rsi, M{r12, kPoolBlkStack});
+                    a.store(M{rsi, 0}, r12);  // the child takes its block from its new stack
+                    a.store_imm(M{r12, bTid}, 1);  // cleared (and futex-woken) by the kernel when the thread exits
+                    a.imm(rdi, kParallelCloneFlags);
+                    a.imm(rdx, 0);
+                    a.lea(r10, M{r12, bTid});
+                    a.imm(r8, 0);
+                    sys(56);  // clone
+                    a.test(rax, rax);
+                    a.jcc(CC::E, wentry_linux);
+                    a.jcc(CC::S, undo_spawn);
+                }
+                a.store(po(offsetof(PoolState, spawned)), rbp);
+                a.inc(rbp);
+                a.jmp(pspawn);
+                a.bind(pspawned);
+                // 5. every block of this call: [b_k, e_k), regions, extra, context copy, MXCSR, generation stamp gen + 1
                 a.imm(rbp, 0);
                 a.bind(pfill);
                 blk(rdi, rbp);
@@ -2960,8 +3041,6 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
                 a.load(rax, po(offsetof(PoolState, gen)));
                 a.inc(rax);
                 a.store(M{rdi, kPoolBlkGen}, rax);
-                a.lea(rax, po(0));
-                a.store(M{rdi, kPoolBlkPool}, rax);
                 a.lea(rdi, M{rdi, bCopy});
                 a.lea(rsi, M{rbx, int32_t(kCtxAt)});
                 a.imm(rcx, uint64_t(kCtxBytes));
@@ -2970,72 +3049,6 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
                 a.inc(rbp);
                 a.alu(Alu::Cmp, rbp, M{rsp, kL3});
                 a.jcc(CC::B, pfill);
-                // 5. spawn workers spawned + 1 .. T - 1 (once per process); each starts at the current generation. When one
-                // cannot start, its event or stack is released and the call fails before anything ran; the workers started
-                // so far stay parked and counted in `spawned`, and the next call goes on from there.
-                a.load(rbp, po(offsetof(PoolState, spawned)));
-                a.inc(rbp);
-                a.bind(pspawn);
-                a.alu(Alu::Cmp, rbp, M{rsp, kL3});
-                a.jcc(CC::AE, pspawned);
-                blk(r12, rbp);
-                a.load(rax, po(offsetof(PoolState, gen)));
-                a.store(M{r12, kPoolBlkSeen}, rax);
-                a.store_imm(M{r12, kPoolBlkSleep}, 0);
-                if (win) {
-                    a.imm(rcx, 0);
-                    a.imm(rdx, 0);
-                    a.imm(r8, 0);
-                    a.imm(r9, 0);
-                    a.call_iat(kCreateEventA);
-                    a.test(rax, rax);
-                    a.jcc(CC::E, fail);
-                    a.store(M{r12, kPoolBlkEvent}, rax);
-                    a.imm(rcx, 0);
-                    a.imm(rdx, kParallelStackBytes);
-                    a.lea(r8, wentry_win);
-                    a.mov(r9, r12);
-                    a.store_imm(M{rsp, 32}, 0x10000);  // STACK_SIZE_PARAM_IS_A_RESERVATION
-                    a.store_imm(M{rsp, 40}, 0);
-                    a.call_iat(kCreateThread);
-                    a.test(rax, rax);
-                    a.jcc(CC::E, undo_spawn);
-                    a.mov(rcx, rax);  // the thread runs on; its handle is not needed
-                    a.call_iat(kCloseHandle);
-                } else {
-                    a.imm(rdi, 0);
-                    a.imm(rsi, 4096 + kParallelStackBytes);
-                    a.imm(rdx, 3);       // PROT_READ | PROT_WRITE
-                    a.imm(r10, 0x4022);  // MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE
-                    a.imm(r8, UINT64_MAX);
-                    a.imm(r9, 0);
-                    sys(9);
-                    a.alu(Alu::Cmp, rax, -4096);
-                    a.jcc(CC::A, fail);
-                    a.mov(r13, rax);
-                    a.mov(rdi, rax);
-                    a.imm(rsi, 4096);
-                    a.imm(rdx, 0);  // PROT_NONE guard page below the stack
-                    sys(10);
-                    a.test(rax, rax);
-                    a.jcc(CC::NE, undo_spawn);
-                    a.imm(rsi, 4096 + kParallelStackBytes - 16);
-                    a.alu(Alu::Add, rsi, r13);
-                    a.store(M{rsi, 0}, r12);  // the child takes its block from its new stack
-                    a.store_imm(M{r12, bTid}, 1);
-                    a.imm(rdi, kParallelCloneFlags);
-                    a.imm(rdx, 0);
-                    a.lea(r10, M{r12, bTid});
-                    a.imm(r8, 0);
-                    sys(56);  // clone
-                    a.test(rax, rax);
-                    a.jcc(CC::E, wentry_linux);
-                    a.jcc(CC::S, undo_spawn);
-                }
-                a.store(po(offsetof(PoolState, spawned)), rbp);
-                a.inc(rbp);
-                a.jmp(pspawn);
-                a.bind(pspawned);
                 // 6. publish generation gen + 1 to need = T - 1 workers, then wake the parked ones
                 a.load(rax, M{rsp, kL3});
                 a.alu(Alu::Sub, rax, 1);
@@ -3115,20 +3128,64 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
                 }
                 a.mov(rax, r13);
                 a.jmp(leave);
+                // Worker rbp (block r12) did not start: release its event / stack, then stop and release the workers this call did
+                // start, spawned .. [kL4] + 1. Each one is spinning or parked: raise its exit flag, wake it, wait for its thread.
+                const auto unmap_stack = [&] {
+                    a.load(rdi, M{r12, kPoolBlkStack});
+                    a.imm(rsi, 4096 + kParallelStackBytes);
+                    sys(11);  // munmap
+                };
                 a.bind(undo_spawn);
                 if (win) {
                     a.load(rcx, M{r12, kPoolBlkEvent});
                     a.call_iat(kCloseHandle);
-                    a.jmp(fail);
+                } else {
+                    unmap_stack();
+                }
+                a.bind(undo_new);
+                a.load(rbp, po(offsetof(PoolState, spawned)));
+                a.alu(Alu::Cmp, rbp, M{rsp, kL4});
+                a.jcc(CC::BE, fail);
+                blk(r12, rbp);
+                a.store_imm(M{r12, kPoolBlkExit}, 1);
+                a.imm(rax, 0);
+                a.xchg(M{r12, kPoolBlkSleep}, rax);  // orders the flag before the wake-up (the worker: sleep = 1, then the flag)
+                if (win) {
+                    a.load(rcx, M{r12, kPoolBlkEvent});
+                    a.call_iat(kSetEvent);
+                    a.load(rcx, M{r12, bTid});
+                    a.imm(rdx, 0xFFFFFFFFu);  // INFINITE
+                    a.call_iat(kWaitForSingleObject);
+                    a.load(rcx, M{r12, bTid});
+                    a.call_iat(kCloseHandle);
+                    a.load(rcx, M{r12, kPoolBlkEvent});
+                    a.call_iat(kCloseHandle);
+                } else {
+                    a.lea(rdi, M{r12, kPoolBlkSleep});
+                    a.imm(rsi, kFutexWakePrivate);
+                    a.imm(rdx, 1);
+                    sys(202);
+                    const Asm::Label gone = a.label(), alive = a.here();
+                    a.load32(rdx, M{r12, bTid});
+                    a.test32(rdx, rdx);
+                    a.jcc(CC::E, gone);
+                    a.lea(rdi, M{r12, bTid});
+                    a.imm(rsi, 0);  // FUTEX_WAIT (the kernel's CLONE_CHILD_CLEARTID wake is not a private one)
+                    a.imm(r10, 0);
+                    sys(202);
+                    a.jmp(alive);
+                    a.bind(gone);
+                    unmap_stack();
+                }
+                a.dec(rbp);
+                a.store(po(offsetof(PoolState, spawned)), rbp);
+                a.jmp(undo_new);
+                if (win) {
                     a.bind(undo_event);
                     a.load(rcx, po(offsetof(PoolState, done_event)));
                     a.call_iat(kCloseHandle);
-                } else {
-                    a.mov(rdi, r13);
-                    a.imm(rsi, 4096 + kParallelStackBytes);
-                    sys(11);  // munmap
+                    a.jmp(fail);
                 }
-                a.jmp(fail);
                 // ---- a pool worker: r12 = its block, r13 = &PoolState, r15 = the last generation it has seen ----------
                 if (win) {
                     a.bind(wentry_win);  // the thread start routine (rcx = block); never returns
@@ -3146,6 +3203,9 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
                 a.load(rax, M{r13, int32_t(offsetof(PoolState, gen))});
                 a.alu(Alu::Cmp, rax, r15);
                 a.jcc(CC::NE, wgo);
+                a.load(rax, M{r12, kPoolBlkExit});
+                a.test(rax, rax);
+                a.jcc(CC::NE, wexit);
                 a.pause();
                 a.dec(rbp);
                 a.jcc(CC::NE, wspin);
@@ -3156,7 +3216,20 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
                 a.jcc(CC::E, wpark);
                 a.store_imm(M{r12, kPoolBlkSleep}, 0);
                 a.jmp(wreload);
+                a.bind(wexit);  // only undo_new asks for it, before this worker ever ran anything
+                a.imm(rax, 0);
+                if (win) {
+                    a.alu(Alu::Add, rsp, 40);
+                    a.ret();
+                } else {
+                    a.mov(rdi, rax);
+                    sys(60);  // exit(0): clears and wakes bTid
+                    a.ud2();
+                }
                 a.bind(wpark);
+                a.load(rax, M{r12, kPoolBlkExit});
+                a.test(rax, rax);
+                a.jcc(CC::NE, wexit);
                 if (win) {
                     a.load(rcx, M{r12, kPoolBlkEvent});
                     a.imm(rdx, 0xFFFFFFFFu);  // INFINITE
@@ -3682,9 +3755,10 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
     for (size_t i = std::size(kSaved); i-- > 0;) a.pop(kSaved[i]);
     a.ret();
 
-    // bounds(rdi = ptr, rsi = len, edx = writable) -> eax = 1 if [ptr, ptr + len) lies inside one region; uses rcx r8..r10
+    // bounds(rdi = ptr, rsi = len, edx = writable) -> eax = 1 if [ptr, ptr + len) lies inside one region, or (Phase 4.6R)
+    // inside the verified stack window of a unit that uses local.buf; uses rcx r8..r10. Called at the dispatcher's own rsp only.
     {
-        const Asm::Label good = a.label(), bad = a.label(), next = a.label();
+        const Asm::Label good = a.label(), bad = a.label(), next = a.label(), stack = a.label();
         a.bind(bounds);
         a.test(rsi, rsi);
         a.jcc(CC::E, good);
@@ -3694,7 +3768,7 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
         a.imm(rcx, 0);
         const Asm::Label loop = a.here();
         a.alu(Alu::Cmp, rcx, st(offsetof(CapRuntimeState, region_count)));
-        a.jcc(CC::AE, bad);
+        a.jcc(CC::AE, stack);
         a.lea(r9, M{rcx, 0, rcx, 2});      // 3 qwords per region
         a.lea(r9, st(offsetof(CapRuntimeState, shadow), r9));
         a.load(r10, M{r9, 0});
@@ -3711,6 +3785,17 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
         a.bind(next);
         a.inc(rcx);
         a.jmp(loop);
+        // [max(rsp of the function that called the gate, stack_min), stack_hi): nothing of the gate, the dispatcher or _start.
+        // That rsp is above: this return address, the frame, the 8 saved registers, the dispatcher's return address, the
+        // gate's 40 bytes and the gate's return address.
+        a.bind(stack);
+        a.lea(rax, M{rsp, 8 + kFrame + 8 * int32_t(std::size(kSaved)) + 8 + 40 + 8});
+        a.alu(Alu::Cmp, rdi, rax);
+        a.jcc(CC::B, bad);
+        a.alu(Alu::Cmp, rdi, st(offsetof(CapRuntimeState, stack_min)));
+        a.jcc(CC::B, bad);
+        a.alu(Alu::Cmp, r8, st(offsetof(CapRuntimeState, stack_hi)));
+        a.jcc(CC::A, bad);                 // always taken while the window is [0, 0): r8 > 0
         a.bind(good);
         a.imm(rax, 1);
         a.ret();
@@ -4377,6 +4462,12 @@ inline void emit_start(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body, Asm
     bind_reg(r8, cfg.r8_arg);
     if (cfg.r9_rodata) a.lea(r9, Sym::Ro, cfg.ro_rodata);
     else a.lea(r9, M{rbx, int32_t(kCtxAt)});
+    if (cfg.uses_cap_gate && cfg.local_stack_bytes != 0) {  // Phase 4.6R: the stack window of cap.* buffers in local.buf areas
+        a.lea(rax, M{rsp, -8});       // where `call body` puts the return address
+        a.store(st(offsetof(CapRuntimeState, stack_hi)), rax);
+        a.alu(Alu::Sub, rax, int32_t(cfg.local_stack_bytes));
+        a.store(st(offsetof(CapRuntimeState, stack_min)), rax);
+    }
     a.call(body);
     if (cfg.ret_void) a.imm(rax, 0);
     else a.normalize_rax(cfg.ret);

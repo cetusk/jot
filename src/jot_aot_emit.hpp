@@ -156,6 +156,9 @@ struct EmitInput {
     // Phase 4.4B (executables only): the certificate's cap.parallel_for worker table (worker id order), each row's span
     // offset taken from the certificate's fn_spans; becomes kParallelTable in .rodata
     std::vector<exe::ParallelRow> parallel{};
+    // Phase 4.6R (executables only): the certificate's worst-case stack bytes below the unit's return address
+    // (call_graph_max_stack); the stack window of cap.* buffers in a unit that uses local.buf
+    uint32_t max_stack_bytes = 0;
     // Phase 4.6B (executables only): the restrictions the program enforces on itself (jot build --sandbox / ...)
     exe::ExePolicy exe_policy{};
 };
@@ -571,6 +574,12 @@ inline std::expected<ExePlan, std::string> make_exe_plan(const EmitInput& in) {
     }
     cfg.granted_caps = c.granted_caps;
     cfg.uses_cap_gate = needs_gate;
+    if (needs_gate && (c.local_bytes != 0 || std::any_of(c.fns.begin(), c.fns.end(), [](const auto& f) { return f.local_bytes != 0; }))) {
+        if (in.max_stack_bytes == 0 || in.max_stack_bytes > kCallGraphMaxStackLocal) {
+            return err("aot.stack_bound", "'{}' uses local.buf but its certificate bounds the stack by {} B", in.unit_name, in.max_stack_bytes);
+        }
+        cfg.local_stack_bytes = in.max_stack_bytes;
+    }
     // Phase 4.4A: the operations 9..37 the unit uses (each one's capability is granted: verify_ir / the TCB checked it)
     if (needs_gate && in.ir != nullptr) {
         const auto walk = [&](auto&& self, const std::vector<Stmt>& body) -> void {

@@ -7523,11 +7523,13 @@
   call.direct(st, Work, %at, %off)
   %at_1:u64 = iadd(81940, %t42)
   call.direct(st, Work, %at_1, %n)
+  %at_2:u64 = iadd(121128, %t42)
+  call.direct(st, Work, %at_2, %size)
   %v:u64 = iadd(%k, 1)
   store.scalar(Work, 81948, %v)
-  %at_2:u64 = iadd(81932, %t42)
+  %at_3:u64 = iadd(81932, %t42)
   %k24:u64 = const.u64(24)
-  call.direct(st, Work, %at_2, %k24)
+  call.direct(st, Work, %at_3, %k24)
   %cur:u64 = load.scalar<u64>(Work, 145)
   %ldp:u64 = load.scalar<u64>(Work, 148)
   %bid:u64 = load.scalar<u64>(Work, 149)
@@ -7996,10 +7998,77 @@
   store.scalar(Work, 96, %v_3)
   wave.return_void
 }
+@fn local_arg(Work:region_mut<u64, 131072>, id:u64, k:u64) -> void {
+  proof.stack_bound(320)
+  %t1:u64 = iadd(96, k)
+  %t2:u64 = call.direct(ld, Work, %t1)
+  %p:u64 = bit.and(%t2, 4095)
+  %t3:u64 = iadd(%t1, 1)
+  %t4:u64 = call.direct(ld, Work, %t3)
+  %n:u64 = bit.and(%t4, 4095)
+  %y:u64 = call.direct(ny, Work, %p)
+  %t5:bool = cmp.eq(id, 17)
+  %k32:u64 = const.u64(32)
+  %k0:u64 = const.u64(0)
+  %t6:u64 = select.scalar(%t5, %k32, %k0)
+  %t7:bool = cmp.eq(id, 36)
+  %t8:bool = cmp.eq(k, 3)
+  %t9:bool = bit.and(%t7, %t8)
+  %k16:u64 = const.u64(16)
+  %t10:u64 = select.scalar(%t9, %k16, %k0)
+  %fixed:u64 = iadd(%t6, %t10)
+  %t11:bool = cmp.ne(%fixed, 0)
+  %t12:bool = call.direct(is_const, Work, %n)
+  %t13:u64 = call.direct(ny, Work, %n)
+  %t14:u64 = select.scalar(%t12, %t13, %k0)
+  %len:u64 = select.scalar(%t11, %fixed, %t14)
+  %t15:u64 = call.direct(op_at, Work, %p)
+  %t16:bool = cmp.eq(%t15, 2)
+  %t17:bool = cmp.ge(%y, 12)
+  %t18:bool = bit.and(%t16, %t17)
+  %t19:u64 = isub(%y, 12)
+  %t20:u64 = bit.and(%t19, 3)
+  %t21:u64 = iadd(121128, %t20)
+  %t22:u64 = call.direct(ld, Work, %t21)
+  %t23:bool = cmp.gt(%len, %t22)
+  %c:bool = bit.and(%t18, %t23)
+  wave.if (%c) {
+    store.scalar(Work, 121124, 1)
+  }
+  wave.return_void
+}
+@fn local_cap(Work:region_mut<u64, 131072>, kw:u64) -> void {
+  proof.stack_bound(448)
+  %t1:u8 = const.load<u8>(OP_RECIPE, kw)
+  %id:u64 = cast.zext<u64>(%t1)
+  %t2:u32 = const.load<u32>(OP_OPERANDS, kw)
+  %rules:u64 = cast.zext<u64>(%t2)
+  %t3:u64 = load.scalar<u64>(Work, 121122)
+  %t4:bool = cmp.ne(%t3, 0)
+  %t5:bool = cmp.lt(%id, 37)
+  %c:bool = bit.and(%t4, %t5)
+  wave.if (%c) {
+    wave.for %k = 0 to 5 step 1 unroll(1) {
+      proof.terminates(steps = 5)
+      proof.affine_bounds(%k < 5)
+      %t6:u64 = imul(%k, 5)
+      %t7:u64 = bit.shr(%rules, %t6)
+      %rule:u64 = bit.and(%t7, 31)
+      %t8:bool = cmp.eq(%rule, 5)
+      %t9:bool = cmp.eq(%rule, 8)
+      %buffer:bool = bit.or(%t8, %t9)
+      wave.if (%buffer) {
+        call.direct(local_arg, Work, %id, %k)
+      }
+    }
+  }
+  wave.return_void
+}
 @fn op_cap(Work:region_mut<u64, 131072>, Out:region_mut<u64, 131072>, kw:u64) -> void {
   proof.stack_bound(832)
   %t1:u8 = const.load<u8>(OP_RECIPE, kw)
   %id:u64 = cast.zext<u64>(%t1)
+  call.direct(local_cap, Work, kw)
   %t2:u16 = const.load<u16>(CAP_NEED16, %id)
   %bit:u64 = cast.zext<u64>(%t2)
   %t3:u64 = load.scalar<u64>(Work, 32)
@@ -9744,11 +9813,17 @@
           store.scalar(Work, 96257, %v)
         }
       }
-      %t6:bool = cmp.eq(%sect, 18)
-      %t7:u64 = load.scalar<u64>(Work, 96008)
-      %t8:bool = cmp.ne(%t7, 0)
-      %c_6:bool = bit.and(%t6, %t8)
+      %k2:u64 = const.u64(2)
+      %t6:u64 = call.direct(word_hash, Work, %k2)
+      %c_6:bool = cmp.eq(%t6, 5896275116875141001)
       wave.if (%c_6) {
+        store.scalar(Work, 121122, 1)
+      }
+      %t7:bool = cmp.eq(%sect, 18)
+      %t8:u64 = load.scalar<u64>(Work, 96008)
+      %t9:bool = cmp.ne(%t8, 0)
+      %c_7:bool = bit.and(%t7, %t9)
+      wave.if (%c_7) {
         call.direct(inl_body, Work, Src, %depth)
       }
     }

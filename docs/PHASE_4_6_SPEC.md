@@ -45,6 +45,7 @@ Target: `jot verify examples/app_sci_navier_stokes_2d.jots --only <fn>` (which i
    - In `Allocator::relieve()`, eliminate `O(|cand|)` full `dce() + build()` rebuilds per round: compute lightweight live-pressure reduction scores (`range_len` / per-instruction live counts) and probe only top-K (e.g., `K <= 8`) candidates, preserving identical or better spill quality.
 2. **Reachable-closure scoping in `cmd_verify_only` (`src/jot_main.cpp`)**:
    - When `--only <target>` is passed, validate the IR and compile/certify only `<target>` and its transitive callees (preserving full call-graph stack/depth/WCET soundness for `<target>`), skipping compilation of unreachable imported `@fn` bodies and skipping the 64-trial `.jotb` tamper loop for `--only`.
+   - Phase 4.6R: an `@fn` target is compiled and certified with its transitive callees only, behind a stub entry under the unit's own `@axiom` / `@topology` / `@silicon`; its callers and the entry are not compiled and count in `skipped_fns`. Depth, stack, worker-purity and WCET limits are checked on the certified bytes. When the reduced unit does not pass, the real entry is compiled too, so every rejection comes from the unit as written. An entry target keeps everything the entry reaches.
 
 ### A3. 9 Real-Application False Rejections & Stage 0/1 Parity
 
@@ -58,6 +59,7 @@ Every fix below is strictly sound and keeps Stage 0 and Stage 1 aligned:
    - Introduce `is_while_head(h)` (`h == "wave.while" || h.starts_with("wave.while ")`) across all 13 `wave.while` sites in `jot_hybrid_verify.hpp`, allowing 0 carried `iter(...)` variables when `yield_arity == 0 && results.empty()`, and counting them properly in `p22::tier3` step budgets.
 4. **3d — `local.buf` passed to capability calls (`src/jot_hybrid_verify.hpp`)**:
    - Accept `local_mut<T, N>` bindings in `p24::ir_cap_ops` and resolve active-frame `local.buf` stack slices in `p22::Emu::host_call` (strictly bounded to the verified `local.buf` slice, never exposing saved registers or return addresses).
+   - Phase 4.6R, run time (host, Stage 0 and Stage 1 executables): for a unit that uses `local.buf` the dispatcher also admits a buffer inside `[stack_lo, stack_hi)`: `stack_hi` is the address of the unit's return address, `stack_lo` the `rsp` of the gate's caller clamped to `[stack_hi - max_stack_bytes, stack_hi]` (the certified call-graph bound). Every other unit has the empty window `[0, 0)`.
 5. **3e — Non-power-of-two structs with array/nested fields (`src/jot_hybrid_verify.hpp`)**:
    - In `p23::tier1_strides`, recursively enumerate all valid scalar leaf offsets (including nested structs and elements `0..K-1` of `array<Elem, K>`), and recognize `0x69`/`0x6B` `imul reg, rm, imm` alongside `lea`. Also fix `fill_region` to initialize full array fields beyond byte 8.
 6. **3f — `call.direct` inside `wave.switch` binding order (`src/jot_hybrid_verify.hpp` / `src/jot_wave_compiler.hpp`)**:
@@ -120,6 +122,7 @@ Every fix below is strictly sound and keeps Stage 0 and Stage 1 aligned:
    - Add `CapPolicy::max_parallel_threads` (default bounded, e.g., `16` or hardware concurrency, configurable via CLI/API) and enforce it before dispatching workers.
    - Propagate `SupervisoryWatchdog` cancellation/deadline checks into `cap.parallel_for` worker loops.
    - On worker thread/stack creation failure in `jot_aot_exe_runtime.hpp`, immediately clean up all previously created handles and `mmap`/`VirtualAlloc` 8 MiB worker stacks without leaking.
+   - Phase 4.6R: the persistent pool also stops and releases every worker the failing call had already started (exit flag, wake-up, wait for the thread, then its event and handle / stack) and restores `spawned`, before it returns `UINT64_MAX`.
 
 ### B3. Medium-Severity Binary, Handle & Cache Hardening (`M1–M5`)
 
