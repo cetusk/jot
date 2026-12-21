@@ -116,6 +116,12 @@
       %k1:u64 = iadd(%k, 1)
       wave.yield(%k1, %run2)
     }
+    %end_idx:u64 = iadd(%cells, %cells)
+    %has_term:bool = cmp.lt(%end_idx, GridLen)
+    wave.if (%has_term) {
+      proof.bounds(%end_idx < GridLen)
+      store.scalar(Grid, %end_idx, %runE)
+    }
     wave.while iter(%j = %z, %placed = %z) -> (%jE, %placedE) {
       proof.terminates(max_steps = N)
       %go3:bool = cmp.lt(%j, N)

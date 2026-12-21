@@ -9935,17 +9935,19 @@
     }
     wave.yield(%lits_2, %ok_9)
   }
-  wave.if (%ok_10) {
+  %t35:u64 = load.scalar<u64>(Work, 96007)
+  %t36:u64 = isub(%t35, 1)
+  %t37:u64 = iadd(%t36, %fs)
+  %v_1:u64 = iadd(%t37, %lits_3)
+  %t38:bool = cmp.le(%v_1, 512)
+  %ok_11:bool = bit.and(%ok_10, %t38)
+  wave.if (%ok_11) {
     %t34:u64 = load.scalar<u64>(Work, 96006)
     %v:u64 = iadd(%t34, 1)
     store.scalar(Work, 96006, %v)
-    %t35:u64 = load.scalar<u64>(Work, 96007)
-    %t36:u64 = isub(%t35, 1)
-    %t37:u64 = iadd(%t36, %fs)
-    %v_1:u64 = iadd(%t37, %lits_3)
     store.scalar(Work, 96007, %v_1)
   }
-  wave.return(%ok_10)
+  wave.return(%ok_11)
 }
 @fn inl_log(Work:region_mut<u64, 131072>, sym:u64, old:u64) -> void {
   proof.stack_bound(192)

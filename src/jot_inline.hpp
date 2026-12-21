@@ -395,6 +395,7 @@ private:
         // operations and substituted verbatim into the annotations (a literal is a valid bound / trip count there).
         std::map<std::string, std::string, std::less<>> sub, ann;
         std::vector<Stmt> lits;
+        std::vector<std::string> lit_names;
         for (size_t i = 0; i < F.params.size(); ++i) {
             const std::string& v = a[i + 1];
             const bool ssa = v.size() >= 2 && v[0] == '%' && std::all_of(v.begin() + 1, v.end(), id_char);
@@ -406,8 +407,8 @@ private:
             if (F.structural.contains(F.params[i]) && !(param || lit)) return std::nullopt;
             if (lit) {
                 std::string fresh = "%" + F.params[i] + "_a" + std::to_string(C.inlined);
-                while (C.names.contains(fresh)) fresh += "_";
-                C.names.insert(fresh);
+                while (C.names.contains(fresh) || std::ranges::find(lit_names, fresh) != lit_names.end()) fresh += "_";
+                lit_names.push_back(fresh);
                 Stmt c;
                 c.head = std::format("{}:{} = const.{}({})", fresh, ty, ty, v);
                 c.line = s.line;
@@ -419,6 +420,8 @@ private:
                 ann.emplace(F.params[i], v);
             }
         }
+        if (C.stmts - 1 + F.stmts + lits.size() > kInlineMaxCallerStmts) return std::nullopt;
+        for (const std::string& n : lit_names) C.names.insert(n);
         // fresh names for the callee's SSA values
         std::set<std::string> callee_names;
         collect_names(F.dir->body, callee_names);
