@@ -13966,6 +13966,7 @@ void streaming(const fs::path& dir) {
     // A single free slot would let the last open succeed.
     for (int i=0; i<64; ++i) bad.add(std::format("%fd{}:u64 = cap.fs_open(V, 7, 1)",i));
     bad.eq("cap.fs_open(V, 7, 1)","%none");
+    bad.eq("iadd(%fd63, 0)","65600");  // slot 64, first generation
     bad.eq("cap.fs_close(%fd63)","0");
     put(dir/"probe44.jots",unit(grants,bad.body()));
     supervised(dir,grants,"--env-pass JOT_QA44 --arg JOT_QA44 --arg JOT_NO_44 --arg input44",6);
@@ -16066,6 +16067,587 @@ void review_phase_4_5(const fs::path& dir,const phase445::Review& expect) {
     phase45::spatial(dir,&expect);
 }
 
+// 48. Phase 4.6. Keep deterministic compiler/runtime checks in the suite and
+// measure the end-to-end CLI budgets separately under --review.
+namespace phase46 {
+using phase43::cli;
+using phase445::Review;
+using s1::put;
+using s4::change;
+using s4::U;
+
+void solver(const Review& expect) {
+    bv::BvSolver s;
+    const auto a = s.var("a",8), b = s.var("b",8), c = s.var("c",8), d = s.var("d",8);
+    const auto one = s.constant(1,8), two = s.constant(2,8);
+    // A transitive dependency in reverse order plus an independent component.
+    s.assume(s.eq(d,one));
+    s.assume(s.eq(c,two));
+    s.assume(s.eq(b,c));
+    s.assume(s.eq(a,b));
+    expect(s.prove(s.eq(a,two)).proven,"4.6 COI transitive equality");
+    const auto no = s.prove(s.eq(a,one));
+    expect(no.refuted && !no.proven && std::ranges::find(no.counterexample,std::pair{std::string("d"),U(1)})!=no.counterexample.end(),
+           "4.6 full model satisfies the independent component");
+    s.assume(s.eq(d,two));
+    expect(s.prove(s.eq(a,one)).proven,"4.6 inconsistent independent component needs full assumptions");
+    s.clear_assumptions();
+    expect(s.prove(s.eq(a,two)).refuted,"4.6 assumptions cleared on a reused solver");
+}
+
+void context(const Review& expect) {
+    for (int op : {0x69,0x6b,0x63}) {
+        hv::XInst x;
+        x.op = uint8_t(op);
+        x.opsize = 64;
+        x.has_modrm = true;
+        x.reg = 9;
+        x.rm = 1;
+        hv::s2::CtxState state;
+        state.must = state.may = 1u<<9;
+        hv::s2::ctx_step(x,state);
+        expect(!state.must && !state.may,std::format("4.6 {:02x} replaces old destination",op).c_str());
+        state.must = state.may = 2;
+        hv::s2::ctx_step(x,state);
+        expect(state.must==2 && state.may==(op==0x63 ? 2 : 514),
+               std::format("4.6 {:02x} source tracking",op).c_str());
+    }
+}
+
+// Distinct callees make interchanging the default and case observable. Both
+// are retained because they use capabilities. The counted loop in unit()
+// precedes these calls and the entry has an active local buffer.
+const std::string helpers = R"(@fn argc46(x:u64) -> u64 {
+  proof.stack_bound(512)
+  %n:u64 = cap.args_count()
+  %r:u64 = iadd(%n, x)
+  wave.return(%r)
+}
+@fn twice46(x:u64) -> u64 {
+  proof.stack_bound(512)
+  %n:u64 = cap.args_count()
+  %r:u64 = iadd(%n, %n)
+  wave.return(%r)
+}
+)";
+
+std::string dispatch() {
+    return phase44::unit("args,stdio",R"(%buf:local_mut<u8, 8> = local.buf<u8, 8>()
+  %n:u64 = cap.args_count()
+  %empty:bool = cmp.eq(%n, 0)
+  wave.if (%empty) {
+    %x:u64 = call.direct(argc46, %z)
+    %a:u8 = const.u8(65)
+    store.scalar(%buf, 0, %a)
+    %w:u64 = cap.stdio_write(%buf, 1)
+  }
+  wave.switch (%n) -> (%result:u64) {
+    wave.case 1 {
+      %a1:u64 = call.direct(argc46, 6)
+      wave.yield(%a1)
+    }
+    wave.default {
+      %a2:u64 = call.direct(twice46, %z)
+      wave.yield(%a2)
+    }
+  }
+  wave.return(%result))",helpers);
+}
+
+void patterns(const fs::path& dir) {
+    put(dir/"dispatch46.jots",change(dispatch(),"cap.stdio_write(%buf, 1)","cap.stdio_write(V, 1)"));
+    for (const auto& exe : phase44::images(dir,"dispatch46.jots","dispatch46")) {
+        s1::run(exe,{},0,"A");
+        s1::run(exe,{"one"},7);
+        s1::run(exe,{"one","two"},4);
+    }
+    // No iter variables. The first loop exits on the initial test, the
+    // second changes its condition through memory and runs exactly once.
+    const auto loops = phase44::unit("none",R"(wave.while {
+    proof.terminates(max_steps = 7)
+    %stop:bool = cmp.ne(%z, 0)
+    wave.cond(%stop)
+    store.scalar(M, 0, %none)
+  }
+  wave.while {
+    proof.terminates(max_steps = 3)
+    %prior:u64 = load.scalar<u64>(M, 0)
+    %go:bool = cmp.eq(%prior, 0)
+    wave.cond(%go)
+    %one:u64 = const.u64(1)
+    store.scalar(M, 0, %one)
+  }
+  %value:u64 = load.scalar<u64>(M, 0)
+  wave.return(%value))");
+    const s1::Entry entry(parse(loops));
+    check(hv::build_model(entry.ir).n_while==2 && std::ranges::any_of(entry.report.tier3.proofs,[](const auto& proof) {
+        return proof.contains("hardware step-budget loops == proof.terminates(max_steps)");
+    }),"4.6 zero-carried while step budgets");
+    put(dir/"loops46.jots",loops);
+    for (const auto& exe : phase44::images(dir,"loops46.jots","loops46")) s1::run(exe,{},1);
+
+    const auto rows = phase43::rows(phase43::copy_fields,change(phase43::layout43,"size=64","size=48"));
+    const s1::Entry nested(parse(rows));
+    hv::UnitModel model;
+    std::vector<hv::XInst> listing;
+    TierReport tier;
+    check(hv::preconditions(nested.ir,nested.code,nested.cert,tier,model,listing),"4.6 nested row model");
+    hv::p22::RegionBuf r;
+    r.elem = "Row";
+    r.es = 48;
+    hv::p22::Rng rng{12345};
+    hv::p22::fill_region(model,r,16,0,rng);
+    const Image25 values(r.bytes);
+    // The differential corpus includes signed zero, so check coverage over
+    // all rows instead of requiring every generated value to be nonzero.
+    std::array<bool,6> seen{};
+    for (size_t i=0;i<16;++i) for (size_t k=0;k<6;++k)
+        seen[k] |= values.u64(i*48+k*8)!=0;
+    check(seen==std::array{false,true,false,true,true,true},"4.6 nested leaves and padding");
+    phase43::both<U (*)(U,double*)>(dir,rows,[](auto a,auto b) {
+        for (auto f : {a,b}) {
+            std::array<double,12> v{1,2,3,4,5,6,7,8,9,10,11,12};
+            check(f(2,v.data())==2 && v==std::array<double,12>{1,6,3,6,6,6,7,12,9,12,12,12},
+                  "4.6 48-byte nested struct stride");
+        }
+    });
+    const auto pixels = phase43::program("V:region_mut<u8,196608>","V","V=>rcx",R"(%v:u8 = const.u8(37)
+  wave.for %i = 0 to 196608 step 1 {
+    proof.terminates(steps = 196608)
+    proof.affine_bounds(%i < 196608)
+    store.scalar(V, %i, %v)
+  }
+  %last:u8 = load.scalar<u8>(V, 196607)
+  %n:u64 = cast.zext<u64>(%last)
+  wave.return(%n))","req proof.align(V, 1)\n  ensures writes(V)");
+    const s1::Entry framebuffer(parse(pixels));
+    check(framebuffer.report.tier1.pass,"4.6 literal 512 x 384 framebuffer");
+}
+
+void stack(const fs::path& dir,const Review& expect) {
+    const auto src = change(change(dispatch(),"max_stack_bytes=4096","max_stack_bytes=16384"),
+                            "proof.stack_bound(512)","proof.stack_bound(16384)");
+    for (bool stage1 : {false,true}) {
+        const auto test = [&](const std::string& source,bool ok,const char* why) {
+            expect(phase43::accepted(dir,source,stage1,"stack46.jots")==ok,
+                   std::format("4.6 Stage {} {}",int(stage1),why).c_str());
+        };
+        test(src,true,"16 KiB bounds");
+        test(change(src,"stack_bound(16384)","stack_bound(16385)"),false,"helper over 16 KiB");
+        test(change(src,"stack_bound(16384)","stack_bound(1)"),false,"undersized non-leaf helper");
+        test(change(src,"max_stack_bytes=16384","max_stack_bytes=16385"),false,"graph over 16 KiB");
+        test(change(src,"max_stack_bytes=16384","max_stack_bytes=1"),false,"undersized call graph");
+    }
+}
+
+void diagnostics(const fs::path& dir,const Review& expect) {
+    const auto src = "@import \"lib/strconv.jots\"\n"+change(dispatch(),"proof.stack_bound(512)","proof.stack_bound(16385)");
+    put(dir/"scope46.jots",src);
+    const auto exe = phase42::root/"bin"/(s3::windows ? "jot.exe" : "jot");
+    const auto [rc,err] = review_cli_json(dir,L"jot.exe verify scope46.jots --no-cache",exe,true);
+    expect(rc && (err.contains("scope46.jots:4:") || err.contains("scope46.jots:5:")) &&
+           err.contains("stack_bound") && !err.contains("strconv.jots:2:"),("4.6 helper diagnostic "+err).c_str());
+
+    // A2: the entry calls score_packet, which calls mix_u64. Only the
+    // latter is in the transitive closure of a request for the leaf.
+    const auto file = "examples/modular_hash_pipeline.jots";
+    fs::copy_file(phase42::root/file,dir/file,fs::copy_options::overwrite_existing);
+    const auto [status,json] = cli(dir,"verify "+std::string(file)+" --only mix_u64 --no-cache --json");
+    expect(!status && json.contains(R"("matched_span":"mix_u64")") && json.contains(R"("verdict":"VERIFIED")") &&
+           json.contains(R"("skipped_fns":1,)"),"4.6 --only mix_u64 should skip its caller score_packet");
+}
+
+// Each child starts with an empty process-local key cache. Give it a private
+// state directory so no test reads or changes the user's cache key.
+void cache(const fs::path& dir) {
+    const auto path = dir/"cache46";
+    put(dir/"cache46.jots",s1::program("stdio","%n:u64 = cap.stdio_write(Out, 1)\n  wave.return(%n)"));
+    const auto verify = [&](const char* state,bool hit,bool damaged) {
+        fs::create_directories(dir/state);
+        const phase44::Environment home(s3::windows ? "LOCALAPPDATA" : "XDG_STATE_HOME",(dir/state).string().c_str());
+        const auto [rc,json] = cli(dir,"verify cache46.jots --cache-dir cache46 --json");
+        check(!rc && ProjectionJson{json}.valid() && json.contains(R"("hybrid_verify":{"schema":"JOT-HYBRID/8 )") &&
+              json.contains(R"("verdict":"VERIFIED"},"cache":{"enabled":true,)") &&
+              json.contains(hit ? R"("hit":true)" : R"("hit":false,"key":)") &&
+              (hit || json.contains(R"("stored":true)")) &&
+              json.contains(damaged ? R"("corrupt_evicted":true)" : R"("corrupt_evicted":false)"),
+              "4.6 cache "+std::string(state)+" "+json.substr(json.size()>450 ? json.size()-450 : 0));
+    };
+    verify("user46a",false,false);
+    verify("user46a",true,false);
+    fs::path blob;
+    for (const auto& f : fs::directory_iterator(path)) if (f.path().extension()==".jcert") {
+        check(blob.empty(),"4.6 one cached unit");
+        blob = f.path();
+    }
+    check(!blob.empty() && fs::file_size(blob)>32,"4.6 cache entry");
+    flip_file_byte(blob);
+    verify("user46a",false,true);
+    verify("user46a",true,false);
+    fs::resize_file(blob,fs::file_size(blob)-32);
+    // Size mismatches are pruned on index load, before get() counts evictions.
+    verify("user46a",false,false);
+    verify("user46a",true,false);
+    verify("user46b",false,true);
+    verify("user46b",true,false);
+}
+
+// Verify the loader-visible program headers. A section name alone does not
+// establish that .dynamic is covered by PT_GNU_RELRO.
+void elf(const Image25& b,bool exe,bool arm) {
+    check(b.u32(0)==0x464c457f && b.u16(16)==3 && b.u16(18)==(arm ? 183 : 62) &&
+          b.u16(54)==56,"4.6 ELF64 ET_DYN and ISA");
+    U dyn = 0, relro = 0, base = UINT64_MAX;
+    for (size_t i=0;i<b.u16(56);++i) {
+        const auto h = b.u64(32)+56*i;
+        const auto type = b.u32(h);
+        check(type!=3,"4.6 ELF without interpreter");
+        if (type==1) base = std::min(base,b.u64(h+16)-b.u64(h+8));
+        if (type==2) { check(!dyn,"4.6 unique PT_DYNAMIC"); dyn = h; }
+        if (type==0x6474e552) relro = h;
+    }
+    check(base==0 && dyn && b.u64(dyn+32)%16==0,std::format("4.6 load bias {} dynamic {} exe {} ARM {}",base,dyn,exe,arm));
+    if (exe) {
+        s1::pie_dynamic(b,dyn,b.bytes.size());
+        for (size_t i=0;i<b.u16(60);++i) {
+            const auto type = b.u32(b.u64(40)+i*b.u16(58)+4);
+            check(type!=4 && type!=9 && type!=19,"4.6 no RELA, REL or RELR sections");
+        }
+        return;
+    }
+    check(relro && b.u32(relro+4)==4 && b.u64(relro+16)<=b.u64(dyn+16) &&
+          b.u64(relro+16)+b.u64(relro+40)>=b.u64(dyn+16)+b.u64(dyn+40),"4.6 RELRO covers dynamic table");
+    bool now = false, now1 = false, end = false;
+    for (U i=0;i<b.u64(dyn+32);i+=16) {
+        const auto off = b.u64(dyn+8)+i, tag = b.u64(off), val = b.u64(off+8);
+        if (!tag) { end = true; break; }
+        if (tag==30) now = (val&8)!=0;
+        if (tag==0x6ffffffb) now1 = (val&1)!=0;
+    }
+    check(now && now1 && end,"4.6 DF_BIND_NOW, DF_1_NOW and DT_NULL");
+}
+
+void pe(const Image25& b,bool exe) {
+    const size_t h = b.u32(60), opt = h+24;
+    check(b.u32(h)==0x4550 && b.u16(opt)==0x20b && b.u16(opt+70)==0x560,"4.6 PE32+ DLL characteristics");
+    if (!exe) {
+        check(b.u64(opt+80)>=0x10000,"4.6 DLL stack commit");
+        return;
+    }
+    const size_t iat = b.u32(opt+112+12*8), bytes = b.u32(opt+116+12*8);
+    bool ro = false, data = false;
+    for (size_t i=0;i<b.u16(h+6);++i) {
+        const auto section = opt+b.u16(h+20)+40*i;
+        if (b.name(section)==".data") data = b.u32(section+8)>0 && !b.u32(section+16);
+        if (b.name(section)==".rdata") {
+            const size_t va = b.u32(section+12);
+            ro = (b.u32(section+36)&0xe0000000u)==0x40000000 && bytes>=16 && iat>=va &&
+                 iat+bytes<=va+b.u32(section+8) && iat+bytes<=va+b.u32(section+16);
+        }
+    }
+    check(ro && data,"4.6 IAT in read-only .rdata and zero raw bytes in .data");
+}
+
+void formats(const fs::path& dir) {
+    put(dir/"formats46.jots",phase41::module(1));
+    for (const std::string fmt : {"elf-exe","elf-so","pe-exe","dll"}) {
+        for (int stage : {0,1,2}) {
+            const bool arm = stage==2;
+            if (arm && !fmt.starts_with("elf")) continue;
+            std::string bytes;
+            if (stage==1) bytes = s3::build(dir,"formats46.jots","formats46.bin",fmt);
+            else {
+                const auto [rc,out] = cli(dir,"build formats46.jots --no-cache --format "+fmt+
+                                          (arm ? " --arch arm64" : "")+" -o formats46.bin");
+                check(!rc && out.contains("VERIFIED"),"4.6 "+fmt+" "+out);
+                bytes = file25(dir/"formats46.bin");
+            }
+            const Image25 image(View{reinterpret_cast<const uint8_t*>(bytes.data()),bytes.size()});
+            if (fmt.starts_with("elf")) elf(image,fmt=="elf-exe",arm);
+            else pe(image,fmt=="pe-exe");
+        }
+    }
+}
+
+void policy(const fs::path& dir) {
+    const phase44::Environment listed("JOT_QA46","yes"), other("JOT_NO46","hidden");
+    const auto root = dir/"root46";
+    fs::create_directory(root);
+    phase44::Probe p;
+    p.eq("cap.args_copy(0, V, 64)","8");
+    p.eq("cap.env_get(V, 8, B, 64)","3");
+    p.eq("cap.args_copy(1, V, 64)","6");
+    p.eq("cap.fs_write_exec(V, 6, B, 3)","3");
+    p.eq("cap.fs_read(V, 6, B, 64)","3");
+    p.add("%ip:u64 = const.u64(2130706433)");
+    p.add("%s:u64 = cap.net_udp_bind(%ip, 0)");
+    p.eq("cap.net_close(%s)","0");
+    p.eq("cap.parallel_for(part, 8, 4, V, B, 1)","10");
+    const std::string grants = "args,env,fs_write,fs_read,parallel,net";
+    const auto source = [&](const phase44::Probe& probe) {
+        put(dir/"policy46.jots",phase44::unit(grants,probe.body(),phase44::worker));
+    };
+    source(p);
+    const auto [rc,out] = cli(dir,"run policy46.jots --no-cache --json --sandbox root46 --allow "+grants+
+                              " --arg JOT_QA46 --arg out46x --env-pass JOT_QA46 --max-parallel-threads 2");
+    const auto written = [&] {
+        const auto file = root/"out46x";
+        check(file25(file)=="yes" && !fs::exists(dir/"out46x"),"4.6 sandboxed executable write");
+#ifndef _WIN32
+        check((fs::status(file).permissions()&fs::perms::all)==fs::perms(0755),"4.6 fs_write_exec 0755");
+#endif
+        fs::remove(file);
+    };
+    check(!rc && out.contains(R"("result":"0")"),"4.6 supervised policy "+out);
+    written();
+    p.eq("cap.args_copy(2, V, 64)","8");
+    p.eq("cap.env_get(V, 8, B, 64)","%none");
+    source(p);
+    for (const auto* fmt : {s3::native,s3::cross}) {
+        const auto [status,log] = cli(dir,"build policy46.jots --no-cache --format "+std::string(fmt)+
+            " -o policy46.exe --sandbox root46 --net-loopback-only --env-allow JOT_OTHER,JOT_QA46 --max-parallel-threads 2");
+        check(!status && log.contains("JOT-HYBRID/8 VERIFIED"),"4.6 embedded policy "+log);
+        if (std::string_view(fmt)==s3::native) {
+            s1::run(dir/"policy46.exe",{"JOT_QA46","out46x","JOT_NO46"},0);
+            written();
+        }
+    }
+}
+
+void handles(const fs::path& dir) {
+    phase44::Probe p;
+    p.eq("cap.args_copy(0, V, 64)","7");
+    for (const std::string create : {"cap.fs_open(V, 7, 1)","cap.arena_create(1, 64)"}) {
+        const std::string close = create.contains("fs_open") ? "cap.fs_close" : "cap.arena_free";
+        p.eq(create,"65537");
+        p.eq(close+"(65537)","0");
+        p.eq(create,"131073");
+        p.eq(close+"(65537)","%none");
+        p.eq(close+"(131073)","0");
+    }
+    put(dir/"input46","test");
+    const std::string grants = "fs_read,args,alloc";
+    put(dir/"probe44.jots",phase44::unit(grants,p.body()));
+    phase44::supervised(dir,grants,"--arg input46",6);
+    for (const auto& exe : phase44::images(dir,"probe44.jots","handles46")) s1::run(exe,{"input46"},0);
+    const auto page = CapResources::page_bytes();
+    check(cap_detail::kArenaMaxBytes==U(1)<<32 && CapResources::round_to_pages(1)==page &&
+          CapResources::round_to_pages(page)==page && CapResources::round_to_pages(page+1)==2*page,
+          "4.6 arena reservation limit and committed page boundaries");
+}
+
+void accounting(const Review& expect) {
+    CapPolicy policy;
+    CapContext c;
+    c.policy = &policy;
+    const U page = CapResources::page_bytes();
+    policy.max_alloc_bytes = page;
+    const auto arena = cap_detail::dispatch44(c,kOpArenaCreate,{1,page+1});
+    expect(arena!=kCapFailure && c.res && c.res->alloc_bytes==page &&
+           c.res->arenas[0].reserved==4*page,"4.6 one committed page and two arena guards");
+    expect(cap_detail::dispatch44(c,kOpArenaCreate,{1,1})==kCapFailure && c.telemetry.last_error=="cap.quota_exceeded",
+           "4.6 allocation quota uses whole pages");
+    expect(cap_detail::dispatch44(c,kOpArenaFree,{arena})==0 && c.res && !c.res->alloc_bytes,
+           "4.6 free returns the page charge");
+    expect(cap_detail::dispatch44(c,kOpArenaCreate,{1,(U(1)<<32)+1})==kCapFailure && c.telemetry.last_error=="cap.alloc_args",
+           "4.6 arena reservation over 4 GiB");
+
+    alignas(64) std::array<uint8_t,64> data{};
+    const U base = uintptr_t(data.data());
+    c.region_count = 1;
+    c.regions[0] = {base,data.size(),true};
+    policy.max_io_bytes = 32;
+    auto& f = policy.ffi_table[1];
+    f.fn = [](U,U n,U,U m) -> U { return n+m; };
+    f.args[0] = {FfiArgKind::ReadBuf,1,8};
+    f.args[2] = {FfiArgKind::WriteBuf,3,8};
+    const auto call = [&](U off) { return cap_detail::dispatch44(c,kOpFfiCall,{1,base,16,base+off,16}); };
+    expect(call(8)==kCapFailure && c.telemetry.last_error=="cap.ffi_alias","4.6 overlapping FFI buffers");
+    expect(call(17)==kCapFailure && c.telemetry.last_error=="cap.ffi_align","4.6 FFI element alignment");
+    expect(!c.telemetry.io_bytes && call(16)==32 && c.telemetry.io_bytes==32,"4.6 adjacent FFI buffers at exact quota");
+    expect(call(16)==kCapFailure && c.telemetry.last_error=="cap.quota_exceeded" && c.telemetry.io_bytes==32,
+           "4.6 FFI quota exhausted");
+    abi::KernelCtx ctx{};
+    ctx.cap_ctx = &c;
+    c.ctx = &ctx;
+    ctx.region_count = c.region_count;
+    ctx.region_bounds[0] = c.regions[0];
+    c.effective_caps = kCapArgs;
+    const cap_detail::ActiveScope active(&ctx,&c);
+    {
+        const cap_detail::FfiScope callback;
+        const cap_detail::ActiveScope nested(&ctx,&c);
+        expect(cap_detail::dispatch(kOpArgsCount,&ctx)==kCapFailure && c.telemetry.last_error=="cap.reentrant",
+               "4.6 nested scope during FFI");
+    }
+    expect(cap_detail::dispatch(kOpArgsCount,&ctx)==0,"4.6 gate restored after FFI");
+}
+
+void timing(const fs::path& dir,const Review& expect) {
+    using Clock = std::chrono::steady_clock;
+    for (const auto& [name,limit] : {std::pair{"app_tetris",15.0},{"app_3d_viewer",8.0},
+                                    {"app_sci_navier_stokes_2d",5.0},{"app_sci_navier_stokes_2d --only ns_step",1.0}}) {
+        const std::string label(name);
+        const bool focus = label.contains(" --only");
+        const auto file = "examples/"+label.substr(0,label.find(' '))+".jots";
+        fs::copy_file(phase42::root/file,dir/file,fs::copy_options::overwrite_existing);
+        const auto cmd = "verify "+file+" --no-cache --json"+(focus ? " --only ns_step" : "");
+        const auto start = Clock::now();
+        const auto [rc,out] = cli(dir,cmd);
+        const double seconds = std::chrono::duration<double>(Clock::now()-start).count();
+        std::printf("[4.6] %s %.3f s (limit %.1f s)\n",name,seconds,limit);
+        const bool verified = !rc && ProjectionJson{out}.valid() && out.contains(R"("verdict":"VERIFIED")") &&
+            out.contains(R"("tcb_x64":"VERIFIED")") && (focus ?
+                out.contains(R"("matched_span":"ns_step_worker")") && out.contains(R"("hybrid":"SKIPPED")") :
+                out.contains(R"("hybrid_verify":{"schema":"JOT-HYBRID/8 )") && out.contains(R"("cache":{"enabled":false)"));
+        expect(verified,("4.6 verified "+label).c_str());
+        expect(verified && seconds<=limit,("4.6 wall time "+label).c_str());
+    }
+}
+
+void sockets(const fs::path& dir,const Review& expect) {
+    phase44::Probe p;
+    p.add("%ip:u64 = const.u64(2130706433)");
+    p.add("%timeout:u64 = isub(%none, 1)");
+    p.add("%listener:u64 = cap.net_tcp_listen(%ip, 0)");
+    p.add("%port:u64 = cap.net_local_port(%listener)");
+    p.add("%client:u64 = cap.net_tcp_connect(%ip, %port, 2000)");
+    p.add("%peer:u64 = cap.net_tcp_accept(%listener, 2000)");
+    p.eq("cap.net_recv(%peer, B, 64, 40)","%timeout");
+    p.eq("cap.net_send(%client, V, 1)","1");
+    p.eq("cap.net_recv(%peer, B, 64, 2000)","1");
+    for (const std::string h : {"%client","%peer","%listener"}) p.eq("cap.net_close("+h+")","0");
+    put(dir/"probe44.jots",phase44::unit("net",p.body()));
+    const auto log = phase44::supervised(dir,"net","");
+    expect(log.contains(R"("io_bytes":2,)"),"4.6 timeout and short receive charge only transferred bytes");
+    for (const auto& exe : phase44::images(dir,"probe44.jots","tcp46","--net-loopback-only")) {
+        const auto start = std::chrono::steady_clock::now();
+        const auto [rc,out] = s1::child(exe,{});
+        const auto ms = std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
+        expect(!rc && out.empty() && ms>=30 && ms<3000,
+               std::format("4.6 {} idle receive followed by short read ({:.1f} ms)",exe.filename().string(),ms).c_str());
+    }
+}
+
+void cancellation(const Review& expect) {
+    const s1::Entry e(parse(phase445::parallel("")));
+    const auto loaded = require(ExecutableUnit::load(e.code,e.cert,generic_abi,32));
+    CapPolicy policy;
+    alignas(64) uint8_t in[64]{}, out[64]{};
+    for (bool timed : {false,true}) {
+        SupervisoryWatchdog wd({timed ? 2u : 0u,0});
+        CapContext c;
+        c.policy = &policy;
+        c.watchdog = &wd;
+        c.region_count = 2;
+        c.regions[0] = {uintptr_t(in),64,false};
+        c.regions[1] = {uintptr_t(out),64,true};
+        for (const auto& w : loaded.parallel_workers())
+            c.parallel.push_back({uintptr_t(loaded.address())+loaded.fn_spans().at(w.span).offset,w.in_bytes,w.out_bytes});
+        if (!timed) wd.cancel();
+        const auto limit = std::chrono::steady_clock::now()+std::chrono::seconds(3);
+        while (!wd.tripped() && std::chrono::steady_clock::now()<limit) std::this_thread::yield();
+        expect(wd.reason()==(timed ? WatchdogReason::DeadlineExceeded : WatchdogReason::ManualCancel) &&
+               cap_detail::parallel_for(c,{0,8,4,uintptr_t(in),uintptr_t(out),1})==kCapFailure &&
+               c.telemetry.last_error=="cap.watchdog_tripped" && !c.parallel_pool,
+               timed ? "4.6 expired parallel deadline" : "4.6 cancelled parallel dispatch");
+    }
+}
+
+void local_output(const fs::path& dir,const Review& expect) {
+    const auto source = phase44::unit("stdio",R"(%buf:local_mut<u8, 8> = local.buf<u8, 8>()
+  %a:u8 = const.u8(65)
+  store.scalar(%buf, 0, %a)
+  %w:u64 = cap.stdio_write(%buf, 1)
+  wave.return(%w))");
+    put(dir/"local46.jots",source);
+    const auto [rc,out] = cli(dir,"run local46.jots --json --no-cache --allow stdio");
+    expect(!rc && out.contains(R"("result":"1")") && out.contains(R"("stdout_text":"A")"),
+           std::format("4.6 host cap.stdio_write(local.buf, 1) should print A (exit {}, buffer_bounds={})",
+                       rc,out.contains("cap.buffer_bounds")).c_str());
+    for (const auto& exe : phase44::images(dir,"local46.jots","local46")) {
+        const auto [status,bytes] = s1::child(exe,{});
+        expect(status==1 && bytes=="A",std::format("4.6 {} cap.stdio_write(local.buf, 1) returned {}, output {} B",
+               exe.filename().string(),status,bytes.size()).c_str());
+    }
+}
+
+void frames(const Review& expect) {
+    // Use the encoder's normal prologue and an aligned direct call. Only the
+    // per-frame bound (including the next return address) is tight here.
+    const auto certify = [](uint32_t frame) {
+        Graph22 graph;
+        CodeBuffer b;
+        Asm a(b);
+        const auto callee = b.new_label();
+        a.push_r64(x64::RBX);
+        a.sub_rsp_imm(frame);
+        a.call_rel32(callee);
+        a.add_rsp_imm(frame);
+        a.pop_r64(x64::RBX);
+        a.ret();
+        graph.spans.front().size = uint32_t(b.bytes.size());
+        graph.spans.front().max_scratch = 4096;
+        b.bytes.resize(64,0x90);
+        b.bind(callee);
+        b.finalize();
+        std::copy(b.bytes.begin(),b.bytes.end(),graph.code.begin());
+        graph.policy.max_stack_bytes = 16384;
+        return graph.cert();
+    };
+    expect(certify(4080).verified,"4.6 calling frame 4080 B with stack headroom");
+    const auto full = certify(4096);
+    expect(!full.verified && reports(full,"abi.stack_bound_exceeded"),"4.6 calling frame 4096 B plus return address");
+}
+
+void budgets(const Review& expect) {
+    // At the budget exit the result is 1. The source condition would still
+    // hold, so its negation cannot justify a proof that 3 < result.
+    const auto src = phase44::unit("none",R"(wave.while iter(%idx = %z) -> (%r) {
+    proof.terminates(max_steps = 1)
+    %go:bool = cmp.lt(%idx, 4)
+    wave.cond(%go)
+    %next:u64 = iadd(%idx, 1)
+    wave.yield(%next)
+  }
+  %three:u64 = const.u64(3)
+  proof.bounds(%three < %r)
+  wave.return(%r))");
+    const auto ir = parse(src);
+    const auto code = require(compile_unit(ir)).code;
+    const auto report = verify_hybrid(ir,code,recertify(ir,code));
+    expect(!report.verified && reports(report.tier2,"tier2.p22_bounds"),"4.6 max_steps exit does not imply !cond");
+    // A bounded increment can establish the lower bound of the partition.
+    // An unrelated condition on the loop cannot supply that fact.
+    const auto body = change(phase445::partition,"wave.cond(%go)","%work:bool = cmp.lt(begin, end)\n    wave.cond(%work)");
+    const auto guarded = change(body,"store.scalar(Out, %c, %x)","wave.if (%go) {\n      store.scalar(Out, %c, %x)\n    }");
+    expect(phase445::diagnostic(parse(phase445::parallel(guarded)),"parallel.race_write"),
+           "4.6 worker increment needs a non-wrapping induction bound");
+}
+} // namespace phase46
+
+void test_phase_4_6(const fs::path& dir) {
+    phase46::patterns(dir);
+    phase46::cache(dir);
+    phase46::formats(dir);
+    phase46::policy(dir);
+    phase46::handles(dir);
+}
+
+void review_phase_4_6(const fs::path& dir,const phase445::Review& expect) {
+    phase46::context(expect);
+    phase46::solver(expect);
+    phase46::stack(dir,expect);
+    phase46::diagnostics(dir,expect);
+    phase46::accounting(expect);
+    phase46::frames(expect);
+    phase46::budgets(expect);
+    phase46::sockets(dir,expect);
+    phase46::cancellation(expect);
+    phase46::local_output(dir,expect);
+    phase46::timing(dir,expect);
+}
+
 bool review_checks(const Example& dot, const Example& filter, std::span<const Example> lowerings, const WaveSuite& w,
                    const GemmFixture& gemm, const SiliconPhysicsProfile& profile, const AotFixture& nt, const Phase21& phase21,
                    const Phase22& phase22, const StdlibKernels& phase23, const Phase24& phase24, const s1::Examples& standalone,
@@ -16271,6 +16853,10 @@ bool review_checks(const Example& dot, const Example& filter, std::span<const Ex
     review_phase_4_5(bootstrap_dir,expect);
     const unsigned failed_45 = failures - failed_before_45;
     std::printf("[review] Phase 4.5: %u passed, %u failed\n", checks - before_45 - failed_45, failed_45);
+    const unsigned before_46 = checks, failed_before_46 = failures;
+    review_phase_4_6(bootstrap_dir,expect);
+    const unsigned failed_46 = failures - failed_before_46;
+    std::printf("[review] Phase 4.6: %u passed, %u failed\n", checks - before_46 - failed_46, failed_46);
     std::printf("[review] total: %u passed, %u failed\n", checks - failures, failures);
     return failures == 0;
 }
@@ -16304,44 +16890,44 @@ int main(int argc, char** argv) {
         test_codec(dot);
         for (const Example& f : filters) test_codec(f);
         test_bad_binary();
-        std::puts("[1/47] PASS  IR codec, Merkle roots, SHA-256 and 4096 guarded decoder inputs");
+        std::puts("[1/48] PASS  IR codec, Merkle roots, SHA-256 and 4096 guarded decoder inputs");
         test_bad_code();
         test_decoder_buffers();
         const ExecutableUnit dot_unit = test_unit(dot);
         std::vector<ExecutableUnit> filter_units;
         for (const Example& f : filters) filter_units.push_back(test_unit(f));
-        std::puts("[2/47] PASS  validators, certificates, RX mappings and 8192 guarded decoder inputs (4 filter lowerings)");
+        std::puts("[2/48] PASS  validators, certificates, RX mappings and 8192 guarded decoder inputs (4 filter lowerings)");
         for (const auto& u : filter_units) test_guard_pages(Kernels{dot_unit, u});
-        std::puts("[3/47] PASS  PAGE_NOACCESS, canaries, 510 vector and tail masks, FFI gates");
+        std::puts("[3/48] PASS  PAGE_NOACCESS, canaries, 510 vector and tail masks, FFI gates");
         for (const auto& u : filter_units) test_ieee(Kernels{dot_unit, u});
-        std::puts("[4/47] PASS  IEEE-754, condition-scaled dot bounds and bit-exact stable filtering");
+        std::puts("[4/48] PASS  IEEE-754, condition-scaled dot bounds and bit-exact stable filtering");
         for (const auto& u : filter_units) test_abi(Kernels{dot_unit, u});
-        std::puts("[5/47] PASS  Win64 nonvolatile registers and MXCSR (every AOT regime entry)");
+        std::puts("[5/48] PASS  Win64 nonvolatile registers and MXCSR (every AOT regime entry)");
         static constexpr const char* kNames[] = {"aot_default", "v01", "c1", "a1"};
         for (size_t i = 0; i < filter_units.size(); ++i) test_regime_boundaries(filter_units[i], kNames[i]);
-        std::puts("[6/47] PASS  AOT regime boundaries: 15 N x out%64 in {0,32} x 6 selectivity patterns, PAGE_NOACCESS");
+        std::puts("[6/48] PASS  AOT regime boundaries: 15 N x out%64 in {0,32} x 6 selectivity patterns, PAGE_NOACCESS");
         test_vsib();
         const WaveSuite wave;
-        std::puts("[7/47] PASS  VSIB, four @wave examples, TCB, hybrid verification and RX loading");
+        std::puts("[7/48] PASS  VSIB, four @wave examples, TCB, hybrid verification and RX loading");
         test_wave_dense(wave);
-        std::puts("[8/47] PASS  dense @wave kernels, guard pages, IEEE-754, FFI, Win64 registers and MXCSR");
+        std::puts("[8/48] PASS  dense @wave kernels, guard pages, IEEE-754, FFI, Win64 registers and MXCSR");
         test_spmv(wave.spmv.unit);
-        std::puts("[9/47] PASS  sealed CSR, guarded SpMV rows 0..35, accuracy, immutability and ABI");
+        std::puts("[9/48] PASS  sealed CSR, guarded SpMV rows 0..35, accuracy, immutability and ABI");
         test_sat_bv();
         test_hybrid_rejections(wave);
-        std::puts("[10/47] PASS  SAT models, pigeonholes, BV proofs and counterexamples, Tier 1/2/3 rejections");
+        std::puts("[10/48] PASS  SAT models, pigeonholes, BV proofs and counterexamples, Tier 1/2/3 rejections");
         test_cache(wave);
-        std::puts("[11/47] PASS  proof cache reload, corruption recovery and LRU quota");
+        std::puts("[11/48] PASS  proof cache reload, corruption recovery and LRU quota");
         const GemmFixture gemm;
         test_frame_grammar();
         test_frame_binding(gemm);
         test_probe_abi();
-        std::puts("[12/47] PASS  abi.spill_frame, certificate and cache binding, three Win64 probe ABIs");
+        std::puts("[12/48] PASS  abi.spill_frame, certificate and cache binding, three Win64 probe ABIs");
         check_gemm_grid(gemm.unit);
         test_gemm_gates(gemm.unit);
         test_gemm_hybrid(gemm);
         const auto profile = test_silicon(gemm);
-        std::puts("[13/47] PASS  guarded GEMM, hybrid mutations, silicon probes and superopt winner");
+        std::puts("[13/48] PASS  guarded GEMM, hybrid mutations, silicon probes and superopt winner");
         const AotFixture nt;
         test_nt_exits();
         test_nt_axpy(nt.unit);
@@ -16352,90 +16938,92 @@ int main(int argc, char** argv) {
             test_mt_gemm(*pool, gemm.unit);
             test_mt_spmv(*pool, wave.spmv.unit);
         }
-        std::puts("[14/47] PASS  AOT NT exits, cache v4, guarded AXPY, SPSC, P-cores, GEMM and CSR partitions");
+        std::puts("[14/48] PASS  AOT NT exits, cache v4, guarded AXPY, SPSC, P-cores, GEMM and CSR partitions");
         test_arm_rejections();
         for (const auto* w : {&wave.axpy, &wave.clamp, &wave.dot, &wave.spmv})
             test_arm_unit(w->input, w->unit, dot.ir);
         test_arm_unit(dot, dot_unit, dot.ir);
         test_arm_unit(nt.input, nt.unit, dot.ir);
-        std::puts("[15/47] PASS  ARM64 TCB, AAPCS64, emulator guards and six native cross-ISA comparisons");
+        std::puts("[15/48] PASS  ARM64 TCB, AAPCS64, emulator guards and six native cross-ISA comparisons");
         for (const auto* e : {&dot, &wave.dot.input, &wave.spmv.input, &nt.input, &gemm.input}) test_projection(*e);
-        std::puts("[16/47] PASS  projector, three architectures, text, Markdown, JSON and unavailable GEMM");
+        std::puts("[16/48] PASS  projector, three architectures, text, Markdown, JSON and unavailable GEMM");
         const Phase21 p;
         test_types21(p.hash.input, p.dot.input);
         test_decoder21();
         test_gate21(p);
-        std::puts("[17/47] PASS  Phase 2.1 type layouts, decoder widths, division hazards and generic FFI ingress");
+        std::puts("[17/48] PASS  Phase 2.1 type layouts, decoder widths, division hazards and generic FFI ingress");
         test_examples21(p);
         test_ops21();
-        std::puts("[18/47] PASS  Phase 2.1 generic examples, cache, guard pages, numerical bounds and ABI");
+        std::puts("[18/48] PASS  Phase 2.1 generic examples, cache, guard pages, numerical bounds and ABI");
         test_projection21(p);
-        std::puts("[19/47] PASS  Phase 2.1 typed projections, JSON CLI and ARM64 unavailable reporting");
+        std::puts("[19/48] PASS  Phase 2.1 typed projections, JSON CLI and ARM64 unavailable reporting");
         const Phase22 q;
         test_contracts22(q);
-        std::puts("[20/47] PASS  Phase 2.2 IR, guarded division, call graphs, JOT-CERT/5 and JOT-CACHE/5");
+        std::puts("[20/48] PASS  Phase 2.2 IR, guarded division, call graphs, JOT-CERT/5 and JOT-CACHE/5");
         test_native22(q);
         test_ops22();
-        std::puts("[21/47] PASS  Phase 2.2 native control flow, checked arithmetic, spills, helpers and Win64 ABI");
+        std::puts("[21/48] PASS  Phase 2.2 native control flow, checked arithmetic, spills, helpers and Win64 ABI");
         test_hybrid22(q);
         test_projection22(q);
         const auto bench = test_bench22(q);
-        std::puts("[22/47] PASS  JOT-HYBRID/7 mutations, Phase 2.2 projections and benchmark JSON");
+        std::puts("[22/48] PASS  JOT-HYBRID/7 mutations, Phase 2.2 projections and benchmark JSON");
         const auto lib = require(StdlibKernels::build(std::filesystem::path(__FILE__).parent_path().parent_path() / "stdlib"));
         test_arena23(lib);
-        std::puts("[23/47] PASS  VA guards, growth, scope reclamation, contract authentication and FFI gates");
+        std::puts("[23/48] PASS  VA guards, growth, scope reclamation, contract authentication and FFI gates");
         test_native23(lib);
-        std::puts("[24/47] PASS  five certified RX stdlib containers, native edge cases and Win64 ABI");
+        std::puts("[24/48] PASS  five certified RX stdlib containers, native edge cases and Win64 ABI");
         test_audit23(lib, bench);
-        std::puts("[25/47] PASS  JOT-HYBRID/7 container mutations, audit projections and benchmark JSON");
+        std::puts("[25/48] PASS  JOT-HYBRID/7 container mutations, audit projections and benchmark JSON");
         const Phase24 caps;
         test_contract24(caps);
-        std::puts("[26/47] PASS  capability grants, sealed gates, JOT-CERT/6, JOT-CACHE/6, quotas and watchdog");
+        std::puts("[26/48] PASS  capability grants, sealed gates, JOT-CERT/6, JOT-CACHE/6, quotas and watchdog");
         test_native24(caps);
-        std::puts("[27/47] PASS  supervised WaveGeneric I/O, Newton cancellation and Win64 ABI");
+        std::puts("[27/48] PASS  supervised WaveGeneric I/O, Newton cancellation and Win64 ABI");
         test_audit24(caps, bench);
-        std::puts("[28/47] PASS  JOT-HYBRID/8 mutations, capability audit, jot run and benchmark JSON");
+        std::puts("[28/48] PASS  JOT-HYBRID/8 mutations, capability audit, jot run and benchmark JSON");
         test_aot25(p, q, lib, caps);
-        std::puts("[29/47] PASS  deterministic COFF/PE, ELF64, C/Rust bindings and five live native libraries");
+        std::puts("[29/48] PASS  deterministic COFF/PE, ELF64, C/Rust bindings and five live native libraries");
         test_arm25(dot, dot_unit, wave, nt, p, q, lib, caps);
-        std::puts("[30/47] PASS  20 ARM64 certificates, AAPCS64, emulator parity, frame and call rejections");
+        std::puts("[30/48] PASS  20 ARM64 certificates, AAPCS64, emulator parity, frame and call rejections");
         test_cli25(p, q, lib, caps, gemm, bench);
-        std::puts("[31/47] PASS  jot build, live ARM64 views and Phase 2.5 benchmark JSON");
+        std::puts("[31/48] PASS  jot build, live ARM64 views and Phase 2.5 benchmark JSON");
         const s1::Examples standalone;
         suite_phase_s1_standalone_executables(standalone, p, wave, bench);
-        std::puts("[32/47] PASS  standalone PE32+ and ELF64, gate sealing, CLI contracts and native child processes");
+        std::puts("[32/48] PASS  standalone PE32+ and ELF64, gate sealing, CLI contracts and native child processes");
         const s1::Entry table(s2::table_program());
         suite_phase_s2_self_hosting_extensions(table, bench);
-        std::puts("[33/47] PASS  imports, constant tables, six AOT formats, supervised and standalone CLI, 1024 spans");
+        std::puts("[33/48] PASS  imports, constant tables, six AOT formats, supervised and standalone CLI, 1024 spans");
         const TempCache bootstrap;
         suite_phase_s3_self_hosted_bootstrap(bootstrap.path, bench);
-        std::puts("[34/47] PASS  self-hosted compiler, three-stage bootstrap, PE/ELF provenance and CLI parity");
+        std::puts("[34/48] PASS  self-hosted compiler, three-stage bootstrap, PE/ELF provenance and CLI parity");
         suite_phase_s4a_optimizing_stage1(bootstrap.path, dot_unit, wave, p, q, lib);
-        std::puts("[35/47] PASS  optimizing stage1, 13 PE/ELF library pairs, native ABI and Stage 0 parity");
+        std::puts("[35/48] PASS  optimizing stage1, 13 PE/ELF library pairs, native ABI and Stage 0 parity");
         suite_phase_s5_self_cert_and_codegen(bootstrap.path, wave, lib);
-        std::puts("[36/47] PASS  JOT-S1-CERT/1, self-verification, guarded append, FMA cursors, hash map and UTF-8");
+        std::puts("[36/48] PASS  JOT-S1-CERT/1, self-verification, guarded append, FMA cursors, hash map and UTF-8");
         test_phase_3_1_dense_linalg_streaming(bootstrap.path);
-        std::puts("[37/47] PASS  certified GEMM, GEMV and non-temporal triad, native and ARM64 parity");
+        std::puts("[37/48] PASS  certified GEMM, GEMV and non-temporal triad, native and ARM64 parity");
         test_phase_3_2_sparse_fft_stencil(bootstrap.path);
-        std::puts("[38/47] PASS  sealed SpMV, radix-4 FFT and heat stencil, Stage 0, Stage 1 and ARM64 parity");
+        std::puts("[38/48] PASS  sealed SpMV, radix-4 FFT and heat stencil, Stage 0, Stage 1 and ARM64 parity");
         test_phase_3_3_ai_inference_kernels(bootstrap.path);
-        std::puts("[39/47] PASS  Q8 GEMV/GEMM, RMSNorm, softmax, online attention and fexp.fast on both stages and ARM64");
+        std::puts("[39/48] PASS  Q8 GEMV/GEMM, RMSNorm, softmax, online attention and fexp.fast on both stages and ARM64");
         test_phase_3_5_perf_and_low_memory(bootstrap.path, lib);
-        std::puts("[40/47] PASS  Phase 3.5 numerical grids, long UTF-8, ARM64 parity and memory budgets");
+        std::puts("[40/48] PASS  Phase 3.5 numerical grids, long UTF-8, ARM64 parity and memory budgets");
         test_phase_4_1_realtime(bootstrap.path);
-        std::puts("[41/47] PASS  2047 helpers with and without a gate, sound loop bounds, real-time proofs, SPSC, fixed steps, pacing and three cross-ISA replays");
+        std::puts("[41/48] PASS  2047 helpers with and without a gate, sound loop bounds, real-time proofs, SPSC, fixed steps, pacing and three cross-ISA replays");
         test_phase_4_2_gpu_ptx(bootstrap.path);
-        std::puts("[42/47] PASS  PTX certificates, CTA/warp emulation, eight numerical oracles, AOT, projector and CUDA runtime");
+        std::puts("[42/48] PASS  PTX certificates, CTA/warp emulation, eight numerical oracles, AOT, projector and CUDA runtime");
         test_phase_4_2_5_consolidation(bootstrap.path);
-        std::puts("[43/47] PASS  Stage 1 arenas, ARM64 WCET and ELF, optimized GPU tiles, reductions and attention");
+        std::puts("[43/48] PASS  Stage 1 arenas, ARM64 WCET and ELF, optimized GPU tiles, reductions and attention");
         test_phase_4_3(bootstrap.path);
-        std::puts("[44/47] PASS  Phase 4.3 numerics, structures, local buffers, ABI, diagnostics, libraries, FFT, RK4 and CSV");
+        std::puts("[44/48] PASS  Phase 4.3 numerics, structures, local buffers, ABI, diagnostics, libraries, FFT, RK4 and CSV");
         test_phase_4_4(bootstrap.path);
-        std::puts("[45/47] PASS  Phase 4.4 streaming I/O, arenas, sockets, FFI, parallel workers, JSON, analyzer, HTTP and Monte Carlo");
+        std::puts("[45/48] PASS  Phase 4.4 streaming I/O, arenas, sockets, FFI, parallel workers, JSON, analyzer, HTTP and Monte Carlo");
         test_phase_4_4_5(bootstrap.path);
-        std::puts("[46/47] PASS  Phase 4.4.5 compiler, worker safety, ABI, resource limits, runtime, CUDA and libraries");
+        std::puts("[46/48] PASS  Phase 4.4.5 compiler, worker safety, ABI, resource limits, runtime, CUDA and libraries");
         test_phase_4_5(bootstrap.path);
-        std::puts("[47/47] PASS  Phase 4.5 focused verification, inlining, persistent workers, ECS, spatial grid and CPU/GPU physics");
+        std::puts("[47/48] PASS  Phase 4.5 focused verification, inlining, persistent workers, ECS, spatial grid and CPU/GPU physics");
+        test_phase_4_6(bootstrap.path);
+        std::puts("[48/48] PASS  Phase 4.6 application patterns, cache recovery, image headers, policy and handle generations");
         if (review && !review_checks(dot, filter, filters, wave, gemm, profile, nt, p, q, lib, caps, standalone, table, bench, bootstrap.path)) return 1;
         return 0;
     } catch (const std::exception& e) {
