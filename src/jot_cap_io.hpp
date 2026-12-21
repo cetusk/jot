@@ -412,6 +412,9 @@ struct CapContext {
     // stack_lo: set by the dispatcher on every call, clamped to [stack_hi - stack_bytes, stack_hi].
     uint32_t stack_bytes = 0;
     uint64_t stack_hi = 0, stack_lo = 0;
+    // Phase 4.7B: the unit's immutable @const tables (without the pool's sentinel), set by the gate for the call that runs:
+    // buffers the host only reads may lie in them.
+    uint64_t pool_lo = 0, pool_hi = 0;
     size_t stdin_pos = 0;
     std::unique_ptr<CapResources> res;  // Phase 4.4: created by the first fd / arena / socket operation
     // Phase 4.4B: the unit's verified parallel worker table (worker id -> entry address, region extents), set by the
@@ -477,8 +480,9 @@ inline uint64_t fail(CapContext& c, const char* code) noexcept {
     return kCapFailure;
 }
 
-// [ptr, ptr + len) lies inside one live region argument (and a writable one when `write`), or inside the stack window of a
-// unit that uses local.buf (always writable). len == 0 touches nothing and is always in bounds.
+// [ptr, ptr + len) lies inside one live region argument (and a writable one when `write`), inside the stack window of a
+// unit that uses local.buf (always writable), or, for the host's reads only, inside the unit's @const tables. len == 0 touches
+// nothing and is always in bounds.
 inline bool in_bounds(const CapContext& c, uint64_t ptr, uint64_t len, bool write) noexcept {
     if (len == 0) return true;
     if (ptr > std::numeric_limits<uint64_t>::max() - len) return false;
@@ -488,6 +492,7 @@ inline bool in_bounds(const CapContext& c, uint64_t ptr, uint64_t len, bool writ
         if (n == 0 || lo > std::numeric_limits<uint64_t>::max() - n) continue;
         if (ptr >= lo && ptr + len <= lo + n && (!write || r.writable)) return true;
     }
+    if (!write && c.pool_lo < c.pool_hi && ptr >= c.pool_lo && ptr + len <= c.pool_hi) return true;
     return c.stack_bytes != 0 && ptr >= c.stack_lo && ptr + len <= c.stack_hi;
 }
 

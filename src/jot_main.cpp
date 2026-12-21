@@ -4558,9 +4558,7 @@ bool bench_phase_s3(const std::filesystem::path& examples, const std::function<v
             if (runtime_ok) pool = (*tables)->bytes.size();
             for (const aot::exe::Os os : {aot::exe::Os::Windows, aot::exe::Os::Linux}) {
                 aot::exe::Asm d;
-                aot::exe::ExeConfig cfg;
-                cfg.granted_caps = 31;
-                aot::exe::emit_dispatch(d, os, cfg);
+                aot::exe::emit_dispatch(d, os, aot::exe::stage1_basic_config());
                 runtime_ok = runtime_ok && d.resolve();
                 d.b.resize((d.b.size() + 7) / 8 * 8, 0xCC);
                 const ConstTable* t = runtime_ok ? (*tables)->find(os == aot::exe::Os::Windows ? "DISPATCH_WIN" : "DISPATCH_LINUX") : nullptr;

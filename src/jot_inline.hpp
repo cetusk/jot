@@ -3,7 +3,7 @@
 // A pure, deterministic rewrite of a @module's UnitIR applied before SSA lowering. It replaces a `call.direct(<fn>, ..)`
 // statement by the renamed body of a small leaf @fn. The rewrite is a function of the IR alone, so the untrusted wave
 // compiler (jot_wave_compiler.hpp) and the hybrid verifier's unit model (jot_hybrid_verify.hpp build_model) lower the same
-// certified IR to the same inlined form -- exactly as both already share lower_elem_index -- and every machine-code binding
+// certified IR to the same inlined form -- exactly as both already share check_elem_index -- and every machine-code binding
 // (call sequence per span, checked divisions, FMA / setcc / xor dataflow, the emulator differential against the IR
 // interpreter) is re-proven against it. The certificate still binds the source IR (merkle_root), and every @fn body stays
 // in the module, so the FunctionSpan layout (entry + one span per @fn) is unchanged. The Minimal TCBs are not involved.
@@ -12,9 +12,9 @@
 //   * leaf: no call.direct in its body
 //   * not a cap.parallel_for worker anywhere in the unit (parallel_worker_fns), and not named by the @axiom contract (`f(` in
 //     its header or clauses: a fold / forall contract that applies the function is bound to the call itself)
-//   * pure computation: no cap.*, local.buf, store.vec_nt, fence.*, wave.while, wave.switch; additionally no const.load /
-//     const.len, struct / enum / element / field operation, gpu.* or arena.* (their machine bindings name the function they
-//     are declared in)
+//   * pure computation: no cap.*, local.buf, store.vec_nt, fence.*, wave.while, wave.switch; additionally no const.len, enum /
+//     element operation, struct store, gpu.* or arena.*. Phase 4.7B: const.load<T> and struct.load_field are admitted (table
+//     names and field paths are no operands: they are copied verbatim)
 //   * <= 24 statements (nested blocks included), <= 8 parameters, every parameter a scalar or a region (no vector / mask),
 //     scalar or void result
 //   * single exit: the last top-level statement is wave.return(%v) / wave.return_void and no other wave.return exists; %v is a
@@ -119,9 +119,9 @@ inline std::optional<Head> split_head(std::string_view h) {
 
 inline bool forbidden_op(std::string_view h) {
     static constexpr std::string_view kBad[] = {"cap.",        "local.",      "store.vec_nt", "fence.",      "wave.while",  "wave.switch",
-                                                "wave.case",   "wave.default", "wave.cond",   "const.load",  "const.len",   "load.field",
-                                                "store.field", "load.elem",   "store.elem",   "struct.",     "enum.",       "gpu.",
-                                                "arena.",      "call.",       "proof.borrow", "abi.",        "wave.break"};
+                                                "wave.case",   "wave.default", "wave.cond",   "const.len",   "load.field",
+                                                "store.field", "load.elem",   "store.elem",   "struct.store", "struct.load_elem", "enum.",
+                                                "gpu.",        "arena.",      "call.",       "proof.borrow", "abi.",        "wave.break"};
     for (const std::string_view b : kBad) {
         if (h.find(b) != std::string_view::npos) return true;
     }
@@ -168,6 +168,22 @@ inline std::string map_tokens(std::string_view h, F&& f) {
         ++i;
     }
     return out;
+}
+
+// The part of a statement head that holds operands: all of it, but the field path of struct.load_field(R, %i, path) and the
+// table of const.load<T>(NAME, %i) are names of their own. Returns [first, last) of the verbatim text.
+inline std::pair<size_t, size_t> verbatim_span(std::string_view h) {
+    if (const size_t p = h.find(" = const.load<"); p != std::string_view::npos) {
+        const size_t open = h.find('(', p);
+        const size_t comma = open == std::string_view::npos ? open : h.find(',', open);
+        if (comma != std::string_view::npos) return {open + 1, comma};
+    }
+    if (const size_t p = h.find(" = struct.load_field("); p != std::string_view::npos) {
+        const size_t c1 = h.find(',', p);
+        const size_t c2 = c1 == std::string_view::npos ? c1 : h.find(',', c1 + 1);
+        if (c2 != std::string_view::npos) return {c2 + 1, h.size()};
+    }
+    return {h.size(), h.size()};
 }
 
 inline void collect_names(const std::vector<Stmt>& body, std::set<std::string>& out) {
@@ -247,7 +263,7 @@ inline Callee analyze(const Directive& d, const std::set<std::string>& workers) 
         for (const Stmt& s : body) {
             if (const auto h = split_head(s.head)) {
                 if (h->op == "bit.and" && !h->lhs.empty()) masks.insert(h->lhs);
-                if (h->op.starts_with("load.") || h->op.starts_with("store.")) {
+                if (h->op.starts_with("load.") || h->op.starts_with("store.") || h->op == "struct.load_field") {
                     const size_t comma = h->args.find(',');
                     if (comma != std::string::npos) {
                         std::string_view idx = trim_sv(std::string_view(h->args).substr(comma + 1));
@@ -440,14 +456,18 @@ private:
         const auto rewrite = [&](std::string_view head) {
             const bool annotation = head.starts_with("proof.") || head.starts_with("wave.for ");
             const auto& m = annotation ? ann : sub;
-            return map_tokens(head, [&](std::string_view t, bool ssa) -> std::string {
-                if (ssa) {
-                    const auto r = ren.find(t);
-                    return r != ren.end() ? r->second : std::string(t);
-                }
-                const auto p = m.find(t);
-                return p != m.end() ? p->second : std::string(t);
-            });
+            const auto subst = [&](std::string_view text) {
+                return map_tokens(text, [&](std::string_view t, bool ssa) -> std::string {
+                    if (ssa) {
+                        const auto r = ren.find(t);
+                        return r != ren.end() ? r->second : std::string(t);
+                    }
+                    const auto p = m.find(t);
+                    return p != m.end() ? p->second : std::string(t);
+                });
+            };
+            const auto [from, to] = verbatim_span(head);
+            return subst(head.substr(0, from)) + std::string(head.substr(from, to - from)) + subst(head.substr(to));
         };
         const auto copy = [&](const auto& self, const Stmt& src) -> Stmt {
             Stmt d;

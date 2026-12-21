@@ -6,7 +6,7 @@
 // function of its ExeConfig.
 //
 //   Os::Linux    raw `syscall` only: read 0, write 1, close 3, mmap 9, mprotect 10, fchmod 91, clock_gettime 228,
-//                exit_group 231, openat 257, fstat 5, and mremap 25 for the gate slot (see _start, step 0)
+//                exit_group 231, openat 257, fstat 5, mremap 25 for the gate slot (see _start, step 0) and madvise 28
 //   Os::Windows  kernel32.dll only, through the IAT (kWinImports); every call site has 32 bytes of shadow space and a
 //                16-byte aligned rsp
 //
@@ -91,6 +91,9 @@ inline constexpr uint64_t kMaxIoOps = 16'777'216;  // Phase 4.7A; 65,536 before
 inline constexpr uint64_t kMaxIoBytes = 256ull << 20;
 inline constexpr uint32_t kMaxUserArgs = 64;
 inline constexpr uint32_t kMaxPathBytes = 4096;
+// Phase 4.7B, Linux: a region of these sizes gets madvise(MADV_NOHUGEPAGE). It is the first to hold a whole aligned 2 MiB, and
+// with transparent_hugepage=always the first touch of that part would make 2 MiB resident at once. Larger regions keep huge pages.
+inline constexpr uint64_t kSmallPagesMin = 2097152, kSmallPagesMax = 4194304;
 inline constexpr uint32_t kGuardBytes = 4096;
 inline constexpr uint32_t kTokenStoreBytes = 128u << 10;  // >= any GetCommandLineA() string (32767 characters, <= 3 B each)
 inline constexpr uint8_t kExitNoMemory = 126;             // _start could not provision the unit's memory / arguments
@@ -155,6 +158,10 @@ struct ExeConfig {
     uint32_t ro_rodata = 0, ro_zero = 0, ro_const = 0;
     bool has_const_pool = false;           // Phase S2: the unit declares @const tables
     uint32_t ro_const_pool = 0;
+    // Phase 4.7B: an @const table may be the buffer of a read-only operation. The bytes of the unit's tables (without the pool's
+    // sentinel), or where a Stage 1 image keeps that number (kStage1PoolBytesRo). Both 0: no buffer may lie in the pool.
+    uint32_t const_pool_bytes = 0;
+    uint32_t ro_pool_bytes = 0;
     std::vector<ParallelRow> parallel{};   // Phase 4.4B: kParallelTable (worker id order)
     uint32_t ro_parallel = 0;              // its .rodata offset
     uint32_t ro_alloc = 0;                 // Phase 4.4.5B: .rodata offset of the max_alloc_bytes qword (extended images)
@@ -475,9 +482,19 @@ inline constexpr std::array<std::string_view, kImportCountPar> kWinImportsPar = 
 // worker offsets relative to the entry function (Sym::Entry, Stage 1 symbol 3). Permission: ExeConst, the certificate and the gate.
 inline constexpr uint32_t kStage1ParallelRo = 0x10000;
 inline constexpr uint32_t kStage1AllocRo = 312;  // Phase 4.4.5B: word 39 of the Stage 1 start-up table (Work[3495])
-inline ExeConfig stage1_ext_config() {
+inline constexpr uint32_t kStage1PoolRo = 320;       // Phase 4.7B: the constant pool behind the start-up table, and word 37 of the
+inline constexpr uint32_t kStage1PoolBytesRo = 296;  // table (Work[3493]): its bytes. A program has at most 7 parameters, so the
+                                                     // eighth scalar slot this word belongs to is never used
+// The basic dispatchers (cap operations 1..8): stage1/runtime_x64.jots DISPATCH_WIN / DISPATCH_LINUX.
+inline ExeConfig stage1_basic_config() {
     ExeConfig c;
     c.granted_caps = 31;
+    c.ro_const_pool = kStage1PoolRo;
+    c.ro_pool_bytes = kStage1PoolBytesRo;
+    return c;
+}
+inline ExeConfig stage1_ext_config() {
+    ExeConfig c = stage1_basic_config();
     c.uses_cap_gate = true;
     for (uint32_t op = kCapOpExtMin; op <= kCapOpLast; ++op) c.ext_ops |= uint64_t(1) << op;
     c.ro_parallel = kStage1ParallelRo;
@@ -5432,9 +5449,11 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
     a.ret();
 
     // bounds(rdi = ptr, rsi = len, edx = writable) -> eax = 1 if [ptr, ptr + len) lies inside one region, or (Phase 4.6R)
-    // inside the verified stack window of a unit that uses local.buf; uses rcx r8..r10. Called at the dispatcher's own rsp only.
+    // inside the verified stack window of a unit that uses local.buf, or (Phase 4.7B, edx == 0 only) inside the unit's immutable
+    // @const tables; uses rcx r8..r10. Called at the dispatcher's own rsp only.
     {
-        const Asm::Label good = a.label(), bad = a.label(), next = a.label(), stack = a.label();
+        const bool pool = cfg.const_pool_bytes != 0 || cfg.ro_pool_bytes != 0;
+        const Asm::Label good = a.label(), bad = a.label(), next = a.label(), stack = a.label(), regions_done = pool ? a.label() : stack;
         a.bind(bounds);
         a.test(rsi, rsi);
         a.jcc(CC::E, good);
@@ -5444,7 +5463,7 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
         a.imm(rcx, 0);
         const Asm::Label loop = a.here();
         a.alu(Alu::Cmp, rcx, st(offsetof(CapRuntimeState, region_count)));
-        a.jcc(CC::AE, stack);
+        a.jcc(CC::AE, regions_done);
         a.lea(r9, M{rcx, 0, rcx, 2});      // 3 qwords per region
         a.lea(r9, st(offsetof(CapRuntimeState, shadow), r9));
         a.load(r10, M{r9, 0});
@@ -5461,6 +5480,22 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
         a.bind(next);
         a.inc(rcx);
         a.jmp(loop);
+        if (pool) {
+            a.bind(regions_done);
+            a.test32(rdx, rdx);
+            a.jcc(CC::NE, stack);          // the tables are never writable
+            a.lea(r9, Sym::Ro, cfg.ro_const_pool);
+            a.alu(Alu::Cmp, rdi, r9);
+            a.jcc(CC::B, stack);
+            if (cfg.ro_pool_bytes != 0) {
+                a.lea(r10, Sym::Ro, cfg.ro_pool_bytes);
+                a.alu(Alu::Add, r9, M{r10, 0});
+            } else {
+                a.lea(r9, M{r9, int32_t(cfg.const_pool_bytes)});
+            }
+            a.alu(Alu::Cmp, r8, r9);
+            a.jcc(CC::BE, good);
+        }
         // [max(rsp of the function that called the gate, stack_min), stack_hi): nothing of the gate, the dispatcher or _start.
         // That rsp is above: this return address, the frame, the 8 saved registers, the dispatcher's return address, the
         // gate's 40 bytes and the gate's return address.
@@ -6106,6 +6141,11 @@ inline void emit_start(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body, Asm
             a.syscall();
             a.test(rax, rax);
             a.jcc(CC::NE, no_memory);
+            if (R.bytes >= kSmallPagesMin && R.bytes <= kSmallPagesMax) {
+                a.imm(rdx, 15);       // MADV_NOHUGEPAGE: advice only, a kernel without huge pages refuses it
+                a.imm(rax, 28);       // SYS_madvise(r13, alloc, ..)
+                a.syscall();
+            }
         }
         a.store(M{rbx, abi::ctx_arg_offset(R.arg)}, r13);
         a.imm(rcx, R.bytes);

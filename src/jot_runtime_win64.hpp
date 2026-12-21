@@ -2829,6 +2829,8 @@ inline std::expected<GenericResult, std::string> wave_generic_call(const Executa
         for (const auto& f : contract.fns) local = local || f.local_bytes != 0;
         cap->stack_bytes = local ? unit.call_graph_max_stack() : 0u;
         cap->stack_hi = cap->stack_lo = 0;
+        cap->pool_lo = cap->pool_hi = uint64_t(reinterpret_cast<uintptr_t>(ctx.const_pool));  // Phase 4.7B
+        if (contract.const_pool) cap->pool_hi += contract.const_pool->bytes.size() - kConstPoolSentinel;
         active.emplace(&ctx, cap);
     }
     const auto enter = [&](auto fn) {

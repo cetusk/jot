@@ -9,7 +9,7 @@
 @module jotc
 @cap.grant(args, fs_read, fs_write, stdio)
 @unit jotc
-@axiom spec(Path:region_mut<u8, 4096>, Src:region_mut<u64, 131072>, Work:region_mut<u64, 131072>, Out:region_mut<u64, 131072>) -> u64 {
+@axiom spec(Path:region_mut<u8, 4096>, Src:region_mut<u64, 524288>, Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>) -> u64 {
   fp.mode(strict_ieee, ftz_daz=off)
   axiom.grounding(dim: Src -> Work -> Out, map: jots source ++ imports -> standalone x86-64 executable, oracle: spec(Path, Src, Work, Out) == 1)
   req region.disjoint(Path, Src)
@@ -22,9 +22,9 @@
   req proof.align(Src, 64)
   req proof.align(Work, 64)
   req proof.align(Out, 64)
-  req arena.reserve_va(Src, max_bytes = 1048576, align = 64)
-  req arena.reserve_va(Work, max_bytes = 1048576, align = 64)
-  req arena.reserve_va(Out, max_bytes = 1048576, align = 64)
+  req arena.reserve_va(Src, max_bytes = 4194304, align = 64)
+  req arena.reserve_va(Work, max_bytes = 4194304, align = 64)
+  req arena.reserve_va(Out, max_bytes = 4194304, align = 64)
   req proof.borrow(Path, exclusive)
   req proof.borrow(Src, exclusive)
   req proof.borrow(Work, exclusive)
@@ -145,7 +145,7 @@
         %n_1:u64 = bit.and(%n, 4095)
         %room_t:u64 = load.scalar<u64>(Work, 5)
         %room_t_1:u64 = isub(%room_t, 16)
-        %room:u64 = bit.and(%room_t_1, 1048575)
+        %room:u64 = bit.and(%room_t_1, 4194303)
         %got:u64 = cap.fs_read(Path, %n_1, Src, %room)
         wave.for %try = 0 to 5 step 1 unroll(1) iter(%lg = %got) -> (%lg_end) {
           proof.terminates(steps = 5)
@@ -207,7 +207,7 @@
         %outlen1_t:bool = cmp.lt(%outraw_1, 4097)
         %k0_2:u64 = const.u64(0)
         %outlen1:u64 = select.scalar(%outlen1_t, %outraw_1, %k0_2)
-        %held:u64 = cap.fs_read(Path, %outlen1, Out, 1048560)
+        %held:u64 = cap.fs_read(Path, %outlen1, Out, 4194288)
         call.direct(output_alias, Work, Out, %held)
       }
       %c_t:bool = cmp.eq(%before, 2)
@@ -230,7 +230,7 @@
       call.direct(link_image, Work, Src, Out)
     }
     %size:u64 = load.scalar<u64>(Work, 68)
-    %size_1:u64 = bit.and(%size, 1048575)
+    %size_1:u64 = bit.and(%size, 4194303)
     %outraw:u64 = cap.args_copy(1, Path, 4096)
     %outlen2_t:bool = cmp.lt(%outraw, 4097)
     %k0:u64 = const.u64(0)
@@ -254,7 +254,7 @@
       call.direct(diag_tail, Work, Src, Path, Out)
     }
     %len:u64 = load.scalar<u64>(Work, 6)
-    %len_1:u64 = bit.and(%len, 1048575)
+    %len_1:u64 = bit.and(%len, 4194303)
     %said:u64 = cap.stdio_write(Out, %len_1)
     %code:u64 = load.scalar<u64>(Work, 0)
     %y_t:bool = cmp.eq(%said, %len_1)
@@ -267,7 +267,7 @@
     store.scalar(Work, 6, 0)
     call.direct(emit_text, Work, Out, %k0_1)
     %len_2:u64 = load.scalar<u64>(Work, 6)
-    %len_3:u64 = bit.and(%len_2, 1048575)
+    %len_3:u64 = bit.and(%len_2, 4194303)
     %said_1:u64 = cap.stdio_write(Out, %len_3)
     %k1:u64 = const.u64(1)
     wave.yield(%k1)

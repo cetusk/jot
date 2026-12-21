@@ -457,7 +457,8 @@ inline std::expected<void, std::string> check_exe_reqs(const UnitIR& ir, const C
         const std::string_view name = h.substr(0, open);
         // make_exe_plan() checks alignment, reservation and pow2 from the contract; disjointness and borrows hold for
         // separate fresh mappings
-        if (name == "proof.align" || name == "arena.reserve_va" || name == "proof.pow2" || name == "region.disjoint" || name == "proof.borrow") {
+        if (name == "proof.align" || name == "arena.reserve_va" || name == "proof.pow2" || name == "region.disjoint" || name == "region.disjoint_all" ||
+            name == "proof.borrow") {
             continue;
         }
         const std::string_view a = name == "proof.size" && h.back() == ')' ? h.substr(open + 1, h.size() - open - 2) : std::string_view{};
@@ -1616,6 +1617,7 @@ inline std::vector<uint8_t> exe_ro_bytes(const EmitInput& in, const RoLayout& L,
     cfg.ro_zero = uint32_t(L.zero);
     cfg.has_const_pool = L.pool_size != 0;
     cfg.ro_const_pool = uint32_t(L.pool);
+    cfg.const_pool_bytes = L.pool_size == 0 ? 0u : uint32_t(L.pool_size - kConstPoolSentinel);
     cfg.ro_const = uint32_t(ro.size());
     const bool ext = cfg.ext_ops != 0;
     const exe::ExeConst k{exe::allowed_ops(cfg.granted_caps) | (ext ? exe::allowed_ext_ops(cfg.granted_caps) : 0), cfg.granted_caps,

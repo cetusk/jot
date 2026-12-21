@@ -893,6 +893,16 @@ private:
         add_k(t, base, disp);
         return Addr{t, 0};
     }
+    // the address of a scalar access, SSA element index included (Phase 4.7B): base + k * sizeof(Elem)
+    Addr access(const wave::SStmt& s, M m) {
+        const Addr ad = addr(s.region, s.index, s.field_off, m);
+        if (s.elem_es == 0) return ad;
+        gnext_ = scr_g(ad.base) ? ad.base - kScrG0 + 1 : 0;  // only the address is live
+        const unsigned k = gs(s.args.back());
+        const unsigned t = scr_g(ad.base) ? ad.base : scr_g(k) ? k : tg();
+        A.add(t, ad.base, k, 0, unsigned(std::countr_zero(unsigned(s.elem_es))));
+        return Addr{t, ad.off};
+    }
     static M mem_of(Ty t) {
         switch (t) {
             case Ty::Bool: case Ty::I8: case Ty::U8: return M::B;
@@ -1627,7 +1637,7 @@ private:
             case Op::LoadScalar: {
                 const Ty t = s.scalar_ty;
                 const M m = mem_of(t);
-                const Addr ad = addr(s.region, s.index, s.field_off, m);
+                const Addr ad = access(s, m);
                 if (wave::is_fscalar(t)) {
                     const unsigned d = fd(s.dst);
                     A.ldr(m, d, ad.base, ad.off);
@@ -1677,7 +1687,7 @@ private:
                 return;
             }
             case Op::StoreScalar: {
-                const Addr ad = addr(s.region, s.index, s.field_off, mem_of(s.scalar_ty));
+                const Addr ad = access(s, mem_of(s.scalar_ty));
                 store_scalar(s.scalar_ty, s.args[0], ad);
                 return;
             }
@@ -2254,15 +2264,13 @@ inline std::vector<Arm64ParamAbi> params_of(const wave::Program& P) {
 }  // namespace arm64_wave
 
 // Generic @wave SSA -> AArch64 NEON compilation of a pure (capability-free) @unit / @module.
-inline std::expected<Arm64CompiledUnit, std::string> compile_arm64_wave(const UnitIR& ir0) {
+inline std::expected<Arm64CompiledUnit, std::string> compile_arm64_wave(const UnitIR& ir) {
     try {
-        // Phase 4.3: struct.load_elem / store_elem with an SSA element index -> literal-element form (lower_elem_index)
-        std::optional<UnitIR> lowered;
+        // Phase 4.3: an SSA element index of struct.load_elem / store_elem needs its witness (check_elem_index)
         {
-            const TypeCheckResult tc = parse_and_verify_types(ir0);
-            lowered = lower_elem_index(ir0, tc.registry, [](const std::string& where, const std::string& m) { wave::fail(std::format("{}: {}", where, m)); });
+            const TypeCheckResult tc = parse_and_verify_types(ir);
+            (void)check_elem_index(ir, tc.registry, [](const std::string& where, const std::string& m) { wave::fail(std::format("{}: {}", where, m)); });
         }
-        const UnitIR& ir = lowered ? *lowered : ir0;
         std::vector<std::unique_ptr<wave::Program>> progs;
         progs.push_back(std::make_unique<wave::Program>());
         wave::Parser(*progs.front()).parse(ir);
@@ -2270,6 +2278,13 @@ inline std::expected<Arm64CompiledUnit, std::string> compile_arm64_wave(const Un
         for (size_t i = 1; i <= E.fns.size(); ++i) {
             progs.push_back(std::make_unique<wave::Program>());
             wave::Parser(*progs.back()).parse_fn(ir, E, int(i));
+        }
+        for (const auto& p : progs) {
+            for (const wave::SStmt& s : p->stmts) {
+                if (std::ranges::any_of(s.args, [](const wave::Operand& o) { return o.k == wave::Operand::K::Table; })) {
+                    wave::fail(std::format("arm64: '{}': an @const table as a region argument is x86-64 only (use const.load)", s.text));
+                }
+            }
         }
         bool caps = E.granted_caps != 0;
         bool any_call = false;

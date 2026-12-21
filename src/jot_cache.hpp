@@ -130,6 +130,9 @@ inline Digest verifier_build_digest() {
     h.update("p46b cache(hmac-sha256) while-exit(budget)");
     // Phase 4.7A: capability operations 39..53, the offset-slice kinds r / w and the scaled record lengths of cap_extent().
     h.update("p47a cap-ops(39..53) cap-extent(r,w,shift)");
+    // Phase 4.7B: @const table arguments, inferred index bounds, region subtyping, step budgets up to 2^40, O(1) element accesses
+    // and cap.parallel_for inside an @fn.
+    h.update("p47b const-args guards subtyping steps(2^40) elem(4096) parallel_for(fn)");
     return h.finish();
 }
 

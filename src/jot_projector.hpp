@@ -706,6 +706,7 @@ inline std::string decompile(const UnitIR& ir) {
             return arm64_compile::split_top(std::string_view(r).substr(pre.size(), r.size() - pre.size() - 1));
         };
         for (const std::string& a : args_of("region.disjoint(")) restrict_set.insert(a);
+        for (const std::string& a : args_of("region.disjoint_all(")) restrict_set.insert(a);
         if (auto a = args_of("proof.align("); a.size() == 2) align[a[0]] = a[1];
         if (auto a = args_of("proof.sealed("); a.size() == 1) sealed.insert(a[0]);
         if (auto a = args_of("arena.reserve_va("); a.size() == 3) {
@@ -1092,7 +1093,12 @@ inline std::string decompile(const UnitIR& ir) {
     o += "{\n";
     line(1, "// ---- L0 preconditions (@axiom req) ----");
     for (const std::string& r : reqs) {
-        if (r.starts_with("region.disjoint(")) line(1, std::format("[[assume({})]];  // req {}", cppize(replace_all(r, "region.disjoint", "disjoint")), r));
+        if (r.starts_with("region.disjoint_all(")) {
+            const auto a = arm64_compile::split_top(std::string_view(r).substr(20, r.size() - 21));
+            for (size_t i = 0; i < a.size(); ++i) {
+                for (size_t j = i + 1; j < a.size(); ++j) line(1, std::format("[[assume(disjoint({}, {}))]];  // req {}", trim(a[i]), trim(a[j]), r));
+            }
+        } else if (r.starts_with("region.disjoint(")) line(1, std::format("[[assume({})]];  // req {}", cppize(replace_all(r, "region.disjoint", "disjoint")), r));
         else if (r.starts_with("proof.align(")) {
             auto a = arm64_compile::split_top(std::string_view(r).substr(12, r.size() - 13));
             // C++23 spelling (std::is_sufficiently_aligned is C++26)

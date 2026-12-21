@@ -1183,6 +1183,14 @@ public:
         b_.bind(skip);
     }
 
+    // Phase 4.7B @const table argument: d = const_pool + off, the immutable bytes of one table. Two contiguous instructions:
+    //   mov d, [ctx + 312] ; lea d, [d + off]
+    void const_ptr(uint8_t d, uint8_t ctx, uint32_t off) {
+        if (d == x64::RSP || ctx == x64::RSP) throw std::logic_error("const_ptr: general registers expected");
+        mov_r64_mem(d, Mem{ctx, -1, 1, abi::kCtxConstPoolOffset});
+        lea_r64(d, Mem{d, -1, 1, int32_t(off)});
+    }
+
     // ---- canonical spill frame: prologue / epilogue and [rsp + disp] scratch slots ------------
     void sub_rsp_imm32(uint32_t bytes) { grp1_imm32(5, x64::RSP, int32_t(bytes), true); }  // REX.W 81 /5 id
     void add_rsp_imm32(uint32_t bytes) { grp1_imm32(0, x64::RSP, int32_t(bytes), true); }  // REX.W 81 /0 id

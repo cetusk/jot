@@ -87,10 +87,16 @@ Top-level directives appear in canonical order: `@import` → `@module` → `@un
 - **Explicit casts only**: `cast.sext<T>`, `cast.zext<T>`, `cast.trunc<T>`, `cast.u64_to_f64`, `cast.i64_to_f64`, `cast.i32_to_f32`, `cast.u32_to_f32`, `cast.f64_to_u64_trunc`, `cast.f64_to_i64_trunc`, `cast.f32_to_i32_trunc`, `cast.f32_to_f64`, `cast.f64_to_f32`, `cast.bitcast_f32_to_u32`, `cast.bitcast_u32_to_f32`, `cast.bitcast_f64_to_u64`, `cast.bitcast_u64_to_f64`, `cast.v8f32_to_v8i32_trunc`, `cast.v8i32_to_v8f32`.
 - **Loops & termination**:
   - `wave.for %i = lo to hi step S [unroll(U)] [iter(%acc = %init) -> (%out)]` requires leading `proof.terminates(steps = ...)` and `proof.affine_bounds(...)` for indexed accesses.
-  - `wave.while iter(...) -> (...)` requires leading `proof.terminates(max_steps = K)`, `wave.cond(%go)`, and `wave.yield(...)`.
+  - `wave.while iter(...) -> (...)` requires leading `proof.terminates(max_steps = K)` (`K` from 1 to `2^40`, a `u64` parameter, or a parameter `+` / `*` a constant), `wave.cond(%go)`, and `wave.yield(...)`.
+- **Bounds of indices (`%i < Len`)**: write `proof.bounds(%i < Len)`, or let one of these guards prove it (no statement needed):
+  - the then-block of `wave.if (%c)` and the body behind `wave.cond(%c)`, with `%c:bool = cmp.lt(%i, Len)`;
+  - `%j:u64 = select.scalar(%c, %i, %fallback)` with `%fallback < Len`; `%j:u64 = bit.and(%i, MASK)` with a literal `MASK < Len`.
+
+  Only the unsigned `cmp.lt` of exactly that value counts. A `wave.else` block, code behind the block, and `%i + 1` get nothing from it.
 - **Checked integer division**: Always use `udiv.checked`, `urem.checked`, `sdiv.checked`, `srem.checked` (unguarded `div`/`idiv` is rejected by TCB as `hazard.div_trap`).
 - **Regions, aliasing, and standalone entries**:
-  - Every region pair where at least one is `region_mut` requires `req region.disjoint(A, B)`.
+  - Every region pair where at least one is `region_mut` requires `req region.disjoint(A, B)`; `req region.disjoint_all(A, B, C, ...)` states every pair of two or more different regions.
+  - `call.direct` takes a region of literal length `L` for a parameter of literal length `M <= L` (same element type; `region_mut` also for `region`, never the reverse).
   - Every written `region_mut` must be listed in `ensures writes(...)`.
   - Standalone `pe-exe`/`elf-exe` entries (up to 12 params via `KernelCtxExt`) must self-provision all regions via constant length or `req arena.reserve_va(R, max_bytes = M, align = A)` paired with `req proof.size(N <= ...)`.
 - **Structs & fixed arrays** (explicit byte offsets, no space after comma in `array<T,K>`):
@@ -101,12 +107,13 @@ Top-level directives appear in canonical order: `@import` → `@module` → `@un
     layout size=48 align=8
   }
   ```
-  Access fields and array elements via `struct.load_field`, `struct.store_field`, `struct.load_elem`, `struct.store_elem` (nested paths supported; dynamic indices require `proof.bounds`).
+  Access fields and array elements via `struct.load_field`, `struct.store_field`, `struct.load_elem`, `struct.store_elem` (nested paths supported; dynamic indices work up to `array<T,4096>`, cost one address computation, and need `proof.bounds` or a guard).
 - **Static byte tables & local stack buffers**:
   - `@const bytes Msg = utf8("hello\n")` with `const.len(Msg)` / bounds-safe `const.load<T>(Msg, %i)`.
+  - A table of `K` bytes is a read-only `region<u8, K>` argument: `cap.stdio_write(Msg, 6)`, `cap.fs_open(PATH, 10, 0)`, `cap.net_send(%s, HDR, 32)`, `call.direct(helper, Msg, %n)` for `region<u8, M>` with `M <= K`, and `In` of `cap.parallel_for`. Passing it to a `region_mut` or to a buffer that an operation writes is rejected (`ir.const_mutable`).
   - `%buf:local_mut<u64,N> = local.buf<u64,N>()` requires `abi.spill_frame(auto, ...)` and frame `<= 4096 B` (call graph `<= 16384 B`); local pointers cannot escape to external regions or return values. A `local.buf` (or a slice handed down to an `@fn`) may be a `cap.*` buffer when its length is a constant inside it.
 - **Cross-function `@fn` inlining (Stage 0 & Stage 1)**:
-  - Leaf pure `@fn` helpers (`<= 24` statements, `<= 8` scalar/region args, single exit, no `cap.*`/`local.buf`/`wave.while`/`wave.switch`/SIMD args/parallel worker) inline automatically at `call.direct` sites up to 32 sites and 512 caller statements (including materialized integer literals) while preserving all `FunctionSpan` definitions for TCB verification.
+  - Leaf pure `@fn` helpers (`<= 24` statements, `<= 8` scalar/region args, single exit, no `cap.*`/`local.buf`/`wave.while`/`wave.switch`/SIMD args/parallel worker; `const.load` and `struct.load_field` are fine) inline automatically at `call.direct` sites up to 32 sites and 512 caller statements (including materialized integer literals) while preserving all `FunctionSpan` definitions for TCB verification.
 - **Capabilities & hard real-time (`@cap.grant(...)`)**:
   - Grants: `none`, `stdio`, `fs_read`, `fs_write`, `clock`, `args`, `watchdog`, `env`, `alloc`, `net`, `parallel`, `ffi`, `random`, `tty`.
   - Every `cap.*` operation returns a `u64`; failure is `18446744073709551615` (`2^64 - 1`).
@@ -117,7 +124,7 @@ Top-level directives appear in canonical order: `@import` → `@module` → `@un
   - Standalone programs stop at 16,777,216 capability operations, 256 MiB of I/O and 512 MiB of arenas; `jot build` and `jotc` take `--max-io-ops <N>`, `--max-io-mb <M>`, `--max-alloc-mb <M>` (`0` = unlimited).
   - `proof.zero_alloc()` permits only `none`, `clock`, `watchdog`.
   - `proof.wcet_cycles(N)` rejects unbounded loops and blocking ops (`cap.sleep_ns`, I/O, `net`, `parallel`, `random`, `tty`, `cap.clock_wall_ns`); only `cap.clock_ns` is bounded.
-  - `cap.parallel_for(worker, count, threads, In, Out, extra)` uses a persistent worker pool on host & standalone PE/ELF; workers have signature `(begin:u64, end:u64, In:region<T,N>, Out:region_mut<U,M>, extra:u64) -> u64` and are statically checked against out-of-slice writes (`parallel.race_write`).
+  - `cap.parallel_for(worker, count, threads, In, Out, extra)` uses a persistent worker pool on host & standalone PE/ELF; workers have signature `(begin:u64, end:u64, In:region<T,N>, Out:region_mut<U,M>, extra:u64) -> u64` and are statically checked against out-of-slice writes (`parallel.race_write`). An `@fn` may call it, too: `In` and `Out` are then parameters of that `@fn` with literal lengths, and every call path from the `@wave` must hand it two regions the `@axiom` declares disjoint.
 - **GPU PTX units (`@silicon[nvidia.ptx_sm75]`)**:
   - Must be `@cap.grant(none)`, specify `gpu.block(bx, by, bz)` and `gpu.grid(...)` in `@topology`, declare shared tiles via `gpu.shared(Name, T, Count)`, keep `gpu.barrier()` CTA-uniform, and keep shared accesses 1-way bank-conflict-free (`gpu.max_regs(R)` in `@silicon`).
 
@@ -130,7 +137,8 @@ Top-level directives appear in canonical order: `@import` → `@module` → `@un
 | `ir.disjoint_missing` | Missing `req region.disjoint(A, B)` between a `region_mut` and another region parameter. |
 | `ir.ensures_missing` | Missing `ensures` clause (including `ensures writes(...)` for mutated regions). |
 | `ir.uop_template_missing` | Missing `uop.lower(wave_ssa)` (or template declaration) inside `@silicon`. |
-| `ir.elem_bounds` | Out-of-bounds or unproved struct array element index in `struct.load_elem` / `struct.store_elem`. |
+| `ir.elem_bounds` | Out-of-bounds or unproved struct array element index in `struct.load_elem` / `struct.store_elem`; add `proof.bounds(%k < K)` or a dominating guard. |
+| `ir.const_mutable` | An `@const` table passed where the callee or the operation may write; copy it into a `region_mut` or `local.buf` first. |
 | `wcet.unbounded_loop` / `wcet.budget_exceeded` | Loop lacks a statically provable upper bound or exceeds `proof.wcet_cycles(N)`; add `req proof.size(N <= K)` and tighten loop bounds. |
 | `wcet.blocking_cap` | Blocking capability (`cap.sleep_ns`, I/O) used in a `proof.wcet_cycles` unit. |
 | `parallel.race_write` | `cap.parallel_for` worker writes outside its `[begin, end)` partition of `Out`. |

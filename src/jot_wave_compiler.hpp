@@ -380,7 +380,8 @@ enum class CastK : uint8_t {
 };
 
 struct Operand {
-    enum class K : uint8_t { None, Val, Param, Imm } k = K::None;
+    // Table (Phase 4.7B): the @const table `id` as a read-only region<u8, size> argument of call.direct / cap.*
+    enum class K : uint8_t { None, Val, Param, Imm, Table } k = K::None;
     int id = -1;
     int64_t imm = 0;
     bool is_val(int v) const { return k == K::Val && id == v; }
@@ -403,6 +404,7 @@ struct SStmt {
     bool nt = false;         // store.vec_nt<8>: non-temporal (weakly ordered until fence.store())
     Ty scalar_ty = Ty::U64;  // load.scalar / store.scalar / struct / enum memory element type (exact width)
     int64_t field_off = 0;   // struct field / enum tag / enum payload byte offset inside the element
+    uint8_t elem_es = 0;     // struct.load_elem / store_elem with an SSA index (args.back()): sizeof(Elem), 0: none
     uint8_t kind = 0;        // CmpK / CastK
     Ty from_ty = Ty::U64;    // cmp / cast operand type
     std::vector<std::pair<int64_t, Ty>> fields;  // enum.store: (byte offset, type) per payload value
@@ -532,7 +534,7 @@ struct Program {
     std::vector<uint32_t> parallel_fns{};
     std::vector<uint32_t> parallel_used{};
     std::shared_ptr<const ConstPool> consts;  // @const tables of the unit / module (nullptr: none)
-    int const_loads = 0;       // const.load<T> operations (each addresses KernelCtx::const_pool)
+    int const_loads = 0;       // const.load<T> operations and @const table arguments (each addresses KernelCtx::const_pool)
     int param_index(std::string_view n) const {
         for (size_t i = 0; i < params.size(); ++i) {
             if (params[i].name == n) return int(i);
@@ -613,6 +615,7 @@ public:
         P.sig_text = d->header;
         P.dsb_align = entry.dsb_align;
         P.granted_caps = entry.granted_caps;  // Phase 2.4: @cap.grant(...) is module-wide
+        P.parallel_fns = entry.parallel_fns;
         AbiSpec& A = P.abi;
         A.text = std::format("@fn {}: internal convention (rcx, rdx, r8, r9, r11, rsi, rdi, rbx, r12..r15 | xmm0..xmm11 -> rax | xmm0)", f.name);
         A.decl_gprs = entry.abi.decl_gprs;
@@ -1068,6 +1071,16 @@ private:
         const int pi = P.param_index(trim(s));
         return pi >= 0 && P.params[size_t(pi)].k == WParam::K::Region;
     }
+    // Phase 4.7B: an @const table where a read-only region<u8, ..> argument is expected
+    std::optional<Operand> table_arg(std::string_view s) {
+        if (!P.consts || P.param_index(trim(s)) >= 0) return std::nullopt;
+        for (size_t i = 0; i < P.consts->tables.size(); ++i) {
+            if (P.consts->tables[i].name != trim(s)) continue;
+            ++P.const_loads;
+            return Operand{Operand::K::Table, int(i)};
+        }
+        return std::nullopt;
+    }
     int region(std::string_view s) {
         const int pi = P.param_index(trim(s));
         if (pi < 0 || P.params[size_t(pi)].k != WParam::K::Region) fail(std::format("'{}' is not a region parameter", s));
@@ -1182,14 +1195,25 @@ private:
         x.offset = ref->offset;
         return x;
     }
-    // struct.load_elem / struct.store_elem: the element path `path[k]` of an array<Elem,K> field (k a literal 0..K-1; an SSA
-    // index was lowered to literal elements by lower_elem_index before parsing)
+    // struct.load_elem / struct.store_elem: the element path `path[k]` of an array<Elem,K> field, k a literal 0..K-1
     static std::string elem_path(std::string_view path, std::string_view k, std::string_view op) {
         const std::string_view kt = trim(k);
         if (kt.empty() || kt.size() > 4 || !std::all_of(kt.begin(), kt.end(), [](char c) { return c >= '0' && c <= '9'; })) {
             fail(std::format("{}: the element index '{}' must be a literal 0..K-1 or an SSA value %k under proof.bounds(%k < K)", op, kt));
         }
         return std::format("{}[{}]", trim(path), kt);
+    }
+
+    // Phase 4.7B: an SSA element index %k < K (check_elem_index saw the witness, the hybrid verifier proves it): the access is
+    // `path[0]` plus %k * sizeof(Elem). Returns path[0]; %k becomes the last operand once the others are bound.
+    std::string elem_base(SStmt& s, const WParam& r, std::string_view path, std::string_view k, std::string_view op) {
+        const std::string first = elem_path(path, trim(k).starts_with('%') ? std::string_view("0") : k, op);
+        if (!trim(k).starts_with('%')) return first;
+        s.elem_es = uint8_t(scalar_size(*parse_scalar(struct_field(r, first, op).type_name)));
+        return first;
+    }
+    void elem_operand(SStmt& s, std::string_view k, std::string_view op) {
+        if (s.elem_es != 0) s.args.push_back(typed_any(k, is_unsigned, op, "an unsigned element index"));
     }
 
     const EnumVariant& enum_variant(const WParam& r, std::string_view v, std::string_view op) const {
@@ -1460,7 +1484,7 @@ private:
         return id;
     }
 
-    // proof.terminates(max_steps = <const 1..2^24 | u64 param | param + const | param * const>)
+    // proof.terminates(max_steps = <const 1..2^40 | u64 param | param + const | param * const>)
     void parse_max_steps(SStmt& W, std::string_view e) {
         e = trim(e);
         auto konst = [](std::string_view t) -> std::optional<uint64_t> {
@@ -1497,7 +1521,7 @@ private:
             W.steps_param = pi;
             return;
         }
-        fail(std::format("proof.terminates(max_steps = {}): expected a constant in [1, 2^24], a u64 parameter, "
+        fail(std::format("proof.terminates(max_steps = {}): expected a constant in [1, 2^40], a u64 parameter, "
                          "or parameter + / * constant", e));
     }
 
@@ -1748,9 +1772,10 @@ private:
                 s.scalar_ty = et;
                 s.args.push_back(typed(a[2], et, nm));
             } else if (nm == "struct.store_field" || nm == "struct.store_elem") {
+                std::string k;
                 if (nm == "struct.store_elem") {  // struct.store_elem(R, %i, path, k, %v) == struct.store_field(R, %i, path[k], %v)
                     expect_args(a, 5, nm);
-                    a[2] = elem_path(a[2], a[3], nm);
+                    k = a[3];
                     a.erase(a.begin() + 3);
                 }
                 expect_args(a, 4, nm);
@@ -1759,10 +1784,12 @@ private:
                 s.index = index(a[1]);
                 const WParam& r = P.params[size_t(s.region)];
                 if (!r.mut) fail(std::format("{}: region '{}' is not region_mut", nm, r.name));
+                if (!k.empty()) a[2] = elem_base(s, r, a[2], k, nm);
                 const StructField& f = struct_field(r, a[2], nm);
                 s.scalar_ty = ty_of(*parse_scalar(f.type_name));
                 s.field_off = int64_t(f.offset);
                 s.args.push_back(typed(a[3], s.scalar_ty, nm));
+                elem_operand(s, k, nm);
             } else {  // enum.store(R, %idx, Variant[, %v0, ...])
                 if (a.size() < 3) fail("enum.store(R, %idx, Variant[, %v0, ...]) expected");
                 s.op = Op::EnumStore;
@@ -2176,9 +2203,10 @@ private:
             s.obligation = std::format("req proof.sealed({}); {}:{} => every lane < len({}) (SealedCsrMatrix)", ir.name, ir.name,
                                        ir.type_text, a[0]);
         } else if (op == "struct.load_field" || op == "struct.load_elem") {
+            std::string k;
             if (op == "struct.load_elem") {  // struct.load_elem(R, %i, path, k) == struct.load_field(R, %i, path[k])
                 expect_args(a, 4, op);
-                a[2] = elem_path(a[2], a[3], op);
+                k = a[3];
                 a.pop_back();
             }
             expect_args(a, 3, op);
@@ -2186,6 +2214,8 @@ private:
             s.region = region(a[0]);
             s.index = index(a[1]);
             const WParam& r = P.params[size_t(s.region)];
+            if (!k.empty()) a[2] = elem_base(s, r, a[2], k, op);
+            elem_operand(s, k, op);
             const StructField& f = struct_field(r, a[2], op);
             s.scalar_ty = ty_of(*parse_scalar(f.type_name));
             s.field_off = int64_t(f.offset);
@@ -2341,7 +2371,6 @@ private:
         ++P.cap_io_ops;
         if (sig->args.size() > abi::kCapArgsCore) P.wide_cap_args = true;
         if (sig->id == kOpParallelFor) {
-            if (P.is_fn) fail(std::format("{}: admitted only in the @wave (the entry owns SharedIn / MutOut) (cap.parallel_site)", op));
             if (trim(a[3]) == trim(a[4])) fail(std::format("{}: SharedIn and MutOut alias ('{}') (cap.parallel_alias)", op, trim(a[3])));
         }
         for (size_t i = 0; i < a.size(); ++i) {
@@ -2372,9 +2401,15 @@ private:
                 }
                 continue;
             }
-            if (k == 'u' || (k == 'X' && !is_region_name(a[i]))) {
+            if (k == 'u' || (k == 'X' && !is_region_name(a[i]) && !(P.consts && P.consts->find(trim(a[i]))))) {
                 s.args.push_back(typed(a[i], Ty::U64, op));
                 s.arg_region.push_back(0);
+                continue;
+            }
+            if (const auto t = table_arg(a[i])) {  // const_pool + its offset; the host checks the length against the immutable pool
+                if (!cap_kind_read(k)) fail(std::format("{}: @const table '{}' is immutable, the host may write this argument (ir.const_mutable)", op, trim(a[i])));
+                s.args.push_back(*t);
+                s.arg_region.push_back(1);
                 continue;
             }
             const int pi = region(a[i]);
@@ -2392,7 +2427,8 @@ private:
     // call.direct(<fn>, a0, a1, ...): a @fn of this @module. Scalar arguments are typed exactly by the
     // callee signature; a region argument names a region parameter of the caller with the same element
     // type, compatible mutability (region_mut is needed for a region_mut parameter) and the same length
-    // once the callee's parameter names in its length expression are bound to the call's arguments.
+    // once the callee's parameter names in its length expression are bound to the call's arguments, or a literal length >= the
+    // callee's literal one (Phase 4.7B: region<T, 1024> where region<T, 256> is expected).
     void parse_call_direct(SStmt& s, const std::vector<std::string>& a, std::optional<Ty> result) {
         if (a.empty()) fail("call.direct(<fn>, args...) expected");
         const std::string callee(trim(a[0]));
@@ -2419,8 +2455,15 @@ private:
             const FnSig::Param& q = f.params[i];
             const std::string_view arg = trim(a[i + 1]);
             if (q.region) {
-                const int pi = region(arg);
-                const WParam& r = P.params[size_t(pi)];
+                const std::optional<Operand> table = table_arg(arg);  // Phase 4.7B: an immutable region<u8, size>
+                const int pi = table ? -1 : region(arg);
+                WParam tr;
+                if (table) {
+                    tr.elem_text = "u8";
+                    tr.len_text = std::to_string(P.consts->tables[size_t(table->id)].size);
+                    if (q.mut) fail(std::format("call.direct({}): parameter '{}' is region_mut, the @const table '{}' is immutable (ir.const_mutable)", callee, q.name, arg));
+                }
+                const WParam& r = table ? tr : P.params[size_t(pi)];
                 if (squash(r.elem_text) != squash(q.elem)) {
                     fail(std::format("call.direct({}): region '{}' has element {}, parameter '{}' expects {}", callee, arg, r.elem_text, q.name, q.elem));
                 }
@@ -2445,11 +2488,13 @@ private:
                         bound.push_back(q.len[c++]);
                     }
                 }
-                if (squash(bound) != squash(r.len_text)) {
+                // Phase 4.7B: a longer region is a region of the shorter length too (both literal)
+                const auto have = tcb_detail::parse_uint(r.len_text), need = tcb_detail::parse_uint(bound);
+                if (squash(bound) != squash(r.len_text) && !(have && need && *have >= *need)) {
                     fail(std::format("call.direct({}): region '{}' has length {}, parameter '{}' is bound to length {}", callee, arg,
                                      r.len_text, q.name, bound));
                 }
-                s.args.push_back(Operand{Operand::K::Param, pi});
+                s.args.push_back(table ? *table : Operand{Operand::K::Param, pi});
                 s.arg_region.push_back(1);
             } else {
                 s.args.push_back(typed(arg, q.ty, "call.direct"));
@@ -2624,6 +2669,7 @@ enum class MOp : uint8_t {
     // Phase S2
     ConstLoad,   // Asm::const_load: def (early clobber) <- u0 < imm ? T const_pool[off + u0 * sub] : 0; u1: &KernelCtx ;
                  // m.disp: off ; sub: element bytes
+    ConstPtr,    // Asm::const_ptr: def <- const_pool + m.disp (a table of the pool); u1: &KernelCtx
     // Phase 4.3
     VRound,      // vround{ss,sd,ps,pd} def, u0, u0, sub (imm8 0x08..0x0B); l: packed (VEX.L), dbl
     MulHi,       // mul / imul u1 (one operand): u0 fixed rax, def fixed rdx (high half), defs_extra: rax (low half); sub: signed
@@ -3364,6 +3410,34 @@ private:
         for (int d : m.defs_extra) kill(d);
     }
 
+    // the memory operand of a scalar access, SSA element index included (Phase 4.7B): the access of path[0] is the same one
+    // as for a literal element, then %k * sizeof(Elem) is its (free) index; an operand that already has an index becomes a
+    // pointer first (lea p, [base + i * s + off] ; [p + k * es])
+    MMem access(const SStmt& s, const Copy* c) {
+        const MMem m = mem(s.region, s.index, c, s.field_off);
+        if (s.elem_es == 0) return m;
+        const int k = gpr_of(s.args.back());
+        if (m.index < 0) return MMem{m.base, k, s.elem_es, m.disp};
+        const int p = new_vreg(false);
+        MInst l{.op = MOp::Lea, .def = p};
+        l.has_mem = true;
+        l.m = m;
+        emit(std::move(l));
+        return MMem{p, k, s.elem_es, 0};
+    }
+
+    // Phase 4.7B: the base pointer of a region argument: a region parameter, a local.buf or an @const table of the pool
+    int region_arg(const Operand& o) {
+        if (o.k != Operand::K::Table) return region_base(o.id);
+        if (cap_ctx_ < 0) fail("an @const table argument needs the KernelCtx (abi.reg_graph in(ctx=>r9))");
+        const int d = new_vreg(false);
+        MInst m{.op = MOp::ConstPtr, .def = d};
+        m.u[1] = cap_ctx_;
+        m.m.disp = int32_t(P.consts->tables[size_t(o.id)].offset);
+        emit(std::move(m));
+        return d;
+    }
+
     MMem mem(int region, const Index& ix, const Copy* c, int64_t field_off = 0) {
         const WParam& rp = P.params[size_t(region)];
         const int64_t es = rp.es;
@@ -3475,7 +3549,7 @@ private:
 
     MMem folded_mem(const Operand& o, const Copy* c) {
         const SStmt& ld = P.stmts[size_t(fold_[size_t(o.id)])];
-        return mem(ld.region, ld.index, c, ld.field_off);
+        return access(ld, c);
     }
 
     // ---- Phase 2.1 GPR helpers --------------------------------------------------------------
@@ -4053,7 +4127,7 @@ private:
             }
             case Op::LoadScalar: {
                 const Ty t = s.scalar_ty;
-                const MMem mm = mem(s.region, s.index, c, s.field_off);
+                const MMem mm = access(s, c);
                 const bool f = is_fscalar(t);
                 const ExprKey key{kCseLoad + int(t), mm.base, mm.index, mm.disp, mm.scale};
                 if (const int r = cse_find(key); r >= 0) {
@@ -4119,7 +4193,7 @@ private:
             case Op::StoreScalar: {
                 const Ty t = s.scalar_ty;
                 const int v = is_fscalar(t) ? vec_of(s.args[0]) : gpr_of(s.args[0]);
-                store_scalar(t, v, mem(s.region, s.index, c, s.field_off));
+                store_scalar(t, v, access(s, c));
                 return;
             }
             case Op::EnumStore: {
@@ -4681,7 +4755,7 @@ private:
                 int ng = 0, nf = 0;
                 for (size_t i = 0; i < s.args.size(); ++i) {
                     const Operand& o = s.args[i];
-                    if (s.arg_region[i]) moves.emplace_back(region_base(o.id), -1 - kArgG[ng++]);
+                    if (s.arg_region[i]) moves.emplace_back(region_arg(o), -1 - kArgG[ng++]);
                     else if (is_fscalar(f.params[i].ty)) moves.emplace_back(vec_of(o), nf++);
                     else moves.emplace_back(gpr_of(o), -1 - kArgG[ng++]);
                 }
@@ -4717,7 +4791,7 @@ private:
                 // registers or [rsp + disp] scratch slots.
                 if (cap_ctx_ < 0) fail(std::format("{}: capability operations need the KernelCtx (abi.reg_graph in(ctx=>r9))", s.text));
                 for (size_t i = 0; i < s.args.size(); ++i) {
-                    const int v = s.arg_region[i] ? region_base(s.args[i].id) : gpr_of(s.args[i]);
+                    const int v = s.arg_region[i] ? region_arg(s.args[i]) : gpr_of(s.args[i]);
                     MInst st{.op = MOp::StoreQ};
                     st.u[0] = v;
                     st.has_mem = true;
@@ -5026,7 +5100,13 @@ private:
                 // saturating param + c / param * c (an overflowing budget clamps to 2^64 - 1)
                 const int sat = new_vreg(false);
                 emit(MInst{.op = MOp::MovImm, .def = sat, .imm = -1});
-                if (W.steps_kind == 2) {
+                const bool wide = W.steps_const > uint64_t(INT32_MAX);  // beyond an imm32: the constant in a register first
+                if (wide) {
+                    emit(MInst{.op = MOp::MovImm, .def = rem, .imm = int64_t(W.steps_const)});
+                    MInst m{.op = W.steps_kind == 2 ? MOp::Alu : MOp::Imul, .def = rem, .rmw = true, .sub = 0};
+                    m.u[0] = pv;
+                    emit(std::move(m));
+                } else if (W.steps_kind == 2) {
                     copy_into(rem, pv);
                     alu_i(0, rem, int64_t(W.steps_const));
                 } else {
@@ -5924,7 +6004,7 @@ private:
             case MOp::VMovQ: case MOp::VMovToGp: case MOp::VLoadSD: case MOp::VBcastMemSD: case MOp::VBcastRegSD:
             case MOp::VPBcastQ: case MOp::VPCmpGtQ: case MOp::VPMovSxDQ: case MOp::VLoadPD: case MOp::VMaskLoadPD:
             case MOp::VSqrt: case MOp::VCvtSI: case MOp::VCvtF: case MOp::VCvtT: case MOp::VPInt: case MOp::SpillLoad:
-            case MOp::VPBcastB: case MOp::VPCmpEqB: case MOp::VPMovMskB: case MOp::ConstLoad:
+            case MOp::VPBcastB: case MOp::VPCmpEqB: case MOp::VPMovMskB: case MOp::ConstLoad: case MOp::ConstPtr:
             case MOp::VPMovSxBW: case MOp::VPSllDI: case MOp::VCvtTPS2DQ: case MOp::VCvtDQ2PS: case MOp::VPShufD: case MOp::VExtractI:
             case MOp::VCmpPS: case MOp::VRound: case MOp::MulHi: case MOp::LocalLea:
                 return m.def >= 0;
@@ -7546,6 +7626,7 @@ inline void emit_function(CodeBuffer& b, const Program& P, Lowerer& L, const All
                 emit_cap_call(a, *cap_gate, uint32_t(m.imm));
                 break;
             case MOp::ConstLoad: a.const_load(R(m.def), R(m.u[0]), R(m.u[1]), uint32_t(m.imm), m.sub, uint32_t(m.m.disp)); break;
+            case MOp::ConstPtr: a.const_ptr(R(m.def), R(m.u[1]), uint32_t(m.m.disp)); break;
             case MOp::DivGuard:
                 if (R(m.u[0]) != RAX) fail("internal: guarded division dividend not in rax");
                 if (m.sub) a.idiv_guarded(R(m.u[1]), R(m.defs_extra.back()), m.l, labels[size_t(m.label)]);
@@ -7849,14 +7930,12 @@ inline std::expected<CompiledUnit, std::string> compile_wave_unit(const UnitIR& 
         // Phase 4.5 §2: small leaf @fn call.direct sites -> their renamed bodies (jot_inline.hpp; the hybrid verifier's unit
         // model applies the same deterministic rewrite). Every @fn body is still emitted: the FunctionSpan layout is unchanged.
         const std::optional<inl::Result> inlined = inline_module_calls(ir0);
-        const UnitIR& irA = inlined ? inlined->ir : ir0;
-        // Phase 4.3: struct.load_elem / store_elem with an SSA element index -> literal-element form (lower_elem_index)
-        std::optional<UnitIR> lowered;
+        const UnitIR& ir = inlined ? inlined->ir : ir0;
+        // Phase 4.3: an SSA element index of struct.load_elem / store_elem needs its witness (check_elem_index)
         {
-            const TypeCheckResult tc = parse_and_verify_types(irA);
-            lowered = lower_elem_index(irA, tc.registry, [](const std::string& where, const std::string& m) { wave::fail(std::format("{}: {}", where, m)); });
+            const TypeCheckResult tc = parse_and_verify_types(ir);
+            (void)check_elem_index(ir, tc.registry, [](const std::string& where, const std::string& m) { wave::fail(std::format("{}: {}", where, m)); });
         }
-        const UnitIR& ir = lowered ? *lowered : irA;
         // Programs / lowerers / allocators are heap-pinned: Lowerer and Allocator keep references into them
         // (and the Program's TypeRegistry hands out stable StructDecl pointers).
         std::vector<std::unique_ptr<wave::Program>> progs;
@@ -7917,10 +7996,10 @@ inline std::expected<CompiledUnit, std::string> compile_wave_unit(const UnitIR& 
             const_load = const_load || progs[i]->const_loads > 0;
             fn_const = fn_const || (i > 0 && progs[i]->const_loads > 0);
         }
-        if (const_load && E.abi.ctx_reg < 0) wave::fail("const.load addresses the KernelCtx: abi.reg_graph must bind in(ctx=>r9)");
+        if (const_load && E.abi.ctx_reg < 0) wave::fail("const.load / an @const table argument addresses the KernelCtx: abi.reg_graph must bind in(ctx=>r9)");
         if (fn_const) {
             if ((E.abi.decl_gprs & (1u << x64::R10)) == 0) {
-                wave::fail("@fn helpers with const.load receive &KernelCtx in r10: declare r10 in abi.reg_graph");
+                wave::fail("@fn helpers with const.load or an @const table argument receive &KernelCtx in r10: declare r10 in abi.reg_graph");
             }
             for (auto& p : progs) p->hidden_ctx = true;
         }
@@ -7997,7 +8076,9 @@ inline std::expected<CompiledUnit, std::string> compile_wave_unit(const UnitIR& 
             if (color[i] == 0) dfs(dfs, i);
         }
         // Phase 4.4B: a cap.parallel_for worker reaches no cap.* operation (gate call or watchdog poll) through any call
-        for (uint32_t w : E.parallel_used) {
+        std::set<uint32_t> workers;  // Phase 4.7B: a cap.parallel_for of an @fn helper counts as well
+        for (const auto& p : progs) workers.insert(p->parallel_used.begin(), p->parallel_used.end());
+        for (uint32_t w : workers) {
             std::vector<uint8_t> seen(progs.size(), 0);
             std::vector<size_t> todo{size_t(w)};
             seen[w] = 1;

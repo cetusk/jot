@@ -115,7 +115,7 @@ The entry runs at most 1,024 segments; a segment reads (the rest of) one file li
 it is the one in `Src` already. So the size of a program is bounded per file, not in total. The first time, a file is hashed
 (SHA-256) for the record and for the check of the output path; every later time its length and a 64-bit checksum
 (`text_mark`) have to be the same, or it is error 2. What outlives a segment is copied out of the text: the spelling of every
-new symbol to the space below `Src[782336]`, and the bytes of the `@const` tables to `Out`, where they stay at the end of the
+new symbol to the space below `Src[3928064]`, and the bytes of the `@const` tables to `Out`, where they stay at the end of the
 space for code until the code is complete (`hold_pool`, `emit_pool`).
 
 Operands are checked by table: `OP_TYPES` holds the allowed result types of each keyword in its low 32 bits and the allowed
@@ -203,9 +203,10 @@ of the canonical forms (`e_nops`) in front. `udiv` / `urem` by anything but a co
 
 The rules of `src/jot_inline.hpp` (docs/PHASE_4_5_SPEC.md §2), applied to the text (`inl.py` in the generator; `inl_*` here):
 
+* Phase 4.7B: `const.load` and `struct.load_field` are admitted (`INL_KW`); an index of `struct.load_field` counts like that of a load below.
 * Pass 2 looks at every `@fn` (`inl_head` behind `fn_declare`, `inl_line` in front of `skip_line`). It is eligible when it is a
-  leaf without `cap.*`, `local.*`, `store.vec_nt`, `fence.*`, `wave.while` / `switch` / `case` / `default` / `cond`, `const.load` /
-  `const.len`, field, element, `struct.*` / `enum.*`, `gpu.*`, `arena.*`, `call.*`, `proof.borrow`, `abi.*` (`INL_KW`); has at
+  leaf without `cap.*`, `local.*`, `store.vec_nt`, `fence.*`, `wave.while` / `switch` / `case` / `default` / `cond`, `const.len`,
+  every other `struct.*` and `enum.*`, `gpu.*`, `arena.*`, `call.*`, `proof.borrow`, `abi.*` (`INL_KW`); has at
   most 24 statements and 8 parameters, each an integer scalar or a region (no `f32` / `f64`, no `local_mut`, none named `to`, `step`, `unroll`, `iter`,
   `steps`, `max_steps`, `true`, `false`), an integer scalar or `void` result (unlike Stage 0, Stage 1 keeps every `f32` / `f64`
   call: the S5 nested-call regression pins its xmm argument moves); its last top-level statement is its only `wave.return(%v)` /
@@ -306,11 +307,14 @@ certifier, the register allocator and the cost model see nothing new, and the re
   (`K` ≤ 4096); fields have to be naturally aligned, inside the size and must not overlap. A field row is
   `name | type << 16 | offset << 32 | K << 48`. A path `a.b[k].c` (at most 8 names, `field_path`) adds up the offsets;
   `struct.load_elem` / `struct.store_elem` take the array path and an index that is a literal below `K` or an SSA value `%k`
-  with `K` ≤ 64 and a `proof.bounds(%k < L)` or `proof.affine_bounds(%k < L)`, `L` a literal ≤ `K`, in scope (Stage 0's rule;
+  with `K` ≤ 4096 (64 before Phase 4.7B) and a `proof.bounds(%k < L)` or `proof.affine_bounds(%k < L)`, `L` a literal ≤ `K`, in scope (Stage 0's rule;
   Phase 4.4.5B: `k` may also be a parameter of the function written without `%`, which Stage 0 does not take):
   earlier in the same block or in an enclosing one. `op_witness` keeps those witnesses at `WIT` (88704: their number, then
   `slot | L << 16 | block level << 32`, at most 128 with `L` < 65536), `}` drops the ones of the block that ends (`wit_drop`), so
   the witness of a closed `wave.if` arm proves nothing behind it. The address is `R + i·size + off + k·elem`, one scaled index each.
+  Phase 4.7B: a guard is a witness, too. `wit_guard` adds one for the value of `%i` behind `wave.cond(%c)` and in the block of
+  `wave.if (%c)`, `%c = cmp.lt(%i, L)` with a constant `L` (bits 48 on: the IR node, the slot is 65535). `value_bound` takes the least of
+  those, of the type's width, of a constant, of `bit.and(%x, m)` with a literal `m`, and follows up to 8 `select.scalar(cmp.lt(%i, L), %i, %f)`.
 * `@type enum` (`enum_line`): `tag_type u8|u16|u32`, `variant Name[(f:T, ...)] @tag(n)` with scalar fields laid out one after the
   other with natural alignment, and `layout tag_offset=.. payload_offset=.. size=.. align=..` (Stage 0's rules: tags unique and
   in range, tag aligned and in front of the payload, every payload inside the size, `align` a power of two up to 64 and at least
@@ -370,13 +374,17 @@ certifier, the register allocator and the cost model see nothing new, and the re
     events / a futex between `cap.parallel_for` calls instead of being created for each, in `DISPATCH_EXT_*`.
 
   The image of any other unit stays the same byte for byte.
-* `cap.parallel_for(worker, count, threads, In, Out, extra)` is admitted only in the `@wave` (`par_site`):
+* `cap.parallel_for(worker, count, threads, In, Out, extra)` is admitted in the `@wave` and, since Phase 4.7B, in an `@fn` (`par_site`):
   * The worker is an `@fn (begin:u64, end:u64, In:region<T1, N1>, Out:region_mut<T2, N2>, extra:u64) -> u64` with literal
     `N1`, `N2` below 2^30.
   * `In` and `Out` are two different entry parameters (any of the 12) with `req region.disjoint`, the same element types and at
     least `N1` / `N2` elements; a region of symbolic length counts with the bytes its `arena.reserve_va` gives it (Phase 4.4.5B:
     the check is never skipped, and no worker touches more than 2^40 bytes).
-  * A unit has at most 64 workers (error 7).
+  * In an `@fn`, `In` and `Out` are two parameters of literal length. `par_site` files the site at `PRQ`, `par_call` what every
+    `call.direct` hands on at `CAM`, and before the certifier starts `par_paths` follows the two regions up through every caller: at
+    each call of the `@wave` they have to be two entry regions with `req region.disjoint`, and there has to be such a call (error 5).
+  * `In` may be an `@const` table; `Out` never.
+  * A unit has at most 64 workers and 64 sites in `@fn`s (error 7).
   * The code passes only the worker's row in `kParallelTable` as an integer. That table is in `.rodata`: count, then rows of
     (worker offset from the entry function, `In` bytes, `Out` bytes), FIX symbol 4. Every extended image has one; its count is 0
     without workers, so op 38 fails before it reaches a thread import.
@@ -386,6 +394,19 @@ certifier, the register allocator and the cost model see nothing new, and the re
   sum (`u64` max on failure). Phase 4.6R: when a pool thread cannot be created, the workers the same call did start are stopped
   and released (exit flag, wake-up, wait for the thread, its event and handle or its stack) before the call fails; the pool is what
   it was, and a later call tries again.
+
+### Phase 4.7B: tables as regions, shorter regions, loop bounds
+
+* An `@const` table is an operand wherever a `region<u8, M>` is only read: operand rule 31 (the buffers of `cap.*` operations 1–53 that
+  the host reads), 28 (`In` of `cap.parallel_for`) and an `@fn` parameter of type 130 (`region<u8>`). The value is the node `TLOAD | TADDR`, a
+  `lea d, [rip + pool + offset]`. The rules 8, 29 and 30 and every `region_mut` parameter refuse it with error 5. Word 37 of the
+  read-only block is the size of the pool: the dispatchers accept a buffer in `.rodata` only inside it and only when the
+  operation reads (`bounds` in `src/jot_aot_exe_runtime.hpp`).
+* `call.direct` accepts a region of literal length for a parameter of any smaller literal length (`op_call`).
+* `req region.disjoint_all(A, B, ..)` (`disjoint_all`) sets the `region.disjoint` bits of every pair. The IR root binds the line as written.
+* Linux: `START_*` calls `madvise(MADV_NOHUGEPAGE)` for a region of 2 to 4 MiB (`kSmallPagesMin` / `kSmallPagesMax`). The 4 MiB arenas of
+  `jotc` are the first that hold a whole aligned 2 MiB; with transparent huge pages set to `always`, one touch there cost 2 MiB of memory.
+* `proof.terminates(max_steps = K)`: `K` up to 2^40, loaded with `mov r, imm64` above 32 bits. `parameter * K` saturates as before.
 
 ### Floating point and vectors
 
@@ -481,13 +502,14 @@ refuses every other one with error 6.
 | 81920–81951 | Places of the parameters of the current function; outgoing argument bytes, local buffer bytes; `local.buf` lengths, offsets and count; the field path being read (offset, type, `K`, end, count) |
 | 81952, 82176 | `@type` *s* (64 at most): size at + *s*, number of rows at + 64 + *s*, align at + 128 + *s*; rows (64 each) |
 | 86272, 88352, 88896 | Files (8 words, 258): checksum, length, resume point, state, path length, directory length, size on disk, importer; `ORDER`; SHA-256 of every file (8 words) |
-| 88640, 88704 | `ENM` of the 64 `@type`s; `WIT`: the `proof.bounds` witnesses in scope (number, then up to 128) |
+| 88640, 88704 | `ENM` of the 64 `@type`s; `WIT`: the `proof.bounds` witnesses and guards in scope (number, then up to 128) |
 | 3420–3425 | Phase 4.4 / 4.6B image layout: size of `.data` / `.bss`, size of the import directory, RVA of the base relocations, size of the IAT, RVA of the IAT (`elf-exe`: offset of the dynamic section), size of `.data` in file units |
 | 61465 | Certifier: bit 0 the function writes `r12` with something other than its context register, bit 1 it calls |
 | 120799, 120800, 120832 | Phase 4.4: `EXTW` the operations 9–53 the unit uses (bit per recipe); `PSC` the region operands of the operation being read (index, then type at + 8); `PARW` the number of workers, then 3 words each: function, `In` bytes, `Out` bytes |
 | 121088, 121121 | `GAT`: one bit per function that reaches the gate (itself or through its callees); offset of `kParallelTable` in `.rodata` |
 | 121122, 121124, 121125, 121128 | Phase 4.6R, `cap.*` buffers in `local.buf` areas: `LUS` the unit has a `local.buf`, `LXB` a constant length is too long, `LWN` the stack window, `LBB` bytes of the `local.buf`s of the current function (4) |
 | 121132 | Phase 4.7A: `QTA`, words 1–3: the quotas of the command line in operations / bytes, 0 not given, `2^64 - 1` unlimited |
+| 121136, 121140, 131072, 139264 | Phase 4.7B, `cap.parallel_for` in an `@fn`: `PRN` number of sites; `ASL` what the arguments of the `call.direct` at hand are (12); `CAM` one word per call, 4 bits per argument (the caller's parameter, 13 a table, 15 anything else) and the caller from bit 48 on; `PRQ` the sites (`@fn \| In << 16 \| Out << 24`, 64), then the callers `par_paths` still has to look at (64). `CAM` and `PRQ` are written in units with the grant `parallel` only |
 | 96000–96063 | Phase 4.5B, the `@fn` inliner (`prepare` wipes 96000–104447): 96000–96002 pending expansion (callee, epoch, result symbol + 1), 96003 expansions, 96004/96005 undo log length / logging on, 96006/96007 expansions and statements of the caller, 96008–96018 the `@fn` pass 2 is reading (function, statements, flags, returns, start + 1, start of the last statement, returned symbol + 1, structural parameters, `proof.stack_bound`s, `bit.and` values), 96020 arguments, 96028–96031 `--only`: length + 1 of the name, spelling, span and result of the match, 96032 `bit.and` values (32) |
 | 96064, 96256 | Undo log of the names a replay binds (96 pairs: symbol, old binding); one row of 4 words per function (0: the `@wave`): `text \| length << 20 \| eligible << 32 \| loop << 33 \| void << 34 \| never << 35 \| structural << 40 \| emitted statements << 48`, `returned symbol + 1 \| statements << 16`, the symbols of parameters 0–3 and 4–7 (16 bits each) |
 | 104448, 104480 | `--only`: the name (32 words); instructions of each span (2048 words, from the certifier) |
@@ -496,20 +518,21 @@ refuses every other one with error 6.
 where they are not zero (`wipe`), and a symbol is looked for by 16 probes in a row in the first 1024 places, 16 in the next 1024, 16 in
 2048 more, then from a place in the last 4096 on through the whole table (`sym_find`, Phase 4.4.5B: before it hashed into levels of
 512, 512, 1024, 2048 and 4096 places once each, which spread a kernel's symbols over 14 pages of each of the three tables), so a few
-hundred symbols share a few pages. With 1 MiB arenas, on Linux a kernel takes about 0.6–0.65 MiB of resident memory (peak RSS at most
+hundred symbols share a few pages. On Linux a kernel takes about 0.6–0.65 MiB of resident memory (peak RSS at most
 672 KiB for `kernels/`, `fft_radix4_f32`; 764 KiB before Phase 4.4.5B), a Phase 4.4 application about 0.75 MiB, a module of 2,047 small
 functions 1.1 MiB and the compiler compiling itself 1.5 MiB (1,528 KiB). The image of `jotc` is resident whole, read-only data included. The words of Phase 4.4 that every unit writes therefore lie in pages
 other tables use already (61465), and `kParallelTable` and the extended blobs cost nothing more than their bytes.
 
 **2,047 functions.** The rows of the functions take 16,384 words and are the only table that grows with the number of functions
 while a unit is read; calls are packed two to a word, and a symbol has one word for what used to be two. The tables of the certifier lie over
-those of the compiler, and over the digests of the files, which wait in `Src` meanwhile (`link_code`). Since Phase 4.2.5 `Src`, `Work` and `Out`
-are 1 MiB of address space each (`region_mut<u64, 131072>`, `arena.reserve_va(.., max_bytes = 1048576)`); the S3 tests pin these sizes. They
+those of the compiler, and over the digests of the files, which wait in `Src` meanwhile (`link_code`). Since Phase 4.7B `Src`, `Work` and `Out`
+are 4 MiB of address space each (`region_mut<u64, 524288>`, `arena.reserve_va(.., max_bytes = 4194304)`; 1 MiB since Phase 4.2.5); the S3 tests pin these sizes. They
 are fresh demand-paged mappings, so the larger arenas cost address space, not memory: a small unit still touches a few pages of each table. The tree of the IR root has 32 bytes per line and function:
 it goes between code and tables if there are more than 64 KiB, otherwise to the last 64 KiB of `Out`.
 
-`Src` (bytes): the text of one file at 0, the spellings of the symbols growing down from 782336, the paths (1 KiB per file,
-258 files) from there. `Out` holds the image. Its last 64 KiB are the other tables of the code generator during pass 3 (words: 122880
+`Src` (bytes): the text of one file at 0, the spellings of the symbols growing down from 3928064, the paths (1 KiB per file,
+258 files) from there. Both stay in the last MiB (`SPB`, from 3145728 on), so 20 bits say where a spelling is. `Out` holds the image in its first MiB (the
+displacements of the certifier and the 512 KiB of code did not grow). The last 64 KiB of that MiB are the other tables of the code generator during pass 3 (words: 122880
 value numbering, 123904 live sets or the partial sums of a loop, 124928 map of a cloned body and label positions, 126976 weights
 and register masks, 127488 colors, 128000 costs, 128512 inline records, 130560 open blocks) and the byte string under the IR root afterwards.
 Types are 1 `bool`, 2–5 `u8`–`u64`, 6–9 `i8`–`i64`, 10 `void`, 11 `f32`, 12 `f64`, 13 `v<8, f32>`, 14 `v<4, f64>`, 15 `v<8, u32>`,
@@ -699,9 +722,9 @@ same for both systems. `ir_root` is the one of Stage 0, for units with capabilit
 | 2 | A source file cannot be read or changes during the compilation, or an empty / overlong path |
 | 3 | Import error: bad path, cycle, more than 32 levels or 256 files, a directive not allowed in an imported file |
 | 4 | Lexical or syntax error, also in `proof.zero_alloc()`, `proof.wcet_cycles(N)`, `proof.stack_bound(B)` and `abi.call_graph(..)` |
-| 5 | Semantic error: names, scopes, types, literal ranges, arity, region lengths, results, capabilities (any, in a library), more than twelve parameters, eight regions or eight scalars of an executable (Phase 4.5B: an entry of more than seven gets the extended runtime, whose `KernelCtxExt` holds arguments 7–11 at 320 + 8 (*k* − 7); every scalar of such an entry must be the capacity of an `arena.reserve_va` region) or twelve of a library or an `@fn`, an `f32` / `f64` result of an executable, a decimal literal that overflows or is rounded to 0, a `proof.wcet_cycles` outside of 1 to 10^12, a second `proof.wcet_cycles` or `proof.zero_alloc`, a `proof.stack_bound` above 16384, a `max_depth` outside of 1 to 16, a `max_stack_bytes` outside of 1 to 16384, a second one of any of them, a `proof.align` of something else than a region and a power of two, `align=32` or `store.vec_nt` without `proof.align` 32, a region whose extent is a product or a sum of names that are not `u64` parameters, a `csr_ptr` or `index` region that is written, not sealed, or whose domain is not there, a `gather` whose indices are no load from the sealed `index` region of its source, recursion or call depth over 16; `cap.parallel_for` outside the `@wave`, with a worker that is not such an `@fn`, `In` / `Out` that are not two disjoint entry regions of the worker's element types and extents (reserved bytes for a symbolic one), or without 6 arguments; a vector or mask result, or one in an entry |
+| 5 | Semantic error: names, scopes, types, literal ranges, arity, region lengths, results, capabilities (any, in a library), more than twelve parameters, eight regions or eight scalars of an executable (Phase 4.5B: an entry of more than seven gets the extended runtime, whose `KernelCtxExt` holds arguments 7–11 at 320 + 8 (*k* − 7); every scalar of such an entry must be the capacity of an `arena.reserve_va` region) or twelve of a library or an `@fn`, an `f32` / `f64` result of an executable, a decimal literal that overflows or is rounded to 0, a `proof.wcet_cycles` outside of 1 to 10^12, a second `proof.wcet_cycles` or `proof.zero_alloc`, a `proof.stack_bound` above 16384, a `max_depth` outside of 1 to 16, a `max_stack_bytes` outside of 1 to 16384, a second one of any of them, a `proof.align` of something else than a region and a power of two, `align=32` or `store.vec_nt` without `proof.align` 32, a region whose extent is a product or a sum of names that are not `u64` parameters, a `csr_ptr` or `index` region that is written, not sealed, or whose domain is not there, a `gather` whose indices are no load from the sealed `index` region of its source, recursion or call depth over 16; `cap.parallel_for` with a worker that is not such an `@fn`, `In` / `Out` that are not two disjoint entry regions of the worker's element types and extents (reserved bytes for a symbolic one) on every way from the `@wave`, or without 6 arguments; an `@const` table where something is written; a vector or mask result, or one in an entry |
 | 6 | Construct outside the Stage 1 subset |
-| 7 | Capacity: about 950 KiB per source file (less the spellings of all symbols), 960 KiB of code and tables, 1 MiB of image, 600 000 bytes of code as estimated before optimization and 320 more per function (192 before Phase 4.5B), 2,047 functions, about 8,000 calls, 7168 distinct symbols, 254 tokens per line, 256 KiB of tables, 64 `@type`s (structs and enums together) of 64 fields or rows; per function 480 slots, 2038 IR nodes, 1022 labels, four `local.buf` of 4064 bytes together, 64 `cap.parallel_for` workers (a `switch` case is one or two nodes and a label or two), 512 virtual registers, 62 nested blocks, 3840 bytes of spill slots, 4096 bytes of frame with the pushes; a loop of a `bounded_reassoc` unit whose sums have to be split and whose copies do not fit |
+| 7 | Capacity: about 3.7 MiB per source file (less the spellings of all symbols, which have at most 760 KiB), 960 KiB of code and tables, 1 MiB of image, 600 000 bytes of code as estimated before optimization and 320 more per function (192 before Phase 4.5B), 2,047 functions, about 8,000 calls, 7168 distinct symbols, 254 tokens per line, 256 KiB of tables, 64 `@type`s (structs and enums together) of 64 fields or rows; per function 480 slots, 2038 IR nodes, 1022 labels, four `local.buf` of 4064 bytes together, 64 `cap.parallel_for` workers (a `switch` case is one or two nodes and a label or two), 512 virtual registers, 62 nested blocks, 3840 bytes of spill slots, 4096 bytes of frame with the pushes; a loop of a `bounded_reassoc` unit whose sums have to be split and whose copies do not fit |
 | 8 | The certifier refuses the code: a hazard, a frame, a branch or call, recursion, more calls in a row or more stack in the machine code than `abi.call_graph` or a `proof.stack_bound` allows (16 and 4096 bytes if there is none, `local.buf`s on top, never above 16384), code behind the first 512 KiB, the gate, a `vmovntps` without `sfence` in front of the epilogue, more cycles than `proof.wcet_cycles`, a loop without a bound there, a capability that `proof.zero_alloc` forbids, a gate call other than `cap.clock_ns` under `proof.wcet_cycles`, a `cap.parallel_for` worker that reaches the gate, `r12` clobbered in a function that calls; or the code generator contradicts itself about `r10` or `xmm5` |
 | 9 | The output cannot be written, or it is one of the source files |
 

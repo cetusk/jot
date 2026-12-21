@@ -1,14 +1,14 @@
-@fn ld(Work:region_mut<u64, 131072>, i:u64) -> u64 {
+@fn ld(Work:region_mut<u64, 524288>, i:u64) -> u64 {
   proof.stack_bound(64)
-  %k:u64 = bit.and(i, 131071)
-  proof.bounds(%k < 131072)
+  %k:u64 = bit.and(i, 524287)
+  proof.bounds(%k < 524288)
   %v:u64 = load.scalar<u64>(Work, %k)
   wave.return(%v)
 }
-@fn st(Work:region_mut<u64, 131072>, i:u64, v:u64) -> void {
+@fn st(Work:region_mut<u64, 524288>, i:u64, v:u64) -> void {
   proof.stack_bound(64)
-  %k:u64 = bit.and(i, 131071)
-  proof.bounds(%k < 131072)
+  %k:u64 = bit.and(i, 524287)
+  proof.bounds(%k < 524288)
   store.scalar(Work, %k, v)
   wave.return_void
 }
@@ -28,7 +28,7 @@
   store.scalar(Path, %k, %b)
   wave.return_void
 }
-@fn need(Work:region_mut<u64, 131072>, good:bool, code:u64) -> void {
+@fn need(Work:region_mut<u64, 524288>, good:bool, code:u64) -> void {
   proof.stack_bound(64)
   %first:u64 = load.scalar<u64>(Work, 0)
   %t1:bool = cmp.ne(%first, 0)
@@ -37,7 +37,7 @@
   store.scalar(Work, 0, %v)
   wave.return_void
 }
-@fn fail(Work:region_mut<u64, 131072>, code:u64) -> void {
+@fn fail(Work:region_mut<u64, 524288>, code:u64) -> void {
   proof.stack_bound(64)
   %first:u64 = load.scalar<u64>(Work, 0)
   %t1:bool = cmp.eq(%first, 0)
@@ -45,7 +45,7 @@
   store.scalar(Work, 0, %v)
   wave.return_void
 }
-@fn byte_at(Src:region_mut<u64, 131072>, pos:u64) -> u64 {
+@fn byte_at(Src:region_mut<u64, 524288>, pos:u64) -> u64 {
   proof.stack_bound(192)
   %t1:u64 = bit.shr(pos, 3)
   %word:u64 = call.direct(ld, Src, %t1)
@@ -55,7 +55,7 @@
   %ret:u64 = bit.and(%t3, 255)
   wave.return(%ret)
 }
-@fn byte_set(Src:region_mut<u64, 131072>, pos:u64, c:u64) -> void {
+@fn byte_set(Src:region_mut<u64, 524288>, pos:u64, c:u64) -> void {
   proof.stack_bound(192)
   %at:u64 = bit.shr(pos, 3)
   %t1:u64 = bit.and(pos, 7)
@@ -71,7 +71,7 @@
   call.direct(st, Src, %at, %v)
   wave.return_void
 }
-@fn put(Work:region_mut<u64, 131072>, Out:region_mut<u64, 131072>, v:u64, n:u64) -> void {
+@fn put(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, v:u64, n:u64) -> void {
   proof.stack_bound(192)
   %pos:u64 = load.scalar<u64>(Work, 6)
   %at:u64 = bit.shr(%pos, 3)
@@ -95,7 +95,7 @@
     call.direct(st, Out, %at_1, %v_2)
   }
   %next:u64 = iadd(%pos, n)
-  %c_1:bool = cmp.lt(%next, 1048560)
+  %c_1:bool = cmp.lt(%next, 4194288)
   wave.if (%c_1) {
     store.scalar(Work, 6, %next)
   }
@@ -105,7 +105,7 @@
   }
   wave.return_void
 }
-@fn poke32(Out:region_mut<u64, 131072>, pos:u64, v:u64) -> void {
+@fn poke32(Out:region_mut<u64, 524288>, pos:u64, v:u64) -> void {
   proof.stack_bound(192)
   %at:u64 = bit.shr(pos, 3)
   %t1:u64 = bit.and(pos, 7)
@@ -135,7 +135,7 @@
   }
   wave.return_void
 }
-@fn pad_to(Work:region_mut<u64, 131072>, Out:region_mut<u64, 131072>, target:u64, fill:u64) -> void {
+@fn pad_to(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, target:u64, fill:u64) -> void {
   proof.stack_bound(320)
   %pos:u64 = load.scalar<u64>(Work, 6)
   %short:bool = cmp.gt(target, %pos)
@@ -143,7 +143,7 @@
   %k0:u64 = const.u64(0)
   %gap:u64 = select.scalar(%short, %t1, %k0)
   wave.while iter(%i = %k0) -> (%i_end) {
-    proof.terminates(max_steps = 1048576)
+    proof.terminates(max_steps = 4194304)
     %go:bool = cmp.lt(%i, %gap)
     wave.cond(%go)
     %k1:u64 = const.u64(1)

@@ -75,7 +75,7 @@ This requires **zero changes** to the canonical `.jots` / `.jotb` bijection pars
   }
 ```
 - **Mandatory `proof.terminates(max_steps = <expr>)`** as the first statement inside `wave.while`:
-  - `<expr>` is a positive integer constant (`1..16777216`), a `u64` parameter name (e.g. `N`), or `param + const` / `param * const` (verified non-overflowing via `proof.size`).
+  - `<expr>` is a positive integer constant (`1..1099511627776`), a `u64` parameter name (e.g. `N`), or `param + const` / `param * const` (verified non-overflowing via `proof.size`).
   - Zero infinite-loop UB: the compiler allocates a dedicated **hardware step-budget counter** initialized to `max_steps` before loop entry. On each iteration, the loop exits immediately if `rem_steps == 0` OR `!%cont`, and decrements `rem_steps` on every backedge before parallel-copying `wave.yield(...)` into the `iter(...)` state variables!
   - `wave.cond(%b)` splits the loop header (condition evaluation using current `iter` values) from the loop body; if `%b` is `false`, control exits with the current `iter` values cleanly (zero-trip safe!).
   - Parallel copy at the latch handles simultaneous variable swaps (`wave.yield(%b, %a)`) without clobbering.

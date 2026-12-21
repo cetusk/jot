@@ -752,6 +752,18 @@ struct Param {
     bool f64 = false;
     bool fp() const { return f32 || f64; }
 };
+// the names and types of a signature, as tcb_detail::IndexFacts reads them
+inline std::vector<IrContract::IrParamSpec> ir_params(const std::vector<Param>& params) {
+    std::vector<IrContract::IrParamSpec> out;
+    for (const Param& p : params) {
+        IrContract::IrParamSpec s;
+        s.name = p.name;
+        s.type_text = p.type;
+        s.is_region = p.region;
+        out.push_back(std::move(s));
+    }
+    return out;
+}
 
 struct XInst;
 
@@ -772,6 +784,16 @@ struct ConstSite {
     int d = -1, idx = -1, ctx = -1;
     ConstLoadOp op;
 };
+
+// Phase 4.7B: the base of an @const table as a region argument of a cap.<op> or an @fn:
+//   base: mov d64, [ctx + 312]
+//   lea:  lea d64, [d64 + offset]     the offset of a table that this function passes by name
+struct ConstPtrSite {
+    uint64_t base = 0, lea = 0;
+    int d = -1, ctx = -1;
+    int table = -1;  // index into ConstPool::tables
+};
+inline constexpr int kTableRegionId = 1 << 20;  // the reference host's name of table 0 (its regions and local.buf ids lie below)
 
 enum class Phase32 : uint8_t { None, Csr, Fft, Stencil };  // UnitModel::phase32()
 enum class Phase33 : uint8_t { None, Gemv, Gemm, RmsNorm, Softmax, Attention };  // UnitModel::phase33()
@@ -888,6 +910,17 @@ struct UnitModel {
     std::shared_ptr<const ConstPool> pool;         // nullptr: no @const table
     size_t n_const = 0;                            // const.load<T> statements in @wave / @fn bodies
     std::vector<ConstSite> const_sites;            // bound by preconditions(), in address order
+    std::vector<ConstPtrSite> const_ptrs;          // Phase 4.7B: bound with them, in address order
+    const ConstPtrSite* table_ptr_at(uint64_t pc) const {
+        const auto it = std::ranges::lower_bound(const_ptrs, pc, {}, &ConstPtrSite::base);
+        return it != const_ptrs.end() && it->base == pc ? &*it : nullptr;
+    }
+    int table_index(std::string_view name) const {  // -1: no @const table of that name
+        for (size_t k = 0; pool && k < pool->tables.size(); ++k) {
+            if (pool->tables[k].name == name) return int(k);
+        }
+        return -1;
+    }
     const ConstSite* site_at(uint64_t ConstSite::*field, uint64_t pc) const {
         const auto it = std::ranges::lower_bound(const_sites, pc, {}, field);
         return it != const_sites.end() && (*it).*field == pc ? &*it : nullptr;
@@ -1041,9 +1074,10 @@ inline bool lower_const_len(UnitIR& ir, const ConstPool* pool, std::string& erro
     return true;
 }
 
-// Phase 4.3: struct.load_elem(R, i, path, k) / struct.store_elem(R, i, path, k, v) with a literal element index are
-// exactly struct.load_field(R, i, path[k]) / struct.store_field(R, i, path[k], v); the model sees only field paths (an SSA
-// element index has been lowered to literal elements by lower_elem_index first, exactly as the compilers lower it).
+// Phase 4.3: struct.load_elem(R, i, path, k) / struct.store_elem(R, i, path, k, v) are exactly
+// struct.load_field(R, i, path[k]) / struct.store_field(R, i, path[k], v); the model sees only field paths. Phase 4.7B: k may be an
+// SSA value (path[%k]): such an access is one element of the array field, chosen at run time (field_access below), and every
+// consumer owes k < K on top of what a literal element owes.
 inline bool has_elem_ops(const UnitIR& ir) {
     std::function<bool(const std::vector<Stmt>&)> go = [&](const std::vector<Stmt>& body) {
         for (const Stmt& s : body) {
@@ -1070,8 +1104,9 @@ inline bool lower_elem_ops(UnitIR& ir, std::string& error) {
                     return false;
                 }
                 const std::string_view k = tcb_detail::trim(c->args[3]);
-                if (k.empty() || !std::all_of(k.begin(), k.end(), [](char ch) { return ch >= '0' && ch <= '9'; })) {
-                    error = std::format("'{}': the element index must be a literal", s.head);
+                const bool ssa = k.size() > 1 && k.front() == '%' && tcb_detail::is_ident(k.substr(1), false);
+                if (k.empty() || (!ssa && !std::all_of(k.begin(), k.end(), [](char ch) { return ch >= '0' && ch <= '9'; }))) {
+                    error = std::format("'{}': the element index must be a literal or an SSA value", s.head);
                     return false;
                 }
                 std::string t = std::format("struct.{}_field({}, {}, {}[{}]", store ? "store" : "load", tcb_detail::trim(c->args[0]),
@@ -1117,6 +1152,34 @@ inline std::optional<StructField> field_path(const TypeRegistry& T, const Struct
     f.size = scalar_size(*st);
     f.align = scalar_align(*st);
     return f;
+}
+
+// The scalar a struct.load_field / struct.store_field of the model accesses: a literal field path, or (Phase 4.7B) `path[%k]`
+// with an array<Elem, n> field `path` -- `field` is then path[0], and the access is at field.offset + k * field.size for k < n.
+struct FieldAccess {
+    StructField field;
+    std::string k;   // "" for a literal path
+    uint64_t n = 1;  // elements %k chooses from
+};
+inline std::optional<FieldAccess> field_access(const TypeRegistry& T, const StructDecl* sd, std::string_view path) {
+    path = tcb_detail::trim(path);
+    FieldAccess a;
+    const size_t lb = path.rfind("[%");
+    if (lb == std::string_view::npos) {
+        const auto f = field_path(T, sd, path);
+        if (!f) return std::nullopt;
+        a.field = *f;
+        return a;
+    }
+    if (!sd || !path.ends_with("]")) return std::nullopt;
+    const auto whole = T.resolve_field_path(*sd, path.substr(0, lb));
+    const auto at = whole ? parse_array_type(whole->type_name) : std::nullopt;
+    const auto f = at ? field_path(T, sd, std::format("{}[0]", path.substr(0, lb))) : std::nullopt;
+    if (!f || at->len > kElemIndexMaxLen) return std::nullopt;
+    a.field = *f;
+    a.k = std::string(path.substr(lb + 1, path.size() - lb - 2));
+    a.n = at->len;
+    return a;
 }
 
 // The scalars one value of type `n` is made of, by offset: the fields of a struct, the elements of an array<T, K>, recursively.
@@ -1167,13 +1230,12 @@ inline UnitModel build_model(const UnitIR& source) {
     if (inlined || M.pool || has_elem_ops(source)) {
         auto own = std::make_shared<UnitIR>(inlined ? std::move(inlined->ir) : source);
         if (M.pool && !lower_const_len(*own, M.pool.get(), M.error)) return M;
-        {  // Phase 4.3: SSA element indices -> the literal-element form every compiler lowers them to (bounds witness required)
+        {  // Phase 4.3: an SSA element index needs its static bounds witness, exactly as the compilers require it
             const TypeCheckResult tc = parse_and_verify_types(*own);
-            auto low = lower_elem_index(*own, tc.registry, [&M](const std::string& where, const std::string& m) {
+            (void)check_elem_index(*own, tc.registry, [&M](const std::string& where, const std::string& m) {
                 if (M.error.empty()) M.error = std::format("{}: {} (hybrid.elem_bounds)", where, m);
             });
             if (!M.error.empty()) return M;
-            if (low) *own = std::move(*low);
         }
         if (!lower_elem_ops(*own, M.error)) return M;
         M.lowered = std::move(own);
@@ -4013,6 +4075,16 @@ inline void tier1_machine_binding(const UnitModel& M, const std::map<std::string
         return {};
     };
     std::map<std::pair<std::string, int64_t>, std::set<std::pair<std::string, int64_t>>> want_store;  // (R, off) -> loaded fields
+    // Phase 4.7B: an element chosen at run time has no fixed offset; its accesses are the indexed ones of its region, and a store
+    // of it is bound by the regions its value is loaded from
+    constexpr int64_t kIndexed = -1;
+    std::map<std::string, std::set<std::set<std::string>>> want_indexed;  // region with such stores -> source regions of its stores
+    std::set<std::string> indexed_stores;
+    const auto regions_of = [](const std::set<std::pair<std::string, int64_t>>& f) {
+        std::set<std::string> r;
+        for (const auto& x : f) r.insert(x.first);
+        return r;
+    };
     std::function<void(std::string_view, std::set<std::pair<std::string, int64_t>>&, int)> fields_of =
         [&](std::string_view v, std::set<std::pair<std::string, int64_t>>& out, int depth) {
             auto it = defs.find(trim(v));
@@ -4020,7 +4092,7 @@ inline void tier1_machine_binding(const UnitModel& M, const std::map<std::string
             const Def& d = it->second;
             if (d.op == "struct.load_field" && d.args.size() == 3) {
                 const std::string rg(trim(d.args[0]));
-                if (const auto f = field_path(M.types, M.struct_of(rg), d.args[2])) out.insert({rg, int64_t(f->offset)});
+                if (const auto f = field_access(M.types, M.struct_of(rg), d.args[2])) out.insert({rg, f->k.empty() ? int64_t(f->field.offset) : kIndexed});
                 return;
             }
             for (const auto& a : d.args) fields_of(a, out, depth + 1);
@@ -4028,10 +4100,12 @@ inline void tier1_machine_binding(const UnitModel& M, const std::map<std::string
     walk(M.wave->body, [&](const Stmt& st, size_t) {
         if (auto c = parse_call(st.head, true); c && c->name == "struct.store_field" && c->args.size() == 4) {
             const std::string rg(trim(c->args[0]));
-            if (const auto f = field_path(M.types, M.struct_of(rg), c->args[2]); f && (f->type_name == "f32" || f->type_name == "f64")) {
+            if (const auto f = field_access(M.types, M.struct_of(rg), c->args[2]); f && (f->field.type_name == "f32" || f->field.type_name == "f64")) {
                 std::set<std::pair<std::string, int64_t>> fs;
                 fields_of(c->args[3], fs, 0);
-                want_store[{rg, int64_t(f->offset)}] = fs;
+                want_indexed[rg].insert(regions_of(fs));
+                if (f->k.empty()) want_store[{rg, int64_t(f->field.offset)}] = fs;
+                else indexed_stores.insert(rg);
             }
         }
         const auto d = parse_def(st.head);
@@ -4085,8 +4159,7 @@ inline void tier1_machine_binding(const UnitModel& M, const std::map<std::string
     // Phase 4.3: a branch target keeps the provenance its incoming edges agree on. Forward jcc / jmp edges carry the state
     // at the jump (a jump writes no xmm register) and the fall-through edge the state in front of the target; a register
     // keeps its facts only if every edge has the same ones. A target of a backward jump (a loop head), of a call or of an
-    // edge that is not a jcc / jmp starts from nothing, as before. (lower_elem_index's guarded dynamic stores are forward
-    // branches around one store each, which used to forget every value live across them.)
+    // edge that is not a jcc / jmp starts from nothing, as before.
     std::set<int64_t> cold;
     std::map<int64_t, std::array<VT, 16>> incoming;
     for (const XInst& x : X) {
@@ -4112,6 +4185,7 @@ inline void tier1_machine_binding(const UnitModel& M, const std::map<std::string
             const int64_t es = es_of(rg);
             v.load = rg;
             if (x.m.index < 0) v.fields.insert({rg, ((x.m.disp % es) + es) % es});
+            else if (M.struct_of(rg)) v.fields.insert({rg, kIndexed});
         }
         return v;
     };
@@ -4218,6 +4292,15 @@ inline void tier1_machine_binding(const UnitModel& M, const std::map<std::string
             }
         }
         // struct field stores (vmovss / vmovsd m, xmm)
+        if (x.map == 1 && x.opc == 0x11 && x.mem && x.m.index >= 0 && indexed_stores.contains(mv.load)) {
+            ++stores_checked;
+            const auto got = regions_of(x.reg >= 0 && x.reg < 16 ? vt[size_t(x.reg)].fields : std::set<std::pair<std::string, int64_t>>{});
+            if (!want_indexed[mv.load].contains(got)) {
+                std::string g;
+                for (const std::string& r : got) g += (g.empty() ? "" : ", ") + r;
+                bad(x, "tier1.machine_binding", std::format("indexed store to {} holds a value loaded from {{{}}}, which no @wave store to it does", mv.load, g));
+            }
+        }
         if (x.map == 1 && x.opc == 0x11 && x.mem && !mv.load.empty() && !want_store.empty()) {
             const int64_t es = es_of(mv.load);
             const std::pair<std::string, int64_t> key{mv.load, ((x.m.disp % es) + es) % es};
@@ -5511,6 +5594,7 @@ struct Tier2 {
                                base == "enum.payload" || base == "enum.store";
         if (composite) {
             if (!field_bytes(c->name, c->args, where)) return;
+            if (dyn_field_ && !prove_elem_index(s, sc, *dyn_field_, base, where)) return;
         } else if (base == "load.vec" || base == "store.vec" || base == "store.vec_nt" || base == "load.masked" || base == "store.masked") {
             auto w = lt == std::string::npos ? std::nullopt : tcb_detail::parse_uint(std::string_view(c->name).substr(lt + 1, c->name.size() - lt - 2));
             if (!w || *w == 0 || *w > 64) {
@@ -5585,8 +5669,24 @@ struct Tier2 {
 
     // Byte ranges [off, off + w) a composite access touches inside one element (from the verified @type registry).
     std::vector<std::pair<uint64_t, uint64_t>> field_ranges_{};
+    std::optional<FieldAccess> dyn_field_{};  // struct.load_field / store_field of path[%k]: its bytes are the whole array field
+    // Phase 4.7B: %k < K, so that offset(path) + k * sizeof(Elem) stays inside the array field
+    bool prove_elem_index(bv::BvSolver& s, const Scope& sc, const FieldAccess& f, const std::string& op, const std::string& where) {
+        if (!witness_defined(f.k, sc.defined, where, "tier2.access_bounds")) return false;
+        Scope local = sc;
+        std::string why;
+        const auto e = parse_ex(f.k);
+        const auto k = e ? bv_eval(s, *e, local, why) : std::nullopt;
+        if (!k) {
+            fail(R, "tier2.access_bounds", where, std::format("{}: the element index {} is not tracked ({})", op, f.k, why));
+            return false;
+        }
+        return prove_memo(s, local.assumptions, s.ult(*k, bv::BvSolver::constant(f.n, 64)),
+                          std::format("access {} element index {} < {}  @ {}", op, f.k, f.n, where), "tier2.access_bounds");
+    }
     bool field_bytes(const std::string& op, const std::vector<std::string>& a, const std::string& where) {
         field_ranges_.clear();
+        dyn_field_.reset();
         const std::string& region = a[0];
         const int pi = M.param_index(region);
         const StructDecl* sd = M.struct_of(region);
@@ -5598,9 +5698,10 @@ struct Tier2 {
         if (pi < 0 && !M.local_of("@wave", region)) return bad(std::format("'{}' is not a region parameter", region));
         if (op.starts_with("struct.")) {
             if (!sd || a.size() < 3) return bad(std::format("'{}' is not a region of a @type struct", region));
-            const auto f = field_path(M.types, sd, a[2]);
+            const auto f = field_access(M.types, sd, a[2]);
             if (!f) return bad(std::format("{} has no scalar field path '{}'", sd->name, a[2]));
-            field_ranges_.emplace_back(f->offset, f->size);
+            field_ranges_.emplace_back(f->field.offset, f->field.size * f->n);
+            if (!f->k.empty()) dyn_field_ = *f;
         } else {
             if (!ed) return bad(std::format("'{}' is not a region of a @type enum", region));
             if (op == "enum.tag" || op == "enum.store") field_ranges_.emplace_back(ed->tag_offset, scalar_size(ed->tag_type));
@@ -5613,7 +5714,7 @@ struct Tier2 {
                 if (op == "enum.payload" && field_ranges_.empty()) return bad(std::format("{}::{} has no field '{}'", ed->name, v->name, a.size() >= 4 ? a[3] : std::string("?")));
             }
         }
-        const uint64_t es = M.params[size_t(pi)].elem_bytes;
+        const uint64_t es = pi < 0 ? M.local_of("@wave", region)->es : M.params[size_t(pi)].elem_bytes;
         for (const auto& [off, w] : field_ranges_) {
             if (w == 0 || off + w > es) return bad(std::format("field bytes [{}, {}) exceed the {}-byte element", off, off + w, es));
         }
@@ -5802,7 +5903,11 @@ struct Tier2 {
                 v = arg(0);
             } else if (d->op == "cast.zext" || d->op == "cast.sext") {  // a narrow value widened to an index
                 v = int_value(s, *d, sc);
-            } else if ((M.phase23() || !M.locals.empty()) && (d->op == "bit.and" || d->op == "bit.or" || d->op == "bit.xor") && a.size() == 2) {
+            } else if (M.wave_ssa && d->op == "select.scalar" && a.size() == 3) {  // Phase 4.7B: the guarded index of a select
+                auto x = arg(1), y = arg(2);
+                const auto c = x && y ? guard_literal(s, a[0], sc) : std::nullopt;
+                if (c) v = s.ite(*c, *x, *y);
+            } else if ((M.wave_ssa || M.phase23() || !M.locals.empty()) && (d->op == "bit.and" || d->op == "bit.or" || d->op == "bit.xor") && a.size() == 2) {
                 // Phase 2.3 bitmask-wrapped indices (hash slots, ring positions): %slot = bit.and(%pos, %mask)
                 auto x = arg(0), y = arg(1);
                 if (x && y) v = d->op == "bit.and" ? s.and_(*x, *y) : d->op == "bit.or" ? s.or_(*x, *y) : s.xor_(*x, *y);
@@ -5822,6 +5927,31 @@ struct Tier2 {
             if (v) sc.env[d->lhs] = *v;
             else sc.env[d->lhs] = s.var(d->lhs, 64);
         }
+    }
+    // The bit of %c = cmp.<op>(x, y) over two tracked u64 values (unsigned order); nothing for any other condition.
+    std::optional<bv::ALit> guard_literal(bv::BvSolver& s, const std::string& name, Scope& sc) {
+        const auto it = seen_defs.find(std::string(trim(name)));
+        if (it == seen_defs.end() || it->second.args.size() != 2 || !it->second.op.starts_with("cmp.")) return std::nullopt;
+        const auto value = [&](const std::string& text) -> std::optional<bv::BV> {
+            const std::string x(trim(text));
+            if (const auto k = tcb_detail::parse_uint(x)) return bv::BvSolver::constant(*k, 64);
+            const auto def = seen_defs.find(x);
+            const int pi = M.param_index(x);
+            const bool u64 = def != seen_defs.end() ? def->second.type == "u64" : pi >= 0 && M.params[size_t(pi)].u64;
+            const auto env = sc.env.find(x);
+            if (!u64 || env == sc.env.end() || sc.opaque.contains(x)) return std::nullopt;
+            return env->second;
+        };
+        const auto x = value(it->second.args[0]), y = value(it->second.args[1]);
+        if (!x || !y) return std::nullopt;
+        const std::string& op = it->second.op;
+        if (op == "cmp.lt") return s.ult(*x, *y);
+        if (op == "cmp.le") return s.ule(*x, *y);
+        if (op == "cmp.gt") return s.ugt(*x, *y);
+        if (op == "cmp.ge") return s.uge(*x, *y);
+        if (op == "cmp.eq") return s.eq(*x, *y);
+        if (op == "cmp.ne") return s.ne(*x, *y);
+        return std::nullopt;
     }
     // Is %x a scalar load from a sealed csr_ptr<..> region (a CSR row pointer)?
     bool csr_ptr_load(std::string_view name) const {
@@ -6949,7 +7079,8 @@ struct GV {
     // Phase 2.2: Stk = pointer into the stack (off relative to the entry rsp, which points at the caller's return
     // address); Ent = the entry value of Win64 non-volatile GPR `c` (callee-saved: must be restored at every ret).
     // Phase 2.4: Wdg = KernelCtx::watchdog_flag (the read-only 8-byte trip word cap.watchdog_poll() loads).
-    // Phase S2: Cst = KernelCtx::const_pool (the read-only @const tables, addressed by const.load sites only).
+    // Phase S2: Cst = KernelCtx::const_pool (the read-only @const tables, addressed by const.load sites only); Phase 4.7B: with
+    // region = k >= 0 the base of table k that a ConstPtrSite made, which its readers never leave.
     enum K : uint8_t { Unk, Const, Ptr, Ctx, Rod, Stk, Ent, Wdg, Cst };
     K k = Unk;
     uint64_t c = 0;
@@ -7724,7 +7855,8 @@ private:
                     // Phase 2.4 capability block: a pure unit never touches it; a capability unit reads only the watchdog
                     // flag pointer (and only under @cap.grant(.. watchdog ..)).
                     const bool wd = a->off == abi::kCtxWatchdogFlagOffset && width == 8 && (M_.ir_caps & kCapWatchdog) != 0;
-                    const bool pool = a->off == abi::kCtxConstPoolOffset && width == 8 && M_.site_at(&ConstSite::base, X_[i].offset) != nullptr;
+                    const bool pool = a->off == abi::kCtxConstPoolOffset && width == 8 &&
+                                      (M_.site_at(&ConstSite::base, X_[i].offset) != nullptr || M_.table_ptr_at(X_[i].offset) != nullptr);
                     if (!wd && !pool) {
                         violation(i, std::format("load from ctx+{} ({} B): the Phase 2.4 capability block is {} (@cap.grant({}))", a->off, width,
                                                  M_.phase24() ? "not readable by the unit except KernelCtx::watchdog_flag" : "never touched by a pure unit",
@@ -7743,6 +7875,16 @@ private:
                 ++wd_reads;
                 return true;
             case GV::Cst: {  // Phase S2: the element load of a const.load site, inside its own table
+                if (a->base.region >= 0) {  // Phase 4.7B: an @const table argument, read as region<u8, size>
+                    const ConstTable& t = M_.pool->tables[size_t(a->base.region)];
+                    a->off -= int64_t(t.offset);
+                    if (write || !check_lanes(int64_t(t.size))) {
+                        violation(i, std::format("{} @const table {}+{} ({} B) of {} B", write ? "store to" : "load outside", t.name, a->off, width, t.size));
+                        return false;
+                    }
+                    ++const_reads;
+                    return true;
+                }
                 const ConstSite* cs = M_.site_at(&ConstSite::load, X_[i].offset);
                 const bool in = cs && a->off >= int64_t(cs->op.offset) && a->off + width <= int64_t(cs->op.offset) + int64_t(cs->op.count) * cs->op.width;
                 if (write || lane_mask || !in) {
@@ -7873,6 +8015,7 @@ private:
             if (sig[k] == 'I' || sig[k] == 'O') {  // Phase 4.4B cap.parallel_for: a whole region (offset 0) handed to the workers
                 const GV b = s.cap_args[k];
                 if (b.k != GV::Ptr || b.region < 0 || size_t(b.region) >= M_.params.size() || b.unk_off || b.off != 0) {
+                    if (sig[k] == 'I' && b.k == GV::Cst && b.region >= 0 && !b.unk_off && b.off == int64_t(M_.pool->tables[size_t(b.region)].offset)) continue;
                     violation(i, std::format("{}: argument {} is not the base of a region parameter", name, k));
                     return false;
                 }
@@ -7916,6 +8059,25 @@ private:
                     std::erase_if(s.vstk, hit);
                     std::erase_if(s.xtag, hit);
                     if (!fixed) cap_len = len.c;
+                }
+                continue;
+            }
+            if (b.k == GV::Cst && b.region >= 0) {  // Phase 4.7B: an @const table: the host reads it, and never past its end
+                const ConstTable& t = M_.pool->tables[size_t(b.region)];
+                if (write) {
+                    violation(i, std::format("{}: the host writes argument {} but {} is an @const table", name, k, t.name));
+                    return false;
+                }
+                const int64_t at = b.off - int64_t(t.offset);
+                if (b.unk_off || len.k != GV::Const) {
+                    if (!concrete_) {
+                        violation(i, std::format("{}: the slice of the @const table {} is not a constant one", name, t.name));
+                        return false;
+                    }
+                    ++dd_accesses;  // Tier 2 proves offset + length <= size
+                } else if (at < 0 || at > int64_t(t.size) || len.c > uint64_t(int64_t(t.size) - at)) {
+                    violation(i, std::format("{}: buffer {}+{} of {} B exceeds the {} B of the @const table", name, t.name, at, len.c, t.size));
+                    return false;
                 }
                 continue;
             }
@@ -8001,7 +8163,10 @@ private:
             if (M_.kernel_ctx) {
                 if (a->off == 0) return GV{GV::Rod, 0, -1, 0, false};
                 if (a->off == abi::kCtxWatchdogFlagOffset && M_.phase24()) return GV{GV::Wdg, 0, -1, 0, false};
-                if (a->off == abi::kCtxConstPoolOffset && M_.pool) return GV{GV::Cst, 0, -1, 0, false};
+                if (a->off == abi::kCtxConstPoolOffset && M_.pool) {
+                    const ConstPtrSite* const t = M_.table_ptr_at(X_[i].offset);
+                    return GV{GV::Cst, 0, t ? t->table : -1, 0, false};
+                }
                 if (const int ai = abi::ctx_arg_index(a->off, M_.params.size()); ai >= 0) {
                     const size_t pi = size_t(ai);
                     {
@@ -8060,6 +8225,14 @@ private:
     }
     void store_or_write(size_t i, AState& s, const XInst& x, GV v, int w) {
         if (x.mem) {
+            if (v.k == GV::Cst) {  // Phase 4.7B: nor does the address of a table, except into a spill slot or as a cap.<op> argument
+                const auto a = address(s, x.m);
+                const bool cap_arg = a && a->known && a->base.k == GV::Ctx && w == 64 && M_.cap_gate && abi::cap_arg_index(a->off, M_.wide_caps) >= 0;
+                if (!cap_arg && !slot_addr(a)) {
+                    violation(i, "store of an @const table address to memory outside the unit's own spill slots");
+                    return;
+                }
+            }
             if (v.k == GV::Stk) {  // Phase 4.3: a stack address never escapes into memory
                 const auto a = address(s, x.m);
                 // Phase 4.6: except as the buffer argument of a capability call, checked at the gate
@@ -12621,13 +12794,41 @@ private:
             }
             return IVal{IVal::Int, acc, {}, -1};
         }
+        if (const int t = M_.table_index(tok); t >= 0) return table(size_t(t));
         bad(std::format("unbound value '{}'", tok));
         return std::nullopt;
+    }
+    // Phase 4.7B: an @const table named as a region argument: a read-only region<u8, size>
+    IVal table(size_t k) {
+        const ConstTable& t = M_.pool->tables[k];
+        const int id = kTableRegionId + int(k);
+        for (size_t i = 0; i < regs_.size(); ++i) {
+            if (regs_[i].local_id == id) return IVal{IVal::Region, 0, {}, int(i)};
+        }
+        const auto from = M_.pool->bytes.begin() + std::ptrdiff_t(t.offset);
+        RegionBuf r;
+        r.name = t.name;
+        r.bytes.assign(from, from + std::ptrdiff_t(t.size));
+        r.es = 1;
+        r.elem = "u8";
+        r.local_id = id;
+        regs_.push_back(std::move(r));
+        return IVal{IVal::Region, 0, {}, int(regs_.size() - 1)};
     }
     std::optional<uint64_t> ival(Frame& F, std::string_view tok) {
         auto v = val(F, tok);
         if (!v) return std::nullopt;
         return v->u;
+    }
+    // Phase 4.7B: the element a path[%k] access selects (0 for a literal path); %k >= n is an error of the program
+    std::optional<uint64_t> elem_of(Frame& F, const FieldAccess& f) {
+        if (f.k.empty()) return 0;
+        const auto k = ival(F, f.k);
+        if (k && *k >= f.n) {
+            bad(std::format("element index {} = {} of {} elements", f.k, *k, f.n));
+            return std::nullopt;
+        }
+        return k;
     }
     RegionBuf* region(Frame& F, std::string_view tok) {
         auto v = val(F, tok);
@@ -12987,11 +13188,13 @@ private:
                 auto ix = ival(F, c->args[1]);
                 auto v = val(F, c->args[3]);
                 if (!r || !ix || !v) return St::Error;
-                const auto fld = field_path(M_.types, M_.types.find_struct(r->elem), c->args[2]);
+                const auto fld = field_access(M_.types, M_.types.find_struct(r->elem), c->args[2]);
                 if (!fld) return bad("struct.store_field of an unknown field"), St::Error;
+                const auto k = elem_of(F, *fld);
+                if (!k) return St::Error;
                 bool ovf = false;
-                const uint64_t off = mul_ck(*ix, r->es, ovf) + fld->offset;
-                if (ovf || !wr_bytes(*r, off, fld->size, v->u)) return bad(err.empty() ? "field store offset overflows" : err), St::Error;
+                const uint64_t off = mul_ck(*ix, r->es, ovf) + fld->field.offset + *k * fld->field.size;
+                if (ovf || !wr_bytes(*r, off, fld->field.size, v->u)) return bad(err.empty() ? "field store offset overflows" : err), St::Error;
                 continue;
             }
             if (const auto& c = call_of(s); c && c->name == "enum.store") {  // Phase 4.3: the tag, then every payload field
@@ -13253,6 +13456,9 @@ private:
         if (op == 0 || sig.size() != a.size()) {
             bad(std::format("cap.{} is not a capability operation of the stated arity", name));
             return std::nullopt;
+        }
+        for (const std::string& x : a) {  // the tables among the arguments enter regs_ before any pointer into it is taken
+            if (const int t = F.env.contains(trim(x)) ? -1 : M_.table_index(trim(x)); t >= 0) (void)table(size_t(t));
         }
         std::array<uint64_t, abi::kCapArgsMax> w{};
         std::array<CapBuf, abi::kCapArgsMax> b{};
@@ -13525,12 +13731,14 @@ private:
             if (!r || !ix) return false;
             const StructDecl* sd = M_.types.find_struct(r->elem);
             if (!sd) return bad("struct.load_field on a non-struct region");
-            const auto fld = field_path(M_.types, sd, a[2]);
+            const auto fld = field_access(M_.types, sd, a[2]);
             if (!fld) return bad("unknown struct field");
+            const auto k = elem_of(F, *fld);
+            if (!k) return false;
             bool ovf = false;
-            const uint64_t off = mul_ck(*ix, r->es, ovf) + fld->offset;
+            const uint64_t off = mul_ck(*ix, r->es, ovf) + fld->field.offset + *k * fld->field.size;
             uint64_t v = 0;
-            if (ovf || !rd_bytes(*r, off, fld->size, v)) return bad(err.empty() ? "field offset overflows" : err);
+            if (ovf || !rd_bytes(*r, off, fld->field.size, v)) return bad(err.empty() ? "field offset overflows" : err);
             if (T == "f64") return put(IVal{IVal::F64, v, {}, -1});
             return puti(v);
         }
@@ -13866,6 +14074,7 @@ public:
         int region = -1;
     };
     std::vector<Seg> segs;
+    std::vector<Seg> tables;  // Phase 4.7B: every @const table as a read-only capability buffer (region: kTableRegionId + k)
     std::array<uint64_t, 16> g{};
     std::array<std::array<uint64_t, 4>, 16> y{};
     bool cf = false, zf = false, sf = false, of = false;
@@ -14019,6 +14228,9 @@ private:
         g[0] = host->io(op, w, [&](size_t k) -> CapBuf {
             for (Seg& s : segs) {
                 if (s.region >= 0 && w[k] >= s.base && w[k] - s.base <= s.b.size()) return CapBuf{s.region, w[k] - s.base, &s.b, s.w};
+            }
+            for (Seg& t : tables) {
+                if (w[k] >= t.base && w[k] - t.base < t.b.size()) return CapBuf{t.region, w[k] - t.base, &t.b, false};
             }
             if (const auto l = local_slice(w[k], x.offset)) {
                 Seg* fr = seg_of(l->base, size_t(l->bytes));
@@ -15115,6 +15327,12 @@ inline constexpr uint64_t kEmuConstPool = 0x3000'0000ull;
 inline void map_const_pool(const UnitModel& M, Emu& E) {
     if (!M.pool) return;
     E.segs.push_back(Emu::Seg{"const_pool", kEmuConstPool, M.pool->bytes, false, -1});
+    E.tables.clear();
+    for (size_t k = 0; !M.const_ptrs.empty() && k < M.pool->tables.size(); ++k) {
+        const ConstTable& t = M.pool->tables[k];
+        const auto from = M.pool->bytes.begin() + std::ptrdiff_t(t.offset);
+        E.tables.push_back(Emu::Seg{t.name, kEmuConstPool + t.offset, {from, from + std::ptrdiff_t(t.size)}, false, kTableRegionId + int(k)});
+    }
     std::memcpy(E.segs[1].b.data() + abi::kCtxConstPoolOffset, &kEmuConstPool, 8);
 }
 
@@ -15627,7 +15845,7 @@ inline std::optional<uint64_t> size_bound_of(const UnitModel& M, std::string_vie
     return best;
 }
 
-// A legal wave.while step budget (PHASE_2_2_SPEC 2.1): a constant K in [1, 2^24], a u64 parameter of the enclosing
+// A legal wave.while step budget (PHASE_2_2_SPEC 2.1): a constant K in [1, 2^40], a u64 parameter of the enclosing
 // body, or parameter + K / parameter * K whose req proof.size bound excludes a 64-bit overflow. Returns the
 // constant for the constant form (0 for the parameterized forms), nullopt for an illegal budget.
 inline std::optional<uint64_t> while_budget(const UnitModel& M, const std::vector<Param>& params, bool entry, std::string_view e) {
@@ -15803,8 +16021,19 @@ inline void wf_body(const UnitModel& M, const std::vector<Param>& params, const 
                                     if (q.name == a) ap = &q;
                                 }
                                 const auto lt = ap ? std::nullopt : parse_local_type(ty(a));  // Phase 4.3: a local.buf argument
-                                if (lt ? lt->first != fp.elem : (!ap || !ap->region || ap->elem != fp.elem || (fp.mut && !ap->mut))) {
+                                const ConstTable* table = ap || lt || !M.pool ? nullptr : M.pool->find(a);  // Phase 4.7B: region<u8, size>
+                                if (table && fp.mut) {
+                                    fail(R, "tier1.p22_call", where, std::format("'{}': the @const table {} is immutable, parameter {} is region_mut", h, a, fp.name));
+                                } else if (table ? fp.elem != "u8" : lt ? lt->first != fp.elem : (!ap || !ap->region || ap->elem != fp.elem || (fp.mut && !ap->mut))) {
                                     fail(R, "tier1.p22_call", where, std::format("'{}': argument {} is not a region<{}>", h, a, fp.elem));
+                                }
+                                // Phase 4.7B: a literal extent of the parameter is at most the argument's (a table's: its size)
+                                const auto need = tcb_detail::parse_uint(fp.size_expr);
+                                const auto have = table ? std::optional<uint64_t>(table->size) : lt ? std::optional<uint64_t>(lt->second)
+                                                  : ap ? tcb_detail::parse_uint(ap->size_expr) : std::nullopt;
+                                if (need && have && *need > *have) {
+                                    fail(R, "tier1.p22_call", where, std::format("'{}': argument {} is shorter than parameter {}: region<{}, {}>", h, a, fp.name,
+                                                                                 fp.elem, fp.size_expr));
                                 }
                             } else if (ty(a) != fp.type &&
                                        !(ty(a).empty() && parse_lit(a) && (fp.type == "u64" || fp.type == "u32" || fp.type == "i64" ||
@@ -15894,6 +16123,20 @@ inline void tier1_structure(const UnitModel& M, TierReport& R, WfCounts& W) {
 
 // The overflow-free midpoint rule: inside a two-iter wave.while, every loaded midpoint index is lo + ((hi - lo) >> 1);
 // (lo + hi) >> 1 (wraps for lo + hi >= 2^64) is rejected anywhere in a wave.while.
+inline std::set<std::string> guarded_indices(const UnitModel& M) {  // access indices with an inferred bound against their region
+    std::set<std::string> out;
+    const auto specs = ir_params(M.params);
+    tcb_detail::IndexFacts(specs).walk(M.wave->body, [&](const Stmt& s, const std::vector<tcb_detail::IndexFact>& facts) {
+        const auto d = parse_def(s.head);
+        if (!d || (d->op != "load.scalar" && d->op != "struct.load_field") || d->args.size() < 2) return;
+        const int pi = M.param_index(trim(d->args[0]));
+        if (pi < 0) return;
+        for (const tcb_detail::IndexFact& f : facts) {
+            if (f.inferred && f.name == trim(d->args[1]) && f.covers(M.params[size_t(pi)].size_expr)) out.insert(f.name);
+        }
+    });
+    return out;
+}
 inline void tier1_midpoint(const UnitModel& M, TierReport& R) {
     size_t proven = 0;
     walk(M.wave->body, [&](const Stmt& s, size_t) {
@@ -15927,6 +16170,8 @@ inline void tier1_midpoint(const UnitModel& M, TierReport& R) {
                 const size_t lt = c->args[0].find('<');
                 if (lt != std::string::npos) witnessed.insert(std::string(trim(std::string_view(c->args[0]).substr(0, lt))));
             });
+            // Phase 4.7B: or by a guard of the loop body (cmp.lt, select.scalar, bit.and: tcb_detail::IndexFacts)
+            for (const std::string& n : guarded_indices(M)) witnessed.insert(n);
         }
         walk(s.body, [&](const Stmt& b, size_t) {
             auto d = parse_def(b.head);
@@ -16641,6 +16886,7 @@ private:
         }
     }
     std::vector<SymRegion> regs_;
+    std::map<int, int> table_reg_;  // Phase 4.7B: @const table -> regs_ index
     bool emit_ = true;
     std::vector<SymV> yield_;
     std::optional<SymV> ret_;
@@ -16799,6 +17045,14 @@ private:
                 if (const auto k = parse_lit(e->terms[1][0])) out.rc = row_col_sum(f0->second, bvs(c64(*k)));  // %row_base + literal
             }
             return out;
+        }
+        if (const int t = M_.table_index(tok); t >= 0) {  // Phase 4.7B: an @const table argument is a read-only region<u8, size>
+            const auto [it, added] = table_reg_.try_emplace(t, int(regs_.size()));
+            if (added) regs_.push_back(SymRegion{std::string(tok), c64(M_.pool->tables[size_t(t)].size), 1, false, "u8", {}, {}});
+            SymV v;
+            v.k = SymV::Reg;
+            v.region = it->second;
+            return v;
         }
         return SymV{};
     }
@@ -17509,10 +17763,17 @@ private:
     void field_check(Frame& F, const std::string& head, std::string_view rtok, std::string_view field) {
         SymRegion* r = region(F, rtok);
         if (!r) return;
-        const auto fld = field_path(M_.types, M_.types.find_struct(r->elem), field);
-        if ((!fld || fld->offset + fld->size > r->es) && emit_) {
+        const auto fld = field_access(M_.types, M_.types.find_struct(r->elem), field);
+        if ((!fld || fld->field.offset + fld->field.size * fld->n > r->es) && emit_) {
             reject("tier2.p22_bounds", head, "field outside its element");
         }
+        if (!fld || fld->k.empty()) return;
+        const SymV k = val(F, fld->k);  // Phase 4.7B: path[%k] of an array<Elem, n> field
+        if (k.k != SymV::Bv) {
+            if (emit_) reject("tier2.p22_bounds", head, std::format("the element index {} is no tracked integer", fld->k));
+            return;
+        }
+        oblige(S.ult(k.b, c64(fld->n)), std::format("'{}': element index {} < {}", head, fld->k, fld->n));
     }
 
     // The modular proof of `fn` applies to the call that bound the parameters in G: every integer argument is a value of its
@@ -18719,6 +18980,7 @@ inline std::pair<std::string, int64_t> base_offset(std::string_view e) {
 struct Access {
     std::string head, body, region, index, extent, elem;
     bool write = false, iv = false, literal = false, witnessed = false;
+    bool elem_index = false;  // Phase 4.7B: a struct field path with a run-time element index
     std::string index_op;     // defining op of the index value ("" for parameters / induction / loop-carried values)
     std::string mask_param;   // bit.and(x, isub(P, 1)) -> P
     bool masked = false;      // defined by bit.and
@@ -18741,65 +19003,54 @@ inline void collect_accesses(const std::vector<Param>& params, const std::vector
         return {};
     };
     std::set<std::string, std::less<>> ivs;
-    std::function<void(const std::vector<Stmt>&, std::vector<std::pair<std::string, std::string>>)> go =
-        [&](const std::vector<Stmt>& body, std::vector<std::pair<std::string, std::string>> wit) {
-            for (const Stmt& s : body) {
-                const std::string& h = s.head;
-                if (auto c = parse_call(h); c && c->name == "proof.bounds" && c->args.size() == 1) {
-                    const size_t lt = c->args[0].find('<');
-                    if (lt != std::string::npos) {
-                        wit.emplace_back(std::string(trim(std::string_view(c->args[0]).substr(0, lt))),
-                                         std::string(trim(std::string_view(c->args[0]).substr(lt + 1))));
-                    }
-                    continue;
-                }
-                if (auto L = parse_loop(h); L && h.starts_with("wave.for ")) ivs.insert(L->iv);
-                std::optional<tcb_detail::Call> c;
-                if (auto d = parse_def(h)) c = parse_call(d->rhs, true);
-                else c = parse_call(h, true);
-                if (c && c->args.size() >= 2) {
-                    const std::string b = op_base(c->name);
-                    if ((mem_read_op(b) || mem_write_op(b)) && b != "gather") {
-                        Access A;
-                        A.head = h;
-                        A.body = where;
-                        A.region = std::string(trim(c->args[0]));
-                        A.index = std::string(trim(c->args[1]));
-                        std::tie(A.elem, A.extent) = elem_extent(A.region);
-                        A.write = mem_write_op(b);
-                        A.literal = p22::parse_lit(A.index).has_value();
-                        const auto [ib, ik] = base_offset(A.index);
-                        A.iv = ivs.count(A.index) > 0;
-                        if (auto it = defs.find(ib); it != defs.end() && ik == 0) {
-                            A.index_op = it->second.op;
-                            if (it->second.op == "bit.and" && it->second.args.size() == 2) {
-                                A.masked = true;
-                                for (size_t k = 0; k < 2; ++k) {
-                                    auto m = defs.find(trim(it->second.args[k]));
-                                    if (m != defs.end() && m->second.op == "isub" && m->second.args.size() == 2 &&
-                                        p22::parse_lit(m->second.args[1]) == uint64_t(1)) {
-                                        A.mask_param = std::string(trim(m->second.args[0]));
-                                    } else {
-                                        A.mask_other = std::string(trim(it->second.args[k]));
-                                        if (const auto lit = p22::parse_lit(A.mask_other)) A.mask_lit = lit;
-                                    }
-                                }
-                            }
-                        }
-                        // a dominating witness B + k2 < E covers B + k1 for k1 <= k2 (and the exact text); a byte-mask op
-                        // needs its last byte (index + 31) covered
-                        const int64_t last = op_span(b) - 1;
-                        for (const auto& [lhs, rhs] : wit) {
-                            const auto [wb, wk] = base_offset(lhs);
-                            if (rhs == A.extent && wb == ib && ik >= 0 && ik + last <= wk) A.witnessed = true;
-                        }
-                        out.push_back(std::move(A));
+    // the witnesses in scope: proof.bounds statements and (Phase 4.7B) dominating cmp.lt / select.scalar / bit.and guards
+    const auto specs = ir_params(params);
+    tcb_detail::IndexFacts(specs).walk(top, [&](const Stmt& s, const std::vector<tcb_detail::IndexFact>& facts) {
+        const std::string& h = s.head;
+        if (h.starts_with("proof.")) return;
+        if (auto L = parse_loop(h); L && h.starts_with("wave.for ")) ivs.insert(L->iv);
+        std::optional<tcb_detail::Call> c;
+        if (auto d = parse_def(h)) c = parse_call(d->rhs, true);
+        else c = parse_call(h, true);
+        if (!c || c->args.size() < 2) return;
+        const std::string b = op_base(c->name);
+        if ((!mem_read_op(b) && !mem_write_op(b)) || b == "gather") return;
+        Access A;
+        A.head = h;
+        A.body = where;
+        A.region = std::string(trim(c->args[0]));
+        A.index = std::string(trim(c->args[1]));
+        std::tie(A.elem, A.extent) = elem_extent(A.region);
+        A.write = mem_write_op(b);
+        A.literal = p22::parse_lit(A.index).has_value();
+        A.elem_index = b.starts_with("struct.") && c->args.size() > 2 && c->args[2].find("[%") != std::string::npos;
+        const auto [ib, ik] = base_offset(A.index);
+        A.iv = ivs.count(A.index) > 0;
+        if (auto it = defs.find(ib); it != defs.end() && ik == 0) {
+            A.index_op = it->second.op;
+            if (it->second.op == "bit.and" && it->second.args.size() == 2) {
+                A.masked = true;
+                for (size_t k = 0; k < 2; ++k) {
+                    auto m = defs.find(trim(it->second.args[k]));
+                    if (m != defs.end() && m->second.op == "isub" && m->second.args.size() == 2 &&
+                        p22::parse_lit(m->second.args[1]) == uint64_t(1)) {
+                        A.mask_param = std::string(trim(m->second.args[0]));
+                    } else {
+                        A.mask_other = std::string(trim(it->second.args[k]));
+                        if (const auto lit = p22::parse_lit(A.mask_other)) A.mask_lit = lit;
                     }
                 }
-                if (!s.body.empty()) go(s.body, wit);
             }
-        };
-    go(top, {});
+        }
+        // a dominating witness B + k2 < E covers B + k1 for k1 <= k2 (and the exact text); a byte-mask op
+        // needs its last byte (index + 31) covered
+        const int64_t last = op_span(b) - 1;
+        for (const tcb_detail::IndexFact& f : facts) {
+            if (f.affine || f.name != ib || ik < 0) continue;
+            A.witnessed = A.witnessed || f.covers(A.extent, uint64_t(ik + last));
+        }
+        out.push_back(std::move(A));
+    });
 }
 
 // ---- concrete runs: inputs, the IR reference and the machine code on the emulator --------------------------------
@@ -20153,7 +20404,7 @@ inline void tier1_contracts(const UnitModel& M, TierReport& R, const std::vector
         if (x.iv || x.literal) continue;
         ++computed;
         if (x.witnessed) ++witnessed;
-        else fail(R, "tier1.p23_bounds", x.head, std::format("computed index {} has no dominating proof.bounds({} < {})", x.index, x.index, x.extent));
+        else fail(R, "tier1.p23_bounds", x.head, std::format("computed index {} has no dominating proof.bounds({} < {}) or cmp.lt guard", x.index, x.index, x.extent));
     }
     if (R.diagnostics.size() == before) {
         std::string arenas;
@@ -20162,7 +20413,7 @@ inline void tier1_contracts(const UnitModel& M, TierReport& R, const std::vector
                                        "== IR effects ({} exclusive regions written, {} shared regions only read, helpers followed through "
                                        "call.direct); arena reservations [{}] on exclusive regions aligned at least as req proof.align; {} bitmask "
                                        "index(es) exactly x & (P - 1) over req proof.pow2 extents {{{}}}{}; {} of {} computed indices dominated by "
-                                       "a proof.bounds witness against their region extent",
+                                       "a proof.bounds witness (or guard) against their region extent",
                                        excl, shared, arenas, masked,
                                        [&] {
                                            std::string s;
@@ -20190,11 +20441,87 @@ inline void tier1_strides(const UnitModel& M, std::span<const XInst> A, TierRepo
         for (const ScalarLeaf& f : scalar_leaves(M.types, x.elem, sd->size)) w.second[f.offset].insert(f.size);
     }
     if (want.empty()) return;
-    std::map<uint64_t, size_t> have;
+    std::map<uint64_t, size_t> have, cursors;
     std::string bad;
+    const bool dynamic = std::ranges::any_of(acc, [](const Access& x) { return x.elem_index; });
+    // the rows an SSA element index may address: every struct some access indexes by an SSA element, power-of-two sizes too
+    // (those have no entry in `want`: their rows are not counted, only recognized)
+    std::map<uint64_t, std::map<uint64_t, std::set<uint64_t>>> rows;
+    for (const Access& x : acc) {
+        const StructDecl* sd = x.elem_index ? M.types.find_struct(x.elem) : nullptr;
+        if (!sd) continue;
+        for (const ScalarLeaf& f : scalar_leaves(M.types, x.elem, sd->size)) rows[sd->size][f.offset].insert(f.size);
+    }
+    const auto scalar_at = [](const auto& leaves, uint64_t off, const XInst& x) {
+        const auto f = leaves.find(off);
+        return f != leaves.end() && f->second.count(p22::access_width(x)) != 0;
+    };
+    // Phase 4.7B, an SSA element index: lea p, [base + r*s + offset(array)] ; [p + k * sizeof(Elem)], the row scaled like a
+    // literal access and k the scaled index of the access itself
+    const auto element = [&](size_t i) {
+        const XInst& x = A[i];
+        if (!dynamic || uint64_t(x.m.scale) != p22::access_width(x) || x.m.disp != 0) return false;
+        for (size_t q = i; q-- > 0 && A[q].flow == Flow::Seq && !A[q].call;) {
+            const XInst& p = A[q];
+            if (!((gpr_defs(p) >> x.m.base) & 1u)) continue;
+            if (!is_lea(p) || !p.mem || p.m.index < 0 || p.m.vsib || p.reg != x.m.base) return false;
+            for (size_t w = q; w-- > 0 && A[w].flow == Flow::Seq && !A[w].call;) {
+                const XInst& d = A[w];
+                if (!((gpr_defs(d) >> p.m.index) & 1u)) continue;
+                uint64_t m = 0;
+                if (is_lea(d) && d.mem && d.m.base == d.m.index && d.m.base >= 0 && d.m.disp == 0 && !d.m.vsib && d.reg == p.m.index) m = uint64_t(d.m.scale) + 1;
+                else if (!d.vex && !d.two_byte && (d.op == 0x69 || d.op == 0x6B) && d.opsize == 64 && !d.mem && d.has_imm && d.imm > 0) m = uint64_t(d.imm);
+                const uint64_t size = m * uint64_t(p.m.scale);
+                const auto row = m == 0 ? rows.end() : rows.find(size);
+                if (row == rows.end() || !scalar_at(row->second, uint64_t(p.m.disp), x)) return false;
+                if (const auto it = want.find(size); it != want.end()) {
+                    if (!scalar_at(it->second.second, uint64_t(p.m.disp), x)) return false;
+                    ++have[it->first];
+                }
+                return true;
+            }
+            return false;
+        }
+        return false;
+    };
+    // An induction access is addressed off a cursor: a register the loop around the access advances by whole structs only
+    // (add r64, n * sizeof(T), or the same on the stack slot r is reloaded from).
+    const auto cursor = [&](size_t i) {
+        const XInst& x = A[i];
+        if (x.m.base < 0 || x.m.base == 4) return false;
+        std::optional<int64_t> slot;
+        for (size_t q = i; q-- > 0 && A[q].flow == Flow::Seq && !A[q].call;) {
+            const XInst& d = A[q];
+            if (!((gpr_defs(d) >> x.m.base) & 1u)) continue;
+            if (!d.vex && !d.two_byte && d.op == 0x8B && d.opsize == 64 && d.mem && d.m.base == 4 && d.m.index < 0) slot = d.m.disp;
+            break;
+        }
+        for (const XInst& j : A) {
+            if (j.flow != Flow::Jcc || j.target < 0 || j.offset < x.offset || uint64_t(j.target) > x.offset) continue;
+            for (const XInst& a : A) {
+                if (a.offset < uint64_t(j.target) || a.offset >= j.offset || a.vex || a.two_byte || (a.op != 0x81 && a.op != 0x83) || a.digit != 0 ||
+                    a.opsize != 64 || !a.has_imm || a.imm <= 0) {
+                    continue;
+                }
+                if (a.mem ? !(slot && a.m.base == 4 && a.m.index < 0 && a.m.disp == *slot) : a.rm != x.m.base) continue;
+                for (const auto& [es, w] : want) {
+                    const int64_t s = int64_t(es);
+                    if (a.imm % s != 0 || !scalar_at(w.second, uint64_t((x.m.disp % s + s) % s), x)) continue;
+                    ++cursors[es];
+                    return true;
+                }
+            }
+        }
+        return false;
+    };
     for (size_t i = 0; i < A.size(); ++i) {
         const XInst& x = A[i];
-        if (!x.mem || x.m.index < 0 || x.m.vsib || is_lea(x)) continue;
+        if (!x.mem || x.m.vsib || is_lea(x)) continue;
+        if (x.m.index < 0) {
+            cursor(i);
+            continue;
+        }
+        if (element(i) || (dynamic && uint64_t(x.m.scale) == p22::access_width(x) && cursor(i))) continue;
         // the definition of the index register reaching this access inside its straight-line run
         for (size_t q = i; q-- > 0;) {
             const XInst& d = A[q];
@@ -20225,16 +20552,21 @@ inline void tier1_strides(const UnitModel& M, std::span<const XInst> A, TierRepo
         }
     }
     bool ok = bad.empty();
-    for (const auto& [es, w] : want) ok = ok && have[es] == w.first;
+    // cursor accesses only make up for the scaled ones that are missing (an unrolled loop has several copies of each)
+    for (const auto& [es, w] : want) ok = ok && (have[es] == w.first || (have[es] < w.first && have[es] + cursors[es] >= w.first));
     if (!ok) {
         std::string counts;
-        for (const auto& [es, w] : want) counts += std::format(" {}-byte: {} IR accesses vs {} scaled machine accesses;", es, w.first, have[es]);
+        for (const auto& [es, w] : want) {
+            counts += std::format(" {}-byte: {} IR accesses vs {} scaled machine accesses{};", es, w.first, have[es],
+                                  cursors[es] ? std::format(" and {} off cursors", cursors[es]) : std::string());
+        }
         fail(R, "tier1.p23_stride", "machine code", std::format("struct stride binding failed:{}{}", counts, bad));
         return;
     }
     std::string s;
     for (const auto& [es, w] : want) s += std::format("{}{} computed-index accesses of {}-byte elements", s.empty() ? "" : ", ", w.first, es);
-    R.proofs.push_back(std::format("Phase 2.3 stride binding: {} each addressed [base + lea(x + x*(m-1))*s + field offset] with m*s == sizeof(T), or by imul with sizeof(T) "
+    R.proofs.push_back(std::format("Phase 2.3 stride binding: {} each addressed [base + lea(x + x*(m-1))*s + field offset] with m*s == sizeof(T), by imul with sizeof(T), or off a "
+                                   "cursor advanced by whole structs "
                                    "(no stride or displacement outside the verified @type layout)",
                                    s));
     ++R.obligations;
@@ -20980,9 +21312,9 @@ struct IrCapStats {
 inline void ir_cap_ops(const UnitModel& M, const std::vector<Param>& params, const std::vector<Stmt>& body, const std::string& where, TierReport& R,
                        IrCapStats& S) {
     const auto types = value_types(params, body);
-    struct Buffer {  // a region parameter, or a local.buf of this body (always writable)
+    struct Buffer {  // a region parameter, a local.buf of this body (always writable), or an @const table
         std::string name;
-        bool mut = false;
+        bool mut = false, table = false;
     };
     auto buffer = [&](std::string_view n) -> std::optional<Buffer> {
         n = trim(n);
@@ -20990,6 +21322,7 @@ inline void ir_cap_ops(const UnitModel& M, const std::vector<Param>& params, con
             if (p.region && p.name == n) return Buffer{p.name, p.mut};
         }
         if (const auto it = types.find(n); it != types.end() && parse_local_type(it->second)) return Buffer{std::string(n), true};
+        if (M.table_index(n) >= 0) return Buffer{std::string(n), false, true};
         return std::nullopt;
     };
     auto u64_operand = [&](std::string_view n) {
@@ -21077,6 +21410,9 @@ inline void ir_cap_ops(const UnitModel& M, const std::vector<Param>& params, con
                     const std::optional<Buffer> rp = buffer(a[q]);
                     if (!rp) {
                         fail(R, "tier1.p24_cap_args", where, std::format("'{}': argument {} ('{}') is not a region parameter or a local.buf", s.head, q, trim(a[q])));
+                    } else if (rp->table && !cap_kind_read(k[q])) {
+                        fail(R, "tier1.p24_cap_mut", where,
+                             std::format("'{}': cap.{} may write argument {}, but '{}' is an immutable @const table", s.head, u.name, q, rp->name));
                     } else if (cap_kind_written(k[q]) && !rp->mut) {
                         fail(R, "tier1.p24_cap_mut", where,
                              std::format("'{}': cap.{} writes argument {} ('{}'), which must be a region_mut", s.head, u.name, q, rp->name));
@@ -21498,6 +21834,7 @@ inline void tier1(const UnitModel& M, std::span<const XInst> X0, TierReport& R) 
             calls += x.call && !std::ranges::any_of(M.spans, [&](const FunctionSpan& s) { return int64_t(s.offset) == x.target; });
             cap_block += ctx_based(x, ctx.may[i]) && x.m.disp + int64_t(p22::access_width(x)) > int64_t(abi::kKernelCtxLegacyBytes) &&
                          !M.site_at(&ConstSite::base, x.offset) &&  // Phase S2: the const_pool pointer of a const.load site
+                         !M.table_ptr_at(x.offset) &&               // Phase 4.7B: or of an @const table argument
                          !(x.m.index < 0 && x.m.disp >= abi::kCtxArgExtOffset && abi::ctx_arg_index(x.m.disp, M.params.size()) >= 0 &&
                            p22::access_width(x) <= 8);  // Phase 4.3: arg[7..11] in the KernelCtxExt tail
         }
@@ -21509,7 +21846,8 @@ inline void tier1(const UnitModel& M, std::span<const XInst> X0, TierReport& R) 
         } else if (R.diagnostics.size() == d0) {
             R.proofs.push_back("Phase 2.4 pure-unit isolation: @cap.grant(none) == certificate (granted 0, used 0, no __jot_cap_gate, no watchdog), "
                                "zero cap.* operations, zero calls outside the verified helper spans, zero KernelCtx accesses beyond its "
-                               "64-byte Phase 1..2.3 prefix" + std::string(M.const_sites.empty() ? "" : " except const_pool by const.load sites"));
+                               "64-byte Phase 1..2.3 prefix" + std::string(M.const_sites.empty() ? "" : " except const_pool by const.load sites") +
+                               (M.const_ptrs.empty() ? "" : " and by @const table arguments"));
             ++R.obligations;
         }
         return;
@@ -21812,6 +22150,10 @@ inline void tier3(const UnitModel& M, std::span<const XInst> X0, TierReport& R) 
 //   * the site's base register provably holds &KernelCtx (a must-analysis over registers, stack slots and direct calls:
 //     @fn helpers receive it in r10), and
 //   * no branch lands inside a site, and its (table offset, element count, width) is a const.load<T> of that function's IR.
+// Phase 4.7B: the other use of const_pool is ConstPtrSite, `mov d, [ctx + 312] ; lea d, [d + offset]`, the address of a table the
+// function passes by name to a cap.<op> or an @fn. It must hold the offset of such a table under the same rules. Tier 1 checks
+// that the host only reads it (tier1.p24_cap_mut) and that no @fn takes it as region_mut (tier1.p22_call); Tier 2 proves every
+// index and slice of it below its size, like those of a region<u8, size> parameter.
 // Tier 2 then proves the element address inside its table for every index the `cmp ; jae` guard lets through. The values
 // themselves are the pool bytes rebuilt from the IR: Tier 1 runs the code on them (IrInterp / Emu), Tier 3 reads them.
 namespace hv {
@@ -21854,6 +22196,33 @@ inline std::optional<ConstSite> match_site(std::span<const XInst> X, size_t i) {
     return r;
 }
 
+// The address of an @const table whose pool pointer load is X[i].
+inline std::optional<ConstPtrSite> match_ptr(const UnitModel& M, std::span<const XInst> X, size_t i) {
+    if (i + 1 >= X.size()) return std::nullopt;
+    const XInst &p = X[i], &l = X[i + 1];
+    const bool ptr = !p.vex && !p.two_byte && p.op == 0x8B && p.opsize == 64 && p.mem && p.m.index < 0 && !p.m.vsib && p.m.disp == abi::kCtxConstPoolOffset;
+    const bool lea = !l.vex && !l.two_byte && l.op == 0x8D && l.opsize == 64 && l.mem && l.m.index < 0 && !l.m.vsib && l.m.base == p.reg && l.reg == p.reg;
+    if (!ptr || !lea || p.reg < 0 || p.reg == 4 || p.m.base < 0 || p.m.base == 4 || p.offset + p.length != l.offset) return std::nullopt;
+    for (size_t k = 0; k < M.pool->tables.size(); ++k) {
+        if (int64_t(M.pool->tables[k].offset) == int64_t(l.m.disp)) return ConstPtrSite{p.offset, l.offset, p.reg, p.m.base, int(k)};
+    }
+    return std::nullopt;
+}
+
+// The tables a body passes to a cap.<op> or an @fn.
+inline std::set<int> ir_table_args(const UnitModel& M, const std::vector<Stmt>& body) {
+    std::set<int> out;
+    walk(body, [&](const Stmt& st, size_t) {
+        const auto d = parse_def(st.head);
+        const auto c = parse_call(d ? std::string_view(d->rhs) : std::string_view(st.head));
+        if (!c || (c->name != "call.direct" && !c->name.starts_with("cap."))) return;
+        for (const std::string& a : c->args) {
+            if (const int t = M.table_index(trim(a)); t >= 0) out.insert(t);
+        }
+    });
+    return out;
+}
+
 inline std::set<ConstLoadOp> ir_const_loads(const UnitModel& M, const std::vector<Stmt>& body) {
     std::set<ConstLoadOp> out;
     walk(body, [&](const Stmt& st, size_t) {
@@ -21867,7 +22236,7 @@ inline std::set<ConstLoadOp> ir_const_loads(const UnitModel& M, const std::vecto
 // Binds M.const_sites; false (with diagnostics) when const_pool is reachable in any other way.
 inline bool bind_const_sites(UnitModel& M, std::span<const XInst> X, TierReport& R) {
     if (!M.pool) return true;  // without tables any access to ctx + 312 breaks the Phase 2.4 context rules
-    const auto flow = ctx_flow(M, X);
+    const auto flow = ctx_flow(M, X, true);  // an @fn whose every call was inlined still binds its sites (ctx_map does the same)
     if (!flow) {
         fail(R, "hybrid.const_pool", "listing", "no control-flow graph to trace &KernelCtx through");
         return false;
@@ -21885,13 +22254,15 @@ inline bool bind_const_sites(UnitModel& M, std::span<const XInst> X, TierReport&
         if (!((s.may >> x.m.base) & 1u)) continue;
         if (x.m.index < 0 && (x.m.disp >= kHi || x.m.disp + int64_t(p22::access_width(x)) <= kLo)) continue;
         const auto site = x.m.index < 0 ? match_site(X, i) : std::nullopt;
-        if (!site || !((s.must >> x.m.base) & 1u)) {
+        const auto table = x.m.index < 0 && !site ? match_ptr(M, X, i) : std::nullopt;
+        if ((!site && !table) || !((s.must >> x.m.base) & 1u)) {
             fail(R, "hybrid.const_pool", at(x),
-                 site ? std::format("{} does not hold &KernelCtx on every path to this const.load site", reg_name(x.m.base))
+                 site || table ? std::format("{} does not hold &KernelCtx on every path to this const.load site", reg_name(x.m.base))
                       : std::string("KernelCtx::const_pool may be accessed outside the const.load idiom"));
             continue;
         }
-        if (std::ranges::any_of(targets, [&](int64_t t) { return t > int64_t(site->at) && t < int64_t(site->skip); })) {
+        const int64_t first = int64_t(site ? site->at : table->base), last = int64_t(site ? site->skip - 1 : table->lea);
+        if (std::ranges::any_of(targets, [&](int64_t t) { return t > first && t <= last; })) {
             fail(R, "hybrid.const_pool", at(x), "a branch lands inside a const.load site");
             continue;
         }
@@ -21902,6 +22273,15 @@ inline bool bind_const_sites(UnitModel& M, std::span<const XInst> X, TierReport&
         const UnitModel::Fn* fn = span && span->offset != 0 ? M.find_fn(span->name) : nullptr;
         if (span && span->offset != 0 && !fn) {
             fail(R, "hybrid.const_pool", at(x), std::format("span '{}' is not an @fn", span->name));
+            continue;
+        }
+        if (table) {
+            if (!ir_table_args(M, fn ? fn->dir->body : M.wave->body).contains(table->table)) {
+                fail(R, "hybrid.const_pool", at(x), std::format("the address of the @const table {}: no statement of {} passes it",
+                                                                M.pool->tables[size_t(table->table)].name, fn ? "@fn " + fn->name : std::string("@wave")));
+                continue;
+            }
+            M.const_ptrs.push_back(*table);
             continue;
         }
         if (!ir_const_loads(M, fn ? fn->dir->body : M.wave->body).contains(site->op)) {

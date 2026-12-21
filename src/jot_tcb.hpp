@@ -258,7 +258,7 @@ inline constexpr uint32_t kFnStackBoundMax = 16384;      // @fn proof.stack_boun
 // every single frame stays <= kSpillMaxFrame (4096 B: no __chkstk / guard-page probing).
 inline constexpr uint32_t kLocalBufMaxBytes = 2048;
 inline constexpr uint32_t kCallGraphMaxStackLocal = 16384;
-inline constexpr uint64_t kWhileMaxSteps = 16777216;     // wave.while proof.terminates(max_steps = <const>)
+inline constexpr uint64_t kWhileMaxSteps = uint64_t(1) << 40;  // wave.while proof.terminates(max_steps = <const>)
 // Limits of functions: the __jot_cap_gate span of a buffer is none and comes on top.
 inline constexpr size_t kMaxFunctionSpans = 1024;        // functions per verified code buffer, default of X64Policy
 inline constexpr size_t kMaxUnitFunctionSpans = 2048;    // the same for a compiled unit (x64_policy; Phase 4.0)
@@ -959,8 +959,8 @@ inline std::optional<uint64_t> axiom_size_bound(const UnitIR& ir, std::string_vi
     return best;
 }
 
-// wave.while proof.terminates(max_steps = <expr>): a positive integer constant in [1, 2^24], a u64
-// parameter name, or `param + const` / `param * const` (const in [1, 2^24]). `u64_param` decides
+// wave.while proof.terminates(max_steps = <expr>): a positive integer constant in [1, 2^40], a u64
+// parameter name, or `param + const` / `param * const` (const in [1, 2^40]). `u64_param` decides
 // which names are u64 parameters of the enclosing @axiom / @fn; `param_bound` gives the inclusive
 // req proof.size upper bound of such a parameter (nullopt: none), which must prove that the budget
 // `param + const` / `param * const` never overflows 64 bits (no silent saturation of the budget).
@@ -1152,6 +1152,7 @@ inline std::optional<uint32_t> parse_cap_grant(std::string_view hdr, Bad&& bad) 
 struct CapOpUse {
     std::string name;
     std::optional<size_t> args;  // nullopt: no balanced argument list
+    std::vector<std::string> texts{};
 };
 
 // Every `cap.<name>(...)` call in a @wave / @fn statement head (not preceded by an identifier character).
@@ -1162,7 +1163,7 @@ inline std::vector<CapOpUse> find_cap_ops(std::string_view h) {
         if (p > 0 && (ident(h[p - 1]) || h[p - 1] == '%' || h[p - 1] == '.' || h[p - 1] == '@')) continue;
         size_t e = p + 4;
         while (e < h.size() && ident(h[e])) ++e;
-        CapOpUse u{std::string(h.substr(p + 4, e - p - 4)), std::nullopt};
+        CapOpUse u{std::string(h.substr(p + 4, e - p - 4)), std::nullopt, {}};
         if (e < h.size() && h[e] == '(') {
             int depth = 0;
             size_t close = std::string_view::npos;
@@ -1175,7 +1176,8 @@ inline std::vector<CapOpUse> find_cap_ops(std::string_view h) {
             }
             if (close != std::string_view::npos) {
                 const std::string_view inner = trim(h.substr(e + 1, close - e - 1));
-                u.args = inner.empty() ? 0 : split_args(inner, false).size();
+                if (!inner.empty()) u.texts = split_args(inner, false);
+                u.args = u.texts.size();
             }
         }
         out.push_back(std::move(u));
@@ -1380,6 +1382,152 @@ inline SsaBinds ssa_binds(std::string_view h, const SsaTypes& scope, const std::
     return b;
 }
 
+// Phase 4.7B: what is known about the u64 values of one function body at a program point, name + off < bound:
+//   explicit   proof.bounds(%i < L) / proof.affine_bounds(%i < L) (also %i + k), earlier in the block or in an enclosing one
+//   inferred   wave.if (%c) { .. } and everything behind wave.cond(%c) in its loop body, for %c:bool = cmp.lt(%i, L)
+//              %r:u64 = select.scalar(%c, %i, %f) with such a %c and %f < L (literals, or a fact about %f)
+//              %r:u64 = bit.and(%x, K) with a literal K: %r < K + 1
+// The inferred ones hold by the semantics of the statement alone (cmp.lt on u64 is unsigned); the verifiers still prove every
+// access. %i, %x are u64 values or parameters; a const.u64 value counts as its literal. Rebinding a name ends its facts.
+struct IndexFact {
+    std::string name;
+    uint64_t off = 0;
+    std::string bound;             // the text of L
+    std::optional<uint64_t> lit;   // its value, if it is a literal
+    bool inferred = false;
+    bool affine = false;           // a proof.affine_bounds statement
+    // %name < extent (the text of a region extent / array length)?
+    bool covers(std::string_view extent, uint64_t need_off = 0) const {
+        if (off < need_off) return false;
+        if (bound == trim(extent)) return true;
+        const auto e = parse_uint(extent);
+        return e && lit && *lit <= *e;
+    }
+};
+class IndexFacts {
+public:
+    explicit IndexFacts(const std::vector<IrContract::IrParamSpec>& params) : params_(params) {
+        for (const auto& p : params) {
+            if (!p.is_region) types_[p.name] = p.type_text;
+        }
+    }
+    // visit(stmt, facts): every statement of the body in program order, with the facts in scope in front of it
+    template <class Visit>
+    void walk(const std::vector<Stmt>& body, Visit&& visit) {
+        block(body, visit, types_, {}, {});
+    }
+
+private:
+    struct Def {
+        std::string op;
+        std::vector<std::string> args;
+    };
+    using Defs = std::map<std::string, Def, std::less<>>;
+    using Facts = std::vector<IndexFact>;
+    const std::vector<IrContract::IrParamSpec>& params_;
+    SsaTypes types_;
+
+    static bool is_u64(const SsaTypes& T, std::string_view n) {
+        const auto it = T.find(n);
+        return it != T.end() && it->second == "u64";
+    }
+    static std::optional<uint64_t> value(const Defs& D, std::string_view e) {
+        e = trim(e);
+        if (const auto v = parse_uint(e)) return v;
+        const auto it = D.find(e);
+        return it != D.end() && it->second.op == "const.u64" && it->second.args.size() == 1 ? parse_uint(it->second.args[0]) : std::nullopt;
+    }
+    static void rebind(const std::string& n, const std::string& type, SsaTypes& T, Defs& D, Facts& F) {
+        std::erase_if(F, [&](const IndexFact& f) { return f.name == n || f.bound == n; });
+        std::erase_if(D, [&](const auto& d) { return d.first == n || std::find(d.second.args.begin(), d.second.args.end(), n) != d.second.args.end(); });
+        T.insert_or_assign(n, type);
+    }
+    // the fact `cond` states when it is true
+    static std::optional<IndexFact> guard(std::string_view cond, const SsaTypes& T, const Defs& D) {
+        const auto it = D.find(trim(cond));
+        if (it == D.end() || it->second.op != "cmp.lt" || it->second.args.size() != 2 || !is_u64(T, it->second.args[0])) return std::nullopt;
+        const std::string& l = it->second.args[1];
+        if (const auto v = value(D, l)) return IndexFact{it->second.args[0], 0, std::to_string(*v), v, true};
+        if (!is_u64(T, l)) return std::nullopt;
+        return IndexFact{it->second.args[0], 0, l, std::nullopt, true};
+    }
+    template <class Visit>
+    void block(const std::vector<Stmt>& body, Visit&& visit, SsaTypes T, Defs D, Facts F) {
+        std::vector<std::pair<std::string, std::string>> pending;  // the results of a wave.if are not visible in its wave.else
+        for (const Stmt& s : body) {
+            const std::string_view h = s.head;
+            if (h != "wave.else") {
+                for (const auto& [n, ty] : pending) rebind(n, ty, T, D, F);
+                pending.clear();
+            }
+            visit(s, std::as_const(F));
+            if (starts_with(h, "proof.bounds(") || starts_with(h, "proof.affine_bounds(")) {
+                if (const auto c = parse_call(h); c && c->args.size() == 1) {
+                    const std::string_view e = c->args[0];
+                    const size_t lt = e.find('<');
+                    if (lt != std::string_view::npos && e.find('<', lt + 1) == std::string_view::npos) {
+                        if (const auto l = ssa_plus_const(e.substr(0, lt))) {
+                            const std::string b(trim(e.substr(lt + 1)));
+                            F.push_back(IndexFact{l->first, l->second, b, value(D, b), false, starts_with(h, "proof.affine_bounds(")});
+                        }
+                    }
+                }
+                continue;
+            }
+            if (starts_with(h, "wave.cond(")) {
+                if (const auto c = parse_call(h); c && c->args.size() == 1) {
+                    if (auto f = guard(c->args[0], T, D)) F.push_back(std::move(*f));
+                }
+                continue;
+            }
+            SsaBinds b = ssa_binds(h, T, params_);
+            if (!s.body.empty()) {
+                SsaTypes ti = T;
+                Defs di = D;
+                Facts fi = F;
+                for (const auto& [n, ty] : b.inner) rebind(n, ty, ti, di, fi);
+                if (starts_with(h, "wave.if (")) {
+                    const size_t close = h.find(')');
+                    if (close != std::string_view::npos) {
+                        if (auto f = guard(h.substr(9, close - 9), ti, di)) fi.push_back(std::move(*f));
+                    }
+                }
+                block(s.body, visit, std::move(ti), std::move(di), std::move(fi));
+            }
+            if (!starts_with(h, "%") || b.results.size() != 1) {
+                pending = std::move(b.results);
+                continue;
+            }
+            const auto& [name, type] = b.results.front();
+            const auto c = parse_call(h.substr(h.find(" = ") + 3), true);
+            std::vector<IndexFact> made;
+            if (c && type == "u64" && c->name == "select.scalar" && c->args.size() == 3) {
+                if (auto g = guard(c->args[0], T, D); g && g->name == trim(c->args[1])) {
+                    const auto f = value(D, c->args[2]);
+                    const bool below = f ? g->lit && *f < *g->lit : std::any_of(F.begin(), F.end(), [&](const IndexFact& x) {
+                        return x.name == trim(c->args[2]) && x.off == 0 && x.covers(g->bound);
+                    });
+                    if (below) made.push_back(IndexFact{name, 0, g->bound, g->lit, true});
+                }
+            }
+            if (c && type == "u64" && c->name == "bit.and" && c->args.size() == 2) {
+                for (const std::string& a : c->args) {
+                    if (const auto k = value(D, a); k && *k != UINT64_MAX) made.push_back(IndexFact{name, 0, std::to_string(*k + 1), *k + 1, true});
+                }
+            }
+            rebind(name, type, T, D, F);
+            for (IndexFact& f : made) {
+                if (f.bound != name) F.push_back(std::move(f));
+            }
+            if (c) {
+                Def d{c->name, {}};
+                for (const std::string& a : c->args) d.args.emplace_back(trim(a));
+                if (std::find(d.args.begin(), d.args.end(), name) == d.args.end()) D.insert_or_assign(name, std::move(d));
+            }
+        }
+    }
+};
+
 // Phase S2 table operations (the only statements that name an @const table):
 //   %n:u64 = const.len(<Name>)                T in {u8, u16, u32, u64}; %idx a u64 SSA value in scope, a u64 parameter or
 //   %v:<T> = const.load<T>(<Name>, %idx)      a u64 literal; the table holds size / sizeof(T) >= 1 whole elements
@@ -1504,21 +1652,19 @@ inline uint32_t local_buf_bytes(const std::vector<Stmt>& body, const TypeRegistr
 }
 
 // Phase 4.3: struct.load_elem(R, %i, path, %k) / struct.store_elem(R, %i, path, %k, %v) with an SSA element index %k.
-// `path` names an array<Elem, K> field (Elem a scalar, 1 <= K <= kElemIndexMaxLen) of R's @type struct, and a
-// proof.bounds(%k < L) or proof.affine_bounds(%k < L) with a literal L <= K must be in scope (earlier in the same block or
-// in an enclosing one). Every consumer (verify_ir, the x86-64 / AArch64 front end, the hybrid verifier's model) lowers
-// the access to the same literal-element form, so no address ever depends on %k:
-//   load : %x:T = select.scalar chain over the K literal loads path[0..K-1] keyed by cmp.eq(%k, j)  (branch-free)
-//   store: for every j: %c_j = cmp.eq(%k, j); wave.if (%c_j) { struct.store_field(R, %i, path[j], %v) }
-// A literal k keeps the Phase 4.3 Stage 0 form (folded to path[k] by each consumer). `diag(where, message)` receives
-// every violation; the result is the lowered copy, or nullopt when nothing had to be lowered (or on a violation).
-inline constexpr uint64_t kElemIndexMaxLen = 64;
+// `path` names an array<Elem, K> field (Elem a scalar, 1 <= K <= kElemIndexMaxLen) of R's @type struct, and %k < L with a
+// literal L <= K must be known at the access: proof.bounds(%k < L) / proof.affine_bounds(%k < L) in scope (earlier in the same
+// block or in an enclosing one), or (Phase 4.7B) a dominating guard (tcb_detail::IndexFacts). Phase 4.7B: the access is one
+// load / store at base + i * sizeof(S) + offset(path) + k * sizeof(Elem), whatever K is; it stays inside the field because
+// k < K (Phase 4.3 chose among K literal accesses). verify_ir, the x86-64 / AArch64 front ends and the hybrid verifier's model
+// all ask this one function; the hybrid verifier then proves k < K bit-precisely at every access. `diag(where, message)`
+// receives every violation. A literal k is folded to path[k] by each consumer.
+inline constexpr uint64_t kElemIndexMaxLen = 4096;
 
 template <class Diag>
-inline std::optional<UnitIR> lower_elem_index(const UnitIR& ir, const TypeRegistry& types, Diag&& diag) {
+inline bool check_elem_index(const UnitIR& ir, const TypeRegistry& types, Diag&& diag) {
     using namespace tcb_detail;
-    bool changed = false, failed = false;
-    size_t serial = 0;
+    bool ok = true;
     // region name -> element type, for the signature of one function plus its local.buf declarations
     using Regions = std::map<std::string, std::string, std::less<>>;
     const auto elem_of_type = [](std::string_view t) -> std::string {
@@ -1535,38 +1681,30 @@ inline std::optional<UnitIR> lower_elem_index(const UnitIR& ir, const TypeRegist
         }
         return {};
     };
-    const auto sig_regions = [&](std::string_view header, Regions& out) {
-        const size_t arrow = header.rfind(" -> ");
-        const auto c = parse_call(arrow == std::string_view::npos ? header : header.substr(0, arrow), true);
-        if (!c) return;
-        for (const std::string& p : c->args) {
-            const size_t colon = p.find(':');
-            if (colon == std::string::npos) continue;
-            const std::string e = elem_of_type(std::string_view(p).substr(colon + 1));
-            if (!e.empty()) out[std::string(trim(std::string_view(p).substr(0, colon)))] = e;
-        }
-    };
-    struct Wit {
-        std::string name;
-        uint64_t bound;
-    };
-    const auto lower_body = [&](const auto& self, const std::vector<Stmt>& in, std::vector<Stmt>& out, Regions& regs,
-                                std::vector<Wit>& wit, const std::string& where0) -> void {
-        const size_t wit_mark = wit.size();
-        for (const Stmt& s : in) {
-            const std::string_view h = s.head;
-            if (starts_with(h, "proof.bounds(") || starts_with(h, "proof.affine_bounds(")) {
-                if (const auto c = parse_call(h); c && c->args.size() == 1) {
-                    const std::string_view e = c->args[0];
-                    const size_t lt = e.find('<');
-                    if (lt != std::string_view::npos && e.find('<', lt + 1) == std::string_view::npos) {
-                        const std::string_view l = trim(e.substr(0, lt));
-                        if (const auto b = parse_uint(e.substr(lt + 1)); b && l.size() > 1 && l.front() == '%' && is_ident(l.substr(1), false)) {
-                            wit.push_back(Wit{std::string(l), *b});
-                        }
-                    }
-                }
+    for (const Directive& d : ir.directives) {
+        if (d.name != "wave" && d.name != "fn") continue;
+        const Directive* sig = d.name == "wave" ? ir.find("axiom") : &d;
+        const std::string where0 = d.name == "wave" ? std::string("@wave") : "@fn " + d.header.substr(0, d.header.find('('));
+        Regions regs;
+        std::vector<IrContract::IrParamSpec> params;
+        if (sig) {
+            const std::string_view header = sig->header;
+            const size_t arrow = header.rfind(" -> ");
+            const auto c = parse_call(arrow == std::string_view::npos ? header : header.substr(0, arrow), true);
+            for (const std::string& p : c ? c->args : std::vector<std::string>{}) {
+                const size_t colon = p.find(':');
+                if (colon == std::string::npos) continue;
+                IrContract::IrParamSpec ps;
+                ps.name = std::string(trim(std::string_view(p).substr(0, colon)));
+                ps.type_text = std::string(trim(std::string_view(p).substr(colon + 1)));
+                const std::string e = elem_of_type(ps.type_text);
+                ps.is_region = !e.empty();
+                if (!e.empty()) regs[ps.name] = e;
+                params.push_back(std::move(ps));
             }
+        }
+        IndexFacts(params).walk(d.body, [&](const Stmt& s, const std::vector<IndexFact>& facts) {
+            const std::string_view h = s.head;
             if (const size_t lb = h.find(" = local.buf<"); lb != std::string_view::npos && starts_with(h, "%")) {
                 const std::string_view lhs = h.substr(0, lb);
                 const size_t colon = lhs.find(':');
@@ -1580,17 +1718,11 @@ inline std::optional<UnitIR> lower_elem_index(const UnitIR& ir, const TypeRegist
             const bool load = !store && eq != std::string_view::npos && starts_with(h.substr(eq + 3), "struct.load_elem(");
             std::optional<Call> c;
             if (load || store) c = parse_call(store ? h : h.substr(eq + 3), true);
-            if (!c || c->args.size() != (store ? 5u : 4u) || !starts_with(trim(c->args[3]), "%")) {
-                Stmt t = s;
-                t.body.clear();
-                self(self, s.body, t.body, regs, wit, where0);
-                out.push_back(std::move(t));
-                continue;
-            }
+            if (!c || c->args.size() != (store ? 5u : 4u) || !starts_with(trim(c->args[3]), "%")) return;
             const std::string where = where0 + ": " + s.head;
-            const std::string R(trim(c->args[0])), I(trim(c->args[1])), path(trim(c->args[2])), k(trim(c->args[3]));
+            const std::string R(trim(c->args[0])), path(trim(c->args[2])), k(trim(c->args[3]));
             const auto bad = [&](std::string m) {
-                failed = true;
+                ok = false;
                 diag(where, std::move(m));
             };
             const auto rit = regs.find(R);
@@ -1600,81 +1732,21 @@ inline std::optional<UnitIR> lower_elem_index(const UnitIR& ir, const TypeRegist
             const auto at = ref ? parse_array_type(ref->type_name) : std::nullopt;
             if (!sd) {
                 bad(std::format("'{}' is not a region / local.buf of a @type struct", R));
-                continue;
-            }
-            if (!at) {
+            } else if (!at) {
                 bad(ref ? std::format("field path '{}' is a {}, not an array<Elem, K>", path, ref->type_name) : why);
-                continue;
-            }
-            if (at->len > kElemIndexMaxLen) {
+            } else if (!parse_scalar(at->elem)) {
+                bad(std::format("the elements of {} ({}) are no scalars", path, ref->type_name));
+            } else if (at->len > kElemIndexMaxLen) {
                 bad(std::format("an SSA element index into {} needs K <= {} (use a literal index or a region of its own)", ref->type_name,
                                 kElemIndexMaxLen));
-                continue;
+            } else if (std::none_of(facts.begin(), facts.end(), [&](const IndexFact& f) { return f.name == k && f.off == 0 && f.lit && *f.lit <= at->len; })) {
+                bad(std::format("the element index {} of {} ({}) needs proof.bounds({} < {}) (or proof.affine_bounds, or a dominating "
+                                "cmp.lt guard) in scope",
+                                k, path, ref->type_name, k, at->len));
             }
-            const bool proven = std::any_of(wit.begin(), wit.end(), [&](const Wit& w) { return w.name == k && w.bound <= at->len; });
-            if (!proven) {
-                bad(std::format("the element index {} of {} ({}) needs proof.bounds({} < {}) (or proof.affine_bounds) in scope", k, path,
-                                ref->type_name, k, at->len));
-                continue;
-            }
-            changed = true;
-            const std::string tag = std::format("%__ek{}_", serial++);
-            const auto emit = [&](std::string head, bool block = false) -> Stmt& {
-                Stmt t;
-                t.head = std::move(head);
-                t.has_block = block;
-                t.line = s.line;
-                out.push_back(std::move(t));
-                return out.back();
-            };
-            if (load) {
-                const std::string_view lhs = h.substr(0, eq);
-                const size_t colon = lhs.find(':');
-                if (colon == std::string_view::npos) {
-                    bad("SSA definitions need a type (%name:type)");
-                    continue;
-                }
-                const std::string name(trim(lhs.substr(0, colon))), ty(trim(lhs.substr(colon + 1)));
-                std::string acc = at->len == 1 ? name : tag + "v0";
-                emit(std::format("{}:{} = struct.load_field({}, {}, {}[0])", acc, ty, R, I, path));
-                for (uint64_t j = 1; j < at->len; ++j) {
-                    const std::string v = std::format("{}v{}", tag, j), cnd = std::format("{}c{}", tag, j);
-                    const std::string sel = j + 1 == at->len ? name : std::format("{}s{}", tag, j);
-                    emit(std::format("{}:{} = struct.load_field({}, {}, {}[{}])", v, ty, R, I, path, j));
-                    emit(std::format("{}:bool = cmp.eq({}, {})", cnd, k, j));
-                    emit(std::format("{}:{} = select.scalar({}, {}, {})", sel, ty, cnd, v, acc));
-                    acc = sel;
-                }
-            } else {
-                const std::string v(trim(c->args[4]));
-                for (uint64_t j = 0; j < at->len; ++j) {
-                    const std::string cnd = std::format("{}c{}", tag, j);
-                    emit(std::format("{}:bool = cmp.eq({}, {})", cnd, k, j));
-                    Stmt& blk = emit(std::format("wave.if ({})", cnd), true);
-                    Stmt st;
-                    st.head = std::format("struct.store_field({}, {}, {}[{}], {})", R, I, path, j, v);
-                    st.line = s.line;
-                    blk.body.push_back(std::move(st));
-                }
-            }
-        }
-        wit.resize(wit_mark);
-    };
-    UnitIR o = ir;
-    Regions wave_regs;
-    if (const Directive* ax = ir.find("axiom")) sig_regions(ax->header, wave_regs);
-    for (Directive& d : o.directives) {
-        if (d.name != "wave" && d.name != "fn") continue;
-        Regions regs;
-        if (d.name == "wave") regs = wave_regs;
-        else sig_regions(d.header, regs);
-        std::vector<Wit> wit;
-        std::vector<Stmt> body;
-        lower_body(lower_body, d.body, body, regs, wit, d.name == "wave" ? std::string("@wave") : "@fn " + d.header.substr(0, d.header.find('(')));
-        d.body = std::move(body);
+        });
     }
-    if (failed || !changed) return std::nullopt;
-    return o;
+    return ok;
 }
 
 inline IrCheckResult verify_ir(const UnitIR& ir) {
@@ -1715,7 +1787,7 @@ inline IrCheckResult verify_ir(const UnitIR& ir) {
         res.contract.types = std::move(tc.registry);
     }
     // Phase 4.3: an SSA element index of struct.load_elem / struct.store_elem needs a static bounds witness
-    (void)lower_elem_index(ir, res.contract.types, [&](const std::string& where, std::string msg) { add("ir.elem_bounds", where, std::move(msg)); });
+    (void)check_elem_index(ir, res.contract.types, [&](const std::string& where, std::string msg) { add("ir.elem_bounds", where, std::move(msg)); });
     if (auto pool = build_const_pool(ir)) {  // Phase S2
         res.contract.const_pool = std::move(*pool);
     } else {
@@ -2026,6 +2098,15 @@ inline IrCheckResult verify_ir(const UnitIR& ir) {
                     } else {
                         disjoint.insert(std::minmax(c->args[0], c->args[1]));
                     }
+                } else if (c->name == "region.disjoint_all") {  // Phase 4.7B: every pair of the list, n * (n - 1) / 2 of them
+                    std::set<std::string> distinct(c->args.begin(), c->args.end());
+                    if (c->args.size() < 2 || distinct.size() != c->args.size() || !std::all_of(distinct.begin(), distinct.end(), is_region)) {
+                        add("ir.disjoint", where, "region.disjoint_all needs two or more distinct region parameters");
+                    } else {
+                        for (auto a = distinct.begin(); a != distinct.end(); ++a) {
+                            for (auto b = std::next(a); b != distinct.end(); ++b) disjoint.emplace(*a, *b);
+                        }
+                    }
                 } else if (c->name == "proof.align") {
                     const auto k = c->args.size() == 2 ? parse_uint(c->args[1]) : std::nullopt;
                     if (c->args.size() != 2 || !is_region(c->args[0]) || !k) {
@@ -2232,7 +2313,7 @@ inline IrCheckResult verify_ir(const UnitIR& ir) {
                 if (c && c->args.size() == 1 && starts_with(c->args[0], "max_steps = ")) {
                     if (parent != Cf::While || i != 0 || !valid_max_steps_expr(std::string_view(c->args[0]).substr(12), u64_param, param_bound)) {
                         add("ir.terminates", where,
-                            "proof.terminates(max_steps = <1..2^24 | u64 parameter | parameter + const | parameter * const>) "
+                            "proof.terminates(max_steps = <1..2^40 | u64 parameter | parameter + const | parameter * const>) "
                             "must be the first statement of a wave.while (parameter + / * const needs a req proof.size bound "
                             "that proves the budget does not overflow 64 bits)");
                     } else if (count) {
@@ -2256,6 +2337,16 @@ inline IrCheckResult verify_ir(const UnitIR& ir) {
                     add("ir.cap_ungranted", where,
                         std::format("cap.{} requires @cap.grant({}), the unit grants @cap.grant({})", u.name, cap_mask_text(sig->first),
                                     cap_mask_text(res.contract.granted_caps)));
+                }
+                // Phase 4.7B: an @const table is an immutable region<u8, K>: a buffer the host only reads ('R', 'r', SharedIn)
+                const CapOpInfo* info = cap_op_info(u.name);
+                for (size_t k = 0; info && res.contract.const_pool && k < u.texts.size() && k < info->sig.size(); ++k) {
+                    const std::string_view a = trim(u.texts[k]);
+                    if (!res.contract.const_pool->find(a) || cap_kind_read(info->sig[k])) continue;
+                    const bool buffer = cap_kind_written(info->sig[k]) || info->sig[k] == 'X';
+                    add(buffer ? "ir.const_mutable" : "ir.const_operand", where,
+                        buffer ? std::format("@const table '{}' is immutable, argument {} of cap.{} may be written by the host", a, k + 1, u.name)
+                               : std::format("@const table '{}' is no value: argument {} of cap.{} is not a buffer", a, k + 1, u.name));
                 }
             }
             Cf kind = Cf::Top;
@@ -2468,8 +2559,78 @@ inline IrCheckResult verify_ir(const UnitIR& ir) {
     // Phase 4.3: every call.direct names an @fn of this module with exactly its parameter count (the compiler binds
     // arguments positionally; a call whose arity disagrees with the callee signature is rejected here, in the TCB)
     if (!res.contract.fns.empty()) {
-        const auto check_calls = [&](const auto& self, const std::vector<Stmt>& body, const std::string& where) -> void {
+        // Phase 4.7B: a region argument names a region parameter or local.buf of the caller with the element type of the callee's
+        // parameter, writable if the parameter is, and at least as long: the same length text once the callee's names are bound to
+        // the arguments, or a literal length >= the parameter's literal one. An @const table (K bytes, immutable) is a
+        // region<u8, K>: any read-only region<u8, M> parameter with M <= K takes it, a region_mut one never.
+        struct RegionArg {
+            std::string elem, len;
+            bool mut = false;
+        };
+        using Regions = std::map<std::string, RegionArg, std::less<>>;
+        const auto squash = [](std::string_view x) {
+            std::string o;
+            for (char ch : x) {
+                if (ch != ' ') o.push_back(ch);
+            }
+            return o;
+        };
+        const auto check_region_args = [&](const Call& c, const IrContract::IrFnSpec& f, const Regions& regions, const std::string& where) {
+            for (size_t i = 0; i < f.params.size(); ++i) {
+                const auto& q = f.params[i];
+                const std::string arg(trim(c.args[i + 1]));
+                const auto r = regions.find(arg);
+                const ConstTable* t = r == regions.end() && res.contract.const_pool ? res.contract.const_pool->find(arg) : nullptr;
+                if (!q.is_region) {
+                    if (r != regions.end() || t) {
+                        add("ir.fn_call_region", where, std::format("argument '{}' is a {}, parameter '{}' is a {}", arg, t ? "table" : "region", q.name, q.type_text));
+                    }
+                    continue;
+                }
+                if (r == regions.end() && !t) {
+                    add("ir.fn_call_region", where, std::format("argument '{}' for {}:{} is no region of the caller", arg, q.name, q.type_text));
+                    continue;
+                }
+                std::string bound;  // the parameter's length with the callee's parameter names bound to the arguments
+                const std::string_view len = q.len_expr;
+                for (size_t p = 0; p < len.size();) {
+                    size_t e = p;
+                    while (e < len.size() && (std::isalnum(static_cast<unsigned char>(len[e])) || len[e] == '_')) ++e;
+                    if (e == p) {
+                        bound.push_back(len[p++]);
+                        continue;
+                    }
+                    const std::string_view id = len.substr(p, e - p);
+                    const auto s = std::find_if(f.params.begin(), f.params.end(), [&](const auto& x) { return !x.is_region && x.name == id; });
+                    bound += s == f.params.end() ? std::string(id) : std::string(trim(c.args[size_t(s - f.params.begin()) + 1]));
+                    p = e;
+                }
+                const std::string have = t ? std::to_string(t->size) : r->second.len, elem = t ? "u8" : r->second.elem;
+                if (t && q.is_mut) {
+                    add("ir.const_mutable", where, std::format("@const table '{}' is immutable, parameter '{}' is region_mut", arg, q.name));
+                } else if (q.is_mut && !r->second.mut) {
+                    add("ir.fn_call_region", where, std::format("region '{}' is read-only, parameter '{}' is region_mut", arg, q.name));
+                }
+                if (squash(elem) != squash(q.elem_type)) {
+                    add("ir.fn_call_region", where, std::format("'{}' has {} elements, parameter '{}' expects {}", arg, elem, q.name, q.elem_type));
+                }
+                const auto a = parse_uint(have), b = parse_uint(bound);
+                if (squash(have) != squash(bound) && !(a && b && *a >= *b)) {
+                    add("ir.fn_call_region", where, std::format("'{}' has length {}, parameter '{}' needs {}", arg, have, q.name, bound));
+                }
+            }
+        };
+        const auto check_calls = [&](const auto& self, const std::vector<Stmt>& body, const std::string& where, Regions& regions) -> void {
             for (const Stmt& st : body) {
+                if (const size_t lb = st.head.find(" = local.buf<"); lb != std::string::npos) {
+                    const std::string_view lhs = std::string_view(st.head).substr(0, lb);
+                    const size_t colon = lhs.find(':');
+                    const std::string ty = colon == std::string_view::npos ? std::string() : squash(lhs.substr(colon + 1));
+                    const size_t comma = ty.rfind(',');
+                    if (ty.starts_with("local_mut<") && ty.ends_with(">") && comma != std::string::npos) {
+                        regions[std::string(trim(lhs.substr(0, colon)))] = RegionArg{ty.substr(10, comma - 10), ty.substr(comma + 1, ty.size() - comma - 2), true};
+                    }
+                }
                 const size_t at = st.head.find("call.direct(");
                 if (at != std::string::npos) {
                     if (auto c = parse_call(std::string_view(st.head).substr(at)); c && !c->args.empty()) {
@@ -2478,14 +2639,23 @@ inline IrCheckResult verify_ir(const UnitIR& ir) {
                         if (it != res.contract.fns.end() && c->args.size() - 1 != it->params.size()) {
                             add("ir.fn_call_arity", where, std::format("call.direct({}): {} argument(s) for {} parameter(s)", callee,
                                                                        c->args.size() - 1, it->params.size()));
+                        } else if (it != res.contract.fns.end()) {
+                            check_region_args(*c, *it, regions, where + ": " + st.head);
                         }
                     }
                 }
-                self(self, st.body, where);
+                self(self, st.body, where, regions);
             }
         };
         for (const Directive& d : ir.directives) {
-            if (d.name == "fn" || d.name == "wave") check_calls(check_calls, d.body, std::format("@{} {}", d.name, d.header));
+            if (d.name != "fn" && d.name != "wave") continue;
+            Regions regions;
+            const auto f = std::find_if(res.contract.fns.begin(), res.contract.fns.end(), [&](const auto& x) { return x.name == fn_directive_name(d); });
+            if (d.name == "fn" && f == res.contract.fns.end()) continue;  // its malformed signature is reported above
+            for (const auto& p : d.name == "wave" ? res.contract.params : f->params) {
+                if (p.is_region) regions[p.name] = RegionArg{p.elem_type, p.len_expr, p.is_mut};
+            }
+            check_calls(check_calls, d.body, std::format("@{} {}", d.name, d.header), regions);
         }
     }
     if (res.contract.const_pool) {  // Phase S2: a table name is unique among tables, types, functions and @axiom parameters
@@ -2493,9 +2663,13 @@ inline IrCheckResult verify_ir(const UnitIR& ir) {
             const bool type = res.contract.types.is_composite(t.name) || parse_scalar(t.name).has_value();
             const bool fn = std::any_of(res.contract.fns.begin(), res.contract.fns.end(), [&](const auto& f) { return f.name == t.name; });
             const bool param = std::any_of(res.contract.params.begin(), res.contract.params.end(), [&](const auto& p) { return p.name == t.name; });
-            if (type || fn || param) {
+            // Phase 4.7B: tables are region arguments, so no @fn parameter may shadow one either
+            const bool fparam = std::any_of(res.contract.fns.begin(), res.contract.fns.end(), [&](const auto& f) {
+                return std::any_of(f.params.begin(), f.params.end(), [&](const auto& p) { return p.name == t.name; });
+            });
+            if (type || fn || param || fparam) {
                 add("ir.const_duplicate", "@const " + t.name,
-                    std::format("'{}' already names {}", t.name, type ? "a type" : fn ? "an @fn" : "an @axiom parameter"));
+                    std::format("'{}' already names {}", t.name, type ? "a type" : fn ? "an @fn" : param ? "an @axiom parameter" : "an @fn parameter"));
             }
         }
     }
@@ -2743,8 +2917,8 @@ inline IrCheckResult verify_ir(const UnitIR& ir) {
         add("ir.local_buf", "@wave", "local.buf in the @wave requires abi.spill_frame(auto, max_scratch=K)");
     }
     // ---- Phase 4.4B: cap.parallel_for(worker_fn, count, threads, SharedIn, MutOut, extra) -----------------------------
-    // Sites only in the @wave (the entry owns the regions it hands out); the worker a pure @fn of this unit with exactly
-    // (begin:u64, end:u64, In:region<T1, N1>, Out:region_mut<T2, N2>, extra:u64) -> u64 and literal N1 / N2; no cap.*
+    // Sites in the @wave (the entry owns the regions it hands out) or, Phase 4.7B, in an @fn it calls; the worker a pure @fn of
+    // this unit with exactly (begin:u64, end:u64, In:region<T1, N1>, Out:region_mut<T2, N2>, extra:u64) -> u64 and literal N1 / N2; no cap.*
     // (watchdog_poll included) in it or in anything it reaches through call.direct; SharedIn / MutOut two different
     // @axiom regions, MutOut a region_mut, with req region.disjoint(SharedIn, MutOut); worker element types equal and
     // worker extents inside the caller's (when the caller's length is a literal). The table becomes the contract's.
@@ -3019,16 +3193,76 @@ inline IrCheckResult verify_ir(const UnitIR& ir) {
             walk(walk, wd->second->body, Facts{});
             return why;
         };
+        // Phase 4.7B: SharedIn / MutOut of a site in an @fn are region parameters of that @fn. They are followed through every
+        // call.direct that reaches it, up to the @axiom regions the @wave passes: each of these pairs owes what a pair named by a
+        // site of the @wave itself owes (two different regions with req region.disjoint). An @fn no @wave path calls has no such
+        // evidence and is refused, and so is any argument that is no region parameter on its way (a local.buf). SharedIn may be
+        // an @const table: immutable, so no region aliases it.
+        const auto is_table = [&](std::string_view n) { return c.const_pool && c.const_pool->find(n) != nullptr; };
+        struct Origin {
+            std::set<std::vector<std::string>> seen{};
+            size_t paths = 0;
+            std::string why;  // the first pair without evidence
+        };
+        const auto origins = [&](const auto& self, const std::string& fn, const std::string& in, const std::string& out, Origin& o, int depth) -> void {
+            if (depth > 32) {
+                o.why = "the call paths of the helper are too deep";
+                return;
+            }
+            if (!o.seen.insert({fn, in, out}).second) return;
+            const IrContract::IrFnSpec* callee = fn_spec(fn);
+            const auto index = [&](std::string_view n) {
+                const auto it = std::find_if(callee->params.begin(), callee->params.end(), [&](const auto& p) { return p.name == n; });
+                return size_t(it - callee->params.begin());
+            };
+            const auto scan = [&](const auto& me, const std::vector<Stmt>& body, const std::string& caller) -> void {
+                for (const Stmt& st : body) {
+                    const size_t at = st.head.find("call.direct(");
+                    const auto cl = at == std::string::npos ? std::nullopt : parse_call(std::string_view(st.head).substr(at));
+                    if (o.why.empty() && cl && !cl->args.empty() && trim(cl->args[0]) == fn && callee && cl->args.size() == callee->params.size() + 1) {
+                        const std::string a = is_table(in) ? in : std::string(trim(cl->args[index(in) + 1])), b(trim(cl->args[index(out) + 1]));
+                        if (caller.empty()) {
+                            ++o.paths;
+                            const IrContract::IrParamSpec *pa = param(a), *pb = param(b);
+                            if (!pb || !pb->is_region || !pb->is_mut || (!is_table(a) && (!pa || !pa->is_region))) {
+                                o.why = std::format("'{}' passes ({}, {}), which are not both @axiom regions", st.head, a, b);
+                            } else if (!is_table(a) && (a == b || !c.disjoint_pairs.count({std::min(a, b), std::max(a, b)}))) {
+                                o.why = std::format("'{}' requires req region.disjoint({}, {})", st.head, a, b);
+                            }
+                        } else {
+                            const IrContract::IrFnSpec* g = fn_spec(caller);
+                            const auto region_param = [&](const std::string& n) {
+                                return g && std::any_of(g->params.begin(), g->params.end(), [&](const auto& p) { return p.is_region && p.name == n; });
+                            };
+                            if (!region_param(b) || (!is_table(a) && !region_param(a))) {
+                                o.why = std::format("@fn {}: '{}' passes ({}, {}), which are not both its region parameters", caller, st.head, a, b);
+                            } else {
+                                self(self, caller, a, b, o, depth + 1);
+                            }
+                        }
+                    }
+                    me(me, st.body, caller);
+                }
+            };
+            for (const Directive& d : ir.directives) {
+                if (d.name == "wave") scan(scan, d.body, std::string());
+                if (d.name == "fn") scan(scan, d.body, fn_directive_name(d));
+            }
+        };
         bool any = false;
-        const auto sites = [&](const auto& self, const std::vector<Stmt>& body, const std::string& where0, bool entry) -> void {
+        const auto sites = [&](const auto& self, const std::vector<Stmt>& body, const std::string& where0, const std::string& fn) -> void {
+            const bool entry = fn.empty();
+            const IrContract::IrFnSpec* owner = entry ? nullptr : fn_spec(fn);
+            const auto region_of = [&](std::string_view n) -> const IrContract::IrParamSpec* {
+                if (entry) return param(n);
+                if (!owner) return nullptr;
+                const auto it = std::find_if(owner->params.begin(), owner->params.end(), [&](const auto& q) { return q.name == n; });
+                return it == owner->params.end() ? nullptr : &*it;
+            };
             for (const Stmt& st : body) {
                 for (const auto& a : parallel_for_args(st.head)) {
                     any = true;
                     const std::string where = where0 + ": " + st.head;
-                    if (!entry) {
-                        add("ir.parallel_site", where, "cap.parallel_for is admitted only in the @wave (the entry owns SharedIn / MutOut)");
-                        continue;
-                    }
                     if (!a || a->size() != 6) continue;  // arity: ir.cap_op
                     const std::string wn(trim((*a)[0]));
                     const IrContract::IrFnSpec* w = fn_spec(wn);
@@ -3055,14 +3289,33 @@ inline IrCheckResult verify_ir(const UnitIR& ir) {
                         add("parallel.race_write", where, std::format("cap.parallel_for: worker '{}': {}", wn, why));
                     }
                     const std::string in(trim((*a)[3])), out(trim((*a)[4]));
-                    const IrContract::IrParamSpec *pi = param(in), *po = param(out);
+                    IrContract::IrParamSpec table;
+                    if (is_table(in)) {
+                        table.name = in;
+                        table.is_region = true;
+                        table.elem_type = "u8";
+                        table.elem_size = 1;
+                        table.len_expr = std::to_string(c.const_pool->find(in)->size);
+                        table.type_text = std::format("region<u8, {}>", table.len_expr);
+                    }
+                    const IrContract::IrParamSpec *pi = is_table(in) ? &table : region_of(in), *po = region_of(out);
                     if (pi == nullptr || !pi->is_region || po == nullptr || !po->is_region || !po->is_mut || in == out) {
                         add("ir.parallel_region", where,
-                            "cap.parallel_for: SharedIn and MutOut must be two different @axiom regions, MutOut a region_mut");
+                            std::format("cap.parallel_for: SharedIn and MutOut must be two different {}, MutOut a region_mut",
+                                        entry ? "@axiom regions" : "region parameters of the @fn"));
                         continue;
                     }
-                    if (!c.disjoint_pairs.count({std::min(in, out), std::max(in, out)})) {
-                        add("ir.parallel_alias", where, std::format("cap.parallel_for: requires req region.disjoint({}, {})", in, out));
+                    if (entry) {
+                        if (!is_table(in) && !c.disjoint_pairs.count({std::min(in, out), std::max(in, out)})) {
+                            add("ir.parallel_alias", where, std::format("cap.parallel_for: requires req region.disjoint({}, {})", in, out));
+                        }
+                    } else {
+                        Origin o;
+                        origins(origins, fn, in, out, o, 0);
+                        if (o.paths == 0 && o.why.empty()) o.why = "no call from the @wave reaches this @fn";
+                        if (!o.why.empty()) {
+                            add("ir.parallel_alias", where, std::format("cap.parallel_for: SharedIn and MutOut are not proven disjoint: {}", o.why));
+                        }
                     }
                     for (int k = 0; k < 2; ++k) {
                         const IrContract::IrParamSpec& wp = w->params[size_t(2 + k)];
@@ -3075,12 +3328,12 @@ inline IrCheckResult verify_ir(const UnitIR& ir) {
                         }
                     }
                 }
-                self(self, st.body, where0, entry);
+                self(self, st.body, where0, fn);
             }
         };
         for (const Directive& d : ir.directives) {
-            if (d.name == "wave") sites(sites, d.body, "@wave", true);
-            if (d.name == "fn") sites(sites, d.body, "@fn " + d.header.substr(0, 48), false);
+            if (d.name == "wave") sites(sites, d.body, "@wave", std::string());
+            if (d.name == "fn") sites(sites, d.body, "@fn " + d.header.substr(0, 48), fn_directive_name(d));
         }
         if (any) {
             for (uint32_t k : parallel_worker_fns(ir)) {
