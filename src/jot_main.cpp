@@ -621,6 +621,29 @@ void note_compile_error(const UnitIR& ir, const std::string& msg, const std::fil
     const size_t before = g_source_diag.size();
     note_ir_diagnostics(ir, {Diagnostic{"compile", "", msg}}, entry);
     if (g_source_diag.size() != before) return;
+    // Phase 4.5B: an SSA name clash ("SSA value '%x' defined twice") is in the one directive that defines %x twice, at its
+    // second definition -- not in the first directive that mentions %x (an imported library comes first in the merged IR
+    // and may define a %x of its own).
+    if (const size_t q = msg.find("SSA value '"); q != std::string::npos && msg.find("' defined twice", q) != std::string::npos) {
+        const size_t b = q + 11, e = msg.find('\'', b);
+        const std::string tok = msg.substr(b, e - b);
+        for (const Directive& D : ir.directives) {
+            size_t defs = 0, line = 0;
+            auto walk = [&](auto&& self, const std::vector<Stmt>& body) -> void {
+                for (const Stmt& st : body) {
+                    if (st.line != 0 && st.head.starts_with(tok) && st.head.size() > tok.size() &&
+                        (st.head[tok.size()] == ':' || st.head[tok.size()] == ' ') && ++defs == 2)
+                        line = st.line;
+                    self(self, st.body);
+                }
+            };
+            walk(walk, D.body);
+            if (line != 0) {
+                g_source_diag += render_source_excerpt(D.file.empty() ? entry : std::filesystem::path(D.file), line, 0, msg, tok);
+                return;
+            }
+        }
+    }
     for (size_t q = msg.find('\''); q != std::string::npos; q = msg.find('\'', q + 1)) {
         const size_t e = msg.find('\'', q + 1);
         if (e == std::string::npos) break;

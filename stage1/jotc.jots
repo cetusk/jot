@@ -29,7 +29,7 @@
   req proof.borrow(Src, exclusive)
   req proof.borrow(Work, exclusive)
   req proof.borrow(Out, exclusive)
-  ensures argc == cap.args_count() - diag and argc != 2 and argc != 3 => stdout == usage and result == 1
+  ensures argc == cap.args_count() - diag and argc != 2 and argc != 3 and (argc != 4 or only == 0) => stdout == usage and result == 1
   ensures writes(Path, Src, Work, Out)
 }
 @topology topo(Path, Src, Work, Out) {
@@ -55,7 +55,24 @@
   %argc:u64 = isub(%argc_all, %dflag)
   %good_t:bool = cmp.eq(%argc, 2)
   %good_t_1:bool = cmp.eq(%argc, 3)
-  %good:bool = bit.or(%good_t, %good_t_1)
+  %good_t_2:bool = bit.or(%good_t, %good_t_1)
+  %four:bool = cmp.eq(%argc, 4)
+  wave.if (%four) -> (%only_ok:u64) {
+    %olen1:u64 = cap.args_copy(1, Path, 4096)
+    %k0_o:u64 = const.u64(0)
+    %ov:u64 = call.direct(only_arg, Path, %olen1, %k0_o)
+    %olen2:u64 = cap.args_copy(2, Path, 4096)
+    %k1_o:u64 = const.u64(1)
+    %oo:u64 = call.direct(only_arg, Path, %olen2, %k1_o)
+    %ook:u64 = bit.and(%ov, %oo)
+    wave.yield(%ook)
+  }
+  wave.else {
+    wave.yield(%k0_d)
+  }
+  %only_t:bool = cmp.ne(%only_ok, 0)
+  %good_t_3:bool = bit.and(%four, %only_t)
+  %good:bool = bit.or(%good_t_2, %good_t_3)
   wave.if (%good) -> (%r:u64) {
     call.direct(prepare, Work, Src)
     store.scalar(Work, 2064, %dflag)
@@ -70,6 +87,11 @@
     }
     wave.else {
       call.direct(verify_mode, Work, Path, %outlen)
+      %only:bool = cmp.eq(%argc, 4)
+      wave.if (%only) {
+        %onname:u64 = cap.args_copy(3, Path, 4096)
+        call.direct(only_name, Work, Path, %onname)
+      }
     }
     %verify:u64 = load.scalar<u64>(Work, 136)
     %write:bool = cmp.eq(%verify, 0)

@@ -8,6 +8,7 @@ emits, its own included (`JOT-S1-CERT/1`, docs/PHASE_S5_SPEC.md §1).
 ```
 jotc <input.jots> <output> [pe-exe|elf-exe|dll|elf-so] [--diag]
 jotc <input.jots> --verify [--diag]
+jotc <input.jots> --verify --only <name> [--diag]
 
 scripts\bootstrap_stage1.ps1      Windows: jot.exe -> jotc1.exe -> jotc2.exe -> jotc3.exe, jotc2 == jotc3
 scripts/bootstrap_stage1.sh       Linux:   jot     -> jotc1     -> jotc2     -> jotc3,     jotc2 == jotc3
@@ -28,6 +29,21 @@ A unit with `req proof.wcet_cycles(N)` has ` wcet=<C>/<N>` at the end of that li
 `req proof.zero_alloc()` has ` zero_alloc` ("Real time" below). The line of every other unit is the one above.
 
 With a format behind it, `--verify` is an output name like any other.
+
+**`--verify --only <name>` (Phase 4.5B).** Compiles and certifies the whole unit as `--verify` does (nothing is written), then
+reports one span: `<name>` is matched like `jot verify --only` (Stage 0) does it, exactly first (`entry` or the unit name: the
+entry span; then an `@fn` name), else as the prefix of exactly one of the unit name and the `@fn` names. The name is resolved in
+`link_code` (`only_resolve`), before the certifier reuses the symbol tables; the certifier counts the instructions of every span
+(`ONI`). The line is
+
+```
+VERIFIED <unit>::<span> (<inst_count> insts, stack <S> B)
+```
+
+with `<S>` the frame of the span plus the deepest use below it, as for the unit. A name that matches nothing prints
+`REJECTED <unit>::<name>: no such function`, one that is the prefix of several `REJECTED <unit>::<name>: ambiguous`, both with
+exit code 2; a unit the certifier refuses gives its `ERROR <code>` as always. `--only` without `--verify` in front of it is a usage
+error (`ERROR 2`).
 
 **`--diag` (Phase 4.3).** When the last of two or more arguments is `--diag`, it is taken away before the arguments are read
 (Phase 4.4.5B: so `jotc <input.jots> --diag` is a usage error, never an output file named `--diag`),
@@ -133,7 +149,8 @@ virtual register, loop depth, the number of bits the value can need, and its blo
    and `unroll(U)` puts a loop of `U` copies of the body in front of the original one, which
    does the rest (`unroll_loop`). A body gets all its copies when they are fewer than 256 nodes (in a function below 1100) or the function stays below
    512 nodes, otherwise `U` is halved until they fit (`for_close`); a body with calls or branches is not copied. `cond(if c { … y } else { false })` becomes two conditions (`split_cond`). A call of a
-   straight-line function of up to 21 nodes is expanded in place (`cg_record`, `ir_inline`).
+   straight-line function of up to 21 nodes is expanded in place (`cg_record`, `ir_inline`); other small leaf functions are
+   replayed in place (Phase 4.5B, below).
 3. At the end of the function, unused nodes are removed (`cg_uses`), unrolled loops are taken back, first to last, while more
    than 480 values want a register (`cg_trim`; `unroll(U)` never makes a function too big, but sums that were split stay
    split; a step of a sum that continues the one before it counts once, `chained`), a loop for the rest that provably never runs is taken out
@@ -175,6 +192,33 @@ A function has one `ret`, at its end. Its epilogue undoes the prologue step by s
 in all of them (`e_prologue`, `e_return`). `rsp` is a multiple of 16 at every call. Functions start on 64-byte lines, with `nop`s
 of the canonical forms (`e_nops`) in front. `udiv` / `urem` by anything but a constant power of two are always
 `test r, r; jz; xor edx, edx; div r` with the divisor in a register (`e_divide`); a divisor of 0 gives the fallback.
+
+### `@fn` inlining (Phase 4.5B)
+
+The rules of `src/jot_inline.hpp` (docs/PHASE_4_5_SPEC.md §2), applied to the text (`inl.py` in the generator; `inl_*` here):
+
+* Pass 2 looks at every `@fn` (`inl_head` behind `fn_declare`, `inl_line` in front of `skip_line`). It is eligible when it is a
+  leaf without `cap.*`, `local.*`, `store.vec_nt`, `fence.*`, `wave.while` / `switch` / `case` / `default` / `cond`, `const.load` /
+  `const.len`, field, element, `struct.*` / `enum.*`, `gpu.*`, `arena.*`, `call.*`, `proof.borrow`, `abi.*` (`INL_KW`); has at
+  most 24 statements and 8 parameters, each an integer scalar or a region (no `f32` / `f64`, no `local_mut`, none named `to`, `step`, `unroll`, `iter`,
+  `steps`, `max_steps`, `true`, `false`), an integer scalar or `void` result (unlike Stage 0, Stage 1 keeps every `f32` / `f64`
+  call: the S5 nested-call regression pins its xmm argument moves); its last top-level statement is its only `wave.return(%v)` /
+  `wave.return_void`, `%v` a value of the body; and no load or store indexes a value of a `bit.and` of the body. A parameter named
+  in a `proof.*` line or a `wave.for` header is structural. A function a `cap.parallel_for` names, or one the `@axiom` applies
+  (a name in front of `(`), is never expanded (`inl_never`). The text of an eligible body, without its last statement, is copied
+  below the spellings in `Src` (`inl_close`, while it leaves room for the largest source file).
+* Pass 3, at a `call.direct` statement of a function that `cg_record` did not take (`op_call`, `inl_site`): every argument is a
+  live `%value` or parameter name of the caller with the callee's type (a region: a parameter, `region_mut` for `region` too) or a
+  decimal literal of an integer type; a structural parameter takes a parameter or a literal; a callee with a `wave.for` is not
+  expanded inside a loop of the caller; at most 32 expansions per caller and at most 512 statements after each (as Stage 0
+  counts them); and the function has fewer than 1100 IR nodes and 400 slots. Then the parameters of the callee are bound, in an
+  epoch of their own (`2^31 | expansion`), to the slots of the arguments (a literal gets a slot that holds its IR value), the call
+  gives a placeholder result, and right after the line `source_step` replays the recorded text through `statement` with that
+  epoch (`inl_replay`; its `proof.stack_bound` is dropped). The names the replay binds are logged (`bind_var` → `inl_log`) and
+  restored afterwards, and the result of the call takes the value of the callee's `%v`.
+* Every `@fn` body is still compiled, so the spans (entry + one per `@fn`) are those of Stage 0. Like Stage 0, `spatial_cell_id`
+  (25 statements) stays a call. Expanded bodies are estimated again, so the code estimate allows 320 bytes per function
+  (192 before).
 
 ### Loops
 
@@ -305,9 +349,12 @@ certifier, the register allocator and the cost model see nothing new, and the re
 * A unit that uses any operation 9–38 gets the extended runtime. Pass 2 marks those operations in `EXTW`; it scans the `@wave` and
   `@fn` lines itself, because `begin_text` runs before pass 3. The extended runtime is `START_EXT_*` and `DISPATCH_EXT_*`:
   * the 384-byte `KernelCtxExt`, with `CapRuntimeState` and `ExtState` behind it;
-  * on Windows, a `.data` of 256 bytes of import address table plus 240,840 bytes, and the 27 imports of `PE_IMPORTS_EXT`
-    (`kWinImportsPar`);
-  * on Linux, a `.bss` of 109,768 bytes.
+  * on Windows, a `.data` of 256 bytes of import address table plus 241,152 bytes, and the 30 imports of `PE_IMPORTS_EXT`
+    (`kWinImportsPar` and, Phase 4.5B, the persistent pool's `CreateEventA`, `SetEvent`, `WaitForSingleObject`);
+  * on Linux, a `.bss` of 110,080 bytes;
+  * Phase 4.5B: the persistent worker pool of Stage 0 (`ExeConfig::persistent_pool`, now set in `stage1_ext_config`): the
+    256-byte `PoolState` behind `ExtState` (64-aligned: 240,896 on Windows, 109,824 on Linux), workers that park on kernel32
+    events / a futex between `cap.parallel_for` calls instead of being created for each, in `DISPATCH_EXT_*`.
 
   The image of any other unit stays the same byte for byte.
 * `cap.parallel_for(worker, count, threads, In, Out, extra)` is admitted only in the `@wave` (`par_site`):
@@ -424,6 +471,9 @@ refuses every other one with error 6.
 | 61465 | Certifier: bit 0 the function writes `r12` with something other than its context register, bit 1 it calls |
 | 120799, 120800, 120832 | Phase 4.4: `EXTW` the operations 9–38 the unit uses (bit per recipe); `PSC` the region operands of the operation being read (index, then type at + 8); `PARW` the number of workers, then 3 words each: function, `In` bytes, `Out` bytes |
 | 121088, 121121 | `GAT`: one bit per function that reaches the gate (itself or through its callees); offset of `kParallelTable` in `.rodata` |
+| 96000–96063 | Phase 4.5B, the `@fn` inliner (`prepare` wipes 96000–104447): 96000–96002 pending expansion (callee, epoch, result symbol + 1), 96003 expansions, 96004/96005 undo log length / logging on, 96006/96007 expansions and statements of the caller, 96008–96018 the `@fn` pass 2 is reading (function, statements, flags, returns, start + 1, start of the last statement, returned symbol + 1, structural parameters, `proof.stack_bound`s, `bit.and` values), 96020 arguments, 96028–96031 `--only`: length + 1 of the name, spelling, span and result of the match, 96032 `bit.and` values (32) |
+| 96064, 96256 | Undo log of the names a replay binds (96 pairs: symbol, old binding); one row of 4 words per function (0: the `@wave`): `text \| length << 20 \| eligible << 32 \| loop << 33 \| void << 34 \| never << 35 \| structural << 40 \| emitted statements << 48`, `returned symbol + 1 \| statements << 16`, the symbols of parameters 0–3 and 4–7 (16 bits each) |
+| 104448, 104480 | `--only`: the name (32 words); instructions of each span (2048 words, from the certifier) |
 
 `Work` and `Out` are fresh mappings, and what a small unit does not need of them never becomes resident: tables that have to be empty are only written
 where they are not zero (`wipe`), and a symbol is looked for by 16 probes in a row in the first 1024 places, 16 in the next 1024, 16 in
@@ -603,9 +653,9 @@ same for both systems. `ir_root` is the one of Stage 0, for units with capabilit
 | 2 | A source file cannot be read or changes during the compilation, or an empty / overlong path |
 | 3 | Import error: bad path, cycle, more than 32 levels or 256 files, a directive not allowed in an imported file |
 | 4 | Lexical or syntax error, also in `proof.zero_alloc()` and `proof.wcet_cycles(N)` |
-| 5 | Semantic error: names, scopes, types, literal ranges, arity, region lengths, results, capabilities (any, in a library), more than seven parameters of an executable or twelve of a library or an `@fn`, an `f32` / `f64` result of an executable, a decimal literal that overflows or is rounded to 0, a `proof.wcet_cycles` outside of 1 to 10^12, a second `proof.wcet_cycles` or `proof.zero_alloc`, a `proof.align` of something else than a region and a power of two, `align=32` or `store.vec_nt` without `proof.align` 32, a region whose extent is a product or a sum of names that are not `u64` parameters, a `csr_ptr` or `index` region that is written, not sealed, or whose domain is not there, a `gather` whose indices are no load from the sealed `index` region of its source, recursion or call depth over 16; `cap.parallel_for` outside the `@wave`, with a worker that is not such an `@fn`, `In` / `Out` that are not two disjoint entry regions of the worker's element types and extents (reserved bytes for a symbolic one), or without 6 arguments; a vector or mask result, or one in an entry |
+| 5 | Semantic error: names, scopes, types, literal ranges, arity, region lengths, results, capabilities (any, in a library), more than twelve parameters, eight regions or eight scalars of an executable (Phase 4.5B: an entry of more than seven gets the extended runtime, whose `KernelCtxExt` holds arguments 7–11 at 320 + 8 (*k* − 7); every scalar of such an entry must be the capacity of an `arena.reserve_va` region) or twelve of a library or an `@fn`, an `f32` / `f64` result of an executable, a decimal literal that overflows or is rounded to 0, a `proof.wcet_cycles` outside of 1 to 10^12, a second `proof.wcet_cycles` or `proof.zero_alloc`, a `proof.align` of something else than a region and a power of two, `align=32` or `store.vec_nt` without `proof.align` 32, a region whose extent is a product or a sum of names that are not `u64` parameters, a `csr_ptr` or `index` region that is written, not sealed, or whose domain is not there, a `gather` whose indices are no load from the sealed `index` region of its source, recursion or call depth over 16; `cap.parallel_for` outside the `@wave`, with a worker that is not such an `@fn`, `In` / `Out` that are not two disjoint entry regions of the worker's element types and extents (reserved bytes for a symbolic one), or without 6 arguments; a vector or mask result, or one in an entry |
 | 6 | Construct outside the Stage 1 subset |
-| 7 | Capacity: about 950 KiB per source file (less the spellings of all symbols), 960 KiB of code and tables, 1 MiB of image, 600 000 bytes of code as estimated before optimization and 192 more per function, 2,047 functions, about 8,000 calls, 7168 distinct symbols, 254 tokens per line, 256 KiB of tables, 64 `@type`s (structs and enums together) of 64 fields or rows; per function 480 slots, 2038 IR nodes, 1022 labels, four `local.buf` of 4064 bytes together, 64 `cap.parallel_for` workers (a `switch` case is one or two nodes and a label or two), 512 virtual registers, 62 nested blocks, 3840 bytes of spill slots, 4096 bytes of frame with the pushes; a loop of a `bounded_reassoc` unit whose sums have to be split and whose copies do not fit |
+| 7 | Capacity: about 950 KiB per source file (less the spellings of all symbols), 960 KiB of code and tables, 1 MiB of image, 600 000 bytes of code as estimated before optimization and 320 more per function (192 before Phase 4.5B), 2,047 functions, about 8,000 calls, 7168 distinct symbols, 254 tokens per line, 256 KiB of tables, 64 `@type`s (structs and enums together) of 64 fields or rows; per function 480 slots, 2038 IR nodes, 1022 labels, four `local.buf` of 4064 bytes together, 64 `cap.parallel_for` workers (a `switch` case is one or two nodes and a label or two), 512 virtual registers, 62 nested blocks, 3840 bytes of spill slots, 4096 bytes of frame with the pushes; a loop of a `bounded_reassoc` unit whose sums have to be split and whose copies do not fit |
 | 8 | The certifier refuses the code: a hazard, a frame, a branch or call, recursion, depth over 16 or more than 4096 bytes of stack in the machine code (16384 with the `local.buf`s), the gate, a `vmovntps` without `sfence` in front of the epilogue, more cycles than `proof.wcet_cycles`, a loop without a bound there, a capability that `proof.zero_alloc` forbids, a gate call other than `cap.clock_ns` under `proof.wcet_cycles`, a `cap.parallel_for` worker that reaches the gate, `r12` clobbered in a function that calls; or the code generator contradicts itself about `r10` or `xmm5` |
 | 9 | The output cannot be written, or it is one of the source files |
 

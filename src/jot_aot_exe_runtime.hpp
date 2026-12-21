@@ -112,8 +112,8 @@ struct ExeConfig {
     std::vector<ParallelRow> parallel{};   // Phase 4.4B: kParallelTable (worker id order)
     uint32_t ro_parallel = 0;              // its .rodata offset
     uint32_t ro_alloc = 0;                 // Phase 4.4.5B: .rodata offset of the max_alloc_bytes qword (extended images)
-    // Phase 4.5 §3: cap.parallel_for runs on a persistent worker pool (PoolState after ExtState, kWinImportsPool). Off for the
-    // Stage 1 DISPATCH_EXT_* blobs until stage1/ carries the same runtime (stage1_ext_config keeps the Phase 4.4.5B bytes).
+    // Phase 4.5 §3: cap.parallel_for runs on a persistent worker pool (PoolState after ExtState, kWinImportsPool). Phase 4.5B:
+    // the Stage 1 DISPATCH_EXT_* blobs carry the same pool (stage1_ext_config), so every extended Stage 1 image has it too.
     bool persistent_pool = true;
 };
 
@@ -339,7 +339,7 @@ inline ExeConfig stage1_ext_config() {
     for (uint32_t op = kCapOpExtMin; op <= kCapOpLast; ++op) c.ext_ops |= uint64_t(1) << op;
     c.ro_parallel = kStage1ParallelRo;
     c.ro_alloc = kStage1AllocRo;
-    c.persistent_pool = false;  // Phase 4.5A: the Stage 1 blobs keep the per-call threads until Phase 4.5B syncs stage1/
+    c.persistent_pool = true;  // Phase 4.5B: stage1/ carries the pool (PoolState, kWinImportsPool) in every extended image
     return c;
 }
 // Phase 4.5: appended after kWinImportsPar (only in an image whose cap.parallel_for runs on the persistent pool)

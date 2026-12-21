@@ -556,6 +556,12 @@
     %t1:u64 = iadd(16384, %i)
     call.direct(wipe, Work, %t1)
   }
+  wave.for %i_1 = 0 to 8448 step 1 unroll(1) {
+    proof.terminates(steps = 8448)
+    proof.affine_bounds(%i_1 < 8448)
+    %t2:u64 = iadd(96000, %i_1)
+    call.direct(wipe, Work, %t2)
+  }
   %n:u64 = const.len(KEYWORDS)
   %words:u64 = bit.shr(%n, 3)
   %k0:u64 = const.u64(0)

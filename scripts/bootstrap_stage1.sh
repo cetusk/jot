@@ -16,9 +16,13 @@
 #      and the Phase 4.3 / 4.4 applications (cli_csv_stats, cli_stream_log_analyzer, cli_http_json_server, cli_parallel_mc) to
 #      elf-exe and pe-exe: the same bytes, also from the Windows process; the elf-exe images behave like Stage 0's, and
 #      cli_parallel_mc gives the same results for every thread count. A tree without lib/ skips this step
+#   5c. Phase 4.5 (a tree with lib/ and kernels/): jotc2 and jotc3 compile kernels/ecs_physics_step_f32 to .dll and .so and
+#      examples/app_realtime_physics_sim to elf-exe and pe-exe: the same bytes, also from the Windows process; the elf-exe runs
+#      with 1 and 4 threads give the digest= of Stage 0's executable and ecs=ok; `--verify --only spatial_cell_id` names that
+#      span, a missing name is REJECTED with a non-zero exit
 #   6. self-certification: jotc2, jotc3 and the Windows process run `--verify` on stage1/jotc.jots, the thirteen pure units,
 #      the fourteen kernels, the CLI examples, examples/spmv_csr_f32 and the Phase 4.3 / 4.4 sources: one VERIFIED line, the same cert and ir_root everywhere, the ir_root of
-#      `jot verify` (Stage 0), and no file written; the rt_* kernels also prove wcet and zero_alloc in both stages; a source that does not compile is an error with the same exit code
+#      `jot verify` (Stage 0), and no file written; the rt_* kernels and ecs_physics_step_f32 also prove wcet and zero_alloc in both stages; a source that does not compile is an error with the same exit code
 #
 # Everything is written to a private temporary directory that is deleted on exit; Stage 0 runs with --no-cache, so it leaves no
 # .jot-cache in the repository. Exit status 0: every check passed.
@@ -241,17 +245,92 @@ else
     phase44="${#p44a[@]} applications as elf-exe and pe-exe, $((runs - p44runs)) runs, cli_parallel_mc thread-count invariant, certified"
 fi
 
+# Phase 4.5: the ECS physics kernel and the multithreaded physics application (lib/ecs.jots, lib/spatial.jots), the @fn inliner and
+# the persistent worker pool of jotc2, and --verify --only. A tree without lib/ skips this step.
+p45k=(kernels/ecs_physics_step_f32)
+p45a=(app_realtime_physics_sim)
+phase45="skipped (this tree has no lib directory)"
+if [[ ! -d lib ]]; then
+    p45k=(); p45a=()
+else
+    [[ -d kernels ]] || p45k=()
+    mkdir -p "${TMP}/s0" "${TMP}/s2" "${TMP}/lib2" "${TMP}/lib3" "${TMP}/win"
+    if [[ "${windows}" == identical ]]; then
+        p5src=("${p45k[@]/%/.jots}")
+        for e in "${p45a[@]}"; do p5src+=("examples/${e}.jots"); done
+        (cd "${ROOT}" && cp -r lib "${TMP}/" && cp --parents "${p5src[@]}" "${TMP}")
+    fi
+    echo "[stage1] Phase 4.5 ECS kernel (lib/spatial.jots) as shared libraries"
+    for u in "${p45k[@]}"; do
+        b="${u##*/}"
+        for f in dll elf-so; do
+            x="${b}.${f#elf-}"
+            compile "${TMP}/jotc2" "${u}.jots" "${TMP}/lib2/${x}" "${f}"
+            compile "${TMP}/jotc3" "${u}.jots" "${TMP}/lib3/${x}" "${f}"
+            cmp -s "${TMP}/lib2/${x}" "${TMP}/lib3/${x}" || fail "${x} from jotc2 and jotc3 differ"
+            if [[ "${windows}" == identical ]]; then
+                (cd "${TMP}" && ./jotc2.exe "${u}.jots" "win/${x}" "${f}" >/dev/null) || fail "jotc2.exe as a Windows process: ${u} (${f})"
+                cmp -s "${TMP}/lib2/${x}" "${TMP}/win/${x}" || fail "${x} from Linux jotc2 and Windows jotc2.exe differ"
+            fi
+            echo "[stage1]   $(sha "${TMP}/lib2/${x}")  ${x} ($(stat -c %s "${TMP}/lib2/${x}") B)"
+        done
+    done
+    echo "[stage1] Phase 4.5 physics application compiled by jotc2, against the executable of Stage 0"
+    for e in "${p45a[@]}"; do
+        stage0 "examples/${e}.jots" "${TMP}/s0/${e}"
+        for f in elf-exe pe-exe; do
+            x="${e}"; [[ "${f}" == pe-exe ]] && x="${e}.exe"
+            compile "${TMP}/jotc2" "examples/${e}.jots" "${TMP}/s2/${x}" "${f}"
+            compile "${TMP}/jotc3" "examples/${e}.jots" "${TMP}/lib3/${x}" "${f}"
+            cmp -s "${TMP}/s2/${x}" "${TMP}/lib3/${x}" || fail "${x} from jotc2 and jotc3 differ"
+            if [[ "${windows}" == identical ]]; then
+                (cd "${TMP}" && ./jotc2.exe "examples/${e}.jots" "win/${x}" "${f}" >/dev/null) || fail "jotc2.exe as a Windows process: ${e} (${f})"
+                cmp -s "${TMP}/s2/${x}" "${TMP}/win/${x}" || fail "${x} from Linux jotc2 and Windows jotc2.exe differ"
+            fi
+            echo "[stage1]   $(sha "${TMP}/s2/${x}")  ${x} ($(stat -c %s "${TMP}/s2/${x}") B)"
+        done
+        rm -f "${TMP}/s2/${e}.exe"
+        digest=""
+        for t in 1 4; do
+            for d in s0 s2; do
+                out="$(cd "${TMP}/${d}" && ./"${e}" 1024 60 "${t}")" || fail "${e} 1024 60 ${t} (${d})"
+                [[ "${out}" =~ digest=0x[0-9a-f]+ && "${out}" == *ecs=ok* ]] || fail "${e} 1024 60 ${t} (${d}): ${out}"
+                body="$(grep -Ev '^(threads|us/frame)=' <<<"${out}")"
+                [[ -z "${digest}" ]] && digest="${body}"
+                [[ "${body}" == "${digest}" ]] || fail "${e} 1024 60 ${t}: results differ (${d})"
+            done
+            echo "[stage1]   ${e} 1024 60 ${t} -> $(grep '^digest=' <<<"${digest}") ecs=ok"
+        done
+    done
+    if (( ${#p45a[@]} )); then
+        echo "[stage1] Phase 4.5 --verify --only"
+        app="examples/${p45a[0]}.jots"
+        line="$("${TMP}/jotc2" "${app}" --verify --only spatial_cell_id)" || fail "jotc2 ${app} --verify --only spatial_cell_id: ${line}"
+        [[ "${line}" =~ ^VERIFIED\ ${p45a[0]}::spatial_cell_id\ \([0-9]+\ insts,\ stack\ [0-9]+\ B\)$ ]] || fail "unexpected verdict: ${line}"
+        [[ "$("${TMP}/jotc3" "${app}" --verify --only spatial_cell_id)" == "${line}" ]] || fail "--verify --only: jotc2 and jotc3 differ"
+        if [[ "${windows}" == identical ]]; then
+            [[ "$(cd "${TMP}" && ./jotc2.exe "${app}" --verify --only spatial_cell_id)" == "${line}" ]] || fail "--verify --only: Linux jotc2 and Windows jotc2.exe differ"
+        fi
+        echo "[stage1]   ${line}"
+        code=0
+        said="$("${TMP}/jotc2" "${app}" --verify --only no_such_fn)" || code=$?
+        [[ "${code}" -ne 0 && "${said}" == "REJECTED ${p45a[0]}::no_such_fn: no such function" ]] || fail "--verify --only no_such_fn: ${said} (exit ${code})"
+        echo "[stage1]   ${said} (exit ${code})"
+    fi
+    phase45="${#p45k[@]} kernel as .dll and .so, ${#p45a[@]} application as elf-exe and pe-exe (1 and 4 threads: Stage 0's digest, ecs=ok), --verify --only, certified"
+fi
+
 echo "[stage1] certificates (--verify)"
 [[ ! -e "${ROOT}/--verify" ]] || fail "${ROOT}/--verify exists"
 sources=(stage1/jotc "${units[@]}" "${examples[@]/#/examples/}")
 [[ "${windows}" == identical ]] && (cd "${ROOT}" && cp --parents examples/*.jots stdlib/*.jots "${TMP}")  # with the imported files
-for u in "${sources[@]}" "${kernels[@]}" examples/spmv_csr_f32 "${p43k[@]}" "${p43a[@]/#/examples/}" "${p44a[@]/#/examples/}"; do
+for u in "${sources[@]}" "${kernels[@]}" examples/spmv_csr_f32 "${p43k[@]}" "${p43a[@]/#/examples/}" "${p44a[@]/#/examples/}" "${p45k[@]}" "${p45a[@]/#/examples/}"; do
     line="$("${TMP}/jotc2" "${u}.jots" --verify)" || fail "jotc2 ${u}.jots --verify: ${line}"
     [[ "${line}" =~ ^VERIFIED\ [a-z0-9_]+\ \([0-9]+\ insts,\ [0-9]+\ fns,\ depth\ [0-9]+,\ stack\ [0-9]+\ B\)\ cert=[0-9a-f]{64}\ ir_root=([0-9a-f]{64})(\ wcet=[0-9]+/[0-9]+\ zero_alloc)?$ ]] ||
         fail "unexpected verdict: ${line}"
     root="${BASH_REMATCH[1]}"
     realtime="${BASH_REMATCH[2]}"
-    if [[ "${u}" == kernels/rt_* ]]; then [[ -n "${realtime}" ]]; else [[ -z "${realtime}" ]]; fi || fail "${u} --verify: real-time proofs: ${line}"
+    if [[ "${u}" == kernels/rt_* || "${u}" == kernels/ecs_physics_step_f32 ]]; then [[ -n "${realtime}" ]]; else [[ -z "${realtime}" ]]; fi || fail "${u} --verify: real-time proofs: ${line}"
     [[ "$("${TMP}/jotc3" "${u}.jots" --verify)" == "${line}" ]] || fail "${u} --verify: jotc2 and jotc3 differ"
     if [[ "${windows}" == identical ]]; then
         [[ "$(cd "${TMP}" && ./jotc2.exe "${u}.jots" --verify)" == "${line}" ]] || fail "${u} --verify: Linux jotc2 and Windows jotc2.exe differ"
@@ -269,4 +348,4 @@ for n in 2 3; do
 done
 [[ ! -e "${ROOT}/--verify" && ! -e "${TMP}/--verify" ]] || fail "--verify wrote a file"
 
-echo "[stage1] OK: elf-exe fixed point $(sha "${TMP}/jotc2"); pe-exe $(sha "${TMP}/jotc2.exe"); Windows re-run ${windows}; ${#units[@]} units as .dll and .so; 4/4 examples, ${ex_runs} runs; Phase 4.3: ${phase43}; Phase 4.4: ${phase44}; ${#sources[@]} sources certified; Phase 3.1: ${#dense[@]} kernels as .dll and .so, certified; Phase 3.2: ${#sparse[@]} kernels as .dll and .so, certified; Phase 3.3: ${#ai[@]} kernels as .dll and .so, certified; Phase 4.1: ${#rt[@]} kernels as .dll and .so, certified with wcet and zero_alloc; ${#kernels[@]} kernels in all"
+echo "[stage1] OK: elf-exe fixed point $(sha "${TMP}/jotc2"); pe-exe $(sha "${TMP}/jotc2.exe"); Windows re-run ${windows}; ${#units[@]} units as .dll and .so; 4/4 examples, ${ex_runs} runs; Phase 4.3: ${phase43}; Phase 4.4: ${phase44}; Phase 4.5: ${phase45}; ${#sources[@]} sources certified; Phase 3.1: ${#dense[@]} kernels as .dll and .so, certified; Phase 3.2: ${#sparse[@]} kernels as .dll and .so, certified; Phase 3.3: ${#ai[@]} kernels as .dll and .so, certified; Phase 4.1: ${#rt[@]} kernels as .dll and .so, certified with wcet and zero_alloc; ${#kernels[@]} kernels in all"
