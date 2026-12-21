@@ -52,7 +52,7 @@ C / C++ / Fortran、および既存のコンパイラ基盤（LLVM / GCC）が�
   - [examples/app_3d_viewer.jots](examples/app_3d_viewer.jots)（63 KB）：Z-Buffer＋Blinn-Phong＋投影影 3D ラスタライザ＆内蔵 HTTP インタラクティブ 3D ビューア（`scene` 4,098 tris **493 FPS**・`torus` **1,006 FPS**・HTTP 配信 **142 FPS**）
   - [examples/app_tetris.jots](examples/app_tetris.jots)（55 KB）：7-Bag＋SRS＋ゴースト＋ホールド＋AI ボット（120 手 45 行・10 テトリス・5 ms）＆内蔵 HTTP ブラウザ対戦サーバ
 - **メモリ安全とホスト連携コンテナ**：`ScopedVaArena` と借用／非重複／2冪証明、検証済み `stdlib/`（`Vec` / `Str` [320B `@const` UTF-8 DFA] / `HashMap` / `RingBuf` / Shell & 8-bit LSD Radix ソート）
-- **Capability I/O**：`@cap.grant(stdio, fs_read, fs_write, clock, args, watchdog, env, alloc, net, parallel, ffi)` と封印ゲート、`SupervisoryWatchdog` 監視下の `jot run`
+- **Capability I/O**：`@cap.grant(stdio, fs_read, fs_write, clock, args, watchdog, env, alloc, net, parallel, ffi, random, tty)` と封印ゲート、`SupervisoryWatchdog` 監視下の `jot run`
 - **スタンドアロン AOT**：`jot build` が外部リンカなしで `.dll` / `.obj` / `.o` / `.so` / `elf-exe`（x86-64・AArch64）/ `.ptx` と C23 / Rust FFI を出力（検証済み純粋ユニットのみ）
 - **スタンドアロン実行バイナリ（Phase S1〜4.4）**：`jot build --format pe-exe / elf-exe` が CRT / libc・外部リンカなしの Windows `.exe`（`kernel32.dll` のみ＋`net` 付与時のみ動的 `ws2_32`）と Linux 静的 ELF（x86-64・AArch64）を出力（`@import` 最大 256 ファイル・最大 2,047 関数対応）
 - **Stage 1 自己ホスト最適化コンパイラ＋独立 Minimal TCB 検証器（Phase S3〜4.5）**：100% 純粋 `.jots` 記述のネイティブ最適化コンパイラ [stage1/jotc.jots](stage1/jotc.jots)（`1 MiB` VA アリーナ・最大 2,047 関数対応・Phase 4.5 フルパリティ・`@fn` インライナ・独立 Minimal TCB 検証器 `JOT-S1-CERT/1`＋静的 WCET 証明・`--verify`/`--only`/`--diag`・`pe-exe`/`elf-exe`/`dll`/`elf-so` 出力）が `jot0 → jotc1 → jotc2 → jotc3` で **`SHA-256(jotc2) == SHA-256(jotc3)`** ＆ **Peak RSS 632–692 KiB（単体カーネル）／1,600 KiB（自己コンパイル）** を達成

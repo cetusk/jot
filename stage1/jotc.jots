@@ -29,7 +29,7 @@
   req proof.borrow(Src, exclusive)
   req proof.borrow(Work, exclusive)
   req proof.borrow(Out, exclusive)
-  ensures argc == cap.args_count() - diag and argc != 2 and argc != 3 and (argc != 4 or only == 0) => stdout == usage and result == 1
+  ensures argc == cap.args_count() - diag - 2 * quotas and argc != 2 and argc != 3 and (argc != 4 or only == 0) => stdout == usage and result == 1
   ensures writes(Path, Src, Work, Out)
 }
 @topology topo(Path, Src, Work, Out) {
@@ -52,7 +52,46 @@
   %dlen:u64 = cap.args_copy(%last, Path, 4096)
   %dflag_t:u64 = call.direct(diag_arg, Path, %dlen)
   %dflag:u64 = select.scalar(%many, %dflag_t, %k0_d)
-  %argc:u64 = isub(%argc_all, %dflag)
+  %argc_q:u64 = isub(%argc_all, %dflag)
+  call.direct(prepare, Work, Src)
+  %k2_q:u64 = const.u64(2)
+  %k1_q:u64 = const.u64(1)
+  %lead_q:bool = cmp.lt(%argc_q, 2)
+  %start_q:u64 = select.scalar(%lead_q, %argc_q, %k2_q)
+  wave.for %q_q = 0 to 8 step 1 unroll(1) iter(%at_q = %start_q, %argc_1_q = %start_q, %tag_1_q = %k0_d, %fine_q = %k1_q) -> (%at_e_q, %argc, %tagat, %fine_e_q) {
+    proof.terminates(steps = 8)
+    proof.affine_bounds(%q_q < 8)
+    %live_q:bool = cmp.lt(%at_q, %argc_q)
+    %next_q:u64 = iadd(%at_q, 1)
+    wave.if (%live_q) -> (%at_2_q:u64, %argc_2_q:u64, %tag_2_q:u64, %fine_2_q:u64) {
+      %qlen_q:u64 = cap.args_copy(%at_q, Path, 4096)
+      %qk_q:u64 = call.direct(quota_id, Path, %qlen_q)
+      %qis_q:bool = cmp.ne(%qk_q, 0)
+      wave.if (%qis_q) -> (%at_3_q:u64, %argc_3_q:u64, %tag_3_q:u64, %fine_3_q:u64) {
+        %qlen_1_q:u64 = cap.args_copy(%next_q, Path, 4096)
+        %qok_q:u64 = call.direct(quota_put, Work, Path, %qk_q, %qlen_1_q)
+        %qhas_q:bool = cmp.lt(%next_q, %argc_q)
+        %qok_1_q:u64 = select.scalar(%qhas_q, %qok_q, %k0_d)
+        %fine_4_q:u64 = bit.and(%fine_q, %qok_1_q)
+        %after_q:u64 = iadd(%at_q, 2)
+        wave.yield(%after_q, %argc_1_q, %tag_1_q, %fine_4_q)
+      }
+      wave.else {
+        %one_q:u64 = iadd(%argc_1_q, 1)
+        %first_q:bool = cmp.eq(%argc_1_q, 2)
+        %tag_4_q:u64 = select.scalar(%first_q, %at_q, %tag_1_q)
+        wave.yield(%next_q, %one_q, %tag_4_q, %fine_q)
+      }
+      wave.yield(%at_3_q, %argc_3_q, %tag_3_q, %fine_3_q)
+    }
+    wave.else {
+      wave.yield(%at_q, %argc_1_q, %tag_1_q, %fine_q)
+    }
+    wave.yield(%at_2_q, %argc_2_q, %tag_2_q, %fine_2_q)
+  }
+  %all_q:bool = cmp.ge(%at_e_q, %argc_q)
+  %fine_all_q:bool = cmp.eq(%fine_e_q, 1)
+  %taken:bool = bit.and(%all_q, %fine_all_q)
   %good_t:bool = cmp.eq(%argc, 2)
   %good_t_1:bool = cmp.eq(%argc, 3)
   %good_t_2:bool = bit.or(%good_t, %good_t_1)
@@ -72,9 +111,9 @@
   }
   %only_t:bool = cmp.ne(%only_ok, 0)
   %good_t_3:bool = bit.and(%four, %only_t)
-  %good:bool = bit.or(%good_t_2, %good_t_3)
+  %good_t_4:bool = bit.or(%good_t_2, %good_t_3)
+  %good:bool = bit.and(%good_t_4, %taken)
   wave.if (%good) -> (%r:u64) {
-    call.direct(prepare, Work, Src)
     store.scalar(Work, 2064, %dflag)
     %inlen:u64 = cap.args_copy(0, Path, 4096)
     call.direct(root_path, Work, Src, Path, %inlen)
@@ -82,7 +121,7 @@
     call.direct(format_by_name, Work, Path, %outlen)
     %c:bool = cmp.eq(%argc, 3)
     wave.if (%c) {
-      %taglen:u64 = cap.args_copy(2, Path, 4096)
+      %taglen:u64 = cap.args_copy(%tagat, Path, 4096)
       call.direct(format_by_tag, Work, Path, %taglen)
     }
     wave.else {
@@ -93,6 +132,7 @@
         call.direct(only_name, Work, Path, %onname)
       }
     }
+    call.direct(quota_check, Work)
     %verify:u64 = load.scalar<u64>(Work, 136)
     %write:bool = cmp.eq(%verify, 0)
     wave.for %seg = 0 to 4096 step 1 unroll(1) {

@@ -1446,14 +1446,18 @@ enum CapBit : uint32_t {
     kCapNet = 1u << 8,      // cap.net_*: TCP / UDP sockets (loopback-only under jot run by default)
     kCapParallel = 1u << 9, // cap.parallel_for (Phase 4.4B; the bit and its token are reserved here)
     kCapFfi = 1u << 10,     // cap.ffi_call(slot, a0, a1, a2, a3): the allowlisted sealed outbound C-FFI gate
+    // ---- Phase 4.7A (PHASE_4_7_SPEC section A1); neither is admitted under proof.zero_alloc() or proof.wcet_cycles() ----
+    kCapRandom = 1u << 11,  // cap.random_bytes(Out, %len): the operating system's CSPRNG
+    kCapTty = 1u << 12,     // cap.tty_mode / tty_read_key / tty_size: the interactive terminal
 };
 // Capabilities that perform host I/O through __jot_cap_gate (and therefore need abi.spill_frame).
 inline constexpr uint32_t kIoCapsMask = kCapStdio | kCapFsRead | kCapFsWrite | kCapClock | kCapArgs | kCapEnv | kCapAlloc | kCapNet |
-                                        kCapParallel | kCapFfi;
-// The Phase 2.4 .. 4.3 grant lattice (six tokens); kKnownCapsMask adds the Phase 4.4 capabilities.
+                                        kCapParallel | kCapFfi | kCapRandom | kCapTty;
+// The Phase 2.4 .. 4.3 grant lattice (six tokens); kKnownCapsMask adds the Phase 4.4 and 4.7 capabilities.
 inline constexpr uint32_t kAllCapsMask = kCapStdio | kCapFsRead | kCapFsWrite | kCapClock | kCapArgs | kCapWatchdog;
-inline constexpr uint32_t kKnownCapsMask = kAllCapsMask | kCapEnv | kCapAlloc | kCapNet | kCapParallel | kCapFfi;
-inline constexpr size_t kCapTokenCount = 11;
+inline constexpr uint32_t kKnownCapsMask = kAllCapsMask | kCapEnv | kCapAlloc | kCapNet | kCapParallel | kCapFfi |
+                                           kCapRandom | kCapTty;
+inline constexpr size_t kCapTokenCount = 13;
 
 // `mov ecx, <CapOpId>` immediately before every `call __jot_cap_gate`.
 enum CapOpId : uint32_t {
@@ -1497,13 +1501,29 @@ enum CapOpId : uint32_t {
     kOpFfiCall = 37,
     // ---- Phase 4.4B (PHASE_4_4_SPEC section 6) ----
     kOpParallelFor = 38,
+    // ---- Phase 4.7A (PHASE_4_7_SPEC section A3) ----
+    kOpRandomBytes = 39,
+    kOpClockWallNs = 40,
+    kOpFsSync = 41,
+    kOpFsRename = 42,
+    kOpFsTruncate = 43,
+    kOpStdioWriteAt = 44,
+    kOpFsFdReadAt = 45,
+    kOpFsFdWriteAt = 46,
+    kOpNetSendAt = 47,
+    kOpNetRecvAt = 48,
+    kOpNetPoll = 49,
+    kOpNetResolve = 50,
+    kOpTtyMode = 51,
+    kOpTtyReadKey = 52,
+    kOpTtySize = 53,
 };
 // The Phase 2.4 / S2 range (the standalone S1 permission mask and the Stage 1 runtime are defined over it) ...
 inline constexpr uint32_t kCapOpMin = kOpStdioWrite;
 inline constexpr uint32_t kCapOpMax = kOpFsWriteExec;
-// ... and every CapOpId a Phase 4.4 compiler, TCB, verifier and dispatcher knows.
+// ... and every CapOpId this compiler, TCB, verifier and dispatcher knows.
 inline constexpr uint32_t kCapOpExtMin = kOpStderrWrite;
-inline constexpr uint32_t kCapOpLast = kOpParallelFor;
+inline constexpr uint32_t kCapOpLast = kOpTtySize;
 
 // One capability operation: its id, `cap.<name>`, the capability bits that admit it (several bits: any ONE of them,
 // e.g. cap.fs_open under fs_read or fs_write) and its argument kinds:
@@ -1511,6 +1531,9 @@ inline constexpr uint32_t kCapOpLast = kOpParallelFor;
 //   'Q' a region_mut of >= 32 B the host fills (u64[4])            following u64 length / capacity)
 //   'P' a region_mut of >= 16 B the host fills (u64[2])            'X' a u64 operand or any region (cap.ffi_call: the
 //                                                                       host checks it against the slot's argument policy)
+// Phase 4.7A offset slices: 'r' a region the host reads / 'w' a region_mut the host writes, paired with the next TWO u64
+//   arguments (offset, length): the bytes [offset, offset + length) of the region. cap_extent() below is the one definition of
+//   which arguments bound a buffer and in which unit (cap.net_poll / net_resolve count records, not bytes).
 // Phase 4.4B cap.parallel_for(worker_fn, count, threads, SharedIn, MutOut, extra):
 //   'F' the name of a pure @fn of the unit: the code stores its worker id (a u64 constant, the index of the @fn in the
 //       unit's read-only parallel worker table kParallelTable) -- never an address
@@ -1561,6 +1584,21 @@ inline constexpr CapOpInfo kCapOps[] = {
     {kOpNetUdpRecvFrom, "net_udp_recv_from", kCapNet, "uWuPu"},
     {kOpFfiCall, "ffi_call", kCapFfi, "uXXXX"},
     {kOpParallelFor, "parallel_for", kCapParallel, "FuuIOu"},
+    {kOpRandomBytes, "random_bytes", kCapRandom, "Wu"},
+    {kOpClockWallNs, "clock_wall_ns", kCapClock, ""},
+    {kOpFsSync, "fs_sync", kCapFsWrite, "u"},
+    {kOpFsRename, "fs_rename", kCapFsWrite, "RuRu"},
+    {kOpFsTruncate, "fs_truncate", kCapFsWrite, "uu"},
+    {kOpStdioWriteAt, "stdio_write_at", kCapStdio, "ruu"},
+    {kOpFsFdReadAt, "fs_fd_read_at", kCapFsRead, "uwuu"},
+    {kOpFsFdWriteAt, "fs_fd_write_at", kCapFsWrite, "uruu"},
+    {kOpNetSendAt, "net_send_at", kCapNet, "uruu"},
+    {kOpNetRecvAt, "net_recv_at", kCapNet, "uwuuu"},
+    {kOpNetPoll, "net_poll", kCapNet, "RuWu"},
+    {kOpNetResolve, "net_resolve", kCapNet, "RuWu"},
+    {kOpTtyMode, "tty_mode", kCapTty, "u"},
+    {kOpTtyReadKey, "tty_read_key", kCapTty, "u"},
+    {kOpTtySize, "tty_size", kCapTty, "P"},
 };
 static_assert([] {
     uint32_t id = kCapOpMin;
@@ -1580,6 +1618,51 @@ inline constexpr const CapOpInfo* cap_op_info(std::string_view name) noexcept {
 }
 // Byte length of a fixed-size written buffer kind ('Q' u64[4], 'P' u64[2]); 0 for the other kinds.
 inline constexpr uint64_t cap_fixed_bytes(char kind) noexcept { return kind == 'Q' ? 32 : kind == 'P' ? 16 : 0; }
+
+// Phase 4.7A: the bytes of buffer argument k the host may touch, [off, off + (len << shift)) of its region: `off` / `len` are
+// argument indices (off < 0: the offset is 0; len < 0: the `fixed` bytes of 'Q' / 'P'). The verifier's bounds obligations, both
+// dispatchers and Stage 1 use these rules, so a proof and the run-time check agree to the byte:
+//   cap.net_poll(Socks, count, EventsOut, timeout): Socks = count * 16 bytes, EventsOut = count * 8 bytes
+//   cap.net_resolve(Host, host_len, OutIps, max_ips): OutIps = max_ips * 8 bytes
+struct CapExtent {
+    int off = -1;
+    int len = -1;
+    unsigned shift = 0;
+    uint64_t fixed = 0;
+};
+inline constexpr CapExtent cap_extent(uint32_t op_id, std::string_view sig, size_t k) noexcept {
+    const char c = k < sig.size() ? sig[k] : '?';
+    if (const uint64_t n = cap_fixed_bytes(c)) return {.fixed = n};
+    if (op_id == kOpNetPoll) return {.len = 1, .shift = k == 0 ? 4u : 3u};
+    if (c == 'r' || c == 'w') return {.off = int(k) + 1, .len = int(k) + 2};
+    return {.len = int(k) + 1, .shift = op_id == kOpNetResolve && k == 2 ? 3u : 0u};
+}
+// {a *_at operation, the operation on a whole buffer that it applies to the slice}; slice_base_op: 0 for every other operation
+inline constexpr std::array<std::pair<uint32_t, uint32_t>, 5> kSliceOps = {{{kOpStdioWriteAt, kOpStdioWrite}, {kOpFsFdReadAt, kOpFsFdRead},
+                                                                            {kOpFsFdWriteAt, kOpFsFdWrite}, {kOpNetSendAt, kOpNetSend},
+                                                                            {kOpNetRecvAt, kOpNetRecv}}};
+inline constexpr uint32_t slice_base_op(uint32_t op_id) noexcept {
+    for (const auto& [at, base] : kSliceOps) {
+        if (at == op_id) return base;
+    }
+    return 0;
+}
+static_assert([] {  // exactly the operations with an 'r' / 'w' argument, whose signatures are their base operation's plus the offset
+    for (const CapOpInfo& o : kCapOps) {
+        const size_t k = o.sig.find_first_of("rw");
+        const CapOpInfo* b = cap_op_info(slice_base_op(o.id));
+        if ((k != std::string_view::npos) != (b != nullptr)) return false;
+        if (b == nullptr) continue;
+        if (b->sig.size() + 1 != o.sig.size() || b->sig[k] != (o.sig[k] == 'r' ? 'R' : 'W') || b->sig.substr(0, k) != o.sig.substr(0, k) ||
+            b->sig.substr(k + 1) != o.sig.substr(k + 2) || b->bits != o.bits) {
+            return false;
+        }
+    }
+    return true;
+}());
+inline constexpr uint64_t kNetPollMax = 64;         // cap.net_poll: sockets of one call
+inline constexpr uint64_t kNetPollRead = 1, kNetPollWrite = 2, kNetPollErr = 4, kNetPollHup = 8;
+inline constexpr uint64_t kNetResolveHostMax = 255;  // cap.net_resolve: bytes of a host name
 // The capabilities a use of an operation with `bits` under `granted` marks as used: the granted subset of an any-of set, or
 // (nothing granted) the whole set, which then exceeds the grant and is reported.
 inline constexpr uint32_t cap_used_bits(uint32_t bits, uint32_t granted) noexcept { return (bits & granted) != 0 ? (bits & granted) : bits; }
@@ -1589,11 +1672,23 @@ inline constexpr bool cap_op_wide(uint32_t op_id) noexcept {
     return o != nullptr && o->sig.size() > abi::kCapArgsCore;
 }
 
-// A region argument kind ('R' 'W' 'Q' 'P' 'I' 'O'; 'X' only when it names a region) and whether the host writes it.
+// A region argument kind ('R' 'W' 'Q' 'P' 'I' 'O' 'r' 'w'; 'X' only when it names a region) and whether the host writes it.
 inline constexpr bool cap_kind_region(char kind) noexcept {
-    return kind == 'R' || kind == 'W' || kind == 'Q' || kind == 'P' || kind == 'I' || kind == 'O';
+    return kind == 'R' || kind == 'W' || kind == 'Q' || kind == 'P' || kind == 'I' || kind == 'O' || kind == 'r' || kind == 'w';
 }
-inline constexpr bool cap_kind_written(char kind) noexcept { return kind == 'W' || kind == 'Q' || kind == 'P' || kind == 'O'; }
+inline constexpr bool cap_kind_read(char kind) noexcept { return kind == 'R' || kind == 'I' || kind == 'r'; }
+inline constexpr bool cap_kind_written(char kind) noexcept { return kind == 'W' || kind == 'Q' || kind == 'P' || kind == 'O' || kind == 'w'; }
+static_assert([] {  // every length / offset argument cap_extent() names is a u64 operand
+    for (const CapOpInfo& o : kCapOps) {
+        for (size_t k = 0; k < o.sig.size(); ++k) {
+            if (!cap_kind_region(o.sig[k]) || o.sig[k] == 'I' || o.sig[k] == 'O') continue;
+            const CapExtent e = cap_extent(o.id, o.sig, k);
+            if (e.fixed == 0 && (e.len < 0 || size_t(e.len) >= o.sig.size() || o.sig[size_t(e.len)] != 'u')) return false;
+            if (e.off >= 0 && (size_t(e.off) >= o.sig.size() || o.sig[size_t(e.off)] != 'u')) return false;
+        }
+    }
+    return true;
+}());
 
 // ---- Phase 4.4B: deterministic multi-core parallel dispatch (PHASE_4_4_SPEC section 6) ----------------------------------
 // cap.parallel_for(worker, count, threads, In, Out, extra) runs `worker(b_k, e_k, In, Out, extra)` on T threads and returns
@@ -1663,7 +1758,7 @@ inline constexpr const char* cap_op_name(uint32_t op_id) noexcept {
 
 // @cap.grant(...) tokens, in bit order.
 inline constexpr std::string_view kCapTokens[kCapTokenCount] = {"stdio", "fs_read", "fs_write", "clock", "args", "watchdog",
-                                                                "env",   "alloc",   "net",      "parallel", "ffi"};
+                                                                "env",   "alloc",   "net",      "parallel", "ffi",  "random",   "tty"};
 
 // "none" or the granted tokens joined by ", " (bit order).
 inline std::string cap_mask_text(uint32_t caps) {

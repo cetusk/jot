@@ -6,7 +6,7 @@ linker. It optimizes scalar, floating-point and AVX2 code, compiles itself to a 
 emits, its own included (`JOT-S1-CERT/1`, docs/PHASE_S5_SPEC.md §1).
 
 ```
-jotc <input.jots> <output> [pe-exe|elf-exe|dll|elf-so] [--diag]
+jotc <input.jots> <output> [pe-exe|elf-exe|dll|elf-so] [--max-io-ops <N>] [--max-io-mb <M>] [--max-alloc-mb <M>] [--diag]
 jotc <input.jots> --verify [--diag]
 jotc <input.jots> --verify --only <name> [--diag]
 
@@ -18,6 +18,12 @@ Without a format the end of the output name decides, in any case: `.exe` is `pe-
 everything else is `elf-exe`. Every format can be emitted on both systems, and the bytes do not depend on the system. Exit 0
 prints `BUILT <output> (<bytes> B)`. The usage line of `jotc` itself still lists the two executable formats only, because the
 Phase S3 tests pin its text.
+
+**Quotas (Phase 4.7A).** `--max-io-ops <N>` (16,777,216), `--max-io-mb <M>` (256) and `--max-alloc-mb <M>` (512) are the quotas of
+`jot build` for a `pe-exe` / `elf-exe`: capability operations, MiB of I/O and MiB of `cap.arena_*`, 0 for no limit. They stand anywhere
+behind the output, each at most once, with a decimal value of 1 to 18 digits (MiB: at most 1048576). Anything else is a usage
+error, and with a library or `--verify` they are `ERROR 1`. The main program takes them out of the arguments (`quota_id`,
+`quota_put`, words `QTA + 1..3`), `plan_rodata` writes them to `ExeConst` (word 39 of the read-only block for the arenas).
 
 `--verify` as the second of exactly two arguments compiles and certifies without writing a file:
 
@@ -343,17 +349,24 @@ certifier, the register allocator and the cost model see nothing new, and the re
   * `env_get`: `env`. `arena_*`: `alloc`. `net_*`: `net`. `ffi_call`: `ffi`. `parallel_for`: `parallel`.
   * `fs_open`, `fs_seek`, `fs_close`: `fs_read` or `fs_write`. `fs_open` also checks the mode at run time against `ExeConst`.
   * `fs_fd_read`, `fs_stat`, `fs_readdir`: `fs_read`. `fs_fd_write`, `fs_mkdir`, `fs_remove`: `fs_write`.
+* The fifteen operations of docs/PHASE_4_7_SPEC.md (Phase 4.7A) are recipes 39–53, with the grants `random` (2048) and `tty` (4096):
+  * `random_bytes`: `random`. `tty_mode`, `tty_read_key`, `tty_size`: `tty`. `clock_wall_ns`: `clock`. `stdio_write_at`: `stdio`.
+  * `fs_sync`, `fs_rename`, `fs_truncate`, `fs_fd_write_at`: `fs_write`. `fs_fd_read_at`: `fs_read`. `net_send_at`, `net_recv_at`,
+    `net_poll`, `net_resolve`: `net`.
+  * The dispatchers check a slice `(offset, length)`, the 16 bytes per socket and 8 per event of `net_poll` and the 8 per address of
+    `net_resolve` to the byte. `local_arg` applies the same rule to constants for a `local.buf`.
+  * `START_EXT_*` puts a terminal that `tty_mode` switched back behind the call of the entry (`tty_restore` in the generator).
 * Lowering is the same `mov rdx, r12; mov ecx, op; call __jot_cap_gate` as for 1–8, with arguments 0–3 at `KernelCtx + 80..104`.
   Arguments 4 and 5 (`net_udp_send_to`, `net_udp_recv_from`, `ffi_call`, `parallel_for`) go to `KernelCtxExt + 360 / 368`, stored
   right in front of the gate (control node 45, `e_xarg`).
-* A unit that uses any operation 9–38 gets the extended runtime. Pass 2 marks those operations in `EXTW`; it scans the `@wave` and
+* A unit that uses any operation 9–53 gets the extended runtime. Pass 2 marks those operations in `EXTW`; it scans the `@wave` and
   `@fn` lines itself, because `begin_text` runs before pass 3. The extended runtime is `START_EXT_*` and `DISPATCH_EXT_*`:
   * the 384-byte `KernelCtxExt`, with `CapRuntimeState` and `ExtState` behind it;
-  * on Windows, a `.data` of 241,152 bytes, and the 30 imports of `PE_IMPORTS_EXT`
+  * on Windows, a `.data` of 242,496 bytes, and the 30 imports of `PE_IMPORTS_EXT`
     (`kWinImportsPar` and, Phase 4.5B, the persistent pool's `CreateEventA`, `SetEvent`, `WaitForSingleObject`);
-  * on Linux, a `.bss` of 110,080 bytes;
+  * on Linux, a `.bss` of 111,424 bytes;
   * Phase 4.5B: the persistent worker pool of Stage 0 (`ExeConfig::persistent_pool`, now set in `stage1_ext_config`): the
-    256-byte `PoolState` behind `ExtState` (64-aligned: 240,896 on Windows, 109,824 on Linux), workers that park on kernel32
+    256-byte `PoolState` behind `ExtState` (64-aligned: 242,240 on Windows, 111,168 on Linux), workers that park on kernel32
     events / a futex between `cap.parallel_for` calls instead of being created for each, in `DISPATCH_EXT_*`.
 
   The image of any other unit stays the same byte for byte.
@@ -471,9 +484,10 @@ refuses every other one with error 6.
 | 88640, 88704 | `ENM` of the 64 `@type`s; `WIT`: the `proof.bounds` witnesses in scope (number, then up to 128) |
 | 3420–3425 | Phase 4.4 / 4.6B image layout: size of `.data` / `.bss`, size of the import directory, RVA of the base relocations, size of the IAT, RVA of the IAT (`elf-exe`: offset of the dynamic section), size of `.data` in file units |
 | 61465 | Certifier: bit 0 the function writes `r12` with something other than its context register, bit 1 it calls |
-| 120799, 120800, 120832 | Phase 4.4: `EXTW` the operations 9–38 the unit uses (bit per recipe); `PSC` the region operands of the operation being read (index, then type at + 8); `PARW` the number of workers, then 3 words each: function, `In` bytes, `Out` bytes |
+| 120799, 120800, 120832 | Phase 4.4: `EXTW` the operations 9–53 the unit uses (bit per recipe); `PSC` the region operands of the operation being read (index, then type at + 8); `PARW` the number of workers, then 3 words each: function, `In` bytes, `Out` bytes |
 | 121088, 121121 | `GAT`: one bit per function that reaches the gate (itself or through its callees); offset of `kParallelTable` in `.rodata` |
 | 121122, 121124, 121125, 121128 | Phase 4.6R, `cap.*` buffers in `local.buf` areas: `LUS` the unit has a `local.buf`, `LXB` a constant length is too long, `LWN` the stack window, `LBB` bytes of the `local.buf`s of the current function (4) |
+| 121132 | Phase 4.7A: `QTA`, words 1–3: the quotas of the command line in operations / bytes, 0 not given, `2^64 - 1` unlimited |
 | 96000–96063 | Phase 4.5B, the `@fn` inliner (`prepare` wipes 96000–104447): 96000–96002 pending expansion (callee, epoch, result symbol + 1), 96003 expansions, 96004/96005 undo log length / logging on, 96006/96007 expansions and statements of the caller, 96008–96018 the `@fn` pass 2 is reading (function, statements, flags, returns, start + 1, start of the last statement, returned symbol + 1, structural parameters, `proof.stack_bound`s, `bit.and` values), 96020 arguments, 96028–96031 `--only`: length + 1 of the name, spelling, span and result of the match, 96032 `bit.and` values (32) |
 | 96064, 96256 | Undo log of the names a replay binds (96 pairs: symbol, old binding); one row of 4 words per function (0: the `@wave`): `text \| length << 20 \| eligible << 32 \| loop << 33 \| void << 34 \| never << 35 \| structural << 40 \| emitted statements << 48`, `returned symbol + 1 \| statements << 16`, the symbols of parameters 0–3 and 4–7 (16 bits each) |
 | 104448, 104480 | `--only`: the name (32 words); instructions of each span (2048 words, from the certifier) |
@@ -570,7 +584,7 @@ An `elf-exe` is a static PIE: `ET_DYN` at base 0 without interpreter and relocat
 `.rodata` (`PT_DYNAMIC`: `DF_BIND_NOW`, `DF_1_NOW | DF_1_PIE`) are for tools only. The one absolute address, the slot of the gate, is
 written by `_start`: it fills a copy of the page of the slot, makes it read-execute and moves it over the page (`mremap`), so no
 page is ever writable and executable. The dispatcher and the slot are at constant distances from `START_*`, and grant bits
-in the read-only block (`& 2015`) say whether there is a gate. A `pe-exe` has its import address table in `.rdata` (data directory 12: the loader
+in the read-only block (`& 8159`) say whether there is a gate. A `pe-exe` has its import address table in `.rdata` (data directory 12: the loader
 makes it read-only once it is bound), nothing of `.data` in the file, and `NO_SEH`.
 
 A `*_FIX` row is `position | symbol << 16 | offset << 32`; the symbols are 0 read-only block, 1 data, 2 import address table,
@@ -636,8 +650,8 @@ The bitmaps and the table of functions cover the first 512 KiB of code, and code
 
 **Capabilities** (`cap.gate_verify`; `cert_gate`, `cert_call`). A unit without capabilities has no gate and no call of one. Otherwise the
 24 bytes of `__jot_cap_gate`, its slot still 0, are the first span behind the runtime, where Suite 34 expects it, and not
-the last one as in the code of Stage 0. A call of the gate follows `mov ecx, 1..38` with an operation whose capability
-is granted (`CAP_NEED16`) directly, and no branch reaches the call; an operation 9–38 also has to be one the front end recorded in `EXTW`, so the
+the last one as in the code of Stage 0. A call of the gate follows `mov ecx, 1..53` with an operation whose capability
+is granted (`CAP_NEED16`) directly, and no branch reaches the call; an operation 9–53 also has to be one the front end recorded in `EXTW`, so the
 image has the extended dispatcher. The code puts `r12` into `rdx` in front of it, and the dispatcher refuses any other context. In an executable every direct call follows `mov r10, r12`, and a function that
 calls (the gate or another function) writes `r12` only with its context register: `mov r12, r9` in the entry, `mov r12, r10` in an `@fn`.
 A leaf may use `r12` for values. `cap.parallel_for` (Phase 4.4): every function in `kParallelTable` is a function of the unit,

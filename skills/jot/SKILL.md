@@ -108,9 +108,15 @@ Top-level directives appear in canonical order: `@import` → `@module` → `@un
 - **Cross-function `@fn` inlining (Stage 0 & Stage 1)**:
   - Leaf pure `@fn` helpers (`<= 24` statements, `<= 8` scalar/region args, single exit, no `cap.*`/`local.buf`/`wave.while`/`wave.switch`/SIMD args/parallel worker) inline automatically at `call.direct` sites up to 32 sites and 512 caller statements (including materialized integer literals) while preserving all `FunctionSpan` definitions for TCB verification.
 - **Capabilities & hard real-time (`@cap.grant(...)`)**:
-  - Grants: `none`, `stdio`, `fs_read`, `fs_write`, `clock`, `args`, `watchdog`, `env`, `alloc`, `net`, `parallel`, `ffi`.
+  - Grants: `none`, `stdio`, `fs_read`, `fs_write`, `clock`, `args`, `watchdog`, `env`, `alloc`, `net`, `parallel`, `ffi`, `random`, `tty`.
+  - Every `cap.*` operation returns a `u64`; failure is `18446744073709551615` (`2^64 - 1`).
+  - Offset slices `cap.stdio_write_at(Buf, %off, %len)`, `fs_fd_read_at(%fd, Buf, %off, %cap)`, `fs_fd_write_at(%fd, Buf, %off, %len)`, `net_send_at(%sock, Buf, %off, %len)`, `net_recv_at(%sock, Buf, %off, %cap, %timeout_ms)` work on the bytes `[off, off + len)` of `Buf` without a copy. The verifier needs `off + len <= |Buf|` for constants and loop counters; any other run-time offset or length needs `Buf` sized by a capacity parameter (`region_mut<u8, Cap>`), where the gate checks it.
+  - `random`: `cap.random_bytes(Out, %len)` (operating-system CSPRNG). `clock`: `cap.clock_wall_ns()` (Unix epoch, not monotonic). `fs_write`: `cap.fs_sync(%fd)`, `cap.fs_truncate(%fd, %new_len)`, `cap.fs_rename(Old, %old_len, New, %new_len)` (atomic replace: write a temporary file, `fs_sync`, `fs_close`, `fs_rename`).
+  - `net`: `cap.net_poll(Socks, %count, Events, %timeout_ms)` with at most 64 `(handle, mask)` pairs of `u64` in `Socks` and one `u64` per socket in `Events` (1 read, 2 write, 4 error, 8 hang-up); `cap.net_resolve(Host, %host_len, OutIps, %max_ips)` (IPv4 as host-order `u64`; loopback-only policies resolve `localhost` and `127.0.0.1` only).
+  - `tty`: `cap.tty_mode(1)` raw keys and VT output, `cap.tty_mode(0)` restore (also done at exit; both return 0 when stdin is no terminal), `cap.tty_read_key(%timeout_ms)` one byte or `2^64 - 2` on timeout, `cap.tty_size(Out)` columns and rows (80 x 24 without a terminal).
+  - Standalone programs stop at 16,777,216 capability operations, 256 MiB of I/O and 512 MiB of arenas; `jot build` and `jotc` take `--max-io-ops <N>`, `--max-io-mb <M>`, `--max-alloc-mb <M>` (`0` = unlimited).
   - `proof.zero_alloc()` permits only `none`, `clock`, `watchdog`.
-  - `proof.wcet_cycles(N)` rejects unbounded loops and blocking ops (`cap.sleep_ns`, I/O, `net`, `parallel`).
+  - `proof.wcet_cycles(N)` rejects unbounded loops and blocking ops (`cap.sleep_ns`, I/O, `net`, `parallel`, `random`, `tty`, `cap.clock_wall_ns`); only `cap.clock_ns` is bounded.
   - `cap.parallel_for(worker, count, threads, In, Out, extra)` uses a persistent worker pool on host & standalone PE/ELF; workers have signature `(begin:u64, end:u64, In:region<T,N>, Out:region_mut<U,M>, extra:u64) -> u64` and are statically checked against out-of-slice writes (`parallel.race_write`).
 - **GPU PTX units (`@silicon[nvidia.ptx_sm75]`)**:
   - Must be `@cap.grant(none)`, specify `gpu.block(bx, by, bz)` and `gpu.grid(...)` in `@topology`, declare shared tiles via `gpu.shared(Name, T, Count)`, keep `gpu.barrier()` CTA-uniform, and keep shared accesses 1-way bank-conflict-free (`gpu.max_regs(R)` in `@silicon`).

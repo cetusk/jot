@@ -1130,7 +1130,7 @@ inline std::optional<uint32_t> parse_cap_grant(std::string_view hdr, Bad&& bad) 
         const auto it = std::find(std::begin(kCapTokens), std::end(kCapTokens), std::string_view(t));
         if (it == std::end(kCapTokens)) {
             bad("ir.cap_unknown", std::format("unknown capability '{}' (none, stdio, fs_read, fs_write, clock, args, watchdog, env, alloc, "
-                                              "net, parallel, ffi)", t));
+                                              "net, parallel, ffi, random, tty)", t));
             ok = false;
             continue;
         }

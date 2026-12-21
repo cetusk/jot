@@ -2016,7 +2016,7 @@ void print_usage(FILE* f) {
     jot_io::println(f, "               [--max-parallel-threads <1..32>] [--ffi SLOT=add_u64|fnv1a64|fill_u8...]   (Phase 4.4 host policy; 0 = unlimited)");
     jot_io::println(f, "           verify + W^X load + execute under the host CapPolicy sandbox and a SupervisoryWatchdog");
     jot_io::println(f, "       jot build <file.jots> --format <coff|dll|elf-obj|elf-so|pe-exe|elf-exe> [--arch x86_64|arm64] -o <out> [--emit-c-header <h>] [--emit-rs <rs>] [--json]");
-    jot_io::println(f, "               pe-exe / elf-exe: [--max-io-mb <MB> (256)] [--max-io-ops <N> (65536)] [--max-alloc-mb <MB> (512)]   (0 = unlimited)");
+    jot_io::println(f, "               pe-exe / elf-exe: [--max-io-mb <MB> (256)] [--max-io-ops <N> (16777216)] [--max-alloc-mb <MB> (512)]   (0 = unlimited)");
     jot_io::println(f, "               [--sandbox <root>] [--net-loopback-only] [--env-allow <A,B,..>] [--max-parallel-threads <1..32>]   built into the program");
     jot_io::println(f, "           standalone AOT artifact of a verified pure unit (zero external assembler / linker) + C23 / Rust FFI bindings;");
     jot_io::println(f, "           pe-exe / elf-exe: standalone console program (x86-64; @cap.grant units allowed, no CRT / libc, no FFI headers);");
@@ -3556,7 +3556,7 @@ int cmd_run(const std::vector<std::string>& args, bool json, const CacheOptions&
     }
     const auto allowed = parse_allow_csv(allow_csv);
     if (!allowed || (allow_given && allow_csv.empty())) {
-        jot_io::println(stderr, "jot run: --allow '{}': {} (expected 'none' or distinct tokens of stdio, fs_read, fs_write, clock, args, watchdog, env, alloc, net, parallel, ffi)",
+        jot_io::println(stderr, "jot run: --allow '{}': {} (expected 'none' or distinct tokens of stdio, fs_read, fs_write, clock, args, watchdog, env, alloc, net, parallel, ffi, random, tty)",
                         allow_csv, allowed ? std::string("empty capability list") : allowed.error());
         return 1;
     }
@@ -4565,7 +4565,7 @@ bool bench_phase_s3(const std::filesystem::path& examples, const std::function<v
                 d.b.resize((d.b.size() + 7) / 8 * 8, 0xCC);
                 const ConstTable* t = runtime_ok ? (*tables)->find(os == aot::exe::Os::Windows ? "DISPATCH_WIN" : "DISPATCH_LINUX") : nullptr;
                 runtime_ok = t != nullptr && std::ranges::equal(std::span((*tables)->bytes).subspan(t->offset, t->size), d.b);
-                // Phase 4.4B: the extended dispatcher (every operation 9..38), padded with int3 to a 64-byte line
+                // Phase 4.4B: the extended dispatcher (every operation 9..53), padded with int3 to a 64-byte line
                 aot::exe::Asm x;
                 aot::exe::emit_dispatch(x, os, aot::exe::stage1_ext_config());
                 runtime_ok = runtime_ok && x.resolve();

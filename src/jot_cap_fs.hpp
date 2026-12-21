@@ -4,7 +4,7 @@
 // directory or planting a link. Here nothing is ever opened by a path that another process could change under us:
 //
 //   Linux    openat() one component at a time from an O_PATH descriptor of the root, every step O_NOFOLLOW; the operation
-//            itself (openat, mkdirat, unlinkat, fstatat, fchmod) works on the parent's or the file's own descriptor.
+//            itself (openat, mkdirat, unlinkat, renameat, fstatat, fchmod) works on the parent's or the file's own descriptor.
 //   Windows  every directory from the root to the parent is held open without FILE_SHARE_DELETE, so none of them can be
 //            renamed, deleted or replaced while the operation runs; each is opened as itself (FILE_FLAG_OPEN_REPARSE_POINT)
 //            and refused if it is a junction or a link, and so is the file. Its final path must still lie below the root's.
@@ -265,6 +265,40 @@ public:
         if (::fstatat(parent_.get(), comps_.back().c_str(), &st, AT_SYMLINK_NOFOLLOW) != 0) return "cap.io_error";
         if (S_ISLNK(st.st_mode)) return "cap.sandbox_denied";
         return ::unlinkat(parent_.get(), comps_.back().c_str(), S_ISDIR(st.st_mode) ? AT_REMOVEDIR : 0) == 0 ? nullptr : "cap.io_error";
+#endif
+    }
+
+    // cap.fs_rename: moves this entry to `to`, atomically replacing an existing file (never a directory, on no system). Both
+    // paths obey every rule of the class; a symbolic link or reparse point is refused as source and as target.
+    const char* rename_to(SandboxFs& to) {
+        if (const char* e = walk()) return e;
+        if (const char* e = to.walk()) return e;
+#ifdef _WIN32
+        // Every directory above both names is held, so neither path can lead elsewhere when MoveFileExW resolves it.
+        {
+            auto f = open_checked(path_, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, OPEN_EXISTING,
+                                  FILE_FLAG_BACKUP_SEMANTICS);
+            if (!f) return f.error();
+        }
+        if (GetFileAttributesW(to.path_.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            auto f = to.open_checked(to.path_, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, OPEN_EXISTING,
+                                     FILE_FLAG_BACKUP_SEMANTICS);
+            if (!f) return f.error();
+        } else if (GetLastError() != ERROR_FILE_NOT_FOUND) {
+            return "cap.io_error";
+        }
+        return MoveFileExW(path_.c_str(), to.path_.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) ? nullptr : "cap.io_error";
+#else
+        struct stat st{};
+        if (::fstatat(parent_.get(), comps_.back().c_str(), &st, AT_SYMLINK_NOFOLLOW) != 0) return "cap.io_error";
+        if (S_ISLNK(st.st_mode)) return "cap.sandbox_denied";
+        if (::fstatat(to.parent_.get(), to.comps_.back().c_str(), &st, AT_SYMLINK_NOFOLLOW) == 0) {
+            if (S_ISLNK(st.st_mode)) return "cap.sandbox_denied";
+            if (S_ISDIR(st.st_mode)) return "cap.io_error";
+        } else if (errno != ENOENT) {
+            return "cap.io_error";
+        }
+        return ::renameat(parent_.get(), comps_.back().c_str(), to.parent_.get(), to.comps_.back().c_str()) == 0 ? nullptr : "cap.io_error";
 #endif
     }
 

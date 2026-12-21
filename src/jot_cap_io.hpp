@@ -6,7 +6,7 @@
 //   caller (verified, 16B-aligned spill frame)        __jot_cap_gate (24 canonical bytes, final span)
 //     mov [ctx + 80 + 8*i], a_i   (cap_args[0..3])      sub  rsp, 40               ; Win64 home space
 //     mov rdx, ctx                                      call qword ptr [rip + 6]   ; -> sealed RO slot
-//     mov ecx, <CapOpId 1..8>     (B9 imm32)            add  rsp, 40
+//     mov ecx, <CapOpId 1..53>    (B9 imm32)            add  rsp, 40
 //     call __jot_cap_gate         (E8 rel32)            ret ; nop ; <8-byte slot = cap_dispatch_entry_addr()>
 //
 // The TCB proves every call site statically (op id granted, rsp aligned); the loader fills the slot with
@@ -20,11 +20,12 @@
 // jot_cap_dispatch_impl re-checks everything at run time (defense in depth):
 //   1. ctx is this thread's live supervised KernelCtx, ctx->cap_ctx its CapContext, and the region bounds in
 //      the (unit-writable) KernelCtx still equal the host's own copy               -> cap.bad_context
-//   2. op_id in 1..8 and required_cap_bit(op_id) in effective_caps = granted & allowed -> cap.permission_denied
+//   2. op_id in 1..53 and required_cap_bit(op_id) in effective_caps = granted & allowed -> cap.permission_denied
 //   3. io_ops < max_io_ops (else the watchdog, if any, trips QuotaExceeded)         -> cap.quota_exceeded
 //   4. every (ptr, len) lies inside ONE live region argument; output buffers inside a writable one. Phase 4.6R: for a unit
 //      that uses local.buf also inside the verified frames on the stack, [stack_lo, stack_hi): from the rsp of the function
 //      that called the gate up to, not including, the unit's own return address     -> cap.buffer_bounds
+//      Phase 4.7A: a buffer slice (ptr, off, len) of the *_at operations: [ptr, ptr + off + len) lies inside one region
 //   5. io_bytes + len <= max_io_bytes before the transfer                           -> cap.quota_exceeded
 //   6. fs paths: SandboxFs (jot_cap_fs.hpp): no absolute / drive / UNC / '..' / NUL / device names, walked component by
 //      component from the open root, no symbolic links or reparse points; data operations open regular files only
@@ -85,6 +86,7 @@
 #include <vector>
 
 #include "jot_cap_fs.hpp"  // after winsock2.h
+#include "jot_cap_sys.hpp"
 
 #include <immintrin.h>  // Phase 4.4B: _mm_getcsr / _mm_setcsr (a worker runs under the caller's MXCSR)
 
@@ -134,6 +136,7 @@ static_assert(kCapStdio == 1u && kCapFsRead == 2u && kCapFsWrite == 4u && kCapCl
 static_assert(kCapEnv == 64u && kCapAlloc == 128u && kCapNet == 256u && kCapParallel == 512u && kCapFfi == 1024u &&
                   kIoCapsMask == (kKnownCapsMask & ~uint32_t(kCapWatchdog)),
               "PHASE_4_4_SPEC section 1 capability bit assignment");
+static_assert(kCapRandom == 2048u && kCapTty == 4096u && kKnownCapsMask == 8191u, "PHASE_4_7_SPEC section A1 capability bit assignment");
 static_assert(kOpStdioWrite == 1 && kOpStdioRead == 2 && kOpFsRead == 3 && kOpFsWrite == 4 && kOpClockNs == 5 && kOpArgsCopy == 6 &&
                   kOpArgsCount == 7 && kOpFsWriteExec == 8,
               "PHASE_2_4_SPEC / PHASE_S2_SPEC capability operation ids");
@@ -429,6 +432,7 @@ struct CapContext {
     };
     std::unique_ptr<ParallelScratch> parallel_scratch{};
     std::unique_ptr<ParallelPool> parallel_pool{};
+    std::unique_ptr<cap_detail::TtyState> tty{};  // Phase 4.7A: its destructor restores the terminal's mode
 };
 
 namespace cap_detail {
@@ -502,6 +506,13 @@ inline bool regions_intact(const CapContext& c, const abi::KernelCtx& k) noexcep
         if (a.base != b.base || a.bytes != b.bytes || a.writable != b.writable) return false;
     }
     return true;
+}
+
+// Phase 4.7A: the slice [ptr + off, ptr + off + len) of a buffer that starts at ptr (the base pointer verified code stores). The
+// whole of [ptr, ptr + off + len) must lie inside one region, so an offset can neither wrap nor step into a neighbouring
+// region: exactly the off + len <= |region| the verifier proves.
+inline bool slice_in_bounds(const CapContext& c, uint64_t ptr, uint64_t off, uint64_t len, bool write) noexcept {
+    return off <= std::numeric_limits<uint64_t>::max() - len && in_bounds(c, ptr, off + len, write);
 }
 
 inline uint64_t monotonic_ns() noexcept {
@@ -618,6 +629,8 @@ inline uint64_t dispatch(uint32_t op_id, abi::KernelCtx* ctx, uint64_t caller_rs
                         std::memcpy(ptr(a0), P.stdin_data.data() + c.stdin_pos, n);
                         c.stdin_pos += n;
                     } else {
+                        // cap.tty_read_key reads the descriptor itself: nothing may wait in a buffer of stdin
+                        if (c.effective_caps & kCapTty) std::setvbuf(stdin, nullptr, _IONBF, 0);
                         n = std::fread(ptr(a0), 1, size_t(a1), stdin);
                     }
                 }
@@ -770,8 +783,18 @@ inline uint64_t parallel_for(CapContext& c, const std::array<uint64_t, abi::kCap
     }
 }
 
-inline uint64_t dispatch44(CapContext& c, uint32_t op_id, const std::array<uint64_t, abi::kCapArgsMax>& a) noexcept {
-    if (op_id == kOpParallelFor) return parallel_for(c, a);
+inline uint64_t dispatch44(CapContext& c, uint32_t op_id, const std::array<uint64_t, abi::kCapArgsMax>& args) noexcept {
+    if (op_id == kOpParallelFor) return parallel_for(c, args);
+    // Phase 4.7A: a *_at operation is its base operation on the checked slice of the buffer
+    std::array<uint64_t, abi::kCapArgsMax> a = args;
+    if (const uint32_t base = slice_base_op(op_id); base != 0) {
+        const std::string_view sig = cap_op_info(op_id)->sig;
+        const size_t k = sig.find_first_of("rw");
+        if (!slice_in_bounds(c, a[k], a[k + 1], a[k + 2], sig[k] == 'w')) return fail(c, "cap.buffer_bounds");
+        a[k] += a[k + 1];
+        for (size_t i = k + 1; i + 1 < a.size(); ++i) a[i] = a[i + 1];
+        op_id = base;
+    }
     const CapPolicy& P = *c.policy;
     auto ptr = [](uint64_t v) { return reinterpret_cast<uint8_t*>(uintptr_t(v)); };
     auto bytes_ok = [&](uint64_t len) {
@@ -901,6 +924,15 @@ inline uint64_t dispatch44(CapContext& c, uint32_t op_id, const std::array<uint6
             return 0;
         };
         switch (op_id) {
+            case kOpStdioWrite: {  // cap.stdio_write_at: (buf + off, len) -> bytes written
+                if (!in_bounds(c, a[0], a[1], false)) return fail(c, "cap.buffer_bounds");
+                if (!bytes_ok(a[1])) return fail(c, "cap.quota_exceeded");
+                uint64_t w = a[1];
+                if (a[1] != 0 && P.capture_stdio) c.telemetry.stdout_captured.append(reinterpret_cast<const char*>(ptr(a[0])), size_t(a[1]));
+                else if (a[1] != 0) w = std::fwrite(ptr(a[0]), 1, size_t(a[1]), stdout), std::fflush(stdout);
+                c.telemetry.io_bytes += w;
+                return w;
+            }
             case kOpStderrWrite: {  // (buf, len) -> len (fd 2)
                 if (!in_bounds(c, a[0], a[1], false)) return fail(c, "cap.buffer_bounds");
                 if (!bytes_ok(a[1])) return fail(c, "cap.quota_exceeded");
@@ -1348,6 +1380,181 @@ inline uint64_t dispatch44(CapContext& c, uint32_t op_id, const std::array<uint6
                     c.telemetry.io_bytes += uint64_t(r);
                     return uint64_t(r);
                 }
+            }
+            // ---- Phase 4.7A ----------------------------------------------------------------------------------------------
+            case kOpRandomBytes: {  // (out, len) -> len
+                if (!in_bounds(c, a[0], a[1], true)) return fail(c, "cap.buffer_bounds");
+                if (!bytes_ok(a[1])) return fail(c, "cap.quota_exceeded");
+                if (!os_random(ptr(a[0]), a[1])) return fail(c, "cap.io_error");
+                c.telemetry.io_bytes += a[1];
+                return a[1];
+            }
+            case kOpClockWallNs: {  // () -> nanoseconds since 1970-01-01 UTC
+                const auto t = wall_ns();
+                return t ? *t : fail(c, "cap.io_error");
+            }
+            case kOpFsSync: {  // (fd) -> 0
+                CapResources::File* f = file(a[0]);
+                if (!f || !(f->flags & kFsOpenWrite)) return fail(c, "cap.bad_handle");
+#ifdef _WIN32
+                return FlushFileBuffers(f->h) ? 0 : fail(c, "cap.io_error");
+#else
+                int r = 0;
+                while ((r = ::fsync(f->h)) != 0 && errno == EINTR) {}
+                return r == 0 ? 0 : fail(c, "cap.io_error");
+#endif
+            }
+            case kOpFsRename: {  // (old, old_len, new, new_len) -> 0
+                auto from = path_arg(a[0], a[1]);
+                if (!from) return fail(c, from.error());
+                auto to = path_arg(a[2], a[3]);
+                if (!to) return fail(c, to.error());
+                const char* e = from->rename_to(*to);
+                return e ? fail(c, e) : 0;
+            }
+            case kOpFsTruncate: {  // (fd, new_len) -> 0; bytes added are zero and charged; the position is at most new_len afterwards
+                CapResources::File* f = file(a[0]);
+                if (!f || !(f->flags & kFsOpenWrite)) return fail(c, "cap.bad_handle");
+                if (a[1] > uint64_t(INT64_MAX)) return fail(c, "cap.bad_seek");
+#ifdef _WIN32
+                LARGE_INTEGER zero{}, pos{}, size{}, to{};
+                to.QuadPart = int64_t(a[1]);
+                if (!SetFilePointerEx(f->h, zero, &pos, FILE_CURRENT) || !GetFileSizeEx(f->h, &size)) return fail(c, "cap.io_error");
+                const uint64_t now = uint64_t(size.QuadPart);
+#else
+                const off_t pos = ::lseek(f->h, 0, SEEK_CUR);
+                struct stat sb{};
+                if (pos < 0 || ::fstat(f->h, &sb) != 0) return fail(c, "cap.io_error");
+                const uint64_t now = uint64_t(sb.st_size);
+#endif
+                const uint64_t growth = a[1] > now ? a[1] - now : 0;
+                if (!bytes_ok(growth)) return fail(c, "cap.quota_exceeded");
+#ifdef _WIN32
+                const bool moved = SetFilePointerEx(f->h, to, nullptr, FILE_BEGIN) != 0, cut = moved && SetEndOfFile(f->h) != 0;
+                if (!cut || pos.QuadPart < to.QuadPart) {
+                    if (!SetFilePointerEx(f->h, pos, nullptr, FILE_BEGIN)) return fail(c, "cap.io_error");
+                }
+                if (!cut) return fail(c, "cap.io_error");
+#else
+                int r = 0;
+                while ((r = ::ftruncate(f->h, off_t(a[1]))) != 0 && errno == EINTR) {}
+                if (r != 0 || (pos > off_t(a[1]) && ::lseek(f->h, off_t(a[1]), SEEK_SET) < 0)) return fail(c, "cap.io_error");
+#endif
+                c.telemetry.io_bytes += growth;
+                return 0;
+            }
+            case kOpNetPoll: {  // (socks: {handle, events}[count], count, events_out: u64[count], timeout_ms) -> sockets with an event
+                const uint64_t n = a[1];
+                if (n > (kCapFailure >> 4) || !in_bounds(c, a[0], n * 16, false) || !in_bounds(c, a[2], n * 8, true)) return fail(c, "cap.buffer_bounds");
+                if (n > kNetPollMax) return fail(c, "cap.poll_count");
+                if (n == 0) return 0;
+#ifdef _WIN32
+                std::array<WSAPOLLFD, kNetPollMax> pf{};
+#else
+                std::array<pollfd, kNetPollMax> pf{};
+#endif
+                std::array<uint64_t, kNetPollMax> want{}, got{};
+                for (uint64_t i = 0; i < n; ++i) {
+                    uint64_t row[2];
+                    std::memcpy(row, ptr(a[0] + 16 * i), 16);
+                    const CapResources::Sock* k = sock(row[0], 0);
+                    if (!k) return fail(c, "cap.bad_handle");
+                    if ((row[1] & ~(kNetPollRead | kNetPollWrite)) != 0) return fail(c, "cap.bad_flags");
+                    want[size_t(i)] = row[1];
+                    pf[size_t(i)].fd = k->s;
+                    pf[size_t(i)].events = short(((row[1] & kNetPollRead) ? POLLIN : 0) | ((row[1] & kNetPollWrite) ? POLLOUT : 0));
+                }
+                const Deadline until = deadline_in(a[3]);
+                uint64_t ready = 0;
+                for (;;) {
+                    if (tripped()) return fail(c, "cap.watchdog_tripped");
+                    const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(until - std::chrono::steady_clock::now()).count();
+                    const int slice = int(std::clamp<int64_t>(left, 0, 5));
+#ifdef _WIN32
+                    const int r = WSAPoll(pf.data(), ULONG(n), slice);
+#else
+                    const int r = ::poll(pf.data(), nfds_t(n), slice);
+                    if (r < 0 && errno == EINTR) continue;
+#endif
+                    if (r < 0) return fail(c, "cap.io_error");
+                    for (uint64_t i = 0; r > 0 && i < n; ++i) {
+                        const int ev = pf[size_t(i)].revents;
+                        // a peer that hung up: a read returns at once (the end of the stream), so it counts as readable
+                        const bool hup = (ev & POLLHUP) != 0;
+                        got[size_t(i)] = (((ev & POLLIN) != 0 || hup) ? want[size_t(i)] & kNetPollRead : 0) | ((ev & POLLOUT) ? kNetPollWrite : 0) |
+                                         ((ev & (POLLERR | POLLNVAL)) ? kNetPollErr : 0) | (hup ? kNetPollHup : 0);
+                        ready += got[size_t(i)] != 0;
+                    }
+                    if (ready != 0 || left <= 0) break;
+                }
+                std::memcpy(ptr(a[2]), got.data(), size_t(n) * 8);
+                return ready;
+            }
+            case kOpNetResolve: {  // (host, host_len, ips: u64[max], max) -> addresses stored (0: the name does not exist or has none)
+                if (!in_bounds(c, a[0], a[1], false) || a[3] > (kCapFailure >> 3) || !in_bounds(c, a[2], a[3] * 8, true)) {
+                    return fail(c, "cap.buffer_bounds");
+                }
+                if (a[1] == 0 || a[1] > kNetResolveHostMax) return fail(c, "cap.bad_host");
+                const std::string host(reinterpret_cast<const char*>(ptr(a[0])), size_t(a[1]));
+                std::vector<uint32_t> ips;
+                if (host == "localhost" || host == "127.0.0.1") {
+                    ips.push_back(uint32_t(kIpLoopback));
+                } else if (P.net_loopback_only) {
+                    return fail(c, "cap.sandbox_denied");
+                } else if (const auto ip = parse_ipv4(host)) {
+                    ips.push_back(*ip);
+                } else if (!host_name_ok(host)) {
+                    return fail(c, "cap.bad_host");
+                } else {
+                    if (tripped()) return fail(c, "cap.watchdog_tripped");
+#ifdef _WIN32
+                    if (!wsa_ready()) return fail(c, "cap.io_error");
+#endif
+                    auto found = lookup_ipv4(host);
+                    if (tripped()) return fail(c, "cap.watchdog_tripped");
+                    if (!found) return fail(c, "cap.io_error");
+                    ips = std::move(*found);
+                }
+                const uint64_t n = std::min<uint64_t>(ips.size(), a[3]);
+                for (uint64_t i = 0; i < n; ++i) {
+                    const uint64_t ip = ips[size_t(i)];
+                    std::memcpy(ptr(a[2] + 8 * i), &ip, 8);
+                }
+                return n;
+            }
+            case kOpTtyMode: {  // (1 raw / 0 restore) -> 1 the terminal was switched, 0 no terminal (or nothing to restore)
+                if (a[0] > 1) return fail(c, "cap.bad_flags");
+                if (P.capture_stdio) return 0;
+                if (!c.tty) c.tty = std::make_unique<TtyState>();
+                const int r = a[0] != 0 ? c.tty->raw() : c.tty->restore();
+                return r < 0 ? fail(c, "cap.io_error") : uint64_t(r);
+            }
+            case kOpTtyReadKey: {  // (timeout_ms) -> byte | UINT64_MAX - 1 timeout
+                if (!bytes_ok(1)) return fail(c, "cap.quota_exceeded");
+                int b = TtyState::kEnd;
+                if (P.capture_stdio) {
+                    if (c.stdin_pos < P.stdin_data.size()) b = uint8_t(P.stdin_data[c.stdin_pos++]);
+                } else {
+                    if (!c.tty) c.tty = std::make_unique<TtyState>();
+                    const Deadline until = deadline_in(a[0]);
+                    for (;;) {
+                        if (tripped()) return fail(c, "cap.watchdog_tripped");
+                        const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(until - std::chrono::steady_clock::now()).count();
+                        b = c.tty->key(int(std::clamp<int64_t>(left, 0, 5)));
+                        if (b != TtyState::kTimeout) break;
+                        if (left <= 0) return kNetTimeout;
+                    }
+                }
+                if (b < 0) return fail(c, "cap.io_error");
+                ++c.telemetry.io_bytes;
+                return uint64_t(b);
+            }
+            case kOpTtySize: {  // (out: {columns, rows}) -> 0
+                if (!in_bounds(c, a[0], 16, true)) return fail(c, "cap.buffer_bounds");
+                uint64_t wh[2] = {80, 24};
+                if (!P.capture_stdio) TtyState::size(wh);
+                std::memcpy(ptr(a[0]), wh, 16);
+                return 0;
             }
             // ---- sealed outbound C-FFI ------------------------------------------------------------------------------------
             case kOpFfiCall: {  // (slot, a0, a1, a2, a3) -> the C function's u64 result

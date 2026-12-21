@@ -128,6 +128,8 @@ inline Digest verifier_build_digest() {
     h.update("p43_p44 local.buf parallel_for(race_write,model-run) wcet(blocking_cap)");
     // Phase 4.6B: entries carry an HMAC trailer; the wave.while exit condition is assumed only where the budget cannot end the loop.
     h.update("p46b cache(hmac-sha256) while-exit(budget)");
+    // Phase 4.7A: capability operations 39..53, the offset-slice kinds r / w and the scaled record lengths of cap_extent().
+    h.update("p47a cap-ops(39..53) cap-extent(r,w,shift)");
     return h.finish();
 }
 

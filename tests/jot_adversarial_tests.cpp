@@ -6444,7 +6444,7 @@ aot::EmitResult image(const Entry& e, F fmt) {
     const auto grants = e.cert.granted_caps;
     const uint64_t ops = ((grants & kCapStdio) ? 6 : 0) | ((grants & kCapFsRead) ? 8 : 0) |
                          ((grants & kCapFsWrite) ? 16 : 0) | ((grants & kCapClock) ? 32 : 0) | ((grants & kCapArgs) ? 64 : 0);
-    check(b.u64(k) == ops && b.u64(k + 8) == grants && b.u64(k + 16) == 65536 && b.u64(k + 24) == 268435456,
+    check(b.u64(k) == ops && b.u64(k + 8) == grants && b.u64(k + 16) == 16777216 && b.u64(k + 24) == 268435456,
           "read-only operation mask and exact standalone quotas");
     check(out.text_bytes >= e.code.size(), "body fits text");
     const size_t body = out.text_bytes - e.code.size(), same = e.code.size() - (in.uses_cap_gate ? 8 : 0);
@@ -7544,7 +7544,7 @@ void image(const fs::path& dir, const ConstPool& pool, std::string_view bytes, b
           !std::memcmp(text.data() + gate, tcb_detail::kCapGateStub, 16) &&
           b.u64(l.text + gate + 16) == l.image_base + l.text_va + start.size(), "S3 sealed 24-byte gate routes to dispatcher");
     user_code(text, gate);
-    check(b.u64(l.ro) == 94 && b.u64(l.ro + 8) == 23 && b.u64(l.ro + 16) == 65536 &&
+    check(b.u64(l.ro) == 94 && b.u64(l.ro + 8) == 23 && b.u64(l.ro + 16) == 16777216 &&
           b.u64(l.ro + 24) == 268435456 && b.u64(l.ro + 32) == 4 && !b.u64(l.ro + 40), "S3 caps, quotas and regions");
     for (size_t i = 0; i < 4; ++i)
         check(b.u64(l.ro + 48 + 16*i) == 8 + 8*i && b.u64(l.ro + 56 + 16*i) == (i ? 1048576u : 4096u),

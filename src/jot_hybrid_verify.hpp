@@ -6934,6 +6934,7 @@ inline void itv_refine(std::span<const XInst> X, size_t first, size_t last, bool
 // following u64 length / capacity; cap.args_copy(idx, Out, cap) pairs Out with cap).
 // Phase 4.4: jot_ir.hpp's kCapOps table; also 'Q' / 'P' (a region_mut of 32 / 16 B the host fills, no length argument) and
 // 'X' (cap.ffi_call: a u64 or any region, checked by the host against the slot's argument policy).
+// Phase 4.7A: 'r' / 'w' a buffer slice (offset and length follow); which arguments bound a buffer: jot_ir.hpp's cap_extent().
 inline std::string_view cap_op_sig(uint32_t op) {
     const CapOpInfo* o = cap_op_info(op);
     return o ? o->sig : std::string_view("?");
@@ -7881,10 +7882,29 @@ private:
                 }
                 continue;
             }
-            const GV b = s.cap_args[k];
-            const uint64_t fixed = cap_fixed_bytes(sig[k]);
-            const GV len = fixed ? GV::C(fixed) : k + 1 < abi::kCapArgsMax ? s.cap_args[k + 1] : GV{};
-            const bool write = sig[k] == 'W' || sig[k] == 'Q' || sig[k] == 'P';
+            GV b = s.cap_args[k];
+            const CapExtent ext = cap_extent(op, sig, k);
+            const uint64_t fixed = ext.fixed;
+            GV len = fixed ? GV::C(fixed) : s.cap_args[size_t(ext.len)];
+            const bool write = cap_kind_written(sig[k]);
+            if (len.k == GV::Const && ext.shift != 0) {  // Phase 4.7A: a count of 8- or 16-byte records
+                if (len.c > (UINT64_MAX >> ext.shift)) {
+                    violation(i, std::format("{}: argument {}: {} records of {} B wrap", name, k, len.c, 1u << ext.shift));
+                    return false;
+                }
+                len.c <<= ext.shift;
+            }
+            if (ext.off >= 0) {  // Phase 4.7A: the slice starts `off` bytes into the buffer
+                const GV off = s.cap_args[size_t(ext.off)];
+                if (off.k != GV::Const) {
+                    b.unk_off = true;
+                } else if (off.c > uint64_t(INT64_MAX) || (!b.unk_off && b.off > INT64_MAX - int64_t(off.c))) {
+                    violation(i, std::format("{}: argument {}: the slice offset {} leaves every region", name, k, off.c));
+                    return false;
+                } else if (!b.unk_off) {
+                    b.off += int64_t(off.c);
+                }
+            }
             if (b.k == GV::Stk && b.region == kLocalRegion) {  // Phase 4.6: a local.buf, whose elements stay unknown
                 if (b.unk_off || len.k != GV::Const || !in_local(i, s, b.off, len.c)) {
                     violation(i, std::format("{}: argument {} is not a constant length inside one local.buf of a live frame", name, k));
@@ -7910,7 +7930,7 @@ private:
                 return false;
             }
             const int pi = M_.param_index(trim(P.size_expr));
-            const bool own_extent = len.k == GV::Unk && pi >= 0 && len.region == pi && P.elem_bytes == 1 && !b.unk_off && b.off == 0;
+            const bool own_extent = len.k == GV::Unk && pi >= 0 && len.region == pi && P.elem_bytes == (1u << ext.shift) && !b.unk_off && b.off == 0;
             if (len.k == GV::Const && !b.unk_off && region_bytes_[r] >= 0) {
                 if (b.off < 0 || uint64_t(b.off) + len.c > uint64_t(region_bytes_[r]) || len.c > uint64_t(region_bytes_[r])) {
                     violation(i, std::format("{}: buffer {}+{} of {} B exceeds {} ({} B at {})", name, P.name, b.off, len.c, P.name, region_bytes_[r],
@@ -11845,6 +11865,7 @@ private:
     std::string stdin_;
     size_t stdin_pos_ = 0;
     std::vector<std::string> args_;
+    uint64_t random_ = 0;  // Phase 4.7A: the position in the deterministic stream behind cap.random_bytes
     std::map<std::string, std::vector<uint8_t>> written_;
     // ---- Phase 4.4 model state: 64-slot fd / arena / socket tables, removed paths ----
     struct ModelFd {
@@ -11941,8 +11962,17 @@ private:
     // runtime). A path is checked like cap.fs_read's; the model network is one loopback host (127.0.0.1 only: listeners,
     // connect / accept pairs, stream inboxes, UDP datagram queues; an empty queue times out), the model FFI table admits
     // slots 0..63 (a deterministic mix of the arguments), env values derive from the name.
-    uint64_t dispatch44(uint32_t op, const std::array<uint64_t, abi::kCapArgsMax>& w, std::array<CapBuf, abi::kCapArgsMax>& b,
+    // Phase 4.7A: a *_at operation is its base operation on the slice [off, off + len) of its buffer; every terminal is absent.
+    uint64_t dispatch44(uint32_t op, std::array<uint64_t, abi::kCapArgsMax> w, std::array<CapBuf, abi::kCapArgsMax>& b,
                         const std::function<uint64_t(const char*)>& fail) {
+        if (const uint32_t base = slice_base_op(op); base != 0) {
+            const std::string_view sig = cap_op_sig(op);
+            const size_t k = sig.find_first_of("rw");
+            if (w[k + 1] > UINT64_MAX - w[k + 2] || !in_bounds(b[k], w[k + 1] + w[k + 2], sig[k] == 'w')) return fail("cap.buffer_bounds");
+            b[k].off += w[k + 1];
+            for (size_t i = k + 1; i + 1 < w.size(); ++i) w[i] = w[i + 1];
+            op = base;
+        }
         auto data = [](const CapBuf& x) { return x.bytes->data() + x.off; };
         auto text = [&](size_t k, uint64_t n) { return std::string(reinterpret_cast<const char*>(data(b[k])), size_t(n)); };
         auto path_of = [&](size_t k, uint64_t n, std::string& out) {
@@ -11968,10 +11998,11 @@ private:
         };
         auto net_addr_ok = [&](uint64_t ip, uint64_t port) { return ip == 0x7F000001u && port <= 65535; };
         switch (op) {
+            case kOpStdioWrite:  // cap.stdio_write_at
             case kOpStderrWrite: {
                 if (!in_bounds(b[0], w[1], false)) return fail("cap.buffer_bounds");
                 if (!bytes_ok(w[1])) return fail("cap.quota_exceeded");
-                if (w[1]) err_out.append(reinterpret_cast<const char*>(data(b[0])), size_t(w[1]));
+                if (w[1]) (op == kOpStdioWrite ? out : err_out).append(reinterpret_cast<const char*>(data(b[0])), size_t(w[1]));
                 io_bytes += w[1];
                 return w[1];
             }
@@ -12265,6 +12296,102 @@ private:
                     h ^= h >> 29;
                 }
                 return h;
+            }
+            // ---- Phase 4.7A ----
+            case kOpRandomBytes: {
+                if (!in_bounds(b[0], w[1], true)) return fail("cap.buffer_bounds");
+                if (!bytes_ok(w[1])) return fail("cap.quota_exceeded");
+                for (uint64_t i = 0; i < w[1]; ++i) {
+                    uint64_t x = file_seed_ + ++random_ * 0x9E3779B97F4A7C15ull;
+                    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ull;
+                    data(b[0])[i] = uint8_t(x >> 56);
+                }
+                io_bytes += w[1];
+                return w[1];
+            }
+            case kOpClockWallNs:
+                clock_ += clock_step_;
+                return 1'700'000'000'000'000'000ull + clock_;
+            case kOpFsSync: {
+                ModelFd* d = fd(w[0]);
+                return d && (d->flags & 2) ? 0 : fail("cap.bad_handle");
+            }
+            case kOpFsRename: {
+                std::string from, to;
+                if (!in_bounds(b[0], w[1], false) || !in_bounds(b[2], w[3], false)) return fail("cap.buffer_bounds");
+                if (!path_of(0, w[1], from) || !path_of(2, w[3], to)) return fail("cap.sandbox_denied");
+                auto f = written_.count(from) ? std::optional(written_[from]) : model_file(from);
+                if (!f) return fail("cap.io_error");
+                if (from == to) return 0;
+                written_[to] = std::move(*f);
+                removed_.erase(to);
+                written_.erase(from);
+                removed_.insert(from);
+                for (ModelFd& d : fds_) {
+                    if (d.used && d.path == from) d.path = to;
+                }
+                return 0;
+            }
+            case kOpFsTruncate: {
+                ModelFd* d = fd(w[0]);
+                if (!d || !(d->flags & 2)) return fail("cap.bad_handle");
+                if (w[1] > uint64_t(INT64_MAX)) return fail("cap.bad_seek");
+                std::vector<uint8_t>& f = written_[d->path];
+                const uint64_t growth = w[1] > f.size() ? w[1] - f.size() : 0;
+                if (!bytes_ok(growth)) return fail("cap.quota_exceeded");
+                if (w[1] > (uint64_t(1) << 24)) return fail("cap.io_error");
+                f.resize(size_t(w[1]), 0);
+                d->pos = std::min(d->pos, w[1]);
+                io_bytes += growth;
+                return 0;
+            }
+            case kOpNetPoll: {
+                if (w[1] > (UINT64_MAX >> 4) || !in_bounds(b[0], w[1] * 16, false) || !in_bounds(b[2], w[1] * 8, true)) return fail("cap.buffer_bounds");
+                if (w[1] > kNetPollMax) return fail("cap.poll_count");
+                std::vector<uint64_t> got;
+                for (uint64_t i = 0; i < w[1]; ++i) {
+                    uint64_t row[2];
+                    std::memcpy(row, data(b[0]) + 16 * i, 16);
+                    if (!sock(row[0])) return fail("cap.bad_handle");
+                    if ((row[1] & ~(kNetPollRead | kNetPollWrite)) != 0) return fail("cap.bad_flags");
+                    const ModelSock& k = socks_[size_t(row[0] - 1)];
+                    uint64_t ev = 0;
+                    if (k.kind == 1) {
+                        ev = k.pending.empty() ? 0 : kNetPollRead;
+                    } else if (k.kind == 3) {
+                        ev = (k.dgrams.empty() ? 0 : kNetPollRead) | kNetPollWrite;
+                    } else {
+                        const ModelStream& me = streams_[size_t(k.stream)];
+                        const bool hup = streams_[size_t(me.peer)].closed;
+                        ev = (!me.inbox.empty() || hup ? kNetPollRead : 0) | kNetPollWrite | (hup ? kNetPollHup : 0);
+                    }
+                    got.push_back(ev & (row[1] | kNetPollHup));
+                }
+                if (!got.empty()) std::memcpy(data(b[2]), got.data(), got.size() * 8);
+                return uint64_t(std::ranges::count_if(got, [](uint64_t ev) { return ev != 0; }));
+            }
+            case kOpNetResolve: {  // the model network knows itself only
+                if (!in_bounds(b[0], w[1], false) || w[3] > (UINT64_MAX >> 3) || !in_bounds(b[2], w[3] * 8, true)) return fail("cap.buffer_bounds");
+                if (w[1] == 0 || w[1] > kNetResolveHostMax) return fail("cap.bad_host");
+                const std::string host = text(0, w[1]);
+                if (host != "localhost" && host != "127.0.0.1") return fail("cap.sandbox_denied");
+                if (w[3] == 0) return 0;
+                const uint64_t ip = 0x7F000001u;
+                std::memcpy(data(b[2]), &ip, 8);
+                return 1;
+            }
+            case kOpTtyMode: return w[0] > 1 ? fail("cap.bad_flags") : 0;
+            case kOpTtyReadKey: {
+                if (!bytes_ok(1)) return fail("cap.quota_exceeded");
+                if (stdin_pos_ >= stdin_.size()) return fail("cap.io_error");
+                ++io_bytes;
+                return uint8_t(stdin_[stdin_pos_++]);
+            }
+            case kOpTtySize: {
+                if (!in_bounds(b[0], 16, true)) return fail("cap.buffer_bounds");
+                const uint64_t wh[2] = {80, 24};
+                std::memcpy(data(b[0]), wh, 16);
+                return 0;
             }
             default: return fail("cap.permission_denied");
         }
@@ -17343,25 +17470,32 @@ private:
                 continue;
             }
             SymRegion* r = region(F, a[k]);
-            const uint64_t fixed = cap_fixed_bytes(sig[k]);
-            SymV len = fixed ? bvs(c64(fixed)) : k + 1 < a.size() ? val(F, a[k + 1]) : SymV{};
+            const CapExtent ext = cap_extent(op, sig, k);
+            const uint64_t fixed = ext.fixed;
+            const SymV len = fixed ? bvs(c64(fixed)) : val(F, a[size_t(ext.len)]);
+            const SymV off = ext.off < 0 ? bvs(c64(0)) : val(F, a[size_t(ext.off)]);
             ++cap_buffers;
-            if (!r || len.k != SymV::Bv) {
+            if (!r || len.k != SymV::Bv || off.k != SymV::Bv) {
                 if (emit_) {
                     reject("tier2.p24_cap_bounds", head, std::format("argument {} is not a region with a tracked u64 length", k));
                 }
                 continue;
             }
-            if ((sig[k] == 'W' || fixed) && !r->mut && emit_) {
+            if (cap_kind_written(sig[k]) && !r->mut && emit_) {
                 reject("tier2.p24_cap_bounds", head, std::format("the host writes {} but it is a read-only region", r->name));
             }
             const uint64_t es = std::max<uint32_t>(r->es, 1);
             const bv::BV bytes = es == 1 ? r->size : S.mul_const(r->size, es);
-            bv::ALit c = S.ule(len.b, bytes);
+            // off + (len << shift) <= bytes over the integers: no sum or product of the claim can wrap
+            const bv::BV room = ext.off < 0 ? bytes : S.sub(bytes, off.b);
+            bv::ALit c = S.ule(len.b, ext.shift ? S.lshr(room, ext.shift) : room);
+            if (ext.off >= 0) c = S.g.and_(c, S.ule(off.b, bytes));
             if (es > 1) c = S.g.and_(c, S.ule(r->size, c64(UINT64_MAX / es)));
             const size_t before = proven;
             const bool emitting = emit_;
-            oblige(c, std::format("'{}': length {} <= |{}| bytes", head, fixed ? std::to_string(fixed) : std::string(trim(a[k + 1])), r->name));
+            oblige(c, std::format("'{}': {}length {}{} <= |{}| bytes", head, ext.off < 0 ? std::string() : std::format("offset {} + ", trim(a[size_t(ext.off)])),
+                                  fixed ? std::to_string(fixed) : std::string(trim(a[size_t(ext.len)])),
+                                  ext.shift ? std::format(" * {}", 1u << ext.shift) : std::string(), r->name));
             if (emitting) cap_buffers_proven += proven > before;
             if (sig[k] == 'W') read_cap = len.b;
         }
@@ -18552,7 +18686,7 @@ inline Effects body_effects(const UnitModel& M, const std::vector<Stmt>& body, i
         if (b.starts_with("cap.")) {  // capability buffers: 'R' read by the host, 'W' written by the host
             const std::string_view sig = cap_op_sig(cap_op_id(std::string_view(b).substr(4)));
             for (size_t k = 0; sig != "?" && k < sig.size() && k < c->args.size(); ++k) {
-                if (sig[k] == 'R' || sig[k] == 'X' || sig[k] == 'I') E.read.insert(std::string(trim(c->args[k])));
+                if (cap_kind_read(sig[k]) || sig[k] == 'X') E.read.insert(std::string(trim(c->args[k])));
                 if (cap_kind_written(sig[k]) || sig[k] == 'X') E.written.insert(std::string(trim(c->args[k])));
             }
         }

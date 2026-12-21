@@ -580,7 +580,7 @@ inline std::expected<ExePlan, std::string> make_exe_plan(const EmitInput& in) {
         }
         cfg.local_stack_bytes = in.max_stack_bytes;
     }
-    // Phase 4.4A: the operations 9..37 the unit uses (each one's capability is granted: verify_ir / the TCB checked it)
+    // Phase 4.4A: the operations 9..53 the unit uses (each one's capability is granted: verify_ir / the TCB checked it)
     if (needs_gate && in.ir != nullptr) {
         const auto walk = [&](auto&& self, const std::vector<Stmt>& body) -> void {
             for (const Stmt& stmt : body) {

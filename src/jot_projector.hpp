@@ -596,7 +596,7 @@ inline std::string cap_decl(std::string_view name) {
         for (size_t k = 0; k < o->sig.size(); ++k) {
             const char c = o->sig[k];
             ps += k ? ", " : "";
-            ps += c == 'u' ? std::format("uint64_t a{}", k) : c == 'R' ? std::format("const uint8_t* buf{}", k)
+            ps += c == 'u' ? std::format("uint64_t a{}", k) : c == 'R' || c == 'r' ? std::format("const uint8_t* buf{}", k)
                 : c == 'X' ? std::format("uint64_t /* or region */ a{}", k) : c == 'F' ? std::format("uint64_t worker_id{}", k)
                 : c == 'I' ? std::format("const uint8_t* shared_in{}", k) : std::format("uint8_t* out{}", k);
         }
@@ -2150,8 +2150,11 @@ inline std::expected<ProjectionReport, std::string> project_unit(const UnitIR& i
                         "'..' / NUL / device names, canonical target strictly inside the root (symlinks resolved), path <= 4096 B");
         req(kCapFsWrite, "fs_write: CapPolicy.fs_sandbox_root required (jot run --sandbox <dir>); same path rules as fs_read, writes stay "
                          "inside the root; cap.fs_write_exec also sets mode 0755 on POSIX");
-        req(kCapClock, "clock: monotonic nanoseconds (steady clock); no wall-clock / timezone access");
+        req(kCapClock, "clock: monotonic nanoseconds (steady clock); cap.clock_wall_ns reads the Unix epoch time; no timezone access, no clock is set");
         req(kCapArgs, "args: CapPolicy.cli_args (jot run --arg <val> ...); cap.args_copy copies at most out_cap bytes");
+        req(kCapRandom, "random: cap.random_bytes fills a buffer from the operating system's CSPRNG (charged to max_io_bytes); no seed is exposed");
+        req(kCapTty, "tty: cap.tty_mode / tty_read_key / tty_size on the console of the process; under CapPolicy.capture_stdio a no-op mode, keys "
+                     "from CapPolicy.stdin_data and 80 x 24; the saved console mode is restored when the call ends");
         if (m.granted & kIoCapsMask) {
             m.sandbox.push_back("quota: CapPolicy.max_io_ops (default 1024) / max_io_bytes (default 1 MiB) per supervised call -> cap.quota_exceeded "
                                 "(and QuotaExceeded on the watchdog, if any); every buffer inside one live region argument -> cap.buffer_bounds");

@@ -10,12 +10,17 @@
 //   Os::Windows  kernel32.dll only, through the IAT (kWinImports); every call site has 32 bytes of shadow space and a
 //                16-byte aligned rsp
 //
-// Phase 4.4A: a unit that uses an operation 9..37 (ExeConfig::ext_ops != 0) gets the extended runtime: a 384-byte
+// Phase 4.4A: a unit that uses an operation 9..53 (ExeConfig::ext_ops != 0) gets the extended runtime: a 384-byte
 // KernelCtx (cap_args[4..5] at +360 / +368), CapRuntimeState at 384, the ExtState tables (64 fds, 64 arenas, 64 sockets),
 // handlers for exactly the operations it uses, and (Windows) the kernel32 imports kWinImportsExt; ws2_32.dll is loaded
 // with LoadLibraryA / GetProcAddress on the first socket operation. Linux adds the raw syscalls poll 7, lseek 8,
 // munmap 11, nanosleep 35, socket 41, connect 42, sendto 44, recvfrom 45, bind 49, listen 50, getsockname 51,
 // setsockopt 54, getsockopt 55, getdents64 217, mkdirat 258, newfstatat 262, unlinkat 263, accept4 288.
+//
+// Phase 4.7A: operations 39..53. Linux adds the raw syscalls ioctl 16, fsync 74, ftruncate 77, renameat 264 and getrandom 318
+// (else /dev/urandom); cap.net_resolve reads /etc/hosts and then asks the servers of /etc/resolv.conf over UDP itself. Windows
+// finds the functions of kSysNames on first use (bcrypt.dll and advapi32.dll from the system directory only), so no image
+// imports more than before. The console / terminal mode that cap.tty_mode(1) replaced is put back when the unit returns.
 //
 // Phase 4.6B, always active:
 //   files      opened close-on-exec and admitted only when they are regular files on a disk (fstat S_ISREG | FILE_TYPE_DISK);
@@ -50,7 +55,7 @@
 // vector register, and re-checks on every call, in the order of jot_cap_io.hpp:
 //   1. rdx == &standalone KernelCtx, cap_ctx and region_bounds / region_count unmodified
 //   2. 1 <= op_id <= 8 and the operation's capability was granted (ExeConst::allowed_ops; the handler of an operation that
-//      was not granted is not even emitted); an extended image (Phase 4.4.5B): 1 <= op_id <= 38, an operation 9..38 by its own
+//      was not granted is not even emitted); an extended image (Phase 4.4.5B): 1 <= op_id <= 53, an operation 9..53 by its own
 //      allowed_ops bit (allowed_ext_ops), cap.fs_open's flags by ExeConst::granted_caps, cap.arena_* by ExeConstExt::max_alloc_bytes
 //   3. io_ops < max_io_ops
 //   4. every buffer inside ONE region (writable for buffers the OS fills), with no address wrap (an empty buffer touches
@@ -82,7 +87,7 @@ namespace jot::aot::exe {
 enum class Os : uint8_t { Linux, Windows };
 
 // ---- configuration ----------------------------------------------------------------------------------------------------
-inline constexpr uint64_t kMaxIoOps = 65536;
+inline constexpr uint64_t kMaxIoOps = 16'777'216;  // Phase 4.7A; 65,536 before
 inline constexpr uint64_t kMaxIoBytes = 256ull << 20;
 inline constexpr uint32_t kMaxUserArgs = 64;
 inline constexpr uint32_t kMaxPathBytes = 4096;
@@ -135,7 +140,7 @@ static_assert(sizeof(ExePolicyBlock) == 32);
 
 struct ExeConfig {
     uint32_t granted_caps = 0;
-    uint64_t ext_ops = 0;                    // Phase 4.4: bit k set: the unit uses CapOpId k (9..38); 0: the Phase S1 image
+    uint64_t ext_ops = 0;                    // Phase 4.4: bit k set: the unit uses CapOpId k (9..53); 0: the Phase S1 image
     uint64_t max_io_ops = kMaxIoOps;         // ExeConst quotas (jot build --max-io-ops / --max-io-mb; UINT64_MAX: unlimited)
     uint64_t max_io_bytes = kMaxIoBytes;
     uint64_t max_alloc_bytes = kMaxAllocBytes;
@@ -225,7 +230,7 @@ inline constexpr uint64_t allowed_ops(uint32_t granted_caps) noexcept {
     }
     return m;
 }
-// Phase 4.4.5B: the ExeConst::allowed_ops of an extended image also sets bit op for every operation 9..38 one of whose
+// Phase 4.4.5B: the ExeConst::allowed_ops of an extended image also sets bit op for every operation 9..53 one of whose
 // capabilities was granted; its dispatcher tests that bit on every call (bits 1..8 keep their Phase S1 meaning).
 inline constexpr uint64_t allowed_ext_ops(uint32_t granted_caps) noexcept {
     uint64_t m = 0;
@@ -234,7 +239,8 @@ inline constexpr uint64_t allowed_ext_ops(uint32_t granted_caps) noexcept {
     }
     return m;
 }
-static_assert(allowed_ext_ops(kCapStdio) == (uint64_t(1) << kOpStderrWrite) && (allowed_ext_ops(kKnownCapsMask) >> kCapOpExtMin) == 0x3FFFFFFFu &&
+static_assert(allowed_ext_ops(kCapStdio) == ((uint64_t(1) << kOpStderrWrite) | (uint64_t(1) << kOpStdioWriteAt)) &&
+              (allowed_ext_ops(kKnownCapsMask) >> kCapOpExtMin) == 0x1FFFFFFFFFFFull &&
               (allowed_ext_ops(kAllCapsMask) & (uint64_t(1) << kOpArenaCreate)) == 0 && (allowed_ops(kKnownCapsMask) >> kCapOpExtMin) == 0);
 
 // ---- zero-initialized runtime data (.bss / .data) -----------------------------------------------------------------------
@@ -269,11 +275,23 @@ inline constexpr uint32_t kExtNamesBytes = 64u << 10;    // cap.fs_readdir names
 inline constexpr uint32_t kExtDentsBytes = 32u << 10;    // one getdents64 batch
 enum Ws2 : uint32_t {
     kWs2Startup, kWs2Socket, kWs2Bind, kWs2Listen, kWs2Accept, kWs2Connect, kWs2Send, kWs2Recv, kWs2Sendto, kWs2Recvfrom,
-    kWs2Closesocket, kWs2Getsockname, kWs2Select, kWs2Ioctlsocket, kWs2Setsockopt, kWs2Count
+    kWs2Closesocket, kWs2Getsockname, kWs2Select, kWs2Ioctlsocket, kWs2Setsockopt, kWs2Poll, kWs2Getaddrinfo,
+    kWs2Freeaddrinfo, kWs2Count
 };
 inline constexpr std::array<std::string_view, kWs2Count> kWs2Names = {
     "WSAStartup", "socket", "bind", "listen", "accept", "connect", "send", "recv", "sendto", "recvfrom", "closesocket",
-    "getsockname", "select", "ioctlsocket", "setsockopt"};
+    "getsockname", "select", "ioctlsocket", "setsockopt", "WSAPoll", "getaddrinfo", "freeaddrinfo"};
+// Phase 4.7A: Windows functions found with GetProcAddress when an operation first needs them: of kernel32.dll below kSysKernel, then
+// one of bcrypt.dll and one of advapi32.dll
+enum SysFn : uint32_t {
+    kSysLoadLibraryExA, kSysFlushFileBuffers, kSysMoveFileExA, kSysSetEndOfFile, kSysGetSystemTimeAsFileTime, kSysGetConsoleMode,
+    kSysSetConsoleMode, kSysGetConsoleScreenBufferInfo, kSysWaitForSingleObject, kSysGetNumberOfConsoleInputEvents,
+    kSysReadConsoleInputW, kSysPeekNamedPipe, kSysKernel, kSysBCryptGenRandom = kSysKernel, kSysRtlGenRandom, kSysCount
+};
+inline constexpr std::array<std::string_view, kSysCount> kSysNames = {
+    "LoadLibraryExA", "FlushFileBuffers", "MoveFileExA", "SetEndOfFile", "GetSystemTimeAsFileTime", "GetConsoleMode",
+    "SetConsoleMode", "GetConsoleScreenBufferInfo", "WaitForSingleObject", "GetNumberOfConsoleInputEvents", "ReadConsoleInputW",
+    "PeekNamedPipe", "BCryptGenRandom", "SystemFunction036"};
 struct ExtState {
     // Phase 4.6B: `closes` counts how often the slot was released; its next handle has generation closes + 1 (never 0)
     uint64_t fds[kExtSlots][2];     // {OS handle, u32 cap.fs_open flags (0: free) | u32 closes}
@@ -282,7 +300,8 @@ struct ExtState {
     uint64_t alloc_bytes;           // committed bytes over every live arena
     uint64_t envp;                  // Linux: the initial environment block
     uint64_t wsa_state;             // Windows: 0 not loaded, 1 ready, 2 failed
-    uint64_t ws2[16];               // Windows: the ws2_32.dll entry points (Ws2 order)
+    uint64_t ws2[kWs2Count];        // Windows: the ws2_32.dll entry points (Ws2 order)
+    uint64_t sys[kSysCount];        // Windows: the functions of kSysNames found so far
     uint64_t sa[2];                 // sockaddr_in
     uint64_t salen;
     uint64_t tmp;
@@ -291,6 +310,17 @@ struct ExtState {
     uint64_t tv;                    // Windows timeval
     uint64_t ts[2];                 // Linux timespec
     uint64_t deadline;              // Phase 4.6B: end of the running socket operation (now_ms)
+    // Phase 4.7A: the terminal's mode before the first cap.tty_mode(1) (tty_saved != 0)
+    uint64_t tty_saved;
+    uint64_t tty_in[2], tty_out[2];  // Windows: {console handle, mode}; tty_out[0] = 0: stdout is no console
+    uint8_t tty_termios[2][40];     // Linux: the kernel's struct termios (36 bytes), saved | being changed
+    uint64_t tty_pending;           // Windows: the UTF-8 bytes of the last key not read yet, first byte lowest, and
+    uint64_t tty_npending;          //   their number
+    uint64_t tty_high;              // Windows: a high surrogate waiting for its low half
+    uint64_t rename_dir;            // Linux --sandbox: 1 + the open parent directory of cap.fs_rename's old path
+    uint64_t dns_servers[4];        // Linux cap.net_resolve: at most three IPv4 addresses, then their number
+    uint64_t text_at, text_end;     //   the unread part of a text file in `dents`
+    uint64_t polls[2 * kNetPollMax];  // cap.net_poll: struct pollfd (Linux, 8 bytes each) | WSAPOLLFD (16 bytes)
     uint8_t stat[256];              // Linux struct stat | Windows WIN32_FILE_ATTRIBUTE_DATA
     uint8_t find[512];              // Windows WIN32_FIND_DATAA
     uint8_t wsadata[512];           // Windows WSADATA
@@ -779,6 +809,48 @@ inline constexpr int32_t kCountAt = int32_t(offsetof(abi::KernelCtx, region_coun
 inline constexpr int32_t kArgAt = int32_t(offsetof(abi::KernelCtx, arg));
 inline M st(size_t field, int index = -1, int scale = 8) { return M{rbx, int32_t(t_layout.state_at + field), index, scale}; }
 
+// Phase 4.7A: puts back the terminal mode cap.tty_mode(1) saved. rbx = &data block, rsp has shadow space; rax = 1 restored, 0
+// nothing was saved, -1 refused. Clobbers r12 and the volatile registers.
+inline void emit_tty_restore(Asm& a, Os os, uint32_t ext_at) {
+    const auto ex = [&](size_t field) { return M{rbx, int32_t(ext_at + field)}; };
+    const Asm::Label done = a.label(), bad = a.label(), ok = a.label();
+    a.load(rax, ex(offsetof(ExtState, tty_saved)));
+    a.test(rax, rax);
+    a.jcc(CC::E, done);
+    a.store_imm(ex(offsetof(ExtState, tty_saved)), 0);
+    if (os == Os::Windows) {
+        const Asm::Label no_out = a.label();
+        a.load(rcx, ex(offsetof(ExtState, tty_in)));
+        a.load(rdx, ex(offsetof(ExtState, tty_in) + 8));
+        a.call_mem(ex(offsetof(ExtState, sys) + 8 * kSysSetConsoleMode));
+        a.mov32(r12, rax);
+        a.load(rcx, ex(offsetof(ExtState, tty_out)));
+        a.test(rcx, rcx);
+        a.jcc(CC::E, no_out);
+        a.load(rdx, ex(offsetof(ExtState, tty_out) + 8));
+        a.call_mem(ex(offsetof(ExtState, sys) + 8 * kSysSetConsoleMode));
+        a.test32(rax, rax);
+        a.jcc(CC::E, bad);
+        a.bind(no_out);
+        a.test32(r12, r12);
+        a.jcc(CC::NE, ok);
+    } else {
+        a.imm(rax, 16);               // ioctl(0, TCSETS, &saved)
+        a.imm(rdi, 0);
+        a.imm(rsi, 0x5402);
+        a.lea(rdx, ex(offsetof(ExtState, tty_termios)));
+        a.syscall();
+        a.test(rax, rax);
+        a.jcc(CC::E, ok);
+    }
+    a.bind(bad);
+    a.imm(rax, UINT64_MAX);
+    a.jmp(done);
+    a.bind(ok);
+    a.imm(rax, 1);
+    a.bind(done);
+}
+
 // =====================================================================================================================
 // __jot_cap_dispatch
 // =====================================================================================================================
@@ -827,7 +899,7 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
     a.alu(Alu::Cmp, rcx, int32_t(3 * abi::kKernelCtxMaxRegions));
     a.jcc(CC::B, cmp_loop);
 
-    // 2. op_id in 1..8 (extended: 1..38) and granted: bit permission_op(op_id) of ExeConst::allowed_ops (an extended operation
+    // 2. op_id in 1..8 (extended: 1..53) and granted: bit permission_op(op_id) of ExeConst::allowed_ops (an extended operation
     //    tests its own bit, allowed_ext_ops: the Stage 1 dispatcher has a handler for every operation)
     const Asm::Label perm_bit = a.label();
     a.lea(rax, M{rbp, -int32_t(kCapOpMin)});
@@ -878,6 +950,9 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
             xh[op] = a.label();
             a.alu(Alu::Cmp, rbp, int32_t(op));
             a.jcc(CC::E, xh[op]);
+        }
+        for (const auto& [at, base] : kSliceOps) {  // Phase 4.7A: it continues in the handler of its base operation, used or not
+            if (base >= kCapOpExtMin && ((cfg.ext_ops >> at) & 1u) != 0 && ((cfg.ext_ops >> base) & 1u) == 0) xh[base] = a.label();
         }
     }
     a.jmp(fail);
@@ -1230,10 +1305,14 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
         a.jmp(leave);
     }
 
-    // ---- Phase 4.4A handlers (ops 9..37): emitted only for the operations the unit uses ---------------------------------
+    // ---- Phase 4.4A handlers (ops 9..53): emitted only for the operations the unit uses ---------------------------------
     if (ext) {
         const auto ex = [&](size_t field, int index = -1, int scale = 8) { return M{rbx, int32_t(L.ext_at + field), index, scale}; };
-        const auto has = [&](uint32_t op) { return ((cfg.ext_ops >> op) & 1u) != 0; };
+        const auto has = [&](uint32_t op) {  // the unit uses the operation, or the *_at form that continues in its handler
+            uint64_t uses = uint64_t(1) << op;
+            for (const auto& [at, base] : kSliceOps) uses |= base == op ? uint64_t(1) << at : 0;
+            return (cfg.ext_ops & uses) != 0;
+        };
         const auto sys = [&](uint32_t nr) {
             a.imm(rax, nr);
             a.syscall();
@@ -1432,6 +1511,22 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
             a.call(retryable);
             a.test32(rax, rax);
             a.jcc(CC::NE, again);
+        };
+
+        const auto no_wildcards = [&] {  // path_buf holds none of * ? < > " (clobbers rax, rcx)
+            const Asm::Label loop = a.label(), plain = a.label();
+            a.imm(rcx, 0);
+            a.bind(loop);
+            a.load8(rax, st(offsetof(CapRuntimeState, path_buf), rcx, 1));
+            a.test32(rax, rax);
+            a.jcc(CC::E, plain);
+            for (const char ch : {'*', '?', '<', '>', '"'}) {
+                a.alu(Alu::Cmp, rax, ch);
+                a.jcc(CC::E, fail);
+            }
+            a.inc(rcx);
+            a.jmp(loop);
+            a.bind(plain);
         };
 
         if (has(kOpStderrWrite)) {  // (buf, len) -> len
@@ -1974,21 +2069,7 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
             check_buffer(r12, r13, false);
             check_buffer(r14, r15, true);
             fs_path();
-            if (win) {  // FindFirstFileA would take * ? < > " as wildcards
-                const Asm::Label loop = a.label(), plain = a.label();
-                a.imm(rcx, 0);
-                a.bind(loop);
-                a.load8(rax, st(offsetof(CapRuntimeState, path_buf), rcx, 1));
-                a.test32(rax, rax);
-                a.jcc(CC::E, plain);
-                for (const char ch : {'*', '?', '<', '>', '"'}) {
-                    a.alu(Alu::Cmp, rax, ch);
-                    a.jcc(CC::E, fail);
-                }
-                a.inc(rcx);
-                a.jmp(loop);
-                a.bind(plain);
-            }
+            if (win) no_wildcards();  // FindFirstFileA would expand them
             a.lea(rax, ex(offsetof(ExtState, names)));
             a.store(M{rsp, kL2}, rax);  // write cursor of the collected NUL-terminated names
             a.store_imm(M{rsp, kL3}, 0);  // output bytes
@@ -3510,6 +3591,1432 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
             for (size_t i = std::size(kSaved); i-- > 0;) a.pop(kSaved[i]);
             a.ret();
         }
+        // ---- Phase 4.7A handlers -------------------------------------------------------------------------------------------
+        const Asm::Label sys_fn = a.label(), parse_ip = a.label(), next_line = a.label();
+        bool need_sys = false;
+        // Windows: the function k of kSysNames is there; `missing` when the system has none (clobbers the volatile registers)
+        const auto need_fn = [&](uint32_t k, Asm::Label missing) {
+            need_sys = true;
+            a.imm(rax, k);
+            a.call(sys_fn);
+            a.test(rax, rax);
+            a.jcc(CC::E, missing);
+        };
+        const auto call_sys = [&](uint32_t k) { a.call_mem(ex(offsetof(ExtState, sys) + 8 * k)); };
+        // the slice [ptr + off, ptr + off + len) of a buffer: [ptr, ptr + off + len) lies inside one region
+        const auto check_slice = [&](Reg ptr, Reg off, Reg len, bool writable) {
+            a.mov(rsi, off);
+            a.alu(Alu::Add, rsi, len);
+            a.jcc(CC::B, fail);
+            check_buffer(ptr, rsi, writable);
+        };
+        if (has(kOpStdioWriteAt)) {  // (buf, off, len): cap.stdio_write(buf + off, len)
+            a.bind(xh[kOpStdioWriteAt]);
+            check_slice(r12, r13, r14, false);
+            a.alu(Alu::Add, r12, r13);
+            a.mov(r13, r14);
+            a.jmp(granted(kOpStdioWrite) ? handler[kOpStdioWrite] : fail);
+        }
+        for (const auto& [at, base] : kSliceOps) {  // (handle, buf, off, len[, timeout_ms]): (handle, buf + off, len[, timeout_ms])
+            if (base < kCapOpExtMin || !has(at)) continue;
+            a.bind(xh[at]);
+            check_slice(r13, r14, r15, at == kOpFsFdReadAt || at == kOpNetRecvAt);
+            a.alu(Alu::Add, r13, r14);
+            a.mov(r14, r15);
+            a.load(r15, M{rsp, kX0});
+            a.jmp(xh[base]);
+        }
+        if (has(kOpRandomBytes)) {  // (out, len) -> len
+            const Asm::Label loop = a.label(), done = a.label();
+            a.bind(xh[kOpRandomBytes]);
+            check_buffer(r12, r13, true);
+            check_bytes(r13);
+            a.mov(r14, r12);
+            a.mov(r15, r13);
+            if (win) {
+                const Asm::Label rtl = a.label(), next = a.label();
+                a.bind(loop);
+                a.test(r15, r15);
+                a.jcc(CC::E, done);
+                need_fn(kSysBCryptGenRandom, rtl);
+                chunk();
+                a.mov(rbp, r8);
+                a.imm(rcx, 0);
+                a.mov(rdx, r14);
+                a.imm(r9, 2);  // BCRYPT_USE_SYSTEM_PREFERRED_RNG
+                call_sys(kSysBCryptGenRandom);
+                a.test32(rax, rax);
+                a.jcc(CC::E, next);
+                a.bind(rtl);
+                need_fn(kSysRtlGenRandom, fail);
+                chunk();
+                a.mov(rbp, r8);
+                a.mov(rcx, r14);
+                a.mov(rdx, rbp);
+                call_sys(kSysRtlGenRandom);
+                a.normalize_rax(ScalarTy::U8);
+                a.test32(rax, rax);
+                a.jcc(CC::E, fail);
+                a.bind(next);
+                a.alu(Alu::Add, r14, rbp);
+                a.alu(Alu::Sub, r15, rbp);
+                a.jmp(loop);
+            } else {
+                const Asm::Label device = a.label(), name = a.label(), io_error = a.label();
+                a.bind(loop);
+                a.test(r15, r15);
+                a.jcc(CC::E, done);
+                a.mov(rdi, r14);
+                a.imm(rsi, 1u << 20);
+                a.alu(Alu::Cmp, r15, rsi);
+                a.cmov(CC::B, rsi, r15);
+                a.imm(rdx, 0);
+                sys(318);  // getrandom
+                a.alu(Alu::Cmp, rax, -4);
+                a.jcc(CC::E, loop);
+                a.test(rax, rax);
+                a.jcc(CC::LE, device);
+                a.alu(Alu::Add, r14, rax);
+                a.alu(Alu::Sub, r15, rax);
+                a.jmp(loop);
+                a.bind(name);
+                a.bytes(std::string_view("/dev/urandom\0", 13));
+                a.bind(device);
+                a.imm(rdi, uint64_t(int64_t(-100)));
+                a.lea(rsi, name);
+                a.imm(rdx, 0xA0000);  // O_RDONLY | O_CLOEXEC | O_NOFOLLOW
+                a.imm(r10, 0);
+                sys(257);
+                a.test(rax, rax);
+                a.jcc(CC::S, fail);
+                a.mov(rbp, rax);
+                a.imm(r12, 0);
+                read_some(/*once=*/false, io_error);
+                a.bind(io_error);
+                close_handle(false);
+                a.test(r15, r15);
+                a.jcc(CC::NE, fail);
+            }
+            a.bind(done);
+            charge(r13);
+            a.mov(rax, r13);
+            a.jmp(leave);
+        }
+        if (has(kOpClockWallNs)) {  // () -> nanoseconds since 1970-01-01 UTC
+            a.bind(xh[kOpClockWallNs]);
+            if (win) {
+                need_fn(kSysGetSystemTimeAsFileTime, fail);
+                a.lea(rcx, M{rsp, kLocal0});
+                call_sys(kSysGetSystemTimeAsFileTime);
+                a.load(rax, M{rsp, kLocal0});
+                a.imm(rcx, 116444736000000000ull);
+                a.alu(Alu::Sub, rax, rcx);
+                a.imm(rcx, 100);
+                a.mul(rcx);
+            } else {
+                a.imm(rdi, 0);  // CLOCK_REALTIME
+                a.lea(rsi, ex(offsetof(ExtState, ts)));
+                sys(228);
+                a.test(rax, rax);
+                a.jcc(CC::NE, fail);
+                a.load(rax, ex(offsetof(ExtState, ts)));
+                a.imm(rcx, 1000000000);
+                a.mul(rcx);
+                a.alu(Alu::Add, rax, ex(offsetof(ExtState, ts) + 8));
+            }
+            a.jmp(leave);
+        }
+        if (has(kOpFsSync)) {  // (fd) -> 0
+            a.bind(xh[kOpFsSync]);
+            fd_of(r12, 2);
+            if (win) {
+                need_fn(kSysFlushFileBuffers, fail);
+                a.mov(rcx, rbp);
+                call_sys(kSysFlushFileBuffers);
+                a.test32(rax, rax);
+                a.jcc(CC::E, fail);
+            } else {
+                const Asm::Label again = a.here();
+                a.mov(rdi, rbp);
+                sys(74);  // fsync
+                a.alu(Alu::Cmp, rax, -4);
+                a.jcc(CC::E, again);
+                a.test(rax, rax);
+                a.jcc(CC::NE, fail);
+            }
+            a.imm(rax, 0);
+            a.jmp(leave);
+        }
+        if (has(kOpFsTruncate)) {  // (fd, new_len) -> 0; growth is zero bytes and charged; the position is at most new_len afterwards
+            const Asm::Label grown = a.label(), keep = a.label();
+            a.bind(xh[kOpFsTruncate]);
+            a.test(r13, r13);
+            a.jcc(CC::S, fail);
+            fd_of(r12, 2);
+            const auto seek = [&](Reg to, int32_t out, uint32_t whence) {
+                a.mov(rcx, rbp);
+                a.mov(rdx, to);
+                a.lea(r8, M{rsp, out});
+                a.imm(r9, whence);
+                a.call_iat(kSetFilePointerEx);
+                a.test32(rax, rax);
+                a.jcc(CC::E, fail);
+            };
+            if (win) {
+                need_fn(kSysSetEndOfFile, fail);
+                a.imm(r15, 0);
+                seek(r15, kL2, 1);  // the position
+                seek(r15, kL3, 2);  // the size
+                a.load(r14, M{rsp, kL2});
+                seek(r14, kLocal0, 0);
+                a.load(rax, M{rsp, kL3});
+            } else {
+                a.mov(rdi, rbp);
+                a.lea(rsi, ex(offsetof(ExtState, stat)));
+                sys(5);  // fstat
+                a.test(rax, rax);
+                a.jcc(CC::NE, fail);
+                a.load(rax, ex(offsetof(ExtState, stat) + 48));
+            }
+            a.imm(r12, 0);
+            a.alu(Alu::Cmp, r13, rax);
+            a.jcc(CC::BE, grown);
+            a.mov(r12, r13);
+            a.alu(Alu::Sub, r12, rax);
+            a.bind(grown);  // r12 = the bytes added
+            check_bytes(r12);
+            if (win) {
+                const Asm::Label back = a.label();
+                seek(r13, kLocal0, 0);
+                a.mov(rcx, rbp);
+                call_sys(kSysSetEndOfFile);
+                a.mov32(r15, rax);
+                a.test32(r15, r15);
+                a.jcc(CC::E, back);
+                a.alu(Alu::Cmp, r14, r13);
+                a.jcc(CC::AE, keep);
+                a.bind(back);
+                seek(r14, kLocal0, 0);
+                a.test32(r15, r15);
+                a.jcc(CC::E, fail);
+            } else {
+                const Asm::Label again = a.here();
+                a.mov(rdi, rbp);
+                a.mov(rsi, r13);
+                sys(77);  // ftruncate
+                a.alu(Alu::Cmp, rax, -4);
+                a.jcc(CC::E, again);
+                a.test(rax, rax);
+                a.jcc(CC::NE, fail);
+                a.mov(rdi, rbp);
+                a.imm(rsi, 0);
+                a.imm(rdx, 1);
+                sys(8);  // lseek
+                a.test(rax, rax);
+                a.jcc(CC::S, fail);
+                a.alu(Alu::Cmp, rax, r13);
+                a.jcc(CC::BE, keep);
+                a.mov(rdi, rbp);
+                a.mov(rsi, r13);
+                a.imm(rdx, 0);
+                sys(8);
+                a.test(rax, rax);
+                a.jcc(CC::S, fail);
+            }
+            a.bind(keep);
+            charge(r12);
+            a.imm(rax, 0);
+            a.jmp(leave);
+        }
+        if (has(kOpFsRename)) {  // (old, old_len, new, new_len) -> 0; replaces an existing file, never a directory
+            a.bind(xh[kOpFsRename]);
+            check_buffer(r12, r13, false);
+            check_buffer(r14, r15, false);
+            const auto take = [&] {  // a judged copy of (r12, r13) in path_buf (Linux --sandbox: walked, see fs_path)
+                fs_path();
+                if (win) no_wildcards();
+            };
+            const auto keep_name = [&](const M& from) {  // names = the NUL-terminated string at `from`
+                a.lea(rsi, from);
+                a.lea(rdi, ex(offsetof(ExtState, names)));
+                const Asm::Label copy = a.here();
+                a.load8(rax, M{rsi, 0});
+                a.store8(M{rdi, 0}, rax);
+                a.inc(rsi);
+                a.inc(rdi);
+                a.test32(rax, rax);
+                a.jcc(CC::NE, copy);
+            };
+            if (win && sandbox) {
+                // Every name is opened below the root without following a link: the old entry itself, then the directory of the new
+                // one. The entry is renamed to a single component inside that open directory.
+                const Asm::Label scan = a.label(), split = a.label(), have_dir = a.label(), free_name = a.label(), close_old = a.label(),
+                                 no_dir = a.label();
+                constexpr size_t kInfo = offsetof(ExtState, names);
+                // rax = NtCreateFile(NtState::name, access, 7, FILE_OPEN, options): its status (the frame's kLocal0..kX1 are arguments)
+                const auto open_name = [&](uint32_t access, uint32_t options) {
+                    static_assert(kL2 == 88);
+                    a.lea(rcx, nt(offsetof(NtState, handle)));
+                    a.imm(rdx, access);
+                    a.lea(r8, nt(offsetof(NtState, oa)));
+                    a.lea(r9, nt(offsetof(NtState, iosb)));
+                    a.store_imm(M{rsp, 32}, 0);
+                    a.store_imm(M{rsp, 40}, 0x80);
+                    a.store_imm(M{rsp, 48}, 7);
+                    a.store_imm(M{rsp, 56}, 1);
+                    a.store_imm(M{rsp, 64}, int32_t(options));
+                    a.store_imm(M{rsp, 72}, 0);
+                    a.store_imm(M{rsp, 80}, 0);
+                    a.call_mem(nt(offsetof(NtState, fn) + 8 * kNtCreateFile));
+                    a.mov32(rax, rax);
+                };
+                const auto swap = [&] {  // (r12, r13) <-> (r14, r15)
+                    a.mov(rax, r12);
+                    a.mov(r12, r14);
+                    a.mov(r14, rax);
+                    a.mov(rax, r13);
+                    a.mov(r13, r15);
+                    a.mov(r15, rax);
+                };
+                swap();
+                take();             // the new name is refused before the old one is opened
+                swap();
+                take();
+                nt_file(0x110080, 7, 1, 0x20);  // DELETE | SYNCHRONIZE | FILE_READ_ATTRIBUTES, FILE_OPEN
+                a.test(rax, rax);
+                a.jcc(CC::E, fail);
+                a.store(M{rsp, kL2}, rax);
+                a.imm(rbp, 0);      // the directory of the new name, when it is not the root
+                a.mov(r12, r14);
+                a.mov(r13, r15);
+                take();
+                nt_file(0, 0, 0, 0);
+                a.imm(r15, UINT64_MAX);
+                a.test(rax, rax);
+                a.jcc(CC::E, close_old);
+                a.load16(r14, nt(offsetof(NtState, name)));  // its UTF-16 bytes, components joined by one backslash
+                a.test(r14, r14);
+                a.jcc(CC::E, close_old);                     // the root itself
+                open_name(0x100080, 0x20);                   // SYNCHRONIZE | FILE_READ_ATTRIBUTES
+                a.imm(rcx, 0xC0000034u);                     // STATUS_OBJECT_NAME_NOT_FOUND: nothing is replaced
+                a.alu(Alu::Cmp, rax, rcx);
+                a.jcc(CC::E, free_name);
+                a.test32(rax, rax);
+                a.jcc(CC::S, close_old);                     // no such directory, a link
+                a.load(rcx, nt(offsetof(NtState, handle)));
+                a.call_iat(kCloseHandle);
+                a.bind(free_name);
+                a.mov(r12, r14);                             // r12 = the bytes in front of the last component
+                a.bind(scan);
+                a.test(r12, r12);
+                a.jcc(CC::E, split);
+                a.load16(rax, M{rbx, int32_t(L.nt_at + offsetof(NtState, path)) - 2, r12, 1});
+                a.alu(Alu::Cmp, rax, '\\');
+                a.jcc(CC::E, split);
+                a.alu(Alu::Sub, r12, 2);
+                a.jmp(scan);
+                a.bind(split);
+                // FILE_RENAME_INFORMATION {u8 replace, HANDLE directory, u32 bytes, u16 name[]}
+                a.mov(rcx, r14);
+                a.alu(Alu::Sub, rcx, r12);
+                a.store_imm(ex(kInfo), 1);
+                a.store(ex(kInfo + 16), rcx);
+                a.lea(r14, M{rcx, 24});                      // its size (never less than the structure)
+                a.lea(rsi, M{rbx, int32_t(L.nt_at + offsetof(NtState, path)), r12, 1});
+                a.lea(rdi, ex(kInfo + 20));
+                a.rep_movsb();
+                a.load(rax, nt(offsetof(NtState, root)));
+                a.test(r12, r12);
+                a.jcc(CC::E, have_dir);
+                a.lea(rax, M{r12, -2});                      // without the backslash
+                a.mov(rcx, rax);
+                a.shl(rcx, 16);
+                a.alu(Alu::Or, rax, rcx);
+                a.store(nt(offsetof(NtState, name)), rax);
+                open_name(0x100003, 0x21);                   // SYNCHRONIZE | FILE_LIST_DIRECTORY | FILE_ADD_FILE, FILE_DIRECTORY_FILE
+                a.test32(rax, rax);
+                a.jcc(CC::S, close_old);
+                a.load(rbp, nt(offsetof(NtState, handle)));
+                a.mov(rax, rbp);
+                a.bind(have_dir);
+                a.store(ex(kInfo + 8), rax);
+                a.load(rcx, M{rsp, kL2});
+                a.lea(rdx, nt(offsetof(NtState, iosb)));
+                a.lea(r8, ex(kInfo));
+                a.mov(r9, r14);
+                a.store_imm(M{rsp, 32}, 10);                 // FileRenameInformation
+                a.call_mem(nt(offsetof(NtState, fn) + 8 * kNtSetInformationFile));
+                a.mov32(r15, rax);
+                a.bind(close_old);
+                a.test(rbp, rbp);
+                a.jcc(CC::E, no_dir);
+                close_handle(false);
+                a.bind(no_dir);
+                a.load(rcx, M{rsp, kL2});
+                a.call_iat(kCloseHandle);
+                a.test32(r15, r15);
+                a.jcc(CC::S, fail);
+            } else if (win) {
+                take();
+                keep_name(st(offsetof(CapRuntimeState, path_buf)));
+                a.mov(r12, r14);
+                a.mov(r13, r15);
+                take();
+                need_fn(kSysMoveFileExA, fail);
+                a.lea(rcx, ex(offsetof(ExtState, names)));
+                a.lea(rdx, st(offsetof(CapRuntimeState, path_buf)));
+                a.imm(r8, 9);  // MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH
+                call_sys(kSysMoveFileExA);
+                a.test32(rax, rax);
+                a.jcc(CC::E, fail);
+            } else {
+                const Asm::Label absent = a.label(), refused = a.label(), finish = a.label();
+                const auto close_old = [&] {  // the parent directory of the old path; keeps rax (clobbers r8)
+                    const Asm::Label none = a.label();
+                    a.mov(r8, rax);
+                    a.load(rdi, ex(offsetof(ExtState, rename_dir)));
+                    a.test(rdi, rdi);
+                    a.jcc(CC::E, none);
+                    a.store_imm(ex(offsetof(ExtState, rename_dir)), 0);
+                    a.dec(rdi);
+                    sys(3);
+                    a.bind(none);
+                    a.mov(rax, r8);
+                };
+                const auto kind_of = [&] {  // rax = newfstatat(rdi, rsi, .., AT_SYMLINK_NOFOLLOW), rcx = st_mode & S_IFMT
+                    a.lea(rdx, ex(offsetof(ExtState, stat)));
+                    a.imm(r10, 0x100);
+                    sys(262);
+                    a.load32(rcx, ex(offsetof(ExtState, stat) + 24));
+                    a.alu(Alu::And, rcx, 0xF000);
+                };
+                if (sandbox) close_old();  // left open by a call whose new path was refused
+                take();
+                if (sandbox) {
+                    const Asm::Label plain = a.label();
+                    keep_name(M{r12, 0});
+                    a.lea(rax, M{rbp, 1});
+                    a.store(ex(offsetof(ExtState, rename_dir)), rax);
+                    a.mov(rdi, rbp);
+                    a.lea(rsi, ex(offsetof(ExtState, names)));
+                    kind_of();
+                    a.test(rax, rax);
+                    a.jcc(CC::NE, finish);         // (rbp is the directory rename_dir closes)
+                    a.alu(Alu::Cmp, rcx, 0xA000);  // S_IFLNK
+                    a.jcc(CC::NE, plain);
+                    a.imm(rax, UINT64_MAX);
+                    a.jmp(finish);
+                    a.bind(plain);
+                } else {
+                    keep_name(st(offsetof(CapRuntimeState, path_buf)));
+                }
+                a.mov(r12, r14);
+                a.mov(r13, r15);
+                take();
+                at_path();
+                kind_of();
+                a.alu(Alu::Cmp, rax, -2);  // ENOENT
+                a.jcc(CC::E, absent);
+                a.test(rax, rax);
+                a.jcc(CC::NE, refused);
+                a.imm(rax, UINT64_MAX);
+                a.alu(Alu::Cmp, rcx, 0x4000);  // S_IFDIR
+                a.jcc(CC::E, refused);
+                if (sandbox) {
+                    a.alu(Alu::Cmp, rcx, 0xA000);
+                    a.jcc(CC::E, refused);
+                }
+                a.bind(absent);
+                at_path();
+                a.mov(rdx, rdi);
+                a.mov(r10, rsi);
+                if (sandbox) {
+                    a.load(rdi, ex(offsetof(ExtState, rename_dir)));
+                    a.dec(rdi);
+                } else {
+                    a.imm(rdi, uint64_t(int64_t(-100)));
+                }
+                a.lea(rsi, ex(offsetof(ExtState, names)));
+                sys(264);  // renameat
+                a.bind(refused);
+                drop_parent();
+                a.bind(finish);
+                if (sandbox) close_old();
+                a.test(rax, rax);
+                a.jcc(CC::NE, fail);
+            }
+            a.imm(rax, 0);
+            a.jmp(leave);
+        }
+        if (has(kOpNetPoll)) {  // (socks: {handle, events}[count], count, events_out: u64[count], timeout_ms) -> sockets with an event
+            constexpr int32_t kIn = 0x300, kErr = 5, kHup = 2;            // Windows: POLLIN, POLLERR | POLLNVAL, POLLHUP
+            constexpr int32_t kLinuxIn = 1, kLinuxErr = 0x28, kLinuxHup = 0x10;
+            a.bind(xh[kOpNetPoll]);
+            a.mov(rcx, r13);
+            a.shr(rcx, 60);
+            a.jcc(CC::NE, fail);
+            a.mov(rcx, r13);
+            a.shl(rcx, 4);
+            check_buffer(r12, rcx, false);
+            a.mov(rcx, r13);
+            a.shl(rcx, 3);
+            check_buffer(r14, rcx, true);
+            a.alu(Alu::Cmp, r13, int32_t(kNetPollMax));
+            a.jcc(CC::A, fail);
+            a.imm(rax, 0);
+            a.test(r13, r13);
+            a.jcc(CC::E, leave);
+            a.imm(rbp, 0);
+            {
+                const Asm::Label row = a.here();
+                a.mov(r8, rbp);
+                a.shl(r8, 4);
+                a.load(rsi, M{r12, 8, r8, 1});
+                a.load(rax, M{r12, 0, r8, 1});
+                a.test_imm(rsi, ~3);
+                a.jcc(CC::NE, fail);
+                slot_of(rax, offsetof(ExtState, socks), 4);
+                a.load(rax, M{rdi, 8});
+                a.test(rax, rax);
+                a.jcc(CC::E, fail);
+                a.load(rdx, M{rdi, 0});
+                a.mov(rcx, rsi);
+                a.alu(Alu::And, rcx, 2);
+                a.alu(Alu::And, rsi, 1);
+                if (win) {
+                    a.shl(rcx, 3);
+                    a.shl(rsi, 8);
+                    a.lea(rsi, M{rsi, 0, rsi, 2});
+                    a.alu(Alu::Or, rsi, rcx);
+                    a.store(ex(offsetof(ExtState, polls), r8, 1), rdx);
+                    a.store(ex(offsetof(ExtState, polls) + 8, r8, 1), rsi);
+                } else {
+                    a.shl(rcx, 1);
+                    a.alu(Alu::Or, rsi, rcx);
+                    a.shl(rsi, 32);
+                    a.alu(Alu::Or, rsi, rdx);
+                    a.store(ex(offsetof(ExtState, polls), rbp), rsi);
+                }
+                a.inc(rbp);
+                a.alu(Alu::Cmp, rbp, r13);
+                a.jcc(CC::B, row);
+            }
+            set_deadline(r15);
+            const Asm::Label again = a.here(), left = a.label(), translate = a.label(), none = a.label();
+            a.call(now_ms);
+            a.load(r8, ex(offsetof(ExtState, deadline)));
+            a.alu(Alu::Sub, r8, rax);
+            a.jcc(CC::NS, left);
+            a.imm(r8, 0);
+            a.bind(left);
+            if (win) {
+                a.lea(rcx, ex(offsetof(ExtState, polls)));
+                a.mov(rdx, r13);
+                ws2(kWs2Poll);
+                a.normalize_rax(ScalarTy::I32);
+            } else {
+                a.lea(rdi, ex(offsetof(ExtState, polls)));
+                a.mov(rsi, r13);
+                a.mov(rdx, r8);
+                sys(7);
+                a.alu(Alu::Cmp, rax, -4);
+                a.jcc(CC::E, again);
+            }
+            a.test(rax, rax);
+            a.jcc(CC::S, fail);
+            a.imm(r12, 0);
+            a.imm(rbp, 0);
+            a.bind(translate);  // r8 = events, r9 = revents, rdx = the event word
+            if (win) {
+                a.mov(rcx, rbp);
+                a.shl(rcx, 4);
+                a.load16(r8, ex(offsetof(ExtState, polls) + 8, rcx, 1));
+                a.load16(r9, ex(offsetof(ExtState, polls) + 10, rcx, 1));
+            } else {
+                a.load16(r8, ex(offsetof(ExtState, polls) + 4, rbp));
+                a.load16(r9, ex(offsetof(ExtState, polls) + 6, rbp));
+            }
+            a.imm(rdx, 0);
+            for (const auto& [mask, bit] : {std::pair{win ? kIn : kLinuxIn, int32_t(kNetPollRead)}, std::pair{win ? 0x10 : 4, int32_t(kNetPollWrite)},
+                                            std::pair{win ? kErr : kLinuxErr, int32_t(kNetPollErr)}}) {
+                a.mov(rax, rdx);
+                a.alu(Alu::Or, rax, bit);
+                a.test_imm(r9, mask);
+                a.cmov(CC::NE, rdx, rax);
+            }
+            const Asm::Label stored = a.label();
+            a.test_imm(r9, win ? kHup : kLinuxHup);
+            a.jcc(CC::E, stored);
+            a.alu(Alu::Or, rdx, int32_t(kNetPollHup));
+            a.test_imm(r8, win ? kIn : kLinuxIn);  // the end of the stream is there to be read
+            a.jcc(CC::E, stored);
+            a.alu(Alu::Or, rdx, int32_t(kNetPollRead));
+            a.bind(stored);
+            a.store(M{r14, 0, rbp, 8}, rdx);
+            a.test(rdx, rdx);
+            a.jcc(CC::E, none);
+            a.inc(r12);
+            a.bind(none);
+            a.inc(rbp);
+            a.alu(Alu::Cmp, rbp, r13);
+            a.jcc(CC::B, translate);
+            a.mov(rax, r12);
+            a.jmp(leave);
+        }
+        if (has(kOpNetResolve)) {  // (host, host_len, ips: u64[max], max) -> addresses stored (0: the name does not exist or has none)
+            constexpr int32_t kLoopback = 0x7F000001;
+            const Asm::Label not_literal = a.label(), one = a.label(), done = a.label(), name = a.label();
+            const M host = ex(offsetof(ExtState, names));                // the NUL-terminated private copy
+            const auto host_at = [&](Reg i, int32_t d = 0) { return M{host.base, host.disp + d, i, 1}; };
+            const auto blank = [&](Asm::Label to) {                      // rax is a blank
+                for (const char ch : {' ', '\t', '\r'}) {
+                    a.alu(Alu::Cmp, rax, ch);
+                    a.jcc(CC::E, to);
+                }
+            };
+            const auto add_ip = [&] {                                    // rax joins the r12 addresses of ips (clobbers rcx)
+                const Asm::Label loop = a.label(), put = a.label(), skip = a.label();
+                a.alu(Alu::Cmp, r12, r15);
+                a.jcc(CC::AE, skip);
+                a.imm(rcx, 0);
+                a.bind(loop);
+                a.alu(Alu::Cmp, rcx, r12);
+                a.jcc(CC::AE, put);
+                a.alu(Alu::Cmp, rax, M{r14, 0, rcx, 8});
+                a.jcc(CC::E, skip);
+                a.inc(rcx);
+                a.jmp(loop);
+                a.bind(put);
+                a.store(M{r14, 0, r12, 8}, rax);
+                a.inc(r12);
+                a.bind(skip);
+            };
+            a.bind(xh[kOpNetResolve]);
+            check_buffer(r12, r13, false);
+            a.mov(rcx, r15);
+            a.shr(rcx, 61);
+            a.jcc(CC::NE, fail);
+            a.mov(rcx, r15);
+            a.shl(rcx, 3);
+            check_buffer(r14, rcx, true);
+            a.lea(rax, M{r13, -1});
+            a.alu(Alu::Cmp, rax, int32_t(kNetResolveHostMax - 1));
+            a.jcc(CC::A, fail);
+            a.lea(rdi, host);
+            a.mov(rsi, r12);
+            a.mov(rcx, r13);
+            a.rep_movsb();
+            a.imm(rax, 0);
+            a.store8(M{rdi, 0}, rax);
+            a.imm(r12, 0);  // the number of addresses
+            a.lea(rsi, host);
+            a.call(parse_ip);
+            a.alu(Alu::Cmp, rax, -1);
+            a.jcc(CC::E, not_literal);
+            a.cmp8(M{rsi, 0}, 0);
+            a.jcc(CC::E, one);
+            a.bind(not_literal);
+            a.load(rax, host);
+            a.imm(rcx, 0x736F686C61636F6Cull);  // "localhos"
+            a.alu(Alu::Cmp, rax, rcx);
+            a.jcc(CC::NE, name);
+            a.load16(rax, M{host.base, host.disp + 8});
+            a.alu(Alu::Cmp, rax, 't');
+            a.jcc(CC::NE, name);
+            a.imm(rax, kLoopback);
+            a.bind(one);
+            if (policy.net_loopback_only) {  // "localhost" and "127.0.0.1", nothing else
+                a.imm(rcx, kLoopback);
+                a.alu(Alu::Cmp, rax, rcx);
+                a.jcc(CC::NE, fail);
+            }
+            add_ip();
+            a.jmp(done);
+            a.bind(name);
+            if (policy.net_loopback_only) {
+                a.jmp(fail);
+            } else {
+                {  // the rules of host_name_ok (jot_cap_sys.hpp): rcx = position, r8 = bytes of the label, r9 = it is all digits so far,
+                   // r10 = it starts with 0x, r11 = the previous byte
+                    const Asm::Label loop = a.label(), dot = a.label(), inside = a.label(), next = a.label(), end = a.label();
+                    a.imm(rcx, 0);
+                    a.imm(r8, 0);
+                    a.bind(loop);
+                    a.load8(rax, host_at(rcx));
+                    a.test32(rax, rax);
+                    a.jcc(CC::E, end);
+                    a.alu(Alu::Cmp, rax, '.');
+                    a.jcc(CC::E, dot);
+                    a.test(r8, r8);
+                    a.jcc(CC::NE, inside);
+                    a.imm(r9, 1);
+                    a.imm(r10, 0);
+                    a.bind(inside);
+                    a.lea(rdx, M{rax, -'0'});
+                    a.alu(Alu::Cmp, rdx, 9);
+                    a.jcc(CC::BE, next);
+                    a.imm(r9, 0);
+                    a.alu(Alu::Cmp, rax, '-');
+                    a.jcc(CC::E, next);
+                    a.alu(Alu::Cmp, rax, '_');
+                    a.jcc(CC::E, next);
+                    a.lea(rdx, M{rax, 0});
+                    a.alu(Alu::Or, rdx, 0x20);
+                    a.alu(Alu::Sub, rdx, 'a');
+                    a.alu(Alu::Cmp, rdx, 25);
+                    a.jcc(CC::A, fail);
+                    a.alu(Alu::Cmp, rdx, 'x' - 'a');
+                    a.jcc(CC::NE, next);
+                    a.alu(Alu::Cmp, r8, 1);
+                    a.jcc(CC::NE, next);
+                    a.alu(Alu::Cmp, r11, '0');
+                    a.jcc(CC::NE, next);
+                    a.imm(r10, 1);
+                    a.bind(next);
+                    a.mov(r11, rax);
+                    a.inc(r8);
+                    a.alu(Alu::Cmp, r8, 63);
+                    a.jcc(CC::A, fail);
+                    a.inc(rcx);
+                    a.jmp(loop);
+                    a.bind(dot);
+                    a.test(r8, r8);
+                    a.jcc(CC::E, fail);
+                    a.inc(rcx);
+                    a.load8(rax, host_at(rcx));
+                    a.test32(rax, rax);
+                    a.jcc(CC::E, end);  // the dot of an absolute name
+                    a.imm(r8, 0);
+                    a.jmp(loop);
+                    a.bind(end);
+                    a.test(r8, r8);
+                    a.jcc(CC::E, fail);
+                    a.alu(Alu::Or, r9, r10);
+                    a.jcc(CC::NE, fail);  // some resolvers read a last label like these as an address
+                }
+                if (win) {
+                    const Asm::Label found = a.label(), node = a.label(), skip = a.label(), end = a.label();
+                    need_ws2 = true;
+                    a.call(ws2_ready);
+                    a.test32(rax, rax);
+                    a.jcc(CC::E, fail);
+                    for (size_t q = 0; q < 48; q += 8) a.store_imm(ex(offsetof(ExtState, stat) + q), q == 8 ? 1 : 0);  // SOCK_STREAM
+                    a.imm(rax, 2);
+                    a.store32(ex(offsetof(ExtState, stat) + 4), rax);  // AF_INET
+                    a.store_imm(ex(offsetof(ExtState, tmp)), 0);
+                    a.lea(rcx, host);
+                    a.imm(rdx, 0);
+                    a.lea(r8, ex(offsetof(ExtState, stat)));
+                    a.lea(r9, ex(offsetof(ExtState, tmp)));
+                    ws2(kWs2Getaddrinfo);
+                    a.mov32(rax, rax);
+                    a.test32(rax, rax);
+                    a.jcc(CC::E, found);
+                    a.alu(Alu::Cmp, rax, 11001);  // WSAHOST_NOT_FOUND
+                    a.jcc(CC::E, done);
+                    a.alu(Alu::Cmp, rax, 11004);  // WSANO_DATA
+                    a.jcc(CC::E, done);
+                    a.jmp(fail);
+                    a.bind(found);
+                    a.load(rbp, ex(offsetof(ExtState, tmp)));
+                    a.bind(node);  // ADDRINFOA {flags, family, type, protocol, u64 addrlen, canonname, addr, next}
+                    a.test(rbp, rbp);
+                    a.jcc(CC::E, end);
+                    a.load32(rax, M{rbp, 4});
+                    a.alu(Alu::Cmp, rax, 2);
+                    a.jcc(CC::NE, skip);
+                    a.load(rax, M{rbp, 16});
+                    a.alu(Alu::Cmp, rax, 16);
+                    a.jcc(CC::B, skip);
+                    a.load(rsi, M{rbp, 32});
+                    a.load32(rax, M{rsi, 4});
+                    a.bswap32(rax);
+                    add_ip();
+                    a.bind(skip);
+                    a.load(rbp, M{rbp, 40});
+                    a.jmp(node);
+                    a.bind(end);
+                    a.load(rcx, ex(offsetof(ExtState, tmp)));
+                    ws2(kWs2Freeaddrinfo);
+                } else {
+                    // /etc/hosts, then one question to each server of /etc/resolv.conf (at most 3, twice, 5 s each) over UDP
+                    constexpr int32_t kQuery = kL2, kTry = kL3, kReply = kL4;
+                    constexpr size_t kQ = offsetof(ExtState, find), kR = offsetof(ExtState, dents), kSrv = offsetof(ExtState, dns_servers);
+                    const Asm::Label hosts_file = a.label(), resolv_file = a.label(), ask = a.label();
+                    const auto open_text = [&](Asm::Label file, Asm::Label missing) {
+                        a.imm(rdi, uint64_t(int64_t(-100)));
+                        a.lea(rsi, file);
+                        a.imm(rdx, 0x80900);  // O_RDONLY | O_CLOEXEC | O_NOCTTY | O_NONBLOCK
+                        a.imm(r10, 0);
+                        sys(257);
+                        a.test(rax, rax);
+                        a.jcc(CC::S, missing);
+                        a.mov(rbp, rax);
+                        a.store_imm(ex(offsetof(ExtState, text_at)), 0);
+                        a.store_imm(ex(offsetof(ExtState, text_end)), 0);
+                    };
+                    const auto skip_blanks = [&] {  // rsi = the next byte that is no blank, also in rax
+                        const Asm::Label loop = a.label(), step = a.label(), out = a.label();
+                        a.bind(loop);
+                        a.load8(rax, M{rsi, 0});
+                        blank(step);
+                        a.jmp(out);
+                        a.bind(step);
+                        a.inc(rsi);
+                        a.jmp(loop);
+                        a.bind(out);
+                    };
+                    {
+                        const Asm::Label line = a.label(), eof = a.label(), token = a.label(), cmp = a.label(), end = a.label(), same = a.label(),
+                                         other = a.label(), match = a.label(), servers = a.label();
+                        open_text(hosts_file, servers);
+                        a.bind(line);
+                        a.call(next_line);
+                        a.test(rax, rax);
+                        a.jcc(CC::E, eof);
+                        a.mov(rsi, rax);
+                        skip_blanks();
+                        a.call(parse_ip);
+                        a.alu(Alu::Cmp, rax, -1);
+                        a.jcc(CC::E, line);
+                        a.mov(r13, rax);
+                        a.load8(rax, M{rsi, 0});
+                        blank(token);
+                        a.jmp(line);
+                        a.bind(token);
+                        skip_blanks();
+                        a.test32(rax, rax);
+                        a.jcc(CC::E, line);
+                        a.alu(Alu::Cmp, rax, '#');
+                        a.jcc(CC::E, line);
+                        a.imm(rcx, 0);
+                        a.bind(cmp);  // the word at rsi against the host name, without regard to ASCII case and a final dot
+                        a.load8(rax, M{rsi, 0, rcx, 1});
+                        a.load8(rdx, host_at(rcx));
+                        a.test32(rax, rax);
+                        a.jcc(CC::E, end);
+                        a.alu(Alu::Cmp, rax, '#');
+                        a.jcc(CC::E, end);
+                        blank(end);
+                        a.alu(Alu::Cmp, rax, rdx);
+                        a.jcc(CC::E, same);
+                        a.mov(r8, rax);
+                        a.alu(Alu::Xor, r8, rdx);
+                        a.alu(Alu::Cmp, r8, 0x20);
+                        a.jcc(CC::NE, other);
+                        a.alu(Alu::Or, rdx, 0x20);
+                        a.alu(Alu::Sub, rdx, 'a');
+                        a.alu(Alu::Cmp, rdx, 25);
+                        a.jcc(CC::A, other);
+                        a.bind(same);
+                        a.inc(rcx);
+                        a.jmp(cmp);
+                        a.bind(end);
+                        a.test32(rdx, rdx);
+                        a.jcc(CC::E, match);
+                        a.alu(Alu::Cmp, rdx, '.');
+                        a.jcc(CC::NE, other);
+                        a.load8(rdx, host_at(rcx, 1));
+                        a.test32(rdx, rdx);
+                        a.jcc(CC::NE, other);
+                        a.bind(match);
+                        a.mov(rax, r13);
+                        add_ip();
+                        a.jmp(line);
+                        a.bind(other);  // to the end of the word
+                        a.load8(rax, M{rsi, 0});
+                        a.test32(rax, rax);
+                        a.jcc(CC::E, token);
+                        a.alu(Alu::Cmp, rax, '#');
+                        a.jcc(CC::E, token);
+                        blank(token);
+                        a.inc(rsi);
+                        a.jmp(other);
+                        a.bind(eof);
+                        close_handle(false);
+                        a.test(r12, r12);
+                        a.jcc(CC::NE, done);
+                        a.bind(servers);
+                    }
+                    {
+                        const Asm::Label line = a.label(), eof = a.label(), value = a.label(), valid = a.label(), none = a.label();
+                        a.store_imm(ex(kSrv + 24), 0);
+                        open_text(resolv_file, none);
+                        a.bind(line);
+                        a.call(next_line);
+                        a.test(rax, rax);
+                        a.jcc(CC::E, eof);
+                        a.mov(rsi, rax);
+                        a.load(rax, M{rsi, 0});
+                        a.imm(rcx, 0x76726573656D616Eull);  // "nameserv"
+                        a.alu(Alu::Cmp, rax, rcx);
+                        a.jcc(CC::NE, line);
+                        a.load16(rax, M{rsi, 8});
+                        a.alu(Alu::Cmp, rax, 0x7265);  // "er"
+                        a.jcc(CC::NE, line);
+                        a.lea(rsi, M{rsi, 10});
+                        a.load8(rax, M{rsi, 0});
+                        blank(value);
+                        a.jmp(line);
+                        a.bind(value);
+                        skip_blanks();
+                        a.call(parse_ip);
+                        a.alu(Alu::Cmp, rax, -1);
+                        a.jcc(CC::E, line);
+                        a.mov(r13, rax);
+                        a.load8(rax, M{rsi, 0});
+                        a.test32(rax, rax);
+                        a.jcc(CC::E, valid);
+                        blank(valid);
+                        a.jmp(line);
+                        a.bind(valid);
+                        a.load(rcx, ex(kSrv + 24));
+                        a.alu(Alu::Cmp, rcx, 3);
+                        a.jcc(CC::AE, line);
+                        a.store(ex(kSrv, rcx), r13);
+                        a.inc(rcx);
+                        a.store(ex(kSrv + 24), rcx);
+                        a.jmp(line);
+                        a.bind(eof);
+                        close_handle(false);
+                        a.bind(none);
+                        a.load(rcx, ex(kSrv + 24));
+                        a.test(rcx, rcx);
+                        a.jcc(CC::NE, ask);
+                        a.store_imm(ex(kSrv), kLoopback);  // the default of resolv.conf(5)
+                        a.store_imm(ex(kSrv + 24), 1);
+                        a.bind(ask);
+                    }
+                    {  // the question {id, RD, 1 question}, the name as labels, type A, class IN
+                        const Asm::Label label = a.label(), ch = a.label(), sep = a.label();
+                        a.imm(rax, 0x0000010000010000ull);
+                        a.store(ex(kQ), rax);
+                        a.store_imm(ex(kQ + 8), 0);
+                        a.lea(rsi, host);
+                        a.lea(rdi, ex(kQ + 12));
+                        a.bind(label);
+                        a.mov(r8, rdi);
+                        a.inc(rdi);
+                        a.bind(ch);
+                        a.load8(rax, M{rsi, 0});
+                        a.test32(rax, rax);
+                        a.jcc(CC::E, sep);
+                        a.inc(rsi);
+                        a.alu(Alu::Cmp, rax, '.');
+                        a.jcc(CC::E, sep);
+                        a.store8(M{rdi, 0}, rax);
+                        a.inc(rdi);
+                        a.jmp(ch);
+                        a.bind(sep);
+                        a.lea(rax, M{rdi, -1});
+                        a.alu(Alu::Sub, rax, r8);
+                        a.store8(M{r8, 0}, rax);
+                        a.cmp8(M{rsi, 0}, 0);
+                        a.jcc(CC::NE, label);
+                        a.imm(rax, 0);
+                        a.store8(M{rdi, 0}, rax);
+                        a.imm(rax, 0x01000100);
+                        a.store32(M{rdi, 1}, rax);
+                        a.lea(rax, ex(kQ));
+                        a.alu(Alu::Sub, rdi, rax);
+                        a.alu(Alu::Add, rdi, 5);
+                        a.store(M{rsp, kQuery}, rdi);
+                        a.store_imm(M{rsp, kTry}, 0);
+                    }
+                    const Asm::Label attempt = a.here(), first = a.label(), seeded = a.label(), give_up = a.label(), receive = a.label(),
+                                     reply = a.label(), cmp = a.label(), rr = a.label(), nm = a.label(), ptr = a.label(),
+                                     nul = a.label(), skip = a.label(), parsed = a.label();
+                    a.load(rcx, M{rsp, kTry});
+                    a.load(rdx, ex(kSrv + 24));
+                    a.lea(rax, M{rdx, 0, rdx, 1});
+                    a.alu(Alu::Cmp, rcx, rax);
+                    a.jcc(CC::AE, fail);
+                    a.lea(rax, M{rcx, 1});
+                    a.store(M{rsp, kTry}, rax);
+                    a.alu(Alu::Cmp, rcx, rdx);
+                    a.jcc(CC::B, first);
+                    a.alu(Alu::Sub, rcx, rdx);
+                    a.bind(first);
+                    a.load(r13, ex(kSrv, rcx));
+                    a.lea(rdi, ex(offsetof(ExtState, tmp)));  // a new random ID for every question
+                    a.imm(rsi, 2);
+                    a.imm(rdx, 0);
+                    sys(318);
+                    a.alu(Alu::Cmp, rax, 2);
+                    a.jcc(CC::E, seeded);
+                    a.imm(rdi, 1);
+                    a.lea(rsi, ex(offsetof(ExtState, ts)));
+                    sys(228);
+                    a.load(rax, ex(offsetof(ExtState, ts) + 8));
+                    a.shr(rax, 4);
+                    a.store(ex(offsetof(ExtState, tmp)), rax);
+                    a.bind(seeded);
+                    a.load16(rax, ex(offsetof(ExtState, tmp)));
+                    a.store16(ex(kQ), rax);
+                    a.imm(rdx, 53);
+                    build_sa(r13, rdx);
+                    new_sock(2);
+                    a.mov(rdi, rbp);
+                    a.lea(rsi, ex(offsetof(ExtState, sa)));
+                    a.imm(rdx, 16);
+                    sys(42);  // connect: datagrams from anybody else are not delivered
+                    a.test(rax, rax);
+                    a.jcc(CC::NE, give_up);
+                    a.mov(rdi, rbp);
+                    a.lea(rsi, ex(kQ));
+                    a.load(rdx, M{rsp, kQuery});
+                    a.imm(r10, 0x4000);  // MSG_NOSIGNAL
+                    a.imm(r8, 0);
+                    a.imm(r9, 0);
+                    sys(44);
+                    a.alu(Alu::Cmp, rax, M{rsp, kQuery});
+                    a.jcc(CC::NE, give_up);
+                    a.imm(r13, 5000);
+                    set_deadline(r13);
+                    a.bind(receive);
+                    wait_for(false);
+                    a.jcc(CC::LE, give_up);
+                    a.mov(rdi, rbp);
+                    a.lea(rsi, ex(kR));
+                    a.imm(rdx, 4096);
+                    a.imm(r10, 0);
+                    a.imm(r8, 0);
+                    a.imm(r9, 0);
+                    sys(45);
+                    a.test(rax, rax);
+                    a.jcc(CC::NS, reply);
+                    retry(receive, false);
+                    a.bind(give_up);
+                    close_sock();
+                    a.jmp(attempt);
+                    a.bind(reply);  // it must carry the ID and repeat the question
+                    a.store(M{rsp, kReply}, rax);
+                    a.load(rdx, M{rsp, kQuery});
+                    a.alu(Alu::Cmp, rax, rdx);
+                    a.jcc(CC::B, receive);
+                    a.load16(rax, ex(kR));
+                    a.load16(rcx, ex(kQ));
+                    a.alu(Alu::Cmp, rax, rcx);
+                    a.jcc(CC::NE, receive);
+                    a.load8(rax, ex(kR + 2));
+                    a.test_imm(rax, 0x80);  // QR
+                    a.jcc(CC::E, receive);
+                    a.load16(rax, ex(kR + 4));
+                    a.alu(Alu::Cmp, rax, 0x100);
+                    a.jcc(CC::NE, receive);
+                    a.imm(rcx, 12);
+                    a.bind(cmp);
+                    a.load8(rax, ex(kR, rcx, 1));
+                    a.load8(rsi, ex(kQ, rcx, 1));
+                    a.alu(Alu::Cmp, rax, rsi);
+                    a.jcc(CC::NE, receive);
+                    a.inc(rcx);
+                    a.alu(Alu::Cmp, rcx, rdx);
+                    a.jcc(CC::B, cmp);
+                    close_sock();
+                    a.imm(r12, 0);             // nothing of an earlier reply that was cut off
+                    a.load8(rax, ex(kR + 3));
+                    a.alu(Alu::And, rax, 15);  // RCODE
+                    a.alu(Alu::Cmp, rax, 3);
+                    a.jcc(CC::E, done);        // NXDOMAIN
+                    a.test(rax, rax);
+                    a.jcc(CC::NE, attempt);
+                    a.lea(r8, ex(kR));
+                    a.load(r9, M{rsp, kQuery});
+                    a.load(r11, M{rsp, kReply});
+                    a.load8(r10, M{r8, 6});
+                    a.shl(r10, 8);
+                    a.load8(rax, M{r8, 7});
+                    a.alu(Alu::Or, r10, rax);
+                    a.bind(rr);                // answer records: a name, {type, class, ttl, u16 length}, data
+                    a.test(r10, r10);
+                    a.jcc(CC::E, parsed);
+                    a.dec(r10);
+                    a.bind(nm);
+                    a.alu(Alu::Cmp, r9, r11);
+                    a.jcc(CC::AE, attempt);
+                    a.load8(rax, M{r8, 0, r9, 1});
+                    a.test32(rax, rax);
+                    a.jcc(CC::E, nul);
+                    a.alu(Alu::Cmp, rax, 0xC0);
+                    a.jcc(CC::AE, ptr);
+                    a.alu(Alu::Cmp, rax, 63);
+                    a.jcc(CC::A, attempt);
+                    a.lea(r9, M{r9, 1, rax, 1});
+                    a.jmp(nm);
+                    a.bind(ptr);
+                    a.inc(r9);
+                    a.bind(nul);
+                    a.inc(r9);
+                    a.lea(rcx, M{r9, 10});
+                    a.alu(Alu::Cmp, rcx, r11);
+                    a.jcc(CC::A, attempt);
+                    a.load32(rdx, M{r8, 0, r9, 1});
+                    a.load8(rsi, M{r8, 8, r9, 1});
+                    a.shl(rsi, 8);
+                    a.load8(rax, M{r8, 9, r9, 1});
+                    a.alu(Alu::Or, rsi, rax);
+                    a.mov(r9, rcx);
+                    a.lea(rdi, M{r9, 0, rsi, 1});
+                    a.alu(Alu::Cmp, rdi, r11);
+                    a.jcc(CC::A, attempt);
+                    a.alu(Alu::Cmp, rdx, 0x01000100);
+                    a.jcc(CC::NE, skip);
+                    a.alu(Alu::Cmp, rsi, 4);
+                    a.jcc(CC::NE, skip);
+                    a.load32(rax, M{r8, 0, r9, 1});
+                    a.bswap32(rax);
+                    add_ip();
+                    a.bind(skip);
+                    a.mov(r9, rdi);
+                    a.jmp(rr);
+                    a.bind(parsed);
+                    a.test(r12, r12);
+                    a.jcc(CC::NE, done);
+                    a.load8(rax, ex(kR + 2));
+                    a.test_imm(rax, 2);        // TC: an empty reply that was cut off says nothing
+                    a.jcc(CC::NE, attempt);
+                    a.jmp(done);
+                    a.bind(hosts_file);
+                    a.bytes(std::string_view("/etc/hosts\0", 11));
+                    a.bind(resolv_file);
+                    a.bytes(std::string_view("/etc/resolv.conf\0", 17));
+                }
+            }
+            a.bind(done);
+            a.mov(rax, r12);
+            a.jmp(leave);
+        }
+        if (has(kOpTtyMode)) {  // (1 raw | 0 restore) -> 1 the terminal was switched, 0 no terminal (or nothing to restore)
+            const Asm::Label raw = a.label(), none = a.label(), saved = a.label(), no_out = a.label();
+            a.bind(xh[kOpTtyMode]);
+            a.alu(Alu::Cmp, r12, 1);
+            a.jcc(CC::A, fail);
+            a.jcc(CC::E, raw);
+            emit_tty_restore(a, os, L.ext_at);
+            a.jmp(leave);
+            a.bind(raw);
+            if (win) {
+                need_fn(kSysGetConsoleMode, fail);
+                need_fn(kSysSetConsoleMode, fail);
+                a.store_imm(M{rsp, kLocal0}, 0);
+                a.store_imm(M{rsp, kLocal1}, 0);
+                a.imm(rcx, uint32_t(-10));
+                a.call_iat(kGetStdHandle);
+                a.mov(rbp, rax);
+                a.mov(rcx, rbp);
+                a.lea(rdx, M{rsp, kLocal0});
+                call_sys(kSysGetConsoleMode);
+                a.test32(rax, rax);
+                a.jcc(CC::E, none);
+                a.imm(rcx, uint32_t(-11));
+                a.call_iat(kGetStdHandle);
+                a.mov(r13, rax);
+                a.mov(rcx, r13);
+                a.lea(rdx, M{rsp, kLocal1});
+                call_sys(kSysGetConsoleMode);
+                a.test32(rax, rax);
+                a.jcc(CC::NE, no_out);
+                a.imm(r13, 0);  // stdout is no console
+                a.bind(no_out);
+                a.load(rax, ex(offsetof(ExtState, tty_saved)));
+                a.test(rax, rax);
+                a.jcc(CC::NE, saved);
+                a.store_imm(ex(offsetof(ExtState, tty_saved)), 1);
+                a.store(ex(offsetof(ExtState, tty_in)), rbp);
+                a.load(rax, M{rsp, kLocal0});
+                a.store(ex(offsetof(ExtState, tty_in) + 8), rax);
+                a.store(ex(offsetof(ExtState, tty_out)), r13);
+                a.load(rax, M{rsp, kLocal1});
+                a.store(ex(offsetof(ExtState, tty_out) + 8), rax);
+                a.bind(saved);
+                a.mov(rcx, rbp);
+                a.load(rdx, M{rsp, kLocal0});
+                a.alu(Alu::And, rdx, ~7);      // ENABLE_PROCESSED_INPUT | ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT
+                a.alu(Alu::Or, rdx, 0x200);    // ENABLE_VIRTUAL_TERMINAL_INPUT
+                call_sys(kSysSetConsoleMode);
+                a.test32(rax, rax);
+                a.jcc(CC::E, fail);
+                const Asm::Label switched = a.label();
+                a.test(r13, r13);
+                a.jcc(CC::E, switched);
+                a.mov(rcx, r13);
+                a.load(rdx, M{rsp, kLocal1});
+                a.alu(Alu::Or, rdx, 5);        // ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING
+                call_sys(kSysSetConsoleMode);
+                a.test32(rax, rax);
+                a.jcc(CC::E, fail);
+                a.bind(switched);
+            } else {
+                constexpr size_t kT = offsetof(ExtState, tty_termios) + 40;  // {iflag, oflag, cflag, lflag, u8 line, u8 cc[19]}
+                a.imm(rdi, 0);
+                a.imm(rsi, 0x5401);  // TCGETS
+                a.lea(rdx, ex(kT));
+                sys(16);             // ioctl
+                a.test(rax, rax);
+                a.jcc(CC::NE, none);
+                a.load(rax, ex(offsetof(ExtState, tty_saved)));
+                a.test(rax, rax);
+                a.jcc(CC::NE, saved);
+                for (size_t q = 0; q < 40; q += 8) {
+                    a.load(rax, ex(kT + q));
+                    a.store(ex(kT + q - 40), rax);
+                }
+                a.store_imm(ex(offsetof(ExtState, tty_saved)), 1);
+                a.bind(saved);
+                a.load32(rax, ex(kT));
+                a.alu(Alu::And, rax, ~0x5EB);   // IGNBRK | BRKINT | PARMRK | ISTRIP | INLCR | IGNCR | ICRNL | IXON
+                a.store32(ex(kT), rax);
+                a.load32(rax, ex(kT + 12));
+                a.alu(Alu::And, rax, ~0x804B);  // ISIG | ICANON | ECHO | ECHONL | IEXTEN
+                a.store32(ex(kT + 12), rax);
+                a.imm(rax, 0);
+                a.store8(ex(kT + 17 + 5), rax);  // VTIME
+                a.imm(rax, 1);
+                a.store8(ex(kT + 17 + 6), rax);  // VMIN
+                a.imm(rdi, 0);
+                a.imm(rsi, 0x5402);  // TCSETS
+                a.lea(rdx, ex(kT));
+                sys(16);
+                a.test(rax, rax);
+                a.jcc(CC::NE, fail);
+            }
+            a.imm(rax, 1);
+            a.jmp(leave);
+            a.bind(none);
+            a.imm(rax, 0);
+            a.jmp(leave);
+        }
+        if (has(kOpTtyReadKey)) {  // (timeout_ms) -> byte | UINT64_MAX - 1 timeout
+            const Asm::Label again = a.label(), timeout = a.label(), got = a.label();
+            a.bind(xh[kOpTtyReadKey]);
+            a.imm(r13, 1);
+            check_bytes(r13);
+            set_deadline(r12);
+            if (win) {
+                const Asm::Label pop = a.label(), left = a.label(), stream = a.label(), read = a.label(), wait = a.label(), low = a.label(),
+                                 plain = a.label(), alone = a.label(), more = a.label(), lead = a.label(), ascii = a.label();
+                for (const uint32_t k : {kSysGetConsoleMode, kSysWaitForSingleObject, kSysGetNumberOfConsoleInputEvents, kSysReadConsoleInputW,
+                                         kSysPeekNamedPipe}) {
+                    need_fn(k, fail);
+                }
+                a.imm(rcx, uint32_t(-10));
+                a.call_iat(kGetStdHandle);
+                a.mov(rbp, rax);
+                a.bind(again);
+                a.load(rcx, ex(offsetof(ExtState, tty_npending)));
+                a.test(rcx, rcx);
+                a.jcc(CC::NE, pop);
+                a.call(now_ms);
+                a.load(r13, ex(offsetof(ExtState, deadline)));  // r13 = the milliseconds left
+                a.alu(Alu::Sub, r13, rax);
+                a.jcc(CC::NS, left);
+                a.imm(r13, 0);
+                a.bind(left);
+                a.mov(rcx, rbp);
+                a.lea(rdx, M{rsp, kLocal0});
+                call_sys(kSysGetConsoleMode);
+                a.test32(rax, rax);
+                a.jcc(CC::E, stream);
+                a.mov(rcx, rbp);
+                a.mov(rdx, r13);
+                call_sys(kSysWaitForSingleObject);
+                a.mov32(rax, rax);
+                a.alu(Alu::Cmp, rax, 0x102);  // WAIT_TIMEOUT
+                a.jcc(CC::E, timeout);
+                a.test32(rax, rax);
+                a.jcc(CC::NE, fail);
+                a.store_imm(M{rsp, kLocal1}, 0);
+                a.mov(rcx, rbp);
+                a.lea(rdx, M{rsp, kLocal1});
+                call_sys(kSysGetNumberOfConsoleInputEvents);
+                a.test32(rax, rax);
+                a.jcc(CC::E, fail);
+                a.load32(rax, M{rsp, kLocal1});
+                a.test32(rax, rax);
+                a.jcc(CC::E, wait);
+                a.mov(rcx, rbp);
+                a.lea(rdx, ex(offsetof(ExtState, stat)));  // INPUT_RECORD
+                a.imm(r8, 1);
+                a.lea(r9, M{rsp, kLocal1});
+                call_sys(kSysReadConsoleInputW);
+                a.test32(rax, rax);
+                a.jcc(CC::E, fail);
+                a.load16(rax, ex(offsetof(ExtState, stat)));
+                a.alu(Alu::Cmp, rax, 1);  // KEY_EVENT
+                a.jcc(CC::NE, again);
+                a.load32(rax, ex(offsetof(ExtState, stat) + 4));  // bKeyDown
+                a.test32(rax, rax);
+                a.jcc(CC::E, again);
+                a.load16(rax, ex(offsetof(ExtState, stat) + 14));  // uChar
+                a.test32(rax, rax);
+                a.jcc(CC::E, again);
+                a.lea(rcx, M{rax, -0xD800});
+                a.alu(Alu::Cmp, rcx, 0x3FF);
+                a.jcc(CC::A, low);
+                a.store(ex(offsetof(ExtState, tty_high)), rax);
+                a.jmp(again);
+                a.bind(low);
+                a.lea(rcx, M{rax, -0xDC00});
+                a.alu(Alu::Cmp, rcx, 0x3FF);
+                a.jcc(CC::A, plain);
+                a.load(rax, ex(offsetof(ExtState, tty_high)));
+                a.test(rax, rax);
+                a.jcc(CC::E, alone);
+                a.alu(Alu::Sub, rax, 0xD800);
+                a.shl(rax, 10);
+                a.lea(rax, M{rax, 0x10000, rcx, 1});
+                a.jmp(plain);
+                a.bind(alone);
+                a.imm(rax, 0xFFFD);
+                a.bind(plain);  // rax = the code point; rdx collects its UTF-8 bytes from the last to the first, rcx counts them
+                a.store_imm(ex(offsetof(ExtState, tty_high)), 0);
+                a.imm(rcx, 1);
+                a.mov(rdx, rax);
+                a.alu(Alu::Cmp, rax, 0x80);
+                a.jcc(CC::B, ascii);
+                a.imm(rdx, 0);
+                a.imm(r8, 0x1F);  // the largest value the lead byte can hold
+                a.bind(more);
+                a.shl(rdx, 8);
+                a.mov(r9, rax);
+                a.alu(Alu::And, r9, 0x3F);
+                a.alu(Alu::Or, r9, 0x80);
+                a.alu(Alu::Or, rdx, r9);
+                a.shr(rax, 6);
+                a.inc(rcx);
+                a.alu(Alu::Cmp, rax, r8);
+                a.jcc(CC::BE, lead);
+                a.shr(r8, 1);
+                a.jmp(more);
+                a.bind(lead);
+                a.shl(rdx, 8);
+                a.imm(r9, 0xFE);
+                a.alu(Alu::Sub, r9, r8);
+                a.alu(Alu::Sub, r9, r8);
+                a.alu(Alu::Or, rax, r9);
+                a.alu(Alu::Or, rdx, rax);
+                a.bind(ascii);
+                a.store(ex(offsetof(ExtState, tty_pending)), rdx);
+                a.store(ex(offsetof(ExtState, tty_npending)), rcx);
+                a.jmp(again);
+                a.bind(pop);
+                a.load(rax, ex(offsetof(ExtState, tty_pending)));
+                a.mov(r12, rax);
+                a.alu(Alu::And, r12, 0xFF);
+                a.shr(rax, 8);
+                a.store(ex(offsetof(ExtState, tty_pending)), rax);
+                a.dec(rcx);
+                a.store(ex(offsetof(ExtState, tty_npending)), rcx);
+                a.jmp(got);
+                a.bind(stream);  // a pipe or a file
+                a.mov(rcx, rbp);
+                a.call_iat(kGetFileType);
+                a.alu(Alu::Cmp, rax, 3);  // FILE_TYPE_PIPE
+                a.jcc(CC::NE, read);
+                a.store_imm(M{rsp, kLocal1}, 0);
+                a.mov(rcx, rbp);
+                a.imm(rdx, 0);
+                a.imm(r8, 0);
+                a.imm(r9, 0);
+                a.lea(rax, M{rsp, kLocal1});
+                a.store(M{rsp, 32}, rax);
+                a.store_imm(M{rsp, 40}, 0);
+                call_sys(kSysPeekNamedPipe);
+                a.test32(rax, rax);
+                a.jcc(CC::E, fail);
+                a.load32(rax, M{rsp, kLocal1});
+                a.test32(rax, rax);
+                a.jcc(CC::NE, read);
+                a.bind(wait);
+                a.test(r13, r13);
+                a.jcc(CC::E, timeout);
+                a.imm(rcx, 5);
+                a.alu(Alu::Cmp, r13, rcx);
+                a.cmov(CC::B, rcx, r13);
+                a.call_iat(kSleep);
+                a.jmp(again);
+                a.bind(read);
+                a.lea(r14, ex(offsetof(ExtState, tmp)));
+                a.imm(r15, 1);
+                a.imm(r12, 0);
+                read_some(/*once=*/true, fail);
+                a.test(r12, r12);
+                a.jcc(CC::E, fail);
+                a.load8(r12, ex(offsetof(ExtState, tmp)));
+            } else {
+                a.imm(rbp, 0);
+                a.bind(again);
+                wait_for(false);
+                a.jcc(CC::S, fail);
+                a.jcc(CC::E, timeout);
+                a.imm(rdi, 0);
+                a.lea(rsi, ex(offsetof(ExtState, tmp)));
+                a.imm(rdx, 1);
+                sys(0);  // read
+                a.alu(Alu::Cmp, rax, -4);
+                a.jcc(CC::E, again);
+                a.alu(Alu::Cmp, rax, -11);
+                a.jcc(CC::E, again);
+                a.alu(Alu::Cmp, rax, 1);
+                a.jcc(CC::NE, fail);
+                a.load8(r12, ex(offsetof(ExtState, tmp)));
+            }
+            a.bind(got);
+            a.imm(r13, 1);
+            charge(r13);
+            a.mov(rax, r12);
+            a.jmp(leave);
+            a.bind(timeout);
+            a.imm(rax, UINT64_MAX - 1);
+            a.jmp(leave);
+        }
+        if (has(kOpTtySize)) {  // (out: {columns, rows}) -> 0; 80 x 24 when stdout is no terminal
+            const Asm::Label known = a.label();
+            a.bind(xh[kOpTtySize]);
+            a.imm(rcx, 16);
+            check_buffer(r12, rcx, true);
+            a.imm(r13, 80);
+            a.imm(r14, 24);
+            if (win) {
+                need_fn(kSysGetConsoleScreenBufferInfo, known);
+                a.imm(rcx, uint32_t(-11));
+                a.call_iat(kGetStdHandle);
+                a.mov(rcx, rax);
+                a.lea(rdx, ex(offsetof(ExtState, stat)));
+                call_sys(kSysGetConsoleScreenBufferInfo);
+                a.test32(rax, rax);
+                a.jcc(CC::E, known);
+                a.load16(rcx, ex(offsetof(ExtState, stat) + 14));  // srWindow {left, top, right, bottom} at +10
+                a.load16(rax, ex(offsetof(ExtState, stat) + 10));
+                a.alu(Alu::Sub, rcx, rax);
+                a.load16(rdx, ex(offsetof(ExtState, stat) + 16));
+                a.load16(rax, ex(offsetof(ExtState, stat) + 12));
+                a.alu(Alu::Sub, rdx, rax);
+                a.inc(rcx);
+                a.inc(rdx);
+            } else {
+                a.imm(rdi, 1);
+                a.imm(rsi, 0x5413);  // TIOCGWINSZ
+                a.lea(rdx, ex(offsetof(ExtState, stat)));
+                sys(16);
+                a.test(rax, rax);
+                a.jcc(CC::NE, known);
+                a.load16(rcx, ex(offsetof(ExtState, stat) + 2));
+                a.load16(rdx, ex(offsetof(ExtState, stat)));
+            }
+            a.test(rcx, rcx);
+            a.jcc(CC::LE, known);
+            a.test(rdx, rdx);
+            a.jcc(CC::LE, known);
+            a.mov(r13, rcx);
+            a.mov(r14, rdx);
+            a.bind(known);
+            a.store(M{r12, 0}, r13);
+            a.store(M{r12, 8}, r14);
+            a.imm(rax, 0);
+            a.jmp(leave);
+        }
         if (has(kOpFfiCall)) {  // a standalone executable has no host function table: every slot is denied
             a.bind(xh[kOpFfiCall]);
             a.jmp(fail);
@@ -3663,6 +5170,175 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
                 a.ret();
             }
         }
+        if (need_sys) {  // sys_fn(eax = k) -> rax = the function kSysNames[k], 0: there is none (clobbers the volatile registers)
+            const Asm::Label out = a.label(), other = a.label(), have = a.label(), skip = a.label(), ch = a.label(), found = a.label(),
+                             names = a.label();
+            const std::array<Asm::Label, 3> dll = {a.label(), a.label(), a.label()};
+            a.bind(sys_fn);
+            a.alu(Alu::Sub, rsp, 56);
+            a.store(M{rsp, 40}, rax);
+            a.load(rax, ex(offsetof(ExtState, sys), rax));
+            a.test(rax, rax);
+            a.jcc(CC::NE, out);
+            a.load(rax, M{rsp, 40});
+            a.alu(Alu::Cmp, rax, int32_t(kSysKernel));
+            a.jcc(CC::AE, other);
+            a.lea(rcx, dll[0]);
+            a.call_iat(kLoadLibraryA);
+            a.jmp(have);
+            a.bind(other);  // LoadLibraryExA(name, NULL, LOAD_LIBRARY_SEARCH_SYSTEM32)
+            a.imm(rax, kSysLoadLibraryExA);
+            a.call(sys_fn);
+            a.test(rax, rax);
+            a.jcc(CC::E, out);
+            a.lea(rcx, dll[1]);
+            a.lea(rdx, dll[2]);
+            a.load(r8, M{rsp, 40});
+            a.alu(Alu::Cmp, r8, int32_t(kSysBCryptGenRandom));
+            a.cmov(CC::NE, rcx, rdx);
+            a.imm(rdx, 0);
+            a.imm(r8, 0x800);
+            call_sys(kSysLoadLibraryExA);
+            a.bind(have);
+            a.test(rax, rax);
+            a.jcc(CC::E, out);
+            a.mov(rcx, rax);
+            a.lea(rdx, names);
+            a.load(r8, M{rsp, 40});
+            a.bind(skip);
+            a.test(r8, r8);
+            a.jcc(CC::E, found);
+            a.bind(ch);
+            a.load8(rax, M{rdx, 0});
+            a.inc(rdx);
+            a.test32(rax, rax);
+            a.jcc(CC::NE, ch);
+            a.dec(r8);
+            a.jmp(skip);
+            a.bind(found);
+            a.call_iat(kGetProcAddress);
+            a.load(rcx, M{rsp, 40});
+            a.store(ex(offsetof(ExtState, sys), rcx), rax);
+            a.bind(out);
+            a.alu(Alu::Add, rsp, 56);
+            a.ret();
+            a.bind(dll[0]);
+            a.bytes(std::string_view("kernel32.dll\0", 13));
+            a.bind(dll[1]);
+            a.bytes(std::string_view("bcrypt.dll\0", 11));
+            a.bind(dll[2]);
+            a.bytes(std::string_view("advapi32.dll\0", 13));
+            a.bind(names);
+            for (const std::string_view s : kSysNames) {
+                a.bytes(s);
+                a.bytes(std::string_view("\0", 1));
+            }
+        }
+        if (has(kOpNetResolve)) {  // parse_ip(rsi) -> rax = the address of the dotted quad at rsi (parse_ipv4), rsi behind it; -1: none
+            const Asm::Label part = a.label(), digit = a.label(), end = a.label(), first = a.label(), bad = a.label();
+            a.bind(parse_ip);
+            a.imm(r8, 0);  // the address so far
+            a.imm(r9, 4);
+            a.bind(part);
+            a.imm(rcx, 0);  // digits
+            a.imm(rdx, 0);  // their value
+            a.bind(digit);
+            a.load8(rax, M{rsi, 0});
+            a.lea(r11, M{rax, -'0'});
+            a.alu(Alu::Cmp, r11, 9);
+            a.jcc(CC::A, end);
+            a.alu(Alu::Cmp, rcx, 3);
+            a.jcc(CC::E, bad);
+            a.test(rcx, rcx);
+            a.jcc(CC::E, first);
+            a.test(rdx, rdx);  // a leading zero: octal to some
+            a.jcc(CC::E, bad);
+            a.bind(first);
+            a.lea(rdx, M{rdx, 0, rdx, 4});
+            a.lea(rdx, M{r11, 0, rdx, 2});
+            a.inc(rcx);
+            a.inc(rsi);
+            a.jmp(digit);
+            a.bind(end);
+            a.test(rcx, rcx);
+            a.jcc(CC::E, bad);
+            a.alu(Alu::Cmp, rdx, 255);
+            a.jcc(CC::A, bad);
+            a.shl(r8, 8);
+            a.alu(Alu::Or, r8, rdx);
+            a.dec(r9);
+            const Asm::Label done = a.label();
+            a.jcc(CC::E, done);
+            a.alu(Alu::Cmp, rax, '.');
+            a.jcc(CC::NE, bad);
+            a.inc(rsi);
+            a.jmp(part);
+            a.bind(bad);
+            a.imm(r8, UINT64_MAX);
+            a.bind(done);
+            a.mov(rax, r8);
+            a.ret();
+        }
+        if (has(kOpNetResolve) && !win) {
+            // next_line(rbp = a text file) -> rax = its next line, NUL-terminated in ExtState::dents, 0: the end, an error or a line
+            // that does not fit (clobbers rcx, rdx, rsi, rdi, r8, r9, r11)
+            const Asm::Label scan = a.label(), more = a.label(), found = a.label(), last = a.label(), none = a.label(), read = a.label();
+            constexpr size_t kText = offsetof(ExtState, dents), kAt = offsetof(ExtState, text_at), kEnd = offsetof(ExtState, text_end);
+            a.bind(next_line);
+            a.load(r8, ex(kAt));
+            a.load(r9, ex(kEnd));
+            a.mov(rcx, r8);
+            a.bind(scan);
+            a.alu(Alu::Cmp, rcx, r9);
+            a.jcc(CC::AE, more);
+            a.cmp8(ex(kText, rcx, 1), '\n');
+            a.jcc(CC::E, found);
+            a.inc(rcx);
+            a.jmp(scan);
+            a.bind(found);
+            a.imm(rax, 0);
+            a.store8(ex(kText, rcx, 1), rax);
+            a.inc(rcx);
+            a.store(ex(kAt), rcx);
+            a.lea(rax, ex(kText, r8, 1));
+            a.ret();
+            a.bind(more);  // the unfinished line moves to the front, and the file fills the rest
+            a.mov(rcx, r9);
+            a.alu(Alu::Sub, rcx, r8);
+            a.mov(r9, rcx);
+            a.lea(rsi, ex(kText, r8, 1));
+            a.lea(rdi, ex(kText));
+            a.rep_movsb();
+            a.store_imm(ex(kAt), 0);
+            a.store(ex(kEnd), r9);
+            a.bind(read);
+            a.imm(rdx, kExtDentsBytes - 1);
+            a.alu(Alu::Sub, rdx, r9);
+            a.jcc(CC::E, none);
+            a.mov(rdi, rbp);
+            a.lea(rsi, ex(kText, r9, 1));
+            sys(0);
+            a.alu(Alu::Cmp, rax, -4);
+            a.jcc(CC::E, read);
+            a.test(rax, rax);
+            a.jcc(CC::LE, last);
+            a.alu(Alu::Add, r9, rax);
+            a.store(ex(kEnd), r9);
+            a.imm(r8, 0);
+            a.imm(rcx, 0);
+            a.jmp(scan);
+            a.bind(last);  // a last line without a line feed
+            a.test(r9, r9);
+            a.jcc(CC::E, none);
+            a.imm(rax, 0);
+            a.store8(ex(kText, r9, 1), rax);
+            a.store(ex(kAt), r9);
+            a.lea(rax, ex(kText));
+            a.ret();
+            a.bind(none);
+            a.imm(rax, 0);
+            a.ret();
+        }
         if (need_strcmp) {  // strcmp(rdi, rsi) -> rax < 0 / 0 / > 0, byte-wise unsigned (clobbers rcx, rdx)
             const Asm::Label l = a.label(), d = a.label();
             a.bind(strcmp_sub);
@@ -3807,7 +5483,8 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
     // embedded NUL it drops its return address and leaves through `fail`.
     const bool ext_path = ext && (((cfg.ext_ops >> kOpEnvGet) & 1u) != 0 || ((cfg.ext_ops >> kOpFsOpen) & 1u) != 0 ||
                                   ((cfg.ext_ops >> kOpFsStat) & 1u) != 0 || ((cfg.ext_ops >> kOpFsMkdir) & 1u) != 0 ||
-                                  ((cfg.ext_ops >> kOpFsRemove) & 1u) != 0 || ((cfg.ext_ops >> kOpFsReaddir) & 1u) != 0);
+                                  ((cfg.ext_ops >> kOpFsRemove) & 1u) != 0 || ((cfg.ext_ops >> kOpFsReaddir) & 1u) != 0 ||
+                                  ((cfg.ext_ops >> kOpFsRename) & 1u) != 0);
     if (granted(kOpFsRead) || granted(kOpFsWrite) || ext_path) {
         const Asm::Label bad = a.label();
         a.bind(take_path);
@@ -4161,6 +5838,10 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
         a.alu(Alu::Or, rax, rdi);
         a.store(nt(offsetof(NtState, name)), rax);  // Length | MaximumLength
         a.bind(open);
+        a.imm(rax, 1);
+        a.load(rcx, M{rsp, kAccess});             // 0 (cap.fs_rename): the judged name in NtState::name is all that is wanted
+        a.test(rcx, rcx);
+        a.jcc(CC::E, out);
         a.lea(rcx, nt(offsetof(NtState, handle)));
         a.load(rdx, M{rsp, kAccess});
         a.lea(r8, nt(offsetof(NtState, oa)));
@@ -4469,6 +6150,12 @@ inline void emit_start(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body, Asm
         a.store(st(offsetof(CapRuntimeState, stack_min)), rax);
     }
     a.call(body);
+    if (cfg.uses_cap_gate && ((cfg.ext_ops >> kOpTtyMode) & 1u) != 0) {  // Phase 4.7A: leave the terminal as it was found
+        a.mov(r13, rax);
+        a.lea(rbx, Sym::Data, kCtxAt);
+        emit_tty_restore(a, os, t_layout.ext_at);
+        a.mov(rax, r13);
+    }
     if (cfg.ret_void) a.imm(rax, 0);
     else a.normalize_rax(cfg.ret);
     exit_with_rax();
