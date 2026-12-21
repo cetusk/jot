@@ -50,6 +50,13 @@ namespace jot {
 // =====================================================================================
 using Digest = std::array<uint8_t, 32>;
 
+// Overwrites memory that held key material or a keyed state. The volatile stores survive dead-store elimination.
+inline void secure_zero(void* p, size_t n) noexcept {
+    volatile uint8_t* b = static_cast<volatile uint8_t*>(p);
+    for (; n >= 8 && (reinterpret_cast<uintptr_t>(b) & 7) == 0; b += 8, n -= 8) *reinterpret_cast<volatile uint64_t*>(b) = 0;
+    for (; n != 0; ++b, --n) *b = 0;
+}
+
 class Sha256 {
 public:
     Sha256() noexcept { reset(); }
@@ -109,9 +116,7 @@ public:
         uint8_t pad[72] = {0x80};
         const size_t pad_len = (buf_len_ < 56) ? (56 - buf_len_) : (120 - buf_len_);
         for (int i = 0; i < 8; ++i) pad[pad_len + size_t(i)] = uint8_t(bits >> (56 - 8 * i));
-        const uint64_t saved_total = total_;
         update(std::span<const uint8_t>(pad, pad_len + 8));
-        total_ = saved_total;
         Digest out{};
         for (int i = 0; i < 8; ++i) {
             out[size_t(4 * i + 0)] = uint8_t(h_[i] >> 24);
@@ -119,6 +124,9 @@ public:
             out[size_t(4 * i + 2)] = uint8_t(h_[i] >> 8);
             out[size_t(4 * i + 3)] = uint8_t(h_[i]);
         }
+        // The last block and its message schedule may hold key bytes (HMAC): neither outlives the hash.
+        secure_zero(buf_, sizeof(buf_));
+        secure_zero(w_, sizeof(w_));
         reset();
         return out;
     }
@@ -135,7 +143,7 @@ private:
         0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u, 0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u};
 
     void compress(const uint8_t* p) noexcept {
-        uint32_t w[64];
+        uint32_t* const w = w_;
         for (int i = 0; i < 16; ++i) {
             w[i] = (uint32_t(p[4 * i]) << 24) | (uint32_t(p[4 * i + 1]) << 16) | (uint32_t(p[4 * i + 2]) << 8) |
                    uint32_t(p[4 * i + 3]);
@@ -173,7 +181,8 @@ private:
     }
 
     uint32_t h_[8];
-    uint8_t buf_[64];
+    uint32_t w_[64]{};  // message schedule: a member, so finish() can wipe it
+    uint8_t buf_[64]{};
     size_t buf_len_;
     uint64_t total_;
 };
@@ -1608,6 +1617,38 @@ static_assert(parallel_bound(10, 0, 3) == 0 && parallel_bound(10, 1, 3) == 3 && 
               parallel_bound(10, 3, 3) == 10 && parallel_bound(~uint64_t(0), 31, 32) == (~uint64_t(0) / 32) * 31 + (31 * 31) / 32 &&
               parallel_threads(0, 8, 16) == 0 && parallel_threads(5, 8, 16) == 5 && parallel_threads(100, 0, 64) == 32 &&
               parallel_threads(100, 99, 4) == 32 && parallel_threads(100, 3, 4) == 3);
+
+// ---- Phase 4.6B: rules shared by the host dispatcher, the standalone runtime's emitter and the verifier's reference host ---
+// A file or arena handle is (generation << 16) | slot, slot 1..64. A slot's generation starts at 1 and is incremented when the
+// slot is freed, so a handle kept after its close never names the next owner of the slot.
+inline constexpr unsigned kCapHandleGenShift = 16;
+constexpr uint64_t cap_handle(uint64_t gen, uint64_t slot) noexcept { return (gen << kCapHandleGenShift) | slot; }
+constexpr uint64_t cap_handle_slot(uint64_t handle) noexcept { return handle & 0xFFFF; }
+
+// A path component Windows resolves to a device whatever its directory: CON, PRN, AUX, NUL, CONIN$, CONOUT$, CLOCK$, COM0..9,
+// LPT0..9 (also with a superscript 1, 2 or 3), in any case, with any extension, trailing dots or spaces.
+constexpr bool reserved_device_name(std::string_view comp) noexcept {
+    comp = comp.substr(0, comp.find('.'));
+    while (!comp.empty() && comp.back() == ' ') comp.remove_suffix(1);
+    const auto is = [&](std::string_view name) {
+        if (comp.size() != name.size()) return false;
+        for (size_t i = 0; i < name.size(); ++i) {
+            if ((comp[i] >= 'a' && comp[i] <= 'z' ? char(comp[i] - 32) : comp[i]) != name[i]) return false;
+        }
+        return true;
+    };
+    for (const std::string_view n : {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$", "CLOCK$"}) {
+        if (is(n)) return true;
+    }
+    if (comp.size() < 4) return false;
+    const std::string_view port = comp.substr(3);
+    const bool digit = (port.size() == 1 && port[0] >= '0' && port[0] <= '9') || port == "\xC2\xB9" || port == "\xC2\xB2" || port == "\xC2\xB3";
+    comp = comp.substr(0, 3);
+    return digit && (is("COM") || is("LPT"));
+}
+static_assert(reserved_device_name("nul") && reserved_device_name("Com0.txt") && reserved_device_name("CONIN$ .") && reserved_device_name("lpt9 ") &&
+              reserved_device_name("aux.") && !reserved_device_name("COM") && !reserved_device_name("COM10") && !reserved_device_name("console") &&
+              !reserved_device_name("") && !reserved_device_name("a.nul"));
 
 // The capability bits an operation requires (any one of them; kCapNone for an id outside 1..kCapOpLast: never granted).
 inline constexpr uint32_t required_cap_bit(uint32_t op_id) noexcept {

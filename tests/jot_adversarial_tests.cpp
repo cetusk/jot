@@ -6332,7 +6332,7 @@ Layout pe(const Image25& b, const aot::EmitResult& out, bool gated, size_t gate_
     const size_t p = b.u32(60), opt = p + 24, dirs = opt + 112, t = opt + 240, r = t + 40, d = r + 40, c = d + 40;
     check(b.u16(0) == 0x5a4d && b.u32(p) == 0x4550 && b.u16(p + 4) == 0x8664 && b.u16(p + 6) == 4 &&
           !b.u32(p + 8) && b.u16(p + 20) == 240 && b.u16(p + 22) == 0x22 && b.u16(opt) == 0x20b &&
-          b.u16(opt + 68) == 3 && (b.u16(opt + 70) & 0x160) == 0x160 && b.u32(opt + 108) == 16, "AMD64 console PE32+ flags");
+          b.u16(opt + 68) == 3 && b.u16(opt + 70) == 0x560 && b.u32(opt + 108) == 16, "AMD64 console PE32+ flags");
     uint64_t sum = 0;
     for (size_t i = 0; i < b.bytes.size(); i += 2)
         if (i != opt + 64 && i != opt + 66) sum += b.u16(i);
@@ -6356,32 +6356,39 @@ Layout pe(const Image25& b, const aot::EmitResult& out, bool gated, size_t gate_
     for (size_t j = 0; j < 16; ++j)
         if (j != 1 && j != 5 && j != 12) check(!b.u64(dirs + j * 8), "no additional PE directories");
     const auto imp = ro(b.u32(dirs + 8)), ilt = ro(b.u32(imp));
-    const size_t iat = b.u32(d + 20), iat_va = b.u32(d + 12);
+    const size_t iat_va = b.u32(dirs + 96), iat = ro(iat_va);
     check(b.name(ro(b.u32(imp + 12))) == "kernel32.dll" && b.u32(imp + 16) == iat_va &&
-          b.u32(dirs + 96) == iat_va && b.u32(dirs + 100) == 88 && b.u32(dirs + 12) >= 40 &&
+          ro(iat_va + 95) == iat + 95 && b.u32(dirs + 100) == 96 && b.u32(dirs + 12) >= 40 &&
           b.bytes.substr(imp + 20, 20) == std::string(20, '\0'), "single terminated kernel32 import descriptor");
     std::set<std::string_view> imports{"ExitProcess", "VirtualAlloc", "GetStdHandle", "WriteFile", "ReadFile",
-        "CreateFileA", "CloseHandle", "GetCommandLineA", "QueryPerformanceCounter", "QueryPerformanceFrequency"};
-    for (size_t j = 0; j < 80; j += 8) {
+        "CreateFileA", "CloseHandle", "GetCommandLineA", "QueryPerformanceCounter", "QueryPerformanceFrequency", "GetFileType"};
+    for (size_t j = 0; j < 88; j += 8) {
         const auto thunk = b.u64(ilt + j);
         check(b.u64(iat + j) == thunk && imports.erase(b.name(ro(thunk) + 2)) == 1, "matching PE ILT and IAT by name");
     }
-    check(imports.empty() && !b.u64(ilt + 80) && !b.u64(iat + 80) && b.u32(d + 8) >= 128 + rt::data_bytes(rt::Os::Windows) &&
-          b.bytes.substr(iat + 88, b.u32(d + 16) - 88).find_first_not_of('\0') == b.bytes.npos, "zero-filled PE state");
+    check(imports.empty() && !b.u64(ilt + 88) && !b.u64(iat + 88) && b.u32(d + 8) == rt::data_bytes(rt::Os::Windows) &&
+          !b.u32(d + 16), "zero-filled PE state");
     const auto rel = ro(b.u32(dirs + 40));
     // Stage 0 appends the gate. Stage 1 places it between the dispatcher and user functions.
     const uint64_t slot = b.u32(t + 12) + (gate_slot ? gate_slot : out.text_bytes - 8);
     check(b.u32(dirs + 44) == 12 && b.u32(rel + 4) == 12 && !b.u16(rel + 10) &&
           (gated ? b.u32(rel) == (slot & ~uint64_t(4095)) && b.u16(rel + 8) == (0xa000 | (slot & 4095)) &&
                    slot % 4096 <= 4088 : !b.u16(rel + 8)), "single DIR64 relocation at sealed gate, padding only for pure entry");
-    return {b.u32(t + 20), b.u32(r + 20), b.u32(c + 20), iat_va + 128, iat_va, b.u32(t + 12), b.u32(r + 12), b.u64(opt + 24)};
+    return {b.u32(t + 20), b.u32(r + 20), b.u32(c + 20), b.u32(d + 12), iat_va, b.u32(t + 12), b.u32(r + 12), b.u64(opt + 24)};
+}
+
+// The only dynamic entries of a program are flags for tools: no DT_NEEDED, symbol, string or relocation table.
+void pie_dynamic(const Image25& b, size_t phdr, uint64_t ro_end) {
+    const auto at = b.u64(phdr + 8);
+    check(b.u32(phdr) == 2 && b.u32(phdr + 4) == 4 && b.u64(phdr + 32) == 48 && at + 48 <= ro_end && b.u64(at) == 30 && b.u64(at + 8) == 8 &&
+          b.u64(at + 16) == 0x6ffffffb && b.u64(at + 24) == 0x08000001 && !b.u64(at + 32) && !b.u64(at + 40), "PIE flags, no relocations");
 }
 
 Layout elf(const Image25& b, const aot::EmitResult& out) {
-    check(b.u32(0) == 0x464c457f && b.u16(4) == 0x102 && b.u16(16) == 2 && b.u16(18) == 62 && b.u32(20) == 1 &&
-          b.u16(52) == 64 && b.u16(54) == 56 && b.u16(56) == 5 && b.u16(58) == 64, "little-endian static ELF64 ET_EXEC");
-    const auto r = b.u64(32), x = r + 56, w = x + 56, n = w + 56, stack = n + 56;
-    uint64_t end = 0x400000;
+    check(b.u32(0) == 0x464c457f && b.u16(4) == 0x102 && b.u16(16) == 3 && b.u16(18) == 62 && b.u32(20) == 1 &&
+          b.u16(52) == 64 && b.u16(54) == 56 && b.u16(56) == 6 && b.u16(58) == 64, "little-endian static-PIE ELF64 ET_DYN");
+    const auto r = b.u64(32), x = r + 56, w = x + 56, n = w + 56, stack = n + 56, dyn = stack + 56;
+    uint64_t end = 0;
     for (auto h : {r, x, w}) {
         const auto va = b.u64(h + 16), off = b.u64(h + 8), len = b.u64(h + 32);
         check(b.u32(h) == 1 && b.u32(h + 4) == (h == r ? 4u : h == x ? 5u : 6u) && va >= end &&
@@ -6390,10 +6397,11 @@ Layout elf(const Image25& b, const aot::EmitResult& out) {
         end = va + b.u64(h + 40);
     }
     const auto note = b.u64(n + 8), data = b.u64(w + 16);
-    check(!b.u64(r + 8) && b.u64(r + 16) == 0x400000 && b.u64(24) == b.u64(x + 16) && b.u64(x + 32) == out.text_bytes &&
+    check(!b.u64(r + 8) && b.u64(r + 16) == 0 && b.u64(24) == b.u64(x + 16) && b.u64(x + 32) == out.text_bytes &&
           b.u64(w + 40) == rt::data_bytes(rt::Os::Linux) && b.u32(n) == 4 && b.u32(n + 4) == 4 &&
-          b.u64(n + 16) == 0x400000 + note && b.u64(n + 32) == out.cert_bytes && note + out.cert_bytes <= b.u64(r + 32) &&
-          b.u32(stack) == 0x6474e551 && b.u32(stack + 4) == 6, "ELF base, entry, BSS, PT_NOTE and RW GNU_STACK, no interpreter/dynamic");
+          b.u64(n + 16) == note && b.u64(n + 32) == out.cert_bytes && note + out.cert_bytes <= b.u64(r + 32) &&
+          b.u32(stack) == 0x6474e551 && b.u32(stack + 4) == 6, "ELF base, entry, BSS, PT_NOTE and RW GNU_STACK, no interpreter");
+    pie_dynamic(b, dyn, b.u64(r + 32));
     auto sh = [&](size_t i) { check(i < b.u16(60), "ELF section index"); return b.u64(40) + i * 64; };
     const auto names = b.u64(sh(b.u16(62)) + 24);
     std::map<std::string_view, size_t> sections;
@@ -6409,7 +6417,7 @@ Layout elf(const Image25& b, const aot::EmitResult& out) {
     check(b.u64(text + 8) == 6 && b.u64(text + 16) == b.u64(24) && b.u64(text + 24) == b.u64(x + 8) &&
           b.u64(text + 32) == out.text_bytes && b.u32(bss + 4) == 8 && b.u64(bss + 8) == 3 &&
           b.u64(bss + 16) == data && b.u64(bss + 32) == b.u64(w + 40) && b.u64(ro + 8) == 2 &&
-          b.u64(ro + 32) == out.rodata_bytes && b.u64(ro + 16) == 0x400000 + b.u64(ro + 24) &&
+          b.u64(ro + 32) == out.rodata_bytes && b.u64(ro + 16) == b.u64(ro + 24) &&
           b.u64(ro + 24) + out.rodata_bytes <= note, "ELF allocated sections agree with program headers");
     return {b.u64(x + 8), b.u64(ro + 24), note, data, 0, b.u64(24), b.u64(ro + 16), 0};
 }
@@ -6476,7 +6484,7 @@ aot::EmitResult image(const Entry& e, F fmt) {
     }
     for (const auto& f : t.fixes) {
         const auto base = f.sym == rt::Sym::Ro ? l.ro_va : f.sym == rt::Sym::Data ? l.state : l.iat;
-        const auto limit = f.sym == rt::Sym::Ro ? out.rodata_bytes : f.sym == rt::Sym::Data ? rt::data_bytes(os) : win ? 80u : 0u;
+        const auto limit = f.sym == rt::Sym::Ro ? out.rodata_bytes : f.sym == rt::Sym::Data ? rt::data_bytes(os) : win ? 88u : 0u;
         check(f.at + 4 <= body && f.off < limit && int64_t(l.text_va + f.at + 4) + b.get<int32_t>(l.text + f.at) == int64_t(base + f.off),
               "signed RIP displacement to mapped target");
         if (f.sym == rt::Sym::Iat) check(!(f.off % 8) && b.u16(l.text + f.at - 2) == 0x15ff, "RIP-relative IAT call");
@@ -7430,10 +7438,11 @@ std::string build(const fs::path& dir, std::string input, std::string output, st
 // Stage 1 maps .text first, then a separate read-only segment containing
 // .rodata and the note. No loader or dynamic linker may be required.
 s1::Layout elf(const Image25& b, aot::EmitResult& sizes) {
-    check(b.u32(0) == 0x464c457f && b.u16(4) == 0x102 && b.u16(16) == 2 && b.u16(18) == 62 &&
-          b.u32(20) == 1 && b.u16(52) == 64 && b.u16(54) == 56 && b.u16(56) == 5 && b.u16(58) == 64,
-          "S3 static x86-64 ELF64 ET_EXEC");
+    check(b.u32(0) == 0x464c457f && b.u16(4) == 0x102 && b.u16(16) == 3 && b.u16(18) == 62 &&
+          b.u32(20) == 1 && b.u16(52) == 64 && b.u16(54) == 56 && b.u16(56) == 6 && b.u16(58) == 64,
+          "S3 static-PIE x86-64 ELF64 ET_DYN");
     const auto x = b.u64(32), r = x + 56, w = r + 56, n = w + 56, stack = n + 56;
+    s1::pie_dynamic(b, stack + 56, b.u64(r + 8) + b.u64(r + 32));
     uint64_t end = 0;
     for (auto h : {x, r, w}) {
         const auto va = b.u64(h + 16), off = b.u64(h + 8), len = b.u64(h + 32);
@@ -7560,7 +7569,7 @@ void image(const fs::path& dir, const ConstPool& pool, std::string_view bytes, b
                 check(target >= l.text_va + gate + 24 && target < l.text_va + text.size() &&
                       b.get<uint8_t>(l.text + target - l.text_va) == 0x55, "S3 _start calls user entry");
             } else {
-                check(target == base + off && (sym != 2 || (win && off < 80)), "S3 RIP-relative runtime target");
+                check(target == base + off && (sym != 2 || (win && off < 88)), "S3 RIP-relative runtime target");
             }
             linked.replace(pos, 4, text.substr(at + pos, 4));
         }
@@ -12343,7 +12352,7 @@ void stage1(const fs::path& dir) {
 void elf(const Image25& b, std::string_view fmt, const Arm64CompiledUnit& u, const Arm64Certificate& c) {
     const bool exe = fmt == "elf-exe", so = fmt == "elf-so";
     check(b.u32(0) == 0x464c457f && b.u16(4) == 0x102 && b.u16(18) == 183 && b.u32(20) == 1 &&
-          b.u16(16) == (exe ? 2 : so ? 3 : 1) && b.u16(52) == 64 && b.u16(58) == 64,"ELF64 AArch64");
+          b.u16(16) == (exe || so ? 3 : 1) && b.u16(52) == 64 && b.u16(58) == 64,"ELF64 AArch64");
     if (!exe) b.elf(so,true,{"jot_qa_s1","jot_qa_s1_cert_digest","jot_qa_s1_ir_root"});
     const auto sh = [&](size_t i) {
         check(i < b.u16(60),"ARM section index");
@@ -12398,9 +12407,9 @@ void elf(const Image25& b, std::string_view fmt, const Arm64CompiledUnit& u, con
         return;
     }
 
-    check(b.u16(54) == 56 && b.u16(56) == (exe ? 4 : 6),"ELF program header geometry");
+    check(b.u16(54) == 56 && b.u16(56) == (exe ? 5 : 7),"ELF program header geometry");
     std::map<uint32_t,size_t> loads;
-    bool stack = false, provenance = false, dynamic = false;
+    bool stack = false, provenance = false, dynamic = false, relro = false;
     uint64_t end = 0;
     for (size_t i = 0; i < b.u16(56); ++i) {
         const auto p = b.u64(32)+56*i;
@@ -12416,16 +12425,18 @@ void elf(const Image25& b, std::string_view fmt, const Arm64CompiledUnit& u, con
         stack |= type == 0x6474e551 && flags == 6;
         provenance |= type == 4 && flags == 4 && file == n && bytes == b.u64(note+32);
         dynamic |= type == 2;
+        if (exe && type == 2) s1::pie_dynamic(b,p,b.u64(b.u64(32)+32));
+        relro |= type == 0x6474e552 && flags == 4 && so && file == b.u64(sections.at(".dynamic")+24) && b.u64(p+40) == 4096;
     }
     const auto rx = loads.at(5), r = loads.at(4);
-    check(stack && provenance && dynamic == so && loads.size() == (so ? 3u : 2u) && !b.u64(r+8) &&
+    check(stack && provenance && dynamic && relro == so && loads.size() == (so ? 3u : 2u) && !b.u64(r+8) &&
           n+b.u64(note+32) <= b.u64(r+32) && b.u64(rx+8) == off && b.u64(rx+16) == va && b.u64(rx+32) == len,
           "R note, RX text, NX stack and dynamic policy");
     if (so) {
         const auto d = sections.at(".dynamic");
         check(!b.u64(24) && b.u64(loads.at(6)+8) == b.u64(d+24) && b.u64(loads.at(6)+32) == b.u64(d+32),
               "isolated writable .dynamic");
-        const std::set<uint64_t> allowed{0,4,5,6,10,11,14};
+        const std::set<uint64_t> allowed{0,4,5,6,10,11,14,30,0x6ffffffb};
         for (size_t i = 0; i < b.u64(d+32); i += 16)
             check(allowed.contains(b.u64(b.u64(d+24)+i)),"no relocation or DT_NEEDED tags");
         return;
@@ -12455,8 +12466,8 @@ void artifacts(const fs::path& dir) {
     // The very same complete-file SHA-256 vectors are checked on both hosts.
     for (auto [fmt,digest] : {
             std::pair{"elf-obj","2a46f5d9478ca289f860aebf7419b364dff54845467a210c7d5fb2bb522b3dc0"},
-                     {"elf-so","c951961cebbaf502d225907ceae057fde3f8acdf2a4114a9510c58a9f76fd7e2"},
-                     {"elf-exe","0196b7d4ca116219a8bd625be65890e2f6c39f8900b49107f5a85c3218923aa9"}}) {
+                     {"elf-so","9b2cf8ff349073551cf758e07f73f0b0e554b4a76bc0e7f576241d5d5b6f4925"},
+                     {"elf-exe","9a4e337b6e184bb9dccc2ac1b6e0440461821443bc7d2cb68d482fc254b542fc"}}) {
         const std::string format(fmt);
         const auto cmd = L"jot.exe build arm43.jots --arch arm64 --format "+std::wstring(format.begin(),format.end())+L" -o arm43.bin";
         const auto [rc,out] = review_cli_json(dir,cmd);
@@ -13955,7 +13966,7 @@ void streaming(const fs::path& dir) {
     // A single free slot would let the last open succeed.
     for (int i=0; i<64; ++i) bad.add(std::format("%fd{}:u64 = cap.fs_open(V, 7, 1)",i));
     bad.eq("cap.fs_open(V, 7, 1)","%none");
-    bad.eq("cap.fs_close(64)","0");
+    bad.eq("cap.fs_close(%fd63)","0");
     put(dir/"probe44.jots",unit(grants,bad.body()));
     supervised(dir,grants,"--env-pass JOT_QA44 --arg JOT_QA44 --arg JOT_NO_44 --arg input44",6);
     for (const auto& exe : images(dir,"probe44.jots","bad44"))
@@ -14990,8 +15001,8 @@ void limits(const fs::path& dir) {
         p.add("  %h:u64 = "+create);
         p.add("}");
         p.eq(create,"%none");
-        p.eq(close+"(64)","0");
-        p.eq(create,"64");
+        p.eq(close+(net ? "(64)" : "(65600)"),"0");  // arena handles: generation << 16 | slot
+        p.eq(create,net ? "64" : "131136");
         if (net) {
             p.add("%timeout:u64 = isub(%none, 1)");
             p.eq("cap.net_udp_recv_from(64, B, 64, M, 1)","%timeout");

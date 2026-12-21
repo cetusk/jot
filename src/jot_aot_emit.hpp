@@ -11,7 +11,7 @@
 // and, Phase S1, one verified x86-64 unit (pure or @cap.grant(...)) into a complete program:
 //
 //   Format::PeExe    Windows x86-64 PE32+ console .exe      (kernel32.dll imports only)       -> run it
-//   Format::ElfExe   Linux static ELF64 ET_EXEC             (raw syscalls, no PT_INTERP)      -> run it
+//   Format::ElfExe   Linux static-PIE ELF64 ET_DYN          (raw syscalls, no PT_INTERP)      -> run it
 //
 // plus emit_c_header() (C23 / C++23) and emit_rust_ffi() (Rust 2024 `unsafe extern "C"`) bindings whose @type layouts
 // are re-derived from parse_and_verify_types() and pinned with static assertions on size, alignment and every offset.
@@ -58,7 +58,11 @@
 // region_mut<T, K> of constant length, and region_mut<T, Cap> + Cap:u64 under req arena.reserve_va(R, max_bytes = B, ..)
 // (Cap = B / sizeof(T)). Each `req` of the @axiom must hold for those values; an unknown one is refused. The only bytes
 // of the verified code that differ in the image are the 8-byte __jot_cap_gate slot: the address of __jot_cap_dispatch
-// (PeExe: one IMAGE_REL_BASED_DIR64 relocation). Library formats and FFI headers stay pure-unit only.
+// (PeExe: one IMAGE_REL_BASED_DIR64 relocation; ElfExe: _start completes it, the file holds the address for load base 0).
+// Library formats and FFI headers stay pure-unit only.
+//
+// Phase 4.6B hardening: ElfExe is a static PIE without relocations, so the kernel loads it at a random address; ElfSo carries
+// PT_GNU_RELRO over .dynamic and DF_BIND_NOW; the PeExe IAT lies in read-only .rdata, and PeExe / PeDll set NO_SEH.
 //
 // ---- provenance ----------------------------------------------------------------------------------------------------
 // Every artifact embeds a deterministic ASCII record (".jotcert" on PE / COFF, SHT_NOTE ".note.jot.cert" owner "JOT"
@@ -152,6 +156,8 @@ struct EmitInput {
     // Phase 4.4B (executables only): the certificate's cap.parallel_for worker table (worker id order), each row's span
     // offset taken from the certificate's fn_spans; becomes kParallelTable in .rodata
     std::vector<exe::ParallelRow> parallel{};
+    // Phase 4.6B (executables only): the restrictions the program enforces on itself (jot build --sandbox / ...)
+    exe::ExePolicy exe_policy{};
 };
 
 struct EmitResult {
@@ -593,6 +599,18 @@ inline std::expected<ExePlan, std::string> make_exe_plan(const EmitInput& in) {
     cfg.max_io_ops = in.exe_max_io_ops;
     cfg.max_io_bytes = in.exe_max_io_bytes;
     cfg.max_alloc_bytes = in.exe_max_alloc_bytes;
+    cfg.policy = in.exe_policy;
+    const auto text = [](std::string_view s) { return !s.empty() && s.size() < exe::kMaxPathBytes && s.find('\0') == s.npos; };
+    if (!cfg.policy.sandbox_root.empty() && !text(cfg.policy.sandbox_root)) return err("aot.exe_policy", "the sandbox root is not a path of at most 4095 bytes");
+    if (cfg.policy.env_allow) {
+        for (const std::string& name : *cfg.policy.env_allow) {
+            if (!text(name) || name.find('=') != name.npos) return err("aot.exe_policy", "'{}' is not an environment variable name", name);
+        }
+    }
+    if (cfg.policy.max_parallel_threads > kParallelMaxThreads) {
+        return err("aot.exe_policy", "at most {} parallel threads ({} requested)", kParallelMaxThreads, cfg.policy.max_parallel_threads);
+    }
+    if (cfg.policy.any() && !needs_gate) return err("aot.exe_policy", "'{}' uses no capability a policy could restrict", in.unit_name);
     cfg.r9_rodata = X.plan.r9_rodata;
     cfg.ret_void = X.plan.ret_void;
     cfg.ret = X.plan.ret;
@@ -1141,9 +1159,9 @@ inline std::expected<EmitResult, std::string> write_pe_dll(const EmitInput& in, 
     const size_t checksum_at = f.size();
     f.u32(0);       // CheckSum (patched below)
     f.u16(2);       // Subsystem: WINDOWS_GUI
-    f.u16(0x0020 | 0x0040 | 0x0100);  // HIGH_ENTROPY_VA | DYNAMIC_BASE | NX_COMPAT
+    f.u16(0x0020 | 0x0040 | 0x0100 | 0x0400);  // HIGH_ENTROPY_VA | DYNAMIC_BASE | NX_COMPAT | NO_SEH
     f.u64(0x100000);  // SizeOfStackReserve
-    f.u64(0x1000);    // SizeOfStackCommit
+    f.u64(0x10000);   // SizeOfStackCommit
     f.u64(0x100000);  // SizeOfHeapReserve
     f.u64(0x1000);    // SizeOfHeapCommit
     f.u32(0);         // LoaderFlags
@@ -1402,7 +1420,7 @@ inline uint64_t a64_seg_va(uint64_t prev_va_end, uint64_t off) { return align_up
 
 inline std::expected<EmitResult, std::string> write_elf_so(const EmitInput& in, const Plan& P) {
     constexpr size_t kPage = 0x1000;
-    constexpr uint16_t kPhnum = 6;
+    constexpr uint16_t kPhnum = 7;
     const bool a64 = in.arch == Arch::Arm64;
     TextImage T;
     if (a64) {
@@ -1451,8 +1469,8 @@ inline std::expected<EmitResult, std::string> write_elf_so(const EmitInput& in, 
     const size_t text_off = align_up(seg1_end, kPage);
     const size_t text_end = text_off + T.bytes.size();
     const size_t dyn_off = align_up(text_end, kPage);
-    constexpr size_t kNdyn = 7;
-    const size_t dyn_size = 16 * kNdyn;
+    constexpr size_t kNdyn = 9;
+    constexpr size_t dyn_size = 16 * kNdyn;
     const size_t dyn_end = dyn_off + dyn_size;
     // x86-64: p_vaddr == p_offset; ARM64: 64 KiB-separated segments (a64_seg_va)
     const uint64_t text_va = a64 ? a64_seg_va(seg1_end, text_off) : text_off;
@@ -1478,6 +1496,17 @@ inline std::expected<EmitResult, std::string> write_elf_so(const EmitInput& in, 
     phdr(2 /*PT_DYNAMIC*/, 6, dyn_off, dyn_va, dyn_size, 8);
     phdr(4 /*PT_NOTE*/, 4, note_off, note_off, note.size(), 4);
     phdr(0x6474E551 /*PT_GNU_STACK*/, 6, 0, 0, 0, 16);
+    // PT_GNU_RELRO: the dynamic linker makes the whole pages in it read-only once it is done. Its end is that of the 4 KiB page
+    // which holds .dynamic (no further: under a 4 KiB kernel nothing behind it is mapped).
+    f.u32(0x6474E552);
+    f.u32(4);
+    f.u64(dyn_off);
+    f.u64(dyn_va);
+    f.u64(dyn_va);
+    f.u64(dyn_size);
+    f.u64(kPage);
+    f.u64(1);
+    static_assert(dyn_size <= kPage);
     // .hash (SysV ELF hash)
     f.pad_to(hash_off);
     {
@@ -1527,6 +1556,8 @@ inline std::expected<EmitResult, std::string> write_elf_so(const EmitInput& in, 
     dyn(10 /*DT_STRSZ*/, dynstr.data.size());
     dyn(11 /*DT_SYMENT*/, 24);
     dyn(14 /*DT_SONAME*/, soname_off);
+    dyn(30 /*DT_FLAGS*/, 8);                // DF_BIND_NOW
+    dyn(0x6FFFFFFB /*DT_FLAGS_1*/, 1);      // DF_1_NOW
     dyn(0 /*DT_NULL*/, 0);
     if (f.size() != dyn_end) return err("aot.internal", ".dynamic size mismatch");
     // section headers (for readelf / objdump; the loader needs only the program headers)
@@ -1595,6 +1626,10 @@ inline std::vector<uint8_t> exe_ro_bytes(const EmitInput& in, const RoLayout& L,
         ro.u64(r.in_bytes);
         ro.u64(r.out_bytes);
     }
+    if (cfg.policy.any()) {
+        cfg.ro_policy = uint32_t(ro.size());
+        ro.raw(exe::policy_bytes(cfg));
+    }
     return std::move(ro.v);
 }
 
@@ -1630,10 +1665,13 @@ inline std::expected<EmitResult, std::string> write_pe_exe(const EmitInput& in, 
     const size_t text_rva = kSectAlign;
     const size_t ro_rva = align_up(text_rva + T.bytes.size(), kSectAlign);
 
-    // .rdata, continued: import directory (one descriptor + terminator) | ILT | hint / name table | DLL name | relocations
+    // .rdata, continued: import directory (one descriptor + terminator) | ILT | IAT | hint / name table | DLL name |
+    // relocations. The loader makes the pages of IMAGE_DIRECTORY_ENTRY_IAT writable while it binds the imports, then read-only.
+    ro.align(4);
     const size_t imp_off = ro.size();
-    const size_t ilt_off = align_up(imp_off + 2 * 20, 8);
-    ro.zeros(ilt_off + 8 * (kImports + 1) - imp_off);
+    const size_t iat_size = 8 * (kImports + 1);
+    const size_t ilt_off = align_up(imp_off + 2 * 20, 8), iat_off = ilt_off + iat_size;
+    ro.zeros(iat_off + iat_size - imp_off);
     std::vector<uint64_t> thunks;  // RVAs of the hint / name entries: the ILT and, until the loader binds it, the IAT
     for (const std::string_view name : imports) {
         ro.align(2);
@@ -1642,7 +1680,10 @@ inline std::expected<EmitResult, std::string> write_pe_exe(const EmitInput& in, 
         ro.str(name);
         ro.u8(0);
     }
-    for (size_t i = 0; i < kImports; ++i) ro.put64(ilt_off + 8 * i, thunks[i]);
+    for (size_t i = 0; i < kImports; ++i) {
+        ro.put64(ilt_off + 8 * i, thunks[i]);
+        ro.put64(iat_off + 8 * i, thunks[i]);
+    }
     const size_t dll_name_off = ro.size();
     ro.str("kernel32.dll");
     ro.u8(0);
@@ -1657,21 +1698,19 @@ inline std::expected<EmitResult, std::string> write_pe_exe(const EmitInput& in, 
     ro.u16(0);                                             // IMAGE_REL_BASED_ABSOLUTE (padding)
     const size_t reloc_size = ro.size() - reloc_off;
 
-    // .data: IAT | zero-initialized KernelCtx, CapRuntimeState and argument bytes (only the IAT occupies the file)
+    // .data: the zero-initialized KernelCtx, CapRuntimeState and argument bytes (nothing in the file)
     const size_t data_rva = align_up(ro_rva + ro.size(), kSectAlign);
-    const size_t iat_size = 8 * (kImports + 1);
-    const size_t state_off = align_up(iat_size, 64);
-    const size_t data_vsize = state_off + exe::data_bytes(exe::Os::Windows, X.cfg);
+    const size_t data_vsize = exe::data_bytes(exe::Os::Windows, X.cfg);
     const size_t cert_rva = align_up(data_rva + data_vsize, kSectAlign);
     const size_t image_size = align_up(cert_rva + rec.size(), kSectAlign);
     if (image_size > 0x7FFFFFFFu) return err("aot.image_too_large", "{} B image", image_size);
     ro.put32(imp_off + 0, ro_rva + ilt_off);        // OriginalFirstThunk
     ro.put32(imp_off + 12, ro_rva + dll_name_off);  // Name
-    ro.put32(imp_off + 16, data_rva);               // FirstThunk
+    ro.put32(imp_off + 16, ro_rva + iat_off);       // FirstThunk
 
     const size_t text_raw = align_up(T.bytes.size(), kFileAlign), ro_raw = align_up(ro.size(), kFileAlign),
-                 data_raw = align_up(iat_size, kFileAlign), cert_raw = align_up(rec.size(), kFileAlign);
-    const size_t text_fo = kHeaders, ro_fo = text_fo + text_raw, data_fo = ro_fo + ro_raw, cert_fo = data_fo + data_raw;
+                 cert_raw = align_up(rec.size(), kFileAlign);
+    const size_t text_fo = kHeaders, ro_fo = text_fo + text_raw, cert_fo = ro_fo + ro_raw;
 
     Bytes f;
     pe_dos_stub(f, kLfanew);
@@ -1687,8 +1726,8 @@ inline std::expected<EmitResult, std::string> write_pe_exe(const EmitInput& in, 
     f.u8(14);                         // MajorLinkerVersion
     f.u8(0);
     f.u32(text_raw);                  // SizeOfCode
-    f.u32(ro_raw + data_raw + cert_raw);  // SizeOfInitializedData
-    f.u32(0);
+    f.u32(ro_raw + cert_raw);         // SizeOfInitializedData
+    f.u32(align_up(data_vsize, kFileAlign));  // SizeOfUninitializedData
     f.u32(text_rva + T.start_off);    // AddressOfEntryPoint = _start
     f.u32(text_rva);                  // BaseOfCode
     f.u64(kImageBase);
@@ -1706,7 +1745,7 @@ inline std::expected<EmitResult, std::string> write_pe_exe(const EmitInput& in, 
     const size_t checksum_at = f.size();
     f.u32(0);                         // CheckSum (patched below)
     f.u16(3);                         // Subsystem: WINDOWS_CUI
-    f.u16(0x0020 | 0x0040 | 0x0100);  // HIGH_ENTROPY_VA | DYNAMIC_BASE | NX_COMPAT
+    f.u16(0x0020 | 0x0040 | 0x0100 | 0x0400);  // HIGH_ENTROPY_VA | DYNAMIC_BASE | NX_COMPAT | NO_SEH
     f.u64(0x100000);                  // SizeOfStackReserve
     f.u64(0x10000);                   // SizeOfStackCommit: no verified frame chain can step over the guard page
     f.u64(0x100000);                  // SizeOfHeapReserve
@@ -1721,7 +1760,7 @@ inline std::expected<EmitResult, std::string> write_pe_exe(const EmitInput& in, 
             f.u32(ro_rva + reloc_off);
             f.u32(reloc_size);
         } else if (d == 12) {         // import address table
-            f.u32(data_rva);
+            f.u32(ro_rva + iat_off);
             f.u32(iat_size);
         } else {
             f.u64(0);
@@ -1740,15 +1779,13 @@ inline std::expected<EmitResult, std::string> write_pe_exe(const EmitInput& in, 
     };
     section(".text", T.bytes.size(), text_rva, text_raw, text_fo, kScnCode | kScnExec | kScnRead);
     section(".rdata", ro.size(), ro_rva, ro_raw, ro_fo, kScnData | kScnRead);
-    section(".data", data_vsize, data_rva, data_raw, data_fo, kScnData | kScnRead | 0x80000000u /*MEM_WRITE*/);
+    section(".data", data_vsize, data_rva, 0, 0, kScnData | kScnRead | 0x80000000u /*MEM_WRITE*/);
     section(".jotcert", rec.size(), cert_rva, cert_raw, cert_fo, kScnData | kScnRead);
     if (f.size() > kHeaders) return err("aot.internal", "PE headers overflow 0x{:x}", f.size());
     f.pad_to(text_fo);
-    f.raw(exe_text_bytes(T, text_rva, ro_rva, data_rva + state_off, data_rva, slot, kImageBase + text_rva + T.dispatch_off));
+    f.raw(exe_text_bytes(T, text_rva, ro_rva, data_rva, ro_rva + iat_off, slot, kImageBase + text_rva + T.dispatch_off));
     f.pad_to(ro_fo);
     f.raw(ro.v);
-    f.pad_to(data_fo);
-    for (uint64_t t : thunks) f.u64(t);
     f.pad_to(cert_fo);
     f.str(rec);
     f.pad_to(cert_fo + cert_raw);
@@ -1763,13 +1800,27 @@ inline std::expected<EmitResult, std::string> write_pe_exe(const EmitInput& in, 
     return R;
 }
 
+// Phase 4.6B: an executable is ET_DYN at base 0 without PT_INTERP: the kernel picks a random load address and enters _start
+// directly. Nothing needs relocating: all code is RIP / PC relative. The dynamic section, read by tools only (nothing at run
+// time), says that this is a program and not a library: `readelf -h` shows "DYN (Position-Independent Executable file)".
+inline constexpr size_t kPieDynBytes = 48;
+inline void pie_dynamic(Bytes& b) {
+    for (const uint64_t v : {uint64_t(30) /*DT_FLAGS*/, uint64_t(8) /*DF_BIND_NOW*/, uint64_t(0x6FFFFFFB) /*DT_FLAGS_1*/,
+                             uint64_t(0x08000001) /*DF_1_PIE | DF_1_NOW*/, uint64_t(0) /*DT_NULL*/, uint64_t(0)}) {
+        b.u64(v);
+    }
+}
+
 inline std::expected<EmitResult, std::string> write_elf_exe(const EmitInput& in, ExePlan X) {
-    constexpr uint64_t kBase = 0x400000;
+    constexpr uint64_t kBase = 0;
     constexpr size_t kPage = 0x1000;
-    constexpr uint16_t kPhnum = 5;
+    constexpr uint16_t kPhnum = 6;
     const Plan& P = X.plan;
     const RoLayout L = ro_layout(in);
-    const std::vector<uint8_t> ro = exe_ro_bytes(in, L, X.cfg);
+    Bytes ro_b{exe_ro_bytes(in, L, X.cfg)};
+    ro_b.align(8);
+    pie_dynamic(ro_b);
+    const std::vector<uint8_t> ro = std::move(ro_b.v);
     const exe::ExeText T = exe::build_text(exe::Os::Linux, X.cfg, in.code, in.cap_slot_offset);
     if (!T.ok) return err("aot.internal", "unresolved label in the standalone runtime");
     const std::vector<uint8_t> note = elf_note(cert_record(in, Format::ElfExe));
@@ -1801,6 +1852,7 @@ inline std::expected<EmitResult, std::string> write_elf_exe(const EmitInput& in,
     phdr(1, 6 /*R|W*/, 0, bss_va, 0, bss_size, kPage);  // .bss: p_offset 0 is congruent to the page-aligned p_vaddr
     phdr(4 /*PT_NOTE*/, 4, note_off, kBase + note_off, note.size(), note.size(), 4);
     phdr(0x6474E551 /*PT_GNU_STACK*/, 6, 0, 0, 0, 0, 16);
+    phdr(2 /*PT_DYNAMIC*/, 4, ro_off + ro.size() - kPieDynBytes, ro_va + ro.size() - kPieDynBytes, kPieDynBytes, kPieDynBytes, 8);
     f.pad_to(ro_off);
     f.raw(ro);
     f.pad_to(note_off);
@@ -1822,6 +1874,7 @@ inline std::expected<EmitResult, std::string> write_elf_exe(const EmitInput& in,
     if (L.pool_size != 0) sym(P.pool_sym, kSttObject, sRo, ro_va + L.pool, L.pool_size);
     sym("__jot_exe_const", kSttObject, sRo, ro_va + X.cfg.ro_const, sizeof(exe::ExeConst));
     if (!X.cfg.parallel.empty()) sym("kParallelTable", kSttObject, sRo, ro_va + X.cfg.ro_parallel, 8 + 24 * X.cfg.parallel.size());
+    if (X.cfg.policy.any()) sym("__jot_exe_policy", kSttObject, sRo, ro_va + X.cfg.ro_policy, exe::policy_bytes(X.cfg).size());
     if (X.cfg.uses_cap_gate) {
         sym("__jot_cap_dispatch_linux", kSttFunc, sText, text_va + T.dispatch_off, T.dispatch_size);
         sym(kCapGateSpanName, kSttFunc, sText, text_va + T.body_off + in.code.size() - kCapGateBytes, kCapGateBytes);
@@ -1853,7 +1906,7 @@ inline std::expected<EmitResult, std::string> write_elf_exe(const EmitInput& in,
     const size_t shoff = f.size();
     for (const ElfShdr& s : sh) elf_shdr(f, s);
     Bytes h;
-    elf_ehdr(h, 2 /*ET_EXEC*/, kEmX86_64, phoff, kPhnum, shoff, kNsec, sShstr, text_va + T.start_off);
+    elf_ehdr(h, 3 /*ET_DYN*/, kEmX86_64, phoff, kPhnum, shoff, kNsec, sShstr, text_va + T.start_off);
     std::copy(h.v.begin(), h.v.end(), f.v.begin());
 
     EmitResult R;
@@ -1865,13 +1918,13 @@ inline std::expected<EmitResult, std::string> write_elf_exe(const EmitInput& in,
     return R;
 }
 
-// Phase 4.2.5: ARM64 ELF executable (ET_EXEC, EM_AARCH64, no libc, no dynamic section, no relocation).
+// Phase 4.2.5: ARM64 ELF executable (static PIE like the x86-64 one, EM_AARCH64, no libc, no relocation).
 // layout: [R] ehdr phdrs .rodata .note | [RX] .text = _start, __jot_cap_dispatch, the verified body | .symtab .strtab .shstrtab
 // shdrs. No segment is writable: W^X holds trivially (the regions are anonymous mappings made by _start).
 inline std::expected<EmitResult, std::string> write_elf_exe_a64(const EmitInput& in, const ExePlan& X) {
-    constexpr uint64_t kBase = 0x400000;
+    constexpr uint64_t kBase = 0;
     constexpr size_t kPage = 0x1000;
-    constexpr uint16_t kPhnum = 4;
+    constexpr uint16_t kPhnum = 5;
     const Plan& P = X.plan;
     exe::a64::A64ExeConfig cfg;
     cfg.regions = X.cfg.regions;
@@ -1884,7 +1937,10 @@ inline std::expected<EmitResult, std::string> write_elf_exe_a64(const EmitInput&
     const exe::a64::A64Text T = exe::a64::build_text(cfg, in.code);
     if (!T.ok) return err("aot.internal", "the AArch64 standalone runtime could not be built");
     const RoLayout L = ro_layout(in);
-    const std::vector<uint8_t> ro = ro_bytes(in, L);
+    Bytes ro_b{ro_bytes(in, L)};
+    ro_b.align(8);
+    pie_dynamic(ro_b);
+    const std::vector<uint8_t> ro = std::move(ro_b.v);
     const std::vector<uint8_t> note = elf_note(cert_record(in, Format::ElfExe));
 
     const size_t phoff = 64;
@@ -1910,6 +1966,7 @@ inline std::expected<EmitResult, std::string> write_elf_exe_a64(const EmitInput&
     phdr(1, 5 /*R|X*/, text_off, text_va, T.bytes.size(), kA64MaxPage);
     phdr(4 /*PT_NOTE*/, 4, note_off, kBase + note_off, note.size(), 4);
     phdr(0x6474E551 /*PT_GNU_STACK*/, 6, 0, 0, 0, 16);
+    phdr(2 /*PT_DYNAMIC*/, 4, ro_off + ro.size() - kPieDynBytes, ro_va + ro.size() - kPieDynBytes, kPieDynBytes, 8);
     f.pad_to(ro_off);
     f.raw(ro);
     f.pad_to(note_off);
@@ -1951,7 +2008,7 @@ inline std::expected<EmitResult, std::string> write_elf_exe_a64(const EmitInput&
     const size_t shoff = f.size();
     for (const ElfShdr& s : sh) elf_shdr(f, s);
     Bytes h;
-    elf_ehdr(h, 2 /*ET_EXEC*/, kEmAarch64, phoff, kPhnum, shoff, kNsec, sShstr, text_va + T.start_off);
+    elf_ehdr(h, 3 /*ET_DYN*/, kEmAarch64, phoff, kPhnum, shoff, kNsec, sShstr, text_va + T.start_off);
     std::copy(h.v.begin(), h.v.end(), f.v.begin());
 
     EmitResult R;

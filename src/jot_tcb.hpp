@@ -102,6 +102,7 @@
 //   Both are recorded in the certificate (RtPolicy, wcet_upper_cycles) and bound into its digest iff declared.
 #pragma once
 
+#include "jot_crypto.hpp"
 #include "jot_ir.hpp"
 #include "jot_types.hpp"
 
@@ -301,22 +302,9 @@ struct IrCheckResult {
 
 namespace contract_detail {
 
-// 256-bit key drawn once per process (std::random_device mixed with clocks and ASLR addresses).
+// 256-bit key drawn once per process from the operating system's CSPRNG.
 inline const Digest& contract_key() {
-    static const Digest key = [] {
-        Sha256 h;
-        h.update("JOT-CONTRACT-KEY/1");
-        std::random_device rd;
-        for (int i = 0; i < 16; ++i) h.update_u32(rd());
-        int stack_probe = 0;
-        const auto heap_probe = std::make_unique<int>(0);
-        h.update_u64(uint64_t(std::chrono::steady_clock::now().time_since_epoch().count()));
-        h.update_u64(uint64_t(std::chrono::system_clock::now().time_since_epoch().count()));
-        h.update_u64(uint64_t(reinterpret_cast<uintptr_t>(&stack_probe)));
-        h.update_u64(uint64_t(reinterpret_cast<uintptr_t>(heap_probe.get())));
-        h.update_u64(uint64_t(reinterpret_cast<uintptr_t>(&contract_key)));
-        return h.finish();
-    }();
+    static const Digest key = random_key();
     return key;
 }
 
@@ -425,21 +413,7 @@ inline bool same_const_pool(const IrContract& a, const IrContract& b) {
 
 // HMAC-SHA256(contract_key, absorb_contract(c)).
 inline Digest compute_mac(const IrContract& c) {
-    std::array<uint8_t, 64> ipad{}, opad{};
-    const Digest& k = contract_key();
-    for (size_t i = 0; i < 64; ++i) {
-        const uint8_t b = i < k.size() ? k[i] : 0;
-        ipad[i] = uint8_t(b ^ 0x36);
-        opad[i] = uint8_t(b ^ 0x5c);
-    }
-    Sha256 inner;
-    inner.update(ipad);
-    absorb_contract(inner, c);
-    const Digest d = inner.finish();
-    Sha256 outer;
-    outer.update(opad);
-    outer.update(d);
-    return outer.finish();
+    return hmac_sha256(contract_key(), [&](Sha256& h) { absorb_contract(h, c); });
 }
 inline Digest compute_contract_mac(const IrContract& c) { return compute_mac(c); }
 
@@ -637,12 +611,10 @@ inline const ContractPlan* contract_minted(const IrContract& c) {
     thread_local std::array<Memo, 8> memo{};
     thread_local size_t next = 0;
     for (const Memo& m : memo) {
-        if (m.snapshot && m.mac == c.contract_mac && contract_detail::same_authenticated_fields(*m.snapshot, c)) return &m.plan;
+        if (m.snapshot && ct_memeq(m.mac, c.contract_mac) && contract_detail::same_authenticated_fields(*m.snapshot, c)) return &m.plan;
     }
     const Digest want = contract_detail::compute_mac(c);
-    uint8_t diff = 0;
-    for (size_t i = 0; i < want.size(); ++i) diff = uint8_t(diff | (want[i] ^ c.contract_mac[i]));
-    if (diff != 0) return nullptr;
+    if (!ct_memeq(want, c.contract_mac)) return nullptr;
     Memo& slot = memo[next++ % memo.size()];
     slot.mac = want;
     slot.snapshot = std::make_unique<IrContract>(c);

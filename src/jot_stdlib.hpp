@@ -143,7 +143,7 @@ inline std::string finish_unit(StdlibUnit& u) {
     // ir_hash alone does not bind the remaining fields: the contract_mac (HMAC minted only by verify_ir in this
     // process) must authenticate every field the gate trusts, and those fields must equal a fresh verify_ir() of
     // exactly this IR (an adopted copy with stripped borrow / arena / pow2 preconditions is refused).
-    if (compute_contract_mac(u.contract) != u.contract.contract_mac) {
+    if (!ct_memeq(compute_contract_mac(u.contract), u.contract.contract_mac)) {
         return std::format("{}: IrContract MAC does not authenticate its fields (edited contract)", file);
     }
     if (const IrCheckResult fresh = verify_ir(u.ir); !fresh.ok || !same_contract(fresh.contract, u.contract)) {

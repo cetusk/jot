@@ -1537,7 +1537,7 @@ int cmd_verify(const std::filesystem::path& path, bool json, const CacheOptions&
     } else {
         jot_io::println("  {:<14} {}  key={}  entry={} B  {}  ({} entries, {} B in {})", "[cache]", H.hit ? "HIT" : "MISS",
                      to_hex(H.key).substr(0, 16), H.entry_bytes,
-                     H.hit ? "zero-trust re-check OK (blob SHA-256, sha256(code), TCB re-run, certify_unit IR re-bind, cert digest)"
+                     H.hit ? "zero-trust re-check OK (blob HMAC-SHA256, sha256(code), TCB re-run, certify_unit IR re-bind, cert digest)"
                            : std::format("{}{}{}", H.corrupt_evicted ? "corrupt entry evicted, re-verified, " : "",
                                          H.stored ? "stored" : (H.rep.verified ? "not stored (quota)" : "not stored (REJECTED)"),
                                          H.evictions ? std::format(", {} LRU eviction(s)", H.evictions) : ""),
@@ -1858,10 +1858,11 @@ void print_usage(FILE* f) {
     jot_io::println(f, "           Human-View Projector: badges, decompiled C++23, live ranges, port model, provenance, x86-64 vs ARM64 NEON");
     jot_io::println(f, "       jot run <file.jots> [--sandbox <dir>] [--timeout-ms <N>] [--allow <csv>] [--file <relpath>] [--arg <val>...] [--set NAME=VALUE...] [--json]");
     jot_io::println(f, "               [--stdin-file <path>] [--env K=V...] [--env-pass NAME...] [--max-io-mb <MB>] [--max-io-ops <N>] [--max-alloc-mb <MB>]");
-    jot_io::println(f, "               [--ffi SLOT=add_u64|fnv1a64|fill_u8...]   (Phase 4.4 host policy; 0 = unlimited)");
+    jot_io::println(f, "               [--max-parallel-threads <1..32>] [--ffi SLOT=add_u64|fnv1a64|fill_u8...]   (Phase 4.4 host policy; 0 = unlimited)");
     jot_io::println(f, "           verify + W^X load + execute under the host CapPolicy sandbox and a SupervisoryWatchdog");
     jot_io::println(f, "       jot build <file.jots> --format <coff|dll|elf-obj|elf-so|pe-exe|elf-exe> [--arch x86_64|arm64] -o <out> [--emit-c-header <h>] [--emit-rs <rs>] [--json]");
     jot_io::println(f, "               pe-exe / elf-exe: [--max-io-mb <MB> (256)] [--max-io-ops <N> (65536)] [--max-alloc-mb <MB> (512)]   (0 = unlimited)");
+    jot_io::println(f, "               [--sandbox <root>] [--net-loopback-only] [--env-allow <A,B,..>] [--max-parallel-threads <1..32>]   built into the program");
     jot_io::println(f, "           standalone AOT artifact of a verified pure unit (zero external assembler / linker) + C23 / Rust FFI bindings;");
     jot_io::println(f, "           pe-exe / elf-exe: standalone console program (x86-64; @cap.grant units allowed, no CRT / libc, no FFI headers);");
     jot_io::println(f, "           arm64: generic @wave -> AArch64 NEON + ARM64 Minimal TCB, --format elf-obj | elf-so (AAPCS64 direct entry) | elf-exe (pure units; AArch64 _start, no libc) (EM_AARCH64)");
@@ -2983,8 +2984,42 @@ int cmd_build(const std::vector<std::string>& args, bool json, const CacheOption
     std::string bad;
     // Phase 4.4: standalone executable quotas (0: unlimited)
     std::optional<uint64_t> max_io_mb, max_io_ops, max_alloc_mb;
+    // Phase 4.6B: restrictions built into the executable
+    aot::exe::ExePolicy policy;
     for (size_t i = 1; i < args.size() && bad.empty(); ++i) {
         const std::string& a = args[i];
+        if (a == "--net-loopback-only") {
+            if (policy.net_loopback_only) bad = std::format("{} given twice", a);
+            policy.net_loopback_only = true;
+            continue;
+        }
+        if (a == "--sandbox" || a == "--env-allow" || a == "--max-parallel-threads") {
+            if (i + 1 >= args.size()) {
+                bad = std::format("{} needs a value", a);
+                break;
+            }
+            const std::string& v = args[++i];
+            if (a == "--sandbox") {
+                if (!policy.sandbox_root.empty()) bad = std::format("{} given twice", a);
+                else if (v.empty() || v.starts_with("--")) bad = "--sandbox needs a directory";
+                else policy.sandbox_root = v;
+            } else if (a == "--env-allow") {  // "" admits no variable at all
+                if (policy.env_allow) bad = std::format("{} given twice", a);
+                policy.env_allow.emplace();
+                for (size_t pos = 0; !v.empty() && pos <= v.size();) {
+                    const size_t comma = std::min(v.find(',', pos), v.size());
+                    policy.env_allow->push_back(v.substr(pos, comma - pos));
+                    if (policy.env_allow->back().empty()) bad = "--env-allow expects NAME[,NAME...]";
+                    pos = comma + 1;
+                }
+            } else {
+                const auto n = tcb_detail::parse_uint(v);
+                if (policy.max_parallel_threads != 0) bad = std::format("{} given twice", a);
+                else if (!n || *n < 1 || *n > kParallelMaxThreads) bad = std::format("--max-parallel-threads needs a value from 1 to {}", kParallelMaxThreads);
+                else policy.max_parallel_threads = uint32_t(*n);
+            }
+            continue;
+        }
         if (a == "--max-io-mb" || a == "--max-io-ops" || a == "--max-alloc-mb") {
             auto& dst = a == "--max-io-mb" ? max_io_mb : a == "--max-io-ops" ? max_io_ops : max_alloc_mb;
             const auto v = i + 1 < args.size() ? tcb_detail::parse_uint(args[i + 1]) : std::nullopt;
@@ -3030,6 +3065,13 @@ int cmd_build(const std::vector<std::string>& args, bool json, const CacheOption
     if (bad.empty() && sm_given) bad = "--sm applies to --format ptx only";
     if (bad.empty() && (max_io_mb || max_io_ops || max_alloc_mb) && fmt_given && fmt_s != "pe-exe" && fmt_s != "elf-exe") {
         bad = "--max-io-mb / --max-io-ops / --max-alloc-mb apply to --format pe-exe / elf-exe only";
+    }
+    if (bad.empty() && policy.any() && fmt_given && fmt_s != "pe-exe" && fmt_s != "elf-exe") {
+        bad = "--sandbox / --net-loopback-only / --env-allow / --max-parallel-threads apply to --format pe-exe / elf-exe only";
+    }
+    // the program hands the root to CreateFileA, whose code page is not known here
+    if (bad.empty() && fmt_s == "pe-exe" && std::ranges::any_of(policy.sandbox_root, [](char c) { return uint8_t(c) >= 0x80; })) {
+        bad = "--sandbox takes an ASCII path for --format pe-exe";
     }
     std::optional<aot::Format> fmt;
     std::optional<aot::Arch> arch = aot::Arch::X86_64;
@@ -3162,6 +3204,16 @@ int cmd_build(const std::vector<std::string>& args, bool json, const CacheOption
     if (max_io_mb) in.exe_max_io_bytes = *max_io_mb ? (*max_io_mb << 20) : UINT64_MAX;
     if (max_io_ops) in.exe_max_io_ops = *max_io_ops ? *max_io_ops : UINT64_MAX;
     if (max_alloc_mb) in.exe_max_alloc_bytes = *max_alloc_mb ? (*max_alloc_mb << 20) : UINT64_MAX;
+    in.exe_policy = policy;
+    std::string policy_text;
+    if (!policy.sandbox_root.empty()) policy_text += std::format(" sandbox={}", policy.sandbox_root);
+    if (policy.net_loopback_only) policy_text += " net=loopback";
+    if (policy.env_allow) {
+        policy_text += " env=";
+        for (const std::string& name : *policy.env_allow) policy_text += (policy_text.ends_with('=') ? "" : ",") + name;
+    }
+    if (policy.max_parallel_threads) policy_text += std::format(" threads<={}", policy.max_parallel_threads);
+    if (!policy_text.empty()) policy_text.erase(0, 1);
     auto bin = aot::emit_binary(in, *fmt);
     if (!bin) return fail(bin.error());
     std::vector<std::pair<std::filesystem::path, std::string>> files;
@@ -3194,6 +3246,7 @@ int cmd_build(const std::vector<std::string>& args, bool json, const CacheOption
                                   .add("rodata_bytes", jnum(uint64_t(bin->rodata_bytes)))
                                   .add("cert_bytes", jnum(uint64_t(bin->cert_bytes)))
                                   .add("granted_caps", jstr(granted))
+                                  .add("policy", policy_text.empty() ? std::string("null") : jstr(policy_text))
                                   .add("symbol", jstr(bin->symbol_name))
                                   .add("exports", exports.str())
                                   .add("cert_schema", jstr(in.cert_schema))
@@ -3215,6 +3268,7 @@ int cmd_build(const std::vector<std::string>& args, bool json, const CacheOption
     for (const std::string& e : bin->exports) ex += (ex.empty() ? "" : ", ") + e;
     if (!ex.empty()) jot_io::println("  [exports]   {}", ex);
     jot_io::println("  [caps]      @cap.grant({})", granted);
+    if (!policy_text.empty()) jot_io::println("  [policy]    {}", policy_text);
     jot_io::println("  [cert]      {}  cert_digest = {}", in.cert_schema, cert_digest);
     jot_io::println("  [ir_root]   {}", ir_root);
     if (h_given) jot_io::println("  [c_header]  {}  ({} B, C23 / C++23)", c_header, files[1].second.size());
@@ -3265,7 +3319,7 @@ int cmd_run(const std::vector<std::string>& args, bool json, const CacheOptions&
     // Phase 4.4 host policy knobs (0 / unset: the CapPolicy default)
     std::map<std::string, std::string> envs;  // --env K=V
     std::vector<std::string> env_pass;        // --env-pass NAME (read from the live environment)
-    std::optional<uint64_t> max_io_mb, max_io_ops, max_alloc_mb;
+    std::optional<uint64_t> max_io_mb, max_io_ops, max_alloc_mb, max_threads;
     std::vector<std::pair<uint64_t, FfiSlot>> ffis;  // --ffi SLOT=NAME
     for (size_t i = 1; i < args.size(); ++i) {
         const std::string& a = args[i];
@@ -3274,7 +3328,8 @@ int cmd_run(const std::vector<std::string>& args, bool json, const CacheOptions&
             return args[++i];
         };
         if (a == "--sandbox" || a == "--timeout-ms" || a == "--allow" || a == "--file" || a == "--arg" || a == "--set" || a == "--stdin-file" ||
-            a == "--env" || a == "--env-pass" || a == "--max-io-mb" || a == "--max-io-ops" || a == "--max-alloc-mb" || a == "--ffi") {
+            a == "--env" || a == "--env-pass" || a == "--max-io-mb" || a == "--max-io-ops" || a == "--max-alloc-mb" || a == "--ffi" ||
+            a == "--max-parallel-threads") {
             auto v = next();
             if (!v) {
                 jot_io::println(stderr, "jot run: {} needs a value", a);
@@ -3297,6 +3352,12 @@ int cmd_run(const std::vector<std::string>& args, bool json, const CacheOptions&
                     return 1;
                 }
                 (a == "--max-io-mb" ? max_io_mb : a == "--max-io-ops" ? max_io_ops : max_alloc_mb) = *t;
+            } else if (a == "--max-parallel-threads") {
+                max_threads = tcb_detail::parse_uint(*v);
+                if (!max_threads || *max_threads < 1 || *max_threads > kParallelMaxThreads) {
+                    jot_io::println(stderr, "jot run: --max-parallel-threads expects a value from 1 to {}", kParallelMaxThreads);
+                    return 1;
+                }
             } else if (a == "--ffi") {
                 const size_t eq = v->find('=');
                 const auto slot = eq == std::string::npos ? std::nullopt : tcb_detail::parse_uint(std::string_view(*v).substr(0, eq));
@@ -3525,6 +3586,7 @@ int cmd_run(const std::vector<std::string>& args, bool json, const CacheOptions&
     if (max_io_mb) pol.max_io_bytes = *max_io_mb ? (*max_io_mb << 20) : UINT64_MAX;
     if (max_io_ops) pol.max_io_ops = *max_io_ops ? *max_io_ops : UINT64_MAX;
     if (max_alloc_mb) pol.max_alloc_bytes = *max_alloc_mb ? (*max_alloc_mb << 20) : UINT64_MAX;
+    if (max_threads) pol.max_parallel_threads = uint32_t(*max_threads);
     for (const auto& [slot, f] : ffis) pol.ffi_table[size_t(slot)] = f;
     if (!stdin_file.empty()) {
         // Phase 4.4.5: a regular file of at most 64 MiB (no FIFO / device / directory that blocks or never ends), read
@@ -3843,16 +3905,21 @@ std::string artifact_header_check(std::span<const uint8_t> b, aot::Format fmt, a
             if (u32(pe + 8) != 0) return "TimeDateStamp is not zero";
             if ((u16(pe + 22) & 0x2002) != 0x0002) return "not an executable image (or IMAGE_FILE_DLL set)";
             if (u16(pe + 24 + 68) != 3) return "subsystem is not WINDOWS_CUI";
-            if ((u16(pe + 24 + 70) & 0x0160) != 0x0160) return "HIGH_ENTROPY_VA | DYNAMIC_BASE | NX_COMPAT not set";
+            if ((u16(pe + 24 + 70) & 0x0560) != 0x0560) return "HIGH_ENTROPY_VA | DYNAMIC_BASE | NX_COMPAT | NO_SEH not set";
             return "";
         }
         case aot::Format::ElfExe: {
             if (b.size() < 64 || b[0] != 0x7F || b[1] != 'E' || b[2] != 'L' || b[3] != 'F' || b[4] != 2 || b[5] != 1) return "not a little-endian ELF64 file";
-            if (u16(16) != 2 || u16(18) != 62) return "not ET_EXEC for EM_X86_64";
+            if (u16(16) != 3 || u16(18) != 62) return "not ET_DYN for EM_X86_64";
             for (size_t i = 0; i < u16(56); ++i) {
                 const size_t ph = u32(32) + i * u16(54);
                 const uint32_t type = u32(ph), flags = u32(ph + 4);
-                if (type == 2 || type == 3) return "PT_DYNAMIC / PT_INTERP in a static executable";
+                if (type == 3) return "PT_INTERP in a static executable";
+                if (type == 2) {  // Phase 4.6B static PIE: flags only, nothing to load, bind or relocate
+                    const size_t at = u32(ph + 8);
+                    if (u32(ph + 32) != 48 || at + 48 > b.size() || (flags & 2) != 0) return "PT_DYNAMIC is not the flag table of a static PIE";
+                    if (u32(at) != 30 || u32(at + 16) != 0x6FFFFFFBu || (u32(at + 24) & 0x08000000u) == 0 || u32(at + 32) != 0) return "dynamic entries other than DT_FLAGS / DT_FLAGS_1 (DF_1_PIE)";
+                }
                 if (type == 1 && (flags & 3) == 3) return "a writable and executable PT_LOAD";
                 if (type == 0x6474E551u && (flags & 1) != 0) return "executable stack";
             }

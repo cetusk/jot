@@ -2178,7 +2178,7 @@ inline bool matches_contract(const GatePlan& P, const IrContract& c) noexcept {
     for (size_t i = 0; i < a.arena_reqs.size(); ++i) words |= uint64_t(!(a.arena_reqs[i] == c.arena_reqs[i]));
     for (size_t i = 0; i < a.borrow_reqs.size(); ++i) words |= uint64_t(!(a.borrow_reqs[i] == c.borrow_reqs[i]));
     for (size_t i = 0; i < a.pow2_params.size(); ++i) words |= uint64_t(a.pow2_params[i] ^ c.pow2_params[i]);
-    if (words != 0 || !_mm_testz_si128(bytes, bytes) || !same_digest(P.mac, c.contract_mac) || !same_digest(a.ir_hash, c.ir_hash)) return false;
+    if (words != 0 || !_mm_testz_si128(bytes, bytes) || !ct_memeq(P.mac, c.contract_mac) || !same_digest(a.ir_hash, c.ir_hash)) return false;
     if (!a.fns.empty() && !same_fns(a, c)) return false;
     if (a.const_pool != c.const_pool && !contract_detail::same_const_pool(a, c)) return false;  // Phase S2
     return !P.has_long_text || same_contract(a, c);

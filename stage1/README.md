@@ -349,7 +349,7 @@ certifier, the register allocator and the cost model see nothing new, and the re
 * A unit that uses any operation 9–38 gets the extended runtime. Pass 2 marks those operations in `EXTW`; it scans the `@wave` and
   `@fn` lines itself, because `begin_text` runs before pass 3. The extended runtime is `START_EXT_*` and `DISPATCH_EXT_*`:
   * the 384-byte `KernelCtxExt`, with `CapRuntimeState` and `ExtState` behind it;
-  * on Windows, a `.data` of 256 bytes of import address table plus 241,152 bytes, and the 30 imports of `PE_IMPORTS_EXT`
+  * on Windows, a `.data` of 241,152 bytes, and the 30 imports of `PE_IMPORTS_EXT`
     (`kWinImportsPar` and, Phase 4.5B, the persistent pool's `CreateEventA`, `SetEvent`, `WaitForSingleObject`);
   * on Linux, a `.bss` of 110,080 bytes;
   * Phase 4.5B: the persistent worker pool of Stage 0 (`ExeConfig::persistent_pool`, now set in `stage1_ext_config`): the
@@ -467,7 +467,7 @@ refuses every other one with error 6.
 | 81952, 82176 | `@type` *s* (64 at most): size at + *s*, number of rows at + 64 + *s*, align at + 128 + *s*; rows (64 each) |
 | 86272, 88352, 88896 | Files (8 words, 258): checksum, length, resume point, state, path length, directory length, size on disk, importer; `ORDER`; SHA-256 of every file (8 words) |
 | 88640, 88704 | `ENM` of the 64 `@type`s; `WIT`: the `proof.bounds` witnesses in scope (number, then up to 128) |
-| 3420–3423 | Phase 4.4 image layout: size of `.data` / `.bss`, size of the import directory, RVA of the base relocations, size of the IAT |
+| 3420–3425 | Phase 4.4 / 4.6B image layout: size of `.data` / `.bss`, size of the import directory, RVA of the base relocations, size of the IAT, RVA of the IAT (`elf-exe`: offset of the dynamic section), size of `.data` in file units |
 | 61465 | Certifier: bit 0 the function writes `r12` with something other than its context register, bit 1 it calls |
 | 120799, 120800, 120832 | Phase 4.4: `EXTW` the operations 9–38 the unit uses (bit per recipe); `PSC` the region operands of the operation being read (index, then type at + 8); `PARW` the number of workers, then 3 words each: function, `In` bytes, `Out` bytes |
 | 121088, 121121 | `GAT`: one bit per function that reaches the gate (itself or through its callees); offset of `kParallelTable` in `.rodata` |
@@ -507,10 +507,12 @@ A pure unit (`@cap.grant(none)`) with up to twelve parameters becomes a library 
 objects `jot_<unit>_cert_digest` and `jot_<unit>_ir_root`. It imports nothing.
 
 * `dll`: `.text` (a `DllMain` that returns 1, then the code), `.rdata` (digest, IR root, constant pool, export directory,
-  an empty relocation block), `.jotcert` (the record). The image is position independent, `DYNAMIC_BASE` and `NX_COMPAT`.
+  an empty relocation block), `.jotcert` (the record). The image is position independent, `DYNAMIC_BASE`, `NX_COMPAT` and
+  `NO_SEH`; a thread on its stack commits 64 KiB.
 * `elf-so`: headers, read-only data with `.hash` `.dynsym` `.dynstr` `.note.jot.cert`, `.text`, and `.dynamic`. The read-only data shares the
   first page with the headers; if it is larger than 3.5 KiB, it has pages of its own behind `.text` (`link_lib`; `lib_data` writes it once to measure it). The soname is
-  `lib<unit>.so`. No relocations, no writable and executable page.
+  `lib<unit>.so`. No relocations, no writable and executable page. `DF_BIND_NOW` / `DF_1_NOW` and a `PT_GNU_RELRO` over the page of
+  `.dynamic` (Phase 4.6B): the loader makes the only writable page read-only.
 * A unit with `@const` tables, `iota` or `fexp.fast` enters through a thunk `lea r10, [rip + pool]; jmp body`, the only RIP-relative instruction.
 
 The IR root is the one Stage 0 gives the unit (`ir::merkle_root` in `src/jot_ir.hpp`): a SHA-256 tree over the lines of the
@@ -544,8 +546,22 @@ padded with `int3` to a 64-byte line; Phase 4.4.5B: it refuses at run time every
 that fails while it waits). `START_EXT_*` are `START_*` with every displacement into the state 64 bytes further, behind
 `KernelCtxExt`; the Linux one also stores `envp` for `cap.env_get`. `START_*` come
 from the same assembler and follow `emit_start`, except that they read what to provision from the read-only block, so one
-blob serves every program. They copy the command line, map each region with a guard page behind it (`VirtualAlloc`;
-`mmap` + `mprotect(PROT_NONE)`), fill `KernelCtx`, call the entry and exit with its result (126: out of memory).
+blob serves every program. They copy the command line, map each region with a guard page behind it (`VirtualAlloc`; on Linux
+`mmap(PROT_NONE)` with a page more on both sides, then `mprotect` of what is between them), fill `KernelCtx`, call the entry and exit
+with its result (126: out of memory).
+
+**Phase 4.6B.** What the dispatchers of Stage 0 always check is in the blobs of Stage 1 as well: regular files only
+(`S_ISREG` / `FILE_TYPE_DISK`), `O_CLOEXEC`, no reserved device names and no wildcards on Windows, non-blocking sockets with one deadline
+per operation, handles that carry a generation, arenas between two guard pages. The optional `ExePolicy` (`--sandbox`,
+`--net-loopback-only`, `--env-allow`, `--max-parallel-threads`) is a feature of `jot build`; its code is only assembled for an
+image that has one, so the blobs do not contain it.
+
+An `elf-exe` is a static PIE: `ET_DYN` at base 0 without interpreter and relocations, `.bss` at 2 MiB. The 48 bytes at the end of
+`.rodata` (`PT_DYNAMIC`: `DF_BIND_NOW`, `DF_1_NOW | DF_1_PIE`) are for tools only. The one absolute address, the slot of the gate, is
+written by `_start`: it fills a copy of the page of the slot, makes it read-execute and moves it over the page (`mremap`), so no
+page is ever writable and executable. The dispatcher and the slot are at constant distances from `START_*`, and grant bits
+in the read-only block (`& 2015`) say whether there is a gate. A `pe-exe` has its import address table in `.rdata` (data directory 12: the loader
+makes it read-only once it is bound), nothing of `.data` in the file, and `NO_SEH`.
 
 A `*_FIX` row is `position | symbol << 16 | offset << 32`; the symbols are 0 read-only block, 1 data, 2 import address table,
 3 entry function, 4 `kParallelTable`. Read-only block: `ExeConst` at 0, region count at 32, scalar count at 40, rows `(KernelCtx offset, bytes or

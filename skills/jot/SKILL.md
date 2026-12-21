@@ -26,6 +26,7 @@ The compiler is untrusted: every emitted binary is independently re-verified fro
 | Human-View audit projection | `jot view file.jots [--arch x86_64\|arm64\|both\|ptx] [--markdown\|--json]` |
 | Supervised capability run | `jot run file.jots --allow <caps> [--timeout-ms N] [--json]` |
 | Standalone AOT build (zero linker) | `jot build file.jots --format pe-exe\|elf-exe\|dll\|elf-so\|elf-obj\|coff\|ptx -o out` |
+| Confine a standalone executable (`ExePolicy` in `.rodata`) | `jot build file.jots --format pe-exe\|elf-exe --sandbox <root> --net-loopback-only --env-allow A,B --max-parallel-threads N -o out` |
 | Stage 1 standalone build | `jotc file.jots out pe-exe\|elf-exe\|dll\|elf-so` |
 
 ## Directive Order & Verified Module Skeleton

@@ -15,15 +15,22 @@
 //                      header : "JOTCIDX1" | u32 version | u32 record_size | u64 count |
 //                               u64 next_seq | 32 B verifier build digest
 //                      record : 32 B key | u64 last_access_seq | u32 blob_size | u32 flags | 16 B zero
-//   <hex_key>.jcert  one self-checking blob per entry ("JOTCERT1" | u32 blob version | "JOT-CACHE/6" ...
-//                    SHA-256 trailer): code bytes, VerificationCertificate fields + digest (JOT-CERT/6:
+//   <hex_key>.jcert  one authenticated blob per entry ("JOTCERT1" | u32 blob version | "JOT-CACHE/6" ...
+//                    HMAC-SHA256 trailer under the user's cache key): code bytes, VerificationCertificate fields + digest (JOT-CERT/6:
 //                    incl. uses_call_graph, fn_count, call_graph_depth, call_graph_max_stack, fn_spans, and the
 //                    Phase 2.4 granted_caps, used_caps, uses_cap_gate, cap_gate_offset, cap_slot_offset,
 //                    uses_watchdog; Phase 4.3 local.buf bytes and Phase 4.4B parallel worker table when
 //                    present), Tier 1/2/3 verdicts / proofs /
 //                    timings, the report binding (IR root, code hash, certificate digest, report
 //                    digest), the Silicon Provenance Map (interned L2/L0 strings) and build provenance.
-//   .jot-*.tmp       in-flight atomic writes of this cache (the only temp files it ever deletes).
+//   .jot-*.tmp       in-flight atomic writes of this cache (the only temp files it ever deletes), each under a
+//                    random name and created exclusively.
+//
+// Cache key (Phase 4.6B): 256 bits from the OS CSPRNG in one file per user, `%LOCALAPPDATA%\jot\proof-cache.key`
+// (protected ACL: this user only) or `$XDG_STATE_HOME/jot/proof-cache.key` / `~/.local/state/jot/proof-cache.key`
+// (0600 in a 0700 directory). It is deliberately NOT inside the cache directory: a `.jot-cache` that arrives with
+// a checkout or an archive could bring its own key and authenticate a forged verdict with it. Without a usable key
+// file the process falls back to a private random key, so its entries are good for that process only.
 //
 // Concurrency: every operation that reads-modifies-writes the index runs under a per-directory
 // named kernel mutex (no lock file; on Linux flock(2) on the directory itself plus an in-process
@@ -35,8 +42,10 @@
 // written is kept unless it alone exceeds max_bytes). The cap is also enforced on open, so a
 // cache reopened with a smaller max_bytes is trimmed immediately.
 //
-// Zero trust: get() never believes a blob. It re-checks the blob's own SHA-256, the key and
-// IR root binding, sha256(code) == cert.sha256_code, re-runs the Minimal TCB
+// Zero trust: get() never believes a blob. Before anything is decoded, the blob's HMAC must match over the cache
+// key, the verifier build digest, the hybrid schema and every payload byte (IR root, code, certificate, all three
+// tiers): the tier verdicts cannot be re-derived cheaply, so only this user's own cache writer may vouch for them.
+// It then re-checks the key and IR root binding, sha256(code) == cert.sha256_code, re-runs the Minimal TCB
 // (reverify_machine_code: the certificate's own frame / call-graph / function-span policy) and requires
 // certificate_intact() plus an
 // identical certificate digest, and requires the hybrid report to be intact and bound to the
@@ -54,10 +63,16 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+// windows.h first
+#include <aclapi.h>
+#include <sddl.h>
+#pragma comment(lib, "advapi32.lib")
+#undef small  // <rpcndr.h>: a macro for char
 #else
 #include <errno.h>
 #include <fcntl.h>
 #include <sys/file.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <chrono>
@@ -67,6 +82,7 @@
 #include <thread>
 #endif
 
+#include "jot_crypto.hpp"
 #include "jot_hybrid_verify.hpp"
 #include "jot_ir.hpp"
 #include "jot_tcb.hpp"
@@ -110,6 +126,8 @@ inline Digest verifier_build_digest() {
     // its race / WCET-blocking rules) change "what was proven" without a certificate schema bump: entries of earlier
     // builds miss (the record schema JOT-CACHE/6 itself is unchanged).
     h.update("p43_p44 local.buf parallel_for(race_write,model-run) wcet(blocking_cap)");
+    // Phase 4.6B: entries carry an HMAC trailer; the wave.while exit condition is assumed only where the budget cannot end the loop.
+    h.update("p46b cache(hmac-sha256) while-exit(budget)");
     return h.finish();
 }
 
@@ -367,12 +385,9 @@ inline std::vector<uint8_t> encode_blob(const CacheEntry& e) {
     return std::move(w.b);
 }
 
-inline std::optional<CacheEntry> decode_blob(std::span<const uint8_t> blob) {
-    if (blob.size() < 8 + 4 + 32) return std::nullopt;
-    const auto body = blob.first(blob.size() - 32);
-    Digest trailer{};
-    std::memcpy(trailer.data(), blob.data() + body.size(), 32);
-    if (sha256(body) != trailer) return std::nullopt;
+// Parses the payload of a blob (everything before its 32-byte trailer), which the caller has checked.
+inline std::optional<CacheEntry> decode_body(std::span<const uint8_t> body) {
+    if (body.size() < 8 + 4) return std::nullopt;
     if (std::memcmp(body.data(), "JOTCERT1", 8) != 0) return std::nullopt;
     Reader r{body, 8};
     if (r.u32() != kProofCacheBlobVersion || r.str() != kProofCacheSchema || !r.ok) return std::nullopt;
@@ -505,31 +520,76 @@ inline std::optional<CacheEntry> decode_blob(std::span<const uint8_t> blob) {
     return e;
 }
 
-inline std::optional<std::vector<uint8_t>> read_all(const std::filesystem::path& p, uint64_t limit) {
-    std::error_code ec;
-    const auto sz = std::filesystem::file_size(p, ec);
-    if (ec || sz > limit) return std::nullopt;
-    std::ifstream f(p, std::ios::binary);
-    if (!f) return std::nullopt;
-    std::vector<uint8_t> b(static_cast<size_t>(sz));
-    if (sz != 0 && !f.read(reinterpret_cast<char*>(b.data()), std::streamsize(sz))) return std::nullopt;
-    return b;
+// The envelope encode_blob() writes: payload | SHA-256(payload). Not authenticated, so ProofCache never serves it.
+inline std::optional<CacheEntry> decode_blob(std::span<const uint8_t> blob) {
+    if (blob.size() < 32) return std::nullopt;
+    const auto body = blob.first(blob.size() - 32);
+    if (!ct_memeq(sha256(body), blob.last(32))) return std::nullopt;
+    return decode_body(body);
 }
 
-// Temp files of this cache are `.jot-<target file name>.<pid>.tmp`: orphan recovery deletes
-// only names of exactly this shape, never an arbitrary *.tmp that happens to share the directory.
+// Whole contents of a regular file of at most `limit` bytes. One handle answers "what is it", "how large" and "what
+// does it contain", so the file cannot be exchanged in between; links are refused, not followed.
+#ifndef _WIN32
+inline std::optional<std::vector<uint8_t>> read_all(const std::filesystem::path& p, uint64_t limit, bool owner_only = false) {
+    const int fd = ::open(p.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) return std::nullopt;
+    std::optional<std::vector<uint8_t>> out;
+    struct stat st{};
+    if (::fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size >= 0 && uint64_t(st.st_size) <= limit &&
+        (!owner_only || (st.st_uid == ::geteuid() && (st.st_mode & 077) == 0))) {
+        std::vector<uint8_t> b(size_t(st.st_size));
+        size_t n = 0;
+        while (n < b.size()) {
+            const ssize_t got = ::read(fd, b.data() + n, b.size() - n);
+            if (got > 0) n += size_t(got);
+            else if (got == 0 || errno != EINTR) break;
+        }
+        if (n == b.size()) out = std::move(b);
+    }
+    ::close(fd);
+    return out;
+}
+#else
+inline std::optional<std::vector<uint8_t>> read_all(const std::filesystem::path& p, uint64_t limit) {
+    const HANDLE h = CreateFileW(p.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                                 FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return std::nullopt;
+    std::optional<std::vector<uint8_t>> out;
+    BY_HANDLE_FILE_INFORMATION info{};
+    if (GetFileType(h) == FILE_TYPE_DISK && GetFileInformationByHandle(h, &info) &&
+        (info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) == 0) {
+        const uint64_t size = (uint64_t(info.nFileSizeHigh) << 32) | info.nFileSizeLow;
+        if (size <= limit) {
+            std::vector<uint8_t> b(static_cast<size_t>(size));
+            size_t n = 0;
+            while (n < b.size()) {
+                DWORD got = 0;
+                if (!ReadFile(h, b.data() + n, DWORD(std::min<size_t>(b.size() - n, 1u << 30)), &got, nullptr) || got == 0) break;
+                n += got;
+            }
+            if (n == b.size()) out = std::move(b);
+        }
+    }
+    CloseHandle(h);
+    return out;
+}
+#endif
+
+// Temp files of this cache are `.jot-<target file name>.<16 random hex digits>.tmp`: orphan recovery deletes
+// only names of exactly this shape, never an arbitrary *.tmp that happens to share the directory. The random part
+// keeps another user of a shared directory from planting the name first; exclusive creation refuses it if they do.
 inline constexpr std::wstring_view kTempPrefix = L".jot-";
 inline constexpr std::wstring_view kTempSuffix = L".tmp";
 
 inline std::filesystem::path temp_path_for(const std::filesystem::path& p) {
+    std::array<uint8_t, 8> tag{};
+    if (!os_random(tag)) return {};
+    const std::string hex = to_hex(tag);
     std::wstring name(kTempPrefix);
     name += p.filename().wstring();
     name += L'.';
-#ifdef _WIN32
-    name += std::to_wstring(GetCurrentProcessId());
-#else
-    name += std::to_wstring(getpid());
-#endif
+    name.append(hex.begin(), hex.end());
     name += kTempSuffix;
     return p.parent_path() / name;
 }
@@ -540,30 +600,31 @@ inline bool is_cache_temp(const std::filesystem::path& p) {
 }
 
 #ifndef _WIN32
-// Atomic replace (POSIX): write `.jot-<name>.<pid>.tmp`, fsync it, rename(2) over the target (atomic
-// within one file system), then fsync the directory so the rename itself is durable.
-inline bool write_atomic(const std::filesystem::path& p, std::span<const uint8_t> data) {
-    const std::filesystem::path tmp = temp_path_for(p);
-    auto fail = [&] {
-        std::error_code ec;
-        std::filesystem::remove(tmp, ec);
-        return false;
-    };
-    const int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+// Writes a file that must not exist yet (no link is followed), and makes it durable. Nothing is left behind on failure.
+inline bool write_new(const std::filesystem::path& p, std::span<const uint8_t> data, mode_t mode) {
+    const int fd = p.empty() ? -1 : ::open(p.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode);
     if (fd < 0) return false;
     size_t done = 0;
     while (done < data.size()) {
         const ssize_t w = ::write(fd, data.data() + done, data.size() - done);
-        if (w < 0 && errno == EINTR) continue;
-        if (w <= 0) {
-            ::close(fd);
-            return fail();
-        }
-        done += size_t(w);
+        if (w > 0) done += size_t(w);
+        else if (w == 0 || errno != EINTR) break;
     }
-    const bool synced = ::fsync(fd) == 0;
-    if (::close(fd) != 0 || !synced) return fail();
-    if (::rename(tmp.c_str(), p.c_str()) != 0) return fail();
+    const bool synced = done == data.size() && ::fsync(fd) == 0;
+    if (::close(fd) == 0 && synced) return true;
+    ::unlink(p.c_str());
+    return false;
+}
+
+// Atomic replace (POSIX): write a fresh temp file, fsync it, rename(2) over the target (atomic
+// within one file system), then fsync the directory so the rename itself is durable.
+inline bool write_atomic(const std::filesystem::path& p, std::span<const uint8_t> data) {
+    const std::filesystem::path tmp = temp_path_for(p);
+    if (!write_new(tmp, data, 0644)) return false;
+    if (::rename(tmp.c_str(), p.c_str()) != 0) {
+        ::unlink(tmp.c_str());
+        return false;
+    }
     std::filesystem::path dir = p.parent_path();
     if (dir.empty()) dir = ".";
     const int dfd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
@@ -574,24 +635,175 @@ inline bool write_atomic(const std::filesystem::path& p, std::span<const uint8_t
     return true;
 }
 #else
-// Atomic replace: write `.jot-<name>.<pid>.tmp`, flush, then MoveFileExW(REPLACE_EXISTING | WRITE_THROUGH).
+// Writes a file that must not exist yet (CREATE_NEW, no reparse point is followed), flushed to disk. Nothing is left
+// behind on failure.
+inline bool write_new(const std::filesystem::path& p, std::span<const uint8_t> data, SECURITY_ATTRIBUTES* sa = nullptr) {
+    const HANDLE h = p.empty() ? INVALID_HANDLE_VALUE
+                               : CreateFileW(p.c_str(), GENERIC_WRITE, 0, sa, CREATE_NEW, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    size_t done = 0;
+    while (done < data.size()) {
+        DWORD put = 0;
+        if (!WriteFile(h, data.data() + done, DWORD(std::min<size_t>(data.size() - done, 1u << 30)), &put, nullptr) || put == 0) break;
+        done += put;
+    }
+    const bool ok = done == data.size();
+    if (CloseHandle(h) && ok) return true;
+    DeleteFileW(p.c_str());
+    return false;
+}
+
+// Atomic replace: write a fresh temp file, then MoveFileExW(REPLACE_EXISTING | WRITE_THROUGH).
 inline bool write_atomic(const std::filesystem::path& p, std::span<const uint8_t> data) {
     const std::filesystem::path tmp = temp_path_for(p);
-    {
-        std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
-        if (!f) return false;
-        if (!data.empty()) f.write(reinterpret_cast<const char*>(data.data()), std::streamsize(data.size()));
-        f.flush();
-        if (!f) return false;
-    }
-    if (!MoveFileExW(tmp.c_str(), p.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-        std::error_code ec;
-        std::filesystem::remove(tmp, ec);
-        return false;
-    }
-    return true;
+    if (!write_new(tmp, data)) return false;
+    if (MoveFileExW(tmp.c_str(), p.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) return true;
+    DeleteFileW(tmp.c_str());
+    return false;
 }
 #endif
+
+// The user's cache key file (see the file header). An empty path: this user has no such place.
+inline std::filesystem::path cache_key_path() {
+#ifdef _WIN32
+    std::wstring base(32768, L'\0');
+    const DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", base.data(), DWORD(base.size()));
+    if (n == 0 || n >= base.size()) return {};
+    base.resize(n);
+    const std::filesystem::path root(base);
+#else
+    std::filesystem::path root;
+    if (const char* state = std::getenv("XDG_STATE_HOME"); state != nullptr && *state == '/') root = state;
+    else if (const char* home = std::getenv("HOME"); home != nullptr && *home == '/') root = std::filesystem::path(home) / ".local" / "state";
+#endif
+    if (!root.is_absolute()) return {};
+    return root / "jot" / "proof-cache.key";
+}
+
+#ifdef _WIN32
+// This user, as an SDDL SID string.
+inline std::wstring current_user_sid() {
+    std::wstring out;
+    HANDLE token = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return out;
+    alignas(TOKEN_USER) std::array<uint8_t, sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE> buf{};
+    DWORD len = 0;
+    LPWSTR text = nullptr;
+    if (GetTokenInformation(token, TokenUser, buf.data(), DWORD(buf.size()), &len) &&
+        ConvertSidToStringSidW(reinterpret_cast<const TOKEN_USER*>(buf.data())->User.Sid, &text)) {
+        out = text;
+        LocalFree(text);
+    }
+    CloseHandle(token);
+    return out;
+}
+#endif
+
+// Creates the key file if nobody did yet. The key is complete before it gets its final name (a hard link / a move that
+// never replaces), so a concurrent process reads either all of it or no file.
+inline bool create_cache_key(const std::filesystem::path& path) {
+    std::error_code ec;
+    Digest key{};
+    if (!os_random(key)) return false;
+    bool ok = false;
+#ifdef _WIN32
+    std::filesystem::create_directories(path.parent_path(), ec);
+    const std::wstring sid = current_user_sid();
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    if (!sid.empty() && ConvertStringSecurityDescriptorToSecurityDescriptorW((L"O:" + sid + L"D:P(A;;FA;;;" + sid + L")").c_str(),
+                                                                            SDDL_REVISION_1, &sd, nullptr)) {
+        SECURITY_ATTRIBUTES sa{sizeof(sa), sd, FALSE};
+        const std::filesystem::path tmp = temp_path_for(path);
+        if (write_new(tmp, key, &sa)) {
+            ok = MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_WRITE_THROUGH) != FALSE;
+            if (!ok) DeleteFileW(tmp.c_str());
+        }
+        LocalFree(sd);
+    }
+#else
+    std::filesystem::create_directories(path.parent_path().parent_path(), ec);
+    ::mkdir(path.parent_path().c_str(), 0700);
+    const std::filesystem::path tmp = temp_path_for(path);
+    if (write_new(tmp, key, 0600)) {
+        ok = ::link(tmp.c_str(), path.c_str()) == 0;
+        ::unlink(tmp.c_str());
+    }
+#endif
+    secure_zero(key.data(), key.size());
+    return ok;
+}
+
+// The key is trusted only as this user's private file: owned by the user, no access for others, 32 bytes.
+inline std::optional<Digest> load_cache_key(const std::filesystem::path& path) {
+#ifdef _WIN32
+    PSID owner = nullptr;
+    PACL dacl = nullptr;
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    std::wstring who;
+    bool single = false;
+    if (GetNamedSecurityInfoW(path.c_str(), SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION, &owner, nullptr, &dacl,
+                              nullptr, &sd) != ERROR_SUCCESS) {
+        return std::nullopt;
+    }
+    LPWSTR text = nullptr;
+    if (owner != nullptr && ConvertSidToStringSidW(owner, &text)) {
+        who = text;
+        LocalFree(text);
+    }
+    void* ace = nullptr;
+    if (dacl != nullptr && dacl->AceCount == 1 && GetAce(dacl, 0, &ace)) {
+        const auto* a = static_cast<const ACCESS_ALLOWED_ACE*>(ace);
+        single = a->Header.AceType == ACCESS_ALLOWED_ACE_TYPE && EqualSid(const_cast<DWORD*>(&a->SidStart), owner);
+    }
+    LocalFree(sd);
+    if (!single || who.empty() || who != current_user_sid()) return std::nullopt;
+    auto raw = read_all(path, 32);
+#else
+    auto raw = read_all(path, 32, true);
+#endif
+    if (!raw || raw->size() != 32) return std::nullopt;
+    Digest key{};
+    std::memcpy(key.data(), raw->data(), key.size());
+    secure_zero(raw->data(), raw->size());
+    return key;
+}
+
+// This process's cache key: the user's key file, created on first use; a random one when there is no usable file
+// (then nothing on disk authenticates and every entry of another process is a miss).
+inline const Digest& cache_mac_key() {
+    static const Digest key = [] {
+        const std::filesystem::path path = cache_key_path();
+        if (!path.empty()) {
+            if (const auto k = load_cache_key(path)) return *k;
+            create_cache_key(path);  // may lose the race against another process: read whichever file won
+            if (const auto k = load_cache_key(path)) return *k;
+        }
+        return random_key();
+    }();
+    return key;
+}
+
+// HMAC-SHA256 over everything a hit vouches for: the cache schema and verifier build, the hybrid schema, the entry's key
+// (so a blob cannot be renamed to another key) and the complete payload.
+inline Digest blob_mac(std::span<const uint8_t> body, const Digest& entry_key) {
+    return hmac_sha256(cache_mac_key(), [&](Sha256& h) {
+        h.update("JOT-CACHE-MAC/1");
+        h.update(verifier_build_digest());
+        h.update(sha256(kHybridVerifierSchema));
+        h.update(entry_key);
+        h.update_u64(body.size());
+        h.update(body);
+    });
+}
+
+// Replaces the SHA-256 trailer of an encode_blob() envelope by its HMAC.
+inline void seal_blob(std::span<uint8_t> blob, const Digest& entry_key) {
+    const Digest mac = blob_mac(blob.first(blob.size() - 32), entry_key);
+    std::memcpy(blob.data() + blob.size() - 32, mac.data(), mac.size());
+}
+inline bool blob_authentic(std::span<const uint8_t> blob, const Digest& entry_key) {
+    return blob.size() > 32 && ct_memeq(blob_mac(blob.first(blob.size() - 32), entry_key), blob.last(32));
+}
 
 // Cross-process mutual exclusion for one cache directory: a named kernel mutex derived from
 // the canonical directory path. No lock file is created, so the directory holds only the
@@ -783,8 +995,8 @@ public:
         rec->last_access_seq = next_seq_++;  // recs_ is unchanged since find(): same lock, no eviction
         write_index();
         ++stats_.hits;
-        // The entry passed every zero-trust check above: this process vouches for the report, so
-        // it can be put() again (re-cached / migrated) like a freshly verified one.
+        // load_and_check() authenticated the entry under this user's cache key and it passed every zero-trust
+        // check: this process vouches for the report, so it can be put() again like a freshly verified one.
         mint_hybrid_report(e->hybrid);
         return e;
     }
@@ -808,7 +1020,8 @@ public:
         if (!hybrid_report_minted(e.hybrid)) return false;
         e.key = cache_key(e.ir_root);
         if (e.build.empty()) e.build = std::format("{} | {}", kHybridVerifierSchema, kHostSiliconTarget);
-        const std::vector<uint8_t> blob = cache_detail::encode_blob(e);
+        std::vector<uint8_t> blob = cache_detail::encode_blob(e);
+        cache_detail::seal_blob(blob, e.key);
         const cache_detail::DirLock lock(dir_);
         if (!lock) return false;
         sync_index();  // adopt other writers' committed updates before changing anything
@@ -894,7 +1107,9 @@ private:
     std::optional<CacheEntry> load_and_check(const Digest& key, const Digest& expected_ir_root, uint32_t blob_size) const {
         auto raw = cache_detail::read_all(blob_path(key), uint64_t(blob_size));
         if (!raw || raw->size() != blob_size) return std::nullopt;
-        auto e = cache_detail::decode_blob(*raw);
+        // The MAC comes first: nothing in an unauthenticated blob is even parsed.
+        if (!cache_detail::blob_authentic(*raw, key)) return std::nullopt;
+        auto e = cache_detail::decode_body(std::span<const uint8_t>(*raw).first(raw->size() - 32));
         if (!e) return std::nullopt;
         // Key / IR binding.
         if (e->key != key || e->ir_root != expected_ir_root || cache_key(expected_ir_root) != key) return std::nullopt;

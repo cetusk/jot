@@ -6,22 +6,39 @@
 // function of its ExeConfig.
 //
 //   Os::Linux    raw `syscall` only: read 0, write 1, close 3, mmap 9, mprotect 10, fchmod 91, clock_gettime 228,
-//                exit_group 231, openat 257
+//                exit_group 231, openat 257, fstat 5, and mremap 25 for the gate slot (see _start, step 0)
 //   Os::Windows  kernel32.dll only, through the IAT (kWinImports); every call site has 32 bytes of shadow space and a
 //                16-byte aligned rsp
 //
 // Phase 4.4A: a unit that uses an operation 9..37 (ExeConfig::ext_ops != 0) gets the extended runtime: a 384-byte
 // KernelCtx (cap_args[4..5] at +360 / +368), CapRuntimeState at 384, the ExtState tables (64 fds, 64 arenas, 64 sockets),
 // handlers for exactly the operations it uses, and (Windows) the kernel32 imports kWinImportsExt; ws2_32.dll is loaded
-// with LoadLibraryA / GetProcAddress on the first socket operation. Linux adds the raw syscalls fstat 5, poll 7, lseek 8,
+// with LoadLibraryA / GetProcAddress on the first socket operation. Linux adds the raw syscalls poll 7, lseek 8,
 // munmap 11, nanosleep 35, socket 41, connect 42, sendto 44, recvfrom 45, bind 49, listen 50, getsockname 51,
-// setsockopt 54, getsockopt 55, fcntl 72, getdents64 217, mkdirat 258, newfstatat 262, unlinkat 263, accept4 288.
-// A unit without such an operation keeps the Phase S1 / S2 image byte for byte.
+// setsockopt 54, getsockopt 55, getdents64 217, mkdirat 258, newfstatat 262, unlinkat 263, accept4 288.
+//
+// Phase 4.6B, always active:
+//   files      opened close-on-exec and admitted only when they are regular files on a disk (fstat S_ISREG | FILE_TYPE_DISK);
+//              Windows also refuses reserved device names and the \\.\ and \\?\ namespaces in every path, and wildcards in the
+//              path of cap.fs_readdir
+//   sockets    non-blocking for their whole life; one deadline covers a whole operation, however slowly the peer moves (60 s
+//              for cap.net_send and cap.net_udp_send_to, which take no timeout); a Windows listener is SO_EXCLUSIVEADDRUSE
+//   handles    fd and arena handles are cap_handle(generation, slot): a closed handle never names the next user of its slot
+//   memory     cap.arena_* is charged by the 4096-byte page; arenas and Linux regions have an inaccessible page on both sides
+// and, only in an image built with an ExePolicy (jot build --sandbox / --net-loopback-only / --env-allow /
+// --max-parallel-threads), whose read-only block the dispatcher reads from .rodata:
+//   --sandbox  every path is relative to the root and is walked from an open handle of it: Linux openat(O_NOFOLLOW) one
+//              component at a time, Windows NtCreateFile relative to the root handle with OBJ_DONT_REPARSE. "..", absolute
+//              paths, drive letters, streams, symbolic links and reparse points are refused.
 //
 // ---- _start ------------------------------------------------------------------------------------------------------------
+//   0. Linux, a unit with a capability gate: the image is a static PIE without relocations, so the one absolute address in it
+//      (the sealed gate slot) is set here: the page holding the slot is copied, completed, made read-execute and only then
+//      moved over the original with mremap. No page is ever writable and executable. Failure exits with status 126.
 //   1. user arguments: at most 64 (pointer, length) pairs of argv[1..] (Linux: the initial stack; Windows: the command
 //      line split on blanks outside "..." quotes, the quotes themselves removed, no backslash escapes)
-//   2. every region_mut parameter: align_up(bytes, 4096) zeroed read-write bytes + one inaccessible 4 KiB guard page
+//   2. every region_mut parameter: align_up(bytes, 4096) zeroed read-write bytes + one inaccessible 4 KiB guard page (Linux:
+//      one below the region as well)
 //   3. KernelCtx{rodata, arg[], watchdog_flag = &zero qword, cap_ctx = &CapRuntimeState, region_bounds[], region_count}
 //      (and const_pool = the read-only copy of the unit's @const pool, if it has one) and the dispatcher's own copy of region_bounds
 //   4. the Win64 entry registers of abi.reg_graph (rcx, rdx, r8; r9 = &KernelCtx | &kRodata), call __jot_body_<unit>
@@ -52,6 +69,7 @@
 #include <iterator>
 #include <optional>
 #include <span>
+#include <string>
 #include <string_view>
 #include <type_traits>
 #include <utility>
@@ -92,6 +110,27 @@ inline constexpr uint32_t kParallelBlockBytes = 512;           // per worker: Wo
 inline constexpr uint64_t kParallelStackBytes = 8ull << 20;    // Linux worker stack (MAP_NORESERVE) / Windows reservation
 inline constexpr uint32_t kParallelCloneFlags = 0x210F00u;     // CLONE_VM|FS|FILES|SIGHAND|THREAD|CHILD_CLEARTID
 
+// Phase 4.6B: the restrictions built into an executable (jot build). Without any, the image carries no policy block and runs
+// with the user's own file system, network and environment, like any other command-line program.
+struct ExePolicy {
+    std::string sandbox_root;                             // cap.fs_*: the only directory tree; "": the file system
+    bool net_loopback_only = false;                       // cap.net_*: addresses in 127.0.0.0/8 only
+    std::optional<std::vector<std::string>> env_allow{};  // cap.env_get: these names only (byte-wise equal)
+    uint32_t max_parallel_threads = 0;                    // cap.parallel_for: at most this many threads; 0: kParallelMaxThreads
+    bool any() const noexcept { return !sandbox_root.empty() || net_loopback_only || env_allow.has_value() || max_parallel_threads != 0; }
+};
+// Its .rodata form: this header, then the NUL-terminated root, then the allowed names, each NUL-terminated, and an empty one.
+struct ExePolicyBlock {
+    uint32_t version = 1;
+    uint32_t flags = 0;                 // 1 sandbox | 2 net | 4 env | 8 threads: which restrictions the dispatcher enforces
+    uint32_t net_mask = 0;              // an address a is admitted when (a & net_mask) == net_prefix
+    uint32_t net_prefix = 0;
+    uint32_t max_parallel_threads = 0;
+    uint32_t root_at = 0, root_len = 0; // offset from the start of the block, bytes without the NUL
+    uint32_t env_at = 0;
+};
+static_assert(sizeof(ExePolicyBlock) == 32);
+
 struct ExeConfig {
     uint32_t granted_caps = 0;
     uint64_t ext_ops = 0;                    // Phase 4.4: bit k set: the unit uses CapOpId k (9..38); 0: the Phase S1 image
@@ -115,7 +154,37 @@ struct ExeConfig {
     // Phase 4.5 §3: cap.parallel_for runs on a persistent worker pool (PoolState after ExtState, kWinImportsPool). Phase 4.5B:
     // the Stage 1 DISPATCH_EXT_* blobs carry the same pool (stage1_ext_config), so every extended Stage 1 image has it too.
     bool persistent_pool = true;
+    ExePolicy policy{};                    // Phase 4.6B
+    uint32_t ro_policy = 0;                // .rodata offset of its ExePolicyBlock (policy.any())
 };
+
+// The policy block of an image, and the .rodata offsets of its two strings.
+inline uint32_t policy_root_at(const ExeConfig& cfg) noexcept { return cfg.ro_policy + uint32_t(sizeof(ExePolicyBlock)); }
+inline uint32_t policy_env_at(const ExeConfig& cfg) noexcept { return policy_root_at(cfg) + uint32_t(cfg.policy.sandbox_root.size()) + 1; }
+inline std::vector<uint8_t> policy_bytes(const ExeConfig& cfg) {
+    const ExePolicy& p = cfg.policy;
+    ExePolicyBlock b;
+    b.flags = (p.sandbox_root.empty() ? 0u : 1u) | (p.net_loopback_only ? 2u : 0u) | (p.env_allow ? 4u : 0u) | (p.max_parallel_threads ? 8u : 0u);
+    if (p.net_loopback_only) b.net_mask = 0xFF000000u, b.net_prefix = 0x7F000000u;
+    b.max_parallel_threads = p.max_parallel_threads;
+    b.root_at = uint32_t(sizeof b);
+    b.root_len = uint32_t(p.sandbox_root.size());
+    b.env_at = policy_env_at(cfg) - cfg.ro_policy;
+    std::vector<uint8_t> out;
+    for (const uint32_t w : {b.version, b.flags, b.net_mask, b.net_prefix, b.max_parallel_threads, b.root_at, b.root_len, b.env_at}) {
+        for (unsigned i = 0; i < 4; ++i) out.push_back(uint8_t(w >> (8 * i)));
+    }
+    const auto str = [&](std::string_view s) {
+        out.insert(out.end(), s.begin(), s.end());
+        out.push_back(0);
+    };
+    str(p.sandbox_root);
+    if (p.env_allow) {
+        for (const std::string& name : *p.env_allow) str(name);
+    }
+    str({});
+    return out;
+}
 
 // Read-only constants of the dispatcher (placed in .rodata / .rdata by the emitter).
 struct ExeConst {
@@ -191,16 +260,17 @@ inline constexpr uint32_t kExtNamesBytes = 64u << 10;    // cap.fs_readdir names
 inline constexpr uint32_t kExtDentsBytes = 32u << 10;    // one getdents64 batch
 enum Ws2 : uint32_t {
     kWs2Startup, kWs2Socket, kWs2Bind, kWs2Listen, kWs2Accept, kWs2Connect, kWs2Send, kWs2Recv, kWs2Sendto, kWs2Recvfrom,
-    kWs2Closesocket, kWs2Getsockname, kWs2Select, kWs2Ioctlsocket, kWs2Count
+    kWs2Closesocket, kWs2Getsockname, kWs2Select, kWs2Ioctlsocket, kWs2Setsockopt, kWs2Count
 };
 inline constexpr std::array<std::string_view, kWs2Count> kWs2Names = {
     "WSAStartup", "socket", "bind", "listen", "accept", "connect", "send", "recv", "sendto", "recvfrom", "closesocket",
-    "getsockname", "select", "ioctlsocket"};
+    "getsockname", "select", "ioctlsocket", "setsockopt"};
 struct ExtState {
-    uint64_t fds[kExtSlots][2];     // {OS handle, cap.fs_open flags} (flags 0: free)
-    uint64_t arenas[kExtSlots][4];  // {base, cur bytes, max bytes, committed bytes} (base 0: free)
+    // Phase 4.6B: `closes` counts how often the slot was released; its next handle has generation closes + 1 (never 0)
+    uint64_t fds[kExtSlots][2];     // {OS handle, u32 cap.fs_open flags (0: free) | u32 closes}
+    uint64_t arenas[kExtSlots][4];  // {base, cur bytes, max bytes, closes} (base 0: free); page_up(cur) bytes are committed
     uint64_t socks[kExtSlots][2];   // {OS socket, kind 1 listen / 2 stream / 3 udp} (kind 0: free)
-    uint64_t alloc_bytes;           // cur bytes over every live arena
+    uint64_t alloc_bytes;           // committed bytes over every live arena
     uint64_t envp;                  // Linux: the initial environment block
     uint64_t wsa_state;             // Windows: 0 not loaded, 1 ready, 2 failed
     uint64_t ws2[16];               // Windows: the ws2_32.dll entry points (Ws2 order)
@@ -211,6 +281,7 @@ struct ExtState {
     uint64_t fdr[2], fdw[2], fde[2];  // Windows one-socket fd_sets
     uint64_t tv;                    // Windows timeval
     uint64_t ts[2];                 // Linux timespec
+    uint64_t deadline;              // Phase 4.6B: end of the running socket operation (now_ms)
     uint8_t stat[256];              // Linux struct stat | Windows WIN32_FILE_ATTRIBUTE_DATA
     uint8_t find[512];              // Windows WIN32_FIND_DATAA
     uint8_t wsadata[512];           // Windows WSADATA
@@ -218,6 +289,32 @@ struct ExtState {
     uint8_t names[kExtNamesBytes];  // collected NUL-terminated directory entry names
 };
 static_assert(std::is_standard_layout_v<ExtState> && sizeof(ExtState) % 8 == 0);
+
+// ---- Phase 4.6B: ExePolicy::sandbox_root on Windows -----------------------------------------------------------------------
+enum Nt : uint32_t {
+    kNtCreateFile, kNtQueryInformationFile, kNtSetInformationFile, kNtQueryDirectoryFile, kRtlMultiByteToUnicodeN,
+    kRtlUnicodeToMultiByteN, kNtCount
+};
+inline constexpr std::array<std::string_view, kNtCount> kNtNames = {
+    "NtCreateFile", "NtQueryInformationFile", "NtSetInformationFile", "NtQueryDirectoryFile", "RtlMultiByteToUnicodeN",
+    "RtlUnicodeToMultiByteN"};
+struct NtState {
+    uint64_t state;               // 0 not loaded, 1 ready, 2 failed
+    uint64_t fn[kNtCount];        // the ntdll.dll entry points (Nt order)
+    uint64_t root;                // the sandbox root, open for the life of the process and not shared for deletion
+    uint64_t name[2];             // UNICODE_STRING of the relative path
+    uint64_t oa[6];               // OBJECT_ATTRIBUTES {48, root, &name, OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE, 0, 0}
+    uint64_t iosb[2];             // IO_STATUS_BLOCK
+    uint64_t handle;
+    uint64_t tmp;
+    uint64_t info[8];             // FILE_NETWORK_OPEN_INFORMATION
+    uint8_t narrow[1024];         // one directory entry name in the ANSI code page
+    uint16_t path[kMaxPathBytes + 8];
+};
+static_assert(std::is_standard_layout_v<NtState> && sizeof(NtState) % 8 == 0);
+inline bool nt_sandbox(Os os, const ExeConfig& cfg) noexcept {
+    return os == Os::Windows && cfg.uses_cap_gate && !cfg.policy.sandbox_root.empty();
+}
 
 // ---- Phase 4.5 §3: the persistent cap.parallel_for pool (an extended image with cfg.persistent_pool) ----------------------
 // PoolState follows ExtState (64-byte aligned). The workspace (kParallelMaxThreads blocks of kParallelBlockBytes, mapped once)
@@ -246,9 +343,10 @@ inline constexpr int32_t kPoolBlkGen = 80, kPoolBlkSleep = 88, kPoolBlkEvent = 9
 inline constexpr int kPoolSpin = 2000;                 // _mm_pause() spins before a thread parks
 inline constexpr uint32_t kFutexWaitPrivate = 128, kFutexWakePrivate = 129;
 
-// Data block layout: KernelCtx | CapRuntimeState | (Windows) argument bytes | (extended) ExtState | (pool) PoolState
+// Data block layout: KernelCtx | CapRuntimeState | (Windows) argument bytes | (extended) ExtState | (pool) PoolState |
+// (Windows --sandbox) NtState
 struct Layout {
-    uint32_t state_at = kStateAt, tokens_at = kTokensAt, ext_at = 0, bytes = 0, pool_at = 0;
+    uint32_t state_at = kStateAt, tokens_at = kTokensAt, ext_at = 0, bytes = 0, pool_at = 0, nt_at = 0;
 };
 // `wide` (Phase 4.4.5): a parameter index >= 7 lives in the KernelCtxExt tail (ctx + 320 + 8k), so CapRuntimeState moves past
 // it exactly as in an extended image; a non-extended unit with <= 7 parameters keeps the 320-byte layout byte for byte.
@@ -283,6 +381,10 @@ inline Layout exe_layout(Os os, const ExeConfig& cfg) noexcept {
         L.pool_at = (L.bytes + 63u) & ~63u;
         L.bytes = L.pool_at + uint32_t(sizeof(PoolState));
     }
+    if (nt_sandbox(os, cfg)) {
+        L.nt_at = (L.bytes + 63u) & ~63u;
+        L.bytes = L.nt_at + uint32_t(sizeof(NtState));
+    }
     return L;
 }
 inline uint32_t data_bytes(Os os, const ExeConfig& cfg) noexcept { return exe_layout(os, cfg).bytes; }
@@ -300,14 +402,14 @@ struct LayoutScope {
 // ---- kernel32.dll imports (IAT slot order) -------------------------------------------------------------------------------
 enum Import : uint32_t {
     kExitProcess, kVirtualAlloc, kGetStdHandle, kWriteFile, kReadFile, kCreateFileA, kCloseHandle, kGetCommandLineA,
-    kQueryPerformanceCounter, kQueryPerformanceFrequency, kImportCount
+    kQueryPerformanceCounter, kQueryPerformanceFrequency, kGetFileType, kImportCount
 };
 inline constexpr std::array<std::string_view, kImportCount> kWinImports = {
     "ExitProcess", "VirtualAlloc", "GetStdHandle", "WriteFile", "ReadFile", "CreateFileA", "CloseHandle", "GetCommandLineA",
-    "QueryPerformanceCounter", "QueryPerformanceFrequency"};
+    "QueryPerformanceCounter", "QueryPerformanceFrequency", "GetFileType"};
 // Phase 4.4A: appended after kWinImports (only in an extended image)
 enum ImportExt : uint32_t {
-    kGetFileType = kImportCount, kSetFilePointerEx, kGetFileAttributesExA, kCreateDirectoryA, kDeleteFileA, kRemoveDirectoryA,
+    kSetFilePointerEx = kImportCount, kGetFileAttributesExA, kCreateDirectoryA, kDeleteFileA, kRemoveDirectoryA,
     kFindFirstFileA, kFindNextFileA, kFindClose, kSleep, kGetEnvironmentVariableA, kVirtualFree, kLoadLibraryA, kGetProcAddress,
     kImportCountExt
 };
@@ -358,7 +460,8 @@ inline bool uses_pool(const ExeConfig& cfg) noexcept { return uses_parallel(cfg)
 inline std::span<const std::string_view> win_imports(const ExeConfig& cfg) noexcept {
     if (uses_pool(cfg)) return std::span<const std::string_view>(kWinImportsPool);
     if (uses_parallel(cfg)) return std::span<const std::string_view>(kWinImportsPar);
-    return cfg.ext_ops != 0 ? std::span<const std::string_view>(kWinImportsExt) : std::span<const std::string_view>(kWinImports);
+    return cfg.ext_ops != 0 || nt_sandbox(Os::Windows, cfg) ? std::span<const std::string_view>(kWinImportsExt)
+                                                            : std::span<const std::string_view>(kWinImports);
 }
 
 // =====================================================================================================================
@@ -401,9 +504,9 @@ public:
     }
     size_t offset(Label l) const { return pos_[l]; }
     bool resolve() {  // patches every rel32; false if a label was never bound
-        for (const auto& [at, l] : rel_) {
+        for (const auto& [at, l, add] : rel_) {
             if (pos_[l] == kUnbound) return false;
-            put32(at, uint32_t(int64_t(pos_[l]) - int64_t(at + 4)));
+            put32(at, uint32_t(int64_t(pos_[l]) + add - int64_t(at + 4)));
         }
         return true;
     }
@@ -505,11 +608,11 @@ public:
     }
     // ---- Phase 4.4A additions (used by the extended runtime only)
     void call_mem(const M& m) { rm(false, {0xFF}, 2, m); }            // call qword ptr [m]
-    void lea(Reg d, Label l) {                                        // lea d, [rip + label]
+    void lea(Reg d, Label l, int64_t add = 0) {                       // lea d, [rip + label + add]
         rex(true, d, 0, 0);
         u8(0x8D);
         u8(0x05u | (unsigned(d & 7) << 3));
-        rel(l);
+        rel(l, add);
     }
     void test_imm(Reg r, int32_t v) {                                 // test r64, simm32
         rex(true, 0, 0, r);
@@ -520,6 +623,10 @@ public:
     void shl(Reg r, uint8_t n) { shift(4, r, n); }
     void shr(Reg r, uint8_t n) { shift(5, r, n); }
     void load16(Reg d, const M& m) { rm(false, {0x0F, 0xB7}, d, m); } // movzx r32, word
+    void store16(const M& m, Reg s) {                                 // mov word [m], s
+        u8(0x66);
+        rm(false, {0x89}, s, m);
+    }
     void bswap32(Reg r) {
         if (r & 8) u8(0x41);
         u8(0x0F);
@@ -593,7 +700,12 @@ public:
 private:
     static constexpr size_t kUnbound = ~size_t(0);
     std::vector<size_t> pos_;
-    std::vector<std::pair<size_t, Label>> rel_;
+    struct Rel {
+        size_t at;
+        Label to;
+        int64_t add;
+    };
+    std::vector<Rel> rel_;
 
     void u8(uint64_t x) { b.push_back(uint8_t(x & 0xFFu)); }
     void u32(uint32_t x) {
@@ -603,8 +715,8 @@ private:
         for (unsigned i = 0; i < 4; ++i) b[at + i] = uint8_t((x >> (8 * i)) & 0xFFu);
     }
     void raw(std::initializer_list<uint8_t> s) { b.insert(b.end(), s.begin(), s.end()); }
-    void rel(Label l) {
-        rel_.emplace_back(b.size(), l);
+    void rel(Label l, int64_t add = 0) {
+        rel_.push_back({b.size(), l, add});
         u32(0);
     }
     void fix(Sym s, uint32_t off) {
@@ -674,6 +786,12 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
     const uint64_t ops = allowed_ops(cfg.granted_caps);
     const auto granted = [&](uint32_t op) { return ((ops >> permission_op(op)) & 1u) != 0; };
     const Asm::Label fail = a.label(), leave = a.label(), bounds = a.label(), take_path = a.label();
+    // Phase 4.6B: shared by the path operations; emitted when used
+    const ExePolicy& policy = cfg.policy;
+    const bool sandbox = !policy.sandbox_root.empty();
+    const Asm::Label check_name = a.label(), check_file = a.label(), walk_parent = a.label(), nt_open = a.label();
+    bool need_name = false, need_file = false, need_walk = false, need_nt = false;
+    const auto nt = [&](size_t field) { return M{rbx, int32_t(L.nt_at + field)}; };
 
     for (Reg r : kSaved) a.push(r);
     a.alu(Alu::Sub, rsp, kFrame);
@@ -870,12 +988,61 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
         }
         a.bind(done);
     };
+    // path_buf = the file system path (r12, r13), a legal name; with --sandbox on Linux also rbp = its open parent directory
+    // and r12 = its last component there (drop_parent releases rbp)
+    const auto fs_path = [&] {
+        a.call(take_path);
+        if (win) {
+            need_name = true;
+            a.call(check_name);
+        } else if (sandbox) {
+            need_walk = true;
+            a.call(walk_parent);
+        }
+    };
+    // Linux: rdi, rsi = the (directory, name) arguments of an *at system call for the path fs_path accepted
+    const auto at_path = [&] {
+        if (sandbox) {
+            a.mov(rdi, rbp);
+            a.mov(rsi, r12);
+        } else {
+            a.imm(rdi, uint64_t(int64_t(-100)));            // AT_FDCWD
+            a.lea(rsi, st(offsetof(CapRuntimeState, path_buf)));
+        }
+    };
+    const auto drop_parent = [&] {  // Linux --sandbox: close the parent directory; keeps rax (clobbers r8)
+        if (!sandbox) return;
+        a.mov(r8, rax);
+        a.imm(rax, 3);
+        a.mov(rdi, rbp);
+        a.syscall();
+        a.mov(rax, r8);
+    };
+    constexpr uint32_t kNoFollow = 0x20000;                 // O_NOFOLLOW
+    // Windows --sandbox: rax = NtCreateFile(path_buf below the root), 0 on failure
+    const auto nt_file = [&](uint32_t access, uint32_t share, uint32_t disposition, uint32_t options) {
+        need_nt = true;
+        a.imm(rcx, access);
+        a.imm(rdx, share);
+        a.imm(r8, disposition);
+        a.imm(r9, options);
+        a.call(nt_open);
+    };
+    const auto regular_file = [&] {  // rbp must be a regular file on a disk; otherwise it is closed and the call fails
+        need_file = true;
+        a.call(check_file);
+    };
     // rbp = open(path_buf); fails out on error
     const auto open_path = [&](bool write, uint32_t mode = 0644) {
-        if (win) {
+        if (win && sandbox) {
+            // SYNCHRONIZE | GENERIC_*; FILE_OVERWRITE_IF | FILE_OPEN; FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE
+            nt_file(write ? 0x40100000u : 0x80100000u, write ? 1 : 3, write ? 5 : 1, 0x60);
+            a.test(rax, rax);
+            a.jcc(CC::E, fail);
+        } else if (win) {
             a.lea(rcx, st(offsetof(CapRuntimeState, path_buf)));
             a.imm(rdx, write ? 0x40000000u : 0x80000000u);  // GENERIC_WRITE | GENERIC_READ
-            a.imm(r8, write ? 1 : 7);                       // FILE_SHARE_READ | (READ | WRITE | DELETE)
+            a.imm(r8, write ? 1 : 3);                       // FILE_SHARE_READ | (READ | WRITE)
             a.imm(r9, 0);
             a.store_imm(M{rsp, 32}, write ? 2 : 3);         // CREATE_ALWAYS | OPEN_EXISTING
             a.store_imm(M{rsp, 40}, 0x80);                  // FILE_ATTRIBUTE_NORMAL
@@ -886,17 +1053,19 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
         } else {
             const Asm::Label again = a.here();
             a.imm(rax, 257);                                // SYS_openat
-            a.imm(rdi, uint64_t(int64_t(-100)));            // AT_FDCWD
-            a.lea(rsi, st(offsetof(CapRuntimeState, path_buf)));
-            a.imm(rdx, write ? 0x241 : 0);                  // O_WRONLY | O_CREAT | O_TRUNC, or O_RDONLY
+            at_path();
+            // O_WRONLY | O_CREAT | O_TRUNC, or O_RDONLY; O_CLOEXEC | O_NOCTTY, and O_NONBLOCK: a FIFO must not wait for its peer
+            a.imm(rdx, (write ? 0x241u : 0u) | 0x80900u | (sandbox ? kNoFollow : 0u));
             a.imm(r10, write ? mode : 0);
             a.syscall();
             a.alu(Alu::Cmp, rax, -4);
             a.jcc(CC::E, again);
+            drop_parent();
             a.test(rax, rax);
             a.jcc(CC::S, fail);
         }
         a.mov(rbp, rax);
+        regular_file();
     };
     const auto close_handle = [&](bool checked) {
         if (win) {
@@ -952,8 +1121,8 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
         a.bind(handler[kOpFsRead]);
         check_buffer(r12, r13, false);
         check_buffer(r14, r15, true);
-        a.call(take_path);
         check_bytes(r15);
+        fs_path();
         open_path(false);
         a.imm(r12, 0);
         read_some(/*once=*/false, io_error);
@@ -973,8 +1142,8 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
         a.bind(handler[op]);
         check_buffer(r12, r13, false);
         check_buffer(r14, r15, false);
-        a.call(take_path);
         check_bytes(r15);
+        fs_path();
         open_path(true, exec ? 0755 : 0644);
         a.mov(r12, r15);
         write_all(io_error);
@@ -1059,23 +1228,52 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
             a.syscall();
         };
         const auto ws2 = [&](uint32_t k) { a.call_mem(ex(offsetof(ExtState, ws2) + 8 * k)); };
-        // rdi = &table[h - 1] for a handle 1..64, else fail (clobbers rax)
+        // rdi = &table[h - 1] for a slot number 1..64, else fail (clobbers rax)
         const auto slot_of = [&](Reg h, size_t table, uint8_t shift) {
-            a.lea(rax, M{h, -1});
+            if (h == rax) a.lea(rax, M{rax, -1});
+            else a.lea(rax, M{h, -1});
             a.alu(Alu::Cmp, rax, int32_t(kExtSlots - 1));
             a.jcc(CC::A, fail);
             a.shl(rax, shift);
             a.lea(rdi, ex(table, rax, 1));
         };
-        // rdi = &first free entry (its qword `key` is zero), rsi = its handle (index + 1); `full` when none is free
-        const auto free_slot = [&](size_t table, uint8_t shift, int32_t key, Asm::Label full) {
+        // Phase 4.6B: rdi = the entry cap_handle(generation, slot) names, else fail; the entry counts its closes in the qword
+        // or (`half`) dword at `closes` (clobbers rax, rcx)
+        const auto tagged_slot = [&](Reg h, size_t table, uint8_t shift, int32_t closes, bool half) {
+            a.mov32(rax, h);
+            a.alu(Alu::And, rax, (1 << kCapHandleGenShift) - 1);
+            slot_of(rax, table, shift);
+            if (half) a.load32(rax, M{rdi, closes});
+            else a.load(rax, M{rdi, closes});
+            a.inc(rax);
+            a.mov(rcx, h);
+            a.shr(rcx, kCapHandleGenShift);
+            a.alu(Alu::Cmp, rax, rcx);
+            a.jcc(CC::NE, fail);
+        };
+        // rax = the handle of slot rsi, whose entry is rdi
+        const auto tagged_handle = [&](int32_t closes, bool half) {
+            if (half) a.load32(rax, M{rdi, closes});
+            else a.load(rax, M{rdi, closes});
+            a.inc(rax);
+            a.shl(rax, kCapHandleGenShift);
+            a.alu(Alu::Or, rax, rsi);
+        };
+        // rax = r rounded up to whole pages
+        const auto page_up = [&](Reg d, Reg r) {
+            a.lea(d, M{r, 4095});
+            a.alu(Alu::And, d, -4096);
+        };
+        // rdi = &first free entry (its qword or (`half`) dword `key` is zero), rsi = its slot (index + 1); `full` when none is free
+        const auto free_slot = [&](size_t table, uint8_t shift, int32_t key, Asm::Label full, bool half = false) {
             const Asm::Label found = a.label();
             a.imm(rsi, 0);
             const Asm::Label loop = a.here();
             a.mov(rax, rsi);
             a.shl(rax, shift);
             a.lea(rdi, ex(table, rax, 1));
-            a.load(rax, M{rdi, key});
+            if (half) a.load32(rax, M{rdi, key});
+            else a.load(rax, M{rdi, key});
             a.test(rax, rax);
             a.jcc(CC::E, found);
             a.inc(rsi);
@@ -1087,16 +1285,16 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
         };
         // fd entry {OS handle, open flags}: rdi = entry, rbp = OS handle; `need` = a required flag bit (0: any open fd)
         const auto fd_of = [&](Reg h, int32_t need) {
-            slot_of(h, offsetof(ExtState, fds), 4);
-            a.load(rax, M{rdi, 8});
+            tagged_slot(h, offsetof(ExtState, fds), 4, 12, true);
+            a.load32(rax, M{rdi, 8});
             if (need) a.test_imm(rax, need);
             else a.test(rax, rax);
             a.jcc(CC::E, fail);
             a.load(rbp, M{rdi, 0});
         };
-        // arena entry {base, cur, max, committed}: rdi = entry
+        // arena entry {base, cur, max, closes}: rdi = entry
         const auto arena_of = [&](Reg h) {
-            slot_of(h, offsetof(ExtState, arenas), 5);
+            tagged_slot(h, offsetof(ExtState, arenas), 5, 24, false);
             a.load(rax, M{rdi, 0});
             a.test(rax, rax);
             a.jcc(CC::E, fail);
@@ -1125,6 +1323,14 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
                 a.test(port, port);
                 a.jcc(CC::E, fail);
             }
+            if (policy.net_loopback_only) {
+                a.lea(r11, Sym::Ro, cfg.ro_policy);
+                a.load32(rax, M{r11, int32_t(offsetof(ExePolicyBlock, net_mask))});
+                a.alu(Alu::And, rax, ip);
+                a.load32(rcx, M{r11, int32_t(offsetof(ExePolicyBlock, net_prefix))});
+                a.alu(Alu::Cmp, rax, rcx);
+                a.jcc(CC::NE, fail);
+            }
         };
         // sockaddr_in {AF_INET, htons(port), htonl(ip), 0}
         const auto build_sa = [&](Reg ip, Reg port) {
@@ -1144,9 +1350,10 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
             a.store(ex(offsetof(ExtState, sa)), rax);
             a.store_imm(ex(offsetof(ExtState, sa) + 8), 0);
         };
-        const Asm::Label ws2_ready = a.label(), strcmp_sub = a.label(), sock_close_fail = a.label();
-        bool need_ws2 = false, need_strcmp = false, need_sock_close = false;
-        // rbp = a new socket (fails out)
+        const Asm::Label ws2_ready = a.label(), strcmp_sub = a.label(), sock_close_fail = a.label(), set_nonblock = a.label(),
+                         now_ms = a.label(), wait_ready = a.label(), retryable = a.label();
+        bool need_ws2 = false, need_strcmp = false, need_sock_close = false, need_wait = false;
+        // rbp = a new non-blocking socket (fails out)
         const auto new_sock = [&](int type) {
             if (win) {
                 need_ws2 = true;
@@ -1161,13 +1368,14 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
                 a.jcc(CC::E, fail);
             } else {
                 a.imm(rdi, 2);
-                a.imm(rsi, uint32_t(type) | 0x80000u);  // SOCK_CLOEXEC
+                a.imm(rsi, uint32_t(type) | 0x80800u);  // SOCK_CLOEXEC | SOCK_NONBLOCK
                 a.imm(rdx, 0);
                 sys(41);  // socket
                 a.test(rax, rax);
                 a.jcc(CC::S, fail);
             }
             a.mov(rbp, rax);
+            if (win) a.call(set_nonblock);
         };
         const auto close_sock = [&] {
             if (win) {
@@ -1187,79 +1395,32 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
             a.mov(rax, rsi);
             a.jmp(leave);
         };
-        // rax = 1 when socket rbp is ready for `events` within min(ms, 60000) ms, 0 on timeout; leaves through `on_error`
-        // (default: fail) on an error. Windows: `events` 1 waits for readability, 4 for a finished connect (writable; an
-        // exception fails).
-        const auto wait_sock = [&](Reg ms, int events, std::optional<Asm::Label> on_error = std::nullopt) {
-            const Asm::Label err = on_error.value_or(fail);
-            a.mov(rax, ms);
-            a.imm(rcx, 60000);
-            a.alu(Alu::Cmp, rax, rcx);
-            a.cmov(CC::A, rax, rcx);
-            if (win) {
-                a.imm(rdx, 0);
-                a.imm(rcx, 1000);
-                a.div(rcx);
-                a.store32(ex(offsetof(ExtState, tv)), rax);
-                a.mov(rax, rdx);
-                a.imm(rcx, 1000);
-                a.mul(rcx);
-                a.store32(ex(offsetof(ExtState, tv) + 4), rax);
-                for (size_t set : {offsetof(ExtState, fdr), offsetof(ExtState, fdw), offsetof(ExtState, fde)}) {
-                    a.store_imm(ex(set), 1);
-                    a.store(ex(set + 8), rbp);
-                }
-                a.imm(rcx, 0);
-                if (events == 1) {
-                    a.lea(rdx, ex(offsetof(ExtState, fdr)));
-                    a.imm(r8, 0);
-                    a.imm(r9, 0);
-                } else {
-                    a.imm(rdx, 0);
-                    a.lea(r8, ex(offsetof(ExtState, fdw)));
-                    a.lea(r9, ex(offsetof(ExtState, fde)));
-                }
-                a.lea(rax, ex(offsetof(ExtState, tv)));
-                a.store(M{rsp, 32}, rax);
-                ws2(kWs2Select);
-                a.normalize_rax(ScalarTy::I32);
-                a.test(rax, rax);
-                a.jcc(CC::S, err);
-                if (events != 1) {
-                    const Asm::Label done = a.label();
-                    a.jcc(CC::E, done);
-                    a.load32(rax, ex(offsetof(ExtState, fde)));
-                    a.test32(rax, rax);
-                    a.jcc(CC::NE, err);
-                    a.load32(rax, ex(offsetof(ExtState, fdw)));
-                    a.bind(done);
-                }
-            } else {
-                a.store(M{rsp, kL6}, rax);
-                a.imm(rax, uint32_t(events));
-                a.shl(rax, 32);
-                a.alu(Alu::Or, rax, rbp);
-                a.store(ex(offsetof(ExtState, pfd)), rax);
-                const Asm::Label again = a.here();
-                a.lea(rdi, ex(offsetof(ExtState, pfd)));
-                a.imm(rsi, 1);
-                a.load(rdx, M{rsp, kL6});
-                sys(7);  // poll
-                a.alu(Alu::Cmp, rax, -4);
-                a.jcc(CC::E, again);
-                a.test(rax, rax);
-                a.jcc(CC::S, err);
-                if (events != 1) {
-                    const Asm::Label done = a.label();
-                    a.jcc(CC::E, done);
-                    a.load(rax, ex(offsetof(ExtState, pfd)));
-                    a.shr(rax, 48);
-                    a.test_imm(rax, 0x18);  // POLLERR | POLLHUP
-                    a.jcc(CC::NE, err);
-                    a.imm(rax, 1);
-                    a.bind(done);
-                }
+        // Phase 4.6B: no socket call blocks; waiting happens in wait_ready until the operation's one deadline.
+        // deadline = now + min(ms, 60000); wait_for(..) then gives rax = 1 ready, 2 ready in an error or hang-up state, 0 the deadline
+        // passed, -1 failed.
+        const auto set_deadline = [&](std::optional<Reg> ms) {
+            need_wait = true;
+            a.imm(rax, 60000);
+            if (ms) {
+                a.alu(Alu::Cmp, *ms, rax);
+                a.cmov(CC::B, rax, *ms);
             }
+            a.store(ex(offsetof(ExtState, deadline)), rax);
+            a.call(now_ms);
+            a.alu(Alu::Add, ex(offsetof(ExtState, deadline)), rax);
+        };
+        const auto wait_for = [&](bool write) {
+            a.imm(rax, write ? 4 : 1);  // POLLOUT | POLLIN (Windows: the write | read set of select)
+            a.call(wait_ready);
+            a.test(rax, rax);
+        };
+        // After a failed socket call (Linux: rax = -errno): `again` when it would have blocked or was interrupted, and, for
+        // accept and datagrams (`transient`), when it reported something that is over already; falls through otherwise.
+        const auto retry = [&](Asm::Label again, bool transient) {
+            a.imm(rcx, transient ? 1 : 0);
+            a.call(retryable);
+            a.test32(rax, rax);
+            a.jcc(CC::NE, again);
         };
 
         if (has(kOpStderrWrite)) {  // (buf, len) -> len
@@ -1292,6 +1453,30 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
                 a.inc(rcx);
                 a.jmp(loop);
                 a.bind(ok);
+            }
+            if (policy.env_allow) {  // path_buf must equal one of the names of the policy block
+                const Asm::Label entry = a.label(), cmp = a.label(), skip = a.label(), allowed = a.label();
+                a.lea(rsi, Sym::Ro, policy_env_at(cfg));
+                a.bind(entry);
+                a.cmp8(M{rsi, 0}, 0);
+                a.jcc(CC::E, fail);
+                a.imm(rcx, 0);
+                a.bind(cmp);
+                a.load8(rax, M{rsi, 0, rcx, 1});
+                a.load8(rdx, st(offsetof(CapRuntimeState, path_buf), rcx, 1));
+                a.alu(Alu::Cmp, rax, rdx);
+                a.jcc(CC::NE, skip);
+                a.test32(rax, rax);
+                a.jcc(CC::E, allowed);
+                a.inc(rcx);
+                a.jmp(cmp);
+                a.bind(skip);  // behind this name's NUL
+                a.load8(rax, M{rsi, 0});
+                a.inc(rsi);
+                a.test32(rax, rax);
+                a.jcc(CC::NE, skip);
+                a.jmp(entry);
+                a.bind(allowed);
             }
             if (win) {
                 a.clear_teb_last_error();
@@ -1387,7 +1572,7 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
             a.jmp(leave);
         }
         if (has(kOpFsOpen)) {  // (path, path_len, flags) -> fd 1..64
-            const Asm::Label bad_close = a.label(), flags_ok = a.label();
+            const Asm::Label flags_ok = a.label();
             a.bind(xh[kOpFsOpen]);
             check_buffer(r12, r13, false);
             a.mov(rax, r14);
@@ -1415,11 +1600,14 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
                 a.jcc(CC::NE, fail);
                 a.bind(can_write);
             }
-            a.call(take_path);
-            free_slot(offsetof(ExtState, fds), 4, 8, fail);
+            free_slot(offsetof(ExtState, fds), 4, 8, fail, true);
             a.store(M{rsp, kL2}, rdi);
             a.store(M{rsp, kL3}, rsi);
+            fs_path();
             if (win) {
+                // CreateFileA dispositions, or with --sandbox NtCreateFile's
+                const uint32_t open_always = sandbox ? 3 : 4, create_always = sandbox ? 5 : 2, open_existing = sandbox ? 1 : 3,
+                               truncate_existing = sandbox ? 4 : 5;
                 a.imm(rdx, 0);
                 const Asm::Label w1 = a.label(), w2 = a.label(), nocreate = a.label(), dd = a.label();
                 a.test_imm(r14, 1);
@@ -1432,37 +1620,42 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
                 a.bind(w2);
                 a.test_imm(r14, 4);
                 a.jcc(CC::E, nocreate);
-                a.imm(rax, 4);                               // OPEN_ALWAYS
+                a.imm(rax, open_always);
                 a.test_imm(r14, 8);
                 a.jcc(CC::E, dd);
-                a.imm(rax, 2);                               // CREATE_ALWAYS
+                a.imm(rax, create_always);
                 a.jmp(dd);
                 a.bind(nocreate);
-                a.imm(rax, 3);                               // OPEN_EXISTING
+                a.imm(rax, open_existing);
                 a.test_imm(r14, 8);
                 a.jcc(CC::E, dd);
-                a.imm(rax, 5);                               // TRUNCATE_EXISTING
+                a.imm(rax, truncate_existing);
                 a.bind(dd);
-                a.store(M{rsp, 32}, rax);
-                a.lea(rcx, st(offsetof(CapRuntimeState, path_buf)));
-                a.imm(r8, 7);                                // FILE_SHARE_READ | WRITE | DELETE
-                a.imm(r9, 0);
-                a.store_imm(M{rsp, 40}, 0x80);
-                a.store_imm(M{rsp, 48}, 0);
-                a.call_iat(kCreateFileA);
-                a.alu(Alu::Cmp, rax, -1);
+                if (sandbox) {
+                    need_nt = true;
+                    a.alu(Alu::Or, rdx, 0x100000);           // SYNCHRONIZE
+                    a.mov(rcx, rdx);
+                    a.imm(rdx, 3);
+                    a.mov(r8, rax);
+                    a.imm(r9, 0x60);
+                    a.call(nt_open);
+                    a.test(rax, rax);
+                } else {
+                    a.store(M{rsp, 32}, rax);
+                    a.lea(rcx, st(offsetof(CapRuntimeState, path_buf)));
+                    a.imm(r8, 3);                            // FILE_SHARE_READ | FILE_SHARE_WRITE
+                    a.imm(r9, 0);
+                    a.store_imm(M{rsp, 40}, 0x80);
+                    a.store_imm(M{rsp, 48}, 0);
+                    a.call_iat(kCreateFileA);
+                    a.alu(Alu::Cmp, rax, -1);
+                }
                 a.jcc(CC::E, fail);
-                a.mov(rbp, rax);
-                a.mov(rcx, rbp);
-                a.call_iat(kGetFileType);
-                a.mov32(rax, rax);
-                a.alu(Alu::Cmp, rax, 1);                     // FILE_TYPE_DISK
-                a.jcc(CC::NE, bad_close);
             } else {
                 a.mov32(rax, r14);
                 a.alu(Alu::And, rax, 3);
                 a.lea(rdx, M{rax, -1});                      // O_RDONLY 0 | O_WRONLY 1 | O_RDWR 2
-                a.alu(Alu::Or, rdx, 0x80000);                // O_CLOEXEC
+                a.alu(Alu::Or, rdx, int32_t(0x80900u | (sandbox ? kNoFollow : 0u)));  // O_CLOEXEC | O_NONBLOCK | O_NOCTTY
                 for (const auto& [bit, flag] : {std::pair{4, 0x40}, std::pair{8, 0x200}, std::pair{16, 0x400}}) {
                     const Asm::Label skip = a.label();
                     a.test_imm(r14, bit);
@@ -1472,34 +1665,24 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
                 }
                 a.store(M{rsp, kL4}, rdx);
                 const Asm::Label again = a.here();
-                a.imm(rdi, uint64_t(int64_t(-100)));
-                a.lea(rsi, st(offsetof(CapRuntimeState, path_buf)));
+                at_path();
                 a.load(rdx, M{rsp, kL4});
                 a.imm(r10, 0644);
                 sys(257);  // openat
                 a.alu(Alu::Cmp, rax, -4);
                 a.jcc(CC::E, again);
+                drop_parent();
                 a.test(rax, rax);
                 a.jcc(CC::S, fail);
-                a.mov(rbp, rax);
-                a.mov(rdi, rbp);
-                a.lea(rsi, ex(offsetof(ExtState, stat)));
-                sys(5);  // fstat
-                a.test(rax, rax);
-                a.jcc(CC::NE, bad_close);
-                a.load32(rax, ex(offsetof(ExtState, stat) + 24));
-                a.alu(Alu::And, rax, 0xF000);
-                a.alu(Alu::Cmp, rax, 0x8000);                // S_IFREG
-                a.jcc(CC::NE, bad_close);
             }
+            a.mov(rbp, rax);
+            regular_file();
             a.load(rdi, M{rsp, kL2});
+            a.load(rsi, M{rsp, kL3});
             a.store(M{rdi, 0}, rbp);
-            a.store(M{rdi, 8}, r14);
-            a.load(rax, M{rsp, kL3});
+            a.store32(M{rdi, 8}, r14);
+            tagged_handle(12, true);
             a.jmp(leave);
-            a.bind(bad_close);
-            close_handle(false);
-            a.jmp(fail);
         }
         if (has(kOpFsFdRead)) {  // (fd, out, out_cap) -> bytes read (0: end of file)
             a.bind(xh[kOpFsFdRead]);
@@ -1575,7 +1758,10 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
             close_handle(false);
             a.load(rdi, M{rsp, kL2});
             a.store_imm(M{rdi, 0}, 0);
-            a.store_imm(M{rdi, 8}, 0);
+            a.load32(rax, M{rdi, 12});
+            a.inc(rax);
+            a.shl(rax, 32);
+            a.store(M{rdi, 8}, rax);  // no flags: free; the next handle is one generation on
             a.imm(rax, 0);
             a.jmp(leave);
         }
@@ -1584,15 +1770,41 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
             check_buffer(r12, r13, false);
             a.imm(r15, 32);
             check_buffer(r14, r15, true);
-            a.call(take_path);
+            fs_path();
             const Asm::Label mz = a.label(), ms = a.label(), sz = a.label();
             if (win) {
-                a.lea(rcx, st(offsetof(CapRuntimeState, path_buf)));
-                a.imm(rdx, 0);  // GetFileExInfoStandard
-                a.lea(r8, ex(offsetof(ExtState, stat)));
-                a.call_iat(kGetFileAttributesExA);
-                a.test32(rax, rax);
-                a.jcc(CC::E, fail);
+                if (sandbox) {
+                    nt_file(0x100080, 7, 1, 0x20);  // SYNCHRONIZE | FILE_READ_ATTRIBUTES, FILE_OPEN
+                    a.test(rax, rax);
+                    a.jcc(CC::E, fail);
+                    a.mov(rbp, rax);
+                    a.mov(rcx, rbp);
+                    a.lea(rdx, nt(offsetof(NtState, iosb)));
+                    a.lea(r8, nt(offsetof(NtState, info)));
+                    a.imm(r9, 56);
+                    a.store_imm(M{rsp, 32}, 34);  // FileNetworkOpenInformation
+                    a.call_mem(nt(offsetof(NtState, fn) + 8 * kNtQueryInformationFile));
+                    a.mov32(r15, rax);
+                    close_handle(false);
+                    a.test32(r15, r15);
+                    a.jcc(CC::S, fail);
+                    // as the WIN32_FILE_ATTRIBUTE_DATA read below
+                    a.load32(rax, nt(offsetof(NtState, info) + 48));
+                    a.store32(ex(offsetof(ExtState, stat)), rax);
+                    a.load(rax, nt(offsetof(NtState, info) + 16));
+                    a.store(ex(offsetof(ExtState, stat) + 20), rax);
+                    a.load(rax, nt(offsetof(NtState, info) + 40));
+                    a.store32(ex(offsetof(ExtState, stat) + 32), rax);
+                    a.shr(rax, 32);
+                    a.store32(ex(offsetof(ExtState, stat) + 28), rax);
+                } else {
+                    a.lea(rcx, st(offsetof(CapRuntimeState, path_buf)));
+                    a.imm(rdx, 0);  // GetFileExInfoStandard
+                    a.lea(r8, ex(offsetof(ExtState, stat)));
+                    a.call_iat(kGetFileAttributesExA);
+                    a.test32(rax, rax);
+                    a.jcc(CC::E, fail);
+                }
                 a.load32(rcx, ex(offsetof(ExtState, stat)));
                 a.imm(rax, 0777);
                 a.imm(rdx, 0555);
@@ -1621,14 +1833,20 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
                 a.mul(rcx);
                 a.jmp(ms);
             } else {
-                a.imm(rdi, uint64_t(int64_t(-100)));
-                a.lea(rsi, st(offsetof(CapRuntimeState, path_buf)));
+                at_path();
                 a.lea(rdx, ex(offsetof(ExtState, stat)));
-                a.imm(r10, 0);
+                a.imm(r10, sandbox ? 0x100 : 0);  // AT_SYMLINK_NOFOLLOW
                 sys(262);  // newfstatat
+                drop_parent();
                 a.test(rax, rax);
                 a.jcc(CC::NE, fail);
                 a.load32(rcx, ex(offsetof(ExtState, stat) + 24));  // st_mode
+                if (sandbox) {
+                    a.mov(rax, rcx);
+                    a.alu(Alu::And, rax, 0xF000);
+                    a.alu(Alu::Cmp, rax, 0xA000);  // S_IFLNK
+                    a.jcc(CC::E, fail);
+                }
                 a.mov(rax, rcx);
                 a.alu(Alu::And, rax, 07777);
                 a.store(M{r14, 24}, rax);
@@ -1666,18 +1884,24 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
         if (has(kOpFsMkdir)) {  // (path, path_len) -> 0
             a.bind(xh[kOpFsMkdir]);
             check_buffer(r12, r13, false);
-            a.call(take_path);
-            if (win) {
+            fs_path();
+            if (win && sandbox) {
+                nt_file(0x100001, 3, 2, 0x21);  // FILE_CREATE, FILE_DIRECTORY_FILE
+                a.test(rax, rax);
+                a.jcc(CC::E, fail);
+                a.mov(rbp, rax);
+                close_handle(false);
+            } else if (win) {
                 a.lea(rcx, st(offsetof(CapRuntimeState, path_buf)));
                 a.imm(rdx, 0);
                 a.call_iat(kCreateDirectoryA);
                 a.test32(rax, rax);
                 a.jcc(CC::E, fail);
             } else {
-                a.imm(rdi, uint64_t(int64_t(-100)));
-                a.lea(rsi, st(offsetof(CapRuntimeState, path_buf)));
+                at_path();
                 a.imm(rdx, 0755);
                 sys(258);  // mkdirat
+                drop_parent();
                 a.test(rax, rax);
                 a.jcc(CC::NE, fail);
             }
@@ -1688,8 +1912,24 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
             const Asm::Label ok = a.label();
             a.bind(xh[kOpFsRemove]);
             check_buffer(r12, r13, false);
-            a.call(take_path);
-            if (win) {
+            fs_path();
+            if (win && sandbox) {
+                nt_file(0x110080, 7, 1, 0x20);  // DELETE | SYNCHRONIZE | FILE_READ_ATTRIBUTES, FILE_OPEN
+                a.test(rax, rax);
+                a.jcc(CC::E, fail);
+                a.mov(rbp, rax);
+                a.store_imm(nt(offsetof(NtState, tmp)), 1);
+                a.mov(rcx, rbp);
+                a.lea(rdx, nt(offsetof(NtState, iosb)));
+                a.lea(r8, nt(offsetof(NtState, tmp)));
+                a.imm(r9, 1);
+                a.store_imm(M{rsp, 32}, 13);  // FileDispositionInformation: refused for a directory that is not empty
+                a.call_mem(nt(offsetof(NtState, fn) + 8 * kNtSetInformationFile));
+                a.mov32(r15, rax);
+                close_handle(false);
+                a.test32(r15, r15);
+                a.jcc(CC::S, fail);
+            } else if (win) {
                 a.lea(rcx, st(offsetof(CapRuntimeState, path_buf)));
                 a.call_iat(kDeleteFileA);
                 a.test32(rax, rax);
@@ -1699,15 +1939,18 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
                 a.test32(rax, rax);
                 a.jcc(CC::E, fail);
             } else {
-                for (const uint32_t flag : {0u, 0x200u}) {  // unlink, then AT_REMOVEDIR
-                    a.imm(rdi, uint64_t(int64_t(-100)));
-                    a.lea(rsi, st(offsetof(CapRuntimeState, path_buf)));
+                const Asm::Label removed = a.label();
+                for (const uint32_t flag : {0u, 0x200u}) {  // unlink, then AT_REMOVEDIR; neither follows a link
+                    at_path();
                     a.imm(rdx, flag);
                     sys(263);  // unlinkat
                     a.test(rax, rax);
-                    a.jcc(CC::E, ok);
+                    a.jcc(CC::E, removed);
                 }
-                a.jmp(fail);
+                a.bind(removed);
+                drop_parent();
+                a.test(rax, rax);
+                a.jcc(CC::NE, fail);
             }
             a.bind(ok);
             a.imm(rax, 0);
@@ -1719,7 +1962,22 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
             a.bind(xh[kOpFsReaddir]);
             check_buffer(r12, r13, false);
             check_buffer(r14, r15, true);
-            a.call(take_path);
+            fs_path();
+            if (win) {  // FindFirstFileA would take * ? < > " as wildcards
+                const Asm::Label loop = a.label(), plain = a.label();
+                a.imm(rcx, 0);
+                a.bind(loop);
+                a.load8(rax, st(offsetof(CapRuntimeState, path_buf), rcx, 1));
+                a.test32(rax, rax);
+                a.jcc(CC::E, plain);
+                for (const char ch : {'*', '?', '<', '>', '"'}) {
+                    a.alu(Alu::Cmp, rax, ch);
+                    a.jcc(CC::E, fail);
+                }
+                a.inc(rcx);
+                a.jmp(loop);
+                a.bind(plain);
+            }
             a.lea(rax, ex(offsetof(ExtState, names)));
             a.store(M{rsp, kL2}, rax);  // write cursor of the collected NUL-terminated names
             a.store_imm(M{rsp, kL3}, 0);  // output bytes
@@ -1755,7 +2013,68 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
                 a.store(M{rsp, kL2}, rdi);
                 a.jmp(next);
             };
-            if (win) {
+            if (win && sandbox) {
+                const Asm::Label outer = a.label(), rec = a.label(), next = a.label(), done = a.label();
+                nt_file(0x100001, 3, 1, 0x21);  // FILE_LIST_DIRECTORY | SYNCHRONIZE, FILE_OPEN, FILE_DIRECTORY_FILE
+                a.test(rax, rax);
+                a.jcc(CC::E, fail);
+                a.mov(rbp, rax);
+                a.bind(outer);
+                a.mov(rcx, rbp);
+                a.imm(rdx, 0);
+                a.imm(r8, 0);
+                a.imm(r9, 0);
+                a.lea(rax, nt(offsetof(NtState, iosb)));
+                a.store(M{rsp, 32}, rax);
+                a.lea(rax, ex(offsetof(ExtState, dents)));
+                a.store(M{rsp, 40}, rax);
+                a.store_imm(M{rsp, 48}, int32_t(kExtDentsBytes));
+                a.store_imm(M{rsp, 56}, 12);  // FileNamesInformation {u32 next, u32 index, u32 name bytes, u16 name[]}
+                a.store_imm(M{rsp, 64}, 0);
+                a.store_imm(M{rsp, 72}, 0);
+                a.store_imm(M{rsp, 80}, 0);
+                static_assert(kL2 == 88);     // the last stack argument ends where the locals in use begin
+                a.call_mem(nt(offsetof(NtState, fn) + 8 * kNtQueryDirectoryFile));
+                a.mov32(rax, rax);
+                a.imm(rcx, 0x80000006u);      // STATUS_NO_MORE_FILES
+                a.alu(Alu::Cmp, rax, rcx);
+                a.jcc(CC::E, done);
+                a.test32(rax, rax);
+                a.jcc(CC::S, overflow);
+                a.store_imm(M{rsp, kL5}, 0);
+                a.bind(rec);
+                a.load(r10, M{rsp, kL5});
+                a.lea(r10, ex(offsetof(ExtState, dents), r10, 1));
+                a.lea(rcx, nt(offsetof(NtState, narrow)));
+                a.imm(rdx, sizeof(NtState::narrow) - 1);
+                a.store_imm(nt(offsetof(NtState, tmp)), 0);
+                a.lea(r8, nt(offsetof(NtState, tmp)));
+                a.lea(r9, M{r10, 12});
+                a.load32(rax, M{r10, 8});
+                a.store(M{rsp, 32}, rax);
+                a.call_mem(nt(offsetof(NtState, fn) + 8 * kRtlUnicodeToMultiByteN));
+                a.test32(rax, rax);
+                a.jcc(CC::S, overflow);
+                a.lea(r11, nt(offsetof(NtState, narrow)));
+                a.load32(rcx, nt(offsetof(NtState, tmp)));
+                a.imm(rax, 0);
+                a.store8(M{r11, 0, rcx, 1}, rax);
+                take_name(next);
+                a.bind(next);
+                a.load(rcx, M{rsp, kL5});
+                a.load32(rax, ex(offsetof(ExtState, dents), rcx, 1));
+                a.test32(rax, rax);
+                a.jcc(CC::E, outer);
+                a.alu(Alu::Add, rcx, rax);
+                a.store(M{rsp, kL5}, rcx);
+                a.jmp(rec);
+                a.bind(done);
+                close_handle(false);
+                a.jmp(collected);
+                a.bind(overflow);
+                close_handle(false);
+                a.jmp(fail);
+            } else if (win) {
                 a.imm(rax, 0x2A5C);  // "\\*"
                 a.store32(st(offsetof(CapRuntimeState, path_buf), r13, 1), rax);
                 a.lea(rcx, st(offsetof(CapRuntimeState, path_buf)));
@@ -1782,13 +2101,13 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
                 a.jmp(fail);
             } else {
                 const Asm::Label again = a.here();
-                a.imm(rdi, uint64_t(int64_t(-100)));
-                a.lea(rsi, st(offsetof(CapRuntimeState, path_buf)));
-                a.imm(rdx, 0x90000);  // O_RDONLY | O_DIRECTORY | O_CLOEXEC
+                at_path();
+                a.imm(rdx, 0x90000u | (sandbox ? kNoFollow : 0u));  // O_RDONLY | O_DIRECTORY | O_CLOEXEC
                 a.imm(r10, 0);
                 sys(257);
                 a.alu(Alu::Cmp, rax, -4);
                 a.jcc(CC::E, again);
+                drop_parent();
                 a.test(rax, rax);
                 a.jcc(CC::S, fail);
                 a.mov(rbp, rax);
@@ -1891,8 +2210,9 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
             charge(rax);
             a.jmp(leave);
         }
-        // ---- dynamic arenas: {base, cur, max, committed}; reserve = align(max) + one guard page ------------------------
-        if (has(kOpArenaCreate)) {  // (init_bytes, max_bytes) -> handle 1..64
+        // ---- dynamic arenas: {base, cur, max, closes}; reserve = one guard page + page_up(max) + one guard page. The first
+        // page_up(cur) bytes at base are committed, and it is those that count against ExeConstExt::max_alloc_bytes --------------
+        if (has(kOpArenaCreate)) {  // (init_bytes, max_bytes) -> handle
             const Asm::Label ok = a.label();
             a.bind(xh[kOpArenaCreate]);
             a.test(r12, r12);
@@ -1902,25 +2222,22 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
             a.imm(rax, uint64_t(1) << 32);
             a.alu(Alu::Cmp, r13, rax);
             a.jcc(CC::A, fail);
+            page_up(rsi, r12);
+            a.store(M{rsp, kL5}, rsi);  // commit
             a.lea(rcx, Sym::Ro, cfg.ro_alloc);
             a.load(rcx, M{rcx, 0});  // ExeConstExt::max_alloc_bytes
-            a.alu(Alu::Cmp, r12, rcx);
+            a.alu(Alu::Cmp, rsi, rcx);
             a.jcc(CC::A, fail);
-            a.mov(rax, rcx);
-            a.alu(Alu::Sub, rax, r12);
+            a.alu(Alu::Sub, rcx, rsi);
             a.load(rdx, ex(offsetof(ExtState, alloc_bytes)));
-            a.alu(Alu::Cmp, rdx, rax);
+            a.alu(Alu::Cmp, rdx, rcx);
             a.jcc(CC::A, fail);
             free_slot(offsetof(ExtState, arenas), 5, 0, fail);
             a.store(M{rsp, kL2}, rdi);
             a.store(M{rsp, kL3}, rsi);
-            a.lea(rax, M{r13, 4095});
-            a.alu(Alu::And, rax, -4096);
-            a.alu(Alu::Add, rax, 4096);
+            page_up(rax, r13);
+            a.alu(Alu::Add, rax, 2 * 4096);
             a.store(M{rsp, kL4}, rax);  // reserve
-            a.lea(rax, M{r12, 4095});
-            a.alu(Alu::And, rax, -4096);
-            a.store(M{rsp, kL5}, rax);  // commit
             if (win) {
                 a.imm(rcx, 0);
                 a.load(rdx, M{rsp, kL4});
@@ -1929,7 +2246,7 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
                 a.call_iat(kVirtualAlloc);
                 a.test(rax, rax);
                 a.jcc(CC::E, fail);
-                a.mov(rbp, rax);
+                a.lea(rbp, M{rax, 4096});
                 a.mov(rcx, rbp);
                 a.load(rdx, M{rsp, kL5});
                 a.imm(r8, 0x1000);  // MEM_COMMIT
@@ -1937,7 +2254,7 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
                 a.call_iat(kVirtualAlloc);
                 a.test(rax, rax);
                 a.jcc(CC::NE, ok);
-                a.mov(rcx, rbp);
+                a.lea(rcx, M{rbp, -4096});
                 a.imm(rdx, 0);
                 a.imm(r8, 0x8000);  // MEM_RELEASE
                 a.call_iat(kVirtualFree);
@@ -1952,14 +2269,14 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
                 sys(9);  // mmap
                 a.alu(Alu::Cmp, rax, -4096);
                 a.jcc(CC::A, fail);
-                a.mov(rbp, rax);
+                a.lea(rbp, M{rax, 4096});
                 a.mov(rdi, rbp);
                 a.load(rsi, M{rsp, kL5});
                 a.imm(rdx, 3);
                 sys(10);  // mprotect
                 a.test(rax, rax);
                 a.jcc(CC::E, ok);
-                a.mov(rdi, rbp);
+                a.lea(rdi, M{rbp, -4096});
                 a.load(rsi, M{rsp, kL4});
                 sys(11);  // munmap
                 a.jmp(fail);
@@ -1970,9 +2287,9 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
             a.store(M{rdi, 8}, r12);
             a.store(M{rdi, 16}, r13);
             a.load(rax, M{rsp, kL5});
-            a.store(M{rdi, 24}, rax);
-            a.alu(Alu::Add, ex(offsetof(ExtState, alloc_bytes)), r12);
-            a.load(rax, M{rsp, kL3});
+            a.alu(Alu::Add, ex(offsetof(ExtState, alloc_bytes)), rax);
+            a.load(rsi, M{rsp, kL3});
+            tagged_handle(24, false);
             a.jmp(leave);
         }
         if (has(kOpArenaGrow)) {  // (handle, new_bytes) -> current bytes (monotone, zero-filled)
@@ -1985,8 +2302,10 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
             a.load(rcx, M{rdi, 16});
             a.alu(Alu::Cmp, r13, rcx);
             a.jcc(CC::A, fail);
-            a.mov(rsi, r13);
-            a.alu(Alu::Sub, rsi, rax);  // more
+            page_up(rsi, r13);
+            page_up(rax, rax);          // committed so far
+            a.alu(Alu::Sub, rsi, rax);  // more pages, in bytes
+            a.jcc(CC::E, committed);
             a.lea(rcx, Sym::Ro, cfg.ro_alloc);
             a.load(rcx, M{rcx, 0});  // ExeConstExt::max_alloc_bytes
             a.alu(Alu::Cmp, rsi, rcx);
@@ -1997,40 +2316,27 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
             a.jcc(CC::A, fail);
             a.store(M{rsp, kL2}, rdi);
             a.store(M{rsp, kL3}, rsi);
-            a.lea(rax, M{r13, 4095});
-            a.alu(Alu::And, rax, -4096);
-            a.store(M{rsp, kL4}, rax);
-            a.load(rcx, M{rdi, 24});
-            a.alu(Alu::Cmp, rax, rcx);
-            a.jcc(CC::BE, committed);
-            a.load(r8, M{rsp, kL2});
             if (win) {
-                a.load(rcx, M{r8, 0});
-                a.alu(Alu::Add, rcx, M{r8, 24});
-                a.load(rdx, M{rsp, kL4});
-                a.alu(Alu::Sub, rdx, M{r8, 24});
+                a.mov(rcx, rax);
+                a.alu(Alu::Add, rcx, M{rdi, 0});
+                a.mov(rdx, rsi);
                 a.imm(r8, 0x1000);
                 a.imm(r9, 4);
                 a.call_iat(kVirtualAlloc);
                 a.test(rax, rax);
                 a.jcc(CC::E, fail);
             } else {
-                a.load(rdi, M{r8, 0});
-                a.alu(Alu::Add, rdi, M{r8, 24});
-                a.load(rsi, M{rsp, kL4});
-                a.alu(Alu::Sub, rsi, M{r8, 24});
+                a.load(rdi, M{rdi, 0});
+                a.alu(Alu::Add, rdi, rax);
                 a.imm(rdx, 3);
                 sys(10);
                 a.test(rax, rax);
                 a.jcc(CC::NE, fail);
             }
-            a.load(rdi, M{rsp, kL2});
-            a.load(rax, M{rsp, kL4});
-            a.store(M{rdi, 24}, rax);
-            a.bind(committed);
-            a.load(rdi, M{rsp, kL2});
             a.load(rax, M{rsp, kL3});
             a.alu(Alu::Add, ex(offsetof(ExtState, alloc_bytes)), rax);
+            a.load(rdi, M{rsp, kL2});
+            a.bind(committed);
             a.store(M{rdi, 8}, r13);
             a.mov(rax, r13);
             a.jmp(leave);
@@ -2066,23 +2372,28 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
             a.bind(xh[kOpArenaFree]);
             arena_of(r12);
             a.load(rax, M{rdi, 8});
+            page_up(rax, rax);
             a.alu(Alu::Sub, ex(offsetof(ExtState, alloc_bytes)), rax);
             a.store(M{rsp, kL2}, rdi);
             if (win) {
                 a.load(rcx, M{rdi, 0});
+                a.alu(Alu::Sub, rcx, 4096);
                 a.imm(rdx, 0);
                 a.imm(r8, 0x8000);
                 a.call_iat(kVirtualFree);
             } else {
                 a.load(rsi, M{rdi, 16});
-                a.alu(Alu::Add, rsi, 4095);
-                a.alu(Alu::And, rsi, -4096);
-                a.alu(Alu::Add, rsi, 4096);
+                page_up(rsi, rsi);
+                a.alu(Alu::Add, rsi, 2 * 4096);
                 a.load(rdi, M{rdi, 0});
+                a.alu(Alu::Sub, rdi, 4096);
                 sys(11);
             }
             a.load(rdi, M{rsp, kL2});
-            for (int32_t q = 0; q < 32; q += 8) a.store_imm(M{rdi, q}, 0);
+            for (int32_t q = 0; q < 24; q += 8) a.store_imm(M{rdi, q}, 0);
+            a.load(rax, M{rdi, 24});
+            a.inc(rax);
+            a.store(M{rdi, 24}, rax);
             a.imm(rax, 0);
             a.jmp(leave);
         }
@@ -2096,6 +2407,17 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
             build_sa(r12, r13);
             new_sock(tcp ? 1 : 2);
             if (win) {
+                if (tcp) {  // nobody else may bind the same address and port and take over its connections
+                    a.store_imm(ex(offsetof(ExtState, tmp)), 1);
+                    a.mov(rcx, rbp);
+                    a.imm(rdx, 0xFFFF);       // SOL_SOCKET
+                    a.imm(r8, 0xFFFFFFFBu);   // SO_EXCLUSIVEADDRUSE
+                    a.lea(r9, ex(offsetof(ExtState, tmp)));
+                    a.store_imm(M{rsp, 32}, 4);
+                    ws2(kWs2Setsockopt);
+                    a.test32(rax, rax);
+                    a.jcc(CC::NE, sock_close_fail);
+                }
                 a.mov(rcx, rbp);
                 a.lea(rdx, ex(offsetof(ExtState, sa)));
                 a.imm(r8, 16);
@@ -2163,8 +2485,10 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
         if (has(kOpNetTcpAccept)) {  // (listen, timeout_ms) -> handle | 0 on timeout
             a.bind(xh[kOpNetTcpAccept]);
             sock_of(r12, 1);
-            wait_sock(r13, 1);
-            a.test(rax, rax);
+            set_deadline(r13);
+            const Asm::Label again = a.here(), accepted = a.label();
+            wait_for(false);
+            a.jcc(CC::S, fail);
             a.jcc(CC::E, leave);  // rax = 0
             if (win) {
                 a.mov(rcx, rbp);
@@ -2172,17 +2496,21 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
                 a.imm(r8, 0);
                 ws2(kWs2Accept);
                 a.alu(Alu::Cmp, rax, -1);
-                a.jcc(CC::E, fail);
+                a.jcc(CC::NE, accepted);
             } else {
                 a.mov(rdi, rbp);
                 a.imm(rsi, 0);
                 a.imm(rdx, 0);
-                a.imm(r10, 0x80000);  // SOCK_CLOEXEC
+                a.imm(r10, 0x80800);  // SOCK_CLOEXEC | SOCK_NONBLOCK
                 sys(288);  // accept4
                 a.test(rax, rax);
-                a.jcc(CC::S, fail);
+                a.jcc(CC::NS, accepted);
             }
+            retry(again, true);
+            a.jmp(fail);
+            a.bind(accepted);
             a.mov(rbp, rax);
+            if (win) a.call(set_nonblock);
             put_sock(2);
         }
         if (has(kOpNetTcpConnect)) {  // (ip_u32, port, timeout_ms) -> handle
@@ -2192,12 +2520,8 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
             addr_check(r12, r13, true);
             build_sa(r12, r13);
             new_sock(1);
+            set_deadline(r14);
             if (win) {
-                a.store_imm(ex(offsetof(ExtState, tmp)), 1);
-                a.mov(rcx, rbp);
-                a.imm(rdx, 0x8004667Eu);  // FIONBIO
-                a.lea(r8, ex(offsetof(ExtState, tmp)));
-                ws2(kWs2Ioctlsocket);
                 a.mov(rcx, rbp);
                 a.lea(rdx, ex(offsetof(ExtState, sa)));
                 a.imm(r8, 16);
@@ -2207,27 +2531,10 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
                 a.load_teb_last_error(rax);
                 a.alu(Alu::Cmp, rax, 10035);  // WSAEWOULDBLOCK
                 a.jcc(CC::NE, sock_close_fail);
-                wait_sock(r14, 4, sock_close_fail);
-                a.test(rax, rax);
-                a.jcc(CC::E, sock_close_fail);
-                a.bind(connected);
-                a.store_imm(ex(offsetof(ExtState, tmp)), 0);
-                a.mov(rcx, rbp);
-                a.imm(rdx, 0x8004667Eu);
-                a.lea(r8, ex(offsetof(ExtState, tmp)));
-                ws2(kWs2Ioctlsocket);
+                wait_for(true);
+                a.alu(Alu::Cmp, rax, 1);      // a refused connection is in the exception set
+                a.jcc(CC::NE, sock_close_fail);
             } else {
-                a.mov(rdi, rbp);
-                a.imm(rsi, 3);  // F_GETFL
-                sys(72);
-                a.test(rax, rax);
-                a.jcc(CC::S, sock_close_fail);
-                a.store(M{rsp, kL5}, rax);
-                a.mov(rdi, rbp);
-                a.imm(rsi, 4);  // F_SETFL
-                a.mov(rdx, rax);
-                a.alu(Alu::Or, rdx, 0x800);  // O_NONBLOCK
-                sys(72);
                 a.mov(rdi, rbp);
                 a.lea(rsi, ex(offsetof(ExtState, sa)));
                 a.imm(rdx, 16);
@@ -2236,14 +2543,13 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
                 a.jcc(CC::E, connected);
                 a.alu(Alu::Cmp, rax, -115);  // EINPROGRESS
                 a.jcc(CC::NE, sock_close_fail);
-                wait_sock(r14, 4, sock_close_fail);
-                a.test(rax, rax);
-                a.jcc(CC::E, sock_close_fail);
+                wait_for(true);
+                a.jcc(CC::LE, sock_close_fail);
                 a.store_imm(ex(offsetof(ExtState, tmp)), 0);
                 a.store_imm(ex(offsetof(ExtState, salen)), 4);
                 a.mov(rdi, rbp);
                 a.imm(rsi, 1);  // SOL_SOCKET
-                a.imm(rdx, 4);  // SO_ERROR
+                a.imm(rdx, 4);  // SO_ERROR: a refused connection shows here
                 a.lea(r10, ex(offsetof(ExtState, tmp)));
                 a.lea(r8, ex(offsetof(ExtState, salen)));
                 sys(55);  // getsockopt
@@ -2252,23 +2558,22 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
                 a.load32(rax, ex(offsetof(ExtState, tmp)));
                 a.test32(rax, rax);
                 a.jcc(CC::NE, sock_close_fail);
-                a.bind(connected);
-                a.mov(rdi, rbp);
-                a.imm(rsi, 4);
-                a.load(rdx, M{rsp, kL5});
-                sys(72);
             }
+            a.bind(connected);
             put_sock(2);
         }
-        if (has(kOpNetSend)) {  // (sock, buf, len) -> len
+        if (has(kOpNetSend)) {  // (sock, buf, len) -> len, within 60 s; what was sent is charged however the operation ends
             a.bind(xh[kOpNetSend]);
             check_buffer(r13, r14, false);
             sock_of(r12, 2);
             check_bytes(r14);
             a.store(M{rsp, kL2}, r14);
-            const Asm::Label loop = a.here(), done = a.label();
+            set_deadline(std::nullopt);
+            const Asm::Label loop = a.here(), done = a.label(), partial = a.label(), sent = a.label();
             a.test(r14, r14);
             a.jcc(CC::E, done);
+            wait_for(true);
+            a.jcc(CC::LE, partial);
             if (win) {
                 a.imm(r8, 1u << 20);
                 a.alu(Alu::Cmp, r14, r8);
@@ -2288,21 +2593,28 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
                 a.imm(r8, 0);
                 a.imm(r9, 0);
                 sys(44);  // sendto
-                a.alu(Alu::Cmp, rax, -4);
-                a.jcc(CC::E, loop);
             }
             a.test(rax, rax);
-            a.jcc(CC::LE, fail);
+            a.jcc(CC::NS, sent);
+            retry(loop, false);
+            a.jmp(partial);
+            a.bind(sent);
+            a.jcc(CC::E, partial);
             a.alu(Alu::Add, r13, rax);
             a.alu(Alu::Sub, r14, rax);
             a.jmp(loop);
+            a.bind(partial);
+            a.load(rax, M{rsp, kL2});
+            a.alu(Alu::Sub, rax, r14);
+            charge(rax);
+            a.jmp(fail);
             a.bind(done);
             a.load(rax, M{rsp, kL2});
             charge(rax);
             a.jmp(leave);
         }
         if (has(kOpNetRecv)) {  // (sock, out, out_cap, timeout_ms) -> bytes | 0 EOF | UINT64_MAX - 1 timeout
-            const Asm::Label ready = a.label();
+            const Asm::Label ready = a.label(), again = a.label(), got = a.label();
             a.bind(xh[kOpNetRecv]);
             check_buffer(r13, r14, true);
             sock_of(r12, 2);
@@ -2310,8 +2622,10 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
             a.imm(rax, 0);
             a.test(r14, r14);
             a.jcc(CC::E, leave);
-            wait_sock(r15, 1);
-            a.test(rax, rax);
+            set_deadline(r15);
+            a.bind(again);
+            wait_for(false);
+            a.jcc(CC::S, fail);
             a.jcc(CC::NE, ready);
             a.imm(rax, UINT64_MAX - 1);
             a.jmp(leave);
@@ -2326,7 +2640,6 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
                 ws2(kWs2Recv);
                 a.normalize_rax(ScalarTy::I32);
             } else {
-                const Asm::Label again = a.here();
                 a.imm(rdx, 1u << 20);
                 a.alu(Alu::Cmp, r14, rdx);
                 a.cmov(CC::B, rdx, r14);
@@ -2336,11 +2649,12 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
                 a.imm(r8, 0);
                 a.imm(r9, 0);
                 sys(45);  // recvfrom
-                a.alu(Alu::Cmp, rax, -4);
-                a.jcc(CC::E, again);
             }
             a.test(rax, rax);
-            a.jcc(CC::S, fail);
+            a.jcc(CC::NS, got);
+            retry(again, false);
+            a.jmp(fail);
+            a.bind(got);
             a.mov(r12, rax);
             charge(r12);
             a.mov(rax, r12);
@@ -2357,7 +2671,7 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
             a.imm(rax, 0);
             a.jmp(leave);
         }
-        if (has(kOpNetUdpSendTo)) {  // (sock, ip_u32, port, buf, len) -> len
+        if (has(kOpNetUdpSendTo)) {  // (sock, ip_u32, port, buf, len) -> len, within 60 s
             a.bind(xh[kOpNetUdpSendTo]);
             a.load(rsi, M{rsp, kX0});
             check_buffer(r15, rsi, false);
@@ -2368,6 +2682,10 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
             a.jcc(CC::A, fail);
             check_bytes(rsi);
             build_sa(r13, r14);
+            set_deadline(std::nullopt);
+            const Asm::Label again = a.here(), sent = a.label();
+            wait_for(true);
+            a.jcc(CC::LE, fail);
             if (win) {
                 a.mov(rcx, rbp);
                 a.mov(rdx, r15);
@@ -2387,13 +2705,18 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
                 a.imm(r9, 16);
                 sys(44);
             }
+            a.test(rax, rax);
+            a.jcc(CC::NS, sent);
+            retry(again, true);
+            a.jmp(fail);
+            a.bind(sent);
             a.alu(Alu::Cmp, rax, M{rsp, kX0});
             a.jcc(CC::NE, fail);
             charge(rax);
             a.jmp(leave);
         }
         if (has(kOpNetUdpRecvFrom)) {  // (sock, out, out_cap, peer u64[2], timeout_ms) -> bytes | UINT64_MAX - 1 timeout
-            const Asm::Label ready = a.label();
+            const Asm::Label ready = a.label(), again = a.label(), got = a.label();
             a.bind(xh[kOpNetUdpRecvFrom]);
             check_buffer(r13, r14, true);
             a.imm(rcx, 16);
@@ -2401,8 +2724,10 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
             sock_of(r12, 3);
             check_bytes(r14);
             a.load(rsi, M{rsp, kX0});
-            wait_sock(rsi, 1);
-            a.test(rax, rax);
+            set_deadline(rsi);
+            a.bind(again);
+            wait_for(false);
+            a.jcc(CC::S, fail);
             a.jcc(CC::NE, ready);
             a.imm(rax, UINT64_MAX - 1);
             a.jmp(leave);
@@ -2433,7 +2758,10 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
                 sys(45);
             }
             a.test(rax, rax);
-            a.jcc(CC::S, fail);
+            a.jcc(CC::NS, got);
+            retry(again, true);
+            a.jmp(fail);
+            a.bind(got);
             a.mov(r12, rax);
             a.load32(rax, ex(offsetof(ExtState, sa) + 4));
             a.bswap32(rax);
@@ -2513,7 +2841,7 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
             else a.lea(rax, Sym::Entry, 0);                       // ... or (Stage 1 blobs) from the entry function
             a.alu(Alu::Add, rax, M{rdi, 0});
             a.store(M{rsp, kLocal0}, rax);
-            // 2. T = min(threads == 0 ? max(hw, 1) : threads, 32, count)
+            // 2. T = min(threads == 0 ? max(hw, 1) : threads, 32 | ExePolicy::max_parallel_threads, count)
             a.mov(rax, r14);
             a.test(rax, rax);
             a.jcc(CC::NE, have_t);
@@ -2554,7 +2882,12 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
             a.test(rax, rax);
             a.cmov(CC::E, rax, rcx);
             a.bind(have_t);
-            a.imm(rcx, kParallelMaxThreads);
+            if (policy.max_parallel_threads != 0) {  // 1 .. kParallelMaxThreads (make_exe_plan)
+                a.lea(rcx, Sym::Ro, cfg.ro_policy);
+                a.load32(rcx, M{rcx, int32_t(offsetof(ExePolicyBlock, max_parallel_threads))});
+            } else {
+                a.imm(rcx, kParallelMaxThreads);
+            }
             a.alu(Alu::Cmp, rax, rcx);
             a.cmov(CC::A, rax, rcx);
             a.alu(Alu::Cmp, rax, r13);
@@ -2568,7 +2901,7 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
                 const Asm::Label have_ws = a.label(), pfill = a.label(), pspawn = a.label(), pspawned = a.label(), pwake = a.label(),
                                  pwoken = a.label(), pwait = a.label(), pspin = a.label(), ppark = a.label(), pdone = a.label(),
                                  wentry_linux = a.label(), wentry_win = a.label(), wloop = a.label(), wspin = a.label(), wpark = a.label(),
-                                 wreload = a.label(), wgo = a.label();
+                                 wreload = a.label(), wgo = a.label(), undo_event = a.label(), undo_spawn = a.label();
                 constexpr int32_t kWsBytes = int32_t(kParallelMaxThreads * kParallelBlockBytes);
                 // 3. the workspace (mapped once) and, on Windows, the caller's done event
                 a.load(rax, po(offsetof(PoolState, ws)));
@@ -2589,7 +2922,7 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
                     a.imm(r9, 4);       // PAGE_READWRITE
                     a.call_iat(kVirtualAlloc);
                     a.test(rax, rax);
-                    a.jcc(CC::E, fail);
+                    a.jcc(CC::E, undo_event);
                 } else {
                     a.imm(rdi, 0);
                     a.imm(rsi, uint64_t(kWsBytes));
@@ -2637,7 +2970,9 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
                 a.inc(rbp);
                 a.alu(Alu::Cmp, rbp, M{rsp, kL3});
                 a.jcc(CC::B, pfill);
-                // 5. spawn workers spawned + 1 .. T - 1 (once per process); each starts at the current generation
+                // 5. spawn workers spawned + 1 .. T - 1 (once per process); each starts at the current generation. When one
+                // cannot start, its event or stack is released and the call fails before anything ran; the workers started
+                // so far stay parked and counted in `spawned`, and the next call goes on from there.
                 a.load(rbp, po(offsetof(PoolState, spawned)));
                 a.inc(rbp);
                 a.bind(pspawn);
@@ -2664,7 +2999,7 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
                     a.store_imm(M{rsp, 40}, 0);
                     a.call_iat(kCreateThread);
                     a.test(rax, rax);
-                    a.jcc(CC::E, fail);
+                    a.jcc(CC::E, undo_spawn);
                     a.mov(rcx, rax);  // the thread runs on; its handle is not needed
                     a.call_iat(kCloseHandle);
                 } else {
@@ -2683,7 +3018,7 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
                     a.imm(rdx, 0);  // PROT_NONE guard page below the stack
                     sys(10);
                     a.test(rax, rax);
-                    a.jcc(CC::NE, fail);
+                    a.jcc(CC::NE, undo_spawn);
                     a.imm(rsi, 4096 + kParallelStackBytes - 16);
                     a.alu(Alu::Add, rsi, r13);
                     a.store(M{rsi, 0}, r12);  // the child takes its block from its new stack
@@ -2695,7 +3030,7 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
                     sys(56);  // clone
                     a.test(rax, rax);
                     a.jcc(CC::E, wentry_linux);
-                    a.jcc(CC::S, fail);
+                    a.jcc(CC::S, undo_spawn);
                 }
                 a.store(po(offsetof(PoolState, spawned)), rbp);
                 a.inc(rbp);
@@ -2780,6 +3115,20 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
                 }
                 a.mov(rax, r13);
                 a.jmp(leave);
+                a.bind(undo_spawn);
+                if (win) {
+                    a.load(rcx, M{r12, kPoolBlkEvent});
+                    a.call_iat(kCloseHandle);
+                    a.jmp(fail);
+                    a.bind(undo_event);
+                    a.load(rcx, po(offsetof(PoolState, done_event)));
+                    a.call_iat(kCloseHandle);
+                } else {
+                    a.mov(rdi, r13);
+                    a.imm(rsi, 4096 + kParallelStackBytes);
+                    sys(11);  // munmap
+                }
+                a.jmp(fail);
                 // ---- a pool worker: r12 = its block, r13 = &PoolState, r15 = the last generation it has seen ----------
                 if (win) {
                     a.bind(wentry_win);  // the thread start routine (rcx = block); never returns
@@ -3098,6 +3447,149 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
             close_sock();
             a.jmp(fail);
         }
+        if (need_wait) {
+            {  // now_ms() -> rax: monotonic milliseconds (clobbers the volatile registers)
+                a.bind(now_ms);
+                if (win) {
+                    a.alu(Alu::Sub, rsp, 40);
+                    a.lea(rcx, ex(offsetof(ExtState, ts)));
+                    a.call_iat(kQueryPerformanceCounter);
+                    a.lea(rcx, ex(offsetof(ExtState, ts) + 8));
+                    a.call_iat(kQueryPerformanceFrequency);  // neither can fail on a supported Windows; the frequency is >= 1
+                    a.load(rax, ex(offsetof(ExtState, ts)));
+                    a.imm(rcx, 1000);
+                    a.mul(rcx);
+                    a.load(rcx, ex(offsetof(ExtState, ts) + 8));
+                    a.div(rcx);
+                    a.alu(Alu::Add, rsp, 40);
+                } else {
+                    a.imm(rdi, 1);  // CLOCK_MONOTONIC
+                    a.lea(rsi, ex(offsetof(ExtState, ts)));
+                    sys(228);
+                    a.load(rax, ex(offsetof(ExtState, ts) + 8));
+                    a.imm(rdx, 0);
+                    a.imm(rcx, 1000000);
+                    a.div(rcx);
+                    a.mov(r8, rax);
+                    a.load(rax, ex(offsetof(ExtState, ts)));
+                    a.imm(rcx, 1000);
+                    a.mul(rcx);
+                    a.alu(Alu::Add, rax, r8);
+                }
+                a.ret();
+            }
+            {  // wait_ready(rbp = socket, eax = 1 read | 4 write) -> rax, see `wait_for`
+                const Asm::Label again = a.label(), positive = a.label(), out = a.label();
+                a.bind(wait_ready);
+                a.alu(Alu::Sub, rsp, 56);
+                a.store(M{rsp, 48}, rax);
+                a.bind(again);
+                a.call(now_ms);
+                a.load(r10, ex(offsetof(ExtState, deadline)));  // r10 = the milliseconds left, at least 0
+                a.alu(Alu::Sub, r10, rax);
+                a.jcc(CC::NS, positive);
+                a.imm(r10, 0);
+                a.bind(positive);
+                if (win) {
+                    const Asm::Label write = a.label(), sets = a.label();
+                    a.mov(rax, r10);
+                    a.imm(rdx, 0);
+                    a.imm(rcx, 1000);
+                    a.div(rcx);
+                    a.store32(ex(offsetof(ExtState, tv)), rax);
+                    a.mov(rax, rdx);
+                    a.mul(rcx);
+                    a.store32(ex(offsetof(ExtState, tv) + 4), rax);
+                    for (size_t set : {offsetof(ExtState, fdr), offsetof(ExtState, fdw), offsetof(ExtState, fde)}) {
+                        a.store_imm(ex(set), 1);
+                        a.store(ex(set + 8), rbp);
+                    }
+                    a.imm(rcx, 0);
+                    a.load(rax, M{rsp, 48});
+                    a.alu(Alu::Cmp, rax, 1);
+                    a.jcc(CC::NE, write);
+                    a.lea(rdx, ex(offsetof(ExtState, fdr)));
+                    a.imm(r8, 0);
+                    a.jmp(sets);
+                    a.bind(write);
+                    a.imm(rdx, 0);
+                    a.lea(r8, ex(offsetof(ExtState, fdw)));
+                    a.bind(sets);
+                    a.lea(r9, ex(offsetof(ExtState, fde)));
+                    a.lea(rax, ex(offsetof(ExtState, tv)));
+                    a.store(M{rsp, 32}, rax);
+                    ws2(kWs2Select);
+                    a.normalize_rax(ScalarTy::I32);
+                    a.test(rax, rax);
+                    a.jcc(CC::LE, out);
+                    a.load32(rcx, ex(offsetof(ExtState, fde)));  // the exception set: 1 when the socket is in it
+                    a.lea(rax, M{rcx, 1});
+                } else {
+                    a.load(rax, M{rsp, 48});
+                    a.shl(rax, 32);
+                    a.alu(Alu::Or, rax, rbp);
+                    a.store(ex(offsetof(ExtState, pfd)), rax);
+                    a.lea(rdi, ex(offsetof(ExtState, pfd)));
+                    a.imm(rsi, 1);
+                    a.mov(rdx, r10);
+                    sys(7);  // poll
+                    a.alu(Alu::Cmp, rax, -4);
+                    a.jcc(CC::E, again);
+                    a.test(rax, rax);
+                    a.jcc(CC::LE, out);
+                    a.load(rcx, ex(offsetof(ExtState, pfd)));
+                    a.shr(rcx, 48);
+                    const Asm::Label valid = a.label();
+                    a.test_imm(rcx, 0x20);  // POLLNVAL
+                    a.jcc(CC::E, valid);
+                    a.imm(rax, UINT64_MAX);
+                    a.jmp(out);
+                    a.bind(valid);
+                    a.test_imm(rcx, 0x18);  // POLLERR | POLLHUP
+                    a.imm(rcx, 2);          // (mov: keeps the flags)
+                    a.imm(rax, 1);
+                    a.cmov(CC::NE, rax, rcx);
+                }
+                a.bind(out);
+                a.alu(Alu::Add, rsp, 56);
+                a.ret();
+            }
+            {  // retryable(ecx = transient, Linux: rax = -errno) -> eax, see `retry`
+                const Asm::Label yes = a.label(), no = a.label(), blocked = a.label();
+                a.bind(retryable);
+                if (win) {
+                    a.load_teb_last_error(rax);
+                    a.alu(Alu::Cmp, rax, 10035);  // WSAEWOULDBLOCK
+                    a.jcc(CC::E, blocked);
+                    a.alu(Alu::Cmp, rax, 10054);  // WSAECONNRESET
+                } else {
+                    a.alu(Alu::Cmp, rax, -4);     // EINTR
+                    a.jcc(CC::E, yes);
+                    a.alu(Alu::Cmp, rax, -11);    // EAGAIN
+                    a.jcc(CC::E, blocked);
+                    a.alu(Alu::Cmp, rax, -103);   // ECONNABORTED
+                }
+                a.jcc(CC::NE, no);
+                a.mov32(rax, rcx);
+                a.ret();
+                a.bind(blocked);  // not when the socket reported an error or hang-up: waiting would return at once, forever
+                if (win) {
+                    a.load32(rcx, ex(offsetof(ExtState, fde)));
+                    a.test32(rcx, rcx);
+                } else {
+                    a.load(rcx, ex(offsetof(ExtState, pfd)));
+                    a.shr(rcx, 48);
+                    a.test_imm(rcx, 0x18);
+                }
+                a.jcc(CC::NE, no);
+                a.bind(yes);
+                a.imm(rax, 1);
+                a.ret();
+                a.bind(no);
+                a.imm(rax, 0);
+                a.ret();
+            }
+        }
         if (need_strcmp) {  // strcmp(rdi, rsi) -> rax < 0 / 0 / > 0, byte-wise unsigned (clobbers rcx, rdx)
             const Asm::Label l = a.label(), d = a.label();
             a.bind(strcmp_sub);
@@ -3113,6 +3605,24 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
             a.jmp(l);
             a.bind(d);
             a.alu(Alu::Sub, rax, rdx);
+            a.ret();
+        }
+        if (win && (need_ws2 || has(kOpNetTcpAccept))) {  // rbp = a socket: made non-blocking, or closed and the call fails
+            const Asm::Label ok = a.label();
+            a.bind(set_nonblock);
+            a.alu(Alu::Sub, rsp, 40);
+            a.store_imm(ex(offsetof(ExtState, tmp)), 1);
+            a.mov(rcx, rbp);
+            a.imm(rdx, 0x8004667Eu);  // FIONBIO
+            a.lea(r8, ex(offsetof(ExtState, tmp)));
+            ws2(kWs2Ioctlsocket);
+            a.test32(rax, rax);
+            a.jcc(CC::E, ok);
+            close_sock();
+            a.alu(Alu::Add, rsp, 48);
+            a.jmp(fail);
+            a.bind(ok);
+            a.alu(Alu::Add, rsp, 40);
             a.ret();
         }
         if (need_ws2) {  // ws2_ready() -> eax = 1 once ws2_32.dll is loaded and WSAStartup(2.2) succeeded (clobbers rdi)
@@ -3237,6 +3747,366 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
     } else {
         a.bind(take_path);  // unreachable: no path operation was granted
     }
+    // ---- Phase 4.6B: what every path and every opened file must pass --------------------------------------------------------
+    const auto refuse = [&] {  // leave a subroutine through `fail`
+        a.alu(Alu::Add, rsp, 8);
+        a.jmp(fail);
+    };
+    if (need_name) {
+        // check_name(path_buf): no device namespace (two separators, then '.' or '?') and no component that names a device: CON,
+        // PRN, AUX, NUL, CONIN$, CONOUT$, CLOCK$, COM0..9 and LPT0..9 (or a superscript 1..3), whatever the case and whatever
+        // follows a '.', ':' or trailing blanks. Bytes: a component that merely looks like one in a DBCS code page is refused too.
+        const Asm::Label bad = a.label(), comp = a.label(), ch = a.label(), plain = a.label(), end = a.label(), rest = a.label(),
+                         next = a.label(), done = a.label(), digit = a.label(), blank = a.label(), names = a.label();
+        const auto pack = [](std::string_view s) {
+            uint64_t v = 0;
+            for (const char c : s) v = (v << 8) | uint8_t(c);
+            return v;
+        };
+        const auto is = [&](std::initializer_list<int32_t> set, Asm::Label to) {
+            for (const int32_t c : set) {
+                a.alu(Alu::Cmp, rax, c);
+                a.jcc(CC::E, to);
+            }
+        };
+        a.bind(check_name);
+        a.lea(rsi, st(offsetof(CapRuntimeState, path_buf)));
+        {
+            const Asm::Label one = a.label(), two = a.label();
+            a.load8(rax, M{rsi, 0});
+            is({'/', '\\'}, one);
+            a.jmp(comp);
+            a.bind(one);
+            a.load8(rax, M{rsi, 1});
+            is({'/', '\\'}, two);
+            a.jmp(comp);
+            a.bind(two);
+            a.load8(rax, M{rsi, 2});
+            is({'.', '?'}, bad);
+        }
+        a.bind(comp);
+        a.imm(r8, 0);  // the component so far, upper case, one byte per character (the last eight), a run of blanks as one
+        a.imm(rcx, 0); // blanks are pending
+        a.bind(ch);
+        a.load8(rax, M{rsi, 0});
+        a.test32(rax, rax);
+        a.jcc(CC::E, end);
+        is({'/', '\\', ':', '.'}, end);
+        a.inc(rsi);
+        is({' '}, blank);
+        a.test32(rcx, rcx);
+        a.jcc(CC::E, names);
+        a.shl(r8, 8);
+        a.alu(Alu::Or, r8, ' ');
+        a.imm(rcx, 0);
+        a.bind(names);
+        a.lea(rdx, M{rax, -'a'});
+        a.alu(Alu::Cmp, rdx, 25);
+        a.jcc(CC::A, plain);
+        a.alu(Alu::Sub, rax, 32);
+        a.bind(plain);
+        a.shl(r8, 8);
+        a.alu(Alu::Or, r8, rax);
+        a.jmp(ch);
+        a.bind(blank);
+        a.imm(rcx, 1);
+        a.jmp(ch);
+        a.bind(end);
+        for (const std::string_view s : {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$", "CLOCK$"}) {
+            a.imm(rdx, pack(s));
+            a.alu(Alu::Cmp, r8, rdx);
+            a.jcc(CC::E, bad);
+        }
+        a.mov(rdx, r8);
+        a.shr(rdx, 8);
+        for (const std::string_view s : {"COM", "LPT", "COM\xC2", "LPT\xC2"}) {  // one digit (or a two-byte UTF-8 superscript)
+            a.alu(Alu::Cmp, rdx, int32_t(pack(s)));
+            a.jcc(CC::E, digit);
+        }
+        a.bind(rest);  // the extension or stream does not matter
+        a.load8(rax, M{rsi, 0});
+        a.test32(rax, rax);
+        a.jcc(CC::E, done);
+        a.inc(rsi);
+        is({'/', '\\', ':'}, next);
+        a.jmp(rest);
+        a.bind(next);
+        a.jmp(comp);
+        a.bind(digit);
+        a.mov(rax, r8);
+        a.alu(Alu::And, rax, 0xFF);
+        a.lea(rdx, M{rax, -'0'});
+        a.alu(Alu::Cmp, rdx, 9);
+        a.jcc(CC::BE, bad);
+        is({0xB9, 0xB2, 0xB3}, bad);
+        a.jmp(rest);
+        a.bind(done);
+        a.ret();
+        a.bind(bad);
+        refuse();
+    }
+    if (need_file) {  // check_file(rbp): returns for a regular file on a disk, else closes rbp and fails
+        const Asm::Label bad = a.label();
+        a.bind(check_file);
+        if (win) {
+            a.alu(Alu::Sub, rsp, 40);
+            a.mov(rcx, rbp);
+            a.call_iat(kGetFileType);
+            a.alu(Alu::Add, rsp, 40);
+            a.mov32(rax, rax);
+            a.alu(Alu::Cmp, rax, 1);                     // FILE_TYPE_DISK
+        } else {
+            a.imm(rax, 5);                               // SYS_fstat into path_buf, which has served its purpose
+            a.mov(rdi, rbp);
+            a.lea(rsi, st(offsetof(CapRuntimeState, path_buf)));
+            a.syscall();
+            a.test(rax, rax);
+            a.jcc(CC::NE, bad);
+            a.load32(rax, st(offsetof(CapRuntimeState, path_buf) + 24));
+            a.alu(Alu::And, rax, 0xF000);
+            a.alu(Alu::Cmp, rax, 0x8000);                // S_IFREG
+        }
+        a.jcc(CC::NE, bad);
+        a.ret();
+        a.bind(bad);
+        a.alu(Alu::Add, rsp, 8);
+        close_handle(false);
+        a.jmp(fail);
+    }
+    if (need_walk) {
+        // walk_parent(path_buf) -> rbp = the directory that holds the last component (O_PATH), r12 = that component. Every step is
+        // an openat relative to the previous one with O_NOFOLLOW, so neither a link nor a concurrent rename leads out of the root.
+        constexpr uint32_t kDir = 0x200000u | 0x10000u | 0x80000u;  // O_PATH | O_DIRECTORY | O_CLOEXEC
+        const Asm::Label bad = a.label(), bad_close = a.label(), comp = a.label(), have = a.label(), scan = a.label(), mid = a.label(),
+                         skip = a.label(), enter = a.label(), last = a.label(), dots = a.label(), dot = a.label(), out = a.label();
+        a.bind(walk_parent);
+        a.lea(r12, st(offsetof(CapRuntimeState, path_buf)));
+        a.cmp8(M{r12, 0}, '/');
+        a.jcc(CC::E, bad);
+        a.imm(rax, 257);
+        a.imm(rdi, uint64_t(int64_t(-100)));
+        a.lea(rsi, Sym::Ro, policy_root_at(cfg));
+        a.imm(rdx, kDir);
+        a.imm(r10, 0);
+        a.syscall();
+        a.test(rax, rax);
+        a.jcc(CC::S, bad);
+        a.mov(rbp, rax);
+        a.bind(comp);
+        a.cmp8(M{r12, 0}, '/');
+        a.jcc(CC::NE, have);
+        a.inc(r12);
+        a.jmp(comp);
+        a.bind(have);
+        a.mov(r13, r12);
+        a.bind(scan);
+        a.load8(rax, M{r13, 0});
+        a.test32(rax, rax);
+        a.jcc(CC::E, last);
+        a.alu(Alu::Cmp, rax, '/');
+        a.jcc(CC::E, mid);
+        a.inc(r13);
+        a.jmp(scan);
+        a.bind(mid);
+        a.imm(rax, 0);
+        a.store8(M{r13, 0}, rax);
+        a.bind(skip);
+        a.inc(r13);
+        a.cmp8(M{r13, 0}, '/');
+        a.jcc(CC::E, skip);
+        a.cmp8(M{r13, 0}, 0);
+        a.jcc(CC::E, last);  // a trailing '/'
+        a.call(dots);
+        a.jcc(CC::E, bad_close);
+        a.bind(enter);
+        a.imm(rax, 257);
+        a.mov(rdi, rbp);
+        a.mov(rsi, r12);
+        a.imm(rdx, kDir | kNoFollow);
+        a.imm(r10, 0);
+        a.syscall();
+        a.mov(r8, rax);
+        a.imm(rax, 3);
+        a.mov(rdi, rbp);
+        a.syscall();
+        a.mov(rbp, r8);
+        a.test(rbp, rbp);
+        a.jcc(CC::S, bad);
+        a.mov(r12, r13);
+        a.jmp(comp);
+        a.bind(last);
+        a.call(dots);
+        a.jcc(CC::NE, out);
+        a.bind(bad_close);
+        a.imm(rax, 3);
+        a.mov(rdi, rbp);
+        a.syscall();
+        a.bind(bad);
+        refuse();
+        a.bind(out);
+        a.ret();
+        a.bind(dots);  // ZF = the component at r12 is ".."
+        a.load16(rax, M{r12, 0});
+        a.alu(Alu::Cmp, rax, 0x2E2E);
+        a.jcc(CC::NE, dot);
+        a.cmp8(M{r12, 2}, 0);
+        a.bind(dot);
+        a.ret();
+    }
+    if (need_nt) {
+        // nt_open(ecx = access, edx = share, r8d = disposition, r9d = options; path_buf with r13 bytes) -> rax = the handle, 0 on
+        // failure. The path is converted to UTF-16 first and judged there: relative, no ':', no "..", no component that ends in a
+        // dot or blank (Win32 would drop it); "." and repeated separators are removed. OBJ_DONT_REPARSE refuses every link and
+        // junction on the way, and the open handle then keeps every directory above it in place.
+        constexpr int32_t kAccess = 88, kShare = 96, kDisposition = 104, kOptions = 112, kNtFrame = 120;
+        const Asm::Label ready = a.label(), bad = a.label(), out = a.label(), dll = a.label(), comp = a.label(), first = a.label(),
+                         copy = a.label(), end = a.label(), kept = a.label(), done = a.label(), sep = a.label(), open = a.label();
+        std::array<Asm::Label, kNtCount> names{};
+        for (auto& n : names) n = a.label();
+        a.bind(nt_open);
+        a.alu(Alu::Sub, rsp, kNtFrame);
+        a.store(M{rsp, kAccess}, rcx);
+        a.store(M{rsp, kShare}, rdx);
+        a.store(M{rsp, kDisposition}, r8);
+        a.store(M{rsp, kOptions}, r9);
+        a.load(rax, nt(offsetof(NtState, state)));
+        a.alu(Alu::Cmp, rax, 1);
+        a.jcc(CC::E, ready);
+        a.test(rax, rax);
+        a.jcc(CC::NE, bad);
+        a.store_imm(nt(offsetof(NtState, state)), 2);
+        a.lea(rcx, dll);
+        a.call_iat(kLoadLibraryA);
+        a.test(rax, rax);
+        a.jcc(CC::E, bad);
+        a.mov(rdi, rax);
+        for (uint32_t k = 0; k < kNtCount; ++k) {
+            a.mov(rcx, rdi);
+            a.lea(rdx, names[k]);
+            a.call_iat(kGetProcAddress);
+            a.test(rax, rax);
+            a.jcc(CC::E, bad);
+            a.store(nt(offsetof(NtState, fn) + 8 * k), rax);
+        }
+        a.lea(rcx, Sym::Ro, policy_root_at(cfg));
+        a.imm(rdx, 0x100001);                    // SYNCHRONIZE | FILE_LIST_DIRECTORY
+        a.imm(r8, 3);                            // not FILE_SHARE_DELETE
+        a.imm(r9, 0);
+        a.store_imm(M{rsp, 32}, 3);              // OPEN_EXISTING
+        a.store_imm(M{rsp, 40}, 0x02000000);     // FILE_FLAG_BACKUP_SEMANTICS: a directory
+        a.store_imm(M{rsp, 48}, 0);
+        a.call_iat(kCreateFileA);
+        a.alu(Alu::Cmp, rax, -1);
+        a.jcc(CC::E, bad);
+        a.store(nt(offsetof(NtState, root)), rax);
+        a.store(nt(offsetof(NtState, oa) + 8), rax);
+        a.store_imm(nt(offsetof(NtState, oa)), 48);
+        a.lea(rax, nt(offsetof(NtState, name)));
+        a.store(nt(offsetof(NtState, oa) + 16), rax);
+        a.store_imm(nt(offsetof(NtState, oa) + 24), 0x1040);  // OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE
+        a.lea(rax, nt(offsetof(NtState, path)));
+        a.store(nt(offsetof(NtState, name) + 8), rax);
+        a.store_imm(nt(offsetof(NtState, state)), 1);
+        a.bind(ready);
+        a.lea(rcx, nt(offsetof(NtState, path)));
+        a.imm(rdx, 2 * kMaxPathBytes);
+        a.store_imm(nt(offsetof(NtState, tmp)), 0);
+        a.lea(r8, nt(offsetof(NtState, tmp)));
+        a.lea(r9, st(offsetof(CapRuntimeState, path_buf)));
+        a.store(M{rsp, 32}, r13);
+        a.call_mem(nt(offsetof(NtState, fn) + 8 * kRtlMultiByteToUnicodeN));
+        a.test32(rax, rax);
+        a.jcc(CC::S, bad);
+        const auto is_sep = [&](Asm::Label to) {
+            a.load16(rax, M{rsi, 0});
+            a.alu(Alu::Cmp, rax, '/');
+            a.jcc(CC::E, to);
+            a.alu(Alu::Cmp, rax, '\\');
+            a.jcc(CC::E, to);
+        };
+        a.lea(r11, nt(offsetof(NtState, path)));  // the result is built in place: rsi reads, rdi writes, r8 = end
+        a.mov(rsi, r11);
+        a.mov(rdi, r11);
+        a.load32(r8, nt(offsetof(NtState, tmp)));
+        a.alu(Alu::Add, r8, r11);
+        a.alu(Alu::Cmp, rsi, r8);
+        a.jcc(CC::AE, bad);
+        is_sep(bad);
+        a.bind(comp);
+        a.alu(Alu::Cmp, rsi, r8);
+        a.jcc(CC::AE, done);
+        is_sep(sep);
+        a.mov(r10, rdi);                          // where to go back to when the component is "."
+        a.alu(Alu::Cmp, rdi, r11);
+        a.jcc(CC::E, first);
+        a.imm(rax, '\\');
+        a.store16(M{rdi, 0}, rax);
+        a.lea(rdi, M{rdi, 2});
+        a.bind(first);
+        a.mov(r9, rdi);
+        a.bind(copy);
+        a.alu(Alu::Cmp, rsi, r8);
+        a.jcc(CC::AE, end);
+        is_sep(end);
+        a.alu(Alu::Cmp, rax, ':');
+        a.jcc(CC::E, bad);
+        a.store16(M{rdi, 0}, rax);
+        a.lea(rdi, M{rdi, 2});
+        a.lea(rsi, M{rsi, 2});
+        a.jmp(copy);
+        a.bind(end);
+        a.load16(rax, M{rdi, -2});
+        a.alu(Alu::Cmp, rax, ' ');
+        a.jcc(CC::E, bad);
+        a.alu(Alu::Cmp, rax, '.');
+        a.jcc(CC::NE, kept);
+        a.alu(Alu::Sub, rdi, r9);
+        a.alu(Alu::Cmp, rdi, 2);
+        a.jcc(CC::NE, bad);                       // "..", "name."
+        a.mov(rdi, r10);
+        a.bind(kept);
+        a.jmp(comp);
+        a.bind(sep);
+        a.lea(rsi, M{rsi, 2});
+        a.jmp(comp);
+        a.bind(done);
+        a.alu(Alu::Sub, rdi, r11);                // no bytes: the root itself
+        a.mov(rax, rdi);
+        a.shl(rax, 16);
+        a.alu(Alu::Or, rax, rdi);
+        a.store(nt(offsetof(NtState, name)), rax);  // Length | MaximumLength
+        a.bind(open);
+        a.lea(rcx, nt(offsetof(NtState, handle)));
+        a.load(rdx, M{rsp, kAccess});
+        a.lea(r8, nt(offsetof(NtState, oa)));
+        a.lea(r9, nt(offsetof(NtState, iosb)));
+        a.store_imm(M{rsp, 32}, 0);
+        a.store_imm(M{rsp, 40}, 0x80);            // FILE_ATTRIBUTE_NORMAL
+        for (const auto& [to, from] : {std::pair{48, kShare}, std::pair{56, kDisposition}, std::pair{64, kOptions}}) {
+            a.load(rax, M{rsp, from});
+            a.store(M{rsp, to}, rax);
+        }
+        a.store_imm(M{rsp, 72}, 0);
+        a.store_imm(M{rsp, 80}, 0);
+        a.call_mem(nt(offsetof(NtState, fn) + 8 * kNtCreateFile));
+        a.test32(rax, rax);
+        a.jcc(CC::S, bad);
+        a.load(rax, nt(offsetof(NtState, handle)));
+        a.jmp(out);
+        a.bind(bad);
+        a.imm(rax, 0);
+        a.bind(out);
+        a.alu(Alu::Add, rsp, kNtFrame);
+        a.ret();
+        a.bind(dll);
+        a.bytes("ntdll.dll");
+        a.bytes(std::string_view("\0", 1));
+        for (uint32_t k = 0; k < kNtCount; ++k) {
+            a.bind(names[k]);
+            a.bytes(kNtNames[k]);
+            a.bytes(std::string_view("\0", 1));
+        }
+    }
 }
 
 // =====================================================================================================================
@@ -3359,7 +4229,8 @@ inline void emit_args_windows(Asm& a, Asm::Label no_memory) {
     a.store(st(offsetof(CapRuntimeState, argc_user)), r14);
 }
 
-inline void emit_start(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body) {
+// `dispatch` and `slot` (the gate slot's offset in the body) are used by a Linux image with a capability gate.
+inline void emit_start(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body, Asm::Label dispatch, size_t slot) {
     const bool win = os == Os::Windows;
     const LayoutScope scope(exe_layout(os, cfg));
     const Asm::Label no_memory = a.label();
@@ -3388,6 +4259,49 @@ inline void emit_start(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body) {
         a.store(M{rbx, int32_t(t_layout.ext_at + offsetof(ExtState, envp))}, rax);
     }
 
+    if (!win && cfg.uses_cap_gate) {
+        // Phase 4.6B: the image is position-independent, but the verified gate calls through an absolute 8-byte slot. A copy of the
+        // page that holds it gets the run-time address of the dispatcher, becomes read-execute and replaces the page in one step.
+        const auto call = [&](uint32_t nr) {
+            a.imm(rax, nr);
+            a.syscall();
+        };
+        a.imm(rdi, 0);
+        a.imm(rsi, 4096);
+        a.imm(rdx, 3);                // PROT_READ | PROT_WRITE
+        a.imm(r10, 0x22);             // MAP_PRIVATE | MAP_ANONYMOUS
+        a.imm(r8, UINT64_MAX);
+        a.imm(r9, 0);
+        call(9);                      // mmap
+        a.alu(Alu::Cmp, rax, -4096);
+        a.jcc(CC::A, no_memory);
+        a.mov(r13, rax);
+        a.lea(r14, body, int64_t(slot));
+        a.mov(r15, r14);
+        a.alu(Alu::And, r15, -4096);  // the page
+        a.alu(Alu::Sub, r14, r15);
+        a.mov(rdi, r13);
+        a.mov(rsi, r15);
+        a.imm(rcx, 4096);
+        a.rep_movsb();
+        a.lea(rax, dispatch);
+        a.store(M{r13, 0, r14, 1}, rax);
+        a.mov(rdi, r13);
+        a.imm(rsi, 4096);
+        a.imm(rdx, 5);                // PROT_READ | PROT_EXEC
+        call(10);                     // mprotect
+        a.test(rax, rax);
+        a.jcc(CC::NE, no_memory);
+        a.mov(rdi, r13);
+        a.imm(rsi, 4096);
+        a.imm(rdx, 4096);
+        a.imm(r10, 3);                // MREMAP_MAYMOVE | MREMAP_FIXED
+        a.mov(r8, r15);
+        call(25);                     // mremap
+        a.alu(Alu::Cmp, rax, r15);
+        a.jcc(CC::NE, no_memory);
+    }
+
     for (size_t r = 0; r < cfg.regions.size(); ++r) {
         const RegionProvision& R = cfg.regions[r];
         const uint64_t alloc = R.alloc();
@@ -3410,20 +4324,19 @@ inline void emit_start(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body) {
         } else {
             a.imm(rax, 9);            // SYS_mmap
             a.imm(rdi, 0);
-            a.imm(rsi, alloc + kGuardBytes);
-            a.imm(rdx, 3);            // PROT_READ | PROT_WRITE
+            a.imm(rsi, alloc + 2 * kGuardBytes);
+            a.imm(rdx, 0);            // PROT_NONE
             a.imm(r10, 0x22);         // MAP_PRIVATE | MAP_ANONYMOUS
             a.imm(r8, UINT64_MAX);
             a.imm(r9, 0);
             a.syscall();
             a.alu(Alu::Cmp, rax, -4096);
             a.jcc(CC::A, no_memory);
-            a.mov(r13, rax);
-            a.imm(rax, 10);           // SYS_mprotect
-            a.imm(rdi, alloc);
-            a.alu(Alu::Add, rdi, r13);
-            a.imm(rsi, kGuardBytes);
-            a.imm(rdx, 0);            // PROT_NONE
+            a.lea(r13, M{rax, int32_t(kGuardBytes)});
+            a.imm(rax, 10);           // SYS_mprotect: everything between the two guard pages
+            a.mov(rdi, r13);
+            a.imm(rsi, alloc);
+            a.imm(rdx, 3);            // PROT_READ | PROT_WRITE
             a.syscall();
             a.test(rax, rax);
             a.jcc(CC::NE, no_memory);
@@ -3489,11 +4402,12 @@ struct ExeText {
 inline ExeText build_text(Os os, const ExeConfig& cfg, std::span<const uint8_t> code, size_t slot_offset) {
     ExeText T;
     Asm a;
-    const Asm::Label body = a.label();
-    emit_start(a, os, cfg, body);
+    const Asm::Label body = a.label(), dispatch = a.label();
+    emit_start(a, os, cfg, body, dispatch, slot_offset);
     T.start_size = a.b.size();
     if (cfg.uses_cap_gate) {
         a.align(16);
+        a.bind(dispatch);
         T.dispatch_off = a.b.size();
         emit_dispatch(a, os, cfg, body);
         T.dispatch_size = a.b.size() - T.dispatch_off;
@@ -3517,9 +4431,10 @@ inline ExeText build_text(Os os, const ExeConfig& cfg, std::span<const uint8_t> 
 // contains svc / hvc / smc (the ARM64 Minimal TCB rejects them); it is copied byte-identically, 64-byte aligned.
 //
 // ---- _start (the initial sp is 16-byte aligned; argc / argv / envp are not consulted) -------------------------------------
-//   1. every region_mut parameter r (at most 8): x19+r = mmap(0, align_up(bytes, 4096) + 4096, PROT_READ|PROT_WRITE,
-//      MAP_PRIVATE|MAP_ANONYMOUS, -1, 0) (zeroed), then mprotect(x19+r + align_up(bytes, 4096), 4096, PROT_NONE): one
-//      inaccessible guard page behind the region. A failed mmap / mprotect exits with status 126.
+//   1. every region_mut parameter r (at most 8): x19+r = mmap(0, align_up(bytes, kGuard) + 2 * kGuard, PROT_NONE,
+//      MAP_PRIVATE|MAP_ANONYMOUS, -1, 0) + kGuard, then mprotect(x19+r, align_up(bytes, kGuard), PROT_READ|PROT_WRITE): zeroed
+//      bytes with an inaccessible guard on both sides. kGuard is 64 KiB, a whole number of pages for every AArch64 page size.
+//      A failed mmap / mprotect exits with status 126.
 //   2. the AAPCS64 integer argument registers in parameter order: a region gets its base x19+r, a capacity its constant
 //   3. bl __jot_body_<unit>; void: x0 = 0
 //   4. exit_group(x0) (the kernel keeps the low 8 bits as the exit status); never returns
@@ -3533,6 +4448,7 @@ inline constexpr uint32_t kSysRead = 63, kSysWrite = 64, kSysOpenat = 56, kSysCl
                           kSysMprotect = 226, kSysClockGettime = 113;
 inline constexpr std::array<uint32_t, 8> kAllowedSyscalls = {kSysRead,      kSysWrite, kSysOpenat,   kSysClose,
                                                              kSysExitGroup, kSysMmap,  kSysMprotect, kSysClockGettime};
+inline constexpr uint64_t kGuard = 0x10000;
 inline constexpr uint32_t kMaxRegions = 8;  // x19 .. x26 hold the region bases across the body call
 inline constexpr uint32_t kSvc0 = 0xD4000001u;
 
@@ -3595,10 +4511,10 @@ inline A64Text build_text(const A64ExeConfig& cfg, std::span<const uint8_t> code
     auto call_dispatch = [&] { to_dispatch.push_back(a.bl()); };
     // 1. regions
     for (size_t r = 0; r < cfg.regions.size(); ++r) {
-        const uint64_t alloc = cfg.regions[r].alloc();
+        const uint64_t alloc = (cfg.regions[r].bytes + kGuard - 1) & ~uint64_t(kGuard - 1);
         a.movz(0, 0, 0);
-        a.mov_imm(1, alloc + kGuardBytes);
-        a.movz(2, 3, 0);     // PROT_READ | PROT_WRITE
+        a.mov_imm(1, alloc + 2 * kGuard);
+        a.movz(2, 0, 0);     // PROT_NONE
         a.movz(3, 0x22, 0);  // MAP_PRIVATE | MAP_ANONYMOUS
         a.movn(4, 0);        // fd = -1
         a.movz(5, 0, 0);
@@ -3606,11 +4522,11 @@ inline A64Text build_text(const A64ExeConfig& cfg, std::span<const uint8_t> code
         call_dispatch();
         a.cmn_4095(0);
         to_fail.push_back(a.bcond(2));  // b.hs fail: -4095 <= x0 <= -1
+        a.mov_imm(1, kGuard);
+        a.add(0, 0, 1);
         a.mov(unsigned(19 + r), 0);
         a.mov_imm(1, alloc);
-        a.add(0, 0, 1);      // guard page = base + align_up(bytes, 4096)
-        a.mov_imm(1, kGuardBytes);
-        a.movz(2, 0, 0);     // PROT_NONE
+        a.movz(2, 3, 0);     // PROT_READ | PROT_WRITE
         a.movz(8, uint16_t(kSysMprotect), 0);
         call_dispatch();
         to_fail.push_back(a.cbnz(0));

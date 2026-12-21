@@ -25,8 +25,8 @@
 //   4. every (ptr, len) lies inside ONE live region argument; output buffers inside a writable one
 //                                                                                    -> cap.buffer_bounds
 //   5. io_bytes + len <= max_io_bytes before the transfer                           -> cap.quota_exceeded
-//   6. fs paths: resolve_sandbox_path(fs_sandbox_root, path) (no absolute / drive / UNC / '..' / NUL /
-//      device names; canonical result strictly inside the canonical root, symlinks resolved)
+//   6. fs paths: SandboxFs (jot_cap_fs.hpp): no absolute / drive / UNC / '..' / NUL / device names, walked component by
+//      component from the open root, no symbolic links or reparse points; data operations open regular files only
 //                                                                                    -> cap.sandbox_denied
 // Every failure returns UINT64_MAX and records the code in CapTelemetry::last_error. Nothing throws
 // across the JIT frames (the dispatcher is noexcept and catches internally).
@@ -64,6 +64,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -72,7 +73,6 @@
 #include <cstring>
 #include <expected>
 #include <filesystem>
-#include <fstream>
 #include <limits>
 #include <map>
 #include <memory>
@@ -82,6 +82,8 @@
 #include <system_error>
 #include <thread>
 #include <vector>
+
+#include "jot_cap_fs.hpp"  // after winsock2.h
 
 #include <immintrin.h>  // Phase 4.4B: _mm_getcsr / _mm_setcsr (a worker runs under the caller's MXCSR)
 
@@ -143,10 +145,14 @@ inline constexpr uint64_t kCapFailure = std::numeric_limits<uint64_t>::max();
 // pointer with a per-argument policy. A buffer argument (ReadBuf / WriteBuf) names the scalar argument that carries its
 // byte length; the dispatcher checks [ptr, ptr + len) against the live region bounds (a writable region for WriteBuf)
 // before the call. An empty slot, a bad policy or a bounds violation returns UINT64_MAX (cap.ffi_denied / cap.buffer_bounds).
+// Phase 4.6B: a writable buffer overlaps no other buffer of the call (cap.ffi_alias), every buffer has its element alignment
+// (cap.ffi_align), buffer bytes count as I/O bytes, and while the function runs the thread's capability gate is closed: a
+// callback that enters verified code again gets cap.reentrant from every operation.
 enum class FfiArgKind : uint8_t { Scalar, ReadBuf, WriteBuf };
 struct FfiArgPolicy {
     FfiArgKind kind = FfiArgKind::Scalar;
     uint8_t len_idx = 0;  // ReadBuf / WriteBuf: the index (0..3) of the Scalar argument holding the buffer's byte length
+    uint32_t align = 1;   // ReadBuf / WriteBuf: alignment of the element type the function accesses (a power of two)
 };
 using FfiFn = uint64_t (*)(uint64_t, uint64_t, uint64_t, uint64_t);  // the host's native C calling convention
 struct FfiSlot {
@@ -155,7 +161,7 @@ struct FfiSlot {
     std::string name;
 };
 inline constexpr size_t kFfiSlots = 64;
-inline constexpr size_t kCapHandleSlots = 64;  // fd / arena / socket handles 1..64
+inline constexpr size_t kCapHandleSlots = 64;  // slots of the fd, arena and socket tables
 
 struct CapPolicy {
     uint32_t allowed_caps = 0;
@@ -171,6 +177,9 @@ struct CapPolicy {
     uint64_t max_alloc_bytes = 64ULL << 20;            // cap.arena_*: committed bytes over every live arena
     bool net_loopback_only = true;                     // cap.net_*: 127.0.0.1 only (cap.sandbox_denied otherwise)
     std::array<FfiSlot, kFfiSlots> ffi_table{};        // cap.ffi_call slots 0..63 (empty: denied)
+    // Phase 4.6B: the most threads one cap.parallel_for runs on (the caller included). The partition depends on the thread
+    // count, so a lower limit is visible to a unit that adds something per worker. 0 counts as 1.
+    uint64_t max_parallel_threads = kParallelMaxThreads;
 };
 
 struct CapTelemetry {
@@ -182,95 +191,10 @@ struct CapTelemetry {
 };
 
 // =====================================================================================
-// Strict path sandbox
-// =====================================================================================
-namespace cap_detail {
-
-inline bool same_component(const std::filesystem::path& a, const std::filesystem::path& b) {
-#ifdef _WIN32
-    const std::wstring x = a.native(), y = b.native();
-    if (x.size() != y.size()) return false;
-    for (size_t i = 0; i < x.size(); ++i) {
-        wchar_t p = x[i], q = y[i];
-        if (p >= L'A' && p <= L'Z') p = wchar_t(p - L'A' + L'a');
-        if (q >= L'A' && q <= L'Z') q = wchar_t(q - L'A' + L'a');
-        if (p != q) return false;
-    }
-    return true;
-#else
-    return a == b;
-#endif
-}
-
-// Reserved Windows device names (CON, PRN, AUX, NUL, COM1..9, LPT1..9), with or without an extension.
-// Rejected on every OS so a sandboxed program behaves identically everywhere.
-inline bool device_name(std::string_view comp) {
-    const size_t dot = comp.find('.');
-    std::string stem(comp.substr(0, dot));
-    for (char& ch : stem) {
-        if (ch >= 'a' && ch <= 'z') ch = char(ch - 'a' + 'A');
-    }
-    while (!stem.empty() && (stem.back() == ' ')) stem.pop_back();
-    if (stem == "CON" || stem == "PRN" || stem == "AUX" || stem == "NUL") return true;
-    if (stem.size() == 4 && (stem.starts_with("COM") || stem.starts_with("LPT")) && stem[3] >= '1' && stem[3] <= '9') return true;
-    return false;
-}
-
-}  // namespace cap_detail
-
-// Resolves `rel_path` (bytes from verified code, interpreted as UTF-8) strictly inside `root`.
-// Rejects: empty root / path, NUL bytes, a leading '/' or '\' (absolute, UNC, \\?\), any ':' (drive letters,
-// NTFS streams), '..' components, reserved device names; then canonical(root) and weakly_canonical(root / rel)
-// (symlinks in every existing prefix resolved) must satisfy result = canonical_root / c1 / ... / cn, n >= 1,
-// compared component-wise (so /sandbox never admits /sandbox2) -- a symlink leading outside is rejected.
-inline std::expected<std::filesystem::path, std::string> resolve_sandbox_path(const std::filesystem::path& root,
-                                                                              std::string_view rel_path) {
-    namespace fs = std::filesystem;
-    auto deny = [](std::string why) { return std::unexpected(std::string("cap.sandbox_denied: ") + why); };
-    if (root.empty()) return deny("no fs_sandbox_root configured");
-    if (rel_path.empty()) return deny("empty path");
-    if (rel_path.find('\0') != std::string_view::npos) return deny("embedded NUL byte");
-    if (rel_path.front() == '/' || rel_path.front() == '\\') return deny("absolute / UNC path");
-    if (rel_path.find(':') != std::string_view::npos) return deny("drive letter or stream separator ':'");
-    size_t pos = 0;
-    while (pos <= rel_path.size()) {
-        size_t next = rel_path.find_first_of("/\\", pos);
-        if (next == std::string_view::npos) next = rel_path.size();
-        const std::string_view comp = rel_path.substr(pos, next - pos);
-        if (comp == "..") return deny("'..' component");
-        if (!comp.empty() && cap_detail::device_name(comp)) return deny("reserved device name");
-        pos = next + 1;
-    }
-    try {
-        std::error_code ec;
-        const fs::path canon_root = fs::canonical(root, ec);
-        if (ec || !fs::is_directory(canon_root, ec) || ec) return deny("fs_sandbox_root is not an existing directory");
-        std::u8string u8(rel_path.size(), u8'\0');
-        std::memcpy(u8.data(), rel_path.data(), rel_path.size());
-        const fs::path rel(u8);
-        if (rel.has_root_name() || rel.has_root_directory() || rel.is_absolute()) return deny("rooted path");
-        const fs::path cand = fs::weakly_canonical(canon_root / rel, ec);
-        if (ec) return deny("path cannot be canonicalized");
-        auto ri = canon_root.begin(), ci = cand.begin();
-        for (; ri != canon_root.end(); ++ri, ++ci) {
-            if (ci == cand.end() || !cap_detail::same_component(*ri, *ci)) return deny("resolves outside the sandbox root");
-        }
-        size_t extra = 0;
-        for (; ci != cand.end(); ++ci) {
-            if (*ci == "..") return deny("resolves outside the sandbox root");
-            if (!ci->empty() && *ci != ".") ++extra;
-        }
-        if (extra == 0) return deny("path names the sandbox root itself");
-        return cand;
-    } catch (const std::exception&) {
-        return deny("invalid path encoding");
-    }
-}
-
-// =====================================================================================
 // CapContext: the host state of one supervised call (owned by ffi_call_wave_supervised)
 // =====================================================================================
-// Phase 4.4: the sealed per-call handle tables (fds, arenas, sockets: handles 1..64). Everything still open when the
+// Phase 4.4: the sealed per-call handle tables of 64 slots each. File and arena handles carry their slot's generation
+// (cap_handle()), socket handles are the slot number. Everything still open when the
 // supervised call ends is closed / freed by the destructor (CapContext owns them).
 struct CapResources {
 #ifdef _WIN32
@@ -287,11 +211,27 @@ struct CapResources {
     struct File {
         OsFile h = kNoFile;
         uint64_t flags = 0;
+        uint64_t gen = 1;
     };
     struct Arena {
-        uint8_t* base = nullptr;
+        uint8_t* base = nullptr;  // first accessible byte: one guard page behind the start of the reservation
         uint64_t cur = 0, max = 0, committed = 0, reserved = 0;
+        uint64_t gen = 1;
     };
+    static uint64_t page_bytes() noexcept {
+        static const uint64_t n = [] {
+#ifdef _WIN32
+            SYSTEM_INFO si{};
+            GetSystemInfo(&si);
+            return uint64_t(si.dwPageSize);
+#else
+            const long p = ::sysconf(_SC_PAGESIZE);
+            return p > 0 ? uint64_t(p) : uint64_t(4096);
+#endif
+        }();
+        return n;
+    }
+    static uint64_t round_to_pages(uint64_t n) noexcept { return (n + page_bytes() - 1) & ~(page_bytes() - 1); }
     struct Sock {
         OsSock s = kNoSock;
         uint8_t kind = 0;  // 1 TCP listener, 2 TCP stream, 3 UDP
@@ -299,7 +239,7 @@ struct CapResources {
     std::array<File, kCapHandleSlots> files{};
     std::array<Arena, kCapHandleSlots> arenas{};
     std::array<Sock, kCapHandleSlots> socks{};
-    uint64_t alloc_bytes = 0;
+    uint64_t alloc_bytes = 0;  // committed bytes (whole pages) over every live arena
     CapResources() {
         for (File& f : files) f.h = kNoFile;
     }
@@ -323,11 +263,11 @@ struct CapResources {
     static void free_arena(Arena& a) noexcept {
         if (!a.base) return;
 #ifdef _WIN32
-        VirtualFree(a.base, 0, MEM_RELEASE);
+        VirtualFree(a.base - page_bytes(), 0, MEM_RELEASE);
 #else
-        munmap(a.base, size_t(a.reserved));
+        munmap(a.base - page_bytes(), size_t(a.reserved));
 #endif
-        a = Arena{};
+        a = Arena{.gen = a.gen + 1};
     }
     void close_all() noexcept {
         for (File& f : files) {
@@ -479,6 +419,7 @@ struct CapContext {
         std::vector<cap_detail::WorkerCall> calls;
         std::vector<uint64_t> ret;
         unsigned csr = 0;
+        const SupervisoryWatchdog* watchdog = nullptr;
     };
     std::unique_ptr<ParallelScratch> parallel_scratch{};
     std::unique_ptr<ParallelPool> parallel_pool{};
@@ -491,6 +432,7 @@ namespace cap_detail {
 struct Active {
     const abi::KernelCtx* ctx = nullptr;
     CapContext* cap = nullptr;
+    bool in_ffi = false;  // a cap.ffi_call of this thread is running: every capability operation is refused
 };
 inline Active& active() noexcept {
     thread_local Active a;
@@ -499,13 +441,22 @@ inline Active& active() noexcept {
 
 class ActiveScope {
 public:
-    ActiveScope(const abi::KernelCtx* ctx, CapContext* cap) noexcept : prev_(active()) { active() = Active{ctx, cap}; }
+    ActiveScope(const abi::KernelCtx* ctx, CapContext* cap) noexcept : prev_(active()) { active() = Active{ctx, cap, prev_.in_ffi}; }
     ~ActiveScope() { active() = prev_; }
     ActiveScope(const ActiveScope&) = delete;
     ActiveScope& operator=(const ActiveScope&) = delete;
 
 private:
     Active prev_;
+};
+
+// Closes the thread's capability gate while a host function called through cap.ffi_call runs.
+class FfiScope {
+public:
+    FfiScope() noexcept { active().in_ffi = true; }
+    ~FfiScope() { active().in_ffi = false; }
+    FfiScope(const FfiScope&) = delete;
+    FfiScope& operator=(const FfiScope&) = delete;
 };
 
 inline uint64_t fail(CapContext& c, const char* code) noexcept {
@@ -543,6 +494,40 @@ inline uint64_t monotonic_ns() noexcept {
     return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
 }
 
+// One read of at most `len` bytes from an open regular file (`all`: until `len` bytes or the end of the file), and a complete
+// write. `done` counts what was transferred, also when the result is false.
+inline bool file_read(OsFd::Raw h, uint8_t* to, uint64_t len, bool all, uint64_t& done) noexcept {
+    while (done < len) {
+        const uint64_t chunk = std::min<uint64_t>(len - done, 1u << 30);
+#ifdef _WIN32
+        DWORD got = 0;
+        if (!ReadFile(h, to + done, DWORD(chunk), &got, nullptr)) return false;
+#else
+        const ssize_t got = ::read(h, to + done, size_t(chunk));
+        if (got < 0 && errno == EINTR) continue;
+        if (got < 0) return false;
+#endif
+        done += uint64_t(got);
+        if (got == 0 || !all) break;
+    }
+    return true;
+}
+inline bool file_write(OsFd::Raw h, const uint8_t* from, uint64_t len, uint64_t& done) noexcept {
+    while (done < len) {
+        const uint64_t chunk = std::min<uint64_t>(len - done, 1u << 30);
+#ifdef _WIN32
+        DWORD put = 0;
+        if (!WriteFile(h, from + done, DWORD(chunk), &put, nullptr) || put == 0) return false;
+#else
+        const ssize_t put = ::write(h, from + done, size_t(chunk));
+        if (put < 0 && errno == EINTR) continue;
+        if (put <= 0) return false;
+#endif
+        done += uint64_t(put);
+    }
+    return true;
+}
+
 inline uint64_t dispatch44(CapContext& c, uint32_t op_id, const std::array<uint64_t, abi::kCapArgsMax>& a) noexcept;
 
 inline uint64_t dispatch(uint32_t op_id, abi::KernelCtx* ctx) noexcept {
@@ -556,6 +541,7 @@ inline uint64_t dispatch(uint32_t op_id, abi::KernelCtx* ctx) noexcept {
     if (ctx->cap_ctx != static_cast<void*>(&c) || c.ctx != ctx || c.policy == nullptr || !regions_intact(c, *ctx)) {
         return fail(c, "cap.bad_context");
     }
+    if (a.in_ffi) return fail(c, "cap.reentrant");
     const CapPolicy& P = *c.policy;
     // ---- 2. permission -------------------------------------------------------------------------
     const uint32_t need = required_cap_bit(op_id);
@@ -630,31 +616,17 @@ inline uint64_t dispatch(uint32_t op_id, abi::KernelCtx* ctx) noexcept {
                 if (!in_bounds(c, a0, a1, false) || !in_bounds(c, a2, a3, rd)) return fail(c, "cap.buffer_bounds");
                 if (a1 == 0 || a1 > 4096) return fail(c, "cap.sandbox_denied");
                 if (!bytes_ok(a3)) return fail(c, "cap.quota_exceeded");
-                const auto path = resolve_sandbox_path(P.fs_sandbox_root, std::string_view(reinterpret_cast<const char*>(ptr(a0)), size_t(a1)));
-                if (!path) return fail(c, "cap.sandbox_denied");
-                if (rd) {
-                    std::ifstream f(*path, std::ios::binary);
-                    if (!f) return fail(c, "cap.io_error");
-                    f.read(reinterpret_cast<char*>(ptr(a2)), std::streamsize(a3));
-                    const uint64_t n = uint64_t(f.gcount());
-                    if (f.bad()) return fail(c, "cap.io_error");
-                    c.telemetry.io_bytes += n;
-                    return n;
-                }
-                std::ofstream f(*path, std::ios::binary | std::ios::trunc);
-                if (!f) return fail(c, "cap.io_error");
-                f.write(reinterpret_cast<const char*>(ptr(a2)), std::streamsize(a3));
-                f.flush();
-                if (!f) return fail(c, "cap.io_error");
+                SandboxFs fs(P.fs_sandbox_root, std::string_view(reinterpret_cast<const char*>(ptr(a0)), size_t(a1)));
+                const auto f = fs.open(rd ? SandboxFs::Open{.read = true} : SandboxFs::Open{.write = true, .create = true, .truncate = true});
+                if (!f) return fail(c, f.error());
+                uint64_t done = 0;
+                const bool ok = rd ? file_read(f->get(), ptr(a2), a3, true, done) : file_write(f->get(), ptr(a2), a3, done);
+                c.telemetry.io_bytes += done;
+                if (!ok) return fail(c, "cap.io_error");
 #ifndef _WIN32
-                if (op_id == kOpFsWriteExec) {
-                    std::error_code ec;
-                    std::filesystem::permissions(*path, std::filesystem::perms(0755), std::filesystem::perm_options::replace, ec);
-                    if (ec) return fail(c, "cap.io_error");
-                }
+                if (op_id == kOpFsWriteExec && ::fchmod(f->get(), 0755) != 0) return fail(c, "cap.io_error");
 #endif
-                c.telemetry.io_bytes += a3;
-                return a3;
+                return done;
             }
             case kOpArgsCopy: {  // (idx, out, out_cap) -> full byte length of cli_args[idx]; copies min(len, cap)
                 if (!in_bounds(c, a1, a2, true)) return fail(c, "cap.buffer_bounds");
@@ -735,6 +707,8 @@ inline bool parallel_ready() { return true; }
 // The worker's extents come from the certificate's table: [In, In + in_bytes) inside one live region, [Out, Out + out_bytes)
 // inside one writable region, the two byte ranges disjoint. Each worker gets a private copy of the KernelCtx (cap_ctx
 // cleared: a pure worker never reaches the gate) and the caller's MXCSR; worker 0 runs on the calling thread.
+// Phase 4.6B: at most CapPolicy::max_parallel_threads threads. A worker that is about to start after the watchdog tripped
+// does not; one that is running sees the trip in its own cap.watchdog_poll() (its KernelCtx copy keeps the flag).
 inline uint64_t parallel_for(CapContext& c, const std::array<uint64_t, abi::kCapArgsMax>& a) noexcept {
     if (a[0] >= c.parallel.size()) return fail(c, "cap.parallel_denied");
     const CapContext::ParallelEntry& W = c.parallel[size_t(a[0])];
@@ -745,7 +719,8 @@ inline uint64_t parallel_for(CapContext& c, const std::array<uint64_t, abi::kCap
     if (count == 0) return 0;
     if (c.watchdog != nullptr && c.watchdog->tripped()) return fail(c, "cap.watchdog_tripped");
     if (!parallel_ready()) return fail(c, "cap.parallel_spawn");
-    const uint64_t T = parallel_threads(count, a[2], std::max(1u, std::thread::hardware_concurrency()));
+    const uint64_t T = std::min(parallel_threads(count, a[2], std::max(1u, std::thread::hardware_concurrency())),
+                                std::max<uint64_t>(c.policy->max_parallel_threads, 1));
     try {
         if (!c.parallel_scratch) c.parallel_scratch = std::make_unique<CapContext::ParallelScratch>();
         if (!c.parallel_pool) c.parallel_pool = std::make_unique<ParallelPool>();
@@ -756,6 +731,7 @@ inline uint64_t parallel_for(CapContext& c, const std::array<uint64_t, abi::kCap
             S.ret.resize(size_t(T));
         }
         S.csr = _mm_getcsr();
+        S.watchdog = c.watchdog;
         for (uint64_t k = 0; k < T; ++k) {
             std::memcpy(static_cast<void*>(&S.ctxs[size_t(k)]), c.ctx, sizeof(abi::KernelCtxExt));
             S.ctxs[size_t(k)].base.cap_ctx = nullptr;
@@ -765,6 +741,7 @@ inline uint64_t parallel_for(CapContext& c, const std::array<uint64_t, abi::kCap
         }
         const ParallelPool::Job job = [](void* arg, uint64_t k) {
             CapContext::ParallelScratch& J = *static_cast<CapContext::ParallelScratch*>(arg);
+            if (J.watchdog != nullptr && J.watchdog->tripped()) return;  // the call reports cap.watchdog_tripped
             _mm_setcsr(J.csr);
             J.ret[size_t(k)] = enter_worker(J.calls[size_t(k)]);
         };
@@ -796,22 +773,24 @@ inline uint64_t dispatch44(CapContext& c, uint32_t op_id, const std::array<uint6
             return *c.res;
         };
         // a sandboxed path (1..4096 bytes, inside one region)
-        auto path_arg = [&](uint64_t p, uint64_t n) -> std::expected<std::filesystem::path, const char*> {
+        auto path_arg = [&](uint64_t p, uint64_t n) -> std::expected<SandboxFs, const char*> {
             if (!in_bounds(c, p, n, false)) return std::unexpected("cap.buffer_bounds");
             if (n == 0 || n > 4096) return std::unexpected("cap.sandbox_denied");
-            auto r = resolve_sandbox_path(P.fs_sandbox_root, std::string_view(reinterpret_cast<const char*>(ptr(p)), size_t(n)));
-            if (!r) return std::unexpected("cap.sandbox_denied");
-            return *r;
+            return SandboxFs(P.fs_sandbox_root, std::string_view(reinterpret_cast<const char*>(ptr(p)), size_t(n)));
+        };
+        // the live table entry a handle names: its slot is in use and its generation is the slot's current one
+        auto live = [&](auto& table, uint64_t h) {
+            const uint64_t slot = cap_handle_slot(h);
+            auto* x = slot >= 1 && slot <= kCapHandleSlots ? &table[size_t(slot - 1)] : nullptr;
+            return x && h == cap_handle(x->gen, slot) ? x : nullptr;
         };
         auto file = [&](uint64_t h) -> CapResources::File* {
-            if (h < 1 || h > kCapHandleSlots || !c.res) return nullptr;
-            CapResources::File& f = c.res->files[size_t(h - 1)];
-            return f.h == CapResources::kNoFile ? nullptr : &f;
+            CapResources::File* f = c.res ? live(c.res->files, h) : nullptr;
+            return f && f->h != CapResources::kNoFile ? f : nullptr;
         };
         auto arena = [&](uint64_t h) -> CapResources::Arena* {
-            if (h < 1 || h > kCapHandleSlots || !c.res) return nullptr;
-            CapResources::Arena& r = c.res->arenas[size_t(h - 1)];
-            return r.base ? &r : nullptr;
+            CapResources::Arena* r = c.res ? live(c.res->arenas, h) : nullptr;
+            return r && r->base ? r : nullptr;
         };
         auto sock = [&](uint64_t h, uint8_t kind) -> CapResources::Sock* {  // kind 0: any
             if (h < 1 || h > kCapHandleSlots || !c.res) return nullptr;
@@ -826,10 +805,17 @@ inline uint64_t dispatch44(CapContext& c, uint32_t op_id, const std::array<uint6
             sa.sin_addr.s_addr = htonl(uint32_t(ip));
             return sa;
         };
-        // poll one socket for `events` for at most timeout_ms (watchdog-interruptible in <= 5 ms slices): 1 ready, 0 timeout,
-        // -1 error, -2 the watchdog tripped (Phase 4.4.5: reported as cap.watchdog_tripped, wait_fail)
-        auto wait_sock = [&](CapResources::OsSock s, short events, uint64_t timeout_ms) -> int {
-            const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(std::min(timeout_ms, kNetTimeoutMaxMs));
+        // Every socket is non-blocking for its whole life and every wait goes through poll(), so no socket call can block
+        // past its operation's deadline. The deadline covers the operation, not one chunk of it: a peer that keeps the
+        // transfer barely moving does not extend it.
+        using Deadline = std::chrono::steady_clock::time_point;
+        auto deadline_in = [](uint64_t timeout_ms) -> Deadline {
+            return std::chrono::steady_clock::now() + std::chrono::milliseconds(std::min(timeout_ms, kNetTimeoutMaxMs));
+        };
+        // Waits for `events` until the deadline, watchdog-interruptible in <= 5 ms slices: 1 ready, 2 the socket is in an error
+        // or hang-up state (one attempt reports what it is; waiting again would return at once, forever), 0 timeout, -1 error,
+        // -2 the watchdog tripped (Phase 4.4.5: reported as cap.watchdog_tripped, wait_fail)
+        auto wait_sock = [&](CapResources::OsSock s, short events, Deadline until) -> int {
             for (;;) {
                 if (tripped()) return -2;
                 const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(until - std::chrono::steady_clock::now()).count();
@@ -842,29 +828,51 @@ inline uint64_t dispatch44(CapContext& c, uint32_t op_id, const std::array<uint6
                 const int r = ::poll(&pf, 1, slice);
                 if (r < 0 && errno == EINTR) continue;
 #endif
-                if (r < 0) return -1;
-                if (r > 0) return 1;
+                if (r < 0 || (r > 0 && (pf.revents & POLLNVAL) != 0)) return -1;
+                if (r > 0) return (pf.revents & (POLLERR | POLLHUP)) != 0 ? 2 : 1;
                 if (left <= 0) return 0;
             }
         };
         auto wait_fail = [&](int w) { return fail(c, w == -2 ? "cap.watchdog_tripped" : "cap.io_error"); };
-        // Phase 4.4.5: a socket switched to non-blocking around one accept / send, so the call never blocks past its wait
-        auto set_nonblocking = [](CapResources::OsSock s, bool on) {
+        // The last socket call failed only because it would have blocked or was interrupted.
+        auto would_block = [] {
 #ifdef _WIN32
-            u_long nb = on ? 1 : 0;
-            ioctlsocket(s, FIONBIO, &nb);
+            return WSAGetLastError() == WSAEWOULDBLOCK;
+#else
+            return errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK;
+#endif
+        };
+        // The same, or it reported something that is over already: a connection reset before accept(), an earlier datagram
+        // nobody received.
+        auto transient = [&] {
+#ifdef _WIN32
+            return would_block() || WSAGetLastError() == WSAECONNRESET;
+#else
+            return would_block() || errno == ECONNABORTED;
+#endif
+        };
+        auto set_nonblocking = [](CapResources::OsSock s) {
+#ifdef _WIN32
+            u_long nb = 1;
+            return ioctlsocket(s, long(FIONBIO), &nb) == 0;
 #else
             const int fl = ::fcntl(s, F_GETFL, 0);
-            if (fl >= 0) ::fcntl(s, F_SETFL, on ? (fl | O_NONBLOCK) : (fl & ~O_NONBLOCK));
+            return fl >= 0 && ::fcntl(s, F_SETFL, fl | O_NONBLOCK) == 0;
 #endif
         };
         auto new_sock = [&](int type) -> CapResources::OsSock {
 #ifdef _WIN32
             if (!wsa_ready()) return CapResources::kNoSock;
-            return ::socket(AF_INET, type, type == SOCK_STREAM ? IPPROTO_TCP : IPPROTO_UDP);
+            const CapResources::OsSock s = WSASocketW(AF_INET, type, type == SOCK_STREAM ? IPPROTO_TCP : IPPROTO_UDP, nullptr, 0,
+                                                      WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT);
 #else
-            return ::socket(AF_INET, type | SOCK_CLOEXEC, 0);
+            const CapResources::OsSock s = ::socket(AF_INET, type | SOCK_CLOEXEC, 0);
 #endif
+            if (s != CapResources::kNoSock && !set_nonblocking(s)) {
+                CapResources::close_sock(s);
+                return CapResources::kNoSock;
+            }
+            return s;
         };
         auto put_sock = [&](CapResources::OsSock s, uint8_t kind) -> uint64_t {
             CapResources& R = res();
@@ -934,7 +942,7 @@ inline uint64_t dispatch44(CapContext& c, uint32_t op_id, const std::array<uint6
                     std::this_thread::sleep_for(std::min(left, slice));
                 }
             }
-            case kOpFsOpen: {  // (path, path_len, flags) -> fd 1..64
+            case kOpFsOpen: {  // (path, path_len, flags) -> fd
                 const uint64_t fl = a[2];
                 if (!in_bounds(c, a[0], a[1], false)) return fail(c, "cap.buffer_bounds");
                 if (!fs_open_flags_ok(fl)) return fail(c, "cap.bad_flags");
@@ -949,32 +957,16 @@ inline uint64_t dispatch44(CapContext& c, uint32_t op_id, const std::array<uint6
                     if (R.files[i].h == CapResources::kNoFile) slot = i;
                 }
                 if (slot == kCapHandleSlots) return fail(c, "cap.handles_exhausted");
-                const bool wr = (fl & kFsOpenWrite) != 0, rd = (fl & kFsOpenRead) != 0;
-                const bool create = (fl & kFsOpenCreate) != 0, trunc = (fl & kFsOpenTrunc) != 0;
-#ifdef _WIN32
-                const DWORD access = (rd ? GENERIC_READ : 0u) | (wr ? GENERIC_WRITE : 0u);
-                const DWORD disp = create ? (trunc ? CREATE_ALWAYS : OPEN_ALWAYS) : (trunc ? TRUNCATE_EXISTING : OPEN_EXISTING);
-                const HANDLE h = CreateFileW(path->c_str(), access, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, disp,
-                                             FILE_ATTRIBUTE_NORMAL, nullptr);
-                if (h == INVALID_HANDLE_VALUE) return fail(c, "cap.io_error");
-                if (GetFileType(h) != FILE_TYPE_DISK) {
-                    CloseHandle(h);
-                    return fail(c, "cap.io_error");
-                }
-#else
-                const int mode = (rd && wr) ? O_RDWR : wr ? O_WRONLY : O_RDONLY;
-                const int h = ::open(path->c_str(), mode | O_CLOEXEC | (create ? O_CREAT : 0) | (trunc ? O_TRUNC : 0) |
-                                                        ((fl & kFsOpenAppend) ? O_APPEND : 0),
-                                     0644);
-                if (h < 0) return fail(c, "cap.io_error");
-                struct stat sb {};
-                if (::fstat(h, &sb) != 0 || !S_ISREG(sb.st_mode)) {
-                    ::close(h);
-                    return fail(c, "cap.io_error");
-                }
-#endif
-                R.files[slot] = CapResources::File{h, fl};
-                return slot + 1;
+                auto h = path->open({.read = (fl & kFsOpenRead) != 0,
+                                     .write = (fl & kFsOpenWrite) != 0,
+                                     .create = (fl & kFsOpenCreate) != 0,
+                                     .truncate = (fl & kFsOpenTrunc) != 0,
+                                     .append = (fl & kFsOpenAppend) != 0,
+                                     .mode = 0644});
+                if (!h) return fail(c, h.error());
+                R.files[slot].h = h->release();
+                R.files[slot].flags = fl;
+                return cap_handle(R.files[slot].gen, slot + 1);
             }
             case kOpFsFdRead: {  // (fd, out, out_cap) -> bytes read (0: end of file)
                 if (!in_bounds(c, a[1], a[2], true)) return fail(c, "cap.buffer_bounds");
@@ -982,19 +974,7 @@ inline uint64_t dispatch44(CapContext& c, uint32_t op_id, const std::array<uint6
                 if (!f || !(f->flags & kFsOpenRead)) return fail(c, "cap.bad_handle");
                 if (!bytes_ok(a[2])) return fail(c, "cap.quota_exceeded");
                 uint64_t n = 0;
-                if (a[2] != 0) {
-#ifdef _WIN32
-                    DWORD got = 0;
-                    if (!ReadFile(f->h, ptr(a[1]), DWORD(std::min<uint64_t>(a[2], 1u << 30)), &got, nullptr)) return fail(c, "cap.io_error");
-                    n = got;
-#else
-                    ssize_t r;
-                    do r = ::read(f->h, ptr(a[1]), size_t(std::min<uint64_t>(a[2], 1u << 30)));
-                    while (r < 0 && errno == EINTR);
-                    if (r < 0) return fail(c, "cap.io_error");
-                    n = uint64_t(r);
-#endif
-                }
+                if (!file_read(f->h, ptr(a[1]), a[2], false, n)) return fail(c, "cap.io_error");
                 c.telemetry.io_bytes += n;
                 return n;
             }
@@ -1010,21 +990,9 @@ inline uint64_t dispatch44(CapContext& c, uint32_t op_id, const std::array<uint6
                     if (!SetFilePointerEx(f->h, z, nullptr, FILE_END)) return fail(c, "cap.io_error");
                 }
 #endif
-                while (done < a[2]) {
-                    const uint64_t chunk = std::min<uint64_t>(a[2] - done, 1u << 30);
-#ifdef _WIN32
-                    DWORD put = 0;
-                    if (!WriteFile(f->h, ptr(a[1]) + done, DWORD(chunk), &put, nullptr) || put == 0) return fail(c, "cap.io_error");
-                    done += put;
-#else
-                    const ssize_t r = ::write(f->h, ptr(a[1]) + done, size_t(chunk));
-                    if (r < 0 && errno == EINTR) continue;
-                    if (r <= 0) return fail(c, "cap.io_error");
-                    done += uint64_t(r);
-#endif
-                }
-                c.telemetry.io_bytes += a[2];
-                return a[2];
+                const bool ok = file_write(f->h, ptr(a[1]), a[2], done);
+                c.telemetry.io_bytes += done;
+                return ok ? done : fail(c, "cap.io_error");
             }
             case kOpFsSeek: {  // (fd, offset_i64, whence 0 SET / 1 CUR / 2 END) -> new absolute offset
                 CapResources::File* f = file(a[0]);
@@ -1057,23 +1025,16 @@ inline uint64_t dispatch44(CapContext& c, uint32_t op_id, const std::array<uint6
                 CapResources::close_file(f->h);
                 f->h = CapResources::kNoFile;
                 f->flags = 0;
+                ++f->gen;
                 return 0;
             }
             case kOpFsStat: {  // (path, path_len, meta: u64[4]) -> 0; meta = [size, kind 0 file / 1 dir / 2 other, mtime_ns, mode]
                 if (!in_bounds(c, a[2], 32, true)) return fail(c, "cap.buffer_bounds");
                 auto path = path_arg(a[0], a[1]);
                 if (!path) return fail(c, path.error());
-                std::error_code ec;
-                const auto st = std::filesystem::status(*path, ec);
-                if (ec || !std::filesystem::exists(st)) return fail(c, "cap.io_error");
-                const bool reg = std::filesystem::is_regular_file(st), dir = std::filesystem::is_directory(st);
-                const uint64_t size = reg ? uint64_t(std::filesystem::file_size(*path, ec)) : 0;
-                if (ec) return fail(c, "cap.io_error");
-                const auto ft = std::filesystem::last_write_time(*path, ec);
-                if (ec) return fail(c, "cap.io_error");
-                const auto sys = std::chrono::clock_cast<std::chrono::system_clock>(ft);
-                const int64_t ns = std::chrono::duration_cast<std::chrono::nanoseconds>(sys.time_since_epoch()).count();
-                const uint64_t meta[4] = {size, reg ? 0u : dir ? 1u : 2u, uint64_t(std::max<int64_t>(ns, 0)), uint64_t(st.permissions()) & 07777u};
+                const auto m = path->stat();
+                if (!m) return fail(c, m.error());
+                const uint64_t meta[4] = {m->size, m->kind, m->mtime_ns, m->mode};
                 std::memcpy(ptr(a[2]), meta, 32);
                 return 0;
             }
@@ -1081,34 +1042,19 @@ inline uint64_t dispatch44(CapContext& c, uint32_t op_id, const std::array<uint6
             case kOpFsRemove: {  // (path, path_len) -> 0
                 auto path = path_arg(a[0], a[1]);
                 if (!path) return fail(c, path.error());
-                std::error_code ec;
-                const bool ok = op_id == kOpFsMkdir ? std::filesystem::create_directory(*path, ec) : std::filesystem::remove(*path, ec);
-                if (ec || !ok) return fail(c, "cap.io_error");
-                return 0;
+                const char* e = op_id == kOpFsMkdir ? path->mkdir() : path->remove();
+                return e ? fail(c, e) : 0;
             }
             case kOpFsReaddir: {  // (path, path_len, out, out_cap) -> bytes; every name + '\n', byte-wise sorted, no . / ..
                 if (!in_bounds(c, a[2], a[3], true)) return fail(c, "cap.buffer_bounds");
                 // Phase 4.4.5: "." lists the sandbox root itself (every other path must name something inside it)
-                std::expected<std::filesystem::path, const char*> path = std::unexpected("cap.sandbox_denied");
-                if (in_bounds(c, a[0], a[1], false) && a[1] == 1 && *ptr(a[0]) == '.') {
-                    std::error_code rc;
-                    const std::filesystem::path root = P.fs_sandbox_root.empty() ? std::filesystem::path() : std::filesystem::canonical(P.fs_sandbox_root, rc);
-                    if (root.empty() || rc || !std::filesystem::is_directory(root, rc) || rc) return fail(c, "cap.sandbox_denied");
-                    path = root;
-                } else {
-                    path = path_arg(a[0], a[1]);
-                }
+                auto path = path_arg(a[0], a[1]);
                 if (!path) return fail(c, path.error());
-                std::error_code ec;
-                std::vector<std::string> names;
-                for (auto it = std::filesystem::directory_iterator(*path, ec); !ec && it != std::filesystem::directory_iterator(); it.increment(ec)) {
-                    const std::u8string u = it->path().filename().u8string();
-                    names.emplace_back(reinterpret_cast<const char*>(u.data()), u.size());
-                }
-                if (ec) return fail(c, "cap.io_error");
-                std::sort(names.begin(), names.end());
+                auto names = path->list();
+                if (!names) return fail(c, names.error());
+                std::sort(names->begin(), names->end());
                 std::string out;
-                for (const std::string& n : names) out += n + '\n';
+                for (const std::string& n : *names) out += n + '\n';
                 if (out.size() > a[3]) return fail(c, "cap.buffer_bounds");
                 if (!bytes_ok(out.size())) return fail(c, "cap.quota_exceeded");
                 if (!out.empty()) std::memcpy(ptr(a[2]), out.data(), out.size());
@@ -1116,59 +1062,60 @@ inline uint64_t dispatch44(CapContext& c, uint32_t op_id, const std::array<uint6
                 return out.size();
             }
             // ---- handle-based dynamic arenas --------------------------------------------------------------------------
-            case kOpArenaCreate: {  // (init_bytes, max_bytes) -> handle 1..64
+            // max_alloc_bytes is charged with what an arena really commits: whole pages
+            case kOpArenaCreate: {  // (init_bytes, max_bytes) -> handle
                 const uint64_t init = a[0], max = a[1];
                 if (init == 0 || init > max || max > kArenaMaxBytes) return fail(c, "cap.alloc_args");
                 CapResources& R = res();
-                if (init > P.max_alloc_bytes || R.alloc_bytes > P.max_alloc_bytes - init) return fail(c, "cap.quota_exceeded");
+                const uint64_t page = CapResources::page_bytes(), commit = CapResources::round_to_pages(init);
+                if (commit > P.max_alloc_bytes || R.alloc_bytes > P.max_alloc_bytes - commit) return fail(c, "cap.quota_exceeded");
                 size_t slot = kCapHandleSlots;
                 for (size_t i = 0; i < kCapHandleSlots && slot == kCapHandleSlots; ++i) {
                     if (!R.arenas[i].base) slot = i;
                 }
                 if (slot == kCapHandleSlots) return fail(c, "cap.handles_exhausted");
-                const uint64_t reserve = ((max + 4095) & ~uint64_t(4095)) + 4096;  // + one inaccessible guard page
-                const uint64_t commit = (init + 4095) & ~uint64_t(4095);
+                const uint64_t reserve = CapResources::round_to_pages(max) + 2 * page;  // an inaccessible guard page on either side
 #ifdef _WIN32
-                auto* base = static_cast<uint8_t*>(VirtualAlloc(nullptr, size_t(reserve), MEM_RESERVE, PAGE_NOACCESS));
-                if (!base) return fail(c, "cap.out_of_memory");
+                void* m = VirtualAlloc(nullptr, size_t(reserve), MEM_RESERVE, PAGE_NOACCESS);
+                if (!m) return fail(c, "cap.out_of_memory");
+                auto* base = static_cast<uint8_t*>(m) + page;
                 if (!VirtualAlloc(base, size_t(commit), MEM_COMMIT, PAGE_READWRITE)) {
-                    VirtualFree(base, 0, MEM_RELEASE);
+                    VirtualFree(m, 0, MEM_RELEASE);
                     return fail(c, "cap.out_of_memory");
                 }
 #else
                 void* m = ::mmap(nullptr, size_t(reserve), PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
                 if (m == MAP_FAILED) return fail(c, "cap.out_of_memory");
-                auto* base = static_cast<uint8_t*>(m);
+                auto* base = static_cast<uint8_t*>(m) + page;
                 if (::mprotect(base, size_t(commit), PROT_READ | PROT_WRITE) != 0) {
-                    ::munmap(base, size_t(reserve));
+                    ::munmap(m, size_t(reserve));
                     return fail(c, "cap.out_of_memory");
                 }
 #endif
-                R.arenas[slot] = CapResources::Arena{base, init, max, commit, reserve};
-                R.alloc_bytes += init;
-                return slot + 1;
+                R.arenas[slot] = CapResources::Arena{base, init, max, commit, reserve, R.arenas[slot].gen};
+                R.alloc_bytes += commit;
+                return cap_handle(R.arenas[slot].gen, slot + 1);
             }
             case kOpArenaGrow: {  // (handle, new_bytes) -> current bytes (monotone, zero-filled)
                 CapResources::Arena* r = arena(a[0]);
                 if (!r) return fail(c, "cap.bad_handle");
                 if (a[1] <= r->cur) return r->cur;
                 if (a[1] > r->max) return fail(c, "cap.alloc_args");
-                const uint64_t more = a[1] - r->cur;
+                const uint64_t commit = CapResources::round_to_pages(a[1]), more = commit - r->committed;
                 if (more > P.max_alloc_bytes || c.res->alloc_bytes > P.max_alloc_bytes - more) return fail(c, "cap.quota_exceeded");
-                const uint64_t commit = (a[1] + 4095) & ~uint64_t(4095);
                 if (commit > r->committed) {
 #ifdef _WIN32
-                    if (!VirtualAlloc(r->base + r->committed, size_t(commit - r->committed), MEM_COMMIT, PAGE_READWRITE)) {
+                    if (!VirtualAlloc(r->base + r->committed, size_t(more), MEM_COMMIT, PAGE_READWRITE)) {
                         return fail(c, "cap.out_of_memory");
                     }
 #else
-                    if (::mprotect(r->base + r->committed, size_t(commit - r->committed), PROT_READ | PROT_WRITE) != 0) {
+                    if (::mprotect(r->base + r->committed, size_t(more), PROT_READ | PROT_WRITE) != 0) {
                         return fail(c, "cap.out_of_memory");
                     }
 #endif
                     r->committed = commit;
+                    c.res->alloc_bytes += more;
                 }
-                c.res->alloc_bytes += more;
                 r->cur = a[1];
                 return r->cur;
             }
@@ -1192,7 +1139,7 @@ inline uint64_t dispatch44(CapContext& c, uint32_t op_id, const std::array<uint6
             case kOpArenaFree: {
                 CapResources::Arena* r = arena(a[0]);
                 if (!r) return fail(c, "cap.bad_handle");
-                c.res->alloc_bytes -= r->cur;
+                c.res->alloc_bytes -= r->committed;
                 CapResources::free_arena(*r);
                 return 0;
             }
@@ -1203,8 +1150,14 @@ inline uint64_t dispatch44(CapContext& c, uint32_t op_id, const std::array<uint6
                 const bool tcp = op_id == kOpNetTcpListen;
                 const CapResources::OsSock s = new_sock(tcp ? SOCK_STREAM : SOCK_DGRAM);
                 if (s == CapResources::kNoSock) return fail(c, "cap.io_error");
-#ifndef _WIN32
                 const int one = 1;
+#ifdef _WIN32
+                // Without it another process may bind the same port with SO_REUSEADDR and take over the connections.
+                if (::setsockopt(s, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&one), sizeof(one)) != 0) {
+                    CapResources::close_sock(s);
+                    return fail(c, "cap.io_error");
+                }
+#else
                 if (tcp) ::setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
 #endif
                 const sockaddr_in sa = sockaddr_of(a[0], a[1]);
@@ -1226,28 +1179,23 @@ inline uint64_t dispatch44(CapContext& c, uint32_t op_id, const std::array<uint6
             case kOpNetTcpAccept: {  // (listen, timeout_ms) -> handle | 0 on timeout
                 CapResources::Sock* k = sock(a[0], 1);
                 if (!k) return fail(c, "cap.bad_handle");
-                // Phase 4.4.5: a non-blocking accept after the watchdog-monitored wait (a connection reset between poll and
-                // accept waits again instead of blocking); EINTR / EAGAIN retry while the timeout lasts
-                const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(std::min(a[1], kNetTimeoutMaxMs));
+                const Deadline until = deadline_in(a[1]);
                 CapResources::OsSock s = CapResources::kNoSock;
-                for (;;) {
-                    const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(until - std::chrono::steady_clock::now()).count();
-                    const int w = wait_sock(k->s, POLLIN, uint64_t(std::max<int64_t>(left, 0)));
+                while (s == CapResources::kNoSock) {
+                    const int w = wait_sock(k->s, POLLIN, until);
                     if (w < 0) return wait_fail(w);
                     if (w == 0) return 0;
-                    set_nonblocking(k->s, true);
-                    s = ::accept(k->s, nullptr, nullptr);
 #ifdef _WIN32
-                    const bool again = s == CapResources::kNoSock && (WSAGetLastError() == WSAEWOULDBLOCK || WSAGetLastError() == WSAECONNRESET);
+                    s = ::accept(k->s, nullptr, nullptr);
 #else
-                    const bool again = s == CapResources::kNoSock && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK || errno == ECONNABORTED);
+                    s = ::accept4(k->s, nullptr, nullptr, SOCK_CLOEXEC);
 #endif
-                    set_nonblocking(k->s, false);
-                    if (s != CapResources::kNoSock) break;
-                    if (!again) return fail(c, "cap.io_error");
-                    if (left <= 0) return 0;
+                    if (s == CapResources::kNoSock && (w == 2 || !transient())) return fail(c, "cap.io_error");
                 }
-                set_nonblocking(s, false);  // Windows: an accepted socket inherits the listener's non-blocking mode
+                if (!set_nonblocking(s)) {
+                    CapResources::close_sock(s);
+                    return fail(c, "cap.io_error");
+                }
                 const uint64_t h = put_sock(s, 2);
                 return h ? h : fail(c, "cap.handles_exhausted");
             }
@@ -1256,15 +1204,10 @@ inline uint64_t dispatch44(CapContext& c, uint32_t op_id, const std::array<uint6
                 const CapResources::OsSock s = new_sock(SOCK_STREAM);
                 if (s == CapResources::kNoSock) return fail(c, "cap.io_error");
                 const sockaddr_in sa = sockaddr_of(a[0], a[1]);
-#ifdef _WIN32
-                u_long nb = 1;
-                ioctlsocket(s, FIONBIO, &nb);
                 const int cr = ::connect(s, reinterpret_cast<const sockaddr*>(&sa), sizeof(sa));
+#ifdef _WIN32
                 const bool pending = cr != 0 && WSAGetLastError() == WSAEWOULDBLOCK;
 #else
-                const int fl = ::fcntl(s, F_GETFL, 0);
-                ::fcntl(s, F_SETFL, fl | O_NONBLOCK);
-                const int cr = ::connect(s, reinterpret_cast<const sockaddr*>(&sa), sizeof(sa));
                 const bool pending = cr != 0 && errno == EINPROGRESS;
 #endif
                 if (cr != 0 && !pending) {
@@ -1274,18 +1217,13 @@ inline uint64_t dispatch44(CapContext& c, uint32_t op_id, const std::array<uint6
                 if (pending) {
                     int err = 0;
                     SockLen n = sizeof(err);
-                    const int w = wait_sock(s, POLLOUT, a[2]);
-                    if (w != 1 || ::getsockopt(s, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&err), &n) != 0 || err != 0) {
+                    const int w = wait_sock(s, POLLOUT, deadline_in(a[2]));
+                    // a refused connection shows as POLLERR | POLLHUP; SO_ERROR decides
+                    if (w < 1 || ::getsockopt(s, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&err), &n) != 0 || err != 0) {
                         CapResources::close_sock(s);
                         return wait_fail(w == -2 ? -2 : -1);
                     }
                 }
-#ifdef _WIN32
-                nb = 0;
-                ioctlsocket(s, FIONBIO, &nb);
-#else
-                ::fcntl(s, F_SETFL, fl);
-#endif
                 const uint64_t h = put_sock(s, 2);
                 return h ? h : fail(c, "cap.handles_exhausted");
             }
@@ -1294,29 +1232,28 @@ inline uint64_t dispatch44(CapContext& c, uint32_t op_id, const std::array<uint6
                 CapResources::Sock* k = sock(a[0], 2);
                 if (!k) return fail(c, "cap.bad_handle");
                 if (!bytes_ok(a[2])) return fail(c, "cap.quota_exceeded");
-                // Phase 4.4.5: each chunk waits (watchdog-monitored, at most 60 s) for buffer space, then a non-blocking
-                // send; a short write continues, EINTR / EAGAIN wait again
+                // At most 60 s for the whole buffer. What was sent is charged however the operation ends.
+                const Deadline until = deadline_in(kNetTimeoutMaxMs);
                 uint64_t done = 0;
+                int w = 1;
                 while (done < a[2]) {
-                    const int w = wait_sock(k->s, POLLOUT, kNetTimeoutMaxMs);
-                    if (w < 0) return wait_fail(w);
-                    if (w == 0) return fail(c, "cap.io_error");
+                    w = wait_sock(k->s, POLLOUT, until);
+                    if (w < 1) break;
                     const int chunk = int(std::min<uint64_t>(a[2] - done, 1u << 20));
 #ifdef _WIN32
-                    set_nonblocking(k->s, true);
                     const int r = ::send(k->s, reinterpret_cast<const char*>(ptr(a[1]) + done), chunk, 0);
-                    const bool again = r < 0 && WSAGetLastError() == WSAEWOULDBLOCK;
-                    set_nonblocking(k->s, false);
 #else
-                    const ssize_t r = ::send(k->s, ptr(a[1]) + done, size_t(chunk), MSG_NOSIGNAL | MSG_DONTWAIT);
-                    const bool again = r < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK);
+                    const ssize_t r = ::send(k->s, ptr(a[1]) + done, size_t(chunk), MSG_NOSIGNAL);
 #endif
-                    if (again) continue;
-                    if (r <= 0) return fail(c, "cap.io_error");
+                    if (r < 0 && w == 1 && would_block()) continue;
+                    if (r <= 0) {
+                        w = -1;
+                        break;
+                    }
                     done += uint64_t(r);
                 }
-                c.telemetry.io_bytes += a[2];
-                return a[2];
+                c.telemetry.io_bytes += done;
+                return done == a[2] ? done : wait_fail(w);
             }
             case kOpNetRecv: {  // (sock, out, out_cap, timeout_ms) -> bytes | 0 EOF | UINT64_MAX - 1 timeout
                 if (!in_bounds(c, a[1], a[2], true)) return fail(c, "cap.buffer_bounds");
@@ -1324,20 +1261,22 @@ inline uint64_t dispatch44(CapContext& c, uint32_t op_id, const std::array<uint6
                 if (!k) return fail(c, "cap.bad_handle");
                 if (!bytes_ok(a[2])) return fail(c, "cap.quota_exceeded");
                 if (a[2] == 0) return 0;
-                const int w = wait_sock(k->s, POLLIN, a[3]);
-                if (w < 0) return wait_fail(w);
-                if (w == 0) return kNetTimeout;
+                const Deadline until = deadline_in(a[3]);
                 const int cap = int(std::min<uint64_t>(a[2], 1u << 20));
+                for (;;) {
+                    const int w = wait_sock(k->s, POLLIN, until);
+                    if (w < 0) return wait_fail(w);
+                    if (w == 0) return kNetTimeout;
 #ifdef _WIN32
-                const int r = ::recv(k->s, reinterpret_cast<char*>(ptr(a[1])), cap, 0);
+                    const int r = ::recv(k->s, reinterpret_cast<char*>(ptr(a[1])), cap, 0);
 #else
-                ssize_t r;
-                do r = ::recv(k->s, ptr(a[1]), size_t(cap), 0);
-                while (r < 0 && errno == EINTR);
+                    const ssize_t r = ::recv(k->s, ptr(a[1]), size_t(cap), 0);
 #endif
-                if (r < 0) return fail(c, "cap.io_error");
-                c.telemetry.io_bytes += uint64_t(r);
-                return uint64_t(r);
+                    if (r < 0 && w == 1 && would_block()) continue;
+                    if (r < 0) return fail(c, "cap.io_error");
+                    c.telemetry.io_bytes += uint64_t(r);
+                    return uint64_t(r);
+                }
             }
             case kOpNetClose: {
                 CapResources::Sock* k = sock(a[0], 0);
@@ -1354,52 +1293,75 @@ inline uint64_t dispatch44(CapContext& c, uint32_t op_id, const std::array<uint6
                 if (a[4] > 65507) return fail(c, "cap.io_error");
                 if (!bytes_ok(a[4])) return fail(c, "cap.quota_exceeded");
                 const sockaddr_in sa = sockaddr_of(a[1], a[2]);
+                const Deadline until = deadline_in(kNetTimeoutMaxMs);
+                for (;;) {
+                    const int w = wait_sock(k->s, POLLOUT, until);
+                    if (w < 1) return wait_fail(w);
 #ifdef _WIN32
-                const int r = ::sendto(k->s, reinterpret_cast<const char*>(ptr(a[3])), int(a[4]), 0, reinterpret_cast<const sockaddr*>(&sa), sizeof(sa));
+                    const int r = ::sendto(k->s, reinterpret_cast<const char*>(ptr(a[3])), int(a[4]), 0, reinterpret_cast<const sockaddr*>(&sa), sizeof(sa));
 #else
-                const ssize_t r = ::sendto(k->s, ptr(a[3]), size_t(a[4]), 0, reinterpret_cast<const sockaddr*>(&sa), sizeof(sa));
+                    const ssize_t r = ::sendto(k->s, ptr(a[3]), size_t(a[4]), 0, reinterpret_cast<const sockaddr*>(&sa), sizeof(sa));
 #endif
-                if (r < 0 || uint64_t(r) != a[4]) return fail(c, "cap.io_error");
-                c.telemetry.io_bytes += a[4];
-                return a[4];
+                    if (r < 0 && transient()) continue;  // the attempt consumed it; the deadline bounds the loop
+                    if (r < 0 || uint64_t(r) != a[4]) return fail(c, "cap.io_error");
+                    c.telemetry.io_bytes += a[4];
+                    return a[4];
+                }
             }
             case kOpNetUdpRecvFrom: {  // (sock, out, out_cap, peer: u64[2], timeout_ms) -> bytes | UINT64_MAX - 1 timeout
                 if (!in_bounds(c, a[1], a[2], true) || !in_bounds(c, a[3], 16, true)) return fail(c, "cap.buffer_bounds");
                 CapResources::Sock* k = sock(a[0], 3);
                 if (!k) return fail(c, "cap.bad_handle");
                 if (!bytes_ok(a[2])) return fail(c, "cap.quota_exceeded");
-                const int w = wait_sock(k->s, POLLIN, a[4]);
-                if (w < 0) return wait_fail(w);
-                if (w == 0) return kNetTimeout;
-                sockaddr_in sa{};
-                SockLen n = sizeof(sa);
+                const Deadline until = deadline_in(a[4]);
                 const int cap = int(std::min<uint64_t>(a[2], 65535));
+                for (;;) {
+                    const int w = wait_sock(k->s, POLLIN, until);
+                    if (w < 0) return wait_fail(w);
+                    if (w == 0) return kNetTimeout;
+                    sockaddr_in sa{};
+                    SockLen n = sizeof(sa);
 #ifdef _WIN32
-                const int r = ::recvfrom(k->s, reinterpret_cast<char*>(ptr(a[1])), cap, 0, reinterpret_cast<sockaddr*>(&sa), &n);
+                    const int r = ::recvfrom(k->s, reinterpret_cast<char*>(ptr(a[1])), cap, 0, reinterpret_cast<sockaddr*>(&sa), &n);
 #else
-                const ssize_t r = ::recvfrom(k->s, ptr(a[1]), size_t(cap), 0, reinterpret_cast<sockaddr*>(&sa), &n);
+                    const ssize_t r = ::recvfrom(k->s, ptr(a[1]), size_t(cap), 0, reinterpret_cast<sockaddr*>(&sa), &n);
 #endif
-                if (r < 0) return fail(c, "cap.io_error");
-                const uint64_t peer[2] = {uint64_t(ntohl(sa.sin_addr.s_addr)), uint64_t(ntohs(sa.sin_port))};
-                std::memcpy(ptr(a[3]), peer, 16);
-                c.telemetry.io_bytes += uint64_t(r);
-                return uint64_t(r);
+                    if (r < 0 && transient()) continue;
+                    if (r < 0) return fail(c, "cap.io_error");
+                    const uint64_t peer[2] = {uint64_t(ntohl(sa.sin_addr.s_addr)), uint64_t(ntohs(sa.sin_port))};
+                    std::memcpy(ptr(a[3]), peer, 16);
+                    c.telemetry.io_bytes += uint64_t(r);
+                    return uint64_t(r);
+                }
             }
             // ---- sealed outbound C-FFI ------------------------------------------------------------------------------------
             case kOpFfiCall: {  // (slot, a0, a1, a2, a3) -> the C function's u64 result
                 if (a[0] >= kFfiSlots || P.ffi_table[size_t(a[0])].fn == nullptr) return fail(c, "cap.ffi_denied");
                 const FfiSlot& f = P.ffi_table[size_t(a[0])];
+                std::array<uint64_t, 4> v{a[1], a[2], a[3], a[4]}, len{};
+                uint64_t total = 0;
                 for (size_t i = 0; i < 4; ++i) {
                     const FfiArgPolicy& q = f.args[i];
                     if (q.kind == FfiArgKind::Scalar) continue;
-                    if (q.len_idx >= 4 || q.len_idx == i || f.args[q.len_idx].kind != FfiArgKind::Scalar) return fail(c, "cap.ffi_denied");
-                    if (!in_bounds(c, a[1 + i], a[1 + q.len_idx], q.kind == FfiArgKind::WriteBuf)) return fail(c, "cap.buffer_bounds");
+                    if (q.len_idx >= 4 || q.len_idx == i || f.args[q.len_idx].kind != FfiArgKind::Scalar || !std::has_single_bit(q.align)) {
+                        return fail(c, "cap.ffi_denied");
+                    }
+                    len[i] = a[1 + q.len_idx];
+                    if (!in_bounds(c, v[i], len[i], q.kind == FfiArgKind::WriteBuf)) return fail(c, "cap.buffer_bounds");
+                    // Phase 4.4.5: a zero-length buffer is checked against nothing, so its raw pointer is never forwarded
+                    if (len[i] == 0) v[i] = 0;
+                    if (v[i] % q.align != 0) return fail(c, "cap.ffi_align");
+                    if (!bytes_ok(len[i]) || !bytes_ok(total + len[i])) return fail(c, "cap.quota_exceeded");
+                    total += len[i];
                 }
-                // Phase 4.4.5: a zero-length buffer is checked against nothing, so its raw pointer is never forwarded
-                std::array<uint64_t, 4> v{a[1], a[2], a[3], a[4]};
-                for (size_t i = 0; i < 4; ++i) {
-                    if (f.args[i].kind != FfiArgKind::Scalar && a[1 + f.args[i].len_idx] == 0) v[i] = 0;
+                for (size_t i = 0; i < 4; ++i) {  // a C function may assume that what it writes is not its input
+                    if (f.args[i].kind != FfiArgKind::WriteBuf || len[i] == 0) continue;
+                    for (size_t j = 0; j < 4; ++j) {
+                        if (j != i && len[j] != 0 && v[i] < v[j] + len[j] && v[j] < v[i] + len[i]) return fail(c, "cap.ffi_alias");
+                    }
                 }
+                c.telemetry.io_bytes += total;
+                const FfiScope closed;
                 return f.fn(v[0], v[1], v[2], v[3]);
             }
             default: return fail(c, "cap.permission_denied");

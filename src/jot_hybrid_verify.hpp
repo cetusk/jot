@@ -295,48 +295,22 @@ inline bool hybrid_report_intact(const HybridVerifyReport& r) { return r.report_
 
 namespace mint_detail {
 
-// 256-bit key drawn once per process: std::random_device (MSVC: rand_s / RtlGenRandom), mixed
-// with the TSC, the steady clock and stack / heap / code addresses (ASLR) through SHA-256.
+// 256-bit key drawn once per process from the operating system's CSPRNG.
 inline const Digest& process_key() {
-    static const Digest key = [] {
-        Sha256 h;
-        h.update("JOT-MINT-KEY/1");
-        std::random_device rd;
-        for (int i = 0; i < 16; ++i) h.update_u32(rd());
-        int stack_probe = 0;
-        const auto heap_probe = std::make_unique<int>(0);
-        h.update_u64(uint64_t(std::chrono::steady_clock::now().time_since_epoch().count()));
-        h.update_u64(uint64_t(std::chrono::system_clock::now().time_since_epoch().count()));
-        h.update_u64(uint64_t(reinterpret_cast<uintptr_t>(&stack_probe)));
-        h.update_u64(uint64_t(reinterpret_cast<uintptr_t>(heap_probe.get())));
-        h.update_u64(uint64_t(reinterpret_cast<uintptr_t>(&process_key)));
-        return h.finish();
-    }();
+    static const Digest key = random_key();
     return key;
 }
 
 // HMAC-SHA256(process_key, "JOT-MINT/1" || ir || code || cert || report_digest || verified).
 inline Digest mint_mac(const Digest& ir, const Digest& code, const Digest& cert, const Digest& report, bool verified) {
-    std::array<uint8_t, 64> ipad{}, opad{};
-    const Digest& k = process_key();
-    for (size_t i = 0; i < 64; ++i) {
-        const uint8_t b = i < k.size() ? k[i] : 0;
-        ipad[i] = uint8_t(b ^ 0x36);
-        opad[i] = uint8_t(b ^ 0x5c);
-    }
-    Sha256 inner;
-    inner.update(ipad);
-    inner.update("JOT-MINT/1");
-    inner.update(ir);
-    inner.update(code);
-    inner.update(cert);
-    inner.update(report);
-    inner.update_u8(verified ? 1 : 0);
-    const Digest d = inner.finish();
-    Sha256 outer;
-    outer.update(opad);
-    outer.update(d);
-    return outer.finish();
+    return hmac_sha256(process_key(), [&](Sha256& h) {
+        h.update("JOT-MINT/1");
+        h.update(ir);
+        h.update(code);
+        h.update(cert);
+        h.update(report);
+        h.update_u8(verified ? 1 : 0);
+    });
 }
 
 }  // namespace mint_detail
@@ -350,10 +324,7 @@ inline void mint_hybrid_report(HybridVerifyReport& r) { r.mint_mac = hybrid_repo
 // True iff this process minted the report: intact AND its fields were never edited and rehashed.
 inline bool hybrid_report_minted(const HybridVerifyReport& r) {
     if (!hybrid_report_intact(r)) return false;
-    const Digest want = hybrid_report_mac(r);
-    uint8_t diff = 0;
-    for (size_t i = 0; i < want.size(); ++i) diff = uint8_t(diff | (want[i] ^ r.mint_mac[i]));
-    return diff == 0;
+    return ct_memeq(hybrid_report_mac(r), r.mint_mac);
 }
 
 namespace hv {
@@ -11875,18 +11846,22 @@ private:
     size_t stdin_pos_ = 0;
     std::vector<std::string> args_;
     std::map<std::string, std::vector<uint8_t>> written_;
-    // ---- Phase 4.4 model state: 64-slot fd / arena / socket tables (handles 1..64), removed paths ----
+    // ---- Phase 4.4 model state: 64-slot fd / arena / socket tables, removed paths ----
     struct ModelFd {
         bool used = false;
         std::string path;
         uint64_t pos = 0;
         uint64_t flags = 0;
+        uint64_t gen = 1;
     };
     struct ModelArena {
         bool used = false;
         std::vector<uint8_t> bytes;
         uint64_t max = 0;
+        uint64_t gen = 1;
+        uint64_t charged() const { return pages(bytes.size()); }
     };
+    static uint64_t pages(uint64_t n) { return (n + 4095) & ~uint64_t(4095); }  // arenas are charged by committed pages
     // The model network is one loopback host: a listener queues the server ends of connect()s until accept(); a stream
     // end appends what it sends to its peer's inbox; a UDP socket queues the datagrams sent to its port.
     struct ModelStream {
@@ -11922,15 +11897,6 @@ private:
         return !write || b.writable;
     }
     bool bytes_ok(uint64_t len) const { return len <= max_bytes && io_bytes <= max_bytes - len; }
-    static bool device_name(std::string_view comp) {
-        std::string stem(comp.substr(0, comp.find('.')));
-        for (char& ch : stem) {
-            if (ch >= 'a' && ch <= 'z') ch = char(ch - 'a' + 'A');
-        }
-        while (!stem.empty() && stem.back() == ' ') stem.pop_back();
-        if (stem == "CON" || stem == "PRN" || stem == "AUX" || stem == "NUL") return true;
-        return stem.size() == 4 && (stem.starts_with("COM") || stem.starts_with("LPT")) && stem[3] >= '1' && stem[3] <= '9';
-    }
     // The textual part of resolve_sandbox_path (a model sandbox has no symlinks): "" when admitted.
     static std::string path_denied(std::string_view p) {
         if (p.empty()) return "empty path";
@@ -11943,7 +11909,7 @@ private:
             if (nx == std::string_view::npos) nx = p.size();
             const std::string_view comp = p.substr(pos, nx - pos);
             if (comp == "..") return "'..' component";
-            if (!comp.empty() && device_name(comp)) return "reserved device name";
+            if (reserved_device_name(comp)) return "reserved device name";
             if (!comp.empty() && comp != ".") ++named;
             pos = nx + 1;
         }
@@ -11984,9 +11950,14 @@ private:
             out = text(k, n);
             return path_denied(out).empty();
         };
-        auto fd = [&](uint64_t h) -> ModelFd* { return h >= 1 && h <= 64 && fds_[size_t(h - 1)].used ? &fds_[size_t(h - 1)] : nullptr; };
+        auto live = [](auto& table, uint64_t h) {
+            const uint64_t slot = cap_handle_slot(h);
+            auto* x = slot >= 1 && slot <= 64 ? &table[size_t(slot - 1)] : nullptr;
+            return x && x->used && h == cap_handle(x->gen, slot) ? x : nullptr;
+        };
+        auto fd = [&](uint64_t h) -> ModelFd* { return live(fds_, h); };
         auto arena = [&](uint64_t h) -> ModelArena* {
-            return h >= 1 && h <= 64 && arenas_[size_t(h - 1)].used ? &arenas_[size_t(h - 1)] : nullptr;
+            return live(arenas_, h);
         };
         auto sock = [&](uint64_t h) { return h >= 1 && h <= 64 ? socks_[size_t(h - 1)].kind : uint8_t(0); };
         auto free_sock = [&]() -> size_t {
@@ -12037,8 +12008,8 @@ private:
                 if (!f || (fl & 8)) written_[path] = {};
                 else if (!written_.count(path)) written_[path] = *f;
                 removed_.erase(path);
-                fds_[slot] = ModelFd{true, path, 0, fl};
-                return slot + 1;
+                fds_[slot] = ModelFd{true, path, 0, fl, fds_[slot].gen};
+                return cap_handle(fds_[slot].gen, slot + 1);
             }
             case kOpFsFdRead: {
                 if (!in_bounds(b[1], w[2], true)) return fail("cap.buffer_bounds");
@@ -12080,7 +12051,7 @@ private:
             case kOpFsClose: {
                 ModelFd* d = fd(w[0]);
                 if (!d) return fail("cap.bad_handle");
-                *d = ModelFd{};
+                *d = ModelFd{false, {}, 0, 0, d->gen + 1};
                 return 0;
             }
             case kOpFsStat: {
@@ -12112,24 +12083,25 @@ private:
             }
             case kOpArenaCreate: {
                 if (w[0] == 0 || w[0] > w[1] || w[1] > (uint64_t(1) << 32)) return fail("cap.alloc_args");
-                if (w[0] > (uint64_t(16) << 20) - arena_bytes_) return fail("cap.quota_exceeded");
+                if (w[0] > (uint64_t(16) << 20) || pages(w[0]) > (uint64_t(16) << 20) - arena_bytes_) return fail("cap.quota_exceeded");
                 size_t slot = 64;
                 for (size_t i = 0; i < 64 && slot == 64; ++i) {
                     if (!arenas_[i].used) slot = i;
                 }
                 if (slot == 64) return fail("cap.handles_exhausted");
-                arenas_[slot] = ModelArena{true, std::vector<uint8_t>(size_t(w[0]), 0), w[1]};
-                arena_bytes_ += w[0];
-                return slot + 1;
+                arenas_[slot] = ModelArena{true, std::vector<uint8_t>(size_t(w[0]), 0), w[1], arenas_[slot].gen};
+                arena_bytes_ += arenas_[slot].charged();
+                return cap_handle(arenas_[slot].gen, slot + 1);
             }
             case kOpArenaGrow: {
                 ModelArena* a = arena(w[0]);
                 if (!a) return fail("cap.bad_handle");
                 const uint64_t cur = a->bytes.size();
                 if (w[1] <= cur) return cur;
-                if (w[1] > a->max || w[1] - cur > (uint64_t(16) << 20) - arena_bytes_) return fail("cap.quota_exceeded");
+                const uint64_t held = a->charged();
+                if (w[1] > a->max || w[1] > (uint64_t(16) << 20) || pages(w[1]) - held > (uint64_t(16) << 20) - arena_bytes_) return fail("cap.quota_exceeded");
                 a->bytes.resize(size_t(w[1]), 0);
-                arena_bytes_ += w[1] - cur;
+                arena_bytes_ += a->charged() - held;
                 return w[1];
             }
             case kOpArenaLen: {
@@ -12153,8 +12125,8 @@ private:
             case kOpArenaFree: {
                 ModelArena* a = arena(w[0]);
                 if (!a) return fail("cap.bad_handle");
-                arena_bytes_ -= a->bytes.size();
-                *a = ModelArena{};
+                arena_bytes_ -= a->charged();
+                *a = ModelArena{false, {}, 0, a->gen + 1};
                 return 0;
             }
             case kOpNetTcpListen:
@@ -17250,12 +17222,17 @@ private:
         // (max_steps, a constant or u64 parameter) is decremented on every back edge and exits at 0 (the IR semantics
         // include the same budget), so no ranking function is needed.
         const bool search = search_contract();
+        // Phase 4.6B: the budget ends a loop like any other exit, with wave.cond never evaluated on the final iter values.
+        // !wave.cond is therefore known afterwards only where max_steps iterations are provably enough to bring the rank to 0.
+        bool decreases = false, halves = false;
         if (has_rank && !search) {
             const auto [ia, ib] = *ab;
             const bv::BV rank = S.sub(v_entry[ib], v_entry[ia]);
             const bv::BV next = S.sub(y[ib].b, y[ia].b);
             const bool order = std::ranges::any_of(cands, [&](const Cand& c) { return !c.vs_init && c.i == ia && c.j == ib; });
-            has_rank = order && holds(S.ult(next, rank)) && holds(S.ule(next, S.lshr(rank, 1)));
+            decreases = order && holds(S.ult(next, rank));
+            halves = decreases && holds(S.ule(next, S.lshr(rank, 1)));
+            has_rank = halves;
         }
         if (!has_rank && !search) {
             leave(mark);
@@ -17277,6 +17254,7 @@ private:
             oblige(S.ule(next, S.lshr(rank, 1)), where + ": rank at least halves per iteration");
             leave(mark);
             ++ranked;
+            decreases = halves = has_order;
             // budget: rank0 >> max_steps == 0 (each iteration halves the rank, so the loop exits through wave.cond)
             const bv::BV rank0 = S.sub(init[ib], init[ia]);
             if (max_steps == 0 && search) {
@@ -17291,7 +17269,13 @@ private:
                 ++budgets;
             }
         }
-        // after the loop: the invariants on the results and the exit condition a >= b
+        bool exits_by_cond = false;
+        if (decreases) {
+            const bv::BV rank0 = S.sub(init[ab->second], init[ab->first]);
+            exits_by_cond = (halves && (max_steps >= 64 || (max_steps != 0 && holds(S.eq(S.lshr(rank0, size_t(max_steps)), c64(0)))))) ||
+                            holds(within_budget(s, F, rank0));
+        }
+        // after the loop: the invariants on the results and, if it can only leave through wave.cond, a >= b
         for (size_t k = 0; k < ch.results.size(); ++k) {
             const std::string t = k < n ? ty(F, ch.iters[k].second) : std::string{};
             F.env[ch.results[k].first] = typed_fresh(ch.results[k].first, t);
@@ -17300,8 +17284,27 @@ private:
             std::vector<bv::BV> rv(n);
             for (size_t k = 0; k < n; ++k) rv[k] = F.env[ch.results[k].first].b;
             for (const Cand& c : cands) path_.push_back(lit_of(c, rv));
-            if (ab) path_.push_back(S.uge(rv[ab->first], rv[ab->second]));
+            if (exits_by_cond) {
+                const bv::BV &a = rv[ab->first], &b = rv[ab->second];
+                path_.push_back(is_signed_t(ty(F, ch.iters[ab->first].second)) ? S.sle(b, a) : S.uge(a, b));
+            }
         }
+    }
+    // steps <= the loop's max_steps (K | P | P + K | P * K, saturating like the hardware counter); false if it is not one of these.
+    bv::ALit within_budget(const Stmt& loop, Frame& F, const bv::BV& steps) {
+        const auto t = loop.body.empty() ? std::nullopt : parse_call(loop.body.front().head);
+        if (!t || t->args.size() != 1 || !trim(t->args[0]).starts_with("max_steps = ")) return bv::kFalse;
+        const std::string_view e = trim(trim(t->args[0]).substr(12));
+        if (const auto k = parse_lit(e)) return S.ule(steps, c64(*k));
+        const size_t at = e.find_first_of("+*");
+        const SymV p = val(F, trim(e.substr(0, at)));
+        if (p.k != SymV::Bv) return bv::kFalse;
+        if (at == std::string_view::npos) return S.ule(steps, p.b);
+        const auto k = parse_lit(trim(e.substr(at + 1)));
+        if (!k) return bv::kFalse;
+        const bool sum = e[at] == '+';
+        const bv::ALit saturates = sum ? S.ugt(p.b, c64(UINT64_MAX - *k)) : *k != 0 ? S.ugt(p.b, c64(UINT64_MAX / *k)) : bv::kFalse;
+        return S.g.or_(saturates, S.ule(steps, sum ? S.add(p.b, c64(*k)) : S.mul_const(p.b, *k)));
     }
 
     // Phase 2.4: cap.<op>(...). Every (buffer, length) pair handed to the host lies inside the buffer's region, proven
