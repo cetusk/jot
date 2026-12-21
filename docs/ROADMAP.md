@@ -127,10 +127,22 @@ C++23 製 Stage 0 処理系から脱却し、**`jot` 自身で書かれた独立
   - 常駐マルチコア並列プール（`cap.parallel_for`：独立 `pe-exe` 82.6→**0.75 µs/回 [~110×]**、`jot run` 97.5→**3.0–12.9 µs/回**、`kernel32.dll` 最小 IAT＋Linux raw `futex`、Stage 0/1 `DISPATCH_EXT_*` バイト一致）
   - 純粋 `.jots` リアルタイム基盤：`lib/ecs.jots`（世代付きハンドル SoA ECS）・`lib/spatial.jots`（決定的 O(N) 3D Uniform Grid CSR）・`kernels/ecs_physics_step_f32.jots`（x86-64 0 YMM スピル／Stage 1 616 命令 WCET 1.27B/1.6B／ARM64 1,290 命令 WCET 1.07B・全 3 系統 `zero_alloc` 認証）・`kernels/gpu_physics_broadphase_f32.jots`（`JOT-PTX-CERT/1` 1-way バンク衝突フリー・RTX 3070 Ti **182.6 Gpair/s**・`GpuRtBridge` 60/60 フレーム p50 251.9 µs ビット一致）・`examples/app_realtime_physics_sim.jots`（35 KB ゼロ libc・4,096 体 200 フレーム **Win 1,486→298.9 µs/frame [5.0×・3,345 FPS]** / **Linux Stage 1 1,471→428 µs/frame [400 KiB 実行時 RSS]**・`T=1,2,4,8`＆両 OS＆両ステージでダイジェスト完全一致）
   - Windows MSVC（`/W4 /WX`）/ Linux GCC 13.3（`-Wall -Wextra -Werror`）両環境で **警告 0・47/47 スイート・1,316/1,316 レビュー検査全通過**、Stage 1 不動点（PE `c40aa58e…04ab` / ELF `1adc5e10…eafc`）クロス OS 完全一致、Linux Peak RSS `fft_radix4_f32` **692 KiB**（上限 768 KiB）／自己コンパイル **1,600 KiB**（上限 1,800 KiB）
+  - 実用検証アプリ 3 本（コンパイラ無改修・純粋 `.jots` ゼロ libc）：`examples/app_sci_navier_stokes_2d.jots`（2D 非圧縮 Navier-Stokes 並列流体ソルバ・39 KB）、`examples/app_3d_viewer.jots`（512×384 ソフトウェア 3D ラスタライザ＋HTTP 対話ビューア・493–1,006 FPS・63 KB）、`examples/app_tetris.jots`（SRS/7-Bag/AI ボット/HTTP ブラウザ対戦テトリス・55 KB）
+- **Phase 4.6（進行中）**：セキュリティ徹底強化 ＋ 検証器 10×〜100× 高速化 ＋ 実アプリ偽拒否 9 件全解消 — [PHASE_4_6_SPEC.md](PHASE_4_6_SPEC.md)
+  - 3 系統深層監査で摘出した Critical 2 件（`.jcert` 偽装防止・単体 exe サンドボックスポリシー）・High 6 件（FS symlink TOCTOU・ソケット DoS 防御・Linux 静的 PIE `ET_DYN`・FFI 重複/再入防止・並列ワーカー Watchdog・Stage 0/1 TCB 健全性 2 件）・Medium 防御（PE `.rdata` IAT/`NO_SEH`・ELF `RELRO`/`BIND_NOW`・低位ガードページ・世代付きハンドル・原子キャッシュ書込・OS CSPRNG 鍵）を完全解消
+  - `BvSolver` スパース化＋COI 仮定スライス・`SymWalk` モジュラー検証・`Allocator::relieve` 高速化・`--only` 到達閉包化により大規模アプリ検証を **10×〜100× 高速化**、実アプリ偽拒否 9 件と Stage 0/1 スタック上限パリティを同期解消
+- **Phase 4.7（予定）**：実用ランタイム I/O・多重化・Raw TTY・CSPRNG ＋ 言語エルゴノミクス
+  - 非 I/O cap の `max_io_ops` 課金分離、`*_at` オフセット I/O、`cap.net_poll` 多重化・`cap.net_resolve` DNS、`cap.tty_*` 対話端末、`cap.random_bytes` OS CSPRNG、`cap.fs_sync`/`fs_rename`/`fs_truncate`、`cap.clock_wall_ns`
+  - `@const` → 読取専用 `region<u8, K>` 直接渡し、支配ガードからの `proof.bounds` 自動推論、`call.direct` 長緩和、`O(1)` 動的 `struct.load_elem`/`store_elem`、Stage 0/1 同期
+- **Phase 4.8（予定）**：実用標準ライブラリ ＆ 実戦アプリ群（外部ツール対決ベンチ付）
+  - `lib/crypto.jots`（定数時間 SHA-256 / HMAC / HKDF / ChaCha20-Poly1305）・`lib/deflate.jots` + `lib/png.jots`（RFC-1951 DEFLATE/zlib + PNG）・`lib/http.jots`・`lib/kv.jots`（WAL 耐障害 KV）・`lib/cli.jots`
+  - 実戦アプリ：`cli_zpack`（`zlib` 対決ベンチ）・`app_aead_chat`（`net_poll`＋暗号化マルチクライアント）・`app_kvdb`（クラッシュ耐性 ACID KV）・Raw TTY 対話アプリ
+- **Phase 4.9（構想・選択）**：フリースタンディング `L3 @silicon` ＆ 検証済みマイクロカーネル実証（`jot-os` on QEMU x86-64）
+  - ベアメタル出力（Multiboot2/PVH 静的 ELF・MMIO/ポート I/O 隔離ゲート・ページテーブル・IDT/タイマー割込・WCET 保証スケジューラ・Capability IPC）により「`jot` のみで最小検証済み OS が動く」システム言語としての究極の実証を行う
 
 ---
 
 ## Phase 5：マルチアーキテクチャ完全展開（予定）
-単体アーキ上で言語仕様・標準ライブラリ・OS インターフェースを完全に確定したあと、全バックエンド一斉修正の手戻りゼロでマルチアーキへ展開します。
+単体アーキ上で言語仕様・セキュリティ・検証速度・標準ライブラリ・OS インターフェースを実用レベルへ完全に仕上げたあと、全バックエンド一斉修正の手戻りゼロでマルチアーキへ展開します。
 - **Phase 5.1（予定）**：Stage 1 `stage1/jotc` バックエンド分離 ＆ ARM64 NEON 直接出力＋独立証明書（脱 C++ クロスコンパイル）
 - **Phase 5.2（予定）**：RISC-V 64（RV64GC + RVV 1.0）ネイティブコード生成・独立 Minimal TCB（＋WCET）・スタンドアロン ELF（`elf-obj`/`elf-so`/`elf-exe`）・独立 `qemu-riscv64-static` 実機実証
