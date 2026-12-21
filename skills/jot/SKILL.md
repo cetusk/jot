@@ -119,7 +119,7 @@ Top-level directives appear in canonical order: `@import` → `@module` → `@un
 | Code | Trigger & Resolution |
 |---|---|
 | `abi.undeclared_reg` | Machine code touches a register outside `abi.reg_graph`; declare it in `clobber(...)` / `save(...)` or enable `abi.spill_frame(auto, max_scratch=K)`. |
-| `abi.call_graph` / `abi.fn_span_mismatch` | `@module` with `@fn` requires `abi.call_graph(max_depth=D, max_stack_bytes=S, acyclic=true)` and `proof.stack_bound(B)` on every `@fn`. |
+| `abi.call_graph` / `abi.fn_span_mismatch` | `@module` with `@fn` requires `abi.call_graph(max_depth=D, max_stack_bytes=S, acyclic=true)` and `proof.stack_bound(B)` on every `@fn` (`D <= 16`, `S, B <= 16384`, every single frame `<= 4096`). Both stages check their own frames against `B` and `S`: leave headroom over the byte count one stage reports. |
 | `ir.disjoint_missing` | Missing `req region.disjoint(A, B)` between a `region_mut` and another region parameter. |
 | `ir.ensures_missing` | Missing `ensures` clause (including `ensures writes(...)` for mutated regions). |
 | `ir.uop_template_missing` | Missing `uop.lower(wave_ssa)` (or template declaration) inside `@silicon`. |

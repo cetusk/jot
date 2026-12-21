@@ -76,7 +76,7 @@
   wave.return(%r)
 }
 @fn ns_kv_f64(D:region_mut<u8,8192>, at:u64, off:u64, len:u64, v:f64, sci:u64) -> u64 {
-  proof.stack_bound(512)
+  proof.stack_bound(768)
   %a:u64 = call.direct(ns_put_text, D, 8192, at, off, len)
   %s:bool = cmp.ne(sci, 0)
   wave.if (%s) -> (%n:u64) {

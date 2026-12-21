@@ -26,6 +26,7 @@
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -650,48 +651,61 @@ public:
     void assume(ALit c) { assumptions_.push_back(c); }
     void clear_assumptions() { assumptions_.clear(); }
 
+    // The input nodes `a` depends on; transitive: with those connected to them through the assumptions.
+    std::unordered_set<uint32_t> cone(ALit a, bool transitive) {
+        std::unordered_set<uint32_t> reach;
+        if (transitive) {
+            relevant(a, assumptions_, &reach);
+        } else {
+            for (const uint32_t n : inputs_of(a)) reach.insert(n);
+        }
+        return reach;
+    }
+
     // Proves `property` under the current assumptions: UNSAT(assumptions AND NOT property).
-    ProofResult prove(ALit property, std::string name = {}, uint64_t conflict_budget = 4'000'000) {
+    //
+    // Cone-of-influence slicing (Phase 4.6): the assumptions split into those whose inputs lie in the connected component
+    // of the property's inputs (two inputs are connected when one assumption reads both) and the rest. The first query uses
+    // the component alone. UNSAT there is UNSAT under every superset of assumptions, so it is a proof. Any other answer
+    // (SAT may only mean that the dropped assumptions contradict each other: a dead path) is discarded and the query is
+    // repeated under the full assumption set, which alone may refute the property or give up on it. `quick` leaves out the
+    // second query: for heuristic claims (invariant candidates), where "not proven" costs precision only.
+    ProofResult prove(ALit property, std::string name = {}, uint64_t conflict_budget = 4'000'000, bool quick = false) {
         const auto t0 = std::chrono::steady_clock::now();
         ProofResult pr;
         pr.name = std::move(name);
         pr.aig_nodes = g.size();
-        ALit assumed = kTrue;
-        for (ALit a : assumptions_) assumed = g.and_(assumed, a);
-        const ALit goal = g.and_(assumed, a_not(property));  // satisfiable <=> counterexample exists
-        sat::Solver s;
-        std::vector<int32_t> node_var(g.size(), -1);
-        sat::Result r = sat::Result::Unknown;
-        if (goal == kFalse) {
-            pr.structural = true;
-            r = sat::Result::Unsat;
-        } else {
-            const sat::Lit root = encode(s, goal, node_var);
-            s.add_clause({root});
-            r = s.solve(conflict_budget);
+        const auto finish = [&] {
+            pr.elapsed_us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+            return std::move(pr);
+        };
+        // structural verdicts: nothing to encode, no solver and no node map is touched
+        if (property == kTrue || entailed(property)) {
+            pr.proven = pr.structural = true;
+            return finish();
         }
-        pr.cnf_vars = size_t(s.num_vars());
-        pr.cnf_clauses = s.num_clauses();
-        pr.sat = s.stats();
-        pr.proven = r == sat::Result::Unsat;
-        pr.refuted = r == sat::Result::Sat;
-        if (pr.refuted) {
-            for (const Var& v : vars_) {
-                uint64_t val = 0;
-                for (size_t i = 0; i < v.bits.size() && i < 64; ++i) {
-                    const ALit b = v.bits[i];
-                    bool bit = false;
-                    const int32_t sv = node_var[a_node(b)];
-                    if (a_node(b) == 0) bit = false;
-                    else if (sv >= 0) bit = s.model_value(sv);
-                    if (a_compl(b)) bit = !bit;
-                    if (bit) val |= uint64_t(1) << i;
-                }
-                pr.counterexample.emplace_back(v.name, val);
+        std::vector<ALit> all;
+        all.reserve(assumptions_.size());
+        for (const ALit a : assumptions_) {
+            if (a == kTrue) continue;
+            if (a == kFalse || a == a_not(property) || std::ranges::find(all, a_not(a)) != all.end()) {
+                if (a == a_not(property)) continue;  // the negated goal itself
+                pr.proven = pr.structural = true;    // contradictory assumptions
+                return finish();
             }
+            if (std::ranges::find(all, a) == all.end()) all.push_back(a);
         }
-        pr.elapsed_us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
-        return pr;
+        const std::vector<ALit> slice = relevant(property, all);
+        if (slice.size() < all.size()) {
+            query(slice, property, conflict_budget, pr);
+            if (!pr.proven) {
+                pr.refuted = false;
+                pr.counterexample.clear();
+            }
+            if (pr.proven || quick) return finish();
+        }
+        query(all, property, conflict_budget, pr);
+        return finish();
     }
 
 private:
@@ -701,6 +715,110 @@ private:
     };
     std::vector<Var> vars_;
     std::vector<ALit> assumptions_;
+    // Per-query scratch state, kept between queries so that a query costs O(|cone of influence|) and not O(|AIG|).
+    std::vector<int32_t> node_var_;   // AIG node -> SAT variable of the running query, -1 elsewhere
+    std::vector<uint32_t> touched_;   // the nodes with node_var_ >= 0
+    std::vector<uint32_t> mark_;      // support(): stamp of the last visit of a node
+    uint32_t stamp_ = 0;
+    std::unordered_map<uint32_t, std::vector<uint32_t>> support_;  // AIG node -> its input nodes, ascending (assumptions)
+
+    // `property` is a conjunction whose every conjunct is one of the assumptions.
+    bool entailed(ALit property) const {
+        std::vector<ALit> todo{property};
+        for (size_t n = 0; !todo.empty(); ++n) {
+            const ALit p = todo.back();
+            todo.pop_back();
+            if (p == kTrue || std::ranges::find(assumptions_, p) != assumptions_.end()) continue;
+            if (n >= 64 || a_node(p) == 0 || a_compl(p) || g.is_input(a_node(p))) return false;
+            todo.push_back(g.fanin0(a_node(p)));
+            todo.push_back(g.fanin1(a_node(p)));
+        }
+        return true;
+    }
+    // The input nodes `a` depends on, ascending.
+    std::vector<uint32_t> inputs_of(ALit a) {
+        std::vector<uint32_t> in;
+        if (mark_.size() < g.size()) mark_.resize(g.size() + g.size() / 2, 0);
+        if (++stamp_ == 0) {
+            std::ranges::fill(mark_, 0u);
+            stamp_ = 1;
+        }
+        std::vector<uint32_t> stack{a_node(a)};
+        while (!stack.empty()) {
+            const uint32_t n = stack.back();
+            stack.pop_back();
+            if (n == 0 || mark_[n] == stamp_) continue;
+            mark_[n] = stamp_;
+            if (g.is_input(n)) {
+                in.push_back(n);
+            } else {
+                stack.push_back(a_node(g.fanin0(n)));
+                stack.push_back(a_node(g.fanin1(n)));
+            }
+        }
+        std::ranges::sort(in);
+        return in;
+    }
+    const std::vector<uint32_t>& support(ALit a) {
+        const uint32_t n = a_node(a);
+        if (const auto it = support_.find(n); it != support_.end()) return it->second;
+        return support_.emplace(n, inputs_of(a)).first->second;
+    }
+    // The assumptions connected to the property through shared inputs (transitively), in their original order.
+    std::vector<ALit> relevant(ALit property, const std::vector<ALit>& all, std::unordered_set<uint32_t>* cone = nullptr) {
+        std::unordered_set<uint32_t> reach;
+        for (const uint32_t n : inputs_of(property)) reach.insert(n);
+        std::vector<char> in(all.size(), 0);
+        for (bool grown = true; grown;) {
+            grown = false;
+            for (size_t k = 0; k < all.size(); ++k) {
+                if (in[k]) continue;
+                const std::vector<uint32_t>& s = support(all[k]);
+                if (std::ranges::none_of(s, [&](uint32_t n) { return reach.contains(n); })) continue;
+                in[k] = 1;
+                grown = true;
+                reach.insert(s.begin(), s.end());
+            }
+        }
+        std::vector<ALit> out;
+        for (size_t k = 0; k < all.size(); ++k) {
+            if (in[k]) out.push_back(all[k]);
+        }
+        if (cone) *cone = std::move(reach);
+        return out;
+    }
+    // One SAT query: every assumption and the negated property as unit clauses over their joint cone of influence.
+    void query(const std::vector<ALit>& assume, ALit property, uint64_t conflict_budget, ProofResult& pr) {
+        sat::Solver s;
+        node_var_.resize(g.size(), -1);
+        for (const uint32_t n : touched_) node_var_[n] = -1;  // the previous query's nodes
+        touched_.clear();
+        bool open = true;
+        for (size_t k = 0; open && k <= assume.size(); ++k) {
+            const sat::Lit l = encode(s, k < assume.size() ? assume[k] : a_not(property));
+            open = s.add_clause({l});
+        }
+        const sat::Result r = open ? s.solve(conflict_budget) : sat::Result::Unsat;
+        pr.cnf_vars = size_t(s.num_vars());
+        pr.cnf_clauses = s.num_clauses();
+        pr.sat = s.stats();
+        pr.proven = r == sat::Result::Unsat;
+        pr.refuted = r == sat::Result::Sat;
+        if (!pr.refuted) return;
+        for (const Var& v : vars_) {
+            uint64_t val = 0;
+            for (size_t i = 0; i < v.bits.size() && i < 64; ++i) {
+                const ALit b = v.bits[i];
+                bool bit = false;
+                const int32_t sv = node_var_[a_node(b)];
+                if (a_node(b) == 0) bit = false;
+                else if (sv >= 0) bit = s.model_value(sv);
+                if (a_compl(b)) bit = !bit;
+                if (bit) val |= uint64_t(1) << i;
+            }
+            pr.counterexample.emplace_back(v.name, val);
+        }
+    }
 
     static void check_same(const BV& a, const BV& b) {
         if (a.size() != b.size()) throw std::invalid_argument("bv: width mismatch");
@@ -714,23 +832,26 @@ private:
     }
 
     // Tseitin encoding of the cone of influence of `root` (iterative post-order DFS).
-    sat::Lit encode(sat::Solver& s, ALit root, std::vector<int32_t>& node_var) {
+    // Nodes already encoded by the running query are shared.
+    sat::Lit encode(sat::Solver& s, ALit root) {
+        std::vector<int32_t>& node_var = node_var_;
         auto lit_of = [&](ALit a) {
             const int32_t v = node_var[a_node(a)];
             return sat::mk_lit(v, a_compl(a));
         };
+        auto define = [&](uint32_t n) {
+            touched_.push_back(n);
+            return node_var[n] = s.new_var();
+        };
         // constant node 0 -> a variable forced false
-        if (node_var[0] < 0) {
-            node_var[0] = s.new_var();
-            s.add_clause({sat::mk_lit(node_var[0], true)});
-        }
+        if (node_var[0] < 0) s.add_clause({sat::mk_lit(define(0), true)});
         std::vector<std::pair<uint32_t, bool>> stack{{a_node(root), false}};
         while (!stack.empty()) {
             auto [n, expanded] = stack.back();
             stack.pop_back();
             if (node_var[n] >= 0) continue;
             if (g.is_input(n)) {
-                node_var[n] = s.new_var();
+                define(n);
                 continue;
             }
             const uint32_t n0 = a_node(g.fanin0(n)), n1 = a_node(g.fanin1(n));
@@ -740,8 +861,7 @@ private:
                 if (node_var[n1] < 0) stack.push_back({n1, false});
                 continue;
             }
-            const int32_t v = s.new_var();
-            node_var[n] = v;
+            const int32_t v = define(n);
             const sat::Lit o = sat::mk_lit(v), x = lit_of(g.fanin0(n)), y = lit_of(g.fanin1(n));
             s.add_clause({sat::lit_neg(o), x});
             s.add_clause({sat::lit_neg(o), y});

@@ -57,7 +57,7 @@
   wave.return(%o5)
 }
 @fn bytes_find_sub(S:region<u8,N>, N:u64, P:region<u8,M>, M:u64) -> u64 {
-  proof.stack_bound(64)
+  proof.stack_bound(128)
   %c1:u64 = const.u64(18446744073709551615)
   %b2:bool = cmp.le(M, N)
   %t3:u64 = isub(N, M)

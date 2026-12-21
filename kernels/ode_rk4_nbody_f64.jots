@@ -292,7 +292,7 @@
   wave.return(%eN)
 }
 @fn nbody_phase(Bd:region<Body, M>, M:u64) -> f64 {
-  proof.stack_bound(256)
+  proof.stack_bound(320)
   %zf:f64 = const.f64(0.0)
   %zu:u64 = const.u64(0)
   %lt8:bool = cmp.lt(M, 8)

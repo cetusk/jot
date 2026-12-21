@@ -140,7 +140,7 @@
   wave.return(%r)
 }
 @fn ecs_despawn(Meta:region_mut<u64,4>, SparseToDense:region_mut<u64,Cap>, DenseToSparse:region_mut<u64,Cap>, Gen:region_mut<u64,Cap>, FreeList:region_mut<u64,Cap>, Cap:u64, h:u64) -> u64 {
-  proof.stack_bound(64)
+  proof.stack_bound(128)
   %none:u64 = const.u64(18446744073709551615)
   %id:u64 = call.direct(ecs_handle_id, h)
   %g:u64 = call.direct(ecs_handle_gen, h)

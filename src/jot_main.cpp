@@ -561,6 +561,7 @@ struct Pipeline {
     std::vector<FunctionSpan> fn_spans;
     std::vector<wave::FnStats> fns;
     uint32_t call_depth = 0, call_stack_bytes = 0;
+    size_t skipped_fns = 0;  // --only: @fn bodies out of reach, checked by verify_ir alone
     VerificationCertificate cert;
     size_t provenance_matched = 0;
     size_t mnemonic_agree = 0;
@@ -576,25 +577,79 @@ std::string g_source_diag;
 void note_parse_error(const ParseError& e, const std::filesystem::path& entry) {
     if (g_source_diag.empty()) g_source_diag = render_parse_error(e, entry);
 }
+// Phase 4.6: the directive a finding names ("@fn <name>", "function / worker '<name>'", else a `where` of "@wave", "@axiom", ..), or nullptr.
+const Directive* diagnostic_scope(const UnitIR& ir, const std::string& where, const std::string& message) {
+    const std::string text = where + " " + message;
+    const auto word = [&](size_t at) {
+        size_t e = at;
+        while (e < text.size() && (std::isalnum(static_cast<unsigned char>(text[e])) || text[e] == '_')) ++e;
+        return text.substr(at, e - at);
+    };
+    const auto fn = [&](const std::string& name) -> const Directive* {
+        if (name.empty()) return nullptr;
+        for (const Directive& D : ir.directives) {
+            if (D.name == "fn" && tcb_detail::fn_directive_name(D) == name) return &D;
+        }
+        return nullptr;
+    };
+    for (const std::string_view tag : {"@fn ", "function '", "worker '"}) {
+        for (size_t at = text.find(tag); at != std::string::npos; at = text.find(tag, at + 1)) {
+            if (const Directive* D = fn(word(at + tag.size()))) return D;
+        }
+    }
+    if (text.starts_with("@")) {
+        const std::string name = word(1);
+        if (name == "wave" || name == "axiom" || name == "topology" || name == "silicon") return ir.find(name);
+    }
+    return nullptr;
+}
+// Where to look for the text a finding quotes: in its own directive, else the entry's directives (a finding in an @fn names it),
+// the helpers of the entry file and the libraries it imports.
+std::vector<const Directive*> search_order(const UnitIR& ir, const Directive* scope) {
+    if (scope != nullptr) return {scope};
+    std::vector<const Directive*> v;
+    for (const Directive& D : ir.directives) v.push_back(&D);
+    std::ranges::stable_sort(v, {}, [](const Directive* D) { return !D->file.empty() ? 2 : D->name == "fn" ? 1 : 0; });
+    return v;
+}
+std::filesystem::path source_of(const Directive& D, const std::filesystem::path& entry) {
+    return D.file.empty() ? entry : std::filesystem::path(D.file);
+}
+struct SourceLine {
+    const Directive* in = nullptr;
+    size_t line = 0;
+};
+// The longest statement `text` quotes.
+SourceLine quoted_statement(const std::vector<const Directive*>& where, const std::string& text) {
+    SourceLine r;
+    size_t best = 0;
+    for (const Directive* D : where) {
+        const auto walk = [&](const auto& self, const std::vector<Stmt>& body) -> void {
+            for (const Stmt& st : body) {
+                if (st.line != 0 && st.head.size() >= 6 && st.head.size() > best && text.find(st.head) != std::string::npos) {
+                    best = st.head.size();
+                    r = {D, st.line};
+                }
+                self(self, st.body);
+            }
+        };
+        walk(walk, D->body);
+    }
+    return r;
+}
+
 void note_ir_diagnostics(const UnitIR& ir, const std::vector<Diagnostic>& diags, const std::filesystem::path& entry) {
     size_t shown = 0;
     for (const Diagnostic& d : diags) {
         if (shown == 8) break;
         const std::string hay = d.where + " " + d.message;
-        size_t line = 0, best = 0;
-        std::string file;
-        for (const Directive& D : ir.directives) {
-            auto walk = [&](auto&& self, const std::vector<Stmt>& body) -> void {
-                for (const Stmt& st : body) {
-                    if (st.line != 0 && st.head.size() >= 6 && st.head.size() > best && hay.find(st.head) != std::string::npos) {
-                        best = st.head.size();
-                        line = st.line;
-                        file = D.file;
-                    }
-                    self(self, st.body);
-                }
-            };
-            walk(walk, D.body);
+        const Directive* scope = diagnostic_scope(ir, d.where, d.message);
+        const SourceLine st = quoted_statement(search_order(ir, scope), hay);
+        size_t line = st.line;
+        std::string file = st.in != nullptr ? st.in->file : std::string{};
+        if (line == 0 && scope != nullptr) {
+            line = scope->line;
+            file = scope->file;
         }
         if (line == 0) {  // a directive-level finding: "@fn name", "@wave", "@axiom", ...
             for (const Directive& D : ir.directives) {
@@ -618,16 +673,19 @@ void note_ir_diagnostics(const UnitIR& ir, const std::vector<Diagnostic>& diags,
 
 // A compiler error: the statement its text quotes ('operand', 'callee', ...), with the caret under that token.
 void note_compile_error(const UnitIR& ir, const std::string& msg, const std::filesystem::path& entry) {
-    const size_t before = g_source_diag.size();
-    note_ir_diagnostics(ir, {Diagnostic{"compile", "", msg}}, entry);
-    if (g_source_diag.size() != before) return;
+    const Directive* scope = diagnostic_scope(ir, "", msg);
+    const std::vector<const Directive*> where = search_order(ir, scope);
+    if (const SourceLine st = quoted_statement(where, msg); st.line != 0) {
+        g_source_diag += render_source_excerpt(source_of(*st.in, entry), st.line, 0, "compile: " + msg);
+        return;
+    }
     // Phase 4.5B: an SSA name clash ("SSA value '%x' defined twice") is in the one directive that defines %x twice, at its
     // second definition -- not in the first directive that mentions %x (an imported library comes first in the merged IR
     // and may define a %x of its own).
     if (const size_t q = msg.find("SSA value '"); q != std::string::npos && msg.find("' defined twice", q) != std::string::npos) {
         const size_t b = q + 11, e = msg.find('\'', b);
         const std::string tok = msg.substr(b, e - b);
-        for (const Directive& D : ir.directives) {
+        for (const Directive* D : where) {
             size_t defs = 0, line = 0;
             auto walk = [&](auto&& self, const std::vector<Stmt>& body) -> void {
                 for (const Stmt& st : body) {
@@ -637,9 +695,9 @@ void note_compile_error(const UnitIR& ir, const std::string& msg, const std::fil
                     self(self, st.body);
                 }
             };
-            walk(walk, D.body);
+            walk(walk, D->body);
             if (line != 0) {
-                g_source_diag += render_source_excerpt(D.file.empty() ? entry : std::filesystem::path(D.file), line, 0, msg, tok);
+                g_source_diag += render_source_excerpt(source_of(*D, entry), line, 0, msg, tok);
                 return;
             }
         }
@@ -650,7 +708,7 @@ void note_compile_error(const UnitIR& ir, const std::string& msg, const std::fil
         const std::string tok = msg.substr(q + 1, e - q - 1);
         q = e;
         if (tok.empty() || tok.size() > 80) continue;
-        for (const Directive& D : ir.directives) {
+        for (const Directive* D : where) {
             size_t line = 0;
             auto walk = [&](auto&& self, const std::vector<Stmt>& body) -> void {
                 for (const Stmt& st : body) {
@@ -658,16 +716,80 @@ void note_compile_error(const UnitIR& ir, const std::string& msg, const std::fil
                     self(self, st.body);
                 }
             };
-            walk(walk, D.body);
+            walk(walk, D->body);
             if (line != 0) {
-                g_source_diag += render_source_excerpt(D.file.empty() ? entry : std::filesystem::path(D.file), line, 0, msg, tok);
+                g_source_diag += render_source_excerpt(source_of(*D, entry), line, 0, msg, tok);
                 return;
             }
         }
     }
+    if (scope != nullptr && scope->line != 0 && g_source_diag.empty()) {
+        g_source_diag += render_source_excerpt(source_of(*scope, entry), scope->line, 0, "compile: " + msg);
+    }
 }
 
-std::expected<Pipeline, std::string> run_pipeline(const std::filesystem::path& path) {
+// The instruction the TCB decoded at `pc`, or nullptr (the listing is in ascending pc order).
+const DecodedInst* listing_at(const std::vector<DecodedInst>& listing, size_t pc) {
+    const auto it = std::ranges::lower_bound(listing, pc, {}, &DecodedInst::offset);
+    return it != listing.end() && it->offset == pc ? &*it : nullptr;
+}
+
+// Phase 4.6: `ir` without the @fn bodies that neither the entry nor `only` reaches (any mention of a function name counts as
+// a use). std::nullopt: nothing to leave out, or leaving it out would change the code of the functions that stay (a
+// capability call or a const.load anywhere in a helper gives every helper the hidden KernelCtx argument).
+std::optional<UnitIR> reachable_module(const UnitIR& ir, const std::string& only) {
+    std::map<std::string, size_t> fns;
+    for (size_t i = 0; i < ir.directives.size(); ++i) {
+        if (ir.directives[i].name == "fn") fns.emplace(tcb_detail::fn_directive_name(ir.directives[i]), i);
+    }
+    std::set<size_t> keep;
+    std::vector<size_t> todo;
+    const auto reach = [&](const std::string& name) {
+        if (const auto it = fns.find(name); it != fns.end() && keep.insert(it->second).second) todo.push_back(it->second);
+    };
+    const auto scan = [&](const std::string& text, const auto& use) {
+        for (size_t i = 0; i < text.size();) {
+            size_t e = i;
+            while (e < text.size() && (std::isalnum(static_cast<unsigned char>(text[e])) || text[e] == '_')) ++e;
+            if (e > i) use(text.substr(i, e - i));
+            i = std::max(e, i + 1);
+        }
+    };
+    const auto walk = [&](const auto& self, const std::vector<Stmt>& body, const auto& f) -> void {
+        for (const Stmt& s : body) {
+            f(s.head);
+            self(self, s.body, f);
+        }
+    };
+    reach(only);
+    for (const Directive& D : ir.directives) {
+        if (D.name == "fn") continue;
+        scan(D.header, reach);
+        walk(walk, D.body, [&](const std::string& h) { scan(h, reach); });
+    }
+    while (!todo.empty()) {
+        const Directive& D = ir.directives[todo.back()];
+        todo.pop_back();
+        walk(walk, D.body, [&](const std::string& h) { scan(h, reach); });
+    }
+    if (keep.size() == fns.size()) return std::nullopt;
+    bool kept = false, dropped = false;
+    for (const auto& [name, i] : fns) {
+        walk(walk, ir.directives[i].body, [&](const std::string& h) {
+            if (h.find("cap.") != std::string::npos || h.find("const.load") != std::string::npos) (keep.contains(i) ? kept : dropped) = true;
+        });
+    }
+    if (dropped && !kept) return std::nullopt;
+    UnitIR out;
+    for (size_t i = 0; i < ir.directives.size(); ++i) {
+        if (ir.directives[i].name != "fn" || keep.contains(i)) out.directives.push_back(ir.directives[i]);
+    }
+    return out;
+}
+
+// `only` (jot verify --only): the function under test. The .jotb tamper trials are skipped and, once the whole IR passed
+// verify_ir, only the functions reachable from it or from the entry are compiled and certified.
+std::expected<Pipeline, std::string> run_pipeline(const std::filesystem::path& path, const std::string* only = nullptr) {
     Pipeline P;
     P.path = path.string();
     if (!sha256_self_test()) return std::unexpected(std::string("SHA-256 known-answer self-test FAILED"));
@@ -713,7 +835,7 @@ std::expected<Pipeline, std::string> run_pipeline(const std::filesystem::path& p
     if (merkle_root(*back) != P.merkle) return std::unexpected(std::string("Merkle root differs after round trip"));
     // Tamper sensitivity: flipping any single payload byte must be rejected or re-hash differently.
     size_t tamper_detected = 0, tamper_trials = 0;
-    for (size_t i = 0; i < P.jotb.size(); i += std::max<size_t>(1, P.jotb.size() / 64)) {
+    for (size_t i = 0; only == nullptr && i < P.jotb.size(); i += std::max<size_t>(1, P.jotb.size() / 64)) {
         std::vector<uint8_t> t = P.jotb;
         t[i] ^= 0x01;
         ++tamper_trials;
@@ -730,6 +852,13 @@ std::expected<Pipeline, std::string> run_pipeline(const std::filesystem::path& p
 
     // ---- Minimal TCB: IR obligations ---------------------------------------------------
     P.irc = verify_ir(P.ir);
+    if (P.irc.ok && only != nullptr) {
+        if (auto scoped = reachable_module(P.ir, *only)) {
+            P.skipped_fns = P.ir.directives.size() - scoped->directives.size();
+            P.ir = std::move(*scoped);
+            P.irc = verify_ir(P.ir);
+        }
+    }
     if (!P.irc.ok) note_ir_diagnostics(P.ir, P.irc.diagnostics, path);
     const IrContract& c = P.irc.contract;
     if (P.irc.ok) {
@@ -792,6 +921,10 @@ std::expected<Pipeline, std::string> run_pipeline(const std::filesystem::path& p
                         if (e.pc_offset <= pc && (!best || e.pc_offset >= best->pc_offset)) best = &e;
                     }
                     if (best) l.where = d.where + " " + best->layer2_op;
+                    for (size_t i = 0; i < P.cert.fn_spans.size(); ++i) {
+                        const FunctionSpan& sp = P.cert.fn_spans[i];
+                        if (pc >= sp.offset && pc < uint64_t(sp.offset) + sp.size) l.where = (i == 0 ? "@wave " : "@fn " + sp.name + " ") + l.where;
+                    }
                 }
             }
             linked.push_back(std::move(l));
@@ -824,9 +957,8 @@ std::expected<Pipeline, std::string> run_pipeline(const std::filesystem::path& p
     for (size_t pc : prov_pcs) P.provenance_matched += tcb_pcs.count(pc);
     P.mnemonic_agree = 0;
     for (const auto& e : P.kernel.provenance) {
-        auto it = std::find_if(P.cert.listing.begin(), P.cert.listing.end(),
-                               [&](const DecodedInst& d) { return d.offset == e.pc_offset; });
-        if (it == P.cert.listing.end()) continue;
+        const DecodedInst* it = listing_at(P.cert.listing, e.pc_offset);
+        if (it == nullptr) continue;
         const std::string first = e.asm_desc.substr(0, e.asm_desc.find(' '));
         // the TCB names the sealed __jot_cap_gate entries with full operand text ("sub rsp, 40", ".quad cap_dispatch ..."):
         // their first word is the mnemonic
@@ -875,10 +1007,9 @@ void print_provenance(const Pipeline& P) {
             jot_io::println("     L0: {}", e.layer0_axiom);
             last_ctx = ctx;
         }
-        auto it = std::find_if(P.cert.listing.begin(), P.cert.listing.end(),
-                               [&](const DecodedInst& d) { return d.offset == e.pc_offset; });
-        const size_t len = it != P.cert.listing.end() ? it->length : 1;
-        const std::string mn = it != P.cert.listing.end() ? it->mnemonic : "?";
+        const DecodedInst* it = listing_at(P.cert.listing, e.pc_offset);
+        const size_t len = it != nullptr ? it->length : 1;
+        const std::string mn = it != nullptr ? it->mnemonic : "?";
         jot_io::println("  0x{:04x}  {:<30} {:<14} {}", e.pc_offset,
                      hex_bytes(std::span<const uint8_t>(code.data() + e.pc_offset, len), 10), mn, e.asm_desc);
     }
@@ -1563,9 +1694,11 @@ inline bool belongs(const Diagnostic& d, const std::vector<FunctionSpan>& S, siz
             }
             return false;
         };
-        return hit(d.where) || hit(d.message) || d.message.find("function '" + n + "'") != std::string::npos;
+        return hit(d.where) || hit(d.message) || d.message.find("function '" + n + "'") != std::string::npos ||
+               d.message.find("worker '" + n + "'") != std::string::npos;
     };
     if (si > 0) return si < names.size() && names_fn(names[si]);
+    if (d.where.starts_with("@wave")) return true;
     for (size_t i = 1; i < names.size(); ++i) {
         if (names_fn(names[i])) return false;  // a helper's finding
     }
@@ -1590,56 +1723,68 @@ int cmd_verify_only(const std::filesystem::path& path, const std::string& want, 
         }
         return 2;
     };
-    if (auto ir = load_jots_with_imports(path); ir && is_gpu_native_unit(*ir)) {
-        return reject("--only verifies one x86-64 function span; a gpu.block(...) unit is verified with `jot verify <file> --arch ptx`");
-    }
     const auto t0 = std::chrono::steady_clock::now();
-    auto P = run_pipeline(path);
+    // the target is a name of the whole module; the pipeline then drops what neither it nor the entry reaches
+    only::Target T;
+    if (auto ir = load_jots_with_imports(path)) {
+        if (is_gpu_native_unit(*ir)) {
+            return reject("--only verifies one x86-64 function span; a gpu.block(...) unit is verified with `jot verify <file> --arch ptx`");
+        }
+        if (const Directive* u = ir->find("unit")) {
+            auto r = only::resolve(u->header, only::fn_names(*ir), want);
+            if (!r) return reject(r.error());
+            T = std::move(*r);
+        }
+    }
+    auto P = run_pipeline(path, &T.name);
     if (!P) return reject(P.error());
     const std::vector<std::string> fns = only::fn_names(P->ir);
     const std::string unit = P->kernel.unit_name;
-    const auto T = only::resolve(unit, fns, want);
-    if (!T) return reject(T.error());
+    if (T.span != 0) {  // its span in the compiled module
+        const auto at = std::ranges::find(fns, T.name);
+        if (at == fns.end()) return reject(std::format("no function '{}' in unit '{}'", T.name, unit));
+        T.span = size_t(at - fns.begin()) + 1;
+    }
     const VerificationCertificate& C = P->cert;
     std::vector<std::string> names{unit};
     names.insert(names.end(), fns.begin(), fns.end());
     // the target span (a single-function unit: the whole buffer up to the capability gate)
     FunctionSpan sp;
     if (!C.fn_spans.empty()) {
-        if (T->span >= C.fn_spans.size()) return reject(std::format("certificate has no span for '{}'", T->name), T->name);
-        sp = C.fn_spans[T->span];
+        if (T.span >= C.fn_spans.size()) return reject(std::format("certificate has no span for '{}'", T.name), T.name);
+        sp = C.fn_spans[T.span];
     } else {
         sp = FunctionSpan{unit, 0, uint32_t(C.uses_cap_gate ? C.cap_gate_offset : C.code_size)};
         sp.local_bytes = C.local_bytes;
     }
     uint64_t insts = 0;
     for (const DecodedInst& d : C.listing) insts += d.offset >= sp.offset && d.offset < uint64_t(sp.offset) + sp.size;
-    const wave::FnStats* fs = T->span < P->fns.size() ? &P->fns[T->span] : nullptr;
-    const uint32_t frame = T->span == 0 ? C.frame_bytes : fs ? fs->frame_bytes : 0u;
-    const only::Obligations ob = only::obligations(P->ir, T->span);
+    const wave::FnStats* fs = T.span < P->fns.size() ? &P->fns[T.span] : nullptr;
+    const uint32_t frame = T.span == 0 ? C.frame_bytes : fs ? fs->frame_bytes : 0u;
+    const only::Obligations ob = only::obligations(P->ir, T.span);
     const IrContract& K = P->irc.contract;
     // stack bound: an @fn's proof.stack_bound(B); the entry's abi.call_graph(max_stack_bytes = S) (0: none declared)
     uint64_t stack_bound = 0;
-    if (T->span == 0) stack_bound = K.has_call_graph ? K.call_max_stack_bytes : 0;
+    if (T.span == 0) stack_bound = K.has_call_graph ? K.call_max_stack_bytes : 0;
     else if (ob.stack_bound) stack_bound = *ob.stack_bound;
-    else if (T->span - 1 < K.fns.size()) stack_bound = K.fns[T->span - 1].stack_bound;
+    else if (T.span - 1 < K.fns.size()) stack_bound = K.fns[T.span - 1].stack_bound;
     uint64_t worst = 0;
-    if (T->span < C.fn_stack_bytes.size()) worst = C.fn_stack_bytes[T->span];
-    else if (T->span == 0) worst = C.fn_spans.empty() ? uint64_t(C.frame_bytes) + 8u * uint64_t(std::popcount(C.saved_gprs)) : C.call_graph_max_stack;
+    if (T.span < C.fn_stack_bytes.size()) worst = C.fn_stack_bytes[T.span];
+    else if (T.span == 0) worst = C.fn_spans.empty() ? uint64_t(C.frame_bytes) + 8u * uint64_t(std::popcount(C.saved_gprs)) : C.call_graph_max_stack;
     else if (fs) worst = fs->stack_bytes;
-    const std::optional<uint64_t> wcet = only::span_wcet(P->kernel.code, C, T->span);
+    const std::optional<uint64_t> wcet = only::span_wcet(P->kernel.code, C, T.span);
     std::vector<Diagnostic> diags;
     for (const Diagnostic& d : P->irc.diagnostics) {
-        if (only::belongs(d, C.fn_spans, T->span, names)) diags.push_back(d);
+        if (only::belongs(d, C.fn_spans, T.span, names)) diags.push_back(d);
     }
     for (const Diagnostic& d : C.diagnostics) {
-        if (only::belongs(d, C.fn_spans, T->span, names)) diags.push_back(d);
+        if (only::belongs(d, C.fn_spans, T.span, names)) diags.push_back(d);
     }
     // the TCB accepted the buffer, or it rejected it only for findings of other functions
     const bool tcb_ok = C.verified || diags.empty();
     const bool ok = tcb_ok && diags.empty() && P->provenance_ok;
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-    const std::string span_name = T->span == 0 ? unit : T->name;
+    const std::string span_name = T.span == 0 ? unit : T.name;
     if (json) {
         JObj o;
         o.add("schema", jstr("jot.verify.only/1"))
@@ -1647,8 +1792,8 @@ int cmd_verify_only(const std::filesystem::path& path, const std::string& want, 
             .add("unit", jstr(unit))
             .add("target", jstr(want))
             .add("matched_span", jstr(span_name))
-            .add("match", jstr(T->match))
-            .add("span_index", jnum(uint64_t(T->span)))
+            .add("match", jstr(T.match))
+            .add("span_index", jnum(uint64_t(T.span)))
             .add("span_offset", jnum(uint64_t(sp.offset)))
             .add("span_bytes", jnum(uint64_t(sp.size)))
             .add("verdict", jstr(ok ? "VERIFIED" : "REJECTED"))
@@ -1671,6 +1816,7 @@ int cmd_verify_only(const std::filesystem::path& path, const std::string& want, 
                                     .add("proof_wcet_cycles", K.wcet_budget ? jnum(K.wcet_budget) : std::string("null"))
                                     .str())
             .add("hybrid", jstr("SKIPPED"))
+            .add("skipped_fns", jnum(uint64_t(P->skipped_fns)))
             .add("elapsed_ms", jnum(ms))
             .add("diagnostics_count", jnum(uint64_t(diags.size())))
             .add("diagnostics", diagnostics_json(diags));
@@ -1678,7 +1824,10 @@ int cmd_verify_only(const std::filesystem::path& path, const std::string& want, 
         return ok ? 0 : 2;
     }
     jot_io::println("jot verify {} --only {}", path.string(), want);
-    jot_io::println("  [match]       {} match: '{}' -> span {} '{}' @0x{:04x} +{} B", T->match, want, T->span, span_name, sp.offset, sp.size);
+    jot_io::println("  [match]       {} match: '{}' -> span {} '{}' @0x{:04x} +{} B", T.match, want, T.span, span_name, sp.offset, sp.size);
+    if (P->skipped_fns != 0) {
+        jot_io::println("  [scope]       {} function(s) compiled; {} out of reach of '{}' and the entry: verify_ir only", fns.size() + 1, P->skipped_fns, span_name);
+    }
     jot_io::println("  [tcb.ir]      {}", P->irc.ok ? "VERIFIED" : "REJECTED");
     jot_io::println("  [tcb.x64]     {} {}  (whole buffer: {} insts, {} span(s))", kCertSchema, C.verified ? "VERIFIED" : "REJECTED", C.inst_count,
                     C.fn_spans.empty() ? size_t(1) : C.fn_spans.size());

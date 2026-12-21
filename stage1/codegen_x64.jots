@@ -9935,17 +9935,17 @@
     }
     wave.yield(%lits_2, %ok_9)
   }
-  %t35:u64 = load.scalar<u64>(Work, 96007)
-  %t36:u64 = isub(%t35, 1)
-  %t37:u64 = iadd(%t36, %fs)
-  %v_1:u64 = iadd(%t37, %lits_3)
-  %t38:bool = cmp.le(%v_1, 512)
-  %ok_11:bool = bit.and(%ok_10, %t38)
+  %t34:u64 = load.scalar<u64>(Work, 96007)
+  %t35:u64 = isub(%t34, 1)
+  %t36:u64 = iadd(%t35, %fs)
+  %v:u64 = iadd(%t36, %lits_3)
+  %t37:bool = cmp.le(%v, 512)
+  %ok_11:bool = bit.and(%ok_10, %t37)
   wave.if (%ok_11) {
-    %t34:u64 = load.scalar<u64>(Work, 96006)
-    %v:u64 = iadd(%t34, 1)
-    store.scalar(Work, 96006, %v)
-    store.scalar(Work, 96007, %v_1)
+    %t38:u64 = load.scalar<u64>(Work, 96006)
+    %v_1:u64 = iadd(%t38, 1)
+    store.scalar(Work, 96006, %v_1)
+    store.scalar(Work, 96007, %v)
   }
   wave.return(%ok_11)
 }

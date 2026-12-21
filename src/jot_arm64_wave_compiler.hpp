@@ -2387,7 +2387,7 @@ inline std::expected<Arm64CompiledUnit, std::string> compile_arm64_wave(const Un
                                            u.call_stack_bytes, E.abi.call_max_stack));
                 }
                 u.policy.max_depth = E.abi.call_max_depth;
-                u.policy.max_stack_bytes = E.abi.call_max_stack;
+                u.policy.max_stack_bytes = std::min(E.abi.call_max_stack, kArm64MaxFrameBytes);  // x86-64 admits up to 16384
             } else {
                 u.policy.max_depth = u.call_depth;
                 u.policy.max_stack_bytes = kArm64MaxFrameBytes;

@@ -58,7 +58,7 @@
 //     inside it), and with abi.call_graph(max_depth=D, max_stack_bytes=S, acyclic=true) E8 rel32 calls
 //     are admitted to helper entries (spans[1..]) from 16-byte-aligned call sites only; the static call
 //     graph must be acyclic (cfi.call_cycle), depth <= D (abi.call_depth_exceeded) and worst-case stack
-//     stack[i] = frame_bytes[i] + 8*P_i + max_{i->j}(8 + stack[j]) <= min(S, 4096) (abi.stack_bound_exceeded).
+//     stack[i] = frame_bytes[i] + 8*P_i + max_{i->j}(8 + stack[j]) <= min(S, 16384) (abi.stack_bound_exceeded).
 //     Without abi.call_graph, E8 stays abi.call.
 //
 // Phase 2.3 (PHASE_2_3_SPEC.md section 2.1) @axiom preconditions, bound into the contract MAC and
@@ -192,11 +192,11 @@ struct IrContract {
     uint32_t spill_max_scratch = 0;  // K (0 <= K <= 4096, K % 8 == 0)
     bool has_call_graph = false;     // abi.call_graph(max_depth=D, max_stack_bytes=S, acyclic=true)
     uint32_t call_max_depth = 0;     // D (1..16)
-    uint32_t call_max_stack_bytes = 0;  // S (1..4096)
+    uint32_t call_max_stack_bytes = 0;  // S (1..16384)
     struct IrFnSpec {                // one verified @fn <name>(params) -> RetType { proof.stack_bound(B) ... }
         std::string name;
         std::string ret_type;        // void | bool | i8..i64 | u8..u64 | f32 | f64
-        uint32_t stack_bound = 0;    // B (0..4096)
+        uint32_t stack_bound = 0;    // B (0..16384)
         std::vector<IrParamSpec> params;
         uint32_t local_bytes = 0;    // Phase 4.3: sum of its local.buf sizes (each rounded up to 32 B)
     };
@@ -249,8 +249,8 @@ inline constexpr uint32_t kSpillMaxFrame = 4096;  // < one 4 KiB guard page: __c
 // Phase 2.2 limits.
 inline constexpr uint32_t kSpillAutoMaxScratch = 4096;   // abi.spill_frame(auto, max_scratch=K): K <= 4096, K % 8 == 0
 inline constexpr uint32_t kCallGraphMaxDepth = 16;       // abi.call_graph(max_depth=D): 1 <= D <= 16
-inline constexpr uint32_t kCallGraphMaxStack = 4096;     // abi.call_graph(max_stack_bytes=S): 1 <= S <= 4096
-inline constexpr uint32_t kFnStackBoundMax = 4096;       // @fn proof.stack_bound(B): 0 <= B <= 4096
+inline constexpr uint32_t kCallGraphMaxStack = 16384;    // abi.call_graph(max_stack_bytes=S): 1 <= S <= 16384 (every frame <= kSpillMaxFrame)
+inline constexpr uint32_t kFnStackBoundMax = 16384;      // @fn proof.stack_bound(B): 0 <= B <= 16384
 // Phase 4.3 local.buf<T, N>: one buffer <= 2048 B; each buffer occupies its size rounded up to 32 B at the bottom of the
 // function's automatic frame scratch ([rsp + 16X, rsp + 16X + L)). The local bytes L of every function are added to its
 // proof.stack_bound and (along the deepest chain) to abi.call_graph(max_stack_bytes) -- never above 16384 B in total, and
@@ -901,7 +901,7 @@ inline std::expected<uint32_t, std::string> parse_spill_frame_auto(std::string_v
     return uint32_t(*k);
 }
 
-// abi.call_graph(max_depth=D, max_stack_bytes=S, acyclic=true): 1 <= D <= 16, 1 <= S <= 4096.
+// abi.call_graph(max_depth=D, max_stack_bytes=S, acyclic=true): 1 <= D <= 16, 1 <= S <= 16384.
 inline std::expected<std::pair<uint32_t, uint32_t>, std::string> parse_call_graph(std::string_view head) {
     auto c = parse_call(head);
     if (!c || c->name != "abi.call_graph" || c->args.size() != 3 || !starts_with(c->args[0], "max_depth=") ||
@@ -2835,8 +2835,9 @@ inline IrCheckResult verify_ir(const UnitIR& ir) {
         // idx < end, where the facts come from
         //   * the guards dominating the store: wave.if (%c) bodies and the statements after a wave.cond(%c), %c a
         //     conjunction (bit.and) of cmp.lt(idx, end) / cmp.gt(end, idx) / cmp.ge(idx, begin) / cmp.le(begin, idx);
-        //   * induction: wave.while iter(%i = begin | x>=begin, ..) whose every top-level wave.yield passes iadd(%i, 1)
-        //     (the yield runs after the wave.cond, so %i + 1 <= end never wraps) gives %i >= begin in its body;
+        //   * induction: wave.while iter(%i = begin | x>=begin, ..) whose every top-level wave.yield passes iadd(%i, 1) after
+        //     a wave.cond(%c) with cmp.lt(%i, x) / cmp.gt(x, %i) in its conjunction (%i < x <= 2^64 - 1: %i + 1 never
+        //     wraps) gives %i >= begin in its body. Without such a guard the counter could pass 2^64 and restart below begin;
         //     wave.for %i = begin | x>=begin to end step 1 gives both.
         // Only names with exactly one definition carry facts. Vector stores (several elements, possibly past end) into
         // MutOut and MutOut handed to a helper that writes it (transitively) are refused: no helper sees begin / end.
@@ -2946,6 +2947,16 @@ inline IrCheckResult verify_ir(const UnitIR& ir) {
                     f.ge.insert(a1);
                 }
             };
+            // the conjunction c holds v < x (or x > v) for some x: v is not the greatest u64
+            const auto below = [&](const auto& self, std::string_view c, std::string_view v, int depth) -> bool {
+                c = trim(c);
+                const auto it = defs.find(c);
+                if (depth > 16 || it == defs.end() || !unique(c)) return false;
+                const auto cl = parse_call(it->second);
+                if (!cl || cl->args.size() != 2) return false;
+                if (cl->name == "bit.and") return self(self, cl->args[0], v, depth + 1) || self(self, cl->args[1], v, depth + 1);
+                return (cl->name == "cmp.lt" && trim(cl->args[0]) == v) || (cl->name == "cmp.gt" && trim(cl->args[1]) == v);
+            };
             const auto ge = [&](const Facts& f, std::string_view x) { return x == B || (unique(x) && f.ge.count(x)); };
             const auto is_succ = [&](std::string_view y, std::string_view v) {  // y = iadd(v, 1) | iadd(1, v)
                 const auto it = defs.find(trim(y));
@@ -3003,12 +3014,16 @@ inline IrCheckResult verify_ir(const UnitIR& ir) {
                                 const std::string v(trim(std::string_view(binds[k]).substr(0, e)));
                                 const std::string_view init = trim(std::string_view(binds[k]).substr(e + 3));
                                 if (!unique(v) || !ge(f, init)) continue;
-                                bool ok = true, seen = false;
+                                bool ok = true, seen = false, bounded = false;
                                 for (const Stmt& y : st.body) {
+                                    if (starts_with(y.head, "wave.cond(")) {
+                                        const auto c = inner(y.head, "wave.cond(");
+                                        bounded = bounded || (c && below(below, *c, v, 0));
+                                    }
                                     if (!starts_with(y.head, "wave.yield(")) continue;
                                     seen = true;
                                     const auto yc = parse_call(y.head);
-                                    ok = ok && yc && k < yc->args.size() && is_succ(yc->args[k], v);
+                                    ok = ok && bounded && yc && k < yc->args.size() && is_succ(yc->args[k], v);
                                 }
                                 if (ok && seen) g.ge.insert(v);
                             }
@@ -5875,6 +5890,15 @@ inline VerificationCertificate verify_x64_multi(std::span<const uint8_t> code, c
         cert.call_graph_depth = uint32_t(std::min<uint64_t>(depth[0], UINT32_MAX));
         cert.call_graph_max_stack = uint32_t(std::min<uint64_t>(stack[0], UINT32_MAX));
         for (size_t i = 0; i < n; ++i) cert.fn_stack_bytes.push_back(uint32_t(std::min<uint64_t>(stack[i], UINT32_MAX)));
+        // Phase 4.6A: a chain of frames may take more than one page, so no frame may step over the guard page. The lowest push
+        // is stored; the next store of a function with a full 4096-byte frame that calls is the return address 4104 B below it.
+        for (size_t i = 0; i < n; ++i) {
+            if (!fns[i].callees.empty() && uint64_t(fns[i].frame) + 8 > kSpillMaxFrame) {
+                add("abi.stack_bound_exceeded", std::format("function '{}'", spans[i].name),
+                    std::format("a frame of {} B plus the return address of a call exceeds the {} B a function may step down at once "
+                                "(one guard page)", fns[i].frame, kSpillMaxFrame));
+            }
+        }
         if (pol.call_graph && depth[0] > pol.max_depth) {
             add("abi.call_depth_exceeded", "call graph",
                 std::format("worst-case call depth {} exceeds abi.call_graph(max_depth={})", depth[0], pol.max_depth));
@@ -5892,7 +5916,7 @@ inline VerificationCertificate verify_x64_multi(std::span<const uint8_t> code, c
             };
             lr(lr, i);
         }
-        uint64_t limit = pol.call_graph ? std::min<uint64_t>(pol.max_stack_bytes, kCallGraphMaxStack) : kCallGraphMaxStack;
+        uint64_t limit = pol.call_graph ? std::min<uint64_t>(pol.max_stack_bytes, kCallGraphMaxStack) : kSpillMaxFrame;
         if (lreach[0] != 0) limit = std::min<uint64_t>(limit + lreach[0], kCallGraphMaxStackLocal);
         if (stack[0] > limit) {
             add("abi.stack_bound_exceeded", "call graph",

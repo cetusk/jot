@@ -29,7 +29,7 @@
   wave.return(%o4)
 }
 @fn strconv_put_dec(D:region_mut<u8,M>, M:u64, at:u64, v:u64, nd:u64) -> u64 {
-  proof.stack_bound(64)
+  proof.stack_bound(128)
   wave.while iter(%i1 = nd, %i2 = v) -> (%o3, %o4) {
     proof.terminates(max_steps = 32)
     %t5:u64 = isub(%i1, 1)
@@ -89,7 +89,7 @@
   wave.return(%t6)
 }
 @fn strconv_fmt_u64(D:region_mut<u8,M>, M:u64, at:u64, v:u64) -> u64 {
-  proof.stack_bound(128)
+  proof.stack_bound(192)
   %r1:u64 = call.direct(strconv_ndigits_u64, v)
   %b2:bool = cmp.le(at, M)
   %t3:u64 = isub(M, at)
@@ -123,7 +123,7 @@
   wave.return(%y6)
 }
 @fn strconv_fmt_i64(D:region_mut<u8,M>, M:u64, at:u64, v:i64) -> u64 {
-  proof.stack_bound(128)
+  proof.stack_bound(192)
   %t1:u64 = cast.zext<u64>(v)
   %c2:i64 = const.i64(0)
   %b3:bool = cmp.lt(v, %c2)
@@ -155,7 +155,7 @@
   wave.return(%y16)
 }
 @fn strconv_fmt_f64_fixed(D:region_mut<u8,M>, M:u64, at:u64, x:f64, digits:u64) -> u64 {
-  proof.stack_bound(256)
+  proof.stack_bound(448)
   %t1:u64 = bitcast.f64_u64(x)
   %t2:u64 = bit.shr(%t1, 63)
   %b3:bool = cmp.ne(%t2, 0)
@@ -597,7 +597,7 @@
   wave.return(%t184)
 }
 @fn strconv_fmt_f64_sci(D:region_mut<u8,M>, M:u64, at:u64, x:f64, digits:u64) -> u64 {
-  proof.stack_bound(448)
+  proof.stack_bound(704)
   %z:u64 = const.u64(0)
   %c1:u64 = const.u64(1)
   %bits:u64 = cast.bitcast_f64_to_u64(x)
@@ -736,7 +736,7 @@
   wave.return(%y)
 }
 @fn strconv_fmt_f64_general(D:region_mut<u8,M>, M:u64, at:u64, x:f64, digits:u64) -> u64 {
-  proof.stack_bound(576)
+  proof.stack_bound(768)
   %bits:u64 = cast.bitcast_f64_to_u64(x)
   %mask:u64 = const.u64(9223372036854775807)
   %abits:u64 = bit.and(%bits, %mask)

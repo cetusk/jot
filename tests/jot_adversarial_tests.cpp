@@ -4203,8 +4203,8 @@ void test_contracts22(const Phase22& p) {
     for (const auto& [from, to] : std::initializer_list<std::pair<const char*, const char*>>{
              {"@module modular_hash\n", ""}, {"@fn mix_u64", "@fn Mix"}, {"@fn mix_u64", "@fn score_packet"},
              {"x:u64, k:u64", "x:u64, x:u64"}, {"x:u64, k:u64", "x:u64, k:u64, a:u64, b:u64, c:u64"},
-             {"  proof.stack_bound(64)\n", ""}, {"stack_bound(64)", "stack_bound(4097)"},
-             {"max_depth=2", "max_depth=0"}, {"max_stack_bytes=512", "max_stack_bytes=4097"},
+             {"  proof.stack_bound(64)\n", ""}, {"stack_bound(64)", "stack_bound(16385)"},
+             {"max_depth=2", "max_depth=0"}, {"max_stack_bytes=512", "max_stack_bytes=16385"},
              {"acyclic=true", "acyclic=false"}, {"max_scratch=256", "max_scratch=7"}, {"max_scratch=256", "max_scratch=4104"}})
         check(!verify_ir(mutate(m, from, to)).ok, to);
     for (int k : {0, 8, 4096})
@@ -7015,7 +7015,7 @@ void tables_and_jit() {
 }
 
 void scale() {
-    check(kMaxFunctionSpans == 1024 && kSpillMaxFrame == 4096 && kCallGraphMaxStack == 4096 && kCallGraphMaxDepth == 16 &&
+    check(kMaxFunctionSpans == 1024 && kSpillMaxFrame == 4096 && kCallGraphMaxStack == 16384 && kCallGraphMaxDepth == 16 &&
           kWhileMaxSteps == 16777216 && kCertSchema == "JOT-CERT/6" && kProofCacheSchema == "JOT-CACHE/6" &&
           kHybridVerifierSchema.starts_with("JOT-HYBRID/8 "), "S2 budgets and schema compatibility");
     Bytes code;
@@ -7228,7 +7228,7 @@ void review_imports(const fs::path& dir, Expect expect) {
            diagnostic(mutate(demo, "Path, %plen, Out, %slen", "Path, %plen, Out"), "ir.cap_op"), "S2 capability arity");
     const auto module = [&](std::string_view from, std::string_view to) { return verify_ir(mutate(demo, from, to)).ok; };
     expect(module("max_depth=1", "max_depth=16") && !module("max_depth=1", "max_depth=17"), "S2 depth limit");
-    expect(module("max_stack_bytes=512", "max_stack_bytes=4096") && !module("max_stack_bytes=512", "max_stack_bytes=4097"), "S2 stack limit");
+    expect(module("max_stack_bytes=512", "max_stack_bytes=16384") && !module("max_stack_bytes=512", "max_stack_bytes=16385"), "S2 stack limit");
     expect(module("max_scratch=256", "max_scratch=4096") && !module("max_scratch=256", "max_scratch=4104"), "S2 scratch limit");
     expect(verify_ir(swap22("16777216")).ok && !verify_ir(swap22("16777217")).ok, "S2 while budget limit");
 }

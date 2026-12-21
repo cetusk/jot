@@ -5901,6 +5901,7 @@ private:
     std::array<std::vector<int>, 2> global_; // class-local -> vreg
     std::array<std::vector<NodeSet>, 2> adj_;
     std::vector<int> range_len_;
+    std::array<std::vector<NodeSet>, 2> live_;  // per class: the values live before every instruction
     std::array<long, 2> excess_{};           // per class: sum over all instructions of (live values - registers), if positive
     std::vector<uint16_t> cross_;            // vreg -> registers clobbered by a call.direct it is live across
     std::vector<std::pair<int, int>> copies_[2];
@@ -6075,6 +6076,7 @@ private:
         copies_[0].clear();
         copies_[1].clear();
         excess_ = {0, 0};
+        for (auto& l : live_) l.assign(n, NodeSet{});
         auto edge = [&](int a, int b) {
             if (a == b || cls(a) != cls(b)) return;
             const int c = cls(a);
@@ -6129,6 +6131,7 @@ private:
                 for_defs(m, [&](int d) { live[size_t(cls(d))].reset(lidx(d)); });
                 for_uses(m, [&](int v) { live[size_t(cls(v))].set(lidx(v)); });
                 for (int c = 0; c < 2; ++c) {
+                    live_[size_t(c)][i] = live[size_t(c)];
                     live[size_t(c)].each([&](int k) { ++range_len_[size_t(global_[size_t(c)][size_t(k)])]; });
                     excess_[size_t(c)] += std::max(0, live[size_t(c)].count() - std::popcount(uint32_t(c ? A.vecs : A.gprs)));
                 }
@@ -6140,7 +6143,12 @@ private:
     int failed_class_ = -1;
     bool probing_ = false;  // relieve(): bound the search for a coloring of a speculative split
 
+    // vreg -> member of the clique that ruled out the last coloring (empty: the bounded search gave up). Only a relief that
+    // takes one of them out of the registers can help.
+    std::vector<char> obstacle_;
+
     bool color_all(bool conservative) {
+        obstacle_.clear();
         phys.assign(L.vregs.size(), -1);
         coalesced_ = 0;
         for (int c = 0; c < 2; ++c) {
@@ -6255,7 +6263,12 @@ private:
             g[size_t(i)].each([&](int k) { clash |= col[size_t(k)] == col[size_t(i)]; });
             if (clash) return false;
         }
-        if (larger_clique(g, nodes, std::popcount(regmask))) return false;  // no coloring exists: skip the bounded search
+        NodeSet clash;
+        if (uncolorable(g, nodes, col, forbid, regmask, clash)) {  // no coloring exists: skip the bounded search
+            obstacle_.assign(L.vregs.size(), 0);
+            for (int i = 0; i < nv; ++i) obstacle_[size_t(global_[size_t(c)][size_t(i)])] = clash.test(find(i));
+            return false;
+        }
         // Loop-invariant scalar constants and parameters fill the volatile file from the top: temporaries keep the low registers.
         std::vector<char> pinned(size_t(nv), c == 1);
         for (int i = 0; i < nv; ++i) {
@@ -6320,11 +6333,49 @@ private:
         return true;
     }
 
-    // A clique of more than k nodes, found greedily from every node (false: none found, which proves nothing).
-    static bool larger_clique(const std::vector<NodeSet>& g, const std::vector<int>& nodes, int k) {
+    // True only when no coloring exists: some register set S and a clique of more than |S| uncolored values that may only take
+    // registers of S. A value's registers are the file without those it must avoid and those its fixed neighbours hold; S runs
+    // over the whole file and over every register set of some value (values live across a call: the callee-saved registers).
+    static bool uncolorable(const std::vector<NodeSet>& g, const std::vector<int>& nodes, const std::vector<int>& col,
+                            const std::vector<uint32_t>& forbid, uint32_t file, NodeSet& clash) {
+        if (larger_clique(g, nodes, std::popcount(file), clash)) return true;
+        std::vector<std::pair<uint32_t, int>> may;  // (registers, value)
+        std::set<uint32_t> sets;
+        for (int i : nodes) {
+            if (col[size_t(i)] >= 0) continue;
+            uint32_t m = file & ~forbid[size_t(i)];
+            g[size_t(i)].each([&](int k) {
+                if (col[size_t(k)] >= 0) m &= ~(1u << col[size_t(k)]);
+            });
+            if (m == 0) {
+                clash = NodeSet{};
+                clash.set(i);
+                return true;
+            }
+            may.emplace_back(m, i);
+            sets.insert(m);
+        }
+        for (const uint32_t s : sets) {
+            NodeSet in;
+            std::vector<int> members;
+            for (const auto& [m, i] : may) {
+                if ((m & ~s) != 0) continue;
+                in.set(i);
+                members.push_back(i);
+            }
+            const int k = std::popcount(s);
+            if (int(members.size()) > k && larger_clique(g, members, k, clash, &in)) return true;
+        }
+        return false;
+    }
+
+    // A clique of more than k nodes (`clique`), found greedily from every node (false: none found, which proves nothing).
+    static bool larger_clique(const std::vector<NodeSet>& g, const std::vector<int>& nodes, int k, NodeSet& clique, const NodeSet* within = nullptr) {
         for (int s : nodes) {
-            NodeSet cand = g[size_t(s)];
+            NodeSet cand = within != nullptr ? g[size_t(s)] & *within : g[size_t(s)];
             int n = 1;
+            clique = NodeSet{};
+            clique.set(s);
             for (int left = cand.count(); left > 0 && n + left > k;) {
                 int best = -1, most = -1;
                 cand.each([&](int v) {
@@ -6334,6 +6385,7 @@ private:
                         most = d;
                     }
                 });
+                clique.set(best);
                 cand = cand & g[size_t(best)];
                 left = most;
                 ++n;
@@ -6871,6 +6923,132 @@ private:
     // round, and values that never live at the same time share a slot.
     static constexpr int kLarge = 448;
     bool large_ = false;
+    static constexpr size_t kProbes = 8;  // relieve(): candidates evaluated on the rewritten code (dce + build), per round
+
+    // What a relief is expected to gain, read off the live sets of the current code: the excess pressure its class loses and
+    // the interference edges that go away. relieve() ranks every candidate by it and rewrites the code only for the best few.
+    struct Gain {
+        long excess = 0, edges = 0;
+    };
+    class Forecast {
+    public:
+        explicit Forecast(const Allocator& ra) : R(ra), c_(size_t(ra.failed_class_)), code_(ra.L.code) {
+            const size_t n = code_.size();
+            const uint32_t file = c_ ? R.A.vecs : R.A.gprs;
+            regs_ = std::popcount(file);
+            keep_ = std::popcount(file & ~(c_ ? 0x003Fu : uint32_t(kVolatileGprs)));
+            in_.resize(n);
+            across_.assign(n, 0);
+            drop_.assign(n, 0);
+            base_.assign(n, 0);
+            range_.resize(size_t(R.nv_[c_]));
+            uses_.resize(range_.size());
+            defs_.resize(range_.size());
+            for (size_t i = 0; i < n; ++i) {
+                const MInst& m = code_[i];
+                in_[i] = R.live_[c_][i].count();
+                R.live_[c_][i].each([&](int k) { range_[size_t(k)].push_back(int(i)); });
+                R.for_uses(m, [&](int v) { note(uses_, v, i); });
+                R.for_defs(m, [&](int v) { note(defs_, v, i); });
+            }
+            for (size_t i = 0; i < n; ++i) {
+                const MInst& m = code_[i];
+                if ((m.op == MOp::Call || m.op == MOp::CapCall) && i + 1 < n) {
+                    across_[i] = in_[i + 1] - (m.def >= 0 && R.cls(m.def) == int(c_) && live(m.def, i + 1) ? 1 : 0);
+                }
+            }
+        }
+
+        Gain operator()(const Relief& r, bool edges) {
+            Gain g;
+            split(r.v, r.group, g, edges);
+            for (const auto& [v, group] : r.also) split(v, group, g, edges);
+            for (const int i : touched_) {
+                const size_t p = size_t(i);
+                const int d = drop_[p] - base_[p];
+                g.excess += over(in_[p], regs_) - over(in_[p] - d, regs_);
+                if (across_[p] != 0) g.excess += over(across_[p], keep_) - over(across_[p] - d, keep_);
+                drop_[p] = base_[p] = 0;
+            }
+            touched_.clear();
+            return g;
+        }
+
+    private:
+        const Allocator& R;
+        size_t c_;
+        const std::vector<MInst>& code_;
+        int regs_ = 0, keep_ = 0;
+        std::vector<int> in_, across_;               // live values before every instruction, across every call
+        std::vector<std::vector<int>> range_, uses_, defs_;  // per value, ascending
+        std::vector<int> drop_, base_, touched_;     // values leaving an instruction, the base pointer joining it
+
+        static long over(int n, int k) { return std::max(0, n - k); }
+        bool live(int v, size_t i) const { return R.live_[size_t(R.cls(v))][i].test(R.local_[size_t(v)]); }
+        void note(std::vector<std::vector<int>>& at, int v, size_t i) {
+            if (R.cls(v) != int(c_)) return;
+            auto& l = at[size_t(R.local_[size_t(v)])];
+            if (l.empty() || l.back() != int(i)) l.push_back(int(i));
+        }
+
+        void split(int v, int group, Gain& g, bool edges) {
+            const size_t k = size_t(R.local_[size_t(v)]);
+            const std::vector<int>& uses = uses_[k];
+            const VReg& o = R.L.vregs[size_t(v)];
+            long fresh = 0;  // interference edges of the temporaries
+            // the loops that share one copy, and the uses that take their own
+            std::map<int, NodeSet> shared;
+            std::vector<std::pair<int, int>> own;  // [first, last] use: a dispatch chain of compares shares its copy
+            const int def_loop = defs_[k].empty() ? -1 : code_[size_t(defs_[k].front())].loop;
+            for (const int u : uses) {
+                const int l = group == 0 ? -1 : R.shared_loop(code_[size_t(u)].loop, def_loop, group);
+                if (l >= 0) shared.emplace(l, NodeSet{});
+                else if (group != 0 && R.foldable(code_[size_t(u)], v)) continue;
+                else if (!own.empty() && std::all_of(code_.begin() + own.back().second, code_.begin() + u + (group == 0 ? 1 : 0), compares)) own.back().second = u;
+                else own.emplace_back(u, u);
+            }
+            int base = -1;
+            if (group != 0 && c_ == 0) {
+                if (o.remat == Remat::Iota || o.remat == Remat::Iota4) base = R.L.rodata >= 0 ? R.L.rodata : R.L.ctx;
+                else if (o.remat != Remat::Imm && o.remat < Remat::VZero) base = R.L.ctx;
+            }
+            const bool pointer = base >= 0 && size_t(base) < R.local_.size() && R.local_[size_t(base)] >= 0;
+            auto at = own.begin();
+            for (const int i : range_[k]) {
+                int l = code_[size_t(i)].loop;
+                while (l >= 0 && !shared.contains(l)) l = R.L.loops[size_t(l)].parent;
+                if (l >= 0) {
+                    if (edges) shared[l] |= R.live_[c_][size_t(i)];
+                    continue;  // its copy lives here instead
+                }
+                while (at != own.end() && at->second < i) ++at;
+                if (at != own.end() && at->first <= i) continue;
+                if (drop_[size_t(i)]++ == 0) touched_.push_back(i);
+                if (base >= 0 && !(pointer && live(base, size_t(i)))) base_[size_t(i)] = 1;
+            }
+            for (const auto& [first, last] : own) {
+                g.excess -= over(in_[size_t(first)] - 1, regs_);  // the reload in front of the use
+                if (!edges) continue;
+                NodeSet seen = R.live_[c_][size_t(first)];
+                for (int i = first + 1; i <= last; ++i) seen |= R.live_[c_][size_t(i)];
+                if (group == 0 && std::ranges::binary_search(defs_[k], last) && size_t(last) + 1 < in_.size()) seen |= R.live_[c_][size_t(last) + 1];
+                fresh += seen.count() - 1;
+            }
+            for (const auto& [l, seen] : shared) {
+                const size_t mark = R.loop_mark(l);
+                g.excess -= over(in_[mark] - 1, regs_);
+                if (edges) fresh += std::max(0, seen.count() - 1);
+            }
+            if (group == 0) {
+                for (const int d : defs_[k]) {
+                    if (size_t(d) + 1 >= in_.size()) continue;
+                    g.excess -= over(in_[size_t(d) + 1], regs_);  // the store behind the definition
+                    if (edges && !std::ranges::binary_search(uses, d)) fresh += in_[size_t(d) + 1] - 1;
+                }
+            }
+            if (edges) g.edges += 2 * (R.adj_[c_][k].count() - fresh);
+        }
+    };
     bool relieve() {
         if (failed_class_ < 0) return false;
         std::vector<Relief> cand = reliefs();
@@ -6885,12 +7063,6 @@ private:
         }
         const size_t c = size_t(failed_class_);
         const long excess0 = excess_[c];
-        auto edges = [&] {
-            long n = 0;
-            for (const NodeSet& a : adj_[c]) n += a.count();
-            return n;
-        };
-        const long edges0 = edges();
         const std::vector<MInst> code0 = L.code;
         const std::vector<VReg> vregs0 = L.vregs;
         const size_t prov0 = L.prov.size();
@@ -6905,40 +7077,42 @@ private:
             slot_bytes = slots0;
             failed_class_ = failed0;
         };
-        const Relief* best = nullptr;
-        double best_score = 0;
-        int tried = 0;
+        // Rank every candidate by its forecast. Rewritten and colored are only the cheapest ones that are expected to bring the
+        // pressure down to the register file and that break the clique in the way.
         struct Scored {
             double score = 0;
             long gain = 0;
             const Relief* r = nullptr;
         };
-        std::vector<Scored> scored;  // large functions only
-        for (const Relief& r : cand) {
-            if (!apply(r)) {
-                restore();
-                continue;
+        std::vector<Scored> scored;
+        std::vector<const Relief*> probes;
+        {
+            const auto breaks = [&](int v) { return obstacle_.empty() || obstacle_[size_t(v)] != 0; };
+            Forecast forecast(*this);
+            for (const Relief& r : cand) {
+                const Gain g = forecast(r, excess0 == 0);
+                const long gain = excess0 > 0 ? g.excess : g.edges;
+                if (gain > 0) scored.push_back({double(gain) / r.cost, gain, &r});
+                if (probes.size() < kProbes && excess_[1 - c] == 0 && g.excess >= excess0 &&
+                    (breaks(r.v) || std::ranges::any_of(r.also, [&](const auto& q) { return breaks(q.first); }))) {
+                    probes.push_back(&r);
+                }
             }
-            dce();
-            build();
-            if (excess_[0] == 0 && excess_[1] == 0 && tried < 48) {
-                ++tried;
+        }
+        std::stable_sort(scored.begin(), scored.end(), [](const Scored& a, const Scored& b) { return a.score > b.score; });
+        for (const Relief* r : probes) {
+            if (apply(*r)) {
+                dce();
+                build();
                 probing_ = true;
-                const bool ok = color_all(false) || color_all(true);
+                const bool ok = excess_[0] == 0 && excess_[1] == 0 && (color_all(false) || color_all(true));
                 probing_ = false;
                 if (ok) return true;
             }
-            const double gain = excess0 > 0 ? double(excess0 - excess_[c]) : double(edges0 - edges());
-            if (large_ && excess0 > 0 && gain > 0) scored.push_back({gain / r.cost, long(gain), &r});
-            if (gain > 0 && gain / r.cost > best_score) {
-                best_score = gain / r.cost;
-                best = &r;
-            }
             restore();
         }
-        if (!scored.empty() && strategy_ != Strategy::Range) {
+        if (large_ && excess0 > 0 && !scored.empty() && strategy_ != Strategy::Range) {
             // the best values of this round together, up to a quarter of the excess pressure
-            std::stable_sort(scored.begin(), scored.end(), [](const Scored& a, const Scored& b) { return a.score > b.score; });
             std::set<int> done;
             long gain = 0;
             for (const Scored& k : scored) {
@@ -6947,7 +7121,12 @@ private:
             }
             return true;
         }
-        if (best && strategy_ != Strategy::Range) return apply(*best);
+        if (strategy_ != Strategy::Range) {
+            for (const Scored& s : scored) {
+                if (apply(*s.r)) return true;
+                restore();
+            }
+        }
         for (const Relief& r : cand) {
             if (apply(r)) return true;
             restore();
@@ -7684,7 +7863,13 @@ inline std::expected<CompiledUnit, std::string> compile_wave_unit(const UnitIR& 
         const size_t n = E.fns.size();
         for (size_t i = 1; i <= n; ++i) {
             progs.push_back(std::make_unique<wave::Program>());
-            wave::Parser(*progs.back()).parse_fn(ir, E, int(i));
+            try {
+                wave::Parser(*progs.back()).parse_fn(ir, E, int(i));
+            } catch (const std::exception& e) {
+                const std::string tag = "@fn " + E.fns[i - 1].name;
+                if (std::string_view(e.what()).find(tag) != std::string_view::npos) throw;
+                wave::fail(std::format("{}: {}", tag, e.what()));
+            }
         }
         const bool module = n > 0;
         bool any_call = false;

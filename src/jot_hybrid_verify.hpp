@@ -885,6 +885,17 @@ struct UnitModel {
         }
         return nullptr;
     }
+    // The region number a local.buf has in a capability trace (never one of a region parameter); -1: unknown.
+    int local_id(std::string_view body, std::string_view name) const {
+        int id = 1 << 16;
+        for (const auto& [b, v] : locals) {
+            for (const LocalBuf& l : v) {
+                if (b == body && l.name == name) return id;
+                ++id;
+            }
+        }
+        return -1;
+    }
     const LocalBuf* any_local(std::string_view name) const {
         for (const auto& [b, v] : locals) {
             for (const LocalBuf& l : v) {
@@ -1136,6 +1147,37 @@ inline std::optional<StructField> field_path(const TypeRegistry& T, const Struct
     f.align = scalar_align(*st);
     return f;
 }
+
+// The scalars one value of type `n` is made of, by offset: the fields of a struct, the elements of an array<T, K>, recursively.
+// Anything else (an enum: tag and payload share the bytes of its variants) counts as 8-byte words.
+struct ScalarLeaf {
+    std::string type_name;
+    size_t offset = 0, size = 0;  // size <= 8
+};
+inline void scalar_leaves(const TypeRegistry& T, const std::string& n, size_t at, size_t size, std::vector<ScalarLeaf>& out, unsigned depth = 0) {
+    if (const StructDecl* sd = depth < 64 ? T.find_struct(n) : nullptr) {
+        for (const StructField& f : sd->fields) scalar_leaves(T, f.type_name, at + f.offset, f.size, out, depth + 1);
+        return;
+    }
+    if (const auto a = depth < 64 ? parse_array_type(n) : std::nullopt) {
+        const size_t es = size / a->len;
+        for (size_t k = 0; k < a->len; ++k) scalar_leaves(T, a->elem, at + k * es, es, out, depth + 1);
+        return;
+    }
+    if (size <= 8) {
+        out.push_back(ScalarLeaf{n, at, size});
+        return;
+    }
+    for (size_t k = 0; k < size; k += 8) out.push_back(ScalarLeaf{"", at + k, std::min<size_t>(8, size - k)});
+}
+inline std::vector<ScalarLeaf> scalar_leaves(const TypeRegistry& T, const std::string& n, size_t size) {
+    std::vector<ScalarLeaf> out;
+    scalar_leaves(T, n, 0, size, out);
+    return out;
+}
+
+// A wave.while with or without iter values (a loop without any has the bare head).
+inline bool is_while_head(std::string_view h) { return h == "wave.while" || h.starts_with("wave.while "); }
 
 inline UnitModel build_model(const UnitIR& source) {
     UnitModel M;
@@ -1472,7 +1514,7 @@ inline UnitModel build_model(const UnitIR& source) {
     scan(M.wave->body);
     std::function<void(const std::vector<Stmt>&)> count22 = [&](const std::vector<Stmt>& body) {
         for (const Stmt& s : body) {
-            M.n_while += s.head.starts_with("wave.while ");
+            M.n_while += is_while_head(s.head);
             M.n_if += s.head.starts_with("wave.if (");
             M.n_switch += s.head.starts_with("wave.switch (");
             M.n_checked += s.head.find(".checked(") != std::string::npos;
@@ -1687,7 +1729,7 @@ inline std::map<std::string, std::string, std::less<>> value_types(const std::ve
     std::function<void(const std::vector<Stmt>&)> go = [&](const std::vector<Stmt>& b) {
         for (const Stmt& s : b) {
             if (auto d = parse_def(s.head); d && !d->type.empty()) t[d->lhs] = d->type;
-            const bool loop = s.head.starts_with("wave.for ") || s.head.starts_with("wave.while ");
+            const bool loop = s.head.starts_with("wave.for ") || is_while_head(s.head);
             if (loop || s.head.starts_with("wave.if (") || s.head.starts_with("wave.switch (")) {
                 const CfHead c = parse_cf_head(s.head);
                 for (size_t k = 0; k < c.iters.size(); ++k) {
@@ -7109,6 +7151,19 @@ private:
 //            exceeds the budget is inconclusive (truncated); a run that finishes must still cover
 //            every region, so code that truncates the u64 trip count to 32 bits (and therefore
 //            finishes almost immediately) is caught.
+// The local.buf slices of one function's frame: [rsp + off, rsp + off + bytes) while its body runs.
+struct LocalFrame {
+    uint64_t first = 0, end = 0;  // the code of the function
+    struct Slice {
+        uint64_t off = 0, bytes = 0;
+        int id = -1;  // UnitModel::local_id
+    };
+    std::vector<Slice> slices;
+};
+namespace p22 {
+inline std::vector<LocalFrame> map_locals(const UnitModel& M, std::span<const XInst> A);
+}  // namespace p22
+
 class TripRun {
 public:
     // X is the entry function; a Phase 2.2 @module interprets its direct calls through M.xall (the whole buffer,
@@ -7153,6 +7208,7 @@ public:
         wcov_.assign(M.params.size(), Cover{});
         region_stores_.assign(M.params.size(), 0);
         dd_.assign(M.params.size(), false);
+        if (M.cap_gate) locals_ = p22::map_locals(M, X_);
     }
 
     std::vector<std::string> violations;
@@ -7468,6 +7524,7 @@ private:
     std::vector<int64_t> region_bytes_;
     std::vector<uint64_t> region_stores_;
     std::vector<Cover> rcov_, wcov_;  // per region: bytes read / bytes written (concrete runs)
+    std::vector<LocalFrame> locals_;  // Phase 4.6: the local.buf slices a capability call may name
     std::vector<bool> dd_;            // per region: accessed at a data-dependent offset
 
     std::string run_name() const { return concrete_ ? std::format("{} = {} run:", M_.trip_name(), n_) : std::string("zero-trip"); }
@@ -7775,6 +7832,22 @@ private:
         return GV{};
     }
 
+    // Phase 4.6: [off, off + len) of the stack is part of one local.buf of a live frame (the running function's or a caller's).
+    bool in_local(size_t i, const AState& s, int64_t off, uint64_t len) const {
+        const auto within = [&](size_t pc, int64_t rsp) {
+            for (const LocalFrame& f : locals_) {
+                if (pc < f.first || pc >= f.end) continue;
+                for (const LocalFrame::Slice& l : f.slices) {
+                    const int64_t at = off - rsp - int64_t(l.off);
+                    if (at >= 0 && uint64_t(at) <= l.bytes && len <= l.bytes - uint64_t(at)) return true;
+                }
+            }
+            return false;
+        };
+        if (within(X_[i].offset, s.g[4].off)) return true;
+        return std::ranges::any_of(s.calls, [&](const AState::CallFrame& c) { return within(X_[c.ret - 1].offset, c.rsp_off + 8); });
+    }
+
     // Phase 2.4: `call __jot_cap_gate` against the abstract host. The TCB proved `mov ecx, <CapOpId>` immediately precedes
     // the call and that the op is granted; here: rsp is 16-byte aligned at the call with the gate's 48 B (return address +
     // `sub rsp, 40`) inside the frame window, rdx == &KernelCtx, ecx a known CapOpId, every argument slot of the operation
@@ -7840,13 +7913,27 @@ private:
             const GV b = s.cap_args[k];
             const uint64_t fixed = cap_fixed_bytes(sig[k]);
             const GV len = fixed ? GV::C(fixed) : k + 1 < abi::kCapArgsMax ? s.cap_args[k + 1] : GV{};
+            const bool write = sig[k] == 'W' || sig[k] == 'Q' || sig[k] == 'P';
+            if (b.k == GV::Stk && b.region == kLocalRegion) {  // Phase 4.6: a local.buf, whose elements stay unknown
+                if (b.unk_off || len.k != GV::Const || !in_local(i, s, b.off, len.c)) {
+                    violation(i, std::format("{}: argument {} is not a constant length inside one local.buf of a live frame", name, k));
+                    return false;
+                }
+                if (write) {
+                    const auto hit = [&](const auto& e) { return e.first + 32 > b.off && e.first < b.off + int64_t(len.c); };
+                    std::erase_if(s.stk, hit);
+                    std::erase_if(s.vstk, hit);
+                    std::erase_if(s.xtag, hit);
+                    if (!fixed) cap_len = len.c;
+                }
+                continue;
+            }
             if (b.k != GV::Ptr || b.region < 0 || size_t(b.region) >= M_.params.size()) {
                 violation(i, std::format("{}: argument {} is not a region pointer", name, k));
                 return false;
             }
             const size_t r = size_t(b.region);
             const Param& P = M_.params[r];
-            const bool write = sig[k] == 'W' || sig[k] == 'Q' || sig[k] == 'P';
             if (write && !P.mut) {
                 violation(i, std::format("{}: the host writes argument {} but {} is a read-only region", name, k, P.name));
                 return false;
@@ -7983,7 +8070,11 @@ private:
     void store_or_write(size_t i, AState& s, const XInst& x, GV v, int w) {
         if (x.mem) {
             if (v.k == GV::Stk) {  // Phase 4.3: a stack address never escapes into memory
-                if (auto a = address(s, x.m); !a || a->base.k != GV::Stk || a->base.region == kLocalRegion) {
+                const auto a = address(s, x.m);
+                // Phase 4.6: except as the buffer argument of a capability call, checked at the gate
+                const bool cap_arg = a && a->known && a->base.k == GV::Ctx && w == 64 && v.region == kLocalRegion && M_.cap_gate &&
+                                     abi::cap_arg_index(a->off, M_.wide_caps) >= 0;
+                if (!cap_arg && (!a || a->base.k != GV::Stk || a->base.region == kLocalRegion)) {
                     violation(i, "store of a stack address to memory outside the unit's own spill slots");
                     return;
                 }
@@ -11504,7 +11595,7 @@ inline void tier3(const UnitModel& M, std::span<const XInst> X, TierReport& R) {
 //           SESE reconvergence of every non-loop conditional branch (wave.if / wave.switch / guard diamonds), the
 //           wave.while hardware step-budget counter (mov r, max_steps in the preheader, dec ; jnz the only update),
 //           static call graph from the machine code (acyclic, depth <= max_depth, worst-case stack <= max_stack_bytes
-//           <= 4096, per-@fn proof.stack_bound(B), == the certificate), frame restoration on every interpreted ret.
+//           <= 16384, per-@fn proof.stack_bound(B), == the certificate), frame restoration on every interpreted ret.
 namespace hv {
 namespace p22 {
 
@@ -12292,6 +12383,7 @@ struct RegionBuf {
     uint32_t es = 8;
     bool mut = false;
     std::string elem;
+    int local_id = -1;  // a local.buf: UnitModel::local_id
 };
 
 // Statements are text: each one is parsed at its first execution only. A cache may be shared by every interpreter run
@@ -12352,6 +12444,7 @@ public:
     std::optional<IVal> run_fn(const UnitModel::Fn& fn, const std::vector<IVal>& args) {
         Frame G;
         G.depth = 1;
+        G.fn = &fn;
         G.types = value_types(fn.params, fn.dir->body);
         for (size_t k = 0; k < fn.params.size() && k < args.size(); ++k) G.env[fn.params[k].name] = args[k];
         return run_body(fn.dir->body, G);
@@ -12362,6 +12455,7 @@ private:
         std::map<std::string, IVal, std::less<>> env;
         std::map<std::string, std::string, std::less<>> types;
         int depth = 0;
+        const UnitModel::Fn* fn = nullptr;  // nullptr: the @wave
     };
     enum class St { Normal, CondFalse, Returned, Error };
     const UnitModel& M_;
@@ -12734,7 +12828,7 @@ private:
                 if (*v == 0) return St::CondFalse;
                 continue;
             }
-            if (h.starts_with("wave.for ") || h.starts_with("wave.while ")) {
+            if (h.starts_with("wave.for ") || is_while_head(h)) {
                 if (!loop(s, F)) return St::Error;
                 continue;
             }
@@ -13086,7 +13180,7 @@ private:
             }
             RegionBuf* r = region(F, a[k]);
             if (!r) return std::nullopt;
-            b[k] = CapBuf{int(r - regs_.data()), 0, &r->bytes, r->mut};
+            b[k] = CapBuf{r->local_id >= 0 ? r->local_id : int(r - regs_.data()), 0, &r->bytes, r->mut};
         }
         const uint64_t r = host->io(op, w, [&](size_t k) { return b[k]; });
         if (!host->model_fault.empty()) {  // Phase 4.4.5: a worker fault of the parallel model
@@ -13109,6 +13203,7 @@ private:
         }
         Frame G;
         G.depth = F.depth + 1;
+        G.fn = fn;
         G.types = value_types(fn->params, fn->dir->body);
         for (size_t k = 0; k < fn->params.size(); ++k) {
             auto v = val(F, a[k + 1]);
@@ -13130,7 +13225,8 @@ private:
             const auto lt = parse_local_type(d.type);
             const auto es = lt ? region_elem_bytes(lt->first, M_.types) : std::nullopt;
             if (!lt || !es) return bad(std::format("malformed local.buf '{}'", d.lhs));
-            const std::string key = std::format("{}#{}", F.depth, d.lhs);
+            const std::string_view body = F.fn ? std::string_view(F.fn->name) : std::string_view("@wave");
+            const std::string key = std::format("{}#{}#{}", F.depth, body, d.lhs);
             auto it = local_slot_.find(key);
             if (it != local_slot_.end() && (it->second >= regs_.size() || regs_[it->second].name != d.lhs)) {  // a fresh region table
                 local_slot_.erase(it);
@@ -13142,6 +13238,7 @@ private:
                 r.es = *es;
                 r.mut = true;
                 r.elem = lt->first;
+                r.local_id = M_.local_id(body, d.lhs);
                 regs_.push_back(std::move(r));
                 it = local_slot_.emplace(key, regs_.size() - 1).first;
             }
@@ -13692,10 +13789,15 @@ public:
     uint64_t nt_stores = 0, sfences = 0;
     bool nt_pending = false;
 
+    std::vector<LocalFrame> frames;
+
     bool run(std::span<const XInst> X, uint64_t ret_sentinel, uint64_t max_steps) {
-        std::map<int64_t, size_t> idx;
-        for (size_t i = 0; i < X.size(); ++i) idx[int64_t(X[i].offset)] = i;
-        std::vector<uint64_t> stack_of_ret;
+        callers_.clear();
+        const auto at_pc = [&](int64_t a) -> std::optional<size_t> {  // the listing is in address order
+            const auto it = std::ranges::lower_bound(X, a, {}, [](const XInst& x) { return int64_t(x.offset); });
+            if (it == X.end() || int64_t(it->offset) != a) return std::nullopt;
+            return size_t(it - X.begin());
+        };
         size_t pc = 0;
         while (true) {
             if (pc >= X.size()) return fail("execution fell off the end of the buffer");
@@ -13707,9 +13809,10 @@ public:
                 g[4] += 8;
                 if (nt_pending) return fail(at(x) + ": ret with a non-temporal store not yet ordered by sfence");
                 if (ra == ret_sentinel) return true;
-                auto it = idx.find(int64_t(ra));
-                if (it == idx.end()) return fail(at(x) + ": ret to a non-instruction address");
-                pc = it->second;
+                const auto to = at_pc(int64_t(ra));
+                if (!to) return fail(at(x) + ": ret to a non-instruction address");
+                if (!callers_.empty()) callers_.pop_back();
+                pc = *to;
                 continue;
             }
             if (x.call && host && gate >= 0 && x.target == gate) {
@@ -13718,20 +13821,21 @@ public:
                 continue;
             }
             if (x.call) {
-                auto it = idx.find(x.target);
-                if (it == idx.end()) return fail(at(x) + ": call target is not an instruction");
+                const auto to = at_pc(x.target);
+                if (!to) return fail(at(x) + ": call target is not an instruction");
+                callers_.emplace_back(x.offset, g[4]);
                 g[4] -= 8;
                 if (!st(g[4], 8, uint64_t(x.offset + x.length))) return false;
                 ++calls;
-                pc = it->second;
+                pc = *to;
                 continue;
             }
             if (x.flow == Flow::Jmp || x.flow == Flow::Jcc) {
                 const bool take = x.flow == Flow::Jmp || cond(x.cc);
                 if (take) {
-                    auto it = idx.find(x.target);
-                    if (it == idx.end()) return fail(at(x) + ": branch target is not an instruction");
-                    pc = it->second;
+                    const auto to = at_pc(x.target);
+                    if (!to) return fail(at(x) + ": branch target is not an instruction");
+                    pc = *to;
                 } else {
                     ++pc;
                 }
@@ -13770,6 +13874,26 @@ public:
 
 private:
     const XInst* cur_ = nullptr;
+    std::vector<std::pair<uint64_t, uint64_t>> callers_;  // (call instruction, rsp at the call) of every live caller
+
+    // The local.buf slice at address `a` of a live frame: of the function at the gate call or of one of its callers, whose rsp
+    // at the call is its frame base. The host gets a copy of exactly the slice, never the frame around it.
+    struct StackSlice {
+        uint64_t base = 0, bytes = 0;
+        int id = -1;
+    };
+    std::optional<StackSlice> local_slice(uint64_t a, uint64_t pc) const {
+        for (size_t up = 0; up <= callers_.size(); ++up) {
+            const auto [code, rsp] = up == 0 ? std::pair{pc, g[4]} : callers_[callers_.size() - up];
+            for (const LocalFrame& f : frames) {
+                if (code < f.first || code >= f.end) continue;
+                for (const LocalFrame::Slice& l : f.slices) {
+                    if (a >= rsp + l.off && a - (rsp + l.off) < l.bytes) return StackSlice{rsp + l.off, l.bytes, l.id};
+                }
+            }
+        }
+        return std::nullopt;
+    }
     bool fail(std::string m) {
         if (err.empty()) err = (cur_ ? at(*cur_) + ": " : std::string{}) + std::move(m);
         return false;
@@ -13792,12 +13916,25 @@ private:
         const uint64_t ra = uint64_t(x.offset + x.length);
         std::memcpy(st0->b.data() + (g[4] - 8 - st0->base), &ra, 8);
         for (uint64_t k = 0; k < 40; ++k) st0->b[size_t(g[4] - 48 - st0->base + k)] = uint8_t(0xA5 ^ k);
+        std::map<uint64_t, std::vector<uint8_t>> locals;  // the local.buf slices this call names, by address
         g[0] = host->io(op, w, [&](size_t k) -> CapBuf {
             for (Seg& s : segs) {
                 if (s.region >= 0 && w[k] >= s.base && w[k] - s.base <= s.b.size()) return CapBuf{s.region, w[k] - s.base, &s.b, s.w};
             }
+            if (const auto l = local_slice(w[k], x.offset)) {
+                Seg* fr = seg_of(l->base, size_t(l->bytes));
+                if (fr != nullptr && fr->region < 0 && fr->name == "stack") {
+                    const auto from = fr->b.begin() + std::ptrdiff_t(l->base - fr->base);
+                    auto& copy = locals.try_emplace(l->base, from, from + std::ptrdiff_t(l->bytes)).first->second;
+                    return CapBuf{l->id, w[k] - l->base, &copy, true};
+                }
+            }
             return CapBuf{};
         });
+        for (const auto& [base, bytes] : locals) {
+            Seg* fr = seg_of(base, bytes.size());
+            std::ranges::copy(bytes, fr->b.begin() + std::ptrdiff_t(base - fr->base));
+        }
         ++gate_calls;
         // Win64 volatile state after the call: rcx, rdx, r8..r11, xmm0..xmm5, every upper ymm lane and the flags
         uint64_t z = 0x9E3779B97F4A7C15ull ^ (gate_calls * 0xBF58476D1CE4E5B9ull) ^ g[0];
@@ -14826,8 +14963,12 @@ inline std::optional<uint64_t> eval_extent(const UnitModel& M, std::string_view 
 
 // A literal extent (region_mut<u8, 4097>) does not grow with the corpus dimensions, so it may exceed their allocation
 // limit; past kCorpusElems elements it trades corpus repetitions for region size (corpus_reps), keeping the work bounded.
-inline constexpr uint64_t kCorpusElems = 4096, kMaxLiteralElems = uint64_t(1) << 17;
-inline uint64_t max_corpus_elems(const Param& p) { return parse_lit(p.size_expr) ? kMaxLiteralElems : kCorpusElems; }
+// A region past 2^17 elements is also limited in bytes.
+inline constexpr uint64_t kCorpusElems = 4096, kMaxLiteralElems = uint64_t(1) << 22, kMaxLiteralBytes = uint64_t(32) << 20;
+inline uint64_t max_corpus_elems(const Param& p) {
+    if (!parse_lit(p.size_expr)) return kCorpusElems;
+    return std::min(kMaxLiteralElems, std::max(uint64_t(1) << 17, kMaxLiteralBytes / std::max<uint64_t>(p.elem_bytes, 1)));
+}
 inline int corpus_reps(const UnitModel& M, int reps, int floor) {
     uint64_t scale = 1;
     for (const Param& p : M.params) {
@@ -14841,18 +14982,18 @@ inline int corpus_reps(const UnitModel& M, int reps, int floor) {
 // Fills a region's bytes: mode 0 random bits, 1 small values, 2 ascending (with duplicates), 3 specials.
 inline void fill_region(const UnitModel& M, RegionBuf& r, uint64_t count, int mode, Rng& g) {
     r.bytes.assign(size_t(count * r.es), 0);
-    const StructDecl* sd = M.types.find_struct(r.elem);
+    const std::vector<ScalarLeaf> leaves = scalar_leaves(M.types, r.elem, r.es);
     uint64_t asc = g.below(4);
     for (uint64_t i = 0; i < count; ++i) {
         uint8_t* p = r.bytes.data() + i * r.es;
-        auto put_field = [&](const std::string& ty, size_t off, size_t sz) {
+        for (const ScalarLeaf& f : leaves) {
             uint64_t v = 0;
-            if (ty == "f64") {
+            if (f.type_name == "f64") {
                 v = dbits(rand_f64(g));
-            } else if (ty == "f32") {
+            } else if (f.type_name == "f32") {
                 v = std::bit_cast<uint32_t>(float(rand_f64(g)));
             } else {
-                const int bits = int_bits(ty) ? int_bits(ty) : int(sz * 8);
+                const int bits = int_bits(f.type_name) ? int_bits(f.type_name) : int(f.size * 8);
                 switch (mode) {
                     case 0: v = g.next(); break;
                     case 1: v = small_int(g); break;
@@ -14860,16 +15001,11 @@ inline void fill_region(const UnitModel& M, RegionBuf& r, uint64_t count, int mo
                         asc += g.below(3);
                         v = asc;
                         break;
-                    default: v = special_int(g, bits, is_signed_t(ty)); break;
+                    default: v = special_int(g, bits, is_signed_t(f.type_name)); break;
                 }
                 v = trunc_to(v, bits);
             }
-            std::memcpy(p + off, &v, std::min<size_t>(sz, 8));
-        };
-        if (sd) {
-            for (const StructField& f : sd->fields) put_field(f.type_name, f.offset, f.size);
-        } else {
-            put_field(r.elem, 0, r.es);
+            std::memcpy(p + f.offset, &v, f.size);
         }
     }
 }
@@ -14983,9 +15119,13 @@ inline void differential(const UnitModel& M, std::span<const XInst> X0, TierRepo
         return;
     }
     static constexpr uint64_t kNs[] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 15, 16, 17, 31, 33, 64, 100};
+    // without a trip-count parameter every N is the same run: one class, whose runs past the enumeration draw random inputs
+    static constexpr uint64_t kOne[] = {1};
+    const std::span<const uint64_t> dims = M.trip < 0 ? std::span<const uint64_t>(kOne) : std::span<const uint64_t>(kNs);
+    ParseCache cache;
     constexpr uint64_t kSentinel = 0x0000'7FFE'DEAD'0000ull;
     constexpr uint64_t kStackBase = 0x7000'0000ull, kCtxBase = 0x6000'0000ull, kRoBase = 0x5000'0000ull;
-    constexpr size_t kStackBytes = 0x4000;
+    constexpr size_t kStackBytes = 0x8000;
     Rng g{0x9E3779B97F4A7C15ull ^ uint64_t(std::hash<std::string>{}(M.unit))};
     size_t failures = 0;
     // N = 1 edge enumeration: every integer field / element of a one-element region and every integer scalar is a
@@ -15027,8 +15167,9 @@ inline void differential(const UnitModel& M, std::span<const XInst> X0, TierRepo
     const int enum_reps = corpus_reps(M, slots.empty() ? 256 : int(std::clamp<uint64_t>(combos, 64, 4096)), 16);
     const bool exhaustive = combos <= uint64_t(enum_reps);
     uint64_t enum_runs = 0;
-    for (uint64_t n : kNs) {
-        const int reps = n == 1 ? enum_reps : corpus_reps(M, n <= 9 ? 40 : 16, 4);
+    for (uint64_t n : dims) {
+        const int free_reps = corpus_reps(M, n <= 9 ? 40 : 16, 4);
+        const int reps = n != 1 ? free_reps : M.trip < 0 && !slots.empty() ? enum_reps + free_reps : enum_reps;
         for (int rep = 0; rep < reps && failures < 3; ++rep) {
             const int mode = rep % 4;
             // ---- inputs --------------------------------------------------------------------------------
@@ -15050,7 +15191,7 @@ inline void differential(const UnitModel& M, std::span<const XInst> X0, TierRepo
                     return;
                 }
                 if (*cnt > max_corpus_elems(p)) {
-                    fail(R, "tier1.p22_mc_binding", p.name, std::format("region extent '{}' is {} elements at N = {}: the differential corpus covers at most {}",
+                    fail(R, "tier1.p22_mc_binding", p.name, std::format("region extent '{}' is {} elements at N = {}: the differential corpus covers at most {} elements of this type",
                                                                         p.size_expr, *cnt, n, max_corpus_elems(p)));
                     return;
                 }
@@ -15092,7 +15233,7 @@ inline void differential(const UnitModel& M, std::span<const XInst> X0, TierRepo
                 }
                 argv[pi] = trunc_to(v, bits);
             }
-            if (n == 1 && !slots.empty()) {
+            if (n == 1 && !slots.empty() && rep < enum_reps) {
                 uint64_t code = exhaustive ? uint64_t(rep) : g.next();
                 for (const Slot& sl : slots) {
                     const uint64_t v = edge(sl.ty, sl.size, code % 8);
@@ -15134,7 +15275,7 @@ inline void differential(const UnitModel& M, std::span<const XInst> X0, TierRepo
             }
             // ---- reference: the IR interpreter ---------------------------------------------------------
             std::vector<RegionBuf> iregs = regs;
-            IrInterp I(M, iregs);
+            IrInterp I(M, iregs, &cache);
             if (host_ir) I.host = &*host_ir;
             std::vector<IVal> iargs;
             for (size_t pi = 0; pi < M.params.size(); ++pi) {
@@ -15193,6 +15334,7 @@ inline void differential(const UnitModel& M, std::span<const XInst> X0, TierRepo
                 E.segs[1].w = M.cap_gate;  // KernelCtx stays read-only for the unit, except cap_args (checked by Tiers 2 / 3)
             }
             map_const_pool(M, E);
+            if (host_mc) E.frames = map_locals(M, A);
             for (int r = 0; r < 16; ++r) E.g[size_t(r)] = 0x5A5A'0000'0000'0000ull ^ (uint64_t(r) * 0x0101'0101'0101ull) ^ g.next();
             for (auto& y : E.y) {
                 for (auto& q : y) q = g.next();
@@ -15353,7 +15495,8 @@ inline size_t yield_arity(const std::vector<Stmt>& b) {
     const Stmt* l = last_stmt(b);
     if (!l) return SIZE_MAX;
     auto c = parse_call(l->head);
-    return c && c->name == "wave.yield" ? c->args.size() : SIZE_MAX;
+    if (!c || c->name != "wave.yield") return SIZE_MAX;
+    return size_t(std::ranges::count_if(c->args, [](const std::string& a) { return !trim(a).empty(); }));
 }
 
 // An SSA definition, or a standalone `call.direct(fn, args...)` statement (a void helper call, typed "void").
@@ -15431,7 +15574,7 @@ inline void wf_body(const UnitModel& M, const std::vector<Param>& params, const 
         for (size_t j = 0; j < body.size(); ++j) {
             const Stmt& s = body[j];
             const std::string& h = s.head;
-            if (h.starts_with("wave.while ")) {
+            if (is_while_head(h)) {
                 ++W.whiles;
                 const CfHead ch = parse_cf_head(h);
                 const Stmt* first = s.body.empty() ? nullptr : &s.body.front();
@@ -15456,7 +15599,9 @@ inline void wf_body(const UnitModel& M, const std::vector<Param>& params, const 
                     }
                 }
                 if (conds != 1) fail(R, "tier1.p22_while", where, std::format("'{}': exactly one wave.cond per wave.while ({} found)", h, conds));
-                if (ch.iters.empty() || yield_arity(s.body) != ch.iters.size() || ch.results.size() != ch.iters.size()) {
+                // a loop without iter values has no results, and its wave.yield() is optional
+                const size_t yields = yield_arity(s.body);
+                if ((yields != ch.iters.size() && !(ch.iters.empty() && yields == SIZE_MAX)) || ch.results.size() != ch.iters.size()) {
                     fail(R, "tier1.p22_while", where, std::format("'{}': iter / yield / result arity disagree", h));
                 }
                 for (size_t k = 0; k < ch.iters.size(); ++k) {
@@ -15580,10 +15725,21 @@ inline void wf_body(const UnitModel& M, const std::vector<Param>& params, const 
     go(top);
 }
 
+// The call.direct callees of a body in the order of their machine code: statement order, except that the wave.default arm of a
+// wave.switch falls through its dispatch chain and so precedes the wave.case arms.
 inline void collect_callees(const std::vector<Stmt>& body, std::vector<std::string>& out) {
-    walk(body, [&](const Stmt& s, size_t) {
+    for (const Stmt& s : body) {
         if (auto d = call_or_def(s.head); d && d->op == "call.direct" && !d->args.empty()) out.emplace_back(trim(d->args[0]));
-    });
+        if (!s.head.starts_with("wave.switch (")) {
+            collect_callees(s.body, out);
+            continue;
+        }
+        for (const bool fallthrough : {true, false}) {
+            for (const Stmt& arm : s.body) {
+                if ((arm.head == "wave.default") == fallthrough) collect_callees(arm.body, out);
+            }
+        }
+    }
 }
 
 inline void tier1_structure(const UnitModel& M, TierReport& R, WfCounts& W) {
@@ -15642,7 +15798,7 @@ inline void tier1_structure(const UnitModel& M, TierReport& R, WfCounts& W) {
 inline void tier1_midpoint(const UnitModel& M, TierReport& R) {
     size_t proven = 0;
     walk(M.wave->body, [&](const Stmt& s, size_t) {
-        if (!s.head.starts_with("wave.while ")) return;
+        if (!is_while_head(s.head)) return;
         const CfHead ch = parse_cf_head(s.head);
         std::map<std::string, Def, std::less<>> defs;
         walk(s.body, [&](const Stmt& b, size_t) {
@@ -16172,43 +16328,123 @@ inline void tier1(const UnitModel& M, std::span<const XInst> X0, TierReport& R) 
 // Symbolic walk of the @wave (inlining every call.direct): each memory access is proven in bounds under its path
 // condition (enclosing wave.for ranges, wave.cond, wave.if / wave.switch arms, size requirements); every wave.while gets
 // Houdini-inferred inductive invariants, a halving ranking function and a step-budget sufficiency proof.
-class SymWalk {
-public:
-    SymWalk(const UnitModel& M, TierReport& R) : M_(M), R_(R) {}
-    bv::BvSolver S;
+struct SymCounts {
     size_t proven = 0, accesses = 0, invariants = 0, ranked = 0, budgets = 0, calls = 0, bounded = 0;
     // Phase 2.3: proof.bounds witnesses proven at their program point, and the per-access results (head, region, proven)
     size_t witnesses = 0, witness_proven = 0;
+    uint64_t sat_calls = 0;
+    // Phase 2.4: capability operations walked (buffer / length pairs proven inside their regions) and polls
+    size_t cap_ops = 0, cap_buffers = 0, cap_buffers_proven = 0, cap_polls = 0;
+    // Phase 3.1: symbolic products, row-major accesses (row * F + col) and align=32 / non-temporal accesses proven aligned
+    size_t products = 0, row_major = 0, aligned = 0, loop_proofs = 0;
+    size_t modular = 0;  // Phase 4.6: call sites discharged by the callee's own (modular) proof
+    void operator+=(const SymCounts& o) {
+        for (const auto f : {&SymCounts::proven, &SymCounts::accesses, &SymCounts::invariants, &SymCounts::ranked, &SymCounts::budgets,
+                             &SymCounts::calls, &SymCounts::bounded, &SymCounts::witnesses, &SymCounts::witness_proven, &SymCounts::cap_ops,
+                             &SymCounts::cap_buffers, &SymCounts::cap_buffers_proven, &SymCounts::cap_polls, &SymCounts::products,
+                             &SymCounts::row_major, &SymCounts::aligned, &SymCounts::loop_proofs, &SymCounts::modular}) {
+            this->*f += o.*f;
+        }
+        sat_calls += o.sat_calls;
+    }
+};
+// Phase 4.6 -- two walks of the same obligations:
+//
+//   modular   Every reachable @fn is walked once, callees first, in its own solver with unconstrained parameters: its
+//             obligations then hold for every argument value. A call site only owes the regions it passes: same element type,
+//             writable when the parameter is, and at least as long as the parameter's declared extent at the argument values.
+//             A callee without a proof of its own (it needs facts about its caller) is walked in line, in the context of
+//             the call, and so is a call whose region obligations are not provable. The results of a call and of a
+//             wave.while start out unconstrained (Deferred): what is known about them -- the callee's expression, the loop's
+//             invariants -- is added only when an obligation that depends on them does not hold without. Likewise a
+//             wave.while body is first walked without any invariant. Everything left out is an assumption, so a proof found
+//             here is a proof of the complete obligation. This walk never reports: at its first open obligation it is
+//             abandoned.
+//   complete  Every call in line, every invariant inferred: the reference walk, which alone rejects a unit. It runs when the
+//             modular walk did not discharge everything, and for the contracts it does not cover (row-major regions with
+//             their loop witnesses, lower-bound searches with their ranking functions).
+class SymWalk : public SymCounts {
+public:
+    SymWalk(const UnitModel& M, TierReport& R) : M_(M), R_(R) {}
+    bv::BvSolver S;
     struct AccessLog {
         std::string head, region, index;
         bool store = false, proven = false;
     };
     std::vector<AccessLog> log;
-    uint64_t sat_calls = 0;
     bool failed = false;
-    // Phase 2.4: capability operations walked (buffer / length pairs proven inside their regions) and polls
-    size_t cap_ops = 0, cap_buffers = 0, cap_buffers_proven = 0, cap_polls = 0;
-    // Phase 3.1: symbolic products, row-major accesses (row * F + col) and align=32 / non-temporal accesses proven aligned
-    size_t products = 0, row_major = 0, aligned = 0, loop_proofs = 0;
 
     void run() {
+        if (modular_applies()) {
+            Modular shared;
+            TierReport silent;
+            SymWalk W(M_, silent);
+            W.shared_ = &shared;
+            W.walk_wave();
+            if (!W.failed) {
+                static_cast<SymCounts&>(*this) += W;
+                log = std::move(W.log);
+                for (auto& [fn, r] : shared.fns) {
+                    if (!r.ok) continue;
+                    static_cast<SymCounts&>(*this) += r.counts;
+                    log.insert(log.end(), r.log.begin(), r.log.end());
+                }
+                return;
+            }
+        }
+        walk_wave();
+    }
+
+private:
+    struct FnResult {
+        bool ok = false;
+        SymCounts counts;
+        std::vector<AccessLog> log;
+    };
+    struct Modular {
+        std::map<const UnitModel::Fn*, FnResult> fns;
+    };
+    Modular* shared_ = nullptr;  // set: this is a modular walk
+
+    bool search_contract() const {
+        // Phase 2.3 containers (e.g. the in-place Shell sort, whose contract also states sorted_ascending(..)) are no
+        // lower-bound searches: their wave.while loops are bounded by the hardware step budget.
+        return !M_.phase23() && std::ranges::any_of(M_.ensures, [](const std::string& e) { return e.find("sorted_ascending(") != std::string::npos; });
+    }
+    bool modular_applies() const {
+        const auto two_factors = [](const std::vector<Param>& ps) {
+            return std::ranges::any_of(ps, [](const Param& p) {
+                const size_t star = p.region ? p.size_expr.rfind('*') : std::string::npos;
+                if (star == std::string::npos) return false;
+                const std::string_view e = p.size_expr;
+                return e.find('*') != star || (!parse_lit(trim(e.substr(0, star))) && !parse_lit(trim(e.substr(star + 1))));
+            });
+        };
+        return !search_contract() && !two_factors(M_.params) && std::ranges::none_of(M_.fns, [&](const UnitModel::Fn& f) { return two_factors(f.params); });
+    }
+    const FnResult& modular_proof(const UnitModel::Fn& fn) {
+        if (const auto it = shared_->fns.find(&fn); it != shared_->fns.end()) return it->second;
+        FnResult& r = shared_->fns[&fn];  // !ok while its own body is walked: a recursive call finds no proof
+        TierReport silent;
+        SymWalk W(M_, silent);
+        W.shared_ = shared_;
+        W.walk_fn(fn);
+        r.ok = !W.failed;
+        r.counts = W;
+        r.log = std::move(W.log);
+        return r;
+    }
+    void walk_fn(const UnitModel::Fn& fn) {
+        Frame F;
+        F.fn = &fn;
+        F.types = value_types(fn.params, fn.dir->body);
+        bind_params(fn.params, F);
+        block(fn.dir->body, F, true);
+    }
+    void walk_wave() {
         Frame F;
         F.types = value_types(M_.params, M_.wave->body);
-        for (const Param& p : M_.params) {
-            if (p.region) continue;
-            F.env[p.name] = int_bits(p.type) ? bvs(fresh(p.name, p.type)) : SymV{};
-        }
-        for (const Param& p : M_.params) {
-            if (!p.region) continue;
-            SymRegion r{p.name, {}, p.elem_bytes, p.mut, p.elem, {}, {}};
-            r.size = region_size(F, p.size_expr, &r);
-            if (!r.stride.empty() && !is_stride(r.stride)) strides_.push_back(r.stride);
-            regs_.push_back(std::move(r));
-            SymV v;
-            v.k = SymV::Reg;
-            v.region = int(regs_.size() - 1);
-            F.env[p.name] = v;
-        }
+        bind_params(M_.params, F);
         // Phase 2.3: req proof.pow2(P) -- the FFI gate admits only P > 0 && (P & (P - 1)) == 0
         for (const std::string& p : M_.pow2) {
             auto it = F.env.find(p);
@@ -16231,7 +16467,6 @@ public:
         block(M_.wave->body, F, true);
     }
 
-private:
     struct RowCol {
         bv::BV f, row, col;
     };
@@ -16255,16 +16490,61 @@ private:
         std::map<std::string, SymV, std::less<>> env;
         std::map<std::string, std::string, std::less<>> types;
         int depth = 0;
+        const UnitModel::Fn* fn = nullptr;  // nullptr: the @wave
     };
     const UnitModel& M_;
     TierReport& R_;
     std::map<std::string, int, std::less<>> local_reg_;  // Phase 4.3: "depth#lhs" -> regs_ index of a local.buf
     std::vector<bv::ALit> path_;
+    // Modular walk only. The results of a wave.while or of a call that were bound to unconstrained values, and the facts found
+    // about such values since. A fact about the results of a loop holds under the path condition of the loop: as long as the
+    // first `scope` entries of path_ are in place it is assumed as it is, afterwards as the implication. The result of a call
+    // is defined by the callee's expression, whatever the path.
+    struct Fact {
+        size_t scope;
+        bv::ALit lit;
+    };
+    struct Deferred {
+        std::vector<bv::ALit> path;             // the path condition at the loop / call
+        const Stmt* loop = nullptr;             // a wave.while, entered with `init` in the frame F
+        const UnitModel::Fn* callee = nullptr;  // or a call of this @fn, whose parameters F binds
+        Frame F;
+        std::vector<bv::BV> init, results;
+        bool done = false;
+    };
+    using DeferredList = std::vector<std::shared_ptr<Deferred>>;
+    std::vector<Fact> facts_;
+    DeferredList deferred_;
+    void leave(size_t mark) {  // back to the path of `mark` entries
+        for (Fact& f : facts_) {
+            if (f.scope <= mark) continue;
+            bv::ALit guard = bv::kTrue;
+            for (size_t k = 0; k < f.scope; ++k) guard = S.g.and_(guard, path_[k]);
+            f = Fact{0, S.implies(guard, f.lit)};
+        }
+        path_.resize(mark);
+    }
+    void bind_params(const std::vector<Param>& params, Frame& F) {
+        for (const Param& p : params) {
+            if (p.region) continue;
+            F.env[p.name] = int_bits(p.type) ? bvs(fresh(p.name, p.type)) : SymV{};
+        }
+        for (const Param& p : params) {
+            if (!p.region) continue;
+            SymRegion r{p.name, {}, p.elem_bytes, p.mut, p.elem, {}, {}};
+            r.size = region_size(F, p.size_expr, &r);
+            if (!r.stride.empty() && !is_stride(r.stride)) strides_.push_back(r.stride);
+            regs_.push_back(std::move(r));
+            SymV v;
+            v.k = SymV::Reg;
+            v.region = int(regs_.size() - 1);
+            F.env[p.name] = v;
+        }
+    }
     std::vector<SymRegion> regs_;
     bool emit_ = true;
     std::vector<SymV> yield_;
     std::optional<SymV> ret_;
-    std::optional<bv::ALit> last_cond_;
     int fresh_ = 0;
     std::optional<uint64_t> trip_bound_;
     // Phase 3.1: the u64 products of two symbolic factors met so far (region extents A * B first). A product is never
@@ -16431,12 +16711,18 @@ private:
     void assume_context() {
         S.clear_assumptions();
         for (bv::ALit a : path_) S.assume(a);
+        for (const Fact& f : facts_) S.assume(f.lit);
     }
     bool holds(bv::ALit claim) {
         assume_context();
-        const auto pr = S.prove(claim, "p22", 2'000'000);
+        const auto pr = S.prove(claim, "p22", 2'000'000, shared_ != nullptr);
         ++sat_calls;
+        if (!pr.proven && refine(claim)) return holds(claim);
         return pr.proven;
+    }
+    void reject(const std::string& code, const std::string& where, const std::string& what) {
+        failed = true;
+        if (!shared_) fail(R_, code, where, what);
     }
     void oblige(bv::ALit claim, const std::string& what) {
         if (!emit_) return;
@@ -16447,12 +16733,12 @@ private:
             ++proven;
             return;
         }
-        failed = true;
+        if (refine(claim)) return oblige(claim, what);
         std::string cex;
         for (const auto& [n, v] : pr.counterexample) {
             if (cex.size() < 160) cex += std::format(" {}={}", n, v);
         }
-        fail(R_, "tier2.p22_bounds", what, pr.refuted ? "counterexample:" + cex : "not proven within the conflict budget");
+        reject("tier2.p22_bounds", what, pr.refuted ? "counterexample:" + cex : "not proven within the conflict budget");
     }
     SymRegion* region(Frame& F, std::string_view tok) {
         SymV v = val(F, tok);
@@ -16469,14 +16755,12 @@ private:
         ++accesses;
         if (!r || !i) {
             if (emit_) {
-                failed = true;
-                fail(R_, "tier2.p22_bounds", head, "region or index is not a tracked integer");
+                reject("tier2.p22_bounds", head, "region or index is not a tracked integer");
             }
             return;
         }
         if (store && !r->mut && emit_) {
-            failed = true;
-            fail(R_, "tier2.p22_bounds", head, std::format("store to read-only region {}", r->name));
+            reject("tier2.p22_bounds", head, std::format("store to read-only region {}", r->name));
         }
         bv::ALit c = S.ult(*i, r->size);
         if (lanes > 1) c = S.g.and_(c, S.uge(S.sub(r->size, *i), c64(lanes)));
@@ -16504,8 +16788,7 @@ private:
         ++accesses;
         if (!r || !base || m.k != SymV::Mask || (store && !r->mut)) {
             if (emit_) {
-                failed = true;
-                fail(R_, "tier2.p22_bounds", head, std::format("masked {} over an untracked region / base / mask", store ? "store" : "load"));
+                reject("tier2.p22_bounds", head, std::format("masked {} over an untracked region / base / mask", store ? "store" : "load"));
             }
             return;
         }
@@ -16538,6 +16821,7 @@ private:
         const size_t mark = path_.size();
         bool returned = false;
         for (size_t j = 0; j < body.size() && !returned; ++j) {
+            if (shared_ && failed) break;  // the modular walk is abandoned
             const Stmt& s = body[j];
             const std::string& h = s.head;
             if (h.starts_with("proof.bounds(") && emit_) {
@@ -16549,8 +16833,7 @@ private:
                 SymV lhs = lt == std::string::npos ? SymV{} : val(F, trim(std::string_view(e).substr(0, lt)));
                 SymV rhs = lt == std::string::npos ? SymV{} : val(F, trim(std::string_view(e).substr(lt + 1)));
                 if (lhs.k != SymV::Bv || rhs.k != SymV::Bv) {
-                    failed = true;
-                    fail(R_, "tier2.p23_bounds_witness", h, "the witness sides are not tracked integers");
+                    reject("tier2.p23_bounds_witness", h, "the witness sides are not tracked integers");
                 } else {
                     const size_t before = proven;
                     oblige(S.ult(lhs.b, rhs.b), std::format("'{}' witness", h));
@@ -16576,8 +16859,7 @@ private:
                 auto c = parse_call(h);
                 SymV v = c && c->args.size() == 1 ? val(F, c->args[0]) : SymV{};
                 if (v.k == SymV::Bv) {
-                    last_cond_ = S.ne(v.b, c64(0));
-                    path_.push_back(*last_cond_);
+                    path_.push_back(S.ne(v.b, c64(0)));
                 }
                 continue;
             }
@@ -16585,7 +16867,7 @@ private:
                 loop_for(s, F);
                 continue;
             }
-            if (h.starts_with("wave.while ")) {
+            if (is_while_head(h)) {
                 loop_while(s, F);
                 continue;
             }
@@ -16599,12 +16881,12 @@ private:
                 yield_.clear();
                 block(s.body, F, true);
                 const auto ty_then = yield_;
-                path_.resize(m2);
+                leave(m2);
                 path_.push_back(bv::a_not(lit));
                 yield_.clear();
                 if (els) block(els->body, F, true);
                 const auto ty_else = yield_;
-                path_.resize(m2);
+                leave(m2);
                 for (size_t k = 0; k < ch.results.size(); ++k) {
                     const std::string& t = ch.results[k].second;
                     if (k < ty_then.size() && k < ty_else.size() && ty_then[k].k == SymV::Bv && ty_else[k].k == SymV::Bv) {
@@ -16621,7 +16903,7 @@ private:
                 const size_t m2 = path_.size();
                 std::vector<bv::ALit> taken;
                 for (const Stmt& arm : s.body) {
-                    path_.resize(m2);
+                    leave(m2);
                     if (arm.head.starts_with("wave.case ") && t.k == SymV::Bv) {
                         auto lit = parse_lit(std::string_view(arm.head).substr(10));
                         const bv::ALit e = S.eq(t.b, canon(c64(lit.value_or(0)), ty(F, cond_of(h))));
@@ -16632,7 +16914,7 @@ private:
                     }
                     block(arm.body, F, true);
                 }
-                path_.resize(m2);
+                leave(m2);
                 for (const auto& [v, rt] : ch.results) F.env[v] = typed_fresh(v, rt);
                 continue;
             }
@@ -16663,7 +16945,7 @@ private:
                 continue;
             }
         }
-        if (restore) path_.resize(mark);
+        if (restore) leave(mark);
         return !returned;
     }
 
@@ -16690,9 +16972,11 @@ private:
             F.env[L->iv] = bvs(iv);
         }
         for (const auto& [v, init] : ch.iters) F.env[v] = typed_fresh(v, ty(F, init));
+        if (!shared_ || emit_) {  // else nothing to do: no obligation is wanted and the results are unconstrained
         if (L && !strides_.empty() && emit_) loop_witnesses(s, *L, F);
         block(s.body, F, true);
-        path_.resize(mark);
+        }
+        leave(mark);
         for (size_t k = 0; k < ch.results.size(); ++k) {
             const std::string t = k < ch.iters.size() ? ty(F, ch.iters[k].second) : std::string{};
             F.env[ch.results[k].first] = typed_fresh(ch.results[k].first, t);
@@ -16715,8 +16999,7 @@ private:
     }
     void loop_witnesses(const Stmt& s, const LoopHdr& L, Frame& F) {
         const auto unknown = [&](const std::string& h, const char* why) {
-            failed = true;
-            fail(R_, "tier2.p31_witness", h, why);
+            reject("tier2.p31_witness", h, why);
         };
         size_t ranks = 0;
         for (const Stmt& b : s.body) {
@@ -16750,7 +17033,176 @@ private:
         if (ranks != 1) unknown(s.head, "the loop needs exactly one proof.terminates(steps = E)");
     }
 
+    // candidate invariants of a wave.while: v_i <= v_j and v_i <= init_j
+    struct Cand {
+        size_t i, j;
+        bool vs_init;
+    };
+    static bv::ALit cand_lit(bv::BvSolver& S, const Cand& c, const std::vector<bv::BV>& v, const std::vector<bv::BV>& init) {
+        return S.ule(v[c.i], c.vs_init ? init[c.j] : v[c.j]);
+    }
+    std::vector<bv::BV> bind_iters(const CfHead& ch, Frame& F) {
+        std::vector<bv::BV> v(ch.iters.size());
+        for (size_t k = 0; k < v.size(); ++k) {
+            v[k] = fresh(ch.iters[k].first, ty(F, ch.iters[k].second));
+            F.env[ch.iters[k].first] = bvs(v[k]);
+        }
+        return v;
+    }
+    // Houdini: the candidates true on entry, minus those not preserved by one iteration (under the others + wave.cond)
+    std::vector<Cand> infer(const Stmt& s, const CfHead& ch, Frame& F, const std::vector<bv::BV>& init) {
+        const size_t n = init.size();
+        std::vector<Cand> cands;
+        for (size_t i = 0; i < n; ++i) {
+            for (size_t j = 0; j < n; ++j) {
+                if (!holds(S.ule(init[i], init[j]))) continue;
+                if (i != j) cands.push_back({i, j, false});
+                cands.push_back({i, j, true});
+            }
+        }
+        const bool emit_saved = emit_;
+        const auto yield_saved = yield_;
+        for (int round = 0; round < 16; ++round) {
+            const size_t mark = path_.size();
+            const std::vector<bv::BV> v = bind_iters(ch, F);
+            for (const Cand& c : cands) path_.push_back(cand_lit(S, c, v, init));
+            emit_ = false;
+            yield_.clear();
+            block(s.body, F, false);
+            emit_ = emit_saved;
+            const auto y = yield_;
+            std::vector<bv::BV> yv(n);
+            bool ok = y.size() == n;
+            for (size_t k = 0; ok && k < n; ++k) {
+                ok = y[k].k == SymV::Bv;
+                if (ok) yv[k] = y[k].b;
+            }
+            std::vector<Cand> keep;
+            for (const Cand& c : cands) {
+                if (ok && holds(cand_lit(S, c, yv, init))) keep.push_back(c);
+            }
+            leave(mark);
+            const bool changed = keep.size() != cands.size();
+            cands = keep;
+            if (!changed) break;
+            if (round == 15) cands.clear();  // no fixpoint: nothing is known to be inductive
+        }
+        yield_ = yield_saved;
+        invariants += cands.size();
+        return cands;
+    }
+    // Adds what is known about the deferred results `claim` reads; when it reads none, about those connected to it through the
+    // path condition. False: there is none, the claim stands as it is.
+    bool refine(bv::ALit claim) {
+        if (deferred_.empty()) return false;
+        DeferredList picked;
+        for (const bool transitive : {false, true}) {
+            const std::unordered_set<uint32_t> cone = S.cone(claim, transitive);
+            for (const auto& d : deferred_) {
+                if (std::ranges::any_of(d->results, [&](const bv::BV& r) {
+                        return std::ranges::any_of(r, [&](bv::ALit b) { return cone.contains(bv::a_node(b)); });
+                    })) {
+                    picked.push_back(d);
+                }
+            }
+            if (!picked.empty()) break;
+        }
+        for (const auto& d : picked) resolve(d);
+        return !picked.empty();
+    }
+    void resolve(const std::shared_ptr<Deferred>& d) {
+        if (d->done) return;
+        d->done = true;
+        const auto path = path_;
+        const auto facts = facts_;
+        const auto pending = deferred_;
+        const auto yields = yield_;
+        const auto ret = ret_;
+        const bool emitting = emit_;
+        const size_t common = size_t(std::ranges::mismatch(path, d->path).in1 - path.begin());
+        path_ = d->path;
+        std::erase_if(facts_, [&](const Fact& f) { return f.scope > common; });
+        std::erase_if(deferred_, [](const auto& e) { return e->done; });
+        const size_t known = facts_.size();
+        if (d->callee) {
+            emit_ = false;
+            ret_.reset();
+            block(d->callee->dir->body, d->F, true);
+            if (ret_ && ret_->k == SymV::Bv) facts_.push_back(Fact{0, S.eq(d->results[0], canon(ret_->b, d->callee->ret_type))});
+        } else {
+            for (const Cand& c : infer(*d->loop, parse_cf_head(d->loop->head), d->F, d->init)) {
+                facts_.push_back(Fact{path_.size(), cand_lit(S, c, d->results, d->init)});
+            }
+        }
+        leave(common);
+        // back in the caller's context, with the new facts and the new deferred results
+        std::vector<Fact> all = facts;
+        all.insert(all.end(), facts_.begin() + ptrdiff_t(known), facts_.end());
+        DeferredList open;
+        for (const auto* l : {&pending, &std::as_const(deferred_)}) {
+            for (const auto& e : *l) {
+                if (!e->done && std::ranges::find(open, e) == open.end()) open.push_back(e);
+            }
+        }
+        path_ = path;
+        facts_ = std::move(all);
+        deferred_ = std::move(open);
+        yield_ = yields;
+        ret_ = ret;
+        emit_ = emitting;
+    }
+    // The modular walk of a wave.while (no search contract, hence bounded by its step budget alone).
+    void loop_while_modular(const Stmt& s, Frame& F) {
+        const CfHead ch = parse_cf_head(s.head);
+        std::vector<bv::BV> init;
+        for (const auto& [v, i] : ch.iters) {
+            if (const SymV x = val(F, i); x.k == SymV::Bv) init.push_back(x.b);
+        }
+        const size_t mark = path_.size();
+        std::optional<std::vector<Cand>> cands;
+        std::shared_ptr<Deferred> later;
+        const bool tracked = !init.empty() && init.size() == ch.iters.size() && ch.results.size() == init.size();
+        if (tracked) later = std::make_shared<Deferred>(path_, &s, nullptr, F, init);
+        if (emit_) {
+            const auto walk = [&](const std::vector<Cand>& inv) {
+                const auto v = bind_iters(ch, F);
+                for (const Cand& c : inv) path_.push_back(cand_lit(S, c, v, init));
+                yield_.clear();
+                block(s.body, F, false);
+                leave(mark);
+            };
+            const SymCounts counts = *this;
+            const size_t logged = log.size();
+            walk({});
+            if (failed && !init.empty() && init.size() == ch.iters.size()) {
+                failed = false;
+                const uint64_t calls_made = sat_calls;
+                static_cast<SymCounts&>(*this) = counts;
+                sat_calls = calls_made;
+                log.resize(logged);
+                cands = infer(s, ch, F, init);
+                if (cands->empty()) failed = true;
+                else walk(*cands);
+            }
+            if (failed) return;
+        }
+        ++bounded;
+        for (size_t k = 0; k < ch.results.size(); ++k) {
+            const std::string t = k < ch.iters.size() ? ty(F, ch.iters[k].second) : std::string{};
+            F.env[ch.results[k].first] = typed_fresh(ch.results[k].first, t);
+        }
+        if (!tracked) return;
+        for (const auto& r : ch.results) later->results.push_back(F.env[r.first].b);
+        if (std::ranges::any_of(later->results, [](const bv::BV& b) { return b.empty(); })) return;
+        if (cands) {
+            for (const Cand& c : *cands) facts_.push_back(Fact{mark, cand_lit(S, c, later->results, init)});
+        } else {
+            deferred_.push_back(std::move(later));
+        }
+    }
+
     void loop_while(const Stmt& s, Frame& F) {
+        if (shared_) return loop_while_modular(s, F);
         const CfHead ch = parse_cf_head(s.head);
         const size_t n = ch.iters.size();
         std::vector<bv::BV> init;
@@ -16766,63 +17218,13 @@ private:
                 max_steps = parse_lit(trim(c->args[0]).substr(12)).value_or(0);
             }
         }
-        // candidate invariants: v_i <= v_j and v_i <= init_j
-        struct Cand {
-            size_t i, j;
-            bool vs_init;
-        };
-        std::vector<Cand> cands;
-        if (all_bv) {
-            for (size_t i = 0; i < n; ++i) {
-                for (size_t j = 0; j < n; ++j) {
-                    if (i != j && holds(S.ule(init[i], init[j]))) cands.push_back({i, j, false});
-                    if (holds(S.ule(init[i], init[j]))) cands.push_back({i, j, true});
-                }
-            }
-        }
-        auto lit_of = [&](const Cand& c, const std::vector<bv::BV>& v) { return S.ule(v[c.i], c.vs_init ? init[c.j] : v[c.j]); };
-        const bool emit_saved = emit_;
-        std::vector<bv::BV> v(n);
-        auto bind_fresh = [&]() {
-            for (size_t k = 0; k < n; ++k) {
-                v[k] = fresh(ch.iters[k].first, ty(F, ch.iters[k].second));
-                F.env[ch.iters[k].first] = bvs(v[k]);
-            }
-        };
-        // Houdini: drop candidates not preserved by one iteration (under the others + wave.cond)
-        for (int round = 0; round < 16; ++round) {
-            const size_t mark = path_.size();
-            bind_fresh();
-            for (const Cand& c : cands) path_.push_back(lit_of(c, v));
-            emit_ = false;
-            yield_.clear();
-            block(s.body, F, false);
-            emit_ = emit_saved;
-            const auto y = yield_;
-            std::vector<Cand> keep;
-            bool changed = false;
-            for (const Cand& c : cands) {
-                std::vector<bv::BV> yv(n);
-                bool ok = y.size() == n;
-                for (size_t k = 0; ok && k < n; ++k) {
-                    ok = y[k].k == SymV::Bv;
-                    if (ok) yv[k] = y[k].b;
-                }
-                if (ok && holds(lit_of(c, yv))) keep.push_back(c);
-                else changed = true;
-            }
-            path_.resize(mark);
-            cands = keep;
-            if (!changed) break;
-        }
-        invariants += cands.size();
+        const std::vector<Cand> cands = all_bv ? infer(s, ch, F, init) : std::vector<Cand>{};
+        const auto lit_of = [&](const Cand& c, const std::vector<bv::BV>& v) { return cand_lit(S, c, v, init); };
         // final iteration: obligations, ranking, budget
         const size_t mark = path_.size();
-        bind_fresh();
-        for (const Cand& c : cands) path_.push_back(lit_of(c, v));
-        last_cond_.reset();
+        const std::vector<bv::BV> v_entry = bind_iters(ch, F);
+        for (const Cand& c : cands) path_.push_back(lit_of(c, v_entry));
         yield_.clear();
-        const std::vector<bv::BV> v_entry = v;
         block(s.body, F, false);
         const auto y = yield_;
         // ranking: wave.cond(cmp.lt(a, b)) over two iters, rank b - a strictly decreases and halves
@@ -16847,10 +17249,7 @@ private:
         // leaving through wave.cond. Any other wave.while terminates by its hardware step budget alone: the counter
         // (max_steps, a constant or u64 parameter) is decremented on every back edge and exits at 0 (the IR semantics
         // include the same budget), so no ranking function is needed.
-        bool search = false;
-        // Phase 2.3 containers (e.g. the in-place Shell sort, whose contract also states sorted_ascending(..)) are no
-        // lower-bound searches: their wave.while loops are bounded by the hardware step budget.
-        for (const std::string& e : M_.ensures) search = search || (e.find("sorted_ascending(") != std::string::npos && !M_.phase23());
+        const bool search = search_contract();
         if (has_rank && !search) {
             const auto [ia, ib] = *ab;
             const bv::BV rank = S.sub(v_entry[ib], v_entry[ia]);
@@ -16859,33 +17258,30 @@ private:
             has_rank = order && holds(S.ult(next, rank)) && holds(S.ule(next, S.lshr(rank, 1)));
         }
         if (!has_rank && !search) {
-            path_.resize(mark);
+            leave(mark);
             ++bounded;
         } else if (!has_rank) {
             if (emit_) {
-                failed = true;
-                fail(R_, "tier2.p22_while_rank", where, "no ranking function: wave.cond must be cmp.lt(a, b) over two integer iter values");
+                reject("tier2.p22_while_rank", where, "no ranking function: wave.cond must be cmp.lt(a, b) over two integer iter values");
             }
-            path_.resize(mark);
+            leave(mark);
         } else {
             const auto [ia, ib] = *ab;
             const bv::BV rank = S.sub(v_entry[ib], v_entry[ia]);
             const bv::BV next = S.sub(y[ib].b, y[ia].b);
             const bool has_order = std::ranges::any_of(cands, [&](const Cand& c) { return !c.vs_init && c.i == ia && c.j == ib; });
             if (!has_order && emit_) {
-                failed = true;
-                fail(R_, "tier2.p22_while_rank", where, std::format("{} <= {} is not an inductive invariant", ch.iters[ia].first, ch.iters[ib].first));
+                reject("tier2.p22_while_rank", where, std::format("{} <= {} is not an inductive invariant", ch.iters[ia].first, ch.iters[ib].first));
             }
             oblige(S.ult(next, rank), where + ": rank (hi - lo) strictly decreases");
             oblige(S.ule(next, S.lshr(rank, 1)), where + ": rank at least halves per iteration");
-            path_.resize(mark);
+            leave(mark);
             ++ranked;
             // budget: rank0 >> max_steps == 0 (each iteration halves the rank, so the loop exits through wave.cond)
             const bv::BV rank0 = S.sub(init[ib], init[ia]);
             if (max_steps == 0 && search) {
                 if (emit_) {
-                    failed = true;
-                    fail(R_, "tier2.p22_while_budget", where, "the search loop needs a constant proof.terminates(max_steps = K)");
+                    reject("tier2.p22_while_budget", where, "the search loop needs a constant proof.terminates(max_steps = K)");
                 }
             } else if (max_steps < 64 && search) {
                 oblige(S.eq(S.lshr(rank0, size_t(max_steps)), c64(0)),
@@ -16926,8 +17322,7 @@ private:
         const std::string_view sig = cap_op_sig(op);
         if (op == 0 || sig.size() != a.size()) {
             if (emit_) {
-                failed = true;
-                fail(R_, "tier2.p24_cap_args", head, std::format("cap.{} is not a capability operation of the stated arity", name));
+                reject("tier2.p24_cap_args", head, std::format("cap.{} is not a capability operation of the stated arity", name));
             }
             return SymV{};
         }
@@ -16938,8 +17333,7 @@ private:
                 SymRegion* r = region(F, a[k]);
                 ++cap_buffers;
                 if ((!r || (sig[k] == 'O' && !r->mut)) && emit_) {
-                    failed = true;
-                    fail(R_, "tier2.p24_cap_bounds", head, std::format("argument {} is not a {} region", k, sig[k] == 'O' ? "writable" : "readable"));
+                    reject("tier2.p24_cap_bounds", head, std::format("argument {} is not a {} region", k, sig[k] == 'O' ? "writable" : "readable"));
                 } else if (r && emit_) {
                     ++cap_buffers_proven;
                 }
@@ -16951,14 +17345,12 @@ private:
             ++cap_buffers;
             if (!r || len.k != SymV::Bv) {
                 if (emit_) {
-                    failed = true;
-                    fail(R_, "tier2.p24_cap_bounds", head, std::format("argument {} is not a region with a tracked u64 length", k));
+                    reject("tier2.p24_cap_bounds", head, std::format("argument {} is not a region with a tracked u64 length", k));
                 }
                 continue;
             }
             if ((sig[k] == 'W' || fixed) && !r->mut && emit_) {
-                failed = true;
-                fail(R_, "tier2.p24_cap_bounds", head, std::format("the host writes {} but it is a read-only region", r->name));
+                reject("tier2.p24_cap_bounds", head, std::format("the host writes {} but it is a read-only region", r->name));
             }
             const uint64_t es = std::max<uint32_t>(r->es, 1);
             const bv::BV bytes = es == 1 ? r->size : S.mul_const(r->size, es);
@@ -16982,9 +17374,26 @@ private:
         if (!r) return;
         const auto fld = field_path(M_.types, M_.types.find_struct(r->elem), field);
         if ((!fld || fld->offset + fld->size > r->es) && emit_) {
-            failed = true;
-            fail(R_, "tier2.p22_bounds", head, "field outside its element");
+            reject("tier2.p22_bounds", head, "field outside its element");
         }
+    }
+
+    // The modular proof of `fn` applies to the call that bound the parameters in G: every integer argument is a value of its
+    // parameter's type, and every region argument covers the declared extent (evaluated at the arguments).
+    bool regions_suffice(const UnitModel::Fn& fn, Frame& G) {
+        for (const Param& p : fn.params) {
+            const SymV v = G.env[p.name];
+            if (!p.region) {
+                if (int_bits(p.type) && v.k == SymV::Bv && !holds(S.eq(canon(v.b, p.type), v.b))) return false;
+                continue;
+            }
+            if (v.k != SymV::Reg || v.region < 0) return false;
+            const SymRegion r = regs_[size_t(v.region)];
+            if (r.es != p.elem_bytes || r.elem != p.elem || (p.mut && !r.mut)) return false;
+            SymRegion declared;
+            if (!holds(S.ule(region_size(G, p.size_expr, &declared), r.size))) return false;
+        }
+        return true;
     }
 
     void def(const Def& d, const std::string& head, Frame& F) {
@@ -17005,7 +17414,7 @@ private:
                 put(SymV{});
                 return;
             }
-            const std::string key = std::format("{}#{}", F.depth, d.lhs);
+            const std::string key = std::format("{}#{}#{}", F.depth, F.fn ? F.fn->name : std::string("@wave"), d.lhs);
             int ri = -1;
             if (auto it = local_reg_.find(key); it != local_reg_.end()) ri = it->second;
             if (ri < 0) {
@@ -17196,10 +17605,19 @@ private:
             ++calls;
             Frame G;
             G.depth = F.depth + 1;
+            G.fn = fn;
             G.types = value_types(fn->params, fn->dir->body);
             for (size_t k = 0; k < fn->params.size(); ++k) G.env[fn->params[k].name] = val(F, a[k + 1]);
             const auto saved_ret = ret_;
             const auto saved_y = yield_;
+            if (shared_ && (!emit_ || (modular_proof(*fn).ok && regions_suffice(*fn, G)))) {
+                modular += emit_;
+                SymV r = typed_fresh(d.lhs, T);
+                if (r.k == SymV::Bv) {
+                    deferred_.push_back(std::make_shared<Deferred>(path_, nullptr, fn, std::move(G), std::vector<bv::BV>{}, std::vector<bv::BV>{r.b}));
+                }
+                return put(std::move(r));
+            }
             ret_.reset();
             block(fn->dir->body, G, true);
             SymV r = ret_ ? *ret_ : SymV{};
@@ -17257,6 +17675,31 @@ inline FrameShape frame_shape(std::span<const XInst> X) {
     f.prologue_end = i;
     return f;
 }
+// Phase 4.6: the local.buf area of every function, for a host that resolves buffer arguments: the buffers in declaration order,
+// each rounded up to 32 bytes, from [rsp + 16X] on (above the X saved xmm registers), as the compiler lays them out and the
+// Minimal TCB accepts them.
+inline std::vector<LocalFrame> map_locals(const UnitModel& M, std::span<const XInst> A) {
+    std::vector<LocalFrame> frames;
+    if (M.locals.empty()) return frames;
+    for (const SpanView& sv : span_views(M, A)) {
+        const std::string body = sv.offset == 0 ? std::string("@wave") : sv.name;
+        const auto it = M.locals.find(body);
+        if (it == M.locals.end() || sv.X.empty()) continue;
+        const FrameShape fs = frame_shape(sv.X);
+        LocalFrame f;
+        f.first = sv.X.front().offset;
+        f.end = sv.X.back().offset + 1;
+        uint64_t off = 16 * fs.xmm_saves.size();
+        for (const UnitModel::LocalBuf& l : it->second) {
+            const uint64_t bytes = uint64_t(l.es) * l.n;
+            if (off + bytes > fs.frame) break;  // no such area in this frame
+            f.slices.push_back({off, bytes, M.local_id(body, l.name)});
+            off += (bytes + 31) / 32 * 32;
+        }
+        frames.push_back(std::move(f));
+    }
+    return frames;
+}
 inline bool writes_rsp(const XInst& x) {
     if (x.vex) return false;
     if (is_push(x) || is_pop(x)) return true;
@@ -17277,9 +17720,10 @@ inline size_t access_width(const XInst& x) {
 
 inline void tier2_machine(const UnitModel& M, std::span<const XInst> X0, TierReport& R) {
     const auto spans = span_views(M, X0);
-    bv::BvSolver S;
     size_t proven = 0, guards = 0, slots = 0, callsites = 0;
     auto c64 = [](uint64_t v) { return bv::BvSolver::constant(v, 64); };
+    for (const SpanView& sv : spans) {
+    bv::BvSolver S;  // one per span: no obligation relates two spans
     auto prove = [&](bv::ALit claim, const std::vector<bv::ALit>& assume, const std::string& code, const std::string& where, const std::string& what) {
         S.clear_assumptions();
         for (bv::ALit a : assume) S.assume(a);
@@ -17295,7 +17739,6 @@ inline void tier2_machine(const UnitModel& M, std::span<const XInst> X0, TierRep
         fail(R, code, where, what + (pr.refuted ? ": counterexample" + cex : ": not proven"));
         return false;
     };
-    for (const SpanView& sv : spans) {
         const auto& X = sv.X;
         std::set<int64_t> targets;
         for (const XInst& x : X) {
@@ -17462,11 +17905,18 @@ inline void tier2_machine(const UnitModel& M, std::span<const XInst> X0, TierRep
         const bv::ALit abi_align = S.eq(S.and_(rsp0, c64(15)), c64(8));  // just after a call: rsp == 8 (mod 16)
         const bv::BV fbase = S.sub(rsp0, c64(8ull * P + fs.frame));
         uint64_t scratch_hi = 0;
+        // rsp is constant between the prologue and the epilogue (checked above), so the claims below depend on the frame base
+        // and on the operand alone: the alignment of the base is proven once per span, a slot claim once per distinct
+        // (displacement, width, aligned form, xmm save slot). A failing claim is reported at every site.
+        std::optional<bool> base_aligned;
+        std::set<std::tuple<int64_t, size_t, bool, bool>> confined;
         for (size_t i = 0; i < X.size(); ++i) {
             const XInst& x = X[i];
             if (x.call) {
                 ++callsites;
-                prove(S.eq(S.and_(fbase, c64(15)), c64(0)), {abi_align}, "tier2.p22_call_align", at(x), "call site: rsp == 0 (mod 16)");
+                if (!base_aligned.value_or(false)) {
+                    base_aligned = prove(S.eq(S.and_(fbase, c64(15)), c64(0)), {abi_align}, "tier2.p22_call_align", at(x), "call site: rsp == 0 (mod 16)");
+                }
                 bool lands = false;
                 for (size_t j = 1; j < spans.size(); ++j) lands = lands || x.target == int64_t(spans[j].offset);
                 lands = lands || (M.cap_gate && x.target == int64_t(M.cap_gate_off));  // Phase 2.4: the sealed __jot_cap_gate
@@ -17490,12 +17940,18 @@ inline void tier2_machine(const UnitModel& M, std::span<const XInst> X0, TierRep
                 claim = S.g.and_(S.uge(off, c64(16ull * XS)), S.ule(S.add(off, c64(w)), c64(fs.frame)));
                 scratch_hi = std::max<uint64_t>(scratch_hi, uint64_t(x.m.disp) + w);
             }
+            const std::tuple<int64_t, size_t, bool, bool> key{x.m.disp, w, aligned_op, xmm_slot};
+            if (confined.contains(key)) {
+                ++slots;
+                continue;
+            }
             if (aligned_op) claim = S.g.and_(claim, S.eq(S.and_(addr, c64(w - 1)), c64(0)));
             if (prove(claim, {abi_align}, "tier2.p22_spill_slot", at(x),
                       xmm_slot ? std::format("xmm{} save slot [rsp+{}] inside [0, {}) and 16-byte aligned", x.reg, x.m.disp, 16 * XS)
                                : std::format("spill [rsp+{}] ({} B) inside the scratch area [{}, {}){}", x.m.disp, w, 16 * XS, fs.frame,
                                              aligned_op ? ", aligned" : ""))) {
                 ++slots;
+                confined.insert(key);
             }
         }
         // Phase 4.3: the local.buf area of the @wave sits below the spill slots, on top of max_scratch (as in the TCB)
@@ -17876,7 +18332,7 @@ inline void tier3(const UnitModel& M, std::span<const XInst> X0, TierReport& R) 
     size_t ir_derived = 0;
     auto collect = [&](const std::vector<Stmt>& b, const std::string& prefix) {
         walk(b, [&](const Stmt& s, size_t) {
-            if (!s.head.starts_with("wave.while ") || s.body.empty()) return;
+            if (!is_while_head(s.head) || s.body.empty()) return;
             auto c = parse_call(s.body.front().head);
             if (!c || c->args.size() != 1 || !trim(c->args[0]).starts_with("max_steps = ")) return;
             const std::string_view e = trim(trim(c->args[0]).substr(12));
@@ -17992,8 +18448,9 @@ inline void tier3(const UnitModel& M, std::span<const XInst> X0, TierReport& R) 
                 if (!lc[i]) lr(i);
             }
         }
-        uint64_t limit = std::min<uint64_t>(M.cg_max_stack ? M.cg_max_stack : 4096, 4096);
-        if (lreach[0] != 0) limit = std::min<uint64_t>(limit + lreach[0], 16384);
+        constexpr uint64_t kMaxStack = 16384;  // the TCB's whole-call-graph limit, stated here independently
+        uint64_t limit = std::min<uint64_t>(M.cg_max_stack ? M.cg_max_stack : kMaxStack, kMaxStack);
+        if (lreach[0] != 0) limit = std::min<uint64_t>(limit + lreach[0], kMaxStack);
         if (!M.call_graph || depth[0] > M.cg_max_depth || stack[0] > limit) {
             fail(R, "tier3.p22_call_graph", "machine code", std::format("depth {} / stack {} B vs abi.call_graph(max_depth={}, max_stack_bytes={})", depth[0], stack[0], M.cg_max_depth, M.cg_max_stack));
         }
@@ -18002,7 +18459,7 @@ inline void tier3(const UnitModel& M, std::span<const XInst> X0, TierReport& R) 
         }
         for (size_t i = 1; i < n; ++i) {
             const UnitModel::Fn* f = M.find_fn(spans[i].name);
-            const uint64_t fb = f ? (lreach[i] ? std::min<uint64_t>(uint64_t(f->stack_bound) + lreach[i], 16384) : f->stack_bound) : 0;
+            const uint64_t fb = f ? (lreach[i] ? std::min<uint64_t>(uint64_t(f->stack_bound) + lreach[i], kMaxStack) : f->stack_bound) : 0;
             if (!f || !f->has_stack_bound || stack[i] > fb) {
                 fail(R, "tier3.p22_call_graph", spans[i].name, std::format("worst-case stack {} B exceeds proof.stack_bound({}){}", stack[i], f ? f->stack_bound : 0,
                                                                             lreach[i] ? std::format(" + {} local.buf bytes", lreach[i]) : std::string()));
@@ -18123,7 +18580,7 @@ inline std::pair<std::string, int64_t> base_offset(std::string_view e) {
 
 // One memory access of an @wave / @fn body with its region extent, index text and the proof.bounds witnesses in scope.
 struct Access {
-    std::string head, body, region, index, extent;
+    std::string head, body, region, index, extent, elem;
     bool write = false, iv = false, literal = false, witnessed = false;
     std::string index_op;     // defining op of the index value ("" for parameters / induction / loop-carried values)
     std::string mask_param;   // bit.and(x, isub(P, 1)) -> P
@@ -18137,11 +18594,14 @@ inline void collect_accesses(const std::vector<Param>& params, const std::vector
     walk(top, [&](const Stmt& s, size_t) {
         if (auto d = parse_def(s.head)) defs[d->lhs] = *d;
     });
-    auto extent_of = [&](std::string_view r) -> std::optional<std::string> {
+    auto elem_extent = [&](std::string_view r) -> std::pair<std::string, std::string> {
         for (const Param& p : params) {
-            if (p.region && p.name == trim(r)) return p.size_expr;
+            if (p.region && p.name == trim(r)) return {p.elem, p.size_expr};
         }
-        return std::nullopt;
+        if (const auto it = defs.find(trim(r)); it != defs.end()) {
+            if (const auto lt = parse_local_type(it->second.type)) return {lt->first, std::to_string(lt->second)};
+        }
+        return {};
     };
     std::set<std::string, std::less<>> ivs;
     std::function<void(const std::vector<Stmt>&, std::vector<std::pair<std::string, std::string>>)> go =
@@ -18168,7 +18628,7 @@ inline void collect_accesses(const std::vector<Param>& params, const std::vector
                         A.body = where;
                         A.region = std::string(trim(c->args[0]));
                         A.index = std::string(trim(c->args[1]));
-                        A.extent = extent_of(A.region).value_or("");
+                        std::tie(A.elem, A.extent) = elem_extent(A.region);
                         A.write = mem_write_op(b);
                         A.literal = p22::parse_lit(A.index).has_value();
                         const auto [ib, ik] = base_offset(A.index);
@@ -18231,8 +18691,13 @@ inline bool shape_regions(const UnitModel& M, Inputs& in, std::string& why, uint
         const Param& p = M.params[pi];
         if (!p.region) continue;
         auto cnt = extent_value(M, p, in.argv);
-        if (!cnt || *cnt > std::max(max_elems, p22::max_corpus_elems(p))) {
+        if (!cnt) {
             why = std::format("region extent '{}' of {} is not evaluable", p.size_expr, p.name);
+            return false;
+        }
+        if (const uint64_t most = std::max(max_elems, p22::max_corpus_elems(p)); *cnt > most) {
+            why = std::format("region extent '{}' of {} is {} elements ({} B): the verifier's corpus covers at most {} elements of this type", p.size_expr,
+                              p.name, *cnt, *cnt * p.elem_bytes, most);
             return false;
         }
         RegionBuf rb;
@@ -18302,7 +18767,7 @@ inline MRun run_machine(const UnitModel& M, std::span<const XInst> A, const Inpu
                         CapHost* host = nullptr) {
     constexpr uint64_t kSentinel = 0x0000'7FFE'DEAD'0000ull;
     constexpr uint64_t kStackBase = 0x7000'0000ull, kCtxBase = 0x6000'0000ull, kRoBase = 0x5000'0000ull;
-    constexpr size_t kStackBytes = 0x4000;
+    constexpr size_t kStackBytes = 0x8000;
     MRun out;
     Emu E;
     Emu::Seg st{"stack", kStackBase, std::vector<uint8_t>(kStackBytes, 0xCC), true, -1};
@@ -18341,6 +18806,7 @@ inline MRun run_machine(const UnitModel& M, std::span<const XInst> A, const Inpu
         E.segs[1].w = M.cap_gate;
     }
     p22::map_const_pool(M, E);
+    if (host) E.frames = p22::map_locals(M, A);
     for (int r = 0; r < 16; ++r) E.g[size_t(r)] = 0x5A5A'0000'0000'0000ull ^ (uint64_t(r) * 0x0101'0101'0101ull) ^ g.next();
     for (auto& yv : E.y) {
         for (auto& q : yv) q = g.next();
@@ -18417,11 +18883,12 @@ struct HostedRun {
     std::optional<CapHost> host;  // the IR side's host after the run
     std::string diff;             // "" when both sides agree
 };
-inline HostedRun run_both(const UnitModel& M, std::span<const XInst> A, const Inputs& in, Rng& g, std::optional<CapHost> host) {
+inline HostedRun run_both(const UnitModel& M, std::span<const XInst> A, const Inputs& in, Rng& g, std::optional<CapHost> host,
+                          p22::ParseCache* cache = nullptr) {
     HostedRun H;
     std::optional<CapHost> hm = host;
     H.host = std::move(host);
-    H.I = run_ir(M, in, H.host ? &*H.host : nullptr);
+    H.I = run_ir(M, in, H.host ? &*H.host : nullptr, cache);
     if (!H.I.ok) {
         H.diff = "IR: " + H.I.err;
         return H;
@@ -18703,11 +19170,12 @@ struct OracleStats {
 class Oracle {
 public:
     Oracle(const UnitModel& M, std::span<const XInst> A, TierReport& R, OracleStats& S) : M_(M), A_(A), R_(R), S_(S) {}
+    p22::ParseCache cache_;
     bool failed = false;
 
     // Runs one batch on both sides; returns the IR run (the machine must agree bit-exactly and restore the ABI state).
     std::optional<IRun> both(const Inputs& in, Rng& g, const std::string& what) {
-        IRun I = run_ir(M_, in);
+        IRun I = run_ir(M_, in, nullptr, &cache_);
         S_.ir_steps += I.steps;
         if (!I.ok) {
             bad(what, "IR: " + I.err);
@@ -19092,7 +19560,7 @@ private:
 
 // ---- the differential binding over capacity / dimension classes ------------------------------------------------
 // Parameter roles: the trip dimension, req proof.pow2 capacities, other region extents (bounded small), plain scalars.
-inline void fill_inputs(const UnitModel& M, Inputs& in, uint64_t n, int rep, Rng& g) {
+inline std::string fill_inputs(const UnitModel& M, Inputs& in, uint64_t n, int rep, Rng& g) {
     std::set<std::string, std::less<>> extents;
     for (const Param& p : M.params) {
         if (!p.region) continue;
@@ -19126,7 +19594,7 @@ inline void fill_inputs(const UnitModel& M, Inputs& in, uint64_t n, int rep, Rng
         }
     }
     std::string why;
-    if (!shape_regions(M, in, why, M.phase33() != Phase33::None ? uint64_t(1) << 18 : p22::kCorpusElems)) return;  // ROWS * F * 32 bytes
+    if (!shape_regions(M, in, why, M.phase33() != Phase33::None ? uint64_t(1) << 18 : p22::kCorpusElems)) return why;  // ROWS * F * 32 bytes
     size_t u8s = 0;
     for (size_t pi = 0; pi < M.params.size(); ++pi) {
         if (in.region_of[pi] < 0) continue;
@@ -19151,6 +19619,7 @@ inline void fill_inputs(const UnitModel& M, Inputs& in, uint64_t n, int rep, Rng
             p22::fill_region(M, rb, cnt, rep % 4, g);
         }
     }
+    return {};
 }
 
 inline void differential(const UnitModel& M, std::span<const XInst> A, TierReport& R, OracleStats& S) {
@@ -19158,16 +19627,16 @@ inline void differential(const UnitModel& M, std::span<const XInst> A, TierRepor
     Rng g{0xA5A5'5A5A'1234'5678ull ^ uint64_t(std::hash<std::string>{}(M.unit))};
     size_t failures = 0, runs = 0;
     uint64_t cap_ops = 0, cap_fails = 0, out_bytes = 0;
+    p22::ParseCache cache;
     for (uint64_t n : kNs) {
         const int reps = p22::corpus_reps(M, n <= 9 ? 24 : 10, 4);
         for (int rep = 0; rep < reps && failures == 0; ++rep) {
             Inputs in;
-            fill_inputs(M, in, n, rep, g);
-            if (in.regs.size() != size_t(std::ranges::count_if(M.params, [](const Param& p) { return p.region; }))) {
-                fail(R, "tier1.p23_mc_binding", "@axiom", std::format("N = {} run {}: a region extent is not evaluable", n, rep));
+            if (const std::string why = fill_inputs(M, in, n, rep, g); !why.empty()) {
+                fail(R, "tier1.p23_mc_binding", "@axiom", std::format("N = {} run {}: {}", n, rep, why));
                 return;
             }
-            const HostedRun H = run_both(M, A, in, g, corpus_host(M, g, rep));
+            const HostedRun H = run_both(M, A, in, g, corpus_host(M, g, rep), &cache);
             S.ir_steps += H.I.steps;
             if (!H.I.ok) {
                 fail(R, "tier1.p23_interp", "@wave", std::format("N = {} run {}: {}", n, rep, H.I.err));
@@ -19228,7 +19697,7 @@ inline void sort_structure(const UnitModel& M, TierReport& R) {
     size_t li = body.size();
     for (size_t i = 0; i < body.size(); ++i) {
         const Stmt& st = body[i];
-        if (st.head.starts_with("wave.while ")) {
+        if (is_while_head(st.head)) {
             if (li != body.size()) return bad("@wave", "more than one top-level wave.while: the gap loop must be unique");
             li = i;
             continue;
@@ -19570,19 +20039,18 @@ inline void tier1_contracts(const UnitModel& M, TierReport& R, const std::vector
 }
 
 // Struct stride binding: every computed-index access to a region of a non-power-of-two struct is addressed as
-// [base + r*s + off] with r = lea [x + x*(m-1)] (m*s == sizeof(T)) or an imul by sizeof(T) / sizeof(T)/s, off a field offset.
+// [base + r*s + off] with r = lea [x + x*(m-1)] (m*s == sizeof(T)) or r = imul x, sizeof(T) (s == 1), off the offset of a
+// scalar of T (its fields, those of nested structs, the elements of array<E, K> fields).
 inline void tier1_strides(const UnitModel& M, std::span<const XInst> A, TierReport& R, const std::vector<Access>& acc) {
-    std::map<uint64_t, std::pair<size_t, std::set<uint64_t>>> want;  // elem size -> (# IR computed-index accesses, field offsets)
+    // elem size -> (# IR computed-index accesses, scalar offset -> widths)
+    std::map<uint64_t, std::pair<size_t, std::map<uint64_t, std::set<uint64_t>>>> want;
     for (const Access& x : acc) {
         if (x.literal) continue;
-        const int pi = M.param_index(x.region);
-        if (pi < 0) continue;
-        const Param& p = M.params[size_t(pi)];
-        const StructDecl* sd = M.types.find_struct(p.elem);
-        if (!sd || std::has_single_bit(uint64_t(p.elem_bytes))) continue;
-        auto& w = want[p.elem_bytes];
+        const StructDecl* sd = M.types.find_struct(x.elem);
+        if (!sd || std::has_single_bit(uint64_t(sd->size))) continue;
+        auto& w = want[sd->size];
         ++w.first;
-        for (const StructField& f : sd->fields) w.second.insert(f.offset);
+        for (const ScalarLeaf& f : scalar_leaves(M.types, x.elem, sd->size)) w.second[f.offset].insert(f.size);
     }
     if (want.empty()) return;
     std::map<uint64_t, size_t> have;
@@ -19598,6 +20066,13 @@ inline void tier1_strides(const UnitModel& M, std::span<const XInst> A, TierRepo
             uint64_t m = 0;
             if (is_lea(d) && d.mem && d.m.base == d.m.index && d.m.base >= 0 && d.m.disp == 0 && !d.m.vsib && d.reg == x.m.index) {
                 m = uint64_t(d.m.scale) + 1;
+            } else if (!d.vex && !d.two_byte && (d.op == 0x69 || d.op == 0x6B) && d.opsize == 64 && !d.mem && d.has_imm && d.imm > 0) {
+                // An index the program itself multiplies (a row offset, say) looks the same: only a product with the size and an
+                // access of the shape of such an element count, and the total must come out right.
+                const auto it = want.find(uint64_t(d.imm) * uint64_t(x.m.scale));
+                const auto off = it == want.end() ? decltype(it->second.second.end()){} : it->second.second.find(uint64_t(x.m.disp));
+                if (it != want.end() && off != it->second.second.end() && off->second.count(p22::access_width(x))) ++have[it->first];
+                break;
             }
             if (m == 0) break;
             const uint64_t stride = m * uint64_t(x.m.scale);
@@ -19616,13 +20091,13 @@ inline void tier1_strides(const UnitModel& M, std::span<const XInst> A, TierRepo
     for (const auto& [es, w] : want) ok = ok && have[es] == w.first;
     if (!ok) {
         std::string counts;
-        for (const auto& [es, w] : want) counts += std::format(" {}-byte: {} IR accesses vs {} lea-scaled machine accesses;", es, w.first, have[es]);
+        for (const auto& [es, w] : want) counts += std::format(" {}-byte: {} IR accesses vs {} scaled machine accesses;", es, w.first, have[es]);
         fail(R, "tier1.p23_stride", "machine code", std::format("struct stride binding failed:{}{}", counts, bad));
         return;
     }
     std::string s;
     for (const auto& [es, w] : want) s += std::format("{}{} computed-index accesses of {}-byte elements", s.empty() ? "" : ", ", w.first, es);
-    R.proofs.push_back(std::format("Phase 2.3 stride binding: {} each addressed [base + lea(x + x*(m-1))*s + field offset] with m*s == sizeof(T) "
+    R.proofs.push_back(std::format("Phase 2.3 stride binding: {} each addressed [base + lea(x + x*(m-1))*s + field offset] with m*s == sizeof(T), or by imul with sizeof(T) "
                                    "(no stride or displacement outside the verified @type layout)",
                                    s));
     ++R.obligations;
@@ -19871,6 +20346,7 @@ inline void tier3(const UnitModel& M, std::span<const XInst> X0, TierReport& R) 
     static constexpr uint64_t kScalar[] = {0, 1, 2, 3, 7, uint64_t(1) << 63, ~uint64_t(0)};
     static constexpr uint64_t kField[] = {0, 1, 5, uint64_t(1) << 63, ~uint64_t(0) - 1, ~uint64_t(0)};
     size_t zt_runs = 0, zt_oracle = 0;
+    p22::ParseCache cache;
     std::string zt_fail;
     const int zt_reps = p22::corpus_reps(M, 256, 16);
     for (int rep = 0; rep < zt_reps && zt_fail.empty(); ++rep) {
@@ -19910,7 +20386,7 @@ inline void tier3(const UnitModel& M, std::span<const XInst> X0, TierReport& R) 
             // on a host with nonempty arguments.
             std::optional<CapHost> h = corpus_host(M, g, rep % 4 == 3 ? rep : 0);
             if (rep % 4 != 3) h->nonempty_args(4);
-            const HostedRun H = run_both(M, A, in, g, std::move(h));
+            const HostedRun H = run_both(M, A, in, g, std::move(h), &cache);
             if (!H.diff.empty()) {
                 zt_fail = std::format("({} ): {}", dims, H.diff);
                 break;
@@ -19924,7 +20400,7 @@ inline void tier3(const UnitModel& M, std::span<const XInst> X0, TierReport& R) 
             ++zt_oracle;
             continue;
         }
-        IRun I = run_ir(M, in);
+        IRun I = run_ir(M, in, nullptr, &cache);
         MRun Mr = run_machine(M, A, in, g);
         if (!I.ok || !Mr.ok) {
             zt_fail = std::format("({} ): {}", dims, !Mr.ok ? "machine: " + Mr.err : "IR: " + I.err);
@@ -19971,8 +20447,8 @@ inline void tier3(const UnitModel& M, std::span<const XInst> X0, TierReport& R) 
     for (uint64_t n : kNs) {
         for (int rep = 0; rep < p22::corpus_reps(M, 6, 2) && bt_fail.empty(); ++rep) {
             Inputs in;
-            fill_inputs(M, in, n, rep, g);
-            const HostedRun H = run_both(M, A, in, g, corpus_host(M, g, rep));
+            if (bt_fail = fill_inputs(M, in, n, rep, g); !bt_fail.empty()) break;
+            const HostedRun H = run_both(M, A, in, g, corpus_host(M, g, rep), &cache);
             if (!H.diff.empty()) bt_fail = std::format("{} = {} run {}: {}", M.trip_name(), n, rep, H.diff);
             ++bt;
         }
@@ -20027,7 +20503,7 @@ inline void tier3(const UnitModel& M, std::span<const XInst> X0, TierReport& R) 
     size_t whiles = 0, nested = 0;
     std::function<void(const std::vector<Stmt>&, int)> depth = [&](const std::vector<Stmt>& b, int d) {
         for (const Stmt& s : b) {
-            const bool w = s.head.starts_with("wave.while ");
+            const bool w = is_while_head(s.head);
             whiles += w;
             nested += w && d > 0;
             depth(s.body, d + (w ? 1 : 0));
@@ -20075,6 +20551,180 @@ inline void tier3(const UnitModel& M, std::span<const XInst> X0, TierReport& R) 
 //     canonical epilogue (rsp and Win64 non-volatiles restored) within kMaxTripLatency instructions.
 namespace hv {
 namespace p24 {
+inline bool is_store(const XInst& x) {
+    if (!x.mem) return false;
+    if (x.vex) return x.map == 1 && (x.opc == 0x11 || x.opc == 0x29 || x.opc == 0x2B || x.opc == 0x7E || x.opc == 0x7F || x.opc == 0xD6 || x.opc == 0xE7);
+    if (x.two_byte) return false;
+    return x.op == 0x88 || x.op == 0x89 || x.op == 0xC6 || x.op == 0xC7;
+}
+}  // namespace p24
+
+// &KernelCtx through the machine code: which registers and stack slots hold it, on every path (must) or on some path (may).
+namespace s2 {
+struct CtxState {
+    bool reached = false;
+    uint16_t must = 0, may = 0;      // GPRs that hold / may hold &KernelCtx
+    std::set<int64_t> mslot, yslot;  // [rsp + disp] slots that hold / may hold it
+    bool escaped = false;            // it may lie in other memory or a vector register: any load may bring it back
+    bool operator==(const CtxState&) const = default;
+    bool join(const CtxState& o) {  // true when the state changed
+        if (!o.reached) return false;
+        if (!reached) {
+            *this = o;
+            return true;
+        }
+        const CtxState old = *this;
+        must = uint16_t(must & o.must);
+        may = uint16_t(may | o.may);
+        std::erase_if(mslot, [&](int64_t d) { return o.mslot.count(d) == 0; });
+        yslot.insert(o.yslot.begin(), o.yslot.end());
+        escaped = escaped || o.escaped;
+        return !(old == *this);
+    }
+};
+
+inline void ctx_step(const XInst& x, CtxState& s) {
+    const uint16_t d = gpr_defs(x);
+    auto in = [](uint16_t m, int r) { return r >= 0 && r < 16 && ((m >> r) & 1u); };
+    const bool legacy = !x.vex && !x.two_byte;
+    const bool slot = x.mem && x.m.base == 4 && x.m.index < 0 && !x.m.vsib;
+    if (p24::is_store(x)) {
+        const bool gpr = legacy && x.op == 0x89;
+        const bool full = gpr && x.opsize == 64;
+        if (slot) {
+            const int64_t lo = x.m.disp, hi = lo + int64_t(p22::access_width(x));
+            std::erase_if(s.mslot, [&](int64_t k) { return k < hi && lo < k + 8; });
+            if (full) s.yslot.erase(lo);
+            if (full && in(s.must, x.reg)) s.mslot.insert(lo);
+            if (full && in(s.may, x.reg)) s.yslot.insert(lo);
+        } else {
+            if (x.m.base == 4) s.mslot.clear();  // [rsp + index]: any slot
+            if (gpr && in(s.may, x.reg)) s.escaped = true;
+        }
+        return;
+    }
+    if (x.vex) {
+        if (x.map == 1 && x.opc == 0x6E && !x.mem && in(s.may, x.rm)) s.escaped = true;
+        s.must = uint16_t(s.must & ~d);
+        s.may = uint16_t(s.escaped ? s.may | d : s.may & ~d);
+        return;
+    }
+    if (!d) return;
+    bool must = false, may = false;
+    if (legacy && x.op == 0x8B && x.mem) {
+        must = x.opsize == 64 && slot && s.mslot.count(x.m.disp) != 0;
+        may = x.opsize == 64 && (s.escaped || (slot && s.yslot.count(x.m.disp) != 0));
+    } else if (legacy && (x.op == 0x8B || x.op == 0x89)) {
+        const int src = x.op == 0x8B ? x.rm : x.reg;
+        must = x.opsize == 64 && in(s.must, src);
+        may = x.opsize == 64 && in(s.may, src);
+    } else if (legacy && x.op == 0x8D) {
+        must = x.opsize == 64 && x.m.index < 0 && x.m.disp == 0 && in(s.must, x.m.base);
+        may = in(s.may, x.m.base) || in(s.may, x.m.index);
+    } else if (legacy && ((x.op >= 0xB8 && x.op <= 0xBF) || (x.op == 0xC7 && !x.mem) || (x.op >= 0x58 && x.op <= 0x5F) ||
+                          ((x.op == 0x31 || x.op == 0x33) && !x.mem && x.reg == x.rm))) {
+        // an immediate, a zero idiom, or an epilogue pop (the caller's own value)
+    } else if (legacy && x.op == 0x63) {
+        // movsxd: 32 bits, no pointer
+    } else if (legacy && (x.op == 0x69 || x.op == 0x6B)) {  // imul r, r/m, imm: the source alone; r is overwritten
+        may = x.mem ? s.escaped || (slot && s.yslot.count(x.m.disp) != 0) : in(s.may, x.rm);
+    } else if (x.two_byte && x.op2 >= 0xB6 && x.op2 <= 0xBF && x.op2 != 0xBA) {
+        // movzx / movsx / popcnt / tzcnt / lzcnt: no pointer
+    } else {  // arithmetic, exchanges, cmov: may combine or select any of its registers
+        // In the opcode groups 80..83 / C0 C1 D0..D3 / F6 F7 FE FF, ModRM.reg is the operation (x.digit), not an operand:
+        // `shr rax, 3` (C1 /5) must not inherit the taint of rbp.
+        const bool group = legacy && ((x.op >= 0x80 && x.op <= 0x83) || x.op == 0xC0 || x.op == 0xC1 || (x.op >= 0xD0 && x.op <= 0xD3) ||
+                                      x.op == 0xF6 || x.op == 0xF7 || x.op == 0xFE || x.op == 0xFF);
+        may = (s.may & d) != 0 || (!group && in(s.may, x.reg)) || (x.mem ? slot && s.yslot.count(x.m.disp) != 0 : in(s.may, x.rm));
+    }
+    s.must = uint16_t(must ? s.must | d : s.must & ~d);
+    s.may = uint16_t(may ? s.may | d : s.may & ~d);
+}
+
+// The state in front of every instruction of X (nullopt: some function has no well-formed CFG). Interprocedural: the state on
+// entry of an @fn is the join over every call that reaches it. `uncalled`: an @fn no call reaches is analysed too, entered as
+// the calling convention has it (&KernelCtx in r10); without, its states stay unreached.
+inline std::optional<std::vector<CtxState>> ctx_flow(const UnitModel& M, std::span<const XInst> X, bool uncalled = false) {
+    struct Fn {
+        size_t first = 0, n = 0;
+        Cfg G;
+        CtxState entry, exit;
+    };
+    std::vector<Fn> fns;
+    std::map<int64_t, size_t> by_entry;
+    if (M.spans.size() <= 1) {
+        fns.push_back(Fn{0, X.size(), {}, {}, {}});
+    } else {
+        for (const FunctionSpan& sp : M.spans) {
+            Fn f;
+            while (f.first < X.size() && X[f.first].offset < sp.offset) ++f.first;
+            while (f.first + f.n < X.size() && X[f.first + f.n].offset < uint64_t(sp.offset) + sp.size) ++f.n;
+            by_entry[int64_t(sp.offset)] = fns.size();
+            fns.push_back(std::move(f));
+        }
+    }
+    std::vector<CtxState> out(X.size());
+    for (Fn& f : fns) {
+        std::string err;
+        if (f.n == 0 || !f.G.build(X.subspan(f.first, f.n), err)) return std::nullopt;
+    }
+    fns[0].entry.reached = true;
+    for (const auto& [name, reg] : M.reg_in) {
+        if (name == "ctx") fns[0].entry.must = fns[0].entry.may = uint16_t(1u << reg);
+    }
+    constexpr uint16_t kVolatile = 0x0F07;
+    for (bool changed = true; changed;) {  // monotone: must sets shrink, may sets grow
+        changed = false;
+        for (Fn& f : fns) {
+            if (!f.entry.reached) continue;
+            changed |= out[f.first].join(f.entry);
+            for (size_t b = 0; b < f.G.blocks.size(); ++b) {
+                const auto& B = f.G.blocks[b];
+                if (!out[f.first + B.first].reached) continue;
+                CtxState s = out[f.first + B.first];
+                for (size_t i = B.first; i <= B.last; ++i) {
+                    const XInst& x = X[f.first + i];
+                    if (i > B.first) changed |= out[f.first + i].join(s);
+                    if (x.call) {
+                        const auto callee = by_entry.find(x.target);
+                        if (callee != by_entry.end()) {
+                            CtxState e = s;  // registers pass through the call, stack slots are the caller's
+                            e.mslot.clear();
+                            e.yslot.clear();
+                            changed |= fns[callee->second].entry.join(e);
+                            // Non-volatile registers come back with this caller's own values (as `must` assumes below); what
+                            // the callee's exit state says about them describes its other callers.
+                            s.may = uint16_t(s.may | (fns[callee->second].exit.may & kVolatile));
+                            s.escaped = s.escaped || fns[callee->second].exit.escaped;
+                        }
+                        s.must = uint16_t(s.must & ~kVolatile);
+                    } else {
+                        ctx_step(x, s);
+                    }
+                    if (x.flow == Flow::Ret) changed |= f.exit.join(s);
+                }
+                for (size_t to : B.succ) changed |= out[f.first + f.G.blocks[to].first].join(s);
+            }
+        }
+        if (changed || !uncalled) continue;
+        for (Fn& f : fns) {  // callers first: an unreached function that no other unreached one calls
+            if (f.entry.reached || std::ranges::any_of(fns, [&](const Fn& c) {
+                    const auto body = X.subspan(c.first, c.n);
+                    return !c.entry.reached && &c != &f &&
+                           std::ranges::any_of(body, [&](const XInst& x) { return x.call && x.target == int64_t(X[f.first].offset); });
+                })) {
+                continue;
+            }
+            f.entry.reached = changed = true;
+            f.entry.must = f.entry.may = uint16_t(1u << 10);
+            break;
+        }
+    }
+    return out;
+}
+}  // namespace s2
+
+namespace p24 {
 
 using p22::CapHost;
 using p22::Rng;
@@ -20088,261 +20738,22 @@ inline std::optional<uint32_t> mov_ecx_imm(const XInst& x) {  // B9 id (no prefi
 }
 inline constexpr uint64_t kMaxTripLatency = 256;  // instructions from the first tripped poll to the unit's ret
 
-// GPRs holding &KernelCtx: the abi.reg_graph ctx register and its callee-saved prologue copies.
-inline uint16_t ctx_regs(const UnitModel& M, std::span<const XInst> X) {
-    uint16_t m = ctx_alias_regs(M, X);
-    for (const auto& [name, reg] : M.reg_in) {
-        if (name == "ctx") m = uint16_t(m | (1u << reg));
+inline bool ctx_based(const XInst& x, uint16_t ctx) { return x.mem && x.m.base >= 0 && x.m.index < 0 && !x.m.vsib && ((ctx >> x.m.base) & 1u); }
+// Per instruction of the whole buffer: the GPRs that hold &KernelCtx there on every path (must: what an obligation may rely
+// on) or on some path (may: what could be an access to the context). s2::ctx_flow over every @fn, whatever the control flow
+// around its call sites; r9 is an ordinary register once it was overwritten, and r10 carries the context into the helpers.
+struct CtxMap {
+    std::vector<uint16_t> must, may;
+};
+inline CtxMap ctx_map(const UnitModel& M, std::span<const XInst> A) {
+    CtxMap m{std::vector<uint16_t>(A.size(), 0), std::vector<uint16_t>(A.size(), 0)};
+    if (!M.kernel_ctx) return m;
+    const auto flow = s2::ctx_flow(M, A, true);
+    for (size_t i = 0; i < A.size(); ++i) {
+        m.must[i] = flow && (*flow)[i].reached ? (*flow)[i].must : uint16_t(0);
+        m.may[i] = flow ? (*flow)[i].may : uint16_t(0xFFFF & ~(1u << 4));
     }
     return m;
-}
-inline bool ctx_based(const XInst& x, uint16_t ctx) { return x.mem && x.m.base >= 0 && x.m.index < 0 && !x.m.vsib && ((ctx >> x.m.base) & 1u); }
-// Per instruction of one function: which GPRs may hold &KernelCtx there (forward may-analysis over its CFG), given the
-// registers that may hold it on entry. A register leaves the set only where an instruction overwrites all of it with a value
-// that is not the context: an immediate, a zero idiom, a load, a copy of / an address off a register outside the set, a pop
-// (only the canonical epilogue pops: the caller's values). Once the context itself was written to memory or to a vector
-// register, a load or a vector move may bring it back and removes nothing. A call, an in-place ALU operation or an
-// unrecognised writer never removes a register either. No CFG: every register may hold it everywhere.
-inline std::vector<uint16_t> ctx_holders(std::span<const XInst> X, uint16_t entry) {
-    std::vector<uint16_t> out(X.size(), uint16_t(0xFFFF));
-    Cfg G;
-    std::string err;
-    if (X.empty() || !G.build(X, err)) return out;
-    bool escaped = false;
-    auto flow = [&](const XInst& x, uint16_t in) -> uint16_t {
-        const uint16_t d = gpr_defs(x);
-        if (!d || x.call) return in;
-        auto held = [&](int r) { return r >= 0 && r < 16 && ((in >> r) & 1u); };
-        if (x.vex) return escaped ? uint16_t(in | d) : in;
-        bool fresh = false, load = false;
-        // in the group opcodes ModRM.reg selects the operation and names no register
-        const bool group = !x.two_byte && ((x.op >= 0x80 && x.op <= 0x83) || (x.op >= 0xC0 && x.op <= 0xC7) || (x.op >= 0xD0 && x.op <= 0xD3) || x.op >= 0xF6);
-        bool from = (!group && held(x.reg)) || (!x.mem && held(x.rm));
-        if (x.two_byte) {
-            fresh = x.op2 == 0xB6 || x.op2 == 0xB7 || x.op2 == 0xBE || x.op2 == 0xBF;  // movzx / movsx
-        } else if ((x.op >= 0xB8 && x.op <= 0xBF) || (x.op == 0xC7 && !x.mem) || (x.op >= 0x58 && x.op <= 0x5F) || x.op == 0x63) {
-            fresh = x.opsize >= 32;
-        } else if (x.op == 0x8B) {
-            from = !x.mem && held(x.rm);
-            load = x.mem;
-            fresh = x.opsize >= 32 && !from;
-        } else if (x.op == 0x89 && !x.mem) {
-            from = held(x.reg);
-            fresh = x.opsize >= 32 && !from;
-        } else if (x.op == 0x8D) {
-            from = held(x.m.base) || held(x.m.index);
-            fresh = x.opsize >= 32 && !from;
-        } else if ((x.op == 0x31 || x.op == 0x33) && !x.mem && x.reg == x.rm) {
-            fresh = x.opsize >= 32;
-        }
-        if (load && escaped) return uint16_t(in | d);
-        if (fresh) return uint16_t(in & ~d);
-        return from ? uint16_t(in | d) : in;
-    };
-    auto solve = [&] {
-        std::vector<uint16_t> bin(G.blocks.size(), 0);
-        bin[0] = entry;
-        for (bool changed = true; changed;) {
-            changed = false;
-            for (size_t b = 0; b < G.blocks.size(); ++b) {
-                if (!G.blocks[b].reachable) continue;
-                uint16_t s = bin[b];
-                for (size_t i = G.blocks[b].first; i <= G.blocks[b].last; ++i) {
-                    out[i] = s;
-                    s = flow(X[i], s);
-                }
-                for (size_t to : G.blocks[b].succ) {
-                    if ((bin[to] | s) != bin[to]) {
-                        bin[to] = uint16_t(bin[to] | s);
-                        changed = true;
-                    }
-                }
-            }
-        }
-    };
-    solve();
-    // the first escape on any path precedes every reload of it, so the escape-free solution finds it
-    for (size_t i = 0; i < X.size() && !escaped; ++i) {
-        const XInst& x = X[i];
-        if (!G.blocks[G.block_of[i]].reachable) continue;
-        const int src = !x.vex && !x.two_byte && x.op == 0x89 && x.mem ? x.reg : x.vex && x.map == 1 && x.opc == 0x6E && !x.mem ? x.rm : -1;
-        escaped = src >= 0 && src < 16 && ((out[i] >> src) & 1u);
-    }
-    if (escaped) solve();
-    return out;
-}
-// Phase 4.4: per instruction of one @fn span, which GPRs MUST hold &KernelCtx there (forward must-analysis: intersection at
-// joins), given the registers that hold it on entry. A register gains it only from an exact 64-bit register copy of a holder
-// or an 8-byte reload of one of `slots` ([rsp + d] proven to hold the entry context for the whole span); any other
-// definition removes it, and a call removes every volatile GPR (rax, rcx, rdx, r8..r11). No CFG: nothing holds it.
-inline std::vector<uint16_t> ctx_must_holders(std::span<const XInst> X, uint16_t entry, const std::set<int64_t>& slots) {
-    std::vector<uint16_t> out(X.size(), uint16_t(0));
-    Cfg G;
-    std::string err;
-    if (X.empty() || !G.build(X, err)) return out;
-    constexpr uint16_t kVolatile = uint16_t(0x0F07u);  // rax rcx rdx r8 r9 r10 r11
-    auto flow = [&](const XInst& x, uint16_t in) -> uint16_t {
-        if (x.call) return uint16_t(in & ~kVolatile);
-        const uint16_t d = gpr_defs(x);
-        if (!d) return in;
-        auto held = [&](int r) { return r >= 0 && r < 16 && ((in >> r) & 1u); };
-        bool gain = false;
-        if (legacy(x) && x.W && !x.mem && x.op == 0x89) gain = held(x.reg);
-        if (legacy(x) && x.W && !x.mem && x.op == 0x8B) gain = held(x.rm);
-        if (legacy(x) && x.W && x.mem && x.op == 0x8B && x.m.base == 4 && x.m.index < 0 && !x.m.vsib && slots.count(x.m.disp)) gain = true;
-        return gain ? uint16_t(in | d) : uint16_t(in & ~d);
-    };
-    std::vector<uint16_t> bin(G.blocks.size(), uint16_t(0xFFFF));
-    bin[0] = entry;
-    for (bool changed = true; changed;) {
-        changed = false;
-        for (size_t b = 0; b < G.blocks.size(); ++b) {
-            if (!G.blocks[b].reachable) continue;
-            uint16_t st = bin[b];
-            for (size_t i = G.blocks[b].first; i <= G.blocks[b].last; ++i) {
-                out[i] = st;
-                st = flow(X[i], st);
-            }
-            for (size_t to : G.blocks[b].succ) {
-                const uint16_t meet = uint16_t(bin[to] & st);
-                if (meet != bin[to]) {
-                    bin[to] = meet;
-                    changed = true;
-                }
-            }
-        }
-    }
-    return out;
-}
-// Per instruction of the whole buffer A: which of ctx_regs() may hold &KernelCtx there. r9 is an ordinary register once the
-// entry has copied it or read its arguments (it may then address a region), and the fourth integer argument of a helper.
-inline std::vector<uint16_t> ctx_map(const UnitModel& M, std::span<const XInst> X0, std::span<const XInst> A) {
-    const uint16_t ctx = M.kernel_ctx ? ctx_regs(M, X0) : uint16_t(0);
-    std::vector<uint16_t> out(A.size(), ctx);
-    if (!ctx) return out;
-    auto trace = [&](size_t first, size_t n, uint16_t entry, uint16_t mask) {
-        const std::vector<uint16_t> h = ctx_holders(A.subspan(first, n), entry);
-        for (size_t i = 0; i < n; ++i) out[first + i] = uint16_t(h[i] & mask);
-    };
-    const uint16_t alias = ctx_alias_regs(M, X0);
-    uint16_t entry = 0;
-    for (const auto& [name, reg] : M.reg_in) {
-        if (name == "ctx") entry = uint16_t(entry | (1u << reg));
-    }
-    trace(0, X0.size(), entry, ctx);  // X0 is the prefix of A
-    struct HelperSpan {
-        size_t first = 0, n = 0;
-        int64_t offset = 0;
-        uint16_t entry = 0;
-        bool hidden = false;            // r10 = &KernelCtx on entry (Phase 4.4: proven at every call site)
-        std::set<int64_t> ctx_slots;    // [rsp + d] holding the entry r10 for the whole span (see spill_slots)
-    };
-    std::vector<HelperSpan> hs;
-    for (const FunctionSpan& sp : M.spans) {
-        const UnitModel::Fn* f = sp.offset ? M.find_fn(sp.name) : nullptr;
-        if (!f) continue;
-        const auto lo = std::ranges::find_if(A, [&](const XInst& x) { return x.offset >= sp.offset; });
-        const auto hi = std::find_if(lo, A.end(), [&](const XInst& x) { return x.offset >= size_t(sp.offset) + sp.size; });
-        const bool r9_arg = std::ranges::count_if(f->params, [](const Param& p) { return p.type != "f32" && p.type != "f64"; }) >= 4;
-        if (lo == hi) continue;
-        hs.push_back(HelperSpan{size_t(lo - A.begin()), size_t(hi - lo), int64_t(sp.offset), r9_arg ? alias : ctx, false, {}});
-        trace(hs.back().first, hs.back().n, hs.back().entry, ctx);  // the entry's callee-saved copies still count
-    }
-    // Phase 4.4: a @module hands &KernelCtx to its @fn helpers in r10 (the hidden argument). A helper span receives it only when
-    // EVERY call to the span passes it: in the call's straight-line block r10 is last set by `mov r10, c` from a register c that
-    // holds the context there, or the block runs from the entry of a helper span that received it with r10 untouched (no
-    // definition, no call) up to the call. Inside the span r10 and its single-definition callee-saved prologue copies then
-    // hold it, and r10 stops holding it at any call (the host gate and the helpers may clobber it). Monotone: iterate until no
-    // span changes.
-    constexpr int kR10 = 10;
-    std::set<int64_t> jump_targets;
-    for (const XInst& x : A) {
-        if (x.flow == Flow::Jcc || x.flow == Flow::Jmp) jump_targets.insert(x.target);
-    }
-    std::set<size_t> hidden_first;  // first instruction index of every span proven to receive the context in r10
-    // A hidden span's spill slots of the entry r10: [rsp + d] stored by an 8-byte `mov [rsp + d], r10` of the straight-line
-    // prologue (before any definition of r10, call or branch), where every other instruction of the span that touches
-    // [rsp + d, rsp + d + 8) is an 8-byte `mov r64, [rsp + d]` reload, and no instruction derives a pointer from rsp (lea / mov
-    // of rsp): the slot then holds the context wherever the span reads it (callee frames lie below the span's rsp).
-    auto spill_slots = [&](const HelperSpan& h) {
-        std::set<int64_t> slots;
-        const std::span<const XInst> X = A.subspan(h.first, h.n);
-        for (const XInst& x : X) {
-            const bool rsp_ptr = !x.vex && !x.two_byte && !x.mem &&
-                                 ((x.op == 0x8D && x.m.base == 4) || (x.op == 0x89 && x.reg == 4) || (x.op == 0x8B && x.rm == 4));
-            const bool lea_rsp = !x.vex && !x.two_byte && x.op == 0x8D && x.mem && x.m.base == 4;
-            if (rsp_ptr || lea_rsp) return slots;
-        }
-        size_t store_at = X.size();
-        for (size_t q = 0; q < X.size(); ++q) {
-            const XInst& x = X[q];
-            if (x.flow != Flow::Seq || x.call || ((gpr_defs(x) >> kR10) & 1u)) break;
-            if (legacy(x) && x.op == 0x89 && x.W && x.mem && x.reg == kR10 && x.m.base == 4 && x.m.index < 0 && !x.m.vsib) {
-                store_at = q;
-                slots.insert(x.m.disp);
-            }
-        }
-        for (auto it = slots.begin(); it != slots.end();) {
-            const int64_t d = *it;
-            bool ok = true;
-            for (size_t q = 0; q < X.size() && ok; ++q) {
-                const XInst& x = X[q];
-                if (!x.mem || x.m.base != 4 || x.m.index >= 0) continue;
-                const int64_t w = int64_t(std::max<size_t>(p22::access_width(x), 8));
-                if (x.m.disp + w <= d || x.m.disp >= d + 8) continue;
-                const bool reload = legacy(x) && x.op == 0x8B && x.W && x.m.disp == d;
-                const bool the_store = legacy(x) && x.op == 0x89 && x.W && x.reg == kR10 && x.m.disp == d && q <= store_at;
-                ok = reload || the_store;
-            }
-            it = ok ? std::next(it) : slots.erase(it);
-        }
-        return slots;
-    };
-    auto passes_ctx = [&](size_t call) {
-        const HelperSpan* in_span = nullptr;
-        for (const HelperSpan& h : hs) {
-            if (h.hidden && call >= h.first && call < h.first + h.n) in_span = &h;
-        }
-        for (size_t j = call; j-- > 0;) {
-            if (jump_targets.count(int64_t(A[j + 1].offset))) return false;
-            if (hidden_first.count(j + 1)) return true;
-            const XInst& y = A[j];
-            if (y.flow != Flow::Seq || y.call) return false;
-            if (!((gpr_defs(y) >> kR10) & 1u)) continue;
-            if (in_span && legacy(y) && y.op == 0x8B && y.W && y.mem && y.reg == kR10 && y.m.base == 4 && y.m.index < 0 && !y.m.vsib &&
-                in_span->ctx_slots.count(y.m.disp)) {
-                return true;  // a reload of the span's context spill slot
-            }
-            return legacy(y) && !y.mem && y.W &&
-                   ((y.op == 0x89 && y.rm == kR10 && y.reg >= 0 && ((out[j] >> y.reg) & 1u)) ||
-                    (y.op == 0x8B && y.reg == kR10 && y.rm >= 0 && ((out[j] >> y.rm) & 1u)));
-        }
-        return false;
-    };
-    for (bool changed = true; changed;) {
-        changed = false;
-        for (HelperSpan& h : hs) {
-            if (h.hidden || jump_targets.count(h.offset)) continue;
-            bool all = true;  // vacuously true without any call (and no jump to it): an unreachable helper
-            for (size_t i = 0; i < A.size() && all; ++i) {
-                if (A[i].call && A[i].target == h.offset) all = passes_ctx(i);
-            }
-            if (!all) continue;
-            h.hidden = true;
-            h.ctx_slots = spill_slots(h);
-            hidden_first.insert(h.first);
-            changed = true;
-            const std::vector<uint16_t> mh = ctx_must_holders(A.subspan(h.first, h.n), uint16_t(1u << kR10), h.ctx_slots);
-            for (size_t i = 0; i < h.n; ++i) out[h.first + i] = mh[i];
-        }
-    }
-    return out;
-}
-inline bool is_store(const XInst& x) {
-    if (!x.mem) return false;
-    if (x.vex) return x.map == 1 && (x.opc == 0x11 || x.opc == 0x29 || x.opc == 0x2B || x.opc == 0x7E || x.opc == 0x7F || x.opc == 0xD6 || x.opc == 0xE7);
-    if (x.two_byte) return false;
-    return x.op == 0x88 || x.op == 0x89 || x.op == 0xC6 || x.op == 0xC7;
 }
 
 struct PollSite {
@@ -20350,15 +20761,15 @@ struct PollSite {
 };
 // Canonical polls: mov p, [ctx + 64] ; mov v, [p] ; test v, v ; setnz v8 ; movzx v, v8 (straight line).
 // `ctx`: the ctx_map() of X (or of a buffer X is the prefix of).
-inline std::vector<PollSite> poll_sites(std::span<const XInst> X, const std::vector<uint16_t>& ctx, std::vector<std::string>& bad) {
+inline std::vector<PollSite> poll_sites(std::span<const XInst> X, const CtxMap& ctx, std::vector<std::string>& bad) {
     std::vector<PollSite> out;
     for (size_t i = 0; i < X.size(); ++i) {
         const XInst& x = X[i];
-        if (!ctx_based(x, ctx[i]) || x.m.disp + int64_t(p22::access_width(x)) <= abi::kCtxWatchdogFlagOffset ||
+        if (!ctx_based(x, ctx.may[i]) || x.m.disp + int64_t(p22::access_width(x)) <= abi::kCtxWatchdogFlagOffset ||
             x.m.disp >= abi::kCtxWatchdogFlagOffset + 8) {
             continue;
         }
-        const bool load = legacy(x) && x.op == 0x8B && x.W && x.m.disp == abi::kCtxWatchdogFlagOffset;
+        const bool load = legacy(x) && x.op == 0x8B && x.W && x.m.disp == abi::kCtxWatchdogFlagOffset && ctx_based(x, ctx.must[i]);
         if (!load) {
             bad.push_back(std::format("{}: access to KernelCtx::watchdog_flag other than an 8-byte `mov r64, [ctx + 64]`", at(x)));
             continue;
@@ -20384,7 +20795,7 @@ struct GateSite {
     std::set<int64_t> stores;  // cap_args displacements stored in the call's straight-line block
     bool rdx_ctx = false;
 };
-inline std::vector<GateSite> gate_sites(const UnitModel& M, std::span<const XInst> X, const std::vector<uint16_t>& ctx,
+inline std::vector<GateSite> gate_sites(const UnitModel& M, std::span<const XInst> X, const CtxMap& ctx,
                                         std::vector<std::string>& bad) {
     std::set<int64_t> targets;
     for (const XInst& x : X) {
@@ -20408,11 +20819,11 @@ inline std::vector<GateSite> gate_sites(const UnitModel& M, std::span<const XIns
         for (size_t j = i - 1; j-- > 0;) {
             const XInst& y = X[j];
             if (y.flow != Flow::Seq || y.call || targets.count(int64_t(X[j + 1].offset))) break;
-            if (is_store(y) && ctx_based(y, ctx[j]) && legacy(y) && y.op == 0x89 && y.W) g.stores.insert(y.m.disp);
+            if (is_store(y) && ctx_based(y, ctx.must[j]) && legacy(y) && y.op == 0x89 && y.W) g.stores.insert(y.m.disp);
             if (!g.rdx_ctx && is_store(y) && legacy(y) && y.op == 0x89 && y.W && y.m.base == 2 && y.m.index < 0 && !y.m.vsib) via_rdx.insert(y.m.disp);
             const bool mov_rdx = legacy(y) && !y.mem && y.W &&
-                                 ((y.op == 0x89 && y.rm == 2 && y.reg >= 0 && ((ctx[j] >> y.reg) & 1u)) ||
-                                  (y.op == 0x8B && y.reg == 2 && y.rm >= 0 && ((ctx[j] >> y.rm) & 1u)));
+                                 ((y.op == 0x89 && y.rm == 2 && y.reg >= 0 && ((ctx.must[j] >> y.reg) & 1u)) ||
+                                  (y.op == 0x8B && y.reg == 2 && y.rm >= 0 && ((ctx.must[j] >> y.rm) & 1u)));
             if (mov_rdx && !g.rdx_ctx) {
                 g.rdx_ctx = true;
                 g.stores.insert(via_rdx.begin(), via_rdx.end());
@@ -20432,11 +20843,17 @@ struct IrCapStats {
 inline void ir_cap_ops(const UnitModel& M, const std::vector<Param>& params, const std::vector<Stmt>& body, const std::string& where, TierReport& R,
                        IrCapStats& S) {
     const auto types = value_types(params, body);
-    auto region_param = [&](std::string_view n) -> const Param* {
+    struct Buffer {  // a region parameter, or a local.buf of this body (always writable)
+        std::string name;
+        bool mut = false;
+    };
+    auto buffer = [&](std::string_view n) -> std::optional<Buffer> {
+        n = trim(n);
         for (const Param& p : params) {
-            if (p.region && p.name == trim(n)) return &p;
+            if (p.region && p.name == n) return Buffer{p.name, p.mut};
         }
-        return nullptr;
+        if (const auto it = types.find(n); it != types.end() && parse_local_type(it->second)) return Buffer{std::string(n), true};
+        return std::nullopt;
     };
     auto u64_operand = [&](std::string_view n) {
         n = trim(n);
@@ -20514,22 +20931,22 @@ inline void ir_cap_ops(const UnitModel& M, const std::vector<Param>& params, con
                         }
                         continue;
                     }
-                    if (k[q] == 'u' || (k[q] == 'X' && !region_param(a[q]))) {
+                    if (k[q] == 'u' || (k[q] == 'X' && !buffer(a[q]))) {
                         if (!u64_operand(a[q])) {
                             fail(R, "tier1.p24_cap_args", where, std::format("'{}': argument {} ('{}') is not a u64 operand", s.head, q, trim(a[q])));
                         }
                         continue;
                     }
-                    const Param* rp = region_param(a[q]);
+                    const std::optional<Buffer> rp = buffer(a[q]);
                     if (!rp) {
-                        fail(R, "tier1.p24_cap_args", where, std::format("'{}': argument {} ('{}') is not a region parameter", s.head, q, trim(a[q])));
+                        fail(R, "tier1.p24_cap_args", where, std::format("'{}': argument {} ('{}') is not a region parameter or a local.buf", s.head, q, trim(a[q])));
                     } else if (cap_kind_written(k[q]) && !rp->mut) {
                         fail(R, "tier1.p24_cap_mut", where,
                              std::format("'{}': cap.{} writes argument {} ('{}'), which must be a region_mut", s.head, u.name, q, rp->name));
                     }
                 }
             }
-            go(s.body, s.head.starts_with("wave.while ") ? &s : loop);
+            go(s.body, is_while_head(s.head) ? &s : loop);
         }
     };
     go(body, nullptr);
@@ -20637,7 +21054,7 @@ inline void contract_bind(const UnitModel& M, TierReport& R) {
         const auto& body = M.wave->body;
         size_t first_loop = body.size();
         for (size_t j = 0; j < body.size() && first_loop == body.size(); ++j) {
-            if (body[j].head.starts_with("wave.for ") || body[j].head.starts_with("wave.while ")) first_loop = j;
+            if (body[j].head.starts_with("wave.for ") || is_while_head(body[j].head)) first_loop = j;
         }
         std::map<std::string, size_t, std::less<>> used;  // op -> readings consumed
         for (const Item& item : items) {
@@ -20812,9 +21229,9 @@ inline void contract_bind(const UnitModel& M, TierReport& R) {
         const Stmt* inner = nullptr;
         size_t nested = 0;
         walk(M.wave->body, [&](const Stmt& s, size_t) {
-            if (!s.head.starts_with("wave.while ") && !s.head.starts_with("wave.for ")) return;
+            if (!is_while_head(s.head) && !s.head.starts_with("wave.for ")) return;
             for (const Stmt& b : s.body) {
-                if (!b.head.starts_with("wave.while ")) continue;
+                if (!is_while_head(b.head)) continue;
                 ++nested;
                 outer = &s;
                 inner = &b;
@@ -20935,14 +21352,14 @@ inline void tier1(const UnitModel& M, std::span<const XInst> X0, TierReport& R) 
                          cap_mask_text(M.ir_used_caps & kIoCapsMask), cap_mask_text(M.cert_granted)));
     }
     if (M.cert_watchdog != ((M.ir_caps & kCapWatchdog) != 0)) fail(R, "tier1.p24_grant", "certificate", "uses_watchdog != @cap.grant(.. watchdog ..)");
-    const std::vector<uint16_t> ctx = ctx_map(M, X0, A);
+    const CtxMap ctx = ctx_map(M, A);
     if (M.ir_caps == 0) {
         // pure-unit isolation: no gate, no gate call, no poll, no access to the capability block of KernelCtx
         size_t calls = 0, cap_block = 0;
         for (size_t i = 0; i < A.size(); ++i) {
             const XInst& x = A[i];
             calls += x.call && !std::ranges::any_of(M.spans, [&](const FunctionSpan& s) { return int64_t(s.offset) == x.target; });
-            cap_block += ctx_based(x, ctx[i]) && x.m.disp + int64_t(p22::access_width(x)) > int64_t(abi::kKernelCtxLegacyBytes) &&
+            cap_block += ctx_based(x, ctx.may[i]) && x.m.disp + int64_t(p22::access_width(x)) > int64_t(abi::kKernelCtxLegacyBytes) &&
                          !M.site_at(&ConstSite::base, x.offset) &&  // Phase S2: the const_pool pointer of a const.load site
                          !(x.m.index < 0 && x.m.disp >= abi::kCtxArgExtOffset && abi::ctx_arg_index(x.m.disp, M.params.size()) >= 0 &&
                            p22::access_width(x) <= 8);  // Phase 4.3: arg[7..11] in the KernelCtxExt tail
@@ -21017,7 +21434,7 @@ inline void tier2(const UnitModel& M, std::span<const XInst> X0, TierReport& R) 
     if (M.ir_caps == 0 || !M.kernel_ctx) return;
     const std::span<const XInst> A = M.xall ? std::span<const XInst>(*M.xall) : X0;
     const size_t d0 = R.diagnostics.size();
-    const std::vector<uint16_t> ctx = ctx_map(M, X0, A);
+    const CtxMap ctx = ctx_map(M, A);
     std::vector<std::string> bad;
     const auto sites = gate_sites(M, A, ctx, bad);
     const auto polls = poll_sites(A, ctx, bad);
@@ -21036,8 +21453,14 @@ inline void tier2(const UnitModel& M, std::span<const XInst> X0, TierReport& R) 
     };
     auto c64 = [](uint64_t v) { return bv::BvSolver::constant(v, 64); };
     // (a) capability mask: bit(op) = table lookup over 1..8 (0 elsewhere); granted from the certificate (== IR, Tier 1)
+    // the claim depends on the op id alone: proven once per id
     size_t masks = 0;
+    std::set<uint32_t> masked;
     for (const GateSite& g : sites) {
+        if (masked.contains(g.op)) {
+            ++masks;
+            continue;
+        }
         const bv::BV op = S.var(std::format("op@{:x}", A[g.call].offset), 64);
         bv::BV bit = c64(0);
         for (uint32_t k = kCapOpMin; k <= kCapOpLast; ++k) bit = S.ite(S.eq(op, c64(k)), c64(required_cap_bit(k)), bit);
@@ -21048,23 +21471,27 @@ inline void tier2(const UnitModel& M, std::span<const XInst> X0, TierReport& R) 
                                      ? bv::a_not(S.eq(S.and_(bit, c64(M.cert_granted)), c64(0)))
                                      : S.eq(S.and_(bit, S.not_(c64(M.cert_granted))), c64(0));
         const bv::ALit nonzero = bv::a_not(S.eq(bit, c64(0)));
-        masks += prove(S.g.and_(S.g.and_(in_range, granted), nonzero), {S.eq(op, c64(g.op))}, "tier2.p24_cap_mask", at(A[g.call]),
-                       std::format("mov ecx, {} ; call __jot_cap_gate: (required_cap_bit(op) & ~granted) != 0 is UNSAT", g.op));
+        if (prove(S.g.and_(S.g.and_(in_range, granted), nonzero), {S.eq(op, c64(g.op))}, "tier2.p24_cap_mask", at(A[g.call]),
+                  std::format("mov ecx, {} ; call __jot_cap_gate: (required_cap_bit(op) & ~granted) != 0 is UNSAT", g.op))) {
+            ++masks;
+            masked.insert(g.op);
+        }
     }
     // (b) KernelCtx stores: inside cap_args, never overlapping the watchdog flag pointer (symbolic ctx, modular arithmetic)
     const bv::BV cbase = S.var("ctx", 64);
     size_t ctx_stores = 0;
+    std::set<std::pair<int64_t, uint64_t>> stored;  // the claim depends on (displacement, width) alone: proven once per pair
     for (size_t i = 0; i < A.size(); ++i) {
         const XInst& x = A[i];
         if (!is_store(x)) continue;
-        if (!ctx_based(x, ctx[i])) {
+        if (!ctx_based(x, ctx.may[i])) {
             // a store based on a register whose latest straight-line definition is the watchdog flag pointer load
             if (x.m.base < 0) continue;
             for (size_t j = i; j-- > 0;) {
                 const XInst& y = A[j];
                 if (y.flow != Flow::Seq || y.call) break;
                 if ((gpr_defs(y) >> x.m.base) & 1u) {
-                    if (legacy(y) && y.op == 0x8B && ctx_based(y, ctx[j]) && y.m.disp == abi::kCtxWatchdogFlagOffset) {
+                    if (legacy(y) && y.op == 0x8B && ctx_based(y, ctx.may[j]) && y.m.disp == abi::kCtxWatchdogFlagOffset) {
                         fail(R, "tier2.p24_watchdog_ro", at(x), "store through the watchdog flag pointer (cap.watchdog_poll() only reads it)");
                     }
                     break;
@@ -21074,6 +21501,7 @@ inline void tier2(const UnitModel& M, std::span<const XInst> X0, TierReport& R) 
         }
         ++ctx_stores;
         const uint64_t w = p22::access_width(x);
+        if (stored.contains({x.m.disp, w})) continue;
         const bv::BV lo = S.add(cbase, c64(uint64_t(x.m.disp)));
         const bv::BV off = S.sub(lo, cbase);
         bv::ALit inside =
@@ -21084,8 +21512,10 @@ inline void tier2(const UnitModel& M, std::span<const XInst> X0, TierReport& R) 
         }
         const bv::ALit flag_overlap = S.g.and_(S.ult(off, c64(uint64_t(abi::kCtxWatchdogFlagOffset) + 8)),
                                                S.ult(c64(uint64_t(abi::kCtxWatchdogFlagOffset)), S.add(off, c64(w))));
-        prove(S.g.and_(inside, bv::a_not(flag_overlap)), {}, "tier2.p24_ctx_store", at(x),
-              std::format("store [ctx{:+}] ({} B) inside cap_args [ctx+80, ctx+112) and disjoint from watchdog_flag [ctx+64, ctx+72)", x.m.disp, w));
+        if (prove(S.g.and_(inside, bv::a_not(flag_overlap)), {}, "tier2.p24_ctx_store", at(x),
+                  std::format("store [ctx{:+}] ({} B) inside cap_args [ctx+80, ctx+112) and disjoint from watchdog_flag [ctx+64, ctx+72)", x.m.disp, w))) {
+            stored.insert({x.m.disp, w});
+        }
     }
     // (c) every poll dereference reads exactly the flag word: [p + 0] with p = [ctx + 64] (no displacement / index)
     size_t derefs = 0;
@@ -21151,7 +21581,7 @@ inline void tier3(const UnitModel& M, std::span<const XInst> X0, TierReport& R) 
         }
     }
     // (c) every poll inside a ranked hardware step-budget loop (dec r ; jnz header, the counter's sole update)
-    const std::vector<uint16_t> ctx = ctx_map(M, X0, A);
+    const CtxMap ctx = ctx_map(M, A);
     std::vector<std::string> bad;
     const auto polls = poll_sites(X0, ctx, bad);
     const auto loops = p22::counter_loops(M, X0, true);
@@ -21251,148 +21681,6 @@ namespace hv {
 namespace s2 {
 
 inline std::string at(const XInst& x) { return std::format("pc=0x{:04x}", x.offset); }
-
-struct CtxState {
-    bool reached = false;
-    uint16_t must = 0, may = 0;      // GPRs that hold / may hold &KernelCtx
-    std::set<int64_t> mslot, yslot;  // [rsp + disp] slots that hold / may hold it
-    bool escaped = false;            // it may lie in other memory or a vector register: any load may bring it back
-    bool operator==(const CtxState&) const = default;
-    bool join(const CtxState& o) {  // true when the state changed
-        if (!o.reached) return false;
-        if (!reached) {
-            *this = o;
-            return true;
-        }
-        const CtxState old = *this;
-        must = uint16_t(must & o.must);
-        may = uint16_t(may | o.may);
-        std::erase_if(mslot, [&](int64_t d) { return o.mslot.count(d) == 0; });
-        yslot.insert(o.yslot.begin(), o.yslot.end());
-        escaped = escaped || o.escaped;
-        return !(old == *this);
-    }
-};
-
-inline void ctx_step(const XInst& x, CtxState& s) {
-    const uint16_t d = gpr_defs(x);
-    auto in = [](uint16_t m, int r) { return r >= 0 && r < 16 && ((m >> r) & 1u); };
-    const bool legacy = !x.vex && !x.two_byte;
-    const bool slot = x.mem && x.m.base == 4 && x.m.index < 0 && !x.m.vsib;
-    if (p24::is_store(x)) {
-        const bool gpr = legacy && x.op == 0x89;
-        const bool full = gpr && x.opsize == 64;
-        if (slot) {
-            const int64_t lo = x.m.disp, hi = lo + int64_t(p22::access_width(x));
-            std::erase_if(s.mslot, [&](int64_t k) { return k < hi && lo < k + 8; });
-            if (full) s.yslot.erase(lo);
-            if (full && in(s.must, x.reg)) s.mslot.insert(lo);
-            if (full && in(s.may, x.reg)) s.yslot.insert(lo);
-        } else if (gpr && in(s.may, x.reg)) {
-            s.escaped = true;
-        }
-        return;
-    }
-    if (x.vex) {
-        if (x.map == 1 && x.opc == 0x6E && !x.mem && in(s.may, x.rm)) s.escaped = true;
-        s.must = uint16_t(s.must & ~d);
-        s.may = uint16_t(s.escaped ? s.may | d : s.may & ~d);
-        return;
-    }
-    if (!d) return;
-    bool must = false, may = false;
-    if (legacy && x.op == 0x8B && x.mem) {
-        must = x.opsize == 64 && slot && s.mslot.count(x.m.disp) != 0;
-        may = x.opsize == 64 && (s.escaped || (slot && s.yslot.count(x.m.disp) != 0));
-    } else if (legacy && (x.op == 0x8B || x.op == 0x89)) {
-        const int src = x.op == 0x8B ? x.rm : x.reg;
-        must = x.opsize == 64 && in(s.must, src);
-        may = x.opsize == 64 && in(s.may, src);
-    } else if (legacy && x.op == 0x8D) {
-        must = x.opsize == 64 && x.m.index < 0 && x.m.disp == 0 && in(s.must, x.m.base);
-        may = in(s.may, x.m.base) || in(s.may, x.m.index);
-    } else if (legacy && ((x.op >= 0xB8 && x.op <= 0xBF) || (x.op == 0xC7 && !x.mem) || (x.op >= 0x58 && x.op <= 0x5F) ||
-                          ((x.op == 0x31 || x.op == 0x33) && !x.mem && x.reg == x.rm))) {
-        // an immediate, a zero idiom, or an epilogue pop (the caller's own value)
-    } else if (x.two_byte && x.op2 >= 0xB6 && x.op2 <= 0xBF && x.op2 != 0xBA) {
-        // movzx / movsx / popcnt / tzcnt / lzcnt: no pointer
-    } else {  // arithmetic, exchanges, cmov: may combine or select any of its registers
-        // In the opcode groups 80..83 / C0 C1 D0..D3 / F6 F7 FE FF, ModRM.reg is the operation (x.digit), not an operand:
-        // `shr rax, 3` (C1 /5) must not inherit the taint of rbp.
-        const bool group = legacy && ((x.op >= 0x80 && x.op <= 0x83) || x.op == 0xC0 || x.op == 0xC1 || (x.op >= 0xD0 && x.op <= 0xD3) ||
-                                      x.op == 0xF6 || x.op == 0xF7 || x.op == 0xFE || x.op == 0xFF);
-        may = (s.may & d) != 0 || (!group && in(s.may, x.reg)) || (!x.mem && in(s.may, x.rm));
-    }
-    s.must = uint16_t(must ? s.must | d : s.must & ~d);
-    s.may = uint16_t(may ? s.may | d : s.may & ~d);
-}
-
-// The state in front of every instruction of X (nullopt: some function has no well-formed CFG).
-inline std::optional<std::vector<CtxState>> ctx_flow(const UnitModel& M, std::span<const XInst> X) {
-    struct Fn {
-        size_t first = 0, n = 0;
-        Cfg G;
-        CtxState entry, exit;
-    };
-    std::vector<Fn> fns;
-    std::map<int64_t, size_t> by_entry;
-    if (M.spans.size() <= 1) {
-        fns.push_back(Fn{0, X.size(), {}, {}, {}});
-    } else {
-        for (const FunctionSpan& sp : M.spans) {
-            Fn f;
-            while (f.first < X.size() && X[f.first].offset < sp.offset) ++f.first;
-            while (f.first + f.n < X.size() && X[f.first + f.n].offset < uint64_t(sp.offset) + sp.size) ++f.n;
-            by_entry[int64_t(sp.offset)] = fns.size();
-            fns.push_back(std::move(f));
-        }
-    }
-    std::vector<CtxState> out(X.size());
-    for (Fn& f : fns) {
-        std::string err;
-        if (f.n == 0 || !f.G.build(X.subspan(f.first, f.n), err)) return std::nullopt;
-    }
-    fns[0].entry.reached = true;
-    for (const auto& [name, reg] : M.reg_in) {
-        if (name == "ctx") fns[0].entry.must = fns[0].entry.may = uint16_t(1u << reg);
-    }
-    constexpr uint16_t kVolatile = 0x0F07;
-    for (bool changed = true; changed;) {  // monotone: must sets shrink, may sets grow
-        changed = false;
-        for (Fn& f : fns) {
-            if (!f.entry.reached) continue;
-            changed |= out[f.first].join(f.entry);
-            for (size_t b = 0; b < f.G.blocks.size(); ++b) {
-                const auto& B = f.G.blocks[b];
-                if (!out[f.first + B.first].reached) continue;
-                CtxState s = out[f.first + B.first];
-                for (size_t i = B.first; i <= B.last; ++i) {
-                    const XInst& x = X[f.first + i];
-                    if (i > B.first) changed |= out[f.first + i].join(s);
-                    if (x.call) {
-                        const auto callee = by_entry.find(x.target);
-                        if (callee != by_entry.end()) {
-                            CtxState e = s;  // registers pass through the call, stack slots are the caller's
-                            e.mslot.clear();
-                            e.yslot.clear();
-                            changed |= fns[callee->second].entry.join(e);
-                            // Non-volatile registers come back with this caller's own values (as `must` assumes below); what
-                            // the callee's exit state says about them describes its other callers.
-                            s.may = uint16_t(s.may | (fns[callee->second].exit.may & kVolatile));
-                            s.escaped = s.escaped || fns[callee->second].exit.escaped;
-                        }
-                        s.must = uint16_t(s.must & ~kVolatile);
-                    } else {
-                        ctx_step(x, s);
-                    }
-                    if (x.flow == Flow::Ret) changed |= f.exit.join(s);
-                }
-                for (size_t to : B.succ) changed |= out[f.first + f.G.blocks[to].first].join(s);
-            }
-        }
-    }
-    return out;
-}
 
 // The const.load idiom whose pointer load is X[i] (nullopt: another shape).
 inline std::optional<ConstSite> match_site(std::span<const XInst> X, size_t i) {
@@ -23079,27 +23367,40 @@ inline bool preconditions(const UnitIR& ir, std::span<const uint8_t> code, const
     return true;
 }
 
-template <class F>
-inline TierReport run_tier(const char* name, const UnitIR& ir, std::span<const uint8_t> code, const VerificationCertificate& cert, F body) {
-    TierReport R;
-    R.name = name;
-    const Timer t;
+// What the three tiers share: the certificate and layout preconditions, the unit's model and its decoded listing.
+struct Prepared {
     UnitModel M;
     std::vector<XInst> X;
+    size_t entry_insts = 0;  // Phase 2.2 @module: the length of the entry function (span 0) in X
+    TierReport report;       // the findings of preconditions(); empty: the tiers may run
+    bool ok = false;
+};
+inline std::unique_ptr<Prepared> prepare(const UnitIR& ir, std::span<const uint8_t> code, const VerificationCertificate& cert) {
+    auto P = std::make_unique<Prepared>();
     try {
-        if (preconditions(ir, code, cert, R, M, X)) {
-            // Phase 2.2 @module: the generic tiers reason about the entry function (span 0); helper spans are
-            // reached through M.xall (direct calls) and verified by the Phase 2.2 obligations.
-            M.xall = &X;
-            std::span<const XInst> X0(X);
-            if (M.spans.size() > 1) {
-                const uint64_t end = uint64_t(M.spans[0].offset) + M.spans[0].size;
-                size_t n = 0;
-                while (n < X.size() && X[n].offset < end) ++n;
-                X0 = X0.first(n);
-            }
-            body(M, X0, R);
+        P->ok = preconditions(ir, code, cert, P->report, P->M, P->X);
+        P->M.xall = &P->X;
+        P->entry_insts = P->X.size();
+        if (P->M.spans.size() > 1) {
+            const uint64_t end = uint64_t(P->M.spans[0].offset) + P->M.spans[0].size;
+            P->entry_insts = size_t(std::ranges::find_if(P->X, [&](const XInst& x) { return x.offset >= end; }) - P->X.begin());
         }
+    } catch (const std::exception& e) {
+        P->ok = false;
+        fail(P->report, "hybrid.internal", "preconditions", e.what());
+    }
+    return P;
+}
+
+template <class F>
+inline TierReport run_tier(const char* name, const Prepared& P, F body) {
+    TierReport R = P.report;
+    R.name = name;
+    const Timer t;
+    try {
+        // The generic tiers reason about the entry function; helper spans are reached through M.xall (direct calls) and
+        // verified by the Phase 2.2 obligations.
+        if (P.ok) body(P.M, std::span<const XInst>(P.X).first(P.entry_insts), R);
     } catch (const std::exception& e) {
         fail(R, "hybrid.internal", name, e.what());
     }
@@ -23108,70 +23409,81 @@ inline TierReport run_tier(const char* name, const UnitIR& ir, std::span<const u
     if (R.summary.empty()) R.summary = std::format("{} obligations discharged", R.obligations);
     return R;
 }
+
+inline TierReport tier1_algebra(const Prepared& P) {
+    return run_tier("tier1.algebra", P, [](const UnitModel& M, std::span<const XInst> X, TierReport& R) {
+        if (is_gemm_micro(M)) {
+            gemm_tier1(M, X, R);
+        } else {
+            const Phase32 k = M.phase32();
+            const bool ai = M.phase33() != Phase33::None;
+            if (!ai && !M.phase31() && (k == Phase32::None || k == Phase32::Csr)) verify_tier1(M, X, R);
+            if (ai) p33::tier1(M, X, R);
+            else if (k != Phase32::None) p32::tier1(M, X, R);
+            else if (M.phase31()) p31::tier1(M, X, R);
+            else if (M.phase22()) p22::tier1(M, X, R);
+            if (M.phase23() && k == Phase32::None) p23::tier1(M, X, R);
+            if (is_axpy_aot(M)) axpy_aot::tier1(M, X, R);
+        }
+        p24::tier1(M, X, R);  // Phase 2.4: capability lattice / pure-unit isolation (every unit)
+        s2::tier1(M, R);      // Phase S2: const pool sites (bound by preconditions())
+    });
+}
+inline TierReport tier2_smt(const Prepared& P) {
+    return run_tier("tier2.smt", P, [](const UnitModel& M, std::span<const XInst> X, TierReport& R) {
+        if (is_gemm_micro(M)) {
+            gemm_tier2(M, X, R);
+        } else {
+            const Phase32 k = M.phase32();
+            const bool ai = M.phase33() != Phase33::None;
+            if (!ai && !M.phase31() && k != Phase32::Stencil) verify_tier2(M, X, R);
+            std::vector<p22::SymWalk::AccessLog> log;
+            std::pair<size_t, size_t> witnesses{0, 0};
+            if (k == Phase32::Csr || k == Phase32::Stencil) p32::tier2(M, X, R);
+            else if (M.phase31() || ai) p31::tier2(M, X, R);
+            else if (M.phase22()) p22::tier2(M, X, R, &log, &witnesses);
+            if (M.phase23()) p23::tier2(M, X, R, log, witnesses);
+            if (is_axpy_aot(M)) axpy_aot::tier2(M, X, R);
+        }
+        if (M.phase24()) p24::tier2(M, X, R);
+        s2::tier2(M, R);
+    });
+}
+inline TierReport tier3_loop(const Prepared& P) {
+    return run_tier("tier3.loop", P, [](const UnitModel& M, std::span<const XInst> X, TierReport& R) {
+        if (is_gemm_micro(M)) {
+            gemm_tier3(M, X, R);
+        } else {
+            verify_tier3(M, X, R);
+            if (M.phase22()) p22::tier3(M, X, R);
+            if (M.phase31()) p31::tier3(M, X, R);
+            if (M.phase33() != Phase33::None) p33::tier3(M, X, R);
+            if (M.phase32() != Phase32::None) p32::tier3(M, X, R);
+            else if (M.phase23()) p23::tier3(M, X, R);
+            if (is_axpy_aot(M)) axpy_aot::tier3(M, X, R);
+        }
+        if (M.phase24()) p24::tier3(M, X, R);
+    });
+}
 }  // namespace hv
 
 inline TierReport verify_tier1_algebra(const UnitIR& ir, std::span<const uint8_t> code, const VerificationCertificate& cert) {
-    return hv::run_tier("tier1.algebra", ir, code, cert, [](const hv::UnitModel& M, std::span<const hv::XInst> X, TierReport& R) {
-        if (hv::is_gemm_micro(M)) {
-            hv::gemm_tier1(M, X, R);
-        } else {
-            const hv::Phase32 k = M.phase32();
-            const bool ai = M.phase33() != hv::Phase33::None;
-            if (!ai && !M.phase31() && (k == hv::Phase32::None || k == hv::Phase32::Csr)) hv::verify_tier1(M, X, R);
-            if (ai) hv::p33::tier1(M, X, R);
-            else if (k != hv::Phase32::None) hv::p32::tier1(M, X, R);
-            else if (M.phase31()) hv::p31::tier1(M, X, R);
-            else if (M.phase22()) hv::p22::tier1(M, X, R);
-            if (M.phase23() && k == hv::Phase32::None) hv::p23::tier1(M, X, R);
-            if (hv::is_axpy_aot(M)) hv::axpy_aot::tier1(M, X, R);
-        }
-        hv::p24::tier1(M, X, R);  // Phase 2.4: capability lattice / pure-unit isolation (every unit)
-        hv::s2::tier1(M, R);      // Phase S2: const pool sites (bound by preconditions())
-    });
+    return hv::tier1_algebra(*hv::prepare(ir, code, cert));
 }
 inline TierReport verify_tier2_smt(const UnitIR& ir, std::span<const uint8_t> code, const VerificationCertificate& cert) {
-    return hv::run_tier("tier2.smt", ir, code, cert, [](const hv::UnitModel& M, std::span<const hv::XInst> X, TierReport& R) {
-        if (hv::is_gemm_micro(M)) {
-            hv::gemm_tier2(M, X, R);
-        } else {
-            const hv::Phase32 k = M.phase32();
-            const bool ai = M.phase33() != hv::Phase33::None;
-            if (!ai && !M.phase31() && k != hv::Phase32::Stencil) hv::verify_tier2(M, X, R);
-            std::vector<hv::p22::SymWalk::AccessLog> log;
-            std::pair<size_t, size_t> witnesses{0, 0};
-            if (k == hv::Phase32::Csr || k == hv::Phase32::Stencil) hv::p32::tier2(M, X, R);
-            else if (M.phase31() || ai) hv::p31::tier2(M, X, R);
-            else if (M.phase22()) hv::p22::tier2(M, X, R, &log, &witnesses);
-            if (M.phase23()) hv::p23::tier2(M, X, R, log, witnesses);
-            if (hv::is_axpy_aot(M)) hv::axpy_aot::tier2(M, X, R);
-        }
-        if (M.phase24()) hv::p24::tier2(M, X, R);
-        hv::s2::tier2(M, R);
-    });
+    return hv::tier2_smt(*hv::prepare(ir, code, cert));
 }
 inline TierReport verify_tier3_loop(const UnitIR& ir, std::span<const uint8_t> code, const VerificationCertificate& cert) {
-    return hv::run_tier("tier3.loop", ir, code, cert, [](const hv::UnitModel& M, std::span<const hv::XInst> X, TierReport& R) {
-        if (hv::is_gemm_micro(M)) {
-            hv::gemm_tier3(M, X, R);
-        } else {
-            hv::verify_tier3(M, X, R);
-            if (M.phase22()) hv::p22::tier3(M, X, R);
-            if (M.phase31()) hv::p31::tier3(M, X, R);
-            if (M.phase33() != hv::Phase33::None) hv::p33::tier3(M, X, R);
-            if (M.phase32() != hv::Phase32::None) hv::p32::tier3(M, X, R);
-            else if (M.phase23()) hv::p23::tier3(M, X, R);
-            if (hv::is_axpy_aot(M)) hv::axpy_aot::tier3(M, X, R);
-        }
-        if (M.phase24()) hv::p24::tier3(M, X, R);
-    });
+    return hv::tier3_loop(*hv::prepare(ir, code, cert));
 }
 
 inline HybridVerifyReport verify_hybrid(const UnitIR& ir, std::span<const uint8_t> code, const VerificationCertificate& tcb_cert) {
     const hv::Timer t;
     HybridVerifyReport rep;
-    rep.tier1 = verify_tier1_algebra(ir, code, tcb_cert);
-    rep.tier2 = verify_tier2_smt(ir, code, tcb_cert);
-    rep.tier3 = verify_tier3_loop(ir, code, tcb_cert);
+    const auto P = hv::prepare(ir, code, tcb_cert);
+    rep.tier1 = hv::tier1_algebra(*P);
+    rep.tier2 = hv::tier2_smt(*P);
+    rep.tier3 = hv::tier3_loop(*P);
     rep.verified = rep.tier1.pass && rep.tier2.pass && rep.tier3.pass;
     // Bind the verdict to what was actually verified (not to what the certificate claims).
     rep.sha256_ir = merkle_root(ir);

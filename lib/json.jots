@@ -30,7 +30,7 @@
   wave.return(%k)
 }
 @fn json_validate(S:region<u8,N>, N:u64, from:u64, to:u64) -> u64 {
-  proof.stack_bound(256)
+  proof.stack_bound(320)
   %z:u64 = const.u64(0)
   %one:u64 = const.u64(1)
   %tin:bool = cmp.lt(to, N)
