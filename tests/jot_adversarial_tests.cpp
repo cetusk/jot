@@ -4355,7 +4355,7 @@ void test_ops22() {
         check(result.gpr_bits == (steps % 2 ? 19u : 7u), "budget and simultaneous latch swap");
     }
     check(swap.call({n, b, GA::u64(20), GA::u64(5)}).gpr_bits == 20, "false initial condition");
-    for (auto budget : {"0", "16777217", "B"}) check(!verify_ir(swap22(budget)).ok, "illegal budget");
+    for (auto budget : {"0", "1099511627777", "B"}) check(!verify_ir(swap22(budget)).ok, "illegal budget");
     const OpUnit nested(scalar_ir("u64", "u64", "u64", R"(%tag:u64 = iadd(x, 0)
   wave.switch (%tag) -> (%r:u64) {
     wave.case 7 {
@@ -7547,7 +7547,7 @@ void image(const fs::path& dir, const ConstPool& pool, std::string_view bytes, b
     check(b.u64(l.ro) == 94 && b.u64(l.ro + 8) == 23 && b.u64(l.ro + 16) == 16777216 &&
           b.u64(l.ro + 24) == 268435456 && b.u64(l.ro + 32) == 4 && !b.u64(l.ro + 40), "S3 caps, quotas and regions");
     for (size_t i = 0; i < 4; ++i)
-        check(b.u64(l.ro + 48 + 16*i) == 8 + 8*i && b.u64(l.ro + 56 + 16*i) == (i ? 1048576u : 4096u),
+        check(b.u64(l.ro + 48 + 16*i) == 8 + 8*i && b.u64(l.ro + 56 + 16*i) == (i ? 4194304u : 4096u),
               "S3 KernelCtx parameter offsets and provisioned lengths");
     check(bytes.substr(l.ro + 320, pool.bytes.size()) == Image25(pool.bytes).bytes, "S3 aligned constant pool matches Stage 0");
 
@@ -7856,7 +7856,7 @@ void imports(const fs::path& dir) {
     reject("@const bytes X = hex(zz)\n" + base, 4);
     reject(s1::program("none", "%x:u64 = cap.args_count()\n  wave.return(%x)"), 5);
     reject(s1::program("none", "%x:u64 = unsupported(%z)\n  wave.return(%x)"), 6);
-    reject(std::string(1048576, ' '), 7);
+    reject(std::string(4194304, ' '), 7);
     for (size_t n : {0u, 1u, 4u})
         s1::run(exe, std::vector<std::string>(n, "x"), 1, "usage: jotc <input.jots> <output_exe> [pe-exe|elf-exe]\n");
     s1::run(exe, {source, "result", "coff"}, 1, "ERROR 1\n");
@@ -8057,10 +8057,10 @@ void review_phase_s3(const fs::path& dir, Expect expect) {
     bad("%x:u8 = const.u8(1)\n  wave.for %j = 0 to %x step 1 {\n  }", "S3 wave.for accepts non-u64 bound");
     bad("wave.while iter(%i = %z) -> (%r) {\n    proof.terminates(max_steps = 2)\n    wave.yield(%i)\n  }",
         "S3 wave.while with no wave.cond");
-    for (unsigned limit : {0u, 16777217u})
+    for (uint64_t limit : {0ull, 1099511627777ull})
         bad(std::format("wave.while iter(%i = %z) -> (%r) {{\n    proof.terminates(max_steps = {})\n"
                         "    %go:bool = cmp.eq(%i, 0)\n    wave.cond(%go)\n    wave.yield(%i)\n  }}", limit),
-            limit ? "S3 max_steps exceeds 2^24" : "S3 zero max_steps accepted");
+            limit ? "S3 max_steps exceeds 2^40" : "S3 zero max_steps accepted");
     runs(program("none", R"(%x:i8 = const.i8(-1)
   wave.switch (%x) -> (%r:u64) {
     wave.case -1 {
@@ -8977,7 +8977,7 @@ void certificates(const fs::path& dir) {
     bad("@const bytes Broken = hex(zz)\n" + valid, 4);
     bad(s1::program("none", "%v:u64 = cap.args_count()\n  wave.return(%v)"), 5);
     bad(s1::program("none", "%v:u64 = unknown(%z)\n  wave.return(%v)"), 6);
-    bad(std::string(1048576, ' '), 7);
+    bad(std::string(4194304, ' '), 7);
     s1::run(exe, {"cli_hello_jot.jots", "--verify"}, 0, verdict(dir, "cli_hello_jot.jots"));
     check(file25(dir / "--verify") == "retain", "S5 success and errors leave existing output untouched");
     // A third argument explicitly selects image mode, per stage1/README.
@@ -9217,13 +9217,13 @@ template<class Test>
 void with_certifier(const fs::path& dir, Test test) {
     const auto src = file25(dir / s3::source);
     s1::put(dir / "stage1/check.jots", src.substr(0, src.find("@module")) +
-        s4::program("Work:region_mut<u64, 131072>, Out:region_mut<u64, 131072>", "u64",
+        s4::program("Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>", "u64",
                     "call.direct(tcb_certify, Work, Out)\n  %err:u64 = load.scalar<u64>(Work, 0)\n  wave.return(%err)"));
     const auto name = std::string("certifier") + s4::suffix;
     s3::build(dir, "stage1/check.jots", name, s4::format);
     const Library25 lib(dir / name);
     const auto certify = lib.symbol<U (*)(U*,U*)>("jot_probe");
-    std::vector<U> work(131072), out(131072);
+    std::vector<U> work(524288), out(524288);
     const auto run = [&](const std::vector<Bytes>& functions, bool gate = false, bool sealed = false) {
         std::ranges::fill(work, 0);
         std::ranges::fill(out, 0);
@@ -12322,8 +12322,8 @@ void realtime(const fs::path& dir) {
 void stage1(const fs::path& dir) {
     const auto src = file25(dir/s3::source);
     for (auto arena : {"Src","Work","Out"})
-        check(src.contains(std::format("{}:region_mut<u64, 131072>",arena)) &&
-              src.contains(std::format("arena.reserve_va({}, max_bytes = 1048576, align = 64)",arena)),"1 MiB arena");
+        check(src.contains(std::format("{}:region_mut<u64, 524288>",arena)) &&
+              src.contains(std::format("arena.reserve_va({}, max_bytes = 4194304, align = 64)",arena)),"4 MiB arena");
     const auto two = file25(dir/s3::compiler), three = file25(dir/s4::third);
     check(!two.empty() && two == three && s3::digest(two) == s3::digest(three),"4.2.5 Stage 1 fixed point");
 
@@ -13544,13 +13544,13 @@ const std::string raw_index = R"(%k:u64 = iadd(%i, 0)
 
 auto bad_indices() {
     const auto s = rows(raw_index);
-    const auto large = change(change(change(s,"f64,3","f64,65"),"size=24","size=520"),"size=64","size=544");
+    const auto large = change(change(change(s,"f64,3","f64,4097"),"size=24","size=32776"),"size=64","size=32800");
     return std::array<std::pair<std::string,std::string>,4>{{
         {"missing witness",change(s,"    proof.bounds(%k < 3)\n","")},
         {"L greater than K",change(s,"%k < 3","%k < 4")},
         {"closed sibling witness",change(s,"proof.bounds(%k < 3)",
              "%c:bool = cmp.lt(%k, 3)\n    wave.if (%c) {\n      proof.bounds(%k < 3)\n    }")},
-        {"dynamic K=65",large}
+        {"dynamic K=4097",large}
     }};
 }
 

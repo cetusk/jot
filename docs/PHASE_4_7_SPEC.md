@@ -10,7 +10,8 @@ Phase 4.7 eliminates the core runtime and language ergonomics gaps that stood be
 
 - **Phase 4.7A**: Practical Runtime OS Capabilities (`random`, `tty`, `clock_wall_ns`, `fs_sync`/`fs_rename`/`fs_truncate`, zero-copy `*_at` offset I/O, `net_poll`, `net_resolve`, standalone quota defaults + Stage 1 `--max-io-ops`/`--max-io-mb`/`--max-alloc-mb` parity).
 - **Phase 4.7B**: Language & IR Ergonomics (`@const` directly passable as read-only `region<u8, K>`, dominating-guard `proof.bounds` inference, `call.direct` region length subtyping `caller >= callee`, `req region.disjoint_all(...)`, `kWhileMaxSteps = 1ULL << 40`, $O(1)$ dynamic `struct.load_elem`/`store_elem` up to 4,096 elements, `@fn` inliner support for `const.load`/`struct.load_field`, `cap.parallel_for` callable from `@fn`, Stage 1 4 MiB VA reservation).
-- **Phase 4.7 QA**: Independent QA & Specification Compliance Suite 49 + `review_phase_4_7` (GPT-6.3 Astra) across both Windows MSVC and Linux GCC 13.
+- **Phase 4.7C**: Guaranteed Causal Explainability & Deterministic Replay (`cap.last_error()`, COI-filtered counterexample witnesses with branch trace across all tiers, exact `ProvenanceEntry` `file:line` + structured `--json` diagnostics, Stage 1 `JOT-S1-CERT/1` failure sub-code + offending PC under `--diag`, `jot view --explain` proof provenance / WCET critical-path / inliner decision trace, `jot run --record / --replay` deterministic capability trace, and `.jotmap` PC-to-line fault attribution).
+- **Phase 4.7 QA**: Independent QA & Specification Compliance Suite 49 + `review_phase_4_7` (GPT-6.3 Astra) covering all of 4.7A, 4.7B, and 4.7C across both Windows MSVC and Linux GCC 13.
 
 ---
 
@@ -98,6 +99,68 @@ All operations execute strictly through `__jot_cap_gate` and return `kCapFailure
    - Allow verified `@fn` helpers (not just top-level `@wave`) to invoke `cap.parallel_for` when the enclosing module grants `parallel` and the worker `@fn` remains pure and non-recursive (verified in Stage 0 & Stage 1).
 5. **Stage 1 4 MiB VA Reservation**:
    - Raise Stage 1 `stage1/jotc` `Src`/`Work`/`Out` virtual address reservations from `1 MiB` → `4 MiB` (demand-paged via `VirtualAlloc`/`mmap` so untouched pages consume zero physical RAM, preserving Linux Peak RSS budgets `fft_radix4_f32 <= 768 KiB` and self-compile `<= 1,800 KiB`).
+
+---
+
+## Part C: Guaranteed Causal Explainability & Deterministic Replay (`Phase 4.7C`)
+
+Phase 4.7C guarantees that both **why a failure happened** (verify-time, compile-time, and runtime) and **why a unit succeeded and performs as it does** (static proof provenance, WCET critical path, inliner decisions, deterministic replay) can always be attributed to an exact, inspectable cause — with **zero relaxation of any Minimal TCB or `cert_digest` soundness**.
+
+### C1. Structured Runtime Error Codes & `cap.last_error()` (`src/jot_ir.hpp`, `src/jot_cap_io.hpp`, `src/jot_aot_exe_runtime.hpp`, `stage1/`)
+
+- Add **`kOpLastError = 54`**: `cap.last_error() -> u64` (`sig = ""`, required capability bit = **any granted capability** / `kCapNone` gate-free? Wait: keep it routed through `__jot_cap_gate` with `bits = kIoCapsMask` [any I/O capability already granted admits `cap.last_error()`, so any cap-using unit can call it without an extra `@cap.grant` token!], and forbidden under `proof.zero_alloc()`/`proof.wcet_cycles()`).
+- Return format: packed `u64` = `(jot_err_kind << 32) | (os_errno & 0xFFFFFFFFu)`, where `0` means no error since last successful cap call (`last_error_code` resets to `0` on any successful cap call EXCEPT `cap.last_error()` itself, which reads without clearing!).
+- Cross-OS `jot_err_kind` enum (in `src/jot_ir.hpp`):
+  - `0 = Ok`
+  - `1 = PermissionDenied` (ungranted cap / policy denied)
+  - `2 = BadContext`
+  - `3 = QuotaExceeded` (`max_io_ops`, `max_io_bytes`, `max_alloc_bytes`)
+  - `4 = BufferBounds`
+  - `5 = SandboxDenied` (path escape, symlink, device name, wildcard, non-loopback)
+  - `6 = BadHandle` (invalid / closed / stale-generation handle)
+  - `7 = NotFound` (`ENOENT` / `ERROR_FILE_NOT_FOUND` / `ERROR_PATH_NOT_FOUND`)
+  - `8 = AccessDenied` (`EACCES` / `EPERM` / `ERROR_ACCESS_DENIED`)
+  - `9 = AlreadyExists` (`EEXIST` / `ERROR_ALREADY_EXISTS` / `ERROR_FILE_EXISTS`)
+  - `10 = Timeout` (`ETIMEDOUT` / `EAGAIN` / `WSAEWOULDBLOCK` / `WSAETIMEDOUT`)
+  - `11 = IoError` (other OS I/O or socket error, preserving raw `os_errno` in low 32 bits)
+  - `12 = WatchdogTripped`
+  - `13 = FfiDenied` (unlisted slot, aliasing, alignment, reentrancy)
+  - `14 = InvalidArg` (bad path length, NUL byte, bad seek whence, bad count)
+- Record `last_error_code` identically in host `CapTelemetry` (`src/jot_cap_io.hpp`), standalone Stage 0 `CapRuntimeState` (`src/jot_aot_exe_runtime.hpp`), and Stage 1 `stage1/runtime_x64.jots`!
+
+### C2. COI-Filtered Counterexamples & Branch Path Trace (`src/jot_sat.hpp`, `src/jot_hybrid_verify.hpp`)
+
+- **COI-only variable extraction** (`src/jot_sat.hpp`): in `BvSolver::query()`, emit only variables whose AIG bits intersect the Cone of Influence (`node_var_[a_node(b)] >= 0`), eliminating unrelated `=0` variables from earlier queries.
+- **Remove 160-char truncation & attach branch path + source line**:
+  - In `SymWalk::oblige()`, `tier2_machine()`, `p24::tier2()`, `p23::tier2()`, and `s2::tier2()`, format counterexample assignments via a single shared `format_counterexample(pr)` helper (never discarding `pr.counterexample`!).
+  - Maintain a branch breadcrumb stack (`path_labels_`) alongside `path_` in `SymWalk` so every failed obligation reports the active path (e.g., `path=[wave.if %c=true, wave.while %go=true]`), the offending `.jots` `file:line`, and the exact concrete COI counterexample assignment!
+
+### C3. Exact `file:line` Provenance & Structured `--json` Diagnostics (`src/jot_x64_encoder.hpp`, `src/jot_tcb.hpp`, `src/jot_main.cpp`, `src/jot_inline.hpp`)
+
+- Add non-semantic `uint32_t src_line = 0; uint16_t src_file_id = 0;` (excluded from `merkle_root` and `cert_digest`) to `ProvenanceEntry` (`src/jot_x64_encoder.hpp`) and populate directly from `(Stmt::line, Directive::file)` during lowering (preserving both `call_site_line` and `callee_line` across inlining).
+- Record first-offending `pc` in `src/jot_tcb.hpp` for `abi.undeclared_reg`, `abi.nt_undeclared`, and `abi.write_to_readonly`.
+- Attach structured `{file, line, fn, pc}` directly to every diagnostic in BOTH human text and `--json` output across `verify_ir`, `JOT-CERT/6`, `JOT-ARM64-CERT/2`, `JOT-PTX-CERT/1`, and `JOT-HYBRID/8` (removing the 8-diagnostic stderr cap on structured attribution).
+
+### C4. Stage 1 `JOT-S1-CERT/1` Sub-Code & Offending PC (`stage1/emit_exe.jots`, `stage1/codegen_x64.jots`)
+
+- Latch `(subcode, pc_or_fn_idx)` on first failure inside `tcb_certify()` in `stage1/emit_exe.jots` (using 2 `Work` slots) and distinguish register-allocator exhaustion (`ERROR 7`, capacity) from TCB certification failure (`ERROR 8`, certifier).
+- When `--diag` is passed to `stage1/jotc`, print the specific sub-reason and offending PC / function index (e.g., `ERROR 8 (certifier:bad_branch_target pc=0x01a4 fn=2) <file>:0`), while keeping default non-`--diag` output (`ERROR <code>\n`) 100% backwards-compatible!
+
+### C5. Proof Justification, WCET Critical-Path & Inliner View (`jot view --explain`) (`src/jot_projector.hpp`, `src/jot_tcb.hpp`, `src/jot_hybrid_verify.hpp`, `src/jot_inline.hpp`, `src/jot_main.cpp`)
+
+- Record `WitnessKind` (`AffineBound`, `DominatingGuard`, `HoudiniInv`, `ModularCallee`, `Pow2Mask`, `AigStrash`, `LiteralExtent`) + `src_line` in `SymWalk::AccessLog` and preserve `h.tier1/2/3.proofs` in `jot view`.
+- Add a non-semantic `WcetBreakdown` side-table to `WcetAnalyzer::Result` (`{loop_pc, trip_bound, body_cycles, total_cycles, callee_breakdown}` — excluded from `cert_digest`, zero TCB impact).
+- Populate `inl::Result::decisions` (`{caller, callee, call_line, inlined, skip_reason}`) in `src/jot_inline.hpp`.
+- Expose **`jot view <unit.jots> --explain`** (and `--explain --json`) rendering:
+  1. Per-obligation proof justification table ("why every check passed"),
+  2. WCET per-loop & callee critical-path breakdown (when `proof.wcet_cycles` is declared),
+  3. Inliner expand/skip decision log with exact reasons.
+
+### C6. Deterministic Capability Record-and-Replay (`jot run --record / --replay`) & Fault PC Attribution (`src/jot_cap_io.hpp`, `src/jot_main.cpp`, `src/jot_aot_emit.hpp`, `src/jot_runtime_win64.hpp`)
+
+- **`jot run --record <trace.jotlog>`**: wraps `cap_detail::dispatch()` to write a compact, checksummed binary log (`JOT-TRACE/1`) containing unit `merkle_root`, CLI args, and every capability invocation `(seq, op_id, return_u64, last_error_code, written_buf_len, written_buf_bytes...)`, plus any watchdog trip sequence number.
+- **`jot run --replay <trace.jotlog>`**: verifies `merkle_root` match, disables live host OS side effects, and feeds recorded return values, error codes, and buffer payloads back through `cap_detail::dispatch()` — guaranteeing **100% bit-identical deterministic replay** of any execution (including `random_bytes`, `clock_ns`, `clock_wall_ns`, `net_*`, `fs_*`, `tty_*`, and watchdog trips!) without changing a single byte of verified machine code or any TCB!
+- **PC-to-line `.jotmap` & fault attribution**: emit an optional compact read-only `.jotmap` / `.note.jot.map` delta-encoded `(pc_offset, file_id, line)` provenance table in `jot::aot` (strictly non-executable, excluded from verified code hash), and in `jot run` install a minimal fault handler (VEH on Windows, `SA_SIGINFO` on Linux) that resolves any unexpected `RIP` inside verified code directly to `<unit>:<fn> (<file>:<line>)`.
 
 ---
 
