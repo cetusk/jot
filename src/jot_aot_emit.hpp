@@ -2605,7 +2605,7 @@ inline std::expected<std::string, std::string> emit_rust_ffi(const EmitInput& in
 // it is bound to the verified code it describes by that code's sha256_code and to its own bytes by a trailing SHA-256.
 //
 //   "JOT-MAP/1\0"  sha256_code[32]  str unit
-//   uleb files { str path }                       (file 0 = the entry .jots, "" in the table)
+//   uleb files { str path }                       (file 0 = the entry .jots: its path as given to jot build / jot run)
 //   uleb fns   { uleb offset  uleb size  str name } (verified function spans, entry first)
 //   uleb rows  { uleb dpc  uleb file_id  sleb dline } (pc ascending, delta-encoded; line 0 = no source, e.g. nop padding / gate)
 //   sha256[32] of every byte before it
@@ -2626,19 +2626,21 @@ struct JotMap {
     std::vector<std::string> files;
     std::vector<JotMapFn> fns;
     std::vector<JotMapRow> rows;
-    // "<unit>:<fn> (<file>:<line>)" of a code offset ("" outside every span)
+    // "<unit>:<fn> (<file>:<line>)" of a code offset; "" (unmapped) for an offset outside every verified function span
+    // [offset, offset + size): such a pc is not attributed to the nearest or last row
     std::string describe(uint32_t pc) const {
         const JotMapFn* f = nullptr;
         for (const JotMapFn& x : fns) {
             if (pc >= x.offset && pc - x.offset < x.size) f = &x;
         }
+        if (f == nullptr) return {};
         const JotMapRow* r = nullptr;
         for (const JotMapRow& x : rows) {
             if (x.pc > pc) break;
             r = &x;
         }
-        if (f == nullptr && r == nullptr) return {};
-        std::string s = unit + ":" + (f ? f->name : std::string("?"));
+        if (r != nullptr && r->pc < f->offset) r = nullptr;  // the last row before the span belongs to other code
+        std::string s = unit + ":" + f->name;
         if (r != nullptr && r->line != 0) {
             const std::string file = r->file_id < files.size() && !files[r->file_id].empty() ? files[r->file_id] : std::string("<unit>");
             s += std::format(" ({}:{})", file, r->line);
@@ -2646,14 +2648,16 @@ struct JotMap {
         return s;
     }
 };
-// The rows of a provenance map: one per change of (file, line), the call-site line for inlined code
+// The rows of a provenance map: one per change of (file, line), the call-site line for inlined code. `entry` is the path of the
+// entry .jots as the command line gave it: file 0 of the table (the provenance names the entry file "")
 inline JotMap jotmap_from(std::string unit, const Digest& sha256_code, std::span<const ProvenanceEntry> prov, std::span<const std::string> files,
-                          std::span<const FunctionSpan> spans) {
+                          std::span<const FunctionSpan> spans, std::string_view entry = {}) {
     JotMap m;
     m.sha256_code = sha256_code;
     m.unit = std::move(unit);
     m.files.assign(files.begin(), files.end());
     if (m.files.empty()) m.files.push_back("");
+    if (m.files[0].empty()) m.files[0] = std::string(entry);
     for (const FunctionSpan& f : spans) m.fns.push_back(JotMapFn{f.offset, f.size, f.name});
     for (const ProvenanceEntry& e : prov) {
         const JotMapRow row{uint32_t(e.pc_offset), e.src_file_id, e.src_line};

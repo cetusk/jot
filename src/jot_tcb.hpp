@@ -1755,6 +1755,180 @@ inline bool check_elem_index(const UnitIR& ir, const TypeRegistry& types, Diag&&
     return ok;
 }
 
+// Phase 4.7 review: the dominating-guard rule of check_elem_index for load.scalar / store.scalar / load.vec / store.vec with an SSA
+// index into a region parameter or a local.buf. A function that compares the index (`%i`, or the `%k` of `%i = iadd(%k, c)`) with
+// the extent of the region it accesses -- the literal, a const.u64 value holding it, or the extent's own name -- states a bounds
+// guard, and the access then has to lie behind a sound one: a fact of tcb_detail::IndexFacts (proof.bounds / proof.affine_bounds in
+// scope, a dominating u64 cmp.lt(%k, L) guard, select.scalar, bit.and) with %k + c + lanes - 1 < L <= extent. So a signed (i64)
+// guard, cmp.ge / gt / le / ne, swapped operands, %k + 1 behind cmp.lt(%k, L), and an access behind (or beside, in the wave.else
+// of) the guarded block are refused here as they are for an array element, not only by the hybrid verifier. An index that is not
+// compared with the extent stays the hybrid verifier's to prove (Tier 2), as before. `diag(where, message)` receives every finding.
+template <class Diag>
+inline bool check_scalar_guards(const UnitIR& ir, Diag&& diag) {
+    using namespace tcb_detail;
+    bool ok = true;
+    // region<T, N> / region_mut<T, N> / local_mut<T, N> -> "N" (spaces removed), else ""
+    const auto extent_of = [](std::string_view t) -> std::string {
+        std::string o;
+        for (char c : t) {
+            if (c != ' ') o.push_back(c);
+        }
+        for (std::string_view p : {std::string_view("region<"), std::string_view("region_mut<"), std::string_view("local_mut<")}) {
+            if (o.starts_with(p) && o.ends_with(">")) {
+                const std::string in = o.substr(p.size(), o.size() - p.size() - 1);
+                const size_t comma = in.rfind(',');
+                return comma == std::string::npos ? std::string() : in.substr(comma + 1);
+            }
+        }
+        return {};
+    };
+    // the lanes of a vector type text: <...xN> / vec<N> / a bare N, else 1
+    const auto lanes_of = [](std::string_view t) -> uint64_t {
+        t = trim(t);
+        size_t e = t.size();
+        while (e > 0 && t[e - 1] == '>') --e;
+        size_t b = e;
+        while (b > 0 && t[b - 1] >= '0' && t[b - 1] <= '9') --b;
+        const auto n = b < e ? parse_uint(t.substr(b, e - b)) : std::nullopt;
+        return n && *n >= 1 && *n <= 64 ? *n : 1;
+    };
+    for (const Directive& d : ir.directives) {
+        if (d.name != "wave" && d.name != "fn") continue;
+        const Directive* sig = d.name == "wave" ? ir.find("axiom") : &d;
+        const std::string where0 = d.name == "wave" ? std::string("@wave") : "@fn " + d.header.substr(0, d.header.find('('));
+        std::map<std::string, std::string, std::less<>> extent;  // region / local.buf -> its extent text
+        std::vector<IrContract::IrParamSpec> params;
+        if (sig) {
+            const std::string_view header = sig->header;
+            const size_t arrow = header.rfind(" -> ");
+            const auto c = parse_call(arrow == std::string_view::npos ? header : header.substr(0, arrow), true);
+            for (const std::string& p : c ? c->args : std::vector<std::string>{}) {
+                const size_t colon = p.find(':');
+                if (colon == std::string::npos) continue;
+                IrContract::IrParamSpec ps;
+                ps.name = std::string(trim(std::string_view(p).substr(0, colon)));
+                ps.type_text = std::string(trim(std::string_view(p).substr(colon + 1)));
+                const std::string e = extent_of(ps.type_text);
+                ps.is_region = !e.empty();
+                if (!e.empty()) extent[ps.name] = e;
+                params.push_back(std::move(ps));
+            }
+        }
+        std::map<std::string, std::set<std::string, std::less<>>, std::less<>> compared;  // name -> what a cmp.* compared it with
+        std::map<std::string, std::pair<std::string, uint64_t>, std::less<>> plus;         // %j -> (%k, c): %j = iadd(%k, c)
+        std::map<std::string, uint64_t, std::less<>> konst;                                // %n -> K: %n = const.u64(K)
+        std::map<std::string, std::string, std::less<>> vtype;                             // %v -> its declared type text
+        const auto literal = [&](std::string_view e) -> std::optional<uint64_t> {
+            e = trim(e);
+            if (const auto v = parse_uint(e)) return v;
+            const auto it = konst.find(e);
+            return it != konst.end() ? std::optional<uint64_t>(it->second) : std::nullopt;
+        };
+        IndexFacts(params).walk(d.body, [&](const Stmt& s, const std::vector<IndexFact>& facts) {
+            const std::string_view h = s.head;
+            if (const size_t lb = h.find(" = local.buf<"); lb != std::string_view::npos && starts_with(h, "%")) {
+                const std::string_view lhs = h.substr(0, lb);
+                const size_t colon = lhs.find(':');
+                if (colon != std::string_view::npos) {
+                    const std::string e = extent_of(lhs.substr(colon + 1));
+                    if (!e.empty()) extent[std::string(trim(lhs.substr(0, colon)))] = e;
+                }
+            }
+            // ---- the access, judged with what was known in front of it
+            const size_t eq = h.find(" = ");
+            const std::string_view rhs = starts_with(h, "%") && eq != std::string_view::npos ? h.substr(eq + 3) : h;
+            const bool store = starts_with(h, "store.scalar(") || starts_with(h, "store.vec(");
+            const bool load = !store && rhs != h && (starts_with(rhs, "load.scalar<") || starts_with(rhs, "load.vec<"));
+            if (load || store) {
+                const auto c = parse_call(rhs, true);
+                if (c && c->args.size() >= 2) {
+                    const auto R = extent.find(trim(c->args[0]));
+                    // the index as (name, addend) along its iadd chain: %j, then %k for %j = iadd(%k, c), ...
+                    std::vector<std::pair<std::string, uint64_t>> chain;
+                    if (const auto ix = ssa_plus_const(c->args[1])) {
+                        chain.push_back(*ix);
+                    } else if (const std::string x(trim(c->args[1])); !x.empty() && !parse_uint(x)) {
+                        chain.emplace_back(x, 0);
+                    }
+                    for (int hop = 0; hop < 64 && !chain.empty(); ++hop) {
+                        const auto p = plus.find(chain.back().first);
+                        if (p == plus.end() || chain.back().second > UINT64_MAX - p->second.second) break;
+                        chain.emplace_back(p->second.first, chain.back().second + p->second.second);
+                    }
+                    uint64_t lanes = 1;
+                    if (starts_with(rhs, "load.vec<")) lanes = lanes_of(c->name.substr(c->name.find('<')));
+                    if (starts_with(h, "store.vec(") && c->args.size() >= 3) {
+                        if (const auto t = vtype.find(trim(c->args[2])); t != vtype.end()) lanes = lanes_of(t->second);
+                    }
+                    if (R != extent.end() && !chain.empty()) {
+                        const std::string& E = R->second;
+                        const auto lit_e = parse_uint(E);
+                        bool guard = false;
+                        for (const auto& link : chain) {
+                            const auto cmp = compared.find(link.first);
+                            if (cmp == compared.end()) continue;
+                            for (const std::string& o : cmp->second) {
+                                const auto v = literal(o);
+                                guard = guard || o == E || (v && lit_e && *v == *lit_e);
+                            }
+                        }
+                        const bool proven = std::any_of(chain.begin(), chain.end(), [&](const auto& link) {
+                            if (link.second > UINT64_MAX - (lanes - 1)) return false;
+                            const uint64_t need = link.second + lanes - 1;
+                            return std::any_of(facts.begin(), facts.end(), [&](const IndexFact& f) { return f.name == link.first && f.covers(E, need); });
+                        });
+                        if (guard && !proven) {
+                            ok = false;
+                            const auto& [base, add] = chain.front();
+                            diag(where0 + ": " + s.head,
+                                 std::format("the index {}{} of this access into {} ({} elements) is compared with the extent {}, but no sound "
+                                             "guard dominates the access: it needs proof.bounds({} < {}) (or proof.affine_bounds, or a "
+                                             "dominating u64 cmp.lt guard of that value) in scope",
+                                             base, add ? std::format(" + {}", add) : std::string(), trim(c->args[0]), E, E,
+                                             add + lanes > 1 ? std::format("{} + {}", base, add + lanes - 1) : base, E));
+                        }
+                    }
+                }
+            }
+            // ---- what the statement binds: a new binding forgets the old one's comparisons and definitions
+            const SsaBinds b = ssa_binds(h, {}, params);
+            for (const auto* v : {&b.inner, &b.results}) {
+                for (const auto& [n, ty] : *v) {
+                    compared.erase(n);
+                    plus.erase(n);
+                    konst.erase(n);
+                    if (!ty.empty()) vtype[n] = ty;
+                    else vtype.erase(n);
+                }
+            }
+            if (!starts_with(h, "%") || eq == std::string_view::npos) return;
+            const std::string name(trim(h.substr(0, h.substr(0, eq).find(':'))));
+            const auto c = parse_call(rhs, true);
+            if (!c) return;
+            if (c->name.starts_with("cmp.") && c->args.size() == 2) {
+                for (int k = 0; k < 2; ++k) {
+                    const std::string x(trim(c->args[size_t(k)])), y(trim(c->args[size_t(1 - k)]));
+                    if (x.empty() || parse_uint(x)) continue;
+                    compared[x].insert(y);
+                    if (const auto v = literal(y)) compared[x].insert(std::to_string(*v));
+                }
+            } else if (c->name == "iadd" && c->args.size() == 2) {
+                for (int k = 0; k < 2; ++k) {
+                    const std::string x(trim(c->args[size_t(k)]));
+                    const auto v = literal(c->args[size_t(1 - k)]);
+                    if (v && !x.empty() && !parse_uint(x) && x != name) {
+                        plus[name] = {x, *v};
+                        break;
+                    }
+                }
+            } else if (c->name == "const.u64" && c->args.size() == 1) {
+                if (const auto v = parse_uint(trim(c->args[0]))) konst[name] = *v;
+            }
+        });
+    }
+    return ok;
+}
+
 inline IrCheckResult verify_ir(const UnitIR& ir) {
     using namespace tcb_detail;
     IrCheckResult res;
@@ -1794,6 +1968,8 @@ inline IrCheckResult verify_ir(const UnitIR& ir) {
     }
     // Phase 4.3: an SSA element index of struct.load_elem / struct.store_elem needs a static bounds witness
     (void)check_elem_index(ir, res.contract.types, [&](const std::string& where, std::string msg) { add("ir.elem_bounds", where, std::move(msg)); });
+    // Phase 4.7 review: the same rule for a scalar / vector access whose index the function compares with the region's extent
+    (void)check_scalar_guards(ir, [&](const std::string& where, std::string msg) { add("ir.elem_bounds", where, std::move(msg)); });
     if (auto pool = build_const_pool(ir)) {  // Phase S2
         res.contract.const_pool = std::move(*pool);
     } else {

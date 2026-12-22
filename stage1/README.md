@@ -321,6 +321,11 @@ certifier, the register allocator and the cost model see nothing new, and the re
   Phase 4.7B: a guard is a witness, too. `wit_guard` adds one for the value of `%i` behind `wave.cond(%c)` and in the block of
   `wave.if (%c)`, `%c = cmp.lt(%i, L)` with a constant `L` (bits 48 on: the IR node, the slot is 65535). `value_bound` takes the least of
   those, of the type's width, of a constant, of `bit.and(%x, m)` with a literal `m`, and follows up to 8 `select.scalar(cmp.lt(%i, L), %i, %f)`.
+  Phase 4.7 (QA): the same rule holds for the dynamic index of `load.scalar` / `store.scalar` on a parameter `region<T, N>` /
+  `region_mut<T, N>` with a literal `N` (`guard_index`): an index (or one of up to 8 `iadd(%x, c)` it is made from) that some
+  `cmp.*` compares with `N` is refused unless a witness proves it below `N` less its addend, so `cmp.ge`/`gt`/`le`/`ne`, signed
+  or swapped compares, `%i + 1` and uses behind the guarded block do not pass. Stage 0's `verify_ir` refuses the same
+  accesses (`ir.elem_bounds`, `check_scalar_guards`), also for `load.vec` / `store.vec`.
 * `@type enum` (`enum_line`): `tag_type u8|u16|u32`, `variant Name[(f:T, ...)] @tag(n)` with scalar fields laid out one after the
   other with natural alignment, and `layout tag_offset=.. payload_offset=.. size=.. align=..` (Stage 0's rules: tags unique and
   in range, tag aligned and in front of the payload, every payload inside the size, `align` a power of two up to 64 and at least

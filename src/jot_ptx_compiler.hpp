@@ -1697,8 +1697,10 @@ private:
 }  // namespace ptxc
 
 // Compiles a unit to PTX and certifies it with the independent JOT-PTX-CERT/1 TCB. Fails closed: a TCB rejection is an
-// error carrying every diagnostic, and no PTX is returned.
-inline std::expected<PtxBuildResult, std::string> compile_ptx_unit(const UnitIR& ir, const PtxBuildOptions& opt = {}) {
+// error carrying every diagnostic, and no PTX is returned; `rejected` (optional) receives the structured diagnostics of
+// that refused certificate.
+inline std::expected<PtxBuildResult, std::string> compile_ptx_unit(const UnitIR& ir, const PtxBuildOptions& opt = {},
+                                                                   std::vector<Diagnostic>* rejected = nullptr) {
     PtxBuildResult R;
     try {
         R = ptxc::Emitter(ir, opt).run();
@@ -1713,6 +1715,7 @@ inline std::expected<PtxBuildResult, std::string> compile_ptx_unit(const UnitIR&
     if (!R.cert.verified) {
         std::string why = std::format("{} REJECTED the emitted PTX:", kPtxCertSchema);
         for (const Diagnostic& d : R.cert.diagnostics) why += std::format(" [{} {}: {}]", d.code, d.where, d.message);
+        if (rejected != nullptr) *rejected = R.cert.diagnostics;
         return std::unexpected(why);
     }
     return R;

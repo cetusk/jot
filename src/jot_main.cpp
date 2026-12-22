@@ -670,6 +670,32 @@ SourceLine access_statement(const std::vector<const Directive*>& where, const st
     return r;
 }
 
+// Phase 4.7 review: a finding about a declared budget names no statement of the body (`where` is "entry" or the clause), so it
+// takes the line that declares the budget: proof.wcet_cycles(N) for a WCET bound that the machine code exceeds (x86-64, AArch64,
+// PTX), gpu.max_regs(R) for PTX that declares more registers.
+SourceLine contract_statement(const UnitIR& ir, const Diagnostic& d) {
+    SourceLine r;
+    std::string_view head;
+    if (d.code == "wcet.budget_exceeded") head = "req proof.wcet_cycles(";
+    else if (d.code == "gpu.hazard_reg_limit") head = "gpu.max_regs(";
+    if (head.empty()) return r;
+    for (const Directive& D : ir.directives) {
+        const auto walk = [&](const auto& self, const std::vector<Stmt>& body) -> void {
+            for (const Stmt& st : body) {
+                if (r.line != 0) return;
+                if (st.line != 0 && (st.head.starts_with(head) || st.head.starts_with(head.substr(head.find(' ') + 1)))) {
+                    r = {&D, st.line};
+                    return;
+                }
+                self(self, st.body);
+            }
+        };
+        walk(walk, D.body);
+        if (r.line != 0) break;
+    }
+    return r;
+}
+
 // The source location of a finding: the statement its text quotes, else its directive. file "" is the entry.
 struct DiagLocation {
     std::string file;
@@ -682,6 +708,7 @@ DiagLocation locate_diagnostic(const UnitIR& ir, const Diagnostic& d) {
     const Directive* scope = diagnostic_scope(ir, d.where, d.message);
     SourceLine st = quoted_statement(search_order(ir, scope), hay);
     if (st.line == 0) st = access_statement(search_order(ir, scope), hay);
+    if (st.line == 0) st = contract_statement(ir, d);
     r.line = st.line;
     r.file = st.in != nullptr ? st.in->file : std::string{};
     const Directive* in = st.in != nullptr ? st.in : scope;
@@ -1504,16 +1531,32 @@ std::string ptx_cert_line(const PtxCertificate& c) {
                        c.inst_count, c.shared_bytes, c.reg_count, c.worst_bank_conflict_way, c.barrier_uniform ? "PASS" : "FAIL", to_hex(c.cert_digest));
 }
 
+// Phase 4.7 review: the findings of a pipeline that stopped before its certificate (run_pipeline's error): the verify_ir
+// diagnostics of the unit (an ir.elem_bounds finding also stops the lowering), then the lowering error itself as `compile`.
+std::vector<Diagnostic> pipeline_failure_diagnostics(const UnitIR& ir, const std::string& error) {
+    std::vector<Diagnostic> out = verify_ir(ir).diagnostics;
+    if (constexpr std::string_view kEncoder = "encoder: "; error.starts_with(kEncoder)) {
+        out.push_back(Diagnostic{"compile", "encoder", error.substr(kEncoder.size())});
+    }
+    return out;
+}
+
 int cmd_verify_ptx(const std::filesystem::path& path, bool json, bool explicit_arch) {
-    auto reject = [&](const std::string& why) {
+    auto reject = [&](const std::string& why, const std::vector<Diagnostic>& diags = {}) {
         if (json) {
             jot_io::println("{}", JObj()
                                       .add("schema", jstr("jot.verify.ptx/1"))
                                       .add("file", jstr(path.string()))
                                       .add("verdict", jstr("REJECTED"))
                                       .add("error", jstr(why))
+                                      .add("diagnostics", diagnostics_json(diags))  // Phase 4.7 review: + {file, line, fn, pc}
                                       .str());
         } else {
+            for (const Diagnostic& d0 : diags) {
+                const Diagnostic d = attributed(d0);
+                jot_io::println("  [diag]        {} {}: {}", d.code, d.where, d.message);
+                if (const std::string at = diag_location_text(d); !at.empty()) jot_io::println("                at {}", at);
+            }
             jot_io::println("  REJECTED: {}", why);
             jot_io::println("");
             jot_io::println("RESULT: REJECTED  ({})", path.string());
@@ -1528,9 +1571,10 @@ int cmd_verify_ptx(const std::filesystem::path& path, bool json, bool explicit_a
         for (const auto& st : F->steps) jot_io::println("  {}", st);
     }
     const auto t0 = std::chrono::steady_clock::now();
-    auto b = compile_ptx_unit(F->ir);
+    std::vector<Diagnostic> refused;  // the findings of a certificate JOT-PTX-CERT/1 refused
+    auto b = compile_ptx_unit(F->ir, {}, &refused);
     const double compile_us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
-    if (!b) return reject(b.error());
+    if (!b) return reject(b.error(), refused);
     const PtxCertificate& c = b->cert;
     // the independent TCB, re-run on the exact bytes under the contract re-derived from the IR
     const PtxCertificate again = verify_ptx_kernel(F->ir, b->ptx);
@@ -1720,12 +1764,14 @@ int cmd_verify(const std::filesystem::path& path, bool json, const CacheOptions&
     if (json) {
         auto P = run_pipeline(path);
         if (!P) {
-            jot_io::println("{}", JObj()
-                                   .add("schema", jstr("jot.verify/1"))
-                                   .add("file", jstr(path.string()))
-                                   .add("verdict", jstr("REJECTED"))
-                                   .add("error", jstr(P.error()))
-                                   .str());
+            JObj o;
+            o.add("schema", jstr("jot.verify/1")).add("file", jstr(path.string())).add("verdict", jstr("REJECTED")).add("error", jstr(P.error()));
+            // Phase 4.7 review: a unit that stops before a certificate still gets structured {file, line, fn, pc} diagnostics
+            if (auto ir = load_jots_with_imports(path)) {
+                const DiagAttribution attr(*ir, path);
+                o.add("diagnostics", diagnostics_json(pipeline_failure_diagnostics(*ir, P.error())));
+            }
+            jot_io::println("{}", o.str());
             return 2;
         }
         const HybridRun H = run_hybrid(*P, copt);
@@ -3691,7 +3737,7 @@ int cmd_build(const std::vector<std::string>& args, bool json, const CacheOption
         if (!P) return fail("--emit-map: the .jotmap table is built from the x86-64 provenance map (--arch x86_64)");
         std::vector<FunctionSpan> spans = P->fn_spans;
         if (spans.empty()) spans.push_back(FunctionSpan{P->kernel.unit_name, 0, uint32_t(P->kernel.code.size())});
-        const aot::JotMap m = aot::jotmap_from(P->kernel.unit_name, P->cert.sha256_code, P->kernel.provenance, P->kernel.src_files, spans);
+        const aot::JotMap m = aot::jotmap_from(P->kernel.unit_name, P->cert.sha256_code, P->kernel.provenance, P->kernel.src_files, spans, file);
         const std::vector<uint8_t> img = aot::encode_jotmap(m);
         map_path = out + ".jotmap";
         map_rows = m.rows.size();
@@ -4258,7 +4304,7 @@ int cmd_run(const std::vector<std::string>& args_in, bool json, const CacheOptio
     // ---- 7: supervised execution (Phase 4.7C: under the fault-attribution guard) ------------------------------------
     std::vector<FunctionSpan> fspans = P->fn_spans;
     if (fspans.empty()) fspans.push_back(FunctionSpan{P->kernel.unit_name, 0, uint32_t(P->kernel.code.size())});
-    const aot::JotMap fmap = aot::jotmap_from(P->kernel.unit_name, P->cert.sha256_code, P->kernel.provenance, P->kernel.src_files, fspans);
+    const aot::JotMap fmap = aot::jotmap_from(P->kernel.unit_name, P->cert.sha256_code, P->kernel.provenance, P->kernel.src_files, fspans, file);
     std::optional<run_fault::Guard> fault_guard;
     fault_guard.emplace(u->address(), u->size(), fmap);
     auto r = ffi_call_wave_supervised(*u, c, gargs, pol, wc);

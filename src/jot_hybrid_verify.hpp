@@ -12160,10 +12160,12 @@ private:
         }
         auto data = [](const CapBuf& x) { return x.bytes->data() + x.off; };
         auto text = [&](size_t k, uint64_t n) { return std::string(reinterpret_cast<const char*>(data(b[k])), size_t(n)); };
-        auto path_of = [&](size_t k, uint64_t n, std::string& out) {
-            if (n == 0 || n > 4096) return false;
+        // nullptr: `out` is a path the sandbox admits; else the failure code (the host's path_arg: a length outside 1..4096 is
+        // cap.bad_path, a refused path cap.sandbox_denied)
+        auto path_of = [&](size_t k, uint64_t n, std::string& out) -> const char* {
+            if (n == 0 || n > 4096) return "cap.bad_path";
             out = text(k, n);
-            return path_denied(out).empty();
+            return path_denied(out).empty() ? nullptr : "cap.sandbox_denied";
         };
         auto live = [](auto& table, uint64_t h) {
             const uint64_t slot = cap_handle_slot(h);
@@ -12213,7 +12215,7 @@ private:
                 if ((fl & ~uint64_t(31)) != 0 || (fl & 3) == 0 || ((fl & 28) != 0 && (fl & 2) == 0)) return fail("cap.bad_flags");
                 if (((fl & 1) && !(granted_ & kCapFsRead)) || ((fl & 30) && !(granted_ & kCapFsWrite))) return fail("cap.permission_denied");
                 std::string path;
-                if (!path_of(0, w[1], path)) return fail("cap.sandbox_denied");
+                if (const char* e = path_of(0, w[1], path)) return fail(e);
                 auto f = model_file(path);
                 if (!f && !(fl & 4)) return fail("cap.io_error");
                 size_t slot = 64;
@@ -12273,7 +12275,7 @@ private:
             case kOpFsStat: {
                 if (!in_bounds(b[0], w[1], false) || !in_bounds(b[2], 32, true)) return fail("cap.buffer_bounds");
                 std::string path;
-                if (!path_of(0, w[1], path)) return fail("cap.sandbox_denied");
+                if (const char* e = path_of(0, w[1], path)) return fail(e);
                 const auto f = written_.count(path) ? std::optional(written_[path]) : model_file(path);
                 if (!f) return fail("cap.io_error");
                 const uint64_t meta[4] = {f->size(), 0, 1'700'000'000'000'000'000ull, 0644};
@@ -12284,7 +12286,7 @@ private:
             case kOpFsRemove: {
                 if (!in_bounds(b[0], w[1], false)) return fail("cap.buffer_bounds");
                 std::string path;
-                if (!path_of(0, w[1], path)) return fail("cap.sandbox_denied");
+                if (const char* e = path_of(0, w[1], path)) return fail(e);
                 if (op == kOpFsMkdir) return 0;
                 if (!written_.count(path) && !model_file(path)) return fail("cap.io_error");
                 written_.erase(path);
@@ -12294,7 +12296,7 @@ private:
             case kOpFsReaddir: {
                 if (!in_bounds(b[0], w[1], false) || !in_bounds(b[2], w[3], true)) return fail("cap.buffer_bounds");
                 std::string path;
-                if (!path_of(0, w[1], path)) return fail("cap.sandbox_denied");
+                if (const char* e = path_of(0, w[1], path)) return fail(e);
                 return 0;  // the model directories are empty
             }
             case kOpArenaCreate: {
@@ -12504,7 +12506,8 @@ private:
             case kOpFsRename: {
                 std::string from, to;
                 if (!in_bounds(b[0], w[1], false) || !in_bounds(b[2], w[3], false)) return fail("cap.buffer_bounds");
-                if (!path_of(0, w[1], from) || !path_of(2, w[3], to)) return fail("cap.sandbox_denied");
+                if (const char* e = path_of(0, w[1], from)) return fail(e);
+                if (const char* e = path_of(2, w[3], to)) return fail(e);
                 auto f = written_.count(from) ? std::optional(written_[from]) : model_file(from);
                 if (!f) return fail("cap.io_error");
                 if (from == to) return 0;
@@ -12590,8 +12593,10 @@ private:
         };
         const uint32_t need = required_cap_bit(op);
         if (op < kCapOpMin || op > max_op_ || need == kCapNone || (need & granted_) == 0) return fail("cap.permission_denied");
-        if (io_ops >= max_ops) return fail("cap.quota_exceeded");
-        ++io_ops;
+        if (op != kOpLastError) {  // Phase 4.7 review: as the host, cap.last_error() is neither refused by nor charged to the quota
+            if (io_ops >= max_ops) return fail("cap.quota_exceeded");
+            ++io_ops;
+        }
         switch (op) {
             case kOpClockNs:
                 clock_ += clock_step_;

@@ -1834,7 +1834,7 @@ inline constexpr uint32_t cap_err_kind_of(std::string_view code, uint32_t os_err
     if (code == "watchdog_tripped") return kErrWatchdogTripped;
     if (code == "ffi_denied" || code == "ffi_alias" || code == "ffi_align" || code == "reentrant") return kErrFfiDenied;
     if (code == "bad_flags" || code == "bad_seek" || code == "bad_whence" || code == "args_index" || code == "alloc_args" ||
-        code == "poll_count" || code == "bad_host") {
+        code == "poll_count" || code == "bad_host" || code == "bad_path") {
         return kErrInvalidArg;
     }
     if (code == "timeout") return kErrTimeout;

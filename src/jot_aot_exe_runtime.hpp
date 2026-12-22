@@ -960,13 +960,21 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
     a.bt(M{r11, int32_t(offsetof(ExeConst, allowed_ops))}, rax);
     a.jcc(CC::AE, fail);
 
-    // 3. operation quota
+    // 3. operation quota. Phase 4.7 review: cap.last_error() (extended images) is neither refused by nor charged to max_io_ops,
+    //    so a unit that ran into the quota can still read QuotaExceeded
     stage(kErrQuotaExceeded);
+    const Asm::Label quota_done = a.label();
+    const bool exempt = ext && ((cfg.ext_ops >> kOpLastError) & 1u) != 0;
+    if (exempt) {
+        a.alu(Alu::Cmp, rbp, int32_t(kOpLastError));
+        a.jcc(CC::E, quota_done);
+    }
     a.load(rax, st(offsetof(CapRuntimeState, io_ops)));
     a.alu(Alu::Cmp, rax, M{r11, int32_t(offsetof(ExeConst, max_io_ops))});
     a.jcc(CC::AE, fail);
     a.inc(rax);
     a.store(st(offsetof(CapRuntimeState, io_ops)), rax);
+    if (exempt) a.bind(quota_done);
     stage(kErrIoError);  // from here on a failure is the operation's own: the OS error decides its kind, unless a check says otherwise
     if (ext && win) a.clear_teb_last_error();
 
@@ -1117,13 +1125,13 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
         a.bind(done);
     };
     // path_buf = the file system path (r12, r13), a legal name; with --sandbox on Linux also rbp = its open parent directory
-    // and r12 = its last component there (drop_parent releases rbp)
+    // and r12 = its last component there (drop_parent releases rbp). Phase 4.7 review: a reserved device name is refused on every
+    // OS (check_name), as the host's SandboxFs does, so a Linux image cannot create or rename onto NUL, COM1, ...
     const auto fs_path = [&] {
         a.call(take_path);
-        if (win) {
-            need_name = true;
-            a.call(check_name);
-        } else if (sandbox) {
+        need_name = true;
+        a.call(check_name);
+        if (!win && sandbox) {
             need_walk = true;
             a.call(walk_parent);
         }
@@ -2350,23 +2358,23 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
             const Asm::Label ok = a.label();
             a.bind(xh[kOpArenaCreate]);
             a.test(r12, r12);
-            a.jcc(CC::E, fail);
+            a.jcc(CC::E, fail_as(kErrInvalidArg));  // Phase 4.7 review: the kinds of the host (cap.alloc_args, cap.quota_exceeded)
             a.alu(Alu::Cmp, r12, r13);
-            a.jcc(CC::A, fail);
+            a.jcc(CC::A, fail_as(kErrInvalidArg));
             a.imm(rax, uint64_t(1) << 32);
             a.alu(Alu::Cmp, r13, rax);
-            a.jcc(CC::A, fail);
+            a.jcc(CC::A, fail_as(kErrInvalidArg));
             page_up(rsi, r12);
             a.store(M{rsp, kL5}, rsi);  // commit
             a.lea(rcx, Sym::Ro, cfg.ro_alloc);
             a.load(rcx, M{rcx, 0});  // ExeConstExt::max_alloc_bytes
             a.alu(Alu::Cmp, rsi, rcx);
-            a.jcc(CC::A, fail);
+            a.jcc(CC::A, fail_as(kErrQuotaExceeded));
             a.alu(Alu::Sub, rcx, rsi);
             a.load(rdx, ex(offsetof(ExtState, alloc_bytes)));
             a.alu(Alu::Cmp, rdx, rcx);
-            a.jcc(CC::A, fail);
-            free_slot(offsetof(ExtState, arenas), 5, 0, fail);
+            a.jcc(CC::A, fail_as(kErrQuotaExceeded));
+            free_slot(offsetof(ExtState, arenas), 5, 0, fail_as(kErrQuotaExceeded));
             a.store(M{rsp, kL2}, rdi);
             a.store(M{rsp, kL3}, rsi);
             page_up(rax, r13);
@@ -2435,7 +2443,7 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
             a.jcc(CC::BE, leave);  // rax = the current size
             a.load(rcx, M{rdi, 16});
             a.alu(Alu::Cmp, r13, rcx);
-            a.jcc(CC::A, fail);
+            a.jcc(CC::A, fail_as(kErrInvalidArg));
             page_up(rsi, r13);
             page_up(rax, rax);          // committed so far
             a.alu(Alu::Sub, rsi, rax);  // more pages, in bytes
@@ -2443,11 +2451,11 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
             a.lea(rcx, Sym::Ro, cfg.ro_alloc);
             a.load(rcx, M{rcx, 0});  // ExeConstExt::max_alloc_bytes
             a.alu(Alu::Cmp, rsi, rcx);
-            a.jcc(CC::A, fail);
+            a.jcc(CC::A, fail_as(kErrQuotaExceeded));
             a.alu(Alu::Sub, rcx, rsi);
             a.load(rdx, ex(offsetof(ExtState, alloc_bytes)));
             a.alu(Alu::Cmp, rdx, rcx);
-            a.jcc(CC::A, fail);
+            a.jcc(CC::A, fail_as(kErrQuotaExceeded));
             a.store(M{rsp, kL2}, rdi);
             a.store(M{rsp, kL3}, rsi);
             if (win) {
@@ -4096,7 +4104,7 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
             a.bind(xh[kOpNetPoll]);
             a.mov(rcx, r13);
             a.shr(rcx, 60);
-            a.jcc(CC::NE, fail);
+            a.jcc(CC::NE, fail_as(kErrBufferBounds));  // Phase 4.7 review: the kinds of the host's net_poll
             a.mov(rcx, r13);
             a.shl(rcx, 4);
             check_buffer(r12, rcx, false);
@@ -4104,7 +4112,7 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
             a.shl(rcx, 3);
             check_buffer(r14, rcx, true);
             a.alu(Alu::Cmp, r13, int32_t(kNetPollMax));
-            a.jcc(CC::A, fail);
+            a.jcc(CC::A, fail_as(kErrInvalidArg));
             a.imm(rax, 0);
             a.test(r13, r13);
             a.jcc(CC::E, leave);
@@ -4116,11 +4124,11 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
                 a.load(rsi, M{r12, 8, r8, 1});
                 a.load(rax, M{r12, 0, r8, 1});
                 a.test_imm(rsi, ~3);
-                a.jcc(CC::NE, fail);
+                a.jcc(CC::NE, fail_as(kErrInvalidArg));
                 slot_of(rax, offsetof(ExtState, socks), 4);
                 a.load(rax, M{rdi, 8});
                 a.test(rax, rax);
-                a.jcc(CC::E, fail);
+                a.jcc(CC::E, fail_as(kErrBadHandle));  // a closed (or never opened) socket
                 a.load(rdx, M{rdi, 0});
                 a.mov(rcx, rsi);
                 a.alu(Alu::And, rcx, 2);
@@ -4733,7 +4741,7 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
             const Asm::Label raw = a.label(), none = a.label(), saved = a.label(), no_out = a.label();
             a.bind(xh[kOpTtyMode]);
             a.alu(Alu::Cmp, r12, 1);
-            a.jcc(CC::A, fail);
+            a.jcc(CC::A, fail_as(kErrInvalidArg));  // Phase 4.7 review: a mode outside {0, 1} (host: cap.bad_flags)
             a.jcc(CC::E, raw);
             emit_tty_restore(a, os, L.ext_at);
             a.jmp(leave);

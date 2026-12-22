@@ -764,11 +764,15 @@ inline uint64_t dispatch_live(uint32_t op_id, abi::KernelCtx* ctx, uint64_t call
         return fail(c, "cap.permission_denied");
     }
     // ---- 3. operation quota --------------------------------------------------------------------
-    if (c.telemetry.io_ops >= P.max_io_ops) {
-        if (c.watchdog) c.watchdog->trip_quota();
-        return fail(c, "cap.quota_exceeded");
+    // Phase 4.7 review: cap.last_error() only reads the word of the previous operation; it is neither refused by nor charged to
+    // max_io_ops, so a unit that ran into the quota can still learn that it did (QuotaExceeded)
+    if (op_id != kOpLastError) {
+        if (c.telemetry.io_ops >= P.max_io_ops) {
+            if (c.watchdog) c.watchdog->trip_quota();
+            return fail(c, "cap.quota_exceeded");
+        }
+        ++c.telemetry.io_ops;
     }
-    ++c.telemetry.io_ops;
     const uint64_t a0 = ctx->cap_args[0], a1 = ctx->cap_args[1], a2 = ctx->cap_args[2], a3 = ctx->cap_args[3];
     if (op_id >= kCapOpExtMin) {  // Phase 4.4: cap_args[4..5] live at ctx + 360 / 368 (the unit has the 384-byte context)
         std::array<uint64_t, abi::kCapArgsMax> w{a0, a1, a2, a3, 0, 0};
@@ -999,10 +1003,11 @@ inline uint64_t dispatch44(CapContext& c, uint32_t op_id, const std::array<uint6
             if (!c.res) c.res = std::make_unique<CapResources>();
             return *c.res;
         };
-        // a sandboxed path (1..4096 bytes, inside one region)
+        // a sandboxed path (1..4096 bytes, inside one region); a length outside 1..4096 is an invalid argument (Phase 4.7
+        // review: InvalidArg, as in the standalone runtime), not a path the sandbox judged
         auto path_arg = [&](uint64_t p, uint64_t n) -> std::expected<SandboxFs, const char*> {
             if (!in_bounds(c, p, n, false)) return std::unexpected("cap.buffer_bounds");
-            if (n == 0 || n > 4096) return std::unexpected("cap.sandbox_denied");
+            if (n == 0 || n > 4096) return std::unexpected("cap.bad_path");
             return SandboxFs(P.fs_sandbox_root, std::string_view(reinterpret_cast<const char*>(ptr(p)), size_t(n)));
         };
         // the live table entry a handle names: its slot is in use and its generation is the slot's current one
