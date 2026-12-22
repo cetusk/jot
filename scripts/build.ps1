@@ -65,18 +65,22 @@ $CommonFlags = @('/nologo', '/std:c++latest', '/O2', '/Oi', '/arch:AVX2', '/EHsc
                  '/permissive-', '/utf-8', '/Zc:__cplusplus', '/bigobj', "/Fo$Obj\", "/I$(Join-Path $Root 'src')")
 $LinkFlags   = @('/link', '/INCREMENTAL:NO', '/DEBUG:NONE', '/NOLOGO')
 
-function Invoke-Build([string]$Source, [string]$Exe) {
-    Write-Host "[build] $Source -> $Exe"
-    & $Cl @CommonFlags $Source "/Fe$Exe" @LinkFlags
-    if ($LASTEXITCODE -ne 0) { throw "cl.exe failed for $Source (exit $LASTEXITCODE)" }
+# One or more translation units -> one executable (several sources compile in parallel: /MP).
+function Invoke-Build([string[]]$Sources, [string]$Exe) {
+    Write-Host "[build] $($Sources -join ' + ') -> $Exe"
+    $Flags = $CommonFlags
+    if ($Sources.Count -gt 1) { $Flags = $CommonFlags + @("/MP$($Sources.Count)") }
+    & $Cl @Flags @Sources "/Fe$Exe" @LinkFlags
+    if ($LASTEXITCODE -ne 0) { throw "cl.exe failed for $($Sources -join ', ') (exit $LASTEXITCODE)" }
 }
 
 try {
     Push-Location $Root
-    Invoke-Build (Join-Path $Root 'src\jot_main.cpp') (Join-Path $Bin 'jot.exe')
+    # Phase 4.7.5B: the CLI is two translation units (jot bench and its C++ baselines in jot_bench.cpp)
+    Invoke-Build @((Join-Path $Root 'src\jot_main.cpp'), (Join-Path $Root 'src\jot_bench.cpp')) (Join-Path $Bin 'jot.exe')
     $Tests = Join-Path $Root 'tests\jot_adversarial_tests.cpp'
     if (Test-Path $Tests) {
-        Invoke-Build $Tests (Join-Path $Bin 'jot_tests.exe')
+        Invoke-Build @($Tests) (Join-Path $Bin 'jot_tests.exe')
     } else {
         Write-Host '[build] tests\jot_adversarial_tests.cpp not present: skipping bin\jot_tests.exe'
     }

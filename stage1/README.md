@@ -104,7 +104,7 @@ The tests pin these nine files and their order, so the back end shares a file wi
 
 ## Passes
 
-The entry runs at most 1,024 segments; a segment reads (the rest of) one file line by line. `Work[1]` is the pass:
+The entry runs at most 4096 segments; a segment reads (the rest of) one file line by line. `Work[1]` is the pass:
 
 0. Lex `KEYWORDS`: the keyword with ordinal *k* gets the global value *k*, which indexes every `OP_*` table.
 1. Follow `@import` (a segment stops at an import and resumes after it). `ORDER` is the depth-first post-order.
@@ -178,11 +178,11 @@ virtual register, loop depth, the number of bits the value can need, and its blo
    for each of the five innermost loop levels of the function, `heat`: the loop that matters in `gemm_f32` is at depth 6), copies are coalesced from the inside out (`cg_merge`), and the values are colored in
    order. A value that finds no free register takes one from cheaper values or lives in the frame. `cg_color` tries two orders
    of cheapness, the weight and the weight per conflicting value, and keeps the better result; `r10` holds values too, unless
-   a value in the frame needs it as the second scratch register (`hand_free`; `hand` stops the compiler with error 8 should
+   a value in the frame needs it as the second scratch register (`hand_free`; `hand` stops the compiler with error 7 should
    the two ever disagree). `ymm5` is the same in the other class: `x_free` looks for an instruction that needs two values from
    the frame in registers, such as `vmaskmovps` with mask and data there. Eight-byte slots hold the scalars of this class and four of them in a row a vector; the
    constant 0.0 and the lanes of `iota` never get a slot: without a register they are made again, or read from the constant pool, at each use (`x_again`). Without one, 15 registers `ymm0`–`ymm3` and `ymm5`–`ymm15`
-   hold values, otherwise 14; `x_rd` is the check that stops with error 8. A call clobbers what its callee really uses. Both register classes go
+   hold values, otherwise 14; `x_rd` is the check that stops with error 7. A call clobbers what its callee really uses. Both register classes go
    through the same walk; only values of one class interfere.
 5. The encoder runs twice, first to measure the distances of the jumps, then to use the short forms. Multiplications by 3, 5
    or 9 times a power of two are `lea` and `shl`, and a test of a value against 0 is left out when the instruction in front
@@ -345,7 +345,8 @@ certifier, the register allocator and the cost model see nothing new, and the re
   For the IR root every `\xHH` is written as Stage 0's canonical text does (`put_canon`, `canon_x`): a short escape, the
   printable byte itself, or `\x` with lowercase digits, so `\xFf` and `\xff` give the same root.
 * `field name:array<T,K>` is one word: blanks between its six tokens are error 4, as in Stage 0.
-* `@fn` has up to 12 parameters and an entry of a `dll` / `elf-so` up to 12 (an executable keeps 7). Beyond the registers they are
+* `@fn` has up to 12 parameters and an entry of a `dll` / `elf-so` up to 12; an executable's entry too (Phase 4.5B: beyond seven it gets
+  the extended runtime, see error 5 below). Beyond the registers they are
   passed on the stack, at `rsp + 32` and up (Win64) or `rsp + 0` and up (System V) of the caller (`e_xarg`, `e_params`).
 * Phase 4.4.5B: an `@fn` takes `v<8,f32>`, `v<4,f64>`, `v<8,u32>`, `v<4,u64>`, `v<8,i32>`, `v<4,i64>`, `mask<8>` and `mask<4>`
   parameters (`fold_types` runs on its header line): `ymm0`–`ymm3` by position, and behind the fourth 32 bytes at a multiple of
@@ -375,7 +376,7 @@ certifier, the register allocator and the cost model see nothing new, and the re
 * Lowering is the same `mov rdx, r12; mov ecx, op; call __jot_cap_gate` as for 1–8, with arguments 0–3 at `KernelCtx + 80..104`.
   Arguments 4 and 5 (`net_udp_send_to`, `net_udp_recv_from`, `ffi_call`, `parallel_for`) go to `KernelCtxExt + 360 / 368`, stored
   right in front of the gate (control node 45, `e_xarg`).
-* A unit that uses any operation 9–53 gets the extended runtime. Pass 2 marks those operations in `EXTW`; it scans the `@wave` and
+* A unit that uses any operation 9–54 gets the extended runtime. Pass 2 marks those operations in `EXTW`; it scans the `@wave` and
   `@fn` lines itself, because `begin_text` runs before pass 3. The extended runtime is `START_EXT_*` and `DISPATCH_EXT_*`:
   * the 384-byte `KernelCtxExt`, with `CapRuntimeState` and `ExtState` behind it;
   * on Windows, a `.data` of 242,496 bytes, and the 30 imports of `PE_IMPORTS_EXT`
@@ -409,7 +410,7 @@ certifier, the register allocator and the cost model see nothing new, and the re
 
 ### Phase 4.7B: tables as regions, shorter regions, loop bounds
 
-* An `@const` table is an operand wherever a `region<u8, M>` is only read: operand rule 31 (the buffers of `cap.*` operations 1–53 that
+* An `@const` table is an operand wherever a `region<u8, M>` is only read: operand rule 31 (the buffers of `cap.*` operations 1–54 that
   the host reads), 28 (`In` of `cap.parallel_for`) and an `@fn` parameter of type 130 (`region<u8>`). The value is the node `TLOAD | TADDR`, a
   `lea d, [rip + pool + offset]`. The rules 8, 29 and 30 and every `region_mut` parameter refuse it with error 5. Word 37 of the
   read-only block is the size of the pool: the dispatchers accept a buffer in `.rodata` only inside it and only when the
@@ -517,7 +518,7 @@ refuses every other one with error 6.
 | 88640, 88704 | `ENM` of the 64 `@type`s; `WIT`: the `proof.bounds` witnesses and guards in scope (number, then up to 128) |
 | 3420–3425 | Phase 4.4 / 4.6B image layout: size of `.data` / `.bss`, size of the import directory, RVA of the base relocations, size of the IAT, RVA of the IAT (`elf-exe`: offset of the dynamic section), size of `.data` in file units |
 | 61465 | Certifier: bit 0 the function writes `r12` with something other than its context register, bit 1 it calls |
-| 120799, 120800, 120832 | Phase 4.4: `EXTW` the operations 9–53 the unit uses (bit per recipe); `PSC` the region operands of the operation being read (index, then type at + 8); `PARW` the number of workers, then 3 words each: function, `In` bytes, `Out` bytes |
+| 120799, 120800, 120832 | Phase 4.4: `EXTW` the operations 9–54 the unit uses (bit per recipe); `PSC` the region operands of the operation being read (index, then type at + 8); `PARW` the number of workers, then 3 words each: function, `In` bytes, `Out` bytes |
 | 121088, 121121 | `GAT`: one bit per function that reaches the gate (itself or through its callees); offset of `kParallelTable` in `.rodata` |
 | 121122, 121124, 121125, 121128 | Phase 4.6R, `cap.*` buffers in `local.buf` areas: `LUS` the unit has a `local.buf`, `LXB` a constant length is too long, `LWN` the stack window, `LBB` bytes of the `local.buf`s of the current function (4) |
 | 121132 | Phase 4.7A: `QTA`, words 1–3: the quotas of the command line in operations / bytes, 0 not given, `2^64 - 1` unlimited |
@@ -531,9 +532,10 @@ refuses every other one with error 6.
 where they are not zero (`wipe`), and a symbol is looked for by 16 probes in a row in the first 1024 places, 16 in the next 1024, 16 in
 2048 more, then from a place in the last 4096 on through the whole table (`sym_find`, Phase 4.4.5B: before it hashed into levels of
 512, 512, 1024, 2048 and 4096 places once each, which spread a kernel's symbols over 14 pages of each of the three tables), so a few
-hundred symbols share a few pages. On Linux a kernel takes about 0.6–0.65 MiB of resident memory (peak RSS at most
-672 KiB for `kernels/`, `fft_radix4_f32`; 764 KiB before Phase 4.4.5B), a Phase 4.4 application about 0.75 MiB, a module of 2,047 small
-functions 1.1 MiB and the compiler compiling itself 1.5 MiB (1,528 KiB). The image of `jotc` is resident whole, read-only data included. The words of Phase 4.4 that every unit writes therefore lie in pages
+hundred symbols share a few pages. On Linux a kernel takes about 0.6 MiB of resident memory (Phase 4.7.5: peak RSS 612–616 KiB for
+`kernels/fft_radix4_f32`, budget 768 KiB; 672 KiB after Phase 4.4.5B, 764 KiB before), a Phase 4.4 application about 0.75 MiB, a module of 2,047 small
+functions 1.1 MiB and the compiler compiling itself 1.6 MiB (Phase 4.7.5: 1,608 KiB, budget 1,800 KiB; the LZ77 extended blobs above keep the
+resident image small). The image of `jotc` is resident whole, read-only data included. The words of Phase 4.4 that every unit writes therefore lie in pages
 other tables use already (61465), and `kParallelTable` and the extended blobs cost nothing more than their bytes.
 
 **2,047 functions.** The rows of the functions take 16,384 words and are the only table that grows with the number of functions
@@ -592,8 +594,8 @@ core_check=pass
 
 `DISPATCH_WIN` / `DISPATCH_LINUX` are the bytes Stage 0 assembles for a unit granted every capability
 (`aot::exe::emit_dispatch` in `src/jot_aot_exe_runtime.hpp`); `jot bench` (`phase_s3`) fails if they differ. The same holds for
-`DISPATCH_EXT_WIN` / `DISPATCH_EXT_LINUX` in `emit_exe.jots` (Phase 4.4: `emit_dispatch(.., stage1_ext_config())`, every operation 9–38,
-padded with `int3` to a 64-byte line; Phase 4.4.5B: it refuses at run time every operation 9–38 whose bit is not set in
+`DISPATCH_EXT_WIN` / `DISPATCH_EXT_LINUX` in `emit_exe.jots` (Phase 4.4: `emit_dispatch(.., stage1_ext_config())`, every operation 9–54,
+padded with `int3` to a 64-byte line; Phase 4.4.5B: it refuses at run time every operation 9–54 whose bit is not set in
 `ExeConst::allowed_ops`, which `plan_rodata` sets for an operation 9–54 (Phase 4.7C: 54 `cap.last_error`) one of whose capabilities is
 granted (`allowed_ext_ops`), reads the
 `cap.arena_*` budget from word 3495 of the read-only block (`ExeConfig::ro_alloc`), and closes the socket of a `net_tcp_connect`
@@ -603,6 +605,15 @@ from the same assembler and follow `emit_start`, except that they read what to p
 blob serves every program. They copy the command line, map each region with a guard page behind it (`VirtualAlloc`; on Linux
 `mmap(PROT_NONE)` with a page more on both sides, then `mprotect` of what is between them), fill `KernelCtx`, call the entry and exit
 with its result (126: out of memory).
+
+**Phase 4.7.5A: LZ77 extended blobs.** `START_EXT_*` and `DISPATCH_EXT_*` are not kept raw in `.rodata` but as an LZ77 stream
+that `emit_lz` decodes into the image, with the raw basic blob of the same system (`START_*` / `DISPATCH_*`) as its dictionary: a
+`u64` with the number of token bytes, then tokens — `t < 64`: `t + 1` literal bytes; `64 <= t < 128`: copy `(t & 63) + 3` bytes
+from `d + 1` back in the output, `d` the next byte; `t >= 128`: copy `(t & 127) + 3` bytes, `d` the next two bytes (little-endian),
+`d < 32768` back in the output, else from byte `d - 32768` of the dictionary — padded with zeros to whole words. The image is
+the same bytes as before; `jot bench` (`phase_s3`, `stage1_lz_unpack` in `src/jot_bench.cpp`) decodes the streams and compares
+them with what Stage 0 assembles now, so a runtime change in `src/jot_aot_exe_runtime.hpp` has to be regenerated into
+`emit_exe.jots`. This keeps the resident image (and the peak RSS below) small.
 
 **Phase 4.6B.** What the dispatchers of Stage 0 always check is in the blobs of Stage 1 as well: regular files only
 (`S_ISREG` / `FILE_TYPE_DISK`), `O_CLOEXEC`, no reserved device names and no wildcards on Windows, non-blocking sockets with one deadline
@@ -687,8 +698,8 @@ The bitmaps and the table of functions cover the first 512 KiB of code, and code
 
 **Capabilities** (`cap.gate_verify`; `cert_gate`, `cert_call`). A unit without capabilities has no gate and no call of one. Otherwise the
 24 bytes of `__jot_cap_gate`, its slot still 0, are the first span behind the runtime, where Suite 34 expects it, and not
-the last one as in the code of Stage 0. A call of the gate follows `mov ecx, 1..53` with an operation whose capability
-is granted (`CAP_NEED16`) directly, and no branch reaches the call; an operation 9–53 also has to be one the front end recorded in `EXTW`, so the
+the last one as in the code of Stage 0. A call of the gate follows `mov ecx, 1..54` with an operation whose capability
+is granted (`CAP_NEED16`) directly, and no branch reaches the call; an operation 9–54 also has to be one the front end recorded in `EXTW`, so the
 image has the extended dispatcher. The code puts `r12` into `rdx` in front of it, and the dispatcher refuses any other context. In an executable every direct call follows `mov r10, r12`, and a function that
 calls (the gate or another function) writes `r12` only with its context register: `mov r12, r9` in the entry, `mov r12, r10` in an `@fn`.
 A leaf may use `r12` for values. `cap.parallel_for` (Phase 4.4): every function in `kParallelTable` is a function of the unit,

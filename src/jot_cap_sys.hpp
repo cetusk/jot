@@ -1,12 +1,14 @@
 // jot_cap_sys.hpp -- the host side of the Phase 4.7A capabilities random, tty, the wall clock and cap.net_resolve
 //
-//   random   Windows: BCryptGenRandom (system preferred generator) of bcrypt.dll, else SystemFunction036 (RtlGenRandom) of
-//            advapi32.dll, both loaded from the system directory; Linux: getrandom(2), else /dev/urandom
+//   random   jot::os_random (jot_crypto.hpp): BCryptGenRandom (system preferred generator); Linux: getrandom(2), else /dev/urandom
 //   tty      the console / terminal behind stdin and stdout: raw mode = no line buffering, no echo, no signal keys, VT sequences
 //            in both directions; the mode found by the first switch is restored by cap.tty_mode(0) and by TtyState's destructor
-//   resolve  strict dotted-quad literals, "localhost", else getaddrinfo()
+//   resolve  strict dotted-quad literals, "localhost" / "localhost." in any ASCII case, else getaddrinfo()
 // Included by jot_cap_io.hpp after the system headers.
 #pragma once
+
+#include "jot_cap_fs.hpp"  // filetime_to_unix_ns
+#include "jot_crypto.hpp"  // os_random
 
 #ifndef _WIN32
 #include <netdb.h>
@@ -23,75 +25,26 @@
 #include <cstdio>
 #include <cstring>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
 
 namespace jot::cap_detail {
 
-// ---- cap.random_bytes ----------------------------------------------------------------------------------------------------
-inline bool os_random(uint8_t* to, uint64_t len) noexcept {
-#ifdef _WIN32
-    using GenRandom = LONG(WINAPI*)(void*, PUCHAR, ULONG, ULONG);
-    using RtlGenRandom = BOOLEAN(APIENTRY*)(PVOID, ULONG);
-    struct Source {
-        GenRandom gen = nullptr;
-        RtlGenRandom rtl = nullptr;
-    };
-    static const Source src = [] {
-        const auto find = [](const wchar_t* dll, const char* name) -> void* {
-            const HMODULE m = LoadLibraryExW(dll, nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-            return m == nullptr ? nullptr : reinterpret_cast<void*>(GetProcAddress(m, name));
-        };
-        Source s;
-        s.gen = reinterpret_cast<GenRandom>(find(L"bcrypt.dll", "BCryptGenRandom"));
-        s.rtl = reinterpret_cast<RtlGenRandom>(find(L"advapi32.dll", "SystemFunction036"));
-        return s;
-    }();
-    for (uint64_t done = 0; done < len;) {
-        const ULONG n = ULONG(std::min<uint64_t>(len - done, 1u << 20));
-        constexpr ULONG kSystemPreferred = 2;  // BCRYPT_USE_SYSTEM_PREFERRED_RNG
-        if (!(src.gen != nullptr && src.gen(nullptr, to + done, n, kSystemPreferred) == 0) && !(src.rtl != nullptr && src.rtl(to + done, n))) {
-            return false;
-        }
-        done += n;
-    }
-    return true;
-#else
-    uint64_t done = 0;
-#ifdef SYS_getrandom
-    while (done < len) {
-        const long n = ::syscall(SYS_getrandom, to + done, size_t(std::min<uint64_t>(len - done, 1u << 20)), 0u);
-        if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) break;  // no such system call (or filtered): the device below
-        done += uint64_t(n);
-    }
-#endif
-    if (done == len) return true;
-    const int fd = ::open("/dev/urandom", O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
-    if (fd < 0) return false;
-    while (done < len) {
-        const ssize_t n = ::read(fd, to + done, size_t(std::min<uint64_t>(len - done, 1u << 20)));
-        if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) break;
-        done += uint64_t(n);
-    }
-    ::close(fd);
-    return done == len;
-#endif
-}
+// ---- cap.random_bytes: the toolchain's one CSPRNG (jot_crypto.hpp) ---------------------------------------------------------
+inline bool os_random(uint8_t* to, uint64_t len) noexcept { return jot::os_random(std::span<uint8_t>(to, size_t(len))); }
 
 // ---- cap.clock_wall_ns: nanoseconds since 1970-01-01 UTC --------------------------------------------------------------------
 inline std::optional<uint64_t> wall_ns() noexcept {
 #ifdef _WIN32
     FILETIME ft{};
     GetSystemTimeAsFileTime(&ft);
-    const uint64_t t = (uint64_t(ft.dwHighDateTime) << 32) | ft.dwLowDateTime;
-    constexpr uint64_t kUnixEpoch = 116'444'736'000'000'000ull;  // 1970 in 100 ns ticks since 1601
-    return (t - kUnixEpoch) * 100;
+    return filetime_to_unix_ns(ft);  // Phase 4.7.5B: a clock before 1970 reads 0, never wraps
 #else
     timespec ts{};
     if (::clock_gettime(CLOCK_REALTIME, &ts) != 0) return std::nullopt;
+    if (ts.tv_sec < 0) return 0;  // Phase 4.7.5B: a clock before 1970 reads 0, never wraps
     return uint64_t(ts.tv_sec) * 1'000'000'000u + uint64_t(ts.tv_nsec);
 #endif
 }
@@ -111,10 +64,21 @@ public:
         DWORD mi = 0, mo = 0;
         if (!GetConsoleMode(in, &mi)) return 0;
         const bool has_out = GetConsoleMode(out, &mo) != 0;
-        if (!saved_) in_mode_ = mi, out_mode_ = mo, has_out_ = has_out, saved_ = true;
+        const bool fresh = !saved_;
+        if (fresh) in_mode_ = mi, out_mode_ = mo, has_out_ = has_out, saved_ = true;
         constexpr DWORD kCooked = ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT | ENABLE_PROCESSED_INPUT;
-        if (!SetConsoleMode(in, (mi & ~kCooked) | ENABLE_VIRTUAL_TERMINAL_INPUT)) return -1;
-        if (has_out && !SetConsoleMode(out, mo | ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING)) return -1;
+        if (!SetConsoleMode(in, (mi & ~kCooked) | ENABLE_VIRTUAL_TERMINAL_INPUT)) {
+            if (fresh) saved_ = false;  // nothing was switched
+            return -1;
+        }
+        if (has_out && !SetConsoleMode(out, mo | ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING)) {
+            // Phase 4.7.5B: a partial switch is rolled back, the console keeps the input mode it had before this call
+            const DWORD err = GetLastError();
+            SetConsoleMode(in, mi);
+            if (fresh) saved_ = false;
+            SetLastError(err);
+            return -1;
+        }
         return 1;
 #else
         termios t{};
@@ -243,6 +207,16 @@ inline std::optional<uint32_t> parse_ipv4(std::string_view s) noexcept {
         }
     }
     return s.empty() ? std::optional(ip) : std::nullopt;
+}
+// "localhost" or the absolute "localhost.", without regard to ASCII case (the loopback name of every resolver path; Phase 4.7.5B)
+inline bool is_localhost(std::string_view s) noexcept {
+    if (s.ends_with('.')) s.remove_suffix(1);
+    constexpr std::string_view kName = "localhost";
+    if (s.size() != kName.size()) return false;
+    for (size_t i = 0; i < s.size(); ++i) {
+        if (char(s[i] | 0x20) != kName[i]) return false;  // every byte of kName is a lower-case letter
+    }
+    return true;
 }
 // Letters, digits, '-' and '_' in labels of 1..63 bytes; the last label is no number, decimal or 0x..., because some resolvers
 // read such names as addresses (127.1, 0x7f000001).

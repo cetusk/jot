@@ -20987,11 +20987,9 @@ inline void tier2(const UnitModel& M, std::span<const XInst> X0, TierReport& R, 
     for (const XInst& x : A) {
         if (!x.call || (M.cap_gate && x.target == int64_t(M.cap_gate_off))) continue;  // Phase 2.4 gate calls: hv::p24
         bool hit = false;
+        // a constant target: the exact span entry and its alignment are decided directly (Phase 4.7.5B: no solver round trip)
         for (size_t k = 1; k < M.spans.size(); ++k) hit = hit || (int64_t(M.spans[k].offset) == x.target && M.spans[k].offset % 64 == 0);
-        bv::BvSolver S;
-        const bv::BV t = c64(uint64_t(x.target));
-        const auto pr = S.prove(S.eq(S.and_(t, c64(63)), c64(0)), "call target", 1000);
-        if (!hit || !pr.proven) fail(R, "tier2.p23_call_target", at(x), "call target is not a 64-byte-aligned @fn entry");
+        if (!hit) fail(R, "tier2.p23_call_target", at(x), "call target is not a 64-byte-aligned @fn entry");
         else ++calls, ++unsat;
     }
     if (R.diagnostics.empty()) {
@@ -24022,8 +24020,14 @@ inline bool preconditions(const UnitIR& ir, std::span<const uint8_t> code, const
     M.cert_frame = cert.frame_bytes;
     M.cert_cg_depth = cert.call_graph_depth;
     M.cert_cg_stack = cert.call_graph_max_stack;
+    // the Minimal TCB's parse of the IR, made at most once (Phase 4.7.5B: the nt_bypass check below reuses it)
+    std::optional<IrCheckResult> tcb_irc;
+    auto tcb_ir = [&]() -> const IrCheckResult& {
+        if (!tcb_irc) tcb_irc = verify_ir(ir);
+        return *tcb_irc;
+    };
     if (M.phase23()) {
-        const IrCheckResult irc = verify_ir(ir);
+        const IrCheckResult& irc = tcb_ir();
         M.tcb_contract_ok = irc.ok;
         M.tcb_contract = irc.contract;
     }
@@ -24101,7 +24105,7 @@ inline bool preconditions(const UnitIR& ir, std::span<const uint8_t> code, const
     // obligation here so a machine-only certificate (verify_machine_code without certify_unit) cannot bypass it.
     const bool nt_code = cert.uses_nt_stores || std::ranges::any_of(X, [](const XInst& x) { return axpy_aot::is_nt_store(x); });
     if (nt_code || is_axpy_aot(M)) {
-        const IrCheckResult irc = verify_ir(ir);
+        const IrCheckResult& irc = tcb_ir();
         const auto& regions = irc.contract.nt_bypass_regions;
         if (!irc.ok) {
             fail(R, "hybrid.nt_undeclared", "@topology", "verify_ir rejects the IR, so no nt_bypass residency is established");

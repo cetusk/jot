@@ -67,7 +67,8 @@
 //   0, helpers 16-byte aligned, nop padding between spans: abi.span_gap); branches stay inside their span
 //   (cfi.cross_span_branch); bl only from a framed span that saves x30 (abi.call_without_lr) to the exact start
 //   of a helper span j >= 1 (cfi.arm64_call_target); 3-colour DFS acyclicity (cfi.arm64_call_cycle), depth <=
-//   max_depth (cfi.arm64_call_depth), worst-case stack sum(F) <= max_stack_bytes <= 4096 (abi.arm64_stack_bound).
+//   max_depth (cfi.arm64_call_depth), worst-case stack sum(F) <= max_stack_bytes <= 16384 (abi.arm64_stack_bound;
+//   the x86-64 call-graph cap, while every single frame stays <= 4096).
 // Constant pool (Arm64VerifyPolicy::pool_offset / pool_size, the read-only @const tables of the unit): the tail
 //   [pool_offset, pool_offset + pool_size) of the buffer is data. It starts right behind the last ret, ends with the buffer
 //   (abi.pool) and is never decoded, branched to or fallen into; every span and every branch target lies in front of it. `adr`
@@ -150,14 +151,15 @@ struct Arm64VerifyPolicy {
     bool allow_frame = false;
     bool call_graph = false;
     uint32_t max_depth = 0;
-    uint32_t max_stack_bytes = 0;            // <= 4096
+    uint32_t max_stack_bytes = 0;            // <= kArm64MaxStackBytes (16384, cumulative along the deepest chain)
     std::vector<Arm64FunctionSpan> spans;    // empty: one span [0, size) without a frame
     uint32_t pool_offset = 0, pool_size = 0;  // @const tables behind the code (pool_size 0: none)
     Arm64RtPolicy rt{};                         // Phase 4.2.5: req proof.zero_alloc() / proof.wcet_cycles(N) (JOT-ARM64-CERT/2)
     bool extended() const { return allow_frame || call_graph || !spans.empty() || pool_size != 0 || rt.any(); }
 };
 
-inline constexpr uint32_t kArm64MaxFrameBytes = 4096;
+inline constexpr uint32_t kArm64MaxFrameBytes = 4096;   // one frame: sub sp, sp, #F with F <= 4096
+inline constexpr uint32_t kArm64MaxStackBytes = 16384;  // worst-case call-graph stack (sum of frames), as x86-64's abi.call_graph cap
 
 // Per-span verification facts (bound into the JOT-ARM64-CERT/2 digest).
 struct Arm64SpanCert {
@@ -1931,8 +1933,8 @@ inline Arm64Certificate verify_arm64_machine_code(std::span<const uint8_t> code,
     std::vector<int> span_of(n, -1);  // instruction -> span index (-1: padding / legacy)
     bool spans_ok = true;
     if (cert.extended) {
-        if (policy.max_stack_bytes > kArm64MaxFrameBytes) {
-            add("abi.arm64_stack_bound", "policy", std::format("max_stack_bytes {} exceeds {}", policy.max_stack_bytes, kArm64MaxFrameBytes));
+        if (policy.max_stack_bytes > kArm64MaxStackBytes) {
+            add("abi.arm64_stack_bound", "policy", std::format("max_stack_bytes {} exceeds {}", policy.max_stack_bytes, kArm64MaxStackBytes));
         }
         uint64_t prev_end = 0;
         for (size_t j = 0; j < spans.size(); ++j) {
@@ -2237,7 +2239,9 @@ inline Arm64Certificate verify_arm64_machine_code(std::span<const uint8_t> code,
             if (!cycle && policy.call_graph && e.depth > policy.max_depth) {
                 add("cfi.arm64_call_depth", e.name, std::format("worst-case call depth {} exceeds max_depth {}", e.depth, policy.max_depth));
             }
-            const uint32_t bound = policy.call_graph ? std::min(policy.max_stack_bytes, kArm64MaxFrameBytes) : kArm64MaxFrameBytes;
+            // a single frame is <= kArm64MaxFrameBytes (abi.frame_too_large); the chain sum is bounded by the declared budget
+            // (<= kArm64MaxStackBytes), and without a call graph the entry span is the only frame
+            const uint32_t bound = policy.call_graph ? std::min(policy.max_stack_bytes, kArm64MaxStackBytes) : kArm64MaxFrameBytes;
             if (!cycle && e.stack_bytes > bound) {
                 add("abi.arm64_stack_bound", e.name, std::format("worst-case stack {} B exceeds the bound {} B", e.stack_bytes, bound));
             }

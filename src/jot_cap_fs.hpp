@@ -46,6 +46,16 @@ namespace jot {
 
 namespace cap_detail {
 
+#ifdef _WIN32
+// A FILETIME (100 ns ticks since 1601) in nanoseconds since 1970-01-01 UTC; a time before 1970 is 0 (the wall clock and
+// file modification times of the capability layer)
+inline uint64_t filetime_to_unix_ns(const FILETIME& ft) noexcept {
+    constexpr uint64_t kUnixEpoch = 116'444'736'000'000'000ull;  // 1970 in 100 ns ticks since 1601
+    const uint64_t t = (uint64_t(ft.dwHighDateTime) << 32) | ft.dwLowDateTime;
+    return t > kUnixEpoch ? (t - kUnixEpoch) * 100 : 0;
+}
+#endif
+
 inline bool same_component(const std::filesystem::path& a, const std::filesystem::path& b) {
 #ifdef _WIN32
     const std::wstring &x = a.native(), &y = b.native();
@@ -224,9 +234,7 @@ public:
         const bool dir = (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0, reg = !dir && GetFileType(f->get()) == FILE_TYPE_DISK;
         m.kind = reg ? 0 : dir ? 1 : 2;
         if (reg) m.size = (uint64_t(info.nFileSizeHigh) << 32) | info.nFileSizeLow;
-        constexpr uint64_t kUnixEpoch = 116'444'736'000'000'000ull;  // 1970 in 100 ns ticks since 1601
-        const uint64_t t = (uint64_t(info.ftLastWriteTime.dwHighDateTime) << 32) | info.ftLastWriteTime.dwLowDateTime;
-        m.mtime_ns = t > kUnixEpoch ? (t - kUnixEpoch) * 100 : 0;
+        m.mtime_ns = filetime_to_unix_ns(info.ftLastWriteTime);
         m.mode = (info.dwFileAttributes & FILE_ATTRIBUTE_READONLY) != 0 ? 0555 : 0777;
 #else
         struct stat st{};
@@ -329,9 +337,10 @@ public:
             if (n != "." && n != "..") names.emplace_back(n);
             errno = 0;
         }
-        const bool failed = errno != 0;
+        const int err = errno;
         ::closedir(d);
-        if (failed) return std::unexpected("cap.io_error");
+        errno = err;  // Phase 4.7.5B: the error of readdir(), not of closedir()
+        if (err != 0) return std::unexpected("cap.io_error");
 #endif
         return names;
     }

@@ -61,6 +61,7 @@
 #include <limits>
 #include <map>
 #include <optional>
+#include <set>
 #include <span>
 #include <string>
 #include <string_view>
@@ -118,6 +119,9 @@ struct PtxPolicy {
     bool allow_approx = true;                // ex2.approx admitted; ptx_policy_for_unit: only under fp.mode(bounded_reassoc)
     Digest ir_root{};
     Digest params_digest{};  // compute_ptx_params_digest of the @axiom launch contract (all zero: no contract bound)
+    // req region.disjoint(A, B) and req region.disjoint_all(A, B, ...) (expanded to every pair, sorted, no duplicates): region
+    // parameters whose declared extents the launcher keeps apart (cuda.contract_violation); not part of the digests
+    std::vector<std::pair<std::string, std::string>> disjoint;
 };
 
 struct PtxSharedInfo {
@@ -2689,6 +2693,32 @@ inline std::expected<PtxPolicy, std::string> ptx_policy_for_unit(const UnitIR& i
         contract.push_back(std::move(pc));
     }
     pol.params_digest = compute_ptx_params_digest(contract);
+    // Phase 4.7.5B: region.disjoint / region.disjoint_all of the @axiom, as the x86-64 TCB reads them (every name a distinct
+    // region parameter; disjoint_all expands to all n * (n - 1) / 2 pairs)
+    {
+        auto is_region = [&](std::string_view n) {
+            return std::any_of(contract.begin(), contract.end(), [&](const PtxParamContract& p) { return p.name == n && (p.kind == "region" || p.kind == "region_mut"); });
+        };
+        std::set<std::pair<std::string, std::string>> pairs;
+        for (const Stmt& st : ax->body) {
+            const std::string_view s = trim(st.head);
+            if (!s.starts_with("req ")) continue;
+            const auto c = parse_call(trim(s.substr(4)));
+            if (!c || (c->name != "region.disjoint" && c->name != "region.disjoint_all")) continue;
+            std::vector<std::string> names;
+            for (const std::string& a : c->args) names.emplace_back(trim(a));
+            const std::set<std::string> distinct(names.begin(), names.end());
+            const bool all = c->name == "region.disjoint_all";
+            if ((all ? names.size() < 2 : names.size() != 2) || distinct.size() != names.size() ||
+                !std::all_of(names.begin(), names.end(), [&](const std::string& n) { return is_region(n); })) {
+                return std::unexpected(std::format("'{}' needs {} distinct region parameters", s, all ? "two or more" : "two"));
+            }
+            for (auto a = distinct.begin(); a != distinct.end(); ++a) {
+                for (auto b = std::next(a); b != distinct.end(); ++b) pairs.emplace(*a, *b);
+            }
+        }
+        pol.disjoint.assign(pairs.begin(), pairs.end());
+    }
     // Phase 4.2.5: an approximate SFU instruction (ex2.approx) is admitted only in a unit that opts out of strict IEEE-754
     // semantics with fp.mode(bounded_reassoc, ...); a strict_ieee / ftz_daz unit must keep the exact IEEE sequences.
     pol.allow_approx = false;

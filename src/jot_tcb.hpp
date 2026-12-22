@@ -2455,22 +2455,9 @@ inline IrCheckResult verify_ir(const UnitIR& ir) {
         for (const Stmt& s : t->body) {
             auto c = parse_call(s.head);
             if (!c || c->name != "tier.residency" || c->args.size() != 2 || c->args[1] != "nt_bypass") continue;
-            const Directive* ax = ir.find("axiom");
-            bool is_mut = false;
-            if (ax) {
-                const std::string_view hdr = ax->header;
-                const size_t arrow = hdr.rfind(" -> ");
-                if (auto sig = parse_call(arrow == std::string_view::npos ? hdr : hdr.substr(0, arrow), true)) {
-                    for (const std::string& p : sig->args) {
-                        const size_t colon = p.find(':');
-                        if (colon == std::string::npos) continue;
-                        if (trim(std::string_view(p).substr(0, colon)) == c->args[0] &&
-                            starts_with(trim(std::string_view(p).substr(colon + 1)), "region_mut<")) {
-                            is_mut = true;
-                        }
-                    }
-                }
-            }
+            // the @axiom parameters as the signature parse above recorded them (Phase 4.7.5B: no second parse of the header)
+            const bool is_mut = std::any_of(res.contract.params.begin(), res.contract.params.end(),
+                                            [&](const IrContract::IrParamSpec& p) { return p.name == c->args[0] && p.is_region && p.is_mut; });
             if (!is_mut) {
                 add("ir.nt_bypass", "@topology: " + s.head.substr(0, 48),
                     std::format("tier.residency({}, nt_bypass) must name a region_mut<...> parameter", c->args[0]));

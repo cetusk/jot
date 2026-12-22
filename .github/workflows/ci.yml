@@ -1,6 +1,7 @@
 # Phase 4.4.5: dual-OS gate -- Stage 0 builds with zero warnings (GCC 13 -Wall -Wextra -Werror, MSVC /W4 /WX),
 # the adversarial suites pass, and the self-hosted Stage 1 compiler reaches its fixed point.
-# The long --review sweep (~1 h on Windows) is run locally before a release, not on every push.
+# Phase 4.7.5B: push / pull_request stay fast (build + suites + fixed point); the long --review sweep (~1 h on Windows) runs
+# weekly and on demand (Actions -> ci -> Run workflow, review: true) in the *-review jobs.
 name: ci
 
 on:
@@ -8,12 +9,19 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+    inputs:
+      review:
+        description: Also run the full --review sweep on both OSes
+        type: boolean
+        default: false
+  schedule:
+    - cron: '0 18 * * 6'   # weekly, Saturday 18:00 UTC: full --review sweep
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.ref }}-${{ github.event_name }}
   cancel-in-progress: true
 
 jobs:
@@ -60,3 +68,33 @@ jobs:
           Remove-Item -Recurse -Force bin, .jot-cache -ErrorAction SilentlyContinue
           $s = git status --porcelain
           if ($s) { git status --short; exit 1 }
+
+  linux-review:
+    name: Ubuntu 24.04 / GCC 13 --review
+    if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.review)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y g++-13
+      - name: Build (0 warnings, -Werror)
+        run: CXX=g++-13 bash scripts/build_linux.sh
+      - name: Adversarial suites + full --review sweep
+        run: ./bin/jot_tests --review
+
+  windows-review:
+    name: Windows / MSVC --review
+    if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.review)
+    runs-on: windows-2022
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build (0 warnings, /W4 /WX)
+        shell: pwsh
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build.ps1
+      - name: Adversarial suites + full --review sweep
+        shell: pwsh
+        run: .\bin\jot_tests.exe --review

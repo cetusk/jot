@@ -3822,6 +3822,7 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
             a.jmp(leave);
         }
         if (has(kOpClockWallNs)) {  // () -> nanoseconds since 1970-01-01 UTC
+            const Asm::Label before_1970 = a.label();  // Phase 4.7.5B: a clock before 1970 reads 0, as the host's wall_ns()
             a.bind(xh[kOpClockWallNs]);
             if (win) {
                 need_fn(kSysGetSystemTimeAsFileTime, fail);
@@ -3830,6 +3831,7 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
                 a.load(rax, M{rsp, kLocal0});
                 a.imm(rcx, 116444736000000000ull);
                 a.alu(Alu::Sub, rax, rcx);
+                a.jcc(CC::B, before_1970);
                 a.imm(rcx, 100);
                 a.mul(rcx);
             } else {
@@ -3839,10 +3841,15 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
                 a.test(rax, rax);
                 a.jcc(CC::NE, fail);
                 a.load(rax, ex(offsetof(ExtState, ts)));
+                a.test(rax, rax);
+                a.jcc(CC::S, before_1970);
                 a.imm(rcx, 1000000000);
                 a.mul(rcx);
                 a.alu(Alu::Add, rax, ex(offsetof(ExtState, ts) + 8));
             }
+            a.jmp(leave);
+            a.bind(before_1970);
+            a.imm(rax, 0);
             a.jmp(leave);
         }
         if (has(kOpFsSync)) {  // (fd) -> 0
@@ -4346,14 +4353,25 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
             a.jcc(CC::E, not_literal);
             a.cmp8(M{rsi, 0}, 0);
             a.jcc(CC::E, one);
-            a.bind(not_literal);
+            const Asm::Label loopback = a.label();
+            a.bind(not_literal);  // Phase 4.7.5B: "localhost" / "localhost." in any ASCII case (the host's is_localhost)
             a.load(rax, host);
+            a.imm(rcx, 0x2020202020202020ull);  // to lower case: only letters reach these letters
+            a.alu(Alu::Or, rax, rcx);
             a.imm(rcx, 0x736F686C61636F6Cull);  // "localhos"
             a.alu(Alu::Cmp, rax, rcx);
             a.jcc(CC::NE, name);
-            a.load16(rax, M{host.base, host.disp + 8});
-            a.alu(Alu::Cmp, rax, 't');
+            a.load32(rax, M{host.base, host.disp + 8});
+            a.alu(Alu::And, rax, 0xFFFF);
+            a.alu(Alu::Or, rax, 0x20);
+            a.alu(Alu::Cmp, rax, 't');           // "t\0"
+            a.jcc(CC::E, loopback);
+            a.load32(rax, M{host.base, host.disp + 8});
+            a.alu(Alu::And, rax, 0xFFFFFF);
+            a.alu(Alu::Or, rax, 0x20);
+            a.alu(Alu::Cmp, rax, 0x2E74);        // "t.\0"
             a.jcc(CC::NE, name);
+            a.bind(loopback);
             a.imm(rax, kLoopback);
             a.bind(one);
             if (policy.net_loopback_only) {  // "localhost" and "127.0.0.1", nothing else
@@ -4426,6 +4444,8 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
                     a.alu(Alu::Or, r9, r10);
                     a.jcc(CC::NE, bad_host);  // some resolvers read a last label like these as an address
                 }
+                a.test(r15, r15);  // Phase 4.7.5B: no room for an address (max == 0): no lookup and no question, 0 found
+                a.jcc(CC::E, done);
                 if (win) {
                     const Asm::Label found = a.label(), node = a.label(), skip = a.label(), end = a.label();
                     need_ws2 = true;
@@ -4579,6 +4599,7 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
                         a.test(rax, rax);
                         a.jcc(CC::E, eof);
                         a.mov(rsi, rax);
+                        skip_blanks();  // Phase 4.7.5B: "  nameserver ..." as resolv(5) reads it
                         a.load(rax, M{rsi, 0});
                         a.imm(rcx, 0x76726573656D616Eull);  // "nameserv"
                         a.alu(Alu::Cmp, rax, rcx);
@@ -4598,6 +4619,10 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
                         a.mov(r13, rax);
                         a.load8(rax, M{rsi, 0});
                         a.test32(rax, rax);
+                        a.jcc(CC::E, valid);
+                        a.alu(Alu::Cmp, rax, '#');  // Phase 4.7.5B: "nameserver 10.0.0.1# note" / "...;note"
+                        a.jcc(CC::E, valid);
+                        a.alu(Alu::Cmp, rax, ';');
                         a.jcc(CC::E, valid);
                         blank(valid);
                         a.jmp(line);
@@ -4657,7 +4682,7 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
                     }
                     const Asm::Label attempt = a.here(), first = a.label(), seeded = a.label(), give_up = a.label(), receive = a.label(),
                                      reply = a.label(), cmp = a.label(), rr = a.label(), nm = a.label(), ptr = a.label(),
-                                     nul = a.label(), skip = a.label(), parsed = a.label();
+                                     nul = a.label(), skip = a.label(), parsed = a.label(), same_byte = a.label();
                     a.load(rcx, M{rsp, kTry});
                     a.load(rdx, ex(kSrv + 24));
                     a.lea(rax, M{rdx, 0, rdx, 1});
@@ -4737,11 +4762,19 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
                     a.alu(Alu::Cmp, rax, 0x100);
                     a.jcc(CC::NE, receive);
                     a.imm(rcx, 12);
-                    a.bind(cmp);
+                    a.bind(cmp);  // Phase 4.7.5B: the echoed question without regard to ASCII case (servers may use 0x20 mixed case)
                     a.load8(rax, ex(kR, rcx, 1));
                     a.load8(rsi, ex(kQ, rcx, 1));
                     a.alu(Alu::Cmp, rax, rsi);
+                    a.jcc(CC::E, same_byte);
+                    a.alu(Alu::Xor, rsi, rax);
+                    a.alu(Alu::Cmp, rsi, 0x20);
                     a.jcc(CC::NE, receive);
+                    a.alu(Alu::Or, rax, 0x20);
+                    a.alu(Alu::Sub, rax, 'a');
+                    a.alu(Alu::Cmp, rax, 25);
+                    a.jcc(CC::A, receive);
+                    a.bind(same_byte);
                     a.inc(rcx);
                     a.alu(Alu::Cmp, rcx, rdx);
                     a.jcc(CC::B, cmp);
@@ -4877,7 +4910,13 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
                 a.alu(Alu::Or, rdx, 5);        // ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING
                 call_sys(kSysSetConsoleMode);
                 a.test32(rax, rax);
-                a.jcc(CC::E, fail);
+                a.jcc(CC::NE, switched);
+                a.load_teb_last_error(r13);    // Phase 4.7.5B: a partial switch is rolled back (the host's TtyState::raw),
+                a.mov(rcx, rbp);               // keeping the error of the failed call
+                a.load(rdx, M{rsp, kLocal0});
+                call_sys(kSysSetConsoleMode);
+                a.store_teb_last_error(r13);
+                a.jmp(fail);
                 a.bind(switched);
             } else {
                 constexpr size_t kT = offsetof(ExtState, tty_termios) + 40;  // {iflag, oflag, cflag, lflag, u8 line, u8 cc[19]}

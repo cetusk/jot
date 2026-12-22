@@ -2648,8 +2648,10 @@ struct JotMap {
         return s;
     }
 };
-// The rows of a provenance map: one per change of (file, line), the call-site line for inlined code. `entry` is the path of the
-// entry .jots as the command line gave it: file 0 of the table (the provenance names the entry file "")
+// The rows of a provenance map: one per change of (file, line), the call-site line for inlined code, and one at the start of
+// every function span (Phase 4.7.5B: describe() never borrows a row of the code in front of a span, so a span whose first
+// statement repeats the previous line would otherwise lose its line). `entry` is the path of the entry .jots as the command
+// line gave it: file 0 of the table (the provenance names the entry file "")
 inline JotMap jotmap_from(std::string unit, const Digest& sha256_code, std::span<const ProvenanceEntry> prov, std::span<const std::string> files,
                           std::span<const FunctionSpan> spans, std::string_view entry = {}) {
     JotMap m;
@@ -2658,10 +2660,27 @@ inline JotMap jotmap_from(std::string unit, const Digest& sha256_code, std::span
     m.files.assign(files.begin(), files.end());
     if (m.files.empty()) m.files.push_back("");
     if (m.files[0].empty()) m.files[0] = std::string(entry);
-    for (const FunctionSpan& f : spans) m.fns.push_back(JotMapFn{f.offset, f.size, f.name});
+    std::vector<uint32_t> starts;
+    for (const FunctionSpan& f : spans) {
+        m.fns.push_back(JotMapFn{f.offset, f.size, f.name});
+        starts.push_back(f.offset);
+    }
+    std::ranges::sort(starts);
+    size_t next_start = 0;
     for (const ProvenanceEntry& e : prov) {
-        const JotMapRow row{uint32_t(e.pc_offset), e.src_file_id, e.src_line};
-        if (!m.rows.empty() && (m.rows.back().pc >= row.pc || (m.rows.back().file_id == row.file_id && m.rows.back().line == row.line))) continue;
+        JotMapRow row{uint32_t(e.pc_offset), e.src_file_id, e.src_line};
+        // the last span start in (previous row, this pc] that has no row yet: this statement opens that span
+        std::optional<uint32_t> opens;
+        while (next_start < starts.size() && starts[next_start] <= row.pc) {
+            if (m.rows.empty() || m.rows.back().pc < starts[next_start]) opens = starts[next_start];
+            ++next_start;
+        }
+        if (!m.rows.empty() && m.rows.back().pc >= row.pc) continue;
+        if (opens) {
+            row.pc = *opens;
+        } else if (!m.rows.empty() && m.rows.back().file_id == row.file_id && m.rows.back().line == row.line) {
+            continue;
+        }
         m.rows.push_back(row);
     }
     return m;
@@ -2720,28 +2739,37 @@ inline std::expected<JotMap, std::string> decode_jotmap(std::span<const uint8_t>
     if (!std::equal(want.begin(), want.end(), in.begin() + std::ptrdiff_t(body.size()))) return std::unexpected(std::string("JOT-MAP/1 checksum mismatch"));
     size_t p = kJotMapMagic.size();
     bool ok = true;
+    // Phase 4.7.5B: LEB128 values that do not fit 64 bits are malformed (not truncated), and the sign extension shifts an
+    // unsigned value (no signed overflow at sh == 63)
     auto uleb = [&]() -> uint64_t {
         uint64_t v = 0;
         for (unsigned sh = 0; ok; sh += 7) {
             if (p >= body.size() || sh > 63) return ok = false, 0;
             const uint8_t b = body[p++];
+            if (sh == 63 && (b & 0x7E) != 0) return ok = false, 0;
             v |= uint64_t(b & 0x7F) << sh;
             if (!(b & 0x80)) break;
         }
         return v;
     };
     auto sleb = [&]() -> int64_t {
-        int64_t v = 0;
+        uint64_t v = 0;
         unsigned sh = 0;
         uint8_t b = 0;
         do {
             if (p >= body.size() || sh > 63) return ok = false, 0;
             b = body[p++];
-            v |= int64_t(uint64_t(b & 0x7F) << sh);
+            if (sh == 63 && (b & 0x7F) != 0 && (b & 0x7F) != 0x7F) return ok = false, 0;
+            v |= uint64_t(b & 0x7F) << sh;
             sh += 7;
         } while (b & 0x80);
-        if (sh < 64 && (b & 0x40)) v |= -(int64_t(1) << sh);
-        return v;
+        if (sh < 64 && (b & 0x40)) v |= ~uint64_t(0) << sh;
+        return int64_t(v);
+    };
+    auto u32 = [&]() -> uint32_t {
+        const uint64_t v = uleb();
+        if (v > UINT32_MAX) ok = false;
+        return ok ? uint32_t(v) : 0;
     };
     auto str = [&]() -> std::string {
         const uint64_t n = uleb();
@@ -2756,12 +2784,14 @@ inline std::expected<JotMap, std::string> decode_jotmap(std::span<const uint8_t>
     p += 32;
     m.unit = str();
     const uint64_t nf = uleb();
-    for (uint64_t i = 0; ok && i < nf && i < 65536; ++i) m.files.push_back(str());
+    if (nf >= 65536) ok = false;  // file ids are 16 bits
+    for (uint64_t i = 0; ok && i < nf; ++i) m.files.push_back(str());
     const uint64_t nfn = uleb();
-    for (uint64_t i = 0; ok && i < nfn && i < 65536; ++i) {
+    if (nfn >= 65536) ok = false;
+    for (uint64_t i = 0; ok && i < nfn; ++i) {
         JotMapFn f;
-        f.offset = uint32_t(uleb());
-        f.size = uint32_t(uleb());
+        f.offset = u32();
+        f.size = u32();
         f.name = str();
         m.fns.push_back(std::move(f));
     }
@@ -2770,10 +2800,20 @@ inline std::expected<JotMap, std::string> decode_jotmap(std::span<const uint8_t>
     uint32_t pc = 0;
     int64_t line = 0;
     for (uint64_t i = 0; ok && i < nr; ++i) {
-        pc += uint32_t(uleb());
+        const uint64_t dpc = uleb();
         const uint64_t fid = uleb();
-        line += sleb();
-        if (fid >= m.files.size() || line < 0 || line > UINT32_MAX) ok = false;
+        const int64_t dline = sleb();
+        // a pc or a line outside 32 bits is malformed, never wrapped (line stays in [0, 2^32), so the sum cannot overflow)
+        if (!ok || dpc > uint64_t(UINT32_MAX - pc) || fid >= m.files.size() || dline < -int64_t(UINT32_MAX) || dline > int64_t(UINT32_MAX)) {
+            ok = false;
+            break;
+        }
+        pc += uint32_t(dpc);
+        line += dline;
+        if (line < 0 || line > int64_t(UINT32_MAX)) {
+            ok = false;
+            break;
+        }
         m.rows.push_back(JotMapRow{pc, uint16_t(fid), uint32_t(line)});
     }
     if (!ok || p != body.size()) return std::unexpected(std::string("JOT-MAP/1 table is malformed"));

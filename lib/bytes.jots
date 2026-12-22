@@ -91,7 +91,9 @@
     %t29:u64 = select.scalar(%t25, %i5, %i6)
     wave.yield(%t28, %t29)
   }
-  wave.return(%o8)
+  %b30:bool = cmp.eq(M, 0)
+  %t31:u64 = select.scalar(%b30, %c4, %o8)
+  wave.return(%t31)
 }
 @fn bytes_trim_ascii_ws(S:region<u8,N>, N:u64, R:region_mut<u64,2>) -> u64 {
   proof.stack_bound(64)
@@ -203,8 +205,6 @@
       %t58:bool = bit.xor(%b47, 1)
       wave.yield(%t58)
     }
-    %t59:bool = bit.xor(%b47, 1)
-    %t60:bool = bit.or(%y52, %t59)
     %b61:bool = cmp.ge(%t27, 2)
     %t62:u64 = iadd(%i3, 2)
     %b63:bool = cmp.lt(%t62, N)
@@ -225,8 +225,6 @@
       %t74:bool = bit.xor(%b61, 1)
       wave.yield(%t74)
     }
-    %t75:bool = bit.xor(%b61, 1)
-    %t76:bool = bit.or(%y66, %t75)
     %b77:bool = cmp.ge(%t27, 3)
     %t78:u64 = iadd(%i3, 3)
     %b79:bool = cmp.lt(%t78, N)
@@ -247,12 +245,10 @@
       %t90:bool = bit.xor(%b77, 1)
       wave.yield(%t90)
     }
-    %t91:bool = bit.xor(%b77, 1)
-    %t92:bool = bit.or(%y82, %t91)
     %t93:bool = bit.and(%t30, %b46)
-    %t94:bool = bit.and(%t93, %t60)
-    %t95:bool = bit.and(%t94, %t76)
-    %t96:bool = bit.and(%t95, %t92)
+    %t94:bool = bit.and(%t93, %y52)
+    %t95:bool = bit.and(%t94, %y66)
+    %t96:bool = bit.and(%t95, %y82)
     %t97:u64 = iadd(%t27, 1)
     %t98:u64 = iadd(%i3, %t97)
     wave.yield(%t98, %t96)

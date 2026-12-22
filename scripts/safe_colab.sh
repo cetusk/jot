@@ -22,7 +22,8 @@ RUNNER="$4"
 REMOTE_RESULT="$5"
 LOCAL_RESULT="$6"
 EXEC_TIMEOUT="${7:-360}"
-COLAB="${COLAB_BIN:-/home/keiichi/.local/bin/colab}"
+# COLAB_BIN: explicit colab CLI path; otherwise `colab` on PATH, then ~/.local/bin/colab.
+COLAB="${COLAB_BIN:-$(command -v colab 2>/dev/null || echo "$HOME/.local/bin/colab")}"
 
 if [ -z "$SESSION" ] || [ "$SESSION" = "--all" ] || [[ "$SESSION" == -* ]]; then
     echo "[safe_colab] Refusing unsafe session name: '$SESSION'" >&2

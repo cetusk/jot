@@ -1666,10 +1666,14 @@ inline uint64_t dispatch44(CapContext& c, uint32_t op_id, const std::array<uint6
                 if (!bytes_ok(growth)) return fail(c, "cap.quota_exceeded");
 #ifdef _WIN32
                 const bool moved = SetFilePointerEx(f->h, to, nullptr, FILE_BEGIN) != 0, cut = moved && SetEndOfFile(f->h) != 0;
+                const uint32_t cut_err = cut ? 0 : os_error();  // Phase 4.7.5B: the error of the failed cut, not of the seek back
                 if (!cut || pos.QuadPart < to.QuadPart) {
-                    if (!SetFilePointerEx(f->h, pos, nullptr, FILE_BEGIN)) return fail(c, "cap.io_error");
+                    if (!SetFilePointerEx(f->h, pos, nullptr, FILE_BEGIN) && cut) return fail(c, "cap.io_error");
                 }
-                if (!cut) return fail(c, "cap.io_error");
+                if (!cut) {
+                    set_os_error(cut_err);
+                    return fail(c, "cap.io_error");
+                }
 #else
                 int r = 0;
                 while ((r = ::ftruncate(f->h, off_t(a[1]))) != 0 && errno == EINTR) {}
@@ -1732,7 +1736,7 @@ inline uint64_t dispatch44(CapContext& c, uint32_t op_id, const std::array<uint6
                 if (a[1] == 0 || a[1] > kNetResolveHostMax) return fail(c, "cap.bad_host");
                 const std::string host(reinterpret_cast<const char*>(ptr(a[0])), size_t(a[1]));
                 std::vector<uint32_t> ips;
-                if (host == "localhost" || host == "127.0.0.1") {
+                if (is_localhost(host) || host == "127.0.0.1") {
                     ips.push_back(uint32_t(kIpLoopback));
                 } else if (P.net_loopback_only) {
                     return fail(c, "cap.sandbox_denied");
@@ -1740,6 +1744,8 @@ inline uint64_t dispatch44(CapContext& c, uint32_t op_id, const std::array<uint6
                     ips.push_back(*ip);
                 } else if (!host_name_ok(host)) {
                     return fail(c, "cap.bad_host");
+                } else if (a[3] == 0) {
+                    return 0;  // Phase 4.7.5B: no room for an address, so no lookup (the standalone runtime asks no server either)
                 } else {
                     if (tripped()) return fail(c, "cap.watchdog_tripped");
 #ifdef _WIN32

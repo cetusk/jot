@@ -154,12 +154,12 @@ Top-level directives appear in canonical order: `@import` → `@module` → `@un
 
 | Module | Key Functions |
 |---|---|
-| `lib/math.jots` | 1-ULP `f64` & `f32` elementary math: `math_exp_f64`, `math_log_f64`, `math_log2_f64`, `math_sin_f64`, `math_cos_f64`, `math_tan_f64`, `math_atan_f64`, `math_atan2_f64`, `math_tanh_f64`, `math_pow_f64` (and `*_f32`) |
+| `lib/math.jots` | `f64` & `f32` elementary math without `libm`: `math_exp_f64`, `math_log_f64`, `math_log2_f64`, `math_sin_f64`, `math_cos_f64`, `math_tan_f64`, `math_atan_f64`, `math_atan2_f64`, `math_tanh_f64`, `math_pow_f64` (and `*_f32`). Accuracy contract (tested): relative error `<= 1e-12` (`f64`) / `<= 1e-6` (`f32`) on the normal domain; `sin`/`cos`/`exp`/`log`/`atan2` measure `<= 2.22e-16` (1 ULP), but `math_pow_f64` reaches ~`1.2e-15` (several ULP) and `math_log2_f64` is only held to the `1e-12` contract. Not correctly rounded. |
 | `lib/prng.jots` | Deterministic `splitmix64` / `xoshiro256**` PRNG |
 | `lib/strconv.jots` | `u64` / `i64` / `f64` parsing and formatting (fixed & scientific) |
-| `lib/bytes.jots` | Byte-slice equality, search, copy, and hashing helpers |
-| `lib/sort.jots` | Deterministic in-place `u64` / `f64` sorting |
+| `lib/bytes.jots` | Byte-slice helpers: `bytes_eq`, `bytes_copy`, `bytes_find_byte`, `bytes_find_sub` (empty needle -> `0`), `bytes_trim_ascii_ws`, `bytes_utf8_valid`. No hashing yet (`examples/fnv1a_hash_u8.jots` is a standalone FNV-1a unit) |
+| `lib/sort.jots` | Deterministic in-place heap sort `sort_u64_asc[_n]` / `sort_f64_asc[_n]` and binary search `bsearch_u64` on a sorted `u64` slice |
 | `lib/dynvec.jots` | Handle-based `DynArena` growable vectors (`@cap.grant(alloc)`) |
-| `lib/json.jots` | RFC-8259 streaming JSON parser and serializer |
+| `lib/json.jots` | RFC-8259 parser side only: `json_validate`, `json_find_key`, `json_extract_string` (+ `json_unescape`), `json_parse_f64_array[_value]`, plus the string escaper `json_escape`. There is no general serializer: write the JSON text with `strconv_*` and `json_escape` |
 | `lib/ecs.jots` | Zero-heap generational SoA ECS: `ecs_make_handle`, `ecs_handle_id`, `ecs_handle_gen`, `ecs_init`, `ecs_count`, `ecs_alive(..., Cap)`, `ecs_dense_slot(..., Cap)`, `ecs_spawn`, `ecs_despawn` |
 | `lib/spatial.jots` | Deterministic O(N) 3D Uniform Grid CSR broadphase: `spatial_clamp_coord`, `spatial_cell_id`, `spatial_build_grid(N, Pos, Grid, Bodies, inv_cell, g, PosLen, GridLen, BodLen)` |

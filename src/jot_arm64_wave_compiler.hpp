@@ -2384,8 +2384,8 @@ inline std::expected<Arm64CompiledUnit, std::string> compile_arm64_wave(const Un
         }
         u.call_depth = depth[0];
         u.call_stack_bytes = stack[0];
-        if (u.call_stack_bytes > kArm64MaxFrameBytes) {
-            wave::fail(std::format("arm64: worst-case call-graph stack {} B exceeds {} B", u.call_stack_bytes, kArm64MaxFrameBytes));
+        if (u.call_stack_bytes > kArm64MaxStackBytes) {
+            wave::fail(std::format("arm64: worst-case call-graph stack {} B exceeds {} B", u.call_stack_bytes, kArm64MaxStackBytes));
         }
         const bool leaf = fr.size() == 1 && !fr.front().has_frame;
         if (!leaf) {
@@ -2402,10 +2402,10 @@ inline std::expected<Arm64CompiledUnit, std::string> compile_arm64_wave(const Un
                                            u.call_stack_bytes, E.abi.call_max_stack));
                 }
                 u.policy.max_depth = E.abi.call_max_depth;
-                u.policy.max_stack_bytes = std::min(E.abi.call_max_stack, kArm64MaxFrameBytes);  // x86-64 admits up to 16384
+                u.policy.max_stack_bytes = std::min(E.abi.call_max_stack, kArm64MaxStackBytes);  // the x86-64 cap (16384)
             } else {
                 u.policy.max_depth = u.call_depth;
-                u.policy.max_stack_bytes = kArm64MaxFrameBytes;
+                u.policy.max_stack_bytes = fr.size() > 1 ? kArm64MaxStackBytes : kArm64MaxFrameBytes;
             }
             u.policy.spans = u.spans;
         }

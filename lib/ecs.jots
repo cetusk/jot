@@ -95,7 +95,7 @@
   wave.return(%r)
 }
 @fn ecs_spawn(Meta:region_mut<u64,4>, SparseToDense:region_mut<u64,Cap>, DenseToSparse:region_mut<u64,Cap>, Gen:region_mut<u64,Cap>, FreeList:region_mut<u64,Cap>, Cap:u64) -> u64 {
-  proof.stack_bound(64)
+  proof.stack_bound(128)
   %z:u64 = const.u64(0)
   %count:u64 = load.scalar<u64>(Meta, 0)
   %ftop:u64 = load.scalar<u64>(Meta, 1)

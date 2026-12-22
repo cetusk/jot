@@ -20,6 +20,11 @@
 #      examples/app_realtime_physics_sim to elf-exe and pe-exe: the same bytes, also from the Windows process; the elf-exe runs
 #      with 1 and 4 threads give the digest= of Stage 0's executable and ecs=ok; `--verify --only spatial_cell_id` names that
 #      span, a missing name is REJECTED with a non-zero exit
+#   5d. Phase 4.7.5 (a tree with lib/): jotc2 and jotc3 compile the showcase applications (app_tetris, app_3d_viewer,
+#      app_sci_navier_stokes_2d) to elf-exe and pe-exe: the same bytes, also from the Windows process; the elf-exe images print
+#      what Stage 0's print (timings aside) and write the same images
+#   5e. every elf-exe jotc2 writes (jotc2 itself, the CLI examples and the applications) is a static PIE: ELF64 ET_DYN without
+#      PT_INTERP; `--diag` turns an error into `ERROR <code> (<category>) <file>:<line>` with the code of the plain run
 #   6. self-certification: jotc2, jotc3 and the Windows process run `--verify` on stage1/jotc.jots, the thirteen pure units,
 #      the fourteen kernels, the CLI examples, examples/spmv_csr_f32 and the Phase 4.3 / 4.4 sources: one VERIFIED line, the same cert and ir_root everywhere, the ir_root of
 #      `jot verify` (Stage 0), and no file written; the rt_* kernels and ecs_physics_step_f32 also prove wcet and zero_alloc in both stages; a source that does not compile is an error with the same exit code
@@ -47,6 +52,19 @@ compile() {  # compile <jotc> <input.jots> <output> <format>
     [[ "${said}" == "BUILT $3 ($(stat -c %s "$3") B)" ]] || fail "unexpected status line: ${said}"
     [[ "$(stat -c %a "$3")" == 755 ]] || fail "$3 is not mode 0755"
 }
+pie() {  # pie <elf-exe>: a static PIE, ELF64 ET_DYN without PT_INTERP
+    local h off num ent i
+    h="$(od -An -tx1 -N18 "$1" | tr -d ' \n')"
+    [[ "${h:0:10}" == 7f454c4602 && "${h:32:4}" == 0300 ]] || fail "$1 is not an ELF64 ET_DYN image (${h})"
+    off=$(od -An -tu8 -j32 -N8 "$1" | tr -d ' ')
+    ent=$(od -An -tu2 -j54 -N2 "$1" | tr -d ' ')
+    num=$(od -An -tu2 -j56 -N2 "$1" | tr -d ' ')
+    for ((i = 0; i < num; i++)); do
+        [[ "$(od -An -tu4 -j$((off + i * ent)) -N4 "$1" | tr -d ' ')" != 3 ]] || fail "$1 has a PT_INTERP"
+    done
+    pies=$((pies + 1))
+}
+pies=0
 stage0() {  # stage0 <input.jots> <output>
     "${JOT}" build --no-cache "$1" --format elf-exe -o "$2" >"${TMP}/log" 2>&1 || { cat "${TMP}/log" >&2; fail "jot build $1"; }
 }
@@ -320,11 +338,88 @@ else
     phase45="${#p45k[@]} kernel as .dll and .so, ${#p45a[@]} application as elf-exe and pe-exe (1 and 4 threads: Stage 0's digest, ecs=ok), --verify --only, certified"
 fi
 
+# Phase 4.7.5: the showcase applications (lib/ and the @fn inliner at full size), compiled by jotc2 and jotc3 against Stage 0.
+# A tree without lib/ skips this step.
+p475a=(app_tetris app_3d_viewer app_sci_navier_stokes_2d)
+phase475="skipped (this tree has no lib directory)"
+if [[ ! -d lib ]]; then
+    p475a=()
+else
+    mkdir -p "${TMP}/s0" "${TMP}/s2" "${TMP}/lib3" "${TMP}/win"
+    if [[ "${windows}" == identical ]]; then
+        mkdir -p "${TMP}/examples"
+        cp -r lib "${TMP}/"
+        for e in "${p475a[@]}"; do cp "examples/${e}.jots" "${TMP}/examples/"; done
+    fi
+    echo "[stage1] Phase 4.7.5 showcase applications compiled by jotc2 and jotc3, against the executables of Stage 0"
+    for e in "${p475a[@]}"; do
+        stage0 "examples/${e}.jots" "${TMP}/s0/${e}"
+        for f in elf-exe pe-exe; do
+            x="${e}"; [[ "${f}" == pe-exe ]] && x="${e}.exe"
+            compile "${TMP}/jotc2" "examples/${e}.jots" "${TMP}/s2/${x}" "${f}"
+            compile "${TMP}/jotc3" "examples/${e}.jots" "${TMP}/lib3/${x}" "${f}"
+            cmp -s "${TMP}/s2/${x}" "${TMP}/lib3/${x}" || fail "${x} from jotc2 and jotc3 differ"
+            if [[ "${windows}" == identical ]]; then
+                (cd "${TMP}" && ./jotc2.exe "examples/${e}.jots" "win/${x}" "${f}" >/dev/null) || fail "jotc2.exe as a Windows process: ${e} (${f})"
+                cmp -s "${TMP}/s2/${x}" "${TMP}/win/${x}" || fail "${x} from Linux jotc2 and Windows jotc2.exe differ"
+            fi
+            echo "[stage1]   $(sha "${TMP}/s2/${x}")  ${x} ($(stat -c %s "${TMP}/s2/${x}") B)"
+        done
+        rm -f "${TMP}/s2/${e}.exe"
+        pie "${TMP}/s2/${e}"
+    done
+    app_runs=0
+    app() {  # app <example> <output file or -> <args...>: the same exit code, output (timings aside) and image as Stage 0's
+        local e="$1" img="$2" d code out first=""
+        shift 2
+        for d in s0 s2; do
+            rm -f "${TMP}/${d}/${img}"
+            code=0
+            out="$(cd "${TMP}/${d}" && "./${e}" "$@" </dev/null)" || code=$?
+            out="$(sed -E 's/(elapsed_ms|fps)=[0-9.]+//g' <<<"${out}")"
+            [[ "${code}" == 0 && "${out}" == *digest=0x* ]] || fail "${e} $* (${d}): exit ${code}: ${out}"
+            [[ -z "${first}" ]] && first="${out}"
+            [[ "${out}" == "${first}" ]] || fail "${e} $*: output differs from the Stage 0 executable"
+        done
+        if [[ "${img}" != - ]]; then
+            [[ -s "${TMP}/s0/${img}" ]] || fail "${e} $*: no ${img}"
+            cmp -s "${TMP}/s0/${img}" "${TMP}/s2/${img}" || fail "${e} $*: ${img} differs from the Stage 0 executable"
+        fi
+        echo "[stage1]   ${e} $* -> $(grep -o 'digest=0x[0-9a-f]*' <<<"${first}" | head -n 1)"
+        app_runs=$((app_runs + 1))
+    }
+    if (( ${#p475a[@]} )); then
+        app app_tetris - bot 42 120
+        app app_3d_viewer view.bmp render view.bmp cube 35 22 100 2
+        app app_sci_navier_stokes_2d - taylor 32 20 2
+        app app_sci_navier_stokes_2d ns.ppm vortex ns.ppm 32 10 2
+        phase475="${#p475a[@]} applications as elf-exe and pe-exe, ${app_runs} runs against Stage 0, certified"
+    fi
+fi
+
+echo "[stage1] static PIE and --diag"
+pie "${TMP}/jotc2"
+for e in "${examples[@]}"; do pie "${TMP}/s2/${e}"; done
+for e in "${p45a[@]}"; do pie "${TMP}/s2/${e}"; done
+echo "[stage1]   ${pies} elf-exe images: ELF64 ET_DYN, no PT_INTERP"
+printf '@module(bad)\n' >"${TMP}/bad.jots"
+for n in 2 3; do
+    code=0
+    plain="$("${TMP}/jotc${n}" "${TMP}/bad.jots" --verify)" || code=$?
+    dcode=0
+    said="$("${TMP}/jotc${n}" "${TMP}/bad.jots" --verify --diag)" || dcode=$?
+    [[ "${dcode}" == "${code}" && "${said}" =~ ^ERROR\ ${code}\ \([a-z:_=0-9x\ ]+\)\ .*bad\.jots:[0-9]+$ ]] ||
+        fail "jotc${n} bad.jots --verify --diag: ${said} (exit ${dcode}, plain ${plain} exit ${code})"
+    [[ -n "${diag:-}" && "${said}" != "${diag}" ]] && fail "--diag: jotc2 and jotc3 differ"
+    diag="${said}"
+done
+echo "[stage1]   ${diag} (exit ${code})"
+
 echo "[stage1] certificates (--verify)"
 [[ ! -e "${ROOT}/--verify" ]] || fail "${ROOT}/--verify exists"
 sources=(stage1/jotc "${units[@]}" "${examples[@]/#/examples/}")
 [[ "${windows}" == identical ]] && (cd "${ROOT}" && cp --parents examples/*.jots stdlib/*.jots "${TMP}")  # with the imported files
-for u in "${sources[@]}" "${kernels[@]}" examples/spmv_csr_f32 "${p43k[@]}" "${p43a[@]/#/examples/}" "${p44a[@]/#/examples/}" "${p45k[@]}" "${p45a[@]/#/examples/}"; do
+for u in "${sources[@]}" "${kernels[@]}" examples/spmv_csr_f32 "${p43k[@]}" "${p43a[@]/#/examples/}" "${p44a[@]/#/examples/}" "${p45k[@]}" "${p45a[@]/#/examples/}" "${p475a[@]/#/examples/}"; do
     line="$("${TMP}/jotc2" "${u}.jots" --verify)" || fail "jotc2 ${u}.jots --verify: ${line}"
     [[ "${line}" =~ ^VERIFIED\ [a-z0-9_]+\ \([0-9]+\ insts,\ [0-9]+\ fns,\ depth\ [0-9]+,\ stack\ [0-9]+\ B\)\ cert=[0-9a-f]{64}\ ir_root=([0-9a-f]{64})(\ wcet=[0-9]+/[0-9]+\ zero_alloc)?$ ]] ||
         fail "unexpected verdict: ${line}"
@@ -348,4 +443,4 @@ for n in 2 3; do
 done
 [[ ! -e "${ROOT}/--verify" && ! -e "${TMP}/--verify" ]] || fail "--verify wrote a file"
 
-echo "[stage1] OK: elf-exe fixed point $(sha "${TMP}/jotc2"); pe-exe $(sha "${TMP}/jotc2.exe"); Windows re-run ${windows}; ${#units[@]} units as .dll and .so; 4/4 examples, ${ex_runs} runs; Phase 4.3: ${phase43}; Phase 4.4: ${phase44}; Phase 4.5: ${phase45}; ${#sources[@]} sources certified; Phase 3.1: ${#dense[@]} kernels as .dll and .so, certified; Phase 3.2: ${#sparse[@]} kernels as .dll and .so, certified; Phase 3.3: ${#ai[@]} kernels as .dll and .so, certified; Phase 4.1: ${#rt[@]} kernels as .dll and .so, certified with wcet and zero_alloc; ${#kernels[@]} kernels in all"
+echo "[stage1] OK: elf-exe fixed point $(sha "${TMP}/jotc2"); pe-exe $(sha "${TMP}/jotc2.exe"); Windows re-run ${windows}; ${#units[@]} units as .dll and .so; 4/4 examples, ${ex_runs} runs; Phase 4.3: ${phase43}; Phase 4.4: ${phase44}; Phase 4.5: ${phase45}; Phase 4.7.5: ${phase475}; static PIE: ${pies} elf-exe images; ${#sources[@]} sources certified; Phase 3.1: ${#dense[@]} kernels as .dll and .so, certified; Phase 3.2: ${#sparse[@]} kernels as .dll and .so, certified; Phase 3.3: ${#ai[@]} kernels as .dll and .so, certified; Phase 4.1: ${#rt[@]} kernels as .dll and .so, certified with wcet and zero_alloc; ${#kernels[@]} kernels in all"

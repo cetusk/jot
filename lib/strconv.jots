@@ -8,8 +8,6 @@
     %c7:u64 = const.u64(14757395258967641293)
     %t8:u64 = imul.hi_u64(%i3, %c7)
     %t9:u64 = bit.shr(%t8, 3)
-    %t10:u64 = imul(%t9, 10)
-    %t11:u64 = isub(%i3, %t10)
     %t12:u64 = iadd(%i2, 1)
     wave.yield(%t12, %t9)
   }
@@ -76,12 +74,10 @@
 }
 @fn strconv_put_byte(D:region_mut<u8,M>, M:u64, at:u64, b:u64) -> u64 {
   proof.stack_bound(64)
-  %t1:u64 = iadd(at, 0)
-  %b2:bool = cmp.lt(%t1, M)
+  %b2:bool = cmp.lt(at, M)
   wave.if (%b2) {
-    proof.bounds(%t1 < M)
     %t3:u8 = cast.trunc<u8>(b)
-    store.scalar(D, %t1, %t3)
+    store.scalar(D, at, %t3)
   }
   %c4:u64 = const.u64(1)
   %c5:u64 = const.u64(0)
@@ -232,7 +228,8 @@
   %t73:u64 = iadd(%c69, %t72)
   %t74:u64 = select.scalar(%t17, %t73, %t67)
   %t75:bool = bit.or(%b16, %t15)
-  %t76:bool = bit.xor(%t75, 1)
+  %t75n:bool = bit.xor(%t75, 1)
+  %t76:bool = bit.or(%t75n, %t17)
   %b77:bool = cmp.le(at, M)
   %t78:u64 = isub(M, at)
   %b79:bool = cmp.le(%t74, %t78)
@@ -290,11 +287,9 @@
 }
 @fn strconv_peek(S:region<u8,N>, N:u64, i:u64) -> u64 {
   proof.stack_bound(64)
-  %t1:u64 = iadd(i, 0)
-  %b2:bool = cmp.lt(%t1, N)
+  %b2:bool = cmp.lt(i, N)
   wave.if (%b2) -> (%y3:u64) {
-    proof.bounds(%t1 < N)
-    %l4:u8 = load.scalar<u8>(S, %t1)
+    %l4:u8 = load.scalar<u8>(S, i)
     %t5:u64 = cast.zext<u64>(%l4)
     wave.yield(%t5)
   }

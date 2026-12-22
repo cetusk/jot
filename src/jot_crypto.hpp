@@ -49,15 +49,23 @@ namespace jot {
     return diff == 0;
 }
 
-// Fills `out` from the operating system's CSPRNG (BCryptGenRandom; getrandom(2), or /dev/urandom on a kernel
-// without it). False: no randomness, the contents must not be used.
+// Fills `out` from the operating system's CSPRNG (BCryptGenRandom with the system-preferred generator; getrandom(2), or
+// /dev/urandom on a kernel without it), in pieces of at most 1 MiB. False: no randomness, the contents must not be used.
+// The one CSPRNG of the toolchain (Phase 4.7.5B): the contract gate and report keys, the proof cache, cap.random_bytes
+// (jot_cap_sys.hpp) and the names of jot build's temporary files.
 [[nodiscard]] inline bool os_random(std::span<uint8_t> out) noexcept {
+    constexpr size_t kPiece = size_t(1) << 20;
 #ifdef _WIN32
-    return BCryptGenRandom(nullptr, out.data(), ULONG(out.size()), BCRYPT_USE_SYSTEM_PREFERRED_RNG) >= 0;
+    for (size_t done = 0; done < out.size();) {
+        const size_t n = out.size() - done < kPiece ? out.size() - done : kPiece;
+        if (BCryptGenRandom(nullptr, out.data() + done, ULONG(n), BCRYPT_USE_SYSTEM_PREFERRED_RNG) < 0) return false;
+        done += n;
+    }
+    return true;
 #else
     size_t n = 0;
     while (n < out.size()) {
-        const ssize_t got = ::getrandom(out.data() + n, out.size() - n, 0);
+        const ssize_t got = ::getrandom(out.data() + n, out.size() - n < kPiece ? out.size() - n : kPiece, 0);
         if (got > 0) n += size_t(got);
         else if (got == 0 || errno != EINTR) break;
     }
@@ -67,7 +75,7 @@ namespace jot {
     struct stat st{};
     if (::fstat(fd, &st) == 0 && S_ISCHR(st.st_mode)) {
         while (n < out.size()) {
-            const ssize_t got = ::read(fd, out.data() + n, out.size() - n);
+            const ssize_t got = ::read(fd, out.data() + n, out.size() - n < kPiece ? out.size() - n : kPiece);
             if (got > 0) n += size_t(got);
             else if (got == 0 || errno != EINTR) break;
         }

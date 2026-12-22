@@ -549,7 +549,7 @@ public:
     CudaKernel() = default;
     CudaKernel(CudaKernel&& o) noexcept
         : mod_(std::exchange(o.mod_, nullptr)), fn_(std::exchange(o.fn_, nullptr)), cert_(std::move(o.cert_)), params_(std::move(o.params_)),
-          jit_log_(std::move(o.jit_log_)) {}
+          disjoint_(std::move(o.disjoint_)), jit_log_(std::move(o.jit_log_)) {}
     CudaKernel& operator=(CudaKernel&& o) noexcept {
         if (this != &o) {
             reset();
@@ -557,6 +557,7 @@ public:
             fn_ = std::exchange(o.fn_, nullptr);
             cert_ = std::move(o.cert_);
             params_ = std::move(o.params_);
+            disjoint_ = std::move(o.disjoint_);
             jit_log_ = std::move(o.jit_log_);
         }
         return *this;
@@ -608,7 +609,10 @@ public:
             return std::unexpected("cuda.refused_contract: the verification policy binds a different launch contract");
         }
         auto k = load_verified_ptx(b.cert, b.ptx, b.policy);
-        if (k) k->params_ = b.params;
+        if (k) {
+            k->params_ = b.params;
+            k->disjoint_ = b.policy.disjoint;
+        }
         return k;
     }
 
@@ -674,6 +678,33 @@ public:
             }
         }
         if (L.grid_dim[0] == 0 || L.grid_dim[1] == 0 || L.grid_dim[2] == 0) return {};
+        // Phase 4.7.5B: req region.disjoint / region.disjoint_all -- before any work reaches the device (an empty grid runs
+        // nothing), the declared extents [ptr, ptr + count * elem) of each pair must not overlap (an empty extent overlaps nothing)
+        std::map<std::string, uint64_t, std::less<>> sizes;
+        for (size_t i = 0; i < args.size() && i < params_.size(); ++i) {
+            if (params_[i].kind == PtxParamInfo::Kind::U64) sizes[params_[i].name] = args[i].bits;
+        }
+        for (const auto& [x, y] : disjoint_) {
+            uint64_t lo[2]{}, hi[2]{};
+            bool known = true;
+            for (int s = 0; s < 2; ++s) {
+                const std::string& nm = s == 0 ? x : y;
+                size_t i = 0;
+                while (i < params_.size() && params_[i].name != nm) ++i;
+                const auto n = i < params_.size() ? ptx_eval_count(params_[i].count, sizes) : std::nullopt;
+                const auto esz = i < params_.size() ? ptx_elem_bytes(params_[i].elem) : std::nullopt;
+                if (!n || !esz || (*esz != 0 && *n > UINT64_MAX / *esz) || args[i].bits > UINT64_MAX - *n * *esz) {
+                    known = false;
+                    break;
+                }
+                lo[s] = args[i].bits;
+                hi[s] = args[i].bits + *n * *esz;
+            }
+            if (!known) return std::unexpected(std::format("cuda.contract_violation: the extents of {} and {} (req region.disjoint) cannot be bounded", x, y));
+            if (lo[0] < hi[0] && lo[1] < hi[1] && lo[0] < hi[1] && lo[1] < hi[0]) {
+                return std::unexpected(std::format("cuda.contract_violation: regions {} and {} overlap (req region.disjoint)", x, y));
+            }
+        }
         const CudaDriver& d = CudaDriver::instance();
         if (auto c = d.make_current(); !c) return c;
         std::vector<uint64_t> store(args.size());
@@ -702,6 +733,7 @@ private:
     cu::CUfunction fn_ = nullptr;
     PtxCertificate cert_{};
     std::vector<PtxParamInfo> params_;
+    std::vector<std::pair<std::string, std::string>> disjoint_;  // req region.disjoint pairs of the build's policy
     std::string jit_log_;
 };
 

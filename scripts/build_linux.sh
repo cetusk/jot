@@ -19,15 +19,20 @@ command -v "${CXX}" >/dev/null 2>&1 || { echo "[build] compiler not found: ${CXX
 echo "[build] $("${CXX}" --version | head -n 1)"
 mkdir -p "${ROOT}/bin"
 
-build() {  # build <source> <exe>  (absolute source path: __FILE__-relative lookups work from any cwd)
-    echo "[build] ${1#"${ROOT}/"} -> ${2#"${ROOT}/"}"
-    "${CXX}" "${FLAGS[@]}" "$1" -o "$2" -ldl
+build() {  # build <exe> <source>...  (absolute source paths: __FILE__-relative lookups work from any cwd)
+    local exe="$1"
+    shift
+    local names=()
+    for s in "$@"; do names+=("${s#"${ROOT}/"}"); done
+    echo "[build] ${names[*]} -> ${exe#"${ROOT}/"}"
+    "${CXX}" "${FLAGS[@]}" "$@" -o "${exe}" -ldl
 }
 
 cd "${ROOT}"
-build "${ROOT}/src/jot_main.cpp" "${ROOT}/bin/jot"
+# Phase 4.7.5B: the CLI is two translation units (jot bench and its C++ baselines in jot_bench.cpp)
+build "${ROOT}/bin/jot" "${ROOT}/src/jot_main.cpp" "${ROOT}/src/jot_bench.cpp"
 if [[ -f "${ROOT}/tests/jot_adversarial_tests.cpp" ]]; then
-    build "${ROOT}/tests/jot_adversarial_tests.cpp" "${ROOT}/bin/jot_tests"
+    build "${ROOT}/bin/jot_tests" "${ROOT}/tests/jot_adversarial_tests.cpp"
 else
     echo "[build] tests/jot_adversarial_tests.cpp not present: skipping bin/jot_tests"
 fi

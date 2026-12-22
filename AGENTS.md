@@ -10,8 +10,9 @@ Read [skills/jot/SKILL.md](skills/jot/SKILL.md) before authoring `.jots` units, 
 
 | Directory | Role |
 |---|---|
-| `src/` | Stage 0 C++23 compiler, independent Minimal TCBs (`jot_tcb.hpp`, `jot_arm64_tcb.hpp`, `jot_ptx_tcb.hpp`), 3-tier hybrid verifier (`jot_hybrid_verify.hpp`), IR inliner (`jot_inline.hpp`), zero-linker PE/ELF/PTX emitters, capability & CUDA runtimes |
+| `src/` | Stage 0 C++23 compiler, independent Minimal TCBs (`jot_tcb.hpp`, `jot_arm64_tcb.hpp`, `jot_ptx_tcb.hpp`), 3-tier hybrid verifier (`jot_hybrid_verify.hpp`), IR inliner (`jot_inline.hpp`), zero-linker PE/ELF/PTX emitters, capability & CUDA runtimes; CLI in `jot_main.cpp` + `jot_cli.hpp`, `jot bench` harness in `jot_bench.cpp` |
 | `stage1/` | Self-hosted pure-`.jots` optimizing compiler `jotc` + independent `JOT-S1-CERT/1` machine-code verifier |
+| `stdlib/` | Verified single-unit containers & algorithms for C++ hosts (`Vec`, `RingBuf`, `HashMap`, Shell / LSD radix sort, UTF-8 search) |
 | `lib/` | Pure-`.jots` `@import` standard library (`math`, `prng`, `strconv`, `bytes`, `sort`, `dynvec`, `json`, `ecs`, `spatial`) |
 | `kernels/` | Certified HPC, AI, hard real-time (`proof.wcet_cycles` / `proof.zero_alloc`), and GPU PTX kernels |
 | `examples/` | Standalone zero-libc CLI applications (`pe-exe` / `elf-exe`) and language units |
@@ -26,6 +27,10 @@ Read [skills/jot/SKILL.md](skills/jot/SKILL.md) before authoring `.jots` units, 
 powershell -ExecutionPolicy Bypass -File scripts\build.ps1
 .\bin\jot.exe verify path\to\unit.jots                  # IR + JOT-CERT/6 + JOT-HYBRID/8
 .\bin\jot.exe verify path\to\unit.jots --only helper    # focused single-span check (jot.verify.only/1)
+.\bin\jot.exe view path\to\unit.jots --explain [--json]  # why each tier passed: proof provenance, WCET path, inliner trace
+.\bin\jot.exe run app.jots --sandbox .\work --allow stdio,fs_read --record run.jotlog   # sandboxed run + JOT-TRACE/1 capability log
+.\bin\jot.exe run --replay run.jotlog                  # deterministic replay of the recorded run
+.\bin\jot.exe build app.jots --format pe-exe -o app.exe --emit-map   # + app.exe.jotmap (PC -> file:line)
 .\bin\jot_tests.exe                                     # 49 adversarial suites (add --review for full sweep)
 powershell -ExecutionPolicy Bypass -File scripts\bootstrap_stage1.ps1
 ```

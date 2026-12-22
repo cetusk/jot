@@ -22,6 +22,11 @@
 #      as .dll and .so and examples/app_realtime_physics_sim as pe-exe and elf-exe, byte for byte the same; with 1 and 4 threads
 #      the pe-exe (and, with WSL, the elf-exe) gives the digest= of Stage 0's executable and ecs=ok; `--verify --only
 #      spatial_cell_id` names that span, a missing name is REJECTED with a non-zero exit
+#   6c. Phase 4.7.5 (a tree with lib/): jotc2.exe, jotc3.exe and the Linux process build the showcase applications (app_tetris,
+#      app_3d_viewer, app_sci_navier_stokes_2d) as pe-exe and elf-exe, byte for byte the same; the pe-exe images print what
+#      Stage 0's print (timings aside) and write the same images
+#   6d. every elf-exe jotc2.exe writes (jotc2 itself and the applications) is a static PIE: ELF64 ET_DYN without PT_INTERP;
+#      `--diag` turns an error into `ERROR <code> (<category>) <file>:<line>` with the code of the plain run
 #   7. self-certification: jotc2.exe, jotc3.exe and the Linux process run `--verify` on stage1/jotc.jots, the thirteen pure
 #      units, the fourteen kernels, the CLI examples, the Phase 4.3 / 4.4 sources and examples/spmv_csr_f32: one VERIFIED line, the same cert and ir_root everywhere, the ir_root of
 #      `jot verify` (Stage 0), and no file written; the rt_* kernels and ecs_physics_step_f32 also prove wcet and zero_alloc in both stages; a source that does not compile is an error with the same exit code
@@ -74,6 +79,20 @@ function Get-Verdict([string]$Compiler, [string]$Source) {
         throw "[stage1] unexpected verdict: $($r.Out)"
     }
     $r.Out
+}
+
+# <elf-exe>: a static PIE, ELF64 ET_DYN without PT_INTERP
+$script:Pies = 0
+function Assert-Pie([string]$Path) {
+    $b = [System.IO.File]::ReadAllBytes($Path)
+    if ($b.Length -lt 64 -or $b[0] -ne 0x7F -or $b[1] -ne 0x45 -or $b[2] -ne 0x4C -or $b[3] -ne 0x46 -or $b[4] -ne 2 -or [BitConverter]::ToUInt16($b, 16) -ne 3) {
+        throw "[stage1] $Path is not an ELF64 ET_DYN image"
+    }
+    $off = [BitConverter]::ToUInt64($b, 32); $ent = [BitConverter]::ToUInt16($b, 54); $num = [BitConverter]::ToUInt16($b, 56)
+    for ($i = 0; $i -lt $num; $i++) {
+        if ([BitConverter]::ToUInt32($b, [int]($off + $i * $ent)) -eq 3) { throw "[stage1] $Path has a PT_INTERP" }
+    }
+    $script:Pies++
 }
 
 function Invoke-Stage0([string]$Source, [string]$Output) {
@@ -380,12 +399,80 @@ try {
         $phase45 = "$($p45k.Count) kernel as .dll and .so, $($p45a.Count) application as pe-exe and elf-exe (1 and 4 threads: Stage 0's digest, ecs=ok), --verify --only, certified"
     }
 
+    Write-Host '[stage1] Phase 4.7.5 showcase applications by jotc2.exe and jotc3.exe, against Stage 0'
+    $p475a = @('app_tetris', 'app_3d_viewer', 'app_sci_navier_stokes_2d')
+    $phase475 = 'skipped (this tree has no lib directory)'
+    if (-not $hasLib) { $p475a = @(); Write-Host "[stage1]   Phase 4.7.5 $phase475" }
+    foreach ($e in $p475a) {
+        Copy-Item (Join-Path $Root "examples\$e.jots") (Join-Path $Tmp "examples\$e.jots")
+        Invoke-Stage0 "examples/$e.jots" (Join-Path $S0 "$e.exe")
+        foreach ($f in 'pe-exe', 'elf-exe') {
+            $x = if ($f -eq 'pe-exe') { "$e.exe" } else { "$e.elf" }
+            Invoke-Jotc $Jotc[2] "examples/$e.jots" (Join-Path $S2 $x) $f
+            Invoke-Jotc $Jotc[3] "examples/$e.jots" (Join-Path $Tmp "lib3\$x") $f
+            if ((Get-Sha (Join-Path $S2 $x)) -ne (Get-Sha (Join-Path $Tmp "lib3\$x"))) { throw "[stage1] $x from jotc2.exe and jotc3.exe differ" }
+            if ($linux -eq 'identical') {
+                $r = Invoke-Exe $wsl @('--cd', $Tmp, '--', './jotc2', "examples/$e.jots", "linux/$x", $f) $Tmp
+                if ($r.ExitCode -ne 0) { throw "[stage1] jotc2 as a Linux process: $e ($f): $($r.Out.Trim()) (exit $($r.ExitCode))" }
+                if ((Get-Sha (Join-Path $S2 $x)) -ne (Get-Sha (Join-Path $Tmp "linux\$x"))) { throw "[stage1] $x from Windows jotc2.exe and Linux jotc2 differ" }
+            }
+            Write-Host "[stage1]   $(Get-Sha (Join-Path $S2 $x))  $x ($((Get-Item (Join-Path $S2 $x)).Length) B)"
+        }
+        Assert-Pie (Join-Path $S2 "$e.elf")
+    }
+    # <example> <output file or -> <args>: the same exit code, output (timings aside) and image as the Stage 0 executable
+    $appRuns = 0
+    $appCases = @(
+        @('app_tetris', '-', @('bot', '42', '120')),
+        @('app_3d_viewer', 'view.bmp', @('render', 'view.bmp', 'cube', '35', '22', '100', '2')),
+        @('app_sci_navier_stokes_2d', '-', @('taylor', '32', '20', '2')),
+        @('app_sci_navier_stokes_2d', 'ns.ppm', @('vortex', 'ns.ppm', '32', '10', '2')))
+    if ($p475a.Count -gt 0) {
+        foreach ($c in $appCases) {
+            $e = $c[0]; $img = $c[1]; $args475 = $c[2]
+            $first = $null
+            foreach ($d in $S0, $S2) {
+                if ($img -ne '-') { Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $d $img) }
+                $r = Invoke-Exe (Join-Path $d "$e.exe") $args475 $d
+                $out = $r.Out -creplace '(elapsed_ms|fps)=[0-9.]+', ''
+                if ($r.ExitCode -ne 0 -or $out -cnotmatch 'digest=0x') { throw "[stage1] $e $($args475 -join ' ') ($(Split-Path -Leaf $d)): exit $($r.ExitCode): $($r.Out.Trim())" }
+                if ($null -eq $first) { $first = $out } elseif ($out -cne $first) { throw "[stage1] $e $($args475 -join ' '): output differs from the Stage 0 executable" }
+            }
+            if ($img -ne '-') {
+                if (-not (Test-Path (Join-Path $S0 $img))) { throw "[stage1] $e $($args475 -join ' '): no $img" }
+                if ((Get-Sha (Join-Path $S0 $img)) -ne (Get-Sha (Join-Path $S2 $img))) { throw "[stage1] $e $($args475 -join ' '): $img differs from the Stage 0 executable" }
+            }
+            $dg = [regex]::Match($first, 'digest=0x[0-9a-f]*').Value
+            Write-Host "[stage1]   $e $($args475 -join ' ') -> $dg"
+            $appRuns++
+        }
+        $phase475 = "$($p475a.Count) applications as pe-exe and elf-exe, $appRuns runs against Stage 0, certified"
+    }
+
+    Write-Host '[stage1] static PIE and --diag'
+    Assert-Pie $Elf2
+    foreach ($e in $p45a) { Assert-Pie (Join-Path $S2 "$e.elf") }
+    Write-Host "[stage1]   $script:Pies elf-exe images: ELF64 ET_DYN, no PT_INTERP"
+    $bad = Join-Path $Tmp 'bad.jots'
+    [System.IO.File]::WriteAllText($bad, "@module(bad)`n")
+    $diag = $null
+    foreach ($n in 2, 3) {
+        $plain = Invoke-Exe $Jotc[$n] @($bad, '--verify') $Root
+        $r = Invoke-Exe $Jotc[$n] @($bad, '--verify', '--diag') $Root
+        if ($r.ExitCode -ne $plain.ExitCode -or $r.Out -cnotmatch "\AERROR $($plain.ExitCode) \([a-z:_=0-9x ]+\) .*bad\.jots:\d+\n\z") {
+            throw "[stage1] jotc$n.exe bad.jots --verify --diag: $($r.Out.Trim()) (exit $($r.ExitCode), plain exit $($plain.ExitCode))"
+        }
+        if ($null -ne $diag -and $r.Out -cne $diag) { throw '[stage1] --diag: jotc2.exe and jotc3.exe differ' }
+        $diag = $r.Out
+    }
+    Write-Host "[stage1]   $($diag.Trim()) (exit $($plain.ExitCode))"
+
     Write-Host '[stage1] certificates (--verify)'
     $stray = Join-Path $Root '--verify'
     if (Test-Path -LiteralPath $stray) { throw "[stage1] $stray exists" }
     $sources = @('stage1/jotc') + $units + @($examples | ForEach-Object { "examples/$_" })
     foreach ($d in 'examples', 'stdlib') { Copy-Item (Join-Path $Root "$d\*.jots") (Join-Path $Tmp $d) -Force }   # with the imported files
-    foreach ($u in $sources + @($apps | ForEach-Object { "examples/$_" }) + $kernels + 'examples/spmv_csr_f32' + $p43k + @($p43a | ForEach-Object { "examples/$_" }) + $p45k + @($p45a | ForEach-Object { "examples/$_" })) {
+    foreach ($u in $sources + @($apps | ForEach-Object { "examples/$_" }) + $kernels + 'examples/spmv_csr_f32' + $p43k + @($p43a | ForEach-Object { "examples/$_" }) + $p45k + @($p45a | ForEach-Object { "examples/$_" }) + @($p475a | ForEach-Object { "examples/$_" })) {
         $line = Get-Verdict $Jotc[2] "$u.jots"
         if ((Get-Verdict $Jotc[3] "$u.jots") -cne $line) { throw "[stage1] $u --verify: jotc2.exe and jotc3.exe differ" }
         if ($linux -eq 'identical') {
@@ -407,7 +494,7 @@ try {
     }
     if ((Test-Path -LiteralPath $stray) -or (Test-Path -LiteralPath (Join-Path $Tmp '--verify'))) { throw '[stage1] --verify wrote a file' }
 
-    Write-Host "[stage1] OK: pe-exe fixed point $(Get-Sha $Jotc[2]); elf-exe $(Get-Sha $Elf2); Linux re-run $linux; $($units.Count) units as .dll and .so; 4/4 examples, $($runs.Count) runs; Phase 4.3: $phase43; Phase 4.4: $phase44; Phase 4.5: $phase45; $(@($sources).Count) sources certified; Phase 3.1: $($dense.Count) kernels as .dll and .so, certified; Phase 3.2: $($sparse.Count) kernels as .dll and .so, certified; Phase 3.3: $($ai.Count) kernels as .dll and .so, certified; Phase 4.1: $($rt.Count) kernels as .dll and .so, certified with wcet and zero_alloc; $($kernels.Count) kernels in all"
+    Write-Host "[stage1] OK: pe-exe fixed point $(Get-Sha $Jotc[2]); elf-exe $(Get-Sha $Elf2); Linux re-run $linux; $($units.Count) units as .dll and .so; 4/4 examples, $($runs.Count) runs; Phase 4.3: $phase43; Phase 4.4: $phase44; Phase 4.5: $phase45; Phase 4.7.5: $phase475; static PIE: $script:Pies elf-exe images; $(@($sources).Count) sources certified; Phase 3.1: $($dense.Count) kernels as .dll and .so, certified; Phase 3.2: $($sparse.Count) kernels as .dll and .so, certified; Phase 3.3: $($ai.Count) kernels as .dll and .so, certified; Phase 4.1: $($rt.Count) kernels as .dll and .so, certified with wcet and zero_alloc; $($kernels.Count) kernels in all"
 } finally {
     if (Test-Path $Tmp) { Remove-Item -Recurse -Force $Tmp }
 }

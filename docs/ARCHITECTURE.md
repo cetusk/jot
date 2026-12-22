@@ -1,5 +1,12 @@
 # jot システムアーキテクチャ仕様書（v0.3）
 
+> **⚠ 歴史的スナップショット（Historical early-design snapshot, v0.3）**
+> この文書は初期設計段階（v0.3）の全体設計であり、現在の実装とは一致しない箇所があります。現行の言語・ツールチェーン仕様は
+> [docs/ROADMAP.md](ROADMAP.md)、各フェーズ仕様 `docs/PHASE_*_SPEC.md`（最新：[PHASE_4_6_SPEC.md](PHASE_4_6_SPEC.md) /
+> [PHASE_4_7_SPEC.md](PHASE_4_7_SPEC.md) / [PHASE_4_7_5_SPEC.md](PHASE_4_7_5_SPEC.md)）、および
+> [skills/jot/SKILL.md](../skills/jot/SKILL.md)（`.jots` 記述・検証・ビルドの実用リファレンス）を正としてください。
+> *This document is kept for its design rationale only; the phase specs and `skills/jot/SKILL.md` are authoritative.*
+
 ## 1. 背景：なぜ C / C++ / Fortran（LLVM / GCC）を超えられるのか
 
 既存の高速言語（C、C++、Fortran、Rust）とそのコンパイラ基盤（LLVM、GCC）は極めて高度に発達していますが、**「人間が手で書き、目で読み、数秒のコンパイル待ち時間で開発する」**という前提に縛られているため、以下の構造的な性能取りこぼしを抱えています。

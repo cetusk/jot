@@ -1,5 +1,12 @@
 # jot プロトコル概念・プリミティブ仕様（Draft v0.3）
 
+> **⚠ 歴史的スナップショット（Historical early-design snapshot, v0.3）**
+> この文書は初期設計段階（v0.3）のプロトコル概念仕様であり、現在の実装とは一致しない箇所があります。現行の言語・ツールチェーン仕様は
+> [docs/ROADMAP.md](ROADMAP.md)、各フェーズ仕様 `docs/PHASE_*_SPEC.md`（最新：[PHASE_4_6_SPEC.md](PHASE_4_6_SPEC.md) /
+> [PHASE_4_7_SPEC.md](PHASE_4_7_SPEC.md) / [PHASE_4_7_5_SPEC.md](PHASE_4_7_5_SPEC.md)）、および
+> [skills/jot/SKILL.md](../skills/jot/SKILL.md)（`.jots` 記述・検証・ビルドの実用リファレンス）を正としてください。
+> *This document is kept for its design rationale only; the phase specs and `skills/jot/SKILL.md` are authoritative.*
+
 ## 1. 二面エンコーディングと4層分離IR（Bijective Dual Encoding & 4-Layer IR）
 
 **jot** は人間用のテキスト構文を持たず、互いに1対1（完全可逆）で変換可能な2つの表現形態のみを正規仕様とします。
