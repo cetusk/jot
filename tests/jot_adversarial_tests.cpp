@@ -17977,6 +17977,625 @@ void review_phase_4_7_5(const fs::path& dir,std::string_view bench,const phase44
 #endif
 }
 
+// 51. Each import is exercised through an ordinary standalone entry point.
+// Compare binary stdout on the host, independently of the library under test.
+namespace phase48 {
+using phase445::Review;
+using s1::put;
+using U = uint64_t;
+constexpr U bad = UINT64_MAX;
+
+std::string bytes(std::string_view hex) {
+    std::string out;
+    while (!hex.empty()) {
+        unsigned v = 0;
+        check(hex.size() >= 2, "4.8 odd hex fixture");
+        const auto [p,ec] = std::from_chars(hex.data(),hex.data()+2,v,16);
+        check(ec == std::errc{} && p == hex.data()+2,"4.8 invalid hex fixture");
+        out += char(v);
+        hex.remove_prefix(2);
+    }
+    return out;
+}
+
+std::string sequence(unsigned first, unsigned count) {
+    std::string out;
+    for (unsigned i=0; i<count; ++i) out += char(first+i);
+    return out;
+}
+
+std::string words(std::initializer_list<U> data) {
+    return {reinterpret_cast<const char*>(data.begin()),data.size()*sizeof(U)};
+}
+
+struct Stage {
+    fs::path dir;
+    bool self;
+    Review expect;
+
+    void test(bool ok, const std::string& name) const {
+        expect(ok,("4.8 "+name).c_str());
+    }
+
+    fs::path build(const std::string& input, const std::string& name) const {
+        const auto output = "qa48_"+name+(self ? "1.exe" : "0.exe");
+        const auto [rc,log] = self ? s1::child(dir/s3::compiler,{input,"--verify","--diag"})
+                                   : phase43::cli(dir,"verify "+input+" --no-cache");
+        const bool verified = !rc && log.contains(self ? " cert=" : "RESULT: VERIFIED");
+        test(verified,"verify "+input+(verified ? "" : " "+log));
+        if (!verified) return {};
+        const auto [status,msg] = self ? s1::child(dir/s3::compiler,{input,output,s3::native})
+                                       : phase43::cli(dir,"build "+input+" --no-cache --format "+s3::native+" -o "+output);
+        const bool built = !status && fs::is_regular_file(dir/output) && msg.contains(self ? "BUILT " : "JOT-HYBRID/8 VERIFIED");
+        test(built,"build "+input+(built ? "" : " "+msg));
+        return built ? dir/output : fs::path{};
+    }
+};
+
+struct Region { std::string name, type; };
+struct Probe {
+    std::string lib, params, names, req, decl, body, regs;
+    unsigned id = 0;
+    std::vector<std::pair<std::string,std::string>> outputs;
+
+    Probe(std::string module, std::initializer_list<Region> buffers) : lib(std::move(module)) {
+        const auto region = [&](const Region& r) {
+            if (!names.empty()) { names += ", "; params += ", "; }
+            names += r.name;
+            params += r.name+":region_mut<"+r.type+">";
+            req += "req proof.align("+r.name+", 8)\n  req proof.borrow("+r.name+", exclusive)\n  ";
+        };
+        region({"V","u64,1"});
+        add(R"(%zero:u64 = const.u64(0)
+  wave.for %i = 0 to 1 step 1 unroll(1) {
+    proof.terminates(steps = 1)
+    proof.affine_bounds(%i < 1)
+    store.scalar(V, %i, %zero)
+  })");
+        for (const auto& r : buffers) region(r);
+        regs = "V=>rcx, "+buffers.begin()[0].name+"=>rdx";
+        if (buffers.size()>1) regs += ", "+buffers.begin()[1].name+"=>r8";
+        req += "req region.disjoint_all("+names+")\n  ensures writes("+names+")";
+    }
+
+    std::string constant(std::string_view data) {
+        const auto name = "QA"+std::to_string(++id);
+        const auto hex = data.empty() ? "00" : to_hex(View(reinterpret_cast<const uint8_t*>(data.data()),data.size()));
+        decl += "@const bytes "+name+" = hex("+hex+")\n";
+        return name;
+    }
+    // Keep logical length separate, even for the empty message.
+    std::string slice(std::string_view data) {
+        return std::format("{}, {}, {}",constant(data),data.empty() ? 1 : data.size(),data.size());
+    }
+    void add(const std::string& line) { body += line+"\n  "; }
+    void call(const std::string& args) { add("call.direct("+args+")"); }
+    std::string value(const std::string& expr) {
+        auto v = "%r"+std::to_string(++id);
+        add(v+":u64 = "+expr);
+        return v;
+    }
+    void out(std::string name, const std::string& region, const std::string& want) {
+        if (!want.empty()) value(std::format("cap.stdio_write({}, {})",region,want.size()));
+        outputs.emplace_back(std::move(name),want);
+    }
+    void result(const std::string& name, const std::string& args, U want) {
+        const auto v = value("call.direct("+args+")");
+        add("store.scalar(V, 0, "+v+")");
+        out(name,"V",words({want}));
+    }
+    fs::path compile(const Stage& stage) const {
+        auto src = phase43::program(params,names,regs,
+            body+"%done:u64 = const.u64(0)\n  wave.return(%done)",req,decl);
+        src = s4::change(src,"grant(none)","grant(stdio)");
+        src = s4::change(src,"dim: V -> scalar","dim: V -> scalar, oracle: spec("+names+") == 0");
+        src = s4::change(src,"max_depth=8, max_stack_bytes=4096","max_depth=16, max_stack_bytes=16384");
+        const auto file = "qa48_"+lib+".jots";
+        put(stage.dir/file,"@import \"lib/"+lib+".jots\"\n"+src);
+        return stage.build(file,lib);
+    }
+    void compare(const Stage& stage, const std::string& data, size_t& at) const {
+        for (const auto& [name,want] : outputs) {
+            stage.test(at<=data.size() && data.compare(at,want.size(),want)==0,lib+" "+name);
+            at += want.size();
+        }
+    }
+    void run(const Stage& stage) const {
+        const auto exe = compile(stage);
+        if (exe.empty()) return;
+        const auto [rc,data] = s1::child(exe,{});
+        stage.test(!rc,lib+" native execution");
+        size_t at = 0;
+        compare(stage,data,at);
+        stage.test(data.size()==at,lib+" output length");
+    }
+};
+
+void crypto(const Stage& stage) {
+    Probe p("crypto",{{"Hash","u8,32"},{"Ctx","u64,32"},{"Buf","u8,8161"},{"Tag","u8,16"},{"Plain","u8,265"}});
+    const auto sha = [&](const std::string& data,const char* digest) {
+        const auto msg = p.constant(data);
+        const size_t n = data.size(), cap = n ? n : 1, split = std::min<size_t>(n,63);
+        const auto label = "SHA-256 bytes="+std::to_string(n);
+        p.call(std::format("crypto_sha256, {}, {}, {}, Hash",msg,cap,n));
+        p.out(label,"Hash",bytes(digest));
+        p.call("crypto_sha256_init, Ctx");
+        p.call(std::format("crypto_sha256_update, Ctx, {}, {}, 0, {}, 0",msg,cap,split));
+        p.call(std::format("crypto_sha256_update, Ctx, {}, {}, {}, {}, 0",msg,cap,split,n-split));
+        p.call("crypto_sha256_final, Ctx, Hash");
+        p.out(label+" streaming","Hash",bytes(digest));
+    };
+    sha("","e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+    sha("abc","ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    sha("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq",
+        "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1");
+    sha(std::string(64,'a'),"ffe054fe7ae0cb6dc65c3af9b61d5209f439851db43d0ba5997337df154668eb");
+    std::string multi;
+    for (int i=0;i<80;++i) multi += "01234567";
+    sha(multi,"594847328451bdfa85056225462cc1d867d877fb388df0ce35f25ab5562bfbb5");
+
+    const auto mac = [&](int tc,const std::string& key,const std::string& msg,const char* digest) {
+        const auto k = p.slice(key);
+        p.call("crypto_hmac_sha256, "+k+", "+p.slice(msg)+", Hash");
+        p.out("RFC 4231 #"+std::to_string(tc),"Hash",bytes(digest));
+    };
+    mac(1,std::string(20,'\x0b'),"Hi There","b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7");
+    mac(2,"Jefe","what do ya want for nothing?","5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843");
+    mac(3,std::string(20,'\xaa'),std::string(50,'\xdd'),"773ea91e36800e46854db8ebd09181a72959098b3ef8c122d9635514ced565fe");
+    mac(4,sequence(1,25),std::string(50,'\xcd'),"82558a389a443c0ea4cc819899f2083a85f0faa3e578f8077a2e3ff46729665b");
+    mac(5,std::string(20,'\x0c'),"Test With Truncation","a3b6167473100ee06e0c796c2955552b");
+    mac(6,std::string(131,'\xaa'),"Test Using Larger Than Block-Size Key - Hash Key First",
+        "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54");
+    mac(7,std::string(131,'\xaa'),"This is a test using a larger than block-size key and a larger than block-size data. "
+        "The key needs to be hashed before being used by the HMAC algorithm.",
+        "9b09ffa71b942fcb27635fbcd5b0e944bfdc63644f0713938a7f51535c3a35e2");
+
+    const auto hkdf = [&](int tc,const std::string& ikm,const std::string& salt,const std::string& info,
+                          const char* prk,const char* okm) {
+        const auto label = "RFC 5869 #"+std::to_string(tc);
+        const auto s = p.slice(salt), output = bytes(okm);
+        p.call("crypto_hkdf_extract, "+s+", "+p.slice(ikm)+", Hash");
+        p.out(label+" extract","Hash",bytes(prk));
+        p.result(label+" size","crypto_hkdf_expand, Hash, "+p.slice(info)+", Buf, 8161, "+std::to_string(output.size()),output.size());
+        p.out(label+" expand","Buf",output);
+    };
+    hkdf(1,std::string(22,'\x0b'),sequence(0,13),sequence(240,10),
+         "077709362c2e32df0ddc3f0dc47bba6390b6c73bb50f9c3122ec844ad7c2b3e5",
+         "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865");
+    hkdf(2,sequence(0,80),sequence(96,80),sequence(176,80),
+         "06a6b88c5853361a06104c9ceb35b45cef760014904671014a193f40c15fc244",
+         "b11e398dc80327a1c8e7f78c596a49344f012eda2d4efad8a050cc4c19afa97c59045a99cac7827271cb41c65e590e09"
+         "da3275600c2f09b8367793a9aca3db71cc30c58179ec3e87c14c01d5c1f3434f1d87");
+    hkdf(3,std::string(22,'\x0b'),"","","19ef24a32c717b167f33a91d6f648bdf96596776afdb6377ac434c1c293ccb04",
+         "8da4e775a563c18f715f802a063c5a31b8a11f5c5ee1879ec3454e5f3c738d2d9d201395faa4b61a96c8");
+    const auto expand = "crypto_hkdf_expand, Hash, "+p.slice("")+", Buf, 8161, ";
+    p.result("HKDF L=0",expand+"0",0);
+    p.result("HKDF L=8161",expand+"8161",bad);
+
+    const auto a = p.constant("abc"), b = p.constant("abc"), c = p.constant("abd");
+    p.result("equal","crypto_ct_eq, "+a+", 3, "+b+", 3, 3",1);
+    p.result("unequal","crypto_ct_eq, "+a+", 3, "+c+", 3, 3",0);
+    p.result("over capacity","crypto_ct_eq, "+a+", 3, "+b+", 3, 4",0);
+    p.call("crypto_memzero, Hash, 32, 32");
+    p.out("memzero","Hash",std::string(32,0));
+
+    const std::string ladies = "Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.";
+    const auto key = p.constant(sequence(0,32));
+    const auto chacha = [&](const char* nonce,const std::string& msg,const char* cipher) {
+        const auto iv = p.constant(bytes(nonce));
+        p.call(std::format("crypto_chacha20_xor, {}, {}, 1, {}, {}, Buf, 8161, {}",key,iv,p.constant(msg),msg.size(),msg.size()));
+        p.out(std::string("RFC 8439 ChaCha20 ")+nonce,"Buf",bytes(cipher));
+    };
+    chacha("000000090000004a00000000",std::string(64,0),
+           "10f1e7e4d13b5915500fdd1fa32071c4c7d1f4c733c068030422aa9ac3d46c4e"
+           "d2826446079faa0914c2d705d98b02a2b5129cd1de164eb9cbd083e8a2503c4e");
+    chacha("000000000000004a00000000",ladies,
+           "6e2e359a2568f98041ba0728dd0d6981e97e7aec1d4360c20a27afccfd9fae0bf91b65c5524733ab8f593dabcd62b357"
+           "1639d624e65152ab8f530c359f0861d807ca0dbf500d6a6156a38e088a22b65e52bc514d16ccf806818ce91ab7793736"
+           "5af90bbf74a35be6b40b8eedf2785e42874d");
+    const auto poly = p.constant(bytes("85d6be7857556d337f4452fe42d506a80103808afb0db2fd4abff6af4149f51b"));
+    p.call("crypto_poly1305, "+poly+", "+p.slice("Cryptographic Forum Research Group")+", Tag");
+    p.out("RFC 8439 Poly1305","Tag",bytes("a8061dc1305136c6c22b8baf0c0127a9"));
+
+    const auto aead = [&](const std::string& label,const std::string& k,const char* nonce,const char* aad,
+                          const std::string& msg,const char* cipher,const char* tag) {
+        const auto secret = p.constant(k), iv = p.constant(bytes(nonce)), ad = p.slice(bytes(aad));
+        const auto args = secret+", "+iv+", ";
+        p.call("crypto_aead_encrypt, "+args+ad+", "+p.slice(msg)+", Buf, 8161, Tag");
+        p.out(label+" ciphertext","Buf",bytes(cipher));
+        p.out(label+" tag","Tag",bytes(tag));
+        const auto data = p.slice(bytes(cipher)), auth = p.constant(bytes(tag));
+        const auto decrypt = [&](const std::string& test,const std::string& header,const std::string& mac16,bool ok) {
+            p.result(label+test,"crypto_aead_decrypt, "+args+header+", "+data+", "+mac16+", Plain, 265",ok);
+            p.out(label+test+" plaintext","Plain",ok ? msg : std::string(msg.size(),0));
+        };
+        auto wrong = bytes(tag), other = bytes(aad);
+        wrong.back() ^= 1;
+        other.front() ^= 1;
+        // Refill with actual plaintext before each rejection.
+        decrypt(" decrypt",ad,auth,true);
+        decrypt(" wrong tag",ad,p.constant(wrong),false);
+        decrypt(" refill",ad,auth,true);
+        decrypt(" wrong AAD",p.slice(other),auth,false);
+    };
+    aead("RFC 8439 2.8.2",sequence(128,32),"070000004041424344454647","50515253c0c1c2c3c4c5c6c7",ladies,
+         "d31a8d34648e60db7b86afbc53ef7ec2a4aded51296e08fea9e2b5a736ee62d63dbea45e8ca9671282fafb69da92728b"
+         "1a71de0a9e060b2905d6a5b67ecd3b3692ddbd7f2d778b8c9803aee328091b58fab324e4fad675945585808b4831d7bc3"
+         "ff4def08e4b7a9de576d26586cec64b6116","1ae10b594f09e26a7e902ecbd0600691");
+    aead("RFC 8439 A.5",bytes("1c9240a5eb55d38af333888604f6b5f0473917c1402b80099dca5cbc207075c0"),
+         "000000000102030405060708","f33388860000000000004e91",
+         "Internet-Drafts are draft documents valid for a maximum of six months and may be updated, replaced, or "
+         "obsoleted by other documents at any time. It is inappropriate to use Internet-Drafts as reference "
+         "material or to cite them other than as /\xe2\x80\x9cwork in progress./\xe2\x80\x9d",
+         "64a0861575861af460f062c79be643bd5e805cfd345cf389f108670ac76c8cb24c6cfc18755d43eea09ee94e382d26b0"
+         "bdb7b73c321b0100d4f03b7f355894cf332f830e710b97ce98c8a84abd0b948114ad176e008d33bd60f982b1ff37c855"
+         "9797a06ef4f0ef61c186324e2b3506383606907b6a7c02b0f9f6157b53c867e4b9166c767b804d46a59b5216cde7a4e9"
+         "9040c5a40433225ee282a1b0a06c523eaf4534d7f83fa1155b0047718cbc546a0d072b04b3564eea1b422273f548271a"
+         "0bb2316053fa76991955ebd63159434ecebb4e466dae5a1073a6727627097a1049e617d91d361094fa68f0ff779871303"
+         "05beaba2eda04df997b714d6c6f2c29a6ad5cb4022b02709b","eead9d67890cbb22392336fea1851f38");
+    p.run(stage);
+}
+
+void deflate(const Stage& stage) {
+    Probe p("deflate",{{"Src","u8,70000"},{"Zip","u8,71000"},{"Dst","u8,70000"},{"Tiny","u8,4"},
+                       {"H","u32,65536"},{"Wk","u16,66048"}});
+    p.result("CRC-32","deflate_crc32, "+p.slice("123456789"),0xcbf43926);
+    p.result("Adler-32","deflate_adler32, "+p.slice("Wikipedia"),0x11e60398);
+
+    // Python zlib.compress(b"hello",0/6), zlib.compress(b"abcde"*1000,6).
+    const auto stored = bytes("7801010500faff68656c6c6f062c0215");
+    const auto fixed = bytes("789ccb48cdc9c90700062c0215");
+    const auto dynamic = bytes("789cedc4390100000804a0ace7d3bf8229dc6020d5b391244992244992f4d901c67a8e02");
+    std::string text;
+    for (int i=0;i<1000;++i) text += "abcde";
+    const auto inflate = [&](const std::string& name,const std::string& data,const std::string& want = "") {
+        p.result(name,"zlib_decompress, "+p.slice(data)+", Dst, 70000, Wk",want.empty() ? bad : want.size());
+        if (!want.empty()) p.out(name+" bytes","Dst",want);
+    };
+    inflate("stored",stored,"hello");
+    inflate("fixed",fixed,"hello");
+    inflate("dynamic",dynamic,text);
+    inflate("method",bytes("7709")+stored.substr(2));
+    inflate("FCHECK",bytes("7800")+stored.substr(2));
+    inflate("FDICT",bytes("7820")+stored.substr(2));
+    inflate("reserved BTYPE",bytes("78010700000001"));
+    inflate("LEN/NLEN",bytes("7801010500fbff")+stored.substr(7));
+    inflate("truncated",fixed.substr(0,fixed.size()-1));
+    inflate("distance before output",bytes("780103020000030001"));
+    inflate("Adler trailer",fixed.substr(0,fixed.size()-1)+"!");
+    inflate("trailing byte",fixed+"!");
+    p.result("short inflate","zlib_decompress, "+p.slice(fixed)+", Tiny, 4, Wk",bad);
+    p.result("short deflate","zlib_compress, "+p.slice("hello")+", Tiny, 4, H",bad);
+
+    // Use stdin for the 64 KiB boundary, beyond the size of a literal.
+    p.add("%read:u64 = cap.stdio_read(Src, 70000)");
+    p.add("%ok:bool = cmp.le(%read, 70000)");
+    const auto n = p.value("select.scalar(%ok, %read, 0)");
+    const auto z = p.value("call.direct(zlib_compress, Src, 70000, "+n+", Zip, 71000, H)");
+    const auto size = p.value("call.direct(zlib_decompress, Zip, 71000, "+z+", Dst, 70000, Wk)");
+    p.add("store.scalar(V, 0, "+size+")");
+    p.value("cap.stdio_write(V, 8)");
+    p.value("cap.stdio_write(Zip, 3)");
+    p.value("cap.stdio_write(Dst, "+n+")");
+    const auto exe = p.compile(stage);
+    if (exe.empty()) return;
+    std::string noise;
+    uint32_t state = 17;
+    while (noise.size()<70000) {
+        state = state*1664525u+1013904223u;
+        noise += char(state>>24);
+    }
+    for (const auto& input : {std::string{},std::string("x"),text,noise.substr(0,4096),noise}) {
+        const auto [rc,data] = s1::child(exe,{},input);
+        size_t at = 0;
+        if (input.empty()) p.compare(stage,data,at);
+        else for (const auto& item : p.outputs) at += item.second.size();
+        const auto label = "zlib round trip bytes="+std::to_string(input.size());
+        stage.test(!rc && data.size()==at+11+input.size() && data.substr(at,8)==words({input.size()}) &&
+                   data.substr(at+8,2)==bytes("7801") && data.substr(at+11)==input,label);
+        if (input.size()==4096 || input.size()==70000)
+            stage.test(data.size()>at+10 && (data[at+10]&7)==(input.size()==4096 ? 1 : 0),label+" stored BFINAL/BTYPE");
+    }
+}
+
+void png(const Stage& stage) {
+    Probe p("png",{{"Img","u8,2048"},{"Rgb","u8,1024"},{"Work","u8,2048"},{"Meta","u64,2"},
+                   {"H","u32,65536"},{"Wk","u16,66048"}});
+    const auto decode = [&](const std::string& name,const std::string& input,U w=0,U h=0,const std::string& pixels="") {
+        p.result(name,"png_decode_rgb24, "+input+", Rgb, 1024, Meta, Work, 2048, Wk",w ? pixels.size() : bad);
+        p.out(name+" metadata","Meta",words({w,h}));
+        if (w) p.out(name+" RGB","Rgb",pixels);
+    };
+    for (auto [w,h] : {std::pair{1u,1u},{7u,5u},{17u,13u}}) {
+        const auto pixels = sequence(17,3*w*h);
+        const auto size = p.value(std::format("call.direct(png_encode_rgb24, {}, {}, {}, {}, Img, 2048, Work, 2048, H)",
+                                             p.constant(pixels),pixels.size(),w,h));
+        decode(std::format("{}x{}",w,h),"Img, 2048, "+size,w,h,pixels);
+    }
+    p.result("dimension limit","png_encode_rgb24, Rgb, 1024, 16777217, 1, Img, 2048, Work, 2048, H",bad);
+
+    // Independently filtered 3x5 rows (0..4), zlib.compress, split after
+    // seven bytes. Alternate headers and filter 5 have their own valid CRCs.
+    const auto sig = bytes("89504e470d0a1a0a");
+    const auto ihdr = bytes("0000000d49484452000000030000000508020000000f13c1f5");
+    const auto first = bytes("0000000749444154789c013200cdffc861cc440000003649444154");
+    const auto body = bytes("004ca2026ce05ee6780114ba6a102e4c6a88a6023e98f24ca6005ab40e0391eb4a510d4985c1fd0492ec463afa54ae08d0");
+    const auto end = bytes("0000000049454e44ae426082");
+    const auto chunks = first+bytes("00")+body+bytes("e25f14b591e392d4")+end;
+    const auto valid = sig+ihdr+chunks;
+    decode("all filters multi-IDAT",p.slice(valid),3,5,bytes("004ca2026ce05ee67814ba6a24e8b68e705c52525c708eb6e8246aba1478e65ee06c02a24c00be8658341a0a04"));
+    decode("signature",p.slice("!"+valid.substr(1)));
+    auto crc = valid;
+    crc[51] ^= 1;
+    decode("IDAT CRC",p.slice(crc));
+    decode("depth",p.slice(sig+bytes("0000000d49484452000000030000000510020000005f831db6")+chunks));
+    decode("color",p.slice(sig+bytes("0000000d4948445200000003000000050806000000807156a2")+chunks));
+    decode("filter 5",p.slice(sig+ihdr+first+bytes("05")+body+bytes("e35914baba5e9bfc")+end));
+    decode("truncated",p.slice(valid.substr(0,valid.size()-1)));
+    p.run(stage);
+}
+
+void http(const Stage& stage) {
+    Probe p("http",{{"Meta","u64,16"},{"Val","u64,2"},{"Head","u8,512"},{"Tiny","u8,8"}});
+    const std::string get = "GET /abc?q=1 HTTP/1.1\r\nX-Key:\t value \t\r\n\r\n";
+    const auto request = [&](const std::string& label,const std::string& wire,U status,const std::string& meta="") {
+        p.result(label,"http_parse_request, "+p.slice(wire)+", Meta",status);
+        p.out(label+" metadata","Meta",status==1 ? meta : std::string(128,0));
+    };
+    request("GET query",get,1,words({1,4,4,9,3,0,get.size(),1,11,1,0,3,0,get.size(),21,0}));
+    const auto prefix = "http_find_header, "+p.slice(get)+", ";
+    p.result("header case",prefix+p.slice("x-kEy")+", Val",1);
+    p.out("trim OWS","Val",words({get.find("value"),5}));
+    p.result("missing header",prefix+p.slice("other")+", Val",0);
+    p.out("missing metadata","Val",words({0,0}));
+    const std::string post = "POST / HTTP/1.1\r\nContent-Length: 3\r\nConnection: close\r\n\r\nabc";
+    request("POST close",post,1,words({3,5,1,6,0,3,post.size()-3,0,11,2,0,4,1,post.size(),15,0}));
+    const std::string old = "GET / HTTP/1.0\r\n", keep = old+"Connection: Keep-Alive\r\n\r\n";
+    request("1.0 default",old+"\r\n",1,words({1,4,1,5,0,0,18,0,10,0,0,3,0,18,14,0}));
+    request("1.0 keep-alive",keep,1,words({1,4,1,5,0,0,keep.size(),1,10,1,0,3,0,keep.size(),14,0}));
+    request("incomplete",old,0);
+    request("bad request line","GET / HTTP/2.0\r\n\r\n",bad);
+    request("bare LF",old+"X: one\ntwo\r\n\r\n",bad);
+    request("conflicting lengths",old+"Content-Length: 1\r\nContent-Length: 2\r\n\r\n",bad);
+    request("length and encoding",old+"Content-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n",bad);
+    request("folded header",old+"X: 1\r\n more\r\n\r\n",bad);
+
+    const auto type = p.slice("text/plain"), none = p.slice("");
+    const std::string ok = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 42\r\nConnection: keep-alive\r\n\r\n";
+    const std::string missing = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    p.result("200","http_write_response_head, Head, 512, 200, "+type+", 42, 1",ok.size());
+    p.out("200 head","Head",ok);
+    p.result("404","http_write_response_head, Head, 512, 404, "+none+", 0, 0",missing.size());
+    p.out("404 head","Head",missing);
+    p.result("invalid status","http_write_response_head, Head, 512, 99, "+none+", 0, 0",bad);
+    p.result("short head","http_write_response_head, Tiny, 8, 200, "+none+", 0, 0",bad);
+
+    const auto b64 = [&](const std::string& input,const std::string& encoded) {
+        const auto name = "Base64 "+encoded;
+        p.result(name+" encode","http_base64_encode, "+p.slice(input)+", Head, 512",encoded.size());
+        p.out(name+" encoded","Head",encoded);
+        p.result(name+" decode","http_base64_decode, "+p.slice(encoded)+", Head, 512",input.size());
+        p.out(name+" decoded","Head",input);
+    };
+    size_t n = 0;
+    for (const auto* s : {"","Zg==","Zm8=","Zm9v","Zm9vYg==","Zm9vYmE=","Zm9vYmFy"})
+        b64(std::string("foobar").substr(0,n++),s);
+    b64(bytes("00fffefb"),"AP/++w==");
+    for (const std::string s : {"Zg=","Zm!v","Z=8=","Zg==Zm9v","Zh==","Zm9="})
+        p.result("invalid Base64 "+s,"http_base64_decode, "+p.slice(s)+", Head, 512",bad);
+    p.run(stage);
+}
+
+void kv(const Stage& stage) {
+    Probe p("kv",{{"Wal","u8,64"},{"Frame","u64,8"},{"Idx","u64,20"},{"Val","u64,2"},
+                  {"Replay","u64,4"},{"Small","u64,12"}});
+    // Frame bytes from LE packing and zlib.crc32(header[0:12]+key+value).
+    const auto putA = bytes("31564b4a0100010001000000e58417fe6131");
+    const auto putB = bytes("31564b4a01000100010000009c86334c6232");
+    const auto delA = bytes("31564b4a0200010000000000faf618c861");
+    const auto a = p.constant("a1");
+    const auto fields = a+", 2, 0, 1, "+a+", 2, 1, ";
+    p.result("encode PUT","kv_encode_frame, 1, "+fields+"1, Wal, 64, 0",18);
+    p.result("encode DEL","kv_encode_frame, 2, "+fields+"0, Wal, 64, 18",17);
+    p.out("independent WAL","Wal",putA+delA);
+    p.result("decode PUT","kv_decode_frame, Wal, 64, 0, 35, Frame",18);
+    p.out("PUT fields","Frame",words({1,16,1,17,1,18,18,0}));
+    p.result("decode DEL","kv_decode_frame, Wal, 64, 18, 35, Frame",17);
+    p.out("DEL fields","Frame",words({2,34,1,35,0,17,35,0}));
+    p.result("short header","kv_decode_frame, Wal, 64, 18, 30, Frame",0);
+    p.result("short body","kv_decode_frame, Wal, 64, 18, 34, Frame",0);
+    p.result("encode DEL with value","kv_encode_frame, 2, "+fields+"1, Wal, 64, 0",bad);
+    auto corrupt = putA;
+    corrupt[12] ^= 1;
+    const auto reject = [&](const char* name,const std::string& data) {
+        p.result(name,"kv_decode_frame, "+p.constant(data)+", 18, 0, 18, Frame",bad);
+    };
+    reject("magic",bytes("30564b4a0100010001000000936518636131"));
+    reject("pad",bytes("31564b4a0101010001000000a6906ce96131"));
+    reject("DEL with value",bytes("31564b4a0200010001000000e63f20156131"));
+    reject("CRC",corrupt);
+
+    // a/e/i/m collide modulo four. At the load limit, replacement must
+    // look past the tombstone, then insertion must reuse it.
+    const auto data = p.constant("aeim1234")+", 8, ";
+    const auto keys = "Idx, 20, "+data+data;
+    const auto insert = "kv_index_put, Idx, 20, "+data;
+    p.result("slots","kv_index_init, Idx, 20",4);
+    p.result("put a",insert+"0, 1, 4, 1",1);
+    p.result("put e",insert+"1, 1, 5, 1",1);
+    p.result("put i",insert+"2, 1, 6, 1",1);
+    p.result("full",insert+"3, 1, 7, 1",bad);
+    p.result("del a","kv_index_del, "+keys+"0, 1",1);
+    p.result("replace e past tombstone",insert+"1, 1, 7, 1",2);
+    p.result("get e","kv_index_get, "+keys+"1, 1, Val",1);
+    p.out("replaced value","Val",words({7,1}));
+    p.result("reuse tombstone",insert+"3, 1, 4, 1",1);
+    p.result("live","kv_index_count, Idx, 20",3);
+    p.result("a absent","kv_index_get, "+keys+"0, 1, Val",0);
+    p.out("missing value","Val",words({0,0}));
+    p.result("chain intact","kv_index_get, "+keys+"2, 1, Val",1);
+    p.out("i value","Val",words({6,1}));
+
+    const auto replay = [&](const std::string& name,const std::string& log,U end,U frames,U status,U count) {
+        const std::string index = status==3 ? "Small, 12" : "Idx, 20";
+        p.result(name+" init","kv_index_init, "+index,status==3 ? 2 : 4);
+        p.result(name+" valid_end","kv_replay_wal, "+p.slice(log)+", "+index+", Replay",end);
+        p.out(name+" replay","Replay",words({frames,status,count,end}));
+    };
+    replay("clean",putA+putB+delA,53,3,0,1);
+    replay("torn header",putA+putB.substr(0,7),18,1,1,1);
+    replay("torn body",putA+putB.substr(0,17),18,1,1,1);
+    replay("last CRC",putB+corrupt,18,1,1,1);
+    replay("middle CRC",putB+corrupt+delA,18,1,2,1);
+    replay("index full",putA+putB,18,1,3,1);
+    p.run(stage);
+}
+
+void cli(const Stage& stage) {
+    Probe p("cli",{{"Num","u64,1"}});
+    const auto arg = p.slice("--a=b=c");
+    p.result("equal","cli_eq, "+arg+", "+p.slice("--a=b=c"),1);
+    p.result("case","cli_eq, "+arg+", "+p.slice("--A=b=c"),0);
+    p.result("prefix","cli_starts_with, "+arg+", "+p.slice("--a"),1);
+    p.result("long prefix","cli_starts_with, "+arg+", "+p.slice("--a=b=cd"),0);
+    p.result("flag","cli_is_flag, "+p.slice("--"),1);
+    p.result("dash","cli_is_flag, "+p.slice("-"),0);
+    p.result("first =","cli_find_eq, "+arg,3);
+    p.result("no =","cli_find_eq, "+p.slice("--a"),bad);
+    const auto parse = [&](const std::string& s,U ok,U v) {
+        p.result("parse "+s,"cli_parse_u64, "+p.slice(s)+", Num",ok);
+        p.out("value "+s,"Num",words({v}));
+    };
+    parse("0",1,0);
+    parse("18446744073709551615",1,UINT64_MAX);
+    parse("18446744073709551616",0,0);
+    parse("000042",1,42);
+    for (auto s : {"","1x","-1"," 2","000000000000000000000"}) parse(s,0,0);
+    p.run(stage);
+}
+
+// The bootstrap TempCache owns all executables, transcripts and data files.
+// Run Stage 1 on a fresh database, retaining Stage 0's bytes for comparison.
+void applications(const Stage& stage) {
+    const auto& dir = stage.dir;
+    const auto parity = [&](const std::string& name,const std::string& data) {
+        const auto file = dir/("ref48_"+name);
+        if (stage.self) stage.test(fs::exists(file) && file25(file)==data,name+" Stage 0/1 bytes");
+        else put(file,data);
+    };
+    const auto build = [&](const std::string& app) { return stage.build("examples/"+app+".jots",app); };
+    const auto run = [&](const fs::path& exe,std::vector<std::string> args,DWORD code=0) {
+        const auto [rc,out] = s1::child(exe,args);
+        stage.test(rc==code,std::format("{} {} exit {} expected {} {}",exe.filename().string(),args[0],rc,code,rc==code ? "" : out));
+        return out;
+    };
+    if (const auto exe = build("cli_zpack"); !exe.empty()) {
+        const std::string base = stage.self ? "zip481" : "zip480";
+        const auto raw = base+".raw", zip = base+".z", pngFile = base+".png", dest = base+".out";
+        const auto input = sequence(0,256);
+        put(dir/raw,input);
+        auto log = run(exe,{"compress",raw,zip});
+        auto z = file25(dir/zip);
+        stage.test(z==bytes("7801010001fffe")+input+bytes("adf67f81"),"zpack RFC 1950 stored stream");
+        parity("compressed",z);
+        log += run(exe,{"decompress",zip,dest});
+        stage.test(file25(dir/dest)==input,"zpack binary round trip");
+        parity("decompressed",file25(dir/dest));
+        put(dir/zip,z+"!");
+        log += run(exe,{"decompress",zip,dest},3);
+        // Legal RFC 1951 boundary streams, independently decoded by zlib.
+        // One stored block fills the window, then fixed distance code 29
+        // copies three bytes from exactly 32768 bytes back.
+        const auto window = sequence(0,32768);
+        put(dir/zip,bytes("7801000080ff7f")+window+bytes("03deff0f008b14c3b5"));
+        log += run(exe,{"decompress",zip,dest});
+        stage.test(file25(dir/dest)==window+window.substr(0,3),"zpack maximum distance");
+        // Dynamic literal lengths 1..15, 241 zeros, EOB length 15.
+        // The sole distance symbol has length 1.
+        put(dir/zip,bytes("780105e00190244992244922b1a87964f5ec3d")+std::string(120,0)+
+                    bytes("3c6af7bedfdfbffffef77fffeffffbfffdff01023f006a"));
+        log += run(exe,{"decompress",zip,dest});
+        stage.test(file25(dir/dest)==sequence(0,15),"zpack 15-bit literals and single distance");
+        log += run(exe,{"png-gen",pngFile,"17","13"});
+        auto img = file25(dir/pngFile);
+        parity("PNG",img);
+        const auto report = run(exe,{"png-check",pngFile});
+        stage.test(report=="OK 17x13 bytes=663 crc32=d76b8718\n","zpack pixel CRC");
+        log += report;
+        if (!img.empty()) img.back() ^= 1;
+        put(dir/pngFile,img);
+        log += run(exe,{"png-check",pngFile},3);
+        parity("zpack",log);
+        const auto bench = run(exe,{"bench","1024",base+".corpus"});
+        stage.test(bench.starts_with("BYTES=1024 COMP=497 RATIO=48.53 ") && bench.contains(" COMP_MBS=") &&
+                   bench.contains(" DECOMP_MBS=") && bench.ends_with(" CRC32=f6dbbff2\n"),"zpack bench");
+        const auto corpus = file25(dir/(base+".corpus"));
+        stage.test(corpus.size()==1024,"zpack corpus length");
+        parity("corpus",corpus);
+    }
+    if (const auto exe = build("app_aead_chat"); !exe.empty()) {
+        const auto out = run(exe,{"self-test"});
+        stage.test(out.contains("SELF-TEST PASS port=") && out.contains(" messages=8 relayed=8 bytes=2486 ") &&
+                   out.contains("tamper_rejected=2 plaintext_zeroed=2 timeout_kind=10 "),"chat loopback, rejection and zeroization");
+    }
+    if (const auto exe = build("app_kvdb"); !exe.empty()) {
+        const std::string db = stage.self ? "db481" : "db480";
+        std::string log;
+        const auto command = [&](std::vector<std::string> args,const std::string& expected,DWORD code=0) {
+            const auto out = run(exe,args,code);
+            stage.test(out==expected,"kvdb "+args[0]+" expected "+expected+" got "+out);
+            log += out;
+        };
+        command({"put",db,"a","1"},"OK\n");
+        command({"put",db,"b","2"},"OK\n");
+        command({"put",db,"a","3"},"OK\n");
+        command({"get",db,"a"},"3\n");
+        command({"del",db,"b"},"OK\n");
+        command({"get",db,"b"},"not found\n",1);
+        command({"stats",db},"KEYS=1 FRAMES=4 VALID_END=71 STATUS=0\n");
+        parity("wal",file25(dir/db));
+        command({"compact",db},"COMPACTED FRAMES=4 -> 1 BYTES=71 -> 18\n");
+        command({"stats",db},"KEYS=1 FRAMES=1 VALID_END=18 STATUS=0\n");
+        command({"get",db,"a"},"3\n");
+        stage.test(!fs::exists(dir/(db+".tmp")) && file25(dir/db).size()==18,"kvdb compact on disk");
+        parity("compact",file25(dir/db));
+        command({"crash-test",db+"crash"},"CRASH-TEST PASS KEYS=7 FRAMES=11 TORN_BYTES=45 VALID_END=331 COMPACT_FRAMES=7 COMPACT_BYTES=217\n");
+        command({"stats",db+"crash"},"KEYS=7 FRAMES=7 VALID_END=217 STATUS=0\n");
+        parity("recovered",file25(dir/(db+"crash")));
+        parity("kvdb",log);
+    }
+    if (const auto exe = build("app_tty_tetris"); !exe.empty()) {
+        const std::vector<std::string> script{"--script","aaahddwhcshahdwhzzh"};
+        const auto board = run(exe,script);
+        stage.test(board.contains("\x1b[") && board.ends_with("SCORE=191 LINES=0 PIECES=6 DIGEST=ed749c3f7951d884\n"),
+                   "scripted score, lines, pieces and digest");
+        stage.test(run(exe,script)==board,"scripted repeat");
+        parity("board",board);
+    }
+}
+
+void exercise(const Stage& stage) {
+    crypto(stage);
+    deflate(stage);
+    png(stage);
+    http(stage);
+    kv(stage);
+    cli(stage);
+    applications(stage);
+}
+} // namespace phase48
+
+void test_phase_4_8(const fs::path& dir) {
+    // Full runs populate examples selectively, filtered runs copy the tree.
+    for (const auto* file : {"cli_zpack.jots","app_aead_chat.jots","app_kvdb.jots","app_tty_tetris.jots"})
+        fs::copy_file(phase42::root/"examples"/file,dir/"examples"/file,fs::copy_options::overwrite_existing);
+    phase48::exercise({dir,false,[](bool ok,const char* name) { check(ok,name); }});
+}
+
+void review_phase_4_8(const fs::path& dir,const phase445::Review& expect) {
+    phase48::exercise({dir,true,expect});
+}
+
 bool review_checks(const Example& dot, const Example& filter, std::span<const Example> lowerings, const WaveSuite& w,
                    const GemmFixture& gemm, const SiliconPhysicsProfile& profile, const AotFixture& nt, const Phase21& phase21,
                    const Phase22& phase22, const StdlibKernels& phase23, const Phase24& phase24, const s1::Examples& standalone,
@@ -18194,6 +18813,10 @@ bool review_checks(const Example& dot, const Example& filter, std::span<const Ex
     review_phase_4_7_5(bootstrap_dir,bench,expect);
     const unsigned failed_475 = failures - failed_before_475;
     std::printf("[review] Phase 4.7.5: %u passed, %u failed\n", checks - before_475 - failed_475, failed_475);
+    const unsigned before_48 = checks, failed_before_48 = failures;
+    review_phase_4_8(bootstrap_dir,expect);
+    const unsigned failed_48 = failures - failed_before_48;
+    std::printf("[review] Phase 4.8: %u passed, %u failed\n", checks - before_48 - failed_48, failed_48);
     std::printf("[review] total: %u passed, %u failed\n", checks - failures, failures);
     return failures == 0;
 }
@@ -18258,10 +18881,10 @@ int main(int argc, char** argv) {
     if (argc == 3 && std::string_view(argv[1]) == "--suite") {
         const std::string_view n(argv[2]);
         const auto [end, ec] = std::from_chars(n.data(), n.data() + n.size(), selected);
-        if (ec != std::errc{} || end != n.data() + n.size() || selected > 50) selected = 0;
+        if (ec != std::errc{} || end != n.data() + n.size() || selected > 51) selected = 0;
     }
     if (argc != 1 && !review && !selected) {
-        std::fputs("usage: jot_tests [--review | --suite N (1..50)]\n", stderr);
+        std::fputs("usage: jot_tests [--review | --suite N (1..51)]\n", stderr);
         return 2;
     }
     const MxcsrGuard restore;
@@ -18305,7 +18928,7 @@ int main(int argc, char** argv) {
         const auto suite = [&](unsigned n, const char* name, auto test) {
             if (selected && selected != n) return;
             test();
-            std::printf("[%u/50] PASS  %s\n", n, name);
+            std::printf("[%u/51] PASS  %s\n", n, name);
         };
         suite(1, "IR codec, Merkle roots, SHA-256 and 4096 guarded decoder inputs", [&] {
             test_codec(dot);
@@ -18487,6 +19110,9 @@ int main(int argc, char** argv) {
         });
         suite(50, "Phase 4.7.5 verifier, replay, runtime, Stage 1, libraries and backend contracts", [&] {
             test_phase_4_7_5(bootstrap.path);
+        });
+        suite(51, "Phase 4.8 RFC vectors, zlib/PNG interoperability, HTTP, WAL, CLI and zero-libc applications", [&] {
+            test_phase_4_8(bootstrap.path);
         });
         if (review && !review_checks(dot, filter, filters, wave(), gemm(), profile(), nt(), p(), q(), lib(), caps(), standalone(), table(), bench(), bootstrap.path)) return 1;
         return 0;
