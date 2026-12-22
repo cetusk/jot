@@ -142,9 +142,9 @@ C++23 製 Stage 0 処理系から脱却し、**`jot` 自身で書かれた独立
   - Stage 1 拡張ランタイムの LZ77 圧縮（`emit_lz`・出力 24 種ビット一致）＋空行非書込（独立 TCB の無信頼原則厳守）により **Linux Peak RSS を大幅回収**：`fft_radix4_f32` `724` → **612–616 KiB**（-110 KiB・上限 768）、自己コンパイル `1,712` → **1,608 KiB**（-104 KiB・上限 1,800）。`app_realtime_physics_sim` 未キャッシュ検証も `4–5 分` → **2.85 s Win / 2.05 s Linux**（`app_tetris` 1.22 s）へ超高速化
   - `lib/` 5 モジュール修正・ARM64 累計スタック上限 `16384`・PTX `disjoint_all`・DNS/jotmap/CLI 修正・`jot_main.cpp` から `jot_bench.cpp`＋`jot_cli.hpp` 分離・`README`/`SKILL`/`AGENTS`/`stage1/README`/CI 週次 `--review`/`bootstrap_stage1` 3 大アプリ検証同期
   - Windows MSVC（`/W4 /WX`）/ Linux GCC 13.3（`-Wall -Wextra -Werror`）両環境で **警告 0・50/50 スイート（`--suite <N>` 追加）・1,575 Win / 1,577 Linux `--review` 検査全通過（0 failed）**、Stage 1 不動点（PE `701a6200…0949` / ELF 静的 PIE `71589d1c…3fea`）クロス OS 完全一致
-- **Phase 4.8（次期）**：実用標準ライブラリ ＆ 実戦アプリ群（外部ツール対決ベンチ付）
-  - `lib/crypto.jots`（定数時間 SHA-256 / HMAC / HKDF / ChaCha20-Poly1305）・`lib/deflate.jots` + `lib/png.jots`（RFC-1951 DEFLATE/zlib + PNG）・`lib/http.jots`・`lib/kv.jots`（WAL 耐障害 KV）・`lib/cli.jots`
-  - 実戦アプリ：`cli_zpack`（`zlib` 対決ベンチ）・`app_aead_chat`（`net_poll`＋暗号化マルチクライアント）・`app_kvdb`（クラッシュ耐性 ACID KV）・Raw TTY 対話アプリ
+- **Phase 4.8（進行中）**：実用標準ライブラリ ＆ 実戦アプリ群（外部ツール対決ベンチ付） — [PHASE_4_8_SPEC.md](PHASE_4_8_SPEC.md)
+  - 純粋 `.jots` 標準ライブラリ 6 モジュール：`lib/crypto.jots`（定数時間 SHA-256 / HMAC / HKDF / ChaCha20-Poly1305 AEAD）・`lib/deflate.jots`（RFC-1950/1951 圧縮＆全ブロック種展開・CRC-32/Adler-32）+ `lib/png.jots`（RFC-2083 PNG エンコード/デコード）・`lib/http.jots`（HTTP/1.1＋Base64）・`lib/kv.jots`（CRC-32 WAL 耐障害 KV エンジン）・`lib/cli.jots`
+  - ゼロ libc 実戦アプリ 4 本：`cli_zpack`（DEFLATE/PNG・C `zlib` 対決ベンチ）・`app_aead_chat`（`net_poll`＋CSPRNG＋ChaCha20-Poly1305 多重化暗号チャット）・`app_kvdb`（`fs_sync`/`fs_rename`/`fs_truncate` クラッシュ耐性 ACID KV DB）・`app_tty_tetris`（`tty_mode`/`tty_read_key`/`tty_size` Raw 端末テトリス）
 - **Phase 4.9（構想・選択）**：革新応用実証（動的再構成バイナリ ＆ 検証済みマイクロカーネル）
   - **4.9A：検証済み動的再構成バイナリ（Software-Defined Certified Silicon / `jot::MorphEngine`）**：固定 L0 `@axiom` のもとで、実行時の負荷・行列形状・疎率・デバイス変化に応じてバックグラウンドで特化 AVX2 / GPU PTX を ~10 ms で再合成 → 独立 Minimal TCB 検証 → `RW→RX` 封印 → 0 ジッター原子ホットスワップ（不正候補のライブ注入拒否まで視覚的に対比するリアルタイム・ブラウザデモ付）
   - **4.9B：フリースタンディング `L3 @silicon` ＆ 検証済みマイクロカーネル実証（`jot-os` on QEMU x86-64）**：ベアメタル出力（Multiboot2/PVH 静的 ELF・MMIO/ポート I/O 隔離ゲート・ページテーブル・IDT/タイマー割込・WCET 保証スケジューラ・Capability IPC）により「`jot` のみで最小検証済み OS が動く」システム言語としての究極の実証を行う
