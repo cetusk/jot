@@ -1,0 +1,883 @@
+@import "lib/deflate.jots"
+@import "lib/png.jots"
+@import "lib/cli.jots"
+@import "lib/strconv.jots"
+@module cli_zpack_mod
+@unit cli_zpack
+@cap.grant(stdio, fs_read, fs_write, clock, args)
+@const bytes TEXT = utf8("usage: cli_zpack compress <in> <out>       zlib (RFC 1950) compress a file\n       cli_zpack decompress <in> <out>     inflate a zlib stream (stored / fixed / dynamic blocks, Adler-32 checked)\n       cli_zpack png-gen <out.png> [W] [H]  procedural RGB24 PNG (default 256 x 256, 1..1024)\n       cli_zpack png-check <in.png>        decode a PNG, check every chunk CRC and the Adler-32\n       cli_zpack bench [bytes] [corpus]    compress + inflate a deterministic corpus (default 262144, max 4194304)\nfiles up to 4325375 bytes; exit 0 ok, 1 usage, 2 i/o error, 3 invalid data, 4 too large\nerror: cannot read the input fileerror: cannot write the output fileerror: input too large (cli_zpack handles at most 4325375 bytes)\nerror: invalid, corrupted or oversized zlib stream\nerror: invalid or corrupted PNG\nerror: W and H must be 1..1024, bench bytes 1..4194304\nerror: round trip mismatch\n (last_error kind= errno=)\n.x\ncompressed decompressed  ->  bytesPNG OK  bytes= crc32=BYTES= COMP= RATIO= COMP_MS= DECOMP_MS= COMP_MBS= DECOMP_MBS= CRC32={\"id\":,\"user\":\"\",\"score\":,\"tags\":[\"\",\"\"],\"ok\":true}\n\"],\"ok\":false}\n , .\nthe     of      and     to      in      is      that    for     it      with    as      was     on      are     by      this    data    value   stream  block   window  deflate huffman matrix  kernel  vector  packet  server  client  record  signal  buffer  ")
+@const bytes WLEN = hex(0302030202020403020402030203020404050605060707060606060606060606)
+@const bytes CMD_COMPRESS = utf8("compress")
+@const bytes CMD_DECOMPRESS = utf8("decompress")
+@const bytes CMD_PNG_GEN = utf8("png-gen")
+@const bytes CMD_PNG_CHECK = utf8("png-check")
+@const bytes CMD_BENCH = utf8("bench")
+@fn zp_put(D:region_mut<u8,4096>, at:u64, off:u64, len:u64) -> u64 {
+  proof.stack_bound(64)
+  %end:u64 = iadd(at, len)
+  %fits:bool = cmp.le(%end, 4096)
+  %src:u64 = iadd(off, len)
+  %ins:bool = cmp.le(%src, 1364)
+  %wrap:bool = cmp.ge(%end, at)
+  %swrap:bool = cmp.ge(%src, off)
+  %ok0:bool = bit.and(%fits, %ins)
+  %ok1:bool = bit.and(%ok0, %wrap)
+  %ok:bool = bit.and(%ok1, %swrap)
+  %z:u64 = const.u64(0)
+  %cnt:u64 = select.scalar(%ok, len, 0)
+  wave.while iter(%k = %z) -> (%kE) {
+    proof.terminates(max_steps = 4096)
+    %go:bool = cmp.lt(%k, %cnt)
+    wave.cond(%go)
+    %si:u64 = iadd(off, %k)
+    %di:u64 = iadd(at, %k)
+    proof.bounds(%si < 1364)
+    proof.bounds(%di < 4096)
+    %ch:u8 = const.load<u8>(TEXT, %si)
+    store.scalar(D, %di, %ch)
+    %k1:u64 = iadd(%k, 1)
+    wave.yield(%k1)
+  }
+  %r:u64 = iadd(at, %cnt)
+  wave.return(%r)
+}
+@fn zp_num(D:region_mut<u8,4096>, at:u64, v:u64) -> u64 {
+  proof.stack_bound(320)
+  %n:u64 = call.direct(strconv_fmt_u64, D, 4096, at, v)
+  %r:u64 = iadd(at, %n)
+  wave.return(%r)
+}
+@fn zp_hex8(D:region_mut<u8,4096>, at:u64, v:u64) -> u64 {
+  proof.stack_bound(192)
+  %in:bool = cmp.le(at, 4088)
+  %m:u64 = bit.and(v, 4294967295)
+  wave.if (%in) -> (%n:u64) {
+    %w:u64 = call.direct(strconv_put_hex, D, 4096, at, %m, 8)
+    wave.yield(%w)
+  }
+  wave.else {
+    %z:u64 = const.u64(0)
+    wave.yield(%z)
+  }
+  %r:u64 = iadd(at, %n)
+  wave.return(%r)
+}
+@fn zp_frac(D:region_mut<u8,4096>, at:u64, v:u64, scale:u64, nd:u64) -> u64 {
+  proof.stack_bound(640)
+  %ip:u64 = udiv.checked(v, scale, 0)
+  %m:u64 = imul(%ip, scale)
+  %fr:u64 = isub(v, %m)
+  %a1:u64 = call.direct(zp_num, D, at, %ip)
+  %a2:u64 = call.direct(zp_put, D, %a1, 910, 1)
+  %room:bool = cmp.le(%a2, 4080)
+  %nd1:u64 = select.scalar(%room, nd, 0)
+  %n:u64 = call.direct(strconv_put_dec, D, 4096, %a2, %fr, %nd1)
+  %r:u64 = iadd(%a2, %n)
+  wave.return(%r)
+}
+@fn zp_emit(D:region_mut<u8,4096>, len:u64, err:u64) -> u64 {
+  proof.stack_bound(256)
+  %fit:bool = cmp.le(len, 4096)
+  %l:u64 = select.scalar(%fit, len, 0)
+  %toerr:bool = cmp.ne(err, 0)
+  wave.if (%toerr) -> (%w:u64) {
+    %we:u64 = cap.stderr_write(D, %l)
+    wave.yield(%we)
+  }
+  wave.else {
+    %wo:u64 = cap.stdio_write(D, %l)
+    wave.yield(%wo)
+  }
+  %ok:bool = cmp.eq(%w, %l)
+  %r:u64 = select.scalar(%ok, 0, 2)
+  wave.return(%r)
+}
+@fn zp_fail(D:region_mut<u8,4096>, off:u64, len:u64, code:u64) -> u64 {
+  proof.stack_bound(256)
+  %a:u64 = call.direct(zp_put, D, 0, off, len)
+  %w:u64 = call.direct(zp_emit, D, %a, 1)
+  wave.return(code)
+}
+@fn zp_fail_io(D:region_mut<u8,4096>, off:u64, len:u64) -> u64 {
+  proof.stack_bound(1024)
+  %e:u64 = cap.last_error()
+  %kind:u64 = bit.shr(%e, 32)
+  %eno:u64 = bit.and(%e, 4294967295)
+  %a1:u64 = call.direct(zp_put, D, 0, off, len)
+  %a2:u64 = call.direct(zp_put, D, %a1, 883, 18)
+  %a3:u64 = call.direct(zp_num, D, %a2, %kind)
+  %a4:u64 = call.direct(zp_put, D, %a3, 901, 7)
+  %a5:u64 = call.direct(zp_num, D, %a4, %eno)
+  %a6:u64 = call.direct(zp_put, D, %a5, 908, 2)
+  %w:u64 = call.direct(zp_emit, D, %a6, 1)
+  %two:u64 = const.u64(2)
+  wave.return(%two)
+}
+@fn zp_path(i:u64, P:region_mut<u8,4096>) -> u64 {
+  proof.stack_bound(128)
+  %argc:u64 = cap.args_count()
+  %has:bool = cmp.lt(i, %argc)
+  wave.if (%has) -> (%l:u64) {
+    %n:u64 = cap.args_copy(i, P, 4096)
+    wave.yield(%n)
+  }
+  wave.else {
+    %z:u64 = const.u64(0)
+    wave.yield(%z)
+  }
+  %lm1:u64 = isub(%l, 1)
+  %ok:bool = cmp.lt(%lm1, 4095)
+  %r:u64 = select.scalar(%ok, %l, 0)
+  wave.return(%r)
+}
+@fn zp_argu(i:u64, P:region_mut<u8,4096>, M:region_mut<u64,8>, dflt:u64) -> u64 {
+  proof.stack_bound(512)
+  %argc:u64 = cap.args_count()
+  %has:bool = cmp.lt(i, %argc)
+  wave.if (%has) -> (%v:u64) {
+    %n:u64 = cap.args_copy(i, P, 4096)
+    %ok:u64 = call.direct(cli_parse_u64, P, 4096, %n, M)
+    %x:u64 = load.scalar<u64>(M, 0)
+    %okb:bool = cmp.ne(%ok, 0)
+    %bad:u64 = const.u64(18446744073709551615)
+    %r:u64 = select.scalar(%okb, %x, %bad)
+    wave.yield(%r)
+  }
+  wave.else {
+    wave.yield(dflt)
+  }
+  wave.return(%v)
+}
+@fn zp_report(Q:region_mut<u8,4096>, off:u64, len:u64, n:u64, c:u64) -> u64 {
+  proof.stack_bound(512)
+  %a1:u64 = call.direct(zp_put, Q, 0, off, len)
+  %a2:u64 = call.direct(zp_num, Q, %a1, n)
+  %a3:u64 = call.direct(zp_put, Q, %a2, 937, 4)
+  %a4:u64 = call.direct(zp_num, Q, %a3, c)
+  %a5:u64 = call.direct(zp_put, Q, %a4, 941, 6)
+  %a6:u64 = call.direct(zp_put, Q, %a5, 912, 1)
+  %r:u64 = call.direct(zp_emit, Q, %a6, 0)
+  wave.return(%r)
+}
+@fn zp_zlib(Cap:u64, A:region_mut<u8,Cap>, B:region_mut<u8,Cap>, H:region_mut<u32,65536>, Wk:region_mut<u16,66048>, P:region_mut<u8,4096>, Q:region_mut<u8,4096>, inflate:u64) -> u64 {
+  proof.stack_bound(4096)
+  %none:u64 = const.u64(18446744073709551615)
+  %pl:u64 = call.direct(zp_path, 1, P)
+  %ql:u64 = call.direct(zp_path, 2, Q)
+  %p0:bool = cmp.ne(%pl, 0)
+  %q0:bool = cmp.ne(%ql, 0)
+  %args:bool = bit.and(%p0, %q0)
+  wave.if (%args) -> (%rc:u64) {
+    %n:u64 = cap.fs_read(P, %pl, A, Cap)
+    %rbad:bool = cmp.eq(%n, %none)
+    %big:bool = cmp.ge(%n, Cap)
+    wave.if (%rbad) -> (%rc1:u64) {
+      %f1:u64 = call.direct(zp_fail_io, Q, 585, 33)
+      wave.yield(%f1)
+    }
+    wave.else {
+      wave.if (%big) -> (%rc2:u64) {
+        %f2:u64 = call.direct(zp_fail, Q, 653, 65, 4)
+        wave.yield(%f2)
+      }
+      wave.else {
+        %dec:bool = cmp.ne(inflate, 0)
+        wave.if (%dec) -> (%c:u64) {
+          %d0:u64 = call.direct(zlib_decompress, A, Cap, %n, B, Cap, Wk)
+          wave.yield(%d0)
+        }
+        wave.else {
+          %c0:u64 = call.direct(zlib_compress, A, Cap, %n, B, Cap, H)
+          wave.yield(%c0)
+        }
+        %cbad:bool = cmp.eq(%c, %none)
+        wave.if (%cbad) -> (%rc3:u64) {
+          %ecode:u64 = select.scalar(%dec, 3, 4)
+          %eoff:u64 = select.scalar(%dec, 718, 653)
+          %elen:u64 = select.scalar(%dec, 51, 65)
+          %f3:u64 = call.direct(zp_fail, Q, %eoff, %elen, %ecode)
+          wave.yield(%f3)
+        }
+        wave.else {
+          %cin:bool = cmp.le(%c, Cap)
+          %cw:u64 = select.scalar(%cin, %c, 0)
+          %w:u64 = cap.fs_write(Q, %ql, B, %cw)
+          %wok:bool = cmp.eq(%w, %c)
+          wave.if (%wok) -> (%rc4:u64) {
+            %moff:u64 = select.scalar(%dec, 924, 913)
+            %mlen:u64 = select.scalar(%dec, 13, 11)
+            %f4:u64 = call.direct(zp_report, Q, %moff, %mlen, %n, %c)
+            wave.yield(%f4)
+          }
+          wave.else {
+            %f5:u64 = call.direct(zp_fail_io, Q, 618, 35)
+            wave.yield(%f5)
+          }
+          wave.yield(%rc4)
+        }
+        wave.yield(%rc3)
+      }
+      wave.yield(%rc2)
+    }
+    wave.yield(%rc1)
+  }
+  wave.else {
+    %u:u64 = call.direct(zp_fail, Q, 0, 585, 1)
+    wave.yield(%u)
+  }
+  wave.return(%rc)
+}
+@fn zp_set(A:region_mut<u8,Cap>, Cap:u64, i:u64, v:u64) -> u64 {
+  proof.stack_bound(64)
+  %in:bool = cmp.lt(i, Cap)
+  wave.if (%in) {
+    %b:u8 = cast.trunc<u8>(v)
+    store.scalar(A, i, %b)
+  }
+  %r:u64 = iadd(i, 1)
+  wave.return(%r)
+}
+@fn zp_lit(A:region_mut<u8,Cap>, Cap:u64, at:u64, off:u64, len:u64) -> u64 {
+  proof.stack_bound(192)
+  %z:u64 = const.u64(0)
+  wave.while iter(%k = %z) -> (%kE) {
+    proof.terminates(max_steps = 64)
+    %g0:bool = cmp.lt(%k, len)
+    %g1:bool = cmp.lt(%k, 64)
+    %go:bool = bit.and(%g0, %g1)
+    wave.cond(%go)
+    %si:u64 = iadd(off, %k)
+    %sin:bool = cmp.lt(%si, 1364)
+    %si2:u64 = select.scalar(%sin, %si, 0)
+    %ch:u8 = const.load<u8>(TEXT, %si2)
+    %cv:u64 = cast.zext<u64>(%ch)
+    %di:u64 = iadd(at, %k)
+    %u:u64 = call.direct(zp_set, A, Cap, %di, %cv)
+    %k1:u64 = iadd(%k, 1)
+    wave.yield(%k1)
+  }
+  %r:u64 = iadd(at, %kE)
+  wave.return(%r)
+}
+@fn zp_rand(M:region_mut<u64,8>) -> u64 {
+  proof.stack_bound(64)
+  %s:u64 = load.scalar<u64>(M, 7)
+  %g:u64 = const.u64(11400714819323198485)
+  %s1:u64 = iadd(%s, %g)
+  store.scalar(M, 7, %s1)
+  %a1:u64 = bit.shr(%s1, 30)
+  %a2:u64 = bit.xor(%s1, %a1)
+  %m1:u64 = const.u64(13787848793156543929)
+  %a3:u64 = imul(%a2, %m1)
+  %a4:u64 = bit.shr(%a3, 27)
+  %a5:u64 = bit.xor(%a3, %a4)
+  %m2:u64 = const.u64(10723151780598845931)
+  %a6:u64 = imul(%a5, %m2)
+  %a7:u64 = bit.shr(%a6, 31)
+  %r:u64 = bit.xor(%a6, %a7)
+  wave.return(%r)
+}
+@fn zp_word(A:region_mut<u8,Cap>, Cap:u64, at:u64, M:region_mut<u64,8>) -> u64 {
+  proof.stack_bound(512)
+  %r:u64 = call.direct(zp_rand, M)
+  %sh:u64 = bit.shr(%r, 17)
+  %w:u64 = bit.and(%sh, 31)
+  %l8:u8 = const.load<u8>(WLEN, %w)
+  %len:u64 = cast.zext<u64>(%l8)
+  %w8:u64 = imul(%w, 8)
+  %off:u64 = iadd(%w8, 1108)
+  %a:u64 = call.direct(zp_lit, A, Cap, at, %off, %len)
+  wave.return(%a)
+}
+@fn zp_dec(A:region_mut<u8,Cap>, Cap:u64, at:u64, v:u64) -> u64 {
+  proof.stack_bound(320)
+  %n:u64 = call.direct(strconv_fmt_u64, A, Cap, at, v)
+  %r:u64 = iadd(at, %n)
+  wave.return(%r)
+}
+@fn zp_text(A:region_mut<u8,Cap>, Cap:u64, at:u64, M:region_mut<u64,8>) -> u64 {
+  proof.stack_bound(1024)
+  %a1:u64 = call.direct(zp_word, A, Cap, at, M)
+  %r:u64 = call.direct(zp_rand, M)
+  %m13:u64 = urem.checked(%r, 13, 0)
+  %m7:u64 = urem.checked(%r, 7, 0)
+  %isstop:bool = cmp.eq(%m13, 0)
+  %iscomma:bool = cmp.eq(%m7, 0)
+  %o1:u64 = select.scalar(%iscomma, 1104, 1103)
+  %l1:u64 = select.scalar(%iscomma, 2, 1)
+  %o2:u64 = select.scalar(%isstop, 1106, %o1)
+  %l2:u64 = select.scalar(%isstop, 2, %l1)
+  %a2:u64 = call.direct(zp_lit, A, Cap, %a1, %o2, %l2)
+  wave.return(%a2)
+}
+@fn zp_json(A:region_mut<u8,Cap>, Cap:u64, at:u64, M:region_mut<u64,8>) -> u64 {
+  proof.stack_bound(1024)
+  %seq:u64 = load.scalar<u64>(M, 6)
+  %seq1:u64 = iadd(%seq, 1)
+  store.scalar(M, 6, %seq1)
+  %a1:u64 = call.direct(zp_lit, A, Cap, at, 1036, 6)
+  %a2:u64 = call.direct(zp_dec, A, Cap, %a1, %seq1)
+  %a3:u64 = call.direct(zp_lit, A, Cap, %a2, 1042, 9)
+  %a4:u64 = call.direct(zp_word, A, Cap, %a3, M)
+  %a5:u64 = call.direct(zp_lit, A, Cap, %a4, 1051, 10)
+  %r:u64 = call.direct(zp_rand, M)
+  %sc:u64 = urem.checked(%r, 100000, 0)
+  %a6:u64 = call.direct(zp_dec, A, Cap, %a5, %sc)
+  %a7:u64 = call.direct(zp_lit, A, Cap, %a6, 1061, 10)
+  %a8:u64 = call.direct(zp_word, A, Cap, %a7, M)
+  %a9:u64 = call.direct(zp_lit, A, Cap, %a8, 1071, 3)
+  %a10:u64 = call.direct(zp_word, A, Cap, %a9, M)
+  %bit:u64 = bit.and(%r, 1)
+  %t:bool = cmp.eq(%bit, 0)
+  %eo:u64 = select.scalar(%t, 1074, 1088)
+  %el:u64 = select.scalar(%t, 14, 15)
+  %a11:u64 = call.direct(zp_lit, A, Cap, %a10, %eo, %el)
+  wave.return(%a11)
+}
+@fn zp_bin(A:region_mut<u8,Cap>, Cap:u64, at:u64, M:region_mut<u64,8>) -> u64 {
+  proof.stack_bound(512)
+  %r1:u64 = call.direct(zp_rand, M)
+  %r2:u64 = call.direct(zp_rand, M)
+  %seq:u64 = load.scalar<u64>(M, 6)
+  %seq1:u64 = iadd(%seq, 1)
+  store.scalar(M, 6, %seq1)
+  %s3:u64 = imul(%seq1, 3)
+  wave.for %k = 0 to 8 step 1 unroll(1) {
+    proof.terminates(steps = 8)
+    proof.affine_bounds(%k < 8)
+    %k8:u64 = bit.shl(%k, 3)
+    %v1:u64 = bit.shr(%r1, %k8)
+    %i1:u64 = iadd(at, %k)
+    %u1:u64 = call.direct(zp_set, A, Cap, %i1, %v1)
+    %v2a:u64 = bit.shr(%r2, %k8)
+    %v2:u64 = bit.and(%v2a, 15)
+    %i2a:u64 = iadd(at, 8)
+    %i2:u64 = iadd(%i2a, %k)
+    %u2:u64 = call.direct(zp_set, A, Cap, %i2, %v2)
+    %k4:bool = cmp.lt(%k, 4)
+    %v3a:u64 = bit.shr(%seq1, %k8)
+    %v3b:u64 = isub(%k8, 32)
+    %v3c:u64 = bit.shr(%s3, %v3b)
+    %v3:u64 = select.scalar(%k4, %v3a, %v3c)
+    %i3a:u64 = iadd(at, 16)
+    %i3:u64 = iadd(%i3a, %k)
+    %u3:u64 = call.direct(zp_set, A, Cap, %i3, %v3)
+    %i4a:u64 = iadd(at, 24)
+    %i4:u64 = iadd(%i4a, %k)
+    %u4:u64 = call.direct(zp_set, A, Cap, %i4, 0)
+  }
+  %r:u64 = iadd(at, 32)
+  wave.return(%r)
+}
+@fn zp_corpus(A:region_mut<u8,Cap>, Cap:u64, n:u64, M:region_mut<u64,8>) -> u64 {
+  proof.stack_bound(2048)
+  %seed:u64 = const.u64(7669492757453103979)
+  store.scalar(M, 7, %seed)
+  %z:u64 = const.u64(0)
+  store.scalar(M, 6, %z)
+  wave.while iter(%at = %z, %kind = %z, %segend = %z) -> (%atE, %kindE, %segE) {
+    proof.terminates(max_steps = 4194304)
+    %go:bool = cmp.lt(%at, n)
+    wave.cond(%go)
+    %newseg:bool = cmp.ge(%at, %segend)
+    wave.if (%newseg) -> (%k1:u64, %s1:u64) {
+      %r:u64 = call.direct(zp_rand, M)
+      %pick:u64 = urem.checked(%r, 10, 0)
+      %txt:bool = cmp.lt(%pick, 5)
+      %jsn:bool = cmp.lt(%pick, 8)
+      %kk0:u64 = select.scalar(%jsn, 1, 2)
+      %kk:u64 = select.scalar(%txt, 0, %kk0)
+      %rh:u64 = bit.shr(%r, 32)
+      %span:u64 = bit.and(%rh, 2047)
+      %s0:u64 = iadd(%at, 2048)
+      %sn:u64 = iadd(%s0, %span)
+      wave.yield(%kk, %sn)
+    }
+    wave.else {
+      wave.yield(%kind, %segend)
+    }
+    wave.switch (%k1) -> (%at1:u64) {
+      wave.case 0 {
+        %t0:u64 = call.direct(zp_text, A, Cap, %at, M)
+        wave.yield(%t0)
+      }
+      wave.case 1 {
+        %t1:u64 = call.direct(zp_json, A, Cap, %at, M)
+        wave.yield(%t1)
+      }
+      wave.default {
+        %t2:u64 = call.direct(zp_bin, A, Cap, %at, M)
+        wave.yield(%t2)
+      }
+    }
+    wave.yield(%at1, %k1, %s1)
+  }
+  wave.return(%atE)
+}
+@fn zp_mandel(cr:f64, ci:f64) -> u64 {
+  proof.stack_bound(256)
+  %zf:f64 = const.f64(0.0)
+  %four:f64 = const.f64(4.0)
+  %two:f64 = const.f64(2.0)
+  %z:u64 = const.u64(0)
+  wave.while iter(%zr = %zf, %zi = %zf, %k = %z, %esc = %z) -> (%zrE, %ziE, %kE, %escE) {
+    proof.terminates(max_steps = 64)
+    %more:bool = cmp.lt(%k, 64)
+    %live:bool = cmp.eq(%esc, 0)
+    %go:bool = bit.and(%more, %live)
+    wave.cond(%go)
+    %zr2:f64 = fmul(%zr, %zr)
+    %zi2:f64 = fmul(%zi, %zi)
+    %mag:f64 = fadd(%zr2, %zi2)
+    %out:bool = cmp.gt(%mag, %four)
+    %d:f64 = fsub(%zr2, %zi2)
+    %nzr:f64 = fadd(%d, cr)
+    %p:f64 = fmul(%zr, %zi)
+    %p2:f64 = fmul(%p, %two)
+    %nzi:f64 = fadd(%p2, ci)
+    %k1:u64 = iadd(%k, 1)
+    %kn:u64 = select.scalar(%out, %k, %k1)
+    %en:u64 = select.scalar(%out, 1, 0)
+    wave.yield(%nzr, %nzi, %kn, %en)
+  }
+  wave.return(%kE)
+}
+@fn zp_pixel(A:region_mut<u8,Cap>, Cap:u64, w:u64, h:u64, x:u64, y:u64) -> u64 {
+  proof.stack_bound(512)
+  %xf:f64 = cast.u64_to_f64(x)
+  %yf:f64 = cast.u64_to_f64(y)
+  %wf:f64 = cast.u64_to_f64(w)
+  %hf:f64 = cast.u64_to_f64(h)
+  %sx:f64 = const.f64(3.0)
+  %sy:f64 = const.f64(2.5)
+  %ox:f64 = const.f64(-2.25)
+  %oy:f64 = const.f64(-1.25)
+  %tx:f64 = fmul(%xf, %sx)
+  %ux:f64 = fdiv(%tx, %wf)
+  %cr:f64 = fadd(%ux, %ox)
+  %ty:f64 = fmul(%yf, %sy)
+  %uy:f64 = fdiv(%ty, %hf)
+  %ci:f64 = fadd(%uy, %oy)
+  %it:u64 = call.direct(zp_mandel, %cr, %ci)
+  %x255:u64 = imul(x, 255)
+  %gx:u64 = udiv.checked(%x255, w, 0)
+  %y255:u64 = imul(y, 255)
+  %gy:u64 = udiv.checked(%y255, h, 0)
+  %inside:bool = cmp.ge(%it, 64)
+  %ir0:u64 = bit.shr(%gx, 2)
+  %ir:u64 = iadd(%ir0, 16)
+  %ig0:u64 = bit.shr(%gy, 3)
+  %ig:u64 = iadd(%ig0, 8)
+  %ib0:u64 = iadd(%gx, %gy)
+  %ib1:u64 = bit.shr(%ib0, 3)
+  %ib:u64 = iadd(%ib1, 40)
+  %t13:u64 = imul(%it, 13)
+  %gx2:u64 = bit.shr(%gx, 1)
+  %or0:u64 = iadd(%t13, %gx2)
+  %t7:u64 = imul(%it, 7)
+  %gy3:u64 = bit.shr(%gy, 2)
+  %og0:u64 = iadd(%t7, %gy3)
+  %og1:u64 = iadd(%og0, 32)
+  %t3:u64 = imul(%it, 3)
+  %ob0:u64 = isub(230, %t3)
+  %ob1:u64 = isub(%ob0, %gx2)
+  %r0:u64 = select.scalar(%inside, %ir, %or0)
+  %g0:u64 = select.scalar(%inside, %ig, %og1)
+  %b0:u64 = select.scalar(%inside, %ib, %ob1)
+  %hw:u64 = bit.shr(w, 1)
+  %hh:u64 = bit.shr(h, 1)
+  %dx:u64 = isub(x, %hw)
+  %dy:u64 = isub(y, %hh)
+  %dx2:u64 = imul(%dx, %dx)
+  %dy2:u64 = imul(%dy, %dy)
+  %d2:u64 = iadd(%dx2, %dy2)
+  %d2s:u64 = bit.shr(%d2, 6)
+  %ring0:u64 = urem.checked(%d2s, 23, 1)
+  %ring:bool = cmp.eq(%ring0, 0)
+  %rr0:u64 = bit.and(%r0, 255)
+  %gg0:u64 = bit.and(%g0, 255)
+  %bb0:u64 = bit.and(%b0, 255)
+  %rh:u64 = iadd(%rr0, 255)
+  %gh:u64 = iadd(%gg0, 255)
+  %bh:u64 = iadd(%bb0, 255)
+  %rh2:u64 = bit.shr(%rh, 1)
+  %gh2:u64 = bit.shr(%gh, 1)
+  %bh2:u64 = bit.shr(%bh, 1)
+  %rr:u64 = select.scalar(%ring, %rh2, %rr0)
+  %gg:u64 = select.scalar(%ring, %gh2, %gg0)
+  %bb:u64 = select.scalar(%ring, %bh2, %bb0)
+  %row:u64 = imul(y, w)
+  %pix:u64 = iadd(%row, x)
+  %i0:u64 = imul(%pix, 3)
+  %i1:u64 = call.direct(zp_set, A, Cap, %i0, %rr)
+  %i2:u64 = call.direct(zp_set, A, Cap, %i1, %gg)
+  %i3:u64 = call.direct(zp_set, A, Cap, %i2, %bb)
+  wave.return(%it)
+}
+@fn zp_pixels(A:region_mut<u8,Cap>, Cap:u64, w:u64, h:u64) -> u64 {
+  proof.stack_bound(1024)
+  %z:u64 = const.u64(0)
+  wave.while iter(%y = %z) -> (%yE) {
+    proof.terminates(max_steps = 1024)
+    %gy:bool = cmp.lt(%y, h)
+    wave.cond(%gy)
+    wave.while iter(%x = %z) -> (%xE) {
+      proof.terminates(max_steps = 1024)
+      %gx:bool = cmp.lt(%x, w)
+      wave.cond(%gx)
+      %u:u64 = call.direct(zp_pixel, A, Cap, w, h, %x, %y)
+      %x1:u64 = iadd(%x, 1)
+      wave.yield(%x1)
+    }
+    %y1:u64 = iadd(%y, 1)
+    wave.yield(%y1)
+  }
+  %r:u64 = imul(w, h)
+  wave.return(%r)
+}
+@fn zp_png_gen(Cap:u64, A:region_mut<u8,Cap>, B:region_mut<u8,Cap>, C:region_mut<u8,Cap>, H:region_mut<u32,65536>, P:region_mut<u8,4096>, Q:region_mut<u8,4096>, M:region_mut<u64,8>) -> u64 {
+  proof.stack_bound(6144)
+  %none:u64 = const.u64(18446744073709551615)
+  %pl:u64 = call.direct(zp_path, 1, P)
+  %w:u64 = call.direct(zp_argu, 2, Q, M, 256)
+  %h:u64 = call.direct(zp_argu, 3, Q, M, 256)
+  %p0:bool = cmp.ne(%pl, 0)
+  %wm1:u64 = isub(%w, 1)
+  %hm1:u64 = isub(%h, 1)
+  %wok:bool = cmp.lt(%wm1, 1024)
+  %hok:bool = cmp.lt(%hm1, 1024)
+  %dims:bool = bit.and(%wok, %hok)
+  wave.if (%p0) -> (%rc:u64) {
+    wave.if (%dims) -> (%rc1:u64) {
+      %np:u64 = call.direct(zp_pixels, A, Cap, %w, %h)
+      %sz:u64 = call.direct(png_encode_rgb24, A, Cap, %w, %h, B, Cap, C, Cap, H)
+      %sbad:bool = cmp.eq(%sz, %none)
+      wave.if (%sbad) -> (%rc2:u64) {
+        %f1:u64 = call.direct(zp_fail, Q, 653, 65, 4)
+        wave.yield(%f1)
+      }
+      wave.else {
+        %szin:bool = cmp.le(%sz, Cap)
+        %szw:u64 = select.scalar(%szin, %sz, 0)
+        %wr:u64 = cap.fs_write(P, %pl, B, %szw)
+        %wrok:bool = cmp.eq(%wr, %sz)
+        wave.if (%wrok) -> (%rc3:u64) {
+          %raw:u64 = imul(%np, 3)
+          %crc:u64 = call.direct(deflate_crc32, A, Cap, %raw)
+          %a1:u64 = call.direct(zp_put, Q, 0, 947, 4)
+          %a2:u64 = call.direct(zp_num, Q, %a1, %w)
+          %a3:u64 = call.direct(zp_put, Q, %a2, 911, 1)
+          %a4:u64 = call.direct(zp_num, Q, %a3, %h)
+          %a5:u64 = call.direct(zp_put, Q, %a4, 954, 7)
+          %a6:u64 = call.direct(zp_num, Q, %a5, %sz)
+          %a7:u64 = call.direct(zp_put, Q, %a6, 961, 7)
+          %a8:u64 = call.direct(zp_hex8, Q, %a7, %crc)
+          %a9:u64 = call.direct(zp_put, Q, %a8, 912, 1)
+          %e:u64 = call.direct(zp_emit, Q, %a9, 0)
+          wave.yield(%e)
+        }
+        wave.else {
+          %f2:u64 = call.direct(zp_fail_io, Q, 618, 35)
+          wave.yield(%f2)
+        }
+        wave.yield(%rc3)
+      }
+      wave.yield(%rc2)
+    }
+    wave.else {
+      %f3:u64 = call.direct(zp_fail, Q, 801, 55, 1)
+      wave.yield(%f3)
+    }
+    wave.yield(%rc1)
+  }
+  wave.else {
+    %u:u64 = call.direct(zp_fail, Q, 0, 585, 1)
+    wave.yield(%u)
+  }
+  wave.return(%rc)
+}
+@fn zp_png_check(Cap:u64, A:region_mut<u8,Cap>, B:region_mut<u8,Cap>, C:region_mut<u8,Cap>, Wk:region_mut<u16,66048>, P:region_mut<u8,4096>, Q:region_mut<u8,4096>, M:region_mut<u64,8>) -> u64 {
+  proof.stack_bound(6144)
+  %none:u64 = const.u64(18446744073709551615)
+  %pl:u64 = call.direct(zp_path, 1, P)
+  %p0:bool = cmp.ne(%pl, 0)
+  wave.if (%p0) -> (%rc:u64) {
+    %n:u64 = cap.fs_read(P, %pl, A, Cap)
+    %rbad:bool = cmp.eq(%n, %none)
+    %big:bool = cmp.ge(%n, Cap)
+    wave.if (%rbad) -> (%rc1:u64) {
+      %f1:u64 = call.direct(zp_fail_io, Q, 585, 33)
+      wave.yield(%f1)
+    }
+    wave.else {
+      wave.if (%big) -> (%rc2:u64) {
+        %f2:u64 = call.direct(zp_fail, Q, 653, 65, 4)
+        wave.yield(%f2)
+      }
+      wave.else {
+        %px:u64 = call.direct(png_decode_rgb24, A, Cap, %n, C, Cap, M, B, Cap, Wk)
+        %pbad:bool = cmp.eq(%px, %none)
+        wave.if (%pbad) -> (%rc3:u64) {
+          %f3:u64 = call.direct(zp_fail, Q, 769, 32, 3)
+          wave.yield(%f3)
+        }
+        wave.else {
+          %w:u64 = load.scalar<u64>(M, 0)
+          %h:u64 = load.scalar<u64>(M, 1)
+          %crc:u64 = call.direct(deflate_crc32, C, Cap, %px)
+          %a1:u64 = call.direct(zp_put, Q, 0, 951, 3)
+          %a2:u64 = call.direct(zp_num, Q, %a1, %w)
+          %a3:u64 = call.direct(zp_put, Q, %a2, 911, 1)
+          %a4:u64 = call.direct(zp_num, Q, %a3, %h)
+          %a5:u64 = call.direct(zp_put, Q, %a4, 954, 7)
+          %a6:u64 = call.direct(zp_num, Q, %a5, %px)
+          %a7:u64 = call.direct(zp_put, Q, %a6, 961, 7)
+          %a8:u64 = call.direct(zp_hex8, Q, %a7, %crc)
+          %a9:u64 = call.direct(zp_put, Q, %a8, 912, 1)
+          %e:u64 = call.direct(zp_emit, Q, %a9, 0)
+          wave.yield(%e)
+        }
+        wave.yield(%rc3)
+      }
+      wave.yield(%rc2)
+    }
+    wave.yield(%rc1)
+  }
+  wave.else {
+    %u:u64 = call.direct(zp_fail, Q, 0, 585, 1)
+    wave.yield(%u)
+  }
+  wave.return(%rc)
+}
+@fn zp_bench_report(Q:region_mut<u8,4096>, n:u64, c:u64, reps:u64, tc:u64, td:u64, crc:u64) -> u64 {
+  proof.stack_bound(2048)
+  %c10k:u64 = imul(c, 10000)
+  %ratio:u64 = udiv.checked(%c10k, n, 0)
+  %cns:u64 = udiv.checked(tc, reps, 0)
+  %dns:u64 = udiv.checked(td, reps, 0)
+  %cus:u64 = udiv.checked(%cns, 1000, 0)
+  %dus:u64 = udiv.checked(%dns, 1000, 0)
+  %tot:u64 = imul(n, reps)
+  %tot5:u64 = imul(%tot, 100000)
+  %cmb:u64 = udiv.checked(%tot5, tc, 0)
+  %dmb:u64 = udiv.checked(%tot5, td, 0)
+  %a1:u64 = call.direct(zp_put, Q, 0, 968, 6)
+  %a2:u64 = call.direct(zp_num, Q, %a1, n)
+  %a3:u64 = call.direct(zp_put, Q, %a2, 974, 6)
+  %a4:u64 = call.direct(zp_num, Q, %a3, c)
+  %a5:u64 = call.direct(zp_put, Q, %a4, 980, 7)
+  %a6:u64 = call.direct(zp_frac, Q, %a5, %ratio, 100, 2)
+  %a7:u64 = call.direct(zp_put, Q, %a6, 987, 9)
+  %a8:u64 = call.direct(zp_frac, Q, %a7, %cus, 1000, 3)
+  %a9:u64 = call.direct(zp_put, Q, %a8, 996, 11)
+  %a10:u64 = call.direct(zp_frac, Q, %a9, %dus, 1000, 3)
+  %a11:u64 = call.direct(zp_put, Q, %a10, 1007, 10)
+  %a12:u64 = call.direct(zp_frac, Q, %a11, %cmb, 100, 2)
+  %a13:u64 = call.direct(zp_put, Q, %a12, 1017, 12)
+  %a14:u64 = call.direct(zp_frac, Q, %a13, %dmb, 100, 2)
+  %a15:u64 = call.direct(zp_put, Q, %a14, 1029, 7)
+  %a16:u64 = call.direct(zp_hex8, Q, %a15, crc)
+  %a17:u64 = call.direct(zp_put, Q, %a16, 912, 1)
+  %e:u64 = call.direct(zp_emit, Q, %a17, 0)
+  wave.return(%e)
+}
+@fn zp_bench(Cap:u64, A:region_mut<u8,Cap>, B:region_mut<u8,Cap>, C:region_mut<u8,Cap>, H:region_mut<u32,65536>, Wk:region_mut<u16,66048>, P:region_mut<u8,4096>, Q:region_mut<u8,4096>, M:region_mut<u64,8>) -> u64 {
+  proof.stack_bound(8192)
+  %none:u64 = const.u64(18446744073709551615)
+  %z:u64 = const.u64(0)
+  %n:u64 = call.direct(zp_argu, 1, Q, M, 262144)
+  %nm1:u64 = isub(%n, 1)
+  %nok:bool = cmp.lt(%nm1, 4194304)
+  wave.if (%nok) -> (%rc:u64) {
+    %gen:u64 = call.direct(zp_corpus, A, Cap, %n, M)
+    %pl:u64 = call.direct(zp_path, 2, P)
+    %dump:bool = cmp.ne(%pl, 0)
+    wave.if (%dump) -> (%wbad:bool) {
+      %nin:bool = cmp.le(%n, Cap)
+      %nw:u64 = select.scalar(%nin, %n, 0)
+      %wr:u64 = cap.fs_write(P, %pl, A, %nw)
+      %wf:bool = cmp.ne(%wr, %n)
+      wave.yield(%wf)
+    }
+    wave.else {
+      %nf:bool = const.bool(false)
+      wave.yield(%nf)
+    }
+    wave.if (%wbad) -> (%rc0:u64) {
+      %f0:u64 = call.direct(zp_fail_io, Q, 618, 35)
+      wave.yield(%f0)
+    }
+    wave.else {
+      %crc_in:u64 = call.direct(deflate_crc32, A, Cap, %n)
+      %reps0:u64 = udiv.checked(16777216, %n, 1)
+      %rlo:bool = cmp.lt(%reps0, 1)
+      %reps1:u64 = select.scalar(%rlo, 1, %reps0)
+      %rhi:bool = cmp.gt(%reps1, 256)
+      %reps:u64 = select.scalar(%rhi, 256, %reps1)
+      %t0:u64 = cap.clock_ns()
+      wave.while iter(%i = %z, %c = %z) -> (%iE, %cE) {
+        proof.terminates(max_steps = 256)
+        %go:bool = cmp.lt(%i, %reps)
+        wave.cond(%go)
+        %c1:u64 = call.direct(zlib_compress, A, Cap, %n, B, Cap, H)
+        %i1:u64 = iadd(%i, 1)
+        wave.yield(%i1, %c1)
+      }
+      %t1:u64 = cap.clock_ns()
+      %cok:bool = cmp.ne(%cE, %none)
+      %clen:u64 = select.scalar(%cok, %cE, 0)
+      wave.while iter(%j = %z, %d = %z) -> (%jE, %dE) {
+        proof.terminates(max_steps = 256)
+        %go2:bool = cmp.lt(%j, %reps)
+        wave.cond(%go2)
+        %d1:u64 = call.direct(zlib_decompress, B, Cap, %clen, C, Cap, Wk)
+        %j1:u64 = iadd(%j, 1)
+        wave.yield(%j1, %d1)
+      }
+      %t2:u64 = cap.clock_ns()
+      %dok:bool = cmp.eq(%dE, %n)
+      %dlen:u64 = select.scalar(%dok, %dE, 0)
+      %crc_out:u64 = call.direct(deflate_crc32, C, Cap, %dlen)
+      %same:bool = cmp.eq(%crc_in, %crc_out)
+      %ok0:bool = bit.and(%cok, %dok)
+      %ok:bool = bit.and(%ok0, %same)
+      wave.if (%ok) -> (%rc1:u64) {
+        %tc0:u64 = isub(%t1, %t0)
+        %td0:u64 = isub(%t2, %t1)
+        %tc1:bool = cmp.eq(%tc0, 0)
+        %td1:bool = cmp.eq(%td0, 0)
+        %tc:u64 = select.scalar(%tc1, 1, %tc0)
+        %td:u64 = select.scalar(%td1, 1, %td0)
+        %e:u64 = call.direct(zp_bench_report, Q, %n, %cE, %reps, %tc, %td, %crc_in)
+        wave.yield(%e)
+      }
+      wave.else {
+        %f1:u64 = call.direct(zp_fail, Q, 856, 27, 3)
+        wave.yield(%f1)
+      }
+      wave.yield(%rc1)
+    }
+    wave.yield(%rc0)
+  }
+  wave.else {
+    %f2:u64 = call.direct(zp_fail, Q, 801, 55, 1)
+    wave.yield(%f2)
+  }
+  wave.return(%rc)
+}
+@fn zp_mode(P:region_mut<u8,4096>) -> u64 {
+  proof.stack_bound(1024)
+  %l:u64 = call.direct(zp_path, 0, P)
+  %m1:u64 = call.direct(cli_eq, P, 4096, %l, CMD_COMPRESS, 8, 8)
+  %m2:u64 = call.direct(cli_eq, P, 4096, %l, CMD_DECOMPRESS, 10, 10)
+  %m3:u64 = call.direct(cli_eq, P, 4096, %l, CMD_PNG_GEN, 7, 7)
+  %m4:u64 = call.direct(cli_eq, P, 4096, %l, CMD_PNG_CHECK, 9, 9)
+  %m5:u64 = call.direct(cli_eq, P, 4096, %l, CMD_BENCH, 5, 5)
+  %b1:bool = cmp.ne(%m1, 0)
+  %b2:bool = cmp.ne(%m2, 0)
+  %b3:bool = cmp.ne(%m3, 0)
+  %b4:bool = cmp.ne(%m4, 0)
+  %b5:bool = cmp.ne(%m5, 0)
+  %r5:u64 = select.scalar(%b5, 5, 0)
+  %r4:u64 = select.scalar(%b4, 4, %r5)
+  %r3:u64 = select.scalar(%b3, 3, %r4)
+  %r2:u64 = select.scalar(%b2, 2, %r3)
+  %r1:u64 = select.scalar(%b1, 1, %r2)
+  wave.return(%r1)
+}
+@axiom spec(Cap:u64, A:region_mut<u8,Cap>, B:region_mut<u8,Cap>, C:region_mut<u8,Cap>, H:region_mut<u32,65536>, Wk:region_mut<u16,66048>, P:region_mut<u8,4096>, Q:region_mut<u8,4096>, M:region_mut<u64,8>) -> u64 {
+  fp.mode(strict_ieee, ftz_daz=off)
+  axiom.grounding(dim: P -> A -> B -> C -> Q, map: zpack(argv), oracle: spec(0,A,B,C,H,Wk,P,Q,M) == 1)
+  req region.disjoint_all(A, B, C, H, Wk, P, Q, M)
+  req proof.align(A, 64)
+  req proof.align(B, 64)
+  req proof.align(C, 64)
+  req proof.align(H, 64)
+  req proof.align(Wk, 64)
+  req proof.align(P, 64)
+  req proof.align(Q, 64)
+  req proof.align(M, 8)
+  req proof.borrow(A, exclusive)
+  req proof.borrow(B, exclusive)
+  req proof.borrow(C, exclusive)
+  req proof.borrow(H, exclusive)
+  req proof.borrow(Wk, exclusive)
+  req proof.borrow(P, exclusive)
+  req proof.borrow(Q, exclusive)
+  req proof.borrow(M, exclusive)
+  req proof.size(Cap <= 4325376)
+  req arena.reserve_va(A, max_bytes = 4325376, align = 64)
+  req arena.reserve_va(B, max_bytes = 4325376, align = 64)
+  req arena.reserve_va(C, max_bytes = 4325376, align = 64)
+  ensures argv[0] == compress: A == the file argv[1] (< Cap bytes), argv[2] == zlib_compress(A) (RFC 1950: 78 01, LZ77 + fixed Huffman or stored blocks, big-endian Adler-32); stdout == "compressed <n> -> <c> bytes"
+  ensures argv[0] == decompress: argv[2] == zlib_decompress(file argv[1]) (stored, fixed and dynamic blocks, Adler-32 and exact end checked), else stderr == E_ZLIB and result == 3
+  ensures argv[0] == png-gen: argv[1] == png_encode_rgb24(W x H procedural image: Mandelbrot escape counts over a gradient with concentric rings), W, H in 1..1024 (default 256); stdout == "PNG <W>x<H> bytes=<png size> crc32=<CRC-32 of the RGB bytes>"
+  ensures argv[0] == png-check: png_decode_rgb24(file argv[1]) (signature, every chunk CRC, IHDR, IDAT zlib + Adler-32, filters) => stdout == "OK <W>x<H> bytes=<3WH> crc32=<CRC-32 of the RGB bytes>", else stderr == E_PNG and result == 3
+  ensures argv[0] == bench: A[0..n) == corpus(n) (splitmix64-driven text, JSON and binary segments, n = argv[1] or 262144, 1..4194304, written to argv[2] when given); reps == clamp(16777216 / n, 1, 256) timed zlib_compress and zlib_decompress runs; inflate(deflate(A)) == A by length and CRC-32 or result == 3
+  ensures bench stdout == "BYTES=<n> COMP=<c> RATIO=<100 c / n>.2 COMP_MS=<ms per run>.3 DECOMP_MS=<ms>.3 COMP_MBS=<10^6 B/s>.2 DECOMP_MBS=<10^6 B/s>.2 CRC32=<8 hex digits>"
+  ensures result == 0 on success, 1 usage, 2 i/o error (stderr carries the last_error kind and errno), 3 invalid data, 4 too large
+  ensures writes(A, B, C, H, Wk, P, Q, M)
+}
+@topology topo(Cap, A, B, C, H, Wk, P, Q, M) {
+  tier.residency(A, l2_stream)
+  tier.residency(B, l2_stream)
+  tier.residency(C, l2_stream)
+  tier.residency(H, l2_stream)
+  tier.residency(Wk, l2_stream)
+  tier.residency(P, l1_hot)
+  tier.residency(Q, l1_hot)
+  tier.residency(M, l1_hot)
+  layout.synthesize(A, contiguous<align=64>)
+  layout.synthesize(B, contiguous<align=64>)
+  layout.synthesize(C, contiguous<align=64>)
+  layout.synthesize(H, contiguous<align=64>)
+  layout.synthesize(Wk, contiguous<align=64>)
+  layout.synthesize(P, contiguous<align=64>)
+  layout.synthesize(Q, contiguous<align=64>)
+  layout.synthesize(M, contiguous<align=8>)
+  core.pin(pcore, efficiency_class > 0)
+}
+@wave pipe<W=1>(Cap, A, B, C, H, Wk, P, Q, M) verifies_algebraic(spec) {
+  %z:u64 = const.u64(0)
+  wave.for %i = 0 to 8 step 1 unroll(1) {
+    proof.terminates(steps = 8)
+    proof.affine_bounds(%i < 8)
+    store.scalar(M, %i, %z)
+  }
+  %mode:u64 = call.direct(zp_mode, P)
+  wave.switch (%mode) -> (%rc:u64) {
+    wave.case 1 {
+      %r1:u64 = call.direct(zp_zlib, Cap, A, B, H, Wk, P, Q, 0)
+      wave.yield(%r1)
+    }
+    wave.case 2 {
+      %r2:u64 = call.direct(zp_zlib, Cap, A, B, H, Wk, P, Q, 1)
+      wave.yield(%r2)
+    }
+    wave.case 3 {
+      %r3:u64 = call.direct(zp_png_gen, Cap, A, B, C, H, P, Q, M)
+      wave.yield(%r3)
+    }
+    wave.case 4 {
+      %r4:u64 = call.direct(zp_png_check, Cap, A, B, C, Wk, P, Q, M)
+      wave.yield(%r4)
+    }
+    wave.case 5 {
+      %r5:u64 = call.direct(zp_bench, Cap, A, B, C, H, Wk, P, Q, M)
+      wave.yield(%r5)
+    }
+    wave.default {
+      %r0:u64 = call.direct(zp_fail, Q, 0, 585, 1)
+      wave.yield(%r0)
+    }
+  }
+  wave.return(%rc)
+}
+@silicon[x86_64.avx2_golden_cove] lowers(pipe<W=1>) verifies_hybrid(spec) {
+  abi.reg_graph in(Cap=>rcx, A=>rdx, B=>r8, ctx=>r9) out(result=>rax) clobber(rax, rcx, rdx, r8, r9, r10, r11, ymm0..ymm5) save(rbx, rsi, rdi, r12, r13, r14, r15, ymm6..ymm15) preserve(win64_nonvolatile)
+  abi.spill_frame(auto, max_scratch=1024)
+  abi.call_graph(max_depth=16, max_stack_bytes=16384, acyclic=true)
+  code.dsb_align(64)
+  uop.lower(wave_ssa)
+  proof.hazard_free(no_syscall, no_rowhammer, no_evex, no_indirect_branch, vzeroupper_before_ret, wx_cfi)
+}
