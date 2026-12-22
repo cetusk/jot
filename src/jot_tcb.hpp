@@ -132,6 +132,12 @@ struct Diagnostic {
     std::string code;     // e.g. "hazard.syscall", "ir.disjoint_missing"
     std::string where;    // "pc=0x1c" or "@axiom"
     std::string message;
+    // Phase 4.7C (PHASE_4_7_SPEC section C3): structured attribution, filled where it is known and never part of any digest:
+    // the .jots file ("" the entry file), its 1-based line (0 unknown), the @fn ("" the @wave / unknown), the code offset (-1 none)
+    std::string file{};
+    uint32_t line = 0;
+    std::string fn{};
+    int64_t pc = -1;
 };
 
 // =====================================================================================
@@ -2847,6 +2853,24 @@ inline IrCheckResult verify_ir(const UnitIR& ir) {
             std::format("req proof.zero_alloc() forbids @cap.grant({}): only none, clock and watchdog are admissible",
                         cap_mask_text(res.contract.granted_caps & ~kRtAllowedCaps)));
     }
+    // Phase 4.7C: cap.last_error() is a gate call that any I/O capability admits; a zero-allocation unit holds clock only and
+    // makes no fallible host call whose error it could ask for: it is forbidden there (and under proof.wcet_cycles below).
+    if (res.contract.zero_alloc) {
+        const auto scan = [&](const auto& self, const std::vector<Stmt>& body, const std::string& where) -> void {
+            for (const Stmt& st : body) {
+                for (const CapOpUse& u : find_cap_ops(st.head)) {
+                    if (u.name == "last_error") {
+                        add("rt.forbidden_cap", where + ": " + st.head, "req proof.zero_alloc() forbids cap.last_error()");
+                    }
+                }
+                self(self, st.body, where);
+            }
+        };
+        for (const Directive& d : ir.directives) {
+            if (d.name == "wave") scan(scan, d.body, "@wave");
+            if (d.name == "fn") scan(scan, d.body, "@fn " + fn_directive_name(d));
+        }
+    }
     // Phase 4.4.5: a req proof.wcet_cycles(N) unit reaches the gate only for the bounded, non-blocking cap.clock_ns
     // (cap.watchdog_poll is a flag load, not a gate call). cap.sleep_ns and every I/O / allocation / thread operation
     // may block or run unboundedly, whatever @cap.grant admits (the TCB checks each `mov ecx, <op>` site as well).
@@ -3456,6 +3480,25 @@ struct VerificationCertificate {
     std::vector<Diagnostic> diagnostics;
     std::vector<DecodedInst> listing;  // the TCB's own decode (for provenance cross-check)
     Digest cert_digest{};              // SHA-256 binding of all fields above
+    // Phase 4.7C (PHASE_4_7_SPEC section C5): how wcet_upper_cycles decomposes, per function (entry first). A non-semantic
+    // explanation side table for `jot view --explain`: NOT part of cert_digest and never a verdict input.
+    struct WcetLoop {
+        int64_t loop_pc = 0;
+        uint64_t trip_bound = 0, body_cycles = 0, total_cycles = 0;  // total = trip_bound * body (saturating)
+    };
+    struct WcetCall {
+        int64_t pc = 0;
+        size_t inst = 0;     // instruction index within the function
+        std::string callee;  // "" until the multi-function analysis names it
+        uint64_t cycles = 0;
+    };
+    struct WcetBreakdown {
+        std::string fn;
+        uint64_t cycles = 0;
+        std::vector<WcetLoop> loops;
+        std::vector<WcetCall> callee_breakdown;
+    };
+    std::vector<WcetBreakdown> wcet_breakdown{};
 };
 
 inline constexpr std::string_view kCertSchema = "JOT-CERT/6";
@@ -5004,6 +5047,7 @@ public:
     struct Result {
         uint64_t cycles = 0;  // meaningful iff diagnostics is empty
         std::vector<Diagnostic> diagnostics;
+        VerificationCertificate::WcetBreakdown breakdown{};  // Phase 4.7C: explanation only
     };
 
     // L / I: the decoded function (absolute offsets). call_cost[k]: 2 + wcet(callee), or the gate, for call instruction k.
@@ -5048,12 +5092,21 @@ public:
                                  "must follow from constants and req proof.size(<parameter> <= <C>))", name_, L_[h].offset));
                 continue;
             }
-            extra_[h] = sat_mul(*H - 1, paths(h, last)[last]);
+            const uint64_t body = paths(h, last)[last];
+            extra_[h] = sat_mul(*H - 1, body);
+            R_.breakdown.loops.push_back(VerificationCertificate::WcetLoop{int64_t(L_[h].offset), *H, body, sat_mul(*H, body)});
         }
         if (!R_.diagnostics.empty()) return std::move(R_);
         const std::vector<uint64_t> d = paths(0, n - 1);
         for (size_t k = 0; k < n; ++k) {
             if (L_[k].flow == Flow::Ret) R_.cycles = std::max(R_.cycles, d[k]);
+        }
+        // Phase 4.7C: explanation side table (outermost loop first)
+        std::ranges::reverse(R_.breakdown.loops);
+        R_.breakdown.fn = name_;
+        R_.breakdown.cycles = R_.cycles;
+        for (const auto& [k, c] : calls_) {
+            if (k < n) R_.breakdown.callee_breakdown.push_back(VerificationCertificate::WcetCall{int64_t(L_[k].offset), k, {}, c});
         }
         return std::move(R_);
     }
@@ -5778,6 +5831,7 @@ inline VerificationCertificate verify_x64_single(std::span<const uint8_t> code, 
     if (pol.rt.wcet_budget != 0 && cert.diagnostics.empty()) {
         auto w = WcetAnalyzer(cert.listing, dec.info, {}, &pol.rt, "entry").run();
         if (w.diagnostics.empty()) check_wcet_budget(pol, w.cycles, cert);
+        if (w.diagnostics.empty()) cert.wcet_breakdown.push_back(std::move(w.breakdown));  // Phase 4.7C (not digested)
         cert.diagnostics.insert(cert.diagnostics.end(), w.diagnostics.begin(), w.diagnostics.end());
     }
     cert.verified = cert.diagnostics.empty();
@@ -5982,6 +6036,9 @@ inline VerificationCertificate verify_x64_multi(std::span<const uint8_t> code, c
                                              "non-blocking gate operation",
                                              op, bit == kCapNone ? std::string_view("?") : cap_op_name(op)));
                         }
+                        if (pol.rt.zero_alloc && op == kOpLastError) {
+                            fadd("rt.forbidden_cap", at(c.offset), "req proof.zero_alloc(): call __jot_cap_gate with op id 54 (cap.last_error)");
+                        }
                         if (bit == kCapNone || (bit & kIoCapsMask) == 0 || (bit & pol.granted_caps) == 0) {
                             fadd("cap.ungranted_op", at(c.offset),
                                  bit == kCapNone ? std::format("capability operation id {} is not a CapOpId (1..{})", op, kCapOpLast)
@@ -6173,6 +6230,7 @@ inline VerificationCertificate verify_x64_multi(std::span<const uint8_t> code, c
     check_rt_caps(pol, cert.used_caps, D);
     if (pol.rt.wcet_budget != 0 && D.empty()) {
         std::vector<std::optional<uint64_t>> wcet(n);
+        std::vector<VerificationCertificate::WcetBreakdown> breakdown(n);  // Phase 4.7C
         auto visit = [&](auto&& self, size_t i) -> uint64_t {  // acyclic, checked above
             if (!wcet[i]) {
                 std::map<size_t, uint64_t> cost;
@@ -6180,11 +6238,22 @@ inline VerificationCertificate verify_x64_multi(std::span<const uint8_t> code, c
                 auto w = WcetAnalyzer(fns[i].listing, fns[i].info, cost, i == 0 ? &pol.rt : nullptr, spans[i].name).run();
                 D.insert(D.end(), w.diagnostics.begin(), w.diagnostics.end());
                 wcet[i] = w.cycles;
+                for (auto& c : w.breakdown.callee_breakdown) {  // Phase 4.7C: name the callees (explanation only)
+                    for (const auto& [k, j] : fns[i].calls) {
+                        if (k == c.inst) c.callee = j == gi ? std::string("__jot_cap_gate") : std::string(spans[j].name);
+                    }
+                }
+                breakdown[i] = std::move(w.breakdown);
             }
             return *wcet[i];
         };
         const uint64_t cycles = visit(visit, 0);
         if (D.empty()) check_wcet_budget(pol, cycles, cert);
+        if (D.empty()) {
+            for (auto& b : breakdown) {
+                if (!b.fn.empty()) cert.wcet_breakdown.push_back(std::move(b));
+            }
+        }
     }
     return finish();
 }
@@ -6332,6 +6401,29 @@ inline VerificationCertificate reverify_machine_code(std::span<const uint8_t> co
     return verify_x64(code, c.sha256_ir, pol, c.fn_spans);
 }
 
+// Phase 4.7C (PHASE_4_7_SPEC section C3): the first instruction a diagnostic is about. The buffer is decoded again, span by
+// span (the __jot_cap_gate span and its sealed slot are skipped), only when a binding diagnostic is reported: the
+// certificate and its digest are not involved. Returns -1 when no instruction matches.
+namespace tcb_detail {
+template <class Pred>
+inline int64_t first_offending_pc(std::span<const uint8_t> code, std::span<const FunctionSpan> spans, Pred&& pred) {
+    std::vector<std::pair<size_t, size_t>> parts;
+    for (const FunctionSpan& f : spans) {
+        if (f.name == kCapGateSpanName || f.offset >= code.size()) continue;
+        parts.emplace_back(f.offset, std::min<size_t>(f.size, code.size() - f.offset));
+    }
+    if (parts.empty()) parts.emplace_back(0, code.size());
+    for (const auto& [off, n] : parts) {
+        Decoder dec(code.subspan(off, n), true, off, true);
+        dec.run();
+        for (size_t i = 0; i < dec.insts.size() && i < dec.info.size(); ++i) {
+            if (pred(dec.insts[i], dec.info[i])) return int64_t(dec.insts[i].offset);
+        }
+    }
+    return -1;
+}
+}  // namespace tcb_detail
+
 // Combined certificate: IR obligations + machine code + IR/code ABI & mutability binding.
 // spans (Phase 2.2): the function layout of a @module buffer (entry unit first, then each @fn in order).
 inline VerificationCertificate certify_unit(const UnitIR& ir, std::span<const uint8_t> code, std::span<const FunctionSpan> spans = {}) {
@@ -6426,13 +6518,21 @@ inline VerificationCertificate certify_unit(const UnitIR& ir, std::span<const ui
                                                                  [](const FunctionSpan& s) { return s.has_spill_frame; });
         const uint16_t frame_regs = any_frame ? uint16_t(1u << 4) : uint16_t(0);
         const uint16_t extra_gprs = uint16_t(cert.used_gprs & ~irc.contract.allowed_gprs & ~frame_regs);
+        const std::span<const FunctionSpan> at_spans = cert.fn_spans;
+        // Phase 4.7C: each of these names the first instruction that breaks the binding (Diagnostic::pc, and "pc=" in the text)
+        const auto with_pc = [&](Diagnostic d, int64_t pc) {
+            d.pc = pc;
+            if (pc >= 0) d.message += std::format(" (first at pc=0x{:04x})", pc);
+            cert.diagnostics.push_back(std::move(d));
+        };
         if (extra_gprs != 0) {
             for (unsigned r = 0; r < 16; ++r) {
                 if ((extra_gprs >> r) & 1u) {
-                    cert.diagnostics.push_back(
-                        Diagnostic{"abi.undeclared_reg", "@silicon: abi.reg_graph",
-                                   std::format("machine code uses {} which is not declared in abi.reg_graph",
-                                               tcb_detail::kGpr64[r])});
+                    with_pc(Diagnostic{"abi.undeclared_reg", "@silicon: abi.reg_graph",
+                                       std::format("machine code uses {} which is not declared in abi.reg_graph", tcb_detail::kGpr64[r])},
+                            tcb_detail::first_offending_pc(code, at_spans, [&](const DecodedInst&, const tcb_detail::InstInfo& x) {
+                                return ((x.gprs >> r) & 1u) != 0 || x.mem_base == int8_t(r);
+                            }));
                 }
             }
         }
@@ -6440,22 +6540,21 @@ inline VerificationCertificate certify_unit(const UnitIR& ir, std::span<const ui
         if (extra_vecs != 0) {
             for (unsigned r = 0; r < 16; ++r) {
                 if ((extra_vecs >> r) & 1u) {
-                    cert.diagnostics.push_back(
-                        Diagnostic{"abi.undeclared_reg", "@silicon: abi.reg_graph",
-                                   std::format("machine code uses xmm/ymm{} which is not declared in abi.reg_graph", r)});
+                    with_pc(Diagnostic{"abi.undeclared_reg", "@silicon: abi.reg_graph",
+                                       std::format("machine code uses xmm/ymm{} which is not declared in abi.reg_graph", r)},
+                            tcb_detail::first_offending_pc(code, at_spans, [&](const DecodedInst&, const tcb_detail::InstInfo& x) { return ((x.vecs >> r) & 1u) != 0; }));
                 }
             }
         }
         if (cert.uses_nt_stores && irc.contract.nt_bypass_regions.empty()) {
-            cert.diagnostics.push_back(
-                Diagnostic{"abi.nt_undeclared", "@topology",
-                           "machine code uses non-temporal stores (vmovntps), but @topology declares no "
-                           "tier.residency(<region_mut>, nt_bypass)"});
+            with_pc(Diagnostic{"abi.nt_undeclared", "@topology",
+                               "machine code uses non-temporal stores (vmovntps), but @topology declares no "
+                               "tier.residency(<region_mut>, nt_bypass)"},
+                    tcb_detail::first_offending_pc(code, at_spans, [](const DecodedInst& d, const tcb_detail::InstInfo&) { return d.mnemonic.starts_with("vmovnt"); }));
         }
         if (cert.writes_memory && !irc.contract.has_mut_region) {
-            cert.diagnostics.push_back(
-                Diagnostic{"abi.write_to_readonly", "@axiom",
-                           "machine code stores to memory, but @axiom declares no region_mut<...> parameter"});
+            with_pc(Diagnostic{"abi.write_to_readonly", "@axiom", "machine code stores to memory, but @axiom declares no region_mut<...> parameter"},
+                    tcb_detail::first_offending_pc(code, at_spans, [](const DecodedInst&, const tcb_detail::InstInfo& x) { return x.writes_mem && !x.mem_rsp; }));
         }
         if (!cert.writes_memory && irc.contract.has_mut_region) {
             cert.diagnostics.push_back(

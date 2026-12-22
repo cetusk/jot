@@ -85,6 +85,8 @@ public:
     bool cancel() noexcept { return trip(WatchdogReason::ManualCancel); }
     bool trip_quota() noexcept { return trip(WatchdogReason::QuotaExceeded); }
     bool trip_thermal() noexcept { return trip(WatchdogReason::ThermalTrip); }
+    // Phase 4.7C: jot run --replay trips the flag with the recorded reason at the recorded gate call (None: nothing)
+    bool trip_as(WatchdogReason r) noexcept { return r != WatchdogReason::None && trip(r); }
 
     bool tripped() const noexcept { return trip_flag_.load(std::memory_order_acquire) != 0; }
     WatchdogReason reason() const noexcept { return WatchdogReason(trip_flag_.load(std::memory_order_acquire)); }

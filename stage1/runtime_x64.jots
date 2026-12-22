@@ -5382,8 +5382,8 @@
     %t4:u64 = bit.and(%t3, 1)
     %t5:bool = cmp.eq(%t4, 0)
     %t6:bool = bit.or(%t1, %t5)
-    %k8:u64 = const.u64(8)
-    call.direct(need, Work, %t6, %k8)
+    %k7:u64 = const.u64(7)
+    call.direct(need, Work, %t6, %k7)
     %t7:u64 = call.direct(x_kind, Work, id)
     %t8:u64 = bit.shl(t, 16)
     %t9:u64 = bit.or(%t7, %t8)
@@ -5908,8 +5908,8 @@
   %t10:u64 = bit.and(%t9, 1)
   %t11:bool = cmp.eq(%t10, 0)
   %t12:bool = bit.or(%t7, %t11)
-  %k8:u64 = const.u64(8)
-  call.direct(need, Work, %t12, %k8)
+  %k7:u64 = const.u64(7)
+  call.direct(need, Work, %t12, %k7)
   %c_1:bool = cmp.eq(%c, 0)
   wave.if (%c_1) {
     %k01:u64 = const.u64(4466038)
@@ -6741,8 +6741,8 @@
   %t4:u64 = bit.and(%t3, 1)
   %t5:bool = cmp.eq(%t4, 0)
   %t6:bool = bit.or(%t1, %t5)
-  %k8:u64 = const.u64(8)
-  call.direct(need, Work, %t6, %k8)
+  %k7:u64 = const.u64(7)
+  call.direct(need, Work, %t6, %k7)
   wave.return_void
 }
 @fn rd(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, id:u64, t:u64) -> u64 {

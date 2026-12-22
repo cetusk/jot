@@ -418,6 +418,9 @@ struct SStmt {
     std::vector<Operand> inits;
     std::vector<int> body;
     std::string text, obligation;
+    // Phase 4.7C: source of the statement (Stmt::line / callee_line; source_file_table ids), provenance only
+    uint32_t line = 0, inl_line = 0;
+    uint16_t file_id = 0, inl_file_id = 0;
     // Phase 2.2: wave.if / wave.switch / wave.while / call.direct
     std::vector<int> body2;                                   // wave.else / wave.default arm; wave.while body after wave.cond
     std::vector<std::pair<int64_t, std::vector<int>>> cases;  // wave.switch arms (normalized literal, body)
@@ -534,6 +537,8 @@ struct Program {
     std::vector<uint32_t> parallel_fns{};
     std::vector<uint32_t> parallel_used{};
     std::shared_ptr<const ConstPool> consts;  // @const tables of the unit / module (nullptr: none)
+    std::vector<std::string> src_files;       // Phase 4.7C: source_file_table(ir) (provenance only)
+    uint16_t src_file_id = 0;                 //   the file of this function's directive
     int const_loads = 0;       // const.load<T> operations and @const table arguments (each addresses KernelCtx::const_pool)
     int param_index(std::string_view n) const {
         for (size_t i = 0; i < params.size(); ++i) {
@@ -576,6 +581,8 @@ public:
         parse_wave_header(w->header);
         parse_fn_sigs(ir);
         P.parallel_fns = tcb_detail::parallel_worker_fns(ir);  // Phase 4.4B
+        P.src_files = source_file_table(ir);
+        P.src_file_id = source_file_id(P.src_files, w->file);
         parse_body(w->body, "@wave");
     }
 
@@ -659,6 +666,8 @@ public:
             if (P.param_index(wp.name) >= 0) fail(std::format("@fn {}: duplicate parameter '{}'", f.name, wp.name));
             P.params.push_back(std::move(wp));
         }
+        P.src_files = source_file_table(ir);  // Phase 4.7C
+        P.src_file_id = source_file_id(P.src_files, d->file);
         parse_body(d->body, std::format("@fn {}", f.name));
     }
 
@@ -1247,6 +1256,22 @@ private:
         for (size_t si = 0; si < src.size(); ++si) {
             const Stmt& s = src[si];
             const std::string_view h = s.head;
+            // Phase 4.7C: every statement this source statement adds (and that no nested one claimed) gets its line
+            struct LineStamp {
+                Program& P;
+                const Stmt& s;
+                size_t from;
+                ~LineStamp() {
+                    for (size_t k = from; k < P.stmts.size(); ++k) {
+                        SStmt& x = P.stmts[k];
+                        if (x.line != 0 || s.line == 0) continue;
+                        x.line = uint32_t(s.line);
+                        x.file_id = P.src_file_id;
+                        x.inl_line = uint32_t(s.callee_line);
+                        x.inl_file_id = s.callee_line != 0 ? source_file_id(P.src_files, s.callee_file) : uint16_t(0);
+                    }
+                }
+            } stamp{P, s, P.stmts.size()};
             if (h.starts_with("proof.")) {
                 if (s.has_block) fail("proof statements take no block");
                 if (h.starts_with("proof.affine_bounds(")) last_affine = s.head;
@@ -2735,6 +2760,8 @@ struct MLoop {
 
 struct Prov {
     std::string l2, l0;
+    uint32_t line = 0, inl_line = 0;  // Phase 4.7C: the source of the statement being lowered
+    uint16_t file_id = 0, inl_file_id = 0;
 };
 
 // =====================================================================================
@@ -2855,6 +2882,14 @@ public:
 
     int add_prov(std::string l2, std::string l0) {
         prov.push_back(Prov{std::move(l2), std::move(l0)});
+        if (cur_src_ >= 0 && size_t(cur_src_) < P.stmts.size()) {
+            const SStmt& s = P.stmts[size_t(cur_src_)];
+            Prov& p = prov.back();
+            p.line = s.line;
+            p.file_id = s.file_id;
+            p.inl_line = s.inl_line;
+            p.inl_file_id = s.inl_file_id;
+        }
         return int(prov.size() - 1);
     }
 
@@ -2869,6 +2904,7 @@ private:
     std::map<std::pair<int, int>, int> cont_;  // (region, ub value) -> final cursor
     std::map<std::pair<int, int64_t>, int> bcast_;  // byte.eq_mask32 needle (operand kind, id / literal) -> its ymm broadcast
     int cur_prov_ = -1;
+    int cur_src_ = -1;  // Phase 4.7C: the statement being lowered (its source line goes into every Prov made meanwhile)
     int cur_loop_ = -1;
     int ret_vreg_ = -1;
     std::vector<int>* yield_sink_ = nullptr;  // wave.while body / wave.if / wave.switch arm: where wave.yield goes
@@ -3826,6 +3862,11 @@ private:
     }
 
     void lower_stmt(int id, Copy* c) {
+        struct SrcScope {
+            int& cur;
+            int saved;
+            ~SrcScope() { cur = saved; }
+        } src_scope{cur_src_, std::exchange(cur_src_, id)};
         const SStmt& s = P.stmts[size_t(id)];
         if (s.op == Op::For) {
             lower_for(id, c);
@@ -7586,6 +7627,7 @@ inline void emit_function(CodeBuffer& b, const Program& P, Lowerer& L, const All
         if (m.skip) continue;
         const Prov& pv = L.prov[size_t(m.prov)];
         b.context(pv.l2, pv.l0);
+        b.context_src(pv.line, pv.file_id, pv.inl_line, pv.inl_file_id);
         switch (m.op) {
             case MOp::Entry:
                 if (P.abi.spill) a.spill_prologue(RA.save_gprs, RA.save_xmms, RA.frame_bytes);
@@ -7877,6 +7919,7 @@ inline CompiledKernel emit_kernel(const Program& P, Lowerer& L, const Allocator&
     CompiledKernel k;
     k.code = std::move(b.bytes);
     k.provenance = std::move(b.provenance);
+    k.src_files = P.src_files;  // Phase 4.7C
     if (!loops.empty()) {
         k.hot_loop_offset = loops.front().offset;
         k.hot_loop_bytes = loops.front().bytes;
@@ -8162,6 +8205,7 @@ inline std::expected<CompiledUnit, std::string> compile_wave_unit(const UnitIR& 
         CompiledKernel& k = u.kernel;
         k.code = std::move(b.bytes);
         k.provenance = std::move(b.provenance);
+        k.src_files = progs.empty() ? std::vector<std::string>{} : progs[0]->src_files;  // Phase 4.7C
         if (!loops.empty()) {
             k.hot_loop_offset = loops.front().offset;
             k.hot_loop_bytes = loops.front().bytes;

@@ -528,6 +528,26 @@ struct ProofResult {
     const char* verdict() const { return proven ? "UNSAT (proven)" : refuted ? "SAT (counterexample)" : "UNKNOWN"; }
 };
 
+// Phase 4.7C: the one rendering of a counterexample (every assignment, never truncated): " name=value" per cone-of-influence
+// variable, decimal below 2^16 and hexadecimal above.
+inline std::string format_counterexample(const ProofResult& pr) {
+    std::string out;
+    for (const auto& [n, v] : pr.counterexample) {
+        out += ' ';
+        out += n;
+        out += '=';
+        if (v < 65536) {
+            out += std::to_string(v);
+        } else {
+            static constexpr char kHex[] = "0123456789abcdef";
+            std::string h;
+            for (uint64_t x = v; x != 0; x >>= 4) h.insert(h.begin(), kHex[x & 15]);
+            out += "0x" + h;
+        }
+    }
+    return out;
+}
+
 // QF_BV front end over the AIG. Widths are explicit; every op requires equal widths.
 class BvSolver {
 public:
@@ -805,18 +825,22 @@ private:
         pr.proven = r == sat::Result::Unsat;
         pr.refuted = r == sat::Result::Sat;
         if (!pr.refuted) return;
+        // Phase 4.7C: only the variables of this query's cone of influence (a bit encoded by it). Every other variable -- an
+        // earlier query's, or one the property and its assumptions never read -- is unconstrained here: its value would be an
+        // arbitrary 0 that explains nothing.
         for (const Var& v : vars_) {
             uint64_t val = 0;
+            bool in_cone = false;
             for (size_t i = 0; i < v.bits.size() && i < 64; ++i) {
                 const ALit b = v.bits[i];
                 bool bit = false;
-                const int32_t sv = node_var_[a_node(b)];
+                const int32_t sv = a_node(b) < node_var_.size() ? node_var_[a_node(b)] : -1;
                 if (a_node(b) == 0) bit = false;
-                else if (sv >= 0) bit = s.model_value(sv);
+                else if (sv >= 0) bit = s.model_value(sv), in_cone = true;
                 if (a_compl(b)) bit = !bit;
                 if (bit) val |= uint64_t(1) << i;
             }
-            pr.counterexample.emplace_back(v.name, val);
+            if (in_cone) pr.counterexample.emplace_back(v.name, val);
         }
     }
 

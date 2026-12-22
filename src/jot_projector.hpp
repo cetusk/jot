@@ -152,6 +152,11 @@ struct ArchView {
     std::string cert_digest;
     std::string hybrid_verdict;  // x86-64 only
     std::vector<std::string> hybrid_tiers;
+    // Phase 4.7C (jot view --explain): every discharged obligation of each tier, the Tier 2 access witnesses and the
+    // certificate's WCET breakdown (explanation side tables; never verdict inputs)
+    std::vector<std::pair<std::string, std::vector<std::string>>> hybrid_proofs;  // (tier name, proofs)
+    std::vector<ExplainWitness> witnesses;
+    std::vector<VerificationCertificate::WcetBreakdown> wcet_breakdown;
     std::vector<LiveRange> live;
     size_t gprs_used = 0, simd_used = 0, peak_gpr = 0, peak_simd = 0, spills = 0;
     ProjectorPortModel ports;
@@ -1396,6 +1401,7 @@ inline void build_x86(const UnitIR& ir, const ProjectOptions& opt, ArchView& v, 
     v.tcb_verified = cert.verified;
     v.tcb_diagnostics = cert.diagnostics;
     v.cert_digest = to_hex(cert.cert_digest);
+    v.wcet_breakdown = cert.wcet_breakdown;  // Phase 4.7C (not part of cert_digest)
     if (rt) {
         rt->analysed = true;
         rt->upper = cert.wcet_upper_cycles;
@@ -1411,6 +1417,8 @@ inline void build_x86(const UnitIR& ir, const ProjectOptions& opt, ArchView& v, 
         v.hybrid_verdict = h.verdict();
         for (const TierReport* t : {&h.tier1, &h.tier2, &h.tier3}) {
             v.hybrid_tiers.push_back(std::format("{}: {} ({} obligations) {}", t->name, t->pass ? "PASS" : "FAIL", t->obligations, t->summary));
+            v.hybrid_proofs.emplace_back(t->name, t->proofs);  // Phase 4.7C
+            v.witnesses.insert(v.witnesses.end(), t->witnesses.begin(), t->witnesses.end());
         }
     } else {
         v.hybrid_verdict = cert.verified ? "not run" : "skipped (TCB rejected)";

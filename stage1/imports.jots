@@ -568,6 +568,10 @@
     %t3:u64 = iadd(121122, %i_2)
     call.direct(wipe, Work, %t3)
   }
+  %k121168:u64 = const.u64(121168)
+  call.direct(wipe, Work, %k121168)
+  %k121169:u64 = const.u64(121169)
+  call.direct(wipe, Work, %k121169)
   %n:u64 = const.len(KEYWORDS)
   %words:u64 = bit.shr(%n, 3)
   %k0:u64 = const.u64(0)

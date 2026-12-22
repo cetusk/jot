@@ -45,6 +45,13 @@ struct ProvenanceEntry {
     std::string layer2_op;     // L2 wave operation this instruction realises
     std::string layer0_axiom;  // L0 axiom / obligation it serves
     std::string asm_desc;      // encoder's own rendering (cross-checked by the TCB listing)
+    // Phase 4.7C (PHASE_4_7_SPEC section C3), non-semantic: never part of merkle_root or cert_digest. The .jots line of the
+    // statement (Stmt::line; 0: none, e.g. padding and the gate) and its file (source_file_table index, 0: the entry file);
+    // for a statement inline_module_calls() copied in, src_line is the call site and inl_line / inl_file_id the callee's line.
+    uint32_t src_line = 0;
+    uint16_t src_file_id = 0;
+    uint16_t inl_file_id = 0;
+    uint32_t inl_line = 0;
 };
 
 namespace x64 {
@@ -141,15 +148,28 @@ public:
 
     int64_t label_pos(Label l) const { return labels_.at(size_t(l.id)); }
 
-    // Provenance context for the instructions that follow.
+    // Provenance context for the instructions that follow (Phase 4.7C: no source line until context_src()).
     void context(std::string layer2, std::string layer0) {
         l2_ = std::move(layer2);
         l0_ = std::move(layer0);
+        src_line_ = inl_line_ = 0;
+        src_file_ = inl_file_ = 0;
+    }
+    void context_src(uint32_t line, uint16_t file, uint32_t inl_line, uint16_t inl_file) {
+        src_line_ = line;
+        src_file_ = file;
+        inl_line_ = inl_line;
+        inl_file_ = inl_file;
     }
 
     // Begins one instruction: records its PC in the provenance map.
     void inst(std::string asm_desc) {
         provenance.push_back(ProvenanceEntry{bytes.size(), l2_, l0_, std::move(asm_desc)});
+        ProvenanceEntry& p = provenance.back();
+        p.src_line = src_line_;
+        p.src_file_id = src_file_;
+        p.inl_line = inl_line_;
+        p.inl_file_id = inl_file_;
     }
 
     void u8(uint8_t b) { bytes.push_back(b); }
@@ -343,6 +363,8 @@ private:
     std::vector<int64_t> labels_;
     std::vector<Fixup> fixups_;
     std::string l2_, l0_;
+    uint32_t src_line_ = 0, inl_line_ = 0;
+    uint16_t src_file_ = 0, inl_file_ = 0;
 
     void add_fixup(Label l, size_t size) {
         fixups_.push_back(Fixup{bytes.size(), size, bytes.size() + size, l.id});
@@ -1309,6 +1331,7 @@ struct CompiledKernel {
     std::vector<RegimeLoop> loops;  // every DSB-aligned loop of the unit (regime kernels)
     std::string regime_plan;        // human-readable AOT regime table (regime kernels)
     std::string ra_summary;         // register-allocation report (generic @wave lowering)
+    std::vector<std::string> src_files{};  // Phase 4.7C: ProvenanceEntry::src_file_id -> file ("" = the entry file); non-semantic
 };
 
 namespace templates {

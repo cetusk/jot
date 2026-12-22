@@ -196,6 +196,16 @@ using sat::sat_solve;
 // =====================================================================================
 // Report
 // =====================================================================================
+// Phase 4.7C (PHASE_4_7_SPEC section C5): one Tier 2 region access and the kind of witness that discharged it, for
+// `jot view --explain`. Non-semantic: never part of report_digest, a verdict or the proof cache.
+struct ExplainWitness {
+    std::string fn;     // "" for the @wave
+    size_t line = 0;    // source line (0: unknown)
+    std::string head, region, index;
+    std::string kind;   // affine_bound | dominating_guard | houdini_inv | modular_callee | pow2_mask | aig_strash | literal_extent | direct
+    bool store = false, proven = false;
+};
+
 struct TierReport {
     std::string name;                     // "tier1.algebra" | "tier2.smt" | "tier3.loop"
     bool pass = false;
@@ -204,6 +214,7 @@ struct TierReport {
     std::vector<std::string> proofs;      // discharged obligations (human readable)
     std::vector<Diagnostic> diagnostics;  // failures
     uint64_t obligations = 0;             // number of discharged obligations
+    std::vector<ExplainWitness> witnesses{};  // Phase 4.7C: Tier 2 access witnesses (explain only, not digested)
 };
 
 struct HybridVerifyReport {
@@ -5042,8 +5053,7 @@ struct Tier2 {
             ++R.obligations;
             return true;
         }
-        std::string cex;
-        for (const auto& [k, v] : pr.counterexample) cex += std::format(" {}={}", k, v);
+        const std::string cex = bv::format_counterexample(pr);
         fail(R, code, what, std::format("{}:{}", pr.verdict(), cex.empty() ? " (no model)" : cex));
         return false;
     }
@@ -10508,8 +10518,7 @@ inline void gemm_tier2(const UnitModel& M, std::span<const XInst> X, TierReport&
             ++R.obligations;
             return;
         }
-        std::string cex;
-        for (const auto& [k, v] : pr.counterexample) cex += std::format(" {}={}", k, v);
+        const std::string cex = bv::format_counterexample(pr);
         fail(R, "tier2.access_bounds", what, std::format("{}:{}", pr.verdict(), cex.empty() ? " (no model)" : cex));
     };
     // (a) GemmMicroCtx: rcx is never written; every [rcx + d] is a field read of the right width.
@@ -11250,8 +11259,7 @@ inline void tier2(const UnitModel& M, std::span<const XInst> X, TierReport& R) {
             ++R.obligations;
             return;
         }
-        std::string cex;
-        for (const auto& [k, v] : pr.counterexample) cex += std::format(" {}={}", k, v);
+        const std::string cex = bv::format_counterexample(pr);
         fail(R, "tier2.aot_bv", what, std::format("{}:{}", pr.verdict(), cex.empty() ? " (no model)" : cex));
     };
     auto c64 = [](uint64_t v) { return bv::BvSolver::constant(v, 64); };
@@ -12019,6 +12027,9 @@ public:
         }
         std::string err;
         const uint64_t r = dispatch(op, w, b, err);
+        // Phase 4.7C: the cap.last_error() word of the model (no operating system: the low half is 0)
+        if (!err.empty()) last_err_ = cap_err_pack(cap_err_kind_of(err, 0, false), 0);
+        else if (op != kOpLastError) last_err_ = r == ~uint64_t(0) - 1 ? cap_err_pack(kErrTimeout, 0) : 0;
         const size_t slot = op <= kCapOpLast ? size_t(op) : 0;
         if (err.empty()) {
             ++ok_by_op[slot];
@@ -12039,6 +12050,7 @@ private:
     size_t stdin_pos_ = 0;
     std::vector<std::string> args_;
     uint64_t random_ = 0;  // Phase 4.7A: the position in the deterministic stream behind cap.random_bytes
+    uint64_t last_err_ = 0;  // Phase 4.7C: cap.last_error()
     std::map<std::string, std::vector<uint8_t>> written_;
     // ---- Phase 4.4 model state: 64-slot fd / arena / socket tables, removed paths ----
     struct ModelFd {
@@ -12560,6 +12572,7 @@ private:
                 ++io_bytes;
                 return uint8_t(stdin_[stdin_pos_++]);
             }
+            case kOpLastError: return last_err_;
             case kOpTtySize: {
                 if (!in_bounds(b[0], 16, true)) return fail("cap.buffer_bounds");
                 const uint64_t wh[2] = {80, 24};
@@ -16711,9 +16724,20 @@ class SymWalk : public SymCounts {
 public:
     SymWalk(const UnitModel& M, TierReport& R) : M_(M), R_(R) {}
     bv::BvSolver S;
+    // Phase 4.7C (PHASE_4_7_SPEC section C5): what discharged a proven access (jot view --explain). Non-semantic: never part
+    // of a digest, a verdict or a cache.
+    enum class WitnessKind : uint8_t { Direct, AffineBound, DominatingGuard, HoudiniInv, ModularCallee, Pow2Mask, AigStrash, LiteralExtent };
+    static constexpr std::string_view witness_name(WitnessKind k) {
+        constexpr std::string_view n[] = {"direct", "affine_bound", "dominating_guard", "houdini_inv", "modular_callee", "pow2_mask", "aig_strash",
+                                          "literal_extent"};
+        return n[size_t(k)];
+    }
     struct AccessLog {
         std::string head, region, index;
         bool store = false, proven = false;
+        WitnessKind witness = WitnessKind::Direct;  // Phase 4.7C
+        size_t src_line = 0;                        // Phase 4.7C: Stmt::line of the access (0: unknown)
+        std::string fn{};                           // Phase 4.7C: "" for the @wave, else the @fn walked
     };
     std::vector<AccessLog> log;
     bool failed = false;
@@ -16795,6 +16819,7 @@ private:
             if (it == F.env.end() || it->second.k != SymV::Bv) continue;
             path_.push_back(S.ne(it->second.b, c64(0)));
             path_.push_back(S.eq(S.and_(it->second.b, S.sub(it->second.b, c64(1))), c64(0)));
+            note_path(path_.size() - 2, std::format("req proof.pow2({})", p));
         }
         // req proof.size(N <= u64_max / k) facts
         for (const std::string& q : M_.size_reqs) {
@@ -16805,6 +16830,7 @@ private:
             auto B = bound_value(trim(std::string_view(q).substr(le + 2)));
             if (it != F.env.end() && it->second.k == SymV::Bv && B) {
                 path_.push_back(S.ule(it->second.b, c64(*B)));
+                note_path(path_.size() - 1, std::format("req proof.size({})", q));
                 if (lhs == M_.trip_name()) trip_bound_ = *B;
             }
         }
@@ -16835,11 +16861,55 @@ private:
         std::map<std::string, std::string, std::less<>> types;
         int depth = 0;
         const UnitModel::Fn* fn = nullptr;  // nullptr: the @wave
+        std::set<std::string, std::less<>> pow2_masked{};  // Phase 4.7C: values defined as x bit.and (2^k - 1) (witness labels only)
     };
+    // Phase 4.7C: how the last oblige() was discharged (witness labels only)
+    bool last_refined_ = false, last_refined_callee_ = false, last_structural_ = false;
+    WitnessKind classify(const Frame& F, std::string_view itok) const {
+        itok = trim(itok);
+        if (!itok.empty() && std::ranges::all_of(itok, [](char ch) { return ch >= '0' && ch <= '9'; })) return WitnessKind::LiteralExtent;
+        if (last_refined_) return last_refined_callee_ ? WitnessKind::ModularCallee : WitnessKind::HoudiniInv;
+        if (F.pow2_masked.contains(itok)) return WitnessKind::Pow2Mask;
+        if (shared_ && F.fn) return WitnessKind::ModularCallee;
+        bool guard = false, loop = false;
+        for (size_t k = 0; k < path_.size() && k < path_labels_.size(); ++k) {
+            const std::string& l = path_labels_[k];
+            loop |= l.starts_with("wave.for");
+            guard |= l.starts_with("wave.if") || l.starts_with("wave.cond") || l.starts_with("wave.switch");
+        }
+        if (guard) return WitnessKind::DominatingGuard;
+        if (loop) return WitnessKind::AffineBound;
+        return last_structural_ ? WitnessKind::AigStrash : WitnessKind::Direct;
+    }
     const UnitModel& M_;
     TierReport& R_;
     std::map<std::string, int, std::less<>> local_reg_;  // Phase 4.3: "depth#lhs" -> regs_ index of a local.buf
     std::vector<bv::ALit> path_;
+    // Phase 4.7C: what put each entry of path_ in place ("" for a fact without a branch of its own), and the statement walked
+    std::vector<std::string> path_labels_;
+    size_t cur_line_ = 0;
+    std::string cur_file_{}, cur_fn_{};
+    void note_path(size_t from, const std::string& label) {
+        path_labels_.resize(path_.size());
+        for (size_t k = from; k < path_.size(); ++k) path_labels_[k] = label;
+    }
+    std::string path_text() const {
+        std::string out;
+        std::string_view last;
+        for (size_t k = 0; k < path_.size() && k < path_labels_.size(); ++k) {
+            const std::string& l = path_labels_[k];
+            if (l.empty() || l == last) continue;
+            out += out.empty() ? "" : ", ";
+            out += l;
+            last = l;
+        }
+        return "path=[" + out + "]";
+    }
+    std::string src_text() const {
+        if (cur_line_ == 0) return "";
+        return std::format(" @ {}:{}{}", cur_file_.empty() ? std::string("<unit>") : cur_file_, cur_line_,
+                           cur_fn_.empty() ? std::string() : " in @fn " + cur_fn_);
+    }
     // Modular walk only. The results of a wave.while or of a call that were bound to unconstrained values, and the facts found
     // about such values since. A fact about the results of a loop holds under the path condition of the loop: as long as the
     // first `scope` entries of path_ are in place it is assumed as it is, afterwards as the implication. The result of a call
@@ -16867,6 +16937,7 @@ private:
             f = Fact{0, S.implies(guard, f.lit)};
         }
         path_.resize(mark);
+        if (path_labels_.size() > mark) path_labels_.resize(mark);
     }
     void bind_params(const std::vector<Param>& params, Frame& F) {
         for (const Param& p : params) {
@@ -17075,23 +17146,29 @@ private:
     }
     void reject(const std::string& code, const std::string& where, const std::string& what) {
         failed = true;
-        if (!shared_) fail(R_, code, where, what);
+        if (shared_) return;
+        fail(R_, code, where, what);
+        Diagnostic& d = R_.diagnostics.back();  // Phase 4.7C: structured source location
+        d.file = cur_file_;
+        d.line = uint32_t(cur_line_);
+        d.fn = cur_fn_;
     }
-    void oblige(bv::ALit claim, const std::string& what) {
+    void oblige(bv::ALit claim, const std::string& what, bool refined = false) {
         if (!emit_) return;
+        if (!refined) last_refined_ = last_refined_callee_ = false;
         assume_context();
         const auto pr = S.prove(claim, what, 4'000'000);
         ++sat_calls;
         if (pr.proven) {
             ++proven;
+            last_structural_ = pr.structural;
             return;
         }
-        if (refine(claim)) return oblige(claim, what);
-        std::string cex;
-        for (const auto& [n, v] : pr.counterexample) {
-            if (cex.size() < 160) cex += std::format(" {}={}", n, v);
-        }
-        reject("tier2.p22_bounds", what, pr.refuted ? "counterexample:" + cex : "not proven within the conflict budget");
+        if (refine(claim)) return last_refined_ = true, oblige(claim, what, true);
+        // Phase 4.7C: every cone-of-influence assignment, the branch path and the statement's source line
+        reject("tier2.p22_bounds", what,
+               std::format("{}; {}{}", pr.refuted ? "counterexample:" + bv::format_counterexample(pr) : std::string("not proven within the conflict budget"),
+                           path_text(), src_text()));
     }
     SymRegion* region(Frame& F, std::string_view tok) {
         SymV v = val(F, tok);
@@ -17125,7 +17202,10 @@ private:
         const size_t before = proven;
         const bool emitting = emit_;
         oblige(c, std::format("'{}': {} + {} <= |{}|", head, itok, lanes, r->name));
-        if (emitting) log.push_back(AccessLog{head, r->name, std::string(trim(itok)), store, proven > before});
+        if (emitting) {
+            log.push_back(AccessLog{head, r->name, std::string(trim(itok)), store, proven > before, classify(F, itok), cur_line_,
+                                    F.fn ? F.fn->name : std::string()});
+        }
     }
 
     // ROWS and F are small enough for ROWS * F not to wrap, and the row exists
@@ -17177,6 +17257,9 @@ private:
             if (shared_ && failed) break;  // the modular walk is abandoned
             const Stmt& s = body[j];
             const std::string& h = s.head;
+            cur_line_ = s.line;
+            cur_fn_ = F.fn ? F.fn->name : std::string();
+            cur_file_ = F.fn && F.fn->dir ? F.fn->dir->file : M_.wave ? M_.wave->file : std::string();
             if (h.starts_with("proof.bounds(") && emit_) {
                 // Phase 2.3: the witness itself, <idx> < <len>, holds bit-precisely at its program point
                 auto c = parse_call(h);
@@ -17213,6 +17296,7 @@ private:
                 SymV v = c && c->args.size() == 1 ? val(F, c->args[0]) : SymV{};
                 if (v.k == SymV::Bv) {
                     path_.push_back(S.ne(v.b, c64(0)));
+                    note_path(path_.size() - 1, std::format("wave.cond {}=true", c->args[0]));
                 }
                 continue;
             }
@@ -17231,11 +17315,13 @@ private:
                 const bv::ALit lit = c.k == SymV::Bv ? S.ne(c.b, c64(0)) : S.g.input();
                 const size_t m2 = path_.size();
                 path_.push_back(lit);
+                note_path(m2, std::format("wave.if {}=true", trim(cond_of(h))));
                 yield_.clear();
                 block(s.body, F, true);
                 const auto ty_then = yield_;
                 leave(m2);
                 path_.push_back(bv::a_not(lit));
+                note_path(m2, std::format("wave.if {}=false", trim(cond_of(h))));
                 yield_.clear();
                 if (els) block(els->body, F, true);
                 const auto ty_else = yield_;
@@ -17262,8 +17348,10 @@ private:
                         const bv::ALit e = S.eq(t.b, canon(c64(lit.value_or(0)), ty(F, cond_of(h))));
                         taken.push_back(e);
                         path_.push_back(e);
+                        note_path(m2, std::format("wave.switch {}={}", trim(cond_of(h)), lit.value_or(0)));
                     } else if (arm.head == "wave.default") {
                         for (bv::ALit e : taken) path_.push_back(bv::a_not(e));
+                        note_path(m2, std::format("wave.switch {}=default", trim(cond_of(h))));
                     }
                     block(arm.body, F, true);
                 }
@@ -17311,6 +17399,7 @@ private:
             SymV lb = val(F, L->lb), ub = val(F, L->ub);
             if (lb.k == SymV::Bv) path_.push_back(S.uge(iv, lb.b));
             if (ub.k == SymV::Bv) path_.push_back(S.ult(iv, ub.b));
+            note_path(mark, std::format("wave.for {} in [{}, {})", L->iv, trim(L->lb), trim(L->ub)));
             auto st = parse_lit(L->step);
             // iv = lb + k * step: the low bits are those of the lower bound, here zero (a literal 0, or an aligned-down value)
             const auto aligned_lb = [&] {
@@ -17460,13 +17549,17 @@ private:
             }
             if (!picked.empty()) break;
         }
-        for (const auto& d : picked) resolve(d);
+        for (const auto& d : picked) {
+            last_refined_callee_ |= d->callee != nullptr;
+            resolve(d);
+        }
         return !picked.empty();
     }
     void resolve(const std::shared_ptr<Deferred>& d) {
         if (d->done) return;
         d->done = true;
         const auto path = path_;
+        const auto labels = path_labels_;
         const auto facts = facts_;
         const auto pending = deferred_;
         const auto yields = yield_;
@@ -17498,6 +17591,7 @@ private:
             }
         }
         path_ = path;
+        path_labels_ = labels;
         facts_ = std::move(all);
         deferred_ = std::move(open);
         yield_ = yields;
@@ -17858,6 +17952,11 @@ private:
             auto x = B(0), y = B(1);
             if (!x || !y) return put(typed_fresh(d.lhs, T));
             putb(op == "iadd" ? S.add(*x, *y) : op == "isub" ? S.sub(*x, *y) : op == "bit.xor" ? S.xor_(*x, *y) : op == "bit.or" ? S.or_(*x, *y) : S.and_(*x, *y));
+            if (op == "bit.and") {  // Phase 4.7C: witness label
+                for (size_t k = 0; k < 2 && k < a.size(); ++k) {
+                    if (const auto m = parse_lit(a[k]); m && ((*m + 1) & *m) == 0) F.pow2_masked.insert(d.lhs);
+                }
+            }
             if (op == "iadd" && T == "u64" && !strides_.empty()) F.env[d.lhs].rc = row_col_sum(val(F, a[0]), val(F, a[1]));
             return;
         }
@@ -18130,11 +18229,7 @@ inline void tier2_machine(const UnitModel& M, std::span<const XInst> X0, TierRep
             ++proven;
             return true;
         }
-        std::string cex;
-        for (const auto& [n, v] : pr.counterexample) {
-            if (cex.size() < 160) cex += std::format(" {}=0x{:x}", n, v);
-        }
-        fail(R, code, where, what + (pr.refuted ? ": counterexample" + cex : ": not proven"));
+        fail(R, code, where, what + (pr.refuted ? ": counterexample" + bv::format_counterexample(pr) : ": not proven"));
         return false;
     };
         const auto& X = sv.X;
@@ -20633,7 +20728,7 @@ inline void tier2(const UnitModel& M, std::span<const XInst> X0, TierReport& R, 
         S.assume(pow2);
         const auto pr = S.prove(S.ult(S.and_(x, S.sub(P, c64(1))), P), "pow2 mask", 2'000'000);
         if (!pr.proven) {
-            fail(R, "tier2.p23_pow2", p, "pow2(P) => (x & (P - 1)) < P is not proven");
+            fail(R, "tier2.p23_pow2", p, "pow2(P) => (x & (P - 1)) < P is not proven" + (pr.refuted ? ": counterexample" + bv::format_counterexample(pr) : std::string()));
             continue;
         }
         ++unsat;
@@ -20746,7 +20841,8 @@ inline void tier2(const UnitModel& M, std::span<const XInst> X0, TierReport& R, 
         const bv::BV bytes = S.mul_const(len, p.elem_bytes);
         const auto pr = S.prove(S.g.and_(S.ule(bytes, c64(a.max_bytes)), S.ule(len, c64(~uint64_t(0) / p.elem_bytes))), "arena", 2'000'000);
         if (!pr.proven) {
-            fail(R, "tier2.p23_arena", a.region, std::format("len({}) * {} <= {} fails for {} <= {}", a.region, p.elem_bytes, a.max_bytes, p.size_expr, *lim));
+            fail(R, "tier2.p23_arena", a.region, std::format("len({}) * {} <= {} fails for {} <= {}{}", a.region, p.elem_bytes, a.max_bytes, p.size_expr, *lim,
+                                                             pr.refuted ? ": counterexample" + bv::format_counterexample(pr) : std::string()));
             continue;
         }
         ++unsat;
@@ -21923,7 +22019,7 @@ inline void tier2(const UnitModel& M, std::span<const XInst> X0, TierReport& R) 
             ++proven;
             return true;
         }
-        fail(R, code, where, what + (pr.refuted ? ": counterexample" : ": not proven"));
+        fail(R, code, where, what + (pr.refuted ? ": counterexample" + bv::format_counterexample(pr) : ": not proven"));
         return false;
     };
     auto c64 = [](uint64_t v) { return bv::BvSolver::constant(v, 64); };
@@ -22321,7 +22417,8 @@ inline void tier2(const UnitModel& M, TierReport& R) {
         const auto pr = S.prove(S.g.and_(S.ule(c64(o.offset), lo), S.ule(lo, c64(end - o.width))), "const.load bounds");
         if (!pr.proven || end + kConstPoolSentinel > M.pool->bytes.size()) {
             fail(R, "tier2.s2_const_bounds", std::format("const_pool+{}", o.offset),
-                 std::format("index < {} does not keep a {}-byte element inside its table", o.count, o.width));
+                 std::format("index < {} does not keep a {}-byte element inside its table{}", o.count, o.width,
+                             pr.refuted ? ": counterexample" + bv::format_counterexample(pr) : std::string()));
         }
     }
     if (R.diagnostics.size() != before) return;
@@ -23960,6 +24057,10 @@ inline TierReport tier2_smt(const Prepared& P) {
             else if (M.phase31() || ai) p31::tier2(M, X, R);
             else if (M.phase22()) p22::tier2(M, X, R, &log, &witnesses);
             if (M.phase23()) p23::tier2(M, X, R, log, witnesses);
+            for (const p22::SymWalk::AccessLog& a : log) {  // Phase 4.7C: explain-only side table
+                R.witnesses.push_back(ExplainWitness{a.fn, a.src_line, a.head, a.region, a.index, std::string(p22::SymWalk::witness_name(a.witness)),
+                                                     a.store, a.proven});
+            }
             if (is_axpy_aot(M)) axpy_aot::tier2(M, X, R);
         }
         if (M.phase24()) p24::tier2(M, X, R);

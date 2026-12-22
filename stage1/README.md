@@ -60,6 +60,12 @@ fired: the byte the lexer or `source_line` was at (`diag_at`, called from `sourc
 error comes at its end (an open block), and the `@import` line of the importer when an imported file cannot be read
 (`diag_load`). An error of the whole unit (the call graph, the certifier, the output) names the entry file with line 0. A
 library that was found above the entry file is shown with the path it was read from (`diag_tail`).
+Phase 4.7C: a certifier error says which check of `JOT-S1-CERT/1` failed first and where: `ERROR 8 (certifier:<reason> pc=0x<pc>
+fn=<f>) <file>:0`, the pc counted from the first code byte (the gate, else the entry), `<f>` the function index (0 the entry).
+Reasons: `code_size`, `cap_gate` (the gate's bytes, or a refused `call __jot_cap_gate`: operation, grant, `EXTW`,
+`proof.zero_alloc()` / `proof.wcet_cycles`), `bad_instruction` (the first other instruction `cert_step` refused), `bad_span` (frame, far branch,
+`r12`, padding, span count), `bad_branch_target` (a jump into the middle of an instruction), `zero_alloc_caps`, `call_graph`,
+`parallel_worker`, `wcet_budget` (`cert_latch`). A scratch register the allocator did not keep free (`r10`, `xmm5`) is `ERROR 7`.
 
 A name that is just `.exe` ends in `.exe` too. An output that is one of the source files, by whatever path, is refused
 before anything is written: the check compares contents, so links and other spellings are covered, and an unrelated output
@@ -353,6 +359,7 @@ certifier, the register allocator and the cost model see nothing new, and the re
   * `env_get`: `env`. `arena_*`: `alloc`. `net_*`: `net`. `ffi_call`: `ffi`. `parallel_for`: `parallel`.
   * `fs_open`, `fs_seek`, `fs_close`: `fs_read` or `fs_write`. `fs_open` also checks the mode at run time against `ExeConst`.
   * `fs_fd_read`, `fs_stat`, `fs_readdir`: `fs_read`. `fs_fd_write`, `fs_mkdir`, `fs_remove`: `fs_write`.
+* Phase 4.7C: `cap.last_error()` is recipe 54 (any I/O grant, mask 8159); the certifier refuses it under `proof.zero_alloc()`.
 * The fifteen operations of docs/PHASE_4_7_SPEC.md (Phase 4.7A) are recipes 39–53, with the grants `random` (2048) and `tty` (4096):
   * `random_bytes`: `random`. `tty_mode`, `tty_read_key`, `tty_size`: `tty`. `clock_wall_ns`: `clock`. `stdio_write_at`: `stdio`.
   * `fs_sync`, `fs_rename`, `fs_truncate`, `fs_fd_write_at`: `fs_write`. `fs_fd_read_at`: `fs_read`. `net_send_at`, `net_recv_at`,
@@ -509,6 +516,7 @@ refuses every other one with error 6.
 | 121088, 121121 | `GAT`: one bit per function that reaches the gate (itself or through its callees); offset of `kParallelTable` in `.rodata` |
 | 121122, 121124, 121125, 121128 | Phase 4.6R, `cap.*` buffers in `local.buf` areas: `LUS` the unit has a `local.buf`, `LXB` a constant length is too long, `LWN` the stack window, `LBB` bytes of the `local.buf`s of the current function (4) |
 | 121132 | Phase 4.7A: `QTA`, words 1–3: the quotas of the command line in operations / bytes, 0 not given, `2^64 - 1` unlimited |
+| 121168, 121169 | Phase 4.7C: `CSB` the first certifier failure (reason 1–9) and its `pc \| function << 32`, for `--diag` (`prepare` wipes both) |
 | 121136, 121140, 131072, 139264 | Phase 4.7B, `cap.parallel_for` in an `@fn`: `PRN` number of sites; `ASL` what the arguments of the `call.direct` at hand are (12); `CAM` one word per call, 4 bits per argument (the caller's parameter, 13 a table, 15 anything else) and the caller from bit 48 on; `PRQ` the sites (`@fn \| In << 16 \| Out << 24`, 64), then the callers `par_paths` still has to look at (64). `CAM` and `PRQ` are written in units with the grant `parallel` only |
 | 96000–96063 | Phase 4.5B, the `@fn` inliner (`prepare` wipes 96000–104447): 96000–96002 pending expansion (callee, epoch, result symbol + 1), 96003 expansions, 96004/96005 undo log length / logging on, 96006/96007 expansions and statements of the caller, 96008–96018 the `@fn` pass 2 is reading (function, statements, flags, returns, start + 1, start of the last statement, returned symbol + 1, structural parameters, `proof.stack_bound`s, `bit.and` values), 96020 arguments, 96028–96031 `--only`: length + 1 of the name, spelling, span and result of the match, 96032 `bit.and` values (32) |
 | 96064, 96256 | Undo log of the names a replay binds (96 pairs: symbol, old binding); one row of 4 words per function (0: the `@wave`): `text \| length << 20 \| eligible << 32 \| loop << 33 \| void << 34 \| never << 35 \| structural << 40 \| emitted statements << 48`, `returned symbol + 1 \| statements << 16`, the symbols of parameters 0–3 and 4–7 (16 bits each) |
@@ -581,7 +589,8 @@ core_check=pass
 (`aot::exe::emit_dispatch` in `src/jot_aot_exe_runtime.hpp`); `jot bench` (`phase_s3`) fails if they differ. The same holds for
 `DISPATCH_EXT_WIN` / `DISPATCH_EXT_LINUX` in `emit_exe.jots` (Phase 4.4: `emit_dispatch(.., stage1_ext_config())`, every operation 9–38,
 padded with `int3` to a 64-byte line; Phase 4.4.5B: it refuses at run time every operation 9–38 whose bit is not set in
-`ExeConst::allowed_ops`, which `plan_rodata` sets for an operation one of whose capabilities is granted (`allowed_ext_ops`), reads the
+`ExeConst::allowed_ops`, which `plan_rodata` sets for an operation 9–54 (Phase 4.7C: 54 `cap.last_error`) one of whose capabilities is
+granted (`allowed_ext_ops`), reads the
 `cap.arena_*` budget from word 3495 of the read-only block (`ExeConfig::ro_alloc`), and closes the socket of a `net_tcp_connect`
 that fails while it waits). `START_EXT_*` are `START_*` with every displacement into the state 64 bytes further, behind
 `KernelCtxExt`; the Linux one also stores `envp` for `cap.env_get`. `START_*` come

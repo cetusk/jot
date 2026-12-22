@@ -162,6 +162,42 @@ Phase 4.7C guarantees that both **why a failure happened** (verify-time, compile
 - **`jot run --replay <trace.jotlog>`**: verifies `merkle_root` match, disables live host OS side effects, and feeds recorded return values, error codes, and buffer payloads back through `cap_detail::dispatch()` — guaranteeing **100% bit-identical deterministic replay** of any execution (including `random_bytes`, `clock_ns`, `clock_wall_ns`, `net_*`, `fs_*`, `tty_*`, and watchdog trips!) without changing a single byte of verified machine code or any TCB!
 - **PC-to-line `.jotmap` & fault attribution**: emit an optional compact read-only `.jotmap` / `.note.jot.map` delta-encoded `(pc_offset, file_id, line)` provenance table in `jot::aot` (strictly non-executable, excluded from verified code hash), and in `jot run` install a minimal fault handler (VEH on Windows, `SA_SIGINFO` on Linux) that resolves any unexpected `RIP` inside verified code directly to `<unit>:<fn> (<file>:<line>)`.
 
+### C7. Implementation Notes (as built)
+
+- **`cap.last_error()`** (op 54, `kIoCapsMask`): `CapTelemetry::last_error_code` (host) and `ExtState::last_error` (standalone extended
+  dispatcher, appended inside the 64-byte granule `ExtState` already ended in, so every `PoolState` / `NtState` offset and the Stage 1
+  layout constants keep their values; the basic dispatchers are byte-identical). The dispatcher stages the kind each check reports
+  (`BadContext`, `PermissionDenied`, `QuotaExceeded`, `BufferBounds`, `BadHandle`, `InvalidArg`, `SandboxDenied`); an operation's own failure
+  is `IoError` refined by the OS error (`GetLastError()` from the TEB / `-errno` of the system call). The sticky `CapTelemetry::last_error`
+  string (exit code 6 of `jot run`) is unchanged. `verify_ir`, `JOT-CERT/6` and `JOT-S1-CERT/1` refuse it under `proof.zero_alloc()`
+  (`rt.forbidden_cap`); `proof.wcet_cycles(N)` already admits `cap.clock_ns` only.
+- **`JOT-TRACE/1`** (`cap_trace_serialize` / `cap_trace_parse` in `src/jot_cap_io.hpp`): magic, IR merkle root, the recorded `jot run`
+  command line (unit path first), watchdog trip `(seq, reason)`, entries `(seq, op, u64 arguments with pointers zeroed, ret,
+  last_error_code, failure code, io telemetry, written buffers)`, a footer (result rax / xmm0, SHA-256 of captured stdout / stderr,
+  watchdog verdict, exit code) and a trailing SHA-256 over every byte. `jot run --replay` re-runs the recorded command line, refuses a
+  different merkle root, answers every gate call from the log (no OS call is made; `cap.parallel_for` runs its pure workers and must
+  return the recorded sum) and fails with `cap.replay_divergence` / exit 8 on any mismatch of operation, u64 arguments, buffer extents,
+  call count, result, captured output, watchdog verdict or exit code. A watchdog trip is replayed at gate-call granularity (the
+  supervisor's flag is polled by plain loads, which are not recorded): the flag is raised after the call at which the recording
+  first observed it; a quota trip, which happens inside a call, is exact.
+- **`.jotmap` (`JOT-MAP/1`, `src/jot_aot_emit.hpp`)**: a sidecar `<out>.jotmap` written by `jot build ... --emit-map`, never a section
+  of the PE / ELF image (every pinned section count and artifact byte is unchanged). Layout: magic, `sha256_code` of the code it
+  describes, unit name, file table (0 = the entry file), function spans, rows `(Δpc uleb, file_id uleb, Δline sleb)` (one per change
+  of source line, call-site line for inlined code), trailing SHA-256. `ProvenanceEntry::src_line / src_file_id` (and `inl_line /
+  inl_file_id`) feed it; they are excluded from `merkle_root` and `cert_digest`. `jot run` builds the same table in memory and arms a
+  vectored exception handler (Windows) / `SA_SIGINFO` handler on an alternate stack (Linux) only for the duration of the supervised
+  call: a fault whose RIP lies in the unit prints `jot run: fault in verified code at <unit>:<fn> (<file>:<line>) pc=0x....` and then
+  takes its previous course.
+- **Stage 1 `--diag`**: `cert_latch` records the first `JOT-S1-CERT/1` failure in `Work[121168..121169]` (sub-reason, `pc | fn << 32`,
+  wiped by `prepare`): `code_size`, `cap_gate`, `bad_instruction`, `bad_span`, `bad_branch_target`, `zero_alloc_caps`, `call_graph`,
+  `parallel_worker`, `wcet_budget`; a refused `call __jot_cap_gate` (operation, grant, `EXTW`, `proof.zero_alloc()`, `proof.wcet_cycles`)
+  is `cap_gate`. Register-allocator scratch exhaustion (`r10` / `xmm5` not kept free) is `ERROR 7` (capacity). An extended Stage 1
+  image's `ExeConst::allowed_ops` covers operations 9..54, equal to Stage 0's `allowed_ext_ops` (Suite 46 compares the two).
+- **Source attribution** (`attributed()` in `src/jot_main.cpp`, rendering only): a pc takes the source line of its provenance entry
+  (glue without a statement of its own takes the last line stamped before it); otherwise the statement the finding quotes, the
+  access statement of a Tier 2 `access <op> <index> < len(<Region>)` finding, or the directive it names. Findings about a whole region
+  or unit (e.g. `tier3.coverage`) keep `line: null`.
+
 ---
 
 ## Acceptance & Verification Gates

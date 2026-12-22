@@ -167,6 +167,174 @@ struct FfiSlot {
 inline constexpr size_t kFfiSlots = 64;
 inline constexpr size_t kCapHandleSlots = 64;  // slots of the fd, arena and socket tables
 
+// ---- Phase 4.7C (PHASE_4_7_SPEC section C6): deterministic capability record-and-replay (JOT-TRACE/1) ----------------------
+// One gate call as the unit saw it: its sequence number, operation, u64 arguments (a pointer argument is recorded as 0: region
+// addresses differ between runs), result, cap.last_error() word, the failure code string, the telemetry after it, and the bytes
+// the host wrote into the unit's buffers ({argument index, bytes} of every written buffer argument, after the call).
+struct CapTraceEntry {
+    uint64_t seq = 0;
+    uint32_t op = 0;
+    std::array<uint64_t, abi::kCapArgsMax> args{};
+    uint64_t ret = 0;
+    uint64_t last_error_code = 0;
+    std::string error{};
+    uint64_t io_ops = 0, io_bytes = 0;
+    std::vector<std::pair<uint8_t, std::string>> writes{};
+};
+// A recording (replay == false: the live dispatcher runs and every call is appended) or a replay (replay == true: no operating
+// system side effect; every call returns the recorded result, error word and buffer bytes, in order). A replayed call whose
+// operation or u64 arguments differ from the recording fails with cap.replay_divergence and sets `divergence`.
+// Watchdog: the number of completed gate calls when the supervisor's flag was first seen set (UINT64_MAX: never) and its
+// reason; the replay trips the flag with that reason at the same call (a deadline trip is therefore replayed at the granularity
+// of gate calls; a quota trip happens inside a call and is exact).
+struct CapTrace {
+    bool replay = false;
+    Digest merkle_root{};
+    std::vector<std::string> cli_args{};
+    std::vector<CapTraceEntry> entries{};
+    uint64_t watchdog_seq = UINT64_MAX;
+    uint8_t watchdog_reason = 0;
+    size_t pos = 0;           // replay: the next entry
+    std::string divergence{}; // replay: the first mismatch ("" none)
+    uint64_t seq = 0;         // record: calls so far
+    // Footer: what the recorded run ended with (compared bit for bit by a replay)
+    uint64_t result_gpr = 0, result_xmm = 0;
+    Digest stdout_sha{}, stderr_sha{};
+    uint8_t watchdog_tripped = 0;
+    uint8_t exit_code = 0;
+};
+
+// ---- JOT-TRACE/1 file format (little endian; every length-prefixed string is u32 length + bytes) -----------------------------
+//   "JOT-TRACE/1\0"  merkle_root[32]  u32 argc { str }  u64 watchdog_seq  u8 watchdog_reason
+//   u64 count { u64 seq  u32 op  u64 args[6]  u64 ret  u64 last_error_code  str error  u64 io_ops  u64 io_bytes
+//               u32 writes { u8 arg  str bytes } }
+//   u64 result_gpr  u64 result_xmm  stdout_sha[32]  stderr_sha[32]  u8 watchdog_tripped  u8 exit_code
+//   sha256[32] of every byte before it
+inline constexpr std::string_view kCapTraceMagic{"JOT-TRACE/1\0", 12};
+inline std::string cap_trace_serialize(const CapTrace& t) {
+    std::string o(kCapTraceMagic);
+    auto u8 = [&](uint8_t v) { o.push_back(char(v)); };
+    auto u32 = [&](uint32_t v) {
+        for (int i = 0; i < 4; ++i) o.push_back(char(uint8_t(v >> (8 * i))));
+    };
+    auto u64 = [&](uint64_t v) {
+        for (int i = 0; i < 8; ++i) o.push_back(char(uint8_t(v >> (8 * i))));
+    };
+    auto str = [&](std::string_view v) {
+        u32(uint32_t(v.size()));
+        o.append(v);
+    };
+    auto dig = [&](const Digest& d) { o.append(reinterpret_cast<const char*>(d.data()), d.size()); };
+    dig(t.merkle_root);
+    u32(uint32_t(t.cli_args.size()));
+    for (const std::string& a : t.cli_args) str(a);
+    u64(t.watchdog_seq);
+    u8(t.watchdog_reason);
+    u64(t.entries.size());
+    for (const CapTraceEntry& e : t.entries) {
+        u64(e.seq);
+        u32(e.op);
+        for (uint64_t a : e.args) u64(a);
+        u64(e.ret);
+        u64(e.last_error_code);
+        str(e.error);
+        u64(e.io_ops);
+        u64(e.io_bytes);
+        u32(uint32_t(e.writes.size()));
+        for (const auto& [k, b] : e.writes) {
+            u8(k);
+            str(b);
+        }
+    }
+    u64(t.result_gpr);
+    u64(t.result_xmm);
+    dig(t.stdout_sha);
+    dig(t.stderr_sha);
+    u8(t.watchdog_tripped);
+    u8(t.exit_code);
+    dig(sha256(std::string_view(o)));
+    return o;
+}
+// Parses and checks a JOT-TRACE/1 image (magic, every length, the trailing SHA-256); the result is a replay trace.
+inline std::expected<CapTrace, std::string> cap_trace_parse(std::string_view in) {
+    if (in.size() < kCapTraceMagic.size() + 32 || in.substr(0, kCapTraceMagic.size()) != kCapTraceMagic) {
+        return std::unexpected(std::string("not a JOT-TRACE/1 log (bad magic)"));
+    }
+    const std::string_view body = in.substr(0, in.size() - 32);
+    const Digest want = sha256(body);
+    if (std::memcmp(want.data(), in.data() + body.size(), 32) != 0) return std::unexpected(std::string("JOT-TRACE/1 checksum mismatch (corrupt or edited log)"));
+    size_t p = kCapTraceMagic.size();
+    bool ok = true;
+    auto need = [&](size_t n) {
+        ok = ok && n <= body.size() - p;
+        return ok;
+    };
+    auto u8 = [&]() -> uint8_t { return need(1) ? uint8_t(body[p++]) : uint8_t(0); };
+    auto u32 = [&]() -> uint32_t {
+        uint32_t v = 0;
+        if (need(4)) {
+            for (int i = 0; i < 4; ++i) v |= uint32_t(uint8_t(body[p++])) << (8 * i);
+        }
+        return v;
+    };
+    auto u64 = [&]() -> uint64_t {
+        uint64_t v = 0;
+        if (need(8)) {
+            for (int i = 0; i < 8; ++i) v |= uint64_t(uint8_t(body[p++])) << (8 * i);
+        }
+        return v;
+    };
+    auto str = [&]() -> std::string {
+        const uint32_t n = u32();
+        if (!need(n)) return {};
+        std::string v(body.substr(p, n));
+        p += n;
+        return v;
+    };
+    auto dig = [&]() -> Digest {
+        Digest d{};
+        if (need(32)) {
+            std::memcpy(d.data(), body.data() + p, 32);
+            p += 32;
+        }
+        return d;
+    };
+    CapTrace t;
+    t.replay = true;
+    t.merkle_root = dig();
+    const uint32_t argc = u32();
+    for (uint32_t i = 0; ok && i < argc; ++i) t.cli_args.push_back(str());
+    t.watchdog_seq = u64();
+    t.watchdog_reason = u8();
+    const uint64_t n = u64();
+    if (ok && n > body.size() / 80) ok = false;  // each entry takes at least 80 bytes
+    for (uint64_t i = 0; ok && i < n; ++i) {
+        CapTraceEntry e;
+        e.seq = u64();
+        e.op = u32();
+        for (uint64_t& a : e.args) a = u64();
+        e.ret = u64();
+        e.last_error_code = u64();
+        e.error = str();
+        e.io_ops = u64();
+        e.io_bytes = u64();
+        const uint32_t w = u32();
+        for (uint32_t k = 0; ok && k < w; ++k) {
+            const uint8_t arg = u8();
+            e.writes.emplace_back(arg, str());
+        }
+        t.entries.push_back(std::move(e));
+    }
+    t.result_gpr = u64();
+    t.result_xmm = u64();
+    t.stdout_sha = dig();
+    t.stderr_sha = dig();
+    t.watchdog_tripped = u8();
+    t.exit_code = u8();
+    if (!ok || p != body.size()) return std::unexpected(std::string("JOT-TRACE/1 log is truncated or has trailing bytes"));
+    return t;
+}
+
 struct CapPolicy {
     uint32_t allowed_caps = 0;
     std::filesystem::path fs_sandbox_root;  // required by fs_read / fs_write (empty: every file op is denied)
@@ -184,6 +352,7 @@ struct CapPolicy {
     // Phase 4.6B: the most threads one cap.parallel_for runs on (the caller included). The partition depends on the thread
     // count, so a lower limit is visible to a unit that adds something per worker. 0 counts as 1.
     uint64_t max_parallel_threads = kParallelMaxThreads;
+    CapTrace* trace = nullptr;  // Phase 4.7C: record or replay every gate call (jot run --record / --replay); nullptr: neither
 };
 
 struct CapTelemetry {
@@ -191,7 +360,10 @@ struct CapTelemetry {
     uint64_t io_bytes = 0;
     std::string stdout_captured;
     std::string stderr_captured;  // Phase 4.4: cap.stderr_write under capture_stdio
-    std::string last_error;  // the last failure code ("cap.permission_denied", ...), "" if none
+    std::string last_error;  // the last failure code ("cap.permission_denied", ...), "" if none (sticky: jot run's exit code 6)
+    // Phase 4.7C: the cap.last_error() word, (CapErrKind << 32) | os_errno of the last operation; 0 after a success
+    uint64_t last_error_code = 0;
+    uint64_t failures = 0;   // failed operations (the dispatcher compares it around a call)
 };
 
 // =====================================================================================
@@ -473,6 +645,18 @@ public:
 };
 
 inline uint64_t fail(CapContext& c, const char* code) noexcept {
+    // Phase 4.7C: the structured word. The OS error number of the thread is cleared before every operation, so a code the
+    // operating system caused carries the error of the failing call; a code the runtime decided itself carries none.
+#ifdef _WIN32
+    const uint32_t os = uint32_t(GetLastError());
+    constexpr bool win = true;
+#else
+    const uint32_t os = uint32_t(errno);
+    constexpr bool win = false;
+#endif
+    const bool from_os = cap_err_kind_of(code, 0, win) == kErrIoError;
+    c.telemetry.last_error_code = cap_err_pack(cap_err_kind_of(code, from_os ? os : 0, win), from_os ? os : 0);
+    ++c.telemetry.failures;
     try {
         c.telemetry.last_error = code;
     } catch (...) {
@@ -560,7 +744,7 @@ inline bool file_write(OsFd::Raw h, const uint8_t* from, uint64_t len, uint64_t&
 
 inline uint64_t dispatch44(CapContext& c, uint32_t op_id, const std::array<uint64_t, abi::kCapArgsMax>& a) noexcept;
 
-inline uint64_t dispatch(uint32_t op_id, abi::KernelCtx* ctx, uint64_t caller_rsp = 0) noexcept {
+inline uint64_t dispatch_live(uint32_t op_id, abi::KernelCtx* ctx, uint64_t caller_rsp) noexcept {
     // ---- 1. this thread's live supervised context, unmodified bounds -------------------------
     const Active a = active();
     if (ctx == nullptr || a.cap == nullptr || ctx != a.ctx) {
@@ -1554,6 +1738,7 @@ inline uint64_t dispatch44(CapContext& c, uint32_t op_id, const std::array<uint6
                 ++c.telemetry.io_bytes;
                 return uint64_t(b);
             }
+            case kOpLastError: return c.telemetry.last_error_code;  // Phase 4.7C: read, never cleared by itself
             case kOpTtySize: {  // (out: {columns, rows}) -> 0
                 if (!in_bounds(c, a[0], 16, true)) return fail(c, "cap.buffer_bounds");
                 uint64_t wh[2] = {80, 24};
@@ -1596,6 +1781,170 @@ inline uint64_t dispatch44(CapContext& c, uint32_t op_id, const std::array<uint6
     } catch (...) {
         return fail(c, "cap.io_error");
     }
+}
+
+// ---- Phase 4.7C: the dispatcher every gate call enters --------------------------------------------------------------------
+// The live dispatcher above, plus the cap.last_error() word (0 after a success; kErrTimeout after a receive / key read that
+// timed out, which is no failure), and record / replay (CapPolicy::trace).
+inline bool trace_buffer(const CapContext& c, uint32_t op, size_t k, const std::array<uint64_t, abi::kCapArgsMax>& w, uint64_t& from,
+                         uint64_t& len) noexcept {
+    const CapOpInfo* o = cap_op_info(op);
+    if (o == nullptr || k >= o->sig.size()) return false;
+    const char kind = o->sig[k];
+    if (op == kOpFfiCall) {  // a WriteBuf argument of the slot's policy
+        if (k == 0 || c.policy == nullptr || w[0] >= kFfiSlots) return false;
+        const FfiSlot& f = c.policy->ffi_table[size_t(w[0])];
+        const FfiArgPolicy& q = f.args[k - 1];
+        if (f.fn == nullptr || q.kind != FfiArgKind::WriteBuf || q.len_idx >= 4) return false;
+        from = w[k];
+        len = w[size_t(q.len_idx) + 1];
+        return in_bounds(c, from, len, true);
+    }
+    if (!cap_kind_written(kind) || kind == 'O') return false;  // cap.parallel_for runs its pure workers in a replay, too
+    const CapExtent e = cap_extent(op, o->sig, k);
+    const uint64_t off = e.off >= 0 ? w[size_t(e.off)] : 0;
+    uint64_t n = e.fixed;
+    if (e.fixed == 0) {
+        const uint64_t cnt = w[size_t(e.len)];
+        if (cnt > (std::numeric_limits<uint64_t>::max() >> e.shift)) return false;
+        n = cnt << e.shift;
+    }
+    if (off > std::numeric_limits<uint64_t>::max() - w[k]) return false;
+    from = w[k] + off;
+    len = n;
+    return n != 0 && n <= (uint64_t(1) << 32) && in_bounds(c, from, len, true);
+}
+inline std::array<uint64_t, abi::kCapArgsMax> trace_args(const abi::KernelCtx* ctx, uint32_t op) noexcept {
+    std::array<uint64_t, abi::kCapArgsMax> w{};
+    for (size_t k = 0; k < abi::kCapArgsCore; ++k) w[k] = ctx->cap_args[k];
+    if (cap_op_wide(op)) {
+        const auto* ext = reinterpret_cast<const abi::KernelCtxExt*>(ctx);
+        w[4] = ext->cap_args_ext[0];
+        w[5] = ext->cap_args_ext[1];
+    }
+    return w;
+}
+// The u64 arguments of a call as recorded: region / pointer arguments (and ffi_call's 'X' arguments, which may be either) are 0.
+inline std::array<uint64_t, abi::kCapArgsMax> trace_scalars(uint32_t op, const std::array<uint64_t, abi::kCapArgsMax>& w) noexcept {
+    std::array<uint64_t, abi::kCapArgsMax> r{};
+    const CapOpInfo* o = cap_op_info(op);
+    for (size_t k = 0; o != nullptr && k < o->sig.size() && k < r.size(); ++k) {
+        if (o->sig[k] == 'u' || o->sig[k] == 'F') r[k] = w[k];
+    }
+    return r;
+}
+inline void trace_watchdog(CapContext& c, CapTrace& t, uint64_t done) noexcept {
+    if (t.replay || t.watchdog_seq != UINT64_MAX || c.watchdog == nullptr || !c.watchdog->tripped()) return;
+    t.watchdog_seq = done;
+    t.watchdog_reason = uint8_t(c.watchdog->reason());
+}
+inline uint64_t replay_one(CapContext& c, CapTrace& t, uint32_t op_id, const abi::KernelCtx* ctx) noexcept {
+    if (t.watchdog_seq == t.pos && c.watchdog != nullptr) c.watchdog->trip_as(WatchdogReason(t.watchdog_reason));
+    const auto w = trace_args(ctx, op_id);
+    if (t.pos >= t.entries.size() || t.entries[t.pos].op != op_id || t.entries[t.pos].args != trace_scalars(op_id, w)) {
+        if (t.divergence.empty()) {
+            try {
+                t.divergence = t.pos >= t.entries.size()
+                                   ? std::format("call {}: cap.{} after the end of the recording ({} calls)", t.pos, cap_op_name(op_id), t.entries.size())
+                                   : std::format("call {}: cap.{} where the recording has cap.{} (or other u64 arguments)", t.pos, cap_op_name(op_id),
+                                                 cap_op_name(t.entries[t.pos].op));
+            } catch (...) {
+            }
+        }
+        ++t.pos;
+        return fail(c, "cap.replay_divergence");
+    }
+    const CapTraceEntry& e = t.entries[t.pos++];
+    if (op_id == kOpParallelFor) {  // pure, deterministic workers: run them; the sum must be the recorded one
+        const uint64_t r = dispatch_live(op_id, const_cast<abi::KernelCtx*>(ctx), 0);
+        if (r != e.ret && t.divergence.empty()) {
+            try {
+                t.divergence = std::format("call {}: cap.parallel_for returned {} (recorded {})", e.seq, r, e.ret);
+            } catch (...) {
+            }
+        }
+    }
+    for (const auto& [k, bytes] : e.writes) {
+        uint64_t from = 0, len = 0;
+        if (!trace_buffer(c, op_id, k, w, from, len) || len != bytes.size()) {
+            if (t.divergence.empty()) {
+                try {
+                    t.divergence = std::format("call {}: cap.{} argument {} is not the recorded {}-byte buffer", e.seq, cap_op_name(op_id), k, bytes.size());
+                } catch (...) {
+                }
+            }
+            return fail(c, "cap.replay_divergence");
+        }
+        std::memcpy(reinterpret_cast<void*>(uintptr_t(from)), bytes.data(), bytes.size());
+    }
+    // captured output streams are telemetry, not a side effect: the replayed unit's own bytes
+    const CapPolicy& P = *c.policy;
+    if (P.capture_stdio && e.error.empty()) {
+        const uint64_t base = op_id == kOpStdioWriteAt ? w[0] + w[1] : w[0];
+        const uint64_t n = op_id == kOpStdioWriteAt ? w[2] : w[1];
+        if ((op_id == kOpStdioWrite || op_id == kOpStdioWriteAt || op_id == kOpStderrWrite) && in_bounds(c, base, n, false) && n == e.ret) {
+            try {
+                (op_id == kOpStderrWrite ? c.telemetry.stderr_captured : c.telemetry.stdout_captured)
+                    .append(reinterpret_cast<const char*>(uintptr_t(base)), size_t(n));
+            } catch (...) {
+            }
+        }
+    }
+    c.telemetry.io_ops = e.io_ops;
+    c.telemetry.io_bytes = e.io_bytes;
+    if (!e.error.empty()) {
+        ++c.telemetry.failures;
+        try {
+            c.telemetry.last_error = e.error;
+        } catch (...) {
+        }
+    }
+    if (op_id != kOpLastError || !e.error.empty()) c.telemetry.last_error_code = e.last_error_code;
+    // a trip first seen after this call (a quota trip inside it, or a deadline before the next one) is replayed here
+    if (t.watchdog_seq == t.pos && c.watchdog != nullptr) c.watchdog->trip_as(WatchdogReason(t.watchdog_reason));
+    return e.ret;
+}
+
+inline uint64_t dispatch(uint32_t op_id, abi::KernelCtx* ctx, uint64_t caller_rsp = 0) noexcept {
+    const Active a = active();
+    CapContext* c = a.cap;
+    CapTrace* t = c != nullptr && c->policy != nullptr && ctx == a.ctx && ctx != nullptr ? c->policy->trace : nullptr;
+    if (t != nullptr && t->replay && !a.in_ffi && ctx->cap_ctx == static_cast<void*>(c) && c->ctx == ctx && regions_intact(*c, *ctx)) {
+        open_stack_window(*c, caller_rsp);
+        return replay_one(*c, *t, op_id, ctx);
+    }
+#ifdef _WIN32
+    SetLastError(0);
+#else
+    errno = 0;
+#endif
+    if (t != nullptr) trace_watchdog(*c, *t, t->seq);
+    const uint64_t failures = c != nullptr ? c->telemetry.failures : 0;
+    const uint64_t r = dispatch_live(op_id, ctx, caller_rsp);
+    if (c == nullptr) return r;
+    if (c->telemetry.failures == failures && op_id != kOpLastError) c->telemetry.last_error_code = r == kNetTimeout ? cap_err_pack(kErrTimeout, 0) : 0;
+    if (t != nullptr && !t->replay) {
+        try {
+            CapTraceEntry e;
+            e.seq = t->seq++;
+            e.op = op_id;
+            const auto w = trace_args(ctx, op_id);
+            e.args = trace_scalars(op_id, w);
+            e.ret = r;
+            e.last_error_code = c->telemetry.last_error_code;
+            if (c->telemetry.failures != failures) e.error = c->telemetry.last_error;
+            e.io_ops = c->telemetry.io_ops;
+            e.io_bytes = c->telemetry.io_bytes;
+            for (size_t k = 0; k < abi::kCapArgsMax; ++k) {
+                uint64_t from = 0, len = 0;
+                if (trace_buffer(*c, op_id, k, w, from, len)) e.writes.emplace_back(uint8_t(k), std::string(reinterpret_cast<const char*>(uintptr_t(from)), size_t(len)));
+            }
+            t->entries.push_back(std::move(e));
+        } catch (...) {
+        }
+        trace_watchdog(*c, *t, t->seq);
+    }
+    return r;
 }
 
 }  // namespace cap_detail

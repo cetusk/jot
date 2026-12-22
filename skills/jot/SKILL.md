@@ -22,9 +22,12 @@ The compiler is untrusted: every emitted binary is independently re-verified fro
 | Focused single-function check | `jot verify file.jots --only <fn_name> [--json]` (`schema: jot.verify.only/1`) |
 | Full CPU verify (IR + TCB + Hybrid) | `jot verify file.jots [--no-cache] [--json]` |
 | Cross-ISA ARM64 / GPU PTX verify | `jot verify file.jots --arch arm64` / `jot verify file.jots --arch ptx` |
-| Stage 1 self-hosted verify | `jotc file.jots --verify [--only <fn_name>] [--diag]` |
+| Stage 1 self-hosted verify | `jotc file.jots --verify [--only <fn_name>] [--diag]` (`--diag`: `ERROR 8 (certifier:<reason> pc=0x.. fn=N) file:line`) |
 | Human-View audit projection | `jot view file.jots [--arch x86_64\|arm64\|both\|ptx] [--markdown\|--json]` |
+| Why it verified (proof witnesses, WCET per loop / callee, inliner log) | `jot view file.jots --explain [--json]` (`schema: jot.explain/1`) |
 | Supervised capability run | `jot run file.jots --allow <caps> [--timeout-ms N] [--json]` |
+| Deterministic record / replay | `jot run file.jots ... --record t.jotlog`, then `jot run --replay t.jotlog [file.jots]` (`JOT-TRACE/1`; exit 8 when the replay diverges) |
+| PC-to-line sidecar | `jot build file.jots ... --emit-map` writes `<out>.jotmap` (`JOT-MAP/1`, outside the image) |
 | Standalone AOT build (zero linker) | `jot build file.jots --format pe-exe\|elf-exe\|dll\|elf-so\|elf-obj\|coff\|ptx -o out` |
 | Confine a standalone executable (`ExePolicy` in `.rodata`) | `jot build file.jots --format pe-exe\|elf-exe --sandbox <root> --net-loopback-only --env-allow A,B --max-parallel-threads N -o out` |
 | Stage 1 standalone build | `jotc file.jots out pe-exe\|elf-exe\|dll\|elf-so` |
@@ -117,6 +120,7 @@ Top-level directives appear in canonical order: `@import` → `@module` → `@un
 - **Capabilities & hard real-time (`@cap.grant(...)`)**:
   - Grants: `none`, `stdio`, `fs_read`, `fs_write`, `clock`, `args`, `watchdog`, `env`, `alloc`, `net`, `parallel`, `ffi`, `random`, `tty`.
   - Every `cap.*` operation returns a `u64`; failure is `18446744073709551615` (`2^64 - 1`).
+  - `cap.last_error()` (any I/O grant) returns `(kind << 32) | os_errno` of the last operation and does not clear it; a success resets it to 0 (`2^64 - 2` timeouts report kind 10). Kinds: 1 PermissionDenied, 2 BadContext, 3 QuotaExceeded, 4 BufferBounds, 5 SandboxDenied, 6 BadHandle, 7 NotFound, 8 AccessDenied, 9 AlreadyExists, 10 Timeout, 11 IoError, 12 WatchdogTripped, 13 FfiDenied, 14 InvalidArg. Forbidden under `proof.zero_alloc()` and `proof.wcet_cycles(N)`.
   - Offset slices `cap.stdio_write_at(Buf, %off, %len)`, `fs_fd_read_at(%fd, Buf, %off, %cap)`, `fs_fd_write_at(%fd, Buf, %off, %len)`, `net_send_at(%sock, Buf, %off, %len)`, `net_recv_at(%sock, Buf, %off, %cap, %timeout_ms)` work on the bytes `[off, off + len)` of `Buf` without a copy. The verifier needs `off + len <= |Buf|` for constants and loop counters; any other run-time offset or length needs `Buf` sized by a capacity parameter (`region_mut<u8, Cap>`), where the gate checks it.
   - `random`: `cap.random_bytes(Out, %len)` (operating-system CSPRNG). `clock`: `cap.clock_wall_ns()` (Unix epoch, not monotonic). `fs_write`: `cap.fs_sync(%fd)`, `cap.fs_truncate(%fd, %new_len)`, `cap.fs_rename(Old, %old_len, New, %new_len)` (atomic replace: write a temporary file, `fs_sync`, `fs_close`, `fs_rename`).
   - `net`: `cap.net_poll(Socks, %count, Events, %timeout_ms)` with at most 64 `(handle, mask)` pairs of `u64` in `Socks` and one `u64` per socket in `Events` (1 read, 2 write, 4 error, 8 hang-up); `cap.net_resolve(Host, %host_len, OutIps, %max_ips)` (IPv4 as host-order `u64`; loopback-only policies resolve `localhost` and `127.0.0.1` only).

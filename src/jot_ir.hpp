@@ -245,6 +245,10 @@ struct Stmt {
     bool has_block = false;
     std::vector<Stmt> body;
     size_t line = 0;   // Phase 4.3: 1-based source line (0: not from a parsed .jots); never part of IR identity
+    // Phase 4.7C: a statement inline_module_calls() copied out of a @fn body keeps `line` = the call site and records here
+    // where it came from (0 / "": not inlined; the file is "" for the entry file). Never part of IR identity either.
+    size_t callee_line = 0;
+    std::string callee_file{};
     bool operator==(const Stmt& o) const { return head == o.head && has_block == o.has_block && body == o.body; }
 };
 
@@ -289,6 +293,22 @@ struct UnitIR {
         return n;
     }
 };
+
+// Phase 4.7C: the source files of a unit, for non-semantic provenance (ProvenanceEntry::src_file_id, .jotmap): id 0 is the entry
+// file, then every other Directive::file in first-appearance order. A pure function of the IR, so every consumer agrees.
+inline std::vector<std::string> source_file_table(const UnitIR& ir) {
+    std::vector<std::string> t{std::string()};
+    for (const Directive& d : ir.directives) {
+        if (!d.file.empty() && std::find(t.begin(), t.end(), d.file) == t.end()) t.push_back(d.file);
+    }
+    return t;
+}
+inline uint16_t source_file_id(const std::vector<std::string>& table, std::string_view file) {
+    for (size_t i = 0; i < table.size() && i < 65535; ++i) {
+        if (table[i] == file) return uint16_t(i);
+    }
+    return 0;
+}
 
 inline constexpr size_t kMaxNesting = 16;
 
@@ -1517,13 +1537,15 @@ enum CapOpId : uint32_t {
     kOpTtyMode = 51,
     kOpTtyReadKey = 52,
     kOpTtySize = 53,
+    // ---- Phase 4.7C (PHASE_4_7_SPEC section C1) ----
+    kOpLastError = 54,
 };
 // The Phase 2.4 / S2 range (the standalone S1 permission mask and the Stage 1 runtime are defined over it) ...
 inline constexpr uint32_t kCapOpMin = kOpStdioWrite;
 inline constexpr uint32_t kCapOpMax = kOpFsWriteExec;
 // ... and every CapOpId this compiler, TCB, verifier and dispatcher knows.
 inline constexpr uint32_t kCapOpExtMin = kOpStderrWrite;
-inline constexpr uint32_t kCapOpLast = kOpTtySize;
+inline constexpr uint32_t kCapOpLast = kOpLastError;
 
 // One capability operation: its id, `cap.<name>`, the capability bits that admit it (several bits: any ONE of them,
 // e.g. cap.fs_open under fs_read or fs_write) and its argument kinds:
@@ -1599,6 +1621,8 @@ inline constexpr CapOpInfo kCapOps[] = {
     {kOpTtyMode, "tty_mode", kCapTty, "u"},
     {kOpTtyReadKey, "tty_read_key", kCapTty, "u"},
     {kOpTtySize, "tty_size", kCapTty, "P"},
+    // Phase 4.7C: any I/O capability admits it (the any-of rule), so no unit needs a grant of its own for it
+    {kOpLastError, "last_error", kIoCapsMask, ""},
 };
 static_assert([] {
     uint32_t id = kCapOpMin;
@@ -1744,6 +1768,81 @@ constexpr bool reserved_device_name(std::string_view comp) noexcept {
 static_assert(reserved_device_name("nul") && reserved_device_name("Com0.txt") && reserved_device_name("CONIN$ .") && reserved_device_name("lpt9 ") &&
               reserved_device_name("aux.") && !reserved_device_name("COM") && !reserved_device_name("COM10") && !reserved_device_name("console") &&
               !reserved_device_name("") && !reserved_device_name("a.nul"));
+
+// ---- Phase 4.7C (PHASE_4_7_SPEC section C1): structured run-time error codes -------------------------------------------
+// cap.last_error() -> (kind << 32) | (os_errno & 0xFFFFFFFF): the failure of the last capability operation of the calling
+// unit, 0 when it succeeded. Every operation but cap.last_error() itself sets it (a success to 0); a failing cap.last_error()
+// (refused permission, exhausted quota) records its own failure. The low half keeps the raw errno / GetLastError() /
+// WSAGetLastError() of a failure the operating system reported, 0 for one the runtime decided itself. The host dispatcher,
+// the standalone Stage 0 / Stage 1 runtimes and the verifier's model host use the same kinds.
+enum CapErrKind : uint32_t {
+    kErrOk = 0,
+    kErrPermissionDenied = 1,  // ungranted capability, policy refusal
+    kErrBadContext = 2,        // not the live KernelCtx, modified region bounds
+    kErrQuotaExceeded = 3,     // max_io_ops, max_io_bytes, max_alloc_bytes, handle tables
+    kErrBufferBounds = 4,      // a buffer outside every region argument (or not writable)
+    kErrSandboxDenied = 5,     // path escape, symbolic link, device name, wildcard, non-loopback address
+    kErrBadHandle = 6,         // invalid, closed or stale-generation handle
+    kErrNotFound = 7,          // ENOENT / ERROR_FILE_NOT_FOUND / ERROR_PATH_NOT_FOUND
+    kErrAccessDenied = 8,      // EACCES / EPERM / ERROR_ACCESS_DENIED
+    kErrAlreadyExists = 9,     // EEXIST / ERROR_ALREADY_EXISTS / ERROR_FILE_EXISTS
+    kErrTimeout = 10,          // ETIMEDOUT / EAGAIN / WSAEWOULDBLOCK / WSAETIMEDOUT, a receive that timed out
+    kErrIoError = 11,          // any other operating system I/O or socket error
+    kErrWatchdogTripped = 12,
+    kErrFfiDenied = 13,        // unlisted slot, aliasing, alignment, re-entry
+    kErrInvalidArg = 14,       // bad path length, NUL byte, bad flags / whence / count / index
+};
+inline constexpr uint32_t kCapErrKindCount = 15;
+inline constexpr std::string_view kCapErrKindNames[kCapErrKindCount] = {
+    "Ok",       "PermissionDenied", "BadContext", "QuotaExceeded", "BufferBounds",    "SandboxDenied", "BadHandle", "NotFound",
+    "AccessDenied", "AlreadyExists", "Timeout",   "IoError",       "WatchdogTripped", "FfiDenied",     "InvalidArg"};
+inline constexpr std::string_view cap_err_kind_name(uint32_t kind) noexcept { return kind < kCapErrKindCount ? kCapErrKindNames[kind] : "?"; }
+inline constexpr uint64_t cap_err_pack(uint32_t kind, uint32_t os_errno) noexcept { return (uint64_t(kind) << 32) | os_errno; }
+// The kind of an operating system error number: `win` selects the Windows / Winsock numbering, else Linux errno.
+inline constexpr uint32_t cap_err_kind_of_os(uint32_t e, bool win) noexcept {
+    if (win) {
+        if (e == 2 || e == 3) return kErrNotFound;              // ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND
+        if (e == 5) return kErrAccessDenied;                    // ERROR_ACCESS_DENIED
+        if (e == 80 || e == 183) return kErrAlreadyExists;      // ERROR_FILE_EXISTS, ERROR_ALREADY_EXISTS
+        if (e == 10035 || e == 10060 || e == 258) return kErrTimeout;  // WSAEWOULDBLOCK, WSAETIMEDOUT, WAIT_TIMEOUT
+        return kErrIoError;
+    }
+    if (e == 2) return kErrNotFound;                            // ENOENT
+    if (e == 1 || e == 13) return kErrAccessDenied;             // EPERM, EACCES
+    if (e == 17) return kErrAlreadyExists;                      // EEXIST
+    if (e == 11 || e == 110) return kErrTimeout;                // EAGAIN, ETIMEDOUT
+    if (e == 40) return kErrSandboxDenied;                      // ELOOP: a symbolic link met with O_NOFOLLOW
+    return kErrIoError;
+}
+// Every number cap_err_kind_of_os() gives a kind of its own on either system (the standalone dispatcher compares exactly these).
+inline constexpr uint32_t kCapErrOsNumbers[] = {1, 2, 3, 5, 11, 13, 17, 40, 80, 110, 183, 258, 10035, 10060};
+// The kind of a failure code of the host dispatcher ("cap.sandbox_denied: why" counts as "cap.sandbox_denied"). A code the OS
+// caused ("cap.io_error") takes the kind of `os_errno` when there is one.
+inline constexpr uint32_t cap_err_kind_of(std::string_view code, uint32_t os_errno, bool win) noexcept {
+    if (const size_t colon = code.find(':'); colon != std::string_view::npos) code = code.substr(0, colon);
+    if (code.starts_with("cap.")) code.remove_prefix(4);
+    if (code == "permission_denied" || code == "ungranted_op" || code == "policy_denied" || code == "parallel_denied" ||
+        code == "parallel_ungranted" || code == "grant") {
+        return kErrPermissionDenied;
+    }
+    if (code == "bad_context" || code == "parallel_table") return kErrBadContext;
+    if (code == "quota_exceeded" || code == "out_of_memory" || code == "handles_exhausted") return kErrQuotaExceeded;
+    if (code == "buffer_bounds" || code == "arena_bounds") return kErrBufferBounds;
+    if (code == "sandbox_denied" || code == "net_unreachable") return kErrSandboxDenied;
+    if (code == "bad_handle") return kErrBadHandle;
+    if (code == "env_missing") return kErrNotFound;
+    if (code == "watchdog_tripped") return kErrWatchdogTripped;
+    if (code == "ffi_denied" || code == "ffi_alias" || code == "ffi_align" || code == "reentrant") return kErrFfiDenied;
+    if (code == "bad_flags" || code == "bad_seek" || code == "bad_whence" || code == "args_index" || code == "alloc_args" ||
+        code == "poll_count" || code == "bad_host") {
+        return kErrInvalidArg;
+    }
+    if (code == "timeout") return kErrTimeout;
+    return os_errno != 0 ? cap_err_kind_of_os(os_errno, win) : kErrIoError;
+}
+static_assert(cap_err_kind_of("cap.sandbox_denied: '..' component", 0, false) == kErrSandboxDenied &&
+              cap_err_kind_of("cap.io_error", 2, false) == kErrNotFound && cap_err_kind_of("cap.io_error", 183, true) == kErrAlreadyExists &&
+              cap_err_kind_of("cap.io_error", 0, true) == kErrIoError && cap_err_kind_of("cap.reentrant", 0, true) == kErrFfiDenied);
 
 // The capability bits an operation requires (any one of them; kCapNone for an id outside 1..kCapOpLast: never granted).
 inline constexpr uint32_t required_cap_bit(uint32_t op_id) noexcept {

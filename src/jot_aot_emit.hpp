@@ -83,6 +83,7 @@
 #include "jot_aot_exe_runtime.hpp"
 #include "jot_ptx_compiler.hpp"
 #include "jot_tcb.hpp"
+#include "jot_x64_encoder.hpp"  // Phase 4.7C: ProvenanceEntry (.jotmap)
 
 #include <algorithm>
 #include <array>
@@ -2595,6 +2596,184 @@ inline std::expected<std::string, std::string> emit_rust_ffi(const EmitInput& in
     r += std::format("    pub static {}: [u8; 32];\n", P.root_sym);
     r += "}\n";
     return r;
+}
+
+// ---- Phase 4.7C (PHASE_4_7_SPEC section C6): the .jotmap PC-to-line table ---------------------------------------------------
+// A compact, read-only, NON-executable sidecar (`jot build ... --emit-map` writes <out>.jotmap next to the artifact; `jot run`
+// builds the same table in memory for its fault handler). It is never part of the emitted PE / ELF image -- section counts,
+// layouts and every pinned artifact byte stay exactly as before -- and never part of sha256_code, cert_digest or a verdict:
+// it is bound to the verified code it describes by that code's sha256_code and to its own bytes by a trailing SHA-256.
+//
+//   "JOT-MAP/1\0"  sha256_code[32]  str unit
+//   uleb files { str path }                       (file 0 = the entry .jots, "" in the table)
+//   uleb fns   { uleb offset  uleb size  str name } (verified function spans, entry first)
+//   uleb rows  { uleb dpc  uleb file_id  sleb dline } (pc ascending, delta-encoded; line 0 = no source, e.g. nop padding / gate)
+//   sha256[32] of every byte before it
+// (str = uleb length + bytes; uleb / sleb = LEB128.) A row covers [pc, next row's pc).
+inline constexpr std::string_view kJotMapMagic{"JOT-MAP/1\0", 10};
+struct JotMapRow {
+    uint32_t pc = 0;
+    uint16_t file_id = 0;
+    uint32_t line = 0;
+};
+struct JotMapFn {
+    uint32_t offset = 0, size = 0;
+    std::string name;
+};
+struct JotMap {
+    Digest sha256_code{};
+    std::string unit;
+    std::vector<std::string> files;
+    std::vector<JotMapFn> fns;
+    std::vector<JotMapRow> rows;
+    // "<unit>:<fn> (<file>:<line>)" of a code offset ("" outside every span)
+    std::string describe(uint32_t pc) const {
+        const JotMapFn* f = nullptr;
+        for (const JotMapFn& x : fns) {
+            if (pc >= x.offset && pc - x.offset < x.size) f = &x;
+        }
+        const JotMapRow* r = nullptr;
+        for (const JotMapRow& x : rows) {
+            if (x.pc > pc) break;
+            r = &x;
+        }
+        if (f == nullptr && r == nullptr) return {};
+        std::string s = unit + ":" + (f ? f->name : std::string("?"));
+        if (r != nullptr && r->line != 0) {
+            const std::string file = r->file_id < files.size() && !files[r->file_id].empty() ? files[r->file_id] : std::string("<unit>");
+            s += std::format(" ({}:{})", file, r->line);
+        }
+        return s;
+    }
+};
+// The rows of a provenance map: one per change of (file, line), the call-site line for inlined code
+inline JotMap jotmap_from(std::string unit, const Digest& sha256_code, std::span<const ProvenanceEntry> prov, std::span<const std::string> files,
+                          std::span<const FunctionSpan> spans) {
+    JotMap m;
+    m.sha256_code = sha256_code;
+    m.unit = std::move(unit);
+    m.files.assign(files.begin(), files.end());
+    if (m.files.empty()) m.files.push_back("");
+    for (const FunctionSpan& f : spans) m.fns.push_back(JotMapFn{f.offset, f.size, f.name});
+    for (const ProvenanceEntry& e : prov) {
+        const JotMapRow row{uint32_t(e.pc_offset), e.src_file_id, e.src_line};
+        if (!m.rows.empty() && (m.rows.back().pc >= row.pc || (m.rows.back().file_id == row.file_id && m.rows.back().line == row.line))) continue;
+        m.rows.push_back(row);
+    }
+    return m;
+}
+inline std::vector<uint8_t> encode_jotmap(const JotMap& m) {
+    std::vector<uint8_t> o(kJotMapMagic.begin(), kJotMapMagic.end());
+    auto uleb = [&](uint64_t v) {
+        do {
+            uint8_t b = uint8_t(v & 0x7F);
+            v >>= 7;
+            o.push_back(uint8_t(b | (v ? 0x80 : 0)));
+        } while (v);
+    };
+    auto sleb = [&](int64_t v) {
+        bool more = true;
+        while (more) {
+            uint8_t b = uint8_t(v & 0x7F);
+            v >>= 7;
+            more = !((v == 0 && !(b & 0x40)) || (v == -1 && (b & 0x40)));
+            o.push_back(uint8_t(b | (more ? 0x80 : 0)));
+        }
+    };
+    auto str = [&](std::string_view s) {
+        uleb(s.size());
+        o.insert(o.end(), s.begin(), s.end());
+    };
+    o.insert(o.end(), m.sha256_code.begin(), m.sha256_code.end());
+    str(m.unit);
+    uleb(m.files.size());
+    for (const std::string& f : m.files) str(f);
+    uleb(m.fns.size());
+    for (const JotMapFn& f : m.fns) {
+        uleb(f.offset);
+        uleb(f.size);
+        str(f.name);
+    }
+    uleb(m.rows.size());
+    uint32_t pc = 0, line = 0;
+    for (const JotMapRow& r : m.rows) {
+        uleb(r.pc - pc);
+        uleb(r.file_id);
+        sleb(int64_t(r.line) - int64_t(line));
+        pc = r.pc;
+        line = r.line;
+    }
+    const Digest d = sha256(std::span<const uint8_t>(o));
+    o.insert(o.end(), d.begin(), d.end());
+    return o;
+}
+inline std::expected<JotMap, std::string> decode_jotmap(std::span<const uint8_t> in) {
+    if (in.size() < kJotMapMagic.size() + 64 || !std::equal(kJotMapMagic.begin(), kJotMapMagic.end(), in.begin())) {
+        return std::unexpected(std::string("not a JOT-MAP/1 table"));
+    }
+    const auto body = in.first(in.size() - 32);
+    const Digest want = sha256(body);
+    if (!std::equal(want.begin(), want.end(), in.begin() + std::ptrdiff_t(body.size()))) return std::unexpected(std::string("JOT-MAP/1 checksum mismatch"));
+    size_t p = kJotMapMagic.size();
+    bool ok = true;
+    auto uleb = [&]() -> uint64_t {
+        uint64_t v = 0;
+        for (unsigned sh = 0; ok; sh += 7) {
+            if (p >= body.size() || sh > 63) return ok = false, 0;
+            const uint8_t b = body[p++];
+            v |= uint64_t(b & 0x7F) << sh;
+            if (!(b & 0x80)) break;
+        }
+        return v;
+    };
+    auto sleb = [&]() -> int64_t {
+        int64_t v = 0;
+        unsigned sh = 0;
+        uint8_t b = 0;
+        do {
+            if (p >= body.size() || sh > 63) return ok = false, 0;
+            b = body[p++];
+            v |= int64_t(uint64_t(b & 0x7F) << sh);
+            sh += 7;
+        } while (b & 0x80);
+        if (sh < 64 && (b & 0x40)) v |= -(int64_t(1) << sh);
+        return v;
+    };
+    auto str = [&]() -> std::string {
+        const uint64_t n = uleb();
+        if (!ok || n > body.size() - p) return ok = false, std::string();
+        std::string s(reinterpret_cast<const char*>(body.data() + p), size_t(n));
+        p += size_t(n);
+        return s;
+    };
+    JotMap m;
+    if (body.size() - p < 32) return std::unexpected(std::string("JOT-MAP/1 table is truncated"));
+    std::copy_n(body.begin() + std::ptrdiff_t(p), 32, m.sha256_code.begin());
+    p += 32;
+    m.unit = str();
+    const uint64_t nf = uleb();
+    for (uint64_t i = 0; ok && i < nf && i < 65536; ++i) m.files.push_back(str());
+    const uint64_t nfn = uleb();
+    for (uint64_t i = 0; ok && i < nfn && i < 65536; ++i) {
+        JotMapFn f;
+        f.offset = uint32_t(uleb());
+        f.size = uint32_t(uleb());
+        f.name = str();
+        m.fns.push_back(std::move(f));
+    }
+    const uint64_t nr = uleb();
+    if (nr > body.size()) ok = false;
+    uint32_t pc = 0;
+    int64_t line = 0;
+    for (uint64_t i = 0; ok && i < nr; ++i) {
+        pc += uint32_t(uleb());
+        const uint64_t fid = uleb();
+        line += sleb();
+        if (fid >= m.files.size() || line < 0 || line > UINT32_MAX) ok = false;
+        m.rows.push_back(JotMapRow{pc, uint16_t(fid), uint32_t(line)});
+    }
+    if (!ok || p != body.size()) return std::unexpected(std::string("JOT-MAP/1 table is malformed"));
+    return m;
 }
 
 // ---- Phase 4.2: certified PTX artifact ------------------------------------------------------------------------------

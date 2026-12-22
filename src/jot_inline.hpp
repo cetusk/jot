@@ -95,6 +95,16 @@ struct Callee {
     bool void_ret = false;
     std::string ret_val;                  // "%v" returned by the final wave.return
     size_t stmts = 0;                     // statements emitted by one expansion
+    std::string why_not;                  // Phase 4.7C: the first eligibility rule it fails ("" when eligible)
+};
+
+// Phase 4.7C (PHASE_4_7_SPEC section C5): one call.direct site and what the inliner did with it (jot view --explain). Non-semantic.
+struct Decision {
+    std::string caller;       // "@wave" or "@fn <name>"
+    std::string callee;
+    size_t call_line = 0;     // Stmt::line of the call (0: unknown)
+    bool inlined = false;
+    std::string skip_reason;  // "" when inlined
 };
 
 // "%name:Type = op(args)" -> {"%name", "op", "args"}; "op(args)" -> {"", "op", "args"}
@@ -202,38 +212,39 @@ inline Callee analyze(const Directive& d, const std::set<std::string>& workers) 
     c.name = tcb_detail::fn_directive_name(d);
     const size_t arrow = d.header.rfind(" -> ");
     const size_t open = d.header.find('(');
-    if (c.name.empty() || arrow == std::string::npos || open == std::string::npos || open > arrow) return c;
+    if (c.name.empty() || arrow == std::string::npos || open == std::string::npos || open > arrow) return c.why_not = "malformed @fn header", c;
     const size_t close = d.header.rfind(')', arrow);
-    if (close == std::string::npos || close < open) return c;
+    if (close == std::string::npos || close < open) return c.why_not = "malformed @fn header", c;
     const std::string ret = std::string(trim_sv(std::string_view(d.header).substr(arrow + 4)));
     c.void_ret = ret == "void";
-    if (!c.void_ret && !scalar_type(ret)) return c;
+    if (!c.void_ret && !scalar_type(ret)) return c.why_not = "result is not a scalar", c;
     static constexpr std::string_view kKeywords[] = {"to", "step", "unroll", "iter", "steps", "max_steps", "true", "false"};
     for (const std::string& p : split_top(std::string_view(d.header).substr(open + 1, close - open - 1))) {
         const size_t colon = p.find(':');
-        if (colon == std::string::npos) return c;
+        if (colon == std::string::npos) return c.why_not = "a parameter without a type", c;
         const std::string name(trim_sv(std::string_view(p).substr(0, colon)));
         const std::string_view ty = trim_sv(std::string_view(p).substr(colon + 1));
         const bool reg = ty.starts_with("region<") || ty.starts_with("region_mut<");
-        if (name.empty() || !id_start(name[0]) || (!reg && !scalar_type(ty))) return c;
-        if (std::find(std::begin(kKeywords), std::end(kKeywords), name) != std::end(kKeywords)) return c;
+        if (name.empty() || !id_start(name[0]) || (!reg && !scalar_type(ty))) return c.why_not = "a parameter is neither a scalar nor a region", c;
+        if (std::find(std::begin(kKeywords), std::end(kKeywords), name) != std::end(kKeywords)) return c.why_not = "a parameter is named like a statement keyword", c;
         c.params.push_back(name);
         c.region.push_back(reg ? 1 : 0);
         c.types.emplace_back(ty);
     }
-    if (c.params.size() > kInlineMaxArgs || workers.contains(c.name)) return c;
+    if (c.params.size() > kInlineMaxArgs) return c.why_not = "more than 8 parameters", c;
+    if (workers.contains(c.name)) return c.why_not = "a cap.parallel_for worker or named by the @axiom contract", c;
     const std::vector<Stmt>& B = d.body;
-    if (B.empty() || count_stmts(B) > kInlineMaxStmts) return c;
+    if (B.empty() || count_stmts(B) > kInlineMaxStmts) return c.why_not = "more than 24 statements", c;
     // single exit at the end
     const Stmt& last = B.back();
-    if (!last.body.empty()) return c;
+    if (!last.body.empty()) return c.why_not = "no single exit (the last statement has a block)", c;
     if (last.head == "wave.return_void") {
-        if (!c.void_ret) return c;
+        if (!c.void_ret) return c.why_not = "wave.return_void in a function with a result", c;
     } else {
         const auto h = split_head(last.head);
-        if (!h || !h->lhs.empty() || h->op != "wave.return" || c.void_ret) return c;
+        if (!h || !h->lhs.empty() || h->op != "wave.return" || c.void_ret) return c.why_not = "no single exit (the last statement is no wave.return)", c;
         const std::string v(trim_sv(h->args));
-        if (v.size() < 2 || v[0] != '%' || !std::all_of(v.begin() + 1, v.end(), id_char)) return c;
+        if (v.size() < 2 || v[0] != '%' || !std::all_of(v.begin() + 1, v.end(), id_char)) return c.why_not = "the returned value is no SSA name", c;
         c.ret_val = v;
     }
     bool ok = true;
@@ -255,7 +266,7 @@ inline Callee analyze(const Directive& d, const std::set<std::string>& workers) 
         }
     };
     scan(scan, B);
-    if (!ok || returns != 1) return c;
+    if (!ok || returns != 1) return c.why_not = "not pure (cap.*, local.buf, wave.while, wave.switch, call.direct, ...) or several wave.return", c;
     // A region index wrapped by bit.and(x, P - 1) is admitted against the callee's own pow2 parameter: once the
     // parameter is substituted by a caller value the Phase 2.3 bitmask rule has no req proof.pow2 to bind it to.
     std::set<std::string> masks;
@@ -276,12 +287,12 @@ inline Callee analyze(const Directive& d, const std::set<std::string>& workers) 
         }
     };
     masked(masked, B);
-    if (!ok) return c;
+    if (!ok) return c.why_not = "a region index masked against a parameter (bit.and pow2 rule)", c;
     // the returned value must be defined by the body (an SSA name that appears in it besides the return)
     if (!c.ret_val.empty()) {
         std::set<std::string> names;
         collect_names(std::vector<Stmt>(B.begin(), B.end() - 1), names);
-        if (!names.contains(c.ret_val)) return c;
+        if (!names.contains(c.ret_val)) return c.why_not = "the returned value is not defined by the body", c;
     }
     size_t emitted = 0;
     for (size_t i = 0; i + 1 < B.size(); ++i) {
@@ -296,6 +307,7 @@ inline Callee analyze(const Directive& d, const std::set<std::string>& workers) 
 struct Result {
     UnitIR ir;
     size_t sites = 0;  // expanded call.direct statements (whole unit)
+    std::vector<Decision> decisions{};  // Phase 4.7C: every call.direct site, in walk order
 };
 
 class Inliner {
@@ -331,29 +343,38 @@ public:
         }
         for (const Directive* d : fns) {
             Callee c = analyze(*d, workers);
+            if (!c.eligible && !c.name.empty() && !c.why_not.empty()) rejected_.emplace(c.name, c.why_not);
             if (c.eligible && !callees_.contains(c.name)) callees_.emplace(c.name, std::move(c));
         }
     }
 
     std::optional<Result> run() {
         if (callees_.empty()) return std::nullopt;
+        Result r = expand_all();
+        if (r.sites == 0) return std::nullopt;
+        return r;
+    }
+    // Phase 4.7C: the rewrite with its decision log, also when nothing is inlined (r.sites == 0: r.ir is the input)
+    Result expand_all() {
         Result r;
         r.ir = ir_;
         for (Directive& d : r.ir.directives) {
             if (d.name != "wave" && d.name != "fn") continue;
             Caller C;
+            C.name = d.name == "wave" ? std::string("@wave") : "@fn " + tcb_detail::fn_directive_name(d);
             C.params = caller_params(d);
             collect_names(d.body, C.names);
             C.stmts = count_stmts(d.body);
-            d.body = expand(d.body, C, false);
+            if (!callees_.empty() || !rejected_.empty()) d.body = expand(d.body, C, false);
             r.sites += C.inlined;
         }
-        if (r.sites == 0) return std::nullopt;
+        r.decisions = std::move(decisions_);
         return r;
     }
 
 private:
     struct Caller {
+        std::string name;
         std::set<std::string> params;
         std::set<std::string> names;
         size_t stmts = 0;
@@ -379,7 +400,19 @@ private:
         out.reserve(body.size());
         for (const Stmt& s : body) {
             if (s.head.find("call.direct(") != std::string::npos && s.body.empty()) {
-                if (auto v = try_inline(s, C, in_loop)) {
+                const auto h = split_head(s.head);
+                const std::vector<std::string> a = h && h->op == "call.direct" ? split_top(h->args) : std::vector<std::string>{};
+                why_ = "";
+                auto v = callees_.empty() ? std::nullopt : try_inline(s, C, in_loop);
+                if (!a.empty()) {
+                    Decision dec{C.name, a[0], s.line, v.has_value(), {}};
+                    if (!v) {
+                        const auto rj = rejected_.find(a[0]);
+                        dec.skip_reason = rj != rejected_.end() ? rj->second : !why_.empty() ? why_ : std::string("not an @fn of the module");
+                    }
+                    decisions_.push_back(std::move(dec));
+                }
+                if (v) {
                     for (Stmt& x : *v) out.push_back(std::move(x));
                     continue;
                 }
@@ -402,10 +435,10 @@ private:
         const auto it = callees_.find(a[0]);
         if (it == callees_.end()) return std::nullopt;
         const Callee& F = it->second;
-        if (a.size() != F.params.size() + 1) return std::nullopt;
-        if (F.has_loop && in_loop) return std::nullopt;
-        if (C.inlined >= kInlineMaxPerCaller || C.stmts - 1 + F.stmts > kInlineMaxCallerStmts) return std::nullopt;
-        if (!h->lhs.empty() && F.void_ret) return std::nullopt;
+        if (a.size() != F.params.size() + 1) return why_ = "argument count differs from the @fn's parameters", std::nullopt;
+        if (F.has_loop && in_loop) return why_ = "the callee has a wave.for and the call is inside a loop", std::nullopt;
+        if (C.inlined >= kInlineMaxPerCaller || C.stmts - 1 + F.stmts > kInlineMaxCallerStmts) return why_ = "the caller's budget (32 expansions, 512 statements) is spent", std::nullopt;
+        if (!h->lhs.empty() && F.void_ret) return why_ = "a void callee's result is used", std::nullopt;
         // sub: parameter -> operand inside operations; ann: parameter -> operand inside proof.* / wave.for headers. An
         // unsigned / signed integer literal argument is materialized once as `%<param>_a<k> = const.<T>(literal)` for the
         // operations and substituted verbatim into the annotations (a literal is a valid bound / trip count there).
@@ -419,8 +452,8 @@ private:
             const std::string& ty = F.types[i];
             const bool int_ty = !F.region[i] && (ty.starts_with("u") || ty.starts_with("i"));
             const bool lit = int_ty && !v.empty() && v.size() <= 20 && std::all_of(v.begin(), v.end(), [](char ch) { return ch >= '0' && ch <= '9'; });
-            if (F.region[i] ? !param : !(ssa || param || lit)) return std::nullopt;
-            if (F.structural.contains(F.params[i]) && !(param || lit)) return std::nullopt;
+            if (F.region[i] ? !param : !(ssa || param || lit)) return why_ = "an argument is no SSA value, caller parameter or integer literal (regions: a caller parameter)", std::nullopt;
+            if (F.structural.contains(F.params[i]) && !(param || lit)) return why_ = "a parameter bound in a proof.* / wave.for header receives no caller parameter or literal", std::nullopt;
             if (lit) {
                 std::string fresh = "%" + F.params[i] + "_a" + std::to_string(C.inlined);
                 while (C.names.contains(fresh) || std::ranges::find(lit_names, fresh) != lit_names.end()) fresh += "_";
@@ -436,7 +469,7 @@ private:
                 ann.emplace(F.params[i], v);
             }
         }
-        if (C.stmts - 1 + F.stmts + lits.size() > kInlineMaxCallerStmts) return std::nullopt;
+        if (C.stmts - 1 + F.stmts + lits.size() > kInlineMaxCallerStmts) return why_ = "the caller would exceed 512 statements", std::nullopt;
         for (const std::string& n : lit_names) C.names.insert(n);
         // fresh names for the callee's SSA values
         std::set<std::string> callee_names;
@@ -474,6 +507,8 @@ private:
             d.head = rewrite(src.head);
             d.has_block = src.has_block;
             d.line = s.line;
+            d.callee_line = src.callee_line != 0 ? src.callee_line : src.line;  // Phase 4.7C: where the copy came from
+            d.callee_file = src.callee_line != 0 ? src.callee_file : F.dir->file;
             for (const Stmt& b : src.body) d.body.push_back(self(self, b));
             return d;
         };
@@ -491,6 +526,9 @@ private:
 
     const UnitIR& ir_;
     std::map<std::string, Callee, std::less<>> callees_;
+    std::map<std::string, std::string, std::less<>> rejected_;  // Phase 4.7C: an ineligible @fn -> why
+    std::vector<Decision> decisions_;
+    std::string why_;
 };
 
 }  // namespace inl
@@ -499,6 +537,12 @@ private:
 inline std::optional<inl::Result> inline_module_calls(const UnitIR& ir) {
     if (ir.find("fn") == nullptr) return std::nullopt;
     return inl::Inliner(ir).run();
+}
+
+// Phase 4.7C: the decision log of inline_module_calls() for every call.direct site (jot view --explain); empty without @fn.
+inline std::vector<inl::Decision> inline_decisions(const UnitIR& ir) {
+    if (ir.find("fn") == nullptr) return {};
+    return inl::Inliner(ir).expand_all().decisions;
 }
 
 }  // namespace jot

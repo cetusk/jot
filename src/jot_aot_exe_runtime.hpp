@@ -246,8 +246,8 @@ inline constexpr uint64_t allowed_ext_ops(uint32_t granted_caps) noexcept {
     }
     return m;
 }
-static_assert(allowed_ext_ops(kCapStdio) == ((uint64_t(1) << kOpStderrWrite) | (uint64_t(1) << kOpStdioWriteAt)) &&
-              (allowed_ext_ops(kKnownCapsMask) >> kCapOpExtMin) == 0x1FFFFFFFFFFFull &&
+static_assert(allowed_ext_ops(kCapStdio) == ((uint64_t(1) << kOpStderrWrite) | (uint64_t(1) << kOpStdioWriteAt) | (uint64_t(1) << kOpLastError)) &&
+              (allowed_ext_ops(kKnownCapsMask) >> kCapOpExtMin) == 0x3FFFFFFFFFFFull && (allowed_ext_ops(kCapWatchdog) >> kOpLastError) == 0 &&
               (allowed_ext_ops(kAllCapsMask) & (uint64_t(1) << kOpArenaCreate)) == 0 && (allowed_ops(kKnownCapsMask) >> kCapOpExtMin) == 0);
 
 // ---- zero-initialized runtime data (.bss / .data) -----------------------------------------------------------------------
@@ -333,8 +333,13 @@ struct ExtState {
     uint8_t wsadata[512];           // Windows WSADATA
     uint8_t dents[kExtDentsBytes];  // Linux getdents64 records
     uint8_t names[kExtNamesBytes];  // collected NUL-terminated directory entry names
+    // Phase 4.7C (appended: every offset above keeps its value, and the 64-byte aligned PoolState / NtState behind it too)
+    uint64_t last_error;            // cap.last_error(): (CapErrKind << 32) | os error of the last operation, 0 after a success
+    uint64_t err_kind;              // the CapErrKind a failure of the running operation is reported as (staged by the checks)
 };
 static_assert(std::is_standard_layout_v<ExtState> && sizeof(ExtState) % 8 == 0);
+// Phase 4.7C: the two appended words stay inside the 64-byte granule the structure already ended in
+static_assert((offsetof(ExtState, last_error) + 63) / 64 == (sizeof(ExtState) + 63) / 64);
 
 // ---- Phase 4.6B: ExePolicy::sandbox_root on Windows -----------------------------------------------------------------------
 enum Nt : uint32_t {
@@ -897,6 +902,22 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
     a.alu(Alu::Sub, rsp, kFrame);
     a.lea(rbx, Sym::Data, kCtxAt);
     a.mov32(rbp, rcx);
+    // Phase 4.7C (extended images only, the basic dispatcher is unchanged): the kind a failure is reported as, staged by each
+    // check before it runs; `fail_as(kind)` is a `fail` that reports `kind` whatever was staged.
+    const auto xs = [&](size_t field) { return M{rbx, int32_t(L.ext_at + field)}; };
+    const auto stage = [&](uint32_t kind) {
+        if (ext) a.store_imm(xs(offsetof(ExtState, err_kind)), int32_t(kind));
+    };
+    std::array<Asm::Label, kCapErrKindCount> fail_k{};
+    std::array<bool, kCapErrKindCount> fail_used{};
+    const auto fail_as = [&](uint32_t kind) {
+        if (!ext) return fail;
+        if (!fail_used[kind]) fail_k[kind] = a.label();
+        fail_used[kind] = true;
+        return fail_k[kind];
+    };
+    const Asm::Label leave_keep = a.label();
+    stage(kErrBadContext);
 
     // 1. the one standalone KernelCtx, unmodified
     a.alu(Alu::Cmp, rdx, rbx);
@@ -915,6 +936,7 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
     a.inc(rcx);
     a.alu(Alu::Cmp, rcx, int32_t(3 * abi::kKernelCtxMaxRegions));
     a.jcc(CC::B, cmp_loop);
+    stage(kErrPermissionDenied);
 
     // 2. op_id in 1..8 (extended: 1..53) and granted: bit permission_op(op_id) of ExeConst::allowed_ops (an extended operation
     //    tests its own bit, allowed_ext_ops: the Stage 1 dispatcher has a handler for every operation)
@@ -939,11 +961,14 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
     a.jcc(CC::AE, fail);
 
     // 3. operation quota
+    stage(kErrQuotaExceeded);
     a.load(rax, st(offsetof(CapRuntimeState, io_ops)));
     a.alu(Alu::Cmp, rax, M{r11, int32_t(offsetof(ExeConst, max_io_ops))});
     a.jcc(CC::AE, fail);
     a.inc(rax);
     a.store(st(offsetof(CapRuntimeState, io_ops)), rax);
+    stage(kErrIoError);  // from here on a failure is the operation's own: the OS error decides its kind, unless a check says otherwise
+    if (ext && win) a.clear_teb_last_error();
 
     a.load(r12, M{rbx, kCapArgsAt + 0});
     a.load(r13, M{rbx, kCapArgsAt + 8});
@@ -981,15 +1006,15 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
         a.imm(rdx, writable ? 1 : 0);
         a.call(bounds);
         a.test32(rax, rax);
-        a.jcc(CC::E, fail);
+        a.jcc(CC::E, fail_as(kErrBufferBounds));
     };
     const auto check_bytes = [&](Reg len) {  // io_bytes + len <= max_io_bytes, without wrap
         a.load(rax, st(offsetof(CapRuntimeState, io_bytes)));
         a.alu(Alu::Add, rax, len);
-        a.jcc(CC::B, fail);
+        a.jcc(CC::B, fail_as(kErrQuotaExceeded));
         a.lea(r11, Sym::Ro, cfg.ro_const);
         a.alu(Alu::Cmp, rax, M{r11, int32_t(offsetof(ExeConst, max_io_bytes))});
-        a.jcc(CC::A, fail);
+        a.jcc(CC::A, fail_as(kErrQuotaExceeded));
     };
     const auto charge = [&](Reg n) { a.alu(Alu::Add, st(offsetof(CapRuntimeState, io_bytes)), n); };
     // rbp = GetStdHandle(id) | fd
@@ -1340,7 +1365,7 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
             if (h == rax) a.lea(rax, M{rax, -1});
             else a.lea(rax, M{h, -1});
             a.alu(Alu::Cmp, rax, int32_t(kExtSlots - 1));
-            a.jcc(CC::A, fail);
+            a.jcc(CC::A, fail_as(kErrBadHandle));
             a.shl(rax, shift);
             a.lea(rdi, ex(table, rax, 1));
         };
@@ -1356,7 +1381,7 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
             a.mov(rcx, h);
             a.shr(rcx, kCapHandleGenShift);
             a.alu(Alu::Cmp, rax, rcx);
-            a.jcc(CC::NE, fail);
+            a.jcc(CC::NE, fail_as(kErrBadHandle));
         };
         // rax = the handle of slot rsi, whose entry is rdi
         const auto tagged_handle = [&](int32_t closes, bool half) {
@@ -1396,7 +1421,7 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
             a.load32(rax, M{rdi, 8});
             if (need) a.test_imm(rax, need);
             else a.test(rax, rax);
-            a.jcc(CC::E, fail);
+            a.jcc(CC::E, fail_as(kErrBadHandle));
             a.load(rbp, M{rdi, 0});
         };
         // arena entry {base, cur, max, closes}: rdi = entry
@@ -1404,7 +1429,7 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
             tagged_slot(h, offsetof(ExtState, arenas), 5, 24, false);
             a.load(rax, M{rdi, 0});
             a.test(rax, rax);
-            a.jcc(CC::E, fail);
+            a.jcc(CC::E, fail_as(kErrBadHandle));
         };
         // socket entry {OS socket, kind 1 listen / 2 stream / 3 udp}: rdi = entry, rbp = OS socket
         const auto sock_of = [&](Reg h, int32_t kind) {
@@ -1412,10 +1437,10 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
             a.load(rax, M{rdi, 8});
             if (kind) {
                 a.alu(Alu::Cmp, rax, kind);
-                a.jcc(CC::NE, fail);
+                a.jcc(CC::NE, fail_as(kErrBadHandle));
             } else {
                 a.test(rax, rax);
-                a.jcc(CC::E, fail);
+                a.jcc(CC::E, fail_as(kErrBadHandle));
             }
             a.load(rbp, M{rdi, 0});
         };
@@ -3624,7 +3649,7 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
         const auto check_slice = [&](Reg ptr, Reg off, Reg len, bool writable) {
             a.mov(rsi, off);
             a.alu(Alu::Add, rsi, len);
-            a.jcc(CC::B, fail);
+            a.jcc(CC::B, fail_as(kErrBufferBounds));
             check_buffer(ptr, rsi, writable);
         };
         if (has(kOpStdioWriteAt)) {  // (buf, off, len): cap.stdio_write(buf + off, len)
@@ -4988,6 +5013,11 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
             a.imm(rax, UINT64_MAX - 1);
             a.jmp(leave);
         }
+        if (has(kOpLastError)) {  // Phase 4.7C: () -> the word of the last operation, which it leaves as it is
+            a.bind(xh[kOpLastError]);
+            a.load(rax, ex(offsetof(ExtState, last_error)));
+            a.jmp(leave_keep);
+        }
         if (has(kOpTtySize)) {  // (out: {columns, rows}) -> 0; 80 x 24 when stdout is no terminal
             const Asm::Label known = a.label();
             a.bind(xh[kOpTtySize]);
@@ -5441,9 +5471,67 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
         }
     }
 
+    // Phase 4.7C: the reported kinds of `fail_as`
+    for (uint32_t k = 0; k < kCapErrKindCount; ++k) {
+        if (!fail_used[k]) continue;
+        a.bind(fail_k[k]);
+        stage(k);
+        a.jmp(fail);
+    }
     a.bind(fail);
+    if (ext) a.mov(rcx, rax);  // Linux: -errno of a failed system call, if that is what led here
     a.imm(rax, UINT64_MAX);
-    a.bind(leave);
+    if (ext) {
+        const Asm::Label record = a.label(), success = a.label(), no_os = a.label(), mapped = a.label();
+        a.jmp(record);
+        a.bind(leave);
+        a.alu(Alu::Cmp, rax, -1);  // a handler that returns UINT64_MAX itself failed as well (no system call result in rcx)
+        a.jcc(CC::NE, success);
+        a.imm(rcx, 0);
+        a.bind(record);
+        // r8 = the staged kind; rcx = the OS error of an operation's own failure (kind IoError), else 0
+        a.load(r8, xs(offsetof(ExtState, err_kind)));
+        a.alu(Alu::Cmp, r8, int32_t(kErrIoError));
+        a.jcc(CC::NE, no_os);
+        if (win) {
+            a.load_teb_last_error(rcx);
+        } else {
+            a.alu(Alu::Cmp, rcx, -4095);  // -4095 <= rcx <= -1 (unsigned: rcx >= 2^64 - 4095)
+            a.jcc(CC::B, no_os);
+            a.imm(r9, 0);
+            a.alu(Alu::Sub, r9, rcx);
+            a.mov(rcx, r9);
+        }
+        a.test32(rcx, rcx);
+        a.jcc(CC::E, mapped);
+        const auto map = [&](uint32_t e, uint32_t kind) {
+            a.alu(Alu::Cmp, rcx, int32_t(e));
+            a.imm(r9, kind);  // mov r9d, imm32: the flags stay
+            a.cmov(CC::E, r8, r9);
+        };
+        for (const uint32_t e : kCapErrOsNumbers) {  // exactly the numbers cap_err_kind_of_os maps to a kind of its own
+            if (const uint32_t k = cap_err_kind_of_os(e, win); k != kErrIoError) map(e, k);
+        }
+        a.jmp(mapped);
+        a.bind(no_os);
+        a.imm(rcx, 0);
+        a.bind(mapped);
+        a.shl(r8, 32);
+        a.mov32(rcx, rcx);
+        a.alu(Alu::Or, r8, rcx);
+        a.store(xs(offsetof(ExtState, last_error)), r8);
+        a.jmp(leave_keep);
+        a.bind(success);  // 0, or a receive / key read that timed out (kNetTimeout = UINT64_MAX - 1)
+        a.imm(r8, 0);
+        a.alu(Alu::Cmp, rax, -2);
+        a.imm(r9, cap_err_pack(kErrTimeout, 0) >> 32);
+        a.cmov(CC::E, r8, r9);
+        a.shl(r8, 32);
+        a.store(xs(offsetof(ExtState, last_error)), r8);
+    } else {
+        a.bind(leave);
+    }
+    a.bind(leave_keep);
     a.alu(Alu::Add, rsp, kFrame);
     for (size_t i = std::size(kSaved); i-- > 0;) a.pop(kSaved[i]);
     a.ret();
@@ -5540,6 +5628,7 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
         a.ret();
         a.bind(bad);
         a.alu(Alu::Add, rsp, 8);
+        stage(kErrInvalidArg);  // (behind the fail_as stubs: stage, then the common failure)
         a.jmp(fail);
     } else {
         a.bind(take_path);  // unreachable: no path operation was granted
@@ -5640,6 +5729,7 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
         a.bind(done);
         a.ret();
         a.bind(bad);
+        stage(kErrSandboxDenied);
         refuse();
     }
     if (need_file) {  // check_file(rbp): returns for a regular file on a disk, else closes rbp and fails

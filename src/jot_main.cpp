@@ -136,6 +136,7 @@
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/wait.h>
+#include <ucontext.h>
 #include <unistd.h>
 #endif
 
@@ -638,38 +639,165 @@ SourceLine quoted_statement(const std::vector<const Directive*>& where, const st
     }
     return r;
 }
-
-void note_ir_diagnostics(const UnitIR& ir, const std::vector<Diagnostic>& diags, const std::filesystem::path& entry) {
-    size_t shown = 0;
-    for (const Diagnostic& d : diags) {
-        if (shown == 8) break;
-        const std::string hay = d.where + " " + d.message;
-        const Directive* scope = diagnostic_scope(ir, d.where, d.message);
-        const SourceLine st = quoted_statement(search_order(ir, scope), hay);
-        size_t line = st.line;
-        std::string file = st.in != nullptr ? st.in->file : std::string{};
-        if (line == 0 && scope != nullptr) {
-            line = scope->line;
-            file = scope->file;
-        }
-        if (line == 0) {  // a directive-level finding: "@fn name", "@wave", "@axiom", ...
-            for (const Directive& D : ir.directives) {
-                if (D.line == 0) continue;
-                const std::string word = D.header.substr(0, D.header.find_first_of(" (<"));
-                const std::string tag = "@" + D.name;
-                const bool named = !word.empty() && (d.where == tag + " " + word || d.where.starts_with(tag + " " + word + " ") ||
-                                                     d.where.starts_with(tag + " " + word + ":"));
-                if (named || (line == 0 && d.where == tag)) {
-                    line = D.line;
-                    file = D.file;
-                    if (named) break;
+// Phase 4.7C: "access <op> <index> < len(<Region>) ..." (Tier 2 affine bounds): the statement `<op>...(<Region>, <index>...`.
+SourceLine access_statement(const std::vector<const Directive*>& where, const std::string& text) {
+    SourceLine r;
+    const size_t at = text.find("access ");
+    const size_t len = text.find("len(", at == std::string::npos ? 0 : at);
+    if (at == std::string::npos || len == std::string::npos) return r;
+    const size_t op_end = text.find(' ', at + 7);
+    const size_t idx_end = op_end == std::string::npos ? op_end : text.find(' ', op_end + 1);
+    const size_t reg_end = text.find(')', len + 4);
+    if (idx_end == std::string::npos || reg_end == std::string::npos) return r;
+    const std::string op = text.substr(at + 7, op_end - at - 7);
+    const std::string arg = "(" + text.substr(len + 4, reg_end - len - 4) + ", " + text.substr(op_end + 1, idx_end - op_end - 1);
+    for (const Directive* D : where) {
+        const auto walk = [&](const auto& self, const std::vector<Stmt>& body) -> void {
+            for (const Stmt& st : body) {
+                if (r.line != 0) return;
+                const size_t a = st.head.find(arg);
+                const char next = a == std::string::npos || a + arg.size() >= st.head.size() ? ')' : st.head[a + arg.size()];
+                if (st.line != 0 && st.head.find(op) != std::string::npos && a != std::string::npos && (next == ')' || next == ',')) {
+                    r = {D, st.line};
+                    return;
                 }
+                self(self, st.body);
+            }
+        };
+        walk(walk, D->body);
+        if (r.line != 0) break;
+    }
+    return r;
+}
+
+// The source location of a finding: the statement its text quotes, else its directive. file "" is the entry.
+struct DiagLocation {
+    std::string file;
+    size_t line = 0;
+    std::string fn;  // the @fn the finding is in ("" for the @wave / a directive-level finding)
+};
+DiagLocation locate_diagnostic(const UnitIR& ir, const Diagnostic& d) {
+    DiagLocation r;
+    const std::string hay = d.where + " " + d.message;
+    const Directive* scope = diagnostic_scope(ir, d.where, d.message);
+    SourceLine st = quoted_statement(search_order(ir, scope), hay);
+    if (st.line == 0) st = access_statement(search_order(ir, scope), hay);
+    r.line = st.line;
+    r.file = st.in != nullptr ? st.in->file : std::string{};
+    const Directive* in = st.in != nullptr ? st.in : scope;
+    if (r.line == 0 && scope != nullptr) {
+        r.line = scope->line;
+        r.file = scope->file;
+    }
+    if (r.line == 0) {  // a directive-level finding: "@fn name", "@wave", "@axiom", ...
+        for (const Directive& D : ir.directives) {
+            if (D.line == 0) continue;
+            const std::string word = D.header.substr(0, D.header.find_first_of(" (<"));
+            const std::string tag = "@" + D.name;
+            const bool named = !word.empty() && (d.where == tag + " " + word || d.where.starts_with(tag + " " + word + " ") ||
+                                                 d.where.starts_with(tag + " " + word + ":"));
+            if (named || (r.line == 0 && d.where == tag)) {
+                r.line = D.line;
+                r.file = D.file;
+                in = &D;
+                if (named) break;
             }
         }
-        if (line == 0) continue;
-        g_source_diag += render_source_excerpt(file.empty() ? entry : std::filesystem::path(file), line, 0, d.code + ": " + d.message);
-        ++shown;
     }
+    if (in != nullptr && in->name == "fn") r.fn = tcb_detail::fn_directive_name(*in);
+    return r;
+}
+
+void note_ir_diagnostics(const UnitIR& ir, const std::vector<Diagnostic>& diags, const std::filesystem::path& entry) {
+    // Phase 4.7C: every finding is attributed (no 8-diagnostic cap)
+    for (const Diagnostic& d : diags) {
+        const DiagLocation at = locate_diagnostic(ir, d);
+        if (at.line == 0) continue;
+        g_source_diag += render_source_excerpt(at.file.empty() ? entry : std::filesystem::path(at.file), at.line, 0, d.code + ": " + d.message);
+    }
+}
+
+// Phase 4.7C (PHASE_4_7_SPEC section C3): structured {file, line, fn, pc} on every printed / --json diagnostic of verify_ir,
+// JOT-CERT/6, JOT-ARM64-CERT/2, JOT-PTX-CERT/1 and JOT-HYBRID/8. Rendering only: the findings, verdicts and digests are
+// those of the verifiers. While a DiagAttribution is alive, the unit it names supplies the source lines.
+struct DiagAttrCtx {
+    const UnitIR* ir = nullptr;
+    std::filesystem::path entry;
+    const CompiledKernel* kernel = nullptr;  // x86-64: a finding at a pc takes the source line of the provenance entry there
+    const std::vector<FunctionSpan>* spans = nullptr;  //   and the @fn whose span holds it
+};
+DiagAttrCtx g_diag_ctx;
+struct DiagAttribution {
+    DiagAttrCtx prev;
+    DiagAttribution(const UnitIR& ir, const std::filesystem::path& entry, const CompiledKernel* kernel = nullptr,
+                    const std::vector<FunctionSpan>* spans = nullptr)
+        : prev(g_diag_ctx) {
+        g_diag_ctx = DiagAttrCtx{&ir, entry, kernel, spans};
+    }
+    ~DiagAttribution() { g_diag_ctx = prev; }
+    DiagAttribution(const DiagAttribution&) = delete;
+    DiagAttribution& operator=(const DiagAttribution&) = delete;
+};
+// "pc=0x01a4" (or "@0x01a4" / "offset 0x01a4") in a where / message text
+int64_t diag_pc_of(std::string_view t) {
+    for (std::string_view key : {std::string_view("pc=0x"), std::string_view("pc 0x"), std::string_view("@0x")}) {
+        const size_t q = t.find(key);
+        if (q == std::string_view::npos) continue;
+        size_t e = q + key.size();
+        int64_t v = 0;
+        size_t digits = 0;
+        for (; e < t.size() && digits < 12 && std::isxdigit(static_cast<unsigned char>(t[e])); ++e, ++digits) {
+            const char c = char(std::tolower(static_cast<unsigned char>(t[e])));
+            v = v * 16 + (c <= '9' ? c - '0' : c - 'a' + 10);
+        }
+        if (digits != 0) return v;
+    }
+    return -1;
+}
+Diagnostic attributed(const Diagnostic& d) {
+    Diagnostic x = d;
+    if (x.pc < 0) x.pc = diag_pc_of(x.where);
+    if (x.pc < 0) x.pc = diag_pc_of(x.message);
+    if (x.fn.empty() && x.where.starts_with("@fn ")) {
+        const std::string_view w = std::string_view(x.where).substr(4);
+        x.fn = std::string(w.substr(0, w.find_first_of(" :(")));
+    }
+    if (const auto* sp = g_diag_ctx.spans; sp != nullptr && x.fn.empty() && x.pc >= 0) {
+        for (size_t i = 1; i < sp->size(); ++i) {  // span 0 is the entry
+            const FunctionSpan& f = (*sp)[i];
+            if (uint64_t(x.pc) >= f.offset && uint64_t(x.pc) - f.offset < f.size && f.name != kCapGateSpanName) x.fn = f.name;
+        }
+    }
+    if (const CompiledKernel* k = g_diag_ctx.kernel; k != nullptr && x.line == 0 && x.pc >= 0) {
+        // the instruction at (or the last one before) the pc; glue without a statement of its own (frame, epilogue, branch
+        // targets) takes the last source line stamped before it
+        const ProvenanceEntry* best = nullptr;
+        for (const ProvenanceEntry& e : k->provenance) {
+            if (e.pc_offset > size_t(x.pc)) break;
+            if (e.src_line != 0 || best == nullptr || best->src_line == 0) best = &e;
+        }
+        if (best != nullptr && best->src_line != 0) {
+            x.line = best->src_line;
+            x.file = best->src_file_id < k->src_files.size() ? k->src_files[best->src_file_id] : std::string();
+        }
+    }
+    if (g_diag_ctx.ir != nullptr && x.line == 0) {
+        const DiagLocation at = locate_diagnostic(*g_diag_ctx.ir, d);
+        if (at.line != 0) {
+            x.line = uint32_t(at.line);
+            x.file = at.file;
+            if (x.fn.empty()) x.fn = at.fn;
+        }
+    }
+    if (x.line != 0 && x.file.empty()) x.file = g_diag_ctx.entry.empty() ? std::string("<unit>") : g_diag_ctx.entry.string();
+    return x;
+}
+std::string diag_location_text(const Diagnostic& x) {
+    std::string s;
+    if (x.line != 0) s += std::format("{}:{}", x.file, x.line);
+    if (!x.fn.empty()) s += std::format("{}@fn {}", s.empty() ? "" : " in ", x.fn);
+    if (x.pc >= 0) s += std::format("{}pc=0x{:04x}", s.empty() ? "" : " ", x.pc);
+    return s;
 }
 
 // A compiler error: the statement its text quotes ('operand', 'callee', ...), with the caret under that token.
@@ -1047,7 +1175,11 @@ std::expected<Pipeline, std::string> finish_pipeline(Pipeline P, const std::file
 }
 
 void print_diagnostics(const std::vector<Diagnostic>& d) {
-    for (const auto& x : d) jot_io::println("    ! {:<26} {:<14} {}", x.code, x.where, x.message);
+    for (const auto& x0 : d) {
+        const Diagnostic x = attributed(x0);
+        jot_io::println("    ! {:<26} {:<14} {}", x.code, x.where, x.message);
+        if (const std::string at = diag_location_text(x); !at.empty()) jot_io::println("      at {}", at);  // Phase 4.7C
+    }
 }
 
 void print_certificate(const Pipeline& P) {
@@ -1135,7 +1267,18 @@ struct JArr {
 
 std::string diagnostics_json(const std::vector<Diagnostic>& d) {
     JArr a;
-    for (const auto& x : d) a.add(JObj().add("code", jstr(x.code)).add("where", jstr(x.where)).add("message", jstr(x.message)).str());
+    for (const auto& x0 : d) {
+        const Diagnostic x = attributed(x0);  // Phase 4.7C: structured {file, line, fn, pc} (null when unknown)
+        a.add(JObj()
+                  .add("code", jstr(x.code))
+                  .add("where", jstr(x.where))
+                  .add("message", jstr(x.message))
+                  .add("file", x.line != 0 ? jstr(x.file) : std::string("null"))
+                  .add("line", x.line != 0 ? jnum(uint64_t(x.line)) : std::string("null"))
+                  .add("fn", x.fn.empty() ? std::string("null") : jstr(x.fn))
+                  .add("pc", x.pc >= 0 ? jnum(uint64_t(x.pc)) : std::string("null"))
+                  .str());
+    }
     return a.str();
 }
 
@@ -1380,6 +1523,7 @@ int cmd_verify_ptx(const std::filesystem::path& path, bool json, bool explicit_a
     if (!json) jot_io::println("jot verify {}  --arch ptx{}", path.string(), explicit_arch ? "" : "  (GPU-native unit: gpu.block in @topology)");
     auto F = ptx_front_end(path);
     if (!F) return reject(F.error());
+    const DiagAttribution attr(F->ir, path);  // Phase 4.7C
     if (!json) {
         for (const auto& st : F->steps) jot_io::println("  {}", st);
     }
@@ -1442,6 +1586,7 @@ int cmd_verify_ptx(const std::filesystem::path& path, bool json, bool explicit_a
                                   .add("compile_us", jnum(compile_us))
                                   .add("emulator", runs.str())
                                   .add("emulator_deterministic", jbool(deterministic))
+                                  .add("diagnostics", diagnostics_json(c.diagnostics))  // Phase 4.7C: + {file, line, fn, pc}
                                   .add("verdict", jstr(ok ? "VERIFIED" : "REJECTED"))
                                   .str());
         return ok ? 0 : 2;
@@ -1466,6 +1611,7 @@ int cmd_verify_ptx(const std::filesystem::path& path, bool json, bool explicit_a
         if (r.error.empty() && !r.emu.ok) jot_io::println("                {}", r.emu.message);
     }
     jot_io::println("  [emulator]    deterministic re-run: {}", deterministic ? "bit-identical" : "DIFFERS");
+    if (!c.diagnostics.empty()) print_diagnostics(c.diagnostics);  // Phase 4.7C
     jot_io::println("");
     jot_io::println("{}", ptx_cert_line(c));
     jot_io::println("");
@@ -1484,17 +1630,19 @@ int cmd_verify_arm64(const std::filesystem::path& path, bool json) {
     };
     auto reject = [&](const std::string& why, const std::vector<Diagnostic>& diags = {}) {
         if (json) {
-            JArr ds;
-            for (const Diagnostic& d : diags) ds.add(JObj().add("code", jstr(d.code)).add("where", jstr(d.where)).add("message", jstr(d.message)).str());
             jot_io::println("{}", JObj()
                                       .add("schema", jstr("jot.verify.arm64/1"))
                                       .add("file", jstr(path.string()))
                                       .add("verdict", jstr("REJECTED"))
                                       .add("error", jstr(why))
-                                      .add("diagnostics", ds.str())
+                                      .add("diagnostics", diagnostics_json(diags))  // Phase 4.7C: + {file, line, fn, pc}
                                       .str());
         } else {
-            for (const Diagnostic& d : diags) jot_io::println("  [diag]        {} {}: {}", d.code, d.where, d.message);
+            for (const Diagnostic& d0 : diags) {
+                const Diagnostic d = attributed(d0);
+                jot_io::println("  [diag]        {} {}: {}", d.code, d.where, d.message);
+                if (const std::string at = diag_location_text(d); !at.empty()) jot_io::println("                at {}", at);
+            }
             jot_io::println("  REJECTED: {}", why);
             jot_io::println("");
             jot_io::println("RESULT: REJECTED  ({})", path.string());
@@ -1508,6 +1656,7 @@ int cmd_verify_arm64(const std::filesystem::path& path, bool json) {
         return reject(std::format("parse error: {}", ir.error().str()));
     }
     if (is_gpu_native_unit(*ir)) return reject("a gpu.block(...) unit has no CPU lowering: verify it with --arch ptx");
+    const DiagAttribution attr(*ir, path);  // Phase 4.7C
     const IrCheckResult irc = verify_ir(*ir);
     if (!irc.ok) note_ir_diagnostics(*ir, irc.diagnostics, path);
     if (!irc.ok) return reject("verify_ir rejected the IR: " + first_diag(irc.diagnostics), irc.diagnostics);
@@ -1580,6 +1729,7 @@ int cmd_verify(const std::filesystem::path& path, bool json, const CacheOptions&
             return 2;
         }
         const HybridRun H = run_hybrid(*P, copt);
+        const DiagAttribution attr(P->ir, path, &P->kernel, &P->fn_spans);  // Phase 4.7C
         jot_io::println("{}", pipeline_json(*P, &H));
         return P->ok() && H.rep.verified ? 0 : 2;
     }
@@ -1589,6 +1739,7 @@ int cmd_verify(const std::filesystem::path& path, bool json, const CacheOptions&
         jot_io::println("  REJECTED: {}", P.error());
         return 2;
     }
+    const DiagAttribution attr(P->ir, path, &P->kernel, &P->fn_spans);  // Phase 4.7C
     for (const auto& s : P->steps) jot_io::println("  {}", s);
     if (!P->kernel.regime_plan.empty()) jot_io::println("  [regime]      {}", P->kernel.regime_plan);
     for (const auto& l : P->kernel.loops) {
@@ -1892,6 +2043,7 @@ int cmd_verify_only(const std::filesystem::path& path, const std::string& want, 
     }
     auto P = run_pipeline(path, &T.name);
     if (!P) return reject(P.error());
+    const DiagAttribution attr(P->ir, path, &P->kernel, &P->fn_spans);  // Phase 4.7C
     const std::vector<std::string> fns = only::fn_names(P->ir);
     const std::string unit = P->kernel.unit_name;
     if (T.span != 0) {  // its span in the compiled module
@@ -2011,11 +2163,15 @@ void print_usage(FILE* f) {
     jot_io::println(f, "           canonical text of one .jots file on stdout (@import directives are kept, not expanded)");
     jot_io::println(f, "       jot view <file.jots> [--markdown | --json] [--arch x86_64|arm64|both] [--format text|md|json] [--no-hybrid] [--no-emu]");
     jot_io::println(f, "           Human-View Projector: badges, decompiled C++23, live ranges, port model, provenance, x86-64 vs ARM64 NEON");
+    jot_io::println(f, "       jot view <file.jots> --explain [--json]");
+    jot_io::println(f, "           Phase 4.7C: proof justification per obligation (tier proofs + Tier 2 access witnesses), WCET per-loop / callee");
+    jot_io::println(f, "           breakdown (req proof.wcet_cycles), inliner expand / skip decision log with reasons");
     jot_io::println(f, "       jot run <file.jots> [--sandbox <dir>] [--timeout-ms <N>] [--allow <csv>] [--file <relpath>] [--arg <val>...] [--set NAME=VALUE...] [--json]");
     jot_io::println(f, "               [--stdin-file <path>] [--env K=V...] [--env-pass NAME...] [--max-io-mb <MB>] [--max-io-ops <N>] [--max-alloc-mb <MB>]");
     jot_io::println(f, "               [--max-parallel-threads <1..32>] [--ffi SLOT=add_u64|fnv1a64|fill_u8...]   (Phase 4.4 host policy; 0 = unlimited)");
+    jot_io::println(f, "               [--record <trace.jotlog>]   |   jot run --replay <trace.jotlog> [<file.jots>]   (Phase 4.7C JOT-TRACE/1 deterministic replay)");
     jot_io::println(f, "           verify + W^X load + execute under the host CapPolicy sandbox and a SupervisoryWatchdog");
-    jot_io::println(f, "       jot build <file.jots> --format <coff|dll|elf-obj|elf-so|pe-exe|elf-exe> [--arch x86_64|arm64] -o <out> [--emit-c-header <h>] [--emit-rs <rs>] [--json]");
+    jot_io::println(f, "       jot build <file.jots> --format <coff|dll|elf-obj|elf-so|pe-exe|elf-exe> [--arch x86_64|arm64] -o <out> [--emit-c-header <h>] [--emit-rs <rs>] [--emit-map] [--json]");
     jot_io::println(f, "               pe-exe / elf-exe: [--max-io-mb <MB> (256)] [--max-io-ops <N> (16777216)] [--max-alloc-mb <MB> (512)]   (0 = unlimited)");
     jot_io::println(f, "               [--sandbox <root>] [--net-loopback-only] [--env-allow <A,B,..>] [--max-parallel-threads <1..32>]   built into the program");
     jot_io::println(f, "           standalone AOT artifact of a verified pure unit (zero external assembler / linker) + C23 / Rust FFI bindings;");
@@ -2067,6 +2223,140 @@ int cmd_fmt(const std::filesystem::path& path, bool json) {
     return ok ? 0 : fail("write error");
 }
 
+// Phase 4.7C (PHASE_4_7_SPEC section C5): `jot view <unit> --explain [--json]` -- why every check passed (each tier's
+// discharged obligations and the Tier 2 witness of every region access), the WCET per-loop / callee breakdown of the
+// certificate, and the inliner's expand / skip decision log. Explanation only: the verdicts are those of the projection.
+std::string render_explain(const ProjectionReport& r, const std::vector<inl::Decision>& decisions, bool json) {
+    if (json) {
+        JArr arches;
+        for (const ArchView& v : r.arches) {
+            if (!v.available) continue;
+            JArr tiers, wit, wcet;
+            for (const auto& [name, proofs] : v.hybrid_proofs) {
+                JArr ps;
+                for (const std::string& p : proofs) ps.add(jstr(p));
+                tiers.add(JObj().add("name", jstr(name)).add("proofs", ps.str()).str());
+            }
+            for (const ExplainWitness& w : v.witnesses) {
+                wit.add(JObj()
+                            .add("fn", w.fn.empty() ? std::string("null") : jstr(w.fn))
+                            .add("line", w.line ? jnum(uint64_t(w.line)) : std::string("null"))
+                            .add("access", jstr(w.head))
+                            .add("region", jstr(w.region))
+                            .add("index", jstr(w.index))
+                            .add("store", jbool(w.store))
+                            .add("proven", jbool(w.proven))
+                            .add("witness", jstr(w.kind))
+                            .str());
+            }
+            for (const auto& b : v.wcet_breakdown) {
+                JArr loops, calls;
+                for (const auto& l : b.loops) {
+                    loops.add(JObj()
+                                  .add("loop_pc", jnum(uint64_t(l.loop_pc)))
+                                  .add("trip_bound", jnum(l.trip_bound))
+                                  .add("body_cycles", jnum(l.body_cycles))
+                                  .add("total_cycles", jnum(l.total_cycles))
+                                  .str());
+                }
+                for (const auto& c : b.callee_breakdown) {
+                    calls.add(JObj().add("pc", jnum(uint64_t(c.pc))).add("callee", jstr(c.callee)).add("cycles", jnum(c.cycles)).str());
+                }
+                wcet.add(JObj().add("fn", jstr(b.fn)).add("cycles", jnum(b.cycles)).add("loops", loops.str()).add("callee_breakdown", calls.str()).str());
+            }
+            arches.add(JObj()
+                           .add("arch", jstr(v.arch))
+                           .add("tcb_verified", jbool(v.tcb_verified))
+                           .add("cert_digest", jstr(v.cert_digest))
+                           .add("tcb_diagnostics", diagnostics_json(v.tcb_diagnostics))
+                           .add("hybrid_verdict", jstr(v.hybrid_verdict))
+                           .add("tiers", tiers.str())
+                           .add("witnesses", wit.str())
+                           .add("wcet", wcet.str())
+                           .str());
+        }
+        JArr inl;
+        for (const inl::Decision& d : decisions) {
+            inl.add(JObj()
+                        .add("caller", jstr(d.caller))
+                        .add("callee", jstr(d.callee))
+                        .add("call_line", d.call_line ? jnum(uint64_t(d.call_line)) : std::string("null"))
+                        .add("inlined", jbool(d.inlined))
+                        .add("skip_reason", d.inlined ? std::string("null") : jstr(d.skip_reason))
+                        .str());
+        }
+        return JObj()
+                   .add("schema", jstr("jot.explain/1"))
+                   .add("unit", jstr(r.unit))
+                   .add("merkle_root", jstr(r.merkle_root))
+                   .add("ir_verdict", jstr(r.ir_verdict))
+                   .add("ir_diagnostics", diagnostics_json(r.ir_diagnostics))
+                   .add("wcet_budget_cycles", r.rt.budget ? jnum(r.rt.budget) : std::string("null"))
+                   .add("arches", arches.str())
+                   .add("inliner", inl.str())
+                   .str() +
+               "\n";
+    }
+    std::string o;
+    auto line = [&](const std::string& t) { o += t + "\n"; };
+    line(std::format("jot view --explain  unit '{}'  (IR merkle root {})", r.unit, r.merkle_root));
+    line("");
+    line("1. Proof justification (why every check passed)");
+    line(std::format("  verify_ir           {}", r.ir_verdict));
+    for (const Diagnostic& d : r.ir_diagnostics) line(std::format("    ! {} {}: {}", d.code, d.where, d.message));
+    for (const ArchView& v : r.arches) {
+        if (!v.available) {
+            line(std::format("  [{}] unavailable: {}", v.arch, v.unavailable_reason));
+            continue;
+        }
+        line(std::format("  [{}] Minimal TCB {}  cert_digest {}", v.arch, v.tcb_verified ? "VERIFIED" : "REJECTED", v.cert_digest));
+        for (const Diagnostic& d0 : v.tcb_diagnostics) {
+            const Diagnostic d = attributed(d0);
+            line(std::format("    ! {} {}: {}{}", d.code, d.where, d.message, diag_location_text(d).empty() ? "" : "  at " + diag_location_text(d)));
+        }
+        line(std::format("  [{}] 3-Tier Hybrid {}", v.arch, v.hybrid_verdict));
+        for (const auto& [name, proofs] : v.hybrid_proofs) {
+            line(std::format("    {} ({} discharged obligation(s))", name, proofs.size()));
+            for (const std::string& p : proofs) line("      - " + p);
+        }
+        if (!v.witnesses.empty()) {
+            line(std::format("    tier2 access witnesses ({}):", v.witnesses.size()));
+            line(std::format("      {:<16} {:>5}  {:<17} {:<6} {:<34} {}", "fn", "line", "witness", "proven", "access", "region[index]"));
+            for (const ExplainWitness& w : v.witnesses) {
+                std::string head = w.head;
+                if (head.size() > 34) head = head.substr(0, 31) + "...";
+                line(std::format("      {:<16} {:>5}  {:<17} {:<6} {:<34} {}[{}]{}", w.fn.empty() ? "@wave" : w.fn, w.line ? std::to_string(w.line) : "-", w.kind,
+                                 w.proven ? "yes" : "no", head, w.region, w.index, w.store ? " (store)" : ""));
+            }
+        }
+    }
+    line("");
+    line("2. WCET critical path");
+    bool any = false;
+    for (const ArchView& v : r.arches) {
+        for (const auto& b : v.wcet_breakdown) {
+            any = true;
+            line(std::format("  [{}] {}: {} cycles{}", v.arch, b.fn, b.cycles,
+                             r.rt.budget ? std::format(" (budget {} for the entry)", r.rt.budget) : std::string()));
+            for (const auto& l : b.loops) {
+                line(std::format("    loop @pc=0x{:04x}: trip_bound {} x body {} cycles = {} cycles", l.loop_pc, l.trip_bound, l.body_cycles, l.total_cycles));
+            }
+            for (const auto& c : b.callee_breakdown) {
+                line(std::format("    call @pc=0x{:04x} -> {}: {} cycles", c.pc, c.callee.empty() ? "?" : c.callee, c.cycles));
+            }
+        }
+    }
+    if (!any) line(r.rt.budget ? "  (no WCET breakdown: the certificate derived no bound)" : "  (no req proof.wcet_cycles(N) declared: not analysed)");
+    line("");
+    line("3. Inliner decisions (call.direct sites)");
+    if (decisions.empty()) line("  (no call.direct sites)");
+    for (const inl::Decision& d : decisions) {
+        line(std::format("  {:<20} -> {:<20} line {:>5}  {}{}", d.caller, d.callee, d.call_line ? std::to_string(d.call_line) : "-",
+                         d.inlined ? "INLINED" : "SKIPPED", d.inlined ? std::string() : ": " + d.skip_reason));
+    }
+    return o;
+}
+
 // args[0] == "view". `--json` (already stripped by main) selects --format json unless --format is given.
 int cmd_view(const std::vector<std::string>& args, bool json) {
     ProjectOptions opt;
@@ -2074,9 +2364,12 @@ int cmd_view(const std::vector<std::string>& args, bool json) {
     std::string file;
     bool bad = false;
     bool ptx_arch = false, arch_given = false;  // Phase 4.2: --arch ptx (default for GPU-native units)
+    bool explain = false;                        // Phase 4.7C
     for (size_t i = 1; i < args.size() && !bad; ++i) {
         const std::string& a = args[i];
-        if (a == "--arch" || a == "--format") {
+        if (a == "--explain") {
+            explain = true;
+        } else if (a == "--arch" || a == "--format") {
             if (i + 1 >= args.size()) {
                 bad = true;
                 break;
@@ -2121,6 +2414,7 @@ int cmd_view(const std::vector<std::string>& args, bool json) {
         note_parse_error(ir.error(), file);
         return fail(std::format("parse error: {}", ir.error().str()));
     }
+    if (explain && (ptx_arch || is_gpu_native_unit(*ir))) return fail("--explain covers the x86-64 / ARM64 views (use `jot verify --arch ptx` for PTX)");
     if (ptx_arch || (!arch_given && is_gpu_native_unit(*ir))) {
         PtxProjectOptions popt;
         popt.run_emulator = opt.run_emulator;
@@ -2132,7 +2426,8 @@ int cmd_view(const std::vector<std::string>& args, bool json) {
     }
     auto rep = project_unit(*ir, opt);
     if (!rep) return fail(rep.error());
-    const std::string out = render_projection(*rep, fmt);
+    const DiagAttribution attr(*ir, file);  // Phase 4.7C
+    const std::string out = explain ? render_explain(*rep, inline_decisions(*ir), fmt == ProjectFormat::Json) : render_projection(*rep, fmt);
     std::fwrite(out.data(), 1, out.size(), stdout);
     if (out.empty() || out.back() != '\n') std::fputc('\n', stdout);
     // The rendered audit view is always printed; the exit status reflects the verdicts it shows:
@@ -3137,6 +3432,7 @@ int cmd_build_ptx(const std::string& file, const std::string& out, const std::st
 int cmd_build(const std::vector<std::string>& args, bool json, const CacheOptions& copt) {
     std::string file, out, c_header, rs, fmt_s, arch_s, sm_s;
     bool fmt_given = false, arch_given = false, out_given = false, h_given = false, rs_given = false, sm_given = false;
+    bool emit_map = false;  // Phase 4.7C: --emit-map writes the <out>.jotmap sidecar
     std::string bad;
     // Phase 4.4: standalone executable quotas (0: unlimited)
     std::optional<uint64_t> max_io_mb, max_io_ops, max_alloc_mb;
@@ -3144,6 +3440,11 @@ int cmd_build(const std::vector<std::string>& args, bool json, const CacheOption
     aot::exe::ExePolicy policy;
     for (size_t i = 1; i < args.size() && bad.empty(); ++i) {
         const std::string& a = args[i];
+        if (a == "--emit-map") {
+            if (emit_map) bad = std::format("{} given twice", a);
+            emit_map = true;
+            continue;
+        }
         if (a == "--net-loopback-only") {
             if (policy.net_loopback_only) bad = std::format("{} given twice", a);
             policy.net_loopback_only = true;
@@ -3384,6 +3685,18 @@ int cmd_build(const std::vector<std::string>& args, bool json, const CacheOption
         if (!r) return fail(r.error());
         files.emplace_back(rs, std::move(*r));
     }
+    std::string map_path;  // Phase 4.7C: the non-executable PC-to-line sidecar (never inside the PE / ELF image)
+    size_t map_rows = 0;
+    if (emit_map) {
+        if (!P) return fail("--emit-map: the .jotmap table is built from the x86-64 provenance map (--arch x86_64)");
+        std::vector<FunctionSpan> spans = P->fn_spans;
+        if (spans.empty()) spans.push_back(FunctionSpan{P->kernel.unit_name, 0, uint32_t(P->kernel.code.size())});
+        const aot::JotMap m = aot::jotmap_from(P->kernel.unit_name, P->cert.sha256_code, P->kernel.provenance, P->kernel.src_files, spans);
+        const std::vector<uint8_t> img = aot::encode_jotmap(m);
+        map_path = out + ".jotmap";
+        map_rows = m.rows.size();
+        files.emplace_back(map_path, std::string(img.begin(), img.end()));
+    }
     if (auto w = write_files_atomically(files, aot::is_exe(*fmt)); !w) return fail(w.error());
 
     const std::string cert_digest = to_hex(in.cert_digest), ir_root = to_hex(in.ir_root), granted = cap_mask_text(in.contract.granted_caps);
@@ -3413,6 +3726,7 @@ int cmd_build(const std::vector<std::string>& args, bool json, const CacheOption
                                   .add("code_bytes", jnum(uint64_t(in.code.size())))
                                   .add("c_header", h_given ? jstr(c_header) : std::string("null"))
                                   .add("rust_ffi", rs_given ? jstr(rs) : std::string("null"))
+                                  .add("jotmap", emit_map ? jstr(map_path) : std::string("null"))
                                   .add("result", jstr("BUILT"))
                                   .str());
         return 0;
@@ -3428,7 +3742,8 @@ int cmd_build(const std::vector<std::string>& args, bool json, const CacheOption
     jot_io::println("  [cert]      {}  cert_digest = {}", in.cert_schema, cert_digest);
     jot_io::println("  [ir_root]   {}", ir_root);
     if (h_given) jot_io::println("  [c_header]  {}  ({} B, C23 / C++23)", c_header, files[1].second.size());
-    if (rs_given) jot_io::println("  [rust_ffi]  {}  ({} B, unsafe extern \"C\")", rs, files.back().second.size());
+    if (rs_given) jot_io::println("  [rust_ffi]  {}  ({} B, unsafe extern \"C\")", rs, files[h_given ? 2 : 1].second.size());
+    if (emit_map) jot_io::println("  [jotmap]    {}  ({} B, {} rows, JOT-MAP/1 sidecar: non-executable, outside the image)", map_path, files.back().second.size(), map_rows);
     jot_io::println("");
     jot_io::println("RESULT: BUILT  {} ({})", out, bin->symbol_name);
     return 0;
@@ -3466,7 +3781,159 @@ inline std::optional<FfiSlot> builtin(std::string_view name) {
 }
 }  // namespace run_ffi
 
-int cmd_run(const std::vector<std::string>& args, bool json, const CacheOptions& copt) {
+// ---- Phase 4.7C (PHASE_4_7_SPEC section C6): fault PC attribution for `jot run` -------------------------------------------
+// While the verified unit runs, a vectored exception handler (Windows) / SA_SIGINFO handler (Linux) names the source of any
+// unexpected fault whose RIP lies inside the unit's code: `<unit>:<fn> (<file>:<line>)` from the .jotmap table of its
+// provenance. It only reports -- the fault then takes its previous course (the handler continues the search / restores the
+// previous disposition) -- and it touches nothing the verifiers bound. The message is formatted before the call; the
+// handler only looks it up and writes it (no allocation).
+namespace run_fault {
+struct Span {
+    uint32_t from = 0, to = 0;  // [from, to) code offsets
+    std::string text;           // "jot run: fault in verified code at <unit>:<fn> (<file>:<line>) pc=0x....\n"
+};
+inline std::vector<Span> g_spans;
+inline uintptr_t g_base = 0;
+inline size_t g_size = 0;
+inline std::atomic<bool> g_armed{false};
+inline void report(uintptr_t rip) noexcept {
+    if (!g_armed.load(std::memory_order_acquire) || rip < g_base || rip - g_base >= g_size) return;
+    const uint32_t off = uint32_t(rip - g_base);
+    for (const Span& s : g_spans) {
+        if (off < s.from || off >= s.to) continue;
+#ifdef _WIN32
+        DWORD w = 0;
+        WriteFile(GetStdHandle(STD_ERROR_HANDLE), s.text.data(), DWORD(s.text.size()), &w, nullptr);
+#else
+        const ssize_t w = ::write(2, s.text.data(), s.text.size());
+        (void)w;
+#endif
+        return;
+    }
+}
+#ifdef _WIN32
+inline LONG CALLBACK veh(EXCEPTION_POINTERS* e) {
+    switch (e->ExceptionRecord->ExceptionCode) {
+        case EXCEPTION_ACCESS_VIOLATION:
+        case EXCEPTION_ILLEGAL_INSTRUCTION:
+        case EXCEPTION_PRIV_INSTRUCTION:
+        case EXCEPTION_INT_DIVIDE_BY_ZERO:
+        case EXCEPTION_INT_OVERFLOW:
+        case EXCEPTION_STACK_OVERFLOW:
+        case EXCEPTION_DATATYPE_MISALIGNMENT:
+        case EXCEPTION_IN_PAGE_ERROR: report(uintptr_t(e->ContextRecord->Rip)); break;
+        default: break;
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+#elif defined(__x86_64__)
+inline constexpr int kSignals[] = {SIGSEGV, SIGBUS, SIGILL, SIGFPE};
+inline struct sigaction g_old[4];
+inline void on_signal(int sig, siginfo_t*, void* uc) {
+    report(uintptr_t(static_cast<ucontext_t*>(uc)->uc_mcontext.gregs[REG_RIP]));
+    for (size_t i = 0; i < 4; ++i) {
+        if (kSignals[i] == sig) sigaction(sig, &g_old[i], nullptr);  // the re-executed instruction faults under the old disposition
+    }
+}
+#endif
+// Armed for the lifetime of the object: the code at [base, base + size) is described by `m`.
+class Guard {
+public:
+    Guard(const void* base, size_t size, const aot::JotMap& m) {
+        g_spans.clear();
+        for (size_t i = 0; i < m.rows.size(); ++i) {
+            const uint32_t to = i + 1 < m.rows.size() ? m.rows[i + 1].pc : uint32_t(size);
+            const std::string where = m.describe(m.rows[i].pc);
+            if (where.empty()) continue;
+            g_spans.push_back(Span{m.rows[i].pc, to, std::format("jot run: fault in verified code at {} pc=0x{:04x}\n", where, m.rows[i].pc)});
+        }
+        if (g_spans.empty()) g_spans.push_back(Span{0, uint32_t(size), std::format("jot run: fault in verified code at {}\n", m.unit)});
+        g_base = uintptr_t(base);
+        g_size = size;
+#ifdef _WIN32
+        h_ = AddVectoredExceptionHandler(1, veh);
+#elif defined(__x86_64__)
+        struct sigaction sa {};
+        sa.sa_sigaction = on_signal;
+        sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
+        sigemptyset(&sa.sa_mask);
+        alt_.resize(64 * 1024);
+        stack_t st{};
+        st.ss_sp = alt_.data();
+        st.ss_size = alt_.size();
+        alt_ok_ = sigaltstack(&st, &old_alt_) == 0;
+        for (size_t i = 0; i < 4; ++i) sigaction(kSignals[i], &sa, &g_old[i]);
+#endif
+        g_armed.store(true, std::memory_order_release);
+    }
+    ~Guard() {
+        g_armed.store(false, std::memory_order_release);
+#ifdef _WIN32
+        if (h_ != nullptr) RemoveVectoredExceptionHandler(h_);
+#elif defined(__x86_64__)
+        for (size_t i = 0; i < 4; ++i) sigaction(kSignals[i], &g_old[i], nullptr);
+        if (alt_ok_) sigaltstack(&old_alt_, nullptr);
+#endif
+    }
+    Guard(const Guard&) = delete;
+    Guard& operator=(const Guard&) = delete;
+
+private:
+#ifdef _WIN32
+    PVOID h_ = nullptr;
+#elif defined(__x86_64__)
+    std::vector<char> alt_;
+    stack_t old_alt_{};
+    bool alt_ok_ = false;
+#endif
+};
+}  // namespace run_fault
+
+int cmd_run(const std::vector<std::string>& args_in, bool json, const CacheOptions& copt) {
+    // Phase 4.7C (PHASE_4_7_SPEC section C6): --record <trace.jotlog> writes a JOT-TRACE/1 log of every capability call;
+    // --replay <trace.jotlog> [<file.jots>] re-runs the recorded command line with no operating-system side effect, every gate
+    // call answered from the log, and checks that the run ends bit-identically.
+    std::string record_path, replay_path;
+    std::vector<std::string> args;
+    for (size_t i = 0; i < args_in.size(); ++i) {
+        if ((args_in[i] == "--record" || args_in[i] == "--replay") && i > 0) {
+            if (i + 1 >= args_in.size() || !record_path.empty() || !replay_path.empty()) {
+                jot_io::println(stderr, "jot run: {} needs a log path (and --record / --replay exclude each other)", args_in[i]);
+                return 1;
+            }
+            std::string& dst = args_in[i] == "--record" ? record_path : replay_path;
+            dst = args_in[i + 1];
+            ++i;
+            continue;
+        }
+        args.push_back(args_in[i]);
+    }
+    std::optional<CapTrace> trace;
+    if (!replay_path.empty()) {
+        std::ifstream lf(replay_path, std::ios::binary);
+        if (!lf) {
+            jot_io::println(stderr, "jot run: --replay: cannot read '{}'", replay_path);
+            return 1;
+        }
+        const std::string img((std::istreambuf_iterator<char>(lf)), std::istreambuf_iterator<char>());
+        auto t = cap_trace_parse(img);
+        if (!t || t->cli_args.empty()) {
+            jot_io::println(stderr, "jot run: --replay '{}': {}", replay_path, t ? std::string("no recorded command line") : t.error());
+            return 1;
+        }
+        if (args.size() > 2 || (args.size() == 2 && args[1].starts_with("--"))) {
+            jot_io::println(stderr, "jot run: --replay re-runs the recorded command line; only the unit path may be given");
+            return 1;
+        }
+        std::vector<std::string> again{args[0]};
+        again.insert(again.end(), t->cli_args.begin(), t->cli_args.end());
+        if (args.size() == 2) again[1] = args[1];  // the unit at another path (its merkle root must match)
+        args = std::move(again);
+        trace = std::move(*t);
+    } else if (!record_path.empty()) {
+        trace.emplace();
+    }
+    std::vector<std::string> recorded_rest;  // the command line after the unit path, as recorded
     std::string file, sandbox, relpath, allow_csv, stdin_file;
     bool allow_given = false, have_file = false;
     uint64_t timeout_ms = 0;
@@ -3491,6 +3958,8 @@ int cmd_run(const std::vector<std::string>& args, bool json, const CacheOptions&
                 jot_io::println(stderr, "jot run: {} needs a value", a);
                 return 1;
             }
+            recorded_rest.push_back(a);
+            recorded_rest.push_back(*v);
             if (a == "--sandbox") sandbox = *v;
             else if (a == "--stdin-file") stdin_file = *v;
             else if (a == "--env-pass") env_pass.push_back(*v);
@@ -3583,6 +4052,14 @@ int cmd_run(const std::vector<std::string>& args, bool json, const CacheOptions&
     // ---- 1..4: parse, verify IR, compile, certify (JOT-CERT/6) -----------------------------------------------------
     auto P = run_pipeline(file);
     if (!P) return fail_json(2, "pipeline", P.error());
+    if (trace && trace->replay && trace->merkle_root != P->merkle) {
+        return fail_json(2, "replay", std::format("the unit's IR merkle root {} is not the recorded {}", to_hex(P->merkle), to_hex(trace->merkle_root)));
+    }
+    if (trace && !trace->replay) {
+        trace->merkle_root = P->merkle;
+        trace->cli_args = {file};
+        trace->cli_args.insert(trace->cli_args.end(), recorded_rest.begin(), recorded_rest.end());
+    }
     if (!P->ok()) {
         std::string why;
         for (const auto& d : P->irc.diagnostics) why += std::format("{} {}: {}; ", d.code, d.where, d.message);
@@ -3744,7 +4221,8 @@ int cmd_run(const std::vector<std::string>& args, bool json, const CacheOptions&
     if (max_alloc_mb) pol.max_alloc_bytes = *max_alloc_mb ? (*max_alloc_mb << 20) : UINT64_MAX;
     if (max_threads) pol.max_parallel_threads = uint32_t(*max_threads);
     for (const auto& [slot, f] : ffis) pol.ffi_table[size_t(slot)] = f;
-    if (!stdin_file.empty()) {
+    if (trace) pol.trace = &*trace;  // Phase 4.7C
+    if (!stdin_file.empty() && !(trace && trace->replay)) {  // a replay answers cap.stdio_read from the log
         // Phase 4.4.5: a regular file of at most 64 MiB (no FIFO / device / directory that blocks or never ends), read
         // completely (a read error is reported, never a silently truncated stdin)
         constexpr uintmax_t kStdinFileMax = uintmax_t(64) << 20;
@@ -3764,7 +4242,7 @@ int cmd_run(const std::vector<std::string>& args, bool json, const CacheOptions&
         }
     }
     WatchdogConfig wc;
-    wc.deadline_ms = timeout_ms;
+    wc.deadline_ms = trace && trace->replay ? 0 : timeout_ms;  // a replay trips the watchdog where the recording did
     std::string argline;
     for (size_t i = 0; i < np; ++i) {
         const auto& p = c.params[i];
@@ -3777,8 +4255,14 @@ int cmd_run(const std::vector<std::string>& args, bool json, const CacheOptions&
                     sandbox.empty() ? std::string() : "  --sandbox " + sandbox, timeout_ms ? std::format("  --timeout-ms {}", timeout_ms) : std::string(),
                     cap_mask_text(c.granted_caps & *allowed)));
     out(std::format("  [args]      {}", argline));
-    // ---- 7: supervised execution ------------------------------------------------------------------------------------
+    // ---- 7: supervised execution (Phase 4.7C: under the fault-attribution guard) ------------------------------------
+    std::vector<FunctionSpan> fspans = P->fn_spans;
+    if (fspans.empty()) fspans.push_back(FunctionSpan{P->kernel.unit_name, 0, uint32_t(P->kernel.code.size())});
+    const aot::JotMap fmap = aot::jotmap_from(P->kernel.unit_name, P->cert.sha256_code, P->kernel.provenance, P->kernel.src_files, fspans);
+    std::optional<run_fault::Guard> fault_guard;
+    fault_guard.emplace(u->address(), u->size(), fmap);
     auto r = ffi_call_wave_supervised(*u, c, gargs, pol, wc);
+    fault_guard.reset();
     if (!r) return fail_json(5, "supervised call refused", r.error());
     const std::string& rt = c.ret_type;
     std::string result;
@@ -3790,7 +4274,42 @@ int cmd_run(const std::vector<std::string>& args, bool json, const CacheOptions&
     else result = std::format("{}", r->value.gpr_bits);
     const CapTelemetry& io = r->io;
     const WatchdogReport& w = r->watchdog;
-    const int code = !io.last_error.empty() ? 6 : w.tripped ? 7 : 0;
+    int code = !io.last_error.empty() ? 6 : w.tripped ? 7 : 0;
+    // ---- Phase 4.7C: write the JOT-TRACE/1 log, or check the replay against it --------------------------------------
+    std::string trace_note, replay_verdict;
+    if (trace && !trace->replay) {
+        if (w.tripped && trace->watchdog_seq == UINT64_MAX) {  // first seen after the last gate call
+            trace->watchdog_seq = trace->seq;
+            trace->watchdog_reason = uint8_t(w.reason);
+        }
+        trace->result_gpr = r->value.gpr_bits;
+        trace->result_xmm = r->value.xmm0_bits;
+        trace->stdout_sha = sha256(std::string_view(io.stdout_captured));
+        trace->stderr_sha = sha256(std::string_view(io.stderr_captured));
+        trace->watchdog_tripped = w.tripped;
+        trace->exit_code = uint8_t(code);
+        const std::string img = cap_trace_serialize(*trace);
+        std::ofstream lf(record_path, std::ios::binary | std::ios::trunc);
+        lf.write(img.data(), std::streamsize(img.size()));
+        lf.close();
+        if (!lf) return fail_json(1, "record", std::format("cannot write '{}'", record_path));
+        trace_note = std::format("{} capability call(s) -> {} ({} B, JOT-TRACE/1, sha256 {}..)", trace->entries.size(), record_path, img.size(),
+                                 to_hex(sha256(std::string_view(img))).substr(0, 16));
+    } else if (trace) {
+        std::string why = trace->divergence;
+        if (why.empty() && trace->pos != trace->entries.size()) {
+            why = std::format("the replay made {} of the {} recorded capability calls", trace->pos, trace->entries.size());
+        }
+        if (why.empty() && (r->value.gpr_bits != trace->result_gpr || r->value.xmm0_bits != trace->result_xmm)) why = "the result differs from the recording";
+        if (why.empty() && sha256(std::string_view(io.stdout_captured)) != trace->stdout_sha) why = "the captured stdout differs from the recording";
+        if (why.empty() && sha256(std::string_view(io.stderr_captured)) != trace->stderr_sha) why = "the captured stderr differs from the recording";
+        if (why.empty() && uint8_t(w.tripped) != trace->watchdog_tripped) why = "the watchdog verdict differs from the recording";
+        if (why.empty() && uint8_t(code) != trace->exit_code) why = "the exit code differs from the recording";
+        replay_verdict = why.empty() ? std::string("BIT-IDENTICAL") : "DIVERGED: " + why;
+        trace_note = std::format("{} of {} recorded capability call(s) replayed from {}, no host side effects: {}", trace->pos, trace->entries.size(),
+                                 replay_path, replay_verdict);
+        if (!why.empty()) code = 8;
+    }
     if (json) {
         JArr outs;
         for (size_t i = 0; i < np; ++i) {
@@ -3819,6 +4338,15 @@ int cmd_run(const std::vector<std::string>& args, bool json, const CacheOptions&
                                   .add("io_ops", jnum(io.io_ops))
                                   .add("io_bytes", jnum(io.io_bytes))
                                   .add("last_error", jstr(io.last_error))
+                                  .add("last_error_code", jnum(io.last_error_code))  // Phase 4.7C: cap.last_error() word
+                                  .add("last_error_kind", jstr(cap_err_kind_name(uint32_t(io.last_error_code >> 32))))
+                                  .add("trace", trace ? JObj()
+                                                            .add("mode", jstr(trace->replay ? "replay" : "record"))
+                                                            .add("path", jstr(trace->replay ? replay_path : record_path))
+                                                            .add("calls", jnum(uint64_t(trace->entries.size())))
+                                                            .add("verdict", trace->replay ? jstr(replay_verdict) : std::string("null"))
+                                                            .str()
+                                                      : std::string("null"))
                                   .add("watchdog", JObj()
                                                        .add("tripped", jbool(w.tripped))
                                                        .add("reason", jstr(watchdog_reason_name(w.reason)))
@@ -3845,10 +4373,15 @@ int cmd_run(const std::vector<std::string>& args, bool json, const CacheOptions&
         jot_io::println("  [stderr]    {} B captured", io.stderr_captured.size());
         jot_io::println("              text: \"{}\"", bytes_text(io.stderr_captured));
     }
-    jot_io::println("  [io]        io_ops={}  io_bytes={}  last_error={}", io.io_ops, io.io_bytes, io.last_error.empty() ? std::string("(none)") : io.last_error);
+    jot_io::println("  [io]        io_ops={}  io_bytes={}  last_error={}  last_error_code=0x{:016x} ({})", io.io_ops, io.io_bytes,
+                    io.last_error.empty() ? std::string("(none)") : io.last_error, io.last_error_code, cap_err_kind_name(uint32_t(io.last_error_code >> 32)));
+    if (!trace_note.empty()) jot_io::println("  [{}]    {}", trace->replay ? "replay" : "record", trace_note);
     jot_io::println("  [watchdog]  tripped={}  reason={}  elapsed={} us{}", w.tripped ? "yes" : "no", watchdog_reason_name(w.reason), w.elapsed_us,
                     timeout_ms ? std::format("  (deadline {} ms)", timeout_ms) : std::string("  (no deadline)"));
-    jot_io::println("RESULT: {}", code == 0 ? "OK" : code == 6 ? std::format("CAPABILITY FAILURE ({})", io.last_error) : std::string("WATCHDOG TRIPPED"));
+    jot_io::println("RESULT: {}", code == 0   ? std::string("OK")
+                                  : code == 6 ? std::format("CAPABILITY FAILURE ({})", io.last_error)
+                                  : code == 8 ? std::string("REPLAY DIVERGED")
+                                              : std::string("WATCHDOG TRIPPED"));
     return code;
 }
 
