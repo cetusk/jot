@@ -1,0 +1,122 @@
+@import "lib/bytes.jots"
+@import "lib/strconv.jots"
+@fn cli_cmp(A:region<u8,AN>, AN:u64, aoff:u64, B:region<u8,BN>, BN:u64, len:u64) -> u64 {
+  proof.stack_bound(256)
+  %q1:bool = cmp.le(aoff, AN)
+  %q2:u64 = isub(AN, aoff)
+  %q3:bool = cmp.le(len, %q2)
+  %q4:bool = cmp.le(len, BN)
+  %q5:bool = bit.and(%q3, %q4)
+  %fits:bool = bit.and(%q1, %q5)
+  %n:u64 = select.scalar(%fits, len, 0)
+  %q6:u64 = const.u64(0)
+  %q7:bool = const.bool(true)
+  wave.while iter(%i = %q6, %same = %q7) -> (%iE, %sameE) {
+    proof.terminates(max_steps = BN)
+    %q8:bool = cmp.lt(%i, %n)
+    %go:bool = bit.and(%q8, %same)
+    wave.cond(%go)
+    %ai:u64 = iadd(aoff, %i)
+    proof.bounds(%ai < AN)
+    proof.bounds(%i < BN)
+    %q9:u8 = load.scalar<u8>(A, %ai)
+    %q10:u8 = load.scalar<u8>(B, %i)
+    %e:bool = cmp.eq(%q9, %q10)
+    %q11:u64 = iadd(%i, 1)
+    wave.yield(%q11, %e)
+  }
+  %q12:bool = bit.and(%fits, %sameE)
+  %q13:u64 = select.scalar(%q12, 1, 0)
+  wave.return(%q13)
+}
+@fn cli_eq(Arg:region<u8,AN>, AN:u64, arg_len:u64, Lit:region<u8,LN>, LN:u64, lit_len:u64) -> u64 {
+  proof.stack_bound(512)
+  %q1:bool = cmp.eq(arg_len, lit_len)
+  %q2:bool = cmp.le(lit_len, LN)
+  %ok:bool = bit.and(%q1, %q2)
+  wave.if (%ok) -> (%r:u64) {
+    %e:u64 = call.direct(cli_cmp, Arg, AN, 0, Lit, LN, lit_len)
+    wave.yield(%e)
+  }
+  wave.else {
+    %q3:u64 = const.u64(0)
+    wave.yield(%q3)
+  }
+  wave.return(%r)
+}
+@fn cli_starts_with(Arg:region<u8,AN>, AN:u64, arg_len:u64, Prefix:region<u8,PN>, PN:u64, pre_len:u64) -> u64 {
+  proof.stack_bound(512)
+  %q1:bool = cmp.le(pre_len, arg_len)
+  %q2:bool = cmp.le(arg_len, AN)
+  %ok:bool = bit.and(%q1, %q2)
+  wave.if (%ok) -> (%r:u64) {
+    %e:u64 = call.direct(cli_cmp, Arg, AN, 0, Prefix, PN, pre_len)
+    wave.yield(%e)
+  }
+  wave.else {
+    %q3:u64 = const.u64(0)
+    wave.yield(%q3)
+  }
+  wave.return(%r)
+}
+@fn cli_is_flag(Arg:region<u8,AN>, AN:u64, arg_len:u64) -> u64 {
+  proof.stack_bound(256)
+  %q1:bool = cmp.ge(arg_len, 2)
+  %q2:bool = cmp.le(arg_len, AN)
+  %ok:bool = bit.and(%q1, %q2)
+  %c0:u64 = call.direct(strconv_peek, Arg, AN, 0)
+  %dash:bool = cmp.eq(%c0, 45)
+  %q3:bool = bit.and(%ok, %dash)
+  %q4:u64 = select.scalar(%q3, 1, 0)
+  wave.return(%q4)
+}
+@fn cli_find_eq(Arg:region<u8,AN>, AN:u64, arg_len:u64) -> u64 {
+  proof.stack_bound(256)
+  %p:u64 = call.direct(bytes_find_byte, Arg, AN, 61, 0)
+  %q1:bool = cmp.lt(%p, arg_len)
+  %q2:bool = cmp.le(arg_len, AN)
+  %in:bool = bit.and(%q1, %q2)
+  %q3:u64 = const.u64(18446744073709551615)
+  %q4:u64 = select.scalar(%in, %p, %q3)
+  wave.return(%q4)
+}
+@fn cli_parse_u64(Arg:region<u8,AN>, AN:u64, arg_len:u64, OutVal:region_mut<u64,1>) -> u64 {
+  proof.stack_bound(256)
+  %q1:bool = cmp.ge(arg_len, 1)
+  %q2:bool = cmp.le(arg_len, 20)
+  %q3:bool = bit.and(%q1, %q2)
+  %q4:bool = cmp.le(arg_len, AN)
+  %fits:bool = bit.and(%q3, %q4)
+  %n:u64 = select.scalar(%fits, arg_len, 0)
+  %q5:u64 = const.u64(0)
+  %q6:u64 = const.u64(0)
+  %q7:bool = const.bool(false)
+  wave.while iter(%i = %q5, %v = %q6, %bad = %q7) -> (%iE, %vE, %badE) {
+    proof.terminates(max_steps = 20)
+    %q8:bool = cmp.lt(%i, %n)
+    %q9:bool = bit.xor(%bad, 1)
+    %go:bool = bit.and(%q8, %q9)
+    wave.cond(%go)
+    %c:u64 = call.direct(strconv_peek, Arg, AN, %i)
+    %d:u64 = isub(%c, 48)
+    %nd:bool = cmp.ge(%d, 10)
+    %q10:u64 = const.u64(1844674407370955161)
+    %big:bool = cmp.gt(%v, %q10)
+    %q11:u64 = const.u64(1844674407370955161)
+    %q12:bool = cmp.eq(%v, %q11)
+    %q13:bool = cmp.gt(%d, 5)
+    %edge:bool = bit.and(%q12, %q13)
+    %q14:bool = bit.or(%big, %edge)
+    %b2:bool = bit.or(%nd, %q14)
+    %q15:u64 = iadd(%i, 1)
+    %q16:u64 = imul(%v, 10)
+    %q17:u64 = iadd(%q16, %d)
+    wave.yield(%q15, %q17, %b2)
+  }
+  %q18:bool = bit.xor(%badE, 1)
+  %ok:bool = bit.and(%fits, %q18)
+  %q19:u64 = select.scalar(%ok, %vE, 0)
+  store.scalar(OutVal, 0, %q19)
+  %q20:u64 = select.scalar(%ok, 1, 0)
+  wave.return(%q20)
+}
