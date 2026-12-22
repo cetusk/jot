@@ -15,7 +15,7 @@ Read [skills/jot/SKILL.md](skills/jot/SKILL.md) before authoring `.jots` units, 
 | `lib/` | Pure-`.jots` `@import` standard library (`math`, `prng`, `strconv`, `bytes`, `sort`, `dynvec`, `json`, `ecs`, `spatial`) |
 | `kernels/` | Certified HPC, AI, hard real-time (`proof.wcet_cycles` / `proof.zero_alloc`), and GPU PTX kernels |
 | `examples/` | Standalone zero-libc CLI applications (`pe-exe` / `elf-exe`) and language units |
-| `tests/` | Adversarial verification suite (`tests/jot_adversarial_tests.cpp`, 48 suites + 1,368 `--review` checks) |
+| `tests/` | Adversarial verification suite (`tests/jot_adversarial_tests.cpp`, 49 suites + 1,570 `--review` checks) |
 | `scripts/` | Dual-OS builds (`build.ps1`, `build_linux.sh`), 3-stage bootstrap (`bootstrap_stage1.{ps1,sh}`), hygiene & WSL wrappers (`check_hygiene.ps1`, `safe_wsl.ps1`) |
 | `docs/` | Architecture, protocol specification, roadmap, phase specs, and benchmark report |
 
@@ -26,7 +26,7 @@ Read [skills/jot/SKILL.md](skills/jot/SKILL.md) before authoring `.jots` units, 
 powershell -ExecutionPolicy Bypass -File scripts\build.ps1
 .\bin\jot.exe verify path\to\unit.jots                  # IR + JOT-CERT/6 + JOT-HYBRID/8
 .\bin\jot.exe verify path\to\unit.jots --only helper    # focused single-span check (jot.verify.only/1)
-.\bin\jot_tests.exe                                     # 48 adversarial suites (add --review for full sweep)
+.\bin\jot_tests.exe                                     # 49 adversarial suites (add --review for full sweep)
 powershell -ExecutionPolicy Bypass -File scripts\bootstrap_stage1.ps1
 ```
 
