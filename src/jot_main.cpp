@@ -3834,24 +3834,38 @@ inline std::optional<FfiSlot> builtin(std::string_view name) {
 // previous disposition) -- and it touches nothing the verifiers bound. The message is formatted before the call; the
 // handler only looks it up and writes it (no allocation).
 namespace run_fault {
+// Phase 4.7.5: one Guard at a time (a nested or concurrent one stays inert); the handler reads only what an armed Guard
+// published, and prints the faulting offset itself (pc = rip - base), formatted without allocation.
 struct Span {
     uint32_t from = 0, to = 0;  // [from, to) code offsets
-    std::string text;           // "jot run: fault in verified code at <unit>:<fn> (<file>:<line>) pc=0x....\n"
+    std::string text;           // "jot run: fault in verified code at <unit>:<fn> (<file>:<line>) pc=0x" (the handler adds the pc)
 };
 inline std::vector<Span> g_spans;
 inline uintptr_t g_base = 0;
 inline size_t g_size = 0;
 inline std::atomic<bool> g_armed{false};
+inline std::atomic<bool> g_owned{false};  // a Guard holds the globals
 inline void report(uintptr_t rip) noexcept {
     if (!g_armed.load(std::memory_order_acquire) || rip < g_base || rip - g_base >= g_size) return;
     const uint32_t off = uint32_t(rip - g_base);
     for (const Span& s : g_spans) {
         if (off < s.from || off >= s.to) continue;
+        char hex[16];  // at least 4 digits, then '\n'
+        size_t n = 0;
+        for (int sh = 28; sh >= 0; sh -= 4) {
+            const uint32_t d = (off >> sh) & 15u;
+            if (n == 0 && d == 0 && sh >= 16) continue;
+            hex[n++] = "0123456789abcdef"[d];
+        }
+        hex[n++] = '\n';
 #ifdef _WIN32
+        const HANDLE err = GetStdHandle(STD_ERROR_HANDLE);
         DWORD w = 0;
-        WriteFile(GetStdHandle(STD_ERROR_HANDLE), s.text.data(), DWORD(s.text.size()), &w, nullptr);
+        WriteFile(err, s.text.data(), DWORD(s.text.size()), &w, nullptr);
+        WriteFile(err, hex, DWORD(n), &w, nullptr);
 #else
-        const ssize_t w = ::write(2, s.text.data(), s.text.size());
+        ssize_t w = ::write(2, s.text.data(), s.text.size());
+        w = ::write(2, hex, n);
         (void)w;
 #endif
         return;
@@ -3865,20 +3879,21 @@ inline LONG CALLBACK veh(EXCEPTION_POINTERS* e) {
         case EXCEPTION_PRIV_INSTRUCTION:
         case EXCEPTION_INT_DIVIDE_BY_ZERO:
         case EXCEPTION_INT_OVERFLOW:
-        case EXCEPTION_STACK_OVERFLOW:
         case EXCEPTION_DATATYPE_MISALIGNMENT:
         case EXCEPTION_IN_PAGE_ERROR: report(uintptr_t(e->ContextRecord->Rip)); break;
-        default: break;
+        default: break;  // EXCEPTION_STACK_OVERFLOW: no call on the exhausted stack; the default handling reports it
     }
     return EXCEPTION_CONTINUE_SEARCH;
 }
 #elif defined(__x86_64__)
 inline constexpr int kSignals[] = {SIGSEGV, SIGBUS, SIGILL, SIGFPE};
 inline struct sigaction g_old[4];
-inline void on_signal(int sig, siginfo_t*, void* uc) {
+inline void on_signal(int sig, siginfo_t* info, void* uc) {
     report(uintptr_t(static_cast<ucontext_t*>(uc)->uc_mcontext.gregs[REG_RIP]));
     for (size_t i = 0; i < 4; ++i) {
-        if (kSignals[i] == sig) sigaction(sig, &g_old[i], nullptr);  // the re-executed instruction faults under the old disposition
+        if (kSignals[i] != sig) continue;
+        sigaction(sig, &g_old[i], nullptr);  // a fault re-executes its instruction under the old disposition
+        if (info == nullptr || info->si_code <= 0) raise(sig);  // a sent signal does not come back by itself: pending until return
     }
 }
 #endif
@@ -3886,14 +3901,18 @@ inline void on_signal(int sig, siginfo_t*, void* uc) {
 class Guard {
 public:
     Guard(const void* base, size_t size, const aot::JotMap& m) {
+        bool idle = false;
+        if (!g_owned.compare_exchange_strong(idle, true, std::memory_order_acq_rel)) return;  // another Guard is armed
+        owner_ = true;
+        g_armed.store(false, std::memory_order_release);
         g_spans.clear();
         for (size_t i = 0; i < m.rows.size(); ++i) {
             const uint32_t to = i + 1 < m.rows.size() ? m.rows[i + 1].pc : uint32_t(size);
             const std::string where = m.describe(m.rows[i].pc);
             if (where.empty()) continue;
-            g_spans.push_back(Span{m.rows[i].pc, to, std::format("jot run: fault in verified code at {} pc=0x{:04x}\n", where, m.rows[i].pc)});
+            g_spans.push_back(Span{m.rows[i].pc, to, std::format("jot run: fault in verified code at {} pc=0x", where)});
         }
-        if (g_spans.empty()) g_spans.push_back(Span{0, uint32_t(size), std::format("jot run: fault in verified code at {}\n", m.unit)});
+        if (g_spans.empty()) g_spans.push_back(Span{0, uint32_t(size), std::format("jot run: fault in verified code at {} pc=0x", m.unit)});
         g_base = uintptr_t(base);
         g_size = size;
 #ifdef _WIN32
@@ -3913,18 +3932,26 @@ public:
         g_armed.store(true, std::memory_order_release);
     }
     ~Guard() {
+        if (!owner_) return;
         g_armed.store(false, std::memory_order_release);
 #ifdef _WIN32
         if (h_ != nullptr) RemoveVectoredExceptionHandler(h_);
 #elif defined(__x86_64__)
-        for (size_t i = 0; i < 4; ++i) sigaction(kSignals[i], &g_old[i], nullptr);
+        for (size_t i = 0; i < 4; ++i) {  // only a disposition that is still ours: a handler installed since then stays
+            struct sigaction now {};
+            if (sigaction(kSignals[i], nullptr, &now) == 0 && (now.sa_flags & SA_SIGINFO) != 0 && now.sa_sigaction == on_signal) {
+                sigaction(kSignals[i], &g_old[i], nullptr);
+            }
+        }
         if (alt_ok_) sigaltstack(&old_alt_, nullptr);
 #endif
+        g_owned.store(false, std::memory_order_release);
     }
     Guard(const Guard&) = delete;
     Guard& operator=(const Guard&) = delete;
 
 private:
+    bool owner_ = false;
 #ifdef _WIN32
     PVOID h_ = nullptr;
 #elif defined(__x86_64__)
@@ -5073,6 +5100,46 @@ bool bench_phase_s2(const std::filesystem::path& examples, const std::function<v
     return ok;
 }
 
+// Phase 4.7.5A: Stage 1 keeps its extended start-up code and dispatchers (START_EXT_*, DISPATCH_EXT_*) in .rodata as the LZ77
+// stream that emit_blob (emit_lz, stage1/emit_exe.jots) decodes into an image; the raw basic blob of the same system
+// (START_* / DISPATCH_*) is its dictionary. u64 header = number of token bytes, then tokens
+//   t < 64          t + 1 literal bytes follow
+//   64 <= t < 128   copy (t & 63) + 3 bytes from d + 1 bytes back in the output, d = the next byte
+//   t >= 128        copy (t & 127) + 3 bytes; d = the next 2 bytes (little-endian): d < 32768 from d bytes back in the
+//                   output, else from byte d - 32768 of the dictionary on
+// and zero padding to whole u64 words. nullopt for a malformed stream (truncated token, source outside output or dictionary).
+static std::optional<std::vector<uint8_t>> stage1_lz_unpack(std::span<const uint8_t> s, std::span<const uint8_t> dict) {
+    if (s.size() < 8 || s.size() % 8 != 0) return std::nullopt;
+    uint64_t n = 0;
+    for (size_t i = 0; i < 8; ++i) n |= uint64_t(s[i]) << (8 * i);
+    if (n > s.size() - 8 || s.size() - 8 - n >= 8) return std::nullopt;
+    if (!std::ranges::all_of(s.subspan(8 + n), [](uint8_t c) { return c == 0; })) return std::nullopt;
+    const auto in = s.subspan(8, n);
+    std::vector<uint8_t> out;
+    for (size_t p = 0; p < in.size();) {
+        const uint8_t t = in[p];
+        if (t < 64) {
+            if (in.size() - p - 1 < size_t(t) + 1) return std::nullopt;
+            out.insert(out.end(), in.begin() + ptrdiff_t(p + 1), in.begin() + ptrdiff_t(p + 2 + t));
+            p += size_t(t) + 2;
+            continue;
+        }
+        const bool longd = t >= 128;
+        if (in.size() - p - 1 < (longd ? 2u : 1u)) return std::nullopt;
+        const size_t len = size_t(t & (longd ? 127 : 63)) + 3;
+        const size_t d = longd ? (size_t(in[p + 1]) | (size_t(in[p + 2]) << 8)) : size_t(in[p + 1]) + 1;
+        p += longd ? 3 : 2;
+        if (longd && d >= 32768) {
+            if (d - 32768 > dict.size() || dict.size() - (d - 32768) < len) return std::nullopt;
+            out.insert(out.end(), dict.begin() + ptrdiff_t(d - 32768), dict.begin() + ptrdiff_t(d - 32768 + len));
+            continue;
+        }
+        if (d == 0 || d > out.size()) return std::nullopt;
+        for (size_t k = 0; k < len; ++k) out.push_back(out[out.size() - d]);
+    }
+    return out;
+}
+
 // The self-hosted compiler: jot (Stage 0) -> jotc1, then jotc1 -> jotc2 -> jotc3 from the same stage1/jotc.jots, with
 // jotc2 == jotc3 byte for byte. jotc2 also emits the other system's format (as jotc3 does) and compiles the CLI examples,
 // which must behave exactly like the executables Stage 0 emits for them.
@@ -5146,12 +5213,15 @@ bool bench_phase_s3(const std::filesystem::path& examples, const std::function<v
                 aot::exe::Asm x;
                 aot::exe::emit_dispatch(x, os, aot::exe::stage1_ext_config());
                 runtime_ok = runtime_ok && x.resolve();
+                // Phase 4.7.5A: Stage 1 keeps it as the LZ77 stream its emit_blob (emit_lz) decodes; the decoded bytes are compared
                 const ConstTable* e = runtime_ok ? (*tables)->find(os == aot::exe::Os::Windows ? "DISPATCH_EXT_WIN" : "DISPATCH_EXT_LINUX") : nullptr;
-                runtime_ok = e != nullptr && e->size >= x.b.size() && e->size % 64 == 0 &&
-                             std::ranges::equal(std::span((*tables)->bytes).subspan(e->offset, x.b.size()), x.b) &&
-                             std::ranges::all_of(std::span((*tables)->bytes).subspan(e->offset + x.b.size(), e->size - x.b.size()),
-                                                 [](uint8_t c) { return c == 0xCC; }) &&
-                             e->size - x.b.size() < 64;
+                const auto unpacked = e != nullptr ? stage1_lz_unpack(std::span((*tables)->bytes).subspan(e->offset, e->size),
+                                                                      std::span((*tables)->bytes).subspan(t->offset, t->size))
+                                                   : std::optional<std::vector<uint8_t>>{};
+                runtime_ok = unpacked.has_value() && unpacked->size() >= x.b.size() && unpacked->size() % 64 == 0 &&
+                             std::ranges::equal(std::span(*unpacked).first(x.b.size()), x.b) &&
+                             std::ranges::all_of(std::span(*unpacked).subspan(x.b.size()), [](uint8_t c) { return c == 0xCC; }) &&
+                             unpacked->size() - x.b.size() < 64;
             }
             if (!runtime_ok) why = "stage1/runtime_x64.jots / emit_exe.jots: DISPATCH_* is not the code of jot_aot_exe_runtime.hpp";
         }

@@ -303,7 +303,7 @@ struct ExtState {
     // Phase 4.6B: `closes` counts how often the slot was released; its next handle has generation closes + 1 (never 0)
     uint64_t fds[kExtSlots][2];     // {OS handle, u32 cap.fs_open flags (0: free) | u32 closes}
     uint64_t arenas[kExtSlots][4];  // {base, cur bytes, max bytes, closes} (base 0: free); page_up(cur) bytes are committed
-    uint64_t socks[kExtSlots][2];   // {OS socket, kind 1 listen / 2 stream / 3 udp} (kind 0: free)
+    uint64_t socks[kExtSlots][2];   // {OS socket, u32 kind 1 listen / 2 stream / 3 udp (0: free) | u32 closes} (Phase 4.7.5)
     uint64_t alloc_bytes;           // committed bytes over every live arena
     uint64_t envp;                  // Linux: the initial environment block
     uint64_t wsa_state;             // Windows: 0 not loaded, 1 ready, 2 failed
@@ -743,6 +743,14 @@ public:
         u8(0x25);
         u32(0x68);
     }
+    void store_teb_last_error(Reg s) {                                // mov gs:[0x68], r32 (TEB::LastErrorValue)
+        u8(0x65);
+        if (s & 8) u8(0x44);
+        u8(0x89);
+        u8(0x04u | (unsigned(s & 7) << 3));
+        u8(0x25);
+        u32(0x68);
+    }
     // rax <- rax normalized to the result width of `t` (zero- / sign-extended)
     void normalize_rax(ScalarTy t) {
         switch (t) {
@@ -916,7 +924,32 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
         fail_used[kind] = true;
         return fail_k[kind];
     };
-    const Asm::Label leave_keep = a.label();
+    // Phase 4.7.5: a receive or key read that timed out (kNetTimeout) leaves through leave_timeout, the only success that records
+    // Timeout; every other success records 0
+    const Asm::Label leave_keep = a.label(), leave_timeout = a.label();
+    // Phase 4.7.5 (Windows --sandbox): eax = a failed NTSTATUS. Its Win32 code goes to TEB::LastErrorValue, where the Win32 call
+    // would have left it (unknown statuses: 0), and a link met under OBJ_DONT_REPARSE is staged SandboxDenied (clobbers rax, rcx,
+    // rdx, r8)
+    const auto nt_error = [&] {
+        a.mov32(rax, rax);
+        a.imm(r8, 0);
+        for (const auto& [status, code] : {std::pair<uint32_t, uint32_t>{0xC0000034u, 2}, {0xC000000Fu, 2}, {0xC000003Au, 3},
+                                           {0xC0000022u, 5}, {0xC00000BAu, 5}, {0xC0000035u, 80}}) {
+            a.imm(rcx, status);  // OBJECT_NAME_NOT_FOUND, NO_SUCH_FILE, OBJECT_PATH_NOT_FOUND, ACCESS_DENIED, FILE_IS_A_DIRECTORY,
+            a.alu(Alu::Cmp, rax, rcx);  // OBJECT_NAME_COLLISION
+            a.imm(rdx, code);    // (mov r32, imm32: the flags stay)
+            a.cmov(CC::E, r8, rdx);
+        }
+        a.store_teb_last_error(r8);
+        for (const uint32_t link : {0xC000050Bu, 0x80000603u}) {  // REPARSE_POINT_ENCOUNTERED, STOPPED_ON_SYMLINK
+            const Asm::Label other = a.label();
+            a.imm(rcx, link);
+            a.alu(Alu::Cmp, rax, rcx);
+            a.jcc(CC::NE, other);
+            stage(kErrSandboxDenied);
+            a.bind(other);
+        }
+    };
     stage(kErrBadContext);
 
     // 1. the one standalone KernelCtx, unmodified
@@ -1335,7 +1368,7 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
         a.bind(handler[kOpArgsCopy]);
         check_buffer(r13, r14, true);
         a.alu(Alu::Cmp, r12, st(offsetof(CapRuntimeState, argc_user)));
-        a.jcc(CC::AE, fail);
+        a.jcc(CC::AE, fail_as(kErrInvalidArg));  // Phase 4.7.5: the host's cap.args_index
         a.load(r15, st(offsetof(CapRuntimeState, argv_lens), r12));
         a.mov(rbp, r15);
         a.alu(Alu::Cmp, r14, r15);
@@ -1439,10 +1472,11 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
             a.test(rax, rax);
             a.jcc(CC::E, fail_as(kErrBadHandle));
         };
-        // socket entry {OS socket, kind 1 listen / 2 stream / 3 udp}: rdi = entry, rbp = OS socket
+        // socket entry {OS socket, u32 kind 1 listen / 2 stream / 3 udp, u32 closes}: rdi = entry, rbp = OS socket. Phase 4.7.5:
+        // a socket handle carries its slot's generation like a file or arena handle, so a closed one never names a later socket
         const auto sock_of = [&](Reg h, int32_t kind) {
-            slot_of(h, offsetof(ExtState, socks), 4);
-            a.load(rax, M{rdi, 8});
+            tagged_slot(h, offsetof(ExtState, socks), 4, 12, true);
+            a.load32(rax, M{rdi, 8});
             if (kind) {
                 a.alu(Alu::Cmp, rax, kind);
                 a.jcc(CC::NE, fail_as(kErrBadHandle));
@@ -1456,12 +1490,12 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
         const auto addr_check = [&](Reg ip, Reg port, bool dest) {
             a.mov(rax, ip);
             a.shr(rax, 32);
-            a.jcc(CC::NE, fail);
+            a.jcc(CC::NE, fail_as(kErrSandboxDenied));
             a.alu(Alu::Cmp, port, 65535);
-            a.jcc(CC::A, fail);
+            a.jcc(CC::A, fail_as(kErrSandboxDenied));
             if (dest) {
                 a.test(port, port);
-                a.jcc(CC::E, fail);
+                a.jcc(CC::E, fail_as(kErrSandboxDenied));
             }
             if (policy.net_loopback_only) {
                 a.lea(r11, Sym::Ro, cfg.ro_policy);
@@ -1469,7 +1503,7 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
                 a.alu(Alu::And, rax, ip);
                 a.load32(rcx, M{r11, int32_t(offsetof(ExePolicyBlock, net_prefix))});
                 a.alu(Alu::Cmp, rax, rcx);
-                a.jcc(CC::NE, fail);
+                a.jcc(CC::NE, fail_as(kErrSandboxDenied));
             }
         };
         // sockaddr_in {AF_INET, htons(port), htonl(ip), 0}
@@ -1491,8 +1525,9 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
             a.store_imm(ex(offsetof(ExtState, sa) + 8), 0);
         };
         const Asm::Label ws2_ready = a.label(), strcmp_sub = a.label(), sock_close_fail = a.label(), set_nonblock = a.label(),
-                         now_ms = a.label(), wait_ready = a.label(), retryable = a.label();
-        bool need_ws2 = false, need_strcmp = false, need_sock_close = false, need_wait = false;
+                         now_ms = a.label(), wait_ready = a.label(), retryable = a.label(), sock_full = a.label(),
+                         wait_close_fail = a.label(), wait_fail = a.label();
+        bool need_ws2 = false, need_strcmp = false, need_sock_close = false, need_wait = false, need_wait_fail = false;
         // rbp = a new non-blocking socket (fails out)
         const auto new_sock = [&](int type) {
             if (win) {
@@ -1529,10 +1564,11 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
         // store rbp in a free socket slot of `kind`; rax = handle (full: close + fail)
         const auto put_sock = [&](int32_t kind) {
             need_sock_close = true;
-            free_slot(offsetof(ExtState, socks), 4, 8, sock_close_fail);
+            free_slot(offsetof(ExtState, socks), 4, 8, sock_full, true);  // Phase 4.7.5: the host's cap.handles_exhausted
             a.store(M{rdi, 0}, rbp);
-            a.store_imm(M{rdi, 8}, kind);
-            a.mov(rax, rsi);
+            a.imm(rax, uint32_t(kind));
+            a.store32(M{rdi, 8}, rax);
+            tagged_handle(12, true);
             a.jmp(leave);
         };
         // Phase 4.6B: no socket call blocks; waiting happens in wait_ready until the operation's one deadline.
@@ -1553,6 +1589,21 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
             a.imm(rax, write ? 4 : 1);  // POLLOUT | POLLIN (Windows: the write | read set of select)
             a.call(wait_ready);
             a.test(rax, rax);
+        };
+        // Phase 4.7.5: rax = what wait_for gave, <= 0. A passed deadline (0) becomes ETIMEDOUT (Linux: rax = -110) or WSAETIMEDOUT
+        // (Windows: the thread's last error), which `fail` reports as Timeout, as the host does
+        const auto timed_out = [&] {
+            const Asm::Label failed = a.label();
+            a.test(rax, rax);
+            a.jcc(CC::NE, failed);
+            if (win) {
+                a.imm(rcx, 10060);
+                a.store_teb_last_error(rcx);
+                a.imm(rax, uint64_t(-4096));
+            } else {
+                a.imm(rax, uint64_t(-110));
+            }
+            a.bind(failed);
         };
         // After a failed socket call (Linux: rax = -errno): `again` when it would have blocked or was interrupted, and, for
         // accept and datagrams (`transient`), when it reported something that is over already; falls through otherwise.
@@ -1596,6 +1647,7 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
             a.bind(xh[kOpEnvGet]);
             check_buffer(r12, r13, false);
             check_buffer(r14, r15, true);
+            stage(kErrNotFound);  // Phase 4.7.5: every refusal of the name and a missing variable (the host's cap.env_missing)
             a.call(take_path);  // 1..4096 bytes, no NUL
             {
                 const Asm::Label loop = a.label(), ok = a.label();
@@ -1649,7 +1701,7 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
                 a.jcc(CC::E, fail);
                 a.bind(nonzero);
                 a.alu(Alu::Cmp, rbp, int32_t(kExtNamesBytes));
-                a.jcc(CC::AE, fail);
+                a.jcc(CC::AE, fail_as(kErrIoError));
                 a.lea(rsi, ex(offsetof(ExtState, names)));
             } else {
                 const Asm::Label env_loop = a.label(), name_loop = a.label(), name_done = a.label(), next = a.label();
@@ -1687,7 +1739,7 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
             }
             a.bind(got);  // rsi = value, rbp = its length
             a.alu(Alu::Cmp, rbp, r15);
-            a.jcc(CC::A, fail);
+            a.jcc(CC::A, fail_as(kErrBufferBounds));
             check_bytes(rbp);
             charge(rbp);
             a.mov(rdi, r14);
@@ -2497,10 +2549,10 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
             arena_of(r12);
             a.load(rax, M{rdi, 8});
             a.alu(Alu::Cmp, r13, rax);
-            a.jcc(CC::A, fail);
+            a.jcc(CC::A, fail_as(kErrBufferBounds));
             a.alu(Alu::Sub, rax, r13);
             a.alu(Alu::Cmp, r15, rax);
-            a.jcc(CC::A, fail);
+            a.jcc(CC::A, fail_as(kErrBufferBounds));
             a.load(rax, M{rdi, 0});
             a.alu(Alu::Add, rax, r13);
             a.mov(rdi, rd ? r14 : rax);
@@ -2549,7 +2601,8 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
             build_sa(r12, r13);
             new_sock(tcp ? 1 : 2);
             if (win) {
-                if (tcp) {  // nobody else may bind the same address and port and take over its connections
+                {  // nobody else may bind the same address and port and take over its connections or (Phase 4.7.5, as on the
+                   // host) its datagrams
                     a.store_imm(ex(offsetof(ExtState, tmp)), 1);
                     a.mov(rcx, rbp);
                     a.imm(rdx, 0xFFFF);       // SOL_SOCKET
@@ -2657,7 +2710,7 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
         }
         if (has(kOpNetTcpConnect)) {  // (ip_u32, port, timeout_ms) -> handle
             const Asm::Label connected = a.label();
-            need_sock_close = true;
+            need_sock_close = need_wait_fail = true;
             a.bind(xh[kOpNetTcpConnect]);
             addr_check(r12, r13, true);
             build_sa(r12, r13);
@@ -2674,8 +2727,12 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
                 a.alu(Alu::Cmp, rax, 10035);  // WSAEWOULDBLOCK
                 a.jcc(CC::NE, sock_close_fail);
                 wait_for(true);
+                a.jcc(CC::LE, wait_close_fail);
                 a.alu(Alu::Cmp, rax, 1);      // a refused connection is in the exception set
-                a.jcc(CC::NE, sock_close_fail);
+                a.jcc(CC::E, connected);
+                a.imm(rcx, 0);                // Phase 4.7.5: not the WSAEWOULDBLOCK of connect (Timeout); no OS number
+                a.store_teb_last_error(rcx);
+                a.jmp(sock_close_fail);
             } else {
                 a.mov(rdi, rbp);
                 a.lea(rsi, ex(offsetof(ExtState, sa)));
@@ -2686,7 +2743,7 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
                 a.alu(Alu::Cmp, rax, -115);  // EINPROGRESS
                 a.jcc(CC::NE, sock_close_fail);
                 wait_for(true);
-                a.jcc(CC::LE, sock_close_fail);
+                a.jcc(CC::LE, wait_close_fail);
                 a.store_imm(ex(offsetof(ExtState, tmp)), 0);
                 a.store_imm(ex(offsetof(ExtState, salen)), 4);
                 a.mov(rdi, rbp);
@@ -2697,8 +2754,9 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
                 sys(55);  // getsockopt
                 a.test(rax, rax);
                 a.jcc(CC::NE, sock_close_fail);
-                a.load32(rax, ex(offsetof(ExtState, tmp)));
-                a.test32(rax, rax);
+                a.load32(rcx, ex(offsetof(ExtState, tmp)));
+                a.imm(rax, 0);
+                a.alu(Alu::Sub, rax, rcx);    // Phase 4.7.5: -SO_ERROR, the errno `fail` reports
                 a.jcc(CC::NE, sock_close_fail);
             }
             a.bind(connected);
@@ -2711,11 +2769,12 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
             check_bytes(r14);
             a.store(M{rsp, kL2}, r14);
             set_deadline(std::nullopt);
-            const Asm::Label loop = a.here(), done = a.label(), partial = a.label(), sent = a.label();
+            const Asm::Label loop = a.here(), done = a.label(), partial = a.label(), sent = a.label(), waited = a.label(),
+                             more = a.label();
             a.test(r14, r14);
             a.jcc(CC::E, done);
             wait_for(true);
-            a.jcc(CC::LE, partial);
+            a.jcc(CC::LE, waited);
             if (win) {
                 a.imm(r8, 1u << 20);
                 a.alu(Alu::Cmp, r14, r8);
@@ -2738,17 +2797,25 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
             }
             a.test(rax, rax);
             a.jcc(CC::NS, sent);
+            a.mov(r15, rax);  // Phase 4.7.5: r15 = what `fail` reports (Linux: -errno), kept across retry and charge
             retry(loop, false);
             a.jmp(partial);
             a.bind(sent);
-            a.jcc(CC::E, partial);
+            a.jcc(CC::NE, more);
+            a.imm(r15, uint64_t(-4096));  // nothing sent, no system error
+            a.jmp(partial);
+            a.bind(more);
             a.alu(Alu::Add, r13, rax);
             a.alu(Alu::Sub, r14, rax);
             a.jmp(loop);
+            a.bind(waited);  // 0: the deadline passed (ETIMEDOUT / WSAETIMEDOUT, as the host reports it), < 0: the wait failed
+            timed_out();
+            a.mov(r15, rax);
             a.bind(partial);
             a.load(rax, M{rsp, kL2});
             a.alu(Alu::Sub, rax, r14);
             charge(rax);
+            a.mov(rax, r15);
             a.jmp(fail);
             a.bind(done);
             a.load(rax, M{rsp, kL2});
@@ -2769,8 +2836,7 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
             wait_for(false);
             a.jcc(CC::S, fail);
             a.jcc(CC::NE, ready);
-            a.imm(rax, UINT64_MAX - 1);
-            a.jmp(leave);
+            a.jmp(leave_timeout);
             a.bind(ready);
             if (win) {
                 a.imm(r8, 1u << 20);
@@ -2809,7 +2875,10 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
             close_sock();
             a.load(rdi, M{rsp, kL2});
             a.store_imm(M{rdi, 0}, 0);
-            a.store_imm(M{rdi, 8}, 0);
+            a.load32(rax, M{rdi, 12});  // kind 0, one more close: the handle is dead
+            a.inc(rax);
+            a.shl(rax, 32);
+            a.store(M{rdi, 8}, rax);
             a.imm(rax, 0);
             a.jmp(leave);
         }
@@ -2827,7 +2896,8 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
             set_deadline(std::nullopt);
             const Asm::Label again = a.here(), sent = a.label();
             wait_for(true);
-            a.jcc(CC::LE, fail);
+            need_wait_fail = true;
+            a.jcc(CC::LE, wait_fail);
             if (win) {
                 a.mov(rcx, rbp);
                 a.mov(rdx, r15);
@@ -2871,8 +2941,7 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
             wait_for(false);
             a.jcc(CC::S, fail);
             a.jcc(CC::NE, ready);
-            a.imm(rax, UINT64_MAX - 1);
-            a.jmp(leave);
+            a.jmp(leave_timeout);
             a.bind(ready);
             a.store_imm(ex(offsetof(ExtState, salen)), 16);
             if (win) {
@@ -3800,9 +3869,9 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
         if (has(kOpFsTruncate)) {  // (fd, new_len) -> 0; growth is zero bytes and charged; the position is at most new_len afterwards
             const Asm::Label grown = a.label(), keep = a.label();
             a.bind(xh[kOpFsTruncate]);
-            a.test(r13, r13);
-            a.jcc(CC::S, fail);
             fd_of(r12, 2);
+            a.test(r13, r13);
+            a.jcc(CC::S, fail_as(kErrInvalidArg));  // Phase 4.7.5: the host's cap.bad_seek, after its cap.bad_handle
             const auto seek = [&](Reg to, int32_t out, uint32_t whence) {
                 a.mov(rcx, rbp);
                 a.mov(rdx, to);
@@ -3952,6 +4021,7 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
                 a.alu(Alu::Cmp, rax, rcx);
                 a.jcc(CC::E, free_name);
                 a.test32(rax, rax);
+                a.mov(r15, rax);                             // Phase 4.7.5: the status `fail` reports (mov: the flags stay)
                 a.jcc(CC::S, close_old);                     // no such directory, a link
                 a.load(rcx, nt(offsetof(NtState, handle)));
                 a.call_iat(kCloseHandle);
@@ -3985,6 +4055,7 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
                 a.store(nt(offsetof(NtState, name)), rax);
                 open_name(0x100003, 0x21);                   // SYNCHRONIZE | FILE_LIST_DIRECTORY | FILE_ADD_FILE, FILE_DIRECTORY_FILE
                 a.test32(rax, rax);
+                a.mov(r15, rax);
                 a.jcc(CC::S, close_old);
                 a.load(rbp, nt(offsetof(NtState, handle)));
                 a.mov(rax, rbp);
@@ -4004,8 +4075,13 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
                 a.bind(no_dir);
                 a.load(rcx, M{rsp, kL2});
                 a.call_iat(kCloseHandle);
+                const Asm::Label renamed = a.label();
                 a.test32(r15, r15);
-                a.jcc(CC::S, fail);
+                a.jcc(CC::NS, renamed);
+                a.mov(rax, r15);                             // Phase 4.7.5: NotFound / AccessDenied / AlreadyExists / a link
+                nt_error();
+                a.jmp(fail);
+                a.bind(renamed);
             } else if (win) {
                 take();
                 keep_name(st(offsetof(CapRuntimeState, path_buf)));
@@ -4054,7 +4130,8 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
                     a.jcc(CC::NE, finish);         // (rbp is the directory rename_dir closes)
                     a.alu(Alu::Cmp, rcx, 0xA000);  // S_IFLNK
                     a.jcc(CC::NE, plain);
-                    a.imm(rax, UINT64_MAX);
+                    stage(kErrSandboxDenied);      // Phase 4.7.5: the host's cap.sandbox_denied (rax = 1: no errno)
+                    a.imm(rax, 1);
                     a.jmp(finish);
                     a.bind(plain);
                 } else {
@@ -4069,12 +4146,16 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
                 a.jcc(CC::E, absent);
                 a.test(rax, rax);
                 a.jcc(CC::NE, refused);
-                a.imm(rax, UINT64_MAX);
-                a.alu(Alu::Cmp, rcx, 0x4000);  // S_IFDIR
+                a.imm(rax, 1);                 // Phase 4.7.5: refused, no errno (-1 would read as EPERM)
+                a.alu(Alu::Cmp, rcx, 0x4000);  // S_IFDIR: the host's cap.io_error
                 a.jcc(CC::E, refused);
                 if (sandbox) {
+                    const Asm::Label other = a.label();
                     a.alu(Alu::Cmp, rcx, 0xA000);
-                    a.jcc(CC::E, refused);
+                    a.jcc(CC::NE, other);
+                    stage(kErrSandboxDenied);  // a link: the host's cap.sandbox_denied
+                    a.jmp(refused);
+                    a.bind(other);
                 }
                 a.bind(absent);
                 at_path();
@@ -4122,11 +4203,11 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
                 a.mov(r8, rbp);
                 a.shl(r8, 4);
                 a.load(rsi, M{r12, 8, r8, 1});
-                a.load(rax, M{r12, 0, r8, 1});
+                a.load(rdx, M{r12, 0, r8, 1});
                 a.test_imm(rsi, ~3);
                 a.jcc(CC::NE, fail_as(kErrInvalidArg));
-                slot_of(rax, offsetof(ExtState, socks), 4);
-                a.load(rax, M{rdi, 8});
+                tagged_slot(rdx, offsetof(ExtState, socks), 4, 12, true);
+                a.load32(rax, M{rdi, 8});
                 a.test(rax, rax);
                 a.jcc(CC::E, fail_as(kErrBadHandle));  // a closed (or never opened) socket
                 a.load(rdx, M{rdi, 0});
@@ -4245,13 +4326,13 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
             check_buffer(r12, r13, false);
             a.mov(rcx, r15);
             a.shr(rcx, 61);
-            a.jcc(CC::NE, fail);
+            a.jcc(CC::NE, fail_as(kErrBufferBounds));
             a.mov(rcx, r15);
             a.shl(rcx, 3);
             check_buffer(r14, rcx, true);
             a.lea(rax, M{r13, -1});
             a.alu(Alu::Cmp, rax, int32_t(kNetResolveHostMax - 1));
-            a.jcc(CC::A, fail);
+            a.jcc(CC::A, fail_as(kErrInvalidArg));  // Phase 4.7.5: the host's cap.bad_host
             a.lea(rdi, host);
             a.mov(rsi, r12);
             a.mov(rcx, r13);
@@ -4278,14 +4359,15 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
             if (policy.net_loopback_only) {  // "localhost" and "127.0.0.1", nothing else
                 a.imm(rcx, kLoopback);
                 a.alu(Alu::Cmp, rax, rcx);
-                a.jcc(CC::NE, fail);
+                a.jcc(CC::NE, fail_as(kErrSandboxDenied));
             }
             add_ip();
             a.jmp(done);
             a.bind(name);
             if (policy.net_loopback_only) {
-                a.jmp(fail);
+                a.jmp(fail_as(kErrSandboxDenied));
             } else {
+                const Asm::Label bad_host = fail_as(kErrInvalidArg);  // the rules of host_name_ok: the host's cap.bad_host
                 {  // the rules of host_name_ok (jot_cap_sys.hpp): rcx = position, r8 = bytes of the label, r9 = it is all digits so far,
                    // r10 = it starts with 0x, r11 = the previous byte
                     const Asm::Label loop = a.label(), dot = a.label(), inside = a.label(), next = a.label(), end = a.label();
@@ -4314,7 +4396,7 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
                     a.alu(Alu::Or, rdx, 0x20);
                     a.alu(Alu::Sub, rdx, 'a');
                     a.alu(Alu::Cmp, rdx, 25);
-                    a.jcc(CC::A, fail);
+                    a.jcc(CC::A, bad_host);
                     a.alu(Alu::Cmp, rdx, 'x' - 'a');
                     a.jcc(CC::NE, next);
                     a.alu(Alu::Cmp, r8, 1);
@@ -4326,12 +4408,12 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
                     a.mov(r11, rax);
                     a.inc(r8);
                     a.alu(Alu::Cmp, r8, 63);
-                    a.jcc(CC::A, fail);
+                    a.jcc(CC::A, bad_host);
                     a.inc(rcx);
                     a.jmp(loop);
                     a.bind(dot);
                     a.test(r8, r8);
-                    a.jcc(CC::E, fail);
+                    a.jcc(CC::E, bad_host);
                     a.inc(rcx);
                     a.load8(rax, host_at(rcx));
                     a.test32(rax, rax);
@@ -4340,16 +4422,16 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
                     a.jmp(loop);
                     a.bind(end);
                     a.test(r8, r8);
-                    a.jcc(CC::E, fail);
+                    a.jcc(CC::E, bad_host);
                     a.alu(Alu::Or, r9, r10);
-                    a.jcc(CC::NE, fail);  // some resolvers read a last label like these as an address
+                    a.jcc(CC::NE, bad_host);  // some resolvers read a last label like these as an address
                 }
                 if (win) {
                     const Asm::Label found = a.label(), node = a.label(), skip = a.label(), end = a.label();
                     need_ws2 = true;
                     a.call(ws2_ready);
                     a.test32(rax, rax);
-                    a.jcc(CC::E, fail);
+                    a.jcc(CC::E, bad_host);
                     for (size_t q = 0; q < 48; q += 8) a.store_imm(ex(offsetof(ExtState, stat) + q), q == 8 ? 1 : 0);  // SOCK_STREAM
                     a.imm(rax, 2);
                     a.store32(ex(offsetof(ExtState, stat) + 4), rax);  // AF_INET
@@ -5018,8 +5100,7 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
             a.mov(rax, r12);
             a.jmp(leave);
             a.bind(timeout);
-            a.imm(rax, UINT64_MAX - 1);
-            a.jmp(leave);
+            a.jmp(leave_timeout);
         }
         if (has(kOpLastError)) {  // Phase 4.7C: () -> the word of the last operation, which it leaves as it is
             a.bind(xh[kOpLastError]);
@@ -5074,12 +5155,30 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
         }
         if (has(kOpFfiCall)) {  // a standalone executable has no host function table: every slot is denied
             a.bind(xh[kOpFfiCall]);
-            a.jmp(fail);
+            a.jmp(fail_as(kErrFfiDenied));  // Phase 4.7.5: the host's cap.ffi_denied
         }
         // ---- shared subroutines (reached only from the handlers above) --------------------------------------------------
         if (need_sock_close) {
+            // Phase 4.7.5: what the failed call left (Linux: rax = -errno or -SO_ERROR; Windows: the thread's last error) is what
+            // `fail` reports, not what closing the socket left
+            if (need_wait_fail) {
+                a.bind(wait_close_fail);
+                timed_out();
+                a.jmp(sock_close_fail);
+            }
+            a.bind(sock_full);
+            stage(kErrQuotaExceeded);
             a.bind(sock_close_fail);
+            if (win) a.load_teb_last_error(r15);
+            else a.mov(r15, rax);
             close_sock();
+            if (win) a.store_teb_last_error(r15);
+            a.mov(rax, r15);
+            a.jmp(fail);
+        }
+        if (need_wait_fail) {
+            a.bind(wait_fail);
+            timed_out();
             a.jmp(fail);
         }
         if (need_wait) {
@@ -5177,7 +5276,7 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
                     const Asm::Label valid = a.label();
                     a.test_imm(rcx, 0x20);  // POLLNVAL
                     a.jcc(CC::E, valid);
-                    a.imm(rax, UINT64_MAX);
+                    a.imm(rax, uint64_t(-4096));  // Phase 4.7.5: failed, but no errno (-1 would read as EPERM)
                     a.jmp(out);
                     a.bind(valid);
                     a.test_imm(rcx, 0x18);  // POLLERR | POLLHUP
@@ -5529,15 +5628,16 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
         a.alu(Alu::Or, r8, rcx);
         a.store(xs(offsetof(ExtState, last_error)), r8);
         a.jmp(leave_keep);
-        a.bind(success);  // 0, or a receive / key read that timed out (kNetTimeout = UINT64_MAX - 1)
-        a.imm(r8, 0);
-        a.alu(Alu::Cmp, rax, -2);
-        a.imm(r9, cap_err_pack(kErrTimeout, 0) >> 32);
-        a.cmov(CC::E, r8, r9);
-        a.shl(r8, 32);
+        a.bind(leave_timeout);  // a receive / key read that timed out: kNetTimeout = UINT64_MAX - 1, Timeout
+        a.imm(rax, UINT64_MAX - 1);
+        a.imm(r8, cap_err_pack(kErrTimeout, 0));
         a.store(xs(offsetof(ExtState, last_error)), r8);
+        a.jmp(leave_keep);
+        a.bind(success);  // Phase 4.7.5: any other success is 0, whatever it returns (kNetTimeout of cap.ffi_call is no timeout)
+        a.store_imm(xs(offsetof(ExtState, last_error)), 0);
     } else {
         a.bind(leave);
+        a.bind(leave_timeout);  // (no handler of a basic dispatcher uses it)
     }
     a.bind(leave_keep);
     a.alu(Alu::Add, rsp, kFrame);
@@ -5636,7 +5736,14 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
         a.ret();
         a.bind(bad);
         a.alu(Alu::Add, rsp, 8);
-        stage(kErrInvalidArg);  // (behind the fail_as stubs: stage, then the common failure)
+        if (ext) {  // Phase 4.7.5: InvalidArg, unless the caller staged a kind of its own (cap.env_get: NotFound)
+            const Asm::Label own = a.label();
+            a.load(rax, xs(offsetof(ExtState, err_kind)));
+            a.alu(Alu::Cmp, rax, int32_t(kErrIoError));
+            a.jcc(CC::NE, own);
+            stage(kErrInvalidArg);  // (behind the fail_as stubs: stage, then the common failure)
+            a.bind(own);
+        }
         a.jmp(fail);
     } else {
         a.bind(take_path);  // unreachable: no path operation was granted
@@ -5773,11 +5880,12 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
         // an openat relative to the previous one with O_NOFOLLOW, so neither a link nor a concurrent rename leads out of the root.
         constexpr uint32_t kDir = 0x200000u | 0x10000u | 0x80000u;  // O_PATH | O_DIRECTORY | O_CLOEXEC
         const Asm::Label bad = a.label(), bad_close = a.label(), comp = a.label(), have = a.label(), scan = a.label(), mid = a.label(),
-                         skip = a.label(), enter = a.label(), last = a.label(), dots = a.label(), dot = a.label(), out = a.label();
+                         skip = a.label(), enter = a.label(), last = a.label(), dots = a.label(), dot = a.label(), out = a.label(),
+                         deny = a.label();
         a.bind(walk_parent);
         a.lea(r12, st(offsetof(CapRuntimeState, path_buf)));
         a.cmp8(M{r12, 0}, '/');
-        a.jcc(CC::E, bad);
+        a.jcc(CC::E, deny);
         a.imm(rax, 257);
         a.imm(rdi, uint64_t(int64_t(-100)));
         a.lea(rsi, Sym::Ro, policy_root_at(cfg));
@@ -5825,6 +5933,7 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
         a.mov(rdi, rbp);
         a.syscall();
         a.mov(rbp, r8);
+        a.mov(rax, r8);  // Phase 4.7.5: the -errno of openat (ELOOP: a link), not what close left
         a.test(rbp, rbp);
         a.jcc(CC::S, bad);
         a.mov(r12, r13);
@@ -5832,11 +5941,14 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
         a.bind(last);
         a.call(dots);
         a.jcc(CC::NE, out);
-        a.bind(bad_close);
+        a.bind(bad_close);  // a ".." component
         a.imm(rax, 3);
         a.mov(rdi, rbp);
         a.syscall();
-        a.bind(bad);
+        a.bind(deny);       // Phase 4.7.5: refused by the rules (the host's cap.sandbox_denied), no errno
+        stage(kErrSandboxDenied);
+        refuse();
+        a.bind(bad);        // rax = -errno of the failed openat
         refuse();
         a.bind(out);
         a.ret();
@@ -5855,7 +5967,8 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
         // junction on the way, and the open handle then keeps every directory above it in place.
         constexpr int32_t kAccess = 88, kShare = 96, kDisposition = 104, kOptions = 112, kNtFrame = 120;
         const Asm::Label ready = a.label(), bad = a.label(), out = a.label(), dll = a.label(), comp = a.label(), first = a.label(),
-                         copy = a.label(), end = a.label(), kept = a.label(), done = a.label(), sep = a.label(), open = a.label();
+                         copy = a.label(), end = a.label(), kept = a.label(), done = a.label(), sep = a.label(), open = a.label(),
+                         failed = a.label(), deny = a.label();
         std::array<Asm::Label, kNtCount> names{};
         for (auto& n : names) n = a.label();
         a.bind(nt_open);
@@ -5925,8 +6038,8 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
         a.load32(r8, nt(offsetof(NtState, tmp)));
         a.alu(Alu::Add, r8, r11);
         a.alu(Alu::Cmp, rsi, r8);
-        a.jcc(CC::AE, bad);
-        is_sep(bad);
+        a.jcc(CC::AE, deny);
+        is_sep(deny);
         a.bind(comp);
         a.alu(Alu::Cmp, rsi, r8);
         a.jcc(CC::AE, done);
@@ -5944,7 +6057,7 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
         a.jcc(CC::AE, end);
         is_sep(end);
         a.alu(Alu::Cmp, rax, ':');
-        a.jcc(CC::E, bad);
+        a.jcc(CC::E, deny);
         a.store16(M{rdi, 0}, rax);
         a.lea(rdi, M{rdi, 2});
         a.lea(rsi, M{rsi, 2});
@@ -5952,12 +6065,12 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
         a.bind(end);
         a.load16(rax, M{rdi, -2});
         a.alu(Alu::Cmp, rax, ' ');
-        a.jcc(CC::E, bad);
+        a.jcc(CC::E, deny);
         a.alu(Alu::Cmp, rax, '.');
         a.jcc(CC::NE, kept);
         a.alu(Alu::Sub, rdi, r9);
         a.alu(Alu::Cmp, rdi, 2);
-        a.jcc(CC::NE, bad);                       // "..", "name."
+        a.jcc(CC::NE, deny);                       // "..", "name."
         a.mov(rdi, r10);
         a.bind(kept);
         a.jmp(comp);
@@ -5989,9 +6102,14 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
         a.store_imm(M{rsp, 80}, 0);
         a.call_mem(nt(offsetof(NtState, fn) + 8 * kNtCreateFile));
         a.test32(rax, rax);
-        a.jcc(CC::S, bad);
+        a.jcc(CC::S, failed);
         a.load(rax, nt(offsetof(NtState, handle)));
         a.jmp(out);
+        a.bind(failed);  // Phase 4.7.5: the Win32 code of the status, as CreateFileW would leave it
+        nt_error();
+        a.jmp(bad);
+        a.bind(deny);  // a name the rules refuse: the host's cap.sandbox_denied
+        stage(kErrSandboxDenied);
         a.bind(bad);
         a.imm(rax, 0);
         a.bind(out);

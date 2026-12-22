@@ -194,6 +194,9 @@ struct CapTrace {
     std::vector<CapTraceEntry> entries{};
     uint64_t watchdog_seq = UINT64_MAX;
     uint8_t watchdog_reason = 0;
+    // Phase 4.7.5: std::thread::hardware_concurrency() of the recording machine (0: no cap.parallel_for ran), the hw_threads
+    // a replayed cap.parallel_for(.., threads = 0, ..) partitions by, so its worker sum is the recorded one on any machine
+    uint32_t hw_threads = 0;
     size_t pos = 0;           // replay: the next entry
     std::string divergence{}; // replay: the first mismatch ("" none)
     uint64_t seq = 0;         // record: calls so far
@@ -205,7 +208,7 @@ struct CapTrace {
 };
 
 // ---- JOT-TRACE/1 file format (little endian; every length-prefixed string is u32 length + bytes) -----------------------------
-//   "JOT-TRACE/1\0"  merkle_root[32]  u32 argc { str }  u64 watchdog_seq  u8 watchdog_reason
+//   "JOT-TRACE/1\0"  merkle_root[32]  u32 argc { str }  u64 watchdog_seq  u8 watchdog_reason  u32 hw_threads (Phase 4.7.5)
 //   u64 count { u64 seq  u32 op  u64 args[6]  u64 ret  u64 last_error_code  str error  u64 io_ops  u64 io_bytes
 //               u32 writes { u8 arg  str bytes } }
 //   u64 result_gpr  u64 result_xmm  stdout_sha[32]  stderr_sha[32]  u8 watchdog_tripped  u8 exit_code
@@ -230,6 +233,7 @@ inline std::string cap_trace_serialize(const CapTrace& t) {
     for (const std::string& a : t.cli_args) str(a);
     u64(t.watchdog_seq);
     u8(t.watchdog_reason);
+    u32(t.hw_threads);
     u64(t.entries.size());
     for (const CapTraceEntry& e : t.entries) {
         u64(e.seq);
@@ -306,6 +310,7 @@ inline std::expected<CapTrace, std::string> cap_trace_parse(std::string_view in)
     for (uint32_t i = 0; ok && i < argc; ++i) t.cli_args.push_back(str());
     t.watchdog_seq = u64();
     t.watchdog_reason = u8();
+    t.hw_threads = u32();
     const uint64_t n = u64();
     if (ok && n > body.size() / 80) ok = false;  // each entry takes at least 80 bytes
     for (uint64_t i = 0; ok && i < n; ++i) {
@@ -369,8 +374,8 @@ struct CapTelemetry {
 // =====================================================================================
 // CapContext: the host state of one supervised call (owned by ffi_call_wave_supervised)
 // =====================================================================================
-// Phase 4.4: the sealed per-call handle tables of 64 slots each. File and arena handles carry their slot's generation
-// (cap_handle()), socket handles are the slot number. Everything still open when the
+// Phase 4.4: the sealed per-call handle tables of 64 slots each. File, arena and (Phase 4.7.5) socket handles carry their
+// slot's generation (cap_handle()), so a closed handle never names a later entry. Everything still open when the
 // supervised call ends is closed / freed by the destructor (CapContext owns them).
 struct CapResources {
 #ifdef _WIN32
@@ -411,6 +416,7 @@ struct CapResources {
     struct Sock {
         OsSock s = kNoSock;
         uint8_t kind = 0;  // 1 TCP listener, 2 TCP stream, 3 UDP
+        uint64_t gen = 1;
     };
     std::array<File, kCapHandleSlots> files{};
     std::array<Arena, kCapHandleSlots> arenas{};
@@ -643,6 +649,27 @@ public:
     FfiScope(const FfiScope&) = delete;
     FfiScope& operator=(const FfiScope&) = delete;
 };
+
+// Phase 4.7.5: the thread's OS error number (what fail() reports), and setting it back after a cleanup call that may change it
+inline uint32_t os_error() noexcept {
+#ifdef _WIN32
+    return uint32_t(GetLastError());
+#else
+    return uint32_t(errno);
+#endif
+}
+inline void set_os_error(uint32_t e) noexcept {
+#ifdef _WIN32
+    SetLastError(DWORD(e));
+#else
+    errno = int(e);
+#endif
+}
+#ifdef _WIN32
+inline constexpr uint32_t kOsTimedOut = 10060;  // WSAETIMEDOUT
+#else
+inline constexpr uint32_t kOsTimedOut = 110;    // ETIMEDOUT
+#endif
 
 inline uint64_t fail(CapContext& c, const char* code) noexcept {
     // Phase 4.7C: the structured word. The OS error number of the thread is cleared before every operation, so a code the
@@ -940,8 +967,13 @@ inline uint64_t parallel_for(CapContext& c, const std::array<uint64_t, abi::kCap
     if (count == 0) return 0;
     if (c.watchdog != nullptr && c.watchdog->tripped()) return fail(c, "cap.watchdog_tripped");
     if (!parallel_ready()) return fail(c, "cap.parallel_spawn");
-    const uint64_t T = std::min(parallel_threads(count, a[2], std::max(1u, std::thread::hardware_concurrency())),
-                                std::max<uint64_t>(c.policy->max_parallel_threads, 1));
+    // Phase 4.7.5: a replay partitions by the recording machine's hardware_concurrency(); a recording notes this machine's
+    unsigned hw = std::max(1u, std::thread::hardware_concurrency());
+    if (CapTrace* t = c.policy->trace; t != nullptr) {
+        if (t->replay && t->hw_threads != 0) hw = t->hw_threads;
+        else if (!t->replay) t->hw_threads = hw;
+    }
+    const uint64_t T = std::min(parallel_threads(count, a[2], hw), std::max<uint64_t>(c.policy->max_parallel_threads, 1));
     try {
         if (!c.parallel_scratch) c.parallel_scratch = std::make_unique<CapContext::ParallelScratch>();
         if (!c.parallel_pool) c.parallel_pool = std::make_unique<ParallelPool>();
@@ -1025,9 +1057,8 @@ inline uint64_t dispatch44(CapContext& c, uint32_t op_id, const std::array<uint6
             return r && r->base ? r : nullptr;
         };
         auto sock = [&](uint64_t h, uint8_t kind) -> CapResources::Sock* {  // kind 0: any
-            if (h < 1 || h > kCapHandleSlots || !c.res) return nullptr;
-            CapResources::Sock& k = c.res->socks[size_t(h - 1)];
-            return k.kind != 0 && (kind == 0 || k.kind == kind) ? &k : nullptr;
+            CapResources::Sock* k = c.res ? live(c.res->socks, h) : nullptr;
+            return k && k->kind != 0 && (kind == 0 || k->kind == kind) ? k : nullptr;
         };
         auto addr_ok = [&](uint64_t ip, uint64_t port) { return ip <= 0xFFFFFFFFu && port <= 65535 && (!P.net_loopback_only || ip == kIpLoopback); };
         auto sockaddr_of = [](uint64_t ip, uint64_t port) {
@@ -1065,7 +1096,12 @@ inline uint64_t dispatch44(CapContext& c, uint32_t op_id, const std::array<uint6
                 if (left <= 0) return 0;
             }
         };
-        auto wait_fail = [&](int w) { return fail(c, w == -2 ? "cap.watchdog_tripped" : "cap.io_error"); };
+        // Phase 4.7.5: a passed deadline (0) is ETIMEDOUT / WSAETIMEDOUT, so cap.last_error() reads Timeout, as in a standalone
+        // executable
+        auto wait_fail = [&](int w) {
+            if (w == 0) set_os_error(kOsTimedOut);
+            return fail(c, w == -2 ? "cap.watchdog_tripped" : "cap.io_error");
+        };
         // The last socket call failed only because it would have blocked or was interrupted.
         auto would_block = [] {
 #ifdef _WIN32
@@ -1110,8 +1146,8 @@ inline uint64_t dispatch44(CapContext& c, uint32_t op_id, const std::array<uint6
             CapResources& R = res();
             for (size_t i = 0; i < kCapHandleSlots; ++i) {
                 if (R.socks[i].kind == 0) {
-                    R.socks[i] = CapResources::Sock{s, kind};
-                    return i + 1;
+                    R.socks[i] = CapResources::Sock{s, kind, R.socks[i].gen};
+                    return cap_handle(R.socks[i].gen, i + 1);
                 }
             }
             CapResources::close_sock(s);
@@ -1451,8 +1487,11 @@ inline uint64_t dispatch44(CapContext& c, uint32_t op_id, const std::array<uint6
 #else
                 const bool pending = cr != 0 && errno == EINPROGRESS;
 #endif
+                // Phase 4.7.5: the error of the connection, not what closing the socket left, is what fail() reports
                 if (cr != 0 && !pending) {
+                    const uint32_t e = os_error();
                     CapResources::close_sock(s);
+                    set_os_error(e);
                     return fail(c, "cap.io_error");
                 }
                 if (pending) {
@@ -1461,7 +1500,9 @@ inline uint64_t dispatch44(CapContext& c, uint32_t op_id, const std::array<uint6
                     const int w = wait_sock(s, POLLOUT, deadline_in(a[2]));
                     // a refused connection shows as POLLERR | POLLHUP; SO_ERROR decides
                     if (w < 1 || ::getsockopt(s, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&err), &n) != 0 || err != 0) {
+                        const uint32_t e = w == 0 ? kOsTimedOut : w < 1 || err == 0 ? os_error() : uint32_t(err);
                         CapResources::close_sock(s);
+                        set_os_error(e);
                         return wait_fail(w == -2 ? -2 : -1);
                     }
                 }
@@ -1523,7 +1564,7 @@ inline uint64_t dispatch44(CapContext& c, uint32_t op_id, const std::array<uint6
                 CapResources::Sock* k = sock(a[0], 0);
                 if (!k) return fail(c, "cap.bad_handle");
                 CapResources::close_sock(k->s);
-                *k = CapResources::Sock{};
+                *k = CapResources::Sock{.gen = k->gen + 1};
                 return 0;
             }
             case kOpNetUdpSendTo: {  // (sock, ip_u32, port, buf, len) -> len
@@ -1791,19 +1832,36 @@ inline uint64_t dispatch44(CapContext& c, uint32_t op_id, const std::array<uint6
 // ---- Phase 4.7C: the dispatcher every gate call enters --------------------------------------------------------------------
 // The live dispatcher above, plus the cap.last_error() word (0 after a success; kErrTimeout after a receive / key read that
 // timed out, which is no failure), and record / replay (CapPolicy::trace).
-inline bool trace_buffer(const CapContext& c, uint32_t op, size_t k, const std::array<uint64_t, abi::kCapArgsMax>& w, uint64_t& from,
-                         uint64_t& len) noexcept {
+// Phase 4.7.5: the buffer argument k of a variable-length read whose result counts what it stored (bytes; net_resolve: 8-byte
+// addresses), so its snapshot is that prefix and not the whole capacity. args_copy / env_get return the full length and store
+// min(length, capacity) of it.
+inline bool trace_counted(uint32_t op, size_t k) noexcept {
+    switch (op) {
+        case kOpStdioRead: return k == 0;
+        case kOpArgsCopy: case kOpFsFdRead: case kOpFsFdReadAt: case kOpNetRecv: case kOpNetRecvAt: case kOpNetUdpRecvFrom: return k == 1;
+        case kOpFsRead: case kOpEnvGet: case kOpFsReaddir: case kOpNetResolve: return k == 2;
+        default: return false;
+    }
+}
+// The bytes [from, from + len) the host wrote into argument k of a call with result `ret` (false: none to record). Phase 4.7.5:
+// the whole of [w[k], w[k] + off + len) lies in one region (slice_in_bounds: an offset neither wraps nor steps into a
+// neighbouring region), 0 < len <= 2^32, and a counted read records only the prefix its result says it stored.
+inline bool trace_buffer(const CapContext& c, uint32_t op, size_t k, const std::array<uint64_t, abi::kCapArgsMax>& w, uint64_t ret,
+                         uint64_t& from, uint64_t& len) noexcept {
     const CapOpInfo* o = cap_op_info(op);
     if (o == nullptr || k >= o->sig.size()) return false;
     const char kind = o->sig[k];
-    if (op == kOpFfiCall) {  // a WriteBuf argument of the slot's policy
-        if (k == 0 || c.policy == nullptr || w[0] >= kFfiSlots) return false;
+    if (op == kOpFfiCall) {  // a WriteBuf argument of the slot's policy, its length a Scalar argument
+        if (k == 0 || k > 4 || c.policy == nullptr || w[0] >= kFfiSlots) return false;
         const FfiSlot& f = c.policy->ffi_table[size_t(w[0])];
         const FfiArgPolicy& q = f.args[k - 1];
-        if (f.fn == nullptr || q.kind != FfiArgKind::WriteBuf || q.len_idx >= 4) return false;
+        if (f.fn == nullptr || q.kind != FfiArgKind::WriteBuf || q.len_idx >= 4 || size_t(q.len_idx) + 1 == k ||
+            f.args[q.len_idx].kind != FfiArgKind::Scalar) {
+            return false;
+        }
         from = w[k];
         len = w[size_t(q.len_idx) + 1];
-        return in_bounds(c, from, len, true);
+        return len != 0 && len <= (uint64_t(1) << 32) && in_bounds(c, from, len, true);
     }
     if (!cap_kind_written(kind) || kind == 'O') return false;  // cap.parallel_for runs its pure workers in a replay, too
     const CapExtent e = cap_extent(op, o->sig, k);
@@ -1814,10 +1872,11 @@ inline bool trace_buffer(const CapContext& c, uint32_t op, size_t k, const std::
         if (cnt > (std::numeric_limits<uint64_t>::max() >> e.shift)) return false;
         n = cnt << e.shift;
     }
-    if (off > std::numeric_limits<uint64_t>::max() - w[k]) return false;
+    if (!slice_in_bounds(c, w[k], off, n, true)) return false;
+    if (trace_counted(op, k)) n = ret > (n >> e.shift) ? n : std::min(n, ret << e.shift);
     from = w[k] + off;
     len = n;
-    return n != 0 && n <= (uint64_t(1) << 32) && in_bounds(c, from, len, true);
+    return n != 0 && n <= (uint64_t(1) << 32);
 }
 inline std::array<uint64_t, abi::kCapArgsMax> trace_args(const abi::KernelCtx* ctx, uint32_t op) noexcept {
     std::array<uint64_t, abi::kCapArgsMax> w{};
@@ -1829,12 +1888,15 @@ inline std::array<uint64_t, abi::kCapArgsMax> trace_args(const abi::KernelCtx* c
     }
     return w;
 }
-// The u64 arguments of a call as recorded: region / pointer arguments (and ffi_call's 'X' arguments, which may be either) are 0.
-inline std::array<uint64_t, abi::kCapArgsMax> trace_scalars(uint32_t op, const std::array<uint64_t, abi::kCapArgsMax>& w) noexcept {
+// The u64 arguments of a call as recorded: region / pointer arguments are 0. Phase 4.7.5: an ffi_call 'X' argument the slot's
+// policy declares a Scalar is a value, recorded (and compared by a replay) like any u64 argument.
+inline std::array<uint64_t, abi::kCapArgsMax> trace_scalars(const CapContext& c, uint32_t op, const std::array<uint64_t, abi::kCapArgsMax>& w) noexcept {
     std::array<uint64_t, abi::kCapArgsMax> r{};
     const CapOpInfo* o = cap_op_info(op);
+    const FfiSlot* f = op == kOpFfiCall && c.policy != nullptr && w[0] < kFfiSlots ? &c.policy->ffi_table[size_t(w[0])] : nullptr;
     for (size_t k = 0; o != nullptr && k < o->sig.size() && k < r.size(); ++k) {
         if (o->sig[k] == 'u' || o->sig[k] == 'F') r[k] = w[k];
+        else if (o->sig[k] == 'X' && f != nullptr && f->fn != nullptr && k >= 1 && k <= 4 && f->args[k - 1].kind == FfiArgKind::Scalar) r[k] = w[k];
     }
     return r;
 }
@@ -1843,10 +1905,10 @@ inline void trace_watchdog(CapContext& c, CapTrace& t, uint64_t done) noexcept {
     t.watchdog_seq = done;
     t.watchdog_reason = uint8_t(c.watchdog->reason());
 }
-inline uint64_t replay_one(CapContext& c, CapTrace& t, uint32_t op_id, const abi::KernelCtx* ctx) noexcept {
+inline uint64_t replay_one(CapContext& c, CapTrace& t, uint32_t op_id, const abi::KernelCtx* ctx, uint64_t caller_rsp) noexcept {
     if (t.watchdog_seq == t.pos && c.watchdog != nullptr) c.watchdog->trip_as(WatchdogReason(t.watchdog_reason));
     const auto w = trace_args(ctx, op_id);
-    if (t.pos >= t.entries.size() || t.entries[t.pos].op != op_id || t.entries[t.pos].args != trace_scalars(op_id, w)) {
+    if (t.pos >= t.entries.size() || t.entries[t.pos].op != op_id || t.entries[t.pos].args != trace_scalars(c, op_id, w)) {
         if (t.divergence.empty()) {
             try {
                 t.divergence = t.pos >= t.entries.size()
@@ -1861,17 +1923,22 @@ inline uint64_t replay_one(CapContext& c, CapTrace& t, uint32_t op_id, const abi
     }
     const CapTraceEntry& e = t.entries[t.pos++];
     if (op_id == kOpParallelFor) {  // pure, deterministic workers: run them; the sum must be the recorded one
-        const uint64_t r = dispatch_live(op_id, const_cast<abi::KernelCtx*>(ctx), 0);
-        if (r != e.ret && t.divergence.empty()) {
-            try {
-                t.divergence = std::format("call {}: cap.parallel_for returned {} (recorded {})", e.seq, r, e.ret);
-            } catch (...) {
+        // Phase 4.7.5: with the caller's stack window (a local.buf In / Out is a live region of the gate call), and a different
+        // sum is a divergence: the call fails at once instead of returning the recorded value over different Out bytes
+        const uint64_t r = dispatch_live(op_id, const_cast<abi::KernelCtx*>(ctx), caller_rsp);
+        if (r != e.ret) {
+            if (t.divergence.empty()) {
+                try {
+                    t.divergence = std::format("call {}: cap.parallel_for returned {} (recorded {})", e.seq, r, e.ret);
+                } catch (...) {
+                }
             }
+            return fail(c, "cap.replay_divergence");
         }
     }
     for (const auto& [k, bytes] : e.writes) {
         uint64_t from = 0, len = 0;
-        if (!trace_buffer(c, op_id, k, w, from, len) || len != bytes.size()) {
+        if (!trace_buffer(c, op_id, k, w, e.ret, from, len) || len != bytes.size() || bytes.empty()) {
             if (t.divergence.empty()) {
                 try {
                     t.divergence = std::format("call {}: cap.{} argument {} is not the recorded {}-byte buffer", e.seq, cap_op_name(op_id), k, bytes.size());
@@ -1885,9 +1952,11 @@ inline uint64_t replay_one(CapContext& c, CapTrace& t, uint32_t op_id, const abi
     // captured output streams are telemetry, not a side effect: the replayed unit's own bytes
     const CapPolicy& P = *c.policy;
     if (P.capture_stdio && e.error.empty()) {
-        const uint64_t base = op_id == kOpStdioWriteAt ? w[0] + w[1] : w[0];
+        // Phase 4.7.5: stdio_write_at's [buf + off, buf + off + n) as one slice of one region (no u64 wrap of buf + off)
+        const uint64_t off = op_id == kOpStdioWriteAt ? w[1] : 0;
         const uint64_t n = op_id == kOpStdioWriteAt ? w[2] : w[1];
-        if ((op_id == kOpStdioWrite || op_id == kOpStdioWriteAt || op_id == kOpStderrWrite) && in_bounds(c, base, n, false) && n == e.ret) {
+        const uint64_t base = w[0] + (slice_in_bounds(c, w[0], off, n, false) ? off : 0);
+        if ((op_id == kOpStdioWrite || op_id == kOpStdioWriteAt || op_id == kOpStderrWrite) && slice_in_bounds(c, w[0], off, n, false) && n == e.ret) {
             try {
                 (op_id == kOpStderrWrite ? c.telemetry.stderr_captured : c.telemetry.stdout_captured)
                     .append(reinterpret_cast<const char*>(uintptr_t(base)), size_t(n));
@@ -1916,7 +1985,7 @@ inline uint64_t dispatch(uint32_t op_id, abi::KernelCtx* ctx, uint64_t caller_rs
     CapTrace* t = c != nullptr && c->policy != nullptr && ctx == a.ctx && ctx != nullptr ? c->policy->trace : nullptr;
     if (t != nullptr && t->replay && !a.in_ffi && ctx->cap_ctx == static_cast<void*>(c) && c->ctx == ctx && regions_intact(*c, *ctx)) {
         open_stack_window(*c, caller_rsp);
-        return replay_one(*c, *t, op_id, ctx);
+        return replay_one(*c, *t, op_id, ctx, caller_rsp);
     }
 #ifdef _WIN32
     SetLastError(0);
@@ -1927,22 +1996,27 @@ inline uint64_t dispatch(uint32_t op_id, abi::KernelCtx* ctx, uint64_t caller_rs
     const uint64_t failures = c != nullptr ? c->telemetry.failures : 0;
     const uint64_t r = dispatch_live(op_id, ctx, caller_rsp);
     if (c == nullptr) return r;
-    if (c->telemetry.failures == failures && op_id != kOpLastError) c->telemetry.last_error_code = r == kNetTimeout ? cap_err_pack(kErrTimeout, 0) : 0;
+    // Phase 4.7.5: UINT64_MAX - 1 is a timeout only for the operations whose contract says so (a receive or a key read); any
+    // other operation (cap.parallel_for's worker sum, cap.ffi_call's result) may return that value as an ordinary success
+    const bool timed = op_id == kOpNetRecv || op_id == kOpNetRecvAt || op_id == kOpNetUdpRecvFrom || op_id == kOpTtyReadKey;
+    if (c->telemetry.failures == failures && op_id != kOpLastError) c->telemetry.last_error_code = timed && r == kNetTimeout ? cap_err_pack(kErrTimeout, 0) : 0;
     if (t != nullptr && !t->replay) {
         try {
             CapTraceEntry e;
             e.seq = t->seq++;
             e.op = op_id;
             const auto w = trace_args(ctx, op_id);
-            e.args = trace_scalars(op_id, w);
+            e.args = trace_scalars(*c, op_id, w);
             e.ret = r;
             e.last_error_code = c->telemetry.last_error_code;
-            if (c->telemetry.failures != failures) e.error = c->telemetry.last_error;
+            const bool failed = c->telemetry.failures != failures;
+            if (failed) e.error = c->telemetry.last_error;
             e.io_ops = c->telemetry.io_ops;
             e.io_bytes = c->telemetry.io_bytes;
-            for (size_t k = 0; k < abi::kCapArgsMax; ++k) {
+            // Phase 4.7.5: a failed or timed-out call stored nothing the unit may rely on: no buffer snapshot
+            for (size_t k = 0; k < abi::kCapArgsMax && !failed && !(timed && r == kNetTimeout); ++k) {
                 uint64_t from = 0, len = 0;
-                if (trace_buffer(*c, op_id, k, w, from, len)) e.writes.emplace_back(uint8_t(k), std::string(reinterpret_cast<const char*>(uintptr_t(from)), size_t(len)));
+                if (trace_buffer(*c, op_id, k, w, r, from, len)) e.writes.emplace_back(uint8_t(k), std::string(reinterpret_cast<const char*>(uintptr_t(from)), size_t(len)));
             }
             t->entries.push_back(std::move(e));
         } catch (...) {

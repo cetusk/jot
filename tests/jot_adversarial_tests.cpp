@@ -15002,15 +15002,15 @@ void limits(const fs::path& dir) {
         p.add("  %h:u64 = "+create);
         p.add("}");
         p.eq(create,"%none");
-        p.eq(close+(net ? "(64)" : "(65600)"),"0");  // arena handles: generation << 16 | slot
-        p.eq(create,net ? "64" : "131136");
+        p.eq(close+"(65600)","0");  // arena and (Phase 4.7.5) socket handles: generation << 16 | slot
+        p.eq(create,"131136");
         if (net) {
             p.add("%timeout:u64 = isub(%none, 1)");
-            p.eq("cap.net_udp_recv_from(64, B, 64, M, 1)","%timeout");
-            p.eq("cap.net_send(64, V, 1)","%none");
-            p.eq("cap.net_close(64)","0");
-            p.eq("cap.net_tcp_listen(%ip, 0)","64");
-            p.eq("cap.net_send(64, V, 1)","%none");
+            p.eq("cap.net_udp_recv_from(131136, B, 64, M, 1)","%timeout");
+            p.eq("cap.net_send(131136, V, 1)","%none");
+            p.eq("cap.net_close(131136)","0");
+            p.eq("cap.net_tcp_listen(%ip, 0)","196672");
+            p.eq("cap.net_send(196672, V, 1)","%none");
         }
         const std::string grant = net ? "net" : "alloc";
         put(dir/"probe44.jots",unit(grant,p.body(),{},2));

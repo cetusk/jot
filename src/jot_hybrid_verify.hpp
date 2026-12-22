@@ -142,6 +142,7 @@
 #include <deque>
 #include <expected>
 #include <format>
+#include <future>
 #include <functional>
 #include <limits>
 #include <map>
@@ -8033,6 +8034,31 @@ private:
                     violation(i, std::format("{}: the workers write argument {} but {} is a read-only region", name, k, M_.params[size_t(b.region)].name));
                     return false;
                 }
+                // Phase 4.7.5: the region holds at least the worker's literal In / Out bytes: its own literal extent, or (a
+                // symbolic extent) the req arena.reserve_va max_bytes every call guarantees; nothing else is a static size.
+                const GV wid = s.cap_args[0];
+                if (wid.k == GV::Const && wid.c < M_.parallel_workers.size()) {
+                    const UnitModel::Fn* wf = M_.find_fn(M_.parallel_workers[size_t(wid.c)]);
+                    const size_t wk = sig[k] == 'I' ? 2 : 3;
+                    const Param& cp = M_.params[size_t(b.region)];
+                    const auto lit_bytes = [](const Param& p) -> std::optional<uint64_t> {
+                        const auto n = tcb_detail::parse_uint(p.size_expr);
+                        if (!n || p.elem_bytes == 0 || *n > (uint64_t(1) << 40) / p.elem_bytes) return std::nullopt;
+                        return *n * p.elem_bytes;
+                    };
+                    std::optional<uint64_t> have = lit_bytes(cp);
+                    if (!have) {
+                        for (const auto& ar : M_.arena) {
+                            if (ar.region == cp.name) have = ar.max_bytes;
+                        }
+                    }
+                    const auto need = wf && wf->params.size() == 5 ? lit_bytes(wf->params[wk]) : std::nullopt;
+                    if (!need || !have || *have < *need) {
+                        violation(i, std::format("{}: argument {} ({}) is not proven to hold the {} B the worker {} reads / writes", name, k, cp.name,
+                                                 need ? std::to_string(*need) : std::string("?"), wf ? wf->name : std::string("?")));
+                        return false;
+                    }
+                }
                 continue;
             }
             GV b = s.cap_args[k];
@@ -12682,15 +12708,32 @@ struct Split {  // the canonical partial sums of an unroll(U) loop (IrInterp::sp
     uint64_t unroll = 1;
     std::vector<char> acc;  // per iter value: kept as `unroll` partial sums
 };
+// Phase 4.7.5: hashes for the interpreter's hot tables (a statement address, an SSA name looked up by string_view)
+struct StmtPtrHash {
+    size_t operator()(const void* p) const noexcept { return size_t((uintptr_t(p) >> 4) * 0x9E3779B97F4A7C15ull); }
+};
+struct NameHash {
+    using is_transparent = void;
+    size_t operator()(std::string_view s) const noexcept {
+        uint64_t h = 0xCBF29CE484222325ull ^ s.size();
+        for (const char c : s) h = (h ^ uint8_t(c)) * 0x100000001B3ull;
+        return size_t(h ^ (h >> 29));
+    }
+};
 struct ParseCache {
     struct Entry {
         std::optional<decltype(parse_call(std::string_view{}, true))> call;
         std::optional<std::optional<Def>> def;
         std::optional<CfHead> head;
         std::optional<Split> split;
+        std::optional<std::optional<LoopHdr>> loop;  // Phase 4.7.5: wave.for header
     };
-    std::unordered_map<const Stmt*, Entry> at;
+    std::unordered_map<const Stmt*, Entry, StmtPtrHash> at;
+    // Phase 4.7.5: the field a struct.load_field / struct.store_field path names, per (cached) path argument and struct
+    std::unordered_map<const std::string*, std::pair<const StructDecl*, std::optional<FieldAccess>>, StmtPtrHash> fields;
     std::map<std::string, std::optional<ArithExpr>, std::less<>> expr;
+    // Phase 4.7.5: value_types of a body (the @wave or an @fn), computed once instead of on every interpreted call
+    std::unordered_map<const std::vector<Stmt>*, std::map<std::string, std::string, std::less<>>, StmtPtrHash> types;
 };
 
 // Phase 3.3: fexp.fast(x), the value both compilers must produce bit for bit. x is clamped to [-87.33654, 88.72284], k is the
@@ -12726,7 +12769,7 @@ public:
     // Runs @wave with the unit parameters bound in signature order (regions by index into regs_).
     std::optional<IVal> run_unit(const std::vector<IVal>& args) {
         Frame F;
-        F.types = value_types(M_.params, M_.wave->body);
+        F.types = &types_of(M_.params, M_.wave->body);
         for (size_t i = 0; i < M_.params.size() && i < args.size(); ++i) F.env[M_.params[i].name] = args[i];
         return run_body(M_.wave->body, F);
     }
@@ -12735,15 +12778,41 @@ public:
         Frame G;
         G.depth = 1;
         G.fn = &fn;
-        G.types = value_types(fn.params, fn.dir->body);
+        G.types = &types_of(fn.params, fn.dir->body);
         for (size_t k = 0; k < fn.params.size() && k < args.size(); ++k) G.env[fn.params[k].name] = args[k];
         return run_body(fn.dir->body, G);
     }
 
 private:
+    // Phase 4.7.5: the SSA values of one activation. A frame is reused by the next call at its depth: a value stamped with an
+    // older activation is unbound (exactly as in a fresh map), but its node and name are not allocated again.
+    class Env {
+        struct Slot {
+            IVal v;
+            uint64_t act = 0;
+        };
+        std::unordered_map<std::string, Slot, NameHash, std::equal_to<>> m_;
+        uint64_t act_ = 1;
+
+    public:
+        void activate(uint64_t a) { act_ = a; }
+        IVal& operator[](const std::string& k) {
+            Slot& s = m_[k];
+            if (s.act != act_) s = Slot{IVal{}, act_};
+            return s.v;
+        }
+        const IVal* find(std::string_view k) const {
+            const auto it = m_.find(k);
+            return it != m_.end() && it->second.act == act_ ? &it->second.v : nullptr;
+        }
+        bool contains(std::string_view k) const { return find(k) != nullptr; }
+        void erase(std::string_view k) {
+            if (const auto it = m_.find(k); it != m_.end()) it->second.act = 0;
+        }
+    };
     struct Frame {
-        std::map<std::string, IVal, std::less<>> env;
-        std::map<std::string, std::string, std::less<>> types;
+        Env env;
+        const std::map<std::string, std::string, std::less<>>* types = nullptr;  // ParseCache::types of the body
         int depth = 0;
         const UnitModel::Fn* fn = nullptr;  // nullptr: the @wave
     };
@@ -12752,6 +12821,8 @@ private:
     std::vector<RegionBuf>& regs_;
     ParseCache own_;
     ParseCache* cache_;
+    std::vector<std::unique_ptr<Frame>> pool_;  // Phase 4.7.5: call frames by caller depth
+    uint64_t activations_ = 1;
     std::optional<IVal> ret_;
     std::vector<IVal> yield_;
 
@@ -12765,10 +12836,28 @@ private:
         if (!d) d.emplace(parse_def(s.head));
         return *d;
     }
+    const std::map<std::string, std::string, std::less<>>& types_of(const std::vector<Param>& params, const std::vector<Stmt>& body) {
+        auto it = cache_->types.find(&body);
+        if (it == cache_->types.end()) it = cache_->types.emplace(&body, value_types(params, body)).first;
+        return it->second;
+    }
     const CfHead& head_of(const Stmt& s) {
         auto& h = cache_->at[&s].head;
         if (!h) h.emplace(parse_cf_head(s.head));
         return *h;
+    }
+    const std::optional<LoopHdr>& loop_of(const Stmt& s) {
+        auto& l = cache_->at[&s].loop;
+        if (!l) l.emplace(parse_loop(s.head));
+        return *l;
+    }
+    // `path` is an argument string of a cached Def / Call (stable for the cache's lifetime)
+    const std::optional<FieldAccess>& field_of(const StructDecl* sd, const std::string& path) {
+        auto it = cache_->fields.find(&path);
+        if (it == cache_->fields.end() || it->second.first != sd) {
+            it = cache_->fields.insert_or_assign(&path, std::pair{sd, field_access(M_.types, sd, path)}).first;
+        }
+        return it->second.second;
     }
     const std::optional<ArithExpr>& expr_of(std::string_view t) {
         auto it = cache_->expr.find(t);
@@ -12791,12 +12880,13 @@ private:
         return ret_;
     }
     std::string type_of(const Frame& F, std::string_view v) const {
-        auto it = F.types.find(trim(v));
-        return it == F.types.end() ? std::string{} : it->second;
+        if (!F.types) return {};
+        auto it = F.types->find(trim(v));
+        return it == F.types->end() ? std::string{} : it->second;
     }
     std::optional<IVal> val(Frame& F, std::string_view tok) {
         tok = trim(tok);
-        if (auto it = F.env.find(tok); it != F.env.end()) return it->second;
+        if (const IVal* v = F.env.find(tok)) return *v;
         if (auto n = parse_lit(tok)) return IVal{IVal::Int, *n, {}, -1};
         if (tok == "true" || tok == "false") return IVal{IVal::Int, tok == "true" ? 1u : 0u, {}, -1};
         if (const auto& e = expr_of(tok)) {  // Phase 2.3 computed index `%i + 1`: exact u64 (mod 2^64) arithmetic
@@ -13109,18 +13199,19 @@ private:
                 ret_ = IVal{IVal::Int, 0, {}, -1};
                 return St::Returned;
             }
+            // Phase 4.7.5: statement heads are parsed once per Stmt (ParseCache), not once per interpreted iteration
             if (h.starts_with("call.direct(")) {  // a standalone (void) helper call: effects only
-                auto c = parse_call(h);
+                const auto& c = call_of(s);
                 if (!c || c->args.empty() || !call_fn(c->args, F)) return St::Error;
                 continue;
             }
             if (h.starts_with("cap.")) {  // Phase 2.4 statement form: the u64 result is discarded
-                auto c = parse_call(h);
+                const auto& c = call_of(s);
                 if (!c || !cap_op(F, std::string_view(c->name).substr(4), c->args)) return St::Error;
                 continue;
             }
             if (h.starts_with("wave.return(")) {
-                auto c = parse_call(h);
+                const auto& c = call_of(s);
                 if (!c || c->args.size() != 1) return bad("malformed wave.return"), St::Error;
                 auto v = val(F, c->args[0]);
                 if (!v) return St::Error;
@@ -13139,7 +13230,7 @@ private:
                 continue;
             }
             if (h.starts_with("wave.cond(")) {
-                auto c = parse_call(h);
+                const auto& c = call_of(s);
                 if (!c || c->args.size() != 1) return bad("malformed wave.cond"), St::Error;
                 auto v = ival(F, c->args[0]);
                 if (!v) return St::Error;
@@ -13206,7 +13297,7 @@ private:
                 auto ix = ival(F, c->args[1]);
                 auto v = val(F, c->args[3]);
                 if (!r || !ix || !v) return St::Error;
-                const auto fld = field_access(M_.types, M_.types.find_struct(r->elem), c->args[2]);
+                const auto& fld = field_of(M_.types.find_struct(r->elem), c->args[2]);
                 if (!fld) return bad("struct.store_field of an unknown field"), St::Error;
                 const auto k = elem_of(F, *fld);
                 if (!k) return St::Error;
@@ -13290,7 +13381,7 @@ private:
             return true;
         };
         if (s.head.starts_with("wave.for ")) {
-            auto L = parse_loop(s.head);
+            const auto& L = loop_of(s);
             if (!L) return bad("malformed wave.for");
             auto lb = ival(F, L->lb), ub = ival(F, L->ub), st = ival(F, L->step);
             if (!lb || !ub || !st || *st == 0) return bad("wave.for bounds are not evaluable");
@@ -13316,7 +13407,7 @@ private:
             // max_steps = N at N = 0, runs no iteration; an overflowing budget saturates like the hardware counter).
             std::optional<uint64_t> budget;
             for (const Stmt& b : s.body) {
-                auto c = parse_call(b.head);
+                const auto& c = call_of(b);
                 if (!c || c->name != "proof.terminates" || c->args.size() != 1) continue;
                 const std::string a(trim(c->args[0]));
                 if (!a.starts_with("max_steps = ")) continue;
@@ -13440,16 +13531,16 @@ private:
         for (const char op : {'+', '*'}) {
             const size_t p = e.find(op);
             if (p == std::string_view::npos) continue;
-            auto it = F.env.find(trim(e.substr(0, p)));
+            const IVal* it = F.env.find(trim(e.substr(0, p)));
             auto k = parse_lit(trim(e.substr(p + 1)));
-            if (it == F.env.end() || it->second.k != IVal::Int || !k) return std::nullopt;
-            const uint64_t v = it->second.u;
+            if (!it || it->k != IVal::Int || !k) return std::nullopt;
+            const uint64_t v = it->u;
             if (op == '+') return v > UINT64_MAX - *k ? UINT64_MAX : v + *k;
             return *k != 0 && v > UINT64_MAX / *k ? UINT64_MAX : v * *k;
         }
-        auto it = F.env.find(e);
-        if (it == F.env.end() || it->second.k != IVal::Int) return std::nullopt;
-        return it->second.u;
+        const IVal* it = F.env.find(e);
+        if (!it || it->k != IVal::Int) return std::nullopt;
+        return it->u;
     }
 
     // Phase 2.4: cap.<op>(args) on the reference host (region arguments by their base, scalars by value).
@@ -13524,10 +13615,13 @@ private:
             bad("call depth exceeds 16 (recursion?)");
             return std::nullopt;
         }
-        Frame G;
+        // Phase 4.7.5: the frame of depth F.depth + 1 (no other activation of that depth is live while this one runs)
+        while (pool_.size() <= size_t(F.depth)) pool_.push_back(std::make_unique<Frame>());
+        Frame& G = *pool_[size_t(F.depth)];
+        G.env.activate(++activations_);
         G.depth = F.depth + 1;
         G.fn = fn;
-        G.types = value_types(fn->params, fn->dir->body);
+        G.types = &types_of(fn->params, fn->dir->body);
         for (size_t k = 0; k < fn->params.size(); ++k) {
             auto v = val(F, a[k + 1]);
             if (!v) return std::nullopt;
@@ -13571,7 +13665,7 @@ private:
         }
         const std::string& op = d.op;
         const auto& a = d.args;
-        const std::string T = d.type;
+        const std::string& T = d.type;  // Phase 4.7.5: no copy per interpreted step
         const int bits = int_bits(T);
         IVal out;
         auto I = [&](size_t k) { return k < a.size() ? ival(F, a[k]) : std::optional<uint64_t>{}; };
@@ -13749,7 +13843,7 @@ private:
             if (!r || !ix) return false;
             const StructDecl* sd = M_.types.find_struct(r->elem);
             if (!sd) return bad("struct.load_field on a non-struct region");
-            const auto fld = field_access(M_.types, sd, a[2]);
+            const auto& fld = field_of(sd, a[2]);
             if (!fld) return bad("unknown struct field");
             const auto k = elem_of(F, *fld);
             if (!k) return false;
@@ -15298,15 +15392,25 @@ inline uint64_t max_corpus_elems(const Param& p) {
     if (!parse_lit(p.size_expr)) return kCorpusElems;
     return std::min(kMaxLiteralElems, std::max(uint64_t(1) << 17, kMaxLiteralBytes / std::max<uint64_t>(p.elem_bytes, 1)));
 }
+// Phase 4.7.5: the repetitions also shrink with the total bytes of all literal-extent regions (one per 32 KiB), so a unit with
+// many large literal regions (an application's state arrays) runs its floor of classes, not a corpus sized for small kernels.
+inline constexpr uint64_t kCorpusLiteralBytes = uint64_t(32) << 10;
 inline int corpus_reps(const UnitModel& M, int reps, int floor) {
-    uint64_t scale = 1;
+    uint64_t scale = 1, bytes = 0;
     for (const Param& p : M.params) {
         if (const auto k = p.region ? parse_lit(p.size_expr) : std::nullopt) {
-            scale = std::max(scale, (std::min(*k, kMaxLiteralElems) + kCorpusElems - 1) / kCorpusElems);
+            const uint64_t n = std::min(*k, kMaxLiteralElems);
+            scale = std::max(scale, (n + kCorpusElems - 1) / kCorpusElems);
+            bytes += std::min(n * std::max<uint64_t>(p.elem_bytes, 1), kMaxLiteralBytes);
         }
     }
+    scale = std::max(scale, bytes / kCorpusLiteralBytes);
     return std::min(reps, std::max(floor, int(uint64_t(reps) / scale)));
 }
+// Phase 4.7.5: once a corpus loop has run its floor of repetitions (every host / data class it promises), it stops when the IR
+// interpreter has spent this many steps in it: a unit whose every run is a whole application stays within seconds.
+inline constexpr uint64_t kCorpusStepCap = 24'000'000;
+inline bool corpus_capped(int rep, int floor, uint64_t ir_steps) { return rep >= floor && ir_steps >= kCorpusStepCap; }
 
 // Fills a region's bytes: mode 0 random bits, 1 small values, 2 ascending (with duplicates), 3 specials.
 inline void fill_region(const UnitModel& M, RegionBuf& r, uint64_t count, int mode, Rng& g) {
@@ -16876,12 +16980,17 @@ private:
         if (last_refined_) return last_refined_callee_ ? WitnessKind::ModularCallee : WitnessKind::HoudiniInv;
         if (F.pow2_masked.contains(itok)) return WitnessKind::Pow2Mask;
         if (shared_ && F.fn) return WitnessKind::ModularCallee;
-        bool guard = false, loop = false;
+        bool guard = false, loop = false, iv = false;
+        // Phase 4.7.5: an index that is (an affine offset of) the induction variable of an enclosing wave.for is bounded by
+        // that loop's range, whatever guards also enclose it
+        const std::string_view base = itok.substr(0, std::min(itok.find(' '), itok.find('+')));
         for (size_t k = 0; k < path_.size() && k < path_labels_.size(); ++k) {
             const std::string& l = path_labels_[k];
             loop |= l.starts_with("wave.for");
+            if (l.starts_with("wave.for ") && !base.empty()) iv |= std::string_view(l).substr(9, l.find(' ', 9) - 9) == base;
             guard |= l.starts_with("wave.if") || l.starts_with("wave.cond") || l.starts_with("wave.switch");
         }
+        if (iv) return WitnessKind::AffineBound;
         if (guard) return WitnessKind::DominatingGuard;
         if (loop) return WitnessKind::AffineBound;
         return last_structural_ ? WitnessKind::AigStrash : WitnessKind::Direct;
@@ -17386,7 +17495,13 @@ private:
                 field_check(F, h, c->args[0], c->args[2]);
                 continue;
             }
-            if (auto d = parse_def(h)) {
+            if (auto c = parse_call(h, true); c && c->name == "enum.store" && c->args.size() >= 3) {  // Phase 4.7.5: tag + payload row
+                access(F, h, c->args[0], c->args[1], 1, true);
+                continue;
+            }
+            // Phase 4.7.5: a standalone `call.direct(fn, ...)` of a `-> void` @fn is a typed "void" Def, so its body is walked
+            // (or deferred) like any other call instead of being skipped.
+            if (auto d = call_or_def(h)) {
                 def(*d, h, F);
                 continue;
             }
@@ -17903,7 +18018,9 @@ private:
             if (v.k != SymV::Bv) return std::nullopt;
             return v.b;
         };
-        auto put = [&](SymV v) { F.env[d.lhs] = std::move(v); };
+        auto put = [&](SymV v) {
+            if (!d.lhs.empty()) F.env[d.lhs] = std::move(v);  // a void call.direct statement binds nothing
+        };
         auto putb = [&](const bv::BV& b) { put(bvs(canon(b, T))); };
         if (op.starts_with("local.buf")) {  // Phase 4.3: a zeroed frame-local region of constant length N
             const auto lt = parse_local_type(T);
@@ -18096,6 +18213,11 @@ private:
             put(typed_fresh(d.lhs, T));
             return;
         }
+        if ((op == "enum.tag" && a.size() == 2) || (op == "enum.payload" && a.size() == 4)) {  // Phase 4.7.5: row inside |E|
+            access(F, head, a[0], a[1], 1, false);
+            put(typed_fresh(d.lhs, T));
+            return;
+        }
         if (op.starts_with("cap.")) {  // Phase 2.4
             SymV r = cap_io(F, head, std::string_view(op).substr(4), a);
             put(r.k == SymV::Bv ? bvs(canon(r.b, T)) : typed_fresh(d.lhs, T));
@@ -18115,7 +18237,7 @@ private:
             if (shared_ && (!emit_ || (modular_proof(*fn).ok && regions_suffice(*fn, G)))) {
                 modular += emit_;
                 SymV r = typed_fresh(d.lhs, T);
-                if (r.k == SymV::Bv) {
+                if (r.k == SymV::Bv && !d.lhs.empty() && T != "void") {  // a void call has no result to refine
                     deferred_.push_back(std::make_shared<Deferred>(path_, nullptr, fn, std::move(G), std::vector<bv::BV>{}, std::vector<bv::BV>{r.b}));
                 }
                 return put(std::move(r));
@@ -20112,13 +20234,17 @@ inline std::string fill_inputs(const UnitModel& M, Inputs& in, uint64_t n, int r
 
 inline void differential(const UnitModel& M, std::span<const XInst> A, TierReport& R, OracleStats& S) {
     static constexpr uint64_t kNs[] = {0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 33, 64, 100};
+    // Phase 4.7.5: without a trip dimension (only literal extents) every N is the same run: one class (as p22::differential)
+    static constexpr uint64_t kOne[] = {1};
+    const bool no_dim = M.const_extents();
+    const std::span<const uint64_t> dims = no_dim ? std::span<const uint64_t>(kOne) : std::span<const uint64_t>(kNs);
     Rng g{0xA5A5'5A5A'1234'5678ull ^ uint64_t(std::hash<std::string>{}(M.unit))};
     size_t failures = 0, runs = 0;
-    uint64_t cap_ops = 0, cap_fails = 0, out_bytes = 0;
+    uint64_t cap_ops = 0, cap_fails = 0, out_bytes = 0, ir_steps = 0;
     p22::ParseCache cache;
-    for (uint64_t n : kNs) {
-        const int reps = p22::corpus_reps(M, n <= 9 ? 24 : 10, 4);
-        for (int rep = 0; rep < reps && failures == 0; ++rep) {
+    for (uint64_t n : dims) {
+        const int floor = 4, reps = p22::corpus_reps(M, n <= 9 ? 24 : 10, floor);
+        for (int rep = 0; rep < reps && failures == 0 && !p22::corpus_capped(rep, floor, ir_steps); ++rep) {
             Inputs in;
             if (const std::string why = fill_inputs(M, in, n, rep, g); !why.empty()) {
                 fail(R, "tier1.p23_mc_binding", "@axiom", std::format("N = {} run {}: {}", n, rep, why));
@@ -20126,6 +20252,7 @@ inline void differential(const UnitModel& M, std::span<const XInst> A, TierRepor
             }
             const HostedRun H = run_both(M, A, in, g, corpus_host(M, g, rep), &cache);
             S.ir_steps += H.I.steps;
+            ir_steps += H.I.steps;
             if (!H.I.ok) {
                 fail(R, "tier1.p23_interp", "@wave", std::format("N = {} run {}: {}", n, rep, H.I.err));
                 ++failures;
@@ -20147,11 +20274,11 @@ inline void differential(const UnitModel& M, std::span<const XInst> A, TierRepor
         }
     }
     if (!failures) {
-        R.proofs.push_back(std::format("Phase 2.3 differential binding: {} runs over every capacity / dimension class ({} in 0..100, req proof.pow2 "
+        R.proofs.push_back(std::format("Phase 2.3 differential binding: {} runs over every capacity / dimension class ({}, req proof.pow2 "
                                        "capacities 1..64, bounded extents, UTF-8 byte classes, special / small / ascending / random data): "
                                        "machine == @wave / @fn semantics bit-exactly (result, every region byte, rsp, rbx/rbp/rsi/rdi/r12..r15, "
                                        "xmm6..xmm15)",
-                                       runs, M.trip_name()));
+                                       runs, no_dim ? std::string("constant extents, no trip dimension") : M.trip_name() + " in 0..100"));
         ++R.obligations;
         if (M.phase24()) {
             R.proofs.push_back(std::format("Phase 2.4 reference-host binding of a Phase 2.3 unit: {} admitted capability operations ({} failing outcomes), "
@@ -20918,8 +21045,9 @@ inline void tier3(const UnitModel& M, std::span<const XInst> X0, TierReport& R) 
     size_t zt_runs = 0, zt_oracle = 0;
     p22::ParseCache cache;
     std::string zt_fail;
-    const int zt_reps = p22::corpus_reps(M, 256, 16);
-    for (int rep = 0; rep < zt_reps && zt_fail.empty(); ++rep) {
+    const int zt_floor = 16, zt_reps = p22::corpus_reps(M, 256, zt_floor);
+    uint64_t zt_steps = 0;
+    for (int rep = 0; rep < zt_reps && zt_fail.empty() && !p22::corpus_capped(rep, zt_floor, zt_steps); ++rep) {
         Inputs in;
         in.argv.assign(M.params.size(), 0);
         std::string dims;
@@ -20957,6 +21085,7 @@ inline void tier3(const UnitModel& M, std::span<const XInst> X0, TierReport& R) 
             std::optional<CapHost> h = corpus_host(M, g, rep % 4 == 3 ? rep : 0);
             if (rep % 4 != 3) h->nonempty_args(4);
             const HostedRun H = run_both(M, A, in, g, std::move(h), &cache);
+            zt_steps += H.I.steps;
             if (!H.diff.empty()) {
                 zt_fail = std::format("({} ): {}", dims, H.diff);
                 break;
@@ -20971,6 +21100,7 @@ inline void tier3(const UnitModel& M, std::span<const XInst> X0, TierReport& R) 
             continue;
         }
         IRun I = run_ir(M, in, nullptr, &cache);
+        zt_steps += I.steps;
         MRun Mr = run_machine(M, A, in, g);
         if (!I.ok || !Mr.ok) {
             zt_fail = std::format("({} ): {}", dims, !Mr.ok ? "machine: " + Mr.err : "IR: " + I.err);
@@ -21012,13 +21142,17 @@ inline void tier3(const UnitModel& M, std::span<const XInst> X0, TierReport& R) 
     }
     // (b) bounded translation validation at small dimensions x capacity classes
     static constexpr uint64_t kNs[] = {1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33};
+    static constexpr uint64_t kOne[] = {1};  // Phase 4.7.5: constant extents: every N is the same run
     size_t bt = 0;
     std::string bt_fail;
-    for (uint64_t n : kNs) {
-        for (int rep = 0; rep < p22::corpus_reps(M, 6, 2) && bt_fail.empty(); ++rep) {
+    uint64_t bt_steps = 0;
+    const int bt_floor = 2, bt_reps = p22::corpus_reps(M, 6, bt_floor);
+    for (uint64_t n : no_dim ? std::span<const uint64_t>(kOne) : std::span<const uint64_t>(kNs)) {
+        for (int rep = 0; rep < bt_reps && bt_fail.empty() && !p22::corpus_capped(rep, bt_floor, bt_steps); ++rep) {
             Inputs in;
             if (bt_fail = fill_inputs(M, in, n, rep, g); !bt_fail.empty()) break;
             const HostedRun H = run_both(M, A, in, g, corpus_host(M, g, rep), &cache);
+            bt_steps += H.I.steps;
             if (!H.diff.empty()) bt_fail = std::format("{} = {} run {}: {}", M.trip_name(), n, rep, H.diff);
             ++bt;
         }
@@ -21084,11 +21218,11 @@ inline void tier3(const UnitModel& M, std::span<const XInst> X0, TierReport& R) 
     if (R.diagnostics.empty()) {
         std::string fns;
         for (const UnitModel::Fn& f : M.fns) fns += std::format("{}{} (stack_bound {})", fns.empty() ? "" : ", ", f.name, f.stack_bound);
-        R.proofs.push_back(std::format("Phase 2.3 bounded translation validation: {} runs at {} in [1, 33] x capacity / extent classes, machine == IR "
+        R.proofs.push_back(std::format("Phase 2.3 bounded translation validation: {} runs at {} x capacity / extent classes, machine == IR "
                                        "bit-exactly; nested step budgets: {} wave.while ({} nested in a wave.while), {} hardware counter loops, {} nested "
                                        "pairs with distinct counters re-armed inside the outer body and untouched by the inner loop; call graph: {} "
                                        "(certificate depth {}, worst-case stack {} B)",
-                                       bt, M.trip_name(), whiles, nested, counters, pairs, fns.empty() ? "no @fn helpers" : "@module helpers " + fns,
+                                       bt, no_dim ? std::string("constant extents") : M.trip_name() + " in [1, 33]", whiles, nested, counters, pairs, fns.empty() ? "no @fn helpers" : "@module helpers " + fns,
                                        M.cert_cg_depth, M.cert_cg_stack));
         ++R.obligations;
     }
@@ -24104,9 +24238,14 @@ inline HybridVerifyReport verify_hybrid(const UnitIR& ir, std::span<const uint8_
     const hv::Timer t;
     HybridVerifyReport rep;
     const auto P = hv::prepare(ir, code, tcb_cert);
+    // Phase 4.7.5: the three tiers only read the prepared model (no shared mutable state: every solver, interpreter, emulator
+    // and cache is local to its tier), so Tier 2 and Tier 3 run on their own threads while Tier 1 runs here; each report is
+    // exactly what the sequential order produced.
+    auto t2 = std::async(std::launch::async, [&] { return hv::tier2_smt(*P); });
+    auto t3 = std::async(std::launch::async, [&] { return hv::tier3_loop(*P); });
     rep.tier1 = hv::tier1_algebra(*P);
-    rep.tier2 = hv::tier2_smt(*P);
-    rep.tier3 = hv::tier3_loop(*P);
+    rep.tier2 = t2.get();
+    rep.tier3 = t3.get();
     rep.verified = rep.tier1.pass && rep.tier2.pass && rep.tier3.pass;
     // Bind the verdict to what was actually verified (not to what the certificate claims).
     rep.sha256_ir = merkle_root(ir);

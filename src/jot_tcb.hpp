@@ -1420,7 +1420,13 @@ public:
     // visit(stmt, facts): every statement of the body in program order, with the facts in scope in front of it
     template <class Visit>
     void walk(const std::vector<Stmt>& body, Visit&& visit) {
-        block(body, visit, types_, {}, {});
+        walk(body, visit, [] {}, [] {});
+    }
+    // Phase 4.7.5: enter() before the statements of a nested block (a loop body, a wave.if / wave.else arm, a case), leave() after
+    // them, so a visitor can keep its own per-block state (nothing a block learns leaks into its siblings or its parent).
+    template <class Visit, class Enter, class Leave>
+    void walk(const std::vector<Stmt>& body, Visit&& visit, Enter&& enter, Leave&& leave) {
+        block(body, visit, enter, leave, types_, {}, {});
     }
 
 private:
@@ -1457,8 +1463,8 @@ private:
         if (!is_u64(T, l)) return std::nullopt;
         return IndexFact{it->second.args[0], 0, l, std::nullopt, true};
     }
-    template <class Visit>
-    void block(const std::vector<Stmt>& body, Visit&& visit, SsaTypes T, Defs D, Facts F) {
+    template <class Visit, class Enter, class Leave>
+    void block(const std::vector<Stmt>& body, Visit&& visit, Enter&& enter, Leave&& leave, SsaTypes T, Defs D, Facts F) {
         std::vector<std::pair<std::string, std::string>> pending;  // the results of a wave.if are not visible in its wave.else
         for (const Stmt& s : body) {
             const std::string_view h = s.head;
@@ -1498,7 +1504,9 @@ private:
                         if (auto f = guard(h.substr(9, close - 9), ti, di)) fi.push_back(std::move(*f));
                     }
                 }
-                block(s.body, visit, std::move(ti), std::move(di), std::move(fi));
+                enter();
+                block(s.body, visit, enter, leave, std::move(ti), std::move(di), std::move(fi));
+                leave();
             }
             if (!starts_with(h, "%") || b.results.size() != 1) {
                 pending = std::move(b.results);
@@ -1814,17 +1822,26 @@ inline bool check_scalar_guards(const UnitIR& ir, Diag&& diag) {
                 params.push_back(std::move(ps));
             }
         }
-        std::map<std::string, std::set<std::string, std::less<>>, std::less<>> compared;  // name -> what a cmp.* compared it with
-        std::map<std::string, std::pair<std::string, uint64_t>, std::less<>> plus;         // %j -> (%k, c): %j = iadd(%k, c)
-        std::map<std::string, uint64_t, std::less<>> konst;                                // %n -> K: %n = const.u64(K)
-        std::map<std::string, std::string, std::less<>> vtype;                             // %v -> its declared type text
+        // Phase 4.7.5: what the statements of a block learn is scoped to that block (and the blocks it encloses): a comparison, an
+        // iadd chain, a const.u64 or a type bound in a wave.if arm does not leak into its wave.else sibling or behind the block.
+        struct Scope {
+            std::map<std::string, std::set<std::string, std::less<>>, std::less<>> compared;  // name -> what a cmp.* compared it with
+            std::map<std::string, std::pair<std::string, uint64_t>, std::less<>> plus;         // %j -> (%k, c): %j = iadd(%k, c)
+            std::map<std::string, uint64_t, std::less<>> konst;                                // %n -> K: %n = const.u64(K)
+            SsaTypes vtype;                                                                    // %v -> its declared type text
+        };
+        std::vector<Scope> scopes(1);
         const auto literal = [&](std::string_view e) -> std::optional<uint64_t> {
+            const auto& konst = scopes.back().konst;
             e = trim(e);
             if (const auto v = parse_uint(e)) return v;
             const auto it = konst.find(e);
             return it != konst.end() ? std::optional<uint64_t>(it->second) : std::nullopt;
         };
+        const auto enter = [&] { scopes.push_back(scopes.back()); };
+        const auto leave = [&] { scopes.pop_back(); };
         IndexFacts(params).walk(d.body, [&](const Stmt& s, const std::vector<IndexFact>& facts) {
+            auto& [compared, plus, konst, vtype] = scopes.back();
             const std::string_view h = s.head;
             if (const size_t lb = h.find(" = local.buf<"); lb != std::string_view::npos && starts_with(h, "%")) {
                 const std::string_view lhs = h.substr(0, lb);
@@ -1837,7 +1854,10 @@ inline bool check_scalar_guards(const UnitIR& ir, Diag&& diag) {
             // ---- the access, judged with what was known in front of it
             const size_t eq = h.find(" = ");
             const std::string_view rhs = starts_with(h, "%") && eq != std::string_view::npos ? h.substr(eq + 3) : h;
-            const bool store = starts_with(h, "store.scalar(") || starts_with(h, "store.vec(");
+            // Phase 4.7.5: every store form (store.scalar( / store.scalar<T>( / store.vec( / store.vec<N>( / store.vec_nt<N>( /
+            // store.masked<N>( -- the masked tail answers for its first lane, the mask for the others)
+            const bool vstore = starts_with(h, "store.vec(") || starts_with(h, "store.vec<") || starts_with(h, "store.vec_nt<");
+            const bool store = vstore || starts_with(h, "store.scalar(") || starts_with(h, "store.scalar<") || starts_with(h, "store.masked<");
             const bool load = !store && rhs != h && (starts_with(rhs, "load.scalar<") || starts_with(rhs, "load.vec<"));
             if (load || store) {
                 const auto c = parse_call(rhs, true);
@@ -1857,7 +1877,9 @@ inline bool check_scalar_guards(const UnitIR& ir, Diag&& diag) {
                     }
                     uint64_t lanes = 1;
                     if (starts_with(rhs, "load.vec<")) lanes = lanes_of(c->name.substr(c->name.find('<')));
-                    if (starts_with(h, "store.vec(") && c->args.size() >= 3) {
+                    if (vstore && c->name.find('<') != std::string::npos) {  // store.vec<N> / store.vec_nt<N>: N lanes
+                        lanes = lanes_of(c->name.substr(c->name.find('<')));
+                    } else if (vstore && c->args.size() >= 3) {  // store.vec(R, %i, %v): the lanes of %v's type
                         if (const auto t = vtype.find(trim(c->args[2])); t != vtype.end()) lanes = lanes_of(t->second);
                     }
                     if (R != extent.end() && !chain.empty()) {
@@ -1891,7 +1913,7 @@ inline bool check_scalar_guards(const UnitIR& ir, Diag&& diag) {
                 }
             }
             // ---- what the statement binds: a new binding forgets the old one's comparisons and definitions
-            const SsaBinds b = ssa_binds(h, {}, params);
+            const SsaBinds b = ssa_binds(h, vtype, params);
             for (const auto* v : {&b.inner, &b.results}) {
                 for (const auto& [n, ty] : *v) {
                     compared.erase(n);
@@ -1924,7 +1946,7 @@ inline bool check_scalar_guards(const UnitIR& ir, Diag&& diag) {
             } else if (c->name == "const.u64" && c->args.size() == 1) {
                 if (const auto v = parse_uint(trim(c->args[0]))) konst[name] = *v;
             }
-        });
+        }, enter, leave);
     }
     return ok;
 }
@@ -3520,11 +3542,24 @@ inline IrCheckResult verify_ir(const UnitIR& ir) {
                     for (int k = 0; k < 2; ++k) {
                         const IrContract::IrParamSpec& wp = w->params[size_t(2 + k)];
                         const IrContract::IrParamSpec& cp = k == 0 ? *pi : *po;
-                        const auto cb = region_bytes(cp);
-                        if (wp.elem_type != cp.elem_type || (cb && *cb < *region_bytes(wp))) {
+                        // Phase 4.7.5: the bytes the caller's region is statically known to hold: N * sizeof(T) for a literal extent,
+                        // else (an @axiom region with a symbolic extent) its req arena.reserve_va max_bytes, which every call of the
+                        // @wave guarantees. A symbolic region without one gives the worker no proven size: refused.
+                        std::optional<uint64_t> cb = region_bytes(cp);
+                        if (!cb && entry && &cp != &table) {
+                            const size_t ix = size_t(&cp - c.params.data());
+                            for (const auto& ar : c.arena_reqs) {
+                                if (ar.param_index == ix) cb = ar.max_bytes;
+                            }
+                        }
+                        if (wp.elem_type != cp.elem_type || !cb || *cb < *region_bytes(wp)) {
                             add("ir.parallel_region", where,
-                                std::format("cap.parallel_for: {} '{}: {}' does not provide the worker's {} ({})", k == 0 ? "SharedIn" : "MutOut",
-                                            cp.name, cp.type_text, wp.name, wp.type_text));
+                                !cb && wp.elem_type == cp.elem_type
+                                    ? std::format("cap.parallel_for: {} '{}: {}' has a symbolic extent and no req arena.reserve_va size, so it is "
+                                                  "not proven to provide the worker's {} ({}, {} B)",
+                                                  k == 0 ? "SharedIn" : "MutOut", cp.name, cp.type_text, wp.name, wp.type_text, *region_bytes(wp))
+                                    : std::format("cap.parallel_for: {} '{}: {}' does not provide the worker's {} ({})", k == 0 ? "SharedIn" : "MutOut",
+                                                  cp.name, cp.type_text, wp.name, wp.type_text));
                         }
                     }
                 }

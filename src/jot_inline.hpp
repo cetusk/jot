@@ -162,7 +162,7 @@ inline std::string map_tokens(std::string_view h, F&& f) {
             while (e < h.size() && id_char(h[e])) ++e;
             const char nx = e < h.size() ? h[e] : '\0';
             const std::string_view tok = h.substr(i, e - i);
-            if (nx == '.' || nx == '(' || nx == '<' || nx == '>' || nx == ':') out += tok;
+            if (nx == '.' || nx == '(' || nx == '<' || nx == '>' || nx == ':' || nx == '=') out += tok;  // align=32: a keyword argument
             else out += f(tok, false);
             i = e;
             continue;
@@ -218,7 +218,7 @@ inline Callee analyze(const Directive& d, const std::set<std::string>& workers) 
     const std::string ret = std::string(trim_sv(std::string_view(d.header).substr(arrow + 4)));
     c.void_ret = ret == "void";
     if (!c.void_ret && !scalar_type(ret)) return c.why_not = "result is not a scalar", c;
-    static constexpr std::string_view kKeywords[] = {"to", "step", "unroll", "iter", "steps", "max_steps", "true", "false"};
+    static constexpr std::string_view kKeywords[] = {"to", "step", "unroll", "iter", "steps", "max_steps", "true", "false", "align"};
     for (const std::string& p : split_top(std::string_view(d.header).substr(open + 1, close - open - 1))) {
         const size_t colon = p.find(':');
         if (colon == std::string::npos) return c.why_not = "a parameter without a type", c;

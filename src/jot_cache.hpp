@@ -556,10 +556,8 @@ inline std::optional<std::vector<uint8_t>> read_all(const std::filesystem::path&
     return out;
 }
 #else
-inline std::optional<std::vector<uint8_t>> read_all(const std::filesystem::path& p, uint64_t limit) {
-    const HANDLE h = CreateFileW(p.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
-                                 FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return std::nullopt;
+// The whole content of an open file: a regular file on a disk (no reparse point, no directory) of at most `limit` bytes.
+inline std::optional<std::vector<uint8_t>> read_open(HANDLE h, uint64_t limit) {
     std::optional<std::vector<uint8_t>> out;
     BY_HANDLE_FILE_INFORMATION info{};
     if (GetFileType(h) == FILE_TYPE_DISK && GetFileInformationByHandle(h, &info) &&
@@ -576,6 +574,13 @@ inline std::optional<std::vector<uint8_t>> read_all(const std::filesystem::path&
             if (n == b.size()) out = std::move(b);
         }
     }
+    return out;
+}
+inline std::optional<std::vector<uint8_t>> read_all(const std::filesystem::path& p, uint64_t limit) {
+    const HANDLE h = CreateFileW(p.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                                 FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return std::nullopt;
+    auto out = read_open(h, limit);
     CloseHandle(h);
     return out;
 }
@@ -652,7 +657,7 @@ inline bool write_new(const std::filesystem::path& p, std::span<const uint8_t> d
         if (!WriteFile(h, data.data() + done, DWORD(std::min<size_t>(data.size() - done, 1u << 30)), &put, nullptr) || put == 0) break;
         done += put;
     }
-    const bool ok = done == data.size();
+    const bool ok = done == data.size() && FlushFileBuffers(h);  // Phase 4.7.5: durable before it gets its final name
     if (CloseHandle(h) && ok) return true;
     DeleteFileW(p.c_str());
     return false;
@@ -704,6 +709,15 @@ inline std::wstring current_user_sid() {
 }
 #endif
 
+#ifndef _WIN32
+// Phase 4.7.5: the directory of the key file is this user's, a real directory nobody else may write to, so no other user can
+// swap the key file or plant a name in it.
+inline bool private_dir(const std::filesystem::path& dir) {
+    struct stat st{};
+    return ::lstat(dir.c_str(), &st) == 0 && S_ISDIR(st.st_mode) && st.st_uid == ::geteuid() && (st.st_mode & 022) == 0;
+}
+#endif
+
 // Creates the key file if nobody did yet. The key is complete before it gets its final name (a hard link / a move that
 // never replaces), so a concurrent process reads either all of it or no file.
 inline bool create_cache_key(const std::filesystem::path& path) {
@@ -728,10 +742,16 @@ inline bool create_cache_key(const std::filesystem::path& path) {
 #else
     std::filesystem::create_directories(path.parent_path().parent_path(), ec);
     ::mkdir(path.parent_path().c_str(), 0700);
-    const std::filesystem::path tmp = temp_path_for(path);
+    const std::filesystem::path tmp = private_dir(path.parent_path()) ? temp_path_for(path) : std::filesystem::path{};
     if (write_new(tmp, key, 0600)) {
         ok = ::link(tmp.c_str(), path.c_str()) == 0;
-        ::unlink(tmp.c_str());
+        // Phase 4.7.5: a file system without hard links (drvfs, some FUSE mounts): a rename that, checked first, replaces nothing.
+        // Losing that narrow race only means a later process reads the other complete key.
+        if (!ok && (errno == EPERM || errno == EOPNOTSUPP || errno == ENOSYS || errno == EMLINK)) {
+            struct stat st{};
+            ok = ::lstat(path.c_str(), &st) != 0 && errno == ENOENT && ::rename(tmp.c_str(), path.c_str()) == 0;
+        }
+        ::unlink(tmp.c_str());  // (after a rename: no such name any more)
     }
 #endif
     secure_zero(key.data(), key.size());
@@ -741,13 +761,19 @@ inline bool create_cache_key(const std::filesystem::path& path) {
 // The key is trusted only as this user's private file: owned by the user, no access for others, 32 bytes.
 inline std::optional<Digest> load_cache_key(const std::filesystem::path& path) {
 #ifdef _WIN32
+    // Phase 4.7.5: the ACL is read from the very handle the key is read from (no reparse point is followed), so the file that was
+    // judged is the file that is read
+    const HANDLE h = CreateFileW(path.c_str(), GENERIC_READ | READ_CONTROL, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                                 FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return std::nullopt;
     PSID owner = nullptr;
     PACL dacl = nullptr;
     PSECURITY_DESCRIPTOR sd = nullptr;
     std::wstring who;
     bool single = false;
-    if (GetNamedSecurityInfoW(path.c_str(), SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION, &owner, nullptr, &dacl,
-                              nullptr, &sd) != ERROR_SUCCESS) {
+    if (GetSecurityInfo(h, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION, &owner, nullptr, &dacl, nullptr, &sd) !=
+        ERROR_SUCCESS) {
+        CloseHandle(h);
         return std::nullopt;
     }
     LPWSTR text = nullptr;
@@ -761,9 +787,11 @@ inline std::optional<Digest> load_cache_key(const std::filesystem::path& path) {
         single = a->Header.AceType == ACCESS_ALLOWED_ACE_TYPE && EqualSid(const_cast<DWORD*>(&a->SidStart), owner);
     }
     LocalFree(sd);
-    if (!single || who.empty() || who != current_user_sid()) return std::nullopt;
-    auto raw = read_all(path, 32);
+    std::optional<std::vector<uint8_t>> raw;
+    if (single && !who.empty() && who == current_user_sid()) raw = read_open(h, 32);
+    CloseHandle(h);
 #else
+    if (!private_dir(path.parent_path())) return std::nullopt;
     auto raw = read_all(path, 32, true);
 #endif
     if (!raw || raw->size() != 32) return std::nullopt;
