@@ -577,6 +577,9 @@ public:
             return std::unexpected(why);
         }
         if (fresh.cert_digest != presented.cert_digest) return std::unexpected("cuda.refused_digest_mismatch: re-verification yields a different certificate");
+        if (fresh.disjoint_digest != presented.disjoint_digest || !ptx_disjoint_mac_valid(presented)) {
+            return std::unexpected("cuda.refused_contract: the disjoint region contract differs from the certified disjoint_digest");
+        }
         const CudaDriver& d = CudaDriver::instance();
         if (auto c = d.make_current(); !c) return std::unexpected(c.error());
         CudaKernel k;
@@ -607,6 +610,9 @@ public:
         }
         if (b.policy.params_digest != b.cert.params_digest) {
             return std::unexpected("cuda.refused_contract: the verification policy binds a different launch contract");
+        }
+        if (compute_ptx_disjoint_digest(b.policy.disjoint) != b.cert.disjoint_digest || !ptx_disjoint_mac_valid(b.cert)) {
+            return std::unexpected("cuda.refused_contract: the disjoint region contract differs from the certified disjoint_digest");
         }
         auto k = load_verified_ptx(b.cert, b.ptx, b.policy);
         if (k) {

@@ -19517,8 +19517,8 @@ inline std::optional<CapHost> corpus_host(const UnitModel& M, Rng& g, int rep) {
     CapHost h(g.next(), M.ir_caps, kCapOpLast);
     p22::attach_parallel_model(h, M);  // Phase 4.4.5
     if (M.n_polls && rep % 3 != 0) h.trip_after = g.below(512);
-    if (rep % 9 == 8) h.max_ops = g.below(4);
-    if (rep % 11 == 10) h.max_bytes = g.below(24);
+    if (rep == 2 || rep % 9 == 8) h.max_ops = g.below(4);
+    if (rep == 3 || rep % 11 == 10) h.max_bytes = g.below(24);
     return h;
 }
 

@@ -16,7 +16,7 @@ Read [skills/jot/SKILL.md](skills/jot/SKILL.md) before authoring `.jots` units, 
 | `lib/` | Pure-`.jots` `@import` standard library (`math`, `prng`, `strconv`, `bytes`, `sort`, `dynvec`, `json`, `ecs`, `spatial`) |
 | `kernels/` | Certified HPC, AI, hard real-time (`proof.wcet_cycles` / `proof.zero_alloc`), and GPU PTX kernels |
 | `examples/` | Standalone zero-libc CLI applications (`pe-exe` / `elf-exe`) and language units |
-| `tests/` | Adversarial verification suite (`tests/jot_adversarial_tests.cpp`, 49 suites + 1,570 `--review` checks) |
+| `tests/` | Adversarial verification suite (`tests/jot_adversarial_tests.cpp`, 50 suites + 1,575 Win / 1,577 Linux `--review` checks; supports `--suite <N>`) |
 | `scripts/` | Dual-OS builds (`build.ps1`, `build_linux.sh`), 3-stage bootstrap (`bootstrap_stage1.{ps1,sh}`), hygiene & WSL wrappers (`check_hygiene.ps1`, `safe_wsl.ps1`) |
 | `docs/` | Architecture, protocol specification, roadmap, phase specs, and benchmark report |
 
@@ -31,7 +31,7 @@ powershell -ExecutionPolicy Bypass -File scripts\build.ps1
 .\bin\jot.exe run app.jots --sandbox .\work --allow stdio,fs_read --record run.jotlog   # sandboxed run + JOT-TRACE/1 capability log
 .\bin\jot.exe run --replay run.jotlog                  # deterministic replay of the recorded run
 .\bin\jot.exe build app.jots --format pe-exe -o app.exe --emit-map   # + app.exe.jotmap (PC -> file:line)
-.\bin\jot_tests.exe                                     # 49 adversarial suites (add --review for full sweep)
+.\bin\jot_tests.exe                                     # 50 adversarial suites (--suite <N> for one, --review for full sweep)
 powershell -ExecutionPolicy Bypass -File scripts\bootstrap_stage1.ps1
 ```
 

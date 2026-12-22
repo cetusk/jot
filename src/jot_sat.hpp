@@ -520,6 +520,7 @@ struct ProofResult {
     bool refuted = false;     // SAT: counterexample found
     bool structural = false;  // the property folded to TRUE inside the AIG (no search needed)
     std::vector<std::pair<std::string, uint64_t>> counterexample;
+    std::vector<std::pair<std::string, uint64_t>> property_counterexample;  // variables in the failed property's COI
     size_t aig_nodes = 0;
     size_t cnf_vars = 0;
     size_t cnf_clauses = 0;
@@ -531,8 +532,9 @@ struct ProofResult {
 // Phase 4.7C: the one rendering of a counterexample (every assignment, never truncated): " name=value" per cone-of-influence
 // variable, decimal below 2^16 and hexadecimal above.
 inline std::string format_counterexample(const ProofResult& pr) {
+    const auto& ce = pr.property_counterexample.empty() ? pr.counterexample : pr.property_counterexample;
     std::string out;
-    for (const auto& [n, v] : pr.counterexample) {
+    for (const auto& [n, v] : ce) {
         out += ' ';
         out += n;
         out += '=';
@@ -715,16 +717,18 @@ public:
             }
             if (std::ranges::find(all, a) == all.end()) all.push_back(a);
         }
-        const std::vector<ALit> slice = relevant(property, all);
+        std::unordered_set<uint32_t> cone;
+        const std::vector<ALit> slice = relevant(property, all, &cone);
         if (slice.size() < all.size()) {
             query(slice, property, conflict_budget, pr);
             if (!pr.proven) {
                 pr.refuted = false;
                 pr.counterexample.clear();
+                pr.property_counterexample.clear();
             }
             if (pr.proven || quick) return finish();
         }
-        query(all, property, conflict_budget, pr);
+        query(all, property, conflict_budget, pr, &cone);
         return finish();
     }
 
@@ -808,7 +812,8 @@ private:
         return out;
     }
     // One SAT query: every assumption and the negated property as unit clauses over their joint cone of influence.
-    void query(const std::vector<ALit>& assume, ALit property, uint64_t conflict_budget, ProofResult& pr) {
+    void query(const std::vector<ALit>& assume, ALit property, uint64_t conflict_budget, ProofResult& pr,
+               const std::unordered_set<uint32_t>* prop_cone = nullptr) {
         sat::Solver s;
         node_var_.resize(g.size(), -1);
         for (const uint32_t n : touched_) node_var_[n] = -1;  // the previous query's nodes
@@ -825,22 +830,25 @@ private:
         pr.proven = r == sat::Result::Unsat;
         pr.refuted = r == sat::Result::Sat;
         if (!pr.refuted) return;
-        // Phase 4.7C: only the variables of this query's cone of influence (a bit encoded by it). Every other variable -- an
-        // earlier query's, or one the property and its assumptions never read -- is unconstrained here: its value would be an
-        // arbitrary 0 that explains nothing.
+        // Phase 4.7C / 4.7.5: keep the full query-cone model in `counterexample`, and record the property-COI subset in
+        // `property_counterexample` so fallback diagnostics omit assignments unrelated to the failed property.
         for (const Var& v : vars_) {
             uint64_t val = 0;
-            bool in_cone = false;
+            bool in_cone = false, in_prop = false;
             for (size_t i = 0; i < v.bits.size() && i < 64; ++i) {
                 const ALit b = v.bits[i];
                 bool bit = false;
                 const int32_t sv = a_node(b) < node_var_.size() ? node_var_[a_node(b)] : -1;
                 if (a_node(b) == 0) bit = false;
                 else if (sv >= 0) bit = s.model_value(sv), in_cone = true;
+                if (prop_cone && prop_cone->contains(a_node(b))) in_prop = true;
                 if (a_compl(b)) bit = !bit;
                 if (bit) val |= uint64_t(1) << i;
             }
-            if (in_cone) pr.counterexample.emplace_back(v.name, val);
+            if (in_cone) {
+                pr.counterexample.emplace_back(v.name, val);
+                if (in_prop) pr.property_counterexample.emplace_back(v.name, val);
+            }
         }
     }
 

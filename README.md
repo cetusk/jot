@@ -58,7 +58,7 @@ C / C++ / Fortran、および既存のコンパイラ基盤（LLVM / GCC）が�
 - **スタンドアロン AOT**：`jot build` が外部リンカなしで `.dll` / `.obj` / `.o` / `.so` / `elf-exe`（x86-64・AArch64）/ `.ptx` と C23 / Rust FFI を出力（検証済み純粋ユニットのみ）
 - **スタンドアロン実行バイナリ（Phase S1〜4.4）**：`jot build --format pe-exe / elf-exe` が CRT / libc・外部リンカなしの Windows `.exe`（`kernel32.dll` のみ＋`net` 付与時のみ動的 `ws2_32`）と Linux 静的 ELF（x86-64・AArch64）を出力（`@import` 最大 256 ファイル・最大 2,047 関数対応）
 - **Stage 1 自己ホスト最適化コンパイラ＋独立 Minimal TCB 検証器（Phase S3〜4.5）**：100% 純粋 `.jots` 記述のネイティブ最適化コンパイラ [stage1/jotc.jots](stage1/jotc.jots)（`4 MiB` VA アリーナ・最大 2,047 関数対応・Phase 4.5 フルパリティ・`@fn` インライナ・独立 Minimal TCB 検証器 `JOT-S1-CERT/1`＋静的 WCET 証明・`--verify`/`--only`/`--diag`・`pe-exe`/`elf-exe`/`dll`/`elf-so` 出力）が `jot0 → jotc1 → jotc2 → jotc3` で Windows / Linux 共通の **`SHA-256(jotc2) == SHA-256(jotc3)`** ＆ Linux **Peak RSS 612–616 KiB（`fft_radix4_f32`・予算 768）／1,608 KiB（自己コンパイル・予算 1,800）** を達成（拡張ランタイム blob の LZ77 圧縮・Phase 4.7.5）
-- **品質担保・Dual-OS CI（Phase 4.4.5〜4.7.5）**：Windows MSVC（`/W4 /WX`）＆ Ubuntu 24.04 GCC 13（`-Wall -Wextra -Werror`）の両環境で **警告 0・49/49 敵対的スイート・1,570/1,570 `--review` 検査** を全通過、GitHub Actions（[.github/workflows/ci.yml](.github/workflows/ci.yml)）で push / PR を自動ゲート化し、`--review` 全走査は週次＋手動実行ジョブ
+- **品質担保・Dual-OS CI（Phase 4.4.5〜4.7.5）**：Windows MSVC（`/W4 /WX`）＆ Ubuntu 24.04 GCC 13（`-Wall -Wextra -Werror`）の両環境で **警告 0・50/50 敵対的スイート（`--suite <N>` 対応）・1,575 Win / 1,577 Linux `--review` 検査全通過**、GitHub Actions（[.github/workflows/ci.yml](.github/workflows/ci.yml)）で push / PR を自動ゲート化し、`--review` 全走査は週次＋手動実行ジョブ
 - **純粋 `.jots` HPC・AI カーネル 11 種（Phase 3 / 3.5）**：`gemm_f32`（**Core i7-12700K 8 P-core で 950.4 GFLOP/s**・6,144 B 検証済 DLL・EPYC `256³` OpenBLAS 超え）、`flash_attn_tile_f32`（4 クエリ K/V 再利用・0 B 追加ヒープ）、`fft_radix4_f32`（64K で FFTW3 の 87.6%）、`q8_gemm_f32` / `q8_gemv_f32`（#1）、`softmax_f32`（PyTorch 比 2.06×）、`rmsnorm_f32`（PyTorch 比 11.5×）、`triad_nt_f32`（#1）、`stencil_heat2d_f32`、`spmv_csr_f32`、`gemv_f32`
 - **ハードリアルタイム核（Phase 4.0 / 4.1）**：`req proof.zero_alloc()` と `req proof.wcet_cycles(N)` を Stage 0 / Stage 1 / ARM64（`JOT-ARM64-CERT/2`）の独立マシン語 WCET 解析器が静的検証。純粋 `.jots` カーネル 3 種（`rt_pid_control_f32` 2.46 µs #1・`rt_rigid_step_f32`・`rt_audio_biquad_f32`）と [src/jot_realtime.hpp](src/jot_realtime.hpp)（`RtClock` / `RtTripleBuffer` / `RtFixedStep` / `RtFramePacer`、4 kHz 1,000 フレーム **0 デッドライン逸脱**）
 - **ゼロ CUDA SDK・GPU PTX バックエンド＆独立 GPU TCB（Phase 4.2 / 4.2.5）**：ゼロ `nvcc`・ゼロ LLVM で PTX 7.0+ を直接合成し、独立 `JOT-PTX-CERT/1`（[src/jot_ptx_tcb.hpp](src/jot_ptx_tcb.hpp)：バリア一様性・32 バンク衝突フリー・シェアードメモリ境界・WCET）＋CTA/ワープエミュレータ＋動的 `libcuda.so.1`/`nvcuda.dll` 実機実行・`GpuRtBridge`（[src/jot_cuda_runtime.hpp](src/jot_cuda_runtime.hpp)）を提供（**RTX 3070 Ti GEMM `4,145 GF/s`・Reduce `556 GB/s` [91.4% 理論帯域]**、**Colab Tesla T4 GEMM `2048³` `2,095 GF/s` [4.43×]・Reduce `288 GB/s` [90.0%]・5 カーネル PTX ビルド 19 ms [nvcc 比 39.1×]**、100 万剛体 139.4 µs [PyTorch 比 4.56×]、41/41 実機ビット一致）
@@ -68,7 +68,7 @@ C / C++ / Fortran、および既存のコンパイラ基盤（LLVM / GCC）が�
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts\build.ps1        # bin\jot.exe + bin\jot_tests.exe（/W4 /WX、中間生成物ゼロ）
-.\bin\jot_tests.exe --review                                    # 49 スイート + 1,570 レビュー検査
+.\bin\jot_tests.exe --review                                    # 50 スイート + 1,575 Win / 1,577 Linux レビュー検査（--suite <N> で単体実行可）
 
 # Stage 1 自己ホスト 3 段不動点ブートストラップ（jot0 -> jotc1 -> jotc2 -> jotc3）
 powershell -ExecutionPolicy Bypass -File scripts\bootstrap_stage1.ps1

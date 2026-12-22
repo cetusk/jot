@@ -137,11 +137,17 @@ C++23 製 Stage 0 処理系から脱却し、**`jot` 自身で書かれた独立
   - **4.7B（完了）**：`@const` → 読取専用 `region<u8, K>` 直接渡し、支配ガードからの `proof.bounds` 自動推論、`call.direct` 長緩和 (`caller >= callee`)、`req region.disjoint_all(...)`、`kWhileMaxSteps = 2^40`、`O(1)` 動的 `struct.load_elem`/`store_elem`（上限 4,096）、`const.load`/`struct.load_field` インライン対応、`@fn` 内 `cap.parallel_for`、Stage 1 4 MiB VA 予約（`MADV_NOHUGEPAGE` RSS 維持・Stage 0/1 同期）
   - **4.7C（完了）**：完全因果説明可能性・決定論リプレイ基盤（構造化 `cap.last_error()` op 54 [`max_io_ops` 枯渇時も読取保証]・COI 反例＋分岐パス抽出・正確な `ProvenanceEntry` `file:line`＋`--json` 構造化診断 [PTX/ARM64/WCET 含む]・Stage 1 `JOT-S1-CERT/1` サブコード＆違反 PC・`jot view --explain` 証明根拠/WCET 内訳/インライン履歴・`jot run --record / --replay` 決定論再現・`.jotmap` 障害時 PC 逆引き）
   - Windows MSVC（`/W4 /WX`）/ Linux GCC 13.3（`-Wall -Wextra -Werror`）両環境で **警告 0・49/49 スイート・1,570/1,570 レビュー検査全通過（新規 202/202）**、Stage 1 不動点（PE `0491bd27…49f7` / ELF 静的 PIE `e8af5e44…c9ae`）クロス OS 完全一致、Linux Peak RSS `fft_radix4_f32` **724 KiB**（上限 768 KiB）／自己コンパイル **1,708 KiB**（上限 1,800 KiB）
-- **Phase 4.8（予定）**：実用標準ライブラリ ＆ 実戦アプリ群（外部ツール対決ベンチ付）
+- **Phase 4.7.5（完了）**：全コードベース 4 系統総点検・健全性/セキュリティ強化・検証高速化 ＆ Stage 1 RSS 大幅回復 — [PHASE_4_7_5_SPEC.md](PHASE_4_7_5_SPEC.md)
+  - Critical 5 件（`SymWalk` `-> void` 呼出＆`enum.*` 境界検証、`JOT-TRACE/1` リプレイの `local.buf` 並列/不一致検出/失敗時バッファ保護/FFI スカラ検証、Linux 単体 `fail` `-errno` 保持）・High 10 件（`check_scalar_guards` ベクトルストア＆ブロックスコープ、**ソケットハンドル世代タグ [ABA 防止]**、Windows 単体 UDP `SO_EXCLUSIVEADDRUSE`、`cap.last_error()` パリティ＆`NTSTATUS`、`run_fault::Guard` 安全性、Windows キャッシュ鍵 TOCTOU & `FlushFileBuffers`、Stage 1 TCB `used_caps` マスク＆4,088 B 呼出フレーム制限、CUDA `disjoint_digest`＋`disjoint_mac` 改ざん不能束縛、縮小コーパスのクォータ網羅、SAT フォールバック診断の COI フィルタ）を全解消
+  - Stage 1 拡張ランタイムの LZ77 圧縮（`emit_lz`・出力 24 種ビット一致）＋空行非書込（独立 TCB の無信頼原則厳守）により **Linux Peak RSS を大幅回収**：`fft_radix4_f32` `724` → **612–616 KiB**（-110 KiB・上限 768）、自己コンパイル `1,712` → **1,608 KiB**（-104 KiB・上限 1,800）。`app_realtime_physics_sim` 未キャッシュ検証も `4–5 分` → **2.85 s Win / 2.05 s Linux**（`app_tetris` 1.22 s）へ超高速化
+  - `lib/` 5 モジュール修正・ARM64 累計スタック上限 `16384`・PTX `disjoint_all`・DNS/jotmap/CLI 修正・`jot_main.cpp` から `jot_bench.cpp`＋`jot_cli.hpp` 分離・`README`/`SKILL`/`AGENTS`/`stage1/README`/CI 週次 `--review`/`bootstrap_stage1` 3 大アプリ検証同期
+  - Windows MSVC（`/W4 /WX`）/ Linux GCC 13.3（`-Wall -Wextra -Werror`）両環境で **警告 0・50/50 スイート（`--suite <N>` 追加）・1,575 Win / 1,577 Linux `--review` 検査全通過（0 failed）**、Stage 1 不動点（PE `701a6200…0949` / ELF 静的 PIE `71589d1c…3fea`）クロス OS 完全一致
+- **Phase 4.8（次期）**：実用標準ライブラリ ＆ 実戦アプリ群（外部ツール対決ベンチ付）
   - `lib/crypto.jots`（定数時間 SHA-256 / HMAC / HKDF / ChaCha20-Poly1305）・`lib/deflate.jots` + `lib/png.jots`（RFC-1951 DEFLATE/zlib + PNG）・`lib/http.jots`・`lib/kv.jots`（WAL 耐障害 KV）・`lib/cli.jots`
   - 実戦アプリ：`cli_zpack`（`zlib` 対決ベンチ）・`app_aead_chat`（`net_poll`＋暗号化マルチクライアント）・`app_kvdb`（クラッシュ耐性 ACID KV）・Raw TTY 対話アプリ
-- **Phase 4.9（構想・選択）**：フリースタンディング `L3 @silicon` ＆ 検証済みマイクロカーネル実証（`jot-os` on QEMU x86-64）
-  - ベアメタル出力（Multiboot2/PVH 静的 ELF・MMIO/ポート I/O 隔離ゲート・ページテーブル・IDT/タイマー割込・WCET 保証スケジューラ・Capability IPC）により「`jot` のみで最小検証済み OS が動く」システム言語としての究極の実証を行う
+- **Phase 4.9（構想・選択）**：革新応用実証（動的再構成バイナリ ＆ 検証済みマイクロカーネル）
+  - **4.9A：検証済み動的再構成バイナリ（Software-Defined Certified Silicon / `jot::MorphEngine`）**：固定 L0 `@axiom` のもとで、実行時の負荷・行列形状・疎率・デバイス変化に応じてバックグラウンドで特化 AVX2 / GPU PTX を ~10 ms で再合成 → 独立 Minimal TCB 検証 → `RW→RX` 封印 → 0 ジッター原子ホットスワップ（不正候補のライブ注入拒否まで視覚的に対比するリアルタイム・ブラウザデモ付）
+  - **4.9B：フリースタンディング `L3 @silicon` ＆ 検証済みマイクロカーネル実証（`jot-os` on QEMU x86-64）**：ベアメタル出力（Multiboot2/PVH 静的 ELF・MMIO/ポート I/O 隔離ゲート・ページテーブル・IDT/タイマー割込・WCET 保証スケジューラ・Capability IPC）により「`jot` のみで最小検証済み OS が動く」システム言語としての究極の実証を行う
 
 ---
 

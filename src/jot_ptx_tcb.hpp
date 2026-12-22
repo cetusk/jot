@@ -105,6 +105,35 @@ inline Digest compute_ptx_params_digest(std::span<const PtxParamContract> ps) {
     return h.finish();
 }
 
+inline Digest compute_ptx_disjoint_digest(std::span<const std::pair<std::string, std::string>> disjoint) {
+    Sha256 h;
+    auto str = [&](std::string_view s) {
+        h.update_u64(s.size());
+        h.update(s);
+    };
+    str("JOT-PTX-DISJOINT/1");
+    h.update_u64(disjoint.size());
+    for (const auto& [a, b] : disjoint) {
+        str(a);
+        str(b);
+    }
+    return h.finish();
+}
+
+// Process-private authenticator binding `disjoint_digest` to `cert_digest` without perturbing the cross-OS PTX text digest.
+inline const Digest& ptx_disjoint_key() noexcept {
+    static const Digest k = random_key();
+    return k;
+}
+
+inline Digest compute_ptx_disjoint_mac(const Digest& cert_digest, const Digest& disjoint_digest) {
+    return hmac_sha256(ptx_disjoint_key(), [&](Sha256& h) {
+        h.update(std::string_view("JOT-PTX-DJMAC/1\0", 16));
+        h.update(std::span<const uint8_t>(cert_digest));
+        h.update(std::span<const uint8_t>(disjoint_digest));
+    });
+}
+
 // What the verifier demands of one PTX kernel. ptx_policy_for_unit() derives it from a unit's @axiom / @topology /
 // @silicon; an empty `unit` accepts any `jot_*` entry and an empty `param_types` skips the signature binding.
 struct PtxPolicy {
@@ -120,7 +149,7 @@ struct PtxPolicy {
     Digest ir_root{};
     Digest params_digest{};  // compute_ptx_params_digest of the @axiom launch contract (all zero: no contract bound)
     // req region.disjoint(A, B) and req region.disjoint_all(A, B, ...) (expanded to every pair, sorted, no duplicates): region
-    // parameters whose declared extents the launcher keeps apart (cuda.contract_violation); not part of the digests
+    // parameters whose declared extents the launcher keeps apart (cuda.contract_violation); bound into cert_digest via disjoint_digest
     std::vector<std::pair<std::string, std::string>> disjoint;
 };
 
@@ -158,7 +187,9 @@ struct PtxCertificate {
     uint64_t wcet_budget_cycles = 0;
     bool require_bank_conflict_free = false;
     Digest ir_root{};
-    Digest params_digest{};  // the launch contract (parameter kinds, region extents, proof.size bounds) the proofs assume
+    Digest params_digest{};    // the launch contract (parameter kinds, region extents, proof.size bounds) the proofs assume
+    Digest disjoint_digest{};  // compute_ptx_disjoint_digest(pol.disjoint): req region.disjoint/disjoint_all contract
+    Digest disjoint_mac{};     // process-private HMAC-SHA256 binding (cert_digest, disjoint_digest); minted only by verify_ptx_kernel
     Digest sha256_ptx{};
     Digest cert_digest{};
     std::vector<Diagnostic> diagnostics;
@@ -214,6 +245,11 @@ inline Digest compute_ptx_cert_digest(const PtxCertificate& c) {
 }
 
 inline bool ptx_certificate_intact(const PtxCertificate& c) { return compute_ptx_cert_digest(c) == c.cert_digest; }
+
+inline bool ptx_disjoint_mac_valid(const PtxCertificate& c) {
+    const Digest want = compute_ptx_disjoint_mac(c.cert_digest, c.disjoint_digest);
+    return ct_memeq(std::span<const uint8_t>(want), std::span<const uint8_t>(c.disjoint_mac));
+}
 
 // True iff `cert` is a verified, intact JOT-PTX-CERT/1 certificate of exactly these PTX bytes.
 inline bool ptx_certificate_binds(const PtxCertificate& c, std::string_view ptx) {
@@ -2434,11 +2470,13 @@ inline PtxCertificate verify_impl(std::string_view ptx, const PtxPolicy& pol) {
     C.sha256_ptx = sha256(ptx);
     C.ir_root = pol.ir_root;
     C.params_digest = pol.params_digest;
+    C.disjoint_digest = compute_ptx_disjoint_digest(pol.disjoint);
     C.wcet_budget_cycles = pol.max_wcet_cycles;
     C.require_bank_conflict_free = pol.require_bank_conflict_free;
     auto finish = [&]() {
         C.verified = C.diagnostics.empty();
         C.cert_digest = compute_ptx_cert_digest(C);
+        C.disjoint_mac = compute_ptx_disjoint_mac(C.cert_digest, C.disjoint_digest);
         return C;
     };
     Program P = parse_program(ptx);
@@ -2692,9 +2730,8 @@ inline std::expected<PtxPolicy, std::string> ptx_policy_for_unit(const UnitIR& i
         pol.param_types.push_back(std::move(pt));
         contract.push_back(std::move(pc));
     }
-    pol.params_digest = compute_ptx_params_digest(contract);
     // Phase 4.7.5B: region.disjoint / region.disjoint_all of the @axiom, as the x86-64 TCB reads them (every name a distinct
-    // region parameter; disjoint_all expands to all n * (n - 1) / 2 pairs)
+    // region parameter; disjoint_all expands to all n * (n - 1) / 2 pairs), cryptographically bound into params_digest.
     {
         auto is_region = [&](std::string_view n) {
             return std::any_of(contract.begin(), contract.end(), [&](const PtxParamContract& p) { return p.name == n && (p.kind == "region" || p.kind == "region_mut"); });
@@ -2719,6 +2756,7 @@ inline std::expected<PtxPolicy, std::string> ptx_policy_for_unit(const UnitIR& i
         }
         pol.disjoint.assign(pairs.begin(), pairs.end());
     }
+    pol.params_digest = compute_ptx_params_digest(contract);
     // Phase 4.2.5: an approximate SFU instruction (ex2.approx) is admitted only in a unit that opts out of strict IEEE-754
     // semantics with fp.mode(bounded_reassoc, ...); a strict_ieee / ftz_daz unit must keep the exact IEEE sequences.
     pol.allow_approx = false;
