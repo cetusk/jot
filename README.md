@@ -40,9 +40,9 @@ C / C++ / Fortran、および既存のコンパイラ基盤（LLVM / GCC）が�
   - [docs/MILESTONE_0_1_SPEC.md](docs/MILESTONE_0_1_SPEC.md) / [docs/PHASE_1_SPEC.md](docs/PHASE_1_SPEC.md) / [docs/PHASE_1_2_SPEC.md](docs/PHASE_1_2_SPEC.md) / [docs/PHASE_2_SPEC.md](docs/PHASE_2_SPEC.md)
   - [docs/PHASE_2_1_SPEC.md](docs/PHASE_2_1_SPEC.md) / [docs/PHASE_2_2_SPEC.md](docs/PHASE_2_2_SPEC.md) / [docs/PHASE_2_3_SPEC.md](docs/PHASE_2_3_SPEC.md) / [docs/PHASE_2_4_SPEC.md](docs/PHASE_2_4_SPEC.md) / [docs/PHASE_2_5_SPEC.md](docs/PHASE_2_5_SPEC.md)
   - [docs/PHASE_S1_SPEC.md](docs/PHASE_S1_SPEC.md) / [docs/PHASE_S2_SPEC.md](docs/PHASE_S2_SPEC.md) / [docs/PHASE_S3_SPEC.md](docs/PHASE_S3_SPEC.md) / [docs/PHASE_S4_SPEC.md](docs/PHASE_S4_SPEC.md) / [docs/PHASE_S5_SPEC.md](docs/PHASE_S5_SPEC.md) / [docs/PHASE_3_SPEC.md](docs/PHASE_3_SPEC.md) / [docs/PHASE_3_5_SPEC.md](docs/PHASE_3_5_SPEC.md) / [docs/PHASE_4_1_SPEC.md](docs/PHASE_4_1_SPEC.md) / [docs/PHASE_4_2_SPEC.md](docs/PHASE_4_2_SPEC.md) / [docs/PHASE_4_2_5_SPEC.md](docs/PHASE_4_2_5_SPEC.md) / [docs/PHASE_4_3_SPEC.md](docs/PHASE_4_3_SPEC.md) / [docs/PHASE_4_4_SPEC.md](docs/PHASE_4_4_SPEC.md) / [docs/PHASE_4_4_5_SPEC.md](docs/PHASE_4_4_5_SPEC.md) / [docs/PHASE_4_5_SPEC.md](docs/PHASE_4_5_SPEC.md)
-  - [docs/PHASE_4_6_SPEC.md](docs/PHASE_4_6_SPEC.md)（セキュリティ＆サンドボックス強化・静的 PIE）/ [docs/PHASE_4_7_SPEC.md](docs/PHASE_4_7_SPEC.md)（`random`/`tty` 権限・`cap.last_error`・`--explain`・`--record`/`--replay`・`.jotmap`）/ [docs/PHASE_4_7_5_SPEC.md](docs/PHASE_4_7_5_SPEC.md)（全コードベース総点検・RSS 回復）/ [docs/PHASE_4_8_SPEC.md](docs/PHASE_4_8_SPEC.md)（実用標準ライブラリ 6 種＋ゼロ libc 実戦アプリ 4 本）/ [docs/PHASE_4_8_5_SPEC.md](docs/PHASE_4_8_5_SPEC.md)（完全純 `.jots` 自己ホストツールチェーン完結）
+  - [docs/PHASE_4_6_SPEC.md](docs/PHASE_4_6_SPEC.md)（セキュリティ＆サンドボックス強化・静的 PIE）/ [docs/PHASE_4_7_SPEC.md](docs/PHASE_4_7_SPEC.md)（`random`/`tty` 権限・`cap.last_error`・`--explain`・`--record`/`--replay`・`.jotmap`）/ [docs/PHASE_4_7_5_SPEC.md](docs/PHASE_4_7_5_SPEC.md)（全コードベース総点検・RSS 回復）/ [docs/PHASE_4_8_SPEC.md](docs/PHASE_4_8_SPEC.md)（実用標準ライブラリ 6 種＋ゼロ libc 実戦アプリ 4 本）/ [docs/PHASE_4_8_5_SPEC.md](docs/PHASE_4_8_5_SPEC.md)（完全純 `.jots` 自己ホストツールチェーン完結）/ [docs/PHASE_4_9A_SPEC.md](docs/PHASE_4_9A_SPEC.md)（検証済み動的再構成バイナリ `jot::MorphEngine`＋ライブ対比デモ）
 
-## 現在の到達点（Phase 2.1〜2.5 ＋ Stage 1 セルフホスト ＋ Phase 3 / 3.5 ＋ Phase 4.0〜4.8.5 完了）
+## 現在の到達点（Phase 2.1〜2.5 ＋ Stage 1 セルフホスト ＋ Phase 3 / 3.5 ＋ Phase 4.0〜4.9A 完了）
 
 - **セキュリティ・サンドボックス・因果的説明性（Phase 4.6〜4.7.5）**：Linux `elf-exe` は Stage 0 / Stage 1 とも **静的 PIE（`ET_DYN`・インタプリタ／再配置なし・フル ASLR）**、`pe-exe` は `.rdata` IAT／`NO_SEH`／ガードページ付き。`jot run --sandbox <dir>`（パス脱出・シンボリックリンク・予約デバイス名を拒否する封印 FS）と `jot build --sandbox` / `--net-loopback-only` / `--env-allow` / `--max-parallel-threads`（実行ファイルに焼き込み）、新権限 `random`（OS CSPRNG）/ `tty`（raw モード）と `cap.last_error()`。`jot view --explain [--json]` が各検証層の証明出自・WCET クリティカルパス・インライナ判断を説明し、`jot run --record <trace.jotlog>` / `--replay` が `JOT-TRACE/1` 能力トレースで決定論的再実行、`jot build --emit-map` が `.jotmap`（PC → `file:line`）で実行時フォールトを行に帰属、Stage 1 は `--diag` で `JOT-S1-CERT/1` の失敗理由と PC を表示。Phase 4.7.5 で lib / ランタイム / 検証器を総点検（`jot verify examples/app_realtime_physics_sim.jots --no-cache` 数分 → 数秒）
 - **型・制御フロー・言語表現力（Phase 2.1〜4.3）**：全スカラ型＋ SIMD、`@type struct`（ネストパス＆固定長配列 `array<T,K>`＋動的 `%k` 境界証明）/ `enum`（最大 64 `@type`）、`utf8("...")` 文字列リテラル、`local.buf<T,N>` 検証済みローカル領域、12 引数 `@axiom`/`@fn`、`wave.if` / `switch` / `while`、検査付き除算、自動スピルフレーム、`@module` + `call.direct`、ソース位置付き診断（Stage 0 `file:line:col` / Stage 1 `--diag`）
@@ -66,7 +66,8 @@ C / C++ / Fortran、および既存のコンパイラ基盤（LLVM / GCC）が�
   - [tools/jotverify.jots](tools/jotverify.jots)（269 KB）：ソース IR の静的検証器。`verify_ir` 契約＋`@type`＋`*_at`/支配ガード/`parallel.race_write`＋Higham FP＋**純 `.jots` 1-UIP CDCL SAT / Strashed AIG / QF_BV SMT 検証器**（全 74 リポジトリユニット＋自己検証 PASS、反例付き静的遮断）
   - [tools/jotc_ptx.jots](tools/jotc_ptx.jots)（305 KB）：ゼロ SDK NVIDIA GPU PTX コンパイラ＆独立 `JOT-PTX-CERT/1` TCB（全 9 カーネル × `sm_75..89` 36/36 PTX バイト完全一致・RTX 3070 Ti 実機実行済・変異ファズ 30,200 件差異 0）
   - [tools/jotc_arm64.jots](tools/jotc_arm64.jots)（408 KB）：ゼロリンカ AArch64 NEON コンパイラ＆独立 `JOT-ARM64-CERT/2` TCB（`Arm64WcetAnalyzer` 含む）＋ `EM_AARCH64` `elf-obj`/`elf-so`/`elf-exe`（全 35 ユニット・カーネル `cert_digest`/WCET/エミュレータ完全一致・86 ELF バイト一致）
-- **品質担保・Dual-OS CI（Phase 4.4.5〜4.8.5）**：Windows MSVC（`/W4 /WX`）＆ Ubuntu 24.04 GCC 13（`-Wall -Wextra -Werror`）の両環境で **警告 0・52/52 敵対的スイート（`--suite <N>` 対応）・2,439 Win / 2,436 Linux `--review` 検査全通過**、GitHub Actions（[.github/workflows/ci.yml](.github/workflows/ci.yml)）で push / PR を自動ゲート化し、`--review` 全走査は週次＋手動実行ジョブ
+- **検証済み動的再構成バイナリ（Software-Defined Certified Silicon / `jot::MorphEngine`・Phase 4.9A）**：固定 L0 `@axiom`（`axiom_digest` 固定）のもとで実行時ワークロード（選択率・ワーキングセット・リアルタイム負荷）に応じてバックグラウンドで特化 AVX2（`kernels/morph/` 純粋 `.jots` 8 カーネル・全種 Stage 0＋Stage 1 両認証・`vmovmskps` 抽出）を再合成 → `verify_ir`＋`JOT-CERT/6`＋`JOT-HYBRID/8` → `RW→RX` 封印 → ロックフリー原子ホットスワップ＆安全回収（`jot morph --bench`：`StreamFilter` 1% **1.84× [21.8 GB/s]** / 98% **1.18–1.20×**、`CacheTriad` 4–16 MiB **1.52–1.76×** [ライブ換装 **5.9 ms Linux / 11.3 ms Win**]、`RealTimeWave2D` **2.78–3.51×**・**0 ドロップフレーム**・不正候補 5/5 ライブ拒否、`jot morph --demo --port 0` でゼロ CDN ブラウザ対比ダッシュボード提供）
+- **品質担保・Dual-OS CI（Phase 4.4.5〜4.9A）**：Windows MSVC（`/W4 /WX`）＆ Ubuntu 24.04 GCC 13（`-Wall -Wextra -Werror`）の両環境で **警告 0・53/53 敵対的スイート（`--suite <N>` 対応）・2,495 Win / 2,492 Linux `--review` 検査全通過**、GitHub Actions（[.github/workflows/ci.yml](.github/workflows/ci.yml)）で push / PR を自動ゲート化し、`--review` 全走査は週次＋手動実行ジョブ
 - **純粋 `.jots` HPC・AI カーネル 11 種（Phase 3 / 3.5）**：`gemm_f32`（**Core i7-12700K 8 P-core で 950.4 GFLOP/s**・6,144 B 検証済 DLL・EPYC `256³` OpenBLAS 超え）、`flash_attn_tile_f32`（4 クエリ K/V 再利用・0 B 追加ヒープ）、`fft_radix4_f32`（64K で FFTW3 の 87.6%）、`q8_gemm_f32` / `q8_gemv_f32`（#1）、`softmax_f32`（PyTorch 比 2.06×）、`rmsnorm_f32`（PyTorch 比 11.5×）、`triad_nt_f32`（#1）、`stencil_heat2d_f32`、`spmv_csr_f32`、`gemv_f32`
 - **ハードリアルタイム核（Phase 4.0 / 4.1）**：`req proof.zero_alloc()` と `req proof.wcet_cycles(N)` を Stage 0 / Stage 1 / ARM64（`JOT-ARM64-CERT/2`）の独立マシン語 WCET 解析器が静的検証。純粋 `.jots` カーネル 3 種（`rt_pid_control_f32` 2.46 µs #1・`rt_rigid_step_f32`・`rt_audio_biquad_f32`）と [src/jot_realtime.hpp](src/jot_realtime.hpp)（`RtClock` / `RtTripleBuffer` / `RtFixedStep` / `RtFramePacer`、4 kHz 1,000 フレーム **0 デッドライン逸脱**）
 - **ゼロ CUDA SDK・GPU PTX バックエンド＆独立 GPU TCB（Phase 4.2 / 4.2.5）**：ゼロ `nvcc`・ゼロ LLVM で PTX 7.0+ を直接合成し、独立 `JOT-PTX-CERT/1`（[src/jot_ptx_tcb.hpp](src/jot_ptx_tcb.hpp)：バリア一様性・32 バンク衝突フリー・シェアードメモリ境界・WCET）＋CTA/ワープエミュレータ＋動的 `libcuda.so.1`/`nvcuda.dll` 実機実行・`GpuRtBridge`（[src/jot_cuda_runtime.hpp](src/jot_cuda_runtime.hpp)）を提供（**RTX 3070 Ti GEMM `4,145 GF/s`・Reduce `556 GB/s` [91.4% 理論帯域]**、**Colab Tesla T4 GEMM `2048³` `2,095 GF/s` [4.43×]・Reduce `288 GB/s` [90.0%]・5 カーネル PTX ビルド 19 ms [nvcc 比 39.1×]**、100 万剛体 139.4 µs [PyTorch 比 4.56×]、41/41 実機ビット一致）
@@ -76,7 +77,7 @@ C / C++ / Fortran、および既存のコンパイラ基盤（LLVM / GCC）が�
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts\build.ps1        # bin\jot.exe + bin\jot_tests.exe（/W4 /WX、中間生成物ゼロ）
-.\bin\jot_tests.exe --review                                    # 52 スイート + 2,439 Win / 2,436 Linux レビュー検査（--suite <N> で単体実行可）
+.\bin\jot_tests.exe --review                                    # 53 スイート + 2,495 Win / 2,492 Linux レビュー検査（--suite <N> で単体実行可）
 
 # Stage 1 自己ホスト 3 段不動点ブートストラップ（jot0 -> jotc1 -> jotc2 -> jotc3）
 powershell -ExecutionPolicy Bypass -File scripts\bootstrap_stage1.ps1
@@ -97,6 +98,9 @@ powershell -ExecutionPolicy Bypass -File scripts\bootstrap_stage1.ps1
 .\bin\jot.exe build examples\dot_f64.jots --format elf-obj --arch arm64 -o dot_f64_arm64.o
 # build: スタンドアロン実行バイナリ（Linux 用は --format elf-exe）
 .\bin\jot.exe build examples\cli_file_hash.jots --format pe-exe -o jothash.exe --emit-map; .\jothash.exe README.md   # + jothash.exe.jotmap
+# morph: 検証済み動的再構成ベンチ（静的バイナリ vs ライブ換装＋5種不正注入拒否）＆ブラウザ視覚デモ
+.\bin\jot.exe morph --bench
+.\bin\jot.exe morph --demo --port 0
 # bench: 全ユニット認証・正当性・実測比較（phase2_5 / phase_s1 / phase_s2 / phase_s3 自己ホスト不動点含む）
 .\bin\jot.exe bench --json
 ```

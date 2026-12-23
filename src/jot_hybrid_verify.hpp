@@ -14821,6 +14821,14 @@ private:
                 wr(x.reg, 32, m, true);
                 return true;
             }
+            if (o == 0x50 && x.pp == 0 && !x.mem) {  // vmovmskps r32, x/ymm
+                const Y& s = y[size_t(x.rm)];
+                uint64_t m = 0;
+                const size_t n = P / 4;
+                for (size_t k = 0; k < n; ++k) m |= ((s[k / 2] >> (32 * (k % 2) + 31)) & 1u) << k;
+                wr(x.reg, 32, m, true);
+                return true;
+            }
             if ((o == 0x10 || o == 0x28) && !scalar) {  // vmovups / vmovupd / vmovaps / vmovapd load or reg-reg
                 if (o == 0x28 && x.mem && (addr(x.m) % P) != 0) return fail("#GP: misaligned vmovaps / vmovapd");
                 Y v;

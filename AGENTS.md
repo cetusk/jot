@@ -10,14 +10,14 @@ Read [skills/jot/SKILL.md](skills/jot/SKILL.md) before authoring `.jots` units, 
 
 | Directory | Role |
 |---|---|
-| `src/` | Stage 0 C++23 compiler, independent Minimal TCBs (`jot_tcb.hpp`, `jot_arm64_tcb.hpp`, `jot_ptx_tcb.hpp`), 3-tier hybrid verifier (`jot_hybrid_verify.hpp`), IR inliner (`jot_inline.hpp`), zero-linker PE/ELF/PTX emitters, capability & CUDA runtimes; CLI in `jot_main.cpp` + `jot_cli.hpp`, `jot bench` harness in `jot_bench.cpp` |
+| `src/` | Stage 0 C++23 compiler, independent Minimal TCBs (`jot_tcb.hpp`, `jot_arm64_tcb.hpp`, `jot_ptx_tcb.hpp`), 3-tier hybrid verifier (`jot_hybrid_verify.hpp`), IR inliner (`jot_inline.hpp`), certified live-morphing engine (`jot_morph.hpp`, `jot_morph_ui.hpp`), zero-linker PE/ELF/PTX emitters, capability & CUDA runtimes; CLI in `jot_main.cpp` + `jot_cli.hpp`, `jot bench` harness in `jot_bench.cpp` |
 | `stage1/` | Self-hosted pure-`.jots` optimizing compiler `jotc` (9 files, 616 / 1,608 KiB Linux RSS) + independent `JOT-S1-CERT/1` machine-code verifier |
 | `tools/` | Pure-`.jots` self-hosted toolchain compiled by `jotc2`: `jotfmt`, `jotview`, `jotbuild` (`ExePolicy`/`.jotmap`/FFI), `jotverify` (IR/bounds/CDCL SAT-SMT), `jotc_ptx` (`JOT-PTX-CERT/1`), `jotc_arm64` (`JOT-ARM64-CERT/2` + `EM_AARCH64` ELF) |
 | `stdlib/` | Verified single-unit containers & algorithms for C++ hosts (`Vec`, `RingBuf`, `HashMap`, Shell / LSD radix sort, UTF-8 search) |
 | `lib/` | Pure-`.jots` `@import` standard library (15 modules: `math`, `prng`, `strconv`, `bytes`, `sort`, `dynvec`, `json`, `ecs`, `spatial`, `crypto`, `deflate`, `png`, `http`, `kv`, `cli`) |
-| `kernels/` | Certified HPC, AI, hard real-time (`proof.wcet_cycles` / `proof.zero_alloc`), and GPU PTX kernels |
+| `kernels/` | Certified HPC, AI, hard real-time (`proof.wcet_cycles` / `proof.zero_alloc`), GPU PTX, and live-morphing (`kernels/morph/`) kernels |
 | `examples/` | Standalone zero-libc CLI applications (`pe-exe` / `elf-exe`) and language units |
-| `tests/` | Adversarial verification suite (`tests/jot_adversarial_tests.cpp`, 52 suites + 2,439 Win / 2,436 Linux `--review` checks; supports `--suite <N>`) |
+| `tests/` | Adversarial verification suite (`tests/jot_adversarial_tests.cpp`, 53 suites + 2,495 Win / 2,492 Linux `--review` checks; supports `--suite <N>`) |
 | `scripts/` | Dual-OS builds (`build.ps1`, `build_linux.sh`), 3-stage bootstrap (`bootstrap_stage1.{ps1,sh}`), hygiene & WSL wrappers (`check_hygiene.ps1`, `safe_wsl.ps1`) |
 | `docs/` | Architecture, protocol specification, roadmap, phase specs, and benchmark report |
 
@@ -32,7 +32,9 @@ powershell -ExecutionPolicy Bypass -File scripts\build.ps1
 .\bin\jot.exe run app.jots --sandbox .\work --allow stdio,fs_read --record run.jotlog   # sandboxed run + JOT-TRACE/1 capability log
 .\bin\jot.exe run --replay run.jotlog                  # deterministic replay of the recorded run
 .\bin\jot.exe build app.jots --format pe-exe -o app.exe --emit-map   # + app.exe.jotmap (PC -> file:line)
-.\bin\jot_tests.exe                                     # 52 adversarial suites (--suite <N> for one, --review for full sweep)
+.\bin\jot.exe morph --bench                              # certified live-morphing benchmark + 5/5 sabotage rejection
+.\bin\jot.exe morph --demo --port 0                     # interactive zero-CDN live-morphing browser dashboard
+.\bin\jot_tests.exe                                     # 53 adversarial suites (--suite <N> for one, --review for full sweep)
 powershell -ExecutionPolicy Bypass -File scripts\bootstrap_stage1.ps1
 ```
 

@@ -2668,6 +2668,7 @@ enum class MOp : uint8_t {
     VPBcastB,    // ymm = 32 x the low byte of xmm u0
     VPCmpEqB,    // ymm = per-byte (u0 == [m] | u1) ? 0xFF : 0
     VPMovMskB,   // r32 = the 32 byte sign bits of ymm u0 (zero-extends)
+    VMovMskPS,   // r32 = the 8 f32 lane sign bits of ymm u0 (zero-extends)
     // Phase 2.2
     Call,        // call rel32 to @fn imm (1-based); ex: fixed argument registers; def: fixed rax / xmm0 result (or -1)
     DivGuard,    // u0: dividend (fixed rax), u1: divisor; def: quotient (rax) / remainder (rdx); defs_extra: the other
@@ -2785,6 +2786,11 @@ public:
     void lower() {
         val_vreg_.assign(P.values.size(), -1);
         isum_.clear();
+        local_pow2_.clear();
+        pow2_vec_.clear();
+        movmsk_src_.clear();
+        local_movmsk_.clear();
+        movmsk_lanes_.clear();
         fold_.assign(P.values.size(), -1);
         param_vreg_.assign(P.params.size(), -1);
         plan();
@@ -2898,6 +2904,14 @@ private:
     const bool thrifty_;
     std::vector<int> val_vreg_;
     std::map<int, int> isum_;  // reduce.add of i32 lanes: its gpr -> the xmm register with the same value in lane 0
+    std::map<int, uint8_t> local_pow2_;  // top-level local.buf<f32,8> -> bitmask of lanes 0..7 holding exact 2^k
+    std::map<int, bool> pow2_vec_;       // SSA value -> true if loaded [1,2,4,8,16,32,64,128] f32 lane weights
+    std::map<int, int> movmsk_src_;      // SSA value of select/cvt -> mask<8> SSA value for vmovmskps lowering
+    struct LocalMovMsk {
+        int mask_val = -1, home_stmt = -1, home_arm = 0;
+    };
+    std::map<int, LocalMovMsk> local_movmsk_;        // local.buf<i32,8> -> active mask<8> stored at [0..7] in same block
+    std::map<int, std::pair<int, uint8_t>> movmsk_lanes_;  // i32 SSA value -> (mask<8> SSA value, lane bitmask)
     bool unrolled_ = false;    // inside the main loop of an unroll(U > 1)
     std::vector<int> fold_;  // value -> load statement folded into its single user
     std::vector<int> param_vreg_;
@@ -3957,6 +3971,22 @@ private:
                     def_g(vpint(1, s.op == Op::IAdd ? (q ? 0xD4 : 0xFE) : (q ? 0xFB : 0xFA), vec_of(s.args[0]), vec_of(s.args[1])));
                     return;
                 }
+                if (s.op == Op::IAdd && dty == Ty::I32 && s.args[0].k == Operand::K::Val && s.args[1].k == Operand::K::Val) {
+                    const auto ia = movmsk_lanes_.find(s.args[0].id), ib = movmsk_lanes_.find(s.args[1].id);
+                    if (ia != movmsk_lanes_.end() && ib != movmsk_lanes_.end() &&
+                        ia->second.first == ib->second.first && (ia->second.second & ib->second.second) == 0u) {
+                        const uint8_t combined = uint8_t(ia->second.second | ib->second.second);
+                        movmsk_lanes_[s.dst] = {ia->second.first, combined};
+                        if (combined == 0xFFu) {
+                            const int d = new_vreg(false);
+                            MInst m{.op = MOp::VMovMskPS, .def = d};
+                            m.u[0] = vec_of(Operand{Operand::K::Val, ia->second.first, 0});
+                            emit(std::move(m));
+                            def_g(d);
+                            return;
+                        }
+                    }
+                }
                 def_g(add_sub(s.op == Op::IAdd, s.args[0], s.args[1], dty));
                 return;
             }
@@ -4003,6 +4033,21 @@ private:
                     const uint8_t opc = s.op == Op::BitAnd ? 0xDB : s.op == Op::BitOr ? 0xEB : 0xEF;
                     def_g(vpint(1, opc, vec_of(s.args[0]), vec_of(s.args[1])));
                     return;
+                }
+                if (s.op == Op::BitOr && dty == Ty::I32 && s.args[0].k == Operand::K::Val && s.args[1].k == Operand::K::Val) {
+                    const auto ia = movmsk_lanes_.find(s.args[0].id), ib = movmsk_lanes_.find(s.args[1].id);
+                    if (ia != movmsk_lanes_.end() && ib != movmsk_lanes_.end() && ia->second.first == ib->second.first) {
+                        const uint8_t combined = uint8_t(ia->second.second | ib->second.second);
+                        movmsk_lanes_[s.dst] = {ia->second.first, combined};
+                        if (combined == 0xFFu) {
+                            const int d = new_vreg(false);
+                            MInst m{.op = MOp::VMovMskPS, .def = d};
+                            m.u[0] = vec_of(Operand{Operand::K::Val, ia->second.first, 0});
+                            emit(std::move(m));
+                            def_g(d);
+                            return;
+                        }
+                    }
                 }
                 // and / or / xor of normalized operands is normalized (zero- or sign-extension is kept)
                 const uint8_t digit = s.op == Op::BitAnd ? 4 : s.op == Op::BitOr ? 1 : 6;
@@ -4167,6 +4212,16 @@ private:
                 return;
             }
             case Op::LoadScalar: {
+                if (s.scalar_ty == Ty::I32 && s.region >= 0 && P.params[size_t(s.region)].local) {
+                    const auto it = local_movmsk_.find(s.region);
+                    const int64_t lane = s.index.base.k == Operand::K::None ? s.index.add
+                                       : s.index.base.k == Operand::K::Imm  ? s.index.base.imm + s.index.add
+                                                                            : -1;
+                    if (it != local_movmsk_.end() && lane >= 0 && lane < 8 &&
+                        it->second.home_stmt == home_[size_t(id)].stmt && it->second.home_arm == home_[size_t(id)].arm) {
+                        movmsk_lanes_[s.dst] = {it->second.mask_val, uint8_t(1u << lane)};
+                    }
+                }
                 const Ty t = s.scalar_ty;
                 const MMem mm = access(s, c);
                 const bool f = is_fscalar(t);
@@ -4232,6 +4287,23 @@ private:
                 return;
             }
             case Op::StoreScalar: {
+                if (s.region >= 0 && P.params[size_t(s.region)].local) {
+                    local_movmsk_.erase(s.region);
+                    const int64_t lane = s.index.base.k == Operand::K::None ? s.index.add
+                                       : s.index.base.k == Operand::K::Imm  ? s.index.base.imm + s.index.add
+                                                                            : -1;
+                    bool matched = false;
+                    if (home_[size_t(id)].stmt == -1 && s.scalar_ty == Ty::F32 && lane >= 0 && lane < 8 &&
+                        s.args[0].k == Operand::K::Val) {
+                        const int ds = P.values[size_t(s.args[0].id)].def;
+                        if (ds >= 0 && P.stmts[size_t(ds)].op == Op::ConstF32 &&
+                            P.stmts[size_t(ds)].fbits == (0x3F800000u + (uint32_t(lane) << 23))) {
+                            local_pow2_[s.region] = uint8_t(local_pow2_[s.region] | (1u << lane));
+                            matched = true;
+                        }
+                    }
+                    if (!matched) local_pow2_.erase(s.region);
+                }
                 const Ty t = s.scalar_ty;
                 const int v = is_fscalar(t) ? vec_of(s.args[0]) : gpr_of(s.args[0]);
                 store_scalar(t, v, access(s, c));
@@ -4247,6 +4319,12 @@ private:
                 return;
             }
             case Op::LoadVec: {
+                if (home_[size_t(id)].stmt == -1 && dty == Ty::VF32 && s.region >= 0 && P.params[size_t(s.region)].local &&
+                    ((s.index.base.k == Operand::K::None && s.index.add == 0) ||
+                     (s.index.base.k == Operand::K::Imm && s.index.base.imm + s.index.add == 0))) {
+                    const auto it = local_pow2_.find(s.region);
+                    if (it != local_pow2_.end() && it->second == 0xFFu) pow2_vec_[s.dst] = true;
+                }
                 if (fold_[size_t(s.dst)] >= 0) return;  // emitted as the user's memory operand
                 const int t = new_vreg(true);
                 MInst m{.op = dty == Ty::VF32 ? MOp::VLoad : dty == Ty::V4F64 ? MOp::VLoadPD : MOp::VLoadDQ, .def = t};
@@ -4257,6 +4335,17 @@ private:
                 return;
             }
             case Op::StoreVec: {
+                if (s.region >= 0 && P.params[size_t(s.region)].local) {
+                    local_pow2_.erase(s.region);
+                    local_movmsk_.erase(s.region);
+                    const bool at0 = (s.index.base.k == Operand::K::None && s.index.add == 0) ||
+                                     (s.index.base.k == Operand::K::Imm && s.index.base.imm + s.index.add == 0);
+                    if (at0 && s.scalar_ty == Ty::I32 && s.args[0].k == Operand::K::Val) {
+                        if (const auto it = movmsk_src_.find(s.args[0].id); it != movmsk_src_.end()) {
+                            local_movmsk_[s.region] = LocalMovMsk{it->second, home_[size_t(id)].stmt, home_[size_t(id)].arm};
+                        }
+                    }
+                }
                 MInst m{.op = s.nt ? MOp::VStoreNT : s.scalar_ty == Ty::F64 ? MOp::VStorePD : MOp::VStore};
                 m.u[0] = vec_of(s.args[0]);
                 m.has_mem = true;
@@ -4400,6 +4489,11 @@ private:
                 return;
             }
             case Op::Select: {  // m ? x : y  ==  vblendvps / vblendvpd d, y, x, m
+                if (dty == Ty::VF32 && s.args[0].k == Operand::K::Val &&
+                    s.args[1].k == Operand::K::Val && pow2_vec_.count(s.args[1].id) &&
+                    s.args[2].k == Operand::K::Val && P.values[size_t(s.args[2].id)].zero_const) {
+                    movmsk_src_[s.dst] = s.args[0].id;
+                }
                 const int d = new_vreg(true);
                 MInst m{.op = MOp::VBlend, .def = d, .dbl = dty == Ty::V4F64};
                 m.u[0] = vec_of(s.args[2]);
@@ -4518,6 +4612,16 @@ private:
             case Op::ReduceAdd:
             case Op::ReduceMax: {
                 if (dty == Ty::I32) {
+                    if (s.args[0].k == Operand::K::Val) {
+                        if (const auto it = movmsk_src_.find(s.args[0].id); it != movmsk_src_.end()) {
+                            const int d = new_vreg(false);
+                            MInst m{.op = MOp::VMovMskPS, .def = d};
+                            m.u[0] = vec_of(Operand{Operand::K::Val, it->second, 0});
+                            emit(std::move(m));
+                            def_g(d);
+                            return;
+                        }
+                    }
                     int v = vec_of(s.args[0]);
                     for (const int k : {-1, 0x4E, 0xB1}) {  // fold the upper half, the upper qword, the odd dword
                         MInst m{.op = k < 0 ? MOp::VExtractI : MOp::VPShufD, .def = new_vreg(true), .imm = std::max(k, 0)};
@@ -4738,6 +4842,11 @@ private:
                     }
                     case CastK::V8I32F32:
                     case CastK::V8F32I32: {
+                        if (k == CastK::V8F32I32 && s.args[0].k == Operand::K::Val) {
+                            if (const auto it = movmsk_src_.find(s.args[0].id); it != movmsk_src_.end()) {
+                                movmsk_src_[s.dst] = it->second;
+                            }
+                        }
                         MInst m{.op = k == CastK::V8I32F32 ? MOp::VCvtDQ2PS : MOp::VCvtTPS2DQ, .def = new_vreg(true)};
                         m.u[0] = vec_of(s.args[0]);
                         const int d = m.def;
@@ -4772,6 +4881,8 @@ private:
             }
             case Op::ReturnVoid: return;
             case Op::LocalBuf: {  // deterministic zero initialization: vxorps + one vmovups per 32 bytes (no rep stos)
+                local_pow2_.erase(s.region);
+                local_movmsk_.erase(s.region);
                 const WParam& wp = P.params[size_t(s.region)];
                 const int z = new_vreg(true);
                 emit(MInst{.op = MOp::VZero, .def = z});
@@ -6045,7 +6156,7 @@ private:
             case MOp::VMovQ: case MOp::VMovToGp: case MOp::VLoadSD: case MOp::VBcastMemSD: case MOp::VBcastRegSD:
             case MOp::VPBcastQ: case MOp::VPCmpGtQ: case MOp::VPMovSxDQ: case MOp::VLoadPD: case MOp::VMaskLoadPD:
             case MOp::VSqrt: case MOp::VCvtSI: case MOp::VCvtF: case MOp::VCvtT: case MOp::VPInt: case MOp::SpillLoad:
-            case MOp::VPBcastB: case MOp::VPCmpEqB: case MOp::VPMovMskB: case MOp::ConstLoad: case MOp::ConstPtr:
+            case MOp::VPBcastB: case MOp::VPCmpEqB: case MOp::VPMovMskB: case MOp::VMovMskPS: case MOp::ConstLoad: case MOp::ConstPtr:
             case MOp::VPMovSxBW: case MOp::VPSllDI: case MOp::VCvtTPS2DQ: case MOp::VCvtDQ2PS: case MOp::VPShufD: case MOp::VExtractI:
             case MOp::VCmpPS: case MOp::VRound: case MOp::MulHi: case MOp::LocalLea:
                 return m.def >= 0;
@@ -7868,6 +7979,7 @@ inline void emit_function(CodeBuffer& b, const Program& P, Lowerer& L, const All
             case MOp::VPBcastB: a.vpbroadcastb(R(m.def), RM::r(R(m.u[0]))); break;
             case MOp::VPCmpEqB: a.vpcmpeqb(R(m.def), R(m.u[0]), rm(m, 1)); break;
             case MOp::VPMovMskB: a.vpmovmskb(R(m.def), R(m.u[0])); break;
+            case MOp::VMovMskPS: a.vmovmskps(R(m.def), R(m.u[0])); break;
             case MOp::VPMovSxDQ: a.vpmovsxdq(R(m.def), RM::m(M(m.m)), true); break;
             case MOp::VLoadPD: a.vmovupd_load(R(m.def), M(m.m), true); break;
             case MOp::VStorePD: a.vmovupd_store(M(m.m), R(m.u[0]), true); break;
