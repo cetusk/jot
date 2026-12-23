@@ -1,4 +1,4 @@
-// jot_main.cpp -- Stage 0 CLI (jot verify / fmt / view / build / run / probe; `jot bench` lives in jot_bench.cpp)
+// jot_main.cpp -- Stage 0 CLI (jot verify / fmt / view / build / run / probe / morph; `jot bench` lives in jot_bench.cpp)
 //
 //   jot verify <file.jots> [--json] [--cache-dir <dir>] [--no-cache]
 //                            parse -> bijective .jots/.jotb round trip + Merkle hash -> encode ->
@@ -36,7 +36,13 @@
 //                            `jot build <unit> --format ptx [--arch ptx] [--sm sm_XX] -o <out.ptx>` writes the certified PTX
 //                            behind a `// JOT-PTX-CERT/1` provenance header; `jot view <unit> --arch ptx` projects it;
 //                            `jot bench --gpu` checks emulator / CPU JIT / live CUDA (nvcuda.dll, libcuda.so.1) parity and times it.
+//   jot morph --bench [--json]
+//   jot morph --demo [--port <P>] [--duration-sec <N>]
+//                            Phase 4.9A (docs/PHASE_4_9A_SPEC.md): jot::MorphEngine (jot_morph.hpp) hot-swaps certified variants of
+//                            kernels/morph/ under a pinned @axiom digest: headless benchmark with 5 live sabotage attempts, or a
+//                            dashboard on 127.0.0.1 (default port 8765, 0: any free one) until POST /api/shutdown or N seconds.
 #include "jot_cli.hpp"
+#include "jot_morph.hpp"
 
 namespace {
 
@@ -805,6 +811,10 @@ void print_usage(FILE* f) {
     jot_io::println(f, "           Phase 4.2 / 4.5: 5 GPU kernels + 4 cross-ISA units: emulator / CPU parity, live CUDA (nvcuda.dll / libcuda.so.1) parity + timing");
     jot_io::println(f, "       jot bench [examples-dir] [--json]");
     jot_io::println(f, "           certify every unit, check correctness, benchmark vs MSVC / GCC baselines; phase2_5: live AOT .dll / .so + 20-unit ARM64 parity; phase_s1 / phase_s2: standalone executables; phase_s3: self-hosted bootstrap");
+    jot_io::println(f, "       jot morph --bench [--json]");
+    jot_io::println(f, "           Phase 4.9A: static baseline vs live-morphing (kernels/morph: StreamFilter, CacheTriad, RealTimeWave2D) + 5 live sabotage attempts");
+    jot_io::println(f, "       jot morph --demo [--port <0..65535> (8765)] [--duration-sec <N>]");
+    jot_io::println(f, "           live comparison dashboard on 127.0.0.1 only; --port 0: any free port (see the printed URL); ends on POST /api/shutdown or after N s");
     jot_io::println(f, "       jot probe [--json]");
     jot_io::println(f, "           Live Silicon Physics Auto-Prober (CPUID topology, FMA latency / throughput, GEMM blocking)");
 }
@@ -2184,6 +2194,34 @@ int cmd_probe(bool json) {
     return 0;
 }
 
+std::filesystem::path find_examples();
+
+// Phase 4.9A: jot morph --bench [--json] | --demo [--port <P>] [--duration-sec <N>]
+int cmd_morph(const std::vector<std::string>& args, bool json) {
+    bool bench = false, demo = false;
+    uint16_t port = 8765;
+    uint32_t duration = 0;
+    const auto number = [](const std::string& s, auto& out) {
+        const auto r = std::from_chars(s.data(), s.data() + s.size(), out);
+        return !s.empty() && r.ec == std::errc() && r.ptr == s.data() + s.size();
+    };
+    bool demo_option = false, ok = true;
+    for (size_t i = 1; ok && i < args.size(); ++i) {
+        const bool value = i + 1 < args.size();
+        if (args[i] == "--bench") bench = true;
+        else if (args[i] == "--demo") demo = true;
+        else if (args[i] == "--port") ok = demo_option = value && number(args[++i], port);
+        else if (args[i] == "--duration-sec") ok = demo_option = value && number(args[++i], duration);
+        else ok = false;
+    }
+    if (!ok || bench == demo || (bench && demo_option) || (demo && json)) {
+        print_usage(stderr);
+        return 1;
+    }
+    const std::filesystem::path root = find_examples().parent_path();  // the checkout: kernels/ is next to examples/
+    return bench ? run_morph_bench(json, root) : run_morph_demo(port, duration, root);
+}
+
 std::filesystem::path find_examples() {
     namespace fs = std::filesystem;
     if (fs::exists(fs::path("examples") / "dot_f32.jots")) return "examples";
@@ -2288,6 +2326,7 @@ int main(int argc, char** argv) {
         if (!bad_opt && !args.empty() && args[0] == "run") return cmd_run(args, json, copt);
         if (!bad_opt && !args.empty() && args[0] == "build") return cmd_build(args, json, copt);
         if (args.size() == 1 && args[0] == "probe") return cmd_probe(json);
+        if (!bad_opt && !args.empty() && args[0] == "morph") return cmd_morph(args, json);
         if (!args.empty() && args[0] == "bench" && std::find(args.begin(), args.end(), std::string("--gpu")) != args.end()) {
             std::erase(args, std::string("--gpu"));
             if (args.size() <= 2) return cmd_bench_gpu(args.size() == 2 ? std::filesystem::path(args[1]) : find_examples(), json);

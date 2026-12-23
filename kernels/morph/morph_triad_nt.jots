@@ -1,0 +1,55 @@
+@unit morph_triad_nt
+@cap.grant(none)
+@axiom spec(N:u64, Out:region_mut<f32, N>, A:region<f32, N>, B:region<f32, N>, alpha:f32) -> void {
+  fp.mode(strict_ieee, ftz_daz=off)
+  axiom.grounding(dim: A + alpha * B -> Out, linearity: spec(N,Out,A,B,s) == A + s*B, oracle: spec(0,Out,A,B,s) == Out)
+  req region.disjoint(Out, A)
+  req region.disjoint(Out, B)
+  req region.disjoint(A, B)
+  req proof.align(Out, 32)
+  req proof.align(A, 32)
+  req proof.align(B, 32)
+  req proof.size(N <= 268435456)
+  req proof.zero_alloc()
+  ensures forall(i in 0..N: Out'[i] == fma(alpha, B[i], A[i]))
+  ensures fenced(writes(Out)) before return
+  ensures writes(Out)
+}
+@topology topo(N, Out, A, B, alpha) {
+  tier.residency(Out, nt_bypass)
+  tier.residency(A, l1_stream)
+  tier.residency(B, l1_stream)
+  layout.synthesize(Out, contiguous<align=32>)
+  layout.synthesize(A, contiguous<align=32>)
+  layout.synthesize(B, contiguous<align=32>)
+  core.pin(pcore, efficiency_class > 0)
+}
+@wave pipe<W=8>(N, Out, A, B, alpha) verifies_algebraic(spec) {
+  %s:v<8,f32> = splat<8,f32>(alpha)
+  %n8:u64 = idx.align_down(N, 8)
+  wave.for %i = 0 to %n8 step 8 unroll(4) {
+    proof.terminates(steps = N / 8)
+    proof.affine_bounds(%i + 7 < N)
+    %b:v<8,f32> = load.vec<8>(B, %i, align=32)
+    %a:v<8,f32> = load.vec<8>(A, %i, align=32)
+    %r:v<8,f32> = ffma(%s, %b, %a)
+    store.vec_nt<8>(Out, %i, %r)
+  }
+  %io:v<8,u32> = iota<8>()
+  %rem:u64 = idx.rem(N, 8)
+  %m:mask<8> = mask.lt_u32(%io, %rem)
+  proof.affine_bounds(masked(%m, %n8 + lane) < N)
+  %bt:v<8,f32> = load.masked<8>(B, %n8, %m)
+  %at:v<8,f32> = load.masked<8>(A, %n8, %m)
+  %rt:v<8,f32> = ffma(%s, %bt, %at)
+  store.masked<8>(Out, %n8, %m, %rt)
+  fence.store()
+  wave.return_void
+}
+@silicon[x86_64.avx2_golden_cove] lowers(pipe<W=8>) verifies_hybrid(spec) {
+  abi.reg_graph in(N=>rcx, Out=>rdx, A=>r8, ctx=>r9) out(none) clobber(rax, rcx, rdx, r8, r9, r10, r11, ymm0..ymm5) save(rbx, rbp, rsi, rdi, r12, r13, r14, r15, ymm6..ymm15) preserve(win64_nonvolatile)
+  abi.spill_frame(auto, max_scratch=256)
+  code.dsb_align(64)
+  uop.lower(wave_ssa)
+  proof.hazard_free(no_syscall, no_rowhammer, no_evex, no_indirect_branch, vzeroupper_before_ret, wx_cfi)
+}

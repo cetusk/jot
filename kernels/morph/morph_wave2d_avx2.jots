@@ -1,0 +1,98 @@
+@unit morph_wave2d_avx2
+@cap.grant(none)
+@axiom spec(H:u64, W:u64, Cur:region<f32, 16384>, Prev:region<f32, 16384>, Next:region_mut<f32, 16384>, c0:f32, c1:f32, c2:f32) -> void {
+  fp.mode(strict_ieee, ftz_daz=off)
+  axiom.grounding(dim: c0 * Cur + c1 * Cur - c2 * Prev -> Next, linearity: spec(H,W,a*Cur,a*Prev,Next,p,q,s) == a*spec(H,W,Cur,Prev,Next,p,q,s), oracle: spec(0,W,Cur,Prev,Next,p,q,s) == Next)
+  req region.disjoint(Cur, Prev)
+  req region.disjoint(Cur, Next)
+  req region.disjoint(Prev, Next)
+  req proof.align(Cur, 4)
+  req proof.align(Prev, 4)
+  req proof.align(Next, 4)
+  req proof.size(H <= 128)
+  req proof.size(W <= 128)
+  req proof.zero_alloc()
+  req proof.wcet_cycles(1600000)
+  ensures forall(y in 1..H-1, x in 1..W-1: at(Next', y, x) == fma(c1, (at(Cur, y, x-1) + at(Cur, y, x+1)) + (at(Cur, y-1, x) + at(Cur, y+1, x)), c0 * at(Cur, y, x) - c2 * at(Prev, y, x))) where at(R, y, x) = R[128*y + x]
+  ensures every other cell of Next is unchanged
+  ensures writes(Next)
+}
+@topology topo(H, W, Cur, Prev, Next, c0, c1, c2) {
+  tier.residency(Cur, l1_stream)
+  tier.residency(Prev, l1_stream)
+  tier.residency(Next, l1_stream)
+  tier.residency(lane_iota, l1_hot)
+  layout.synthesize(Cur, contiguous<align=4>)
+  layout.synthesize(Prev, contiguous<align=4>)
+  layout.synthesize(Next, contiguous<align=4>)
+  core.pin(pcore, efficiency_class > 0)
+}
+@wave pipe<W=8>(H, W, Cur, Prev, Next, c0, c1, c2) verifies_algebraic(spec) {
+  %flat:bool = cmp.lt(H, 2)
+  %hm:u64 = isub(H, 2)
+  %hr:u64 = select.scalar(%flat, 0, %hm)
+  %hb:bool = cmp.lt(%hr, 126)
+  %rows:u64 = select.scalar(%hb, %hr, 126)
+  %thin:bool = cmp.lt(W, 2)
+  %wm:u64 = isub(W, 2)
+  %wr:u64 = select.scalar(%thin, 0, %wm)
+  %wb:bool = cmp.lt(%wr, 126)
+  %cols:u64 = select.scalar(%wb, %wr, 126)
+  %wide:bool = cmp.gt(%cols, 0)
+  %k0:v<8,f32> = splat<8,f32>(c0)
+  %k1:v<8,f32> = splat<8,f32>(c1)
+  %k2:v<8,f32> = splat<8,f32>(c2)
+  %n8:u64 = idx.align_down(%cols, 8)
+  %rem:u64 = idx.rem(%cols, 8)
+  %io:v<8,u32> = iota<8>()
+  %m:mask<8> = mask.lt_u32(%io, %rem)
+  wave.if (%wide) {
+    wave.for %y = 0 to %rows step 1 {
+      proof.terminates(steps = H)
+      proof.affine_bounds(%y + 2 < H)
+      %o:u64 = bit.shl(%y, 7)
+      wave.for %x = 0 to %n8 step 8 {
+        proof.terminates(steps = W / 8)
+        proof.affine_bounds(%x + 7 < %cols)
+        %i:u64 = iadd(%o, %x)
+        %l0:v<8,f32> = load.vec<8>(Cur, %i + 128, align=4)
+        %r0:v<8,f32> = load.vec<8>(Cur, %i + 130, align=4)
+        %h0:v<8,f32> = fadd(%l0, %r0)
+        %n0:v<8,f32> = load.vec<8>(Cur, %i + 1, align=4)
+        %s0:v<8,f32> = load.vec<8>(Cur, %i + 257, align=4)
+        %v0:v<8,f32> = fadd(%n0, %s0)
+        %a0:v<8,f32> = fadd(%h0, %v0)
+        %c0:v<8,f32> = load.vec<8>(Cur, %i + 129, align=4)
+        %p0:v<8,f32> = load.vec<8>(Prev, %i + 129, align=4)
+        %u0:v<8,f32> = fmul(%k0, %c0)
+        %d0:v<8,f32> = fmul(%k2, %p0)
+        %b0:v<8,f32> = fsub(%u0, %d0)
+        %x0:v<8,f32> = ffma(%k1, %a0, %b0)
+        store.vec<8>(Next, %i + 129, %x0, align=4)
+      }
+      %t:u64 = iadd(%o, %n8)
+      %l9:v<8,f32> = load.masked<8>(Cur, %t + 128, %m)
+      %r9:v<8,f32> = load.masked<8>(Cur, %t + 130, %m)
+      %h9:v<8,f32> = fadd(%l9, %r9)
+      %n9:v<8,f32> = load.masked<8>(Cur, %t + 1, %m)
+      %s9:v<8,f32> = load.masked<8>(Cur, %t + 257, %m)
+      %v9:v<8,f32> = fadd(%n9, %s9)
+      %a9:v<8,f32> = fadd(%h9, %v9)
+      %c9:v<8,f32> = load.masked<8>(Cur, %t + 129, %m)
+      %p9:v<8,f32> = load.masked<8>(Prev, %t + 129, %m)
+      %u9:v<8,f32> = fmul(%k0, %c9)
+      %d9:v<8,f32> = fmul(%k2, %p9)
+      %b9:v<8,f32> = fsub(%u9, %d9)
+      %x9:v<8,f32> = ffma(%k1, %a9, %b9)
+      store.masked<8>(Next, %t + 129, %m, %x9)
+    }
+  }
+  wave.return_void
+}
+@silicon[x86_64.avx2_golden_cove] lowers(pipe<W=8>) verifies_hybrid(spec) {
+  abi.reg_graph in(H=>rcx, W=>rdx, Cur=>r8, ctx=>r9) out(none) clobber(rax, rcx, rdx, r8, r9, r10, r11, ymm0..ymm5) save(rbx, rbp, rsi, rdi, r12, r13, r14, r15, ymm6..ymm15) preserve(win64_nonvolatile)
+  abi.spill_frame(auto, max_scratch=256)
+  code.dsb_align(64)
+  uop.lower(wave_ssa)
+  proof.hazard_free(no_syscall, no_rowhammer, no_evex, no_indirect_branch, vzeroupper_before_ret, wx_cfi)
+}

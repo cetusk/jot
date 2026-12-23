@@ -1,0 +1,75 @@
+@unit morph_wave2d_scalar
+@cap.grant(none)
+@axiom spec(H:u64, W:u64, Cur:region<f32, 16384>, Prev:region<f32, 16384>, Next:region_mut<f32, 16384>, c0:f32, c1:f32, c2:f32) -> void {
+  fp.mode(strict_ieee, ftz_daz=off)
+  axiom.grounding(dim: c0 * Cur + c1 * Cur - c2 * Prev -> Next, linearity: spec(H,W,a*Cur,a*Prev,Next,p,q,s) == a*spec(H,W,Cur,Prev,Next,p,q,s), oracle: spec(0,W,Cur,Prev,Next,p,q,s) == Next)
+  req region.disjoint(Cur, Prev)
+  req region.disjoint(Cur, Next)
+  req region.disjoint(Prev, Next)
+  req proof.align(Cur, 4)
+  req proof.align(Prev, 4)
+  req proof.align(Next, 4)
+  req proof.size(H <= 128)
+  req proof.size(W <= 128)
+  req proof.zero_alloc()
+  req proof.wcet_cycles(1600000)
+  ensures forall(y in 1..H-1, x in 1..W-1: at(Next', y, x) == fma(c1, (at(Cur, y, x-1) + at(Cur, y, x+1)) + (at(Cur, y-1, x) + at(Cur, y+1, x)), c0 * at(Cur, y, x) - c2 * at(Prev, y, x))) where at(R, y, x) = R[128*y + x]
+  ensures every other cell of Next is unchanged
+  ensures writes(Next)
+}
+@topology topo(H, W, Cur, Prev, Next, c0, c1, c2) {
+  tier.residency(Cur, l1_stream)
+  tier.residency(Prev, l1_stream)
+  tier.residency(Next, l1_stream)
+  layout.synthesize(Cur, contiguous<align=4>)
+  layout.synthesize(Prev, contiguous<align=4>)
+  layout.synthesize(Next, contiguous<align=4>)
+  core.pin(pcore, efficiency_class > 0)
+}
+@wave pipe<W=1>(H, W, Cur, Prev, Next, c0, c1, c2) verifies_algebraic(spec) {
+  %flat:bool = cmp.lt(H, 2)
+  %hm:u64 = isub(H, 2)
+  %hr:u64 = select.scalar(%flat, 0, %hm)
+  %hb:bool = cmp.lt(%hr, 126)
+  %rows:u64 = select.scalar(%hb, %hr, 126)
+  %thin:bool = cmp.lt(W, 2)
+  %wm:u64 = isub(W, 2)
+  %wr:u64 = select.scalar(%thin, 0, %wm)
+  %wb:bool = cmp.lt(%wr, 126)
+  %cols:u64 = select.scalar(%wb, %wr, 126)
+  %wide:bool = cmp.gt(%cols, 0)
+  wave.if (%wide) {
+    wave.for %y = 0 to %rows step 1 {
+      proof.terminates(steps = H)
+      proof.affine_bounds(%y + 2 < H)
+      %o:u64 = bit.shl(%y, 7)
+      wave.for %x = 0 to %cols step 1 {
+        proof.terminates(steps = W)
+        proof.affine_bounds(%x < %cols)
+        %i:u64 = iadd(%o, %x)
+        %l0:f32 = load.scalar<f32>(Cur, %i + 128)
+        %r0:f32 = load.scalar<f32>(Cur, %i + 130)
+        %h0:f32 = fadd(%l0, %r0)
+        %n0:f32 = load.scalar<f32>(Cur, %i + 1)
+        %s0:f32 = load.scalar<f32>(Cur, %i + 257)
+        %v0:f32 = fadd(%n0, %s0)
+        %a0:f32 = fadd(%h0, %v0)
+        %c0:f32 = load.scalar<f32>(Cur, %i + 129)
+        %p0:f32 = load.scalar<f32>(Prev, %i + 129)
+        %u0:f32 = fmul(c0, %c0)
+        %d0:f32 = fmul(c2, %p0)
+        %b0:f32 = fsub(%u0, %d0)
+        %x0:f32 = ffma(c1, %a0, %b0)
+        store.scalar(Next, %i + 129, %x0)
+      }
+    }
+  }
+  wave.return_void
+}
+@silicon[x86_64.avx2_golden_cove] lowers(pipe<W=1>) verifies_hybrid(spec) {
+  abi.reg_graph in(H=>rcx, W=>rdx, Cur=>r8, ctx=>r9) out(none) clobber(rax, rcx, rdx, r8, r9, r10, r11, ymm0..ymm5) save(rbx, rbp, rsi, rdi, r12, r13, r14, r15, ymm6..ymm15) preserve(win64_nonvolatile)
+  abi.spill_frame(auto, max_scratch=256)
+  code.dsb_align(64)
+  uop.lower(wave_ssa)
+  proof.hazard_free(no_syscall, no_rowhammer, no_evex, no_indirect_branch, vzeroupper_before_ret, wx_cfi)
+}

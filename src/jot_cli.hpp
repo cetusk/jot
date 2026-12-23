@@ -4,7 +4,7 @@
 // the all-or-nothing artifact writer and the silicon-probe / superoptimizer telemetry. Everything here is `inline` in
 // namespace jot_cli, so each translation unit may use any subset of it without unused-function warnings.
 //
-//   src/jot_main.cpp    jot verify / fmt / view / build / run / probe and main()
+//   src/jot_main.cpp    jot verify / fmt / view / build / run / probe / morph and main()
 //   src/jot_bench.cpp   jot bench [--gpu] with its C++ baselines and reference models
 #pragma once
 
