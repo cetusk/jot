@@ -17,7 +17,7 @@ Read [skills/jot/SKILL.md](skills/jot/SKILL.md) before authoring `.jots` units, 
 | `lib/` | Pure-`.jots` `@import` standard library (15 modules: `math`, `prng`, `strconv`, `bytes`, `sort`, `dynvec`, `json`, `ecs`, `spatial`, `crypto`, `deflate`, `png`, `http`, `kv`, `cli`) |
 | `kernels/` | Certified HPC, AI, hard real-time (`proof.wcet_cycles` / `proof.zero_alloc`), and GPU PTX kernels |
 | `examples/` | Standalone zero-libc CLI applications (`pe-exe` / `elf-exe`) and language units |
-| `tests/` | Adversarial verification suite (`tests/jot_adversarial_tests.cpp`, 52 suites + 2,303 Win / 2,307 Linux `--review` checks; supports `--suite <N>`) |
+| `tests/` | Adversarial verification suite (`tests/jot_adversarial_tests.cpp`, 52 suites + 2,439 Win / 2,436 Linux `--review` checks; supports `--suite <N>`) |
 | `scripts/` | Dual-OS builds (`build.ps1`, `build_linux.sh`), 3-stage bootstrap (`bootstrap_stage1.{ps1,sh}`), hygiene & WSL wrappers (`check_hygiene.ps1`, `safe_wsl.ps1`) |
 | `docs/` | Architecture, protocol specification, roadmap, phase specs, and benchmark report |
 

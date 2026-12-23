@@ -15,7 +15,7 @@ Phase 4.8.5 eliminates practical runtime and developer dependence on the Stage 0
 |---|---|---|
 | **4.8.5A** | `tools/jotfmt.jots` + `tools/jotview.jots` | Pure-`.jots` canonical formatter, `.jots`⇄`.jotb` bijection, `JOTB/1` Merkle root, Human-View projector & `--explain [--json]` |
 | **4.8.5B** | `tools/jotbuild.jots` (+ `stage1_policy_config()` runtime blob) | Pure-`.jots` x86-64 builder with full `ExePolicy` (`--sandbox`, `--net-loopback-only`, `--env-allow`, `--max-parallel-threads`), `--emit-map` (`JOT-MAP/1`), `--emit-c-header`, `--emit-rs` |
-| **4.8.5C** | `tools/jotverify.jots` (`tools/verify/*.jots`) | Pure-`.jots` complete `verify_ir` + bounds (`*_at`, dominating guards, `struct.*_elem`, `parallel.race_write`) + Higham FP depth + 1-UIP CDCL SAT / strashed AIG / QF_BV SMT prover with COI counterexamples |
+| **4.8.5C** | `tools/jotverify.jots` (`tools/verify/*.jots`) | Pure-`.jots` static IR verifier: `verify_ir` contracts + bounds (`*_at`, dominating guards, `struct.*_elem`, `parallel.race_write`) + Higham FP depth + 1-UIP CDCL SAT / strashed AIG / QF_BV SMT prover with COI counterexamples |
 | **4.8.5D** | `tools/jotc_ptx.jots` (`tools/ptx/*.jots`) | Pure-`.jots` zero-SDK GPU PTX compiler (all 5 `gpu_*.jots` + 4 cross-ISA 1D kernels, `sm_75..89`) + full independent `JOT-PTX-CERT/1` TCB verifier |
 | **4.8.5E** | `tools/jotc_arm64.jots` (`tools/arm64/*.jots`) | Pure-`.jots` zero-linker AArch64 NEON compiler + full independent `JOT-ARM64-CERT/2` TCB verifier (incl. `Arm64WcetAnalyzer`) + `EM_AARCH64` `elf-obj` / `elf-so` / `elf-exe` emitter |
 | **4.8.5 QA** | Suite 52 + `review_phase_4_8_5` (GPT-6.3 Astra) | Independent Dual-OS adversarial & Stage 0 vs pure-`.jots` parity verification across all 6 tools |
@@ -72,7 +72,14 @@ Phase 4.8.5 eliminates practical runtime and developer dependence on the Stage 0
 
 ## Part C: Pure-`.jots` `tools/jotverify.jots` — IR Contract, Bounds & CDCL SAT / BV-SMT Verifier (`Phase 4.8.5C`)
 
-- **Goal**: Close every single verification gap between Stage 1 `jotc --verify` and Stage 0 (`verify_ir` + `JOT-HYBRID/8`), entirely in pure `.jots` compiled by `jotc2`.
+- **Goal**: Close the static-IR verification gap between Stage 1 `jotc --verify` and Stage 0, entirely in pure `.jots` compiled by `jotc2`.
+- **Exact Scope** (what a `VERIFIED` verdict of `jotverify` covers, and what it does not):
+  - **Covered — a static verifier of the source IR**: the `verify_ir` contracts and `@type` layouts, dominating guards, `cap.*_at` slices, `parallel.race_write` partitions, the Higham FP rounding-depth calculus, and the `tier2` obligations it discharges with its own CDCL SAT / QF_BV SMT prover (`proof.bounds`, `proof.affine_bounds`, `proof.terminates`, `proof.pow2` masks, `cap.*_at` slices).
+  - **Not covered**: `jotverify` never sees machine code. The complete Stage 0 `JOT-HYBRID/8` — x86-64 machine-code translation validation, CFG / ranking checks of the emitted loops, and the emulator / reference-host differential runs — remains the role of Stage 0 as third-party oracle (`jot verify`), next to `JOT-S1-CERT/1` for the code `jotc2` emits.
+  - **Deferred obligations are reported, never hidden**: an obligation the prover cannot decide (typically a loop-carried value without an invariant) is counted in the verdict line (`N smt queries: P proved, R refuted, D deferred`), in the JSON (`smt_deferred`) and listed as `"result": "deferred"` in the witness of `--json` / `--witness-out`. Stage 0 decides these. A `cap.*_at` slice may not be deferred: it is proved or the unit is rejected (`tier2.p24_cap_bounds`).
+  - **`proof.bounds` is an obligation, not an axiom**: every claim is queried in program order. Only a claim proved UNSAT becomes a fact for the obligations it dominates; a refuted one rejects the unit (`tier2.p23_bounds_witness`), a deferred one is reported and assumed nowhere.
+  - **Fail closed on capacity**: a unit that overflows a table (at most 2,047 `@fn`, 1,023 `@const`, the fact / definition / work tables of one `@fn`) is rejected as `verify.capacity`; it is never checked in part.
+  - **Names are compared byte by byte**: hash tables only locate a name, so two SSA names with one hash can never share a proof.
 - **Modular Structure (`tools/verify/`)**:
   1. **`verify_ir.jots` (Complete IR & Type Contract Verifier)**:
      - Canonicality & directive order/presence (`@import`, `@module`, `@unit`, `@cap.grant`, `@type`, `@const`, `@fn`, `@axiom`, `@topology`, `@wave`, `@silicon`).
@@ -86,13 +93,14 @@ Phase 4.8.5 eliminates practical runtime and developer dependence on the Stage 0
      - `parallel.race_write` cross-thread write-partition verification + transitive `@fn` -> `@wave` disjointness tracing.
   3. **`sat_smt.jots` (Pure-`.jots` 1-UIP CDCL SAT + Strashed AIG + QF_BV SMT Prover)**:
      - Self-provisioned flat arenas (`arena.reserve_va` 16–32 MiB): bump-allocated `u32` clause pool, intrusive linked 2-watched-literal lists, VSIDS binary max-heap, phase saving, Luby restarts, strashed AIG hash table, QF_BV bit-vector ops (`add`/`sub`/`and`/`or`/`xor`/`not`/`shl`/`shr`/`mul`/`ite`/`eq`/`ult`/`ule`/`slt`/`sle`), COI slicing, and concrete counterexample extraction!
-     - Discharges `tier2.smt` proof obligations (`proof.affine_bounds`, `proof.terminates`, `proof.pow2` `(x & (P-1)) < P`, `cap.*_at` non-wrap & bounds, `cap` mask `(req & ~granted) == 0`, checked-division guard safety, `wave.for`/`wave.while` step budgets).
+     - Discharges `tier2.smt` proof obligations (`proof.bounds`, `proof.affine_bounds`, `proof.terminates`, `proof.pow2` `(x & (P-1)) < P`, `cap.*_at` non-wrap & bounds, `cap` mask `(req & ~granted) == 0`, checked-division guard safety, `wave.for`/`wave.while` step budgets).
   4. **`verify_fp.jots` (Tier 1 Higham FP Rounding-Depth Calculus)**:
      - `strict_ieee` enforcement (forbids `reduce.add`/unrolled SIMD fp reassoc and unlicensed `ffma`).
      - `bounded_reassoc` Higham rounding-depth interpreter `DepthInterp` checking `gamma_f32`/`gamma_f64` budgets (`k * u < 1`, precision match, depth `<=` declared budget).
 - **CLI**:
   - `jotverify <file.jots> [--only <fn>] [--json] [--witness-out <path>]`
   - Prints `VERIFIED <unit> ...` (exit 0) or `REJECTED <unit> ...` with exact diagnostic codes & COI counterexamples (exit 1).
+  - `--witness-out` refuses a path that names a source file of the unit (exit 2, see the output rule in the gates below).
 
 ---
 
@@ -137,3 +145,4 @@ Phase 4.8.5 eliminates practical runtime and developer dependence on the Stage 0
 3. **100% Stage 1 Self-Compilation**: All 6 tools (`jotfmt`, `jotview`, `jotbuild`, `jotverify`, `jotc_ptx`, `jotc_arm64`) verify cleanly under Stage 0 (`jot verify --no-cache`) AND Stage 1 (`jotc2 --verify`), and compile to bit-identical Windows `pe-exe` and Linux static PIE `elf-exe` via `jotc2` across both OSes.
 4. **Zero Stage 1 Core Regression**: `stage1/jotc.jots` 9-file structure, cross-OS fixed point `SHA-256(jotc2) == SHA-256(jotc3)`, and Linux Peak RSS (`fft_radix4_f32 <= 620 KiB`, self-compile `<= 1,620 KiB`) preserved untouched.
 5. **Hygiene**: `scripts/check_hygiene.ps1` PASS cleanly on both Windows and WSL.
+6. **Outputs never replace inputs**: `jotfmt --encode-jotb`, `jotverify --witness-out`, `jotbuild` (image, `.jotmap`, `--emit-c-header`, `--emit-rs`), `jotc_ptx`, `jotc_arm64` and Stage 0 `jot run --record` exit non-zero, with every source untouched, when an output names the input unit or a file it `@import`s. The self-hosted tools compare the file an output path holds now with the loaded sources, so letter case, `..` components and links are covered. `jotbuild` also refuses two outputs that name one file; the output written first is kept.

@@ -1816,6 +1816,17 @@ int cmd_run(const std::vector<std::string>& args_in, bool json, const CacheOptio
         }
         return code;
     };
+    if (!record_path.empty()) {
+        // the log is written after the run: it must never replace an input of the run (the unit, an @import, the stdin file)
+        namespace fs = std::filesystem;
+        std::vector<fs::path> inputs;
+        if (!load_jots_with_imports(file, &inputs)) inputs.clear();  // the pipeline below reports why
+        inputs.emplace_back(file);
+        if (!stdin_file.empty()) inputs.emplace_back(stdin_file);
+        for (const auto& f : inputs) {
+            if (paths_alias(record_path, f)) return fail_json(1, "record", std::format("the log '{}' would overwrite the input '{}'", record_path, f.string()));
+        }
+    }
     out(std::format("jot run {}", file));
     // ---- 1..4: parse, verify IR, compile, certify (JOT-CERT/6) -----------------------------------------------------
     auto P = run_pipeline(file);

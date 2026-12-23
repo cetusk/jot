@@ -382,6 +382,77 @@
   store.scalar(R, 1, %emptyE)
   wave.return(%foundE)
 }
+@fn kv_index_purge(Idx:region_mut<u64,IN>, IN:u64) -> void {
+  proof.stack_bound(512)
+  %slots:u64 = call.direct(kv_ld, Idx, IN, 0)
+  %mask:u64 = isub(%slots, 1)
+  %z:u64 = const.u64(0)
+  wave.while iter(%s = %z) -> (%sE) {
+    proof.terminates(max_steps = IN)
+    %go:bool = cmp.lt(%s, %slots)
+    wave.cond(%go)
+    %q1:u64 = bit.shl(%s, 2)
+    %b:u64 = iadd(4, %q1)
+    %w:u64 = call.direct(kv_ld, Idx, IN, %b)
+    %tag:u64 = bit.and(%w, 3)
+    %q2:bool = cmp.eq(%tag, 1)
+    %q3:u64 = bit.or(%w, 2)
+    %q4:u64 = select.scalar(%q2, %q3, 0)
+    call.direct(kv_st, Idx, IN, %b, %q4)
+    %s1:u64 = iadd(%s, 1)
+    wave.yield(%s1)
+  }
+  wave.while iter(%i = %z, %held = %z, %hw = %z, %hh = %z, %hk = %z, %hv = %z, %p = %z) -> (%iE, %heldE, %hwE, %hhE, %hkE, %hvE, %pE) {
+    proof.terminates(max_steps = 1099511627776)
+    %more:bool = cmp.lt(%i, %slots)
+    %has:bool = cmp.ne(%held, 0)
+    %go2:bool = bit.or(%more, %has)
+    wave.cond(%go2)
+    %q5:u64 = bit.and(%p, %mask)
+    %at:u64 = select.scalar(%has, %q5, %i)
+    %q6:u64 = bit.shl(%at, 2)
+    %b0:u64 = iadd(4, %q6)
+    %b1:u64 = iadd(%b0, 1)
+    %b2:u64 = iadd(%b0, 2)
+    %b3:u64 = iadd(%b0, 3)
+    %w0:u64 = call.direct(kv_ld, Idx, IN, %b0)
+    %w1:u64 = call.direct(kv_ld, Idx, IN, %b1)
+    %w2:u64 = call.direct(kv_ld, Idx, IN, %b2)
+    %w3:u64 = call.direct(kv_ld, Idx, IN, %b3)
+    %t:u64 = bit.and(%w0, 3)
+    %pend:bool = cmp.eq(%t, 3)
+    %final:bool = cmp.eq(%t, 1)
+    %open:bool = bit.xor(%final, 1)
+    %place:bool = bit.and(%has, %open)
+    wave.if (%place) {
+      %q7:u64 = bit.xor(%hw, 2)
+      call.direct(kv_st, Idx, IN, %b0, %q7)
+      call.direct(kv_st, Idx, IN, %b1, %hh)
+      call.direct(kv_st, Idx, IN, %b2, %hk)
+      call.direct(kv_st, Idx, IN, %b3, %hv)
+    }
+    wave.else {
+      %lift:bool = bit.and(%pend, %open)
+      wave.if (%lift) {
+        call.direct(kv_st, Idx, IN, %b0, 0)
+      }
+    }
+    %step:bool = bit.and(%has, %final)
+    %i1:u64 = iadd(%i, 1)
+    %p1:u64 = iadd(%p, 1)
+    %i2:u64 = select.scalar(%has, %i, %i1)
+    %p2:u64 = select.scalar(%step, %p1, %w1)
+    %pu:u64 = select.scalar(%pend, 1, 0)
+    %held2:u64 = select.scalar(%step, 1, %pu)
+    %n0:u64 = select.scalar(%step, %hw, %w0)
+    %n1:u64 = select.scalar(%step, %hh, %w1)
+    %n2:u64 = select.scalar(%step, %hk, %w2)
+    %n3:u64 = select.scalar(%step, %hv, %w3)
+    wave.yield(%i2, %held2, %n0, %n1, %n2, %n3, %p2)
+  }
+  call.direct(kv_st, Idx, IN, 2, 0)
+  wave.return_void
+}
 @fn kv_index_put(Idx:region_mut<u64,IN>, IN:u64, Data:region<u8,DN>, DN:u64, koff:u64, klen:u64, voff:u64, vlen:u64) -> u64 {
   proof.stack_bound(1024)
   %R:local_mut<u64,2> = local.buf<u64,2>()
@@ -440,22 +511,38 @@
       %q28:u64 = imul(%load, 8)
       %q29:u64 = imul(%slots, 7)
       %q30:bool = cmp.le(%q28, %q29)
-      %fits:bool = bit.or(%reuse, %q30)
+      %fits0:bool = bit.or(%reuse, %q30)
+      %dead:bool = cmp.ne(%tombs, 0)
+      %tight:bool = bit.xor(%fits0, 1)
+      %purge:bool = bit.and(%tight, %dead)
+      wave.if (%purge) {
+        call.direct(kv_index_purge, Idx, IN)
+        %again:u64 = call.direct(kv_probe, Idx, IN, Data, DN, Data, DN, koff, klen, %h, %R)
+      }
+      %ins2:u64 = load.scalar<u64>(%R, 0)
+      %tombs2:u64 = call.direct(kv_ld, Idx, IN, 2)
+      %load2:u64 = iadd(%live, 1)
+      %q42:u64 = imul(%load2, 8)
+      %q43:bool = cmp.le(%q42, %q29)
+      %q44:bool = bit.and(%purge, %q43)
+      %fits:bool = bit.or(%fits0, %q44)
+      %q45:u64 = bit.shl(%ins2, 2)
+      %ib2:u64 = iadd(4, %q45)
       %q31:u64 = const.u64(18446744073709551615)
-      %q32:bool = cmp.ne(%ins, %q31)
+      %q32:bool = cmp.ne(%ins2, %q31)
       %can:bool = bit.and(%q32, %fits)
       wave.if (%can) {
-        call.direct(kv_st, Idx, IN, %ib, %w0)
-        %q33:u64 = iadd(%ib, 1)
+        call.direct(kv_st, Idx, IN, %ib2, %w0)
+        %q33:u64 = iadd(%ib2, 1)
         call.direct(kv_st, Idx, IN, %q33, %h)
-        %q34:u64 = iadd(%ib, 2)
+        %q34:u64 = iadd(%ib2, 2)
         call.direct(kv_st, Idx, IN, %q34, koff)
-        %q35:u64 = iadd(%ib, 3)
+        %q35:u64 = iadd(%ib2, 3)
         call.direct(kv_st, Idx, IN, %q35, voff)
         %q36:u64 = iadd(%live, 1)
         call.direct(kv_st, Idx, IN, 1, %q36)
-        %q37:u64 = isub(%tombs, 1)
-        %q38:u64 = select.scalar(%reuse, %q37, %tombs)
+        %q37:u64 = isub(%tombs2, 1)
+        %q38:u64 = select.scalar(%reuse, %q37, %tombs2)
         call.direct(kv_st, Idx, IN, 2, %q38)
       }
       %q39:u64 = const.u64(18446744073709551615)
@@ -555,13 +642,64 @@
   }
   wave.return(%res)
 }
-@fn kv_replay_wal(Wal:region<u8,N>, N:u64, wal_len:u64, Idx:region_mut<u64,IN>, IN:u64, MetaOut:region_mut<u64,4>) -> u64 {
+@fn kv_index_room(Idx:region_mut<u64,IN>, IN:u64, Data:region<u8,DN>, DN:u64, Key:region<u8,KN>, KN:u64, koff:u64, klen:u64) -> u64 {
+  proof.stack_bound(1024)
+  %G:local_mut<u64,2> = local.buf<u64,2>()
+  %g:u64 = call.direct(kv_index_get, Idx, IN, Data, DN, Key, KN, koff, klen, %G)
+  %slots:u64 = call.direct(kv_ld, Idx, IN, 0)
+  %live:u64 = call.direct(kv_ld, Idx, IN, 1)
+  %q1:u64 = iadd(%live, 1)
+  %q2:u64 = imul(%q1, 8)
+  %q3:u64 = imul(%slots, 7)
+  %q4:bool = cmp.le(%q2, %q3)
+  %q5:u64 = select.scalar(%q4, 1, 0)
+  %q6:u64 = bit.or(%g, %q5)
+  wave.return(%q6)
+}
+@fn kv_scan_frame(Wal:region<u8,N>, N:u64, start:u64, end:u64, FM:region_mut<u64,8>) -> u64 {
+  proof.stack_bound(1024)
+  %z:u64 = const.u64(0)
+  wave.while iter(%off = %z, %work = %z, %hit = %z) -> (%offE, %workE, %hitE) {
+    proof.terminates(max_steps = N)
+    %at:u64 = iadd(start, %off)
+    %q1:bool = cmp.lt(%at, end)
+    %q2:bool = cmp.eq(%hit, 0)
+    %go:bool = bit.and(%q1, %q2)
+    wave.cond(%go)
+    %magic:u64 = call.direct(kv_le, Wal, N, %at, 4)
+    %q3:bool = cmp.eq(%magic, 1246451249)
+    wave.if (%q3) -> (%h:u64, %w:u64) {
+      %r:u64 = call.direct(kv_decode_frame, Wal, N, %at, end, FM)
+      %torn:bool = cmp.eq(%r, 0)
+      %q4:u64 = const.u64(18446744073709551615)
+      %bad:bool = cmp.eq(%r, %q4)
+      %q5:bool = bit.or(%torn, %bad)
+      %q6:u64 = select.scalar(%q5, 0, 1)
+      %fend:u64 = load.scalar<u64>(FM, 6)
+      %q7:bool = cmp.gt(%fend, %at)
+      %q8:bool = bit.and(%q7, %bad)
+      %q9:u64 = isub(%fend, %at)
+      %q10:u64 = select.scalar(%q8, %q9, 0)
+      %q11:u64 = iadd(%work, %q10)
+      %q12:bool = cmp.gt(%q11, 67108864)
+      %q13:u64 = select.scalar(%q12, 1, %q6)
+      wave.yield(%q13, %q11)
+    }
+    wave.else {
+      wave.yield(%z, %work)
+    }
+    %q14:u64 = iadd(%off, 1)
+    wave.yield(%q14, %w, %h)
+  }
+  wave.return(%hitE)
+}
+@fn kv_replay_from(Wal:region<u8,N>, N:u64, start:u64, frames0:u64, wal_len:u64, Idx:region_mut<u64,IN>, IN:u64, MetaOut:region_mut<u64,4>) -> u64 {
   proof.stack_bound(2048)
   %FM:local_mut<u64,8> = local.buf<u64,8>()
   %q1:bool = cmp.lt(wal_len, N)
   %end:u64 = select.scalar(%q1, wal_len, N)
-  %q2:u64 = const.u64(0)
-  %q3:u64 = const.u64(0)
+  %q2:u64 = iadd(start, 0)
+  %q3:u64 = iadd(frames0, 0)
   %q4:u64 = const.u64(0)
   %q5:bool = const.bool(false)
   wave.while iter(%off = %q2, %frames = %q3, %st = %q4, %stop = %q5) -> (%offE, %framesE, %stE, %stopE) {
@@ -602,8 +740,17 @@
     }
     wave.else {
       %q16:bool = bit.or(%torn, %tail)
-      %q17:u64 = select.scalar(%q16, 1, 2)
-      wave.yield(%q17)
+      wave.if (%q16) -> (%tl:u64) {
+        %q17:u64 = iadd(%off, 1)
+        %later:u64 = call.direct(kv_scan_frame, Wal, N, %q17, %end, %FM)
+        %q23:u64 = iadd(%later, 1)
+        wave.yield(%q23)
+      }
+      wave.else {
+        %q24:u64 = const.u64(2)
+        wave.yield(%q24)
+      }
+      wave.yield(%tl)
     }
     %fail:bool = cmp.ne(%ap, 0)
     %q18:u64 = iadd(%off, %r)
@@ -618,4 +765,9 @@
   store.scalar(MetaOut, 2, %q22)
   store.scalar(MetaOut, 3, %offE)
   wave.return(%offE)
+}
+@fn kv_replay_wal(Wal:region<u8,N>, N:u64, wal_len:u64, Idx:region_mut<u64,IN>, IN:u64, MetaOut:region_mut<u64,4>) -> u64 {
+  proof.stack_bound(4096)
+  %q1:u64 = call.direct(kv_replay_from, Wal, N, 0, 0, wal_len, Idx, IN, MetaOut)
+  wave.return(%q1)
 }

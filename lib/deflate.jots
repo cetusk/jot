@@ -255,7 +255,10 @@
       wave.yield(%q55)
     }
   }
-  %q56:u64 = select.scalar(%badE, 255, %mxE)
+  %q57:bool = cmp.eq(%leftE, 0)
+  %q58:u64 = iadd(%mxE, 32)
+  %q59:u64 = select.scalar(%q57, %mxE, %q58)
+  %q56:u64 = select.scalar(%badE, 255, %q59)
   wave.return(%q56)
 }
 @fn deflate_inflate_fill(In:region<u8,N>, N:u64, end:u64, S:region_mut<u64,8>) -> void {
@@ -365,7 +368,8 @@
     wave.yield(%q13)
   }
   %lb:u64 = call.direct(deflate_inflate_build, W, 65536, 288, 0)
-  %db:u64 = call.direct(deflate_inflate_build, W, 65824, 30, 32768)
+  %q16:u64 = call.direct(deflate_inflate_build, W, 65824, 30, 32768)
+  %db:u64 = bit.and(%q16, 31)
   %q14:u64 = bit.shl(%db, 8)
   %q15:u64 = bit.or(%lb, %q14)
   wave.return(%q15)
@@ -484,7 +488,12 @@
     wave.if (%q47) -> (%r2:u64) {
       %lb:u64 = call.direct(deflate_inflate_build, W, 65536, %hlit, 0)
       %doff:u64 = iadd(%hlit, 65536)
-      %db:u64 = call.direct(deflate_inflate_build, W, %doff, %hdist, 32768)
+      %db0:u64 = call.direct(deflate_inflate_build, W, %doff, %hdist, 32768)
+      %q59:bool = cmp.eq(%db0, 32)
+      %q60:bool = cmp.eq(%db0, 33)
+      %q61:bool = bit.or(%q59, %q60)
+      %q62:u64 = bit.and(%db0, 31)
+      %db:u64 = select.scalar(%q61, %q62, %db0)
       %q48:bool = cmp.gt(%lb, 15)
       %q49:bool = cmp.eq(%lb, 0)
       %q50:bool = bit.or(%q48, %q49)

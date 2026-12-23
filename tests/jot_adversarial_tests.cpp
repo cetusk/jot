@@ -18264,6 +18264,18 @@ void deflate(const Stage& stage) {
     inflate("distance before output",bytes("780103020000030001"));
     inflate("Adler trailer",fixed.substr(0,fixed.size()-1)+"!");
     inflate("trailing byte",fixed+"!");
+    // Dynamic blocks for "A" (python zlib agrees with every verdict). RFC 1951 3.2.7: only a single one-bit distance
+    // code may leave the code space open.
+    const auto tree = [&](const std::string& head,int zeros,const std::string& mid,int more,const std::string& tail) {
+        return bytes("7801"+head)+std::string(size_t(zeros),0)+bytes(mid)+std::string(size_t(more),0)+bytes(tail);
+    };
+    inflate("complete trees",tree("05e00190244992244902",32,"12",94,"101a00420042"),"A");
+    inflate("single one-bit distance",tree("0de00190244992244902",32,"02",94,"10a105028e0105"),"AAAA");
+    inflate("incomplete literal tree 2,2",tree("05e00190244992244902",32,"01",94,"102200420042"));
+    inflate("incomplete literal tree 1,3,3",tree("05e00190244992244902",32,"32",94,"302a00420042"));
+    inflate("incomplete code-length tree 15x4",tree("05e001902449922449",33,"12",94,"101a00420042"));
+    inflate("incomplete distance tree 2",tree("0de00190244992244902",32,"02",94,"109109028e0105"));
+    inflate("incomplete distance tree 2,2",tree("0de10190244992244902",32,"02",94,"10119900028e0105"));
     p.result("short inflate","zlib_decompress, "+p.slice(fixed)+", Tiny, 4, Wk",bad);
     p.result("short deflate","zlib_compress, "+p.slice("hello")+", Tiny, 4, H",bad);
 
@@ -18449,6 +18461,28 @@ void kv(const Stage& stage) {
     replay("middle CRC",putB+corrupt+delA,18,1,2,1);
     replay("index full",putA+putB,18,1,3,1);
     p.run(stage);
+
+    Probe damaged("kv",{{"Idx","u64,20"},{"Replay","u64,4"}});
+    // A damaged vlen must not turn committed frames behind it into a "torn tail".
+    const auto recover = [&](const std::string& name,const std::string& log,U status) {
+        damaged.result(name+" init","kv_index_init, Idx, 20",4);
+        damaged.result(name+" valid_end","kv_replay_wal, "+damaged.slice(log)+", Idx, 20, Replay",18);
+        damaged.out(name+" replay","Replay",words({1,status,1,18}));
+    };
+    auto length = putB;
+    length[11] = 0x40;
+    recover("vlen 2^30 before a frame",putA+length+delA,2);
+    recover("vlen 2^30 in the last frame",putA+length,1);
+    length[11] = 0;
+    length[8] = 18;
+    recover("vlen to the end of the log",putA+length+delA,2);
+    // Three live keys fill four slots.
+    const auto letters = damaged.constant("aeim1234")+", 8, ";
+    damaged.result("slots","kv_index_init, Idx, 20",4);
+    for (const std::string at : {"0","1","2"}) damaged.result("put "+at,"kv_index_put, Idx, 20, "+letters+at+", 1, 4, 1",1);
+    damaged.result("room for a live key","kv_index_room, Idx, 20, "+letters+letters+"1, 1",1);
+    damaged.result("no room for a new key","kv_index_room, Idx, 20, "+letters+letters+"3, 1",0);
+    damaged.run(stage);
 }
 
 void cli(const Stage& stage) {
@@ -18472,6 +18506,138 @@ void cli(const Stage& stage) {
     parse("000042",1,42);
     for (auto s : {"","1x","-1"," 2","000000000000000000000"}) parse(s,0,0);
     p.run(stage);
+}
+
+uint32_t crc(std::string_view data) {
+    uint32_t c = ~0u;
+    for (const auto ch : data) {
+        c ^= uint8_t(ch);
+        for (int i=0;i<8;++i) c = c>>1 ^ (c&1 ? 0xedb88320u : 0u);
+    }
+    return ~c;
+}
+
+std::string frame(char op,const std::string& key,const std::string& value) {
+    std::string out = bytes("31564b4a")+op+char(0)+char(key.size())+char(key.size()>>8);
+    const auto word = [](size_t v) {
+        std::string w;
+        for (int i=0;i<4;++i) w += char(v>>8*i);
+        return w;
+    };
+    out += word(value.size());
+    return out+word(crc(out+key+value))+key+value;
+}
+
+void damaged_wal(const Stage& stage,const fs::path& exe) {
+    const std::string db = stage.self ? "bad481" : "bad480";
+    const auto file = stage.dir/db;
+    const auto command = [&](std::vector<std::string> args,DWORD code,const std::string& want) {
+        const auto [rc,out] = s1::child(exe,args);
+        stage.test(rc==code && out.contains(want),std::format("kvdb {} on {} exit {} expected {} {}",args[0],db,rc,code,out));
+    };
+    stage.test(frame(1,"a","1")==bytes("31564b4a0100010001000000e58417fe6131"),"kvdb fixture frame");
+    // a=1, b=2, a=3 with the length of b damaged: committed frames follow, so nothing may be read, written or cut.
+    for (const auto& [at,value] : {std::pair{11,char(0x40)},std::pair{8,char(19)}}) {
+        auto wal = frame(1,"a","1")+frame(1,"b","2")+frame(1,"a","3");
+        wal[size_t(18+at)] = value;
+        put(file,wal);
+        command({"stats",db},0,"KEYS=1 FRAMES=1 VALID_END=18 STATUS=2");
+        command({"get",db,"a"},3,"corrupted in the middle of the log; refusing to read");
+        command({"put",db,"z","1"},3,"refusing to write");
+        command({"del",db,"a"},3,"refusing to write");
+        command({"compact",db},3,"refusing to write");
+        stage.test(file25(file)==wal,"kvdb corrupt log untouched, vlen byte "+std::to_string(at));
+    }
+    put(file,frame(1,"a","1")+frame(1,"b","2").substr(0,17));
+    command({"get",db,"a"},0,"1\n");
+    command({"put",db,"z","1"},0,"recovered: truncated a torn tail of 17 bytes");
+    command({"stats",db},0,"KEYS=2 FRAMES=2 VALID_END=36 STATUS=0");
+
+    // 57,344 live keys fill the index: a new key is refused before anything is appended.
+    std::string full;
+    for (int i=0;i<57344;++i) full += frame(1,std::format("k{:05}",i),"v");
+    put(file,full);
+    command({"put",db,"fresh","x"},4,"57344 keys");
+    stage.test(file25(file)==full,"kvdb refused put appends nothing");
+    command({"get",db,"k57343"},0,"v\n");
+    command({"put",db,"k00001","w"},0,"OK\n");
+    command({"del",db,"k00002"},0,"OK\n");
+    command({"put",db,"fresh","x"},0,"OK\n");
+    command({"get",db,"fresh"},0,"x\n");
+    command({"compact",db},0,"COMPACTED FRAMES=57347 -> 57344");
+    // A log an older build overfilled by one key is recovered by del.
+    put(file,full+frame(1,"k57344","v"));
+    command({"del",db,"k00005"},0,"OK\n");
+    command({"stats",db},0,"KEYS=57344 FRAMES=57344 VALID_END=1318912 STATUS=0");
+    // Not one byte is left for a DEL frame.
+    const std::string big(65000,'x');
+    full.clear();
+    for (int i=0;full.size()+19+big.size()<4194303;++i) full += frame(1,std::format("{:03}",i),big);
+    full += frame(1,"end",std::string(4194302-full.size()-19,'y'));
+    put(file,full);
+    command({"put",db,"q","1"},4,"too large");
+    stage.test(file25(file)==full,"kvdb refused put in a full log");
+    command({"del",db,"003"},0,"OK\n");
+    command({"stats",db},0,"KEYS=64 FRAMES=64 VALID_END=4129283 STATUS=0");
+    fs::remove(file);
+}
+
+// 64 frames arrive in one read: the relay and the receiving client must drain all of them.
+void burst(const Stage& stage,const fs::path& exe) {
+    const auto source = file25(stage.dir/"examples/app_aead_chat.jots");
+    const std::string frame_len = "%fl:u64 = call.direct(ch_seal, NW, Wb, Key, Non, Tag, Pt, Ct, %ml, 32768)";
+    put(stage.dir/"examples/qa48_burst.jots",s4::change(source,frame_len,R"(wave.while iter(%bk = %z, %bo = %z) -> (%bkE, %boE) {
+            proof.terminates(max_steps = 64)
+            %bg:bool = cmp.lt(%bk, 64)
+            wave.cond(%bg)
+            %ba:u64 = iadd(%bo, 32768)
+            %bf:u64 = call.direct(ch_seal, NW, Wb, Key, Non, Tag, Pt, Ct, %ml, %ba)
+            %bk1:u64 = iadd(%bk, 1)
+            %bo1:u64 = iadd(%bo, %bf)
+            wave.yield(%bk1, %bo1)
+          }
+          %fl:u64 = iadd(%boE, 0))"));
+    const auto sender = stage.build("examples/qa48_burst.jots","burst");
+    if (sender.empty()) return;
+    // s1::child keeps its streams beside the executable, so every process gets a directory.
+    const auto place = [&](const fs::path& from,const std::string& name) {
+        const auto dir = stage.dir/((stage.self ? "chat1" : "chat0")+name);
+        fs::create_directories(dir);
+        fs::remove(dir/"stdout.bin");
+        fs::copy_file(from,dir/"app.exe",fs::copy_options::overwrite_existing);
+        return dir/"app.exe";
+    };
+    const auto server = place(exe,"s"), receiver = place(exe,"r"), tx = place(sender,"t");
+    const auto start = [&](const fs::path& app,std::vector<std::string> args) {
+        return std::async(std::launch::async,[app,args] { return s1::child(app,args,{},s1::ChildMode::Normal,30,true); });
+    };
+    const auto wait = [&](const fs::path& app,const std::string& text) {
+        std::string log;
+        for (int i=0;i<400 && !log.contains(text);++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            std::error_code ec;
+            if (fs::exists(app.parent_path()/"stdout.bin",ec)) log = file25(app.parent_path()/"stdout.bin");
+        }
+        return log;
+    };
+    auto relay = start(server,{"serve","0","k1"});
+    const auto banner = wait(server,"\n");
+    const std::string prefix = "listening on 127.0.0.1:";
+    stage.test(banner.starts_with(prefix),"chat server start "+banner);
+    if (!banner.starts_with(prefix)) return;
+    const auto port = std::to_string(std::stoul(banner.substr(prefix.size())));
+    auto client = start(receiver,{"send",port,"k1","joined","2500"});
+    stage.test(wait(server,"client joined slot=0").contains("client joined slot=0") &&
+               wait(receiver,"sent bytes=6").contains("sent bytes=6"),"chat receiver joined");
+    const auto [rc,sent] = s1::child(tx,{"send",port,"k1","x","0"});
+    stage.test(!rc && sent=="sent bytes=1 frame=1984\n","chat burst of 64 frames in one send "+sent);
+    const auto [status,got] = client.get();
+    size_t count = 0;
+    for (size_t at=0;(at=got.find("< x\n",at))!=got.npos;++at) ++count;
+    stage.test(!status && count==64,"chat burst delivered "+std::to_string(count)+" of 64 frames");
+    stage.test(!s1::child(tx,{"send",port,"k1","/shutdown","0"}).first,"chat shutdown");
+    const auto [code,log] = relay.get();
+    stage.test(!code && log.contains("relayed frames=64 rejected=0"),"chat relay count "+log);
 }
 
 // The bootstrap TempCache owns all executables, transcripts and data files.
@@ -18537,6 +18703,7 @@ void applications(const Stage& stage) {
         const auto out = run(exe,{"self-test"});
         stage.test(out.contains("SELF-TEST PASS port=") && out.contains(" messages=8 relayed=8 bytes=2486 ") &&
                    out.contains("tamper_rejected=2 plaintext_zeroed=2 timeout_kind=10 "),"chat loopback, rejection and zeroization");
+        burst(stage,exe);
     }
     if (const auto exe = build("app_kvdb"); !exe.empty()) {
         const std::string db = stage.self ? "db481" : "db480";
@@ -18563,6 +18730,7 @@ void applications(const Stage& stage) {
         command({"stats",db+"crash"},"KEYS=7 FRAMES=7 VALID_END=217 STATUS=0\n");
         parity("recovered",file25(dir/(db+"crash")));
         parity("kvdb",log);
+        damaged_wal(stage,exe);
     }
     if (const auto exe = build("app_tty_tetris"); !exe.empty()) {
         const std::vector<std::string> script{"--script","aaahddwhcshahdwhzzh"};
@@ -18583,6 +18751,31 @@ void exercise(const Stage& stage) {
     cli(stage);
     applications(stage);
 }
+// jot run --record writes the log after the run: no input of the run may be its target.
+void record_alias(const fs::path& dir) {
+    for (const auto* file : {"cli_multi_greet.jots","cli_multi_lib.jots"})
+        fs::copy_file(phase42::root/"examples"/file,dir/file,fs::copy_options::overwrite_existing);
+    const auto unit = file25(dir/"cli_multi_greet.jots"), lib = file25(dir/"cli_multi_lib.jots");
+    put(dir/"record48.in","input");
+    fs::remove(dir/"record48.link");
+    fs::create_hard_link(dir/"cli_multi_greet.jots",dir/"record48.link");
+    fs::create_directories(dir/"record48");
+    const std::string run = "run cli_multi_greet.jots --allow args,fs_write,stdio --sandbox record48 --stdin-file record48.in --record ";
+    std::vector<std::string> targets{"cli_multi_greet.jots","./record48/../cli_multi_greet.jots","record48.link","cli_multi_lib.jots","record48.in"};
+#ifdef _WIN32
+    targets.emplace_back("CLI_Multi_Greet.JOTS");
+#endif
+    for (const auto& path : targets) {
+        const auto [rc,log] = phase43::cli(dir,run+path);
+        check(rc==1 && log.contains("would overwrite the input"),"--record refuses "+path+" "+log);
+        check(file25(dir/"cli_multi_greet.jots")==unit && file25(dir/"cli_multi_lib.jots")==lib &&
+              file25(dir/"record48.in")=="input","--record leaves every input intact: "+path);
+    }
+    for (int i=0;i<2;++i) {
+        const auto [rc,log] = phase43::cli(dir,run+"record48.jotlog");
+        check(!rc && fs::file_size(dir/"record48.jotlog")>0,"--record beside the inputs "+log);
+    }
+}
 } // namespace phase48
 
 void test_phase_4_8(const fs::path& dir) {
@@ -18590,6 +18783,7 @@ void test_phase_4_8(const fs::path& dir) {
     for (const auto* file : {"cli_zpack.jots","app_aead_chat.jots","app_kvdb.jots","app_tty_tetris.jots"})
         fs::copy_file(phase42::root/"examples"/file,dir/"examples"/file,fs::copy_options::overwrite_existing);
     phase48::exercise({dir,false,[](bool ok,const char* name) { check(ok,name); }});
+    phase48::record_alias(dir);
 }
 
 void review_phase_4_8(const fs::path& dir,const phase445::Review& expect) {
@@ -19005,8 +19199,123 @@ void verify(const Run& q) {
     q.test(zero && reference.contains("tier1.p23_mask") && one==1 &&
            (actual.contains("tier1.p23_mask") || actual.contains("tier2.pow2_mask")),
            "jotverify ringbuf missing proof.pow2(Cap) at stdlib/ringbuf_u64.jots:16");
+
+    const auto accept = [&](const std::string& source,const std::string& label) {
+        put(q.dir/"accept.jots",source);
+        const auto [status,line] = q.run("jotverify",{"accept.jots"});
+        q.test(!status && line.starts_with("VERIFIED "),"jotverify "+label+" "+line.substr(0,220));
+    };
+    // proof.bounds is an obligation, not an axiom: a claim is used only after it was proved itself.
+    const auto claim = [](const std::string& def,uint64_t limit,const std::string& cap = "stdio") {
+        return phase44::unit(cap,"%x:u64 = "+def+"\n  proof.bounds(%x < "+std::to_string(limit)+")\n  "+
+            (cap=="stdio" ? "%n:u64 = cap.stdio_write_at(V, 0, %x)" : "%n:u64 = iadd(%x, 0)")+"\n  wave.return(%n)");
+    };
+    accept(claim("const.u64(32)",64),"true proof.bounds discharges the slice");
+    reject(claim("const.u64(8192)",64),"tier2.p23_bounds_witness","false proof.bounds");
+    reject(claim("const.u64(8192)",64),"tier2.p24_cap_bounds","slice behind a false proof.bounds");
+    reject(claim("const.u64(8192)",4096),"tier2.p24_cap_bounds","8192 claimed below 4096");
+    reject(claim("const.u64(8192)",4096,"none"),"tier2.p23_bounds_witness","false proof.bounds without a slice");
+    reject(claim("load.scalar<u64>(M, 0)",64),"tier2.p24_cap_bounds","proof.bounds over a loaded length");
+    // A loop-carried claim cannot be decided from one iteration: it is reported as deferred and never assumed.
+    const auto carried = [](const std::string& a,const std::string& b,const std::string& len,const std::string& pre) {
+        return phase44::unit("net",std::format(R"(wave.while iter(%{0} = %z, %{1} = %z) -> (%d, %d2) {{
+    proof.terminates(max_steps = 8)
+    %go:bool = cmp.lt(%{0}, 64)
+    wave.cond(%go)
+    {3}%n:u64 = cap.net_send_at(0, V, 0, %{2})
+    %e:u64 = iadd(%{0}, 1)
+    %e2:u64 = iadd(%{1}, 100)
+    wave.yield(%e, %e2)
+  }}
+  wave.return(%d))",a,b,len,pre));
+    };
+    reject(carried("k","j","j","proof.bounds(%j < 64)\n    "),"tier2.p24_cap_bounds","undecided loop-carried proof.bounds",true);
+    // %iqjcx and %nhxad have one 24-bit FNV-1a hash: the guard of one must not cover the other.
+    accept(carried("iqjcx","nhxad","iqjcx",""),"guarded name");
+    reject(carried("iqjcx","nhxad","nhxad",""),"tier2.p24_cap_bounds","colliding name",true);
+    const auto cases = [](const std::string& a,const std::string& b) {
+        return phase44::unit("none","%w:u64 = const.u64(1073741824)\n  wave.switch (%w) {\n    wave.case "+a+
+            " {\n      store.scalar(M, 0, %w)\n    }\n    wave.case "+b+" {\n      store.scalar(M, 0, %z)\n    }\n    "
+            "wave.default {\n      store.scalar(M, 1, %w)\n    }\n  }\n  wave.return(%z)");
+    };
+    accept(cases("1073741824","7"),"wave.case 2^30");
+    reject(cases("1073741824","1073741824"),"ir.switch_case_duplicate","duplicate wave.case 2^30");
+    accept(claim("const.u64(5)",1073741824,"none"),"proof.bounds 2^30");
+    const auto shell = format_jots(s2::load(q.dir/"stdlib/sort_shell_u64.jots"));
+    accept(change(shell,"max_bytes = 262144","max_bytes = 1073741824"),"arena.reserve_va max_bytes 2^30");
+    reject(change(shell,"max_bytes = 262144","max_bytes = 1073741832"),"ir.arena_invalid","arena.reserve_va beyond 2^30");
+    // A unit beyond a table of the verifier is refused as a whole, never checked in part.
+    std::string tables, helpers;
+    for (int i=0;i<1030;++i) tables += std::format("@const bytes C{} = hex(00)\n",i);
+    reject(phase44::unit("none","wave.return(%z)",tables),"verify.capacity","1,030 @const tables");
+    for (int i=0;i<1100;++i)
+        helpers += std::format("@fn f{}(x:u64) -> u64 {{\n  proof.stack_bound(64)\n  %r:u64 = iadd(x, 1)\n  wave.return(%r)\n}}\n",i);
+    helpers += "@fn last(x:u64) -> u64 {\n  proof.stack_bound(64)\n  %r:u64 = const.u64(8192)\n  proof.bounds(%r < 4096)\n  wave.return(%r)\n}\n";
+    reject(phase44::unit("none","wave.return(%z)",helpers),"tier2.p23_bounds_witness","false claim in @fn 1,101");
 }
 
+
+// T1: no output of a tool may replace a source file of the unit, whatever the spelling, nor another output of the build.
+void outputs(const Run& q,const std::set<std::string>& ready) {
+    const auto dir = q.dir/"alias";
+    fs::create_directories(dir/"sub");
+    const auto fresh = [&](const std::string& unit,bool imports) {
+        for (const auto& entry : fs::directory_iterator(dir)) if (!entry.is_directory()) fs::remove(entry.path());
+        put(dir/"unit.jots",(imports ? "@import \"lib.jots\"\n" : "")+file25(q.dir/unit));
+        put(dir/"lib.jots","@const bytes ALIAS = hex(0102)\n");
+        fs::create_hard_link(dir/"unit.jots",dir/"link");
+    };
+    const auto files = [&] {
+        std::map<std::string,std::string> out;
+        for (const auto& entry : fs::directory_iterator(dir))
+            if (entry.path().extension()==".jots" || entry.path().filename()=="link") out[entry.path().filename().string()] = file25(entry.path());
+        return out;
+    };
+    const auto refuse = [&](const std::string& tool,const std::string& unit,const std::function<Args(const std::string&)>& args,
+                            bool imports) {
+        if (!ready.contains(tool)) return;
+        Args targets{"alias/unit.jots","alias/sub/../unit.jots","alias/link"};
+        if (imports) targets.emplace_back("alias/lib.jots");
+        if (s3::windows) targets.emplace_back("ALIAS/Unit.JOTS");
+        for (const auto& path : targets) {
+            fresh(unit,imports);
+            const auto before = files();
+            const auto [rc,msg] = q.run(tool,args(path));
+            q.test((tool=="jotbuild" ? rc==9 : rc==2 && msg.contains("would overwrite")) && files()==before,tool+" refuses output "+path+" exit "+std::to_string(rc)+" "+msg.substr(0,160));
+        }
+        fresh(unit,imports);
+        const auto before = files();
+        for (int i=0;i<2;++i) {
+            const auto [rc,msg] = q.run(tool,args("alias/out.bin"));
+            q.test(!rc && files()==before && fs::is_regular_file(dir/"out.bin"),tool+" writes and replaces its own output "+msg.substr(0,160));
+        }
+    };
+    const std::string in = "alias/unit.jots", dot = "examples/dot_f64.jots";
+    refuse("jotfmt",dot,[&](const auto& out) { return Args{in,"--encode-jotb",out}; },false);
+    refuse("jotverify",dot,[&](const auto& out) { return Args{in,"--witness-out",out}; },true);
+    refuse("jotc_ptx","examples/axpy_f32.jots",[&](const auto& out) { return Args{in,"-o",out}; },false);
+    refuse("jotc_arm64",dot,[&](const auto& out) { return Args{in,"-o",out,"--format","elf-obj"}; },true);
+    refuse("jotbuild",dot,[&](const auto& out) { return Args{in,out,"dll"}; },true);
+    refuse("jotbuild",dot,[&](const auto& out) { return Args{in,"alias/ffi","dll","--emit-c-header",out}; },true);
+    refuse("jotbuild",dot,[&](const auto& out) { return Args{in,"alias/ffi","elf-so","--emit-rs",out}; },true);
+    if (!ready.contains("jotbuild")) return;
+    // Two outputs of one build: spelled alike they are a usage error, otherwise the later one is refused and the first stays.
+    const auto clash = [&](Args args,const std::string& first,std::string_view magic) {
+        fresh(dot,false);
+        args.insert(args.begin(),{in,"alias/ffi.dll","dll"});
+        const auto [rc,msg] = q.run("jotbuild",args);
+        const auto kept = fs::exists(dir/first) ? file25(dir/first) : std::string{};
+        q.test(rc!=0 && (kept.empty() ? rc==1 && msg.contains("must name different files") : kept.starts_with(magic)),
+               "jotbuild refuses a shared output "+args.back()+" exit "+std::to_string(rc)+" "+msg.substr(0,120));
+    };
+    clash({"--emit-c-header","alias/ffi.dll"},"ffi.dll","MZ");
+    clash({"--emit-c-header","ALIAS\\FFI.dll"},"ffi.dll","MZ");
+    clash({"--emit-rs","alias/sub/../ffi.dll"},"ffi.dll","MZ");
+    clash({"--emit-map","--emit-c-header","alias/ffi.dll.jotmap"},"ffi.dll.jotmap","JOT-MAP/1");
+    clash({"--emit-map","--emit-c-header","alias/sub/../ffi.dll.jotmap"},"ffi.dll.jotmap","JOT-MAP/1");
+    clash({"--emit-c-header","alias/x","--emit-rs","alias/x"},"x","/*");
+    clash({"--emit-c-header","alias/x","--emit-rs","alias/sub/../x"},"x","/*");
+}
 
 bool hash_field(std::string_view json,const char* key,const Digest& hash) {
     return field(json,key)=="\""+to_hex(hash)+"\"";
@@ -19209,6 +19518,7 @@ void review_phase_4_8_5(const fs::path& dir,const phase445::Review& expect) {
     if (ready.contains("jotverify") && ready.contains("jotview")) phase485::witness(q);
     if (ready.contains("jotc_ptx")) phase485::ptx(q);
     if (ready.contains("jotc_arm64")) phase485::arm(q);
+    phase485::outputs(q,ready);
 }
 
 bool review_checks(const Example& dot, const Example& filter, std::span<const Example> lowerings, const WaveSuite& w,

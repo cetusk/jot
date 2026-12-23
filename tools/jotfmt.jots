@@ -2,7 +2,7 @@
 @module jotfmt_mod
 @unit jotfmt
 @cap.grant(stdio, fs_read, fs_write, args)
-@const bytes JF_TEXT = utf8("usage: jotfmt <file.jots> [--json]                       canonical .jots to stdout (jot.fmt/1 JSON with --json)\n       jotfmt <file.jots> --encode-jotb <out.jotb>      write the JOTB v1 binary of the unit\n       jotfmt --decode-jotb <in.jotb>                   strict .jotb decode, canonical .jots to stdout\n       jotfmt <file.jots> --check-bijection             .jots -> .jotb -> .jots round trip + Merkle root\n       jotfmt <file.jots> --merkle-root [--resolve-imports]   JOTB/1 Merkle root (64 hex)\nexit 0 ok, 1 usage, 2 error (stderr \"jot fmt: <why>\")\n{\"schema\":\"jot.fmt/1\",\"result\":\"ERROR\",\"error\":\"\"}\nparse error: import error: .jotb decode failed: output too large{\"schema\":\"jot.fmt/1\",\"file\":\"\",\"canonical\":truefalse,\"text\":\"{\"schema\":\"jot.fmt/1\",\"result\":\"ERROR\",\"error\":\"output too large\"}\ncannot write the output fileENCODED  B -> not a readable filefile too large (at most 4194303 bytes)input too large for the in-memory round trip (4 MiB buffers).jotb round trip is not identicalMerkle root differs after round tripBIJECTION OK merkle_root=--help")
+@const bytes JF_TEXT = utf8("usage: jotfmt <file.jots> [--json]                       canonical .jots to stdout (jot.fmt/1 JSON with --json)\n       jotfmt <file.jots> --encode-jotb <out.jotb>      write the JOTB v1 binary of the unit\n       jotfmt --decode-jotb <in.jotb>                   strict .jotb decode, canonical .jots to stdout\n       jotfmt <file.jots> --check-bijection             .jots -> .jotb -> .jots round trip + Merkle root\n       jotfmt <file.jots> --merkle-root [--resolve-imports]   JOTB/1 Merkle root (64 hex)\nexit 0 ok, 1 usage, 2 error (stderr \"jot fmt: <why>\")\n{\"schema\":\"jot.fmt/1\",\"result\":\"ERROR\",\"error\":\"\"}\nparse error: import error: .jotb decode failed: output too large{\"schema\":\"jot.fmt/1\",\"file\":\"\",\"canonical\":truefalse,\"text\":\"{\"schema\":\"jot.fmt/1\",\"result\":\"ERROR\",\"error\":\"output too large\"}\nthe output file would overwrite the inputcannot write the output fileENCODED  B -> not a readable filefile too large (at most 4194303 bytes)input too large for the in-memory round trip (4 MiB buffers).jotb round trip is not identicalMerkle root differs after round tripBIJECTION OK merkle_root=--help")
 @fn jf_olit(O:region_mut<u8,4194304>, W:region_mut<u64,4194304>, off:u64, n:u64) -> void {
   proof.stack_bound(256)
   %t1:u64 = load.scalar<u64>(W, 64)
@@ -20,7 +20,7 @@
     %c9:bool = cmp.lt(%w8, %t4)
     wave.cond(%c9)
     %t10:u64 = iadd(off, %w8)
-    %c11:bool = cmp.lt(%t10, 1060)
+    %c11:bool = cmp.lt(%t10, 1101)
     %t12:u64 = select.scalar(%c11, %t10, 0)
     %b13:u8 = const.load<u8>(JF_TEXT, %t12)
     %t14:u64 = cast.zext<u64>(%b13)
@@ -51,7 +51,7 @@
     %c9:bool = cmp.lt(%w8, %t4)
     wave.cond(%c9)
     %t10:u64 = iadd(off, %w8)
-    %c11:bool = cmp.lt(%t10, 1060)
+    %c11:bool = cmp.lt(%t10, 1101)
     %t12:u64 = select.scalar(%c11, %t10, 0)
     %b13:u8 = const.load<u8>(JF_TEXT, %t12)
     %t14:u64 = cast.zext<u64>(%b13)
@@ -84,7 +84,7 @@
     %b11:u8 = load.scalar<u8>(H, %i10)
     %t12:u64 = cast.zext<u64>(%b11)
     %t13:u64 = iadd(toff, %w4)
-    %c14:bool = cmp.lt(%t13, 1060)
+    %c14:bool = cmp.lt(%t13, 1101)
     %t15:u64 = select.scalar(%c14, %t13, 0)
     %b16:u8 = const.load<u8>(JF_TEXT, %t15)
     %t17:u64 = cast.zext<u64>(%b16)
@@ -335,61 +335,140 @@
   }
   wave.return(%t2)
 }
+@fn jf_filehash(P:region_mut<u8,4096>, S:region_mut<u8,4194304>, H:region_mut<u8,4194304>, W:region_mut<u64,4194304>, off:u64, n:u64) -> u64 {
+  proof.stack_bound(512)
+  %r1:u64 = call.direct(jc_readh, P, S, H, W, off, n)
+  store.scalar(W, 16383, %r1)
+  %c2:bool = cmp.lt(%r1, 4194304)
+  wave.if (%c2) {
+    %z3:u64 = const.u64(0)
+    wave.while iter(%w4 = %z3) -> (%w4e) {
+      proof.terminates(max_steps = 1099511627776)
+      %c5:bool = cmp.lt(%w4, %r1)
+      wave.cond(%c5)
+      %t6:u64 = load.scalar<u64>(W, 16383)
+      %i7:u64 = bit.and(%w4, 4194303)
+      %b8:u8 = load.scalar<u8>(S, %i7)
+      %t9:u64 = cast.zext<u64>(%b8)
+      %t10:u64 = bit.xor(%t6, %t9)
+      %k11:u64 = const.u64(1099511628211)
+      %t12:u64 = imul(%t10, %k11)
+      store.scalar(W, 16383, %t12)
+      %w13:u64 = iadd(%w4, 1)
+      wave.yield(%w13)
+    }
+  }
+  %c14:bool = cmp.lt(%r1, 4194304)
+  %t15:u64 = load.scalar<u64>(W, 16383)
+  %t16:u64 = bit.or(%t15, 1)
+  %t17:u64 = select.scalar(%c14, %t16, 0)
+  wave.return(%t17)
+}
+@fn jf_alias(P:region_mut<u8,4096>, S:region_mut<u8,4194304>, H:region_mut<u8,4194304>, W:region_mut<u64,4194304>, off:u64, n:u64) -> u64 {
+  proof.stack_bound(768)
+  store.scalar(W, 16382, 0)
+  %r1:u64 = call.direct(jf_filehash, P, S, H, W, off, n)
+  %z2:u64 = const.u64(0)
+  wave.while iter(%w3 = %z2) -> (%w3e) {
+    proof.terminates(max_steps = 1099511627776)
+    %c4:bool = cmp.ne(%r1, 0)
+    %t5:u64 = load.scalar<u64>(W, 75)
+    %c6:bool = cmp.lt(%w3, %t5)
+    %c7:bool = bit.and(%c4, %c6)
+    %t8:u64 = load.scalar<u64>(W, 16382)
+    %c9:bool = cmp.eq(%t8, 0)
+    %c10:bool = bit.and(%c7, %c9)
+    wave.cond(%c10)
+    %t11:u64 = imul(%w3, 16)
+    %t12:u64 = iadd(16512, %t11)
+    %t13:u64 = iadd(%t12, 0)
+    %i14:u64 = bit.and(%t13, 4194303)
+    %t15:u64 = load.scalar<u64>(W, %i14)
+    %t16:u64 = iadd(%t12, 1)
+    %i17:u64 = bit.and(%t16, 4194303)
+    %t18:u64 = load.scalar<u64>(W, %i17)
+    %r19:u64 = call.direct(jf_filehash, P, S, H, W, %t15, %t18)
+    %c20:bool = cmp.eq(%r19, %r1)
+    wave.if (%c20) {
+      store.scalar(W, 16382, 1)
+    }
+    %w21:u64 = iadd(%w3, 1)
+    wave.yield(%w21)
+  }
+  %t22:u64 = load.scalar<u64>(W, 16382)
+  wave.return(%t22)
+}
 @fn jf_encode(P:region_mut<u8,4096>, S:region_mut<u8,4194304>, O:region_mut<u8,4194304>, H:region_mut<u8,4194304>, W:region_mut<u64,4194304>, E:region_mut<u8,65536>, off:u64, n:u64, ooff:u64, on:u64) -> u64 {
-  proof.stack_bound(9152)
+  proof.stack_bound(9216)
   store.scalar(W, 188, 0)
   %r1:u64 = call.direct(jc_load, P, S, H, W, E, off, n, 0)
-  %c2:bool = cmp.ne(%r1, 0)
-  wave.if (%c2) {
-    %r3:u64 = call.direct(jf_fail, O, H, W, E, 0, 0)
-    store.scalar(W, 188, %r3)
+  store.scalar(W, 16381, %r1)
+  %t2:u64 = load.scalar<u64>(W, 16381)
+  %c3:bool = cmp.eq(%t2, 0)
+  wave.if (%c3) {
+    %r4:u64 = call.direct(jf_alias, P, S, H, W, ooff, on)
+    %c5:bool = cmp.ne(%r4, 0)
+    wave.if (%c5) {
+      %r6:u64 = call.direct(jc_err_begin, W, 6)
+      %c7:bool = cmp.eq(%r6, 1)
+      wave.if (%c7) {
+        call.direct(jf_elit, W, E, 801, 41)
+      }
+      store.scalar(W, 16381, 1)
+    }
+  }
+  %t9:u64 = load.scalar<u64>(W, 16381)
+  %c10:bool = cmp.ne(%t9, 0)
+  wave.if (%c10) {
+    %r11:u64 = call.direct(jf_fail, O, H, W, E, 0, 0)
+    store.scalar(W, 188, %r11)
   }
   wave.else {
     store.scalar(W, 64, 0)
-    %t4:u64 = load.scalar<u64>(W, 76)
-    call.direct(jc_encode, O, H, W, 0, %t4)
-    %t6:u64 = load.scalar<u64>(W, 68)
-    %c7:bool = cmp.ne(%t6, 0)
-    wave.if (%c7) {
-      %r8:u64 = call.direct(jc_err_begin, W, 6)
-      %c9:bool = cmp.eq(%r8, 1)
-      wave.if (%c9) {
+    %t12:u64 = load.scalar<u64>(W, 76)
+    call.direct(jc_encode, O, H, W, 0, %t12)
+    %t14:u64 = load.scalar<u64>(W, 68)
+    %c15:bool = cmp.ne(%t14, 0)
+    wave.if (%c15) {
+      %r16:u64 = call.direct(jc_err_begin, W, 6)
+      %c17:bool = cmp.eq(%r16, 1)
+      wave.if (%c17) {
         call.direct(jf_elit, W, E, 656, 16)
       }
-      %r11:u64 = call.direct(jf_fail, O, H, W, E, 0, 0)
-      store.scalar(W, 188, %r11)
+      %r19:u64 = call.direct(jf_fail, O, H, W, E, 0, 0)
+      store.scalar(W, 188, %r19)
     }
     wave.else {
-      %t12:u64 = load.scalar<u64>(W, 64)
-      %r13:u64 = call.direct(jf_topath, P, H, ooff, on)
-      %c14:bool = cmp.le(%t12, 4194304)
-      %t15:u64 = select.scalar(%c14, %t12, 0)
-      %r16:u64 = cap.fs_write(P, %r13, O, %t15)
-      %c17:bool = cmp.ne(%r16, %t12)
-      %c18:bool = cmp.eq(%r13, 0)
-      %c19:bool = bit.or(%c17, %c18)
-      wave.if (%c19) {
-        %r20:u64 = call.direct(jc_err_begin, W, 6)
-        %c21:bool = cmp.eq(%r20, 1)
-        wave.if (%c21) {
-          call.direct(jf_elit, W, E, 801, 28)
+      %t20:u64 = load.scalar<u64>(W, 64)
+      %r21:u64 = call.direct(jf_topath, P, H, ooff, on)
+      %c22:bool = cmp.le(%t20, 4194304)
+      %t23:u64 = select.scalar(%c22, %t20, 0)
+      %r24:u64 = cap.fs_write(P, %r21, O, %t23)
+      %c25:bool = cmp.ne(%r24, %t20)
+      %c26:bool = cmp.eq(%r21, 0)
+      %c27:bool = bit.or(%c25, %c26)
+      wave.if (%c27) {
+        %r28:u64 = call.direct(jc_err_begin, W, 6)
+        %c29:bool = cmp.eq(%r28, 1)
+        wave.if (%c29) {
+          call.direct(jf_elit, W, E, 842, 28)
         }
-        %r23:u64 = call.direct(jf_fail, O, H, W, E, 0, 0)
-        store.scalar(W, 188, %r23)
+        %r31:u64 = call.direct(jf_fail, O, H, W, E, 0, 0)
+        store.scalar(W, 188, %r31)
       }
       wave.else {
         store.scalar(W, 64, 0)
-        call.direct(jf_olit, O, W, 829, 8)
-        call.direct(jc_odec, O, W, %t12)
-        call.direct(jf_olit, O, W, 837, 6)
+        call.direct(jf_olit, O, W, 870, 8)
+        call.direct(jc_odec, O, W, %t20)
+        call.direct(jf_olit, O, W, 878, 6)
         call.direct(jc_ospan, O, H, W, ooff, on)
         call.direct(jf_olit, O, W, 111, 1)
         call.direct(jf_out, O, W)
       }
     }
   }
-  %t30:u64 = load.scalar<u64>(W, 188)
-  wave.return(%t30)
+  %t38:u64 = load.scalar<u64>(W, 188)
+  wave.return(%t38)
 }
 @fn jf_decode_s(S:region_mut<u8,4194304>, H:region_mut<u8,4194304>, W:region_mut<u64,4194304>, E:region_mut<u8,65536>, n:u64, d0:u64) -> u64 {
   proof.stack_bound(3776)
@@ -450,7 +529,7 @@
     %r4:u64 = call.direct(jc_err_begin, W, 5)
     %c5:bool = cmp.eq(%r4, 1)
     wave.if (%c5) {
-      call.direct(jf_elit, W, E, 843, 19)
+      call.direct(jf_elit, W, E, 884, 19)
     }
   }
   %k7:u64 = const.u64(1099511627777)
@@ -459,7 +538,7 @@
     %r9:u64 = call.direct(jc_err_begin, W, 5)
     %c10:bool = cmp.eq(%r9, 1)
     wave.if (%c10) {
-      call.direct(jf_elit, W, E, 862, 38)
+      call.direct(jf_elit, W, E, 903, 38)
     }
   }
   %t12:u64 = load.scalar<u64>(W, 66)
@@ -580,7 +659,7 @@
     %r23:u64 = call.direct(jc_err_begin, W, 6)
     %c24:bool = cmp.eq(%r23, 1)
     wave.if (%c24) {
-      call.direct(jf_elit, W, E, 900, 60)
+      call.direct(jf_elit, W, E, 941, 60)
     }
     %r26:u64 = call.direct(jf_fail, O, H, W, E, 0, 0)
     store.scalar(W, 193, %r26)
@@ -692,7 +771,7 @@
     %r49:u64 = call.direct(jc_err_begin, W, 6)
     %c50:bool = cmp.eq(%r49, 1)
     wave.if (%c50) {
-      call.direct(jf_elit, W, E, 960, 33)
+      call.direct(jf_elit, W, E, 1001, 33)
     }
     %r52:u64 = call.direct(jf_fail, O, H, W, E, 0, 0)
     store.scalar(W, 194, %r52)
@@ -728,14 +807,14 @@
       %r72:u64 = call.direct(jc_err_begin, W, 6)
       %c73:bool = cmp.eq(%r72, 1)
       wave.if (%c73) {
-        call.direct(jf_elit, W, E, 993, 36)
+        call.direct(jf_elit, W, E, 1034, 36)
       }
       %r75:u64 = call.direct(jf_fail, O, H, W, E, 0, 0)
       store.scalar(W, 194, %r75)
     }
     wave.else {
       store.scalar(W, 64, 0)
-      call.direct(jf_olit, O, W, 1029, 25)
+      call.direct(jf_olit, O, W, 1070, 25)
       call.direct(jf_ohex_root, O, H, W)
       call.direct(jf_olit, O, W, 111, 1)
       call.direct(jf_out, O, W)
@@ -745,7 +824,7 @@
   wave.return(%t80)
 }
 @fn jf_main(P:region_mut<u8,4096>, S:region_mut<u8,4194304>, O:region_mut<u8,4194304>, H:region_mut<u8,4194304>, W:region_mut<u64,4194304>, E:region_mut<u8,65536>, G:region_mut<u8,64>) -> u64 {
-  proof.stack_bound(10688)
+  proof.stack_bound(10752)
   call.direct(jc_init, W)
   %r2:u64 = call.direct(jc_args, P, H, W)
   %k3:u64 = const.u64(1099511627776)
@@ -857,9 +936,9 @@
           }
         }
         wave.else {
-          %r58:u64 = call.direct(jf_heq_t, H, W, %t14, %t19, 1054, 6)
+          %r58:u64 = call.direct(jf_heq_t, H, W, %t14, %t19, 1095, 6)
           %c59:bool = cmp.eq(%r58, 1)
-          %r60:u64 = call.direct(jf_heq_t, H, W, %t14, %t19, 1055, 2)
+          %r60:u64 = call.direct(jf_heq_t, H, W, %t14, %t19, 1096, 2)
           %c61:bool = cmp.eq(%r60, 1)
           %c62:bool = bit.or(%c59, %c61)
           wave.if (%c62) {

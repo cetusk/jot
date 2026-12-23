@@ -86,6 +86,18 @@
       call.direct(format_by_name, Work, Path, %olen0)
     }
     call.direct(jb_check, Work)
+    wave.for %e = 0 to 4 step 1 unroll(1) {
+      proof.terminates(steps = 4)
+      proof.affine_bounds(%e < 4)
+      %eat:u64 = call.direct(jb_side, Work, %e)
+      %ehas:bool = cmp.ne(%eat, 0)
+      wave.if (%ehas) {
+        %eai:u64 = isub(%eat, 1)
+        %eraw:u64 = cap.args_copy(%eai, Path, 4096)
+        %elen:u64 = call.direct(jb_side_path, Path, %eraw, %e)
+        call.direct(jb_out, Work, Path, %elen, %e)
+      }
+    }
   }
   %bad:u64 = load.scalar<u64>(Work, 200020)
   %good:bool = cmp.eq(%bad, 0)
@@ -169,12 +181,22 @@
       %loaded_t_1:bool = cmp.eq(%after, 2)
       %loaded:bool = bit.and(%loaded_t, %loaded_t_1)
       wave.if (%loaded) {
-        %outraw_1:u64 = cap.args_copy(%oix, Path, 4096)
-        %outlen1_t:bool = cmp.lt(%outraw_1, 4097)
         %k0_2:u64 = const.u64(0)
-        %outlen1:u64 = select.scalar(%outlen1_t, %outraw_1, %k0_2)
-        %held:u64 = cap.fs_read(Path, %outlen1, Out, 4194288)
-        call.direct(output_alias, Work, Out, %held)
+        wave.for %q = 0 to 4 step 1 unroll(1) {
+          proof.terminates(steps = 4)
+          proof.affine_bounds(%q < 4)
+          %qat:u64 = call.direct(jb_side, Work, %q)
+          %qhas:bool = cmp.ne(%qat, 0)
+          wave.if (%qhas) {
+            %qai:u64 = isub(%qat, 1)
+            %qraw:u64 = cap.args_copy(%qai, Path, 4096)
+            %qlraw:u64 = call.direct(jb_side_path, Path, %qraw, %q)
+            %qlen_t:bool = cmp.lt(%qlraw, 4097)
+            %qlen:u64 = select.scalar(%qlen_t, %qlraw, %k0_2)
+            %qheld:u64 = cap.fs_read(Path, %qlen, Out, 4194288)
+            call.direct(output_alias, Work, Out, %qheld)
+          }
+        }
       }
       %c_t:bool = cmp.eq(%before, 2)
       %c_t_1:bool = cmp.eq(%after, 3)
@@ -217,15 +239,20 @@
       %kat:u64 = call.direct(jb_side, Work, %k)
       %khas:bool = cmp.ne(%kat, 0)
       wave.if (%khas) {
-        call.direct(jb_make, Work, Src, Out, %k)
-        %ksraw:u64 = load.scalar<u64>(Work, 6)
-        %ksize:u64 = bit.and(%ksraw, 4194303)
         %kai:u64 = isub(%kat, 1)
         %kraw:u64 = cap.args_copy(%kai, Path, 4096)
         %klraw:u64 = call.direct(jb_side_path, Path, %kraw, %k)
         %klen_t:bool = cmp.lt(%klraw, 4097)
         %klen:u64 = select.scalar(%klen_t, %klraw, %k0)
-        %kw:u64 = cap.fs_write(Path, %klen, Out, %ksize)
+        %kheld:u64 = cap.fs_read(Path, %klen, Out, 4194288)
+        call.direct(jb_clash, Work, Out, %kheld, %k)
+        %kbad:u64 = load.scalar<u64>(Work, 0)
+        %kfree:bool = cmp.eq(%kbad, 0)
+        %kto:u64 = select.scalar(%kfree, %klen, %k0)
+        call.direct(jb_make, Work, Src, Out, %k)
+        %ksraw:u64 = load.scalar<u64>(Work, 6)
+        %ksize:u64 = bit.and(%ksraw, 4194303)
+        %kw:u64 = cap.fs_write(Path, %kto, Out, %ksize)
         %kok:bool = cmp.eq(%kw, %ksize)
         %k9_k:u64 = const.u64(9)
         call.direct(need, Work, %kok, %k9_k)
