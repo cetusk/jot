@@ -35,7 +35,7 @@ C / C++ / Fortran、および既存のコンパイラ基盤（LLVM / GCC）が�
 - **[docs/ROADMAP.md](docs/ROADMAP.md)**
   - 極小縦貫スライス（Milestone 0.1）による最速実測実証から、x86-64 / ARM64 / GPU / RISC-V 展開までの段階的ロードマップ（v0.3）
 - **[docs/AI_WORKFLOW.md](docs/AI_WORKFLOW.md)**
-  - Gemini 4 Neon 窓口統括 × Gemini 4 Carbon 調査 × Claude Opus 5.5 実装 × GPT-6.3 Astra テスト/最適化・異種クロスレビューの開発体制プロトコル
+  - Gemini 4 Neon 窓口統括 × Gemini 4 Carbon 調査 × Claude Opus 5.6 実装 × GPT-6.3 Astra テスト/最適化・異種クロスレビューの開発体制プロトコル
 - **フェーズ別実装仕様**
   - [docs/MILESTONE_0_1_SPEC.md](docs/MILESTONE_0_1_SPEC.md) / [docs/PHASE_1_SPEC.md](docs/PHASE_1_SPEC.md) / [docs/PHASE_1_2_SPEC.md](docs/PHASE_1_2_SPEC.md) / [docs/PHASE_2_SPEC.md](docs/PHASE_2_SPEC.md)
   - [docs/PHASE_2_1_SPEC.md](docs/PHASE_2_1_SPEC.md) / [docs/PHASE_2_2_SPEC.md](docs/PHASE_2_2_SPEC.md) / [docs/PHASE_2_3_SPEC.md](docs/PHASE_2_3_SPEC.md) / [docs/PHASE_2_4_SPEC.md](docs/PHASE_2_4_SPEC.md) / [docs/PHASE_2_5_SPEC.md](docs/PHASE_2_5_SPEC.md)
