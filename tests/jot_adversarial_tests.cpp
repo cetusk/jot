@@ -7,6 +7,7 @@
 #include "jot_superopt.hpp"
 #include "jot_x64_encoder.hpp"
 #include "jot_multicore.hpp"
+#include "jot_morph.hpp"
 #include "jot_projector.hpp"
 #include "jot_stdlib.hpp"
 #include <ranges>
@@ -14276,7 +14277,8 @@ void monte_carlo(const fs::path& dir) {
     }
 }
 
-std::string request(uint16_t port,std::string route,std::string body) {
+std::string request(uint16_t port,std::string route,std::string body,std::string headers="Host: 127.0.0.1\r\n",
+                    std::string_view type="application/json\r\n",size_t limit=8192) {
 #ifdef _WIN32
     check(cap_detail::wsa_ready(),"Winsock startup");
     const DWORD timeout = 3000;
@@ -14298,7 +14300,7 @@ std::string request(uint16_t port,std::string route,std::string body) {
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     addr.sin_port = htons(port);
     check(!::connect(fd,reinterpret_cast<const sockaddr*>(&addr),sizeof(addr)),"connect "+route);
-    const auto text = std::format("{} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\n\r\n{}",route,body.size(),body);
+    const auto text = std::format("{} HTTP/1.1\r\n{}Content-Length: {}\r\n\r\n{}",route,headers,body.size(),body);
     for (size_t n=0; n<text.size();) {
         const auto sent = ::send(fd,text.data()+n,int(text.size()-n),flags);
         check(sent>0,"send "+route);
@@ -14308,12 +14310,12 @@ std::string request(uint16_t port,std::string route,std::string body) {
     char buf[1024];
     for (;;) {
         const auto n = ::recv(fd,buf,sizeof(buf),0);
-        check(n>=0 && out.size()<8192,"receive "+route);
+        check(n>=0 && out.size()<limit,"receive "+route);
         if (!n) break;
         out.append(buf,size_t(n));
     }
     const auto header = out.find("\r\n\r\n");
-    check(header!=out.npos && out.contains("Content-Type: application/json\r\n") &&
+    check(header!=out.npos && out.contains(std::format("Content-Type: {}",type)) &&
           out.contains(std::format("Content-Length: {}\r\n",out.size()-header-4)),route+" headers "+out);
     return out;
 }
@@ -19521,6 +19523,437 @@ void review_phase_4_8_5(const fs::path& dir,const phase445::Review& expect) {
     phase485::outputs(q,ready);
 }
 
+// 53. Compare each published unit against an independent scalar oracle. Only
+// --review needs the self-hosted compiler, the CLI and a loopback listener.
+namespace phase49a {
+using morph_detail::F32Buf;
+using phase445::Review;
+using s4::change;
+constexpr const char* filters[]{"filter_sparse","filter_avx2_lut","filter_dense"};
+constexpr const char* triads[]{"triad_temporal","triad_nt"};
+constexpr const char* waves[]{"wave2d_scalar","wave2d_avx2","wave2d_avx2_u2"};
+constexpr size_t lengths[]{0,1,7,8,9,15,16,31,32,33,257,4096};
+constexpr const char* codes[]{"hazard.syscall","abi.nonvolatile_reg","wcet.budget_exceeded","morph.axiom_mismatch","morph.cert_invalid"};
+constexpr const char* kinds[]{"syscall","nv_clobber","wcet_blowup","axiom_weaken","cert_tamper"};
+static_assert(std::size(codes)==kSabotageKinds.size() && std::size(kinds)==std::size(codes));
+
+std::string path(std::string_view name) { return std::format("kernels/morph/morph_{}.jots",name); }
+std::string source(std::string_view name) { return file25(phase42::root/path(name)); }
+
+void pin(MorphEngine& e,const std::string& text) {
+    const auto same = [&](const std::string& candidate) {
+        return compute_axiom_digest(parse(candidate))==e.axiom_digest();
+    };
+    const auto mismatch = [&](std::string_view from,std::string_view to) {
+        const auto candidate = change(text,from,to);
+        const auto r = e.try_morph_source("changed",candidate);
+        check(!same(candidate) && r.rejected() && r.code=="morph.axiom_mismatch" &&
+              r.active_before==1 && r.active_after==1 && e.active_generation()==1,"pin "+std::string(from));
+    };
+    mismatch("strict_ieee","bounded_reassoc");
+    mismatch("req proof.zero_alloc()","");
+    mismatch("wcet_cycles(1600000)","wcet_cycles(3200000)");
+    mismatch("proof.align(Cur, 4)","proof.align(Cur, 8)");
+    mismatch("ensures every other cell of Next is unchanged","");
+    mismatch("128*y + x","127*y + x");
+    mismatch("@cap.grant(none)","@cap.grant(clock)");
+    mismatch("c2:f32","c2:f64");
+    mismatch(", c2:f32","");
+    mismatch("req proof.zero_alloc()","req proof.zero_alloc()\n  req proof.zero_alloc()");
+    check(same(change(text,"@unit morph_wave2d_scalar","@unit renamed")) &&
+          same(change(text,"l1_stream","l2_stream")) && same(change(text,"%flat:bool","%renamed:bool")) &&
+          same(change(text,"max_scratch=256","max_scratch=512")),"L1-L3 and unit name excluded from L0");
+    check(same(change(text,"req proof.align(Cur, 4)","  req    proof.align(Cur, 4)  ")) &&
+          same(change(change(text,"req proof.align(Cur, 4)",""),"req proof.align(Prev, 4)",
+                      "req proof.align(Prev, 4)\n  req proof.align(Cur, 4)")),"sorted req and normalized whitespace");
+    const auto typed = change(text,"@axiom","@type struct Pair {\n  field x:u64 @offset(0)\n  layout size=8 align=8\n}\n@axiom");
+    check(compute_axiom_digest(parse(typed))!=compute_axiom_digest(parse(change(typed,"size=8","size=16"))) &&
+          same(change(text,"@axiom","@const bytes Table = hex(1234)\n@axiom")),"type layout pinned, implementation table excluded");
+}
+
+void filter(MorphEngine& e,const std::string& name) {
+    F32Buf in(4096), out(4104), ref(4096);
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    const float special[]{-2.f,-0.f,0.f,nan,-1.f,1.f,2.f,-.25f,3.f};
+    const auto run = [&](size_t n,float threshold) {
+        size_t count = 0;
+        for (size_t i=0;i<n;++i) if (in[i]>threshold) ref[count++]=in[i];
+        std::fill_n(out.data(),n+8,-99.f);
+        const GA args[]{GA::u64(n),GA::region(in.data(),n,32),GA::region_mut(out.data(),n,32),GA::f32(threshold)};
+        const auto r = require(e.invoke(args));
+        // Only the prefix is specified. Scratch writes within Out[count..N) are legal.
+        check(r.gpr_bits==count && !std::memcmp(ref.data(),out.data(),count*sizeof(float)) &&
+              std::all_of(out.data()+n,out.data()+n+8,[](float x){return x==-99.f;}),
+              std::format("{} N={} threshold={} expected {} got {}",name,n,threshold,count,r.gpr_bits));
+    };
+    for (const size_t n : lengths) {
+        for (const size_t pct : {0,1,50,98,100}) {
+            for (size_t i=0;i<n;++i) in[i]=(37*i+13)%100<pct ? float(i+1) : -float(i);
+            run(n,0);
+        }
+        for (size_t i=0;i<n;++i) in[i]=special[i%std::size(special)];
+        for (float threshold : {-1.f,0.f,1.f,nan}) run(n,threshold);
+    }
+    // All 256 lane masks, with unique surviving values to check stability.
+    for (size_t i=0;i<2048;++i) in[i]=((i/8)>>(i%8))&1 ? float(i+1) : -1.f;
+    run(2048,0);
+}
+
+void triad(MorphEngine& e,const std::string& name) {
+    const size_t large = (16u<<20)/12;
+    F32Buf a(large), b(large), out(large+8), ref(large+8);
+    constexpr float alpha = -1.234567f;
+    for (size_t i=0;i<large;++i) {
+        a[i]=float(int(i%251)-120)/13.f;
+        b[i]=float(int(i%127)-65)/7.f;
+    }
+    const auto run = [&](size_t n) {
+        std::fill_n(out.data(),n+8,-99.f);
+        for (size_t i=0;i<n;++i) ref[i]=std::fma(alpha,b[i],a[i]);
+        std::fill_n(ref.data()+n,8,-99.f);
+        const GA args[]{GA::u64(n),GA::region_mut(out.data(),n,32),GA::region(a.data(),n,32),GA::region(b.data(),n,32),GA::f32(alpha)};
+        require(e.invoke(args));
+        check(!std::memcmp(ref.data(),out.data(),(n+8)*sizeof(float)),std::format("{} N={}",name,n));
+    };
+    for (const size_t n : lengths) run(n);
+    run(large);
+}
+
+constexpr size_t stride = 128, cells = stride*stride;
+struct Grid {
+    F32Buf cur{cells}, prev{cells}, next{cells}, ref{cells};
+    static constexpr float c0=1.758f, c1=.06f, c2=.998f;
+    Grid() {
+        for (size_t i=0;i<cells;++i) {
+            cur[i]=float(int(i%37)-18)/19.f;
+            prev[i]=float(int(i%23)-11)/13.f;
+            next[i]=float(i+1);
+        }
+    }
+    auto args(size_t h,size_t w) {
+        return std::array{GA::u64(h),GA::u64(w),GA::region(cur.data(),cells,32),GA::region(prev.data(),cells,32),
+                          GA::region_mut(next.data(),cells,32),GA::f32(c0),GA::f32(c1),GA::f32(c2)};
+    }
+    void reference(size_t h,size_t w) {
+        std::copy_n(next.data(),cells,ref.data());
+        for (size_t y=1;y+1<h;++y) for (size_t x=1;x+1<w;++x) {
+            const size_t i = y*stride+x;
+            const float sum = (cur[i-1]+cur[i+1])+(cur[i-stride]+cur[i+stride]);
+            // The contract rounds both products before the subtraction, even with -mfma.
+            const volatile float a = c0*cur[i], b = c2*prev[i];
+            ref[i]=std::fma(c1,sum,a-b);
+        }
+    }
+    bool exact() const { return !std::memcmp(ref.data(),next.data(),cells*sizeof(float)); }
+};
+
+void wave(MorphEngine& e,const std::string& name) {
+    constexpr size_t sizes[][2]{{0,0},{1,128},{128,2},{2,1},{3,3},{7,9},{12,10},{17,17},{5,18},{9,19},{127,127},{128,128}};
+    for (const auto& [h,w] : sizes) {
+        Grid g;
+        for (int step=0;step<4;++step) {
+            g.reference(h,w);
+            require(e.invoke(g.args(h,w)));
+            check(g.exact(),std::format("{} {}x{} step {} including padding and borders",name,h,w,step));
+            std::copy_n(g.cur.data(),cells,g.prev.data());
+            std::copy_n(g.next.data(),cells,g.cur.data());
+        }
+    }
+}
+
+void lifecycle(MorphEngine& e) {
+    const std::array texts{source(waves[0]),source(waves[1]),source(waves[2])};
+    Grid g;
+    g.reference(9,19);
+    const auto args = g.args(9,19);
+    auto generation = e.active_generation();
+    const auto invoke = [&] {
+        g.next[stride+1]=-99.f;
+        uint64_t seen = 0;
+        return e.invoke(args,&seen) && seen==generation && g.exact();
+    };
+    check(invoke(),"wave before rejections");
+    for (size_t i=0;i<kSabotageKinds.size();++i) {
+        const auto before = e.lease();
+        const auto r = e.try_morph_source(waves[1],texts[1],kSabotageKinds[i]);
+        check(r.rejected() && r.code==codes[i] && r.diagnostics && !r.where.empty() && !r.injected.empty() &&
+              r.active_before==generation && r.active_after==generation && &*e.lease()==&*before && invoke(),
+              std::format("{} expected {} got {} {}",kinds[i],codes[i],r.code,r.message));
+    }
+    {
+        const auto held = e.lease(); // A non-baseline slot must outlive a swap while leased.
+        const auto r = e.submit_morph_async(waves[0],texts[0]).get();
+        g.next[stride+1]=-99.f;
+        check(r.swapped && r.generation==generation+1 && held->active_readers==1 && e.retired_slots()==1 &&
+              MorphEngine::call(*held,args) && g.exact(),"leased retired slot still executes");
+        generation=r.generation;
+    }
+    check(!e.retired_slots(),"last reader releases retired slot");
+
+    std::atomic<uint64_t> observed{0};
+    size_t calls = 0;
+    bool parity = true;
+    std::jthread reader([&](std::stop_token stop) {
+        uint64_t last = 0;
+        while (!stop.stop_requested() || calls<5000) {
+            uint64_t seen = 0;
+            g.next[stride+1]=-99.f;
+            const auto result = e.invoke(args,&seen);
+            parity &= result.has_value() && seen>=last && g.exact();
+            last=seen;
+            observed.store(seen);
+            ++calls;
+        }
+    });
+    const auto await_generation = [&] {
+        const auto start = GetTickCount64();
+        while (observed.load()!=generation && GetTickCount64()-start<5000) std::this_thread::yield();
+        check(observed.load()==generation,"foreground observes published generation");
+    };
+    await_generation();
+    for (size_t i=0;i<15;++i) {
+        const size_t v = (i+1)%texts.size(), k = i%kSabotageKinds.size();
+        auto swap = e.submit_morph_async(waves[v],texts[v]);
+        auto reject = e.submit_morph_async(waves[v],texts[v],kSabotageKinds[k]);
+        const auto r = swap.get(), bad = reject.get();
+        check(r.swapped && r.active_before==generation && r.generation==generation+1 && r.active_after==r.generation &&
+              bad.seq==r.seq+1 && bad.rejected() && bad.code==codes[k] && bad.active_before==r.generation &&
+              bad.active_after==r.generation,"worker swap then rejection");
+        generation=r.generation;
+        await_generation();
+    }
+    reader.request_stop();
+    reader.join();
+    check(parity && calls>=5000 && !e.retired_slots(),"concurrent calls bit-exact and retired slots drained");
+    // No more publishers. Both pointers remain engine-owned after the temporary leases end.
+    const auto* active = &*e.lease();
+    const auto* baseline = &*e.lease_baseline();
+    check(active->active_readers==0 && baseline->active_readers==0,"all readers released");
+    const auto history = e.audit_log();
+    check(history.front().generation==1 && history.back().active_after==generation,"audit spans baseline to latest");
+    for (size_t i=1;i<history.size();++i) {
+        const auto& r = history[i];
+        check(r.seq==i && r.t_ns>=history[i-1].t_ns && r.active_before==history[i-1].active_after &&
+              r.active_after==r.active_before+uint64_t(r.swapped) && (r.swapped || !r.code.empty()),"ordered audit");
+    }
+    for (size_t i=0;i<MorphEngine::kAuditCapacity;++i)
+        check(e.try_morph_source("invalid","").rejected(),"invalid source rejected");
+    const auto ring = e.audit_log();
+    check(ring.size()==MorphEngine::kAuditCapacity && ring.front().seq==history.size() &&
+          ring.back().seq==history.back().seq+ring.size() && e.active_generation()==generation,"bounded audit rollover");
+}
+
+Digest family(std::span<const char* const> names,void (*oracle)(MorphEngine&,const std::string&)) {
+    auto engine = require(MorphEngine::create(names.front(),source(names.front())));
+    for (size_t i=0;i<names.size();++i) {
+        const std::string name = names[i], text = source(name);
+        const auto ir = parse(text);
+        check(verify_ir(ir).ok && compute_axiom_digest(ir)==engine->axiom_digest(),name+" IR and family digest");
+        if (i) {
+            const auto r = engine->try_morph_source(name,text);
+            check(r.swapped && r.generation==i+1,name+" "+r.code+" "+r.message);
+        }
+        const auto slot = engine->lease();
+        const auto& c = slot->cert;
+        MEMORY_BASIC_INFORMATION mapping{};
+        check(slot->variant_name==name && slot->generation==i+1 && slot->ir_root==merkle_root(ir) &&
+              slot->axiom_digest==engine->axiom_digest() && c.verified && certificate_intact(c) &&
+              c.sha256_code==slot->exec.code_hash() && c.rt.zero_alloc && !c.granted_caps &&
+              slot->hybrid.verified && slot->hybrid.cert_digest==c.cert_digest &&
+              slot->hybrid.sha256_code==c.sha256_code && slot->hybrid.sha256_ir==c.sha256_ir,
+              name+" JOT-CERT/6 and JOT-HYBRID/8");
+        check(VirtualQuery(slot->exec.address(),&mapping,sizeof(mapping)) && mapping.Protect==PAGE_EXECUTE_READ,name+" sealed RX");
+        if (oracle==wave) {
+            check(c.rt.wcet_budget==1600000 && c.wcet_upper_cycles>0 && c.wcet_upper_cycles<=c.rt.wcet_budget &&
+                  slot->wcet_upper_cycles==c.wcet_upper_cycles,name+" certified WCET");
+            if (!i) pin(*engine,text);
+        }
+        if (oracle==triad) check(c.uses_nt_stores==(name=="triad_nt"),name+" store policy");
+        oracle(*engine,name);
+    }
+    if (oracle==wave) lifecycle(*engine);
+    return engine->axiom_digest();
+}
+} // namespace phase49a
+
+void test_phase_4_9a() {
+    using namespace phase49a;
+    const auto f = family(filters,filter), t = family(triads,triad), w = family(waves,wave);
+    check(f!=t && t!=w && w!=f && to_hex(f).size()==64,"three distinct pinned L0 digests");
+}
+
+namespace phase49a {
+// Reuse the projection parser to inspect the right object even when several
+// nested reports have fields with the same name. Return raw JSON slices.
+using JsonText = std::string_view;
+JsonText field(JsonText text,JsonText key) {
+    ProjectionJson p{text};
+    p.space();
+    if (!p.take('{')) return {};
+    do {
+        p.space();
+        const auto begin = p.s;
+        if (!p.string()) return {};
+        const auto name = begin.substr(1,begin.size()-p.s.size()-2);
+        p.space();
+        if (!p.take(':')) return {};
+        p.space();
+        const auto value = p.s;
+        if (!p.value(1)) return {};
+        if (name==key) return value.substr(0,value.size()-p.s.size());
+        p.space();
+    } while (p.take(','));
+    return {};
+}
+
+std::vector<JsonText> elements(JsonText text) {
+    ProjectionJson p{text};
+    std::vector<JsonText> out;
+    if (!p.take('[')) return {};
+    do {
+        p.space();
+        const auto value = p.s;
+        if (!p.value(1)) return {};
+        out.push_back(value.substr(0,value.size()-p.s.size()));
+        p.space();
+    } while (p.take(','));
+    return p.take(']') ? out : std::vector<JsonText>{};
+}
+
+bool rejection(JsonText r,size_t k) {
+    return field(r,"sabotage")==std::format("\"{}\"",kinds[k]) && field(r,"rejected")=="true" &&
+           field(r,"outcome")==R"("REJECTED")" && field(r,"code")==std::format("\"{}\"",codes[k]) &&
+           !field(r,"active_before").empty() && field(r,"active_before")==field(r,"active_after") &&
+           (k>=2 || field(r,"where").starts_with("\"pc=0x"));
+}
+
+void bench(const fs::path& exe,const Review& expect) {
+    const auto [rc,j] = s1::child(exe,{"morph","--bench","--json"},{},s1::ChildMode::Normal,60);
+    expect(!rc && ProjectionJson{j}.valid() && field(j,"schema")==R"("jot.morph.bench/1")" &&
+           field(j,"ok")=="true" && field(j,"dropped_frames")=="0",
+           std::format("4.9A morph --bench --json exit {} dropped {}",rc,field(j,"dropped_frames")).c_str());
+    const auto points = [&](JsonText family_name,size_t count) {
+        const auto list = elements(field(field(j,family_name),"points"));
+        return list.size()==count && std::ranges::all_of(list,[](JsonText pt) {
+            return field(pt,"bit_exact")=="true" && field(pt,"output_sha256").size()==66;
+        });
+    };
+    const auto rt = field(j,"realtime_wave2d");
+    expect(field(j,"bit_exact")=="true" && points("stream_filter",3) && points("cache_triad",4) &&
+           field(rt,"bit_exact")=="true" && field(rt,"parity_failures")=="0" && field(rt,"field_sha256").size()==66,
+           "4.9A three bit-exact bench families");
+    const auto attempts = elements(field(j,"sabotage"));
+    expect(field(j,"sabotage_rejected")=="5" && field(j,"sabotage_total")=="5" && attempts.size()==5,
+           "4.9A bench rejected 5/5");
+    for (size_t i=0;i<std::size(kinds);++i)
+        expect(std::ranges::any_of(attempts,[&](JsonText r){return rejection(r,i);}),
+               std::format("4.9A bench {} {}",kinds[i],codes[i]).c_str());
+}
+
+void demo(const fs::path& exe,const Review& expect) {
+    const auto output = exe.parent_path()/"stdout.bin";
+    fs::remove(output);
+    auto process = std::async(std::launch::async,[&] {
+        return s1::child(exe,{"morph","--demo","--port","0","--duration-sec","15"},{},s1::ChildMode::Normal,25,true);
+    });
+    try {
+        std::string line;
+        const auto start = GetTickCount64();
+        do {
+            line=file25(output);
+            if (line.contains('\n')) break;
+        } while (GetTickCount64()-start<5000 && process.wait_for(std::chrono::milliseconds(10))!=std::future_status::ready);
+        constexpr JsonText prefix = "JOT MORPH DEMO LISTENING http://127.0.0.1:";
+        check(line.starts_with(prefix),"4.9A listening line "+line);
+        uint16_t port = 0;
+        const auto [ptr,ec] = std::from_chars(line.data()+prefix.size(),line.data()+line.size(),port);
+        check(ec==std::errc{} && port && ptr!=line.data()+line.size() && *ptr=='/',"4.9A ephemeral loopback port");
+        const auto host = std::format("127.0.0.1:{}",port);
+        const auto api = [&](std::string route,std::string body="",int status=200,std::string authority="",std::string origin="") {
+            const auto headers = std::format("Host: {}\r\nOrigin: http://{}\r\nContent-Type: application/json\r\n",
+                                             authority.empty()?host:authority,origin.empty()?host:origin);
+            const bool html = route=="GET /";
+            const auto raw = phase44::request(port,route,body,headers,html?"text/html;":"application/json;",1u<<20);
+            const auto data = raw.substr(raw.find("\r\n\r\n")+4);
+            expect(raw.starts_with(std::format("HTTP/1.1 {} ",status)) && (html || ProjectionJson{data}.valid()),
+                   std::format("4.9A {} {} expected {} got {}",route,body,status,raw.substr(0,32)).c_str());
+            return data;
+        };
+        const auto page = api("GET /");
+        expect(page.contains("<canvas") && page.contains("/api/state") && page.contains("/api/wave") &&
+               page.contains("/api/regime") && page.contains("/api/sabotage") && page.contains("/api/shutdown"),"4.9A live dashboard");
+        const auto grid = api("GET /api/wave");
+        expect(field(grid,"schema")==R"("jot.morph.wave/1")" && field(grid,"w")=="128" && field(grid,"h")=="128" &&
+               elements(field(grid,"values")).size()==cells,"4.9A full wave grid");
+        const auto f = api("POST /api/regime",R"({"workload":"filter","variant":"filter_dense","selectivity":0.98,"auto_morph":false})");
+        expect(field(f,"active_variant")==R"("morph_filter_dense")" && field(f,"auto_morph")=="false","4.9A manual filter");
+        const auto t = api("POST /api/regime",R"({"workload":"triad","working_set_kib":64,"variant":"triad_temporal"})");
+        expect(field(t,"workload")==R"("triad")" && field(t,"working_set_kib")=="64","4.9A triad regime");
+        const auto w = api("POST /api/regime",R"({"workload":"wave2d","variant":"wave2d_avx2"})");
+        const auto gen = field(w,"active_generation");
+        expect(!gen.empty() && field(w,"active_variant")==R"("morph_wave2d_avx2")" && field(field(w,"morph"),"outcome")==R"("SWAPPED")",
+               "4.9A manual wave morph");
+        api("GET /api/state","",403,"example.invalid");
+        api("GET /api/state","",403,"","example.invalid");
+        api("GET /api/regime","",405);
+        api("POST /api/state","{}",405);
+        api("POST /api/regime",R"({"variant":"unknown"})",400);
+        api("POST /api/regime",R"({"workload":"wave2d","variant":"filter_dense"})",400);
+        for (size_t i=0;i<std::size(kinds);++i) {
+            const auto r = api("POST /api/sabotage",std::format(R"({{"kind":"{}"}})",kinds[i]));
+            expect(field(r,"schema")==R"("jot.morph.sabotage/1")" && field(r,"rejected")=="true" &&
+                   field(r,"active_generation_unchanged")=="true" && field(r,"active_generation")==gen &&
+                   field(r,"code")==std::format("\"{}\"",codes[i]) && rejection(field(r,"attempt"),i),
+                   std::format("4.9A demo {} {}",kinds[i],codes[i]).c_str());
+        }
+        const auto state = api("GET /api/state");
+        const auto slot = field(state,"active_slot");
+        expect(field(state,"schema")==R"("jot.morph.state/1")" && field(state,"parity")==R"("BIT-EXACT")" &&
+               field(state,"sabotage_rejected")=="5" && field(state,"sabotage_attempts")=="5" &&
+               field(slot,"generation")==gen && field(slot,"variant")==field(w,"active_variant") &&
+               field(slot,"axiom_digest").size()==66 && field(slot,"cert_digest").size()==66 && field(slot,"ir_root").size()==66 &&
+               field(slot,"wx_mode")== (s3::windows ? R"("PAGE_EXECUTE_READ")" : R"("PROT_READ|PROT_EXEC")") &&
+               elements(field(state,"audit")).size()>=11,"4.9A demo parity, RX metadata and audit");
+        const auto bye = api("POST /api/shutdown","{}");
+        expect(field(bye,"shutting_down")=="true" && process.wait_for(std::chrono::seconds(4))==std::future_status::ready,
+               "4.9A shutdown before duration timeout");
+    } catch (const std::exception& ex) {
+        expect(false,ex.what());
+    }
+    const auto [rc,log] = process.get();
+    expect(!rc && log.contains("JOT MORPH DEMO STOPPED") && log.contains("parity failures 0"),"4.9A demo clean exit");
+}
+} // namespace phase49a
+
+void review_phase_4_9a(const fs::path& dir,const phase445::Review& expect) {
+    using namespace phase49a;
+    const auto work = dir/"qa49a";
+    fs::create_directories(work/"kernels");
+    fs::create_directories(work/"examples");
+    fs::copy(phase42::root/"kernels/morph",work/"kernels/morph",fs::copy_options::recursive);
+    fs::copy_file(phase42::root/"examples/dot_f32.jots",work/"examples/dot_f32.jots");
+    fs::copy_file(dir/s3::compiler,work/s3::compiler);
+    const auto exe = work/(s3::windows ? "jot.exe" : "jot");
+    fs::copy_file(phase42::root/"bin"/exe.filename(),exe);
+    for (const std::span<const char* const> group : {std::span<const char* const>(filters),std::span<const char* const>(triads),
+                                                    std::span<const char* const>(waves)}) {
+        for (const auto* name : group) {
+            const auto input = path(name), root = to_hex(merkle_root(parse(source(name))));
+            const auto [rc,log] = phase43::cli(work,"verify "+input+" --no-cache");
+            expect(!rc && log.contains("RESULT: VERIFIED") && log.contains(root),("4.9A Stage 0 "+input).c_str());
+            const auto [status,line] = s1::child(work/s3::compiler,{input,"--verify","--diag"});
+            expect(!status && line.contains(" cert=") && line.contains(" ir_root="+root) && line.contains(" zero_alloc"),
+                   ("4.9A Stage 1 "+input+" "+line).c_str());
+        }
+    }
+    const auto lut = require(MorphEngine::create("lut",source("filter_avx2_lut")));
+    const auto slot = lut->lease();
+    expect(std::ranges::any_of(slot->cert.listing,[](const DecodedInst& d){return d.mnemonic=="vmovmskps";}),
+           "kernels/morph/morph_filter_avx2_lut.jots:56 4.9A certified LUT loop must extract the mask with vmovmskps");
+    phase49a::bench(exe,expect);
+    demo(exe,expect);
+}
+
 bool review_checks(const Example& dot, const Example& filter, std::span<const Example> lowerings, const WaveSuite& w,
                    const GemmFixture& gemm, const SiliconPhysicsProfile& profile, const AotFixture& nt, const Phase21& phase21,
                    const Phase22& phase22, const StdlibKernels& phase23, const Phase24& phase24, const s1::Examples& standalone,
@@ -19746,6 +20179,10 @@ bool review_checks(const Example& dot, const Example& filter, std::span<const Ex
     review_phase_4_8_5(bootstrap_dir,expect);
     const unsigned failed_485 = failures - failed_before_485;
     std::printf("[review] Phase 4.8.5: %u passed, %u failed\n", checks - before_485 - failed_485, failed_485);
+    const unsigned before_49a = checks, failed_before_49a = failures;
+    review_phase_4_9a(bootstrap_dir,expect);
+    const unsigned failed_49a = failures - failed_before_49a;
+    std::printf("[review] Phase 4.9A: %u passed, %u failed\n", checks - before_49a - failed_49a, failed_49a);
     std::printf("[review] total: %u passed, %u failed\n", checks - failures, failures);
     return failures == 0;
 }
@@ -19810,10 +20247,10 @@ int main(int argc, char** argv) {
     if (argc == 3 && std::string_view(argv[1]) == "--suite") {
         const std::string_view n(argv[2]);
         const auto [end, ec] = std::from_chars(n.data(), n.data() + n.size(), selected);
-        if (ec != std::errc{} || end != n.data() + n.size() || selected > 52) selected = 0;
+        if (ec != std::errc{} || end != n.data() + n.size() || selected > 53) selected = 0;
     }
     if (argc != 1 && !review && !selected) {
-        std::fputs("usage: jot_tests [--review | --suite N (1..52)]\n", stderr);
+        std::fputs("usage: jot_tests [--review | --suite N (1..53)]\n", stderr);
         return 2;
     }
     const MxcsrGuard restore;
@@ -19836,7 +20273,7 @@ int main(int argc, char** argv) {
         };
         const Example& filter = filters[0];
         const TempCache bootstrap;
-        if (selected >= 35 && selected != 42 && selected != 52) prepare_selected(bootstrap.path, selected);
+        if (selected >= 35 && selected < 52 && selected != 42) prepare_selected(bootstrap.path, selected);
         const auto dot_unit = fixture([&] { return test_unit(dot); });
         const auto filter_units = fixture([&] {
             std::vector<ExecutableUnit> units;
@@ -19857,7 +20294,7 @@ int main(int argc, char** argv) {
         const auto suite = [&](unsigned n, const char* name, auto test) {
             if (selected && selected != n) return;
             test();
-            std::printf("[%u/52] PASS  %s\n", n, name);
+            std::printf("[%u/53] PASS  %s\n", n, name);
         };
         suite(1, "IR codec, Merkle roots, SHA-256 and 4096 guarded decoder inputs", [&] {
             test_codec(dot);
@@ -20044,6 +20481,7 @@ int main(int argc, char** argv) {
             test_phase_4_8(bootstrap.path);
         });
         suite(52, "Phase 4.8.5 self-hosted tool IR, JOTB roots and dynamic policy dispatchers", test_phase_4_8_5);
+        suite(53, "Phase 4.9A pinned morph contracts, bit-exact kernels, RX swaps and concurrent retirement", test_phase_4_9a);
         if (review && !review_checks(dot, filter, filters, wave(), gemm(), profile(), nt(), p(), q(), lib(), caps(), standalone(), table(), bench(), bootstrap.path)) return 1;
         return 0;
     } catch (const std::exception& e) {
