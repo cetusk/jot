@@ -35,6 +35,8 @@
 //   --sandbox  every path is relative to the root and is walked from an open handle of it: Linux openat(O_NOFOLLOW) one
 //              component at a time, Windows NtCreateFile relative to the root handle with OBJ_DONT_REPARSE. "..", absolute
 //              paths, drive letters, streams, symbolic links and reparse points are refused.
+// Phase 4.8.5B: the dispatchers of a confined Stage 1 image (stage1_policy_config, cfg.dynamic_policy) carry every restriction
+// and read which ones apply from the flags of that block at run time; every other image decides them when it is built.
 //
 // ---- _start ------------------------------------------------------------------------------------------------------------
 //   0. Linux, a unit with a capability gate: the image is a static PIE without relocations, so the one absolute address in it
@@ -173,6 +175,10 @@ struct ExeConfig {
     uint32_t local_stack_bytes = 0;
     ExePolicy policy{};                    // Phase 4.6B
     uint32_t ro_policy = 0;                // .rodata offset of its ExePolicyBlock (policy.any())
+    // Phase 4.8.5B: the ExePolicyBlock at ro_policy decides at run time (`policy` stays empty): the dispatcher tests its flags
+    // where a restriction applies (both forms of each path operation), reads net_mask / net_prefix, the env allow-list
+    // (env_at) and max_parallel_threads from it; a Windows image keeps NtState (stage1_policy_config)
+    bool dynamic_policy = false;
 };
 
 // The policy block of an image, and the .rodata offsets of its two strings.
@@ -364,7 +370,7 @@ struct NtState {
 };
 static_assert(std::is_standard_layout_v<NtState> && sizeof(NtState) % 8 == 0);
 inline bool nt_sandbox(Os os, const ExeConfig& cfg) noexcept {
-    return os == Os::Windows && cfg.uses_cap_gate && !cfg.policy.sandbox_root.empty();
+    return os == Os::Windows && cfg.uses_cap_gate && (!cfg.policy.sandbox_root.empty() || cfg.dynamic_policy);
 }
 
 // ---- Phase 4.5 §3: the persistent cap.parallel_for pool (an extended image with cfg.persistent_pool) ----------------------
@@ -507,6 +513,16 @@ inline ExeConfig stage1_ext_config() {
     c.persistent_pool = true;  // Phase 4.5B: stage1/ carries the pool (PoolState, kWinImportsPool) in every extended image
     return c;
 }
+// Phase 4.8.5B: the dispatchers of a confined image of the pure-.jots builder (tools/jotbuild.jots DISPATCH_POL_WIN /
+// DISPATCH_POL_LINUX): the extended ones whose ExePolicyBlock lies at the marker offset kStage1PolicyRo (its fixup rows name
+// Stage 1 symbol 5, offsets relative to the block) and is read at run time; a Windows one keeps NtState behind PoolState.
+inline constexpr uint32_t kStage1PolicyRo = 0x20000;
+inline ExeConfig stage1_policy_config() {
+    ExeConfig c = stage1_ext_config();
+    c.dynamic_policy = true;
+    c.ro_policy = kStage1PolicyRo;
+    return c;
+}
 // Phase 4.5: appended after kWinImportsPar (only in an image whose cap.parallel_for runs on the persistent pool)
 enum ImportPool : uint32_t { kCreateEventA = kImportCountPar, kSetEvent, kWaitForSingleObject, kImportCountPool };
 inline constexpr std::array<std::string_view, kImportCountPool> kWinImportsPool = [] {
@@ -631,6 +647,12 @@ public:
     }
     void cmp8(const M& m, uint8_t v) {                                // cmp byte [m], imm8
         rm(false, {0x80}, 7, m);
+        u8(v);
+    }
+    void test8(Sym s, uint32_t off, uint8_t v) {                      // test byte [rip + s + off], imm8
+        u8(0xF6);
+        u8(0x05);
+        fix(s, off - 1);  // the immediate follows the disp32: the next instruction starts one byte later
         u8(v);
     }
     void test(Reg a, Reg c) { rr(true, 0x85, c, a); }
@@ -901,10 +923,38 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
     const Asm::Label fail = a.label(), leave = a.label(), bounds = a.label(), take_path = a.label();
     // Phase 4.6B: shared by the path operations; emitted when used
     const ExePolicy& policy = cfg.policy;
-    const bool sandbox = !policy.sandbox_root.empty();
+    bool sandbox = !policy.sandbox_root.empty();  // Phase 4.8.5B (cfg.dynamic_policy): set while per_sandbox emits the confined form
     const Asm::Label check_name = a.label(), check_file = a.label(), walk_parent = a.label(), nt_open = a.label();
     bool need_name = false, need_file = false, need_walk = false, need_nt = false;
     const auto nt = [&](size_t field) { return M{rbx, int32_t(L.nt_at + field)}; };
+    // Phase 4.8.5B (cfg.dynamic_policy): a jump to the returned label, to be bound behind the code that enforces restriction `bit`,
+    // taken when the ExePolicyBlock does not set it (the flags are dead wherever it is used). Otherwise the label is never used.
+    const auto unless_policy = [&](uint32_t bit) {
+        const Asm::Label skip = a.label();
+        if (cfg.dynamic_policy) {
+            a.test8(Sym::Ro, cfg.ro_policy + uint32_t(offsetof(ExePolicyBlock, flags)), uint8_t(bit));
+            a.jcc(CC::E, skip);
+        }
+        return skip;
+    };
+    // Phase 4.8.5B (cfg.dynamic_policy): a path operation is emitted twice, confined (sandbox set) and not; its entry `slot` tests
+    // flag 1 of the block. `body` binds `slot` and ends in a jump, so neither form runs into the next. Otherwise it is emitted once.
+    const auto per_sandbox = [&](Asm::Label& slot, const auto& body) {
+        if (!cfg.dynamic_policy) {
+            body();
+            return;
+        }
+        const Asm::Label entry = slot;
+        a.bind(entry);
+        const Asm::Label plain = unless_policy(1);
+        sandbox = true;
+        slot = a.label();
+        body();
+        sandbox = false;
+        slot = plain;
+        body();
+        slot = entry;
+    };
 
     for (Reg r : kSaved) a.push(r);
     a.alu(Alu::Sub, rsp, kFrame);
@@ -1285,7 +1335,7 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
         a.mov(rax, r12);
         a.jmp(leave);
     }
-    if (granted(kOpFsRead)) {  // (path, path_len, out, out_cap) -> bytes read
+    if (granted(kOpFsRead)) per_sandbox(handler[kOpFsRead], [&] {  // (path, path_len, out, out_cap) -> bytes read
         const Asm::Label io_error = a.label();
         a.bind(handler[kOpFsRead]);
         check_buffer(r12, r13, false);
@@ -1302,35 +1352,37 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
         a.bind(io_error);
         close_handle(false);
         a.jmp(fail);
-    }
+    });
     // (path, path_len, data, data_len) -> data_len; cap.fs_write_exec also gives the file mode 0755 (Linux)
     for (const uint32_t op : {uint32_t(kOpFsWrite), uint32_t(kOpFsWriteExec)}) {
         if (!granted(op)) continue;
-        const bool exec = op == kOpFsWriteExec;
-        const Asm::Label io_error = a.label();
-        a.bind(handler[op]);
-        check_buffer(r12, r13, false);
-        check_buffer(r14, r15, false);
-        check_bytes(r15);
-        fs_path();
-        open_path(true, exec ? 0755 : 0644);
-        a.mov(r12, r15);
-        write_all(io_error);
-        if (exec && !win) {                // an existing file keeps its mode across O_CREAT, and the umask filters a new one
-            a.imm(rax, 91);                // SYS_fchmod
-            a.mov(rdi, rbp);
-            a.imm(rsi, 0755);
-            a.syscall();
-            a.test(rax, rax);
-            a.jcc(CC::NE, io_error);
-        }
-        close_handle(true);
-        charge(r12);
-        a.mov(rax, r12);
-        a.jmp(leave);
-        a.bind(io_error);
-        close_handle(false);
-        a.jmp(fail);
+        per_sandbox(handler[op], [&] {
+            const bool exec = op == kOpFsWriteExec;
+            const Asm::Label io_error = a.label();
+            a.bind(handler[op]);
+            check_buffer(r12, r13, false);
+            check_buffer(r14, r15, false);
+            check_bytes(r15);
+            fs_path();
+            open_path(true, exec ? 0755 : 0644);
+            a.mov(r12, r15);
+            write_all(io_error);
+            if (exec && !win) {                // an existing file keeps its mode across O_CREAT, and the umask filters a new one
+                a.imm(rax, 91);                // SYS_fchmod
+                a.mov(rdi, rbp);
+                a.imm(rsi, 0755);
+                a.syscall();
+                a.test(rax, rax);
+                a.jcc(CC::NE, io_error);
+            }
+            close_handle(true);
+            charge(r12);
+            a.mov(rax, r12);
+            a.jmp(leave);
+            a.bind(io_error);
+            close_handle(false);
+            a.jmp(fail);
+        });
     }
     if (granted(kOpClockNs)) {  // () -> monotonic nanoseconds
         a.bind(handler[kOpClockNs]);
@@ -1497,7 +1549,7 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
                 a.test(port, port);
                 a.jcc(CC::E, fail_as(kErrSandboxDenied));
             }
-            if (policy.net_loopback_only) {
+            if (policy.net_loopback_only || cfg.dynamic_policy) {  // (Phase 4.8.5B: without flag 2, mask and prefix are 0)
                 a.lea(r11, Sym::Ro, cfg.ro_policy);
                 a.load32(rax, M{r11, int32_t(offsetof(ExePolicyBlock, net_mask))});
                 a.alu(Alu::And, rax, ip);
@@ -1662,9 +1714,15 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
                 a.jmp(loop);
                 a.bind(ok);
             }
-            if (policy.env_allow) {  // path_buf must equal one of the names of the policy block
-                const Asm::Label entry = a.label(), cmp = a.label(), skip = a.label(), allowed = a.label();
-                a.lea(rsi, Sym::Ro, policy_env_at(cfg));
+            if (policy.env_allow || cfg.dynamic_policy) {  // path_buf must equal one of the names of the policy block
+                const Asm::Label entry = a.label(), cmp = a.label(), skip = a.label(), allowed = unless_policy(4);
+                if (cfg.dynamic_policy) {
+                    a.lea(rsi, Sym::Ro, cfg.ro_policy);
+                    a.load32(rax, M{rsi, int32_t(offsetof(ExePolicyBlock, env_at))});
+                    a.alu(Alu::Add, rsi, rax);
+                } else {
+                    a.lea(rsi, Sym::Ro, policy_env_at(cfg));
+                }
                 a.bind(entry);
                 a.cmp8(M{rsi, 0}, 0);
                 a.jcc(CC::E, fail);
@@ -1779,7 +1837,7 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
             a.imm(rax, 0);
             a.jmp(leave);
         }
-        if (has(kOpFsOpen)) {  // (path, path_len, flags) -> fd 1..64
+        if (has(kOpFsOpen)) per_sandbox(xh[kOpFsOpen], [&] {  // (path, path_len, flags) -> fd 1..64
             const Asm::Label flags_ok = a.label();
             a.bind(xh[kOpFsOpen]);
             check_buffer(r12, r13, false);
@@ -1891,7 +1949,7 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
             a.store32(M{rdi, 8}, r14);
             tagged_handle(12, true);
             a.jmp(leave);
-        }
+        });
         if (has(kOpFsFdRead)) {  // (fd, out, out_cap) -> bytes read (0: end of file)
             a.bind(xh[kOpFsFdRead]);
             check_buffer(r13, r14, true);
@@ -1973,7 +2031,7 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
             a.imm(rax, 0);
             a.jmp(leave);
         }
-        if (has(kOpFsStat)) {  // (path, path_len, meta u64[4]) -> 0; meta = [size, kind 0 / 1 / 2, mtime_ns, mode]
+        if (has(kOpFsStat)) per_sandbox(xh[kOpFsStat], [&] {  // (path, path_len, meta u64[4]) -> 0; meta = [size, kind 0 / 1 / 2, mtime_ns, mode]
             a.bind(xh[kOpFsStat]);
             check_buffer(r12, r13, false);
             a.imm(r15, 32);
@@ -2088,8 +2146,8 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
             a.store(M{r14, 16}, rax);
             a.imm(rax, 0);
             a.jmp(leave);
-        }
-        if (has(kOpFsMkdir)) {  // (path, path_len) -> 0
+        });
+        if (has(kOpFsMkdir)) per_sandbox(xh[kOpFsMkdir], [&] {  // (path, path_len) -> 0
             a.bind(xh[kOpFsMkdir]);
             check_buffer(r12, r13, false);
             fs_path();
@@ -2115,8 +2173,8 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
             }
             a.imm(rax, 0);
             a.jmp(leave);
-        }
-        if (has(kOpFsRemove)) {  // (path, path_len) -> 0: a file or an empty directory
+        });
+        if (has(kOpFsRemove)) per_sandbox(xh[kOpFsRemove], [&] {  // (path, path_len) -> 0: a file or an empty directory
             const Asm::Label ok = a.label();
             a.bind(xh[kOpFsRemove]);
             check_buffer(r12, r13, false);
@@ -2163,8 +2221,8 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
             a.bind(ok);
             a.imm(rax, 0);
             a.jmp(leave);
-        }
-        if (has(kOpFsReaddir)) {  // (path, path_len, out, out_cap) -> bytes: every name + '\n', byte-wise sorted, no . / ..
+        });
+        if (has(kOpFsReaddir)) per_sandbox(xh[kOpFsReaddir], [&] {  // (path, path_len, out, out_cap) -> bytes: every name + '\n', byte-wise sorted, no . / ..
             need_strcmp = true;
             const Asm::Label collected = a.label(), overflow = a.label();
             a.bind(xh[kOpFsReaddir]);
@@ -2403,7 +2461,7 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
             a.alu(Alu::Sub, rax, r14);
             charge(rax);
             a.jmp(leave);
-        }
+        });
         // ---- dynamic arenas: {base, cur, max, closes}; reserve = one guard page + page_up(max) + one guard page. The first
         // page_up(cur) bytes at base are committed, and it is those that count against ExeConstExt::max_alloc_bytes --------------
         if (has(kOpArenaCreate)) {  // (init_bytes, max_bytes) -> handle
@@ -3093,7 +3151,15 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
             a.test(rax, rax);
             a.cmov(CC::E, rax, rcx);
             a.bind(have_t);
-            if (policy.max_parallel_threads != 0) {  // 1 .. kParallelMaxThreads (make_exe_plan)
+            if (cfg.dynamic_policy) {  // Phase 4.8.5B: flag 8 of the block
+                const Asm::Label all = unless_policy(8), have = a.label();
+                a.lea(rcx, Sym::Ro, cfg.ro_policy);
+                a.load32(rcx, M{rcx, int32_t(offsetof(ExePolicyBlock, max_parallel_threads))});
+                a.jmp(have);
+                a.bind(all);
+                a.imm(rcx, kParallelMaxThreads);
+                a.bind(have);
+            } else if (policy.max_parallel_threads != 0) {  // 1 .. kParallelMaxThreads (make_exe_plan)
                 a.lea(rcx, Sym::Ro, cfg.ro_policy);
                 a.load32(rcx, M{rcx, int32_t(offsetof(ExePolicyBlock, max_parallel_threads))});
             } else {
@@ -3954,7 +4020,7 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
             a.imm(rax, 0);
             a.jmp(leave);
         }
-        if (has(kOpFsRename)) {  // (old, old_len, new, new_len) -> 0; replaces an existing file, never a directory
+        if (has(kOpFsRename)) per_sandbox(xh[kOpFsRename], [&] {  // (old, old_len, new, new_len) -> 0; replaces an existing file, never a directory
             a.bind(xh[kOpFsRename]);
             check_buffer(r12, r13, false);
             check_buffer(r14, r15, false);
@@ -4185,7 +4251,7 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
             }
             a.imm(rax, 0);
             a.jmp(leave);
-        }
+        });
         if (has(kOpNetPoll)) {  // (socks: {handle, events}[count], count, events_out: u64[count], timeout_ms) -> sockets with an event
             constexpr int32_t kIn = 0x300, kErr = 5, kHup = 2;            // Windows: POLLIN, POLLERR | POLLNVAL, POLLHUP
             constexpr int32_t kLinuxIn = 1, kLinuxErr = 0x28, kLinuxHup = 0x10;
@@ -4374,14 +4440,20 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
             a.bind(loopback);
             a.imm(rax, kLoopback);
             a.bind(one);
-            if (policy.net_loopback_only) {  // "localhost" and "127.0.0.1", nothing else
+            if (policy.net_loopback_only || cfg.dynamic_policy) {  // "localhost" and "127.0.0.1", nothing else
+                const Asm::Label any = unless_policy(2);
                 a.imm(rcx, kLoopback);
                 a.alu(Alu::Cmp, rax, rcx);
                 a.jcc(CC::NE, fail_as(kErrSandboxDenied));
+                a.bind(any);
             }
             add_ip();
             a.jmp(done);
             a.bind(name);
+            if (cfg.dynamic_policy) {  // Phase 4.8.5B: a name is resolved unless flag 2 of the block is set
+                a.test8(Sym::Ro, cfg.ro_policy + uint32_t(offsetof(ExePolicyBlock, flags)), 2);
+                a.jcc(CC::NE, fail_as(kErrSandboxDenied));
+            }
             if (policy.net_loopback_only) {
                 a.jmp(fail_as(kErrSandboxDenied));
             } else {
