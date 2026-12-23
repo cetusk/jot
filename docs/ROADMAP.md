@@ -160,7 +160,7 @@ C++23 製 Stage 0 処理系から脱却し、**`jot` 自身で書かれた独立
     - 固定 L0 `@axiom`（`axiom_digest` 固定）のもとで、`kernels/morph/` 純粋 `.jots` 8 カーネル（全種 Stage 0＋Stage 1 両認証・`StreamFilter` 全 3 カーネルでハードウェア `vmovmskps` 抽出）を実行時レジームに応じてバックグラウンド再合成 → `verify_ir`＋`JOT-CERT/6`＋`JOT-HYBRID/8` → `RW→RX` 封印 → ロックフリー原子ホットスワップ＆リース安全回収する `jot::MorphEngine`（`src/jot_morph.hpp`）とゼロ CDN ループバック HTTP ダッシュボード（`src/jot_morph_ui.hpp`, `jot morph --demo --port 0`）を実装
     - 実測（`jot morph --bench`・全レジーム＆換装中ビット完全一致）：`StreamFilter` 1% **1.84×（21.8 GB/s Win）/ 1.70×（20.0 GB/s Linux）**・98% **1.18× Win / 1.20× Linux**、`CacheTriad` 4–16 MiB **1.58–1.76× Win / 1.52–1.55× Linux**（ライブ換装 **5.9 ms Linux / 11.3 ms Win**）、`RealTimeWave2D` **3.51× Win / 2.78× Linux**・**0 ドロップフレーム**（Linux 起床ジッター p99 `0 µs` / max `2 µs`）・5/5 不正候補（`syscall`/`nv_clobber`/`wcet_blowup`/`axiom_weaken`/`cert_tamper`）ライブ即時拒否
     - Windows MSVC（`/W4 /WX`）/ Linux GCC 13.3（`-Wall -Wextra -Werror`）両環境で **警告 0・53/53 スイート・2,495 Win / 2,492 Linux `--review` 検査全通過（Phase 4.9A 新規 56/56 全 PASS・0 failed）**、Stage 1 不動点（PE `701a6200…0949` / ELF 静的 PIE `71589d1c…3fea`）＆ Linux Peak RSS（`fft_radix4_f32` **616 KiB** / 自己コンパイル **1,608 KiB**）無劣化維持
-  - **4.9B（予定）：フリースタンディング `L3 @silicon` ＆ 検証済みマイクロカーネル実証（`jot-os` on QEMU x86-64）**：ベアメタル出力（Multiboot2/PVH 静的 ELF・MMIO/ポート I/O 隔離ゲート・ページテーブル・IDT/タイマー割込・WCET 保証スケジューラ・Capability IPC）により「`jot` のみで最小検証済み OS が動く」システム言語としての究極の実証を行う
+  - **4.9B（進行中）：フリースタンディング `L3 @silicon` ＆ 検証済みマイクロカーネル実証（`jot-os` on QEMU x86-64）** — [PHASE_4_9B_SPEC.md](PHASE_4_9B_SPEC.md)：ゼロリンカ ELF64 ベアメタル出力（`--format elf-kernel`・PVH＋Multiboot2・厳格 W^X 4 階層ページング＋ガードページ・256-Entry IDT＋PIT 100 Hz 割込・COM1・許可リスト制 MMIO/ポート封印 Ring-0 HAL・Ring-0 AVX2）と純粋 `.jots` WCET 保証スケジューラ／Capability IPC／PMM マイクロカーネル（`jot-os`）を実 QEMU x86-64 で起動実証する
 
 ---
 
