@@ -164,6 +164,11 @@ C++23 製 Stage 0 処理系から脱却し、**`jot` 自身で書かれた独立
     - フリースタンディング専用 Capability 3 種（`serial`, `irq`, `mmio`）＋ 9 HAL オペコード（`55..63`・64-bit マスク収容・ホスト `pe-exe`/`elf-exe`/`stage1/` 完全分離）と、外部リンカ／GRUB／libc ゼロのベアメタル ELF64 エミッタ `jot build --format elf-kernel`（`src/jot_kernel_emit.hpp`：PVH `XEN_ELFNOTE_PHYS32_ENTRY`＋Multiboot2＋`.note.jot.cert`＋4 KiB 厳格 W^X ページング＋前後ガードページ＋256-Entry 64-bit IDT＋100 Hz PIT 割込＋COM1＋Ring-0 AVX2＋許可リスト制封印 Ring-0 HAL `__jot_hal_dispatch`）を実装（`.jots` 本体機械語は特権命令ゼロのまま `JOT-CERT/6`＋`JOT-HYBRID/8` 無緩和通過）
     - 純粋 `.jots` WCET 保証マイクロカーネル核 `kernels/os_sched_ipc.jots`（Stage 0 `28,476/40,000`・Stage 1 `jotc2` `27,305/40,000` `zero_alloc` 両認証）＋ 完全マイクロカーネル `examples/jot_os_kernel.jots`（31,248 B・Win/Linux バイト完全一致 SHA-256 `e27297c0…1fe1a`）が実 QEMU 11.2 x86-64 上で約 0.45 s 起動・全 7 項目（W^X ページング・PIT 実割込 5 ticks・Ring-0 AVX2 FMA・VGA MMIO＋非許可 HAL 5 件拒否・64 フレーム PMM 枯渇/二重解放拒否・4 タスクスケジューラ＆Capability IPC 偽造/失効 4 件拒否・決定論ダイジェスト `2166bcecb1a390e9`）＆ W^X `.text` 書込 `#PF` (`vec=14, rip==cr2`, exit `199`) 実機捕捉を完全実証
     - Windows MSVC（`/W4 /WX`）/ Linux GCC 13.3（`-Wall -Wextra -Werror`）両環境で **警告 0・54/54 スイート・2,552 Win / 2,549 Linux `--review` 検査全通過（Phase 4.9B 新規 57/57 全 PASS・0 failed）**、Stage 1 不動点（PE `701a6200…0949` / ELF 静的 PIE `71589d1c…3fea`）＆ Linux Peak RSS（`fft_radix4_f32` **612 KiB** / 自己コンパイル **1,608 KiB**）無劣化維持
+- **Phase 4.10（進行中）**：完全脱 C++（100% 純 `.jots` ツールチェーン・検証器・ランタイム非依存化）
+  - **4.10A（進行中）：全ターゲットビルドの 100% 脱 C++ 化（`elf-kernel` ＆ `jot-os` の `tools/` 完全統合）** — [PHASE_4_10A_SPEC.md](PHASE_4_10A_SPEC.md)：`tools/common/jotir.jots`, `tools/jotfmt`, `tools/jotview`, `tools/jotverify`, `tools/jotbuild`（＋`tools/build/emit_kernel.jots`）へ `serial`/`irq`/`mmio`（ops `55..63`）・`@import "kernels/..."`・ゼロリンカ ELF64 ベアメタル出力を完全移植し、純 `.jots` バイナリのみで `jot-os` を検証・ビルド・実 QEMU x86-64 ブート実証（`stage1/` 無変更・不動点維持）
+  - **4.10B（予定）：形式検証スタックの 100% 脱 C++ 化**：`JOT-HYBRID/8` 機械語ハイブリッド検証器（Tier 1/2/3 エミュレータ・SMT・ループ証明）＋ Merkle 証明キャッシュの純 `.jots` 化
+  - **4.10C（予定）：実行・動的再構成・統合 CLI の 100% 脱 C++ 化**：封印 `RW→RX` 実行ゲート、`jot run`（サンドボックス・記録再生・Watchdog）、`jot morph`（ライブ換装＋ブラウザデモ）、統合 `jot` CLI ドライバの純 `.jots` 化
+  - **4.10D（予定）：テスト自走化 ＆ Stage 0 C++ の極小ジェネシス化**：コアテストの純 `.jots` 化と Stage 0 C++ の極小ブートストラップ種への縮小・隔離
 
 ---
 
