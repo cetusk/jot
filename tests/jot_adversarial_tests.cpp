@@ -1,4 +1,4 @@
-// Milestone 0.1.1 through Phase 4.5, Win64 and SysV / AVX2. Mutated machine code is for static checks only.
+// Milestone 0.1.1 through Phase 4.9B, Win64 and SysV / AVX2. Never run mutated machine code on the host.
 #include "jot_realtime.hpp"
 #include "jot_cuda_runtime.hpp"
 #include "jot_aot_emit.hpp"
@@ -6515,8 +6515,9 @@ void put(const fs::path& path, std::string_view bytes) {
 enum class ChildMode { Normal, UnclosedQuote, ReadOnlyStdout };
 std::pair<DWORD, std::string> child(const fs::path& exe, std::vector<std::string> args,
                                    std::string_view input = {}, ChildMode mode = ChildMode::Normal,
-                                   unsigned timeout_seconds = 15, bool live_output = false) {
-    const auto dir = exe.parent_path(), in = dir / "stdin.bin", out = dir / "stdout.bin";
+                                   unsigned timeout_seconds = 15, bool live_output = false, const fs::path& cwd = {}) {
+    const auto dir = cwd.empty() ? exe.parent_path() : cwd;
+    const auto in = dir / "stdin.bin", out = dir / "stdout.bin";
     put(in, input);
     DWORD status = 0;
 #ifdef _WIN32
@@ -19954,6 +19955,430 @@ void review_phase_4_9a(const fs::path& dir,const phase445::Review& expect) {
     demo(exe,expect);
 }
 
+// 54. The verified entry runs on the host only for the pure scheduler unit.
+// Boot code, HAL and the deliberate fault below run exclusively under QEMU.
+namespace phase49b {
+using phase43::cli;
+using phase445::Review;
+using phase485::data_view;
+using s4::change;
+using s1::put;
+constexpr auto core = "kernels/os_sched_ipc.jots";
+constexpr auto kernel = "examples/jot_os_kernel.jots";
+
+void contracts() {
+    check(kHostedCapsMask==8191 && kCapOpHostedLast==54 && kCapSerial==8192 && kCapIrq==16384 &&
+          kCapMmio==32768 && kFreestandingCapsMask==0xe000 && kKnownCapsMask==0xffff,"4.9B capability ABI");
+    struct Op { const char* grant; const char* call; bool bounded; };
+    constexpr Op ops[]{
+        {"serial","hal_serial_write(Out, 8)",false}, {"irq","hal_ticks()",true},
+        {"irq","hal_wait_irq()",false}, {"irq","hal_irq_stats(Out, 8)",true},
+        {"mmio","hal_port_in(33, 1)",true}, {"mmio","hal_port_out(128, 1, 0)",true},
+        {"mmio","hal_mmio_read32(753664)",true}, {"mmio","hal_mmio_write32(753664, 0)",true},
+        {"irq","hal_halt(0)",false}
+    };
+    for (uint32_t i=0; i<std::size(ops); ++i) {
+        const auto& [grant,call,bounded] = ops[i];
+        const std::string label = std::string("4.9B cap.")+call;
+        auto src = s1::program(grant,std::format("%r:u64 = cap.{}\n  wave.return(%r)",call),"u64",8);
+        if (i==3) {
+            src = change(src,"region_mut<u8,8>","region_mut<u64,8>");
+            src = change(src,"%b0:u8 = cast.trunc<u8>(%z)\n    store.scalar(Out, %k, %b0)","store.scalar(Out, %k, %z)");
+        }
+        src = change(src,"  ensures","  req proof.zero_alloc()\n  ensures");
+        const auto timed = parse(change(src,"  ensures","  req proof.wcet_cycles(4096)\n  ensures"));
+        const auto other = std::string_view(grant)=="irq" ? "mmio" : "irq";
+        const auto ungranted = parse(change(src,std::format("grant({})",grant),std::format("grant({})",other)));
+        check(s2::diagnostic(ungranted,"ir.cap_ungranted"),label+" ungranted IR");
+        const auto ir = bounded ? timed : parse(src);
+        const auto obj = require(compile_unit(ir));
+        const auto cert = certify_unit(ir,obj.code);
+        check(cert.verified && cert.rt.zero_alloc && cert.uses_cap_gate && cert.used_caps==required_cap_bit(55+i) &&
+              cert.used_caps==cert.granted_caps && cap_op_name(55+i)==std::string_view(call).substr(0,std::string_view(call).find('(')),
+              label+" opcode and zero allocation");
+        // Start from a valid prepared model. Removing the grant before preparation
+        // would stop at the IR/certificate binding, never reaching the SAT solver.
+        const auto p = hv::prepare(ir,obj.code,cert);
+        check(p->ok && hv::tier2_smt(*p).pass,label+" valid SAT control");
+        p->M.cert_granted = p->M.ir_caps = verify_ir(ungranted).contract.granted_caps;
+        check(reports(hv::tier2_smt(*p),"tier2.p24_cap_mask"),label+" ungranted SAT counterexample");
+        auto policy = x64_policy(verify_ir(ir).contract,&ir);
+        policy.rt.wcet_budget = 4096;
+        if (!bounded) {
+            check(s2::diagnostic(timed,"wcet.blocking_cap") &&
+                  reports(verify_x64(obj.code,cert.sha256_ir,policy,cert.fn_spans),"wcet.blocking_cap"),label+" blocking IR and TCB");
+        } else {
+            check(tcb_detail::gate_call_cost(55+i)==200 && cert.wcet_upper_cycles>=200 &&
+                  cert.wcet_upper_cycles<=4096,label+" bounded HAL cost");
+            policy.rt.wcet_budget = cert.wcet_upper_cycles-1;
+            check(reports(verify_x64(obj.code,cert.sha256_ir,policy,cert.fn_spans),"wcet.budget_exceeded"),label+" one cycle short");
+        }
+    }
+    X64Policy policy;
+    policy.granted_caps = kFreestandingCapsMask;
+    check(verify_x64(Bytes{0x90,0xc3},{},policy).verified,"4.9B freestanding leaf control");
+    for (const auto& [name,bytes] : std::initializer_list<std::pair<const char*,Bytes>>{
+        {"cli",{0xfa}}, {"sti",{0xfb}}, {"hlt",{0xf4}}, {"in",{0xec}}, {"out",{0xee}},
+        {"lgdt",{0x0f,0x01,0x10}}, {"lidt",{0x0f,0x01,0x18}}, {"mov cr0",{0x0f,0x22,0xc0}},
+        {"iretq",{0x48,0xcf}}, {"syscall",{0x0f,0x05}}, {"jmp rax",{0xff,0xe0}}}) {
+        auto code = bytes;
+        code.push_back(0xc3);
+        check(!verify_machine_code(code).verified && !verify_x64(code,{},policy).verified,
+              std::string("4.9B privileged or indirect instruction accepted: ")+name);
+    }
+}
+
+void native_core() {
+    std::array<uint64_t,16> sched{}, ipc{}, run{};
+    std::array<uint64_t,32> caps{};
+    std::array<uint64_t,4> pmm{};
+    std::vector<uint64_t> frames(32768);
+    const auto arg = [](auto& a) { return GA::region_mut(a.data(),a.size(),8); };
+    const GA args[]{arg(sched),arg(caps),arg(ipc),arg(pmm),arg(frames),arg(run)};
+    const auto execute = [&](const UnitIR& ir) {
+        const auto v = verify_ir(ir);
+        const auto obj = require(compile_unit(ir));
+        const auto cert = certify_unit(ir,obj.code);
+        check(v.ok && cert.verified && cert.rt.zero_alloc && cert.rt.wcet_budget==40000 &&
+              cert.wcet_upper_cycles && cert.wcet_upper_cycles<=40000 && !cert.uses_cap_gate,"4.9B pure core contract");
+        const auto rx = require(ExecutableUnit::load(obj.code,cert,obj.abi,v.contract.min_align));
+        return require(ffi_call_wave_generic(rx,v.contract,args)).gpr_bits;
+    };
+    const auto src = file25(phase42::root/core);
+    check(execute(parse(src))==0,"4.9B original os_sched_ipc self checks");
+    for (unsigned i=0;i<4;++i)
+        check(sched[i]==3 && sched[8+i]==2,"4.9B each task ran twice and reached DONE");
+    check(run[9]==0x31213020 && run[10]==0x3fff && run[12]==996 && frames[8]==996 &&
+          ipc[0]==2 && ipc[1]==1 && ipc[2]==2 && ipc[3]==1 && ipc[4]==4 && ipc[7]==3 && !pmm[0] && !pmm[1],
+          "4.9B deterministic IPC trace, four denials, three deliveries and no leaked frames");
+    check(run[4]==8 && run[5]==9 && run[6]==10 && run[7]==11 && run[8]==12 &&
+          caps[2]==2 && caps[4]==2 && !caps[10] && !caps[12] && caps[8]==15 && caps[9]==15 && caps[11]==1,
+          "4.9B revoke advances both delegated epochs and preserves other endpoint");
+
+    // A separately certified entry exposes intermediate state before os_check_ipc resets the tables.
+    const auto begin = src.find("  %pmm:u64 = call.direct(os_check_pmm");
+    const auto end = src.find("\n}",begin);
+    check(begin!=src.npos && end!=src.npos,"4.9B locate core entry");
+    auto probe = [&](std::string_view body) {
+        auto copy = src;
+        copy.replace(begin,end-begin,body);
+        return execute(parse(copy));
+    };
+    check(probe(R"(  %p:u64 = call.direct(os_check_pmm, Pmm)
+  store.scalar(Run, 0, %p)
+  %s:u64 = call.direct(os_check_sched, Sched)
+  wave.return(%s))")==0x3121203 && sched[9]==2 && sched[10]==2,"4.9B priority, blocking, wakeup and round robin");
+    check(run[0]==127 && pmm==std::array<uint64_t,4>{UINT64_MAX,64,1,2},
+          "4.9B frames 0..63, exhaustion, double free, free(64), reuse frame 17");
+    check(probe(R"(  %a:u64 = call.direct(os_cap_reset, Caps)
+  %b:u64 = call.direct(os_ipc_init, Ipc)
+  %root:u64 = call.direct(os_cap_mint, Caps, 2, 1, 15)
+  %send:u64 = call.direct(os_cap_grant, Caps, 2, %root, 1, 1)
+  %ok:u64 = call.direct(os_cap_check, Caps, 1, %send, 1)
+  store.scalar(Run, 0, %ok)
+  %bad:u64 = call.direct(os_cap_grant, Caps, 1, %send, 0, 2)
+  store.scalar(Run, 1, %bad)
+  %fake:u64 = iadd(%send, 8)
+  %r1:u64 = call.direct(os_ipc_send, Caps, Ipc, Pmm, 1, %fake, 63, 4096)
+  store.scalar(Run, 2, %r1)
+  %r2:u64 = call.direct(os_ipc_send, Caps, Ipc, Pmm, 0, %send, 63, 4096)
+  store.scalar(Run, 3, %r2)
+  %r3:u64 = call.direct(os_ipc_send, Caps, Ipc, Pmm, 1, %send, 63, 4096)
+  store.scalar(Run, 4, %r3)
+  %n:u64 = call.direct(os_cap_revoke, Caps, 2, %root)
+  store.scalar(Run, 5, %n)
+  %r4:u64 = call.direct(os_ipc_send, Caps, Ipc, Pmm, 1, %send, 63, 4096)
+  store.scalar(Run, 6, %r4)
+  %d:u64 = call.direct(os_ipc_recv, Caps, Ipc, 2, %root)
+  wave.return(%d))")==0x20010003full,"4.9B zero-copy descriptor from task 1");
+    check(run[0]==1 && !run[1] && !run[4] && run[5]==1,"4.9B grant, verify, no escalation, valid send and revoke");
+    check(run[2]==1 && run[3]==1 && run[6]==1 && ipc[4]==3 && ipc[1]==1 && ipc[3]==1 && ipc[7]==1,
+          "4.9B forged epoch, wrong owner and revoked IPC rejected without enqueue");
+}
+
+struct BootLayout { size_t text; uint64_t va, cr3; };
+
+// Read the loader's view first, then bind sections/symbols and the separately
+// certified, unpatched code to those same physical addresses.
+BootLayout inspect(std::string_view image, const s1::Entry& e, std::string_view json, std::string_view sidecar) {
+    const Image25 b(data_view(image));
+    constexpr uint64_t base = 0x100000;
+    check(b.u32(0)==0x464c457f && b.u16(4)==0x102 && b.get<uint8_t>(6)==1 && b.u16(16)==2 &&
+          b.u16(18)==62 && b.u32(20)==1 && b.u16(52)==64 && b.u64(32)==64 && b.u16(54)==56 &&
+          b.u16(56)==5 && b.u16(58)==64,"4.9B ELF64 little-endian ET_EXEC x86-64");
+    const size_t r=64, x=r+56, w=x+56, n=w+56, stack=n+56;
+    uint64_t end=base;
+    for (const auto h : {r,x,w}) {
+        const auto off=b.u64(h+8), va=b.u64(h+16), len=b.u64(h+32), mem=b.u64(h+40);
+        check(b.u32(h)==1 && b.u32(h+4)==(h==r ? 4u : h==x ? 5u : 6u) && va==b.u64(h+24) &&
+              va%4096==0 && va>=end && b.u64(h+48)==4096 && off%4096==0 && off<=image.size() &&
+              len<=image.size()-off && mem && mem<=UINT64_MAX-va &&
+              (h==w ? !len : len==mem && va==base+off),"4.9B disjoint identity-mapped R/RX/RW PT_LOAD");
+        end=va+mem;
+    }
+    const auto entry=b.u64(24), ro_end=b.u64(r+32), rx=b.u64(x+16), rx_end=rx+b.u64(x+32);
+    check(!b.u64(r+8) && entry>=rx && entry<rx_end && b.u32(stack)==0x6474e551 && b.u32(stack+4)==6,
+          "4.9B load base, executable entry, non-executable stack");
+    const auto sh = [&](size_t i) {
+        check(i<b.u16(60) && b.u64(40)<=image.size() && b.u16(60)<=(image.size()-b.u64(40))/64,"4.9B section bounds");
+        return b.u64(40)+64*i;
+    };
+    const auto names=b.u64(sh(b.u16(62))+24);
+    std::map<std::string_view,size_t> sections;
+    for (size_t i=1;i<b.u16(60);++i) sections.emplace(b.name(names+b.u32(sh(i))),sh(i));
+    const auto bss=sections.at(".bss"), text=sections.at(".text"), boot=sections.at(".boot");
+    check(b.u32(bss+4)==8 && b.u64(bss+8)==3 && b.u64(bss+16)==b.u64(w+16) && b.u64(bss+32)==b.u64(w+40),
+          "4.9B SHT_NOBITS .bss");
+    const auto mb=sections.at(".multiboot2"), m=b.u64(mb+24);
+    check(m%8==0 && m+40<=std::min<uint64_t>(32768,ro_end) && b.u64(mb+32)==40 && b.u32(m)==0xe85250d6 &&
+          !b.u32(m+4) && b.u32(m+8)==40 && b.u32(m)+b.u32(m+4)+b.u32(m+8)+b.u32(m+12)==0 &&
+          b.u32(m+16)==3 && b.u32(m+20)==12 && b.u32(m+24)==entry && !b.u32(m+32) && b.u32(m+36)==8,
+          "4.9B Multiboot2 checksum, entry address and end tag");
+    const auto p=b.u64(n+8), len=b.u64(n+32), j=p+20;
+    check(b.u32(n)==4 && b.u32(n+4)==4 && p%4==0 && p<=ro_end && len>=36 && len<=ro_end-p &&
+          b.u64(n+16)==base+p && b.u64(sections.at(".note.pvh")+24)==p && b.u32(p)==4 &&
+          b.u32(p+4)==4 && b.u32(p+8)==18 && b.name(p+12)=="Xen" && b.u32(p+16)==entry,"4.9B PVH PT_NOTE");
+    const auto ns=sections.at(".note.jot.cert");
+    check(b.u32(ns+4)==7 && b.u64(ns+24)==j && b.u64(ns+32)==len-20 && b.u32(j)==4 &&
+          b.u32(j+8)==0x4a4f5401 && b.name(j+12)=="JOT" && (uint64_t(b.u32(j+4))+3)/4*4==len-36,
+          "4.9B JOT certificate note owner, type and descriptor bounds");
+    const auto rec=image.substr(j+16,b.u32(j+4));
+    const auto hash=rec.find("record_sha256=");
+    check(hash!=rec.npos && rec.starts_with("JOT-AOT/1\nunit=jot_os_kernel\n") &&
+          rec.contains("format=elf-kernel\nc_abi=freestanding\ncert_schema=JOT-CERT/6\nhybrid_schema=JOT-HYBRID/8\n") &&
+          rec.contains("granted_caps=serial, irq, mmio\n") &&
+          rec.substr(hash)=="record_sha256="+s3::digest(rec.substr(0,hash))+"\n","4.9B freestanding record and self-hash");
+    for (const auto& [key,value] : std::initializer_list<std::pair<std::string,Digest>>{
+        {"ir_root",merkle_root(e.ir)}, {"sha256_code",sha256(e.code)}, {"cert_digest",e.cert.cert_digest}}) {
+        check(rec.contains(key+"="+to_hex(value)+"\n") && phase485::field(json,key)=="\""+to_hex(value)+"\"",
+              "4.9B independently derived "+key+" in PT_NOTE and build JSON");
+    }
+    const auto syms=sections.at(".symtab"), strings=b.u64(sh(b.u32(syms+40))+24);
+    const auto start=b.u64(syms+24), size=b.u64(syms+32);
+    check(b.u64(syms+56)==24 && size%24==0 && start<=image.size() && size<=image.size()-start,"4.9B symbol table bounds");
+    std::map<std::string_view,uint64_t> symbols;
+    for (size_t i=start;i<start+size;i+=24) symbols.emplace(b.name(strings+b.u32(i)),b.u64(i+8));
+    const auto off=b.u64(text+24), addr=b.u64(text+16), dispatch=symbols.at("__jot_hal_dispatch");
+    check(b.u64(boot+16)==rx && b.u64(boot+32)==addr-rx && addr>=rx && addr<=rx_end && addr==base+off &&
+          b.u64(text+8)==6 && addr%64==0 && off%64==0 && b.u64(text+32)==e.code.size() && e.code.size()==rx_end-addr &&
+          dispatch>=rx && dispatch<addr && symbols.at("__jot_cap_gate")==addr+e.cert.cap_gate_offset,
+          "4.9B .boot, aligned .text and sealed gate symbols in RX");
+    const size_t slot=e.cert.cap_slot_offset;
+    check(e.cert.uses_cap_gate && slot+8==e.code.size() && slot==e.cert.cap_gate_offset+16 &&
+          std::ranges::equal(data_view(image.substr(off,slot)),View(e.code).first(slot)) && b.u64(off+slot)==dispatch,
+          "4.9B exact verified body with only the HAL slot relocated");
+    const auto map=aot::decode_jotmap(data_view(sidecar));
+    check(sidecar.starts_with(aot::kJotMapMagic) && map && map->unit=="jot_os_kernel" && map->sha256_code==e.cert.sha256_code &&
+          !map->rows.empty() && map->describe(uint32_t(e.code.size())).empty(),"4.9B JOT-MAP/1 binding");
+    for (const auto* path : {kernel,core}) {
+        const auto lines=std::ranges::count(file25(phase42::root/path),'\n');
+        check(std::ranges::any_of(map->rows,[&](const auto& row) {
+            return row.pc<slot && row.file_id<map->files.size() && map->files[row.file_id].ends_with(fs::path(path).filename().string()) &&
+                   row.line && row.line<=lines && map->describe(row.pc).contains(std::format("{}:{})",fs::path(path).filename().string(),row.line)) &&
+                   std::ranges::any_of(e.cert.listing,[&](const auto& inst) { return inst.offset==row.pc; });
+        }),std::string("4.9B mapped instruction in ")+path);
+    }
+    return {off,addr,symbols.at("__jot_page_tables")};
+}
+
+fs::path qemu() {
+    const auto env = [](const char* name) -> std::string {
+#ifdef _WIN32
+        char* value=nullptr;
+        size_t size=0;
+        check(!_dupenv_s(&value,&size,name),"4.9B QEMU environment");
+        std::unique_ptr<char,decltype(&std::free)> owned(value,std::free);
+#else
+        const char* value=std::getenv(name);
+#endif
+        return value ? value : "";
+    };
+    std::vector<fs::path> candidates;
+    const auto requested=env("JOT_QEMU");
+    if (!requested.empty()) candidates.emplace_back(requested);
+    std::istringstream path(env("PATH"));
+    for (std::string item;std::getline(path,item,s3::windows ? ';' : ':');) {
+        if (item.empty()) continue;
+        if (!requested.empty() && !fs::path(requested).has_parent_path()) candidates.push_back(fs::path(item)/requested);
+        candidates.push_back(fs::path(item)/(s3::windows ? "qemu-system-x86_64.exe" : "qemu-system-x86_64"));
+    }
+#ifdef _WIN32
+    candidates.push_back(fs::path(env("LOCALAPPDATA"))/"jot-qemu/qemu-system-x86_64.exe");
+#else
+    std::error_code uec;
+    if (fs::is_directory("/mnt/c/Users",uec)) {
+        for (const auto& entry : fs::directory_iterator("/mnt/c/Users",fs::directory_options::skip_permission_denied,uec)) {
+            candidates.push_back(entry.path()/"AppData/Local/jot-qemu/qemu-system-x86_64.exe");
+        }
+    }
+#endif
+    for (const auto& file : candidates) {
+        std::error_code ec;
+        if (fs::is_regular_file(file,ec)) return fs::absolute(file);
+    }
+    check(requested.empty(),"4.9B JOT_QEMU does not name an installed executable");
+    return {};
+}
+
+void boots(const fs::path& dir,std::string image,BootLayout layout,const Review& expect) {
+    const auto exe=qemu();
+    if (exe.empty()) {
+        std::puts("[4.9B] SKIP live boots: qemu-system-x86_64 unavailable (set JOT_QEMU)");
+        return;
+    }
+    std::printf("[4.9B] QEMU %s\n",exe.string().c_str());
+    const auto boot = [&](const char* file) {
+        // -monitor none keeps stdio exclusively on COM1. Use the private
+        // working directory for relative -kernel paths, including WSL interop.
+        std::vector<std::string> args{"-cpu","max","-m","64M","-kernel",file,"-nographic","-monitor","none",
+            "-serial","stdio","-device","isa-debug-exit,iobase=0xf4,iosize=0x04","-no-reboot"};
+#ifdef _WIN32
+        auto result=s1::child(exe,args,{},s1::ChildMode::Normal,15,false,dir);
+#else
+        // A parent watchdog also covers a guest process that resets SIGALRM.
+        args.insert(args.begin(),{"--signal=KILL","15s",exe.string()});
+        auto result=s1::child("/usr/bin/timeout",args,{},s1::ChildMode::Normal,16,false,dir);
+#endif
+        auto& log=result.second;
+        std::erase(log,'\r');
+        const auto at=log.find("[JOT-OS");
+        if (at!=log.npos) log.erase(0,at);
+        std::printf("[4.9B] %s exit=%u\n%s\n",file,unsigned(result.first),log.c_str());
+        return result;
+    };
+    std::string digest;
+    for (int i=0;i<2;++i) {
+        const auto [rc,serial]=boot("jot_os.elf");
+        expect(rc==1,"4.9B hal_halt(0) exit 1");
+        std::istringstream stream(serial);
+        std::string line;
+        auto next = [&] { line.clear(); std::getline(stream,line); return std::string_view(line); };
+        expect(layout.cr3 && layout.cr3%4096==0 &&
+               next()==std::format("[JOT-OS] BOOT cr3=0x{:x} wx=1 avx2=1 magic=0x4a4f544f53343942 OK",layout.cr3),
+               "4.9B page tables, W^X, AVX2 and boot magic");
+        const auto irq=next();
+        constexpr std::string_view prefix="[JOT-OS] IRQ ticks=";
+        uint64_t ticks=0;
+        if (irq.starts_with(prefix)) {
+            const auto parsed=std::from_chars(irq.data()+prefix.size(),irq.data()+irq.size(),ticks);
+            if (parsed.ec!=std::errc{}) ticks=0;
+        }
+        expect(ticks>=5 && irq==std::format("{}{} faults=0 spurious=0 OK",prefix,ticks),"4.9B PIT interrupts");
+        expect(next()=="[JOT-OS] AVX2 fma_dot8=0x4100480d fma_residual=0x34800000 OK","4.9B fused dot product");
+        expect(next()=="[JOT-OS] HAL vga=0xf4f0f4a pic_mask=0xfe hal_denied=5 OK","4.9B HAL allowlist");
+        expect(next()=="[JOT-OS] PMM frames=64 exhausted=1 bad_free_refused=2 OK","4.9B PMM counters");
+        expect(next()=="[JOT-OS] SCHED+IPC rr=0x3121203 trace=0x31213020 reply=996 ipc_denied=4 OK","4.9B IPC trace");
+        const auto last=next();
+        expect(last=="[JOT-OS] ALL CHECKS PASSED digest=2166bcecb1a390e9" && stream.peek()==EOF,"4.9B final digest");
+        if (!i) digest=last;
+        else expect(last==digest,"4.9B repeat boot digest");
+    }
+    // Guest-only negative control: attempt a byte store at RIP (the first
+    // instruction in the read-only .text page). CR0.WP must deliver #PF.
+    image.replace(layout.text,7,"\xc6\x05\xf9\xff\xff\xff\x00",7);
+    put(dir/"fault.elf",image);
+    const auto [rc,serial]=boot("fault.elf");
+    expect(rc==199 && serial==std::format("[JOT-OS FAULT vec=14 rip=0x{0:016x} cr2=0x{0:016x}]\n",layout.va),
+           "4.9B write to RX must fault at entry with CR2 == RIP and exit 199");
+}
+
+void isolation(const fs::path& dir,const Review& expect) {
+    const auto reject = [&](const std::string& command,std::string_view reason) {
+        const auto [rc,out]=cli(dir,command+" --json --no-cache");
+        expect(rc!=0 && out.contains(reason) && !fs::exists(dir/"refused.elf"),
+               ("4.9B "+command+" expected "+std::string(reason)+" "+out).c_str());
+        fs::remove(dir/"refused.elf");
+    };
+    for (const auto* grant : {"serial","irq","mmio"}) {
+        put(dir/"probe.jots",s1::program(grant,"wave.return(%z)"));
+        reject("build probe.jots --format pe-exe -o refused.elf","aot.freestanding_caps");
+        reject("build probe.jots --format elf-exe -o refused.elf","aot.freestanding_caps");
+        reject("run probe.jots","cap.policy_denied");
+    }
+    const std::string build="build probe.jots --format elf-kernel -o refused.elf";
+    for (const auto* grant : {"stdio","fs_read","fs_write","clock","args","env","alloc","net","parallel","ffi","random","tty","irq, stdio"}) {
+        put(dir/"probe.jots",s1::program(grant,"wave.return(%z)"));
+        reject(build,"aot.hosted_caps");
+    }
+    put(dir/"probe.jots",s1::program("irq","wave.return(%z)"));
+    for (const auto* flag : {"--sandbox .","--net-loopback-only","--env-allow FOO","--max-parallel-threads 2",
+                             "--max-io-mb 1","--max-io-ops 1","--max-alloc-mb 1"})
+        reject(build+" "+flag,"apply to --format pe-exe / elf-exe only");
+    for (const auto* flag : {"--emit-c-header probe.h","--emit-rs probe.rs"}) reject(build+" "+flag,"aot.exe_no_ffi_headers");
+
+    const auto entry=dir/"examples/import.jots", helper=dir/"kernels/helper.jots";
+    const std::string imported="@import \"kernels/helper.jots\"\n";
+    const auto caller=phase43::program("V:region_mut<u64,1>","V","V=>rcx",
+        "%r:u64 = call.direct(read_byte, 0)\n  wave.for %k = 0 to 1 step 1 {\n    proof.terminates(steps = 1)\n    proof.affine_bounds(%k < 1)\n    store.scalar(V, %k, %r)\n  }\n  wave.return(%r)",
+        "req proof.align(V, 8)\n  ensures writes(V)");
+    const std::string declarations=R"(@type struct Word {
+  field v:u64 @offset(0)
+  layout size=8 align=8
+}
+@const bytes ByteTable = utf8("X")
+@fn read_byte(i:u64) -> u64 {
+  proof.stack_bound(128)
+  %v:u64 = const.len(ByteTable)
+  wave.return(%v)
+}
+)";
+    const auto module=change(caller,"@axiom",declarations+"@axiom");
+    put(helper,module);
+    put(entry,imported+caller);
+    expect(s2::import_error(entry,"ir.import_not_found"),"4.9B no hosted kernel ancestor search");
+    put(dir/"local.jots",imported+caller);
+    expect(s2::import_error(dir/"local.jots","ir.import_bad_directive"),"4.9B hosted import of standalone kernel refused");
+    put(entry,imported+change(caller,"grant(none)","grant(irq)"));
+    const auto ir=s2::load(entry);
+    expect(ir.count("type")==1 && ir.count("const")==1 && ir.count("fn")==1 && ir.count("wave")==1 &&
+           ir.count("cap.grant")==1 && verify_ir(ir).ok && compile_unit(ir).has_value(),"4.9B import only helper declarations");
+    put(helper,change(module,"const.len(ByteTable)","cap.hal_mmio_read32(753664)"));
+    expect(s2::diagnostic(s2::load(entry),"ir.cap_ungranted"),"4.9B imported helper reverified under caller grants");
+}
+} // namespace phase49b
+
+void review_phase_4_9b(const fs::path& dir,const phase445::Review& expect) {
+    using namespace phase49b;
+    const auto work=dir/"qa49b";
+    for (const auto* file : {core,kernel,"lib/strconv.jots"}) {
+        fs::create_directories((work/file).parent_path());
+        fs::copy_file(phase42::root/file,work/file);
+    }
+    fs::copy_file(dir/s3::compiler,work/s3::compiler);
+    const auto ir=s2::load(work/core);
+    const auto root=to_hex(merkle_root(ir));
+    const auto cert=certify_unit(ir,require(compile_unit(ir)).code);
+    const auto [rc,out]=cli(work,std::string("verify ")+core+" --no-cache");
+    expect(!rc && out.contains("RESULT: VERIFIED") && out.contains(root) && out.contains("zero_alloc=PASS") &&
+           out.contains(std::format("wcet_upper={} / 40000 cycles (PASS)",cert.wcet_upper_cycles)),"4.9B Stage 0 core WCET");
+    const auto [status,line]=s1::child(work/s3::compiler,{core,"--verify","--diag"});
+    const auto pos=line.find(" wcet=");
+    uint64_t cost=0;
+    if (pos!=line.npos) std::from_chars(line.data()+pos+6,line.data()+line.size(),cost);
+    expect(!status && line.starts_with("VERIFIED os_sched_ipc ") && cost && cost<=40000 &&
+           line.ends_with(std::format(" ir_root={} wcet={}/40000 zero_alloc\n",root,cost)),"4.9B Stage 1 core root, WCET and zero_alloc");
+    std::printf("[4.9B] Stage 0 wcet=%llu/40000, Stage 1 %s",static_cast<unsigned long long>(cert.wcet_upper_cycles),line.c_str());
+    const s1::Entry e(s2::load(work/kernel));
+    const auto [code,log]=cli(work,std::string("verify ")+kernel+" --no-cache");
+    expect(!code && log.contains("RESULT: VERIFIED") && log.contains("cap.grant(serial, irq, mmio)") &&
+           log.contains("zero_alloc=PASS") && log.contains(to_hex(e.cert.cert_digest)) && log.contains("JOT-HYBRID/8") &&
+           log.contains("[hybrid]       VERIFIED  tiers 1/2/3") && e.cert.rt.zero_alloc &&
+           e.cert.granted_caps==kFreestandingCapsMask,"4.9B uncached Stage 0 kernel, all three tiers");
+    const std::string cmd=std::string("build ")+kernel+" --format elf-kernel --emit-map --no-cache --json -o ";
+    const auto [first,json]=cli(work,cmd+"jot_os.elf");
+    check(!first && json.contains("\"result\":\"BUILT\"") && json.contains("\"cert_schema\":\"JOT-CERT/6\"") &&
+          json.contains("\"hybrid_schema\":\"JOT-HYBRID/8\""),"4.9B build "+json);
+    const auto image=file25(work/"jot_os.elf");
+    const auto layout=inspect(image,e,json,file25(work/"jot_os.elf.jotmap"));
+    const auto [again,second]=cli(work,cmd+"repeat.elf");
+    const auto digest=s3::digest(image);
+    expect(!again && digest==s3::digest(file25(work/"repeat.elf")) && second.contains("\"result\":\"BUILT\""),
+           "4.9B reproducible kernel image");
+    std::printf("[4.9B] ELF64 SHA-256 %s\n",digest.c_str());
+    boots(work,image,layout,expect);
+    isolation(work,expect);
+}
+
 bool review_checks(const Example& dot, const Example& filter, std::span<const Example> lowerings, const WaveSuite& w,
                    const GemmFixture& gemm, const SiliconPhysicsProfile& profile, const AotFixture& nt, const Phase21& phase21,
                    const Phase22& phase22, const StdlibKernels& phase23, const Phase24& phase24, const s1::Examples& standalone,
@@ -20183,6 +20608,10 @@ bool review_checks(const Example& dot, const Example& filter, std::span<const Ex
     review_phase_4_9a(bootstrap_dir,expect);
     const unsigned failed_49a = failures - failed_before_49a;
     std::printf("[review] Phase 4.9A: %u passed, %u failed\n", checks - before_49a - failed_49a, failed_49a);
+    const unsigned before_49b = checks, failed_before_49b = failures;
+    review_phase_4_9b(bootstrap_dir,expect);
+    const unsigned failed_49b = failures - failed_before_49b;
+    std::printf("[review] Phase 4.9B: %u passed, %u failed\n", checks - before_49b - failed_49b, failed_49b);
     std::printf("[review] total: %u passed, %u failed\n", checks - failures, failures);
     return failures == 0;
 }
@@ -20247,10 +20676,10 @@ int main(int argc, char** argv) {
     if (argc == 3 && std::string_view(argv[1]) == "--suite") {
         const std::string_view n(argv[2]);
         const auto [end, ec] = std::from_chars(n.data(), n.data() + n.size(), selected);
-        if (ec != std::errc{} || end != n.data() + n.size() || selected > 53) selected = 0;
+        if (ec != std::errc{} || end != n.data() + n.size() || selected > 54) selected = 0;
     }
     if (argc != 1 && !review && !selected) {
-        std::fputs("usage: jot_tests [--review | --suite N (1..53)]\n", stderr);
+        std::fputs("usage: jot_tests [--review | --suite N (1..54)]\n", stderr);
         return 2;
     }
     const MxcsrGuard restore;
@@ -20273,7 +20702,7 @@ int main(int argc, char** argv) {
         };
         const Example& filter = filters[0];
         const TempCache bootstrap;
-        if (selected >= 35 && selected < 52 && selected != 42) prepare_selected(bootstrap.path, selected);
+        if ((selected >= 35 && selected < 52 && selected != 42) || selected == 54) prepare_selected(bootstrap.path, selected);
         const auto dot_unit = fixture([&] { return test_unit(dot); });
         const auto filter_units = fixture([&] {
             std::vector<ExecutableUnit> units;
@@ -20294,7 +20723,7 @@ int main(int argc, char** argv) {
         const auto suite = [&](unsigned n, const char* name, auto test) {
             if (selected && selected != n) return;
             test();
-            std::printf("[%u/53] PASS  %s\n", n, name);
+            std::printf("[%u/54] PASS  %s\n", n, name);
         };
         suite(1, "IR codec, Merkle roots, SHA-256 and 4096 guarded decoder inputs", [&] {
             test_codec(dot);
@@ -20482,6 +20911,11 @@ int main(int argc, char** argv) {
         });
         suite(52, "Phase 4.8.5 self-hosted tool IR, JOTB roots and dynamic policy dispatchers", test_phase_4_8_5);
         suite(53, "Phase 4.9A pinned morph contracts, bit-exact kernels, RX swaps and concurrent retirement", test_phase_4_9a);
+        suite(54, "Phase 4.9B freestanding HAL, WCET, native scheduler, IPC and PMM", [&] {
+            phase49b::contracts();
+            phase49b::native_core();
+            if (!review) review_phase_4_9b(bootstrap.path,[](bool ok,const char* label) { check(ok,label); });
+        });
         if (review && !review_checks(dot, filter, filters, wave(), gemm(), profile(), nt(), p(), q(), lib(), caps(), standalone(), table(), bench(), bootstrap.path)) return 1;
         return 0;
     } catch (const std::exception& e) {
