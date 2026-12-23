@@ -2154,7 +2154,7 @@ inline std::expected<ProjectionReport, std::string> project_unit(const UnitIR& i
         auto req = [&](uint32_t bit, std::string text) {
             if (m.granted & bit) m.sandbox.push_back(std::move(text));
         };
-        if (m.granted & kIoCapsMask) {
+        if (m.granted & kIoCapsMask & kHostedCapsMask) {
             m.sandbox.push_back(std::format("host grant: jot run --allow {} (effective caps = granted & allowed; ffi_call_wave_supervised refuses "
                                             "a unit needing a capability the host did not allow)",
                                             replace_all(cap_mask_text(m.granted), ", ", ",")));
@@ -2169,7 +2169,15 @@ inline std::expected<ProjectionReport, std::string> project_unit(const UnitIR& i
         req(kCapRandom, "random: cap.random_bytes fills a buffer from the operating system's CSPRNG (charged to max_io_bytes); no seed is exposed");
         req(kCapTty, "tty: cap.tty_mode / tty_read_key / tty_size on the console of the process; under CapPolicy.capture_stdio a no-op mode, keys "
                      "from CapPolicy.stdin_data and 80 x 24; the saved console mode is restored when the call ends");
-        if (m.granted & kIoCapsMask) {
+        if (m.granted & kFreestandingCapsMask) {  // Phase 4.9B
+            m.sandbox.push_back("freestanding: jot build --format elf-kernel only; __jot_cap_gate reaches the image's own Ring-0 __jot_hal_dispatch "
+                                "(grant bit, buffer bounds, port / MMIO allowlist re-checked on every call); pe-exe, elf-exe and jot run refuse the unit");
+        }
+        req(kCapSerial, "serial: cap.hal_serial_write sends at most 4096 bytes of one region to COM1 (0x3F8)");
+        req(kCapIrq, "irq: PIT ticks (100 Hz), sti ; hlt ; cli idle wait inside the HAL, 8 telemetry words, shutdown (cap.hal_halt)");
+        req(kCapMmio, "mmio: ports 0x3F8..0x3FF, 0x40..0x43, 0x20..0x21, 0xA0..0xA1, 0x70..0x71 and aligned dwords of 0xB8000..0xB8FFF, "
+                      "0xFEC00000..0xFEC00FFF, 0xFEE00000..0xFEE00FFF; everything else is denied and counted");
+        if (m.granted & kIoCapsMask & kHostedCapsMask) {
             m.sandbox.push_back("quota: CapPolicy.max_io_ops (default 1024) / max_io_bytes (default 1 MiB) per supervised call -> cap.quota_exceeded "
                                 "(and QuotaExceeded on the watchdog, if any); every buffer inside one live region argument -> cap.buffer_bounds");
         }
@@ -2394,7 +2402,7 @@ inline std::string render_json(const ProjectionReport& r) {
         const Phase24Meta& m = r.p24;
         auto caps = [](uint32_t mask) {
             std::string s;
-            for (size_t i = 0; i < kCapTokenCount; ++i) {
+            for (size_t i = 0; i < kCapAllTokenCount; ++i) {
                 if ((mask >> i) & 1u) s += (s.empty() ? "" : ", ") + json_str(kCapTokens[i]);
             }
             return "[" + s + "]";

@@ -1,0 +1,784 @@
+@module os_core
+@unit os_sched_ipc
+@cap.grant(none)
+@fn os_sched_init(Sched:region_mut<u64,16>, prios:u64) -> u64 {
+  proof.stack_bound(64)
+  %z:u64 = const.u64(0)
+  %one:u64 = const.u64(1)
+  wave.for %t = 0 to 4 step 1 unroll(1) iter(%p = prios) -> (%pE) {
+    proof.terminates(steps = 4)
+    proof.affine_bounds(%t < 4)
+    %prio:u64 = bit.and(%p, 3)
+    %next:u64 = bit.shr(%p, 4)
+    %pi:u64 = iadd(%t, 4)
+    %ri:u64 = iadd(%t, 8)
+    %ci:u64 = iadd(%t, 12)
+    proof.bounds(%pi < 16)
+    proof.bounds(%ri < 16)
+    proof.bounds(%ci < 16)
+    store.scalar(Sched, %t, %one)
+    store.scalar(Sched, %pi, %prio)
+    store.scalar(Sched, %ri, %z)
+    store.scalar(Sched, %ci, %z)
+    wave.yield(%next)
+  }
+  wave.return(%z)
+}
+@fn os_sched_pick(Sched:region_mut<u64,16>) -> u64 {
+  proof.stack_bound(128)
+  %z:u64 = const.u64(0)
+  %none:u64 = const.u64(18446744073709551615)
+  wave.for %t = 0 to 4 step 1 unroll(1) iter(%best = %z) -> (%bestE) {
+    proof.terminates(steps = 4)
+    proof.affine_bounds(%t < 4)
+    %pi:u64 = iadd(%t, 4)
+    proof.bounds(%pi < 16)
+    %st:u64 = load.scalar<u64>(Sched, %t)
+    %pr0:u64 = load.scalar<u64>(Sched, %pi)
+    %pr1:u64 = bit.and(%pr0, 3)
+    %pr2:u64 = iadd(%pr1, 1)
+    %rdy:bool = cmp.eq(%st, 1)
+    %key:u64 = select.scalar(%rdy, %pr2, 0)
+    %gt:bool = cmp.gt(%key, %best)
+    %b1:u64 = select.scalar(%gt, %key, %best)
+    wave.yield(%b1)
+  }
+  %any:bool = cmp.ne(%bestE, 0)
+  wave.if (%any) -> (%r:u64) {
+    %bp0:u64 = isub(%bestE, 1)
+    %bp:u64 = bit.and(%bp0, 3)
+    %ci:u64 = iadd(%bp, 12)
+    proof.bounds(%ci < 16)
+    %cur:u64 = load.scalar<u64>(Sched, %ci)
+    wave.for %i = 0 to 4 step 1 unroll(1) iter(%pick = %none) -> (%pickE) {
+      proof.terminates(steps = 4)
+      proof.affine_bounds(%i < 4)
+      %u0:u64 = iadd(%cur, %i)
+      %u1:u64 = iadd(%u0, 1)
+      %u:u64 = bit.and(%u1, 3)
+      %ui:u64 = iadd(%u, 4)
+      proof.bounds(%u < 16)
+      proof.bounds(%ui < 16)
+      %us:u64 = load.scalar<u64>(Sched, %u)
+      %up0:u64 = load.scalar<u64>(Sched, %ui)
+      %up:u64 = bit.and(%up0, 3)
+      %c0:bool = cmp.eq(%us, 1)
+      %c1:bool = cmp.eq(%up, %bp)
+      %c2:bool = cmp.eq(%pick, %none)
+      %c3:bool = bit.and(%c0, %c1)
+      %c4:bool = bit.and(%c3, %c2)
+      %pick1:u64 = select.scalar(%c4, %u, %pick)
+      wave.yield(%pick1)
+    }
+    %sel:u64 = bit.and(%pickE, 3)
+    %si:u64 = iadd(%sel, 8)
+    proof.bounds(%si < 16)
+    %runs:u64 = load.scalar<u64>(Sched, %si)
+    %runs1:u64 = iadd(%runs, 1)
+    store.scalar(Sched, %si, %runs1)
+    store.scalar(Sched, %ci, %sel)
+    wave.yield(%sel)
+  }
+  wave.else {
+    wave.yield(%none)
+  }
+  wave.return(%r)
+}
+@fn os_sched_set(Sched:region_mut<u64,16>, task:u64, state:u64) -> u64 {
+  proof.stack_bound(64)
+  %ti:u64 = bit.and(task, 3)
+  proof.bounds(%ti < 16)
+  %old:u64 = load.scalar<u64>(Sched, %ti)
+  %s1:u64 = isub(state, 1)
+  %o1:u64 = isub(%old, 1)
+  %c0:bool = cmp.lt(task, 4)
+  %c1:bool = cmp.lt(%s1, 3)
+  %c2:bool = cmp.lt(%o1, 2)
+  %c3:bool = bit.and(%c0, %c1)
+  %ok:bool = bit.and(%c3, %c2)
+  %new:u64 = select.scalar(%ok, state, %old)
+  store.scalar(Sched, %ti, %new)
+  %r:u64 = select.scalar(%ok, 0, 1)
+  wave.return(%r)
+}
+@fn os_cap_reset(Caps:region_mut<u64,32>) -> u64 {
+  proof.stack_bound(64)
+  %z:u64 = const.u64(0)
+  wave.for %i = 0 to 32 step 1 unroll(1) {
+    proof.terminates(steps = 32)
+    proof.affine_bounds(%i < 32)
+    store.scalar(Caps, %i, %z)
+  }
+  wave.return(%z)
+}
+@fn os_cap_mint(Caps:region_mut<u64,32>, owner:u64, object:u64, rights:u64) -> u64 {
+  proof.stack_bound(128)
+  %z:u64 = const.u64(0)
+  %eight:u64 = const.u64(8)
+  wave.for %s = 0 to 8 step 1 unroll(1) iter(%free = %eight) -> (%freeE) {
+    proof.terminates(steps = 8)
+    proof.affine_bounds(%s < 8)
+    %ri:u64 = iadd(%s, 8)
+    proof.bounds(%ri < 32)
+    %rs:u64 = load.scalar<u64>(Caps, %ri)
+    %c0:bool = cmp.eq(%rs, 0)
+    %c1:bool = cmp.eq(%free, 8)
+    %c2:bool = bit.and(%c0, %c1)
+    %f1:u64 = select.scalar(%c2, %s, %free)
+    wave.yield(%f1)
+  }
+  %r1:u64 = isub(rights, 1)
+  %k0:bool = cmp.lt(%freeE, 8)
+  %k1:bool = cmp.lt(owner, 4)
+  %k2:bool = cmp.lt(%r1, 15)
+  %k3:bool = bit.and(%k0, %k1)
+  %ok:bool = bit.and(%k3, %k2)
+  wave.if (%ok) -> (%tok:u64) {
+    %slot:u64 = bit.and(%freeE, 7)
+    %si:u64 = iadd(%slot, 8)
+    %oi:u64 = iadd(%slot, 16)
+    %wi:u64 = iadd(%slot, 24)
+    proof.bounds(%slot < 32)
+    proof.bounds(%si < 32)
+    proof.bounds(%oi < 32)
+    proof.bounds(%wi < 32)
+    %e0:u64 = load.scalar<u64>(Caps, %slot)
+    %e1:u64 = iadd(%e0, 1)
+    store.scalar(Caps, %slot, %e1)
+    store.scalar(Caps, %si, rights)
+    store.scalar(Caps, %oi, object)
+    store.scalar(Caps, %wi, owner)
+    %t0:u64 = bit.shl(%e1, 3)
+    %t1:u64 = bit.or(%t0, %slot)
+    wave.yield(%t1)
+  }
+  wave.else {
+    wave.yield(%z)
+  }
+  wave.return(%tok)
+}
+@fn os_cap_check(Caps:region<u64,32>, task:u64, token:u64, need:u64) -> u64 {
+  proof.stack_bound(64)
+  %slot:u64 = bit.and(token, 7)
+  %epoch:u64 = bit.shr(token, 3)
+  %si:u64 = iadd(%slot, 8)
+  %oi:u64 = iadd(%slot, 16)
+  %wi:u64 = iadd(%slot, 24)
+  proof.bounds(%slot < 32)
+  proof.bounds(%si < 32)
+  proof.bounds(%oi < 32)
+  proof.bounds(%wi < 32)
+  %e:u64 = load.scalar<u64>(Caps, %slot)
+  %rs:u64 = load.scalar<u64>(Caps, %si)
+  %obj:u64 = load.scalar<u64>(Caps, %oi)
+  %own:u64 = load.scalar<u64>(Caps, %wi)
+  %have:u64 = bit.and(%rs, need)
+  %c0:bool = cmp.eq(%e, %epoch)
+  %c1:bool = cmp.eq(%own, task)
+  %c2:bool = cmp.eq(%have, need)
+  %c3:bool = cmp.ne(%have, 0)
+  %c4:bool = bit.and(%c0, %c1)
+  %c5:bool = bit.and(%c2, %c3)
+  %ok:bool = bit.and(%c4, %c5)
+  %none:u64 = const.u64(18446744073709551615)
+  %r:u64 = select.scalar(%ok, %obj, %none)
+  wave.return(%r)
+}
+@fn os_cap_grant(Caps:region_mut<u64,32>, task:u64, token:u64, to:u64, rights:u64) -> u64 {
+  proof.stack_bound(256)
+  %nil:u64 = const.u64(18446744073709551615)
+  %z:u64 = const.u64(0)
+  %obj:u64 = call.direct(os_cap_check, Caps, task, token, 4)
+  %slot:u64 = bit.and(token, 7)
+  %si:u64 = iadd(%slot, 8)
+  proof.bounds(%si < 32)
+  %held:u64 = load.scalar<u64>(Caps, %si)
+  %held1:u64 = bit.and(%held, 7)
+  %sub:u64 = bit.and(rights, %held1)
+  %c0:bool = cmp.ne(%obj, %nil)
+  %c1:bool = cmp.eq(%sub, rights)
+  %ok:bool = bit.and(%c0, %c1)
+  wave.if (%ok) -> (%tok:u64) {
+    %t:u64 = call.direct(os_cap_mint, Caps, to, %obj, rights)
+    wave.yield(%t)
+  }
+  wave.else {
+    wave.yield(%z)
+  }
+  wave.return(%tok)
+}
+@fn os_cap_revoke(Caps:region_mut<u64,32>, task:u64, token:u64) -> u64 {
+  proof.stack_bound(256)
+  %z:u64 = const.u64(0)
+  %none:u64 = const.u64(18446744073709551615)
+  %obj:u64 = call.direct(os_cap_check, Caps, task, token, 8)
+  %keep:u64 = bit.and(token, 7)
+  %ok:bool = cmp.ne(%obj, %none)
+  wave.if (%ok) -> (%n:u64) {
+    wave.for %s = 0 to 8 step 1 unroll(1) iter(%k = %z) -> (%kE) {
+      proof.terminates(steps = 8)
+      proof.affine_bounds(%s < 8)
+      %si:u64 = iadd(%s, 8)
+      %oi:u64 = iadd(%s, 16)
+      proof.bounds(%si < 32)
+      proof.bounds(%oi < 32)
+      %e:u64 = load.scalar<u64>(Caps, %s)
+      %rs:u64 = load.scalar<u64>(Caps, %si)
+      %o:u64 = load.scalar<u64>(Caps, %oi)
+      %c0:bool = cmp.ne(%rs, 0)
+      %c1:bool = cmp.eq(%o, %obj)
+      %c2:bool = cmp.ne(%s, %keep)
+      %c3:bool = bit.and(%c0, %c1)
+      %hit:bool = bit.and(%c3, %c2)
+      %inc:u64 = select.scalar(%hit, 1, 0)
+      %e1:u64 = iadd(%e, %inc)
+      %rs1:u64 = select.scalar(%hit, 0, %rs)
+      store.scalar(Caps, %s, %e1)
+      store.scalar(Caps, %si, %rs1)
+      %k1:u64 = iadd(%k, %inc)
+      wave.yield(%k1)
+    }
+    wave.yield(%kE)
+  }
+  wave.else {
+    wave.yield(%none)
+  }
+  wave.return(%n)
+}
+@fn os_pmm_init(Pmm:region_mut<u64,4>) -> u64 {
+  proof.stack_bound(64)
+  %z:u64 = const.u64(0)
+  store.scalar(Pmm, 0, %z)
+  store.scalar(Pmm, 1, %z)
+  store.scalar(Pmm, 2, %z)
+  store.scalar(Pmm, 3, %z)
+  wave.return(%z)
+}
+@fn os_pmm_owned(Pmm:region<u64,4>, frame:u64) -> u64 {
+  proof.stack_bound(64)
+  %map:u64 = load.scalar<u64>(Pmm, 0)
+  %f:u64 = bit.and(frame, 63)
+  %m:u64 = bit.shr(%map, %f)
+  %b:u64 = bit.and(%m, 1)
+  %in:bool = cmp.lt(frame, 64)
+  %r:u64 = select.scalar(%in, %b, 0)
+  wave.return(%r)
+}
+@fn os_pmm_alloc(Pmm:region_mut<u64,4>) -> u64 {
+  proof.stack_bound(64)
+  %none:u64 = const.u64(18446744073709551615)
+  %one:u64 = const.u64(1)
+  %map:u64 = load.scalar<u64>(Pmm, 0)
+  %avail:u64 = bit.xor(%map, %none)
+  %some:bool = cmp.ne(%avail, 0)
+  wave.if (%some) -> (%r:u64) {
+    %f0:u64 = bit.ctz(%avail)
+    %f:u64 = bit.and(%f0, 63)
+    %bit:u64 = bit.shl(%one, %f)
+    %map1:u64 = bit.or(%map, %bit)
+    %n:u64 = load.scalar<u64>(Pmm, 1)
+    %n1:u64 = iadd(%n, 1)
+    store.scalar(Pmm, 0, %map1)
+    store.scalar(Pmm, 1, %n1)
+    wave.yield(%f)
+  }
+  wave.else {
+    %x:u64 = load.scalar<u64>(Pmm, 2)
+    %x1:u64 = iadd(%x, 1)
+    store.scalar(Pmm, 2, %x1)
+    wave.yield(%none)
+  }
+  wave.return(%r)
+}
+@fn os_pmm_free(Pmm:region_mut<u64,4>, frame:u64) -> u64 {
+  proof.stack_bound(128)
+  %z:u64 = const.u64(0)
+  %one:u64 = const.u64(1)
+  %own:u64 = call.direct(os_pmm_owned, Pmm, frame)
+  %ok:bool = cmp.eq(%own, 1)
+  wave.if (%ok) -> (%r:u64) {
+    %f:u64 = bit.and(frame, 63)
+    %bit:u64 = bit.shl(%one, %f)
+    %map:u64 = load.scalar<u64>(Pmm, 0)
+    %map1:u64 = bit.xor(%map, %bit)
+    %n:u64 = load.scalar<u64>(Pmm, 1)
+    %n1:u64 = isub(%n, 1)
+    store.scalar(Pmm, 0, %map1)
+    store.scalar(Pmm, 1, %n1)
+    wave.yield(%z)
+  }
+  wave.else {
+    %x:u64 = load.scalar<u64>(Pmm, 3)
+    %x1:u64 = iadd(%x, 1)
+    store.scalar(Pmm, 3, %x1)
+    wave.yield(%one)
+  }
+  wave.return(%r)
+}
+@fn os_ipc_init(Ipc:region_mut<u64,16>) -> u64 {
+  proof.stack_bound(64)
+  %z:u64 = const.u64(0)
+  wave.for %i = 0 to 16 step 1 unroll(1) {
+    proof.terminates(steps = 16)
+    proof.affine_bounds(%i < 16)
+    store.scalar(Ipc, %i, %z)
+  }
+  wave.return(%z)
+}
+@fn os_ipc_count(Ipc:region_mut<u64,16>, what:u64) -> u64 {
+  proof.stack_bound(64)
+  %w0:u64 = bit.and(what, 3)
+  %w:u64 = iadd(%w0, 4)
+  proof.bounds(%w < 16)
+  %n:u64 = load.scalar<u64>(Ipc, %w)
+  %n1:u64 = iadd(%n, 1)
+  store.scalar(Ipc, %w, %n1)
+  wave.return(%n1)
+}
+@fn os_ipc_send(Caps:region<u64,32>, Ipc:region_mut<u64,16>, Pmm:region<u64,4>, task:u64, token:u64, frame:u64, len:u64) -> u64 {
+  proof.stack_bound(256)
+  %ep:u64 = call.direct(os_cap_check, Caps, task, token, 1)
+  %auth:bool = cmp.lt(%ep, 2)
+  wave.if (%auth) -> (%r:u64) {
+    %own:u64 = call.direct(os_pmm_owned, Pmm, frame)
+    %l1:u64 = isub(len, 1)
+    %m0:bool = cmp.eq(%own, 1)
+    %m1:bool = cmp.lt(%l1, 4096)
+    %msg:bool = bit.and(%m0, %m1)
+    %e:u64 = bit.and(%ep, 1)
+    %ti:u64 = iadd(%e, 2)
+    proof.bounds(%e < 16)
+    proof.bounds(%ti < 16)
+    %head:u64 = load.scalar<u64>(Ipc, %e)
+    %tail:u64 = load.scalar<u64>(Ipc, %ti)
+    %used:u64 = isub(%head, %tail)
+    %room:bool = cmp.lt(%used, 4)
+    %full0:u64 = select.scalar(%room, 0, 2)
+    %rc:u64 = select.scalar(%msg, %full0, 3)
+    %go:bool = cmp.eq(%rc, 0)
+    wave.if (%go) {
+      %q0:u64 = bit.and(%head, 3)
+      %q1:u64 = bit.shl(%e, 2)
+      %q2:u64 = iadd(%q0, %q1)
+      %q:u64 = iadd(%q2, 8)
+      proof.bounds(%q < 16)
+      %d0:u64 = iadd(task, 1)
+      %d1:u64 = bit.shl(%d0, 32)
+      %d2:u64 = bit.shl(len, 8)
+      %d3:u64 = bit.or(%d1, %d2)
+      %d:u64 = bit.or(%d3, frame)
+      store.scalar(Ipc, %q, %d)
+      %head1:u64 = iadd(%head, 1)
+      store.scalar(Ipc, %e, %head1)
+    }
+    wave.else {
+      %c1:u64 = isub(%rc, 1)
+      %n1:u64 = call.direct(os_ipc_count, Ipc, %c1)
+    }
+    wave.yield(%rc)
+  }
+  wave.else {
+    %one:u64 = const.u64(1)
+    %n2:u64 = call.direct(os_ipc_count, Ipc, 0)
+    wave.yield(%one)
+  }
+  wave.return(%r)
+}
+@fn os_ipc_recv(Caps:region<u64,32>, Ipc:region_mut<u64,16>, task:u64, token:u64) -> u64 {
+  proof.stack_bound(256)
+  %ep:u64 = call.direct(os_cap_check, Caps, task, token, 2)
+  %auth:bool = cmp.lt(%ep, 2)
+  wave.if (%auth) -> (%r:u64) {
+    %e:u64 = bit.and(%ep, 1)
+    %ti:u64 = iadd(%e, 2)
+    proof.bounds(%e < 16)
+    proof.bounds(%ti < 16)
+    %head:u64 = load.scalar<u64>(Ipc, %e)
+    %tail:u64 = load.scalar<u64>(Ipc, %ti)
+    %some:bool = cmp.ne(%head, %tail)
+    wave.if (%some) -> (%d:u64) {
+      %q0:u64 = bit.and(%tail, 3)
+      %q1:u64 = bit.shl(%e, 2)
+      %q2:u64 = iadd(%q0, %q1)
+      %q:u64 = iadd(%q2, 8)
+      proof.bounds(%q < 16)
+      %d0:u64 = load.scalar<u64>(Ipc, %q)
+      %tail1:u64 = iadd(%tail, 1)
+      store.scalar(Ipc, %ti, %tail1)
+      %n1:u64 = call.direct(os_ipc_count, Ipc, 3)
+      wave.yield(%d0)
+    }
+    wave.else {
+      %z:u64 = const.u64(0)
+      wave.yield(%z)
+    }
+    wave.yield(%d)
+  }
+  wave.else {
+    %none:u64 = const.u64(18446744073709551615)
+    %n2:u64 = call.direct(os_ipc_count, Ipc, 0)
+    wave.yield(%none)
+  }
+  wave.return(%r)
+}
+@fn os_flag(Run:region_mut<u64,16>, ok:bool, flag:u64) -> u64 {
+  proof.stack_bound(64)
+  %m:u64 = load.scalar<u64>(Run, 10)
+  %b:u64 = select.scalar(ok, flag, 0)
+  %m1:u64 = bit.or(%m, %b)
+  store.scalar(Run, 10, %m1)
+  wave.return(%m1)
+}
+@fn os_frame_sum(Frames:region<u64,32768>, frame:u64) -> u64 {
+  proof.stack_bound(64)
+  %z:u64 = const.u64(0)
+  %f:u64 = bit.and(frame, 63)
+  %base:u64 = bit.shl(%f, 9)
+  wave.for %i = 0 to 8 step 1 unroll(1) iter(%s = %z) -> (%sE) {
+    proof.terminates(steps = 8)
+    proof.affine_bounds(%i < 8)
+    %ix:u64 = iadd(%base, %i)
+    proof.bounds(%ix < 32768)
+    %v:u64 = load.scalar<u64>(Frames, %ix)
+    %s1:u64 = iadd(%s, %v)
+    wave.yield(%s1)
+  }
+  wave.return(%sE)
+}
+@fn os_frame_fill(Frames:region_mut<u64,32768>, frame:u64, seed:u64) -> u64 {
+  proof.stack_bound(64)
+  %f:u64 = bit.and(frame, 63)
+  %base:u64 = bit.shl(%f, 9)
+  wave.for %i = 0 to 8 step 1 unroll(1) iter(%v = seed) -> (%vE) {
+    proof.terminates(steps = 8)
+    proof.affine_bounds(%i < 8)
+    %ix:u64 = iadd(%base, %i)
+    proof.bounds(%ix < 32768)
+    store.scalar(Frames, %ix, %v)
+    %v1:u64 = iadd(%v, 7)
+    wave.yield(%v1)
+  }
+  wave.return(%vE)
+}
+@fn os_task_client(Sched:region_mut<u64,16>, Caps:region_mut<u64,32>, Ipc:region_mut<u64,16>, Pmm:region_mut<u64,4>, Frames:region_mut<u64,32768>, Run:region_mut<u64,16>) -> u64 {
+  proof.stack_bound(1024)
+  %z:u64 = const.u64(0)
+  %one:u64 = const.u64(1)
+  %pc:u64 = load.scalar<u64>(Run, 1)
+  %first:bool = cmp.eq(%pc, 0)
+  wave.if (%first) {
+    %f:u64 = call.direct(os_pmm_alloc, Pmm)
+    %e:u64 = call.direct(os_frame_fill, Frames, %f, 100)
+    %tok:u64 = load.scalar<u64>(Run, 6)
+    %rc:u64 = call.direct(os_ipc_send, Caps, Ipc, Pmm, 1, %tok, %f, 64)
+    %ok:bool = cmp.eq(%rc, 0)
+    %m:u64 = call.direct(os_flag, Run, %ok, 1)
+    store.scalar(Run, 11, %f)
+    store.scalar(Run, 1, %one)
+    %w:u64 = call.direct(os_sched_set, Sched, 2, 1)
+    %b:u64 = call.direct(os_sched_set, Sched, 1, 2)
+  }
+  wave.else {
+    %tok2:u64 = load.scalar<u64>(Run, 5)
+    %d:u64 = call.direct(os_ipc_recv, Caps, Ipc, 1, %tok2)
+    %f0:u64 = load.scalar<u64>(Run, 11)
+    %f1:u64 = bit.and(%d, 255)
+    %same:bool = cmp.eq(%f0, %f1)
+    %from:u64 = bit.shr(%d, 32)
+    %srv:bool = cmp.eq(%from, 3)
+    %f2:u64 = bit.and(%f1, 63)
+    %ix0:u64 = bit.shl(%f2, 9)
+    %ix:u64 = iadd(%ix0, 8)
+    proof.bounds(%ix < 32768)
+    %v:u64 = load.scalar<u64>(Frames, %ix)
+    %val:bool = cmp.eq(%v, 996)
+    %g0:bool = bit.and(%same, %srv)
+    %g1:bool = bit.and(%g0, %val)
+    %m2:u64 = call.direct(os_flag, Run, %g1, 2)
+    store.scalar(Run, 12, %v)
+    %fr:u64 = call.direct(os_pmm_free, Pmm, %f1)
+    %w3:u64 = call.direct(os_sched_set, Sched, 3, 1)
+    %dn:u64 = call.direct(os_sched_set, Sched, 1, 3)
+  }
+  wave.return(%z)
+}
+@fn os_task_server(Sched:region_mut<u64,16>, Caps:region_mut<u64,32>, Ipc:region_mut<u64,16>, Pmm:region_mut<u64,4>, Frames:region_mut<u64,32768>, Run:region_mut<u64,16>) -> u64 {
+  proof.stack_bound(1024)
+  %z:u64 = const.u64(0)
+  %one:u64 = const.u64(1)
+  %root:u64 = load.scalar<u64>(Run, 4)
+  %d:u64 = call.direct(os_ipc_recv, Caps, Ipc, 2, %root)
+  %f:u64 = bit.and(%d, 255)
+  %s:u64 = call.direct(os_frame_sum, Frames, %f)
+  %pc:u64 = load.scalar<u64>(Run, 2)
+  %first:bool = cmp.eq(%pc, 0)
+  wave.if (%first) {
+    %fm:u64 = bit.and(%f, 63)
+    %ix0:u64 = bit.shl(%fm, 9)
+    %ix:u64 = iadd(%ix0, 8)
+    proof.bounds(%ix < 32768)
+    store.scalar(Frames, %ix, %s)
+    %hi:u64 = bit.shr(%d, 8)
+    %cli:bool = cmp.eq(%hi, 33554496)
+    %m:u64 = call.direct(os_flag, Run, %cli, 4)
+    %tok:u64 = load.scalar<u64>(Run, 7)
+    %rc:u64 = call.direct(os_ipc_send, Caps, Ipc, Pmm, 2, %tok, %f, 72)
+    store.scalar(Run, 2, %one)
+    %w:u64 = call.direct(os_sched_set, Sched, 1, 1)
+    %b:u64 = call.direct(os_sched_set, Sched, 2, 2)
+  }
+  wave.else {
+    %fr:u64 = call.direct(os_pmm_free, Pmm, %f)
+    %n:u64 = call.direct(os_cap_revoke, Caps, 2, %root)
+    %two:bool = cmp.eq(%n, 2)
+    %m2:u64 = call.direct(os_flag, Run, %two, 8)
+    %dn:u64 = call.direct(os_sched_set, Sched, 2, 3)
+  }
+  wave.return(%z)
+}
+@fn os_task_guest(Sched:region_mut<u64,16>, Caps:region_mut<u64,32>, Ipc:region_mut<u64,16>, Pmm:region_mut<u64,4>, Run:region_mut<u64,16>) -> u64 {
+  proof.stack_bound(1024)
+  %nil:u64 = const.u64(18446744073709551615)
+  %z:u64 = const.u64(0)
+  %one:u64 = const.u64(1)
+  %mine:u64 = load.scalar<u64>(Run, 8)
+  %pc:u64 = load.scalar<u64>(Run, 0)
+  %first:bool = cmp.eq(%pc, 0)
+  wave.if (%first) {
+    %f:u64 = call.direct(os_pmm_alloc, Pmm)
+    %fake:u64 = iadd(%mine, 8)
+    %r1:u64 = call.direct(os_ipc_send, Caps, Ipc, Pmm, 0, %fake, %f, 64)
+    %c1:bool = cmp.eq(%r1, 1)
+    %m1:u64 = call.direct(os_flag, Run, %c1, 16)
+    %theirs:u64 = load.scalar<u64>(Run, 6)
+    %r2:u64 = call.direct(os_ipc_send, Caps, Ipc, Pmm, 0, %theirs, %f, 64)
+    %c2:bool = cmp.eq(%r2, 1)
+    %m2:u64 = call.direct(os_flag, Run, %c2, 32)
+    %r3:u64 = call.direct(os_ipc_recv, Caps, Ipc, 0, %mine)
+    %c3:bool = cmp.eq(%r3, %nil)
+    %m3:u64 = call.direct(os_flag, Run, %c3, 64)
+    %r4:u64 = call.direct(os_ipc_send, Caps, Ipc, Pmm, 0, %mine, %f, 64)
+    %c4:bool = cmp.eq(%r4, 0)
+    %m4:u64 = call.direct(os_flag, Run, %c4, 128)
+    store.scalar(Run, 0, %one)
+    %w:u64 = call.direct(os_sched_set, Sched, 2, 1)
+  }
+  wave.else {
+    %r5:u64 = call.direct(os_ipc_send, Caps, Ipc, Pmm, 0, %mine, 0, 64)
+    %c5:bool = cmp.eq(%r5, 1)
+    %m5:u64 = call.direct(os_flag, Run, %c5, 256)
+    %dn:u64 = call.direct(os_sched_set, Sched, 0, 3)
+  }
+  wave.return(%z)
+}
+@fn os_task_driver(Sched:region_mut<u64,16>, Run:region_mut<u64,16>) -> u64 {
+  proof.stack_bound(128)
+  %one:u64 = const.u64(1)
+  %pc:u64 = load.scalar<u64>(Run, 3)
+  %first:bool = cmp.eq(%pc, 0)
+  %st:u64 = select.scalar(%first, 2, 3)
+  store.scalar(Run, 3, %one)
+  %r:u64 = call.direct(os_sched_set, Sched, 3, %st)
+  wave.return(%r)
+}
+@fn os_check_pmm(Pmm:region_mut<u64,4>) -> u64 {
+  proof.stack_bound(512)
+  %nil:u64 = const.u64(18446744073709551615)
+  %z:u64 = const.u64(0)
+  %i0:u64 = call.direct(os_pmm_init, Pmm)
+  wave.for %i = 0 to 64 step 1 unroll(1) iter(%bad = %z) -> (%badE) {
+    proof.terminates(steps = 64)
+    proof.affine_bounds(%i < 64)
+    %f:u64 = call.direct(os_pmm_alloc, Pmm)
+    %x:u64 = bit.xor(%f, %i)
+    %bad1:u64 = bit.or(%bad, %x)
+    wave.yield(%bad1)
+  }
+  %c0:bool = cmp.eq(%badE, 0)
+  %b0:u64 = select.scalar(%c0, 1, 0)
+  %over:u64 = call.direct(os_pmm_alloc, Pmm)
+  %c1:bool = cmp.eq(%over, %nil)
+  %b1:u64 = select.scalar(%c1, 2, 0)
+  %fr1:u64 = call.direct(os_pmm_free, Pmm, 17)
+  %c2:bool = cmp.eq(%fr1, 0)
+  %b2:u64 = select.scalar(%c2, 4, 0)
+  %fr2:u64 = call.direct(os_pmm_free, Pmm, 17)
+  %c3:bool = cmp.eq(%fr2, 1)
+  %b3:u64 = select.scalar(%c3, 8, 0)
+  %fr3:u64 = call.direct(os_pmm_free, Pmm, 64)
+  %c4:bool = cmp.eq(%fr3, 1)
+  %b4:u64 = select.scalar(%c4, 16, 0)
+  %again:u64 = call.direct(os_pmm_alloc, Pmm)
+  %c5:bool = cmp.eq(%again, 17)
+  %b5:u64 = select.scalar(%c5, 32, 0)
+  %n:u64 = load.scalar<u64>(Pmm, 1)
+  %c6:bool = cmp.eq(%n, 64)
+  %b6:u64 = select.scalar(%c6, 64, 0)
+  %o0:u64 = bit.or(%b0, %b1)
+  %o1:u64 = bit.or(%b2, %b3)
+  %o2:u64 = bit.or(%b4, %b5)
+  %o3:u64 = bit.or(%o0, %o1)
+  %o4:u64 = bit.or(%o2, %b6)
+  %o:u64 = bit.or(%o3, %o4)
+  wave.return(%o)
+}
+@fn os_check_sched(Sched:region_mut<u64,16>) -> u64 {
+  proof.stack_bound(512)
+  %three:u64 = const.u64(3)
+  %i0:u64 = call.direct(os_sched_init, Sched, 12833)
+  wave.for %i = 0 to 7 step 1 unroll(1) iter(%tr = %i0) -> (%trE) {
+    proof.terminates(steps = 7)
+    proof.affine_bounds(%i < 7)
+    %t:u64 = call.direct(os_sched_pick, Sched)
+    %tr0:u64 = bit.shl(%tr, 4)
+    %tl:u64 = bit.and(%t, 15)
+    %tr1:u64 = bit.or(%tr0, %tl)
+    %e0:bool = cmp.eq(%i, 0)
+    %e4:bool = cmp.eq(%i, 4)
+    %e5:bool = cmp.eq(%i, 5)
+    wave.if (%e0) {
+      %s0:u64 = call.direct(os_sched_set, Sched, 3, 2)
+    }
+    wave.if (%e4) {
+      %s1:u64 = call.direct(os_sched_set, Sched, 1, 2)
+      %s2:u64 = call.direct(os_sched_set, Sched, 2, 2)
+    }
+    wave.if (%e5) {
+      %s3:u64 = call.direct(os_sched_set, Sched, 3, 1)
+    }
+    wave.yield(%tr1)
+  }
+  wave.return(%trE)
+}
+@fn os_check_ipc(Sched:region_mut<u64,16>, Caps:region_mut<u64,32>, Ipc:region_mut<u64,16>, Pmm:region_mut<u64,4>, Frames:region_mut<u64,32768>, Run:region_mut<u64,16>) -> u64 {
+  proof.stack_bound(2048)
+  %nil:u64 = const.u64(18446744073709551615)
+  %z:u64 = const.u64(0)
+  wave.for %k = 0 to 16 step 1 unroll(1) {
+    proof.terminates(steps = 16)
+    proof.affine_bounds(%k < 16)
+    store.scalar(Run, %k, %z)
+  }
+  %i0:u64 = call.direct(os_sched_init, Sched, 12833)
+  %i1:u64 = call.direct(os_cap_reset, Caps)
+  %i2:u64 = call.direct(os_ipc_init, Ipc)
+  %i3:u64 = call.direct(os_pmm_init, Pmm)
+  %req:u64 = call.direct(os_cap_mint, Caps, 2, 0, 15)
+  %rep:u64 = call.direct(os_cap_mint, Caps, 1, 1, 15)
+  %csend:u64 = call.direct(os_cap_grant, Caps, 2, %req, 1, 1)
+  %ssend:u64 = call.direct(os_cap_grant, Caps, 1, %rep, 2, 1)
+  store.scalar(Run, 4, %req)
+  store.scalar(Run, 5, %rep)
+  store.scalar(Run, 6, %csend)
+  store.scalar(Run, 7, %ssend)
+  %gsend:u64 = call.direct(os_cap_grant, Caps, 2, %req, 0, 1)
+  store.scalar(Run, 8, %gsend)
+  %e1:u64 = call.direct(os_cap_grant, Caps, 1, %csend, 0, 1)
+  %e2:u64 = call.direct(os_cap_grant, Caps, 2, %req, 1, 9)
+  %e3:u64 = bit.or(%e1, %e2)
+  %esc:bool = cmp.eq(%e3, 0)
+  %me:u64 = call.direct(os_flag, Run, %esc, 4096)
+  wave.for %i = 0 to 8 step 1 unroll(1) iter(%tr = %z) -> (%trE) {
+    proof.terminates(steps = 8)
+    proof.affine_bounds(%i < 8)
+    %t:u64 = call.direct(os_sched_pick, Sched)
+    %tr0:u64 = bit.shl(%tr, 4)
+    %tl:u64 = bit.and(%t, 15)
+    %tr1:u64 = bit.or(%tr0, %tl)
+    %t0:bool = cmp.eq(%t, 0)
+    %t1:bool = cmp.eq(%t, 1)
+    %t2:bool = cmp.eq(%t, 2)
+    %t3:bool = cmp.eq(%t, 3)
+    wave.if (%t0) {
+      %r0:u64 = call.direct(os_task_guest, Sched, Caps, Ipc, Pmm, Run)
+    }
+    wave.if (%t1) {
+      %r1:u64 = call.direct(os_task_client, Sched, Caps, Ipc, Pmm, Frames, Run)
+    }
+    wave.if (%t2) {
+      %r2:u64 = call.direct(os_task_server, Sched, Caps, Ipc, Pmm, Frames, Run)
+    }
+    wave.if (%t3) {
+      %r3:u64 = call.direct(os_task_driver, Sched, Run)
+    }
+    wave.yield(%tr1)
+  }
+  store.scalar(Run, 9, %trE)
+  %kt:bool = cmp.eq(%trE, 824258592)
+  %mt:u64 = call.direct(os_flag, Run, %kt, 512)
+  %den:u64 = load.scalar<u64>(Ipc, 4)
+  %kd:bool = cmp.eq(%den, 4)
+  %md:u64 = call.direct(os_flag, Run, %kd, 1024)
+  %left:u64 = load.scalar<u64>(Pmm, 1)
+  %kl:bool = cmp.eq(%left, 0)
+  %ml:u64 = call.direct(os_flag, Run, %kl, 2048)
+  %idle:u64 = call.direct(os_sched_pick, Sched)
+  %ki:bool = cmp.eq(%idle, %nil)
+  %all:u64 = call.direct(os_flag, Run, %ki, 8192)
+  wave.return(%all)
+}
+@axiom spec(Sched:region_mut<u64,16>, Caps:region_mut<u64,32>, Ipc:region_mut<u64,16>, Pmm:region_mut<u64,4>, Frames:region_mut<u64,32768>, Run:region_mut<u64,16>) -> u64 {
+  fp.mode(strict_ieee, ftz_daz=off)
+  axiom.grounding(dim: (Sched, Caps, Ipc, Pmm, Frames) -> Run, oracle: spec(Sched,Caps,Ipc,Pmm,Frames,Run) == 0)
+  req region.disjoint_all(Sched, Caps, Ipc, Pmm, Frames, Run)
+  req proof.align(Sched, 8)
+  req proof.align(Caps, 8)
+  req proof.align(Ipc, 8)
+  req proof.align(Pmm, 8)
+  req proof.align(Frames, 8)
+  req proof.align(Run, 8)
+  req proof.borrow(Sched, exclusive)
+  req proof.borrow(Caps, exclusive)
+  req proof.borrow(Ipc, exclusive)
+  req proof.borrow(Pmm, exclusive)
+  req proof.borrow(Frames, exclusive)
+  req proof.borrow(Run, exclusive)
+  req proof.zero_alloc()
+  req proof.wcet_cycles(40000)
+  ensures os_sched: 4 tasks (Sched[t] = 1 READY | 2 BLOCKED | 3 DONE (final), Sched[4+t] = priority 0..3, 3 first, Sched[8+t] = runs); os_sched_pick == the READY task of the highest priority, round robin inside a priority (one cursor each, Sched[12+p]), 2^64 - 1 when none is READY
+  ensures os_cap: 8 capabilities (Caps[s] = epoch, Caps[8+s] = rights 1 SEND | 2 RECV | 4 GRANT | 8 REVOKE, Caps[16+s] = object, Caps[24+s] = owning task); a token is epoch * 8 + s and carries no authority: every use needs the owner, the live epoch and the right in the table; a grant never adds a right and never passes REVOKE on; os_cap_revoke kills every other capability of the object
+  ensures os_ipc: 2 endpoints (= objects 0, 1) of 4 descriptors (sender + 1) << 32 | len << 8 | frame; the payload never moves, the frame number does; Ipc[4] == refused (forged, stolen, revoked, missing right), Ipc[5] == full, Ipc[6] == bad message, Ipc[7] == delivered
+  ensures os_pmm: 64 frames of 4 KiB (Frames), Pmm[0] = bitmap, Pmm[1] = allocated, Pmm[2] == refused allocations, Pmm[3] == refused frees (free frame, out of range)
+  ensures result == 0 iff every self check of the PMM (7), the scheduler trace and the IPC run (14, Run[10]) passed
+  ensures writes(Sched, Caps, Ipc, Pmm, Frames, Run)
+}
+@topology topo(Sched, Caps, Ipc, Pmm, Frames, Run) {
+  tier.residency(Sched, l1_hot)
+  tier.residency(Caps, l1_hot)
+  tier.residency(Ipc, l1_hot)
+  tier.residency(Pmm, l1_hot)
+  tier.residency(Frames, l2_stream)
+  tier.residency(Run, l1_hot)
+  layout.synthesize(Sched, contiguous<align=8>)
+  layout.synthesize(Caps, contiguous<align=8>)
+  layout.synthesize(Ipc, contiguous<align=8>)
+  layout.synthesize(Pmm, contiguous<align=8>)
+  layout.synthesize(Frames, contiguous<align=8>)
+  layout.synthesize(Run, contiguous<align=8>)
+  core.pin(pcore, efficiency_class > 0)
+}
+@wave pipe<W=1>(Sched, Caps, Ipc, Pmm, Frames, Run) verifies_algebraic(spec) {
+  %z:u64 = const.u64(0)
+  wave.for %k = 0 to 16 step 1 unroll(1) {
+    proof.terminates(steps = 16)
+    proof.affine_bounds(%k < 16)
+    store.scalar(Run, %k, %z)
+  }
+  %pmm:u64 = call.direct(os_check_pmm, Pmm)
+  %tr:u64 = call.direct(os_check_sched, Sched)
+  %ipc:u64 = call.direct(os_check_ipc, Sched, Caps, Ipc, Pmm, Frames, Run)
+  %d0:u64 = bit.xor(%pmm, 127)
+  %d1:u64 = bit.xor(%tr, 51515907)
+  %d2:u64 = bit.xor(%ipc, 16383)
+  %d3:u64 = bit.or(%d0, %d1)
+  %d:u64 = bit.or(%d3, %d2)
+  wave.return(%d)
+}
+@silicon[x86_64.avx2_golden_cove] lowers(pipe<W=1>) verifies_hybrid(spec) {
+  abi.reg_graph in(Sched=>rcx, Caps=>rdx, Ipc=>r8, ctx=>r9) out(result=>rax) clobber(rax, rcx, rdx, r8, r9, r10, r11, ymm0..ymm5) save(rbx, rsi, rdi, r12, r13, r14, r15, ymm6..ymm15) preserve(win64_nonvolatile)
+  abi.spill_frame(auto, max_scratch=1024)
+  abi.call_graph(max_depth=8, max_stack_bytes=8192, acyclic=true)
+  code.dsb_align(64)
+  uop.lower(wave_ssa)
+  proof.hazard_free(no_syscall, no_rowhammer, no_evex, no_indirect_branch, vzeroupper_before_ret, wx_cfi)
+}

@@ -136,7 +136,7 @@ static_assert(kCapStdio == 1u && kCapFsRead == 2u && kCapFsWrite == 4u && kCapCl
 static_assert(kCapEnv == 64u && kCapAlloc == 128u && kCapNet == 256u && kCapParallel == 512u && kCapFfi == 1024u &&
                   kIoCapsMask == (kKnownCapsMask & ~uint32_t(kCapWatchdog)),
               "PHASE_4_4_SPEC section 1 capability bit assignment");
-static_assert(kCapRandom == 2048u && kCapTty == 4096u && kKnownCapsMask == 8191u, "PHASE_4_7_SPEC section A1 capability bit assignment");
+static_assert(kCapRandom == 2048u && kCapTty == 4096u && kHostedCapsMask == 8191u, "PHASE_4_7_SPEC section A1 capability bit assignment");
 static_assert(kOpStdioWrite == 1 && kOpStdioRead == 2 && kOpFsRead == 3 && kOpFsWrite == 4 && kOpClockNs == 5 && kOpArgsCopy == 6 &&
                   kOpArgsCount == 7 && kOpFsWriteExec == 8,
               "PHASE_2_4_SPEC / PHASE_S2_SPEC capability operation ids");
@@ -787,7 +787,7 @@ inline uint64_t dispatch_live(uint32_t op_id, abi::KernelCtx* ctx, uint64_t call
     const CapPolicy& P = *c.policy;
     // ---- 2. permission -------------------------------------------------------------------------
     const uint32_t need = required_cap_bit(op_id);
-    if (op_id < kCapOpMin || op_id > kCapOpLast || need == kCapNone || (need & c.effective_caps) == 0) {
+    if (op_id < kCapOpMin || op_id > kCapOpHostedLast || need == kCapNone || (need & c.effective_caps) == 0) {
         return fail(c, "cap.permission_denied");
     }
     // ---- 3. operation quota --------------------------------------------------------------------

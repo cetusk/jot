@@ -1103,6 +1103,17 @@ std::string artifact_header_check(std::span<const uint8_t> b, aot::Format fmt, a
             }
             return "";
         }
+        case aot::Format::ElfKernel: {  // Phase 4.9B: a static bare-metal image (no benchmark loads one)
+            if (b.size() < 64 || b[0] != 0x7F || b[1] != 'E' || b[2] != 'L' || b[3] != 'F' || b[4] != 2 || b[5] != 1) return "not a little-endian ELF64 file";
+            if (u16(16) != 2 || u16(18) != 62) return "not ET_EXEC for EM_X86_64";
+            for (size_t i = 0; i < u16(56); ++i) {
+                const size_t ph = u32(32) + i * u16(54);
+                const uint32_t type = u32(ph), flags = u32(ph + 4);
+                if (type == 2 || type == 3) return "a dynamic segment in a bare-metal image";
+                if (type == 1 && (flags & 3) == 3) return "a writable and executable PT_LOAD";
+            }
+            return "";
+        }
     }
     return "unknown format";
 }

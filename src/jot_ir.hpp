@@ -748,6 +748,24 @@ struct ImportLoader {
     std::vector<std::filesystem::path> seen;    // canonical imported files (each spliced at most once)
     std::vector<Directive> spliced;             // their directives, DFS post-order
     size_t local_files = 0;                     // distinct files imported by a path outside "lib/"
+    // Phase 4.9B: the entry unit holds a freestanding capability (it can only become an elf-kernel image). Such a unit may
+    // @import "kernels/<file>.jots": the path resolves like "lib/", and a standalone kernel unit found there contributes its
+    // @import / @const / @type / @fn directives only -- its own entry (@module .. @silicon) stays behind, and every spliced
+    // directive is verified again as part of the importing unit. Every other unit keeps the Phase S2 rules unchanged.
+    bool freestanding = false;
+
+    static bool grants_freestanding(const UnitIR& ir) {
+        for (const Directive& d : ir.directives) {
+            if (d.name != "cap.grant") continue;
+            for (const std::string_view t : {"serial", "irq", "mmio"}) {
+                for (size_t at = d.header.find(t); at != std::string::npos; at = d.header.find(t, at + 1)) {
+                    const auto word = [](char c) { return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_'; };
+                    if ((at == 0 || !word(d.header[at - 1])) && (at + t.size() == d.header.size() || !word(d.header[at + t.size()]))) return true;
+                }
+            }
+        }
+        return false;
+    }
 
     static std::string show(const std::filesystem::path& p) {
         const std::u8string u = p.filename().generic_u8string();
@@ -779,7 +797,8 @@ struct ImportLoader {
             if (!rel) return fail_at(d, std::format("{} ({}: @import {})", rel.error(), from, d.header));
             std::error_code ec;
             fs::path file = fs::canonical(dir / fs::path(*rel), ec);
-            if (ec && rel->starts_with("lib/")) {
+            const bool kernel_import = freestanding && rel->starts_with("kernels/");
+            if (ec && (rel->starts_with("lib/") || kernel_import)) {
                 // Phase 4.3 §3.1: "lib/..." falls back to the entry file's directory and up to kImportLibAncestors
                 // ancestors of it (the path itself never contains '..': parse_import_path refuses it).
                 fs::path anc = active.front().parent_path();
@@ -821,6 +840,12 @@ struct ImportLoader {
                                                   std::string(fu.begin(), fu.end())});
             }
             for (Directive& c : child->directives) c.file = std::string(fu.begin(), fu.end());
+            if (kernel_import) {
+                std::erase_if(child->directives, [](const Directive& c) {
+                    return c.name == "module" || c.name == "unit" || c.name == "cap.grant" || c.name == "axiom" || c.name == "topology" ||
+                           c.name == "wave" || c.name == "silicon";
+                });
+            }
             for (const Directive& c : child->directives) {
                 if (c.name != "import" && c.name != "const" && c.name != "type" && c.name != "fn") {
                     return fail_child(c, std::format("ir.import_bad_directive: {}: @{} is not allowed in an imported file (only @import, @const, "
@@ -852,6 +877,7 @@ inline std::expected<UnitIR, ParseError> resolve_imports(UnitIR entry, const std
     ir_detail::ImportLoader L;
     L.active.push_back(std::filesystem::canonical(root, ec));
     if (ec) return ir_detail::ImportLoader::fail("ir.import_not_found: cannot resolve the entry file's path");
+    L.freestanding = ir_detail::ImportLoader::grants_freestanding(entry);
     auto own = L.resolve(std::move(entry));
     if (!own) return std::unexpected(std::move(own.error()));
     if (files) *files = std::move(L.seen);
@@ -1469,15 +1495,25 @@ enum CapBit : uint32_t {
     // ---- Phase 4.7A (PHASE_4_7_SPEC section A1); neither is admitted under proof.zero_alloc() or proof.wcet_cycles() ----
     kCapRandom = 1u << 11,  // cap.random_bytes(Out, %len): the operating system's CSPRNG
     kCapTty = 1u << 12,     // cap.tty_mode / tty_read_key / tty_size: the interactive terminal
+    // ---- Phase 4.9B (PHASE_4_9B_SPEC section 2.1): freestanding Ring-0 capabilities, admitted only by --format elf-kernel ----
+    kCapSerial = 1u << 13,  // cap.hal_serial_write: COM1 (16550 UART)
+    kCapIrq = 1u << 14,     // cap.hal_ticks / hal_wait_irq / hal_irq_stats / hal_halt: PIT interrupt, idle wait, telemetry, shutdown
+    kCapMmio = 1u << 15,    // cap.hal_port_in / hal_port_out / hal_mmio_read32 / hal_mmio_write32: allowlisted ports and MMIO
 };
-// Capabilities that perform host I/O through __jot_cap_gate (and therefore need abi.spill_frame).
-inline constexpr uint32_t kIoCapsMask = kCapStdio | kCapFsRead | kCapFsWrite | kCapClock | kCapArgs | kCapEnv | kCapAlloc | kCapNet |
-                                        kCapParallel | kCapFfi | kCapRandom | kCapTty;
 // The Phase 2.4 .. 4.3 grant lattice (six tokens); kKnownCapsMask adds the Phase 4.4 and 4.7 capabilities.
 inline constexpr uint32_t kAllCapsMask = kCapStdio | kCapFsRead | kCapFsWrite | kCapClock | kCapArgs | kCapWatchdog;
-inline constexpr uint32_t kKnownCapsMask = kAllCapsMask | kCapEnv | kCapAlloc | kCapNet | kCapParallel | kCapFfi |
-                                           kCapRandom | kCapTty;
-inline constexpr size_t kCapTokenCount = 13;
+// Phase 4.9B: the hosted capabilities (an operating system behind the gate: pe-exe, elf-exe, jot run, Stage 1) and the
+// freestanding ones (the sealed Ring-0 HAL of --format elf-kernel) are disjoint; no output format admits both kinds.
+inline constexpr uint32_t kHostedCapsMask = kAllCapsMask | kCapEnv | kCapAlloc | kCapNet | kCapParallel | kCapFfi |
+                                            kCapRandom | kCapTty;
+inline constexpr uint32_t kFreestandingCapsMask = kCapSerial | kCapIrq | kCapMmio;
+inline constexpr uint32_t kKnownCapsMask = kHostedCapsMask | kFreestandingCapsMask;
+// Capabilities that perform I/O through __jot_cap_gate (and therefore need abi.spill_frame).
+inline constexpr uint32_t kIoCapsMask = kKnownCapsMask & ~uint32_t(kCapWatchdog);
+inline constexpr size_t kCapTokenCount = 13;     // the hosted tokens (jot run --allow, the Stage 1 token table)
+inline constexpr size_t kCapAllTokenCount = 16;  // ... and the three freestanding ones
+static_assert(kHostedCapsMask == 8191u && kKnownCapsMask == 0xFFFFu && (kHostedCapsMask & kFreestandingCapsMask) == 0 &&
+              kHostedCapsMask == (1u << kCapTokenCount) - 1 && kKnownCapsMask == (1u << kCapAllTokenCount) - 1);
 
 // `mov ecx, <CapOpId>` immediately before every `call __jot_cap_gate`.
 enum CapOpId : uint32_t {
@@ -1539,13 +1575,27 @@ enum CapOpId : uint32_t {
     kOpTtySize = 53,
     // ---- Phase 4.7C (PHASE_4_7_SPEC section C1) ----
     kOpLastError = 54,
+    // ---- Phase 4.9B (PHASE_4_9B_SPEC section 2.2): the Ring-0 HAL of --format elf-kernel ----
+    kOpHalSerialWrite = 55,
+    kOpHalTicks = 56,
+    kOpHalWaitIrq = 57,
+    kOpHalIrqStats = 58,
+    kOpHalPortIn = 59,
+    kOpHalPortOut = 60,
+    kOpHalMmioRead32 = 61,
+    kOpHalMmioWrite32 = 62,
+    kOpHalHalt = 63,
 };
 // The Phase 2.4 / S2 range (the standalone S1 permission mask and the Stage 1 runtime are defined over it) ...
 inline constexpr uint32_t kCapOpMin = kOpStdioWrite;
 inline constexpr uint32_t kCapOpMax = kOpFsWriteExec;
-// ... and every CapOpId this compiler, TCB, verifier and dispatcher knows.
+// ... the last CapOpId a hosted dispatcher serves (jot_cap_io.hpp, the standalone runtimes, Stage 1) ...
 inline constexpr uint32_t kCapOpExtMin = kOpStderrWrite;
-inline constexpr uint32_t kCapOpLast = kOpLastError;
+inline constexpr uint32_t kCapOpHostedLast = kOpLastError;
+// ... and every CapOpId this compiler, TCB and verifier knows (63: a uint64_t mask holds every id).
+inline constexpr uint32_t kCapOpHalMin = kOpHalSerialWrite;
+inline constexpr uint32_t kCapOpLast = kOpHalHalt;
+static_assert(kCapOpHostedLast == 54 && kCapOpHalMin == kCapOpHostedLast + 1 && kCapOpLast == 63);
 
 // One capability operation: its id, `cap.<name>`, the capability bits that admit it (several bits: any ONE of them,
 // e.g. cap.fs_open under fs_read or fs_write) and its argument kinds:
@@ -1623,6 +1673,16 @@ inline constexpr CapOpInfo kCapOps[] = {
     {kOpTtySize, "tty_size", kCapTty, "P"},
     // Phase 4.7C: any I/O capability admits it (the any-of rule), so no unit needs a grant of its own for it
     {kOpLastError, "last_error", kIoCapsMask, ""},
+    // Phase 4.9B: the freestanding HAL
+    {kOpHalSerialWrite, "hal_serial_write", kCapSerial, "Ru"},
+    {kOpHalTicks, "hal_ticks", kCapIrq, ""},
+    {kOpHalWaitIrq, "hal_wait_irq", kCapIrq, ""},
+    {kOpHalIrqStats, "hal_irq_stats", kCapIrq, "Wu"},
+    {kOpHalPortIn, "hal_port_in", kCapMmio, "uu"},
+    {kOpHalPortOut, "hal_port_out", kCapMmio, "uuu"},
+    {kOpHalMmioRead32, "hal_mmio_read32", kCapMmio, "u"},
+    {kOpHalMmioWrite32, "hal_mmio_write32", kCapMmio, "uu"},
+    {kOpHalHalt, "hal_halt", kCapIrq, "u"},
 };
 static_assert([] {
     uint32_t id = kCapOpMin;
@@ -1648,6 +1708,7 @@ inline constexpr uint64_t cap_fixed_bytes(char kind) noexcept { return kind == '
 // dispatchers and Stage 1 use these rules, so a proof and the run-time check agree to the byte:
 //   cap.net_poll(Socks, count, EventsOut, timeout): Socks = count * 16 bytes, EventsOut = count * 8 bytes
 //   cap.net_resolve(Host, host_len, OutIps, max_ips): OutIps = max_ips * 8 bytes
+//   cap.hal_irq_stats(Out, len): Out = len * 8 bytes (Phase 4.9B: len counts u64 slots)
 struct CapExtent {
     int off = -1;
     int len = -1;
@@ -1659,7 +1720,7 @@ inline constexpr CapExtent cap_extent(uint32_t op_id, std::string_view sig, size
     if (const uint64_t n = cap_fixed_bytes(c)) return {.fixed = n};
     if (op_id == kOpNetPoll) return {.len = 1, .shift = k == 0 ? 4u : 3u};
     if (c == 'r' || c == 'w') return {.off = int(k) + 1, .len = int(k) + 2};
-    return {.len = int(k) + 1, .shift = op_id == kOpNetResolve && k == 2 ? 3u : 0u};
+    return {.len = int(k) + 1, .shift = (op_id == kOpNetResolve && k == 2) || op_id == kOpHalIrqStats ? 3u : 0u};
 }
 // {a *_at operation, the operation on a whole buffer that it applies to the slice}; slice_base_op: 0 for every other operation
 inline constexpr std::array<std::pair<uint32_t, uint32_t>, 5> kSliceOps = {{{kOpStdioWriteAt, kOpStdioWrite}, {kOpFsFdReadAt, kOpFsFdRead},
@@ -1687,6 +1748,44 @@ static_assert([] {  // exactly the operations with an 'r' / 'w' argument, whose 
 inline constexpr uint64_t kNetPollMax = 64;         // cap.net_poll: sockets of one call
 inline constexpr uint64_t kNetPollRead = 1, kNetPollWrite = 2, kNetPollErr = 4, kNetPollHup = 8;
 inline constexpr uint64_t kNetResolveHostMax = 255;  // cap.net_resolve: bytes of a host name
+
+// ---- Phase 4.9B (PHASE_4_9B_SPEC section 2.2): the HAL policy -----------------------------------------------------------
+// One definition for the emitted Ring-0 dispatcher (jot_kernel_emit.hpp) and the verifier's reference host (jot_hybrid_verify.hpp).
+inline constexpr uint64_t kHalSerialMax = 4096;   // cap.hal_serial_write: bytes of one call
+inline constexpr uint64_t kHalStatsSlots = 8;     // cap.hal_irq_stats: u64 slots
+inline constexpr uint64_t kHalDenied = ~uint64_t(0);
+inline constexpr uint64_t kHalBootMagic = 0x4A4F544F53343942ull;  // "JOTOS49B", stats slot 7
+struct HalRange {
+    uint64_t first, last;  // inclusive
+};
+inline constexpr HalRange kHalPorts[] = {{0x3F8, 0x3FF}, {0x40, 0x43}, {0x20, 0x21}, {0xA0, 0xA1}, {0x70, 0x71}};  // COM1 PIT PIC PIC CMOS
+inline constexpr HalRange kHalMmio[] = {{0xB8000, 0xB8FFF}, {0xFEE00000, 0xFEE00FFF}, {0xFEC00000, 0xFEC00FFF}};   // VGA text, LAPIC, IOAPIC
+// width in {1, 2, 4} and [port, port + width) inside ONE allowed range
+inline constexpr bool hal_port_allowed(uint64_t port, uint64_t width) noexcept {
+    if (width != 1 && width != 2 && width != 4) return false;
+    for (const HalRange& r : kHalPorts) {
+        if (port >= r.first && port <= r.last && r.last - port >= width - 1) return true;
+    }
+    return false;
+}
+// a 4-byte-aligned dword inside one allowed window
+inline constexpr bool hal_mmio_allowed(uint64_t phys) noexcept {
+    if (phys % 4 != 0) return false;
+    for (const HalRange& r : kHalMmio) {
+        if (phys >= r.first && phys <= r.last) return true;
+    }
+    return false;
+}
+static_assert(hal_port_allowed(0x3F8, 1) && hal_port_allowed(0x3FC, 4) && !hal_port_allowed(0x3FD, 4) && !hal_port_allowed(0x80, 1) &&
+              !hal_port_allowed(0x21, 2) && !hal_port_allowed(0x40, 3) && !hal_port_allowed(~uint64_t(0), 1) &&
+              hal_mmio_allowed(0xB8FFC) && !hal_mmio_allowed(0xB9000) && !hal_mmio_allowed(0xB8001) && !hal_mmio_allowed(0x1000) &&
+              hal_mmio_allowed(0xFEE00FFC) && hal_mmio_allowed(0xFEC00000) && !hal_mmio_allowed(0x1000B8000ull));
+// The bounded, non-blocking HAL operations: the only gate operations besides cap.clock_ns that req proof.wcet_cycles(N) admits.
+inline constexpr bool hal_op_bounded(uint32_t op_id) noexcept {
+    return op_id == kOpHalTicks || op_id == kOpHalIrqStats || op_id == kOpHalPortIn || op_id == kOpHalPortOut ||
+           op_id == kOpHalMmioRead32 || op_id == kOpHalMmioWrite32;
+}
+
 // The capabilities a use of an operation with `bits` under `granted` marks as used: the granted subset of an any-of set, or
 // (nothing granted) the whole set, which then exceeds the grant and is reported.
 inline constexpr uint32_t cap_used_bits(uint32_t bits, uint32_t granted) noexcept { return (bits & granted) != 0 ? (bits & granted) : bits; }
@@ -1856,14 +1955,15 @@ inline constexpr const char* cap_op_name(uint32_t op_id) noexcept {
 }
 
 // @cap.grant(...) tokens, in bit order.
-inline constexpr std::string_view kCapTokens[kCapTokenCount] = {"stdio", "fs_read", "fs_write", "clock", "args", "watchdog",
-                                                                "env",   "alloc",   "net",      "parallel", "ffi",  "random",   "tty"};
+inline constexpr std::string_view kCapTokens[kCapAllTokenCount] = {"stdio", "fs_read", "fs_write", "clock",  "args", "watchdog",
+                                                                   "env",   "alloc",   "net",      "parallel", "ffi",  "random",
+                                                                   "tty",   "serial",  "irq",      "mmio"};
 
 // "none" or the granted tokens joined by ", " (bit order).
 inline std::string cap_mask_text(uint32_t caps) {
     if ((caps & kKnownCapsMask) == 0) return "none";
     std::string out;
-    for (size_t i = 0; i < kCapTokenCount; ++i) {
+    for (size_t i = 0; i < kCapAllTokenCount; ++i) {
         if ((caps >> i) & 1u) {
             if (!out.empty()) out += ", ";
             out += kCapTokens[i];

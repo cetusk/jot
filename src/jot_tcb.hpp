@@ -298,7 +298,8 @@ inline uint32_t spill_frame_bytes(uint16_t save_gprs, uint16_t save_xmms, uint32
 
 // Phase 4.1A: req proof.wcet_cycles(N) range, and the capabilities a req proof.zero_alloc() unit may hold.
 inline constexpr uint64_t kWcetMaxBudget = 1'000'000'000'000ull;
-inline constexpr uint32_t kRtAllowedCaps = kCapClock | kCapWatchdog;
+// Phase 4.9B: the freestanding HAL allocates nothing (the emitted dispatcher only touches static .bss and device registers).
+inline constexpr uint32_t kRtAllowedCaps = kCapClock | kCapWatchdog | kFreestandingCapsMask;
 
 struct IrCheckResult {
     bool ok = false;
@@ -1136,7 +1137,7 @@ inline std::optional<uint32_t> parse_cap_grant(std::string_view hdr, Bad&& bad) 
         const auto it = std::find(std::begin(kCapTokens), std::end(kCapTokens), std::string_view(t));
         if (it == std::end(kCapTokens)) {
             bad("ir.cap_unknown", std::format("unknown capability '{}' (none, stdio, fs_read, fs_write, clock, args, watchdog, env, alloc, "
-                                              "net, parallel, ffi, random, tty)", t));
+                                              "net, parallel, ffi, random, tty, serial, irq, mmio)", t));
             ok = false;
             continue;
         }
@@ -3035,7 +3036,8 @@ inline IrCheckResult verify_ir(const UnitIR& ir) {
     // Phase 4.1A: a zero-allocation unit holds no blocking / unbounded I/O capability.
     if (res.contract.zero_alloc && (res.contract.granted_caps & ~kRtAllowedCaps) != 0) {
         add("rt.forbidden_cap", "@cap.grant",
-            std::format("req proof.zero_alloc() forbids @cap.grant({}): only none, clock and watchdog are admissible",
+            std::format("req proof.zero_alloc() forbids @cap.grant({}): only none, clock, watchdog and the freestanding serial, irq and "
+                        "mmio are admissible",
                         cap_mask_text(res.contract.granted_caps & ~kRtAllowedCaps)));
     }
     // Phase 4.7C: cap.last_error() is a gate call that any I/O capability admits; a zero-allocation unit holds clock only and
@@ -3056,16 +3058,19 @@ inline IrCheckResult verify_ir(const UnitIR& ir) {
             if (d.name == "fn") scan(scan, d.body, "@fn " + fn_directive_name(d));
         }
     }
-    // Phase 4.4.5: a req proof.wcet_cycles(N) unit reaches the gate only for the bounded, non-blocking cap.clock_ns
+    // Phase 4.4.5: a req proof.wcet_cycles(N) unit reaches the gate only for the bounded, non-blocking cap.clock_ns and
+    // (Phase 4.9B) the six O(1) HAL operations of hal_op_bounded()
     // (cap.watchdog_poll is a flag load, not a gate call). cap.sleep_ns and every I/O / allocation / thread operation
     // may block or run unboundedly, whatever @cap.grant admits (the TCB checks each `mov ecx, <op>` site as well).
     if (res.contract.wcet_budget != 0) {
         const auto scan = [&](const auto& self, const std::vector<Stmt>& body, const std::string& where) -> void {
             for (const Stmt& st : body) {
                 for (const CapOpUse& u : find_cap_ops(st.head)) {
-                    if (u.name != "clock_ns" && u.name != "watchdog_poll") {
+                    const CapOpInfo* o = cap_op_info(std::string_view(u.name));
+                    if (u.name != "clock_ns" && u.name != "watchdog_poll" && !(o != nullptr && hal_op_bounded(o->id))) {
                         add("wcet.blocking_cap", where + ": " + st.head,
-                            std::format("req proof.wcet_cycles forbids cap.{}: only cap.clock_ns (and cap.watchdog_poll) are bounded and "
+                            std::format("req proof.wcet_cycles forbids cap.{}: only cap.clock_ns (and cap.watchdog_poll) and the O(1) HAL "
+                                        "operations hal_ticks, hal_irq_stats, hal_port_in / out, hal_mmio_read32 / write32 are bounded and "
                                         "non-blocking",
                                         u.name));
                     }
@@ -5207,8 +5212,10 @@ namespace tcb_detail {
 // Cost model (cycles, upper bounds, no speculation credit): scalar ALU / mov / lea / cmov / jcc / jmp / push / pop / ret /
 // nop 1; mul, imul, popcnt, bit scans 4; checked div / idiv 26; VEX vector 4; vdiv* / vsqrt* 16; vgatherdps 20; vmovntps
 // 4; prefetch 4; fences 16; pause 160; each + 4 with a memory operand (lea, nop, prefetch, vgatherdps and vmovntps: none).
-// Internal call 2 + wcet(callee); call __jot_cap_gate 120.
+// Internal call 2 + wcet(callee); call __jot_cap_gate 120, 200 for an operation of the freestanding HAL (Phase 4.9B).
 inline constexpr uint64_t kWcetGateCall = 120;
+inline constexpr uint64_t kWcetHalCall = 200;
+inline constexpr uint64_t gate_call_cost(uint32_t op_id) noexcept { return op_id >= kCapOpHalMin ? kWcetHalCall : kWcetGateCall; }
 inline constexpr uint64_t kWcetMaxIters = kWcetMaxBudget;  // more iterations than any admissible budget: unbounded
 
 inline uint64_t sat_add(uint64_t a, uint64_t b) { return a > UINT64_MAX - b ? UINT64_MAX : a + b; }
@@ -6113,6 +6120,7 @@ inline VerificationCertificate verify_x64_multi(std::span<const uint8_t> code, c
         std::vector<DecodedInst> listing;
         std::vector<InstInfo> info;
         std::map<size_t, size_t> calls;
+        std::map<size_t, uint32_t> gate_ops;  // Phase 4.9B: the checked op id of each gate call
     };
     std::vector<Fn> fns(spans.size());
     size_t pos = 0;
@@ -6226,12 +6234,14 @@ inline VerificationCertificate verify_x64_multi(std::span<const uint8_t> code, c
                         const uint32_t op = uint32_t(code[m + 1]) | (uint32_t(code[m + 2]) << 8) | (uint32_t(code[m + 3]) << 16) |
                                             (uint32_t(code[m + 4]) << 24);
                         const uint32_t bit = required_cap_bit(op);
-                        if (pol.rt.wcet_budget != 0 && op != kOpClockNs) {
-                            // Phase 4.4.5: the 120-cycle gate charge holds for cap.clock_ns only; every other operation
-                            // (cap.sleep_ns included, even under @cap.grant(clock)) may block or run unboundedly
+                        fns[fi].gate_ops[k] = op;
+                        if (pol.rt.wcet_budget != 0 && op != kOpClockNs && !hal_op_bounded(op)) {
+                            // Phase 4.4.5: the 120-cycle gate charge holds for cap.clock_ns (Phase 4.9B: the 200-cycle one for the
+                            // six O(1) HAL operations) only; every other operation (cap.sleep_ns included, even under
+                            // @cap.grant(clock)) may block or run unboundedly
                             fadd("wcet.blocking_cap", at(c.offset),
-                                 std::format("req proof.wcet_cycles: call __jot_cap_gate with op id {} ({}): only cap.clock_ns is a bounded, "
-                                             "non-blocking gate operation",
+                                 std::format("req proof.wcet_cycles: call __jot_cap_gate with op id {} ({}): only cap.clock_ns and the O(1) HAL "
+                                             "operations are bounded, non-blocking gate operations",
                                              op, bit == kCapNone ? std::string_view("?") : cap_op_name(op)));
                         }
                         if (pol.rt.zero_alloc && op == kOpLastError) {
@@ -6292,7 +6302,8 @@ inline VerificationCertificate verify_x64_multi(std::span<const uint8_t> code, c
         cert.cap_slot_offset = spans[gi].offset + kCapGateSlotOffset;
         if ((pol.granted_caps & kIoCapsMask) == 0) {
             add("cap.gate_forbidden", at(spans[gi].offset),
-                std::format("__jot_cap_gate in a @cap.grant({}) unit: only stdio / fs_read / fs_write / clock / args grant host I/O",
+                std::format("__jot_cap_gate in a @cap.grant({}) unit: only stdio / fs_read / fs_write / clock / args / serial / irq / mmio ... "
+                            "grant I/O through the gate",
                             cap_mask_text(pol.granted_caps)));
         }
         if (pol.has_cap_gate && pol.cap_gate_offset != spans[gi].offset) {
@@ -6432,7 +6443,10 @@ inline VerificationCertificate verify_x64_multi(std::span<const uint8_t> code, c
         auto visit = [&](auto&& self, size_t i) -> uint64_t {  // acyclic, checked above
             if (!wcet[i]) {
                 std::map<size_t, uint64_t> cost;
-                for (const auto& [k, j] : fns[i].calls) cost[k] = j == gi ? kWcetGateCall : sat_add(2, self(self, j));
+                for (const auto& [k, j] : fns[i].calls) {
+                    const auto op = fns[i].gate_ops.find(k);
+                    cost[k] = j != gi ? sat_add(2, self(self, j)) : op != fns[i].gate_ops.end() ? gate_call_cost(op->second) : kWcetHalCall;
+                }
                 auto w = WcetAnalyzer(fns[i].listing, fns[i].info, cost, i == 0 ? &pol.rt : nullptr, spans[i].name).run();
                 D.insert(D.end(), w.diagnostics.begin(), w.diagnostics.end());
                 wcet[i] = w.cycles;

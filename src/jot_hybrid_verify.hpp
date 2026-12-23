@@ -11992,6 +11992,7 @@ public:
         clock_ = 1'000'000'000ull + (next() & 0xFFFFFF);
         clock_step_ = 1 + (next() & 0x3FFF);
         file_seed_ = next();
+        hal_seed_ = file_seed_ * 0x9E3779B97F4A7C15ull;
         stdin_.resize(size_t(next() % 48));
         for (char& c : stdin_) c = char(0x20 + next() % 95);
         const size_t na = size_t(next() % 4);
@@ -12077,6 +12078,9 @@ private:
     std::vector<std::string> args_;
     uint64_t random_ = 0;  // Phase 4.7A: the position in the deterministic stream behind cap.random_bytes
     uint64_t last_err_ = 0;  // Phase 4.7C: cap.last_error()
+    // Phase 4.9B: the model machine behind the freestanding HAL (virtual COM1 = `out`)
+    uint64_t hal_seed_ = 0, hal_ticks_ = 0, hal_denied_ = 0;
+    std::map<uint64_t, uint32_t> hal_ports_, hal_mmio_;  // the last value written to a byte port / an MMIO dword
     std::map<std::string, std::vector<uint8_t>> written_;
     // ---- Phase 4.4 model state: 64-slot fd / arena / socket tables, removed paths ----
     struct ModelFd {
@@ -12611,6 +12615,78 @@ private:
             default: return fail("cap.permission_denied");
         }
     }
+    // Phase 4.9B (PHASE_4_9B_SPEC section 2.2): the deterministic model of cap.hal_*: monotonic ticks, the port / MMIO policy of
+    // jot_ir.hpp the emitted Ring-0 dispatcher enforces as well, registers that hold what was written last. A real machine
+    // interleaves its timer interrupt with the code, so no value read here is a fact the proofs may use: the abstract gate
+    // transfer returns an unknown success value and UINT64_MAX.
+    uint64_t dispatch_hal(uint32_t op, const std::array<uint64_t, abi::kCapArgsMax>& w, std::array<CapBuf, abi::kCapArgsMax>& b,
+                          const std::function<uint64_t(const char*)>& fail) {
+        // room behind the pointer inside its buffer (nullopt: not in one, or not writable)
+        auto room = [&](bool write) -> std::optional<uint64_t> {
+            if (b[0].region < 0 || !b[0].bytes || b[0].off > b[0].bytes->size() || (write && !b[0].writable)) return std::nullopt;
+            return b[0].bytes->size() - b[0].off;
+        };
+        // Outside the allowlist: the answer the operation documents, so no failed operation -- the success oracle stays owed.
+        auto refused = [&](uint64_t r) {
+            ++hal_denied_;
+            return r;
+        };
+        auto bad_buffer = [&] {
+            ++hal_denied_;
+            return fail("cap.buffer_bounds");
+        };
+        auto reset_value = [&](uint64_t at) -> uint32_t {  // a register nobody wrote: what the boot code left, else any value
+            if (at == 0x21) return 0xFE;                   // the PIC masks: IRQ0 alone
+            if (at == 0xA1) return 0xFF;
+            uint64_t h = (hal_seed_ ^ at) * 0xBF58476D1CE4E5B9ull;
+            return uint32_t(h >> 32);
+        };
+        switch (op) {
+            case kOpHalSerialWrite: {
+                const auto have = room(false);
+                if (!have) return bad_buffer();
+                const uint64_t n = std::min({w[1], *have, kHalSerialMax});
+                if (n) out.append(reinterpret_cast<const char*>(b[0].bytes->data() + b[0].off), size_t(n));
+                io_bytes += n;
+                return n;
+            }
+            case kOpHalTicks: hal_ticks_ += reset_value(hal_ticks_ * 2 + 1) & 1; return hal_ticks_;
+            case kOpHalWaitIrq: return ++hal_ticks_;
+            case kOpHalIrqStats: {
+                const auto have = room(true);
+                if (!have) return bad_buffer();
+                const uint64_t n = std::min({w[1], *have / 8, kHalStatsSlots});
+                const uint64_t cr3 = 0x100000 + (uint64_t(reset_value(3) & 0xFFF) << 12);
+                const uint64_t slots[kHalStatsSlots] = {hal_ticks_, 0, 0, cr3, 1, 1, hal_denied_, kHalBootMagic};
+                if (n) std::memcpy(b[0].bytes->data() + b[0].off, slots, size_t(n * 8));
+                return n;
+            }
+            case kOpHalPortIn: {
+                if (!hal_port_allowed(w[0], w[1])) return refused(kHalDenied);
+                uint64_t v = 0;
+                for (uint64_t i = 0; i < w[1]; ++i) {
+                    const auto it = hal_ports_.find(w[0] + i);
+                    v |= uint64_t((it != hal_ports_.end() ? it->second : reset_value(w[0] + i)) & 0xFF) << (8 * i);
+                }
+                return v;
+            }
+            case kOpHalPortOut:
+                if (!hal_port_allowed(w[0], w[1])) return refused(1);
+                for (uint64_t i = 0; i < w[1]; ++i) hal_ports_[w[0] + i] = uint8_t(w[2] >> (8 * i));
+                return 0;
+            case kOpHalMmioRead32: {
+                if (!hal_mmio_allowed(w[0])) return refused(kHalDenied);
+                const auto it = hal_mmio_.find(w[0]);
+                return it != hal_mmio_.end() ? it->second : reset_value(w[0]);
+            }
+            case kOpHalMmioWrite32:
+                if (!hal_mmio_allowed(w[0])) return refused(1);
+                hal_mmio_[w[0]] = uint32_t(w[1]);
+                return 0;
+            case kOpHalHalt: return 0;  // recorded in the trace; a run of the model continues, the machine stops here
+            default: return fail("cap.permission_denied");
+        }
+    }
     uint64_t dispatch(uint32_t op, const std::array<uint64_t, abi::kCapArgsMax>& w, std::array<CapBuf, abi::kCapArgsMax>& b,
                       std::string& err) {
         auto fail = [&](const char* code) {
@@ -12618,11 +12694,15 @@ private:
             return ~uint64_t(0);
         };
         const uint32_t need = required_cap_bit(op);
-        if (op < kCapOpMin || op > max_op_ || need == kCapNone || (need & granted_) == 0) return fail("cap.permission_denied");
+        if (op < kCapOpMin || op > max_op_ || need == kCapNone || (need & granted_) == 0) {
+            ++hal_denied_;
+            return fail("cap.permission_denied");
+        }
         if (op != kOpLastError) {  // Phase 4.7 review: as the host, cap.last_error() is neither refused by nor charged to the quota
             if (io_ops >= max_ops) return fail("cap.quota_exceeded");
             ++io_ops;
         }
+        if (op >= kCapOpHalMin) return dispatch_hal(op, w, b, fail);
         switch (op) {
             case kOpClockNs:
                 clock_ += clock_step_;

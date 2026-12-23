@@ -2362,7 +2362,7 @@ private:
     // regions followed by an offset and a length (Phase 4.7A: the base pointer is stored, the host adds the offset). The
     // operation's capability must be granted by @cap.grant(...): the compiler never emits an ungranted call.
     void parse_cap(SStmt& s, std::string_view op, const std::vector<std::string>& a, std::optional<Ty> result) {
-        // Phase 4.4: the operation table is jot_ir.hpp's kCapOps (ids 1..53, argument kinds u / R / W / Q / P / X / F / I / O / r / w).
+        // Phase 4.4: the operation table is jot_ir.hpp's kCapOps (ids 1..63, argument kinds u / R / W / Q / P / X / F / I / O / r / w).
         struct Sig {
             uint32_t id;    // CapOpId (0: cap.watchdog_poll, no gate call)
             uint32_t bit;   // required CapBit (several: any one of them)

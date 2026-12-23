@@ -133,6 +133,8 @@ inline Digest verifier_build_digest() {
     // Phase 4.7B: @const table arguments, inferred index bounds, region subtyping, step budgets up to 2^40, O(1) element accesses
     // and cap.parallel_for inside an @fn.
     h.update("p47b const-args guards subtyping steps(2^40) elem(4096) parallel_for(fn)");
+    // Phase 4.9B: capability operations 55..63 (the freestanding HAL) and their admission under zero_alloc / wcet_cycles.
+    h.update("p49b cap-ops(55..63) wcet(hal=200) zero_alloc(serial,irq,mmio)");
     return h.finish();
 }
 

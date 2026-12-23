@@ -21,13 +21,15 @@
 //                            Prints the result, captured stdout (hex / text), io_ops / io_bytes and the WatchdogReport;
 //                            exits non-zero when --allow omits a granted capability, verification fails, a capability
 //                            operation fails (sandbox / quota) or the watchdog trips.
-//   jot build <file.jots> --format <coff|dll|elf-obj|elf-so|pe-exe|elf-exe> [--arch x86_64|arm64] -o <out> [--emit-c-header <h>] [--emit-rs <rs>] [--json]
+//   jot build <file.jots> --format <coff|dll|elf-obj|elf-so|pe-exe|elf-exe|elf-kernel> [--arch x86_64|arm64] -o <out> [--emit-c-header <h>] [--emit-rs <rs>] [--json]
 //                            Phase 2.5: parse -> verify_ir -> compile -> certify (JOT-CERT/6) -> hybrid-verify (JOT-HYBRID/8) ->
 //                            jot::aot::emit_binary (x86-64), or generic @wave -> AArch64 NEON -> ARM64 Minimal TCB -> ELF64 EM_AARCH64
 //                            .o (arm64); optional C23 / C++23 header and Rust FFI bindings. Every artifact is built in memory and
 //                            written all-or-nothing (sibling temporary + rename); capability units are refused (aot.requires_pure_unit).
 //                            Phase S1: pe-exe / elf-exe emit a standalone console program (x86-64, zero CRT / libc) from a pure or
 //                            capability unit whose parameters _start can provide; elf-exe is written with mode 0755.
+//                            Phase 4.9B: elf-kernel emits a bootable bare-metal ELF64 (x86-64; PVH + Multiboot2, W^X paging, sealed
+//                            Ring-0 HAL) from a unit granted nothing but serial / irq / mmio; run and the hosted formats refuse those.
 //   Phase S2: verify / view / run / build splice @import files before anything else (load_jots_with_imports), so every hash and
 //                            certificate covers them. Bench extension ("phase_s2"): cli_multi_greet + cli_multi_lib as one native
 //                            executable with 0 / 1 / 2 arguments; on Linux the file of cap.fs_write_exec must have mode 0755 and run.
@@ -438,7 +440,7 @@ inline std::expected<Target, std::string> resolve(const std::string& unit, const
 }
 
 // Static WCET of one span (the Minimal TCB's own WcetAnalyzer over its own decode; a call costs 2 + wcet(callee), the gate
-// 120). The entry uses the certificate's argument facts; a helper knows nothing about its arguments (as in certify_unit).
+// 120, an operation of the freestanding HAL 200). The entry uses the certificate's argument facts; a helper knows nothing about its arguments (as in certify_unit).
 inline std::optional<uint64_t> span_wcet(std::span<const uint8_t> code, const VerificationCertificate& cert, size_t si) {
     const std::vector<FunctionSpan>& S = cert.fn_spans;
     if (S.empty()) return cert.wcet_upper_cycles ? std::optional<uint64_t>(cert.wcet_upper_cycles) : std::nullopt;
@@ -468,7 +470,12 @@ inline std::optional<uint64_t> span_wcet(std::span<const uint8_t> code, const Ve
                 ok = false;
                 break;
             }
-            cost[k] = S[j].name == kCapGateSpanName ? tcb_detail::kWcetGateCall : tcb_detail::sat_add(2, self(self, j));
+            if (S[j].name == kCapGateSpanName) {  // the certificate checked `mov ecx, <op>` (B9 imm32) in front of every gate call
+                const size_t m = k > 0 ? size_t(dec.insts[k - 1].offset) : code.size();
+                cost[k] = m + 5 <= code.size() ? tcb_detail::gate_call_cost(code[m + 1]) : tcb_detail::kWcetHalCall;
+            } else {
+                cost[k] = tcb_detail::sat_add(2, self(self, j));
+            }
         }
         uint64_t c = 0;
         if (ok) {
@@ -796,11 +803,12 @@ void print_usage(FILE* f) {
     jot_io::println(f, "               [--max-parallel-threads <1..32>] [--ffi SLOT=add_u64|fnv1a64|fill_u8...]   (Phase 4.4 host policy; 0 = unlimited)");
     jot_io::println(f, "               [--record <trace.jotlog>]   |   jot run --replay <trace.jotlog> [<file.jots>]   (Phase 4.7C JOT-TRACE/1 deterministic replay)");
     jot_io::println(f, "           verify + W^X load + execute under the host CapPolicy sandbox and a SupervisoryWatchdog");
-    jot_io::println(f, "       jot build <file.jots> --format <coff|dll|elf-obj|elf-so|pe-exe|elf-exe> [--arch x86_64|arm64] -o <out> [--emit-c-header <h>] [--emit-rs <rs>] [--emit-map] [--json]");
+    jot_io::println(f, "       jot build <file.jots> --format <coff|dll|elf-obj|elf-so|pe-exe|elf-exe|elf-kernel> [--arch x86_64|arm64] -o <out> [--emit-c-header <h>] [--emit-rs <rs>] [--emit-map] [--json]");
     jot_io::println(f, "               pe-exe / elf-exe: [--max-io-mb <MB> (256)] [--max-io-ops <N> (16777216)] [--max-alloc-mb <MB> (512)]   (0 = unlimited)");
     jot_io::println(f, "               [--sandbox <root>] [--net-loopback-only] [--env-allow <A,B,..>] [--max-parallel-threads <1..32>]   built into the program");
     jot_io::println(f, "           standalone AOT artifact of a verified pure unit (zero external assembler / linker) + C23 / Rust FFI bindings;");
     jot_io::println(f, "           pe-exe / elf-exe: standalone console program (x86-64; @cap.grant units allowed, no CRT / libc, no FFI headers);");
+    jot_io::println(f, "           elf-kernel: bootable bare-metal ELF64 (x86-64 only; @cap.grant(serial, irq, mmio) units; qemu-system-x86_64 -cpu max -kernel <out>);");
     jot_io::println(f, "           arm64: generic @wave -> AArch64 NEON + ARM64 Minimal TCB, --format elf-obj | elf-so (AAPCS64 direct entry) | elf-exe (pure units; AArch64 _start, no libc) (EM_AARCH64)");
     jot_io::println(f, "       jot build <file.jots> --format ptx [--arch ptx] [--sm sm_75|sm_80|sm_86|sm_89] -o <out.ptx> [--json]");
     jot_io::println(f, "           Phase 4.2: GPU-native @wave or cross-ISA 1D unit -> JOT-PTX-CERT/1-certified PTX with a // JOT-PTX-CERT/1 provenance header");
@@ -1284,9 +1292,9 @@ int cmd_build(const std::vector<std::string>& args, bool json, const CacheOption
     std::optional<aot::Arch> arch = aot::Arch::X86_64;
     if (bad.empty()) {
         if (file.empty()) bad = "missing <file.jots>";
-        else if (!fmt_given) bad = "missing --format <coff|dll|elf-obj|elf-so|pe-exe|elf-exe>";
+        else if (!fmt_given) bad = "missing --format <coff|dll|elf-obj|elf-so|pe-exe|elf-exe|elf-kernel>";
         else if (!out_given) bad = "missing -o <out>";
-        else if (!(fmt = aot::parse_format(fmt_s))) bad = std::format("invalid --format '{}' (coff|dll|elf-obj|elf-so|pe-exe|elf-exe)", fmt_s);
+        else if (!(fmt = aot::parse_format(fmt_s))) bad = std::format("invalid --format '{}' (coff|dll|elf-obj|elf-so|pe-exe|elf-exe|elf-kernel)", fmt_s);
         else if (arch_given && !(arch = aot::parse_arch(arch_s))) bad = std::format("invalid --arch '{}' (x86_64|arm64)", arch_s);
         else if (*arch == aot::Arch::Arm64 && *fmt != aot::Format::ElfObj && *fmt != aot::Format::ElfSo && !aot::is_exe(*fmt)) {
             bad = std::format("--arch arm64 emits --format elf-obj, elf-so or elf-exe (got '{}')", fmt_s);
@@ -1336,6 +1344,9 @@ int cmd_build(const std::vector<std::string>& args, bool json, const CacheOption
         if (h_given || rs_given) {
             return fail(std::format("aot.exe_no_ffi_headers: --format {} is a program, not a library: it has no FFI header", aot::format_name(*fmt)));
         }
+    }
+    if (aot::is_kernel(*fmt) && (h_given || rs_given)) {
+        return fail(std::format("aot.exe_no_ffi_headers: --format {} is a bootable image, not a library: it has no FFI header", aot::format_name(*fmt)));
     }
     if (!json) jot_io::println("jot build {}  --format {} --arch {}", file, aot::format_name(*fmt), aot::arch_name(*arch));
     auto first_diag = [](const std::vector<Diagnostic>& d) {
@@ -1856,6 +1867,11 @@ int cmd_run(const std::vector<std::string>& args_in, bool json, const CacheOptio
         return fail_json(2, "tcb", why.empty() ? std::string("REJECTED") : why);
     }
     const IrContract& c = P->irc.contract;
+    if ((c.granted_caps & kFreestandingCapsMask) != 0) {
+        return fail_json(2, "freestanding", std::format("cap.policy_denied: '{}' is @cap.grant({}): {} exist(s) in a bare-metal image only "
+                                                        "(jot build --format elf-kernel)", c.unit, cap_mask_text(c.granted_caps),
+                                                        cap_mask_text(c.granted_caps & kFreestandingCapsMask)));
+    }
     out(std::format("  [tcb]       VERIFIED  {}  cert {}..  code={} B  @cap.grant({})", kCertSchema, to_hex(P->cert.cert_digest).substr(0, 16),
                     P->cert.code_size, cap_mask_text(c.granted_caps)));
     // ---- 5: 3-tier hybrid verification (JOT-HYBRID/8), served by the proof cache when possible ---------------------

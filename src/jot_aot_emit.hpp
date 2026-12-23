@@ -13,6 +13,10 @@
 //   Format::PeExe    Windows x86-64 PE32+ console .exe      (kernel32.dll imports only)       -> run it
 //   Format::ElfExe   Linux static-PIE ELF64 ET_DYN          (raw syscalls, no PT_INTERP)      -> run it
 //
+// and, Phase 4.9B, one verified freestanding unit (@cap.grant out of serial / irq / mmio, or none) into a bootable image:
+//
+//   Format::ElfKernel  bare-metal x86-64 ELF64 ET_EXEC      (PVH + Multiboot2, jot_kernel_emit.hpp) -> qemu -kernel
+//
 // plus emit_c_header() (C23 / C++23) and emit_rust_ffi() (Rust 2024 `unsafe extern "C"`) bindings whose @type layouts
 // are re-derived from parse_and_verify_types() and pinned with static assertions on size, alignment and every offset.
 //
@@ -103,7 +107,7 @@
 
 namespace jot::aot {
 
-enum class Format : uint8_t { CoffObj, PeDll, ElfObj, ElfSo, PeExe, ElfExe };
+enum class Format : uint8_t { CoffObj, PeDll, ElfObj, ElfSo, PeExe, ElfExe, ElfKernel };
 enum class Arch : uint8_t { X86_64, Arm64 };
 
 inline constexpr const char* format_name(Format f) noexcept {
@@ -114,15 +118,18 @@ inline constexpr const char* format_name(Format f) noexcept {
         case Format::ElfSo: return "elf-so";
         case Format::PeExe: return "pe-exe";
         case Format::ElfExe: return "elf-exe";
+        case Format::ElfKernel: return "elf-kernel";
     }
     return "?";
 }
 // A standalone program (Phase S1), not a library artifact.
 inline constexpr bool is_exe(Format f) noexcept { return f == Format::PeExe || f == Format::ElfExe; }
+// A bootable freestanding image (Phase 4.9B).
+inline constexpr bool is_kernel(Format f) noexcept { return f == Format::ElfKernel; }
 inline constexpr const char* arch_name(Arch a) noexcept { return a == Arch::Arm64 ? "arm64" : "x86_64"; }
 
 inline std::optional<Format> parse_format(std::string_view s) noexcept {
-    for (Format f : {Format::CoffObj, Format::PeDll, Format::ElfObj, Format::ElfSo, Format::PeExe, Format::ElfExe}) {
+    for (Format f : {Format::CoffObj, Format::PeDll, Format::ElfObj, Format::ElfSo, Format::PeExe, Format::ElfExe, Format::ElfKernel}) {
         if (s == format_name(f)) return f;
     }
     return std::nullopt;
@@ -442,7 +449,8 @@ struct ExePlan {
 
 // Every `req` of the @axiom must hold for what _start provides: page-aligned, zeroed, pairwise disjoint and exclusively
 // owned regions, and the scalar values in `caps`. verify_ir() lets an unknown requirement through, the plan does not.
-inline std::expected<void, std::string> check_exe_reqs(const UnitIR& ir, const Capacities& caps) {
+// proof.zero_alloc and proof.wcet_cycles are properties of the code the TCB certified; only a kernel image takes such a unit.
+inline std::expected<void, std::string> check_exe_reqs(const UnitIR& ir, const Capacities& caps, bool kernel) {
     const Directive* ax = ir.find("axiom");
     if (ax == nullptr) return err("aot.unverified_ir", "no @axiom");
     const auto value = [&](std::string_view e) -> std::optional<uint64_t> {
@@ -459,7 +467,7 @@ inline std::expected<void, std::string> check_exe_reqs(const UnitIR& ir, const C
         // make_exe_plan() checks alignment, reservation and pow2 from the contract; disjointness and borrows hold for
         // separate fresh mappings
         if (name == "proof.align" || name == "arena.reserve_va" || name == "proof.pow2" || name == "region.disjoint" || name == "region.disjoint_all" ||
-            name == "proof.borrow") {
+            name == "proof.borrow" || (kernel && (name == "proof.zero_alloc" || name == "proof.wcet_cycles"))) {
             continue;
         }
         const std::string_view a = name == "proof.size" && h.back() == ')' ? h.substr(open + 1, h.size() - open - 2) : std::string_view{};
@@ -474,7 +482,13 @@ inline std::expected<void, std::string> check_exe_reqs(const UnitIR& ir, const C
     return {};
 }
 
-inline std::expected<ExePlan, std::string> make_exe_plan(const EmitInput& in) {
+// `kernel` (Phase 4.9B): the image provides the same entry state and Ring-0 HAL instead of an operating system.
+inline std::expected<ExePlan, std::string> make_exe_plan(const EmitInput& in, bool kernel = false) {
+    const uint32_t freestanding = in.contract.granted_caps & kFreestandingCapsMask;
+    if (!kernel && freestanding != 0) {
+        return err("aot.freestanding_caps", "'{}' is @cap.grant({}): {} exist(s) in a bare-metal image only (--format elf-kernel)", in.unit_name,
+                   cap_mask_text(in.contract.granted_caps), cap_mask_text(freestanding));
+    }
     if (in.arch == Arch::Arm64) {
         // Phase 4.2.5: an ARM64 executable carries a pure unit; its only runtime services are _start's own mmap /
         // mprotect / exit_group through __jot_cap_dispatch (no capability gate, no KernelCtx)
@@ -564,7 +578,7 @@ inline std::expected<ExePlan, std::string> make_exe_plan(const EmitInput& in) {
             return err(kSelfProvisioned, "req proof.pow2 does not hold for the capacity _start provides");
         }
     }
-    if (auto r = check_exe_reqs(*in.ir, caps); !r) return std::unexpected(r.error());
+    if (auto r = check_exe_reqs(*in.ir, caps, kernel); !r) return std::unexpected(r.error());
 
     for (size_t i = 0; i < X.plan.params.size() && in.arch == Arch::X86_64; ++i) {  // make_plan: distinct registers out of rcx / rdx / r8
         switch (X.plan.params[i].in_gpr) {
@@ -889,6 +903,7 @@ inline size_t ro_offset(const RoLayout& L, RoTarget t) { return t == RoTarget::R
 // ---- provenance record ----------------------------------------------------------------------------------------------
 inline const char* abi_tag(Arch a, Format f) {
     if (a == Arch::Arm64) return "aapcs64";
+    if (is_kernel(f)) return "freestanding";
     return (f == Format::CoffObj || f == Format::PeDll || f == Format::PeExe) ? "win64" : "sysv-amd64";
 }
 
@@ -906,7 +921,7 @@ inline std::string cert_record(const EmitInput& in, Format f) {
     s += std::format("sha256_code={}\n", to_hex(in.sha256_code));
     s += std::format("cert_digest={}\n", to_hex(in.cert_digest));
     s += std::format("code_bytes={}\n", in.code.size());
-    if (is_exe(f)) s += std::format("granted_caps={}\n", cap_mask_text(in.contract.granted_caps));
+    if (is_exe(f) || is_kernel(f)) s += std::format("granted_caps={}\n", cap_mask_text(in.contract.granted_caps));
     s += std::format("record_sha256={}\n", to_hex(sha256(std::string_view(s))));
     return s;
 }
@@ -2358,6 +2373,9 @@ inline std::vector<std::string> doc_lines(const EmitInput& in, const Plan& P) {
     return d;
 }
 
+std::expected<void, std::string> check_kernel_unit(const EmitInput& in);                       // jot_kernel_emit.hpp
+std::expected<EmitResult, std::string> write_elf_kernel(const EmitInput& in, ExePlan X);
+
 }  // namespace detail
 
 // =====================================================================================================================
@@ -2366,6 +2384,12 @@ inline std::vector<std::string> doc_lines(const EmitInput& in, const Plan& P) {
 inline std::expected<EmitResult, std::string> emit_binary(const EmitInput& in, Format fmt) {
     if (in.arch == Arch::Arm64 && fmt != Format::ElfObj && fmt != Format::ElfSo && fmt != Format::ElfExe) {
         return detail::err("aot.unsupported_format", "--format {} is x86-64 only (ARM64 emits elf-obj, elf-so and elf-exe)", format_name(fmt));
+    }
+    if (is_kernel(fmt)) {
+        if (auto ok = detail::check_kernel_unit(in); !ok) return std::unexpected(ok.error());
+        auto X = detail::make_exe_plan(in, /*kernel=*/true);
+        if (!X) return std::unexpected(X.error());
+        return detail::write_elf_kernel(in, std::move(*X));
     }
     if (is_exe(fmt)) {
         auto X = detail::make_exe_plan(in);
@@ -2381,7 +2405,8 @@ inline std::expected<EmitResult, std::string> emit_binary(const EmitInput& in, F
         case Format::ElfObj: return detail::write_elf_obj(in, *P);
         case Format::ElfSo: return detail::write_elf_so(in, *P);
         case Format::PeExe:
-        case Format::ElfExe: break;  // handled above
+        case Format::ElfExe:
+        case Format::ElfKernel: break;  // handled above
     }
     return detail::err("aot.unsupported_format", "unknown format");
 }
@@ -2843,3 +2868,5 @@ inline std::expected<PtxArtifact, std::string> emit_ptx(const UnitIR& ir, const 
 }
 
 }  // namespace jot::aot
+
+#include "jot_kernel_emit.hpp"  // Phase 4.9B: Format::ElfKernel (uses the definitions above)

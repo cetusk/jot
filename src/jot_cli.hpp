@@ -1086,6 +1086,9 @@ inline std::expected<uint32_t, std::string> parse_allow_csv(std::string_view csv
         if (t == "none") return std::unexpected(std::string("'none' cannot be combined with a capability"));
         const auto it = std::find(std::begin(kCapTokens), std::end(kCapTokens), t);
         if (it == std::end(kCapTokens)) return std::unexpected(std::format("unknown capability '{}'", t));
+        if (size_t(it - std::begin(kCapTokens)) >= kCapTokenCount) {
+            return std::unexpected(std::format("capability '{}' is freestanding: only jot build --format elf-kernel provides it", t));
+        }
         const uint32_t bit = 1u << uint32_t(it - std::begin(kCapTokens));
         if (m & bit) return std::unexpected(std::format("duplicate capability '{}'", t));
         m |= bit;

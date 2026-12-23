@@ -247,14 +247,14 @@ inline constexpr uint64_t allowed_ops(uint32_t granted_caps) noexcept {
 // capabilities was granted; its dispatcher tests that bit on every call (bits 1..8 keep their Phase S1 meaning).
 inline constexpr uint64_t allowed_ext_ops(uint32_t granted_caps) noexcept {
     uint64_t m = 0;
-    for (uint32_t op = kCapOpExtMin; op <= kCapOpLast; ++op) {
+    for (uint32_t op = kCapOpExtMin; op <= kCapOpHostedLast; ++op) {
         if ((required_cap_bit(op) & granted_caps) != 0) m |= uint64_t(1) << op;
     }
     return m;
 }
 static_assert(allowed_ext_ops(kCapStdio) == ((uint64_t(1) << kOpStderrWrite) | (uint64_t(1) << kOpStdioWriteAt) | (uint64_t(1) << kOpLastError)) &&
-              (allowed_ext_ops(kKnownCapsMask) >> kCapOpExtMin) == 0x3FFFFFFFFFFFull && (allowed_ext_ops(kCapWatchdog) >> kOpLastError) == 0 &&
-              (allowed_ext_ops(kAllCapsMask) & (uint64_t(1) << kOpArenaCreate)) == 0 && (allowed_ops(kKnownCapsMask) >> kCapOpExtMin) == 0);
+              (allowed_ext_ops(kHostedCapsMask) >> kCapOpExtMin) == 0x3FFFFFFFFFFFull && (allowed_ext_ops(kCapWatchdog) >> kOpLastError) == 0 &&
+              (allowed_ext_ops(kAllCapsMask) & (uint64_t(1) << kOpArenaCreate)) == 0 && (allowed_ops(kHostedCapsMask) >> kCapOpExtMin) == 0);
 
 // ---- zero-initialized runtime data (.bss / .data) -----------------------------------------------------------------------
 struct CapRuntimeState {
@@ -507,7 +507,7 @@ inline ExeConfig stage1_basic_config() {
 inline ExeConfig stage1_ext_config() {
     ExeConfig c = stage1_basic_config();
     c.uses_cap_gate = true;
-    for (uint32_t op = kCapOpExtMin; op <= kCapOpLast; ++op) c.ext_ops |= uint64_t(1) << op;
+    for (uint32_t op = kCapOpExtMin; op <= kCapOpHostedLast; ++op) c.ext_ops |= uint64_t(1) << op;
     c.ro_parallel = kStage1ParallelRo;
     c.ro_alloc = kStage1AllocRo;
     c.persistent_pool = true;  // Phase 4.5B: stage1/ carries the pool (PoolState, kWinImportsPool) in every extended image
@@ -1025,7 +1025,7 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
     //    tests its own bit, allowed_ext_ops: the Stage 1 dispatcher has a handler for every operation)
     const Asm::Label perm_bit = a.label();
     a.lea(rax, M{rbp, -int32_t(kCapOpMin)});
-    a.alu(Alu::Cmp, rax, int32_t((ext ? kCapOpLast : kCapOpMax) - kCapOpMin));
+    a.alu(Alu::Cmp, rax, int32_t((ext ? kCapOpHostedLast : kCapOpMax) - kCapOpMin));
     a.jcc(CC::A, fail);
     a.lea(r11, Sym::Ro, cfg.ro_const);
     a.mov(rax, rbp);  // permission_op(op_id); an S2 operation that was not granted keeps its own, always clear, bit
@@ -1072,13 +1072,13 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
         a.alu(Alu::Cmp, rbp, int32_t(op));
         a.jcc(CC::E, handler[op]);
     }
-    std::array<Asm::Label, kCapOpLast + 1> xh{};
+    std::array<Asm::Label, kCapOpHostedLast + 1> xh{};
     if (ext) {
         for (int k = 0; k < 2; ++k) {  // cap_args[4..5]
             a.load(rax, M{rbx, int32_t(abi::cap_arg_offset(size_t(abi::kCapArgsCore + k)))});
             a.store(M{rsp, k ? kX1 : kX0}, rax);
         }
-        for (uint32_t op = kCapOpExtMin; op <= kCapOpLast; ++op) {
+        for (uint32_t op = kCapOpExtMin; op <= kCapOpHostedLast; ++op) {
             if (((cfg.ext_ops >> op) & 1u) == 0) continue;
             xh[op] = a.label();
             a.alu(Alu::Cmp, rbp, int32_t(op));

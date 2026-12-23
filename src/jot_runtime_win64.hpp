@@ -2897,10 +2897,15 @@ struct SupervisedResult {
 inline std::expected<SupervisedResult, std::string> ffi_call_wave_supervised(const ExecutableUnit& unit, const IrContract& contract,
                                                                              std::span<const GenericArg> args, const CapPolicy& policy,
                                                                              SupervisoryWatchdog& wd) {
-    if ((policy.allowed_caps & ~kKnownCapsMask) != 0) {
+    if ((contract.granted_caps & kFreestandingCapsMask) != 0) {  // Phase 4.9B: no hosted runtime has a Ring-0 HAL
+        wd.finish();
+        return std::unexpected(std::format("cap.policy_denied: @cap.grant({}) is freestanding: only jot build --format elf-kernel provides it",
+                                           cap_mask_text(contract.granted_caps & kFreestandingCapsMask)));
+    }
+    if ((policy.allowed_caps & ~kHostedCapsMask) != 0) {
         wd.finish();
         return std::unexpected(std::format("cap.policy_denied: unknown capability bits 0x{:x} in CapPolicy::allowed_caps",
-                                           policy.allowed_caps & ~kKnownCapsMask));
+                                           policy.allowed_caps & ~kHostedCapsMask));
     }
     if ((contract.granted_caps & ~policy.allowed_caps) != 0) {
         wd.finish();
