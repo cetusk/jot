@@ -18596,6 +18596,621 @@ void review_phase_4_8(const fs::path& dir,const phase445::Review& expect) {
     phase48::exercise({dir,true,expect});
 }
 
+// 52. Keep the fast checks independent of the bootstrap directory. In review,
+// compile the tools in a fresh source tree so previous suites cannot supply
+// outputs (or modified imports) to either compiler.
+namespace phase485 {
+using phase445::Review;
+using phase43::cli;
+using s1::put;
+using s4::change;
+using Args = std::vector<std::string>;
+constexpr const char* tools[]{"jotfmt","jotview","jotbuild","jotverify","jotc_ptx","jotc_arm64"};
+
+View data_view(std::string_view data) {
+    return {reinterpret_cast<const uint8_t*>(data.data()),data.size()};
+}
+
+struct Run {
+    fs::path dir;
+    Review expect;
+
+    bool test(bool ok,const std::string& name) const {
+        expect(ok,("4.8.5 "+name).c_str());
+        return ok;
+    }
+
+    phase43::Status run(const std::string& tool,Args args) const {
+        return s1::child(dir/(tool+".exe"),std::move(args),{},s1::ChildMode::Normal,120);
+    }
+
+    bool compile(const std::string& tool) const {
+        const auto input = "tools/"+tool+".jots";
+        const auto root = to_hex(merkle_root(s2::load(dir/input)));
+        const auto [rc,log] = cli(dir,"verify "+input+" --no-cache");
+        test(!rc && log.contains("RESULT: VERIFIED") && log.contains(root),input+" Stage 0 verification");
+        const auto [status,msg] = s1::child(dir/s3::compiler,{input,"--verify","--diag"});
+        test(!status && msg.contains(" cert=") && msg.contains(" ir_root="+root),input+" Stage 1 verification "+msg);
+        bool native = false;
+        for (const std::string fmt : {"pe-exe","elf-exe"}) {
+            const auto out = tool+(fmt==s3::native ? ".exe" : ".cross");
+            const auto [code,line] = s1::child(dir/s3::compiler,{input,out,fmt});
+            const auto bytes = file25(dir/out);
+            const bool ok = test(!code && line==std::format("BUILT {} ({} B)\n",out,bytes.size()) &&
+                bytes.size()>64 && (fmt=="pe-exe" ? bytes.starts_with("MZ") :
+                bytes.starts_with("\x7f""ELF") && Image25(data_view(bytes)).u16(16)==3),input+" "+fmt+" "+line);
+            if (fmt==s3::native) native = ok;
+            std::printf("[4.8.5] %s %s %s\n",tool.c_str(),fmt.c_str(),s3::digest(bytes).c_str());
+        }
+        return native;
+    }
+};
+
+void formatter(const Run& q) {
+    put(q.dir/"fmt.jots","@unit   fmt\r\n@const bytes Msg = utf8(\"a  b\\x41\\xFF\\n\")\r\n");
+    for (const std::string file : {"fmt.jots","examples/dot_f64.jots","examples/cli_multi_greet.jots"}) {
+        const auto ir = parse(file25(q.dir/file));
+        const auto canonical = format_jots(ir), root = to_hex(merkle_root(ir));
+        for (const bool json : {false,true}) {
+            auto oracle = cli(q.dir,"fmt "+file+(json ? " --json" : ""));
+            const auto result = q.run("jotfmt",json ? Args{file,"--json"} : Args{file});
+            // cmd_fmt (src/jot_main.cpp:828) prints the JSON record in CRT
+            // text mode. Compare all object bytes and report the transport
+            // difference separately from escapes inside the JSON strings.
+            if (json && file=="examples/dot_f64.jots")
+                q.test(!oracle.first && oracle==result,"jot fmt --json exact stdout including record terminator");
+            if (json && s3::windows && oracle.second.ends_with("\r\n"))
+                oracle.second.erase(oracle.second.size()-2,1);
+            q.test(!oracle.first && oracle==result && (json ? result.second.contains("jot.fmt/1") &&
+                ProjectionJson{result.second}.valid() : result.second==canonical),"fmt "+file+(json ? " JSON" : " LF"));
+        }
+        fs::remove(q.dir/"fmt.jotb");
+        const auto bytes = serialize_jotb(ir);
+        q.test(!q.run("jotfmt",{file,"--encode-jotb","fmt.jotb"}).first &&
+               file25(q.dir/"fmt.jotb")==Image25(bytes).bytes,"JOTB encode "+file);
+        q.test(q.run("jotfmt",{"--decode-jotb","fmt.jotb"})==phase43::Status{0,canonical},"JOTB decode "+file);
+        q.test(q.run("jotfmt",{file,"--check-bijection"})==phase43::Status{0,"BIJECTION OK merkle_root="+root+"\n"},
+               "bijection "+file);
+        q.test(q.run("jotfmt",{file,"--merkle-root"})==phase43::Status{0,root+"\n"},"single root "+file);
+    }
+    const std::string file = "examples/cli_multi_greet.jots";
+    const auto resolved = to_hex(merkle_root(s2::load(q.dir/file)));
+    q.test(resolved!=to_hex(merkle_root(parse(file25(q.dir/file)))) &&
+           q.run("jotfmt",{file,"--merkle-root","--resolve-imports"})==phase43::Status{0,resolved+"\n"},"resolved root "+file);
+
+    const auto bad = [&](const Bytes& bytes,const char* name) {
+        put(q.dir/"bad.jotb",Image25(bytes).bytes);
+        q.test(!deserialize_jotb(bytes) && q.run("jotfmt",{"--decode-jotb","bad.jotb"}).first==2,
+               std::string("strict JOTB ")+name);
+    };
+    auto bytes = serialize_jotb(parse("@unit abc\n"));
+    bad(Bytes(bytes.begin(),bytes.begin()+11),"short header");
+    bad(Bytes(bytes.begin(),bytes.end()-1),"short body");
+    bytes.push_back(0);
+    bad(bytes,"trailing byte");
+    bytes.pop_back();
+    for (const auto& [at,name] : std::array<std::pair<size_t,const char*>,3>{{
+            {0,"magic"},{4,"version"},{bytes.size()-5,"has_block"}}}) {
+        auto changed = bytes;
+        changed.at(at) = 2;
+        bad(changed,name);
+    }
+    bytes.at(bytes.size()-6) = ' ';
+    bad(bytes,"non-canonical header");
+    auto nested = parse("@d {\n  leaf\n}\n");
+    auto* stmt = &nested.directives.front().body.front();
+    for (unsigned i=0;i<kMaxNesting;++i) {
+        stmt->has_block = true;
+        stmt->body.emplace_back();
+        stmt = &stmt->body.back();
+        stmt->head = "leaf";
+    }
+    bad(serialize_jotb(nested),"depth 17");
+}
+
+
+// Compare the policy dispatchers before relocation, including every fixup.
+// A long LZ match with bit 15 set points into the basic dispatcher.
+void dispatcher(const ConstPool& pool,bool win) {
+    namespace rt = aot::exe;
+    const auto os = win ? rt::Os::Windows : rt::Os::Linux;
+    const auto cfg = rt::stage1_policy_config();
+    const auto layout = rt::exe_layout(os,cfg);
+    check(cfg.dynamic_policy && !cfg.policy.any() && cfg.ro_policy==rt::kStage1PolicyRo &&
+          rt::nt_sandbox(os,cfg)==win && (!win || (layout.nt_at>=layout.pool_at+sizeof(rt::PoolState) &&
+          layout.nt_at%64==0 && layout.bytes==layout.nt_at+sizeof(rt::NtState))),"4.8.5 dynamic policy layout");
+    rt::Asm code;
+    rt::emit_dispatch(code,os,cfg);
+    check(code.resolve(),"4.8.5 unresolved dispatcher branch");
+    const auto table = [&](const std::string& name) {
+        const auto* t = pool.find(name);
+        check(t!=nullptr,name);
+        return View(pool.bytes).subspan(t->offset,t->size);
+    };
+    const std::string name = win ? "DISPATCH_POL_WIN" : "DISPATCH_POL_LINUX";
+    const auto dict = table(win ? "DISPATCH_WIN" : "DISPATCH_LINUX");
+    const auto packed = table(name);
+    const auto n = Image25(packed).u64(0);
+    check(n<=packed.size()-8,name+" LZ length");
+    const auto in = packed.subspan(8,size_t(n));
+    Bytes out;
+    for (size_t i=0;i<in.size();) {
+        const auto tag = in[i++];
+        if (tag<64) {
+            const size_t count = size_t(tag)+1;
+            check(count<=in.size()-i,name+" literal");
+            for (const auto b : in.subspan(i,count)) out.push_back(b);
+            i += count;
+            continue;
+        }
+        const bool far_match = tag>=128;
+        const size_t count = (tag & (far_match ? 127u : 63u))+3;
+        check(in.size()-i>=(far_match ? 2u : 1u),name+" match");
+        const size_t d = far_match ? size_t(in[i])+256u*in[i+1] : size_t(in[i])+1;
+        i += far_match ? 2 : 1;
+        if (d>=32768) {
+            check(d-32768+count<=dict.size(),name+" dictionary");
+            for (const auto b : dict.subspan(d-32768,count)) out.push_back(b);
+        } else {
+            check(d && d<=out.size(),name+" distance");
+            for (size_t j=0;j<count;++j) out.push_back(out[out.size()-d]);
+        }
+    }
+    check(out.size()>=code.b.size() && out.size()-code.b.size()<64 &&
+          std::ranges::equal(View(out).first(code.b.size()),code.b) &&
+          std::ranges::all_of(View(out).subspan(code.b.size()),[](auto b){return b==0xcc;}),name+" emitted bytes");
+    const auto rows = table(name+"_FIX");
+    check(rows.size()==8*code.fixes.size(),name+" relocation count");
+    size_t at = 0;
+    for (const auto& fix : code.fixes) {
+        auto off = fix.off;
+        auto sym = unsigned(fix.sym);
+        if (fix.sym==rt::Sym::Ro && off>=rt::kStage1PolicyRo) {
+            sym = 5;
+            off -= rt::kStage1PolicyRo;
+        } else if (fix.sym==rt::Sym::Ro && off>=rt::kStage1ParallelRo) {
+            sym = 4;
+            off -= rt::kStage1ParallelRo;
+        }
+        check(Image25(rows).u64(at)==(fix.at | (uint64_t(sym)<<16) | (uint64_t(off)<<32)),name+" RIP fixup "+std::to_string(at));
+        at += 8;
+    }
+}
+
+
+// Compare the shared JSON values without depending on indentation or the
+// extra machine-code evidence emitted only by Stage 0.
+std::string_view field(std::string_view json,const std::string& key) {
+    const auto pos = json.find("\""+key+"\":");
+    if (pos==json.npos) return {};
+    ProjectionJson cursor{json.substr(pos+key.size()+3)};
+    cursor.space();
+    const auto start = cursor.s;
+    if (!cursor.value(0)) return {};
+    return start.substr(0,start.size()-cursor.s.size());
+}
+
+void view(const Run& q) {
+    for (const std::string file : {"examples/fnv1a_hash_u8.jots","examples/vec3_scale_aos.jots","examples/result_sum_enum.jots",
+                                   "kernels/rt_pid_control_f32.jots","examples/cli_multi_greet.jots"}) {
+        const auto ir = s2::load(q.dir/file);
+        const auto root = to_hex(merkle_root(ir)), unit = ir.find("unit")->header;
+        const auto grant = ir.find("cap.grant")->header, fp = ir.find("axiom")->body.front().head;
+        for (const std::string mode : {"text","md","json","--explain","--explain --json"}) {
+            const bool explain = mode.starts_with("--"), json = mode.ends_with("json");
+            const auto [rc,a] = cli(q.dir,"view "+file+" "+(explain ? mode : "--format "+mode));
+            Args args = explain ? Args{file,"--explain"} : Args{file,"--format",mode};
+            if (explain && json) args.emplace_back("--json");
+            const auto [status,b] = q.run("jotview",args);
+            const auto both = [&](const std::string& str) {return a.contains(str) && b.contains(str);};
+            bool ok = !rc && !status && both(root) && both(unit);
+            if (!explain) ok &= both(grant) && both(fp);
+            if (json) {
+                ok &= ProjectionJson{a}.valid() && ProjectionJson{b}.valid() && both(explain ? "jot.explain/1" : "jot.projection/1");
+                const auto same = [&](const char* key) {return !field(a,key).empty() && field(a,key)==field(b,key);};
+                ok &= same("unit") && same("merkle_root");
+                if (explain) ok &= same("inliner") && same("wcet_budget_cycles");
+                else {
+                    ok &= same("cap_grant") && same("fp_mode");
+                    if (ir.find("type")) {
+                        const auto x = field(a,"types"), y = field(b,"types");
+                        ok &= !field(x,"size").empty() && field(x,"size")==field(y,"size") &&
+                              field(x,"name")==field(y,"name") && field(x,"align")==field(y,"align");
+                    }
+                }
+            }
+            q.test(ok,"view "+file+" "+mode);
+        }
+    }
+}
+
+void witness(const Run& q) {
+    const std::string file = "examples/cli_multi_greet.jots";
+    const auto [rc,msg] = q.run("jotverify",{file,"--witness-out","proof.json"});
+    const auto proof = file25(q.dir/"proof.json");
+    const auto [status,out] = q.run("jotview",{file,"--explain","--witness","proof.json","--json"});
+    q.test(!rc && !status && msg.starts_with("VERIFIED") && ProjectionJson{proof}.valid() &&
+           proof.contains("jot.verify.witness/1") && ProjectionJson{out}.valid() && out.contains("jot.explain/1") &&
+           out.contains(proof.substr(0,proof.find_last_of('}')+1)),"jotverify witness merged in jotview");
+}
+
+
+void policy(const Run& q) {
+    const auto box = q.dir/"box";
+    fs::create_directory(box);
+    put(box/"in","test");
+    put(q.dir/"outside","original");
+#ifndef _WIN32
+    fs::create_symlink(q.dir/"outside",box/"link");
+#endif
+    const auto build = [&](std::string input,Args flags) {
+        Args args{input,"app.exe",s3::native};
+        args.insert(args.end(),flags.begin(),flags.end());
+        fs::remove(q.dir/"app.exe");
+        const auto [rc,msg] = q.run("jotbuild",args);
+        return q.test(!rc && fs::is_regular_file(q.dir/"app.exe"),"build "+input+" "+msg);
+    };
+    const std::string copy = "examples/cli_copy_upper.jots";
+    if (build(copy,{"--sandbox","box"})) {
+        const auto plain = file25(q.dir/"app.exe");
+        q.test(q.run("app",{"in","out"})==phase43::Status{0,"OK\n"} && file25(box/"out")=="TEST" &&
+               !fs::exists(q.dir/"out"),"sandbox relative read and write");
+        Args paths{"../outside",(q.dir/"outside").string()};
+#ifndef _WIN32
+        paths.emplace_back("link");
+#endif
+        for (const auto& path : paths) {
+            q.test(q.run("app",{path,"never"}).first==2 && !fs::exists(box/"never"),"sandbox read "+path);
+            q.test(q.run("app",{"in",path}).first==4 && file25(q.dir/"outside")=="original","sandbox write "+path);
+        }
+        if (build(copy,{"--sandbox","box","--emit-map"})) {
+            q.test(file25(q.dir/"app.exe")==plain,"emit-map identical image");
+            const auto raw = file25(q.dir/"app.exe.jotmap");
+            const auto map = aot::decode_jotmap(data_view(raw));
+            const auto source = file25(q.dir/copy);
+            const auto lines = size_t(std::ranges::count(source,'\n'));
+            q.test(map && !map->rows.empty() && !map->files.empty() && map->files.front().ends_with("cli_copy_upper.jots") &&
+                std::ranges::any_of(map->rows,[&](const auto& row) {
+                    return row.line>0 && row.line<=lines && map->describe(row.pc).contains("cli_copy_upper.jots:"+std::to_string(row.line));
+                }) && map->describe(UINT32_MAX).empty(),"decode JOT-MAP/1 and resolve a source PC");
+        }
+    }
+    if (build(copy,{"--max-parallel-threads","2"}))
+        q.test(q.run("app",{"outside","plain"})==phase43::Status{0,"OK\n"} &&
+               file25(q.dir/"plain")=="ORIGINAL","dynamic policy ordinary path");
+    const phase44::Environment listed("ALLOW_A","yes"), other("OTHER_B","hidden");
+    for (const std::string allow : {"ALLOW_A",""}) {
+        phase44::Probe p;
+        p.eq("cap.args_copy(0, V, 64)","7");
+        p.eq("cap.env_get(V, 7, B, 64)",allow.empty() ? "%none" : "3");
+        p.eq("cap.args_copy(1, V, 64)","7");
+        p.eq("cap.env_get(V, 7, B, 64)","%none");
+        p.eq("cap.net_resolve(HOST, 9, M, 1)","1");
+        p.eq("load.scalar<u64>(M, 0)","2130706433");
+        p.eq("cap.net_resolve(IP, 9, M, 1)","1");
+        p.eq("cap.net_resolve(ADDR, 9, M, 1)","%none");
+        p.add("%s:u64 = cap.net_udp_bind(2130706433, 0)");
+        p.eq("cap.net_close(%s)","0");
+        put(q.dir/"policy.jots",phase44::unit("args,env,net",p.body(),phase47::tables+"@const bytes ADDR = utf8(\"192.0.2.1\")\n"));
+        if (build("policy.jots",{"--net-loopback-only","--env-allow",allow})) {
+            const auto rc = q.run("app",{"ALLOW_A","OTHER_B"}).first;
+            q.test(!rc,"env allow '"+allow+"' and loopback, probe "+std::to_string(rc));
+        }
+    }
+    if (build("examples/cli_parallel_mc.jots",{"--max-parallel-threads","2"}))
+        for (auto threads : {"1","8"}) {
+            const auto [rc,msg] = q.run("app",{"20000000",threads});
+            q.test(!rc && msg.contains("digest=0x6f1b19bb1798071a\n"),std::string("parallel digest T=")+threads);
+        }
+    const std::string dot = "examples/dot_f64.jots";
+    for (const std::string format : {"dll","elf-so"}) {
+        fs::remove(q.dir/"api.h");
+        fs::remove(q.dir/"api.rs");
+        const auto [rc,msg] = q.run("jotbuild",{dot,"ffi.bin",format,"--emit-c-header","api.h","--emit-rs","api.rs"});
+        const auto h = file25(q.dir/"api.h"), rs = file25(q.dir/"api.rs");
+        const auto root = to_hex(merkle_root(s2::load(q.dir/dot)));
+        if (q.test(!rc,"FFI build "+format+" "+msg)) {
+            const auto image = file25(q.dir/"ffi.bin");
+            const auto layout = s4::layout(Image25(data_view(image)),"jot_dot_f64",format=="dll");
+            const auto digest = s3::digest(layout.record);
+            q.test(h.contains("double jot_dot_f64(uint64_t N, const double* A, const double* B);") &&
+                   rs.contains("pub fn jot_dot_f64(N: u64, A: *const f64, B: *const f64) -> f64;") &&
+                   h.contains(root) && rs.contains(root) && h.contains(digest) && rs.contains(digest) &&
+                   layout.record.contains("sha256_text="+s3::digest(layout.text)) &&
+                   layout.record.contains("ir_root="+root),"FFI signatures and provenance "+format);
+        }
+        fs::remove(q.dir/"denied");
+        q.test(q.run("jotbuild",{dot,"denied",format,"--net-loopback-only"}).first!=0 &&
+               !fs::exists(q.dir/"denied"),"reject policy "+format);
+    }
+    put(q.dir/"pure.jots",phase41::module(1));
+    q.test(q.run("jotbuild",{"pure.jots","denied",s3::native,"--sandbox","box"}).first!=0 &&
+           !fs::exists(q.dir/"denied"),"reject policy without capabilities");
+}
+
+
+
+void verify(const Run& q) {
+    const auto [rc,out] = q.run("jotverify",{"--self-test"});
+    q.test(!rc && out.contains("SELFTEST PASS") && out.contains("cdcl runs"),"CDCL and BV-SMT self-test");
+    for (const std::string file : {"examples/dot_f64.jots","kernels/rt_pid_control_f32.jots","examples/app_kvdb.jots",
+                                   "stage1/jotc.jots","tools/jotverify.jots"}) {
+        const auto ir = s2::load(q.dir/file);
+        const auto [status,line] = q.run("jotverify",{file});
+        q.test(!status && line.starts_with("VERIFIED "+ir.find("unit")->header+" ") &&
+               line.contains("merkle_root="+to_hex(merkle_root(ir))),"jotverify "+file+" "+line.substr(0,200));
+    }
+    const auto reject = [&](const std::string& source,const std::string& code,const std::string& label,bool model=false) {
+        put(q.dir/"reject.jots",source);
+        const auto [status,json] = q.run("jotverify",{"reject.jots","--json"});
+        const auto diagnostics = field(json,"diagnostics");
+        const auto example = field(diagnostics,"counterexample");
+        q.test(status==1 && ProjectionJson{json}.valid() && field(json,"verdict")=="\"REJECTED\"" &&
+               diagnostics.contains("\""+code+"\"") && (!model || example.contains('=')),
+               "jotverify "+label+" expected "+code+" got "+std::string(diagnostics.substr(0,220)));
+    };
+    const auto unit = phase44::unit("none","wave.return(%z)");
+    reject(change(unit,"  req region.disjoint(V, B)\n",""),"ir.disjoint_missing","missing V,B");
+    const auto ring = format_jots(s2::load(q.dir/"stdlib/ringbuf_u64.jots"));
+    reject(change(ring,"head:u64","head:RingHdr"),"ir.type_cycle","recursive RingHdr");
+    reject(change(ring,"tail:u64 @offset(8)","tail:u64 @offset(0)"),"ir.type_field_overlap","overlapping fields");
+    reject(change(ring,"tail:u64 @offset(8)","tail:u64 @offset(4)"),"ir.type_field_misaligned","misaligned field");
+    reject(phase44::unit("random","%v:u64 = cap.random_bytes(BUF, 1)\n  wave.return(%v)",
+                         "@const bytes BUF = utf8(\"a\")\n"),"ir.const_mutable","immutable destination");
+    for (const std::string proof : {"zero_alloc()","wcet_cycles(1000000)"}) {
+        const auto src = phase44::unit("clock","%x:u64 = cap.last_error()\n  wave.return(%x)");
+        reject(change(src,"ensures writes","req proof."+proof+"\n  ensures writes"),
+               proof.starts_with("wcet") ? "wcet.blocking_cap" : "rt.forbidden_cap","last_error "+proof);
+    }
+    const auto blocking = phase44::unit("stdio","%x:u64 = cap.stdio_read(B, 1)\n  wave.return(%x)");
+    reject(change(blocking,"ensures writes","req proof.wcet_cycles(1000000)\n  ensures writes"),
+           "wcet.blocking_cap","blocking stdio under WCET");
+    const auto utf8 = format_jots(s2::load(q.dir/"stdlib/str_utf8_search.jots"));
+    reject(change(utf8,"%i + 131 < N","%i + 126 < N"),"ir.byte_bounds_missing","ascii_mask32 missing final byte");
+    const auto load = change(phase47::branch,phase47::store47,"%read:u64 = struct.load_elem(V, 0, data, %k)");
+    reject(phase47::guarded(load,"i64"),"ir.elem_bounds","signed struct index");
+    reject(phase47::guarded(change(load,"%k, 8","8, %k")),"ir.elem_bounds","reversed struct guard");
+    reject(phase47::guarded(change(load,"%read:u64","%t:u64 = iadd(%k, 1)\n  }\n  wave.else {\n    %read:u64")),
+           "ir.elem_bounds","struct index in else");
+    reject(change(phase445::parallel(),"store.scalar(Out, %c,","store.scalar(Out, 0,"),"parallel.race_write","worker partition");
+
+    // As in Phase 4.7, only the offset varies. Never execute the rejected units.
+    for (const std::string op : {"net_send_at","fs_fd_read_at"}) {
+        const auto source = phase44::unit(op=="net_send_at" ? "args,net" : "args,fs_read",
+            "%off:u64 = cap.args_count()\n  %n:u64 = cap."+op+"(0, V, %off, 2)\n  wave.return(%n)");
+        reject(source,"tier2.p24_cap_bounds",op+" unbounded offset",true);
+    }
+    const auto dot = format_jots(s2::load(q.dir/"examples/dot_f64.jots"));
+    const auto strict = change(dot,"bounded_reassoc","strict_ieee");
+    reject(strict,"tier1.strict_fma_contraction","unlicensed ffma");
+    reject(strict,"tier1.strict_reassoc","reduce.add");
+    reject(change(dot,"gamma_f64","gamma_f32"),"tier1.gamma_precision","gamma precision");
+    reject(change(dot,"ceil_div(N, 16) + 8","1"),"tier1.gamma_budget_exceeded","gamma budget");
+    reject(change(unit,"steps = 64","steps = 63"),"tier2.terminates_witness","64 trips, budget 63",true);
+    reject(change(unit,"%i < 64","%i < 63"),"tier2.counterexample","affine i=63",true);
+    const auto masked = phase43::program("N:u64, V:region_mut<u64,N>, x:u64","N, V, x","N=>rcx, V=>rdx, x=>r8",
+        "wave.for %i = 0 to N step 1 {\n    proof.terminates(steps = N)\n    proof.affine_bounds(%i < N)\n"
+        "    store.scalar(V, %i, x)\n  }\n  %mask:u64 = isub(N, 1)\n  %slot:u64 = bit.and(x, %mask)\n  "
+        "store.scalar(V, %slot, x)\n  wave.return(x)",
+        "req proof.align(V, 8)\n  req proof.size(N <= 64)\n  req proof.pow2(N)\n  ensures writes(V)");
+    put(q.dir/"pow2.jots",masked);
+    q.test(!q.run("jotverify",{"pow2.jots"}).first,"pow2 mask with declared extent");
+    reject(change(masked,"  req proof.pow2(N)\n",""),"tier2.pow2_mask","pow2 zero extent",true);
+    // stdlib/ringbuf_u64.jots:16, remove just the power-of-two requirement.
+    // Stage 0 tier1.p23_mask rejects both accesses. The self-hosted verifier
+    // reports both masks proved (tools/verify/sat_smt.jots:4762,4880-4895).
+    put(q.dir/"mask.jots",change(ring,"  req proof.pow2(Cap)\n",""));
+    const auto [zero,reference] = cli(q.dir,"verify mask.jots --no-cache --json");
+    const auto [one,actual] = q.run("jotverify",{"mask.jots","--json"});
+    q.test(zero && reference.contains("tier1.p23_mask") && one==1 &&
+           (actual.contains("tier1.p23_mask") || actual.contains("tier2.pow2_mask")),
+           "jotverify ringbuf missing proof.pow2(Cap) at stdlib/ringbuf_u64.jots:16");
+}
+
+
+bool hash_field(std::string_view json,const char* key,const Digest& hash) {
+    return field(json,key)=="\""+to_hex(hash)+"\"";
+}
+
+void ptx(const Run& q) {
+    for (const std::string unit : {"gpu_flash_attn_f32","gpu_gemm_f32","gpu_physics_broadphase_f32","gpu_reduce_sum_f32",
+                                   "gpu_rigid_step_f32","axpy_f32","rt_pid_control_f32","rt_rigid_step_f32","triad_nt_f32"}) {
+        const auto file = (unit=="axpy_f32" ? "examples/" : "kernels/")+unit+".jots";
+        const auto ir = s2::load(q.dir/file);
+        for (const std::string sm : {"sm_75","sm_80","sm_86","sm_89"}) {
+            const auto artifact = require(aot::emit_ptx(ir,PtxBuildOptions{sm}));
+            const auto& c = artifact.build.cert;
+            const auto [rc,json] = q.run("jotc_ptx",{file,"--verify","--arch",sm,"--json"});
+            const auto cycles = c.wcet_upper_cycles==UINT64_MAX ? "null" : std::to_string(c.wcet_upper_cycles);
+            q.test(!rc && c.verified && ProjectionJson{json}.valid() && field(json,"verdict")=="\"VERIFIED\"" &&
+                hash_field(json,"cert_digest",c.cert_digest) && hash_field(json,"params_digest",c.params_digest) &&
+                hash_field(json,"disjoint_digest",c.disjoint_digest) && hash_field(json,"ir_root",merkle_root(ir)) &&
+                field(json,"wcet_upper_cycles")==cycles,"PTX certificate "+unit+" "+sm);
+            fs::remove(q.dir/"kernel.ptx");
+            const auto [status,msg] = q.run("jotc_ptx",{file,"kernel.ptx","--arch",sm});
+            const auto text = file25(q.dir/"kernel.ptx");
+            const auto body = ptx_artifact_body(text);
+            q.test(!status && text==artifact.text && body && verify_ptx_kernel(ir,*body).cert_digest==c.cert_digest,
+                   "PTX bytes "+unit+" "+sm+" "+msg);
+        }
+    }
+
+    // Replay Suite 42 modules through the standalone raw PTX reader.
+    PtxPolicy policy;
+    policy.allow_approx = false;
+    policy.require_bank_conflict_free = true;
+    policy.max_wcet_cycles = 100000;
+    for (const std::string body : {"trap;","call f;","brx.idx %r0, table;",".local .u32 scratch[4];",
+            "mov.u64 %r1,1;","add.u64 %p,%r0,1;","ld.shared.u32 %r1,[S+256];","ld.shared.u32 %r1,[S+2];",
+            "ex2.approx.f32 %f,%f;","@%p bra L; bar.sync 0; L: mov.u32 %r0,1;",
+            "mov.u32 %r1,S; mad.lo.u32 %r2,%r0,8,%r1; ld.shared.u32 %r3,[%r2];",
+            "@%p bra B; A: bra B; B: @%p bra A;",
+            "mov.u32 %r1,0; L: add.u32 %r1,%r1,1; setp.ne.u32 %p,%r1,0; @%p bra L;"}) {
+        const auto text = phase42::module(std::string(phase42::regs)+".reg .f32 %f; .shared .u32 S[64]; "+
+                                           std::string(phase42::tid)+body+" ret;");
+        const auto c = verify_ptx_kernel(text,policy);
+        put(q.dir/"reject.ptx",text);
+        const auto [rc,json] = q.run("jotc_ptx",{"--verify-ptx","reject.ptx","--wcet","100000","--json"});
+        q.test(!c.verified && !c.diagnostics.empty() && rc==1 && ProjectionJson{json}.valid() &&
+            field(json,"verdict")=="\"REJECTED\"" && std::ranges::all_of(c.diagnostics,[&](const auto& d) {
+                return field(json,"diagnostics").contains("\""+d.code+"\"");
+            }),"PTX raw "+body+" "+std::string(field(json,"diagnostics").substr(0,140)));
+    }
+}
+
+
+void arm_raw(const Run& q) {
+    constexpr uint32_t ret = 0xd65f03c0;
+    const auto reject = [&](std::initializer_list<uint32_t> words,const std::string& reason,
+                            Arm64VerifyPolicy policy={},Args flags={}) {
+        const auto code = arm_bytes(words.begin(),words.size());
+        const auto c = verify_arm64_machine_code(code,{},policy);
+        put(q.dir/"reject.bin",Image25(code).bytes);
+        Args args{"--verify-bin","reject.bin","--json"};
+        args.insert(args.end(),flags.begin(),flags.end());
+        const auto [rc,json] = q.run("jotc_arm64",args);
+        q.test(phase425::rejected(c,reason) && rc==1 && ProjectionJson{json}.valid() &&
+               field(json,"diagnostics").contains("\""+reason+"\"") && field(json,"verdict")=="\"REJECTED\"",
+               "ARM64 raw "+reason+" "+std::string(field(json,"diagnostics").substr(0,130)));
+        q.test(hash_field(json,"cert_digest",c.cert_digest),"ARM64 raw digest "+reason+" expected "+to_hex(c.cert_digest)+
+               " got "+std::string(field(json,"cert_digest")));
+    };
+    for (const auto& [op,reason] : std::array<std::pair<uint32_t,const char*>,9>{{
+        {0xd4000001,"hazard.syscall"},{0xd4200000,"hazard.trap"},{0xd53b4200,"hazard.privileged"},
+        {0xd50b7e20,"hazard.rowhammer"},{0xd61f0000,"hazard.indirect_branch"},{0x94000001,"abi.call"},
+        {0xd2800012,"abi.platform_reg"},{0xd2800013,"abi.nonvolatile_reg"},{0x10000000,"abi.pc_relative"}}})
+        reject({op,ret},reason);
+    for (const uint32_t stack : {16384u,16385u}) {
+        const Arm64VerifyPolicy frame{true,true,1,stack,{{"fn0",0,12,true,8192}}};
+        reject({0xd1400bff,0x91400bff,ret},stack==16384 ? "abi.frame_too_large" : "abi.arm64_stack_bound",frame,
+               {"--span","0:12","--max-depth","1","--max-stack",std::to_string(stack),"--max-scratch","8192"});
+    }
+    Arm64VerifyPolicy p;
+    p.rt.wcet_budget = 20;
+    p.rt.gpr_max[0] = 100;
+    const Args flags{"--wcet","20","--gpr-max","0:100"};
+    reject({0xd1000400,0xb5ffffe0,ret},"wcet.unbounded_loop",p,flags);
+    reject({0xb4000041,0xd503201f,0xb5ffffe0,ret},"wcet.irreducible",p,flags);
+    reject({0xb4000060,0xd1000400,0xb5ffffe0,ret},"wcet.budget_exceeded",p,flags);
+}
+
+void arm(const Run& q) {
+    Args files;
+    for (const std::string name : {"dot_f64","norm_l2_f64","vec3_scale_aos","result_sum_enum","fnv1a_hash_u8",
+            "binary_search_u64","eval_bytecode_switch","modular_hash_pipeline","multi_acc_spill_f64"})
+        files.push_back("examples/"+name+".jots");
+    for (const std::string name : {"vec_push_filter_u64","str_utf8_search","hashmap_u64","ringbuf_u64","sort_shell_u64"})
+        files.push_back("stdlib/"+name+".jots");
+    for (const std::string name : phase35::kernels) files.push_back("kernels/"+name+".jots");
+    for (const std::string name : {"rt_pid_control_f32","rt_rigid_step_f32","rt_audio_biquad_f32","ecs_physics_step_f32"})
+        files.push_back("kernels/"+name+".jots");
+    for (const auto& file : files) {
+        const auto ir = s2::load(q.dir/file);
+        const auto compiled = compile_arm64_unit(ir);
+        if (!q.test(bool(compiled),"ARM64 Stage 0 "+file)) continue;
+        const auto c = verify_arm64_unit(*compiled,merkle_root(ir));
+        const auto [rc,json] = q.run("jotc_arm64",{file,"--verify","--json"});
+        q.test(!rc && c.verified && ProjectionJson{json}.valid() && field(json,"verdict")=="\"VERIFIED\"" &&
+               json.contains(c.extended ? "JOT-ARM64-CERT/2" : "JOT-ARM64-CERT/1") &&
+               hash_field(json,"cert_digest",c.cert_digest) && hash_field(json,"sha256_code",c.sha256_code) &&
+               hash_field(json,"ir_root",c.sha256_ir) &&
+               field(json,"wcet_upper_cycles")== (c.wcet_upper_cycles ? std::to_string(c.wcet_upper_cycles) : "null") &&
+               field(json,"wcet_budget_cycles")==std::to_string(c.rt.wcet_budget),"ARM64 certificate "+file);
+        fs::remove(q.dir/"arm.o");
+        const auto [status,msg] = q.run("jotc_arm64",{file,"arm.o","elf-obj"});
+        if (file=="kernels/spmv_csr_f32.jots") {
+            // The host must supply the sealed CSR gate. Neither AOT compiler
+            // exposes an ordinary C entry for this otherwise certified unit.
+            const auto [result,log] = cli(q.dir,"build "+file+" --arch arm64 --format elf-obj --no-cache -o sealed.o");
+            q.test(result && log.contains("aot.unsupported_abi") && status && msg.contains("aot.unsupported_abi") &&
+                   !fs::exists(q.dir/"arm.o") && !fs::exists(q.dir/"sealed.o"),"ARM64 sealed CSR host gate");
+            continue;
+        }
+        const auto bytes = file25(q.dir/"arm.o");
+        const Image25 image(data_view(bytes));
+        if (!q.test(!status && bytes.size()>64 && image.u16(16)==1 && image.u16(18)==183,
+                    "ARM64 ELF object "+file+" "+msg)) continue;
+        const auto sh = image.u64(40);
+        const auto names = image.u64(sh+64*image.u16(62)+24);
+        View code;
+        for (size_t i=1;i<image.u16(60);++i) {
+            const auto h = sh+64*i;
+            if (image.name(names+image.u32(h))!=".text") continue;
+            const auto at = image.u64(h+24), len = image.u64(h+32);
+            if (image.u64(h+8)==6 && at<=bytes.size() && len<=bytes.size()-at)
+                code = data_view(bytes).subspan(at,len);
+        }
+        if (!q.test(std::ranges::equal(code,compiled->code),"ARM64 .text "+file)) continue;
+        const auto verified = verify_arm64_machine_code(code,merkle_root(ir),compiled->policy);
+        q.test(verified.verified && hash_field(json,"cert_digest",verified.cert_digest),"ARM64 independent TCB "+file);
+        if (file=="examples/dot_f64.jots" && verified.verified) {
+            Arm64EmuState state;
+            const double a[]{1,2,3,4,5}, b[]{5,4,3,2,1};
+            state.x[0] = 5;
+            state.x[1] = arm64_region_base(0);
+            state.x[2] = arm64_region_base(1);
+            std::vector<Arm64MemRegion> mem{{"A",state.x[1],arm_bytes(a,5),false},{"B",state.x[2],arm_bytes(b,5),false}};
+            q.test(emulate_arm64(code,verified,state,mem) &&
+                   (uint64_t(state.v[0][1])<<32 | state.v[0][0])==std::bit_cast<uint64_t>(35.0),
+                   "ARM64 self-hosted dot_f64 with tail");
+        }
+        if (file=="examples/fnv1a_hash_u8.jots" && verified.verified) {
+            Arm64EmuState state;
+            state.x[0] = 5;
+            state.x[1] = arm64_region_base(0);
+            std::vector<Arm64MemRegion> mem{{"B",state.x[1],arm_bytes("hello",5),false}};
+            q.test(emulate_arm64(code,verified,state,mem) && state.x[0]==0xa430d84680aabd0bull,
+                   "ARM64 self-hosted FNV-1a hello");
+        }
+    }
+    put(q.dir/"arm.jots",phase41::module(1));
+    for (const std::string fmt : {"elf-obj","elf-so","elf-exe"}) {
+        fs::remove(q.dir/"zero.bin");
+        fs::remove(q.dir/"one.bin");
+        const auto [rc,msg] = cli(q.dir,"build arm.jots --arch arm64 --no-cache --format "+fmt+" -o zero.bin");
+        const auto [status,line] = q.run("jotc_arm64",{"arm.jots","one.bin",fmt});
+        const auto bytes = file25(q.dir/"one.bin");
+        q.test(!rc && !status && bytes.size()>64 && Image25(data_view(bytes)).u16(18)==183 && bytes==file25(q.dir/"zero.bin"),
+               "ARM64 "+fmt+" byte parity "+line);
+    }
+    arm_raw(q);
+}
+
+} // namespace phase485
+
+void test_phase_4_8_5() {
+    for (const std::string name : phase485::tools) {
+        const auto ir = s2::load(phase42::root/"tools"/(name+".jots"));
+        check(verify_ir(ir).ok && ir.find("unit")->header==name,"4.8.5 Stage 0 IR "+name);
+        const auto binary = serialize_jotb(ir);
+        const auto decoded = deserialize_jotb(binary);
+        check(decoded && *decoded==ir && merkle_root(*decoded)==merkle_root(ir),"4.8.5 JOTB/1 "+name);
+        if (name=="jotbuild") {
+            const auto pool = build_const_pool(ir);
+            check(pool && *pool,"4.8.5 builder constant pool");
+            for (const bool win : {false,true}) phase485::dispatcher(**pool,win);
+        }
+    }
+}
+
+void review_phase_4_8_5(const fs::path& dir,const phase445::Review& expect) {
+    const phase485::Run q{dir/"qa485",expect};
+    fs::create_directory(q.dir);
+    for (const auto* sub : {"tools","lib","stage1","examples","stdlib","kernels"})
+        fs::copy(phase42::root/sub,q.dir/sub,fs::copy_options::recursive);
+    fs::copy_file(dir/s3::compiler,q.dir/s3::compiler);
+    std::set<std::string> ready;
+    for (const auto* tool : phase485::tools)
+        if (q.compile(tool)) ready.insert(tool);
+    if (ready.contains("jotfmt")) phase485::formatter(q);
+    if (ready.contains("jotview")) phase485::view(q);
+    if (ready.contains("jotbuild")) phase485::policy(q);
+    if (ready.contains("jotverify")) phase485::verify(q);
+    if (ready.contains("jotverify") && ready.contains("jotview")) phase485::witness(q);
+    if (ready.contains("jotc_ptx")) phase485::ptx(q);
+    if (ready.contains("jotc_arm64")) phase485::arm(q);
+}
+
 bool review_checks(const Example& dot, const Example& filter, std::span<const Example> lowerings, const WaveSuite& w,
                    const GemmFixture& gemm, const SiliconPhysicsProfile& profile, const AotFixture& nt, const Phase21& phase21,
                    const Phase22& phase22, const StdlibKernels& phase23, const Phase24& phase24, const s1::Examples& standalone,
@@ -18817,6 +19432,10 @@ bool review_checks(const Example& dot, const Example& filter, std::span<const Ex
     review_phase_4_8(bootstrap_dir,expect);
     const unsigned failed_48 = failures - failed_before_48;
     std::printf("[review] Phase 4.8: %u passed, %u failed\n", checks - before_48 - failed_48, failed_48);
+    const unsigned before_485 = checks, failed_before_485 = failures;
+    review_phase_4_8_5(bootstrap_dir,expect);
+    const unsigned failed_485 = failures - failed_before_485;
+    std::printf("[review] Phase 4.8.5: %u passed, %u failed\n", checks - before_485 - failed_485, failed_485);
     std::printf("[review] total: %u passed, %u failed\n", checks - failures, failures);
     return failures == 0;
 }
@@ -18881,10 +19500,10 @@ int main(int argc, char** argv) {
     if (argc == 3 && std::string_view(argv[1]) == "--suite") {
         const std::string_view n(argv[2]);
         const auto [end, ec] = std::from_chars(n.data(), n.data() + n.size(), selected);
-        if (ec != std::errc{} || end != n.data() + n.size() || selected > 51) selected = 0;
+        if (ec != std::errc{} || end != n.data() + n.size() || selected > 52) selected = 0;
     }
     if (argc != 1 && !review && !selected) {
-        std::fputs("usage: jot_tests [--review | --suite N (1..51)]\n", stderr);
+        std::fputs("usage: jot_tests [--review | --suite N (1..52)]\n", stderr);
         return 2;
     }
     const MxcsrGuard restore;
@@ -18907,7 +19526,7 @@ int main(int argc, char** argv) {
         };
         const Example& filter = filters[0];
         const TempCache bootstrap;
-        if (selected >= 35 && selected != 42) prepare_selected(bootstrap.path, selected);
+        if (selected >= 35 && selected != 42 && selected != 52) prepare_selected(bootstrap.path, selected);
         const auto dot_unit = fixture([&] { return test_unit(dot); });
         const auto filter_units = fixture([&] {
             std::vector<ExecutableUnit> units;
@@ -18928,7 +19547,7 @@ int main(int argc, char** argv) {
         const auto suite = [&](unsigned n, const char* name, auto test) {
             if (selected && selected != n) return;
             test();
-            std::printf("[%u/51] PASS  %s\n", n, name);
+            std::printf("[%u/52] PASS  %s\n", n, name);
         };
         suite(1, "IR codec, Merkle roots, SHA-256 and 4096 guarded decoder inputs", [&] {
             test_codec(dot);
@@ -19114,6 +19733,7 @@ int main(int argc, char** argv) {
         suite(51, "Phase 4.8 RFC vectors, zlib/PNG interoperability, HTTP, WAL, CLI and zero-libc applications", [&] {
             test_phase_4_8(bootstrap.path);
         });
+        suite(52, "Phase 4.8.5 self-hosted tool IR, JOTB roots and dynamic policy dispatchers", test_phase_4_8_5);
         if (review && !review_checks(dot, filter, filters, wave(), gemm(), profile(), nt(), p(), q(), lib(), caps(), standalone(), table(), bench(), bootstrap.path)) return 1;
         return 0;
     } catch (const std::exception& e) {
