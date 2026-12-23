@@ -155,9 +155,9 @@ C++23 製 Stage 0 処理系から脱却し、**`jot` 自身で書かれた独立
   - **4.8.5E**：`tools/jotc_arm64.jots`（ゼロリンカ AArch64 NEON 合成＋独立 `JOT-ARM64-CERT/2` TCB＋`elf-obj`/`elf-so`/`elf-exe`・全 35 ユニット・カーネル `cert_digest`/WCET/エミュレータ完全一致・86 ELF バイト一致・407 KB）
   - Windows MSVC（`/W4 /WX`）/ Linux GCC 13.3（`-Wall -Wextra -Werror`）両環境で **警告 0・52/52 スイート・2,303 Win / 2,307 Linux `--review` 検査全通過（新規 394 Win / 396 Linux 全 PASS・0 failed）**、Stage 1 不動点＆Linux Peak RSS（`616 / 1,608 KiB`）無劣化維持
   - **監査修正（Claude Opus 5.6 全コードベース監査・V1〜V5 / K1〜K3 / T1 / C1 / D1）**：`jotverify` は `proof.bounds` を公理ではなく証明義務として扱い（プログラム順に UNSAT のみ仮定）、名前をバイト比較し、表容量超過を `verify.capacity` で拒否／`lib/kv.jots` は WAL 途中破損を後続の有効フレーム走査で検出して切り詰めず、索引満杯を追記前に判定／全ツール＋`jot run --record` が入力・他出力への上書きを拒否／AEAD チャットの受信フレーム全量配送／DEFLATE の不完全符号木拒否。回帰検査を追加し **52/52 スイート・2,439 Win / 2,436 Linux `--review` 検査全通過**、`stage1/` 無変更
-- **Phase 4.9（構想・選択）**：革新応用実証（動的再構成バイナリ ＆ 検証済みマイクロカーネル）
-  - **4.9A：検証済み動的再構成バイナリ（Software-Defined Certified Silicon / `jot::MorphEngine`）**：固定 L0 `@axiom` のもとで、実行時の負荷・行列形状・疎率・デバイス変化に応じてバックグラウンドで特化 AVX2 / GPU PTX を ~10 ms で再合成 → 独立 Minimal TCB 検証 → `RW→RX` 封印 → 0 ジッター原子ホットスワップ（不正候補のライブ注入拒否まで視覚的に対比するリアルタイム・ブラウザデモ付）
-  - **4.9B：フリースタンディング `L3 @silicon` ＆ 検証済みマイクロカーネル実証（`jot-os` on QEMU x86-64）**：ベアメタル出力（Multiboot2/PVH 静的 ELF・MMIO/ポート I/O 隔離ゲート・ページテーブル・IDT/タイマー割込・WCET 保証スケジューラ・Capability IPC）により「`jot` のみで最小検証済み OS が動く」システム言語としての究極の実証を行う
+- **Phase 4.9（進行中）**：革新応用実証（動的再構成バイナリ ＆ 検証済みマイクロカーネル）
+  - **4.9A（進行中）：検証済み動的再構成バイナリ（Software-Defined Certified Silicon / `jot::MorphEngine`）** — [PHASE_4_9A_SPEC.md](PHASE_4_9A_SPEC.md)：固定 L0 `@axiom`（`axiom_digest` 固定）のもとで、実行時の負荷・選択率・ワーキングセット変化に応じてバックグラウンド ~10 ms で特化 AVX2 を再合成 → 独立 Minimal TCB＋ハイブリッド検証 → `RW→RX` 封印 → 0 ジッター原子ホットスワップ（不正候補 5 種のライブ注入拒否まで視覚的に対比する `jot morph --demo` ブラウザダッシュボード付）
+  - **4.9B（予定）：フリースタンディング `L3 @silicon` ＆ 検証済みマイクロカーネル実証（`jot-os` on QEMU x86-64）**：ベアメタル出力（Multiboot2/PVH 静的 ELF・MMIO/ポート I/O 隔離ゲート・ページテーブル・IDT/タイマー割込・WCET 保証スケジューラ・Capability IPC）により「`jot` のみで最小検証済み OS が動く」システム言語としての究極の実証を行う
 
 ---
 
