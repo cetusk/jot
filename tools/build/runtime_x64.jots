@@ -41,8 +41,7 @@
 }
 @fn cg_prune(Work:region_mut<u64, 524288>) -> u64 {
   proof.stack_bound(448)
-  %k1:u64 = const.u64(1)
-  %t1:u64 = call.direct(nl, Work, %k1)
+  %t1:u64 = call.direct(nl_1, Work)
   %t2:u64 = bit.shr(%t1, 12)
   %id:u64 = bit.and(%t2, 4095)
   %k0:u64 = const.u64(0)
@@ -62,15 +61,13 @@
     %t9:u64 = call.direct(na, Work, %id_1)
     %t10:u64 = bit.and(%t9, 4095)
     %uses:u64 = select.scalar(%t5, %t8, %t10)
-    %t11:u64 = call.direct(nl, Work, %id_1)
-    %after:u64 = bit.and(%t11, 4095)
+    %after:u64 = bit.and(%t3, 4095)
     %t12:u64 = call.direct(nl, Work, %after)
     %late:u64 = bit.and(%t12, 4095)
     %t13:bool = cmp.eq(%op, 34)
     %t14:u64 = call.direct(op_at, Work, %after)
     %t15:bool = cmp.eq(%t14, 36)
-    %t16:u64 = call.direct(op_at, Work, %after)
-    %t17:bool = cmp.eq(%t16, 35)
+    %t17:bool = cmp.eq(%t14, 35)
     %t18:u64 = call.direct(op_at, Work, %late)
     %t19:bool = cmp.eq(%t18, 36)
     %t20:bool = bit.and(%t17, %t19)
@@ -122,7 +119,7 @@
 @fn cg_uses(Work:region_mut<u64, 524288>) -> void {
   proof.stack_bound(704)
   %k1:u64 = const.u64(1)
-  %t1:u64 = call.direct(nl, Work, %k1)
+  %t1:u64 = call.direct(nl_1, Work)
   %id:u64 = bit.and(%t1, 4095)
   wave.while iter(%id_1 = %id) -> (%id_end) {
     proof.terminates(max_steps = 4194304)
@@ -154,12 +151,10 @@
   %t12:u64 = call.direct(depth_at, Work, id)
   %t13:bool = cmp.eq(%t11, %t12)
   %t14:bool = bit.and(%t10, %t13)
-  %t15:u64 = call.direct(nx, Work, id)
-  %t16:u64 = call.direct(fa, %t15)
+  %t16:u64 = call.direct(fa, %t1)
   %t17:bool = cmp.ne(%t16, %c)
   %t18:bool = bit.and(%t14, %t17)
-  %t19:u64 = call.direct(nx, Work, id)
-  %t20:u64 = call.direct(fb, %t19)
+  %t20:u64 = call.direct(fb, %t1)
   %t21:bool = cmp.ne(%t20, %c)
   %ret:bool = bit.and(%t18, %t21)
   wave.return(%ret)
@@ -210,8 +205,7 @@
     %stop:u64 = call.direct(fb, %t7)
     %t8:u64 = call.direct(nx, Work, %loop)
     %hi:u64 = call.direct(fb, %t8)
-    %t9:u64 = call.direct(nx, Work, %head_3)
-    %t10:u64 = call.direct(fa, %t9)
+    %t10:u64 = call.direct(fa, %t7)
     %low:u64 = call.direct(copy_source, Work, pre, %head_3, %t10)
     %t11:bool = call.direct(is_const, Work, %low)
     %t12:u64 = call.direct(ny, Work, %low)
@@ -228,17 +222,13 @@
     %t22:bool = cmp.eq(%t21, %hi)
     %t23:u64 = call.direct(op_at, Work, %hi)
     %t24:bool = cmp.eq(%t23, 6)
-    %t25:u64 = call.direct(nx, Work, %stop)
-    %t26:u64 = call.direct(fa, %t25)
     %t27:u64 = call.direct(nx, Work, %hi)
     %t28:u64 = call.direct(fa, %t27)
-    %t29:bool = cmp.eq(%t26, %t28)
+    %t29:bool = cmp.eq(%t21, %t28)
     %t30:bool = bit.and(%t24, %t29)
-    %t31:u64 = call.direct(nx, Work, %stop)
-    %t32:u64 = call.direct(fb, %t31)
+    %t32:u64 = call.direct(fb, %t20)
     %t33:u64 = call.direct(ny, Work, %t32)
-    %t34:u64 = call.direct(nx, Work, %hi)
-    %t35:u64 = call.direct(fb, %t34)
+    %t35:u64 = call.direct(fb, %t27)
     %t36:u64 = call.direct(ny, Work, %t35)
     %t37:bool = cmp.eq(%t33, %t36)
     %t38:bool = bit.and(%t30, %t37)
@@ -263,11 +253,10 @@
     proof.terminates(steps = 32)
     proof.affine_bounds(%k < 32)
     %at:u64 = iadd(123904, %k)
-    %k0:u64 = const.u64(0)
-    call.direct(st, Out, %at, %k0)
+    call.direct(st_0, Out, %at)
   }
   %k1:u64 = const.u64(1)
-  %t1:u64 = call.direct(nl, Work, %k1)
+  %t1:u64 = call.direct(nl_1, Work)
   %id:u64 = bit.and(%t1, 4095)
   %k0_1:u64 = const.u64(0)
   wave.while iter(%id_1 = %id, %n = %k0_1, %rest = %k0_1) -> (%id_end, %n_3, %rest_end) {
@@ -320,9 +309,7 @@
       %t22:u64 = call.direct(fa, %t21)
       %t23:bool = cmp.eq(%t22, %id_1)
       %t24:bool = bit.and(%t20, %t23)
-      %t25:u64 = call.direct(na, Work, %id_1)
-      %t26:u64 = bit.and(%t25, 4095)
-      %t27:bool = cmp.eq(%t26, 1)
+      %t27:bool = cmp.eq(%t14, 1)
       %t28:bool = bit.and(%t24, %t27)
       %t29:bool = bit.xor(%t28, 1)
       %own_3:bool = bit.and(%own_2, %t29)
@@ -351,8 +338,7 @@
       wave.yield(%n)
     }
     %t37:bool = cmp.eq(%id_1, %rest_2)
-    %t38:u64 = call.direct(ny, Work, %id_1)
-    %t39:u64 = bit.shr(%t38, 40)
+    %t39:u64 = bit.shr(%t4, 40)
     %t40:u64 = bit.and(%t39, 4095)
     %t41:u64 = select.scalar(%t37, %t40, %id_1)
     %t42:u64 = call.direct(nl, Work, %t41)
@@ -434,8 +420,7 @@
   wave.while iter(%go_1 = %go) -> (%go_end) {
     proof.terminates(max_steps = 4194304)
     wave.cond(%go_1)
-    %k1:u64 = const.u64(1)
-    %t2:u64 = call.direct(nl, Work, %k1)
+    %t2:u64 = call.direct(nl_1, Work)
     %id:u64 = bit.and(%t2, 4095)
     %k0:u64 = const.u64(0)
     wave.while iter(%id_1 = %id, %pre = %k0) -> (%id_end, %pre_2) {
@@ -466,8 +451,7 @@
     }
     wave.yield(%go_5)
   }
-  %k1_1:u64 = const.u64(1)
-  %t12:u64 = call.direct(nl, Work, %k1_1)
+  %t12:u64 = call.direct(nl_1, Work)
   %id_3:u64 = bit.and(%t12, 4095)
   wave.while iter(%id_4 = %id_3) -> (%id_end_1) {
     proof.terminates(max_steps = 4194304)
@@ -516,8 +500,7 @@
       %t5:u64 = call.direct(ny, Work, id)
       %t6:u64 = iadd(%t5, 1048576)
       %t7:bool = cmp.lt(%t6, 2097152)
-      %t8:u64 = call.direct(ny, Work, id)
-      %t9:u64 = bit.shl(%t8, 33)
+      %t9:u64 = bit.shl(%t5, 33)
       %t10:u64 = bit.or(1, %t9)
       %k0:u64 = const.u64(0)
       %r_1:u64 = select.scalar(%t7, %t10, %k0)
@@ -564,12 +547,10 @@
     %t10:u64 = call.direct(fa, %x)
     %p:u64 = call.direct(affine_row, Work, Out, loop, %t10)
     %q:u64 = call.direct(affine_row, Work, Out, loop, %b)
-    %t11:u64 = call.direct(ny, Work, %b)
-    %t12:u64 = call.direct(ny, Work, %b)
-    %t13:u64 = bit.and(%t12, 15)
+    %t13:u64 = bit.and(%t7, 15)
     %k1:u64 = const.u64(1)
     %t14:u64 = bit.shl(%k1, %t13)
-    %m:u64 = select.scalar(%t3, %t11, %t14)
+    %m:u64 = select.scalar(%t3, %t7, %t14)
     %t15:u64 = bit.shr(%p, 1)
     %one:u64 = bit.and(%t15, 4095)
     %t16:u64 = bit.shr(%q, 1)
@@ -600,8 +581,7 @@
     %t38:bool = cmp.lt(%t37, 2097152)
     %t39:bool = bit.and(%t36, %t38)
     %t40:bool = bit.or(%t1, %t3)
-    %t41:u64 = call.direct(ny, Work, %b)
-    %t42:bool = cmp.lt(%t41, 16)
+    %t42:bool = cmp.lt(%t7, 16)
     %t43:bool = bit.or(%t40, %t42)
     %good:bool = bit.and(%t39, %t43)
     %t44:u64 = bit.or(%one, %two_)
@@ -640,12 +620,10 @@
   %t4:u64 = call.direct(fa, y)
   %t5:u64 = bit.shr(%row, 1)
   %t6:u64 = bit.and(%t5, 4095)
-  %t7:u64 = bit.shl(%t6, 12)
-  %t8:u64 = bit.or(%t4, %t7)
+  %t8:u64 = call.direct(or_12, %t4, %t6)
   %t9:u64 = bit.shr(y, 12)
   %t10:u64 = bit.and(%t9, 3)
-  %t11:u64 = bit.shl(%t10, 24)
-  %t12:u64 = bit.or(%t8, %t11)
+  %t12:u64 = call.direct(or_24, %t8, %t10)
   %t13:u64 = bit.shr(%row, 13)
   %t14:u64 = bit.and(%t13, 1048575)
   %t15:u64 = bit.shl(%t14, 26)
@@ -677,7 +655,7 @@
     %go:bool = bit.and(%t10, %good)
     wave.cond(%go)
     %at:u64 = iadd(124928, %k)
-    call.direct(st, Out, %at, %k0)
+    call.direct(st_0, Out, %at)
     %k_1:u64 = iadd(%k, 1)
     wave.yield(%k_1)
   }
@@ -795,8 +773,7 @@
   %t1:u64 = call.direct(ny, Work, loop)
   %t2:u64 = bit.shr(%t1, 40)
   %end:u64 = bit.and(%t2, 4095)
-  %t3:u64 = call.direct(ny, Work, loop)
-  %step:u64 = bit.and(%t3, 65535)
+  %step:u64 = bit.and(%t1, 65535)
   %t4:u64 = bit.shr(key, 24)
   %scale:u64 = bit.and(%t4, 3)
   %t5:u64 = bit.shr(key, 12)
@@ -804,8 +781,7 @@
   %start:u64 = bit.and(key, 4095)
   %c:bool = cmp.ne(%v, 0)
   wave.if (%c) -> (%start_2:u64) {
-    %t6:u64 = call.direct(ny, Work, loop)
-    %t7:u64 = bit.shr(%t6, 16)
+    %t7:u64 = bit.shr(%t1, 16)
     %v_1:u64 = bit.and(%t7, 4095)
     store.scalar(Work, 145, %v_1)
     %t8:u64 = bit.shl(%start, 16)
@@ -813,12 +789,10 @@
     %t10:u64 = bit.shl(%v, 16)
     %t11:u64 = bit.or(9, %t10)
     %t12:u64 = call.direct(ir_const, Work, Out, %scale)
-    %t13:u64 = bit.shl(%t12, 28)
-    %t14:u64 = bit.or(%t11, %t13)
+    %t14:u64 = call.direct(or_28, %t11, %t12)
     %k0:u64 = const.u64(0)
     %t15:u64 = call.direct(ir_ctl, Work, %t14, %k0)
-    %t16:u64 = bit.shl(%t15, 28)
-    %t17:u64 = bit.or(%t9, %t16)
+    %t17:u64 = call.direct(or_28, %t9, %t15)
     %start_1:u64 = call.direct(ir_ctl, Work, %t17, %k0)
     wave.yield(%start_1)
   }
@@ -855,8 +829,7 @@
       wave.if (%c_2) {
         %k01:u64 = const.u64(18446742974197989375)
         %t30:u64 = bit.and(%y, %k01)
-        %t31:u64 = bit.shl(%cur, 16)
-        %t32:u64 = bit.or(%t30, %t31)
+        %t32:u64 = call.direct(or_16, %t30, %cur)
         call.direct(set_x, Work, %id_1, %t32)
         %disp:u64 = call.direct(ny, Work, %id_1)
         %k02:u64 = const.u64(18446744069414584320)
@@ -898,8 +871,7 @@
   %t50:u64 = imul(%step, %t49)
   %t51:u64 = bit.shl(%t50, %scale)
   %t52:u64 = call.direct(ir_const, Work, Out, %t51)
-  %t53:u64 = bit.shl(%t52, 28)
-  %t54:u64 = bit.or(%t48, %t53)
+  %t54:u64 = call.direct(or_28, %t48, %t52)
   %k0_1:u64 = const.u64(0)
   %next:u64 = call.direct(ir_ctl, Work, %t54, %k0_1)
   store.scalar(Work, 145, %end)
@@ -1054,8 +1026,7 @@
   %step:u64 = bit.and(%info, 65535)
   %t2:u64 = call.direct(nx, Work, loop)
   %i:u64 = call.direct(fa, %t2)
-  %t3:u64 = call.direct(nx, Work, loop)
-  %stop:u64 = call.direct(fb, %t3)
+  %stop:u64 = call.direct(fb, %t2)
   %v:u64 = call.direct(depth_at, Work, loop)
   store.scalar(Work, 148, %v)
   call.direct(cursor_sink, Work, loop)
@@ -1081,8 +1052,7 @@
     %t10:u64 = bit.or(10, %t9)
     %t11:u64 = bit.ctz(%step)
     %t12:u64 = call.direct(ir_const, Work, Out, %t11)
-    %t13:u64 = bit.shl(%t12, 28)
-    %t14:u64 = bit.or(%t10, %t13)
+    %t14:u64 = call.direct(or_28, %t10, %t12)
     %trips:u64 = call.direct(ir_ctl, Work, %t14, %k0)
     wave.yield(%trips)
   }
@@ -1137,22 +1107,19 @@
     %t35:bool = cmp.eq(%t34, %i)
     %k02:u64 = const.u64(18446744073441181695)
     %t36:u64 = bit.and(%x, %k02)
-    %t37:u64 = bit.shl(%stop, 16)
-    %t38:u64 = bit.or(%t36, %t37)
+    %t38:u64 = call.direct(or_16, %t36, %stop)
     %x_1:u64 = select.scalar(%t35, %t38, %x)
     %t39:u64 = call.direct(fb, %x_1)
     %t40:bool = cmp.eq(%t39, %i)
     %k03:u64 = const.u64(18446742974466359295)
     %t41:u64 = bit.and(%x_1, %k03)
-    %t42:u64 = bit.shl(%stop, 28)
-    %t43:u64 = bit.or(%t41, %t42)
+    %t43:u64 = call.direct(or_28, %t41, %stop)
     %x_2:u64 = select.scalar(%t40, %t43, %x_1)
     %t44:u64 = call.direct(fc, %x_2)
     %t45:bool = cmp.eq(%t44, %i)
     %k04:u64 = const.u64(18442241573593808895)
     %t46:u64 = bit.and(%x_2, %k04)
-    %t47:u64 = bit.shl(%stop, 40)
-    %t48:u64 = bit.or(%t46, %t47)
+    %t48:u64 = call.direct(or_40, %t46, %stop)
     %x_3:u64 = select.scalar(%t45, %t48, %x_2)
     %t49:u64 = bit.shr(%x_3, 52)
     %t50:bool = cmp.eq(%t49, %i)
@@ -1172,8 +1139,7 @@
   proof.stack_bound(1088)
   %values:u64 = call.direct(value_count, Work, Out)
   %is0:bool = const.bool(false)
-  %k1:u64 = const.u64(1)
-  %t1:u64 = call.direct(nl, Work, %k1)
+  %t1:u64 = call.direct(nl_1, Work)
   %id:u64 = bit.and(%t1, 4095)
   wave.while iter(%id_1 = %id, %some = %is0, %values_1 = %values) -> (%id_end, %some_3, %values_end) {
     proof.terminates(max_steps = 4194304)
@@ -1247,15 +1213,13 @@
     %t8:u64 = iadd(%t6, %t7)
     %t9:u64 = bit.and(%t8, 2047)
     %at:u64 = iadd(128512, %t9)
-    %k1:u64 = const.u64(1)
-    call.direct(st, Out, %at, %k1)
+    call.direct(st_1, Out, %at)
     %at_1:u64 = iadd(%at, 1)
     %v_1:u64 = call.direct(ny, Work, id)
     call.direct(st, Out, %at_1, %v_1)
     %k_1:u64 = iadd(%n, 5)
     %t10:u64 = call.direct(na, Work, id)
-    %t11:u64 = bit.shl(%k_1, 24)
-    %t12:u64 = bit.or(%t10, %t11)
+    %t12:u64 = call.direct(or_24, %t10, %k_1)
     call.direct(set_a, Work, id, %t12)
     wave.yield(%k_1)
   }
@@ -1267,7 +1231,7 @@
 @fn cg_record(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>) -> void {
   proof.stack_bound(448)
   %k1:u64 = const.u64(1)
-  %t1:u64 = call.direct(nl, Work, %k1)
+  %t1:u64 = call.direct(nl_1, Work)
   %id:u64 = bit.and(%t1, 4095)
   %k0:u64 = const.u64(0)
   wave.while iter(%id_1 = %id, %n = %k0) -> (%id_end, %n_2) {
@@ -1304,8 +1268,7 @@
   %t19:bool = cmp.lt(%n_2, 22)
   %t20:bool = cmp.lt(%base, 1900)
   %t21:bool = bit.and(%t19, %t20)
-  %t22:u64 = load.scalar<u64>(Work, 21)
-  %t23:bool = cmp.ne(%t22, 0)
+  %t23:bool = cmp.ne(%t14, 0)
   %t24:bool = bit.and(%t21, %t23)
   %t25:u64 = load.scalar<u64>(Work, 34)
   %t26:bool = cmp.lt(%t25, 5)
@@ -1316,7 +1279,7 @@
   %c:bool = bit.and(%t30, %fit)
   wave.if (%c) {
     store.scalar(Work, 165, 0)
-    %t31:u64 = call.direct(nl, Work, %k1)
+    %t31:u64 = call.direct(nl_1, Work)
     %id_3:u64 = bit.and(%t31, 4095)
     wave.while iter(%id_4 = %id_3, %res = %k0) -> (%id_end_1, %res_3) {
       proof.terminates(max_steps = 4194304)
@@ -1329,8 +1292,7 @@
         %t32:u64 = call.direct(na, Work, %id_4)
         %t33:u64 = call.direct(ny, Work, %id_4)
         %t34:u64 = iadd(%t33, 1)
-        %t35:u64 = bit.shl(%t34, 24)
-        %t36:u64 = bit.or(%t32, %t35)
+        %t36:u64 = call.direct(or_24, %t32, %t34)
         call.direct(set_a, Work, %id_4, %t36)
         wave.yield(%res)
       }
@@ -1354,12 +1316,9 @@
           %t42:u64 = bit.and(%t41, 2047)
           %at:u64 = iadd(128512, %t42)
           %t43:u64 = bit.and(%x_1, 65535)
-          %t44:u64 = bit.shl(%a, 16)
-          %t45:u64 = bit.or(%t43, %t44)
-          %t46:u64 = bit.shl(%b, 28)
-          %t47:u64 = bit.or(%t45, %t46)
-          %t48:u64 = bit.shl(%c_2, 40)
-          %v_1:u64 = bit.or(%t47, %t48)
+          %t45:u64 = call.direct(or_16, %t43, %a)
+          %t47:u64 = call.direct(or_28, %t45, %b)
+          %v_1:u64 = call.direct(or_40, %t47, %c_2)
           call.direct(st, Out, %at, %v_1)
           %at_1:u64 = iadd(%at, 1)
           %t49:bool = cmp.eq(%op_1, 20)
@@ -1368,13 +1327,11 @@
           %t52:u64 = call.direct(ny, Work, %id_4)
           %t53:u64 = bit.shl(%t52, 32)
           %t54:u64 = bit.sar(%t53, 32)
-          %t55:u64 = call.direct(ny, Work, %id_4)
-          %v_2:u64 = select.scalar(%t51, %t54, %t55)
+          %v_2:u64 = select.scalar(%t51, %t54, %t52)
           call.direct(st, Out, %at_1, %v_2)
           %t56:u64 = call.direct(na, Work, %id_4)
           %t57:u64 = iadd(%k, 5)
-          %t58:u64 = bit.shl(%t57, 24)
-          %t59:u64 = bit.or(%t56, %t58)
+          %t59:u64 = call.direct(or_24, %t56, %t57)
           call.direct(set_a, Work, %id_4, %t59)
           wave.yield(%res)
         }
@@ -1394,12 +1351,9 @@
       %t64:u64 = bit.shl(%t63, 3)
       %at_2:u64 = iadd(4103, %t64)
       %t65:u64 = call.direct(ld, Work, %at_2)
-      %t66:u64 = bit.shl(%k_1, 12)
-      %t67:u64 = bit.or(%base, %t66)
-      %t68:u64 = bit.shl(%res_3, 20)
-      %t69:u64 = bit.or(%t67, %t68)
-      %t70:u64 = bit.shl(%t69, 20)
-      %v_3:u64 = bit.or(%t65, %t70)
+      %t67:u64 = call.direct(or_12, %base, %k_1)
+      %t69:u64 = call.direct(or_20, %t67, %res_3)
+      %v_3:u64 = call.direct(or_20, %t65, %t69)
       call.direct(st, Work, %at_2, %v_3)
     }
     %k2:u64 = const.u64(2)
@@ -1427,8 +1381,7 @@
 }
 @fn cg_fuse(Work:region_mut<u64, 524288>) -> void {
   proof.stack_bound(704)
-  %k1:u64 = const.u64(1)
-  %t1:u64 = call.direct(nl, Work, %k1)
+  %t1:u64 = call.direct(nl_1, Work)
   %t2:u64 = bit.shr(%t1, 12)
   %id:u64 = bit.and(%t2, 4095)
   wave.while iter(%id_1 = %id) -> (%id_end) {
@@ -1506,8 +1459,7 @@
 }
 @fn cg_carry(Work:region_mut<u64, 524288>) -> void {
   proof.stack_bound(320)
-  %k1:u64 = const.u64(1)
-  %t1:u64 = call.direct(nl, Work, %k1)
+  %t1:u64 = call.direct(nl_1, Work)
   %id:u64 = bit.and(%t1, 4095)
   wave.while iter(%id_1 = %id) -> (%id_end) {
     proof.terminates(max_steps = 4194304)
@@ -1547,11 +1499,10 @@
       %t24:u64 = bit.and(%t23, 4095)
       %t25:bool = cmp.eq(%t24, 1)
       %next:bool = bit.and(%t22, %t25)
-      %t26:u64 = call.direct(na, Work, %a)
       %t27:bool = bit.and(%flag, %next)
       %t28:u64 = cast.zext<u64>(%t27)
       %t29:u64 = bit.shl(%t28, 61)
-      %t30:u64 = bit.or(%t26, %t29)
+      %t30:u64 = bit.or(%t23, %t29)
       call.direct(set_a, Work, %a, %t30)
     }
     %t31:u64 = call.direct(nl, Work, %id_1)
@@ -1582,8 +1533,7 @@
   %t12:bool = bit.and(%equal, %t11)
   %t13:bool = call.direct(is_const, Work, %m)
   %t14:bool = bit.and(%t12, %t13)
-  %t15:u64 = call.direct(ny, Work, %m)
-  %t16:bool = cmp.lt(%t15, 31)
+  %t16:bool = cmp.lt(%t2, 31)
   %t17:bool = bit.and(%t14, %t16)
   %t18:u64 = call.direct(ny, Work, %b)
   %t19:u64 = isub(31, %k)
@@ -1596,7 +1546,7 @@
 @fn cg_ranges(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>) -> void {
   proof.stack_bound(704)
   %k1:u64 = const.u64(1)
-  %t1:u64 = call.direct(nl, Work, %k1)
+  %t1:u64 = call.direct(nl_1, Work)
   %id:u64 = bit.and(%t1, 4095)
   wave.while iter(%id_1 = %id) -> (%id_end) {
     proof.terminates(max_steps = 4194304)
@@ -1612,7 +1562,7 @@
     %id_2:u64 = bit.and(%t4, 4095)
     wave.yield(%id_2)
   }
-  %t5:u64 = call.direct(nl, Work, %k1)
+  %t5:u64 = call.direct(nl_1, Work)
   %id_3:u64 = bit.and(%t5, 4095)
   wave.while iter(%id_4 = %id_3) -> (%id_end_1) {
     proof.terminates(max_steps = 4194304)
@@ -1627,8 +1577,7 @@
       %y:u64 = call.direct(nx, Work, %a)
       %t7:u64 = call.direct(na, Work, %a)
       %uses:u64 = bit.and(%t7, 4095)
-      %t8:u64 = call.direct(na, Work, %a)
-      %t9:u64 = bit.shr(%t8, 12)
+      %t9:u64 = bit.shr(%t7, 12)
       %t10:u64 = bit.and(%t9, 4095)
       %t11:bool = cmp.eq(%uses, %t10)
       %t12:u64 = load.scalar<u64>(Work, 144)
@@ -1647,8 +1596,7 @@
         %t20:u64 = call.direct(fa, %y)
         %t21:u64 = bit.shl(%t20, 16)
         %t22:u64 = bit.or(3, %t21)
-        %t23:u64 = bit.shl(%off, 28)
-        %t24:u64 = bit.or(%t22, %t23)
+        %t24:u64 = call.direct(or_28, %t22, %off)
         %k0:u64 = const.u64(0)
         %sum:u64 = call.direct(ir_alloc, Work, %t24, %k0)
         %t25:u64 = call.direct(na, Work, %sum)
@@ -1663,10 +1611,8 @@
         %t32:u64 = bit.or(2, %t31)
         %t33:u64 = bit.shl(%t32, 8)
         %t34:u64 = bit.or(16, %t33)
-        %t35:u64 = bit.shl(%sum, 16)
-        %t36:u64 = bit.or(%t34, %t35)
-        %t37:u64 = bit.shl(%span, 28)
-        %t38:u64 = bit.or(%t36, %t37)
+        %t36:u64 = call.direct(or_16, %t34, %sum)
+        %t38:u64 = call.direct(or_28, %t36, %span)
         call.direct(set_x, Work, %id_4, %t38)
         %t39:u64 = call.direct(na, Work, %a)
         %t40:u64 = isub(%t39, 4097)
@@ -1699,8 +1645,7 @@
   %t9:u64 = bit.and(%t8, 4095)
   %t10:bool = cmp.eq(%t9, 1)
   %t11:bool = bit.and(%t7, %t10)
-  %t12:u64 = call.direct(na, Work, load)
-  %t13:u64 = bit.shr(%t12, 61)
+  %t13:u64 = bit.shr(%t8, 61)
   %t14:bool = cmp.eq(%t13, 0)
   %good:bool = bit.and(%t11, %t14)
   %k0:u64 = const.u64(0)
@@ -1746,8 +1691,7 @@
 }
 @fn cg_memory(Work:region_mut<u64, 524288>) -> void {
   proof.stack_bound(448)
-  %k1:u64 = const.u64(1)
-  %t1:u64 = call.direct(nl, Work, %k1)
+  %t1:u64 = call.direct(nl_1, Work)
   %id:u64 = bit.and(%t1, 4095)
   wave.while iter(%id_1 = %id) -> (%id_end) {
     proof.terminates(max_steps = 4194304)
@@ -1765,8 +1709,7 @@
     %t8:u64 = bit.shr(%t7, 61)
     %t9:bool = cmp.ne(%t8, 0)
     %t10:bool = bit.and(%t6, %t9)
-    %t11:u64 = call.direct(na, Work, %id_1)
-    %t12:u64 = bit.and(%t11, 4095)
+    %t12:u64 = bit.and(%t7, 4095)
     %t13:bool = cmp.eq(%t12, 1)
     %c:bool = bit.and(%t10, %t13)
     wave.if (%c) {
@@ -1807,17 +1750,14 @@
   wave.if (%c) {
     %n:u64 = load.scalar<u64>(Work, 157)
     %t3:bool = cmp.lt(%n, 512)
-    %k7:u64 = const.u64(7)
-    call.direct(need, Work, %t3, %k7)
+    call.direct(need_7, Work, %t3)
     %n_1:u64 = bit.and(%n, 511)
     %v:u64 = iadd(%n_1, 1)
     store.scalar(Work, 157, %v)
-    %t4:u64 = bit.shl(%v, 24)
-    %t5:u64 = bit.or(%a, %t4)
+    %t5:u64 = call.direct(or_24, %a, %v)
     call.direct(set_a, Work, id, %t5)
     %at:u64 = iadd(126976, %n_1)
-    %k0:u64 = const.u64(0)
-    call.direct(st, Out, %at, %k0)
+    call.direct(st_0, Out, %at)
     %at_1:u64 = iadd(127488, %n_1)
     call.direct(st, Out, %at_1, %n_1)
     %c_1:bool = call.direct(is_x, Work, id)
@@ -1913,8 +1853,7 @@
     call.direct(ir_link, Work, %r_3)
     store.scalar(Work, 145, 1)
     %at:u64 = iadd(401, %n)
-    %t15:u64 = bit.shl(pre, 12)
-    %v:u64 = bit.or(%r_3, %t15)
+    %v:u64 = call.direct(or_12, %r_3, pre)
     call.direct(st, Work, %at, %v)
     %v_1:u64 = iadd(%n, 1)
     store.scalar(Work, 400, %v_1)
@@ -1952,13 +1891,11 @@
     %t14:bool = call.direct(wide_const, %op, %t13, %x, at)
     %c_1:bool = bit.or(%index, %t14)
     wave.if (%c_1) {
-      %t15:u64 = call.direct(ny, Work, %k)
-      %r:u64 = call.direct(keep_const, Work, Out, %pre, %t15)
+      %r:u64 = call.direct(keep_const, Work, Out, %pre, %t13)
       %t16:bool = cmp.ne(%r, 0)
       %t17:bool = bit.xor(%index, 1)
       %t18:bool = bit.or(%t16, %t17)
-      %k7:u64 = const.u64(7)
-      call.direct(need, Work, %t18, %k7)
+      call.direct(need_7, Work, %t18)
       wave.if (%t16) {
         %k4095:u64 = const.u64(4095)
         %t19:u64 = bit.shl(%k4095, %sh)
@@ -1985,11 +1922,10 @@
     proof.terminates(steps = 8)
     proof.affine_bounds(%k < 8)
     %at:u64 = iadd(124912, %k)
-    %k0:u64 = const.u64(0)
-    call.direct(st, Out, %at, %k0)
+    call.direct(st_0, Out, %at)
   }
   %k1:u64 = const.u64(1)
-  %t1:u64 = call.direct(nl, Work, %k1)
+  %t1:u64 = call.direct(nl_1, Work)
   %id:u64 = bit.and(%t1, 4095)
   %k0_1:u64 = const.u64(0)
   wave.while iter(%depth = %k0_1, %id_1 = %id, %owner = %k0_1) -> (%depth_end, %id_end, %owner_end) {
@@ -2008,8 +1944,7 @@
       %t5:u64 = iadd(%t4, 5)
       %t6:bool = cmp.gt(%depth_1, %t5)
       %t7:u64 = isub(%depth_1, 5)
-      %t8:u64 = load.scalar<u64>(Work, 143)
-      %v:u64 = select.scalar(%t6, %t7, %t8)
+      %v:u64 = select.scalar(%t6, %t7, %t4)
       store.scalar(Work, 143, %v)
       %t9:bool = cmp.eq(%owner, 0)
       %t10:u64 = call.direct(ny, Work, %id_1)
@@ -2017,8 +1952,7 @@
       %t12:bool = cmp.eq(%t11, 0)
       %c_1:bool = bit.and(%t9, %t12)
       wave.if (%c_1) -> (%owner_1:u64) {
-        %t13:u64 = call.direct(ny, Work, %id_1)
-        %t14:u64 = bit.shr(%t13, 16)
+        %t14:u64 = bit.shr(%t10, 16)
         %v_1:u64 = bit.and(%t14, 4095)
         store.scalar(Work, 174, %v_1)
         wave.yield(%depth_1)
@@ -2150,8 +2084,7 @@
   %t2:u64 = bit.and(%t1, 255)
   %t3:u64 = bit.shr(w, 40)
   %t4:u64 = call.direct(use_cost, %t2, %t3)
-  %t5:u64 = bit.shl(%t4, 12)
-  %v:u64 = bit.or(id, %t5)
+  %v:u64 = call.direct(or_12, id, %t4)
   store.scalar(Work, 49152, %v)
   %w_1:u64 = bit.and(w, 4294967295)
   %k1:u64 = const.u64(1)
@@ -2163,8 +2096,7 @@
     %t6:u64 = iadd(49152, %sp_1)
     %t7:u64 = call.direct(ld, Work, %t6)
     %n:u64 = bit.and(%t7, 4095)
-    %t8:u64 = call.direct(ld, Work, %t6)
-    %c:u64 = bit.shr(%t8, 12)
+    %c:u64 = bit.shr(%t7, 12)
     %a:u64 = call.direct(na, Work, %n)
     %t9:u64 = bit.shr(%a, 24)
     %v_1:u64 = bit.and(%t9, 4095)
@@ -2198,14 +2130,12 @@
         %t21:u64 = bit.and(%x, 255)
         %k0:u64 = const.u64(0)
         %t22:u64 = call.direct(use_cost, %t21, %k0)
-        %t23:u64 = bit.shl(%t22, 12)
-        %v_5:u64 = bit.or(%t20, %t23)
+        %v_5:u64 = call.direct(or_12, %t20, %t22)
         call.direct(st, Work, %t6, %v_5)
         %at_2:u64 = iadd(%t6, 1)
         %t24:u64 = call.direct(fb, %x)
         %t25:u64 = call.direct(use_cost, %t21, %k1)
-        %t26:u64 = bit.shl(%t25, 12)
-        %v_6:u64 = bit.or(%t24, %t26)
+        %v_6:u64 = call.direct(or_12, %t24, %t25)
         call.direct(st, Work, %at_2, %v_6)
         %sp_2:u64 = iadd(%sp_1, 2)
         wave.yield(%sp_2)
@@ -2342,8 +2272,7 @@
       %m_1:u64 = select.scalar(%t13, %k65535, %m)
       %at:u64 = iadd(126976, %v)
       %t14:u64 = call.direct(ld, Out, %at)
-      %t15:u64 = bit.shl(%m_1, 32)
-      %v_1:u64 = bit.or(%t14, %t15)
+      %v_1:u64 = call.direct(or_32, %t14, %m_1)
       call.direct(st, Out, %at, %v_1)
       %t16:u64 = isub(%l_1, 1)
       %l_2:u64 = bit.and(%l_1, %t16)
@@ -2806,8 +2735,7 @@
     %t42:u64 = load.scalar<u64>(Work, 130)
     %v_1:u64 = bit.or(%t42, %lost_5)
     store.scalar(Work, 130, %v_1)
-    %t43:u64 = bit.shl(%lost_5, 16)
-    %t44:u64 = bit.or(%passed_3, %t43)
+    %t44:u64 = call.direct(or_16, %passed_3, %lost_5)
     %t45:u64 = load.scalar<u64>(Work, 170)
     %t46:u64 = select.scalar(%sure, %known, %t45)
     %t47:u64 = bit.or(%t44, %t46)
@@ -2841,12 +2769,10 @@
     %t60:u64 = iadd(127488, %v_2)
     %at_1:u64 = isub(%t60, 1)
     %t61:u64 = call.direct(ld, Out, %at_1)
-    %t62:u64 = bit.shl(%near, 24)
-    %v_3:u64 = bit.or(%t61, %t62)
+    %v_3:u64 = call.direct(or_24, %t61, %near)
     call.direct(st, Out, %at_1, %v_3)
   }
-  %t63:u64 = bit.shl(%op, 32)
-  %w_1:u64 = bit.or(%w, %t63)
+  %w_1:u64 = call.direct(or_32, %w, %op)
   call.direct(live_use, Work, Out, %a, %w_1)
   %t64:u64 = bit.or(%w_1, 1099511627776)
   call.direct(live_use, Work, Out, %b, %t64)
@@ -2866,7 +2792,7 @@
     %go:bool = cmp.lt(%k, %n)
     wave.cond(%go)
     %at:u64 = iadd(61440, %k)
-    call.direct(st, Work, %at, %k0)
+    call.direct(st_0, Work, %at)
     %k_1:u64 = iadd(%k, 1)
     wave.yield(%k_1)
   }
@@ -2874,11 +2800,10 @@
     proof.terminates(steps = 8)
     proof.affine_bounds(%i < 8)
     %at_1:u64 = iadd(123904, %i)
-    call.direct(st, Out, %at_1, %k0)
+    call.direct(st_0, Out, %at_1)
   }
   store.scalar(Work, 175, 0)
-  %k1:u64 = const.u64(1)
-  %t2:u64 = call.direct(nl, Work, %k1)
+  %t2:u64 = call.direct(nl_1, Work)
   %t3:u64 = bit.shr(%t2, 12)
   %id:u64 = bit.and(%t3, 4095)
   wave.while iter(%id_1 = %id) -> (%id_end) {
@@ -3001,13 +2926,10 @@
       %k_1:u64 = iadd(%k, 1)
       wave.yield(%k_1)
     }
-    %p:u64 = call.direct(ld, Out, %t8)
-    %q:u64 = call.direct(ld, Out, %t10)
-    %t35:u64 = bit.or(%p, %q)
     %k01:u64 = const.u64(18446744069414584320)
-    %t36:u64 = bit.and(%t35, %k01)
-    %t37:u64 = bit.and(%p, 4294967295)
-    %t38:u64 = bit.and(%q, 4294967295)
+    %t36:u64 = bit.and(%t12, %k01)
+    %t37:u64 = bit.and(%t9, 4294967295)
+    %t38:u64 = bit.and(%t11, 4294967295)
     %t39:u64 = iadd(%t37, %t38)
     %v_3:u64 = bit.or(%t36, %t39)
     call.direct(st, Out, %t8, %v_3)
@@ -3028,8 +2950,7 @@
     %go:bool = cmp.ne(%d, 0)
     wave.cond(%go)
     %d_1:u64 = isub(%d, 1)
-    %k1:u64 = const.u64(1)
-    %t1:u64 = call.direct(nl, Work, %k1)
+    %t1:u64 = call.direct(nl_1, Work)
     %id:u64 = bit.and(%t1, 4095)
     wave.while iter(%id_1 = %id) -> (%id_end) {
       proof.terminates(max_steps = 4194304)
@@ -3095,8 +3016,7 @@
   %t13:u64 = call.direct(ld, Out, %t12)
   %t14:u64 = bit.shr(%t13, 48)
   %like:u64 = bit.and(%t14, free)
-  %t15:u64 = call.direct(ld, Out, %t1)
-  %t16:u64 = bit.shr(%t15, 36)
+  %t16:u64 = bit.shr(%t2, 36)
   %general:bool = cmp.eq(%t16, 0)
   %t17:u64 = load.scalar<u64>(Work, 170)
   %t18:u64 = load.scalar<u64>(Work, 129)
@@ -3134,8 +3054,7 @@
     proof.terminates(steps = 16)
     proof.affine_bounds(%i < 16)
     %at:u64 = iadd(384, %i)
-    %k0:u64 = const.u64(0)
-    call.direct(st, Work, %at, %k0)
+    call.direct(st_0, Work, %at)
   }
   %t1:u64 = load.scalar<u64>(Work, 157)
   %t2:u64 = iadd(%t1, 63)
@@ -3243,8 +3162,7 @@
             %c_5:u64 = bit.and(%t37, 4095)
             %c_6:bool = cmp.eq(%c_5, %code_1)
             wave.if (%c_6) {
-              %t38:u64 = call.direct(ld, Out, %t35)
-              %v_2:u64 = bit.or(%t38, 16773120)
+              %v_2:u64 = bit.or(%t36, 16773120)
               call.direct(st, Out, %t35, %v_2)
             }
             %t39:u64 = isub(%l_4, 1)
@@ -3276,8 +3194,7 @@
   %t40:u64 = call.direct(ld, Out, %at_5)
   %k01:u64 = const.u64(18446744073692778495)
   %t41:u64 = bit.and(%t40, %k01)
-  %t42:u64 = bit.shl(%code_4, 12)
-  %v_3:u64 = bit.or(%t41, %t42)
+  %v_3:u64 = call.direct(or_12, %t41, %code_4)
   call.direct(st, Out, %at_5, %v_3)
   wave.return_void
 }
@@ -3285,7 +3202,7 @@
   proof.stack_bound(576)
   store.scalar(Work, 131, 0)
   %k1:u64 = const.u64(1)
-  %t1:u64 = call.direct(nl, Work, %k1)
+  %t1:u64 = call.direct(nl_1, Work)
   %id:u64 = bit.and(%t1, 4095)
   %k0:u64 = const.u64(0)
   wave.while iter(%id_1 = %id, %spilled = %k0) -> (%id_end, %spilled_4) {
@@ -3354,8 +3271,7 @@
     proof.terminates(steps = 8)
     proof.affine_bounds(%i < 8)
     %at:u64 = iadd(384, %i)
-    %k0:u64 = const.u64(0)
-    call.direct(st, Work, %at, %k0)
+    call.direct(st_0, Work, %at)
   }
   %t1:u64 = load.scalar<u64>(Work, 157)
   %t2:u64 = iadd(%t1, 63)
@@ -3437,8 +3353,7 @@
 @fn zero_moved(Work:region_mut<u64, 524288>, id:u64) -> bool {
   proof.stack_bound(320)
   %is1:bool = const.bool(true)
-  %k1:u64 = const.u64(1)
-  %t1:u64 = call.direct(nl, Work, %k1)
+  %t1:u64 = call.direct(nl_1, Work)
   %n:u64 = bit.and(%t1, 4095)
   wave.while iter(%good = %is1, %n_1 = %n) -> (%good_2, %n_end) {
     proof.terminates(max_steps = 4194304)
@@ -3469,8 +3384,7 @@
 }
 @fn copied(Work:region_mut<u64, 524288>, id:u64) -> bool {
   proof.stack_bound(320)
-  %k1:u64 = const.u64(1)
-  %t1:u64 = call.direct(nl, Work, %k1)
+  %t1:u64 = call.direct(nl_1, Work)
   %n:u64 = bit.and(%t1, 4095)
   %is0:bool = const.bool(false)
   wave.while iter(%n_1 = %n, %r = %is0) -> (%n_end, %r_2) {
@@ -3540,8 +3454,7 @@
     proof.terminates(steps = 4)
     proof.affine_bounds(%k < 4)
     %at:u64 = iadd(400, %k)
-    %k0:u64 = const.u64(0)
-    call.direct(st, Work, %at, %k0)
+    call.direct(st_0, Work, %at)
   }
   %k2:u64 = const.u64(2)
   wave.while iter(%id = %k2) -> (%id_end) {
@@ -3561,8 +3474,7 @@
       %t6:u64 = bit.shr(%t5, 35)
       %t7:u64 = bit.and(%t6, 2)
       %at_1:u64 = iadd(400, %t7)
-      %t8:u64 = call.direct(ld, Out, %t4)
-      %t9:u64 = bit.shr(%t8, 12)
+      %t9:u64 = bit.shr(%t5, 12)
       %c_1:u64 = bit.and(%t9, 4095)
       %t10:bool = cmp.eq(%c_1, 4095)
       %t11:bool = call.direct(in_frame, Work, %id)
@@ -3570,11 +3482,9 @@
       wave.if (%c_2) -> (%c_4:u64) {
         %t12:u64 = call.direct(pick_slot, Work, Out, %r)
         %c_3:u64 = iadd(%t12, 17)
-        %t13:u64 = call.direct(ld, Out, %t4)
         %k01:u64 = const.u64(18446744073692778495)
-        %t14:u64 = bit.and(%t13, %k01)
-        %t15:u64 = bit.shl(%c_3, 12)
-        %v_1:u64 = bit.or(%t14, %t15)
+        %t14:u64 = bit.and(%t5, %k01)
+        %v_1:u64 = call.direct(or_12, %t14, %c_3)
         call.direct(st, Out, %t4, %v_1)
         wave.yield(%c_3)
       }
@@ -3607,8 +3517,7 @@
       call.direct(st, Work, %t17, %v_3)
       %k02:u64 = const.u64(18446744005006852095)
       %t31:u64 = bit.and(%a, %k02)
-      %t32:u64 = bit.shl(%c_5, 24)
-      %t33:u64 = bit.or(%t31, %t32)
+      %t33:u64 = call.direct(or_24, %t31, %c_5)
       call.direct(set_a, Work, %id, %t33)
     }
     %id_1:u64 = iadd(%id, 1)
@@ -3621,8 +3530,7 @@
   %v_6:u64 = load.scalar<u64>(Work, 402)
   store.scalar(Work, 182, %v_6)
   %t34:u64 = load.scalar<u64>(Work, 403)
-  %t35:u64 = load.scalar<u64>(Work, 403)
-  %t36:bool = cmp.ne(%t35, 0)
+  %t36:bool = cmp.ne(%t34, 0)
   %k4:u64 = const.u64(4)
   %k0_2:u64 = const.u64(0)
   %t37:u64 = select.scalar(%t36, %k4, %k0_2)
@@ -3742,8 +3650,7 @@
 @fn hand_free(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>) -> bool {
   proof.stack_bound(448)
   %is1:bool = const.bool(true)
-  %k1:u64 = const.u64(1)
-  %t1:u64 = call.direct(nl, Work, %k1)
+  %t1:u64 = call.direct(nl_1, Work)
   %id:u64 = bit.and(%t1, 4095)
   wave.while iter(%free = %is1, %id_1 = %id) -> (%free_6, %id_end) {
     proof.terminates(max_steps = 4194304)
@@ -3784,8 +3691,7 @@
     %t24:bool = call.direct(is_wide, Work, %a)
     %t25:bool = bit.or(%here, %t24)
     %t26:bool = cmp.ne(%op, 2)
-    %t27:u64 = call.direct(ny, Work, %id_1)
-    %t28:u64 = bit.and(%t27, 15)
+    %t28:u64 = bit.and(%t4, 15)
     %t29:u64 = iadd(81920, %t28)
     %t30:u64 = call.direct(ld, Work, %t29)
     %t31:bool = cmp.gt(%t30, 15)
@@ -3816,8 +3722,7 @@
     %t52:bool = bit.or(%t50, %t51)
     %t53:bool = bit.and(%wide, %t52)
     %t54:bool = cmp.eq(%op, 38)
-    %t55:u64 = call.direct(ny, Work, %id_1)
-    %t56:bool = call.direct(fit32, %t55)
+    %t56:bool = call.direct(fit32, %t4)
     %t57:bool = bit.xor(%t56, 1)
     %t58:bool = bit.and(%t54, %t57)
     %t59:bool = bit.or(%t53, %t58)
@@ -3845,8 +3750,7 @@
 @fn x_free(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>) -> bool {
   proof.stack_bound(448)
   %is1:bool = const.bool(true)
-  %k1:u64 = const.u64(1)
-  %t1:u64 = call.direct(nl, Work, %k1)
+  %t1:u64 = call.direct(nl_1, Work)
   %id:u64 = bit.and(%t1, 4095)
   wave.while iter(%free = %is1, %id_1 = %id) -> (%free_5, %id_end) {
     proof.terminates(max_steps = 4194304)
@@ -3895,8 +3799,7 @@
     %t31:u64 = bit.and(%x, 16384)
     %t32:bool = cmp.ne(%t31, 0)
     %t33:bool = bit.and(%t30, %t32)
-    %t34:bool = call.direct(in_memory, Work, Out, %b)
-    %t35:bool = bit.or(%out, %t34)
+    %t35:bool = bit.or(%out, %t21)
     %t36:bool = bit.and(%t33, %t35)
     %t37:bool = bit.xor(%t36, 1)
     %free_4:bool = bit.and(%free_3, %t37)
@@ -3932,8 +3835,7 @@
       wave.else {
         wave.yield(%k0)
       }
-      %t7:u64 = load.scalar<u64>(Work, 131)
-      %t8:u64 = bit.and(%t7, 2)
+      %t8:u64 = bit.and(%t2, 2)
       %t9:bool = cmp.ne(%t8, 0)
       %t10:bool = call.direct(x_free, Work, Out)
       %t11:bool = bit.xor(%t10, 1)
@@ -3995,12 +3897,11 @@
   wave.return_void
 }
 @fn flip_truth(v:u64) -> u64 {
-  proof.stack_bound(64)
+  proof.stack_bound(192)
   %t1:u64 = bit.shr(v, 16)
   %t2:u64 = bit.and(%t1, 65535)
   %t3:u64 = bit.and(v, 65535)
-  %t4:u64 = bit.shl(%t3, 16)
-  %ret:u64 = bit.or(%t2, %t4)
+  %ret:u64 = call.direct(or_16, %t2, %t3)
   wave.return(%ret)
 }
 @fn truth(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, id:u64) -> u64 {
@@ -4178,16 +4079,13 @@
   %w:u64 = bit.and(%x, 65535)
   %t10:bool = cmp.ne(%a, 0)
   %t11:u64 = select.scalar(%t10, %a, %t1)
-  %t12:u64 = bit.shl(%t11, 16)
-  %t13:u64 = bit.or(%w, %t12)
+  %t13:u64 = call.direct(or_16, %w, %t11)
   %t14:bool = cmp.ne(%b, 0)
   %t15:u64 = select.scalar(%t14, %b, %t4)
-  %t16:u64 = bit.shl(%t15, 28)
-  %t17:u64 = bit.or(%t13, %t16)
+  %t17:u64 = call.direct(or_28, %t13, %t15)
   %t18:bool = cmp.ne(%c, 0)
   %t19:u64 = select.scalar(%t18, %c, %t7)
-  %t20:u64 = bit.shl(%t19, 40)
-  %w_1:u64 = bit.or(%t17, %t20)
+  %w_1:u64 = call.direct(or_40, %t17, %t19)
   %t21:bool = cmp.eq(%op, 16)
   %k256:u64 = const.u64(256)
   %k0:u64 = const.u64(0)
@@ -4216,8 +4114,7 @@
       %t35:u64 = call.direct(ld, Out, %t34)
       %v:u64 = bit.and(%t35, 4294967295)
       %t36:bool = cmp.eq(%off, 0)
-      %t37:u64 = bit.shl(%m_1, 32)
-      %t38:u64 = bit.or(%v, %t37)
+      %t38:u64 = call.direct(or_32, %v, %m_1)
       %t39:u64 = call.direct(flip_truth, %v)
       %r_1:u64 = select.scalar(%t36, %t38, %t39)
       wave.yield(%r_1)
@@ -4355,8 +4252,7 @@
     %t1:bool = cmp.lt(%n, 48)
     %t2:u64 = call.direct(op_at, Work, %id_1)
     %t3:bool = call.direct(pure_op, %t2)
-    %t4:u64 = call.direct(op_at, Work, %id_1)
-    %t5:bool = cmp.eq(%t4, 20)
+    %t5:bool = cmp.eq(%t2, 20)
     %t6:bool = bit.or(%t3, %t5)
     %go:bool = bit.and(%t1, %t6)
     wave.cond(%go)
@@ -4402,7 +4298,7 @@
       %go:bool = cmp.lt(%k, 2040)
       wave.cond(%go)
       %at:u64 = iadd(124928, %k)
-      call.direct(st, Out, %at, %k0)
+      call.direct(st_0, Out, %at)
       %k_1:u64 = iadd(%k, 1)
       wave.yield(%k_1)
     }
@@ -4418,8 +4314,7 @@
         %at_1:u64 = iadd(124928, %l)
         %t20:u64 = call.direct(case_mask, %i)
         %t21:u64 = bit.xor(%t20, 65535)
-        %t22:u64 = bit.shl(%t21, 16)
-        %v:u64 = bit.or(%t20, %t22)
+        %v:u64 = call.direct(or_16, %t20, %t21)
         call.direct(st, Out, %at_1, %v)
       }
     }
@@ -4435,8 +4330,7 @@
         %v_1:u64 = call.direct(ld, Out, %t24)
         %t25:u64 = call.direct(nx, Work, %l_1)
         %t26:u64 = call.direct(same_as, Work, Out, %t25)
-        %t27:u64 = call.direct(nx, Work, %l_1)
-        %t28:u64 = bit.and(%t27, 256)
+        %t28:u64 = bit.and(%t25, 256)
         %t29:bool = cmp.ne(%t28, 0)
         %t30:u64 = bit.shr(%v_1, 16)
         %t31:u64 = select.scalar(%t29, %t30, %v_1)
@@ -4497,18 +4391,14 @@
     %t52:u64 = bit.and(%t49, %t51)
     %c_4:bool = cmp.ne(%t52, 0)
     wave.if (%c_4) {
-      %t53:u64 = load.scalar<u64>(Work, 140)
-      %t54:u64 = bit.shl(%t53, 2)
+      %t54:u64 = bit.shl(%t11, 2)
       %at_4:u64 = iadd(51200, %t54)
-      %t55:u64 = load.scalar<u64>(Work, 140)
-      %v_4:u64 = iadd(%t55, 1)
+      %v_4:u64 = iadd(%t11, 1)
       store.scalar(Work, 140, %v_4)
-      %t56:u64 = bit.shl(%ifn, 12)
-      %v_5:u64 = bit.or(cond, %t56)
+      %v_5:u64 = call.direct(or_12, cond, %ifn)
       call.direct(st, Work, %at_4, %v_5)
       %at_5:u64 = iadd(%at_4, 1)
-      %t57:u64 = bit.shl(%h, 16)
-      %t58:u64 = bit.or(%out, %t57)
+      %t58:u64 = call.direct(or_16, %out, %h)
       %t59:u64 = bit.shl(%valid_3, 48)
       %v_6:u64 = bit.or(%t58, %t59)
       call.direct(st, Work, %at_5, %v_6)
@@ -4519,8 +4409,7 @@
       %at_7:u64 = iadd(%at_4, 3)
       %t61:u64 = call.direct(nl, Work, %ifn)
       %t62:u64 = bit.and(%t61, 4095)
-      %t63:u64 = bit.shl(%els, 12)
-      %t64:u64 = bit.or(%t62, %t63)
+      %t64:u64 = call.direct(or_12, %t62, %els)
       %v_8:u64 = call.direct(thread_needs, Work, Out, %ifn, %t64)
       call.direct(st, Work, %at_7, %v_8)
     }
@@ -4530,8 +4419,7 @@
 @fn cg_threads(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>) -> void {
   proof.stack_bound(704)
   store.scalar(Work, 140, 0)
-  %k1:u64 = const.u64(1)
-  %t1:u64 = call.direct(nl, Work, %k1)
+  %t1:u64 = call.direct(nl_1, Work)
   %id:u64 = bit.and(%t1, 4095)
   wave.while iter(%id_1 = %id) -> (%id_end) {
     proof.terminates(max_steps = 4194304)
@@ -4762,8 +4650,7 @@
       %t7:u64 = call.direct(ny, Work, id)
       %t8:bool = cmp.lt(%t7, 12)
       %t9:bool = bit.and(%t6, %t8)
-      %t10:u64 = call.direct(ny, Work, id)
-      %t11:u64 = bit.and(%t10, 15)
+      %t11:u64 = bit.and(%t7, 15)
       %t12:u64 = iadd(3496, %t11)
       %t13:u64 = call.direct(ld, Work, %t12)
       %k0:u64 = const.u64(0)
@@ -4833,14 +4720,12 @@
       wave.yield(%r_7)
     }
     wave.case 18 {
-      %t40:u64 = call.direct(ny, Work, %t2)
-      %t41:bool = cmp.ne(%t40, 0)
+      %t41:bool = cmp.ne(%t4, 0)
       %t42:bool = bit.and(%fixed, %t41)
       %t43:bool = cmp.lt(%a, 4611686018427387904)
       %t44:bool = bit.and(%t42, %t43)
       %t45:u64 = isub(%a, 1)
-      %t46:u64 = call.direct(ny, Work, %t2)
-      %t47:u64 = call.direct(quotient, %t45, %t46)
+      %t47:u64 = call.direct(quotient, %t45, %t4)
       %t48:u64 = iadd(%t47, 1)
       %r_8:u64 = select.scalar(%t44, %t48, %a)
       %t49:bool = cmp.gt(%c, %r_8)
@@ -4902,8 +4787,7 @@
     %t12:bool = cmp.lt(%u, 4611686018427387904)
     %k01:u64 = const.u64(4611686018427387904)
     %h_2:u64 = select.scalar(%t12, %h_1, %k01)
-    %t13:u64 = call.direct(ny, Work, loop)
-    %t14:u64 = bit.shr(%t13, 28)
+    %t14:u64 = bit.shr(%t3, 28)
     %times:u64 = bit.and(%t14, 4095)
     %t15:bool = cmp.ne(%times, 0)
     %t16:bool = cmp.gt(%h_2, %times)
@@ -4932,8 +4816,7 @@
   %t24:u64 = bit.shr(%t23, 1)
   %t25:u64 = iadd(%n, %t24)
   %t26:bool = cmp.lt(%t25, 4090)
-  %k7:u64 = const.u64(7)
-  call.direct(need, Work, %t26, %k7)
+  call.direct(need_7, Work, %t26)
   %t27:u64 = bit.and(%n, 4095)
   %at_1:u64 = isub(24575, %t27)
   %t28:u64 = bit.shl(%h_6, 21)
@@ -4956,12 +4839,11 @@
       %go:bool = cmp.lt(%k, 2040)
       wave.cond(%go)
       %at:u64 = iadd(124928, %k)
-      call.direct(st, Out, %at, %k0)
+      call.direct(st_0, Out, %at)
       %k_1:u64 = iadd(%k, 1)
       wave.yield(%k_1)
     }
-    %k1:u64 = const.u64(1)
-    %t2:u64 = call.direct(nl, Work, %k1)
+    %t2:u64 = call.direct(nl_1, Work)
     %id:u64 = bit.and(%t2, 4095)
     wave.while iter(%id_1 = %id) -> (%id_end) {
       proof.terminates(max_steps = 4194304)
@@ -5098,8 +4980,7 @@
     }
     %good_1:bool = cmp.lt(%n_2, 64)
     wave.if (%good_1) {
-      %t23:u64 = call.direct(na, Work, load)
-      %t24:u64 = bit.or(%t23, 2305843009213693952)
+      %t24:u64 = bit.or(%t8, 2305843009213693952)
       call.direct(set_a, Work, load, %t24)
     }
     wave.yield(%good_1)
@@ -5210,23 +5091,19 @@
   %t38:u64 = bit.shl(%t37, 8)
   %t39:u64 = bit.or(197, %t38)
   %t40:u64 = bit.and(f, 255)
-  %t41:u64 = bit.shl(%t40, 16)
-  %one:u64 = bit.or(%t39, %t41)
+  %one:u64 = call.direct(or_16, %t39, %t40)
   %t42:u64 = bit.shl(%high, 8)
   %t43:u64 = bit.or(196, %t42)
   %t44:u64 = bit.shr(f, 5)
   %t45:u64 = bit.and(%t44, 128)
   %t46:u64 = bit.or(%rest, %t45)
-  %t47:u64 = bit.shl(%t46, 16)
-  %t48:u64 = bit.or(%t43, %t47)
-  %t49:u64 = bit.shl(%t40, 24)
-  %full:u64 = bit.or(%t48, %t49)
+  %t48:u64 = call.direct(or_16, %t43, %t46)
+  %full:u64 = call.direct(or_24, %t48, %t40)
   %k3:u64 = const.u64(3)
   %k4:u64 = const.u64(4)
   %n:u64 = select.scalar(%short, %k3, %k4)
   %t50:u64 = select.scalar(%short, %one, %full)
-  %t51:u64 = bit.shl(%n, 40)
-  %t52:u64 = bit.or(%t50, %t51)
+  %t52:u64 = call.direct(or_40, %t50, %n)
   %t53:u64 = bit.shl(%r, 44)
   %t54:u64 = bit.or(%t52, %t53)
   %t55:u64 = bit.shl(rm, 48)
@@ -5252,8 +5129,7 @@
   %t11:u64 = load.scalar<u64>(Work, 81936)
   %t12:u64 = load.scalar<u64>(Work, 81937)
   %t13:u64 = iadd(%t11, %t12)
-  %t14:u64 = load.scalar<u64>(Work, 159)
-  %t15:u64 = iadd(%t14, k)
+  %t15:u64 = iadd(%t5, k)
   %t16:u64 = bit.shl(%t15, 3)
   %t17:u64 = iadd(%t13, %t16)
   %t18:u64 = select.scalar(%frame, %t10, %t17)
@@ -5292,8 +5168,7 @@
     %k0:u64 = const.u64(0)
     %t3:u64 = select.scalar(%t2, %k8192, %k0)
     %t4:u64 = bit.or(296, %t3)
-    %t5:u64 = bit.shl(%r, 16)
-    %t6:u64 = bit.or(%t4, %t5)
+    %t6:u64 = call.direct(or_16, %t4, %r)
     call.direct(e_vex, Work, Out, %t6, s)
   }
   wave.return_void
@@ -5382,13 +5257,10 @@
     %t4:u64 = bit.and(%t3, 1)
     %t5:bool = cmp.eq(%t4, 0)
     %t6:bool = bit.or(%t1, %t5)
-    %k7:u64 = const.u64(7)
-    call.direct(need, Work, %t6, %k7)
+    call.direct(need_7, Work, %t6)
     %t7:u64 = call.direct(x_kind, Work, id)
-    %t8:u64 = bit.shl(t, 16)
-    %t9:u64 = bit.or(%t7, %t8)
-    %k16:u64 = const.u64(16)
-    call.direct(x_move, Work, Out, %t9, %k16)
+    %t9:u64 = call.direct(or_16, %t7, t)
+    call.direct(x_move_16, Work, Out, %t9)
     wave.yield(t)
   }
   wave.else {
@@ -5410,10 +5282,8 @@
   %c_1:bool = cmp.eq(%s_1, 16)
   wave.if (%c_1) {
     %t1:u64 = call.direct(x_kind, Work, id)
-    %t2:u64 = bit.shl(r, 16)
-    %t3:u64 = bit.or(%t1, %t2)
-    %k16:u64 = const.u64(16)
-    call.direct(x_move, Work, Out, %t3, %k16)
+    %t3:u64 = call.direct(or_16, %t1, r)
+    call.direct(x_move_16, Work, Out, %t3)
   }
   wave.else {
     %t4:u64 = call.direct(x_kind, Work, id)
@@ -5442,8 +5312,7 @@
     call.direct(x_slot, Work, %t2)
     %t3:u64 = call.direct(x_kind, Work, id)
     %t4:u64 = bit.or(%t3, 262160)
-    %k16:u64 = const.u64(16)
-    call.direct(x_move, Work, Out, %t4, %k16)
+    call.direct(x_move_16, Work, Out, %t4)
   }
   wave.return_void
 }
@@ -5467,10 +5336,8 @@
       call.direct(x_slot, Work, %t5)
       %t6:bool = cmp.lt(%d, 16)
       %t7:u64 = select.scalar(%t6, %d, t)
-      %t8:u64 = bit.shl(%t7, 16)
-      %t9:u64 = bit.or(%k, %t8)
-      %k16:u64 = const.u64(16)
-      call.direct(x_move, Work, Out, %t9, %k16)
+      %t9:u64 = call.direct(or_16, %k, %t7)
+      call.direct(x_move_16, Work, Out, %t9)
     }
     wave.yield(t)
   }
@@ -5488,10 +5355,8 @@
     %t12:u64 = isub(%d, 16)
     call.direct(x_slot, Work, %t12)
     %t13:u64 = bit.or(%k, 16)
-    %t14:u64 = bit.shl(%s_1, 16)
-    %t15:u64 = bit.or(%t13, %t14)
-    %k16_1:u64 = const.u64(16)
-    call.direct(x_move, Work, Out, %t15, %k16_1)
+    %t15:u64 = call.direct(or_16, %t13, %s_1)
+    call.direct(x_move_16, Work, Out, %t15)
   }
   wave.return_void
 }
@@ -5505,8 +5370,7 @@
   proof.stack_bound(576)
   %t1:u64 = bit.shl(d, 16)
   %t2:u64 = bit.or(343, %t1)
-  %t3:u64 = bit.shl(d, 20)
-  %t4:u64 = bit.or(%t2, %t3)
+  %t4:u64 = call.direct(or_20, %t2, d)
   call.direct(e_vex, Work, Out, %t4, d)
   wave.return_void
 }
@@ -5523,8 +5387,7 @@
   %k1:u64 = const.u64(1)
   %t6:u64 = select.scalar(%t5, %k8192, %k1)
   %t7:u64 = bit.or(%t4, %t6)
-  %t8:u64 = bit.shl(d, 16)
-  %f:u64 = bit.or(%t7, %t8)
+  %f:u64 = call.direct(or_16, %t7, d)
   %t9:u64 = call.direct(fa, %x)
   %t10:u64 = call.direct(vreg_at, Work, %t9)
   %t11:u64 = isub(%t10, 1)
@@ -5551,19 +5414,16 @@
   wave.if (%c_1) {
     %c_2:bool = cmp.gt(%lb, 15)
     wave.if (%c_2) {
-      %k4:u64 = const.u64(4)
-      %v:u64 = call.direct(x_rd, Work, Out, %c, %k4)
+      %v:u64 = call.direct(x_rd_4, Work, Out, %c)
       %t25:u64 = bit.or(%f, 152)
-      %t26:u64 = bit.shl(%v, 20)
-      %t27:u64 = bit.or(%t25, %t26)
+      %t27:u64 = call.direct(or_20, %t25, %v)
       %t28:u64 = call.direct(x_rm, Work, Out, %b)
       call.direct(e_vex, Work, Out, %t27, %t28)
     }
     wave.else {
       %t29:u64 = bit.or(%f, 168)
       %t30:u64 = select.scalar(%t22, %lb, %la)
-      %t31:u64 = bit.shl(%t30, 20)
-      %t32:u64 = bit.or(%t29, %t31)
+      %t32:u64 = call.direct(or_20, %t29, %t30)
       %t33:u64 = call.direct(x_rm, Work, Out, %c)
       call.direct(e_vex, Work, Out, %t32, %t33)
     }
@@ -5576,8 +5436,7 @@
     %t35:u64 = select.scalar(%t34, %k5, %k4_1)
     %v_1:u64 = call.direct(x_rd, Work, Out, %a, %t35)
     %t36:u64 = bit.or(%f, 184)
-    %t37:u64 = bit.shl(%v_1, 20)
-    %t38:u64 = bit.or(%t36, %t37)
+    %t38:u64 = call.direct(or_20, %t36, %v_1)
     %t39:u64 = call.direct(x_rm, Work, Out, %b)
     call.direct(e_vex, Work, Out, %t38, %t39)
   }
@@ -5593,7 +5452,7 @@
   %whole:bool = cmp.ne(%t3, 0)
   %fine:u64 = bit.and(%t, 1)
   %k4:u64 = const.u64(4)
-  %s:u64 = call.direct(x_rd, Work, Out, a, %k4)
+  %s:u64 = call.direct(x_rd_4, Work, Out, a)
   %t4:bool = cmp.eq(%d, 4)
   %k5:u64 = const.u64(5)
   %q:u64 = select.scalar(%t4, %k5, %k4)
@@ -5603,7 +5462,7 @@
   %t7:u64 = bit.or(10009, %t6)
   call.direct(e_vex, Work, Out, %t7, %high)
   %k1:u64 = const.u64(1)
-  call.direct(put, Work, Out, %k1, %k1)
+  call.direct(put_1, Work, Out, %k1)
   %k1278:u64 = const.u64(1278)
   %t8:u64 = bit.shr(dk, 9)
   %t9:bool = cmp.ne(%t8, 0)
@@ -5616,8 +5475,7 @@
   %add:u64 = bit.or(%t11, %t12)
   %t13:u64 = bit.shl(%d, 16)
   %t14:u64 = bit.or(%add, %t13)
-  %t15:u64 = bit.shl(%s, 20)
-  %t16:u64 = bit.or(%t14, %t15)
+  %t16:u64 = call.direct(or_20, %t14, %s)
   call.direct(e_vex, Work, Out, %t16, %high)
   %k1136:u64 = const.u64(1136)
   %t17:u64 = bit.shl(%d, 20)
@@ -5625,18 +5483,17 @@
   %t19:u64 = select.scalar(%whole, %k1136, %t18)
   %t20:u64 = bit.or(%t19, 256)
   %t21:u64 = bit.or(%t20, %t12)
-  %t22:u64 = bit.shl(%q, 16)
-  %mix:u64 = bit.or(%t21, %t22)
+  %mix:u64 = call.direct(or_16, %t21, %q)
   %c:bool = cmp.eq(%fine, 0)
   wave.if (%c) {
     call.direct(e_vex, Work, Out, %mix, %d)
     %k14:u64 = const.u64(14)
-    call.direct(put, Work, Out, %k14, %k1)
+    call.direct(put_1, Work, Out, %k14)
     %t23:u64 = bit.or(%t14, %t17)
     call.direct(e_vex, Work, Out, %t23, %q)
   }
   call.direct(e_vex, Work, Out, %mix, %d)
-  call.direct(put, Work, Out, %k1, %k1)
+  call.direct(put_1, Work, Out, %k1)
   %t24:u64 = isub(%t, 8)
   %t25:u64 = bit.shl(%t24, 10)
   %t26:u64 = bit.or(%t11, %t25)
@@ -5652,8 +5509,7 @@
   %fine:u64 = bit.and(%t, 1)
   %t1:bool = cmp.eq(%fine, 1)
   %t2:u64 = call.direct(ny, Work, id)
-  %t3:u64 = call.direct(ny, Work, id)
-  %t4:u64 = bit.and(%t3, 4294967295)
+  %t4:u64 = bit.and(%t2, 4294967295)
   %v:u64 = select.scalar(%t1, %t2, %t4)
   %c:bool = cmp.eq(%v, 0)
   wave.if (%c) {
@@ -5702,8 +5558,7 @@
     %c_1:bool = bit.and(%t8, %t9)
     wave.if (%c_1) {
       %t10:u64 = bit.or(8539, %r)
-      %k4:u64 = const.u64(4)
-      %t11:u64 = call.direct(x_rd, Work, Out, %a, %k4)
+      %t11:u64 = call.direct(x_rd_4, Work, Out, %a)
       call.direct(e_vex, Work, Out, %t10, %t11)
     }
     wave.else {
@@ -5711,8 +5566,7 @@
       %c_2:bool = bit.and(%t8, %t12)
       wave.if (%c_2) {
         %t13:u64 = bit.or(10587, %r)
-        %k4_1:u64 = const.u64(4)
-        %t14:u64 = call.direct(x_rd, Work, Out, %a, %k4_1)
+        %t14:u64 = call.direct(x_rd_4, Work, Out, %a)
         call.direct(e_vex, Work, Out, %t13, %t14)
       }
       wave.else {
@@ -5722,16 +5576,14 @@
           %t16:u64 = bit.or(10587, %r)
           %t17:bool = cmp.gt(%t, 11)
           %t18:u64 = call.direct(x_rm, Work, Out, %a)
-          %k4_2:u64 = const.u64(4)
-          %t19:u64 = call.direct(x_rd, Work, Out, %a, %k4_2)
+          %t19:u64 = call.direct(x_rd_4, Work, Out, %a)
           %t20:u64 = select.scalar(%t17, %t18, %t19)
           call.direct(e_vex, Work, Out, %t16, %t20)
           %t21:u64 = bit.shl(d, 20)
           %t22:u64 = bit.or(402802, %t21)
           call.direct(e_vex, Work, Out, %t22, d)
           %k23:u64 = const.u64(23)
-          %k1:u64 = const.u64(1)
-          call.direct(put, Work, Out, %k23, %k1)
+          call.direct(put_1, Work, Out, %k23)
           %t23:u64 = bit.or(9726, %r)
           %t24:u64 = bit.or(%t23, %t21)
           %t25:u64 = call.direct(fb, %x)
@@ -5754,8 +5606,7 @@
             call.direct(e_vex, Work, Out, %t35, %t36)
             %t37:u64 = bit.and(%t2, 15)
             %t38:u64 = iadd(%t37, 7)
-            %k1_1:u64 = const.u64(1)
-            call.direct(put, Work, Out, %t38, %k1_1)
+            call.direct(put_1, Work, Out, %t38)
           }
           wave.else {
             wave.if (%t29) {
@@ -5783,8 +5634,7 @@
                 call.direct(e_vex, Work, Out, %t51, %t52)
               }
               wave.else {
-                %k4_3:u64 = const.u64(4)
-                %s:u64 = call.direct(x_rd, Work, Out, %a, %k4_3)
+                %s:u64 = call.direct(x_rd_4, Work, Out, %a)
                 %c_6:bool = cmp.eq(%op, 63)
                 wave.if (%c_6) {
                   %t53:u64 = bit.or(9687, %r)
@@ -5796,8 +5646,7 @@
                     %t54:u64 = bit.and(%flag, 1)
                     %t55:u64 = bit.shl(%t54, 12)
                     %t56:u64 = bit.or(126, %t55)
-                    %t57:u64 = bit.shl(%s, 16)
-                    %t58:u64 = bit.or(%t56, %t57)
+                    %t58:u64 = call.direct(or_16, %t56, %s)
                     call.direct(x_bits, Work, Out, %t58, d)
                   }
                   wave.else {
@@ -5808,8 +5657,7 @@
                       %t60:u64 = select.scalar(%t59, %k2048_1, %k3072_1)
                       %t61:u64 = bit.or(346, %t60)
                       %t62:u64 = bit.or(%t61, %r)
-                      %t63:u64 = bit.shl(%s, 20)
-                      %t64:u64 = bit.or(%t62, %t63)
+                      %t64:u64 = call.direct(or_20, %t62, %s)
                       call.direct(e_vex, Work, Out, %t64, %s)
                     }
                     wave.else {
@@ -5817,8 +5665,7 @@
                       %t66:u64 = bit.shl(%t65, 10)
                       %t67:u64 = bit.or(337, %t66)
                       %t68:u64 = bit.or(%t67, %r)
-                      %t69:u64 = bit.shl(%s, 20)
-                      %t70:u64 = bit.or(%t68, %t69)
+                      %t70:u64 = call.direct(or_20, %t68, %s)
                       call.direct(e_vex, Work, Out, %t70, %s)
                     }
                   }
@@ -5841,8 +5688,7 @@
   %t2:u64 = bit.shr(%x, 12)
   %size:u64 = bit.and(%t2, 3)
   %t3:u64 = call.direct(fa, %x)
-  %k11:u64 = const.u64(11)
-  %r:u64 = call.direct(rd, Work, Out, %t3, %k11)
+  %r:u64 = call.direct(rd_11, Work, Out, %t3)
   %c:bool = cmp.eq(%op, 61)
   wave.if (%c) {
     call.direct(x_zero, Work, Out, d)
@@ -5850,12 +5696,9 @@
     %t5:u64 = bit.shl(%t4, 10)
     %t6:u64 = bit.or(298, %t5)
     %t7:u64 = bit.and(%size, 1)
-    %t8:u64 = bit.shl(%t7, 12)
-    %t9:u64 = bit.or(%t6, %t8)
-    %t10:u64 = bit.shl(d, 16)
-    %t11:u64 = bit.or(%t9, %t10)
-    %t12:u64 = bit.shl(d, 20)
-    %t13:u64 = bit.or(%t11, %t12)
+    %t9:u64 = call.direct(or_12, %t6, %t7)
+    %t11:u64 = call.direct(or_16, %t9, d)
+    %t13:u64 = call.direct(or_20, %t11, d)
     call.direct(e_vex, Work, Out, %t13, %r)
   }
   wave.else {
@@ -5864,8 +5707,7 @@
       %t14:u64 = bit.and(%size, 1)
       %t15:u64 = bit.shl(%t14, 12)
       %t16:u64 = bit.or(110, %t15)
-      %t17:u64 = bit.shl(d, 16)
-      %t18:u64 = bit.or(%t16, %t17)
+      %t18:u64 = call.direct(or_16, %t16, d)
       call.direct(x_bits, Work, Out, %t18, %r)
     }
     wave.else {
@@ -5908,8 +5750,7 @@
   %t10:u64 = bit.and(%t9, 1)
   %t11:bool = cmp.eq(%t10, 0)
   %t12:bool = bit.or(%t7, %t11)
-  %k7:u64 = const.u64(7)
-  call.direct(need, Work, %t12, %k7)
+  call.direct(need_7, Work, %t12)
   %c_1:bool = cmp.eq(%c, 0)
   wave.if (%c_1) {
     %k01:u64 = const.u64(4466038)
@@ -5924,8 +5765,7 @@
     %t13:u64 = isub(%d, 16)
     call.direct(x_slot, Work, %t13)
     %k28:u64 = const.u64(28)
-    %k16:u64 = const.u64(16)
-    call.direct(x_move, Work, Out, %k28, %k16)
+    call.direct(x_move_16, Work, Out, %k28)
   }
   %k0:u64 = const.u64(0)
   %k5:u64 = const.u64(5)
@@ -5934,8 +5774,7 @@
   %i_1:u64 = call.direct(x_rd, Work, Out, %b, %k5)
   call.direct(x_zero, Work, Out, %r)
   %t15:u64 = call.direct(fa, %x)
-  %k11:u64 = const.u64(11)
-  %t16:u64 = call.direct(rd, Work, Out, %t15, %k11)
+  %t16:u64 = call.direct(rd_11, Work, Out, %t15)
   %t17:u64 = call.direct(ny, Work, id)
   %t18:u64 = bit.shl(%t17, 32)
   %t19:u64 = bit.sar(%t18, 32)
@@ -5953,12 +5792,12 @@
       %t23:u64 = isub(%d, 16)
       call.direct(x_slot, Work, %t23)
       %k262156:u64 = const.u64(262156)
-      call.direct(x_move, Work, Out, %k262156, %k16_1)
+      call.direct(x_move_16, Work, Out, %k262156)
     }
     %t24:u64 = isub(%d, 16)
     call.direct(x_slot, Work, %t24)
     %t25:u64 = bit.or(28, %t20)
-    call.direct(x_move, Work, Out, %t25, %k16_1)
+    call.direct(x_move_16, Work, Out, %t25)
     wave.if (%both) {
       %k12:u64 = const.u64(12)
       %k4_2:u64 = const.u64(4)
@@ -5981,8 +5820,7 @@
   %c:bool = bit.or(%t3, %t4)
   wave.if (%c) -> (%reg_1:u64) {
     %t5:u64 = call.direct(fc, %x)
-    %k4:u64 = const.u64(4)
-    %reg:u64 = call.direct(x_rd, Work, Out, %t5, %k4)
+    %reg:u64 = call.direct(x_rd_4, Work, Out, %t5)
     wave.yield(%reg)
   }
   wave.else {
@@ -6016,10 +5854,8 @@
     %t16:u64 = select.scalar(%t15, %k44, %k46)
     %t17:u64 = iadd(%t16, %fine)
     %t18:u64 = bit.or(9728, %t17)
-    %t19:u64 = bit.shl(%reg_1, 16)
-    %t20:u64 = bit.or(%t18, %t19)
-    %t21:u64 = bit.shl(%mask_1, 20)
-    %t22:u64 = bit.or(%t20, %t21)
+    %t20:u64 = call.direct(or_16, %t18, %reg_1)
+    %t22:u64 = call.direct(or_20, %t20, %mask_1)
     %k16:u64 = const.u64(16)
     call.direct(e_vex, Work, Out, %t22, %k16)
   }
@@ -6030,8 +5866,7 @@
       %k1568:u64 = const.u64(1568)
       %t23:u64 = select.scalar(%t3, %k299, %k1568)
       %t24:u64 = bit.or(%t23, 8192)
-      %t25:u64 = bit.shl(%reg_1, 16)
-      %t26:u64 = bit.or(%t24, %t25)
+      %t26:u64 = call.direct(or_16, %t24, %reg_1)
       %k16_1:u64 = const.u64(16)
       call.direct(e_vex, Work, Out, %t26, %k16_1)
     }
@@ -6053,8 +5888,7 @@
           %k41:u64 = const.u64(41)
           %t32:u64 = select.scalar(%t31, %k40, %k41)
           %t33:u64 = bit.or(%t30, %t32)
-          %t34:u64 = bit.shl(%reg_1, 16)
-          %t35:u64 = bit.or(%t33, %t34)
+          %t35:u64 = call.direct(or_16, %t33, %reg_1)
           %k16_3:u64 = const.u64(16)
           call.direct(e_vex, Work, Out, %t35, %k16_3)
         }
@@ -6064,9 +5898,8 @@
           %k16_4:u64 = const.u64(16)
           %t37:u64 = select.scalar(%t36, %k0_1, %k16_4)
           %t38:u64 = bit.or(%t, %t37)
-          %t39:u64 = bit.shl(%reg_1, 16)
-          %t40:u64 = bit.or(%t38, %t39)
-          call.direct(x_move, Work, Out, %t40, %k16_4)
+          %t40:u64 = call.direct(or_16, %t38, %reg_1)
+          call.direct(x_move_16, Work, Out, %t40)
         }
       }
     }
@@ -6179,17 +6012,14 @@
     wave.yield(%k0_1)
   }
   %t39:u64 = call.direct(fa, %x)
-  %k4_1:u64 = const.u64(4)
-  %v:u64 = call.direct(x_rd, Work, Out, %t39, %k4_1)
+  %v:u64 = call.direct(x_rd_4, Work, Out, %t39)
   %t40:bool = cmp.gt(%t, 11)
   %k8192:u64 = const.u64(8192)
   %k0_2:u64 = const.u64(0)
   %t41:u64 = select.scalar(%t40, %k8192, %k0_2)
   %t42:u64 = bit.or(%f_11, %t41)
-  %t43:u64 = bit.shl(d, 16)
-  %t44:u64 = bit.or(%t42, %t43)
-  %t45:u64 = bit.shl(%v, 20)
-  %t46:u64 = bit.or(%t44, %t45)
+  %t44:u64 = call.direct(or_16, %t42, d)
+  %t46:u64 = call.direct(or_20, %t44, %v)
   %t47:u64 = call.direct(fb, %x)
   %t48:u64 = call.direct(x_rm, Work, Out, %t47)
   call.direct(e_vex, Work, Out, %t46, %t48)
@@ -6198,16 +6028,14 @@
     %t49:u64 = bit.shl(%m_1, 4)
     %k17:u64 = const.u64(17)
     %t50:u64 = select.scalar(%c_4, %t49, %k17)
-    %k1:u64 = const.u64(1)
-    call.direct(put, Work, Out, %t50, %k1)
+    call.direct(put_1, Work, Out, %t50)
   }
   wave.return_void
 }
 @fn e_fence(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>) -> void {
   proof.stack_bound(320)
   %k01:u64 = const.u64(16297487)
-  %k3:u64 = const.u64(3)
-  call.direct(put, Work, Out, %k01, %k3)
+  call.direct(put_3, Work, Out, %k01)
   wave.return_void
 }
 @fn x_value(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, id:u64) -> void {
@@ -6243,8 +6071,7 @@
         %t10:u64 = call.direct(ny, Work, id)
         call.direct(e_address, Work, Out, %x, %t10)
         %k01:u64 = const.u64(16914447)
-        %k16:u64 = const.u64(16)
-        call.direct(e_op, Work, Out, %k01, %k16)
+        call.direct(e_op_16, Work, Out, %k01)
       }
       wave.else {
         %t11:bool = cmp.eq(%op, 20)
@@ -6306,8 +6133,7 @@
                     %t30:u64 = bit.or(%d, %t29)
                     %t31:u64 = bit.shr(%x, 12)
                     %t32:u64 = bit.and(%t31, 3)
-                    %t33:u64 = bit.shl(%t32, 8)
-                    %t34:u64 = bit.or(%t30, %t33)
+                    %t34:u64 = call.direct(or_8, %t30, %t32)
                     call.direct(x_reduce, Work, Out, %t27, %t34)
                   }
                   wave.else {
@@ -6353,14 +6179,12 @@
   %t1:u64 = bit.and(%x, 8192)
   %c:bool = cmp.ne(%t1, 0)
   wave.if (%c) {
-    %k4:u64 = const.u64(4)
-    %s:u64 = call.direct(x_rd, Work, Out, %a, %k4)
+    %s:u64 = call.direct(x_rd_4, Work, Out, %a)
     %t2:u64 = call.direct(x_kind, Work, %a)
     %t3:u64 = bit.and(%t2, 1)
     %t4:u64 = bit.shl(%t3, 10)
     %t5:u64 = bit.or(302, %t4)
-    %t6:u64 = bit.shl(%s, 16)
-    %t7:u64 = bit.or(%t5, %t6)
+    %t7:u64 = call.direct(or_16, %t5, %s)
     %t8:u64 = call.direct(x_rm, Work, Out, %b)
     call.direct(e_vex, Work, Out, %t7, %t8)
   }
@@ -6409,11 +6233,9 @@
     %t13:u64 = bit.shl(%k1, %r)
     %t14:u64 = bit.not(%t13)
     %save_1:u64 = bit.and(%save, %t14)
-    %t15:u64 = load.scalar<u64>(Work, 33)
-    %t16:bool = cmp.lt(%t15, 2)
     %k5:u64 = const.u64(5)
     %k4:u64 = const.u64(4)
-    %t17:u64 = select.scalar(%t16, %k5, %k4)
+    %t17:u64 = select.scalar(%t2, %k5, %k4)
     %t18:u64 = iadd(%top, 16)
     %t19:u64 = isub(%t13, 1)
     %t20:u64 = bit.and(%all_, %t19)
@@ -6424,8 +6246,7 @@
     call.direct(e_mem, Work, %t17, %t24)
     %t25:u64 = iadd(16, store)
     %t26:u64 = bit.or(256, %t25)
-    %t27:u64 = bit.shl(%r, 16)
-    %t28:u64 = bit.or(%t26, %t27)
+    %t28:u64 = call.direct(or_16, %t26, %r)
     %k16:u64 = const.u64(16)
     call.direct(e_vex, Work, Out, %t28, %k16)
     wave.yield(%save_1)
@@ -6500,8 +6321,7 @@
   %t40:u64 = bit.shr(f, 16)
   %t41:u64 = bit.and(%t40, 3)
   %n_3:u64 = iadd(%n_2, %t41)
-  %t42:u64 = bit.shl(%n_3, 40)
-  %t43:u64 = bit.or(%acc_3, %t42)
+  %t43:u64 = call.direct(or_40, %acc_3, %n_3)
   %t44:u64 = bit.shl(%reg, 44)
   %t45:u64 = bit.or(%t43, %t44)
   %t46:u64 = bit.shl(rm, 48)
@@ -6622,16 +6442,13 @@
     wave.if (%c) {
       %t2:u64 = bit.shl(%op, 8)
       %t3:u64 = bit.or(65, %t2)
-      %t4:u64 = bit.shl(v, 16)
-      %t5:u64 = bit.or(%t3, %t4)
+      %t5:u64 = call.direct(or_16, %t3, v)
       %k6:u64 = const.u64(6)
       call.direct(put, Work, Out, %t5, %k6)
     }
     wave.else {
-      %t6:u64 = bit.shl(v, 8)
-      %t7:u64 = bit.or(%op, %t6)
-      %k5:u64 = const.u64(5)
-      call.direct(put, Work, Out, %t7, %k5)
+      %t7:u64 = call.direct(or_8, %op, v)
+      call.direct(put_5, Work, Out, %t7)
     }
   }
   wave.else {
@@ -6640,23 +6457,19 @@
       %t9:u64 = bit.or(72, %t8)
       %t10:u64 = bit.or(%t9, 50944)
       %t11:u64 = bit.or(192, %t1)
-      %t12:u64 = bit.shl(%t11, 16)
-      %t13:u64 = bit.or(%t10, %t12)
+      %t13:u64 = call.direct(or_16, %t10, %t11)
       %t14:u64 = bit.and(v, 4294967295)
-      %t15:u64 = bit.shl(%t14, 24)
-      %t16:u64 = bit.or(%t13, %t15)
+      %t16:u64 = call.direct(or_24, %t13, %t14)
       %k7:u64 = const.u64(7)
       call.direct(put, Work, Out, %t16, %k7)
     }
     wave.else {
       %t17:u64 = bit.shr(r, 3)
       %t18:u64 = bit.or(72, %t17)
-      %t19:u64 = bit.shl(%op, 8)
-      %t20:u64 = bit.or(%t18, %t19)
+      %t20:u64 = call.direct(or_8, %t18, %op)
       %k2:u64 = const.u64(2)
       call.direct(put, Work, Out, %t20, %k2)
-      %k8:u64 = const.u64(8)
-      call.direct(put, Work, Out, v, %k8)
+      call.direct(put_8, Work, Out, v)
     }
   }
   wave.return_void
@@ -6741,8 +6554,7 @@
   %t4:u64 = bit.and(%t3, 1)
   %t5:bool = cmp.eq(%t4, 0)
   %t6:bool = bit.or(%t1, %t5)
-  %k7:u64 = const.u64(7)
-  call.direct(need, Work, %t6, %k7)
+  call.direct(need_7, Work, %t6)
   wave.return_void
 }
 @fn rd(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, id:u64, t:u64) -> u64 {
@@ -6758,8 +6570,7 @@
   wave.if (%c_1) -> (%r_1:u64) {
     %t3:u64 = bit.shl(t, 24)
     %t4:u64 = bit.or(1114251, %t3)
-    %k16:u64 = const.u64(16)
-    call.direct(e_op, Work, Out, %t4, %k16)
+    call.direct(e_op_16, Work, Out, %t4)
     wave.yield(t)
   }
   wave.else {
@@ -6798,8 +6609,7 @@
     call.direct(hand, Work, %k10)
     call.direct(e_slot, Work, %t2)
     %k01:u64 = const.u64(168886409)
-    %k16:u64 = const.u64(16)
-    call.direct(e_op, Work, Out, %k01, %k16)
+    call.direct(e_op_16, Work, Out, %k01)
   }
   wave.return_void
 }
@@ -6818,8 +6628,7 @@
   %short:bool = cmp.lt(%t4, 256)
   %t5:u64 = bit.or(65536, %wide)
   %t6:u64 = bit.and(%k, 7)
-  %t7:u64 = bit.shl(%t6, 24)
-  %t8:u64 = bit.or(%t5, %t7)
+  %t8:u64 = call.direct(or_24, %t5, %t6)
   %k131:u64 = const.u64(131)
   %k129:u64 = const.u64(129)
   %t9:u64 = select.scalar(%short, %k131, %k129)
@@ -6901,8 +6710,7 @@
     %t21:u64 = bit.shl(%t20, 3)
     %t22:u64 = bit.or(%t19, %t21)
     %t23:u64 = bit.or(%t22, 3)
-    %t24:u64 = bit.shl(%d, 24)
-    %t25:u64 = bit.or(%t23, %t24)
+    %t25:u64 = call.direct(or_24, %t23, %d)
     call.direct(e_op, Work, Out, %t25, %s)
   }
   wave.return_void
@@ -6955,8 +6763,7 @@
   proof.stack_bound(192)
   %n:u64 = load.scalar<u64>(Work, 163)
   %t1:bool = cmp.lt(%n, 1023)
-  %k7:u64 = const.u64(7)
-  call.direct(need, Work, %t1, %k7)
+  call.direct(need_7, Work, %t1)
   %n_1:u64 = bit.and(%n, 1023)
   %v:u64 = iadd(%n_1, 1)
   store.scalar(Work, 163, %v)
@@ -6975,8 +6782,7 @@
   proof.stack_bound(320)
   %j:u64 = load.scalar<u64>(Work, 164)
   %t1:bool = cmp.lt(%j, 1535)
-  %k7:u64 = const.u64(7)
-  call.direct(need, Work, %t1, %k7)
+  call.direct(need_7, Work, %t1)
   %t2:bool = cmp.gt(%j, 1535)
   %t3:u64 = bit.and(%j, 1535)
   %j_1:u64 = select.scalar(%t2, %t3, %j)
@@ -7010,8 +6816,7 @@
   wave.else {
     wave.if (%plain) {
       %k233:u64 = const.u64(233)
-      %k5:u64 = const.u64(5)
-      call.direct(put, Work, Out, %k233, %k5)
+      call.direct(put_5, Work, Out, %k233)
     }
     wave.else {
       %t20:u64 = bit.or(128, cc)
@@ -7022,8 +6827,7 @@
     }
   }
   %t23:u64 = load.scalar<u64>(Work, 6)
-  %t24:u64 = bit.shl(lab, 20)
-  %t25:u64 = bit.or(%t23, %t24)
+  %t25:u64 = call.direct(or_20, %t23, lab)
   %t26:u64 = cast.zext<u64>(%near)
   %t27:u64 = bit.shl(%t26, 30)
   %v:u64 = bit.or(%t25, %t27)
@@ -7075,8 +6879,7 @@
   %t6:bool = cmp.eq(%t4, %t5)
   %t7:bool = bit.and(%t3, %t6)
   %t8:u64 = load.scalar<u64>(Work, 139)
-  %t9:u64 = call.direct(vreg_at, Work, id)
-  %t10:bool = cmp.eq(%t8, %t9)
+  %t10:bool = cmp.eq(%t8, %t1)
   %ret:bool = bit.and(%t7, %t10)
   wave.return(%ret)
 }
@@ -7112,8 +6915,7 @@
     wave.else {
       %c_3:bool = cmp.lt(%c, 16)
       wave.if (%c_3) {
-        %t5:u64 = bit.shl(%c, 24)
-        %t6:u64 = bit.or(%f, %t5)
+        %t6:u64 = call.direct(or_24, %f, %c)
         call.direct(e_op, Work, Out, %t6, %c)
       }
       wave.else {
@@ -7129,14 +6931,12 @@
 }
 @fn e_branch(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, root:u64, go:u64) -> void {
   proof.stack_bound(1216)
-  %t1:u64 = bit.shl(go, 12)
-  %v:u64 = bit.or(root, %t1)
+  %v:u64 = call.direct(or_12, root, go)
   store.scalar(Work, 49152, %v)
   %ours:u64 = load.scalar<u64>(Work, 163)
   %t2:u64 = load.scalar<u64>(Work, 141)
   %t3:bool = cmp.ne(%t2, 0)
-  %t4:u64 = load.scalar<u64>(Work, 141)
-  %t5:u64 = iadd(%t4, 1)
+  %t5:u64 = iadd(%t2, 1)
   %t6:u64 = call.direct(ld, Work, %t5)
   %t7:u64 = bit.shr(%t6, 48)
   %k0:u64 = const.u64(0)
@@ -7145,7 +6945,7 @@
     proof.terminates(steps = 4)
     proof.affine_bounds(%k < 4)
     %at:u64 = iadd(320, %k)
-    call.direct(st, Work, %at, %k0)
+    call.direct(st_0, Work, %at)
   }
   %k1:u64 = const.u64(1)
   wave.while iter(%leaf = %k0, %reach_1 = %reach, %sp = %k1) -> (%leaf_end, %reach_end, %sp_end) {
@@ -7199,10 +6999,8 @@
         wave.if (%c_3) -> (%leaf_2:u64, %reach_4:u64, %sp_5:u64) {
           %c_4:bool = cmp.eq(%op, 8)
           wave.if (%c_4) -> (%sp_4:u64) {
-            %t23:u64 = bit.shl(%f, 12)
-            %t24:u64 = bit.or(%a, %t23)
-            %t25:u64 = bit.shl(%t, 24)
-            %t26:u64 = bit.or(%t24, %t25)
+            %t24:u64 = call.direct(or_12, %a, %f)
+            %t26:u64 = call.direct(or_24, %t24, %t)
             %t27:u64 = isub(1, %fall)
             %t28:u64 = bit.shl(%t27, 36)
             %v_1:u64 = bit.or(%t26, %t28)
@@ -7213,10 +7011,8 @@
           wave.else {
             %mid:u64 = call.direct(label_new, Work)
             %both:bool = cmp.eq(%op, 6)
-            %t29:u64 = bit.shl(%t, 12)
-            %t30:u64 = bit.or(%b, %t29)
-            %t31:u64 = bit.shl(%f, 24)
-            %t32:u64 = bit.or(%t30, %t31)
+            %t30:u64 = call.direct(or_12, %b, %t)
+            %t32:u64 = call.direct(or_24, %t30, %f)
             %t33:u64 = bit.shl(%fall, 36)
             %v_2:u64 = bit.or(%t32, %t33)
             call.direct(st, Work, %t8, %v_2)
@@ -7226,11 +7022,9 @@
             call.direct(st, Work, %at_1, %v_3)
             %at_2:u64 = iadd(%t8, 2)
             %t35:u64 = select.scalar(%both, %mid, %t)
-            %t36:u64 = bit.shl(%t35, 12)
-            %t37:u64 = bit.or(%a, %t36)
+            %t37:u64 = call.direct(or_12, %a, %t35)
             %t38:u64 = select.scalar(%both, %f, %mid)
-            %t39:u64 = bit.shl(%t38, 24)
-            %t40:u64 = bit.or(%t37, %t39)
+            %t40:u64 = call.direct(or_24, %t37, %t38)
             %t41:u64 = cast.zext<u64>(%both)
             %t42:u64 = bit.shl(%t41, 36)
             %v_4:u64 = bit.or(%t40, %t42)
@@ -7315,10 +7109,8 @@
   wave.if (%c) {
     %t6:u64 = bit.and(%n, 63)
     %at:u64 = iadd(256, %t6)
-    %t7:u64 = bit.shl(%s, 16)
-    %t8:u64 = bit.or(d, %t7)
-    %t9:u64 = bit.shl(id, 32)
-    %v:u64 = bit.or(%t8, %t9)
+    %t8:u64 = call.direct(or_16, d, %s)
+    %v:u64 = call.direct(or_32, %t8, id)
     call.direct(st, Work, %at, %v)
     %v_1:u64 = iadd(%n, 1)
     store.scalar(Work, 167, %v_1)
@@ -7366,8 +7158,7 @@
         call.direct(e_slot, Work, %t2)
         %t3:u64 = bit.shl(%d, 24)
         %t4:u64 = bit.or(1114251, %t3)
-        %k16:u64 = const.u64(16)
-        call.direct(e_op, Work, Out, %t4, %k16)
+        call.direct(e_op_16, Work, Out, %t4)
       }
     }
   }
@@ -7379,11 +7170,9 @@
       %t7:u64 = isub(%d, 16)
       call.direct(e_slot, Work, %t7)
       %k01:u64 = const.u64(1114311)
-      %k16_1:u64 = const.u64(16)
-      call.direct(e_op, Work, Out, %k01, %k16_1)
+      call.direct(e_op_16, Work, Out, %k01)
       %t8:u64 = bit.and(%v, 4294967295)
-      %k4:u64 = const.u64(4)
-      call.direct(put, Work, Out, %t8, %k4)
+      call.direct(put_4, Work, Out, %t8)
     }
     wave.else {
       %c_5:bool = cmp.gt(%s, 15)
@@ -7397,8 +7186,7 @@
           call.direct(e_slot, Work, %t9)
           %t10:u64 = bit.shl(t, 24)
           %t11:u64 = bit.or(1114251, %t10)
-          %k16_2:u64 = const.u64(16)
-          call.direct(e_op, Work, Out, %t11, %k16_2)
+          call.direct(e_op_16, Work, Out, %t11)
         }
         wave.yield(t)
       }
@@ -7409,8 +7197,7 @@
       call.direct(e_slot, Work, %t12)
       %t13:u64 = bit.shl(%r, 24)
       %t14:u64 = bit.or(1114249, %t13)
-      %k16_3:u64 = const.u64(16)
-      call.direct(e_op, Work, Out, %t14, %k16_3)
+      call.direct(e_op_16, Work, Out, %t14)
     }
   }
   wave.return_void
@@ -7423,10 +7210,8 @@
   %k11:u64 = const.u64(11)
   %k4:u64 = const.u64(4)
   %park:u64 = select.scalar(%t2, %k11, %k4)
-  %t3:u64 = load.scalar<u64>(Work, 128)
-  %t4:bool = cmp.eq(%t3, 0)
   %k10:u64 = const.u64(10)
-  %hand:u64 = select.scalar(%t4, %k10, %k4)
+  %hand:u64 = select.scalar(%t2, %k10, %k4)
   wave.while iter(%left = %n) -> (%left_end) {
     proof.terminates(max_steps = 4194304)
     %go:bool = cmp.ne(%left, 0)
@@ -7475,15 +7260,13 @@
       %t20:u64 = call.direct(ld, Work, %t19)
       %t21:u64 = select.scalar(%held_2, %hand, %park)
       call.direct(pm_move, Work, Out, %t20, %t21)
-      call.direct(st, Work, %t19, %k0)
+      call.direct(st_0, Work, %t19)
       %left_1:u64 = isub(%left, 1)
       wave.yield(%left_1)
     }
     wave.else {
-      %t22:u64 = bit.shl(%park, 8)
-      %t23:u64 = bit.or(%n, %t22)
-      %t24:u64 = bit.shl(%hand, 16)
-      %t25:u64 = bit.or(%t23, %t24)
+      %t23:u64 = call.direct(or_8, %n, %park)
+      %t25:u64 = call.direct(or_16, %t23, %hand)
       call.direct(pm_park, Work, Out, %t25)
       wave.yield(%left)
     }
@@ -7545,8 +7328,7 @@
     wave.if (%c) {
       %k02:u64 = const.u64(18446744069414649855)
       %t26:u64 = bit.and(%e_2, %k02)
-      %t27:u64 = bit.shl(%park_3, 16)
-      %v:u64 = bit.or(%t26, %t27)
+      %v:u64 = call.direct(or_16, %t26, %park_3)
       call.direct(st, Work, %t21, %v)
     }
     %j_3:u64 = iadd(%j_2, 1)
@@ -7647,10 +7429,8 @@
     %v_3:u64 = select.scalar(%t28, %k0, %v)
     store.scalar(Work, 179, %v_3)
     %t29:u64 = bit.or(65677, %wide)
-    %t30:u64 = bit.shl(%d, 24)
-    %t31:u64 = bit.or(%t29, %t30)
-    %k16:u64 = const.u64(16)
-    call.direct(e_op, Work, Out, %t31, %k16)
+    %t31:u64 = call.direct(or_24, %t29, %d)
+    call.direct(e_op_16, Work, Out, %t31)
     %t32:bool = cmp.ne(%z, 0)
     %c_1:bool = bit.and(%three, %t32)
     wave.if (%c_1) {
@@ -7658,8 +7438,7 @@
       %t34:u64 = bit.or(%t33, 67108864)
       %t35:u64 = bit.or(%t34, 193)
       call.direct(e_op, Work, Out, %t35, %d)
-      %k1:u64 = const.u64(1)
-      call.direct(put, Work, Out, %z, %k1)
+      call.direct(put_1, Work, Out, %z)
     }
   }
   wave.else {
@@ -7673,8 +7452,7 @@
       %k105:u64 = const.u64(105)
       %t38:u64 = select.scalar(%tiny, %k107, %k105)
       %t39:u64 = bit.or(%t37, %t38)
-      %t40:u64 = bit.shl(%d, 24)
-      %t41:u64 = bit.or(%t39, %t40)
+      %t41:u64 = call.direct(or_24, %t39, %d)
       call.direct(e_op, Work, Out, %t41, %s)
       %t42:u64 = bit.and(%v, 255)
       %t43:u64 = bit.and(%v, 4294967295)
@@ -7694,8 +7472,7 @@
         %s_1:u64 = call.direct(rm_of, Work, Out, %t47, %k11_1)
         %t48:u64 = bit.or(131072, %wide)
         %t49:u64 = bit.or(%t48, 44815)
-        %t50:u64 = bit.shl(%d, 24)
-        %t51:u64 = bit.or(%t49, %t50)
+        %t51:u64 = call.direct(or_24, %t49, %d)
         call.direct(e_op, Work, Out, %t51, %s_1)
       }
       wave.else {
@@ -7714,10 +7491,8 @@
         %k8:u64 = const.u64(8)
         %t59:u64 = select.scalar(%slim, %k8, %k0)
         %t60:u64 = bit.or(%k, %t59)
-        %t61:u64 = bit.shl(%d, 8)
-        %t62:u64 = bit.or(%t60, %t61)
-        %t63:u64 = bit.shl(%b, 12)
-        %t64:u64 = bit.or(%a, %t63)
+        %t62:u64 = call.direct(or_8, %t60, %d)
+        %t64:u64 = call.direct(or_12, %a, %b)
         call.direct(e_two, Work, Out, %t62, %t64)
         call.direct(zero_set, Work, %d)
       }
@@ -7762,16 +7537,13 @@
       store.scalar(Work, 177, %v)
       store.scalar(Work, 178, 0)
       %t12:u64 = bit.or(65677, %wide)
-      %t13:u64 = bit.shl(%d, 24)
-      %t14:u64 = bit.or(%t12, %t13)
-      %k16:u64 = const.u64(16)
-      call.direct(e_op, Work, Out, %t14, %k16)
+      %t14:u64 = call.direct(or_24, %t12, %d)
+      call.direct(e_op_16, Work, Out, %t14)
     }
     wave.else {
       call.direct(e_take, Work, Out, %d, %a)
       %t15:u64 = bit.or(65536, %wide)
-      %t16:u64 = bit.shl(%digit, 24)
-      %t17:u64 = bit.or(%t15, %t16)
+      %t17:u64 = call.direct(or_24, %t15, %digit)
       %k209:u64 = const.u64(209)
       %k193:u64 = const.u64(193)
       %t18:u64 = select.scalar(%t7, %k209, %k193)
@@ -7779,8 +7551,7 @@
       call.direct(e_op, Work, Out, %t19, %d)
       %c_2:bool = cmp.ne(%n, 1)
       wave.if (%c_2) {
-        %k1:u64 = const.u64(1)
-        call.direct(put, Work, Out, %n, %k1)
+        call.direct(put_1, Work, Out, %n)
       }
       call.direct(zero_set, Work, %d)
     }
@@ -7789,8 +7560,7 @@
     %t20:u64 = load.scalar<u64>(Work, 33)
     %c_3:bool = cmp.gt(%t20, 1)
     wave.if (%c_3) {
-      %k11:u64 = const.u64(11)
-      %s:u64 = call.direct(rd, Work, Out, %a, %k11)
+      %s:u64 = call.direct(rd_11, Work, Out, %a)
       %k10:u64 = const.u64(10)
       %c_4:u64 = call.direct(rd, Work, Out, %b, %k10)
       %k1_1:u64 = const.u64(1)
@@ -7814,25 +7584,22 @@
       %mid:u64 = bit.or(%t31, %t32)
       %t33:u64 = bit.shl(%high, 8)
       %t34:u64 = bit.or(196, %t33)
-      %t35:u64 = bit.shl(%mid, 16)
-      %t36:u64 = bit.or(%t34, %t35)
+      %t36:u64 = call.direct(or_16, %t34, %mid)
       %t37:u64 = bit.or(%t36, 4143972352)
       %t38:u64 = bit.and(%d, 7)
       %t39:u64 = bit.shl(%t38, 3)
       %t40:u64 = bit.or(192, %t39)
       %t41:u64 = bit.and(%s, 7)
       %t42:u64 = bit.or(%t40, %t41)
-      %t43:u64 = bit.shl(%t42, 32)
-      %t44:u64 = bit.or(%t37, %t43)
-      call.direct(put, Work, Out, %t44, %k5)
+      %t44:u64 = call.direct(or_32, %t37, %t42)
+      call.direct(put_5, Work, Out, %t44)
     }
     wave.else {
       call.direct(e_take, Work, Out, %d, %a)
       %k1_2:u64 = const.u64(1)
       call.direct(e_take, Work, Out, %k1_2, %b)
       %t45:u64 = bit.or(65536, %wide)
-      %t46:u64 = bit.shl(%digit, 24)
-      %t47:u64 = bit.or(%t45, %t46)
+      %t47:u64 = call.direct(or_24, %t45, %digit)
       %t48:u64 = bit.or(%t47, 211)
       call.direct(e_op, Work, Out, %t48, %d)
     }
@@ -7931,8 +7698,7 @@
     %t19:u64 = bit.or(64, %t18)
     %t20:u64 = bit.shl(%t19, 8)
     %t21:u64 = bit.or(1179663, %t20)
-    %t22:u64 = bit.shl(%d, 24)
-    %t23:u64 = bit.or(%t21, %t22)
+    %t23:u64 = call.direct(or_24, %t21, %d)
     call.direct(e_op, Work, Out, %t23, %s)
     store.scalar(Work, 168, %c)
   }
@@ -7981,8 +7747,7 @@
     %t16:u64 = select.scalar(%t15, %k11_1, %k10)
     %s:u64 = call.direct(rd, Work, Out, %b, %t16)
     %t17:u64 = bit.or(65669, %wide)
-    %t18:u64 = bit.shl(%s, 24)
-    %t19:u64 = bit.or(%t17, %t18)
+    %t19:u64 = call.direct(or_24, %t17, %s)
     call.direct(e_op, Work, Out, %t19, %s)
     %lab:u64 = call.direct(label_new, Work)
     %k4:u64 = const.u64(4)
@@ -8006,8 +7771,7 @@
   proof.stack_bound(704)
   %b:u64 = call.direct(fb, x)
   %t1:u64 = call.direct(fa, x)
-  %k11:u64 = const.u64(11)
-  %ra:u64 = call.direct(rd, Work, Out, %t1, %k11)
+  %ra:u64 = call.direct(rd_11, Work, Out, %t1)
   %c:bool = cmp.ne(%b, 0)
   wave.if (%c) -> (%rb_1:u64) {
     %k10:u64 = const.u64(10)
@@ -8039,8 +7803,7 @@
   %c:bool = bit.and(%t2, %t5)
   wave.if (%c) {
     %t6:u64 = call.direct(fa, %x)
-    %k11:u64 = const.u64(11)
-    %s:u64 = call.direct(rd, Work, Out, %t6, %k11)
+    %s:u64 = call.direct(rd_11, Work, Out, %t6)
     %c_1:bool = cmp.eq(%s, 11)
     wave.if (%c_1) {
       %k176:u64 = const.u64(176)
@@ -8053,8 +7816,7 @@
       %t10:u64 = call.direct(ny, Work, %t9)
       call.direct(e_mem, Work, %s, %t10)
       %k01:u64 = const.u64(185663629)
-      %k16:u64 = const.u64(16)
-      call.direct(e_op, Work, Out, %k01, %k16)
+      call.direct(e_op_16, Work, Out, %k01)
     }
     %k183:u64 = const.u64(183)
     %t11:u64 = call.direct(ny, Work, b)
@@ -8084,8 +7846,7 @@
       %c_3:bool = cmp.gt(%r, 15)
       wave.if (%c_3) -> (%f_2:u64, %r_1:u64) {
         %k02:u64 = const.u64(185663627)
-        %k16_1:u64 = const.u64(16)
-        call.direct(e_op, Work, Out, %k02, %k16_1)
+        call.direct(e_op_16, Work, Out, %k02)
         %t19:u64 = isub(%r, 16)
         call.direct(e_slot, Work, %t19)
         %f_1:u64 = bit.xor(%f, 2)
@@ -8095,10 +7856,8 @@
       wave.else {
         wave.yield(%f, %r)
       }
-      %t20:u64 = bit.shl(%r_1, 24)
-      %t21:u64 = bit.or(%f_2, %t20)
-      %k16_2:u64 = const.u64(16)
-      call.direct(e_op, Work, Out, %t21, %k16_2)
+      %t21:u64 = call.direct(or_24, %f_2, %r_1)
+      call.direct(e_op_16, Work, Out, %t21)
     }
   }
   wave.return_void
@@ -8113,10 +7872,8 @@
   %t4:u32 = const.load<u32>(X64_LOAD, %t3)
   %t5:u64 = cast.zext<u64>(%t4)
   %t6:u64 = call.direct(dst_of, Work, id)
-  %t7:u64 = bit.shl(%t6, 24)
-  %t8:u64 = bit.or(%t5, %t7)
-  %k16:u64 = const.u64(16)
-  call.direct(e_op, Work, Out, %t8, %k16)
+  %t8:u64 = call.direct(or_24, %t5, %t6)
+  call.direct(e_op_16, Work, Out, %t8)
   wave.return_void
 }
 @fn e_store(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, id:u64) -> void {
@@ -8160,8 +7917,7 @@
     %k199:u64 = const.u64(199)
     %t21:u64 = select.scalar(%t20, %k198, %k199)
     %t22:u64 = bit.or(%f, %t21)
-    %k16:u64 = const.u64(16)
-    call.direct(e_op, Work, Out, %t22, %k16)
+    call.direct(e_op_16, Work, Out, %t22)
     %k255:u64 = const.u64(255)
     %k65535:u64 = const.u64(65535)
     %k03:u64 = const.u64(4294967295)
@@ -8193,8 +7949,7 @@
     %c_2:bool = cmp.gt(%r_2, 15)
     wave.if (%c_2) -> (%r_4:u64) {
       %k04:u64 = const.u64(185663629)
-      %k16_1:u64 = const.u64(16)
-      call.direct(e_op, Work, Out, %k04, %k16_1)
+      call.direct(e_op_16, Work, Out, %k04)
       %k10_1:u64 = const.u64(10)
       %r_3:u64 = call.direct(rd, Work, Out, %c, %k10_1)
       %k11_1:u64 = const.u64(11)
@@ -8209,10 +7964,8 @@
     %k137:u64 = const.u64(137)
     %t34:u64 = select.scalar(%t33, %k05, %k137)
     %t35:u64 = bit.or(%f, %t34)
-    %t36:u64 = bit.shl(%r_4, 24)
-    %t37:u64 = bit.or(%t35, %t36)
-    %k16_2:u64 = const.u64(16)
-    call.direct(e_op, Work, Out, %t37, %k16_2)
+    %t37:u64 = call.direct(or_24, %t35, %r_4)
+    call.direct(e_op_16, Work, Out, %t37)
   }
   wave.return_void
 }
@@ -8224,8 +7977,7 @@
   %scale:u64 = bit.and(%t1, 3)
   %t2:u64 = call.direct(ny, Work, id)
   %off:u64 = bit.and(%t2, 4294967295)
-  %t3:u64 = call.direct(ny, Work, id)
-  %count:u64 = bit.shr(%t3, 32)
+  %count:u64 = bit.shr(%t2, 32)
   %wide:u64 = call.direct(width_at, Work, %a)
   %t4:u64 = bit.shr(%x, 8)
   %t5:u64 = bit.and(%t4, 15)
@@ -8258,7 +8010,7 @@
     }
     wave.else {
       %k11:u64 = const.u64(11)
-      %i:u64 = call.direct(rd, Work, Out, %a, %k11)
+      %i:u64 = call.direct(rd_11, Work, Out, %a)
       %t14:bool = cmp.gt(%wide, 31)
       %k1:u64 = const.u64(1)
       %t15:u64 = bit.shl(%k1, %wide)
@@ -8294,10 +8046,8 @@
     }
     wave.yield(%lab_2)
   }
-  %t19:u64 = bit.shl(%d, 24)
-  %t20:u64 = bit.or(%f_1, %t19)
-  %k16:u64 = const.u64(16)
-  call.direct(e_op, Work, Out, %t20, %k16)
+  %t20:u64 = call.direct(or_24, %f_1, %d)
+  call.direct(e_op_16, Work, Out, %t20)
   %c_3:bool = cmp.ne(%lab_3, 0)
   wave.if (%c_3) {
     call.direct(label_here, Work, Out, %lab_3)
@@ -8324,8 +8074,7 @@
         %t4:u64 = isub(%c, 16)
         call.direct(x_slot, Work, %t4)
         %t5:u64 = bit.or(%kind, 16)
-        %k16:u64 = const.u64(16)
-        call.direct(x_move, Work, Out, %t5, %k16)
+        call.direct(x_move_16, Work, Out, %t5)
       }
     }
   }
@@ -8341,8 +8090,7 @@
         %t6:u64 = isub(%c, 16)
         call.direct(e_slot, Work, %t6)
         %k01:u64 = const.u64(1114249)
-        %k16_1:u64 = const.u64(16)
-        call.direct(e_op, Work, Out, %k01, %k16_1)
+        call.direct(e_op_16, Work, Out, %k01)
       }
     }
   }
@@ -8389,20 +8137,16 @@
   %c_2:bool = bit.or(%t11, %t13)
   wave.if (%c_2) {
     %k01:u64 = const.u64(14846285)
-    %k3:u64 = const.u64(3)
-    call.direct(put, Work, Out, %k01, %k3)
+    call.direct(put_3, Work, Out, %k01)
   }
   %k232:u64 = const.u64(232)
-  %k5:u64 = const.u64(5)
-  call.direct(put, Work, Out, %k232, %k5)
+  call.direct(put_5, Work, Out, %k232)
   %t14:u64 = call.direct(ny, Work, id)
   %t15:u64 = bit.shr(%t14, 32)
   %t16:u64 = load.scalar<u64>(Work, 6)
   %t17:u64 = isub(%t16, 4)
-  %t18:u64 = call.direct(ny, Work, id)
-  %t19:u64 = bit.and(%t18, 2047)
-  %t20:u64 = bit.shl(%t19, 20)
-  %t21:u64 = bit.or(%t17, %t20)
+  %t19:u64 = bit.and(%t14, 2047)
+  %t21:u64 = call.direct(or_20, %t17, %t19)
   call.direct(fix_set, Work, %t15, %t21)
   call.direct(e_result, Work, Out, id)
   wave.return_void
@@ -8449,10 +8193,8 @@
         call.direct(e_mem, Work, %t13, %at)
         %t14:u64 = call.direct(x_kind, Work, %arg)
         %t15:u64 = bit.or(%t14, 16)
-        %t16:u64 = bit.shl(%r, 16)
-        %t17:u64 = bit.or(%t15, %t16)
-        %k16:u64 = const.u64(16)
-        call.direct(x_move, Work, Out, %t17, %k16)
+        %t17:u64 = call.direct(or_16, %t15, %r)
+        call.direct(x_move_16, Work, Out, %t17)
       }
       wave.else {
         %t18:bool = cmp.gt(%c_1, 15)
@@ -8472,8 +8214,7 @@
         call.direct(e_mem, Work, %t20, %at)
         %t21:u64 = bit.shl(%r_1, 24)
         %t22:u64 = bit.or(1114249, %t21)
-        %k16_1:u64 = const.u64(16)
-        call.direct(e_op, Work, Out, %t22, %k16_1)
+        call.direct(e_op_16, Work, Out, %t22)
       }
     }
   }
@@ -8501,34 +8242,28 @@
         %t7:u64 = iadd(80, %t6)
         call.direct(e_mem, Work, %k12, %t7)
         %k01:u64 = const.u64(1114311)
-        %k16:u64 = const.u64(16)
-        call.direct(e_op, Work, Out, %k01, %k16)
+        call.direct(e_op_16, Work, Out, %k01)
         %t8:u64 = bit.and(%v, 4294967295)
-        %k4:u64 = const.u64(4)
-        call.direct(put, Work, Out, %t8, %k4)
+        call.direct(put_4, Work, Out, %t8)
       }
       wave.else {
-        %k11:u64 = const.u64(11)
-        %r:u64 = call.direct(rd, Work, Out, %arg, %k11)
+        %r:u64 = call.direct(rd_11, Work, Out, %arg)
         %k12_1:u64 = const.u64(12)
         %t9:u64 = bit.shl(%k, 3)
         %t10:u64 = iadd(80, %t9)
         call.direct(e_mem, Work, %k12_1, %t10)
         %t11:u64 = bit.shl(%r, 24)
         %t12:u64 = bit.or(1114249, %t11)
-        %k16_1:u64 = const.u64(16)
-        call.direct(e_op, Work, Out, %t12, %k16_1)
+        call.direct(e_op_16, Work, Out, %t12)
       }
     }
   }
   %k02:u64 = const.u64(14846284)
-  %k3:u64 = const.u64(3)
-  call.direct(put, Work, Out, %k02, %k3)
+  call.direct(put_3, Work, Out, %k02)
   %t13:u64 = call.direct(ny, Work, id)
   %t14:u64 = bit.shl(%t13, 8)
   %t15:u64 = bit.or(185, %t14)
-  %k5:u64 = const.u64(5)
-  call.direct(put, Work, Out, %t15, %k5)
+  call.direct(put_5, Work, Out, %t15)
   %t16:u64 = load.scalar<u64>(Work, 51)
   %t17:u64 = load.scalar<u64>(Work, 6)
   %t18:u64 = isub(%t16, %t17)
@@ -8536,7 +8271,7 @@
   %t20:u64 = bit.and(%t19, 4294967295)
   %t21:u64 = bit.shl(%t20, 8)
   %t22:u64 = bit.or(232, %t21)
-  call.direct(put, Work, Out, %t22, %k5)
+  call.direct(put_5, Work, Out, %t22)
   call.direct(e_result, Work, Out, id)
   wave.return_void
 }
@@ -8584,8 +8319,7 @@
                 %t6:u64 = isub(%t5, 17)
                 call.direct(e_slot, Work, %t6)
                 %k01:u64 = const.u64(185663625)
-                %k16:u64 = const.u64(16)
-                call.direct(e_op, Work, Out, %k01, %k16)
+                call.direct(e_op_16, Work, Out, %k01)
               }
             }
           }
@@ -8645,8 +8379,7 @@
                           %t18:u64 = select.scalar(%t15, %k48143, %t17)
                           %t19:u64 = bit.or(3276800, %t18)
                           %f_1:u64 = select.scalar(%t14, %t19, %f)
-                          %t20:u64 = bit.shl(%d, 24)
-                          %t21:u64 = bit.or(%f_1, %t20)
+                          %t21:u64 = call.direct(or_24, %f_1, %d)
                           call.direct(e_op, Work, Out, %t21, %s)
                         }
                       }
@@ -8910,15 +8643,13 @@
   %next:u64 = call.direct(ld, Out, %t3)
   %c:bool = cmp.eq(%op, 37)
   wave.if (%c) {
-    %t4:u64 = load.scalar<u64>(Work, 175)
-    %v:u64 = iadd(%t4, 1)
+    %v:u64 = iadd(%t1, 1)
     store.scalar(Work, 175, %v)
     %at_1:u64 = iadd(%at, 2)
     %v_1:u64 = call.direct(label_new, Work)
     call.direct(st, Out, %at_1, %v_1)
     %at_2:u64 = iadd(%at, 3)
-    %k0:u64 = const.u64(0)
-    call.direct(st, Out, %at_2, %k0)
+    call.direct(st_0, Out, %at_2)
   }
   wave.else {
     %c_1:bool = cmp.ne(%next, 0)
@@ -8931,8 +8662,7 @@
       }
       call.direct(label_here, Work, Out, %next)
     }
-    %k0_1:u64 = const.u64(0)
-    call.direct(st, Out, %t3, %k0_1)
+    call.direct(st_0, Out, %t3)
     %c_3:bool = cmp.eq(%op, 38)
     wave.if (%c_3) {
       %lab:u64 = call.direct(label_new, Work)
@@ -8981,8 +8711,7 @@
   %more:bool = bit.and(%used, %t15)
   wave.if (%more) {
     %k16:u64 = const.u64(16)
-    %t16:u64 = call.direct(ny, Work, id)
-    %t17:u64 = call.direct(nx, Work, %t16)
+    %t17:u64 = call.direct(nx, Work, %t4)
     %t18:u64 = bit.shr(%t17, 52)
     %t19:u64 = iadd(%t18, 1)
     %t20:u64 = select.scalar(%t3, %t19, lab)
@@ -9059,8 +8788,7 @@
                   %to_b:u64 = call.direct(label_new, Work)
                   %t1:u64 = call.direct(ld, Work, %at)
                   %t2:u64 = bit.and(%t1, 16777215)
-                  %t3:u64 = bit.shl(%to_a, 24)
-                  %t4:u64 = bit.or(%t2, %t3)
+                  %t4:u64 = call.direct(or_24, %t2, %to_a)
                   %t5:u64 = bit.shl(%to_b, 36)
                   %v:u64 = bit.or(%t4, %t5)
                   call.direct(st, Work, %at, %v)
@@ -9070,8 +8798,7 @@
                 %t6:u64 = call.direct(nx, Work, %y)
                 %t7:u64 = bit.shr(%t6, 52)
                 %t8:u64 = iadd(%t7, 1)
-                %t9:u64 = bit.shl(%t8, 12)
-                %t10:u64 = bit.or(%yes, %t9)
+                %t10:u64 = call.direct(or_12, %yes, %t8)
                 %t11:u64 = bit.or(%t10, 16777216)
                 call.direct(e_branch, Work, Out, %a, %t11)
                 store.scalar(Work, 141, 0)
@@ -9086,8 +8813,7 @@
                   %t13:bool = cmp.ne(%t12, 0)
                   %t14:u64 = iadd(%lab, 1)
                   %t15:u64 = select.scalar(%t13, %lab, %t14)
-                  %t16:u64 = bit.shl(%t15, 12)
-                  %t17:u64 = bit.or(%yes_1, %t16)
+                  %t17:u64 = call.direct(or_12, %yes_1, %t15)
                   %t18:u64 = bit.or(%t17, 16777216)
                   call.direct(e_branch, Work, Out, %a, %t18)
                   call.direct(e_enter, Work, Out, id, %yes_1)
@@ -9205,16 +8931,13 @@
   }
   %t25:u64 = isub(%r_2, %bot)
   %t26:bool = cmp.lt(%t25, 3840)
-  %t27:u64 = load.scalar<u64>(Work, 33)
-  %t28:bool = cmp.lt(%t27, 2)
   %k24:u64 = const.u64(24)
   %t29:u64 = bit.shl(%saves, 3)
-  %t30:u64 = select.scalar(%t28, %k24, %t29)
+  %t30:u64 = select.scalar(%c, %k24, %t29)
   %t31:u64 = iadd(%r_2, %t30)
   %t32:bool = cmp.lt(%t31, 4097)
   %t33:bool = bit.and(%t26, %t32)
-  %k7:u64 = const.u64(7)
-  call.direct(need, Work, %t33, %k7)
+  call.direct(need_7, Work, %t33)
   wave.return(%r_2)
 }
 @fn e_saves(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, store:u64) -> void {
@@ -9234,9 +8957,8 @@
     %t6:u64 = bit.not(%t5)
     %save_2:u64 = bit.and(%save_1, %t6)
     %k5:u64 = const.u64(5)
-    %t7:u64 = load.scalar<u64>(Work, 161)
     %t8:u64 = isub(%t5, 1)
-    %t9:u64 = bit.and(%t7, %t8)
+    %t9:u64 = bit.and(%save, %t8)
     %t10:u64 = bit.popcnt(%t9)
     %t11:u64 = bit.shl(%t10, 3)
     %t12:u64 = iadd(24, %t11)
@@ -9245,10 +8967,8 @@
     %k01:u64 = const.u64(1114249)
     %k02:u64 = const.u64(1114251)
     %t14:u64 = select.scalar(%t1, %k01, %k02)
-    %t15:u64 = bit.shl(%r, 24)
-    %t16:u64 = bit.or(%t14, %t15)
-    %k16:u64 = const.u64(16)
-    call.direct(e_op, Work, Out, %t16, %k16)
+    %t16:u64 = call.direct(or_24, %t14, %r)
+    call.direct(e_op_16, Work, Out, %t16)
     wave.yield(%save_2)
   }
   wave.return_void
@@ -9302,11 +9022,9 @@
   wave.if (%c_5) {
     call.direct(e_saves, Work, Out, %k0_4)
     %k01:u64 = const.u64(6647697062763007304)
-    %k8:u64 = const.u64(8)
-    call.direct(put, Work, Out, %k01, %k8)
+    call.direct(put_8, Work, Out, %k01)
     %k93:u64 = const.u64(93)
-    %k1:u64 = const.u64(1)
-    call.direct(put, Work, Out, %k93, %k1)
+    call.direct(put_1, Work, Out, %k93)
   }
   wave.else {
     %save:u64 = load.scalar<u64>(Work, 161)
@@ -9343,12 +9061,10 @@
   %c_7:bool = cmp.ne(%t22, 0)
   wave.if (%c_7) {
     %k02:u64 = const.u64(7862469)
-    %k3:u64 = const.u64(3)
-    call.direct(put, Work, Out, %k02, %k3)
+    call.direct(put_3, Work, Out, %k02)
   }
   %k195:u64 = const.u64(195)
-  %k1_2:u64 = const.u64(1)
-  call.direct(put, Work, Out, %k195, %k1_2)
+  call.direct(put_1, Work, Out, %k195)
   wave.return_void
 }
 @fn e_params(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, base:u64, late:u64) -> void {
@@ -9357,8 +9073,7 @@
   %entry:bool = cmp.eq(%t1, 0)
   %t2:u64 = load.scalar<u64>(Work, 128)
   %class_:bool = cmp.ne(%t2, 0)
-  %k1:u64 = const.u64(1)
-  %t3:u64 = call.direct(nl, Work, %k1)
+  %t3:u64 = call.direct(nl_1, Work)
   %id:u64 = bit.and(%t3, 4095)
   wave.while iter(%id_1 = %id) -> (%id_end) {
     proof.terminates(max_steps = 4194304)
@@ -9393,8 +9108,7 @@
       %c_1:bool = cmp.eq(late, 0)
       wave.if (%c_1) {
         wave.if (%narrow) {
-          %t22:u64 = bit.shl(%reg, 24)
-          %t23:u64 = bit.or(%f, %t22)
+          %t23:u64 = call.direct(or_24, %f, %reg)
           call.direct(e_op, Work, Out, %t23, %reg)
         }
         %n:u64 = load.scalar<u64>(Work, 167)
@@ -9402,10 +9116,8 @@
         wave.if (%c_2) {
           %t24:u64 = bit.and(%n, 63)
           %at:u64 = iadd(256, %t24)
-          %t25:u64 = bit.shl(%reg, 16)
-          %t26:u64 = bit.or(%d, %t25)
-          %t27:u64 = bit.shl(%id_1, 32)
-          %v:u64 = bit.or(%t26, %t27)
+          %t26:u64 = call.direct(or_16, %d, %reg)
+          %v:u64 = call.direct(or_32, %t26, %id_1)
           call.direct(st, Work, %at, %v)
           %v_1:u64 = iadd(%n, 1)
           store.scalar(Work, 167, %v_1)
@@ -9417,8 +9129,7 @@
         wave.if (%local) {
           %k4:u64 = const.u64(4)
           %t29:u64 = load.scalar<u64>(Work, 81936)
-          %t30:u64 = call.direct(ny, Work, %id_1)
-          %t31:u64 = isub(%t30, 12)
+          %t31:u64 = isub(%t28, 12)
           %t32:u64 = bit.and(%t31, 3)
           %t33:u64 = iadd(81944, %t32)
           %t34:u64 = call.direct(ld, Work, %t33)
@@ -9440,9 +9151,7 @@
             call.direct(e_mem, Work, base, %t42)
           }
           wave.else {
-            %t43:u64 = load.scalar<u64>(Work, 33)
-            %c_4:bool = cmp.lt(%t43, 2)
-            wave.if (%c_4) {
+            wave.if (%t37) {
               %k5:u64 = const.u64(5)
               %t44:u64 = isub(%reg, 14)
               %t45:u64 = bit.shl(%t44, 3)
@@ -9462,10 +9171,8 @@
           %t50:bool = cmp.lt(%d, 16)
           %k4_2:u64 = const.u64(4)
           %t51:u64 = select.scalar(%t50, %d, %k4_2)
-          %t52:u64 = bit.shl(%t51, 16)
-          %t53:u64 = bit.or(%t49, %t52)
-          %k16:u64 = const.u64(16)
-          call.direct(x_move, Work, Out, %t53, %k16)
+          %t53:u64 = call.direct(or_16, %t49, %t51)
+          call.direct(x_move_16, Work, Out, %t53)
           call.direct(x_keep, Work, Out, %id_1)
         }
         wave.else {
@@ -9474,10 +9181,8 @@
           %t55:bool = cmp.lt(%d, 16)
           %k10:u64 = const.u64(10)
           %t56:u64 = select.scalar(%t55, %d, %k10)
-          %t57:u64 = bit.shl(%t56, 24)
-          %t58:u64 = bit.or(%t54, %t57)
-          %k16_1:u64 = const.u64(16)
-          call.direct(e_op, Work, Out, %t58, %k16_1)
+          %t58:u64 = call.direct(or_24, %t54, %t56)
+          call.direct(e_op_16, Work, Out, %t58)
           call.direct(e_keep, Work, Out, %id_1)
         }
       }
@@ -9500,8 +9205,7 @@
   %c:bool = cmp.lt(%t2, 2)
   wave.if (%c) -> (%base_2:u64) {
     %k01:u64 = const.u64(6143284008710654037)
-    %k8:u64 = const.u64(8)
-    call.direct(put, Work, Out, %k01, %k8)
+    call.direct(put_8, Work, Out, %k01)
     %t3:u64 = bit.shl(%size, 24)
     %t4:u64 = bit.or(15499592, %t3)
     %k7:u64 = const.u64(7)
@@ -9523,8 +9227,7 @@
       %k312:u64 = const.u64(312)
       call.direct(e_mem, Work, %context, %k312)
       %k02:u64 = const.u64(219218059)
-      %k16:u64 = const.u64(16)
-      call.direct(e_op, Work, Out, %k02, %k16)
+      call.direct(e_op_16, Work, Out, %k02)
     }
     %t9:u64 = bit.and(%flags, 3)
     %t10:bool = cmp.ne(%t9, 0)
@@ -9566,8 +9269,7 @@
     call.direct(x_saves, Work, Out, %k1_2)
     %t19:u64 = bit.shl(%saves, 3)
     %t20:u64 = iadd(%t19, %size)
-    %t21:u64 = load.scalar<u64>(Work, 33)
-    %t22:bool = cmp.eq(%t21, 2)
+    %t22:bool = cmp.eq(%t2, 2)
     %t23:bool = bit.and(%t22, %entry)
     %k40:u64 = const.u64(40)
     %k8_1:u64 = const.u64(8)
@@ -9617,8 +9319,7 @@
   store.scalar(Work, 141, 0)
   store.scalar(Work, 142, 0)
   call.direct(e_prologue, Work, Out)
-  %k1:u64 = const.u64(1)
-  %t1:u64 = call.direct(nl, Work, %k1)
+  %t1:u64 = call.direct(nl_1, Work)
   %id:u64 = bit.and(%t1, 4095)
   %k0:u64 = const.u64(0)
   wave.while iter(%back = %k0, %id_1 = %id) -> (%back_end, %id_end) {
@@ -9661,9 +9362,8 @@
           %t17:u64 = bit.and(%t16, 1)
           %t18:bool = cmp.eq(%t17, 0)
           %skip:bool = bit.and(%t15, %t18)
-          %t19:u64 = load.scalar<u64>(Work, 142)
           %t20:u64 = cast.zext<u64>(%t14)
-          %v:u64 = bit.shr(%t19, %t20)
+          %v:u64 = bit.shr(%t16, %t20)
           store.scalar(Work, 142, %v)
           %t21:u64 = call.direct(na, Work, %id_1)
           %t22:u64 = bit.shr(%t21, 61)
@@ -9720,7 +9420,7 @@
 @fn cg_scan(Work:region_mut<u64, 524288>) -> u64 {
   proof.stack_bound(320)
   %k1:u64 = const.u64(1)
-  %t1:u64 = call.direct(nl, Work, %k1)
+  %t1:u64 = call.direct(nl_1, Work)
   %id:u64 = bit.and(%t1, 4095)
   %k0:u64 = const.u64(0)
   wave.while iter(%id_1 = %id, %r = %k0) -> (%id_end, %r_4) {
@@ -9798,8 +9498,7 @@
   %t4:u64 = load.scalar<u64>(Work, 30)
   %t5:u64 = isub(458752, %t4)
   %t6:bool = cmp.lt(%t3, %t5)
-  %k7:u64 = const.u64(7)
-  call.direct(need, Work, %t6, %k7)
+  call.direct(need_7, Work, %t6)
   %t7:u64 = load.scalar<u64>(Work, 0)
   %c:bool = cmp.eq(%t7, 0)
   wave.if (%c) {
@@ -9809,7 +9508,7 @@
       %go:bool = cmp.lt(%k, 1024)
       wave.cond(%go)
       %at:u64 = iadd(125952, %k)
-      call.direct(st, Out, %at, %k0)
+      call.direct(st_0, Out, %at)
       %k_1:u64 = iadd(%k, 1)
       wave.yield(%k_1)
     }
@@ -9823,7 +9522,7 @@
       %t8:u64 = iadd(125952, %k_2)
       %v:u64 = call.direct(ld, Out, %t8)
       call.direct(st, Out, %at_1, %v)
-      call.direct(st, Out, %t8, %k0)
+      call.direct(st_0, Out, %t8)
       %k_3:u64 = iadd(%k_2, 1)
       wave.yield(%k_3)
     }

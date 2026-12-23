@@ -7,12 +7,13 @@
 @import "build/runtime_x64.jots"
 @import "build/emit_exe.jots"
 @import "build/jb.jots"
+@import "build/emit_kernel.jots"
 @module jotbuild
 @cap.grant(args, fs_read, fs_write, stdio)
 @unit jotbuild
 @axiom spec(Path:region_mut<u8, 4096>, Src:region_mut<u64, 524288>, Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>) -> u64 {
   fp.mode(strict_ieee, ftz_daz=off)
-  axiom.grounding(dim: Src -> Work -> Out, map: jotbuild argv: jots source ++ imports -> confined x86-64 pe-exe / elf-exe or dll / elf-so (+ .jotmap, .h, .rs), oracle: spec(Path, Src, Work, Out) == 1)
+  axiom.grounding(dim: Src -> Work -> Out, map: jotbuild argv: jots source ++ imports -> confined x86-64 pe-exe / elf-exe or dll / elf-so or bare-metal elf-kernel (+ .jotmap, .h, .rs), oracle: spec(Path, Src, Work, Out) == 1)
   req region.disjoint(Path, Src)
   req region.disjoint(Path, Work)
   req region.disjoint(Path, Out)
@@ -155,7 +156,7 @@
       %tplb:bool = cmp.eq(%tplw, 2)
       %tpl:u64 = cast.zext<u64>(%tplb)
       %count:u64 = call.direct(begin_segment, Work)
-      call.direct(jb_seg, Work, %tpl)
+      call.direct(jb_seg, Work, Src, %tpl)
       wave.for %i = 0 to %count step 1 unroll(1) {
         proof.terminates(steps = %count)
         proof.affine_bounds(%i < %count)
@@ -204,7 +205,7 @@
       wave.if (%c_2) {
         call.direct(jb_gate, Work)
         call.direct(plan_entry, Work)
-        call.direct(begin_text, Work, Out)
+        call.direct(jk_begin, Work, Out)
       }
     }
     %t:u64 = load.scalar<u64>(Work, 1)
@@ -216,8 +217,7 @@
     %c_4:bool = cmp.eq(%c_3, 0)
     wave.if (%c_4) {
       call.direct(jb_code_sha, Work, Out)
-      call.direct(link_image, Work, Src, Out)
-      call.direct(jb_keep_cert, Work)
+      call.direct(jk_image, Work, Src, Out)
     }
     %size:u64 = load.scalar<u64>(Work, 68)
     %size_1:u64 = bit.and(%size, 4194303)

@@ -72,12 +72,12 @@
   proof.stack_bound(256)
   %c1:bool = cmp.eq(n, tn)
   %t2:u64 = cast.zext<u64>(%c1)
-  store.scalar(W, 384, %t2)
+  store.scalar(W, 389, %t2)
   %z3:u64 = const.u64(0)
   wave.while iter(%w4 = %z3) -> (%w4e) {
     proof.terminates(max_steps = 1099511627776)
     %c5:bool = cmp.lt(%w4, n)
-    %t6:u64 = load.scalar<u64>(W, 384)
+    %t6:u64 = load.scalar<u64>(W, 389)
     %c7:bool = cmp.eq(%t6, 1)
     %c8:bool = bit.and(%c5, %c7)
     wave.cond(%c8)
@@ -92,12 +92,12 @@
     %t17:u64 = cast.zext<u64>(%b16)
     %c18:bool = cmp.ne(%t12, %t17)
     wave.if (%c18) {
-      store.scalar(W, 384, 0)
+      store.scalar(W, 389, 0)
     }
     %w19:u64 = iadd(%w4, 1)
     wave.yield(%w19)
   }
-  %t20:u64 = load.scalar<u64>(W, 384)
+  %t20:u64 = load.scalar<u64>(W, 389)
   wave.return(%t20)
 }
 @fn jw_out(O:region_mut<u8,4194304>, W:region_mut<u64,4194304>) -> void {
@@ -150,7 +150,7 @@
     %w12:u64 = iadd(%w4, 1)
     wave.yield(%w12)
   }
-  %t13:u64 = load.scalar<u64>(W, 321)
+  %t13:u64 = load.scalar<u64>(W, 326)
   %c14:bool = cmp.eq(%t13, 2)
   wave.if (%c14) {
     store.scalar(W, 64, 0)
@@ -188,21 +188,21 @@
 }
 @fn jw_view(P:region_mut<u8,4096>, S:region_mut<u8,4194304>, O:region_mut<u8,4194304>, H:region_mut<u8,4194304>, W:region_mut<u64,4194304>, E:region_mut<u8,65536>, G:region_mut<u8,64>, off:u64, n:u64, explain:u64) -> u64 {
   proof.stack_bound(9088)
-  store.scalar(W, 385, 0)
+  store.scalar(W, 390, 0)
   %r1:u64 = call.direct(jc_load, P, S, H, W, E, off, n, 1)
   %c2:bool = cmp.ne(%r1, 0)
   wave.if (%c2) {
     %c3:bool = cmp.eq(%r1, 1)
     %t4:u64 = select.scalar(%c3, 2, 1)
     %r5:u64 = call.direct(jw_fail, O, H, W, E, %t4)
-    store.scalar(W, 385, %r5)
+    store.scalar(W, 390, %r5)
   }
   wave.else {
     %t6:u64 = load.scalar<u64>(W, 76)
     call.direct(jc_merkle, H, W, E, G, 0, %t6)
     call.direct(jv_fntable, H, W)
     call.direct(jv_facts, H, W)
-    %t10:u64 = load.scalar<u64>(W, 294)
+    %t10:u64 = load.scalar<u64>(W, 299)
     %c11:bool = cmp.eq(%t10, 1073741824)
     wave.if (%c11) {
       %r12:u64 = call.direct(jc_err_begin, W, 6)
@@ -211,11 +211,11 @@
         call.direct(jw_elit, W, E, 476, 20)
       }
       %r15:u64 = call.direct(jw_fail, O, H, W, E, 0)
-      store.scalar(W, 385, %r15)
+      store.scalar(W, 390, %r15)
     }
     wave.else {
       %c16:bool = cmp.ne(explain, 0)
-      %t17:u64 = load.scalar<u64>(W, 299)
+      %t17:u64 = load.scalar<u64>(W, 304)
       %c18:bool = cmp.ne(%t17, 0)
       %c19:bool = bit.and(%c16, %c18)
       wave.if (%c19) {
@@ -225,15 +225,15 @@
           call.direct(jw_elit, W, E, 496, 79)
         }
         %r23:u64 = call.direct(jw_fail, O, H, W, E, 0)
-        store.scalar(W, 385, %r23)
+        store.scalar(W, 390, %r23)
       }
       wave.else {
         %r24:u64 = call.direct(jw_view2, P, S, O, H, W, E, explain)
-        store.scalar(W, 385, %r24)
+        store.scalar(W, 390, %r24)
       }
     }
   }
-  %t25:u64 = load.scalar<u64>(W, 385)
+  %t25:u64 = load.scalar<u64>(W, 390)
   wave.return(%t25)
 }
 @fn jw_view2(P:region_mut<u8,4096>, S:region_mut<u8,4194304>, O:region_mut<u8,4194304>, H:region_mut<u8,4194304>, W:region_mut<u64,4194304>, E:region_mut<u8,65536>, explain:u64) -> u64 {
@@ -242,18 +242,18 @@
   %z2:u64 = const.u64(0)
   wave.while iter(%w3 = %z2) -> (%w3e) {
     proof.terminates(max_steps = 1099511627776)
-    %t4:u64 = load.scalar<u64>(W, 226)
+    %t4:u64 = load.scalar<u64>(W, 231)
     %c5:bool = cmp.lt(%w3, %t4)
     wave.cond(%c5)
     %r6:u64 = call.direct(jv_analyze, H, W, %w3)
     %w7:u64 = iadd(%w3, 1)
     wave.yield(%w7)
   }
-  store.scalar(W, 273, 0)
+  store.scalar(W, 278, 0)
   %z8:u64 = const.u64(0)
   wave.while iter(%w9 = %z8) -> (%w9e) {
     proof.terminates(max_steps = 1099511627776)
-    %t10:u64 = load.scalar<u64>(W, 226)
+    %t10:u64 = load.scalar<u64>(W, 231)
     %c11:bool = cmp.lt(%w9, %t10)
     wave.cond(%c11)
     call.direct(jv_fn_graph, H, W, %w9)
@@ -269,7 +269,7 @@
     call.direct(jr_explain, P, S, O, H, W)
   }
   wave.else {
-    %t19:u64 = load.scalar<u64>(W, 321)
+    %t19:u64 = load.scalar<u64>(W, 326)
     %c20:bool = cmp.eq(%t19, 2)
     wave.if (%c20) {
       call.direct(jr_json_projection, S, O, H, W)
@@ -278,7 +278,7 @@
       call.direct(jr_doc_projection, O, H, W)
     }
   }
-  store.scalar(W, 386, 0)
+  store.scalar(W, 391, 0)
   %t23:u64 = load.scalar<u64>(W, 68)
   %c24:bool = cmp.ne(%t23, 0)
   wave.if (%c24) {
@@ -288,12 +288,12 @@
       call.direct(jw_elit, W, E, 575, 26)
     }
     %r28:u64 = call.direct(jw_fail, O, H, W, E, 0)
-    store.scalar(W, 386, %r28)
+    store.scalar(W, 391, %r28)
   }
   wave.else {
     call.direct(jw_out, O, W)
   }
-  %t30:u64 = load.scalar<u64>(W, 386)
+  %t30:u64 = load.scalar<u64>(W, 391)
   wave.return(%t30)
 }
 @fn jw_main(P:region_mut<u8,4096>, S:region_mut<u8,4194304>, O:region_mut<u8,4194304>, H:region_mut<u8,4194304>, W:region_mut<u64,4194304>, E:region_mut<u8,65536>, G:region_mut<u8,64>) -> u64 {
@@ -303,27 +303,27 @@
   %k3:u64 = const.u64(1099511627776)
   %c4:bool = cmp.eq(%r2, %k3)
   %t5:u64 = select.scalar(%c4, 0, %r2)
-  store.scalar(W, 387, 0)
+  store.scalar(W, 392, 0)
   %k6:u64 = const.u64(1099511627776)
   %c7:bool = cmp.eq(%r2, %k6)
   %t8:u64 = cast.zext<u64>(%c7)
-  store.scalar(W, 388, %t8)
-  store.scalar(W, 389, 0)
-  store.scalar(W, 390, 0)
-  store.scalar(W, 391, 0)
-  store.scalar(W, 392, 0)
-  store.scalar(W, 393, 0)
-  store.scalar(W, 321, 0)
-  store.scalar(W, 323, 0)
+  store.scalar(W, 393, %t8)
+  store.scalar(W, 394, 0)
+  store.scalar(W, 395, 0)
+  store.scalar(W, 396, 0)
+  store.scalar(W, 397, 0)
+  store.scalar(W, 398, 0)
+  store.scalar(W, 326, 0)
+  store.scalar(W, 328, 0)
   %z9:u64 = const.u64(0)
   wave.while iter(%w10 = %z9) -> (%w10e) {
     proof.terminates(max_steps = 1099511627776)
     %c11:bool = cmp.lt(%w10, %t5)
     wave.cond(%c11)
-    %t12:u64 = load.scalar<u64>(W, 393)
+    %t12:u64 = load.scalar<u64>(W, 398)
     %c13:bool = cmp.ne(%t12, 0)
     wave.if (%c13) {
-      store.scalar(W, 393, 0)
+      store.scalar(W, 398, 0)
     }
     wave.else {
       %t14:u64 = imul(2, %w10)
@@ -348,17 +348,17 @@
       %t33:u64 = iadd(%t32, 1)
       %i34:u64 = bit.and(%t33, 4194303)
       %t35:u64 = load.scalar<u64>(W, %i34)
-      store.scalar(W, 394, 1)
+      store.scalar(W, 399, 1)
       %r36:u64 = call.direct(jw_heq_t, H, W, %t17, %t22, 79, 9)
       %c37:bool = cmp.eq(%r36, 1)
       wave.if (%c37) {
-        store.scalar(W, 390, 1)
+        store.scalar(W, 395, 1)
       }
       wave.else {
         %r38:u64 = call.direct(jw_heq_t, H, W, %t17, %t22, 70, 6)
         %c39:bool = cmp.eq(%r38, 1)
         wave.if (%c39) {
-          store.scalar(W, 391, 1)
+          store.scalar(W, 396, 1)
         }
         wave.else {
           %r40:u64 = call.direct(jw_heq_t, H, W, %t17, %t22, 52, 10)
@@ -367,27 +367,27 @@
           %c43:bool = cmp.eq(%r42, 1)
           %c44:bool = bit.or(%c41, %c43)
           wave.if (%c44) {
-            store.scalar(W, 321, 1)
-            store.scalar(W, 392, 1)
+            store.scalar(W, 326, 1)
+            store.scalar(W, 397, 1)
           }
           wave.else {
-            store.scalar(W, 394, 0)
+            store.scalar(W, 399, 0)
           }
         }
       }
-      %t45:u64 = load.scalar<u64>(W, 394)
+      %t45:u64 = load.scalar<u64>(W, 399)
       %c46:bool = cmp.eq(%t45, 0)
       wave.if (%c46) {
         %r47:u64 = call.direct(jw_heq_t, H, W, %t17, %t22, 28, 8)
         %c48:bool = cmp.eq(%r47, 1)
         wave.if (%c48) {
           wave.if (%c24) {
-            store.scalar(W, 393, 1)
-            store.scalar(W, 392, 1)
+            store.scalar(W, 398, 1)
+            store.scalar(W, 397, 1)
             %r49:u64 = call.direct(jw_heq_t, H, W, %t29, %t35, 37, 4)
             %c50:bool = cmp.eq(%r49, 1)
             wave.if (%c50) {
-              store.scalar(W, 321, 0)
+              store.scalar(W, 326, 0)
             }
             wave.else {
               %r51:u64 = call.direct(jw_heq_t, H, W, %t29, %t35, 42, 2)
@@ -396,22 +396,22 @@
               %c54:bool = cmp.eq(%r53, 1)
               %c55:bool = bit.or(%c52, %c54)
               wave.if (%c55) {
-                store.scalar(W, 321, 1)
+                store.scalar(W, 326, 1)
               }
               wave.else {
                 %r56:u64 = call.direct(jw_heq_t, H, W, %t29, %t35, 45, 4)
                 %c57:bool = cmp.eq(%r56, 1)
                 wave.if (%c57) {
-                  store.scalar(W, 321, 2)
+                  store.scalar(W, 326, 2)
                 }
                 wave.else {
-                  store.scalar(W, 388, 1)
+                  store.scalar(W, 393, 1)
                 }
               }
             }
           }
           wave.else {
-            store.scalar(W, 388, 1)
+            store.scalar(W, 393, 1)
           }
         }
         wave.else {
@@ -419,19 +419,19 @@
           %c59:bool = cmp.eq(%r58, 1)
           wave.if (%c59) {
             %c60:bool = bit.xor(%c24, 1)
-            %t61:u64 = load.scalar<u64>(W, 323)
+            %t61:u64 = load.scalar<u64>(W, 328)
             %c62:bool = cmp.ne(%t61, 0)
             %c63:bool = bit.or(%c60, %c62)
             wave.if (%c63) {
-              store.scalar(W, 388, 1)
+              store.scalar(W, 393, 1)
             }
             wave.else {
-              store.scalar(W, 393, 1)
-              store.scalar(W, 322, %t29)
-              store.scalar(W, 323, %t35)
+              store.scalar(W, 398, 1)
+              store.scalar(W, 327, %t29)
+              store.scalar(W, 328, %t35)
               %c64:bool = cmp.eq(%t35, 0)
               wave.if (%c64) {
-                store.scalar(W, 388, 1)
+                store.scalar(W, 393, 1)
               }
             }
           }
@@ -442,7 +442,7 @@
             %c68:bool = cmp.eq(%r67, 1)
             %c69:bool = bit.or(%c66, %c68)
             wave.if (%c69) {
-              store.scalar(W, 389, 1)
+              store.scalar(W, 394, 1)
             }
             wave.else {
               %c70:bool = cmp.gt(%t22, 1)
@@ -457,15 +457,15 @@
               %t79:u64 = cast.zext<u64>(%b78)
               %c80:bool = cmp.eq(%t79, 45)
               %c81:bool = bit.and(%c75, %c80)
-              %t82:u64 = load.scalar<u64>(W, 387)
+              %t82:u64 = load.scalar<u64>(W, 392)
               %c83:bool = cmp.ne(%t82, 0)
               %c84:bool = bit.or(%c81, %c83)
               wave.if (%c84) {
-                store.scalar(W, 388, 1)
+                store.scalar(W, 393, 1)
               }
               wave.else {
                 %t85:u64 = iadd(%w10, 1)
-                store.scalar(W, 387, %t85)
+                store.scalar(W, 392, %t85)
               }
             }
           }
@@ -475,42 +475,42 @@
     %w86:u64 = iadd(%w10, 1)
     wave.yield(%w86)
   }
-  %t87:u64 = load.scalar<u64>(W, 391)
+  %t87:u64 = load.scalar<u64>(W, 396)
   %c88:bool = cmp.ne(%t87, 0)
-  %t89:u64 = load.scalar<u64>(W, 392)
+  %t89:u64 = load.scalar<u64>(W, 397)
   %c90:bool = cmp.eq(%t89, 0)
   %c91:bool = bit.and(%c88, %c90)
   wave.if (%c91) {
-    store.scalar(W, 321, 2)
+    store.scalar(W, 326, 2)
   }
-  store.scalar(W, 395, 0)
-  %t92:u64 = load.scalar<u64>(W, 389)
+  store.scalar(W, 400, 0)
+  %t92:u64 = load.scalar<u64>(W, 394)
   %c93:bool = cmp.ne(%t92, 0)
-  %t94:u64 = load.scalar<u64>(W, 388)
+  %t94:u64 = load.scalar<u64>(W, 393)
   %c95:bool = cmp.eq(%t94, 0)
   %c96:bool = bit.and(%c93, %c95)
   wave.if (%c96) {
     %r97:u64 = call.direct(jw_usage, O, W, E, 0)
-    store.scalar(W, 395, %r97)
+    store.scalar(W, 400, %r97)
   }
   wave.else {
-    %t98:u64 = load.scalar<u64>(W, 388)
+    %t98:u64 = load.scalar<u64>(W, 393)
     %c99:bool = cmp.ne(%t98, 0)
-    %t100:u64 = load.scalar<u64>(W, 387)
+    %t100:u64 = load.scalar<u64>(W, 392)
     %c101:bool = cmp.eq(%t100, 0)
     %c102:bool = bit.or(%c99, %c101)
-    %t103:u64 = load.scalar<u64>(W, 323)
+    %t103:u64 = load.scalar<u64>(W, 328)
     %c104:bool = cmp.ne(%t103, 0)
-    %t105:u64 = load.scalar<u64>(W, 390)
+    %t105:u64 = load.scalar<u64>(W, 395)
     %c106:bool = cmp.eq(%t105, 0)
     %c107:bool = bit.and(%c104, %c106)
     %c108:bool = bit.or(%c102, %c107)
     wave.if (%c108) {
       %r109:u64 = call.direct(jw_usage, O, W, E, 1)
-      store.scalar(W, 395, %r109)
+      store.scalar(W, 400, %r109)
     }
     wave.else {
-      %t110:u64 = load.scalar<u64>(W, 387)
+      %t110:u64 = load.scalar<u64>(W, 392)
       %t111:u64 = isub(%t110, 1)
       %t112:u64 = imul(2, %t111)
       %t113:u64 = iadd(3997696, %t112)
@@ -521,12 +521,12 @@
       %t118:u64 = iadd(%t117, 1)
       %i119:u64 = bit.and(%t118, 4194303)
       %t120:u64 = load.scalar<u64>(W, %i119)
-      %t121:u64 = load.scalar<u64>(W, 390)
+      %t121:u64 = load.scalar<u64>(W, 395)
       %r122:u64 = call.direct(jw_view, P, S, O, H, W, E, G, %t115, %t120, %t121)
-      store.scalar(W, 395, %r122)
+      store.scalar(W, 400, %r122)
     }
   }
-  %t123:u64 = load.scalar<u64>(W, 395)
+  %t123:u64 = load.scalar<u64>(W, 400)
   wave.return(%t123)
 }
 @axiom spec(P:region_mut<u8,4096>, S:region_mut<u8,4194304>, O:region_mut<u8,4194304>, H:region_mut<u8,4194304>, W:region_mut<u64,4194304>, E:region_mut<u8,65536>, G:region_mut<u8,64>) -> u64 {

@@ -1,5 +1,5 @@
-@const bytes JB_TEXT = hex(75736167653a206a6f746275696c64203c696e7075742e6a6f74733e203c6f75747075743e205b70652d6578657c656c662d6578657c646c6c7c656c662d736f5d205b6f7074696f6e735d0a202020202020206a6f746275696c64203c696e7075742e6a6f74733e202d6f203c6f75747075743e205b2d2d666f726d61742070652d6578657c656c662d6578657c646c6c7c656c662d736f5d205b6f7074696f6e735d0a2020776974686f7574206120666f726d61743a20627920746865206e616d65206f66203c6f75747075743e20282e6578652070652d6578652c202e646c6c20646c6c2c202e736f20656c662d736f2c20656c736520656c662d657865290a6f7074696f6e7320666f722070652d657865202f20656c662d65786520286120756e69742077697468206361706162696c6974696573293a0a20202d2d73616e64626f78203c6469723e20202d2d6e65742d6c6f6f706261636b2d6f6e6c7920202d2d656e762d616c6c6f77203c4e414d455b2c4e414d452e2e2e5d3e20202d2d6d61782d706172616c6c656c2d74687265616473203c312e2e33323e0a20202d2d6d61782d696f2d6f7073203c4e3e20202d2d6d61782d696f2d6d62203c4d69423e20202d2d6d61782d616c6c6f632d6d62203c4d69423e0a6f7074696f6e7320666f7220646c6c202f20656c662d736f3a20202d2d656d69742d632d686561646572203c66696c652e683e20202d2d656d69742d7273203c66696c652e72733e0a616e7920666f726d61743a20202d2d656d69742d6d61702028777269746573203c6f75747075743e2e6a6f746d61702c204a4f542d4d41502f312920202d2d646961670a657869742030204255494c542c20312075736167652c20322e2e39204552524f52203c636f64653e20287374616765312f524541444d452e6d64290a6a6f746275696c643a20676976656e2074776963650a6e6565647320612076616c75650a697320616e20756e6b6e6f776e206f7074696f6e0a697320616e20756e657870656374656420617267756d656e7420286f6e65203c696e7075742e6a6f74733e2c206f6e65203c6f75747075743e2c206f6e6520666f726d6174290a2d2d73616e64626f78206e656564732061206469726563746f727920283120746f20343039352062797465732c206e6f74207374617274696e672077697468202d2d290a2d2d656e762d616c6c6f772065787065637473204e414d455b2c4e414d452e2e2e5d20286e6f20656d707479206e616d652c206e6f203d290a2d2d6d61782d706172616c6c656c2d74687265616473206e6565647320612076616c75652066726f6d203120746f2033320a6e65656473206120646563696d616c2076616c756520284d69423a20302e2e31303438353736290a6d697373696e67203c696e7075742e6a6f74733e0a6d697373696e67203c6f75747075743e2028746865207365636f6e6420617267756d656e74206f72202d6f203c6f75747075743e290a6973206e6f20666f726d6174202870652d6578657c656c662d6578657c646c6c7c656c662d736f290a2d2d73616e64626f78202f202d2d6e65742d6c6f6f706261636b2d6f6e6c79202f202d2d656e762d616c6c6f77202f202d2d6d61782d706172616c6c656c2d74687265616473206170706c7920746f202d2d666f726d61742070652d657865202f20656c662d657865206f6e6c790a2d2d73616e64626f782074616b657320616e204153434949207061746820666f72202d2d666f726d61742070652d6578650a2d2d656d69742d632d686561646572202f202d2d656d69742d7273206170706c7920746f202d2d666f726d617420646c6c202f20656c662d736f206f6e6c792028612070726f6772616d20686173206e6f2046464920686561646572290a2d2d6d61782d696f2d6d62202f202d2d6d61782d696f2d6f7073202f202d2d6d61782d616c6c6f632d6d62206170706c7920746f202d2d666f726d61742070652d657865202f20656c662d657865206f6e6c790a2d2d73616e64626f78202f202d2d6e65742d6c6f6f706261636b2d6f6e6c79202f202d2d656e762d616c6c6f77202f202d2d6d61782d706172616c6c656c2d74687265616473206e656564206120756e69742077697468206361706162696c69746965732028616f742e6578655f706f6c6963793a206e6f206361706162696c697479206761746520746f20636f6e66696e65290a2757524f54452020282042290a5f5f6a6f745f6361705f676174654a4f542d4d41502f31002e6a6f746d61702720616e20617267756d656e74206973206c6f6e676572207468616e20343039352062797465730a3c6f75747075743e2c202e6a6f746d61702c202d2d656d69742d632d68656164657220616e64202d2d656d69742d7273206d757374206e616d6520646966666572656e742066696c65730a75696e74385f7475696e7431365f7475696e7433325f7475696e7436345f74696e74385f74696e7431365f74696e7433325f74696e7436345f74666c6f6174646f75626c65626f6f6c766f69642f2a0a202a202f2f206a6f7420414f54204646492062696e64696e6720284a4f542d414f542f3129202d2d2067656e657261746564206279206a6f746275696c642028707572652d2e6a6f74732c205374616765203120636f6465293b20646f206e6f7420656469742e0a756e6974202020202020202020202073796d626f6c2020202020202020206a6f745f2020287838362d36343a2057696e363420432041424920696e20646c6c2c2053797374656d205620414d44363420432041424920696e20656c662d736f290a7368613235365f69722020202020207368613235365f636f646520202020636572745f64696765737420202020636572745f736368656d61202020204a4f542d53312d434552542f312028636572745f6469676573743a205348412d323536206f6620746865204a4f542d414f542f31207265636f726420696e20746865206c696272617279290a63616c6c657220707265636f6e646974696f6e7320286c696e6573206f662074686520406178696f6d3b20746865206c69627261727920646f6573206e6f7420636865636b2069747320617267756d656e7473293a0a20200a636f6e7374202a203a202a6d7574202a636f6e737420636f72653a3a6666693a3a635f766f6964202a2f0a2369666e646566204a4f545f414f545f5f480a23646566696e65204a4f545f414f545f5f480a0a23696e636c756465203c737464696e742e683e0a23696e636c756465203c7374646465662e683e0a23696e636c756465203c737464626f6f6c2e683e0a0a236966646566205f5f63706c7573706c75730a65787465726e20224322207b0a23656e6469660a0a235b616c6c6f77286e6f6e5f63616d656c5f636173655f74797065732c206e6f6e5f736e616b655f636173652c206e6f6e5f75707065725f636173655f676c6f62616c732c20646561645f636f6465295d0a756e736166652065787465726e20224322207b0a2020202070756220666e206a6f745f2c20202d3e203b0a65787465726e20636f6e73742075696e74385f74206a6f745f5f636572745f6469676573745b33325d3b0a5f69725f726f6f745b33325d3b0a2020202070756220737461746963206a6f745f5f636572745f6469676573743a205b75383b2033325d3b0a5f69725f726f6f743a205b75383b2033325d3b0a7d0a0a236966646566205f5f63706c7573706c75730a7d20202f2a2065787465726e20224322202a2f0a23656e6469660a0a23656e646966202f2a204a4f545f414f545f5f48202a2f0a)
-@const bytes JB_TEXT_AT = hex(00000000a5020000a50200000a000000af0200000c000000bb0200000e000000c902000015000000de0200004700000025030000440000006903000039000000a203000032000000d403000028000000fc0300001500000011040000360000004704000029000000700400006f000000df04000032000000110500005e0000006f05000054000000c305000095000000580600000100000059060000060000005f060000020000006106000004000000650600000e000000730600000a0000007d0600000700000084060000020000008606000026000000ac0600004b000000f706000000000000f706000007000000fe0600000800000006070000080000000e0700000800000016070000060000001c0700000700000023070000070000002a07000007000000310700000500000036070000060000003c070000040000004007000004000000440700000300000047070000030000004a070000030000004d07000062000000af0700000f000000be07000013000000d10700003f000000100800000f0000001f0800000f0000002e0800000f0000003d0800005b0000009808000056000000ee08000002000000f008000001000000f108000006000000f708000002000000f908000002000000fb080000050000000009000007000000070900001100000018090000140000002c090000130000003f0900006a000000a9090000710000001a0a0000040000001e0a000002000000200a000004000000240a000002000000260a0000190000003f0a000012000000510a00000e0000005f0a000013000000720a0000180000008a0a0000140000009e0a000002000000a00a000042000000e20a000006000000)
+@const bytes JB_TEXT = hex(75736167653a206a6f746275696c64203c696e7075742e6a6f74733e203c6f75747075743e205b70652d6578657c656c662d6578657c646c6c7c656c662d736f7c656c662d6b65726e656c5d205b6f7074696f6e735d0a202020202020206a6f746275696c64203c696e7075742e6a6f74733e202d6f203c6f75747075743e205b2d2d666f726d61742070652d6578657c656c662d6578657c646c6c7c656c662d736f7c656c662d6b65726e656c5d205b6f7074696f6e735d0a2020776974686f7574206120666f726d61743a20627920746865206e616d65206f66203c6f75747075743e20282e6578652070652d6578652c202e646c6c20646c6c2c202e736f20656c662d736f2c20656c736520656c662d657865290a6f7074696f6e7320666f722070652d657865202f20656c662d65786520286120756e69742077697468206361706162696c6974696573293a0a20202d2d73616e64626f78203c6469723e20202d2d6e65742d6c6f6f706261636b2d6f6e6c7920202d2d656e762d616c6c6f77203c4e414d455b2c4e414d452e2e2e5d3e20202d2d6d61782d706172616c6c656c2d74687265616473203c312e2e33323e0a20202d2d6d61782d696f2d6f7073203c4e3e20202d2d6d61782d696f2d6d62203c4d69423e20202d2d6d61782d616c6c6f632d6d62203c4d69423e0a6f7074696f6e7320666f7220646c6c202f20656c662d736f3a20202d2d656d69742d632d686561646572203c66696c652e683e20202d2d656d69742d7273203c66696c652e72733e0a656c662d6b65726e656c3a206120626172652d6d6574616c207838362d363420696d61676520285056482c204d756c7469626f6f743229206f66206120756e6974207769746820406361702e6772616e742873657269616c2c206972712c206d6d696f290a616e7920666f726d61743a20202d2d656d69742d6d61702028777269746573203c6f75747075743e2e6a6f746d61702c204a4f542d4d41502f312920202d2d646961670a657869742030204255494c542c20312075736167652c20322e2e39204552524f52203c636f64653e20287374616765312f524541444d452e6d64290a6a6f746275696c643a20676976656e2074776963650a6e6565647320612076616c75650a697320616e20756e6b6e6f776e206f7074696f6e0a697320616e20756e657870656374656420617267756d656e7420286f6e65203c696e7075742e6a6f74733e2c206f6e65203c6f75747075743e2c206f6e6520666f726d6174290a2d2d73616e64626f78206e656564732061206469726563746f727920283120746f20343039352062797465732c206e6f74207374617274696e672077697468202d2d290a2d2d656e762d616c6c6f772065787065637473204e414d455b2c4e414d452e2e2e5d20286e6f20656d707479206e616d652c206e6f203d290a2d2d6d61782d706172616c6c656c2d74687265616473206e6565647320612076616c75652066726f6d203120746f2033320a6e65656473206120646563696d616c2076616c756520284d69423a20302e2e31303438353736290a6d697373696e67203c696e7075742e6a6f74733e0a6d697373696e67203c6f75747075743e2028746865207365636f6e6420617267756d656e74206f72202d6f203c6f75747075743e290a6973206e6f20666f726d6174202870652d6578657c656c662d6578657c646c6c7c656c662d736f7c656c662d6b65726e656c290a2d2d73616e64626f78202f202d2d6e65742d6c6f6f706261636b2d6f6e6c79202f202d2d656e762d616c6c6f77202f202d2d6d61782d706172616c6c656c2d74687265616473206170706c7920746f202d2d666f726d61742070652d657865202f20656c662d657865206f6e6c790a2d2d73616e64626f782074616b657320616e204153434949207061746820666f72202d2d666f726d61742070652d6578650a2d2d656d69742d632d686561646572202f202d2d656d69742d7273206170706c7920746f202d2d666f726d617420646c6c202f20656c662d736f206f6e6c792028612070726f6772616d20686173206e6f2046464920686561646572290a2d2d6d61782d696f2d6d62202f202d2d6d61782d696f2d6f7073202f202d2d6d61782d616c6c6f632d6d62206170706c7920746f202d2d666f726d61742070652d657865202f20656c662d657865206f6e6c790a2d2d73616e64626f78202f202d2d6e65742d6c6f6f706261636b2d6f6e6c79202f202d2d656e762d616c6c6f77202f202d2d6d61782d706172616c6c656c2d74687265616473206e656564206120756e69742077697468206361706162696c69746965732028616f742e6578655f706f6c6963793a206e6f206361706162696c697479206761746520746f20636f6e66696e65290a2d2d666f726d617420656c662d6b65726e656c20686173206e6f206f7065726174696e672073797374656d3a206f6e6c792073657269616c2c206972712c206d6d696f20616e64207761746368646f672c20616e64206f6e6c7920746865206361702e68616c5f2a206f7065726174696f6e732028616f742e686f737465645f63617073290a6120756e697420776974682073657269616c2c20697271206f72206d6d696f206e65656473202d2d666f726d617420656c662d6b65726e656c2028616f742e667265657374616e64696e675f63617073290a2757524f54452020282042290a5f5f6a6f745f6361705f676174654a4f542d4d41502f31002e6a6f746d61702720616e20617267756d656e74206973206c6f6e676572207468616e20343039352062797465730a3c6f75747075743e2c202e6a6f746d61702c202d2d656d69742d632d68656164657220616e64202d2d656d69742d7273206d757374206e616d6520646966666572656e742066696c65730a75696e74385f7475696e7431365f7475696e7433325f7475696e7436345f74696e74385f74696e7431365f74696e7433325f74696e7436345f74666c6f6174646f75626c65626f6f6c766f69642f2a0a202a202f2f206a6f7420414f54204646492062696e64696e6720284a4f542d414f542f3129202d2d2067656e657261746564206279206a6f746275696c642028707572652d2e6a6f74732c205374616765203120636f6465293b20646f206e6f7420656469742e0a756e6974202020202020202020202073796d626f6c2020202020202020206a6f745f2020287838362d36343a2057696e363420432041424920696e20646c6c2c2053797374656d205620414d44363420432041424920696e20656c662d736f290a7368613235365f69722020202020207368613235365f636f646520202020636572745f64696765737420202020636572745f736368656d61202020204a4f542d53312d434552542f312028636572745f6469676573743a205348412d323536206f6620746865204a4f542d414f542f31207265636f726420696e20746865206c696272617279290a63616c6c657220707265636f6e646974696f6e7320286c696e6573206f662074686520406178696f6d3b20746865206c69627261727920646f6573206e6f7420636865636b2069747320617267756d656e7473293a0a20200a636f6e7374202a203a202a6d7574202a636f6e737420636f72653a3a6666693a3a635f766f6964202a2f0a2369666e646566204a4f545f414f545f5f480a23646566696e65204a4f545f414f545f5f480a0a23696e636c756465203c737464696e742e683e0a23696e636c756465203c7374646465662e683e0a23696e636c756465203c737464626f6f6c2e683e0a0a236966646566205f5f63706c7573706c75730a65787465726e20224322207b0a23656e6469660a0a235b616c6c6f77286e6f6e5f63616d656c5f636173655f74797065732c206e6f6e5f736e616b655f636173652c206e6f6e5f75707065725f636173655f676c6f62616c732c20646561645f636f6465295d0a756e736166652065787465726e20224322207b0a2020202070756220666e206a6f745f2c20202d3e203b0a65787465726e20636f6e73742075696e74385f74206a6f745f5f636572745f6469676573745b33325d3b0a5f69725f726f6f745b33325d3b0a2020202070756220737461746963206a6f745f5f636572745f6469676573743a205b75383b2033325d3b0a5f69725f726f6f743a205b75383b2033325d3b0a7d0a0a236966646566205f5f63706c7573706c75730a7d20202f2a2065787465726e20224322202a2f0a23656e6469660a0a23656e646966202f2a204a4f545f414f545f5f48202a2f0a4a4f542d414f542f310a756e69743d0a73796d626f6c3d6a6f745f0a617263683d7838365f36340a666f726d61743d656c662d6b65726e656c0a635f6162693d667265657374616e64696e670a636572745f736368656d613d4a4f542d53312d434552542f310a6879627269645f736368656d613d6e6f6e650a69725f726f6f743d0a7368613235365f636f64653d0a636572745f6469676573743d0a636f64655f62797465733d0a6772616e7465645f636170733d7265636f72645f7368613235363d7761746368646f6773657269616c6972716d6d696f6e6f6e655f5f6a6f745f726567696f6e5f5f636572745f6469676573745f69725f726f6f745f5f6a6f745f726f646174615f5f5f6a6f745f7a65726f5f71776f72645f5f5f6a6f745f636f6e73745f706f6f6c5f5f5f6a6f745f6578655f636f6e73745f626f6f7436345f5f6a6f745f6973725f73747562735f5f6a6f745f697271305f6973725f5f6a6f745f6661756c745f5f6a6f745f68616c5f68616c745f5f6a6f745f68616c5f64697370617463685f5f6a6f745f626f64795f5f5f6a6f745f706167655f7461626c65735f5f6a6f745f6764745f5f6a6f745f6964745f5f6a6f745f6b65726e656c5f6374785f5f6a6f745f68616c5f73746174655f5f6a6f745f6b65726e656c5f737461636b5f626f6f743332)
+@const bytes JB_TEXT_AT = hex(0000000020030000200300000a0000002a0300000c000000360300000e00000044030000150000005903000047000000a003000044000000e4030000390000001d040000320000004f0400002800000077040000150000008c04000036000000c204000034000000f60400006f0000006505000032000000970500005e000000f5050000540000004906000095000000de060000860000006407000052000000b607000001000000b707000006000000bd07000002000000bf07000004000000c30700000e000000d10700000a000000db07000007000000e207000002000000e4070000260000000a0800004b000000550800000000000055080000070000005c0800000800000064080000080000006c0800000800000074080000060000007a08000007000000810800000700000088080000070000008f0800000500000094080000060000009a080000040000009e08000004000000a208000003000000a508000003000000a808000003000000ab080000620000000d0900000f0000001c090000130000002f0900003f0000006e0900000f0000007d0900000f0000008c0900000f0000009b0900005b000000f6090000560000004c0a0000020000004e0a0000010000004f0a000006000000550a000002000000570a000002000000590a0000050000005e0a000007000000650a000011000000760a0000140000008a0a0000130000009d0a00006a000000070b000071000000780b0000040000007c0b0000020000007e0b000004000000820b000002000000840b0000190000009d0b000012000000af0b00000e000000bd0b000013000000d00b000018000000e80b000014000000fc0b000002000000fe0b000042000000400c000006000000460c00000f000000550c00000c000000610c000067000000c80c00000d000000d50c00000d000000e20c00000c000000ee0c00000e000000fc0c00000e0000000a0d000008000000120d000006000000180d0000030000001b0d0000040000001f0d000004000000230d00000d000000300d00000c0000003c0d000008000000440d00000d000000510d000011000000620d000011000000730d00000f000000820d000007000000890d00000f000000980d00000e000000a60d00000b000000b10d00000e000000bf0d000012000000d10d00000b000000dc0d000011000000ed0d000009000000f60d000009000000ff0d0000100000000f0e00000f0000001e0e000012000000300e000007000000)
 @const bytes JB_TYPES = hex(7538000000000000753136000000000075333200000000007536340000000000693800000000000069313600000000006933320000000000693634000000000066333200000000006636340000000000626f6f6c00000000766f696400000000)
 @const bytes JB_OPTS = hex(2d2d656d69742d6d617000000000000000000000000000000a010000000000002d2d6e65742d6c6f6f706261636b2d6f6e6c79000000000013020000000000002d2d6469616700000000000000000000000000000000000006030000000000002d2d73616e64626f78000000000000000000000000000000090a0000000000002d2d656e762d616c6c6f77000000000000000000000000000b0b0000000000002d2d6d61782d706172616c6c656c2d746872656164730000160c0000000000002d6f00000000000000000000000000000000000000000000020d0000000000002d2d6f757470757400000000000000000000000000000000080e0000000000002d2d666f726d617400000000000000000000000000000000080f0000000000002d2d656d69742d632d6865616465720000000000000000000f100000000000002d2d656d69742d72730000000000000000000000000000000911000000000000)
 @fn jb_wipe(Work:region_mut<u64, 524288>) -> void {
@@ -8,22 +8,22 @@
     proof.terminates(steps = 64)
     proof.affine_bounds(%i < 64)
     %at:u64 = iadd(200000, %i)
-    %k0:u64 = const.u64(0)
-    call.direct(st, Work, %at, %k0)
+    call.direct(st_0, Work, %at)
   }
   store.scalar(Work, 201152, 0)
   store.scalar(Work, 200064, 0)
   store.scalar(Work, 200576, 0)
+  store.scalar(Work, 201700, 0)
+  store.scalar(Work, 201701, 0)
   wave.for %k = 0 to 2048 step 1 unroll(1) {
     proof.terminates(steps = 2048)
     proof.affine_bounds(%k < 2048)
     %at_1:u64 = iadd(202752, %k)
-    %k0_1:u64 = const.u64(0)
-    call.direct(st, Work, %at_1, %k0_1)
+    call.direct(st_0, Work, %at_1)
     %at_2:u64 = iadd(204800, %k)
-    call.direct(st, Work, %at_2, %k0_1)
+    call.direct(st_0, Work, %at_2)
     %at_3:u64 = iadd(208896, %k)
-    call.direct(st, Work, %at_3, %k0_1)
+    call.direct(st_0, Work, %at_3)
   }
   wave.return_void
 }
@@ -68,8 +68,7 @@
     %t1:u64 = iadd(%off, %i)
     %t2:u8 = const.load<u8>(JB_TEXT, %t1)
     %t3:u64 = cast.zext<u64>(%t2)
-    %k1:u64 = const.u64(1)
-    call.direct(put, Work, Out, %t3, %k1)
+    call.direct(put_1, Work, Out, %t3)
     %i_1:u64 = iadd(%i, 1)
     wave.yield(%i_1)
   }
@@ -85,10 +84,9 @@
     %t2:u64 = iadd(%t1, 7)
     %idx:u64 = isub(%t2, %j)
     %c:u64 = call.direct(path_get, Path, %idx)
-    %t3:u64 = bit.shl(%v, 8)
     %t4:bool = cmp.lt(%idx, len)
     %t5:u64 = select.scalar(%t4, %c, %k0)
-    %v_1:u64 = bit.or(%t3, %t5)
+    %v_1:u64 = call.direct(or_8, %t5, %v)
     wave.yield(%v_1)
   }
   wave.return(%v_2)
@@ -433,8 +431,7 @@
     %c_1:bool = cmp.ne(%p, 0)
     wave.if (%c_1) {
       store.scalar(Work, 200017, 0)
-      %t2:u64 = bit.shl(%p, 32)
-      %t3:u64 = bit.or(%t2, i)
+      %t3:u64 = call.direct(or_32, i, %p)
       call.direct(jb_value, Work, Path, len, %t3)
     }
     wave.else {
@@ -524,58 +521,70 @@
   %dll:bool = bit.and(%t5, %t6)
   %t7:bool = cmp.eq(%w0, 122540473609317)
   %so:bool = bit.and(%t1, %t7)
+  %t8:bool = cmp.eq(len, 10)
+  %t9:bool = cmp.eq(%w0, 7958535002514680933)
+  %t10:bool = bit.and(%t8, %t9)
   %k1:u64 = const.u64(1)
+  %t11:u64 = call.direct(jb_w, Path, len, %k1)
+  %t12:bool = cmp.eq(%t11, 27749)
+  %ker:bool = bit.and(%t10, %t12)
+  %t13:bool = bit.or(%elf, %ker)
   %k2:u64 = const.u64(2)
   %k3:u64 = const.u64(3)
   %k4:u64 = const.u64(4)
-  %t8:u64 = select.scalar(%so, %k3, %k4)
-  %t9:u64 = select.scalar(%dll, %k2, %t8)
-  %t10:u64 = select.scalar(%elf, %k1, %t9)
-  %fmt:u64 = select.scalar(%pe, %k0, %t10)
+  %t14:u64 = select.scalar(%so, %k3, %k4)
+  %t15:u64 = select.scalar(%dll, %k2, %t14)
+  %t16:u64 = select.scalar(%t13, %k1, %t15)
+  %fmt:u64 = select.scalar(%pe, %k0, %t16)
+  %v:u64 = select.scalar(%ker, %k1, %k0)
+  store.scalar(Work, 200051, %v)
   %c:bool = cmp.lt(%fmt, 4)
   wave.if (%c) {
     store.scalar(Work, 33, %fmt)
   }
   wave.else {
     %k12:u64 = const.u64(12)
-    %t11:u64 = load.scalar<u64>(Work, 200016)
-    call.direct(jb_bad, Work, %k12, %t11)
+    %t17:u64 = load.scalar<u64>(Work, 200016)
+    call.direct(jb_bad, Work, %k12, %t17)
   }
   wave.return_void
 }
 @fn jb_check(Work:region_mut<u64, 524288>) -> void {
   proof.stack_bound(192)
   %fmt:u64 = load.scalar<u64>(Work, 33)
-  %lib:bool = cmp.gt(%fmt, 1)
-  %t1:u64 = load.scalar<u64>(Work, 121133)
-  %t2:u64 = load.scalar<u64>(Work, 121134)
-  %t3:u64 = bit.or(%t1, %t2)
-  %t4:u64 = load.scalar<u64>(Work, 121135)
-  %t5:u64 = bit.or(%t3, %t4)
-  %quotas:bool = cmp.ne(%t5, 0)
-  %t6:u64 = load.scalar<u64>(Work, 200018)
-  %t7:u64 = load.scalar<u64>(Work, 200019)
+  %t1:bool = cmp.gt(%fmt, 1)
+  %t2:u64 = load.scalar<u64>(Work, 200051)
+  %t3:bool = cmp.ne(%t2, 0)
+  %lib:bool = bit.or(%t1, %t3)
+  %exe:bool = cmp.lt(%fmt, 2)
+  %t4:u64 = load.scalar<u64>(Work, 121133)
+  %t5:u64 = load.scalar<u64>(Work, 121134)
+  %t6:u64 = bit.or(%t4, %t5)
+  %t7:u64 = load.scalar<u64>(Work, 121135)
   %t8:u64 = bit.or(%t6, %t7)
-  %ffi:bool = cmp.ne(%t8, 0)
-  %t9:bool = bit.and(%quotas, %lib)
+  %quotas:bool = cmp.ne(%t8, 0)
+  %t9:u64 = load.scalar<u64>(Work, 200018)
+  %t10:u64 = load.scalar<u64>(Work, 200019)
+  %t11:u64 = bit.or(%t9, %t10)
+  %ffi:bool = cmp.ne(%t11, 0)
+  %t12:bool = bit.and(%quotas, %lib)
   %k16:u64 = const.u64(16)
   %k0:u64 = const.u64(0)
-  %m3:u64 = select.scalar(%t9, %k16, %k0)
-  %t10:bool = bit.xor(%lib, 1)
-  %t11:bool = bit.and(%ffi, %t10)
+  %m3:u64 = select.scalar(%t12, %k16, %k0)
+  %t13:bool = bit.and(%ffi, %exe)
   %k15:u64 = const.u64(15)
-  %m2:u64 = select.scalar(%t11, %k15, %m3)
-  %t12:u64 = load.scalar<u64>(Work, 200022)
-  %t13:bool = cmp.ne(%t12, 0)
-  %t14:bool = cmp.eq(%fmt, 0)
-  %t15:bool = bit.and(%t13, %t14)
+  %m2:u64 = select.scalar(%t13, %k15, %m3)
+  %t14:u64 = load.scalar<u64>(Work, 200022)
+  %t15:bool = cmp.ne(%t14, 0)
+  %t16:bool = cmp.eq(%fmt, 0)
+  %t17:bool = bit.and(%t15, %t16)
   %k14:u64 = const.u64(14)
-  %m1:u64 = select.scalar(%t15, %k14, %m2)
-  %t16:u64 = load.scalar<u64>(Work, 200007)
-  %t17:bool = cmp.ne(%t16, 0)
-  %t18:bool = bit.and(%t17, %lib)
+  %m1:u64 = select.scalar(%t17, %k14, %m2)
+  %t18:u64 = load.scalar<u64>(Work, 200007)
+  %t19:bool = cmp.ne(%t18, 0)
+  %t20:bool = bit.and(%t19, %lib)
   %k13:u64 = const.u64(13)
-  %m:u64 = select.scalar(%t18, %k13, %m1)
+  %m:u64 = select.scalar(%t20, %k13, %m1)
   %c:bool = cmp.ne(%m, 0)
   wave.if (%c) {
     call.direct(jb_bad, Work, %m, %k0)
@@ -591,20 +600,20 @@
   %t1:u64 = load.scalar<u64>(Work, 200043)
   %named:bool = cmp.ne(%t1, 0)
   wave.if (%named) {
-    %k18:u64 = const.u64(18)
-    call.direct(jb_text, Work, Out, %k18)
+    %k20:u64 = const.u64(20)
+    call.direct(jb_text, Work, Out, %k20)
     %k0:u64 = const.u64(0)
     wave.while iter(%i = %k0) -> (%i_end) {
       proof.terminates(max_steps = 4194304)
       %go:bool = cmp.lt(%i, len)
       wave.cond(%go)
       %t2:u64 = call.direct(path_get, Path, %i)
-      call.direct(put, Work, Out, %t2, %k1)
+      call.direct(put_1, Work, Out, %t2)
       %i_1:u64 = iadd(%i, 1)
       wave.yield(%i_1)
     }
-    %k25:u64 = const.u64(25)
-    call.direct(jb_text, Work, Out, %k25)
+    %k27:u64 = const.u64(27)
+    call.direct(jb_text, Work, Out, %k27)
   }
   call.direct(jb_text, Work, Out, %msg)
   %k0_1:u64 = const.u64(0)
@@ -613,23 +622,41 @@
 }
 @fn jb_gate(Work:region_mut<u64, 524288>) -> void {
   proof.stack_bound(192)
-  %t1:u64 = load.scalar<u64>(Work, 200007)
-  %c:bool = cmp.ne(%t1, 0)
+  %caps:u64 = load.scalar<u64>(Work, 32)
+  %t1:u64 = load.scalar<u64>(Work, 200051)
+  %ker:bool = cmp.ne(%t1, 0)
+  %t2:u64 = bit.and(%caps, 8159)
+  %t3:u64 = load.scalar<u64>(Work, 120799)
+  %t4:u64 = bit.and(%t3, 36028797018963456)
+  %t5:u64 = bit.or(%t2, %t4)
+  %host:bool = cmp.ne(%t5, 0)
+  %t6:u64 = bit.and(%caps, 57344)
+  %free:bool = cmp.ne(%t6, 0)
+  %t7:u64 = load.scalar<u64>(Work, 200007)
+  %policy:bool = cmp.ne(%t7, 0)
+  %t8:bool = cmp.eq(%t2, 0)
+  %bare:bool = bit.and(%policy, %t8)
+  %k17:u64 = const.u64(17)
+  %k0:u64 = const.u64(0)
+  %m1:u64 = select.scalar(%bare, %k17, %k0)
+  %t9:bool = bit.xor(%ker, 1)
+  %t10:bool = bit.and(%free, %t9)
+  %k19:u64 = const.u64(19)
+  %m2:u64 = select.scalar(%t10, %k19, %m1)
+  %t11:bool = bit.and(%host, %ker)
+  %k18:u64 = const.u64(18)
+  %m:u64 = select.scalar(%t11, %k18, %m2)
+  %t12:bool = cmp.ne(%m, 0)
+  %t13:u64 = load.scalar<u64>(Work, 0)
+  %t14:bool = cmp.eq(%t13, 0)
+  %c:bool = bit.and(%t12, %t14)
   wave.if (%c) {
-    %t2:u64 = load.scalar<u64>(Work, 32)
-    %t3:u64 = bit.and(%t2, 8159)
-    %gated:bool = cmp.ne(%t3, 0)
-    %t4:bool = bit.xor(%gated, 1)
-    %t5:u64 = load.scalar<u64>(Work, 0)
-    %t6:bool = cmp.eq(%t5, 0)
-    %c_1:bool = bit.and(%t4, %t6)
-    wave.if (%c_1) {
-      store.scalar(Work, 200045, 1)
-    }
-    %k5:u64 = const.u64(5)
-    call.direct(need, Work, %gated, %k5)
-    %t7:u64 = load.scalar<u64>(Work, 120799)
-    %v:u64 = bit.or(%t7, 1)
+    store.scalar(Work, 200045, %m)
+  }
+  %t15:bool = cmp.eq(%m, 0)
+  call.direct(need_5, Work, %t15)
+  wave.if (%policy) {
+    %v:u64 = bit.or(%t3, 1)
     store.scalar(Work, 120799, %v)
   }
   wave.return_void
@@ -642,8 +669,7 @@
     %go:bool = cmp.lt(%i, n)
     wave.cond(%go)
     %t1:u64 = call.direct(jb_getb, Work, base, %i)
-    %k1:u64 = const.u64(1)
-    call.direct(put, Work, Out, %t1, %k1)
+    call.direct(put_1, Work, Out, %t1)
     %i_1:u64 = iadd(%i, 1)
     wave.yield(%i_1)
   }
@@ -661,8 +687,7 @@
       %go:bool = cmp.ne(%t3, 0)
       wave.cond(%go)
       %k0:u64 = const.u64(0)
-      %k1:u64 = const.u64(1)
-      call.direct(put, Work, Out, %k0, %k1)
+      call.direct(put_1, Work, Out, %k0)
     }
     %t4:u64 = load.scalar<u64>(Work, 6)
     %t5:u64 = load.scalar<u64>(Work, 54)
@@ -674,19 +699,17 @@
     %rl:u64 = load.scalar<u64>(Work, 200010)
     %t7:u64 = bit.shl(%flags, 32)
     %t8:u64 = bit.or(1, %t7)
-    %k8:u64 = const.u64(8)
-    call.direct(put, Work, Out, %t8, %k8)
+    call.direct(put_8, Work, Out, %t8)
     %k9151314447095037952:u64 = const.u64(9151314447095037952)
     %k0_1:u64 = const.u64(0)
     %t9:u64 = select.scalar(%net, %k9151314447095037952, %k0_1)
-    call.direct(put, Work, Out, %t9, %k8)
+    call.direct(put_8, Work, Out, %t9)
     %t10:u64 = load.scalar<u64>(Work, 200009)
     %t11:u64 = bit.or(%t10, 137438953472)
-    call.direct(put, Work, Out, %t11, %k8)
+    call.direct(put_8, Work, Out, %t11)
     %t12:u64 = iadd(33, %rl)
-    %t13:u64 = bit.shl(%t12, 32)
-    %t14:u64 = bit.or(%rl, %t13)
-    call.direct(put, Work, Out, %t14, %k8)
+    %t14:u64 = call.direct(or_32, %rl, %t12)
+    call.direct(put_8, Work, Out, %t14)
     %k200064:u64 = const.u64(200064)
     %t15:u64 = iadd(%rl, 1)
     call.direct(jb_bytes, Work, Out, %k200064, %t15)
@@ -699,9 +722,9 @@
 }
 @fn jb_long(Work:region_mut<u64, 524288>) -> void {
   proof.stack_bound(192)
-  %k26:u64 = const.u64(26)
+  %k28:u64 = const.u64(28)
   %k0:u64 = const.u64(0)
-  call.direct(jb_bad, Work, %k26, %k0)
+  call.direct(jb_bad, Work, %k28, %k0)
   wave.return_void
 }
 @fn jb_nogate(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>) -> void {
@@ -711,17 +734,29 @@
   wave.if (%c) {
     %k1:u64 = const.u64(1)
     call.direct(jb_text, Work, Out, %k1)
-    %k17:u64 = const.u64(17)
-    call.direct(jb_text, Work, Out, %k17)
+    call.direct(jb_text, Work, Out, %t1)
   }
   wave.return_void
 }
-@fn jb_seg(Work:region_mut<u64, 524288>, tpl:u64) -> void {
-  proof.stack_bound(64)
+@fn jb_seg(Work:region_mut<u64, 524288>, Src:region_mut<u64, 524288>, tpl:u64) -> void {
+  proof.stack_bound(448)
   store.scalar(Work, 200001, 1)
   store.scalar(Work, 200002, tpl)
   %v:u64 = load.scalar<u64>(Work, 39)
   store.scalar(Work, 200044, %v)
+  store.scalar(Work, 200057, 0)
+  %t1:u64 = load.scalar<u64>(Work, 1)
+  %t2:bool = cmp.eq(%t1, 1)
+  %t3:u64 = load.scalar<u64>(Work, 2)
+  %t4:bool = cmp.eq(%t3, 1)
+  %t5:bool = bit.and(%t2, %t4)
+  %t7:u64 = load.scalar<u64>(Work, 0)
+  %t8:u64 = bit.or(%v, %t7)
+  %t9:bool = cmp.eq(%t8, 0)
+  %c:bool = bit.and(%t5, %t9)
+  wave.if (%c) {
+    call.direct(jk_free, Work, Src)
+  }
   wave.return_void
 }
 @fn jb_axiom(Work:region_mut<u64, 524288>, Src:region_mut<u64, 524288>, pos:u64) -> void {
@@ -731,11 +766,10 @@
   wave.for %j = 0 to 7 step 1 unroll(1) iter(%w = %k0) -> (%w_2) {
     proof.terminates(steps = 7)
     proof.affine_bounds(%j < 7)
-    %t1:u64 = bit.shl(%w, 8)
     %t2:u64 = iadd(%at, 6)
     %t3:u64 = isub(%t2, %j)
     %t4:u64 = call.direct(byte_at, Src, %t3)
-    %w_1:u64 = bit.or(%t1, %t4)
+    %w_1:u64 = call.direct(or_8, %t4, %w)
     wave.yield(%w_1)
   }
   %state:u64 = load.scalar<u64>(Work, 201152)
@@ -781,7 +815,7 @@
   wave.return_void
 }
 @fn jb_line(Work:region_mut<u64, 524288>, Src:region_mut<u64, 524288>, pos:u64) -> void {
-  proof.stack_bound(448)
+  proof.stack_bound(704)
   %t1:u64 = load.scalar<u64>(Work, 1)
   %t2:bool = cmp.eq(%t1, 3)
   %t3:u64 = load.scalar<u64>(Work, 200002)
@@ -790,26 +824,28 @@
   wave.if (%c) {
     %t5:u64 = load.scalar<u64>(Work, 200001)
     %t6:u64 = load.scalar<u64>(Work, 2)
-    %t7:u64 = bit.shl(%t6, 32)
-    %v:u64 = bit.or(%t5, %t7)
+    %v:u64 = call.direct(or_32, %t5, %t6)
     store.scalar(Work, 200000, %v)
   }
-  %t8:u64 = load.scalar<u64>(Work, 1)
-  %t9:bool = cmp.eq(%t8, 2)
+  %t9:bool = cmp.eq(%t1, 2)
   %t10:u64 = load.scalar<u64>(Work, 2)
   %t11:bool = cmp.eq(%t10, 1)
   %t12:bool = bit.and(%t9, %t11)
   %t13:u64 = load.scalar<u64>(Work, 201152)
   %t14:bool = cmp.lt(%t13, 2)
   %t15:bool = bit.and(%t12, %t14)
-  %t16:u64 = load.scalar<u64>(Work, 200002)
-  %t17:bool = cmp.eq(%t16, 0)
-  %c_1:bool = bit.and(%t15, %t17)
+  %c_1:bool = bit.and(%t15, %t4)
   wave.if (%c_1) {
     call.direct(jb_axiom, Work, Src, pos)
   }
-  %t18:u64 = load.scalar<u64>(Work, 200001)
-  %v_1:u64 = iadd(%t18, 1)
+  %t18:u64 = load.scalar<u64>(Work, 200002)
+  %c_2:bool = cmp.eq(%t18, 0)
+  wave.if (%c_2) {
+    %t19:u64 = load.scalar<u64>(Work, 200044)
+    call.direct(jk_line, Work, Src, %t19, pos)
+  }
+  %t20:u64 = load.scalar<u64>(Work, 200001)
+  %v_1:u64 = iadd(%t20, 1)
   store.scalar(Work, 200001, %v_1)
   %v_2:u64 = iadd(pos, 1)
   store.scalar(Work, 200044, %v_2)
@@ -824,8 +860,7 @@
   %file:u64 = select.scalar(%t2, %file0, %k1)
   %span:u64 = bit.shr(lf, 63)
   %t3:u64 = bit.and(lf, 268435455)
-  %t4:u64 = bit.shl(%t3, 24)
-  %t5:u64 = bit.or(pc, %t4)
+  %t5:u64 = call.direct(or_24, pc, %t3)
   %t6:u64 = bit.shl(%file, 52)
   %t7:u64 = bit.or(%t5, %t6)
   %t8:u64 = bit.shl(%span, 63)
@@ -861,8 +896,7 @@
     %c_1:bool = bit.and(%t22, %t24)
     wave.if (%c_1) {
       %t25:bool = cmp.lt(%n, 262143)
-      %k7:u64 = const.u64(7)
-      call.direct(need, Work, %t25, %k7)
+      call.direct(need_7, Work, %t25)
       %t26:u64 = bit.and(%n, 262143)
       %at:u64 = iadd(262144, %t26)
       call.direct(st, Work, %at, %v)
@@ -978,8 +1012,7 @@
     %k0:u64 = const.u64(0)
     %t1:u64 = select.scalar(%more_1, %k128, %k0)
     %t2:u64 = bit.or(%b, %t1)
-    %k1:u64 = const.u64(1)
-    call.direct(put, Work, Out, %t2, %k1)
+    call.direct(put_1, Work, Out, %t2)
     wave.yield(%more_1, %x_1)
   }
   wave.return_void
@@ -1006,8 +1039,7 @@
     %k0:u64 = const.u64(0)
     %t8:u64 = select.scalar(%more_1, %k128, %k0)
     %t9:u64 = bit.or(%b, %t8)
-    %k1:u64 = const.u64(1)
-    call.direct(put, Work, Out, %t9, %k1)
+    call.direct(put_1, Work, Out, %t9)
     wave.yield(%more_1, %x_1)
   }
   wave.return_void
@@ -1020,19 +1052,17 @@
     %t1:u64 = iadd(at, %k)
     %t2:u64 = call.direct(ld, Work, %t1)
     %t3:u64 = call.direct(swap32, %t2)
-    %k4:u64 = const.u64(4)
-    call.direct(put, Work, Out, %t3, %k4)
+    call.direct(put_4, Work, Out, %t3)
   }
   wave.return_void
 }
 @fn jb_span(w:u64) -> u64 {
-  proof.stack_bound(64)
+  proof.stack_bound(192)
   %t1:u64 = bit.and(w, 1048575)
   %t2:u64 = bit.or(%t1, 3145728)
   %t3:u64 = bit.shr(w, 20)
   %t4:u64 = bit.and(%t3, 4095)
-  %t5:u64 = bit.shl(%t4, 32)
-  %ret:u64 = bit.or(%t2, %t5)
+  %ret:u64 = call.direct(or_32, %t2, %t4)
   wave.return(%ret)
 }
 @fn jb_fn_ok(Work:region_mut<u64, 524288>, f:u64) -> bool {
@@ -1083,8 +1113,7 @@
     wave.cond(%go)
     %t19:u64 = iadd(3929088, %i)
     %t20:u64 = call.direct(byte_at, Src, %t19)
-    %k1:u64 = const.u64(1)
-    call.direct(put, Work, Out, %t20, %k1)
+    call.direct(put_1, Work, Out, %t20)
     %i_1:u64 = iadd(%i, 1)
     wave.yield(%i_1)
   }
@@ -1093,8 +1122,7 @@
     %go_1:bool = cmp.lt(%j, %k)
     wave.cond(%go_1)
     %k3092014:u64 = const.u64(3092014)
-    %k3:u64 = const.u64(3)
-    call.direct(put, Work, Out, %k3092014, %k3)
+    call.direct(put_3, Work, Out, %k3092014)
     %j_1:u64 = iadd(%j, 1)
     wave.yield(%j_1)
   }
@@ -1106,8 +1134,7 @@
     wave.cond(%go_2)
     %t22:u64 = iadd(%base, %i2)
     %t23:u64 = call.direct(byte_at, Src, %t22)
-    %k1_1:u64 = const.u64(1)
-    call.direct(put, Work, Out, %t23, %k1_1)
+    call.direct(put_1, Work, Out, %t23)
     %i2_1:u64 = iadd(%i2, 1)
     wave.yield(%i2_1)
   }
@@ -1167,16 +1194,15 @@
     call.direct(jb_uleb, Work, Out, %k24)
     %k14:u64 = const.u64(14)
     call.direct(jb_uleb, Work, Out, %k14)
-    %k22:u64 = const.u64(22)
-    call.direct(jb_text, Work, Out, %k22)
+    call.direct(jb_text, Work, Out, %k24)
   }
   wave.return_void
 }
 @fn jb_map(Work:region_mut<u64, 524288>, Src:region_mut<u64, 524288>, Out:region_mut<u64, 524288>) -> void {
   proof.stack_bound(832)
   store.scalar(Work, 6, 0)
-  %k23:u64 = const.u64(23)
-  call.direct(jb_text, Work, Out, %k23)
+  %k25:u64 = const.u64(25)
+  call.direct(jb_text, Work, Out, %k25)
   %k200025:u64 = const.u64(200025)
   call.direct(jb_digest, Work, Out, %k200025)
   %unit:u64 = load.scalar<u64>(Work, 187)
@@ -1229,7 +1255,7 @@
 }
 @fn jb_map_path(Path:region_mut<u8, 4096>, len:u64) -> u64 {
   proof.stack_bound(192)
-  %t1:u64 = const.load<u64>(JB_TEXT_AT, 24)
+  %t1:u64 = const.load<u64>(JB_TEXT_AT, 26)
   %off:u64 = bit.and(%t1, 4294967295)
   wave.for %j = 0 to 7 step 1 unroll(1) {
     proof.terminates(steps = 7)
@@ -1246,25 +1272,24 @@
 @fn jb_wrote(Work:region_mut<u64, 524288>, Path:region_mut<u8, 4096>, Out:region_mut<u64, 524288>, packed:u64) -> void {
   proof.stack_bound(448)
   %len:u64 = bit.and(packed, 65535)
-  %k19:u64 = const.u64(19)
-  call.direct(jb_text, Work, Out, %k19)
+  %k21:u64 = const.u64(21)
+  call.direct(jb_text, Work, Out, %k21)
   %k0:u64 = const.u64(0)
   wave.while iter(%i = %k0) -> (%i_end) {
     proof.terminates(max_steps = 4194304)
     %go:bool = cmp.lt(%i, %len)
     wave.cond(%go)
     %t1:u64 = call.direct(path_get, Path, %i)
-    %k1:u64 = const.u64(1)
-    call.direct(put, Work, Out, %t1, %k1)
+    call.direct(put_1, Work, Out, %t1)
     %i_1:u64 = iadd(%i, 1)
     wave.yield(%i_1)
   }
-  %k20:u64 = const.u64(20)
-  call.direct(jb_text, Work, Out, %k20)
+  %k22:u64 = const.u64(22)
+  call.direct(jb_text, Work, Out, %k22)
   %t2:u64 = bit.shr(packed, 16)
   call.direct(emit_decimal, Work, Out, %t2)
-  %k21:u64 = const.u64(21)
-  call.direct(jb_text, Work, Out, %k21)
+  %k23:u64 = const.u64(23)
+  call.direct(jb_text, Work, Out, %k23)
   wave.return_void
 }
 @fn jb_ab(Work:region_mut<u64, 524288>, i:u64) -> u64 {
@@ -1322,10 +1347,8 @@
   %c_3:bool = cmp.lt(%k, 16)
   wave.if (%c_3) {
     %at:u64 = iadd(201664, %k)
-    %t5:u64 = bit.shl(%nb, 16)
-    %t6:u64 = bit.or(%na, %t5)
-    %t7:u64 = bit.shl(%ta, 32)
-    %t8:u64 = bit.or(%t6, %t7)
+    %t6:u64 = call.direct(or_16, %na, %nb)
+    %t8:u64 = call.direct(or_32, %t6, %ta)
     %t9:u64 = bit.shl(%tb, 48)
     %v:u64 = bit.or(%t8, %t9)
     call.direct(st, Work, %at, %v)
@@ -1416,16 +1439,14 @@
     %t20:u64 = call.direct(jb_ab, Work, %rb)
     %t21:bool = cmp.ne(%t20, 123)
     %t22:bool = bit.and(%t19, %t21)
-    %t23:u64 = call.direct(jb_ab, Work, %rb)
-    %t24:bool = cmp.ne(%t23, 10)
+    %t24:bool = cmp.ne(%t20, 10)
     %go_3:bool = bit.and(%t22, %t24)
     wave.cond(%go_3)
     %rb_1:u64 = iadd(%rb, 1)
     wave.yield(%rb_1)
   }
   %t25:u64 = call.direct(jb_back, Work, %ra, %rb_2)
-  %t26:u64 = bit.shl(%t25, 16)
-  %v:u64 = bit.or(%ra, %t26)
+  %v:u64 = call.direct(or_16, %ra, %t25)
   store.scalar(Work, 200047, %v)
   wave.return_void
 }
@@ -1439,10 +1460,9 @@
       proof.terminates(max_steps = 4194304)
       %go:bool = cmp.gt(%i, a)
       wave.cond(%go)
-      %t2:u64 = bit.shl(%v, 8)
       %t3:u64 = isub(%i, 1)
       %t4:u64 = call.direct(jb_ab, Work, %t3)
-      %v_1:u64 = bit.or(%t2, %t4)
+      %v_1:u64 = call.direct(or_8, %t4, %v)
       wave.yield(%t3, %v_1)
     }
     wave.yield(%v_2)
@@ -1475,8 +1495,7 @@
     %go:bool = cmp.lt(%i, b)
     wave.cond(%go)
     %t1:u64 = call.direct(jb_ab, Work, %i)
-    %k1:u64 = const.u64(1)
-    call.direct(put, Work, Out, %t1, %k1)
+    call.direct(put_1, Work, Out, %t1)
     %i_1:u64 = iadd(%i, 1)
     wave.yield(%i_1)
   }
@@ -1508,8 +1527,7 @@
     %t11:u64 = call.direct(jb_ab, Work, %e)
     %t12:bool = cmp.ne(%t11, 44)
     %t13:bool = bit.and(%t10, %t12)
-    %t14:u64 = call.direct(jb_ab, Work, %e)
-    %t15:bool = cmp.ne(%t14, 62)
+    %t15:bool = cmp.ne(%t11, 62)
     %go:bool = bit.and(%t13, %t15)
     wave.cond(%go)
     %e_1:u64 = iadd(%e, 1)
@@ -1519,10 +1537,8 @@
   %k1:u64 = const.u64(1)
   %kind:u64 = select.scalar(%t6, %k2, %k1)
   %t16:u64 = call.direct(jb_back, Work, %ea, %e_2)
-  %t17:u64 = bit.shl(%t16, 16)
-  %t18:u64 = bit.or(%ea, %t17)
-  %t19:u64 = bit.shl(%kind, 32)
-  %t20:u64 = bit.or(%t18, %t19)
+  %t18:u64 = call.direct(or_16, %ea, %t16)
+  %t20:u64 = call.direct(or_32, %t18, %kind)
   %k0:u64 = const.u64(0)
   %ret:u64 = select.scalar(%reg, %t20, %k0)
   wave.return(%ret)
@@ -1539,11 +1555,11 @@
     call.direct(jb_copy, Work, Out, %a, %b)
   }
   wave.else {
-    %k60:u64 = const.u64(60)
+    %k62:u64 = const.u64(62)
     %k12:u64 = const.u64(12)
     %t3:u64 = select.scalar(%t2, %id, %k12)
-    %t4:u64 = iadd(28, %t3)
-    %t5:u64 = select.scalar(rust, %k60, %t4)
+    %t4:u64 = iadd(30, %t3)
+    %t5:u64 = select.scalar(rust, %k62, %t4)
     call.direct(jb_text, Work, Out, %t5)
   }
   wave.return_void
@@ -1565,8 +1581,7 @@
     %t3:bool = bit.and(upper, %low)
     %t4:u64 = isub(%c, 32)
     %t5:u64 = select.scalar(%t3, %t4, %c)
-    %k1:u64 = const.u64(1)
-    call.direct(put, Work, Out, %t5, %k1)
+    call.direct(put_1, Work, Out, %t5)
     %i_1:u64 = iadd(%i, 1)
     wave.yield(%i_1)
   }
@@ -1580,34 +1595,34 @@
 }
 @fn jb_line_of(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, rust:bool, id:u64) -> void {
   proof.stack_bound(448)
-  %k43:u64 = const.u64(43)
-  %k42:u64 = const.u64(42)
-  %t1:u64 = select.scalar(rust, %k43, %k42)
+  %k45:u64 = const.u64(45)
+  %k44:u64 = const.u64(44)
+  %t1:u64 = select.scalar(rust, %k45, %k44)
   call.direct(jb_text, Work, Out, %t1)
   call.direct(jb_text, Work, Out, id)
   wave.return_void
 }
 @fn jb_notes(Work:region_mut<u64, 524288>, Src:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, rust:bool) -> void {
   proof.stack_bound(576)
-  %k44:u64 = const.u64(44)
-  call.direct(jb_line_of, Work, Out, rust, %k44)
+  %k46:u64 = const.u64(46)
+  call.direct(jb_line_of, Work, Out, rust, %k46)
   wave.for %k = 0 to 2 step 1 unroll(1) {
     proof.terminates(steps = 2)
     proof.affine_bounds(%k < 2)
-    %t1:u64 = iadd(45, %k)
+    %t1:u64 = iadd(47, %k)
     call.direct(jb_line_of, Work, Out, rust, %t1)
     %is0:bool = const.bool(false)
     call.direct(jb_unit, Work, Src, Out, %is0)
     %t2:bool = cmp.eq(%k, 1)
-    %k47:u64 = const.u64(47)
-    %k54:u64 = const.u64(54)
-    %t3:u64 = select.scalar(%t2, %k47, %k54)
+    %k49:u64 = const.u64(49)
+    %k56:u64 = const.u64(56)
+    %t3:u64 = select.scalar(%t2, %k49, %k56)
     call.direct(jb_text, Work, Out, %t3)
   }
   wave.for %d = 0 to 3 step 1 unroll(1) {
     proof.terminates(steps = 3)
     proof.affine_bounds(%d < 3)
-    %t4:u64 = iadd(48, %d)
+    %t4:u64 = iadd(50, %d)
     call.direct(jb_line_of, Work, Out, rust, %t4)
     %t5:bool = cmp.eq(%d, 0)
     %k3440:u64 = const.u64(3440)
@@ -1617,13 +1632,13 @@
     %t7:u64 = select.scalar(%t6, %k200025, %k200033)
     %t8:u64 = select.scalar(%t5, %k3440, %t7)
     call.direct(jb_hex, Work, Out, %t8)
-    %k54_1:u64 = const.u64(54)
-    call.direct(jb_text, Work, Out, %k54_1)
+    %k56_1:u64 = const.u64(56)
+    call.direct(jb_text, Work, Out, %k56_1)
   }
-  %k51:u64 = const.u64(51)
-  call.direct(jb_line_of, Work, Out, rust, %k51)
-  %k52:u64 = const.u64(52)
-  call.direct(jb_line_of, Work, Out, rust, %k52)
+  %k53:u64 = const.u64(53)
+  call.direct(jb_line_of, Work, Out, rust, %k53)
+  %k54:u64 = const.u64(54)
+  call.direct(jb_line_of, Work, Out, rust, %k54)
   %n:u64 = load.scalar<u64>(Work, 200023)
   %k0:u64 = const.u64(0)
   wave.while iter(%a = %k0) -> (%a_end) {
@@ -1649,8 +1664,8 @@
     %fp:bool = cmp.eq(%t15, 2910843163900801126)
     %c:bool = bit.or(%req, %fp)
     wave.if (%c) {
-      %k53:u64 = const.u64(53)
-      call.direct(jb_line_of, Work, Out, rust, %k53)
+      %k55:u64 = const.u64(55)
+      call.direct(jb_line_of, Work, Out, rust, %k55)
       wave.while iter(%i = %s, %prev = %k0) -> (%i_end, %prev_end) {
         proof.terminates(max_steps = 4194304)
         %go_2:bool = cmp.lt(%i, %e_2)
@@ -1663,16 +1678,14 @@
         %c_2:bool = bit.and(%t18, %t19)
         wave.if (%c_2) {
           %k32:u64 = const.u64(32)
-          %k1:u64 = const.u64(1)
-          call.direct(put, Work, Out, %k32, %k1)
+          call.direct(put_1, Work, Out, %k32)
         }
-        %k1_1:u64 = const.u64(1)
-        call.direct(put, Work, Out, %c_1, %k1_1)
+        call.direct(put_1, Work, Out, %c_1)
         %i_1:u64 = iadd(%i, 1)
         wave.yield(%i_1, %c_1)
       }
-      %k54_2:u64 = const.u64(54)
-      call.direct(jb_text, Work, Out, %k54_2)
+      %k56_2:u64 = const.u64(56)
+      call.direct(jb_text, Work, Out, %k56_2)
     }
     %a_1:u64 = iadd(%e_2, 1)
     wave.yield(%a_1)
@@ -1689,22 +1702,21 @@
     %t2:u64 = bit.shr(%e, 32)
     %c_1:bool = cmp.eq(%t2, 1)
     wave.if (%c_1) {
-      %k55:u64 = const.u64(55)
-      call.direct(jb_text, Work, Out, %k55)
+      %k57:u64 = const.u64(57)
+      call.direct(jb_text, Work, Out, %k57)
     }
     %t3:u64 = bit.and(%e, 4294967295)
     %is0:bool = const.bool(false)
     call.direct(jb_ty, Work, Out, %t3, %is0)
-    %k56:u64 = const.u64(56)
-    call.direct(jb_text, Work, Out, %k56)
+    %k58:u64 = const.u64(58)
+    call.direct(jb_text, Work, Out, %k58)
   }
   wave.else {
     %t4:u64 = bit.shr(%w, 32)
     %is0_1:bool = const.bool(false)
     call.direct(jb_ty, Work, Out, %t4, %is0_1)
     %k32:u64 = const.u64(32)
-    %k1:u64 = const.u64(1)
-    call.direct(put, Work, Out, %k32, %k1)
+    call.direct(put_1, Work, Out, %k32)
   }
   %t5:u64 = bit.and(%w, 65535)
   %t6:u64 = bit.shr(%w, 16)
@@ -1721,15 +1733,15 @@
   %t3:u64 = bit.shr(%w, 16)
   %t4:u64 = bit.and(%t3, 65535)
   call.direct(jb_copy, Work, Out, %t2, %t4)
-  %k57:u64 = const.u64(57)
-  call.direct(jb_text, Work, Out, %k57)
+  %k59:u64 = const.u64(59)
+  call.direct(jb_text, Work, Out, %k59)
   %c:bool = cmp.ne(%e, 0)
   wave.if (%c) {
     %t5:u64 = bit.shr(%e, 32)
     %t6:bool = cmp.eq(%t5, 2)
-    %k58:u64 = const.u64(58)
-    %k59:u64 = const.u64(59)
-    %t7:u64 = select.scalar(%t6, %k58, %k59)
+    %k60:u64 = const.u64(60)
+    %k61:u64 = const.u64(61)
+    %t7:u64 = select.scalar(%t6, %k60, %k61)
     call.direct(jb_text, Work, Out, %t7)
     %t8:u64 = bit.and(%e, 4294967295)
     %is1:bool = const.bool(true)
@@ -1749,25 +1761,24 @@
   call.direct(jb_ax_parse, Work)
   %c:bool = bit.xor(rust, 1)
   wave.if (%c) {
-    %k41:u64 = const.u64(41)
-    call.direct(jb_text, Work, Out, %k41)
+    %k43:u64 = const.u64(43)
+    call.direct(jb_text, Work, Out, %k43)
   }
   call.direct(jb_notes, Work, Src, Out, rust)
   wave.if (%c) {
-    %k61:u64 = const.u64(61)
-    call.direct(jb_text, Work, Out, %k61)
-    %is1:bool = const.bool(true)
-    call.direct(jb_unit, Work, Src, Out, %is1)
-    %k62:u64 = const.u64(62)
-    call.direct(jb_text, Work, Out, %k62)
-    call.direct(jb_unit, Work, Src, Out, %is1)
     %k63:u64 = const.u64(63)
     call.direct(jb_text, Work, Out, %k63)
+    %is1:bool = const.bool(true)
+    call.direct(jb_unit, Work, Src, Out, %is1)
+    %k64:u64 = const.u64(64)
+    call.direct(jb_text, Work, Out, %k64)
+    call.direct(jb_unit, Work, Src, Out, %is1)
+    %k65:u64 = const.u64(65)
+    call.direct(jb_text, Work, Out, %k65)
   }
   wave.else {
     %k10:u64 = const.u64(10)
-    %k1:u64 = const.u64(1)
-    call.direct(put, Work, Out, %k10, %k1)
+    call.direct(put_1, Work, Out, %k10)
   }
   %r:u64 = load.scalar<u64>(Work, 200047)
   %ra:u64 = bit.and(%r, 65535)
@@ -1779,20 +1790,18 @@
     %is0:bool = const.bool(false)
     call.direct(jb_ty, Work, Out, %r, %is0)
     %k32:u64 = const.u64(32)
-    %k1_1:u64 = const.u64(1)
-    call.direct(put, Work, Out, %k32, %k1_1)
+    call.direct(put_1, Work, Out, %k32)
   }
   wave.else {
-    %k64:u64 = const.u64(64)
-    call.direct(jb_text, Work, Out, %k64)
+    %k66:u64 = const.u64(66)
+    call.direct(jb_text, Work, Out, %k66)
   }
-  %k65:u64 = const.u64(65)
-  call.direct(jb_text, Work, Out, %k65)
+  %k67:u64 = const.u64(67)
+  call.direct(jb_text, Work, Out, %k67)
   %is0_1:bool = const.bool(false)
   call.direct(jb_unit, Work, Src, Out, %is0_1)
   %k40:u64 = const.u64(40)
-  %k1_2:u64 = const.u64(1)
-  call.direct(put, Work, Out, %k40, %k1_2)
+  call.direct(put_1, Work, Out, %k40)
   %k0:u64 = const.u64(0)
   wave.while iter(%k = %k0) -> (%k_end) {
     proof.terminates(max_steps = 4194304)
@@ -1800,8 +1809,8 @@
     wave.cond(%go)
     %c_1:bool = cmp.ne(%k, 0)
     wave.if (%c_1) {
-      %k66:u64 = const.u64(66)
-      call.direct(jb_text, Work, Out, %k66)
+      %k68:u64 = const.u64(68)
+      call.direct(jb_text, Work, Out, %k68)
     }
     wave.if (%c) {
       call.direct(jb_cparam, Work, Out, %k)
@@ -1812,44 +1821,44 @@
     %k_1:u64 = iadd(%k, 1)
     wave.yield(%k_1)
   }
-  %k41_1:u64 = const.u64(41)
-  call.direct(put, Work, Out, %k41_1, %k1_2)
+  %k41:u64 = const.u64(41)
+  call.direct(put_1, Work, Out, %k41)
   %t2:bool = bit.xor(%void, 1)
   %c_2:bool = bit.and(rust, %t2)
   wave.if (%c_2) {
-    %k67:u64 = const.u64(67)
-    call.direct(jb_text, Work, Out, %k67)
+    %k69:u64 = const.u64(69)
+    call.direct(jb_text, Work, Out, %k69)
     %is1_1:bool = const.bool(true)
     call.direct(jb_ty, Work, Out, %r, %is1_1)
   }
-  %k68:u64 = const.u64(68)
-  call.direct(jb_text, Work, Out, %k68)
-  %k72:u64 = const.u64(72)
-  %k69:u64 = const.u64(69)
-  %t3:u64 = select.scalar(rust, %k72, %k69)
+  %k70:u64 = const.u64(70)
+  call.direct(jb_text, Work, Out, %k70)
+  %k74:u64 = const.u64(74)
+  %k71:u64 = const.u64(71)
+  %t3:u64 = select.scalar(rust, %k74, %k71)
   call.direct(jb_text, Work, Out, %t3)
   call.direct(jb_unit, Work, Src, Out, %is0_1)
-  %k73:u64 = const.u64(73)
-  %k70:u64 = const.u64(70)
-  %t4:u64 = select.scalar(rust, %k73, %k70)
+  %k75:u64 = const.u64(75)
+  %k72:u64 = const.u64(72)
+  %t4:u64 = select.scalar(rust, %k75, %k72)
   call.direct(jb_text, Work, Out, %t4)
   call.direct(jb_text, Work, Out, %t3)
   call.direct(jb_unit, Work, Src, Out, %is0_1)
-  %k74:u64 = const.u64(74)
-  %k71:u64 = const.u64(71)
-  %t5:u64 = select.scalar(rust, %k74, %k71)
+  %k76:u64 = const.u64(76)
+  %k73:u64 = const.u64(73)
+  %t5:u64 = select.scalar(rust, %k76, %k73)
   call.direct(jb_text, Work, Out, %t5)
   wave.if (%c) {
-    %k76:u64 = const.u64(76)
-    call.direct(jb_text, Work, Out, %k76)
+    %k78:u64 = const.u64(78)
+    call.direct(jb_text, Work, Out, %k78)
     %is1_2:bool = const.bool(true)
     call.direct(jb_unit, Work, Src, Out, %is1_2)
-    %k77:u64 = const.u64(77)
-    call.direct(jb_text, Work, Out, %k77)
+    %k79:u64 = const.u64(79)
+    call.direct(jb_text, Work, Out, %k79)
   }
   wave.else {
-    %k75:u64 = const.u64(75)
-    call.direct(jb_text, Work, Out, %k75)
+    %k77:u64 = const.u64(77)
+    call.direct(jb_text, Work, Out, %k77)
   }
   wave.return_void
 }
@@ -1861,9 +1870,8 @@
   %k0:u64 = const.u64(0)
   %at:u64 = select.scalar(%t2, %t3, %k0)
   %t4:bool = cmp.eq(k, 3)
-  %t5:u64 = load.scalar<u64>(Work, 200014)
   %t6:u64 = load.scalar<u64>(Work, 200019)
-  %o:u64 = select.scalar(%t4, %t5, %t6)
+  %o:u64 = select.scalar(%t4, %t3, %t6)
   %t7:bool = cmp.eq(k, 1)
   %t8:u64 = load.scalar<u64>(Work, 200018)
   %h:u64 = select.scalar(%t7, %t8, %o)
@@ -1906,8 +1914,7 @@
   %t12:bool = cmp.lt(%t11, 4194296)
   %t13:bool = bit.and(%t10, %t12)
   %t14:bool = bit.xor(%t13, 1)
-  %k9:u64 = const.u64(9)
-  call.direct(need, Work, %t14, %k9)
+  call.direct(need_9, Work, %t14)
   wave.return_void
 }
 @fn jb_side_path(Path:region_mut<u8, 4096>, len:u64, k:u64) -> u64 {
@@ -1955,8 +1962,8 @@
     %t9:u64 = call.direct(ld, Work, %t8)
     %c:bool = cmp.eq(%t9, %h_3)
     wave.if (%c) {
-      %k27:u64 = const.u64(27)
-      call.direct(jb_bad, Work, %k27, %k0)
+      %k29:u64 = const.u64(29)
+      call.direct(jb_bad, Work, %k29, %k0)
     }
   }
   %at:u64 = iadd(200052, k)
