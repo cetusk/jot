@@ -3,7 +3,7 @@
 docs/*.html
 
 # Build & binary outputs
-build/
+/build/
 out/
 target/
 bin/

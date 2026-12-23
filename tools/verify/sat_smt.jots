@@ -4825,6 +4825,19 @@
                 %c52:bool = cmp.eq(%r51, 1)
                 wave.if (%c52) {
                   store.scalar(W, 408, 1)
+                  %t54:u64 = load.scalar<u64>(W, 34000)
+                  %t55:u64 = load.scalar<u64>(W, 34001)
+                  %r56:u64 = call.direct(se_val, H, W, X, %t54, %t55, %t39)
+                  %r57:u64 = call.direct(sb_const, W, X, 0)
+                  %r58:u64 = call.direct(sb_eq, W, X, %r56, %r57)
+                  %t59:u64 = bit.xor(%r58, 1)
+                  %r60:u64 = call.direct(sb_const, W, X, 1)
+                  %r61:u64 = call.direct(sb_sub, W, X, %r56, %r60)
+                  %r62:u64 = call.direct(sb_and, W, X, %r56, %r61)
+                  %r63:u64 = call.direct(sb_eq, W, X, %r62, %r57)
+                  %r64:u64 = call.direct(sa_and, W, X, %t59, %r63)
+                  %r65:u64 = call.direct(sa_and, W, X, %r9, %r64)
+                  store.scalar(W, 419, %r65)
                 }
               }
             }
@@ -4903,7 +4916,7 @@
         %t35:u64 = select.scalar(%c34, 17, 0)
         %t36:u64 = select.scalar(%c32, 16, %t35)
         %t37:u64 = load.scalar<u64>(W, 407)
-        %c38:bool = cmp.eq(%t37, 3)
+        %c38:bool = cmp.ge(%t37, 2)
         %t39:u64 = load.scalar<u64>(W, 407)
         %c40:bool = cmp.ne(%t39, 0)
         %k41:u64 = const.u64(4294967295)

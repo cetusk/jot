@@ -812,6 +812,10 @@ void print_usage(FILE* f) {
 // Phase S2: the canonical text of ONE .jots file on stdout (LF line endings). @import directives are kept as they are and no
 // imported file is opened; the input file is never written.
 int cmd_fmt(const std::filesystem::path& path, bool json) {
+#ifdef _WIN32
+    std::fflush(stdout);
+    _setmode(_fileno(stdout), _O_BINARY);  // canonical bytes: no CRLF translation
+#endif
     auto fail = [&](const std::string& why) {
         if (json) jot_io::println("{}", JObj().add("schema", jstr("jot.fmt/1")).add("result", jstr("ERROR")).add("error", jstr(why)).str());
         else jot_io::println(stderr, "jot fmt: {}", why);
@@ -834,10 +838,6 @@ int cmd_fmt(const std::filesystem::path& path, bool json) {
                                .str());
         return 0;
     }
-#ifdef _WIN32
-    std::fflush(stdout);
-    _setmode(_fileno(stdout), _O_BINARY);  // canonical bytes: no CRLF translation
-#endif
     const bool ok = std::fwrite(out.data(), 1, out.size(), stdout) == out.size() && std::fflush(stdout) == 0;
     return ok ? 0 : fail("write error");
 }

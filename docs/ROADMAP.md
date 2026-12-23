@@ -146,13 +146,14 @@ C++23 製 Stage 0 処理系から脱却し、**`jot` 自身で書かれた独立
   - コンパイラ／TCB 無改造・無緩和で純粋 `.jots` 標準ライブラリ 6 モジュール（計 4,456 行）を完結：`lib/crypto.jots`（定数時間 SHA-256 / HMAC / HKDF / ChaCha20-Poly1305 AEAD・RFC 6234/4231/5869/8439 全一致・認証失敗時ゼロ化）・`lib/deflate.jots`（RFC 1950/1951 LZ77 ハッシュチェイン圧縮＆Stored/Fixed/Dynamic 全 3 ブロック展開・CRC-32/Adler-32・Python `zlib` Lv 0..9 双方向一致）・`lib/png.jots`（RFC 2083 RGB24 PNG 適応 5 フィルタエンコード＆全 5 フィルタ/複数 IDAT/全 CRC 検証デコード）・`lib/http.jots`（HTTP/1.1 パーサ＋厳格 RFC 4648 Base64）・`lib/kv.jots`（`JKV1` CRC-32 WAL＋オープンアドレス索引＋トーンテイル/中間破損識別リプレイ）・`lib/cli.jots`
   - ゼロ libc 実戦アプリ 4 本（計 4,718 行・単体 40〜68 KB・全種 Stage 0＋Stage 1 両認証・クロス OS ビット一致）：`cli_zpack`（1 MiB 展開 **360 MB/s Win / 353 MB/s Linux [C `zlib` 比 1.1〜1.2×]**・Stage 1 **318–319 MB/s**・圧縮 64–67 MB/s [`zlib -6` 比 ~2×]）・`app_aead_chat`（`net_poll`＋CSPRNG＋HKDF＋ChaCha20-Poly1305 多重化暗号リレー）・`app_kvdb`（`fs_sync`/`fs_rename`/`fs_truncate` クラッシュ耐性 ACID KV DB）・`app_tty_tetris`（Raw TTY 対話＆決定論 `--script` テトリス）
   - Windows MSVC（`/W4 /WX`）/ Linux GCC 13.3（`-Wall -Wextra -Werror`）両環境で **警告 0・51/51 スイート・1,909 Win / 1,911 Linux `--review` 検査全通過（新規 334/334・指摘 0 件）**、Stage 1 不動点（PE `701a6200…0949` / ELF 静的 PIE `71589d1c…3fea`）＆ Linux Peak RSS（`fft_radix4_f32` **616 KiB** / 自己コンパイル **1,608 KiB**）無劣化維持
-- **Phase 4.8.5（進行中）**：完全純 `.jots` 自己ホストツールチェーン完結（Stage 0 極小化）— [PHASE_4_8_5_SPEC.md](PHASE_4_8_5_SPEC.md)
-  - Stage 1 核 `stage1/jotc.jots`（9 ファイル・616 / 1,608 KiB RSS・`jotc2 == jotc3` 不動点）を無劣化維持したまま、全ツール＆全ターゲットバックエンド＋独立 TCB を `jotc2` 自身でビルド可能な 100% 純 `.jots` ツール群（`tools/`）として完結
-  - **4.8.5A**：`tools/jotfmt.jots`（正規フォーマッタ＋`.jots`⇄`.jotb` 双射＋`JOTB/1` Merkle ルート）＋ `tools/jotview.jots`（Human-View Projector＋`--explain [--json]`）
-  - **4.8.5B**：`tools/jotbuild.jots`（`ExePolicy` サンドボックス封印ビルド＋`--emit-map` `JOT-MAP/1`＋`--emit-c-header`/`--emit-rs`）
-  - **4.8.5C**：`tools/jotverify.jots`（完全 `verify_ir`＋`*_at`/支配ガード/`parallel.race_write`＋Higham FP＋純 `.jots` 1-UIP CDCL SAT / AIG / QF_BV SMT 検証器）
-  - **4.8.5D**：`tools/jotc_ptx.jots`（ゼロ SDK GPU PTX 合成＋独立 `JOT-PTX-CERT/1` TCB 検証器）
-  - **4.8.5E**：`tools/jotc_arm64.jots`（ゼロリンカ AArch64 NEON 合成＋独立 `JOT-ARM64-CERT/2` TCB＋`elf-obj`/`elf-so`/`elf-exe` 出力）
+- **Phase 4.8.5（完了）**：完全純 `.jots` 自己ホストツールチェーン完結（Stage 0 極小化）— [PHASE_4_8_5_SPEC.md](PHASE_4_8_5_SPEC.md)
+  - Stage 1 核 `stage1/jotc.jots`（9 ファイル・616 / 1,608 KiB RSS・`jotc2 == jotc3` 不動点）を無劣化維持したまま、全ツール＆全ターゲットバックエンド＋独立 TCB を `jotc2` 自身でビルド可能な 100% 純 `.jots` ツール群（`tools/`・全 12 種 Win/Linux バイト完全一致）として完結
+  - **4.8.5A**：`tools/jotfmt.jots`（全 125 `.jots` ファイルで Stage 0 `jot fmt`/JSON/`.jotb` 双射/`JOTB/1` Merkle ルート完全一致・93 KB）＋ `tools/jotview.jots`（Human-View Projector＋`--explain [--json]`・179 KB）
+  - **4.8.5B**：`tools/jotbuild.jots`（`--sandbox`/`--net-loopback-only`/`--env-allow`/`--max-parallel-threads` 動的 `ExePolicy`＋`--emit-map` `JOT-MAP/1`＋`--emit-c-header`/`--emit-rs`・352 KB）
+  - **4.8.5C**：`tools/jotverify.jots`（完全 `verify_ir`＋`@type`＋`*_at`/支配ガード/`parallel.race_write`＋Higham FP＋純 `.jots` 1-UIP CDCL SAT / Strashed AIG / QF_BV SMT 検証器・全 74 ユニット＋自己検証 PASS・267 KB）
+  - **4.8.5D**：`tools/jotc_ptx.jots`（ゼロ SDK GPU PTX 合成＋独立 `JOT-PTX-CERT/1` TCB・全 9 カーネル × `sm_75..89` 36/36 PTX バイト完全一致・RTX 3070 Ti 実機動作・30,200 変異ファズ差異 0・304 KB）
+  - **4.8.5E**：`tools/jotc_arm64.jots`（ゼロリンカ AArch64 NEON 合成＋独立 `JOT-ARM64-CERT/2` TCB＋`elf-obj`/`elf-so`/`elf-exe`・全 35 ユニット・カーネル `cert_digest`/WCET/エミュレータ完全一致・86 ELF バイト一致・407 KB）
+  - Windows MSVC（`/W4 /WX`）/ Linux GCC 13.3（`-Wall -Wextra -Werror`）両環境で **警告 0・52/52 スイート・2,303 Win / 2,307 Linux `--review` 検査全通過（新規 394 Win / 396 Linux 全 PASS・0 failed）**、Stage 1 不動点＆Linux Peak RSS（`616 / 1,608 KiB`）無劣化維持
 - **Phase 4.9（構想・選択）**：革新応用実証（動的再構成バイナリ ＆ 検証済みマイクロカーネル）
   - **4.9A：検証済み動的再構成バイナリ（Software-Defined Certified Silicon / `jot::MorphEngine`）**：固定 L0 `@axiom` のもとで、実行時の負荷・行列形状・疎率・デバイス変化に応じてバックグラウンドで特化 AVX2 / GPU PTX を ~10 ms で再合成 → 独立 Minimal TCB 検証 → `RW→RX` 封印 → 0 ジッター原子ホットスワップ（不正候補のライブ注入拒否まで視覚的に対比するリアルタイム・ブラウザデモ付）
   - **4.9B：フリースタンディング `L3 @silicon` ＆ 検証済みマイクロカーネル実証（`jot-os` on QEMU x86-64）**：ベアメタル出力（Multiboot2/PVH 静的 ELF・MMIO/ポート I/O 隔離ゲート・ページテーブル・IDT/タイマー割込・WCET 保証スケジューラ・Capability IPC）により「`jot` のみで最小検証済み OS が動く」システム言語としての究極の実証を行う
