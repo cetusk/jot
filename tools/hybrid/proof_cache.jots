@@ -394,11 +394,11 @@
 @fn pc_key(P:region_mut<u8,4096>, H:region_mut<u8,4194304>, W:region_mut<u64,4194304>, E:region_mut<u8,65536>) -> void {
   proof.stack_bound(1088)
   store.scalar(W, 851, 0)
-  %r1:u64 = call.direct(pc_env, P, H, W, E, 12726, 12)
+  %r1:u64 = call.direct(pc_env, P, H, W, E, 12738, 14)
   store.scalar(W, 861, %r1)
   %c2:bool = cmp.eq(%r1, 0)
   wave.if (%c2) {
-    %r3:u64 = call.direct(pc_env, P, H, W, E, 12738, 14)
+    %r3:u64 = call.direct(pc_env, P, H, W, E, 12726, 12)
     store.scalar(W, 861, %r3)
   }
   %c5:bool = call.direct(hf_381, W)
