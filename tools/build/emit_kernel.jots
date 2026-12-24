@@ -342,8 +342,8 @@
   %note:u64 = load.scalar<u64>(Work, 6)
   %k4:u64 = const.u64(4)
   call.direct(put_8, Work, Out, %k4)
-  %k23731077289869313:u64 = const.u64(23731077289869313)
-  call.direct(put_8, Work, Out, %k23731077289869313)
+  %k23731078536582145:u64 = const.u64(23731078536582145)
+  call.direct(put_8, Work, Out, %k23731078536582145)
   %from_:u64 = load.scalar<u64>(Work, 6)
   wave.for %k = 0 to 6 step 1 unroll(1) {
     proof.terminates(steps = 6)
