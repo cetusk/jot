@@ -1,4 +1,4 @@
-// Milestone 0.1.1 through Phase 4.10B, Win64 and SysV / AVX2. Never run mutated machine code on the host.
+// Milestone 0.1.1 through Phase 4.10C, Win64 and SysV / AVX2. Never run mutated machine code on the host.
 #include "jot_realtime.hpp"
 #include "jot_cuda_runtime.hpp"
 #include "jot_aot_emit.hpp"
@@ -55,6 +55,7 @@
 #include <csignal>
 #include <fcntl.h>
 #include <sys/mman.h>
+#include <sys/prctl.h>
 #include <sys/wait.h>
 #include <sys/resource.h>
 #include <unistd.h>
@@ -20947,6 +20948,622 @@ void review_phase_4_10b(const fs::path& dir,const phase445::Review& expect) {
     phase410b::cache(q,samples);
 }
 
+// 57. Bootstrap the three proc/exec clients in a private tool directory. Only
+// explicit Stage 0 controls and the opposite end of trace replay use bin/jot.
+namespace phase410c {
+using phase485::Args;
+using phase485::data_view;
+using phase49a::field;
+using phase49a::elements;
+using phase49a::kinds;
+using phase410b::quoted_json;
+using s1::put;
+using s4::change;
+
+std::string native(const std::string& name) { return name+(s3::windows ? ".exe" : ""); }
+
+// The runner and the demo can have a compiler or verifier in flight when
+// an assertion throws. Own the entire tree, including during demo startup.
+struct Child {
+    fs::path log;
+    DWORD status=0;
+#ifdef _WIN32
+    HANDLE job=nullptr, process=nullptr;
+    ~Child() {
+        if (job) CloseHandle(job); // KILL_ON_JOB_CLOSE
+        if (process) {
+            if (!done) TerminateProcess(process,127); // also covers a failed job assignment
+            WaitForSingleObject(process,INFINITE);
+            CloseHandle(process);
+        }
+    }
+#else
+    pid_t pid=-1;
+    int subreaper=-1;
+    ~Child() {
+        if (pid>0) {
+            ::kill(-pid,SIGKILL);
+            if (!done) ::kill(pid,SIGKILL);
+            while (waitpid(-pid,nullptr,0)>0 || errno==EINTR) {}
+            if (!done) while (waitpid(pid,nullptr,0)<0 && errno==EINTR) {}
+        }
+        if (subreaper==0) prctl(PR_SET_CHILD_SUBREAPER,0);
+    }
+#endif
+    bool done=false;
+    Child()=default;
+    Child(const Child&)=delete;
+    Child& operator=(const Child&)=delete;
+
+    void start(const fs::path& dir,const fs::path& exe,Args args) {
+#ifdef _WIN32
+        // A previous process tree can still hold its redirected handle as
+        // Windows tears it down. Never truncate another child's log.
+        static std::atomic<unsigned> next{0};
+        log=dir/std::format("child-{}.log",next++);
+        std::wstring command=L"\""+exe.wstring()+L"\"";
+        for (const auto& a:args) command+=L" \""+std::wstring(a.begin(),a.end())+L"\"";
+        job=CreateJobObjectW(nullptr,nullptr);
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION info{};
+        info.BasicLimitInformation.LimitFlags=JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        check(job && SetInformationJobObject(job,JobObjectExtendedLimitInformation,&info,sizeof(info)),"4.10C child job");
+        SECURITY_ATTRIBUTES sa{sizeof(sa),nullptr,TRUE};
+        STARTUPINFOW si{};
+        si.cb=sizeof(si);
+        si.dwFlags=STARTF_USESTDHANDLES;
+        si.hStdInput=CreateFileW(L"NUL",GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE,&sa,OPEN_EXISTING,0,nullptr);
+        if (si.hStdInput==INVALID_HANDLE_VALUE) check(false,std::format("4.10C open NUL: {}",GetLastError()));
+        si.hStdOutput=si.hStdError=CreateFileW(log.c_str(),GENERIC_WRITE,FILE_SHARE_READ,&sa,CREATE_NEW,0,nullptr);
+        if (si.hStdOutput==INVALID_HANDLE_VALUE) {
+            const auto error=GetLastError();
+            CloseHandle(si.hStdInput);
+            check(false,std::format("4.10C create {}: {}",log.string(),error));
+        }
+        PROCESS_INFORMATION pi{};
+        const bool ok=CreateProcessW(exe.c_str(),command.data(),nullptr,nullptr,TRUE,CREATE_NO_WINDOW|CREATE_SUSPENDED,
+                                     nullptr,dir.c_str(),&si,&pi)!=FALSE;
+        const auto error=GetLastError();
+        CloseHandle(si.hStdInput);
+        CloseHandle(si.hStdOutput);
+        if (!ok) check(false,std::format("4.10C launch {}: {}",exe.string(),error));
+        process=pi.hProcess;
+        const bool started=AssignProcessToJobObject(job,process) && ResumeThread(pi.hThread)!=DWORD(-1);
+        CloseHandle(pi.hThread);
+        check(started,"4.10C start job "+exe.string());
+#else
+        log=dir/"child.log";
+        check(!prctl(PR_GET_CHILD_SUBREAPER,&subreaper) && !prctl(PR_SET_CHILD_SUBREAPER,1),"4.10C subreaper");
+        auto path=exe.string();
+        std::vector<char*> argv{path.data()};
+        for (auto& a:args) argv.push_back(a.data());
+        argv.push_back(nullptr);
+        put(log,"");
+        pid=fork();
+        if (!pid) {
+            const int rd=open("/dev/null",O_RDONLY), wr=open(log.c_str(),O_WRONLY);
+            if (setpgid(0,0) || rd<0 || wr<0 || dup2(rd,0)<0 || dup2(wr,1)<0 || dup2(wr,2)<0 || chdir(dir.c_str())) _exit(127);
+            close(rd);
+            close(wr);
+            execv(path.c_str(),argv.data());
+            _exit(127);
+        }
+        check(pid>0,"4.10C fork");
+#endif
+    }
+
+    bool finished() {
+        if (done) return true;
+#ifdef _WIN32
+        if (WaitForSingleObject(process,5)==WAIT_TIMEOUT) return false;
+        check(GetExitCodeProcess(process,&status)!=FALSE,"4.10C exit status");
+#else
+        int result=0;
+        const auto rc=waitpid(pid,&result,WNOHANG);
+        if (!rc || (rc<0 && errno==EINTR)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(3));
+            return false;
+        }
+        check(rc==pid,"4.10C waitpid");
+        status=WIFEXITED(result) ? DWORD(WEXITSTATUS(result)) : DWORD(128+WTERMSIG(result));
+#endif
+        return done=true;
+    }
+
+    DWORD wait(unsigned ms) {
+        const auto start_time=GetTickCount64();
+        while (!finished()) check(GetTickCount64()-start_time<ms,"4.10C child timeout");
+        return status;
+    }
+};
+
+struct Run {
+    fs::path dir;
+    phase445::Review expect;
+    void test(bool ok,const std::string& label) const { expect(ok,("4.10C "+label).c_str()); }
+
+    std::string run(const std::string& tool,Args args,DWORD want=0) const {
+        Child child;
+        const auto exe=tool=="stage0" ? phase42::root/"bin"/native("jot") : dir/native(tool);
+        child.start(dir,exe,args);
+        const auto rc=child.wait(60000);
+        auto out=file25(child.log);
+        test(rc==want,std::format("{} {} expected exit {} got {} {}",tool,args.empty()?"":args[0],want,rc,
+                                  rc==want ? "" : out.substr(0,600)));
+        return out;
+    }
+
+    void build(const std::string& file,const std::string& path,const std::string& fmt=s3::native) const {
+        Args args{file,"--format",fmt,"-o",path};
+        if (file=="tools/jotmorph.jots") args.insert(args.end(),{"--max-io-ops","0","--max-io-mb","0"});
+        const auto log=run("jotbuild",args);
+        check(log.starts_with("BUILT ") && fs::exists(dir/path),"4.10C build "+file+" "+log);
+    }
+};
+
+void bootstrap(const Run& q) {
+    for (const std::string tool:{"jotfmt","jotview","jotverify","jothybrid","jotbuild","jotc_arm64","jotc_ptx"})
+        s3::build(q.dir,"tools/"+tool+".jots",native(tool));
+    for (const std::string name:{"jotrun","jotmorph","jot"}) {
+        const auto file="tools/"+name+".jots";
+        const auto ir=q.run("jotverify",{file,"--json"});
+        const auto root=to_hex(merkle_root(s2::load(q.dir/file)));
+        q.test(ProjectionJson{ir}.valid() && field(ir,"verdict")==R"("VERIFIED")" &&
+               field(ir,"merkle_root")==quoted_json(root),"jotverify "+file);
+        for (const std::string fmt:{"pe-exe","elf-exe"}) {
+            const auto path=fmt==s3::native ? native(name) : name+".cross";
+            q.build(file,path,fmt);
+            const auto image=file25(q.dir/path);
+            check(!image.empty(),"4.10C empty or unreadable jotbuild output "+(q.dir/path).string());
+            phase410b::Artifact a{file,path,fmt,"jotc-stage1",name,root,{},{}};
+            if (fmt=="pe-exe") phase410b::stage1_evidence(a,image);
+            else {
+                // s3::elf checks the original Stage 1 .bss size. These tools
+                // have extended runtime state. Bind the RX segment and JOT note.
+                const Image25 b(data_view(image));
+                const auto x=b.u64(32), n=x+3*56, note=b.u64(n+8);
+                check(b.u32(0)==0x464c457f && b.u16(16)==3 && b.u16(18)==62 && b.u16(54)==56 &&
+                      b.u32(x)==1 && b.u32(x+4)==5 && b.u32(n)==4 && b.name(note+12)=="JOT","4.10C ELF layout");
+                const auto record=b.bytes.substr(note+16,b.u32(note+4));
+                a.code=s3::digest(b.bytes.substr(b.u64(x+8),b.u64(x+32)));
+                a.cert=s3::digest(record);
+                check(record.starts_with("JOT-AOT/1\n") && record.contains("\nsha256_text="+a.code+"\n"),
+                      "4.10C ELF provenance "+path);
+            }
+            std::printf("[4.10C] %s %s SHA-256 %s\n",name.c_str(),fmt.c_str(),s3::digest(image).c_str());
+            if (fmt!=s3::native) continue;
+            const auto j=q.run("jothybrid",{file,"--binary",path,"--json","--no-cache"});
+            q.test(phase410b::schema(j) && field(j,"verdict")==R"("VERIFIED")" && field(j,"ir_root")==quoted_json(root) &&
+                   field(j,"sha256_code")==quoted_json(a.code) && field(j,"cert_digest")==quoted_json(a.cert),
+                   "jothybrid bound to native "+name);
+        }
+    }
+}
+
+void contracts(const Run& q) {
+    q.test(kCapProc==(1u<<16) && kCapExec==(1u<<17) && kHostedCapsMask==0x31fff &&
+           kKnownCapsMask==0x3ffff && kCapOpLast==71,"capability ABI");
+    constexpr std::string_view calls[]{"proc_spawn(V, 1, B, 0, B, 0)","proc_io(1, 1, B, 8, 0)",
+        "proc_wait(1, 0, M)","proc_kill(1)","proc_close(1)","exec_load(V, 64, B, 64)",
+        "exec_call(1, M, 512)","exec_free(1)"};
+    for (uint32_t i=0;i<std::size(calls);++i) {
+        const std::string grant=i<5 ? "proc" : "exec", name(calls[i].substr(0,calls[i].find('(')));
+        q.test(cap_op_name(64+i)==name && required_cap_bit(64+i)==(i<5 ? kCapProc : kCapExec) &&
+               cap_op_is_hosted(64+i) && !cap_op_is_hal(64+i),name+" opcode");
+        const auto src=phase44::unit(grant,std::format("%r:u64 = cap.{}\n  wave.return(%r)",calls[i]),{},i==6 ? 64 : 2);
+        const auto ir=parse(src);
+        const auto obj=require(compile_unit(ir));
+        const auto cert=certify_unit(ir,obj.code);
+        const auto model=hv::prepare(ir,obj.code,cert);
+        check(cert.verified && model->ok && hv::tier2_smt(*model).pass,"4.10C SAT control "+name);
+        // Keep the gate live with the other high grant. An empty mask takes
+        // the pure-unit path and never reaches Tier 2's gate-site proof.
+        const auto denied=parse(change(src,"grant("+grant+")",i<5 ? "grant(exec)" : "grant(proc)"));
+        q.test(s2::diagnostic(denied,"ir.cap_ungranted"),name+" IR grant");
+        model->M.cert_granted=model->M.ir_caps=verify_ir(denied).contract.granted_caps;
+        q.test(reports(hv::tier2_smt(*model),"tier2.p24_cap_mask"),name+" SAT grant");
+        q.test(s2::diagnostic(parse(change(src,"  ensures","  req proof.zero_alloc()\n  ensures")),"rt.forbidden_cap"),
+               name+" zero allocation");
+        q.test(s2::diagnostic(parse(change(src,"  ensures","  req proof.wcet_cycles(1000000)\n  ensures")),"wcet.blocking_cap"),
+               name+" WCET");
+    }
+    for (const std::string grant:{"proc","exec"}) {
+        const auto reject=[&](std::string grants,std::string fmt,bool sandbox) {
+            const auto op=grant=="proc" ? "proc_close" : "exec_free";
+            put(q.dir/"policy.jots",s1::program(grants,std::format("%r:u64 = cap.{}(1)\n  wave.return(%r)",op)));
+            Args args{"policy.jots","--format",fmt,"-o","denied"};
+            if (sandbox) args.insert(args.end(),{"--sandbox","."});
+            auto stage0=args;
+            stage0.insert(stage0.begin(),"build");
+            stage0.emplace_back("--no-cache");
+            const auto res=q.run("stage0",stage0,2);
+            q.test(res.contains(sandbox ? "aot.exe_policy" : "aot.hosted_caps") && !fs::exists(q.dir/"denied"),
+                   grants+" Stage 0 "+fmt+" "+res);
+            const auto out=q.run("jotbuild",args,5);
+            q.test(out.contains(sandbox ? "aot.exe_policy" : "aot.hosted_caps") && !fs::exists(q.dir/"denied"),grants+" jotbuild "+fmt+" "+out);
+        };
+        reject(grant+", serial, irq, mmio","elf-kernel",false);
+        for (const auto* fmt:{"pe-exe","elf-exe"}) reject(grant,fmt,true);
+    }
+}
+
+void probe(const Run& q,const std::string& name,const std::string& src) {
+    put(q.dir/(name+".jots"),src);
+    q.build(name+".jots",native(name));
+}
+
+void processes(const Run& q) {
+    // The child must see EOF before it echoes back the payload. Give stderr
+    // different contents, then block a second copy on stdin for the kill test.
+    phase44::Probe echo;
+    echo.eq("cap.stdio_read(B, 8)","8");
+    echo.eq("cap.stdio_read(V, 1)","0");
+    echo.eq("cap.stdio_write(B, 8)","8");
+    echo.eq("cap.stderr_write(V, 3)","3");
+    probe(q,"echo57",phase44::unit("stdio",echo.body()));
+    const auto exe="./"+native("echo57");
+    const auto spawn=std::format("cap.proc_spawn(Child, {}, B, 0, B, 0)",exe.size());
+    phase44::Probe p;
+    p.add("%h:u64 = "+spawn);
+    p.eq("cap.proc_io(%h, 0, V, 8, 5000)","8");
+    p.eq("cap.proc_io(%h, 3, B, 0, 0)","0");
+    p.add("%poll:u64 = cap.proc_io(%h, 4, B, 0, 5000)");
+    p.eq("bit.and(%poll, 1)","1");
+    p.eq("cap.proc_io(%h, 1, M, 8, 5000)","8");
+    p.add("%as:u64 = const.u64(4702111234474983745)");
+    p.eq("load.scalar<u64>(M, 0)","%as");
+    p.eq("cap.proc_io(%h, 2, M, 3, 5000)","3");
+    p.eq("cap.proc_wait(%h, 5000, M)","0");
+    p.eq("load.scalar<u64>(M, 0)","1");
+    p.eq("load.scalar<u64>(M, 1)","0");
+    for (const auto* stream:{"1","2"}) {
+        p.eq(std::format("cap.proc_io(%h, {}, B, 8, 5000)",stream),"0");
+        p.eq("cap.last_error()","0");
+    }
+    p.eq("cap.proc_close(%h)","0");
+    p.add("%again:u64 = "+spawn);
+    p.eq("cap.proc_wait(%again, 0, M)","%none");
+    p.eq("load.scalar<u64>(M, 0)","0");
+    p.eq("cap.proc_kill(%h)","%none");
+    p.eq("cap.proc_kill(%again)","0");
+    p.eq("cap.proc_wait(%again, 5000, M)","0");
+    p.eq("load.scalar<u64>(M, 0)","1");
+    p.eq("load.scalar<u64>(M, 1)","137");
+    p.eq("cap.proc_close(%again)","0");
+    probe(q,"proc57",phase44::unit("proc",p.body(),"@const bytes Child = utf8(\""+exe+"\")\n"));
+    q.run("proc57",{});
+}
+
+std::string expected(std::string_view text,std::string_view record) {
+    const auto a=sha256(text),b=sha256(record);
+    return std::string(reinterpret_cast<const char*>(a.data()),a.size())+
+           std::string(reinterpret_cast<const char*>(b.data()),b.size());
+}
+
+// A standalone program provisions mutable storage only. Supply a genuinely
+// read-only caller region through the supervised gate and vary just its rights.
+void permissions(const Run& q,const std::string& image,const std::string& want) {
+    CapPolicy policy;
+    CapContext c;
+    abi::KernelCtx ctx{};
+    c.ctx=&ctx;
+    c.policy=&policy;
+    alignas(64) uint64_t frame[64]{};
+    alignas(64) float input[8]{1,2,3,4,5,6,7,8}, output[8]{};
+    c.region_count=5;
+    c.regions[0]={uintptr_t(input),sizeof(input),false};
+    c.regions[1]={uintptr_t(output),sizeof(output),false};
+    c.regions[2]={uintptr_t(frame),sizeof(frame),true};
+    c.regions[3]={uintptr_t(image.data()),image.size(),false};
+    c.regions[4]={uintptr_t(want.data()),want.size(),false};
+    const auto h=cap_detail::dispatch_hi(c,kOpExecLoad,{uintptr_t(image.data()),image.size(),uintptr_t(want.data()),want.size()});
+    check(h!=kCapFailure,"4.10C supervised DLL control "+c.telemetry.last_error);
+    frame[2]=4;
+    frame[5]=8;
+    frame[8]=1; frame[11]=sizeof(input);
+    frame[12]=2; frame[13]=1; frame[15]=sizeof(output);
+    frame[16]=5;
+    const auto call=[&] { return cap_detail::dispatch_hi(c,kOpExecCall,{h,uintptr_t(frame),sizeof(frame)}); };
+    q.test(call()==kCapFailure && c.telemetry.last_error=="cap.buffer_bounds" && output[0]==0,"read-only destination");
+    c.regions[1].writable=true;
+    q.test(call()==0 && frame[0]==8 && !std::memcmp(output,input,sizeof(input)),"writable destination control");
+    q.test(cap_detail::dispatch_hi(c,kOpExecFree,{h})==0,"supervised unload");
+}
+
+std::string exec_source(const phase44::Probe& p,bool load_only=false) {
+    const auto src=phase44::unit(load_only ? "fs_read, exec" : "stdio, fs_read, alloc, exec",p.body(),
+        "@const bytes Image = utf8(\"code\")\n@const bytes Want = utf8(\"want\")\n@const bytes Data = utf8(\"data\")\n",64);
+    return change(src,"V:region_mut<u8,64>","V:region_mut<u8,196608>");
+}
+
+void sealed(const Run& q,bool wave) {
+    const std::string name=wave ? "wave57" : "filter57";
+    const auto file=phase49a::path(wave ? "wave2d_avx2_u2" : "filter_avx2_lut");
+    const auto dll=name+".dll";
+    q.build(file,dll,"dll");
+    const auto image=file25(q.dir/dll);
+    const auto layout=s4::layout(Image25(data_view(image)),"jot_"+fs::path(file).stem().string(),true);
+    const auto want=expected(layout.text,layout.record);
+    const auto j=q.run("jothybrid",{file,"--binary",dll,"--json","--no-cache"});
+    check(phase410b::schema(j) && field(j,"verdict")==R"("VERIFIED")" &&
+          field(j,"sha256_code")==quoted_json(s3::digest(layout.text)) &&
+          field(j,"cert_digest")==quoted_json(s3::digest(layout.record)),"4.10C independent Expect64 "+file);
+    const auto size=std::to_string(image.size());
+    phase44::Probe p;
+    p.eq("cap.fs_read(Image, 4, V, "+size+")",size);
+    p.eq("cap.fs_read(Want, 4, B, 64)","64");
+    const auto load="cap.exec_load(V, "+size+", B, 64)";
+    if (!wave) {
+        permissions(q,image,want);
+        auto negative=p;
+        negative.eq(load,"%none");
+        probe(q,"refuse57",exec_source(negative,true));
+        const auto reject=[&](const std::string& bytes,const std::string& digest,const std::string& label) {
+            put(q.dir/"code",bytes);
+            put(q.dir/"want",digest);
+            q.test(q.run("refuse57",{}).empty(),"refuse "+label);
+        };
+        auto changed=want;
+        changed[32]^=1;
+        reject(image,changed,"Expect64 certificate");
+        changed=want;
+        changed[0]^=1;
+        reject(image,changed,"Expect64 code");
+        const auto text=size_t(layout.text.data()-image.data()), record=size_t(layout.record.data()-image.data());
+        changed=image;
+        changed[text+64]^=1;
+        reject(changed,want,"modified .text");
+        changed=image;
+        changed[record]='?';
+        reject(changed,want,"missing JOT-AOT/1");
+        // Bind matching digests even for this negative load. The gate must be
+        // rejected independently of hashing. No mutated code is ever called.
+        changed=image;
+        std::memcpy(changed.data()+text+64,kCapGateStubBytes,sizeof(kCapGateStubBytes));
+        std::memset(changed.data()+text+64+kCapGateSlotOffset,0,8);
+        const auto body=std::string_view(changed).substr(text,layout.text.size());
+        const auto pos=layout.record.find("sha256_text=");
+        check(pos!=layout.record.npos,"4.10C provenance field");
+        const auto hash=s3::digest(body);
+        std::memcpy(changed.data()+record+pos+12,hash.data(),64);
+        reject(changed,expected(body,std::string_view(changed).substr(record,layout.record.size())),"__jot_cap_gate");
+    }
+    put(q.dir/"code",image);
+    put(q.dir/"want",want);
+    p.eq("cap.exec_load(V, "+size+", B, 63)","%none");
+    p.add("%h:u64 = "+load);
+    p.add("%arena:u64 = cap.arena_create(196608, 196608)");
+    p.eq("cap.fs_read(Data, 4, V, 196608)","196608");
+    p.eq("cap.arena_write(%arena, 0, V, 196608)","196608");
+    const auto store=[&](unsigned index,const std::string& value) {
+        p.add(std::format("store.scalar(M, {}, {})",index,value));
+    };
+    const auto scalar=[&](unsigned i,unsigned value,bool fp=false) {
+        store(4+4*i,fp ? "5" : "0");
+        store(5+4*i,std::to_string(value));
+    };
+    const auto slice=[&](unsigned i,unsigned offset,bool write) {
+        store(4+4*i,write ? "4" : "3");
+        store(5+4*i,"%arena");
+        store(6+4*i,std::to_string(offset));
+        store(7+4*i,wave ? "65536" : "64");
+    };
+    std::vector<float> data(3*16384,-17.0f);
+    const auto bytes=[&] { return std::string_view(reinterpret_cast<const char*>(data.data()),data.size()*sizeof(float)); };
+    const std::string call="cap.exec_call(%h, M, 512)";
+    if (wave) {
+        store(2,"8");
+        scalar(0,128); scalar(1,128);
+        slice(2,0,false); slice(3,65536,false); slice(4,131072,true);
+        scalar(5,std::bit_cast<uint32_t>(1.5f),true);
+        scalar(6,std::bit_cast<uint32_t>(0.125f),true);
+        scalar(7,std::bit_cast<uint32_t>(0.75f),true);
+        for (size_t i=0;i<32768;++i) data[i]=float(int(i%113)-52);
+        put(q.dir/"data",bytes());
+        for (size_t y=1;y<127;++y) for (size_t x=1;x<127;++x) {
+            const auto i=y*128+x;
+            const auto sum=(data[i-1]+data[i+1])+(data[i-128]+data[i+128]);
+            data[32768+i]=std::fma(0.125f,sum,1.5f*data[i]-0.75f*data[16384+i]);
+        }
+        p.eq(call,"0");
+    } else {
+        store(2,"4");
+        scalar(0,16); slice(1,0,false); slice(2,131072,true);
+        scalar(3,std::bit_cast<uint32_t>(3.5f),true);
+        for (size_t i=0;i<16;++i) data[i]=float((i*5)%16);
+        put(q.dir/"data",bytes());
+        const auto end=std::copy_if(data.begin(),data.begin()+16,data.begin()+32768,[](float f){return f>3.5f;});
+        p.eq(call,"0");
+        p.eq("load.scalar<u64>(M, 0)",std::to_string(end-(data.begin()+32768)));
+        // Claim one byte too many at the end of the arena. For the alias
+        // case both descriptors are writable and individually in bounds.
+        store(14,"196544"); store(15,"65");
+        p.eq(call,"%none");
+        store(8,"4"); store(14,"0"); store(15,"64");
+        p.eq(call,"%none");
+        store(8,"3"); store(14,"131072");
+    }
+    p.eq("cap.exec_free(%h)","0");
+    p.eq(call,"%none");
+    p.eq("cap.exec_free(%h)","%none");
+    p.eq("cap.arena_read(%arena, 131072, V, 65536)","65536");
+    p.eq("cap.stdio_write(V, 65536)","65536");
+    p.eq("cap.arena_free(%arena)","0");
+    probe(q,name,exec_source(p));
+    const auto result=q.run(name,{});
+    const auto output=bytes().substr(131072);
+    // Only the selected prefix of the compacted filter output is specified.
+    q.test(result.size()==65536 && std::string_view(result).substr(0,wave ? 65536 : 48)==output.substr(0,wave ? 65536 : 48),
+           name+" bit-exact arena result");
+}
+
+constexpr auto dot="examples/dot_f64.jots";
+constexpr auto report="examples/cap_stdio_clock_report.jots";
+const Args hash_args{"examples/cli_file_hash.jots","--allow","stdio,fs_read,args","--sandbox","box","--arg","input"};
+bool hash_result(const std::string& j) {
+    // FNV-1a 64 known answer for the three bytes "abc".
+    return ProjectionJson{j}.valid() && field(j,"path")==R"("standalone")" && field(j,"program_exit_code")=="0" &&
+           field(j,"stdout_bytes")=="17" && field(j,"stdout_hex")==R"("65 37 31 66 61 32 31 39 30 35 34 31 35 37 34 62 0a")";
+}
+
+void runs(const Run& q) {
+    fs::create_directory(q.dir/"box");
+    put(q.dir/"box/input","abc");
+    const auto d=q.run("jotrun",{dot,"--set","N=64","--json"});
+    q.test(ProjectionJson{d}.valid() && field(d,"path")==R"("native")" && field(d,"result")==R"("23416")" &&
+           field(d,"arguments")==R"("N=64, A[64], B[64]")","sealed native dot_f64");
+    auto cli=hash_args;
+    cli.emplace_back("--json");
+    q.test(hash_result(q.run("jotrun",cli)),"standalone sandbox FNV-1a");
+    const Args clock_args{report,"--allow","stdio,clock"};
+    const auto clock=q.run("jotrun",{report,"--allow","stdio,clock","--json"});
+    q.test(ProjectionJson{clock}.valid() && field(clock,"path")==R"("supervised")" && field(clock,"io_ops")=="3" &&
+           field(clock,"stdout_hex")==R"("00 00 00 00 00 0c 10 41 4a 4f 54 43 4c 4b 32 34")","supervised clock report");
+    q.test(q.run("jotrun",{report,"--allow","none"},5).contains("cap.policy_denied"),"policy refusal");
+    q.test(q.run("jotrun",{phase49b::kernel},2).contains("freestanding"),"kernel refusal");
+    const auto deadline=q.run("jotrun",{report,"--allow","stdio,clock","--set","N=1000000","--timeout-ms","1","--json"},7);
+    const auto wd=field(deadline,"watchdog");
+    q.test(field(wd,"tripped")=="true" && field(wd,"reason")==R"("deadline_exceeded")","watchdog long loop");
+
+    for (const auto& args:{clock_args,hash_args}) {
+        const auto file=args.front();
+        auto stage0=args, pure=args;
+        stage0.insert(stage0.begin(),"run");
+        stage0.insert(stage0.end(),{"--record","s0.jotlog","--no-cache"});
+        pure.insert(pure.end(),{"--record","p1.jotlog"});
+        q.test(q.run("stage0",stage0).contains("3 capability call(s)"),"Stage 0 record "+file);
+        q.test(q.run("jotrun",pure).contains("3 capability call(s)"),"pure record "+file);
+        // Replay with no input file: all reads must come from the trace.
+        if (args==hash_args) fs::remove(q.dir/"box/input");
+        const auto p=q.run("jotrun",{"--replay","s0.jotlog","--json"});
+        const auto s=q.run("stage0",{"run","--replay","p1.jotlog","--no-cache"});
+        q.test(ProjectionJson{p}.valid() && field(field(p,"trace"),"verdict")==R"("BIT-IDENTICAL")" &&
+               field(field(p,"trace"),"calls")=="3","Stage 0 to pure "+file);
+        q.test(s.contains("3 of 3") && s.contains("BIT-IDENTICAL"),"pure to Stage 0 "+file);
+        flip_file_byte(q.dir/"s0.jotlog");
+        q.test(q.run("jotrun",{"--replay","s0.jotlog"},8).contains("checksum mismatch"),"trace mutation "+file);
+    }
+    put(q.dir/"box/input","abc");
+}
+
+void bench(const Run& q,const std::string& j) {
+    const auto rt=field(j,"realtime_wave2d");
+    q.test(ProjectionJson{j}.valid() && field(j,"schema")==R"("jot.morph.bench/1")" &&
+           field(j,"ok")=="true" && field(j,"bit_exact")=="true" && field(j,"dropped_frames")=="0",
+           "bench parity and frame deadlines "+j.substr(0,160));
+    for (const std::string name:{"stream_filter","cache_triad"}) {
+        const auto points=elements(field(field(j,name),"points"));
+        q.test(points.size()==(name=="stream_filter" ? 3u : 4u) && std::ranges::all_of(points,[](auto pt) {
+            return field(pt,"bit_exact")=="true" && field(pt,"output_sha256").size()==66;
+        }),name+" bit-exact points");
+    }
+    q.test(field(rt,"bit_exact")=="true" && field(rt,"parity_failures")=="0" && field(rt,"dropped_frames")=="0" &&
+           field(rt,"field_sha256").size()==66,"wave2d bit-exact frames");
+    const auto attempts=elements(field(j,"sabotage"));
+    q.test(field(j,"sabotage_total")=="5" && field(j,"sabotage_rejected")=="5" && attempts.size()==5,"bench 5/5");
+    for (size_t i=0;i<std::size(kinds);++i)
+        q.test(std::ranges::any_of(attempts,[&](auto a){return phase49a::rejection(a,i);}),std::string("bench ")+kinds[i]);
+}
+
+void demo(const Run& q) {
+    Child child;
+    child.start(q.dir,q.dir/native("jotmorph"),{"--demo","--port","0"});
+    constexpr std::string_view prefix="JOT MORPH DEMO LISTENING http://127.0.0.1:";
+    std::string line;
+    const auto start=GetTickCount64();
+    do {
+        line=file25(child.log);
+        if (line.contains('\n')) break;
+    } while (!child.finished() && GetTickCount64()-start<15000);
+    check(line.starts_with(prefix),"4.10C listening banner "+line);
+    uint16_t port=0;
+    const auto [ptr,ec]=std::from_chars(line.data()+prefix.size(),line.data()+line.size(),port);
+    check(ec==std::errc{} && port && ptr!=line.data()+line.size() && *ptr=='/',"4.10C ephemeral port");
+    const auto host=std::format("127.0.0.1:{}",port);
+    const auto api=[&](std::string route,std::string body="",bool bad_host=false) {
+        const auto headers=std::format("Host: {}\r\nOrigin: http://{}\r\nContent-Type: application/json\r\n",
+                                       bad_host ? "example.com" : host,host);
+        const bool html=route=="GET /";
+        const auto raw=phase44::request(port,route,body,headers,html ? "text/html" : "application/json",1u<<20);
+        const auto data=raw.substr(raw.find("\r\n\r\n")+4);
+        q.test(raw.starts_with(bad_host ? "HTTP/1.1 403 " : "HTTP/1.1 200 OK\r\n") &&
+               (html || ProjectionJson{data}.valid()),route+" "+body+" "+raw.substr(0,48));
+        return data;
+    };
+    std::string page;
+    for (const auto part:kMorphDashboard) page+=part;
+    q.test(api("GET /")==page,"byte-identical dashboard");
+    const auto initial=api("GET /api/state");
+    q.test(field(initial,"schema")==R"("jot.morph.state/1")","initial state");
+    const auto grid=api("GET /api/wave");
+    q.test(field(grid,"schema")==R"("jot.morph.wave/1")" && elements(field(grid,"values")).size()==16384,"wave grid");
+    api("GET /api/state","",true);
+    const auto regime=api("POST /api/regime",R"({"workload":"wave2d","variant":"wave2d_avx2","auto_morph":false})");
+    const auto gen=field(regime,"active_generation");
+    q.test(!gen.empty() && field(regime,"active_variant")==R"("morph_wave2d_avx2")" && field(regime,"auto_morph")=="false",
+           "manual wave regime "+regime.substr(0,300));
+    for (size_t i=0;i<std::size(kinds);++i) {
+        const auto r=api("POST /api/sabotage",std::format(R"({{"kind":"{}"}})",kinds[i]));
+        q.test(field(r,"rejected")=="true" && field(r,"active_generation_unchanged")=="true" &&
+               field(r,"active_generation")==gen && field(r,"dropped_frames_during_attack")=="0" &&
+               phase49a::rejection(field(r,"attempt"),i),std::string(kinds[i])+" "+r.substr(0,500));
+    }
+    const auto state=api("GET /api/state");
+    q.test(field(field(state,"active_slot"),"generation")==gen && field(state,"dropped_frames")=="0" &&
+           field(state,"sabotage_rejected")=="5" && field(state,"sabotage_attempts")=="5" &&
+           field(state,"parity")==R"("BIT-EXACT")","live generation and frames "+state.substr(0,600));
+    const auto bye=api("POST /api/shutdown","{}");
+    q.test(field(bye,"shutting_down")=="true" && child.wait(5000)==0 &&
+           file25(child.log).contains("JOT MORPH DEMO STOPPED"),"clean demo shutdown");
+}
+
+void driver(const Run& q) {
+    const auto run=[&](Args args,DWORD rc=0) { return q.run("jot",std::move(args),rc); };
+    q.test(run({"help"}).contains("usage: jot") && run({"version"}).contains("pure .jots"),"driver help and version");
+    q.test(run({"unknown"},1).contains("unknown command"),"driver unknown command");
+    q.test(run({"fmt",dot}).contains("@unit dot_f64"),"driver fmt");
+    q.test(run({"view","kernels/rt_pid_control_f32.jots","--explain"}).contains("Proof justification"),"driver explain");
+    const auto verified=run({"verify",dot,"--no-cache"});
+    q.test(verified.contains("VERIFIED dot_f64") && verified.contains("tier3") && verified.contains("sha256_code="),"driver verify");
+    q.test(run({"hybrid","--self-test"}).contains("self-test PASS"),"driver hybrid");
+    run({"build",phase49b::kernel,"--format","elf-kernel","-o","os.elf"});
+    q.test(s3::digest(file25(q.dir/"os.elf"))=="66851ff99d039a0f83382496516afc112d7ceff23def3fb6b975742837b00a7a",
+           "driver jot_os_pure.elf SHA-256");
+    run({"build",dot,"--arch","arm64","--format","elf-obj","-o","dot.o"});
+    const auto arm=file25(q.dir/"dot.o");
+    q.test(arm.starts_with("\x7f""ELF") && Image25(data_view(arm)).u16(16)==1 &&
+           Image25(data_view(arm)).u16(18)==183,"driver AArch64 ELF object");
+    run({"build","kernels/gpu_gemm_f32.jots","--arch","ptx","-o","gemm.ptx"});
+    const auto ptx=file25(q.dir/"gemm.ptx");
+    q.test(ptx.contains("JOT-PTX-CERT/1 VERIFIED") && ptx.contains(".entry jot_gpu_gemm_f32"),"driver PTX");
+    auto args=hash_args;
+    args.insert(args.begin(),"run");
+    args.emplace_back("--json");
+    q.test(hash_result(run(args)),"driver sandbox FNV-1a");
+    bench(q,run({"morph","--bench","--json"}));
+}
+} // namespace phase410c
+
+void review_phase_4_10c(const fs::path& dir,const phase445::Review& expect) {
+    const phase410c::Run q{dir/"qa410c",expect};
+    fs::create_directory(q.dir);
+    for (const auto* sub:{"tools","lib","examples","kernels"})
+        fs::copy(phase42::root/sub,q.dir/sub,fs::copy_options::recursive);
+    fs::copy_file(dir/s3::compiler,q.dir/s3::compiler);
+    const auto state=(q.dir/"state").string();
+    fs::create_directory(state);
+    const phase44::Environment local("LOCALAPPDATA",s3::windows ? state.c_str() : nullptr),
+        xdg("XDG_STATE_HOME",state.c_str()),home("HOME",state.c_str()),tools("JOT_TOOLS_DIR",q.dir.string().c_str());
+    phase410c::bootstrap(q);
+    phase410c::contracts(q);
+    phase410c::processes(q);
+    phase410c::sealed(q,false);
+    phase410c::sealed(q,true);
+    phase410c::runs(q);
+    phase410c::bench(q,q.run("jotmorph",{"--bench","--json"}));
+    phase410c::demo(q);
+    phase410c::driver(q);
+}
+
 bool review_checks(const Example& dot, const Example& filter, std::span<const Example> lowerings, const WaveSuite& w,
                    const GemmFixture& gemm, const SiliconPhysicsProfile& profile, const AotFixture& nt, const Phase21& phase21,
                    const Phase22& phase22, const StdlibKernels& phase23, const Phase24& phase24, const s1::Examples& standalone,
@@ -21188,6 +21805,10 @@ bool review_checks(const Example& dot, const Example& filter, std::span<const Ex
     review_phase_4_10b(bootstrap_dir,expect);
     const unsigned failed_410b = failures - failed_before_410b;
     std::printf("[review] Phase 4.10B: %u passed, %u failed\n", checks - before_410b - failed_410b, failed_410b);
+    const unsigned before_410c = checks, failed_before_410c = failures;
+    review_phase_4_10c(bootstrap_dir,expect);
+    const unsigned failed_410c = failures - failed_before_410c;
+    std::printf("[review] Phase 4.10C: %u passed, %u failed\n", checks - before_410c - failed_410c, failed_410c);
     std::printf("[review] total: %u passed, %u failed\n", checks - failures, failures);
     return failures == 0;
 }
@@ -21205,7 +21826,7 @@ void prepare_selected(const fs::path& dir, unsigned suite) {
     fs::copy(root/"stage1",dir/"stage1",fs::copy_options::recursive);
     const std::string first = s3::windows ? "jotc1.exe" : "jotc1";
     const auto [rc,log] = phase43::cli(dir,"build stage1/jotc.jots --format "+std::string(s3::native)+" -o "+first+
-                                           (suite==56 ? " --no-cache" : ""));
+                                           (suite>=56 ? " --no-cache" : ""));
     check(!rc,log);
     s3::build(dir,s3::source,s3::compiler,s3::native,first);
     if (suite<=43 || suite==45 || suite==47) s3::build(dir,s3::source,s4::third);
@@ -21253,10 +21874,10 @@ int main(int argc, char** argv) {
     if (argc == 3 && std::string_view(argv[1]) == "--suite") {
         const std::string_view n(argv[2]);
         const auto [end, ec] = std::from_chars(n.data(), n.data() + n.size(), selected);
-        if (ec != std::errc{} || end != n.data() + n.size() || selected > 56) selected = 0;
+        if (ec != std::errc{} || end != n.data() + n.size() || selected > 57) selected = 0;
     }
     if (argc != 1 && !review && !selected) {
-        std::fputs("usage: jot_tests [--review | --suite N (1..56)]\n", stderr);
+        std::fputs("usage: jot_tests [--review | --suite N (1..57)]\n", stderr);
         return 2;
     }
     const MxcsrGuard restore;
@@ -21300,7 +21921,7 @@ int main(int argc, char** argv) {
         const auto suite = [&](unsigned n, const char* name, auto test) {
             if (selected && selected != n) return;
             test();
-            std::printf("[%u/56] PASS  %s\n", n, name);
+            std::printf("[%u/57] PASS  %s\n", n, name);
         };
         suite(1, "IR codec, Merkle roots, SHA-256 and 4096 guarded decoder inputs", [&] {
             test_codec(dot);
@@ -21527,6 +22148,19 @@ int main(int argc, char** argv) {
             });
             std::printf("[4.10B] %u passed, %u failed\n",checks-failures,failures);
             check(!failures,"Phase 4.10B hybrid verifier audit");
+        });
+        suite(57, "Phase 4.10C proc, sealed exec, pure run, morph and unified driver", [&] {
+            if (review) return; // review_checks counts each assertion separately.
+            unsigned failures=0, checks=0;
+            review_phase_4_10c(bootstrap.path,[&](bool ok,const char* label) {
+                ++checks;
+                if (!ok) {
+                    ++failures;
+                    std::printf("[4.10C] FAIL  %s\n",label);
+                }
+            });
+            std::printf("[4.10C] %u passed, %u failed\n",checks-failures,failures);
+            check(!failures,"Phase 4.10C toolchain audit");
         });
         if (review && !review_checks(dot, filter, filters, wave(), gemm(), profile(), nt(), p(), q(), lib(), caps(), standalone(), table(), bench(), bootstrap.path)) return 1;
         return 0;
