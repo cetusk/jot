@@ -169,7 +169,7 @@ C++23 製 Stage 0 処理系から脱却し、**`jot` 自身で書かれた独立
     - `tools/common/jotir.jots`, `tools/jotfmt`, `tools/jotview`, `tools/jotverify`, `tools/jotbuild`（＋`tools/build/emit_kernel.jots`）へ `serial`/`irq`/`mmio`（ops `55..63`）・`@import "kernels/..."`・ゼロリンカ ELF64 ベアメタル出力（PVH/Multiboot2/W^X 4 KiB ページング＋ガードページ/IDT/100 Hz PIT/COM1/Ring-0 AVX2/封印 `__jot_hal_dispatch`/`.note.jot.cert` `0x4A4F5401`/`.jotmap`）を完全移植
     - `jotc2` ビルドの全 4 ツール（`jotfmt`, `jotview`, `jotverify`, `jotbuild`）および純 `.jots` 生成の `jot_os_pure.elf`（SHA-256 `66851ff9…0a7a`）が Win/Linux 間でバイト完全一致し、実 QEMU 11.2 x86-64 上で 2 回連続起動（全 7 項目通過・Stage 0 と同一ダイジェスト `2166bcecb1a390e9`, `EXIT=1`）＋ W^X `.text` 書込 `#PF` 捕捉（`vec=14, rip==cr2`, `EXIT=199`）を完全実証
     - Windows MSVC（`/W4 /WX`）/ Linux GCC 13.3（`-Wall -Wextra -Werror`）両環境で **警告 0・55/55 スイート・2,674 Win / 2,671 Linux `--review` 検査全通過（Phase 4.10A 新規 122/122 全 PASS・0 failed）**、`stage1/` 無変更・不動点維持・Linux Peak RSS（`612 / 1,608 KiB`）無劣化維持
-  - **4.10B（予定）：形式検証スタックの 100% 脱 C++ 化**：`JOT-HYBRID/8` 機械語ハイブリッド検証器（Tier 1/2/3 エミュレータ・SMT・ループ証明）＋ Merkle 証明キャッシュの純 `.jots` 化
+  - **4.10B（進行中）：形式検証スタックの 100% 脱 C++ 化** — [PHASE_4_10B_SPEC.md](PHASE_4_10B_SPEC.md)：独立純 `.jots` ツール `tools/jothybrid.jots`（＋`tools/hybrid/*.jots`）として、PE/ELF/生コード抽出器・独立 x86-64 デコーダ＆TCB・Tier 1（IR 参照インタプリタ＋具体 x86-64 エミュレータ＋`CapHost` 1..63 差分検証）・Tier 2（`sat_smt.jots` 駆動の機械語レベル QF_BV SMT）・Tier 3（機械語 CFG/可約性/ループランク/ゼロトリップ/エピローグ）・HMAC-SHA256 認証付き Merkle 証明キャッシュを完全実装し、Stage 0 / Stage 1 両成果物（`jot_os_pure.elf` 含む）をゼロ C++ で検証する
   - **4.10C（予定）：実行・動的再構成・統合 CLI の 100% 脱 C++ 化**：封印 `RW→RX` 実行ゲート、`jot run`（サンドボックス・記録再生・Watchdog）、`jot morph`（ライブ換装＋ブラウザデモ）、統合 `jot` CLI ドライバの純 `.jots` 化
   - **4.10D（予定）：テスト自走化 ＆ Stage 0 C++ の極小ジェネシス化**：コアテストの純 `.jots` 化と Stage 0 C++ の極小ブートストラップ種への縮小・隔離
 
