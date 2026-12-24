@@ -1,4 +1,4 @@
-// Milestone 0.1.1 through Phase 4.9B, Win64 and SysV / AVX2. Never run mutated machine code on the host.
+// Milestone 0.1.1 through Phase 4.10B, Win64 and SysV / AVX2. Never run mutated machine code on the host.
 #include "jot_realtime.hpp"
 #include "jot_cuda_runtime.hpp"
 #include "jot_aot_emit.hpp"
@@ -20630,6 +20630,323 @@ void review_phase_4_10a(const fs::path& dir,const phase445::Review& expect) {
     phase410a::image_and_boot(q);
 }
 
+// 56. Use the bootstrapped toolchain and compare the independent verifier's
+// evidence against the resolved IR and the bytes emitted by each producer.
+namespace phase410b {
+using phase485::Args;
+using phase485::Run;
+using phase485::data_view;
+using phase49a::field;
+using s1::put;
+using s3::digest;
+constexpr auto dot="examples/dot_f32.jots";
+constexpr auto wide="examples/dot_f64.jots";
+constexpr auto triad="kernels/triad_nt_f32.jots";
+
+bool hex_digest(std::string_view value) {
+    return value.size()==64 && value.find_first_not_of("0123456789abcdef")==value.npos;
+}
+
+void bootstrap(const Run& q) {
+    const std::string file="tools/jothybrid.jots";
+    const auto root=to_hex(merkle_root(s2::load(q.dir/file)));
+    const auto [rc,line]=s1::child(q.dir/s3::compiler,{file,"--verify","--diag"});
+    const auto at=line.find(" cert=");
+    q.expect(!rc && line.starts_with("VERIFIED jothybrid (") && at!=line.npos &&
+             hex_digest(line.substr(at+6,64)) && line.substr(at+70)==" ir_root="+root+"\n",
+             ("4.10B JOT-S1-CERT/1 and Stage 0 Merkle root "+line).c_str());
+    for (const std::string fmt : {"pe-exe","elf-exe"}) {
+        const auto image=s3::build(q.dir,file,fmt==s3::native ? "jothybrid.exe" : "jothybrid.cross",fmt);
+        const Image25 b(data_view(image));
+        q.expect(fmt=="pe-exe" ? b.u16(0)==0x5a4d && b.u32(b.u32(60))==0x4550 && b.u16(b.u32(60)+4)==0x8664 :
+                 b.u32(0)==0x464c457f && b.u16(16)==3 && b.u16(18)==62,("4.10B x86-64 "+fmt).c_str());
+        std::printf("[4.10B] jothybrid %s SHA-256 %s\n",fmt.c_str(),digest(image).c_str());
+    }
+    const auto [status,msg]=q.run("jothybrid",{"--self-test"});
+    q.expect(!status && msg.starts_with("self-test PASS: ") && msg.ends_with(", 0 failed\n"),
+             ("4.10B self-test "+msg).c_str());
+    s3::build(q.dir,"tools/jotbuild.jots","jotbuild.exe");
+}
+
+std::string quoted_json(std::string_view value) { return std::format("\"{}\"",value); }
+
+bool schema(std::string_view json) {
+    return ProjectionJson{json}.valid() && field(json,"schema")==R"("jot.hybrid/1")" &&
+           field(json,"hybrid_schema")==R"("JOT-S1-HYBRID/1")";
+}
+
+struct Artifact {
+    std::string file, path, format, producer, unit, root, code, cert;
+};
+
+std::string verified(const Run& q,const Artifact& a,std::string_view cache="disabled",Args flags={"--no-cache"}) {
+    Args args{a.file,a.format=="raw" ? "--code" : "--binary",a.path,"--json"};
+    args.insert(args.end(),flags.begin(),flags.end());
+    const auto [rc,json]=q.run("jothybrid",args);
+    const auto test=[&](bool ok,std::string_view label) {
+        q.expect(ok,std::format("4.10B {} {} expected {} exit {} {}",a.path,label,cache,rc,
+                               ok ? std::string_view{} : std::string_view(json).substr(0,1200)).c_str());
+    };
+    test(!rc && schema(json) && field(json,"verdict")==R"("VERIFIED")" &&
+         field(json,"cache")==quoted_json(cache) && field(json,"diagnostics")=="[]","verdict/cache");
+    test(field(json,"unit")==quoted_json(a.unit) && field(json,"format")==quoted_json(a.format) &&
+         field(json,"producer")==quoted_json(a.producer) && field(json,"ir_root")==quoted_json(a.root),
+         "producer and IR binding");
+    const auto report=field(json,"report_digest");
+    test(field(json,"sha256_code")==quoted_json(a.code) && field(json,"cert_digest")==quoted_json(a.cert) &&
+         report.size()==66 && report.front()=='"' && hex_digest(report.substr(1,64)),"code/certificate/report digests");
+    const auto t1=field(json,"tier1"),t2=field(json,"tier2"),t3=field(json,"tier3");
+    const auto count=[](std::string_view tier,std::string_view key) {
+        const auto v=field(tier,key);
+        return !v.empty() && v.find_first_not_of("0123456789")==v.npos;
+    };
+    test(field(t1,"pass")=="true" && count(t1,"obligations") && count(t1,"diff_runs") &&
+         field(t1,"diff_runs")!="0" && count(t1,"us"),"Tier 1 differential runs");
+    test(field(t2,"pass")=="true" && count(t2,"obligations") && count(t2,"unsat_proofs") &&
+         count(t2,"us"),"Tier 2 SMT");
+    test(field(t3,"pass")=="true" && count(t3,"blocks") && field(t3,"blocks")!="0" &&
+         count(t3,"loops_ranked") && field(t3,"zero_trip_ok")=="true" && count(t3,"us"),"Tier 3 CFG");
+    return std::string(report);
+}
+
+// Hosted Stage 1 images bind the whole linked .text and use SHA-256 of
+// the exact provenance record as their certificate. The two kernel emitters
+// instead bind the body with the HAL dispatch pointer zeroed.
+void stage1_evidence(Artifact& a,std::string_view image) {
+    if (a.format=="elf-kernel") {
+        const auto elf=phase49b::inspect_elf(image);
+        std::string body(image.substr(elf.layout.text,elf.size));
+        body.replace(elf.gate+16,8,8,'\0');
+        a.code=digest(body);
+        const auto at=elf.record.find("\ncert_digest=");
+        check(at!=elf.record.npos && elf.record.contains("\nsha256_code="+a.code+"\n"),"4.10B kernel note");
+        a.cert=elf.record.substr(at+13,64);
+        check(hex_digest(a.cert),"4.10B JOT-S1-CERT/1 kernel digest");
+        return;
+    }
+    const Image25 b(data_view(image));
+    std::string_view text,record;
+    if (a.format=="dll" || a.format=="elf-so") {
+        const auto lib=s4::layout(b,"jot_"+a.unit,a.format=="dll");
+        text=lib.text;
+        record=lib.record;
+    } else if (a.format=="pe-exe") {
+        const size_t t=size_t(b.u32(60))+24+240, n=t+120;
+        check(b.name(t)==".text" && image.substr(n,8)==".jotcert","4.10B PE sections");
+        text=image.substr(b.u32(t+20),b.u32(t+8));
+        record=image.substr(b.u32(n+20),b.u32(n+8));
+    } else {
+        aot::EmitResult sizes;
+        const auto exe=s3::elf(b,sizes);
+        text=image.substr(exe.text,sizes.text_bytes);
+        record=image.substr(exe.note+16,b.u32(exe.note+4));
+    }
+    a.code=digest(text);
+    a.cert=digest(record);
+    check(record.starts_with("JOT-AOT/1\n") && record.contains("\nsha256_text="+a.code+"\n"),
+          "4.10B linked .text and provenance "+a.path);
+}
+
+using Samples=std::map<std::string,Artifact>;
+Samples artifacts(const Run& q) {
+    Samples samples;
+    for (const std::string file : {dot,wide,"examples/filter_gt_f32.jots",triad,"kernels/rt_pid_control_f32.jots",
+            phase49b::core,"stdlib/vec_push_filter_u64.jots","stdlib/hashmap_u64.jots","examples/cli_hello_jot.jots",
+            "examples/cli_copy_upper.jots","kernels/morph/morph_filter_avx2_lut.jots",
+            "kernels/morph/morph_wave2d_avx2_u2.jots",phase49b::kernel}) {
+        const auto ir=s2::load(q.dir/file);
+        const auto unit=ir.find("unit")->header, root=to_hex(merkle_root(ir));
+        const auto code=require(compile_unit(ir)).code;
+        const auto cert=certify_unit(ir,code);
+        check(cert.verified && cert.sha256_ir==merkle_root(ir),"4.10B Stage 0 oracle "+file);
+        if (file=="examples/filter_gt_f32.jots") {
+            // This template has no generic KernelCtx export or embedded certificate.
+            put(q.dir/"filter.bin",Image25(code).bytes);
+            verified(q,{file,"filter.bin","raw","raw",unit,root,to_hex(sha256(code)),""});
+            continue;
+        }
+        const bool os=file==phase49b::kernel;
+        const Args formats=os ? Args{"elf-kernel"} : file.starts_with("examples/cli_") ?
+                           Args{"pe-exe","elf-exe"} : Args{"dll","elf-so"};
+        for (const auto& fmt : formats) for (bool pure : {false,true}) {
+            const auto path=os ? std::string(pure ? "jot_os_pure.elf" : "jot_os.elf") :
+                            unit+(pure ? "_s1." : "_s0.")+fmt;
+            const auto [rc,msg]=pure ? q.run("jotbuild",{file,"--format",fmt,"-o",path}) :
+                phase43::cli(q.dir,"build "+file+" --no-cache --format "+fmt+" -o "+path);
+            const auto image=file25(q.dir/path);
+            check(!rc && !image.empty(),"4.10B build "+path+" "+msg);
+            Artifact a{file,path,fmt,pure ? "jotc-stage1" : "jot-stage0",unit,root,
+                       to_hex(sha256(code)),to_hex(cert.cert_digest)};
+            if (pure) stage1_evidence(a,image);
+            verified(q,a);
+            if (!pure && fmt=="elf-so") samples.emplace(file,a);
+        }
+    }
+    return samples;
+}
+
+void rejected(const Run& q,Args args,std::string_view label,unsigned tier,std::string_view reason,
+              bool cached=false,bool only=false) {
+    args.emplace_back("--json");
+    if (cached) args.insert(args.end(),{"--cache-dir","proofs"});
+    else args.emplace_back("--no-cache");
+    const auto [rc,json]=q.run("jothybrid",args);
+    const auto diagnostics=phase49a::elements(field(json,"diagnostics"));
+    const bool found=std::ranges::any_of(diagnostics,[&](auto d) {
+        return field(d,"tier")==std::to_string(tier) && field(d,"code")==quoted_json(reason) &&
+               !field(d,"pc").empty() && field(d,"message").size()>2;
+    });
+    q.expect(rc==1 && schema(json) && field(json,"verdict")==R"("REJECTED")" &&
+             field(json,"cache")==quoted_json(cached ? "miss" : "disabled") && found &&
+             (!tier || field(field(json,"tier"+std::to_string(tier)),"pass")=="false") &&
+             (!only || diagnostics.size()==1),
+             std::format("4.10B {} expected tier {} {} got exit {} {}",label,tier,reason,rc,json).c_str());
+}
+
+void negatives(const Run& q,const Samples& samples) {
+    rejected(q,{dot,"--binary",samples.at(wide).path},"wrong IR",0,"cert.ir_root");
+    const auto raw=[&](const char* label,Bytes bytes,unsigned tier,const char* reason) {
+        put(q.dir/"reject.bin",Image25(bytes).bytes);
+        rejected(q,{dot,"--code","reject.bin"},label,tier,reason);
+    };
+    raw("syscall",{0x0f,0x05,0xc3},1,"tcb.hazard");
+    raw("cli",{0xfa,0xc3},1,"tcb.hazard");
+    raw("hlt",{0xf4,0xc3},1,"tcb.hazard");
+    raw("jmp rax",{0xff,0xe0},1,"tcb.hazard");
+    raw("vaddps without vzeroupper",{0xc5,0xfc,0x58,0xc0,0xc3},3,"cfg.vzeroupper");
+    raw("vmovntps without sfence",{0xc5,0xfc,0x2b,0x02,0xc5,0xf8,0x77,0xc3},1,"bind.nt_fence");
+    raw("div rcx",{0x48,0xf7,0xf1,0xc3},2,"smt.div_zero");
+    raw("cqo; idiv rcx",{0x48,0x99,0x48,0xf7,0xf9,0xc3},2,"smt.div_zero");
+    // Aligned call to a real gate with op 1 (stdio_write) under @cap.grant(none).
+    Bytes gate{0x48,0x83,0xec,0x28,0xb9,1,0,0,0,0xe8,5,0,0,0,0x48,0x83,0xc4,0x28,0xc3};
+    gate.insert(gate.end(),std::begin(tcb_detail::kCapGateStub),std::end(tcb_detail::kCapGateStub));
+    gate.resize(gate.size()+8);
+    raw("ungranted gate",gate,2,"smt.cap_mask");
+    // jz enters the second dec directly. The back edge enters the first.
+    raw("two-entry cycle",{0x48,0x85,0xc9,0x74,3,0x48,0xff,0xc9,0x48,0xff,0xca,0x75,0xf8,0xc3},
+        3,"cfg.irreducible");
+
+    const auto& a=samples.at(dot);
+    auto image=file25(q.dir/a.path);
+    const auto code=require(compile_unit(s2::load(q.dir/dot))).code;
+    const auto body=image.find(Image25(code).bytes);
+    check(body!=image.npos && code.size()>=8 && Image25(code).bytes.ends_with("\xc5\xfa\x58\xc1\xc5\xf8\x77\xc3"),
+          "4.10B dot reduction vaddss");
+    image[body+code.size()-6]='\x5c'; // vsubss, same operands and instruction length
+    put(q.dir/"changed.so",image);
+    rejected(q,{dot,"--binary","changed.so"},"unsigned code change",0,"cert.sha256_code");
+
+    // Recompute both public hashes so that only the differential check fails.
+    const auto start=image.find("JOT-AOT/1\n"), hash=image.find("record_sha256=",start);
+    const auto pos=image.find("sha256_code="+a.code,start);
+    check(start!=image.npos && pos<hash && hash!=image.npos,"4.10B dot provenance");
+    image.replace(pos+12,64,digest(image.substr(body,code.size())));
+    image.replace(hash+14,64,digest(image.substr(start,hash-start)));
+    put(q.dir/"changed.so",image);
+    rejected(q,{dot,"--binary","changed.so"},"rehashed wrong result",1,"tier1.divergence",false,true);
+}
+
+std::set<fs::path> entries(const fs::path& dir) {
+    std::set<fs::path> paths;
+    if (fs::is_directory(dir)) for (const auto& entry : fs::directory_iterator(dir))
+        if (entry.path().extension()==".jcert") paths.insert(entry.path());
+    return paths;
+}
+
+// Independently authenticate both file types with the fixture's private key.
+bool authenticated(const fs::path& path,const Digest& key) {
+    const auto bytes=file25(path);
+    if (bytes.size()<32) return false;
+    const auto message=std::string_view(bytes).substr(0,bytes.size()-32);
+    const auto mac=hmac_sha256(key,[&](Sha256& h) { h.update(message); });
+    return bytes.ends_with(Image25(mac).bytes) && (path.extension()==".jcert" ?
+           hex_digest(path.stem().string()) && message.starts_with("JOTCERT1JOT-S1-HYBRID/1") :
+           message.starts_with("JOTCIDX1"));
+}
+
+void cache(const Run& q,const Samples& samples) {
+    const auto& a=samples.at(dot);
+    const auto dir=q.dir/"proofs", index=dir/"index.bin";
+    const Args flags{"--cache-dir","proofs"};
+    const auto report=verified(q,a,"miss",flags);
+    const auto repeat=[&](const char* status) {
+        q.expect(verified(q,a,status,flags)==report,"4.10B stable cached report digest");
+    };
+    repeat("hit");
+    const auto before=file25(index);
+    q.expect(verified(q,a,"disabled",{"--cache-dir","proofs","--no-cache"})==report && file25(index)==before,
+             "4.10B --no-cache preserves index");
+    const auto files=entries(dir);
+    const auto secret=file25(q.dir/"state/jot/proof-cache.key");
+    Digest key{};
+    check(secret.size()==key.size() && files.size()==1 && fs::exists(index),"4.10B private cache and 32-byte key");
+    std::memcpy(key.data(),secret.data(),key.size());
+    const auto cert=*files.begin();
+    const auto intact=[&] { return authenticated(cert,key) && authenticated(index,key); };
+    q.expect(intact(),"4.10B cache magic, schema and both HMAC-SHA256 trailers");
+    for (const auto& path : {cert,index}) {
+        auto bytes=file25(path);
+        check(bytes.size()>32,"4.10B cache trailer");
+        bytes.back()^=1;
+        put(path,bytes);
+        q.expect(!authenticated(path,key),"4.10B one-byte HMAC corruption");
+        repeat("miss");
+        q.expect(intact(),"4.10B automatic HMAC recovery");
+        repeat("hit");
+    }
+    // Keep the path and valid proof, change the input. Never execute a mutant.
+    const auto clean=file25(q.dir/a.path), proof=file25(cert);
+    put(q.dir/a.path,file25(q.dir/"changed.so"));
+    rejected(q,{dot,"--binary",a.path},"same path, changed code",1,"tier1.divergence",true);
+    rejected(q,{dot,"--binary",a.path},"repeat rejected code",1,"tier1.divergence",true);
+    q.expect(entries(dir)==files && file25(cert)==proof && intact(),"4.10B no rejected proof stored");
+    put(q.dir/a.path,clean);
+    repeat("hit");
+
+    // 96-byte index header/trailer + two (64-byte row + 280-byte proof)
+    // fit in 1000 bytes. Refresh A before adding C to distinguish LRU from FIFO.
+    const Args limit{"--cache-dir","proofs","--cache-max-bytes","1000"};
+    verified(q,samples.at(wide),"miss",limit);
+    verified(q,a,"hit",limit);
+    const auto two=entries(dir);
+    verified(q,samples.at(triad),"miss",limit);
+    const auto after=entries(dir);
+    uintmax_t bytes=fs::file_size(index);
+    for (const auto& path : after) bytes+=fs::file_size(path);
+    q.expect(two.size()==2 && after.size()==2 && two!=after && two.contains(cert) && after.contains(cert) &&
+             bytes<=1000 && intact(),"4.10B evict B after A B A C within byte quota");
+    verified(q,a,"hit",limit);
+    verified(q,samples.at(triad),"hit",limit);
+    verified(q,samples.at(wide),"miss",limit);
+#ifndef _WIN32
+    // A Linux environment can inherit LOCALAPPDATA from a Windows parent.
+    const auto local=q.dir/"local", xdg=q.dir/"xdg";
+    fs::create_directory(local);
+    fs::create_directory(xdg);
+    const phase44::Environment inherited("LOCALAPPDATA",local.c_str()), state("XDG_STATE_HOME",xdg.c_str());
+    verified(q,a,"miss",{"--cache-dir","linux-proofs"});
+    q.expect(file25(xdg/"jot/proof-cache.key").size()==32 && !fs::exists(local/"jot/proof-cache.key"),
+             "4.10B Linux must use XDG_STATE_HOME even when LOCALAPPDATA is set");
+#endif
+}
+} // namespace phase410b
+
+void review_phase_4_10b(const fs::path& dir,const phase445::Review& expect) {
+    const phase485::Run q{dir/"qa410b",expect};
+    fs::create_directory(q.dir);
+    for (const auto* sub : {"tools","lib","examples","kernels","stdlib"})
+        fs::copy(phase42::root/sub,q.dir/sub,fs::copy_options::recursive);
+    fs::copy_file(dir/s3::compiler,q.dir/s3::compiler);
+    const auto state=(q.dir/"state").string();
+    fs::create_directory(state);
+    const phase44::Environment local("LOCALAPPDATA",s3::windows ? state.c_str() : nullptr),
+        xdg("XDG_STATE_HOME",state.c_str()), home("HOME",state.c_str());
+    phase410b::bootstrap(q);
+    const auto samples=phase410b::artifacts(q);
+    phase410b::negatives(q,samples);
+    phase410b::cache(q,samples);
+}
+
 bool review_checks(const Example& dot, const Example& filter, std::span<const Example> lowerings, const WaveSuite& w,
                    const GemmFixture& gemm, const SiliconPhysicsProfile& profile, const AotFixture& nt, const Phase21& phase21,
                    const Phase22& phase22, const StdlibKernels& phase23, const Phase24& phase24, const s1::Examples& standalone,
@@ -20867,6 +21184,10 @@ bool review_checks(const Example& dot, const Example& filter, std::span<const Ex
     review_phase_4_10a(bootstrap_dir,expect);
     const unsigned failed_410a = failures - failed_before_410a;
     std::printf("[review] Phase 4.10A: %u passed, %u failed\n", checks - before_410a - failed_410a, failed_410a);
+    const unsigned before_410b = checks, failed_before_410b = failures;
+    review_phase_4_10b(bootstrap_dir,expect);
+    const unsigned failed_410b = failures - failed_before_410b;
+    std::printf("[review] Phase 4.10B: %u passed, %u failed\n", checks - before_410b - failed_410b, failed_410b);
     std::printf("[review] total: %u passed, %u failed\n", checks - failures, failures);
     return failures == 0;
 }
@@ -20883,7 +21204,8 @@ void prepare_selected(const fs::path& dir, unsigned suite) {
     const auto& root = phase42::root;
     fs::copy(root/"stage1",dir/"stage1",fs::copy_options::recursive);
     const std::string first = s3::windows ? "jotc1.exe" : "jotc1";
-    const auto [rc,log] = phase43::cli(dir,"build stage1/jotc.jots --format "+std::string(s3::native)+" -o "+first);
+    const auto [rc,log] = phase43::cli(dir,"build stage1/jotc.jots --format "+std::string(s3::native)+" -o "+first+
+                                           (suite==56 ? " --no-cache" : ""));
     check(!rc,log);
     s3::build(dir,s3::source,s3::compiler,s3::native,first);
     if (suite<=43 || suite==45 || suite==47) s3::build(dir,s3::source,s4::third);
@@ -20931,10 +21253,10 @@ int main(int argc, char** argv) {
     if (argc == 3 && std::string_view(argv[1]) == "--suite") {
         const std::string_view n(argv[2]);
         const auto [end, ec] = std::from_chars(n.data(), n.data() + n.size(), selected);
-        if (ec != std::errc{} || end != n.data() + n.size() || selected > 55) selected = 0;
+        if (ec != std::errc{} || end != n.data() + n.size() || selected > 56) selected = 0;
     }
     if (argc != 1 && !review && !selected) {
-        std::fputs("usage: jot_tests [--review | --suite N (1..55)]\n", stderr);
+        std::fputs("usage: jot_tests [--review | --suite N (1..56)]\n", stderr);
         return 2;
     }
     const MxcsrGuard restore;
@@ -20978,7 +21300,7 @@ int main(int argc, char** argv) {
         const auto suite = [&](unsigned n, const char* name, auto test) {
             if (selected && selected != n) return;
             test();
-            std::printf("[%u/55] PASS  %s\n", n, name);
+            std::printf("[%u/56] PASS  %s\n", n, name);
         };
         suite(1, "IR codec, Merkle roots, SHA-256 and 4096 guarded decoder inputs", [&] {
             test_codec(dot);
@@ -21192,6 +21514,19 @@ int main(int argc, char** argv) {
             });
             std::printf("[4.10A] %u passed, %u failed\n",checks-failures,failures);
             check(!failures,"Phase 4.10A toolchain audit");
+        });
+        suite(56, "Phase 4.10B self-hosted hybrid verifier, cross-compiler evidence and HMAC proof cache", [&] {
+            if (review) return; // review_checks counts each assertion separately.
+            unsigned failures=0, checks=0;
+            review_phase_4_10b(bootstrap.path,[&](bool ok,const char* label) {
+                ++checks;
+                if (!ok) {
+                    ++failures;
+                    std::printf("[4.10B] FAIL  %s\n",label);
+                }
+            });
+            std::printf("[4.10B] %u passed, %u failed\n",checks-failures,failures);
+            check(!failures,"Phase 4.10B hybrid verifier audit");
         });
         if (review && !review_checks(dot, filter, filters, wave(), gemm(), profile(), nt(), p(), q(), lib(), caps(), standalone(), table(), bench(), bootstrap.path)) return 1;
         return 0;
