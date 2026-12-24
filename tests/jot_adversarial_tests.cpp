@@ -19966,26 +19966,31 @@ using s1::put;
 constexpr auto core = "kernels/os_sched_ipc.jots";
 constexpr auto kernel = "examples/jot_os_kernel.jots";
 
-void contracts() {
-    check(kHostedCapsMask==8191 && kCapOpHostedLast==54 && kCapSerial==8192 && kCapIrq==16384 &&
-          kCapMmio==32768 && kFreestandingCapsMask==0xe000 && kKnownCapsMask==0xffff,"4.9B capability ABI");
-    struct Op { const char* grant; const char* call; bool bounded; };
-    constexpr Op ops[]{
+struct Op { const char* grant; const char* call; bool bounded; };
+constexpr Op ops[]{
         {"serial","hal_serial_write(Out, 8)",false}, {"irq","hal_ticks()",true},
         {"irq","hal_wait_irq()",false}, {"irq","hal_irq_stats(Out, 8)",true},
         {"mmio","hal_port_in(33, 1)",true}, {"mmio","hal_port_out(128, 1, 0)",true},
         {"mmio","hal_mmio_read32(753664)",true}, {"mmio","hal_mmio_write32(753664, 0)",true},
         {"irq","hal_halt(0)",false}
-    };
+};
+
+std::string hal_program(const Op& op) {
+    auto src = s1::program(op.grant,std::format("%r:u64 = cap.{}\n  wave.return(%r)",op.call),"u64",8);
+    if (std::string_view(op.call).starts_with("hal_irq_stats(")) {
+        src = change(src,"region_mut<u8,8>","region_mut<u64,8>");
+        src = change(src,"%b0:u8 = cast.trunc<u8>(%z)\n    store.scalar(Out, %k, %b0)","store.scalar(Out, %k, %z)");
+    }
+    return change(src,"  ensures","  req proof.zero_alloc()\n  ensures");
+}
+
+void contracts() {
+    check(kHostedCapsMask==8191 && kCapOpHostedLast==54 && kCapSerial==8192 && kCapIrq==16384 &&
+          kCapMmio==32768 && kFreestandingCapsMask==0xe000 && kKnownCapsMask==0xffff,"4.9B capability ABI");
     for (uint32_t i=0; i<std::size(ops); ++i) {
         const auto& [grant,call,bounded] = ops[i];
         const std::string label = std::string("4.9B cap.")+call;
-        auto src = s1::program(grant,std::format("%r:u64 = cap.{}\n  wave.return(%r)",call),"u64",8);
-        if (i==3) {
-            src = change(src,"region_mut<u8,8>","region_mut<u64,8>");
-            src = change(src,"%b0:u8 = cast.trunc<u8>(%z)\n    store.scalar(Out, %k, %b0)","store.scalar(Out, %k, %z)");
-        }
-        src = change(src,"  ensures","  req proof.zero_alloc()\n  ensures");
+        const auto src = hal_program(ops[i]);
         const auto timed = parse(change(src,"  ensures","  req proof.wcet_cycles(4096)\n  ensures"));
         const auto other = std::string_view(grant)=="irq" ? "mmio" : "irq";
         const auto ungranted = parse(change(src,std::format("grant({})",grant),std::format("grant({})",other)));
@@ -20097,10 +20102,17 @@ void native_core() {
 }
 
 struct BootLayout { size_t text; uint64_t va, cr3; };
+struct KernelImage {
+    BootLayout layout;
+    std::string_view record;
+    uint32_t note_type;
+    size_t size, gate;
+    uint64_t dispatch;
+};
 
-// Read the loader's view first, then bind sections/symbols and the separately
-// certified, unpatched code to those same physical addresses.
-BootLayout inspect(std::string_view image, const s1::Entry& e, std::string_view json, std::string_view sidecar) {
+// Both emitters must agree on the loader contract. They have different
+// certificate schemas and put the gate at opposite ends of the body.
+KernelImage inspect_elf(std::string_view image) {
     const Image25 b(data_view(image));
     constexpr uint64_t base = 0x100000;
     check(b.u32(0)==0x464c457f && b.u16(4)==0x102 && b.get<uint8_t>(6)==1 && b.u16(16)==2 &&
@@ -20123,14 +20135,23 @@ BootLayout inspect(std::string_view image, const s1::Entry& e, std::string_view 
         check(i<b.u16(60) && b.u64(40)<=image.size() && b.u16(60)<=(image.size()-b.u64(40))/64,"4.9B section bounds");
         return b.u64(40)+64*i;
     };
-    const auto names=b.u64(sh(b.u16(62))+24);
+    const auto name = [&](size_t table,uint32_t offset) {
+        const auto start=b.u64(table+24), length=b.u64(table+32);
+        check(b.u32(table+4)==3 && start<=image.size() && length<=image.size()-start && offset<length,
+              "kernel ELF string table bounds");
+        const auto value=b.name(start+offset);
+        check(value.size()<length-offset,"kernel ELF name terminator");
+        return value;
+    };
+    const auto names=sh(b.u16(62));
     std::map<std::string_view,size_t> sections;
-    for (size_t i=1;i<b.u16(60);++i) sections.emplace(b.name(names+b.u32(sh(i))),sh(i));
+    for (size_t i=1;i<b.u16(60);++i)
+        check(sections.emplace(name(names,b.u32(sh(i))),sh(i)).second,"kernel ELF unique sections");
     const auto bss=sections.at(".bss"), text=sections.at(".text"), boot=sections.at(".boot");
     check(b.u32(bss+4)==8 && b.u64(bss+8)==3 && b.u64(bss+16)==b.u64(w+16) && b.u64(bss+32)==b.u64(w+40),
           "4.9B SHT_NOBITS .bss");
     const auto mb=sections.at(".multiboot2"), m=b.u64(mb+24);
-    check(m%8==0 && m+40<=std::min<uint64_t>(32768,ro_end) && b.u64(mb+32)==40 && b.u32(m)==0xe85250d6 &&
+    check(m%8==0 && m<=32768-40 && m+40<=ro_end && b.u64(mb+32)==40 && b.u32(m)==0xe85250d6 &&
           !b.u32(m+4) && b.u32(m+8)==40 && b.u32(m)+b.u32(m+4)+b.u32(m+8)+b.u32(m+12)==0 &&
           b.u32(m+16)==3 && b.u32(m+20)==12 && b.u32(m+24)==entry && !b.u32(m+32) && b.u32(m+36)==8,
           "4.9B Multiboot2 checksum, entry address and end tag");
@@ -20140,9 +20161,32 @@ BootLayout inspect(std::string_view image, const s1::Entry& e, std::string_view 
           b.u32(p+4)==4 && b.u32(p+8)==18 && b.name(p+12)=="Xen" && b.u32(p+16)==entry,"4.9B PVH PT_NOTE");
     const auto ns=sections.at(".note.jot.cert");
     check(b.u32(ns+4)==7 && b.u64(ns+24)==j && b.u64(ns+32)==len-20 && b.u32(j)==4 &&
-          b.u32(j+8)==0x4a4f5401 && b.name(j+12)=="JOT" && (uint64_t(b.u32(j+4))+3)/4*4==len-36,
-          "4.9B JOT certificate note owner, type and descriptor bounds");
+          b.name(j+12)=="JOT" && (uint64_t(b.u32(j+4))+3)/4*4==len-36,
+          "kernel ELF JOT certificate note owner and descriptor bounds");
     const auto rec=image.substr(j+16,b.u32(j+4));
+    const auto syms=sections.at(".symtab"), strings=sh(b.u32(syms+40));
+    const auto start=b.u64(syms+24), size=b.u64(syms+32);
+    check(b.u32(syms+4)==2 && strings==sections.at(".strtab") && b.u64(syms+56)==24 &&
+          size%24==0 && start<=image.size() && size<=image.size()-start,"kernel ELF symbol table bounds");
+    std::map<std::string_view,uint64_t> symbols;
+    for (size_t i=start;i<start+size;i+=24) symbols.emplace(name(strings,b.u32(i)),b.u64(i+8));
+    const auto off=b.u64(text+24), addr=b.u64(text+16), dispatch=symbols.at("__jot_hal_dispatch");
+    const auto gate=symbols.at("__jot_cap_gate"), cr3=symbols.at("__jot_page_tables");
+    check(b.u64(boot+16)==rx && b.u64(boot+24)==rx-base && b.u64(boot+32)==addr-rx &&
+          addr>=rx && addr<=rx_end && off==addr-base && b.u64(text+8)==6 && addr%64==0 &&
+          off%64==0 && b.u64(text+32)==rx_end-addr && dispatch>=rx && dispatch<addr &&
+          gate>=addr && gate<=rx_end && rx_end-gate>=24 && b.u64(gate-base+16)==dispatch,
+          "kernel ELF aligned .text, .boot and relocated HAL gate in RX");
+    check(symbols.at("_boot32")==entry && entry<addr && symbols.at("_boot64")>=rx && symbols.at("_boot64")<addr &&
+          cr3%4096==0 && cr3>=b.u64(w+16) && cr3<end,"kernel ELF boot and page table symbols");
+    return {{off,addr,cr3},rec,b.u32(j+8),rx_end-addr,gate-addr,dispatch};
+}
+
+BootLayout inspect(std::string_view image, const s1::Entry& e, std::string_view json, std::string_view sidecar) {
+    const auto [layout,rec,note_type,size,gate,dispatch]=inspect_elf(image);
+    check(note_type==0x4a4f5401,"4.9B JOT certificate note type");
+    const Image25 b(data_view(image));
+    const auto off=layout.text;
     const auto hash=rec.find("record_sha256=");
     check(hash!=rec.npos && rec.starts_with("JOT-AOT/1\nunit=jot_os_kernel\n") &&
           rec.contains("format=elf-kernel\nc_abi=freestanding\ncert_schema=JOT-CERT/6\nhybrid_schema=JOT-HYBRID/8\n") &&
@@ -20153,15 +20197,7 @@ BootLayout inspect(std::string_view image, const s1::Entry& e, std::string_view 
         check(rec.contains(key+"="+to_hex(value)+"\n") && phase485::field(json,key)=="\""+to_hex(value)+"\"",
               "4.9B independently derived "+key+" in PT_NOTE and build JSON");
     }
-    const auto syms=sections.at(".symtab"), strings=b.u64(sh(b.u32(syms+40))+24);
-    const auto start=b.u64(syms+24), size=b.u64(syms+32);
-    check(b.u64(syms+56)==24 && size%24==0 && start<=image.size() && size<=image.size()-start,"4.9B symbol table bounds");
-    std::map<std::string_view,uint64_t> symbols;
-    for (size_t i=start;i<start+size;i+=24) symbols.emplace(b.name(strings+b.u32(i)),b.u64(i+8));
-    const auto off=b.u64(text+24), addr=b.u64(text+16), dispatch=symbols.at("__jot_hal_dispatch");
-    check(b.u64(boot+16)==rx && b.u64(boot+32)==addr-rx && addr>=rx && addr<=rx_end && addr==base+off &&
-          b.u64(text+8)==6 && addr%64==0 && off%64==0 && b.u64(text+32)==e.code.size() && e.code.size()==rx_end-addr &&
-          dispatch>=rx && dispatch<addr && symbols.at("__jot_cap_gate")==addr+e.cert.cap_gate_offset,
+    check(size==e.code.size() && gate==e.cert.cap_gate_offset,
           "4.9B .boot, aligned .text and sealed gate symbols in RX");
     const size_t slot=e.cert.cap_slot_offset;
     check(e.cert.uses_cap_gate && slot+8==e.code.size() && slot==e.cert.cap_gate_offset+16 &&
@@ -20178,7 +20214,7 @@ BootLayout inspect(std::string_view image, const s1::Entry& e, std::string_view 
                    std::ranges::any_of(e.cert.listing,[&](const auto& inst) { return inst.offset==row.pc; });
         }),std::string("4.9B mapped instruction in ")+path);
     }
-    return {off,addr,symbols.at("__jot_page_tables")};
+    return layout;
 }
 
 fs::path qemu() {
@@ -20220,13 +20256,15 @@ fs::path qemu() {
     return {};
 }
 
-void boots(const fs::path& dir,std::string image,BootLayout layout,const Review& expect) {
+void boots(const fs::path& dir,std::string image,BootLayout layout,const Review& expect,bool pure=false) {
     const auto exe=qemu();
+    const char* phase=pure ? "4.10A" : "4.9B";
+    const char* fault=pure ? "fault_pure.elf" : "fault.elf";
     if (exe.empty()) {
-        std::puts("[4.9B] SKIP live boots: qemu-system-x86_64 unavailable (set JOT_QEMU)");
+        std::printf("[%s] SKIP live boots: qemu-system-x86_64 unavailable (set JOT_QEMU)\n",phase);
         return;
     }
-    std::printf("[4.9B] QEMU %s\n",exe.string().c_str());
+    std::printf("[%s] QEMU %s\n",phase,exe.string().c_str());
     const auto boot = [&](const char* file) {
         // -monitor none keeps stdio exclusively on COM1. Use the private
         // working directory for relative -kernel paths, including WSL interop.
@@ -20243,12 +20281,12 @@ void boots(const fs::path& dir,std::string image,BootLayout layout,const Review&
         std::erase(log,'\r');
         const auto at=log.find("[JOT-OS");
         if (at!=log.npos) log.erase(0,at);
-        std::printf("[4.9B] %s exit=%u\n%s\n",file,unsigned(result.first),log.c_str());
+        std::printf("[%s] %s exit=%u\n%s\n",phase,file,unsigned(result.first),log.c_str());
         return result;
     };
     std::string digest;
     for (int i=0;i<2;++i) {
-        const auto [rc,serial]=boot("jot_os.elf");
+        const auto [rc,serial]=boot(pure ? "jot_os_pure.elf" : "jot_os.elf");
         expect(rc==1,"4.9B hal_halt(0) exit 1");
         std::istringstream stream(serial);
         std::string line;
@@ -20276,8 +20314,8 @@ void boots(const fs::path& dir,std::string image,BootLayout layout,const Review&
     // Guest-only negative control: attempt a byte store at RIP (the first
     // instruction in the read-only .text page). CR0.WP must deliver #PF.
     image.replace(layout.text,7,"\xc6\x05\xf9\xff\xff\xff\x00",7);
-    put(dir/"fault.elf",image);
-    const auto [rc,serial]=boot("fault.elf");
+    put(dir/fault,image);
+    const auto [rc,serial]=boot(fault);
     expect(rc==199 && serial==std::format("[JOT-OS FAULT vec=14 rip=0x{0:016x} cr2=0x{0:016x}]\n",layout.va),
            "4.9B write to RX must fault at entry with CR2 == RIP and exit 199");
 }
@@ -20377,6 +20415,219 @@ void review_phase_4_9b(const fs::path& dir,const phase445::Review& expect) {
     std::printf("[4.9B] ELF64 SHA-256 %s\n",digest.c_str());
     boots(work,image,layout,expect);
     isolation(work,expect);
+}
+
+// 55. Build the four independent tools with the bootstrapped compiler. Use
+// Stage 0 only as an oracle for resolved IR, projection and source mapping.
+namespace phase410a {
+using phase49b::core;
+using phase49b::kernel;
+using phase49a::field;
+using phase485::Args;
+using phase485::Run;
+using phase485::data_view;
+using s1::put;
+using s4::change;
+
+void compile_tools(const Run& q) {
+    for (const std::string tool : {"jotfmt","jotview","jotverify","jotbuild"}) {
+        const auto file="tools/"+tool+".jots";
+        const auto root=to_hex(merkle_root(s2::load(q.dir/file)));
+        const auto [rc,line]=s1::child(q.dir/s3::compiler,{file,"--verify","--diag"});
+        const auto cert=line.find(" cert=");
+        q.expect(!rc && line.starts_with("VERIFIED "+tool+" (") && cert!=line.npos &&
+                 line.find_first_not_of("0123456789abcdef",cert+6)==cert+70 &&
+                 line.substr(cert+70)==" ir_root="+root+"\n",
+                 ("4.10A JOT-S1-CERT/1 "+tool+" "+line).c_str());
+        for (const std::string fmt : {"pe-exe","elf-exe"}) {
+            const auto bytes=s3::build(q.dir,file,tool+(fmt==s3::native ? ".exe" : ".cross"),fmt);
+            const Image25 b(data_view(bytes));
+            q.expect(bytes.size()>64 && (fmt=="pe-exe" ? b.u16(0)==0x5a4d && b.u32(b.u32(60))==0x4550 :
+                     b.u32(0)==0x464c457f && b.u16(16)==3 && b.u16(18)==62),
+                     ("4.10A "+tool+" "+fmt).c_str());
+            std::printf("[4.10A] %s %s SHA-256 %s\n",tool.c_str(),fmt.c_str(),s3::digest(bytes).c_str());
+        }
+    }
+}
+
+void sources(const Run& q) {
+    for (const std::string file : {core,kernel}) {
+        const auto ir=s2::load(q.dir/file);
+        const auto root=to_hex(merkle_root(ir)), unit=fs::path(file).stem().string();
+        const bool os=file==kernel;
+        const auto test=[&](bool ok,const std::string& what) {
+            q.expect(ok,("4.10A "+file+" "+what).c_str());
+        };
+        test(q.run("jotfmt",{file,"--merkle-root","--resolve-imports"})==phase43::Status{0,root+"\n"},
+             "jotfmt resolved Merkle root");
+        const auto [status,out]=q.run("jotverify",{file});
+        test(!status && out.starts_with("VERIFIED "+unit+" ") && out.ends_with(" merkle_root="+root+"\n"),
+             "jotverify "+out.substr(0,220));
+
+        const auto [rc,text]=q.run("jotview",{file,"--explain"});
+        const auto [code,json]=q.run("jotview",{file,"--explain","--json"});
+        test(!rc && text.contains("unit '"+unit+"'") && text.contains(root) && text.contains("proof.zero_alloc") &&
+             text.contains(os ? "no req proof.wcet_cycles(N) declared" : "declared budget 40000 cycles") &&
+             text.contains("Inliner decisions") && text.contains("INLINED"),"jotview --explain contracts");
+        test(!code && ProjectionJson{json}.valid() && field(json,"schema")==R"("jot.explain/1")" &&
+             field(json,"unit")=="\""+unit+"\"" && field(json,"merkle_root")=="\""+root+"\"" &&
+             field(json,"zero_alloc")=="true" && field(json,"wcet_budget_cycles")==(os ? "null" : "40000"),
+             "jotview --explain --json contracts");
+        const auto [oracle,stage0]=phase43::cli(q.dir,"view "+file+" --explain --json");
+        test(!oracle && !field(json,"inliner").empty() && field(json,"inliner")==field(stage0,"inliner"),
+             "jotview inliner decisions match Stage 0");
+
+        // Check the ordinary projection separately. A grant in that report
+        // cannot make up for a missing grant in either explanation.
+        const auto [result,projection]=q.run("jotview",{file,"--json"});
+        const auto caps=field(projection,"phase2_4");
+        const auto matches=[&](std::string_view array) {
+            return os ? phase49a::elements(array)==std::vector<std::string_view>{R"("serial")",R"("irq")",R"("mmio")"} :
+                        array=="[]";
+        };
+        const auto grant=os ? "(serial, irq, mmio)" : "(none)";
+        const auto quoted=std::format("\"{}\"",grant);
+        test(!result && ProjectionJson{projection}.valid() && field(projection,"cap_grant")==quoted &&
+             matches(field(caps,"granted")) && matches(field(caps,"used")) &&
+             phase49a::elements(field(caps,"ops")).size()==(os ? 9u : 0u),"jotview granted and used HAL capabilities");
+        test(text.contains(grant),std::string("jotview --explain missing cap.grant")+grant);
+        test(field(json,"cap_grant")==quoted,std::string("jotview --explain --json missing cap_grant ")+grant);
+    }
+}
+
+void contracts(const Run& q) {
+    const auto verify=[&](const std::string& src,const std::string& label,const std::string& reason) {
+        put(q.dir/"probe.jots",src);
+        const auto [rc,json]=q.run("jotverify",{"probe.jots","--json"});
+        const auto diag=field(json,"diagnostics");
+        const bool ok=reason.empty() ? !rc && field(json,"verdict")==R"("VERIFIED")" :
+            rc==1 && field(json,"verdict")==R"("REJECTED")" && diag.contains("\"code\":\""+reason+"\"");
+        q.expect(ok && ProjectionJson{json}.valid(),std::format("4.10A jotverify {} expected {} got {}",
+                 label,reason.empty() ? "VERIFIED" : reason,diag.substr(0,200)).c_str());
+    };
+    for (const auto& op : phase49b::ops) {
+        const auto src=phase49b::hal_program(op);
+        const auto wrong=std::string_view(op.grant)=="irq" ? "mmio" : "irq";
+        verify(src,op.call,"");
+        verify(change(src,std::format("grant({})",op.grant),std::format("grant({})",wrong)),op.call,"ir.cap_ungranted");
+        verify(change(src,"  ensures","  req proof.wcet_cycles(4096)\n  ensures"),
+               std::string(op.call)+" WCET",op.bounded ? "" : "wcet.blocking_cap");
+    }
+    for (const std::string grant : {"serial","irq","mmio"}) {
+        const auto src=s1::program(grant,"wave.return(%z)");
+        verify(change(src,"abi.spill_frame(auto, max_scratch=64)\n  ",""),grant,"ir.cap_spill_frame");
+    }
+    // The same valid hosted caller sees the kernel locally, or only in an
+    // ancestor. Neither location permits importing a standalone kernel.
+    const auto hosted=s1::program("stdio","wave.return(%z)");
+    verify(hosted,"hosted control","");
+    for (const std::string file : {"local.jots","examples/hosted.jots"}) {
+        put(q.dir/file,"@import \"kernels/os_sched_ipc.jots\"\n"+hosted);
+        const auto [rc,json]=q.run("jotverify",{file,"--json"});
+        const auto reason=file=="local.jots" ? "ir.import_bad_directive" : "ir.import_not_found";
+        q.expect(rc==2 && ProjectionJson{json}.valid() && field(json,"verdict")==R"("ERROR")" &&
+                 field(json,"error").contains(reason),("4.10A hosted kernel import "+file+" "+json.substr(0,200)).c_str());
+    }
+}
+
+void isolation(const Run& q) {
+    const auto reject=[&](const std::string& fmt,const std::string& label,const std::string& reason,Args flags={}) {
+        Args args{"probe.jots","--format",fmt,"-o","refused"};
+        args.insert(args.end(),flags.begin(),flags.end());
+        const auto [rc,log]=q.run("jotbuild",args);
+        q.expect(rc==(flags.empty() ? 5u : 1u) && log.contains(reason) &&
+                 !fs::exists(q.dir/"refused") && !fs::exists(q.dir/"stub.h") && !fs::exists(q.dir/"stub.rs"),
+                 std::format("4.10A jotbuild {} must reject {} (exit {}, {})",fmt,label,rc,log.substr(0,160)).c_str());
+        for (const auto* name : {"refused","stub.h","stub.rs"}) fs::remove(q.dir/name);
+    };
+    for (const auto* grant : {"serial","irq","mmio"}) {
+        put(q.dir/"probe.jots",s1::program(grant,"wave.return(%z)"));
+        for (const auto* fmt : {"pe-exe","elf-exe","dll","elf-so"}) reject(fmt,grant,"aot.freestanding_caps");
+    }
+    for (const auto* grant : {"stdio","fs_read","fs_write","clock","args","env","alloc","net","parallel","ffi",
+                              "random","tty","irq, stdio"}) {
+        put(q.dir/"probe.jots",s1::program(grant,"wave.return(%z)"));
+        reject("elf-kernel",grant,"aot.hosted_caps");
+    }
+    put(q.dir/"probe.jots",s1::program("irq","%err:u64 = cap.last_error()\n  wave.return(%err)"));
+    reject("elf-kernel","cap.last_error","aot.hosted_caps");
+    put(q.dir/"probe.jots",s1::program("irq","wave.return(%z)"));
+    const auto [rc,msg]=q.run("jotbuild",{"probe.jots","--format","elf-kernel","-o","control.elf"});
+    q.expect(!rc && msg.starts_with("BUILT control.elf ") && fs::exists(q.dir/"control.elf"),
+             ("4.10A kernel flag control "+msg).c_str());
+    for (const auto& flags : std::initializer_list<Args>{{"--sandbox","."},{"--net-loopback-only"},{"--env-allow","FOO"},
+            {"--max-parallel-threads","2"},{"--max-io-mb","1"},{"--max-io-ops","1"},{"--max-alloc-mb","1"},
+            {"--emit-c-header","stub.h"},{"--emit-rs","stub.rs"}})
+        reject("elf-kernel",flags[0],flags[0].starts_with("--emit-") ? "apply to --format dll / elf-so only" :
+               "apply to --format pe-exe / elf-exe only",flags);
+}
+
+void image_and_boot(const Run& q) {
+    const auto build=[&](const std::string& file) {
+        const auto [rc,msg]=q.run("jotbuild",{kernel,"--format","elf-kernel","-o",file,"--emit-map"});
+        const auto image=file25(q.dir/file);
+        check(!rc && !image.empty() && msg.starts_with(std::format("BUILT {} ({} B)\n",file,image.size())),
+              "4.10A pure kernel build "+msg);
+        return image;
+    };
+    const auto image=build("jot_os_pure.elf");
+    const auto sidecar=file25(q.dir/"jot_os_pure.elf.jotmap");
+    const auto digest=s3::digest(image);
+    const auto repeat=build("repeat.elf");
+    q.expect(digest==s3::digest(repeat) && image==repeat && sidecar==file25(q.dir/"repeat.elf.jotmap"),
+             "4.10A reproducible kernel and JOT-MAP/1");
+    std::printf("[4.10A] jot_os_pure.elf SHA-256 %s\n",digest.c_str());
+
+    const auto elf=phase49b::inspect_elf(image);
+    q.expect(elf.note_type==0x4a4f5401,
+             std::format("4.10A .note.jot.cert expected type 0x4A4F5401, got 0x{:08X}",elf.note_type).c_str());
+    const auto rec=elf.record;
+    const auto hash=rec.find("record_sha256=");
+    q.expect(hash!=rec.npos && rec.starts_with("JOT-AOT/1\nunit=jot_os_kernel\n") &&
+             rec.contains("\narch=x86_64\nformat=elf-kernel\nc_abi=freestanding\ncert_schema=JOT-S1-CERT/1\n") &&
+             rec.contains("\ngranted_caps=serial, irq, mmio\n") &&
+             rec.substr(hash)=="record_sha256="+s3::digest(rec.substr(0,hash))+"\n",
+             "4.10A freestanding JOT-S1-CERT/1 note and record SHA-256");
+    // The certificate and sidecar bind the unrelocated body. Undo exactly
+    // the eight-byte dispatch pointer checked by inspect_elf.
+    auto code=image.substr(elf.layout.text,elf.size);
+    code.replace(elf.gate+16,8,8,'\0');
+    const auto code_hash=sha256(code);
+    const auto root=to_hex(merkle_root(s2::load(q.dir/kernel)));
+    q.expect(elf.gate%64==0 && rec.contains("\nir_root="+root+"\n") &&
+             rec.contains("\nsha256_code="+to_hex(code_hash)+"\n") &&
+             rec.contains(std::format("\ncode_bytes={}\n",code.size())),
+             "4.10A Stage 0 IR root, gate alignment and certified .text hash");
+
+    const auto map=aot::decode_jotmap(data_view(sidecar));
+    q.expect(map && map->unit=="jot_os_kernel" && map->sha256_code==code_hash && !map->rows.empty() &&
+             map->describe(uint32_t(code.size())).empty() &&
+             std::ranges::all_of(map->rows,[&](const auto& row) {
+                 return row.pc<code.size() && row.file_id<map->files.size() && row.line;
+             }),"4.10A JOT-MAP/1 checksum, unit, .text binding and PC bounds");
+    for (const auto* path : {kernel,core}) {
+        const auto lines=std::ranges::count(file25(q.dir/path),'\n');
+        const auto name=fs::path(path).filename().string();
+        q.expect(map && std::ranges::any_of(map->rows,[&](const auto& row) {
+            return row.file_id<map->files.size() && fs::path(map->files[row.file_id]).lexically_normal()==fs::path(path) &&
+                   row.line && row.line<=lines && map->describe(row.pc).contains(std::format("{}:{})",name,row.line));
+        }),("4.10A mapped source line in "+name).c_str());
+    }
+    phase49b::boots(q.dir,image,elf.layout,q.expect,true);
+}
+} // namespace phase410a
+
+void review_phase_4_10a(const fs::path& dir,const phase445::Review& expect) {
+    const phase485::Run q{dir/"qa410a",expect};
+    fs::create_directory(q.dir);
+    for (const auto* sub : {"tools","lib","examples","kernels"})
+        fs::copy(phase42::root/sub,q.dir/sub,fs::copy_options::recursive);
+    fs::copy_file(dir/s3::compiler,q.dir/s3::compiler);
+    phase410a::compile_tools(q);
+    phase410a::sources(q);
+    phase410a::contracts(q);
+    phase410a::isolation(q);
+    phase410a::image_and_boot(q);
 }
 
 bool review_checks(const Example& dot, const Example& filter, std::span<const Example> lowerings, const WaveSuite& w,
@@ -20612,6 +20863,10 @@ bool review_checks(const Example& dot, const Example& filter, std::span<const Ex
     review_phase_4_9b(bootstrap_dir,expect);
     const unsigned failed_49b = failures - failed_before_49b;
     std::printf("[review] Phase 4.9B: %u passed, %u failed\n", checks - before_49b - failed_49b, failed_49b);
+    const unsigned before_410a = checks, failed_before_410a = failures;
+    review_phase_4_10a(bootstrap_dir,expect);
+    const unsigned failed_410a = failures - failed_before_410a;
+    std::printf("[review] Phase 4.10A: %u passed, %u failed\n", checks - before_410a - failed_410a, failed_410a);
     std::printf("[review] total: %u passed, %u failed\n", checks - failures, failures);
     return failures == 0;
 }
@@ -20676,10 +20931,10 @@ int main(int argc, char** argv) {
     if (argc == 3 && std::string_view(argv[1]) == "--suite") {
         const std::string_view n(argv[2]);
         const auto [end, ec] = std::from_chars(n.data(), n.data() + n.size(), selected);
-        if (ec != std::errc{} || end != n.data() + n.size() || selected > 54) selected = 0;
+        if (ec != std::errc{} || end != n.data() + n.size() || selected > 55) selected = 0;
     }
     if (argc != 1 && !review && !selected) {
-        std::fputs("usage: jot_tests [--review | --suite N (1..54)]\n", stderr);
+        std::fputs("usage: jot_tests [--review | --suite N (1..55)]\n", stderr);
         return 2;
     }
     const MxcsrGuard restore;
@@ -20702,7 +20957,7 @@ int main(int argc, char** argv) {
         };
         const Example& filter = filters[0];
         const TempCache bootstrap;
-        if ((selected >= 35 && selected < 52 && selected != 42) || selected == 54) prepare_selected(bootstrap.path, selected);
+        if ((selected >= 35 && selected < 52 && selected != 42) || selected >= 54) prepare_selected(bootstrap.path, selected);
         const auto dot_unit = fixture([&] { return test_unit(dot); });
         const auto filter_units = fixture([&] {
             std::vector<ExecutableUnit> units;
@@ -20723,7 +20978,7 @@ int main(int argc, char** argv) {
         const auto suite = [&](unsigned n, const char* name, auto test) {
             if (selected && selected != n) return;
             test();
-            std::printf("[%u/54] PASS  %s\n", n, name);
+            std::printf("[%u/55] PASS  %s\n", n, name);
         };
         suite(1, "IR codec, Merkle roots, SHA-256 and 4096 guarded decoder inputs", [&] {
             test_codec(dot);
@@ -20915,6 +21170,28 @@ int main(int argc, char** argv) {
             phase49b::contracts();
             phase49b::native_core();
             if (!review) review_phase_4_9b(bootstrap.path,[](bool ok,const char* label) { check(ok,label); });
+        });
+        suite(55, "Phase 4.10A self-hosted HAL tools, certified ELF, source maps and QEMU", [&] {
+            // Pin the two contracts used as oracles by the tool checks.
+            for (const std::string file : {phase49b::core,phase49b::kernel}) {
+                const auto ir=s2::load(phase42::root/file);
+                const auto cert=certify_unit(ir,require(compile_unit(ir)).code);
+                const bool os=file==phase49b::kernel;
+                check(cert.verified && cert.rt.zero_alloc && cert.rt.wcet_budget==(os ? 0u : 40000u) &&
+                      cert.granted_caps==(os ? kFreestandingCapsMask : 0u) && cert.used_caps==cert.granted_caps,
+                      "4.10A Stage 0 HAL and real-time contract "+file);
+            }
+            if (review) return; // review_checks counts each self-hosted assertion separately.
+            unsigned failures=0, checks=0;
+            review_phase_4_10a(bootstrap.path,[&](bool ok,const char* label) {
+                ++checks;
+                if (!ok) {
+                    ++failures;
+                    std::printf("[4.10A] FAIL  %s\n",label);
+                }
+            });
+            std::printf("[4.10A] %u passed, %u failed\n",checks-failures,failures);
+            check(!failures,"Phase 4.10A toolchain audit");
         });
         if (review && !review_checks(dot, filter, filters, wave(), gemm(), profile(), nt(), p(), q(), lib(), caps(), standalone(), table(), bench(), bootstrap.path)) return 1;
         return 0;
