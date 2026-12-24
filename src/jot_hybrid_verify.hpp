@@ -1013,7 +1013,7 @@ struct UnitModel {
     std::string cap_grant_error;
     uint32_t ir_caps = 0;               // granted CapBit mask
     uint32_t ir_used_caps = 0;          // capabilities of every cap.<op>(...) of @wave / @fn bodies
-    uint64_t ir_io_ops_mask = 0;        // bit k: CapOpId k appears in some body (Phase 4.4: ids up to 37)
+    CapOpSet ir_io_ops_mask;            // CapOpId k appears in some body (Phase 4.10C: ids up to 71, a 128-bit pair)
     bool wide_caps = false;             // Phase 4.4: a cap.* operation with more than 4 arguments (384-byte context)
     std::vector<std::string> parallel_workers{};  // Phase 4.4B: worker id -> @fn name (tcb_detail::parallel_worker_fns order)
     size_t n_cap_io = 0, n_polls = 0;   // cap.<io op>(...) / cap.watchdog_poll() statements
@@ -1462,7 +1462,7 @@ inline UnitModel build_model(const UnitIR& source) {
                     }
                     ++M.n_cap_io;
                     if (const CapOpInfo* o = cap_op_info(u.name)) {
-                        M.ir_io_ops_mask |= uint64_t(1) << o->id;
+                        M.ir_io_ops_mask.add(o->id);
                         M.wide_caps = M.wide_caps || o->sig.size() > abi::kCapArgsCore;
                     }
                 }
@@ -12615,6 +12615,161 @@ private:
             default: return fail("cap.permission_denied");
         }
     }
+    // Phase 4.10C (PHASE_4_10C_SPEC sections 2.2 and 2.3): the deterministic model of cap.proc_* and cap.exec_*. A model child
+    // prints a text derived from its command and echoes what it reads on stdin; it exits once its stdin is closed. The model
+    // loader admits any PE / ELF looking image whose expected digests are given; a model kernel returns a mix of its scalar
+    // arguments. What a real library writes through its kind 2 / 4 slices is outside every proof: the generic tiers treat the
+    // content of a region_mut as unknown after any gate call.
+    struct ModelProc {
+        bool used = false, stdin_open = false, killed = false;
+        uint64_t gen = 1, code = 0;
+        std::string out, err;
+        bool exited() const { return killed || !stdin_open; }
+    };
+    struct ModelExec {
+        bool used = false;
+        uint64_t gen = 1, seed = 0;
+    };
+    std::array<ModelProc, kProcSlots> procs_{};
+    std::array<ModelExec, kExecSlots> execs_{};
+    static uint64_t fnv(const uint8_t* p, uint64_t n, uint64_t h = 14695981039346656037ull) {
+        for (uint64_t i = 0; i < n; ++i) h = (h ^ p[i]) * 1099511628211ull;
+        return h;
+    }
+    // ArgvPack / EnvPack: NUL-separated entries, the last NUL optional.
+    static bool pack_ok(const uint8_t* p, uint64_t n, bool env) {
+        if (n > kProcPackMax) return false;
+        if (n == 0 || (env && n == 1 && p[0] == 0)) return true;
+        uint64_t items = 0;
+        for (uint64_t at = 0; at < n; ++items) {
+            uint64_t e = at;
+            while (e < n && p[e] != 0) ++e;
+            if (env && std::find(p + at, p + e, uint8_t('=')) - (p + at) == 0) return false;      // an empty name
+            if (env && std::find(p + at, p + e, uint8_t('=')) == p + e) return false;             // no '='
+            at = e + 1;
+        }
+        return items <= kProcArgsMax;
+    }
+    uint64_t dispatch_hi(uint32_t op, const std::array<uint64_t, abi::kCapArgsMax>& w, std::array<CapBuf, abi::kCapArgsMax>& b,
+                         const std::function<uint64_t(const char*)>& fail) {
+        auto data = [](const CapBuf& x) { return x.bytes ? x.bytes->data() + x.off : nullptr; };
+        auto live = [](auto& table, uint64_t h) {
+            const uint64_t slot = cap_handle_slot(h);
+            auto* x = slot >= 1 && slot <= table.size() ? &table[size_t(slot - 1)] : nullptr;
+            return x && x->used && h == cap_handle(x->gen, slot) ? x : nullptr;
+        };
+        auto claim = [](auto& table) -> size_t {
+            size_t i = 0;
+            while (i < table.size() && table[i].used) ++i;
+            return i;
+        };
+        switch (op) {
+            case kOpProcSpawn: {
+                if (!in_bounds(b[0], w[1], false) || !in_bounds(b[2], w[3], false) || !in_bounds(b[4], w[5], false)) return fail("cap.buffer_bounds");
+                if (w[1] == 0 || w[1] > kProcPathMax || std::find(data(b[0]), data(b[0]) + w[1], uint8_t(0)) != data(b[0]) + w[1]) return fail("cap.bad_path");
+                if ((w[3] && !pack_ok(data(b[2]), w[3], false)) || (w[5] && !pack_ok(data(b[4]), w[5], true))) return fail("cap.proc_args");
+                const size_t slot = claim(procs_);
+                if (slot == procs_.size()) return fail("cap.handles_exhausted");
+                uint64_t h = fnv(data(b[0]), w[1], 14695981039346656037ull ^ file_seed_);
+                if (h % 4 == 0) return fail("cap.io_error");  // no such program
+                if (w[3]) h = fnv(data(b[2]), w[3], h);
+                if (w[5]) h = fnv(data(b[4]), w[5], h);
+                ModelProc p{.used = true, .stdin_open = true, .killed = false, .gen = procs_[slot].gen, .code = (h >> 16) % 3, .out = {}, .err = {}};
+                for (uint64_t i = 0; i < (h >> 24) % 40; ++i) p.out += char('a' + (h >> (i % 48)) % 26);
+                for (uint64_t i = 0; i < (h >> 32) % 12; ++i) p.err += char('A' + (h >> (i % 48)) % 26);
+                procs_[slot] = std::move(p);
+                return cap_handle(procs_[slot].gen, slot + 1);
+            }
+            case kOpProcIo: {
+                const uint64_t what = w[1], len = w[3];
+                if (!in_bounds(b[2], len, true)) return fail("cap.buffer_bounds");
+                ModelProc* p = live(procs_, w[0]);
+                if (!p) return fail("cap.bad_handle");
+                if (what > kProcIoPoll || (what >= kProcIoCloseStdin && len != 0)) return fail("cap.proc_stream");
+                if (what == kProcIoCloseStdin) {
+                    p->stdin_open = false;
+                    return 0;
+                }
+                if (what == kProcIoPoll) {
+                    return (!p->out.empty() || p->exited() ? kProcReadyOut : 0) | (!p->err.empty() || p->exited() ? kProcReadyErr : 0) |
+                           (p->exited() ? kProcExited : 0);
+                }
+                if (!bytes_ok(len)) return fail("cap.quota_exceeded");
+                if (what == kProcIoWrite) {
+                    if (p->exited()) return fail("cap.io_error");
+                    if (len) p->out.append(reinterpret_cast<const char*>(data(b[2])), size_t(len));
+                    io_bytes += len;
+                    return len;
+                }
+                std::string& s = what == kProcIoRead ? p->out : p->err;
+                const size_t n = size_t(std::min<uint64_t>(s.size(), len));
+                if (n) std::memcpy(data(b[2]), s.data(), n);
+                s.erase(0, n);
+                io_bytes += n;
+                if (n == 0 && len != 0 && !p->exited()) (void)fail("cap.timeout");  // 0 with last_error Timeout; at EOF 0 with 0
+                return n;
+            }
+            case kOpProcWait: {
+                if (!in_bounds(b[2], 16, true)) return fail("cap.buffer_bounds");
+                const ModelProc* p = live(procs_, w[0]);
+                if (!p) return fail("cap.bad_handle");
+                const uint64_t st[2] = {p->exited(), p->exited() ? p->code : 0};
+                std::memcpy(data(b[2]), st, 16);
+                return p->exited() ? 0 : fail("cap.timeout");
+            }
+            case kOpProcKill:
+            case kOpProcClose: {
+                ModelProc* p = live(procs_, w[0]);
+                if (!p) return fail("cap.bad_handle");
+                if (!p->exited()) p->code = kProcKillCode;
+                p->killed = true;
+                if (op == kOpProcClose) *p = ModelProc{.used = false, .stdin_open = false, .killed = false, .gen = p->gen + 1, .code = 0, .out = {}, .err = {}};
+                return 0;
+            }
+            case kOpExecLoad: {
+                if (!in_bounds(b[0], w[1], false) || !in_bounds(b[2], w[3], false)) return fail("cap.buffer_bounds");
+                if (w[3] != kExecExpectBytes) return fail("cap.exec_expect");
+                if (w[1] < 512 || w[1] > kExecImageMax) return fail("cap.exec_image");
+                if (data(b[0])[0] != 'M' && data(b[0])[0] != 0x7F) return fail("cap.exec_image");
+                const uint64_t h = fnv(data(b[2]), 64, fnv(data(b[0]), w[1]));
+                if (h % 4 == 0) return fail("cap.exec_digest");
+                const size_t slot = claim(execs_);
+                if (slot == execs_.size()) return fail("cap.handles_exhausted");
+                execs_[slot] = ModelExec{true, execs_[slot].gen, h};
+                return cap_handle(execs_[slot].gen, slot + 1);
+            }
+            case kOpExecCall: {
+                if (!in_bounds(b[1], w[2], true)) return fail("cap.buffer_bounds");
+                const ModelExec* x = live(execs_, w[0]);
+                if (!x) return fail("cap.bad_handle");
+                if (w[2] < kExecFrameBytes) return fail("cap.exec_frame");
+                uint64_t f[64];
+                std::memcpy(f, data(b[1]), sizeof(f));
+                if (f[2] > kExecArgsMax || f[3] != 0) return fail("cap.exec_frame");
+                uint64_t h = x->seed;
+                for (uint64_t i = 0; i < f[2]; ++i) {
+                    const uint64_t* a = f + 4 + 4 * i;
+                    if (a[0] > kExecArgScalarFp || ((a[0] == kExecArgScalar || a[0] == kExecArgScalarFp) && (a[2] | a[3]) != 0)) return fail("cap.exec_frame");
+                    if (a[0] == kExecArgArena || a[0] == kExecArgArenaMut) {
+                        const ModelArena* m = live(arenas_, a[1]);
+                        if (!m) return fail("cap.bad_handle");
+                        if (a[2] > m->bytes.size() || a[3] > m->bytes.size() - a[2]) return fail("cap.buffer_bounds");
+                    }
+                    h = (h ^ a[1]) * 0x9E3779B97F4A7C15ull;
+                }
+                const uint64_t res[2] = {h ^ (h >> 29), h * 0xBF58476D1CE4E5B9ull};
+                std::memcpy(data(b[1]), res, 16);
+                return 0;
+            }
+            case kOpExecFree: {
+                ModelExec* x = live(execs_, w[0]);
+                if (!x) return fail("cap.bad_handle");
+                *x = ModelExec{false, x->gen + 1, 0};
+                return 0;
+            }
+            default: return fail("cap.permission_denied");
+        }
+    }
     // Phase 4.9B (PHASE_4_9B_SPEC section 2.2): the deterministic model of cap.hal_*: monotonic ticks, the port / MMIO policy of
     // jot_ir.hpp the emitted Ring-0 dispatcher enforces as well, registers that hold what was written last. A real machine
     // interleaves its timer interrupt with the code, so no value read here is a fact the proofs may use: the abstract gate
@@ -12702,7 +12857,8 @@ private:
             if (io_ops >= max_ops) return fail("cap.quota_exceeded");
             ++io_ops;
         }
-        if (op >= kCapOpHalMin) return dispatch_hal(op, w, b, fail);
+        if (cap_op_is_hal(op)) return dispatch_hal(op, w, b, fail);
+        if (op >= kCapOpHiMin) return dispatch_hi(op, w, b, fail);
         switch (op) {
             case kOpClockNs:
                 clock_ += clock_step_;
@@ -22183,10 +22339,12 @@ inline void tier1(const UnitModel& M, std::span<const XInst> X0, TierReport& R) 
     const auto sites = gate_sites(M, A, ctx, bad);
     const auto polls = poll_sites(A, ctx, bad);
     for (const auto& b : bad) fail(R, "tier1.p24_mc_binding", "machine code", b);
-    uint64_t mc_ops = 0;
+    CapOpSet mc_ops;
+    bool foreign_op = false;  // an id outside 1..kCapOpLast never enters the set: it is a mismatch of its own
     size_t full_sites = 0;
     for (const GateSite& g : sites) {
-        mc_ops |= uint64_t(1) << std::min<uint32_t>(g.op, 63);
+        mc_ops.add(g.op);
+        foreign_op = foreign_op || cap_op_info(g.op) == nullptr;
         const std::string_view k = cap_op_sig(g.op);
         bool ok = k != "?" && g.rdx_ctx;
         for (size_t q = 0; ok && q < k.size(); ++q) ok = g.stores.count(int64_t(abi::cap_arg_offset(q))) != 0;
@@ -22198,12 +22356,13 @@ inline void tier1(const UnitModel& M, std::span<const XInst> X0, TierReport& R) 
             ++full_sites;
         }
     }
-    if (mc_ops != M.ir_io_ops_mask) {
+    if (foreign_op || !(mc_ops == M.ir_io_ops_mask)) {
         std::string a, b;
-        for (uint32_t op = 0; op < 64; ++op) {
-            if ((mc_ops >> op) & 1u) a += std::format(" {}", op);
-            if ((M.ir_io_ops_mask >> op) & 1u) b += std::format(" {}", op);
+        for (uint32_t op = 0; op <= kCapOpLast; ++op) {
+            if (mc_ops.has(op)) a += std::format(" {}", op);
+            if (M.ir_io_ops_mask.has(op)) b += std::format(" {}", op);
         }
+        if (foreign_op) a += " (and an id that is no CapOpId)";
         fail(R, "tier1.p24_mc_binding", "machine code", std::format("gate call op ids {{{} }} != the IR's capability operations {{{} }}", a, b));
     }
     if ((S.polls == 0) != polls.empty() || polls.size() < S.polls) {

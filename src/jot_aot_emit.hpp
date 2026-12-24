@@ -596,18 +596,22 @@ inline std::expected<ExePlan, std::string> make_exe_plan(const EmitInput& in, bo
         }
         cfg.local_stack_bytes = in.max_stack_bytes;
     }
-    // Phase 4.4A: the operations 9..53 the unit uses (each one's capability is granted: verify_ir / the TCB checked it)
+    // Phase 4.4A: the operations 9..54 and (Phase 4.10C) 64..71 the unit uses (each one's capability is granted: verify_ir / the
+    // TCB checked it)
     if (needs_gate && in.ir != nullptr) {
         const auto walk = [&](auto&& self, const std::vector<Stmt>& body) -> void {
             for (const Stmt& stmt : body) {
                 for (const tcb_detail::CapOpUse& u : tcb_detail::find_cap_ops(stmt.head)) {
                     const CapOpInfo* o = cap_op_info(u.name);
-                    if (o != nullptr && o->id >= kCapOpExtMin && (o->bits & c.granted_caps) != 0) cfg.ext_ops |= uint64_t(1) << o->id;
+                    if (o == nullptr || !cap_op_needs_ext_ctx(o->id) || (o->bits & c.granted_caps) == 0) continue;
+                    (o->id < kCapOpHiMin ? cfg.ext_ops : cfg.ext_ops_hi) |= uint64_t(1) << (o->id & 63);
                 }
                 self(self, stmt.body);
             }
         };
         for (const Directive& d : in.ir->directives) walk(walk, d.body);
+        // the dispatcher of 64..71 works on the state of an extended image and records its failures for cap.last_error
+        if (cfg.ext_ops_hi != 0) cfg.ext_ops |= uint64_t(1) << kOpLastError;
     }
     // Phase 4.4B: kParallelTable rows must name verified helper spans inside the body
     if (in.parallel.size() > kParallelMaxWorkers) return err("aot.parallel_table", "{} cap.parallel_for workers (max {})", in.parallel.size(), kParallelMaxWorkers);
@@ -634,6 +638,11 @@ inline std::expected<ExePlan, std::string> make_exe_plan(const EmitInput& in, bo
     }
     if (cfg.policy.max_parallel_threads > kParallelMaxThreads) {
         return err("aot.exe_policy", "at most {} parallel threads ({} requested)", kParallelMaxThreads, cfg.policy.max_parallel_threads);
+    }
+    // Phase 4.10C: neither a child process nor loaded native code is confined by the paths, sockets and quotas of an ExePolicy
+    if (cfg.policy.any() && (c.granted_caps & kUnconfinableCapsMask) != 0) {
+        return err("aot.exe_policy", "'{}' is @cap.grant({}): {} cannot be confined by --sandbox or another executable policy", in.unit_name,
+                   cap_mask_text(c.granted_caps), cap_mask_text(c.granted_caps & kUnconfinableCapsMask));
     }
     if (cfg.policy.any() && !needs_gate) return err("aot.exe_policy", "'{}' uses no capability a policy could restrict", in.unit_name);
     cfg.r9_rodata = X.plan.r9_rodata;
@@ -1656,6 +1665,12 @@ inline std::vector<uint8_t> exe_ro_bytes(const EmitInput& in, const RoLayout& L,
     if (cfg.policy.any()) {
         cfg.ro_policy = uint32_t(ro.size());
         ro.raw(exe::policy_bytes(cfg));
+    }
+    if (cfg.ext_ops_hi != 0) {  // Phase 4.10C: exe::ExeConstHi (such an image never carries a policy)
+        ro.align(8);
+        cfg.ro_hi = uint32_t(ro.size());
+        ro.u64(cfg.ext_ops_hi & exe::allowed_hi_ops(cfg.granted_caps));
+        ro.u64(cfg.policy.any() ? 1 : 0);
     }
     return std::move(ro.v);
 }

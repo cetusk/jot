@@ -832,7 +832,7 @@ private:
         }
         // 2. a HAL operation whose capability the unit was granted
         a.lea(exe::rax, M{exe::rbp, -int32_t(kCapOpHalMin)});
-        a.alu(Alu::Cmp, exe::rax, int32_t(kCapOpLast - kCapOpHalMin));
+        a.alu(Alu::Cmp, exe::rax, int32_t(kCapOpHalLast - kCapOpHalMin));
         a.jcc(CC::A, denied);
         a.imm(exe::rax, B_.exe_const);
         a.load(exe::rax, M{exe::rax, int32_t(offsetof(exe::ExeConst, allowed_ops))});
@@ -841,8 +841,8 @@ private:
         a.load(exe::r12, M{exe::rdi, abi::cap_arg_offset(0)});
         a.load(exe::r13, M{exe::rdi, abi::cap_arg_offset(1)});
         a.load(exe::r14, M{exe::rdi, abi::cap_arg_offset(2)});
-        std::array<Asm::Label, kCapOpLast + 1> h{};
-        for (uint32_t op = kCapOpHalMin; op <= kCapOpLast; ++op) {
+        std::array<Asm::Label, kCapOpHalLast + 1> h{};
+        for (uint32_t op = kCapOpHalMin; op <= kCapOpHalLast; ++op) {
             if (!granted(op)) continue;
             h[op] = a.label();
             a.alu(Alu::Cmp, exe::rbp, int32_t(op));
@@ -1082,7 +1082,7 @@ inline std::expected<void, std::string> check_kernel_unit(const EmitInput& in) {
         for (const Stmt& s : body) {
             for (const tcb_detail::CapOpUse& u : tcb_detail::find_cap_ops(s.head)) {
                 const CapOpInfo* o = cap_op_info(std::string_view(u.name));
-                if (o != nullptr && o->id < kCapOpHalMin && bad.empty()) bad = u.name;  // cap.last_error: any I/O grant admits it
+                if (o != nullptr && !cap_op_is_hal(o->id) && bad.empty()) bad = u.name;  // cap.last_error: any I/O grant admits it
             }
             self(self, s.body);
         }
@@ -1117,7 +1117,7 @@ inline std::expected<EmitResult, std::string> write_elf_kernel(const EmitInput& 
     cfg.ro_const_pool = uint32_t(RL.pool);
     cfg.const_pool_bytes = RL.pool_size == 0 ? 0u : uint32_t(RL.pool_size - kConstPoolSentinel);
     uint64_t allowed = 0;
-    for (uint32_t op = kCapOpHalMin; op <= kCapOpLast; ++op) {
+    for (uint32_t op = kCapOpHalMin; op <= kCapOpHalLast; ++op) {
         if ((required_cap_bit(op) & cfg.granted_caps) != 0) allowed |= uint64_t(1) << op;
     }
 

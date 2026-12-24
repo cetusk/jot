@@ -2059,6 +2059,9 @@ int cmd_run(const std::vector<std::string>& args_in, bool json, const CacheOptio
     out(std::format("  [policy]    --allow {}{}{}  (effective caps = granted & allowed = {})", allow_given ? cap_mask_text(*allowed) : std::string("(none given)"),
                     sandbox.empty() ? std::string() : "  --sandbox " + sandbox, timeout_ms ? std::format("  --timeout-ms {}", timeout_ms) : std::string(),
                     cap_mask_text(c.granted_caps & *allowed)));
+    if (const uint32_t loose = c.granted_caps & *allowed & kUnconfinableCapsMask; loose != 0) {  // Phase 4.10C
+        out(std::format("  [policy]    {}: a child process or loaded library is not confined by --sandbox", cap_mask_text(loose)));
+    }
     out(std::format("  [args]      {}", argline));
     // ---- 7: supervised execution (Phase 4.7C: under the fault-attribution guard) ------------------------------------
     std::vector<FunctionSpan> fspans = P->fn_spans;

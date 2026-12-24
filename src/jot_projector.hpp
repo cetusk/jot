@@ -2169,6 +2169,11 @@ inline std::expected<ProjectionReport, std::string> project_unit(const UnitIR& i
         req(kCapRandom, "random: cap.random_bytes fills a buffer from the operating system's CSPRNG (charged to max_io_bytes); no seed is exposed");
         req(kCapTty, "tty: cap.tty_mode / tty_read_key / tty_size on the console of the process; under CapPolicy.capture_stdio a no-op mode, keys "
                      "from CapPolicy.stdin_data and 80 x 24; the saved console mode is restored when the call ends");
+        req(kCapProc, "proc: child processes started directly (no shell, no .bat / .cmd), at most 16, stdin / stdout / stderr through pipes; a child "
+                      "alive at cap.proc_close or at the end of the call is killed and reaped; NOT confined by --sandbox, refused with an ExePolicy");
+        req(kCapExec, "exec: cap.exec_load maps a complete .dll / .so of a pure unit read+execute (never writable) only after sha256(code) == "
+                      "the JOT-AOT/1 record == the caller's 64 expected bytes; cap.exec_call checks the bounds, writability and disjointness of "
+                      "every slice; no address reaches the unit; refused with an ExePolicy");
         if (m.granted & kFreestandingCapsMask) {  // Phase 4.9B
             m.sandbox.push_back("freestanding: jot build --format elf-kernel only; __jot_cap_gate reaches the image's own Ring-0 __jot_hal_dispatch "
                                 "(grant bit, buffer bounds, port / MMIO allowlist re-checked on every call); pe-exe, elf-exe and jot run refuse the unit");

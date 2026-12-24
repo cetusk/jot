@@ -19985,8 +19985,8 @@ std::string hal_program(const Op& op) {
 }
 
 void contracts() {
-    check(kHostedCapsMask==8191 && kCapOpHostedLast==54 && kCapSerial==8192 && kCapIrq==16384 &&
-          kCapMmio==32768 && kFreestandingCapsMask==0xe000 && kKnownCapsMask==0xffff,"4.9B capability ABI");
+    check(kHostedCapsMask==0x31fff && kCapOpHostedLast==54 && kCapSerial==8192 && kCapIrq==16384 &&
+          kCapMmio==32768 && kFreestandingCapsMask==0xe000 && kKnownCapsMask==0x3ffff,"4.9B capability ABI");
     for (uint32_t i=0; i<std::size(ops); ++i) {
         const auto& [grant,call,bounded] = ops[i];
         const std::string label = std::string("4.9B cap.")+call;

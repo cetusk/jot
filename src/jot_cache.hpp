@@ -135,6 +135,8 @@ inline Digest verifier_build_digest() {
     h.update("p47b const-args guards subtyping steps(2^40) elem(4096) parallel_for(fn)");
     // Phase 4.9B: capability operations 55..63 (the freestanding HAL) and their admission under zero_alloc / wcet_cycles.
     h.update("p49b cap-ops(55..63) wcet(hal=200) zero_alloc(serial,irq,mmio)");
+    // Phase 4.10C: capability operations 64..71 (child processes, the sealed loader) and the 128-bit operation sets of Tier 1.
+    h.update("p410c cap-ops(64..71) cap-op-set(128) hosted(proc,exec)");
     return h.finish();
 }
 

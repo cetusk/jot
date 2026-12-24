@@ -1137,7 +1137,7 @@ inline std::optional<uint32_t> parse_cap_grant(std::string_view hdr, Bad&& bad) 
         const auto it = std::find(std::begin(kCapTokens), std::end(kCapTokens), std::string_view(t));
         if (it == std::end(kCapTokens)) {
             bad("ir.cap_unknown", std::format("unknown capability '{}' (none, stdio, fs_read, fs_write, clock, args, watchdog, env, alloc, "
-                                              "net, parallel, ffi, random, tty, serial, irq, mmio)", t));
+                                              "net, parallel, ffi, random, tty, serial, irq, mmio, proc, exec)", t));
             ok = false;
             continue;
         }
@@ -5215,7 +5215,7 @@ namespace tcb_detail {
 // Internal call 2 + wcet(callee); call __jot_cap_gate 120, 200 for an operation of the freestanding HAL (Phase 4.9B).
 inline constexpr uint64_t kWcetGateCall = 120;
 inline constexpr uint64_t kWcetHalCall = 200;
-inline constexpr uint64_t gate_call_cost(uint32_t op_id) noexcept { return op_id >= kCapOpHalMin ? kWcetHalCall : kWcetGateCall; }
+inline constexpr uint64_t gate_call_cost(uint32_t op_id) noexcept { return cap_op_is_hal(op_id) ? kWcetHalCall : kWcetGateCall; }
 inline constexpr uint64_t kWcetMaxIters = kWcetMaxBudget;  // more iterations than any admissible budget: unbounded
 
 inline uint64_t sat_add(uint64_t a, uint64_t b) { return a > UINT64_MAX - b ? UINT64_MAX : a + b; }

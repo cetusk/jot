@@ -20,7 +20,7 @@
 // jot_cap_dispatch_impl re-checks everything at run time (defense in depth):
 //   1. ctx is this thread's live supervised KernelCtx, ctx->cap_ctx its CapContext, and the region bounds in
 //      the (unit-writable) KernelCtx still equal the host's own copy               -> cap.bad_context
-//   2. op_id in 1..53 and required_cap_bit(op_id) in effective_caps = granted & allowed -> cap.permission_denied
+//   2. op_id in 1..54 or 64..71 and required_cap_bit(op_id) in effective_caps = granted & allowed -> cap.permission_denied
 //   3. io_ops < max_io_ops (else the watchdog, if any, trips QuotaExceeded)         -> cap.quota_exceeded
 //   4. every (ptr, len) lies inside ONE live region argument; output buffers inside a writable one. Phase 4.6R: for a unit
 //      that uses local.buf also inside the verified frames on the stack, [stack_lo, stack_hi): from the rsp of the function
@@ -87,6 +87,7 @@
 
 #include "jot_cap_fs.hpp"  // after winsock2.h
 #include "jot_cap_sys.hpp"
+#include "jot_cap_proc.hpp"
 
 #include <immintrin.h>  // Phase 4.4B: _mm_getcsr / _mm_setcsr (a worker runs under the caller's MXCSR)
 
@@ -136,7 +137,8 @@ static_assert(kCapStdio == 1u && kCapFsRead == 2u && kCapFsWrite == 4u && kCapCl
 static_assert(kCapEnv == 64u && kCapAlloc == 128u && kCapNet == 256u && kCapParallel == 512u && kCapFfi == 1024u &&
                   kIoCapsMask == (kKnownCapsMask & ~uint32_t(kCapWatchdog)),
               "PHASE_4_4_SPEC section 1 capability bit assignment");
-static_assert(kCapRandom == 2048u && kCapTty == 4096u && kHostedCapsMask == 8191u, "PHASE_4_7_SPEC section A1 capability bit assignment");
+static_assert(kCapRandom == 2048u && kCapTty == 4096u, "PHASE_4_7_SPEC section A1 capability bit assignment");
+static_assert(kCapProc == 65536u && kCapExec == 131072u && kHostedCapsMask == 0x31FFFu, "PHASE_4_10C_SPEC section 2.1 capability bit assignment");
 static_assert(kOpStdioWrite == 1 && kOpStdioRead == 2 && kOpFsRead == 3 && kOpFsWrite == 4 && kOpClockNs == 5 && kOpArgsCopy == 6 &&
                   kOpArgsCount == 7 && kOpFsWriteExec == 8,
               "PHASE_2_4_SPEC / PHASE_S2_SPEC capability operation ids");
@@ -369,6 +371,7 @@ struct CapTelemetry {
     // Phase 4.7C: the cap.last_error() word, (CapErrKind << 32) | os_errno of the last operation; 0 after a success
     uint64_t last_error_code = 0;
     uint64_t failures = 0;   // failed operations (the dispatcher compares it around a call)
+    bool timed_out = false;  // Phase 4.10C: the operation succeeded with 0 because its timeout passed (cap.proc_io): last_error reads Timeout
 };
 
 // =====================================================================================
@@ -421,6 +424,9 @@ struct CapResources {
     std::array<File, kCapHandleSlots> files{};
     std::array<Arena, kCapHandleSlots> arenas{};
     std::array<Sock, kCapHandleSlots> socks{};
+    // Phase 4.10C: child processes (killed and reaped with the context) and loaded pure-unit libraries
+    std::array<cap_detail::ChildProc, kProcSlots> procs{};
+    std::array<cap_detail::ExecModule, kExecSlots> execs{};
     uint64_t alloc_bytes = 0;  // committed bytes (whole pages) over every live arena
     CapResources() {
         for (File& f : files) f.h = kNoFile;
@@ -462,6 +468,8 @@ struct CapResources {
             if (k.kind != 0) close_sock(k.s);
             k = Sock{};
         }
+        for (cap_detail::ChildProc& p : procs) p.close();
+        for (cap_detail::ExecModule& m : execs) m.unload();
         alloc_bytes = 0;
     }
 };
@@ -770,6 +778,7 @@ inline bool file_write(OsFd::Raw h, const uint8_t* from, uint64_t len, uint64_t&
 }
 
 inline uint64_t dispatch44(CapContext& c, uint32_t op_id, const std::array<uint64_t, abi::kCapArgsMax>& a) noexcept;
+inline uint64_t dispatch_hi(CapContext& c, uint32_t op_id, const std::array<uint64_t, abi::kCapArgsMax>& a) noexcept;
 
 inline uint64_t dispatch_live(uint32_t op_id, abi::KernelCtx* ctx, uint64_t caller_rsp) noexcept {
     // ---- 1. this thread's live supervised context, unmodified bounds -------------------------
@@ -787,7 +796,7 @@ inline uint64_t dispatch_live(uint32_t op_id, abi::KernelCtx* ctx, uint64_t call
     const CapPolicy& P = *c.policy;
     // ---- 2. permission -------------------------------------------------------------------------
     const uint32_t need = required_cap_bit(op_id);
-    if (op_id < kCapOpMin || op_id > kCapOpHostedLast || need == kCapNone || (need & c.effective_caps) == 0) {
+    if (!cap_op_is_hosted(op_id) || need == kCapNone || (need & c.effective_caps) == 0) {
         return fail(c, "cap.permission_denied");
     }
     // ---- 3. operation quota --------------------------------------------------------------------
@@ -808,7 +817,7 @@ inline uint64_t dispatch_live(uint32_t op_id, abi::KernelCtx* ctx, uint64_t call
             w[4] = ext->cap_args_ext[0];
             w[5] = ext->cap_args_ext[1];
         }
-        return dispatch44(c, op_id, w);
+        return op_id >= kCapOpHiMin ? dispatch_hi(c, op_id, w) : dispatch44(c, op_id, w);
     }
     auto bytes_ok = [&](uint64_t len) {
         if (len > P.max_io_bytes || c.telemetry.io_bytes > P.max_io_bytes - len) {
@@ -1835,6 +1844,257 @@ inline uint64_t dispatch44(CapContext& c, uint32_t op_id, const std::array<uint6
     }
 }
 
+// =====================================================================================
+// Phase 4.10C operations (PHASE_4_10C_SPEC sections 2.2 and 2.3): child processes and the sealed loader. Permission, the
+// operation quota and the KernelCtx integrity were already checked by dispatch_live().
+// =====================================================================================
+// One argument of a CallFrame that names memory, resolved to the addresses the kernel receives.
+struct ExecSlice {
+    uint64_t base = 0, len = 0;
+    bool write = false;
+    bool overlaps(const ExecSlice& o) const noexcept { return len != 0 && o.len != 0 && base < o.base + o.len && o.base < base + len; }
+};
+// CallFrame argument i of `f`. nullptr, or the failure code.
+inline const char* exec_argument(CapContext& c, const uint64_t* f, uint64_t i, uint64_t& value, ExecSlice& s) noexcept {
+    const uint64_t kind = f[4 + 4 * i], val = f[5 + 4 * i], off = f[6 + 4 * i], len = f[7 + 4 * i];
+    s = ExecSlice{};
+    value = val;
+    switch (kind) {
+        case kExecArgScalar:
+        case kExecArgScalarFp: return off == 0 && len == 0 ? nullptr : "cap.exec_frame";
+        case kExecArgRegion:
+        case kExecArgRegionMut: {
+            s.write = kind == kExecArgRegionMut;
+            if (val >= c.region_count || val >= abi::kKernelCtxMaxRegions) return "cap.exec_frame";
+            const auto& r = c.regions[size_t(val)];
+            if (off > r.bytes || len > r.bytes - off || (s.write && !r.writable)) return "cap.buffer_bounds";
+            s.base = uint64_t(r.base) + off;
+            break;
+        }
+        case kExecArgArena:
+        case kExecArgArenaMut: {
+            s.write = kind == kExecArgArenaMut;
+            const uint64_t slot = cap_handle_slot(val);
+            const CapResources::Arena* r = c.res && slot >= 1 && slot <= kCapHandleSlots ? &c.res->arenas[size_t(slot - 1)] : nullptr;
+            if (r == nullptr || r->base == nullptr || val != cap_handle(r->gen, slot)) return "cap.bad_handle";
+            if (off > r->cur || len > r->cur - off) return "cap.buffer_bounds";
+            s.base = uint64_t(uintptr_t(r->base)) + off;
+            break;
+        }
+        default: return "cap.exec_frame";
+    }
+    s.len = len;
+    value = s.base;
+    return nullptr;
+}
+
+inline uint64_t exec_call(CapContext& c, uint64_t handle, uint64_t frame, uint64_t frame_bytes) noexcept {
+    if (!in_bounds(c, frame, frame_bytes, true)) return fail(c, "cap.buffer_bounds");
+    const uint64_t slot = cap_handle_slot(handle);
+    const ExecModule* m = c.res && slot >= 1 && slot <= kExecSlots ? &c.res->execs[size_t(slot - 1)] : nullptr;
+    if (m == nullptr || m->base == nullptr || handle != cap_handle(m->gen, slot)) return fail(c, "cap.bad_handle");
+    uint64_t f[kExecFrameBytes / 8];
+    if (frame_bytes < sizeof(f)) return fail(c, "cap.exec_frame");
+    std::memcpy(f, reinterpret_cast<const void*>(uintptr_t(frame)), sizeof(f));
+    const uint64_t argc = f[2];
+    if (argc > kExecArgsMax || f[3] != 0) return fail(c, "cap.exec_frame");
+    // The frame itself is a writable slice of the call: its results are stored after the kernel returned.
+    std::array<ExecSlice, kExecArgsMax + 1> s{};
+    std::array<uint64_t, kExecArgsMax> v{};
+    s[kExecArgsMax] = ExecSlice{frame, sizeof(f), true};
+    for (uint64_t i = 0; i < argc; ++i) {
+        if (const char* e = exec_argument(c, f, i, v[size_t(i)], s[size_t(i)])) return fail(c, e);
+    }
+    for (size_t i = 0; i < s.size(); ++i) {
+        for (size_t j = 0; j < s.size(); ++j) {
+            if (i != j && s[i].write && s[i].overlaps(s[j])) return fail(c, "cap.exec_alias");
+        }
+    }
+    if (c.watchdog != nullptr && c.watchdog->tripped()) return fail(c, "cap.watchdog_tripped");
+    abi::KernelCtxExt child{};
+    ExecCall call{.entry = m->entry, .r10 = m->pool};
+    if (m->sysv) {  // integer and floating-point registers are numbered separately, what is left goes to the stack in order
+        size_t ni = 0, nf = 0, ns = 0;
+        for (size_t i = 0; i < argc; ++i) {
+            const bool fp = f[4 + 4 * i] == kExecArgScalarFp;
+            if (fp && nf < 8) call.xmm[nf++] = v[i];
+            else if (!fp && ni < 6) call.gpr[ni++] = v[i];
+            else call.stack[ns++] = v[i];
+        }
+    } else {  // rcx / xmm0, rdx / xmm1, r8 / xmm2, r9 / xmm3, then the stack behind the home space
+        static constexpr size_t kReg[4] = {3, 2, 4, 5};
+        for (size_t i = 0; i < argc; ++i) {
+            if (i < 4) call.gpr[kReg[i]] = call.xmm[i] = v[i];
+            else call.stack[i] = v[i];
+        }
+    }
+    if (!m->stage1) {
+        child.base.rodata = reinterpret_cast<const abi::JotRodata*>(uintptr_t(m->ro));
+        child.base.const_pool = reinterpret_cast<const uint8_t*>(uintptr_t(m->pool));
+        child.base.watchdog_flag = c.ctx->watchdog_flag;
+        for (size_t i = 0; i < argc; ++i) {
+            (i < abi::kKernelCtxCoreArgs ? child.base.arg[i] : child.arg_ext[i - abi::kKernelCtxCoreArgs]) = v[i];
+            const uint64_t kind = f[4 + 4 * i];
+            if (kind == kExecArgScalar || kind == kExecArgScalarFp || child.base.region_count >= abi::kKernelCtxMaxRegions) continue;
+            child.base.region_bounds[child.base.region_count++] = {uintptr_t(s[i].base), size_t(s[i].len), s[i].write};
+        }
+        call.gpr[5] = uint64_t(reinterpret_cast<uintptr_t>(&child));
+    }
+    if (!exec_enter(call)) return fail(c, "cap.io_error");
+    // A kernel without a result leaves whatever it computed last in rax, possibly an address inside a buffer it was handed:
+    // no such value reaches the unit.
+    const uint64_t rax = call.rax, here = uint64_t(reinterpret_cast<uintptr_t>(&call));
+    bool address = m->holds(rax) || (rax >= here - (1u << 20) && rax < here + (1u << 16));
+    for (const ExecSlice& q : s) address = address || (q.base != 0 && rax >= q.base && rax <= q.base + q.len);
+    const uint64_t res[2] = {address ? 0 : rax, call.xmm0};
+    std::memcpy(reinterpret_cast<void*>(uintptr_t(frame)), res, sizeof(res));
+    return 0;
+}
+
+inline uint64_t dispatch_hi(CapContext& c, uint32_t op_id, const std::array<uint64_t, abi::kCapArgsMax>& a) noexcept {
+    using Deadline = std::chrono::steady_clock::time_point;
+    const CapPolicy& P = *c.policy;
+    const auto ptr = [](uint64_t v) { return reinterpret_cast<uint8_t*>(uintptr_t(v)); };
+    const auto bytes_ok = [&](uint64_t len) {
+        if (len > P.max_io_bytes || c.telemetry.io_bytes > P.max_io_bytes - len) {
+            if (c.watchdog) c.watchdog->trip_quota();
+            return false;
+        }
+        return true;
+    };
+    const auto tripped = [&] { return c.watchdog != nullptr && c.watchdog->tripped(); };
+    const auto deadline_in = [](uint64_t ms) -> Deadline {
+        return std::chrono::steady_clock::now() + std::chrono::milliseconds(std::min(ms, kProcTimeoutMaxMs));
+    };
+    // Between two looks at a child: false once the deadline has passed.
+    const auto pause = [](Deadline until) {
+        if (std::chrono::steady_clock::now() >= until) return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        return true;
+    };
+    try {
+        const auto res = [&]() -> CapResources& {
+            if (!c.res) c.res = std::make_unique<CapResources>();
+            return *c.res;
+        };
+        const auto proc = [&](uint64_t h) -> ChildProc* {
+            const uint64_t slot = cap_handle_slot(h);
+            ChildProc* p = c.res && slot >= 1 && slot <= kProcSlots ? &c.res->procs[size_t(slot - 1)] : nullptr;
+            return p && p->used && h == cap_handle(p->gen, slot) ? p : nullptr;
+        };
+        switch (op_id) {
+            case kOpProcSpawn: {  // (exe, exe_len, argv, argv_len, env, env_len) -> handle
+                if (!in_bounds(c, a[0], a[1], false) || !in_bounds(c, a[2], a[3], false) || !in_bounds(c, a[4], a[5], false)) return fail(c, "cap.buffer_bounds");
+                const auto text = [&](size_t k) { return std::string_view(reinterpret_cast<const char*>(ptr(a[k])), size_t(a[k + 1])); };
+                if (a[1] == 0 || a[1] > kProcPathMax || text(0).find('\0') != std::string_view::npos) return fail(c, "cap.bad_path");
+                if (a[3] > kProcPackMax || a[5] > kProcPackMax) return fail(c, "cap.proc_args");
+                const std::vector<std::string> args = split_pack(text(2));
+                std::optional<std::vector<std::string>> env;
+                if (a[5] != 0) env = a[5] == 1 && *ptr(a[4]) == 0 ? std::vector<std::string>{} : split_pack(text(4));
+                if (args.size() > kProcArgsMax || (env && env->size() > kProcArgsMax)) return fail(c, "cap.proc_args");
+                for (const std::string& e : env ? *env : std::vector<std::string>{}) {
+                    if (e.find('=') == std::string::npos || e.front() == '=') return fail(c, "cap.proc_args");
+                }
+                auto& T = res().procs;
+                const auto it = std::ranges::find_if(T, [](const ChildProc& p) { return !p.used; });
+                if (it == T.end()) return fail(c, "cap.handles_exhausted");
+                if (const char* e = it->spawn(std::string(text(0)), args, env)) return fail(c, e);
+                return cap_handle(it->gen, uint64_t(it - T.begin()) + 1);
+            }
+            case kOpProcIo: {  // (handle, stream_op, buf, len, timeout_ms)
+                const uint64_t what = a[1], len = a[3];
+                if (!in_bounds(c, a[2], len, true)) return fail(c, "cap.buffer_bounds");
+                ChildProc* p = proc(a[0]);
+                if (!p) return fail(c, "cap.bad_handle");
+                if (what > kProcIoPoll || (what >= kProcIoCloseStdin && len != 0) || (what == kProcIoWrite && !p->stdin_open())) return fail(c, "cap.proc_stream");
+                if (what == kProcIoCloseStdin) {
+                    p->close_stdin();
+                    return 0;
+                }
+                if (what != kProcIoPoll && !bytes_ok(len)) return fail(c, "cap.quota_exceeded");
+                if (what != kProcIoPoll && len == 0) return 0;
+                const Deadline until = deadline_in(a[4]);
+                uint64_t done = 0;
+                for (;;) {
+                    if (tripped()) return fail(c, "cap.watchdog_tripped");
+                    if (what == kProcIoPoll) {
+                        uint64_t r = p->ended() ? kProcExited : 0;
+                        for (int s = 1; s <= 2; ++s) {
+                            if (p->stream_open(s) && p->readable(s, 0) != 0) r |= s == 1 ? kProcReadyOut : kProcReadyErr;
+                        }
+                        if (r != 0 || !pause(until)) return r;
+                        continue;
+                    }
+                    if (what == kProcIoWrite) {
+                        const int64_t n = p->write(ptr(a[2]) + done, len - done);
+                        if (n < 0) {
+                            c.telemetry.io_bytes += done;
+                            return fail(c, "cap.io_error");
+                        }
+                        done += uint64_t(n);
+                        if (done < len && (n > 0 || pause(until))) continue;
+                        c.telemetry.io_bytes += done;
+                        c.telemetry.timed_out = done == 0;
+                        return done;
+                    }
+                    const int s = int(what);
+                    int64_t n = p->readable(s, 0);
+                    if (n > 0) n = p->read(s, ptr(a[2]), len);
+                    else if (n == 0 && pause(until)) continue;
+                    else if (n == 0) c.telemetry.timed_out = true;
+                    else if (n == ChildProc::kEof) n = 0;
+                    if (n < 0) return fail(c, "cap.io_error");
+                    if (n == 0 && !c.telemetry.timed_out) p->end_stream(s);
+                    c.telemetry.io_bytes += uint64_t(n);
+                    return uint64_t(n);
+                }
+            }
+            case kOpProcWait: {  // (handle, timeout_ms, out u64[2]) -> 0
+                if (!in_bounds(c, a[2], 16, true)) return fail(c, "cap.buffer_bounds");
+                ChildProc* p = proc(a[0]);
+                if (!p) return fail(c, "cap.bad_handle");
+                const Deadline until = deadline_in(a[1]);
+                bool ended = p->ended();
+                while (!ended && !tripped() && pause(until)) ended = p->ended();
+                const uint64_t st[2] = {ended ? 1u : 0u, ended ? p->exit_code() : 0u};
+                std::memcpy(ptr(a[2]), st, sizeof(st));
+                return ended ? 0 : fail(c, tripped() ? "cap.watchdog_tripped" : "cap.timeout");
+            }
+            case kOpProcKill:
+            case kOpProcClose: {
+                ChildProc* p = proc(a[0]);
+                if (!p) return fail(c, "cap.bad_handle");
+                if (op_id == kOpProcKill) p->kill();
+                else p->close();
+                return 0;
+            }
+            case kOpExecLoad: {  // (image, len, expect, 64) -> handle
+                if (!in_bounds(c, a[0], a[1], false) || !in_bounds(c, a[2], a[3], false)) return fail(c, "cap.buffer_bounds");
+                if (a[3] != kExecExpectBytes) return fail(c, "cap.exec_expect");
+                auto& T = res().execs;
+                const auto it = std::ranges::find_if(T, [](const ExecModule& m) { return m.base == nullptr; });
+                if (it == T.end()) return fail(c, "cap.handles_exhausted");
+                const std::span<const uint8_t> img(ptr(a[0]), size_t(a[1]));
+                const auto x = check_exec_image(img, ptr(a[2]));
+                if (!x) return fail(c, x.error());
+                if (const char* e = map_exec_image(img, *x, *it)) return fail(c, e);
+                return cap_handle(it->gen, uint64_t(it - T.begin()) + 1);
+            }
+            case kOpExecCall: return exec_call(c, a[0], a[1], a[2]);
+            case kOpExecFree: {
+                const uint64_t slot = cap_handle_slot(a[0]);
+                ExecModule* m = c.res && slot >= 1 && slot <= kExecSlots ? &c.res->execs[size_t(slot - 1)] : nullptr;
+                if (m == nullptr || m->base == nullptr || a[0] != cap_handle(m->gen, slot)) return fail(c, "cap.bad_handle");
+                m->unload();
+                return 0;
+            }
+            default: return fail(c, "cap.permission_denied");
+        }
+    } catch (...) {
+        return fail(c, "cap.io_error");
+    }
+}
+
 // ---- Phase 4.7C: the dispatcher every gate call enters --------------------------------------------------------------------
 // The live dispatcher above, plus the cap.last_error() word (0 after a success; kErrTimeout after a receive / key read that
 // timed out, which is no failure), and record / replay (CapPolicy::trace).
@@ -1845,16 +2105,38 @@ inline bool trace_counted(uint32_t op, size_t k) noexcept {
     switch (op) {
         case kOpStdioRead: return k == 0;
         case kOpArgsCopy: case kOpFsFdRead: case kOpFsFdReadAt: case kOpNetRecv: case kOpNetRecvAt: case kOpNetUdpRecvFrom: return k == 1;
-        case kOpFsRead: case kOpEnvGet: case kOpFsReaddir: case kOpNetResolve: return k == 2;
+        case kOpFsRead: case kOpEnvGet: case kOpFsReaddir: case kOpNetResolve: case kOpProcIo: return k == 2;
         default: return false;
     }
 }
+// Phase 4.10C: the kind 2 slice of CallFrame argument i of a cap.exec_call is recorded as buffer kTraceExecSlice + i.
+inline constexpr size_t kTraceExecSlice = 8;
+inline constexpr size_t kTraceBuffers = kTraceExecSlice + size_t(kExecArgsMax);
 // The bytes [from, from + len) the host wrote into argument k of a call with result `ret` (false: none to record). Phase 4.7.5:
 // the whole of [w[k], w[k] + off + len) lies in one region (slice_in_bounds: an offset neither wraps nor steps into a
 // neighbouring region), 0 < len <= 2^32, and a counted read records only the prefix its result says it stored.
 inline bool trace_buffer(const CapContext& c, uint32_t op, size_t k, const std::array<uint64_t, abi::kCapArgsMax>& w, uint64_t ret,
                          uint64_t& from, uint64_t& len) noexcept {
     const CapOpInfo* o = cap_op_info(op);
+    if (op == kOpExecCall && k == 1) {  // the two result words; the rest of the CallFrame is the unit's own
+        from = w[1];
+        len = 16;
+        return in_bounds(c, w[1], w[2], true) && w[2] >= kExecFrameBytes;
+    }
+    if (op == kOpExecCall && k >= kTraceExecSlice) {  // what the kernel stored through CallFrame argument k - kTraceExecSlice
+        const uint64_t i = k - kTraceExecSlice;
+        if (!in_bounds(c, w[1], w[2], true) || w[2] < kExecFrameBytes) return false;
+        uint64_t f[kExecFrameBytes / 8], base = 0;
+        std::memcpy(f, reinterpret_cast<const void*>(uintptr_t(w[1])), sizeof(f));
+        ExecSlice s;
+        // an arena has no life in a replay: its bytes reach the unit through cap.arena_read, which is recorded itself
+        if (i >= kExecArgsMax || i >= f[2] || f[4 + 4 * i] != kExecArgRegionMut) return false;
+        if (exec_argument(const_cast<CapContext&>(c), f, i, base, s) != nullptr) return false;
+        from = s.base;
+        len = s.len;
+        return len != 0 && len <= (uint64_t(1) << 32);
+    }
+    if (op == kOpProcIo && w[1] != kProcIoRead && w[1] != kProcIoReadErr) return false;  // the buffer is input
     if (o == nullptr || k >= o->sig.size()) return false;
     const char kind = o->sig[k];
     if (op == kOpFfiCall) {  // a WriteBuf argument of the slot's policy, its length a Scalar argument
@@ -2000,12 +2282,13 @@ inline uint64_t dispatch(uint32_t op_id, abi::KernelCtx* ctx, uint64_t caller_rs
 #endif
     if (t != nullptr) trace_watchdog(*c, *t, t->seq);
     const uint64_t failures = c != nullptr ? c->telemetry.failures : 0;
+    if (c != nullptr) c->telemetry.timed_out = false;
     const uint64_t r = dispatch_live(op_id, ctx, caller_rsp);
     if (c == nullptr) return r;
     // Phase 4.7.5: UINT64_MAX - 1 is a timeout only for the operations whose contract says so (a receive or a key read); any
     // other operation (cap.parallel_for's worker sum, cap.ffi_call's result) may return that value as an ordinary success
     const bool timed = op_id == kOpNetRecv || op_id == kOpNetRecvAt || op_id == kOpNetUdpRecvFrom || op_id == kOpTtyReadKey;
-    if (c->telemetry.failures == failures && op_id != kOpLastError) c->telemetry.last_error_code = timed && r == kNetTimeout ? cap_err_pack(kErrTimeout, 0) : 0;
+    if (c->telemetry.failures == failures && op_id != kOpLastError) c->telemetry.last_error_code = (timed && r == kNetTimeout) || c->telemetry.timed_out ? cap_err_pack(kErrTimeout, 0) : 0;
     if (t != nullptr && !t->replay) {
         try {
             CapTraceEntry e;
@@ -2019,8 +2302,10 @@ inline uint64_t dispatch(uint32_t op_id, abi::KernelCtx* ctx, uint64_t caller_rs
             if (failed) e.error = c->telemetry.last_error;
             e.io_ops = c->telemetry.io_ops;
             e.io_bytes = c->telemetry.io_bytes;
-            // Phase 4.7.5: a failed or timed-out call stored nothing the unit may rely on: no buffer snapshot
-            for (size_t k = 0; k < abi::kCapArgsMax && !failed && !(timed && r == kNetTimeout); ++k) {
+            // Phase 4.7.5: a failed or timed-out call stored nothing the unit may rely on: no buffer snapshot. Phase 4.10C:
+            // except cap.proc_wait, which reports a child that still runs as a Timeout failure and [0] = 0
+            const bool stored = (!failed && !(timed && r == kNetTimeout)) || op_id == kOpProcWait;
+            for (size_t k = 0; k < (op_id == kOpExecCall ? kTraceBuffers : abi::kCapArgsMax) && stored; ++k) {
                 uint64_t from = 0, len = 0;
                 if (trace_buffer(*c, op_id, k, w, r, from, len)) e.writes.emplace_back(uint8_t(k), std::string(reinterpret_cast<const char*>(uintptr_t(from)), size_t(len)));
             }

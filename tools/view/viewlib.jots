@@ -1,8 +1,9 @@
 @import "lib/json.jots"
-@const bytes JV_TEXT = utf8("truefalsenone, \"stdio\"\"fs_read\"\"fs_write\"\"clock\"\"args\"\"watchdog\"\"env\"\"alloc\"\"net\"\"parallel\"\"ffi\"\"random\"\"tty\"fncap.parallel_forwaveaxiombooli8i16i32i64u8u16u32u64f32f64tostepunrolliterstepsmax_stepsalignlocal.store.vec_ntfence.wave.whilewave.switchwave.casewave.defaultwave.condconst.lenload.fieldstore.fieldload.elemstore.elemstruct.storestruct.load_elemenum.gpu.arena.call.proof.borrowabi.wave.break =  -> voidregion<region_mut<wave.return_voidwave.for bit.andstruct.load_fieldproof.stack_bound(call.direct({\"caller\":\"\",\"callee\":,\"call_line\":null,\"inlined\":,\"skip_reason\":} line     -  INLINED\n  SKIPPED: @wave@fn malformed @fn headerresult is not a scalara parameter without a typea parameter is neither a scalar nor a regiona parameter is named like a statement keywordmore than 8 parametersa cap.parallel_for worker or named by the @axiom contractmore than 24 statementsno single exit (the last statement has a block)wave.return_void in a function with a resultno single exit (the last statement is no wave.return)the returned value is no SSA namenot pure (cap.*, local.buf, wave.while, wave.switch, call.direct, ...) or several wave.returna region index masked against a parameter (bit.and pow2 rule)the returned value is not defined by the bodyargument count differs from the @fn's parametersthe callee has a wave.for and the call is inside a loopthe caller's budget (32 expansions, 512 statements) is spenta void callee's result is usedan argument is no SSA value, caller parameter or integer literal (regions: a caller parameter)a parameter bound in a proof.* / wave.for header receives no caller parameter or literalthe caller would exceed 512 statementsnot an @fn of the moduleunitcap.granttopologyfp.mode(req proof.zero_alloc()req proof.wcet_cycles(gpu.block(proof.bounds(max_bytessize@offset(tag_offsetpayload_offset@tag(\"serial\"\"irq\"\"mmio\"")
-@const bytes JV_CAPOPS = utf8("stdio_write\0stdio_read\0fs_read\0fs_write\0clock_ns\0args_copy\0args_count\0fs_write_exec\0stderr_write\0env_get\0sleep_ns\0fs_open\0fs_fd_read\0fs_fd_write\0fs_seek\0fs_close\0fs_stat\0fs_mkdir\0fs_remove\0fs_readdir\0arena_create\0arena_grow\0arena_len\0arena_read\0arena_write\0arena_free\0net_tcp_listen\0net_local_port\0net_tcp_accept\0net_tcp_connect\0net_send\0net_recv\0net_close\0net_udp_bind\0net_udp_send_to\0net_udp_recv_from\0ffi_call\0parallel_for\0random_bytes\0clock_wall_ns\0fs_sync\0fs_rename\0fs_truncate\0stdio_write_at\0fs_fd_read_at\0fs_fd_write_at\0net_send_at\0net_recv_at\0net_poll\0net_resolve\0tty_mode\0tty_read_key\0tty_size\0last_error\0hal_serial_write\0hal_ticks\0hal_wait_irq\0hal_irq_stats\0hal_port_in\0hal_port_out\0hal_mmio_read32\0hal_mmio_write32\0hal_halt\0watchdog_poll\0")
-@const bytes JV_CAPLO = hex(0101020408101004014008060204060602040402808080808080000000000000000000000000000804040401020400000000000000df00000000000000000020)
-@const bytes JV_CAPHI = hex(0000000000000000000000000000000000000000000000000000010101010101010101010402080000000000000001010101101010ff20404040808080804000)
+@const bytes JV_TEXT = utf8("truefalsenone, \"stdio\"\"fs_read\"\"fs_write\"\"clock\"\"args\"\"watchdog\"\"env\"\"alloc\"\"net\"\"parallel\"\"ffi\"\"random\"\"tty\"fncap.parallel_forwaveaxiombooli8i16i32i64u8u16u32u64f32f64tostepunrolliterstepsmax_stepsalignlocal.store.vec_ntfence.wave.whilewave.switchwave.casewave.defaultwave.condconst.lenload.fieldstore.fieldload.elemstore.elemstruct.storestruct.load_elemenum.gpu.arena.call.proof.borrowabi.wave.break =  -> voidregion<region_mut<wave.return_voidwave.for bit.andstruct.load_fieldproof.stack_bound(call.direct({\"caller\":\"\",\"callee\":,\"call_line\":null,\"inlined\":,\"skip_reason\":} line     -  INLINED\n  SKIPPED: @wave@fn malformed @fn headerresult is not a scalara parameter without a typea parameter is neither a scalar nor a regiona parameter is named like a statement keywordmore than 8 parametersa cap.parallel_for worker or named by the @axiom contractmore than 24 statementsno single exit (the last statement has a block)wave.return_void in a function with a resultno single exit (the last statement is no wave.return)the returned value is no SSA namenot pure (cap.*, local.buf, wave.while, wave.switch, call.direct, ...) or several wave.returna region index masked against a parameter (bit.and pow2 rule)the returned value is not defined by the bodyargument count differs from the @fn's parametersthe callee has a wave.for and the call is inside a loopthe caller's budget (32 expansions, 512 statements) is spenta void callee's result is usedan argument is no SSA value, caller parameter or integer literal (regions: a caller parameter)a parameter bound in a proof.* / wave.for header receives no caller parameter or literalthe caller would exceed 512 statementsnot an @fn of the moduleunitcap.granttopologyfp.mode(req proof.zero_alloc()req proof.wcet_cycles(gpu.block(proof.bounds(max_bytessize@offset(tag_offsetpayload_offset@tag(\"serial\"\"irq\"\"mmio\"\"proc\"\"exec\"")
+@const bytes JV_CAPOPS = utf8("stdio_write\0stdio_read\0fs_read\0fs_write\0clock_ns\0args_copy\0args_count\0fs_write_exec\0stderr_write\0env_get\0sleep_ns\0fs_open\0fs_fd_read\0fs_fd_write\0fs_seek\0fs_close\0fs_stat\0fs_mkdir\0fs_remove\0fs_readdir\0arena_create\0arena_grow\0arena_len\0arena_read\0arena_write\0arena_free\0net_tcp_listen\0net_local_port\0net_tcp_accept\0net_tcp_connect\0net_send\0net_recv\0net_close\0net_udp_bind\0net_udp_send_to\0net_udp_recv_from\0ffi_call\0parallel_for\0random_bytes\0clock_wall_ns\0fs_sync\0fs_rename\0fs_truncate\0stdio_write_at\0fs_fd_read_at\0fs_fd_write_at\0net_send_at\0net_recv_at\0net_poll\0net_resolve\0tty_mode\0tty_read_key\0tty_size\0last_error\0hal_serial_write\0hal_ticks\0hal_wait_irq\0hal_irq_stats\0hal_port_in\0hal_port_out\0hal_mmio_read32\0hal_mmio_write32\0hal_halt\0proc_spawn\0proc_io\0proc_wait\0proc_kill\0proc_close\0exec_load\0exec_call\0exec_free\0watchdog_poll\0")
+@const bytes JV_CAPLO = hex(0101020408101004014008060204060602040402808080808080000000000000000000000000000804040401020400000000000000df000000000000000000000000000000000020)
+@const bytes JV_CAPHI = hex(0000000000000000000000000000000000000000000000000000010101010101010101010402080000000000000001010101101010ff204040408080808040000000000000000000)
+@const bytes JV_CAPXT = hex(000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000003000000000000000000010101010102020200)
 @fn jv_olit(O:region_mut<u8,4194304>, W:region_mut<u64,4194304>, off:u64, n:u64) -> void {
   proof.stack_bound(256)
   %t1:u64 = load.scalar<u64>(W, 64)
@@ -20,7 +21,7 @@
     %c9:bool = cmp.lt(%w8, %t4)
     wave.cond(%c9)
     %t10:u64 = iadd(off, %w8)
-    %c11:bool = cmp.lt(%t10, 1853)
+    %c11:bool = cmp.lt(%t10, 1865)
     %t12:u64 = select.scalar(%c11, %t10, 0)
     %b13:u8 = const.load<u8>(JV_TEXT, %t12)
     %t14:u64 = cast.zext<u64>(%b13)
@@ -51,7 +52,7 @@
     %c9:bool = cmp.lt(%w8, %t4)
     wave.cond(%c9)
     %t10:u64 = iadd(off, %w8)
-    %c11:bool = cmp.lt(%t10, 1853)
+    %c11:bool = cmp.lt(%t10, 1865)
     %t12:u64 = select.scalar(%c11, %t10, 0)
     %b13:u8 = const.load<u8>(JV_TEXT, %t12)
     %t14:u64 = cast.zext<u64>(%b13)
@@ -84,7 +85,7 @@
     %b11:u8 = load.scalar<u8>(H, %i10)
     %t12:u64 = cast.zext<u64>(%b11)
     %t13:u64 = iadd(toff, %w4)
-    %c14:bool = cmp.lt(%t13, 1853)
+    %c14:bool = cmp.lt(%t13, 1865)
     %t15:u64 = select.scalar(%c14, %t13, 0)
     %b16:u8 = const.load<u8>(JV_TEXT, %t15)
     %t17:u64 = cast.zext<u64>(%b16)
@@ -116,7 +117,7 @@
     %b11:u8 = load.scalar<u8>(H, %i10)
     %t12:u64 = cast.zext<u64>(%b11)
     %t13:u64 = iadd(toff, %w4)
-    %c14:bool = cmp.lt(%t13, 1853)
+    %c14:bool = cmp.lt(%t13, 1865)
     %t15:u64 = select.scalar(%c14, %t13, 0)
     %b16:u8 = const.load<u8>(JV_TEXT, %t15)
     %t17:u64 = cast.zext<u64>(%b16)
@@ -560,9 +561,9 @@
   wave.return_void
 }
 @fn jv_ocaps(O:region_mut<u8,4194304>, W:region_mut<u64,4194304>, m:u64, json:u64) -> void {
-  proof.stack_bound(1536)
+  proof.stack_bound(1728)
   store.scalar(W, 230, 1)
-  %t1:u64 = bit.and(m, 65535)
+  %t1:u64 = bit.and(m, 262143)
   %c2:bool = cmp.eq(%t1, 0)
   %c3:bool = cmp.eq(json, 0)
   %c4:bool = bit.and(%c2, %c3)
@@ -855,6 +856,42 @@
     }
     wave.else {
       call.direct(jv_olit, O, W, 1848, 4)
+    }
+  }
+  %t150:u64 = bit.shr(m, 16)
+  %t151:u64 = bit.and(%t150, 1)
+  %c152:bool = cmp.ne(%t151, 0)
+  wave.if (%c152) {
+    %t153:u64 = load.scalar<u64>(W, 230)
+    %c154:bool = cmp.eq(%t153, 0)
+    wave.if (%c154) {
+      call.direct(jv_olit, O, W, 13, 2)
+    }
+    store.scalar(W, 230, 0)
+    %c156:bool = cmp.ne(json, 0)
+    wave.if (%c156) {
+      call.direct(jv_olit, O, W, 1853, 6)
+    }
+    wave.else {
+      call.direct(jv_olit, O, W, 1854, 4)
+    }
+  }
+  %t159:u64 = bit.shr(m, 17)
+  %t160:u64 = bit.and(%t159, 1)
+  %c161:bool = cmp.ne(%t160, 0)
+  wave.if (%c161) {
+    %t162:u64 = load.scalar<u64>(W, 230)
+    %c163:bool = cmp.eq(%t162, 0)
+    wave.if (%c163) {
+      call.direct(jv_olit, O, W, 13, 2)
+    }
+    store.scalar(W, 230, 0)
+    %c165:bool = cmp.ne(json, 0)
+    wave.if (%c165) {
+      call.direct(jv_olit, O, W, 1859, 6)
+    }
+    wave.else {
+      call.direct(jv_olit, O, W, 1860, 4)
     }
   }
   wave.return_void
@@ -4234,26 +4271,36 @@
         wave.if (%c78) {
           store.scalar(W, 317, 32768)
         }
-        %t79:u64 = load.scalar<u64>(W, 317)
-        %c80:bool = cmp.eq(%t79, 0)
-        %r81:u64 = call.direct(jv_heq_t, H, W, %t41, %t46, 9, 4)
-        %c82:bool = cmp.eq(%r81, 0)
-        %c83:bool = bit.and(%c80, %c82)
-        wave.if (%c83) {
+        %r79:u64 = call.direct(jv_heq_t, H, W, %t41, %t46, 1854, 4)
+        %c80:bool = cmp.eq(%r79, 1)
+        wave.if (%c80) {
+          store.scalar(W, 317, 65536)
+        }
+        %r81:u64 = call.direct(jv_heq_t, H, W, %t41, %t46, 1860, 4)
+        %c82:bool = cmp.eq(%r81, 1)
+        wave.if (%c82) {
+          store.scalar(W, 317, 131072)
+        }
+        %t83:u64 = load.scalar<u64>(W, 317)
+        %c84:bool = cmp.eq(%t83, 0)
+        %r85:u64 = call.direct(jv_heq_t, H, W, %t41, %t46, 9, 4)
+        %c86:bool = cmp.eq(%r85, 0)
+        %c87:bool = bit.and(%c84, %c86)
+        wave.if (%c87) {
           store.scalar(W, 316, 0)
         }
-        %t84:u64 = load.scalar<u64>(W, 315)
-        %t85:u64 = load.scalar<u64>(W, 317)
-        %t86:u64 = bit.or(%t84, %t85)
-        store.scalar(W, 315, %t86)
-        %w87:u64 = iadd(%w36, 1)
-        wave.yield(%w87)
+        %t88:u64 = load.scalar<u64>(W, 315)
+        %t89:u64 = load.scalar<u64>(W, 317)
+        %t90:u64 = bit.or(%t88, %t89)
+        store.scalar(W, 315, %t90)
+        %w91:u64 = iadd(%w36, 1)
+        wave.yield(%w91)
       }
-      %t88:u64 = load.scalar<u64>(W, 316)
-      %c89:bool = cmp.eq(%t88, 1)
-      wave.if (%c89) {
-        %t90:u64 = load.scalar<u64>(W, 315)
-        store.scalar(W, 307, %t90)
+      %t92:u64 = load.scalar<u64>(W, 316)
+      %c93:bool = cmp.eq(%t92, 1)
+      wave.if (%c93) {
+        %t94:u64 = load.scalar<u64>(W, 315)
+        store.scalar(W, 307, %t94)
       }
     }
   }
@@ -4266,7 +4313,7 @@
   %z1:u64 = const.u64(0)
   wave.while iter(%w2 = %z1) -> (%w2e) {
     proof.terminates(max_steps = 1099511627776)
-    %c3:bool = cmp.lt(%w2, 64)
+    %c3:bool = cmp.lt(%w2, 72)
     %t4:u64 = load.scalar<u64>(W, 318)
     %c5:bool = cmp.eq(%t4, 1073741824)
     %c6:bool = bit.and(%c3, %c5)
@@ -4278,7 +4325,7 @@
       %t9:u64 = load.scalar<u64>(W, 319)
       %t10:u64 = load.scalar<u64>(W, 320)
       %t11:u64 = iadd(%t9, %t10)
-      %c12:bool = cmp.lt(%t11, 749)
+      %c12:bool = cmp.lt(%t11, 829)
       %t13:u64 = select.scalar(%c12, %t11, 0)
       %b14:u8 = const.load<u8>(JV_CAPOPS, %t13)
       %t15:u64 = cast.zext<u64>(%b14)
@@ -4305,7 +4352,7 @@
       wave.cond(%c29)
       %t30:u64 = load.scalar<u64>(W, 319)
       %t31:u64 = iadd(%t30, %w24)
-      %c32:bool = cmp.lt(%t31, 749)
+      %c32:bool = cmp.lt(%t31, 829)
       %t33:u64 = select.scalar(%c32, %t31, 0)
       %b34:u8 = const.load<u8>(JV_CAPOPS, %t33)
       %t35:u64 = cast.zext<u64>(%b34)
@@ -4348,7 +4395,7 @@
     wave.while iter(%w5 = %z4) -> (%w5e) {
       proof.terminates(max_steps = 1099511627776)
       %t6:u64 = load.scalar<u64>(W, 322)
-      %c7:bool = cmp.lt(%t6, 749)
+      %c7:bool = cmp.lt(%t6, 829)
       %t8:u64 = select.scalar(%c7, %t6, 0)
       %b9:u8 = const.load<u8>(JV_CAPOPS, %t8)
       %t10:u64 = cast.zext<u64>(%b9)
@@ -4371,7 +4418,7 @@
     proof.terminates(max_steps = 1099511627776)
     %t20:u64 = load.scalar<u64>(W, 322)
     %t21:u64 = iadd(%t20, %w19)
-    %c22:bool = cmp.lt(%t21, 749)
+    %c22:bool = cmp.lt(%t21, 829)
     %t23:u64 = select.scalar(%c22, %t21, 0)
     %b24:u8 = const.load<u8>(JV_CAPOPS, %t23)
     %t25:u64 = cast.zext<u64>(%b24)
@@ -4379,7 +4426,7 @@
     wave.cond(%c26)
     %t27:u64 = load.scalar<u64>(W, 322)
     %t28:u64 = iadd(%t27, %w19)
-    %c29:bool = cmp.lt(%t28, 749)
+    %c29:bool = cmp.lt(%t28, 829)
     %t30:u64 = select.scalar(%c29, %t28, 0)
     %b31:u8 = const.load<u8>(JV_CAPOPS, %t30)
     %t32:u64 = cast.zext<u64>(%b31)
@@ -4396,14 +4443,18 @@
 }
 @fn jv_capbit_ld(j:u64) -> u64 {
   proof.stack_bound(128)
-  %cjc:bool = cmp.lt(j, 64)
+  %cjc:bool = cmp.lt(j, 72)
   %cj:u64 = select.scalar(%cjc, j, 0)
   %cb0:u8 = const.load<u8>(JV_CAPLO, %cj)
   %cb1:u8 = const.load<u8>(JV_CAPHI, %cj)
   %cl0:u64 = cast.zext<u64>(%cb0)
   %cl1:u64 = cast.zext<u64>(%cb1)
   %ch1:u64 = bit.shl(%cl1, 8)
-  %cbits:u64 = bit.or(%cl0, %ch1)
+  %cb2:u8 = const.load<u8>(JV_CAPXT, %cj)
+  %cl2:u64 = cast.zext<u64>(%cb2)
+  %ch2:u64 = bit.shl(%cl2, 16)
+  %cbl:u64 = bit.or(%cl0, %ch1)
+  %cbits:u64 = bit.or(%cbl, %ch2)
   wave.return(%cbits)
 }
 @fn jv_caphead(H:region_mut<u8,4194304>, W:region_mut<u64,4194304>, i:u64) -> void {
@@ -4501,7 +4552,7 @@
   %t10:u64 = select.scalar(%c9, 0, %r1)
   %r11:u64 = call.direct(jv_opbits, %t10)
   %t12:u64 = select.scalar(%c8, 0, %r11)
-  %c13:bool = cmp.eq(%r1, 63)
+  %c13:bool = cmp.eq(%r1, 71)
   wave.if (%c13) {
     %t14:u64 = load.scalar<u64>(W, 310)
     %t15:u64 = iadd(%t14, 1)

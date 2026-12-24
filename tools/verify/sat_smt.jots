@@ -4672,7 +4672,7 @@
   %t9:u64 = bit.and(%t8, 255)
   %t10:u64 = select.scalar(%c7, 0, %t9)
   %t11:u64 = bit.shr(%r6, 24)
-  %t12:u64 = bit.and(%t11, 16777215)
+  %t12:u64 = bit.and(%t11, 65535)
   %r13:u64 = call.direct(vl_kw, H, W, %t3, %t5, 18456, 34, 0)
   %z14:u64 = const.u64(0)
   wave.while iter(%w15 = %z14) -> (%w15e) {
@@ -4683,7 +4683,7 @@
     %c19:bool = bit.and(%c16, %c18)
     wave.cond(%c19)
     %t20:u64 = iadd(%t12, %w15)
-    %c21:bool = cmp.lt(%t20, 19388)
+    %c21:bool = cmp.lt(%t20, 20210)
     %t22:u64 = select.scalar(%c21, %t20, 0)
     %b23:u8 = const.load<u8>(VL_TEXT, %t22)
     %t24:u64 = cast.zext<u64>(%b23)
@@ -4798,7 +4798,7 @@
   wave.return(%t4)
 }
 @fn so_capq(H:region_mut<u8,4194304>, W:region_mut<u64,4194304>, u:u64) -> u64 {
-  proof.stack_bound(1536)
+  proof.stack_bound(1600)
   %t1:u64 = load.scalar<u64>(W, 196)
   %t2:u64 = load.scalar<u64>(W, 197)
   %t3:u64 = iadd(%t1, %t2)
@@ -4823,9 +4823,9 @@
     %c20:bool = bit.and(%c17, %c19)
     wave.cond(%c20)
     %t21:u64 = bit.shr(%r10, 24)
-    %t22:u64 = bit.and(%t21, 16777215)
+    %t22:u64 = bit.and(%t21, 65535)
     %t23:u64 = iadd(%t22, %w16)
-    %c24:bool = cmp.lt(%t23, 19388)
+    %c24:bool = cmp.lt(%t23, 20210)
     %t25:u64 = select.scalar(%c24, %t23, 0)
     %b26:u8 = const.load<u8>(VL_TEXT, %t25)
     %t27:u64 = cast.zext<u64>(%b26)

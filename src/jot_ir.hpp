@@ -57,14 +57,24 @@ inline void secure_zero(void* p, size_t n) noexcept {
     for (; n != 0; ++b, --n) *b = 0;
 }
 
+// FIPS 180-4: the initial hash value and the round constants (also emitted into the standalone runtime, Phase 4.10C)
+inline constexpr uint32_t kSha256Iv[8] = {0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au, 0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u};
+inline constexpr uint32_t kSha256K[64] = {
+    0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
+    0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u, 0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
+    0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu, 0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
+    0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u, 0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
+    0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u, 0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
+    0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u, 0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
+    0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u, 0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
+    0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u, 0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u};
+
 class Sha256 {
 public:
     Sha256() noexcept { reset(); }
 
     void reset() noexcept {
-        static constexpr uint32_t kInit[8] = {0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
-                                              0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u};
-        std::memcpy(h_, kInit, sizeof(h_));
+        std::memcpy(h_, kSha256Iv, sizeof(h_));
         buf_len_ = 0;
         total_ = 0;
     }
@@ -132,16 +142,6 @@ public:
     }
 
 private:
-    static constexpr uint32_t kK[64] = {
-        0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
-        0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u, 0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
-        0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu, 0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
-        0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u, 0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
-        0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u, 0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
-        0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u, 0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
-        0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u, 0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
-        0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u, 0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u};
-
     void compress(const uint8_t* p) noexcept {
         uint32_t* const w = w_;
         for (int i = 0; i < 16; ++i) {
@@ -157,7 +157,7 @@ private:
         for (int i = 0; i < 64; ++i) {
             const uint32_t S1 = std::rotr(e, 6) ^ std::rotr(e, 11) ^ std::rotr(e, 25);
             const uint32_t ch = (e & f) ^ (~e & g);
-            const uint32_t t1 = h + S1 + ch + kK[i] + w[i];
+            const uint32_t t1 = h + S1 + ch + kSha256K[i] + w[i];
             const uint32_t S0 = std::rotr(a, 2) ^ std::rotr(a, 13) ^ std::rotr(a, 22);
             const uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
             const uint32_t t2 = S0 + maj;
@@ -1499,21 +1499,27 @@ enum CapBit : uint32_t {
     kCapSerial = 1u << 13,  // cap.hal_serial_write: COM1 (16550 UART)
     kCapIrq = 1u << 14,     // cap.hal_ticks / hal_wait_irq / hal_irq_stats / hal_halt: PIT interrupt, idle wait, telemetry, shutdown
     kCapMmio = 1u << 15,    // cap.hal_port_in / hal_port_out / hal_mmio_read32 / hal_mmio_write32: allowlisted ports and MMIO
+    // ---- Phase 4.10C (PHASE_4_10C_SPEC section 2.1); neither is admitted under proof.zero_alloc(), proof.wcet_cycles() or an ExePolicy ----
+    kCapProc = 1u << 16,    // cap.proc_*: child processes started directly (never through a shell)
+    kCapExec = 1u << 17,    // cap.exec_*: the sealed W^X loader of certified pure-unit libraries
 };
 // The Phase 2.4 .. 4.3 grant lattice (six tokens); kKnownCapsMask adds the Phase 4.4 and 4.7 capabilities.
 inline constexpr uint32_t kAllCapsMask = kCapStdio | kCapFsRead | kCapFsWrite | kCapClock | kCapArgs | kCapWatchdog;
 // Phase 4.9B: the hosted capabilities (an operating system behind the gate: pe-exe, elf-exe, jot run, Stage 1) and the
 // freestanding ones (the sealed Ring-0 HAL of --format elf-kernel) are disjoint; no output format admits both kinds.
 inline constexpr uint32_t kHostedCapsMask = kAllCapsMask | kCapEnv | kCapAlloc | kCapNet | kCapParallel | kCapFfi |
-                                            kCapRandom | kCapTty;
+                                            kCapRandom | kCapTty | kCapProc | kCapExec;
 inline constexpr uint32_t kFreestandingCapsMask = kCapSerial | kCapIrq | kCapMmio;
 inline constexpr uint32_t kKnownCapsMask = kHostedCapsMask | kFreestandingCapsMask;
 // Capabilities that perform I/O through __jot_cap_gate (and therefore need abi.spill_frame).
 inline constexpr uint32_t kIoCapsMask = kKnownCapsMask & ~uint32_t(kCapWatchdog);
-inline constexpr size_t kCapTokenCount = 13;     // the hosted tokens (jot run --allow, the Stage 1 token table)
-inline constexpr size_t kCapAllTokenCount = 16;  // ... and the three freestanding ones
-static_assert(kHostedCapsMask == 8191u && kKnownCapsMask == 0xFFFFu && (kHostedCapsMask & kFreestandingCapsMask) == 0 &&
-              kHostedCapsMask == (1u << kCapTokenCount) - 1 && kKnownCapsMask == (1u << kCapAllTokenCount) - 1);
+inline constexpr size_t kCapTokenCount = 13;     // the hosted tokens of bits 0..12 (the Stage 1 token table)
+inline constexpr size_t kCapAllTokenCount = 18;  // ... the three freestanding ones (bits 13..15) and proc, exec (bits 16, 17)
+static_assert(kHostedCapsMask == 0x31FFFu && kKnownCapsMask == 0x3FFFFu && (kHostedCapsMask & kFreestandingCapsMask) == 0 &&
+              (kHostedCapsMask & ~uint32_t(kCapProc | kCapExec)) == (1u << kCapTokenCount) - 1 && kKnownCapsMask == (1u << kCapAllTokenCount) - 1);
+// Phase 4.10C: the capabilities an embedded ExePolicy (--sandbox and the other limits) cannot confine: a child process and
+// loaded native code are outside every path, socket and quota check of the runtime, so the two are never combined.
+inline constexpr uint32_t kUnconfinableCapsMask = kCapProc | kCapExec;
 
 // `mov ecx, <CapOpId>` immediately before every `call __jot_cap_gate`.
 enum CapOpId : uint32_t {
@@ -1585,17 +1591,52 @@ enum CapOpId : uint32_t {
     kOpHalMmioRead32 = 61,
     kOpHalMmioWrite32 = 62,
     kOpHalHalt = 63,
+    // ---- Phase 4.10C (PHASE_4_10C_SPEC sections 2.2 and 2.3) ----
+    kOpProcSpawn = 64,
+    kOpProcIo = 65,
+    kOpProcWait = 66,
+    kOpProcKill = 67,
+    kOpProcClose = 68,
+    kOpExecLoad = 69,
+    kOpExecCall = 70,
+    kOpExecFree = 71,
 };
 // The Phase 2.4 / S2 range (the standalone S1 permission mask and the Stage 1 runtime are defined over it) ...
 inline constexpr uint32_t kCapOpMin = kOpStdioWrite;
 inline constexpr uint32_t kCapOpMax = kOpFsWriteExec;
-// ... the last CapOpId a hosted dispatcher serves (jot_cap_io.hpp, the standalone runtimes, Stage 1) ...
+// ... the last CapOpId of the contiguous hosted range (the base standalone dispatchers, Stage 1) ...
 inline constexpr uint32_t kCapOpExtMin = kOpStderrWrite;
 inline constexpr uint32_t kCapOpHostedLast = kOpLastError;
-// ... and every CapOpId this compiler, TCB and verifier knows (63: a uint64_t mask holds every id).
+// ... the Ring-0 HAL range, the Phase 4.10C hosted range and the last CapOpId this compiler, TCB and verifier knows. A set of
+// ids needs 128 bits (CapOpSet below): `1 << id` of a uint64_t is undefined from 64 on.
 inline constexpr uint32_t kCapOpHalMin = kOpHalSerialWrite;
-inline constexpr uint32_t kCapOpLast = kOpHalHalt;
-static_assert(kCapOpHostedLast == 54 && kCapOpHalMin == kCapOpHostedLast + 1 && kCapOpLast == 63);
+inline constexpr uint32_t kCapOpHalLast = kOpHalHalt;
+inline constexpr uint32_t kCapOpHiMin = kOpProcSpawn;
+inline constexpr uint32_t kCapOpLast = kOpExecFree;
+static_assert(kCapOpHostedLast == 54 && kCapOpHalMin == kCapOpHostedLast + 1 && kCapOpHalLast == 63 && kCapOpHiMin == 64 && kCapOpLast == 71);
+inline constexpr bool cap_op_is_hosted(uint32_t op) noexcept {
+    return (op >= kCapOpMin && op <= kCapOpHostedLast) || (op >= kCapOpHiMin && op <= kCapOpLast);
+}
+inline constexpr bool cap_op_is_hal(uint32_t op) noexcept { return op >= kCapOpHalMin && op <= kCapOpHalLast; }
+// The operations a standalone executable serves from its extended state (every hosted id past the Phase 2.4 / S2 range).
+inline constexpr bool cap_op_needs_ext_ctx(uint32_t op) noexcept { return op >= kCapOpExtMin && cap_op_is_hosted(op); }
+static_assert([] {
+    for (uint32_t op = 0; op <= kCapOpLast + 1; ++op) {
+        if ((cap_op_is_hosted(op) || cap_op_is_hal(op)) != (op >= kCapOpMin && op <= kCapOpLast) || (cap_op_is_hosted(op) && cap_op_is_hal(op))) return false;
+    }
+    return cap_op_needs_ext_ctx(kOpProcSpawn) && !cap_op_needs_ext_ctx(kOpFsWriteExec) && !cap_op_needs_ext_ctx(kOpHalHalt);
+}());
+// A set of CapOpIds: bit id % 64 of word id / 64. An id outside 1..kCapOpLast is never a member and cannot be added.
+struct CapOpSet {
+    uint64_t w[2] = {0, 0};
+    constexpr void add(uint32_t op) noexcept {
+        if (op <= kCapOpLast) w[op >> 6] |= uint64_t(1) << (op & 63);
+    }
+    constexpr bool has(uint32_t op) const noexcept { return op <= kCapOpLast && ((w[op >> 6] >> (op & 63)) & 1) != 0; }
+    constexpr bool empty() const noexcept { return (w[0] | w[1]) == 0; }
+    constexpr bool operator==(const CapOpSet&) const noexcept = default;
+};
+static_assert(kCapOpLast < 128);
 
 // One capability operation: its id, `cap.<name>`, the capability bits that admit it (several bits: any ONE of them,
 // e.g. cap.fs_open under fs_read or fs_write) and its argument kinds:
@@ -1683,6 +1724,15 @@ inline constexpr CapOpInfo kCapOps[] = {
     {kOpHalMmioRead32, "hal_mmio_read32", kCapMmio, "u"},
     {kOpHalMmioWrite32, "hal_mmio_write32", kCapMmio, "uu"},
     {kOpHalHalt, "hal_halt", kCapIrq, "u"},
+    // Phase 4.10C: child processes and the sealed loader
+    {kOpProcSpawn, "proc_spawn", kCapProc, "RuRuRu"},
+    {kOpProcIo, "proc_io", kCapProc, "uuWuu"},
+    {kOpProcWait, "proc_wait", kCapProc, "uuP"},
+    {kOpProcKill, "proc_kill", kCapProc, "u"},
+    {kOpProcClose, "proc_close", kCapProc, "u"},
+    {kOpExecLoad, "exec_load", kCapExec, "RuRu"},
+    {kOpExecCall, "exec_call", kCapExec, "uWu"},
+    {kOpExecFree, "exec_free", kCapExec, "u"},
 };
 static_assert([] {
     uint32_t id = kCapOpMin;
@@ -1709,6 +1759,9 @@ inline constexpr uint64_t cap_fixed_bytes(char kind) noexcept { return kind == '
 //   cap.net_poll(Socks, count, EventsOut, timeout): Socks = count * 16 bytes, EventsOut = count * 8 bytes
 //   cap.net_resolve(Host, host_len, OutIps, max_ips): OutIps = max_ips * 8 bytes
 //   cap.hal_irq_stats(Out, len): Out = len * 8 bytes (Phase 4.9B: len counts u64 slots)
+//   Phase 4.10C: every length is the u64 right after its buffer and counts bytes: cap.proc_spawn(Exe, n, Argv, n, Env, n),
+//   cap.proc_io(h, stream, Buf, len, timeout_ms) (the timeout bounds nothing), cap.exec_load(Image, n, Expect, n) and
+//   cap.exec_call(h, CallFrame, frame_bytes); cap.proc_wait's OutStatus is a fixed u64[2]
 struct CapExtent {
     int off = -1;
     int len = -1;
@@ -1722,6 +1775,14 @@ inline constexpr CapExtent cap_extent(uint32_t op_id, std::string_view sig, size
     if (c == 'r' || c == 'w') return {.off = int(k) + 1, .len = int(k) + 2};
     return {.len = int(k) + 1, .shift = (op_id == kOpNetResolve && k == 2) || op_id == kOpHalIrqStats ? 3u : 0u};
 }
+static_assert([] {  // the Phase 4.10C extents, spelled out
+    const auto is = [](uint32_t op, size_t k, int len, uint64_t fixed) {
+        const CapExtent e = cap_extent(op, cap_op_info(op)->sig, k);
+        return e.off == -1 && e.len == len && e.shift == 0 && e.fixed == fixed;
+    };
+    return is(kOpProcSpawn, 0, 1, 0) && is(kOpProcSpawn, 2, 3, 0) && is(kOpProcSpawn, 4, 5, 0) && is(kOpProcIo, 2, 3, 0) &&
+           is(kOpProcWait, 2, -1, 16) && is(kOpExecLoad, 0, 1, 0) && is(kOpExecLoad, 2, 3, 0) && is(kOpExecCall, 1, 2, 0);
+}());
 // {a *_at operation, the operation on a whole buffer that it applies to the slice}; slice_base_op: 0 for every other operation
 inline constexpr std::array<std::pair<uint32_t, uint32_t>, 5> kSliceOps = {{{kOpStdioWriteAt, kOpStdioWrite}, {kOpFsFdReadAt, kOpFsFdRead},
                                                                             {kOpFsFdWriteAt, kOpFsFdWrite}, {kOpNetSendAt, kOpNetSend},
@@ -1836,6 +1897,29 @@ static_assert(parallel_bound(10, 0, 3) == 0 && parallel_bound(10, 1, 3) == 3 && 
               parallel_threads(0, 8, 16) == 0 && parallel_threads(5, 8, 16) == 5 && parallel_threads(100, 0, 64) == 32 &&
               parallel_threads(100, 99, 4) == 32 && parallel_threads(100, 3, 4) == 3);
 
+// ---- Phase 4.10C (PHASE_4_10C_SPEC sections 2.2 and 2.3): rules shared by the host dispatcher and the standalone runtimes ----
+// Handles are cap_handle(generation, slot), slot 1..kProcSlots / 1..kExecSlots.
+inline constexpr uint64_t kProcSlots = 16;
+inline constexpr uint64_t kExecSlots = 32;
+inline constexpr uint64_t kProcPathMax = 4095;       // cap.proc_spawn: bytes of Exe
+inline constexpr uint64_t kProcPackMax = 28672;      // ... of ArgvPack and of EnvPack
+inline constexpr uint64_t kProcArgsMax = 255;        // ... argv[1..] / environment entries
+inline constexpr uint64_t kProcCmdMax = 32767;       // ... the quoted Windows command line with its NUL
+inline constexpr uint64_t kProcTimeoutMaxMs = 86400000;  // a longer timeout_ms is clamped
+inline constexpr uint32_t kProcKillCode = 137;       // the exit code of a killed child (128 + SIGKILL)
+inline constexpr uint64_t kProcIoWrite = 0, kProcIoRead = 1, kProcIoReadErr = 2, kProcIoCloseStdin = 3, kProcIoPoll = 4;
+inline constexpr uint64_t kProcReadyOut = 1, kProcReadyErr = 2, kProcExited = 4;
+inline constexpr uint64_t kExecImageMax = 4194304;   // cap.exec_load: bytes of the whole image
+inline constexpr uint64_t kExecTextMax = 524288;     // ... of its certified code
+inline constexpr uint64_t kExecRodataMax = 1048576;  // ... of its read-only data
+inline constexpr uint64_t kExecExpectBytes = 64;     // sha256_code || cert_digest
+inline constexpr uint64_t kExecFrameBytes = 512;     // cap.exec_call: the least CallFrame
+inline constexpr uint64_t kExecArgsMax = 12;
+// The kind of CallFrame argument i, u64[4 + 4 * i .. + 3] = (kind, val, off_bytes, len_bytes).
+//   kExecArgScalarFp: a scalar like kind 0 whose bits are an f32 / f64 (low lane). Only a System V library (jotbuild's elf-so)
+//   needs the distinction: that ABI numbers integer and floating-point registers separately.
+inline constexpr uint64_t kExecArgScalar = 0, kExecArgRegion = 1, kExecArgRegionMut = 2, kExecArgArena = 3, kExecArgArenaMut = 4, kExecArgScalarFp = 5;
+
 // ---- Phase 4.6B: rules shared by the host dispatcher, the standalone runtime's emitter and the verifier's reference host ---
 // A file or arena handle is (generation << 16) | slot, slot 1..64. A slot's generation starts at 1 and is incremented when the
 // slot is freed, so a handle kept after its close never names the next owner of the slot.
@@ -1937,6 +2021,11 @@ inline constexpr uint32_t cap_err_kind_of(std::string_view code, uint32_t os_err
         return kErrInvalidArg;
     }
     if (code == "timeout") return kErrTimeout;
+    if (code == "exec_digest") return kErrPermissionDenied;  // Phase 4.10C: not the code / certificate the caller expects
+    if (code == "exec_alias") return kErrFfiDenied;
+    if (code == "proc_args" || code == "proc_stream" || code == "exec_expect" || code == "exec_image" || code == "exec_cert" || code == "exec_frame") {
+        return kErrInvalidArg;
+    }
     return os_errno != 0 ? cap_err_kind_of_os(os_errno, win) : kErrIoError;
 }
 static_assert(cap_err_kind_of("cap.sandbox_denied: '..' component", 0, false) == kErrSandboxDenied &&
@@ -1957,7 +2046,7 @@ inline constexpr const char* cap_op_name(uint32_t op_id) noexcept {
 // @cap.grant(...) tokens, in bit order.
 inline constexpr std::string_view kCapTokens[kCapAllTokenCount] = {"stdio", "fs_read", "fs_write", "clock",  "args", "watchdog",
                                                                    "env",   "alloc",   "net",      "parallel", "ffi",  "random",
-                                                                   "tty",   "serial",  "irq",      "mmio"};
+                                                                   "tty",   "serial",  "irq",      "mmio",     "proc", "exec"};
 
 // "none" or the granted tokens joined by ", " (bit order).
 inline std::string cap_mask_text(uint32_t caps) {
