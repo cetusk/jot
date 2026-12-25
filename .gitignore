@@ -1,6 +1,8 @@
 # Local human-view / browser handbooks (never pushed to remote)
 *.html
 docs/*.html
+# (the shell of the browser jot OS is source)
+!/web/index.html
 
 # Build & binary outputs
 /build/
@@ -17,6 +19,7 @@ bin/
 *.lib
 *.pdb
 *.ilk
+*.wasm
 
 # Temporary & OS files
 .jot-cache/

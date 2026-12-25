@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'">
+<title>jot OS</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="bar">
+  <div class="brand"><span id="led" class="led"></span><b>jot OS</b><span id="status">booting</span></div>
+  <div class="digest"><label>BOOT DIGEST</label><output id="digest">----------------</output></div>
+  <dl class="meters">
+    <div title="context switches of the shared scheduler"><dt>SCHED</dt><dd id="m-sched">0</dd></div>
+    <div title="capability IPC messages delivered / forged sends refused"><dt>IPC</dt><dd id="m-ipc">0</dd></div>
+    <div title="page frames allocated / in use now"><dt>PMM</dt><dd id="m-pmm">0</dd></div>
+    <div title="hot-swap generation that is running"><dt>GEN</dt><dd id="m-gen">0</dd></div>
+    <div><dt>FPS</dt><dd id="m-fps">0</dd></div>
+    <div title="60 Hz timer ticks the OS did not get a frame for"><dt>DROPPED</dt><dd id="m-drop">0 dropped frames</dd></div>
+  </dl>
+  <button id="shutdown" class="ghost">Shut down server</button>
+</header>
+
+<main>
+  <div class="col">
+    <section class="panel window" id="window" aria-label="Running application">
+      <h2><span id="app-title">no application yet</span><span id="app-sub" class="dim"></span></h2>
+      <div class="screen">
+        <canvas id="screen" width="128" height="128" aria-label="128 by 128 frame buffer of the running application"></canvas>
+        <p id="toast" role="status"></p>
+      </div>
+      <canvas id="pace" width="360" height="28" aria-label="Time between the last 180 frames"></canvas>
+    </section>
+
+    <section class="panel">
+      <h2>Intent<span class="dim">the OS writes the program for it</span></h2>
+      <div id="apps" class="apps"></div>
+      <div class="slider"><label for="pa">ParamA</label><input id="pa" type="range" min="0" max="255" value="96"><output id="pa-v">96</output></div>
+      <div class="slider"><label for="pb">ParamB</label><input id="pb" type="range" min="0" max="255" value="128"><output id="pb-v">128</output></div>
+      <label class="toggle"><input id="auto" type="checkbox"><i></i><span>Auto-Evolve</span><span class="dim">a new certified variant every 6 s</span></label>
+    </section>
+
+    <section class="panel audit">
+      <h2>Self-audit<span class="dim">the OS writes a faulty program on purpose</span></h2>
+      <div id="faults" class="faults"></div>
+    </section>
+  </div>
+
+  <div class="col wide">
+    <section class="panel editor">
+      <h2><span id="src-title">Source written by the OS</span><span id="src-sub" class="dim"></span></h2>
+      <div class="code"><pre id="gutter" aria-hidden="true">1</pre><textarea id="source" spellcheck="false" autocomplete="off" autocapitalize="off" wrap="off" aria-label=".jots source"></textarea></div>
+      <div class="actions">
+        <button id="compile" class="primary" disabled>Verify &amp; Compile in OS</button>
+        <button id="discard" class="ghost" hidden>Discard my edit</button>
+        <p id="edit-note" role="status"></p>
+      </div>
+    </section>
+
+    <section class="panel inspector">
+      <h2>Zero-trust pipeline<span id="pipe-sub" class="dim"></span></h2>
+      <ol id="stages" class="stages">
+        <li data-stage="1"><b>jotverify.wasm</b><span>IR and SMT proofs</span><em>idle</em></li>
+        <li data-stage="2"><b>jotc_wasm.wasm</b><span>compiler</span><em>idle</em></li>
+        <li data-stage="3"><b>JOT-WASM-CERT/1</b><span>checks the bytes</span><em>idle</em></li>
+        <li data-stage="4"><b>hot swap</b><span>app ABI and trial</span><em>idle</em></li>
+      </ol>
+      <p id="reject" class="reject" hidden></p>
+      <div class="split">
+        <dl class="cert" id="cert"></dl>
+        <pre id="hex" class="hex" aria-label="Hex dump of the module"></pre>
+      </div>
+      <h3>OS event log</h3>
+      <ol id="log" class="log"></ol>
+    </section>
+  </div>
+</main>
+<script src="host.js"></script>
+</body>
+</html>

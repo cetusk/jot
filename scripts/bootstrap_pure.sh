@@ -7,12 +7,12 @@
 #   2. jot_genesis builds stage1/jotc.jots -> jotc1, jotc1 -> jotc2, jotc2 -> jotc3: SHA-256(jotc2) == SHA-256(jotc3) as
 #      elf-exe and as pe-exe, and both are the recorded fixed point
 #   3. jot_genesis and jotc1 are deleted: no program a C++ compiler took part in is left; everything below is .jots
-#   4. jotc2 builds seven tools, the pure-.jots jotbuild builds jotrun, jotmorph, jot and jottest; jothybrid verifies the
-#      image of jottest against its source, and that of jotc2 as far as its interpreter reaches (see below)
+#   4. jotc2 builds eight tools, the pure-.jots jotbuild builds jotrun, jotmorph, jot, jotos and jottest; jothybrid verifies
+#      the images of jottest and jotos against their sources, and that of jotc2 as far as its interpreter reaches (see below)
 #   5. jot test: the eleven suites of tools/jottest.jots (--skip-tests leaves them out)
 #
 # Nothing in bin/ is used or written. Everything goes to a private temporary directory that is deleted on exit; --out-dir
-# receives jotc and the eleven tools (and nothing if a step fails). Exit status 0: every check passed.
+# receives jotc and the thirteen tools (and nothing if a step fails). Exit status 0: every check passed.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -74,13 +74,14 @@ rm -f "${TMP}/jot_genesis" "${TMP}/jotc1" "${TMP}/jotc3" "${TMP}/jotc2.exe" "${T
 [[ ! -e "${TMP}/jot_genesis" && ! -e "${TMP}/jotc1" ]] || fail "jot_genesis or jotc1 still exists"
 echo "[pure] jot_genesis and jotc1 deleted: everything from here on is .jots"
 
-for t in jotfmt jotview jotverify jotbuild jothybrid jotc_ptx jotc_arm64; do
+for t in jotfmt jotview jotverify jotbuild jothybrid jotc_ptx jotc_arm64 jotc_wasm; do
     step "BUILT " "${PURE}/jotc2" "tools/${t}.jots" "${PURE}/${t}" elf-exe
 done
 # A unit with proc takes no --net-loopback-only (aot.exe_policy): jottest itself connects to 127.0.0.1 only.
-for t in jotrun jotmorph jot jottest; do
+for t in jotrun jotmorph jot jotos jottest; do
     opts=()
     case "${t}" in jotmorph | jottest) opts=(--max-io-ops 0 --max-io-mb 0) ;; esac
+    [[ "${t}" != jotos ]] || opts=(--net-loopback-only --max-io-ops 0 --max-io-mb 0)
     for f in elf-exe pe-exe; do
         out="${PURE}/${t}"
         [[ "${f}" == elf-exe ]] || out="${TMP}/${t}.exe"
@@ -89,9 +90,11 @@ for t in jotrun jotmorph jot jottest; do
     done
 done
 
-echo "[pure] jothybrid: jottest and jotc2 against their sources"
-step "VERIFIED " "${PURE}/jothybrid" tools/jottest.jots --binary "${PURE}/jottest" --no-cache
-echo "[pure]   ${SAID%%$'\n'*}"
+echo "[pure] jothybrid: jottest, jotos and jotc2 against their sources"
+for t in jottest jotos; do
+    step "VERIFIED " "${PURE}/jothybrid" "tools/${t}.jots" --binary "${PURE}/${t}" --no-cache
+    echo "[pure]   ${SAID%%$'\n'*}"
+done
 # jotc is past the function limit of the tier 1 IR interpreter of jothybrid, so its verdict is REJECTED for exactly that one
 # reason (tier1.unsupported). Every obligation the verifier can state must hold; any other finding stops the bootstrap.
 step "VERIFIED " "${PURE}/jotc2" stage1/jotc.jots --verify
@@ -121,6 +124,6 @@ if [[ -n "${OUT}" ]]; then
         [[ "${name}" != jotc2 ]] || name=jotc
         cp -f "${f}" "${OUT}/${name}"
     done
-    echo "[pure] jotc and eleven tools -> ${OUT}"
+    echo "[pure] jotc and thirteen tools -> ${OUT}"
 fi
-echo "[pure] OK: fixed point reached from jot_genesis, twelve pure-.jots programs, ${verdict}"
+echo "[pure] OK: fixed point reached from jot_genesis, fourteen pure-.jots programs, ${verdict}"

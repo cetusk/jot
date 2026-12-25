@@ -1,0 +1,110 @@
+@const bytes SY_FRAME = utf8("@unit ~|\n@cap.grant(~|)\n@axiom spec(Tick:u64, MouseX:u64, MouseY:u64, Buttons:u64, ParamA:u64, ParamB:u64, State:region_mut<u32,16384>, Fb:region_mut<u32,16384>) -> u64 {\n  fp.mode(strict_ieee, ftz_daz=off)\n  axiom.grounding(dim: (Tick, Mouse, Buttons, Param, State) -> (State, Fb), map: ~|(variant=~X, A=~P, B=~Q))\n  req region.disjoint(State, Fb)\n  req proof.align(State, 4)\n  req proof.align(Fb, 4)\n  req proof.zero_alloc()\n  req proof.wcet_cycles(~A)\n  ensures ~|\n  ensures writes(State, Fb)\n}\n@topology topo(Tick, MouseX, MouseY, Buttons, ParamA, ParamB, State, Fb) {\n  tier.residency(State, l2_stream)\n  tier.residency(Fb, l2_stream)\n  layout.synthesize(State, contiguous<align=4>)\n  layout.synthesize(Fb, contiguous<align=4>)\n  core.pin(pcore, efficiency_class > 0)\n}\n@wave pipe<W=1>(Tick, MouseX, MouseY, Buttons, ParamA, ParamB, State, Fb) verifies_algebraic(spec) {\n~|}\n@silicon[x86_64.avx2_golden_cove] lowers(pipe<W=1>) verifies_hybrid(spec) {\n  abi.reg_graph in(Tick=>rcx, MouseX=>rdx, MouseY=>r8, ctx=>r9) out(result=>rax) clobber(rax, rcx, rdx, r8, r9, r10, r11, ymm0..ymm5) save(rbx, rsi, rdi, r12, r13, r14, r15, ymm6..ymm15) preserve(win64_nonvolatile)\n  abi.spill_frame(auto, max_scratch=1024)\n  code.dsb_align(64)\n  uop.lower(wave_ssa)\n  proof.hazard_free(no_syscall, no_rowhammer, no_evex, no_indirect_branch, vzeroupper_before_ret, wx_cfi)\n}\n")
+@fn sy_put(Mem:region_mut<u8,262144>, Os:region_mut<u64,256>, slot:u64, lim:u64, ch:u64) -> u64 {
+  proof.stack_bound(64)
+  %si:u64 = bit.and(slot, 255)
+  %at:u64 = load.scalar<u64>(Os, %si)
+  %room:bool = cmp.lt(%at, lim)
+  wave.if (%room) {
+    %mi:u64 = bit.and(%at, 262143)
+    %s_1:u8 = cast.trunc<u8>(ch)
+    store.scalar(Mem, %mi, %s_1)
+    %s_2:u64 = iadd(%at, 1)
+    store.scalar(Os, %si, %s_2)
+  }
+  wave.return(%at)
+}
+@fn sy_dec(Mem:region_mut<u8,262144>, Os:region_mut<u64,256>, slot:u64, lim:u64, v:u64) -> u64 {
+  proof.stack_bound(192)
+  %init_1:u64 = const.u64(1)
+  %init_2:u64 = const.u64(1)
+  wave.while iter(%n = %init_1, %p = %init_2, %r = v) -> (%nE, %pE, %rE) {
+    proof.terminates(max_steps = 20)
+    %go_1:bool = cmp.gt(%r, 9)
+    wave.cond(%go_1)
+    %y_1:u64 = iadd(%n, 1)
+    %y_2:u64 = imul(%p, 10)
+    %y_3:u64 = udiv.checked(%r, 10, 0)
+    wave.yield(%y_1, %y_2, %y_3)
+  }
+  wave.while iter(%k = %nE, %q = %pE) -> (%kE, %qE) {
+    proof.terminates(max_steps = 20)
+    %go_2:bool = cmp.gt(%k, 0)
+    wave.cond(%go_2)
+    %d_1:u64 = udiv.checked(v, %q, 0)
+    %d:u64 = urem.checked(%d_1, 10, 0)
+    %w_1:u64 = iadd(%d, 48)
+    %w:u64 = call.direct(sy_put, Mem, Os, slot, lim, %w_1)
+    %y_4:u64 = isub(%k, 1)
+    %y_5:u64 = udiv.checked(%q, 10, 0)
+    wave.yield(%y_4, %y_5)
+  }
+  wave.return(%nE)
+}
+@fn sy_expand(Mem:region_mut<u8,262144>, Os:region_mut<u64,256>, Tpl:region<u8,N>, N:u64, part:u64) -> u64 {
+  proof.stack_bound(256)
+  %init_1:u64 = const.u64(0)
+  %init_2:u64 = const.u64(0)
+  %init_3:u64 = const.u64(0)
+  wave.while iter(%i = %init_1, %seg = %init_2, %skip = %init_3) -> (%iE, %segE, %skipE) {
+    proof.terminates(max_steps = 65536)
+    %go_1:bool = cmp.lt(%i, N)
+    wave.cond(%go_1)
+    proof.bounds(%i < N)
+    %c_1:u8 = load.scalar<u8>(Tpl, %i)
+    %c:u64 = cast.zext<u64>(%c_1)
+    %esc:bool = cmp.eq(%c, 126)
+    %i1:u64 = iadd(%i, 1)
+    %in1:bool = cmp.lt(%i1, N)
+    %j1:u64 = select.scalar(%in1, %i1, %i)
+    proof.bounds(%j1 < N)
+    %d_1:u8 = load.scalar<u8>(Tpl, %j1)
+    %d:u64 = cast.zext<u64>(%d_1)
+    %i2:u64 = iadd(%i, 2)
+    %in2:bool = cmp.lt(%i2, N)
+    %j2:u64 = select.scalar(%in2, %i2, %i)
+    proof.bounds(%j2 < N)
+    %e_1:u8 = load.scalar<u8>(Tpl, %j2)
+    %e:u64 = cast.zext<u64>(%e_1)
+    %opens_1:bool = cmp.eq(%d, 60)
+    %opens:bool = bit.and(%esc, %opens_1)
+    %shuts_1:bool = cmp.eq(%d, 62)
+    %shuts:bool = bit.and(%esc, %shuts_1)
+    %splits_1:bool = cmp.eq(%d, 124)
+    %splits:bool = bit.and(%esc, %splits_1)
+    %flag_1:u64 = iadd(%e, 80)
+    %flag_2:u64 = bit.and(%flag_1, 255)
+    %flag:u64 = load.scalar<u64>(Os, %flag_2)
+    %skip1_1:bool = cmp.eq(%flag, 0)
+    %skip1_2:u64 = select.scalar(%skip1_1, 1, 0)
+    %skip1_3:u64 = select.scalar(%shuts, 0, %skip)
+    %skip1:u64 = select.scalar(%opens, %skip1_2, %skip1_3)
+    %seg1_1:u64 = iadd(%seg, 1)
+    %seg1:u64 = select.scalar(%splits, %seg1_1, %seg)
+    %live_1:bool = cmp.eq(%seg, part)
+    %live_2:bool = cmp.eq(%skip, 0)
+    %live:bool = bit.and(%live_1, %live_2)
+    wave.if (%live) {
+      wave.if (%esc) {
+        %hole_1:bool = cmp.ne(%d, 60)
+        %hole_2:bool = cmp.ne(%d, 62)
+        %hole_3:bool = bit.and(%hole_1, %hole_2)
+        %hole_4:bool = cmp.ne(%d, 124)
+        %hole:bool = bit.and(%hole_3, %hole_4)
+        wave.if (%hole) {
+          %w1_1:u64 = iadd(%d, 80)
+          %w1_2:u64 = bit.and(%w1_1, 255)
+          %w1_3:u64 = load.scalar<u64>(Os, %w1_2)
+          %w1:u64 = call.direct(sy_dec, Mem, Os, 120, 65536, %w1_3)
+        }
+      }
+      wave.else {
+        %w2:u64 = call.direct(sy_put, Mem, Os, 120, 65536, %c)
+      }
+    }
+    %y_1:u64 = select.scalar(%esc, 2, 1)
+    %y_2:u64 = select.scalar(%opens, 3, %y_1)
+    %y_3:u64 = iadd(%i, %y_2)
+    wave.yield(%y_3, %seg1, %skip1)
+  }
+  wave.return(%segE)
+}

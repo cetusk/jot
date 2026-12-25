@@ -6,12 +6,12 @@
 #   2. jot_genesis builds stage1/jotc.jots -> jotc1, jotc1 -> jotc2, jotc2 -> jotc3: SHA-256(jotc2) == SHA-256(jotc3) as
 #      pe-exe and as elf-exe, and both are the recorded fixed point
 #   3. jot_genesis and jotc1 are deleted: no program a C++ compiler took part in is left; everything below is .jots
-#   4. jotc2 builds seven tools, the pure-.jots jotbuild builds jotrun, jotmorph, jot and jottest; jothybrid verifies the
-#      image of jottest against its source, and that of jotc2 as far as its interpreter reaches (see below)
+#   4. jotc2 builds eight tools, the pure-.jots jotbuild builds jotrun, jotmorph, jot, jotos and jottest; jothybrid verifies
+#      the images of jottest and jotos against their sources, and that of jotc2 as far as its interpreter reaches (see below)
 #   5. jot test: the eleven suites of tools/jottest.jots (-SkipTests leaves them out)
 #
 # Nothing in bin\ is used or written. Everything goes to a private %TEMP% directory that is deleted on exit; -OutDir receives
-# jotc.exe and the eleven tools (and nothing if a step fails). Exit status 0: every check passed.
+# jotc.exe and the thirteen tools (and nothing if a step fails). Exit status 0: every check passed.
 param(
     [string]$OutDir = '',
     [switch]$SkipTests
@@ -114,12 +114,12 @@ try {
     foreach ($f in $Genesis, $Jotc1) { if (Test-Path -LiteralPath $f) { throw "[pure] $f still exists" } }
     Write-Host '[pure] jot_genesis.exe and jotc1.exe deleted: everything from here on is .jots'
 
-    foreach ($t in 'jotfmt', 'jotview', 'jotverify', 'jotbuild', 'jothybrid', 'jotc_ptx', 'jotc_arm64') {
+    foreach ($t in 'jotfmt', 'jotview', 'jotverify', 'jotbuild', 'jothybrid', 'jotc_ptx', 'jotc_arm64', 'jotc_wasm') {
         [void](Invoke-Step $Jotc2 @("tools/$t.jots", (Join-Path $Pure "$t.exe"), 'pe-exe') 'BUILT ')
     }
     # A unit with proc takes no --net-loopback-only (aot.exe_policy): jottest itself connects to 127.0.0.1 only.
     $lift = @('--max-io-ops', '0', '--max-io-mb', '0')
-    foreach ($t in @('jotrun'), (@('jotmorph') + $lift), @('jot'), (@('jottest') + $lift)) {
+    foreach ($t in @('jotrun'), (@('jotmorph') + $lift), @('jot'), (@('jotos', '--net-loopback-only') + $lift), (@('jottest') + $lift)) {
         $opts = @($t | Select-Object -Skip 1)
         foreach ($f in 'pe-exe', 'elf-exe') {
             $out = if ($f -eq 'pe-exe') { Join-Path $Pure "$($t[0]).exe" } else { Join-Path $Tmp "$($t[0]).elf" }
@@ -128,9 +128,11 @@ try {
         }
     }
 
-    Write-Host '[pure] jothybrid: jottest.exe and jotc2.exe against their sources'
-    $said = Invoke-Step (Join-Path $Pure 'jothybrid.exe') @('tools/jottest.jots', '--binary', (Join-Path $Pure 'jottest.exe'), '--no-cache') 'VERIFIED '
-    Write-Host "[pure]   $(($said -split "`n")[0])"
+    Write-Host '[pure] jothybrid: jottest.exe, jotos.exe and jotc2.exe against their sources'
+    foreach ($t in 'jottest', 'jotos') {
+        $said = Invoke-Step (Join-Path $Pure 'jothybrid.exe') @("tools/$t.jots", '--binary', (Join-Path $Pure "$t.exe"), '--no-cache') 'VERIFIED '
+        Write-Host "[pure]   $(($said -split "`n")[0])"
+    }
     # jotc is past the function limit of the tier 1 IR interpreter of jothybrid, so its verdict is REJECTED for exactly that
     # one reason (tier1.unsupported). Every obligation the verifier can state must hold; any other finding stops the bootstrap.
     $said = Invoke-Step $Jotc2 @('stage1/jotc.jots', '--verify') 'VERIFIED '
@@ -162,9 +164,9 @@ try {
             $name = if ($f.Name -eq 'jotc2.exe') { 'jotc.exe' } else { $f.Name }
             Copy-Item -Force $f.FullName (Join-Path $OutDir $name)
         }
-        Write-Host "[pure] jotc and eleven tools -> $OutDir"
+        Write-Host "[pure] jotc and thirteen tools -> $OutDir"
     }
-    Write-Host "[pure] OK: fixed point reached from jot_genesis, twelve pure-.jots programs, $verdict"
+    Write-Host "[pure] OK: fixed point reached from jot_genesis, fourteen pure-.jots programs, $verdict"
 } finally {
     if (Test-Path $Tmp) { Remove-Item -Recurse -Force $Tmp }
 }
