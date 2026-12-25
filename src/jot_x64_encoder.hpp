@@ -1334,6 +1334,7 @@ struct CompiledKernel {
     std::vector<std::string> src_files{};  // Phase 4.7C: ProvenanceEntry::src_file_id -> file ("" = the entry file); non-semantic
 };
 
+#ifndef JOT_GENESIS_ONLY
 namespace templates {
 
 using namespace x64;
@@ -2670,6 +2671,7 @@ inline std::expected<CompiledKernel, std::string> compile_unit(const UnitIR& ir)
         return std::unexpected(std::format("encoder invariant violated: {}", e.what()));
     }
 }
+#endif  // JOT_GENESIS_ONLY: kernel templates, compile_unit
 
 }  // namespace jot
 

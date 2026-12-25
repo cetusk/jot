@@ -85,7 +85,9 @@
 #pragma once
 
 #include "jot_aot_exe_runtime.hpp"
+#ifndef JOT_GENESIS_ONLY
 #include "jot_ptx_compiler.hpp"
+#endif
 #include "jot_tcb.hpp"
 #include "jot_x64_encoder.hpp"  // Phase 4.7C: ProvenanceEntry (.jotmap)
 
@@ -291,6 +293,10 @@ inline bool is_versioned_schema(std::string_view s, std::string_view prefix) noe
 // The hybrid schema a standalone executable requires (PHASE_S1_SPEC section 2.1): older verifiers did not check the
 // capability gate it seals.
 inline constexpr std::string_view kExeHybridSchema = "JOT-HYBRID/8";
+#ifdef JOT_GENESIS_ONLY
+// Phase 4.10D: the bootstrap seed contains no hybrid verifier, and every record it writes says so. It emits nothing else.
+inline constexpr std::string_view kGenesisSchema = "JOT-GENESIS/0";
+#endif
 
 // The certificate schema must be the one the target architecture's TCB mints, and x86-64 artifacts additionally carry
 // the JOT-HYBRID/<n> provenance of the 3-tier hybrid verifier (ARM64 artifacts carry none or a well-formed one).
@@ -308,6 +314,10 @@ inline std::expected<void, std::string> check_schemas(const EmitInput& in, bool 
             return err("aot.cert_schema_mismatch", "ARM64 artifacts carry JOT-ARM64-CERT/1 or /2 certificates (got a different schema)");
         }
     }
+#ifdef JOT_GENESIS_ONLY
+    if (exe && in.arch == Arch::X86_64 && in.hybrid_schema == "JOT-GENESIS/0") return {};
+    return err("aot.hybrid_schema_mismatch", "jot_genesis records {} and nothing else (got {})", kGenesisSchema, in.hybrid_schema);
+#else
     if (!in.hybrid_schema.empty() && !is_versioned_schema(in.hybrid_schema, "JOT-HYBRID/")) {
         return err("aot.bad_schema", "hybrid_schema is not of the form JOT-HYBRID/<n>");
     }
@@ -315,6 +325,7 @@ inline std::expected<void, std::string> check_schemas(const EmitInput& in, bool 
         return err("aot.hybrid_schema_mismatch", "standalone executables require the current {} provenance (got {})", kExeHybridSchema, in.hybrid_schema);
     }
     return {};
+#endif
 }
 
 // `exe`: the checks make_exe_plan() shares; it allows capabilities and names its own ABI refusals.
@@ -651,6 +662,7 @@ inline std::expected<ExePlan, std::string> make_exe_plan(const EmitInput& in, bo
     return X;
 }
 
+#ifndef JOT_GENESIS_ONLY
 // ---- x86-64 thunk encoder ---------------------------------------------------------------------------------------------
 enum Gpr : int { RAX = 0, RCX = 1, RDX = 2, RBX = 3, RSP = 4, RBP = 5, RSI = 6, RDI = 7, R8 = 8, R9 = 9 };
 enum class RoTarget : uint8_t { Rodata, Zero, ConstPool };
@@ -872,6 +884,7 @@ inline TextImage build_text_x64(const Plan& P, std::span<const uint8_t> code, bo
     T.bytes = std::move(b.v);
     return T;
 }
+#endif  // JOT_GENESIS_ONLY: the C-ABI wrapper thunk
 
 // ---- .rodata layout (x86-64) ----------------------------------------------------------------------------------------
 struct RoLayout {
@@ -907,7 +920,9 @@ inline std::vector<uint8_t> ro_bytes(const EmitInput& in, const RoLayout& L) {
     if (L.pool_size != 0) std::memcpy(r.data() + L.pool, in.contract.const_pool->bytes.data(), L.pool_size);
     return r;
 }
+#ifndef JOT_GENESIS_ONLY
 inline size_t ro_offset(const RoLayout& L, RoTarget t) { return t == RoTarget::Rodata ? L.rodata : t == RoTarget::Zero ? L.zero : L.pool; }
+#endif
 
 // ---- provenance record ----------------------------------------------------------------------------------------------
 inline const char* abi_tag(Arch a, Format f) {
@@ -943,6 +958,7 @@ inline constexpr uint32_t kScnCode = 0x00000020, kScnData = 0x00000040, kScnAlig
                           kScnExec = 0x20000000, kScnRead = 0x40000000;
 inline constexpr uint16_t kRelAmd64Rel32 = 0x0004;
 
+#ifndef JOT_GENESIS_ONLY
 struct CoffSym {
     std::string name;
     uint32_t value = 0;
@@ -1064,6 +1080,7 @@ inline std::expected<EmitResult, std::string> write_coff(const EmitInput& in, co
     R.cert_bytes = rec.size();
     return R;
 }
+#endif  // JOT_GENESIS_ONLY: coff
 
 // =====================================================================================================================
 // PE32+ (.dll)
@@ -1091,6 +1108,7 @@ inline void pe_dos_stub(Bytes& f, size_t lfanew) {
     f.pad_to(lfanew);
 }
 
+#ifndef JOT_GENESIS_ONLY
 inline std::expected<EmitResult, std::string> write_pe_dll(const EmitInput& in, const Plan& P) {
     constexpr uint64_t kImageBase = 0x180000000ull;
     constexpr size_t kSectAlign = 0x1000, kFileAlign = 0x200, kHeaders = 0x200, kLfanew = 0x80;
@@ -1259,6 +1277,7 @@ inline std::expected<EmitResult, std::string> write_pe_dll(const EmitInput& in, 
     R.cert_bytes = rec.size();
     return R;
 }
+#endif  // JOT_GENESIS_ONLY: dll
 
 // =====================================================================================================================
 // ELF64
@@ -1334,6 +1353,7 @@ inline std::vector<uint8_t> elf_note(std::string_view rec) {
     return std::move(n.v);
 }
 
+#ifndef JOT_GENESIS_ONLY
 inline std::expected<EmitResult, std::string> write_elf_obj(const EmitInput& in, const Plan& P) {
     const bool x64 = in.arch == Arch::X86_64;
     TextImage T;
@@ -1629,6 +1649,7 @@ inline std::expected<EmitResult, std::string> write_elf_so(const EmitInput& in, 
     R.cert_bytes = note.size();
     return R;
 }
+#endif  // JOT_GENESIS_ONLY: elf-obj, elf-so
 
 // =====================================================================================================================
 // Phase S1: standalone executables
@@ -1960,6 +1981,7 @@ inline std::expected<EmitResult, std::string> write_elf_exe(const EmitInput& in,
     return R;
 }
 
+#ifndef JOT_GENESIS_ONLY
 // Phase 4.2.5: ARM64 ELF executable (static PIE like the x86-64 one, EM_AARCH64, no libc, no relocation).
 // layout: [R] ehdr phdrs .rodata .note | [RX] .text = _start, __jot_cap_dispatch, the verified body | .symtab .strtab .shstrtab
 // shdrs. No segment is writable: W^X holds trivially (the regions are anonymous mappings made by _start).
@@ -2390,6 +2412,7 @@ inline std::vector<std::string> doc_lines(const EmitInput& in, const Plan& P) {
 
 std::expected<void, std::string> check_kernel_unit(const EmitInput& in);                       // jot_kernel_emit.hpp
 std::expected<EmitResult, std::string> write_elf_kernel(const EmitInput& in, ExePlan X);
+#endif  // JOT_GENESIS_ONLY: ARM64 executables, FFI header generation
 
 }  // namespace detail
 
@@ -2400,18 +2423,28 @@ inline std::expected<EmitResult, std::string> emit_binary(const EmitInput& in, F
     if (in.arch == Arch::Arm64 && fmt != Format::ElfObj && fmt != Format::ElfSo && fmt != Format::ElfExe) {
         return detail::err("aot.unsupported_format", "--format {} is x86-64 only (ARM64 emits elf-obj, elf-so and elf-exe)", format_name(fmt));
     }
+#ifndef JOT_GENESIS_ONLY
     if (is_kernel(fmt)) {
         if (auto ok = detail::check_kernel_unit(in); !ok) return std::unexpected(ok.error());
         auto X = detail::make_exe_plan(in, /*kernel=*/true);
         if (!X) return std::unexpected(X.error());
         return detail::write_elf_kernel(in, std::move(*X));
     }
+#endif
     if (is_exe(fmt)) {
         auto X = detail::make_exe_plan(in);
         if (!X) return std::unexpected(X.error());
+#ifndef JOT_GENESIS_ONLY
         if (in.arch == Arch::Arm64) return detail::write_elf_exe_a64(in, *X);
+#else
+        // Phase 4.10D: only the handlers of the basic operations 1..8 are compiled in
+        if (in.arch != Arch::X86_64 || X->cfg.ext_ops != 0 || X->cfg.ext_ops_hi != 0) {
+            return detail::err("aot.genesis_basic_ops", "'{}' uses a capability operation outside 1..8: jot_genesis builds basic x86-64 programs only", in.unit_name);
+        }
+#endif
         return fmt == Format::PeExe ? detail::write_pe_exe(in, std::move(*X)) : detail::write_elf_exe(in, std::move(*X));
     }
+#ifndef JOT_GENESIS_ONLY
     auto P = detail::make_plan(in);
     if (!P) return std::unexpected(P.error());
     switch (fmt) {
@@ -2423,9 +2456,11 @@ inline std::expected<EmitResult, std::string> emit_binary(const EmitInput& in, F
         case Format::ElfExe:
         case Format::ElfKernel: break;  // handled above
     }
+#endif
     return detail::err("aot.unsupported_format", "unknown format");
 }
 
+#ifndef JOT_GENESIS_ONLY
 inline std::expected<std::string, std::string> emit_c_header(const EmitInput& in) {
     using namespace detail;
     auto M = header_model(in);
@@ -2881,7 +2916,10 @@ inline std::expected<PtxArtifact, std::string> emit_ptx(const UnitIR& ir, const 
     }
     return a;
 }
+#endif  // JOT_GENESIS_ONLY: FFI headers, .jotmap, PTX
 
 }  // namespace jot::aot
 
+#ifndef JOT_GENESIS_ONLY
 #include "jot_kernel_emit.hpp"  // Phase 4.9B: Format::ElfKernel (uses the definitions above)
+#endif

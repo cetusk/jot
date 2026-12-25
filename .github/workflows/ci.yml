@@ -42,6 +42,8 @@ jobs:
         run: ./bin/jot_tests
       - name: Stage 1 fixed point
         run: bash scripts/bootstrap_stage1.sh
+      - name: Pure bootstrap (genesis seed, then .jots only) + jot test
+        run: CXX=g++-13 bash scripts/bootstrap_pure.sh
       - name: Clean tree
         run: |
           rm -rf bin .jot-cache
@@ -62,6 +64,9 @@ jobs:
       - name: Stage 1 fixed point
         shell: pwsh
         run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts\bootstrap_stage1.ps1
+      - name: Pure bootstrap (genesis seed, then .jots only) + jot test
+        shell: pwsh
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts\bootstrap_pure.ps1
       - name: Clean tree
         shell: pwsh
         run: |

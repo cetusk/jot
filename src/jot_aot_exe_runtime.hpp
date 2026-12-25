@@ -972,6 +972,7 @@ inline constexpr int32_t kCountAt = int32_t(offsetof(abi::KernelCtx, region_coun
 inline constexpr int32_t kArgAt = int32_t(offsetof(abi::KernelCtx, arg));
 inline M st(size_t field, int index = -1, int scale = 8) { return M{rbx, int32_t(t_layout.state_at + field), index, scale}; }
 
+#ifndef JOT_GENESIS_ONLY
 // Phase 4.7A: puts back the terminal mode cap.tty_mode(1) saved. rbx = &data block, rsp has shadow space; rax = 1 restored, 0
 // nothing was saved, -1 refused. Clobbers r12 and the volatile registers.
 inline void emit_tty_restore(Asm& a, Os os, uint32_t ext_at) {
@@ -1013,6 +1014,7 @@ inline void emit_tty_restore(Asm& a, Os os, uint32_t ext_at) {
     a.imm(rax, 1);
     a.bind(done);
 }
+#endif
 
 // bounds(rdi = ptr, rsi = len, edx = writable) -> eax = 1 if [ptr, ptr + len) lies inside one region, or (Phase 4.6R)
 // inside the verified stack window of a unit that uses local.buf, or (Phase 4.7B, edx == 0 only) inside the unit's immutable
@@ -1088,14 +1090,17 @@ inline void emit_bounds(Asm& a, const ExeConfig& cfg, Asm::Label bounds, int32_t
 // Frame (both systems): 8 pushes + sub rsp, 72 => rsp % 16 == 0 at every call:
 //   [rsp + 0, 32) callee shadow space   [rsp + 32, 56) stack arguments 5..7   [rsp + 56, 72) two local qwords
 // Registers: rbx = &data block, ebp = op id, then the OS handle / fd, r12..r15 = cap_args[0..3] (each read once).
-inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_label = kNoLabel) {
+inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, [[maybe_unused]] Asm::Label body_label = kNoLabel) {
     static constexpr Reg kSaved[8] = {rbx, rbp, rsi, rdi, r12, r13, r14, r15};
     const bool ext = cfg.ext_ops != 0;
     const Layout L = exe_layout(os, cfg);
     const LayoutScope scope(L);
     // Phase 4.4A: the extended frame adds cap_args[4..5] (kX0, kX1) and six local qwords
     const int32_t kFrame = ext ? 136 : 72;
-    constexpr int32_t kLocal0 = 56, kLocal1 = 64, kX0 = 72, kX1 = 80, kL2 = 88, kL3 = 96, kL4 = 104, kL5 = 112, kL6 = 120;
+    constexpr int32_t kLocal0 = 56, kLocal1 = 64, kX0 = 72, kX1 = 80;
+#ifndef JOT_GENESIS_ONLY
+    constexpr int32_t kL2 = 88, kL3 = 96, kL4 = 104, kL5 = 112, kL6 = 120;
+#endif
     const bool win = os == Os::Windows;
     const uint64_t ops = allowed_ops(cfg.granted_caps);
     const auto granted = [&](uint32_t op) { return ((ops >> permission_op(op)) & 1u) != 0; };
@@ -1105,7 +1110,7 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
     bool sandbox = !policy.sandbox_root.empty();  // Phase 4.8.5B (cfg.dynamic_policy): set while per_sandbox emits the confined form
     const Asm::Label check_name = a.label(), check_file = a.label(), walk_parent = a.label(), nt_open = a.label();
     bool need_name = false, need_file = false, need_walk = false, need_nt = false;
-    const auto nt = [&](size_t field) { return M{rbx, int32_t(L.nt_at + field)}; };
+    [[maybe_unused]] const auto nt = [&](size_t field) { return M{rbx, int32_t(L.nt_at + field)}; };
     // Phase 4.8.5B (cfg.dynamic_policy): a jump to the returned label, to be bound behind the code that enforces restriction `bit`,
     // taken when the ExePolicyBlock does not set it (the flags are dead wherever it is used). Otherwise the label is never used.
     const auto unless_policy = [&](uint32_t bit) {
@@ -1159,7 +1164,7 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
     // Phase 4.7.5 (Windows --sandbox): eax = a failed NTSTATUS. Its Win32 code goes to TEB::LastErrorValue, where the Win32 call
     // would have left it (unknown statuses: 0), and a link met under OBJ_DONT_REPARSE is staged SandboxDenied (clobbers rax, rcx,
     // rdx, r8)
-    const auto nt_error = [&] {
+    [[maybe_unused]] const auto nt_error = [&] {
         a.mov32(rax, rax);
         a.imm(r8, 0);
         for (const auto& [status, code] : {std::pair<uint32_t, uint32_t>{0xC0000034u, 2}, {0xC000000Fu, 2}, {0xC000003Au, 3},
@@ -1619,6 +1624,7 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
         a.jmp(leave);
     }
 
+#ifndef JOT_GENESIS_ONLY
     // ---- Phase 4.4A handlers (ops 9..53): emitted only for the operations the unit uses ---------------------------------
     if (ext) {
         const auto ex = [&](size_t field, int index = -1, int scale = 8) { return M{rbx, int32_t(L.ext_at + field), index, scale}; };
@@ -5867,6 +5873,7 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
             }
         }
     }
+#endif  // JOT_GENESIS_ONLY: operations 9..53
 
     // Phase 4.7C: the reported kinds of `fail_as`
     for (uint32_t k = 0; k < kCapErrKindCount; ++k) {
@@ -6100,6 +6107,7 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
         close_handle(false);
         a.jmp(fail);
     }
+#ifndef JOT_GENESIS_ONLY
     if (need_walk) {
         // walk_parent(path_buf) -> rbp = the directory that holds the last component (O_PATH), r12 = that component. Every step is
         // an openat relative to the previous one with O_NOFOLLOW, so neither a link nor a concurrent rename leads out of the root.
@@ -6349,6 +6357,7 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body_l
             a.bytes(std::string_view("\0", 1));
         }
     }
+#endif  // JOT_GENESIS_ONLY: --sandbox
 }
 
 // =====================================================================================================================
@@ -6631,12 +6640,14 @@ inline void emit_start(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body, Asm
         a.store(st(offsetof(CapRuntimeState, stack_min)), rax);
     }
     a.call(body);
+#ifndef JOT_GENESIS_ONLY
     if (cfg.uses_cap_gate && ((cfg.ext_ops >> kOpTtyMode) & 1u) != 0) {  // Phase 4.7A: leave the terminal as it was found
         a.mov(r13, rax);
         a.lea(rbx, Sym::Data, kCtxAt);
         emit_tty_restore(a, os, t_layout.ext_at);
         a.mov(rax, r13);
     }
+#endif
     if (cfg.ret_void) a.imm(rax, 0);
     else a.normalize_rax(cfg.ret);
     exit_with_rax();
@@ -6646,6 +6657,7 @@ inline void emit_start(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body, Asm
     exit_with_rax();
 }
 
+#ifndef JOT_GENESIS_ONLY
 // =====================================================================================================================
 // Phase 4.10C: __jot_cap_dispatch of an image that uses cap.proc_* / cap.exec_* (operations 64..71)
 // =====================================================================================================================
@@ -8918,6 +8930,7 @@ inline void emit_dispatch_hi(Asm& a, Os os, const ExeConfig& cfg, Asm::Label bas
         a.bytes(t);
     }
 }
+#endif  // JOT_GENESIS_ONLY: operations 64..71
 
 // ---- the whole .text: _start | __jot_cap_dispatch | 64-byte aligned verified body -------------------------------------------
 struct ExeText {
@@ -8941,12 +8954,14 @@ inline ExeText build_text(Os os, const ExeConfig& cfg, std::span<const uint8_t> 
         a.align(16);
         a.bind(dispatch);
         T.dispatch_off = a.b.size();
+#ifndef JOT_GENESIS_ONLY
         if (cfg.ext_ops_hi != 0) {  // Phase 4.10C: the gate enters the dispatcher of the operations 64..71 in front of it
             const Asm::Label base = a.label();
             emit_dispatch_hi(a, os, cfg, base);
             a.align(16);
             a.bind(base);
         }
+#endif
         emit_dispatch(a, os, cfg, body);
         T.dispatch_size = a.b.size() - T.dispatch_off;
     }
@@ -8961,6 +8976,7 @@ inline ExeText build_text(Os os, const ExeConfig& cfg, std::span<const uint8_t> 
     return T;
 }
 
+#ifndef JOT_GENESIS_ONLY
 // =====================================================================================================================
 // Phase 4.2.5: the AArch64 Linux runtime of a standalone ARM64 executable (--arch arm64 --format elf-exe)
 // =====================================================================================================================
@@ -9129,5 +9145,6 @@ inline A64Text build_text(const A64ExeConfig& cfg, std::span<const uint8_t> code
 }
 
 }  // namespace a64
+#endif  // JOT_GENESIS_ONLY: ARM64 runtime
 
 }  // namespace jot::aot::exe
