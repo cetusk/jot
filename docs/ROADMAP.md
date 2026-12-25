@@ -182,6 +182,9 @@ C++23 製 Stage 0 処理系から脱却し、**`jot` 自身で書かれた独立
     - 純 `.jots` 自走テストランナー `tools/jottest.jots`（＋`tools/test/{harness,s_core,s_backends,s_runtime}.jots`・130 `@fn`・108 KB・`jot.test/1` JSON 出力・11 スイート 70 項目）および統合 `jot test` サブコマンド（`tools/jot.jots` 68 `@fn`）を実装。`jottest`（PE `1a59aae2…b9a1d` / ELF `c2894db1…69f62`）と `jot`（PE `2bfcba4d…2593e` / ELF `cf3945c9…cebe8`）は Win/Linux バイト完全一致かつ `jotverify`/`jothybrid`/Stage 0 全認証
     - ゼロ C++ バイナリ実証スクリプト `scripts/bootstrap_pure.{ps1,sh}`（`jot_genesis` → `jotc1 → jotc2 == jotc3` 直後に `jot_genesis`/`jotc1` を即時破棄 → 全 12 純 `.jots` プログラム構築 → `jot test` 11 スイート完走［Win 70/70 25.5 s・Linux 68 PASS + 2 QEMU SKIP 14.3 s / QEMU 付き 70/70］）を `.github/workflows/ci.yml` 両 OS ジョブへ統合
     - Windows MSVC（`/W4 /WX`）/ Linux GCC 13.3（`-Wall -Wextra -Werror`）両環境で **警告 0・58/58 スイート・3,407 Win / 3,412 Linux `--review` 検査全通過（Phase 4.10D 新規 126 Win / 127 Linux 全 PASS・0 failed）**、`stage1/` 無変更・クロス OS 不動点＆Linux Peak RSS（`628 / 1,608 KiB`）無劣化維持
+- **Phase 4.11（進行中）**：ブラウザ上で動く自己合成 `jot OS`（純 `.jots` WebAssembly バックエンド＋自律合成 OS・ローカル完結）— [PHASE_4_11_SPEC.md](PHASE_4_11_SPEC.md)
+  - **Step 1〜3（進行中）**：`stage1/`・`src/` 無変更のまま、純 `.jots` WebAssembly 1.0 コンパイラ＆独立 Minimal TCB（`tools/jotc_wasm.jots` / `JOT-WASM-CERT/1`・自己 `.wasm` 化＋無改修 `jotverify.wasm` 化）、ベアメタル `kernels/os_sched_ipc.jots` 共有の純 `.jots` `jot OS` ＆自律 `.jots` 合成器（`os/jot_os_browser.jots`・6 アプリ自律生成＋5 種自己監査＆自動修復）、ゼロ CDN ブラウザシェル（`web/`）＋純 `.jots` ローカル静的サーバ（`tools/jotos.jots` / `jot os --demo`）を構築
+  - **Step 4（予定）**：ユーザー任意 AI 連携（BYOK / ローカル Ollama による自然言語 → `.jots` 生成＆独立 TCB 自動修復ループ）および静的公開パッケージ仕上げ
 
 ---
 
