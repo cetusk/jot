@@ -177,7 +177,7 @@ C++23 製 Stage 0 処理系から脱却し、**`jot` 自身で書かれた独立
     - `stage1/`（9 ファイル・`jotc2 == jotc3` 不動点・Linux Peak RSS `612–624 / 1,608 KiB`）を 1 バイトも変更せずに完全維持したまま、最小 2 権限 `proc`（bit 16, ops `64..68`：シェル非経由直接起動＋匿名パイプ＋ポーリング＋期限強制終了・親終了時回収）および封印 W^X `exec`（bit 17, ops `69..71`：PE32+/ELF64＋`JOT-AOT/1`＋`__jot_cap_gate` 拒否＋FIPS 180-4 SHA-256＋`Expect64` 定数時間検証＋前後ガードページ付き `RW→RX` 封印＋記号的 `CallFrame` 境界／書込／非重複検証）を Stage 0（`src/jot_cap_proc.hpp` 等）および純 `.jots` `tools/`（`jotbuild`/`jotverify`/`jothybrid`/`jotview`）へ統合（Windows `PE_IMPORTS_EXT` 無変更・Linux 生 syscall のみ）
     - 純 `.jots` `jotbuild` でビルド・自己認証可能な 3 本の新ツール（計 13 ファイル・全 6 PE/ELF バイナリ Win/Linux バイト完全一致・`jotverify`/`jothybrid`/Stage 0 `jot verify --no-cache` 全通過）を完結：`tools/jotrun.jots`（252 KB・ネイティブ純粋実行＋`ExePolicy` 焼込 CLI 実行＋Watchdog exit `7`＋Stage 0 完全互換の双方向 `JOT-TRACE/1` 記録／再生＆改ざん exit `8`）、`tools/jotmorph.jots`（194 KB・3 ファミリ 8 カーネル `"JOT-AXIOM/1"` 検証＋プロセス隔離換装＋実測ネイティブ AVX2 高速化＋5/5 ライブ妨害拒否＋ゼロ CDN ループバック HTTP `--demo --port 0`・0 ドロップフレーム）、統合 `tools/jot.jots`（66 KB・全サブコマンドをゼロ C++ で一気通貫ディスパッチ）
     - Windows MSVC（`/W4 /WX`）/ Linux GCC 13.3（`-Wall -Wextra -Werror`）両環境で **警告 0・57/57 スイート・3,281 Win / 3,285 Linux `--review` 検査全通過（Phase 4.10C 新規 208/208 全 PASS・0 failed）**、全 10 ツール（20 PE/ELF バイナリ）の Win/Linux クロス OS バイト完全一致を達成
-  - **4.10D（予定）：テスト自走化 ＆ Stage 0 C++ の極小ジェネシス化**：コアテストの純 `.jots` 化と Stage 0 C++ の極小ブートストラップ種への縮小・隔離
+  - **4.10D（進行中）：テスト自走化 ＆ Stage 0 C++ の極小ジェネシス化** — [PHASE_4_10D_SPEC.md](PHASE_4_10D_SPEC.md)：`src/` 102,626 行から `stage1/jotc.jots` 起動最小閉包（10 ファイル・約 23,076 行、-77.5% 削減）を `src/jot_genesis_main.cpp` として隔離し、純 `.jots` 自己テストランナー `tools/jottest.jots`（`jot test`・11 スイート・ゼロ C++）および C++ バイナリ即時破棄型ブートストラップ `scripts/bootstrap_pure.{ps1,sh}` を確立する
 
 ---
 
