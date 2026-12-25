@@ -10,15 +10,15 @@ Read [skills/jot/SKILL.md](skills/jot/SKILL.md) before authoring `.jots` units, 
 
 | Directory | Role |
 |---|---|
-| `src/` | Stage 0 C++23 compiler, independent Minimal TCBs (`jot_tcb.hpp`, `jot_arm64_tcb.hpp`, `jot_ptx_tcb.hpp`), 3-tier hybrid verifier (`jot_hybrid_verify.hpp`), IR inliner (`jot_inline.hpp`), certified live-morphing engine (`jot_morph.hpp`, `jot_morph_ui.hpp`), zero-linker PE/ELF/PTX/freestanding kernel (`jot_kernel_emit.hpp`) emitters, capability & CUDA runtimes; CLI in `jot_main.cpp` + `jot_cli.hpp`, `jot bench` harness in `jot_bench.cpp` |
-| `stage1/` | Self-hosted pure-`.jots` optimizing compiler `jotc` (9 files, 616 / 1,608 KiB Linux RSS) + independent `JOT-S1-CERT/1` machine-code verifier |
-| `tools/` | Pure-`.jots` self-hosted toolchain (10 tools): `jotfmt`, `jotview`, `jotbuild` (`ExePolicy`/`.jotmap`/FFI/`elf-kernel`/`proc`/`exec`), `jotverify` (IR/bounds/CDCL SAT-SMT + freestanding HAL), `jothybrid` (3-tier machine-code hybrid verifier + HMAC-SHA256 Merkle proof cache), `jotc_ptx` (`JOT-PTX-CERT/1`), `jotc_arm64` (`JOT-ARM64-CERT/2` + `EM_AARCH64` ELF), plus `jotbuild`-compiled `jotrun` (sandbox/watchdog/bidirectional `JOT-TRACE/1`), `jotmorph` (live-morphing `--bench`/`--demo`), and unified `jot` CLI driver |
+| `src/` | Minimal C++ genesis seed (`jot_genesis_main.cpp`, `-DJOT_GENESIS_ONLY`, ~23% of `src/`) + full Stage 0 C++23 reference compiler/verifier/runtimes (`jot_tcb.hpp`, `jot_hybrid_verify.hpp`, `jot_morph.hpp`, `jot_kernel_emit.hpp`, `jot_cap_proc.hpp`, `jot_main.cpp`, `jot_bench.cpp`) |
+| `stage1/` | Self-hosted pure-`.jots` optimizing compiler `jotc` (9 files, 612–628 / 1,608 KiB Linux RSS) + independent `JOT-S1-CERT/1` machine-code verifier |
+| `tools/` | Pure-`.jots` self-hosted toolchain (11 tools): `jotfmt`, `jotview`, `jotbuild` (`ExePolicy`/`.jotmap`/FFI/`elf-kernel`/`proc`/`exec`), `jotverify` (IR/bounds/CDCL SAT-SMT + freestanding HAL), `jothybrid` (3-tier machine-code hybrid verifier + HMAC-SHA256 Merkle proof cache), `jotc_ptx` (`JOT-PTX-CERT/1`), `jotc_arm64` (`JOT-ARM64-CERT/2` + `EM_AARCH64` ELF), plus `jotbuild`-compiled `jotrun` (sandbox/watchdog/bidirectional `JOT-TRACE/1`), `jotmorph` (live-morphing `--bench`/`--demo`), `jottest` (11-suite zero-C++ self-test runner), and unified `jot` CLI driver |
 | `stdlib/` | Verified single-unit containers & algorithms for C++ hosts (`Vec`, `RingBuf`, `HashMap`, Shell / LSD radix sort, UTF-8 search) |
 | `lib/` | Pure-`.jots` `@import` standard library (15 modules: `math`, `prng`, `strconv`, `bytes`, `sort`, `dynvec`, `json`, `ecs`, `spatial`, `crypto`, `deflate`, `png`, `http`, `kv`, `cli`) |
 | `kernels/` | Certified HPC, AI, hard real-time (`proof.wcet_cycles` / `proof.zero_alloc`), GPU PTX, live-morphing (`kernels/morph/`), and microkernel scheduler/IPC (`os_sched_ipc.jots`) kernels |
 | `examples/` | Standalone zero-libc CLI applications (`pe-exe` / `elf-exe`) and language units |
-| `tests/` | Adversarial verification suite (`tests/jot_adversarial_tests.cpp`, 57 suites + 3,281 Win / 3,285 Linux `--review` checks; supports `--suite <N>`) |
-| `scripts/` | Dual-OS builds (`build.ps1`, `build_linux.sh`), 3-stage bootstrap (`bootstrap_stage1.{ps1,sh}`), hygiene & WSL wrappers (`check_hygiene.ps1`, `safe_wsl.ps1`) |
+| `tests/` | Adversarial verification suite (`tests/jot_adversarial_tests.cpp`, 58 suites + 3,407 Win / 3,412 Linux `--review` checks; supports `--suite <N>`) |
+| `scripts/` | Dual-OS builds (`build.ps1`, `build_linux.sh`), 3-stage bootstrap (`bootstrap_stage1.{ps1,sh}`), zero-C++ genesis pure bootstrap (`bootstrap_pure.{ps1,sh}`), hygiene & WSL wrappers (`check_hygiene.ps1`, `safe_wsl.ps1`) |
 | `docs/` | Architecture, protocol specification, roadmap, phase specs, and benchmark report |
 
 ## Verification & Build Commands
@@ -35,8 +35,9 @@ powershell -ExecutionPolicy Bypass -File scripts\build.ps1
 .\bin\jot.exe build examples\jot_os_kernel.jots --format elf-kernel -o jot_os.elf --emit-map   # zero-linker QEMU x86-64 verified microkernel
 .\bin\jot.exe morph --bench                              # certified live-morphing benchmark + 5/5 sabotage rejection
 .\bin\jot.exe morph --demo --port 0                     # interactive zero-CDN live-morphing browser dashboard
-.\bin\jot_tests.exe                                     # 57 adversarial suites (--suite <N> for one, --review for full sweep)
+.\bin\jot_tests.exe                                     # 58 adversarial suites (--suite <N> for one, --review for full sweep)
 powershell -ExecutionPolicy Bypass -File scripts\bootstrap_stage1.ps1
+powershell -ExecutionPolicy Bypass -File scripts\bootstrap_pure.ps1   # minimal C++ genesis -> delete C++ -> 12 pure-.jots tools + 11-suite jot test
 ```
 
 ```bash
@@ -45,6 +46,7 @@ CXX=g++-13 bash scripts/build_linux.sh
 ./bin/jot verify path/to/unit.jots
 ./bin/jot_tests
 bash scripts/bootstrap_stage1.sh
+CXX=g++-13 bash scripts/bootstrap_pure.sh
 ```
 
 ## Engineering Invariants
