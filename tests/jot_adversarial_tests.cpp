@@ -21579,7 +21579,8 @@ using phase42::root;
 struct Run {
     fs::path dir;
     phase445::Review expect;
-    void test(bool ok,const std::string& label) const { expect(ok,("4.10D "+label).c_str()); }
+    std::string phase="4.10D ";
+    void test(bool ok,const std::string& label) const { expect(ok,(phase+label).c_str()); }
     fs::path tool(const std::string& name,std::string_view fmt=s3::native) const {
         return dir/(fmt==s3::native ? native(name) : name+".cross");
     }
@@ -21739,8 +21740,8 @@ void bootstrap(const Run& q) {
     }
 }
 
-constexpr const char* compilers[]{"jotfmt","jotview","jotverify","jotbuild","jothybrid","jotc_ptx","jotc_arm64"};
-constexpr const char* clients[]{"jotrun","jotmorph","jot","jottest"};
+constexpr const char* compilers[]{"jotfmt","jotview","jotverify","jotbuild","jothybrid","jotc_ptx","jotc_arm64","jotc_wasm"};
+constexpr const char* clients[]{"jotrun","jotmorph","jot","jotos","jottest"};
 
 void stage0(const Run& q) {
     const auto ir=s2::load(root/"tools/jottest.jots");
@@ -21766,7 +21767,8 @@ void tools(const Run& q) {
         for (const std::string fmt:{"pe-exe","elf-exe"}) {
             const auto path=q.tool(name,fmt);
             Args args{file,"-o",path.string(),"--format",fmt,"--diag"};
-            if (name=="jotmorph" || name=="jottest")
+            if (name=="jotos") args.push_back("--net-loopback-only");
+            if (name=="jotmorph" || name=="jottest" || name=="jotos")
                 args.insert(args.end(),{"--max-io-ops","0","--max-io-mb","0"});
             q.run(q.tool("jotbuild"),args);
             const auto image=file25(path);
@@ -21888,8 +21890,9 @@ void script(const Run& q,phase410c::Child& child) {
            (log.contains("jotc2: VERIFIED") || log.contains("jotc2.exe: VERIFIED") ||
             log.contains("REJECTED tier1.unsupported (no other finding")),"pure bootstrap milestones");
     q.test(fs::is_empty(tmp),"bootstrap removed its working directory");
-    q.test(fs::is_directory(out) && std::distance(fs::directory_iterator(out),fs::directory_iterator{})==12,
-           "exactly twelve exported files");
+    static_assert(1+std::size(compilers)+std::size(clients)==14);
+    q.test(fs::is_directory(out) && std::distance(fs::directory_iterator(out),fs::directory_iterator{})==14,
+           "exactly fourteen exported files");
     const auto compare=[&](const std::string& name) {
         const auto file=out/native(name);
         const auto own=q.tool(name=="jotc" ? "jotc2" : name);
@@ -21915,6 +21918,487 @@ void review_phase_4_10d(const fs::path& dir,const phase445::Review& expect) {
     // Finish both builds before the timing-sensitive morph checks.
     phase410d::script(q,script);
     phase410d::runner(q);
+}
+
+// 59. Use only the fixed-point compiler from the common bootstrap. All tools,
+// modules, server files and process logs live under this suite's TempCache.
+namespace phase411 {
+using phase410d::Run;
+using phase410d::root;
+using phase485::Args;
+using phase49a::field;
+using s1::put;
+using s3::digest;
+
+void build(const Run& q,const fs::path& compiler) {
+    const auto cert=q.run(compiler,{"tools/jotc_wasm.jots","--verify","--diag"});
+    q.test(cert.starts_with("VERIFIED jotc_wasm (") && cert.contains(" cert=") &&
+           cert.ends_with(" ir_root="+to_hex(merkle_root(s2::load(root/"tools/jotc_wasm.jots")))+"\n"),
+           "JOT-S1-CERT/1 jotc_wasm "+cert);
+    for (const std::string name:phase410d::compilers) {
+        for (const std::string fmt:{s3::native,s3::cross}) {
+            if (fmt==s3::cross && name!="jotc_wasm") continue;
+            const auto path=q.tool(name,fmt);
+            const auto out=q.run(compiler,{"tools/"+name+".jots",path.string(),fmt});
+            check(out.starts_with("BUILT ") && fs::file_size(path)>0,"4.11 build "+name+" "+out);
+        }
+    }
+    for (const std::string name:{"jotos","jot"}) {
+        const auto file="tools/"+name+".jots";
+        const auto ir=q.run(q.tool("jotverify"),{file,"--json"});
+        q.test(field(ir,"verdict")==R"("VERIFIED")","jotverify "+file);
+        for (const std::string fmt:{"pe-exe","elf-exe"}) {
+            const auto path=q.tool(name,fmt);
+            Args args{file,"--format",fmt,"-o",path.string()};
+            if (name=="jotos") args.insert(args.end(),{"--net-loopback-only","--max-io-ops","0","--max-io-mb","0"});
+            const auto out=q.run(q.tool("jotbuild"),args);
+            check(out.starts_with("BUILT ") && fs::file_size(path)>0,"4.11 build "+file+" "+out);
+            const auto j=q.run(q.tool("jothybrid"),{file,"--binary",path.string(),"--no-cache","--json"});
+            q.test(phase410b::schema(j) && field(j,"verdict")==R"("VERIFIED")" &&
+                   field(j,"ir_root")==field(ir,"merkle_root") && field(j,"format")==phase410b::quoted_json(fmt),
+                   "jothybrid "+file+" "+fmt+" "+j.substr(0,300));
+        }
+    }
+    for (const std::string name:{"jotc_wasm","jotos","jot"}) {
+        for (const std::string fmt:{"pe-exe","elf-exe"}) {
+            const auto bytes=file25(q.tool(name,fmt));
+            const Image25 b(phase485::data_view(bytes));
+            q.test(fmt=="pe-exe" ? b.u16(0)==0x5a4d && b.u16(b.u32(60)+4)==0x8664 :
+                                   b.u32(0)==0x464c457f && b.u16(18)==62,name+" x86-64 "+fmt);
+            std::printf("[4.11] %s %s SHA-256 %s\n",name.c_str(),fmt.c_str(),digest(bytes).c_str());
+        }
+    }
+}
+
+void modules(const Run& q,const fs::path& web) {
+    const auto wasm=q.tool("jotc_wasm");
+    const std::string os="os/jot_os_browser.jots",dot="examples/dot_f64.jots";
+    q.test(q.run(q.tool("jotverify"),{os}).starts_with("VERIFIED jot_os_browser "),"jotverify "+os);
+    q.test(q.run(wasm,{os,"--verify"}).starts_with("VERIFIED jot_os_browser "),"jotc_wasm --verify "+os);
+#ifdef _WIN32
+    const auto log=q.run(phase410d::powershell(),{"-NoProfile","-ExecutionPolicy","Bypass","-File",
+                            "scripts/build_os_web.ps1","-ToolsDir",q.dir.string(),"-OutDir",web.string()});
+#else
+    const auto log=q.run("/bin/bash",{"scripts/build_os_web.sh","--tools-dir",q.dir.string(),"--out-dir",web.string()});
+#endif
+    q.test(log.contains("[web] OK: 3 modules"),"build_os_web "+log);
+    const auto verify=[&](const std::string& name,const std::string& caps,bool zero,unsigned budget=0) {
+        const auto path=web/(name+".wasm");
+        Args args{"--verify-wasm",path.string(),"--caps",caps,"--json"};
+        if (zero) args.push_back("--zero-alloc");
+        if (budget) args.insert(args.end(),{"--wcet",std::to_string(budget)});
+        const auto j=q.run(wasm,args);
+        q.test(ProjectionJson{j}.valid() && field(j,"cert_schema")==R"("JOT-WASM-CERT/1")" &&
+               field(j,"verdict")==R"("VERIFIED")" && field(j,"granted_caps_mask")==caps &&
+               field(j,"module_bytes")==std::to_string(fs::file_size(path)) &&
+               (!zero || field(j,"zero_alloc")=="true") &&
+               (!budget || (field(j,"wcet_budget_cycles")==std::to_string(budget) && field(j,"wcet_cycles")!="null")),
+               "JOT-WASM-CERT/1 "+name+" "+j);
+    };
+    for (const std::string name:{"jotc_wasm","jotverify","jot_os_browser"}) {
+        const bool kernel=name=="jot_os_browser";
+        verify(name,kernel ? "16384" : "23",kernel);
+        const auto file=name+".wasm";
+        std::printf("[4.11] %s SHA-256 %s\n",file.c_str(),digest(file25(web/file)).c_str());
+    }
+    for (const auto& file:Args{dot,"kernels/rt_pid_control_f32.jots","kernels/os_sched_ipc.jots",
+                              "kernels/morph/morph_wave2d_scalar.jots","kernels/morph/morph_wave2d_avx2.jots"}) {
+        const auto name=fs::path(file).stem().string();
+        const auto path=web/(name+".wasm");
+        const auto out=q.run(wasm,{file,"-o",path.string()});
+        check(out.starts_with("BUILT ") && fs::file_size(path)>0,"4.11 build "+file+" "+out);
+        verify(name,"0",file!=dot,name=="rt_pid_control_f32" ? 60000 : name=="os_sched_ipc" ? 40000 : 0);
+    }
+    for (const std::string flag:{"--arch","--format"}) {
+        const auto path=q.dir/(flag+".wasm");
+        const auto out=q.run(q.tool("jot"),{"build",dot,flag,"wasm","-o",path.string(),"--tools-dir",q.dir.string()});
+        q.test(out.starts_with("BUILT ") && file25(path)==file25(web/"dot_f64.wasm"),"jot build "+flag+" wasm "+out);
+    }
+    const auto j=q.run(q.tool("jot"),{"verify",dot,"--arch","wasm","--json","--tools-dir",q.dir.string()});
+    q.test(field(j,"verdict")==R"("VERIFIED")" && field(j,"cert_schema")==R"("JOT-WASM-CERT/1")","jot verify --arch wasm "+j);
+}
+
+// Walk just the MVP section envelopes. Mutate the intended instruction or
+// record field, never a coincidental byte in an immediate or a data segment.
+struct Section { size_t start,body,end; };
+Section section(std::string_view bytes,unsigned id) {
+    check(bytes.starts_with(std::string_view("\0asm\1\0\0\0",8)),"4.11 Wasm header");
+    for (size_t i=8;i<bytes.size();) {
+        const size_t start=i++;
+        size_t size=0;
+        for (unsigned shift=0;;shift+=7) {
+            check(i<bytes.size() && shift<=28,"4.11 section length");
+            const auto b=uint8_t(bytes[i++]);
+            size|=size_t(b&127)<<shift;
+            if (!(b&128)) break;
+        }
+        check(size<=bytes.size()-i,"4.11 truncated section");
+        if (uint8_t(bytes[start])==id) return {start,i,i+size};
+        i+=size;
+    }
+    throw std::runtime_error("4.11 missing section "+std::to_string(id));
+}
+
+// Policy checks happen after certificate validation. Bind the policy fixtures
+// to their new bytes, independently of the compiler, so the policy itself fires.
+void bind_record(std::string& bytes) {
+    const auto code=section(bytes,10), custom=section(bytes,0);
+    const auto first=bytes.find("JOT-WASM-CERT/1\n",custom.body);
+    const auto hash=bytes.find("sha256_code=",first), last=bytes.find("cert_digest=",hash);
+    check(last!=bytes.npos && last+76<=custom.end,"4.11 certificate fields");
+    bytes.replace(hash+12,64,digest(std::string_view(bytes).substr(code.body,code.end-code.body)));
+    const auto module=sha256(std::string_view(bytes).substr(0,custom.start));
+    auto record=bytes.substr(first,last-first);
+    record.append(reinterpret_cast<const char*>(module.data()),module.size());
+    bytes.replace(last+12,64,digest(record));
+}
+
+void negatives(const Run& q,const fs::path& web) {
+    const auto dot=file25(web/"dot_f64.wasm"),os=file25(web/"jot_os_browser.wasm");
+    const auto code=section(dot,10),mem=section(dot,5);
+    const auto reject=[&](const std::string& bytes,const std::string& reason,Args opts=Args{}) {
+        const auto path=q.dir/(reason+".wasm");
+        put(path,bytes);
+        Args args{"--verify-wasm",path.string(),"--json"};
+        args.insert(args.end(),opts.begin(),opts.end());
+        const auto out=q.run(q.tool("jotc_wasm"),args,1);
+        const auto diagnostics=phase49a::elements(field(out,"diagnostics"));
+        q.test(field(out,"verdict")==R"("REJECTED")" && !diagnostics.empty() &&
+               field(diagnostics.front(),"code")==phase410b::quoted_json(reason),
+               "expected "+reason+" "+out);
+    };
+    // dot's zero accumulator is an f64.const with an eight-byte immediate.
+    const auto zero=dot.find(std::string("\x44",1)+std::string(8,'\0'),code.body);
+    check(zero!=dot.npos && zero+9<=code.end,"4.11 dot f64.const 0");
+    auto bad=dot;
+    bad[zero+1]^=1;
+    reject(bad,"cert.sha256_code");
+    bad=dot;
+    const auto hash=bad.find("cert_digest=",section(dot,0).body);
+    check(hash!=bad.npos && hash+76<=bad.size(),"4.11 cert_digest");
+    bad[hash+12]=bad[hash+12]=='0' ? '1' : '0';
+    reject(bad,"cert.digest");
+    bad=dot;
+    bad[zero]=0x11;
+    reject(bad,"cfi.call_indirect");
+    bad=dot;
+    bad.insert(mem.start,"\x04\x04\x01\x70\x00\x01",6);
+    reject(bad,"cfi.table");
+    bad=dot;
+    // Replace the bounded memory section with one memory, minimum 128, no maximum.
+    bad.replace(mem.start,mem.end-mem.start,"\x05\x04\x01\x00\x80\x01",6);
+    reject(bad,"mem.unbounded");
+    // i32.const 0, memory.grow 0, f64.convert_i32_s, nop x4. Same result
+    // type and encoding length. First prove the relaxed control is accepted.
+    bad=dot;
+    bad.replace(zero,9,"\x41\x00\x40\x00\xb7\x01\x01\x01\x01",9);
+    bind_record(bad);
+    put(q.dir/"grow.wasm",bad);
+    q.test(q.run(q.tool("jotc_wasm"),{"--verify-wasm",(q.dir/"grow.wasm").string()}).starts_with("VERIFIED "),
+           "memory.grow control without --zero-alloc");
+    reject(bad,"rt.memory_grow",{"--zero-alloc"});
+    bad=os;
+    const auto gate=bad.find("__jot_cap_gate",section(os,2).body);
+    check(gate<section(os,2).end,"4.11 OS import");
+    bad[gate]='x';
+    reject(bad,"cap.import");
+    bad=os;
+    const auto grants=bad.find("granted_caps=irq",section(os,0).body);
+    check(grants!=bad.npos,"4.11 OS irq grant");
+    bad.replace(grants+13,3,"net");
+    bind_record(bad);
+    reject(bad,"cap.ungranted");
+    reject(os,"cap.policy",{"--caps","0"});
+    reject(file25(web/"os_sched_ipc.wasm"),"wcet.budget",{"--wcet","1"});
+}
+
+void node(const Run& q) {
+#ifdef _WIN32
+    wchar_t path[32768]{};
+    const auto n=SearchPathW(nullptr,L"node.exe",nullptr,DWORD(std::size(path)),path,nullptr);
+    check(n<std::size(path),"4.11 Node executable path");
+    const fs::path exe(path);
+#else
+    fs::path exe;
+    const auto* env=std::getenv("PATH");
+    std::istringstream paths(env ? env : "");
+    for (std::string item;std::getline(paths,item,':');) {
+        const auto candidate=fs::path(item)/"node";
+        if (fs::is_regular_file(candidate) && !access(candidate.c_str(),X_OK)) {
+            exe=fs::absolute(candidate);
+            break;
+        }
+    }
+#endif
+    if (exe.empty()) {
+        std::puts("[4.11] SKIP WebAssembly execution (node unavailable)");
+        return;
+    }
+    const auto script=q.dir/"wasm.cjs";
+    put(script,R"node('use strict';
+const assert = require('node:assert/strict');
+const fs = require('node:fs'), path = require('node:path'), vm = require('node:vm');
+const sha = bytes => require('node:crypto').createHash('sha256').update(bytes).digest('hex');
+const read = name => fs.readFileSync(path.join(__dirname, name));
+const wasm = name => read('web/' + name + '.wasm');
+const moduleOf = name => new WebAssembly.Module(wasm(name));
+const regions = (x, names) => names.split(' ').map(n => x['region.' + n].value);
+
+// Exercise the shipped in-memory CLI adapter. Drive the tools and check all
+// verdicts ourselves. No browser, network, real filesystem or timer in the VM.
+const runTool = vm.runInNewContext(read('web/worker.js').toString() + '\nrunTool',
+                                  {self:{}, TextEncoder, TextDecoder, performance});
+const compiler = moduleOf('jotc_wasm'), verifier = moduleOf('jotverify');
+function run(tool, args, files, want) {
+    const r = runTool(tool, [...args, '--json'], files);
+    assert.equal(r.code, want === 'REJECTED' ? 1 : 0, args + ' ' + r.out + r.err);
+    assert.equal(r.json?.verdict, want, args + ' ' + r.out + r.err);
+    return r.json;
+}
+function prove(src, want='VERIFIED') {
+    return run(verifier, ['input.jots'], new Map([['input.jots', src]]), want);
+}
+function compile(src, want='VERIFIED') {
+    const files = new Map([['input.jots', src]]);
+    const j = run(compiler, ['input.jots','-o','out.wasm'], files, want);
+    if (want === 'REJECTED') {
+        assert(!files.has('out.wasm'));
+        return j;
+    }
+    return Buffer.from(files.get('out.wasm'));
+}
+function certify(bytes, want='VERIFIED', opts=[]) {
+    const j = run(compiler, ['--verify-wasm','raw.wasm','--caps','0',...opts],
+                  new Map([['raw.wasm', bytes]]), want);
+    if (want === 'VERIFIED') {
+        assert.equal(j.cert_schema, 'JOT-WASM-CERT/1');
+        assert.equal(j.granted_caps_mask, 0);
+    }
+    return j;
+}
+function fixedPoint(file) {
+    const src = fs.readFileSync(file + '.jots');
+    const target = wasm(path.basename(file)), actual = compile(src);
+    assert.equal(sha(actual), sha(target));
+    assert(actual.equals(target));
+    certify(actual);
+    console.log('PASS fixed ' + file);
+}
+function kernels() {
+    const names = 'Sched Caps Ipc Pmm Frames Run';
+    const x = new WebAssembly.Instance(moduleOf('os_sched_ipc')).exports;
+    const ptr = regions(x,names);
+    assert.equal(x.os_check_pmm(ptr[3]),127n);
+    assert.equal(x.os_check_sched(ptr[0]),51515907n);
+    assert.equal(x.os_check_ipc(...ptr),16383n);
+    assert.equal(x.jot_entry(...ptr),0n);
+    console.log('PASS scheduler');
+    function wave(name) {
+        const w = new WebAssembly.Instance(moduleOf('morph_wave2d_' + name)).exports;
+        const args = regions(w, 'Cur Prev Next');
+        const [cur,prev,next] = args.map(p => new Float32Array(w.memory.buffer, p, 16384));
+        for (let i=0;i<cur.length;i++) {
+            cur[i] = ((i*31)%113-55)/73;
+            prev[i] = ((i*11)%47-23)/59;
+        }
+        const frames = [];
+        for (let i=0;i<4;i++) {
+            w.jot_entry(128n,128n,...args,1.51,0.12,0.99);
+            assert(next.some(v => v !== 0) && next.every(Number.isFinite));
+            frames.push(Buffer.from(new Uint8Array(next.buffer,next.byteOffset,next.byteLength)));
+            prev.set(cur); cur.set(next);
+        }
+        assert(!frames[0].equals(frames[1]));
+        return Buffer.concat(frames);
+    }
+    assert(wave('scalar').equals(wave('avx2')));
+    console.log('PASS wave parity');
+}
+
+async function frames(bytes, name) {
+    const mod = await WebAssembly.compile(bytes);
+    assert.equal(WebAssembly.Module.imports(mod).length,0);
+    async function render(pressed) {
+        const x = (await WebAssembly.instantiate(mod)).exports;
+        const [st,fb] = regions(x,'State Fb');
+        assert.equal(x.jot_entry.length,8);
+        for (const n of ['State','Fb']) assert.equal(x['region.'+n+'.bytes'].value,65536);
+        const rgba = new Uint32Array(x.memory.buffer,fb,16384);
+        const hashes = [];
+        for (let t=0;t<8;t++) {
+            const click = pressed && t>0 && t<5;
+            x.jot_entry(BigInt(t),click ? 21n : 64n,click ? 89n : 64n,click ? 1n : 0n,96n,128n,st,fb);
+            hashes.push(sha(rgba));
+        }
+        assert(rgba.some(p => (p>>>24) && (p&0xffffff)), name+' empty framebuffer');
+        return hashes;
+    }
+    const baseline = await render(false), mouse = await render(true);
+    assert.equal(mouse[0],baseline[0]);
+    assert(new Set(mouse).size>1, name+' static frames');
+    assert.notDeepEqual(mouse,baseline,name+' no mouse response');
+}
+
+async function main() {
+    fixedPoint('examples/dot_f64');
+    fixedPoint('kernels/os_sched_ipc');
+    assert.equal(certify(read('cert.sha256_code.wasm'),'REJECTED').diagnostics[0].code,'cert.sha256_code');
+    console.log('PASS tampered dot');
+    prove(fs.readFileSync('examples/dot_f64.jots'));
+    // The last scheduler slot is now 16, outside Sched[0..15].
+    const invalid = fs.readFileSync('kernels/os_sched_ipc.jots','utf8').replace('iadd(%t, 12)','iadd(%t, 13)');
+    const oob = prove(Buffer.from(invalid),'REJECTED');
+    assert(oob.diagnostics.some(d => d.counterexample?.includes('=')), JSON.stringify(oob));
+    console.log('PASS live SMT');
+    kernels();
+
+    let pit=0n, reads=0;
+    const gate = op => { assert.equal(op,56); ++reads; return pit; };
+    const x = (await WebAssembly.instantiate(moduleOf('jot_os_browser'),{env:{__jot_cap_gate:gate}})).exports;
+    const at = regions(x,'Sched Caps Ipc Pmm Frames Run Os Mem');
+    const words = new BigUint64Array(x.memory.buffer,at[6],256);
+    const mem = Buffer.from(x.memory.buffer,at[7],262144);
+    const call = (cmd,a=0,b=0,c=0) => x.jot_entry(BigInt(cmd),BigInt(a),BigInt(b),BigInt(c),...at);
+    const BOOT=0,TICK=1,INTENT=2,FAULT=3,AUTHOR=4,VERDICT=5,TAMPER=6;
+    const tick = () => { ++pit; call(TICK); }; // one tick per simulated 60 Hz frame
+    assert.equal(call(BOOT),0x2166bcecb1a390e9n);
+    assert.deepEqual([...words.slice(0,5)],[0x2166bcecb1a390e9n,0n,127n,51515907n,16383n]);
+    tick();
+    assert(reads>=2);
+    console.log('PASS boot');
+    const apps = ['wave2d','particles','life','mandelbrot','plasma','entropy'];
+    const faults = ['','oob_bounds','zero_alloc_breach','wcet_blowup','cap_escape','wasm_tamper'];
+    const policy = ['--zero-alloc','--wcet',String(words[61])];
+    function author(app,fault) {
+        const n = Number(call(AUTHOR));
+        assert(n>0 && n<=65536);
+        assert.equal(words[56],BigInt(app));
+        assert.equal(words[59],BigInt(fault));
+        return Buffer.from(mem.subarray(0,n));
+    }
+    async function accept(app) {
+        const src = author(app,0), name = apps[app];
+        assert(src.includes(name) && src.includes('@cap.grant(none)') && src.includes('req proof.zero_alloc()'));
+        prove(src);
+        const bytes = compile(src);
+        const j = certify(bytes,'VERIFIED',policy);
+        assert(j.zero_alloc && j.wcet_cycles>0 && j.wcet_cycles<=Number(words[61]));
+        await frames(bytes,name);
+        const gen = words[32];
+        assert.equal(call(VERDICT,0),1n);
+        assert.equal(words[32],gen+1n);
+        assert.equal(words[64],BigInt(app));
+        assert.equal(words[50],0n);
+        tick();
+    }
+    for (const [i,name] of apps.entries()) {
+        call(INTENT,i,96,128);
+        await accept(i);
+        console.log('PASS app '+name);
+    }
+    // This path only proves/compiles/checks. It cannot instantiate a candidate.
+    function reject(src,fault) {
+        if (fault<=2) {
+            const j = prove(src,'REJECTED');
+            if (fault===1) assert(j.diagnostics.some(d => d.counterexample?.includes('=')));
+            else assert.match(JSON.stringify(j.diagnostics),/alloc|forbidden_cap/);
+            return [1,j];
+        }
+        prove(src);
+        if (fault===3) {
+            const j = compile(src,'REJECTED');
+            assert.match(JSON.stringify(j),/wcet\.budget/);
+            return [2,j];
+        }
+        let bytes = compile(src);
+        if (fault===5) {
+            certify(bytes,'VERIFIED',policy);
+            assert(bytes.length<=131072);
+            bytes.copy(mem,131072);
+            const pos = Number(call(TAMPER,bytes.length));
+            assert(pos>=0 && pos<bytes.length);
+            bytes[pos]^=1;
+            assert(bytes.equals(mem.subarray(131072,131072+bytes.length)));
+        }
+        const j = certify(bytes,'REJECTED',policy);
+        assert.equal(j.diagnostics[0].code,fault===4 ? 'cap.policy' : 'cert.sha256_code');
+        return [3,j];
+    }
+    for (let i=1;i<faults.length;i++) {
+        const generation = words[32], rejected = words[34], app = Number(words[64]);
+        assert.equal(call(FAULT,i),BigInt(i));
+        const [stage,diag] = reject(author(app,i),i);
+        const reason = Buffer.from(JSON.stringify(diag.diagnostics)).subarray(0,1024);
+        reason.copy(mem,131072);
+        assert.equal(call(VERDICT,stage,0,reason.length),0n);
+        assert.equal(words[32],generation);
+        assert.equal(words[34],rejected+1n);
+        assert.equal(words[50],1n);
+        tick();
+        await accept(app); // no INTENT or host reset between rejection and repair
+        console.log('PASS repair '+faults[i]);
+    }
+}
+main().catch(e => { console.error(e); process.exitCode=1; });
+)node");
+    const auto log=q.run(exe,{script.string()});
+    std::printf("[4.11] Node %s\n%s",exe.string().c_str(),log.c_str());
+    std::istringstream lines(log);
+    for (const std::string label:{"fixed examples/dot_f64","fixed kernels/os_sched_ipc","tampered dot","live SMT",
+                                  "scheduler","wave parity","boot","app wave2d","app particles","app life",
+                                  "app mandelbrot","app plasma","app entropy","repair oob_bounds","repair zero_alloc_breach",
+                                  "repair wcet_blowup","repair cap_escape","repair wasm_tamper"}) {
+        std::string line;
+        q.test(std::getline(lines,line) && line=="PASS "+label,"Node "+label);
+    }
+}
+
+void server(const Run& q,const fs::path& web) {
+    phase410c::Child child;
+    child.start(root,q.tool("jotos"),{"--demo","--port","0","--web-dir",web.string()},q.dir);
+    constexpr std::string_view prefix="JOT OS DEMO LISTENING http://127.0.0.1:";
+    std::string line;
+    const auto start=GetTickCount64();
+    do {
+        line=file25(child.log);
+        if (line.contains('\n')) break;
+    } while (!child.finished() && GetTickCount64()-start<15000);
+    check(line.starts_with(prefix),"4.11 jotos listening banner "+line);
+    uint16_t port=0;
+    const auto [ptr,ec]=std::from_chars(line.data()+prefix.size(),line.data()+line.size(),port);
+    check(ec==std::errc{} && port && ptr!=line.data()+line.size() && *ptr=='/',"4.11 jotos ephemeral port");
+    const auto host=std::format("127.0.0.1:{}",port);
+    const auto request=[&](const std::string& route,const std::string& authority,const std::string& origin,
+                           int status,std::string_view type) {
+        const auto headers=std::format("Host: {}\r\nOrigin: http://{}\r\n",authority,origin);
+        const auto raw=phase44::request(port,route,"",headers,type,1u<<20);
+        q.test(raw.starts_with(std::format("HTTP/1.1 {} ",status)),route+" "+headers+" "+raw.substr(0,48));
+        return raw.substr(raw.find("\r\n\r\n")+4);
+    };
+    for (const std::string file:{"index.html","host.js","worker.js","jot_os_browser.wasm"}) {
+        const auto route=file=="index.html" ? "GET /" : "GET /"+file;
+        const auto type=file.ends_with(".wasm") ? "application/wasm" : file.ends_with(".js") ? "text/javascript" : "text/html";
+        const auto body=request(route,host,host,200,type);
+        q.test(body==file25((file.ends_with(".wasm") ? web : root/"web")/file),"served bytes "+file);
+    }
+    request("GET /../README.md",host,host,403,"application/json");
+    request("GET /","example.com",host,403,"application/json");
+    request("POST /api/shutdown",host,"example.com",403,"application/json");
+    const auto bye=request("POST /api/shutdown",host,host,200,"application/json");
+    q.test(field(bye,"shutting_down")=="true" && child.wait(5000)==0,"jotos clean shutdown");
+}
+} // namespace phase411
+
+void review_phase_4_11(const fs::path& dir,const phase445::Review& expect) {
+    const phase411::Run q{fs::absolute(dir/"qa411"),expect,"4.11 "};
+    check(fs::create_directory(q.dir),"4.11 private tool directory");
+    const phase44::Environment tools("JOT_TOOLS_DIR",q.dir.string().c_str());
+    const auto web=q.dir/"web";
+    phase411::build(q,fs::absolute(dir/s3::compiler));
+    phase411::modules(q,web);
+    phase411::negatives(q,web);
+    phase411::node(q);
+    phase411::server(q,web);
 }
 
 bool review_checks(const Example& dot, const Example& filter, std::span<const Example> lowerings, const WaveSuite& w,
@@ -22166,6 +22650,10 @@ bool review_checks(const Example& dot, const Example& filter, std::span<const Ex
     review_phase_4_10d(bootstrap_dir,expect);
     const unsigned failed_410d = failures - failed_before_410d;
     std::printf("[review] Phase 4.10D: %u passed, %u failed\n", checks - before_410d - failed_410d, failed_410d);
+    const unsigned before_411 = checks, failed_before_411 = failures;
+    review_phase_4_11(bootstrap_dir,expect);
+    const unsigned failed_411 = failures - failed_before_411;
+    std::printf("[review] Phase 4.11: %u passed, %u failed\n", checks - before_411 - failed_411, failed_411);
     std::printf("[review] total: %u passed, %u failed\n", checks - failures, failures);
     return failures == 0;
 }
@@ -22231,10 +22719,10 @@ int main(int argc, char** argv) {
     if (argc == 3 && std::string_view(argv[1]) == "--suite") {
         const std::string_view n(argv[2]);
         const auto [end, ec] = std::from_chars(n.data(), n.data() + n.size(), selected);
-        if (ec != std::errc{} || end != n.data() + n.size() || selected > 58) selected = 0;
+        if (ec != std::errc{} || end != n.data() + n.size() || selected > 59) selected = 0;
     }
     if (argc != 1 && !review && !selected) {
-        std::fputs("usage: jot_tests [--review | --suite N (1..58)]\n", stderr);
+        std::fputs("usage: jot_tests [--review | --suite N (1..59)]\n", stderr);
         return 2;
     }
     const MxcsrGuard restore;
@@ -22258,7 +22746,7 @@ int main(int argc, char** argv) {
         const Example& filter = filters[0];
         const TempCache bootstrap;
         // Suite 58 must start without a prebuilt compiler.
-        if ((selected >= 35 && selected < 52 && selected != 42) || (selected >= 54 && selected <= 57))
+        if ((selected >= 35 && selected < 52 && selected != 42) || (selected >= 54 && selected <= 57) || selected==59)
             prepare_selected(bootstrap.path, selected);
         const auto dot_unit = fixture([&] { return test_unit(dot); });
         const auto filter_units = fixture([&] {
@@ -22280,7 +22768,7 @@ int main(int argc, char** argv) {
         const auto suite = [&](unsigned n, const char* name, auto test) {
             if (selected && selected != n) return;
             test();
-            std::printf("[%u/58] PASS  %s\n", n, name);
+            std::printf("[%u/59] PASS  %s\n", n, name);
         };
         suite(1, "IR codec, Merkle roots, SHA-256 and 4096 guarded decoder inputs", [&] {
             test_codec(dot);
@@ -22533,6 +23021,19 @@ int main(int argc, char** argv) {
             });
             std::printf("[4.10D] %u passed, %u failed\n",checks-failures,failures);
             check(!failures,"Phase 4.10D pure bootstrap audit");
+        });
+        suite(59, "Phase 4.11 WebAssembly self-host, certificate, synthesizing OS and HTTP server", [&] {
+            if (review) return; // review_checks counts each assertion separately.
+            unsigned failures=0, checks=0;
+            review_phase_4_11(bootstrap.path,[&](bool ok,const char* label) {
+                ++checks;
+                if (!ok) {
+                    ++failures;
+                    std::printf("[4.11] FAIL  %s\n",label);
+                }
+            });
+            std::printf("[4.11] %u passed, %u failed\n",checks-failures,failures);
+            check(!failures,"Phase 4.11 Wasm and browser OS audit");
         });
         if (review && !review_checks(dot, filter, filters, wave(), gemm(), profile(), nt(), p(), q(), lib(), caps(), standalone(), table(), bench(), bootstrap.path)) return 1;
         return 0;
