@@ -1,4 +1,4 @@
-// Milestone 0.1.1 through Phase 4.10C, Win64 and SysV / AVX2. Never run mutated machine code on the host.
+// Milestone 0.1.1 through Phase 4.10D, Win64 and SysV / AVX2. Never run mutated machine code on the host.
 #include "jot_realtime.hpp"
 #include "jot_cuda_runtime.hpp"
 #include "jot_aot_emit.hpp"
@@ -20995,12 +20995,13 @@ struct Child {
     Child(const Child&)=delete;
     Child& operator=(const Child&)=delete;
 
-    void start(const fs::path& dir,const fs::path& exe,Args args) {
+    void start(const fs::path& dir,const fs::path& exe,Args args,const fs::path& log_dir={}) {
+        const auto& logs=log_dir.empty() ? dir : log_dir;
 #ifdef _WIN32
         // A previous process tree can still hold its redirected handle as
         // Windows tears it down. Never truncate another child's log.
         static std::atomic<unsigned> next{0};
-        log=dir/std::format("child-{}.log",next++);
+        log=logs/std::format("child-{}.log",next++);
         std::wstring command=L"\""+exe.wstring()+L"\"";
         for (const auto& a:args) command+=L" \""+std::wstring(a.begin(),a.end())+L"\"";
         job=CreateJobObjectW(nullptr,nullptr);
@@ -21031,7 +21032,7 @@ struct Child {
         CloseHandle(pi.hThread);
         check(started,"4.10C start job "+exe.string());
 #else
-        log=dir/"child.log";
+        log=logs/"child.log";
         check(!prctl(PR_GET_CHILD_SUBREAPER,&subreaper) && !prctl(PR_SET_CHILD_SUBREAPER,1),"4.10C subreaper");
         auto path=exe.string();
         std::vector<char*> argv{path.data()};
@@ -21564,6 +21565,358 @@ void review_phase_4_10c(const fs::path& dir,const phase445::Review& expect) {
     phase410c::driver(q);
 }
 
+// 58. Start in an empty directory. No compiler or tool from an earlier suite
+// (or bin/) participates in either of the two independent bootstraps.
+namespace phase410d {
+using phase485::Args;
+using phase49a::field;
+using phase49a::elements;
+using phase410b::quoted_json;
+using phase410c::native;
+using s3::digest;
+using phase42::root;
+
+struct Run {
+    fs::path dir;
+    phase445::Review expect;
+    void test(bool ok,const std::string& label) const { expect(ok,("4.10D "+label).c_str()); }
+    fs::path tool(const std::string& name,std::string_view fmt=s3::native) const {
+        return dir/(fmt==s3::native ? native(name) : name+".cross");
+    }
+    std::string run(const fs::path& exe,Args args,DWORD want=0,const fs::path& cwd=root) const {
+        phase410c::Child child;
+        child.start(cwd,exe,args,dir);
+        const auto rc=child.wait(180000);
+        auto out=file25(child.log);
+        std::erase(out,'\r');
+        test(rc==want,std::format("{} {} expected exit {}, got {} {}",exe.filename().string(),args.front(),want,rc,
+                                 rc==want ? "" : out.substr(0,2400)));
+        return out;
+    }
+};
+
+#ifdef _WIN32
+fs::path powershell() {
+    wchar_t system[MAX_PATH]{};
+    const auto n=GetSystemDirectoryW(system,MAX_PATH);
+    check(n && n<MAX_PATH,"4.10D PowerShell directory");
+    return fs::path(system)/"WindowsPowerShell/v1.0/powershell.exe";
+}
+#endif
+
+// Ask the same compiler for its active closure. Count nonblank lines with
+// comments retained in both numerator and denominator, excluding system headers.
+void seed(const Run& q) {
+    const auto src=root/"src", tu=src/"jot_genesis_main.cpp";
+#ifdef _WIN32
+    // build.ps1's environment ends with its process. Discover MSVC again,
+    // using the installed developer environment only in this child.
+    const phase44::Environment source("JOT_QA_SEED",tu.string().c_str());
+    const phase44::Environment tmp("TMP",q.dir.string().c_str()),temp("TEMP",q.dir.string().c_str());
+    s1::put(q.dir/"seed.cmd",R"cmd(@echo off
+"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath > vs.txt
+set /p VSROOT=<vs.txt
+set PATH=%ProgramFiles(x86)%\Microsoft Visual Studio\Installer;%PATH%
+set /p VCTOOLS=<"%VSROOT%\VC\Auxiliary\Build\Microsoft.VCToolsVersion.default.txt"
+call "%VSROOT%\VC\Auxiliary\Build\vcvars64.bat" -vcvars_ver=%VCTOOLS% || exit /b 1
+set FLAGS=/nologo /std:c++latest /O2 /Oi /arch:AVX2 /EHsc /W4 /WX /permissive- /utf-8 /Zc:__cplusplus /bigobj /DJOT_GENESIS_ONLY
+cl %FLAGS% /P /C /Fiseed.i "%JOT_QA_SEED%" || exit /b 1
+cl %FLAGS% "%JOT_QA_SEED%" /Fejot_genesis.exe /link /INCREMENTAL:NO bcrypt.lib || exit /b 1
+)cmd");
+    q.run(powershell(),{"-NoProfile","-Command",R"(.\seed.cmd; exit $LASTEXITCODE)"},0,q.dir);
+#else
+    const char* cxx=std::getenv("CXX");
+    const Args flags{cxx && *cxx ? cxx : "g++","-std=c++23","-mavx2","-mfma","-Wall","-Wextra","-Werror",
+                     "-DJOT_GENESIS_ONLY",tu.string()};
+    auto pp=flags;
+    pp.insert(pp.end(),{"-E","-C","-o","seed.i"});
+    q.run("/usr/bin/env",pp,0,q.dir);
+    auto build=flags;
+    build.insert(build.end(),{"-o","jot_genesis"});
+    q.run("/usr/bin/env",build,0,q.dir);
+#endif
+    check(fs::is_regular_file(q.tool("jot_genesis")),"4.10D standalone compiler output");
+    size_t total=0,active=0;
+    std::set<std::string> sources,files;
+    std::string line;
+    for (const auto& f:fs::directory_iterator(src)) {
+        if (f.path().extension()!=".hpp" && f.path().extension()!=".cpp") continue;
+        sources.insert(f.path().filename().string());
+        std::ifstream in(f.path());
+        while (std::getline(in,line)) total+=line.find_first_not_of(" \t\r")!=line.npos;
+    }
+    bool local=false;
+    std::ifstream pp_file(q.dir/"seed.i");
+    while (std::getline(pp_file,line)) {
+        if (line.starts_with("#line ") || line.starts_with("# ")) {
+            const auto a=line.find('"'), b=line.find('"',a+1);
+            if (a==line.npos || b==line.npos) continue;
+            const auto name=fs::path(line.substr(a+1,b-a-1)).filename().string();
+            local=sources.contains(name);
+            if (local) files.insert(name);
+        } else if (local && line.find_first_not_of(" \t\r")!=line.npos) ++active;
+    }
+    std::printf("[4.10D] Genesis closure: %zu files, %zu/%zu nonblank lines\n",files.size(),active,total);
+    q.test(pp_file.eof() && files.contains(tu.filename().string()) && files.contains("jot_tcb.hpp") &&
+           files.contains("jot_wave_compiler.hpp") && active && active*10<=total*3,"active Genesis source <= 30%");
+    for (const auto* name:{"jot_hybrid_verify.hpp","jot_morph.hpp","jot_ptx_compiler.hpp","jot_arm64_tcb.hpp",
+                           "jot_kernel_emit.hpp","jot_cap_io.hpp","jot_cap_proc.hpp","jot_projector.hpp","jot_bench.cpp"})
+        q.test(!files.contains(name),std::string("Genesis excludes ")+name);
+    pp_file.close();
+    fs::remove(q.dir/"seed.i");
+#ifdef _WIN32
+    fs::remove(q.dir/"jot_genesis_main.obj");
+#endif
+}
+
+// Read the section itself, not a matching string in the executable's data.
+std::string_view record(std::string_view image,std::string_view fmt) {
+    const Image25 b(phase485::data_view(image));
+    if (fmt=="pe-exe") {
+        const size_t pe=b.u32(60), h=pe+24+b.u16(pe+20);
+        check(b.u16(0)==0x5a4d && b.u32(pe)==0x4550 && b.u16(pe+4)==0x8664,"4.10D AMD64 PE");
+        for (size_t i=0;i<b.u16(pe+6);++i) {
+            const auto s=h+i*40;
+            if (image.substr(s,8)==".jotcert") return image.substr(b.u32(s+20),b.u32(s+8));
+        }
+    } else {
+        check(b.u32(0)==0x464c457f && b.u16(18)==62 && b.u16(58)==64,"4.10D x86-64 ELF");
+        const auto h=b.u64(40),names=b.u64(h+64*b.u16(62)+24);
+        for (size_t i=1;i<b.u16(60);++i) {
+            const auto s=h+i*64;
+            if (b.name(names+b.u32(s))!=".note.jot.cert") continue;
+            const auto n=b.u64(s+24);
+            check(b.u32(s+4)==7 && b.u32(n)==4 && b.name(n+12)=="JOT" && b.u32(n+8)==0x4a4f5401 &&
+                  16ull+b.u32(n+4)<=b.u64(s+32),"4.10D JOT note");
+            return image.substr(n+16,b.u32(n+4));
+        }
+    }
+    return {};
+}
+
+void bootstrap(const Run& q) {
+    const auto genesis=q.tool("jot_genesis");
+    const auto info=q.run(genesis,{"--info"});
+    q.test(info.contains("\nschema=JOT-GENESIS/0\n") && info.contains("cert_schema=JOT-CERT/6\n") &&
+           info.contains("hybrid_verifier=none\n") && info.contains("sha256_self_test=ok\n"),"Genesis identity");
+    const auto refuse=[&](const char* name,const std::string& grant,const std::string& op,const char* why) {
+        const auto file=q.dir/(std::string(name)+".jots"),output=q.tool(name);
+        s1::put(file,phase44::unit(grant,"%r:u64 = cap."+op+"\n  wave.return(%r)"));
+        const auto msg=q.run(genesis,{file.string(),output.string(),s3::native},2);
+        q.test(msg.starts_with(std::string("GENESIS REFUSED ")+why) && !fs::exists(output) &&
+               !fs::exists(output.string()+".genesis.tmp"),std::string(name)+" refused without output: "+msg);
+    };
+    refuse("ungranted","none","stderr_write(B, 1)","verify_ir: ir.cap_ungranted");
+    refuse("extended","stdio","stderr_write(B, 1)","contract: aot.genesis_basic_ops");
+    refuse("high","proc","proc_close(1)","contract: aot.genesis_basic_ops");
+
+    const auto ir_root=to_hex(merkle_root(s2::load(root/s3::source)));
+    for (const std::string fmt:{s3::native,s3::cross}) {
+        const auto first=q.tool("jotc1",fmt);
+        q.run(genesis,{s3::source,first.string(),fmt});
+        const auto bytes=file25(first);
+        const auto rec=record(bytes,fmt);
+        const auto hash=rec.find("record_sha256=");
+        q.test(rec.starts_with("JOT-AOT/1\n") && rec.contains("\nformat="+fmt+"\n") &&
+               rec.contains("\ncert_schema=JOT-CERT/6\nhybrid_schema=JOT-GENESIS/0\nir_root="+ir_root+"\n") &&
+               !rec.contains("JOT-HYBRID/") && hash!=rec.npos &&
+               rec.substr(hash)=="record_sha256="+digest(rec.substr(0,hash))+"\n","Genesis provenance "+fmt);
+        if (fmt==s3::cross) fs::remove(first);
+    }
+    // Execute only the native compiler, emitting both targets at each generation.
+    for (const auto* fmt:{s3::cross,s3::native})
+        q.run(q.tool("jotc1"),{s3::source,q.tool("jotc2",fmt).string(),fmt});
+    for (const auto& exe:{genesis,q.tool("jotc1")})
+        q.test(fs::remove(exe) && !fs::exists(exe),"removed "+exe.filename().string());
+    for (const std::string fmt:{s3::native,s3::cross}) {
+        const auto third=q.tool("jotc3",fmt);
+        q.run(q.tool("jotc2"),{s3::source,third.string(),fmt});
+        const auto hash=digest(file25(q.tool("jotc2",fmt)));
+        const auto fixed=fmt=="pe-exe" ? "701a62002ce61f52f789ed64af45790a88d89603f3b0d5caa02d83958c120949" :
+                                       "71589d1c147d36e98f4b2564ba6c47ddb96f3c039847b2ab279aa27c9a8e3fea";
+        q.test(hash==digest(file25(third)),fmt+" jotc2 == jotc3");
+        q.test(hash==fixed,fmt+" fixed point "+hash);
+    }
+}
+
+constexpr const char* compilers[]{"jotfmt","jotview","jotverify","jotbuild","jothybrid","jotc_ptx","jotc_arm64"};
+constexpr const char* clients[]{"jotrun","jotmorph","jot","jottest"};
+
+void stage0(const Run& q) {
+    const auto ir=s2::load(root/"tools/jottest.jots");
+    q.test(verify_ir(ir).ok,"Stage 0 jottest IR");
+    const auto wave=require(compile_wave_unit(ir));
+    const auto cert=certify_unit(ir,wave.kernel.code,wave.fn_spans);
+    q.test(kCertSchema=="JOT-CERT/6" && cert.verified && cert.diagnostics.empty() &&
+           cert.sha256_ir==merkle_root(ir) && certificate_intact(cert),"Stage 0 JOT-CERT/6 jottest");
+    q.test(kHybridVerifierSchema.starts_with("JOT-HYBRID/8 ") &&
+           verify_hybrid(ir,wave.kernel.code,cert).verified,"Stage 0 JOT-HYBRID/8 jottest");
+}
+
+void tools(const Run& q) {
+    for (const std::string name:compilers) {
+        for (const auto* fmt:{s3::native,s3::cross}) {
+            const auto path=q.tool(name,fmt);
+            q.run(q.tool("jotc2"),{"tools/"+name+".jots",path.string(),fmt});
+            check(fs::is_regular_file(path) && fs::file_size(path)>0,"4.10D build "+path.string());
+        }
+    }
+    for (const std::string name:clients) {
+        const auto file="tools/"+name+".jots";
+        for (const std::string fmt:{"pe-exe","elf-exe"}) {
+            const auto path=q.tool(name,fmt);
+            Args args{file,"-o",path.string(),"--format",fmt,"--diag"};
+            if (name=="jotmorph" || name=="jottest")
+                args.insert(args.end(),{"--max-io-ops","0","--max-io-mb","0"});
+            q.run(q.tool("jotbuild"),args);
+            const auto image=file25(path);
+            const Image25 b(phase485::data_view(image));
+            q.test(fmt=="pe-exe" ? b.u16(0)==0x5a4d && b.u16(b.u32(60)+4)==0x8664 :
+                                   b.u32(0)==0x464c457f && b.u16(18)==62,name+" x86-64 "+fmt);
+            if (name=="jot" || name=="jottest")
+                std::printf("[4.10D] %s %s SHA-256 %s\n",name.c_str(),fmt.c_str(),digest(image).c_str());
+        }
+        if (name!="jot" && name!="jottest") continue;
+        const auto expected=quoted_json(to_hex(merkle_root(s2::load(root/file))));
+        const auto ir=q.run(q.tool("jotverify"),{file,"--json"});
+        q.test(ProjectionJson{ir}.valid() && field(ir,"verdict")==R"("VERIFIED")" &&
+               field(ir,"merkle_root")==expected,"jotverify "+file);
+        const auto j=q.run(q.tool("jothybrid"),{file,"--binary",q.tool(name).string(),"--no-cache","--json"});
+        q.test(phase410b::schema(j) && field(j,"verdict")==R"("VERIFIED")" && field(j,"ir_root")==expected &&
+               field(j,"format")==quoted_json(s3::native) && field(j,"diagnostics")=="[]" &&
+               field(field(j,"tier1"),"pass")=="true" && field(field(j,"tier2"),"pass")=="true" &&
+               field(field(j,"tier3"),"pass")=="true","jothybrid "+file);
+    }
+}
+
+const std::set<std::string> suites{"bootstrap","fmt_view","verify","hybrid","build","arm64","ptx","run","morph","apps","driver"};
+
+void report(const Run& q,const std::string& json,bool full,bool qemu) {
+    const std::string label=full ? "full" : "filtered";
+    q.test(ProjectionJson{json}.valid() && field(json,"schema")==R"("jot.test/1")" &&
+           field(json,"toolchain")==R"("pure-jots")" && field(json,"os")==quoted_json(s3::windows ? "windows" : "linux"),
+           label+" jot.test/1 JSON");
+    q.test(field(json,"ok")=="true",label+" jot.test/1 requires top-level ok:true");
+    q.test(field(json,"result")==R"("PASS")" && field(json,"failed")=="0" && field(json,"exit_code")=="0" &&
+           field(json,"temp_removed")=="true",label+" successful result and cleanup");
+    auto wanted=full ? suites : std::set<std::string>{"fmt_view","verify"};
+    unsigned passed=0,skipped=0;
+    for (auto suite:elements(field(json,"suites"))) {
+        const auto key=field(suite,"name");
+        const auto name=key.size()>=2 ? std::string(key.substr(1,key.size()-2)) : "";
+        unsigned good=0,skip=0;
+        const auto checks=elements(field(suite,"checks"));
+        for (auto item:checks) {
+            const auto status=field(item,"status");
+            if (status==R"("PASS")") ++good;
+            else if (status==R"("SKIP")" && name=="apps" && !qemu && field(item,"name").contains("QEMU")) ++skip;
+            else std::printf("[4.10D] %s unexpected check: %s\n",name.c_str(),std::string(item).c_str());
+        }
+        q.test(wanted.erase(name)==1 && field(suite,"status")==R"("PASS")" && field(suite,"failed")=="0" &&
+               good && good+skip==checks.size() && field(suite,"passed")==std::to_string(good) &&
+               field(suite,"skipped")==std::to_string(skip),label+" suite "+name);
+        passed+=good;
+        skipped+=skip;
+    }
+    std::printf("[4.10D] %s jot test: %u passed, %u skipped\n",label.c_str(),passed,skipped);
+    q.test(wanted.empty(),label+" exact suite selection");
+    q.test(field(json,"passed")==std::to_string(passed) && field(json,"skipped")==std::to_string(skipped) &&
+           (full ? (qemu ? passed==70 && !skipped : passed>=68 && skipped==2) : passed==16 && !skipped),
+           label+" check totals");
+}
+
+void runner(const Run& q) {
+    const auto scratch=q.dir/"runner";
+    fs::create_directory(scratch);
+    const phase44::Environment temp("TEMP",scratch.string().c_str()),tmp("TMP",scratch.string().c_str()),
+                               tmpdir("TMPDIR",scratch.string().c_str());
+    const auto dir=q.dir.string();
+    const auto jot=q.tool("jot"),test=q.tool("jottest");
+    std::istringstream list(q.run(jot,{"test","--list","--tools-dir",dir}));
+    auto wanted=suites;
+    bool unique=true;
+    for (std::string key;list>>key;) unique &= wanted.erase(key)==1;
+    q.test(unique && wanted.empty(),"jot test --list exact eleven keys");
+    report(q,q.run(jot,{"test","--suite","fmt_view,verify","--json","--tools-dir",dir}),false,false);
+    const auto qemu=phase49b::qemu();
+    Args args{"test","--json","--tools-dir",dir,"--jotc",q.tool("jotc2").string()};
+    if (!qemu.empty()) args.insert(args.end(),{"--qemu",qemu.string()});
+    std::printf("[4.10D] QEMU %s\n",qemu.empty() ? "unavailable" : qemu.string().c_str());
+    report(q,q.run(jot,args),true,!qemu.empty());
+    q.test(q.run(test,{"--suite","bogus","--tools-dir",dir},2).contains("unknown suite: bogus"),"unknown suite diagnostic");
+    q.test(q.run(test,{"--tools-dir",dir},2,q.dir).contains("repository root"),"outside repository diagnostic");
+    q.run(test,{"--tools-dir"},2);
+    q.test(q.run(test,{"--tools-dir",(q.dir/"absent").string()},2).contains("not found"),"nonexistent tool directory");
+    q.test(fs::is_empty(scratch),"jottest removed its temporary files");
+}
+
+// The script and our independent build share only source inputs. Give the
+// script a private log and temp tree so the two compilations can overlap.
+void start_script(const Run& q,phase410c::Child& child) {
+    const auto dir=q.dir/"script",tmp=dir/"scratch",out=dir/"export";
+    fs::create_directories(tmp);
+    // MSVC can leave _CL_*.lk linker response files in TMP. Keep these under
+    // TempCache, separate from the script's TEMP/jot_pure_* working directory.
+    const phase44::Environment temp("TEMP",tmp.string().c_str()),tempdir("TMPDIR",tmp.string().c_str()),
+                               win_tmp("TMP",dir.string().c_str());
+#ifdef _WIN32
+    child.start(root,powershell(),{"-NoProfile","-ExecutionPolicy","Bypass","-File","scripts/bootstrap_pure.ps1",
+                                   "-SkipTests","-OutDir",out.string()},dir);
+#else
+    child.start(root,"/bin/bash",{"scripts/bootstrap_pure.sh","--skip-tests","--out-dir",out.string()},dir);
+#endif
+}
+
+void script(const Run& q,phase410c::Child& child) {
+    std::ifstream workflow(root/".github/workflows/ci.yml");
+    bool sh=false,ps=false;
+    for (std::string line;std::getline(workflow,line);) {
+        std::replace(line.begin(),line.end(),'\\','/');
+        const auto start=line.find_first_not_of(" \t");
+        if (start==line.npos || line.compare(start,4,"run:")) continue;
+        line.resize(std::min(line.size(),line.find('#')));
+        sh|=line.contains("bash scripts/bootstrap_pure.sh");
+        ps|=line.contains("-File scripts/bootstrap_pure.ps1");
+    }
+    q.test(sh && ps,"CI invokes both pure bootstrap scripts");
+    const auto out=q.dir/"script/export",tmp=q.dir/"script/scratch";
+    const auto rc=child.wait(180000);
+    const auto log=file25(child.log);
+    q.test(rc==0,rc ? "bootstrap_pure failed: "+log : "bootstrap_pure exit 0");
+    q.test(log.contains("[pure] OK:") && log.contains("deleted: everything from here on is .jots") &&
+           log.contains("VERIFIED jottest (") && log.contains("JOT-S1-CERT/1 VERIFIED jotc") &&
+           (log.contains("jotc2: VERIFIED") || log.contains("jotc2.exe: VERIFIED") ||
+            log.contains("REJECTED tier1.unsupported (no other finding")),"pure bootstrap milestones");
+    q.test(fs::is_empty(tmp),"bootstrap removed its working directory");
+    q.test(fs::is_directory(out) && std::distance(fs::directory_iterator(out),fs::directory_iterator{})==12,
+           "exactly twelve exported files");
+    const auto compare=[&](const std::string& name) {
+        const auto file=out/native(name);
+        const auto own=q.tool(name=="jotc" ? "jotc2" : name);
+        q.test(fs::is_regular_file(file) && fs::file_size(file)>0 && digest(file25(file))==digest(file25(own)),
+               "bootstrap SHA-256 "+name);
+    };
+    compare("jotc");
+    for (auto name:compilers) compare(name);
+    for (auto name:clients) compare(name);
+}
+} // namespace phase410d
+
+void review_phase_4_10d(const fs::path& dir,const phase445::Review& expect) {
+    const phase410d::Run q{fs::absolute(dir/"qa410d"),expect};
+    check(fs::create_directory(q.dir),"4.10D empty bootstrap directory");
+    const phase44::Environment tools("JOT_TOOLS_DIR",nullptr);
+    phase410c::Child script;
+    phase410d::start_script(q,script);
+    phase410d::stage0(q);
+    phase410d::seed(q);
+    phase410d::bootstrap(q);
+    phase410d::tools(q);
+    // Finish both builds before the timing-sensitive morph checks.
+    phase410d::script(q,script);
+    phase410d::runner(q);
+}
+
 bool review_checks(const Example& dot, const Example& filter, std::span<const Example> lowerings, const WaveSuite& w,
                    const GemmFixture& gemm, const SiliconPhysicsProfile& profile, const AotFixture& nt, const Phase21& phase21,
                    const Phase22& phase22, const StdlibKernels& phase23, const Phase24& phase24, const s1::Examples& standalone,
@@ -21809,6 +22162,10 @@ bool review_checks(const Example& dot, const Example& filter, std::span<const Ex
     review_phase_4_10c(bootstrap_dir,expect);
     const unsigned failed_410c = failures - failed_before_410c;
     std::printf("[review] Phase 4.10C: %u passed, %u failed\n", checks - before_410c - failed_410c, failed_410c);
+    const unsigned before_410d = checks, failed_before_410d = failures;
+    review_phase_4_10d(bootstrap_dir,expect);
+    const unsigned failed_410d = failures - failed_before_410d;
+    std::printf("[review] Phase 4.10D: %u passed, %u failed\n", checks - before_410d - failed_410d, failed_410d);
     std::printf("[review] total: %u passed, %u failed\n", checks - failures, failures);
     return failures == 0;
 }
@@ -21874,10 +22231,10 @@ int main(int argc, char** argv) {
     if (argc == 3 && std::string_view(argv[1]) == "--suite") {
         const std::string_view n(argv[2]);
         const auto [end, ec] = std::from_chars(n.data(), n.data() + n.size(), selected);
-        if (ec != std::errc{} || end != n.data() + n.size() || selected > 57) selected = 0;
+        if (ec != std::errc{} || end != n.data() + n.size() || selected > 58) selected = 0;
     }
     if (argc != 1 && !review && !selected) {
-        std::fputs("usage: jot_tests [--review | --suite N (1..57)]\n", stderr);
+        std::fputs("usage: jot_tests [--review | --suite N (1..58)]\n", stderr);
         return 2;
     }
     const MxcsrGuard restore;
@@ -21900,7 +22257,9 @@ int main(int argc, char** argv) {
         };
         const Example& filter = filters[0];
         const TempCache bootstrap;
-        if ((selected >= 35 && selected < 52 && selected != 42) || selected >= 54) prepare_selected(bootstrap.path, selected);
+        // Suite 58 must start without a prebuilt compiler.
+        if ((selected >= 35 && selected < 52 && selected != 42) || (selected >= 54 && selected <= 57))
+            prepare_selected(bootstrap.path, selected);
         const auto dot_unit = fixture([&] { return test_unit(dot); });
         const auto filter_units = fixture([&] {
             std::vector<ExecutableUnit> units;
@@ -21921,7 +22280,7 @@ int main(int argc, char** argv) {
         const auto suite = [&](unsigned n, const char* name, auto test) {
             if (selected && selected != n) return;
             test();
-            std::printf("[%u/57] PASS  %s\n", n, name);
+            std::printf("[%u/58] PASS  %s\n", n, name);
         };
         suite(1, "IR codec, Merkle roots, SHA-256 and 4096 guarded decoder inputs", [&] {
             test_codec(dot);
@@ -22161,6 +22520,19 @@ int main(int argc, char** argv) {
             });
             std::printf("[4.10C] %u passed, %u failed\n",checks-failures,failures);
             check(!failures,"Phase 4.10C toolchain audit");
+        });
+        suite(58, "Phase 4.10D minimal genesis, pure bootstrap and self-hosted test runner", [&] {
+            if (review) return; // review_checks counts each assertion separately.
+            unsigned failures=0, checks=0;
+            review_phase_4_10d(bootstrap.path,[&](bool ok,const char* label) {
+                ++checks;
+                if (!ok) {
+                    ++failures;
+                    std::printf("[4.10D] FAIL  %s\n",label);
+                }
+            });
+            std::printf("[4.10D] %u passed, %u failed\n",checks-failures,failures);
+            check(!failures,"Phase 4.10D pure bootstrap audit");
         });
         if (review && !review_checks(dot, filter, filters, wave(), gemm(), profile(), nt(), p(), q(), lib(), caps(), standalone(), table(), bench(), bootstrap.path)) return 1;
         return 0;
