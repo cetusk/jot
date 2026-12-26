@@ -34,12 +34,13 @@
     { id: 'calc',     label: 'Calculator',   icon: '⊞', path: 'apps/app_os_calc.jots',     w: 320, h: 384, bgAudio: false, desc: 'Fast verified calculator (Keys 0-9 / Mouse)' },
   ];
 
-  // Everyday human-facing OS apps (no raw .jots IDE exposed on the primary desktop!)
+  // Everyday human-facing OS apps (Linux-style minimal core; games & extras are installed via Packages / AI)
   const NATIVE_APPS = [
     { id: 'files',    label: 'Files',            icon: '◫', w: 600, h: 420, desc: 'Manage workspace files & sync with your local PC' },
     { id: 'notes',    label: 'Notes',            icon: '▤', w: 540, h: 410, desc: 'Write notes & copy/paste with local clipboard' },
     { id: 'terminal', label: 'Terminal',         icon: '>_', w: 640, h: 410, desc: 'Rich OS shell (30+ commands, Tab complete, pipes, AI)' },
-    { id: 'ai',       label: 'AI Hub',           icon: '✦', w: 620, h: 490, desc: 'Auto-detect local & cloud AIs, chat, and create apps' },
+    { id: 'ai',       label: 'AI Assistant',     icon: '✦', w: 700, h: 570, desc: 'Natural AI chat, verified app builder & AI engine hub' },
+    { id: 'packages', label: 'Apps',             icon: '⊞', w: 700, h: 570, desc: 'Install, launch, upgrade & remove verified apps' },
     { id: 'monitor',  label: 'Resource Monitor', icon: '◈', w: 720, h: 520, desc: 'Live CPU/frame charts, memory blocks, security & tuning' },
     { id: 'devices',  label: 'Devices & I/O',    icon: '⏣', w: 600, h: 460, desc: 'Live CPU, GPU, audio, input, gamepad & local PC link' },
   ];
@@ -97,6 +98,11 @@
   let termHistIdx = 0;
   let lastAiScan = { relayOk: false, latencyMs: 0, discovered: [] };
   let activeAiChoice = { provider: 'ollama', model: '', submodel: '', effort: '' };
+  let aiCallInFlight = false;
+  let aiActiveTab = 'chat'; // 'chat' | 'packages' | 'engines'
+  let chatHistory = []; // { role: 'user'|'assistant', text: string, ts: number, action?: { label, appId } }
+  let installedPkgIds = new Set(['music']); // Minimal base: Music ready; users install Breakout/Synth/Calc or AI apps on demand
+  let recentlyInstalledId = '';
   let lastHwProbe = null;
 
   const AI_SUBMODELS = {
@@ -847,9 +853,11 @@
     if (appId === 'files') return openFilesWindow();
     if (appId === 'notes') return openNotesWindow(opts.path);
     if (appId === 'terminal') return openTerminalWindow();
-    if (appId === 'ai') return openAiHubWindow();
+    if (appId === 'ai') return openAiHubWindow(opts.tab || 'chat');
+    if (appId === 'packages') return openAiHubWindow('packages');
     if (appId === 'monitor') return openMonitorWindow();
     if (appId === 'devices') return openDevicesWindow();
+    if (WASM_BUILTIN.some(a => a.id === appId)) installedPkgIds.add(appId);
     const already = slots.find(s => s.state > 0 && s.appId === appId);
     if (already) {
       const w = windows.get('wasm-' + already.idx);
@@ -1007,7 +1015,7 @@
   // ---- 3. Rich Interactive Terminal (30+ Commands, History, Tab Autocomplete, > Redir, | grep) -----------------
   const TERM_CMDS = [
     'help', 'ls', 'cd', 'pwd', 'cat', 'head', 'tail', 'grep', 'wc', 'cp', 'mv', 'mkdir', 'touch', 'rm',
-    'tree', 'find', 'echo', 'ps', 'top', 'kill', 'open', 'run', 'close', 'vol', 'theme', 'arrange',
+    'tree', 'find', 'echo', 'ps', 'top', 'kill', 'open', 'run', 'close', 'pkg', 'vol', 'theme', 'arrange',
     'ai', 'devices', 'hw', 'local', 'ipc', 'vault', 'neofetch', 'uname', 'date', 'uptime', 'history', 'clear',
   ];
 
@@ -1127,6 +1135,15 @@
       if (!args[0]) return 'usage: close <winId>';
       closeWindow(args[0]);
       return 'closed ' + args[0];
+    }
+    if (cmd === 'pkg') {
+      const sub = (args[0] || 'list').toLowerCase();
+      if (sub === 'install' && args[1]) { await installPackage(args[1], false); return 'installed ' + args[1]; }
+      if (sub === 'remove' && args[1]) { uninstallPackage(args[1]); return 'removed ' + args[1]; }
+      const inst = Array.from(installedPkgIds);
+      for (const a of appLibrary.values()) if (!a.builtin) inst.push(a.id);
+      const avail = WASM_BUILTIN.filter(b => !installedPkgIds.has(b.id)).map(b => b.id);
+      return 'Installed: ' + (inst.join(', ') || '(none)') + '\nAvailable: ' + (avail.join(', ') || '(all installed)');
     }
     if (cmd === 'vol') {
       if (!sys()) return 'audio unavailable';
@@ -1281,11 +1298,125 @@
     return win;
   }
 
-  // ---- 4. AI Hub (Auto-Discovery of Local/Browser/Cloud AIs + Chat + Plain-Language App Creator) ---------------
+  // ---- 4. AI Assistant Chat + Linux-Style Package Manager + AI Engine Discovery --------------------------------
+  const KEY_BIT_NAMES = {
+    0: 'Left/A', 1: 'Right/D', 2: 'Up/W', 3: 'Down/S', 4: 'Space', 5: 'Enter',
+    6: 'Z', 7: 'X', 8: '0', 9: '1', 10: '2', 11: '3', 12: '4', 13: '5', 14: '6', 15: '7', 16: '8', 17: '9',
+    18: 'Backspace', 19: 'Esc',
+  };
+
+  function inferAppControls(source, fallbackDesc = '') {
+    if (!source) return fallbackDesc || 'Keyboard & Mouse';
+    const found = new Set();
+    const re = /ui_key_(?:down|edge)\s*\([^,]+,\s*(?:[^,]+,\s*)?(\d+)\s*\)/g;
+    let m;
+    while ((m = re.exec(source)) !== null) {
+      const k = KEY_BIT_NAMES[Number(m[1])];
+      if (k) found.add(k);
+    }
+    if (/ui_ptr_down|ui_ptr_x|ui_button/.test(source)) found.add('Mouse/Click');
+    return found.size ? Array.from(found).join(', ') : (fallbackDesc || 'Keyboard & Mouse');
+  }
+
+  function buildLiveOsContext() {
+    const running = slots.filter(s => s.state > 0).map(s =>
+      s.label + ' (slot #' + s.idx + ', ' + (s.state === 1 ? 'running' : 'paused') + ', controls: ' + inferAppControls(s.source) + ')'
+    );
+    const customApps = [];
+    for (const a of appLibrary.values()) {
+      if (!a.builtin) customApps.push(a.label + ' (installed custom app, controls: ' + inferAppControls(a.source) + ')');
+    }
+    const installedCatalog = WASM_BUILTIN.filter(b => installedPkgIds.has(b.id)).map(b => b.label + ' (' + b.desc + ')');
+    const availableCatalog = WASM_BUILTIN.filter(b => !installedPkgIds.has(b.id)).map(b => b.label);
+    const files = Object.keys(vfs).slice(0, 16);
+    return [
+      'You are the helpful, natural conversational AI assistant built into jot OS (a verified Wasm desktop OS).',
+      'Reply naturally and concisely in the user\'s language (Japanese if the user writes in Japanese). Use clean Markdown when helpful. Never emit XML tool calls or <invoke> tags.',
+      'Live jot OS state right now:',
+      '- Running apps: ' + (running.length ? running.join('; ') : 'none'),
+      '- Installed custom/AI apps: ' + (customApps.length ? customApps.join('; ') : 'none'),
+      '- Installed catalog packages: ' + (installedCatalog.length ? installedCatalog.join('; ') : 'none'),
+      '- Available catalog packages (installable via Packages tab): ' + (availableCatalog.join(', ') || 'all installed'),
+      '- Open windows: ' + (Array.from(windows.values()).map(w => w.title).join(', ') || 'none'),
+      '- Workspace files (/home): ' + (files.join(', ') || 'empty'),
+      '- Theme: ' + currentTheme + ' · Active AI: ' + formatAiLabel(),
+      'If the user asks to create/install a new app, explain that they can click the green "✦ Build & Install App" button right below to automatically synthesize, formally verify, and install it.',
+    ].join('\n');
+  }
+
+  function renderInlineMd(parent, text) {
+    const tokens = String(text || '').split(/(`[^`]+`|\*\*[^*]+\*\*)/g);
+    for (const tok of tokens) {
+      if (!tok) continue;
+      if (tok.startsWith('`') && tok.endsWith('`') && tok.length > 2) {
+        const c = document.createElement('code'); c.textContent = tok.slice(1, -1); parent.appendChild(c);
+      } else if (tok.startsWith('**') && tok.endsWith('**') && tok.length > 4) {
+        const b = document.createElement('strong'); b.textContent = tok.slice(2, -2); parent.appendChild(b);
+      } else {
+        parent.appendChild(document.createTextNode(tok));
+      }
+    }
+  }
+
+  function renderSafeMarkdown(text) {
+    const frag = document.createDocumentFragment();
+    const lines = String(text || '').replace(/\r\n/g, '\n').split('\n');
+    let i = 0;
+    while (i < lines.length) {
+      const line = lines[i];
+      if (line.trim().startsWith('```')) {
+        const codeLines = [];
+        i++;
+        while (i < lines.length && !lines[i].trim().startsWith('```')) { codeLines.push(lines[i]); i++; }
+        i++;
+        const pre = document.createElement('pre'); pre.className = 'chat-code';
+        pre.textContent = codeLines.join('\n');
+        frag.appendChild(pre);
+        continue;
+      }
+      if (/^#{1,3}\s+/.test(line)) {
+        const h = document.createElement('div'); h.className = 'chat-h';
+        renderInlineMd(h, line.replace(/^#{1,3}\s+/, ''));
+        frag.appendChild(h);
+        i++; continue;
+      }
+      if (/^\s*[-*•]\s+/.test(line)) {
+        const ul = document.createElement('ul'); ul.className = 'chat-ul';
+        while (i < lines.length && /^\s*[-*•]\s+/.test(lines[i])) {
+          const li = document.createElement('li');
+          renderInlineMd(li, lines[i].replace(/^\s*[-*•]\s+/, ''));
+          ul.appendChild(li); i++;
+        }
+        frag.appendChild(ul); continue;
+      }
+      if (line.includes('|') && i + 1 < lines.length && /^\s*\|?\s*[-:| ]+\|[-:| ]*$/.test(lines[i + 1])) {
+        const tbl = document.createElement('table'); tbl.className = 'chat-tbl';
+        const parseRow = r => r.trim().replace(/^\||\|$/g, '').split('|').map(c => c.trim());
+        const thead = document.createElement('thead'), trH = document.createElement('tr');
+        for (const cell of parseRow(line)) { const th = document.createElement('th'); renderInlineMd(th, cell); trH.appendChild(th); }
+        thead.appendChild(trH); tbl.appendChild(thead);
+        i += 2;
+        const tbody = document.createElement('tbody');
+        while (i < lines.length && lines[i].includes('|') && lines[i].trim()) {
+          const tr = document.createElement('tr');
+          for (const cell of parseRow(lines[i])) { const td = document.createElement('td'); renderInlineMd(td, cell); tr.appendChild(td); }
+          tbody.appendChild(tr); i++;
+        }
+        tbl.appendChild(tbody); frag.appendChild(tbl); continue;
+      }
+      if (!line.trim()) { i++; continue; }
+      const p = document.createElement('p'); p.className = 'chat-p';
+      renderInlineMd(p, line);
+      frag.appendChild(p);
+      i++;
+    }
+    return frag;
+  }
+
   async function refreshAiDiscovery() {
     if (!sys()) return lastAiScan;
+    if (aiCallInFlight) { renderAiHub(); return lastAiScan; }
     lastAiScan = await sys().scanAvailableAis();
-    // Auto-select first available local AI if none selected yet
     const firstAvail = lastAiScan.discovered.find(d => d.available && d.provider !== 'browser');
     if (firstAvail && (!activeAiChoice.model || !lastAiScan.discovered.some(d => d.model === activeAiChoice.model && d.available))) {
       activeAiChoice = {
@@ -1325,19 +1456,51 @@
     return cfg.model + (extras.length ? ' (' + extras.join(' · ') + ')' : '');
   }
 
-  async function askAiChat(question) {
+  async function askAiChat(question, includeHistory = true) {
     const bridge = window.jotAiBridge;
     const cfg = getActiveAiConfig();
-    if (!bridge || !cfg.model) return 'No connected AI selected. Open AI Hub (✦) to scan local AIs or add a key.';
+    if (!bridge || !cfg.model) return 'No connected AI selected. Open the "⚙ AI Engines" tab to scan local AIs or enter a session API key.';
+    aiCallInFlight = true;
+    renderAiHub();
     try {
-      const reply = await bridge.callAiProvider(cfg, [
-        { role: 'system', content: 'You are the integrated AI assistant inside jot OS. Reply concisely in plain text. Never emit XML tool-call tags.' },
-        { role: 'user', content: question },
-      ]);
+      const msgs = [{ role: 'system', content: buildLiveOsContext() }];
+      if (includeHistory) {
+        const recent = chatHistory.filter(m => m.role === 'user' || m.role === 'assistant').slice(-8);
+        for (const m of recent) msgs.push({ role: m.role, content: m.text });
+      }
+      msgs.push({ role: 'user', content: question });
+      const reply = await bridge.callAiProvider(cfg, msgs);
       return reply.trim();
     } catch (e) {
       return 'AI error: ' + e.message;
+    } finally {
+      aiCallInFlight = false;
+      renderAiHub();
     }
+  }
+
+  function installPackage(pkgId, launchNow = true) {
+    installedPkgIds.add(pkgId);
+    recentlyInstalledId = pkgId;
+    setTimeout(() => { if (recentlyInstalledId === pkgId) { recentlyInstalledId = ''; renderRail(); } }, 2200);
+    renderRail();
+    renderPackagesTab();
+    if (lastVaultInfo.verified) saveVault(true).catch(() => {});
+    notify('📦 Installed ' + pkgId, 'ok');
+    if (launchNow) return openApp(pkgId);
+    return Promise.resolve({ ok: true });
+  }
+
+  function uninstallPackage(pkgId) {
+    const running = slots.find(s => s.state > 0 && s.appId === pkgId);
+    if (running) closeSlot(running.idx);
+    installedPkgIds.delete(pkgId);
+    const lib = appLibrary.get(pkgId);
+    if (lib && !lib.builtin) appLibrary.delete(pkgId);
+    renderRail();
+    renderPackagesTab();
+    if (lastVaultInfo.verified) saveVault(true).catch(() => {});
+    notify('Removed package ' + pkgId, '');
   }
 
   function syncAiModelEffortSelects() {
@@ -1370,50 +1533,188 @@
     if ($('ai-active-lbl')) $('ai-active-lbl').textContent = 'Active: ' + formatAiLabel();
   }
 
-  function openAiHubWindow() {
-    const win = createOrFocusWindow({ id: 'ai', appId: 'ai', kind: 'native', title: 'AI Hub · Auto-Discovery & App Creator', icon: '✦', w: 660, h: 550, x: 200, y: 28 });
+  function switchAiHubTab(tab) {
+    aiActiveTab = tab;
+    const tabs = ['chat', 'packages', 'engines'];
+    for (const t of tabs) {
+      const p = $('ai-pane-' + t), b = $('ai-tab-' + t);
+      if (p) p.hidden = t !== tab;
+      if (b) b.classList.toggle('on', t === tab);
+    }
+    if (tab === 'packages') renderPackagesTab();
+    if (tab === 'engines') renderAiHub();
+    if (tab === 'chat') { renderChatFeed(); setTimeout(() => { const p = $('ai-win-prompt'); if (p) p.focus(); }, 10); }
+  }
+
+  function renderChatFeed() {
+    const feed = $('ai-chat-feed');
+    if (!feed) return;
+    if (!chatHistory.length) {
+      feed.innerHTML =
+        '<div class="chat-empty">' +
+          '<div class="chat-empty-glyph">✦</div>' +
+          '<b>jot OS AI Assistant</b>' +
+          '<p class="dim xs-note">普通に会話したり、導入済みアプリの操作方法を聞いたり、緑ボタンで新しい検証済みアプリを OS にインストールできます。</p>' +
+        '</div>';
+      return;
+    }
+    feed.replaceChildren(...chatHistory.map(m => {
+      const wrap = document.createElement('div');
+      wrap.className = 'chat-msg ' + (m.role === 'user' ? 'me' : m.role === 'build' ? 'build' : 'ai');
+      const who = document.createElement('div');
+      who.className = 'chat-who';
+      who.textContent = m.role === 'user' ? 'You' : (m.label || 'AI Assistant');
+      const body = document.createElement('div');
+      body.className = 'chat-body';
+      if (m.typing) {
+        const dots = document.createElement('span');
+        dots.className = 'typing-dots';
+        dots.innerHTML = '<i></i><i></i><i></i>';
+        const lbl = document.createElement('span');
+        lbl.className = 'dim xs-note';
+        lbl.textContent = m.text || 'Thinking…';
+        body.append(dots, document.createTextNode(' '), lbl);
+      } else if (m.role === 'build') {
+        const pre = document.createElement('pre'); pre.className = 'chat-build-log';
+        pre.textContent = m.text;
+        body.appendChild(pre);
+      } else {
+        body.appendChild(renderSafeMarkdown(m.text));
+      }
+      wrap.append(who, body);
+      if (m.action && m.action.appId) {
+        const ab = document.createElement('button');
+        ab.type = 'button'; ab.className = 'primary xs chat-act-btn';
+        ab.textContent = m.action.label;
+        ab.onclick = () => openApp(m.action.appId);
+        wrap.appendChild(ab);
+      }
+      return wrap;
+    }));
+    feed.scrollTop = feed.scrollHeight;
+  }
+
+  function renderPackagesTab() {
+    const instEl = $('pkg-installed'), catEl = $('pkg-catalog');
+    if (!instEl || !catEl) return;
+
+    const installed = [];
+    for (const b of WASM_BUILTIN) {
+      if (installedPkgIds.has(b.id)) installed.push({ id: b.id, label: b.label, icon: b.icon, desc: b.desc, builtin: true });
+    }
+    for (const a of appLibrary.values()) {
+      if (!a.builtin) installed.push({ id: a.id, label: a.label, icon: a.icon || '✦', desc: 'AI-synthesized verified app (' + (a.wcet ? a.wcet.toLocaleString('en') + ' cyc' : 'JOT-WASM-CERT/1') + ')', builtin: false });
+    }
+
+    instEl.replaceChildren(...(installed.length ? installed.map(p => {
+      const card = document.createElement('div');
+      card.className = 'pkg-card installed';
+      card.innerHTML = '<div class="pkg-top"><b>' + p.icon + ' ' + p.label + '</b><span class="ai-chip-st">● INSTALLED</span></div><div class="dim xs-note"></div><div class="pkg-btns"></div>';
+      card.querySelector('.xs-note').textContent = p.desc;
+      const btns = card.querySelector('.pkg-btns');
+      const runB = document.createElement('button'); runB.type = 'button'; runB.className = 'primary xs'; runB.textContent = '▶ Launch';
+      runB.onclick = () => openApp(p.id);
+      const rmB = document.createElement('button'); rmB.type = 'button'; rmB.className = 'ghost xs'; rmB.textContent = 'Remove';
+      rmB.onclick = () => uninstallPackage(p.id);
+      btns.append(runB, rmB);
+      return card;
+    }) : [Object.assign(document.createElement('p'), { className: 'dim xs-note', textContent: 'No packages installed yet. Install from the catalog below or ask AI to build one!' })]));
+
+    const catalog = WASM_BUILTIN.filter(b => !installedPkgIds.has(b.id));
+    catEl.replaceChildren(...(catalog.length ? catalog.map(p => {
+      const card = document.createElement('div');
+      card.className = 'pkg-card';
+      card.innerHTML = '<div class="pkg-top"><b>' + p.icon + ' ' + p.label + '</b><span class="dim xs-note">Verified</span></div><div class="dim xs-note"></div><div class="pkg-btns"></div>';
+      card.querySelectorAll('.xs-note')[1].textContent = p.desc;
+      const insB = document.createElement('button'); insB.type = 'button'; insB.className = 'xs'; insB.textContent = '+ Install & Launch';
+      insB.onclick = () => installPackage(p.id, true);
+      card.querySelector('.pkg-btns').appendChild(insB);
+      return card;
+    }) : [Object.assign(document.createElement('p'), { className: 'dim xs-note', textContent: 'All built-in catalog packages are installed! Ask AI in the Chat tab to build any new custom app.' })]));
+  }
+
+  function openAiHubWindow(initialTab = 'chat') {
+    const win = createOrFocusWindow({ id: 'ai', appId: 'ai', kind: 'native', title: 'AI Assistant & App Packages', icon: '✦', w: 710, h: 585, x: 180, y: 24 });
     if (!win.bodyEl.dataset.wired) {
       win.bodyEl.dataset.wired = '1';
       win.bodyEl.innerHTML =
-        '<div class="hub-wrap">' +
-          '<div class="hub-head">' +
-            '<div><b>Detected AI Integrations</b><p class="dim xs-note">Auto-scans your PC for Subscription CLIs (0 API key), local Ollama, Browser AI, and optional session keys.</p></div>' +
-            '<button type="button" class="primary xs" id="ai-rescan">↻ Scan AIs</button>' +
+        '<div class="ai-shell">' +
+          '<div class="ai-tabs">' +
+            '<button type="button" class="ai-tab on" id="ai-tab-chat">💬 Chat &amp; Build</button>' +
+            '<button type="button" class="ai-tab" id="ai-tab-packages">📦 Apps &amp; Packages</button>' +
+            '<button type="button" class="ai-tab" id="ai-tab-engines">⚙ AI Engines</button>' +
+            '<span class="spacer"></span>' +
+            '<span id="ai-active-lbl" class="dim xs-note">Active: scanning…</span>' +
           '</div>' +
-          '<div id="ai-cards" class="ai-cards"></div>' +
-          '<div class="hub-box">' +
-            '<h3>Model &amp; Effort Tuning</h3>' +
-            '<div class="ai-tune-row">' +
+          '<div id="ai-pane-chat" class="ai-pane ai-chat-pane">' +
+            '<div class="ai-chat-bar">' +
               '<label>Model <select id="ai-hub-model" class="os-sel"></select></label>' +
-              '<input id="ai-hub-model-custom" class="os-sel" type="text" placeholder="Enter model ID…" hidden>' +
+              '<input id="ai-hub-model-custom" class="os-sel" type="text" placeholder="Custom model ID…" hidden>' +
               '<label>Effort <select id="ai-hub-effort" class="os-sel"></select></label>' +
+              '<span class="spacer"></span>' +
+              '<button type="button" class="ghost xs" id="ai-chat-clear">New Chat</button>' +
             '</div>' +
-            '<p class="dim xs-note">Tip: Sonnet + Medium is fastest (~20-45s/round). Opus + High is deepest (may take 1-3 min/round).</p>' +
-            '<h3>Chat with AI or Create a New Verified App</h3>' +
+            '<div id="ai-chat-feed" class="ai-chat-feed"></div>' +
             '<div class="ai-chips">' +
-              '<button type="button" class="xs" data-p="Bouncing neon balls physics toy with mouse gravity">Physics Toy</button>' +
-              '<button type="button" class="xs" data-p="Pomodoro 25-minute countdown timer with Start Pause Reset">Pomodoro Timer</button>' +
-              '<button type="button" class="xs" data-p="Pixel drawing pad with 4 color buttons and Clear">Pixel Paint</button>' +
-              '<button type="button" class="xs" data-p="Retro falling blocks puzzle game with arrow keys and score">Puzzle Game</button>' +
+              '<button type="button" class="xs" data-chat="今入っているアプリの操作方法を教えて">操作方法を聞く</button>' +
+              '<button type="button" class="xs" data-p="Pomodoro 25-minute countdown timer with Start Pause Reset">ポモドーロタイマー</button>' +
+              '<button type="button" class="xs" data-p="Pixel drawing pad with 4 color buttons and Clear">お絵描きパッド</button>' +
+              '<button type="button" class="xs" data-p="Retro falling blocks puzzle game with arrow keys and score">落ち物パズル</button>' +
             '</div>' +
-            '<form id="ai-win-form" class="ai-win-form">' +
-              '<textarea id="ai-win-prompt" rows="2" placeholder="質問するか、作りたいアプリを入力してください（アプリ作成は右の緑ボタン）…"></textarea>' +
-              '<div class="ai-win-actions">' +
-                '<span id="ai-active-lbl" class="dim xs-note">Active: scanning…</span>' +
+            '<form id="ai-win-form" class="ai-composer">' +
+              '<textarea id="ai-win-prompt" rows="2" placeholder="AI と会話する（Enter で送信 / Shift+Enter で改行）、または緑ボタンで検証済みアプリを新規作成…"></textarea>' +
+              '<div class="ai-composer-foot">' +
+                '<span class="dim xs-note">Tip: Sonnet + Medium is fast (~20-45s) · Opus + High is deepest</span>' +
                 '<div class="wasm-foot-btns">' +
-                  '<button type="button" class="xs" id="ai-chat-go" title="Ask a text question to the selected AI">Chat (Ask AI)</button>' +
-                  '<button type="submit" class="primary xs" id="ai-win-go" title="Generate, verify, compile, and launch a live app in jot OS">✦ Build &amp; Install App</button>' +
+                  '<button type="button" class="xs" id="ai-chat-go">Send Chat</button>' +
+                  '<button type="submit" class="primary xs" id="ai-win-go">✦ Build &amp; Install App</button>' +
                 '</div>' +
               '</div>' +
             '</form>' +
-            '<pre id="ai-win-log" class="st-out">Ready — "Chat (Ask AI)" replies in text; "✦ Build & Install App" builds & runs a verified OS app.</pre>' +
+          '</div>' +
+          '<div id="ai-pane-packages" class="ai-pane hub-wrap" hidden>' +
+            '<div class="hub-head"><div><b>Installed Apps</b><p class="dim xs-note">Linux-style minimal base — install only what you need, or ask AI to build any new verified app.</p></div><button type="button" class="primary xs" id="pkg-go-ai">✦ Build Custom App with AI</button></div>' +
+            '<div id="pkg-installed" class="ai-cards"></div>' +
+            '<div class="hub-head"><div><b>Verified Package Catalog</b><p class="dim xs-note">Zero-trust formally proven Wasm apps ready for instant 1-click install.</p></div></div>' +
+            '<div id="pkg-catalog" class="ai-cards"></div>' +
+          '</div>' +
+          '<div id="ai-pane-engines" class="ai-pane hub-wrap" hidden>' +
+            '<div class="hub-head">' +
+              '<div><b>Detected AI Integrations</b><p class="dim xs-note">Auto-scans Subscription CLIs (0 API key), local Ollama, Browser AI, and optional BYOK session keys.</p></div>' +
+              '<button type="button" class="primary xs" id="ai-rescan">↻ Scan AIs</button>' +
+            '</div>' +
+            '<div id="ai-cards" class="ai-cards"></div>' +
+            '<div class="hub-box">' +
+              '<h3>Optional Cloud API Key (For Static GitHub Pages · Session Memory Only)</h3>' +
+              '<div class="ai-tune-row">' +
+                '<select id="byok-prov" class="os-sel"><option value="gemini">Google Gemini</option><option value="openai">OpenAI</option><option value="anthropic">Anthropic Claude</option></select>' +
+                '<input id="byok-key" class="os-sel byok-in" type="password" placeholder="Paste API key (kept in sessionStorage only)…">' +
+                '<button type="button" class="primary xs" id="byok-save">Connect</button>' +
+              '</div>' +
+            '</div>' +
           '</div>' +
         '</div>';
+
+      win.bodyEl.querySelector('#ai-tab-chat').onclick = () => switchAiHubTab('chat');
+      win.bodyEl.querySelector('#ai-tab-packages').onclick = () => switchAiHubTab('packages');
+      win.bodyEl.querySelector('#ai-tab-engines').onclick = () => switchAiHubTab('engines');
+      win.bodyEl.querySelector('#pkg-go-ai').onclick = () => switchAiHubTab('chat');
       win.bodyEl.querySelector('#ai-rescan').onclick = () => refreshAiDiscovery();
-      win.bodyEl.querySelectorAll('[data-p]').forEach(b => { b.onclick = () => { $('ai-win-prompt').value = b.dataset.p; }; });
+      win.bodyEl.querySelector('#ai-chat-clear').onclick = () => { chatHistory = []; renderChatFeed(); };
+      win.bodyEl.querySelector('#byok-save').onclick = () => {
+        const p = $('byok-prov').value, k = $('byok-key').value.trim();
+        if (!k) return;
+        try { sessionStorage.setItem('jot_os_byok_key_' + p, k); } catch {}
+        $('byok-key').value = '';
+        activeAiChoice = { provider: p, model: (AI_SUBMODELS[p] && AI_SUBMODELS[p][0].v) || '', submodel: '', effort: '' };
+        refreshAiDiscovery();
+        notify('Connected BYOK ' + p + ' (session only)', 'ok');
+      };
+      win.bodyEl.querySelectorAll('[data-p]').forEach(b => { b.onclick = () => { $('ai-win-prompt').value = b.dataset.p; $('ai-win-prompt').focus(); }; });
+      win.bodyEl.querySelectorAll('[data-chat]').forEach(b => { b.onclick = () => { $('ai-win-prompt').value = b.dataset.chat; $('ai-chat-go').click(); }; });
+
       win.bodyEl.querySelector('#ai-hub-model').onchange = e => {
-        const v = e.target.value;
-        const cus = $('ai-hub-model-custom');
+        const v = e.target.value, cus = $('ai-hub-model-custom');
         if (v === '__custom__') {
           if (cus) { cus.hidden = false; cus.focus(); }
           activeAiChoice.submodel = cus ? cus.value.trim() : '';
@@ -1432,44 +1733,60 @@
         activeAiChoice.effort = e.target.value;
         if ($('ai-active-lbl')) $('ai-active-lbl').textContent = 'Active: ' + formatAiLabel();
       };
-      win.bodyEl.querySelector('#ai-chat-go').onclick = async () => {
-        const q = $('ai-win-prompt').value.trim();
-        if (!q) return;
-        const t0 = Date.now();
-        const label = formatAiLabel();
+
+      const sendChatMessage = async () => {
+        const inp = $('ai-win-prompt');
+        const q = inp.value.trim();
+        if (!q || aiCallInFlight) return;
+        inp.value = '';
+        const t0 = Date.now(), label = formatAiLabel();
+        chatHistory.push({ role: 'user', text: q, ts: t0 });
+        const pendingMsg = { role: 'assistant', label, typing: true, text: 'Thinking via ' + label + '… (0s)', ts: t0 };
+        chatHistory.push(pendingMsg);
         $('ai-chat-go').disabled = true; $('ai-win-go').disabled = true;
-        $('ai-win-log').textContent = 'Asking ' + label + '… (0s)\n';
+        renderChatFeed();
         const iv = setInterval(() => {
-          const sec = Math.floor((Date.now() - t0) / 1000);
-          if ($('ai-win-log')) $('ai-win-log').textContent = 'Asking ' + label + '… (' + sec + 's)\n';
+          pendingMsg.text = 'Thinking via ' + label + '… (' + Math.floor((Date.now() - t0) / 1000) + 's)';
+          renderChatFeed();
         }, 1000);
         try {
-          const ans = await askAiChat(q);
-          $('ai-win-log').textContent = ans;
+          const ans = await askAiChat(q, true);
+          pendingMsg.typing = false;
+          pendingMsg.text = ans;
         } finally {
           clearInterval(iv);
           $('ai-chat-go').disabled = false; $('ai-win-go').disabled = false;
+          renderChatFeed();
         }
       };
+
+      win.bodyEl.querySelector('#ai-chat-go').onclick = sendChatMessage;
+      win.bodyEl.querySelector('#ai-win-prompt').onkeydown = ev => {
+        if (ev.key === 'Enter' && !ev.shiftKey) { ev.preventDefault(); sendChatMessage(); }
+      };
+
       win.bodyEl.querySelector('#ai-win-form').onsubmit = async ev => {
         ev.preventDefault();
-        const prompt = $('ai-win-prompt').value.trim();
-        if (!prompt) return;
-        const t0 = Date.now();
-        const label = formatAiLabel();
-        $('ai-chat-go').disabled = true; $('ai-win-go').disabled = true;
-        const logEl = $('ai-win-log');
+        const inp = $('ai-win-prompt');
+        const prompt = inp.value.trim();
+        if (!prompt || aiCallInFlight) return;
+        inp.value = '';
+        const t0 = Date.now(), label = formatAiLabel();
+        aiCallInFlight = true;
+        renderAiHub();
+        chatHistory.push({ role: 'user', text: '✦ Build & Install App: ' + prompt, ts: t0 });
         const historyLines = ['[0s] ▶ Starting verified app build via ' + label];
         let liveStatus = 'Round 1/5: Generating program with AI…';
-        const renderBuildLog = () => {
+        const buildMsg = { role: 'build', label: 'Zero-Trust App Builder · ' + label, text: historyLines[0], ts: t0 };
+        chatHistory.push(buildMsg);
+        const updateBuildCard = () => {
           const sec = Math.floor((Date.now() - t0) / 1000);
-          if (logEl) {
-            logEl.textContent = historyLines.join('\n') + (liveStatus ? '\n[' + sec + 's] ⏳ ' + liveStatus : '');
-            logEl.scrollTop = logEl.scrollHeight;
-          }
+          buildMsg.text = historyLines.join('\n') + (liveStatus ? '\n[' + sec + 's] ⏳ ' + liveStatus : '');
+          renderChatFeed();
         };
-        renderBuildLog();
-        const iv = setInterval(renderBuildLog, 1000);
+        $('ai-chat-go').disabled = true; $('ai-win-go').disabled = true;
+        updateBuildCard();
+        const iv = setInterval(updateBuildCard, 1000);
         try {
           const r = await createAppWithAi(prompt, -1, st => {
             const sec = Math.floor((Date.now() - t0) / 1000);
@@ -1482,31 +1799,39 @@
             } else if (st.status === 'REJECTED') {
               const d = st.diagnostics && st.diagnostics[0];
               const why = d ? (d.code + (d.line ? ' L' + d.line : '') + ': ' + d.message) : (st.reason || 'rejected');
-              historyLines.push('[' + sec + 's]   Round ' + st.round + '/' + mr + ': ✖ Blocked by zero-trust gate (' + why.slice(0, 110) + ') → feeding counterexample to AI');
+              historyLines.push('[' + sec + 's]   Round ' + st.round + '/' + mr + ': ✖ Blocked by zero-trust gate (' + why.slice(0, 110) + ') → auto-repairing');
               liveStatus = '';
             } else if (st.status === 'VERIFIED') {
               historyLines.push('[' + sec + 's]   Round ' + st.round + '/' + mr + ': ✔ Mathematically proven safe & compiled (JOT-WASM-CERT/1)');
               liveStatus = 'Mounting app window…';
             }
-            renderBuildLog();
+            updateBuildCard();
           });
           liveStatus = '';
           const sec = Math.floor((Date.now() - t0) / 1000);
-          historyLines.push(r.ok
-            ? '[' + sec + 's] ✅ Installed "' + r.unit + '" in ' + r.rounds + ' round(s)!'
-            : '[' + sec + 's] ❌ Build failed after ' + r.rounds + ' round(s): ' + r.reason);
-          renderBuildLog();
+          if (r.ok) {
+            recentlyInstalledId = 'ai:' + r.unit;
+            setTimeout(() => { recentlyInstalledId = ''; renderRail(); }, 2200);
+            historyLines.push('[' + sec + 's] ✅ Installed "' + r.unit + '" in ' + r.rounds + ' round(s)!');
+            buildMsg.action = { label: '▶ Focus ' + r.unit, appId: 'ai:' + r.unit };
+            renderPackagesTab();
+          } else {
+            historyLines.push('[' + sec + 's] ❌ Build failed after ' + r.rounds + ' round(s): ' + r.reason);
+          }
+          updateBuildCard();
         } catch (e) {
           liveStatus = '';
-          const sec = Math.floor((Date.now() - t0) / 1000);
-          historyLines.push('[' + sec + 's] ❌ Error: ' + e.message);
-          renderBuildLog();
+          historyLines.push('[' + Math.floor((Date.now() - t0) / 1000) + 's] ❌ Error: ' + e.message);
+          updateBuildCard();
         } finally {
           clearInterval(iv);
+          aiCallInFlight = false;
           $('ai-chat-go').disabled = false; $('ai-win-go').disabled = false;
+          renderAiHub();
         }
       };
     }
+    switchAiHubTab(initialTab);
     refreshAiDiscovery();
     return win;
   }
@@ -1514,15 +1839,16 @@
   function renderAiHub() {
     const cards = $('ai-cards');
     const lbl = $('ai-active-lbl');
-    if (lbl) lbl.textContent = 'Active: ' + formatAiLabel();
+    if (lbl) lbl.textContent = (aiCallInFlight ? '⏳ ' : 'Active: ') + formatAiLabel();
     syncAiModelEffortSelects();
     if (!cards) return;
     cards.replaceChildren(...lastAiScan.discovered.map(d => {
       const isSelected = activeAiChoice.model === d.model && d.available;
       const card = document.createElement('div');
       card.className = 'ai-card' + (d.available ? ' avail' : '') + (isSelected ? ' picked' : '');
+      const chip = !d.available ? '○ Offline' : (isSelected && aiCallInFlight ? '● BUSY' : isSelected ? '● ACTIVE' : '● READY');
       card.innerHTML =
-        '<div class="ai-card-top"><b>' + d.name + '</b><span class="ai-chip-st">' + (d.available ? (isSelected ? '● ACTIVE' : '● READY') : '○ Offline') + '</span></div>' +
+        '<div class="ai-card-top"><b>' + d.name + '</b><span class="ai-chip-st">' + chip + '</span></div>' +
         '<div class="dim xs-note">' + d.kind + ' · ' + d.cost + (d.latencyMs ? ' · ' + d.latencyMs + ' ms' : '') + '</div>' +
         '<div class="dim xs-note">' + d.note + '</div>';
       if (d.available && d.provider !== 'browser') {
@@ -1805,14 +2131,25 @@
     return items;
   }
 
+  function railItems() {
+    const items = [...NATIVE_APPS.map(a => ({ id: a.id, label: a.label, icon: a.icon, desc: a.desc }))];
+    for (const b of WASM_BUILTIN) {
+      if (installedPkgIds.has(b.id)) items.push({ id: b.id, label: b.label, icon: b.icon, desc: b.desc });
+    }
+    for (const a of appLibrary.values()) {
+      if (!a.builtin) items.push({ id: a.id, label: a.label, icon: a.icon || '✦', desc: 'Verified custom app' });
+    }
+    return items;
+  }
+
   function renderRail() {
     const el = $('os-rail');
     if (!el) return;
     const runningIds = new Set(Array.from(windows.values()).map(w => w.appId));
-    el.replaceChildren(...allDesktopItems().map(item => {
+    el.replaceChildren(...railItems().map(item => {
       const b = document.createElement('button');
       b.type = 'button';
-      b.className = 'rail-btn' + (runningIds.has(item.id) ? ' running' : '');
+      b.className = 'rail-btn' + (runningIds.has(item.id) ? ' running' : '') + (recentlyInstalledId === item.id ? ' just-installed' : '');
       b.title = item.label + ' — ' + item.desc;
       b.innerHTML = '<span class="rail-glyph">' + item.icon + '</span><span class="rail-lbl"></span>';
       b.querySelector('.rail-lbl').textContent = item.label.split(' ')[0];
@@ -1935,7 +2272,8 @@
     const brain = window.jotAiBridge && window.jotAiBridge.exportBrainVault ? window.jotAiBridge.exportBrainVault() : null;
     const opt = window.jotOpt && window.jotOpt.exportVaultState ? window.jotOpt.exportVaultState() : null;
     return {
-      schema: 'jot.os.vault/1', savedAt: Date.now(), theme: currentTheme, focusedSlot, activeAiChoice, vfs,
+      schema: 'jot.os.vault/1', savedAt: Date.now(), theme: currentTheme, focusedSlot, activeAiChoice,
+      installedPackages: Array.from(installedPkgIds), vfs,
       slots: slots.map(s => ({ idx: s.idx, state: s.state, prio: s.prio, budgetUs: s.budgetUs, appId: s.appId })),
       ipcRoutes: ipcRoutes.map(r => ({ ep: r.ep, active: r.active, src: r.src, dst: r.dst })),
       savedApps, brain, opt,
@@ -1974,6 +2312,7 @@
     if (obj.schema !== 'jot.os.vault/1') return { ok: false, reason: 'bad_schema' };
     if (obj.theme) setTheme(obj.theme);
     if (obj.activeAiChoice && typeof obj.activeAiChoice === 'object') activeAiChoice = { provider: 'ollama', model: '', submodel: '', effort: '', ...obj.activeAiChoice };
+    if (Array.isArray(obj.installedPackages)) installedPkgIds = new Set(obj.installedPackages);
     if (obj.vfs && typeof obj.vfs === 'object') vfs = { ...defaultVfs(), ...obj.vfs };
     if (Array.isArray(obj.savedApps)) for (const a of obj.savedApps) registerAppInLibrary({ ...a, builtin: false });
     if (obj.brain && window.jotAiBridge && window.jotAiBridge.importBrainVault) window.jotAiBridge.importBrainVault(obj.brain);
@@ -2306,6 +2645,7 @@
 
   window.jotDesk = {
     init: initDesk, setActive, openApp, closeWindow, arrangeWindows, snapWindow, setTheme,
+    installPackage, uninstallPackage, switchAiHubTab,
     launchAppInSlot, closeSlot, focusSlot, grantIpcRoute, revokeIpcRoute, testForgedIpc,
     saveVault, restoreVault, tamperVaultAudit, createAppWithAi, optimizeSlotWithAi, registerAppInLibrary,
     refreshAiDiscovery, refreshDevices, showContextMenu, desktopContextItems,

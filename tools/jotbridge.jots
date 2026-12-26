@@ -746,6 +746,7 @@
       wave.if (%is_c) -> (%exel:u64) {
         %el1:u64 = call.direct(jb_load_cli_exe, Path, Cli, W, 0)
         call.direct(jb_argv_add_lit, Tmp, W, 221, 58)
+        call.direct(jb_argv_add_lit, Tmp, W, 414, 177)
         wave.if (%has_sub) {
           call.direct(jb_argv_add_lit, Tmp, W, 366, 8)
           call.direct(jb_argv_add_tmp, Tmp, W, 98560, %smlen)
