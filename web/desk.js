@@ -101,7 +101,8 @@
   let activeAiChoice = { provider: 'ollama', model: '', submodel: '', effort: '' };
   let aiCallInFlight = false;
   let aiActiveTab = 'chat'; // 'chat' | 'packages' | 'engines'
-  let chatHistory = []; // { role: 'user'|'assistant', text: string, ts: number, action?: { label, appId } }
+  let chatHistory = []; // { id, role: 'user'|'assistant'|'build', text, ts, typing?, label?, action? }
+  let chatMsgSeq = 0;
   let installedPkgIds = new Set(['music', 'starfighter']); // Minimal base + Music & HD 3D Starfighter showcase; users install more via Packages / AI
   let recentlyInstalledId = '';
   let lastHwProbe = null;
@@ -109,58 +110,76 @@
   const AI_SUBMODELS = {
     'cli:claude': [
       { v: '', label: 'Default (Claude CLI)' },
-      { v: 'sonnet', label: 'Claude Sonnet (fast & balanced)' },
-      { v: 'opus', label: 'Claude Opus (deepest)' },
-      { v: 'haiku', label: 'Claude Haiku (fastest)' },
-      { v: 'claude-sonnet-4-6', label: 'claude-sonnet-4-6' },
-      { v: 'claude-opus-4-6', label: 'claude-opus-4-6' },
-      { v: 'claude-haiku-4-5', label: 'claude-haiku-4-5' },
+      { v: 'claude-opus-5-6', label: 'Claude Opus 5.6' },
+      { v: 'claude-sonnet-5-6', label: 'Claude Sonnet 5.6' },
+      { v: 'claude-fable-5-2', label: 'Claude Fable 5.2' },
+      { v: 'claude-opus-5-5', label: 'Claude Opus 5.5' },
+      { v: 'claude-sonnet-5-5', label: 'Claude Sonnet 5.5' },
+      { v: 'claude-haiku-5-5', label: 'Claude Haiku 5.5' },
     ],
     'cli:codex': [
       { v: '', label: 'Default (Codex CLI)' },
-      { v: 'gpt-5.4', label: 'gpt-5.4' },
-      { v: 'gpt-5.3-codex', label: 'gpt-5.3-codex' },
-      { v: 'o4-mini', label: 'o4-mini (fast)' },
-      { v: 'gpt-4.1', label: 'gpt-4.1' },
+      { v: 'gpt-6.3-astra', label: 'GPT-6.3 Astra' },
+      { v: 'gpt-6.2-astra', label: 'GPT-6.2 Astra' },
+      { v: 'gpt-6.2-sol', label: 'GPT-6.2 Sol' },
+      { v: 'gpt-6.1-terra', label: 'GPT-6.1 Terra' },
+      { v: 'gpt-6.1-sol', label: 'GPT-6.1 Sol' },
+      { v: 'gpt-6-astra', label: 'GPT-6 Astra' },
+      { v: 'gpt-6-sol', label: 'GPT-6 Sol' },
+      { v: 'gpt-6-luna', label: 'GPT-6 Luna' },
+      { v: 'gpt-5.6-sol', label: 'GPT-5.6 Sol' },
+      { v: 'gpt-5.6-terra', label: 'GPT-5.6 Terra' },
+      { v: 'gpt-5.6-luna', label: 'GPT-5.6 Luna' },
     ],
     'cli:gemini': [
       { v: '', label: 'Default (Gemini CLI)' },
-      { v: 'gemini-2.5-pro', label: 'gemini-2.5-pro' },
-      { v: 'gemini-2.5-flash', label: 'gemini-2.5-flash (fast)' },
-      { v: 'gemini-2.5-flash-lite', label: 'gemini-2.5-flash-lite' },
+      { v: 'auto', label: 'Auto (Gemini 3.1 Pro / 3.8 Flash)' },
+      { v: 'gemini-3.1-pro-preview', label: 'Gemini 3.1 Pro Preview' },
+      { v: 'gemini-3.8-flash', label: 'Gemini 3.8 Flash' },
+      { v: 'gemini-3.5-flash-lite', label: 'Gemini 3.5 Flash-Lite' },
+      { v: 'gemini-3-flash-preview', label: 'Gemini 3 Flash Preview' },
+      { v: 'gemini-2.5-pro', label: 'Gemini 2.5 Pro' },
     ],
     gemini: [
-      { v: 'gemini-2.5-flash', label: 'gemini-2.5-flash' },
-      { v: 'gemini-2.5-pro', label: 'gemini-2.5-pro' },
-      { v: 'gemini-2.5-flash-lite', label: 'gemini-2.5-flash-lite' },
+      { v: 'gemini-3.1-pro-preview', label: 'Gemini 3.1 Pro Preview' },
+      { v: 'gemini-3.8-flash', label: 'Gemini 3.8 Flash' },
+      { v: 'gemini-3.5-flash-lite', label: 'Gemini 3.5 Flash-Lite' },
+      { v: 'gemini-3-flash-preview', label: 'Gemini 3 Flash Preview' },
+      { v: 'gemini-2.5-pro', label: 'Gemini 2.5 Pro' },
     ],
     openai: [
-      { v: 'gpt-4.1-mini', label: 'gpt-4.1-mini' },
-      { v: 'gpt-4.1', label: 'gpt-4.1' },
-      { v: 'o4-mini', label: 'o4-mini' },
+      { v: 'gpt-6.3-astra', label: 'GPT-6.3 Astra' },
+      { v: 'gpt-6.2-astra', label: 'GPT-6.2 Astra' },
+      { v: 'gpt-6.2-sol', label: 'GPT-6.2 Sol' },
+      { v: 'gpt-6.1-sol', label: 'GPT-6.1 Sol' },
+      { v: 'gpt-6-sol', label: 'GPT-6 Sol' },
+      { v: 'gpt-5.6-sol', label: 'GPT-5.6 Sol' },
     ],
     anthropic: [
-      { v: 'claude-sonnet-4-6', label: 'claude-sonnet-4-6' },
-      { v: 'claude-opus-4-6', label: 'claude-opus-4-6' },
-      { v: 'claude-haiku-4-5', label: 'claude-haiku-4-5' },
+      { v: 'claude-opus-5-6', label: 'Claude Opus 5.6' },
+      { v: 'claude-sonnet-5-6', label: 'Claude Sonnet 5.6' },
+      { v: 'claude-fable-5-2', label: 'Claude Fable 5.2' },
+      { v: 'claude-opus-5-5', label: 'Claude Opus 5.5' },
+      { v: 'claude-sonnet-5-5', label: 'Claude Sonnet 5.5' },
+      { v: 'claude-haiku-5-5', label: 'Claude Haiku 5.5' },
     ],
   };
   const AI_EFFORTS = {
     'cli:claude': [
       { v: '', label: 'Default' },
-      { v: 'low', label: 'Low (fast)' },
+      { v: 'low', label: 'Low' },
       { v: 'medium', label: 'Medium' },
       { v: 'high', label: 'High' },
       { v: 'max', label: 'Max' },
     ],
     'cli:codex': [
       { v: '', label: 'Default' },
-      { v: 'low', label: 'Low (fast)' },
+      { v: 'low', label: 'Low' },
       { v: 'medium', label: 'Medium' },
       { v: 'high', label: 'High' },
       { v: 'xhigh', label: 'Extra High (xhigh)' },
     ],
-    'cli:gemini': [{ v: '', label: 'Default (auto)' }],
+    'cli:gemini': [{ v: '', label: 'Default' }],
     default: [{ v: '', label: 'Default' }],
   };
 
@@ -1346,7 +1365,10 @@
       '- Open windows: ' + (Array.from(windows.values()).map(w => w.title).join(', ') || 'none'),
       '- Workspace files (/home): ' + (files.join(', ') || 'empty'),
       '- Theme: ' + currentTheme + ' · Active AI: ' + formatAiLabel(),
-      'If the user asks to create/install a new app, explain that they can click the green "✦ Build & Install App" button right below to automatically synthesize, formally verify, and install it.',
+      'Built-in OS actions you can invoke directly at the end of a reply when the user asks you to build or install something:',
+      '- To install an available catalog package (ids: breakout, synth, calc, music, starfighter), write a short friendly reply and put [[INSTALL_PKG: <id>]] on the last line.',
+      '- To create, build, and install a new verified app or game requested by the user, write a short friendly 1-sentence confirmation and put [[BUILD_APP: <concise specification of the app/game>]] on the last line.',
+      '- Only emit those tags when the user actually wants to install or build an app (never for questions like how to play or general chat).',
     ].join('\n');
   }
 
@@ -1428,7 +1450,7 @@
       activeAiChoice = {
         provider: firstAvail.provider,
         model: firstAvail.model,
-        submodel: firstAvail.model === 'cli:claude' ? 'sonnet' : '',
+        submodel: firstAvail.model === 'cli:claude' ? 'claude-sonnet-5-6' : '',
         effort: firstAvail.model === 'cli:claude' || firstAvail.model === 'cli:codex' ? 'medium' : '',
       };
     }
@@ -1456,10 +1478,12 @@
 
   function formatAiLabel(cfg = getActiveAiConfig()) {
     if (!cfg || !cfg.model) return 'None connected';
-    const extras = [];
-    if (cfg.submodel) extras.push(cfg.submodel);
-    if (cfg.effort) extras.push('effort:' + cfg.effort);
-    return cfg.model + (extras.length ? ' (' + extras.join(' · ') + ')' : '');
+    const key = cfg.model.startsWith('cli:') ? cfg.model : cfg.provider;
+    const list = AI_SUBMODELS[key] || [];
+    const targetId = cfg.model.startsWith('cli:') ? (cfg.submodel || '') : cfg.model;
+    const hit = list.find(m => m.v === targetId);
+    const baseName = hit && hit.v ? hit.label : (cfg.submodel || cfg.model.replace(/^cli:/, ''));
+    return cfg.effort ? (baseName + ' · ' + cfg.effort) : baseName;
   }
 
   async function askAiChat(question, includeHistory = true) {
@@ -1471,8 +1495,11 @@
     try {
       const msgs = [{ role: 'system', content: buildLiveOsContext() }];
       if (includeHistory) {
-        const recent = chatHistory.filter(m => m.role === 'user' || m.role === 'assistant').slice(-8);
-        for (const m of recent) msgs.push({ role: m.role, content: m.text });
+        const recent = chatHistory.filter(m => (m.role === 'user' || m.role === 'assistant') && !m.typing).slice(-9);
+        if (recent.length && recent[recent.length - 1].role === 'user' && recent[recent.length - 1].text === question) {
+          recent.pop();
+        }
+        for (const m of recent.slice(-8)) msgs.push({ role: m.role, content: m.text });
       }
       msgs.push({ role: 'user', content: question });
       const reply = await bridge.callAiProvider(cfg, msgs);
@@ -1516,27 +1543,34 @@
     const mList = AI_SUBMODELS[key] || [{ v: activeAiChoice.model || '', label: activeAiChoice.model || 'Default' }];
     const eList = AI_EFFORTS[key] || AI_EFFORTS.default;
 
-    mSel.replaceChildren(
-      ...mList.map(m => Object.assign(document.createElement('option'), { value: m.v, textContent: m.label })),
-      Object.assign(document.createElement('option'), { value: '__custom__', textContent: 'Custom model…' }),
-    );
+    if (mSel.dataset.provKey !== key) {
+      mSel.dataset.provKey = key;
+      mSel.replaceChildren(
+        ...mList.map(m => Object.assign(document.createElement('option'), { value: m.v, textContent: m.label })),
+        Object.assign(document.createElement('option'), { value: '__custom__', textContent: 'Custom model…' }),
+      );
+    }
     const curSub = activeAiChoice.submodel || '';
     if (mList.some(m => m.v === curSub)) {
-      mSel.value = curSub;
+      if (mSel.value !== curSub) mSel.value = curSub;
       if (mCus) mCus.hidden = true;
     } else if (curSub) {
-      mSel.value = '__custom__';
-      if (mCus) { mCus.hidden = false; mCus.value = curSub; }
+      if (mSel.value !== '__custom__') mSel.value = '__custom__';
+      if (mCus) { mCus.hidden = false; if (mCus.value !== curSub) mCus.value = curSub; }
     } else {
-      mSel.value = mList[0].v;
+      if (mSel.value !== mList[0].v) mSel.value = mList[0].v;
       if (mCus) mCus.hidden = true;
     }
 
-    eSel.replaceChildren(...eList.map(e => Object.assign(document.createElement('option'), { value: e.v, textContent: e.label })));
+    if (eSel.dataset.provKey !== key) {
+      eSel.dataset.provKey = key;
+      eSel.replaceChildren(...eList.map(e => Object.assign(document.createElement('option'), { value: e.v, textContent: e.label })));
+    }
     eSel.disabled = eList.length <= 1;
-    eSel.value = eList.some(e => e.v === activeAiChoice.effort) ? activeAiChoice.effort : eList[0].v;
-    activeAiChoice.effort = eSel.value;
-    if ($('ai-active-lbl')) $('ai-active-lbl').textContent = 'Active: ' + formatAiLabel();
+    const nextEff = eList.some(e => e.v === activeAiChoice.effort) ? activeAiChoice.effort : eList[0].v;
+    if (eSel.value !== nextEff) eSel.value = nextEff;
+    activeAiChoice.effort = nextEff;
+    if ($('ai-active-lbl')) $('ai-active-lbl').textContent = (aiCallInFlight ? '⏳ ' : 'Active: ') + formatAiLabel();
   }
 
   function switchAiHubTab(tab) {
@@ -1552,6 +1586,58 @@
     if (tab === 'chat') { renderChatFeed(); setTimeout(() => { const p = $('ai-win-prompt'); if (p) p.focus(); }, 10); }
   }
 
+  function fillChatMsgElement(wrap, m) {
+    const roleCls = m.role === 'user' ? 'me' : m.role === 'build' ? 'build' : 'ai';
+    wrap.classList.remove('me', 'ai', 'build');
+    wrap.classList.add('chat-msg', roleCls);
+    let who = wrap.querySelector('.chat-who');
+    if (!who) { who = document.createElement('div'); who.className = 'chat-who'; wrap.appendChild(who); }
+    who.textContent = m.role === 'user' ? 'You' : (m.label || 'AI Assistant');
+    let body = wrap.querySelector('.chat-body');
+    if (!body) { body = document.createElement('div'); body.className = 'chat-body'; wrap.appendChild(body); }
+    if (m.typing) {
+      let lbl = body.querySelector('.chat-think-txt');
+      if (!lbl) {
+        const dots = document.createElement('span');
+        dots.className = 'typing-dots';
+        dots.innerHTML = '<i></i><i></i><i></i>';
+        lbl = document.createElement('span');
+        lbl.className = 'dim xs-note chat-think-txt';
+        body.replaceChildren(dots, document.createTextNode(' '), lbl);
+      }
+      lbl.textContent = m.text || 'Thinking…';
+    } else if (m.role === 'build') {
+      let pre = body.querySelector('.chat-build-log');
+      if (!pre) { pre = document.createElement('pre'); pre.className = 'chat-build-log'; body.replaceChildren(pre); }
+      pre.textContent = m.text;
+    } else {
+      body.replaceChildren(renderSafeMarkdown(m.text));
+    }
+    const existingBtn = wrap.querySelector('.chat-act-btn');
+    if (m.action && m.action.appId) {
+      if (!existingBtn) {
+        const ab = document.createElement('button');
+        ab.type = 'button'; ab.className = 'primary xs chat-act-btn';
+        ab.textContent = m.action.label;
+        ab.onclick = () => openApp(m.action.appId);
+        wrap.appendChild(ab);
+      } else {
+        existingBtn.textContent = m.action.label;
+      }
+    } else if (existingBtn) {
+      existingBtn.remove();
+    }
+  }
+
+  function updateChatMsgInPlace(m) {
+    const feed = $('ai-chat-feed');
+    if (!feed || !m || !m.id) return;
+    const wrap = feed.querySelector('[data-msg-id="' + m.id + '"]');
+    if (!wrap) { renderChatFeed(); return; }
+    fillChatMsgElement(wrap, m);
+    feed.scrollTop = feed.scrollHeight;
+  }
+
   function renderChatFeed() {
     const feed = $('ai-chat-feed');
     if (!feed) return;
@@ -1560,44 +1646,58 @@
         '<div class="chat-empty">' +
           '<div class="chat-empty-glyph">✦</div>' +
           '<b>jot OS AI Assistant</b>' +
-          '<p class="dim xs-note">普通に会話したり、導入済みアプリの操作方法を聞いたり、緑ボタンで新しい検証済みアプリを OS にインストールできます。</p>' +
+          '<p class="dim xs-note">普段の会話や操作相談から、「テトリスを作って」「電卓を入れて」といったアプリの作成・インストールまで、このままチャットで完結できます。</p>' +
         '</div>';
       return;
     }
-    feed.replaceChildren(...chatHistory.map(m => {
-      const wrap = document.createElement('div');
-      wrap.className = 'chat-msg ' + (m.role === 'user' ? 'me' : m.role === 'build' ? 'build' : 'ai');
-      const who = document.createElement('div');
-      who.className = 'chat-who';
-      who.textContent = m.role === 'user' ? 'You' : (m.label || 'AI Assistant');
-      const body = document.createElement('div');
-      body.className = 'chat-body';
-      if (m.typing) {
-        const dots = document.createElement('span');
-        dots.className = 'typing-dots';
-        dots.innerHTML = '<i></i><i></i><i></i>';
-        const lbl = document.createElement('span');
-        lbl.className = 'dim xs-note';
-        lbl.textContent = m.text || 'Thinking…';
-        body.append(dots, document.createTextNode(' '), lbl);
-      } else if (m.role === 'build') {
-        const pre = document.createElement('pre'); pre.className = 'chat-build-log';
-        pre.textContent = m.text;
-        body.appendChild(pre);
+    const empty = feed.querySelector('.chat-empty');
+    if (empty) empty.remove();
+    const validIds = new Set();
+    for (const m of chatHistory) {
+      if (!m.id) m.id = ++chatMsgSeq;
+      validIds.add(String(m.id));
+      let wrap = feed.querySelector('[data-msg-id="' + m.id + '"]');
+      if (!wrap) {
+        wrap = document.createElement('div');
+        wrap.dataset.msgId = String(m.id);
+        wrap.className = 'chat-msg enter';
+        wrap.addEventListener('animationend', () => wrap.classList.remove('enter'), { once: true });
+        fillChatMsgElement(wrap, m);
+        feed.appendChild(wrap);
       } else {
-        body.appendChild(renderSafeMarkdown(m.text));
+        fillChatMsgElement(wrap, m);
       }
-      wrap.append(who, body);
-      if (m.action && m.action.appId) {
-        const ab = document.createElement('button');
-        ab.type = 'button'; ab.className = 'primary xs chat-act-btn';
-        ab.textContent = m.action.label;
-        ab.onclick = () => openApp(m.action.appId);
-        wrap.appendChild(ab);
-      }
-      return wrap;
-    }));
+    }
+    for (const child of Array.from(feed.children)) {
+      if (child.dataset && child.dataset.msgId && !validIds.has(child.dataset.msgId)) child.remove();
+    }
     feed.scrollTop = feed.scrollHeight;
+  }
+
+  function detectDirectChatAction(raw) {
+    const q = String(raw || '').trim();
+    if (!q) return null;
+    // Never hijack questions about how to play / how something works
+    if (/(操作方法|使い方|どうやって|作り方|とは[？?]?$|教えて|説明して|how\s+to\s+play|what\s+is)/i.test(q)) return null;
+    // Built-in catalog package install intent
+    if (/(入れ|インストール|導入|追加|install|add)/i.test(q)) {
+      for (const b of WASM_BUILTIN) {
+        const aliases = [b.id, b.label.toLowerCase()];
+        if (b.id === 'calc') aliases.push('電卓', '計算機', 'calculator');
+        if (b.id === 'breakout') aliases.push('ブロック崩し', 'ブレイクアウト');
+        if (b.id === 'synth') aliases.push('シンセ', 'wave synth');
+        if (b.id === 'music') aliases.push('音楽', 'ミュージック', 'プレイヤー');
+        if (b.id === 'starfighter') aliases.push('スターファイター', 'シューティング');
+        if (aliases.some(a => q.toLowerCase().includes(a))) {
+          return { kind: 'pkg', pkgId: b.id, label: b.label };
+        }
+      }
+    }
+    // Imperative custom app build intent
+    if (/(作って|つくって|作成して|ビルドして|開発して|実装して|アプリ.*作|ゲーム.*作|^(build|create|make|develop)\s+(me\s+)?(a|an|the)?\s*\w)/i.test(q)) {
+      return { kind: 'build', prompt: q };
+    }
+    return null;
   }
 
   function renderPackagesTab() {
@@ -1662,19 +1762,15 @@
             '</div>' +
             '<div id="ai-chat-feed" class="ai-chat-feed"></div>' +
             '<div class="ai-chips">' +
-              '<button type="button" class="xs" data-chat="今入っているアプリの操作方法を教えて">操作方法を聞く</button>' +
-              '<button type="button" class="xs" data-p="Pomodoro 25-minute countdown timer with Start Pause Reset">ポモドーロタイマー</button>' +
-              '<button type="button" class="xs" data-p="Pixel drawing pad with 4 color buttons and Clear">お絵描きパッド</button>' +
-              '<button type="button" class="xs" data-p="Retro falling blocks puzzle game with arrow keys and score">落ち物パズル</button>' +
+              '<button type="button" class="xs" data-send="今入っているアプリの操作方法を教えて">操作方法を聞く</button>' +
+              '<button type="button" class="xs" data-build="Pomodoro 25-minute countdown timer with Start Pause Reset" data-label="ポモドーロタイマーを作って">ポモドーロタイマーを作る</button>' +
+              '<button type="button" class="xs" data-build="Pixel drawing pad with 4 color buttons and Clear" data-label="お絵描きパッドを作って">お絵描きパッドを作る</button>' +
+              '<button type="button" class="xs" data-build="Retro falling blocks puzzle game with arrow keys and score" data-label="落ち物パズルゲームを作って">落ち物パズルを作る</button>' +
             '</div>' +
             '<form id="ai-win-form" class="ai-composer">' +
-              '<textarea id="ai-win-prompt" rows="2" placeholder="AI と会話する（Enter で送信 / Shift+Enter で改行）、または緑ボタンで検証済みアプリを新規作成…"></textarea>' +
-              '<div class="ai-composer-foot">' +
-                '<span class="dim xs-note">Tip: Sonnet + Medium is fast (~20-45s) · Opus + High is deepest</span>' +
-                '<div class="wasm-foot-btns">' +
-                  '<button type="button" class="xs" id="ai-chat-go">Send Chat</button>' +
-                  '<button type="submit" class="primary xs" id="ai-win-go">✦ Build &amp; Install App</button>' +
-                '</div>' +
+              '<div class="ai-composer-row">' +
+                '<textarea id="ai-win-prompt" rows="2" placeholder="話しかけるだけで会話・アプリ作成・パッケージ導入ができます（Enter で送信 / Shift+Enter で改行）…"></textarea>' +
+                '<button type="submit" class="primary ai-send-btn" id="ai-send-go" title="Send (Enter)"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2.01 21 23 12 2.01 3 2 10l15 2-15 2z"/></svg><span>Send</span></button>' +
               '</div>' +
             '</form>' +
           '</div>' +
@@ -1716,85 +1812,31 @@
         refreshAiDiscovery();
         notify('Connected BYOK ' + p + ' (session only)', 'ok');
       };
-      win.bodyEl.querySelectorAll('[data-p]').forEach(b => { b.onclick = () => { $('ai-win-prompt').value = b.dataset.p; $('ai-win-prompt').focus(); }; });
-      win.bodyEl.querySelectorAll('[data-chat]').forEach(b => { b.onclick = () => { $('ai-win-prompt').value = b.dataset.chat; $('ai-chat-go').click(); }; });
-
-      win.bodyEl.querySelector('#ai-hub-model').onchange = e => {
-        const v = e.target.value, cus = $('ai-hub-model-custom');
-        if (v === '__custom__') {
-          if (cus) { cus.hidden = false; cus.focus(); }
-          activeAiChoice.submodel = cus ? cus.value.trim() : '';
-        } else {
-          if (cus) cus.hidden = true;
-          activeAiChoice.submodel = v;
-        }
-        if ($('ai-active-lbl')) $('ai-active-lbl').textContent = 'Active: ' + formatAiLabel();
-        renderStatusBarPills();
-      };
-      win.bodyEl.querySelector('#ai-hub-model-custom').oninput = e => {
-        activeAiChoice.submodel = e.target.value.trim();
-        if ($('ai-active-lbl')) $('ai-active-lbl').textContent = 'Active: ' + formatAiLabel();
-      };
-      win.bodyEl.querySelector('#ai-hub-effort').onchange = e => {
-        activeAiChoice.effort = e.target.value;
-        if ($('ai-active-lbl')) $('ai-active-lbl').textContent = 'Active: ' + formatAiLabel();
+      const setSendBusy = busy => {
+        const b = $('ai-send-go');
+        if (b) b.disabled = busy;
       };
 
-      const sendChatMessage = async () => {
-        const inp = $('ai-win-prompt');
-        const q = inp.value.trim();
-        if (!q || aiCallInFlight) return;
-        inp.value = '';
-        const t0 = Date.now(), label = formatAiLabel();
-        chatHistory.push({ role: 'user', text: q, ts: t0 });
-        const pendingMsg = { role: 'assistant', label, typing: true, text: 'Thinking via ' + label + '… (0s)', ts: t0 };
-        chatHistory.push(pendingMsg);
-        $('ai-chat-go').disabled = true; $('ai-win-go').disabled = true;
-        renderChatFeed();
-        const iv = setInterval(() => {
-          pendingMsg.text = 'Thinking via ' + label + '… (' + Math.floor((Date.now() - t0) / 1000) + 's)';
-          renderChatFeed();
-        }, 1000);
-        try {
-          const ans = await askAiChat(q, true);
-          pendingMsg.typing = false;
-          pendingMsg.text = ans;
-        } finally {
-          clearInterval(iv);
-          $('ai-chat-go').disabled = false; $('ai-win-go').disabled = false;
-          renderChatFeed();
-        }
-      };
-
-      win.bodyEl.querySelector('#ai-chat-go').onclick = sendChatMessage;
-      win.bodyEl.querySelector('#ai-win-prompt').onkeydown = ev => {
-        if (ev.key === 'Enter' && !ev.shiftKey) { ev.preventDefault(); sendChatMessage(); }
-      };
-
-      win.bodyEl.querySelector('#ai-win-form').onsubmit = async ev => {
-        ev.preventDefault();
-        const inp = $('ai-win-prompt');
-        const prompt = inp.value.trim();
-        if (!prompt || aiCallInFlight) return;
-        inp.value = '';
+      const runInChatBuild = async (specPrompt, userDisplayText = '') => {
+        if (aiCallInFlight) return;
         const t0 = Date.now(), label = formatAiLabel();
         aiCallInFlight = true;
+        setSendBusy(true);
         renderAiHub();
-        chatHistory.push({ role: 'user', text: '✦ Build & Install App: ' + prompt, ts: t0 });
+        if (userDisplayText) chatHistory.push({ id: ++chatMsgSeq, role: 'user', text: userDisplayText, ts: t0 });
         const historyLines = ['[0s] ▶ Starting verified app build via ' + label];
         let liveStatus = 'Round 1/5: Generating program with AI…';
-        const buildMsg = { role: 'build', label: 'Zero-Trust App Builder · ' + label, text: historyLines[0], ts: t0 };
+        const buildMsg = { id: ++chatMsgSeq, role: 'build', label: 'Verified App Builder · ' + label, text: historyLines[0] + '\n[0s] ⏳ ' + liveStatus, ts: t0 };
         chatHistory.push(buildMsg);
+        renderChatFeed();
         const updateBuildCard = () => {
           const sec = Math.floor((Date.now() - t0) / 1000);
           buildMsg.text = historyLines.join('\n') + (liveStatus ? '\n[' + sec + 's] ⏳ ' + liveStatus : '');
-          renderChatFeed();
+          updateChatMsgInPlace(buildMsg);
         };
-        $('ai-chat-go').disabled = true; $('ai-win-go').disabled = true;
-        updateBuildCard();
         const iv = setInterval(updateBuildCard, 1000);
         try {
-          const r = await createAppWithAi(prompt, -1, st => {
+          const r = await createAppWithAi(specPrompt, -1, st => {
             const sec = Math.floor((Date.now() - t0) / 1000);
             const mr = st.maxRounds || 5;
             if (st.status === 'GENERATING' || st.status === 'REPAIRING') {
@@ -1832,9 +1874,105 @@
         } finally {
           clearInterval(iv);
           aiCallInFlight = false;
-          $('ai-chat-go').disabled = false; $('ai-win-go').disabled = false;
+          setSendBusy(false);
           renderAiHub();
         }
+      };
+
+      const sendUnifiedMessage = async (overrideText = '') => {
+        const inp = $('ai-win-prompt');
+        const q = (overrideText || (inp ? inp.value : '')).trim();
+        if (!q || aiCallInFlight) return;
+        if (!overrideText && inp) inp.value = '';
+
+        // 1. Direct build or catalog package install intent inside conversation
+        const direct = detectDirectChatAction(q);
+        if (direct && direct.kind === 'pkg') {
+          const t0 = Date.now();
+          chatHistory.push({ id: ++chatMsgSeq, role: 'user', text: q, ts: t0 });
+          await installPackage(direct.pkgId, true);
+          chatHistory.push({
+            id: ++chatMsgSeq, role: 'assistant', label: 'jot OS Package Manager',
+            text: '**' + direct.label + '** をインストールして起動しました！',
+            action: { label: '▶ Focus ' + direct.label, appId: direct.pkgId },
+            ts: Date.now(),
+          });
+          renderChatFeed();
+          return;
+        }
+        if (direct && direct.kind === 'build') {
+          await runInChatBuild(direct.prompt, q);
+          return;
+        }
+
+        // 2. Natural multi-turn AI chat (with optional AI-triggered [[BUILD_APP:]] / [[INSTALL_PKG:]])
+        const t0 = Date.now(), label = formatAiLabel();
+        chatHistory.push({ id: ++chatMsgSeq, role: 'user', text: q, ts: t0 });
+        const pendingMsg = { id: ++chatMsgSeq, role: 'assistant', label, typing: true, text: 'Thinking via ' + label + '… (0s)', ts: t0 };
+        chatHistory.push(pendingMsg);
+        setSendBusy(true);
+        renderChatFeed();
+        const iv = setInterval(() => {
+          pendingMsg.text = 'Thinking via ' + label + '… (' + Math.floor((Date.now() - t0) / 1000) + 's)';
+          updateChatMsgInPlace(pendingMsg);
+        }, 1000);
+        let followBuild = '', followPkg = '';
+        try {
+          const rawAns = await askAiChat(q, true);
+          let cleanAns = rawAns;
+          const bMatch = cleanAns.match(/\[\[BUILD_APP:\s*([^\]]+)\]\]/i);
+          if (bMatch) { followBuild = bMatch[1].trim(); cleanAns = cleanAns.replace(bMatch[0], '').trim(); }
+          const pMatch = cleanAns.match(/\[\[INSTALL_PKG:\s*([a-z0-9_-]+)\]\]/i);
+          if (pMatch) { followPkg = pMatch[1].trim().toLowerCase(); cleanAns = cleanAns.replace(pMatch[0], '').trim(); }
+          pendingMsg.typing = false;
+          pendingMsg.text = cleanAns || (followBuild ? 'わかりました！検証済みアプリとしてビルド＆インストールを開始します。' : (followPkg ? 'インストールを開始します。' : rawAns));
+          updateChatMsgInPlace(pendingMsg);
+        } finally {
+          clearInterval(iv);
+          setSendBusy(false);
+        }
+        if (followPkg && WASM_BUILTIN.some(b => b.id === followPkg)) {
+          await installPackage(followPkg, true);
+          const b = WASM_BUILTIN.find(x => x.id === followPkg);
+          pendingMsg.action = { label: '▶ Focus ' + b.label, appId: b.id };
+          updateChatMsgInPlace(pendingMsg);
+        }
+        if (followBuild) {
+          await runInChatBuild(followBuild, '');
+        }
+      };
+
+      win.bodyEl.querySelectorAll('[data-send]').forEach(b => { b.onclick = () => sendUnifiedMessage(b.dataset.send); });
+      win.bodyEl.querySelectorAll('[data-build]').forEach(b => { b.onclick = () => runInChatBuild(b.dataset.build, b.dataset.label || b.dataset.build); });
+
+      win.bodyEl.querySelector('#ai-hub-model').onchange = e => {
+        const v = e.target.value, cus = $('ai-hub-model-custom');
+        if (v === '__custom__') {
+          if (cus) { cus.hidden = false; cus.focus(); }
+          activeAiChoice.submodel = cus ? cus.value.trim() : '';
+        } else {
+          if (cus) cus.hidden = true;
+          activeAiChoice.submodel = v;
+        }
+        if ($('ai-active-lbl')) $('ai-active-lbl').textContent = 'Active: ' + formatAiLabel();
+        renderStatusBarPills();
+      };
+      win.bodyEl.querySelector('#ai-hub-model-custom').oninput = e => {
+        activeAiChoice.submodel = e.target.value.trim();
+        if ($('ai-active-lbl')) $('ai-active-lbl').textContent = 'Active: ' + formatAiLabel();
+      };
+      win.bodyEl.querySelector('#ai-hub-effort').onchange = e => {
+        activeAiChoice.effort = e.target.value;
+        if ($('ai-active-lbl')) $('ai-active-lbl').textContent = 'Active: ' + formatAiLabel();
+      };
+
+      win.bodyEl.querySelector('#ai-win-prompt').onkeydown = ev => {
+        if (ev.key === 'Enter' && !ev.shiftKey) { ev.preventDefault(); sendUnifiedMessage(); }
+      };
+
+      win.bodyEl.querySelector('#ai-win-form').onsubmit = ev => {
+        ev.preventDefault();
+        sendUnifiedMessage();
       };
     }
     switchAiHubTab(initialTab);
@@ -1866,7 +2004,7 @@
           activeAiChoice = {
             provider: d.provider,
             model: d.model,
-            submodel: d.model === 'cli:claude' ? 'sonnet' : '',
+            submodel: d.model === 'cli:claude' ? 'claude-sonnet-5-6' : '',
             effort: d.model === 'cli:claude' || d.model === 'cli:codex' ? 'medium' : '',
           };
           renderAiHub();

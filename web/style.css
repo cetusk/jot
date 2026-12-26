@@ -551,7 +551,8 @@ body.os-desktop-mode > header.bar { display: none; }
 .ai-chat-feed { flex: 1; min-height: 0; overflow: auto; display: flex; flex-direction: column; gap: 10px; padding: 10px; background: #080b12; border: 1px solid var(--jot-edge); border-radius: 4px; }
 .chat-empty { margin: auto; text-align: center; max-width: 420px; display: flex; flex-direction: column; align-items: center; gap: 6px; padding: 20px; }
 .chat-empty-glyph { font: 700 28px/1 var(--mono); color: var(--jot-accent); }
-.chat-msg { max-width: 90%; padding: 8px 11px; border-radius: 5px; display: flex; flex-direction: column; gap: 4px; animation: jotMsgIn .16s ease-out; }
+.chat-msg { max-width: 90%; padding: 8px 11px; border-radius: 5px; display: flex; flex-direction: column; gap: 4px; }
+.chat-msg.enter { animation: jotMsgIn .16s ease-out; }
 .chat-msg.me { align-self: flex-end; background: rgba(240, 168, 72, .14); border: 1px solid rgba(240, 168, 72, .38); }
 .chat-msg.ai { align-self: flex-start; background: #101622; border: 1px solid var(--jot-edge); }
 .chat-msg.build { align-self: stretch; max-width: 100%; background: #0b1318; border: 1px solid rgba(72, 212, 186, .42); }
@@ -569,8 +570,11 @@ body.os-desktop-mode > header.bar { display: none; }
 .chat-tbl th { background: rgba(255, 255, 255, .05); color: var(--jot-accent); }
 .chat-act-btn { align-self: flex-start; margin-top: 4px; }
 .ai-composer { display: flex; flex-direction: column; gap: 6px; }
-.ai-composer textarea { background: #0a0e16; color: #eef5ff; border: 1px solid var(--line); border-radius: 4px; padding: 8px 10px; font: 13px/1.45 var(--sans); resize: none; transition: border-color .15s; }
+.ai-composer-row { display: flex; align-items: flex-end; gap: 7px; }
+.ai-composer textarea { flex: 1; background: #0a0e16; color: #eef5ff; border: 1px solid var(--line); border-radius: 4px; padding: 8px 10px; font: 13px/1.45 var(--sans); resize: none; transition: border-color .15s; }
 .ai-composer textarea:focus { border-color: var(--jot-accent); outline: none; }
+.ai-send-btn { display: inline-flex; align-items: center; justify-content: center; gap: 5px; min-height: 36px; padding: 0 14px; font-weight: 600; flex-shrink: 0; }
+.ai-send-btn svg { width: 14px; height: 14px; fill: currentColor; }
 .ai-composer-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
 .pkg-card { background: #0c1019; border: 1px solid var(--jot-edge); border-radius: 4px; padding: 10px 11px; display: flex; flex-direction: column; gap: 6px; transition: border-color .15s, transform .14s; }
 .pkg-card:hover { border-color: rgba(240, 168, 72, .45); transform: translateY(-1px); }
