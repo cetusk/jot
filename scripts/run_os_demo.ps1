@@ -26,6 +26,11 @@ if (-not (Test-Path -LiteralPath (Join-Path $WebDir 'jot_os_desk.wasm'))) {
     Copy-Item -Force (Join-Path $Root 'web\*') $WebDir
 }
 $JotBuild = Join-Path $PureDir 'jotbuild.exe'
+$JotosSrc = Join-Path $Root 'tools\jotos.jots'
+if ((Test-Path -LiteralPath $JotBuild) -and (Get-Item -LiteralPath $JotosSrc).LastWriteTimeUtc -gt (Get-Item -LiteralPath $Jotos).LastWriteTimeUtc) {
+    Write-Host "[jot-os] Rebuilding jotos.exe from pure .jots sources..."
+    & $JotBuild 'tools/jotos.jots' --format pe-exe -o $Jotos --net-loopback-only | Out-Null
+}
 $BridgeSrc1 = Join-Path $Root 'tools\jotbridge.jots'
 $BridgeSrc2 = Join-Path $Root 'tools\bridge\jb_util.jots'
 if (-not $NoBridge -and (Test-Path -LiteralPath $JotBuild) -and (
@@ -33,7 +38,7 @@ if (-not $NoBridge -and (Test-Path -LiteralPath $JotBuild) -and (
     (Get-Item -LiteralPath $BridgeSrc1).LastWriteTimeUtc -gt (Get-Item -LiteralPath $Bridge).LastWriteTimeUtc -or
     (Get-Item -LiteralPath $BridgeSrc2).LastWriteTimeUtc -gt (Get-Item -LiteralPath $Bridge).LastWriteTimeUtc)) {
     Write-Host "[jot-os] Rebuilding jotbridge.exe from pure .jots sources..."
-    & $JotBuild 'tools/jotbridge.jots' --format pe-exe -o $Bridge --net-loopback-only | Out-Null
+    & $JotBuild 'tools/jotbridge.jots' --format pe-exe -o $Bridge | Out-Null
 }
 
 $bridgeProc = $null

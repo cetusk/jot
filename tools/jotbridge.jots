@@ -216,7 +216,7 @@
   store.scalar(W, 0, 0)
   store.scalar(W, 1, 11435)
   store.scalar(W, 2, 7)
-  store.scalar(W, 3, 120000)
+  store.scalar(W, 3, 300000)
   %dt:u64 = call.direct(jb_str_to_path, Path, 4096, 259, 8)
   store.scalar(W, 5, 8)
   %dw:u64 = call.direct(jb_str_to_path, Path, 8192, 267, 7)

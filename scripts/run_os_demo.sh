@@ -14,10 +14,14 @@ if [[ ! -f "${WEB}/jot_os_desk.wasm" ]]; then
 else
     cp -f "${ROOT}/web/"* "${WEB}/"
 fi
+if [[ -x "${PURE}/jotbuild" && "${ROOT}/tools/jotos.jots" -nt "${PURE}/jotos" ]]; then
+    echo "[jot-os] Rebuilding jotos from pure .jots sources..."
+    "${PURE}/jotbuild" "${ROOT}/tools/jotos.jots" --format elf-exe -o "${PURE}/jotos" --net-loopback-only >/dev/null
+fi
 if [[ "${NO_BRIDGE}" != "1" && -x "${PURE}/jotbuild" ]]; then
     if [[ ! -x "${PURE}/jotbridge" || "${ROOT}/tools/jotbridge.jots" -nt "${PURE}/jotbridge" || "${ROOT}/tools/bridge/jb_util.jots" -nt "${PURE}/jotbridge" ]]; then
         echo "[jot-os] Rebuilding jotbridge from pure .jots sources..."
-        "${PURE}/jotbuild" "${ROOT}/tools/jotbridge.jots" --format elf-exe -o "${PURE}/jotbridge" --net-loopback-only >/dev/null
+        "${PURE}/jotbuild" "${ROOT}/tools/jotbridge.jots" --format elf-exe -o "${PURE}/jotbridge" >/dev/null
     fi
 fi
 

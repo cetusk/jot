@@ -804,7 +804,7 @@
   function closeSlot(slotIdx) {
     const slot = slots[slotIdx];
     slot.state = 0; slot.mod = null; slot.inst = null; slot.fn = null;
-    slot.appId = ''; slot.unit = ''; slot.label = 'Empty';
+    slot.appId = ''; slot.unit = ''; slot.label = 'Empty'; slot.icon = '◇'; slot.source = '';
     slot.execUs = 0; slot.wcet = 0; slot.certDigest = '';
     if (dk) dk.call(DCMD.SLOT_SET, slotIdx, 0 | ((slot.prio & 3) << 2), slot.budgetUs);
     const w = windows.get('wasm-' + slotIdx);
@@ -1388,6 +1388,7 @@
               '<input id="ai-hub-model-custom" class="os-sel" type="text" placeholder="Enter model ID…" hidden>' +
               '<label>Effort <select id="ai-hub-effort" class="os-sel"></select></label>' +
             '</div>' +
+            '<p class="dim xs-note">Tip: Sonnet + Medium is fastest (~20-45s/round). Opus + High is deepest (may take 1-3 min/round).</p>' +
             '<h3>Chat with AI or Create a New Verified App</h3>' +
             '<div class="ai-chips">' +
               '<button type="button" class="xs" data-p="Bouncing neon balls physics toy with mouse gravity">Physics Toy</button>' +
@@ -1457,18 +1458,49 @@
         const t0 = Date.now();
         const label = formatAiLabel();
         $('ai-chat-go').disabled = true; $('ai-win-go').disabled = true;
-        $('ai-win-log').textContent = 'Building verified app via ' + label + '… (0s)\n';
-        const iv = setInterval(() => {
+        const logEl = $('ai-win-log');
+        const historyLines = ['[0s] ▶ Starting verified app build via ' + label];
+        let liveStatus = 'Round 1/5: Generating program with AI…';
+        const renderBuildLog = () => {
           const sec = Math.floor((Date.now() - t0) / 1000);
-          if ($('ai-win-log') && $('ai-win-log').textContent.startsWith('Building verified app')) {
-            $('ai-win-log').textContent = 'Building verified app via ' + label + '… (' + sec + 's)\n';
+          if (logEl) {
+            logEl.textContent = historyLines.join('\n') + (liveStatus ? '\n[' + sec + 's] ⏳ ' + liveStatus : '');
+            logEl.scrollTop = logEl.scrollHeight;
           }
-        }, 1000);
+        };
+        renderBuildLog();
+        const iv = setInterval(renderBuildLog, 1000);
         try {
-          const r = await createAppWithAi(prompt);
-          $('ai-win-log').textContent = r.ok
-            ? 'Installed "' + r.unit + '" in ' + r.rounds + ' round(s)!'
-            : 'Could not verify after ' + r.rounds + ' round(s): ' + r.reason;
+          const r = await createAppWithAi(prompt, -1, st => {
+            const sec = Math.floor((Date.now() - t0) / 1000);
+            const mr = st.maxRounds || 5;
+            if (st.status === 'GENERATING' || st.status === 'REPAIRING') {
+              liveStatus = 'Round ' + st.round + '/' + mr + ': ' + (st.status === 'GENERATING' ? 'Generating with AI' : 'Auto-repairing with AI') + '…';
+            } else if (st.status === 'VERIFYING') {
+              historyLines.push('[' + sec + 's]   Round ' + st.round + '/' + mr + ': Received ' + (st.bytes || 0) + ' B → running SMT formal verifier & Wasm compiler…');
+              liveStatus = 'Round ' + st.round + '/' + mr + ': Proving safety & compiling…';
+            } else if (st.status === 'REJECTED') {
+              const d = st.diagnostics && st.diagnostics[0];
+              const why = d ? (d.code + (d.line ? ' L' + d.line : '') + ': ' + d.message) : (st.reason || 'rejected');
+              historyLines.push('[' + sec + 's]   Round ' + st.round + '/' + mr + ': ✖ Blocked by zero-trust gate (' + why.slice(0, 110) + ') → feeding counterexample to AI');
+              liveStatus = '';
+            } else if (st.status === 'VERIFIED') {
+              historyLines.push('[' + sec + 's]   Round ' + st.round + '/' + mr + ': ✔ Mathematically proven safe & compiled (JOT-WASM-CERT/1)');
+              liveStatus = 'Mounting app window…';
+            }
+            renderBuildLog();
+          });
+          liveStatus = '';
+          const sec = Math.floor((Date.now() - t0) / 1000);
+          historyLines.push(r.ok
+            ? '[' + sec + 's] ✅ Installed "' + r.unit + '" in ' + r.rounds + ' round(s)!'
+            : '[' + sec + 's] ❌ Build failed after ' + r.rounds + ' round(s): ' + r.reason);
+          renderBuildLog();
+        } catch (e) {
+          liveStatus = '';
+          const sec = Math.floor((Date.now() - t0) / 1000);
+          historyLines.push('[' + sec + 's] ❌ Error: ' + e.message);
+          renderBuildLog();
         } finally {
           clearInterval(iv);
           $('ai-chat-go').disabled = false; $('ai-win-go').disabled = false;
@@ -1531,8 +1563,8 @@
             '<div><dt>PMM FRAMES</dt><dd id="desk-kpi-pmm">0 / 64</dd></div>' +
           '</div>' +
           '<div class="mon-charts">' +
-            '<div class="mon-sec"><h3>Real-Time Compute &amp; Frame Pacing (ms / us)</h3><canvas id="mon-graph" width="420" height="96"></canvas></div>' +
-            '<div class="mon-sec"><h3>Kernel Memory Page Map (64 PMM Frames)</h3><div id="mon-pmm-grid" class="pmm-grid"></div></div>' +
+            '<div class="mon-sec"><h3>Real-Time Frame Pacing (amber ms) &amp; Wasm Compute (teal us)</h3><canvas id="mon-graph" width="420" height="96"></canvas></div>' +
+            '<div class="mon-sec"><h3>Kernel Memory Map (4 Task Arenas + 64 IPC Frames)</h3><div id="mon-pmm-grid" class="pmm-grid"></div></div>' +
           '</div>' +
           '<p id="desk-status" class="desk-banner-msg">All apps mathematically proven safe.</p>' +
           '<div id="desk-esc-alert" class="desk-esc-alert" hidden><span id="desk-esc-msg"></span><button id="desk-esc-go" type="button" class="primary xs">Auto-Optimize with AI</button></div>' +
@@ -1556,7 +1588,7 @@
               '<p id="mon-vault-meta" class="dim xs-note">Ready</p>' +
             '</div>' +
           '</div>' +
-          '<div class="mon-sec"><h3>Kernel Security Audit Log</h3><ol id="desk-log" class="log" style="max-height:96px"></ol></div>' +
+          '<div class="mon-sec"><h3>Kernel Security Audit Log</h3><ol id="desk-log" class="log mon-log"></ol></div>' +
         '</div>';
       win.bodyEl.querySelector('#desk-ipc-toggle-0').onclick = () => {
         if (ipcRoutes[0].active) revokeIpcRoute(0);
@@ -1591,24 +1623,40 @@
     ctx.fillStyle = '#070a10';
     ctx.fillRect(0, 0, w, h);
     ctx.strokeStyle = 'rgba(255,255,255,0.06)';
+    ctx.lineWidth = 1;
     for (let y = 24; y < h; y += 24) { ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(w, y); ctx.stroke(); }
-    if (resHistory.length < 2) return;
-    // Plot total exec us (teal) & audio level (amber)
-    const maxUs = Math.max(500, ...resHistory.map(r => r.totalUs));
-    ctx.strokeStyle = '#48d4ba'; ctx.lineWidth = 1.8; ctx.beginPath();
-    resHistory.forEach((pt, i) => {
-      const x = (i / Math.max(1, resHistory.length - 1)) * w;
-      const y = h - 6 - (pt.totalUs / maxUs) * (h - 14);
-      if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
-    });
-    ctx.stroke();
-    ctx.strokeStyle = '#f0a848'; ctx.lineWidth = 1.2; ctx.beginPath();
-    resHistory.forEach((pt, i) => {
-      const x = (i / Math.max(1, resHistory.length - 1)) * w;
-      const y = h - 6 - (pt.audioPeak / 100) * (h - 16);
-      if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
-    });
-    ctx.stroke();
+    // 16.6 ms reference dashed line
+    const y16 = h - 8 - (16.67 / 33.33) * (h - 22);
+    ctx.strokeStyle = 'rgba(240,168,72,0.22)';
+    ctx.beginPath(); ctx.moveTo(0, y16); ctx.lineTo(w, y16); ctx.stroke();
+    if (resHistory.length >= 2) {
+      // Amber trace: real-time frame pacing (ms, 0..33.3 ms) — always visibly alive at 60 Hz!
+      ctx.strokeStyle = '#f0a848'; ctx.lineWidth = 1.6; ctx.beginPath();
+      resHistory.forEach((pt, i) => {
+        const x = (i / Math.max(1, resHistory.length - 1)) * w;
+        const clampedMs = Math.max(0, Math.min(33.33, pt.frameMs || 16.67));
+        const y = h - 8 - (clampedMs / 33.33) * (h - 22);
+        if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+      });
+      ctx.stroke();
+      // Teal trace: sandboxed Wasm compute time (us)
+      const maxUs = Math.max(500, ...resHistory.map(r => r.totalUs));
+      ctx.strokeStyle = '#48d4ba'; ctx.lineWidth = 1.8; ctx.beginPath();
+      resHistory.forEach((pt, i) => {
+        const x = (i / Math.max(1, resHistory.length - 1)) * w;
+        const y = h - 8 - (pt.totalUs / maxUs) * (h - 22);
+        if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+      });
+      ctx.stroke();
+    }
+    const last = resHistory[resHistory.length - 1];
+    ctx.font = '10px ui-monospace, Consolas, monospace';
+    ctx.fillStyle = '#f0a848';
+    ctx.fillText('Frame ' + (last ? last.frameMs.toFixed(1) : '16.7') + 'ms', 6, 12);
+    ctx.fillStyle = '#48d4ba';
+    ctx.fillText('Wasm ' + (last ? last.totalUs : 0) + 'us', 105, 12);
+    ctx.fillStyle = '#8fa3bd';
+    ctx.fillText('Tick #' + (dk ? dk.num(DW.ticks) : 0), w - 92, 12);
   }
 
   function renderMonitorWindow() {
@@ -1627,7 +1675,11 @@
       const cells = [];
       for (let i = 0; i < 64; i++) {
         const d = document.createElement('i');
-        d.className = 'pmm-c' + (((bm >> BigInt(i)) & 1n) ? ' used' : '');
+        const ipcUsed = ((bm >> BigInt(i)) & 1n) === 1n;
+        const slotIdx = Math.floor(i / 4);
+        const arenaActive = i < 16 && slots[slotIdx] && slots[slotIdx].state > 0;
+        d.className = 'pmm-c' + (ipcUsed ? ' used' : arenaActive ? ' slot-arena' : '');
+        d.title = ipcUsed ? 'IPC Frame #' + i + ' (in use)' : arenaActive ? 'Task Slot #' + slotIdx + ' Wasm Arena' : 'Free Kernel Frame #' + i;
         cells.push(d);
       }
       pmmEl.replaceChildren(...cells);
@@ -1638,12 +1690,20 @@
       procs.replaceChildren(...slots.map(s => {
         const row = document.createElement('div');
         row.className = 'mon-proc-row';
-        const pct = s.state === 1 ? Math.min(100, Math.max(4, Math.round(s.execUs / 12))) : 0;
-        row.innerHTML =
-          '<span><b>#' + s.idx + '</b> ' + s.icon + ' ' + s.label + '</span>' +
-          '<div class="proc-bar"><span class="proc-fill" style="width:' + pct + '%"></span></div>' +
-          '<span class="dim">' + (s.state === 1 ? s.execUs + ' us' : s.state === 2 ? 'paused' : 'idle') + '</span>';
-        if (s.state > 0) {
+        const pct = s.state === 1 ? Math.min(100, Math.max(5, Math.round(s.execUs / 12))) : 0;
+        const nameEl = document.createElement('span');
+        nameEl.innerHTML = '<b>#' + s.idx + '</b> ' + (s.state > 0 ? s.icon : '◇') + ' ' + (s.state > 0 ? s.label : 'Empty');
+        const barEl = document.createElement('div');
+        barEl.className = 'proc-bar';
+        const fillEl = document.createElement('span');
+        fillEl.className = 'proc-fill';
+        fillEl.style.width = pct + '%'; // CSSOM assignment (CSP style-src 'self' compliant!)
+        barEl.appendChild(fillEl);
+        const statEl = document.createElement('span');
+        statEl.className = 'dim';
+        statEl.textContent = s.state === 1 ? s.execUs + ' us' : (s.state === 2 && s.source ? 'paused' : 'idle');
+        row.append(nameEl, barEl, statEl);
+        if (s.state > 0 && s.source) {
           const b = document.createElement('button');
           b.type = 'button'; b.className = 'xs'; b.textContent = '⚡ Tune';
           b.onclick = () => optimizeSlotWithAi(s.idx);
@@ -1952,12 +2012,12 @@
     return { rejected, vaultBad: after };
   }
 
-  async function createAppWithAi(promptText, targetSlot = -1) {
+  async function createAppWithAi(promptText, targetSlot = -1, onStepCb = null) {
     const bridge = window.jotAiBridge;
     const cfg = getActiveAiConfig();
     if (!bridge || !cfg.model) return { ok: false, reason: 'Select an available AI in AI Hub (✦) first' };
     const dst = (targetSlot >= 0 && targetSlot <= 3) ? targetSlot : ((slots.find(s => s.state === 0) || slots[3]).idx);
-    notify('✦ AI (' + cfg.model + ') building verified app…', 'active');
+    notify('✦ AI (' + formatAiLabel(cfg) + ') building verified app…', 'active');
     const evalCandidate = async src => {
       const built = await askFn('build', { source: src }, 60000);
       if (!built.verify.ok) return { ok: false, gate: 1, reason: built.verify.reason, diagnostics: built.diagnostics };
@@ -1969,9 +2029,12 @@
     };
     const res = await bridge.runAiRepairLoop({
       config: cfg, maxRounds: 5,
-      prompt: 'Target Practical App ABI v2 (256x256 + Keyboard + Audio) using lib/gfx2d.jots and lib/ui.jots when helpful. User request: ' + promptText,
+      prompt: 'Target Practical App ABI v2 (256x256 + Keyboard + Audio) using lib/gfx2d.jots and lib/ui.jots. Keep the unit compact (~100-220 lines) and syntactically valid on Round 1. User request: ' + promptText,
       wcetBudget: 80000000, evaluate: evalCandidate,
-      onStep: st => notify('✦ AI Round ' + st.round + ': ' + st.status, st.status === 'VERIFIED' ? 'ok' : 'active'),
+      onStep: st => {
+        notify('✦ AI Round ' + st.round + ': ' + st.status, st.status === 'VERIFIED' ? 'ok' : 'active');
+        if (onStepCb) onStepCb(st);
+      },
     });
     if (res.ok && res.source) {
       const unit = (/^@unit\s+(\S+)/m.exec(res.source) || ['', 'ai_app'])[1];

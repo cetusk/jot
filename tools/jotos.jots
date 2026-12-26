@@ -1340,7 +1340,7 @@
     %s_12:u64 = bit.and(%s_11, 255)
     store.scalar(W, %s_12, 0)
     %s_13:bool = cmp.eq(chat, 1)
-    %s_14:u64 = select.scalar(%s_13, 120000000000, 5000000000)
+    %s_14:u64 = select.scalar(%s_13, 300000000000, 5000000000)
     %s_15:u64 = iadd(%b, 7)
     %s_16:u64 = bit.and(%s_15, 255)
     store.scalar(W, %s_16, %s_14)
