@@ -3,19 +3,25 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'">
-<title>jot OS</title>
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; style-src 'self'; connect-src 'self' http://127.0.0.1:* http://localhost:* https://generativelanguage.googleapis.com https://api.openai.com https://api.anthropic.com https://openrouter.ai https://api.groq.com https://api.together.xyz https://api.mistral.ai; img-src 'self' data:; base-uri 'none'; form-action 'none'">
+<title>jot OS — Autonomous Cognitive Desktop</title>
 <link rel="icon" href="data:,">
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
 <header class="bar">
-  <div class="brand"><span id="led" class="led"></span><b>jot OS</b><span id="status">booting</span></div>
+  <div class="brand">
+    <span id="led" class="led"></span>
+    <b>jot OS</b>
+    <span id="status">booting</span>
+    <span id="brain-pulse" class="pulse idle" title="Pure-.jots OS Brain background synthesis and evolution"><i class="dot"></i><span id="brain-state">brain idle</span></span>
+  </div>
   <div class="digest"><label>BOOT DIGEST</label><output id="digest">----------------</output></div>
   <dl class="meters">
     <div title="context switches of the shared scheduler"><dt>SCHED</dt><dd id="m-sched">0</dd></div>
     <div title="capability IPC messages delivered / forged sends refused"><dt>IPC</dt><dd id="m-ipc">0</dd></div>
     <div title="page frames allocated / in use now"><dt>PMM</dt><dd id="m-pmm">0</dd></div>
+    <div title="MAP-Elites niches discovered / evaluations"><dt>NICHES</dt><dd id="m-niches">0 / 64</dd></div>
     <div title="hot-swap generation that is running"><dt>GEN</dt><dd id="m-gen">0</dd></div>
     <div><dt>FPS</dt><dd id="m-fps">0</dd></div>
     <div title="60 Hz timer ticks the OS did not get a frame for"><dt>DROPPED</dt><dd id="m-drop">0 dropped frames</dd></div>
@@ -32,14 +38,52 @@
         <p id="toast" role="status"></p>
       </div>
       <canvas id="pace" width="360" height="28" aria-label="Time between the last 180 frames"></canvas>
+      <div class="steer" aria-label="OS Brain steering">
+        <button id="rate-up" class="good" title="Reward the live genome and its genetic operator (+1)">Reward +</button>
+        <button id="rate-down" class="warn-btn" title="Penalize the live genome (-1)">Penalize -</button>
+        <button id="op-mutate" title="Mutate the live genome with UCB1-chosen operator">Mutate</button>
+        <button id="op-cross" title="Crossover two MAP-Elites genomes">Crossover</button>
+        <button id="op-novel" title="Synthesize a fresh novel AST genome">Novel</button>
+      </div>
+      <div class="think-row">
+        <label class="toggle compact"><input id="auto-think" type="checkbox" checked><i></i><span>Auto-Think</span></label>
+        <label class="speed-pick" title="WCET efficiency priority in fitness">
+          <span class="dim">Speed</span>
+          <select id="speed-pref">
+            <option value="0">0 · rich</option>
+            <option value="1" selected>1 · balanced</option>
+            <option value="2">2 · brisk</option>
+            <option value="3">3 · fast</option>
+            <option value="4">4 · minimal WCET</option>
+          </select>
+        </label>
+      </div>
+    </section>
+
+    <section class="panel" id="panel-map" aria-label="MAP-Elites discovery archive">
+      <h2>MAP-Elites Archive<span id="map-sub" class="dim">0 / 64 niches</span></h2>
+      <div class="map-wrap">
+        <span class="axis-y dim">Dynamics</span>
+        <div id="map-grid" class="map-grid" role="grid" aria-label="8 by 8 MAP-Elites niche grid"></div>
+      </div>
+      <div class="axis-x dim"><span>Spatial complexity</span><span id="map-legend"><b>field</b> · <i>ca</i> · <u>particle</u></span></div>
+      <p id="map-hover" class="map-hover dim">Click any discovered cell to load and steer evolution from that elite.</p>
+    </section>
+
+    <section class="panel" id="panel-brain" aria-label="OS Brain telemetry">
+      <h2>Brain Telemetry<span id="brain-sub" class="dim">pure .jots SSA-DAG</span></h2>
+      <div id="senses" class="bars" aria-label="Closed-loop sensory probe meters"></div>
+      <h3>UCB1 learned operators</h3>
+      <div id="ucb-bars" class="ucb-grid" aria-label="UCB1 operator bandit statistics"></div>
+      <p id="brain-stats" class="meta-line dim">Awaiting first observation…</p>
     </section>
 
     <section class="panel">
-      <h2>Intent<span class="dim">the OS writes the program for it</span></h2>
+      <h2>Classic Presets<span class="dim">Phase 4.11 + ParamA/B</span></h2>
       <div id="apps" class="apps"></div>
       <div class="slider"><label for="pa">ParamA</label><input id="pa" type="range" min="0" max="255" value="96"><output id="pa-v">96</output></div>
       <div class="slider"><label for="pb">ParamB</label><input id="pb" type="range" min="0" max="255" value="128"><output id="pb-v">128</output></div>
-      <label class="toggle"><input id="auto" type="checkbox"><i></i><span>Auto-Evolve</span><span class="dim">a new certified variant every 6 s</span></label>
+      <label class="toggle"><input id="auto" type="checkbox"><i></i><span>Classic Auto-Evolve</span><span class="dim">preset variant every 6 s</span></label>
     </section>
 
     <section class="panel audit">
@@ -49,6 +93,63 @@
   </div>
 
   <div class="col wide">
+    <section class="panel intent-panel" id="panel-intent" aria-label="Intent and optional AI co-synthesizer">
+      <h2>
+        <span>Intent &amp; Co-Synthesizer</span>
+        <span class="intent-head-right">
+          <span id="ai-badge" class="badge">Offline · OS Brain</span>
+          <button id="ai-toggle" class="ghost small" type="button">AI Settings</button>
+        </span>
+      </h2>
+      <form id="intent-form" class="intent-bar">
+        <input id="intent-input" type="text" placeholder="Describe a visual or rule: e.g. &quot;symmetric neon spiral math&quot; / &quot;波 対称 炎&quot;" autocomplete="off">
+        <button id="intent-brain" type="submit" class="primary">Guide OS Brain</button>
+        <button id="intent-ai" type="button">Co-Synthesize AI</button>
+      </form>
+      <div id="wish-chips" class="chips" hidden></div>
+
+      <div id="ai-drawer" class="ai-drawer" hidden>
+        <div class="ai-grid">
+          <label>
+            <span>Provider</span>
+            <select id="ai-provider">
+              <option value="ollama">Local Ollama (loopback /api/ollama)</option>
+              <option value="gemini">BYOK · Google Gemini</option>
+              <option value="openai">BYOK · OpenAI</option>
+              <option value="anthropic">BYOK · Anthropic</option>
+              <option value="openai_compat">BYOK · OpenAI-Compatible</option>
+            </select>
+          </label>
+          <label>
+            <span>Model</span>
+            <div class="model-row">
+              <input id="ai-model" type="text" value="qwen2.5-coder:7b" list="ai-model-list" autocomplete="off">
+              <datalist id="ai-model-list"></datalist>
+              <button id="ai-detect" type="button" class="ghost small" title="Probe 127.0.0.1:11434 via jotos relay">Detect</button>
+            </div>
+          </label>
+          <label id="ai-key-wrap">
+            <span>API Key <em class="dim">(sessionStorage only)</em></span>
+            <div class="model-row">
+              <input id="ai-key" type="password" placeholder="Never sent to jotos or disk" autocomplete="off">
+              <button id="ai-key-clear" type="button" class="ghost small">Clear</button>
+            </div>
+          </label>
+          <label id="ai-endpoint-wrap" hidden>
+            <span>Endpoint URL</span>
+            <input id="ai-endpoint" type="url" placeholder="http://127.0.0.1:1234/v1/chat/completions" autocomplete="off">
+          </label>
+          <label>
+            <span>Max repair rounds</span>
+            <input id="ai-rounds" type="number" min="1" max="5" value="5">
+          </label>
+        </div>
+        <p id="ai-status" class="dim small-note">Local Ollama is relayed strictly to 127.0.0.1 via jotos. Every AI-generated .jots passes the identical 4-stage zero-trust pipeline.</p>
+      </div>
+
+      <ol id="repair-trace" class="repair-trace" hidden aria-label="Counterexample-driven AI repair rounds"></ol>
+    </section>
+
     <section class="panel editor">
       <h2><span id="src-title">Source written by the OS</span><span id="src-sub" class="dim"></span></h2>
       <div class="code"><pre id="gutter" aria-hidden="true">1</pre><textarea id="source" spellcheck="false" autocomplete="off" autocapitalize="off" wrap="off" aria-label=".jots source"></textarea></div>
@@ -65,7 +166,7 @@
         <li data-stage="1"><b>jotverify.wasm</b><span>IR and SMT proofs</span><em>idle</em></li>
         <li data-stage="2"><b>jotc_wasm.wasm</b><span>compiler</span><em>idle</em></li>
         <li data-stage="3"><b>JOT-WASM-CERT/1</b><span>checks the bytes</span><em>idle</em></li>
-        <li data-stage="4"><b>hot swap</b><span>app ABI and trial</span><em>idle</em></li>
+        <li data-stage="4"><b>hot swap &amp; probe</b><span>ABI and 6-frame senses</span><em>idle</em></li>
       </ol>
       <p id="reject" class="reject" hidden></p>
       <div class="split">

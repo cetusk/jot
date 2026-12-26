@@ -1,21 +1,245 @@
-// jot OS hardware shell: canvas, 60 Hz timer, input devices and the zero-trust load gate. Nothing else lives here.
-// The kernel, the synthesizer, the verifier, the compiler and the certificate checker are .jots programs in .wasm.
+// jot OS hardware shell: canvas, 60 Hz timer, input devices, zero-trust load gate and optional AI HTTP bridge.
+// The kernel, AST brain, MAP-Elites learner, verifier, compiler and certificate checker are pure .jots in .wasm.
 'use strict';
 
-const $ = id => document.getElementById(id);
+const $ = id => typeof document !== 'undefined' ? document.getElementById(id) : null;
 const dec = new TextDecoder(), enc = new TextEncoder();
 
 const APPS = ['wave2d', 'particles', 'life', 'mandelbrot', 'plasma', 'entropy'];
 const FAULTS = [[1, 'OOB Bounds'], [2, 'Zero-Alloc Breach'], [3, 'WCET Blowup'], [4, 'Cap Escape'], [5, 'Wasm Tamper']];
 const GATES = ['', 'jotverify.wasm', 'jotc_wasm.wasm', 'JOT-WASM-CERT/1', 'the app ABI check'];
+const PARADIGMS = ['field', 'ca', 'particle'];
+const OPERATORS = ['fresh', 'mutate', 'rewire', 'insert', 'prune', 'tweak', 'crossover', 'leap'];
+const SYMMETRIES = ['none', 'mirror', 'quad', 'kaleido'];
+const COLORS = ['wave', 'fire', 'ocean', 'neon', 'rainbow'];
+const WISHES = ['field', 'ca', 'particle', 'symmetry', 'kaleido', 'swirl', 'math', 'fire', 'ocean', 'neon', 'rainbow', 'calm', 'chaos', 'fast'];
+const SENSE_META = [
+  ['coverage', 'Coverage', 1000],
+  ['spatial_entropy', 'Entropy', 1000],
+  ['edge_structure', 'Structure', 1000],
+  ['temporal_motion', 'Motion', 1000],
+  ['symmetry', 'Symmetry', 1000],
+  ['responsiveness', 'Response', 1000],
+  ['wcet_efficiency', 'WCET eff', 1000],
+];
 
 // ---- os/jot_os_browser.jots: commands, words of the region Os, offsets in the region Mem -----------------------
 const BOOT = 0, TICK = 1, INTENT = 2, FAULT = 3, AUTHOR = 4, VERDICT = 5, TAMPER = 6, AUTO = 7, USER = 9;
-const W = { digest: 0, failed: 1, switches: 17, ipc: 18, allocs: 19, inUse: 21, refused: 22, lost: 24, gen: 32, wantApp: 41, wantA: 42, wantB: 43,
-            candFault: 59, wcetMax: 61, lines: 72 };
+const OBSERVE = 10, BRAIN_MODE = 11, RATE = 12, SELECT_NICHE = 13, PROMPT = 14;
+const W = {
+  digest: 0, failed: 1, tick: 16, switches: 17, ipc: 18, allocs: 19, inUse: 21, refused: 22, lost: 24,
+  gen: 32, wantApp: 41, wantA: 42, wantB: 43, autoOn: 45, candApp: 56, candFault: 59, wcetMax: 61, liveApp: 64, lines: 72,
+  mode: 256, autoThink: 257, speed: 258, wantBrain: 259, candBrain: 260, fgWish: 261,
+  discoveries: 262, evals: 263, bestFit: 264, bestCell: 265, liveCell: 266, livePara: 267,
+  liveNodes0: 268, liveNodes1: 269, liveOp: 270, liveMath: 271, liveFit: 272,
+  occMask: 273, occCount: 274, liveHash: 275, liveAge: 278, liveSym: 279, liveColor: 280,
+  lastPromoted: 281, lastCell: 282, lastFit: 283,
+  candPara: 284, candNodes0: 285, candNodes1: 286, candFolds: 287, candOp: 288, candMath: 289, candWcet: 291,
+  opTries: 296, opRewards: 304, senses: 312, wishes: 320, bestOp: 331, ucbScores: 332,
+  cogIpcOk: 340, cogIpcLost: 341, repairs: 342, dull: 343, promoted: 344, lastX: 345, lastY: 346,
+  archive: 1024,
+};
 const LOG_AT = 65536, LOG_LINES = 128, LOG_WIDTH = 128, MODULE_AT = 131072, MODULE_MAX = 131072;
 const REGIONS = ['Sched', 'Caps', 'Ipc', 'Pmm', 'Frames', 'Run', 'Os', 'Mem'];
+const SESSION_KEY_PREFIX = 'jot_os_byok_key_';
 
+// ---- Pure AI Co-Synthesizer & Counterexample-Driven Repair Loop (DOM-free, testable in Node) -------------------
+function buildAiSystemPrompt(wcetBudget = 50000000) {
+  return [
+    'You are a jot (.jots) synthesis engine generating a sealed 128x128 interactive browser app for jot OS.',
+    'Output ONLY a complete, valid .jots unit (optionally inside a ```jots code block). No prose outside the code.',
+    'Required ABI & contracts:',
+    '- Optional imports from the verified browser stdlib VFS:',
+    '    @import "lib/math.jots"  (provides math_sin_f32, math_cos_f32, math_atan2_f32, math_exp_f32, math_tanh_f32, math_sqrt_f32)',
+    '    @import "lib/prng.jots"  (provides splitmix64_next(S:region_mut<u64,1>), xoshiro256ss_seed/next)',
+    '- @module <name>_mod',
+    '- @unit <name>',
+    '- @cap.grant(none)',
+    '- @axiom spec(Tick:u64, MouseX:u64, MouseY:u64, Buttons:u64, ParamA:u64, ParamB:u64, State:region_mut<u32,16384>, Fb:region_mut<u32,16384>) -> u64 {',
+    '    fp.mode(strict_ieee, ftz_daz=off)',
+    '    axiom.grounding(dim: (Tick, Mouse, Buttons, Param, State) -> (State, Fb), map: ai_app)',
+    '    req region.disjoint(State, Fb)',
+    '    req proof.align(State, 4)',
+    '    req proof.align(Fb, 4)',
+    '    req proof.zero_alloc()',
+    '    req proof.wcet_cycles(' + Number(wcetBudget) + ')',
+    '    ensures writes(State, Fb)',
+    '  }',
+    '- @topology topo(Tick, MouseX, MouseY, Buttons, ParamA, ParamB, State, Fb) with l2_stream & contiguous<align=4>',
+    '- @wave pipe<W=1>(Tick, MouseX, MouseY, Buttons, ParamA, ParamB, State, Fb) verifies_algebraic(spec) { ... }',
+    '- @silicon[x86_64.avx2_golden_cove] lowers(pipe<W=1>) verifies_hybrid(spec) {',
+    '    abi.reg_graph in(Tick=>rcx, MouseX=>rdx, MouseY=>r8, ctx=>r9) out(result=>rax) clobber(rax, rcx, rdx, r8, r9, r10, r11, ymm0..ymm5) save(rbx, rsi, rdi, r12, r13, r14, r15, ymm6..ymm15) preserve(win64_nonvolatile)',
+    '    abi.spill_frame(auto, max_scratch=2048)',
+    '    code.dsb_align(64)',
+    '    uop.lower(wave_ssa)',
+    '    proof.hazard_free(no_syscall, no_rowhammer, no_evex, no_indirect_branch, vzeroupper_before_ret, wx_cfi)',
+    '  }',
+    '- Strictly 3-address SSA (no nested expressions: each instruction takes simple %var or literal operands only).',
+    '- Every wave.for MUST include proof.terminates(steps = N) and proof.affine_bounds(%i < N).',
+    '- Every Fb/State index MUST be provably < 16384 (e.g., %idx:u64 = bit.and(%raw, 16383) or affine y*128+x).',
+    '- Write RGBA pixels to Fb[y*128+x] as u32: 0xFF000000 | (b << 16) | (g << 8) | r. Respond to Tick and MouseX/MouseY/Buttons.',
+  ].join('\n');
+}
+
+function extractJotsSource(raw) {
+  const text = String(raw || '').trim();
+  const fenced = /```(?:jots|jot)?\s*\r?\n([\s\S]*?)```/i.exec(text);
+  if (fenced) return fenced[1].trim() + '\n';
+  const start = text.search(/^@(?:import|module|unit)\b/m);
+  if (start >= 0) return text.slice(start).trim() + '\n';
+  return text;
+}
+
+function formatRepairPrompt(prevSource, verdict) {
+  const gateName = GATES[verdict.gate] || ('gate ' + verdict.gate);
+  const diags = Array.isArray(verdict.diagnostics) && verdict.diagnostics.length
+    ? verdict.diagnostics
+    : [{ code: 'verify.failed', line: 0, message: verdict.reason || 'rejected', counterexample: '' }];
+  return [
+    'Your previous .jots program was REJECTED by ' + gateName + '.',
+    'Structured diagnostics JSON:',
+    JSON.stringify({ gate: gateName, reason: verdict.reason || '', diagnostics: diags }, null, 2),
+    'Fix EVERY reported issue (including bounds/counterexample, zero_alloc, WCET budget, or ABI) and output ONLY the complete repaired .jots unit.',
+    'Previous source:',
+    '```jots',
+    prevSource.trim(),
+    '```',
+  ].join('\n');
+}
+
+const DEFAULT_ENDPOINTS = {
+  ollama: 'api/ollama/chat',
+  gemini: 'https://generativelanguage.googleapis.com/v1beta/models/',
+  openai: 'https://api.openai.com/v1/chat/completions',
+  anthropic: 'https://api.anthropic.com/v1/messages',
+  openai_compat: 'http://127.0.0.1:1234/v1/chat/completions',
+};
+
+async function callAiProvider(config, messages, fetchImpl = fetch) {
+  const provider = config.provider || 'ollama';
+  const model = (config.model || '').trim();
+  const apiKey = (config.apiKey || '').trim();
+  if (!model) throw new Error('Select or enter a model name first.');
+
+  if (provider === 'ollama') {
+    const url = config.endpoint || DEFAULT_ENDPOINTS.ollama;
+    const r = await fetchImpl(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model, messages, stream: false, options: { temperature: 0.25 } }),
+    });
+    const text = await r.text();
+    let data = null;
+    try { data = JSON.parse(text); } catch { /* non-JSON error */ }
+    if (!r.ok) throw new Error('Ollama HTTP ' + r.status + ': ' + (data && data.error ? data.error : text.slice(0, 160)));
+    const content = data && data.message && typeof data.message.content === 'string'
+      ? data.message.content : (data && typeof data.response === 'string' ? data.response : '');
+    if (!content) throw new Error('Ollama returned an empty response');
+    return content;
+  }
+
+  if (provider === 'gemini') {
+    if (!apiKey) throw new Error('Gemini API key is required (stored in sessionStorage only).');
+    const baseUrl = (config.endpoint || DEFAULT_ENDPOINTS.gemini).replace(/\/?$/, '/');
+    const url = baseUrl + encodeURIComponent(model) + ':generateContent';
+    const sys = messages.find(m => m.role === 'system');
+    const contents = messages.filter(m => m.role !== 'system').map(m => ({
+      role: m.role === 'assistant' ? 'model' : 'user',
+      parts: [{ text: m.content }],
+    }));
+    const payload = { contents, generationConfig: { temperature: 0.25 } };
+    if (sys) payload.systemInstruction = { parts: [{ text: sys.content }] };
+    const r = await fetchImpl(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
+      body: JSON.stringify(payload),
+    });
+    const data = await r.json().catch(() => null);
+    if (!r.ok) throw new Error('Gemini HTTP ' + r.status + ': ' + (data && data.error && data.error.message || r.statusText));
+    const parts = data && data.candidates && data.candidates[0] && data.candidates[0].content && data.candidates[0].content.parts;
+    const content = Array.isArray(parts) ? parts.map(p => p.text || '').join('') : '';
+    if (!content) throw new Error('Gemini returned an empty response');
+    return content;
+  }
+
+  if (provider === 'anthropic') {
+    if (!apiKey) throw new Error('Anthropic API key is required (stored in sessionStorage only).');
+    const url = config.endpoint || DEFAULT_ENDPOINTS.anthropic;
+    const sys = messages.find(m => m.role === 'system');
+    const chat = messages.filter(m => m.role !== 'system').map(m => ({ role: m.role, content: m.content }));
+    const r = await fetchImpl(url, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-api-key': apiKey,
+        'anthropic-version': '2023-06-01',
+        'anthropic-dangerous-direct-browser-access': 'true',
+      },
+      body: JSON.stringify({ model, max_tokens: 4096, temperature: 0.25, system: sys ? sys.content : undefined, messages: chat }),
+    });
+    const data = await r.json().catch(() => null);
+    if (!r.ok) throw new Error('Anthropic HTTP ' + r.status + ': ' + (data && data.error && data.error.message || r.statusText));
+    const content = Array.isArray(data && data.content) ? data.content.map(c => c.text || '').join('') : '';
+    if (!content) throw new Error('Anthropic returned an empty response');
+    return content;
+  }
+
+  // openai or openai_compat
+  const url = provider === 'openai_compat'
+    ? (config.endpoint || DEFAULT_ENDPOINTS.openai_compat)
+    : (config.endpoint || DEFAULT_ENDPOINTS.openai);
+  if (provider === 'openai' && !apiKey) throw new Error('OpenAI API key is required (stored in sessionStorage only).');
+  const headers = { 'Content-Type': 'application/json' };
+  if (apiKey) headers.Authorization = 'Bearer ' + apiKey;
+  const r = await fetchImpl(url, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ model, messages, temperature: 0.25 }),
+  });
+  const data = await r.json().catch(() => null);
+  if (!r.ok) throw new Error('OpenAI HTTP ' + r.status + ': ' + (data && data.error && data.error.message || r.statusText));
+  const content = data && data.choices && data.choices[0] && data.choices[0].message && data.choices[0].message.content || '';
+  if (!content) throw new Error('OpenAI returned an empty response');
+  return content;
+}
+
+async function runAiRepairLoop({ prompt, config, wcetBudget = 50000000, maxRounds = 5, fetchImpl = fetch, evaluate, onStep = () => {} }) {
+  const limit = Math.max(1, Math.min(5, Number(maxRounds) || 5));
+  const messages = [
+    { role: 'system', content: buildAiSystemPrompt(wcetBudget) },
+    { role: 'user', content: 'Design a certified 128x128 jot OS app for this user intent:\n' + prompt },
+  ];
+  const steps = [];
+  for (let round = 1; round <= limit; round++) {
+    onStep({ round, status: round === 1 ? 'GENERATING' : 'REPAIRING', message: 'waiting for ' + (config.model || config.provider) });
+    const raw = await callAiProvider(config, messages, fetchImpl);
+    const source = extractJotsSource(raw);
+    const verdict = await evaluate(source, round);
+    const ok = verdict && verdict.gate === 0 && !!verdict.module;
+    const step = {
+      round,
+      status: ok ? 'VERIFIED' : 'REJECTED',
+      gate: verdict ? verdict.gate : 4,
+      reason: verdict ? verdict.reason : 'evaluation failed',
+      diagnostics: verdict && Array.isArray(verdict.diagnostics) ? verdict.diagnostics : [],
+      smt: verdict ? verdict.smt : null,
+      cert: verdict ? verdict.cert : null,
+      telemetry: verdict ? verdict.telemetry : null,
+      source,
+    };
+    steps.push(step);
+    onStep(step);
+    if (ok) {
+      return { ok: true, rounds: round, source, module: verdict.module, cert: verdict.cert, telemetry: verdict.telemetry, steps };
+    }
+    messages.push({ role: 'assistant', content: '```jots\n' + source.trim() + '\n```' });
+    messages.push({ role: 'user', content: formatRepairPrompt(source, step) });
+  }
+  const last = steps[steps.length - 1];
+  return { ok: false, rounds: steps.length, reason: last ? last.reason : 'exhausted repair rounds', steps };
+}
+
+// ---- Kernel attachment -----------------------------------------------------------------------------------------
 let kernel = null;
 let pit = 0n;                       // 60 Hz ticks: the only thing the kernel may ask this shell for
 
@@ -29,11 +253,12 @@ function attachKernel(instance) {
     word: k => words.getBigUint64(osAt + 8 * k, true),
     num: k => Number(words.getBigUint64(osAt + 8 * k, true)),
     mem: (off, n) => new Uint8Array(x.memory.buffer, memAt + off, n),
+    memView: () => new DataView(x.memory.buffer, memAt),
   };
 }
 
 // ---- worker with the .jots toolchain -----------------------------------------------------------------------------
-const base = new URL('./', location.href).href;
+const base = typeof location !== 'undefined' ? new URL('./', location.href).href : '';
 let worker = null, seq = 0;
 const waiting = new Map();
 
@@ -50,7 +275,7 @@ function startWorker() {
 }
 
 function dropWorker(why) {
-  worker.terminate();
+  if (worker) worker.terminate();
   worker = null;
   for (const p of waiting.values()) { clearTimeout(p.timer); p.reject(new Error(why)); }
   waiting.clear();
@@ -75,16 +300,17 @@ async function toolchain(kind, body) {
 }
 
 // ---- running application ------------------------------------------------------------------------------------------
-const screen2d = $('screen').getContext('2d');
+let screen2d = null, pace2d = null;
 let running = null, previous = null;
+let lastTelemetry = null, stdlibCount = 0;
 const mouse = { x: 64, y: 64, buttons: 0, clicked: 0 };
 
 // `module` comes from the worker, which compiles nothing that JOT-WASM-CERT/1 did not verify first.
-async function load(module, cert, own) {
+async function load(module, cert, own, originTag = '') {
   const instance = await WebAssembly.instantiate(module);
   const x = instance.exports, st = x['region.State'].value, fb = x['region.Fb'].value;
   return {
-    x, st, fb, own, unit: cert.unit, tick: 0,
+    x, st, fb, own, originTag, unit: cert.unit, tick: 0,
     state: new Uint8Array(x.memory.buffer, st, 65536),
     pixels: new Uint8Array(x.memory.buffer, fb, 65536),
     image: new ImageData(new Uint8ClampedArray(x.memory.buffer, fb, 65536), 128, 128),
@@ -103,7 +329,7 @@ function hotSwap(next) {
 }
 
 function renderApp() {
-  if (!running) return;
+  if (!running || !screen2d) return;
   const r = running, buttons = mouse.buttons | mouse.clicked;
   mouse.clicked = 0;
   try {
@@ -120,8 +346,14 @@ function renderApp() {
   screen2d.putImageData(r.image, 0, 0);
 }
 
-// ---- the pipeline: jotverify.wasm, jotc_wasm.wasm, JOT-WASM-CERT/1, app ABI ------------------------------------------
-let busy = false, wanted = false, userSource = null;
+// ---- the pipeline: jotverify.wasm, jotc_wasm.wasm, JOT-WASM-CERT/1, app ABI + 6-frame sensory probe --------------
+let busy = false, wanted = false, userSource = null, aiBusy = false;
+
+function setPulse(cls, text) {
+  const p = $('brain-pulse'), s = $('brain-state');
+  if (p) p.className = 'pulse ' + cls;
+  if (s) s.textContent = text;
+}
 
 function report(cmd, gate, ms, reason) {
   const diag = enc.encode(reason).subarray(0, 1024);
@@ -129,16 +361,31 @@ function report(cmd, gate, ms, reason) {
   return kernel.call(cmd, gate, Math.round(ms), diag.length);
 }
 
-async function judge(source, tamper) {
-  const v = { gate: 0, ms: 0, reason: '', module: null, cert: null };
-  const fail = (gate, reason) => { v.gate = gate; v.reason = reason; stage(gate, 'bad', 'REJECTED'); return v; };
+function writeSenses(vector) {
+  const dv = kernel.memView();
+  for (let i = 0; i < 8; i++) dv.setBigUint64(MODULE_AT + 8 * i, BigInt(Math.max(0, Math.round(vector[i] || 0))), true);
+}
+
+async function judge(source, tamper, wcetBudget = kernel.num(W.wcetMax)) {
+  const v = { gate: 0, ms: 0, reason: '', diagnostics: [], smt: null, module: null, cert: null, telemetry: null, codeBytes: 0 };
+  const fail = (gate, reason, diagnostics) => {
+    v.gate = gate;
+    v.reason = reason;
+    v.diagnostics = Array.isArray(diagnostics) && diagnostics.length
+      ? diagnostics : [{ code: 'gate.' + gate, line: 0, message: reason, counterexample: '' }];
+    stage(gate, 'bad', 'REJECTED');
+    return v;
+  };
   stage(1, 'run', 'proving');
   const b = await toolchain('build', { source });
   v.ms += b.verify.ms;
-  if (!b.verify.ok) return fail(1, b.verify.reason);
-  stage(1, 'ok', 'VERIFIED ' + b.verify.ms.toFixed(1) + ' ms');
+  v.smt = b.smt || null;
+  if (!b.verify.ok) return fail(1, b.verify.reason, b.verify.diagnostics);
+  const smtText = v.smt && v.smt.queries ? ' (' + v.smt.proved + '/' + v.smt.queries + ' SMT)' : '';
+  stage(1, 'ok', 'VERIFIED ' + b.verify.ms.toFixed(1) + ' ms' + smtText);
   v.ms += b.compile.ms;
-  if (!b.compile.ok) return fail(2, b.compile.reason);
+  if (!b.compile.ok) return fail(2, b.compile.reason, b.compile.diagnostics);
+  v.codeBytes = b.wasm.length;
   stage(2, 'ok', 'BUILT ' + b.compile.ms.toFixed(1) + ' ms, ' + b.wasm.length.toLocaleString('en') + ' B');
   let bytes = b.wasm, flipped = -1;
   if (tamper) {
@@ -149,50 +396,74 @@ async function judge(source, tamper) {
   }
   showHex(bytes, flipped);
   stage(3, 'run', 'checking');
-  const a = await toolchain('admit', { bytes, wcet: kernel.num(W.wcetMax) });
+  const a = await toolchain('admit', { bytes, wcet: wcetBudget });
   v.ms += a.cert.ms;
   v.cert = a.cert.json;
   showCert(a.cert.json);
-  if (!a.cert.ok) return fail(3, a.cert.reason);
+  if (!a.cert.ok) return fail(3, a.cert.reason, a.cert.diagnostics);
   stage(3, 'ok', 'VERIFIED ' + a.cert.ms.toFixed(1) + ' ms');
-  if (!a.abi.ok) return fail(4, a.abi.reason);
+  if (!a.abi.ok) return fail(4, a.abi.reason, [{ code: 'app.abi', line: 0, message: a.abi.reason, counterexample: '' }]);
   v.module = a.module;
+  v.telemetry = a.telemetry;
   return v;
 }
 
-async function runCandidate(source, own) {
+async function runCandidate(source, own, originTag = '') {
+  const isBrain = !own && kernel.num(W.candBrain) === 1;
   const fault = own ? 0 : kernel.num(W.candFault);
-  resetStages((own ? 'your edit' : fault ? 'self-audit candidate' : 'candidate by the OS') + ', ' + source.length.toLocaleString('en') + ' B of .jots');
-  let v, next = null;
+  const label = own ? (originTag || 'your edit') : fault ? 'self-audit candidate' : isBrain ? 'OS brain AST' : 'classic preset';
+  resetStages(label + ', ' + source.length.toLocaleString('en') + ' B of .jots');
+  setPulse(own && originTag ? 'ai' : 'active', isBrain ? 'proving AST' : 'verifying');
+  let v;
   try {
     v = await judge(source, fault === 5);
-    if (v.gate === 0) next = await load(v.module, v.cert, own);
   } catch (e) {
-    v = { gate: 4, ms: 0, reason: 'toolchain: ' + e.message };
+    v = { gate: 4, ms: 0, reason: 'toolchain: ' + e.message, diagnostics: [], module: null, cert: null, telemetry: null, codeBytes: 0 };
     stage(4, 'bad', 'REJECTED');
   }
-  // The OS has the last word: it releases the hot swap or schedules the repair.
   const released = report(own ? USER : VERDICT, v.gate, v.ms, v.reason) === 1n;
-  if (released && next) {
-    hotSwap(next);
-    stage(4, 'ok', 'generation ' + kernel.num(W.gen));
-    toast('ok', (own ? 'your edit' : next.unit) + ' certified, generation ' + kernel.num(W.gen));
-    flash('swapped');
-    $('reject').classList.add('past');
-    if (!own) adoptParams();
-  } else {
-    const line = 'REJECTED by ' + GATES[v.gate] + ': ' + v.reason;
-    $('reject').hidden = false;
-    $('reject').classList.remove('past');
-    $('reject').textContent = line;
-    toast('bad', line);
-    flash('rejecting');
+  if (released && v.module) {
+    if (v.telemetry) lastTelemetry = v.telemetry;
+    let goLive = true;
+    if (isBrain) {
+      setPulse('active', 'observing senses');
+      writeSenses(v.telemetry ? v.telemetry.vector : [0, 0, 0, 0, 0, 0, 0, 1]);
+      const wcet = v.cert && typeof v.cert.wcet_cycles === 'number' ? v.cert.wcet_cycles : 0;
+      goLive = kernel.call(OBSERVE, wcet, v.codeBytes || 0, 0) === 1n;
+    }
+    if (goLive) {
+      const next = await load(v.module, v.cert, own, originTag);
+      hotSwap(next);
+      const cell = kernel.num(W.liveCell);
+      const tag = isBrain && cell < 64 ? 'live · niche #' + cell + ' · fit ' + kernel.num(W.liveFit) : 'generation ' + kernel.num(W.gen);
+      stage(4, 'ok', tag);
+      toast('ok', (own ? (originTag || 'your edit') : next.unit) + ' certified, ' + tag);
+      flash('swapped');
+      $('reject').classList.add('past');
+      if (!own) {
+        showSource(source);
+        if (!isBrain) adoptParams();
+      }
+    } else {
+      const cell = kernel.num(W.lastCell), fit = kernel.num(W.lastFit);
+      stage(4, 'ok', 'archived · niche #' + cell + ' · fit ' + fit);
+      $('reject').classList.add('past');
+    }
+    setPulse('idle', kernel.num(W.autoThink) ? 'brain listening' : 'brain idle');
+    return { ok: true, live: goLive, gate: 0, reason: '', cert: v.cert, telemetry: v.telemetry };
   }
-  return { ok: released, gate: v.gate, reason: v.reason };
+  const line = 'REJECTED by ' + GATES[v.gate] + ': ' + v.reason;
+  $('reject').hidden = false;
+  $('reject').classList.remove('past');
+  $('reject').textContent = line;
+  toast('bad', line);
+  flash('rejecting');
+  setPulse('idle', 'self-repair scheduled');
+  return { ok: false, live: false, gate: v.gate, reason: v.reason, diagnostics: v.diagnostics };
 }
 
 async function pump() {
-  if (busy) return;
+  if (busy || aiBusy) return;
   busy = true;
   try {
     if (userSource !== null) {
@@ -203,11 +474,14 @@ async function pump() {
       $('compile').disabled = false;
     } else if (wanted) {
       wanted = false;
+      setPulse('active', 'synthesizing AST');
       const n = Number(kernel.call(AUTHOR));
       if (n > 0) {
         const source = dec.decode(kernel.mem(0, n));
-        showSource(source);
+        if (!running || kernel.num(W.candFault) > 0 || kernel.num(W.candBrain) === 0) showSource(source);
         await runCandidate(source, false);
+      } else {
+        setPulse('idle', kernel.num(W.autoThink) ? 'brain listening' : 'brain idle');
       }
     }
   } finally {
@@ -215,13 +489,12 @@ async function pump() {
   }
 }
 
-// ---- frame loop: one kernel tick per frame, 60 per second ---------------------------------------------------------------
+// ---- frame loop: one kernel tick per frame, 60 per second -------------------------------------------------------
 const PERIOD = 1000 / 60;
 let last = 0, owed = 0, frames = 0, fpsSince = 0;
 const pace = new Float32Array(180);
 let paceAt = 0;
 
-// Timer ticks due since the last frame. Displays near 60 Hz are locked to it; faster ones share a tick between frames.
 function dueTicks(now) {
   if (!last) { last = now; return 1; }
   const dt = now - last;
@@ -234,7 +507,6 @@ function dueTicks(now) {
   return 1;
 }
 
-// The 60 Hz timer starts once the browser delivers frames steadily: page start-up is not a dropped frame of the OS.
 function displaySettled() {
   return new Promise(done => {
     const t0 = performance.now();
@@ -262,14 +534,187 @@ function frame(now) {
     fpsSince = now;
   }
   if (pit % 6n < BigInt(due)) telemetry();
-  if (wanted || userSource !== null) pump();
+  if ((wanted || userSource !== null) && !aiBusy) pump();
 }
 
-document.addEventListener('visibilitychange', () => { last = 0; owed = 0; frames = 0; fpsSince = performance.now(); });
-
-// ---- desktop ------------------------------------------------------------------------------------------------------------------
+// ---- Cognitive Desktop UI state & renderers ---------------------------------------------------------------------
 const params = { a: 96, b: 128 };
 let logged = 0, dirty = false, osSource = '', toastTimer = 0;
+let mapCells = [], senseRows = [], ucbRows = [], lastMapSig = '';
+let ollamaAvailable = false, ollamaModels = [];
+
+function buildCognitiveDom() {
+  const grid = $('map-grid');
+  grid.replaceChildren();
+  mapCells = [];
+  // Y=7 at top (high dynamics), Y=0 at bottom; X=0..7 left to right (spatial complexity)
+  for (let y = 7; y >= 0; y--) {
+    for (let x = 0; x < 8; x++) {
+      const cell = y * 8 + x;
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'niche';
+      btn.dataset.cell = String(cell);
+      btn.title = 'Niche (' + x + ',' + y + ') — empty';
+      btn.onmouseenter = btn.onfocus = () => inspectNiche(cell);
+      btn.onclick = () => selectNiche(cell);
+      grid.append(btn);
+      mapCells[cell] = btn;
+    }
+  }
+  const senses = $('senses');
+  senses.replaceChildren();
+  senseRows = SENSE_META.map(([key, label, max]) => {
+    const row = document.createElement('div');
+    row.className = 'bar-row';
+    const name = document.createElement('span'), track = document.createElement('div'), fill = document.createElement('div'), out = document.createElement('output');
+    name.textContent = label;
+    track.className = 'bar-track';
+    fill.className = 'bar-fill';
+    fill.style.width = '0%';
+    out.textContent = '0';
+    track.append(fill);
+    row.append(name, track, out);
+    senses.append(row);
+    return { key, max, fill, out };
+  });
+  const ucb = $('ucb-bars');
+  ucb.replaceChildren();
+  ucbRows = OPERATORS.map(op => {
+    const row = document.createElement('div');
+    row.className = 'ucb-row';
+    const name = document.createElement('span'), track = document.createElement('div'), fill = document.createElement('div'), out = document.createElement('output');
+    name.textContent = op;
+    track.className = 'bar-track';
+    fill.className = 'bar-fill';
+    fill.style.width = '0%';
+    out.textContent = '0';
+    track.append(fill);
+    row.append(name, track, out);
+    ucb.append(row);
+    return { row, fill, out };
+  });
+}
+
+function readNiche(cell) {
+  const occ = kernel.word(W.occMask);
+  if (((occ >> BigInt(cell)) & 1n) === 0n) return null;
+  const baseW = W.archive + 64 * cell;
+  return {
+    cell,
+    x: cell & 7,
+    y: cell >> 3,
+    paradigm: kernel.num(baseW),
+    nodes: kernel.num(baseW + 1),
+    sym: kernel.num(baseW + 6),
+    color: kernel.num(baseW + 8),
+    math: kernel.num(baseW + 9),
+    op: kernel.num(baseW + 13),
+    fitness: kernel.num(baseW + 56),
+    wcet: kernel.num(baseW + 57),
+    bytes: kernel.num(baseW + 58),
+    age: kernel.num(baseW + 59),
+    rating: kernel.num(baseW + 60) - 1000,
+    liveNodes: kernel.num(baseW + 61),
+  };
+}
+
+function inspectNiche(cell) {
+  if (!kernel) return;
+  const info = readNiche(cell);
+  const el = $('map-hover');
+  if (!info) {
+    el.textContent = 'Niche #' + cell + ' (' + (cell & 7) + ',' + (cell >> 3) + '): undiscovered';
+    return;
+  }
+  el.textContent = '#' + cell + ' ' + (PARADIGMS[info.paradigm] || 'ast') +
+    ' · fit ' + info.fitness + ' · ' + info.liveNodes + ' nodes' +
+    (info.math ? ' · lib/math' : '') +
+    ' · wcet ' + info.wcet.toLocaleString('en') + ' · gen ' + info.age +
+    (info.rating ? ' · vote ' + (info.rating > 0 ? '+' : '') + info.rating : '');
+}
+
+function selectNiche(cell) {
+  if (!kernel) return;
+  if (kernel.call(SELECT_NICHE, cell) === 1n) {
+    wanted = true;
+    inspectNiche(cell);
+    pump();
+  }
+}
+
+function updateCognitivePanels() {
+  const k = kernel;
+  const occCount = k.num(W.occCount), evals = k.num(W.evals), bestFit = k.num(W.bestFit);
+  const liveCell = k.num(W.liveCell), bestCell = k.num(W.bestCell), lastCell = k.num(W.lastCell);
+  $('m-niches').textContent = occCount + ' / 64 (' + evals + ')';
+  $('map-sub').textContent = occCount + ' / 64 niches · best ' + bestFit;
+
+  const sig = occCount + ':' + evals + ':' + liveCell + ':' + bestCell + ':' + lastCell + ':' + k.num(W.liveFit);
+  if (sig !== lastMapSig) {
+    lastMapSig = sig;
+    const occ = k.word(W.occMask);
+    for (let c = 0; c < 64; c++) {
+      const btn = mapCells[c];
+      if (!btn) continue;
+      const filled = ((occ >> BigInt(c)) & 1n) === 1n;
+      if (!filled) {
+        btn.className = 'niche';
+        btn.style.background = '';
+        btn.textContent = '';
+        btn.title = 'Niche #' + c + ' (' + (c & 7) + ',' + (c >> 3) + ') — empty';
+        continue;
+      }
+      const baseW = W.archive + 64 * c;
+      const para = k.num(baseW) % 3, fit = k.num(baseW + 56), age = k.num(baseW + 59);
+      const alpha = (0.22 + 0.72 * Math.min(1, fit / 7000)).toFixed(2);
+      btn.className = 'niche filled p' + para +
+        (c === liveCell ? ' live' : '') +
+        (c === bestCell ? ' best' : '') +
+        (c === lastCell ? ' recent' : '');
+      btn.style.background = 'rgba(var(--nc), ' + alpha + ')';
+      btn.textContent = String(Math.min(99, Math.round(fit / 100)));
+      btn.title = '#' + c + ' ' + PARADIGMS[para] + ' fit=' + fit + ' age=' + age;
+    }
+  }
+
+  // Sensory meters (live OS senses or last probe)
+  const useKernelSenses = evals > 0;
+  for (let i = 0; i < senseRows.length; i++) {
+    const row = senseRows[i];
+    const val = useKernelSenses ? k.num(W.senses + i) : (lastTelemetry ? lastTelemetry[row.key] || 0 : 0);
+    row.fill.style.width = Math.min(100, Math.round(val * 100 / row.max)) + '%';
+    row.out.textContent = String(val);
+  }
+  const execUs = useKernelSenses ? k.num(W.senses + 7) : (lastTelemetry ? lastTelemetry.exec_us || 0 : 0);
+
+  // UCB1 operator learner bars
+  const bestOp = k.num(W.bestOp);
+  let maxScore = 1;
+  const scores = [];
+  for (let i = 0; i < 8; i++) {
+    const s = k.num(W.ucbScores + i);
+    scores.push(s);
+    if (s < 90000 && s > maxScore) maxScore = s;
+  }
+  for (let i = 0; i < 8; i++) {
+    const tries = k.num(W.opTries + i), score = scores[i];
+    const pct = tries === 0 ? 100 : Math.min(100, Math.round(score * 100 / maxScore));
+    ucbRows[i].row.classList.toggle('top', i === bestOp);
+    ucbRows[i].fill.style.width = pct + '%';
+    ucbRows[i].out.textContent = String(tries);
+  }
+
+  const liveApp = k.num(W.liveApp);
+  const paraName = PARADIGMS[k.num(W.livePara)] || 'ast';
+  $('brain-sub').textContent = liveApp === 7
+    ? paraName + ' · ' + k.num(W.liveNodes0) + '→' + k.num(W.liveNodes1) + ' nodes' + (k.num(W.liveMath) ? ' · lib/math' : '')
+    : (liveApp === 6 ? 'user / AI program' : 'classic preset');
+  $('brain-stats').textContent =
+    'exec ' + execUs + ' us · cogIPC ' + k.num(W.cogIpcOk) + '/' + k.num(W.cogIpcLost) +
+    ' · repairs ' + k.num(W.repairs) + ' · promoted ' + k.num(W.promoted) +
+    ' · VFS ' + stdlibCount + ' libs';
+}
 
 function telemetry() {
   const k = kernel, n = v => k.num(v).toLocaleString('en');
@@ -281,11 +726,17 @@ function telemetry() {
   $('m-drop').textContent = lost + ' dropped frame' + (lost === 1 ? '' : 's');
   $('m-drop').classList.toggle('bad', lost > 0);
   if (running) {
-    $('app-title').textContent = running.unit + (running.own ? ' (your edit)' : '');
-    $('app-sub').textContent = 'tick ' + running.tick.toLocaleString('en');
+    $('app-title').textContent = running.unit + (running.originTag ? ' (' + running.originTag + ')' : running.own ? ' (your edit)' : '');
+    const liveApp = k.num(W.liveApp);
+    const sub = liveApp === 7 && !running.own
+      ? (PARADIGMS[k.num(W.livePara)] || 'ast') + ' · fit ' + k.num(W.liveFit) + ' · tick ' + running.tick.toLocaleString('en')
+      : 'tick ' + running.tick.toLocaleString('en');
+    $('app-sub').textContent = sub;
   }
+  const classicMode = k.num(W.liveApp) < 6;
   const want = k.num(W.wantApp);
-  $('apps').childNodes.forEach((b, i) => b.classList.toggle('on', i === want));
+  $('apps').childNodes.forEach((b, i) => b.classList.toggle('on', classicMode && i === want));
+  updateCognitivePanels();
   drawPace();
   drainLog();
 }
@@ -297,20 +748,28 @@ function drainLog() {
   for (logged = Math.max(logged, total - LOG_LINES); logged < total; logged++) {
     const raw = kernel.mem(LOG_AT + (logged % LOG_LINES) * LOG_WIDTH, LOG_WIDTH);
     const end = raw.indexOf(0), text = dec.decode(raw.subarray(0, end < 0 ? LOG_WIDTH : end));
-    const li = document.createElement('li');
-    li.textContent = text;
-    if (/^\[(reject|escape)|rejected by/.test(text)) li.className = 'reject-line';
-    else if (/^\[heal|certified/.test(text)) li.className = 'heal-line';
-    else if (/^\[evolve/.test(text)) li.className = 'evolve-line';
-    else if (/self-audit|^\[audit/.test(text)) li.className = 'audit-line';
-    list.append(li);
+    appendLogLine(text);
   }
   while (list.childElementCount > 300) list.firstElementChild.remove();
   if (stick) list.scrollTop = list.scrollHeight;
 }
 
-const pace2d = $('pace').getContext('2d');
+function appendLogLine(text, cls = '') {
+  const list = $('log');
+  if (!list) return;
+  const li = document.createElement('li');
+  li.textContent = text;
+  if (cls) li.className = cls;
+  else if (/^\[(reject|escape)|rejected by/.test(text)) li.className = 'reject-line';
+  else if (/^\[heal|certified/.test(text)) li.className = 'heal-line';
+  else if (/^\[(evolve|observe|intent|rate)/.test(text)) li.className = 'evolve-line';
+  else if (/^\[(brain|ai)/.test(text)) li.className = 'brain-line';
+  else if (/self-audit|^\[audit/.test(text)) li.className = 'audit-line';
+  list.append(li);
+}
+
 function drawPace() {
+  if (!pace2d) return;
   const w = 360, h = 28;
   pace2d.clearRect(0, 0, w, h);
   pace2d.fillStyle = '#202938';
@@ -331,6 +790,7 @@ function resetStages(sub) {
 
 function stage(k, cls, text) {
   const li = document.querySelector('#stages li[data-stage="' + k + '"]');
+  if (!li) return;
   li.className = cls;
   li.querySelector('em').textContent = text;
 }
@@ -401,14 +861,16 @@ function note(cls, text) {
 
 function toast(cls, text) {
   const t = $('toast');
+  if (!t) return;
   t.textContent = text;
   t.className = 'show ' + cls;
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => { t.className = cls; }, cls === 'bad' ? 5000 : 2000);
+  toastTimer = setTimeout(() => { t.className = cls; }, cls === 'bad' ? 5000 : 2200);
 }
 
 function flash(cls) {
   const w = $('window');
+  if (!w) return;
   w.classList.remove('rejecting', 'swapped');
   w.classList.add(cls);
   setTimeout(() => w.classList.remove(cls), 1500);
@@ -422,7 +884,7 @@ function setParams(a, b) {
 }
 
 let sliding = 0;
-function adoptParams() {      // the sliders follow the newest wish, which the OS may have made itself
+function adoptParams() {
   if (!sliding) setParams(kernel.num(W.wantA), kernel.num(W.wantB));
 }
 
@@ -430,7 +892,203 @@ function sendIntent(app = kernel.num(W.wantApp)) {
   kernel.call(INTENT, app, params.a, params.b);
 }
 
+// ---- Optional AI configuration & Ollama auto-detection ----------------------------------------------------------
+function readAiConfig() {
+  const provider = $('ai-provider').value;
+  const key = ($('ai-key').value || '').trim() || (sessionStorage.getItem(SESSION_KEY_PREFIX + provider) || '');
+  return {
+    provider,
+    model: $('ai-model').value.trim(),
+    apiKey: key,
+    endpoint: provider === 'openai_compat' ? $('ai-endpoint').value.trim() : '',
+    maxRounds: Math.max(1, Math.min(5, Number($('ai-rounds').value) || 5)),
+  };
+}
+
+function updateAiBadge() {
+  const provider = $('ai-provider').value;
+  const model = $('ai-model').value.trim();
+  const key = ($('ai-key').value || '').trim();
+  const badge = $('ai-badge');
+  if (provider === 'ollama') {
+    badge.className = 'badge ' + (ollamaAvailable ? 'ready' : '');
+    badge.textContent = ollamaAvailable ? 'Ollama · ' + (model || 'ready') : 'Offline · OS Brain';
+  } else {
+    const ready = provider === 'openai_compat' ? !!$('ai-endpoint').value.trim() : !!key;
+    badge.className = 'badge ' + (ready ? 'ai-on' : '');
+    badge.textContent = ready ? 'BYOK · ' + provider : 'BYOK · set key';
+  }
+}
+
+function syncProviderFields() {
+  const p = $('ai-provider').value;
+  $('ai-key-wrap').hidden = p === 'ollama';
+  $('ai-endpoint-wrap').hidden = p !== 'openai_compat';
+  $('ai-detect').hidden = p !== 'ollama';
+  const defaults = {
+    ollama: ollamaModels[0] || 'qwen2.5-coder:7b',
+    gemini: 'gemini-2.5-flash',
+    openai: 'gpt-4o-mini',
+    anthropic: 'claude-3-5-sonnet-latest',
+    openai_compat: 'local-model',
+  };
+  if (!$('ai-model').dataset.custom) $('ai-model').value = defaults[p] || '';
+  const stored = sessionStorage.getItem(SESSION_KEY_PREFIX + p) || '';
+  $('ai-key').value = stored;
+  updateAiBadge();
+}
+
+async function detectOllama(quiet = false) {
+  try {
+    const r = await fetch('api/ollama/tags');
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    const data = await r.json();
+    const list = Array.isArray(data && data.models) ? data.models.map(m => m.name).filter(Boolean) : [];
+    ollamaAvailable = true;
+    ollamaModels = list;
+    const dl = $('ai-model-list');
+    dl.replaceChildren(...list.map(name => {
+      const opt = document.createElement('option');
+      opt.value = name;
+      return opt;
+    }));
+    if (list.length && $('ai-provider').value === 'ollama') $('ai-model').value = list[0];
+    $('ai-status').textContent = list.length
+      ? 'Local Ollama detected via 127.0.0.1 relay (' + list.length + ' model' + (list.length === 1 ? '' : 's') + ').'
+      : 'Local Ollama reachable, no models pulled yet.';
+  } catch {
+    ollamaAvailable = false;
+    ollamaModels = [];
+    if (!quiet) $('ai-status').textContent = 'Local Ollama not reachable on 127.0.0.1:11434. Offline OS Brain or BYOK cloud APIs remain available.';
+  }
+  updateAiBadge();
+}
+
+function renderRepairTrace(steps) {
+  const list = $('repair-trace');
+  list.hidden = steps.length === 0;
+  list.replaceChildren(...steps.map(s => {
+    const li = document.createElement('li');
+    const cls = s.status === 'VERIFIED' || s.status === 'INSTANTIATED' ? 'ok' : s.status === 'REJECTED' ? 'bad' : 'run';
+    li.className = 'repair-step ' + cls;
+    const round = document.createElement('b');
+    round.textContent = 'R' + s.round;
+    const pill = document.createElement('span');
+    pill.className = 'pill';
+    pill.textContent = s.status;
+    const msg = document.createElement('span');
+    msg.className = 'msg';
+    if (s.status === 'VERIFIED' || s.status === 'INSTANTIATED') {
+      const wcet = s.cert && typeof s.cert.wcet_cycles === 'number' ? ' · wcet ' + s.cert.wcet_cycles.toLocaleString('en') : '';
+      const cov = s.telemetry ? ' · cov ' + s.telemetry.coverage + ' mot ' + s.telemetry.temporal_motion : '';
+      msg.textContent = (s.cert && s.cert.unit || 'unit') + ' passed 4/4 gates' + wcet + cov;
+    } else if (s.status === 'REJECTED') {
+      const d = s.diagnostics && s.diagnostics[0];
+      const cx = d && d.counterexample ? ' [' + d.counterexample + ']' : '';
+      msg.textContent = (GATES[s.gate] || 'gate') + ': ' + (d ? d.code + ': ' + d.message + cx : s.reason);
+    } else {
+      msg.textContent = s.message || 'synthesizing…';
+    }
+    li.append(round, pill, msg);
+    return li;
+  }));
+}
+
+async function runPromptOffline(text) {
+  const raw = enc.encode(text).subarray(0, 2048);
+  kernel.mem(MODULE_AT, raw.length).set(raw);
+  const mask = Number(kernel.call(PROMPT, raw.length));
+  const chips = $('wish-chips');
+  const hit = WISHES.filter((_, i) => (mask & (1 << i)) !== 0);
+  chips.hidden = false;
+  chips.replaceChildren(...(hit.length ? hit : ['novel seed']).map(w => {
+    const s = document.createElement('span');
+    s.className = 'chip';
+    s.textContent = w;
+    return s;
+  }));
+  wanted = true;
+  telemetry();
+  await pump();
+}
+
+async function runAiCoSynth(text) {
+  const config = readAiConfig();
+  if (config.provider === 'ollama' && !ollamaAvailable) {
+    await detectOllama(false);
+    if (!ollamaAvailable) {
+      $('ai-drawer').hidden = false;
+      toast('bad', 'Ollama not detected — configure BYOK in AI Settings or use Guide OS Brain offline.');
+      return;
+    }
+  }
+  if ((config.provider === 'gemini' || config.provider === 'openai' || config.provider === 'anthropic') && !config.apiKey) {
+    $('ai-drawer').hidden = false;
+    toast('bad', 'Enter a ' + config.provider + ' API key in AI Settings (stored in sessionStorage only).');
+    return;
+  }
+  if (aiBusy) return;
+  aiBusy = true;
+  $('intent-ai').disabled = true;
+  const trace = [];
+  setPulse('ai', 'AI repair r1/' + config.maxRounds);
+  appendLogLine('[ai] co-synthesizing via ' + config.provider + ' (' + config.model + ') for: ' + text.slice(0, 80), 'brain-line');
+  try {
+    const res = await runAiRepairLoop({
+      prompt: text,
+      config,
+      wcetBudget: kernel.num(W.wcetMax),
+      maxRounds: config.maxRounds,
+      evaluate: async (source, round) => {
+        setPulse('ai', 'AI proving r' + round + '/' + config.maxRounds);
+        resetStages('AI round ' + round + '/' + config.maxRounds + ', ' + source.length.toLocaleString('en') + ' B');
+        showSource(source);
+        return judge(source, false);
+      },
+      onStep: step => {
+        const idx = trace.findIndex(t => t.round === step.round);
+        if (idx >= 0) trace[idx] = step; else trace.push(step);
+        renderRepairTrace(trace);
+        if (step.status === 'REJECTED') {
+          appendLogLine('[ai] round ' + step.round + ' REJECTED by ' + GATES[step.gate] + ': ' + step.reason, 'reject-line');
+          setPulse('ai', 'AI repairing r' + (step.round + 1) + '/' + config.maxRounds);
+        }
+      },
+    });
+    if (res.ok) {
+      const released = report(USER, 0, 0, '') === 1n;
+      if (released) {
+        if (res.telemetry) lastTelemetry = res.telemetry;
+        const next = await load(res.module, res.cert, true, 'AI r' + res.rounds);
+        hotSwap(next);
+        showSource(res.source);
+        trace[trace.length - 1] = { ...trace[trace.length - 1], status: 'INSTANTIATED' };
+        renderRepairTrace(trace);
+        stage(4, 'ok', 'AI live · round ' + res.rounds + ' · gen ' + kernel.num(W.gen));
+        toast('ok', 'AI app certified & running in ' + res.rounds + ' round' + (res.rounds === 1 ? '' : 's'));
+        flash('swapped');
+        $('reject').classList.add('past');
+        appendLogLine('[ai] certified & instantiated in ' + res.rounds + ' round(s): ' + res.cert.unit, 'heal-line');
+      }
+    } else {
+      report(USER, trace.length ? trace[trace.length - 1].gate : 1, 0, res.reason || 'AI repair exhausted');
+      toast('bad', 'AI repair failed after ' + res.rounds + ' rounds: ' + res.reason);
+      flash('rejecting');
+    }
+  } catch (e) {
+    toast('bad', 'AI co-synth error: ' + e.message);
+    appendLogLine('[ai] error: ' + e.message, 'reject-line');
+  } finally {
+    aiBusy = false;
+    $('intent-ai').disabled = false;
+    setPulse('idle', kernel.num(W.autoThink) ? 'brain listening' : 'brain idle');
+    telemetry();
+  }
+}
+
 function wireDesktop() {
+  buildCognitiveDom();
+
   APPS.forEach((name, i) => {
     const b = document.createElement('button');
     b.textContent = name;
@@ -450,8 +1108,66 @@ function wireDesktop() {
       sliding = setTimeout(() => { sliding = 0; sendIntent(); }, 120);
     };
   }
-  $('auto').onchange = () => kernel.call(AUTO, $('auto').checked ? 1 : 0, 360);
+  $('auto').onchange = () => {
+    const on = $('auto').checked ? 1 : 0;
+    if (on) {
+      $('auto-think').checked = false;
+      kernel.call(BRAIN_MODE, 1, 1, Number($('speed-pref').value));
+    }
+    kernel.call(AUTO, on, 360);
+  };
 
+  // Brain steering controls
+  $('rate-up').onclick = () => { const f = Number(kernel.call(RATE, 1)); toast('ok', 'Rewarded live genome · fitness ' + f); telemetry(); };
+  $('rate-down').onclick = () => { const f = Number(kernel.call(RATE, 2)); toast('bad', 'Penalized live genome · fitness ' + f); telemetry(); };
+  $('op-mutate').onclick = () => { kernel.call(RATE, 3, 0, 0); wanted = true; pump(); };
+  $('op-cross').onclick = () => { kernel.call(RATE, 4, 0, 0); wanted = true; pump(); };
+  $('op-novel').onclick = () => { kernel.call(RATE, 5, 0, 0); wanted = true; pump(); };
+  const pushBrainMode = () => {
+    const on = $('auto-think').checked ? 1 : 0;
+    const speed = Number($('speed-pref').value) || 0;
+    if (on) $('auto').checked = false;
+    kernel.call(BRAIN_MODE, 0, on, speed);
+    setPulse('idle', on ? 'brain listening' : 'brain idle');
+  };
+  $('auto-think').onchange = pushBrainMode;
+  $('speed-pref').onchange = pushBrainMode;
+
+  // Unified Intent & AI Co-Synthesizer
+  $('intent-form').onsubmit = ev => {
+    ev.preventDefault();
+    const text = $('intent-input').value.trim();
+    if (text) runPromptOffline(text);
+    else { kernel.call(RATE, 5, 0, 0); wanted = true; pump(); }
+  };
+  $('intent-ai').onclick = () => {
+    const text = $('intent-input').value.trim() || 'interactive colorful mathematical wave shader';
+    runAiCoSynth(text);
+  };
+  $('ai-toggle').onclick = () => {
+    $('ai-drawer').hidden = !$('ai-drawer').hidden;
+    if (!$('ai-drawer').hidden && $('ai-provider').value === 'ollama' && !ollamaAvailable) detectOllama(false);
+  };
+  $('ai-provider').onchange = () => { delete $('ai-model').dataset.custom; syncProviderFields(); };
+  $('ai-model').oninput = () => { $('ai-model').dataset.custom = '1'; updateAiBadge(); };
+  $('ai-endpoint').oninput = updateAiBadge;
+  $('ai-key').oninput = () => {
+    const p = $('ai-provider').value;
+    const v = $('ai-key').value.trim();
+    if (v) sessionStorage.setItem(SESSION_KEY_PREFIX + p, v);
+    else sessionStorage.removeItem(SESSION_KEY_PREFIX + p);
+    updateAiBadge();
+  };
+  $('ai-key-clear').onclick = () => {
+    const p = $('ai-provider').value;
+    $('ai-key').value = '';
+    sessionStorage.removeItem(SESSION_KEY_PREFIX + p);
+    updateAiBadge();
+  };
+  $('ai-detect').onclick = () => detectOllama(false);
+  syncProviderFields();
+
+  // Pointer input on 128x128 canvas
   const c = $('screen');
   const track = ev => {
     const r = c.getBoundingClientRect(), clamp = v => Math.max(0, Math.min(127, Math.floor(v)));
@@ -465,6 +1181,7 @@ function wireDesktop() {
   c.onlostpointercapture = window.onblur = () => { mouse.buttons = 0; };
   c.oncontextmenu = ev => ev.preventDefault();
 
+  // Live .jots editor
   $('source').oninput = () => { if (!dirty) setDirty(true); note('', ''); numberLines(); };
   $('source').onscroll = () => { $('gutter').scrollTop = $('source').scrollTop; };
   $('discard').onclick = () => { setDirty(false); note('', ''); setEditor(osSource); };
@@ -489,9 +1206,13 @@ function wireDesktop() {
 }
 
 async function boot() {
+  screen2d = $('screen').getContext('2d');
+  pace2d = $('pace').getContext('2d');
+  document.addEventListener('visibilitychange', () => { last = 0; owed = 0; frames = 0; fpsSince = performance.now(); });
   $('status').textContent = 'certifying the toolchain';
   startWorker();
-  const { trust, os } = await ask('boot', { base }, 60000);
+  const { trust, os, stdlib } = await ask('boot', { base }, 60000);
+  stdlibCount = Array.isArray(stdlib) ? stdlib.length : 0;
   const gate = op => {
     if (op !== 56) throw new Error('capability op ' + op + ' is not provided');   // hal_ticks
     return pit;
@@ -503,24 +1224,34 @@ async function boot() {
   $('led').className = 'led ' + (healthy ? 'ok' : 'bad');
   $('status').textContent = healthy ? 'starting' : 'self check failed';
   for (const t of trust) {
-    const li = document.createElement('li');
-    li.textContent = '[trust] ' + t.name + ' ' + t.bytes.toLocaleString('en') + ' B VERIFIED by JOT-WASM-CERT/1 in ' + t.ms.toFixed(0) + ' ms, cert ' + t.cert.cert_digest.slice(0, 16);
-    $('log').append(li);
+    appendLogLine('[trust] ' + t.name + ' ' + t.bytes.toLocaleString('en') + ' B VERIFIED by JOT-WASM-CERT/1 in ' + t.ms.toFixed(0) + ' ms, cert ' + t.cert.cert_digest.slice(0, 16));
+  }
+  if (stdlibCount > 0) {
+    appendLogLine('[trust] stdlib VFS mounted: ' + stdlib.map(f => f.path).join(', '));
   }
   if (!healthy) return;
   wireDesktop();
   adoptParams();
-  wanted = true;                    // BOOT leaves the wish for the first program behind
-  await pump();
+  wanted = true;                    // BOOT leaves the wish for the first AST brain program behind
+  for (let tries = 0; tries < 4 && !running; tries++) {
+    wanted = true;
+    await pump();
+    if (kernel.num(40) !== 1) break;
+  }
+  // Enable autonomous background MAP-Elites exploration right after the first certified app is live.
+  kernel.call(BRAIN_MODE, 0, $('auto-think').checked ? 1 : 0, Number($('speed-pref').value) || 1);
   telemetry();
   await displaySettled();
   $('status').textContent = 'running';
+  setPulse('idle', $('auto-think').checked ? 'brain listening' : 'brain idle');
   fpsSince = performance.now();
   requestAnimationFrame(frame);
 }
 
-boot().catch(e => {
-  $('led').className = 'led bad';
-  $('status').textContent = 'boot refused';
-  toast('bad', e.message);
-});
+if (typeof window !== 'undefined' && typeof document !== 'undefined') {
+  boot().catch(e => {
+    if ($('led')) $('led').className = 'led bad';
+    if ($('status')) $('status').textContent = 'boot refused';
+    toast('bad', e.message);
+  });
+}
