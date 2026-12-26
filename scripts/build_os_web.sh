@@ -71,7 +71,7 @@ for m in "${LIBS[@]}"; do
 done
 printf '{"schema":"jot.stdlib.vfs/1","files":[%s]}\n' "${rows}" > "${TMP}/lib/manifest.json"
 echo "[web]   lib/manifest.json ${#LIBS[@]} library modules $(sha256sum "${TMP}/lib/manifest.json" | cut -d' ' -f1)"
-for a in app_os_breakout app_os_synth app_os_calc; do
+for a in app_os_breakout app_os_synth app_os_calc app_os_music; do
     cp -f "examples/${a}.jots" "${TMP}/apps/"
 done
 mkdir -p "${OUT}/lib" "${OUT}/apps"

@@ -287,93 +287,50 @@
   </div>
 </section>
 
-<section id="view-desk" class="desk-view" hidden aria-label="Unified Multitasking jot OS Desktop">
-  <div class="desk-hero panel">
-    <div class="desk-hero-top">
-      <div>
-        <h2>jot OS Desktop <span class="dim">Multitasking Microkernel · Revocable Capability IPC · SHA-256 Persistent Vault</span></h2>
-        <p class="desk-intro">Every window runs a sandboxed, mathematically verified WebAssembly app simultaneously at 60 FPS, scheduled by pure-<code>.jots</code> <code>jot_os_desk.wasm</code>. Click a window to focus keyboard &amp; audio, connect apps via Capabilities, save your workspace to the SHA-256 Vault, or ask local AI (0 API key) to create or optimize any live app.</p>
+<section id="view-desk" class="os-desktop" hidden aria-label="jot OS Desktop Environment">
+  <div class="os-menubar">
+    <div class="os-mb-left">
+      <div class="os-menu-wrap">
+        <button id="os-menu-btn" type="button" class="os-mb-btn os-brand-btn">◈ jot OS</button>
+        <div id="os-menu-pop" class="os-menu-pop" hidden>
+          <button id="os-menu-monitor" type="button">📊 System Monitor &amp; Security</button>
+          <button id="os-menu-save" type="button">🔒 Seal &amp; Save Workspace (SHA-256)</button>
+          <hr>
+          <button id="os-menu-brain" type="button">🧠 Switch to Creative Brain Lab</button>
+          <button id="os-menu-opt" type="button">⚡ Switch to Self-Optimizer Lab</button>
+          <hr>
+          <button id="os-menu-shutdown" type="button" class="danger-item">⏻ Shut down local server</button>
+        </div>
       </div>
-      <div class="desk-badges">
-        <span id="desk-sys1-pill" class="badge">System 1: Balanced</span>
-        <span id="desk-vault-pill" class="badge">Vault: Unsaved</span>
-        <div class="opt-digest-wrap"><span class="dim">DESK DIGEST</span> <output id="desk-digest">----------------</output></div>
-      </div>
+      <span id="os-bar-app" class="os-mb-app">Desktop</span>
     </div>
-    <p id="desk-status" class="desk-banner-msg">Switch to OS Desktop to boot the 4-task multitasking kernel.</p>
-    <div id="desk-esc-alert" class="desk-esc-alert" hidden>
-      <span id="desk-esc-msg">Slow app detected</span>
-      <button id="desk-esc-go" type="button" class="primary small">Optimize with Subscription AI (System 2)</button>
+    <div class="os-mb-center">
+      <button id="os-bar-spot" type="button" class="os-mb-search" title="Quick launch apps (Ctrl+K)">🔍 Search apps &amp; files… <kbd>Ctrl+K</kbd></button>
     </div>
-    <div class="desk-kpis">
-      <div><dt>WINDOWS</dt><dd id="desk-kpi-active">0 / 4</dd></div>
-      <div><dt>FRAME RATE</dt><dd id="desk-kpi-fps">0 FPS · 0 dropped</dd></div>
-      <div><dt>SCHED SWITCHES</dt><dd id="desk-kpi-sched">0</dd></div>
-      <div><dt>CAPABILITY IPC</dt><dd id="desk-kpi-ipc">0 ok / 0 refused</dd></div>
-      <div><dt>PMM FRAMES</dt><dd id="desk-kpi-pmm">0 / 64 frames</dd></div>
-      <div><dt>TOTAL EXEC</dt><dd id="desk-kpi-exec">0 us</dd></div>
+    <div class="os-mb-right">
+      <button id="os-bar-sound" type="button" class="os-mb-pill" title="Enable 44.1 kHz WebAudio (Music Player plays in background)">🔇 Sound OFF</button>
+      <button id="os-bar-sys1" type="button" class="os-mb-pill" title="Live System 1 Self-Optimizer status (click for System Monitor)">⚡ Balanced</button>
+      <button id="os-bar-vault" type="button" class="os-mb-pill" title="Click to seal workspace & /home files with pure-.jots SHA-256">🔒 Save Vault</button>
+      <button id="os-bar-ai" type="button" class="os-mb-pill" title="Open AI App Creator (0 API key Subscription CLI)">✦ AI</button>
+      <span id="os-bar-clock" class="os-mb-clock">00:00</span>
     </div>
   </div>
 
-  <div id="desk-grid" class="desk-grid" aria-label="4 concurrent OS windows"></div>
+  <div id="os-stage" class="os-stage">
+    <div id="os-icons" class="os-icons" aria-label="Desktop icons"></div>
+    <div id="os-toast" class="os-toast" role="status"></div>
+  </div>
 
-  <div class="desk-dock panel" aria-label="OS App Dock">
-    <div class="dock-launchers">
-      <button id="desk-dock-breakout" type="button" class="small">+ Breakout</button>
-      <button id="desk-dock-synth" type="button" class="small">+ Wave Synth</button>
-      <button id="desk-dock-calc" type="button" class="small">+ Calculator</button>
-      <label class="toggle compact"><input id="desk-dock-sound" type="checkbox"><i></i><span>Sound</span></label>
-      <button id="desk-dock-save" type="button" class="good small">Save Workspace</button>
+  <div class="os-dock-wrap">
+    <nav id="os-dock" class="os-dock" aria-label="Application dock"></nav>
+  </div>
+
+  <div id="os-spotlight" class="os-spotlight" hidden>
+    <div class="os-spot-card">
+      <input id="os-spot-in" type="text" placeholder="Type an app name (Music, Breakout, Code Studio, Terminal, Notes, Files…)" autocomplete="off">
+      <div id="os-spot-list" class="os-spot-list"></div>
     </div>
-    <form id="desk-ai-form" class="dock-ai">
-      <input id="desk-ai-input" type="text" placeholder="Create a new verified app with local Subscription AI (e.g. &quot;retro snake game&quot; or &quot;analog clock&quot;)…" autocomplete="off">
-      <button id="desk-ai-go" type="submit" class="primary small">Create App (AI)</button>
-    </form>
   </div>
-
-  <div class="desk-subgrid">
-    <section class="panel">
-      <h2>Capability IPC Patchbay <span class="dim">Shared bare-metal os_sched_ipc.jots tokens</span></h2>
-      <div class="ipc-row">
-        <b>ep0</b>
-        <select id="desk-ipc-src-0"><option value="0" selected>Win #1</option><option value="1">Win #2</option><option value="2">Win #3</option><option value="3">Win #4</option></select>
-        <span class="dim">→</span>
-        <select id="desk-ipc-dst-0"><option value="0">Win #1</option><option value="1" selected>Win #2</option><option value="2">Win #3</option><option value="3">Win #4</option></select>
-        <button id="desk-ipc-toggle-0" type="button" class="small">Grant Cap</button>
-        <span id="desk-ipc-st-0" class="dim small-note">Disconnected</span>
-      </div>
-      <div class="ipc-row">
-        <b>ep1</b>
-        <select id="desk-ipc-src-1"><option value="0">Win #1</option><option value="1">Win #2</option><option value="2" selected>Win #3</option><option value="3">Win #4</option></select>
-        <span class="dim">→</span>
-        <select id="desk-ipc-dst-1"><option value="0">Win #1</option><option value="1">Win #2</option><option value="2">Win #3</option><option value="3" selected>Win #4</option></select>
-        <button id="desk-ipc-toggle-1" type="button" class="small">Grant Cap</button>
-        <span id="desk-ipc-st-1" class="dim small-note">Disconnected</span>
-      </div>
-      <div class="mcp-row">
-        <button id="desk-ipc-forge" type="button" class="warn-btn small">Security Demo: Test Forged IPC</button>
-        <span class="dim small-note">Proves os_cap_check refuses forged tokens with 0 leaked PMM frames.</span>
-      </div>
-    </section>
-
-    <section class="panel">
-      <h2>Signed Persistent Memory Vault <span class="dim">Pure-.jots lib/crypto.jots FIPS 180-4 SHA-256</span></h2>
-      <div class="mcp-row">
-        <button id="desk-vault-save" type="button" class="primary small">Seal &amp; Save</button>
-        <button id="desk-vault-restore" type="button" class="small">Restore &amp; Verify</button>
-        <button id="desk-vault-tamper" type="button" class="warn-btn small">Security Demo: Tamper 1 Bit</button>
-        <button id="desk-vault-export" type="button" class="ghost small">Export JSON</button>
-        <button id="desk-vault-clear" type="button" class="ghost small">Clear</button>
-      </div>
-      <h3>Saved Verified AI / Custom Apps</h3>
-      <div id="desk-vault-apps" class="apps"></div>
-    </section>
-  </div>
-
-  <section class="panel">
-    <h2>Desktop Microkernel Audit Log <span class="dim">Pure-.jots ring buffer Mem[196608..]</span></h2>
-    <ol id="desk-log" class="log"></ol>
-  </section>
 </section>
 
 <script src="opt.js"></script>

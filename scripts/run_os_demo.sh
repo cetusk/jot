@@ -28,7 +28,7 @@ if [[ "${NO_BRIDGE}" != "1" && -x "${PURE}/jotbridge" ]]; then
     sleep 0.4
 fi
 
-echo "[jot-os] Open http://127.0.0.1:${PORT}/ (OS Desktop) or http://127.0.0.1:${PORT}/#opt (Self-Optimizer)"
+echo "[jot-os] Open http://127.0.0.1:${PORT}/#desk (jot OS Desktop) | http://127.0.0.1:${PORT}/ (Creative Brain) | http://127.0.0.1:${PORT}/#opt (Self-Optimizer)"
 if [[ -n "${BRIDGE_PID}" ]]; then
     "${PURE}/jotos" --demo --port "${PORT}" --web-dir "${WEB}" --ollama-port "${BRIDGE_PORT}"
 else

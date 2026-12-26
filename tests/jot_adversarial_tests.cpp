@@ -23398,6 +23398,10 @@ void build_and_verify(const Run& q,const fs::path& jotc,const fs::path& web) {
     q.test(verify_ir(ir).ok,"Stage 0 IR os/jot_os_desk.jots");
     const auto cert=certify_unit(ir,require(compile_unit(ir)).code);
     q.test(cert.verified && cert.rt.zero_alloc && cert.granted_caps==(1ull<<14),"Stage 0 TCB os/jot_os_desk.jots");
+    const auto mir=s2::load(root/"examples/app_os_music.jots");
+    q.test(verify_ir(mir).ok,"Stage 0 IR examples/app_os_music.jots");
+    const auto mcert=certify_unit(mir,require(compile_unit(mir)).code);
+    q.test(mcert.verified && mcert.rt.zero_alloc && mcert.granted_caps==0,"Stage 0 TCB examples/app_os_music.jots");
 
     // Build pure-.jots tools into private q.dir
     for (const std::string name:{"jotverify","jotbuild","jotc_wasm"}) {
@@ -23429,6 +23433,7 @@ void build_and_verify(const Run& q,const fs::path& jotc,const fs::path& web) {
     q.test(cert_out.contains("\"verdict\":\"VERIFIED\"") && cert_out.contains("\"zero_alloc\":true"),"JOT-WASM-CERT/1 jot_os_desk.wasm");
     std::printf("[4.15] jot_os_desk.wasm SHA-256 %s\n",digest(file25(desk_wasm)).c_str());
     q.test(fs::is_regular_file(web/"desk.js"),"bundled web/desk.js");
+    q.test(fs::is_regular_file(web/"apps/app_os_music.jots"),"bundled apps/app_os_music.jots");
 }
 
 void node_suite(const Run& q,const fs::path& web) {
@@ -23529,7 +23534,7 @@ async function main() {
     assert.equal(bootDigest.toString(16), 'c1d6803a8fbd56c2');
     assert.equal(desk[1], 1n);
 
-    const appNames = ['apps/app_os_breakout.jots', 'apps/app_os_synth.jots', 'apps/app_os_calc.jots'];
+    const appNames = ['apps/app_os_breakout.jots', 'apps/app_os_music.jots', 'apps/app_os_synth.jots', 'apps/app_os_calc.jots'];
     const instances = [];
     for (let i = 0; i < appNames.length; i++) {
         const src = readWeb(appNames[i]).toString('utf8');
@@ -23542,22 +23547,29 @@ async function main() {
         assert.equal(dCall(2, i, flags, 2000), 1n);
     }
 
-    // Run 4 concurrent frames across all 3 ABI v2 apps and verify scheduler + non-zero 256x256 pixels
+    // Run 4 concurrent frames across all 4 ABI v2 apps (including Music Player with 44.1 kHz PCM audio!)
     for (let t = 1n; t <= 4n; t++) {
-        for (let i = 0; i < 3; i++) {
+        for (let i = 0; i < 4; i++) {
             const x = instances[i].exports;
             x.jot_entry(x['region.Fb'].value, x['region.State'].value, x['region.Audio'].value, t, (1n<<32n)|(128n<<16n)|128n, 1n<<BigInt(i), 96n, 128n);
         }
-        const pk = dCall(3, 500n | (600n<<16n) | (400n<<32n), 16667n, 0n);
-        assert(pk < 3n);
+        const pk = dCall(3, 500n | (600n<<16n) | (400n<<32n) | (300n<<48n), 16667n, 0n);
+        assert(pk < 4n);
     }
-    assert.equal(desk[4], 3n);
+    assert.equal(desk[4], 4n);
     assert.equal(desk[3], 4n);
-    for (let i = 0; i < 3; i++) {
+    for (let i = 0; i < 4; i++) {
         const x = instances[i].exports;
         const fb = new Uint32Array(x.memory.buffer, Number(x['region.Fb'].value), 65536);
         let nz = 0; for (let k = 0; k < fb.length; k++) if ((fb[k] & 0x00ffffff) !== 0) nz++;
         assert(nz > 1000, 'window ' + i + ' rendered pixels');
+    }
+    // Verify Music Player (slot 1) generates real non-zero 44.1 kHz PCM audio samples
+    {
+        const mx = instances[1].exports;
+        const au = new Int32Array(mx.memory.buffer, Number(mx['region.Audio'].value), 735);
+        let peak = 0; for (let k = 0; k < 735; k++) { const v = Math.abs(au[k]); if (v > peak) peak = v; }
+        assert(peak > 2000, 'music player generated real PCM audio: peak=' + peak);
     }
     console.log('PASS desk_boot_multitask');
 

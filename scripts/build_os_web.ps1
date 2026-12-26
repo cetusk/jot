@@ -64,7 +64,7 @@ try {
     Write-Host "[web]   lib/manifest.json $($rows.Count) library modules $((Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $Lib 'manifest.json')).Hash.ToLowerInvariant())"
     $Apps = Join-Path $Tmp 'apps'
     New-Item -ItemType Directory -Force $Apps | Out-Null
-    foreach ($a in 'app_os_breakout', 'app_os_synth', 'app_os_calc') {
+    foreach ($a in 'app_os_breakout', 'app_os_synth', 'app_os_calc', 'app_os_music') {
         [IO.File]::Copy((Join-Path $Root "examples\$a.jots"), (Join-Path $Apps "$a.jots"), $true)
     }
     New-Item -ItemType Directory -Force (Join-Path $OutDir 'lib') | Out-Null

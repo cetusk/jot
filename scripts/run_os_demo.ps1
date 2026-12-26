@@ -31,7 +31,7 @@ try {
         $bridgeProc = Start-Process -FilePath $Bridge -ArgumentList @('--serve', '--port', "$BridgePort") -PassThru -NoNewWindow
         Start-Sleep -Milliseconds 400
     }
-    Write-Host "[jot-os] Open http://127.0.0.1:$Port/ (OS Desktop) or http://127.0.0.1:$Port/#opt (Self-Optimizer)"
+    Write-Host "[jot-os] Open http://127.0.0.1:$Port/#desk (jot OS Desktop) | http://127.0.0.1:$Port/ (Creative Brain) | http://127.0.0.1:$Port/#opt (Self-Optimizer)"
     $args = @('--demo', '--port', "$Port", '--web-dir', $WebDir)
     if (-not $NoBridge -and $bridgeProc) { $args += @('--ollama-port', "$BridgePort") }
     & $Jotos @args
