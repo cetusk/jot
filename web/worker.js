@@ -125,15 +125,16 @@ async function boot(base) {
     if (!c.ok) throw new Error(name + ' refused by JOT-WASM-CERT/1: ' + c.reason);
   };
   admit('jotc_wasm.wasm', root.bytes, { caps: ALL_TOOL_CAPS });
-  const [pv, os, opt] = await Promise.all(['jotverify.wasm', 'jot_os_browser.wasm', 'jot_os_opt.wasm'].map(
+  const [pv, os, opt, desk] = await Promise.all(['jotverify.wasm', 'jot_os_browser.wasm', 'jot_os_opt.wasm', 'jot_os_desk.wasm'].map(
     async f => new Uint8Array(await (await fetchBytes(base + f)).arrayBuffer())));
   admit('jotverify.wasm', pv, { caps: ALL_TOOL_CAPS });
   admit('jot_os_browser.wasm', os, { caps: OS_CAPS, zeroAlloc: true });
   admit('jot_os_opt.wasm', opt, { caps: 0, zeroAlloc: true });
+  admit('jot_os_desk.wasm', desk, { caps: OS_CAPS, zeroAlloc: true });
   const stdlib = await loadStdlib(base);
   stdlibFiles = stdlib.files;
   prover = await WebAssembly.compile(pv);
-  return { trust, os: await WebAssembly.compile(os), opt: await WebAssembly.compile(opt), stdlib: stdlib.manifest.files };
+  return { trust, os: await WebAssembly.compile(os), opt: await WebAssembly.compile(opt), desk: await WebAssembly.compile(desk), stdlib: stdlib.manifest.files };
 }
 
 // Stage 1 and 2: jotverify.wasm, then jotc_wasm.wasm. The bytes returned here are not trusted yet.

@@ -61,6 +61,7 @@ module tools/jotc_wasm.jots 23
 module tools/jotverify.jots 23
 module os/jot_os_browser.jots 16384 --zero-alloc
 module os/jot_os_opt.jots 0 --zero-alloc
+module os/jot_os_desk.jots 16384 --zero-alloc
 mkdir -p "${TMP}/lib" "${TMP}/apps"
 LIBS=(audio bytes crypto ecs gfx2d math prng sort ui)  # sorted by path
 rows=""
@@ -77,4 +78,4 @@ mkdir -p "${OUT}/lib" "${OUT}/apps"
 cp -f "${TMP}"/*.wasm web/* "${OUT}/"
 cp -f "${TMP}"/lib/* "${OUT}/lib/"
 cp -f "${TMP}"/apps/* "${OUT}/apps/"
-echo "[web] OK: 4 modules and $(find web -maxdepth 1 -type f | wc -l) static files, ${#LIBS[@]} library modules -> ${OUT}"
+echo "[web] OK: 5 modules and $(find web -maxdepth 1 -type f | wc -l) static files, ${#LIBS[@]} library modules -> ${OUT}"

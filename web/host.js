@@ -265,6 +265,7 @@ function attachKernel(instance) {
   kernel = {
     call: (cmd, a = 0, b = 0, c = 0) => BigInt.asUintN(64, x.jot_os_browser(BigInt(cmd), BigInt(a), BigInt(b), BigInt(c), ...at)),
     word: k => words.getBigUint64(osAt + 8 * k, true),
+    setWord: (k, v) => words.setBigUint64(osAt + 8 * k, BigInt(v), true),
     num: k => Number(words.getBigUint64(osAt + 8 * k, true)),
     mem: (off, n) => new Uint8Array(x.memory.buffer, memAt + off, n),
     memView: () => new DataView(x.memory.buffer, memAt),
@@ -1389,24 +1390,36 @@ async function boot() {
   document.addEventListener('visibilitychange', () => { last = 0; owed = 0; frames = 0; fpsSince = performance.now(); });
   $('status').textContent = 'certifying the toolchain';
   startWorker();
-  const { trust, os, opt, stdlib } = await ask('boot', { base }, 60000);
+  const { trust, os, opt, desk, stdlib } = await ask('boot', { base }, 60000);
   stdlibCount = Array.isArray(stdlib) ? stdlib.length : 0;
   window.__jotOptModule = opt || null;
+  window.__jotDeskModule = desk || null;
   window.__jotAsk = ask;
   const switchTab = mode => {
     const isOpt = mode === 'opt';
-    if ($('view-brain')) $('view-brain').hidden = isOpt;
+    const isDesk = mode === 'desk';
+    const isBrain = !isOpt && !isDesk;
+    if ($('view-brain')) $('view-brain').hidden = !isBrain;
     if ($('view-opt')) $('view-opt').hidden = !isOpt;
-    if ($('tab-brain')) $('tab-brain').classList.toggle('active', !isOpt);
+    if ($('view-desk')) $('view-desk').hidden = !isDesk;
+    if ($('tab-brain')) $('tab-brain').classList.toggle('active', isBrain);
     if ($('tab-opt')) $('tab-opt').classList.toggle('active', isOpt);
+    if ($('tab-desk')) $('tab-desk').classList.toggle('active', isDesk);
+    if (window.jotDesk) window.jotDesk.setActive(isDesk);
     if (isOpt && window.jotOpt && window.__jotOptModule) {
       window.jotOpt.init(window.__jotOptModule, ask);
     }
+    if (isDesk && window.jotDesk && window.__jotDeskModule) {
+      window.jotDesk.init(window.__jotDeskModule, ask);
+    }
   };
+  window.__jotSwitchTab = switchTab;
+  if ($('tab-desk')) $('tab-desk').onclick = () => switchTab('desk');
   if ($('tab-brain')) $('tab-brain').onclick = () => switchTab('brain');
   if ($('tab-opt')) $('tab-opt').onclick = () => switchTab('opt');
-  if (typeof location !== 'undefined' && (location.hash === '#opt' || location.search.includes('view=opt'))) {
-    switchTab('opt');
+  if (typeof location !== 'undefined') {
+    if (location.hash === '#desk' || location.search.includes('view=desk')) switchTab('desk');
+    else if (location.hash === '#opt' || location.search.includes('view=opt')) switchTab('opt');
   }
   const gate = op => {
     if (op !== 56) throw new Error('capability op ' + op + ' is not provided');   // hal_ticks
@@ -1443,6 +1456,60 @@ async function boot() {
   requestAnimationFrame(frame);
 }
 
+function exportBrainVault() {
+  if (!kernel) return null;
+  const occMask = kernel.word(W.occMask);
+  const elites = [];
+  for (let c = 0; c < 64; c++) {
+    if (((occMask >> BigInt(c)) & 1n) === 0n) continue;
+    const base = W.archive + c * 64;
+    const words = [];
+    for (let k = 0; k < 64; k++) words.push(kernel.word(base + k).toString());
+    elites.push({ c, words });
+  }
+  const opTries = [], opRewards = [];
+  for (let i = 0; i < 8; i++) {
+    opTries.push(kernel.num(W.opTries + i));
+    opRewards.push(kernel.num(W.opRewards + i));
+  }
+  return {
+    occMask: occMask.toString(),
+    occCount: kernel.num(W.occCount),
+    discoveries: kernel.num(W.discoveries),
+    evals: kernel.num(W.evals),
+    bestFit: kernel.num(W.bestFit),
+    bestCell: kernel.num(W.bestCell),
+    opTries,
+    opRewards,
+    elites,
+  };
+}
+
+function importBrainVault(st) {
+  if (!kernel || !st) return false;
+  if (st.occMask !== undefined) kernel.setWord(W.occMask, BigInt(st.occMask));
+  if (st.occCount !== undefined) kernel.setWord(W.occCount, st.occCount);
+  if (st.discoveries !== undefined) kernel.setWord(W.discoveries, st.discoveries);
+  if (st.evals !== undefined) kernel.setWord(W.evals, st.evals);
+  if (st.bestFit !== undefined) kernel.setWord(W.bestFit, st.bestFit);
+  if (st.bestCell !== undefined) kernel.setWord(W.bestCell, st.bestCell);
+  if (Array.isArray(st.opTries)) {
+    for (let i = 0; i < 8 && i < st.opTries.length; i++) kernel.setWord(W.opTries + i, st.opTries[i]);
+  }
+  if (Array.isArray(st.opRewards)) {
+    for (let i = 0; i < 8 && i < st.opRewards.length; i++) kernel.setWord(W.opRewards + i, st.opRewards[i]);
+  }
+  if (Array.isArray(st.elites)) {
+    for (const el of st.elites) {
+      if (el.c < 0 || el.c > 63 || !Array.isArray(el.words)) continue;
+      const base = W.archive + el.c * 64;
+      for (let k = 0; k < 64 && k < el.words.length; k++) kernel.setWord(base + k, BigInt(el.words[k]));
+    }
+  }
+  updateCognitivePanels();
+  return true;
+}
+
 if (typeof window !== 'undefined' && typeof document !== 'undefined') {
   window.jotAiBridge = {
     callAiProvider,
@@ -1453,6 +1520,8 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     runAiRepairLoop,
     loadPracticalApp,
     loadMcpApp,
+    exportBrainVault,
+    importBrainVault,
     isBridgeReady: () => ollamaAvailable,
   };
   detectOllama(true).catch(() => {});

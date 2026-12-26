@@ -75,6 +75,7 @@
       call: (cmd, a0 = 0, a1 = 0, a2 = 0) =>
         BigInt.asUintN(64, x.jot_entry(BigInt(cmd), BigInt(a0), BigInt(a1), BigInt(a2), optPtr, memPtr)),
       word: i => optV[i],
+      setWord: (i, v) => { optV[i] = BigInt(v); },
       num: i => Number(optV[i]),
       readSource: len => dec.decode(memV.subarray(0, len)),
       writeTelemetry: vec16 => {
@@ -643,11 +644,79 @@
     }
   }
 
+  function exportVaultState() {
+    if (!core) return null;
+    const stratTries = [], stratRewards = [];
+    for (let i = 0; i < 4; i++) {
+      stratTries.push(core.num(OW.stratTries + i));
+      stratRewards.push(core.num(OW.stratRewards + i));
+    }
+    const archive = [];
+    for (let s = 0; s < 3; s++) {
+      for (let r = 0; r < 8; r++) {
+        const b = OW.archive + (s * 8 + r) * 8;
+        if (core.num(b) === 1) {
+          const words = [];
+          for (let k = 0; k < 8; k++) words.push(core.word(b + k).toString());
+          archive.push({ s, r, words });
+        }
+      }
+    }
+    return {
+      stratTries, stratRewards,
+      swapsOk: core.num(OW.swapsOk),
+      recalls: core.num(OW.recalls),
+      archive,
+    };
+  }
+
+  function importVaultState(st) {
+    if (!core || !st) return false;
+    if (Array.isArray(st.stratTries)) {
+      for (let i = 0; i < 4 && i < st.stratTries.length; i++) core.setWord(OW.stratTries + i, st.stratTries[i]);
+    }
+    if (Array.isArray(st.stratRewards)) {
+      for (let i = 0; i < 4 && i < st.stratRewards.length; i++) core.setWord(OW.stratRewards + i, st.stratRewards[i]);
+    }
+    if (Array.isArray(st.archive)) {
+      for (const cell of st.archive) {
+        if (cell.s < 0 || cell.s > 2 || cell.r < 0 || cell.r > 7 || !Array.isArray(cell.words)) continue;
+        const b = OW.archive + (cell.s * 8 + cell.r) * 8;
+        for (let k = 0; k < 8 && k < cell.words.length; k++) core.setWord(b + k, BigInt(cell.words[k]));
+      }
+    }
+    render();
+    return true;
+  }
+
+  function feedLiveWorkload(tel) {
+    if (!core || !initialized || !tel) return null;
+    const r = Math.max(0, Math.min(5, Number(tel.regime) || 0));
+    const vec = [
+      active[0].us || 100, active[1].us || 100, active[2].us || 100,
+      active[0].wcet || 12000, active[1].wcet || 36000, active[2].wcet || 98000,
+      tel.ready_pct || 45, tel.starve_cnt || 4, tel.same_pct || 25, tel.rej_pct || 10, tel.hit_pct || 50,
+      active[0].baseUs || 120, active[1].baseUs || 120, active[2].baseUs || 120,
+      0, 0,
+    ];
+    core.writeTelemetry(vec);
+    core.call(CMD.OBSERVE, r, 99, 0);
+    return {
+      regime: core.num(OW.regime),
+      strat: core.num(OW.strat),
+      speedup: core.num(OW.speedup),
+      escActive: core.num(OW.escActive),
+    };
+  }
+
   window.jotOpt = {
     init: initOptCore,
     step: runOneOptimizeCycle,
     sabotage: triggerSabotage,
     escalateToAi,
+    exportVaultState,
+    importVaultState,
+    feedLiveWorkload,
     setRegime: r => { currentRegime = r; return runOneOptimizeCycle(); },
     snapshot: () => core ? {
       digest: core.word(OW.digest).toString(16).padStart(16, '0'),

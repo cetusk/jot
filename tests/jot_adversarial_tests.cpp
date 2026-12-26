@@ -21982,7 +21982,7 @@ void modules(const Run& q,const fs::path& web) {
 #else
     const auto log=q.run("/bin/bash",{"scripts/build_os_web.sh","--tools-dir",q.dir.string(),"--out-dir",web.string()});
 #endif
-    q.test(log.contains("[web] OK: 4 modules"),"build_os_web "+log);
+    q.test(log.contains("[web] OK: 5 modules"),"build_os_web "+log);
     const auto verify=[&](const std::string& name,const std::string& caps,bool zero,unsigned budget=0) {
         const auto path=web/(name+".wasm");
         Args args{"--verify-wasm",path.string(),"--caps",caps,"--json"};
@@ -22429,7 +22429,7 @@ void build(const Run& q,const fs::path& compiler,const fs::path& web) {
 #else
     const auto log=q.run("/bin/bash",{"scripts/build_os_web.sh","--tools-dir",q.dir.string(),"--out-dir",web.string()});
 #endif
-    q.test(log.contains("[web] OK: 4 modules") && log.contains("9 library modules"),"build_os_web "+log);
+    q.test(log.contains("[web] OK: 5 modules") && log.contains("9 library modules"),"build_os_web "+log);
     const auto manifest=file25(web/"lib/manifest.json");
     q.test(ProjectionJson{manifest}.valid() && field(manifest,"schema")==R"("jot.stdlib.vfs/1")","stdlib manifest schema");
     for (const std::string mod:{"audio","bytes","crypto","ecs","gfx2d","math","prng","sort","ui"}) {
@@ -22537,7 +22537,7 @@ function loadWorker(tamperPath = '') {
 
 async function testVfs(w) {
     const booted = await w.boot('http://local/');
-    assert.equal(booted.trust.length, 4);
+    assert.equal(booted.trust.length, 5);
     assert.equal(booted.stdlib.length, 9);
     const badW = loadWorker('lib/math.jots');
     await assert.rejects(() => badW.loadStdlib('http://local/'), /SHA-256/);
@@ -22895,7 +22895,7 @@ void build_and_verify(const Run& q,const fs::path& jotc,const fs::path& web) {
 #else
     const auto log=q.run("/bin/bash",{"scripts/build_os_web.sh","--tools-dir",q.dir.string(),"--out-dir",web.string()});
 #endif
-    q.test(log.contains("[web] OK: 4 modules") && log.contains("jot_os_opt.wasm"),"build_os_web "+log);
+    q.test(log.contains("[web] OK: 5 modules") && log.contains("jot_os_opt.wasm"),"build_os_web "+log);
     const auto opt_cert=q.run(q.tool("jotc_wasm"),{"--verify-wasm",(web/"jot_os_opt.wasm").string(),
                                                     "--caps","0","--zero-alloc","--json"});
     q.test(ProjectionJson{opt_cert}.valid() && field(opt_cert,"verdict")==R"("VERIFIED")" &&
@@ -22958,7 +22958,7 @@ const w = vm.runInNewContext(
 
 async function main() {
     const booted = await w.boot('http://local/');
-    assert.equal(booted.trust.length, 4);
+    assert.equal(booted.trust.length, 5);
     assert(booted.opt instanceof WebAssembly.Module);
     const optInst = new WebAssembly.Instance(booted.opt);
     const ox = optInst.exports;
@@ -23141,7 +23141,7 @@ void build_and_verify(const Run& q,const fs::path& jotc2,const fs::path& web) {
 #else
     const auto log=q.run("/bin/bash",{"scripts/build_os_web.sh","--tools-dir",q.dir.string(),"--out-dir",web.string()});
 #endif
-    q.test(log.contains("[web] OK: 4 modules") && log.contains("9 library modules"),"build_os_web 9 libs "+log);
+    q.test(log.contains("[web] OK: 5 modules") && log.contains("9 library modules"),"build_os_web 9 libs "+log);
     for (const std::string app:{"app_os_breakout","app_os_synth","app_os_calc"}) {
         q.test(fs::is_regular_file(web/"apps"/(app+".jots")),"bundled "+app+".jots");
     }
@@ -23384,6 +23384,306 @@ void review_phase_4_14(const fs::path& dir,const phase445::Review& expect) {
     const auto web=q.dir/"web";
     phase414::build_and_verify(q,fs::absolute(dir/s3::compiler),web);
     phase414::node_suite(q,web);
+}
+
+namespace phase415 {
+using phase410c::put;
+using phase410d::digest;
+using phase411::Run;
+
+void build_and_verify(const Run& q,const fs::path& jotc,const fs::path& web) {
+    const auto& root=phase42::root;
+    // Stage 0 IR + TCB certification of pure-.jots multitasking desktop kernel
+    const auto ir=s2::load(root/"os/jot_os_desk.jots");
+    q.test(verify_ir(ir).ok,"Stage 0 IR os/jot_os_desk.jots");
+    const auto cert=certify_unit(ir,require(compile_unit(ir)).code);
+    q.test(cert.verified && cert.rt.zero_alloc && cert.granted_caps==(1ull<<14),"Stage 0 TCB os/jot_os_desk.jots");
+
+    // Build pure-.jots tools into private q.dir
+    for (const std::string name:{"jotverify","jotbuild","jotc_wasm"}) {
+        const auto bin=q.tool(name);
+        const auto out=q.run(jotc,{"tools/"+name+".jots",bin.string(),s3::native});
+        q.test(out.starts_with("BUILT ") && fs::file_size(bin)>0,"jotc "+name);
+    }
+    const auto vout=q.run(q.tool("jotverify"),{"os/jot_os_desk.jots","--json"});
+    q.test(vout.contains("\"verdict\":\"VERIFIED\"") && vout.contains("\"smt_refuted\":0"),"jotverify os/jot_os_desk.jots");
+
+    const auto jotos=q.tool("jotos");
+    const auto bo1=q.run(q.tool("jotbuild"),{"tools/jotos.jots","--format",s3::native,"-o",jotos.string(),
+                                             "--net-loopback-only","--max-io-ops","0","--max-io-mb","0"});
+    q.test(bo1.starts_with("BUILT ") && fs::file_size(jotos)>0,"jotbuild jotos");
+    const auto jbr=q.tool("jotbridge");
+    const auto bo2=q.run(q.tool("jotbuild"),{"tools/jotbridge.jots","--format",s3::native,"-o",jbr.string(),
+                                             "--max-io-ops","0","--max-io-mb","0"});
+    q.test(bo2.starts_with("BUILT ") && fs::file_size(jbr)>0,"jotbuild jotbridge");
+
+#ifdef _WIN32
+    const auto log=q.run(phase410d::powershell(),{"-NoProfile","-ExecutionPolicy","Bypass","-File",
+                            "scripts/build_os_web.ps1","-ToolsDir",q.dir.string(),"-OutDir",web.string()});
+#else
+    const auto log=q.run("/bin/bash",{"scripts/build_os_web.sh","--tools-dir",q.dir.string(),"--out-dir",web.string()});
+#endif
+    q.test(log.contains("[web] OK: 5 modules") && log.contains("jot_os_desk.wasm"),"build_os_web 5 modules "+log);
+    const auto desk_wasm=web/"jot_os_desk.wasm";
+    const auto cert_out=q.run(q.tool("jotc_wasm"),{"--verify-wasm",desk_wasm.string(),"--caps","16384","--zero-alloc","--json"});
+    q.test(cert_out.contains("\"verdict\":\"VERIFIED\"") && cert_out.contains("\"zero_alloc\":true"),"JOT-WASM-CERT/1 jot_os_desk.wasm");
+    std::printf("[4.15] jot_os_desk.wasm SHA-256 %s\n",digest(file25(desk_wasm)).c_str());
+    q.test(fs::is_regular_file(web/"desk.js"),"bundled web/desk.js");
+}
+
+void node_suite(const Run& q,const fs::path& web) {
+#ifdef _WIN32
+    wchar_t npath[32768]{};
+    const auto n=SearchPathW(nullptr,L"node.exe",nullptr,DWORD(std::size(npath)),npath,nullptr);
+    check(n<std::size(npath),"4.15 Node executable path");
+    const fs::path exe(npath);
+#else
+    fs::path exe;
+    const auto* env=std::getenv("PATH");
+    std::istringstream paths(env ? env : "");
+    for (std::string item;std::getline(paths,item,':');) {
+        const auto candidate=fs::path(item)/"node";
+        if (fs::is_regular_file(candidate) && !access(candidate.c_str(),X_OK)) {
+            exe=fs::absolute(candidate);
+            break;
+        }
+    }
+#endif
+    if (exe.empty()) {
+        std::puts("[4.15] SKIP Node tests: node unavailable");
+        return;
+    }
+    const auto script=q.dir/"test_415.js";
+    const std::string body=R"node(
+const assert = require('assert');
+const fs = require('fs');
+const path = require('path');
+const os = require('os');
+const vm = require('vm');
+const crypto = require('crypto');
+const { spawn } = require('child_process');
+
+const [webDir, jotosExe, bridgeExe] = process.argv.slice(2);
+const readWeb = rel => fs.readFileSync(path.join(webDir, rel));
+
+function loadWorker() {
+    const base = 'http://127.0.0.1:8780/';
+    const ctx = {
+        WebAssembly, TextEncoder, TextDecoder, URL, BigInt, BigUint64Array, Uint8Array, Uint32Array, Int32Array, Float64Array, DataView, Map, Set, Math,
+        crypto: { subtle: crypto.webcrypto.subtle },
+        performance,
+        self: { postMessage() {} },
+        fetch: async url => {
+            const rel = new URL(url, base).pathname.replace(/^\/+/, '');
+            const bytes = readWeb(rel);
+            const ct = rel.endsWith('.wasm') ? 'application/wasm' : rel.endsWith('.json') ? 'application/json' : 'text/plain';
+            return {
+                ok: true, status: 200,
+                headers: { get: k => k.toLowerCase() === 'content-type' ? ct : null },
+                clone() { return new Response(bytes, { status: 200, headers: { 'content-type': ct } }); },
+                arrayBuffer: async () => bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength),
+            };
+        },
+    };
+    vm.runInNewContext(readWeb('worker.js').toString('utf8') + '\nthis.__exports = { boot, build, admitApp };', ctx);
+    return { base, ...ctx.__exports };
+}
+
+function loadHostAi() {
+    const ctx = { TextEncoder, TextDecoder, URL, BigInt, Uint8Array, Map, Set, Math, JSON, fetch };
+    vm.runInNewContext(readWeb('host.js').toString('utf8') + '\nthis.__ai = { runAiRepairLoop };', ctx);
+    return ctx.__ai;
+}
+
+async function waitPort(proc, marker) {
+    let buf = '';
+    return new Promise((resolve, reject) => {
+        const t = setTimeout(() => reject(new Error('timeout waiting for ' + marker + ': ' + buf)), 15000);
+        proc.stdout.on('data', d => {
+            buf += d.toString('utf8');
+            const m = /http:\/\/127\.0\.0\.1:(\d+)/.exec(buf);
+            if (m && buf.includes(marker)) { clearTimeout(t); resolve(Number(m[1])); }
+        });
+        proc.on('exit', c => { clearTimeout(t); reject(new Error('exited ' + c + ': ' + buf)); });
+    });
+}
+
+async function main() {
+    const w = loadWorker();
+    const booted = await w.boot(w.base);
+    assert.equal(booted.trust.length, 5);
+    assert(booted.trust.every(t => t.ok));
+    assert(booted.desk && booted.opt && booted.os);
+
+    // 1. Multitasking pure-.jots desktop kernel + 3 concurrent ABI v2 apps
+    const dInst = new WebAssembly.Instance(booted.desk, { env: { __jot_cap_gate: () => 0n } });
+    const dx = dInst.exports;
+    const dPtr = n => dx['region.' + n].value;
+    const dCall = (c, a0=0n, a1=0n, a2=0n) => BigInt.asUintN(64, dx.jot_entry(
+        BigInt(c), BigInt(a0), BigInt(a1), BigInt(a2),
+        dPtr('Sched'), dPtr('Caps'), dPtr('Ipc'), dPtr('Pmm'), dPtr('Frames'), dPtr('Desk'), dPtr('Mem')));
+    const desk = new BigUint64Array(dx.memory.buffer, Number(dPtr('Desk')), 1024);
+    const mem = new Uint8Array(dx.memory.buffer, Number(dPtr('Mem')), 262144);
+
+    const bootDigest = dCall(1);
+    assert.equal(bootDigest.toString(16), 'c1d6803a8fbd56c2');
+    assert.equal(desk[1], 1n);
+
+    const appNames = ['apps/app_os_breakout.jots', 'apps/app_os_synth.jots', 'apps/app_os_calc.jots'];
+    const instances = [];
+    for (let i = 0; i < appNames.length; i++) {
+        const src = readWeb(appNames[i]).toString('utf8');
+        const b = w.build(src);
+        assert(b.verify.ok && b.compile.ok && b.wasm);
+        const a = w.admitApp(b.wasm, 0);
+        assert(a.cert.ok && a.abi.ok && a.module);
+        instances.push(new WebAssembly.Instance(a.module));
+        const flags = 1 | ((3 - i) << 2) | (2 << 4) | (i === 0 ? (1 << 6) : 0);
+        assert.equal(dCall(2, i, flags, 2000), 1n);
+    }
+
+    // Run 4 concurrent frames across all 3 ABI v2 apps and verify scheduler + non-zero 256x256 pixels
+    for (let t = 1n; t <= 4n; t++) {
+        for (let i = 0; i < 3; i++) {
+            const x = instances[i].exports;
+            x.jot_entry(x['region.Fb'].value, x['region.State'].value, x['region.Audio'].value, t, (1n<<32n)|(128n<<16n)|128n, 1n<<BigInt(i), 96n, 128n);
+        }
+        const pk = dCall(3, 500n | (600n<<16n) | (400n<<32n), 16667n, 0n);
+        assert(pk < 3n);
+    }
+    assert.equal(desk[4], 3n);
+    assert.equal(desk[3], 4n);
+    for (let i = 0; i < 3; i++) {
+        const x = instances[i].exports;
+        const fb = new Uint32Array(x.memory.buffer, Number(x['region.Fb'].value), 65536);
+        let nz = 0; for (let k = 0; k < fb.length; k++) if ((fb[k] & 0x00ffffff) !== 0) nz++;
+        assert(nz > 1000, 'window ' + i + ' rendered pixels');
+    }
+    console.log('PASS desk_boot_multitask');
+
+    // 2. Real Capability IPC (Grant -> Deliver -> Forge Refused -> Revoke -> Post-Revoke Refused)
+    const tok = dCall(4, 0, 0, 1);
+    assert(tok !== 0n);
+    assert.equal(dCall(5, 0, 0, 0xCAFEBABEn), 1n);
+    assert.equal(desk[10], 1n);
+    assert.equal(desk[64 + 16 + 10], 0xCAFEBABEn);
+    assert.equal(desk[13], 0n); // 0 PMM frames leaked
+    // Forged send from slot 2 using slot 0's token must be refused
+    assert.equal(dCall(7, 0, 2, tok), 0n);
+    assert.equal(desk[12], 1n);
+    assert.equal(desk[13], 0n);
+    // Revoke capability on ep0 and verify subsequent send is refused
+    assert(dCall(6, 0, 0, 0) >= 2n);
+    assert.equal(dCall(5, 0, 0, 0x1111n), 0n);
+    assert.equal(desk[12], 2n);
+    console.log('PASS capability_ipc_security');
+
+    // 3. Pure-.jots Cryptographic Persistent Memory Vault (FIPS 180-4 SHA-256 + 1-bit tamper rejection)
+    const vaultPayload = Buffer.from(JSON.stringify({
+        schema: 'jot.os.vault/1',
+        slots: [{ idx: 0, state: 1, appId: 'breakout' }, { idx: 1, state: 1, appId: 'synth' }],
+        savedApps: [{ id: 'ai:demo', unit: 'demo_app', source: '// verified' }],
+        brain: { occCount: 3, elites: [{ c: 0, words: ['1'] }] },
+        opt: { swapsOk: 2, archive: [{ s: 0, r: 0, words: ['1'] }] },
+    }));
+    mem.set(vaultPayload, 0);
+    const h64 = dCall(8, vaultPayload.length);
+    const wasmSha = Buffer.from(mem.subarray(131072, 131072 + 32)).toString('hex');
+    const nodeSha = crypto.createHash('sha256').update(vaultPayload).digest('hex');
+    assert.equal(wasmSha, nodeSha);
+    assert.equal(h64.toString(16).padStart(16, '0'), nodeSha.slice(0, 16));
+    assert.equal(dCall(9, vaultPayload.length), 1n);
+    assert.equal(desk[42], 1n);
+    // Flip 1 bit and prove constant-time SHA-256 tamper rejection
+    mem[12] ^= 1;
+    assert.equal(dCall(9, vaultPayload.length), 0n);
+    assert.equal(desk[43], 1n);
+    console.log('PASS vault_sha256_tamper');
+
+    // 4. Live App-Driven System 1 -> System 2 Escalation & Repair via jotos -> jotbridge -> mock CLI
+    const optInst = new WebAssembly.Instance(booted.opt);
+    const ox = optInst.exports;
+    const oCall = (c, a0=0n, a1=0n, a2=0n) => BigInt.asUintN(64, ox.jot_entry(BigInt(c), BigInt(a0), BigInt(a1), BigInt(a2), ox['region.Opt'].value, ox['region.Mem'].value));
+    const optV = new BigUint64Array(ox.memory.buffer, Number(ox['region.Opt'].value), 16384);
+    const optMem = new DataView(ox.memory.buffer, Number(ox['region.Mem'].value) + 131072, 128);
+    oCall(1, 4132026n, 500n, 200000n);
+    // Drive slow-slot bottleneck escalation in jot_os_desk.wasm (slot 2 > budget 2000 us for 5 ticks)
+    for (let k = 0; k < 5; k++) dCall(3, 400n | (500n<<16n) | (6000n<<32n), 16667n, 0n);
+    assert.equal(desk[30], 1n);
+    assert.equal(desk[31], 2n);
+    // Feed live desk workload vector into jot_os_opt.wasm Macro Governor
+    const vec = [200, 200, 600, 12000, 36000, 98000, Number(desk[256]), Number(desk[257]), Number(desk[258]), Number(desk[259]), Number(desk[260]), 220, 220, 620, 0, 0];
+    for (let i = 0; i < 16; i++) optMem.setBigUint64(i * 8, BigInt(vec[i]), true);
+    oCall(2, desk[261], 99n, 0n);
+    assert(optV[2] >= 1n);
+
+    // Run real System 2 repair loop via jotos -> jotbridge -> deterministic mock CLI
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'jot415_'));
+    const calcSrc = readWeb('apps/app_os_calc.jots').toString('utf8');
+    const badSrc = calcSrc.replace('req proof.zero_alloc()', '// missing zero_alloc').replace('proof.bounds(%idx < 65536)', 'proof.bounds(%idx < 999999)');
+    const mockJs = path.join(tmp, 'mock415.js');
+    fs.writeFileSync(mockJs,
+        'const fs=require("fs");const f=' + JSON.stringify(path.join(tmp, 'cnt.txt')) + ';\n' +
+        'let n=fs.existsSync(f)?Number(fs.readFileSync(f,"utf8")):0;n++;fs.writeFileSync(f,String(n));\n' +
+        'const bad=' + JSON.stringify(badSrc) + ';const good=' + JSON.stringify(calcSrc) + ';\n' +
+        'process.stdin.resume();process.stdin.on("end",()=>process.stdout.write("```jots\\n"+(n===1?bad:good)+"\\n```"));\n');
+    const bridge = spawn(bridgeExe, ['--serve', '--port', '0', '--mock-exe', process.execPath, '--mock-arg', mockJs], { stdio: ['ignore', 'pipe', 'pipe'] });
+    let osProc = null;
+    try {
+        const brPort = await waitPort(bridge, 'JOT BRIDGE LISTENING');
+        osProc = spawn(jotosExe, ['--demo', '--port', '0', '--web-dir', webDir, '--ollama-port', String(brPort)], { stdio: ['ignore', 'pipe', 'pipe'] });
+        const osPort = await waitPort(osProc, 'JOT OS DEMO LISTENING');
+        const ai = loadHostAi();
+        const repair = await ai.runAiRepairLoop({
+            prompt: 'Optimize calc ABI v2 app',
+            config: { provider: 'ollama', model: 'cli:mock', endpoint: 'http://127.0.0.1:' + osPort + '/api/ollama/chat', maxRounds: 5 },
+            maxRounds: 5,
+            evaluate: async src => {
+                const b = w.build(src);
+                if (!b.verify.ok) return { gate: 1, reason: b.verify.reason, diagnostics: b.diagnostics };
+                if (!b.compile.ok || !b.wasm) return { gate: 2, reason: b.compile.reason, diagnostics: b.diagnostics };
+                const a = w.admitApp(b.wasm, 0);
+                if (!a.cert.ok) return { gate: 3, reason: a.cert.reason, diagnostics: a.cert.diagnostics };
+                if (!a.abi.ok || !a.module) return { gate: 4, reason: a.abi.reason, diagnostics: [] };
+                return { gate: 0, module: a.module, cert: a.cert.json, telemetry: a.telemetry };
+            },
+        });
+        assert.equal(repair.ok, true);
+        assert.equal(repair.rounds, 2);
+        assert.equal(repair.steps[0].status, 'REJECTED');
+        assert.equal(repair.steps[1].status, 'VERIFIED');
+        assert.equal(dCall(10, 2), 1n);
+        assert.equal(desk[30], 0n);
+        assert.equal(desk[33], 1n);
+        await fetch('http://127.0.0.1:' + osPort + '/api/shutdown', { method: 'POST' });
+        await fetch('http://127.0.0.1:' + brPort + '/api/shutdown', { method: 'POST' });
+    } finally {
+        try { bridge.kill(); } catch {}
+        try { if (osProc) osProc.kill(); } catch {}
+        try { fs.rmSync(tmp, { recursive: true, force: true }); } catch {}
+    }
+    console.log('PASS live_sys1_sys2_bridge');
+}
+main().catch(e => { console.error(e); process.exitCode = 1; });
+)node";
+    put(script,body);
+    const auto log=q.run(exe,{script.string(),web.string(),q.tool("jotos",s3::native).string(),q.tool("jotbridge",s3::native).string()});
+    std::printf("[4.15] Node %s\n%s",exe.string().c_str(),log.c_str());
+    std::istringstream lines(log);
+    for (const std::string label:{"desk_boot_multitask","capability_ipc_security","vault_sha256_tamper","live_sys1_sys2_bridge"}) {
+        std::string line;
+        q.test(std::getline(lines,line) && line=="PASS "+label,"Node "+label);
+    }
+}
+} // namespace phase415
+
+void review_phase_4_15(const fs::path& dir,const phase445::Review& expect) {
+    const phase415::Run q{fs::absolute(dir/"qa415"),expect,"4.15 "};
+    check(fs::create_directory(q.dir),"4.15 private tool directory");
+    const phase44::Environment tools("JOT_TOOLS_DIR",q.dir.string().c_str());
+    const auto web=q.dir/"web";
+    phase415::build_and_verify(q,fs::absolute(dir/s3::compiler),web);
+    phase415::node_suite(q,web);
 }
 
 bool review_checks(const Example& dot, const Example& filter, std::span<const Example> lowerings, const WaveSuite& w,
@@ -23643,8 +23943,9 @@ bool review_checks(const Example& dot, const Example& filter, std::span<const Ex
     review_phase_4_12(bootstrap_dir,expect);
     review_phase_4_13(bootstrap_dir,expect);
     review_phase_4_14(bootstrap_dir,expect);
+    review_phase_4_15(bootstrap_dir,expect);
     const unsigned failed_412 = failures - failed_before_412;
-    std::printf("[review] Phase 4.12-4.14: %u passed, %u failed\n", checks - before_412 - failed_412, failed_412);
+    std::printf("[review] Phase 4.12-4.15: %u passed, %u failed\n", checks - before_412 - failed_412, failed_412);
     std::printf("[review] total: %u passed, %u failed\n", checks - failures, failures);
     return failures == 0;
 }
@@ -23710,10 +24011,10 @@ int main(int argc, char** argv) {
     if (argc == 3 && std::string_view(argv[1]) == "--suite") {
         const std::string_view n(argv[2]);
         const auto [end, ec] = std::from_chars(n.data(), n.data() + n.size(), selected);
-        if (ec != std::errc{} || end != n.data() + n.size() || selected > 62) selected = 0;
+        if (ec != std::errc{} || end != n.data() + n.size() || selected > 63) selected = 0;
     }
     if (argc != 1 && !review && !selected) {
-        std::fputs("usage: jot_tests [--review | --suite N (1..62)]\n", stderr);
+        std::fputs("usage: jot_tests [--review | --suite N (1..63)]\n", stderr);
         return 2;
     }
     const MxcsrGuard restore;
@@ -23737,7 +24038,7 @@ int main(int argc, char** argv) {
         const Example& filter = filters[0];
         const TempCache bootstrap;
         // Suite 58 must start without a prebuilt compiler.
-        if ((selected >= 35 && selected < 52 && selected != 42) || (selected >= 54 && selected <= 57) || selected==59 || selected==60 || selected==61 || selected==62)
+        if ((selected >= 35 && selected < 52 && selected != 42) || (selected >= 54 && selected <= 57) || selected==59 || selected==60 || selected==61 || selected==62 || selected==63)
             prepare_selected(bootstrap.path, selected);
         const auto dot_unit = fixture([&] { return test_unit(dot); });
         const auto filter_units = fixture([&] {
@@ -23759,7 +24060,7 @@ int main(int argc, char** argv) {
         const auto suite = [&](unsigned n, const char* name, auto test) {
             if (selected && selected != n) return;
             test();
-            std::printf("[%u/62] PASS  %s\n", n, name);
+            std::printf("[%u/63] PASS  %s\n", n, name);
         };
         suite(1, "IR codec, Merkle roots, SHA-256 and 4096 guarded decoder inputs", [&] {
             test_codec(dot);
@@ -24064,6 +24365,19 @@ int main(int argc, char** argv) {
             });
             std::printf("[4.14] %u passed, %u failed\n",checks-failures,failures);
             check(!failures,"Phase 4.14 Subscription AI and ABI v2 audit");
+        });
+        suite(63, "Phase 4.15A multitasking capability desktop, SHA-256 vault and live System 1/2", [&] {
+            if (review) return; // review_checks counts each assertion separately.
+            unsigned failures=0, checks=0;
+            review_phase_4_15(bootstrap.path,[&](bool ok,const char* label) {
+                ++checks;
+                if (!ok) {
+                    ++failures;
+                    std::printf("[4.15] FAIL  %s\n",label);
+                }
+            });
+            std::printf("[4.15] %u passed, %u failed\n",checks-failures,failures);
+            check(!failures,"Phase 4.15A unified intelligent desktop OS audit");
         });
         if (review && !review_checks(dot, filter, filters, wave(), gemm(), profile(), nt(), p(), q(), lib(), caps(), standalone(), table(), bench(), bootstrap.path)) return 1;
         return 0;
