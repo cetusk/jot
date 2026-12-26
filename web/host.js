@@ -893,12 +893,45 @@ function sendIntent(app = kernel.num(W.wantApp)) {
 }
 
 // ---- Optional AI configuration & Ollama auto-detection ----------------------------------------------------------
+const MODEL_PRESETS = {
+  ollama: ['qwen2.5-coder:7b', 'qwen2.5-coder:14b', 'qwen2.5-coder:32b', 'deepseek-coder-v2:16b', 'codellama:13b', 'llama3.2:latest'],
+  gemini: ['gemini-2.5-flash', 'gemini-2.5-pro', 'gemini-2.5-flash-lite', 'gemini-2.0-flash'],
+  openai: ['gpt-4.1-mini', 'gpt-4.1', 'o4-mini', 'gpt-4o-mini', 'gpt-4o'],
+  anthropic: ['claude-sonnet-4-20250514', 'claude-3-7-sonnet-latest', 'claude-3-5-sonnet-latest', 'claude-3-5-haiku-latest'],
+  openai_compat: ['local-model', 'qwen2.5-coder-7b-instruct', 'deepseek-coder-v2', 'llama-3.3-70b-instruct'],
+};
+
+function selectedModel() {
+  const sel = $('ai-model').value;
+  return sel === '__custom__' ? ($('ai-model-custom').value || '').trim() : sel.trim();
+}
+
+function populateModelSelect(provider, prefer = '') {
+  const sel = $('ai-model');
+  const list = provider === 'ollama' && ollamaModels.length ? ollamaModels : (MODEL_PRESETS[provider] || []);
+  const options = list.map(name => {
+    const opt = document.createElement('option');
+    opt.value = name;
+    opt.textContent = name;
+    return opt;
+  });
+  const customOpt = document.createElement('option');
+  customOpt.value = '__custom__';
+  customOpt.textContent = 'Custom…';
+  options.push(customOpt);
+  sel.replaceChildren(...options);
+  if (prefer && list.includes(prefer)) sel.value = prefer;
+  else if (list.length) sel.value = list[0];
+  else sel.value = '__custom__';
+  $('ai-model-custom').hidden = sel.value !== '__custom__';
+}
+
 function readAiConfig() {
   const provider = $('ai-provider').value;
   const key = ($('ai-key').value || '').trim() || (sessionStorage.getItem(SESSION_KEY_PREFIX + provider) || '');
   return {
     provider,
-    model: $('ai-model').value.trim(),
+    model: selectedModel(),
     apiKey: key,
     endpoint: provider === 'openai_compat' ? $('ai-endpoint').value.trim() : '',
     maxRounds: Math.max(1, Math.min(5, Number($('ai-rounds').value) || 5)),
@@ -907,7 +940,7 @@ function readAiConfig() {
 
 function updateAiBadge() {
   const provider = $('ai-provider').value;
-  const model = $('ai-model').value.trim();
+  const model = selectedModel();
   const key = ($('ai-key').value || '').trim();
   const badge = $('ai-badge');
   if (provider === 'ollama') {
@@ -916,7 +949,7 @@ function updateAiBadge() {
   } else {
     const ready = provider === 'openai_compat' ? !!$('ai-endpoint').value.trim() : !!key;
     badge.className = 'badge ' + (ready ? 'ai-on' : '');
-    badge.textContent = ready ? 'BYOK · ' + provider : 'BYOK · set key';
+    badge.textContent = ready ? 'BYOK · ' + provider + (model ? ' (' + model + ')' : '') : 'BYOK · set key';
   }
 }
 
@@ -925,14 +958,7 @@ function syncProviderFields() {
   $('ai-key-wrap').hidden = p === 'ollama';
   $('ai-endpoint-wrap').hidden = p !== 'openai_compat';
   $('ai-detect').hidden = p !== 'ollama';
-  const defaults = {
-    ollama: ollamaModels[0] || 'qwen2.5-coder:7b',
-    gemini: 'gemini-2.5-flash',
-    openai: 'gpt-4o-mini',
-    anthropic: 'claude-3-5-sonnet-latest',
-    openai_compat: 'local-model',
-  };
-  if (!$('ai-model').dataset.custom) $('ai-model').value = defaults[p] || '';
+  populateModelSelect(p);
   const stored = sessionStorage.getItem(SESSION_KEY_PREFIX + p) || '';
   $('ai-key').value = stored;
   updateAiBadge();
@@ -946,19 +972,14 @@ async function detectOllama(quiet = false) {
     const list = Array.isArray(data && data.models) ? data.models.map(m => m.name).filter(Boolean) : [];
     ollamaAvailable = true;
     ollamaModels = list;
-    const dl = $('ai-model-list');
-    dl.replaceChildren(...list.map(name => {
-      const opt = document.createElement('option');
-      opt.value = name;
-      return opt;
-    }));
-    if (list.length && $('ai-provider').value === 'ollama') $('ai-model').value = list[0];
+    if ($('ai-provider').value === 'ollama') populateModelSelect('ollama', list[0] || '');
     $('ai-status').textContent = list.length
       ? 'Local Ollama detected via 127.0.0.1 relay (' + list.length + ' model' + (list.length === 1 ? '' : 's') + ').'
       : 'Local Ollama reachable, no models pulled yet.';
   } catch {
     ollamaAvailable = false;
     ollamaModels = [];
+    if ($('ai-provider').value === 'ollama') populateModelSelect('ollama');
     if (!quiet) $('ai-status').textContent = 'Local Ollama not reachable on 127.0.0.1:11434. Offline OS Brain or BYOK cloud APIs remain available.';
   }
   updateAiBadge();
@@ -1148,8 +1169,13 @@ function wireDesktop() {
     $('ai-drawer').hidden = !$('ai-drawer').hidden;
     if (!$('ai-drawer').hidden && $('ai-provider').value === 'ollama' && !ollamaAvailable) detectOllama(false);
   };
-  $('ai-provider').onchange = () => { delete $('ai-model').dataset.custom; syncProviderFields(); };
-  $('ai-model').oninput = () => { $('ai-model').dataset.custom = '1'; updateAiBadge(); };
+  $('ai-provider').onchange = syncProviderFields;
+  $('ai-model').onchange = () => {
+    $('ai-model-custom').hidden = $('ai-model').value !== '__custom__';
+    if (!$('ai-model-custom').hidden) $('ai-model-custom').focus();
+    updateAiBadge();
+  };
+  $('ai-model-custom').oninput = updateAiBadge;
   $('ai-endpoint').oninput = updateAiBadge;
   $('ai-key').oninput = () => {
     const p = $('ai-provider').value;

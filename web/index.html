@@ -123,10 +123,10 @@
           <label>
             <span>Model</span>
             <div class="model-row">
-              <input id="ai-model" type="text" value="qwen2.5-coder:7b" list="ai-model-list" autocomplete="off">
-              <datalist id="ai-model-list"></datalist>
+              <select id="ai-model"></select>
               <button id="ai-detect" type="button" class="ghost small" title="Probe 127.0.0.1:11434 via jotos relay">Detect</button>
             </div>
+            <input id="ai-model-custom" type="text" placeholder="Enter custom model ID" autocomplete="off" hidden>
           </label>
           <label id="ai-key-wrap">
             <span>API Key <em class="dim">(sessionStorage only)</em></span>
