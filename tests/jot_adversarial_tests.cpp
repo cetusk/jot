@@ -10742,6 +10742,7 @@ long resident(const fs::path& dir, const std::string& input, const std::string& 
         if (fd < 0 || dup2(fd, STDOUT_FILENO) < 0 || chdir(dir.c_str())) _exit(127);
         alarm(15);
         execl("/usr/bin/time", "time", "-f", "%M", "-o", log.c_str(), "./jotc2", input.c_str(), output, nullptr);
+        execlp("time", "time", "-f", "%M", "-o", log.c_str(), "./jotc2", input.c_str(), output, nullptr);
         _exit(127);
     }
     check(pid > 0, "RSS launch GNU time");
@@ -22401,6 +22402,475 @@ void review_phase_4_11(const fs::path& dir,const phase445::Review& expect) {
     phase411::server(q,web);
 }
 
+// 60. Phase 4.12: verified browser stdlib VFS, pure-.jots autonomous AST/DAG
+// brain with MAP-Elites & UCB1, loopback Ollama relay security, and the shipped
+// counterexample-driven AI auto-repair loop.
+namespace phase412 {
+using phase410d::Run;
+using phase410d::root;
+using phase485::Args;
+using phase49a::field;
+using s1::put;
+using s3::digest;
+
+void build(const Run& q,const fs::path& compiler,const fs::path& web) {
+    for (const std::string name:{"jotc_wasm","jotverify","jotbuild"}) {
+        const auto path=q.tool(name,s3::native);
+        const auto out=q.run(compiler,{"tools/"+name+".jots",path.string(),s3::native});
+        check(out.starts_with("BUILT ") && fs::file_size(path)>0,"4.12 build "+name+" "+out);
+    }
+    const auto jotos=q.tool("jotos",s3::native);
+    const auto jout=q.run(q.tool("jotbuild"),{"tools/jotos.jots","--format",s3::native,"-o",jotos.string(),
+                                              "--net-loopback-only","--max-io-ops","0","--max-io-mb","0"});
+    check(jout.starts_with("BUILT ") && fs::file_size(jotos)>0,"4.12 build jotos "+jout);
+#ifdef _WIN32
+    const auto log=q.run(phase410d::powershell(),{"-NoProfile","-ExecutionPolicy","Bypass","-File",
+                            "scripts/build_os_web.ps1","-ToolsDir",q.dir.string(),"-OutDir",web.string()});
+#else
+    const auto log=q.run("/bin/bash",{"scripts/build_os_web.sh","--tools-dir",q.dir.string(),"--out-dir",web.string()});
+#endif
+    q.test(log.contains("[web] OK: 3 modules") && log.contains("6 library modules"),"build_os_web "+log);
+    const auto manifest=file25(web/"lib/manifest.json");
+    q.test(ProjectionJson{manifest}.valid() && field(manifest,"schema")==R"("jot.stdlib.vfs/1")","stdlib manifest schema");
+    for (const std::string mod:{"bytes","crypto","ecs","math","prng","sort"}) {
+        const auto rel="lib/"+mod+".jots";
+        const auto shipped=file25(web/rel), src=file25(root/rel);
+        q.test(shipped==src && manifest.contains(digest(shipped)),"stdlib VFS "+rel);
+    }
+    const auto os_cert=q.run(q.tool("jotc_wasm"),{"--verify-wasm",(web/"jot_os_browser.wasm").string(),
+                                                  "--caps","16384","--zero-alloc","--json"});
+    q.test(ProjectionJson{os_cert}.valid() && field(os_cert,"verdict")==R"("VERIFIED")" &&
+           field(os_cert,"cert_schema")==R"("JOT-WASM-CERT/1")" && field(os_cert,"zero_alloc")=="true",
+           "jot_os_browser JOT-WASM-CERT/1 "+os_cert);
+}
+
+void relay_offline(const Run& q,const fs::path& web) {
+    phase410c::Child child;
+    child.start(root,q.tool("jotos"),{"--demo","--port","0","--web-dir",web.string(),"--ollama-port","0"},q.dir);
+    constexpr std::string_view prefix="JOT OS DEMO LISTENING http://127.0.0.1:";
+    std::string line;
+    const auto start=GetTickCount64();
+    do {
+        line=file25(child.log);
+        if (line.contains('\n')) break;
+    } while (!child.finished() && GetTickCount64()-start<15000);
+    check(line.starts_with(prefix),"4.12 jotos listening banner "+line);
+    uint16_t port=0;
+    const auto [ptr,ec]=std::from_chars(line.data()+prefix.size(),line.data()+line.size(),port);
+    check(ec==std::errc{} && port && ptr!=line.data()+line.size() && *ptr=='/',"4.12 jotos ephemeral port");
+    const auto host=std::format("127.0.0.1:{}",port);
+    const auto req=[&](const std::string& route,const std::string& body,const std::string& origin,
+                       int status,std::string_view type) {
+        const auto headers=std::format("Host: {}\r\nOrigin: http://{}\r\n",host,origin);
+        const auto raw=phase44::request(port,route,body,headers,type,1u<<20);
+        q.test(raw.starts_with(std::format("HTTP/1.1 {} ",status)),route+" "+std::to_string(status)+" "+raw.substr(0,64));
+        return raw.substr(raw.find("\r\n\r\n")+4);
+    };
+    q.test(req("GET /lib/manifest.json","",host,200,"application/json")==file25(web/"lib/manifest.json"),
+           "served /lib/manifest.json");
+    q.test(req("GET /lib/math.jots","",host,200,"text/plain")==file25(web/"lib/math.jots"),
+           "served /lib/math.jots");
+    const auto tags502=req("GET /api/ollama/tags","",host,502,"application/json");
+    q.test(tags502.contains("ollama unreachable"),"ollama tags 502 "+tags502);
+    const auto chat502=req("POST /api/ollama/chat",R"({"model":"m","messages":[]})",host,502,"application/json");
+    q.test(chat502.contains("ollama unreachable"),"ollama chat 502 "+chat502);
+    req("GET /api/ollama/tags","","evil.example",403,"application/json");
+    req("POST /api/ollama/chat",R"({"model":"m"})","evil.example",403,"application/json");
+    const std::string huge(50*1024,'a');
+    req("POST /api/ollama/chat",huge,host,413,"application/json");
+    const auto bye=req("POST /api/shutdown","",host,200,"application/json");
+    q.test(field(bye,"shutting_down")=="true" && child.wait(5000)==0,"jotos offline clean shutdown");
+}
+
+void node(const Run& q,const fs::path& web) {
+#ifdef _WIN32
+    wchar_t path[32768]{};
+    const auto n=SearchPathW(nullptr,L"node.exe",nullptr,DWORD(std::size(path)),path,nullptr);
+    check(n<std::size(path),"4.12 Node executable path");
+    const fs::path exe(path);
+#else
+    fs::path exe;
+    const auto* env=std::getenv("PATH");
+    std::istringstream paths(env ? env : "");
+    for (std::string item;std::getline(paths,item,':');) {
+        const auto candidate=fs::path(item)/"node";
+        if (fs::is_regular_file(candidate) && !access(candidate.c_str(),X_OK)) {
+            exe=fs::absolute(candidate);
+            break;
+        }
+    }
+#endif
+    if (exe.empty()) {
+        std::puts("[4.12] SKIP Node WebAssembly/Brain/AI verification (node unavailable)");
+        return;
+    }
+    const auto script=q.dir/"brain412.cjs";
+    const std::string part1=R"node('use strict';
+const assert = require('node:assert/strict');
+const fs = require('node:fs'), path = require('node:path'), vm = require('node:vm');
+const http = require('node:http'), { spawn } = require('node:child_process');
+const webDir = process.argv[2], jotosExe = process.argv[3];
+const readWeb = rel => fs.readFileSync(path.join(webDir, rel));
+
+function makeMockFetch(tamperPath = '') {
+    return async url => {
+        const rel = url.replace(/^http:\/\/local\//, '');
+        let buf = Buffer.from(readWeb(rel));
+        if (tamperPath && rel === tamperPath) buf[0] ^= 1;
+        const makeResp = b => ({
+            ok: true, status: 200,
+            arrayBuffer: async () => b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength),
+            clone: () => makeResp(b),
+        });
+        return makeResp(buf);
+    };
+}
+
+function loadWorker(tamperPath = '') {
+    const ctx = {
+        self: {}, TextEncoder, TextDecoder, performance, WebAssembly,
+        crypto: globalThis.crypto, fetch: makeMockFetch(tamperPath),
+    };
+    return vm.runInNewContext(
+        readWeb('worker.js').toString() + '\n({ boot, loadStdlib, build, admitApp, certify, probeApp })', ctx);
+}
+
+async function testVfs(w) {
+    const booted = await w.boot('http://local/');
+    assert.equal(booted.trust.length, 3);
+    assert.equal(booted.stdlib.length, 6);
+    const badW = loadWorker('lib/math.jots');
+    await assert.rejects(() => badW.loadStdlib('http://local/'), /SHA-256/);
+    const mathApp = [
+        '@import "lib/math.jots"',
+        '@import "lib/prng.jots"',
+        '@module vfs_demo_mod',
+        '@unit vfs_demo',
+        '@cap.grant(none)',
+        '@axiom spec(Tick:u64, MouseX:u64, MouseY:u64, Buttons:u64, ParamA:u64, ParamB:u64, State:region_mut<u32,16384>, Fb:region_mut<u32,16384>) -> u64 {',
+        '  fp.mode(strict_ieee, ftz_daz=off)',
+        '  axiom.grounding(dim: (Tick, Mouse, Buttons, Param, State) -> (State, Fb), map: vfs_demo)',
+        '  req region.disjoint(State, Fb)',
+        '  req proof.align(State, 4)',
+        '  req proof.align(Fb, 4)',
+        '  req proof.zero_alloc()',
+        '  req proof.wcet_cycles(40000000)',
+        '  ensures writes(State, Fb)',
+        '}',
+        '@topology topo(Tick, MouseX, MouseY, Buttons, ParamA, ParamB, State, Fb) {',
+        '  tier.residency(State, l2_stream)',
+        '  tier.residency(Fb, l2_stream)',
+        '  layout.synthesize(State, contiguous<align=4>)',
+        '  layout.synthesize(Fb, contiguous<align=4>)',
+        '  core.pin(pcore, efficiency_class > 0)',
+        '}',
+        '@wave pipe<W=1>(Tick, MouseX, MouseY, Buttons, ParamA, ParamB, State, Fb) verifies_algebraic(spec) {',
+        '  %scale:f32 = const.f32(0.05)',
+        '  %half:f32 = const.f32(127.0)',
+        '  %bias:f32 = const.f32(128.0)',
+        '  %rng:local_mut<u64,1> = local.buf<u64,1>()',
+        '  store.scalar(%rng, 0, Tick)',
+        '  %h0:u64 = call.direct(splitmix64_next, %rng)',
+        '  %b0:u64 = bit.and(Buttons, 1)',
+        '  %boost:u64 = bit.shl(%b0, 6)',
+        '  wave.for %y = 0 to 128 step 1 unroll(1) {',
+        '    proof.terminates(steps = 128)',
+        '    proof.affine_bounds(%y < 128)',
+        '    %row:u64 = bit.shl(%y, 7)',
+        '    wave.for %x = 0 to 128 step 1 unroll(1) {',
+        '      proof.terminates(steps = 128)',
+        '      proof.affine_bounds(%x < 128)',
+        '      %idx:u64 = iadd(%row, %x)',
+        '      proof.bounds(%idx < 16384)',
+        '      %arg_u:u64 = iadd(%x, Tick)',
+        '      %arg_f:f32 = cast.u64_to_f32(%arg_u)',
+        '      %ang:f32 = fmul(%arg_f, %scale)',
+        '      %sv:f32 = call.direct(math_sin_f32, %ang)',
+        '      %r_m:f32 = fmul(%sv, %half)',
+        '      %r_f:f32 = fadd(%r_m, %bias)',
+        '      %r_i:i32 = cast.f32_to_i32_trunc(%r_f)',
+        '      %r_32:u32 = cast.trunc<u32>(%r_i)',
+        '      %r_64:u64 = cast.zext<u64>(%r_32)',
+        '      %r_u:u64 = bit.and(%r_64, 255)',
+        '      %g_1:u64 = iadd(MouseX, %boost)',
+        '      %g_2:u64 = iadd(%y, %g_1)',
+        '      %g_u:u64 = bit.and(%g_2, 255)',
+        '      %b_1:u64 = iadd(%x, MouseY)',
+        '      %b_2:u64 = bit.xor(%h0, %b_1)',
+        '      %bl_u:u64 = bit.and(%b_2, 255)',
+        '      %p_b:u64 = bit.shl(%bl_u, 16)',
+        '      %p_g:u64 = bit.shl(%g_u, 8)',
+        '      %p_gb:u64 = bit.or(%p_b, %p_g)',
+        '      %p_rgb:u64 = bit.or(%p_gb, %r_u)',
+        '      %px:u64 = bit.or(4278190080, %p_rgb)',
+        '      %px32:u32 = cast.trunc<u32>(%px)',
+        '      store.scalar(Fb, %idx, %px32)',
+        '      store.scalar(State, %idx, %px32)',
+        '    }',
+        '  }',
+        '  %done:u64 = const.u64(16384)',
+        '  wave.return(%done)',
+        '}',
+        '@silicon[x86_64.avx2_golden_cove] lowers(pipe<W=1>) verifies_hybrid(spec) {',
+        '  abi.reg_graph in(Tick=>rcx, MouseX=>rdx, MouseY=>r8, ctx=>r9) out(result=>rax) clobber(rax, rcx, rdx, r8, r9, r10, r11, ymm0..ymm5) save(rbx, rsi, rdi, r12, r13, r14, r15, ymm6..ymm15) preserve(win64_nonvolatile)',
+        '  abi.spill_frame(auto, max_scratch=2048)',
+        '  abi.call_graph(max_depth=6, max_stack_bytes=16384, acyclic=true)',
+        '  code.dsb_align(64)',
+        '  uop.lower(wave_ssa)',
+        '  proof.hazard_free(no_syscall, no_rowhammer, no_evex, no_indirect_branch, vzeroupper_before_ret, wx_cfi)',
+        '}',
+    ].join('\n');
+    const b = w.build(mathApp);
+    assert(b.verify.ok, 'VFS verify: ' + b.verify.reason);
+    assert(b.compile.ok && b.wasm, 'VFS compile: ' + b.compile.reason);
+    const a = w.admitApp(b.wasm, 40000000);
+    assert(a.cert.ok && a.abi.ok && a.telemetry, 'VFS admit: ' + (a.cert.reason || a.abi?.reason));
+    assert(a.telemetry.coverage > 100 && a.telemetry.responsiveness > 0, JSON.stringify(a.telemetry));
+    console.log('PASS vfs');
+    return { booted, mathApp };
+}
+)node";
+    const std::string part2=R"node(
+async function testBrain(w, osModule) {
+    let pit = 0n;
+    const gate = op => { assert.equal(op, 56); return pit; };
+    const inst = await WebAssembly.instantiate(osModule, { env: { __jot_cap_gate: gate } });
+    const x = inst.exports;
+    const names = ['Sched','Caps','Ipc','Pmm','Frames','Run','Os','Mem'];
+    const at = names.map(r => x['region.' + r].value);
+    const words = new BigUint64Array(x.memory.buffer, at[6], 32768);
+    const mem = new Uint8Array(x.memory.buffer, at[7], 262144);
+    const memView = new DataView(x.memory.buffer, at[7]);
+    const call = (cmd, a=0, b=0, c=0) => BigInt.asUintN(64, x.jot_os_browser(BigInt(cmd), BigInt(a), BigInt(b), BigInt(c), ...at));
+    const BOOT=0, TICK=1, FAULT=3, AUTHOR=4, VERDICT=5, TAMPER=6, OBSERVE=10, RATE=12, SELECT_NICHE=13, PROMPT=14;
+    const tick = (n=1) => { for (let i=0;i<n;i++) { ++pit; call(TICK); } };
+
+    assert.equal(call(BOOT), 0x2166bcecb1a390e9n);
+    assert.deepEqual([...words.slice(0, 5)], [0x2166bcecb1a390e9n, 0n, 127n, 51515907n, 16383n]);
+    const paradigms = new Set(), units = new Set();
+    let mathCount = 0;
+
+    function runBrainStep() {
+        const len = Number(call(AUTHOR));
+        assert(len > 0 && len <= 65536, 'empty AUTHOR');
+        assert.equal(words[56], 7n);
+        assert.equal(words[260], 1n);
+        const src = new TextDecoder().decode(mem.subarray(0, len));
+        const m = /^@unit (\S+)/m.exec(src);
+        assert(m, 'missing @unit');
+        units.add(m[1]);
+        if (m[1].startsWith('field_ast_')) paradigms.add('field');
+        else if (m[1].startsWith('ca_ast_')) paradigms.add('ca');
+        else if (m[1].startsWith('particle_ast_')) paradigms.add('particle');
+        if (src.includes('@import "lib/math.jots"')) mathCount++;
+        const b = w.build(src);
+        assert(b.verify.ok, 'brain verify failed: ' + b.verify.reason);
+        assert(b.compile.ok && b.wasm, 'brain compile failed: ' + b.compile.reason);
+        const a = w.admitApp(b.wasm, Number(words[61]));
+        assert(a.cert.ok && a.abi.ok && a.telemetry, 'brain admit failed: ' + (a.cert.reason || a.abi?.reason));
+        assert.equal(call(VERDICT, 0, Math.round(b.verify.ms + b.compile.ms + a.cert.ms), 0), 1n);
+        for (let i = 0; i < 8; i++) memView.setBigUint64(131072 + 8 * i, BigInt(a.telemetry.vector[i]), true);
+        call(OBSERVE, a.cert.json.wcet_cycles || 0, b.wasm.length, 0);
+        tick(2);
+    }
+
+    function sendPrompt(text) {
+        const raw = new TextEncoder().encode(text);
+        mem.set(raw, 131072);
+        const mask = call(PROMPT, raw.length);
+        assert(mask > 0n, 'PROMPT unrecognized: ' + text);
+        runBrainStep();
+    }
+
+    runBrainStep();
+    sendPrompt('symmetric neon spiral math');
+    sendPrompt('\u30bb\u30eb \u30ab\u30aa\u30b9 \u708e');
+    sendPrompt('particle galaxy fast');
+    sendPrompt('\u6ce2 \u6d41\u4f53 \u6d77');
+    for (let i = 0; i < 6; i++) {
+        assert.equal(call(RATE, i === 2 ? 4 : i === 4 ? 5 : 3, 0, 0), 1n);
+        runBrainStep();
+    }
+    const fitBefore = words[272];
+    const fitUp = call(RATE, 1);
+    assert(fitUp >= fitBefore);
+    call(RATE, 2);
+    const occ = words[273];
+    let firstCell = -1;
+    for (let c = 0; c < 64; c++) if ((occ >> BigInt(c)) & 1n) { firstCell = c; break; }
+    assert(firstCell >= 0);
+    assert.equal(call(SELECT_NICHE, firstCell), 1n);
+    runBrainStep();
+
+    assert.equal(paradigms.size, 3, 'expected all 3 AST paradigms, got ' + [...paradigms]);
+    assert(mathCount >= 1, 'expected at least 1 lib/math.jots AST program');
+    assert(units.size >= 6, 'expected diverse AST units, got ' + units.size);
+    assert(words[274] >= 2n, 'expected MAP-Elites cells >= 2, got ' + words[274]);
+    assert(words[263] >= 10n, 'expected evals >= 10');
+    let opSum = 0n;
+    for (let i = 0; i < 8; i++) opSum += words[296 + i];
+    assert(opSum >= 6n, 'UCB1 operator updates');
+    assert(words[340] > 0n && words[341] === 0n, 'cognitive IPC');
+    console.log('PASS brain');
+
+    // Brain fault injection & autonomous self-repair (faults 1..5)
+    for (let f = 1; f <= 5; f++) {
+        const rejBefore = words[34];
+        assert.equal(call(FAULT, f), BigInt(f));
+        const len = Number(call(AUTHOR));
+        assert(len > 0 && words[59] === BigInt(f));
+        const src = new TextDecoder().decode(mem.subarray(0, len));
+        let gateHit = 0, reason = '';
+        const b = w.build(src);
+        if (!b.verify.ok) { gateHit = 1; reason = b.verify.reason; }
+        else if (!b.compile.ok) { gateHit = 2; reason = b.compile.reason; }
+        else {
+            let bytes = b.wasm;
+            if (f === 5) {
+                mem.set(bytes, 131072);
+                const pos = Number(call(TAMPER, bytes.length));
+                assert(pos >= 0 && pos < bytes.length);
+                bytes = mem.subarray(131072, 131072 + bytes.length).slice();
+            }
+            const a = w.admitApp(bytes, Number(words[61]));
+            assert(!a.cert.ok, 'fault ' + f + ' should be rejected at JOT-WASM-CERT/1');
+            gateHit = 3; reason = a.cert.reason;
+        }
+        assert.equal(gateHit, f <= 2 ? 1 : f === 3 ? 2 : 3, 'fault ' + f + ' wrong gate ' + gateHit);
+        const diag = new TextEncoder().encode(reason).subarray(0, 1024);
+        mem.set(diag, 131072);
+        assert.equal(call(VERDICT, gateHit, 0, diag.length), 0n);
+        assert.equal(words[34], rejBefore + 1n);
+        tick(25);
+        runBrainStep();
+    }
+    console.log('PASS brain repair');
+}
+
+async function testRelayAndAiRepair(w, goodApp) {
+    let sawCounterexample = false, chatRound = 0;
+    const badApp = goodApp.replace('proof.bounds(%idx < 16384)', 'proof.bounds(%idx < 16383)');
+    const mockOllama = http.createServer((req, res) => {
+        if (req.method === 'GET' && req.url === '/api/tags') {
+            const body = JSON.stringify({ models: [{ name: 'mock-coder:1b' }] });
+            res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) });
+            res.end(body);
+            return;
+        }
+        if (req.method === 'POST' && req.url === '/api/chat') {
+            const chunks = [];
+            req.on('data', c => chunks.push(c));
+            req.on('end', () => {
+                const payload = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+                chatRound++;
+                let reply;
+                if (chatRound === 1) {
+                    reply = '```jots\n' + badApp + '\n```';
+                } else {
+                    const lastMsg = payload.messages[payload.messages.length - 1].content;
+                    sawCounterexample = lastMsg.includes('REJECTED') && lastMsg.includes('diagnostics') && lastMsg.includes('=');
+                    reply = '```jots\n' + goodApp + '\n```';
+                }
+                const body = JSON.stringify({ message: { role: 'assistant', content: reply } });
+                res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) });
+                res.end(body);
+            });
+            return;
+        }
+        res.writeHead(404); res.end();
+    });
+    await new Promise(r => mockOllama.listen(0, '127.0.0.1', r));
+    const ollamaPort = mockOllama.address().port;
+    const child = spawn(jotosExe, ['--demo', '--port', '0', '--web-dir', webDir, '--ollama-port', String(ollamaPort)],
+                        { stdio: ['ignore', 'pipe', 'pipe'] });
+    try {
+        const jotosPort = await new Promise((resolve, reject) => {
+            let out = '';
+            const timer = setTimeout(() => reject(new Error('jotos banner timeout: ' + out)), 15000);
+            child.stdout.on('data', d => {
+                out += d.toString('utf8');
+                const m = /JOT OS DEMO LISTENING http:\/\/127\.0\.0\.1:(\d+)\//.exec(out);
+                if (m) { clearTimeout(timer); resolve(Number(m[1])); }
+            });
+            child.on('exit', c => { clearTimeout(timer); reject(new Error('jotos exited early: ' + c)); });
+        });
+        const origin = 'http://127.0.0.1:' + jotosPort;
+        const tags = await (await fetch(origin + '/api/ollama/tags', { headers: { Origin: origin } })).json();
+        assert.equal(tags.models[0].name, 'mock-coder:1b');
+        console.log('PASS ollama relay');
+
+        const hostExports = vm.runInNewContext(
+            readWeb('host.js').toString() + '\n({ runAiRepairLoop, buildAiSystemPrompt, extractJotsSource })',
+            { TextEncoder, TextDecoder, fetch, URL, performance });
+        const repairRes = await hostExports.runAiRepairLoop({
+            prompt: 'animated math wave responding to pointer',
+            config: { provider: 'ollama', model: 'mock-coder:1b', endpoint: origin + '/api/ollama/chat' },
+            wcetBudget: 40000000,
+            maxRounds: 5,
+            fetchImpl: (url, init) => fetch(url, { ...init, headers: { ...(init && init.headers), Origin: origin } }),
+            evaluate: async source => {
+                const b = w.build(source);
+                if (!b.verify.ok) return { gate: 1, reason: b.verify.reason, diagnostics: b.verify.diagnostics, smt: b.smt };
+                if (!b.compile.ok) return { gate: 2, reason: b.compile.reason, diagnostics: b.compile.diagnostics, smt: b.smt };
+                const a = w.admitApp(b.wasm, 40000000);
+                if (!a.cert.ok) return { gate: 3, reason: a.cert.reason, diagnostics: a.cert.diagnostics, cert: a.cert.json };
+                if (!a.abi.ok) return { gate: 4, reason: a.abi.reason, diagnostics: [{ code: 'app.abi', line: 0, message: a.abi.reason, counterexample: '' }] };
+                return { gate: 0, reason: '', diagnostics: [], smt: b.smt, module: a.module, cert: a.cert.json, telemetry: a.telemetry };
+            },
+        });
+        assert.equal(repairRes.ok, true);
+        assert.equal(repairRes.rounds, 2);
+        assert.equal(repairRes.steps[0].status, 'REJECTED');
+        assert.equal(repairRes.steps[0].gate, 1);
+        assert.equal(sawCounterexample, true, 'Round 2 must receive real jotverify counterexample');
+        assert.equal(repairRes.steps[1].status, 'VERIFIED');
+        assert(repairRes.telemetry.coverage > 100);
+        const appInst = new WebAssembly.Instance(repairRes.module);
+        const ex = appInst.exports;
+        ex.jot_entry(1n, 32n, 48n, 1n, 96n, 128n, ex['region.State'].value, ex['region.Fb'].value);
+        const fb = new Uint32Array(ex.memory.buffer, ex['region.Fb'].value, 16384);
+        assert(fb.some(p => (p >>> 24) && (p & 0xffffff)), 'AI repaired app rendered pixels');
+        console.log('PASS ai repair');
+
+        const stop = await (await fetch(origin + '/api/shutdown', { method: 'POST', headers: { Origin: origin } })).json();
+        assert.equal(stop.shutting_down, true);
+        const rc = await new Promise(r => child.on('exit', r));
+        assert.equal(rc, 0);
+    } finally {
+        try { child.kill(); } catch {}
+        mockOllama.close();
+    }
+}
+
+async function main() {
+    const w = loadWorker();
+    const { booted, mathApp } = await testVfs(w);
+    await testBrain(w, booted.os);
+    await testRelayAndAiRepair(w, mathApp);
+}
+main().catch(e => { console.error(e); process.exitCode = 1; });
+)node";
+    put(script,part1+part2);
+    const auto log=q.run(exe,{script.string(),web.string(),q.tool("jotos").string()});
+    std::printf("[4.12] Node %s\n%s",exe.string().c_str(),log.c_str());
+    std::istringstream lines(log);
+    for (const std::string label:{"vfs","brain","brain repair","ollama relay","ai repair"}) {
+        std::string line;
+        q.test(std::getline(lines,line) && line=="PASS "+label,"Node "+label);
+    }
+}
+} // namespace phase412
+
+void review_phase_4_12(const fs::path& dir,const phase445::Review& expect) {
+    const phase412::Run q{fs::absolute(dir/"qa412"),expect,"4.12 "};
+    check(fs::create_directory(q.dir),"4.12 private tool directory");
+    const phase44::Environment tools("JOT_TOOLS_DIR",q.dir.string().c_str());
+    const auto web=q.dir/"web";
+    phase412::build(q,fs::absolute(dir/s3::compiler),web);
+    phase412::relay_offline(q,web);
+    phase412::node(q,web);
+}
+
 bool review_checks(const Example& dot, const Example& filter, std::span<const Example> lowerings, const WaveSuite& w,
                    const GemmFixture& gemm, const SiliconPhysicsProfile& profile, const AotFixture& nt, const Phase21& phase21,
                    const Phase22& phase22, const StdlibKernels& phase23, const Phase24& phase24, const s1::Examples& standalone,
@@ -22654,6 +23124,10 @@ bool review_checks(const Example& dot, const Example& filter, std::span<const Ex
     review_phase_4_11(bootstrap_dir,expect);
     const unsigned failed_411 = failures - failed_before_411;
     std::printf("[review] Phase 4.11: %u passed, %u failed\n", checks - before_411 - failed_411, failed_411);
+    const unsigned before_412 = checks, failed_before_412 = failures;
+    review_phase_4_12(bootstrap_dir,expect);
+    const unsigned failed_412 = failures - failed_before_412;
+    std::printf("[review] Phase 4.12: %u passed, %u failed\n", checks - before_412 - failed_412, failed_412);
     std::printf("[review] total: %u passed, %u failed\n", checks - failures, failures);
     return failures == 0;
 }
@@ -22719,10 +23193,10 @@ int main(int argc, char** argv) {
     if (argc == 3 && std::string_view(argv[1]) == "--suite") {
         const std::string_view n(argv[2]);
         const auto [end, ec] = std::from_chars(n.data(), n.data() + n.size(), selected);
-        if (ec != std::errc{} || end != n.data() + n.size() || selected > 59) selected = 0;
+        if (ec != std::errc{} || end != n.data() + n.size() || selected > 60) selected = 0;
     }
     if (argc != 1 && !review && !selected) {
-        std::fputs("usage: jot_tests [--review | --suite N (1..59)]\n", stderr);
+        std::fputs("usage: jot_tests [--review | --suite N (1..60)]\n", stderr);
         return 2;
     }
     const MxcsrGuard restore;
@@ -22746,7 +23220,7 @@ int main(int argc, char** argv) {
         const Example& filter = filters[0];
         const TempCache bootstrap;
         // Suite 58 must start without a prebuilt compiler.
-        if ((selected >= 35 && selected < 52 && selected != 42) || (selected >= 54 && selected <= 57) || selected==59)
+        if ((selected >= 35 && selected < 52 && selected != 42) || (selected >= 54 && selected <= 57) || selected==59 || selected==60)
             prepare_selected(bootstrap.path, selected);
         const auto dot_unit = fixture([&] { return test_unit(dot); });
         const auto filter_units = fixture([&] {
@@ -22768,7 +23242,7 @@ int main(int argc, char** argv) {
         const auto suite = [&](unsigned n, const char* name, auto test) {
             if (selected && selected != n) return;
             test();
-            std::printf("[%u/59] PASS  %s\n", n, name);
+            std::printf("[%u/60] PASS  %s\n", n, name);
         };
         suite(1, "IR codec, Merkle roots, SHA-256 and 4096 guarded decoder inputs", [&] {
             test_codec(dot);
@@ -23034,6 +23508,19 @@ int main(int argc, char** argv) {
             });
             std::printf("[4.11] %u passed, %u failed\n",checks-failures,failures);
             check(!failures,"Phase 4.11 Wasm and browser OS audit");
+        });
+        suite(60, "Phase 4.12 autonomous AST/DAG brain, stdlib VFS, Ollama relay and AI repair", [&] {
+            if (review) return; // review_checks counts each assertion separately.
+            unsigned failures=0, checks=0;
+            review_phase_4_12(bootstrap.path,[&](bool ok,const char* label) {
+                ++checks;
+                if (!ok) {
+                    ++failures;
+                    std::printf("[4.12] FAIL  %s\n",label);
+                }
+            });
+            std::printf("[4.12] %u passed, %u failed\n",checks-failures,failures);
+            check(!failures,"Phase 4.12 autonomous cognitive OS audit");
         });
         if (review && !review_checks(dot, filter, filters, wave(), gemm(), profile(), nt(), p(), q(), lib(), caps(), standalone(), table(), bench(), bootstrap.path)) return 1;
         return 0;
