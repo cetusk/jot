@@ -28,10 +28,11 @@
   const VAULT_IDB_STORE = 'snapshots';
 
   const WASM_BUILTIN = [
-    { id: 'music',    label: 'Music Player', icon: '♫', path: 'apps/app_os_music.jots',    w: 344, h: 404, bgAudio: true,  desc: '3-track synthesizer music player with live visualizer' },
-    { id: 'breakout', label: 'Breakout',     icon: '▣', path: 'apps/app_os_breakout.jots', w: 344, h: 404, bgAudio: false, desc: 'Retro arcade game (Arrow keys / A-D / Mouse)' },
-    { id: 'synth',    label: 'Wave Synth',   icon: '∿', path: 'apps/app_os_synth.jots',    w: 344, h: 404, bgAudio: false, desc: 'Live keyboard instrument (Keys 1-8 / Mouse)' },
-    { id: 'calc',     label: 'Calculator',   icon: '⊞', path: 'apps/app_os_calc.jots',     w: 320, h: 384, bgAudio: false, desc: 'Fast verified calculator (Keys 0-9 / Mouse)' },
+    { id: 'starfighter', label: 'Starfighter HD', icon: '▲', path: 'apps/app_os_starfighter.jots', w: 668, h: 438, bgAudio: false, desc: '640×360 16:9 3D space shooter (Keyboard / Mouse / Gamepad + 44.1 kHz SFX)' },
+    { id: 'music',       label: 'Music Player',   icon: '♫', path: 'apps/app_os_music.jots',       w: 344, h: 404, bgAudio: true,  desc: '3-track synthesizer music player with live visualizer' },
+    { id: 'breakout',    label: 'Breakout',       icon: '▣', path: 'apps/app_os_breakout.jots',    w: 344, h: 404, bgAudio: false, desc: 'Retro arcade game (Arrow keys / A-D / Mouse / Gamepad)' },
+    { id: 'synth',       label: 'Wave Synth',     icon: '∿', path: 'apps/app_os_synth.jots',       w: 344, h: 404, bgAudio: false, desc: 'Live keyboard instrument (Keys 1-8 / Mouse)' },
+    { id: 'calc',        label: 'Calculator',     icon: '⊞', path: 'apps/app_os_calc.jots',        w: 320, h: 384, bgAudio: false, desc: 'Fast verified calculator (Keys 0-9 / Mouse)' },
   ];
 
   // Everyday human-facing OS apps (Linux-style minimal core; games & extras are installed via Packages / AI)
@@ -101,7 +102,7 @@
   let aiCallInFlight = false;
   let aiActiveTab = 'chat'; // 'chat' | 'packages' | 'engines'
   let chatHistory = []; // { role: 'user'|'assistant', text: string, ts: number, action?: { label, appId } }
-  let installedPkgIds = new Set(['music']); // Minimal base: Music ready; users install Breakout/Synth/Calc or AI apps on demand
+  let installedPkgIds = new Set(['music', 'starfighter']); // Minimal base + Music & HD 3D Starfighter showcase; users install more via Packages / AI
   let recentlyInstalledId = '';
   let lastHwProbe = null;
 
@@ -726,6 +727,7 @@
     const cv = $('desk-cv-' + slotIdx);
     if (cv) {
       if (cv.width !== s.w || cv.height !== s.h) { cv.width = s.w; cv.height = s.h; }
+      cv.classList.toggle('hd-canvas', s.abiVer >= 3);
       s.ctx = cv.getContext('2d');
       s.img = s.ctx.createImageData(s.w, s.h);
     }
@@ -751,14 +753,18 @@
       const inst = new WebAssembly.Instance(adm.module);
       const x = inst.exports;
       const isV2 = !!x['region.Audio'];
-      const w = isV2 ? 256 : 128, h = isV2 ? 256 : 128;
+      const fbb = Number(x['region.Fb.bytes'] && x['region.Fb.bytes'].value) || 0;
+      const isV3 = isV2 && fbb === 640 * 360 * 4;
+      const abiVer = isV3 ? 3 : (isV2 ? 2 : 1);
+      const w = isV3 ? 640 : (isV2 ? 256 : 128);
+      const h = isV3 ? 360 : (isV2 ? 256 : 128);
       const fbPtr = Number(x['region.Fb'].value), stPtr = Number(x['region.State'].value);
       const auPtr = isV2 ? Number(x['region.Audio'].value) : 0;
       const stU8 = new Uint8Array(x.memory.buffer, stPtr, 65536);
       if (prevState && prevState.length === 65536) stU8.set(prevState);
 
       slot.mod = adm.module; slot.inst = inst; slot.fn = x.jot_entry;
-      slot.abiVer = isV2 ? 2 : 1; slot.w = w; slot.h = h;
+      slot.abiVer = abiVer; slot.w = w; slot.h = h;
       slot.fbPtr = fbPtr; slot.stPtr = stPtr; slot.auPtr = auPtr;
       slot.fbU8 = new Uint8Array(x.memory.buffer, fbPtr, w * h * 4);
       slot.stU8 = stU8;
@@ -2092,6 +2098,7 @@
         '</div>';
       win.bodyEl.querySelector('#dev-scan').onclick = () => refreshDevices();
     }
+    if (lastHwProbe) renderDevicesWindow();
     refreshDevices();
     return win;
   }
@@ -2100,12 +2107,14 @@
     const grid = $('dev-grid');
     if (!grid || !lastHwProbe) return;
     const h = lastHwProbe;
+    const padLive = sys() ? sys().pollGamepads() : { connected: false, pads: [] };
+    const sinkCount = (h.audio.outputs && h.audio.outputs.length) || 1;
     const cards = [
       ['CPU & Compute', h.cpu.cores + ' logical cores · ' + (h.cpu.memoryGB ? h.cpu.memoryGB + ' GB RAM' : 'RAM hidden'), 'Platform: ' + h.cpu.platform + ' · Wasm SIMD: ' + (h.cpu.wasmSimd ? 'Supported' : 'No')],
       ['Graphics / GPU', h.display.gpu.api + ' · ' + h.display.gpu.vendor, h.display.gpu.renderer],
-      ['Display', h.display.viewport + ' viewport (screen ' + h.display.screen + ')', 'DPR ' + h.display.dpr + 'x · Live ' + h.display.fps + ' FPS'],
-      ['Audio Engine', h.audio.sampleRate + ' Hz WebAudio GainNode', 'Master Volume: ' + h.audio.volume + '% · ' + (h.audio.muted ? 'Muted' : 'Active (' + h.audio.ctxState + ')')],
-      ['Input & HID', 'Keyboard · Pointer' + (h.input.touch ? ' · Touch' : ''), 'Gamepads connected: ' + (h.input.gamepads.length ? h.input.gamepads.join(', ') : 'None (plug in to detect)')],
+      ['Display & HD ABI', h.display.viewport + ' viewport (screen ' + h.display.screen + ')', 'DPR ' + h.display.dpr + 'x · Live ' + h.display.fps + ' FPS · ABI v3 640×360 HD ready'],
+      ['Audio Output (Speakers / Earphones)', h.audio.sampleRate + ' Hz WebAudio · ' + sinkCount + ' output device(s)', 'Volume: ' + h.audio.volume + '% · ' + (h.audio.muted ? 'Muted' : 'Active') + ' · Switchable: ' + (h.audio.sinkSupported ? 'Yes (in 🔊 Volume)' : 'Browser default')],
+      ['Gamepad & HID Input', padLive.connected ? '🎮 ' + padLive.pads[0].id : 'Keyboard · Pointer' + (h.input.touch ? ' · Touch' : ''), padLive.connected ? ('Stick (' + padLive.pads[0].ax + ', ' + padLive.pads[0].ay + ') · Buttons: ' + (padLive.pads[0].pressed.join(', ') || 'idle')) : 'Plug in Xbox / PlayStation / Switch / USB pad & press any button'],
       ['Local PC Bridge', h.localLink.bridgeConnected ? 'ONLINE (' + h.localLink.bridgePingMs + ' ms loopback)' : 'Offline (start run_os_demo.ps1)', 'Host: ' + h.localLink.hostOrigin + ' · AIs: ' + (h.localLink.bridgeModels.join(', ') || 'none')],
       ['Local Storage & Sync', 'Storage: ' + h.localLink.storage.usageMB + ' / ' + h.localLink.storage.quotaMB + ' MB', 'Drag-Drop: Yes · Clipboard API: ' + (h.localLink.clipboardApi ? 'Ready' : 'No') + ' · FS Access: ' + (h.localLink.fileSystemAccess ? 'Yes' : 'Fallback')],
     ];
@@ -2195,6 +2204,12 @@
     if ($('vol-pct')) $('vol-pct').textContent = a.muted ? 'Muted' : a.volume + '%';
     if ($('vol-mute-btn')) $('vol-mute-btn').textContent = a.muted ? 'Unmute' : 'Mute';
     if ($('vol-vu-fill')) $('vol-vu-fill').style.width = a.peak + '%';
+    const sinkSel = $('vol-sink');
+    if (sinkSel && Array.isArray(a.outputs) && a.outputs.length && sinkSel.options.length !== a.outputs.length) {
+      sinkSel.replaceChildren(...a.outputs.map(o => Object.assign(document.createElement('option'), { value: o.deviceId, textContent: o.label })));
+      sinkSel.value = a.sinkId || '';
+      sinkSel.disabled = !a.sinkSupported;
+    }
   }
 
   function renderStatusBarPills() {
@@ -2431,6 +2446,9 @@
     let execPacked = 0n, ipcHint = 0n;
     const audioBuffers = [];
     const audioMuted = !sys() || sys().getAudioState().muted;
+    const padState = sys() ? sys().pollGamepads() : { connected: false, keysMask: 0n, stickX: 128, stickY: 128 };
+    const padPill = $('os-bar-pad');
+    if (padPill) padPill.hidden = !padState.connected;
 
     for (let i = 0; i < 4; i++) {
       const s = slots[i];
@@ -2439,14 +2457,16 @@
       const win = windows.get('wasm-' + i);
       if (win && win.minimized && !s.bgAudio) continue;
       const isFocusedWasm = win && focusedWinId === win.id && !win.minimized;
-      const keys = isFocusedWasm ? keysMask : 0n;
+      const keys = isFocusedWasm ? (keysMask | padState.keysMask) : 0n;
+      const pA = isFocusedWasm && padState.connected ? BigInt(padState.stickX) : s.paramA;
+      const pB = isFocusedWasm && padState.connected ? BigInt(padState.stickY) : s.paramB;
       const t0 = performance.now();
       let ret = 0n;
       try {
         s.tick += 1n;
-        if (s.abiVer === 2) {
-          const ptr = (BigInt(s.mouse.down ? 1 : 0) << 32n) | (BigInt(s.mouse.y & 255) << 16n) | BigInt(s.mouse.x & 255);
-          ret = BigInt.asUintN(64, s.fn(s.fbPtr, s.stPtr, s.auPtr, s.tick, ptr, keys, s.paramA, s.paramB));
+        if (s.abiVer >= 2) {
+          const ptr = (BigInt(s.mouse.down ? 1 : 0) << 32n) | (BigInt(s.mouse.y & 1023) << 16n) | BigInt(s.mouse.x & 1023);
+          ret = BigInt.asUintN(64, s.fn(s.fbPtr, s.stPtr, s.auPtr, s.tick, ptr, keys, pA, pB));
           if (!audioMuted && s.auI32 && (isFocusedWasm || s.bgAudio)) audioBuffers.push(s.auI32);
         } else {
           ret = BigInt.asUintN(64, s.fn(s.tick, BigInt(s.mouse.x & 127), BigInt(s.mouse.y & 127), BigInt(s.mouse.down ? 1 : 0), s.paramA, s.paramB, s.stPtr, s.fbPtr));
@@ -2582,16 +2602,32 @@
 
     if ($('os-bar-spot')) $('os-bar-spot').onclick = () => toggleSpotlight(true);
     if ($('os-bar-sound')) {
-      $('os-bar-sound').onclick = e => {
+      $('os-bar-sound').onclick = async e => {
         e.stopPropagation();
         const vp = $('os-vol-pop');
         if (vp) vp.hidden = !vp.hidden;
+        if (sys() && sys().listAudioOutputs) await sys().listAudioOutputs();
         renderVolumeUi();
       };
     }
     if ($('os-vol-pop')) $('os-vol-pop').onclick = e => e.stopPropagation();
     if ($('vol-range')) $('vol-range').oninput = e => { if (sys()) { sys().setVolume(e.target.value); renderVolumeUi(); } };
     if ($('vol-mute-btn')) $('vol-mute-btn').onclick = () => { if (sys()) { sys().setMuted(!sys().getAudioState().muted); renderVolumeUi(); } };
+    if ($('vol-sink')) {
+      $('vol-sink').onchange = async e => {
+        if (!sys()) return;
+        const r = await sys().setAudioOutput(e.target.value);
+        notify(r.ok ? '🎧 Audio output switched' : ('Audio output: ' + r.reason), r.ok ? 'ok' : '');
+        renderDevicesWindow();
+      };
+    }
+    if ($('os-bar-pad')) $('os-bar-pad').onclick = () => openApp('devices');
+    if (sys() && sys().onGamepadChange) {
+      sys().onGamepadChange(({ connected, id }) => {
+        notify(connected ? ('🎮 Gamepad connected: ' + id.slice(0, 40)) : '🎮 Gamepad disconnected', connected ? 'ok' : '');
+        renderDevicesWindow();
+      });
+    }
 
     if ($('os-bar-sys1')) $('os-bar-sys1').onclick = () => openApp('monitor');
     if ($('os-bar-dev')) $('os-bar-dev').onclick = () => openApp('devices');

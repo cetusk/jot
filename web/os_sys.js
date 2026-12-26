@@ -10,6 +10,8 @@
   let audioMuted = true;     // Starts muted until user enables audio (browser autoplay policy)
   let masterVolume = 0.75;   // 0.0 .. 1.0
   let lastAudioPeak = 0;     // 0 .. 100
+  let activeSinkId = '';     // '' = system default speakers/headphones
+  let audioOutputs = [];     // { deviceId, label }
 
   function ensureAudio() {
     if (audioMuted) return null;
@@ -21,9 +23,43 @@
       masterGain.gain.value = masterVolume;
       masterGain.connect(audioCtx.destination);
       audioNextTime = 0;
+      if (activeSinkId && typeof audioCtx.setSinkId === 'function') {
+        audioCtx.setSinkId(activeSinkId).catch(() => {});
+      }
     }
     if (audioCtx.state === 'suspended') audioCtx.resume().catch(() => {});
     return audioCtx;
+  }
+
+  async function listAudioOutputs() {
+    const out = [{ deviceId: '', label: 'System Default Output' }];
+    try {
+      if (navigator.mediaDevices && navigator.mediaDevices.enumerateDevices) {
+        const devs = await navigator.mediaDevices.enumerateDevices();
+        let idx = 1;
+        for (const d of devs) {
+          if (d.kind === 'audiooutput' && d.deviceId && d.deviceId !== 'default') {
+            out.push({ deviceId: d.deviceId, label: d.label || ('Audio Output #' + idx++) });
+          }
+        }
+      }
+    } catch { /* ignore */ }
+    audioOutputs = out;
+    return out;
+  }
+
+  async function setAudioOutput(deviceId) {
+    activeSinkId = String(deviceId || '');
+    const ctx = ensureAudio() || audioCtx;
+    if (ctx && typeof ctx.setSinkId === 'function') {
+      try {
+        await ctx.setSinkId(activeSinkId);
+        return { ok: true, sinkId: activeSinkId };
+      } catch (e) {
+        return { ok: false, reason: e.message };
+      }
+    }
+    return { ok: false, reason: 'setSinkId unsupported by this browser' };
   }
 
   function setVolume(pct) {
@@ -78,7 +114,69 @@
       peak: lastAudioPeak,
       sampleRate: audioCtx ? audioCtx.sampleRate : 44100,
       ctxState: audioCtx ? audioCtx.state : 'standby',
+      sinkId: activeSinkId,
+      sinkSupported: typeof AudioContext !== 'undefined' && typeof AudioContext.prototype.setSinkId === 'function',
+      outputs: audioOutputs,
     };
+  }
+
+  // ---- Real-Time Hardware Gamepad HID Service (Xbox / PlayStation / Switch / USB) ------------------------------
+  let padListeners = [];
+  function pollGamepads() {
+    let keysMask = 0n, stickX = 128, stickY = 128;
+    const pads = [];
+    try {
+      if (navigator.getGamepads) {
+        const list = navigator.getGamepads() || [];
+        for (const g of list) {
+          if (!g || !g.connected) continue;
+          const ax = (g.axes && g.axes[0]) || 0;
+          const ay = (g.axes && g.axes[1]) || 0;
+          const btn = i => !!(g.buttons && g.buttons[i] && (g.buttons[i].pressed || g.buttons[i].value > 0.35));
+          const left  = btn(14) || ax < -0.28;
+          const right = btn(15) || ax > 0.28;
+          const up    = btn(12) || ay < -0.28;
+          const down  = btn(13) || ay > 0.28;
+          const fire  = btn(0) || btn(5) || btn(7);  // A / R1 / R2 -> Space (bit 4)
+          const start = btn(9);                      // Start -> Enter (bit 5)
+          const boost = btn(1) || btn(4) || btn(6);  // B / L1 / L2 -> Z (bit 6)
+          const spec  = btn(2) || btn(3);            // X / Y -> X (bit 7)
+          if (left)  keysMask |= (1n << 0n);
+          if (right) keysMask |= (1n << 1n);
+          if (up)    keysMask |= (1n << 2n);
+          if (down)  keysMask |= (1n << 3n);
+          if (fire)  keysMask |= (1n << 4n);
+          if (start) keysMask |= (1n << 5n);
+          if (boost) keysMask |= (1n << 6n);
+          if (spec)  keysMask |= (1n << 7n);
+          keysMask |= (1n << 20n); // bit 20: hardware gamepad active!
+          if (!pads.length) {
+            stickX = Math.max(0, Math.min(255, Math.round((ax + 1) * 127.5)));
+            stickY = Math.max(0, Math.min(255, Math.round((ay + 1) * 127.5)));
+          }
+          const pressedNames = [];
+          if (left) pressedNames.push('L'); if (right) pressedNames.push('R');
+          if (up) pressedNames.push('U'); if (down) pressedNames.push('D');
+          if (fire) pressedNames.push('A/Fire'); if (boost) pressedNames.push('B/Boost');
+          if (spec) pressedNames.push('X/Y'); if (start) pressedNames.push('Start');
+          pads.push({ id: g.id, index: g.index, ax: Number(ax.toFixed(2)), ay: Number(ay.toFixed(2)), pressed: pressedNames });
+        }
+      }
+    } catch { /* ignore */ }
+    return { connected: pads.length > 0, count: pads.length, pads, keysMask, stickX, stickY };
+  }
+
+  function onGamepadChange(cb) {
+    if (typeof cb === 'function') padListeners.push(cb);
+  }
+
+  if (typeof window !== 'undefined') {
+    const emitPad = (ev, connected) => {
+      const id = ev && ev.gamepad ? ev.gamepad.id : 'Gamepad';
+      for (const fn of padListeners) { try { fn({ connected, id }); } catch {} }
+    };
+    window.addEventListener('gamepadconnected', ev => emitPad(ev, true));
+    window.addEventListener('gamepaddisconnected', ev => emitPad(ev, false));
   }
 
   // ---- Hardware & Browser Interface Recognition ----------------------------------------------------------------
@@ -132,6 +230,7 @@
       }
     } catch { /* offline */ }
 
+    await listAudioOutputs();
     const audio = getAudioState();
     const wasmSimd = typeof WebAssembly === 'object' && WebAssembly.validate(new Uint8Array([
       0,97,115,109,1,0,0,0,1,5,1,96,0,1,123,3,2,1,0,10,10,1,8,0,65,0,253,15,253,98,11
@@ -319,6 +418,10 @@
     setMuted,
     playMixedPcm,
     getAudioState,
+    listAudioOutputs,
+    setAudioOutput,
+    pollGamepads,
+    onGamepadChange,
     probeInterfaces,
     scanAvailableAis,
     downloadLocalFile,

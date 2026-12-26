@@ -157,6 +157,7 @@ function build(source) {
 }
 
 const APP2_FB_BYTES = 256 * 256 * 4;
+const APP3_FB_BYTES = 640 * 360 * 4;
 const APP2_AUDIO_BYTES = 1024 * 4;
 
 function detectAppAbi(x) {
@@ -165,6 +166,9 @@ function detectAppAbi(x) {
   const sb = Number(x['region.State.bytes'] && x['region.State.bytes'].value);
   const fbb = Number(x['region.Fb.bytes'] && x['region.Fb.bytes'].value);
   const aub = Number(x['region.Audio.bytes'] && x['region.Audio.bytes'].value);
+  if (st && fb && au && sb === APP_EXTENT && fbb === APP3_FB_BYTES && aub === APP2_AUDIO_BYTES) {
+    return { ver: 3, w: 640, h: 360, fbBytes: APP3_FB_BYTES, stBytes: APP_EXTENT, audioBytes: APP2_AUDIO_BYTES };
+  }
   if (st && fb && au && sb === APP_EXTENT && fbb === APP2_FB_BYTES && aub === APP2_AUDIO_BYTES) {
     return { ver: 2, w: 256, h: 256, fbBytes: APP2_FB_BYTES, stBytes: APP_EXTENT, audioBytes: APP2_AUDIO_BYTES };
   }
@@ -174,21 +178,22 @@ function detectAppAbi(x) {
   return null;
 }
 
-// Stage 4: the sealed app ABI (v1 128x128 or v2 256x256 + Keyboard + Audio) and a trial of three frames.
+// Stage 4: the sealed app ABI (v1 128x128, v2 256x256, or v3 640x360 HD + Keyboard/Gamepad + Audio) and a trial of three frames.
 function trial(module) {
   if (WebAssembly.Module.imports(module).length !== 0) return 'the module has imports';
   const x = new WebAssembly.Instance(module).exports;
   const abi = detectAppAbi(x);
   if (!abi) {
-    return 'the unit does not export sealed app ABI v1 (6 u64, State, Fb 128x128) or v2 (Fb 256x256, State, Audio, 5 u64)';
+    return 'the unit does not export sealed app ABI v1 (128x128), v2 (256x256), or v3 (640x360 HD)';
   }
   const st = x['region.State'].value, fb = x['region.Fb'].value;
   try {
-    if (abi.ver === 2) {
+    if (abi.ver >= 2) {
       const au = x['region.Audio'].value;
+      const cx = BigInt(abi.w >> 1), cy = BigInt(abi.h >> 1);
       for (let t = 1n; t <= 3n; t++) {
-        const ptr = ((t & 1n) << 32n) | (128n << 16n) | 128n;
-        x.jot_entry(fb, st, au, t, ptr, t & 1n, 500n, 500n);
+        const ptr = ((t & 1n) << 32n) | (cy << 16n) | cx;
+        x.jot_entry(fb, st, au, t, ptr, t & 1n, 128n, 128n);
       }
     } else {
       for (let t = 0n; t < 3n; t++) x.jot_entry(t, 64n, 64n, t & 1n, 96n, 128n, st, fb);
@@ -274,13 +279,15 @@ function symmetryOf(fb) {
   return total / 3;
 }
 
-function downsample256to128(fb256) {
+function downsampleTo128(fb, w, h) {
   const out = new Uint8Array(APP_EXTENT);
   for (let y = 0; y < 128; y++) {
+    const sy = Math.floor(y * h / 128);
     for (let x = 0; x < 128; x++) {
-      const si = 4 * ((y * 2) * 256 + (x * 2));
+      const sx = Math.floor(x * w / 128);
+      const si = 4 * (sy * w + sx);
       const di = 4 * (y * 128 + x);
-      out[di] = fb256[si]; out[di + 1] = fb256[si + 1]; out[di + 2] = fb256[si + 2]; out[di + 3] = fb256[si + 3];
+      out[di] = fb[si]; out[di + 1] = fb[si + 1]; out[di + 2] = fb[si + 2]; out[di + 3] = fb[si + 3];
     }
   }
   return out;
@@ -292,15 +299,17 @@ function probeApp(module, cert) {
     const x = new WebAssembly.Instance(module).exports;
     const abi = detectAppAbi(x);
     const st = x['region.State'].value, fb = x['region.Fb'].value;
-    if (abi.ver === 2) {
+    if (abi.ver >= 2) {
       const au = x['region.Audio'].value;
       return {
         abi,
         frame: (t, mx, my, buttons, keys = 0n) => {
-          const ptr = ((buttons & 1n) << 32n) | (((my * 2n) & 255n) << 16n) | ((mx * 2n) & 255n);
-          return x.jot_entry(fb, st, au, t + 1n, ptr, keys, 500n, 500n);
+          const sx = BigInt(Math.floor(Number(mx) * abi.w / 128) & 1023);
+          const sy = BigInt(Math.floor(Number(my) * abi.h / 128) & 1023);
+          const ptr = ((buttons & 1n) << 32n) | (sy << 16n) | sx;
+          return x.jot_entry(fb, st, au, t + 1n, ptr, keys, 128n, 128n);
         },
-        shot: () => downsample256to128(new Uint8Array(x.memory.buffer, fb, APP2_FB_BYTES)),
+        shot: () => downsampleTo128(new Uint8Array(x.memory.buffer, fb, abi.fbBytes), abi.w, abi.h),
         audioPeak: () => {
           const a = new Int32Array(x.memory.buffer, au, 735);
           let pk = 0;

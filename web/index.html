@@ -239,9 +239,9 @@
         <h2>Macro Governor <span class="dim">Resource Partitioning &amp; UCB1 Meta-Policy</span></h2>
         <h3>Dynamic Global WCET Partition (sched · ipc · compute)</h3>
         <div class="part-bar">
-          <span id="opt-bar-s0" class="part-seg s0" style="width:15%"></span>
-          <span id="opt-bar-s1" class="part-seg s1" style="width:28%"></span>
-          <span id="opt-bar-s2" class="part-seg s2" style="width:57%"></span>
+          <span id="opt-bar-s0" class="part-seg s0"></span>
+          <span id="opt-bar-s1" class="part-seg s1"></span>
+          <span id="opt-bar-s2" class="part-seg s2"></span>
         </div>
         <p id="opt-bar-legend" class="meta-line dim">Awaiting first tick…</p>
         <h3>Real Latency vs Baseline &amp; Deadline</h3>
@@ -319,12 +319,17 @@
       <div id="os-task-chips" class="task-chips"></div>
     </div>
     <div class="strip-right">
+      <button id="os-bar-pad" type="button" class="strip-pill active-pill" title="Connected Gamepad Controller" hidden>🎮 Pad</button>
       <div class="vol-wrap">
-        <button id="os-bar-sound" type="button" class="strip-pill" title="Master volume & mute">🔇 Muted</button>
+        <button id="os-bar-sound" type="button" class="strip-pill" title="Master volume, mute & audio output device">🔇 Muted</button>
         <div id="os-vol-pop" class="vol-pop" hidden>
           <div class="vol-head"><b>Master Volume</b><span id="vol-pct">75%</span></div>
           <input id="vol-range" type="range" min="0" max="100" value="75">
           <div class="vol-vu"><i id="vol-vu-fill"></i></div>
+          <div class="vol-sink-row">
+            <span class="dim xs-note">Output (Speakers / Earphones)</span>
+            <select id="vol-sink" class="os-sel"></select>
+          </div>
           <div class="vol-foot">
             <button id="vol-mute-btn" type="button" class="xs">Unmute</button>
             <span class="dim xs-note">44.1 kHz</span>
