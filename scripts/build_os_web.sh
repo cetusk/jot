@@ -56,10 +56,11 @@ module() {  # module <unit.jots> <capability mask> [option]
     step "VERIFIED " "${JOTC}" --verify-wasm "${file}" --caps "${@:2}"
     echo "[web]   ${name} $(stat -c %s "${file}") B $(sha256sum "${file}" | cut -d' ' -f1) JOT-WASM-CERT/1 VERIFIED"
 }
-# Capabilities: 23 is stdio, fs_read, fs_write and args; 16384 is irq, the 60 Hz timer of the kernel.
+# Capabilities: 23 is stdio, fs_read, fs_write and args; 16384 is irq, the 60 Hz timer of the kernel; 0 is pure zero-cap.
 module tools/jotc_wasm.jots 23
 module tools/jotverify.jots 23
 module os/jot_os_browser.jots 16384 --zero-alloc
+module os/jot_os_opt.jots 0 --zero-alloc
 mkdir -p "${TMP}/lib"
 LIBS=(bytes crypto ecs math prng sort)  # sorted by path
 rows=""
@@ -72,4 +73,4 @@ echo "[web]   lib/manifest.json ${#LIBS[@]} library modules $(sha256sum "${TMP}/
 mkdir -p "${OUT}/lib"
 cp -f "${TMP}"/*.wasm web/* "${OUT}/"
 cp -f "${TMP}"/lib/* "${OUT}/lib/"
-echo "[web] OK: 3 modules and $(find web -maxdepth 1 -type f | wc -l) static files, ${#LIBS[@]} library modules -> ${OUT}"
+echo "[web] OK: 4 modules and $(find web -maxdepth 1 -type f | wc -l) static files, ${#LIBS[@]} library modules -> ${OUT}"

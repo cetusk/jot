@@ -1,0 +1,180 @@
+@const bytes OB_LOG_STR = utf8("[boot] jot-os-opt ready digest=[macro] regime= strat= focus= budgets= / / [author] sub= alg= fault= bytes=[swap] sub= alg= us= wcet= speedup=x[reject] sub= alg= gate= kept=[recall] sub= regime= -> alg= (archive hit)[escalate] System 2 needed: sub= plateau= deadline=us total=us[policy] strat= wcet_cap= deadline=[tamper] flipped code byte ")
+@fn ob_put(Mem:region_mut<u8,262144>, Opt:region_mut<u64,16384>, slot:u64, lim:u64, ch:u64) -> u64 {
+  proof.stack_bound(128)
+  %si:u64 = bit.and(slot, 16383)
+  %pos:u64 = load.scalar<u64>(Opt, %si)
+  %ok:bool = cmp.lt(%pos, lim)
+  wave.if (%ok) {
+    %mi:u64 = bit.and(%pos, 262143)
+    %b:u8 = cast.trunc<u8>(ch)
+    store.scalar(Mem, %mi, %b)
+    %np:u64 = iadd(%pos, 1)
+    store.scalar(Opt, %si, %np)
+  }
+  wave.return(%pos)
+}
+@fn ob_dec(Mem:region_mut<u8,262144>, Opt:region_mut<u64,16384>, slot:u64, lim:u64, val:u64) -> u64 {
+  proof.stack_bound(384)
+  %buf:local_mut<u64,24> = local.buf<u64,24>()
+  %is0:bool = cmp.eq(val, 0)
+  wave.if (%is0) {
+    %w0:u64 = call.direct(ob_put, Mem, Opt, slot, lim, 48)
+  }
+  wave.else {
+    %z:u64 = const.u64(0)
+    wave.while iter(%v = val, %n = %z) -> (%vE, %nE) {
+      proof.terminates(max_steps = 20)
+      %go:bool = cmp.ne(%v, 0)
+      wave.cond(%go)
+      %q:u64 = udiv.checked(%v, 10, 0)
+      %r:u64 = urem.checked(%v, 10, 0)
+      %d:u64 = iadd(%r, 48)
+      %okn:bool = cmp.lt(%n, 24)
+      wave.if (%okn) {
+        proof.bounds(%n < 24)
+        store.scalar(%buf, %n, %d)
+      }
+      %n1:u64 = iadd(%n, 1)
+      wave.yield(%q, %n1)
+    }
+    wave.while iter(%k = %nE) -> (%kE) {
+      proof.terminates(max_steps = 20)
+      %go2:bool = cmp.gt(%k, 0)
+      wave.cond(%go2)
+      %km1:u64 = isub(%k, 1)
+      %okk:bool = cmp.lt(%km1, 24)
+      wave.if (%okk) {
+        proof.bounds(%km1 < 24)
+        %ch:u64 = load.scalar<u64>(%buf, %km1)
+        %w1:u64 = call.direct(ob_put, Mem, Opt, slot, lim, %ch)
+      }
+      wave.yield(%km1)
+    }
+  }
+  %z2:u64 = const.u64(0)
+  wave.return(%z2)
+}
+@fn ob_hex(Mem:region_mut<u8,262144>, Opt:region_mut<u64,16384>, slot:u64, lim:u64, val:u64) -> u64 {
+  proof.stack_bound(256)
+  wave.for %k = 0 to 16 step 1 unroll(1) {
+    proof.terminates(steps = 16)
+    proof.affine_bounds(%k < 16)
+    %sh0:u64 = bit.shl(%k, 2)
+    %sh:u64 = isub(60, %sh0)
+    %nib0:u64 = bit.shr(val, %sh)
+    %nib:u64 = bit.and(%nib0, 15)
+    %gt9:bool = cmp.gt(%nib, 9)
+    %c1:u64 = iadd(%nib, 87)
+    %c2:u64 = iadd(%nib, 48)
+    %ch:u64 = select.scalar(%gt9, %c1, %c2)
+    %w:u64 = call.direct(ob_put, Mem, Opt, slot, lim, %ch)
+  }
+  %z:u64 = const.u64(0)
+  wave.return(%z)
+}
+@fn oe_str(Mem:region_mut<u8,262144>, Opt:region_mut<u64,16384>, off:u64, n:u64) -> u64 {
+  proof.stack_bound(256)
+  %tot:u64 = const.len(OB_LOG_STR)
+  %lim:u64 = load.scalar<u64>(Opt, 32)
+  %z:u64 = const.u64(0)
+  wave.while iter(%i = %z) -> (%iE) {
+    proof.terminates(max_steps = 128)
+    %idx:u64 = iadd(off, %i)
+    %c0:bool = cmp.lt(%i, n)
+    %c1:bool = cmp.lt(%idx, %tot)
+    %go:bool = bit.and(%c0, %c1)
+    wave.cond(%go)
+    proof.bounds(%idx < %tot)
+    %b:u8 = const.load<u8>(OB_LOG_STR, %idx)
+    %ch:u64 = cast.zext<u64>(%b)
+    %w:u64 = call.direct(ob_put, Mem, Opt, 31, %lim, %ch)
+    %ni:u64 = iadd(%i, 1)
+    wave.yield(%ni)
+  }
+  wave.return(%iE)
+}
+@fn ol_open(Mem:region_mut<u8,262144>, Opt:region_mut<u64,16384>) -> u64 {
+  proof.stack_bound(128)
+  %ln:u64 = load.scalar<u64>(Opt, 29)
+  %row:u64 = bit.and(%ln, 127)
+  %off:u64 = bit.shl(%row, 7)
+  %base:u64 = iadd(65536, %off)
+  %z8:u8 = const.u8(0)
+  wave.for %k = 0 to 128 step 1 unroll(1) {
+    proof.terminates(steps = 128)
+    proof.affine_bounds(%k < 128)
+    %mi0:u64 = iadd(%base, %k)
+    %mi:u64 = bit.and(%mi0, 262143)
+    store.scalar(Mem, %mi, %z8)
+  }
+  store.scalar(Opt, 31, %base)
+  %lim:u64 = iadd(%base, 127)
+  store.scalar(Opt, 32, %lim)
+  wave.return(%base)
+}
+@fn ol_close(Opt:region_mut<u64,16384>) -> u64 {
+  proof.stack_bound(64)
+  %ln:u64 = load.scalar<u64>(Opt, 29)
+  %ln1:u64 = iadd(%ln, 1)
+  store.scalar(Opt, 29, %ln1)
+  wave.return(%ln1)
+}
+@fn ol_n(Mem:region_mut<u8,262144>, Opt:region_mut<u64,16384>, val:u64) -> u64 {
+  proof.stack_bound(448)
+  %lim:u64 = load.scalar<u64>(Opt, 32)
+  %r:u64 = call.direct(ob_dec, Mem, Opt, 31, %lim, val)
+  wave.return(%r)
+}
+@fn ol_hex(Mem:region_mut<u8,262144>, Opt:region_mut<u64,16384>, val:u64) -> u64 {
+  proof.stack_bound(320)
+  %lim:u64 = load.scalar<u64>(Opt, 32)
+  %r:u64 = call.direct(ob_hex, Mem, Opt, 31, %lim, val)
+  wave.return(%r)
+}
+@fn ol_ch(Mem:region_mut<u8,262144>, Opt:region_mut<u64,16384>, ch:u64) -> u64 {
+  proof.stack_bound(192)
+  %lim:u64 = load.scalar<u64>(Opt, 32)
+  %r:u64 = call.direct(ob_put, Mem, Opt, 31, %lim, ch)
+  wave.return(%r)
+}
+@fn ob_mix(h:u64, v:u64) -> u64 {
+  proof.stack_bound(64)
+  %x:u64 = bit.xor(h, v)
+  %p:u64 = const.u64(1099511628211)
+  %m:u64 = imul(%x, %p)
+  %s:u64 = bit.shr(%m, 29)
+  %r:u64 = bit.xor(%m, %s)
+  wave.return(%r)
+}
+@fn ob_isqrt(v:u64) -> u64 {
+  proof.stack_bound(128)
+  %z:u64 = const.u64(0)
+  wave.for %k = 0 to 16 step 1 unroll(1) iter(%r = %z) -> (%rE) {
+    proof.terminates(steps = 16)
+    proof.affine_bounds(%k < 16)
+    %bit:u64 = bit.shr(32768, %k)
+    %t:u64 = bit.or(%r, %bit)
+    %sq:u64 = imul(%t, %t)
+    %le:bool = cmp.le(%sq, v)
+    %nr:u64 = select.scalar(%le, %t, %r)
+    wave.yield(%nr)
+  }
+  wave.return(%rE)
+}
+@fn ob_read_u64(Mem:region<u8,262144>, byte_off:u64) -> u64 {
+  proof.stack_bound(128)
+  %z:u64 = const.u64(0)
+  wave.for %k = 0 to 8 step 1 unroll(1) iter(%acc = %z) -> (%accE) {
+    proof.terminates(steps = 8)
+    proof.affine_bounds(%k < 8)
+    %p0:u64 = iadd(byte_off, %k)
+    %p:u64 = bit.and(%p0, 262143)
+    %b:u8 = load.scalar<u8>(Mem, %p)
+    %bu:u64 = cast.zext<u64>(%b)
+    %sh:u64 = bit.shl(%k, 3)
+    %term:u64 = bit.shl(%bu, %sh)
+    %na:u64 = bit.or(%acc, %term)
+    wave.yield(%na)
+  }
+  wave.return(%accE)
+}

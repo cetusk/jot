@@ -125,14 +125,15 @@ async function boot(base) {
     if (!c.ok) throw new Error(name + ' refused by JOT-WASM-CERT/1: ' + c.reason);
   };
   admit('jotc_wasm.wasm', root.bytes, { caps: ALL_TOOL_CAPS });
-  const [pv, os] = await Promise.all(['jotverify.wasm', 'jot_os_browser.wasm'].map(
+  const [pv, os, opt] = await Promise.all(['jotverify.wasm', 'jot_os_browser.wasm', 'jot_os_opt.wasm'].map(
     async f => new Uint8Array(await (await fetchBytes(base + f)).arrayBuffer())));
   admit('jotverify.wasm', pv, { caps: ALL_TOOL_CAPS });
   admit('jot_os_browser.wasm', os, { caps: OS_CAPS, zeroAlloc: true });
+  admit('jot_os_opt.wasm', opt, { caps: 0, zeroAlloc: true });
   const stdlib = await loadStdlib(base);
   stdlibFiles = stdlib.files;
   prover = await WebAssembly.compile(pv);
-  return { trust, os: await WebAssembly.compile(os), stdlib: stdlib.manifest.files };
+  return { trust, os: await WebAssembly.compile(os), opt: await WebAssembly.compile(opt), stdlib: stdlib.manifest.files };
 }
 
 // Stage 1 and 2: jotverify.wasm, then jotc_wasm.wasm. The bytes returned here are not trusted yet.
@@ -298,13 +299,299 @@ function admitApp(bytes, wcet) {
   return { cert, abi, telemetry, module: abi.ok ? module : null };
 }
 
+// ---- Phase 4.13: Hierarchical Self-Optimizing OS Core (Equivalence Oracle & Real Micro-Benchmark Probe) --------
+const OPT_REGIMES = [
+  { id: 0, name: 'balanced',      readyPct: 45, starvePct: 8,  ipcSamePct: 25, ipcRejPct: 25, compThr: 500 },
+  { id: 1, name: 'ipc_burst',     readyPct: 30, starvePct: 4,  ipcSamePct: 95, ipcRejPct: 3,  compThr: 500 },
+  { id: 2, name: 'reject_storm',  readyPct: 25, starvePct: 4,  ipcSamePct: 5,  ipcRejPct: 92, compThr: 500 },
+  { id: 3, name: 'sparse_stream', readyPct: 5,  starvePct: 2,  ipcSamePct: 20, ipcRejPct: 20, compThr: 980 },
+  { id: 4, name: 'dense_burst',   readyPct: 35, starvePct: 5,  ipcSamePct: 20, ipcRejPct: 15, compThr: 20  },
+  { id: 5, name: 'sched_storm',   readyPct: 90, starvePct: 35, ipcSamePct: 30, ipcRejPct: 20, compThr: 500 },
+];
+const OPT_SLICE_SCALE = 16; // 16 micro-slices per OS tick -> crisp integer us resolution & 60 FPS headroom
+const optWorkloadCache = new Map();
+
+function optRng(seed) {
+  let x = BigInt(seed) || 1n;
+  return () => {
+    x ^= (x << 13n) & U64_MAX;
+    x ^= x >> 7n;
+    x ^= (x << 17n) & U64_MAX;
+    return x;
+  };
+}
+
+function optMakeWorkload(regimeId) {
+  const rid = Number(regimeId) || 0;
+  if (optWorkloadCache.has(rid)) return optWorkloadCache.get(rid);
+  const cfg = OPT_REGIMES[rid] || OPT_REGIMES[0];
+  const rng = optRng(413001 + rid * 997);
+
+  // Subsystem 0: 1024 tasks x 4 u64 [state, prio, wait_ticks, work_cost]
+  const tasks = new BigUint64Array(4096);
+  let readyCnt = 0, starveCnt = 0;
+  for (let t = 0; t < 1024; t++) {
+    const rdy = Number(rng() % 100n) < cfg.readyPct ? 1n : 0n;
+    const prio = rng() % 16n;
+    const starve = Number(rng() % 100n) < cfg.starvePct;
+    const wait = starve ? (80n + (rng() % 80n)) : (rng() % 75n);
+    const cost = 4n + (rng() % 60n);
+    tasks[t * 4] = rdy;
+    tasks[t * 4 + 1] = prio;
+    tasks[t * 4 + 2] = wait;
+    tasks[t * 4 + 3] = cost;
+    if (rdy === 1n) { readyCnt++; if (wait >= 80n) starveCnt++; }
+  }
+
+  // Subsystem 1: 64 cap slots x 4 arrays + 2048 IPC frames x 4 u64 [src, dst, token, payload]
+  const caps = new BigUint64Array(256);
+  for (let s = 0; s < 64; s++) {
+    caps[s] = BigInt(s + 1);            // epoch
+    caps[64 + s] = 1n;                  // rights: SEND bit
+    caps[128 + s] = BigInt(0x1000 + s); // object id
+    caps[192 + s] = BigInt(s & 3);      // owner
+  }
+  const inbox = new BigUint64Array(8192);
+  let sameCh = 0, badTok = 0;
+  for (let i = 0; i < 2048; i++) {
+    let s = Number(rng() % 64n), src = BigInt(s & 3), tok = (BigInt(s + 1) << 6n) | BigInt(s);
+    const roll = Number(rng() % 100n);
+    if (roll < cfg.ipcRejPct) {
+      tok = (BigInt(s + 99) << 6n) | BigInt(s); // forged/revoked epoch
+      badTok++;
+    } else if (roll < cfg.ipcRejPct + cfg.ipcSamePct) {
+      s = 7; src = 3n; tok = (8n << 6n) | 7n;
+      sameCh++;
+    }
+    inbox[i * 4] = src;
+    inbox[i * 4 + 1] = BigInt((i + 1) & 3);
+    inbox[i * 4 + 2] = tok;
+    inbox[i * 4 + 3] = rng() & 0xFFFFFFFFn;
+  }
+
+  // Subsystem 2: 16384 u32 telemetry stream elements in [0, 1000)
+  const stream = new Uint32Array(16384);
+  let hitCnt = 0;
+  for (let i = 0; i < 16384; i++) {
+    const v = Number(rng() % 1000n);
+    stream[i] = v;
+    if (v >= cfg.compThr) hitCnt++;
+  }
+
+  const wl = {
+    id: rid, name: cfg.name,
+    sched: { N: 1024n, starveCap: 80n, agingShift: 4n, mode: 0n, tasks, readyPct: Math.round(readyCnt * 100 / 1024), starveCnt },
+    ipc: { count: 2048n, flags: 0n, caps, inbox, samePct: Math.round(sameCh * 100 / 2048), rejPct: Math.round(badTok * 100 / 2048) },
+    compute: { N: 16384n, thr: BigInt(cfg.compThr), scale: 37n, bias: 11n, stream, hitPct: Math.round(hitCnt * 100 / 16384) },
+  };
+  wl.oracle = [optOracleSched(wl.sched), optOracleIpc(wl.ipc), optOracleCompute(wl.compute)];
+  optWorkloadCache.set(rid, wl);
+  return wl;
+}
+
+function optOracleSched(w) {
+  const sh = w.agingShift & 7n;
+  let bid = U64_MAX, bkey = 0n, rc = 0n, sc = 0n;
+  for (let t = 0n; t < 1024n; t++) {
+    if (t >= w.N) continue;
+    const base = Number(t) * 4;
+    if (w.tasks[base] !== 1n) continue;
+    const pr = w.tasks[base + 1], wt = w.tasks[base + 2];
+    const sv = wt >= w.starveCap;
+    const key = ((pr << sh) + wt + (sv ? 65536n : 0n) + 1n) & U64_MAX;
+    if (key > bkey) { bkey = key; bid = t; }
+    rc++;
+    if (sv) sc++;
+  }
+  const bscore = bkey > 0n ? bkey - 1n : 0n;
+  return { ret: bid, out: [bid, bscore, rc, sc] };
+}
+
+function optOracleIpc(w) {
+  const FNV0 = 14695981039346656037n, FNVP = 1099511628211n;
+  let dlv = 0n, rej = 0n, chk = FNV0;
+  const out = new BigUint64Array(8192);
+  for (let i = 0n; i < 2048n; i++) {
+    if (i >= w.count) continue;
+    const b = Number(i) * 4;
+    const src = w.inbox[b], dst = w.inbox[b + 1], tok = w.inbox[b + 2], pay = w.inbox[b + 3];
+    const slot = Number(tok & 63n), ep = tok >> 6n;
+    const ok = ep !== 0n && w.caps[slot] === ep && w.caps[192 + slot] === src && (w.caps[64 + slot] & 1n) === 1n;
+    if (ok) {
+      const obj = w.caps[128 + slot];
+      const ob = Number(dlv) * 4;
+      out[ob] = src; out[ob + 1] = dst; out[ob + 2] = obj; out[ob + 3] = pay;
+      chk = ((chk ^ pay ^ obj) * FNVP) & U64_MAX;
+      dlv++;
+    } else {
+      rej++;
+    }
+  }
+  return { ret: dlv, meta: [dlv, rej, chk], out };
+}
+
+function optOracleCompute(w) {
+  const FNV0 = 14695981039346656037n, FNVP = 1099511628211n, M32 = 0xFFFFFFFFn;
+  let cnt = 0n, sum = 0n, xh = FNV0;
+  const out = new Uint32Array(16384);
+  for (let i = 0n; i < 16384n; i++) {
+    if (i >= w.N) continue;
+    const v = BigInt(w.stream[Number(i)]);
+    if (v >= w.thr) {
+      const y = (((v * w.scale + w.bias) ^ (v >> 3n)) & M32);
+      out[Number(cnt)] = Number(y);
+      sum = (sum + y) & U64_MAX;
+      xh = ((xh ^ y) * FNVP) & U64_MAX;
+      cnt++;
+    }
+  }
+  return { ret: cnt, meta: [cnt, sum, xh], out };
+}
+
+function runOptOnce(inst, sub, wl) {
+  const x = inst.exports;
+  if (sub === 0) {
+    const tP = x['region.Tasks'].value, oP = x['region.Out'].value;
+    new BigUint64Array(x.memory.buffer, tP, 4096).set(wl.sched.tasks);
+    const ret = BigInt.asUintN(64, x.jot_entry(wl.sched.N, wl.sched.starveCap, wl.sched.agingShift, wl.sched.mode, tP, oP));
+    const out = new BigUint64Array(x.memory.buffer, oP, 4);
+    return { ret, out: [out[0], out[1], out[2], out[3]] };
+  }
+  if (sub === 1) {
+    const cP = x['region.Caps'].value, iP = x['region.Inbox'].value, oP = x['region.Outbox'].value, mP = x['region.Meta'].value;
+    new BigUint64Array(x.memory.buffer, cP, 256).set(wl.ipc.caps);
+    new BigUint64Array(x.memory.buffer, iP, 8192).set(wl.ipc.inbox);
+    const ret = BigInt.asUintN(64, x.jot_entry(wl.ipc.count, wl.ipc.flags, cP, iP, oP, mP));
+    const meta = new BigUint64Array(x.memory.buffer, mP, 3);
+    const out = new BigUint64Array(x.memory.buffer, oP, Number(ret) * 4).slice();
+    return { ret, meta: [meta[0], meta[1], meta[2]], out };
+  }
+  const iP = x['region.In'].value, oP = x['region.Out'].value, mP = x['region.Meta'].value;
+  new Uint32Array(x.memory.buffer, iP, 16384).set(wl.compute.stream);
+  const ret = BigInt.asUintN(64, x.jot_entry(wl.compute.N, wl.compute.thr, wl.compute.scale, wl.compute.bias, iP, oP, mP));
+  const meta = new BigUint64Array(x.memory.buffer, mP, 3);
+  const out = new Uint32Array(x.memory.buffer, oP, Number(ret)).slice();
+  return { ret, meta: [meta[0], meta[1], meta[2]], out };
+}
+
+function checkOptOracle(module, sub, regimeId) {
+  if (WebAssembly.Module.imports(module).length !== 0) return 'subsystem module has imports';
+  const inst = new WebAssembly.Instance(module);
+  const x = inst.exports;
+  if (typeof x.jot_entry !== 'function' || !x.memory) return 'missing jot_entry or memory';
+  if (sub === 0) {
+    if (!x['region.Tasks'] || !x['region.Out'] || Number(x['region.Tasks.bytes']?.value) !== 32768 || Number(x['region.Out.bytes']?.value) !== 128) {
+      return 'sched ABI mismatch (Tasks:u64[4096], Out:u64[16])';
+    }
+  } else if (sub === 1) {
+    if (!x['region.Caps'] || !x['region.Inbox'] || !x['region.Outbox'] || !x['region.Meta'] ||
+        Number(x['region.Caps.bytes']?.value) !== 2048 || Number(x['region.Inbox.bytes']?.value) !== 65536 ||
+        Number(x['region.Outbox.bytes']?.value) !== 65536 || Number(x['region.Meta.bytes']?.value) !== 128) {
+      return 'ipc ABI mismatch';
+    }
+  } else {
+    if (!x['region.In'] || !x['region.Out'] || !x['region.Meta'] ||
+        Number(x['region.In.bytes']?.value) !== 65536 || Number(x['region.Out.bytes']?.value) !== 65536 ||
+        Number(x['region.Meta.bytes']?.value) !== 128) {
+      return 'compute ABI mismatch';
+    }
+  }
+  const regimesToCheck = [regimeId, (regimeId + 3) % 6];
+  for (const rid of regimesToCheck) {
+    const wl = optMakeWorkload(rid);
+    const ref = wl.oracle[sub];
+    let got;
+    try { got = runOptOnce(inst, sub, wl); } catch (e) { return 'trap in oracle run: ' + e.message; }
+    if (got.ret !== ref.ret) return 'semantic drift: return ' + got.ret + ' != oracle ' + ref.ret;
+    if (sub === 0) {
+      for (let i = 0; i < 4; i++) if (got.out[i] !== ref.out[i]) return 'semantic drift: Out[' + i + '] ' + got.out[i] + ' != ' + ref.out[i];
+    } else if (sub === 1) {
+      for (let i = 0; i < 3; i++) if (got.meta[i] !== ref.meta[i]) return 'semantic drift: Meta[' + i + '] ' + got.meta[i] + ' != ' + ref.meta[i];
+      for (let i = 0; i < Number(ref.ret) * 4; i++) if (got.out[i] !== ref.out[i]) return 'semantic drift: Outbox[' + i + '] mismatch';
+    } else {
+      for (let i = 0; i < 3; i++) if (got.meta[i] !== ref.meta[i]) return 'semantic drift: Meta[' + i + '] ' + got.meta[i] + ' != ' + ref.meta[i];
+      for (let i = 0; i < Number(ref.ret); i++) if (got.out[i] !== ref.out[i]) return 'semantic drift: Out[' + i + '] mismatch';
+    }
+  }
+  return '';
+}
+
+function measureOptModule(module, sub, regimeId) {
+  const wl = optMakeWorkload(regimeId);
+  const inst = new WebAssembly.Instance(module);
+  const x = inst.exports;
+  const warm = sub === 0 ? 120 : (sub === 1 ? 60 : 30);
+  const iters = sub === 0 ? 1200 : (sub === 1 ? 600 : 300);
+  let t0, t1;
+  if (sub === 0) {
+    const tP = x['region.Tasks'].value, oP = x['region.Out'].value;
+    new BigUint64Array(x.memory.buffer, tP, 4096).set(wl.sched.tasks);
+    for (let i = 0; i < warm; i++) x.jot_entry(wl.sched.N, wl.sched.starveCap, wl.sched.agingShift, wl.sched.mode, tP, oP);
+    t0 = performance.now();
+    for (let i = 0; i < iters; i++) x.jot_entry(wl.sched.N, wl.sched.starveCap, wl.sched.agingShift, wl.sched.mode, tP, oP);
+    t1 = performance.now();
+  } else if (sub === 1) {
+    const cP = x['region.Caps'].value, iP = x['region.Inbox'].value, oP = x['region.Outbox'].value, mP = x['region.Meta'].value;
+    new BigUint64Array(x.memory.buffer, cP, 256).set(wl.ipc.caps);
+    new BigUint64Array(x.memory.buffer, iP, 8192).set(wl.ipc.inbox);
+    for (let i = 0; i < warm; i++) x.jot_entry(wl.ipc.count, wl.ipc.flags, cP, iP, oP, mP);
+    t0 = performance.now();
+    for (let i = 0; i < iters; i++) x.jot_entry(wl.ipc.count, wl.ipc.flags, cP, iP, oP, mP);
+    t1 = performance.now();
+  } else {
+    const iP = x['region.In'].value, oP = x['region.Out'].value, mP = x['region.Meta'].value;
+    new Uint32Array(x.memory.buffer, iP, 16384).set(wl.compute.stream);
+    for (let i = 0; i < warm; i++) x.jot_entry(wl.compute.N, wl.compute.thr, wl.compute.scale, wl.compute.bias, iP, oP, mP);
+    t0 = performance.now();
+    for (let i = 0; i < iters; i++) x.jot_entry(wl.compute.N, wl.compute.thr, wl.compute.scale, wl.compute.bias, iP, oP, mP);
+    t1 = performance.now();
+  }
+  const perCallUs = ((t1 - t0) * 1000) / iters;
+  return { per_call_us: perCallUs, tick_us: Math.max(1, Math.round(perCallUs * OPT_SLICE_SCALE)) };
+}
+
+function admitOpt(bytes, sub, wcet, regimeId) {
+  const cert = certify(bytes, { caps: 0, wcet: Number(wcet) || 0, zeroAlloc: true });
+  if (!cert.ok) return { cert, gate: 3, reason: cert.reason, oracle: { ok: false, reason: 'skipped' } };
+  const module = new WebAssembly.Module(bytes);
+  const t0 = performance.now();
+  const reason = checkOptOracle(module, Number(sub), Number(regimeId) || 0);
+  const oracle = { ok: reason === '', ms: performance.now() - t0, reason };
+  if (!oracle.ok) return { cert, oracle, gate: 4, reason };
+  const timing = measureOptModule(module, Number(sub), Number(regimeId) || 0);
+  const wl = optMakeWorkload(Number(regimeId) || 0);
+  return {
+    cert, oracle, gate: 0, reason: '',
+    measured_us: timing.tick_us, per_call_us: timing.per_call_us,
+    wcet_cycles: cert.json ? Number(cert.json.wcet_cycles) || 0 : 0,
+    code_bytes: bytes.length,
+    workload_stats: {
+      ready_pct: wl.sched.readyPct, starve_cnt: wl.sched.starveCnt,
+      same_pct: wl.ipc.samePct, rej_pct: wl.ipc.rejPct, hit_pct: wl.compute.hitPct,
+    },
+    module,
+  };
+}
+
 self.onmessage = async ev => {
-  const { id, kind, base, source, bytes, wcet } = ev.data;
+  const { id, kind, base, source, bytes, wcet, sub, regime, module } = ev.data;
   try {
     let result;
     if (kind === 'boot') result = await boot(base);
     else if (kind === 'build') result = build(source);
     else if (kind === 'admit') result = admitApp(bytes, wcet);
+    else if (kind === 'admitOpt') result = admitOpt(bytes, sub, wcet, regime);
+    else if (kind === 'benchOpt') {
+      const timing = measureOptModule(module, Number(sub), Number(regime) || 0);
+      const wl = optMakeWorkload(Number(regime) || 0);
+      result = {
+        measured_us: timing.tick_us, per_call_us: timing.per_call_us,
+        workload_stats: {
+          ready_pct: wl.sched.readyPct, starve_cnt: wl.sched.starveCnt,
+          same_pct: wl.ipc.samePct, rej_pct: wl.ipc.rejPct, hit_pct: wl.compute.hitPct,
+        },
+      };
+    }
     else throw new Error('unknown request ' + kind);
     self.postMessage({ id, result });
   } catch (e) {

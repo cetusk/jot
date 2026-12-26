@@ -1,0 +1,288 @@
+@import "opt/opt_buf.jots"
+@import "opt/micro_sched.jots"
+@import "opt/micro_ipc.jots"
+@import "opt/micro_compute.jots"
+@import "opt/macro_gov.jots"
+@module jot_os_opt_mod
+@unit jot_os_opt
+@cap.grant(none)
+@fn oo_boot(Opt:region_mut<u64,16384>, Mem:region_mut<u8,262144>, seed_in:u64, dl_in:u64, cap_in:u64) -> u64 {
+  proof.stack_bound(512)
+  %z:u64 = const.u64(0)
+  wave.for %i = 0 to 2048 step 1 unroll(1) {
+    proof.terminates(steps = 2048)
+    proof.affine_bounds(%i < 2048)
+    store.scalar(Opt, %i, %z)
+  }
+  %nz_sd:bool = cmp.ne(seed_in, 0)
+  %nz_dl:bool = cmp.ne(dl_in, 0)
+  %nz_cp:bool = cmp.ne(cap_in, 0)
+  %seed:u64 = select.scalar(%nz_sd, seed_in, 4132026)
+  %dl:u64 = select.scalar(%nz_dl, dl_in, 500)
+  %cap:u64 = select.scalar(%nz_cp, cap_in, 200000)
+  store.scalar(Opt, 1, 1)
+  store.scalar(Opt, 3, %seed)
+  store.scalar(Opt, 7, %dl)
+  store.scalar(Opt, 8, %cap)
+  store.scalar(Opt, 10, 4)
+  store.scalar(Opt, 28, 1)
+  store.scalar(Opt, 45, 1)
+  store.scalar(Opt, 70, 24000)
+  store.scalar(Opt, 102, 56000)
+  store.scalar(Opt, 134, 120000)
+  store.scalar(Opt, 74, 1)
+  store.scalar(Opt, 106, 1)
+  store.scalar(Opt, 138, 1)
+  %h0:u64 = const.u64(14695981039346656037)
+  %h1:u64 = call.direct(ob_mix, %h0, %seed)
+  %h2:u64 = call.direct(ob_mix, %h1, %dl)
+  %h3:u64 = call.direct(ob_mix, %h2, %cap)
+  store.scalar(Opt, 0, %h3)
+  %lo:u64 = call.direct(ol_open, Mem, Opt)
+  %l0:u64 = call.direct(oe_str, Mem, Opt, 0, 31)
+  %l1:u64 = call.direct(ol_hex, Mem, Opt, %h3)
+  %lc:u64 = call.direct(ol_close, Opt)
+  wave.return(%h3)
+}
+@fn oo_author(Opt:region_mut<u64,16384>, Mem:region_mut<u8,262144>, sub_ovr:u64, alg_ovr:u64, fault_in:u64) -> u64 {
+  proof.stack_bound(1280)
+  %has_s:bool = cmp.lt(sub_ovr, 3)
+  %cs:u64 = load.scalar<u64>(Opt, 34)
+  %sub:u64 = select.scalar(%has_s, sub_ovr, %cs)
+  %has_a:bool = cmp.lt(alg_ovr, 6)
+  %ca:u64 = load.scalar<u64>(Opt, 35)
+  %alg:u64 = select.scalar(%has_a, alg_ovr, %ca)
+  %cf:u64 = load.scalar<u64>(Opt, 37)
+  %has_f:bool = cmp.ne(fault_in, 0)
+  %fault:u64 = select.scalar(%has_f, fault_in, %cf)
+  store.scalar(Opt, 34, %sub)
+  store.scalar(Opt, 35, %alg)
+  store.scalar(Opt, 37, %fault)
+  wave.if (%has_s) {
+    %rsn:u64 = select.scalar(%has_f, 5, 4)
+    store.scalar(Opt, 38, %rsn)
+  }
+  %sb0:u64 = call.direct(mg_sub_base, %sub)
+  %bgi0:u64 = iadd(%sb0, 6)
+  %bgi:u64 = bit.and(%bgi0, 16383)
+  %bgt0:u64 = load.scalar<u64>(Opt, %bgi)
+  %bgt_gt:bool = cmp.gt(%bgt0, 0)
+  %bgt:u64 = select.scalar(%bgt_gt, %bgt0, 2000000)
+  store.scalar(Opt, 36, %bgt)
+  %is0:bool = cmp.eq(%sub, 0)
+  wave.if (%is0) -> (%len:u64) {
+    %l0:u64 = call.direct(micro_sched_emit, Mem, Opt, %alg, %bgt, %fault)
+    wave.yield(%l0)
+  }
+  wave.else {
+    %is1:bool = cmp.eq(%sub, 1)
+    wave.if (%is1) -> (%l12:u64) {
+      %l1:u64 = call.direct(micro_ipc_emit, Mem, Opt, %alg, %bgt, %fault)
+      wave.yield(%l1)
+    }
+    wave.else {
+      %l2:u64 = call.direct(micro_compute_emit, Mem, Opt, %alg, %bgt, %fault)
+      wave.yield(%l2)
+    }
+    wave.yield(%l12)
+  }
+  store.scalar(Opt, 40, %len)
+  store.scalar(Opt, 33, 2)
+  %lo:u64 = call.direct(ol_open, Mem, Opt)
+  %a0:u64 = call.direct(oe_str, Mem, Opt, 74, 13)
+  %a1:u64 = call.direct(ol_n, Mem, Opt, %sub)
+  %a2:u64 = call.direct(oe_str, Mem, Opt, 87, 5)
+  %a3:u64 = call.direct(ol_n, Mem, Opt, %alg)
+  %a4:u64 = call.direct(oe_str, Mem, Opt, 92, 7)
+  %a5:u64 = call.direct(ol_n, Mem, Opt, %fault)
+  %a6:u64 = call.direct(oe_str, Mem, Opt, 99, 7)
+  %a7:u64 = call.direct(ol_n, Mem, Opt, %len)
+  %lc:u64 = call.direct(ol_close, Opt)
+  wave.return(%len)
+}
+@fn oo_tamper(Opt:region_mut<u64,16384>, Mem:region_mut<u8,262144>, sz:u64) -> u64 {
+  proof.stack_bound(384)
+  %has:bool = cmp.gt(sz, 16)
+  wave.if (%has) -> (%pos:u64) {
+    %h:u64 = bit.shr(sz, 1)
+    %mi0:u64 = iadd(131072, %h)
+    %mi:u64 = bit.and(%mi0, 262143)
+    %b0:u8 = load.scalar<u8>(Mem, %mi)
+    %u0:u64 = cast.zext<u64>(%b0)
+    %u1:u64 = bit.xor(%u0, 1)
+    %b1:u8 = cast.trunc<u8>(%u1)
+    store.scalar(Mem, %mi, %b1)
+    %lo:u64 = call.direct(ol_open, Mem, Opt)
+    %t0:u64 = call.direct(oe_str, Mem, Opt, 312, 27)
+    %t1:u64 = call.direct(ol_n, Mem, Opt, %h)
+    %lc:u64 = call.direct(ol_close, Opt)
+    wave.yield(%h)
+  }
+  wave.else {
+    wave.yield(0)
+  }
+  wave.return(%pos)
+}
+@fn oo_policy(Opt:region_mut<u64,16384>, Mem:region_mut<u8,262144>, strat_ovr:u64, cap_in:u64, dl_in:u64) -> u64 {
+  proof.stack_bound(384)
+  %ok_s:bool = cmp.le(strat_ovr, 4)
+  wave.if (%ok_s) {
+    store.scalar(Opt, 10, strat_ovr)
+  }
+  %ok_c:bool = cmp.ge(cap_in, 146000)
+  wave.if (%ok_c) {
+    store.scalar(Opt, 8, cap_in)
+  }
+  %ok_d:bool = cmp.gt(dl_in, 0)
+  wave.if (%ok_d) {
+    store.scalar(Opt, 7, dl_in)
+  }
+  %st:u64 = load.scalar<u64>(Opt, 10)
+  %cp:u64 = load.scalar<u64>(Opt, 8)
+  %dl:u64 = load.scalar<u64>(Opt, 7)
+  %lo:u64 = call.direct(ol_open, Mem, Opt)
+  %p0:u64 = call.direct(oe_str, Mem, Opt, 277, 15)
+  %p1:u64 = call.direct(ol_n, Mem, Opt, %st)
+  %p2:u64 = call.direct(oe_str, Mem, Opt, 292, 10)
+  %p3:u64 = call.direct(ol_n, Mem, Opt, %cp)
+  %p4:u64 = call.direct(oe_str, Mem, Opt, 256, 10)
+  %p5:u64 = call.direct(ol_n, Mem, Opt, %dl)
+  %lc:u64 = call.direct(ol_close, Opt)
+  wave.return(1)
+}
+@fn oo_recall(Opt:region_mut<u64,16384>, sub:u64, reg:u64) -> u64 {
+  proof.stack_bound(256)
+  %ok_s:bool = cmp.lt(sub, 3)
+  %ok_r:bool = cmp.lt(reg, 8)
+  %ok:bool = bit.and(%ok_s, %ok_r)
+  wave.if (%ok) -> (%res:u64) {
+    %ab0:u64 = call.direct(mg_arc_base, sub, reg)
+    %ab:u64 = bit.and(%ab0, 16383)
+    %occ:u64 = load.scalar<u64>(Opt, %ab)
+    %has:bool = cmp.eq(%occ, 1)
+    wave.if (%has) -> (%r2:u64) {
+      %ai0:u64 = iadd(%ab, 1)
+      %ai:u64 = bit.and(%ai0, 16383)
+      %alg:u64 = load.scalar<u64>(Opt, %ai)
+      store.scalar(Opt, 34, sub)
+      store.scalar(Opt, 35, %alg)
+      store.scalar(Opt, 37, 0)
+      store.scalar(Opt, 38, 2)
+      store.scalar(Opt, 33, 1)
+      wave.yield(1)
+    }
+    wave.else {
+      wave.yield(0)
+    }
+    wave.yield(%r2)
+  }
+  wave.else {
+    wave.yield(0)
+  }
+  wave.return(%res)
+}
+@fn oo_main(Cmd:u64, A0:u64, A1:u64, A2:u64, Opt:region_mut<u64,16384>, Mem:region_mut<u8,262144>) -> u64 {
+  proof.stack_bound(1536)
+  %c1:bool = cmp.eq(Cmd, 1)
+  wave.if (%c1) -> (%out:u64) {
+    %r1:u64 = call.direct(oo_boot, Opt, Mem, A0, A1, A2)
+    wave.yield(%r1)
+  }
+  wave.else {
+    %c2:bool = cmp.eq(Cmd, 2)
+    wave.if (%c2) -> (%o2:u64) {
+      %r2:u64 = call.direct(mg_observe_tick, Opt, Mem, A0, A1, A2)
+      wave.yield(%r2)
+    }
+    wave.else {
+      %c3:bool = cmp.eq(Cmd, 3)
+      wave.if (%c3) -> (%o3:u64) {
+        %r3:u64 = call.direct(oo_author, Opt, Mem, A0, A1, A2)
+        wave.yield(%r3)
+      }
+      wave.else {
+        %c4:bool = cmp.eq(Cmd, 4)
+        wave.if (%c4) -> (%o4:u64) {
+          %r4:u64 = call.direct(mg_verdict, Opt, Mem, A0, A1, A2)
+          wave.yield(%r4)
+        }
+        wave.else {
+          %c5:bool = cmp.eq(Cmd, 5)
+          wave.if (%c5) -> (%o5:u64) {
+            %r5:u64 = call.direct(oo_policy, Opt, Mem, A0, A1, A2)
+            wave.yield(%r5)
+          }
+          wave.else {
+            %c6:bool = cmp.eq(Cmd, 6)
+            wave.if (%c6) -> (%o6:u64) {
+              %r6:u64 = call.direct(oo_tamper, Opt, Mem, A0)
+              wave.yield(%r6)
+            }
+            wave.else {
+              %c7:bool = cmp.eq(Cmd, 7)
+              wave.if (%c7) -> (%o7:u64) {
+                %r7:u64 = call.direct(oo_recall, Opt, A0, A1)
+                wave.yield(%r7)
+              }
+              wave.else {
+                wave.yield(0)
+              }
+              wave.yield(%o7)
+            }
+            wave.yield(%o6)
+          }
+          wave.yield(%o5)
+        }
+        wave.yield(%o4)
+      }
+      wave.yield(%o3)
+    }
+    wave.yield(%o2)
+  }
+  wave.return(%out)
+}
+@axiom spec(Cmd:u64, A0:u64, A1:u64, A2:u64, Opt:region_mut<u64,16384>, Mem:region_mut<u8,262144>) -> u64 {
+  fp.mode(strict_ieee, ftz_daz=off)
+  axiom.grounding(dim: (Cmd, A0, A1, A2) -> (Opt, Mem), map: jot_os_opt_cmd(Cmd), oracle: spec(0, A0, A1, A2, Opt, Mem) == 0)
+  req region.disjoint(Opt, Mem)
+  req proof.align(Opt, 8)
+  req proof.align(Mem, 8)
+  req proof.borrow(Opt, exclusive)
+  req proof.borrow(Mem, exclusive)
+  req proof.zero_alloc()
+  ensures writes(Opt, Mem)
+}
+@topology topo(Cmd, A0, A1, A2, Opt, Mem) {
+  tier.residency(Opt, l2_stream)
+  tier.residency(Mem, l2_stream)
+  layout.synthesize(Opt, contiguous<align=8>)
+  layout.synthesize(Mem, contiguous<align=8>)
+  core.pin(pcore, efficiency_class > 0)
+}
+@wave pipe<W=1>(Cmd, A0, A1, A2, Opt, Mem) verifies_algebraic(spec) {
+  %z:u64 = const.u64(0)
+  %nz:bool = cmp.ne(Cmd, 0)
+  wave.if (%nz) -> (%r:u64) {
+    wave.for %i = 0 to 4 step 1 unroll(1) {
+      proof.terminates(steps = 4)
+      proof.affine_bounds(%i < 4)
+      %i56:u64 = iadd(%i, 56)
+      proof.bounds(%i56 < 16384)
+      store.scalar(Opt, %i56, %z)
+    }
+    %r1:u64 = call.direct(oo_main, Cmd, A0, A1, A2, Opt, Mem)
+    wave.yield(%r1)
+  }
+  wave.else {
+    wave.yield(%z)
+  }
+  wave.return(%r)
+}
+@silicon[x86_64.avx2_golden_cove] lowers(pipe<W=1>) verifies_hybrid(spec) {
+  abi.reg_graph in(Cmd=>rcx, A0=>rdx, A1=>r8, ctx=>r9) out(result=>rax) clobber(rax, rcx, rdx, r8, r9, r10, r11, ymm0..ymm5) save(rbx, rsi, rdi, r12, r13, r14, r15, ymm6..ymm15) preserve(win64_nonvolatile)
+  abi.spill_frame(auto, max_scratch=2048)
+  abi.call_graph(max_depth=10, max_stack_bytes=16384, acyclic=true)
+  code.dsb_align(64)
+  uop.lower(wave_ssa)
+  proof.hazard_free(no_syscall, no_rowhammer, no_evex, no_indirect_branch, vzeroupper_before_ret, wx_cfi)
+}

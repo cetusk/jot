@@ -16,6 +16,10 @@
     <span id="status">booting</span>
     <span id="brain-pulse" class="pulse idle" title="Pure-.jots OS Brain background synthesis and evolution"><i class="dot"></i><span id="brain-state">brain idle</span></span>
   </div>
+  <nav class="mode-tabs" aria-label="Workspace view">
+    <button id="tab-brain" type="button" class="tab-btn active">Creative Brain</button>
+    <button id="tab-opt" type="button" class="tab-btn">OS Self-Optimizer <em class="tag413">4.13</em></button>
+  </nav>
   <div class="digest"><label>BOOT DIGEST</label><output id="digest">----------------</output></div>
   <dl class="meters">
     <div title="context switches of the shared scheduler"><dt>SCHED</dt><dd id="m-sched">0</dd></div>
@@ -29,7 +33,7 @@
   <button id="shutdown" class="ghost">Shut down server</button>
 </header>
 
-<main>
+<main id="view-brain">
   <div class="col">
     <section class="panel window" id="window" aria-label="Running application">
       <h2><span id="app-title">no application yet</span><span id="app-sub" class="dim"></span></h2>
@@ -178,6 +182,96 @@
     </section>
   </div>
 </main>
+
+<section id="view-opt" class="opt-view" hidden aria-label="Hierarchical Self-Optimizing OS Core">
+  <div class="opt-top panel">
+    <div class="opt-title-row">
+      <h2>Hierarchical Self-Optimizing OS Core <span class="dim">Pure-.jots Macro Governor × 3 Micro Rewriters · Fixed L0 @axiom</span></h2>
+      <div class="opt-digest-wrap"><span class="dim">OPT DIGEST</span> <output id="opt-digest">----------------</output></div>
+    </div>
+    <p id="opt-status" class="opt-banner-msg">Switch to this tab to initialize the certified Macro Governor &amp; 3 Micro Subsystems.</p>
+    <div class="opt-kpis">
+      <div><dt>TOTAL TICK</dt><dd id="opt-total-us">0 us</dd></div>
+      <div><dt>BASELINE</dt><dd id="opt-base-us">0 us</dd></div>
+      <div><dt>SPEEDUP</dt><dd id="opt-speedup">1.00x</dd></div>
+      <div><dt>GLOBAL WCET</dt><dd id="opt-wcet-total">0 / 200,000</dd></div>
+      <div><dt>HOT-SWAPS</dt><dd id="opt-swaps">0 ok / 0 rej</dd></div>
+      <div><dt>ARCHIVE RECALLS</dt><dd id="opt-recalls">0</dd></div>
+      <div><dt>MACRO STRATEGY</dt><dd id="opt-strat-name">Bottleneck-First</dd></div>
+      <div><dt>FOCUS</dt><dd id="opt-bneck-name">Micro-Scheduler</dd></div>
+    </div>
+    <div class="opt-controls">
+      <div id="opt-regimes" class="opt-regimes" aria-label="Workload regimes"></div>
+      <div class="opt-toggles">
+        <button id="opt-step-btn" type="button" class="primary small">Optimize Step</button>
+        <label class="toggle compact"><input id="opt-auto-opt" type="checkbox" checked><i></i><span>Auto-Optimize</span></label>
+        <label class="toggle compact"><input id="opt-auto-shift" type="checkbox"><i></i><span>Auto-Shift Regimes</span></label>
+        <label class="speed-pick"><span class="dim">Strategy</span>
+          <select id="opt-strat-sel">
+            <option value="4" selected>UCB1 Auto</option>
+            <option value="0">0 · Bottleneck-First</option>
+            <option value="1">1 · Deadline-Guard</option>
+            <option value="2">2 · Pareto-WCET</option>
+            <option value="3">3 · Regime-Recall</option>
+          </select>
+        </label>
+        <label class="speed-pick"><span class="dim">Deadline (us)</span><input id="opt-dl-input" type="number" min="10" max="5000" value="500" class="num-sm"></label>
+        <label class="speed-pick"><span class="dim">Global WCET</span><input id="opt-cap-input" type="number" min="146000" max="500000" step="5000" value="200000" class="num-md"></label>
+      </div>
+    </div>
+  </div>
+
+  <div class="opt-grid">
+    <div class="col">
+      <section class="panel">
+        <h2>Macro Governor <span class="dim">Resource Partitioning &amp; UCB1 Meta-Policy</span></h2>
+        <h3>Dynamic Global WCET Partition (sched · ipc · compute)</h3>
+        <div class="part-bar">
+          <span id="opt-bar-s0" class="part-seg s0" style="width:15%"></span>
+          <span id="opt-bar-s1" class="part-seg s1" style="width:28%"></span>
+          <span id="opt-bar-s2" class="part-seg s2" style="width:57%"></span>
+        </div>
+        <p id="opt-bar-legend" class="meta-line dim">Awaiting first tick…</p>
+        <h3>Real Latency vs Baseline &amp; Deadline</h3>
+        <canvas id="opt-chart" width="440" height="84" aria-label="Latency vs baseline and deadline"></canvas>
+        <h3>UCB1 Macro Strategy Learner</h3>
+        <div id="opt-macro-ucb" class="ucb-grid"></div>
+        <div id="opt-escalation" class="esc-box">
+          <b>System 2 Escalation Hook (Phase 4.14 Ready)</b>
+          <p id="opt-esc-state" class="dim">System 1 Nominal</p>
+        </div>
+      </section>
+
+      <section class="panel audit">
+        <h2>Zero-Trust Self-Audit <span class="dim">5 live sabotage gates</span></h2>
+        <div id="opt-faults" class="faults"></div>
+      </section>
+
+      <section class="panel">
+        <h2>3×6 Regime Structural Archive <span class="dim">System 1 experience recall</span></h2>
+        <div id="opt-archive" class="arc-grid"></div>
+      </section>
+    </div>
+
+    <div class="col wide">
+      <section class="panel">
+        <h2>3 Autonomous Micro-Subsystems <span class="dim">Fixed L0 @axiom · 100% Bit-Exact Oracle Verified</span></h2>
+        <div id="opt-sub-cards" class="sub-cards"></div>
+      </section>
+
+      <section class="panel">
+        <h2><span id="opt-src-title">Live Synthesized Micro-Kernel (.jots)</span><span class="dim">Generated by pure .jots Micro Rewriter</span></h2>
+        <pre id="opt-source" class="opt-code">// Select a subsystem or run an optimization step to inspect its synthesized .jots SSA</pre>
+      </section>
+
+      <section class="panel">
+        <h2>Macro Governor Audit Log <span class="dim">Pure-.jots ring buffer Mem[65536..]</span></h2>
+        <ol id="opt-log" class="log"></ol>
+      </section>
+    </div>
+  </div>
+</section>
+<script src="opt.js"></script>
 <script src="host.js"></script>
 </body>
 </html>

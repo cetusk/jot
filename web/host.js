@@ -1237,8 +1237,25 @@ async function boot() {
   document.addEventListener('visibilitychange', () => { last = 0; owed = 0; frames = 0; fpsSince = performance.now(); });
   $('status').textContent = 'certifying the toolchain';
   startWorker();
-  const { trust, os, stdlib } = await ask('boot', { base }, 60000);
+  const { trust, os, opt, stdlib } = await ask('boot', { base }, 60000);
   stdlibCount = Array.isArray(stdlib) ? stdlib.length : 0;
+  window.__jotOptModule = opt || null;
+  window.__jotAsk = ask;
+  const switchTab = mode => {
+    const isOpt = mode === 'opt';
+    if ($('view-brain')) $('view-brain').hidden = isOpt;
+    if ($('view-opt')) $('view-opt').hidden = !isOpt;
+    if ($('tab-brain')) $('tab-brain').classList.toggle('active', !isOpt);
+    if ($('tab-opt')) $('tab-opt').classList.toggle('active', isOpt);
+    if (isOpt && window.jotOpt && window.__jotOptModule) {
+      window.jotOpt.init(window.__jotOptModule, ask);
+    }
+  };
+  if ($('tab-brain')) $('tab-brain').onclick = () => switchTab('brain');
+  if ($('tab-opt')) $('tab-opt').onclick = () => switchTab('opt');
+  if (typeof location !== 'undefined' && (location.hash === '#opt' || location.search.includes('view=opt'))) {
+    switchTab('opt');
+  }
   const gate = op => {
     if (op !== 56) throw new Error('capability op ' + op + ' is not provided');   // hal_ticks
     return pit;

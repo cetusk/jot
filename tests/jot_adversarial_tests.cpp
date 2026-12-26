@@ -21982,7 +21982,7 @@ void modules(const Run& q,const fs::path& web) {
 #else
     const auto log=q.run("/bin/bash",{"scripts/build_os_web.sh","--tools-dir",q.dir.string(),"--out-dir",web.string()});
 #endif
-    q.test(log.contains("[web] OK: 3 modules"),"build_os_web "+log);
+    q.test(log.contains("[web] OK: 4 modules"),"build_os_web "+log);
     const auto verify=[&](const std::string& name,const std::string& caps,bool zero,unsigned budget=0) {
         const auto path=web/(name+".wasm");
         Args args{"--verify-wasm",path.string(),"--caps",caps,"--json"};
@@ -22429,7 +22429,7 @@ void build(const Run& q,const fs::path& compiler,const fs::path& web) {
 #else
     const auto log=q.run("/bin/bash",{"scripts/build_os_web.sh","--tools-dir",q.dir.string(),"--out-dir",web.string()});
 #endif
-    q.test(log.contains("[web] OK: 3 modules") && log.contains("6 library modules"),"build_os_web "+log);
+    q.test(log.contains("[web] OK: 4 modules") && log.contains("6 library modules"),"build_os_web "+log);
     const auto manifest=file25(web/"lib/manifest.json");
     q.test(ProjectionJson{manifest}.valid() && field(manifest,"schema")==R"("jot.stdlib.vfs/1")","stdlib manifest schema");
     for (const std::string mod:{"bytes","crypto","ecs","math","prng","sort"}) {
@@ -22537,7 +22537,7 @@ function loadWorker(tamperPath = '') {
 
 async function testVfs(w) {
     const booted = await w.boot('http://local/');
-    assert.equal(booted.trust.length, 3);
+    assert.equal(booted.trust.length, 4);
     assert.equal(booted.stdlib.length, 6);
     const badW = loadWorker('lib/math.jots');
     await assert.rejects(() => badW.loadStdlib('http://local/'), /SHA-256/);
@@ -22871,6 +22871,234 @@ void review_phase_4_12(const fs::path& dir,const phase445::Review& expect) {
     phase412::node(q,web);
 }
 
+namespace phase413 {
+using phase410d::Run;
+using phase410d::root;
+using phase49a::field;
+using s1::put;
+
+void build_and_verify(const Run& q,const fs::path& jotc,const fs::path& web) {
+    fs::copy_file(jotc,q.tool("jotc",s3::native),fs::copy_options::overwrite_existing);
+    for (const std::string name:{"jotverify","jotc_wasm"}) {
+        const auto path=q.tool(name,s3::native);
+        const auto out=q.run(jotc,{"tools/"+name+".jots",path.string(),s3::native});
+        check(out.starts_with("BUILT ") && fs::file_size(path)>0,"4.13 build "+name+" "+out);
+    }
+    const auto vout=q.run(q.tool("jotverify"),{"os/jot_os_opt.jots","--json"});
+    q.test(ProjectionJson{vout}.valid() && field(vout,"verdict")==R"("VERIFIED")" &&
+           field(vout,"smt_refuted")=="0","jot_os_opt pure jotverify "+vout);
+    const auto s1out=q.run(jotc,{"os/jot_os_opt.jots","--verify"});
+    q.test(s1out.starts_with("VERIFIED ") && s1out.contains("zero_alloc"),"jot_os_opt Stage 1 JOT-S1-CERT/1 "+s1out);
+#ifdef _WIN32
+    const auto log=q.run(phase410d::powershell(),{"-NoProfile","-ExecutionPolicy","Bypass","-File",
+                            "scripts/build_os_web.ps1","-ToolsDir",q.dir.string(),"-OutDir",web.string()});
+#else
+    const auto log=q.run("/bin/bash",{"scripts/build_os_web.sh","--tools-dir",q.dir.string(),"--out-dir",web.string()});
+#endif
+    q.test(log.contains("[web] OK: 4 modules") && log.contains("jot_os_opt.wasm"),"build_os_web "+log);
+    const auto opt_cert=q.run(q.tool("jotc_wasm"),{"--verify-wasm",(web/"jot_os_opt.wasm").string(),
+                                                    "--caps","0","--zero-alloc","--json"});
+    q.test(ProjectionJson{opt_cert}.valid() && field(opt_cert,"verdict")==R"("VERIFIED")" &&
+           field(opt_cert,"cert_schema")==R"("JOT-WASM-CERT/1")" && field(opt_cert,"zero_alloc")=="true" &&
+           field(opt_cert,"imports")=="0","jot_os_opt JOT-WASM-CERT/1 "+opt_cert);
+    q.test(fs::exists(web/"opt.js") && file25(web/"index.html").contains("view-opt"),"web cockpit assets");
+}
+
+void node_closed_loop(const Run& q,const fs::path& web) {
+#ifdef _WIN32
+    wchar_t npath[32768]{};
+    const auto n=SearchPathW(nullptr,L"node.exe",nullptr,DWORD(std::size(npath)),npath,nullptr);
+    check(n<std::size(npath),"4.13 Node executable path");
+    const fs::path exe(npath);
+#else
+    fs::path exe;
+    const auto* env=std::getenv("PATH");
+    std::istringstream paths(env ? env : "");
+    for (std::string item;std::getline(paths,item,':');) {
+        const auto candidate=fs::path(item)/"node";
+        if (fs::is_regular_file(candidate) && !access(candidate.c_str(),X_OK)) {
+            exe=fs::absolute(candidate);
+            break;
+        }
+    }
+#endif
+    if (exe.empty()) {
+        std::printf("[4.13] SKIP  node not found\n");
+        return;
+    }
+    const auto script=q.dir/"test_413.mjs";
+    const std::string body=R"node(
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import vm from 'node:vm';
+import { performance } from 'node:perf_hooks';
+
+const webDir = process.argv[2];
+const readWeb = rel => fs.readFileSync(path.join(webDir, rel));
+
+function makeMockFetch() {
+    return async url => {
+        const rel = url.replace(/^http:\/\/local\//, '');
+        const buf = readWeb(rel);
+        return {
+            ok: true, status: 200,
+            clone() { return this; },
+            async arrayBuffer() { return buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength); },
+        };
+    };
+}
+
+const ctx = {
+    self: {}, TextEncoder, TextDecoder, performance, WebAssembly,
+    crypto: globalThis.crypto, fetch: makeMockFetch(),
+};
+const w = vm.runInNewContext(
+    readWeb('worker.js').toString() + '\n({ boot, build, admitOpt, measureOptModule, optMakeWorkload })', ctx);
+
+async function main() {
+    const booted = await w.boot('http://local/');
+    assert.equal(booted.trust.length, 4);
+    assert(booted.opt instanceof WebAssembly.Module);
+    const optInst = new WebAssembly.Instance(booted.opt);
+    const ox = optInst.exports;
+    const optP = ox['region.Opt'].value, memP = ox['region.Mem'].value;
+    const optV = new BigUint64Array(ox.memory.buffer, optP, 16384);
+    const memV = new Uint8Array(ox.memory.buffer, memP, 262144);
+    const dec = new TextDecoder();
+    const call = (c, a0 = 0, a1 = 0, a2 = 0) =>
+        BigInt.asUintN(64, ox.jot_entry(BigInt(c), BigInt(a0), BigInt(a1), BigInt(a2), optP, memP));
+
+    assert.equal(call(0), 0n);
+    const dig = call(1, 4132026, 500, 200000);
+    assert.equal(dig.toString(16), '4438b2c11bdd7755');
+
+    async function compileAndAdmit(sub, alg, fault, budget, reg, planned = false) {
+        const len = planned ? Number(call(3, 99, 99, fault)) : Number(call(3, sub, alg, fault));
+        assert(len > 200 && len < 65536, 'authored source size');
+        const src = dec.decode(memV.subarray(0, len));
+        const b = w.build(src);
+        if (!b.verify.ok) return { gate: 1, reason: b.verify.reason, wcet: 0, us: 0 };
+        if (!b.compile.ok || !b.wasm) return { gate: 2, reason: b.compile.reason, wcet: 0, us: 0 };
+        let bytes = b.wasm;
+        if (fault === 5) {
+            memV.set(bytes, 131072);
+            call(6, bytes.length);
+            bytes = memV.subarray(131072, 131072 + bytes.length).slice();
+        }
+        const adm = w.admitOpt(bytes, sub, budget, reg);
+        return { gate: adm.gate, reason: adm.reason, wcet: adm.wcet_cycles || 0, us: adm.measured_us || 0, mod: adm.module };
+    }
+
+    // 1. All 17 micro-kernels certified + 100% bit-exact oracle match across workloads
+    const counts = [5, 6, 6];
+    let verifiedCount = 0;
+    for (let s = 0; s < 3; s++) {
+        for (let a = 0; a < counts[s]; a++) {
+            const r = await compileAndAdmit(s, a, 0, 140000, s + 1, false);
+            assert.equal(r.gate, 0, 'sub=' + s + ' alg=' + a + ' failed: ' + r.reason);
+            assert(r.wcet > 0 && r.us > 0);
+            verifiedCount++;
+        }
+    }
+    assert.equal(verifiedCount, 17);
+    console.log('PASS micro17');
+
+    // Re-boot fresh for clean closed-loop macro optimization run
+    assert.equal(call(1, 4132026, 500, 200000).toString(16), '4438b2c11bdd7755');
+    const active = [{}, {}, {}], base = [null, null, null];
+    for (let s = 0; s < 3; s++) {
+        const bgt = Number(optV[64 + s * 32 + 6]);
+        const r = await compileAndAdmit(s, 0, 0, bgt, 0, false);
+        assert.equal(r.gate, 0, 'baseline s=' + s + ' ' + r.reason);
+        call(4, r.gate, r.us, r.wcet);
+        base[s] = r.mod;
+        active[s] = { alg: 0, mod: r.mod, us: r.us, wcet: r.wcet };
+    }
+
+    function writeTel(reg) {
+        const wl = w.optMakeWorkload(reg);
+        const dv = new DataView(ox.memory.buffer, memP + 131072, 128);
+        const baseUs = [0, 1, 2].map(s => w.measureOptModule(base[s], s, reg).tick_us);
+        const curUs = [0, 1, 2].map(s => w.measureOptModule(active[s].mod, s, reg).tick_us);
+        const vec = [curUs[0], curUs[1], curUs[2], active[0].wcet, active[1].wcet, active[2].wcet,
+            wl.sched.readyPct, wl.sched.starveCnt, wl.ipc.samePct, wl.ipc.rejPct, wl.compute.hitPct,
+            baseUs[0], baseUs[1], baseUs[2], 0, 0];
+        for (let i = 0; i < 16; i++) dv.setBigUint64(i * 8, BigInt(vec[i]), true);
+    }
+
+    // 2. Closed-loop regime tour + global WCET compliance + archive recall + real speedup
+    for (const reg of [1, 2, 3, 4, 5, 3]) {
+        for (let step = 0; step < 10; step++) {
+            writeTel(reg);
+            const want = Number(call(2, reg, 99, 1));
+            if (want === 1) {
+                const sub = Number(optV[34]), alg = Number(optV[35]), bgt = Number(optV[36]);
+                const r = await compileAndAdmit(sub, alg, 0, bgt, reg, true);
+                const prom = Number(call(4, r.gate, r.us, r.wcet));
+                if (r.gate === 0 && prom === 1) active[sub] = { alg, mod: r.mod, us: r.us, wcet: r.wcet };
+            }
+        }
+        writeTel(reg);
+        call(2, reg, 99, 0);
+        assert.equal(Number(optV[45]), 1, 'global WCET budget compliance in regime ' + reg);
+    }
+    assert(Number(optV[18]) >= 3, 'accepted hot-swaps >= 3');
+    assert(Number(optV[20]) >= 1, 'archive recall >= 1 on regime revisit');
+    assert(Number(optV[17]) >= 1100, 'real speedup >= 1.10x on sparse_stream revisit, got ' + Number(optV[17]));
+    console.log('PASS macro loop');
+
+    // 3. All 5 Sabotage Attacks rejected by their exact zero-trust gates
+    const expectedGates = { 1: 4, 2: 3, 3: 1, 4: 1, 5: 3 };
+    const beforeAlg = active[0].alg;
+    for (let f = 1; f <= 5; f++) {
+        const bgt = Number(optV[64 + 6]);
+        const r = await compileAndAdmit(0, active[0].alg, f, bgt, 2, false);
+        const prom = Number(call(4, r.gate, r.us, r.wcet));
+        assert.equal(r.gate, expectedGates[f], 'fault ' + f + ' expected gate ' + expectedGates[f] + ', got ' + r.gate + ' (' + r.reason + ')');
+        assert.equal(prom, 0, 'fault ' + f + ' must never promote');
+        assert.equal(Number(optV[64]), beforeAlg, 'active kernel unchanged after fault ' + f);
+    }
+    console.log('PASS sabotage 5/5');
+
+    // 4. System 2 Escalation on impossible deadline plateau
+    call(5, 4, 200000, 10);
+    for (let k = 0; k < 25; k++) {
+        writeTel(4);
+        const want = Number(call(2, 4, 99, 1));
+        if (want === 1) {
+            const sub = Number(optV[34]), alg = Number(optV[35]), bgt = Number(optV[36]);
+            const r = await compileAndAdmit(sub, alg, 0, bgt, 4, true);
+            const prom = Number(call(4, r.gate, r.us, r.wcet));
+            if (r.gate === 0 && prom === 1) active[sub] = { alg, mod: r.mod, us: r.us, wcet: r.wcet };
+        }
+    }
+    assert.equal(Number(optV[23]), 1, 'System 2 escalation must fire');
+    assert(Number(optV[27]) >= 1, 'escalation_count >= 1');
+    console.log('PASS system2 escalation');
+}
+main().catch(e => { console.error(e); process.exitCode = 1; });
+)node";
+    put(script,body);
+    const auto log=q.run(exe,{script.string(),web.string()});
+    std::printf("[4.13] Node %s\n%s",exe.string().c_str(),log.c_str());
+    std::istringstream lines(log);
+    for (const std::string label:{"micro17","macro loop","sabotage 5/5","system2 escalation"}) {
+        std::string line;
+        q.test(std::getline(lines,line) && line=="PASS "+label,"Node "+label);
+    }
+}
+} // namespace phase413
+
+void review_phase_4_13(const fs::path& dir,const phase445::Review& expect) {
+    const phase413::Run q{fs::absolute(dir/"qa413"),expect,"4.13 "};
+    check(fs::create_directory(q.dir),"4.13 private tool directory");
+    const phase44::Environment tools("JOT_TOOLS_DIR",q.dir.string().c_str());
+    const auto web=q.dir/"web";
+    phase413::build_and_verify(q,fs::absolute(dir/s3::compiler),web);
+    phase413::node_closed_loop(q,web);
+}
+
 bool review_checks(const Example& dot, const Example& filter, std::span<const Example> lowerings, const WaveSuite& w,
                    const GemmFixture& gemm, const SiliconPhysicsProfile& profile, const AotFixture& nt, const Phase21& phase21,
                    const Phase22& phase22, const StdlibKernels& phase23, const Phase24& phase24, const s1::Examples& standalone,
@@ -23126,6 +23354,7 @@ bool review_checks(const Example& dot, const Example& filter, std::span<const Ex
     std::printf("[review] Phase 4.11: %u passed, %u failed\n", checks - before_411 - failed_411, failed_411);
     const unsigned before_412 = checks, failed_before_412 = failures;
     review_phase_4_12(bootstrap_dir,expect);
+    review_phase_4_13(bootstrap_dir,expect);
     const unsigned failed_412 = failures - failed_before_412;
     std::printf("[review] Phase 4.12: %u passed, %u failed\n", checks - before_412 - failed_412, failed_412);
     std::printf("[review] total: %u passed, %u failed\n", checks - failures, failures);
@@ -23193,10 +23422,10 @@ int main(int argc, char** argv) {
     if (argc == 3 && std::string_view(argv[1]) == "--suite") {
         const std::string_view n(argv[2]);
         const auto [end, ec] = std::from_chars(n.data(), n.data() + n.size(), selected);
-        if (ec != std::errc{} || end != n.data() + n.size() || selected > 60) selected = 0;
+        if (ec != std::errc{} || end != n.data() + n.size() || selected > 61) selected = 0;
     }
     if (argc != 1 && !review && !selected) {
-        std::fputs("usage: jot_tests [--review | --suite N (1..60)]\n", stderr);
+        std::fputs("usage: jot_tests [--review | --suite N (1..61)]\n", stderr);
         return 2;
     }
     const MxcsrGuard restore;
@@ -23220,7 +23449,7 @@ int main(int argc, char** argv) {
         const Example& filter = filters[0];
         const TempCache bootstrap;
         // Suite 58 must start without a prebuilt compiler.
-        if ((selected >= 35 && selected < 52 && selected != 42) || (selected >= 54 && selected <= 57) || selected==59 || selected==60)
+        if ((selected >= 35 && selected < 52 && selected != 42) || (selected >= 54 && selected <= 57) || selected==59 || selected==60 || selected==61)
             prepare_selected(bootstrap.path, selected);
         const auto dot_unit = fixture([&] { return test_unit(dot); });
         const auto filter_units = fixture([&] {
@@ -23242,7 +23471,7 @@ int main(int argc, char** argv) {
         const auto suite = [&](unsigned n, const char* name, auto test) {
             if (selected && selected != n) return;
             test();
-            std::printf("[%u/60] PASS  %s\n", n, name);
+            std::printf("[%u/61] PASS  %s\n", n, name);
         };
         suite(1, "IR codec, Merkle roots, SHA-256 and 4096 guarded decoder inputs", [&] {
             test_codec(dot);
@@ -23521,6 +23750,19 @@ int main(int argc, char** argv) {
             });
             std::printf("[4.12] %u passed, %u failed\n",checks-failures,failures);
             check(!failures,"Phase 4.12 autonomous cognitive OS audit");
+        });
+        suite(61, "Phase 4.13 hierarchical self-optimizing OS core (Macro Governor x Micro Rewriters)", [&] {
+            if (review) return; // review_checks counts each assertion separately.
+            unsigned failures=0, checks=0;
+            review_phase_4_13(bootstrap.path,[&](bool ok,const char* label) {
+                ++checks;
+                if (!ok) {
+                    ++failures;
+                    std::printf("[4.13] FAIL  %s\n",label);
+                }
+            });
+            std::printf("[4.13] %u passed, %u failed\n",checks-failures,failures);
+            check(!failures,"Phase 4.13 hierarchical self-optimizing OS audit");
         });
         if (review && !review_checks(dot, filter, filters, wave(), gemm(), profile(), nt(), p(), q(), lib(), caps(), standalone(), table(), bench(), bootstrap.path)) return 1;
         return 0;

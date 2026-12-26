@@ -45,8 +45,8 @@ try {
         Write-Host "[web] tools/jotc_wasm.jots -> jotc_wasm.exe (by $stage1)"
         Invoke-Tool $stage1 @('tools/jotc_wasm.jots', $Jotc, 'pe-exe') 'BUILT '
     }
-    # Capabilities: 23 is stdio, fs_read, fs_write and args; 16384 is irq, the 60 Hz timer of the kernel.
-    foreach ($u in @('tools/jotc_wasm.jots', '23'), @('tools/jotverify.jots', '23'), @('os/jot_os_browser.jots', '16384', '--zero-alloc')) {
+    # Capabilities: 23 is stdio, fs_read, fs_write and args; 16384 is irq, the 60 Hz timer of the kernel; 0 is pure zero-cap.
+    foreach ($u in @('tools/jotc_wasm.jots', '23'), @('tools/jotverify.jots', '23'), @('os/jot_os_browser.jots', '16384', '--zero-alloc'), @('os/jot_os_opt.jots', '0', '--zero-alloc')) {
         $name = [IO.Path]::GetFileNameWithoutExtension($u[0]) + '.wasm'
         $file = Join-Path $Tmp $name
         Invoke-Tool $Jotc @($u[0], '-o', $file) 'BUILT '
@@ -66,7 +66,7 @@ try {
     Copy-Item -Force (Join-Path $Tmp '*.wasm') $OutDir
     Copy-Item -Force (Join-Path $Lib '*') (Join-Path $OutDir 'lib')
     Copy-Item -Force (Join-Path $Root 'web\*') $OutDir
-    Write-Host "[web] OK: 3 modules and $(@(Get-ChildItem (Join-Path $Root 'web') -File).Count) static files, $($rows.Count) library modules -> $OutDir"
+    Write-Host "[web] OK: 4 modules and $(@(Get-ChildItem (Join-Path $Root 'web') -File).Count) static files, $($rows.Count) library modules -> $OutDir"
 } finally {
     Pop-Location
     if (Test-Path -LiteralPath $Tmp) { Remove-Item -Recurse -Force -LiteralPath $Tmp }
