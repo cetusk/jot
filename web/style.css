@@ -573,11 +573,12 @@ body.os-desktop-mode > header.bar { display: none; }
 .chat-tbl th { background: rgba(255, 255, 255, .05); color: var(--jot-accent); }
 .chat-act-btn { align-self: flex-start; margin-top: 4px; }
 .ai-composer { display: flex; flex-direction: column; gap: 4px; }
-.ai-resize-grip { height: 7px; cursor: ns-resize; display: flex; align-items: center; justify-content: center; user-select: none; }
-.ai-resize-grip::before { content: ""; width: 42px; height: 3px; border-radius: 2px; background: rgba(159, 176, 200, .28); transition: background .12s, width .12s; }
-.ai-resize-grip:hover::before { background: var(--jot-accent); width: 64px; }
+.ai-resize-grip { height: 10px; cursor: ns-resize; display: flex; align-items: center; justify-content: center; user-select: none; border-radius: 3px; }
+.ai-resize-grip:hover { background: rgba(240, 168, 72, .08); }
+.ai-resize-grip::before { content: ""; width: 48px; height: 3px; border-radius: 2px; background: rgba(159, 176, 200, .34); transition: background .12s, width .12s; }
+.ai-resize-grip:hover::before { background: var(--jot-accent); width: 72px; }
 .ai-composer-row { display: flex; align-items: flex-end; gap: 7px; }
-.ai-composer textarea { flex: 1; min-height: 46px; max-height: 260px; background: #0a0e16; color: #eef5ff; border: 1px solid var(--line); border-radius: 4px; padding: 8px 10px; font: 13px/1.45 var(--sans); resize: vertical; transition: border-color .15s; }
+.ai-composer textarea { flex: 1; min-height: 46px; max-height: 260px; background: #0a0e16; color: #eef5ff; border: 1px solid var(--line); border-radius: 4px; padding: 8px 10px; font: 13px/1.45 var(--sans); resize: none; overflow-y: auto; transition: border-color .15s; }
 .ai-composer textarea:focus { border-color: var(--jot-accent); outline: none; }
 .ai-send-btn { display: inline-flex; align-items: center; justify-content: center; gap: 5px; min-height: 36px; padding: 0 14px; font-weight: 600; flex-shrink: 0; }
 .ai-send-btn.stop-mode { background: #4a1820; border-color: #d94c5f; color: #ffd4da; }

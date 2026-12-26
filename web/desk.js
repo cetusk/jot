@@ -1883,17 +1883,26 @@
         b.innerHTML = busy ? STOP_HTML : SEND_HTML;
       };
 
-      // Drag handle to resize chat composer height smoothly
+      // Drag splitter bar between chat feed and input (1:1 cursor follow) + auto-grow on multiline typing
+      let manualComposerH = 0;
+      const taInput = win.bodyEl.querySelector('#ai-win-prompt');
+      const syncTextareaAutoHeight = () => {
+        if (!taInput || manualComposerH > 0) return;
+        taInput.style.height = 'auto';
+        const h = Math.max(46, Math.min(180, taInput.scrollHeight + 2));
+        taInput.style.height = h + 'px';
+      };
+      if (taInput) taInput.addEventListener('input', syncTextareaAutoHeight);
       const grip = win.bodyEl.querySelector('#ai-composer-grip');
       if (grip) {
         grip.onmousedown = ev => {
           ev.preventDefault();
-          const ta = $('ai-win-prompt');
-          if (!ta) return;
-          const startY = ev.clientY, startH = ta.getBoundingClientRect().height;
+          if (!taInput) return;
+          const startY = ev.clientY, startH = taInput.getBoundingClientRect().height;
           const onMove = me => {
             const nh = Math.max(46, Math.min(260, Math.round(startH + (startY - me.clientY))));
-            ta.style.height = nh + 'px';
+            manualComposerH = nh;
+            taInput.style.height = nh + 'px';
           };
           const onUp = () => {
             window.removeEventListener('mousemove', onMove);
@@ -1902,6 +1911,7 @@
           window.addEventListener('mousemove', onMove);
           window.addEventListener('mouseup', onUp);
         };
+        grip.ondblclick = () => { manualComposerH = 0; syncTextareaAutoHeight(); };
       }
 
       const stopActiveAiCall = () => {
