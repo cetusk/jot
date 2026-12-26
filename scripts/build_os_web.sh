@@ -1,14 +1,16 @@
 #!/usr/bin/env bash
-# scripts/build_os_web.sh -- the jot OS web shell as static files (Linux x86-64, Phase 4.11)
+# scripts/build_os_web.sh -- the jot OS web shell as static files (Linux x86-64, Phase 4.12)
 #
 #   bash scripts/build_os_web.sh [--tools-dir <dir>] [--out-dir <dir>]
 #
 #   1. jotc_wasm of --tools-dir (default bin/pure) compiles tools/jotc_wasm.jots, tools/jotverify.jots and
 #      os/jot_os_browser.jots to WebAssembly. Without it, jotc of the same directory builds one in the scratch directory
 #   2. jotc_wasm --verify-wasm checks the three modules again as raw bytes, each against the capabilities it may have
-#   3. the modules and web/* go to --out-dir (default bin/web, not tracked by git); nothing is written there if a step fails
+#   3. six modules of lib/ are copied byte for byte to lib/ of the output, with their sizes and SHA-256 in lib/manifest.json
+#      (jot.stdlib.vfs/1): web/worker.js checks both and hands the files to the tools, so that @import "lib/..." works in the browser
+#   4. the modules, lib/ and web/* go to --out-dir (default bin/web, not tracked by git); nothing is written there if a step fails
 #
-# No C++ program takes part. The modules are the same bytes on Windows and on Linux.
+# No C++ program takes part. The modules and the manifest are the same bytes on Windows and on Linux.
 # Look at it: jotos --demo [--web-dir <out-dir>], jot os --demo, or any static HTTP server.
 set -euo pipefail
 
@@ -58,6 +60,16 @@ module() {  # module <unit.jots> <capability mask> [option]
 module tools/jotc_wasm.jots 23
 module tools/jotverify.jots 23
 module os/jot_os_browser.jots 16384 --zero-alloc
-mkdir -p "${OUT}"
+mkdir -p "${TMP}/lib"
+LIBS=(bytes crypto ecs math prng sort)  # sorted by path
+rows=""
+for m in "${LIBS[@]}"; do
+    cp -f "lib/${m}.jots" "${TMP}/lib/"
+    rows+="${rows:+,}{\"path\":\"lib/${m}.jots\",\"bytes\":$(stat -c %s "${TMP}/lib/${m}.jots"),\"sha256\":\"$(sha256sum "${TMP}/lib/${m}.jots" | cut -d' ' -f1)\"}"
+done
+printf '{"schema":"jot.stdlib.vfs/1","files":[%s]}\n' "${rows}" > "${TMP}/lib/manifest.json"
+echo "[web]   lib/manifest.json ${#LIBS[@]} library modules $(sha256sum "${TMP}/lib/manifest.json" | cut -d' ' -f1)"
+mkdir -p "${OUT}/lib"
 cp -f "${TMP}"/*.wasm web/* "${OUT}/"
-echo "[web] OK: 3 modules and $(find web -maxdepth 1 -type f | wc -l) static files -> ${OUT}"
+cp -f "${TMP}"/lib/* "${OUT}/lib/"
+echo "[web] OK: 3 modules and $(find web -maxdepth 1 -type f | wc -l) static files, ${#LIBS[@]} library modules -> ${OUT}"

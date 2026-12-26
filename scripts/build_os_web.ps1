@@ -1,13 +1,15 @@
-# scripts/build_os_web.ps1 -- the jot OS web shell as static files (Windows x86-64, Phase 4.11)
+# scripts/build_os_web.ps1 -- the jot OS web shell as static files (Windows x86-64, Phase 4.12)
 #
 #   powershell -ExecutionPolicy Bypass -File scripts\build_os_web.ps1 [-ToolsDir <dir>] [-OutDir <dir>]
 #
 #   1. jotc_wasm.exe of -ToolsDir (default bin\pure) compiles tools/jotc_wasm.jots, tools/jotverify.jots and
 #      os/jot_os_browser.jots to WebAssembly. Without it, jotc.exe of the same directory builds one in the scratch directory
 #   2. jotc_wasm --verify-wasm checks the three modules again as raw bytes, each against the capabilities it may have
-#   3. the modules and web\* go to -OutDir (default bin\web, not tracked by git); nothing is written there if a step fails
+#   3. six modules of lib\ are copied byte for byte to lib\ of the output, with their sizes and SHA-256 in lib\manifest.json
+#      (jot.stdlib.vfs/1): web\worker.js checks both and hands the files to the tools, so that @import "lib/..." works in the browser
+#   4. the modules, lib\ and web\* go to -OutDir (default bin\web, not tracked by git); nothing is written there if a step fails
 #
-# No C++ program takes part. The modules are the same bytes on Windows and on Linux.
+# No C++ program takes part. The modules and the manifest are the same bytes on Windows and on Linux.
 # Look at it: jotos --demo [--web-dir <OutDir>], jot os --demo, or any static HTTP server.
 param(
     [string]$ToolsDir = '',
@@ -51,10 +53,20 @@ try {
         Invoke-Tool $Jotc (@('--verify-wasm', $file, '--caps') + $u[1..9]) 'VERIFIED '
         Write-Host "[web]   $name $((Get-Item -LiteralPath $file).Length) B $((Get-FileHash -Algorithm SHA256 -LiteralPath $file).Hash.ToLowerInvariant()) JOT-WASM-CERT/1 VERIFIED"
     }
-    New-Item -ItemType Directory -Force $OutDir | Out-Null
+    $Lib = Join-Path $Tmp 'lib'
+    New-Item -ItemType Directory -Force $Lib | Out-Null
+    $rows = foreach ($m in 'bytes', 'crypto', 'ecs', 'math', 'prng', 'sort') {  # sorted by path
+        $file = Join-Path $Lib "$m.jots"
+        [IO.File]::Copy((Join-Path $Root "lib\$m.jots"), $file, $true)
+        '{"path":"lib/' + $m + '.jots","bytes":' + (Get-Item -LiteralPath $file).Length + ',"sha256":"' + (Get-FileHash -Algorithm SHA256 -LiteralPath $file).Hash.ToLowerInvariant() + '"}'
+    }
+    [IO.File]::WriteAllText((Join-Path $Lib 'manifest.json'), '{"schema":"jot.stdlib.vfs/1","files":[' + ($rows -join ',') + "]}`n")  # UTF-8 without BOM
+    Write-Host "[web]   lib/manifest.json $($rows.Count) library modules $((Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $Lib 'manifest.json')).Hash.ToLowerInvariant())"
+    New-Item -ItemType Directory -Force (Join-Path $OutDir 'lib') | Out-Null
     Copy-Item -Force (Join-Path $Tmp '*.wasm') $OutDir
+    Copy-Item -Force (Join-Path $Lib '*') (Join-Path $OutDir 'lib')
     Copy-Item -Force (Join-Path $Root 'web\*') $OutDir
-    Write-Host "[web] OK: 3 modules and $(@(Get-ChildItem (Join-Path $Root 'web') -File).Count) static files -> $OutDir"
+    Write-Host "[web] OK: 3 modules and $(@(Get-ChildItem (Join-Path $Root 'web') -File).Count) static files, $($rows.Count) library modules -> $OutDir"
 } finally {
     Pop-Location
     if (Test-Path -LiteralPath $Tmp) { Remove-Item -Recurse -Force -LiteralPath $Tmp }
