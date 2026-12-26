@@ -22,6 +22,18 @@ if (-not (Test-Path -LiteralPath $Jotos)) {
 if (-not (Test-Path -LiteralPath (Join-Path $WebDir 'jot_os_desk.wasm'))) {
     Write-Host "[jot-os] Building web bundle -> $WebDir"
     powershell -ExecutionPolicy Bypass -File (Join-Path $Root 'scripts\build_os_web.ps1') -ToolsDir $PureDir -OutDir $WebDir
+} else {
+    Copy-Item -Force (Join-Path $Root 'web\*') $WebDir
+}
+$JotBuild = Join-Path $PureDir 'jotbuild.exe'
+$BridgeSrc1 = Join-Path $Root 'tools\jotbridge.jots'
+$BridgeSrc2 = Join-Path $Root 'tools\bridge\jb_util.jots'
+if (-not $NoBridge -and (Test-Path -LiteralPath $JotBuild) -and (
+    -not (Test-Path -LiteralPath $Bridge) -or
+    (Get-Item -LiteralPath $BridgeSrc1).LastWriteTimeUtc -gt (Get-Item -LiteralPath $Bridge).LastWriteTimeUtc -or
+    (Get-Item -LiteralPath $BridgeSrc2).LastWriteTimeUtc -gt (Get-Item -LiteralPath $Bridge).LastWriteTimeUtc)) {
+    Write-Host "[jot-os] Rebuilding jotbridge.exe from pure .jots sources..."
+    & $JotBuild 'tools/jotbridge.jots' --format pe-exe -o $Bridge --net-loopback-only | Out-Null
 }
 
 $bridgeProc = $null

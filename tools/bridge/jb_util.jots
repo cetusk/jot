@@ -1,4 +1,4 @@
-@const bytes JB_LIT = utf8("SystemRootUSERPROFILELOCALAPPDATAAPPDATAHOMEPATH\\.local\\bin\\claude.exe\\Programs\\OpenAI\\Codex\\bin\\codex.exe\\npm\\node_modules\\@google\\gemini-cli\\bundle\\gemini.js/.local/bin/claudeclaude.execodex.exenode.execlaudecodexgemini-p\0--tools\0\0--no-session-persistence\0--output-format\0text\0exec\0-s\0read-only\0--ephemeral\0--skip-git-repo-check\0-\0-p\0\0-o\0text\0--approval-mode\0plan\0")
+@const bytes JB_LIT = utf8("SystemRootUSERPROFILELOCALAPPDATAAPPDATAHOMEPATH\\.local\\bin\\claude.exe\\Programs\\OpenAI\\Codex\\bin\\codex.exe\\npm\\node_modules\\@google\\gemini-cli\\bundle\\gemini.js/.local/bin/claudeclaude.execodex.exenode.execlaudecodexgemini-p\0--tools\0\0--no-session-persistence\0--output-format\0text\0exec\0-s\0read-only\0--ephemeral\0--skip-git-repo-check\0-\0-p\0\0-o\0text\0--approval-mode\0plan\0--model\0--effort\0-m\0-c\0model_reasoning_effort=-\0")
 
 @fn jb_lit_eq(B:region<u8,N>, N:u64, at:u64, len:u64, loff:u64, llen:u64) -> u64 {
   proof.stack_bound(192)
@@ -806,6 +806,95 @@
   %np2:u64 = select.scalar(%cl, %np1, 28000)
   store.scalar(W, 18, %np2)
   wave.return_void
+}
+
+@fn jb_argv_add_tmp(Tmp:region_mut<u8,131072>, W:region_mut<u64,1024>, src_off:u64, len:u64) -> void {
+  proof.stack_bound(192)
+  %pos:u64 = load.scalar<u64>(W, 18)
+  %z:u64 = const.u64(0)
+  wave.while iter(%k = %z) -> (%kE) {
+    proof.terminates(max_steps = 128)
+    %go:bool = cmp.lt(%k, len)
+    wave.cond(%go)
+    %si0:u64 = iadd(src_off, %k)
+    %si:u64 = bit.and(%si0, 131071)
+    %di0:u64 = iadd(%pos, %k)
+    %dok:bool = cmp.lt(%di0, 28000)
+    wave.if (%dok) {
+      %b8:u8 = load.scalar<u8>(Tmp, %si)
+      %di1:u64 = iadd(65536, %di0)
+      %di:u64 = bit.and(%di1, 131071)
+      store.scalar(Tmp, %di, %b8)
+    }
+    %k1:u64 = iadd(%k, 1)
+    wave.yield(%k1)
+  }
+  %np:u64 = iadd(%pos, len)
+  %dok2:bool = cmp.lt(%np, 28000)
+  wave.if (%dok2) {
+    %di2_0:u64 = iadd(65536, %np)
+    %di2:u64 = bit.and(%di2_0, 131071)
+    %zb:u8 = const.u8(0)
+    store.scalar(Tmp, %di2, %zb)
+  }
+  %np1:u64 = iadd(%np, 1)
+  %cl:bool = cmp.lt(%np1, 28000)
+  %np2:u64 = select.scalar(%cl, %np1, 28000)
+  store.scalar(W, 18, %np2)
+  wave.return_void
+}
+
+@fn jb_safe_submodel(Tmp:region<u8,131072>, off:u64, len:u64) -> u64 {
+  proof.stack_bound(192)
+  %ok1:bool = cmp.gt(len, 0)
+  %ok2:bool = cmp.le(len, 64)
+  %okl:bool = bit.and(%ok1, %ok2)
+  %lim:u64 = select.scalar(%okl, len, 0)
+  %z:u64 = const.u64(0)
+  %one:u64 = const.u64(1)
+  wave.while iter(%k = %z, %good = %one) -> (%kE, %goodE) {
+    proof.terminates(max_steps = 64)
+    %g1:bool = cmp.lt(%k, %lim)
+    %g2:bool = cmp.eq(%good, 1)
+    %go:bool = bit.and(%g1, %g2)
+    wave.cond(%go)
+    %si0:u64 = iadd(off, %k)
+    %si:u64 = bit.and(%si0, 131071)
+    %b8:u8 = load.scalar<u8>(Tmp, %si)
+    %c:u64 = cast.zext<u64>(%b8)
+    %d0:bool = cmp.ge(%c, 48)
+    %d1:bool = cmp.le(%c, 57)
+    %is_d:bool = bit.and(%d0, %d1)
+    %u0:bool = cmp.ge(%c, 65)
+    %u1:bool = cmp.le(%c, 90)
+    %is_u:bool = bit.and(%u0, %u1)
+    %l0:bool = cmp.ge(%c, 97)
+    %l1:bool = cmp.le(%c, 122)
+    %is_l:bool = bit.and(%l0, %l1)
+    %is_dash:bool = cmp.eq(%c, 45)
+    %is_dot:bool = cmp.eq(%c, 46)
+    %is_und:bool = cmp.eq(%c, 95)
+    %is_col:bool = cmp.eq(%c, 58)
+    %is_sl:bool = cmp.eq(%c, 47)
+    %a0:bool = bit.or(%is_d, %is_u)
+    %a1:bool = bit.or(%a0, %is_l)
+    %a2:bool = bit.or(%is_dash, %is_dot)
+    %a3:bool = bit.or(%is_und, %is_col)
+    %a4:bool = bit.or(%a2, %a3)
+    %a5:bool = bit.or(%a4, %is_sl)
+    %okc0:bool = bit.or(%a1, %a5)
+    %is_first:bool = cmp.eq(%k, 0)
+    %lead_dash:bool = bit.and(%is_first, %is_dash)
+    %not_ld:bool = bit.xor(%lead_dash, 1)
+    %okc:bool = bit.and(%okc0, %not_ld)
+    %ng:u64 = select.scalar(%okc, 1, 0)
+    %k1:u64 = iadd(%k, 1)
+    wave.yield(%k1, %ng)
+  }
+  %okg:bool = cmp.eq(%goodE, 1)
+  %all:bool = bit.and(%okl, %okg)
+  %res:u64 = select.scalar(%all, len, 0)
+  wave.return(%res)
 }
 
 @fn jb_run_proc(Path:region_mut<u8,16384>, plen:u64, Tmp:region_mut<u8,131072>, Out:region_mut<u8,131072>, W:region_mut<u64,1024>, in_len:u64) -> u64 {

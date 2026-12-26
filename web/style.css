@@ -452,10 +452,11 @@ body.os-desktop-mode > header.bar { display: none; }
 .nt-area { flex: 1; resize: none; border: none; background: #0a0d14; color: #e8f0fb; padding: 12px 14px; font: 13.5px/1.6 var(--sans); outline: none; }
 .st-out { margin: 0; flex: 0 0 84px; overflow: auto; background: #070a10; border-top: 1px solid var(--jot-edge); padding: 8px 10px; font: 11px/1.4 var(--mono); color: #8ad6c5; white-space: pre-wrap; }
 
-.tm-out { flex: 1; margin: 0; padding: 10px 12px; overflow: auto; background: #07090f; color: #b8f1dc; font: 12px/1.45 var(--mono); white-space: pre-wrap; }
-.tm-form { display: flex; align-items: center; gap: 8px; padding: 7px 10px; background: #0d111a; border-top: 1px solid var(--jot-edge); }
+.tm-out { flex: 1; margin: 0; padding: 10px 12px; overflow: auto; background: #07090f; color: #b8f1dc; font: 12px/1.45 var(--mono); white-space: pre-wrap; cursor: text; }
+.tm-form { display: flex; align-items: center; gap: 8px; padding: 10px 12px; background: #0d111a; border-top: 1px solid var(--jot-edge); cursor: text; }
+.tm-form:focus-within { background: #111724; border-top-color: rgba(240, 168, 72, .45); }
 .tm-prompt { font: 700 12px var(--mono); color: var(--jot-accent); white-space: nowrap; }
-.tm-form input { flex: 1; background: transparent; border: none; color: #eef7ff; font: 12px var(--mono); outline: none; }
+.tm-form input { flex: 1; background: transparent; border: none; color: #eef7ff; font: 12.5px var(--mono); outline: none; }
 
 /* AI Hub & Devices Grid */
 .hub-wrap { flex: 1; overflow: auto; padding: 12px; display: flex; flex-direction: column; gap: 10px; }
@@ -470,6 +471,8 @@ body.os-desktop-mode > header.bar { display: none; }
 .hub-box { background: #0c1019; border: 1px solid var(--jot-edge); border-radius: 4px; padding: 10px; display: flex; flex-direction: column; gap: 8px; }
 .hub-box h3 { margin: 0; font: 600 12px var(--sans); }
 .ai-chips { display: flex; flex-wrap: wrap; gap: 5px; }
+.ai-tune-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; font: 11.5px var(--mono); color: #c4d2e4; }
+.ai-tune-row label { display: inline-flex; align-items: center; gap: 6px; }
 .ai-win-form { display: flex; flex-direction: column; gap: 7px; }
 .ai-win-form textarea { background: #070a10; color: #eaf3ff; border: 1px solid var(--line); border-radius: 4px; padding: 8px 10px; font: 12.5px var(--sans); resize: none; }
 .ai-win-actions { display: flex; align-items: center; justify-content: space-between; gap: 8px; }

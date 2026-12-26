@@ -7,7 +7,7 @@
 @unit jotbridge
 @cap.grant(stdio, fs_read, fs_write, args, env, net, clock, random, proc)
 
-@const bytes JB_STR = utf8("usage: jotbridge [--serve] [--mcp] [--port <0..65535>] [--allow-cli <csv>] [--mock-exe <path>] [--mock-arg <arg>] [--tools-dir <dir>] [--web-dir <dir>] [--timeout-ms <ms>]\n--serve--mcp--port--allow-cli--mock-exe--mock-arg--tools-dir--web-dir--timeout-ms--helpbin/purebin/webJOT BRIDGE LISTENING http://127.0.0.1:/\nJOT BRIDGE STOPPED\njotbridge: cannot listen on 127.0.0.1\nHTTP/1.1 200 OK\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: HTTP/1.1 405 Method Not Allowed\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: HTTP/1.1 413 Payload Too Large\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: HTTP/1.1 502 Bad Gateway\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: \r\n\r\n/api/tags/api/chat/api/shutdown{\"ok\":false,\"error\":\"forbidden\"}{\"ok\":false,\"error\":\"not found\"}{\"ok\":false,\"error\":\"method not allowed\"}{\"ok\":false,\"error\":\"bad request\"}{\"ok\":false,\"error\":\"payload too large\"}{\"ok\":false,\"error\":\"cli unavailable or failed\"}{\"ok\":true,\"shutting_down\":true}{\"models\":[]}{\"name\":\"cli:claude\",\"model\":\"cli:claude\",\"details\":{\"family\":\"subscription-cli\",\"provider\":\"claude\"}}{\"name\":\"cli:codex\",\"model\":\"cli:codex\",\"details\":{\"family\":\"subscription-cli\",\"provider\":\"codex\"}}{\"name\":\"cli:gemini\",\"model\":\"cli:gemini\",\"details\":{\"family\":\"subscription-cli\",\"provider\":\"gemini\"}}{\"name\":\"cli:mock\",\"model\":\"cli:mock\",\"details\":{\"family\":\"subscription-cli\",\"provider\":\"mock\"}}cli:claudecli:codexcli:geminicli:mock{\"model\":\"\",\"message\":{\"role\":\"assistant\",\"content\":\"\"},\"done\":true}hostorigin127.0.0.1localhosthttp://modelcontentidmethodnamesourceinitializetools/listtools/callnotifications/jot_app_abijot_verifyjot_compile_wasmjot_push_app{\"jsonrpc\":\"2.0\",\"id\":,\"result\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"jot-os-mcp\",\"version\":\"4.14\"}}}\n,\"result\":{\"tools\":[{\"name\":\"jot_app_abi\",\"description\":\"Return jot OS Practical App ABI v1/v2 and 9 verified lib/*.jots signatures\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},{\"name\":\"jot_verify\",\"description\":\"Verify .jots source via pure-.jots jotverify SMT solver\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"source\":{\"type\":\"string\"}},\"required\":[\"source\"]}},{\"name\":\"jot_compile_wasm\",\"description\":\"Verify and compile .jots source to JOT-WASM-CERT/1 WebAssembly\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"source\":{\"type\":\"string\"}},\"required\":[\"source\"]}},{\"name\":\"jot_push_app\",\"description\":\"Verify, compile, and push a certified .jots app into jot OS --web-dir\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"source\":{\"type\":\"string\"}},\"required\":[\"source\"]}}]}}\n,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"\"}],\"isError\":false}}\n\"}],\"isError\":true}}\n,\"error\":{\"code\":-32601,\"message\":\"method not found\"}}\njot OS ABI v2 (256x256 + Keyboard + Audio): @cap.grant(none), req proof.zero_alloc(), @axiom spec(Fb:region_mut<u32,65536>, State:region_mut<u64,8192>, Audio:region_mut<i32,1024>, Tick:u64, Ptr:u64, Keys:u64, ParamA:u64, ParamB:u64) -> u64. VFS libs: lib/{audio,bytes,crypto,ecs,gfx2d,math,prng,sort,ui}.jots. ABI v1 (128x128) also supported./jotverify/jotc_wasm.exe--json\0-o\0--verify-wasm\0--caps\00\0--zero-alloc\0/jot_mcp_.jots.wasm/mcp_app.jots/mcp_app.json{\"schema\":\"jot.mcp.app/1\",\"name\":\"\",\"file\":\"mcp_app.jots\",\"verified\":true,\"ts\":}\npushed mcp_app.jots (JOT-WASM-CERT/1 VERIFIED): mcp_app")
+@const bytes JB_STR = utf8("usage: jotbridge [--serve] [--mcp] [--port <0..65535>] [--allow-cli <csv>] [--mock-exe <path>] [--mock-arg <arg>] [--tools-dir <dir>] [--web-dir <dir>] [--timeout-ms <ms>]\n--serve--mcp--port--allow-cli--mock-exe--mock-arg--tools-dir--web-dir--timeout-ms--helpbin/purebin/webJOT BRIDGE LISTENING http://127.0.0.1:/\nJOT BRIDGE STOPPED\njotbridge: cannot listen on 127.0.0.1\nHTTP/1.1 200 OK\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: HTTP/1.1 405 Method Not Allowed\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: HTTP/1.1 413 Payload Too Large\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: HTTP/1.1 502 Bad Gateway\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: \r\n\r\n/api/tags/api/chat/api/shutdown{\"ok\":false,\"error\":\"forbidden\"}{\"ok\":false,\"error\":\"not found\"}{\"ok\":false,\"error\":\"method not allowed\"}{\"ok\":false,\"error\":\"bad request\"}{\"ok\":false,\"error\":\"payload too large\"}{\"ok\":false,\"error\":\"cli unavailable or failed\"}{\"ok\":true,\"shutting_down\":true}{\"models\":[]}{\"name\":\"cli:claude\",\"model\":\"cli:claude\",\"details\":{\"family\":\"subscription-cli\",\"provider\":\"claude\"}}{\"name\":\"cli:codex\",\"model\":\"cli:codex\",\"details\":{\"family\":\"subscription-cli\",\"provider\":\"codex\"}}{\"name\":\"cli:gemini\",\"model\":\"cli:gemini\",\"details\":{\"family\":\"subscription-cli\",\"provider\":\"gemini\"}}{\"name\":\"cli:mock\",\"model\":\"cli:mock\",\"details\":{\"family\":\"subscription-cli\",\"provider\":\"mock\"}}cli:claudecli:codexcli:geminicli:mock{\"model\":\"\",\"message\":{\"role\":\"assistant\",\"content\":\"\"},\"done\":true}hostorigin127.0.0.1localhosthttp://modelcontentidmethodnamesourceinitializetools/listtools/callnotifications/jot_app_abijot_verifyjot_compile_wasmjot_push_app{\"jsonrpc\":\"2.0\",\"id\":,\"result\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"jot-os-mcp\",\"version\":\"4.14\"}}}\n,\"result\":{\"tools\":[{\"name\":\"jot_app_abi\",\"description\":\"Return jot OS Practical App ABI v1/v2 and 9 verified lib/*.jots signatures\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},{\"name\":\"jot_verify\",\"description\":\"Verify .jots source via pure-.jots jotverify SMT solver\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"source\":{\"type\":\"string\"}},\"required\":[\"source\"]}},{\"name\":\"jot_compile_wasm\",\"description\":\"Verify and compile .jots source to JOT-WASM-CERT/1 WebAssembly\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"source\":{\"type\":\"string\"}},\"required\":[\"source\"]}},{\"name\":\"jot_push_app\",\"description\":\"Verify, compile, and push a certified .jots app into jot OS --web-dir\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"source\":{\"type\":\"string\"}},\"required\":[\"source\"]}}]}}\n,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"\"}],\"isError\":false}}\n\"}],\"isError\":true}}\n,\"error\":{\"code\":-32601,\"message\":\"method not found\"}}\njot OS ABI v2 (256x256 + Keyboard + Audio): @cap.grant(none), req proof.zero_alloc(), @axiom spec(Fb:region_mut<u32,65536>, State:region_mut<u64,8192>, Audio:region_mut<i32,1024>, Tick:u64, Ptr:u64, Keys:u64, ParamA:u64, ParamB:u64) -> u64. VFS libs: lib/{audio,bytes,crypto,ecs,gfx2d,math,prng,sort,ui}.jots. ABI v1 (128x128) also supported./jotverify/jotc_wasm.exe--json\0-o\0--verify-wasm\0--caps\00\0--zero-alloc\0/jot_mcp_.jots.wasm/mcp_app.jots/mcp_app.json{\"schema\":\"jot.mcp.app/1\",\"name\":\"\",\"file\":\"mcp_app.jots\",\"verified\":true,\"ts\":}\npushed mcp_app.jots (JOT-WASM-CERT/1 VERIFIED): mcp_appsubmodeleffortlowmediumhighmaxxhigh")
 
 @fn jb_str_out(Out:region_mut<u8,131072>, W:region_mut<u64,1024>, off:u64, len:u64) -> void {
   proof.stack_bound(256)
@@ -655,6 +655,40 @@
     }
     wave.yield(%nc, %np)
   }
+  store.scalar(W, 21, 0)
+  store.scalar(W, 22, 0)
+  call.direct(jb_str_to_key, %Key, 3706, 8)
+  %smp:u64 = call.direct(jb_find_key_str, Req, boff, bend, %Key, 8)
+  %has_sm:bool = cmp.ne(%smp, %none)
+  wave.if (%has_sm) {
+    %smp1:u64 = iadd(%smp, 1)
+    %sml0:u64 = call.direct(jb_json_unesc, Req, %smp1, bend, Tmp, 98560, 64)
+    %sml:u64 = call.direct(jb_safe_submodel, Tmp, 98560, %sml0)
+    store.scalar(W, 21, %sml)
+  }
+  call.direct(jb_str_to_key, %Key, 3714, 6)
+  %efp:u64 = call.direct(jb_find_key_str, Req, boff, bend, %Key, 6)
+  %has_ef:bool = cmp.ne(%efp, %none)
+  wave.if (%has_ef) {
+    %efp1:u64 = iadd(%efp, 1)
+    %efl:u64 = call.direct(jb_json_unesc, Req, %efp1, bend, Tmp, 98688, 16)
+    %el1:u64 = call.direct(jb_str_eq, Tmp, 131072, 98688, %efl, 3720, 3)
+    %el2:u64 = call.direct(jb_str_eq, Tmp, 131072, 98688, %efl, 3723, 6)
+    %el3:u64 = call.direct(jb_str_eq, Tmp, 131072, 98688, %efl, 3729, 4)
+    %el4:u64 = call.direct(jb_str_eq, Tmp, 131072, 98688, %efl, 3733, 3)
+    %el5:u64 = call.direct(jb_str_eq, Tmp, 131072, 98688, %efl, 3736, 5)
+    %be1:bool = cmp.eq(%el1, 1)
+    %be2:bool = cmp.eq(%el2, 1)
+    %be3:bool = cmp.eq(%el3, 1)
+    %be4:bool = cmp.eq(%el4, 1)
+    %be5:bool = cmp.eq(%el5, 1)
+    %ev1:u64 = select.scalar(%be1, 1, 0)
+    %ev2:u64 = select.scalar(%be2, 2, %ev1)
+    %ev3:u64 = select.scalar(%be3, 3, %ev2)
+    %ev4:u64 = select.scalar(%be4, 4, %ev3)
+    %ev5:u64 = select.scalar(%be5, 5, %ev4)
+    store.scalar(W, 22, %ev5)
+  }
   store.scalar(W, 19, %plenE)
   wave.return(%mid)
 }
@@ -705,15 +739,57 @@
       %is_c:bool = cmp.eq(%mid, 1)
       %is_x:bool = cmp.eq(%mid, 2)
       %is_g:bool = cmp.eq(%mid, 3)
+      %smlen:u64 = load.scalar<u64>(W, 21)
+      %has_sub:bool = cmp.gt(%smlen, 0)
+      %eff_id:u64 = load.scalar<u64>(W, 22)
+      %has_eff:bool = cmp.gt(%eff_id, 0)
       wave.if (%is_c) -> (%exel:u64) {
         %el1:u64 = call.direct(jb_load_cli_exe, Path, Cli, W, 0)
         call.direct(jb_argv_add_lit, Tmp, W, 221, 58)
+        wave.if (%has_sub) {
+          call.direct(jb_argv_add_lit, Tmp, W, 366, 8)
+          call.direct(jb_argv_add_tmp, Tmp, W, 98560, %smlen)
+        }
+        wave.if (%has_eff) {
+          call.direct(jb_argv_add_lit, Tmp, W, 374, 9)
+          %ec1:bool = cmp.eq(%eff_id, 1)
+          %ec2:bool = cmp.eq(%eff_id, 2)
+          %ec3:bool = cmp.eq(%eff_id, 3)
+          %eo1:u64 = select.scalar(%ec1, 3720, 3733)
+          %eo2:u64 = select.scalar(%ec2, 3723, %eo1)
+          %eo3:u64 = select.scalar(%ec3, 3729, %eo2)
+          %el_1:u64 = select.scalar(%ec1, 3, 3)
+          %el_2:u64 = select.scalar(%ec2, 6, %el_1)
+          %el_3:u64 = select.scalar(%ec3, 4, %el_2)
+          call.direct(jb_argv_add_str, Tmp, W, %eo3, %el_3)
+          call.direct(jb_argv_add_lit, Tmp, W, 373, 1)
+        }
         wave.yield(%el1)
       }
       wave.else {
         wave.if (%is_x) -> (%el2:u64) {
           %el2a:u64 = call.direct(jb_load_cli_exe, Path, Cli, W, 1)
-          call.direct(jb_argv_add_lit, Tmp, W, 279, 54)
+          call.direct(jb_argv_add_lit, Tmp, W, 279, 52)
+          wave.if (%has_sub) {
+            call.direct(jb_argv_add_lit, Tmp, W, 383, 3)
+            call.direct(jb_argv_add_tmp, Tmp, W, 98560, %smlen)
+          }
+          wave.if (%has_eff) {
+            call.direct(jb_argv_add_lit, Tmp, W, 386, 3)
+            call.direct(jb_argv_add_lit, Tmp, W, 389, 23)
+            %ex1:bool = cmp.eq(%eff_id, 1)
+            %ex2:bool = cmp.eq(%eff_id, 2)
+            %ex5:bool = cmp.eq(%eff_id, 5)
+            %xo1:u64 = select.scalar(%ex1, 3720, 3729)
+            %xo2:u64 = select.scalar(%ex2, 3723, %xo1)
+            %xo3:u64 = select.scalar(%ex5, 3736, %xo2)
+            %xl1:u64 = select.scalar(%ex1, 3, 4)
+            %xl2:u64 = select.scalar(%ex2, 6, %xl1)
+            %xl3:u64 = select.scalar(%ex5, 5, %xl2)
+            call.direct(jb_argv_add_str, Tmp, W, %xo3, %xl3)
+            call.direct(jb_argv_add_lit, Tmp, W, 373, 1)
+          }
+          call.direct(jb_argv_add_lit, Tmp, W, 412, 2)
           wave.yield(%el2a)
         }
         wave.else {
@@ -726,6 +802,10 @@
               call.direct(jb_argv_add_mem, Tmp, W, Cli, 12288, %jsl)
             }
             call.direct(jb_argv_add_lit, Tmp, W, 333, 33)
+            wave.if (%has_sub) {
+              call.direct(jb_argv_add_lit, Tmp, W, 383, 3)
+              call.direct(jb_argv_add_tmp, Tmp, W, 98560, %smlen)
+            }
             wave.yield(%el3a)
           }
           wave.else {

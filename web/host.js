@@ -137,18 +137,30 @@ async function callAiProvider(config, messages, fetchImpl = fetch) {
 
   if (provider === 'ollama') {
     const url = config.endpoint || DEFAULT_ENDPOINTS.ollama;
+    const bodyObj = { model, messages, stream: false, options: { temperature: 0.25 } };
+    if (config.submodel) bodyObj.submodel = String(config.submodel).trim();
+    if (config.effort) bodyObj.effort = String(config.effort).trim();
     const r = await fetchImpl(url, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ model, messages, stream: false, options: { temperature: 0.25 } }),
+      body: JSON.stringify(bodyObj),
     });
     const text = await r.text();
     let data = null;
     try { data = JSON.parse(text); } catch { /* non-JSON error */ }
-    if (!r.ok) throw new Error('Ollama HTTP ' + r.status + ': ' + (data && data.error ? data.error : text.slice(0, 160)));
+    if (!r.ok) {
+      const detail = data && data.error ? data.error : text.slice(0, 160);
+      if (model.startsWith('cli:')) {
+        const hint = r.status === 502
+          ? 'CLI timed out or returned an error (try a faster model / lower Effort, or verify CLI login)'
+          : detail;
+        throw new Error('Local AI Bridge (' + model + (config.submodel ? ' / ' + config.submodel : '') + ') HTTP ' + r.status + ': ' + hint);
+      }
+      throw new Error('Ollama HTTP ' + r.status + ': ' + detail);
+    }
     const content = data && data.message && typeof data.message.content === 'string'
       ? data.message.content : (data && typeof data.response === 'string' ? data.response : '');
-    if (!content) throw new Error('Ollama returned an empty response');
+    if (!content) throw new Error((model.startsWith('cli:') ? 'Local AI Bridge' : 'Ollama') + ' returned an empty response');
     return content;
   }
 

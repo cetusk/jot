@@ -9,7 +9,17 @@ PURE="${ROOT}/bin/pure"
 WEB="${ROOT}/bin/web"
 
 [[ -x "${PURE}/jotos" ]] || { echo "Missing ${PURE}/jotos. Run: bash scripts/bootstrap_pure.sh" >&2; exit 1; }
-[[ -f "${WEB}/jot_os_desk.wasm" ]] || bash "${ROOT}/scripts/build_os_web.sh" --tools-dir "${PURE}" --out-dir "${WEB}"
+if [[ ! -f "${WEB}/jot_os_desk.wasm" ]]; then
+    bash "${ROOT}/scripts/build_os_web.sh" --tools-dir "${PURE}" --out-dir "${WEB}"
+else
+    cp -f "${ROOT}/web/"* "${WEB}/"
+fi
+if [[ "${NO_BRIDGE}" != "1" && -x "${PURE}/jotbuild" ]]; then
+    if [[ ! -x "${PURE}/jotbridge" || "${ROOT}/tools/jotbridge.jots" -nt "${PURE}/jotbridge" || "${ROOT}/tools/bridge/jb_util.jots" -nt "${PURE}/jotbridge" ]]; then
+        echo "[jot-os] Rebuilding jotbridge from pure .jots sources..."
+        "${PURE}/jotbuild" "${ROOT}/tools/jotbridge.jots" --format elf-exe -o "${PURE}/jotbridge" --net-loopback-only >/dev/null
+    fi
+fi
 
 BRIDGE_PID=""
 cleanup() {

@@ -96,8 +96,66 @@
   let termHistory = [];
   let termHistIdx = 0;
   let lastAiScan = { relayOk: false, latencyMs: 0, discovered: [] };
-  let activeAiChoice = { provider: 'ollama', model: '' };
+  let activeAiChoice = { provider: 'ollama', model: '', submodel: '', effort: '' };
   let lastHwProbe = null;
+
+  const AI_SUBMODELS = {
+    'cli:claude': [
+      { v: '', label: 'Default (Claude CLI)' },
+      { v: 'sonnet', label: 'Claude Sonnet (fast & balanced)' },
+      { v: 'opus', label: 'Claude Opus (deepest)' },
+      { v: 'haiku', label: 'Claude Haiku (fastest)' },
+      { v: 'claude-sonnet-4-6', label: 'claude-sonnet-4-6' },
+      { v: 'claude-opus-4-6', label: 'claude-opus-4-6' },
+      { v: 'claude-haiku-4-5', label: 'claude-haiku-4-5' },
+    ],
+    'cli:codex': [
+      { v: '', label: 'Default (Codex CLI)' },
+      { v: 'gpt-5.4', label: 'gpt-5.4' },
+      { v: 'gpt-5.3-codex', label: 'gpt-5.3-codex' },
+      { v: 'o4-mini', label: 'o4-mini (fast)' },
+      { v: 'gpt-4.1', label: 'gpt-4.1' },
+    ],
+    'cli:gemini': [
+      { v: '', label: 'Default (Gemini CLI)' },
+      { v: 'gemini-2.5-pro', label: 'gemini-2.5-pro' },
+      { v: 'gemini-2.5-flash', label: 'gemini-2.5-flash (fast)' },
+      { v: 'gemini-2.5-flash-lite', label: 'gemini-2.5-flash-lite' },
+    ],
+    gemini: [
+      { v: 'gemini-2.5-flash', label: 'gemini-2.5-flash' },
+      { v: 'gemini-2.5-pro', label: 'gemini-2.5-pro' },
+      { v: 'gemini-2.5-flash-lite', label: 'gemini-2.5-flash-lite' },
+    ],
+    openai: [
+      { v: 'gpt-4.1-mini', label: 'gpt-4.1-mini' },
+      { v: 'gpt-4.1', label: 'gpt-4.1' },
+      { v: 'o4-mini', label: 'o4-mini' },
+    ],
+    anthropic: [
+      { v: 'claude-sonnet-4-6', label: 'claude-sonnet-4-6' },
+      { v: 'claude-opus-4-6', label: 'claude-opus-4-6' },
+      { v: 'claude-haiku-4-5', label: 'claude-haiku-4-5' },
+    ],
+  };
+  const AI_EFFORTS = {
+    'cli:claude': [
+      { v: '', label: 'Default' },
+      { v: 'low', label: 'Low (fast)' },
+      { v: 'medium', label: 'Medium' },
+      { v: 'high', label: 'High' },
+      { v: 'max', label: 'Max' },
+    ],
+    'cli:codex': [
+      { v: '', label: 'Default' },
+      { v: 'low', label: 'Low (fast)' },
+      { v: 'medium', label: 'Medium' },
+      { v: 'high', label: 'High' },
+      { v: 'xhigh', label: 'Extra High (xhigh)' },
+    ],
+    'cli:gemini': [{ v: '', label: 'Default (auto)' }],
+    default: [{ v: '', label: 'Default' }],
+  };
 
   // Rolling 90-sample resource telemetry for Resource Monitor live graphs
   const resHistory = []; // { frameMs, totalUs, fps, pmm, audioPeak }
@@ -546,6 +604,7 @@
     win.el.style.zIndex = String(win.z);
     for (const w of windows.values()) w.el.classList.toggle('focused', w.id === winId);
     if (win.kind === 'wasm' && win.slotIdx >= 0) focusSlot(win.slotIdx);
+    if (winId === 'terminal') setTimeout(() => { const inp = $('tm-in'); if (inp) inp.focus(); }, 0);
     renderTaskStrip();
   }
 
@@ -635,6 +694,7 @@
           '<div class="wasm-win-foot">' +
             '<span id="desk-win-meta-' + slotIdx + '" class="dim">running</span>' +
             '<div class="wasm-foot-btns">' +
+              '<button type="button" class="ghost xs" data-act="restart" title="Restart app from initial state">↺ Restart</button>' +
               '<button type="button" class="ghost xs" data-act="pause">Pause</button>' +
               '<button type="button" class="xs" data-act="opt" title="Ask connected AI to optimize this running app">⚡ Tune</button>' +
             '</div>' +
@@ -653,6 +713,7 @@
         if (s.bgAudio && sys() && sys().getAudioState().muted) { sys().setMuted(false); renderVolumeUi(); }
       };
       cv.onpointerup = cv.onpointercancel = track;
+      win.bodyEl.querySelector('[data-act="restart"]').onclick = () => restartSlot(slotIdx);
       win.bodyEl.querySelector('[data-act="pause"]').onclick = () => togglePauseSlot(slotIdx);
       win.bodyEl.querySelector('[data-act="opt"]').onclick = () => optimizeSlotWithAi(slotIdx);
     }
@@ -749,6 +810,16 @@
     const w = windows.get('wasm-' + slotIdx);
     if (w) { w.el.remove(); windows.delete(w.id); }
     renderMonitorWindow(); renderRail(); renderTaskStrip();
+    if (lastVaultInfo.verified) saveVault(true).catch(() => {});
+  }
+
+  function restartSlot(slotIdx) {
+    const s = slots[slotIdx];
+    if (!s || s.state === 0) return;
+    if (s.stU8) s.stU8.fill(0);
+    s.tick = 0n;
+    if (s.state === 2) togglePauseSlot(slotIdx);
+    notify('↺ Restarted ' + s.label, 'ok');
   }
 
   function togglePauseSlot(slotIdx) {
@@ -1171,6 +1242,10 @@
         '<pre id="tm-out" class="tm-out">jot OS Shell 4.15C — type "help", "neofetch", "devices", "ai scan", "top", or "vol 80".\n</pre>' +
         '<form id="tm-form" class="tm-form"><span id="tm-prompt" class="tm-prompt">jot:/home$</span><input id="tm-in" type="text" autocomplete="off" spellcheck="false" placeholder="Command (Tab completes, ↑↓ history)…"></form>';
       const out = win.bodyEl.querySelector('#tm-out'), inp = win.bodyEl.querySelector('#tm-in'), prm = win.bodyEl.querySelector('#tm-prompt');
+      win.bodyEl.addEventListener('click', () => {
+        const sel = window.getSelection ? window.getSelection().toString() : '';
+        if (!sel) inp.focus();
+      });
       inp.onkeydown = e => {
         if (e.key === 'ArrowUp' && termHistory.length) {
           e.preventDefault();
@@ -1213,7 +1288,12 @@
     // Auto-select first available local AI if none selected yet
     const firstAvail = lastAiScan.discovered.find(d => d.available && d.provider !== 'browser');
     if (firstAvail && (!activeAiChoice.model || !lastAiScan.discovered.some(d => d.model === activeAiChoice.model && d.available))) {
-      activeAiChoice = { provider: firstAvail.provider, model: firstAvail.model };
+      activeAiChoice = {
+        provider: firstAvail.provider,
+        model: firstAvail.model,
+        submodel: firstAvail.model === 'cli:claude' ? 'sonnet' : '',
+        effort: firstAvail.model === 'cli:claude' || firstAvail.model === 'cli:codex' ? 'medium' : '',
+      };
     }
     renderAiHub();
     renderStatusBarPills();
@@ -1224,9 +1304,25 @@
     if (activeAiChoice.model) {
       let key = '';
       try { key = sessionStorage.getItem('jot_os_byok_key_' + activeAiChoice.provider) || ''; } catch {}
-      return { provider: activeAiChoice.provider, model: activeAiChoice.model, apiKey: key, maxRounds: 5 };
+      const isCli = activeAiChoice.provider === 'ollama' && activeAiChoice.model.startsWith('cli:');
+      return {
+        provider: activeAiChoice.provider,
+        model: isCli ? activeAiChoice.model : (activeAiChoice.submodel || activeAiChoice.model),
+        submodel: isCli ? (activeAiChoice.submodel || '') : '',
+        effort: activeAiChoice.effort || '',
+        apiKey: key,
+        maxRounds: 5,
+      };
     }
-    return window.jotAiBridge ? window.jotAiBridge.readAiConfig() : { provider: 'ollama', model: '', maxRounds: 5 };
+    return window.jotAiBridge ? window.jotAiBridge.readAiConfig() : { provider: 'ollama', model: '', submodel: '', effort: '', maxRounds: 5 };
+  }
+
+  function formatAiLabel(cfg = getActiveAiConfig()) {
+    if (!cfg || !cfg.model) return 'None connected';
+    const extras = [];
+    if (cfg.submodel) extras.push(cfg.submodel);
+    if (cfg.effort) extras.push('effort:' + cfg.effort);
+    return cfg.model + (extras.length ? ' (' + extras.join(' · ') + ')' : '');
   }
 
   async function askAiChat(question) {
@@ -1235,7 +1331,7 @@
     if (!bridge || !cfg.model) return 'No connected AI selected. Open AI Hub (✦) to scan local AIs or add a key.';
     try {
       const reply = await bridge.callAiProvider(cfg, [
-        { role: 'system', content: 'You are the integrated AI assistant inside jot OS. Answer concisely and clearly.' },
+        { role: 'system', content: 'You are the integrated AI assistant inside jot OS. Reply concisely in plain text. Never emit XML tool-call tags.' },
         { role: 'user', content: question },
       ]);
       return reply.trim();
@@ -1244,8 +1340,38 @@
     }
   }
 
+  function syncAiModelEffortSelects() {
+    const mSel = $('ai-hub-model'), mCus = $('ai-hub-model-custom'), eSel = $('ai-hub-effort');
+    if (!mSel || !eSel) return;
+    const key = activeAiChoice.model.startsWith('cli:') ? activeAiChoice.model : activeAiChoice.provider;
+    const mList = AI_SUBMODELS[key] || [{ v: activeAiChoice.model || '', label: activeAiChoice.model || 'Default' }];
+    const eList = AI_EFFORTS[key] || AI_EFFORTS.default;
+
+    mSel.replaceChildren(
+      ...mList.map(m => Object.assign(document.createElement('option'), { value: m.v, textContent: m.label })),
+      Object.assign(document.createElement('option'), { value: '__custom__', textContent: 'Custom model…' }),
+    );
+    const curSub = activeAiChoice.submodel || '';
+    if (mList.some(m => m.v === curSub)) {
+      mSel.value = curSub;
+      if (mCus) mCus.hidden = true;
+    } else if (curSub) {
+      mSel.value = '__custom__';
+      if (mCus) { mCus.hidden = false; mCus.value = curSub; }
+    } else {
+      mSel.value = mList[0].v;
+      if (mCus) mCus.hidden = true;
+    }
+
+    eSel.replaceChildren(...eList.map(e => Object.assign(document.createElement('option'), { value: e.v, textContent: e.label })));
+    eSel.disabled = eList.length <= 1;
+    eSel.value = eList.some(e => e.v === activeAiChoice.effort) ? activeAiChoice.effort : eList[0].v;
+    activeAiChoice.effort = eSel.value;
+    if ($('ai-active-lbl')) $('ai-active-lbl').textContent = 'Active: ' + formatAiLabel();
+  }
+
   function openAiHubWindow() {
-    const win = createOrFocusWindow({ id: 'ai', appId: 'ai', kind: 'native', title: 'AI Hub · Auto-Discovery & App Creator', icon: '✦', w: 640, h: 500, x: 220, y: 40 });
+    const win = createOrFocusWindow({ id: 'ai', appId: 'ai', kind: 'native', title: 'AI Hub · Auto-Discovery & App Creator', icon: '✦', w: 660, h: 550, x: 200, y: 28 });
     if (!win.bodyEl.dataset.wired) {
       win.bodyEl.dataset.wired = '1';
       win.bodyEl.innerHTML =
@@ -1256,47 +1382,97 @@
           '</div>' +
           '<div id="ai-cards" class="ai-cards"></div>' +
           '<div class="hub-box">' +
-            '<h3>Create a New Verified App by Describing What You Want</h3>' +
+            '<h3>Model &amp; Effort Tuning</h3>' +
+            '<div class="ai-tune-row">' +
+              '<label>Model <select id="ai-hub-model" class="os-sel"></select></label>' +
+              '<input id="ai-hub-model-custom" class="os-sel" type="text" placeholder="Enter model ID…" hidden>' +
+              '<label>Effort <select id="ai-hub-effort" class="os-sel"></select></label>' +
+            '</div>' +
+            '<h3>Chat with AI or Create a New Verified App</h3>' +
             '<div class="ai-chips">' +
               '<button type="button" class="xs" data-p="Bouncing neon balls physics toy with mouse gravity">Physics Toy</button>' +
               '<button type="button" class="xs" data-p="Pomodoro 25-minute countdown timer with Start Pause Reset">Pomodoro Timer</button>' +
               '<button type="button" class="xs" data-p="Pixel drawing pad with 4 color buttons and Clear">Pixel Paint</button>' +
-              '<button type="button" class="xs" data-p="Retro snake game with arrow keys and score">Snake Game</button>' +
+              '<button type="button" class="xs" data-p="Retro falling blocks puzzle game with arrow keys and score">Puzzle Game</button>' +
             '</div>' +
             '<form id="ai-win-form" class="ai-win-form">' +
-              '<textarea id="ai-win-prompt" rows="2" placeholder="作りたいアプリや、AI への質問を入力してください…"></textarea>' +
+              '<textarea id="ai-win-prompt" rows="2" placeholder="質問するか、作りたいアプリを入力してください（アプリ作成は右の緑ボタン）…"></textarea>' +
               '<div class="ai-win-actions">' +
-                '<span id="ai-active-lbl" class="dim xs-note">Active AI: scanning…</span>' +
+                '<span id="ai-active-lbl" class="dim xs-note">Active: scanning…</span>' +
                 '<div class="wasm-foot-btns">' +
-                  '<button type="button" class="xs" id="ai-chat-go">Ask AI</button>' +
-                  '<button type="submit" class="primary xs" id="ai-win-go">Build &amp; Install App</button>' +
+                  '<button type="button" class="xs" id="ai-chat-go" title="Ask a text question to the selected AI">Chat (Ask AI)</button>' +
+                  '<button type="submit" class="primary xs" id="ai-win-go" title="Generate, verify, compile, and launch a live app in jot OS">✦ Build &amp; Install App</button>' +
                 '</div>' +
               '</div>' +
             '</form>' +
-            '<pre id="ai-win-log" class="st-out">Ready — select an available AI above, then Ask AI or Build & Install App.</pre>' +
+            '<pre id="ai-win-log" class="st-out">Ready — "Chat (Ask AI)" replies in text; "✦ Build & Install App" builds & runs a verified OS app.</pre>' +
           '</div>' +
         '</div>';
       win.bodyEl.querySelector('#ai-rescan').onclick = () => refreshAiDiscovery();
       win.bodyEl.querySelectorAll('[data-p]').forEach(b => { b.onclick = () => { $('ai-win-prompt').value = b.dataset.p; }; });
+      win.bodyEl.querySelector('#ai-hub-model').onchange = e => {
+        const v = e.target.value;
+        const cus = $('ai-hub-model-custom');
+        if (v === '__custom__') {
+          if (cus) { cus.hidden = false; cus.focus(); }
+          activeAiChoice.submodel = cus ? cus.value.trim() : '';
+        } else {
+          if (cus) cus.hidden = true;
+          activeAiChoice.submodel = v;
+        }
+        if ($('ai-active-lbl')) $('ai-active-lbl').textContent = 'Active: ' + formatAiLabel();
+        renderStatusBarPills();
+      };
+      win.bodyEl.querySelector('#ai-hub-model-custom').oninput = e => {
+        activeAiChoice.submodel = e.target.value.trim();
+        if ($('ai-active-lbl')) $('ai-active-lbl').textContent = 'Active: ' + formatAiLabel();
+      };
+      win.bodyEl.querySelector('#ai-hub-effort').onchange = e => {
+        activeAiChoice.effort = e.target.value;
+        if ($('ai-active-lbl')) $('ai-active-lbl').textContent = 'Active: ' + formatAiLabel();
+      };
       win.bodyEl.querySelector('#ai-chat-go').onclick = async () => {
         const q = $('ai-win-prompt').value.trim();
         if (!q) return;
-        $('ai-win-log').textContent = 'Asking ' + (activeAiChoice.model || 'AI') + '…\n';
-        const ans = await askAiChat(q);
-        $('ai-win-log').textContent = ans;
+        const t0 = Date.now();
+        const label = formatAiLabel();
+        $('ai-chat-go').disabled = true; $('ai-win-go').disabled = true;
+        $('ai-win-log').textContent = 'Asking ' + label + '… (0s)\n';
+        const iv = setInterval(() => {
+          const sec = Math.floor((Date.now() - t0) / 1000);
+          if ($('ai-win-log')) $('ai-win-log').textContent = 'Asking ' + label + '… (' + sec + 's)\n';
+        }, 1000);
+        try {
+          const ans = await askAiChat(q);
+          $('ai-win-log').textContent = ans;
+        } finally {
+          clearInterval(iv);
+          $('ai-chat-go').disabled = false; $('ai-win-go').disabled = false;
+        }
       };
       win.bodyEl.querySelector('#ai-win-form').onsubmit = async ev => {
         ev.preventDefault();
         const prompt = $('ai-win-prompt').value.trim();
         if (!prompt) return;
-        $('ai-win-go').disabled = true;
-        $('ai-win-log').textContent = 'Synthesizing & mathematically proving your app…\n';
+        const t0 = Date.now();
+        const label = formatAiLabel();
+        $('ai-chat-go').disabled = true; $('ai-win-go').disabled = true;
+        $('ai-win-log').textContent = 'Building verified app via ' + label + '… (0s)\n';
+        const iv = setInterval(() => {
+          const sec = Math.floor((Date.now() - t0) / 1000);
+          if ($('ai-win-log') && $('ai-win-log').textContent.startsWith('Building verified app')) {
+            $('ai-win-log').textContent = 'Building verified app via ' + label + '… (' + sec + 's)\n';
+          }
+        }, 1000);
         try {
           const r = await createAppWithAi(prompt);
-          $('ai-win-log').textContent += r.ok
+          $('ai-win-log').textContent = r.ok
             ? 'Installed "' + r.unit + '" in ' + r.rounds + ' round(s)!'
             : 'Could not verify after ' + r.rounds + ' round(s): ' + r.reason;
-        } finally { $('ai-win-go').disabled = false; }
+        } finally {
+          clearInterval(iv);
+          $('ai-chat-go').disabled = false; $('ai-win-go').disabled = false;
+        }
       };
     }
     refreshAiDiscovery();
@@ -1306,7 +1482,8 @@
   function renderAiHub() {
     const cards = $('ai-cards');
     const lbl = $('ai-active-lbl');
-    if (lbl) lbl.textContent = 'Active AI: ' + (activeAiChoice.model || 'None connected');
+    if (lbl) lbl.textContent = 'Active: ' + formatAiLabel();
+    syncAiModelEffortSelects();
     if (!cards) return;
     cards.replaceChildren(...lastAiScan.discovered.map(d => {
       const isSelected = activeAiChoice.model === d.model && d.available;
@@ -1321,7 +1498,17 @@
         btn.type = 'button';
         btn.className = isSelected ? 'good xs' : 'xs';
         btn.textContent = isSelected ? 'Selected' : 'Use this AI';
-        btn.onclick = () => { activeAiChoice = { provider: d.provider, model: d.model }; renderAiHub(); renderStatusBarPills(); notify('Active AI -> ' + d.name, 'ok'); };
+        btn.onclick = () => {
+          activeAiChoice = {
+            provider: d.provider,
+            model: d.model,
+            submodel: d.model === 'cli:claude' ? 'sonnet' : '',
+            effort: d.model === 'cli:claude' || d.model === 'cli:codex' ? 'medium' : '',
+          };
+          renderAiHub();
+          renderStatusBarPills();
+          notify('Active AI -> ' + d.name, 'ok');
+        };
         card.appendChild(btn);
       }
       return card;
@@ -1688,7 +1875,7 @@
     const brain = window.jotAiBridge && window.jotAiBridge.exportBrainVault ? window.jotAiBridge.exportBrainVault() : null;
     const opt = window.jotOpt && window.jotOpt.exportVaultState ? window.jotOpt.exportVaultState() : null;
     return {
-      schema: 'jot.os.vault/1', savedAt: Date.now(), theme: currentTheme, focusedSlot, vfs,
+      schema: 'jot.os.vault/1', savedAt: Date.now(), theme: currentTheme, focusedSlot, activeAiChoice, vfs,
       slots: slots.map(s => ({ idx: s.idx, state: s.state, prio: s.prio, budgetUs: s.budgetUs, appId: s.appId })),
       ipcRoutes: ipcRoutes.map(r => ({ ep: r.ep, active: r.active, src: r.src, dst: r.dst })),
       savedApps, brain, opt,
@@ -1726,6 +1913,7 @@
     const obj = JSON.parse(rec.payload);
     if (obj.schema !== 'jot.os.vault/1') return { ok: false, reason: 'bad_schema' };
     if (obj.theme) setTheme(obj.theme);
+    if (obj.activeAiChoice && typeof obj.activeAiChoice === 'object') activeAiChoice = { provider: 'ollama', model: '', submodel: '', effort: '', ...obj.activeAiChoice };
     if (obj.vfs && typeof obj.vfs === 'object') vfs = { ...defaultVfs(), ...obj.vfs };
     if (Array.isArray(obj.savedApps)) for (const a of obj.savedApps) registerAppInLibrary({ ...a, builtin: false });
     if (obj.brain && window.jotAiBridge && window.jotAiBridge.importBrainVault) window.jotAiBridge.importBrainVault(obj.brain);
@@ -1847,6 +2035,7 @@
       if (s.state !== 1 || !s.fn) continue;
       if (dk.word(DW.slotBase + i * DW.slotStride + 11) > 0n) s.paramA = dk.word(DW.slotBase + i * DW.slotStride + 10) & 255n;
       const win = windows.get('wasm-' + i);
+      if (win && win.minimized && !s.bgAudio) continue;
       const isFocusedWasm = win && focusedWinId === win.id && !win.minimized;
       const keys = isFocusedWasm ? keysMask : 0n;
       const t0 = performance.now();
@@ -2028,15 +2217,10 @@
 
     const restored = await restoreVault(true);
     if (!restored.ok) {
-      await launchAppInSlot(0, 'breakout', { x: 24, y: 18, w: 344, h: 394 });
-      await launchAppInSlot(1, 'music',    { x: 384, y: 18, w: 344, h: 394 });
-      await launchAppInSlot(2, 'calc',     { x: 744, y: 18, w: 316, h: 374 });
       openNotesWindow('/home/Documents/Welcome.txt');
       const nw = windows.get('notes');
-      if (nw) { nw.x = 24; nw.y = 426; nw.w = 560; nw.h = 250; nw.el.style.left = nw.x + 'px'; nw.el.style.top = nw.y + 'px'; nw.el.style.width = nw.w + 'px'; nw.el.style.height = nw.h + 'px'; }
-      grantIpcRoute(0, 0, 1);
-      focusWindow('wasm-0');
-      notify('jot OS ready — Right-click anywhere for menu · 🔊 bottom-right for volume', 'ok');
+      if (nw) { nw.x = 36; nw.y = 28; nw.w = 600; nw.h = 370; nw.el.style.left = nw.x + 'px'; nw.el.style.top = nw.y + 'px'; nw.el.style.width = nw.w + 'px'; nw.el.style.height = nw.h + 'px'; }
+      notify('jot OS ready — Pick any app on the left rail · Right-click anywhere for menu', 'ok');
     } else {
       notify('Welcome back — SHA-256 verified workspace restored', 'ok');
     }
