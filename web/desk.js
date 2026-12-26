@@ -1441,18 +1441,21 @@
     return frag;
   }
 
+  function defaultChoiceForAi(d) {
+    const m = d.model || '';
+    if (m === 'cli:claude') return { provider: d.provider, model: m, submodel: 'claude-opus-5-6', effort: 'high' };
+    if (m === 'cli:codex') return { provider: d.provider, model: m, submodel: 'gpt-6.3-astra', effort: 'high' };
+    if (m === 'cli:gemini') return { provider: d.provider, model: m, submodel: 'auto', effort: '' };
+    return { provider: d.provider, model: m, submodel: '', effort: '' };
+  }
+
   async function refreshAiDiscovery() {
     if (!sys()) return lastAiScan;
     if (aiCallInFlight) { renderAiHub(); return lastAiScan; }
     lastAiScan = await sys().scanAvailableAis();
     const firstAvail = lastAiScan.discovered.find(d => d.available && d.provider !== 'browser');
     if (firstAvail && (!activeAiChoice.model || !lastAiScan.discovered.some(d => d.model === activeAiChoice.model && d.available))) {
-      activeAiChoice = {
-        provider: firstAvail.provider,
-        model: firstAvail.model,
-        submodel: firstAvail.model === 'cli:claude' ? 'claude-sonnet-5-6' : '',
-        effort: firstAvail.model === 'cli:claude' || firstAvail.model === 'cli:codex' ? 'medium' : '',
-      };
+      activeAiChoice = defaultChoiceForAi(firstAvail);
     }
     renderAiHub();
     renderStatusBarPills();
@@ -2001,15 +2004,10 @@
         btn.className = isSelected ? 'good xs' : 'xs';
         btn.textContent = isSelected ? 'Selected' : 'Use this AI';
         btn.onclick = () => {
-          activeAiChoice = {
-            provider: d.provider,
-            model: d.model,
-            submodel: d.model === 'cli:claude' ? 'claude-sonnet-5-6' : '',
-            effort: d.model === 'cli:claude' || d.model === 'cli:codex' ? 'medium' : '',
-          };
+          activeAiChoice = defaultChoiceForAi(d);
           renderAiHub();
           renderStatusBarPills();
-          notify('Active AI -> ' + d.name, 'ok');
+          notify('Active AI -> ' + formatAiLabel(), 'ok');
         };
         card.appendChild(btn);
       }
