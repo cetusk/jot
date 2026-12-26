@@ -287,53 +287,70 @@
   </div>
 </section>
 
-<section id="view-desk" class="os-desktop" hidden aria-label="jot OS Desktop Environment">
-  <div class="os-menubar">
-    <div class="os-mb-left">
+<section id="view-desk" class="jot-desktop" data-theme="obsidian" hidden aria-label="jot OS Desktop Environment">
+  <div class="jot-main-area">
+    <aside class="jot-rail-wrap" aria-label="Command rail">
+      <div class="rail-brand" title="jot OS">◈</div>
+      <nav id="os-rail" class="jot-rail"></nav>
+    </aside>
+
+    <div id="os-stage" class="jot-stage">
+      <div id="os-toast" class="os-toast" role="status"></div>
+    </div>
+  </div>
+
+  <footer class="jot-strip" aria-label="OS Status and Control Strip">
+    <div class="strip-left">
       <div class="os-menu-wrap">
-        <button id="os-menu-btn" type="button" class="os-mb-btn os-brand-btn">◈ jot OS</button>
+        <button id="os-menu-btn" type="button" class="strip-brand">◈ JOT</button>
         <div id="os-menu-pop" class="os-menu-pop" hidden>
-          <button id="os-menu-monitor" type="button">📊 System Monitor &amp; Security</button>
-          <button id="os-menu-save" type="button">🔒 Seal &amp; Save Workspace (SHA-256)</button>
+          <button id="os-menu-monitor" type="button">◈ Resource Monitor &amp; Shield</button>
+          <button id="os-menu-devices" type="button">⏣ Devices &amp; Interfaces</button>
+          <button id="os-menu-grid" type="button">⊞ Arrange Windows (Grid)</button>
+          <button id="os-menu-save" type="button">🔒 Seal &amp; Save Workspace</button>
           <hr>
-          <button id="os-menu-brain" type="button">🧠 Switch to Creative Brain Lab</button>
-          <button id="os-menu-opt" type="button">⚡ Switch to Self-Optimizer Lab</button>
+          <button id="os-menu-brain" type="button">Switch to Creative Brain Lab</button>
+          <button id="os-menu-opt" type="button">Switch to Self-Optimizer Lab</button>
           <hr>
           <button id="os-menu-shutdown" type="button" class="danger-item">⏻ Shut down local server</button>
         </div>
       </div>
-      <span id="os-bar-app" class="os-mb-app">Desktop</span>
+      <button id="os-bar-spot" type="button" class="strip-cmd" title="Quick launch (Ctrl+K)">⌘ Command <kbd>Ctrl+K</kbd></button>
+      <div id="os-task-chips" class="task-chips"></div>
     </div>
-    <div class="os-mb-center">
-      <button id="os-bar-spot" type="button" class="os-mb-search" title="Quick launch apps (Ctrl+K)">🔍 Search apps &amp; files… <kbd>Ctrl+K</kbd></button>
+    <div class="strip-right">
+      <div class="vol-wrap">
+        <button id="os-bar-sound" type="button" class="strip-pill" title="Master volume & mute">🔇 Muted</button>
+        <div id="os-vol-pop" class="vol-pop" hidden>
+          <div class="vol-head"><b>Master Volume</b><span id="vol-pct">75%</span></div>
+          <input id="vol-range" type="range" min="0" max="100" value="75">
+          <div class="vol-vu"><i id="vol-vu-fill"></i></div>
+          <div class="vol-foot">
+            <button id="vol-mute-btn" type="button" class="xs">Unmute</button>
+            <span class="dim xs-note">44.1 kHz</span>
+          </div>
+        </div>
+      </div>
+      <button id="os-bar-sys1" type="button" class="strip-pill" title="Live Resource Monitor & Self-Optimizer">◈ Balanced</button>
+      <button id="os-bar-dev" type="button" class="strip-pill" title="Hardware & Interface Detection">⏣ I/O</button>
+      <button id="os-bar-ai" type="button" class="strip-pill" title="AI Auto-Discovery Hub">✦ AI Hub</button>
+      <button id="os-bar-vault" type="button" class="strip-pill" title="Save & SHA-256 Seal Workspace">🔒 Save</button>
+      <span id="os-bar-clock" class="strip-clock">00:00</span>
     </div>
-    <div class="os-mb-right">
-      <button id="os-bar-sound" type="button" class="os-mb-pill" title="Enable 44.1 kHz WebAudio (Music Player plays in background)">🔇 Sound OFF</button>
-      <button id="os-bar-sys1" type="button" class="os-mb-pill" title="Live System 1 Self-Optimizer status (click for System Monitor)">⚡ Balanced</button>
-      <button id="os-bar-vault" type="button" class="os-mb-pill" title="Click to seal workspace & /home files with pure-.jots SHA-256">🔒 Save Vault</button>
-      <button id="os-bar-ai" type="button" class="os-mb-pill" title="Open AI App Creator (0 API key Subscription CLI)">✦ AI</button>
-      <span id="os-bar-clock" class="os-mb-clock">00:00</span>
-    </div>
-  </div>
+  </footer>
 
-  <div id="os-stage" class="os-stage">
-    <div id="os-icons" class="os-icons" aria-label="Desktop icons"></div>
-    <div id="os-toast" class="os-toast" role="status"></div>
-  </div>
-
-  <div class="os-dock-wrap">
-    <nav id="os-dock" class="os-dock" aria-label="Application dock"></nav>
-  </div>
+  <div id="os-ctx" class="os-ctx" hidden role="menu"></div>
 
   <div id="os-spotlight" class="os-spotlight" hidden>
     <div class="os-spot-card">
-      <input id="os-spot-in" type="text" placeholder="Type an app name (Music, Breakout, Code Studio, Terminal, Notes, Files…)" autocomplete="off">
+      <input id="os-spot-in" type="text" placeholder="Jump to app or tool (Files, Notes, Terminal, AI Hub, Music, Breakout, Devices…)" autocomplete="off">
       <div id="os-spot-list" class="os-spot-list"></div>
     </div>
   </div>
 </section>
 
 <script src="opt.js"></script>
+<script src="os_sys.js"></script>
 <script src="desk.js"></script>
 <script src="host.js"></script>
 </body>

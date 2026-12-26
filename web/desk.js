@@ -1,14 +1,14 @@
-// Phase 4.15B: Real Everyday jot OS Desktop Environment
-// Fullscreen OS shell with free-floating draggable/resizable windows, Top Menu Bar, Bottom Dock,
-// Spotlight (Ctrl+K), Persistent SHA-256 VFS (/home/...), Files, Notes, Code Studio (.jots IDE),
-// Terminal, Music Player (background 44.1 kHz WebAudio), Breakout, Wave Synth, Calculator,
-// AI App Creator (0 API key Subscription CLI / BYOK), and System Monitor.
-// Powered underneath by pure-.jots jot_os_desk.wasm (os_sched_ipc.jots + lib/crypto.jots SHA-256).
+// Phase 4.15C: Original jot OS Desktop Environment
+// Signature Command-Rail + Bottom Status-Strip OS design (non-macOS), zero .jots surface jargon,
+// right-click context menus, live GainNode volume mixer, graphical Resource Monitor, 30+ command
+// interactive Terminal (history/Tab/pipes), Browser<->Local PC drag-drop/import/export/clipboard,
+// AI Auto-Discovery Hub, and live Hardware & Interface Recognition.
 'use strict';
 
 (() => {
   const $ = id => typeof document !== 'undefined' ? document.getElementById(id) : null;
   const enc = new TextEncoder(), dec = new TextDecoder();
+  const sys = () => window.jotOsSys;
 
   const DCMD = {
     NOOP: 0, BOOT: 1, SLOT_SET: 2, TICK: 3, IPC_GRANT: 4, IPC_SEND: 5,
@@ -19,197 +19,104 @@
     totalExecUs: 6, frameBudget: 7, ipcDelivered: 10, ipcRevoked: 11, ipcRefused: 12, pmmInUse: 13,
     logLines: 20, escActive: 30, escSlot: 31, escCount: 32, sys2Swaps: 33,
     vaultHash64: 40, vaultSeals: 41, vaultOk: 42, vaultBad: 43,
-    slotBase: 64, slotStride: 16,
-    ipcBase: 160, ipcStride: 8,
-    telemetry: 256,
+    slotBase: 64, slotStride: 16, ipcBase: 160, ipcStride: 8, telemetry: 256,
   };
-  const REGIME_NAMES = ['Balanced', 'IPC Burst', 'Reject Storm', 'Sparse Stream', 'Dense Burst', 'Sched Storm'];
+  const REGIME_NAMES = ['Balanced', 'IPC Burst', 'Reject Storm', 'Sparse', 'Dense Burst', 'Sched Load'];
+  const THEMES = ['obsidian', 'ember', 'slate', 'deepsea'];
   const VAULT_LS_KEY = 'jot_os_vault_v1';
   const VAULT_IDB_NAME = 'jot_os_vault_db';
   const VAULT_IDB_STORE = 'snapshots';
 
   const WASM_BUILTIN = [
-    { id: 'music',    label: 'Music Player', icon: '🎵', path: 'apps/app_os_music.jots',    w: 360, h: 420, bgAudio: true,  desc: '3-track pure-.jots synthesizer music player & visualizer' },
-    { id: 'breakout', label: 'Breakout',     icon: '🎮', path: 'apps/app_os_breakout.jots', w: 360, h: 420, bgAudio: false, desc: 'Retro arcade game (Arrows/A/D or Mouse)' },
-    { id: 'synth',    label: 'Wave Synth',   icon: '🎹', path: 'apps/app_os_synth.jots',    w: 360, h: 420, bgAudio: false, desc: 'Playable keyboard synthesizer (Keys 1-8 / Mouse)' },
-    { id: 'calc',     label: 'Calculator',   icon: '🧮', path: 'apps/app_os_calc.jots',     w: 330, h: 390, bgAudio: false, desc: 'Verified calculator (Keys 0-9 / Mouse)' },
+    { id: 'music',    label: 'Music Player', icon: '♫', path: 'apps/app_os_music.jots',    w: 344, h: 404, bgAudio: true,  desc: '3-track synthesizer music player with live visualizer' },
+    { id: 'breakout', label: 'Breakout',     icon: '▣', path: 'apps/app_os_breakout.jots', w: 344, h: 404, bgAudio: false, desc: 'Retro arcade game (Arrow keys / A-D / Mouse)' },
+    { id: 'synth',    label: 'Wave Synth',   icon: '∿', path: 'apps/app_os_synth.jots',    w: 344, h: 404, bgAudio: false, desc: 'Live keyboard instrument (Keys 1-8 / Mouse)' },
+    { id: 'calc',     label: 'Calculator',   icon: '⊞', path: 'apps/app_os_calc.jots',     w: 320, h: 384, bgAudio: false, desc: 'Fast verified calculator (Keys 0-9 / Mouse)' },
   ];
 
+  // Everyday human-facing OS apps (no raw .jots IDE exposed on the primary desktop!)
   const NATIVE_APPS = [
-    { id: 'files',    label: 'Files',          icon: '📁', w: 560, h: 400, desc: 'Browse & manage files in persistent /home' },
-    { id: 'notes',    label: 'Notes',          icon: '📝', w: 520, h: 400, desc: 'Text & Markdown editor with Ctrl+S Vault save' },
-    { id: 'studio',   label: 'Code Studio',    icon: '💻', w: 680, h: 480, desc: 'Write, formally verify & run .jots apps inside jot OS' },
-    { id: 'terminal', label: 'Terminal',       icon: '⌨️', w: 580, h: 380, desc: 'Interactive OS shell (ls, cat, ps, verify, run, vault)' },
-    { id: 'ai',       label: 'AI Creator',     icon: '✨', w: 500, h: 420, desc: 'Describe an app -> AI builds, proves & installs it' },
-    { id: 'monitor',  label: 'System Monitor', icon: '📊', w: 680, h: 480, desc: 'Microkernel processes, Self-Optimizer, IPC & Vault security' },
+    { id: 'files',    label: 'Files',            icon: '◫', w: 600, h: 420, desc: 'Manage workspace files & sync with your local PC' },
+    { id: 'notes',    label: 'Notes',            icon: '▤', w: 540, h: 410, desc: 'Write notes & copy/paste with local clipboard' },
+    { id: 'terminal', label: 'Terminal',         icon: '>_', w: 640, h: 410, desc: 'Rich OS shell (30+ commands, Tab complete, pipes, AI)' },
+    { id: 'ai',       label: 'AI Hub',           icon: '✦', w: 620, h: 490, desc: 'Auto-detect local & cloud AIs, chat, and create apps' },
+    { id: 'monitor',  label: 'Resource Monitor', icon: '◈', w: 720, h: 520, desc: 'Live CPU/frame charts, memory blocks, security & tuning' },
+    { id: 'devices',  label: 'Devices & I/O',    icon: '⏣', w: 600, h: 460, desc: 'Live CPU, GPU, audio, input, gamepad & local PC link' },
   ];
-
-  const STARTER_JOTS = [
-    '@import "lib/gfx2d.jots"',
-    '@import "lib/ui.jots"',
-    '@module rainbow_pad_mod',
-    '@unit rainbow_pad',
-    '@cap.grant(none)',
-    '@fn rp_frame(Fb:region_mut<u32,65536>, State:region_mut<u64,8192>, Tick:u64, Ptr:u64, Keys:u64) -> u64 {',
-    '  proof.stack_bound(1024)',
-    '  %bg:u32 = call.direct(gfx_rgb, 14, 18, 30)',
-    '  call.direct(gfx_clear, Fb, 65536, %bg)',
-    '  %px:u64 = call.direct(ui_ptr_x, Ptr)',
-    '  %py:u64 = call.direct(ui_ptr_y, Ptr)',
-    '  %dn:u64 = call.direct(ui_ptr_down, Ptr)',
-    '  %r0:u64 = imul(Tick, 3)',
-    '  %r1:u64 = bit.and(%r0, 255)',
-    '  %g0:u64 = iadd(%r1, 90)',
-    '  %g1:u64 = bit.and(%g0, 255)',
-    '  %b0:u64 = iadd(%r1, 180)',
-    '  %b1:u64 = bit.and(%b0, 255)',
-    '  %c:u32 = call.direct(gfx_rgb, %r1, %g1, %b1)',
-    '  %rad:u64 = select.scalar(cmp.ne(%dn, 0), 28, 16)',
-    '  call.direct(gfx_circle, Fb, 65536, 256, 256, %px, %py, %rad, %c)',
-    '  %txt:u32 = call.direct(gfx_rgb, 236, 244, 255)',
-    '  %w:u64 = call.direct(gfx_u64, Fb, 65536, 256, 256, 12, 12, Tick, %txt, 1)',
-    '  wave.return(%px)',
-    '}',
-    '@axiom spec(Fb:region_mut<u32,65536>, State:region_mut<u64,8192>, Audio:region_mut<i32,1024>, Tick:u64, Ptr:u64, Keys:u64, ParamA:u64, ParamB:u64) -> u64 {',
-    '  fp.mode(strict_ieee, ftz_daz=off)',
-    '  axiom.grounding(dim: (Tick, Ptr, Keys, ParamA, ParamB) -> (Fb, State, Audio), map: rainbow_pad, oracle: spec(Fb, State, Audio, 0, 0, 0, 0, 0) == 0)',
-    '  req region.disjoint_all(Fb, State, Audio)',
-    '  req proof.align(Fb, 4)',
-    '  req proof.align(State, 8)',
-    '  req proof.align(Audio, 4)',
-    '  req proof.borrow(Fb, exclusive)',
-    '  req proof.borrow(State, exclusive)',
-    '  req proof.borrow(Audio, exclusive)',
-    '  req proof.zero_alloc()',
-    '  ensures writes(Fb, State, Audio)',
-    '}',
-    '@topology topo(Fb, State, Audio, Tick, Ptr, Keys, ParamA, ParamB) {',
-    '  tier.residency(Fb, l2_stream)',
-    '  tier.residency(State, l1_hot)',
-    '  tier.residency(Audio, l1_hot)',
-    '  layout.synthesize(Fb, contiguous<align=4>)',
-    '  layout.synthesize(State, contiguous<align=8>)',
-    '  layout.synthesize(Audio, contiguous<align=4>)',
-    '  core.pin(pcore, efficiency_class > 0)',
-    '}',
-    '@wave pipe<W=1>(Fb, State, Audio, Tick, Ptr, Keys, ParamA, ParamB) verifies_algebraic(spec) {',
-    '  %z:u64 = const.u64(0)',
-    '  %nz:bool = cmp.ne(Tick, 0)',
-    '  wave.if (%nz) -> (%r:u64) {',
-    '    wave.for %i = 0 to 1 step 1 unroll(1) {',
-    '      proof.terminates(steps = 1)',
-    '      proof.affine_bounds(%i < 1)',
-    '      store.scalar(State, 8191, Tick)',
-    '    }',
-    '    %r1:u64 = call.direct(rp_frame, Fb, State, Tick, Ptr, Keys)',
-    '    wave.yield(%r1)',
-    '  }',
-    '  wave.else {',
-    '    wave.yield(%z)',
-    '  }',
-    '  wave.return(%r)',
-    '}',
-    '@silicon[x86_64.avx2_golden_cove] lowers(pipe<W=1>) verifies_hybrid(spec) {',
-    '  abi.reg_graph in(Fb=>rcx, State=>rdx, Audio=>r8, ctx=>r9) out(result=>rax) clobber(rax, rcx, rdx, r8, r9, r10, r11, ymm0..ymm5) save(rbx, rsi, rdi, r12, r13, r14, r15, ymm6..ymm15) preserve(win64_nonvolatile)',
-    '  abi.spill_frame(auto, max_scratch=2048)',
-    '  abi.call_graph(max_depth=8, max_stack_bytes=16384, acyclic=true)',
-    '  code.dsb_align(64)',
-    '  uop.lower(wave_ssa)',
-    '  proof.hazard_free(no_syscall, no_rowhammer, no_evex, no_indirect_branch, vzeroupper_before_ret, wx_cfi)',
-    '}',
-  ].join('\n').replace('select.scalar(cmp.ne(%dn, 0), 28, 16)', 'select.scalar(%dn_nz, 28, 16)')
-    .replace('  %r0:u64 = imul(Tick, 3)', '  %dn_nz:bool = cmp.ne(%dn, 0)\n  %r0:u64 = imul(Tick, 3)') + '\n';
 
   function defaultVfs() {
     return {
       '/home/Documents/Welcome.txt': [
-        'Welcome to jot OS!',
-        '==================',
-        'ブラウザ上で動く、数学的証明付き・自己最適化デスクトップ OS です。',
+        'jot OS へようこそ',
+        '=================',
+        'ブラウザ上で動作する、自律最適化・ゼロトラスト安全保証付きデスクトップ OS です。',
         '',
-        'できること:',
-        '  🎵 Music Player   — 3曲入りの純 .jots シンセ音楽プレイヤー（バックグラウンド再生対応）',
-        '  🎮 Breakout       — 検証済み Wasm アーケードゲーム（←→ / A・D / マウス）',
-        '  💻 Code Studio    — OS 内で .jots アプリを書いて証明・ビルド・即時起動＆デスクトップ常駐',
-        '  📝 Notes & Files  — 文章・コードの作成＆SHA-256 署名付き Vault への永続保存',
-        '  ⌨️ Terminal       — ls, cat, ps, verify, run, ipc, vault, neofetch が動く本物の端末',
-        '  ✨ AI Creator     — API キー不要のサブスク AI で自然な日本語から新アプリを生成',
-        '  📊 System Monitor — マイクロカーネル負荷・自己最適化・改ざん防御テストを可視化',
-        '',
-        'ヒント: 右上の 🔊 Sound を ON にして Music Player を開くと音楽が流れます！',
-        '       Ctrl+K でクイックランチャーが開きます。',
+        '主な操作ヒント:',
+        '  • デスクトップやファイルのどこでも「右クリック」でメニューを開けます',
+        '  • 画面右下のスピーカーから音量スライダー＆ミュート調整ができます',
+        '  • 実際の PC からファイルをデスクトップへドラッグ＆ドロップして取り込めます',
+        '  • AI Hub (✦) でこの PC にある既存 AI（Claude / Codex / Gemini / Ollama）を自動認識＆連携できます',
+        '  • Resource Monitor (◈) でリアルタイム負荷グラフ・メモリ・改ざん防御テストを確認できます',
+        '  • Devices & I/O (⏣) で GPU・CPU・オーディオ・ゲームパッド・ローカル連携状態を認識できます',
+        '  • Terminal (>_) で help / ls / ps / top / devices / ai scan / ai ask / vol / theme / neofetch 等が使えます',
       ].join('\n'),
-      '/home/Documents/Todo.md': [
-        '# jot OS やりたいことメモ',
-        '- [x] Music Player で音楽を流しながら作業する',
-        '- [x] Code Studio で /home/Projects/rainbow_pad.jots を動かしてみる',
-        '- [ ] Terminal で `neofetch` や `ps` を打ってみる',
-        '- [ ] AI Creator で自分だけのオリジナルアプリを作る',
-        '- [ ] 右上の 🔒 Save でワークスペースを SHA-256 保存してリロードを試す',
+      '/home/Documents/Memo.md': [
+        '# 作業メモ',
+        '- [x] Music Player (♫) を流しながら作業する（右下で音量調整）',
+        '- [ ] AI Hub (✦) で利用可能な AI をスキャンして連携する',
+        '- [ ] デスクトップ右クリックでテーマ切替やウィンドウ整列を試す',
+        '- [ ] PC のテキストファイルをドラッグ＆ドロップで取り込んでみる',
       ].join('\n'),
-      '/home/Projects/rainbow_pad.jots': STARTER_JOTS,
     };
   }
 
-  // ---- Core State ----------------------------------------------------------------------------------------------
+  // ---- Core Runtime State --------------------------------------------------------------------------------------
+  const bootTimeMs = Date.now();
   let dk = null;
   let askFn = null;
   let initialized = false;
   let deskActive = false;
+  let currentTheme = 'obsidian';
   let focusedSlot = 0;
-  let audioOn = false;
-  let audioCtx = null;
-  let audioNextTime = 0;
   let keysMask = 0n;
   let rafId = 0;
   let lastFrameMs = 0;
-  let deskFps = 0, deskFrames = 0, deskFpsSince = 0;
+  let deskFps = 60, deskFrames = 0, deskFpsSince = 0;
   let deskDropped = 0;
   let sys1Timer = null;
   let clockTimer = null;
   let lastLogCount = 0;
   let lastVaultInfo = { verified: false, sha256: '', savedAt: 0, apps: 0, elites: 0 };
-  let appLibrary = new Map(); // id -> { id, label, icon, unit, source, abiVer, certDigest, wcet, builtin, bgAudio }
+  let appLibrary = new Map();
   let builtinSourceCache = new Map();
   let vfs = defaultVfs();
   let vfsCwd = '/home/Documents';
   let activeNotePath = '/home/Documents/Welcome.txt';
-  let activeStudioPath = '/home/Projects/rainbow_pad.jots';
   let termCwd = '/home';
   let termHistory = [];
+  let termHistIdx = 0;
+  let lastAiScan = { relayOk: false, latencyMs: 0, discovered: [] };
+  let activeAiChoice = { provider: 'ollama', model: '' };
+  let lastHwProbe = null;
 
-  // Window manager state: winId -> { id, appId, kind:'native'|'wasm', slotIdx, title, icon, x, y, w, h, z, minimized, maximized, prevRect, el, bodyEl }
+  // Rolling 90-sample resource telemetry for Resource Monitor live graphs
+  const resHistory = []; // { frameMs, totalUs, fps, pmm, audioPeak }
+
   const windows = new Map();
   let topZ = 20;
   let focusedWinId = '';
 
   const slots = [0, 1, 2, 3].map(idx => ({
-    idx,
-    state: 0,
-    prio: 3 - idx,
-    budgetUs: 4000,
-    appId: '',
-    unit: '',
-    label: 'Empty',
-    icon: '📦',
-    bgAudio: false,
-    source: '',
-    abiVer: 2,
-    w: 256, h: 256,
+    idx, state: 0, prio: 3 - idx, budgetUs: 4000,
+    appId: '', unit: '', label: 'Empty', icon: '◇', bgAudio: false,
+    source: '', abiVer: 2, w: 256, h: 256,
     mod: null, inst: null, fn: null,
     stPtr: 0, fbPtr: 0, auPtr: 0,
-    fbU8: null, stU8: null, auI32: null,
-    img: null, ctx: null,
-    tick: 0n,
-    execUs: 0,
-    wcet: 0,
-    certDigest: '',
-    lastRet: 0n,
-    paramA: 96n,
-    paramB: 128n,
+    fbU8: null, stU8: null, auI32: null, img: null, ctx: null,
+    tick: 0n, execUs: 0, wcet: 0, certDigest: '', lastRet: 0n,
+    paramA: 96n, paramB: 128n,
     mouse: { x: 128, y: 128, down: 0 },
-    loading: false,
-    winId: '',
+    loading: false, winId: '',
   }));
 
   const ipcRoutes = [
@@ -217,11 +124,12 @@
     { ep: 1, active: false, src: 2, dst: 3, token: 0n, lastVal: 0n, count: 0 },
   ];
 
-  // ---- Pure-.jots jot_os_desk.wasm attachment ------------------------------------------------------------------
+  // ---- Pure-.jots jot_os_desk.wasm Attachment ------------------------------------------------------------------
   function attachDeskKernel(inst) {
     const x = inst.exports;
     const ptr = n => x['region.' + n].value;
     const deskV = new BigUint64Array(x.memory.buffer, Number(ptr('Desk')), 1024);
+    const pmmV = new BigUint64Array(x.memory.buffer, Number(ptr('Pmm')), 4);
     const memV = new Uint8Array(x.memory.buffer, Number(ptr('Mem')), 262144);
     dk = {
       call: (cmd, a0 = 0, a1 = 0, a2 = 0) => BigInt.asUintN(64, x.jot_entry(
@@ -230,6 +138,7 @@
       )),
       word: i => deskV[i],
       num: i => Number(deskV[i]),
+      pmmBitmap: () => pmmV[0],
       writeVaultPayload: bytes => {
         const n = Math.min(bytes.length, 131072);
         memV.set(bytes.subarray(0, n), 0);
@@ -257,7 +166,7 @@
     };
   }
 
-  // ---- IndexedDB + localStorage Vault backend ------------------------------------------------------------------
+  // ---- IndexedDB + localStorage Vault Storage ------------------------------------------------------------------
   function openVaultDb() {
     return new Promise((resolve, reject) => {
       if (typeof indexedDB === 'undefined') return reject(new Error('no indexedDB'));
@@ -267,58 +176,55 @@
         if (!db.objectStoreNames.contains(VAULT_IDB_STORE)) db.createObjectStore(VAULT_IDB_STORE);
       };
       req.onsuccess = () => resolve(req.result);
-      req.onerror = () => reject(req.error || new Error('idb open failed'));
+      req.onerror = () => reject(req.error || new Error('idb error'));
     });
   }
 
   async function storagePutVault(record) {
-    try { localStorage.setItem(VAULT_LS_KEY, JSON.stringify(record)); } catch { /* quota */ }
+    try { localStorage.setItem(VAULT_LS_KEY, JSON.stringify(record)); } catch {}
     try {
       const db = await openVaultDb();
-      await new Promise((resolve, reject) => {
+      await new Promise((res, rej) => {
         const tx = db.transaction(VAULT_IDB_STORE, 'readwrite');
         tx.objectStore(VAULT_IDB_STORE).put(record, 'latest');
-        tx.oncomplete = resolve;
-        tx.onerror = () => reject(tx.error);
+        tx.oncomplete = res; tx.onerror = () => rej(tx.error);
       });
       db.close();
-    } catch { /* localStorage saved */ }
+    } catch {}
   }
 
   async function storageGetVault() {
     try {
       const db = await openVaultDb();
-      const rec = await new Promise((resolve, reject) => {
+      const rec = await new Promise((res, rej) => {
         const tx = db.transaction(VAULT_IDB_STORE, 'readonly');
         const r = tx.objectStore(VAULT_IDB_STORE).get('latest');
-        r.onsuccess = () => resolve(r.result || null);
-        r.onerror = () => reject(r.error);
+        r.onsuccess = () => res(r.result || null); r.onerror = () => rej(r.error);
       });
       db.close();
       if (rec && typeof rec.payload === 'string' && typeof rec.sha256 === 'string') return rec;
-    } catch { /* fallback */ }
+    } catch {}
     try {
       const raw = localStorage.getItem(VAULT_LS_KEY);
       if (raw) {
-        const parsed = JSON.parse(raw);
-        if (parsed && typeof parsed.payload === 'string' && typeof parsed.sha256 === 'string') return parsed;
+        const p = JSON.parse(raw);
+        if (p && typeof p.payload === 'string' && typeof p.sha256 === 'string') return p;
       }
-    } catch { /* empty */ }
+    } catch {}
     return null;
   }
 
   async function storageClearVault() {
-    try { localStorage.removeItem(VAULT_LS_KEY); } catch { /* ignore */ }
+    try { localStorage.removeItem(VAULT_LS_KEY); } catch {}
     try {
       const db = await openVaultDb();
-      await new Promise(resolve => {
+      await new Promise(res => {
         const tx = db.transaction(VAULT_IDB_STORE, 'readwrite');
         tx.objectStore(VAULT_IDB_STORE).delete('latest');
-        tx.oncomplete = resolve;
-        tx.onerror = resolve;
+        tx.oncomplete = res; tx.onerror = res;
       });
       db.close();
-    } catch { /* ignore */ }
+    } catch {}
   }
 
   // ---- Persistent Virtual File System (/home/...) --------------------------------------------------------------
@@ -335,14 +241,23 @@
     return '/' + parts.join('/');
   }
 
+  const customDirs = new Set(['/home', '/home/Documents', '/home/Downloads', '/home/Apps']);
+
   function vfsDirs() {
-    const set = new Set(['/home', '/home/Documents', '/home/Projects', '/home/Apps']);
+    const set = new Set(customDirs);
     for (const k of Object.keys(vfs)) {
       const parts = k.split('/').filter(Boolean);
       let cur = '';
       for (let i = 0; i < parts.length - 1; i++) { cur += '/' + parts[i]; set.add(cur); }
     }
     return Array.from(set).sort();
+  }
+
+  function vfsMkdir(dir) {
+    const np = normPath(dir, '/home');
+    customDirs.add(np);
+    renderFilesWindow();
+    return np;
   }
 
   function vfsList(dir) {
@@ -374,7 +289,6 @@
     const np = normPath(p, '/home');
     vfs[np] = String(content ?? '');
     renderFilesWindow();
-    refreshStudioFileList();
     return np;
   }
 
@@ -383,61 +297,12 @@
     if (Object.prototype.hasOwnProperty.call(vfs, np)) {
       delete vfs[np];
       renderFilesWindow();
-      refreshStudioFileList();
       return true;
     }
     return false;
   }
 
-  // ---- Audio mixer (supports focused app + background Music Player!) -------------------------------------------
-  function ensureAudio() {
-    if (!audioOn) return null;
-    const AC = window.AudioContext || window.webkitAudioContext;
-    if (!AC) return null;
-    if (!audioCtx) { audioCtx = new AC({ sampleRate: 44100 }); audioNextTime = 0; }
-    if (audioCtx.state === 'suspended') audioCtx.resume().catch(() => {});
-    return audioCtx;
-  }
-
-  function playMixedAudio(buffers) {
-    if (!audioOn || !buffers.length) return;
-    const count = 735;
-    let peak = 0;
-    const mix = new Float32Array(count);
-    for (const pcm of buffers) {
-      for (let i = 0; i < count; i++) {
-        const v = pcm[i] / 32768;
-        mix[i] += v;
-        const a = Math.abs(v);
-        if (a > peak) peak = a;
-      }
-    }
-    if (peak < 0.0005) return;
-    const ctx = ensureAudio();
-    if (!ctx) return;
-    const buf = ctx.createBuffer(1, count, 44100);
-    const ch = buf.getChannelData(0);
-    for (let i = 0; i < count; i++) ch[i] = Math.max(-1, Math.min(1, mix[i]));
-    const src = ctx.createBufferSource();
-    src.buffer = buf;
-    src.connect(ctx.destination);
-    const now = ctx.currentTime;
-    if (audioNextTime < now + 0.015 || audioNextTime > now + 0.18) audioNextTime = now + 0.025;
-    src.start(audioNextTime);
-    audioNextTime += count / 44100;
-  }
-
-  function setAudioEnabled(on) {
-    audioOn = !!on;
-    const btn = $('os-bar-sound');
-    if (btn) {
-      btn.textContent = audioOn ? '🔊 Sound ON' : '🔇 Sound OFF';
-      btn.classList.toggle('active-pill', audioOn);
-    }
-    if (audioOn) ensureAudio();
-  }
-
-  // ---- OS Notification Toast -----------------------------------------------------------------------------------
+  // ---- Notification Toast & Theme Control ----------------------------------------------------------------------
   let notifyTimer = 0;
   function notify(msg, cls = '') {
     const el = $('os-toast');
@@ -451,124 +316,225 @@
     if (st) { st.textContent = msg; st.className = 'desk-banner-msg ' + cls; }
   }
 
-  // ---- Window Manager (Draggable, Resizable, Z-order, Minimize/Maximize/Close) ---------------------------------
+  function setTheme(name) {
+    const t = THEMES.includes(name) ? name : 'obsidian';
+    currentTheme = t;
+    const root = $('view-desk');
+    if (root) root.dataset.theme = t;
+    return t;
+  }
+
+  // ---- Right-Click Context Menu Engine -------------------------------------------------------------------------
+  function hideContextMenu() {
+    const m = $('os-ctx');
+    if (m) m.hidden = true;
+  }
+
+  function showContextMenu(x, y, items) {
+    const m = $('os-ctx');
+    if (!m || !items.length) return;
+    m.replaceChildren(...items.map(it => {
+      if (it.sep) return document.createElement('hr');
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'ctx-item' + (it.danger ? ' danger' : '');
+      b.innerHTML = '<span>' + (it.icon || '') + ' ' + it.label + '</span>' + (it.hint ? '<kbd>' + it.hint + '</kbd>' : '');
+      b.onclick = e => { e.stopPropagation(); hideContextMenu(); if (it.action) it.action(); };
+      return b;
+    }));
+    m.hidden = false;
+    const mw = m.offsetWidth || 220, mh = m.offsetHeight || 240;
+    const left = Math.max(8, Math.min(window.innerWidth - mw - 8, x));
+    const top = Math.max(8, Math.min(window.innerHeight - mh - 46, y));
+    m.style.left = left + 'px';
+    m.style.top = top + 'px';
+  }
+
+  function desktopContextItems() {
+    return [
+      { icon: '▤', label: 'New Note', action: () => { const p = vfsWrite('/home/Documents/Note_' + (Object.keys(vfs).length + 1) + '.txt', ''); openNotesWindow(p); } },
+      { icon: '◫', label: 'New Folder', action: () => { vfsMkdir(vfsCwd + '/Folder_' + (vfsDirs().length + 1)); openFilesWindow(); } },
+      { icon: '↓', label: 'Import File from Local PC…', action: () => importLocalFilesToVfs(vfsCwd) },
+      { sep: true },
+      { icon: '>_', label: 'Open Terminal', hint: 'Shell', action: () => openApp('terminal') },
+      { icon: '✦', label: 'AI Hub · Scan & Create App', action: () => openApp('ai') },
+      { icon: '◈', label: 'Resource Monitor', action: () => openApp('monitor') },
+      { icon: '⏣', label: 'Devices & Interfaces', action: () => openApp('devices') },
+      { sep: true },
+      { icon: '⊞', label: 'Arrange Windows (Grid)', action: () => arrangeWindows('grid') },
+      { icon: '❐', label: 'Cascade Windows', action: () => arrangeWindows('cascade') },
+      { icon: '◐', label: 'Next Theme (' + currentTheme + ')', action: () => { const next = THEMES[(THEMES.indexOf(currentTheme) + 1) % THEMES.length]; setTheme(next); notify('Theme: ' + next, 'ok'); } },
+      { sep: true },
+      { icon: '🔒', label: 'Seal & Save Workspace', action: () => saveVault(false) },
+    ];
+  }
+
+  function importLocalFilesToVfs(targetDir = '/home/Documents') {
+    if (!sys()) return;
+    sys().pickLocalFiles(async files => {
+      if (!files.length) return;
+      for (const f of files) vfsWrite(normPath(f.name, targetDir), f.text);
+      await saveVault(true);
+      notify('Imported ' + files.length + ' file(s) from Local PC into ' + targetDir, 'ok');
+    });
+  }
+
+  // ---- Original Geometric Window Manager (Drag, Resize, Snap, Tile, Cascade, Minimize/Max/Close) ---------------
+  function arrangeWindows(mode = 'grid') {
+    const stage = $('os-stage');
+    if (!stage) return;
+    const vis = Array.from(windows.values()).filter(w => !w.minimized);
+    if (!vis.length) return;
+    const sw = Math.max(700, stage.clientWidth - 20);
+    const sh = Math.max(460, stage.clientHeight - 20);
+    if (mode === 'cascade') {
+      vis.forEach((w, i) => {
+        w.maximized = false;
+        w.x = 18 + i * 32; w.y = 14 + i * 28;
+        w.el.style.left = w.x + 'px'; w.el.style.top = w.y + 'px';
+        focusWindow(w.id);
+      });
+      return;
+    }
+    const cols = vis.length <= 1 ? 1 : (vis.length <= 4 ? 2 : 3);
+    const rows = Math.ceil(vis.length / cols);
+    const cw = Math.floor((sw - (cols + 1) * 10) / cols);
+    const ch = Math.floor((sh - (rows + 1) * 10) / rows);
+    vis.forEach((w, i) => {
+      const c = i % cols, r = Math.floor(i / cols);
+      w.maximized = false;
+      w.x = 10 + c * (cw + 10);
+      w.y = 10 + r * (ch + 10);
+      w.w = Math.max(280, cw);
+      w.h = Math.max(220, ch);
+      w.el.style.left = w.x + 'px'; w.el.style.top = w.y + 'px';
+      w.el.style.width = w.w + 'px'; w.el.style.height = w.h + 'px';
+    });
+  }
+
+  function snapWindow(winId, side) {
+    const win = windows.get(winId), stage = $('os-stage');
+    if (!win || !stage) return;
+    const sw = stage.clientWidth || 1200, sh = stage.clientHeight || 700;
+    win.maximized = false;
+    win.y = 8;
+    win.h = Math.max(260, sh - 16);
+    win.w = Math.max(300, Math.floor((sw - 24) / 2));
+    win.x = side === 'right' ? Math.floor(sw / 2) + 4 : 8;
+    win.el.style.left = win.x + 'px'; win.el.style.top = win.y + 'px';
+    win.el.style.width = win.w + 'px'; win.el.style.height = win.h + 'px';
+    focusWindow(winId);
+  }
+
   function createOrFocusWindow(opts) {
     const existing = windows.get(opts.id);
     if (existing) {
       existing.minimized = false;
       existing.el.hidden = false;
       focusWindow(opts.id);
-      renderDock();
+      renderTaskStrip();
       return existing;
     }
     const stage = $('os-stage');
     if (!stage) return null;
-    const sw = Math.max(820, stage.clientWidth || 1200);
-    const sh = Math.max(540, stage.clientHeight || 720);
-    const cascade = (windows.size % 6) * 28;
-    const w = Math.min(opts.w || 420, sw - 40);
-    const h = Math.min(opts.h || 420, sh - 80);
-    const x = typeof opts.x === 'number' ? opts.x : Math.min(sw - w - 16, 130 + cascade);
-    const y = typeof opts.y === 'number' ? opts.y : Math.min(sh - h - 76, 18 + cascade);
+    const sw = Math.max(760, stage.clientWidth || 1180);
+    const sh = Math.max(480, stage.clientHeight || 680);
+    const cascade = (windows.size % 6) * 26;
+    const w = Math.min(opts.w || 420, sw - 24);
+    const h = Math.min(opts.h || 400, sh - 24);
+    const x = typeof opts.x === 'number' ? opts.x : Math.min(sw - w - 12, 24 + cascade);
+    const y = typeof opts.y === 'number' ? opts.y : Math.min(sh - h - 12, 16 + cascade);
 
     const el = document.createElement('section');
-    el.className = 'os-win' + (opts.kind === 'wasm' ? ' wasm-win' : '');
+    el.className = 'jot-win' + (opts.kind === 'wasm' ? ' wasm-win' : '');
     el.id = 'os-win-' + opts.id;
-    el.style.left = x + 'px';
-    el.style.top = y + 'px';
-    el.style.width = w + 'px';
-    el.style.height = h + 'px';
+    el.style.left = x + 'px'; el.style.top = y + 'px';
+    el.style.width = w + 'px'; el.style.height = h + 'px';
     el.style.zIndex = String(++topZ);
 
-    const badgeHtml = opts.kind === 'wasm'
-      ? '<button type="button" class="win-cert-pill" title="Mathematically verified by JOT-WASM-CERT/1 (zero-alloc). Click to optimize with AI.">🔒 Verified</button>'
+    const safeTag = opts.kind === 'wasm'
+      ? '<button type="button" class="win-safe-tag" title="Mathematically verified safe & crash-proof. Click to auto-optimize with AI.">🔒 Proven Safe</button>'
       : '';
 
     el.innerHTML =
-      '<div class="os-win-bar">' +
-        '<div class="win-lights">' +
-          '<button type="button" class="wl wl-close" title="Close"></button>' +
-          '<button type="button" class="wl wl-min" title="Minimize to Dock"></button>' +
-          '<button type="button" class="wl wl-max" title="Maximize / Restore"></button>' +
+      '<div class="jot-win-bar">' +
+        '<div class="jot-win-id"><span class="win-glyph">' + (opts.icon || '◇') + '</span><b class="win-name"></b>' + safeTag + '</div>' +
+        '<div class="jot-win-ctrls">' +
+          '<button type="button" class="wc" data-w="min" title="Minimize">−</button>' +
+          '<button type="button" class="wc" data-w="max" title="Maximize / Restore">▢</button>' +
+          '<button type="button" class="wc wc-x" data-w="close" title="Close">×</button>' +
         '</div>' +
-        '<div class="os-win-title"><span>' + (opts.icon || '📦') + '</span><b class="win-name"></b><span class="win-sub dim"></span></div>' +
-        '<div class="os-win-right">' + badgeHtml + '</div>' +
       '</div>' +
-      '<div class="os-win-body"></div>' +
-      '<div class="os-win-resize" aria-hidden="true"></div>';
+      '<div class="jot-win-body"></div>' +
+      '<div class="jot-win-resize" aria-hidden="true"></div>';
 
     el.querySelector('.win-name').textContent = opts.title || opts.id;
     stage.appendChild(el);
 
     const win = {
-      id: opts.id,
-      appId: opts.appId || opts.id,
-      kind: opts.kind || 'native',
+      id: opts.id, appId: opts.appId || opts.id, kind: opts.kind || 'native',
       slotIdx: typeof opts.slotIdx === 'number' ? opts.slotIdx : -1,
-      title: opts.title || opts.id,
-      icon: opts.icon || '📦',
-      x, y, w, h,
-      z: topZ,
-      minimized: false,
-      maximized: false,
-      prevRect: null,
-      el,
-      bodyEl: el.querySelector('.os-win-body'),
+      title: opts.title || opts.id, icon: opts.icon || '◇',
+      x, y, w, h, z: topZ, minimized: false, maximized: false, prevRect: null,
+      el, bodyEl: el.querySelector('.jot-win-body'),
     };
     windows.set(win.id, win);
 
     el.onpointerdown = () => focusWindow(win.id);
-    el.querySelector('.wl-close').onclick = e => { e.stopPropagation(); closeWindow(win.id); };
-    el.querySelector('.wl-min').onclick = e => { e.stopPropagation(); minimizeWindow(win.id); };
-    el.querySelector('.wl-max').onclick = e => { e.stopPropagation(); toggleMaximizeWindow(win.id); };
-    const certBtn = el.querySelector('.win-cert-pill');
-    if (certBtn) {
-      certBtn.onclick = e => {
-        e.stopPropagation();
-        if (win.slotIdx >= 0) optimizeSlotWithAi(win.slotIdx);
-      };
-    }
+    el.querySelector('[data-w="close"]').onclick = e => { e.stopPropagation(); closeWindow(win.id); };
+    el.querySelector('[data-w="min"]').onclick = e => { e.stopPropagation(); minimizeWindow(win.id); };
+    el.querySelector('[data-w="max"]').onclick = e => { e.stopPropagation(); toggleMaximizeWindow(win.id); };
+    const safeBtn = el.querySelector('.win-safe-tag');
+    if (safeBtn) safeBtn.onclick = e => { e.stopPropagation(); if (win.slotIdx >= 0) optimizeSlotWithAi(win.slotIdx); };
 
-    // Drag titlebar
-    const bar = el.querySelector('.os-win-bar');
+    const bar = el.querySelector('.jot-win-bar');
+    bar.oncontextmenu = ev => {
+      ev.preventDefault(); ev.stopPropagation();
+      const items = [
+        { icon: '◧', label: 'Snap Left', action: () => snapWindow(win.id, 'left') },
+        { icon: '◨', label: 'Snap Right', action: () => snapWindow(win.id, 'right') },
+        { icon: '▢', label: win.maximized ? 'Restore Size' : 'Maximize', action: () => toggleMaximizeWindow(win.id) },
+        { icon: '−', label: 'Minimize', action: () => minimizeWindow(win.id) },
+      ];
+      if (win.kind === 'wasm' && win.slotIdx >= 0) {
+        items.push({ sep: true }, { icon: '⚡', label: 'Auto-Optimize with AI', action: () => optimizeSlotWithAi(win.slotIdx) });
+      }
+      items.push({ sep: true }, { icon: '×', label: 'Close Window', danger: true, action: () => closeWindow(win.id) });
+      showContextMenu(ev.clientX, ev.clientY, items);
+    };
     bar.onpointerdown = ev => {
-      if (ev.target.closest('button, select, input')) return;
+      if (ev.button !== 0 || ev.target.closest('button, select, input')) return;
       focusWindow(win.id);
       if (win.maximized) return;
       bar.setPointerCapture(ev.pointerId);
       const sx = ev.clientX, sy = ev.clientY, ox = win.x, oy = win.y;
       bar.onpointermove = mv => {
-        const sw2 = stage.clientWidth || 1200, sh2 = stage.clientHeight || 720;
+        const sw2 = stage.clientWidth || 1180, sh2 = stage.clientHeight || 680;
         win.x = Math.max(-win.w + 90, Math.min(sw2 - 90, ox + (mv.clientX - sx)));
-        win.y = Math.max(0, Math.min(sh2 - 96, oy + (mv.clientY - sy)));
-        el.style.left = win.x + 'px';
-        el.style.top = win.y + 'px';
+        win.y = Math.max(0, Math.min(sh2 - 44, oy + (mv.clientY - sy)));
+        el.style.left = win.x + 'px'; el.style.top = win.y + 'px';
       };
       bar.onpointerup = bar.onpointercancel = () => { bar.onpointermove = null; };
     };
-    bar.ondblclick = ev => {
-      if (!ev.target.closest('button')) toggleMaximizeWindow(win.id);
-    };
+    bar.ondblclick = ev => { if (!ev.target.closest('button')) toggleMaximizeWindow(win.id); };
 
-    // Resize handle
-    const rsz = el.querySelector('.os-win-resize');
+    const rsz = el.querySelector('.jot-win-resize');
     rsz.onpointerdown = ev => {
-      ev.stopPropagation();
-      focusWindow(win.id);
+      ev.stopPropagation(); focusWindow(win.id);
       if (win.maximized) return;
       rsz.setPointerCapture(ev.pointerId);
       const sx = ev.clientX, sy = ev.clientY, ow = win.w, oh = win.h;
       rsz.onpointermove = mv => {
         win.w = Math.max(280, ow + (mv.clientX - sx));
-        win.h = Math.max(240, oh + (mv.clientY - sy));
-        el.style.width = win.w + 'px';
-        el.style.height = win.h + 'px';
+        win.h = Math.max(220, oh + (mv.clientY - sy));
+        el.style.width = win.w + 'px'; el.style.height = win.h + 'px';
       };
       rsz.onpointerup = rsz.onpointercancel = () => { rsz.onpointermove = null; };
     };
 
     focusWindow(win.id);
-    renderDock();
+    renderRail();
+    renderTaskStrip();
     return win;
   }
 
@@ -579,8 +545,8 @@
     win.z = ++topZ;
     win.el.style.zIndex = String(win.z);
     for (const w of windows.values()) w.el.classList.toggle('focused', w.id === winId);
-    if ($('os-bar-app')) $('os-bar-app').textContent = win.title;
     if (win.kind === 'wasm' && win.slotIdx >= 0) focusSlot(win.slotIdx);
+    renderTaskStrip();
   }
 
   function minimizeWindow(winId) {
@@ -588,27 +554,24 @@
     if (!win) return;
     win.minimized = true;
     win.el.hidden = true;
-    renderDock();
+    renderTaskStrip();
   }
 
   function toggleMaximizeWindow(winId) {
-    const win = windows.get(winId);
-    const stage = $('os-stage');
+    const win = windows.get(winId), stage = $('os-stage');
     if (!win || !stage) return;
     if (!win.maximized) {
       win.prevRect = { x: win.x, y: win.y, w: win.w, h: win.h };
       win.maximized = true;
-      win.x = 8; win.y = 6;
-      win.w = Math.max(400, stage.clientWidth - 16);
-      win.h = Math.max(300, stage.clientHeight - 78);
+      win.x = 6; win.y = 6;
+      win.w = Math.max(400, stage.clientWidth - 12);
+      win.h = Math.max(300, stage.clientHeight - 12);
     } else if (win.prevRect) {
       Object.assign(win, win.prevRect);
       win.maximized = false;
     }
-    win.el.style.left = win.x + 'px';
-    win.el.style.top = win.y + 'px';
-    win.el.style.width = win.w + 'px';
-    win.el.style.height = win.h + 'px';
+    win.el.style.left = win.x + 'px'; win.el.style.top = win.y + 'px';
+    win.el.style.width = win.w + 'px'; win.el.style.height = win.h + 'px';
   }
 
   function closeWindow(winId) {
@@ -620,43 +583,34 @@
     if (focusedWinId === winId) {
       const top = Array.from(windows.values()).filter(w => !w.minimized).sort((a, b) => b.z - a.z)[0];
       if (top) focusWindow(top.id);
-      else if ($('os-bar-app')) $('os-bar-app').textContent = 'Desktop';
     }
-    renderDock();
+    renderRail();
+    renderTaskStrip();
   }
 
-  // ---- Wasm App Slot Loader & Scheduler Binding ----------------------------------------------------------------
+  // ---- Verified Wasm App Slot Loader ---------------------------------------------------------------------------
   function registerAppInLibrary(entry) {
     if (!entry || !entry.id || !entry.source) return;
     appLibrary.set(entry.id, {
-      id: entry.id,
-      label: entry.label || entry.unit || entry.id,
-      icon: entry.icon || '✨',
-      unit: entry.unit || entry.id,
-      source: entry.source,
-      abiVer: entry.abiVer || 2,
-      certDigest: entry.certDigest || '',
-      wcet: entry.wcet || 0,
-      builtin: !!entry.builtin,
-      bgAudio: !!entry.bgAudio,
+      id: entry.id, label: entry.label || entry.unit || entry.id,
+      icon: entry.icon || '✦', unit: entry.unit || entry.id,
+      source: entry.source, abiVer: entry.abiVer || 2,
+      certDigest: entry.certDigest || '', wcet: entry.wcet || 0,
+      builtin: !!entry.builtin, bgAudio: !!entry.bgAudio,
     });
-    renderDesktopIcons();
-    renderDock();
+    renderRail();
     renderMonitorWindow();
   }
 
   async function fetchBuiltinSource(id) {
     if (builtinSourceCache.has(id)) return builtinSourceCache.get(id);
     const meta = WASM_BUILTIN.find(a => a.id === id);
-    if (!meta) throw new Error('unknown built-in app ' + id);
+    if (!meta) throw new Error('unknown app ' + id);
     const r = await fetch(meta.path);
     if (!r.ok) throw new Error(meta.path + ': HTTP ' + r.status);
     const src = await r.text();
     builtinSourceCache.set(id, src);
-    registerAppInLibrary({
-      id: meta.id, label: meta.label, icon: meta.icon, unit: 'app_os_' + meta.id,
-      source: src, abiVer: 2, builtin: true, bgAudio: meta.bgAudio,
-    });
+    registerAppInLibrary({ id: meta.id, label: meta.label, icon: meta.icon, unit: 'app_os_' + meta.id, source: src, abiVer: 2, builtin: true, bgAudio: meta.bgAudio });
     return src;
   }
 
@@ -665,16 +619,10 @@
     const winId = 'wasm-' + slotIdx;
     const meta = WASM_BUILTIN.find(a => a.id === s.appId);
     const win = createOrFocusWindow({
-      id: winId,
-      appId: s.appId,
-      kind: 'wasm',
-      slotIdx,
-      title: s.label,
-      icon: s.icon || (meta ? meta.icon : '✨'),
-      w: layout.w || (meta ? meta.w : 360),
-      h: layout.h || (meta ? meta.h : 420),
-      x: layout.x,
-      y: layout.y,
+      id: winId, appId: s.appId, kind: 'wasm', slotIdx,
+      title: s.label, icon: s.icon || (meta ? meta.icon : '✦'),
+      w: layout.w || (meta ? meta.w : 344), h: layout.h || (meta ? meta.h : 404),
+      x: layout.x, y: layout.y,
     });
     s.winId = winId;
     win.title = s.label;
@@ -685,11 +633,10 @@
         '<div class="wasm-win-wrap">' +
           '<canvas id="desk-cv-' + slotIdx + '" width="' + s.w + '" height="' + s.h + '"></canvas>' +
           '<div class="wasm-win-foot">' +
-            '<span id="desk-win-meta-' + slotIdx + '" class="dim">ready</span>' +
+            '<span id="desk-win-meta-' + slotIdx + '" class="dim">running</span>' +
             '<div class="wasm-foot-btns">' +
               '<button type="button" class="ghost xs" data-act="pause">Pause</button>' +
-              '<button type="button" class="ghost xs" data-act="code" title="Open source in Code Studio">Code</button>' +
-              '<button type="button" class="xs" data-act="opt" title="Optimize with Subscription AI (0 API key)">⚡ AI Opt</button>' +
+              '<button type="button" class="xs" data-act="opt" title="Ask connected AI to optimize this running app">⚡ Tune</button>' +
             '</div>' +
           '</div>' +
         '</div>';
@@ -701,15 +648,12 @@
         s.mouse.down = (ev.buttons & 1) ? 1 : 0;
       };
       cv.onpointermove = track;
-      cv.onpointerdown = ev => { focusWindow(winId); cv.setPointerCapture(ev.pointerId); track(ev); if (s.bgAudio && !audioOn) setAudioEnabled(true); };
+      cv.onpointerdown = ev => {
+        focusWindow(winId); cv.setPointerCapture(ev.pointerId); track(ev);
+        if (s.bgAudio && sys() && sys().getAudioState().muted) { sys().setMuted(false); renderVolumeUi(); }
+      };
       cv.onpointerup = cv.onpointercancel = track;
       win.bodyEl.querySelector('[data-act="pause"]').onclick = () => togglePauseSlot(slotIdx);
-      win.bodyEl.querySelector('[data-act="code"]').onclick = () => {
-        const path = '/home/Projects/' + (s.unit || 'app') + '.jots';
-        vfsWrite(path, s.source);
-        activeStudioPath = path;
-        openApp('studio');
-      };
       win.bodyEl.querySelector('[data-act="opt"]').onclick = () => optimizeSlotWithAi(slotIdx);
     }
     const cv = $('desk-cv-' + slotIdx);
@@ -732,7 +676,7 @@
       const adm = await askFn('admit', { bytes: built.wasm, wcet: 0 }, 60000);
       if (!adm.cert || !adm.cert.ok) return { ok: false, gate: 3, reason: adm.cert ? adm.cert.reason : 'cert failed', diagnostics: adm.cert ? adm.cert.diagnostics : [] };
       if (!adm.abi || !adm.abi.ok || !adm.module) {
-        const msg = adm.abi ? adm.abi.reason : 'app ABI check failed';
+        const msg = adm.abi ? adm.abi.reason : 'ABI check failed';
         return { ok: false, gate: 4, reason: msg, diagnostics: [{ code: 'app.abi', line: 0, message: msg, counterexample: '' }] };
       }
 
@@ -741,17 +685,13 @@
       const x = inst.exports;
       const isV2 = !!x['region.Audio'];
       const w = isV2 ? 256 : 128, h = isV2 ? 256 : 128;
-      const fbPtr = Number(x['region.Fb'].value);
-      const stPtr = Number(x['region.State'].value);
+      const fbPtr = Number(x['region.Fb'].value), stPtr = Number(x['region.State'].value);
       const auPtr = isV2 ? Number(x['region.Audio'].value) : 0;
       const stU8 = new Uint8Array(x.memory.buffer, stPtr, 65536);
       if (prevState && prevState.length === 65536) stU8.set(prevState);
 
-      slot.mod = adm.module;
-      slot.inst = inst;
-      slot.fn = x.jot_entry;
-      slot.abiVer = isV2 ? 2 : 1;
-      slot.w = w; slot.h = h;
+      slot.mod = adm.module; slot.inst = inst; slot.fn = x.jot_entry;
+      slot.abiVer = isV2 ? 2 : 1; slot.w = w; slot.h = h;
       slot.fbPtr = fbPtr; slot.stPtr = stPtr; slot.auPtr = auPtr;
       slot.fbU8 = new Uint8Array(x.memory.buffer, fbPtr, w * h * 4);
       slot.stU8 = stU8;
@@ -759,7 +699,7 @@
       slot.source = source;
       slot.unit = (adm.cert && adm.cert.json && adm.cert.json.unit) || meta.unit || 'app';
       slot.label = meta.label || slot.unit;
-      slot.icon = meta.icon || (slot.unit.includes('music') ? '🎵' : '✨');
+      slot.icon = meta.icon || (slot.unit.includes('music') ? '♫' : '✦');
       slot.bgAudio = !!meta.bgAudio || slot.unit === 'app_os_music';
       slot.appId = meta.id || ('saved:' + slot.unit);
       slot.wcet = (adm.cert && adm.cert.json && Number(adm.cert.json.wcet_cycles)) || 0;
@@ -779,7 +719,8 @@
         });
       }
       renderMonitorWindow();
-      renderDock();
+      renderRail();
+      renderTaskStrip();
       return { ok: true, gate: 0, unit: slot.unit, abiVer: slot.abiVer, wcet: slot.wcet, certDigest: slot.certDigest };
     } finally {
       slot.loading = false;
@@ -791,28 +732,23 @@
     const lib = appLibrary.get(appId);
     let src = lib ? lib.source : '';
     let meta = lib ? { ...lib } : WASM_BUILTIN.find(a => a.id === appId);
-    if (!src) {
-      src = await fetchBuiltinSource(appId);
-      meta = appLibrary.get(appId);
-    }
-    notify('Certifying ' + (meta.label || appId) + '…', 'active');
+    if (!src) { src = await fetchBuiltinSource(appId); meta = appLibrary.get(appId); }
+    notify('Verifying & launching ' + (meta.label || appId) + '…', 'active');
     const res = await loadSourceIntoSlot(slotIdx, src, meta, false, layout);
-    if (res.ok) notify('🔒 ' + (meta.label || res.unit) + ' verified & running (JOT-WASM-CERT/1)', 'ok');
-    else notify('Refused: ' + res.reason, 'bad');
+    if (res.ok) notify('🔒 ' + (meta.label || res.unit) + ' proven safe & running', 'ok');
+    else notify('Blocked unsafe app: ' + res.reason, 'bad');
     return res;
   }
 
   function closeSlot(slotIdx) {
     const slot = slots[slotIdx];
-    slot.state = 0;
-    slot.mod = null; slot.inst = null; slot.fn = null;
+    slot.state = 0; slot.mod = null; slot.inst = null; slot.fn = null;
     slot.appId = ''; slot.unit = ''; slot.label = 'Empty';
     slot.execUs = 0; slot.wcet = 0; slot.certDigest = '';
     if (dk) dk.call(DCMD.SLOT_SET, slotIdx, 0 | ((slot.prio & 3) << 2), slot.budgetUs);
     const w = windows.get('wasm-' + slotIdx);
     if (w) { w.el.remove(); windows.delete(w.id); }
-    renderMonitorWindow();
-    renderDock();
+    renderMonitorWindow(); renderRail(); renderTaskStrip();
   }
 
   function togglePauseSlot(slotIdx) {
@@ -833,34 +769,28 @@
   function focusSlot(slotIdx) {
     focusedSlot = Math.max(0, Math.min(3, slotIdx));
     const s = slots[focusedSlot];
-    if (dk && s) {
-      const flags = s.state | ((s.prio & 3) << 2) | ((s.abiVer & 3) << 4) | (1 << 6);
-      dk.call(DCMD.SLOT_SET, focusedSlot, flags, s.budgetUs);
-    }
+    if (dk && s) dk.call(DCMD.SLOT_SET, focusedSlot, s.state | ((s.prio & 3) << 2) | ((s.abiVer & 3) << 4) | (1 << 6), s.budgetUs);
   }
 
-  // ---- High-level App Launcher (handles both Native OS Apps & Verified Wasm Apps) ------------------------------
   async function openApp(appId, opts = {}) {
     if (appId === 'files') return openFilesWindow();
     if (appId === 'notes') return openNotesWindow(opts.path);
-    if (appId === 'studio') return openStudioWindow(opts.path);
     if (appId === 'terminal') return openTerminalWindow();
-    if (appId === 'ai') return openAiCreatorWindow();
+    if (appId === 'ai') return openAiHubWindow();
     if (appId === 'monitor') return openMonitorWindow();
-    // Wasm app: focus if already running, otherwise pick an empty slot (or recycle lowest priority)
+    if (appId === 'devices') return openDevicesWindow();
     const already = slots.find(s => s.state > 0 && s.appId === appId);
     if (already) {
       const w = windows.get('wasm-' + already.idx);
-      if (w) { w.minimized = false; w.el.hidden = false; focusWindow(w.id); renderDock(); return { ok: true, slot: already.idx }; }
+      if (w) { w.minimized = false; w.el.hidden = false; focusWindow(w.id); return { ok: true, slot: already.idx }; }
     }
     const empty = slots.find(s => s.state === 0);
-    const dst = empty ? empty.idx : 3;
-    return launchAppInSlot(dst, appId, opts);
+    return launchAppInSlot(empty ? empty.idx : 3, appId, opts);
   }
 
-  // ---- Built-in Native OS Windows: Files, Notes, Code Studio, Terminal, AI Creator, System Monitor -------------
+  // ---- 1. Files App (Right-click menu + Drag-and-Drop / Import / Download Local PC) ----------------------------
   function openFilesWindow() {
-    const win = createOrFocusWindow({ id: 'files', appId: 'files', kind: 'native', title: 'Files', icon: '📁', w: 560, h: 390, x: 110, y: 26 });
+    const win = createOrFocusWindow({ id: 'files', appId: 'files', kind: 'native', title: 'Files', icon: '◫', w: 600, h: 420, x: 40, y: 24 });
     if (!win.bodyEl.dataset.wired) {
       win.bodyEl.dataset.wired = '1';
       win.bodyEl.innerHTML =
@@ -868,31 +798,26 @@
           '<button type="button" class="ghost xs" id="fl-up">↑ Up</button>' +
           '<code id="fl-cwd" class="fl-cwd">/home/Documents</code>' +
           '<span class="spacer"></span>' +
-          '<button type="button" class="xs" id="fl-new-txt">+ New Note</button>' +
-          '<button type="button" class="xs" id="fl-new-jots">+ New .jots App</button>' +
+          '<button type="button" class="xs" id="fl-new-txt">+ Note</button>' +
+          '<button type="button" class="xs" id="fl-new-dir">+ Folder</button>' +
+          '<button type="button" class="primary xs" id="fl-import">↓ Import from PC</button>' +
         '</div>' +
         '<div class="fl-split">' +
           '<aside class="fl-side" id="fl-dirs"></aside>' +
           '<div class="fl-list" id="fl-items"></div>' +
-        '</div>';
+        '</div>' +
+        '<div class="fl-foot dim">Tip: Right-click any file to Download/Rename/Delete, or drag files from your PC right onto this window.</div>';
       win.bodyEl.querySelector('#fl-up').onclick = () => {
         vfsCwd = normPath(vfsCwd + '/..', '/home') || '/home';
         if (vfsCwd === '/') vfsCwd = '/home';
         renderFilesWindow();
       };
       win.bodyEl.querySelector('#fl-new-txt').onclick = () => {
-        const name = 'Note_' + (Object.keys(vfs).length + 1) + '.txt';
-        const p = vfsWrite(vfsCwd + '/' + name, '# ' + name + '\n\n');
-        activeNotePath = p;
+        const p = vfsWrite(vfsCwd + '/Note_' + (Object.keys(vfs).length + 1) + '.txt', '');
         openNotesWindow(p);
       };
-      win.bodyEl.querySelector('#fl-new-jots').onclick = () => {
-        const n = Object.keys(vfs).filter(k => k.endsWith('.jots')).length + 1;
-        const unit = 'my_app_' + n;
-        const p = vfsWrite('/home/Projects/' + unit + '.jots', STARTER_JOTS.replaceAll('rainbow_pad', unit));
-        activeStudioPath = p;
-        openStudioWindow(p);
-      };
+      win.bodyEl.querySelector('#fl-new-dir').onclick = () => { vfsMkdir(vfsCwd + '/Folder_' + (vfsDirs().length + 1)); };
+      win.bodyEl.querySelector('#fl-import').onclick = () => importLocalFilesToVfs(vfsCwd);
     }
     renderFilesWindow();
     return win;
@@ -906,7 +831,7 @@
       const b = document.createElement('button');
       b.type = 'button';
       b.className = 'fl-dir-btn' + (d === vfsCwd ? ' on' : '');
-      b.textContent = '📁 ' + d.replace(/^\/home\/?/, 'home/');
+      b.textContent = '◫ ' + d.replace(/^\/home\/?/, 'home/');
       b.onclick = () => { vfsCwd = d; renderFilesWindow(); };
       return b;
     }));
@@ -915,43 +840,50 @@
     for (const d of listed.dirs) {
       const row = document.createElement('div');
       row.className = 'fl-row';
-      row.innerHTML = '<span>📁 <b>' + d + '</b></span><span class="dim">folder</span>';
+      row.innerHTML = '<span>◫ <b>' + d + '</b></span><span class="dim">folder</span>';
       row.onclick = () => { vfsCwd = normPath(vfsCwd + '/' + d, '/home'); renderFilesWindow(); };
       rows.push(row);
     }
     for (const f of listed.files) {
       const row = document.createElement('div');
       row.className = 'fl-row';
-      const ico = f.name.endsWith('.jots') ? '⚡' : '📄';
-      row.innerHTML = '<span>' + ico + ' <b>' + f.name + '</b></span><span class="dim">' + f.bytes + ' B</span>';
-      const del = document.createElement('button');
-      del.type = 'button'; del.className = 'ghost xs'; del.textContent = '✕';
-      del.onclick = e => { e.stopPropagation(); vfsDelete(f.path); saveVault(true); };
-      row.appendChild(del);
-      row.onclick = () => {
-        if (f.name.endsWith('.jots')) openStudioWindow(f.path);
-        else openNotesWindow(f.path);
+      row.innerHTML = '<span>▤ <b>' + f.name + '</b></span><span class="dim">' + f.bytes + ' B</span>';
+      row.onclick = () => openNotesWindow(f.path);
+      row.oncontextmenu = ev => {
+        ev.preventDefault(); ev.stopPropagation();
+        showContextMenu(ev.clientX, ev.clientY, [
+          { icon: '▤', label: 'Open in Notes', action: () => openNotesWindow(f.path) },
+          { icon: '↑', label: 'Download to Local PC', action: () => { if (sys()) sys().downloadLocalFile(f.name, vfsRead(f.path) || ''); notify('Downloaded ' + f.name, 'ok'); } },
+          { icon: '⧉', label: 'Duplicate', action: () => { vfsWrite(normPath('copy_' + f.name, vfsCwd), vfsRead(f.path) || ''); saveVault(true); } },
+          { icon: '✎', label: 'Copy to Local Clipboard', action: async () => { if (sys()) { const ok = await sys().copyToLocalClipboard(vfsRead(f.path) || ''); notify(ok ? 'Copied to PC clipboard' : 'Clipboard unavailable', ok ? 'ok' : ''); } } },
+          { sep: true },
+          { icon: '×', label: 'Delete', danger: true, action: () => { vfsDelete(f.path); saveVault(true); } },
+        ]);
       };
       rows.push(row);
     }
     if (!rows.length) {
       const empty = document.createElement('p');
       empty.className = 'dim'; empty.style.padding = '12px';
-      empty.textContent = 'Folder is empty.';
+      empty.textContent = 'Empty folder. Right-click or drop files from your PC here.';
       rows.push(empty);
     }
     itemsEl.replaceChildren(...rows);
   }
 
+  // ---- 2. Notes App (with Local Clipboard Sync & Download to PC) -----------------------------------------------
   function openNotesWindow(path) {
     if (path) activeNotePath = path;
-    const win = createOrFocusWindow({ id: 'notes', appId: 'notes', kind: 'native', title: 'Notes', icon: '📝', w: 520, h: 400, x: 150, y: 54 });
+    const win = createOrFocusWindow({ id: 'notes', appId: 'notes', kind: 'native', title: 'Notes', icon: '▤', w: 540, h: 400, x: 90, y: 50 });
     if (!win.bodyEl.dataset.wired) {
       win.bodyEl.dataset.wired = '1';
       win.bodyEl.innerHTML =
         '<div class="app-toolbar">' +
           '<select id="nt-file" class="os-sel"></select>' +
-          '<button type="button" class="primary xs" id="nt-save">Save (Vault)</button>' +
+          '<button type="button" class="primary xs" id="nt-save">Save</button>' +
+          '<button type="button" class="ghost xs" id="nt-copy" title="Copy to Local PC Clipboard">Copy</button>' +
+          '<button type="button" class="ghost xs" id="nt-paste" title="Paste from Local PC Clipboard">Paste</button>' +
+          '<button type="button" class="ghost xs" id="nt-dl" title="Download file to Local PC">Export</button>' +
           '<span id="nt-meta" class="dim xs-note"></span>' +
         '</div>' +
         '<textarea id="nt-text" class="nt-area" spellcheck="false"></textarea>';
@@ -964,19 +896,30 @@
       const doSave = async () => {
         vfsWrite(activeNotePath, $('nt-text').value);
         const r = await saveVault(true);
-        $('nt-meta').textContent = r.ok ? 'Saved & SHA-256 sealed' : 'Saved to VFS';
-        notify('Saved ' + activeNotePath + ' to SHA-256 Vault', 'ok');
+        $('nt-meta').textContent = r.ok ? 'Saved (Vault)' : 'Saved';
+        notify('Saved ' + activeNotePath, 'ok');
       };
       win.bodyEl.querySelector('#nt-save').onclick = doSave;
+      win.bodyEl.querySelector('#nt-copy').onclick = async () => {
+        const ok = sys() && await sys().copyToLocalClipboard($('nt-text').value);
+        notify(ok ? 'Copied to local PC clipboard' : 'Clipboard access blocked', ok ? 'ok' : '');
+      };
+      win.bodyEl.querySelector('#nt-paste').onclick = async () => {
+        const txt = sys() && await sys().readFromLocalClipboard();
+        if (txt !== null) { $('nt-text').value += txt; notify('Pasted from local PC clipboard', 'ok'); }
+        else notify('Clipboard read denied by browser', '');
+      };
+      win.bodyEl.querySelector('#nt-dl').onclick = () => {
+        const base = activeNotePath.split('/').pop() || 'note.txt';
+        if (sys()) sys().downloadLocalFile(base, $('nt-text').value);
+        notify('Exported ' + base + ' to local PC', 'ok');
+      };
       win.bodyEl.querySelector('#nt-text').onkeydown = e => {
         if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') { e.preventDefault(); doSave(); }
       };
-      win.bodyEl.querySelector('#nt-text').oninput = () => {
-        $('nt-meta').textContent = $('nt-text').value.length + ' chars (unsaved)';
-      };
     }
     const sel = $('nt-file');
-    const docs = Object.keys(vfs).filter(k => !k.endsWith('.jots')).sort();
+    const docs = Object.keys(vfs).sort();
     if (sel) {
       sel.replaceChildren(...docs.map(p => Object.assign(document.createElement('option'), { value: p, textContent: p })));
       if (!docs.includes(activeNotePath) && docs.length) activeNotePath = docs[0];
@@ -990,207 +933,267 @@
     return win;
   }
 
-  function refreshStudioFileList() {
-    const sel = $('st-file');
-    if (!sel) return;
-    const files = Object.keys(vfs).filter(k => k.endsWith('.jots')).sort();
-    sel.replaceChildren(...files.map(p => Object.assign(document.createElement('option'), { value: p, textContent: p })));
-    if (files.includes(activeStudioPath)) sel.value = activeStudioPath;
-  }
+  // ---- 3. Rich Interactive Terminal (30+ Commands, History, Tab Autocomplete, > Redir, | grep) -----------------
+  const TERM_CMDS = [
+    'help', 'ls', 'cd', 'pwd', 'cat', 'head', 'tail', 'grep', 'wc', 'cp', 'mv', 'mkdir', 'touch', 'rm',
+    'tree', 'find', 'echo', 'ps', 'top', 'kill', 'open', 'run', 'close', 'vol', 'theme', 'arrange',
+    'ai', 'devices', 'hw', 'local', 'ipc', 'vault', 'neofetch', 'uname', 'date', 'uptime', 'history', 'clear',
+  ];
 
-  function openStudioWindow(path) {
-    if (path) activeStudioPath = path;
-    const win = createOrFocusWindow({ id: 'studio', appId: 'studio', kind: 'native', title: 'Code Studio (.jots IDE)', icon: '💻', w: 690, h: 490, x: 200, y: 40 });
-    if (!win.bodyEl.dataset.wired) {
-      win.bodyEl.dataset.wired = '1';
-      win.bodyEl.innerHTML =
-        '<div class="app-toolbar">' +
-          '<select id="st-file" class="os-sel"></select>' +
-          '<button type="button" class="xs" id="st-verify">Verify (SMT)</button>' +
-          '<button type="button" class="primary xs" id="st-run">Build &amp; Run Window</button>' +
-          '<button type="button" class="good xs" id="st-install">Install to Desktop</button>' +
-          '<button type="button" class="ghost xs" id="st-save">Save</button>' +
-        '</div>' +
-        '<textarea id="st-code" class="st-code" spellcheck="false"></textarea>' +
-        '<pre id="st-out" class="st-out">Ready — edit any .jots app and click "Build & Run Window" to compile via jotc_wasm.wasm and launch live.</pre>';
-      win.bodyEl.querySelector('#st-file').onchange = e => {
-        activeStudioPath = e.target.value;
-        $('st-code').value = vfsRead(activeStudioPath) || '';
-      };
-      win.bodyEl.querySelector('#st-save').onclick = async () => {
-        vfsWrite(activeStudioPath, $('st-code').value);
-        await saveVault(true);
-        $('st-out').textContent = 'Saved ' + activeStudioPath + ' to SHA-256 Vault.';
-      };
-      win.bodyEl.querySelector('#st-verify').onclick = async () => {
-        const src = $('st-code').value;
-        $('st-out').textContent = 'Running pure-.jots jotverify.wasm (IR + SMT)…';
-        const b = await askFn('build', { source: src }, 60000);
-        if (!b.verify.ok) {
-          $('st-out').textContent = 'REJECTED by jotverify.wasm:\n' + b.verify.reason;
-        } else {
-          const s = b.smt ? (b.smt.proved + '/' + b.smt.queries + ' SMT proved') : 'verified';
-          $('st-out').textContent = 'VERIFIED in ' + b.verify.ms.toFixed(1) + ' ms (' + s + ') · Wasm ' + (b.wasm ? b.wasm.length + ' B' : 'n/a');
-        }
-      };
-      const runFromStudio = async install => {
-        const src = $('st-code').value;
-        vfsWrite(activeStudioPath, src);
-        $('st-out').textContent = 'Proving & compiling with jotverify.wasm -> jotc_wasm.wasm -> JOT-WASM-CERT/1…';
-        const unitM = /^@unit\s+(\S+)/m.exec(src);
-        const unit = unitM ? unitM[1] : 'custom_app';
-        const empty = slots.find(s => s.state === 0);
-        const dst = empty ? empty.idx : 3;
-        const res = await loadSourceIntoSlot(dst, src, {
-          id: 'user:' + unit, label: unit, icon: '⚡', unit, builtin: false,
-        }, false);
-        if (res.ok) {
-          $('st-out').textContent = 'LAUNCHED ' + res.unit + ' (ABI v' + res.abiVer + ', WCET ' + res.wcet.toLocaleString('en') + ', cert ' + res.certDigest.slice(0, 16) + '…)';
-          if (install) {
-            await saveVault(true);
-            notify('Installed ' + res.unit + ' onto Desktop & Dock!', 'ok');
-          }
-        } else {
-          $('st-out').textContent = 'REFUSED (gate ' + res.gate + '):\n' + res.reason;
-        }
-      };
-      win.bodyEl.querySelector('#st-run').onclick = () => runFromStudio(false);
-      win.bodyEl.querySelector('#st-install').onclick = () => runFromStudio(true);
-    }
-    refreshStudioFileList();
-    if ($('st-code')) $('st-code').value = vfsRead(activeStudioPath) || STARTER_JOTS;
-    return win;
-  }
-
-  async function runTerminalCommand(rawLine) {
-    const line = String(rawLine || '').trim();
-    if (!line) return '';
-    const parts = line.match(/(?:[^\s"]+|"[^"]*")+/g) || [];
+  async function execSingleTermCmd(cmdLine) {
+    const parts = cmdLine.match(/(?:[^\s"]+|"[^"]*")+/g) || [];
     const cmd = (parts[0] || '').toLowerCase();
     const args = parts.slice(1).map(a => a.replace(/^"|"$/g, ''));
 
     if (cmd === 'help') {
       return [
-        'jot OS Shell commands:',
-        '  ls [dir]           List files in persistent VFS',
-        '  cd <dir> | pwd     Change / show directory',
-        '  cat <file>         Show file contents',
-        '  touch <file>       Create empty file',
-        '  rm <file>          Remove file',
-        '  ps                 List live Wasm processes from jot_os_desk.wasm',
-        '  verify <file.jots> Formally verify .jots via jotverify.wasm',
-        '  run <app|file>     Certify & launch app window (music, breakout, synth, calc, or .jots)',
-        '  ipc [grant|revoke|forge]  Operate shared bare-metal Capability IPC',
-        '  vault [save|verify|tamper] Operate pure-.jots SHA-256 Vault',
-        '  neofetch | uname   Show jot OS kernel info',
-        '  clear              Clear terminal',
+        'jot OS Shell — 30+ commands (Up/Down history, Tab complete, > redir, | grep):',
+        '  Files:   ls [-l]  cd  pwd  cat  head  tail  grep  wc  cp  mv  mkdir  touch  rm  tree  find  echo',
+        '  Apps:    ps  top  kill <slot>  open <app>  close <id>  arrange [grid|cascade]',
+        '  System:  vol [0-100|mute|unmute]  theme [obsidian|ember|slate|deepsea]  uptime  date  uname  neofetch',
+        '  AI/HW:   ai [scan|status|ask "<msg>"]   devices / hw   local',
+        '  Shield:  ipc [status|grant|revoke|forge]   vault [status|save|verify|tamper]   history   clear',
       ].join('\n');
     }
     if (cmd === 'pwd') return termCwd;
+    if (cmd === 'echo') return args.join(' ');
+    if (cmd === 'date') return new Date().toLocaleString();
+    if (cmd === 'uname') return 'jot-os 4.15C wasm32-microkernel (zero-LLVM, zero-trust)';
+    if (cmd === 'uptime') {
+      const s = Math.floor((Date.now() - bootTimeMs) / 1000);
+      return 'up ' + Math.floor(s / 60) + 'm ' + (s % 60) + 's · ' + dk.num(DW.activeSlots) + ' active tasks · ' + deskFps + ' FPS (' + deskDropped + ' dropped)';
+    }
+    if (cmd === 'history') return termHistory.map((h, i) => String(i + 1).padStart(3) + '  ' + h).join('\n') || '(empty)';
     if (cmd === 'ls') {
-      const l = vfsList(args[0] ? normPath(args[0], termCwd) : termCwd);
-      return l.dirs.map(d => d + '/').concat(l.files.map(f => f.name + '  (' + f.bytes + ' B)')).join('\n') || '(empty)';
+      const longFmt = args.includes('-l');
+      const target = args.find(a => !a.startsWith('-'));
+      const l = vfsList(target ? normPath(target, termCwd) : termCwd);
+      const out = [];
+      for (const d of l.dirs) out.push(longFmt ? 'drwxr-xr-x       -  ' + d + '/' : d + '/');
+      for (const f of l.files) out.push(longFmt ? '-rw-r--r--  ' + String(f.bytes).padStart(6) + '  ' + f.name : f.name);
+      return out.join('\n') || '(empty)';
     }
     if (cmd === 'cd') {
-      const target = normPath(args[0] || '/home', termCwd);
-      termCwd = target === '/' ? '/home' : target;
+      const t = normPath(args[0] || '/home', termCwd);
+      termCwd = t === '/' ? '/home' : t;
       return termCwd;
+    }
+    if (cmd === 'mkdir') { if (!args[0]) return 'usage: mkdir <dir>'; return 'created ' + vfsMkdir(normPath(args[0], termCwd)); }
+    if (cmd === 'touch') { if (!args[0]) return 'usage: touch <file>'; return 'created ' + vfsWrite(normPath(args[0], termCwd), vfsRead(normPath(args[0], termCwd)) || ''); }
+    if (cmd === 'rm') { if (!args[0]) return 'usage: rm <file>'; return vfsDelete(normPath(args[0], termCwd)) ? 'removed ' + args[0] : 'rm: not found: ' + args[0]; }
+    if (cmd === 'cp') {
+      if (args.length < 2) return 'usage: cp <src> <dst>';
+      const d = vfsRead(normPath(args[0], termCwd));
+      if (d === null) return 'cp: not found: ' + args[0];
+      return 'copied -> ' + vfsWrite(normPath(args[1], termCwd), d);
+    }
+    if (cmd === 'mv') {
+      if (args.length < 2) return 'usage: mv <src> <dst>';
+      const sp = normPath(args[0], termCwd), d = vfsRead(sp);
+      if (d === null) return 'mv: not found: ' + args[0];
+      const dp = vfsWrite(normPath(args[1], termCwd), d);
+      vfsDelete(sp);
+      return 'moved -> ' + dp;
     }
     if (cmd === 'cat') {
       if (!args[0]) return 'usage: cat <file>';
-      const txt = vfsRead(normPath(args[0], termCwd));
-      return txt === null ? 'cat: not found: ' + args[0] : txt;
+      const t = vfsRead(normPath(args[0], termCwd));
+      return t === null ? 'cat: not found: ' + args[0] : t;
     }
-    if (cmd === 'touch') {
-      if (!args[0]) return 'usage: touch <file>';
-      const p = vfsWrite(normPath(args[0], termCwd), '');
-      return 'created ' + p;
+    if (cmd === 'head' || cmd === 'tail') {
+      if (!args[0]) return 'usage: ' + cmd + ' <file> [lines]';
+      const t = vfsRead(normPath(args[0], termCwd));
+      if (t === null) return cmd + ': not found: ' + args[0];
+      const n = Math.max(1, Number(args[1]) || 8);
+      const lines = t.split('\n');
+      return (cmd === 'head' ? lines.slice(0, n) : lines.slice(-n)).join('\n');
     }
-    if (cmd === 'rm') {
-      if (!args[0]) return 'usage: rm <file>';
-      return vfsDelete(normPath(args[0], termCwd)) ? 'removed ' + args[0] : 'rm: not found: ' + args[0];
+    if (cmd === 'wc') {
+      if (!args[0]) return 'usage: wc <file>';
+      const t = vfsRead(normPath(args[0], termCwd));
+      if (t === null) return 'wc: not found: ' + args[0];
+      const lines = t ? t.split('\n').length : 0;
+      const words = t.trim() ? t.trim().split(/\s+/).length : 0;
+      return lines + ' lines, ' + words + ' words, ' + t.length + ' bytes  ' + args[0];
     }
-    if (cmd === 'ps') {
-      const hdr = 'SLOT  STATE    PRIO  ABI  EXEC_US  WCET        UNIT';
+    if (cmd === 'grep') {
+      if (args.length < 2) return 'usage: grep <pattern> <file>';
+      const pat = args[0].toLowerCase(), t = vfsRead(normPath(args[1], termCwd));
+      if (t === null) return 'grep: not found: ' + args[1];
+      return t.split('\n').filter(l => l.toLowerCase().includes(pat)).join('\n') || '(no matches)';
+    }
+    if (cmd === 'tree') {
+      const dirs = vfsDirs(), files = Object.keys(vfs).sort();
+      return ['📁 Directories:', ...dirs.map(d => '  ' + d + '/'), '📄 Files:', ...files.map(f => '  ' + f + ' (' + vfs[f].length + ' B)')].join('\n');
+    }
+    if (cmd === 'find') {
+      const q = (args[0] || '').toLowerCase();
+      return Object.keys(vfs).filter(k => k.toLowerCase().includes(q)).sort().join('\n') || '(none)';
+    }
+    if (cmd === 'ps' || cmd === 'top') {
+      const hdr = 'SLOT  STATE    PRIO  EXEC_US  FPS   APP';
       const rows = slots.map(s =>
-        '  ' + s.idx + '   ' + (s.state === 1 ? 'RUN     ' : s.state === 2 ? 'PAUSE   ' : 'EMPTY   ') +
-        ' P' + s.prio + '    v' + s.abiVer + '   ' + String(s.execUs).padStart(5) + '    ' +
-        String(s.wcet || 0).padEnd(11) + ' ' + (s.unit || '-')
+        '  ' + s.idx + '   ' + (s.state === 1 ? 'RUN     ' : s.state === 2 ? 'PAUSE   ' : 'IDLE    ') +
+        ' P' + s.prio + '   ' + String(s.execUs).padStart(5) + '    ' + String(deskFps).padStart(3) + '   ' + (s.label || '-')
       );
-      return [hdr, ...rows].join('\n');
+      const summary = cmd === 'top'
+        ? '\nTotal exec: ' + dk.num(DW.totalExecUs) + ' us | Switches: ' + dk.num(DW.switches) + ' | PMM: ' + dk.num(DW.pmmInUse) + '/64 | Dropped: ' + deskDropped
+        : '';
+      return [hdr, ...rows].join('\n') + summary;
     }
-    if (cmd === 'verify') {
-      if (!args[0]) return 'usage: verify <file.jots>';
-      const src = vfsRead(normPath(args[0], termCwd));
-      if (!src) return 'verify: file not found: ' + args[0];
-      const b = await askFn('build', { source: src }, 60000);
-      if (!b.verify.ok) return 'REJECTED: ' + b.verify.reason;
-      const smt = b.smt ? (b.smt.proved + '/' + b.smt.queries + ' SMT proved') : 'OK';
-      return 'VERIFIED ' + args[0] + ' (' + smt + ', ' + b.verify.ms.toFixed(1) + ' ms, wasm ' + (b.wasm ? b.wasm.length : 0) + ' B)';
+    if (cmd === 'kill') {
+      const sl = Number(args[0]);
+      if (isNaN(sl) || sl < 0 || sl > 3) return 'usage: kill <0..3>';
+      closeSlot(sl);
+      return 'stopped slot #' + sl;
     }
-    if (cmd === 'run') {
-      if (!args[0]) return 'usage: run <music|breakout|synth|calc|file.jots>';
-      const arg = args[0];
-      if (WASM_BUILTIN.some(a => a.id === arg) || NATIVE_APPS.some(a => a.id === arg) || appLibrary.has(arg)) {
-        await openApp(arg);
-        return 'launched ' + arg;
+    if (cmd === 'open' || cmd === 'run') {
+      if (!args[0]) return 'usage: open <files|notes|terminal|ai|monitor|devices|music|breakout|synth|calc>';
+      await openApp(args[0]);
+      return 'opened ' + args[0];
+    }
+    if (cmd === 'close') {
+      if (!args[0]) return 'usage: close <winId>';
+      closeWindow(args[0]);
+      return 'closed ' + args[0];
+    }
+    if (cmd === 'vol') {
+      if (!sys()) return 'audio unavailable';
+      if (!args[0]) { const a = sys().getAudioState(); return 'volume=' + a.volume + '% muted=' + a.muted + ' (' + a.sampleRate + ' Hz)'; }
+      if (args[0] === 'mute') { sys().setMuted(true); renderVolumeUi(); return 'muted'; }
+      if (args[0] === 'unmute') { sys().setMuted(false); renderVolumeUi(); return 'unmuted'; }
+      const st = sys().setVolume(Number(args[0]));
+      renderVolumeUi();
+      return 'volume=' + st.volume + '% muted=' + st.muted;
+    }
+    if (cmd === 'theme') {
+      if (!args[0]) return 'theme=' + currentTheme + ' (available: ' + THEMES.join(', ') + ')';
+      return 'theme -> ' + setTheme(args[0]);
+    }
+    if (cmd === 'arrange') {
+      const m = args[0] === 'cascade' ? 'cascade' : 'grid';
+      arrangeWindows(m);
+      return 'arranged windows (' + m + ')';
+    }
+    if (cmd === 'ai') {
+      const sub = (args[0] || 'status').toLowerCase();
+      if (sub === 'scan' || sub === 'status') {
+        await refreshAiDiscovery();
+        const lines = lastAiScan.discovered.map(d => (d.available ? '[OK] ' : '[--] ') + d.name.padEnd(24) + ' (' + d.cost + ') — ' + d.note);
+        return 'Active AI: ' + (activeAiChoice.model || 'none') + '\n' + lines.join('\n');
       }
-      const src = vfsRead(normPath(arg, termCwd));
-      if (!src) return 'run: unknown app or file: ' + arg;
-      const unitM = /^@unit\s+(\S+)/m.exec(src);
-      const unit = unitM ? unitM[1] : 'term_app';
-      const empty = slots.find(s => s.state === 0);
-      const res = await loadSourceIntoSlot(empty ? empty.idx : 3, src, { id: 'user:' + unit, label: unit, icon: '⚡', unit, builtin: false }, false);
-      return res.ok ? 'VERIFIED & LAUNCHED ' + res.unit + ' (cert ' + res.certDigest.slice(0, 16) + ')' : 'REFUSED: ' + res.reason;
+      if (sub === 'ask') {
+        const q = args.slice(1).join(' ');
+        if (!q) return 'usage: ai ask "<question>"';
+        return await askAiChat(q);
+      }
+      return 'usage: ai [scan|status|ask "<prompt>"]';
+    }
+    if (cmd === 'devices' || cmd === 'hw') {
+      const hw = await refreshDevices();
+      return [
+        'CPU:     ' + hw.cpu.cores + ' cores · ' + (hw.cpu.memoryGB ? hw.cpu.memoryGB + ' GB RAM · ' : '') + 'Wasm SIMD=' + hw.cpu.wasmSimd,
+        'GPU:     ' + hw.display.gpu.api + ' · ' + hw.display.gpu.renderer,
+        'Display: ' + hw.display.viewport + ' (screen ' + hw.display.screen + ', DPR ' + hw.display.dpr + ', ' + hw.display.fps + ' FPS)',
+        'Audio:   ' + hw.audio.sampleRate + ' Hz · vol=' + hw.audio.volume + '% · muted=' + hw.audio.muted,
+        'Input:   Keyboard + Pointer' + (hw.input.touch ? ' + Touch' : '') + ' · Gamepads=' + hw.input.gamepads.length,
+        'Local:   ' + (hw.localLink.bridgeConnected ? 'Bridge ONLINE (' + hw.localLink.bridgePingMs + ' ms, ' + hw.localLink.bridgeModels.length + ' AIs)' : 'Bridge offline') + ' · Clipboard=' + hw.localLink.clipboardApi,
+      ].join('\n');
+    }
+    if (cmd === 'local') {
+      const hw = await refreshDevices();
+      return 'Host: ' + hw.localLink.hostOrigin + ' | Bridge: ' + (hw.localLink.bridgeConnected ? 'CONNECTED (' + hw.localLink.bridgePingMs + ' ms)' : 'OFFLINE') +
+        ' | Storage: ' + hw.localLink.storage.usageMB + '/' + hw.localLink.storage.quotaMB + ' MB | Clipboard: ' + hw.localLink.clipboardApi;
     }
     if (cmd === 'ipc') {
       const sub = (args[0] || 'status').toLowerCase();
-      if (sub === 'grant') {
-        const src = Number(args[1] || 0), dst = Number(args[2] || 1);
-        const tok = grantIpcRoute(0, src, dst);
-        return 'granted ep0 ' + src + ' -> ' + dst + ' token=' + tok;
-      }
-      if (sub === 'revoke') { const c = revokeIpcRoute(0); return 'revoked ep0 (' + c + ' tokens)'; }
-      if (sub === 'forge') { const f = testForgedIpc(0); return 'forge audit refused=' + f.refused + ' total_refused=' + f.refusedCount + ' pmm_in_use=' + f.pmmInUse; }
+      if (sub === 'grant') return 'granted ep0 token=' + grantIpcRoute(0, Number(args[1] || 0), Number(args[2] || 1));
+      if (sub === 'revoke') return 'revoked ep0 (' + revokeIpcRoute(0) + ' tokens)';
+      if (sub === 'forge') { const f = testForgedIpc(0); return 'forge refused=' + f.refused + ' total_refused=' + f.refusedCount + ' pmm_in_use=' + f.pmmInUse; }
       return 'IPC delivered=' + dk.num(DW.ipcDelivered) + ' refused=' + dk.num(DW.ipcRefused) + ' pmm_in_use=' + dk.num(DW.pmmInUse);
     }
     if (cmd === 'vault') {
       const sub = (args[0] || 'status').toLowerCase();
-      if (sub === 'save') { const r = await saveVault(false); return r.ok ? 'SEALED sha256=' + r.sha256 : 'FAIL: ' + r.reason; }
-      if (sub === 'verify') { const r = await restoreVault(false); return r.ok ? 'VERIFIED sha256=' + r.sha256 : 'FAIL: ' + r.reason; }
-      if (sub === 'tamper') { const r = await tamperVaultAudit(); return 'tamper_rejected=' + r.rejected + ' bad_count=' + r.vaultBad; }
-      return 'vault verified=' + lastVaultInfo.verified + ' sha256=' + (lastVaultInfo.sha256 || 'none');
+      if (sub === 'save') { const r = await saveVault(false); return r.ok ? 'SEALED sha256=' + r.sha256 : 'FAIL'; }
+      if (sub === 'verify') { const r = await restoreVault(false); return r.ok ? 'VERIFIED sha256=' + r.sha256 : 'FAIL'; }
+      if (sub === 'tamper') { const r = await tamperVaultAudit(); return 'tamper_rejected=' + r.rejected + ' bad=' + r.vaultBad; }
+      return 'vault verified=' + lastVaultInfo.verified + ' sha256=' + (lastVaultInfo.sha256 || 'unsaved');
     }
-    if (cmd === 'uname') return 'jot OS 4.15B wasm32-jot-microkernel (zero-LLVM, JOT-WASM-CERT/1)';
-    if (cmd === 'date') return new Date().toLocaleString();
     if (cmd === 'neofetch') {
+      const hw = lastHwProbe || await refreshDevices();
       return [
-        '   ◈ jot OS 4.15B (Zero-Trust Intelligent Browser OS)',
-        '   Kernel:   pure-.jots jot_os_desk.wasm (digest ' + (dk ? dk.word(DW.digest).toString(16).padStart(16, '0') : '-') + ')',
-        '   Verifier: jotverify.wasm (SMT) + JOT-WASM-CERT/1 (zero_alloc)',
-        '   Apps:     ' + dk.num(DW.activeSlots) + '/4 Wasm windows · 9 verified stdlib VFS modules',
-        '   Vault:    ' + (lastVaultInfo.verified ? 'SHA-256 Verified (' + lastVaultInfo.sha256.slice(0, 12) + '…)' : 'Ready'),
+        '  ╔═══╗  jot OS 4.15C (Autonomous Verified Desktop)',
+        '  ║ ◈ ║  Theme:    ' + currentTheme + '  |  FPS: ' + deskFps + ' (' + deskDropped + ' dropped)',
+        '  ╚═══╝  Kernel:   Wasm Microkernel (' + (dk ? dk.word(DW.digest).toString(16).padStart(16, '0') : '-') + ')',
+        '         GPU/CPU:  ' + hw.cpu.cores + ' cores · ' + hw.display.gpu.renderer.slice(0, 42),
+        '         AI Link:  ' + (activeAiChoice.model || 'Offline (run scripts/run_os_demo.ps1)'),
+        '         Vault:    ' + (lastVaultInfo.verified ? 'SHA-256 Verified (' + lastVaultInfo.sha256.slice(0, 12) + '…)' : 'Ready'),
       ].join('\n');
     }
-    return 'jot-sh: unknown command: ' + cmd + ' (try "help")';
+    return 'unknown command: ' + cmd + ' (try "help")';
+  }
+
+  async function runTerminalCommand(rawLine) {
+    let line = String(rawLine || '').trim();
+    if (!line) return '';
+    // Handle output redirection: cmd > file
+    let redirFile = '';
+    const redirM = /^(.*?)\s*>\s*(\S+)\s*$/.exec(line);
+    if (redirM) { line = redirM[1].trim(); redirFile = redirM[2].trim(); }
+    // Handle simple pipe to grep: cmd | grep pattern
+    const pipeParts = line.split('|').map(s => s.trim()).filter(Boolean);
+    let out = await execSingleTermCmd(pipeParts[0] || '');
+    for (let i = 1; i < pipeParts.length; i++) {
+      const p = pipeParts[i].match(/(?:[^\s"]+|"[^"]*")+/g) || [];
+      const pc = (p[0] || '').toLowerCase();
+      if (pc === 'grep' && p[1]) {
+        const needle = p[1].replace(/^"|"$/g, '').toLowerCase();
+        out = out.split('\n').filter(l => l.toLowerCase().includes(needle)).join('\n');
+      } else if (pc === 'wc') {
+        const ls = out ? out.split('\n').length : 0;
+        out = ls + ' lines, ' + out.length + ' bytes';
+      } else if (pc === 'head') {
+        out = out.split('\n').slice(0, Number(p[1]) || 8).join('\n');
+      }
+    }
+    if (redirFile) {
+      const target = vfsWrite(normPath(redirFile, termCwd), out);
+      return 'wrote ' + out.length + ' B -> ' + target;
+    }
+    return out;
   }
 
   function openTerminalWindow() {
-    const win = createOrFocusWindow({ id: 'terminal', appId: 'terminal', kind: 'native', title: 'Terminal', icon: '⌨️', w: 590, h: 380, x: 240, y: 120 });
+    const win = createOrFocusWindow({ id: 'terminal', appId: 'terminal', kind: 'native', title: 'Terminal', icon: '>_', w: 640, h: 410, x: 140, y: 100 });
     if (!win.bodyEl.dataset.wired) {
       win.bodyEl.dataset.wired = '1';
       win.bodyEl.innerHTML =
-        '<pre id="tm-out" class="tm-out">jot OS Shell 4.15B — type "help", "neofetch", "ps", "ls", or "run music".\n</pre>' +
-        '<form id="tm-form" class="tm-form"><span id="tm-prompt" class="tm-prompt">jot:/home$</span><input id="tm-in" type="text" autocomplete="off" spellcheck="false" placeholder="Enter command…"></form>';
-      const out = win.bodyEl.querySelector('#tm-out');
-      const inp = win.bodyEl.querySelector('#tm-in');
-      const prm = win.bodyEl.querySelector('#tm-prompt');
+        '<pre id="tm-out" class="tm-out">jot OS Shell 4.15C — type "help", "neofetch", "devices", "ai scan", "top", or "vol 80".\n</pre>' +
+        '<form id="tm-form" class="tm-form"><span id="tm-prompt" class="tm-prompt">jot:/home$</span><input id="tm-in" type="text" autocomplete="off" spellcheck="false" placeholder="Command (Tab completes, ↑↓ history)…"></form>';
+      const out = win.bodyEl.querySelector('#tm-out'), inp = win.bodyEl.querySelector('#tm-in'), prm = win.bodyEl.querySelector('#tm-prompt');
+      inp.onkeydown = e => {
+        if (e.key === 'ArrowUp' && termHistory.length) {
+          e.preventDefault();
+          termHistIdx = Math.max(0, termHistIdx - 1);
+          inp.value = termHistory[termHistIdx] || '';
+        } else if (e.key === 'ArrowDown') {
+          e.preventDefault();
+          termHistIdx = Math.min(termHistory.length, termHistIdx + 1);
+          inp.value = termHistory[termHistIdx] || '';
+        } else if (e.key === 'Tab') {
+          e.preventDefault();
+          const cur = inp.value.trim();
+          const m = TERM_CMDS.find(c => c.startsWith(cur));
+          if (m) inp.value = m + ' ';
+        }
+      };
       win.bodyEl.querySelector('#tm-form').onsubmit = async ev => {
         ev.preventDefault();
         const line = inp.value.trim();
         inp.value = '';
         if (!line) return;
         termHistory.push(line);
+        termHistIdx = termHistory.length;
         if (line.toLowerCase() === 'clear') { out.textContent = ''; return; }
         out.textContent += '\n' + prm.textContent + ' ' + line + '\n';
         const res = await runTerminalCommand(line);
@@ -1199,93 +1202,174 @@
         out.scrollTop = out.scrollHeight;
       };
     }
-    setTimeout(() => { const inp = $('tm-in'); if (inp) inp.focus(); }, 20);
+    setTimeout(() => { const i = $('tm-in'); if (i) i.focus(); }, 20);
     return win;
   }
 
-  function openAiCreatorWindow() {
-    const win = createOrFocusWindow({ id: 'ai', appId: 'ai', kind: 'native', title: 'AI App Creator (0 API Key)', icon: '✨', w: 500, h: 420, x: 300, y: 70 });
+  // ---- 4. AI Hub (Auto-Discovery of Local/Browser/Cloud AIs + Chat + Plain-Language App Creator) ---------------
+  async function refreshAiDiscovery() {
+    if (!sys()) return lastAiScan;
+    lastAiScan = await sys().scanAvailableAis();
+    // Auto-select first available local AI if none selected yet
+    const firstAvail = lastAiScan.discovered.find(d => d.available && d.provider !== 'browser');
+    if (firstAvail && (!activeAiChoice.model || !lastAiScan.discovered.some(d => d.model === activeAiChoice.model && d.available))) {
+      activeAiChoice = { provider: firstAvail.provider, model: firstAvail.model };
+    }
+    renderAiHub();
+    renderStatusBarPills();
+    return lastAiScan;
+  }
+
+  function getActiveAiConfig() {
+    if (activeAiChoice.model) {
+      let key = '';
+      try { key = sessionStorage.getItem('jot_os_byok_key_' + activeAiChoice.provider) || ''; } catch {}
+      return { provider: activeAiChoice.provider, model: activeAiChoice.model, apiKey: key, maxRounds: 5 };
+    }
+    return window.jotAiBridge ? window.jotAiBridge.readAiConfig() : { provider: 'ollama', model: '', maxRounds: 5 };
+  }
+
+  async function askAiChat(question) {
+    const bridge = window.jotAiBridge;
+    const cfg = getActiveAiConfig();
+    if (!bridge || !cfg.model) return 'No connected AI selected. Open AI Hub (✦) to scan local AIs or add a key.';
+    try {
+      const reply = await bridge.callAiProvider(cfg, [
+        { role: 'system', content: 'You are the integrated AI assistant inside jot OS. Answer concisely and clearly.' },
+        { role: 'user', content: question },
+      ]);
+      return reply.trim();
+    } catch (e) {
+      return 'AI error: ' + e.message;
+    }
+  }
+
+  function openAiHubWindow() {
+    const win = createOrFocusWindow({ id: 'ai', appId: 'ai', kind: 'native', title: 'AI Hub · Auto-Discovery & App Creator', icon: '✦', w: 640, h: 500, x: 220, y: 40 });
     if (!win.bodyEl.dataset.wired) {
       win.bodyEl.dataset.wired = '1';
       win.bodyEl.innerHTML =
-        '<div class="ai-win">' +
-          '<p class="desk-intro" style="margin:0">作りたいアプリを自然な言葉で入力すると、ローカル AI が純 <code>.jots</code> コードを合成し、数学的検証（SMT＋<code>JOT-WASM-CERT/1</code>）を通ったものだけをデスクトップへ即インストールします。</p>' +
-          '<div class="ai-chips">' +
-            '<button type="button" class="xs" data-p="Interactive bouncing neon balls physics sandbox with mouse gravity">Bouncing Physics</button>' +
-            '<button type="button" class="xs" data-p="Digital Pomodoro 25-minute countdown timer with Start Pause Reset buttons">Pomodoro Timer</button>' +
-            '<button type="button" class="xs" data-p="Simple pixel drawing canvas with 4 color palette buttons and Clear button">Pixel Paint</button>' +
-            '<button type="button" class="xs" data-p="Retro arcade snake game controlled with arrow keys and score counter">Snake Game</button>' +
+        '<div class="hub-wrap">' +
+          '<div class="hub-head">' +
+            '<div><b>Detected AI Integrations</b><p class="dim xs-note">Auto-scans your PC for Subscription CLIs (0 API key), local Ollama, Browser AI, and optional session keys.</p></div>' +
+            '<button type="button" class="primary xs" id="ai-rescan">↻ Scan AIs</button>' +
           '</div>' +
-          '<form id="ai-win-form" class="ai-win-form">' +
-            '<textarea id="ai-win-prompt" rows="3" placeholder="例: マウスでお絵かきできるシンプルなペイントアプリを作って…"></textarea>' +
-            '<div class="ai-win-actions">' +
-              '<span id="ai-win-status" class="dim xs-note">Ready</span>' +
-              '<button type="submit" class="primary small" id="ai-win-go">Create &amp; Install App</button>' +
+          '<div id="ai-cards" class="ai-cards"></div>' +
+          '<div class="hub-box">' +
+            '<h3>Create a New Verified App by Describing What You Want</h3>' +
+            '<div class="ai-chips">' +
+              '<button type="button" class="xs" data-p="Bouncing neon balls physics toy with mouse gravity">Physics Toy</button>' +
+              '<button type="button" class="xs" data-p="Pomodoro 25-minute countdown timer with Start Pause Reset">Pomodoro Timer</button>' +
+              '<button type="button" class="xs" data-p="Pixel drawing pad with 4 color buttons and Clear">Pixel Paint</button>' +
+              '<button type="button" class="xs" data-p="Retro snake game with arrow keys and score">Snake Game</button>' +
             '</div>' +
-          '</form>' +
-          '<pre id="ai-win-log" class="st-out">Tip: Start with scripts\\run_os_demo.ps1 to connect your local claude / codex / gemini subscription CLI with 0 API keys (or configure BYOK in Creative Brain -> AI Settings).</pre>' +
+            '<form id="ai-win-form" class="ai-win-form">' +
+              '<textarea id="ai-win-prompt" rows="2" placeholder="作りたいアプリや、AI への質問を入力してください…"></textarea>' +
+              '<div class="ai-win-actions">' +
+                '<span id="ai-active-lbl" class="dim xs-note">Active AI: scanning…</span>' +
+                '<div class="wasm-foot-btns">' +
+                  '<button type="button" class="xs" id="ai-chat-go">Ask AI</button>' +
+                  '<button type="submit" class="primary xs" id="ai-win-go">Build &amp; Install App</button>' +
+                '</div>' +
+              '</div>' +
+            '</form>' +
+            '<pre id="ai-win-log" class="st-out">Ready — select an available AI above, then Ask AI or Build & Install App.</pre>' +
+          '</div>' +
         '</div>';
-      win.bodyEl.querySelectorAll('[data-p]').forEach(b => {
-        b.onclick = () => { $('ai-win-prompt').value = b.dataset.p; };
-      });
+      win.bodyEl.querySelector('#ai-rescan').onclick = () => refreshAiDiscovery();
+      win.bodyEl.querySelectorAll('[data-p]').forEach(b => { b.onclick = () => { $('ai-win-prompt').value = b.dataset.p; }; });
+      win.bodyEl.querySelector('#ai-chat-go').onclick = async () => {
+        const q = $('ai-win-prompt').value.trim();
+        if (!q) return;
+        $('ai-win-log').textContent = 'Asking ' + (activeAiChoice.model || 'AI') + '…\n';
+        const ans = await askAiChat(q);
+        $('ai-win-log').textContent = ans;
+      };
       win.bodyEl.querySelector('#ai-win-form').onsubmit = async ev => {
         ev.preventDefault();
         const prompt = $('ai-win-prompt').value.trim();
         if (!prompt) return;
         $('ai-win-go').disabled = true;
-        $('ai-win-log').textContent = 'Synthesizing with Subscription AI + counterexample repair…\n';
+        $('ai-win-log').textContent = 'Synthesizing & mathematically proving your app…\n';
         try {
           const r = await createAppWithAi(prompt);
           $('ai-win-log').textContent += r.ok
-            ? 'SUCCESS: Certified & installed "' + r.unit + '" in ' + r.rounds + ' round(s)!'
-            : 'FAILED after ' + r.rounds + ' round(s): ' + r.reason;
-        } finally {
-          $('ai-win-go').disabled = false;
-        }
+            ? 'Installed "' + r.unit + '" in ' + r.rounds + ' round(s)!'
+            : 'Could not verify after ' + r.rounds + ' round(s): ' + r.reason;
+        } finally { $('ai-win-go').disabled = false; }
       };
     }
+    refreshAiDiscovery();
     return win;
   }
 
+  function renderAiHub() {
+    const cards = $('ai-cards');
+    const lbl = $('ai-active-lbl');
+    if (lbl) lbl.textContent = 'Active AI: ' + (activeAiChoice.model || 'None connected');
+    if (!cards) return;
+    cards.replaceChildren(...lastAiScan.discovered.map(d => {
+      const isSelected = activeAiChoice.model === d.model && d.available;
+      const card = document.createElement('div');
+      card.className = 'ai-card' + (d.available ? ' avail' : '') + (isSelected ? ' picked' : '');
+      card.innerHTML =
+        '<div class="ai-card-top"><b>' + d.name + '</b><span class="ai-chip-st">' + (d.available ? (isSelected ? '● ACTIVE' : '● READY') : '○ Offline') + '</span></div>' +
+        '<div class="dim xs-note">' + d.kind + ' · ' + d.cost + (d.latencyMs ? ' · ' + d.latencyMs + ' ms' : '') + '</div>' +
+        '<div class="dim xs-note">' + d.note + '</div>';
+      if (d.available && d.provider !== 'browser') {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = isSelected ? 'good xs' : 'xs';
+        btn.textContent = isSelected ? 'Selected' : 'Use this AI';
+        btn.onclick = () => { activeAiChoice = { provider: d.provider, model: d.model }; renderAiHub(); renderStatusBarPills(); notify('Active AI -> ' + d.name, 'ok'); };
+        card.appendChild(btn);
+      }
+      return card;
+    }));
+  }
+
+  // ---- 5. Graphical Resource Monitor (Live Charts + 64-Frame PMM Grid + Security Audits) -----------------------
   function openMonitorWindow() {
-    const win = createOrFocusWindow({ id: 'monitor', appId: 'monitor', kind: 'native', title: 'System Monitor & Security', icon: '📊', w: 700, h: 500, x: 260, y: 44 });
+    const win = createOrFocusWindow({ id: 'monitor', appId: 'monitor', kind: 'native', title: 'Resource Monitor & Shield', icon: '◈', w: 740, h: 530, x: 180, y: 36 });
     if (!win.bodyEl.dataset.wired) {
       win.bodyEl.dataset.wired = '1';
       win.bodyEl.innerHTML =
         '<div class="mon-wrap">' +
           '<div class="desk-kpis">' +
-            '<div><dt>WINDOWS</dt><dd id="desk-kpi-active">0 / 4</dd></div>' +
-            '<div><dt>FRAME RATE</dt><dd id="desk-kpi-fps">0 FPS · 0 dropped</dd></div>' +
-            '<div><dt>SCHED SWITCHES</dt><dd id="desk-kpi-sched">0</dd></div>' +
-            '<div><dt>CAPABILITY IPC</dt><dd id="desk-kpi-ipc">0 ok / 0 refused</dd></div>' +
+            '<div><dt>ACTIVE APPS</dt><dd id="desk-kpi-active">0 / 4</dd></div>' +
+            '<div><dt>FRAME RATE</dt><dd id="desk-kpi-fps">60 FPS</dd></div>' +
+            '<div><dt>SCHEDULER</dt><dd id="desk-kpi-sched">0</dd></div>' +
+            '<div><dt>IPC SHIELD</dt><dd id="desk-kpi-ipc">0 / 0</dd></div>' +
+            '<div><dt>EXEC TIME</dt><dd id="desk-kpi-exec">0 us</dd></div>' +
             '<div><dt>PMM FRAMES</dt><dd id="desk-kpi-pmm">0 / 64</dd></div>' +
-            '<div><dt>TOTAL EXEC</dt><dd id="desk-kpi-exec">0 us</dd></div>' +
           '</div>' +
-          '<p id="desk-status" class="desk-banner-msg">Kernel healthy.</p>' +
-          '<div id="desk-esc-alert" class="desk-esc-alert" hidden><span id="desk-esc-msg"></span><button id="desk-esc-go" type="button" class="primary xs">Optimize with AI (System 2)</button></div>' +
-          '<div class="mon-sec">' +
-            '<h3>Live Wasm Tasks (jot_os_desk.wasm · os_sched_ipc.jots)</h3>' +
-            '<div id="mon-procs" class="mon-procs"></div>' +
+          '<div class="mon-charts">' +
+            '<div class="mon-sec"><h3>Real-Time Compute &amp; Frame Pacing (ms / us)</h3><canvas id="mon-graph" width="420" height="96"></canvas></div>' +
+            '<div class="mon-sec"><h3>Kernel Memory Page Map (64 PMM Frames)</h3><div id="mon-pmm-grid" class="pmm-grid"></div></div>' +
           '</div>' +
+          '<p id="desk-status" class="desk-banner-msg">All apps mathematically proven safe.</p>' +
+          '<div id="desk-esc-alert" class="desk-esc-alert" hidden><span id="desk-esc-msg"></span><button id="desk-esc-go" type="button" class="primary xs">Auto-Optimize with AI</button></div>' +
+          '<div class="mon-sec"><h3>Running Sandboxed Processes</h3><div id="mon-procs" class="mon-procs"></div></div>' +
           '<div class="mon-split">' +
             '<div class="mon-sec">' +
-              '<h3>Capability IPC &amp; Security Demo</h3>' +
-              '<div class="ipc-row"><b>ep0</b> <select id="desk-ipc-src-0"><option value="0">Slot 0</option><option value="1">Slot 1</option><option value="2">Slot 2</option><option value="3">Slot 3</option></select> → <select id="desk-ipc-dst-0"><option value="0">Slot 0</option><option value="1" selected>Slot 1</option><option value="2">Slot 2</option><option value="3">Slot 3</option></select> <button id="desk-ipc-toggle-0" type="button" class="xs">Grant Cap</button></div>' +
+              '<h3>Capability IPC &amp; Isolation Test</h3>' +
+              '<div class="ipc-row"><b>ep0</b> <select id="desk-ipc-src-0"><option value="0">Slot 0</option><option value="1">Slot 1</option><option value="2">Slot 2</option><option value="3">Slot 3</option></select> → <select id="desk-ipc-dst-0"><option value="0">Slot 0</option><option value="1" selected>Slot 1</option><option value="2">Slot 2</option><option value="3">Slot 3</option></select> <button id="desk-ipc-toggle-0" type="button" class="xs">Grant</button></div>' +
               '<p id="desk-ipc-st-0" class="dim xs-note">Disconnected</p>' +
-              '<div class="mcp-row"><button id="desk-ipc-forge" type="button" class="warn-btn xs">Test Forged IPC Attack</button><button id="mon-open-opt" type="button" class="xs">Open Self-Optimizer Lab</button></div>' +
+              '<div class="mcp-row"><button id="desk-ipc-forge" type="button" class="warn-btn xs">Test Forged IPC Attack</button><button id="mon-open-opt" type="button" class="xs">Self-Optimizer Lab</button></div>' +
             '</div>' +
             '<div class="mon-sec">' +
-              '<h3>SHA-256 Persistent Vault (lib/crypto.jots)</h3>' +
+              '<h3>Signed Persistent Vault (SHA-256)</h3>' +
               '<div class="mcp-row">' +
                 '<button id="desk-vault-save" type="button" class="primary xs">Seal &amp; Save</button>' +
-                '<button id="desk-vault-restore" type="button" class="xs">Restore &amp; Verify</button>' +
+                '<button id="desk-vault-restore" type="button" class="xs">Restore</button>' +
                 '<button id="desk-vault-tamper" type="button" class="warn-btn xs">Test 1-Bit Tamper</button>' +
+                '<button id="desk-vault-export" type="button" class="ghost xs">Export PC</button>' +
                 '<button id="desk-vault-clear" type="button" class="ghost xs">Clear</button>' +
               '</div>' +
-              '<p id="mon-vault-meta" class="dim xs-note">Not sealed yet</p>' +
+              '<p id="mon-vault-meta" class="dim xs-note">Ready</p>' +
             '</div>' +
           '</div>' +
-          '<div class="mon-sec"><h3>Microkernel Audit Log</h3><ol id="desk-log" class="log" style="max-height:110px"></ol></div>' +
+          '<div class="mon-sec"><h3>Kernel Security Audit Log</h3><ol id="desk-log" class="log" style="max-height:96px"></ol></div>' +
         '</div>';
       win.bodyEl.querySelector('#desk-ipc-toggle-0').onclick = () => {
         if (ipcRoutes[0].active) revokeIpcRoute(0);
@@ -1295,39 +1379,86 @@
       win.bodyEl.querySelector('#desk-vault-save').onclick = () => saveVault(false);
       win.bodyEl.querySelector('#desk-vault-restore').onclick = () => restoreVault(false);
       win.bodyEl.querySelector('#desk-vault-tamper').onclick = () => tamperVaultAudit();
+      win.bodyEl.querySelector('#desk-vault-export').onclick = async () => {
+        await saveVault(true);
+        const rec = await storageGetVault();
+        if (rec && sys()) { sys().downloadLocalFile('jot-os-workspace-' + rec.sha256.slice(0, 10) + '.json', JSON.stringify(rec, null, 2), 'application/json'); notify('Exported signed Workspace JSON to PC', 'ok'); }
+      };
       win.bodyEl.querySelector('#desk-vault-clear').onclick = async () => {
         await storageClearVault();
         lastVaultInfo = { verified: false, sha256: '', savedAt: 0, apps: 0, elites: 0 };
-        notify('Persistent Vault cleared.', '');
-        renderMonitorWindow();
+        notify('Vault cleared', ''); renderMonitorWindow();
       };
       win.bodyEl.querySelector('#desk-esc-go').onclick = () => optimizeSlotWithAi(dk ? dk.num(DW.escSlot) : focusedSlot);
-      win.bodyEl.querySelector('#mon-open-opt').onclick = () => { if (window.__jotSwitchTab) window.__jotSwitchTab('opt'); };
+      win.bodyEl.querySelector('#mon-open-opt').onclick = () => window.__jotSwitchTab && window.__jotSwitchTab('opt');
     }
     renderMonitorWindow();
     return win;
   }
 
+  function drawResourceGraph() {
+    const cv = $('mon-graph');
+    if (!cv) return;
+    const ctx = cv.getContext('2d');
+    const w = cv.width, h = cv.height;
+    ctx.fillStyle = '#070a10';
+    ctx.fillRect(0, 0, w, h);
+    ctx.strokeStyle = 'rgba(255,255,255,0.06)';
+    for (let y = 24; y < h; y += 24) { ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(w, y); ctx.stroke(); }
+    if (resHistory.length < 2) return;
+    // Plot total exec us (teal) & audio level (amber)
+    const maxUs = Math.max(500, ...resHistory.map(r => r.totalUs));
+    ctx.strokeStyle = '#48d4ba'; ctx.lineWidth = 1.8; ctx.beginPath();
+    resHistory.forEach((pt, i) => {
+      const x = (i / Math.max(1, resHistory.length - 1)) * w;
+      const y = h - 6 - (pt.totalUs / maxUs) * (h - 14);
+      if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+    });
+    ctx.stroke();
+    ctx.strokeStyle = '#f0a848'; ctx.lineWidth = 1.2; ctx.beginPath();
+    resHistory.forEach((pt, i) => {
+      const x = (i / Math.max(1, resHistory.length - 1)) * w;
+      const y = h - 6 - (pt.audioPeak / 100) * (h - 16);
+      if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+    });
+    ctx.stroke();
+  }
+
   function renderMonitorWindow() {
     if (!dk) return;
     if ($('desk-kpi-active')) $('desk-kpi-active').textContent = dk.num(DW.activeSlots) + ' / 4';
-    if ($('desk-kpi-fps')) $('desk-kpi-fps').textContent = deskFps + ' FPS · ' + deskDropped + ' dropped';
+    if ($('desk-kpi-fps')) $('desk-kpi-fps').textContent = deskFps + ' FPS · ' + deskDropped + ' drop';
     if ($('desk-kpi-sched')) $('desk-kpi-sched').textContent = dk.num(DW.switches).toLocaleString('en');
-    if ($('desk-kpi-ipc')) $('desk-kpi-ipc').textContent = dk.num(DW.ipcDelivered) + ' ok / ' + dk.num(DW.ipcRefused) + ' refused';
+    if ($('desk-kpi-ipc')) $('desk-kpi-ipc').textContent = dk.num(DW.ipcDelivered) + ' ok / ' + dk.num(DW.ipcRefused) + ' blk';
     if ($('desk-kpi-pmm')) $('desk-kpi-pmm').textContent = dk.num(DW.pmmInUse) + ' / 64';
     if ($('desk-kpi-exec')) $('desk-kpi-exec').textContent = dk.num(DW.totalExecUs) + ' us';
+
+    drawResourceGraph();
+    const pmmEl = $('mon-pmm-grid');
+    if (pmmEl) {
+      const bm = dk.pmmBitmap();
+      const cells = [];
+      for (let i = 0; i < 64; i++) {
+        const d = document.createElement('i');
+        d.className = 'pmm-c' + (((bm >> BigInt(i)) & 1n) ? ' used' : '');
+        cells.push(d);
+      }
+      pmmEl.replaceChildren(...cells);
+    }
 
     const procs = $('mon-procs');
     if (procs) {
       procs.replaceChildren(...slots.map(s => {
         const row = document.createElement('div');
         row.className = 'mon-proc-row';
+        const pct = s.state === 1 ? Math.min(100, Math.max(4, Math.round(s.execUs / 12))) : 0;
         row.innerHTML =
           '<span><b>#' + s.idx + '</b> ' + s.icon + ' ' + s.label + '</span>' +
-          '<span class="dim">' + (s.state === 1 ? s.execUs + ' us · WCET ' + s.wcet.toLocaleString('en') : s.state === 2 ? 'paused' : 'empty') + '</span>';
+          '<div class="proc-bar"><span class="proc-fill" style="width:' + pct + '%"></span></div>' +
+          '<span class="dim">' + (s.state === 1 ? s.execUs + ' us' : s.state === 2 ? 'paused' : 'idle') + '</span>';
         if (s.state > 0) {
           const b = document.createElement('button');
-          b.type = 'button'; b.className = 'xs'; b.textContent = '⚡ AI Opt';
+          b.type = 'button'; b.className = 'xs'; b.textContent = '⚡ Tune';
           b.onclick = () => optimizeSlotWithAi(s.idx);
           row.appendChild(b);
         }
@@ -1335,29 +1466,19 @@
       }));
     }
     const r0 = ipcRoutes[0];
-    if ($('desk-ipc-st-0')) {
-      $('desk-ipc-st-0').textContent = r0.active
-        ? 'GRANTED (Slot ' + r0.src + ' → Slot ' + r0.dst + ' · ' + dk.num(DW.ipcBase + 7) + ' msgs)'
-        : 'Disconnected / Revoked';
-    }
-    if ($('desk-ipc-toggle-0')) $('desk-ipc-toggle-0').textContent = r0.active ? 'Revoke Cap' : 'Grant Cap';
+    if ($('desk-ipc-st-0')) $('desk-ipc-st-0').textContent = r0.active ? 'GRANTED (Slot ' + r0.src + ' → Slot ' + r0.dst + ' · ' + dk.num(DW.ipcBase + 7) + ' msgs)' : 'Revoked';
+    if ($('desk-ipc-toggle-0')) $('desk-ipc-toggle-0').textContent = r0.active ? 'Revoke' : 'Grant';
     if ($('mon-vault-meta')) {
       $('mon-vault-meta').textContent = lastVaultInfo.verified
-        ? 'SHA-256 VERIFIED: ' + lastVaultInfo.sha256.slice(0, 24) + '… (' + lastVaultInfo.apps + ' saved apps, ' + Object.keys(vfs).length + ' files)'
-        : 'Unsaved (' + Object.keys(vfs).length + ' files in /home)';
-    }
-    if ($('os-bar-vault')) {
-      $('os-bar-vault').textContent = lastVaultInfo.verified ? '🔒 Vault ' + lastVaultInfo.sha256.slice(0, 8) : '🔒 Save Vault';
-      $('os-bar-vault').classList.toggle('active-pill', lastVaultInfo.verified);
+        ? 'SHA-256 VERIFIED: ' + lastVaultInfo.sha256.slice(0, 20) + '… (' + Object.keys(vfs).length + ' files)'
+        : 'Unsaved (' + Object.keys(vfs).length + ' files)';
     }
     const esc = dk.num(DW.escActive) === 1;
     if ($('desk-esc-alert')) {
       $('desk-esc-alert').hidden = !esc;
-      if (esc) {
-        const sl = dk.num(DW.escSlot);
-        $('desk-esc-msg').textContent = 'Slot #' + sl + ' (' + slots[sl].label + ') over frame budget — System 2 ready';
-      }
+      if (esc) $('desk-esc-msg').textContent = 'Slot #' + dk.num(DW.escSlot) + ' (' + slots[dk.num(DW.escSlot)].label + ') needs tuning';
     }
+    renderStatusBarPills();
     drainDeskLog();
   }
 
@@ -1379,48 +1500,130 @@
     ul.scrollTop = ul.scrollHeight;
   }
 
-  // ---- Desktop Icons, Bottom Dock & Spotlight Quick Search -----------------------------------------------------
+  // ---- 6. Devices & Interfaces Window (Live Hardware & Local Link Recognition) ---------------------------------
+  async function refreshDevices() {
+    if (!sys()) return null;
+    lastHwProbe = await sys().probeInterfaces(deskFps);
+    renderDevicesWindow();
+    return lastHwProbe;
+  }
+
+  function openDevicesWindow() {
+    const win = createOrFocusWindow({ id: 'devices', appId: 'devices', kind: 'native', title: 'Devices & Interfaces', icon: '⏣', w: 610, h: 460, x: 240, y: 64 });
+    if (!win.bodyEl.dataset.wired) {
+      win.bodyEl.dataset.wired = '1';
+      win.bodyEl.innerHTML =
+        '<div class="hub-wrap">' +
+          '<div class="hub-head"><div><b>Detected Hardware &amp; Browser Interfaces</b><p class="dim xs-note">Live capabilities probed from your machine &amp; loopback local bridge.</p></div><button type="button" class="primary xs" id="dev-scan">↻ Re-probe</button></div>' +
+          '<div id="dev-grid" class="dev-grid"></div>' +
+        '</div>';
+      win.bodyEl.querySelector('#dev-scan').onclick = () => refreshDevices();
+    }
+    refreshDevices();
+    return win;
+  }
+
+  function renderDevicesWindow() {
+    const grid = $('dev-grid');
+    if (!grid || !lastHwProbe) return;
+    const h = lastHwProbe;
+    const cards = [
+      ['CPU & Compute', h.cpu.cores + ' logical cores · ' + (h.cpu.memoryGB ? h.cpu.memoryGB + ' GB RAM' : 'RAM hidden'), 'Platform: ' + h.cpu.platform + ' · Wasm SIMD: ' + (h.cpu.wasmSimd ? 'Supported' : 'No')],
+      ['Graphics / GPU', h.display.gpu.api + ' · ' + h.display.gpu.vendor, h.display.gpu.renderer],
+      ['Display', h.display.viewport + ' viewport (screen ' + h.display.screen + ')', 'DPR ' + h.display.dpr + 'x · Live ' + h.display.fps + ' FPS'],
+      ['Audio Engine', h.audio.sampleRate + ' Hz WebAudio GainNode', 'Master Volume: ' + h.audio.volume + '% · ' + (h.audio.muted ? 'Muted' : 'Active (' + h.audio.ctxState + ')')],
+      ['Input & HID', 'Keyboard · Pointer' + (h.input.touch ? ' · Touch' : ''), 'Gamepads connected: ' + (h.input.gamepads.length ? h.input.gamepads.join(', ') : 'None (plug in to detect)')],
+      ['Local PC Bridge', h.localLink.bridgeConnected ? 'ONLINE (' + h.localLink.bridgePingMs + ' ms loopback)' : 'Offline (start run_os_demo.ps1)', 'Host: ' + h.localLink.hostOrigin + ' · AIs: ' + (h.localLink.bridgeModels.join(', ') || 'none')],
+      ['Local Storage & Sync', 'Storage: ' + h.localLink.storage.usageMB + ' / ' + h.localLink.storage.quotaMB + ' MB', 'Drag-Drop: Yes · Clipboard API: ' + (h.localLink.clipboardApi ? 'Ready' : 'No') + ' · FS Access: ' + (h.localLink.fileSystemAccess ? 'Yes' : 'Fallback')],
+    ];
+    grid.replaceChildren(...cards.map(([title, main, sub]) => {
+      const el = document.createElement('div');
+      el.className = 'dev-card';
+      el.innerHTML = '<b>' + title + '</b><div class="dev-main"></div><div class="dim xs-note"></div>';
+      el.querySelector('.dev-main').textContent = main;
+      el.querySelector('.xs-note').textContent = sub;
+      return el;
+    }));
+  }
+
+  // ---- Command Rail, Bottom Status Strip, Volume Popover & Quick Command Palette -------------------------------
   function allDesktopItems() {
     const items = [
-      ...NATIVE_APPS.map(a => ({ id: a.id, label: a.label, icon: a.icon, desc: a.desc, kind: 'native' })),
-      ...WASM_BUILTIN.map(a => ({ id: a.id, label: a.label, icon: a.icon, desc: a.desc, kind: 'wasm' })),
+      ...NATIVE_APPS.map(a => ({ id: a.id, label: a.label, icon: a.icon, desc: a.desc })),
+      ...WASM_BUILTIN.map(a => ({ id: a.id, label: a.label, icon: a.icon, desc: a.desc })),
     ];
     for (const a of appLibrary.values()) {
-      if (!a.builtin) items.push({ id: a.id, label: a.label, icon: a.icon || '✨', desc: 'Verified custom .jots app', kind: 'wasm' });
+      if (!a.builtin) items.push({ id: a.id, label: a.label, icon: a.icon || '✦', desc: 'Verified custom app' });
     }
     return items;
   }
 
-  function renderDesktopIcons() {
-    const el = $('os-icons');
+  function renderRail() {
+    const el = $('os-rail');
     if (!el) return;
+    const runningIds = new Set(Array.from(windows.values()).map(w => w.appId));
     el.replaceChildren(...allDesktopItems().map(item => {
       const b = document.createElement('button');
       b.type = 'button';
-      b.className = 'os-icon';
-      b.title = item.desc;
-      b.innerHTML = '<span class="os-icon-glyph">' + item.icon + '</span><span class="os-icon-lbl"></span>';
-      b.querySelector('.os-icon-lbl').textContent = item.label;
+      b.className = 'rail-btn' + (runningIds.has(item.id) ? ' running' : '');
+      b.title = item.label + ' — ' + item.desc;
+      b.innerHTML = '<span class="rail-glyph">' + item.icon + '</span><span class="rail-lbl"></span>';
+      b.querySelector('.rail-lbl').textContent = item.label.split(' ')[0];
       b.onclick = () => openApp(item.id);
       return b;
     }));
   }
 
-  function renderDock() {
-    const el = $('os-dock');
+  function renderTaskStrip() {
+    const el = $('os-task-chips');
     if (!el) return;
-    const runningIds = new Set();
-    for (const w of windows.values()) runningIds.add(w.appId);
-    const items = allDesktopItems();
-    el.replaceChildren(...items.map(item => {
+    el.replaceChildren(...Array.from(windows.values()).map(w => {
       const b = document.createElement('button');
       b.type = 'button';
-      b.className = 'dock-item' + (runningIds.has(item.id) ? ' running' : '');
-      b.title = item.label + ' — ' + item.desc;
-      b.innerHTML = '<span class="dock-glyph">' + item.icon + '</span><span class="dock-dot"></span>';
-      b.onclick = () => openApp(item.id);
+      b.className = 'task-chip' + (w.id === focusedWinId && !w.minimized ? ' on' : '') + (w.minimized ? ' min' : '');
+      b.textContent = w.icon + ' ' + w.title;
+      b.onclick = () => {
+        if (w.minimized) { w.minimized = false; w.el.hidden = false; focusWindow(w.id); }
+        else if (w.id === focusedWinId) minimizeWindow(w.id);
+        else focusWindow(w.id);
+      };
+      b.oncontextmenu = ev => {
+        ev.preventDefault(); ev.stopPropagation();
+        showContextMenu(ev.clientX, ev.clientY, [
+          { icon: '◧', label: 'Snap Left', action: () => snapWindow(w.id, 'left') },
+          { icon: '◨', label: 'Snap Right', action: () => snapWindow(w.id, 'right') },
+          { icon: '×', label: 'Close', danger: true, action: () => closeWindow(w.id) },
+        ]);
+      };
       return b;
     }));
+  }
+
+  function renderVolumeUi() {
+    if (!sys()) return;
+    const a = sys().getAudioState();
+    const btn = $('os-bar-sound');
+    if (btn) {
+      btn.textContent = a.muted ? '🔇 Muted' : '🔊 ' + a.volume + '%';
+      btn.classList.toggle('active-pill', !a.muted);
+    }
+    if ($('vol-range')) $('vol-range').value = String(a.volume);
+    if ($('vol-pct')) $('vol-pct').textContent = a.muted ? 'Muted' : a.volume + '%';
+    if ($('vol-mute-btn')) $('vol-mute-btn').textContent = a.muted ? 'Unmute' : 'Mute';
+    if ($('vol-vu-fill')) $('vol-vu-fill').style.width = a.peak + '%';
+  }
+
+  function renderStatusBarPills() {
+    if ($('os-bar-vault')) {
+      $('os-bar-vault').textContent = lastVaultInfo.verified ? '🔒 ' + lastVaultInfo.sha256.slice(0, 8) : '🔒 Save';
+      $('os-bar-vault').classList.toggle('active-pill', lastVaultInfo.verified);
+    }
+    const aiPill = $('os-bar-ai');
+    if (aiPill) {
+      const avail = lastAiScan.discovered.filter(d => d.available && d.provider !== 'browser').length;
+      aiPill.textContent = activeAiChoice.model ? '✦ ' + activeAiChoice.model.replace(/^cli:/, '') : (avail ? '✦ ' + avail + ' AI' : '✦ AI Hub');
+      aiPill.classList.toggle('active-pill', !!activeAiChoice.model);
+    }
   }
 
   function toggleSpotlight(force) {
@@ -1428,12 +1631,7 @@
     if (!ov) return;
     const show = typeof force === 'boolean' ? force : ov.hidden;
     ov.hidden = !show;
-    if (show) {
-      const inp = $('os-spot-in');
-      inp.value = '';
-      renderSpotlight('');
-      setTimeout(() => inp.focus(), 10);
-    }
+    if (show) { const inp = $('os-spot-in'); inp.value = ''; renderSpotlight(''); setTimeout(() => inp.focus(), 10); }
   }
 
   function renderSpotlight(q) {
@@ -1443,20 +1641,19 @@
     const matches = allDesktopItems().filter(i => !query || i.label.toLowerCase().includes(query) || i.desc.toLowerCase().includes(query));
     list.replaceChildren(...matches.map(item => {
       const b = document.createElement('button');
-      b.type = 'button';
-      b.className = 'spot-row';
+      b.type = 'button'; b.className = 'spot-row';
       b.innerHTML = '<span>' + item.icon + ' <b>' + item.label + '</b></span><span class="dim">' + item.desc + '</span>';
       b.onclick = () => { toggleSpotlight(false); openApp(item.id); };
       return b;
     }));
   }
 
-  // ---- Capability IPC & Vault Operations -----------------------------------------------------------------------
+  // ---- Capability IPC, Vault & System 2 AI Operations ----------------------------------------------------------
   function grantIpcRoute(ep, src, dst) {
     if (!dk) return 0n;
     const tok = dk.call(DCMD.IPC_GRANT, ep, src, dst);
     ipcRoutes[ep] = { ep, active: tok !== 0n, src, dst, token: tok, lastVal: 0n, count: 0 };
-    notify('Capability IPC granted ep' + ep + ': Slot ' + src + ' → Slot ' + dst, 'ok');
+    notify('Capability IPC linked ep' + ep + ': Slot ' + src + ' → Slot ' + dst, 'ok');
     renderMonitorWindow();
     return tok;
   }
@@ -1464,9 +1661,8 @@
   function revokeIpcRoute(ep) {
     if (!dk) return 0n;
     const cnt = dk.call(DCMD.IPC_REVOKE, ep, 0, 0);
-    ipcRoutes[ep].active = false;
-    ipcRoutes[ep].token = 0n;
-    notify('Capability IPC revoked ep' + ep + ' (' + cnt + ' tokens invalidated)', '');
+    ipcRoutes[ep].active = false; ipcRoutes[ep].token = 0n;
+    notify('Capability IPC revoked ep' + ep, '');
     renderMonitorWindow();
     return cnt;
   }
@@ -1475,13 +1671,11 @@
     if (!dk) return { refused: false };
     const route = ipcRoutes[ep];
     const attacker = (route.src + 2) & 3;
-    const fakeTok = route.token || 99n;
     const before = dk.num(DW.ipcRefused);
-    const ret = dk.call(DCMD.IPC_FORGE, ep, attacker, fakeTok);
-    const after = dk.num(DW.ipcRefused);
-    const pmm = dk.num(DW.pmmInUse);
+    const ret = dk.call(DCMD.IPC_FORGE, ep, attacker, route.token || 99n);
+    const after = dk.num(DW.ipcRefused), pmm = dk.num(DW.pmmInUse);
     const refused = ret === 0n && after > before && pmm === 0;
-    notify(refused ? '🛡 SECURITY PASS: Forged IPC attack REFUSED by os_cap_check (0 frames leaked)' : 'Unexpected forge result', refused ? 'ok' : 'bad');
+    notify(refused ? '🛡 SECURITY PASS: Forged IPC blocked (0 memory leaked)' : 'Forge unexpected', refused ? 'ok' : 'bad');
     renderMonitorWindow();
     return { refused, ret: Number(ret), refusedCount: after, pmmInUse: pmm };
   }
@@ -1489,50 +1683,35 @@
   function buildVaultPayload() {
     const savedApps = [];
     for (const a of appLibrary.values()) {
-      if (!a.builtin) {
-        savedApps.push({ id: a.id, label: a.label, icon: a.icon, unit: a.unit, source: a.source, abiVer: a.abiVer, certDigest: a.certDigest, wcet: a.wcet });
-      }
+      if (!a.builtin) savedApps.push({ id: a.id, label: a.label, icon: a.icon, unit: a.unit, source: a.source, abiVer: a.abiVer, certDigest: a.certDigest, wcet: a.wcet });
     }
     const brain = window.jotAiBridge && window.jotAiBridge.exportBrainVault ? window.jotAiBridge.exportBrainVault() : null;
     const opt = window.jotOpt && window.jotOpt.exportVaultState ? window.jotOpt.exportVaultState() : null;
     return {
-      schema: 'jot.os.vault/1',
-      savedAt: Date.now(),
-      focusedSlot,
-      vfs,
+      schema: 'jot.os.vault/1', savedAt: Date.now(), theme: currentTheme, focusedSlot, vfs,
       slots: slots.map(s => ({ idx: s.idx, state: s.state, prio: s.prio, budgetUs: s.budgetUs, appId: s.appId })),
       ipcRoutes: ipcRoutes.map(r => ({ ep: r.ep, active: r.active, src: r.src, dst: r.dst })),
-      savedApps,
-      brain,
-      opt,
+      savedApps, brain, opt,
     };
   }
 
   async function saveVault(quiet = false) {
-    if (!dk) return { ok: false, reason: 'kernel not ready' };
+    if (!dk) return { ok: false, reason: 'not ready' };
     const obj = buildVaultPayload();
-    const payloadStr = JSON.stringify(obj);
-    const bytes = enc.encode(payloadStr);
-    if (bytes.length > 131072) {
-      notify('Vault payload exceeds 128 KiB limit (' + bytes.length + ' B)', 'bad');
-      return { ok: false, reason: 'too large' };
-    }
+    const payloadStr = JSON.stringify(obj), bytes = enc.encode(payloadStr);
+    if (bytes.length > 131072) { notify('Vault exceeds 128 KiB', 'bad'); return { ok: false, reason: 'too large' }; }
     const n = dk.writeVaultPayload(bytes);
     dk.call(DCMD.VAULT_SEAL, n, 0, 0);
     const sha256 = dk.readSha256Hex();
     await storagePutVault({ payload: payloadStr, sha256 });
-    lastVaultInfo = {
-      verified: true, sha256, savedAt: obj.savedAt,
-      apps: obj.savedApps.length,
-      elites: (obj.brain ? obj.brain.elites.length : 0) + (obj.opt ? obj.opt.archive.length : 0),
-    };
-    if (!quiet) notify('🔒 Workspace & /home files sealed by SHA-256 (' + sha256.slice(0, 12) + '…)', 'ok');
+    lastVaultInfo = { verified: true, sha256, savedAt: obj.savedAt, apps: obj.savedApps.length, elites: (obj.brain ? obj.brain.elites.length : 0) + (obj.opt ? obj.opt.archive.length : 0) };
+    if (!quiet) notify('🔒 Workspace sealed (SHA-256 ' + sha256.slice(0, 12) + '…)', 'ok');
     renderMonitorWindow();
     return { ok: true, sha256, bytes: n, apps: obj.savedApps.length, elites: lastVaultInfo.elites };
   }
 
   async function restoreVault(quiet = false) {
-    if (!dk) return { ok: false, reason: 'kernel not ready' };
+    if (!dk) return { ok: false, reason: 'not ready' };
     const rec = await storageGetVault();
     if (!rec) return { ok: false, reason: 'empty' };
     const bytes = enc.encode(rec.payload);
@@ -1540,45 +1719,31 @@
     const n = dk.writeVaultPayload(bytes);
     if (dk.call(DCMD.VAULT_VERIFY, n, 0, 0) !== 1n) {
       lastVaultInfo.verified = false;
-      notify('🛡 VAULT TAMPER REJECTED by pure-.jots SHA-256!', 'bad');
+      notify('🛡 Tampered Vault REJECTED by SHA-256!', 'bad');
       renderMonitorWindow();
       return { ok: false, reason: 'tamper_rejected' };
     }
     const obj = JSON.parse(rec.payload);
     if (obj.schema !== 'jot.os.vault/1') return { ok: false, reason: 'bad_schema' };
+    if (obj.theme) setTheme(obj.theme);
     if (obj.vfs && typeof obj.vfs === 'object') vfs = { ...defaultVfs(), ...obj.vfs };
-    if (Array.isArray(obj.savedApps)) {
-      for (const a of obj.savedApps) registerAppInLibrary({ ...a, builtin: false });
-    }
+    if (Array.isArray(obj.savedApps)) for (const a of obj.savedApps) registerAppInLibrary({ ...a, builtin: false });
     if (obj.brain && window.jotAiBridge && window.jotAiBridge.importBrainVault) window.jotAiBridge.importBrainVault(obj.brain);
     if (obj.opt && window.jotOpt && window.jotOpt.importVaultState) window.jotOpt.importVaultState(obj.opt);
     if (Array.isArray(obj.slots)) {
-      const positions = [{ x: 118, y: 24 }, { x: 496, y: 24 }, { x: 874, y: 24 }, { x: 260, y: 90 }];
+      const pos = [{ x: 24, y: 20 }, { x: 386, y: 20 }, { x: 748, y: 20 }, { x: 200, y: 80 }];
       for (const s of obj.slots) {
         if (s.idx < 0 || s.idx > 3) continue;
-        slots[s.idx].prio = s.prio;
-        slots[s.idx].budgetUs = s.budgetUs || 4000;
-        if (s.appId && s.state > 0) {
-          await launchAppInSlot(s.idx, s.appId, positions[s.idx]);
-          if (s.state === 2) togglePauseSlot(s.idx);
-        } else closeSlot(s.idx);
+        slots[s.idx].prio = s.prio; slots[s.idx].budgetUs = s.budgetUs || 4000;
+        if (s.appId && s.state > 0) { await launchAppInSlot(s.idx, s.appId, pos[s.idx]); if (s.state === 2) togglePauseSlot(s.idx); }
+        else closeSlot(s.idx);
       }
     }
-    if (Array.isArray(obj.ipcRoutes)) {
-      for (const r of obj.ipcRoutes) {
-        if (r.active) grantIpcRoute(r.ep, r.src, r.dst);
-        else revokeIpcRoute(r.ep);
-      }
-    }
+    if (Array.isArray(obj.ipcRoutes)) for (const r of obj.ipcRoutes) { if (r.active) grantIpcRoute(r.ep, r.src, r.dst); else revokeIpcRoute(r.ep); }
     if (typeof obj.focusedSlot === 'number') focusSlot(obj.focusedSlot);
-    lastVaultInfo = {
-      verified: true, sha256: rec.sha256, savedAt: obj.savedAt || Date.now(),
-      apps: Array.isArray(obj.savedApps) ? obj.savedApps.length : 0,
-      elites: (obj.brain && obj.brain.elites ? obj.brain.elites.length : 0) + (obj.opt && obj.opt.archive ? obj.opt.archive.length : 0),
-    };
-    if (!quiet) notify('🔒 Restored & SHA-256 verified workspace (' + rec.sha256.slice(0, 12) + '…)', 'ok');
-    renderFilesWindow();
-    renderMonitorWindow();
+    lastVaultInfo = { verified: true, sha256: rec.sha256, savedAt: obj.savedAt || Date.now(), apps: Array.isArray(obj.savedApps) ? obj.savedApps.length : 0, elites: (obj.brain && obj.brain.elites ? obj.brain.elites.length : 0) + (obj.opt && obj.opt.archive ? obj.opt.archive.length : 0) };
+    if (!quiet) notify('🔒 Restored SHA-256 verified workspace', 'ok');
+    renderFilesWindow(); renderMonitorWindow();
     return { ok: true, sha256: rec.sha256, restoredApps: lastVaultInfo.apps, elites: lastVaultInfo.elites };
   }
 
@@ -1594,23 +1759,17 @@
     const ok = dk.call(DCMD.VAULT_VERIFY, n, 0, 0);
     const after = dk.num(DW.vaultBad);
     const rejected = ok === 0n && after > before;
-    notify(rejected ? '🛡 SECURITY PASS: 1-bit tampered Vault REJECTED by pure-.jots SHA-256!' : 'Tamper check failed', rejected ? 'ok' : 'bad');
+    notify(rejected ? '🛡 SECURITY PASS: 1-bit tampered Vault REJECTED!' : 'Tamper check failed', rejected ? 'ok' : 'bad');
     renderMonitorWindow();
     return { rejected, vaultBad: after };
   }
 
-  // ---- System 2: Create or Optimize App with Subscription AI (0 API key) ---------------------------------------
   async function createAppWithAi(promptText, targetSlot = -1) {
     const bridge = window.jotAiBridge;
-    if (!bridge) return { ok: false, reason: 'AI bridge unavailable' };
-    const cfg = bridge.readAiConfig();
-    if (!cfg.model) return { ok: false, reason: 'No AI model ready (launch via scripts\\run_os_demo.ps1 for 0-API-key Subscription CLI)' };
-    let dst = targetSlot;
-    if (dst < 0 || dst > 3) {
-      const empty = slots.find(s => s.state === 0);
-      dst = empty ? empty.idx : 3;
-    }
-    notify('✨ AI (' + cfg.model + ') building verified app…', 'active');
+    const cfg = getActiveAiConfig();
+    if (!bridge || !cfg.model) return { ok: false, reason: 'Select an available AI in AI Hub (✦) first' };
+    const dst = (targetSlot >= 0 && targetSlot <= 3) ? targetSlot : ((slots.find(s => s.state === 0) || slots[3]).idx);
+    notify('✦ AI (' + cfg.model + ') building verified app…', 'active');
     const evalCandidate = async src => {
       const built = await askFn('build', { source: src }, 60000);
       if (!built.verify.ok) return { ok: false, gate: 1, reason: built.verify.reason, diagnostics: built.diagnostics };
@@ -1621,38 +1780,28 @@
       return { ok: true, gate: 0, reason: '', diagnostics: [], module: adm.module, cert: adm.cert.json, telemetry: adm.telemetry, source: src };
     };
     const res = await bridge.runAiRepairLoop({
-      config: cfg,
-      maxRounds: cfg.maxRounds || 5,
+      config: cfg, maxRounds: 5,
       prompt: 'Target Practical App ABI v2 (256x256 + Keyboard + Audio) using lib/gfx2d.jots and lib/ui.jots when helpful. User request: ' + promptText,
-      wcetBudget: 80000000,
-      evaluate: evalCandidate,
-      onStep: st => notify('✨ AI Round ' + st.round + ': ' + st.status + (st.reason ? ' (' + st.reason + ')' : ''), st.status === 'VERIFIED' ? 'ok' : 'active'),
+      wcetBudget: 80000000, evaluate: evalCandidate,
+      onStep: st => notify('✦ AI Round ' + st.round + ': ' + st.status, st.status === 'VERIFIED' ? 'ok' : 'active'),
     });
     if (res.ok && res.source) {
-      const unitM = /^@unit\s+(\S+)/m.exec(res.source);
-      const unit = unitM ? unitM[1] : ('ai_app_' + (Date.now() % 10000));
-      vfsWrite('/home/Projects/' + unit + '.jots', res.source);
-      const mounted = await loadSourceIntoSlot(dst, res.source, { id: 'ai:' + unit, label: unit, icon: '✨', unit, builtin: false }, false);
-      if (mounted.ok) {
-        await saveVault(true);
-        notify('✨ Installed "' + unit + '" onto Desktop & Dock in ' + res.rounds + ' round(s)!', 'ok');
-        return { ok: true, slot: dst, unit, rounds: res.rounds };
-      }
+      const unit = (/^@unit\s+(\S+)/m.exec(res.source) || ['', 'ai_app'])[1];
+      const mounted = await loadSourceIntoSlot(dst, res.source, { id: 'ai:' + unit, label: unit, icon: '✦', unit, builtin: false }, false);
+      if (mounted.ok) { await saveVault(true); notify('✦ Installed "' + unit + '"!', 'ok'); return { ok: true, slot: dst, unit, rounds: res.rounds }; }
     }
-    notify('AI could not certify app: ' + (res.reason || 'rejected'), 'bad');
-    return { ok: false, rounds: res.rounds || 0, reason: res.reason || 'rejected' };
+    notify('AI app rejected: ' + (res.reason || 'failed'), 'bad');
+    return { ok: false, rounds: res.rounds || 0, reason: res.reason || 'failed' };
   }
 
   async function optimizeSlotWithAi(slotIdx, customConfig = null) {
-    const slot = slots[slotIdx];
-    const bridge = window.jotAiBridge;
-    if (!slot || !slot.source || !bridge) return { ok: false, reason: 'slot is empty' };
-    const cfg = customConfig || bridge.readAiConfig();
-    if (!cfg.model) return { ok: false, reason: 'No AI model ready' };
-    notify('⚡ System 2 optimizing ' + slot.label + ' via ' + cfg.model + '…', 'active');
+    const slot = slots[slotIdx], bridge = window.jotAiBridge;
+    const cfg = customConfig || getActiveAiConfig();
+    if (!slot || !slot.source || !bridge || !cfg.model) return { ok: false, reason: 'No active AI or empty slot' };
+    notify('⚡ Optimizing ' + slot.label + ' via ' + cfg.model + '…', 'active');
     const optPrompt = [
-      'Optimize this live jot OS app (.jots) for lower frame latency and WCET while preserving its exact ABI v' + slot.abiVer + ' signature and behavior.',
-      'Current exec: ' + slot.execUs + ' us, WCET: ' + slot.wcet + ' cycles. Keep @cap.grant(none) and req proof.zero_alloc(). Output ONLY the complete .jots unit.',
+      'Optimize this live jot OS app for lower latency and WCET while preserving exact ABI v' + slot.abiVer + ' signature and behavior.',
+      'Current exec: ' + slot.execUs + ' us. Keep @cap.grant(none) and req proof.zero_alloc(). Output ONLY the complete .jots unit.',
       '```jots', slot.source.trim(), '```',
     ].join('\n');
     const evalCandidate = async src => {
@@ -1665,53 +1814,38 @@
       return { ok: true, gate: 0, reason: '', diagnostics: [], module: adm.module, cert: adm.cert.json, telemetry: adm.telemetry, source: src };
     };
     const res = await bridge.runAiRepairLoop({
-      config: cfg,
-      maxRounds: cfg.maxRounds || 5,
-      prompt: optPrompt,
-      wcetBudget: Math.max(20000000, slot.wcet || 80000000),
-      evaluate: evalCandidate,
-      onStep: st => notify('⚡ Optimizing ' + slot.label + ' R' + st.round + ': ' + st.status, st.status === 'VERIFIED' ? 'ok' : 'active'),
+      config: cfg, maxRounds: 5, prompt: optPrompt, wcetBudget: Math.max(20000000, slot.wcet || 80000000),
+      evaluate: evalCandidate, onStep: st => notify('⚡ Optimizing R' + st.round + ': ' + st.status, st.status === 'VERIFIED' ? 'ok' : 'active'),
     });
     if (res.ok && res.source) {
-      const unitM = /^@unit\s+(\S+)/m.exec(res.source);
-      const nextUnit = unitM ? unitM[1] : slot.unit;
-      const mounted = await loadSourceIntoSlot(slotIdx, res.source, {
-        id: 'opt:' + nextUnit, label: slot.label, icon: slot.icon, unit: nextUnit, builtin: false, bgAudio: slot.bgAudio,
-      }, true);
-      if (mounted.ok) {
-        dk.call(DCMD.ESC_CLEAR, slotIdx, 0, 0);
-        await saveVault(true);
-        notify('⚡ Hot-swapped optimized ' + nextUnit + ' in ' + res.rounds + ' round(s) (state preserved)', 'ok');
-        renderMonitorWindow();
-        return { ok: true, slot: slotIdx, rounds: res.rounds, wcet: mounted.wcet, certDigest: mounted.certDigest };
-      }
+      const nextUnit = (/^@unit\s+(\S+)/m.exec(res.source) || ['', slot.unit])[1];
+      const mounted = await loadSourceIntoSlot(slotIdx, res.source, { id: 'opt:' + nextUnit, label: slot.label, icon: slot.icon, unit: nextUnit, builtin: false, bgAudio: slot.bgAudio }, true);
+      if (mounted.ok) { dk.call(DCMD.ESC_CLEAR, slotIdx, 0, 0); await saveVault(true); notify('⚡ Upgraded ' + nextUnit + ' seamlessly', 'ok'); renderMonitorWindow(); return { ok: true, slot: slotIdx, rounds: res.rounds, wcet: mounted.wcet, certDigest: mounted.certDigest }; }
     }
-    notify('Optimization rejected (active window untouched): ' + (res.reason || 'failed'), 'bad');
+    notify('Optimization rejected (app untouched)', 'bad');
     return { ok: false, slot: slotIdx, rounds: res.rounds || 0, reason: res.reason || 'failed' };
   }
 
-  // ---- 60 Hz Multitasking Frame Loop + Background Music Audio Mixer --------------------------------------------
+  // ---- 60 Hz Multitasking Loop + Background Audio + Live Resource Telemetry ------------------------------------
   function deskFrame(now) {
     if (!deskActive || !initialized || !dk) { rafId = 0; return; }
-    if (lastFrameMs > 0 && now - lastFrameMs > 34) deskDropped++;
+    const dt = lastFrameMs > 0 ? (now - lastFrameMs) : 16.6;
+    if (lastFrameMs > 0 && dt > 34) deskDropped++;
     lastFrameMs = now;
     deskFrames++;
     if (now - deskFpsSince >= 1000) {
       deskFps = Math.round(deskFrames * 1000 / Math.max(1, now - deskFpsSince));
-      deskFrames = 0;
-      deskFpsSince = now;
+      deskFrames = 0; deskFpsSince = now;
     }
 
-    let execPacked = 0n;
-    let ipcActiveHint = 0n;
+    let execPacked = 0n, ipcHint = 0n;
     const audioBuffers = [];
+    const audioMuted = !sys() || sys().getAudioState().muted;
 
     for (let i = 0; i < 4; i++) {
       const s = slots[i];
       if (s.state !== 1 || !s.fn) continue;
-      const ipcSeq = dk.word(DW.slotBase + i * DW.slotStride + 11);
-      if (ipcSeq > 0n) s.paramA = dk.word(DW.slotBase + i * DW.slotStride + 10) & 255n;
-
+      if (dk.word(DW.slotBase + i * DW.slotStride + 11) > 0n) s.paramA = dk.word(DW.slotBase + i * DW.slotStride + 10) & 255n;
       const win = windows.get('wasm-' + i);
       const isFocusedWasm = win && focusedWinId === win.id && !win.minimized;
       const keys = isFocusedWasm ? keysMask : 0n;
@@ -1722,44 +1856,38 @@
         if (s.abiVer === 2) {
           const ptr = (BigInt(s.mouse.down ? 1 : 0) << 32n) | (BigInt(s.mouse.y & 255) << 16n) | BigInt(s.mouse.x & 255);
           ret = BigInt.asUintN(64, s.fn(s.fbPtr, s.stPtr, s.auPtr, s.tick, ptr, keys, s.paramA, s.paramB));
-          if (audioOn && s.auI32 && (isFocusedWasm || s.bgAudio)) audioBuffers.push(s.auI32);
+          if (!audioMuted && s.auI32 && (isFocusedWasm || s.bgAudio)) audioBuffers.push(s.auI32);
         } else {
           ret = BigInt.asUintN(64, s.fn(s.tick, BigInt(s.mouse.x & 127), BigInt(s.mouse.y & 127), BigInt(s.mouse.down ? 1 : 0), s.paramA, s.paramB, s.stPtr, s.fbPtr));
         }
-      } catch {
-        s.state = 2;
-      }
+      } catch { s.state = 2; }
       const us = Math.max(1, Math.min(65535, Math.round((performance.now() - t0) * 1000)));
-      s.execUs = us;
-      s.lastRet = ret;
+      s.execUs = us; s.lastRet = ret;
       execPacked |= BigInt(us) << BigInt(i * 16);
-      if (s.ctx && s.img && s.fbU8 && (!win || !win.minimized)) {
-        s.img.data.set(s.fbU8);
-        s.ctx.putImageData(s.img, 0, 0);
-      }
+      if (s.ctx && s.img && s.fbU8 && (!win || !win.minimized)) { s.img.data.set(s.fbU8); s.ctx.putImageData(s.img, 0, 0); }
 
       for (const r of ipcRoutes) {
         if (r.active && r.src === i) {
-          ipcActiveHint = 1n;
+          ipcHint = 1n;
           const payload = (ret !== 0n ? ret : (s.tick * 7n + BigInt(s.mouse.x))) & 0xFFFFFFFFn;
           if ((s.tick % 15n) === 0n || ret !== r.lastVal) {
-            if (dk.call(DCMD.IPC_SEND, r.ep, i, payload) === 1n) {
-              r.lastVal = payload;
-              r.count = dk.num(DW.ipcBase + r.ep * DW.ipcStride + 7);
-            }
+            if (dk.call(DCMD.IPC_SEND, r.ep, i, payload) === 1n) { r.lastVal = payload; r.count = dk.num(DW.ipcBase + r.ep * DW.ipcStride + 7); }
           }
         }
       }
     }
 
-    if (audioBuffers.length) playMixedAudio(audioBuffers);
-    dk.call(DCMD.TICK, execPacked, 16667n, ipcActiveHint);
+    if (sys()) sys().playMixedPcm(audioBuffers);
+    dk.call(DCMD.TICK, execPacked, 16667n, ipcHint);
 
-    if ((dk.num(DW.ticks) & 15) === 0) {
+    if ((dk.num(DW.ticks) & 7) === 0) {
+      resHistory.push({ frameMs: dt, totalUs: dk.num(DW.totalExecUs), fps: deskFps, pmm: dk.num(DW.pmmInUse), audioPeak: sys() ? sys().getAudioState().peak : 0 });
+      if (resHistory.length > 90) resHistory.shift();
       for (let i = 0; i < 4; i++) {
         const meta = $('desk-win-meta-' + i);
-        if (meta && slots[i].state > 0) meta.textContent = slots[i].execUs + ' us · ABI v' + slots[i].abiVer;
+        if (meta && slots[i].state > 0) meta.textContent = slots[i].execUs + ' us · 60 Hz';
       }
+      renderVolumeUi();
       renderMonitorWindow();
     }
     rafId = requestAnimationFrame(deskFrame);
@@ -1774,20 +1902,12 @@
       total_exec_us: dk.num(DW.telemetry + 6), active_slots: dk.num(DW.telemetry + 7),
     };
     const pill = $('os-bar-sys1');
-    const rgName = REGIME_NAMES[tel.regime] || 'Balanced';
     let extra = '';
     if (window.jotOpt && window.jotOpt.feedLiveWorkload) {
       const rep = window.jotOpt.feedLiveWorkload(tel);
       if (rep && rep.speedup) extra = ' · ' + (rep.speedup / 100).toFixed(2) + 'x';
     }
-    if (pill) pill.textContent = '⚡ ' + rgName + extra;
-    const aiPill = $('os-bar-ai');
-    if (aiPill && window.jotAiBridge) {
-      const ready = window.jotAiBridge.isBridgeReady();
-      const cfg = window.jotAiBridge.readAiConfig();
-      aiPill.textContent = ready ? '✦ AI Ready (' + cfg.model.replace(/^cli:/, '') + ')' : '✦ AI Offline';
-      aiPill.classList.toggle('active-pill', ready);
-    }
+    if (pill) pill.textContent = '◈ ' + (REGIME_NAMES[tel.regime] || 'Balanced') + extra;
   }
 
   function updateClock() {
@@ -1818,45 +1938,74 @@
   function wireGlobalControls() {
     window.addEventListener('keydown', ev => {
       if (!deskActive) return;
-      if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 'k') {
-        ev.preventDefault();
-        toggleSpotlight();
-        return;
-      }
-      if (ev.key === 'Escape' && $('os-spotlight') && !$('os-spotlight').hidden) {
-        toggleSpotlight(false);
-        return;
-      }
+      if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 'k') { ev.preventDefault(); toggleSpotlight(); return; }
+      if (ev.key === 'Escape') { hideContextMenu(); toggleSpotlight(false); const vp = $('os-vol-pop'); if (vp) vp.hidden = true; return; }
       const tag = ev.target && ev.target.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
       const bit = mapKeyBit(ev.code);
       if (bit >= 0n) { keysMask |= (1n << bit); ev.preventDefault(); }
     });
-    window.addEventListener('keyup', ev => {
-      const bit = mapKeyBit(ev.code);
-      if (bit >= 0n) keysMask &= ~(1n << bit);
+    window.addEventListener('keyup', ev => { const bit = mapKeyBit(ev.code); if (bit >= 0n) keysMask &= ~(1n << bit); });
+
+    document.addEventListener('click', () => {
+      hideContextMenu();
+      const m = $('os-menu-pop'); if (m) m.hidden = true;
+      const vp = $('os-vol-pop'); if (vp) vp.hidden = true;
     });
 
-    if ($('os-menu-btn')) {
-      $('os-menu-btn').onclick = e => {
-        e.stopPropagation();
-        const m = $('os-menu-pop');
-        if (m) m.hidden = !m.hidden;
+    // Right-click on desktop wallpaper + Drag-and-Drop files from real Local PC!
+    const stage = $('os-stage');
+    if (stage) {
+      stage.oncontextmenu = ev => {
+        if (ev.target.closest('.jot-win')) return;
+        ev.preventDefault();
+        showContextMenu(ev.clientX, ev.clientY, desktopContextItems());
       };
-      document.addEventListener('click', () => { const m = $('os-menu-pop'); if (m) m.hidden = true; });
+      stage.ondragover = ev => { ev.preventDefault(); stage.classList.add('drop-active'); };
+      stage.ondragleave = () => stage.classList.remove('drop-active');
+      stage.ondrop = async ev => {
+        ev.preventDefault(); stage.classList.remove('drop-active');
+        const files = Array.from(ev.dataTransfer && ev.dataTransfer.files || []);
+        if (!files.length) return;
+        let count = 0;
+        for (const f of files) {
+          if (f.size > 65536) continue;
+          vfsWrite(normPath(f.name, '/home/Documents'), await f.text());
+          count++;
+        }
+        if (count) { await saveVault(true); openFilesWindow(); notify('Dropped ' + count + ' local file(s) into /home/Documents', 'ok'); }
+      };
     }
+
+    // Bottom Strip controls
+    if ($('os-menu-btn')) {
+      $('os-menu-btn').onclick = e => { e.stopPropagation(); const m = $('os-menu-pop'); if (m) m.hidden = !m.hidden; };
+    }
+    if ($('os-menu-monitor')) $('os-menu-monitor').onclick = () => openApp('monitor');
+    if ($('os-menu-devices')) $('os-menu-devices').onclick = () => openApp('devices');
+    if ($('os-menu-grid')) $('os-menu-grid').onclick = () => arrangeWindows('grid');
+    if ($('os-menu-save')) $('os-menu-save').onclick = () => saveVault(false);
     if ($('os-menu-brain')) $('os-menu-brain').onclick = () => window.__jotSwitchTab && window.__jotSwitchTab('brain');
     if ($('os-menu-opt')) $('os-menu-opt').onclick = () => window.__jotSwitchTab && window.__jotSwitchTab('opt');
-    if ($('os-menu-monitor')) $('os-menu-monitor').onclick = () => openApp('monitor');
-    if ($('os-menu-save')) $('os-menu-save').onclick = () => saveVault(false);
     if ($('os-menu-shutdown')) $('os-menu-shutdown').onclick = () => { const b = $('shutdown'); if (b) b.click(); };
 
     if ($('os-bar-spot')) $('os-bar-spot').onclick = () => toggleSpotlight(true);
-    if ($('os-bar-sound')) $('os-bar-sound').onclick = () => setAudioEnabled(!audioOn);
+    if ($('os-bar-sound')) {
+      $('os-bar-sound').onclick = e => {
+        e.stopPropagation();
+        const vp = $('os-vol-pop');
+        if (vp) vp.hidden = !vp.hidden;
+        renderVolumeUi();
+      };
+    }
+    if ($('os-vol-pop')) $('os-vol-pop').onclick = e => e.stopPropagation();
+    if ($('vol-range')) $('vol-range').oninput = e => { if (sys()) { sys().setVolume(e.target.value); renderVolumeUi(); } };
+    if ($('vol-mute-btn')) $('vol-mute-btn').onclick = () => { if (sys()) { sys().setMuted(!sys().getAudioState().muted); renderVolumeUi(); } };
+
     if ($('os-bar-sys1')) $('os-bar-sys1').onclick = () => openApp('monitor');
+    if ($('os-bar-dev')) $('os-bar-dev').onclick = () => openApp('devices');
     if ($('os-bar-vault')) $('os-bar-vault').onclick = () => saveVault(false);
     if ($('os-bar-ai')) $('os-bar-ai').onclick = () => openApp('ai');
-
     if ($('os-spot-in')) $('os-spot-in').oninput = e => renderSpotlight(e.target.value);
     if ($('os-spotlight')) $('os-spotlight').onclick = e => { if (e.target.id === 'os-spotlight') toggleSpotlight(false); };
   }
@@ -1865,28 +2014,31 @@
     if (initialized) { setActive(true); return; }
     askFn = ask;
     attachDeskKernel(await WebAssembly.instantiate(deskModule, { env: { __jot_cap_gate: () => 0n } }));
-    const digest = dk.call(DCMD.BOOT).toString(16).padStart(16, '0');
+    dk.call(DCMD.BOOT);
+    setTheme(currentTheme);
     wireGlobalControls();
-    renderDesktopIcons();
-    renderDock();
+    renderRail();
+    renderVolumeUi();
     updateClock();
     if (!clockTimer) clockTimer = setInterval(updateClock, 15000);
-    notify('Booting jot OS Desktop (kernel ' + digest + ')…', 'active');
+
+    // Probe existing AIs & hardware interfaces in background on boot!
+    refreshAiDiscovery().catch(() => {});
+    refreshDevices().catch(() => {});
 
     const restored = await restoreVault(true);
     if (!restored.ok) {
-      // Familiar welcoming default layout: Music Player + Breakout + Notes (Welcome) + Calculator
-      await launchAppInSlot(0, 'breakout', { x: 196, y: 20, w: 344, h: 396 });
-      await launchAppInSlot(1, 'music',    { x: 556, y: 20, w: 344, h: 396 });
-      await launchAppInSlot(2, 'calc',     { x: 916, y: 20, w: 320, h: 380 });
+      await launchAppInSlot(0, 'breakout', { x: 24, y: 18, w: 344, h: 394 });
+      await launchAppInSlot(1, 'music',    { x: 384, y: 18, w: 344, h: 394 });
+      await launchAppInSlot(2, 'calc',     { x: 744, y: 18, w: 316, h: 374 });
       openNotesWindow('/home/Documents/Welcome.txt');
       const nw = windows.get('notes');
-      if (nw) { nw.x = 196; nw.y = 430; nw.w = 520; nw.h = 250; nw.el.style.left = nw.x + 'px'; nw.el.style.top = nw.y + 'px'; nw.el.style.width = nw.w + 'px'; nw.el.style.height = nw.h + 'px'; }
+      if (nw) { nw.x = 24; nw.y = 426; nw.w = 560; nw.h = 250; nw.el.style.left = nw.x + 'px'; nw.el.style.top = nw.y + 'px'; nw.el.style.width = nw.w + 'px'; nw.el.style.height = nw.h + 'px'; }
       grantIpcRoute(0, 0, 1);
       focusWindow('wasm-0');
-      notify('Welcome to jot OS! Click 🔊 Sound ON to listen to Music Player while working or playing.', 'ok');
+      notify('jot OS ready — Right-click anywhere for menu · 🔊 bottom-right for volume', 'ok');
     } else {
-      notify('Welcome back! Restored SHA-256 verified workspace (' + restored.sha256.slice(0, 12) + '…)', 'ok');
+      notify('Welcome back — SHA-256 verified workspace restored', 'ok');
     }
 
     initialized = true;
@@ -1900,35 +2052,19 @@
     deskActive = !!on;
     if (typeof document !== 'undefined') document.body.classList.toggle('os-desktop-mode', deskActive);
     if (deskActive && initialized && !rafId) {
-      lastFrameMs = 0;
-      deskFpsSince = performance.now();
+      lastFrameMs = 0; deskFpsSince = performance.now();
       rafId = requestAnimationFrame(deskFrame);
     }
   }
 
   window.jotDesk = {
-    init: initDesk,
-    setActive,
-    openApp,
-    closeWindow,
-    launchAppInSlot,
-    closeSlot,
-    focusSlot,
-    grantIpcRoute,
-    revokeIpcRoute,
-    testForgedIpc,
-    saveVault,
-    restoreVault,
-    tamperVaultAudit,
-    createAppWithAi,
-    optimizeSlotWithAi,
-    registerAppInLibrary,
-    setAudioEnabled,
-    vfsList,
-    vfsRead,
-    vfsWrite,
-    vfsDelete,
-    runTerminalCommand,
+    init: initDesk, setActive, openApp, closeWindow, arrangeWindows, snapWindow, setTheme,
+    launchAppInSlot, closeSlot, focusSlot, grantIpcRoute, revokeIpcRoute, testForgedIpc,
+    saveVault, restoreVault, tamperVaultAudit, createAppWithAi, optimizeSlotWithAi, registerAppInLibrary,
+    refreshAiDiscovery, refreshDevices, showContextMenu, desktopContextItems,
+    setAudioEnabled: on => { if (sys()) { sys().setMuted(!on); renderVolumeUi(); } },
+    setVolume: v => { if (sys()) { const r = sys().setVolume(v); renderVolumeUi(); return r; } return null; },
+    vfsList, vfsRead, vfsWrite, vfsDelete, vfsMkdir, runTerminalCommand,
     getOpenWindows: () => Array.from(windows.values()).map(w => ({ id: w.id, appId: w.appId, kind: w.kind, title: w.title, minimized: w.minimized, x: w.x, y: w.y, w: w.w, h: w.h })),
     triggerSlowSlotForTest: (slotIdx = 1) => {
       if (!dk) return null;
@@ -1939,22 +2075,15 @@
     },
     snapshot: () => dk ? {
       digest: dk.word(DW.digest).toString(16).padStart(16, '0'),
-      activeSlots: dk.num(DW.activeSlots),
-      ticks: dk.num(DW.ticks),
-      switches: dk.num(DW.switches),
-      ipcDelivered: dk.num(DW.ipcDelivered),
-      ipcRefused: dk.num(DW.ipcRefused),
-      pmmInUse: dk.num(DW.pmmInUse),
-      escActive: dk.num(DW.escActive),
-      escSlot: dk.num(DW.escSlot),
-      sys2Swaps: dk.num(DW.sys2Swaps),
-      vaultSeals: dk.num(DW.vaultSeals),
-      vaultOk: dk.num(DW.vaultOk),
-      vaultBad: dk.num(DW.vaultBad),
-      vault: lastVaultInfo,
-      dropped: deskDropped,
-      vfsCount: Object.keys(vfs).length,
-      openWindows: windows.size,
+      theme: currentTheme,
+      activeSlots: dk.num(DW.activeSlots), ticks: dk.num(DW.ticks), switches: dk.num(DW.switches),
+      ipcDelivered: dk.num(DW.ipcDelivered), ipcRefused: dk.num(DW.ipcRefused), pmmInUse: dk.num(DW.pmmInUse),
+      escActive: dk.num(DW.escActive), escSlot: dk.num(DW.escSlot), sys2Swaps: dk.num(DW.sys2Swaps),
+      vaultSeals: dk.num(DW.vaultSeals), vaultOk: dk.num(DW.vaultOk), vaultBad: dk.num(DW.vaultBad),
+      vault: lastVaultInfo, dropped: deskDropped, vfsCount: Object.keys(vfs).length, openWindows: windows.size,
+      audio: sys() ? sys().getAudioState() : null,
+      aiDiscovered: lastAiScan.discovered.length,
+      hwReady: !!lastHwProbe,
       slots: slots.map(s => ({ idx: s.idx, state: s.state, unit: s.unit, abiVer: s.abiVer, execUs: s.execUs, tick: Number(s.tick) })),
     } : null,
   };
