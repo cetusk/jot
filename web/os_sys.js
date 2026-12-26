@@ -341,9 +341,9 @@
 
     // 3. Check configured BYOK cloud keys in sessionStorage
     const cloudCatalog = [
-      { id: 'byok:gemini', provider: 'gemini', model: 'gemini-2.5-flash', name: 'Google Gemini (BYOK)' },
-      { id: 'byok:openai', provider: 'openai', model: 'gpt-4.1-mini', name: 'OpenAI (BYOK)' },
-      { id: 'byok:anthropic', provider: 'anthropic', model: 'claude-sonnet-4-20250514', name: 'Anthropic Claude (BYOK)' },
+      { id: 'byok:gemini', provider: 'gemini', model: 'gemini-3.1-pro-preview', name: 'Google Gemini (BYOK)' },
+      { id: 'byok:openai', provider: 'openai', model: 'gpt-6.3-astra', name: 'OpenAI (BYOK)' },
+      { id: 'byok:anthropic', provider: 'anthropic', model: 'claude-opus-5-6', name: 'Anthropic Claude (BYOK)' },
     ];
     for (const cl of cloudCatalog) {
       let hasKey = false;

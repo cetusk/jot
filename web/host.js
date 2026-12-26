@@ -225,6 +225,7 @@ async function callAiProvider(config, messages, fetchImpl = fetch) {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(bodyObj),
+      signal: config.signal,
     });
     const text = await r.text();
     let data = null;
@@ -260,6 +261,7 @@ async function callAiProvider(config, messages, fetchImpl = fetch) {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
       body: JSON.stringify(payload),
+      signal: config.signal,
     });
     const data = await r.json().catch(() => null);
     if (!r.ok) throw new Error('Gemini HTTP ' + r.status + ': ' + (data && data.error && data.error.message || r.statusText));
@@ -283,6 +285,7 @@ async function callAiProvider(config, messages, fetchImpl = fetch) {
         'anthropic-dangerous-direct-browser-access': 'true',
       },
       body: JSON.stringify({ model, max_tokens: 4096, temperature: 0.25, system: sys ? sys.content : undefined, messages: chat }),
+      signal: config.signal,
     });
     const data = await r.json().catch(() => null);
     if (!r.ok) throw new Error('Anthropic HTTP ' + r.status + ': ' + (data && data.error && data.error.message || r.statusText));
@@ -302,6 +305,7 @@ async function callAiProvider(config, messages, fetchImpl = fetch) {
     method: 'POST',
     headers,
     body: JSON.stringify({ model, messages, temperature: 0.25 }),
+    signal: config.signal,
   });
   const data = await r.json().catch(() => null);
   if (!r.ok) throw new Error('OpenAI HTTP ' + r.status + ': ' + (data && data.error && data.error.message || r.statusText));
@@ -318,8 +322,10 @@ async function runAiRepairLoop({ prompt, config, wcetBudget = 50000000, maxRound
   ];
   const steps = [];
   for (let round = 1; round <= limit; round++) {
+    if (config.signal && config.signal.aborted) throw Object.assign(new Error('Cancelled by user'), { name: 'AbortError' });
     onStep({ round, maxRounds: limit, status: round === 1 ? 'GENERATING' : 'REPAIRING', message: 'waiting for ' + (config.model || config.provider) + (config.submodel ? ' (' + config.submodel + ')' : '') });
     const raw = await callAiProvider(config, messages, fetchImpl);
+    if (config.signal && config.signal.aborted) throw Object.assign(new Error('Cancelled by user'), { name: 'AbortError' });
     const source = extractJotsSource(raw);
     onStep({ round, maxRounds: limit, status: 'VERIFYING', bytes: source.length, message: 'received ' + source.length + ' B -> proving & compiling' });
     const verdict = await evaluate(source, round);

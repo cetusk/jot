@@ -21982,7 +21982,7 @@ void modules(const Run& q,const fs::path& web) {
 #else
     const auto log=q.run("/bin/bash",{"scripts/build_os_web.sh","--tools-dir",q.dir.string(),"--out-dir",web.string()});
 #endif
-    q.test(log.contains("[web] OK: 5 modules"),"build_os_web "+log);
+    q.test(log.contains("[web] OK: 6 modules"),"build_os_web "+log);
     const auto verify=[&](const std::string& name,const std::string& caps,bool zero,unsigned budget=0) {
         const auto path=web/(name+".wasm");
         Args args{"--verify-wasm",path.string(),"--caps",caps,"--json"};
@@ -22429,7 +22429,7 @@ void build(const Run& q,const fs::path& compiler,const fs::path& web) {
 #else
     const auto log=q.run("/bin/bash",{"scripts/build_os_web.sh","--tools-dir",q.dir.string(),"--out-dir",web.string()});
 #endif
-    q.test(log.contains("[web] OK: 5 modules") && log.contains("9 library modules"),"build_os_web "+log);
+    q.test(log.contains("[web] OK: 6 modules") && log.contains("9 library modules"),"build_os_web "+log);
     const auto manifest=file25(web/"lib/manifest.json");
     q.test(ProjectionJson{manifest}.valid() && field(manifest,"schema")==R"("jot.stdlib.vfs/1")","stdlib manifest schema");
     for (const std::string mod:{"audio","bytes","crypto","ecs","gfx2d","math","prng","sort","ui"}) {
@@ -22895,7 +22895,7 @@ void build_and_verify(const Run& q,const fs::path& jotc,const fs::path& web) {
 #else
     const auto log=q.run("/bin/bash",{"scripts/build_os_web.sh","--tools-dir",q.dir.string(),"--out-dir",web.string()});
 #endif
-    q.test(log.contains("[web] OK: 5 modules") && log.contains("jot_os_opt.wasm"),"build_os_web "+log);
+    q.test(log.contains("[web] OK: 6 modules") && log.contains("jot_os_opt.wasm"),"build_os_web "+log);
     const auto opt_cert=q.run(q.tool("jotc_wasm"),{"--verify-wasm",(web/"jot_os_opt.wasm").string(),
                                                     "--caps","0","--zero-alloc","--json"});
     q.test(ProjectionJson{opt_cert}.valid() && field(opt_cert,"verdict")==R"("VERIFIED")" &&
@@ -23141,7 +23141,7 @@ void build_and_verify(const Run& q,const fs::path& jotc2,const fs::path& web) {
 #else
     const auto log=q.run("/bin/bash",{"scripts/build_os_web.sh","--tools-dir",q.dir.string(),"--out-dir",web.string()});
 #endif
-    q.test(log.contains("[web] OK: 5 modules") && log.contains("9 library modules"),"build_os_web 9 libs "+log);
+    q.test(log.contains("[web] OK: 6 modules") && log.contains("9 library modules"),"build_os_web 9 libs "+log);
     for (const std::string app:{"app_os_breakout","app_os_synth","app_os_calc"}) {
         q.test(fs::is_regular_file(web/"apps"/(app+".jots")),"bundled "+app+".jots");
     }
@@ -23427,7 +23427,7 @@ void build_and_verify(const Run& q,const fs::path& jotc,const fs::path& web) {
 #else
     const auto log=q.run("/bin/bash",{"scripts/build_os_web.sh","--tools-dir",q.dir.string(),"--out-dir",web.string()});
 #endif
-    q.test(log.contains("[web] OK: 5 modules") && log.contains("jot_os_desk.wasm"),"build_os_web 5 modules "+log);
+    q.test(log.contains("[web] OK: 6 modules") && log.contains("jot_os_desk.wasm"),"build_os_web 5 modules "+log);
     const auto desk_wasm=web/"jot_os_desk.wasm";
     const auto cert_out=q.run(q.tool("jotc_wasm"),{"--verify-wasm",desk_wasm.string(),"--caps","16384","--zero-alloc","--json"});
     q.test(cert_out.contains("\"verdict\":\"VERIFIED\"") && cert_out.contains("\"zero_alloc\":true"),"JOT-WASM-CERT/1 jot_os_desk.wasm");
