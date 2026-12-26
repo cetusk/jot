@@ -119,7 +119,7 @@ try {
     }
     # A unit with proc takes no --net-loopback-only (aot.exe_policy): jottest itself connects to 127.0.0.1 only.
     $lift = @('--max-io-ops', '0', '--max-io-mb', '0')
-    foreach ($t in @('jotrun'), (@('jotmorph') + $lift), @('jot'), (@('jotos', '--net-loopback-only') + $lift), (@('jottest') + $lift)) {
+    foreach ($t in @('jotrun'), (@('jotmorph') + $lift), @('jot'), (@('jotos', '--net-loopback-only') + $lift), (@('jotbridge') + $lift), (@('jottest') + $lift)) {
         $opts = @($t | Select-Object -Skip 1)
         foreach ($f in 'pe-exe', 'elf-exe') {
             $out = if ($f -eq 'pe-exe') { Join-Path $Pure "$($t[0]).exe" } else { Join-Path $Tmp "$($t[0]).elf" }
@@ -128,8 +128,8 @@ try {
         }
     }
 
-    Write-Host '[pure] jothybrid: jottest.exe, jotos.exe and jotc2.exe against their sources'
-    foreach ($t in 'jottest', 'jotos') {
+    Write-Host '[pure] jothybrid: jottest.exe, jotos.exe, jotbridge.exe and jotc2.exe against their sources'
+    foreach ($t in 'jottest', 'jotos', 'jotbridge') {
         $said = Invoke-Step (Join-Path $Pure 'jothybrid.exe') @("tools/$t.jots", '--binary', (Join-Path $Pure "$t.exe"), '--no-cache') 'VERIFIED '
         Write-Host "[pure]   $(($said -split "`n")[0])"
     }
@@ -164,9 +164,9 @@ try {
             $name = if ($f.Name -eq 'jotc2.exe') { 'jotc.exe' } else { $f.Name }
             Copy-Item -Force $f.FullName (Join-Path $OutDir $name)
         }
-        Write-Host "[pure] jotc and thirteen tools -> $OutDir"
+        Write-Host "[pure] jotc and fourteen tools -> $OutDir"
     }
-    Write-Host "[pure] OK: fixed point reached from jot_genesis, fourteen pure-.jots programs, $verdict"
+    Write-Host "[pure] OK: fixed point reached from jot_genesis, fifteen pure-.jots programs, $verdict"
 } finally {
     if (Test-Path $Tmp) { Remove-Item -Recurse -Force $Tmp }
 }

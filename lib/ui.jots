@@ -1,0 +1,91 @@
+@import "lib/gfx2d.jots"
+@fn ui_ptr_x(ptr:u64) -> u64 {
+  proof.stack_bound(64)
+  %x:u64 = bit.and(ptr, 65535)
+  wave.return(%x)
+}
+@fn ui_ptr_y(ptr:u64) -> u64 {
+  proof.stack_bound(64)
+  %s:u64 = bit.shr(ptr, 16)
+  %y:u64 = bit.and(%s, 65535)
+  wave.return(%y)
+}
+@fn ui_ptr_down(ptr:u64) -> u64 {
+  proof.stack_bound(64)
+  %s:u64 = bit.shr(ptr, 32)
+  %d:u64 = bit.and(%s, 1)
+  wave.return(%d)
+}
+@fn ui_key_down(keys:u64, bit:u64) -> u64 {
+  proof.stack_bound(64)
+  %b:u64 = bit.and(bit, 63)
+  %s:u64 = bit.shr(keys, %b)
+  %v:u64 = bit.and(%s, 1)
+  wave.return(%v)
+}
+@fn ui_key_edge(keys:u64, prev:u64, bit:u64) -> u64 {
+  proof.stack_bound(64)
+  %b:u64 = bit.and(bit, 63)
+  %now0:u64 = bit.shr(keys, %b)
+  %now:u64 = bit.and(%now0, 1)
+  %old0:u64 = bit.shr(prev, %b)
+  %old:u64 = bit.and(%old0, 1)
+  %was0:bool = cmp.eq(%old, 0)
+  %is1:bool = cmp.eq(%now, 1)
+  %e:bool = bit.and(%was0, %is1)
+  %r:u64 = select.scalar(%e, 1, 0)
+  wave.return(%r)
+}
+@fn ui_in_rect(px:u64, py:u64, x0:u64, y0:u64, rw:u64, rh:u64) -> u64 {
+  proof.stack_bound(64)
+  %xe:u64 = iadd(x0, rw)
+  %ye:u64 = iadd(y0, rh)
+  %x1:bool = cmp.ge(px, x0)
+  %x2:bool = cmp.lt(px, %xe)
+  %y1:bool = cmp.ge(py, y0)
+  %y2:bool = cmp.lt(py, %ye)
+  %okx:bool = bit.and(%x1, %x2)
+  %oky:bool = bit.and(%y1, %y2)
+  %ok:bool = bit.and(%okx, %oky)
+  %r:u64 = select.scalar(%ok, 1, 0)
+  wave.return(%r)
+}
+@fn ui_pack4(a:u64, b:u64, c:u64, d:u64) -> u64 {
+  proof.stack_bound(64)
+  %a0:u64 = bit.and(a, 65535)
+  %b0:u64 = bit.and(b, 65535)
+  %c0:u64 = bit.and(c, 65535)
+  %d0:u64 = bit.and(d, 65535)
+  %b1:u64 = bit.shl(%b0, 16)
+  %c1:u64 = bit.shl(%c0, 32)
+  %d1:u64 = bit.shl(%d0, 48)
+  %p0:u64 = bit.or(%a0, %b1)
+  %p1:u64 = bit.or(%c1, %d1)
+  %p:u64 = bit.or(%p0, %p1)
+  wave.return(%p)
+}
+@fn ui_button(Fb:region_mut<u32,N>, N:u64, wh:u64, rect:u64, ptr:u64, bg:u32, hi:u32, border:u32) -> u64 {
+  proof.stack_bound(512)
+  %w:u64 = bit.and(wh, 65535)
+  %h0:u64 = bit.shr(wh, 16)
+  %h:u64 = bit.and(%h0, 65535)
+  %x0:u64 = bit.and(rect, 65535)
+  %y0s:u64 = bit.shr(rect, 16)
+  %y0:u64 = bit.and(%y0s, 65535)
+  %rws:u64 = bit.shr(rect, 32)
+  %rw:u64 = bit.and(%rws, 65535)
+  %rhs:u64 = bit.shr(rect, 48)
+  %rh:u64 = bit.and(%rhs, 65535)
+  %px:u64 = call.direct(ui_ptr_x, ptr)
+  %py:u64 = call.direct(ui_ptr_y, ptr)
+  %down:u64 = call.direct(ui_ptr_down, ptr)
+  %hov:u64 = call.direct(ui_in_rect, %px, %py, %x0, %y0, %rw, %rh)
+  %ish:bool = cmp.ne(%hov, 0)
+  %isd:bool = cmp.ne(%down, 0)
+  %act:bool = bit.and(%ish, %isd)
+  %fill:u32 = select.scalar(%act, hi, bg)
+  call.direct(gfx_rect, Fb, N, %w, %h, %x0, %y0, %rw, %rh, %fill)
+  call.direct(gfx_rect_outline, Fb, N, %w, %h, %x0, %y0, %rw, %rh, border)
+  %r:u64 = select.scalar(%act, 1, 0)
+  wave.return(%r)
+}

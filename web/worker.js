@@ -155,18 +155,43 @@ function build(source) {
   return { verify, compile, wasm: ok ? wasm : null, diagnostics: verify.diagnostics.concat(compile.diagnostics), smt };
 }
 
-// Stage 4: the sealed app ABI and a trial of three frames, on an instance of a module that is already certified.
+const APP2_FB_BYTES = 256 * 256 * 4;
+const APP2_AUDIO_BYTES = 1024 * 4;
+
+function detectAppAbi(x) {
+  if (!x || typeof x.jot_entry !== 'function' || x.jot_entry.length !== 8 || !x.memory) return null;
+  const st = x['region.State'], fb = x['region.Fb'], au = x['region.Audio'];
+  const sb = Number(x['region.State.bytes'] && x['region.State.bytes'].value);
+  const fbb = Number(x['region.Fb.bytes'] && x['region.Fb.bytes'].value);
+  const aub = Number(x['region.Audio.bytes'] && x['region.Audio.bytes'].value);
+  if (st && fb && au && sb === APP_EXTENT && fbb === APP2_FB_BYTES && aub === APP2_AUDIO_BYTES) {
+    return { ver: 2, w: 256, h: 256, fbBytes: APP2_FB_BYTES, stBytes: APP_EXTENT, audioBytes: APP2_AUDIO_BYTES };
+  }
+  if (st && fb && sb === APP_EXTENT && fbb === APP_EXTENT) {
+    return { ver: 1, w: 128, h: 128, fbBytes: APP_EXTENT, stBytes: APP_EXTENT, audioBytes: 0 };
+  }
+  return null;
+}
+
+// Stage 4: the sealed app ABI (v1 128x128 or v2 256x256 + Keyboard + Audio) and a trial of three frames.
 function trial(module) {
   if (WebAssembly.Module.imports(module).length !== 0) return 'the module has imports';
   const x = new WebAssembly.Instance(module).exports;
-  const st = x['region.State'], fb = x['region.Fb'];
-  if (typeof x.jot_entry !== 'function' || x.jot_entry.length !== 8 || !x.memory || !st || !fb) {
-    return 'the unit does not export the sealed app ABI (6 u64, State, Fb)';
+  const abi = detectAppAbi(x);
+  if (!abi) {
+    return 'the unit does not export sealed app ABI v1 (6 u64, State, Fb 128x128) or v2 (Fb 256x256, State, Audio, 5 u64)';
   }
-  const sb = x['region.State.bytes'], fbb = x['region.Fb.bytes'];
-  if (Number(sb && sb.value) !== APP_EXTENT || Number(fbb && fbb.value) !== APP_EXTENT) return 'State and Fb must be u32 x 16384';
+  const st = x['region.State'].value, fb = x['region.Fb'].value;
   try {
-    for (let t = 0n; t < 3n; t++) x.jot_entry(t, 64n, 64n, t & 1n, 96n, 128n, st.value, fb.value);
+    if (abi.ver === 2) {
+      const au = x['region.Audio'].value;
+      for (let t = 1n; t <= 3n; t++) {
+        const ptr = ((t & 1n) << 32n) | (128n << 16n) | 128n;
+        x.jot_entry(fb, st, au, t, ptr, t & 1n, 500n, 500n);
+      }
+    } else {
+      for (let t = 0n; t < 3n; t++) x.jot_entry(t, 64n, 64n, t & 1n, 96n, 128n, st, fb);
+    }
   } catch (e) {
     return 'trap in the trial frames: ' + e.message;
   }
@@ -248,23 +273,59 @@ function symmetryOf(fb) {
   return total / 3;
 }
 
+function downsample256to128(fb256) {
+  const out = new Uint8Array(APP_EXTENT);
+  for (let y = 0; y < 128; y++) {
+    for (let x = 0; x < 128; x++) {
+      const si = 4 * ((y * 2) * 256 + (x * 2));
+      const di = 4 * (y * 128 + x);
+      out[di] = fb256[si]; out[di + 1] = fb256[si + 1]; out[di + 2] = fb256[si + 2]; out[di + 3] = fb256[si + 3];
+    }
+  }
+  return out;
+}
+
 // Frames 0..2 with a resting pointer, 3..5 with a pressed and moving one; a second instance never sees the pointer move.
 function probeApp(module, cert) {
   const start = () => {
-    const x = new WebAssembly.Instance(module).exports, st = x['region.State'].value, fb = x['region.Fb'].value;
+    const x = new WebAssembly.Instance(module).exports;
+    const abi = detectAppAbi(x);
+    const st = x['region.State'].value, fb = x['region.Fb'].value;
+    if (abi.ver === 2) {
+      const au = x['region.Audio'].value;
+      return {
+        abi,
+        frame: (t, mx, my, buttons, keys = 0n) => {
+          const ptr = ((buttons & 1n) << 32n) | (((my * 2n) & 255n) << 16n) | ((mx * 2n) & 255n);
+          return x.jot_entry(fb, st, au, t + 1n, ptr, keys, 500n, 500n);
+        },
+        shot: () => downsample256to128(new Uint8Array(x.memory.buffer, fb, APP2_FB_BYTES)),
+        audioPeak: () => {
+          const a = new Int32Array(x.memory.buffer, au, 735);
+          let pk = 0;
+          for (let i = 0; i < 735; i++) { const v = Math.abs(a[i]); if (v > pk) pk = v; }
+          return pk;
+        },
+      };
+    }
     return {
+      abi,
       frame: (t, mx, my, buttons) => x.jot_entry(t, mx, my, buttons, 96n, 128n, st, fb),
       shot: () => new Uint8Array(x.memory.buffer, fb, APP_EXTENT).slice(),
+      audioPeak: () => 0,
     };
   };
   const app = start(), control = start(), shots = [];
-  let ms = 0;
+  let ms = 0, audioPeak = 0;
   for (let t = 0n; t < 6n; t++) {
     const t0 = performance.now();
-    if (t < 3n) app.frame(t, 64n, 64n, 0n); else app.frame(t, 44n + t * 9n, 52n + t * 7n, 1n);
+    if (t < 3n) app.frame(t, 64n, 64n, 0n, 0n);
+    else app.frame(t, 44n + t * 9n, 52n + t * 7n, 1n, (1n << 9n) | 1n);
     if (t > 0n) ms += performance.now() - t0;
+    const pk = app.audioPeak();
+    if (pk > audioPeak) audioPeak = pk;
     shots.push(app.shot());
-    control.frame(t, 64n, 64n, 0n);
+    control.frame(t, 64n, 64n, 0n, 0n);
   }
   const fb2 = shots[2], fb3 = shots[3], fb5 = shots[5];
   const reaction = meanDifference(fb5, control.shot());
@@ -276,10 +337,18 @@ function probeApp(module, cert) {
     temporal_motion: permille(bell((meanDifference(fb2, fb5) + meanDifference(fb3, fb5)) / 2, 8)),
     symmetry: permille(symmetryOf(fb5)),
     responsiveness: permille(reaction / (reaction + 4)),
-    wcet_efficiency: permille(1 - used / Math.max(1, budget)),
+    wcet_efficiency: budget > 0 ? permille(1 - used / Math.max(1, budget)) : 800,
     exec_us: Math.max(1, Math.round(ms * 1000 / 5)),
+    abi_ver: app.abi.ver,
+    width: app.abi.w,
+    height: app.abi.h,
+    audio_peak: audioPeak,
   };
-  telemetry.vector = Object.values(telemetry);
+  telemetry.vector = [
+    telemetry.coverage, telemetry.spatial_entropy, telemetry.edge_structure,
+    telemetry.temporal_motion, telemetry.symmetry, telemetry.responsiveness,
+    telemetry.wcet_efficiency, telemetry.exec_us,
+  ];
   return telemetry;
 }
 

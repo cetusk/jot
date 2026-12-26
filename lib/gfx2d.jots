@@ -1,0 +1,322 @@
+@const bytes GFX_FONT = hex(000000000000005f00000007000700147f147f14242a7f2a12231308646236495522500005030000001c2241000041221c0014083e081408083e080800503000000808080808006060000020100804023e5149453e00427f400042615149462141454b311814127f1027454545393c4a49493001710905033649494936064949291e003636000000563600000814224100141414141400412214080201510906324979413e7e1111117e7f494949363e414141227f4141221c7f494949417f090909013e4149497a7f0808087f00417f41002040413f017f081422417f404040407f020c027f7f0408107f3e4141413e7f090909063e4151215e7f09192946464949493101017f01013f4040403f1f2040201f3f4038403f631408146307087008076151494543007f41410002040810200041417f0004020102044040404040)
+@fn gfx_rgb(r:u64, g:u64, b:u64) -> u32 {
+  proof.stack_bound(64)
+  %r8:u64 = bit.and(r, 255)
+  %g8:u64 = bit.and(g, 255)
+  %b8:u64 = bit.and(b, 255)
+  %gs:u64 = bit.shl(%g8, 8)
+  %bs:u64 = bit.shl(%b8, 16)
+  %al:u64 = const.u64(4278190080)
+  %c0:u64 = bit.or(%al, %r8)
+  %c1:u64 = bit.or(%c0, %gs)
+  %c2:u64 = bit.or(%c1, %bs)
+  %res:u32 = cast.trunc<u32>(%c2)
+  wave.return(%res)
+}
+@fn gfx_clear(Fb:region_mut<u32,N>, N:u64, col:u32) -> void {
+  proof.stack_bound(128)
+  %z:u64 = const.u64(0)
+  wave.while iter(%i = %z) -> (%iE) {
+    proof.terminates(max_steps = 65536)
+    %go:bool = cmp.lt(%i, N)
+    wave.cond(%go)
+    proof.bounds(%i < N)
+    store.scalar(Fb, %i, col)
+    %i1:u64 = iadd(%i, 1)
+    wave.yield(%i1)
+  }
+  wave.return_void
+}
+@fn gfx_pset(Fb:region_mut<u32,N>, N:u64, w:u64, h:u64, x:u64, y:u64, col:u32) -> void {
+  proof.stack_bound(128)
+  %okx:bool = cmp.lt(x, w)
+  %oky:bool = cmp.lt(y, h)
+  %in1:bool = bit.and(%okx, %oky)
+  wave.if (%in1) {
+    %row:u64 = imul(y, w)
+    %idx:u64 = iadd(%row, x)
+    %in2:bool = cmp.lt(%idx, N)
+    wave.if (%in2) {
+      proof.bounds(%idx < N)
+      store.scalar(Fb, %idx, col)
+    }
+  }
+  wave.return_void
+}
+@fn gfx_rect(Fb:region_mut<u32,N>, N:u64, w:u64, h:u64, x0:u64, y0:u64, rw:u64, rh:u64, col:u32) -> void {
+  proof.stack_bound(256)
+  %z:u64 = const.u64(0)
+  %lt_h:bool = cmp.lt(rh, 512)
+  %maxh:u64 = select.scalar(%lt_h, rh, 512)
+  %lt_w:bool = cmp.lt(rw, 512)
+  %maxw:u64 = select.scalar(%lt_w, rw, 512)
+  wave.while iter(%dy = %z) -> (%dyE) {
+    proof.terminates(max_steps = 512)
+    %goy:bool = cmp.lt(%dy, %maxh)
+    wave.cond(%goy)
+    %py:u64 = iadd(y0, %dy)
+    %oky:bool = cmp.lt(%py, h)
+    wave.if (%oky) {
+      %row:u64 = imul(%py, w)
+      wave.while iter(%dx = %z) -> (%dxE) {
+        proof.terminates(max_steps = 512)
+        %gox:bool = cmp.lt(%dx, %maxw)
+        wave.cond(%gox)
+        %px:u64 = iadd(x0, %dx)
+        %okx:bool = cmp.lt(%px, w)
+        wave.if (%okx) {
+          %idx:u64 = iadd(%row, %px)
+          %inn:bool = cmp.lt(%idx, N)
+          wave.if (%inn) {
+            proof.bounds(%idx < N)
+            store.scalar(Fb, %idx, col)
+          }
+        }
+        %dx1:u64 = iadd(%dx, 1)
+        wave.yield(%dx1)
+      }
+    }
+    %dy1:u64 = iadd(%dy, 1)
+    wave.yield(%dy1)
+  }
+  wave.return_void
+}
+@fn gfx_rect_outline(Fb:region_mut<u32,N>, N:u64, w:u64, h:u64, x0:u64, y0:u64, rw:u64, rh:u64, col:u32) -> void {
+  proof.stack_bound(384)
+  %hasw:bool = cmp.gt(rw, 0)
+  %hash:bool = cmp.gt(rh, 0)
+  %ok:bool = bit.and(%hasw, %hash)
+  wave.if (%ok) {
+    %one:u64 = const.u64(1)
+    call.direct(gfx_rect, Fb, N, w, h, x0, y0, rw, %one, col)
+    %hm1:u64 = isub(rh, 1)
+    %yb:u64 = iadd(y0, %hm1)
+    call.direct(gfx_rect, Fb, N, w, h, x0, %yb, rw, %one, col)
+    call.direct(gfx_rect, Fb, N, w, h, x0, y0, %one, rh, col)
+    %wm1:u64 = isub(rw, 1)
+    %xr:u64 = iadd(x0, %wm1)
+    call.direct(gfx_rect, Fb, N, w, h, %xr, y0, %one, rh, col)
+  }
+  wave.return_void
+}
+@fn gfx_line(Fb:region_mut<u32,N>, N:u64, w:u64, h:u64, x0:u64, y0:u64, x1:u64, y1:u64, col:u32) -> void {
+  proof.stack_bound(384)
+  %xgt:bool = cmp.ge(x1, x0)
+  %dx0:u64 = isub(x1, x0)
+  %dx1:u64 = isub(x0, x1)
+  %dx:u64 = select.scalar(%xgt, %dx0, %dx1)
+  %ygt:bool = cmp.ge(y1, y0)
+  %dy0:u64 = isub(y1, y0)
+  %dy1:u64 = isub(y0, y1)
+  %dy:u64 = select.scalar(%ygt, %dy0, %dy1)
+  %dx_c:bool = cmp.lt(%dx, 1024)
+  %dxs:u64 = select.scalar(%dx_c, %dx, 1023)
+  %dy_c:bool = cmp.lt(%dy, 1024)
+  %dys:u64 = select.scalar(%dy_c, %dy, 1023)
+  %bias:u64 = const.u64(1048576)
+  %b2:u64 = const.u64(2097152)
+  %err0_a:u64 = iadd(%bias, %dxs)
+  %err0:u64 = isub(%err0_a, %dys)
+  %lim_x:u64 = isub(%b2, %dys)
+  %lim_y:u64 = iadd(%b2, %dxs)
+  %z:u64 = const.u64(0)
+  %one:u64 = const.u64(1)
+  wave.while iter(%cx = x0, %cy = y0, %err = %err0, %st = %z, %done = %z) -> (%cxE, %cyE, %errE, %stE, %doneE) {
+    proof.terminates(max_steps = 1024)
+    %m1:bool = cmp.lt(%st, 1024)
+    %m2:bool = cmp.eq(%done, 0)
+    %go:bool = bit.and(%m1, %m2)
+    wave.cond(%go)
+    call.direct(gfx_pset, Fb, N, w, h, %cx, %cy, col)
+    %atx:bool = cmp.eq(%cx, x1)
+    %aty:bool = cmp.eq(%cy, y1)
+    %hit:bool = bit.and(%atx, %aty)
+    %e2:u64 = iadd(%err, %err)
+    %mvx:bool = cmp.ge(%e2, %lim_x)
+    %mvy:bool = cmp.le(%e2, %lim_y)
+    %e_a:u64 = isub(%err, %dys)
+    %err1:u64 = select.scalar(%mvx, %e_a, %err)
+    %cx_p:u64 = iadd(%cx, 1)
+    %cx_m:u64 = isub(%cx, 1)
+    %cx_s:u64 = select.scalar(%xgt, %cx_p, %cx_m)
+    %ncx:u64 = select.scalar(%mvx, %cx_s, %cx)
+    %e_b:u64 = iadd(%err1, %dxs)
+    %err2:u64 = select.scalar(%mvy, %e_b, %err1)
+    %cy_p:u64 = iadd(%cy, 1)
+    %cy_m:u64 = isub(%cy, 1)
+    %cy_s:u64 = select.scalar(%ygt, %cy_p, %cy_m)
+    %ncy:u64 = select.scalar(%mvy, %cy_s, %cy)
+    %st1:u64 = iadd(%st, 1)
+    %ndone:u64 = select.scalar(%hit, %one, %z)
+    wave.yield(%ncx, %ncy, %err2, %st1, %ndone)
+  }
+  wave.return_void
+}
+@fn gfx_circle(Fb:region_mut<u32,N>, N:u64, w:u64, h:u64, cx:u64, cy:u64, r:u64, col:u32) -> void {
+  proof.stack_bound(384)
+  %rc_ok:bool = cmp.lt(r, 128)
+  %rc:u64 = select.scalar(%rc_ok, r, 127)
+  %r2:u64 = imul(%rc, %rc)
+  %diam:u64 = iadd(%rc, %rc)
+  %span:u64 = iadd(%diam, 1)
+  %z:u64 = const.u64(0)
+  wave.while iter(%iy = %z) -> (%iyE) {
+    proof.terminates(max_steps = 256)
+    %goy:bool = cmp.lt(%iy, %span)
+    wave.cond(%goy)
+    %yge:bool = cmp.ge(%iy, %rc)
+    %dy0:u64 = isub(%iy, %rc)
+    %dy1:u64 = isub(%rc, %iy)
+    %dy:u64 = select.scalar(%yge, %dy0, %dy1)
+    %dy2:u64 = imul(%dy, %dy)
+    %yok0:bool = cmp.ge(cy, %dy)
+    %yok:bool = bit.or(%yge, %yok0)
+    wave.if (%yok) {
+      %py0:u64 = iadd(cy, %dy)
+      %py1:u64 = isub(cy, %dy)
+      %py:u64 = select.scalar(%yge, %py0, %py1)
+      %pyin:bool = cmp.lt(%py, h)
+      wave.if (%pyin) {
+        %row:u64 = imul(%py, w)
+        wave.while iter(%ix = %z) -> (%ixE) {
+          proof.terminates(max_steps = 256)
+          %gox:bool = cmp.lt(%ix, %span)
+          wave.cond(%gox)
+          %xge:bool = cmp.ge(%ix, %rc)
+          %dx0:u64 = isub(%ix, %rc)
+          %dx1:u64 = isub(%rc, %ix)
+          %dx:u64 = select.scalar(%xge, %dx0, %dx1)
+          %dx2:u64 = imul(%dx, %dx)
+          %d2:u64 = iadd(%dx2, %dy2)
+          %inc:bool = cmp.le(%d2, %r2)
+          %xok0:bool = cmp.ge(cx, %dx)
+          %xok1:bool = bit.or(%xge, %xok0)
+          %xok:bool = bit.and(%inc, %xok1)
+          wave.if (%xok) {
+            %px0:u64 = iadd(cx, %dx)
+            %px1:u64 = isub(cx, %dx)
+            %px:u64 = select.scalar(%xge, %px0, %px1)
+            %pxin:bool = cmp.lt(%px, w)
+            wave.if (%pxin) {
+              %idx:u64 = iadd(%row, %px)
+              %inn:bool = cmp.lt(%idx, N)
+              wave.if (%inn) {
+                proof.bounds(%idx < N)
+                store.scalar(Fb, %idx, col)
+              }
+            }
+          }
+          %ix1:u64 = iadd(%ix, 1)
+          wave.yield(%ix1)
+        }
+      }
+    }
+    %iy1:u64 = iadd(%iy, 1)
+    wave.yield(%iy1)
+  }
+  wave.return_void
+}
+@fn gfx_glyph(Fb:region_mut<u32,N>, N:u64, w:u64, h:u64, x0:u64, y0:u64, ch:u64, col:u32, scale:u64) -> void {
+  proof.stack_bound(384)
+  %isl1:bool = cmp.ge(ch, 97)
+  %isl2:bool = cmp.le(ch, 122)
+  %islo:bool = bit.and(%isl1, %isl2)
+  %up:u64 = isub(ch, 32)
+  %c1:u64 = select.scalar(%islo, %up, ch)
+  %in1:bool = cmp.ge(%c1, 32)
+  %in2:bool = cmp.le(%c1, 95)
+  %inrng:bool = bit.and(%in1, %in2)
+  %c2:u64 = select.scalar(%inrng, %c1, 32)
+  %gi:u64 = isub(%c2, 32)
+  %gbase:u64 = imul(%gi, 5)
+  %sc0:bool = cmp.gt(scale, 0)
+  %sc1:u64 = select.scalar(%sc0, scale, 1)
+  %sc2:bool = cmp.lt(%sc1, 8)
+  %sc:u64 = select.scalar(%sc2, %sc1, 8)
+  %fl:u64 = const.len(GFX_FONT)
+  %z:u64 = const.u64(0)
+  wave.while iter(%cx = %z) -> (%cxE) {
+    proof.terminates(max_steps = 5)
+    %gox:bool = cmp.lt(%cx, 5)
+    wave.cond(%gox)
+    %fi:u64 = iadd(%gbase, %cx)
+    %fok:bool = cmp.lt(%fi, %fl)
+    %fi2:u64 = select.scalar(%fok, %fi, 0)
+    proof.bounds(%fi2 < %fl)
+    %bits8:u8 = const.load<u8>(GFX_FONT, %fi2)
+    %bits:u64 = cast.zext<u64>(%bits8)
+    %ox:u64 = imul(%cx, %sc)
+    %px:u64 = iadd(x0, %ox)
+    wave.while iter(%cy = %z) -> (%cyE) {
+      proof.terminates(max_steps = 7)
+      %goy:bool = cmp.lt(%cy, 7)
+      wave.cond(%goy)
+      %sh:u64 = bit.shr(%bits, %cy)
+      %bt:u64 = bit.and(%sh, 1)
+      %on:bool = cmp.ne(%bt, 0)
+      wave.if (%on) {
+        %oy:u64 = imul(%cy, %sc)
+        %py:u64 = iadd(y0, %oy)
+        call.direct(gfx_rect, Fb, N, w, h, %px, %py, %sc, %sc, col)
+      }
+      %cy1:u64 = iadd(%cy, 1)
+      wave.yield(%cy1)
+    }
+    %cx1:u64 = iadd(%cx, 1)
+    wave.yield(%cx1)
+  }
+  wave.return_void
+}
+@fn gfx_u64(Fb:region_mut<u32,N>, N:u64, w:u64, h:u64, x0:u64, y0:u64, val:u64, col:u32, scale:u64) -> u64 {
+  proof.stack_bound(768)
+  %sc0:bool = cmp.gt(scale, 0)
+  %sc1:u64 = select.scalar(%sc0, scale, 1)
+  %sc2:bool = cmp.lt(%sc1, 8)
+  %sc:u64 = select.scalar(%sc2, %sc1, 8)
+  %adv:u64 = imul(6, %sc)
+  %Dig:local_mut<u64,24> = local.buf<u64,24>()
+  %z:u64 = const.u64(0)
+  %is0:bool = cmp.eq(val, 0)
+  wave.if (%is0) -> (%cnt:u64) {
+    store.scalar(%Dig, 0, 48)
+    %o1:u64 = const.u64(1)
+    wave.yield(%o1)
+  }
+  wave.else {
+    %ten:u64 = const.u64(10)
+    wave.while iter(%v = val, %n = %z) -> (%vE, %nE) {
+      proof.terminates(max_steps = 20)
+      %g1:bool = cmp.gt(%v, 0)
+      %g2:bool = cmp.lt(%n, 20)
+      %go:bool = bit.and(%g1, %g2)
+      wave.cond(%go)
+      %q:u64 = udiv.checked(%v, %ten, 0)
+      %q10:u64 = imul(%q, 10)
+      %rm:u64 = isub(%v, %q10)
+      %ch:u64 = iadd(%rm, 48)
+      proof.bounds(%n < 24)
+      store.scalar(%Dig, %n, %ch)
+      %n1:u64 = iadd(%n, 1)
+      wave.yield(%q, %n1)
+    }
+    wave.yield(%nE)
+  }
+  wave.while iter(%k = %z) -> (%kE) {
+    proof.terminates(max_steps = 20)
+    %gok:bool = cmp.lt(%k, %cnt)
+    wave.cond(%gok)
+    %rk0:u64 = isub(%cnt, 1)
+    %rk:u64 = isub(%rk0, %k)
+    %rok:bool = cmp.lt(%rk, 24)
+    %rk2:u64 = select.scalar(%rok, %rk, 0)
+    proof.bounds(%rk2 < 24)
+    %dc:u64 = load.scalar<u64>(%Dig, %rk2)
+    %dx:u64 = imul(%k, %adv)
+    %px:u64 = iadd(x0, %dx)
+    call.direct(gfx_glyph, Fb, N, w, h, %px, y0, %dc, col, %sc)
+    %k1:u64 = iadd(%k, 1)
+    wave.yield(%k1)
+  }
+  %wout:u64 = imul(%cnt, %adv)
+  wave.return(%wout)
+}

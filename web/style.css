@@ -267,4 +267,7 @@ button:disabled { opacity: .5; cursor: default; }
 .arc-cell.cur-reg { box-shadow: inset 0 0 0 1px var(--accent); }
 
 .opt-code { margin: 0; max-height: 290px; overflow: auto; background: var(--well); border: 1px solid var(--line); border-radius: 6px; padding: 10px 12px; font: 11.5px/1.45 var(--mono); color: #cde2dc; }
+.esc-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 4px; }
+.mcp-row { display: flex; align-items: center; gap: 8px; margin-top: 8px; flex-wrap: wrap; }
+.mcp-row .small-note { margin: 0; }
 @media (max-width: 980px) { .opt-grid { grid-template-columns: 1fr; } }

@@ -368,8 +368,8 @@
       escCard.classList.toggle('alert', esc);
       const escSub = core.num(OW.escSub);
       $('opt-esc-state').textContent = esc
-        ? 'ESCALATION ACTIVE -> System 2 requested for ' + SUBS[escSub].label + ' (plateau=' + core.num(OW.plateau) + ', total ' + totUs + 'us > deadline ' + dl + 'us)'
-        : 'System 1 Nominal · Micro-rewriters converging within budget (' + core.num(OW.dlHits) + ' deadline hits / ' + core.num(OW.dlMiss) + ' misses)';
+        ? 'ESCALATION ACTIVE -> System 2 Subscription AI requested for ' + SUBS[escSub].label + ' (plateau=' + core.num(OW.plateau) + ', total ' + totUs + 'us > deadline ' + dl + 'us)'
+        : 'System 1 Nominal (' + core.num(OW.dlHits) + ' deadline hits / ' + core.num(OW.dlMiss) + ' misses) — or invoke Subscription AI on ' + SUBS[inspectedSub].label;
     }
 
     // 3 Micro-Subsystem cards
@@ -485,6 +485,72 @@
     renderChart();
   }
 
+  function buildSystem2Prompt(sub, budget) {
+    const s = SUBS[sub];
+    return [
+      'You are System 2 (Subscription AI) assisting the jot OS Macro Governor.',
+      'Target subsystem: ' + s.label + ' (' + s.key + '). Current regime: ' + REGIMES[currentRegime].name + '.',
+      'Current measured latency: ' + active[sub].us + ' us (baseline ' + active[sub].baseUs + ' us). Strict WCET budget: <= ' + budget + ' cycles.',
+      'Output ONLY a complete, valid .jots unit (in a ```jots code block) preserving the EXACT fixed L0 @axiom signature and bit-exact semantics of the current kernel:',
+      '```jots',
+      active[sub].src || '',
+      '```',
+      'Rules: @cap.grant(none), req proof.zero_alloc(), req proof.wcet_cycles(' + budget + '), strictly 3-address SSA, every loop bounded, 100% bit-exact with the original @axiom.',
+    ].join('\n');
+  }
+
+  async function escalateToAi(subOverride = null, opts = {}) {
+    const sub = subOverride !== null ? subOverride : (core && core.num(OW.escActive) ? core.num(OW.escSub) : inspectedSub);
+    const bridge = opts.bridge || (typeof window !== 'undefined' ? window.jotAiBridge : null);
+    if (!bridge) throw new Error('AI bridge unavailable');
+    const config = opts.config || bridge.readAiConfig();
+    if (!opts.config && config.provider === 'ollama' && !bridge.isBridgeReady()) {
+      await bridge.detectOllama(false);
+    }
+    const fetchImpl = opts.fetchImpl || fetch;
+    const maxRounds = Math.max(1, Math.min(5, Number(opts.maxRounds || config.maxRounds || 5)));
+    const budget = core ? core.num(OW.subBase + sub * OW.subStride + 6) : 98000;
+    const messages = [
+      { role: 'system', content: 'You are a zero-trust .jots micro-kernel optimizer. Output ONLY valid .jots code.' },
+      { role: 'user', content: buildSystem2Prompt(sub, budget) },
+    ];
+    const steps = [];
+    setStatus('SYSTEM 2 ESCALATION: querying ' + (config.model || config.provider) + ' for ' + SUBS[sub].key + '…', 'active');
+    for (let round = 1; round <= maxRounds; round++) {
+      const raw = await bridge.callAiProvider(config, messages, fetchImpl);
+      const src = bridge.extractJotsSource(raw);
+      const b = await askFn('build', { source: src }, 30000);
+      let gate = 0, reason = '', mod = null, us = 0, wcet = 0, bytes = 0, diags = [];
+      if (!b.verify.ok) { gate = 1; reason = b.verify.reason; diags = b.verify.diagnostics || []; }
+      else if (!b.compile.ok) { gate = 2; reason = b.compile.reason; diags = b.compile.diagnostics || []; }
+      else {
+        bytes = b.wasm.length;
+        const a = await askFn('admitOpt', { bytes: b.wasm, sub, wcet: budget, regime: currentRegime }, 30000);
+        if (!a.cert.ok) { gate = 3; reason = a.cert.reason; diags = a.cert.diagnostics || []; }
+        else if (!a.oracle.ok) { gate = 4; reason = a.oracle.reason; diags = [{ code: 'oracle.mismatch', line: 0, message: a.oracle.reason, counterexample: '' }]; }
+        else { mod = a.module; us = a.measured_us; wcet = a.cert.json ? (a.cert.json.wcet_cycles || 0) : 0; }
+      }
+      steps.push({ round, gate, status: gate === 0 ? 'VERIFIED' : 'REJECTED', reason, us, wcet, bytes });
+      if (gate === 0 && mod) {
+        active[sub].mod = mod;
+        active[sub].src = src;
+        active[sub].us = us;
+        active[sub].wcet = wcet;
+        active[sub].bytes = bytes;
+        inspectedSub = sub;
+        setStatus('SYSTEM 2 HOT-SWAPPED ' + SUBS[sub].key + ' in ' + round + ' round(s) (' + us + ' us, WCET ' + wcet + ', bit-exact)', 'ok');
+        renderSourceViewer(src, SUBS[sub].label + ' · System 2 AI Verified (' + bytes + ' B wasm, r' + round + ')');
+        if (core) render();
+        return { ok: true, rounds: round, sub, us, wcet, bytes, src, steps };
+      }
+      messages.push({ role: 'assistant', content: '```jots\n' + src.trim() + '\n```' });
+      messages.push({ role: 'user', content: bridge.formatRepairPrompt(src, { gate, reason, diagnostics: diags }) });
+    }
+    const last = steps[steps.length - 1];
+    setStatus('SYSTEM 2 REJECTED after ' + steps.length + ' rounds: ' + (last ? last.reason : 'failed') + ' (active kernel untouched)', 'bad');
+    return { ok: false, rounds: steps.length, sub, reason: last ? last.reason : 'failed', steps };
+  }
+
   function wireControls() {
     const regEl = $('opt-regimes');
     if (regEl) {
@@ -533,6 +599,15 @@
       core.call(CMD.POLICY, 99, 0, v);
       render();
     };
+    if ($('opt-esc-btn')) {
+      $('opt-esc-btn').onclick = async () => {
+        if (busy) return;
+        busy = true;
+        $('opt-esc-btn').disabled = true;
+        try { await escalateToAi(); } catch (e) { setStatus('System 2 AI error: ' + e.message, 'bad'); }
+        finally { busy = false; $('opt-esc-btn').disabled = false; }
+      };
+    }
     $('opt-cap-input').onchange = e => {
       const v = Math.max(146000, Math.min(500000, Number(e.target.value) || 200000));
       core.call(CMD.POLICY, 99, v, 0);
@@ -572,6 +647,7 @@
     init: initOptCore,
     step: runOneOptimizeCycle,
     sabotage: triggerSabotage,
+    escalateToAi,
     setRegime: r => { currentRegime = r; return runOneOptimizeCycle(); },
     snapshot: () => core ? {
       digest: core.word(OW.digest).toString(16).padStart(16, '0'),

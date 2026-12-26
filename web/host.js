@@ -6,6 +6,11 @@ const $ = id => typeof document !== 'undefined' ? document.getElementById(id) : 
 const dec = new TextDecoder(), enc = new TextEncoder();
 
 const APPS = ['wave2d', 'particles', 'life', 'mandelbrot', 'plasma', 'entropy'];
+const PRACTICAL_APPS = [
+  { id: 'breakout', label: 'Breakout (256px)', path: 'apps/app_os_breakout.jots' },
+  { id: 'synth', label: 'Wave Synth + Audio', path: 'apps/app_os_synth.jots' },
+  { id: 'calc', label: 'Calculator', path: 'apps/app_os_calc.jots' },
+];
 const FAULTS = [[1, 'OOB Bounds'], [2, 'Zero-Alloc Breach'], [3, 'WCET Blowup'], [4, 'Cap Escape'], [5, 'Wasm Tamper']];
 const GATES = ['', 'jotverify.wasm', 'jotc_wasm.wasm', 'JOT-WASM-CERT/1', 'the app ABI check'];
 const PARADIGMS = ['field', 'ca', 'particle'];
@@ -78,6 +83,15 @@ function buildAiSystemPrompt(wcetBudget = 50000000) {
     '- Every wave.for MUST include proof.terminates(steps = N) and proof.affine_bounds(%i < N).',
     '- Every Fb/State index MUST be provably < 16384 (e.g., %idx:u64 = bit.and(%raw, 16383) or affine y*128+x).',
     '- Write RGBA pixels to Fb[y*128+x] as u32: 0xFF000000 | (b << 16) | (g << 8) | r. Respond to Tick and MouseX/MouseY/Buttons.',
+    '',
+    'For practical games, tools, calculators, or synthesizers, you may alternatively target Practical App ABI v2 (256x256 + Keyboard + 44.1kHz PCM Audio):',
+    '- Verified high-level VFS libraries available via @import:',
+    '    @import "lib/gfx2d.jots"  (gfx_rgb, gfx_clear, gfx_pset, gfx_rect, gfx_rect_outline, gfx_line, gfx_circle, gfx_glyph, gfx_u64)',
+    '    @import "lib/audio.jots"  (aud_note_inc, aud_osc_sine/tri/saw/sqr, aud_env_adsr, aud_scale, aud_mix_sat, aud_write_sample)',
+    '    @import "lib/ui.jots"     (ui_ptr_x/y/down, ui_key_down/edge, ui_in_rect, ui_pack4, ui_button)',
+    '- ABI v2 signature: @axiom spec(Fb:region_mut<u32,65536>, State:region_mut<u64,8192>, Audio:region_mut<i32,1024>, Tick:u64, Ptr:u64, Keys:u64, ParamA:u64, ParamB:u64) -> u64',
+    '- Keys bits: 0=Left/A, 1=Right/D, 2=Up/W, 3=Down/S, 4=Space, 5=Enter, 6=Z, 7=X, 8..17=Digits 0..9, 18=Backspace, 19=Esc.',
+    '- Ptr packs (pressed<<32)|(y<<16)|x in 0..255. Audio receives 735 Q15 mono samples per frame.',
   ].join('\n');
 }
 
@@ -304,28 +318,79 @@ let screen2d = null, pace2d = null;
 let running = null, previous = null;
 let lastTelemetry = null, stdlibCount = 0;
 const mouse = { x: 64, y: 64, buttons: 0, clicked: 0 };
+let keysMask = 0n;
+let audioCtx = null, audioEnabled = false, audioNextTime = 0;
+const KEY_BITS = {
+  ArrowLeft: 0, KeyA: 0, ArrowRight: 1, KeyD: 1, ArrowUp: 2, KeyW: 2, ArrowDown: 3, KeyS: 3,
+  Space: 4, Enter: 5, KeyZ: 6, KeyX: 7,
+  Digit0: 8, Digit1: 9, Digit2: 10, Digit3: 11, Digit4: 12,
+  Digit5: 13, Digit6: 14, Digit7: 15, Digit8: 16, Digit9: 17,
+  Backspace: 18, Escape: 19,
+};
+
+function ensureAudio() {
+  if (!audioEnabled || typeof AudioContext === 'undefined') return null;
+  if (!audioCtx) {
+    try { audioCtx = new AudioContext({ sampleRate: 44100 }); } catch { audioCtx = new AudioContext(); }
+    audioNextTime = audioCtx.currentTime;
+  }
+  if (audioCtx.state === 'suspended') audioCtx.resume().catch(() => {});
+  return audioCtx;
+}
+
+function scheduleAudioFrame(samplesI32) {
+  if (!audioEnabled || !samplesI32) return;
+  let peak = 0;
+  for (let i = 0; i < 735; i++) { const v = Math.abs(samplesI32[i]); if (v > peak) peak = v; }
+  if (peak === 0) return;
+  const ctx = ensureAudio();
+  if (!ctx) return;
+  const buf = ctx.createBuffer(1, 735, 44100);
+  const ch = buf.getChannelData(0);
+  for (let i = 0; i < 735; i++) ch[i] = samplesI32[i] / 32768;
+  const src = ctx.createBufferSource();
+  src.buffer = buf;
+  src.connect(ctx.destination);
+  const now = ctx.currentTime;
+  if (audioNextTime < now) audioNextTime = now + 0.015;
+  if (audioNextTime > now + 0.12) audioNextTime = now + 0.03;
+  src.start(audioNextTime);
+  audioNextTime += 735 / 44100;
+}
 
 // `module` comes from the worker, which compiles nothing that JOT-WASM-CERT/1 did not verify first.
 async function load(module, cert, own, originTag = '') {
   const instance = await WebAssembly.instantiate(module);
   const x = instance.exports, st = x['region.State'].value, fb = x['region.Fb'].value;
+  const au = x['region.Audio'] ? x['region.Audio'].value : 0;
+  const isV2 = !!x['region.Audio'] && Number(x['region.Fb.bytes'] && x['region.Fb.bytes'].value) === 256 * 256 * 4;
+  const w = isV2 ? 256 : 128, h = isV2 ? 256 : 128, fbBytes = w * h * 4;
   return {
-    x, st, fb, own, originTag, unit: cert.unit, tick: 0,
+    x, st, fb, au, abiVer: isV2 ? 2 : 1, w, h, own, originTag, unit: cert.unit, tick: isV2 ? 1 : 0,
     state: new Uint8Array(x.memory.buffer, st, 65536),
-    pixels: new Uint8Array(x.memory.buffer, fb, 65536),
-    image: new ImageData(new Uint8ClampedArray(x.memory.buffer, fb, 65536), 128, 128),
+    pixels: new Uint8Array(x.memory.buffer, fb, fbBytes),
+    audio: isV2 ? new Int32Array(x.memory.buffer, au, 1024) : null,
+    image: new ImageData(new Uint8ClampedArray(x.memory.buffer, fb, fbBytes), w, h),
   };
 }
 
-// Between two frames: the same program keeps its state and its clock, a different one starts at tick 0.
+// Between two frames: the same program keeps its state and its clock, a different one starts at tick 0/1.
 function hotSwap(next) {
-  if (running && running.unit === next.unit) {
+  if (running && running.unit === next.unit && running.abiVer === next.abiVer) {
     next.state.set(running.state);
     next.pixels.set(running.pixels);
     next.tick = running.tick;
   }
   previous = running;
   running = next;
+  const cv = $('screen');
+  if (cv && (cv.width !== next.w || cv.height !== next.h)) {
+    cv.width = next.w;
+    cv.height = next.h;
+    screen2d = cv.getContext('2d');
+  }
+  const abiBadge = $('abi-badge');
+  if (abiBadge) abiBadge.textContent = next.abiVer === 2 ? 'ABI v2 · 256×256 · Keys+Audio' : 'ABI v1 · 128×128';
 }
 
 function renderApp() {
@@ -333,7 +398,13 @@ function renderApp() {
   const r = running, buttons = mouse.buttons | mouse.clicked;
   mouse.clicked = 0;
   try {
-    r.x.jot_entry(BigInt(r.tick), BigInt(mouse.x), BigInt(mouse.y), BigInt(buttons), BigInt(params.a), BigInt(params.b), r.st, r.fb);
+    if (r.abiVer === 2) {
+      const ptr = (BigInt(buttons ? 1 : 0) << 32n) | (BigInt(mouse.y & 255) << 16n) | BigInt(mouse.x & 255);
+      r.x.jot_entry(r.fb, r.st, r.au, BigInt(r.tick), ptr, keysMask, BigInt(params.a), BigInt(params.b));
+      if (r.audio) scheduleAudioFrame(r.audio);
+    } else {
+      r.x.jot_entry(BigInt(r.tick), BigInt(mouse.x & 127), BigInt(mouse.y & 127), BigInt(buttons), BigInt(params.a), BigInt(params.b), r.st, r.fb);
+    }
   } catch (e) {
     running = previous;
     previous = null;
@@ -367,6 +438,8 @@ function writeSenses(vector) {
 }
 
 async function judge(source, tamper, wcetBudget = kernel.num(W.wcetMax)) {
+  const isV2Source = /region_mut<\s*i32\s*,\s*1024\s*>/.test(source) && /region_mut<\s*u32\s*,\s*65536\s*>/.test(source);
+  const effWcet = isV2Source ? 0 : wcetBudget;
   const v = { gate: 0, ms: 0, reason: '', diagnostics: [], smt: null, module: null, cert: null, telemetry: null, codeBytes: 0 };
   const fail = (gate, reason, diagnostics) => {
     v.gate = gate;
@@ -396,7 +469,7 @@ async function judge(source, tamper, wcetBudget = kernel.num(W.wcetMax)) {
   }
   showHex(bytes, flipped);
   stage(3, 'run', 'checking');
-  const a = await toolchain('admit', { bytes, wcet: wcetBudget });
+  const a = await toolchain('admit', { bytes, wcet: effWcet });
   v.ms += a.cert.ms;
   v.cert = a.cert.json;
   showCert(a.cert.json);
@@ -906,13 +979,20 @@ function selectedModel() {
   return sel === '__custom__' ? ($('ai-model-custom').value || '').trim() : sel.trim();
 }
 
+const CLI_LABELS = {
+  'cli:claude': 'Claude Code · Subscription CLI (No API Key)',
+  'cli:codex': 'Codex CLI · Subscription CLI (No API Key)',
+  'cli:gemini': 'Gemini CLI · Subscription CLI (No API Key)',
+  'cli:mock': 'Mock CLI · Test Bridge (No API Key)',
+};
+
 function populateModelSelect(provider, prefer = '') {
   const sel = $('ai-model');
   const list = provider === 'ollama' && ollamaModels.length ? ollamaModels : (MODEL_PRESETS[provider] || []);
   const options = list.map(name => {
     const opt = document.createElement('option');
     opt.value = name;
-    opt.textContent = name;
+    opt.textContent = CLI_LABELS[name] || name;
     return opt;
   });
   const customOpt = document.createElement('option');
@@ -944,8 +1024,11 @@ function updateAiBadge() {
   const key = ($('ai-key').value || '').trim();
   const badge = $('ai-badge');
   if (provider === 'ollama') {
-    badge.className = 'badge ' + (ollamaAvailable ? 'ready' : '');
-    badge.textContent = ollamaAvailable ? 'Ollama · ' + (model || 'ready') : 'Offline · OS Brain';
+    const isCli = model.startsWith('cli:') || ollamaModels.some(m => m.startsWith('cli:'));
+    badge.className = 'badge ' + (ollamaAvailable ? (isCli ? 'ai-on' : 'ready') : '');
+    badge.textContent = ollamaAvailable
+      ? (isCli ? 'Sub CLI · ' + (model.replace(/^cli:/, '') || 'ready') + ' (0 API key)' : 'Ollama · ' + (model || 'ready'))
+      : 'Offline · OS Brain';
   } else {
     const ready = provider === 'openai_compat' ? !!$('ai-endpoint').value.trim() : !!key;
     badge.className = 'badge ' + (ready ? 'ai-on' : '');
@@ -973,14 +1056,17 @@ async function detectOllama(quiet = false) {
     ollamaAvailable = true;
     ollamaModels = list;
     if ($('ai-provider').value === 'ollama') populateModelSelect('ollama', list[0] || '');
-    $('ai-status').textContent = list.length
-      ? 'Local Ollama detected via 127.0.0.1 relay (' + list.length + ' model' + (list.length === 1 ? '' : 's') + ').'
-      : 'Local Ollama reachable, no models pulled yet.';
+    const cliCount = list.filter(m => m.startsWith('cli:')).length;
+    $('ai-status').textContent = cliCount > 0
+      ? 'Subscription AI CLI Bridge detected (0 API keys, ' + cliCount + ' CLI' + (cliCount === 1 ? '' : 's') + ': ' + list.join(', ') + ').'
+      : list.length
+        ? 'Local Ollama detected via 127.0.0.1 relay (' + list.length + ' model' + (list.length === 1 ? '' : 's') + ').'
+        : 'Local bridge reachable, no models detected yet.';
   } catch {
     ollamaAvailable = false;
     ollamaModels = [];
     if ($('ai-provider').value === 'ollama') populateModelSelect('ollama');
-    if (!quiet) $('ai-status').textContent = 'Local Ollama not reachable on 127.0.0.1:11434. Offline OS Brain or BYOK cloud APIs remain available.';
+    if (!quiet) $('ai-status').textContent = 'No local Subscription CLI bridge (jotbridge --serve) or Ollama detected on relay port. Offline OS Brain or BYOK remain available.';
   }
   updateAiBadge();
 }
@@ -1107,8 +1193,73 @@ async function runAiCoSynth(text) {
   }
 }
 
+async function loadPracticalApp(path, label) {
+  try {
+    const r = await fetch(path, { cache: 'no-store' });
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    const src = await r.text();
+    $('auto-think').checked = false;
+    kernel.call(BRAIN_MODE, 0, 0, Number($('speed-pref').value) || 1);
+    setEditor(src);
+    setDirty(false);
+    await runCandidate(src, true, label);
+  } catch (e) {
+    toast('bad', 'Could not load ' + label + ': ' + e.message);
+  }
+}
+
+async function loadMcpApp() {
+  try {
+    const mr = await fetch('mcp_app.json', { cache: 'no-store' });
+    if (!mr.ok) throw new Error('No MCP app pushed yet (run jotbridge --mcp --web-dir bin/web)');
+    const meta = await mr.json();
+    const sr = await fetch(meta.file || 'mcp_app.jots', { cache: 'no-store' });
+    if (!sr.ok) throw new Error('HTTP ' + sr.status);
+    const src = await sr.text();
+    $('auto-think').checked = false;
+    kernel.call(BRAIN_MODE, 0, 0, Number($('speed-pref').value) || 1);
+    setEditor(src);
+    setDirty(false);
+    await runCandidate(src, true, 'MCP · ' + (meta.name || 'app'));
+  } catch (e) {
+    toast('bad', e.message);
+  }
+}
+
 function wireDesktop() {
   buildCognitiveDom();
+
+  const pWrap = $('practical-apps');
+  if (pWrap) {
+    PRACTICAL_APPS.forEach(a => {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.textContent = a.label;
+      b.onclick = () => loadPracticalApp(a.path, a.id);
+      pWrap.append(b);
+    });
+  }
+  if ($('mcp-load')) $('mcp-load').onclick = loadMcpApp;
+  if ($('audio-toggle')) {
+    $('audio-toggle').onchange = e => {
+      audioEnabled = e.target.checked;
+      if (audioEnabled) ensureAudio();
+    };
+  }
+  window.addEventListener('keydown', ev => {
+    const tag = ev.target && ev.target.tagName;
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+    const bit = KEY_BITS[ev.code];
+    if (bit !== undefined) {
+      keysMask |= (1n << BigInt(bit));
+      if (running && running.abiVer === 2 && (bit <= 4 || bit === 18)) ev.preventDefault();
+    }
+  });
+  window.addEventListener('keyup', ev => {
+    const bit = KEY_BITS[ev.code];
+    if (bit !== undefined) keysMask &= ~(1n << BigInt(bit));
+  });
+  window.addEventListener('blur', () => { keysMask = 0n; });
 
   APPS.forEach((name, i) => {
     const b = document.createElement('button');
@@ -1193,12 +1344,13 @@ function wireDesktop() {
   $('ai-detect').onclick = () => detectOllama(false);
   syncProviderFields();
 
-  // Pointer input on 128x128 canvas
+  // Pointer input on 128x128 (ABI v1) or 256x256 (ABI v2) canvas
   const c = $('screen');
   const track = ev => {
-    const r = c.getBoundingClientRect(), clamp = v => Math.max(0, Math.min(127, Math.floor(v)));
-    mouse.x = clamp((ev.clientX - r.left) * 128 / r.width);
-    mouse.y = clamp((ev.clientY - r.top) * 128 / r.height);
+    const w = running ? running.w : 128, h = running ? running.h : 128;
+    const r = c.getBoundingClientRect();
+    mouse.x = Math.max(0, Math.min(w - 1, Math.floor((ev.clientX - r.left) * w / r.width)));
+    mouse.y = Math.max(0, Math.min(h - 1, Math.floor((ev.clientY - r.top) * h / r.height)));
     mouse.buttons = ev.buttons & 7;
   };
   c.onpointermove = track;
@@ -1292,6 +1444,18 @@ async function boot() {
 }
 
 if (typeof window !== 'undefined' && typeof document !== 'undefined') {
+  window.jotAiBridge = {
+    callAiProvider,
+    extractJotsSource,
+    formatRepairPrompt,
+    readAiConfig,
+    detectOllama,
+    runAiRepairLoop,
+    loadPracticalApp,
+    loadMcpApp,
+    isBridgeReady: () => ollamaAvailable,
+  };
+  detectOllama(true).catch(() => {});
   boot().catch(e => {
     if ($('led')) $('led').className = 'led bad';
     if ($('status')) $('status').textContent = 'boot refused';

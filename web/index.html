@@ -51,6 +51,8 @@
       </div>
       <div class="think-row">
         <label class="toggle compact"><input id="auto-think" type="checkbox" checked><i></i><span>Auto-Think</span></label>
+        <label class="toggle compact" title="Enable 44.1 kHz WebAudio PCM for ABI v2 apps"><input id="audio-toggle" type="checkbox"><i></i><span>Sound</span></label>
+        <span id="abi-badge" class="badge">ABI v1 · 128×128</span>
         <label class="speed-pick" title="WCET efficiency priority in fitness">
           <span class="dim">Speed</span>
           <select id="speed-pref">
@@ -80,6 +82,15 @@
       <h3>UCB1 learned operators</h3>
       <div id="ucb-bars" class="ucb-grid" aria-label="UCB1 operator bandit statistics"></div>
       <p id="brain-stats" class="meta-line dim">Awaiting first observation…</p>
+    </section>
+
+    <section class="panel">
+      <h2>Practical Apps (ABI v2)<span class="dim">256×256 · Keys + Audio · 9 VFS libs</span></h2>
+      <div id="practical-apps" class="apps"></div>
+      <div class="mcp-row">
+        <button id="mcp-load" type="button" class="small">Load MCP App</button>
+        <span class="dim small-note">Arrows/WASD · Space · 0-9 · Mouse · <code>jotbridge --mcp</code></span>
+      </div>
     </section>
 
     <section class="panel">
@@ -117,7 +128,7 @@
           <label>
             <span>Provider</span>
             <select id="ai-provider">
-              <option value="ollama">Local Ollama (loopback /api/ollama)</option>
+              <option value="ollama">Subscription CLI / Ollama (127.0.0.1 · No API Key)</option>
               <option value="gemini">BYOK · Google Gemini</option>
               <option value="openai">BYOK · OpenAI</option>
               <option value="anthropic">BYOK · Anthropic</option>
@@ -237,7 +248,10 @@
         <h3>UCB1 Macro Strategy Learner</h3>
         <div id="opt-macro-ucb" class="ucb-grid"></div>
         <div id="opt-escalation" class="esc-box">
-          <b>System 2 Escalation Hook (Phase 4.14 Ready)</b>
+          <div class="esc-head">
+            <b>System 2 Escalation (Subscription AI / Zero-Trust Gate)</b>
+            <button id="opt-esc-btn" type="button" class="small">Escalate to AI</button>
+          </div>
           <p id="opt-esc-state" class="dim">System 1 Nominal</p>
         </div>
       </section>

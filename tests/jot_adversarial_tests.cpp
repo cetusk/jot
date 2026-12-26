@@ -21742,7 +21742,7 @@ void bootstrap(const Run& q) {
 }
 
 constexpr const char* compilers[]{"jotfmt","jotview","jotverify","jotbuild","jothybrid","jotc_ptx","jotc_arm64","jotc_wasm"};
-constexpr const char* clients[]{"jotrun","jotmorph","jot","jotos","jottest"};
+constexpr const char* clients[]{"jotrun","jotmorph","jot","jotos","jotbridge","jottest"};
 
 void stage0(const Run& q) {
     const auto ir=s2::load(root/"tools/jottest.jots");
@@ -21769,7 +21769,7 @@ void tools(const Run& q) {
             const auto path=q.tool(name,fmt);
             Args args{file,"-o",path.string(),"--format",fmt,"--diag"};
             if (name=="jotos") args.push_back("--net-loopback-only");
-            if (name=="jotmorph" || name=="jottest" || name=="jotos")
+            if (name=="jotmorph" || name=="jottest" || name=="jotos" || name=="jotbridge")
                 args.insert(args.end(),{"--max-io-ops","0","--max-io-mb","0"});
             q.run(q.tool("jotbuild"),args);
             const auto image=file25(path);
@@ -21891,9 +21891,9 @@ void script(const Run& q,phase410c::Child& child) {
            (log.contains("jotc2: VERIFIED") || log.contains("jotc2.exe: VERIFIED") ||
             log.contains("REJECTED tier1.unsupported (no other finding")),"pure bootstrap milestones");
     q.test(fs::is_empty(tmp),"bootstrap removed its working directory");
-    static_assert(1+std::size(compilers)+std::size(clients)==14);
-    q.test(fs::is_directory(out) && std::distance(fs::directory_iterator(out),fs::directory_iterator{})==14,
-           "exactly fourteen exported files");
+    static_assert(1+std::size(compilers)+std::size(clients)==15);
+    q.test(fs::is_directory(out) && std::distance(fs::directory_iterator(out),fs::directory_iterator{})==15,
+           "exactly fifteen exported files");
     const auto compare=[&](const std::string& name) {
         const auto file=out/native(name);
         const auto own=q.tool(name=="jotc" ? "jotc2" : name);
@@ -22429,10 +22429,10 @@ void build(const Run& q,const fs::path& compiler,const fs::path& web) {
 #else
     const auto log=q.run("/bin/bash",{"scripts/build_os_web.sh","--tools-dir",q.dir.string(),"--out-dir",web.string()});
 #endif
-    q.test(log.contains("[web] OK: 4 modules") && log.contains("6 library modules"),"build_os_web "+log);
+    q.test(log.contains("[web] OK: 4 modules") && log.contains("9 library modules"),"build_os_web "+log);
     const auto manifest=file25(web/"lib/manifest.json");
     q.test(ProjectionJson{manifest}.valid() && field(manifest,"schema")==R"("jot.stdlib.vfs/1")","stdlib manifest schema");
-    for (const std::string mod:{"bytes","crypto","ecs","math","prng","sort"}) {
+    for (const std::string mod:{"audio","bytes","crypto","ecs","gfx2d","math","prng","sort","ui"}) {
         const auto rel="lib/"+mod+".jots";
         const auto shipped=file25(web/rel), src=file25(root/rel);
         q.test(shipped==src && manifest.contains(digest(shipped)),"stdlib VFS "+rel);
@@ -22538,7 +22538,7 @@ function loadWorker(tamperPath = '') {
 async function testVfs(w) {
     const booted = await w.boot('http://local/');
     assert.equal(booted.trust.length, 4);
-    assert.equal(booted.stdlib.length, 6);
+    assert.equal(booted.stdlib.length, 9);
     const badW = loadWorker('lib/math.jots');
     await assert.rejects(() => badW.loadStdlib('http://local/'), /SHA-256/);
     const mathApp = [
@@ -23099,6 +23099,293 @@ void review_phase_4_13(const fs::path& dir,const phase445::Review& expect) {
     phase413::node_closed_loop(q,web);
 }
 
+namespace phase414 {
+using phase410c::Args;
+using phase410d::Run;
+using phase410d::digest;
+using phase410d::root;
+using phase49a::field;
+using s1::put;
+
+void build_and_verify(const Run& q,const fs::path& jotc2,const fs::path& web) {
+    fs::copy_file(jotc2,q.tool("jotc",s3::native),fs::copy_options::overwrite_existing);
+    for (const std::string name:{"jotverify","jotbuild","jothybrid","jotc_wasm"}) {
+        const auto path=q.tool(name,s3::native);
+        const auto out=q.run(jotc2,{"tools/"+name+".jots",path.string(),s3::native});
+        check(out.starts_with("BUILT ") && fs::file_size(path)>0,"4.14 build "+name+" "+out);
+    }
+    const auto jotos=q.tool("jotos",s3::native);
+    const auto jout=q.run(q.tool("jotbuild"),{"tools/jotos.jots","--format",s3::native,"-o",jotos.string(),
+                                              "--net-loopback-only","--max-io-ops","0","--max-io-mb","0"});
+    check(jout.starts_with("BUILT ") && fs::file_size(jotos)>0,"4.14 build jotos "+jout);
+
+    const auto vbr=q.run(q.tool("jotverify"),{"tools/jotbridge.jots","--json"});
+    q.test(ProjectionJson{vbr}.valid() && field(vbr,"verdict")==R"("VERIFIED")","jotverify tools/jotbridge.jots");
+    for (const std::string fmt:{"pe-exe","elf-exe"}) {
+        const auto br=q.tool("jotbridge",fmt);
+        const auto bo=q.run(q.tool("jotbuild"),{"tools/jotbridge.jots","--format",fmt,"-o",br.string(),
+                                                "--diag","--max-io-ops","0","--max-io-mb","0"});
+        q.test(bo.starts_with("BUILT ") && fs::file_size(br)>0,"jotbuild jotbridge "+fmt);
+        std::printf("[4.14] jotbridge %s SHA-256 %s\n",fmt.c_str(),digest(file25(br)).c_str());
+    }
+    const auto hy=q.run(q.tool("jothybrid"),{"tools/jotbridge.jots","--binary",q.tool("jotbridge",s3::native).string(),"--no-cache"});
+    q.test(hy.starts_with("VERIFIED jotbridge"),"jothybrid jotbridge "+hy);
+
+    for (const std::string app:{"app_os_breakout","app_os_synth","app_os_calc"}) {
+        const auto ir=s2::load(root/"examples"/(app+".jots"));
+        q.test(verify_ir(ir).ok,"Stage 0 IR "+app);
+    }
+#ifdef _WIN32
+    const auto log=q.run(phase410d::powershell(),{"-NoProfile","-ExecutionPolicy","Bypass","-File",
+                            "scripts/build_os_web.ps1","-ToolsDir",q.dir.string(),"-OutDir",web.string()});
+#else
+    const auto log=q.run("/bin/bash",{"scripts/build_os_web.sh","--tools-dir",q.dir.string(),"--out-dir",web.string()});
+#endif
+    q.test(log.contains("[web] OK: 4 modules") && log.contains("9 library modules"),"build_os_web 9 libs "+log);
+    for (const std::string app:{"app_os_breakout","app_os_synth","app_os_calc"}) {
+        q.test(fs::is_regular_file(web/"apps"/(app+".jots")),"bundled "+app+".jots");
+    }
+}
+
+void node_suite(const Run& q,const fs::path& web) {
+#ifdef _WIN32
+    wchar_t npath[32768]{};
+    const auto n=SearchPathW(nullptr,L"node.exe",nullptr,DWORD(std::size(npath)),npath,nullptr);
+    check(n<std::size(npath),"4.14 Node executable path");
+    const fs::path exe(npath);
+#else
+    fs::path exe;
+    const auto* env=std::getenv("PATH");
+    std::istringstream paths(env ? env : "");
+    for (std::string item;std::getline(paths,item,':');) {
+        const auto candidate=fs::path(item)/"node";
+        if (fs::is_regular_file(candidate) && !access(candidate.c_str(),X_OK)) {
+            exe=fs::absolute(candidate);
+            break;
+        }
+    }
+#endif
+    if (exe.empty()) {
+        std::puts("[4.14] SKIP Node tests: node unavailable");
+        return;
+    }
+    const auto script=q.dir/"test_414.js";
+    const std::string body=R"node(
+const assert = require('assert');
+const fs = require('fs');
+const path = require('path');
+const os = require('os');
+const vm = require('vm');
+const crypto = require('crypto');
+const { spawn } = require('child_process');
+
+const [webDir, toolsDir, jotosExe, bridgeExe] = process.argv.slice(2);
+const readWeb = rel => fs.readFileSync(path.join(webDir, rel));
+
+function loadWorker() {
+    const base = 'http://127.0.0.1:8780/';
+    const ctx = {
+        WebAssembly, TextEncoder, TextDecoder, URL, BigInt, BigUint64Array, Uint8Array, Uint32Array, Int32Array, Float64Array, DataView, Map, Set, Math,
+        crypto: { subtle: crypto.webcrypto.subtle },
+        performance,
+        self: { postMessage() {} },
+        fetch: async url => {
+            const rel = new URL(url, base).pathname.replace(/^\/+/, '');
+            const bytes = readWeb(rel);
+            const ct = rel.endsWith('.wasm') ? 'application/wasm' : rel.endsWith('.json') ? 'application/json' : 'text/plain';
+            return new Response(bytes, { status: 200, headers: { 'content-type': ct } });
+        },
+    };
+    vm.runInNewContext(readWeb('worker.js').toString() + '\nObject.assign(self,{boot,build,admitApp,admitOpt});', ctx);
+    return ctx.self;
+}
+
+async function waitPort(proc, re) {
+    return new Promise((resolve, reject) => {
+        let buf = '';
+        const t = setTimeout(() => reject(new Error('banner timeout: ' + buf)), 15000);
+        proc.stdout.on('data', d => {
+            buf += d.toString('utf8');
+            const m = re.exec(buf);
+            if (m) { clearTimeout(t); resolve(Number(m[1])); }
+        });
+        proc.on('exit', c => { clearTimeout(t); reject(new Error('exited early: ' + c + ' ' + buf)); });
+    });
+}
+
+async function main() {
+    const w = loadWorker();
+    const booted = await w.boot('http://127.0.0.1:8780/');
+    assert.equal(booted.stdlib.length, 9, 'expected 9 stdlib VFS modules');
+
+    // 1. ABI v2 showcase apps (256x256 + Keyboard + Audio)
+    for (const app of ['app_os_breakout', 'app_os_synth', 'app_os_calc']) {
+        const src = fs.readFileSync(path.join(webDir, 'apps', app + '.jots'), 'utf8');
+        const b = w.build(src);
+        assert(b.verify.ok, app + ' verify: ' + b.verify.reason);
+        assert(b.compile.ok && b.wasm, app + ' compile: ' + b.compile.reason);
+        const a = w.admitApp(b.wasm, 0);
+        assert(a.cert.ok && a.abi.ok && a.telemetry, app + ' admit: ' + (a.cert.reason || a.abi?.reason));
+        assert.equal(a.telemetry.abi_ver, 2, app + ' abi_ver');
+        assert.equal(a.telemetry.width, 256, app + ' width');
+        assert(a.telemetry.coverage > 20, app + ' coverage ' + a.telemetry.coverage);
+        if (app === 'app_os_synth') assert(a.telemetry.audio_peak > 1000, 'synth audio peak ' + a.telemetry.audio_peak);
+    }
+    console.log('PASS abi_v2_apps');
+
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'jot_414_t_'));
+    const roundFile = path.join(tmp, 'round.txt');
+    const mockJs = path.join(tmp, 'mock_cli.js');
+    fs.writeFileSync(mockJs, `
+const fs = require('fs');
+let inp = '';
+process.stdin.on('data', d => inp += d);
+process.stdin.on('end', () => {
+    if (inp.includes('PING_BRIDGE_ONLY')) {
+        process.stdout.write('PONG_SUBSCRIPTION_CLI');
+        return;
+    }
+    const rf = ${JSON.stringify(roundFile)};
+    const n = fs.existsSync(rf) ? Number(fs.readFileSync(rf, 'utf8')) + 1 : 1;
+    fs.writeFileSync(rf, String(n));
+    const m = inp.match(/\\x60\\x60\\x60jots\\r?\\n([\\s\\S]*?)\\x60\\x60\\x60/);
+    const base = m ? m[1] : '';
+    if (n === 1) {
+        process.stdout.write('\\x60\\x60\\x60jots\\n' + base.replace(/wave\\.return\\(%[^)]+\\)/, 'wave.return(999)') + '\\n\\x60\\x60\\x60');
+    } else {
+        process.stdout.write('\\x60\\x60\\x60jots\\n' + base + '\\n\\x60\\x60\\x60');
+    }
+});
+`);
+
+    // 2. jotbridge --serve + jotos --ollama-port relay (0 API keys)
+    const bridge = spawn(bridgeExe, ['--serve', '--port', '0', '--allow-cli', 'mock', '--mock-exe', process.execPath, '--mock-arg', mockJs], { stdio: ['ignore', 'pipe', 'pipe'] });
+    const bPort = await waitPort(bridge, /JOT BRIDGE LISTENING http:\/\/127\.0\.0\.1:(\d+)\//);
+    const jotos = spawn(jotosExe, ['--demo', '--port', '0', '--web-dir', webDir, '--ollama-port', String(bPort)], { stdio: ['ignore', 'pipe', 'pipe'] });
+    const oPort = await waitPort(jotos, /JOT OS DEMO LISTENING http:\/\/127\.0\.0\.1:(\d+)\//);
+    const origin = 'http://127.0.0.1:' + oPort;
+    try {
+        const badOrig = await fetch('http://127.0.0.1:' + bPort + '/api/tags', { headers: { Origin: 'http://evil.example' } });
+        assert.equal(badOrig.status, 403, 'bridge must reject non-loopback Origin');
+        const tags = await (await fetch(origin + '/api/ollama/tags', { headers: { Origin: origin } })).json();
+        assert(tags.models.some(m => m.name === 'cli:mock'), 'cli:mock missing from tags');
+        const ping = await (await fetch(origin + '/api/ollama/chat', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Origin: origin },
+            body: JSON.stringify({ model: 'cli:mock', messages: [{ role: 'user', content: 'PING_BRIDGE_ONLY' }] }),
+        })).json();
+        assert.equal(ping.message.content, 'PONG_SUBSCRIPTION_CLI');
+        console.log('PASS bridge_serve_relay');
+
+        // 3. System 2 Escalation end-to-end repair through jotos -> jotbridge -> mock CLI -> 5-stage Zero-Trust Gate
+        const optInst = await WebAssembly.instantiate(booted.opt);
+        const ox = optInst.exports;
+        const optAt = ox['region.Opt'].value, memAt = ox['region.Mem'].value;
+        ox.jot_os_opt(1n, 4132026n, 500n, 200000n, optAt, memAt);
+        const slen = Number(ox.jot_os_opt(3n, 0n, 1n, 0n, optAt, memAt));
+        const baseSrc = new TextDecoder().decode(new Uint8Array(ox.memory.buffer, memAt, slen));
+        const hostExports = vm.runInNewContext(
+            readWeb('host.js').toString() + '\n({ callAiProvider, extractJotsSource, formatRepairPrompt })',
+            { TextEncoder, TextDecoder, fetch, URL, performance });
+        const messages = [
+            { role: 'system', content: 'System 2 micro-kernel optimizer' },
+            { role: 'user', content: 'Optimize sched_step:\n```jots\n' + baseSrc + '\n```' },
+        ];
+        const steps = [];
+        for (let round = 1; round <= 3; round++) {
+            const raw = await hostExports.callAiProvider(
+                { provider: 'ollama', model: 'cli:mock', endpoint: origin + '/api/ollama/chat' },
+                messages,
+                (u, i) => fetch(u, { ...i, headers: { ...(i && i.headers), Origin: origin } })
+            );
+            const src = hostExports.extractJotsSource(raw);
+            const b = w.build(src);
+            let gate = 0, reason = '', diags = [];
+            if (!b.verify.ok) { gate = 1; reason = b.verify.reason; diags = b.verify.diagnostics; }
+            else if (!b.compile.ok) { gate = 2; reason = b.compile.reason; diags = b.compile.diagnostics; }
+            else {
+                const a = w.admitOpt(b.wasm, 0, 20000, 0);
+                if (!a.cert.ok) { gate = 3; reason = a.cert.reason; diags = a.cert.diagnostics; }
+                else if (!a.oracle.ok) { gate = 4; reason = a.oracle.reason; diags = [{ code: 'oracle.mismatch', line: 0, message: reason, counterexample: '' }]; }
+            }
+            steps.push({ round, gate });
+            if (gate === 0) break;
+            messages.push({ role: 'assistant', content: '```jots\n' + src.trim() + '\n```' });
+            messages.push({ role: 'user', content: hostExports.formatRepairPrompt(src, { gate, reason, diagnostics: diags }) });
+        }
+        assert.equal(steps.length, 2, 'expected 2 System 2 rounds: ' + JSON.stringify(steps));
+        assert.equal(steps[0].gate, 4, 'round 1 must be caught by Gate 4 Oracle');
+        assert.equal(steps[1].gate, 0, 'round 2 must pass all 5 gates');
+        console.log('PASS system2_repair');
+
+        await fetch(origin + '/api/shutdown', { method: 'POST', headers: { Origin: origin } });
+        await fetch('http://127.0.0.1:' + bPort + '/api/shutdown', { method: 'POST' });
+    } finally {
+        try { jotos.kill(); } catch {}
+        try { bridge.kill(); } catch {}
+    }
+
+    // 4. Zero-Trust MCP server (jotbridge --mcp)
+    const mcpWeb = path.join(tmp, 'mcp_web');
+    fs.cpSync(path.join(webDir, 'lib'), path.join(mcpWeb, 'lib'), { recursive: true });
+    const mcp = spawn(bridgeExe, ['--mcp', '--tools-dir', toolsDir, '--web-dir', mcpWeb], { stdio: ['pipe', 'pipe', 'pipe'] });
+    const lines = [];
+    let mbuf = '';
+    mcp.stdout.on('data', d => {
+        mbuf += d.toString('utf8');
+        let i; while ((i = mbuf.indexOf('\n')) >= 0) { lines.push(mbuf.slice(0, i)); mbuf = mbuf.slice(i + 1); }
+    });
+    const calcSrc = fs.readFileSync(path.join(webDir, 'apps', 'app_os_calc.jots'), 'utf8');
+    const badSrc = '@unit bad\n@cap.grant(stdio)\n@axiom spec(x:u64)->u64 {\n  req proof.zero_alloc()\n}\n';
+    mcp.stdin.end([
+        JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} }),
+        JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }),
+        JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} }),
+        JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'jot_app_abi', arguments: {} } }),
+        JSON.stringify({ jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'jot_verify', arguments: { source: calcSrc } } }),
+        JSON.stringify({ jsonrpc: '2.0', id: 5, method: 'tools/call', params: { name: 'jot_verify', arguments: { source: badSrc } } }),
+        JSON.stringify({ jsonrpc: '2.0', id: 6, method: 'tools/call', params: { name: 'jot_push_app', arguments: { name: 'calc_mcp', source: calcSrc } } }),
+    ].join('\n') + '\n');
+    const mrc = await new Promise(r => mcp.on('exit', r));
+    assert.equal(mrc, 0);
+    assert.equal(lines.length, 6);
+    const parsed = lines.map(l => JSON.parse(l));
+    assert.equal(parsed[0].result.serverInfo.name, 'jot-os-mcp');
+    assert.equal(parsed[1].result.tools.length, 4);
+    assert(parsed[2].result.content[0].text.includes('ABI v2'));
+    assert.equal(parsed[3].result.isError, false);
+    assert.equal(parsed[4].result.isError, true);
+    assert.equal(parsed[5].result.isError, false);
+    assert.equal(fs.readFileSync(path.join(mcpWeb, 'mcp_app.jots'), 'utf8'), calcSrc);
+    const meta = JSON.parse(fs.readFileSync(path.join(mcpWeb, 'mcp_app.json'), 'utf8'));
+    assert.equal(meta.schema, 'jot.mcp.app/1');
+    assert.equal(meta.verified, true);
+    console.log('PASS mcp_server');
+
+    fs.rmSync(tmp, { recursive: true, force: true });
+}
+main().catch(e => { console.error(e); process.exitCode = 1; });
+)node";
+    put(script,body);
+    const auto log=q.run(exe,{script.string(),web.string(),q.dir.string(),q.tool("jotos",s3::native).string(),q.tool("jotbridge",s3::native).string()});
+    std::printf("[4.14] Node %s\n%s",exe.string().c_str(),log.c_str());
+    std::istringstream lines(log);
+    for (const std::string label:{"abi_v2_apps","bridge_serve_relay","system2_repair","mcp_server"}) {
+        std::string line;
+        q.test(std::getline(lines,line) && line=="PASS "+label,"Node "+label);
+    }
+}
+} // namespace phase414
+
+void review_phase_4_14(const fs::path& dir,const phase445::Review& expect) {
+    const phase414::Run q{fs::absolute(dir/"qa414"),expect,"4.14 "};
+    check(fs::create_directory(q.dir),"4.14 private tool directory");
+    const phase44::Environment tools("JOT_TOOLS_DIR",q.dir.string().c_str());
+    const auto web=q.dir/"web";
+    phase414::build_and_verify(q,fs::absolute(dir/s3::compiler),web);
+    phase414::node_suite(q,web);
+}
+
 bool review_checks(const Example& dot, const Example& filter, std::span<const Example> lowerings, const WaveSuite& w,
                    const GemmFixture& gemm, const SiliconPhysicsProfile& profile, const AotFixture& nt, const Phase21& phase21,
                    const Phase22& phase22, const StdlibKernels& phase23, const Phase24& phase24, const s1::Examples& standalone,
@@ -23355,8 +23642,9 @@ bool review_checks(const Example& dot, const Example& filter, std::span<const Ex
     const unsigned before_412 = checks, failed_before_412 = failures;
     review_phase_4_12(bootstrap_dir,expect);
     review_phase_4_13(bootstrap_dir,expect);
+    review_phase_4_14(bootstrap_dir,expect);
     const unsigned failed_412 = failures - failed_before_412;
-    std::printf("[review] Phase 4.12: %u passed, %u failed\n", checks - before_412 - failed_412, failed_412);
+    std::printf("[review] Phase 4.12-4.14: %u passed, %u failed\n", checks - before_412 - failed_412, failed_412);
     std::printf("[review] total: %u passed, %u failed\n", checks - failures, failures);
     return failures == 0;
 }
@@ -23422,10 +23710,10 @@ int main(int argc, char** argv) {
     if (argc == 3 && std::string_view(argv[1]) == "--suite") {
         const std::string_view n(argv[2]);
         const auto [end, ec] = std::from_chars(n.data(), n.data() + n.size(), selected);
-        if (ec != std::errc{} || end != n.data() + n.size() || selected > 61) selected = 0;
+        if (ec != std::errc{} || end != n.data() + n.size() || selected > 62) selected = 0;
     }
     if (argc != 1 && !review && !selected) {
-        std::fputs("usage: jot_tests [--review | --suite N (1..61)]\n", stderr);
+        std::fputs("usage: jot_tests [--review | --suite N (1..62)]\n", stderr);
         return 2;
     }
     const MxcsrGuard restore;
@@ -23449,7 +23737,7 @@ int main(int argc, char** argv) {
         const Example& filter = filters[0];
         const TempCache bootstrap;
         // Suite 58 must start without a prebuilt compiler.
-        if ((selected >= 35 && selected < 52 && selected != 42) || (selected >= 54 && selected <= 57) || selected==59 || selected==60 || selected==61)
+        if ((selected >= 35 && selected < 52 && selected != 42) || (selected >= 54 && selected <= 57) || selected==59 || selected==60 || selected==61 || selected==62)
             prepare_selected(bootstrap.path, selected);
         const auto dot_unit = fixture([&] { return test_unit(dot); });
         const auto filter_units = fixture([&] {
@@ -23471,7 +23759,7 @@ int main(int argc, char** argv) {
         const auto suite = [&](unsigned n, const char* name, auto test) {
             if (selected && selected != n) return;
             test();
-            std::printf("[%u/61] PASS  %s\n", n, name);
+            std::printf("[%u/62] PASS  %s\n", n, name);
         };
         suite(1, "IR codec, Merkle roots, SHA-256 and 4096 guarded decoder inputs", [&] {
             test_codec(dot);
@@ -23763,6 +24051,19 @@ int main(int argc, char** argv) {
             });
             std::printf("[4.13] %u passed, %u failed\n",checks-failures,failures);
             check(!failures,"Phase 4.13 hierarchical self-optimizing OS audit");
+        });
+        suite(62, "Phase 4.14 Subscription AI bridge/MCP, ABI v2 practical apps and System 2 repair", [&] {
+            if (review) return; // review_checks counts each assertion separately.
+            unsigned failures=0, checks=0;
+            review_phase_4_14(bootstrap.path,[&](bool ok,const char* label) {
+                ++checks;
+                if (!ok) {
+                    ++failures;
+                    std::printf("[4.14] FAIL  %s\n",label);
+                }
+            });
+            std::printf("[4.14] %u passed, %u failed\n",checks-failures,failures);
+            check(!failures,"Phase 4.14 Subscription AI and ABI v2 audit");
         });
         if (review && !review_checks(dot, filter, filters, wave(), gemm(), profile(), nt(), p(), q(), lib(), caps(), standalone(), table(), bench(), bootstrap.path)) return 1;
         return 0;

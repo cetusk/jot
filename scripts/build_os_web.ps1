@@ -55,16 +55,23 @@ try {
     }
     $Lib = Join-Path $Tmp 'lib'
     New-Item -ItemType Directory -Force $Lib | Out-Null
-    $rows = foreach ($m in 'bytes', 'crypto', 'ecs', 'math', 'prng', 'sort') {  # sorted by path
+    $rows = foreach ($m in 'audio', 'bytes', 'crypto', 'ecs', 'gfx2d', 'math', 'prng', 'sort', 'ui') {  # sorted by path
         $file = Join-Path $Lib "$m.jots"
         [IO.File]::Copy((Join-Path $Root "lib\$m.jots"), $file, $true)
         '{"path":"lib/' + $m + '.jots","bytes":' + (Get-Item -LiteralPath $file).Length + ',"sha256":"' + (Get-FileHash -Algorithm SHA256 -LiteralPath $file).Hash.ToLowerInvariant() + '"}'
     }
     [IO.File]::WriteAllText((Join-Path $Lib 'manifest.json'), '{"schema":"jot.stdlib.vfs/1","files":[' + ($rows -join ',') + "]}`n")  # UTF-8 without BOM
     Write-Host "[web]   lib/manifest.json $($rows.Count) library modules $((Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $Lib 'manifest.json')).Hash.ToLowerInvariant())"
+    $Apps = Join-Path $Tmp 'apps'
+    New-Item -ItemType Directory -Force $Apps | Out-Null
+    foreach ($a in 'app_os_breakout', 'app_os_synth', 'app_os_calc') {
+        [IO.File]::Copy((Join-Path $Root "examples\$a.jots"), (Join-Path $Apps "$a.jots"), $true)
+    }
     New-Item -ItemType Directory -Force (Join-Path $OutDir 'lib') | Out-Null
+    New-Item -ItemType Directory -Force (Join-Path $OutDir 'apps') | Out-Null
     Copy-Item -Force (Join-Path $Tmp '*.wasm') $OutDir
     Copy-Item -Force (Join-Path $Lib '*') (Join-Path $OutDir 'lib')
+    Copy-Item -Force (Join-Path $Apps '*') (Join-Path $OutDir 'apps')
     Copy-Item -Force (Join-Path $Root 'web\*') $OutDir
     Write-Host "[web] OK: 4 modules and $(@(Get-ChildItem (Join-Path $Root 'web') -File).Count) static files, $($rows.Count) library modules -> $OutDir"
 } finally {

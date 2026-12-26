@@ -1,0 +1,295 @@
+@import "lib/gfx2d.jots"
+@import "lib/audio.jots"
+@import "lib/ui.jots"
+@module app_os_calc_mod
+@unit app_os_calc
+@cap.grant(none)
+
+@const bytes CALC_LABELS = utf8("789/456*123-C0=+")
+
+@fn ca_apply(acc:u64, cur:u64, op:u64) -> u64 {
+  proof.stack_bound(128)
+  %is1:bool = cmp.eq(op, 1)
+  %is2:bool = cmp.eq(op, 2)
+  %is3:bool = cmp.eq(op, 3)
+  %is4:bool = cmp.eq(op, 4)
+  %r_add:u64 = iadd(acc, cur)
+  %ge:bool = cmp.ge(acc, cur)
+  %r_sub0:u64 = isub(acc, cur)
+  %r_sub:u64 = select.scalar(%ge, %r_sub0, 0)
+  %r_mul:u64 = imul(acc, cur)
+  %nz:bool = cmp.gt(cur, 0)
+  %div:u64 = select.scalar(%nz, cur, 1)
+  %r_div0:u64 = udiv.checked(acc, %div, 0)
+  %r_div:u64 = select.scalar(%nz, %r_div0, 0)
+  %a1:u64 = select.scalar(%is1, %r_add, cur)
+  %a2:u64 = select.scalar(%is2, %r_sub, %a1)
+  %a3:u64 = select.scalar(%is3, %r_mul, %a2)
+  %a4:u64 = select.scalar(%is4, %r_div, %a3)
+  wave.return(%a4)
+}
+
+@fn ca_press(State:region_mut<u64,8192>, ch:u64) -> void {
+  proof.stack_bound(256)
+  %acc:u64 = load.scalar<u64>(State, 1)
+  %cur:u64 = load.scalar<u64>(State, 2)
+  %op:u64 = load.scalar<u64>(State, 3)
+  %is_d1:bool = cmp.ge(ch, 48)
+  %is_d2:bool = cmp.le(ch, 57)
+  %is_dig:bool = bit.and(%is_d1, %is_d2)
+  wave.if (%is_dig) {
+    %d:u64 = isub(ch, 48)
+    %lim:bool = cmp.lt(%cur, 100000000)
+    %m10:u64 = imul(%cur, 10)
+    %nc:u64 = iadd(%m10, %d)
+    %cur1:u64 = select.scalar(%lim, %nc, %cur)
+    store.scalar(State, 2, %cur1)
+    store.scalar(State, 6, 4)
+    store.scalar(State, 7, 72)
+  }
+  wave.else {
+    %is_c:bool = cmp.eq(ch, 67)
+    wave.if (%is_c) {
+      store.scalar(State, 1, 0)
+      store.scalar(State, 2, 0)
+      store.scalar(State, 3, 0)
+      store.scalar(State, 6, 6)
+      store.scalar(State, 7, 55)
+    }
+    wave.else {
+      %is_eq:bool = cmp.eq(ch, 61)
+      wave.if (%is_eq) {
+        %res:u64 = call.direct(ca_apply, %acc, %cur, %op)
+        store.scalar(State, 1, %res)
+        store.scalar(State, 2, %res)
+        store.scalar(State, 3, 0)
+        store.scalar(State, 6, 6)
+        store.scalar(State, 7, 76)
+      }
+      wave.else {
+        %is_pl:bool = cmp.eq(ch, 43)
+        %is_mi:bool = cmp.eq(ch, 45)
+        %is_mu:bool = cmp.eq(ch, 42)
+        %is_dv:bool = cmp.eq(ch, 47)
+        %op1:u64 = select.scalar(%is_pl, 1, 0)
+        %op2:u64 = select.scalar(%is_mi, 2, %op1)
+        %op3:u64 = select.scalar(%is_mu, 3, %op2)
+        %op4:u64 = select.scalar(%is_dv, 4, %op3)
+        %has_op:bool = cmp.ne(%op4, 0)
+        wave.if (%has_op) {
+          %res2:u64 = call.direct(ca_apply, %acc, %cur, %op)
+          store.scalar(State, 1, %res2)
+          store.scalar(State, 2, 0)
+          store.scalar(State, 3, %op4)
+          store.scalar(State, 6, 4)
+          store.scalar(State, 7, 67)
+        }
+      }
+    }
+  }
+  wave.return_void
+}
+
+@fn ca_keypad(Fb:region_mut<u32,65536>, State:region_mut<u64,8192>, Ptr:u64, click_edge:u64) -> void {
+  proof.stack_bound(1536)
+  %b_bg:u32 = call.direct(gfx_rgb, 32, 44, 66)
+  %b_op:u32 = call.direct(gfx_rgb, 56, 74, 114)
+  %b_hi:u32 = call.direct(gfx_rgb, 78, 198, 236)
+  %b_bd:u32 = call.direct(gfx_rgb, 92, 122, 158)
+  %txt:u32 = call.direct(gfx_rgb, 242, 248, 255)
+  %ll:u64 = const.len(CALC_LABELS)
+  %ce:bool = cmp.ne(click_edge, 0)
+  %zg:u64 = const.u64(0)
+  wave.while iter(%bi = %zg) -> (%biE) {
+    proof.terminates(max_steps = 16)
+    %gb:bool = cmp.lt(%bi, 16)
+    wave.cond(%gb)
+    %row:u64 = bit.shr(%bi, 2)
+    %col:u64 = bit.and(%bi, 3)
+    %bx0:u64 = imul(%col, 59)
+    %bx:u64 = iadd(12, %bx0)
+    %by0:u64 = imul(%row, 46)
+    %by:u64 = iadd(70, %by0)
+    %is_opcol:bool = cmp.eq(%col, 3)
+    %fill0:u32 = select.scalar(%is_opcol, %b_op, %b_bg)
+    %wh:u64 = call.direct(ui_pack4, 256, 256, 0, 0)
+    %rc:u64 = call.direct(ui_pack4, %bx, %by, 54, 40)
+    %down_b:u64 = call.direct(ui_button, Fb, 65536, %wh, %rc, Ptr, %fill0, %b_hi, %b_bd)
+    proof.bounds(%bi < %ll)
+    %ch8:u8 = const.load<u8>(CALC_LABELS, %bi)
+    %ch:u64 = cast.zext<u64>(%ch8)
+    %gx:u64 = iadd(%bx, 22)
+    %gy:u64 = iadd(%by, 13)
+    call.direct(gfx_glyph, Fb, 65536, 256, 256, %gx, %gy, %ch, %txt, 2)
+    %db:bool = cmp.ne(%down_b, 0)
+    %trig:bool = bit.and(%db, %ce)
+    wave.if (%trig) {
+      call.direct(ca_press, State, %ch)
+    }
+    %bi1:u64 = iadd(%bi, 1)
+    wave.yield(%bi1)
+  }
+  wave.return_void
+}
+
+@fn ca_audio(State:region_mut<u64,8192>, Audio:region_mut<i32,1024>) -> void {
+  proof.stack_bound(512)
+  %sfx:u64 = load.scalar<u64>(State, 6)
+  %note:u64 = load.scalar<u64>(State, 7)
+  %ph0:u64 = load.scalar<u64>(State, 8)
+  %inc:u64 = call.direct(aud_note_inc, %note)
+  %has_s:bool = cmp.gt(%sfx, 0)
+  %gain:u64 = select.scalar(%has_s, 14000, 0)
+  %za:u64 = const.u64(0)
+  wave.while iter(%ai = %za, %ph = %ph0) -> (%aiE, %phE) {
+    proof.terminates(max_steps = 735)
+    %ga:bool = cmp.lt(%ai, 735)
+    wave.cond(%ga)
+    %osc:i64 = call.direct(aud_osc_tri, %ph)
+    %smp:i64 = call.direct(aud_scale, %osc, %gain)
+    call.direct(aud_write_sample, Audio, %ai, %smp)
+    %ph1:u64 = iadd(%ph, %inc)
+    %ph2:u64 = bit.and(%ph1, 65535)
+    %ai1:u64 = iadd(%ai, 1)
+    wave.yield(%ai1, %ph2)
+  }
+  store.scalar(State, 8, %phE)
+  wave.if (%has_s) {
+    %sfx1:u64 = isub(%sfx, 1)
+    store.scalar(State, 6, %sfx1)
+  }
+  wave.return_void
+}
+
+@fn ca_step(Fb:region_mut<u32,65536>, State:region_mut<u64,8192>, Audio:region_mut<i32,1024>, Tick:u64, Ptr:u64, Keys:u64, ParamA:u64, ParamB:u64) -> u64 {
+  proof.stack_bound(2048)
+  %magic:u64 = load.scalar<u64>(State, 0)
+  %need:bool = cmp.ne(%magic, 41403)
+  wave.if (%need) {
+    store.scalar(State, 0, 41403)
+    store.scalar(State, 1, 0)
+    store.scalar(State, 2, 0)
+    store.scalar(State, 3, 0)
+    store.scalar(State, 4, 0)
+    store.scalar(State, 5, 0)
+    store.scalar(State, 6, 0)
+    store.scalar(State, 7, 72)
+    store.scalar(State, 8, 0)
+  }
+
+  %pd:u64 = call.direct(ui_ptr_down, Ptr)
+  %prev_d:u64 = load.scalar<u64>(State, 4)
+  %prev_k:u64 = load.scalar<u64>(State, 5)
+  %was_up:bool = cmp.eq(%prev_d, 0)
+  %is_dn:bool = cmp.ne(%pd, 0)
+  %ce_b:bool = bit.and(%was_up, %is_dn)
+  %ce_u:u64 = select.scalar(%ce_b, 1, 0)
+  store.scalar(State, 4, %pd)
+  store.scalar(State, 5, Keys)
+
+  %zd:u64 = const.u64(0)
+  wave.while iter(%di = %zd) -> (%diE) {
+    proof.terminates(max_steps = 10)
+    %gd:bool = cmp.lt(%di, 10)
+    wave.cond(%gd)
+    %kbit:u64 = iadd(8, %di)
+    %ed:u64 = call.direct(ui_key_edge, Keys, %prev_k, %kbit)
+    %hit:bool = cmp.ne(%ed, 0)
+    wave.if (%hit) {
+      %dch:u64 = iadd(48, %di)
+      call.direct(ca_press, State, %dch)
+    }
+    %di1:u64 = iadd(%di, 1)
+    wave.yield(%di1)
+  }
+  %ent_e:u64 = call.direct(ui_key_edge, Keys, %prev_k, 5)
+  %ent_h:bool = cmp.ne(%ent_e, 0)
+  wave.if (%ent_h) {
+    call.direct(ca_press, State, 61)
+  }
+  %bs_e:u64 = call.direct(ui_key_edge, Keys, %prev_k, 18)
+  %bs_h:bool = cmp.ne(%bs_e, 0)
+  wave.if (%bs_h) {
+    call.direct(ca_press, State, 67)
+  }
+
+  %bg:u32 = call.direct(gfx_rgb, 14, 18, 28)
+  call.direct(gfx_clear, Fb, 65536, %bg)
+  %lcd:u32 = call.direct(gfx_rgb, 24, 44, 38)
+  %lcd_bd:u32 = call.direct(gfx_rgb, 76, 178, 144)
+  call.direct(gfx_rect, Fb, 65536, 256, 256, 12, 12, 232, 48, %lcd)
+  call.direct(gfx_rect_outline, Fb, 65536, 256, 256, 12, 12, 232, 48, %lcd_bd)
+
+  call.direct(ca_keypad, Fb, State, Ptr, %ce_u)
+
+  %cur_v:u64 = load.scalar<u64>(State, 2)
+  %acc_v:u64 = load.scalar<u64>(State, 1)
+  %op_v:u64 = load.scalar<u64>(State, 3)
+  %show_acc:bool = cmp.eq(%cur_v, 0)
+  %has_op:bool = cmp.ne(%op_v, 0)
+  %sa:bool = bit.and(%show_acc, %has_op)
+  %disp:u64 = select.scalar(%sa, %acc_v, %cur_v)
+  %lcd_fg:u32 = call.direct(gfx_rgb, 152, 255, 208)
+  %dw:u64 = call.direct(gfx_u64, Fb, 65536, 256, 256, 22, 24, %disp, %lcd_fg, 3)
+
+  %op_c1:bool = cmp.eq(%op_v, 1)
+  %op_c2:bool = cmp.eq(%op_v, 2)
+  %op_c3:bool = cmp.eq(%op_v, 3)
+  %op_c4:bool = cmp.eq(%op_v, 4)
+  %och1:u64 = select.scalar(%op_c1, 43, 32)
+  %och2:u64 = select.scalar(%op_c2, 45, %och1)
+  %och3:u64 = select.scalar(%op_c3, 42, %och2)
+  %och4:u64 = select.scalar(%op_c4, 47, %och3)
+  call.direct(gfx_glyph, Fb, 65536, 256, 256, 224, 28, %och4, %lcd_fg, 2)
+
+  call.direct(ca_audio, State, Audio)
+  wave.return(%disp)
+}
+
+@axiom spec(Fb:region_mut<u32,65536>, State:region_mut<u64,8192>, Audio:region_mut<i32,1024>, Tick:u64, Ptr:u64, Keys:u64, ParamA:u64, ParamB:u64) -> u64 {
+  fp.mode(strict_ieee, ftz_daz=off)
+  axiom.grounding(dim: Fb -> State -> Audio, map: calc_256(Tick, Ptr, Keys), oracle: spec(Fb, State, Audio, 0, 0, 0, 0, 0) == 0)
+  req region.disjoint_all(Fb, State, Audio)
+  req proof.align(Fb, 64)
+  req proof.align(State, 64)
+  req proof.align(Audio, 64)
+  req proof.borrow(Fb, exclusive)
+  req proof.borrow(State, exclusive)
+  req proof.borrow(Audio, exclusive)
+  req proof.zero_alloc()
+  ensures writes(Fb, State, Audio)
+}
+@topology topo(Fb, State, Audio, Tick, Ptr, Keys, ParamA, ParamB) {
+  tier.residency(Fb, l2_stream)
+  tier.residency(State, l1_hot)
+  tier.residency(Audio, l1_hot)
+  layout.synthesize(Fb, contiguous<align=64>)
+  layout.synthesize(State, contiguous<align=64>)
+  layout.synthesize(Audio, contiguous<align=64>)
+  core.pin(pcore, efficiency_class > 0)
+}
+@wave pipe<W=1>(Fb, State, Audio, Tick, Ptr, Keys, ParamA, ParamB) verifies_algebraic(spec) {
+  %z:u64 = const.u64(0)
+  wave.for %i = 0 to 1 step 1 unroll(1) {
+    proof.terminates(steps = 1)
+    proof.affine_bounds(%i < 1)
+    %t0:u64 = iadd(%z, %i)
+  }
+  %run:bool = cmp.ne(Tick, 0)
+  wave.if (%run) -> (%r:u64) {
+    %r1:u64 = call.direct(ca_step, Fb, State, Audio, Tick, Ptr, Keys, ParamA, ParamB)
+    wave.yield(%r1)
+  }
+  wave.else {
+    wave.yield(%z)
+  }
+  wave.return(%r)
+}
+@silicon[x86_64.avx2_golden_cove] lowers(pipe<W=1>) verifies_hybrid(spec) {
+  abi.reg_graph in(Fb=>rcx, State=>rdx, Audio=>r8, ctx=>r9) out(result=>rax) clobber(rax, rcx, rdx, r8, r9, r10, r11, ymm0..ymm5) save(rbx, rsi, rdi, r12, r13, r14, r15, ymm6..ymm15) preserve(win64_nonvolatile)
+  abi.spill_frame(auto, max_scratch=2048)
+  abi.call_graph(max_depth=8, max_stack_bytes=8192, acyclic=true)
+  code.dsb_align(64)
+  uop.lower(wave_ssa)
+  proof.hazard_free(no_syscall, no_rowhammer, no_evex, no_indirect_branch, vzeroupper_before_ret, wx_cfi)
+}

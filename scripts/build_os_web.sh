@@ -61,8 +61,8 @@ module tools/jotc_wasm.jots 23
 module tools/jotverify.jots 23
 module os/jot_os_browser.jots 16384 --zero-alloc
 module os/jot_os_opt.jots 0 --zero-alloc
-mkdir -p "${TMP}/lib"
-LIBS=(bytes crypto ecs math prng sort)  # sorted by path
+mkdir -p "${TMP}/lib" "${TMP}/apps"
+LIBS=(audio bytes crypto ecs gfx2d math prng sort ui)  # sorted by path
 rows=""
 for m in "${LIBS[@]}"; do
     cp -f "lib/${m}.jots" "${TMP}/lib/"
@@ -70,7 +70,11 @@ for m in "${LIBS[@]}"; do
 done
 printf '{"schema":"jot.stdlib.vfs/1","files":[%s]}\n' "${rows}" > "${TMP}/lib/manifest.json"
 echo "[web]   lib/manifest.json ${#LIBS[@]} library modules $(sha256sum "${TMP}/lib/manifest.json" | cut -d' ' -f1)"
-mkdir -p "${OUT}/lib"
+for a in app_os_breakout app_os_synth app_os_calc; do
+    cp -f "examples/${a}.jots" "${TMP}/apps/"
+done
+mkdir -p "${OUT}/lib" "${OUT}/apps"
 cp -f "${TMP}"/*.wasm web/* "${OUT}/"
 cp -f "${TMP}"/lib/* "${OUT}/lib/"
+cp -f "${TMP}"/apps/* "${OUT}/apps/"
 echo "[web] OK: 4 modules and $(find web -maxdepth 1 -type f | wc -l) static files, ${#LIBS[@]} library modules -> ${OUT}"
