@@ -34,8 +34,9 @@ jobs:
       - name: Toolchain
         run: |
           sudo apt-get update
-          sudo apt-get install -y g++-13
+          sudo apt-get install -y g++-13 qemu-system-x86
           g++-13 --version
+          qemu-system-x86_64 --version | head -n 1
       - name: Build (0 warnings, -Werror)
         run: CXX=g++-13 bash scripts/build_linux.sh
       - name: Adversarial suites

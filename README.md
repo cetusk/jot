@@ -91,11 +91,11 @@ All `jot` numbers below come from pure-`.jots` outputs verified by independent M
 | **3-Stage Self-Hosting Fixed Point** | `SHA-256(jotc2) == SHA-256(jotc3)` | Bit-identical across Windows (`pe-exe`) and Linux (`elf-exe` static PIE) |
 | **Pure-`.jots` Toolchain** | **15 programs** (`stage1/jotc` + 14 `tools/`) | Zero libc / external linker; built after discarding C++ via `scripts/bootstrap_pure` |
 | **Standard Library (`lib/`)** | **19 modules** (`@import` pure `.jots`) | Math (`1 ULP`), Crypto (SHA-256/ChaCha20-Poly1305), **TLS 1.3 (X25519 + RFC 8446 AEAD)**, DEFLATE, PNG, JSON, HTTP, ECS, 2D/Audio/UI |
-| **Verification Suites** | **67 / 67 suites** · **0 warnings** | MSVC (`/W4 /WX`) & GCC 13 (`-Wall -Wextra -Werror`); `--review` 3,607 Win / 3,604 Linux checks |
+| **Verification Suites** | **68 / 68 suites** · **0 warnings** | MSVC (`/W4 /WX`) & GCC 13 (`-Wall -Wextra -Werror`); `--review` 3,607 Win / 3,604 Linux checks |
 
 - **Sandboxing, Explainability, and Deterministic Replay**: `jot run --sandbox <dir>`, `jot run --record / --replay` (`JOT-TRACE/1`), `jot view --explain [--json]`, and `.jotmap` (PC → `file:line` fault attribution).
 - **Verified Live Binary Reconfiguration (`jot morph`)**: Re-synthesizes specialized AVX2 kernels in the background under a fixed `L0 @axiom`, runs full independent verification, seals `RW→RX`, and performs lock-free atomic hot-swaps (rejecting 5/5 injected sabotage cases live).
-- **Bare-Metal ELF64 Microkernel (`examples/jot_os_kernel.jots` & `examples/jot_os_kernel_v2.jots`)**: Zero-linker, zero-GRUB verified ELF64 microkernels with strict 4 KiB W^X paging, PIT interrupts, capability IPC, Ring-0 AVX2, verified W^X `#PF` trapping, plus certified Ring-3 W^X page-table isolation, syscall capability gate, and VirtIO 1.2 split-virtqueue core (`kernels/os_ring3_virtio.jots`).
+- **Bare-Metal ELF64 Microkernel (`examples/jot_os_kernel.jots` & `examples/jot_os_kernel_v2.jots`)**: Zero-linker, zero-GRUB verified ELF64 microkernels booting live on QEMU x86-64 (`cr3=0x105000`, strict 4 KiB W^X paging, PIT interrupts, capability IPC, Ring-0 AVX2, verified W^X `#PF` trapping, plus certified Ring-3 W^X page-table isolation, syscall capability gate, and VirtIO 1.2 split-virtqueue core `kernels/os_ring3_virtio.jots`).
 - **Zero-Linker ARM64 AOT (`tools/jotc_arm64.jots`)**: Emits `EM_AARCH64` `elf-obj`, `elf-so`, and `elf-exe` from the same IR, verified by `JOT-ARM64-CERT/2` static WCET and executed on `qemu-aarch64-static`.
 
 ---
@@ -106,8 +106,8 @@ All `jot` numbers below come from pure-`.jots` outputs verified by independent M
 
 Built with the pure-`.jots` WebAssembly backend (`tools/jotc_wasm.jots`) and `JOT-WASM-CERT/1`, `jot OS` is a zero-CDN, strict-CSP browser desktop environment. On startup, the client verifies all **6 `.wasm` modules** (`jotc_wasm`, `jotverify`, `jot_os_browser`, `jot_os_opt`, `jot_os_desk`, `jot_browser_shield`) and 9 stdlib `.jots` modules (via SHA-256 manifest) before execution.
 
-- **Desktop & Utilities**: Modular zero-CDN window manager (`web/os_{data,vault,touch,browser}.js`), 3-pane Files Explorer, multi-tab Editor (with in-browser `.jots` Verify & Run), Terminal, Resource Monitor, Devices & I/O, System Settings (EN / JA, timezone, themes, audio), 16 MiB Merkle-chunked FIPS 180-4 SHA-256 persistent Vault (`jot.os.merkle/2`), and responsive mobile/tablet layout with multi-touch game controls.
-- **Sandboxed Wasm Apps & Games**: **Starfighter HD** (WebGL2 3D / zero-copy CPU toggle), **Breakout**, **Music Player**, **Wave Synth**, and **Calculator** — with always-visible in-window control bars and full Keyboard / Mouse / Gamepad support.
+- **Desktop & Utilities**: Interactive **jot Studio** (4-layer `L0 @axiom → L1 @topology → L2 @wave → Wasm` & SMT proof visualizer with live sabotage tests and 1-click desktop deployment), modular zero-CDN window manager (`web/os_{data,vault,touch,browser,studio}.js`), 3-pane Files Explorer, multi-tab Editor, Terminal, Resource Monitor, Devices & I/O, System Settings (EN / JA, timezone, themes, audio), 16 MiB Merkle-chunked FIPS 180-4 SHA-256 persistent Vault (`jot.os.merkle/2`), and responsive mobile/tablet layout with multi-touch game controls.
+- **Sandboxed Wasm Apps & Games**: **DataSheet** (verified 4×4 spreadsheet & live bar chart), **Pixel Filter** (real-time Sobel edge / thermal / CRT shader lab with drag wipe), **Starfighter HD** (WebGL2 3D / zero-copy CPU toggle), **Breakout**, **Music Player**, **Wave Synth**, and **Calculator** — all `JOT-WASM-CERT/1` `zero_alloc` with in-window control bars and Keyboard / Mouse / Gamepad support.
 - **Wasm-Shielded Browser**: Multi-tab browser backed by `jot_browser_shield.wasm` for pure-Wasm HTML sanitization and URL policy checks.
 - **Optional Local AI Bridge**: Connects via loopback-only `tools/jotbridge.jots` to existing subscription CLIs (`claude` / `codex` / `gemini`) or local Ollama without API keys; all AI-generated `.jots` code passes the same 4-stage zero-trust verification pipeline.
 
@@ -137,7 +137,7 @@ One-command launchers (`scripts/run_os_demo.ps1` / `scripts/run_os_demo.sh`) and
 # 1. Stage 0 reference build (/W4 /WX, 0 warnings)
 powershell -ExecutionPolicy Bypass -File scripts\build.ps1
 
-# 2. Adversarial test suite (67 suites; use --suite <N> for a single suite)
+# 2. Adversarial test suite (68 suites; use --suite <N> for a single suite)
 .\bin\jot_tests.exe
 
 # 3. Zero-C++ bootstrap from minimal genesis seed (15 pure-.jots tools + 11 self-tests)
@@ -173,9 +173,9 @@ CXX=g++-13 bash scripts/bootstrap_pure.sh --out-dir bin/pure
 | `lib/` | 19 pure-`.jots` `@import` standard library modules (incl. `tls13.jots`) |
 | `kernels/` | 32 verified HPC, AI, hard real-time, GPU PTX, live-morphing, and microkernel kernels (incl. `os_ring3_virtio.jots`) |
 | `os/` & `web/` | Pure-`.jots` browser `jot OS` kernels, self-optimizer, Web Shield, and modular zero-CDN desktop frontend |
-| `examples/` | 49 standalone zero-libc CLI apps, TLS 1.3 demos, browser OS apps, and microkernel units |
+| `examples/` | 52 standalone zero-libc CLI apps, TLS 1.3 HTTPS client, browser OS apps, and microkernel units |
 | `stdlib/` | Verified containers & algorithms for C++ hosts (`Vec`, `RingBuf`, `HashMap`, Sort, UTF-8) |
-| `tests/` | Modular adversarial verification suite (`tests/jot_adversarial_tests.cpp` + `tests/jot_tests_phase5.cpp`, 67 suites + `--review`) |
+| `tests/` | Modular adversarial verification suite (`tests/jot_adversarial_tests.cpp` + `tests/jot_tests_phase5.cpp`, 68 suites + `--review`) |
 | `scripts/` | Dual-OS builds, 3-stage bootstrap, pure zero-C++ bootstrap, Wasm OS build, and hygiene checks |
 | `docs/` | Architecture notes, benchmark report, phase specifications, and visual assets |
 
@@ -187,7 +187,7 @@ CXX=g++-13 bash scripts/bootstrap_pure.sh --out-dir bin/pure
 
 - **General-purpose application development**: Established general-purpose languages (C, C++, Rust, etc.) remain better suited for broad human-written ecosystems, libraries, and IDE tooling. `jot` focuses on verifiable compute kernels, sandboxed execution, and explicit contract boundaries for AI-assisted synthesis.
 - **GPU mixed precision & Tensor Cores**: `JOT-PTX-CERT/1` and the warp emulator certify IEEE-754 FP16/BF16, Ampere+ `cp.async`, and Tensor Core `mma.sync.aligned.m16n8k16.row.col.f32.{f16,bf16}` (verified bit-identical on real NVIDIA RTX 4070 Ti SUPER Tensor Core hardware); automatic high-level `.jots` Tensor Core lowering is still an open research area.
-- **Networking & async I/O**: Zero-libc TCP/UDP, non-blocking `cap.net_poll` (`poll`/`WSAPoll`), HTTP/1.1, and pure-`.jots` RFC 7748 X25519 + RFC 8446 TLS 1.3 key schedule / ChaCha20-Poly1305 AEAD records (`lib/tls13.jots`) are implemented; full X.509 PKI certificate-chain validation and kernel `io_uring` / `IOCP` rings are not yet implemented.
+- **Networking & async I/O**: Zero-libc TCP/UDP, non-blocking `cap.net_poll` (`poll`/`WSAPoll`), HTTP/1.1, and pure-`.jots` RFC 7748 X25519 + full RFC 8446 TLS 1.3 client handshake (`ClientHello` / `ServerHello` / `Finished` HMAC authentication / `TLS_CHACHA20_POLY1305_SHA256`, interoperable with OpenSSL 3 in `examples/cli_tls13_client.jots`) are implemented; full X.509 PKI root-CA chain validation and kernel `io_uring` / `IOCP` rings are not yet implemented.
 - **Target coverage**: Native emission currently covers x86-64, ARM64, NVIDIA PTX, and WebAssembly 1.0 (RISC-V / RVV is not yet implemented).
 
 ---

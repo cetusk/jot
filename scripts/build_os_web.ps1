@@ -25,6 +25,17 @@ $ToolsDir = $Path.GetUnresolvedProviderPathFromPSPath($ToolsDir)
 $OutDir   = $Path.GetUnresolvedProviderPathFromPSPath($OutDir)
 $Tmp = Join-Path $env:TEMP ('jot_web_' + [guid]::NewGuid().ToString('N'))
 
+function Get-Sha([string]$Path) {
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $fs = [System.IO.File]::OpenRead($Path)
+        try { [System.BitConverter]::ToString($sha.ComputeHash($fs)).Replace('-', '').ToLowerInvariant() }
+        finally { $fs.Dispose() }
+    } finally {
+        $sha.Dispose()
+    }
+}
+
 function Invoke-Tool([string]$Exe, [string[]]$Arguments, [string]$Expect) {
     $out = (& $Exe @Arguments | Out-String).Trim()
     if ($LASTEXITCODE -ne 0 -or -not $out.StartsWith($Expect)) {
@@ -51,17 +62,17 @@ try {
         $file = Join-Path $Tmp $name
         Invoke-Tool $Jotc @($u[0], '-o', $file) 'BUILT '
         Invoke-Tool $Jotc (@('--verify-wasm', $file, '--caps') + $u[1..9]) 'VERIFIED '
-        Write-Host "[web]   $name $((Get-Item -LiteralPath $file).Length) B $((Get-FileHash -Algorithm SHA256 -LiteralPath $file).Hash.ToLowerInvariant()) JOT-WASM-CERT/1 VERIFIED"
+        Write-Host "[web]   $name $((Get-Item -LiteralPath $file).Length) B $(Get-Sha $file) JOT-WASM-CERT/1 VERIFIED"
     }
     $Lib = Join-Path $Tmp 'lib'
     New-Item -ItemType Directory -Force $Lib | Out-Null
     $rows = foreach ($m in 'audio', 'bytes', 'crypto', 'ecs', 'gfx2d', 'math', 'prng', 'sort', 'ui') {  # sorted by path
         $file = Join-Path $Lib "$m.jots"
         [IO.File]::Copy((Join-Path $Root "lib\$m.jots"), $file, $true)
-        '{"path":"lib/' + $m + '.jots","bytes":' + (Get-Item -LiteralPath $file).Length + ',"sha256":"' + (Get-FileHash -Algorithm SHA256 -LiteralPath $file).Hash.ToLowerInvariant() + '"}'
+        '{"path":"lib/' + $m + '.jots","bytes":' + (Get-Item -LiteralPath $file).Length + ',"sha256":"' + (Get-Sha $file) + '"}'
     }
     [IO.File]::WriteAllText((Join-Path $Lib 'manifest.json'), '{"schema":"jot.stdlib.vfs/1","files":[' + ($rows -join ',') + "]}`n")  # UTF-8 without BOM
-    Write-Host "[web]   lib/manifest.json $($rows.Count) library modules $((Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $Lib 'manifest.json')).Hash.ToLowerInvariant())"
+    Write-Host "[web]   lib/manifest.json $($rows.Count) library modules $(Get-Sha (Join-Path $Lib 'manifest.json'))"
     $Apps = Join-Path $Tmp 'apps'
     New-Item -ItemType Directory -Force $Apps | Out-Null
     foreach ($a in 'app_os_breakout', 'app_os_synth', 'app_os_calc', 'app_os_music', 'app_os_starfighter', 'app_os_sheet', 'app_os_imfx') {

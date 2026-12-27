@@ -5,6 +5,11 @@
 @const bytes TLS13_LBL_DERIVED = utf8("derived")
 @const bytes TLS13_LBL_C_HS = utf8("c hs traffic")
 @const bytes TLS13_LBL_S_HS = utf8("s hs traffic")
+@const bytes TLS13_LBL_C_AP = utf8("c ap traffic")
+@const bytes TLS13_LBL_S_AP = utf8("s ap traffic")
+@const bytes TLS13_LBL_FIN = utf8("finished")
+@const bytes TLS13_CH_HEAD = hex(010000720303)
+@const bytes TLS13_CH_MID = hex(000002130301000047002b0003020304000a00040002001d000d000a00080403080408070503003300260024001d0020)
 @const bytes TLS13_ZERO32 = hex(0000000000000000000000000000000000000000000000000000000000000000)
 @const bytes TLS13_EMPTY_HASH = hex(e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855)
 @fn tls13_fe_copy(S:region_mut<u64,160>, dst:u64, src:u64) -> void {
@@ -821,6 +826,408 @@
       wave.yield(%bad2)
     }
     wave.yield(%ret2)
+  }
+  wave.else {
+    %bad1:u64 = const.u64(18446744073709551615)
+    wave.yield(%bad1)
+  }
+  wave.return(%ret)
+}
+@fn tls13_app_secrets(HsSecret32:region<u8,32>, TranscriptHash32:region<u8,32>, ClientApp32:region_mut<u8,32>, ServerApp32:region_mut<u8,32>) -> void {
+  proof.stack_bound(6144)
+  %B0:local_mut<u8,32> = local.buf<u8,32>()
+  %B1:local_mut<u8,32> = local.buf<u8,32>()
+  %B2:local_mut<u8,32> = local.buf<u8,32>()
+  %Lb:local_mut<u8,12> = local.buf<u8,12>()
+  %z0:u64 = const.u64(0)
+  wave.while iter(%i = %z0) -> (%iE) {
+    proof.terminates(max_steps = 32)
+    %go0:bool = cmp.lt(%i, 32)
+    wave.cond(%go0)
+    proof.bounds(%i < 32)
+    %zb:u8 = const.load<u8>(TLS13_ZERO32, %i)
+    %eh:u8 = const.load<u8>(TLS13_EMPTY_HASH, %i)
+    store.scalar(%B0, %i, %zb)
+    store.scalar(%B1, %i, %eh)
+    %i1:u64 = iadd(%i, 1)
+    wave.yield(%i1)
+  }
+  wave.while iter(%d = %z0) -> (%dE) {
+    proof.terminates(max_steps = 7)
+    %go1:bool = cmp.lt(%d, 7)
+    wave.cond(%go1)
+    proof.bounds(%d < 7)
+    proof.bounds(%d < 12)
+    %db:u8 = const.load<u8>(TLS13_LBL_DERIVED, %d)
+    store.scalar(%Lb, %d, %db)
+    %d1:u64 = iadd(%d, 1)
+    wave.yield(%d1)
+  }
+  %r0:u64 = call.direct(tls13_hkdf_expand_label, HsSecret32, %Lb, 12, 7, %B1, 32, 32, %B2, 32, 32)
+  call.direct(crypto_hkdf_extract, %B2, 32, 32, %B0, 32, 32, %B1)
+  wave.while iter(%c = %z0) -> (%cE) {
+    proof.terminates(max_steps = 12)
+    %go2:bool = cmp.lt(%c, 12)
+    wave.cond(%go2)
+    proof.bounds(%c < 12)
+    %cb:u8 = const.load<u8>(TLS13_LBL_C_AP, %c)
+    store.scalar(%Lb, %c, %cb)
+    %c1:u64 = iadd(%c, 1)
+    wave.yield(%c1)
+  }
+  %r1:u64 = call.direct(tls13_hkdf_expand_label, %B1, %Lb, 12, 12, TranscriptHash32, 32, 32, ClientApp32, 32, 32)
+  wave.while iter(%s = %z0) -> (%sE) {
+    proof.terminates(max_steps = 12)
+    %go3:bool = cmp.lt(%s, 12)
+    wave.cond(%go3)
+    proof.bounds(%s < 12)
+    %sb:u8 = const.load<u8>(TLS13_LBL_S_AP, %s)
+    store.scalar(%Lb, %s, %sb)
+    %s1:u64 = iadd(%s, 1)
+    wave.yield(%s1)
+  }
+  %r2:u64 = call.direct(tls13_hkdf_expand_label, %B1, %Lb, 12, 12, TranscriptHash32, 32, 32, ServerApp32, 32, 32)
+  call.direct(crypto_memzero, %B1, 32, 32)
+  call.direct(crypto_memzero, %B2, 32, 32)
+  wave.return_void
+}
+@fn tls13_finished_mac(BaseSecret32:region<u8,32>, TranscriptHash32:region<u8,32>, Out32:region_mut<u8,32>) -> void {
+  proof.stack_bound(6144)
+  %Fkey:local_mut<u8,32> = local.buf<u8,32>()
+  %Lb:local_mut<u8,8> = local.buf<u8,8>()
+  %Empty:local_mut<u8,1> = local.buf<u8,1>()
+  %z8:u8 = const.u8(0)
+  store.scalar(%Empty, 0, %z8)
+  %z0:u64 = const.u64(0)
+  wave.while iter(%i = %z0) -> (%iE) {
+    proof.terminates(max_steps = 8)
+    %go:bool = cmp.lt(%i, 8)
+    wave.cond(%go)
+    proof.bounds(%i < 8)
+    %fb:u8 = const.load<u8>(TLS13_LBL_FIN, %i)
+    store.scalar(%Lb, %i, %fb)
+    %i1:u64 = iadd(%i, 1)
+    wave.yield(%i1)
+  }
+  %r0:u64 = call.direct(tls13_hkdf_expand_label, BaseSecret32, %Lb, 8, 8, %Empty, 1, 0, %Fkey, 32, 32)
+  call.direct(crypto_hmac_sha256, %Fkey, 32, 32, TranscriptHash32, 32, 32, Out32)
+  call.direct(crypto_memzero, %Fkey, 32, 32)
+  wave.return_void
+}
+@fn tls13_build_client_hello(Rand32:region<u8,32>, Pub32:region<u8,32>, Out:region_mut<u8,ON>, ON:u64) -> u64 {
+  proof.stack_bound(512)
+  %fits:bool = cmp.ge(ON, 118)
+  wave.if (%fits) -> (%rc:u64) {
+    %z0:u64 = const.u64(0)
+    wave.while iter(%a = %z0) -> (%aE) {
+      proof.terminates(max_steps = 6)
+      %ga:bool = cmp.lt(%a, 6)
+      wave.cond(%ga)
+      proof.bounds(%a < 6)
+      proof.bounds(%a < ON)
+      %ab:u8 = const.load<u8>(TLS13_CH_HEAD, %a)
+      store.scalar(Out, %a, %ab)
+      %a1:u64 = iadd(%a, 1)
+      wave.yield(%a1)
+    }
+    wave.while iter(%r = %z0) -> (%rE) {
+      proof.terminates(max_steps = 32)
+      %gr:bool = cmp.lt(%r, 32)
+      wave.cond(%gr)
+      proof.bounds(%r < 32)
+      %dr:u64 = iadd(6, %r)
+      proof.bounds(%dr < ON)
+      %rb:u8 = load.scalar<u8>(Rand32, %r)
+      store.scalar(Out, %dr, %rb)
+      %r1:u64 = iadd(%r, 1)
+      wave.yield(%r1)
+    }
+    wave.while iter(%m = %z0) -> (%mE) {
+      proof.terminates(max_steps = 48)
+      %gm:bool = cmp.lt(%m, 48)
+      wave.cond(%gm)
+      proof.bounds(%m < 48)
+      %dm:u64 = iadd(38, %m)
+      proof.bounds(%dm < ON)
+      %mb:u8 = const.load<u8>(TLS13_CH_MID, %m)
+      store.scalar(Out, %dm, %mb)
+      %m1:u64 = iadd(%m, 1)
+      wave.yield(%m1)
+    }
+    wave.while iter(%p = %z0) -> (%pE) {
+      proof.terminates(max_steps = 32)
+      %gp:bool = cmp.lt(%p, 32)
+      wave.cond(%gp)
+      proof.bounds(%p < 32)
+      %dp:u64 = iadd(86, %p)
+      proof.bounds(%dp < ON)
+      %pb:u8 = load.scalar<u8>(Pub32, %p)
+      store.scalar(Out, %dp, %pb)
+      %p1:u64 = iadd(%p, 1)
+      wave.yield(%p1)
+    }
+    %len118:u64 = const.u64(118)
+    wave.yield(%len118)
+  }
+  wave.else {
+    %z_err:u64 = const.u64(0)
+    wave.yield(%z_err)
+  }
+  wave.return(%rc)
+}
+@fn tls13_parse_server_hello_pub(Sh:region<u8,SN>, SN:u64, sh_len:u64, PubOut32:region_mut<u8,32>) -> u64 {
+  proof.stack_bound(512)
+  %ok_min:bool = cmp.ge(sh_len, 46)
+  %ok_sn:bool = cmp.le(sh_len, SN)
+  %ok0:bool = bit.and(%ok_min, %ok_sn)
+  wave.if (%ok0) -> (%found:u64) {
+    %i0:u64 = const.u64(0)
+    %i38:u64 = const.u64(38)
+    proof.bounds(%i0 < SN)
+    proof.bounds(%i38 < SN)
+    %ht:u8 = load.scalar<u8>(Sh, %i0)
+    %htu:u64 = cast.zext<u64>(%ht)
+    %is_sh:bool = cmp.eq(%htu, 2)
+    %sid_b:u8 = load.scalar<u8>(Sh, %i38)
+    %sid_len:u64 = cast.zext<u64>(%sid_b)
+    %ext_hdr:u64 = iadd(42, %sid_len)
+    %ext_start:u64 = iadd(%ext_hdr, 2)
+    %has_ext:bool = cmp.le(%ext_start, sh_len)
+    %ok1:bool = bit.and(%is_sh, %has_ext)
+    wave.if (%ok1) -> (%f1:u64) {
+      %z0:u64 = const.u64(0)
+      wave.while iter(%pos = %ext_start, %got = %z0) -> (%posE, %gotE) {
+        proof.terminates(max_steps = 32)
+        %need4:u64 = iadd(%pos, 4)
+        %more:bool = cmp.le(%need4, sh_len)
+        %not_got:bool = cmp.eq(%got, 0)
+        %go:bool = bit.and(%more, %not_got)
+        wave.cond(%go)
+        %p1:u64 = iadd(%pos, 1)
+        %p2:u64 = iadd(%pos, 2)
+        %p3:u64 = iadd(%pos, 3)
+        proof.bounds(%pos < SN)
+        proof.bounds(%p1 < SN)
+        proof.bounds(%p2 < SN)
+        proof.bounds(%p3 < SN)
+        %e0:u8 = load.scalar<u8>(Sh, %pos)
+        %e1:u8 = load.scalar<u8>(Sh, %p1)
+        %l0:u8 = load.scalar<u8>(Sh, %p2)
+        %l1:u8 = load.scalar<u8>(Sh, %p3)
+        %e0u:u64 = cast.zext<u64>(%e0)
+        %e1u:u64 = cast.zext<u64>(%e1)
+        %l0u:u64 = cast.zext<u64>(%l0)
+        %l1u:u64 = cast.zext<u64>(%l1)
+        %e0s:u64 = bit.shl(%e0u, 8)
+        %etype:u64 = bit.or(%e0s, %e1u)
+        %l0s:u64 = bit.shl(%l0u, 8)
+        %elen:u64 = bit.or(%l0s, %l1u)
+        %nxt:u64 = iadd(%need4, %elen)
+        %is_ks:bool = cmp.eq(%etype, 51)
+        %is_36:bool = cmp.eq(%elen, 36)
+        %in_sh:bool = cmp.le(%nxt, sh_len)
+        %k0:bool = bit.and(%is_ks, %is_36)
+        %k1:bool = bit.and(%k0, %in_sh)
+        wave.if (%k1) -> (%g_next:u64) {
+          %g0i:u64 = iadd(%need4, 0)
+          %g1i:u64 = iadd(%need4, 1)
+          %kl0i:u64 = iadd(%need4, 2)
+          %kl1i:u64 = iadd(%need4, 3)
+          proof.bounds(%g0i < SN)
+          proof.bounds(%g1i < SN)
+          proof.bounds(%kl0i < SN)
+          proof.bounds(%kl1i < SN)
+          %gb0:u8 = load.scalar<u8>(Sh, %g0i)
+          %gb1:u8 = load.scalar<u8>(Sh, %g1i)
+          %kl0:u8 = load.scalar<u8>(Sh, %kl0i)
+          %kl1:u8 = load.scalar<u8>(Sh, %kl1i)
+          %gb0u:u64 = cast.zext<u64>(%gb0)
+          %gb1u:u64 = cast.zext<u64>(%gb1)
+          %kl0u:u64 = cast.zext<u64>(%kl0)
+          %kl1u:u64 = cast.zext<u64>(%kl1)
+          %c_g0:bool = cmp.eq(%gb0u, 0)
+          %c_g1:bool = cmp.eq(%gb1u, 29)
+          %c_k0:bool = cmp.eq(%kl0u, 0)
+          %c_k1:bool = cmp.eq(%kl1u, 32)
+          %cg:bool = bit.and(%c_g0, %c_g1)
+          %ck:bool = bit.and(%c_k0, %c_k1)
+          %is_x25519:bool = bit.and(%cg, %ck)
+          wave.if (%is_x25519) -> (%g2:u64) {
+            %pub_at:u64 = iadd(%need4, 4)
+            wave.while iter(%j = %z0) -> (%jE) {
+              proof.terminates(max_steps = 32)
+              %gj:bool = cmp.lt(%j, 32)
+              wave.cond(%gj)
+              %sj:u64 = iadd(%pub_at, %j)
+              proof.bounds(%sj < SN)
+              proof.bounds(%j < 32)
+              %pb:u8 = load.scalar<u8>(Sh, %sj)
+              store.scalar(PubOut32, %j, %pb)
+              %j1:u64 = iadd(%j, 1)
+              wave.yield(%j1)
+            }
+            %one:u64 = const.u64(1)
+            wave.yield(%one)
+          }
+          wave.else {
+            wave.yield(%z0)
+          }
+          wave.yield(%g2)
+        }
+        wave.else {
+          wave.yield(%z0)
+        }
+        wave.yield(%nxt, %g_next)
+      }
+      wave.yield(%gotE)
+    }
+    wave.else {
+      %z_no:u64 = const.u64(0)
+      wave.yield(%z_no)
+    }
+    wave.yield(%f1)
+  }
+  wave.else {
+    %z_err:u64 = const.u64(0)
+    wave.yield(%z_err)
+  }
+  wave.return(%found)
+}
+@fn tls13_record_open_buf(Key32:region<u8,32>, Iv12:region<u8,12>, seq:u64, Record:region<u8,RN>, RN:u64, rec_len:u64, Scratch:region_mut<u8,SN>, SN:u64, Plain:region_mut<u8,PN>, PN:u64, OutType1:region_mut<u8,1>) -> u64 {
+  proof.stack_bound(4096)
+  %Nonce:local_mut<u8,12> = local.buf<u8,12>()
+  %Hdr:local_mut<u8,5> = local.buf<u8,5>()
+  %Tag:local_mut<u8,16> = local.buf<u8,16>()
+  %ok1:bool = cmp.ge(rec_len, 22)
+  %ok2:bool = cmp.le(rec_len, RN)
+  %ok3:bool = cmp.le(rec_len, 4117)
+  %ok12:bool = bit.and(%ok1, %ok2)
+  %ok_sz:bool = bit.and(%ok12, %ok3)
+  wave.if (%ok_sz) -> (%ret:u64) {
+    %in_len:u64 = isub(rec_len, 21)
+    %fits_s:bool = cmp.le(%in_len, SN)
+    wave.if (%fits_s) -> (%ret_s:u64) {
+      %z0:u64 = const.u64(0)
+      wave.while iter(%h = %z0) -> (%hE) {
+        proof.terminates(max_steps = 5)
+        %goh:bool = cmp.lt(%h, 5)
+        wave.cond(%goh)
+        proof.bounds(%h < 5)
+        proof.bounds(%h < RN)
+        %hb:u8 = load.scalar<u8>(Record, %h)
+        store.scalar(%Hdr, %h, %hb)
+        %h_1:u64 = iadd(%h, 1)
+        wave.yield(%h_1)
+      }
+      %b0u:u8 = load.scalar<u8>(%Hdr, 0)
+      %b1u:u8 = load.scalar<u8>(%Hdr, 1)
+      %b2u:u8 = load.scalar<u8>(%Hdr, 2)
+      %b3u:u8 = load.scalar<u8>(%Hdr, 3)
+      %b4u:u8 = load.scalar<u8>(%Hdr, 4)
+      %b0:u64 = cast.zext<u64>(%b0u)
+      %b1:u64 = cast.zext<u64>(%b1u)
+      %b2:u64 = cast.zext<u64>(%b2u)
+      %b3:u64 = cast.zext<u64>(%b3u)
+      %b4:u64 = cast.zext<u64>(%b4u)
+      %b3s:u64 = bit.shl(%b3, 8)
+      %hlen:u64 = bit.or(%b3s, %b4)
+      %exp_hlen:u64 = isub(rec_len, 5)
+      %c0:bool = cmp.eq(%b0, 23)
+      %c1:bool = cmp.eq(%b1, 3)
+      %c2:bool = cmp.eq(%b2, 3)
+      %c3:bool = cmp.eq(%hlen, %exp_hlen)
+      %c01:bool = bit.and(%c0, %c1)
+      %c23:bool = bit.and(%c2, %c3)
+      %hdr_ok:bool = bit.and(%c01, %c23)
+      wave.if (%hdr_ok) -> (%ret2:u64) {
+        wave.while iter(%c = %z0) -> (%cE) {
+          proof.terminates(max_steps = 4096)
+          %goc:bool = cmp.lt(%c, %in_len)
+          wave.cond(%goc)
+          proof.bounds(%c < SN)
+          %sc:u64 = iadd(5, %c)
+          proof.bounds(%sc < RN)
+          %cb:u8 = load.scalar<u8>(Record, %sc)
+          store.scalar(Scratch, %c, %cb)
+          %c_1:u64 = iadd(%c, 1)
+          wave.yield(%c_1)
+        }
+        %tag_at:u64 = iadd(5, %in_len)
+        wave.while iter(%t = %z0) -> (%tE) {
+          proof.terminates(max_steps = 16)
+          %got:bool = cmp.lt(%t, 16)
+          wave.cond(%got)
+          proof.bounds(%t < 16)
+          %st:u64 = iadd(%tag_at, %t)
+          proof.bounds(%st < RN)
+          %tb:u8 = load.scalar<u8>(Record, %st)
+          store.scalar(%Tag, %t, %tb)
+          %t_1:u64 = iadd(%t, 1)
+          wave.yield(%t_1)
+        }
+        call.direct(tls13_record_nonce, Iv12, seq, %Nonce)
+        %dec_ok:u64 = call.direct(crypto_aead_decrypt, Key32, %Nonce, %Hdr, 5, 5, Scratch, SN, %in_len, %Tag, Scratch, SN)
+        %is_ok:bool = cmp.eq(%dec_ok, 1)
+        wave.if (%is_ok) -> (%ret3:u64) {
+          wave.while iter(%p = %in_len) -> (%pE) {
+            proof.terminates(max_steps = 4096)
+            %gt0:bool = cmp.gt(%p, 0)
+            %pm1:u64 = isub(%p, 1)
+            %pm1s:u64 = select.scalar(%gt0, %pm1, 0)
+            proof.bounds(%pm1s < SN)
+            %b:u8 = load.scalar<u8>(Scratch, %pm1s)
+            %bu:u64 = cast.zext<u64>(%b)
+            %is_zero:bool = cmp.eq(%bu, 0)
+            %keep:bool = bit.and(%gt0, %is_zero)
+            wave.cond(%keep)
+            wave.yield(%pm1)
+          }
+          %has_ct:bool = cmp.gt(%pE, 0)
+          %pl:u64 = isub(%pE, 1)
+          %fits:bool = cmp.le(%pl, PN)
+          %good:bool = bit.and(%has_ct, %fits)
+          wave.if (%good) -> (%ret4:u64) {
+            proof.bounds(%pl < SN)
+            %ctb:u8 = load.scalar<u8>(Scratch, %pl)
+            store.scalar(OutType1, 0, %ctb)
+            wave.while iter(%q = %z0) -> (%qE) {
+              proof.terminates(max_steps = 4096)
+              %goq:bool = cmp.lt(%q, %pl)
+              wave.cond(%goq)
+              proof.bounds(%q < SN)
+              proof.bounds(%q < PN)
+              %qb:u8 = load.scalar<u8>(Scratch, %q)
+              store.scalar(Plain, %q, %qb)
+              %q_1:u64 = iadd(%q, 1)
+              wave.yield(%q_1)
+            }
+            call.direct(crypto_memzero, Scratch, SN, %in_len)
+            wave.yield(%pl)
+          }
+          wave.else {
+            call.direct(crypto_memzero, Scratch, SN, %in_len)
+            %bad4:u64 = const.u64(18446744073709551615)
+            wave.yield(%bad4)
+          }
+          wave.yield(%ret4)
+        }
+        wave.else {
+          %bad3:u64 = const.u64(18446744073709551615)
+          wave.yield(%bad3)
+        }
+        wave.yield(%ret3)
+      }
+      wave.else {
+        %bad2:u64 = const.u64(18446744073709551615)
+        wave.yield(%bad2)
+      }
+      wave.yield(%ret2)
+    }
+    wave.else {
+      %bad_s:u64 = const.u64(18446744073709551615)
+      wave.yield(%bad_s)
+    }
+    wave.yield(%ret_s)
   }
   wave.else {
     %bad1:u64 = const.u64(18446744073709551615)

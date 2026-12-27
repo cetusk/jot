@@ -91,11 +91,11 @@
 | **3 段自己ホスト不動点** | `SHA-256(jotc2) == SHA-256(jotc3)` | Windows (`pe-exe`)・Linux (`elf-exe` 静的 PIE) クロス OS バイト一致 |
 | **純粋 `.jots` ツールチェーン** | **15 プログラム**（`stage1/jotc` + `tools/` 14 本） | 外部 libc / リンカなし、`scripts/bootstrap_pure` で C++ 破棄後に全構築 |
 | **標準ライブラリ (`lib/`)** | **19 モジュール**（`@import` 純粋 `.jots`） | 数学 (`1 ULP`)・暗号 (SHA-256/ChaCha20-Poly1305)・**TLS 1.3 (X25519 + RFC 8446 AEAD)**・DEFLATE・PNG・JSON・HTTP・ECS・2D/Audio/UI |
-| **自動検証スイート** | **67 / 67 スイート**・**0 警告** | Win MSVC (`/W4 /WX`)・Linux GCC 13 (`-Wall -Wextra -Werror`)、`--review` 3,607 / 3,604 検査 |
+| **自動検証スイート** | **68 / 68 スイート**・**0 警告** | Win MSVC (`/W4 /WX`)・Linux GCC 13 (`-Wall -Wextra -Werror`)、`--review` 3,607 / 3,604 検査 |
 
 - **サンドボックス実行・説明性・記録再生**：`jot run --sandbox <dir>`、`jot run --record / --replay`（`JOT-TRACE/1`）、`jot view --explain [--json]`、`.jotmap`（PC → `file:line` 帰属）を備えています。
 - **検証済み動的再構成（`jot morph`）**：固定 `L0 @axiom` のもとでワークロード特性に応じて特化 AVX2 カーネルをバックグラウンド再合成 → 独立検証 → `RW→RX` 封印 → 原子ホットスワップを行います（不正候補 5/5 をライブ拒否）。
-- **ベアメタル ELF64 マイクロカーネル（`examples/jot_os_kernel.jots` / `examples/jot_os_kernel_v2.jots`）**：外部リンカ・GRUB なしの検証済み ELF64 マイクロカーネル（厳格 W^X ページング、PIT 割込、Capability IPC、Ring-0 AVX2、W^X `#PF` 捕捉に加え、Ring-3 W^X ページテーブル隔離・システムコール権限ゲート・VirtIO 1.2 Split-Virtqueue 核 `kernels/os_ring3_virtio.jots` を形式検証済み）。
+- **ベアメタル ELF64 マイクロカーネル（`examples/jot_os_kernel.jots` / `examples/jot_os_kernel_v2.jots`）**：外部リンカ・GRUB なしで QEMU x86-64 上で実機起動する検証済み ELF64 マイクロカーネル（厳格 W^X ページング、PIT 割込、Capability IPC、Ring-0 AVX2、W^X `#PF` 捕捉に加え、Ring-3 W^X ページテーブル隔離・システムコール権限ゲート・VirtIO 1.2 Split-Virtqueue 核 `kernels/os_ring3_virtio.jots` の QEMU 実機起動を確認済み）。
 - **ARM64 クロス AOT（`tools/jotc_arm64.jots`）**：同一 IR から AArch64 NEON の `elf-obj` / `elf-so` / `elf-exe` を直接生成し、`JOT-ARM64-CERT/2` 静的 WCET 解析と `qemu-aarch64-static` 上での実行を確認済みです。
 
 ---
@@ -106,8 +106,8 @@
 
 純粋 `.jots` 製 WebAssembly コンパイラ（`tools/jotc_wasm.jots`）と `JOT-WASM-CERT/1` を用いて、ゼロ CDN・厳格 CSP のブラウザデスクトップ環境を構築しています。起動時に **6 つの `.wasm` モジュール**（`jotc_wasm`, `jotverify`, `jot_os_browser`, `jot_os_opt`, `jot_os_desk`, `jot_browser_shield`）と 9 つの標準ライブラリ（SHA-256 マニフェスト付き）をクライアント側で自己検証した上で起動します。
 
-- **デスクトップ環境**：モジュラー構成のウィンドウ管理（`web/os_{data,vault,touch,browser}.js`）、3 ペイン Files、マルチタブ Editor（`.jots` 検証・実行対応）、Terminal、Resource Monitor、Devices & I/O、System Settings（EN / 日本語・タイムゾーン・テーマ・音量）、16 MiB Merkle 分割 FIPS 180-4 SHA-256 永続 Vault（`jot.os.merkle/2`）、モバイル／タブレット対応レイアウト＆マルチタッチ操作パッド。
-- **Wasm サンドボックスアプリ＆ゲーム**：**Starfighter HD**（WebGL2 3D / CPU ゼロコピー切替）、**Breakout**、**Music Player**、**Wave Synth**、**Calculator**（全アプリに操作方法バーと詳細キー一覧を常設、キーボード・マウス・ゲームパッド対応）。
+- **デスクトップ環境**：対話型 **jot Studio**（4 層 `L0 @axiom → L1 @topology → L2 @wave → Wasm` ＆ SMT 証明ライブ可視化・攻撃実験・ワンクリック配備）、モジュラー構成のウィンドウ管理（`web/os_{data,vault,touch,browser,studio}.js`）、3 ペイン Files、マルチタブ Editor、Terminal、Resource Monitor、Devices & I/O、System Settings（EN / 日本語・タイムゾーン・テーマ・音量）、16 MiB Merkle 分割 FIPS 180-4 SHA-256 永続 Vault（`jot.os.merkle/2`）、モバイル／タブレット対応レイアウト＆マルチタッチ操作パッド。
+- **Wasm サンドボックスアプリ＆ゲーム**：**DataSheet**（検証済み 4×4 表計算＆棒グラフ）、**Pixel Filter**（リアルタイム Sobel エッジ／サーマル／CRT シェーダ＆ドラッグ比較）、**Starfighter HD**（WebGL2 3D / CPU ゼロコピー切替）、**Breakout**、**Music Player**、**Wave Synth**、**Calculator**（全アプリ `JOT-WASM-CERT/1` `zero_alloc`・操作バー常設・キーボード／マウス／ゲームパッド対応）。
 - **Wasm Web Shield 搭載 Browser**：純粋 `.jots` 製 HTML サニタイザ＆URL 検問（`jot_browser_shield.wasm`）を通したマルチタブブラウザ。
 - **ローカル AI 連携（任意）**：ループバック限定の `tools/jotbridge.jots` 経由で、既存のサブスクリプション CLI（`claude` / `codex` / `gemini`）やローカル Ollama と API キーなしで連携でき、AI が生成した `.jots` コードも同一の 4 段ゼロトラストゲートを通過します。
 
@@ -137,7 +137,7 @@ bash scripts/build_os_web.sh --tools-dir bin/pure --out-dir bin/web
 # 1. Stage 0 リファレンスビルド（/W4 /WX・警告 0）
 powershell -ExecutionPolicy Bypass -File scripts\build.ps1
 
-# 2. 敵対的テストスイート（67 スイート、--suite <N> で個別実行可）
+# 2. 敵対的テストスイート（68 スイート、--suite <N> で個別実行可）
 .\bin\jot_tests.exe
 
 # 3. 最小 C++ ジェネシス種からの完全脱 C++ ブートストラップ（15 純粋 .jots ツール + 11 自走テスト）
@@ -173,9 +173,9 @@ CXX=g++-13 bash scripts/bootstrap_pure.sh --out-dir bin/pure
 | `lib/` | 純粋 `.jots` `@import` 標準ライブラリ 19 モジュール（`tls13.jots` 含む） |
 | `kernels/` | 検証済み HPC・AI・ハードリアルタイム・GPU PTX・動的再構成・マイクロカーネル用カーネル群（32 本、`os_ring3_virtio.jots` 含む） |
 | `os/` & `web/` | ブラウザ版 `jot OS` の純粋 `.jots` カーネル・自律最適化器・Web Shield およびモジュラーゼロ CDN フロントエンド |
-| `examples/` | ゼロ libc 実行アプリ・TLS 1.3 デモ・ブラウザ OS アプリ・マイクロカーネル例（49 本） |
+| `examples/` | ゼロ libc 実行アプリ・TLS 1.3 HTTPS クライアント・ブラウザ OS アプリ・マイクロカーネル例（52 本） |
 | `stdlib/` | C++ ホスト連携向け検証済みコンテナ・アルゴリズム（`Vec`, `RingBuf`, `HashMap`, Sort, UTF-8） |
-| `tests/` | モジュラー敵対的検証スイート（`tests/jot_adversarial_tests.cpp` + `tests/jot_tests_phase5.cpp`, 67 スイート + `--review` 全検査） |
+| `tests/` | モジュラー敵対的検証スイート（`tests/jot_adversarial_tests.cpp` + `tests/jot_tests_phase5.cpp`, 68 スイート + `--review` 全検査） |
 | `scripts/` | Windows / Linux ビルド、3 段ブートストラップ、脱 C++ ブートストラップ、Wasm OS ビルド、衛生検査 |
 | `docs/` | 設計書・ベンチマーク総括レポート・フェーズ別仕様・図版アセット |
 
@@ -187,7 +187,7 @@ CXX=g++-13 bash scripts/bootstrap_pure.sh --out-dir bin/pure
 
 - **汎用アプリケーション開発**：人間向けの表現力・エコシステム・パッケージ管理・IDE 統合の面では、C / C++ / Rust などの既存汎用言語が適しています。`jot` は検証可能な計算核、サンドボックス実行、AI 合成の受け皿としての明確な契約境界を重視しています。
 - **GPU 混合精度・Tensor Core**：`JOT-PTX-CERT/1` およびワープエミュレータは IEEE-754 FP16/BF16、Ampere+ `cp.async`、Tensor Core `mma.sync.aligned.m16n8k16.row.col.f32.{f16,bf16}` を検証・実行可能（実機 NVIDIA RTX 4070 Ti SUPER Tensor Core とビット一致検証済み）ですが、高水準 `.jots` からの自動 Tensor Core ローワリングは今後の拡張領域です。
-- **ネットワーク・非同期 I/O**：ゼロ libc の TCP/UDP、ノンブロッキング `cap.net_poll`（`poll`/`WSAPoll`）、HTTP/1.1、および純粋 `.jots` 製 RFC 7748 X25519 + RFC 8446 TLS 1.3 鍵導出／ChaCha20-Poly1305 AEAD レコード層（`lib/tls13.jots`）を備えていますが、X.509 PKI 証明書チェーン検証やカーネル `io_uring` / `IOCP` は未実装です。
+- **ネットワーク・非同期 I/O**：ゼロ libc の TCP/UDP、ノンブロッキング `cap.net_poll`（`poll`/`WSAPoll`）、HTTP/1.1、および純粋 `.jots` 製 RFC 7748 X25519 + フル RFC 8446 TLS 1.3 クライアントハンドシェイク（`ClientHello` / `ServerHello` / `Finished` HMAC 認証 / `TLS_CHACHA20_POLY1305_SHA256`、`examples/cli_tls13_client.jots` で OpenSSL 3 との実通信確認済み）を備えていますが、X.509 PKI ルート CA 証明書チェーン検証やカーネル `io_uring` / `IOCP` は未実装です。
 - **未対応アーキテクチャ**：現時点のネイティブ出力は x86-64・ARM64・NVIDIA PTX・WebAssembly 1.0 です。RISC-V（RVV）などは未実装です。
 
 ---

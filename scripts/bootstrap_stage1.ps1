@@ -40,7 +40,16 @@ $Jot  = Join-Path $Root 'bin\jot.exe'
 if (-not (Test-Path $Jot)) { throw "[stage1] $Jot not found: run scripts\build.ps1 first" }
 $Tmp = Join-Path $env:TEMP ('jot_stage1_' + [guid]::NewGuid().ToString('N'))
 
-function Get-Sha([string]$Path) { (Get-FileHash -Algorithm SHA256 -LiteralPath $Path).Hash.ToLowerInvariant() }
+function Get-Sha([string]$Path) {
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $fs = [System.IO.File]::OpenRead($Path)
+        try { [System.BitConverter]::ToString($sha.ComputeHash($fs)).Replace('-', '').ToLowerInvariant() }
+        finally { $fs.Dispose() }
+    } finally {
+        $sha.Dispose()
+    }
+}
 
 # Runs a program with exact arguments (none contains a quote) and an empty stdin: exit code and raw stdout.
 function Invoke-Exe([string]$Exe, [string[]]$Arguments, [string]$Dir) {

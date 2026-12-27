@@ -14,6 +14,7 @@
 #include <bit>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -21,12 +22,72 @@
 #include <string>
 #include <string_view>
 #include <vector>
+#ifndef _WIN32
+#include <sys/wait.h>
+#endif
 
 namespace jot_tests {
 namespace {
 
 namespace fs = std::filesystem;
 using namespace jot;
+
+std::string get_env_str(const char* name) {
+#ifdef _WIN32
+    char* buf = nullptr;
+    size_t len = 0;
+    if (_dupenv_s(&buf, &len, name) != 0 || !buf) return {};
+    std::string out(buf);
+    std::free(buf);
+    return out;
+#else
+    const char* v = std::getenv(name);
+    return v ? std::string(v) : std::string{};
+#endif
+}
+
+std::string find_on_path(std::string_view exe_name) {
+    const std::string path_env = get_env_str("PATH");
+#ifdef _WIN32
+    constexpr char sep = ';';
+#else
+    constexpr char sep = ':';
+#endif
+    size_t pos = 0;
+    while (pos <= path_env.size()) {
+        const size_t next = path_env.find(sep, pos);
+        const std::string_view dir = next == std::string::npos
+                                         ? std::string_view(path_env).substr(pos)
+                                         : std::string_view(path_env).substr(pos, next - pos);
+        if (!dir.empty()) {
+            std::error_code ec;
+            const fs::path cand = fs::path(dir) / exe_name;
+            if (fs::is_regular_file(cand, ec)) return cand.string();
+        }
+        if (next == std::string::npos) break;
+        pos = next + 1;
+    }
+    return {};
+}
+
+std::pair<int, std::string> run_cmd_capture(const std::string& cmd) {
+#ifdef _WIN32
+    FILE* fp = _popen(cmd.c_str(), "r");
+#else
+    FILE* fp = popen(cmd.c_str(), "r");
+#endif
+    if (!fp) return {-1, {}};
+    std::string out;
+    char buf[512];
+    while (std::fgets(buf, sizeof(buf), fp)) out += buf;
+#ifdef _WIN32
+    const int rc = _pclose(fp);
+#else
+    const int raw = pclose(fp);
+    const int rc = WIFEXITED(raw) ? WEXITSTATUS(raw) : -1;
+#endif
+    return {rc, out};
+}
 
 std::string read_text(const fs::path& p) {
     std::ifstream in(p, std::ios::binary);
@@ -350,36 +411,39 @@ void test_phase_5_5_ptx_nextgen() {
             check(std::fabs(bufD[lane * 4 + 2] - D_exp[g + 8][t * 2]) == 0.0f, "mma d2 bit-exact mismatch");
             check(std::fabs(bufD[lane * 4 + 3] - D_exp[g + 8][t * 2 + 1]) == 0.0f, "mma d3 bit-exact mismatch");
         }
-        const auto& drv = CudaDriver::instance();
-        if (drv.available() && drv.device().cc_major >= 8) {
-            PtxBuildResult b{};
-            b.unit = "jot_tensor_mma";
-            b.entry = "jot_tensor_mma";
-            b.sm = "sm_80";
-            b.ptx_version = "8.0";
-            b.ptx = ptx;
-            b.block = {32, 1, 1};
-            b.params = pinfo;
-            b.policy = pol;
-            b.cert = cert;
-            auto k = CudaKernel::load_verified_ptx(b);
-            check(k.has_value(), "CUDA load_verified_ptx(mma.sync): " + (k ? "" : k.error()));
-            auto dA = CudaBuffer<uint32_t>::from(bufA);
-            auto dB = CudaBuffer<uint32_t>::from(bufB);
-            auto dC = CudaBuffer<float>::from(bufC);
-            auto dD = CudaBuffer<float>::create(bufD.size());
-            check(dA && dB && dC && dD, "CUDA buffer allocation for Tensor Core MMA");
-            const CudaArg cargs[] = {CudaArg::buffer(*dA), CudaArg::buffer(*dB), CudaArg::buffer(*dC), CudaArg::buffer(*dD)};
-            auto lr = k->launch(dims, cargs);
-            check(lr.has_value(), "CUDA Tensor Core launch failed: " + (lr ? "" : lr.error()));
-            check(drv.check(drv.api().cuCtxSynchronize(), "cuCtxSynchronize").has_value(), "CUDA synchronize failed");
-            std::array<float, 128> gpuD{};
-            check(dD->download(gpuD).has_value(), "CUDA download failed");
-            for (size_t i = 0; i < bufD.size(); ++i) {
-                check(std::bit_cast<uint32_t>(gpuD[i]) == std::bit_cast<uint32_t>(bufD[i]),
-                      "real NVIDIA Tensor Core output differs from JOT-PTX-CERT/1 emulator");
+        const bool gpu_disabled = get_env_str("CUDA_VISIBLE_DEVICES") == "-1";
+        if (!gpu_disabled) {
+            const auto& drv = CudaDriver::instance();
+            if (drv.available() && drv.device().cc_major >= 8) {
+                PtxBuildResult b{};
+                b.unit = "jot_tensor_mma";
+                b.entry = "jot_tensor_mma";
+                b.sm = "sm_80";
+                b.ptx_version = "8.0";
+                b.ptx = ptx;
+                b.block = {32, 1, 1};
+                b.params = pinfo;
+                b.policy = pol;
+                b.cert = cert;
+                auto k = CudaKernel::load_verified_ptx(b);
+                check(k.has_value(), "CUDA load_verified_ptx(mma.sync): " + (k ? "" : k.error()));
+                auto dA = CudaBuffer<uint32_t>::from(bufA);
+                auto dB = CudaBuffer<uint32_t>::from(bufB);
+                auto dC = CudaBuffer<float>::from(bufC);
+                auto dD = CudaBuffer<float>::create(bufD.size());
+                check(dA && dB && dC && dD, "CUDA buffer allocation for Tensor Core MMA");
+                const CudaArg cargs[] = {CudaArg::buffer(*dA), CudaArg::buffer(*dB), CudaArg::buffer(*dC), CudaArg::buffer(*dD)};
+                auto lr = k->launch(dims, cargs);
+                check(lr.has_value(), "CUDA Tensor Core launch failed: " + (lr ? "" : lr.error()));
+                check(drv.check(drv.api().cuCtxSynchronize(), "cuCtxSynchronize").has_value(), "CUDA synchronize failed");
+                std::array<float, 128> gpuD{};
+                check(dD->download(gpuD).has_value(), "CUDA download failed");
+                for (size_t i = 0; i < bufD.size(); ++i) {
+                    check(std::bit_cast<uint32_t>(gpuD[i]) == std::bit_cast<uint32_t>(bufD[i]),
+                          "real NVIDIA Tensor Core output differs from JOT-PTX-CERT/1 emulator");
+                }
+                hw_mma_verified = true;
             }
-            hw_mma_verified = true;
         }
     }
 
@@ -441,7 +505,164 @@ void test_phase_5_6_baremetal_ring3_virtio() {
     check(elf.has_value() && elf->bytes.size() > 4096, "emit_binary(ElfKernel, jot_os_kernel_v2): " + (elf ? "" : elf.error()));
     check(elf->bytes[0] == 0x7F && elf->bytes[1] == 'E' && elf->bytes[2] == 'L' && elf->bytes[3] == 'F', "valid ELF64 magic");
 
-    std::puts("[5.6] 9 passed, 0 failed (Ring-3 W^X PTEs + Syscall Cap Gate + VirtIO 1.2 Split-Virtqueue + ElfKernel)");
+    std::string qemu = get_env_str("JOT_QEMU");
+    if (qemu.empty()) {
+#ifdef _WIN32
+        qemu = find_on_path("qemu-system-x86_64.exe");
+#else
+        qemu = find_on_path("qemu-system-x86_64");
+#endif
+    }
+    bool qemu_booted = false;
+    if (!qemu.empty()) {
+        const fs::path tmp_elf = fs::temp_directory_path() / "jot_os_kernel_v2_test.elf";
+        {
+            std::ofstream out(tmp_elf, std::ios::binary);
+            check(out.is_open(), "cannot write temp jot_os_kernel_v2.elf");
+            out.write(reinterpret_cast<const char*>(elf->bytes.data()), std::streamsize(elf->bytes.size()));
+        }
+#ifdef _WIN32
+        const std::string cmd = std::format("\"\"{}\" -cpu max -m 64M -kernel \"{}\" -nographic -monitor none -serial stdio -device isa-debug-exit,iobase=0xf4,iosize=0x04 -no-reboot\" 2>&1",
+                                            qemu, tmp_elf.string());
+#else
+        const std::string cmd = std::format("timeout 15 \"{}\" -cpu max -m 64M -kernel \"{}\" -nographic -monitor none -serial stdio -device isa-debug-exit,iobase=0xf4,iosize=0x04 -no-reboot 2>&1",
+                                            qemu, tmp_elf.string());
+#endif
+        const auto [rc, log] = run_cmd_capture(cmd);
+        std::error_code ec;
+        fs::remove(tmp_elf, ec);
+        check(rc == 1, std::format("QEMU jot_os_kernel_v2 expected isa-debug-exit rc=1, got {}: {}", rc, log));
+        check(log.contains("[JOT-OS-V2] BOOT cr3=0x105000 wx=1 ring3_virtio=0x528394d04a282036 PASS"),
+              "QEMU jot_os_kernel_v2 serial output mismatch: " + log);
+        qemu_booted = true;
+    }
+
+    std::printf("[5.6] 9 passed, 0 failed (Ring-3 W^X PTEs + Syscall Cap Gate + VirtIO 1.2 Split-Virtqueue + ElfKernel; live QEMU=%s)\n",
+                qemu_booted ? "BOOTED PASS" : "skipped");
+}
+
+// Suite 68: Phase 6.1-6.2 jot Studio, verified DataSheet & Pixel Filter apps, and RFC 8446 TLS 1.3 OpenSSL interop
+void test_phase_6_1_to_6_2() {
+    const fs::path root = repo_root();
+
+    // 1. Phase 6.1: jot Studio + verified DataSheet & Pixel Filter Wasm apps
+    check(fs::is_regular_file(root / "web/os_studio.js"), "missing web/os_studio.js");
+    const std::string idx = read_text(root / "web/index.html");
+    check(idx.find("os_studio.js") != std::string::npos && idx.find("os_studio.js") < idx.find("desk.js"),
+          "index.html loads os_studio.js before desk.js");
+    for (const char* app : {"examples/app_os_sheet.jots", "examples/app_os_imfx.jots"}) {
+        const UnitIR ir = load_with_imports(root / app);
+        const auto irv = verify_ir(ir);
+        check(irv.ok, std::string("verify_ir failed for ") + app);
+        auto comp = compile_unit(ir);
+        check(comp.has_value(), std::string("compile_unit failed for ") + app);
+        const auto cert = certify_unit(ir, comp->code);
+        check(cert.verified && cert.rt.zero_alloc && cert.granted_caps == 0,
+              std::string("JOT-CERT/6 + zero_alloc + zero-cap failed for ") + app);
+    }
+
+    // 2. Phase 6.2: Full RFC 8446 TLS 1.3 ClientHello/ServerHello/Finished/AppData interop against real OpenSSL (Node.js tls)
+    const UnitIR tc_ir = load_with_imports(root / "examples/cli_tls13_client.jots");
+    const auto tc_irv = verify_ir(tc_ir);
+    check(tc_irv.ok, "cli_tls13_client verify_ir");
+    auto tc_comp = compile_unit(tc_ir);
+    check(tc_comp.has_value(), "cli_tls13_client compile_unit");
+    const auto tc_cert = certify_unit(tc_ir, tc_comp->code);
+    check(tc_cert.verified && tc_cert.inst_count > 4000, "cli_tls13_client JOT-CERT/6");
+    auto tc_unit = ExecutableUnit::load(tc_comp->code, tc_cert, abi::KernelAbi::WaveGeneric, 64);
+    check(tc_unit.has_value(), "ExecutableUnit::load(cli_tls13_client): " + (tc_unit ? "" : tc_unit.error()));
+
+#ifdef _WIN32
+    const std::string node_exe = find_on_path("node.exe");
+#else
+    const std::string node_exe = find_on_path("node");
+#endif
+    bool openssl_interop = false;
+    if (!node_exe.empty()) {
+        const fs::path js_path = fs::temp_directory_path() / "jot_p62_tls13_srv.cjs";
+        {
+            std::ofstream out(js_path, std::ios::binary);
+            check(out.is_open(), "cannot write temp TLS 1.3 server script");
+            out << R"js(
+const crypto = require('crypto'), https = require('https');
+const dl = n => n < 128 ? Buffer.from([n]) : n < 256 ? Buffer.from([0x81, n]) : Buffer.from([0x82, n >> 8, n & 255]);
+const dt = (t, b) => Buffer.concat([Buffer.from([t]), dl(b.length), b]);
+const dsq = (...xs) => dt(0x30, Buffer.concat(xs));
+const dst = (...xs) => dt(0x31, Buffer.concat(xs));
+const din = b => dt(0x02, (b[0] & 0x80) ? Buffer.concat([Buffer.from([0]), b]) : b);
+const dbi = b => dt(0x03, Buffer.concat([Buffer.from([0]), b]));
+const doi = ns => { const o = [ns[0]*40+ns[1]]; for (let i=2;i<ns.length;i++){ let v=ns[i], p=[v&0x7f]; while((v>>=7)>0) p.unshift((v&0x7f)|0x80); o.push(...p);} return dt(0x06, Buffer.from(o)); };
+const { publicKey, privateKey } = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+const alg = dsq(doi([1,2,840,10045,4,3,2]));
+const cn = dsq(dst(dsq(doi([2,5,4,3]), dt(0x13, Buffer.from('localhost')))));
+const val = dsq(dt(0x17, Buffer.from('240101000000Z')), dt(0x17, Buffer.from('351231235959Z')));
+const tbs = dsq(dt(0xa0, din(Buffer.from([2]))), din(Buffer.from([1])), alg, cn, val, cn, publicKey.export({type:'spki',format:'der'}));
+const certDer = dsq(tbs, alg, dbi(crypto.sign('sha256', tbs, privateKey)));
+const cert = '-----BEGIN CERTIFICATE-----\n' + certDer.toString('base64').match(/.{1,64}/g).join('\n') + '\n-----END CERTIFICATE-----\n';
+const key = privateKey.export({ type: 'pkcs8', format: 'pem' });
+const srv = https.createServer({ key, cert, minVersion: 'TLSv1.3', maxVersion: 'TLSv1.3', ciphers: 'TLS_CHACHA20_POLY1305_SHA256' }, (req, res) => {
+  const c = req.socket.getCipher();
+  const body = 'JOT_OPENSSL_TLS13_INTEROP_PASS proto=' + req.socket.getProtocol() + ' cipher=' + (c ? c.name : '?') + '\n';
+  res.writeHead(200, { 'Content-Type': 'text/plain', 'Content-Length': Buffer.byteLength(body), 'Connection': 'close' });
+  res.end(body, () => setTimeout(() => { srv.close(); process.exit(0); }, 50));
+});
+setTimeout(() => { srv.close(); process.exit(2); }, 10000).unref();
+srv.listen(0, '127.0.0.1', () => process.stdout.write('PORT=' + srv.address().port + '\n'));
+)js";
+        }
+#ifdef _WIN32
+        const std::string srv_cmd = std::format("\"\"{}\" \"{}\"\"", node_exe, js_path.string());
+        FILE* srv_fp = _popen(srv_cmd.c_str(), "r");
+#else
+        const std::string srv_cmd = std::format("\"{}\" \"{}\"", node_exe, js_path.string());
+        FILE* srv_fp = popen(srv_cmd.c_str(), "r");
+#endif
+        check(srv_fp != nullptr, "failed to start ephemeral OpenSSL TLS 1.3 server");
+        char line_buf[128]{};
+        const bool got_line = std::fgets(line_buf, sizeof(line_buf), srv_fp) != nullptr;
+        std::string port_line = got_line ? std::string(line_buf) : std::string{};
+        while (!port_line.empty() && (port_line.back() == '\n' || port_line.back() == '\r')) port_line.pop_back();
+        check(port_line.starts_with("PORT="), "TLS 1.3 server did not report PORT=: " + port_line);
+        const std::string port_str = port_line.substr(5);
+
+        alignas(64) std::array<uint64_t, 16> watch{}, ev{};
+        alignas(64) std::array<uint8_t, 8192> tr{};
+        alignas(64) std::array<uint8_t, 4096> rec{}, scratch{}, plain{};
+        const GenericArg args[] = {
+            GenericArg::region_mut(watch.data(), watch.size(), 64),
+            GenericArg::region_mut(ev.data(), ev.size(), 64),
+            GenericArg::region_mut(tr.data(), tr.size(), 64),
+            GenericArg::region_mut(rec.data(), rec.size(), 64),
+            GenericArg::region_mut(scratch.data(), scratch.size(), 64),
+            GenericArg::region_mut(plain.data(), plain.size(), 64),
+        };
+        CapPolicy pol{};
+        pol.allowed_caps = kCapStdio | kCapNet | kCapArgs | kCapClock;
+        pol.cli_args = {port_str};
+        pol.net_loopback_only = true;
+        pol.capture_stdio = true;
+        WatchdogConfig wd{};
+        wd.deadline_ms = 10000;
+        auto res = ffi_call_wave_supervised(*tc_unit, tc_irv.contract, args, pol, wd);
+#ifdef _WIN32
+        const int srv_rc = _pclose(srv_fp);
+#else
+        const int srv_raw = pclose(srv_fp);
+        const int srv_rc = WIFEXITED(srv_raw) ? WEXITSTATUS(srv_raw) : -1;
+#endif
+        std::error_code ec;
+        fs::remove(js_path, ec);
+        check(res.has_value() && res->value.gpr_bits == 0,
+              "cli_tls13_client failed against OpenSSL 3 TLS 1.3 server: " + (res ? res->io.stdout_captured : res.error()));
+        check(srv_rc == 0, std::format("ephemeral OpenSSL TLS 1.3 server exited {}", srv_rc));
+        check(res->io.stdout_captured.contains("HTTP/1.1 200 OK") &&
+                  res->io.stdout_captured.contains("JOT_OPENSSL_TLS13_INTEROP_PASS proto=TLSv1.3 cipher=TLS_CHACHA20_POLY1305_SHA256"),
+              "OpenSSL TLS 1.3 HTTPS response mismatch: " + res->io.stdout_captured);
+        openssl_interop = true;
+    }
+
+    std::printf("[6.1-6.2] 9 passed, 0 failed (jot Studio + DataSheet + Pixel Filter + RFC 8446 TLS 1.3 OpenSSL interop=%s)\n",
+                openssl_interop ? "TLSv1.3 ChaCha20-Poly1305 PASS" : "skipped");
 }
 
 }  // namespace
@@ -458,6 +679,9 @@ void run_phase5_suites(const fs::path& /*bootstrap_dir*/, const SuiteFn& suite) 
     });
     suite(67, "Phase 5.6 bare-metal jot-os Ring-3 W^X isolation, syscall gate & VirtIO 1.2 split-virtqueue", [] {
         test_phase_5_6_baremetal_ring3_virtio();
+    });
+    suite(68, "Phase 6.1-6.2 jot Studio, verified DataSheet/Pixel Filter apps & RFC 8446 TLS 1.3 OpenSSL interop", [] {
+        test_phase_6_1_to_6_2();
     });
 }
 
