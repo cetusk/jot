@@ -194,8 +194,6 @@ function extractJotsSource(raw) {
     const start = text.search(/^@(?:import|module|unit)\b/m);
     if (start >= 0) text = text.slice(start).trim();
   }
-  // Strip accidental C++/shell comments that models occasionally emit outside strings
-  text = text.split('\n').filter(line => !/^\s*(?:\/\/|#)/.test(line)).join('\n');
   return text.trim() + '\n';
 }
 

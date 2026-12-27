@@ -1001,6 +1001,7 @@
   }
 
   async function openApp(appId, opts = {}) {
+    if (appId === 'studio') return openStudioWindow(opts.preset || 'wave');
     if (appId === 'browser') return openBrowserWindow(opts.url || 'jot://home');
     if (appId === 'files') return openFilesWindow();
     if (appId === 'notes') return openNotesWindow(opts.path);
@@ -4075,6 +4076,13 @@
     createOrFocusWindow, renderSafeMarkdown, saveVault, getLastVaultInfo: () => lastVaultInfo,
   });
   const openBrowserWindow = (initialUrl = "jot://home") => browserMod.openBrowserWindow(initialUrl);
+
+  // ---- 7B. Interactive 4-Layer Synthesis & SMT Proof Studio (web/os_studio.js) ---------------------------------
+  const studioMod = window.jotOsStudio.create({
+    icUi, getSettings: () => osSettings, notify, createOrFocusWindow, verifyJotsSource,
+    registerAppInLibrary, openApp, fetchBuiltinSource, starterTemplate: JOTS_STARTER_TEMPLATE,
+  });
+  const openStudioWindow = (preset = 'wave') => studioMod.openStudioWindow(preset);
 
   // ---- Command Rail, Bottom Status Strip, Volume Popover & Quick Command Palette -------------------------------
   function allDesktopItems() {

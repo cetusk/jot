@@ -1,0 +1,385 @@
+@import "lib/gfx2d.jots"
+@import "lib/ui.jots"
+@module app_os_sheet_mod
+@unit app_os_sheet
+@cap.grant(none)
+
+@const bytes SH_INIT = hex(0c12191f0e16131c090f1d220b141826)
+@const bytes SH_COLS = utf8("ABCD")
+@const bytes SH_BTNS = utf8("+-CR")
+
+@fn sh_reset(State:region_mut<u64,8192>) -> void {
+  proof.stack_bound(256)
+  %ll:u64 = const.len(SH_INIT)
+  %z:u64 = const.u64(0)
+  wave.while iter(%i = %z) -> (%iE) {
+    proof.terminates(max_steps = 16)
+    %go:bool = cmp.lt(%i, 16)
+    wave.cond(%go)
+    proof.bounds(%i < %ll)
+    %b:u8 = const.load<u8>(SH_INIT, %i)
+    %v:u64 = cast.zext<u64>(%b)
+    %idx:u64 = iadd(16, %i)
+    proof.bounds(%idx < 8192)
+    store.scalar(State, %idx, %v)
+    %i1:u64 = iadd(%i, 1)
+    wave.yield(%i1)
+  }
+  store.scalar(State, 1, 0)
+  store.scalar(State, 2, 1)
+  wave.return_void
+}
+
+@fn sh_edit(State:region_mut<u64,8192>, Keys:u64, prev_k:u64, Ptr:u64, click_edge:u64) -> void {
+  proof.stack_bound(512)
+  %sel:u64 = load.scalar<u64>(State, 1)
+  %sel_ok:bool = cmp.lt(%sel, 16)
+  %s0:u64 = select.scalar(%sel_ok, %sel, 0)
+  %k_l:u64 = call.direct(ui_key_edge, Keys, prev_k, 0)
+  %k_r:u64 = call.direct(ui_key_edge, Keys, prev_k, 1)
+  %k_u:u64 = call.direct(ui_key_edge, Keys, prev_k, 2)
+  %k_d:u64 = call.direct(ui_key_edge, Keys, prev_k, 3)
+  %k_sp:u64 = call.direct(ui_key_edge, Keys, prev_k, 4)
+  %k_bs:u64 = call.direct(ui_key_edge, Keys, prev_k, 5)
+  %c_col:u64 = bit.and(%s0, 3)
+  %c_row:u64 = bit.shr(%s0, 2)
+  %dl:bool = cmp.ne(%k_l, 0)
+  %dr:bool = cmp.ne(%k_r, 0)
+  %du:bool = cmp.ne(%k_u, 0)
+  %dd:bool = cmp.ne(%k_d, 0)
+  %c_l1:u64 = isub(%c_col, 1)
+  %c_l_ok:bool = cmp.gt(%c_col, 0)
+  %c_l:u64 = select.scalar(%c_l_ok, %c_l1, 0)
+  %c_r1:u64 = iadd(%c_col, 1)
+  %c_r_ok:bool = cmp.lt(%c_col, 3)
+  %c_r:u64 = select.scalar(%c_r_ok, %c_r1, 3)
+  %nc0:u64 = select.scalar(%dl, %c_l, %c_col)
+  %nc1:u64 = select.scalar(%dr, %c_r, %nc0)
+  %r_u1:u64 = isub(%c_row, 1)
+  %r_u_ok:bool = cmp.gt(%c_row, 0)
+  %r_u:u64 = select.scalar(%r_u_ok, %r_u1, 0)
+  %r_d1:u64 = iadd(%c_row, 1)
+  %r_d_ok:bool = cmp.lt(%c_row, 3)
+  %r_d:u64 = select.scalar(%r_d_ok, %r_d1, 3)
+  %nr0:u64 = select.scalar(%du, %r_u, %c_row)
+  %nr1:u64 = select.scalar(%dd, %r_d, %nr0)
+  %nr4:u64 = bit.shl(%nr1, 2)
+  %s1:u64 = iadd(%nr4, %nc1)
+  store.scalar(State, 1, %s1)
+
+  %cidx:u64 = iadd(16, %s1)
+  proof.bounds(%cidx < 8192)
+  %cur:u64 = load.scalar<u64>(State, %cidx)
+  %sp_dn:bool = cmp.ne(%k_sp, 0)
+  %bs_dn:bool = cmp.ne(%k_bs, 0)
+  %p1:u64 = iadd(%cur, 5)
+  %p1_ok:bool = cmp.le(%p1, 99)
+  %p1c:u64 = select.scalar(%p1_ok, %p1, 99)
+  %v1:u64 = select.scalar(%sp_dn, %p1c, %cur)
+  %v2:u64 = select.scalar(%bs_dn, 0, %v1)
+  store.scalar(State, %cidx, %v2)
+
+  %z0:u64 = const.u64(0)
+  wave.while iter(%d = %z0) -> (%dE) {
+    proof.terminates(max_steps = 10)
+    %gd:bool = cmp.lt(%d, 10)
+    wave.cond(%gd)
+    %bit:u64 = iadd(8, %d)
+    %ke:u64 = call.direct(ui_key_edge, Keys, prev_k, %bit)
+    %hit:bool = cmp.ne(%ke, 0)
+    wave.if (%hit) {
+      %oldv:u64 = load.scalar<u64>(State, %cidx)
+      %m10:u64 = imul(%oldv, 10)
+      %nv:u64 = iadd(%m10, %d)
+      %ok99:bool = cmp.le(%nv, 99)
+      %finalv:u64 = select.scalar(%ok99, %nv, %d)
+      store.scalar(State, %cidx, %finalv)
+    }
+    %d1:u64 = iadd(%d, 1)
+    wave.yield(%d1)
+  }
+
+  %ce:bool = cmp.ne(click_edge, 0)
+  wave.if (%ce) {
+    %px:u64 = call.direct(ui_ptr_x, Ptr)
+    %py:u64 = call.direct(ui_ptr_y, Ptr)
+    %z1:u64 = const.u64(0)
+    wave.while iter(%ci = %z1) -> (%ciE) {
+      proof.terminates(max_steps = 16)
+      %gc:bool = cmp.lt(%ci, 16)
+      wave.cond(%gc)
+      %rr:u64 = bit.shr(%ci, 2)
+      %cc:u64 = bit.and(%ci, 3)
+      %cx0:u64 = imul(%cc, 46)
+      %cx:u64 = iadd(18, %cx0)
+      %cy0:u64 = imul(%rr, 22)
+      %cy:u64 = iadd(42, %cy0)
+      %in_c:u64 = call.direct(ui_in_rect, %px, %py, %cx, %cy, 42, 18)
+      %hit_c:bool = cmp.ne(%in_c, 0)
+      wave.if (%hit_c) {
+        store.scalar(State, 1, %ci)
+      }
+      %ci1:u64 = iadd(%ci, 1)
+      wave.yield(%ci1)
+    }
+  }
+  wave.return_void
+}
+
+@fn sh_draw(Fb:region_mut<u32,65536>, State:region_mut<u64,8192>, Ptr:u64, click_edge:u64) -> u64 {
+  proof.stack_bound(2048)
+  %bg:u32 = call.direct(gfx_rgb, 11, 15, 24)
+  %hdr:u32 = call.direct(gfx_rgb, 24, 34, 52)
+  %cell:u32 = call.direct(gfx_rgb, 20, 28, 42)
+  %sel_c:u32 = call.direct(gfx_rgb, 36, 78, 108)
+  %sum_c:u32 = call.direct(gfx_rgb, 24, 48, 46)
+  %bdr:u32 = call.direct(gfx_rgb, 62, 86, 116)
+  %hi:u32 = call.direct(gfx_rgb, 78, 214, 232)
+  %amb:u32 = call.direct(gfx_rgb, 244, 182, 74)
+  %txt:u32 = call.direct(gfx_rgb, 236, 244, 255)
+  %dim:u32 = call.direct(gfx_rgb, 140, 162, 190)
+  call.direct(gfx_clear, Fb, 65536, %bg)
+
+  call.direct(gfx_rect, Fb, 65536, 256, 256, 6, 6, 244, 24, %hdr)
+  call.direct(gfx_glyph, Fb, 65536, 256, 256, 12, 14, 83, %hi, 1)
+  call.direct(gfx_glyph, Fb, 65536, 256, 256, 20, 14, 72, %hi, 1)
+  call.direct(gfx_glyph, Fb, 65536, 256, 256, 28, 14, 69, %hi, 1)
+  call.direct(gfx_glyph, Fb, 65536, 256, 256, 36, 14, 69, %hi, 1)
+  call.direct(gfx_glyph, Fb, 65536, 256, 256, 44, 14, 84, %hi, 1)
+
+  %sel:u64 = load.scalar<u64>(State, 1)
+  %sel_ok:bool = cmp.lt(%sel, 16)
+  %s0:u64 = select.scalar(%sel_ok, %sel, 0)
+  %cidx:u64 = iadd(16, %s0)
+  proof.bounds(%cidx < 8192)
+  %ce:bool = cmp.ne(click_edge, 0)
+  %wh:u64 = call.direct(ui_pack4, 256, 256, 0, 0)
+  %btl:u64 = const.len(SH_BTNS)
+  %zb:u64 = const.u64(0)
+  wave.while iter(%bi = %zb) -> (%biE) {
+    proof.terminates(max_steps = 4)
+    %gb:bool = cmp.lt(%bi, 4)
+    wave.cond(%gb)
+    %bx0:u64 = imul(%bi, 28)
+    %bx:u64 = iadd(136, %bx0)
+    %rc:u64 = call.direct(ui_pack4, %bx, 9, 24, 18)
+    %dn:u64 = call.direct(ui_button, Fb, 65536, %wh, %rc, Ptr, %cell, %hi, %bdr)
+    proof.bounds(%bi < %btl)
+    %ch8:u8 = const.load<u8>(SH_BTNS, %bi)
+    %ch:u64 = cast.zext<u64>(%ch8)
+    %tx:u64 = iadd(%bx, 9)
+    call.direct(gfx_glyph, Fb, 65536, 256, 256, %tx, 14, %ch, %txt, 1)
+    %dn_b:bool = cmp.ne(%dn, 0)
+    %clicked:bool = bit.and(%ce, %dn_b)
+    wave.if (%clicked) {
+      %cv:u64 = load.scalar<u64>(State, %cidx)
+      %is0:bool = cmp.eq(%bi, 0)
+      %is1:bool = cmp.eq(%bi, 1)
+      %is2:bool = cmp.eq(%bi, 2)
+      wave.if (%is0) {
+        %np:u64 = iadd(%cv, 1)
+        %okp:bool = cmp.le(%np, 99)
+        %nv0:u64 = select.scalar(%okp, %np, 99)
+        store.scalar(State, %cidx, %nv0)
+      }
+      wave.if (%is1) {
+        %okm:bool = cmp.gt(%cv, 0)
+        %nm:u64 = isub(%cv, 1)
+        %nv1:u64 = select.scalar(%okm, %nm, 0)
+        store.scalar(State, %cidx, %nv1)
+      }
+      wave.if (%is2) {
+        store.scalar(State, %cidx, 0)
+      }
+      %is3:bool = cmp.eq(%bi, 3)
+      wave.if (%is3) {
+        call.direct(sh_reset, State)
+      }
+    }
+    %bi1:u64 = iadd(%bi, 1)
+    wave.yield(%bi1)
+  }
+
+  %cll:u64 = const.len(SH_COLS)
+  %zc:u64 = const.u64(0)
+  wave.while iter(%c = %zc) -> (%cE) {
+    proof.terminates(max_steps = 4)
+    %gc:bool = cmp.lt(%c, 4)
+    wave.cond(%gc)
+    proof.bounds(%c < %cll)
+    %cch8:u8 = const.load<u8>(SH_COLS, %c)
+    %cch:u64 = cast.zext<u64>(%cch8)
+    %x0:u64 = imul(%c, 46)
+    %x:u64 = iadd(36, %x0)
+    call.direct(gfx_glyph, Fb, 65536, 256, 256, %x, 33, %cch, %dim, 1)
+    %c1:u64 = iadd(%c, 1)
+    wave.yield(%c1)
+  }
+  call.direct(gfx_glyph, Fb, 65536, 256, 256, 212, 33, 83, %amb, 1)
+  call.direct(gfx_glyph, Fb, 65536, 256, 256, 220, 33, 85, %amb, 1)
+  call.direct(gfx_glyph, Fb, 65536, 256, 256, 228, 33, 77, %amb, 1)
+
+  %z0:u64 = const.u64(0)
+  wave.while iter(%r = %z0, %grand = %z0) -> (%rE, %grandE) {
+    proof.terminates(max_steps = 4)
+    %gr:bool = cmp.lt(%r, 4)
+    wave.cond(%gr)
+    %ry0:u64 = imul(%r, 22)
+    %ry:u64 = iadd(42, %ry0)
+    %rnum:u64 = iadd(49, %r)
+    %ty:u64 = iadd(%ry, 6)
+    call.direct(gfx_glyph, Fb, 65536, 256, 256, 8, %ty, %rnum, %dim, 1)
+    wave.while iter(%cc = %z0, %rsum = %z0) -> (%ccE, %rsumE) {
+      proof.terminates(max_steps = 4)
+      %gcc:bool = cmp.lt(%cc, 4)
+      wave.cond(%gcc)
+      %r4:u64 = bit.shl(%r, 2)
+      %ci:u64 = iadd(%r4, %cc)
+      %si:u64 = iadd(16, %ci)
+      proof.bounds(%si < 8192)
+      %val:u64 = load.scalar<u64>(State, %si)
+      %cx0:u64 = imul(%cc, 46)
+      %cx:u64 = iadd(18, %cx0)
+      %is_sel:bool = cmp.eq(%ci, %s0)
+      %bgc:u32 = select.scalar(%is_sel, %sel_c, %cell)
+      %bdc:u32 = select.scalar(%is_sel, %hi, %bdr)
+      call.direct(gfx_rect, Fb, 65536, 256, 256, %cx, %ry, 42, 18, %bgc)
+      call.direct(gfx_rect_outline, Fb, 65536, 256, 256, %cx, %ry, 42, 18, %bdc)
+      %vx:u64 = iadd(%cx, 12)
+      %u0:u64 = call.direct(gfx_u64, Fb, 65536, 256, 256, %vx, %ty, %val, %txt, 1)
+      %rsum1:u64 = iadd(%rsum, %val)
+      %cc1:u64 = iadd(%cc, 1)
+      wave.yield(%cc1, %rsum1)
+    }
+    call.direct(gfx_rect, Fb, 65536, 256, 256, 202, %ry, 46, 18, %sum_c)
+    call.direct(gfx_rect_outline, Fb, 65536, 256, 256, 202, %ry, 46, 18, %bdr)
+    %u1:u64 = call.direct(gfx_u64, Fb, 65536, 256, 256, 210, %ty, %rsumE, %amb, 1)
+    %g1:u64 = iadd(%grand, %rsumE)
+    %r1:u64 = iadd(%r, 1)
+    wave.yield(%r1, %g1)
+  }
+
+  call.direct(gfx_rect, Fb, 65536, 256, 256, 10, 136, 236, 110, %hdr)
+  call.direct(gfx_rect_outline, Fb, 65536, 256, 256, 10, 136, 236, 110, %bdr)
+  %u2:u64 = call.direct(gfx_u64, Fb, 65536, 256, 256, 198, 142, %grandE, %hi, 1)
+  call.direct(gfx_glyph, Fb, 65536, 256, 256, 18, 142, 84, %dim, 1)
+  call.direct(gfx_glyph, Fb, 65536, 256, 256, 26, 142, 79, %dim, 1)
+  call.direct(gfx_glyph, Fb, 65536, 256, 256, 34, 142, 84, %dim, 1)
+  call.direct(gfx_glyph, Fb, 65536, 256, 256, 42, 142, 65, %dim, 1)
+  call.direct(gfx_glyph, Fb, 65536, 256, 256, 50, 142, 76, %dim, 1)
+
+  %b0:u32 = call.direct(gfx_rgb, 64, 214, 224)
+  %b1:u32 = call.direct(gfx_rgb, 96, 168, 250)
+  %b2:u32 = call.direct(gfx_rgb, 244, 182, 74)
+  %b3:u32 = call.direct(gfx_rgb, 78, 216, 152)
+  wave.while iter(%col = %z0) -> (%colE) {
+    proof.terminates(max_steps = 4)
+    %gl:bool = cmp.lt(%col, 4)
+    wave.cond(%gl)
+    wave.while iter(%rr = %z0, %csum = %z0) -> (%rrE, %csumE) {
+      proof.terminates(max_steps = 4)
+      %gr2:bool = cmp.lt(%rr, 4)
+      wave.cond(%gr2)
+      %rr4:u64 = bit.shl(%rr, 2)
+      %idx2:u64 = iadd(%rr4, %col)
+      %si2:u64 = iadd(16, %idx2)
+      proof.bounds(%si2 < 8192)
+      %v2:u64 = load.scalar<u64>(State, %si2)
+      %cs1:u64 = iadd(%csum, %v2)
+      %rr1:u64 = iadd(%rr, 1)
+      wave.yield(%rr1, %cs1)
+    }
+    %h0:u64 = udiv.checked(%csumE, 5, 0)
+    %h_ok:bool = cmp.le(%h0, 74)
+    %bh:u64 = select.scalar(%h_ok, %h0, 74)
+    %bh_min:bool = cmp.lt(%bh, 4)
+    %bh2:u64 = select.scalar(%bh_min, 4, %bh)
+    %bary:u64 = isub(230, %bh2)
+    %barx0:u64 = imul(%col, 54)
+    %barx:u64 = iadd(26, %barx0)
+    %is_c1:bool = cmp.eq(%col, 1)
+    %is_c2:bool = cmp.eq(%col, 2)
+    %is_c3:bool = cmp.eq(%col, 3)
+    %bc1:u32 = select.scalar(%is_c1, %b1, %b0)
+    %bc2:u32 = select.scalar(%is_c2, %b2, %bc1)
+    %bc3:u32 = select.scalar(%is_c3, %b3, %bc2)
+    call.direct(gfx_rect, Fb, 65536, 256, 256, %barx, %bary, 34, %bh2, %bc3)
+    %lx:u64 = iadd(%barx, 6)
+    %u3:u64 = call.direct(gfx_u64, Fb, 65536, 256, 256, %lx, 234, %csumE, %txt, 1)
+    %col1:u64 = iadd(%col, 1)
+    wave.yield(%col1)
+  }
+  wave.return(%grandE)
+}
+
+@fn sh_step(Fb:region_mut<u32,65536>, State:region_mut<u64,8192>, Audio:region_mut<i32,1024>, Tick:u64, Ptr:u64, Keys:u64, ParamA:u64, ParamB:u64) -> u64 {
+  proof.stack_bound(2560)
+  %inited:u64 = load.scalar<u64>(State, 2)
+  %need_init:bool = cmp.eq(%inited, 0)
+  wave.if (%need_init) {
+    call.direct(sh_reset, State)
+  }
+  %prev_p:u64 = load.scalar<u64>(State, 3)
+  %prev_k:u64 = load.scalar<u64>(State, 4)
+  %pd:u64 = call.direct(ui_ptr_down, Ptr)
+  %prev_z:bool = cmp.eq(%prev_p, 0)
+  %now_dn:bool = cmp.ne(%pd, 0)
+  %edge_b:bool = bit.and(%now_dn, %prev_z)
+  %click_edge:u64 = select.scalar(%edge_b, 1, 0)
+  store.scalar(State, 3, %pd)
+  store.scalar(State, 4, Keys)
+  call.direct(sh_edit, State, Keys, %prev_k, Ptr, %click_edge)
+  %total:u64 = call.direct(sh_draw, Fb, State, Ptr, %click_edge)
+  %z_au:i32 = const.i32(0)
+  store.scalar(Audio, 0, %z_au)
+  store.scalar(State, 0, %total)
+  wave.return(%total)
+}
+
+@axiom spec(Fb:region_mut<u32,65536>, State:region_mut<u64,8192>, Audio:region_mut<i32,1024>, Tick:u64, Ptr:u64, Keys:u64, ParamA:u64, ParamB:u64) -> u64 {
+  fp.mode(strict_ieee, ftz_daz=off)
+  axiom.grounding(dim: Fb -> State -> Audio, map: app_os_sheet(Tick, Ptr, Keys), oracle: spec(Fb, State, Audio, 0, 0, 0, 0, 0) == 0)
+  req region.disjoint_all(Fb, State, Audio)
+  req proof.align(Fb, 64)
+  req proof.align(State, 64)
+  req proof.align(Audio, 64)
+  req proof.borrow(Fb, exclusive)
+  req proof.borrow(State, exclusive)
+  req proof.borrow(Audio, exclusive)
+  req proof.zero_alloc()
+  ensures writes(Fb, State, Audio)
+}
+@topology topo(Fb, State, Audio, Tick, Ptr, Keys, ParamA, ParamB) {
+  tier.residency(Fb, l2_stream)
+  tier.residency(State, l1_hot)
+  tier.residency(Audio, l1_hot)
+  layout.synthesize(Fb, contiguous<align=64>)
+  layout.synthesize(State, contiguous<align=64>)
+  layout.synthesize(Audio, contiguous<align=64>)
+  core.pin(pcore, efficiency_class > 0)
+}
+@wave pipe<W=1>(Fb, State, Audio, Tick, Ptr, Keys, ParamA, ParamB) verifies_algebraic(spec) {
+  %z:u64 = const.u64(0)
+  wave.for %i = 0 to 1 step 1 unroll(1) {
+    proof.terminates(steps = 1)
+    proof.affine_bounds(%i < 1)
+    %t0:u64 = iadd(%z, %i)
+  }
+  %run:bool = cmp.ne(Tick, 0)
+  wave.if (%run) -> (%r:u64) {
+    %r1:u64 = call.direct(sh_step, Fb, State, Audio, Tick, Ptr, Keys, ParamA, ParamB)
+    wave.yield(%r1)
+  }
+  wave.else {
+    wave.yield(%z)
+  }
+  wave.return(%r)
+}
+@silicon[x86_64.avx2_golden_cove] lowers(pipe<W=1>) verifies_hybrid(spec) {
+  abi.reg_graph in(Fb=>rcx, State=>rdx, Audio=>r8, ctx=>r9) out(result=>rax) clobber(rax, rcx, rdx, r8, r9, r10, r11, ymm0..ymm5) save(rbx, rsi, rdi, r12, r13, r14, r15, ymm6..ymm15) preserve(win64_nonvolatile)
+  abi.spill_frame(auto, max_scratch=2048)
+  abi.call_graph(max_depth=8, max_stack_bytes=8192, acyclic=true)
+  code.dsb_align(64)
+  uop.lower(wave_ssa)
+  proof.hazard_free(no_syscall, no_rowhammer, no_evex, no_indirect_branch, vzeroupper_before_ret, wx_cfi)
+}

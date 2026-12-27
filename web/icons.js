@@ -72,6 +72,27 @@
 
   // Bespoke Duotone Layered App Icons (original jot OS precision hardware/software aesthetic)
   const APP_SVGS = {
+    studio:
+      '<rect x="1.5" y="1.5" width="29" height="29" rx="7.5" fill="#0d1f2b" stroke="#48e2f6" stroke-opacity=".6"/>' +
+      '<polygon points="16 6.5 25.5 11.2 16 16 6.5 11.2 16 6.5" fill="#48e2f6" fill-opacity=".28" stroke="#48e2f6" stroke-width="1.4"/>' +
+      '<polyline points="6.5 16 16 20.8 25.5 16" fill="none" stroke="#f0a848" stroke-width="1.5" stroke-linecap="round"/>' +
+      '<polyline points="6.5 20.8 16 25.5 25.5 20.8" fill="none" stroke="#48d4ba" stroke-width="1.5" stroke-linecap="round"/>',
+
+    sheet:
+      '<rect x="1.5" y="1.5" width="29" height="29" rx="7.5" fill="#102521" stroke="#48d4ba" stroke-opacity=".55"/>' +
+      '<rect x="6.5" y="7" width="19" height="10" rx="1.8" fill="#163530" stroke="#48d4ba" stroke-width="1.2"/>' +
+      '<path d="M6.5 11.5h19M13 7v10M19.5 7v10" stroke="#48d4ba" stroke-opacity=".55" stroke-width="1"/>' +
+      '<rect x="7.5" y="21" width="3.5" height="4.5" rx=".8" fill="#48e2f6"/>' +
+      '<rect x="12.5" y="19.5" width="3.5" height="6" rx=".8" fill="#6db5f5"/>' +
+      '<rect x="17.5" y="18" width="3.5" height="7.5" rx=".8" fill="#f0a848"/>' +
+      '<rect x="22.5" y="20" width="2.5" height="5.5" rx=".8" fill="#48d4ba"/>',
+
+    imfx:
+      '<rect x="1.5" y="1.5" width="29" height="29" rx="7.5" fill="#1d142b" stroke="#b98cff" stroke-opacity=".55"/>' +
+      '<circle cx="16" cy="16" r="8.5" fill="#2a1c42" stroke="#c89eff" stroke-width="1.4"/>' +
+      '<path d="M16 7.5a8.5 8.5 0 0 1 0 17z" fill="#48e2f6" fill-opacity=".65"/>' +
+      '<line x1="16" y1="6.5" x2="16" y2="25.5" stroke="#f0d268" stroke-width="1.5"/>',
+
     browser:
       '<rect x="1.5" y="1.5" width="29" height="29" rx="7.5" fill="#102238" stroke="#3aa8e8" stroke-opacity=".55"/>' +
       '<circle cx="16" cy="16" r="9.2" fill="#163554" stroke="#48d4ba" stroke-width="1.6"/>' +

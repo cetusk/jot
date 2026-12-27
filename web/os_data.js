@@ -25,6 +25,8 @@
     { id: 'breakout',    label: 'Breakout',       icon: '▣', path: 'apps/app_os_breakout.jots',    w: 420, h: 486, bgAudio: false, desc: 'HiDPI 2.5D PBR/SDF neon arcade with shatter physics & harmonic chime SFX' },
     { id: 'synth',       label: 'Wave Synth',     icon: '∿', path: 'apps/app_os_synth.jots',       w: 380, h: 448, bgAudio: false, desc: 'Live keyboard instrument with studio reverb mastering (Keys 1-8 / Mouse)' },
     { id: 'calc',        label: 'Calculator',     icon: '⊞', path: 'apps/app_os_calc.jots',        w: 356, h: 428, bgAudio: false, desc: 'Fast formally verified calculator (Keys 0-9 / Mouse)' },
+    { id: 'sheet',       label: 'DataSheet',      icon: '▦', path: 'apps/app_os_sheet.jots',       w: 410, h: 472, bgAudio: false, desc: 'Verified 4x4 spreadsheet with live row/col sums & bar chart (zero_alloc Wasm)' },
+    { id: 'imfx',        label: 'Pixel Filter',   icon: '◐', path: 'apps/app_os_imfx.jots',        w: 410, h: 472, bgAudio: false, desc: 'Real-time Sobel edge, thermal & CRT pixel shader lab with drag wipe (zero_alloc Wasm)' },
   ];
 
   // Clear bilingual controls guides for built-in games & interactive Wasm apps (always shown in-window + Apps store)
@@ -95,12 +97,39 @@
         ['クリア (C)', 'Backspace', 'C ボタン', '—'],
       ],
     },
+    sheet: {
+      barEn: [['Click / Arrows', 'Select Cell'], ['0–9 / + −', 'Edit'], ['Space', '+5'], ['R', 'Reset']],
+      barJa: [['クリック / 矢印', 'セル選択'], ['0〜9 / + −', '数値編集'], ['Space', '+5'], ['R', 'リセット']],
+      rowsEn: [
+        ['Select Cell (A1–D4)', 'Arrow Keys', 'Click cell', 'D-Pad'],
+        ['Edit Value (0–99)', 'Keys 0–9 / Space (+5)', 'Click + / − / C', 'A'],
+        ['Reset Sample Data', '—', 'Click R button', '—'],
+      ],
+      rowsJa: [
+        ['セル選択 (A1〜D4)', '矢印キー', 'セルをクリック', '十字キー'],
+        ['値編集 (0〜99)', '0〜9 キー / Space (+5)', '+ / − / C ボタン', 'A'],
+        ['初期データに戻す', '—', 'R ボタン', '—'],
+      ],
+    },
+    imfx: {
+      barEn: [['Drag Screen', 'Split Wipe'], ['1–6 / Top Bar', 'Switch Kernel (Raw/Edge/Thermal/Poster/CRT/Inv)']],
+      barJa: [['画面ドラッグ', '比較ワイプ'], ['1〜6 / 上部ボタン', 'フィルタ切替 (原画/エッジ/サーマル/ポスタ/CRT/反転)']],
+      rowsEn: [
+        ['Before / After Split', '—', 'Drag left / right on canvas', '—'],
+        ['Switch Pixel Kernel', 'Keys 1–6', 'Click R / E / T / P / C / I', '—'],
+      ],
+      rowsJa: [
+        ['処理前／処理後の比較位置', '—', '画面を左右ドラッグ', '—'],
+        ['フィルタカーネル切替', '1〜6 キー', 'R / E / T / P / C / I ボタン', '—'],
+      ],
+    },
   };
 
   function escapeHtml(s) {
     return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   }
   const NATIVE_APPS = [
+    { id: 'studio',   label: 'jot Studio',       icon: '❖', w: 940, h: 610, desc: 'Interactive 4-layer synthesis & SMT proof lab — edit .jots, run sabotage tests & deploy verified Wasm apps' },
     { id: 'browser',  label: 'Browser',          icon: '🌐', w: 940, h: 620, desc: 'Fast Wasm-shielded web browser (YouTube Hub, GitHub viewer, BM25 search, zero-script reader)' },
     { id: 'files',    label: 'Files',            icon: '◫', w: 820, h: 490, desc: '3-pane Vault & system Explorer (/home, /apps, /lib) with preview & local PC sync' },
     { id: 'notes',    label: 'Editor',           icon: '▤', w: 760, h: 500, desc: 'Multi-tab code & Markdown editor with line numbers, live preview & .jots Verify/Run' },
