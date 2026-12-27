@@ -4,9 +4,9 @@
 
 # jot
 
-**jot** は、仕様契約（`L0 @axiom`）と低レベル最適化（`L1 @topology` → `L2 @wave` → `L3 @silicon`）を明確に分離し、生成された機械語を独立した極小検証器（Minimal TCB）で監査する **4 層合成言語および自己ホスト・ネイティブツールチェーン** です。
+**jot** は、**AI（LLM・プログラム合成エージェント）による生成・最適化・自動修復に適した設計**を採る **4 層合成言語および自己ホスト・ネイティブツールチェーン** です。仕様契約（`L0 @axiom`）と低レベル最適化（`L1 @topology` → `L2 @wave` → `L3 @silicon`）を明確に分離し、生成された機械語を独立した極小検証器（Minimal TCB）で監査します。
 
-外部のコンパイラ基盤（LLVM など）や外部リンカに依存せず、**x86-64 AVX2**・**ARM64 NEON**・**NVIDIA PTX**・**WebAssembly 1.0** へ直接出力します。C / C++ / Rust / Fortran や GCC / Clang といった成熟した汎用エコシステムを置き換えるのではなく、**表現範囲と IR を意図的に絞ることで「生成器の非信頼性」「機械語レベルの独立検証」「軽量な自己ホスト」を両立させる**という別の設計点を探求しています。
+外部のコンパイラ基盤（LLVM など）や外部リンカに依存せず、**x86-64 AVX2**・**ARM64 NEON**・**NVIDIA PTX**・**WebAssembly 1.0** へ直接出力します。C / C++ / Rust / Fortran や GCC / Clang といった成熟した汎用エコシステムを置き換えるのではなく、**表現範囲と IR を意図的に絞ることで「AI にとって生成・修正しやすい正規化表現」「機械語レベルの独立検証」「軽量な自己ホスト」を両立させる**という別の設計点を探求しています。
 
 ---
 
@@ -16,15 +16,15 @@
   <img src="docs/assets/readme-architecture.svg" alt="jot 4-layer synthesis pipeline and independent Minimal TCB architecture" width="100%">
 </p>
 
-1. **純粋な契約層と使い捨て可能な最適化層（`L0 @axiom` vs `L1..L3`）**
+1. **AI による生成・反例駆動修復に適した言語構造**
+   - 糖衣構文・暗黙型変換・演算子優先順位を持たない正規化 3 番地 SSA（`.jots` と 1 対 1 対応するバイナリグラフ `.jotb`）を採用し、型・メモリ境界（`proof.bounds`）・ループ停止性（`proof.terminates`）を局所的に明示します。記述の自由度と暗黙の文脈を減らすことで、AI が生成時の解釈ブレや意図しない副作用を起こしにくい構造にしています。
+   - 単体ユニットの検証・ビルドが数十ミリ秒で完結し、違反箇所・行番号・SMT 反例を JSON で返すため、AI の「生成 → 検証 → 反例に基づく自動修復」ループを短時間で反復できます。
+   - 人間による監査や確認には、本体セマンティクスに影響を与えない片方向プロジェクタ（`jot view` / `jot view --explain`）を使用します。
+2. **純粋な契約層と使い捨て可能な最適化層（`L0 @axiom` vs `L1..L3`）**
    - `L0 @axiom` にハードウェア非依存の数理仕様・浮動小数点モード（`strict_ieee` / `bounded_reassoc`）・メモリ非重複・ゼロアロケーション・WCET 上限・Capability 権限を記述します。
    - メモリ配置（`L1 @topology`）、3 番地 SSA 計算グラフ（`L2 @wave`）、ISA 固有ローワリング（`L3 @silicon`）は交換・再合成可能な層として分離しています。
-2. **曖昧さを抑えた正規化 IR と片方向ビュー投影**
-   - 糖衣構文・暗黙型変換・演算子優先順位を持たない 3 番地 SSA（`.jots` と 1 対 1 対応するバイナリグラフ `.jotb`）をソース・オブ・トゥルースとします。
-   - 人間による監査やデバッグには、本体セマンティクスに影響を与えない片方向プロジェクタ（`jot view` / `jot view --explain`）を使用します。
 3. **非信頼生成器と独立 Minimal TCB（Zero-Trust Verification）**
-   - コンパイラ本体や AI 合成器はすべて「誤りうる候補生成器（Untrusted Generator）」として扱います。
-   - IR・境界・CDCL SAT/SMT 検証器（`jotverify`）、3 段階ハイブリッド検証器（`jothybrid` / `JOT-HYBRID/8`）、および各ターゲット専用の極小バイナリ検証器（`JOT-CERT/6`, `JOT-S1-CERT/1`, `JOT-ARM64-CERT/2`, `JOT-PTX-CERT/1`, `JOT-WASM-CERT/1`）を生バイト列レベルで通過しない出力は拒否されます。
+   - コンパイラ本体も AI 合成器も「誤りうる候補生成器（Untrusted Generator）」として扱います。AI のハルシネーションやバグを含む出力であっても、IR・境界・CDCL SAT/SMT 検証器（`jotverify`）、3 段階ハイブリッド検証器（`jothybrid` / `JOT-HYBRID/8`）、および各ターゲット専用の極小バイナリ検証器（`JOT-CERT/6`, `JOT-S1-CERT/1`, `JOT-ARM64-CERT/2`, `JOT-PTX-CERT/1`, `JOT-WASM-CERT/1`）を生バイト列レベルで通過しない限り実行を許可しません。
 4. **明示的 Capability とメモリ・実行時間の静的制約**
    - I/O・OS 機能は `@cap.grant(...)` で宣言された権限のみを正規ゲート経由で許可し、純粋計算ユニット（`@cap.grant(none)`）からはシステムコールや任意間接分岐を禁止します。
    - ハードリアルタイム用途では `proof.zero_alloc()` および `proof.wcet_cycles(N)` をマシン語レベルで静的検証します。
