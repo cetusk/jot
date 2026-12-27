@@ -16,9 +16,9 @@ Read [skills/jot/SKILL.md](skills/jot/SKILL.md) before authoring `.jots` units, 
 | `os/` & `web/` | Pure-`.jots` autonomous cognitive browser `jot OS` (`os/jot_os_browser.jots` + `os/brain/{genome,dag_opt,dag_emit,evo_map}.jots`, sharing `kernels/os_sched_ipc.jots`), hierarchical self-optimizing OS core (`os/jot_os_opt.jots` + `os/opt/{opt_buf,micro_sched,micro_ipc,micro_compute,macro_gov}.jots`), and multitasking capability desktop + SHA-256 vault kernel (`os/jot_os_desk.jots`, sharing `kernels/os_sched_ipc.jots` + `lib/crypto.jots`) + modular zero-CDN original desktop shell & OS system services (`web/{index.html,style.css,os_sys.js,os_data.js,os_vault.js,os_touch.js,os_browser.js,os_studio.js,host.js,opt.js,desk.js,worker.js}`) |
 | `stdlib/` | Verified single-unit containers & algorithms for C++ hosts (`Vec`, `RingBuf`, `HashMap`, Shell / LSD radix sort, UTF-8 search) |
 | `lib/` | Pure-`.jots` `@import` standard library (20 modules: `math`, `prng`, `strconv`, `bytes`, `sort`, `dynvec`, `json`, `ecs`, `spatial`, `crypto`, `x509`, `tls13`, `deflate`, `png`, `http`, `kv`, `cli`, `gfx2d`, `audio`, `ui`; 9 bundled in SHA-256-verified browser VFS) |
-| `kernels/` | Certified HPC, AI, hard real-time (`proof.wcet_cycles` / `proof.zero_alloc`), GPU PTX/SPIR-V (`gpu_tensorcore_gemm_bf16`, `gpu_pathtracer_4k`), live-morphing (`kernels/morph/`), and microkernel scheduler/IPC/Ring-3 W^X/VirtIO (`os_sched_ipc.jots`, `os_ring3_virtio.jots`) kernels |
+| `kernels/` | Certified HPC, AI, hard real-time (`proof.wcet_cycles` / `proof.zero_alloc`), GPU PTX/SPIR-V (`gpu_tensorcore_gemm_bf16`, `gpu_pathtracer_4k`, `gpu_shared_reduce_f32`), live-morphing (`kernels/morph/`), and microkernel scheduler/IPC/Ring-3 W^X/VirtIO (`os_sched_ipc.jots`, `os_ring3_virtio.jots`) kernels |
 | `examples/` | Standalone zero-libc CLI applications (`pe-exe` / `elf-exe`, incl. `app_standalone_bf16_mmap.jots`), TLS 1.3 & X.509 P-256 demos, native verified apps (`app_native_pathtracer`, `app_native_llm`, `app_native_desktop`, `app_gpu_ai_bridge`), compositional DAGs (`comp_rt_pipeline.jotg`), superoptimizer benchmarks (`opt_redundant_dsp.jots`), bare-metal QEMU Ring-3/VirtIO microkernels (`jot_os_kernel{,_v2,_v3}.jots`), and language units |
-| `tests/` | Modular adversarial verification suite (`tests/jot_adversarial_tests.cpp` + `tests/jot_tests_phase5.cpp`, 75 suites + 3,607 Win / 3,604 Linux `--review` checks; supports `--suite <N>`) |
+| `tests/` | Modular adversarial verification suite (`tests/jot_adversarial_tests.cpp` + `tests/jot_tests_phase5.cpp`, 76 suites + 3,607 Win / 3,604 Linux `--review` checks; supports `--suite <N>`) |
 | `scripts/` | Dual-OS builds (`build.ps1`, `build_linux.sh`), 3-stage bootstrap (`bootstrap_stage1.{ps1,sh}`), zero-C++ genesis pure bootstrap (`bootstrap_pure.{ps1,sh}`), browser OS Wasm build (`build_os_web.{ps1,sh}`) & one-command launcher (`run_os_demo.{ps1,sh}`), hygiene & WSL wrappers (`check_hygiene.ps1`, `safe_wsl.ps1`) |
 | `docs/` | Architecture, protocol specification, roadmap, phase specs, and benchmark report |
 
@@ -38,7 +38,7 @@ powershell -ExecutionPolicy Bypass -File scripts\build.ps1
 .\bin\jot.exe build examples\jot_os_kernel.jots --format elf-kernel -o jot_os.elf --emit-map   # zero-linker QEMU x86-64 verified microkernel
 .\bin\jot.exe morph --bench                              # certified live-morphing benchmark + 5/5 sabotage rejection
 .\bin\jot.exe morph --demo --port 0                     # interactive zero-CDN live-morphing browser dashboard
-.\bin\jot_tests.exe                                     # 75 adversarial suites (--suite <N> for one, --review for full sweep)
+.\bin\jot_tests.exe                                     # 76 adversarial suites (--suite <N> for one, --review for full sweep)
 powershell -ExecutionPolicy Bypass -File scripts\bootstrap_stage1.ps1
 powershell -ExecutionPolicy Bypass -File scripts\bootstrap_pure.ps1   # minimal C++ genesis -> delete C++ -> 15 pure-.jots programs + 11-suite jot test
 ```

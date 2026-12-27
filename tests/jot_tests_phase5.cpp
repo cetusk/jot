@@ -2096,6 +2096,293 @@ void test_phase_7_3_v017() {
                 passed, base.wave_stmts, win.wave_stmts, base.inst_count, win.inst_count, base.code_bytes, win.code_bytes, R.speedup);
 }
 
+// =====================================================================================
+// Suite 76 (v0.1.8): Full-Feature SPIR-V 1.3 (Control Flow + Workgroup Shared + Push Constants)
+//                    + Dual-ISA @cap.grant(gpu) Bridge + Tensor/Graph Reverse-Mode Autodiff
+// =====================================================================================
+void test_phase_7_4_v018() {
+    const fs::path root = fs::current_path();
+    int passed = 0;
+
+    // 1. Dual-backend compilation & lockstep workgroup parity of kernels/gpu_shared_reduce_f32.jots
+    const UnitIR red_ir = load_with_imports(root / "kernels/gpu_shared_reduce_f32.jots");
+    const auto spv = spirv::compile_spirv_unit(red_ir);
+    check(spv.has_value(), "compile_spirv_unit(gpu_shared_reduce_f32): " + (spv ? std::string{} : spv.error()));
+    check(spv->cert.verified && spv->cert.shared_bytes == 128 && spv->cert.push_constant_count == 1 &&
+              spv->cert.barrier_count == 1 && spv->cert.loop_count == 1 && spv->cert.branch_count >= 2,
+          std::format("JOT-SPIRV-CERT/1 metadata mismatch (shared={} push={} bar={} loops={} br={})",
+                      spv->cert.shared_bytes, spv->cert.push_constant_count, spv->cert.barrier_count,
+                      spv->cert.loop_count, spv->cert.branch_count));
+
+    // Prepare 1024-element input, only first N = 100 elements active (tests both wave.if / wave.else arms!)
+    constexpr uint32_t kN = 100;
+    std::vector<float> in_f(1024, 999.0f);
+    std::array<float, 4> expected_sums{0.0f, 0.0f, 0.0f, 0.0f};
+    for (uint32_t i = 0; i < kN; ++i) {
+        in_f[i] = float(i + 1) * 0.25f;
+        expected_sums[i / 32] += in_f[i];
+    }
+    std::vector<std::vector<uint32_t>> spv_bufs(2);
+    spv_bufs[0].resize(1024);
+    for (size_t i = 0; i < 1024; ++i) spv_bufs[0][i] = std::bit_cast<uint32_t>(in_f[i]);
+    spv_bufs[1].assign(32, 0u);
+    const std::array<uint32_t, 1> push_n{kN};
+    const auto emu = spirv::emulate_spirv_compute(spv->words, {4, 1, 1}, spv_bufs, push_n);
+    check(emu.ok && emu.invocations == 128 && emu.barriers_synced == 4,
+          std::format("SPIR-V lockstep workgroup emu ok={} inv={} bar={} err='{}'", emu.ok, emu.invocations, emu.barriers_synced, emu.error));
+    for (size_t b = 0; b < 4; ++b) {
+        const float got = std::bit_cast<float>(spv_bufs[1][b]);
+        check(std::fabs(got - expected_sums[b]) < 1e-3f,
+              std::format("SPIR-V block {} sum got={} want={}", b, got, expected_sums[b]));
+    }
+    ++passed;
+
+    // 2. Cross-ISA parity with PTX sm_89 on the exact same gpu_shared_reduce_f32.jots kernel
+    {
+        PtxBuildOptions popts;
+        popts.sm = "sm_89";
+        auto ptx_u = compile_ptx_unit(red_ir, popts);
+        check(ptx_u.has_value(), "compile_ptx_unit(gpu_shared_reduce_f32): " + (ptx_u ? std::string{} : ptx_u.error()));
+        PtxPolicy ppol;
+        ppol.require_barrier_uniform = true;
+        const PtxCertificate pcert = verify_ptx_kernel(ptx_u->ptx, ppol);
+        check(pcert.verified, "JOT-PTX-CERT/1 verified gpu_shared_reduce_f32");
+        std::vector<uint8_t> in_bytes(1024 * 4), out_bytes(32 * 4, 0);
+        std::memcpy(in_bytes.data(), in_f.data(), in_bytes.size());
+        std::vector<PtxEmuArg> pargs = {
+            PtxEmuArg::u64(kN),
+            PtxEmuArg::region(std::span<const uint8_t>(in_bytes)),
+            PtxEmuArg::region(std::span<uint8_t>(out_bytes)),
+        };
+        PtxLaunchDims ld;
+        ld.grid_dim = {4, 1, 1};
+        ld.block_dim = {32, 1, 1};
+        const auto pemu = emulate_ptx_grid(pcert, ptx_u->ptx, ld, pargs);
+        check(pemu.ok, "PTX emulate_ptx_grid(gpu_shared_reduce_f32): " + pemu.message);
+        for (size_t b = 0; b < 4; ++b) {
+            float got_ptx = 0.0f;
+            std::memcpy(&got_ptx, out_bytes.data() + b * 4, 4);
+            const float got_spv = std::bit_cast<float>(spv_bufs[1][b]);
+            check(std::fabs(got_ptx - got_spv) < 1e-4f,
+                  std::format("PTX vs SPIR-V block {} parity ptx={} spv={}", b, got_ptx, got_spv));
+        }
+        ++passed;
+    }
+
+    // 3. Adversarial SPIR-V rejections: shared memory overflow + workgroup barrier divergence
+    {
+        spirv::SpirvPolicy tight;
+        tight.unit = "tight_shared";
+        tight.max_shared_bytes = 64;  // kernel requires 128 B
+        const auto bad_c = spirv::verify_spirv_kernel(spv->words, tight);
+        check(!bad_c.verified && !bad_c.diagnostics.empty() && bad_c.diagnostics[0].code == "spv.shared_overflow",
+              "JOT-SPIRV-CERT/1 rejected Workgroup shared memory overflow");
+
+        const char* div_src = R"JOTS(@unit gpu_div_barrier
+@cap.grant(none)
+@axiom spec(Out:region_mut<u32,32>) -> void {
+  fp.mode(strict_ieee, ftz_daz=off)
+  axiom.grounding(dim: Out -> Out, oracle: spec(Out) == Out)
+  req proof.align(Out, 4)
+  req proof.zero_alloc()
+  ensures writes(Out)
+}
+@topology topo(Out) {
+  gpu.block(4, 1, 1)
+  gpu.grid(1, 1, 1)
+  tier.residency(Out, gpu_global)
+}
+@wave pipe<W=4>(Out) verifies_algebraic(spec) {
+  %tx:u64 = gpu.tid_x()
+  %odd:u64 = bit.and(%tx, 1)
+  %cond:bool = cmp.eq(%odd, 0)
+  wave.if (%cond) {
+    gpu.barrier()
+  }
+  %t32:u32 = cast.trunc<u32>(%tx)
+  store.scalar(Out, %tx, %t32)
+  wave.return_void
+}
+@silicon[nvidia.ptx_sm89] lowers(pipe<W=4>) verifies_hybrid(spec) {
+  gpu.max_regs(16)
+  uop.lower(wave_ssa)
+  proof.hazard_free(no_barrier_divergence, no_bank_conflict, no_register_spill)
+}
+)JOTS";
+        auto div_ir = parse_jots(div_src);
+        check(div_ir.has_value(), "parse barrier divergence test kernel");
+        auto div_spv = spirv::compile_spirv_unit(*div_ir);
+        check(div_spv.has_value(), "emit SPIR-V for barrier divergence test");
+        std::vector<std::vector<uint32_t>> db(1, std::vector<uint32_t>(32, 0));
+        const auto demu = spirv::emulate_spirv_compute(div_spv->words, {1, 1, 1}, db);
+        check(!demu.ok && demu.error.find("divergence") != std::string::npos,
+              "SPIR-V lockstep emulator caught barrier divergence: " + demu.error);
+        ++passed;
+    }
+
+    // 4. Dual-ISA @cap.grant(gpu) Bridge: dispatch binary SPIR-V 1.3 + reject sabotaged SPIR-V
+    {
+        std::array<cap_detail::GpuBuffer, kGpuBufSlots> gbufs{};
+        gbufs[0].used = true;
+        gbufs[0].bytes.resize(1024 * 4);
+        std::memcpy(gbufs[0].bytes.data(), in_f.data(), 1024 * 4);
+        gbufs[1].used = true;
+        gbufs[1].bytes.assign(32 * 4, 0);
+        const uint64_t h_in = cap_handle(gbufs[0].gen, 1);
+        const uint64_t h_out = cap_handle(gbufs[1].gen, 2);
+        const std::array<uint64_t, 6> recs = {0, kN, 1, h_in, 2, h_out};
+        std::string spv_bytes(spv->words.size() * 4, '\0');
+        std::memcpy(spv_bytes.data(), spv->words.data(), spv_bytes.size());
+        const auto dr = cap_detail::gpu_dispatch_certified_ptx(
+            spv_bytes, reinterpret_cast<const uint8_t*>(recs.data()), 3, 4, 32, gbufs);
+        check(dr.ok && dr.threads == 128, "Dual-ISA @cap.grant(gpu) SPIR-V dispatch OK");
+        for (size_t b = 0; b < 4; ++b) {
+            float got = 0.0f;
+            std::memcpy(&got, gbufs[1].bytes.data() + b * 4, 4);
+            check(std::fabs(got - expected_sums[b]) < 1e-3f, "Dual-ISA SPIR-V bridge writeback matches");
+        }
+        // Sabotage SPIR-V opcode word -> must fail closed with cap.gpu_cert_denied
+        std::vector<uint32_t> bad_words = spv->words;
+        bad_words.push_back((1u << 16) | 9999u);
+        std::string bad_bytes(bad_words.size() * 4, '\0');
+        std::memcpy(bad_bytes.data(), bad_words.data(), bad_bytes.size());
+        const auto bad_dr = cap_detail::gpu_dispatch_certified_ptx(
+            bad_bytes, reinterpret_cast<const uint8_t*>(recs.data()), 3, 4, 32, gbufs);
+        check(!bad_dr.ok && bad_dr.err != nullptr && std::string_view(bad_dr.err) == "cap.gpu_cert_denied",
+              "Dual-ISA @cap.grant(gpu) rejected sabotaged SPIR-V binary");
+        ++passed;
+    }
+
+    // 5. Tensor GEMM Reverse-Mode Graph Autodiff (dA = dC @ B^T, dB = A^T @ dC) linked by JOT-COMP-CERT/1!
+    {
+        constexpr uint32_t M = 4, N = 5, K = 3;
+        const auto gg = autodiff::synthesize_gemm_backward_jots(M, N, K);
+        check(gg.has_value(), "synthesize_gemm_backward_jots(4,5,3)");
+        const fs::path ad_dir = fs::temp_directory_path() / "jot_v018_gemm_bwd";
+        std::error_code ec;
+        fs::remove_all(ad_dir, ec);
+        fs::create_directories(ad_dir, ec);
+        struct DirClean {
+            fs::path p;
+            ~DirClean() { std::error_code e; fs::remove_all(p, e); }
+        } clean{ad_dir};
+        {
+            std::ofstream f1(ad_dir / "gemm_bwd_da.jots", std::ios::binary);
+            std::ofstream f2(ad_dir / "gemm_bwd_db.jots", std::ios::binary);
+            f1 << gg->da_jots;
+            f2 << gg->db_jots;
+        }
+        const auto man = comp::parse_graph_manifest(gg->manifest_jotg, ad_dir);
+        check(man.has_value(), "parse GEMM backward .jotg manifest");
+        const auto built = comp::verify_and_link_graph(*man, nullptr);
+        check(built.cert.verified && built.cert.node_count == 2 && built.cert.aggregate_zero_alloc,
+              "JOT-COMP-CERT/1 verified & linked synthesized GEMM backward graph (zero_alloc=true)");
+        const auto rt = comp::CompositionalRuntime::load(built);
+        check(rt.has_value(), "CompositionalRuntime::load(GEMM backward graph)");
+
+        alignas(32) std::array<float, M * K> A{}, dA{};
+        alignas(32) std::array<float, K * N> B{}, dB{};
+        alignas(32) std::array<float, M * N> dC{};
+        for (size_t i = 0; i < A.size(); ++i) A[i] = float(int(i) - 5) * 0.25f;
+        for (size_t i = 0; i < B.size(); ++i) B[i] = float(int(i) - 7) * 0.2f;
+        for (size_t i = 0; i < dC.size(); ++i) dC[i] = float(int(i) - 9) * 0.15f;
+
+        auto eval_loss = [&](const std::array<float, M * K>& Am, const std::array<float, K * N>& Bm) -> double {
+            double L = 0.0;
+            for (uint32_t i = 0; i < M; ++i)
+                for (uint32_t j = 0; j < N; ++j) {
+                    double cij = 0.0;
+                    for (uint32_t k = 0; k < K; ++k) cij += double(Am[i * K + k]) * double(Bm[k * N + j]);
+                    L += double(dC[i * N + j]) * cij;
+                }
+            return L;
+        };
+
+        const std::array<GenericArg, 3> da_args = {
+            GenericArg::region(dC.data(), dC.size(), 32),
+            GenericArg::region(B.data(), B.size(), 32),
+            GenericArg::region_mut(dA.data(), dA.size(), 32),
+        };
+        const std::array<GenericArg, 3> db_args = {
+            GenericArg::region(A.data(), A.size(), 32),
+            GenericArg::region(dC.data(), dC.size(), 32),
+            GenericArg::region_mut(dB.data(), dB.size(), 32),
+        };
+        check(rt->call_pure("da", da_args).has_value(), "native W^X call_pure(gemm_bwd_da)");
+        check(rt->call_pure("db", db_args).has_value(), "native W^X call_pure(gemm_bwd_db)");
+
+        constexpr double eps = 1e-3;
+        for (size_t idx = 0; idx < A.size(); ++idx) {
+            auto Ap = A, Am = A;
+            Ap[idx] += float(eps);
+            Am[idx] -= float(eps);
+            const double fd = (eval_loss(Ap, B) - eval_loss(Am, B)) / (2.0 * eps);
+            check(std::fabs(double(dA[idx]) - fd) < 2e-3,
+                  std::format("GEMM dA[{}] got={} fd={}", idx, dA[idx], fd));
+        }
+        for (size_t idx = 0; idx < B.size(); ++idx) {
+            auto Bp = B, Bm = B;
+            Bp[idx] += float(eps);
+            Bm[idx] -= float(eps);
+            const double fd = (eval_loss(A, Bp) - eval_loss(A, Bm)) / (2.0 * eps);
+            check(std::fabs(double(dB[idx]) - fd) < 2e-3,
+                  std::format("GEMM dB[{}] got={} fd={}", idx, dB[idx], fd));
+        }
+        ++passed;
+    }
+
+    // 6. Coupled Row-Reduction Reverse-Mode Autodiff (dL/dX = dY - mean(dY)) verified end-to-end
+    {
+        constexpr uint32_t RN = 16;
+        const auto rc_src = autodiff::synthesize_row_center_backward_jots(RN);
+        check(rc_src.has_value(), "synthesize_row_center_backward_jots(16)");
+        const auto rc_ir = parse_jots(*rc_src);
+        check(rc_ir.has_value(), "parse row_center_bwd");
+        const auto rc_v = verify_ir(*rc_ir);
+        check(rc_v.ok, "verify_ir(row_center_bwd)");
+        auto rc_cu = compile_wave_unit(*rc_ir);
+        check(rc_cu.has_value(), "compile_wave_unit(row_center_bwd)");
+        const auto rc_cert = certify_unit(*rc_ir, rc_cu->kernel.code, rc_cu->fn_spans);
+        check(rc_cert.verified && verify_hybrid(*rc_ir, rc_cu->kernel.code, rc_cert).verified,
+              "row_center_bwd JOT-CERT/6 + JOT-HYBRID/8 verified");
+        auto rc_ex = ExecutableUnit::load(rc_cu->kernel.code, rc_cert, abi::KernelAbi::WaveGeneric, 64);
+        check(rc_ex.has_value(), "ExecutableUnit::load(row_center_bwd)");
+
+        alignas(32) std::array<float, RN> X{}, dY{}, dX{};
+        for (uint32_t i = 0; i < RN; ++i) {
+            X[i] = float(int(i) - 8) * 0.3f;
+            dY[i] = float((i * 7) % 11) * 0.2f - 0.5f;
+        }
+        const std::array<GenericArg, 2> args = {
+            GenericArg::region(dY.data(), dY.size(), 32),
+            GenericArg::region_mut(dX.data(), dX.size(), 32),
+        };
+        check(ffi_call_wave_generic(*rc_ex, rc_v.contract, args).has_value(), "invoke row_center_bwd");
+
+        auto eval_center_loss = [&](const std::array<float, RN>& xv) -> double {
+            double mu = 0.0;
+            for (float v : xv) mu += double(v);
+            mu /= double(RN);
+            double L = 0.0;
+            for (uint32_t i = 0; i < RN; ++i) L += double(dY[i]) * (double(xv[i]) - mu);
+            return L;
+        };
+        constexpr double eps = 1e-3;
+        for (uint32_t i = 0; i < RN; ++i) {
+            auto Xp = X, Xm = X;
+            Xp[i] += float(eps);
+            Xm[i] -= float(eps);
+            const double fd = (eval_center_loss(Xp) - eval_center_loss(Xm)) / (2.0 * eps);
+            check(std::fabs(double(dX[i]) - fd) < 2e-3,
+                  std::format("row_center dX[{}] got={} fd={}", i, dX[i], fd));
+        }
+        ++passed;
+    }
+
+    std::printf("[7.4/v0.1.8] %d passed, 0 failed (SPIR-V 1.3 ControlFlow+Shared+PushConst+LockstepBarrier + Dual-ISA GPU Bridge + GEMM/Reduce Autodiff Graph)\n",
+                passed);
+}
+
 }  // namespace
 
 void run_phase5_suites(const fs::path& /*bootstrap_dir*/, const SuiteFn& suite) {
@@ -2134,6 +2421,9 @@ void run_phase5_suites(const fs::path& /*bootstrap_dir*/, const SuiteFn& suite) 
     });
     suite(75, "v0.1.7 AI-Driven Proof-Carrying @wave Superoptimizer (JOT-SUPEROPT/1) & 4/4 Sabotage Rejection", [] {
         test_phase_7_3_v017();
+    });
+    suite(76, "v0.1.8 SPIR-V 1.3 ControlFlow/Shared/PushConst, Dual-ISA GPU Bridge & Tensor/Graph Autodiff", [] {
+        test_phase_7_4_v018();
     });
 }
 

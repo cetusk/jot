@@ -6,6 +6,22 @@
 
 ---
 
+## [v0.1.8] - 2026-12-28 — フル機能 SPIR-V 1.3 コンピュート・デュアル ISA GPU ブリッジ・テンソル／グラフ自動微分
+
+`v0.1.8` では、`jot` のゼロ LLVM GPU・微分可能 AI スタックを単一要素シェーダから、構造化制御フロー・共有メモリ・マルチカーネル逆伝播グラフへ拡張しました。純粋 `.jots` GPU カーネルが条件分岐・ループ・`Workgroup` 共有メモリ・バリア同期・`PushConstant` スカラーを Vulkan SPIR-V 1.3 と NVIDIA PTX `sm_89` の両方で共通記述でき、`@cap.grant(gpu)` ブリッジから両 ISA をゼロトラスト実行できるほか、行列積・結合リダクションの逆伝播グラフを `JOT-COMP-CERT/1` で構成リンクしてネイティブ検証できます。すべて物理 GPU 不要で CPU 上で決定論的に検証可能です。
+
+### 主な変更点
+
+- **フル機能ゼロ LLVM SPIR-V 1.3 コンピュート & ロックステップ・ワークグループ実行器**（`src/jot_spirv_emit.hpp`, `kernels/gpu_shared_reduce_f32.jots`）:
+  `SpirvEmitter`・独立 Minimal TCB `JOT-SPIRV-CERT/1`（`verify_spirv_kernel`）・CPU エミュレータ（`emulate_spirv_compute`）を全面拡張し、構造化制御フロー（`wave.if`/`wave.else` → `OpSelectionMerge`/`OpBranchConditional`、`wave.for [iter]` → `OpLoopMerge`/`OpBranchConditional`）、`Workgroup` 共有メモリ（`gpu.shared`・`shared.load`/`shared.store`、上限超過を `spv.shared_overflow` で拒否）、`PushConstant` スカラー引数に対応しました。エミュレータをロックステップ・マルチスレッド同期実行へ刷新し、`OpControlBarrier` での全スレッド同期とバリア発散（barrier divergence）の即座の検出を実現しています。共有メモリ並列リダクション `kernels/gpu_shared_reduce_f32.jots` で SPIR-V 1.3 と PTX `sm_89` の完全一致を実証しました。
+- **デュアル ISA ゼロトラスト `@cap.grant(gpu)` ブリッジ**（`src/jot_cap_gpu.hpp`）:
+  `cap.gpu_dispatch_ptx` が NVIDIA PTX テキスト（`JOT-PTX-CERT/1`）に加えてバイナリ SPIR-V 1.3（マジック `0x07230203`、`JOT-SPIRV-CERT/1` 認証＋`emulate_spirv_compute`＋`PushConstant` 転送＋世代タグ付き `GpuBuffer` 書き戻し）を自動判別・実行できるようになりました。改ざんされたバイナリはいずれの ISA でも `cap.gpu_cert_denied` でフェイルクローズし、`CUDA_VISIBLE_DEVICES=-1` を厳守します。
+- **テンソル行列積 & 結合リダクション・マルチカーネル逆伝播自動微分**（`src/jot_autodiff.hpp`）:
+  行列積 $C = A B$ の逆伝播ユニット `gemm_bwd_da`（$dA = dC\,B^\top$）・`gemm_bwd_db`（$dB = A^\top\,dC$）および両者を `JOT-COMP-CERT/1` で結合する `.jotg` マニフェストを合成する `synthesize_gemm_backward_jots(M, N, K)` と、要素間結合を持つ行リダクション逆伝播（$dX_i = dY_i - \frac{1}{N}\sum_j dY_j$）を合成する `synthesize_row_center_backward_jots(N)` を追加しました。全合成ユニットを `verify_ir` + `JOT-CERT/6` + `JOT-HYBRID/8` で独立検証し、W^X AVX2 ネイティブ実行結果が数値中心差分と誤差 `< 2e-3` で一致することを確認しました。
+- **検証**: 敵対的テスト **Suite 76**（`6/6 PASS`、Windows MSVC `/W4 /WX` & Linux GCC `-Wall -Wextra -Werror` 警告 0）を追加し、Suite 72（`v0.1.4`）・Suite 75（`v0.1.7`）の完全互換を確認しています。
+
+---
+
 ## [v0.1.7] - 2026-12-28 — AI 駆動・証明付き `@wave` 超最適化器 (`JOT-SUPEROPT/1` / `jot opt`)
 
 `v0.1.7` では、`jot` の設計原則である「**最適化を TCB から完全分離し、いつでも破棄・再合成できる構造（Removable Optimization by Construction）**」を任意の `.jots` ユニットに対して実用化しました。E-graph 代数簡約・FMA 縮約・ループ展開／キャッシュ階層探索を行う超最適化器そのものを完全に「信頼しない生成器（Untrusted Generator）」として扱い、`L0 @axiom` の暗号ダイジェスト保持・`verify_ir`・`JOT-CERT/6`・`JOT-HYBRID/8`・実機 W^X 差分等価検証をすべて突破し、かつ実シリコン計測で優位な候補のみを昇格させます。

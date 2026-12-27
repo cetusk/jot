@@ -1,19 +1,22 @@
-// jot_cap_gpu.hpp -- v0.1.4 zero-trust Host-to-GPU capability bridge (@cap.grant(gpu), ops 84..89)
+// jot_cap_gpu.hpp -- v0.1.8 zero-trust Dual-ISA Host-to-GPU capability bridge (@cap.grant(gpu), ops 84..89)
 //
 // Security & Zero-Trust Guarantees:
-//   1. Every PTX kernel passed to cap.gpu_dispatch_ptx() is independently verified by JOT-PTX-CERT/1
-//      (verify_ptx_kernel) BEFORE a single instruction executes. Uncertified or sabotaged PTX fails closed
-//      with "cap.gpu_cert_denied" (kErrPermissionDenied).
+//   1. Dual-ISA Zero-Trust Dispatch (PTX + SPIR-V 1.3):
+//      - Binary SPIR-V 1.3 (magic 0x07230203): independently verified by JOT-SPIRV-CERT/1 (verify_spirv_kernel)
+//        before lockstep multi-thread workgroup emulation (emulate_spirv_compute) with Workgroup shared memory
+//        and Push Constants.
+//      - NVIDIA PTX text: independently verified by JOT-PTX-CERT/1 (verify_ptx_kernel) before CTA/warp emulation.
+//      Uncertified or sabotaged kernels in EITHER ISA fail closed with "cap.gpu_cert_denied" (kErrPermissionDenied).
 //   2. Generation-tagged device buffer handles (kGpuBufSlots = 32) prevent use-after-free and stale handle reuse.
 //      No raw host or device pointers are ever exposed to verified .jots code.
 //   3. Strict aliasing check on dispatch: no writable GPU buffer handle may alias any other argument handle.
-//   4. CPU-Verified Deterministic Execution: executes certified PTX via emulate_ptx_grid(cert, ...) without
-//      touching physical CUDA hardware (strictly honors CUDA_VISIBLE_DEVICES=-1 and runs deterministically on
-//      any CPU-only CI runner or busy-GPU workstation).
+//   4. CPU-Verified Deterministic Execution: strictly honors CUDA_VISIBLE_DEVICES=-1 and runs deterministically
+//      without touching physical GPU hardware during CI or busy-GPU workstation sessions.
 #pragma once
 
 #include "jot_ir.hpp"
 #include "jot_ptx_tcb.hpp"
+#include "jot_spirv_emit.hpp"
 
 #include <algorithm>
 #include <array>
@@ -75,9 +78,9 @@ struct GpuDispatchResult {
     uint64_t threads = 0;
 };
 
-// Zero-trust certified PTX dispatch over generation-tagged GpuBuffer table.
+// Zero-trust certified Dual-ISA (PTX text or binary SPIR-V 1.3) dispatch over generation-tagged GpuBuffer table.
 // Args layout: `arg_count` records of u64[2] = {kind, val}:
-//   kind == 0: u64 scalar
+//   kind == 0: u64 scalar (low 32 bits as PushConstant in SPIR-V)
 //   kind == 1: read-only GpuBuffer handle
 //   kind == 2: read-write GpuBuffer handle (strictly non-aliasing)
 //   kind == 3: f32 scalar (low 32 bits)
@@ -96,6 +99,63 @@ inline GpuDispatchResult gpu_dispatch_certified_ptx(
         GpuGridUnpacked grid{}, block{};
         if (!gpu_unpack_dims(grid_packed, false, grid) || !gpu_unpack_dims(block_packed, true, block)) {
             return {false, "cap.gpu_args", 0};
+        }
+
+        // Auto-detect binary SPIR-V 1.3 (magic 0x07230203 in little-endian)
+        const bool is_spirv = (ptx.size() >= 20 && (ptx.size() % 4 == 0) &&
+                               uint8_t(ptx[0]) == 0x03u && uint8_t(ptx[1]) == 0x02u &&
+                               uint8_t(ptx[2]) == 0x23u && uint8_t(ptx[3]) == 0x07u);
+        if (is_spirv) {
+            std::vector<uint32_t> words(ptx.size() / 4);
+            std::memcpy(words.data(), ptx.data(), ptx.size());
+            spirv::SpirvPolicy spol;
+            spol.unit = "gpu_bridge_spirv";
+            const spirv::SpirvCertificate scert = spirv::verify_spirv_kernel(words, spol);
+            if (!scert.verified) return {false, "cap.gpu_cert_denied", 0};
+            if (block.dim[0] != scert.local_size[0] || block.dim[1] != scert.local_size[1] || block.dim[2] != scert.local_size[2]) {
+                return {false, "cap.gpu_args", 0};
+            }
+            std::vector<std::vector<uint32_t>> spv_bufs;
+            std::vector<std::pair<size_t, size_t>> writeback;  // (spv_buf_idx, gpu_slot_idx)
+            std::vector<uint32_t> push_consts;
+            std::array<uint8_t, kGpuBufSlots> seen_ro{}, seen_rw{};
+            for (uint64_t i = 0; i < arg_count; ++i) {
+                uint64_t rec[2] = {0, 0};
+                std::memcpy(rec, args_bytes + i * 16, 16);
+                const uint64_t kind = rec[0], val = rec[1];
+                if (kind == 0 || kind == 3 || kind == 4) {
+                    push_consts.push_back(uint32_t(val & 0xFFFFFFFFu));
+                } else if (kind == 1 || kind == 2) {
+                    const uint64_t slot = cap_handle_slot(val);
+                    if (slot < 1 || slot > kGpuBufSlots) return {false, "cap.bad_handle", 0};
+                    GpuBuffer& b = bufs[size_t(slot - 1)];
+                    if (!b.used || val != cap_handle(b.gen, slot) || (b.bytes.size() % 4 != 0)) return {false, "cap.bad_handle", 0};
+                    const size_t sidx = size_t(slot - 1);
+                    if (kind == 2) {
+                        if (seen_rw[sidx] || seen_ro[sidx]) return {false, "cap.gpu_alias", 0};
+                        seen_rw[sidx] = 1;
+                        writeback.emplace_back(spv_bufs.size(), sidx);
+                    } else {
+                        if (seen_rw[sidx]) return {false, "cap.gpu_alias", 0};
+                        seen_ro[sidx] = 1;
+                    }
+                    std::vector<uint32_t> bw(b.bytes.size() / 4);
+                    if (!b.bytes.empty()) std::memcpy(bw.data(), b.bytes.data(), b.bytes.size());
+                    spv_bufs.push_back(std::move(bw));
+                } else {
+                    return {false, "cap.gpu_args", 0};
+                }
+            }
+            if (spv_bufs.size() != scert.binding_count || push_consts.size() < scert.push_constant_count) {
+                return {false, "cap.gpu_args", 0};
+            }
+            const spirv::SpirvEmuResult er = spirv::emulate_spirv_compute(words, grid.dim, spv_bufs, push_consts);
+            if (!er.ok) return {false, "cap.gpu_trap", 0};
+            for (const auto& [bi, sidx] : writeback) {
+                GpuBuffer& dst = bufs[sidx];
+                if (!dst.bytes.empty()) std::memcpy(dst.bytes.data(), spv_bufs[bi].data(), dst.bytes.size());
+            }
+            return {true, nullptr, er.invocations};
         }
 
         // Step 1: Independent Zero-Trust Minimal TCB Verification (JOT-PTX-CERT/1).

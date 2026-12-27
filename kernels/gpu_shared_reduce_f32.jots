@@ -1,0 +1,54 @@
+@unit gpu_shared_reduce_f32
+@cap.grant(none)
+@axiom spec(N:u64, In:region<f32,1024>, Out:region_mut<f32,32>) -> void {
+  fp.mode(strict_ieee, ftz_daz=off)
+  axiom.grounding(dim: In -> Out, oracle: spec(N, In, Out) == Out)
+  req region.disjoint(In, Out)
+  req proof.align(In, 4)
+  req proof.align(Out, 4)
+  req proof.barrier_uniform()
+  req proof.zero_alloc()
+  ensures writes(Out)
+}
+@topology topo(N, In, Out) {
+  gpu.block(32, 1, 1)
+  gpu.grid(4, 1, 1)
+  gpu.shared(Tile, f32, 32)
+  tier.residency(In, gpu_global)
+  tier.residency(Out, gpu_global)
+  tier.residency(Tile, gpu_shared)
+}
+@wave pipe<W=32>(N, In, Out) verifies_algebraic(spec) {
+  %tx:u64 = gpu.tid_x()
+  %bx:u64 = gpu.bid_x()
+  %bdx:u64 = gpu.bdim_x()
+  %base:u64 = imul(%bx, %bdx)
+  %gid:u64 = iadd(%base, %tx)
+  %zero:f32 = const.f32(0.0)
+  %in_range:bool = cmp.lt(%gid, N)
+  wave.if (%in_range) -> (%val:f32) {
+    %x:f32 = load.scalar<f32>(In, %gid)
+    wave.yield(%x)
+  }
+  wave.else {
+    wave.yield(%zero)
+  }
+  shared.store<f32>(Tile, %tx, %val)
+  gpu.barrier()
+  %is_root:bool = cmp.eq(%tx, 0)
+  wave.if (%is_root) {
+    wave.for %k = 0 to 32 step 1 unroll(1) iter(%acc = %zero) -> (%sum) {
+      proof.terminates(steps = 32)
+      proof.affine_bounds(%k < 32)
+      %sv:f32 = shared.load<f32>(Tile, %k)
+      %na:f32 = fadd(%acc, %sv)
+      wave.yield(%na)
+    }
+    store.scalar(Out, %bx, %sum)
+  }
+  wave.return_void
+}
+@silicon[nvidia.ptx_sm89] lowers(pipe<W=32>) verifies_hybrid(spec) {
+  gpu.max_regs(32)
+  proof.hazard_free(no_trap, no_syscall, no_indirect_branch, barrier_uniform, shared_bounds)
+}

@@ -6,6 +6,22 @@ All notable changes to **jot** are documented in this file. Each release summary
 
 ---
 
+## [v0.1.8] - 2026-12-28 — Full-Feature SPIR-V 1.3 Compute, Dual-ISA GPU Bridge & Tensor/Graph Autodiff
+
+`v0.1.8` elevates `jot`'s zero-LLVM GPU and differentiable AI stack from straight-line elementwise shaders to full structured compute kernels and multi-kernel reverse-mode tensor graphs. Pure `.jots` GPU kernels can now combine structured conditionals, loops, `Workgroup` shared memory, workgroup barriers, and `PushConstant` scalars across both Vulkan SPIR-V 1.3 and NVIDIA PTX `sm_89`, dispatch either ISA through the zero-trust `@cap.grant(gpu)` bridge, and synthesize multi-unit matrix/reduction backward graphs linked by `JOT-COMP-CERT/1`—all deterministically verified on CPU without requiring physical GPU hardware.
+
+### Highlights
+
+- **Full-Feature Zero-LLVM SPIR-V 1.3 Compute + Lockstep Workgroup Emulator** (`src/jot_spirv_emit.hpp`, `kernels/gpu_shared_reduce_f32.jots`):
+  Upgraded `SpirvEmitter`, the independent `JOT-SPIRV-CERT/1` Minimal TCB (`verify_spirv_kernel`), and `emulate_spirv_compute` to support structured control flow (`wave.if`/`wave.else` → `OpSelectionMerge`/`OpBranchConditional`, `wave.for [iter]` → `OpLoopMerge`/`OpBranchConditional`), `Workgroup` shared memory (`gpu.shared` + `shared.load`/`shared.store`, enforcing `max_shared_bytes` with `spv.shared_overflow`), and `PushConstant` scalar `@axiom` arguments. Replaced sequential thread stepping with a lockstep multi-thread workgroup interpreter that synchronizes all workgroup invocations at `OpControlBarrier` and fails closed on barrier divergence. Verified bit-matching cross-ISA parity between SPIR-V 1.3 and PTX `sm_89` on the shared-memory reduction kernel `kernels/gpu_shared_reduce_f32.jots`.
+- **Dual-ISA Zero-Trust `@cap.grant(gpu)` Bridge** (`src/jot_cap_gpu.hpp`):
+  `cap.gpu_dispatch_ptx` now auto-detects both NVIDIA PTX text (`JOT-PTX-CERT/1`) and binary SPIR-V 1.3 (`0x07230203`, verified by `JOT-SPIRV-CERT/1` before lockstep `emulate_spirv_compute` execution with `PushConstant` scalar forwarding and generation-tagged `GpuBuffer` writeback), rejecting sabotaged binaries in either ISA with `cap.gpu_cert_denied` while strictly honoring `CUDA_VISIBLE_DEVICES=-1`.
+- **Tensor & Multi-Kernel Compositional Reverse-Mode Autodiff** (`src/jot_autodiff.hpp`):
+  Added `synthesize_gemm_backward_jots(M, N, K)` (synthesizing standalone `gemm_bwd_da` for $dA = dC\,B^\top$, `gemm_bwd_db` for $dB = A^\top\,dC$, and a `JOT-COMP-CERT/1` `.jotg` compositional manifest linking both zero-alloc units) and `synthesize_row_center_backward_jots(N)` (non-elementwise coupled row-reduction Jacobian transpose $dX_i = dY_i - \frac{1}{N}\sum_j dY_j$). Every synthesized backward unit is independently verified by `verify_ir` + `JOT-CERT/6` + `JOT-HYBRID/8`, executed natively in W^X AVX2 memory, and checked against numerical central finite differences within `< 2e-3`.
+- **Verification**: Added adversarial **Suite 76** (`6/6 PASS` on Windows MSVC `/W4 /WX` and Linux GCC `-Wall -Wextra -Werror`) while keeping Suite 72 (`v0.1.4`) and Suite 75 (`v0.1.7`) 100% green.
+
+---
+
 ## [v0.1.7] - 2026-12-28 — AI-Driven Proof-Carrying `@wave` Superoptimizer (`JOT-SUPEROPT/1` / `jot opt`)
 
 `v0.1.7` operationalizes `jot`'s **Removable Optimization by Construction** architecture across arbitrary `.jots` units. Instead of trusting complex compiler optimization passes inside a monolithic TCB, `jot opt` treats its entire E-graph algebraic rewriter, FMA contractor, and loop/cache schedule explorer as completely untrusted—promoting a re-synthesized `L1..L3` candidate only after it preserves the cryptographic `L0 @axiom` digest, passes independent `verify_ir` + `JOT-CERT/6` + `JOT-HYBRID/8` verification, matches the baseline under live W^X differential execution, and beats the baseline on real host silicon timing.
