@@ -694,8 +694,12 @@ function displaySettled() {
   });
 }
 
+let brainActive = false, brainStarted = false, brainRafId = 0;
+
 function frame(now) {
-  requestAnimationFrame(frame);
+  if (!brainActive) { brainRafId = 0; return; }
+  brainRafId = requestAnimationFrame(frame);
+  if (document.hidden) return;
   const due = dueTicks(now);
   if (due === 0) return;
   pit += BigInt(due);
@@ -715,7 +719,7 @@ function frame(now) {
 const params = { a: 96, b: 128 };
 let logged = 0, dirty = false, osSource = '', toastTimer = 0;
 let mapCells = [], senseRows = [], ucbRows = [], lastMapSig = '';
-let ollamaAvailable = false, ollamaModels = [];
+let ollamaAvailable = false, ollamaModels = [], ollamaSynced = false;
 
 function buildCognitiveDom() {
   const grid = $('map-grid');
@@ -1500,10 +1504,43 @@ async function boot() {
   window.__jotOptModule = opt || null;
   window.__jotDeskModule = desk || null;
   window.__jotAsk = ask;
+  let brainStartPromise = null;
+  async function ensureBrainRunning() {
+    if (!kernel || !brainActive) return;
+    if (!brainStarted) {
+      if (brainStartPromise) return brainStartPromise;
+      brainStartPromise = (async () => {
+        if (!ollamaSynced) detectOllama(true).catch(() => {});
+        wanted = true; // BOOT leaves the wish for the first AST brain program behind
+        for (let tries = 0; tries < 4 && !running && brainActive; tries++) {
+          wanted = true;
+          await pump();
+          if (kernel.num(40) !== 1) break;
+        }
+        kernel.call(BRAIN_MODE, 0, $('auto-think').checked ? 1 : 0, Number($('speed-pref').value) || 1);
+        telemetry();
+        await displaySettled();
+        brainStarted = true;
+        $('status').textContent = 'running';
+        setPulse('idle', $('auto-think').checked ? 'brain listening' : 'brain idle');
+        if (brainActive && !brainRafId) {
+          last = 0; owed = 0; frames = 0; fpsSince = performance.now();
+          brainRafId = requestAnimationFrame(frame);
+        }
+      })();
+      return brainStartPromise;
+    }
+    if (!brainRafId) {
+      last = 0; owed = 0; frames = 0; fpsSince = performance.now();
+      brainRafId = requestAnimationFrame(frame);
+    }
+  }
+
   const switchTab = mode => {
     const isOpt = mode === 'opt';
     const isDesk = mode === 'desk';
     const isBrain = !isOpt && !isDesk;
+    brainActive = isBrain;
     if ($('view-brain')) $('view-brain').hidden = !isBrain;
     if ($('view-opt')) $('view-opt').hidden = !isOpt;
     if ($('view-desk')) $('view-desk').hidden = !isDesk;
@@ -1517,16 +1554,16 @@ async function boot() {
     if (isDesk && window.jotDesk && window.__jotDeskModule) {
       window.jotDesk.init(window.__jotDeskModule, ask);
     }
+    if (isBrain) ensureBrainRunning();
   };
   window.__jotSwitchTab = switchTab;
   if ($('tab-desk')) $('tab-desk').onclick = () => switchTab('desk');
   if ($('tab-brain')) $('tab-brain').onclick = () => switchTab('brain');
   if ($('tab-opt')) $('tab-opt').onclick = () => switchTab('opt');
-  if (typeof location !== 'undefined') {
-    if (location.hash === '#opt' || location.search.includes('view=opt')) switchTab('opt');
-    else if (location.hash === '#brain' || location.search.includes('view=brain')) switchTab('brain');
-    else switchTab('desk');
-  }
+  const initialMode = typeof location !== 'undefined'
+    ? (location.hash === '#opt' || location.search.includes('view=opt') ? 'opt'
+      : (location.hash === '#brain' || location.search.includes('view=brain') ? 'brain' : 'desk'))
+    : 'desk';
   const gate = op => {
     if (op !== 56) throw new Error('capability op ' + op + ' is not provided');   // hal_ticks
     return pit;
@@ -1536,7 +1573,7 @@ async function boot() {
   $('digest').textContent = digest;
   const healthy = kernel.word(W.failed) === 0n;
   $('led').className = 'led ' + (healthy ? 'ok' : 'bad');
-  $('status').textContent = healthy ? 'starting' : 'self check failed';
+  $('status').textContent = healthy ? 'running' : 'self check failed';
   for (const t of trust) {
     appendLogLine('[trust] ' + t.name + ' ' + t.bytes.toLocaleString('en') + ' B VERIFIED by JOT-WASM-CERT/1 in ' + t.ms.toFixed(0) + ' ms, cert ' + t.cert.cert_digest.slice(0, 16));
   }
@@ -1546,20 +1583,8 @@ async function boot() {
   if (!healthy) return;
   wireDesktop();
   adoptParams();
-  wanted = true;                    // BOOT leaves the wish for the first AST brain program behind
-  for (let tries = 0; tries < 4 && !running; tries++) {
-    wanted = true;
-    await pump();
-    if (kernel.num(40) !== 1) break;
-  }
-  // Enable autonomous background MAP-Elites exploration right after the first certified app is live.
-  kernel.call(BRAIN_MODE, 0, $('auto-think').checked ? 1 : 0, Number($('speed-pref').value) || 1);
   telemetry();
-  await displaySettled();
-  $('status').textContent = 'running';
-  setPulse('idle', $('auto-think').checked ? 'brain listening' : 'brain idle');
-  fpsSince = performance.now();
-  requestAnimationFrame(frame);
+  switchTab(initialMode);
 }
 
 function exportBrainVault() {
@@ -1623,6 +1648,13 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     formatRepairPrompt,
     readAiConfig,
     detectOllama,
+    syncOllamaModels: (ok, models) => {
+      ollamaSynced = true;
+      ollamaAvailable = !!ok;
+      ollamaModels = Array.isArray(models) ? models.slice() : [];
+      if ($('ai-provider') && $('ai-provider').value === 'ollama') populateModels('ollama');
+      updateAiBadge();
+    },
     runAiRepairLoop,
     loadPracticalApp,
     loadMcpApp,
@@ -1630,7 +1662,6 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     importBrainVault,
     isBridgeReady: () => ollamaAvailable,
   };
-  detectOllama(true).catch(() => {});
   boot().catch(e => {
     if ($('led')) $('led').className = 'led bad';
     if ($('status')) $('status').textContent = 'boot refused';

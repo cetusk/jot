@@ -1,0 +1,162 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 470" width="1200" height="470" role="img" aria-label="jot measured engineering metrics across CPU kernels, memory footprint, GPU PTX, real-time pacing, and self-hosting">
+  <defs>
+    <linearGradient id="bgM" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#070b11"/>
+      <stop offset="100%" stop-color="#0a1019"/>
+    </linearGradient>
+    <linearGradient id="barJot" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#2bb8c6"/>
+      <stop offset="100%" stop-color="#5ce8ef"/>
+    </linearGradient>
+    <linearGradient id="barRef" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#3b4d63"/>
+      <stop offset="100%" stop-color="#5c728d"/>
+    </linearGradient>
+    <linearGradient id="barWarm" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#b8843b"/>
+      <stop offset="100%" stop-color="#e5b363"/>
+    </linearGradient>
+    <pattern id="gridM" width="32" height="32" patternUnits="userSpaceOnUse">
+      <path d="M32 0H0V32" fill="none" stroke="#5ce8ef" stroke-opacity="0.04" stroke-width="1"/>
+    </pattern>
+  </defs>
+
+  <rect width="1200" height="470" rx="10" fill="url(#bgM)"/>
+  <rect width="1200" height="470" rx="10" fill="url(#gridM)"/>
+  <rect x="0.5" y="0.5" width="1199" height="469" rx="10" fill="none" stroke="#1e2a3a"/>
+
+  <!-- Top Header -->
+  <text x="28" y="32" fill="#e8f1fa" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif" font-size="14" font-weight="700">Measured Engineering Snapshot</text>
+  <text x="278" y="32" fill="#7f95ad" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="10.5">AMD EPYC 7B12 · Intel Xeon / i7-12700K · NVIDIA Tesla T4 &amp; RTX 3070 Ti</text>
+  <g font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="10">
+    <rect x="944" y="21" width="10" height="10" rx="2" fill="url(#barJot)"/>
+    <text x="960" y="30" fill="#c7e6ec">jot (certified)</text>
+    <rect x="1062" y="21" width="10" height="10" rx="2" fill="url(#barRef)"/>
+    <text x="1078" y="30" fill="#9eb0c4">Reference</text>
+  </g>
+
+  <!-- PANEL 1 (Top-Left): CPU Compute Kernels -->
+  <rect x="24" y="48" width="568" height="200" rx="8" fill="#0c121c" stroke="#1f2c3d"/>
+  <text x="40" y="70" fill="#5ce8ef" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11" font-weight="700" letter-spacing="0.8">1. CPU KERNELS · AMD EPYC 7B12 (1 THREAD, VERIFIED .SO)</text>
+
+  <!-- Row 1: SGEMM 256^3 (higher is better) -->
+  <g font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="10">
+    <text x="40" y="96" fill="#dce7f4" font-weight="600">SGEMM 256³</text>
+    <text x="40" y="109" fill="#7c91a8" font-size="9">Higher = faster</text>
+    <rect x="166" y="84" width="232" height="11" rx="2" fill="url(#barJot)"/>
+    <text x="406" y="93" fill="#9bf2f7">88.4 GF/s (jotc3)</text>
+    <rect x="166" y="98" width="226" height="11" rx="2" fill="url(#barRef)"/>
+    <text x="400" y="107" fill="#9ab0c6">86.3 GF/s (OpenBLAS)</text>
+
+    <!-- Row 2: SGEMM 512^3 -->
+    <text x="40" y="135" fill="#dce7f4" font-weight="600">SGEMM 512³</text>
+    <text x="40" y="148" fill="#7c91a8" font-size="9">99.2% of OpenBLAS</text>
+    <rect x="166" y="123" width="228" height="11" rx="2" fill="url(#barJot)"/>
+    <text x="402" y="132" fill="#9bf2f7">87.0 GF/s (jotc3)</text>
+    <rect x="166" y="137" width="230" height="11" rx="2" fill="url(#barRef)"/>
+    <text x="404" y="146" fill="#9ab0c6">87.7 GF/s (OpenBLAS)</text>
+
+    <!-- Row 3: FFT Radix-4 64K (lower is better) -->
+    <text x="40" y="174" fill="#dce7f4" font-weight="600">FFT Radix-4 64K</text>
+    <text x="40" y="187" fill="#7c91a8" font-size="9">Lower = faster</text>
+    <rect x="166" y="162" width="118" height="11" rx="2" fill="url(#barJot)"/>
+    <text x="292" y="171" fill="#9bf2f7">229 µs (jotc3 · 87.6% FFTW3)</text>
+    <rect x="166" y="176" width="104" height="11" rx="2" fill="url(#barRef)"/>
+    <text x="278" y="185" fill="#9ab0c6">201 µs (FFTW3f hand-tuned)</text>
+
+    <!-- Row 4: FlashAttention 64x512x64 (lower is better) -->
+    <text x="40" y="213" fill="#dce7f4" font-weight="600">FlashAttn 64×512</text>
+    <text x="40" y="226" fill="#7c91a8" font-size="9">0 B extra heap</text>
+    <rect x="166" y="201" width="96" height="11" rx="2" fill="url(#barJot)"/>
+    <text x="270" y="210" fill="#9bf2f7">237 µs (jotc3)</text>
+    <rect x="166" y="215" width="232" height="11" rx="2" fill="url(#barRef)"/>
+    <text x="406" y="224" fill="#9ab0c6">572 µs (Clang -Ofast)</text>
+  </g>
+
+  <!-- PANEL 2 (Top-Right): Compiler Footprint & Peak RSS -->
+  <rect x="608" y="48" width="568" height="200" rx="8" fill="#0c121c" stroke="#1f2c3d"/>
+  <text x="624" y="70" fill="#5ce8ef" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11" font-weight="700" letter-spacing="0.8">2. COMPILER PEAK RSS · LINUX X86-64 (LOG SCALE, LOWER = SMALLER)</text>
+
+  <g font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="10">
+    <!-- Log10 scale: 250 KiB .. 250,000 KiB mapped to 30..270 px -->
+    <text x="624" y="95" fill="#dce7f4" font-weight="600">jotc3 (1 kernel)</text>
+    <rect x="782" y="84" width="38" height="14" rx="2" fill="url(#barJot)"/>
+    <text x="828" y="95" fill="#9bf2f7">384–616 KiB (incl. TCB proof)</text>
+
+    <text x="624" y="119" fill="#dce7f4" font-weight="600">jotc3 (self-host)</text>
+    <rect x="782" y="108" width="82" height="14" rx="2" fill="url(#barJot)"/>
+    <text x="872" y="119" fill="#9bf2f7">1,608 KiB (~80–160 ms · 9 mods)</text>
+
+    <text x="624" y="143" fill="#b4c5d8">GCC 13.3 (-O3)</text>
+    <rect x="782" y="132" width="214" height="14" rx="2" fill="url(#barRef)"/>
+    <text x="1004" y="143" fill="#9ab0c6">40.1 MiB</text>
+
+    <text x="624" y="167" fill="#b4c5d8">Clang 18.1 (-O3)</text>
+    <rect x="782" y="156" width="252" height="14" rx="2" fill="url(#barRef)"/>
+    <text x="1042" y="167" fill="#9ab0c6">100.6 MiB</text>
+
+    <text x="624" y="191" fill="#b4c5d8">Rust 1.75 (-O3)</text>
+    <rect x="782" y="180" width="265" height="14" rx="2" fill="url(#barRef)"/>
+    <text x="1055" y="191" fill="#9ab0c6">133.3 MiB</text>
+
+    <text x="624" y="220" fill="#7c91a8" font-size="9">Note: General-purpose compilers support full ISO languages, rich diagnostics &amp; linking.</text>
+    <text x="624" y="234" fill="#7c91a8" font-size="9">jot narrows its IR scope intentionally to keep compilation and TCB verification lightweight.</text>
+  </g>
+
+  <!-- PANEL 3 (Bottom-Left): GPU PTX & Hard Real-Time -->
+  <rect x="24" y="264" width="568" height="164" rx="8" fill="#0c121c" stroke="#1f2c3d"/>
+  <text x="40" y="286" fill="#5ce8ef" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11" font-weight="700" letter-spacing="0.8">3. ZERO-SDK GPU PTX &amp; HARD REAL-TIME GUARANTEES</text>
+
+  <g font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="10">
+    <!-- Bandwidth bars (percent of hardware peak) -->
+    <text x="40" y="313" fill="#dce7f4" font-weight="600">RTX 3070 Ti Reduce</text>
+    <rect x="180" y="302" width="190" height="13" rx="2" fill="#142030"/>
+    <rect x="180" y="302" width="174" height="13" rx="2" fill="url(#barJot)"/>
+    <text x="378" y="313" fill="#9bf2f7">556 GB/s (91.4% peak)</text>
+
+    <text x="40" y="336" fill="#dce7f4" font-weight="600">Tesla T4 Reduce</text>
+    <rect x="180" y="325" width="190" height="13" rx="2" fill="#142030"/>
+    <rect x="180" y="325" width="171" height="13" rx="2" fill="url(#barJot)"/>
+    <text x="378" y="336" fill="#9bf2f7">288 GB/s (90.0% peak)</text>
+
+    <text x="40" y="359" fill="#dce7f4" font-weight="600">GPU GEMM (FP32)</text>
+    <rect x="180" y="348" width="190" height="13" rx="2" fill="#142030"/>
+    <rect x="180" y="348" width="152" height="13" rx="2" fill="url(#barWarm)"/>
+    <text x="378" y="359" fill="#f3cb84">4.15 TF/s (3070 Ti) · 2.09 (T4)</text>
+
+    <line x1="40" y1="376" x2="576" y2="376" stroke="#1d2a3a"/>
+    <text x="40" y="395" fill="#dce7f4" font-weight="600">Hard RT (4 kHz / 250 µs)</text>
+    <text x="208" y="395" fill="#9bf2f7">0 / 1,000 missed · p50 8.73 µs · static WCET proved</text>
+    <text x="40" y="414" fill="#dce7f4" font-weight="600">Multi-Core SGEMM (8P)</text>
+    <text x="208" y="414" fill="#9bf2f7">950.4 GF/s on Core i7-12700K (6.1 KB verified DLL)</text>
+  </g>
+
+  <!-- PANEL 4 (Bottom-Right): Verification & Self-Hosting Scorecard -->
+  <rect x="608" y="264" width="568" height="164" rx="8" fill="#0c121c" stroke="#1f2c3d"/>
+  <text x="624" y="286" fill="#5ce8ef" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11" font-weight="700" letter-spacing="0.8">4. SELF-HOSTING, DETERMINISM &amp; VERIFICATION GATE</text>
+
+  <g font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">
+    <rect x="624" y="298" width="260" height="54" rx="5" fill="#101824" stroke="#223346"/>
+    <text x="636" y="317" fill="#5ce8ef" font-size="13" font-weight="700">jotc2 == jotc3</text>
+    <text x="636" y="334" fill="#b7c8da" font-size="9.5">3-stage SHA-256 fixed point</text>
+    <text x="636" y="346" fill="#7f94ab" font-size="9">Bit-identical across Win &amp; Linux</text>
+
+    <rect x="900" y="298" width="260" height="54" rx="5" fill="#101824" stroke="#223346"/>
+    <text x="912" y="317" fill="#5ce8ef" font-size="13" font-weight="700">15 Pure-.jots Tools</text>
+    <text x="912" y="334" fill="#b7c8da" font-size="9.5">stage1/jotc + 14 tools/ · 0 libc</text>
+    <text x="912" y="346" fill="#7f94ab" font-size="9">18 @import stdlib · 6 Wasm OS mods</text>
+
+    <rect x="624" y="362" width="260" height="54" rx="5" fill="#101824" stroke="#223346"/>
+    <text x="636" y="381" fill="#e5b363" font-size="13" font-weight="700">63 / 63 Test Suites</text>
+    <text x="636" y="398" fill="#b7c8da" font-size="9.5">3,607 Win / 3,604 Linux --review</text>
+    <text x="636" y="410" fill="#7f94ab" font-size="9">0 warnings (MSVC /WX · GCC -Werror)</text>
+
+    <rect x="900" y="362" width="260" height="54" rx="5" fill="#101824" stroke="#223346"/>
+    <text x="912" y="381" fill="#e5b363" font-size="13" font-weight="700">31 KB Microkernel</text>
+    <text x="912" y="398" fill="#b7c8da" font-size="9.5">Zero-linker ELF64 on QEMU x86-64</text>
+    <text x="912" y="410" fill="#7f94ab" font-size="9">Strict W^X · PIT · Cap IPC · AVX2</text>
+  </g>
+
+  <!-- Bottom Attribution / Reproducibility Footer -->
+  <text x="600" y="452" text-anchor="middle" fill="#7c91a8" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="9.5">Full benchmark methodology, per-kernel conditions (strict IEEE-754 vs bounded_reassoc), and raw tables: docs/SELF_HOSTING_BENCHMARK_REPORT.md</text>
+</svg>

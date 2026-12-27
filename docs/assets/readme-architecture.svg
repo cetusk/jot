@@ -1,0 +1,140 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 320" width="1200" height="320" role="img" aria-label="jot 4-layer synthesis and zero-trust Minimal TCB architecture">
+  <defs>
+    <linearGradient id="bgA" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#070b11"/>
+      <stop offset="100%" stop-color="#0a1019"/>
+    </linearGradient>
+    <linearGradient id="cyanLine" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#5ce8ef" stop-opacity="0.15"/>
+      <stop offset="50%" stop-color="#5ce8ef" stop-opacity="0.75"/>
+      <stop offset="100%" stop-color="#5ce8ef" stop-opacity="0.15"/>
+    </linearGradient>
+    <linearGradient id="tcbFill" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#0f232c"/>
+      <stop offset="100%" stop-color="#0b1720"/>
+    </linearGradient>
+    <pattern id="gridA" width="32" height="32" patternUnits="userSpaceOnUse">
+      <path d="M32 0H0V32" fill="none" stroke="#5ce8ef" stroke-opacity="0.045" stroke-width="1"/>
+    </pattern>
+    <marker id="arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M0 1.5L8.5 5L0 8.5Z" fill="#5ce8ef" fill-opacity="0.8"/>
+    </marker>
+    <marker id="arrDim" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M0 1.5L8.5 5L0 8.5Z" fill="#7d90a8"/>
+    </marker>
+  </defs>
+
+  <rect width="1200" height="320" rx="10" fill="url(#bgA)"/>
+  <rect width="1200" height="320" rx="10" fill="url(#gridA)"/>
+  <rect x="0.5" y="0.5" width="1199" height="319" rx="10" fill="none" stroke="#1e2a3a"/>
+
+  <!-- Section headers -->
+  <text x="34" y="34" fill="#9eb0c4" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11" font-weight="600" letter-spacing="1.4">4-LAYER SYNTHESIS PIPELINE (UNTRUSTED GENERATOR)</text>
+  <text x="642" y="34" fill="#5ce8ef" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11" font-weight="600" letter-spacing="1.4">INDEPENDENT MINIMAL TCB GATE</text>
+  <text x="938" y="34" fill="#9eb0c4" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11" font-weight="600" letter-spacing="1.4">NATIVE TARGETS (ZERO LLVM)</text>
+
+  <!-- Group 1 container -->
+  <rect x="26" y="48" width="584" height="230" rx="8" fill="#0c121c" stroke="#1f2c3d" stroke-dasharray="4 4"/>
+
+  <!-- L0 @axiom -->
+  <rect x="42" y="66" width="126" height="194" rx="6" fill="#101a28" stroke="#5ce8ef" stroke-opacity="0.55" stroke-width="1.2"/>
+  <text x="54" y="88" fill="#5ce8ef" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11" font-weight="700">L0 · @axiom</text>
+  <text x="54" y="109" fill="#e6eef7" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif" font-size="12" font-weight="600">Pure Contract</text>
+  <text x="54" y="131" fill="#8fa2b8" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="10">· Hardware-agnostic</text>
+  <text x="54" y="148" fill="#8fa2b8" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="10">· fp.mode / bounds</text>
+  <text x="54" y="165" fill="#8fa2b8" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="10">· proof.zero_alloc</text>
+  <text x="54" y="182" fill="#8fa2b8" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="10">· proof.wcet_cycles</text>
+  <text x="54" y="199" fill="#8fa2b8" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="10">· @cap.grant(...)</text>
+  <rect x="52" y="226" width="106" height="22" rx="3" fill="#0d2630" stroke="#5ce8ef" stroke-opacity="0.35"/>
+  <text x="105" y="241" text-anchor="middle" fill="#8deff4" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="9.5">Fixed Specification</text>
+
+  <!-- Arrow L0 -> L1 -->
+  <line x1="168" y1="163" x2="186" y2="163" stroke="#7d90a8" stroke-width="1.4" marker-end="url(#arrDim)"/>
+
+  <!-- L1 @topology -->
+  <rect x="190" y="66" width="124" height="194" rx="6" fill="#0e1622" stroke="#28384c"/>
+  <text x="202" y="88" fill="#b8c9dc" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11" font-weight="700">L1 · @topology</text>
+  <text x="202" y="109" fill="#e6eef7" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif" font-size="12" font-weight="600">Memory Layout</text>
+  <text x="202" y="131" fill="#8fa2b8" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="10">· Cache residency</text>
+  <text x="202" y="148" fill="#8fa2b8" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="10">· 64B alignment</text>
+  <text x="202" y="165" fill="#8fa2b8" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="10">· Region disjoint</text>
+  <text x="202" y="182" fill="#8fa2b8" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="10">· Contiguous / SoA</text>
+  <rect x="200" y="226" width="104" height="22" rx="3" fill="#141d2b" stroke="#2c3d52"/>
+  <text x="252" y="241" text-anchor="middle" fill="#98acc2" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="9.5">Disposable Layer</text>
+
+  <!-- Arrow L1 -> L2 -->
+  <line x1="314" y1="163" x2="332" y2="163" stroke="#7d90a8" stroke-width="1.4" marker-end="url(#arrDim)"/>
+
+  <!-- L2 @wave -->
+  <rect x="336" y="66" width="124" height="194" rx="6" fill="#0e1622" stroke="#28384c"/>
+  <text x="348" y="88" fill="#b8c9dc" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11" font-weight="700">L2 · @wave</text>
+  <text x="348" y="109" fill="#e6eef7" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif" font-size="12" font-weight="600">3-Address SSA</text>
+  <text x="348" y="131" fill="#8fa2b8" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="10">· Explicit loops</text>
+  <text x="348" y="148" fill="#8fa2b8" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="10">· Unroll &amp; SIMD</text>
+  <text x="348" y="165" fill="#8fa2b8" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="10">· Bounded proofs</text>
+  <text x="348" y="182" fill="#8fa2b8" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="10">· .jots ⇄ .jotb IR</text>
+  <rect x="346" y="226" width="104" height="22" rx="3" fill="#141d2b" stroke="#2c3d52"/>
+  <text x="398" y="241" text-anchor="middle" fill="#98acc2" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="9.5">Disposable Layer</text>
+
+  <!-- Arrow L2 -> L3 -->
+  <line x1="460" y1="163" x2="478" y2="163" stroke="#7d90a8" stroke-width="1.4" marker-end="url(#arrDim)"/>
+
+  <!-- L3 @silicon -->
+  <rect x="482" y="66" width="114" height="194" rx="6" fill="#0e1622" stroke="#28384c"/>
+  <text x="493" y="88" fill="#b8c9dc" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11" font-weight="700">L3 · @silicon</text>
+  <text x="493" y="109" fill="#e6eef7" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif" font-size="12" font-weight="600">ISA Lowering</text>
+  <text x="493" y="131" fill="#8fa2b8" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="10">· Reg coloring</text>
+  <text x="493" y="148" fill="#8fa2b8" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="10">· ABI &amp; spills</text>
+  <text x="493" y="165" fill="#8fa2b8" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="10">· Direct bytes</text>
+  <text x="493" y="182" fill="#8fa2b8" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="10">· No linker</text>
+  <rect x="491" y="226" width="96" height="22" rx="3" fill="#141d2b" stroke="#2c3d52"/>
+  <text x="539" y="241" text-anchor="middle" fill="#98acc2" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="9.5">Disposable Layer</text>
+
+  <!-- Arrow Pipeline -> TCB -->
+  <line x1="610" y1="163" x2="634" y2="163" stroke="#5ce8ef" stroke-width="1.8" marker-end="url(#arr)"/>
+
+  <!-- Group 2: Independent Minimal TCB -->
+  <rect x="640" y="48" width="260" height="230" rx="8" fill="url(#tcbFill)" stroke="#5ce8ef" stroke-opacity="0.7" stroke-width="1.4"/>
+  <text x="656" y="74" fill="#edf8fb" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif" font-size="13" font-weight="700">Raw Machine-Code Audit</text>
+  <text x="656" y="92" fill="#89dce2" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="10">Rejects 100% if any check fails</text>
+
+  <rect x="654" y="105" width="232" height="36" rx="4" fill="#09151d" stroke="#245363"/>
+  <text x="664" y="120" fill="#d8eff5" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="10.5" font-weight="700">1. jotverify (IR + CDCL SAT/SMT)</text>
+  <text x="664" y="134" fill="#89a8ba" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="9.5">Bounds, Higham FP, race &amp; termination</text>
+
+  <rect x="654" y="148" width="232" height="36" rx="4" fill="#09151d" stroke="#245363"/>
+  <text x="664" y="163" fill="#d8eff5" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="10.5" font-weight="700">2. jothybrid (3-Tier + Merkle)</text>
+  <text x="664" y="177" fill="#89a8ba" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="9.5">Algebraic · Bit-precise · Loop induction</text>
+
+  <rect x="654" y="191" width="232" height="74" rx="4" fill="#09151d" stroke="#5ce8ef" stroke-opacity="0.5"/>
+  <text x="664" y="207" fill="#5ce8ef" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="10.5" font-weight="700">3. Per-Target Minimal TCBs</text>
+  <text x="664" y="223" fill="#b7d8e3" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="9.5">· JOT-CERT/6 &amp; JOT-S1-CERT/1 (x64)</text>
+  <text x="664" y="237" fill="#b7d8e3" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="9.5">· JOT-ARM64-CERT/2 · JOT-PTX-CERT/1</text>
+  <text x="664" y="251" fill="#b7d8e3" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="9.5">· JOT-WASM-CERT/1 (CFI, W^X, WCET)</text>
+
+  <!-- Arrow TCB -> Targets -->
+  <line x1="900" y1="163" x2="928" y2="163" stroke="#5ce8ef" stroke-width="1.8" marker-end="url(#arr)"/>
+
+  <!-- Group 3: 4 Native Targets -->
+  <g font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">
+    <rect x="934" y="48" width="240" height="50" rx="6" fill="#0e1622" stroke="#28384c"/>
+    <text x="948" y="69" fill="#edf4fb" font-size="11.5" font-weight="700">x86-64 AVX2 / FMA</text>
+    <text x="946" y="86" fill="#8ea4bc" font-size="9">pe-exe · elf-exe (PIE) · dll/so · elf-kernel</text>
+
+    <rect x="934" y="108" width="240" height="50" rx="6" fill="#0e1622" stroke="#28384c"/>
+    <text x="948" y="129" fill="#edf4fb" font-size="11.5" font-weight="700">ARM64 (AArch64 NEON)</text>
+    <text x="948" y="146" fill="#8ea4bc" font-size="9.5">EM_AARCH64 elf-obj · elf-so · elf-exe</text>
+
+    <rect x="934" y="168" width="240" height="50" rx="6" fill="#0e1622" stroke="#28384c"/>
+    <text x="948" y="189" fill="#edf4fb" font-size="11.5" font-weight="700">NVIDIA GPU PTX 7.0+</text>
+    <text x="948" y="206" fill="#8ea4bc" font-size="9.5">Zero CUDA SDK · sm_75..89 · 1-way bank</text>
+
+    <rect x="934" y="228" width="240" height="50" rx="6" fill="#0e1622" stroke="#5ce8ef" stroke-opacity="0.4"/>
+    <text x="948" y="249" fill="#edf4fb" font-size="11.5" font-weight="700">WebAssembly 1.0</text>
+    <text x="948" y="266" fill="#84d9e0" font-size="9.5">Browser jot OS · 6 verified .wasm modules</text>
+  </g>
+
+  <!-- Bottom note -->
+  <line x1="26" y1="292" x2="1174" y2="292" stroke="url(#cyanLine)"/>
+  <text x="600" y="309" text-anchor="middle" fill="#8095ad" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="10">Read-Only Human-View Projector (jot view --explain) inspects proofs and lowering decisions without altering source semantics.</text>
+</svg>

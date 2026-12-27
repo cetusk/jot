@@ -584,7 +584,7 @@
       if (shiftTimer) { clearInterval(shiftTimer); shiftTimer = null; }
       if (autoShift) {
         shiftTimer = setInterval(() => {
-          if (!$('view-opt').hidden) {
+          if (!document.hidden && !$('view-opt').hidden) {
             currentRegime = (currentRegime + 1) % REGIMES.length;
             runOneOptimizeCycle();
           }
@@ -639,7 +639,7 @@
     await runOneOptimizeCycle();
     if (!loopTimer) {
       loopTimer = setInterval(() => {
-        if (!$('view-opt').hidden && autoOpt && !busy) runOneOptimizeCycle();
+        if (!document.hidden && !$('view-opt').hidden && autoOpt && !busy) runOneOptimizeCycle();
       }, 2400);
     }
   }

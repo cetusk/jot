@@ -570,7 +570,7 @@
 
   // ---- Per-Window GPU Renderer Instance -----------------------------------------------------------------------
   function createGpuRenderer(glCanvas, hudCanvas) {
-    const gl = glCanvas.getContext('webgl2', { alpha: false, antialias: true, powerPreference: 'high-performance', preserveDrawingBuffer: true });
+    const gl = glCanvas.getContext('webgl2', { alpha: false, antialias: true, powerPreference: 'high-performance', preserveDrawingBuffer: false });
     if (!gl) return null;
     const hudCtx = hudCanvas ? hudCanvas.getContext('2d') : null;
 
@@ -589,13 +589,30 @@
     }
 
     const emptyVao = gl.createVertexArray();
-    const uCache = new WeakMap();
-    const uLoc = (prog, name) => {
-      let m = uCache.get(prog);
-      if (!m) { m = new Map(); uCache.set(prog, m); }
-      let loc = m.get(name);
-      if (loc === undefined) { loc = gl.getUniformLocation(prog, name); m.set(name, loc); }
-      return loc;
+    // Pre-resolve every uniform location once (zero Map/WeakMap lookups in the 60 Hz draw loop)
+    const uSky = {
+      uTime: gl.getUniformLocation(progSky, 'uTime'), uBoost: gl.getUniformLocation(progSky, 'uBoost'),
+      uDmg: gl.getUniformLocation(progSky, 'uDmg'), uCamX: gl.getUniformLocation(progSky, 'uCamX'),
+      uCamY: gl.getUniformLocation(progSky, 'uCamY'), uRes: gl.getUniformLocation(progSky, 'uRes'),
+    };
+    const uMesh = {
+      uProj: gl.getUniformLocation(progMesh, 'uProj'), uModel: gl.getUniformLocation(progMesh, 'uModel'),
+      uTint: gl.getUniformLocation(progMesh, 'uTint'), uEmBoost: gl.getUniformLocation(progMesh, 'uEmBoost'),
+      uLightPos: gl.getUniformLocation(progMesh, 'uLightPos'), uLightCol: gl.getUniformLocation(progMesh, 'uLightCol'),
+    };
+    const uFb = { uTex: gl.getUniformLocation(progFb, 'uTex') };
+    const uBright = { uTex: gl.getUniformLocation(progBright, 'uTex'), uThreshold: gl.getUniformLocation(progBright, 'uThreshold') };
+    const uBlur = { uTex: gl.getUniformLocation(progBlur, 'uTex'), uDir: gl.getUniformLocation(progBlur, 'uDir') };
+    const uComp = {
+      uScene: gl.getUniformLocation(progComp, 'uScene'), uBloom: gl.getUniformLocation(progComp, 'uBloom'),
+      uBloomAmt: gl.getUniformLocation(progComp, 'uBloomAmt'), uVignette: gl.getUniformLocation(progComp, 'uVignette'),
+      uAudioPulse: gl.getUniformLocation(progComp, 'uAudioPulse'),
+    };
+    const uBo = {
+      uTime: gl.getUniformLocation(progBreakout, 'uTime'), uBall: gl.getUniformLocation(progBreakout, 'uBall'),
+      uPadX: gl.getUniformLocation(progBreakout, 'uPadX'), uPadW: gl.getUniformLocation(progBreakout, 'uPadW'),
+      uImpact: gl.getUniformLocation(progBreakout, 'uImpact'), uBricks: gl.getUniformLocation(progBreakout, 'uBricks[0]'),
+      uTrail: gl.getUniformLocation(progBreakout, 'uTrail[0]'),
     };
     const meshes = {
       ship: uploadMesh(gl, buildPlayerShipMesh()),
@@ -610,11 +627,33 @@
     gl.bindTexture(gl.TEXTURE_2D, fbTex);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-    let fbTexW = 0, fbTexH = 0;
+    let fbTexW = 0, fbTexH = 0, fbTexPixel = -1, hudDirty = true;
 
     let sceneFbo = null, bloomA = null, bloomB = null;
-    let curW = 0, curH = 0;
+    let curW = 0, curH = 0, cssW = 0, cssH = 0;
+    let resizeObs = null;
+    if (typeof ResizeObserver === 'function') {
+      resizeObs = new ResizeObserver(entries => {
+        for (const e of entries) {
+          if (e.contentRect) { cssW = e.contentRect.width; cssH = e.contentRect.height; }
+        }
+      });
+      resizeObs.observe(glCanvas);
+    }
     const proj = new Float32Array(16), model = new Float32Array(16);
+    // Reusable zero-GC buffers for 60 Hz renders
+    const TINT_WHITE = new Float32Array([1, 1, 1]);
+    const TINT_DMG = new Float32Array([1.4, 0.55, 0.55]);
+    const TINT_BOOST = new Float32Array([0.88, 1.08, 1.25]);
+    const TINT_SPARK_HI = new Float32Array([1.0, 0.92, 0.45]);
+    const TINT_SPARK_LO = new Float32Array([1.0, 0.36, 0.18]);
+    const TINT_FLAME_B = new Float32Array([0.45, 0.98, 1.0]);
+    const TINT_FLAME_N = new Float32Array([1.0, 0.65, 0.28]);
+    const lPos = new Float32Array(3), lCol = new Float32Array(3);
+    const lockedTargets = [];
+    const brickArr = new Float32Array(40 * 4);
+    const trailArr = new Float32Array(12 * 4);
+    const ROW_COLS = [[255, 76, 118], [255, 152, 54], [250, 222, 68], [64, 228, 148], [64, 178, 255]];
 
     // Smooth visual FX state (client-side interpolation + particle bursts + trails, zero mutation to Wasm State!)
     const fx = {
@@ -652,8 +691,8 @@
       gl.useProgram(progBright);
       gl.activeTexture(gl.TEXTURE0);
       gl.bindTexture(gl.TEXTURE_2D, sceneFbo.tex);
-      gl.uniform1i(uLoc(progBright, 'uTex'), 0);
-      gl.uniform1f(uLoc(progBright, 'uThreshold'), threshold);
+      gl.uniform1i(uBright.uTex, 0);
+      gl.uniform1f(uBright.uThreshold, threshold);
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
 
       // 2. Horizontal Gaussian blur -> bloomB
@@ -661,15 +700,15 @@
       gl.viewport(0, 0, bloomB.w, bloomB.h);
       gl.useProgram(progBlur);
       gl.bindTexture(gl.TEXTURE_2D, bloomA.tex);
-      gl.uniform1i(uLoc(progBlur, 'uTex'), 0);
-      gl.uniform2f(uLoc(progBlur, 'uDir'), 1.8 / bloomA.w, 0);
+      gl.uniform1i(uBlur.uTex, 0);
+      gl.uniform2f(uBlur.uDir, 1.8 / bloomA.w, 0);
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
 
       // 3. Vertical Gaussian blur -> bloomA
       gl.bindFramebuffer(gl.FRAMEBUFFER, bloomA.fbo);
       gl.viewport(0, 0, bloomA.w, bloomA.h);
       gl.bindTexture(gl.TEXTURE_2D, bloomB.tex);
-      gl.uniform2f(uLoc(progBlur, 'uDir'), 0, 1.8 / bloomA.h);
+      gl.uniform2f(uBlur.uDir, 0, 1.8 / bloomA.h);
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
 
       // 4. Final ACES Filmic Composite to screen
@@ -677,22 +716,22 @@
       gl.viewport(0, 0, curW, curH);
       gl.useProgram(progComp);
       gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, sceneFbo.tex);
-      gl.uniform1i(uLoc(progComp, 'uScene'), 0);
+      gl.uniform1i(uComp.uScene, 0);
       gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, bloomA.tex);
-      gl.uniform1i(uLoc(progComp, 'uBloom'), 1);
-      gl.uniform1f(uLoc(progComp, 'uBloomAmt'), bloomAmt);
-      gl.uniform1f(uLoc(progComp, 'uVignette'), vignette);
-      gl.uniform1f(uLoc(progComp, 'uAudioPulse'), audioPulse);
+      gl.uniform1i(uComp.uBloom, 1);
+      gl.uniform1f(uComp.uBloomAmt, bloomAmt);
+      gl.uniform1f(uComp.uVignette, vignette);
+      gl.uniform1f(uComp.uAudioPulse, audioPulse);
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
     }
 
     function drawMesh(mesh, mMat, tint, emBoost, lightPos, lightCol) {
       gl.bindVertexArray(mesh.vao);
-      gl.uniformMatrix4fv(uLoc(progMesh, 'uModel'), false, mMat);
-      gl.uniform3fv(uLoc(progMesh, 'uTint'), tint);
-      gl.uniform1f(uLoc(progMesh, 'uEmBoost'), emBoost);
-      gl.uniform3fv(uLoc(progMesh, 'uLightPos'), lightPos);
-      gl.uniform3fv(uLoc(progMesh, 'uLightCol'), lightCol);
+      gl.uniformMatrix4fv(uMesh.uModel, false, mMat);
+      gl.uniform3fv(uMesh.uTint, tint);
+      gl.uniform1f(uMesh.uEmBoost, emBoost);
+      gl.uniform3fv(uMesh.uLightPos, lightPos);
+      gl.uniform3fv(uMesh.uLightCol, lightCol);
       gl.drawArrays(gl.TRIANGLES, 0, mesh.count);
     }
 
@@ -728,12 +767,12 @@
       gl.disable(gl.BLEND);
       gl.useProgram(progSky);
       gl.bindVertexArray(emptyVao);
-      gl.uniform1f(uLoc(progSky, 'uTime'), nowSec);
-      gl.uniform1f(uLoc(progSky, 'uBoost'), boosting);
-      gl.uniform1f(uLoc(progSky, 'uDmg'), Math.min(1, dmg / 10));
-      gl.uniform1f(uLoc(progSky, 'uCamX'), camX);
-      gl.uniform1f(uLoc(progSky, 'uCamY'), camY);
-      gl.uniform2f(uLoc(progSky, 'uRes'), curW, curH);
+      gl.uniform1f(uSky.uTime, nowSec);
+      gl.uniform1f(uSky.uBoost, boosting);
+      gl.uniform1f(uSky.uDmg, Math.min(1, dmg / 10));
+      gl.uniform1f(uSky.uCamX, camX);
+      gl.uniform1f(uSky.uCamY, camY);
+      gl.uniform2f(uSky.uRes, curW, curH);
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
 
       // Pass 1: Real 3D Lit Vertex Meshes (Depth-buffered Blinn-Phong + Fresnel)
@@ -741,10 +780,11 @@
       gl.depthFunc(gl.LEQUAL);
       gl.useProgram(progMesh);
       mat4Perspective(proj, (52 + boosting * 9) * Math.PI / 180, curW / curH, 0.2, 120.0);
-      gl.uniformMatrix4fv(uLoc(progMesh, 'uProj'), false, proj);
+      gl.uniformMatrix4fv(uMesh.uProj, false, proj);
 
       // Compute dynamic point light from active lasers/explosions
-      let lPos = [0, 1.5, -6.0], lCol = [0.3, 0.95, 1.0];
+      lPos[0] = 0; lPos[1] = 1.5; lPos[2] = -6.0;
+      lCol[0] = 0.3; lCol[1] = 0.95; lCol[2] = 1.0;
       const shipWX = ((sx - 320) / 320) * 4.6;
       const shipWY = ((200 - sy) / 180) * 2.5 - 0.55;
       const shipWZ = -6.8 + boosting * 0.4;
@@ -756,13 +796,16 @@
         const lx = ((Number(stU64[b + 1]) - 320) / 320) * 5.2;
         const ly = ((180 - Number(stU64[b + 2])) / 180) * 2.4 - 0.25;
         const lz = -7.0 - (Number(stU64[b + 3]) / 320) * 42.0;
-        lPos = [lx, ly, lz]; lCol = [0.4, 1.0, 0.95];
+        lPos[0] = lx; lPos[1] = ly; lPos[2] = lz;
+        lCol[0] = 0.4; lCol[1] = 1.0; lCol[2] = 0.95;
         mat4TRS(model, lx, ly, lz, 0, 0, 0, 1.0, 1.0, 1.6);
-        drawMesh(meshes.laser, model, [1, 1, 1], 0.4, lPos, lCol);
+        drawMesh(meshes.laser, model, TINT_WHITE, 0.4, lPos, lCol);
       }
 
       // 3D Enemy Squadrons (State[64 + e*8 + 0..4])
-      const lockedTargets = [];
+      lockedTargets.length = 0;
+      const tanHalfFov = Math.tan(26 * Math.PI / 180);
+      const invAspect = curW / curH;
       for (let e = 0; e < 8; e++) {
         const b = 64 + e * 8;
         if (Number(stU64[b]) === 0) continue;
@@ -774,11 +817,11 @@
         const mObj = ek !== 0 ? meshes.cruiser : meshes.interceptor;
         const scale = ek !== 0 ? 1.15 : 0.95;
         mat4TRS(model, ex, ey, ez, 0.12 * Math.sin(nowSec * 2 + e), Math.PI + wob * 0.6, wob, scale, scale, scale);
-        drawMesh(mObj, model, [1, 1, 1], 0.0, lPos, lCol);
+        drawMesh(mObj, model, TINT_WHITE, 0.0, lPos, lCol);
         // Project enemy position for tactical HUD targeting bracket
         if (Math.abs(exRaw - sx) < 52 && ezRaw < 260) {
-          const sxProj = 0.5 + (ex / (-ez * Math.tan(26 * Math.PI / 180) * (curW / curH))) * 0.5;
-          const syProj = 0.5 - (ey / (-ez * Math.tan(26 * Math.PI / 180))) * 0.5;
+          const sxProj = 0.5 + (ex / (-ez * tanHalfFov * invAspect)) * 0.5;
+          const syProj = 0.5 - (ey / (-ez * tanHalfFov)) * 0.5;
           if (sxProj > 0.05 && sxProj < 0.95 && syProj > 0.05 && syProj < 0.95) {
             lockedTargets.push({ x: sxProj * curW, y: syProj * curH, r: Math.max(14, 340 / Math.max(10, -ez)) });
           }
@@ -795,21 +838,21 @@
         const pz = -13.0 - (p & 3) * 1.5;
         const sc = 0.55 + (life / 16) * 1.45;
         mat4TRS(model, px, py, pz, nowSec * 5 + p, nowSec * 4, 0, sc, sc, sc);
-        drawMesh(meshes.spark, model, life > 8 ? [1.0, 0.92, 0.45] : [1.0, 0.36, 0.18], 0.8, lPos, lCol);
+        drawMesh(meshes.spark, model, life > 8 ? TINT_SPARK_HI : TINT_SPARK_LO, 0.8, lPos, lCol);
       }
 
       // Player 3D Starfighter + Twin Plasma Thrusters
       if (hp > 0) {
         const pitch = ((260 - sy) / 180) * 0.25;
         mat4TRS(model, shipWX, shipWY, shipWZ, pitch, -fx.roll * 0.25, fx.roll, 0.92, 0.92, 0.92);
-        const shipTint = dmg > 0 ? [1.4, 0.55, 0.55] : boosting > 0.5 ? [0.88, 1.08, 1.25] : [1, 1, 1];
+        const shipTint = dmg > 0 ? TINT_DMG : boosting > 0.5 ? TINT_BOOST : TINT_WHITE;
         drawMesh(meshes.ship, model, shipTint, boosting * 0.18, lPos, lCol);
         // Additive Thruster Plumes
         gl.enable(gl.BLEND);
         gl.blendFunc(gl.SRC_ALPHA, gl.ONE);
         const fPulse = (0.75 + 0.35 * Math.sin(nowSec * 38.0)) * (1.0 + boosting * 0.95);
         mat4TRS(model, shipWX, shipWY, shipWZ, pitch, -fx.roll * 0.25, fx.roll, 0.92, 0.92, 0.92 * fPulse);
-        drawMesh(meshes.flame, model, boosting > 0.5 ? [0.45, 0.98, 1.0] : [1.0, 0.65, 0.28], 1.2, lPos, lCol);
+        drawMesh(meshes.flame, model, boosting > 0.5 ? TINT_FLAME_B : TINT_FLAME_N, 1.2, lPos, lCol);
         gl.disable(gl.BLEND);
       }
 
@@ -818,6 +861,7 @@
 
       // Pass 3: Crisp HiDPI Tactical Cockpit HUD (2D vector overlay)
       if (hudCtx) {
+        hudDirty = true;
         const ctx = hudCtx;
         ctx.clearRect(0, 0, curW, curH);
         const pad = 14, sc = Math.max(0.85, curW / 720);
@@ -825,8 +869,8 @@
         // Tactical Lock-on Brackets around aligned enemies
         ctx.strokeStyle = 'rgba(72, 224, 200, 0.85)';
         ctx.lineWidth = 1.6;
-        for (const t of lockedTargets) {
-          const r = t.r, len = r * 0.42;
+        for (let ti = 0; ti < lockedTargets.length; ti++) {
+          const t = lockedTargets[ti], r = t.r, len = r * 0.42;
           ctx.beginPath();
           ctx.moveTo(t.x - r, t.y - r + len); ctx.lineTo(t.x - r, t.y - r); ctx.lineTo(t.x - r + len, t.y - r);
           ctx.moveTo(t.x + r - len, t.y - r); ctx.lineTo(t.x + r, t.y - r); ctx.lineTo(t.x + r, t.y - r + len);
@@ -854,20 +898,18 @@
         const rw = 190 * sc, rx = curW - rw - pad;
         ctx.fillStyle = 'rgba(8, 13, 24, 0.62)';
         ctx.beginPath(); ctx.roundRect(rx, pad, rw, 42 * sc, 6); ctx.fill(); ctx.stroke();
-        const drawBar = (label, val, yOff, c1, c2) => {
+        const drawBar = (label, val, yOff, c1) => {
           ctx.font = `700 ${Math.round(9.5 * sc)}px ui-monospace, monospace`;
           ctx.fillStyle = '#9bb2cc';
           ctx.fillText(label, rx + 10 * sc, pad + yOff * sc);
           const bx = rx + 58 * sc, bw = 120 * sc, bh = 7 * sc;
           ctx.fillStyle = 'rgba(255,255,255,0.09)';
           ctx.fillRect(bx, pad + (yOff - 7) * sc, bw, bh);
-          const grad = ctx.createLinearGradient(bx, 0, bx + bw, 0);
-          grad.addColorStop(0, c1); grad.addColorStop(1, c2);
-          ctx.fillStyle = grad;
+          ctx.fillStyle = c1;
           ctx.fillRect(bx, pad + (yOff - 7) * sc, bw * (val / 100), bh);
         };
-        drawBar('SHIELD', hp, 16, hp > 30 ? '#3ad9b4' : '#ff4c64', hp > 30 ? '#5cf2d6' : '#ff8c64');
-        drawBar('BOOST', boostGauge, 33, '#f0a848', '#ffe078');
+        drawBar('SHIELD', hp, 16, hp > 30 ? '#48e4c4' : '#ff5a6c');
+        drawBar('BOOST', boostGauge, 33, '#f5ba52');
 
         if (hp === 0) {
           ctx.fillStyle = 'rgba(6, 9, 18, 0.74)';
@@ -900,9 +942,7 @@
       }
       fx.boTrail[0][0] = bx; fx.boTrail[0][1] = by; fx.boTrail[0][2] = 1.0;
 
-      // Pack 40 bricks & spawn GPU shatter particles on brick destruction!
-      const brickArr = new Float32Array(40 * 4);
-      const rowCols = [[255, 76, 118], [255, 152, 54], [250, 222, 68], [64, 228, 148], [64, 178, 255]];
+      // Pack 40 bricks & spawn GPU shatter particles on brick destruction (zero per-frame TypedArray allocs)
       for (let r = 0; r < 5; r++) {
         for (let c = 0; c < 8; c++) {
           const i = r * 8 + c;
@@ -915,7 +955,7 @@
           brickArr[i * 4 + 3] = r;
           if (fx.bricksInit && fx.prevBricks[i] === 1 && alive === 0) {
             fx.boImpact = 1.0;
-            const col = rowCols[r];
+            const col = ROW_COLS[r];
             fx.rings.push({ x: cx, y: cy, r: 0.01, maxR: 0.13, life: 1.0, col: `rgb(${col[0]},${col[1]},${col[2]})` });
             fx.popups.push({ x: cx, y: cy, txt: '+' + ((5 - r) * 10), life: 1.0 });
             for (let k = 0; k < 14; k++) {
@@ -931,7 +971,6 @@
       if (Number(stU64[9]) >= 4) fx.boImpact = Math.max(fx.boImpact, 0.7);
       fx.boImpact *= 0.88;
 
-      const trailArr = new Float32Array(12 * 4);
       for (let i = 0; i < 12; i++) {
         trailArr[i * 4 + 0] = fx.boTrail[i][0];
         trailArr[i * 4 + 1] = fx.boTrail[i][1];
@@ -944,19 +983,20 @@
       gl.disable(gl.BLEND);
       gl.useProgram(progBreakout);
       gl.bindVertexArray(emptyVao);
-      gl.uniform1f(uLoc(progBreakout, 'uTime'), nowSec);
-      gl.uniform2f(uLoc(progBreakout, 'uBall'), bx, by);
-      gl.uniform1f(uLoc(progBreakout, 'uPadX'), padX);
-      gl.uniform1f(uLoc(progBreakout, 'uPadW'), 42 / 256);
-      gl.uniform1f(uLoc(progBreakout, 'uImpact'), fx.boImpact);
-      gl.uniform4fv(uLoc(progBreakout, 'uBricks[0]'), brickArr);
-      gl.uniform4fv(uLoc(progBreakout, 'uTrail[0]'), trailArr);
+      gl.uniform1f(uBo.uTime, nowSec);
+      gl.uniform2f(uBo.uBall, bx, by);
+      gl.uniform1f(uBo.uPadX, padX);
+      gl.uniform1f(uBo.uPadW, 42 / 256);
+      gl.uniform1f(uBo.uImpact, fx.boImpact);
+      gl.uniform4fv(uBo.uBricks, brickArr);
+      gl.uniform4fv(uBo.uTrail, trailArr);
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
 
       runPostBloomComposite(0.55, 0.72, 0.28, 0);
 
       // Crisp HiDPI HUD + Shatter Particles + Shockwave Rings + Score Popups
       if (hudCtx) {
+        hudDirty = true;
         const ctx = hudCtx;
         ctx.clearRect(0, 0, curW, curH);
         const sc = curW / 380;
@@ -1027,9 +1067,13 @@
 
     function renderUniversalFbHdr(fbU8, fbW, fbH, audioPulse = 0) {
       gl.bindTexture(gl.TEXTURE_2D, fbTex);
-      const isPixel = fbW <= 256;
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, isPixel ? gl.NEAREST : gl.LINEAR);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, isPixel ? gl.NEAREST : gl.LINEAR);
+      const isPixel = fbW <= 256 ? 1 : 0;
+      if (fbTexPixel !== isPixel) {
+        fbTexPixel = isPixel;
+        const filt = isPixel ? gl.NEAREST : gl.LINEAR;
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filt);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filt);
+      }
       if (fbTexW !== fbW || fbTexH !== fbH) {
         gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, fbW, fbH, 0, gl.RGBA, gl.UNSIGNED_BYTE, fbU8);
         fbTexW = fbW; fbTexH = fbH;
@@ -1045,40 +1089,45 @@
       gl.bindVertexArray(emptyVao);
       gl.activeTexture(gl.TEXTURE0);
       gl.bindTexture(gl.TEXTURE_2D, fbTex);
-      gl.uniform1i(uLoc(progFb, 'uTex'), 0);
+      gl.uniform1i(uFb.uTex, 0);
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
 
       runPostBloomComposite(0.62, 0.42, 0.18, audioPulse);
-      if (hudCtx) hudCtx.clearRect(0, 0, curW, curH);
+      if (hudCtx && hudDirty) { hudCtx.clearRect(0, 0, curW, curH); hudDirty = false; }
     }
 
     return {
       api: 'WebGL2 HDR',
       render(slot, nowMs, audioPeak = 0) {
         if (!slot || !slot.fbU8) return;
-        const rect = glCanvas.getBoundingClientRect();
+        let rw = cssW, rh = cssH;
+        if (!rw || !rh) {
+          const rect = glCanvas.getBoundingClientRect();
+          rw = cssW = rect.width; rh = cssH = rect.height;
+        }
         const dpr = Math.min(2, window.devicePixelRatio || 1);
         const stU64 = slot.stU64;
         const magic = stU64 ? Number(stU64[0]) : 0;
 
         if (magic === 41602) {
-          ensureSize(Math.max(640, (rect.width || 640) * dpr), Math.max(360, (rect.height || 360) * dpr));
+          ensureSize(Math.max(640, (rw || 640) * dpr), Math.max(360, (rh || 360) * dpr));
           renderStarfighter3D(stU64, nowMs * 0.001);
           return '3D GPU';
         }
         if (magic === 41401) {
-          const s = Math.max(420, Math.min(720, Math.round(Math.min(rect.width || 380, rect.height || 380) * dpr)));
+          const s = Math.max(420, Math.min(720, Math.round(Math.min(rw || 380, rh || 380) * dpr)));
           ensureSize(s, s);
           renderBreakoutGpu(stU64, nowMs * 0.001);
           return '2.5D GPU';
         }
-        const tw = Math.max(slot.w, Math.round((rect.width || slot.w) * dpr));
-        const th = Math.max(slot.h, Math.round((rect.height || slot.h) * dpr));
+        const tw = Math.max(slot.w, Math.round((rw || slot.w) * dpr));
+        const th = Math.max(slot.h, Math.round((rh || slot.h) * dpr));
         ensureSize(tw, th);
         renderUniversalFbHdr(slot.fbU8, slot.w, slot.h, audioPeak / 100);
         return 'HDR GPU';
       },
       destroy() {
+        if (resizeObs) { resizeObs.disconnect(); resizeObs = null; }
         destroyFbo(gl, sceneFbo); destroyFbo(gl, bloomA); destroyFbo(gl, bloomB);
         gl.deleteTexture(fbTex);
         gl.deleteVertexArray(emptyVao);

@@ -207,16 +207,18 @@
     return { volume: Math.round(masterVolume * 100), muted: audioMuted };
   }
 
+  const pcmMixBuf = new Float32Array(735);
   function playMixedPcm(buffers) {
     if (audioMuted || !buffers.length) { lastAudioPeak = Math.max(0, lastAudioPeak - 8); return; }
     const count = 735;
     let peak = 0;
-    const mix = new Float32Array(count);
-    for (const pcm of buffers) {
+    pcmMixBuf.fill(0);
+    for (let b = 0; b < buffers.length; b++) {
+      const pcm = buffers[b];
       for (let i = 0; i < count; i++) {
         const v = pcm[i] / 32768;
-        mix[i] += v;
-        const a = Math.abs(v);
+        pcmMixBuf[i] += v;
+        const a = v < 0 ? -v : v;
         if (a > peak) peak = a;
       }
     }
@@ -226,7 +228,10 @@
     if (!ctx || !masterGain) return;
     const buf = ctx.createBuffer(1, count, 44100);
     const ch = buf.getChannelData(0);
-    for (let i = 0; i < count; i++) ch[i] = Math.max(-1, Math.min(1, mix[i]));
+    for (let i = 0; i < count; i++) {
+      const s = pcmMixBuf[i];
+      ch[i] = s > 1 ? 1 : (s < -1 ? -1 : s);
+    }
     const src = ctx.createBufferSource();
     src.buffer = buf;
     src.connect(audioInputBus || masterGain);
@@ -235,6 +240,9 @@
     src.start(audioNextTime);
     audioNextTime += count / 44100;
   }
+
+  function isAudioMuted() { return audioMuted; }
+  function getAudioPeak() { return lastAudioPeak; }
 
   function getAudioState() {
     return {
@@ -251,48 +259,55 @@
 
   // ---- Real-Time Hardware Gamepad HID Service (Xbox / PlayStation / Switch / USB) ------------------------------
   let padListeners = [];
+  const EMPTY_PAD_STATE = Object.freeze({ connected: false, count: 0, pads: Object.freeze([]), keysMask: 0n, stickX: 128, stickY: 128 });
   function pollGamepads() {
-    let keysMask = 0n, stickX = 128, stickY = 128;
-    const pads = [];
     try {
-      if (navigator.getGamepads) {
-        const list = navigator.getGamepads() || [];
-        for (const g of list) {
-          if (!g || !g.connected) continue;
-          const ax = (g.axes && g.axes[0]) || 0;
-          const ay = (g.axes && g.axes[1]) || 0;
-          const btn = i => !!(g.buttons && g.buttons[i] && (g.buttons[i].pressed || g.buttons[i].value > 0.35));
-          const left  = btn(14) || ax < -0.28;
-          const right = btn(15) || ax > 0.28;
-          const up    = btn(12) || ay < -0.28;
-          const down  = btn(13) || ay > 0.28;
-          const fire  = btn(0) || btn(5) || btn(7);  // A / R1 / R2 -> Space (bit 4)
-          const start = btn(9);                      // Start -> Enter (bit 5)
-          const boost = btn(1) || btn(4) || btn(6);  // B / L1 / L2 -> Z (bit 6)
-          const spec  = btn(2) || btn(3);            // X / Y -> X (bit 7)
-          if (left)  keysMask |= (1n << 0n);
-          if (right) keysMask |= (1n << 1n);
-          if (up)    keysMask |= (1n << 2n);
-          if (down)  keysMask |= (1n << 3n);
-          if (fire)  keysMask |= (1n << 4n);
-          if (start) keysMask |= (1n << 5n);
-          if (boost) keysMask |= (1n << 6n);
-          if (spec)  keysMask |= (1n << 7n);
-          keysMask |= (1n << 20n); // bit 20: hardware gamepad active!
-          if (!pads.length) {
-            stickX = Math.max(0, Math.min(255, Math.round((ax + 1) * 127.5)));
-            stickY = Math.max(0, Math.min(255, Math.round((ay + 1) * 127.5)));
-          }
-          const pressedNames = [];
-          if (left) pressedNames.push('L'); if (right) pressedNames.push('R');
-          if (up) pressedNames.push('U'); if (down) pressedNames.push('D');
-          if (fire) pressedNames.push('A/Fire'); if (boost) pressedNames.push('B/Boost');
-          if (spec) pressedNames.push('X/Y'); if (start) pressedNames.push('Start');
-          pads.push({ id: g.id, index: g.index, ax: Number(ax.toFixed(2)), ay: Number(ay.toFixed(2)), pressed: pressedNames });
-        }
+      if (!navigator.getGamepads) return EMPTY_PAD_STATE;
+      const list = navigator.getGamepads();
+      if (!list || !list.length) return EMPTY_PAD_STATE;
+      let hasAny = false;
+      for (let i = 0; i < list.length; i++) {
+        if (list[i] && list[i].connected) { hasAny = true; break; }
       }
-    } catch { /* ignore */ }
-    return { connected: pads.length > 0, count: pads.length, pads, keysMask, stickX, stickY };
+      if (!hasAny) return EMPTY_PAD_STATE;
+      let keysMask = 0n, stickX = 128, stickY = 128;
+      const pads = [];
+      for (let i = 0; i < list.length; i++) {
+        const g = list[i];
+        if (!g || !g.connected) continue;
+        const ax = (g.axes && g.axes[0]) || 0;
+        const ay = (g.axes && g.axes[1]) || 0;
+        const btn = k => !!(g.buttons && g.buttons[k] && (g.buttons[k].pressed || g.buttons[k].value > 0.35));
+        const left  = btn(14) || ax < -0.28;
+        const right = btn(15) || ax > 0.28;
+        const up    = btn(12) || ay < -0.28;
+        const down  = btn(13) || ay > 0.28;
+        const fire  = btn(0) || btn(5) || btn(7);  // A / R1 / R2 -> Space (bit 4)
+        const start = btn(9);                      // Start -> Enter (bit 5)
+        const boost = btn(1) || btn(4) || btn(6);  // B / L1 / L2 -> Z (bit 6)
+        const spec  = btn(2) || btn(3);            // X / Y -> X (bit 7)
+        if (left)  keysMask |= (1n << 0n);
+        if (right) keysMask |= (1n << 1n);
+        if (up)    keysMask |= (1n << 2n);
+        if (down)  keysMask |= (1n << 3n);
+        if (fire)  keysMask |= (1n << 4n);
+        if (start) keysMask |= (1n << 5n);
+        if (boost) keysMask |= (1n << 6n);
+        if (spec)  keysMask |= (1n << 7n);
+        keysMask |= (1n << 20n); // bit 20: hardware gamepad active!
+        if (!pads.length) {
+          stickX = Math.max(0, Math.min(255, Math.round((ax + 1) * 127.5)));
+          stickY = Math.max(0, Math.min(255, Math.round((ay + 1) * 127.5)));
+        }
+        const pressedNames = [];
+        if (left) pressedNames.push('L'); if (right) pressedNames.push('R');
+        if (up) pressedNames.push('U'); if (down) pressedNames.push('D');
+        if (fire) pressedNames.push('A/Fire'); if (boost) pressedNames.push('B/Boost');
+        if (spec) pressedNames.push('X/Y'); if (start) pressedNames.push('Start');
+        pads.push({ id: g.id, index: g.index, ax: Number(ax.toFixed(2)), ay: Number(ay.toFixed(2)), pressed: pressedNames });
+      }
+      return pads.length ? { connected: true, count: pads.length, pads, keysMask, stickX, stickY } : EMPTY_PAD_STATE;
+    } catch { return EMPTY_PAD_STATE; }
   }
 
   function onGamepadChange(cb) {
@@ -326,6 +341,36 @@
     return cachedGpu;
   }
 
+  // Deduplicated loopback relay probe (avoids redundant parallel /api/ollama/tags fetches on boot)
+  let relayProbeCache = null;
+  let relayProbeAt = 0;
+  let relayProbeInFlight = null;
+  async function probeLoopbackRelay(force = false) {
+    const isLoopback = /^(localhost|127\.0\.0\.1|\[::1\])$/i.test(location.hostname);
+    if (!isLoopback) return { isLoopback: false, relayOk: false, latencyMs: -1, models: [] };
+    const now = performance.now();
+    if (!force && relayProbeCache && (now - relayProbeAt) < 3000) return relayProbeCache;
+    if (relayProbeInFlight) return relayProbeInFlight;
+    relayProbeInFlight = (async () => {
+      let relayOk = false, latencyMs = -1, models = [];
+      try {
+        const t0 = performance.now();
+        const r = await fetch('api/ollama/tags', { method: 'GET' });
+        if (r.ok) {
+          relayOk = true;
+          latencyMs = Math.max(1, Math.round(performance.now() - t0));
+          const j = await r.json().catch(() => ({}));
+          if (Array.isArray(j.models)) models = j.models.map(m => m.name || m.model).filter(Boolean);
+        }
+      } catch { /* offline */ }
+      relayProbeCache = { isLoopback: true, relayOk, latencyMs, models };
+      relayProbeAt = performance.now();
+      relayProbeInFlight = null;
+      return relayProbeCache;
+    })();
+    return relayProbeInFlight;
+  }
+
   async function probeInterfaces(fpsEstimate = 60) {
     const gpu = detectGpu();
     let storage = { usageMB: 0, quotaMB: 0, supported: false };
@@ -347,22 +392,9 @@
       }
     } catch { /* ignore */ }
 
-    const isLoopback = /^(localhost|127\.0\.0\.1|\[::1\])$/i.test(location.hostname);
-    let bridgePingMs = -1;
-    let bridgeModels = [];
-    if (isLoopback) {
-      try {
-        const t0 = performance.now();
-        const r = await fetch('api/ollama/tags', { method: 'GET' });
-        if (r.ok) {
-          bridgePingMs = Math.max(1, Math.round(performance.now() - t0));
-          const j = await r.json().catch(() => ({}));
-          if (Array.isArray(j.models)) bridgeModels = j.models.map(m => m.name || m.model).filter(Boolean);
-        }
-      } catch { /* offline */ }
-    }
-
-    await listAudioOutputs();
+    const [relay] = await Promise.all([probeLoopbackRelay(false), listAudioOutputs()]);
+    const bridgePingMs = relay.relayOk ? relay.latencyMs : -1;
+    const bridgeModels = relay.models;
     const audio = getAudioState();
     const wasmSimd = typeof WebAssembly === 'object' && WebAssembly.validate(new Uint8Array([
       0,97,115,109,1,0,0,0,1,5,1,96,0,1,123,3,2,1,0,10,10,1,8,0,65,0,253,15,253,98,11
@@ -405,25 +437,14 @@
   }
 
   // ---- Existing AI Auto-Discovery & Selection Hub --------------------------------------------------------------
-  async function scanAvailableAis() {
+  async function scanAvailableAis(force = false) {
     const discovered = [];
-    // 1. Probe loopback jotbridge / Ollama relay (/api/ollama/tags)
-    const isLoopback = /^(localhost|127\.0\.0\.1|\[::1\])$/i.test(location.hostname);
-    let localModels = [];
-    let relayOk = false;
-    let latencyMs = 0;
-    if (isLoopback) {
-      try {
-        const t0 = performance.now();
-        const r = await fetch('api/ollama/tags');
-        if (r.ok) {
-          relayOk = true;
-          latencyMs = Math.max(1, Math.round(performance.now() - t0));
-          const data = await r.json().catch(() => ({}));
-          if (Array.isArray(data.models)) localModels = data.models.map(m => m.name || m.model).filter(Boolean);
-        }
-      } catch { /* relay offline */ }
-    }
+    // 1. Probe loopback jotbridge / Ollama relay (/api/ollama/tags) via deduplicated cache
+    const relay = await probeLoopbackRelay(force);
+    const isLoopback = relay.isLoopback;
+    const localModels = relay.models;
+    const relayOk = relay.relayOk;
+    const latencyMs = relay.relayOk ? relay.latencyMs : 0;
 
     const cliCatalog = [
       { id: 'cli:claude', name: 'Claude Code CLI', kind: 'Subscription CLI', cost: '0 API Key' },
@@ -498,9 +519,9 @@
       });
     }
 
-    // Sync host.js Ollama auto-detection as well
-    if (window.jotAiBridge && window.jotAiBridge.detectOllama) {
-      window.jotAiBridge.detectOllama(true).catch(() => {});
+    // Sync host.js Ollama state without firing a duplicate HTTP request
+    if (window.jotAiBridge && window.jotAiBridge.syncOllamaModels) {
+      window.jotAiBridge.syncOllamaModels(relayOk, localModels);
     }
     return { relayOk, latencyMs, discovered };
   }
@@ -555,6 +576,8 @@
     setMuted,
     playMixedPcm,
     playStudioSfx,
+    isAudioMuted,
+    getAudioPeak,
     getAudioState,
     listAudioOutputs,
     setAudioOutput,

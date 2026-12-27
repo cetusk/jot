@@ -31,12 +31,130 @@
   const VAULT_IDB_STORE = 'snapshots';
 
   const WASM_BUILTIN = [
-    { id: 'starfighter', label: 'Starfighter HD', icon: '▲', path: 'apps/app_os_starfighter.jots', w: 780, h: 472, bgAudio: false, desc: 'Hardware WebGL2 3D lit space shooter + HDR Bloom & Studio SFX (Keys / Mouse / Gamepad)' },
-    { id: 'music',       label: 'Music Player',   icon: '♫', path: 'apps/app_os_music.jots',       w: 380, h: 420, bgAudio: true,  desc: '3-track synthesizer music player with HDR GPU visualizer & studio reverb' },
-    { id: 'breakout',    label: 'Breakout',       icon: '▣', path: 'apps/app_os_breakout.jots',    w: 420, h: 454, bgAudio: false, desc: 'HiDPI 2.5D PBR/SDF neon arcade with shatter physics & harmonic chime SFX' },
-    { id: 'synth',       label: 'Wave Synth',     icon: '∿', path: 'apps/app_os_synth.jots',       w: 380, h: 420, bgAudio: false, desc: 'Live keyboard instrument with studio reverb mastering (Keys 1-8 / Mouse)' },
-    { id: 'calc',        label: 'Calculator',     icon: '⊞', path: 'apps/app_os_calc.jots',        w: 356, h: 400, bgAudio: false, desc: 'Fast formally verified calculator (Keys 0-9 / Mouse)' },
+    { id: 'starfighter', label: 'Starfighter HD', icon: '▲', path: 'apps/app_os_starfighter.jots', w: 780, h: 504, bgAudio: false, desc: 'Hardware WebGL2 3D lit space shooter + HDR Bloom & Studio SFX (Keys / Mouse / Gamepad)' },
+    { id: 'music',       label: 'Music Player',   icon: '♫', path: 'apps/app_os_music.jots',       w: 380, h: 448, bgAudio: true,  desc: '3-track synthesizer music player with HDR GPU visualizer & studio reverb' },
+    { id: 'breakout',    label: 'Breakout',       icon: '▣', path: 'apps/app_os_breakout.jots',    w: 420, h: 486, bgAudio: false, desc: 'HiDPI 2.5D PBR/SDF neon arcade with shatter physics & harmonic chime SFX' },
+    { id: 'synth',       label: 'Wave Synth',     icon: '∿', path: 'apps/app_os_synth.jots',       w: 380, h: 448, bgAudio: false, desc: 'Live keyboard instrument with studio reverb mastering (Keys 1-8 / Mouse)' },
+    { id: 'calc',        label: 'Calculator',     icon: '⊞', path: 'apps/app_os_calc.jots',        w: 356, h: 428, bgAudio: false, desc: 'Fast formally verified calculator (Keys 0-9 / Mouse)' },
   ];
+
+  // Clear bilingual controls guides for built-in games & interactive Wasm apps (always shown in-window + Apps store)
+  const APP_CONTROL_GUIDES = {
+    starfighter: {
+      barEn: [['WASD / ↑↓←→ / Drag', 'Move'], ['Space / Click', 'Fire'], ['Z', 'Boost'], ['Space / Enter', 'Restart']],
+      barJa: [['WASD / ↑↓←→ / ドラッグ', '移動'], ['Space / クリック', '射撃'], ['Z', 'ブースト'], ['Space / Enter', '再開']],
+      rowsEn: [
+        ['Move Ship', 'WASD or Arrow Keys', 'Drag on screen', 'Left Stick / D-Pad'],
+        ['Fire Laser', 'Space', 'Left Click', 'A / R1 / R2'],
+        ['Hyper Boost', 'Z', '—', 'B / L1 / L2'],
+        ['Restart (Game Over)', 'Space or Enter', '—', 'Start / A'],
+      ],
+      rowsJa: [
+        ['自機移動', 'WASD / 矢印キー', '画面ドラッグ', '左スティック / 十字キー'],
+        ['レーザー発射', 'Space', '左クリック', 'A / R1 / R2'],
+        ['ハイパーブースト', 'Z', '—', 'B / L1 / L2'],
+        ['リスタート (終了時)', 'Space / Enter', '—', 'Start / A'],
+      ],
+    },
+    breakout: {
+      barEn: [['←→ / A D / Drag', 'Paddle'], ['Space', 'Restart']],
+      barJa: [['←→ / A D / ドラッグ', 'パドル移動'], ['Space', 'リスタート']],
+      rowsEn: [
+        ['Move Paddle', '← / → or A / D', 'Drag horizontally', 'Left Stick / D-Pad'],
+        ['Restart (Clear / Over)', 'Space', '—', 'A / Start'],
+      ],
+      rowsJa: [
+        ['パドル移動', '← / → または A / D', '左右ドラッグ', '左スティック / 十字キー'],
+        ['リスタート (終了時)', 'Space', '—', 'A / Start'],
+      ],
+    },
+    music: {
+      barEn: [['Space / Click', 'Play / Pause'], ['1 · 2 · 3', 'Switch Track']],
+      barJa: [['Space / クリック', '再生 / 一時停止'], ['1 · 2 · 3', '曲切替']],
+      rowsEn: [
+        ['Play / Pause', 'Space', 'Click Play button', 'A'],
+        ['Select Track 1–3', 'Keys 1, 2, 3', 'Click Track buttons', '—'],
+      ],
+      rowsJa: [
+        ['再生 / 一時停止', 'Space', '再生ボタンクリック', 'A'],
+        ['曲切替 (1〜3)', '1 / 2 / 3 キー', 'トラックボタン', '—'],
+      ],
+    },
+    synth: {
+      barEn: [['1–8 / Click Keys', 'Play C4–C5'], ['Click Wave', 'Sine / Tri / Saw / Sqr']],
+      barJa: [['1〜8 / 鍵盤クリック', '演奏 (C4〜C5)'], ['波形ボタン', '波形切替']],
+      rowsEn: [
+        ['Play Notes (C4–C5)', 'Keys 1–8', 'Click / hold piano keys', '—'],
+        ['Waveform', '—', 'Click Sine / Tri / Saw / Sqr', '—'],
+      ],
+      rowsJa: [
+        ['音階演奏 (C4〜C5)', '1〜8 キー', '鍵盤クリック / 長押し', '—'],
+        ['波形切替', '—', 'Sine / Tri / Saw / Sqr ボタン', '—'],
+      ],
+    },
+    calc: {
+      barEn: [['0–9 / Click', 'Digits'], ['Enter', '='], ['Backspace', 'Clear']],
+      barJa: [['0〜9 / クリック', '数字入力'], ['Enter', '計算 (=)'], ['Backspace', 'クリア (C)']],
+      rowsEn: [
+        ['Digits & Operators', 'Keys 0–9', 'Click keypad (+ − × ÷)', '—'],
+        ['Evaluate (=)', 'Enter', 'Click =', 'Start'],
+        ['Clear (C)', 'Backspace', 'Click C', '—'],
+      ],
+      rowsJa: [
+        ['数字・四則演算', '0〜9 キー', 'キーパッドクリック (+ − × ÷)', '—'],
+        ['計算実行 (=)', 'Enter', '= ボタン', 'Start'],
+        ['クリア (C)', 'Backspace', 'C ボタン', '—'],
+      ],
+    },
+  };
+
+  function getAppControlBarItems(appId, source, fallbackDesc = '') {
+    const isJa = osSettings.lang === 'ja';
+    const g = APP_CONTROL_GUIDES[appId];
+    if (g) return isJa ? g.barJa : g.barEn;
+    const keys = inferAppControls(source, fallbackDesc);
+    return [[keys, isJa ? '操作' : 'Controls']];
+  }
+
+  function escapeHtml(s) {
+    return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  }
+
+  function renderControlBarHtml(appId, source, fallbackDesc = '') {
+    const items = getAppControlBarItems(appId, source, fallbackDesc);
+    return items.map(([k, act]) =>
+      '<span class="wasm-ctrl-item"><kbd>' + escapeHtml(k) + '</kbd><span>' + escapeHtml(act) + '</span></span>'
+    ).join('');
+  }
+
+  function renderControlTableHtml(appId, source, fallbackDesc = '') {
+    const isJa = osSettings.lang === 'ja';
+    const g = APP_CONTROL_GUIDES[appId];
+    if (g) {
+      const rows = isJa ? g.rowsJa : g.rowsEn;
+      const hdr = isJa
+        ? '<tr><th>操作</th><th>キーボード</th><th>マウス</th><th>パッド</th></tr>'
+        : '<tr><th>Action</th><th>Keyboard</th><th>Mouse</th><th>Gamepad</th></tr>';
+      return '<table class="wasm-ctrl-tbl"><thead>' + hdr + '</thead><tbody>' +
+        rows.map(r => '<tr><td><b>' + escapeHtml(r[0]) + '</b></td><td><code>' + escapeHtml(r[1]) + '</code></td><td>' + escapeHtml(r[2]) + '</td><td>' + escapeHtml(r[3]) + '</td></tr>').join('') +
+        '</tbody></table>';
+    }
+    const keys = inferAppControls(source, fallbackDesc);
+    return '<div><b>' + (isJa ? '入力:' : 'Input:') + '</b> ' + escapeHtml(keys) + '</div>' +
+      '<div><b>' + (isJa ? 'ゲームパッド:' : 'Gamepad:') + '</b> ' + (isJa ? '十字キー / 左スティック + A/B/X/Y/Start 自動割当' : 'D-Pad / Left Stick + A/B/X/Y/Start auto-mapped') + '</div>';
+  }
+
+  function refreshWasmControlBars() {
+    for (let i = 0; i < 4; i++) {
+      const s = slots[i];
+      if (!s || s.state === 0) continue;
+      const bar = $('desk-ctrl-bar-' + i);
+      if (bar) {
+        const meta = WASM_BUILTIN.find(a => a.id === s.appId);
+        bar.innerHTML = renderControlBarHtml(s.appId, s.source, meta ? meta.desc : '');
+      }
+    }
+  }
 
   // Everyday human-facing OS apps (Linux-style minimal core; games & extras are installed via Packages / AI)
   const NATIVE_APPS = [
@@ -802,6 +920,8 @@
     }
     updateOsChromeLocale();
     updateClock();
+    refreshWasmControlBars();
+    if (windows.has('ai')) renderPackagesTab();
     if (windows.has('settings')) renderSettingsWindow();
     if (persist && osSettings.autoSaveVault && dk && initialized) {
       saveVault(true).catch(() => {});
@@ -1175,11 +1295,12 @@
               '</div>' +
             '</div>' +
           '</div>' +
+          '<div class="wasm-ctrl-bar" id="desk-ctrl-bar-' + slotIdx + '" title="Game / App Controls"></div>' +
           '<div class="wasm-win-foot">' +
             '<span id="desk-win-meta-' + slotIdx + '" class="dim wasm-win-meta">60 FPS · 1 us</span>' +
             '<div class="wasm-foot-btns">' +
               '<button type="button" class="xs wasm-gpu-pill ic-btn" data-act="gpu" title="Toggle Hardware WebGL2 GPU HDR Renderer vs Raw CPU Software Framebuffer">' + icUi('zap', 12) + '<span>GPU</span></button>' +
-              '<button type="button" class="ghost xs ic-btn" data-act="controls" title="Show Keyboard / Mouse / Gamepad controls">' + icUi('gamepad', 13) + '</button>' +
+              '<button type="button" class="ghost xs ic-btn" data-act="controls" title="Show detailed Keyboard / Mouse / Gamepad controls &amp; verification">' + icUi('gamepad', 13) + '<span>Keys</span></button>' +
               '<button type="button" class="ghost xs ic-btn" data-act="source" title="Inspect & edit verified .jots source in Editor">' + icUi('code', 13) + '</button>' +
               '<button type="button" class="ghost xs ic-btn" data-act="restart" title="Restart app from initial state">' + icUi('rotate-ccw', 12) + '</button>' +
               '<button type="button" class="ghost xs ic-btn" data-act="pause">' + icUi('pause', 11) + '<span>Pause</span></button>' +
@@ -1239,13 +1360,14 @@
         if (!ov || !bd) return;
         ov.hidden = !ov.hidden;
         if (!ov.hidden) {
-          const keys = inferAppControls(s.source, meta ? meta.desc : '');
+          const isJa = osSettings.lang === 'ja';
           bd.innerHTML =
-            '<div><b>Input:</b> ' + keys + '</div>' +
-            '<div><b>Gamepad:</b> D-Pad / Left Stick + A/B/X/Y/Start auto-mapped</div>' +
-            '<div><b>Renderer:</b> ' + (s.gpuEnabled && s.gpuRenderer ? ('Hardware WebGL2 (' + s.gpuModeLabel + ' + ACES HDR Bloom)') : ('CPU Verified ' + s.w + '×' + s.h)) + '</div>' +
-            '<div><b>Audio:</b> Studio Mastering Bus (44.1 kHz + Reverb + Limiter)</div>' +
-            '<div><b>Cert:</b> JOT-WASM-CERT/1 · WCET ' + (s.wcet ? s.wcet.toLocaleString('en') + ' cyc' : 'verified') + '</div>';
+            renderControlTableHtml(s.appId, s.source, meta ? meta.desc : '') +
+            '<div class="wasm-ctrl-meta">' +
+              '<div><b>' + (isJa ? '描画:' : 'Renderer:') + '</b> ' + (s.gpuEnabled && s.gpuRenderer ? ('Hardware WebGL2 (' + s.gpuModeLabel + ' + ACES HDR Bloom)') : ('CPU Verified ' + s.w + '×' + s.h)) + '</div>' +
+              '<div><b>' + (isJa ? '音声:' : 'Audio:') + '</b> Studio Mastering Bus (44.1 kHz + Reverb + Limiter)</div>' +
+              '<div><b>' + (isJa ? '証明:' : 'Cert:') + '</b> JOT-WASM-CERT/1 · WCET ' + (s.wcet ? s.wcet.toLocaleString('en') + ' cyc' : 'verified') + '</div>' +
+            '</div>';
         }
       };
       win.bodyEl.querySelector('[data-act="controls"]').onclick = toggleCtrls;
@@ -1264,29 +1386,44 @@
       win.bodyEl.querySelector('[data-act="pause"]').onclick = () => togglePauseSlot(slotIdx);
       win.bodyEl.querySelector('[data-act="opt"]').onclick = () => optimizeSlotWithAi(slotIdx);
     }
+    const ctrlBar = $('desk-ctrl-bar-' + slotIdx);
+    if (ctrlBar) ctrlBar.innerHTML = renderControlBarHtml(s.appId, s.source, meta ? meta.desc : '');
     const cv = $('desk-cv-' + slotIdx);
     if (cv) {
       if (cv.width !== s.w || cv.height !== s.h) { cv.width = s.w; cv.height = s.h; }
       cv.classList.toggle('hd-canvas', s.abiVer >= 3);
       s.ctx = cv.getContext('2d');
-      s.img = s.ctx.createImageData(s.w, s.h);
+      // Zero-copy ImageData directly backed by the verified Wasm linear memory (no per-frame 921 KB copy)
+      s.img = (s.fbU8 && s.fbU8.buffer)
+        ? new ImageData(new Uint8ClampedArray(s.fbU8.buffer, s.fbPtr, s.w * s.h * 4), s.w, s.h)
+        : s.ctx.createImageData(s.w, s.h);
+      s.zeroCopyImg = !!(s.fbU8 && s.fbU8.buffer);
     }
+    s._metaEl = $('desk-win-meta-' + slotIdx);
     return win;
   }
+
+  // Verified Wasm module cache keyed by exact .jots source (instant re-launch without re-running jotverify/jotc_wasm)
+  const verifiedAppCache = new Map();
 
   async function loadSourceIntoSlot(slotIdx, source, meta = {}, preserveState = false, layout = {}) {
     const slot = slots[slotIdx];
     if (!slot || !askFn || !dk) return { ok: false, reason: 'desktop not initialized' };
     slot.loading = true;
     try {
-      const built = await askFn('build', { source }, 60000);
-      if (!built.verify.ok) return { ok: false, gate: 1, reason: built.verify.reason, diagnostics: built.diagnostics };
-      if (!built.compile.ok || !built.wasm) return { ok: false, gate: 2, reason: built.compile.reason, diagnostics: built.diagnostics };
-      const adm = await askFn('admit', { bytes: built.wasm, wcet: 0 }, 60000);
-      if (!adm.cert || !adm.cert.ok) return { ok: false, gate: 3, reason: adm.cert ? adm.cert.reason : 'cert failed', diagnostics: adm.cert ? adm.cert.diagnostics : [] };
-      if (!adm.abi || !adm.abi.ok || !adm.module) {
-        const msg = adm.abi ? adm.abi.reason : 'ABI check failed';
-        return { ok: false, gate: 4, reason: msg, diagnostics: [{ code: 'app.abi', line: 0, message: msg, counterexample: '' }] };
+      let adm = verifiedAppCache.get(source) || null;
+      if (!adm) {
+        const built = await askFn('build', { source }, 60000);
+        if (!built.verify.ok) return { ok: false, gate: 1, reason: built.verify.reason, diagnostics: built.diagnostics };
+        if (!built.compile.ok || !built.wasm) return { ok: false, gate: 2, reason: built.compile.reason, diagnostics: built.diagnostics };
+        adm = await askFn('admit', { bytes: built.wasm, wcet: 0 }, 60000);
+        if (!adm.cert || !adm.cert.ok) return { ok: false, gate: 3, reason: adm.cert ? adm.cert.reason : 'cert failed', diagnostics: adm.cert ? adm.cert.diagnostics : [] };
+        if (!adm.abi || !adm.abi.ok || !adm.module) {
+          const msg = adm.abi ? adm.abi.reason : 'ABI check failed';
+          return { ok: false, gate: 4, reason: msg, diagnostics: [{ code: 'app.abi', line: 0, message: msg, counterexample: '' }] };
+        }
+        if (verifiedAppCache.size >= 16) verifiedAppCache.delete(verifiedAppCache.keys().next().value);
+        verifiedAppCache.set(source, adm);
       }
 
       const prevState = preserveState && slot.stU8 ? slot.stU8.slice() : null;
@@ -2644,6 +2781,14 @@
         ]);
       };
 
+      // Click anywhere in terminal output (when not drag-selecting text) or prompt bar -> focus command input immediately
+      out.addEventListener('click', () => {
+        if (!getTermSelection()) inp.focus();
+      });
+      win.bodyEl.querySelector('#tm-form').addEventListener('click', () => {
+        if (document.activeElement !== inp) inp.focus();
+      });
+
       // Allow Ctrl+C / Ctrl+Shift+C to copy when text is selected in #tm-out (without losing selection!)
       win.el.addEventListener('keydown', e => {
         if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'c') {
@@ -2658,6 +2803,13 @@
           e.preventDefault();
           out.textContent = '';
           inp.focus();
+          return;
+        }
+        // Typing while terminal output area has focus automatically focuses the command input
+        if (document.activeElement !== inp && !e.ctrlKey && !e.metaKey && !e.altKey) {
+          if (e.key.length === 1 || e.key === 'Backspace' || e.key === 'ArrowUp' || e.key === 'ArrowDown' || e.key === 'Enter' || e.key === 'Tab') {
+            inp.focus();
+          }
         }
       });
 
@@ -3299,7 +3451,8 @@
     instEl.replaceChildren(...(installed.length ? installed.map(p => {
       const card = document.createElement('div');
       card.className = 'pkg-card installed';
-      card.innerHTML = '<div class="pkg-top"><b class="ic-btn">' + icApp(p.id, 22) + '<span></span></b><span class="ai-chip-st">● INSTALLED</span></div><div class="dim xs-note"></div><div class="pkg-btns"></div>';
+      const ctrlHtml = renderControlBarHtml(p.id, appLibrary.get(p.id)?.source || '', p.desc);
+      card.innerHTML = '<div class="pkg-top"><b class="ic-btn">' + icApp(p.id, 22) + '<span></span></b><span class="ai-chip-st">● INSTALLED</span></div><div class="dim xs-note"></div><div class="pkg-ctrl-line">' + ctrlHtml + '</div><div class="pkg-btns"></div>';
       card.querySelector('.pkg-top span').textContent = p.label;
       card.querySelector('.xs-note').textContent = p.desc;
       const btns = card.querySelector('.pkg-btns');
@@ -3315,7 +3468,8 @@
     catEl.replaceChildren(...(catalog.length ? catalog.map(p => {
       const card = document.createElement('div');
       card.className = 'pkg-card';
-      card.innerHTML = '<div class="pkg-top"><b class="ic-btn">' + icApp(p.id, 22) + '<span></span></b><span class="dim xs-note">Verified</span></div><div class="dim xs-note"></div><div class="pkg-btns"></div>';
+      const ctrlHtml = renderControlBarHtml(p.id, '', p.desc);
+      card.innerHTML = '<div class="pkg-top"><b class="ic-btn">' + icApp(p.id, 22) + '<span></span></b><span class="dim xs-note">Verified</span></div><div class="dim xs-note"></div><div class="pkg-ctrl-line">' + ctrlHtml + '</div><div class="pkg-btns"></div>';
       card.querySelector('.pkg-top span').textContent = p.label;
       card.querySelectorAll('.xs-note')[1].textContent = p.desc;
       const insB = document.createElement('button'); insB.type = 'button'; insB.className = 'xs'; insB.textContent = '+ Install & Launch';
@@ -3856,7 +4010,7 @@
 
   function renderMonitorWindow(force = false) {
     if (!dk) return;
-    renderStatusBarPills();
+    if (force) renderStatusBarPills();
     const monWin = windows.get('monitor');
     if (!force && (!monWin || monWin.minimized)) return;
 
@@ -6195,6 +6349,7 @@
     await storagePutVault({ payload: payloadStr, sha256 });
     lastVaultInfo = { verified: true, sha256, savedAt: obj.savedAt, apps: obj.savedApps.length, elites: (obj.brain ? obj.brain.elites.length : 0) + (obj.opt ? obj.opt.archive.length : 0) };
     if (!quiet) notify('🔒 Workspace sealed (SHA-256 ' + sha256.slice(0, 12) + '…)', 'ok');
+    renderStatusBarPills();
     renderMonitorWindow();
     return { ok: true, sha256, bytes: n, apps: obj.savedApps.length, elites: lastVaultInfo.elites };
   }
@@ -6330,8 +6485,14 @@
   }
 
   // ---- 60 Hz Multitasking Loop + Background Audio + Live Resource Telemetry ------------------------------------
+  const frameAudioBuffers = [];
+  let lastPadConnected = null;
+  let cachedPadPill = null;
+  let cachedVolPop = null;
+
   function deskFrame(now) {
     if (!deskActive || !initialized || !dk) { rafId = 0; return; }
+    if (document.hidden) { lastFrameMs = 0; rafId = requestAnimationFrame(deskFrame); return; }
     const dt = lastFrameMs > 0 ? (now - lastFrameMs) : 16.6;
     if (lastFrameMs > 0 && dt > 34) deskDropped++;
     lastFrameMs = now;
@@ -6341,12 +6502,17 @@
       deskFrames = 0; deskFpsSince = now;
     }
 
+    const sApi = sys();
     let execPacked = 0n, ipcHint = 0n;
-    const audioBuffers = [];
-    const audioMuted = !sys() || sys().getAudioState().muted;
-    const padState = sys() ? sys().pollGamepads() : { connected: false, keysMask: 0n, stickX: 128, stickY: 128 };
-    const padPill = $('os-bar-pad');
-    if (padPill) padPill.hidden = !padState.connected;
+    frameAudioBuffers.length = 0;
+    const audioMuted = !sApi || (sApi.isAudioMuted ? sApi.isAudioMuted() : sApi.getAudioState().muted);
+    const audioPeak = sApi ? (sApi.getAudioPeak ? sApi.getAudioPeak() : sApi.getAudioState().peak) : 0;
+    const padState = sApi ? sApi.pollGamepads() : { connected: false, keysMask: 0n, stickX: 128, stickY: 128 };
+    if (padState.connected !== lastPadConnected) {
+      lastPadConnected = padState.connected;
+      if (!cachedPadPill) cachedPadPill = $('os-bar-pad');
+      if (cachedPadPill) cachedPadPill.hidden = !padState.connected;
+    }
 
     for (let i = 0; i < 4; i++) {
       const s = slots[i];
@@ -6365,7 +6531,7 @@
         if (s.abiVer >= 2) {
           const ptr = (BigInt(s.mouse.down ? 1 : 0) << 32n) | (BigInt(s.mouse.y & 1023) << 16n) | BigInt(s.mouse.x & 1023);
           ret = BigInt.asUintN(64, s.fn(s.fbPtr, s.stPtr, s.auPtr, s.tick, ptr, keys, pA, pB));
-          if (!audioMuted && s.auI32 && (isFocusedWasm || s.bgAudio)) audioBuffers.push(s.auI32);
+          if (!audioMuted && s.auI32 && (isFocusedWasm || s.bgAudio)) frameAudioBuffers.push(s.auI32);
         } else {
           ret = BigInt.asUintN(64, s.fn(s.tick, BigInt(s.mouse.x & 127), BigInt(s.mouse.y & 127), BigInt(s.mouse.down ? 1 : 0), s.paramA, s.paramB, s.stPtr, s.fbPtr));
         }
@@ -6375,36 +6541,37 @@
       execPacked |= BigInt(us) << BigInt(i * 16);
 
       // Studio SFX layer synchronized to verified Wasm game state transitions
-      if (!audioMuted && isFocusedWasm && s.stU64 && sys() && sys().playStudioSfx) {
+      if (!audioMuted && isFocusedWasm && s.stU64 && sApi && sApi.playStudioSfx) {
         const magic = Number(s.stU64[0]);
         if (magic === 41602) {
           const sc = Number(s.stU64[5]), dm = Number(s.stU64[7]);
           let activeLasers = 0;
           for (let l = 0; l < 6; l++) if (Number(s.stU64[128 + l * 4]) !== 0) activeLasers++;
-          if (activeLasers > s.sfxPrev.lasers) sys().playStudioSfx('laser', 72, 0.72);
-          if (sc > s.sfxPrev.score) sys().playStudioSfx('explode', 48, 0.85);
-          if (dm > s.sfxPrev.dmg) sys().playStudioSfx('hit', 42, 0.82);
+          if (activeLasers > s.sfxPrev.lasers) sApi.playStudioSfx('laser', 72, 0.72);
+          if (sc > s.sfxPrev.score) sApi.playStudioSfx('explode', 48, 0.85);
+          if (dm > s.sfxPrev.dmg) sApi.playStudioSfx('hit', 42, 0.82);
           s.sfxPrev.lasers = activeLasers; s.sfxPrev.score = sc; s.sfxPrev.dmg = dm;
         } else if (magic === 41401) {
           const sc = Number(s.stU64[6]), lv = Number(s.stU64[7]), sfx = Number(s.stU64[9]), note = Number(s.stU64[10]);
-          if (sc > s.sfxPrev.score) sys().playStudioSfx('brick', note || 72, 0.78);
-          else if (sfx > s.sfxPrev.sfx && note === 64) sys().playStudioSfx('paddle', 64, 0.65);
-          if (lv < s.sfxPrev.lives) sys().playStudioSfx('hit', 45, 0.75);
+          if (sc > s.sfxPrev.score) sApi.playStudioSfx('brick', note || 72, 0.78);
+          else if (sfx > s.sfxPrev.sfx && note === 64) sApi.playStudioSfx('paddle', 64, 0.65);
+          if (lv < s.sfxPrev.lives) sApi.playStudioSfx('hit', 45, 0.75);
           s.sfxPrev.score = sc; s.sfxPrev.lives = lv; s.sfxPrev.sfx = sfx;
         }
       }
 
       if (!win || !win.minimized) {
         if (s.gpuEnabled && s.gpuRenderer) {
-          const modeLbl = s.gpuRenderer.render(s, now, sys() ? sys().getAudioState().peak : 0);
+          const modeLbl = s.gpuRenderer.render(s, now, audioPeak);
           if (modeLbl) s.gpuModeLabel = modeLbl;
         } else if (s.ctx && s.img && s.fbU8) {
-          s.img.data.set(s.fbU8);
+          if (!s.zeroCopyImg) s.img.data.set(s.fbU8);
           s.ctx.putImageData(s.img, 0, 0);
         }
       }
 
-      for (const r of ipcRoutes) {
+      for (let ri = 0; ri < ipcRoutes.length; ri++) {
+        const r = ipcRoutes[ri];
         if (r.active && r.src === i) {
           ipcHint = 1n;
           const payload = (ret !== 0n ? ret : (s.tick * 7n + BigInt(s.mouse.x))) & 0xFFFFFFFFn;
@@ -6415,20 +6582,24 @@
       }
     }
 
-    if (sys()) sys().playMixedPcm(audioBuffers);
+    if (sApi && (frameAudioBuffers.length > 0 || audioPeak > 0)) sApi.playMixedPcm(frameAudioBuffers);
     dk.call(DCMD.TICK, execPacked, 16667n, ipcHint);
 
     if ((dk.num(DW.ticks) & 7) === 0) {
-      resHistory.push({ frameMs: dt, totalUs: dk.num(DW.totalExecUs), fps: deskFps, pmm: dk.num(DW.pmmInUse), audioPeak: sys() ? sys().getAudioState().peak : 0 });
+      resHistory.push({ frameMs: dt, totalUs: dk.num(DW.totalExecUs), fps: deskFps, pmm: dk.num(DW.pmmInUse), audioPeak });
       if (resHistory.length > 90) resHistory.shift();
       for (let i = 0; i < 4; i++) {
-        const meta = $('desk-win-meta-' + i);
-        if (meta && slots[i].state > 0) {
-          const mode = (slots[i].gpuEnabled && slots[i].gpuRenderer) ? slots[i].gpuModeLabel : 'CPU';
-          meta.textContent = (slots[i].state === 2 ? 'PAUSED · ' : '') + deskFps + ' FPS · ' + slots[i].execUs + ' us · ' + mode;
+        const s = slots[i];
+        if (s.state > 0) {
+          const meta = s._metaEl || (s._metaEl = $('desk-win-meta-' + i));
+          if (meta) {
+            const mode = (s.gpuEnabled && s.gpuRenderer) ? s.gpuModeLabel : 'CPU';
+            meta.textContent = (s.state === 2 ? 'PAUSED · ' : '') + deskFps + ' FPS · ' + s.execUs + ' us · ' + mode;
+          }
         }
       }
-      renderVolumeUi();
+      if (!cachedVolPop) cachedVolPop = $('os-vol-pop');
+      if ((cachedVolPop && !cachedVolPop.hidden) || !audioMuted) renderVolumeUi();
       renderMonitorWindow();
     }
     rafId = requestAnimationFrame(deskFrame);
@@ -6630,6 +6801,7 @@
 
     initialized = true;
     deskFpsSince = performance.now();
+    renderStatusBarPills();
     renderMonitorWindow();
     setActive(true);
     if (!sys1Timer) sys1Timer = setInterval(feedSystem1, 2000);
