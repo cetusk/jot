@@ -187,3 +187,9 @@ CXX=g++-13 bash scripts/bootstrap_pure.sh --out-dir bin/pure
 - WebAssembly 1.0・ブラウザ `jot OS`・自律最適化・AI ブリッジ：[PHASE_4_11](docs/PHASE_4_11_SPEC.md) / [PHASE_4_12](docs/PHASE_4_12_SPEC.md) / [PHASE_4_13](docs/PHASE_4_13_SPEC.md) / [PHASE_4_14](docs/PHASE_4_14_SPEC.md) / [PHASE_4_15](docs/PHASE_4_15_SPEC.md) / [PHASE_4_15B](docs/PHASE_4_15B_SPEC.md) / [PHASE_4_15C](docs/PHASE_4_15C_SPEC.md)
 
 </details>
+
+---
+
+## ライセンス
+
+[MIT License](LICENSE)
