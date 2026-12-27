@@ -82,10 +82,32 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ inputs.tag || github.ref_name }}
         run: |
+          python3 - <<'PY'
+          import os, re, pathlib
+          tag = os.environ["TAG"]
+          src = pathlib.Path("CHANGELOG.md")
+          notes = ""
+          if src.exists():
+              text = src.read_text(encoding="utf-8")
+              m = re.search(rf"^## \[{re.escape(tag)}\].*?\n(.*?)(?=^## \[|\Z)", text, re.S | re.M)
+              if m:
+                  notes = m.group(1).strip()
+          if notes:
+              pathlib.Path("/tmp/release_notes.md").write_text(notes + "\n", encoding="utf-8")
+          PY
           if gh release view "${TAG}" >/dev/null 2>&1; then
             gh release upload "${TAG}" release-files/* --clobber
+            if [ -s /tmp/release_notes.md ]; then
+              gh release edit "${TAG}" --notes-file /tmp/release_notes.md
+            fi
           else
-            gh release create "${TAG}" release-files/* \
-              --title "jot ${TAG}" \
-              --generate-notes
+            if [ -s /tmp/release_notes.md ]; then
+              gh release create "${TAG}" release-files/* \
+                --title "jot ${TAG}" \
+                --notes-file /tmp/release_notes.md
+            else
+              gh release create "${TAG}" release-files/* \
+                --title "jot ${TAG}" \
+                --generate-notes
+            fi
           fi

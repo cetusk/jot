@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <a href="README.md">English</a> · <strong>日本語</strong> · <a href="https://cetusk.github.io/jot/">Live jot OS (GitHub Pages)</a>
+  <a href="README.md">English</a> · <strong>日本語</strong> · <a href="CHANGELOG.ja.md">変更履歴</a> · <a href="https://cetusk.github.io/jot/">Live jot OS (GitHub Pages)</a>
 </p>
 
 # jot

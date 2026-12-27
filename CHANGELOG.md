@@ -1,0 +1,85 @@
+# Changelog
+
+[English](CHANGELOG.md) · [日本語](CHANGELOG.ja.md)
+
+All notable changes to **jot** are documented in this file. Each release summary explains what was added, why it matters, and how it is verified.
+
+---
+
+## [v0.1.4] - 2026-12-28 — Zero-Trust GPU Rendering & High-Perf AI (CPU-Verified Edition)
+
+`v0.1.4` completes the zero-trust GPU and AI compute stack in `jot`, adding direct pure-`.jots` Tensor Core lowering, a zero-LLVM Vulkan SPIR-V 1.3 compute backend with its own independent Minimal TCB, a capability-gated host-to-GPU dispatch bridge, and compile-time reverse-mode automatic differentiation. Every GPU and AI feature in this release is deterministically verified on CPU without requiring physical GPU hardware during CI.
+
+### Highlights
+
+- **Direct `.jots` → PTX `sm_89` Tensor Core & Async Copy Lowering** (`src/jot_ptx_compiler.hpp`, `kernels/gpu_tensorcore_gemm_bf16.jots`):
+  Pure `.jots` GPU kernels can now directly emit NVIDIA Ampere/Ada warp-level Tensor Core instructions (`gpu.mma_m16n8k16_bf16` / `gpu.mma_m16n8k16_f16` → `mma.sync.aligned.m16n8k16.row.col.f32.{bf16.bf16,f16.f16}.f32`) and `cp.async` synchronization (`gpu.cp_async_commit`, `gpu.cp_async_wait_all`), along with `u32`/`u64`/`f32` conversions and bitcasts. The flagship 16×8×16 BF16 GEMM kernel compiles to PTX, passes independent `JOT-PTX-CERT/1` certification, and matches the reference matrix multiply within `< 1e-4` on the deterministic CTA/warp emulator.
+- **Zero-LLVM Vulkan SPIR-V 1.3 Compute Backend + Independent Minimal TCB (`JOT-SPIRV-CERT/1`)** (`src/jot_spirv_emit.hpp`, `kernels/gpu_pathtracer_4k.jots`):
+  `jot` now compiles pure `@wave` GPU kernels directly into binary SPIR-V 1.3 (`0x07230203`) without `glslang`, `spirv-tools`, or Vulkan SDK headers. An independent raw-word Minimal TCB (`verify_spirv_kernel`) validates the binary header, opcode whitelist, SSA uniqueness, and compute execution mode, and a deterministic CPU workgroup interpreter (`emulate_spirv_compute`) executes certified modules. The dual-backend PBR raytracer (`gpu_pathtracer_4k.jots`) compiles to both PTX `sm_89` and SPIR-V 1.3 and produces matching pixels (`<= 1` LSB channel delta across 1,024 rendered pixels), while sabotaged SPIR-V binaries (corrupted magic or illegal opcodes) are rejected.
+- **Zero-Trust Host-to-GPU Capability Bridge (`@cap.grant(gpu)`, ops `84..89`)** (`src/jot_cap_gpu.hpp`, `examples/app_gpu_ai_bridge.jots`):
+  Hosted `.jots` applications can now allocate generation-tagged device buffers, transfer data, and dispatch PTX kernels via `cap.gpu_info`, `cap.gpu_alloc`, `cap.gpu_upload`, `cap.gpu_download`, `cap.gpu_free`, and `cap.gpu_dispatch_ptx`. Every dispatched kernel is independently certified by `JOT-PTX-CERT/1` before execution; uncertified or sabotaged PTX (such as an injected `trap;`) fails closed with `cap.gpu_cert_denied`, and writable buffer aliasing is rejected.
+- **Zero-Trust Compile-Time Reverse-Mode Automatic Differentiation** (`src/jot_autodiff.hpp`):
+  `jot::autodiff::synthesize_reverse_grad_jots` transforms differentiable pure `f32` `@wave` loops into standalone reverse-mode adjoint `.jots` units (`_grad`). Because the AD synthesizer is untrusted by design, its output is independently verified end-to-end by `verify_ir`, `JOT-CERT/6`, and `JOT-HYBRID/8` before executing natively on x86-64 AVX2, matching analytical gradients within `< 1e-4`.
+- **Verification**: Added adversarial **Suite 72** (`9/9 PASS` on Windows MSVC `/W4 /WX` and Linux GCC `-Wall -Wextra -Werror`) and preserved the cross-OS Stage 1 fixed point (`SHA-256(jotc2) == SHA-256(jotc3)`).
+
+---
+
+## [v0.1.3] - 2026-12-27 — Real Bare-Metal `jot OS` on QEMU
+
+`v0.1.3` upgrades `jot`'s zero-linker x86-64 bare-metal kernel target (`--format elf-kernel`) from Ring-0-only execution to genuine hardware privilege separation, booting a formally verified pure-`.jots` microkernel inside `qemu-system-x86_64` with real Ring-3 user execution and PCIe VirtIO device discovery.
+
+### Highlights
+
+- **Real Hardware Ring-3 (`CPL=3`) `iretq` + `syscall`/`sysretq` Gate & W^X User Pages** (`src/jot_kernel_emit.hpp`):
+  The bare-metal ELF kernel image now initializes a 64-bit TSS (`IST1`/`RSP0`), GDT Ring-3 code/data segments, `IA32_STAR`/`IA32_LSTAR`/`IA32_FMASK` MSRs, and 4-level x86-64 page tables enforcing W^X isolation (RX user code page `P|U`, RW+NX user stack `P|RW|U|NX`, and supervisor-only `U=0` kernel pages).
+- **Freestanding HAL Expansion (`kOpHalRing3Exec = 83` & PCIe/VBE Ports)** (`src/jot_ir.hpp`):
+  Added `cap.hal_ring3_exec` (under `@cap.grant(irq)`) to transition into unprivileged Ring-3 code and handle hardware `syscall` traps, and expanded the static HAL I/O port allowlist to include PCIe configuration space (`0xCF8..0xCFF`) and QEMU/Bochs VBE (`0x1CE..0x1CF`).
+- **Live QEMU Microkernel Verification** (`examples/jot_os_kernel_v3.jots`, Suite 71):
+  Verified `jot_os_kernel_v3.jots` end-to-end through `JOT-CERT/6` (`proof.zero_alloc()`) and `JOT-HYBRID/8`, emitted a standalone zero-linker ELF64 kernel image, and booted it live in `qemu-system-x86_64` with `-device virtio-blk-pci` and `-device virtio-gpu-pci`, confirming Ring-3 syscalls, W^X CR3 paging, and PCIe VirtIO enumeration (`[R3][JOT-OS-V3] BOOT ... wx=1 ... vblk=1 vgpu=1 r3_sys=2 r3_exit=4207 PASS`).
+- **Spec-Parity Restoration**: Restored `kMaxUnitFunctionSpans = 2048` and `kCapHandleSlots = 64` to maintain exact Stage 0 / Stage 1 / standalone parity across all CI suites.
+
+---
+
+## [v0.1.2] - 2026-12-27 — Native Graphics/Audio, Sandbox `mmap`, Atomics & Flagship Native Apps
+
+`v0.1.2` expands `jot` beyond CLI utilities and browser Wasm into standalone native desktop graphics, PCM audio, multi-gigabyte read-only asset/model mapping, and lock-free shared-memory concurrency—all protected by explicit capability grants and static/runtime bounds checks.
+
+### Highlights
+
+- **Native Window, Input & PCM Audio Capability (`@cap.grant(win)`, ops `72..76`)** (`src/jot_cap_native.hpp`, `src/jot_cap_io.hpp`):
+  Added `cap.win_open`, `cap.win_present`, `cap.win_poll_event`, `cap.win_close`, and `cap.win_audio_write` with dynamic Win32 GDI (`user32`/`gdi32`) and Linux X11 (`dlopen("libX11.so.6")`) backends plus deterministic headless offscreen rendering for CI—requiring zero extra link flags.
+- **Sandbox-Confined Zero-Copy Read-Only `mmap` (`@cap.grant(mmap)`, ops `77..80`)**:
+  Added `cap.mmap_open_ro`, `cap.mmap_size`, `cap.mmap_read`, and `cap.mmap_close` backed by `CreateFileMapping`/`MapViewOfFile` (Windows) and `mmap(PROT_READ)` (Linux), strictly confined inside `SandboxFs` so path escapes (`..`), symlinks, and reserved device names are denied.
+- **Lock-Free Atomics (`@cap.grant(parallel)`, ops `81..82`)**:
+  Added 8-byte aligned, bounds-checked `cap.atomic_add` and `cap.atomic_cas` (`std::memory_order_seq_cst`) for multi-threaded pure-`.jots` workloads.
+- **Three Verified Flagship Pure-`.jots` Native Applications** (Suite 70, `22/22 PASS`):
+  - `examples/app_native_pathtracer.jots`: Multi-core parallel PBR sphere raytracer presenting frames through `cap.win_present`.
+  - `examples/app_native_llm.jots`: Zero-copy `mmap` BF16 Transformer inference engine using `cast.bf16_to_f32` and `cap.parallel_for`.
+  - `examples/app_native_desktop.jots`: Zero-browser native desktop compositor with event dispatch, audio synthesis, and atomic counters.
+
+---
+
+## [v0.1.1] - 2026-12-27 — Language Core v2
+
+`v0.1.1` strengthens the core `jot` language, verification throughput, and pure-`.jots` cryptography stack to support AI inference, zero-copy slicing, safe indirect dispatch, and X.509 certificate verification.
+
+### Highlights
+
+- **Multi-Core Parallel Modular Verification**: Parallelized `SymWalk` and `tier2_machine` verification across function spans to accelerate hybrid verification of larger multi-function modules.
+- **Branchless IEEE-754 `f16` & `bf16` Conversions**: Added `cast.f32_to_f16`, `cast.f16_to_f32`, `cast.f32_to_bf16`, and `cast.bf16_to_f32` with bit-exact NaN/Inf/subnormal handling for AI tensor workloads.
+- **Bounds-Proved Zero-Copy Slicing (`region.slice` / `region.slice_mut`)**: Enabled safe sub-region views without copying buffers while proving slice containment statically in the verifier.
+- **Static-Allowlist CFI Indirect Calls (`call.table`)**: Added control-flow-integrity-checked indirect dispatch restricted to compile-time allowlists of verified `@fn` targets.
+- **Pure-`.jots` ASN.1 DER X.509 v3 & NIST P-256 ECDSA (`lib/x509.jots`, `examples/x509_verify_p256.jots`)**: Implemented zero-dependency X.509 certificate parsing and P-256 ECDSA signature verification directly in `.jots` (Suite 69).
+
+---
+
+## [v0.1.0] - 2026-12-27 — Initial Release
+
+Initial public release of the **jot** 4-layer synthesis language (`L0 @axiom` → `L1 @topology` → `L2 @wave` → `L3 @silicon`), zero-LLVM / zero-linker native compiler toolchain, independent Minimal TCBs, and interactive `jot OS` browser desktop.
+
+### Highlights
+
+- **Self-Hosted Pure-`.jots` Toolchain**: Minimal C++ genesis seed bootstrapping 15 pure-`.jots` tools (`jotc`, `jotfmt`, `jotview`, `jotbuild`, `jotverify`, `jothybrid`, `jotc_ptx`, `jotc_arm64`, `jotc_wasm`, `jotrun`, `jotmorph`, `jotos`, `jotbridge`, `jottest`, `jot`) reaching a bit-identical cross-OS 3-stage fixed point (`SHA-256(jotc2) == SHA-256(jotc3)`).
+- **Multi-Target Native & GPU Codegen**: Direct lowering and independent Minimal TCBs for **x86-64 AVX2** (`JOT-CERT/6` + `JOT-HYBRID/8`), **ARM64 NEON** (`JOT-ARM64-CERT/2`), **NVIDIA PTX** (`JOT-PTX-CERT/1` including FP16/BF16, `cp.async`, and `mma.sync` verification), and **WebAssembly 1.0** (`JOT-WASM-CERT/1`).
+- **Interactive `jot OS` & 4-Layer `jot Studio` (`web/`, `os/`)**: Zero-CDN Wasm desktop running on GitHub Pages with Merkle-chunked SHA-256 Vault, real-time 4-layer `.jots` Studio, verified Wasm apps, and multi-provider AI integration (Browser Built-in AI, local Ollama, zero-API-key Subscription CLI bridge, and optional session BYOK).
+- **Pure-`.jots` Standard Library & Networking (`lib/`, `examples/`)**: 20 `@import` modules including RFC 7748 X25519 and RFC 8446 TLS 1.3 AEAD verified against OpenSSL, hard real-time WCET/zero-alloc kernels, certified live code morphing (`jot morph`), and initial bare-metal QEMU microkernel foundations (Suites 1–68).

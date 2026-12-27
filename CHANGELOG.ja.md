@@ -1,0 +1,85 @@
+# 変更履歴 (Changelog)
+
+[English](CHANGELOG.md) · [日本語](CHANGELOG.ja.md)
+
+**jot** の各リリースにおける主な変更内容・設計意図・検証結果をまとめています。
+
+---
+
+## [v0.1.4] - 2026-12-28 — ゼロトラスト GPU レンダリング & 高性能 AI（CPU 完全検証版）
+
+`v0.1.4` では、純粋 `.jots` からの Tensor Core 命令直接ローワリング、LLVM 非依存の Vulkan SPIR-V 1.3 コンピュートバックエンドと独立 Minimal TCB、ケイパビリティ制御下のホスト–GPU ブリッジ、そしてコンパイル時リバースモード自動微分を統合しました。すべての GPU・AI 機能は物理 GPU に依存せず、CI 上でも CPU 上の Minimal TCB と決定論的エミュレータによって再現可能に検証されます。
+
+### 主な変更点
+
+- **純粋 `.jots` → PTX `sm_89` Tensor Core & 非同期コピー直接ローワリング**（`src/jot_ptx_compiler.hpp`, `kernels/gpu_tensorcore_gemm_bf16.jots`）:
+  `.jots` の GPU カーネルから NVIDIA Ampere / Ada 世代のワープ単位 Tensor Core 命令（`gpu.mma_m16n8k16_bf16` / `gpu.mma_m16n8k16_f16` → `mma.sync.aligned.m16n8k16.row.col.f32.{bf16.bf16,f16.f16}.f32`）や `cp.async` 同期（`gpu.cp_async_commit`, `gpu.cp_async_wait_all`）、および `u32`/`u64`/`f32` 型変換・ビットキャストを直接出力できるようになりました。16×8×16 BF16 行列積カーネルを PTX へコンパイルし、`JOT-PTX-CERT/1` の独立認証と決定論的 CTA/ワープエミュレータ上で参照実装と誤差 `< 1e-4` で一致することを確認しています。
+- **ゼロ LLVM Vulkan SPIR-V 1.3 コンピュートバックエンド + 独立 Minimal TCB (`JOT-SPIRV-CERT/1`)**（`src/jot_spirv_emit.hpp`, `kernels/gpu_pathtracer_4k.jots`）:
+  `glslang`・`spirv-tools`・Vulkan SDK ヘッダを一切使わず、`@wave` カーネルからバイナリ SPIR-V 1.3（`0x07230203`）を直接生成します。生の `uint32_t` ワード列を監査する独立 Minimal TCB（`verify_spirv_kernel`）と決定論的 CPU ワークグループ実行器（`emulate_spirv_compute`）を実装しました。同一の PBR パストレーサー（`gpu_pathtracer_4k.jots`）を PTX `sm_89` と SPIR-V 1.3 の両バックエンドで生成・認証し、全 1,024 ピクセル（32×32）の一致（各チャンネル差 `<= 1` LSB）と不正マジック・不正命令の拒否を実証しています。
+- **ゼロトラスト Host-to-GPU ケイパビリティブリッジ (`@cap.grant(gpu)`, ops `84..89`)**（`src/jot_cap_gpu.hpp`, `examples/app_gpu_ai_bridge.jots`）:
+  ホスト側 `.jots` アプリからデバイスバッファ確保・転送・PTX ディスパッチを行う `cap.gpu_info` / `gpu_alloc` / `gpu_upload` / `gpu_download` / `gpu_free` / `gpu_dispatch_ptx` を追加しました。全ディスパッチは実行前に `JOT-PTX-CERT/1` で独立検証され、未認証・改ざん PTX（`trap;` 混入など）は `cap.gpu_cert_denied` で即座に拒否されます。世代タグ付きハンドルにより解放後再利用を防ぎ、書き込みバッファのエイリアシングも禁止します。
+- **ゼロトラスト・コンパイル時リバースモード自動微分**（`src/jot_autodiff.hpp`）:
+  `jot::autodiff::synthesize_reverse_grad_jots` により、微分可能な純粋 `f32` `@wave` ループから逆伝播アジョイント `.jots` ユニット（`_grad`）を自動合成します。合成器自体は信頼しない設計（Untrusted Generator）であり、生成された勾配ユニットを `verify_ir` + `JOT-CERT/6` + `JOT-HYBRID/8` で 3 段階独立検証した上でネイティブ x86-64 AVX2 実行し、解析勾配と誤差 `< 1e-4` で一致することを確認しました。
+- **検証**: 敵対的テスト **Suite 72**（`9/9 PASS`、Windows MSVC `/W4 /WX` & Linux GCC `-Wall -Wextra -Werror` 警告 0）を追加し、クロス OS Stage 1 不動点（`SHA-256(jotc2) == SHA-256(jotc3)`）を維持しています。
+
+---
+
+## [v0.1.3] - 2026-12-27 — 実機 QEMU 上で起動するベアメタル `jot OS`
+
+`v0.1.3` では、リンカ不要の x86-64 ベアメタルカーネル出力（`--format elf-kernel`）を Ring-0 単体実行から実ハードウェア特権分離へと引き上げ、形式検証済みの純粋 `.jots` マイクロカーネルを `qemu-system-x86_64` 上で実機起動し、Ring-3 ユーザー空間実行と PCIe VirtIO デバイス列挙を実証しました。
+
+### 主な変更点
+
+- **実ハードウェア Ring-3 (`CPL=3`) `iretq` + `syscall`/`sysretq` ゲート & W^X ページング**（`src/jot_kernel_emit.hpp`）:
+  64 ビット TSS（`IST1`/`RSP0`）、GDT の Ring-3 コード/データセグメント、`IA32_STAR`/`IA32_LSTAR`/`IA32_FMASK` MSR、および 4 段階ページテーブルをベアメタル ELF イメージ内で初期化し、W^X 分離（ユーザーコード `P|U` RX・ユーザースタック `P|RW|U|NX`・カーネル `U=0`）をハードウェア強制します。
+- **フリースタンディング HAL 拡張（`kOpHalRing3Exec = 83` & PCIe/VBE ポート許可リスト）**（`src/jot_ir.hpp`）:
+  `@cap.grant(irq)` 下で Ring-3 へ遷移して `syscall` を処理する `cap.hal_ring3_exec` を追加し、静的 HAL I/O ポート許可リストに PCIe コンフィグ空間（`0xCF8..0xCFF`）と QEMU/Bochs VBE（`0x1CE..0x1CF`）を追加しました。
+- **実機 QEMU マイクロカーネル起動検証**（`examples/jot_os_kernel_v3.jots`, Suite 71）:
+  `jot_os_kernel_v3.jots` を `JOT-CERT/6`（`proof.zero_alloc()`）および `JOT-HYBRID/8` で完全検証し、`-device virtio-blk-pci`・`-device virtio-gpu-pci` 構成の `qemu-system-x86_64` 上で実機ブート（`[R3][JOT-OS-V3] BOOT ... wx=1 ... vblk=1 vgpu=1 r3_sys=2 r3_exit=4207 PASS`）を確認しました。
+- **仕様パリティ維持**: Stage 0 / Stage 1 / スタンドアロン間の仕様整合のため `kMaxUnitFunctionSpans = 2048`・`kCapHandleSlots = 64` を維持しました。
+
+---
+
+## [v0.1.2] - 2026-12-27 — ネイティブ描画・音声、サンドボックス `mmap`、アトミクス & 3 大ネイティブアプリ
+
+`v0.1.2` では、`jot` の実行領域を CLI やブラウザ Wasm からネイティブデスクトップ描画・PCM 音声出力・大容量モデルのゼロコピー読み取り・ロックフリー並行処理へと拡張しました。すべての操作は明示的な `@cap.grant` と静的・動的境界チェックで保護されます。
+
+### 主な変更点
+
+- **ネイティブウィンドウ・入力・PCM 音声ケイパビリティ (`@cap.grant(win)`, ops `72..76`)**（`src/jot_cap_native.hpp`, `src/jot_cap_io.hpp`）:
+  `cap.win_open` / `win_present` / `win_poll_event` / `win_close` / `win_audio_write` を追加。追加リンクフラグ不要で Windows Win32 GDI（`user32`/`gdi32` 動的ロード）、Linux X11（`dlopen("libX11.so.6")`）、および CI 向けヘッドレスオフスクリーン描画に対応しました。
+- **サンドボックス隔離ゼロコピー読み取り専用 `mmap` (`@cap.grant(mmap)`, ops `77..80`)**:
+  `cap.mmap_open_ro` / `mmap_size` / `mmap_read` / `mmap_close` を実装。`SandboxFs` により `..` 経路逸脱・シンボリックリンク・予約デバイス名を厳格に遮断したまま、大容量モデルやアセットを読み取り専用マップできます。
+- **ロックフリーアトミクス (`@cap.grant(parallel)`, ops `81..82`)**:
+  8 バイト整列・境界検証済みの `cap.atomic_add`・`cap.atomic_cas`（`seq_cst`）を追加しました。
+- **検証済み純粋 `.jots` フラッグシップネイティブアプリ 3 本**（Suite 70, `22/22 PASS`）:
+  - `examples/app_native_pathtracer.jots`: マルチコア並列 PBR 球体レイトレーサー
+  - `examples/app_native_llm.jots`: ゼロコピー `mmap` + BF16 並列推論エンジン
+  - `examples/app_native_desktop.jots`: ブラウザ不要のネイティブデスクトップ・イベント・音声・アトミックデモ
+
+---
+
+## [v0.1.1] - 2026-12-27 — 言語コア v2
+
+`v0.1.1` では、AI 推論・ゼロコピー操作・安全な間接呼び出し・純粋 `.jots` 暗号検証に向けて、`jot` コア言語機能と検証性能を強化しました。
+
+### 主な変更点
+
+- **マルチコア並列モジュラー検証**: `SymWalk` と `tier2_machine` を関数スパン単位で並列化し、大規模モジュールのハイブリッド検証を高速化しました。
+- **分岐レス IEEE-754 `f16` / `bf16` 型変換**: `cast.f32_to_f16` / `cast.f16_to_f32` / `cast.f32_to_bf16` / `cast.bf16_to_f32` を追加し、NaN・Inf・非正規化数を厳密に扱う低精度 AI 演算に対応しました。
+- **境界証明付きゼロコピー・スライス (`region.slice` / `region.slice_mut`)**: コピーを発生させずに部分領域を安全に切り出し、包含関係を静的検証で証明可能にしました。
+- **静的許可リスト CFI 間接呼び出し (`call.table`)**: コンパイル時に許可された検証済み `@fn` のみへ遷移可能な CFI 保護付きディスパッチを導入しました。
+- **純粋 `.jots` ASN.1 DER X.509 v3 & NIST P-256 ECDSA**（`lib/x509.jots`, `examples/x509_verify_p256.jots`, Suite 69）: 外部暗号ライブラリ不要で X.509 証明書解析と P-256 ECDSA 署名検証を `.jots` 単体で実装しました。
+
+---
+
+## [v0.1.0] - 2026-12-27 — 初回リリース
+
+AI 向け 4 層合成言語（`L0 @axiom` → `L1 @topology` → `L2 @wave` → `L3 @silicon`）、ゼロ LLVM / ゼロリンカ自己ホストツールチェーン、独立 Minimal TCB 群、およびブラウザ上で動作する `jot OS` の初回公開リリースです。
+
+### 主な変更点
+
+- **自己ホスト純粋 `.jots` ツールチェーン**: 極小 C++ ジェネシス種から 15 本の純粋 `.jots` ツール群（`jotc`, `jotfmt`, `jotview`, `jotbuild`, `jotverify`, `jothybrid`, `jotc_ptx`, `jotc_arm64`, `jotc_wasm`, `jotrun`, `jotmorph`, `jotos`, `jotbridge`, `jottest`, `jot`）をブートストラップし、Windows / Linux 間でビット完全一致する 3 段階不動点（`SHA-256(jotc2) == SHA-256(jotc3)`）を達成。
+- **マルチターゲット直接コード生成 & 独立 Minimal TCB**: **x86-64 AVX2**（`JOT-CERT/6` + `JOT-HYBRID/8`）、**ARM64 NEON**（`JOT-ARM64-CERT/2`）、**NVIDIA PTX**（`JOT-PTX-CERT/1`：FP16/BF16・`cp.async`・`mma.sync` 検証含む）、**WebAssembly 1.0**（`JOT-WASM-CERT/1`）を独立検証。
+- **対話型 `jot OS` & 4 層 `jot Studio`**（`web/`, `os/`）: GitHub Pages 上で動作するゼロ CDN Wasm デスクトップ、Merkle 分割 SHA-256 Vault、4 層 `.jots` エディタ・検証スタジオ、検証済み Wasm アプリ群、マルチ AI エンジン連携（ブラウザ内蔵 AI・ローカル Ollama・API キー不要のサブスクリプション CLI ブリッジ・任意セッション BYOK）。
+- **純粋 `.jots` 標準ライブラリ & ネットワーク**（`lib/`, `examples/`）: OpenSSL と相互運用検証済みの RFC 7748 X25519 / RFC 8446 TLS 1.3 AEAD を含む 20 モジュール、ハードリアルタイム WCET/ゼロアロケーションカーネル、認証済みライブコードモーフィング（`jot morph`）、およびベアメタル QEMU マイクロカーネル基盤（Suite 1〜68）。
