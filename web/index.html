@@ -298,6 +298,12 @@
         </svg>
       </div>
       <nav id="os-rail" class="jot-rail"></nav>
+      <div class="rail-foot" id="os-rail-foot" aria-label="System utilities">
+        <button id="rail-settings-btn" type="button" class="rail-btn rail-util-btn" title="System Settings (Language, Timezone, Themes, Audio, Vault)">
+          <span class="rail-glyph" id="rail-settings-ic"></span>
+          <span class="rail-lbl" id="rail-settings-lbl">Settings</span>
+        </button>
+      </div>
     </aside>
 
     <div id="os-stage" class="jot-stage">
@@ -348,6 +354,7 @@
       <button id="os-bar-dev" type="button" class="strip-pill" title="Hardware & Interface Detection"><svg class="jot-ic" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85"><rect x="6" y="6" width="12" height="12" rx="2"/><rect x="9.5" y="9.5" width="5" height="5" rx="0.6"/></svg><span>I/O</span></button>
       <button id="os-bar-ai" type="button" class="strip-pill" title="AI Auto-Discovery Hub">AI Hub</button>
       <button id="os-bar-vault" type="button" class="strip-pill" title="Save & SHA-256 Seal Workspace">Save</button>
+      <button id="os-bar-settings" type="button" class="strip-pill" title="System Settings"><svg class="jot-ic" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3.2"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.08a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.08a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg></button>
       <button id="os-bar-clock" type="button" class="strip-clock" title="Date, Time & Timezone Settings">00:00</button>
     </div>
   </footer>

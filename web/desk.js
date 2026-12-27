@@ -5641,15 +5641,20 @@
     return items;
   }
 
+  // Pinned core apps stay uncluttered at top; system utilities (Monitor/Devices/Settings) live in bottom tray & pinned rail footer
+  const RAIL_SYSTEM_IDS = new Set(['monitor', 'devices', 'settings']);
   function railItems() {
-    const items = [...NATIVE_APPS.map(a => ({ id: a.id, label: a.label, icon: a.icon, desc: a.desc }))];
+    const core = NATIVE_APPS
+      .filter(a => !RAIL_SYSTEM_IDS.has(a.id))
+      .map(a => ({ id: a.id, label: a.label, icon: a.icon, desc: a.desc, group: 'core' }));
+    const apps = [];
     for (const b of WASM_BUILTIN) {
-      if (installedPkgIds.has(b.id)) items.push({ id: b.id, label: b.label, icon: b.icon, desc: b.desc });
+      if (installedPkgIds.has(b.id)) apps.push({ id: b.id, label: b.label, icon: b.icon, desc: b.desc, group: 'apps' });
     }
     for (const a of appLibrary.values()) {
-      if (!a.builtin) items.push({ id: a.id, label: a.label, icon: a.icon || '✦', desc: 'Verified custom app' });
+      if (!a.builtin) apps.push({ id: a.id, label: a.label, icon: a.icon || '✦', desc: 'Verified custom app', group: 'apps' });
     }
-    return items;
+    return { core, apps };
   }
 
   // Desktop Wallpaper shows ONLY user-created folders & files (/home/Desktop + top-level user folders)
@@ -5724,7 +5729,8 @@
     if (!el) return;
     const runningIds = new Set(Array.from(windows.values()).map(w => w.appId));
     const labels = osSettings.lang === 'ja' ? RAIL_SHORT_JA : RAIL_SHORT;
-    el.replaceChildren(...railItems().map(item => {
+    const { core, apps } = railItems();
+    const mkBtn = item => {
       const b = document.createElement('button');
       b.type = 'button';
       b.className = 'rail-btn' + (runningIds.has(item.id) ? ' running' : '') + (recentlyInstalledId === item.id ? ' just-installed' : '');
@@ -5733,7 +5739,33 @@
       b.querySelector('.rail-lbl').textContent = labels[item.id] || item.label.split(' ')[0];
       b.onclick = () => openApp(item.id);
       return b;
-    }));
+    };
+    const nodes = core.map(mkBtn);
+    if (apps.length) {
+      const sep = document.createElement('hr');
+      sep.className = 'rail-sep';
+      nodes.push(sep, ...apps.map(mkBtn));
+    }
+    el.replaceChildren(...nodes);
+
+    // Dedicated bottom-pinned Settings button in rail footer + system tray highlight
+    const rsBtn = $('rail-settings-btn');
+    const rsIc = $('rail-settings-ic');
+    const rsLbl = $('rail-settings-lbl');
+    if (rsIc && !rsIc.dataset.ready) {
+      rsIc.dataset.ready = '1';
+      rsIc.innerHTML = icApp('settings', 24);
+    }
+    if (rsLbl) rsLbl.textContent = labels.settings || 'Settings';
+    if (rsBtn) {
+      rsBtn.classList.toggle('running', runningIds.has('settings'));
+      rsBtn.title = tr('settingsTitle');
+    }
+    const barSet = $('os-bar-settings');
+    if (barSet) {
+      barSet.classList.toggle('active-pill', runningIds.has('settings'));
+      barSet.title = tr('settingsTitle');
+    }
     renderDesktopIcons();
   }
 
@@ -6236,6 +6268,9 @@
     if ($('os-menu-btn')) {
       $('os-menu-btn').onclick = e => { e.stopPropagation(); const m = $('os-menu-pop'); if (m) m.hidden = !m.hidden; };
     }
+    if ($('rail-brand')) $('rail-brand').onclick = () => toggleSpotlight(true);
+    if ($('rail-settings-btn')) $('rail-settings-btn').onclick = () => openApp('settings');
+    if ($('os-bar-settings')) $('os-bar-settings').onclick = () => openApp('settings');
     if ($('os-menu-settings')) $('os-menu-settings').onclick = () => openApp('settings');
     if ($('os-menu-monitor')) $('os-menu-monitor').onclick = () => openApp('monitor');
     if ($('os-menu-devices')) $('os-menu-devices').onclick = () => openApp('devices');
