@@ -137,6 +137,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <atomic>
 #include <cstddef>
 #include <cstring>
 #include <deque>
@@ -155,6 +156,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <tuple>
 #include <unordered_map>
 #include <utility>
@@ -882,6 +884,7 @@ struct UnitModel {
         uint64_t n = 0;
     };
     std::map<std::string, std::vector<LocalBuf>, std::less<>> locals;
+    std::map<std::string, std::vector<LocalBuf>, std::less<>> slices;  // v0.1.1: region.slice[_mut] views (0 stack bytes)
     const LocalBuf* local_of(std::string_view body, std::string_view name) const {
         if (auto it = locals.find(body); it != locals.end()) {
             for (const LocalBuf& l : it->second) {
@@ -889,6 +892,18 @@ struct UnitModel {
             }
         }
         return nullptr;
+    }
+    const LocalBuf* slice_of(std::string_view body, std::string_view name) const {
+        if (auto it = slices.find(body); it != slices.end()) {
+            for (const LocalBuf& l : it->second) {
+                if (l.name == name) return &l;
+            }
+        }
+        return nullptr;
+    }
+    const LocalBuf* local_or_slice_of(std::string_view body, std::string_view name) const {
+        if (const LocalBuf* l = local_of(body, name)) return l;
+        return slice_of(body, name);
     }
     // The region number a local.buf has in a capability trace (never one of a region parameter); -1: unknown.
     int local_id(std::string_view body, std::string_view name) const {
@@ -1563,7 +1578,8 @@ inline UnitModel build_model(const UnitIR& source) {
             M.n_if += s.head.starts_with("wave.if (");
             M.n_switch += s.head.starts_with("wave.switch (");
             M.n_checked += s.head.find(".checked(") != std::string::npos;
-            M.n_call += s.head.find("call.direct(") != std::string::npos;
+            M.n_call += (s.head.find("call.direct(") != std::string::npos || s.head.find("call.table(") != std::string::npos ||
+                         s.head.find(" = region.slice") != std::string::npos);
             M.n_byte += s.head.find("= byte.") != std::string::npos;
             M.n_const += s.head.find(" = const.load<") != std::string::npos;
             M.n_bounds += s.head.starts_with("proof.bounds(");
@@ -1591,6 +1607,28 @@ inline UnitModel build_model(const UnitIR& source) {
     };
     collect_locals(M.wave->body, "@wave");
     for (const UnitModel::Fn& f : M.fns) collect_locals(f.dir->body, f.name);
+    // v0.1.1: collect region.slice[_mut] declarations per body (zero stack bytes; separate from M.locals)
+    auto collect_slices = [&](const std::vector<Stmt>& body, const std::string& key) {
+        walk(body, [&](const Stmt& st, size_t) {
+            const size_t eq = st.head.find(" = ");
+            if (eq == std::string::npos) return;
+            const std::string_view rhs = trim(std::string_view(st.head).substr(eq + 3));
+            if (!rhs.starts_with("region.slice(") && !rhs.starts_with("region.slice_mut(")) return;
+            const std::string_view lhs_ty = trim(std::string_view(st.head).substr(0, eq));
+            const size_t colon = lhs_ty.find(':');
+            if (colon == std::string_view::npos) return;
+            const std::string_view ts = trim(lhs_ty.substr(colon + 1));
+            const size_t lt = ts.find('<'), cm = ts.rfind(',');
+            if (lt == std::string_view::npos || cm == std::string_view::npos || !ts.ends_with(">")) return;
+            const std::string elem(trim(ts.substr(lt + 1, cm - lt - 1)));
+            const auto n = tcb_detail::parse_uint(trim(ts.substr(cm + 1, ts.size() - cm - 2)));
+            const auto es = region_elem_bytes(elem, M.types);
+            if (!n || !es) return;
+            M.slices[key].push_back(UnitModel::LocalBuf{std::string(trim(lhs_ty.substr(0, colon))), elem, std::to_string(*n), *es, *n});
+        });
+    };
+    collect_slices(M.wave->body, "@wave");
+    for (const UnitModel::Fn& f : M.fns) collect_slices(f.dir->body, f.name);
     if (!M.error.empty()) return M;
     M.ok = true;
     return M;
@@ -2306,12 +2344,14 @@ private:
             if (x && y) r = mul_ck(*x, *y);
             return set_all(DVal{false, 0, r});
         }
-        if (op == "bitcast.u32_f32" || op == "bitcast.u64_f64" || op == "cast.f32_to_f64" || op == "cast.i32_to_f64") {
-            // exact: a reinterpretation, binary32 -> binary64 widening, or a 32-bit integer (fits the 53-bit significand)
+        if (op == "bitcast.u32_f32" || op == "bitcast.u64_f64" || op == "cast.f32_to_f64" || op == "cast.i32_to_f64" ||
+            op == "cast.bf16_to_f32" || op == "cast.f16_to_f32") {
+            // exact: a reinterpretation, binary16/bf16/binary32 widening, or a 32-bit integer (fits the 53-bit significand)
             auto x = a.empty() ? std::nullopt : val(a[0], env);
             return set_all(DVal{true, x && x->fp ? x->d : 0, std::nullopt});
         }
-        if (op == "cast.f64_to_f32" || op == "cast.i32_to_f32" || op == "cast.i64_to_f64") {  // one rounding to the target format
+        if (op == "cast.f64_to_f32" || op == "cast.i32_to_f32" || op == "cast.i64_to_f64" ||
+            op == "cast.f32_to_bf16" || op == "cast.f32_to_f16") {  // one rounding to the target format
             auto x = a.empty() ? std::nullopt : val(a[0], env);
             return set_all(DVal{true, (x && x->fp ? x->d : 0) + 1, std::nullopt});
         }
@@ -4015,39 +4055,50 @@ struct FusedCond {
 };
 inline std::vector<FusedCond> fused_conditions(std::span<const XInst> X, const std::set<int64_t>& targets) {
     std::vector<FusedCond> out;
-    std::optional<std::pair<size_t, FusedCond::Src>> last;
+    bool has_last = false;
+    size_t last_idx = 0;
+    FusedCond::Src last_src = FusedCond::Src::Cmp;
     for (size_t i = 0; i < X.size(); ++i) {
         const XInst& x = X[i];
-        if (targets.contains(int64_t(x.offset))) last.reset();
+        if (targets.contains(int64_t(x.offset))) has_last = false;
         if (x.flow == Flow::Jcc) {
-            if (last) out.push_back({i, last->first, last->second, true, int(x.cc) & 15});
+            if (has_last) out.push_back({i, last_idx, last_src, true, int(x.cc) & 15});
             continue;  // a branch reads the flags and leaves them
         }
         if (x.vex) {
-            if (x.map == 1 && (x.opc == 0x2E || x.opc == 0x2F)) last = {i, FusedCond::Src::Ucomis};
-            else if (x.map == 2 && (x.opc == 0x17 || x.opc == 0x0E || x.opc == 0x0F)) last.reset();  // vptest / vtestp*
+            if (x.map == 1 && (x.opc == 0x2E || x.opc == 0x2F)) {
+                has_last = true;
+                last_idx = i;
+                last_src = FusedCond::Src::Ucomis;
+            } else if (x.map == 2 && (x.opc == 0x17 || x.opc == 0x0E || x.opc == 0x0F)) {
+                has_last = false;  // vptest / vtestp*
+            }
             continue;
         }
         if (x.two_byte) {
             const uint8_t op2 = x.op2;
             if (op2 >= 0x40 && op2 <= 0x4F) {
-                if (last) out.push_back({i, last->first, last->second, false, op2 & 15});
+                if (has_last) out.push_back({i, last_idx, last_src, false, op2 & 15});
             } else if ((op2 >= 0x90 && op2 <= 0x9F) || op2 == 0xB6 || op2 == 0xB7 || op2 == 0xBE || op2 == 0xBF ||
                        (op2 >= 0xC8 && op2 <= 0xCF) || op2 == 0x1F || op2 == 0x18) {  // setcc, movzx / movsx, bswap, nop, prefetch
             } else {
-                last.reset();
+                has_last = false;
             }
             continue;
         }
         const uint8_t op = x.op;
         if (alu_kind(x) == 7) {
-            last = {i, FusedCond::Src::Cmp};
+            has_last = true;
+            last_idx = i;
+            last_src = FusedCond::Src::Cmp;
         } else if (is_test(x)) {
-            last = {i, FusedCond::Src::Test};
+            has_last = true;
+            last_idx = i;
+            last_src = FusedCond::Src::Test;
         } else if ((op >= 0x88 && op <= 0x8B) || op == 0x8D || (op >= 0xB0 && op <= 0xBF) || op == 0xC6 || op == 0xC7 || op == 0x63 ||
                    (op >= 0x50 && op <= 0x5F) || op == 0x90) {  // mov, lea, movsxd, push / pop, nop
         } else {
-            last.reset();
+            has_last = false;
         }
     }
     return out;
@@ -4155,6 +4206,10 @@ inline void tier1_machine_binding(const UnitModel& M, const std::map<std::string
         // u64 -> f32 ors a sticky bit into the operand before its two-step conversion (round to odd)
         if (d->op == "cast.f64_to_u64_trunc" || d->op == "cast.f32_to_u32_trunc") want_cc.insert({0x3, 0x2});
         if (d->op == "cast.u64_to_f32") ++ok_or;
+        // v0.1.1: branchless IEEE-754 f16/bf16 conversions use cmov{b,ae,z,a} and bit-packing `or`
+        if (d->op == "cast.f32_to_bf16") { want_cc.insert(0x7); ++ok_or; }
+        if (d->op == "cast.f16_to_f32") { want_cc.insert(0x4); ++ok_or; }
+        if (d->op == "cast.f32_to_f16") { want_cc.insert({0x2, 0x3, 0x7}); ++ok_or; }
         if (d->op == "fsqrt") ++n_sqrt;
     });
     // ---- machine facts ----
@@ -5619,7 +5674,7 @@ struct Tier2 {
         }
         const std::string& region = c->args[0];
         const int pi = M.param_index(region);
-        const UnitModel::LocalBuf* lb = pi < 0 ? M.local_of("@wave", region) : nullptr;  // Phase 4.3: a local.buf
+        const UnitModel::LocalBuf* lb = pi < 0 ? M.local_or_slice_of("@wave", region) : nullptr;  // Phase 4.3 / v0.1.1: local.buf or region.slice
         if ((pi < 0 && !lb) || (pi >= 0 && !M.params[size_t(pi)].region)) {
             fail(R, "tier2.access_bounds", where, std::format("'{}' accesses '{}', which is not a region parameter", h, region));
             return;
@@ -5706,7 +5761,7 @@ struct Tier2 {
             fail(R, "tier2.access_bounds", where, std::format("{}: {}", op, msg));
             return false;
         };
-        if (pi < 0 && !M.local_of("@wave", region)) return bad(std::format("'{}' is not a region parameter", region));
+        if (pi < 0 && !M.local_or_slice_of("@wave", region)) return bad(std::format("'{}' is not a region parameter", region));
         if (op.starts_with("struct.")) {
             if (!sd || a.size() < 3) return bad(std::format("'{}' is not a region of a @type struct", region));
             const auto f = field_access(M.types, sd, a[2]);
@@ -5725,7 +5780,7 @@ struct Tier2 {
                 if (op == "enum.payload" && field_ranges_.empty()) return bad(std::format("{}::{} has no field '{}'", ed->name, v->name, a.size() >= 4 ? a[3] : std::string("?")));
             }
         }
-        const uint64_t es = pi < 0 ? M.local_of("@wave", region)->es : M.params[size_t(pi)].elem_bytes;
+        const uint64_t es = pi < 0 ? M.local_or_slice_of("@wave", region)->es : M.params[size_t(pi)].elem_bytes;
         for (const auto& [off, w] : field_ranges_) {
             if (w == 0 || off + w > es) return bad(std::format("field bytes [{}, {}) exceed the {}-byte element", off, off + w, es));
         }
@@ -5736,7 +5791,7 @@ struct Tier2 {
                            const std::string& op, const std::string& where) {
         auto c64 = [](uint64_t v) { return bv::BvSolver::constant(v, 64); };
         const int pi = M.param_index(region);
-        const UnitModel::LocalBuf* lb = pi < 0 ? M.local_of("@wave", region) : nullptr;
+        const UnitModel::LocalBuf* lb = pi < 0 ? M.local_or_slice_of("@wave", region) : nullptr;
         const uint64_t es = lb ? lb->es : M.params[size_t(pi)].elem_bytes;
         if (es == 0) return false;
         bool ok = prove_memo(s, local.assumptions, s.ule(len, c64(~uint64_t(0) / es)),
@@ -7800,7 +7855,12 @@ private:
             return false;
         }
         if (!a->known) {
-            if (!concrete_) {
+            const bool reg_const_pos =
+                a->base.k == GV::Ptr && a->base.region >= 0 &&
+                !M_.params[size_t(a->base.region)].size_expr.empty() &&
+                M_.params[size_t(a->base.region)].size_expr != "0" &&
+                std::ranges::all_of(M_.params[size_t(a->base.region)].size_expr, [](char c) { return c >= '0' && c <= '9'; });
+            if (!concrete_ && !reg_const_pos) {
                 violation(i, std::format("{} {} at a data-dependent offset on the zero-trip path", write ? "store to" : "load from", where_name(*a)));
                 return false;
             }
@@ -12936,6 +12996,10 @@ struct RegionBuf {
     bool mut = false;
     std::string elem;
     int local_id = -1;  // a local.buf: UnitModel::local_id
+    // v0.1.1: region.slice[_mut] view directly into regs_[slice_parent].bytes
+    int slice_parent = -1;
+    uint64_t slice_byte_off = 0;
+    uint64_t slice_byte_len = 0;
 };
 
 // Statements are text: each one is parsed at its first execution only. A cache may be shared by every interpreter run
@@ -13183,15 +13247,28 @@ private:
         return &regs_[size_t(v->region)];
     }
     bool rd_bytes(RegionBuf& r, uint64_t off, size_t n, uint64_t& out) {
-        if (off > r.bytes.size() || n > r.bytes.size() - off) return bad(std::format("IR access {}[byte {} .. +{}) outside {} bytes", r.name, off, n, r.bytes.size()));
+        const uint64_t lim = r.slice_parent >= 0 ? r.slice_byte_len : uint64_t(r.bytes.size());
+        if (off > lim || n > lim - off) return bad(std::format("IR access {}[byte {} .. +{}) outside {} bytes", r.name, off, n, lim));
+        const RegionBuf& root = r.slice_parent >= 0 ? regs_[size_t(r.slice_parent)] : r;
+        const uint64_t abs_off = (r.slice_parent >= 0 ? r.slice_byte_off : 0) + off;
+        if (abs_off > root.bytes.size() || n > root.bytes.size() - abs_off) {
+            return bad(std::format("IR slice access {}[byte {} .. +{}) outside parent {} bytes", r.name, abs_off, n, root.bytes.size()));
+        }
         out = 0;
-        std::memcpy(&out, r.bytes.data() + off, n);
+        std::memcpy(&out, root.bytes.data() + abs_off, n);
         return true;
     }
     bool wr_bytes(RegionBuf& r, uint64_t off, size_t n, uint64_t v) {
         if (!r.mut) return bad(std::format("IR store to read-only region {}", r.name));
-        if (off > r.bytes.size() || n > r.bytes.size() - off) return bad(std::format("IR store {}[byte {} .. +{}) outside {} bytes", r.name, off, n, r.bytes.size()));
-        std::memcpy(r.bytes.data() + off, &v, n);
+        const uint64_t lim = r.slice_parent >= 0 ? r.slice_byte_len : uint64_t(r.bytes.size());
+        if (off > lim || n > lim - off) return bad(std::format("IR store {}[byte {} .. +{}) outside {} bytes", r.name, off, n, lim));
+        RegionBuf& root = r.slice_parent >= 0 ? regs_[size_t(r.slice_parent)] : r;
+        if (!root.mut) return bad(std::format("IR store to read-only parent region {}", root.name));
+        const uint64_t abs_off = (r.slice_parent >= 0 ? r.slice_byte_off : 0) + off;
+        if (abs_off > root.bytes.size() || n > root.bytes.size() - abs_off) {
+            return bad(std::format("IR slice store {}[byte {} .. +{}) outside parent {} bytes", r.name, abs_off, n, root.bytes.size()));
+        }
+        std::memcpy(root.bytes.data() + abs_off, &v, n);
         return true;
     }
     static uint64_t mul_ck(uint64_t a, uint64_t b, bool& ovf) {
@@ -13439,6 +13516,11 @@ private:
             if (h.starts_with("call.direct(")) {  // a standalone (void) helper call: effects only
                 const auto& c = call_of(s);
                 if (!c || c->args.empty() || !call_fn(c->args, F)) return St::Error;
+                continue;
+            }
+            if (h.starts_with("call.table(")) {  // v0.1.1 standalone (void) static-allowlist dispatch
+                const auto& c = call_of(s);
+                if (!c || c->args.size() < 2 || !call_table_fn(c->args, F)) return St::Error;
                 continue;
             }
             if (h.starts_with("cap.")) {  // Phase 2.4 statement form: the u64 result is discarded
@@ -13871,6 +13953,24 @@ private:
         return r;
     }
 
+    // v0.1.1: call.table(%idx, [fn0, ...], args...)
+    std::optional<IVal> call_table_fn(const std::vector<std::string>& a, Frame& F) {
+        if (a.size() < 2) return bad("malformed call.table"), std::nullopt;
+        const auto idx_v = ival(F, a[0]);
+        if (!idx_v) return std::nullopt;
+        const std::string_view tbl = trim(a[1]);
+        if (tbl.size() < 2 || tbl.front() != '[' || tbl.back() != ']') return bad("malformed call.table target list"), std::nullopt;
+        const auto tnames = tcb_detail::split_args(tbl.substr(1, tbl.size() - 2), false);
+        if (tnames.empty() || *idx_v >= tnames.size()) {
+            return bad(std::format("call.table index {} out of range [0, {})", *idx_v, tnames.size())), std::nullopt;
+        }
+        std::vector<std::string> synth;
+        synth.reserve(a.size() - 1);
+        synth.push_back(tnames[size_t(*idx_v)]);
+        for (size_t k = 2; k < a.size(); ++k) synth.push_back(a[k]);
+        return call_fn(synth, F);
+    }
+
     // Phase 4.3: one zeroed buffer per local.buf statement (the call graph is acyclic: no two live frames of one @fn)
     std::map<std::string, size_t, std::less<>> local_slot_;
     bool def(const Def& d, Frame& F) {
@@ -13896,6 +13996,57 @@ private:
                 it = local_slot_.emplace(key, regs_.size() - 1).first;
             }
             regs_[it->second].bytes.assign(size_t(*es * lt->second), 0);
+            F.env[d.lhs] = IVal{IVal::Region, 0, {}, int(it->second)};
+            return true;
+        }
+        if ((d.op == "region.slice" || d.op == "region.slice_mut") && d.args.size() == 3) {
+            const bool is_mut = d.op == "region.slice_mut";
+            const auto pv = val(F, d.args[0]);
+            const auto off = ival(F, d.args[1]);
+            const auto len = tcb_detail::parse_uint(trim(d.args[2]));
+            if (!pv || pv->k != IVal::Region || pv->region < 0 || size_t(pv->region) >= regs_.size() || !off || !len) {
+                return bad(std::format("malformed {} '{}'", d.op, d.lhs));
+            }
+            const RegionBuf& parent = regs_[size_t(pv->region)];
+            if (is_mut && !parent.mut) return bad(std::format("region.slice_mut on read-only region {}", parent.name));
+            const uint64_t parent_lim = parent.slice_parent >= 0 ? parent.slice_byte_len : uint64_t(parent.bytes.size());
+            bool ovf = false;
+            const uint64_t boff = mul_ck(*off, parent.es, ovf);
+            const uint64_t blen = mul_ck(*len, parent.es, ovf);
+            if (ovf || boff > parent_lim || blen > parent_lim - boff) {
+                return bad(std::format("{} {}[{} .. +{}) outside parent {}", d.op, parent.name, *off, *len, parent_lim / std::max<uint32_t>(1, parent.es)));
+            }
+            const int root_idx = parent.slice_parent >= 0 ? parent.slice_parent : pv->region;
+            const uint64_t root_off = (parent.slice_parent >= 0 ? parent.slice_byte_off : 0) + boff;
+            const std::string_view body = F.fn ? std::string_view(F.fn->name) : std::string_view("@wave");
+            const std::string key = std::format("slice#{}#{}#{}", F.depth, body, d.lhs);
+            auto it = local_slot_.find(key);
+            if (it != local_slot_.end() && (it->second >= regs_.size() || regs_[it->second].name != d.lhs)) {
+                local_slot_.erase(it);
+                it = local_slot_.end();
+            }
+            if (it == local_slot_.end()) {
+                RegionBuf sr;
+                sr.name = d.lhs;
+                sr.es = parent.es;
+                sr.mut = is_mut;
+                sr.elem = parent.elem;
+                sr.local_id = parent.local_id;
+                sr.slice_parent = root_idx;
+                sr.slice_byte_off = root_off;
+                sr.slice_byte_len = blen;
+                regs_.push_back(std::move(sr));
+                it = local_slot_.emplace(key, regs_.size() - 1).first;
+            } else {
+                RegionBuf& sr = regs_[it->second];
+                sr.es = parent.es;
+                sr.mut = is_mut;
+                sr.elem = parent.elem;
+                sr.local_id = parent.local_id;
+                sr.slice_parent = root_idx;
+                sr.slice_byte_off = root_off;
+                sr.slice_byte_len = blen;
+            }
             F.env[d.lhs] = IVal{IVal::Region, 0, {}, int(it->second)};
             return true;
         }
@@ -14092,6 +14243,11 @@ private:
         }
         if (op == "call.direct" && !a.empty()) {
             auto r = call_fn(a, F);
+            if (!r) return false;
+            return put(*r);
+        }
+        if (op == "call.table" && a.size() >= 2) {
+            auto r = call_table_fn(a, F);
             if (!r) return false;
             return put(*r);
         }
@@ -14307,6 +14463,47 @@ private:
             if (op == "cast.i32_to_f64") return put(IVal{IVal::F64, dbits(double(int32_t(uint32_t(u)))), {}, -1});
             if (op == "cast.f64_to_i64_trunc") return puti(ref_cvtt_i64(bitsd(u)));
             if (op == "cast.f32_to_i32_trunc") return puti(ref_cvtt_i32(double(bitsf(u))));
+            if (op == "cast.bf16_to_f32") return put(IVal{IVal::Int, uint64_t(uint32_t(uint16_t(u)) << 16), {}, -1});
+            if (op == "cast.f32_to_bf16") {
+                const uint32_t f = uint32_t(u), ax = f & 0x7FFFFFFFu;
+                const uint16_t h = ax > 0x7F800000u ? uint16_t((f >> 16) | 0x0040u)
+                                                    : uint16_t((f + 0x00007FFFu + ((f >> 16) & 1u)) >> 16);
+                return puti(h);
+            }
+            if (op == "cast.f16_to_f32") {
+                const uint16_t h = uint16_t(u);
+                const uint32_t sign = uint32_t(h & 0x8000u) << 16;
+                const uint32_t exp = uint32_t(h >> 10) & 0x1Fu;
+                const uint32_t mant = uint32_t(h & 0x03FFu);
+                uint32_t r = 0;
+                if (exp == 0) {
+                    const float sub = float(mant) * std::bit_cast<float>(uint32_t(0x33800000u));
+                    r = std::bit_cast<uint32_t>(sub) | sign;
+                } else if (exp == 31) {
+                    r = sign | 0x7F800000u | (mant << 13) | (mant ? 0x00400000u : 0u);
+                } else {
+                    r = sign | ((exp + 112u) << 23) | (mant << 13);
+                }
+                return put(IVal{IVal::Int, uint64_t(r), {}, -1});
+            }
+            if (op == "cast.f32_to_f16") {
+                const uint32_t f = uint32_t(u);
+                const uint32_t sign = (f >> 16) & 0x8000u;
+                const uint32_t ax = f & 0x7FFFFFFFu;
+                uint32_t body = 0;
+                if (ax > 0x7F800000u) {
+                    body = 0x7E00u | ((ax >> 13) & 0x01FFu);
+                } else if (ax >= 0x47800000u) {
+                    body = 0x7C00u;
+                } else if (ax < 0x38800000u) {
+                    const float sf = std::bit_cast<float>(ax) + std::bit_cast<float>(uint32_t(0x3F000000u));
+                    body = std::bit_cast<uint32_t>(sf) - 0x3F000000u;
+                } else {
+                    const uint32_t t = ax - 0x38000000u;
+                    body = (t + 0x00000FFFu + ((t >> 13) & 1u)) >> 13;
+                }
+                return puti(uint16_t(sign | body));
+            }
         }
         if ((op == "iadd" || op == "isub") && a.size() == 2 && (T == "v<4,i64>" || T == "v<4,u64>")) {
             auto x = val(F, a[0]), y = val(F, a[1]);
@@ -16182,16 +16379,17 @@ inline size_t yield_arity(const std::vector<Stmt>& b) {
     return size_t(std::ranges::count_if(c->args, [](const std::string& a) { return !trim(a).empty(); }));
 }
 
-// An SSA definition, or a standalone `call.direct(fn, args...)` statement (a void helper call, typed "void").
+// An SSA definition, or a standalone `call.direct(fn, args...)` / `call.table(idx, [fns], args...)` statement (typed "void").
 inline std::optional<Def> call_or_def(std::string_view head) {
     if (auto d = parse_def(head)) return d;
-    if (!trim(head).starts_with("call.direct(")) return std::nullopt;
+    const std::string_view t = trim(head);
+    if (!t.starts_with("call.direct(") && !t.starts_with("call.table(")) return std::nullopt;
     auto c = parse_call(head);
-    if (!c || c->name != "call.direct") return std::nullopt;
+    if (!c || (c->name != "call.direct" && c->name != "call.table")) return std::nullopt;
     Def d;
     d.type = "void";
-    d.rhs = std::string(trim(head));
-    d.op = "call.direct";
+    d.rhs = std::string(t);
+    d.op = c->name;
     d.args = c->args;
     return d;
 }
@@ -16367,47 +16565,83 @@ inline void wf_body(const UnitModel& M, const std::vector<Param>& params, const 
                              std::format("'{}': {} needs (a, b, fallback) of one {} integer type", h, d->op, sg ? "signed" : "unsigned"));
                     }
                 }
-                if (d->op == "call.direct") {
-                    ++W.calls;
-                    const UnitModel::Fn* fn = d->args.empty() ? nullptr : M.find_fn(trim(d->args[0]));
-                    if (!fn) {
-                        fail(R, "tier1.p22_call", where, std::format("'{}': unknown @fn", h));
-                    } else if (fn->params.size() + 1 != d->args.size()) {
-                        fail(R, "tier1.p22_call", where, std::format("'{}': {} arguments for {} parameters", h, d->args.size() - 1, fn->params.size()));
-                    } else {
-                        if (d->type != fn->ret_type) {
-                            fail(R, "tier1.p22_call", where, std::format("'{}': result type {} != {} -> {}", h, d->type, fn->name, fn->ret_type));
+                if (d->op == "call.direct" || d->op == "call.table") {
+                    const bool is_tbl = d->op == "call.table";
+                    std::vector<std::string> targets;
+                    if (is_tbl) {
+                        if (d->args.size() < 2) {
+                            fail(R, "tier1.p22_call", where, std::format("'{}': malformed call.table", h));
+                        } else {
+                            const std::string_view tbl = trim(d->args[1]);
+                            if (tbl.size() >= 2 && tbl.front() == '[' && tbl.back() == ']') {
+                                targets = tcb_detail::split_args(tbl.substr(1, tbl.size() - 2), false);
+                            }
+                            if (targets.empty() || targets.size() > 64) {
+                                fail(R, "tier1.p22_call", where, std::format("'{}': call.table needs 1..64 @fn targets", h));
+                            }
+                            const std::string it = ty(d->args[0]);
+                            if (it != "u64" && !(it.empty() && parse_lit(d->args[0]).has_value())) {
+                                fail(R, "tier1.p22_call", where, std::format("'{}': call.table index {} must be u64", h, d->args[0]));
+                            }
                         }
-                        for (size_t k = 0; k < fn->params.size(); ++k) {
-                            const Param& fp = fn->params[k];
-                            const std::string a(trim(d->args[k + 1]));
-                            if (fp.region) {
-                                const Param* ap = nullptr;
-                                for (const Param& q : params) {
-                                    if (q.name == a) ap = &q;
+                    } else if (!d->args.empty()) {
+                        targets.emplace_back(trim(d->args[0]));
+                    }
+                    const size_t arg_base = is_tbl ? 2 : 1;
+                    for (const std::string& tname : targets) {
+                        ++W.calls;
+                        const UnitModel::Fn* fn = M.find_fn(tname);
+                        if (!fn) {
+                            fail(R, "tier1.p22_call", where, std::format("'{}': unknown @fn {}", h, tname));
+                        } else if (fn->params.size() + arg_base != d->args.size()) {
+                            fail(R, "tier1.p22_call", where, std::format("'{}': {} arguments for {} parameters", h, d->args.size() - arg_base, fn->params.size()));
+                        } else {
+                            if (d->type != fn->ret_type) {
+                                fail(R, "tier1.p22_call", where, std::format("'{}': result type {} != {} -> {}", h, d->type, fn->name, fn->ret_type));
+                            }
+                            for (size_t k = 0; k < fn->params.size(); ++k) {
+                                const Param& fp = fn->params[k];
+                                const std::string a(trim(d->args[k + arg_base]));
+                                if (fp.region) {
+                                    const Param* ap = nullptr;
+                                    for (const Param& q : params) {
+                                        if (q.name == a) ap = &q;
+                                    }
+                                    const auto lt = ap ? std::nullopt : parse_local_type(ty(a));  // Phase 4.3: a local.buf argument
+                                    // v0.1.1: a region.slice / region.slice_mut argument
+                                    std::optional<std::tuple<std::string, uint64_t, bool>> sl;
+                                    if (!ap && !lt) {
+                                        const std::string ta = ty(a);
+                                        const bool sm = ta.starts_with("region_mut<"), sr = ta.starts_with("region<");
+                                        if ((sm || sr) && ta.ends_with(">")) {
+                                            const size_t op = ta.find('<'), cm = ta.rfind(',');
+                                            if (op != std::string::npos && cm != std::string::npos) {
+                                                const auto n = tcb_detail::parse_uint(trim(std::string_view(ta).substr(cm + 1, ta.size() - cm - 2)));
+                                                if (n) sl = {std::string(trim(std::string_view(ta).substr(op + 1, cm - op - 1))), *n, sm};
+                                            }
+                                        }
+                                    }
+                                    const ConstTable* table = ap || lt || sl || !M.pool ? nullptr : M.pool->find(a);  // Phase 4.7B: region<u8, size>
+                                    if (table && fp.mut) {
+                                        fail(R, "tier1.p22_call", where, std::format("'{}': the @const table {} is immutable, parameter {} is region_mut", h, a, fp.name));
+                                    } else if (table ? fp.elem != "u8" : lt ? lt->first != fp.elem : sl ? (std::get<0>(*sl) != fp.elem || (fp.mut && !std::get<2>(*sl))) : (!ap || !ap->region || ap->elem != fp.elem || (fp.mut && !ap->mut))) {
+                                        fail(R, "tier1.p22_call", where, std::format("'{}': argument {} is not a region<{}>", h, a, fp.elem));
+                                    }
+                                    // Phase 4.7B: a literal extent of the parameter is at most the argument's (a table's: its size)
+                                    const auto need = tcb_detail::parse_uint(fp.size_expr);
+                                    const auto have = table ? std::optional<uint64_t>(table->size) : lt ? std::optional<uint64_t>(lt->second)
+                                                      : sl ? std::optional<uint64_t>(std::get<1>(*sl))
+                                                      : ap ? tcb_detail::parse_uint(ap->size_expr) : std::nullopt;
+                                    if (need && have && *need > *have) {
+                                        fail(R, "tier1.p22_call", where, std::format("'{}': argument {} is shorter than parameter {}: region<{}, {}>", h, a, fp.name,
+                                                                                     fp.elem, fp.size_expr));
+                                    }
+                                } else if (ty(a) != fp.type &&
+                                           !(ty(a).empty() && parse_lit(a) && (fp.type == "u64" || fp.type == "u32" || fp.type == "i64" ||
+                                                                               fp.type == "i32"))) {
+                                    fail(R, "tier1.p22_call", where,
+                                         std::format("'{}': argument {} : {} != parameter {} : {}", h, a, ty(a), fp.name, fp.type));
                                 }
-                                const auto lt = ap ? std::nullopt : parse_local_type(ty(a));  // Phase 4.3: a local.buf argument
-                                const ConstTable* table = ap || lt || !M.pool ? nullptr : M.pool->find(a);  // Phase 4.7B: region<u8, size>
-                                if (table && fp.mut) {
-                                    fail(R, "tier1.p22_call", where, std::format("'{}': the @const table {} is immutable, parameter {} is region_mut", h, a, fp.name));
-                                } else if (table ? fp.elem != "u8" : lt ? lt->first != fp.elem : (!ap || !ap->region || ap->elem != fp.elem || (fp.mut && !ap->mut))) {
-                                    fail(R, "tier1.p22_call", where, std::format("'{}': argument {} is not a region<{}>", h, a, fp.elem));
-                                }
-                                // Phase 4.7B: a literal extent of the parameter is at most the argument's (a table's: its size)
-                                const auto need = tcb_detail::parse_uint(fp.size_expr);
-                                const auto have = table ? std::optional<uint64_t>(table->size) : lt ? std::optional<uint64_t>(lt->second)
-                                                  : ap ? tcb_detail::parse_uint(ap->size_expr) : std::nullopt;
-                                if (need && have && *need > *have) {
-                                    fail(R, "tier1.p22_call", where, std::format("'{}': argument {} is shorter than parameter {}: region<{}, {}>", h, a, fp.name,
-                                                                                 fp.elem, fp.size_expr));
-                                }
-                            } else if (ty(a) != fp.type &&
-                                       !(ty(a).empty() && parse_lit(a) && (fp.type == "u64" || fp.type == "u32" || fp.type == "i64" ||
-                                                                           fp.type == "i32"))) {
-                                // Phase 4.3: an integer literal argument (needed to bind a callee region length to a constant
-                                // region extent, e.g. call.direct(f, A, N, C, 4) for C:region<u8,4>) is typed by the parameter
-                                fail(R, "tier1.p22_call", where,
-                                     std::format("'{}': argument {} : {} != parameter {} : {}", h, a, ty(a), fp.name, fp.type));
                             }
                         }
                     }
@@ -16423,7 +16657,16 @@ inline void wf_body(const UnitModel& M, const std::vector<Param>& params, const 
 // wave.switch falls through its dispatch chain and so precedes the wave.case arms.
 inline void collect_callees(const std::vector<Stmt>& body, std::vector<std::string>& out) {
     for (const Stmt& s : body) {
-        if (auto d = call_or_def(s.head); d && d->op == "call.direct" && !d->args.empty()) out.emplace_back(trim(d->args[0]));
+        if (auto d = call_or_def(s.head)) {
+            if (d->op == "call.direct" && !d->args.empty()) {
+                out.emplace_back(trim(d->args[0]));
+            } else if (d->op == "call.table" && d->args.size() >= 2) {
+                const std::string_view tbl = trim(d->args[1]);
+                if (tbl.size() >= 2 && tbl.front() == '[' && tbl.back() == ']') {
+                    for (const std::string& tn : tcb_detail::split_args(tbl.substr(1, tbl.size() - 2), false)) out.push_back(tn);
+                }
+            }
+        }
         if (!s.head.starts_with("wave.switch (")) {
             collect_callees(s.body, out);
             continue;
@@ -16613,8 +16856,34 @@ inline void tier1_constants(const UnitModel& M, std::span<const XInst> X0, TierR
     scan_dir(M.wave);
     for (const UnitModel::Fn& f : M.fns) scan_dir(f.dir);
     bool mask32 = false;  // mask.lt_u32 saturates its bound at INT32_MAX before the signed lane compare
-    walk(M.wave->body, [&](const Stmt& st, size_t) { mask32 |= st.head.find("= mask.lt_u32(") != std::string::npos; });
+    bool uses_f16_to_f32 = false, uses_f32_to_bf16 = false, uses_f32_to_f16 = false;
+    auto scan_v011_consts = [&](const std::vector<Stmt>& body) {
+        walk(body, [&](const Stmt& st, size_t) {
+            mask32 |= st.head.find("= mask.lt_u32(") != std::string::npos;
+            uses_f16_to_f32 |= st.head.find("= cast.f16_to_f32(") != std::string::npos;
+            uses_f32_to_bf16 |= st.head.find("= cast.f32_to_bf16(") != std::string::npos;
+            uses_f32_to_f16 |= st.head.find("= cast.f32_to_f16(") != std::string::npos;
+            if (const size_t at = st.head.find("call.table("); at != std::string::npos) {
+                if (auto c = parse_call(std::string_view(st.head).substr(at)); c && c->args.size() >= 2) {
+                    const std::string_view tbl = trim(c->args[1]);
+                    if (tbl.size() >= 2 && tbl.front() == '[' && tbl.back() == ']') {
+                        const auto tnames = tcb_detail::split_args(tbl.substr(1, tbl.size() - 2), false);
+                        for (uint64_t k = 0; k + 1 < tnames.size(); ++k) add(k);
+                    }
+                }
+            }
+        });
+    };
+    scan_v011_consts(M.wave->body);
+    for (const UnitModel::Fn& f : M.fns) scan_v011_consts(f.dir->body);
     if (mask32) add(uint64_t(INT32_MAX));
+    if (uses_f16_to_f32) add(31);
+    if (uses_f32_to_bf16) add(uint64_t(0x7F800000u));
+    if (uses_f32_to_f16) {
+        add(uint64_t(0x38800000u));
+        add(uint64_t(0x47800000u));
+        add(uint64_t(0x7F800000u));
+    }
     std::string foreign;
     size_t checked = 0;
     for (const SpanView& sv : span_views(M, X0)) {
@@ -17098,6 +17367,103 @@ public:
     void run() {
         if (modular_applies()) {
             Modular shared;
+            // v0.1.1: pre-verify reachable @fn helpers bottom-up in parallel topological levels so large
+            // multi-function units (50-300+ @fns) scale across cores while keeping identical proof semantics.
+            if (M_.fns.size() >= 8) {
+                std::unordered_map<std::string, size_t> fn_idx;
+                for (size_t i = 0; i < M_.fns.size(); ++i) fn_idx.emplace(M_.fns[i].name, i);
+                auto scan_callees = [&](const std::vector<Stmt>& body, auto& self, std::set<size_t>& out) -> void {
+                    for (const Stmt& st : body) {
+                        const std::string_view h = st.head;
+                        if (const size_t at = h.find("call.direct("); at != std::string_view::npos) {
+                            size_t p = at + 12;
+                            while (p < h.size() && h[p] == ' ') ++p;
+                            size_t e = p;
+                            while (e < h.size() && h[e] != ',' && h[e] != ')' && h[e] != ' ') ++e;
+                            if (auto it = fn_idx.find(std::string(h.substr(p, e - p))); it != fn_idx.end()) out.insert(it->second);
+                        } else if (const size_t at2 = h.find("call.table("); at2 != std::string_view::npos) {
+                            const size_t lb = h.find('[', at2), rb = lb == std::string_view::npos ? lb : h.find(']', lb);
+                            if (lb != std::string_view::npos && rb != std::string_view::npos) {
+                                size_t p = lb + 1;
+                                while (p < rb) {
+                                    while (p < rb && (h[p] == ' ' || h[p] == ',')) ++p;
+                                    size_t e = p;
+                                    while (e < rb && h[e] != ',' && h[e] != ' ') ++e;
+                                    if (e > p) {
+                                        if (auto it = fn_idx.find(std::string(h.substr(p, e - p))); it != fn_idx.end()) out.insert(it->second);
+                                    }
+                                    p = e;
+                                }
+                            }
+                        }
+                        self(st.body, self, out);
+                    }
+                };
+                std::vector<std::set<size_t>> deps(M_.fns.size());
+                for (size_t i = 0; i < M_.fns.size(); ++i) scan_callees(M_.fns[i].dir->body, scan_callees, deps[i]);
+                std::set<size_t> reach_set;
+                scan_callees(M_.wave->body, scan_callees, reach_set);
+                std::vector<size_t> q(reach_set.begin(), reach_set.end());
+                for (size_t qi = 0; qi < q.size(); ++qi) {
+                    for (size_t d : deps[q[qi]]) {
+                        if (reach_set.insert(d).second) q.push_back(d);
+                    }
+                }
+                std::vector<uint8_t> done(M_.fns.size(), 0);
+                const size_t hw = std::min<size_t>(8, std::max<size_t>(1, size_t(std::thread::hardware_concurrency())));
+                while (true) {
+                    std::vector<size_t> level;
+                    for (size_t i : reach_set) {
+                        if (done[i]) continue;
+                        bool ready = true;
+                        for (size_t d : deps[i]) {
+                            if (!done[d]) {
+                                ready = false;
+                                break;
+                            }
+                        }
+                        if (ready) level.push_back(i);
+                    }
+                    if (level.empty()) break;
+                    std::vector<FnResult> res(level.size());
+                    const size_t nthreads = std::min(hw, level.size());
+                    if (nthreads <= 1) {
+                        for (size_t li = 0; li < level.size(); ++li) {
+                            TierReport silent;
+                            SymWalk W(M_, silent);
+                            W.shared_ = &shared;
+                            W.walk_fn(M_.fns[level[li]]);
+                            res[li].ok = !W.failed;
+                            res[li].counts = W;
+                            res[li].log = std::move(W.log);
+                        }
+                    } else {
+                        std::atomic<size_t> next{0};
+                        std::vector<std::thread> pool;
+                        pool.reserve(nthreads);
+                        for (size_t ti = 0; ti < nthreads; ++ti) {
+                            pool.emplace_back([&] {
+                                while (true) {
+                                    const size_t li = next.fetch_add(1, std::memory_order_relaxed);
+                                    if (li >= level.size()) break;
+                                    TierReport silent;
+                                    SymWalk W(M_, silent);
+                                    W.shared_ = &shared;  // read-only: all callees are in strictly earlier levels
+                                    W.walk_fn(M_.fns[level[li]]);
+                                    res[li].ok = !W.failed;
+                                    res[li].counts = W;
+                                    res[li].log = std::move(W.log);
+                                }
+                            });
+                        }
+                        for (std::thread& th : pool) th.join();
+                    }
+                    for (size_t li = 0; li < level.size(); ++li) {
+                        shared.fns.emplace(&M_.fns[level[li]], std::move(res[li]));
+                        done[level[li]] = 1;
+                    }
+                }
+            }
             TierReport silent;
             SymWalk W(M_, silent);
             W.shared_ = &shared;
@@ -18288,6 +18654,31 @@ private:
             put(v);
             return;
         }
+        if ((op == "region.slice" || op == "region.slice_mut") && a.size() == 3) {
+            // v0.1.1: prove [off, off + Len) fits inside Parent without u64 wrap (UNSAT of negation under path condition)
+            const bool is_mut = op == "region.slice_mut";
+            SymRegion* pr = region(F, a[0]);
+            const auto off = B(1);
+            const auto len = parse_lit(a[2]);
+            ++accesses;
+            if (!pr || !off || !len || *len == 0) {
+                if (emit_) reject("tier2.p22_bounds", head, "region.slice over untracked region / offset / length");
+                put(SymV{});
+                return;
+            }
+            if (is_mut && !pr->mut && emit_) {
+                reject("tier2.p22_bounds", head, std::format("region.slice_mut from read-only region {}", pr->name));
+            }
+            const bv::ALit in = S.g.and_(S.ule(*off, pr->size), S.uge(S.sub(pr->size, *off), c64(*len)));
+            oblige(in, std::format("'{}': {} + {} <= |{}| (no wrap)", head, a[1], *len, pr->name));
+            SymRegion sr{d.lhs, c64(*len), pr->es, is_mut, pr->elem, {}, {}};
+            regs_.push_back(std::move(sr));
+            SymV v;
+            v.k = SymV::Reg;
+            v.region = int(regs_.size() - 1);
+            put(v);
+            return;
+        }
         if (op == "const.bool" && a.size() == 1 && (trim(a[0]) == "true" || trim(a[0]) == "false")) {
             putb(c64(trim(a[0]) == "true" ? 1 : 0));
             return;
@@ -18494,6 +18885,42 @@ private:
             put(r.k == SymV::Bv ? bvs(canon(r.b, T)) : typed_fresh(d.lhs, T));
             return;
         }
+        if (op == "call.table" && a.size() >= 2) {
+            // v0.1.1: prove %idx < K bit-precisely AND verify every target @fn in [fn0, ...]
+            const auto idx_v = B(0);
+            const std::string_view tbl = trim(a[1]);
+            std::vector<std::string> targets;
+            if (tbl.size() >= 2 && tbl.front() == '[' && tbl.back() == ']') {
+                targets = tcb_detail::split_args(tbl.substr(1, tbl.size() - 2), false);
+            }
+            if (!idx_v || targets.empty() || targets.size() > 64) {
+                if (emit_) reject("tier2.p22_bounds", head, "call.table: untracked index or empty target list");
+                return put(typed_fresh(d.lhs, T));
+            }
+            oblige(S.ult(*idx_v, c64(targets.size())), std::format("'{}': call.table index {} < {}", head, a[0], targets.size()));
+            for (const std::string& tname : targets) {
+                const UnitModel::Fn* fn = M_.find_fn(tname);
+                if (!fn || fn->params.size() + 2 != a.size() || F.depth >= 16) continue;
+                ++calls;
+                Frame G;
+                G.depth = F.depth + 1;
+                G.fn = fn;
+                G.types = value_types(fn->params, fn->dir->body);
+                for (size_t k = 0; k < fn->params.size(); ++k) G.env[fn->params[k].name] = val(F, a[k + 2]);
+                const auto saved_ret = ret_;
+                const auto saved_y = yield_;
+                if (shared_ && (!emit_ || (modular_proof(*fn).ok && regions_suffice(*fn, G)))) {
+                    modular += emit_;
+                    continue;
+                }
+                ret_.reset();
+                block(fn->dir->body, G, true);
+                ret_ = saved_ret;
+                yield_ = saved_y;
+            }
+            put(typed_fresh(d.lhs, T));
+            return;
+        }
         if (op == "udiv.checked" && a.size() == 3 && T == "u64" && !strides_.empty()) {  // q = x / k <= x >> floor(log2 k)
             auto x = B(0);
             const auto k = parse_lit(a[1]);
@@ -18588,21 +19015,29 @@ inline size_t access_width(const XInst& x) {
 
 inline void tier2_machine(const UnitModel& M, std::span<const XInst> X0, TierReport& R) {
     const auto spans = span_views(M, X0);
-    size_t proven = 0, guards = 0, slots = 0, callsites = 0;
     auto c64 = [](uint64_t v) { return bv::BvSolver::constant(v, 64); };
-    for (const SpanView& sv : spans) {
-    bv::BvSolver S;  // one per span: no obligation relates two spans
-    auto prove = [&](bv::ALit claim, const std::vector<bv::ALit>& assume, const std::string& code, const std::string& where, const std::string& what) {
-        S.clear_assumptions();
-        for (bv::ALit a : assume) S.assume(a);
-        const auto pr = S.prove(claim, what, 2'000'000);
-        if (pr.proven) {
-            ++proven;
-            return true;
-        }
-        fail(R, code, where, what + (pr.refuted ? ": counterexample" + bv::format_counterexample(pr) : ": not proven"));
-        return false;
+    struct SpanRes {
+        size_t proven = 0, guards = 0, slots = 0, callsites = 0;
+        TierReport local_R;
     };
+    auto verify_span = [&](const SpanView& sv, SpanRes& out) {
+        size_t& proven = out.proven;
+        size_t& guards = out.guards;
+        size_t& slots = out.slots;
+        size_t& callsites = out.callsites;
+        TierReport& SR = out.local_R;
+        bv::BvSolver S;  // one per span: no obligation relates two spans
+        auto prove = [&](bv::ALit claim, const std::vector<bv::ALit>& assume, const std::string& code, const std::string& where, const std::string& what) {
+            S.clear_assumptions();
+            for (bv::ALit a : assume) S.assume(a);
+            const auto pr = S.prove(claim, what, 2'000'000);
+            if (pr.proven) {
+                ++proven;
+                return true;
+            }
+            fail(SR, code, where, what + (pr.refuted ? ": counterexample" + bv::format_counterexample(pr) : ": not proven"));
+            return false;
+        };
         const auto& X = sv.X;
         std::set<int64_t> targets;
         for (const XInst& x : X) {
@@ -18618,7 +19053,7 @@ inline void tier2_machine(const UnitModel& M, std::span<const XInst> X0, TierRep
             // every flag / register fact of a 32-bit instruction is taken over its low 32 bits.
             const int w = dv.opsize;
             if (dv.mem || (w != 64 && w != 32) || dv.rm == 0 || dv.rm == 2) {
-                fail(R, "tier2.p22_div_guard", where, "divisor must be a 64- or 32-bit register other than rax / rdx");
+                fail(SR, "tier2.p22_div_guard", where, "divisor must be a 64- or 32-bit register other than rax / rdx");
                 continue;
             }
             const uint64_t wmask = w == 64 ? ~uint64_t(0) : 0xFFFFFFFFull;
@@ -18631,7 +19066,7 @@ inline void tier2_machine(const UnitModel& M, std::span<const XInst> X0, TierRep
             }
             const XInst& t0 = X[st];
             if (!(is_test(t0) && !t0.mem && t0.op == 0x85 && t0.reg == dv.rm && t0.rm == dv.rm && t0.opsize == w)) {
-                fail(R, "tier2.p22_div_guard", where, "no `test d, d` zero guard dominating the division");
+                fail(SR, "tier2.p22_div_guard", where, "no `test d, d` zero guard dominating the division");
                 continue;
             }
             bool single_entry = true;
@@ -18642,7 +19077,7 @@ inline void tier2_machine(const UnitModel& M, std::span<const XInst> X0, TierRep
                 }
             }
             if (!single_entry) {
-                fail(R, "tier2.p22_div_guard", where, "the guard window is entered from outside its zero test");
+                fail(SR, "tier2.p22_div_guard", where, "the guard window is entered from outside its zero test");
                 continue;
             }
             // forward symbolic execution of the window
@@ -18728,7 +19163,7 @@ inline void tier2_machine(const UnitModel& M, std::span<const XInst> X0, TierRep
                 reach_bad = S.g.or_(reach_bad, S.g.and_(p.pc, bad));
             }
             if (unsupported) {
-                fail(R, "tier2.p22_div_guard", where, "the guard window contains an instruction outside the guard-idiom model");
+                fail(SR, "tier2.p22_div_guard", where, "the guard window contains an instruction outside the guard-idiom model");
                 continue;
             }
             if (prove(bv::a_not(reach_bad), {}, "tier2.p22_div_guard", where,
@@ -18742,19 +19177,19 @@ inline void tier2_machine(const UnitModel& M, std::span<const XInst> X0, TierRep
         // ---- (b) frame: spill-slot confinement / alignment and call-site alignment ----
         const FrameShape fs = frame_shape(X);
         const bool entry = sv.offset == 0;
-        if (!fs.error.empty()) fail(R, "tier2.p22_frame", sv.name, fs.error);
+        if (!fs.error.empty()) fail(SR, "tier2.p22_frame", sv.name, fs.error);
         const uint32_t P = uint32_t(std::popcount(fs.pushed));
         const uint32_t XS = uint32_t(fs.xmm_saves.size());
         if (entry && M.cert_spill && (fs.pushed != M.cert_gprs || fs.frame != M.cert_frame || XS != uint32_t(std::popcount(M.cert_xmms)))) {
-            fail(R, "tier2.p22_frame", sv.name,
+            fail(SR, "tier2.p22_frame", sv.name,
                  std::format("prologue (gprs 0x{:x}, frame {}, {} xmm) != certificate (gprs 0x{:x}, frame {}, {} xmm)", fs.pushed, fs.frame, XS, M.cert_gprs,
                              M.cert_frame, std::popcount(M.cert_xmms)));
         }
         if ((8 + 8 * P + fs.frame) % 16 != 0 && (fs.frame || std::ranges::any_of(X, [](const XInst& x) { return x.call; }))) {
-            fail(R, "tier2.p22_frame", sv.name, std::format("(8 + 8*{} + {}) % 16 != 0", P, fs.frame));
+            fail(SR, "tier2.p22_frame", sv.name, std::format("(8 + 8*{} + {}) % 16 != 0", P, fs.frame));
         }
         for (const auto& [r, d] : fs.xmm_saves) {
-            if (d < 0 || d % 16 != 0 || d + 16 > int64_t(16 * XS)) fail(R, "tier2.p22_frame", sv.name, std::format("xmm{} saved at [rsp+{}] outside [0, {})", r, d, 16 * XS));
+            if (d < 0 || d % 16 != 0 || d + 16 > int64_t(16 * XS)) fail(SR, "tier2.p22_frame", sv.name, std::format("xmm{} saved at [rsp+{}] outside [0, {})", r, d, 16 * XS));
         }
         // rsp is written only by the prologue and the epilogue (pops / add rsp, F immediately before ret)
         for (size_t i = fs.prologue_end; i < X.size(); ++i) {
@@ -18763,15 +19198,12 @@ inline void tier2_machine(const UnitModel& M, std::span<const XInst> X0, TierRep
             size_t j = i;
             while (j < X.size() && (is_pop(X[j]) || is_rsp_imm(X[j], 0))) ++j;
             epi = j < X.size() && X[j].flow == Flow::Ret;
-            if (!epi) fail(R, "tier2.p22_frame", at(X[i]), "rsp written outside the prologue / epilogue");
+            if (!epi) fail(SR, "tier2.p22_frame", at(X[i]), "rsp written outside the prologue / epilogue");
         }
         const bv::BV rsp0 = S.var(std::format("rsp0@{}", sv.name), 64);
         const bv::ALit abi_align = S.eq(S.and_(rsp0, c64(15)), c64(8));  // just after a call: rsp == 8 (mod 16)
         const bv::BV fbase = S.sub(rsp0, c64(8ull * P + fs.frame));
         uint64_t scratch_hi = 0;
-        // rsp is constant between the prologue and the epilogue (checked above), so the claims below depend on the frame base
-        // and on the operand alone: the alignment of the base is proven once per span, a slot claim once per distinct
-        // (displacement, width, aligned form, xmm save slot). A failing claim is reported at every site.
         std::optional<bool> base_aligned;
         std::set<std::tuple<int64_t, size_t, bool, bool>> confined;
         for (size_t i = 0; i < X.size(); ++i) {
@@ -18789,7 +19221,7 @@ inline void tier2_machine(const UnitModel& M, std::span<const XInst> X0, TierRep
             }
             if (!x.mem || x.m.base != 4 || is_push(x) || is_pop(x)) continue;
             if (x.m.index >= 0) {
-                fail(R, "tier2.p22_frame", at(x), "indexed stack access");
+                fail(SR, "tier2.p22_frame", at(x), "indexed stack access");
                 continue;
             }
             const size_t w = access_width(x);
@@ -18824,9 +19256,39 @@ inline void tier2_machine(const UnitModel& M, std::span<const XInst> X0, TierRep
             for (const UnitModel::LocalBuf& l : it->second) wave_locals += (uint64_t(l.es) * l.n + 31) / 32 * 32;
         }
         if (entry && M.spill_auto && scratch_hi > 16ull * XS && scratch_hi - 16ull * XS > M.spill_max_scratch + wave_locals) {
-            fail(R, "tier2.p22_spill_slot", sv.name, std::format("{} scratch bytes exceed abi.spill_frame(auto, max_scratch={}){}", scratch_hi - 16ull * XS,
+            fail(SR, "tier2.p22_spill_slot", sv.name, std::format("{} scratch bytes exceed abi.spill_frame(auto, max_scratch={}){}", scratch_hi - 16ull * XS,
                                                                  M.spill_max_scratch, wave_locals ? std::format(" + {} local.buf bytes", wave_locals) : std::string()));
         }
+    };
+    std::vector<SpanRes> results(spans.size());
+    const size_t hw = std::min<size_t>(8, std::max<size_t>(1, size_t(std::thread::hardware_concurrency())));
+    if (spans.size() >= 8 && hw > 1) {
+        std::atomic<size_t> next{0};
+        const size_t nthreads = std::min(hw, spans.size());
+        std::vector<std::thread> pool;
+        pool.reserve(nthreads);
+        for (size_t ti = 0; ti < nthreads; ++ti) {
+            pool.emplace_back([&] {
+                while (true) {
+                    const size_t si = next.fetch_add(1, std::memory_order_relaxed);
+                    if (si >= spans.size()) break;
+                    verify_span(spans[si], results[si]);
+                }
+            });
+        }
+        for (std::thread& th : pool) th.join();
+    } else {
+        for (size_t si = 0; si < spans.size(); ++si) verify_span(spans[si], results[si]);
+    }
+    size_t proven = 0, guards = 0, slots = 0, callsites = 0;
+    for (const SpanRes& sr : results) {
+        proven += sr.proven;
+        guards += sr.guards;
+        slots += sr.slots;
+        callsites += sr.callsites;
+        if (!sr.local_R.pass) R.pass = false;
+        R.obligations += sr.local_R.obligations;
+        for (const auto& d : sr.local_R.diagnostics) R.diagnostics.push_back(d);
     }
     R.proofs.push_back(std::format("Phase 2.2 machine SAT: {} div / idiv guard windows #DE-free on every path, {} rsp-relative accesses confined "
                                    "(saved xmm slots in [0, 16X), spills in [16X, frame), aligned forms aligned under rsp0 == 8 mod 16), {} call "

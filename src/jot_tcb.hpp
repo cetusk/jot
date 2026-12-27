@@ -267,7 +267,7 @@ inline constexpr uint32_t kCallGraphMaxStackLocal = 16384;
 inline constexpr uint64_t kWhileMaxSteps = uint64_t(1) << 40;  // wave.while proof.terminates(max_steps = <const>)
 // Limits of functions: the __jot_cap_gate span of a buffer is none and comes on top.
 inline constexpr size_t kMaxFunctionSpans = 1024;        // functions per verified code buffer, default of X64Policy
-inline constexpr size_t kMaxUnitFunctionSpans = 2048;    // the same for a compiled unit (x64_policy; Phase 4.0)
+inline constexpr size_t kMaxUnitFunctionSpans = 4096;    // the same for a compiled unit (x64_policy; v0.1.1: raised from 2048)
 
 // Alignment pad of a canonical frame with P pushes and `scratch` (a multiple of 8) scratch bytes: the
 // 0 or 8 bytes that make (8 + 8*P + 16*X + scratch + pad) % 16 == 0.
@@ -1727,6 +1727,13 @@ inline bool check_elem_index(const UnitIR& ir, const TypeRegistry& types, Diag&&
                     const std::string e = elem_of_type(lhs.substr(colon + 1));
                     if (!e.empty()) regs[std::string(trim(lhs.substr(0, colon)))] = e;
                 }
+            } else if (const size_t rs = h.find(" = region.slice"); rs != std::string_view::npos && starts_with(h, "%")) {
+                const std::string_view lhs = h.substr(0, rs);
+                const size_t colon = lhs.find(':');
+                if (colon != std::string_view::npos) {
+                    const std::string e = elem_of_type(lhs.substr(colon + 1));
+                    if (!e.empty()) regs[std::string(trim(lhs.substr(0, colon)))] = e;
+                }
             }
             const size_t eq = h.find(" = ");
             const bool store = starts_with(h, "struct.store_elem(");
@@ -1846,6 +1853,13 @@ inline bool check_scalar_guards(const UnitIR& ir, Diag&& diag) {
             const std::string_view h = s.head;
             if (const size_t lb = h.find(" = local.buf<"); lb != std::string_view::npos && starts_with(h, "%")) {
                 const std::string_view lhs = h.substr(0, lb);
+                const size_t colon = lhs.find(':');
+                if (colon != std::string_view::npos) {
+                    const std::string e = extent_of(lhs.substr(colon + 1));
+                    if (!e.empty()) extent[std::string(trim(lhs.substr(0, colon)))] = e;
+                }
+            } else if (const size_t rs = h.find(" = region.slice"); rs != std::string_view::npos && starts_with(h, "%")) {
+                const std::string_view lhs = h.substr(0, rs);
                 const size_t colon = lhs.find(':');
                 if (colon != std::string_view::npos) {
                     const std::string e = extent_of(lhs.substr(colon + 1));
@@ -2822,6 +2836,36 @@ inline IrCheckResult verify_ir(const UnitIR& ir) {
                     if (ty.starts_with("local_mut<") && ty.ends_with(">") && comma != std::string::npos) {
                         regions[std::string(trim(lhs.substr(0, colon)))] = RegionArg{ty.substr(10, comma - 10), ty.substr(comma + 1, ty.size() - comma - 2), true};
                     }
+                } else if (const size_t rs = st.head.find(" = region.slice"); rs != std::string::npos) {
+                    const std::string_view lhs = std::string_view(st.head).substr(0, rs);
+                    const std::string_view rhs = std::string_view(st.head).substr(rs + 3);
+                    const size_t colon = lhs.find(':');
+                    const std::string ty = colon == std::string_view::npos ? std::string() : squash(lhs.substr(colon + 1));
+                    const bool want_mut = starts_with(rhs, "region.slice_mut(");
+                    const bool want_ro = starts_with(rhs, "region.slice(");
+                    const auto sc = (want_mut || want_ro) ? parse_call(rhs, false) : std::nullopt;
+                    const size_t lt_open = ty.find('<'), comma = ty.rfind(',');
+                    if (!sc || sc->args.size() != 3 || lt_open == std::string::npos || comma == std::string::npos || !ty.ends_with(">") ||
+                        (want_mut && !ty.starts_with("region_mut<")) || (want_ro && !ty.starts_with("region<"))) {
+                        add("ir.region_slice", where, std::format("'{}': expected %s:region[_mut]<T, Len> = region.slice[_mut](Parent, %off, Len)", st.head));
+                    } else {
+                        const std::string elem = ty.substr(lt_open + 1, comma - lt_open - 1);
+                        const std::string len_s = ty.substr(comma + 1, ty.size() - comma - 2);
+                        const auto len_v = parse_uint(len_s);
+                        const auto arg_len = parse_uint(trim(sc->args[2]));
+                        const auto pit = regions.find(std::string(trim(sc->args[0])));
+                        if (!len_v || !arg_len || *len_v == 0 || *len_v != *arg_len || *len_v > (uint64_t(1) << 32)) {
+                            add("ir.region_slice", where, std::format("'{}': slice length must be a matching literal in [1, 2^32]", st.head));
+                        } else if (pit == regions.end()) {
+                            add("ir.region_slice", where, std::format("'{}': '{}' is not a region of this function", st.head, trim(sc->args[0])));
+                        } else if (want_mut && !pit->second.mut) {
+                            add("ir.slice_mutable", where, std::format("'{}': cannot create region_mut slice from read-only region '{}'", st.head, trim(sc->args[0])));
+                        } else if (squash(pit->second.elem) != squash(elem)) {
+                            add("ir.region_slice", where, std::format("'{}': element type {} != parent region element {}", st.head, elem, pit->second.elem));
+                        } else {
+                            regions[std::string(trim(lhs.substr(0, colon)))] = RegionArg{elem, len_s, want_mut};
+                        }
+                    }
                 }
                 const size_t at = st.head.find("call.direct(");
                 if (at != std::string::npos) {
@@ -2834,6 +2878,63 @@ inline IrCheckResult verify_ir(const UnitIR& ir) {
                         } else if (it != res.contract.fns.end()) {
                             check_region_args(*c, *it, regions, where + ": " + st.head);
                         }
+                    }
+                }
+                const size_t att = st.head.find("call.table(");
+                if (att != std::string::npos) {
+                    if (auto c = parse_call(std::string_view(st.head).substr(att)); c && c->args.size() >= 2) {
+                        const std::string_view tbl = trim(c->args[1]);
+                        if (tbl.size() < 2 || tbl.front() != '[' || tbl.back() != ']') {
+                            add("ir.call_table", where, std::format("'{}': expected call.table(%idx, [fn0, ...], args...)", st.head));
+                        } else {
+                            const auto tnames = split_args(tbl.substr(1, tbl.size() - 2), false);
+                            if (tnames.empty() || tnames.size() > 64) {
+                                add("ir.call_table", where, std::format("'{}': call.table target list must have 1..64 @fn entries", st.head));
+                            } else {
+                                const IrContract::IrFnSpec* first = nullptr;
+                                bool sig_ok = true;
+                                for (const std::string& tn : tnames) {
+                                    const IrContract::IrFnSpec* found = nullptr;
+                                    for (const auto& f : res.contract.fns) {
+                                        if (f.name == tn) {
+                                            found = &f;
+                                            break;
+                                        }
+                                    }
+                                    if (!found) {
+                                        add("ir.call_table", where, std::format("'{}': target '{}' is not a @fn of this @module", st.head, tn));
+                                        sig_ok = false;
+                                        break;
+                                    }
+                                    if (!first) {
+                                        first = found;
+                                    } else {
+                                        if (found->ret_type != first->ret_type || found->params.size() != first->params.size()) sig_ok = false;
+                                        for (size_t pi = 0; sig_ok && pi < first->params.size(); ++pi) {
+                                            if (squash(found->params[pi].type_text) != squash(first->params[pi].type_text)) sig_ok = false;
+                                        }
+                                        if (!sig_ok) {
+                                            add("ir.call_table", where, std::format("'{}': target '{}' signature differs from '{}'", st.head, tn, first->name));
+                                            break;
+                                        }
+                                    }
+                                }
+                                if (sig_ok && first) {
+                                    if (c->args.size() - 2 != first->params.size()) {
+                                        add("ir.fn_call_arity", where, std::format("call.table({}): {} argument(s) for {} parameter(s)", first->name,
+                                                                                   c->args.size() - 2, first->params.size()));
+                                    } else {
+                                        Call synth;
+                                        synth.name = "call.direct";
+                                        synth.args.push_back(first->name);
+                                        for (size_t ai = 2; ai < c->args.size(); ++ai) synth.args.push_back(c->args[ai]);
+                                        check_region_args(synth, *first, regions, where + ": " + st.head);
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        add("ir.call_table", where, std::format("'{}': expected call.table(%idx, [fn0, ...], args...)", st.head));
                     }
                 }
                 self(self, st.body, where, regions);
@@ -3157,6 +3258,15 @@ inline IrCheckResult verify_ir(const UnitIR& ir) {
                 const size_t at = st.head.find("call.direct(");
                 if (at != std::string::npos) {
                     if (auto cl = parse_call(std::string_view(st.head).substr(at)); cl && !cl->args.empty()) out.emplace_back(trim(cl->args[0]));
+                }
+                const size_t att = st.head.find("call.table(");
+                if (att != std::string::npos) {
+                    if (auto cl = parse_call(std::string_view(st.head).substr(att)); cl && cl->args.size() >= 2) {
+                        const std::string_view tbl = trim(cl->args[1]);
+                        if (tbl.size() >= 2 && tbl.front() == '[' && tbl.back() == ']') {
+                            for (const std::string& tn : split_args(tbl.substr(1, tbl.size() - 2), false)) out.push_back(tn);
+                        }
+                    }
                 }
                 self(self, st.body, out);
             }

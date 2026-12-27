@@ -131,7 +131,7 @@ inline bool forbidden_op(std::string_view h) {
     static constexpr std::string_view kBad[] = {"cap.",        "local.",      "store.vec_nt", "fence.",      "wave.while",  "wave.switch",
                                                 "wave.case",   "wave.default", "wave.cond",   "const.len",   "load.field",
                                                 "store.field", "load.elem",   "store.elem",   "struct.store", "struct.load_elem", "enum.",
-                                                "gpu.",        "arena.",      "call.",       "proof.borrow", "abi.",        "wave.break"};
+                                                "gpu.",        "arena.",      "call.",       "region.slice", "proof.borrow", "abi.",        "wave.break"};
     for (const std::string_view b : kBad) {
         if (h.find(b) != std::string_view::npos) return true;
     }

@@ -15,10 +15,10 @@ Read [skills/jot/SKILL.md](skills/jot/SKILL.md) before authoring `.jots` units, 
 | `tools/` | Pure-`.jots` self-hosted toolchain (14 tools): `jotfmt`, `jotview`, `jotbuild` (`ExePolicy`/`.jotmap`/FFI/`elf-kernel`/`proc`/`exec`), `jotverify` (IR/bounds/CDCL SAT-SMT + freestanding HAL), `jothybrid` (3-tier machine-code hybrid verifier + HMAC-SHA256 Merkle proof cache), `jotc_ptx` (`JOT-PTX-CERT/1`), `jotc_arm64` (`JOT-ARM64-CERT/2` + `EM_AARCH64` ELF), `jotc_wasm` (Wasm 1.0 + `JOT-WASM-CERT/1`), plus `jotbuild`-compiled `jotrun`, `jotmorph`, `jotos` (local static server), `jotbridge` (zero-API-key Subscription AI CLI loopback bridge & MCP JSON-RPC 2.0 server), `jottest` (11-suite zero-C++ self-test runner), and unified `jot` CLI driver |
 | `os/` & `web/` | Pure-`.jots` autonomous cognitive browser `jot OS` (`os/jot_os_browser.jots` + `os/brain/{genome,dag_opt,dag_emit,evo_map}.jots`, sharing `kernels/os_sched_ipc.jots`), hierarchical self-optimizing OS core (`os/jot_os_opt.jots` + `os/opt/{opt_buf,micro_sched,micro_ipc,micro_compute,macro_gov}.jots`), and multitasking capability desktop + SHA-256 vault kernel (`os/jot_os_desk.jots`, sharing `kernels/os_sched_ipc.jots` + `lib/crypto.jots`) + modular zero-CDN original desktop shell & OS system services (`web/{index.html,style.css,os_sys.js,os_data.js,os_vault.js,os_touch.js,os_browser.js,os_studio.js,host.js,opt.js,desk.js,worker.js}`) |
 | `stdlib/` | Verified single-unit containers & algorithms for C++ hosts (`Vec`, `RingBuf`, `HashMap`, Shell / LSD radix sort, UTF-8 search) |
-| `lib/` | Pure-`.jots` `@import` standard library (19 modules: `math`, `prng`, `strconv`, `bytes`, `sort`, `dynvec`, `json`, `ecs`, `spatial`, `crypto`, `tls13`, `deflate`, `png`, `http`, `kv`, `cli`, `gfx2d`, `audio`, `ui`; 9 bundled in SHA-256-verified browser VFS) |
+| `lib/` | Pure-`.jots` `@import` standard library (20 modules: `math`, `prng`, `strconv`, `bytes`, `sort`, `dynvec`, `json`, `ecs`, `spatial`, `crypto`, `x509`, `tls13`, `deflate`, `png`, `http`, `kv`, `cli`, `gfx2d`, `audio`, `ui`; 9 bundled in SHA-256-verified browser VFS) |
 | `kernels/` | Certified HPC, AI, hard real-time (`proof.wcet_cycles` / `proof.zero_alloc`), GPU PTX, live-morphing (`kernels/morph/`), and microkernel scheduler/IPC/Ring-3 W^X/VirtIO (`os_sched_ipc.jots`, `os_ring3_virtio.jots`) kernels |
 | `examples/` | Standalone zero-libc CLI applications (`pe-exe` / `elf-exe`), TLS 1.3 demos, microkernels (`jot_os_kernel.jots`, `jot_os_kernel_v2.jots`), and language units |
-| `tests/` | Modular adversarial verification suite (`tests/jot_adversarial_tests.cpp` + `tests/jot_tests_phase5.cpp`, 68 suites + 3,607 Win / 3,604 Linux `--review` checks; supports `--suite <N>`) |
+| `tests/` | Modular adversarial verification suite (`tests/jot_adversarial_tests.cpp` + `tests/jot_tests_phase5.cpp`, 69 suites + 3,607 Win / 3,604 Linux `--review` checks; supports `--suite <N>`) |
 | `scripts/` | Dual-OS builds (`build.ps1`, `build_linux.sh`), 3-stage bootstrap (`bootstrap_stage1.{ps1,sh}`), zero-C++ genesis pure bootstrap (`bootstrap_pure.{ps1,sh}`), browser OS Wasm build (`build_os_web.{ps1,sh}`) & one-command launcher (`run_os_demo.{ps1,sh}`), hygiene & WSL wrappers (`check_hygiene.ps1`, `safe_wsl.ps1`) |
 | `docs/` | Architecture, protocol specification, roadmap, phase specs, and benchmark report |
 
@@ -36,7 +36,7 @@ powershell -ExecutionPolicy Bypass -File scripts\build.ps1
 .\bin\jot.exe build examples\jot_os_kernel.jots --format elf-kernel -o jot_os.elf --emit-map   # zero-linker QEMU x86-64 verified microkernel
 .\bin\jot.exe morph --bench                              # certified live-morphing benchmark + 5/5 sabotage rejection
 .\bin\jot.exe morph --demo --port 0                     # interactive zero-CDN live-morphing browser dashboard
-.\bin\jot_tests.exe                                     # 68 adversarial suites (--suite <N> for one, --review for full sweep)
+.\bin\jot_tests.exe                                     # 69 adversarial suites (--suite <N> for one, --review for full sweep)
 powershell -ExecutionPolicy Bypass -File scripts\bootstrap_stage1.ps1
 powershell -ExecutionPolicy Bypass -File scripts\bootstrap_pure.ps1   # minimal C++ genesis -> delete C++ -> 15 pure-.jots programs + 11-suite jot test
 ```

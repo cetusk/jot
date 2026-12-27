@@ -87,7 +87,7 @@ Top-level directives appear in canonical order: `@import` → `@module` → `@un
 ## Core `.jots` Syntax & Contract Rules
 
 - **Explicit SSA & types**: Every value is `%name:Type = op(...)`. Built-in types: `bool`, `i8..i64`, `u8..u64`, `f32`, `f64`, `v<8,f32>`, `v<4,f64>`, `v<8,i32|u32>`, `v<4,i64|u64>`, `mask<8>`, `mask<4>`, `region<T,N>`, `region_mut<T,N>`, `local_mut<T,N>`.
-- **Explicit casts only**: `cast.sext<T>`, `cast.zext<T>`, `cast.trunc<T>`, `cast.u64_to_f64`, `cast.i64_to_f64`, `cast.i32_to_f32`, `cast.u32_to_f32`, `cast.f64_to_u64_trunc`, `cast.f64_to_i64_trunc`, `cast.f32_to_i32_trunc`, `cast.f32_to_f64`, `cast.f64_to_f32`, `cast.bitcast_f32_to_u32`, `cast.bitcast_u32_to_f32`, `cast.bitcast_f64_to_u64`, `cast.bitcast_u64_to_f64`, `cast.v8f32_to_v8i32_trunc`, `cast.v8i32_to_v8f32`.
+- **Explicit casts only**: `cast.sext<T>`, `cast.zext<T>`, `cast.trunc<T>`, `cast.u64_to_f64`, `cast.i64_to_f64`, `cast.i32_to_f32`, `cast.u32_to_f32`, `cast.f64_to_u64_trunc`, `cast.f64_to_i64_trunc`, `cast.f32_to_i32_trunc`, `cast.f32_to_f64`, `cast.f64_to_f32`, `cast.f32_to_f16`, `cast.f16_to_f32`, `cast.f32_to_bf16`, `cast.bf16_to_f32` (branchless IEEE-754 RNE, `u16` storage), `cast.bitcast_f32_to_u32`, `cast.bitcast_u32_to_f32`, `cast.bitcast_f64_to_u64`, `cast.bitcast_u64_to_f64`, `cast.v8f32_to_v8i32_trunc`, `cast.v8i32_to_v8f32`.
 - **Loops & termination**:
   - `wave.for %i = lo to hi step S [unroll(U)] [iter(%acc = %init) -> (%out)]` requires leading `proof.terminates(steps = ...)` and `proof.affine_bounds(...)` for indexed accesses.
   - `wave.while iter(...) -> (...)` requires leading `proof.terminates(max_steps = K)` (`K` from 1 to `2^40`, a `u64` parameter, or a parameter `+` / `*` a constant), `wave.cond(%go)`, and `wave.yield(...)`.
@@ -100,6 +100,8 @@ Top-level directives appear in canonical order: `@import` → `@module` → `@un
 - **Regions, aliasing, and standalone entries**:
   - Every region pair where at least one is `region_mut` requires `req region.disjoint(A, B)`; `req region.disjoint_all(A, B, C, ...)` states every pair of two or more different regions.
   - `call.direct` takes a region of literal length `L` for a parameter of literal length `M <= L` (same element type; `region_mut` also for `region`, never the reverse).
+  - **Zero-copy sub-region views (`region.slice` / `region.slice_mut`)**: `%sub:region<T,Len> = region.slice(Parent, %off)` (or `region.slice_mut` from a mutable parent/local buffer; immutable parents reject `region.slice_mut` with `ir.slice_mutable`). Tier 2 SMT proves `%off + Len <= |Parent|` with no `u64` wrap.
+  - **Zero-trust CFI table dispatch (`call.table`)**: `%r:Ret = call.table(%idx, [fn0, fn1, ...], args...)` (1..64 `@fn` targets with identical signatures, checked by `ir.call_table` and Tier 2 SMT `%idx < K`). Lowers to direct `E8 rel32` call cascades with zero indirect branches (`no_indirect_branch` / `wx_cfi` intact).
   - Every written `region_mut` must be listed in `ensures writes(...)`.
   - Standalone `pe-exe`/`elf-exe` entries (up to 12 params via `KernelCtxExt`) must self-provision all regions via constant length or `req arena.reserve_va(R, max_bytes = M, align = A)` paired with `req proof.size(N <= ...)`.
 - **Structs & fixed arrays** (explicit byte offsets, no space after comma in `array<T,K>`):
@@ -165,6 +167,7 @@ Top-level directives appear in canonical order: `@import` → `@module` → `@un
 | `lib/ecs.jots` | Zero-heap generational SoA ECS: `ecs_make_handle`, `ecs_handle_id`, `ecs_handle_gen`, `ecs_init`, `ecs_count`, `ecs_alive(..., Cap)`, `ecs_dense_slot(..., Cap)`, `ecs_spawn`, `ecs_despawn` |
 | `lib/spatial.jots` | Deterministic O(N) 3D Uniform Grid CSR broadphase: `spatial_clamp_coord`, `spatial_cell_id`, `spatial_build_grid(N, Pos, Grid, Bodies, inv_cell, g, PosLen, GridLen, BodLen)` |
 | `lib/crypto.jots` | Constant-time SHA-256 (RFC 6234), HMAC-SHA-256 (RFC 4231), HKDF (RFC 5869), ChaCha20 / Poly1305 / AEAD_CHACHA20_POLY1305 (RFC 8439), `crypto_ct_eq`, `crypto_memzero` |
+| `lib/x509.jots` | Pure-`.jots` ASN.1 DER X.509 v3 certificate parser + constant-time NIST P-256 (`secp256r1`) ECDSA signature verification (`x509_p256_ecdsa_verify`, `x509_parse_der_p256`, `x509_verify_cert_p256`); imports `lib/crypto.jots` |
 | `lib/deflate.jots` | CRC-32, Adler-32, raw DEFLATE / zlib (RFC 1950/1951) compressor (LZ77 hash chains + fixed Huffman, stored fallback) and a bounds-checked inflater for all three block types |
 | `lib/png.jots` | RGB24 / 8-bit PNG encoder (adaptive filters, one zlib IDAT) and strict decoder (every chunk CRC, multi-IDAT, all 5 filters); imports `lib/deflate.jots` |
 | `lib/http.jots` | HTTP/1.x request parser, case-insensitive header lookup, response-head writer, strict RFC 4648 Base64 |

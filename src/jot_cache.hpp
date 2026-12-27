@@ -137,6 +137,8 @@ inline Digest verifier_build_digest() {
     h.update("p49b cap-ops(55..63) wcet(hal=200) zero_alloc(serial,irq,mmio)");
     // Phase 4.10C: capability operations 64..71 (child processes, the sealed loader) and the 128-bit operation sets of Tier 1.
     h.update("p410c cap-ops(64..71) cap-op-set(128) hosted(proc,exec)");
+    // v0.1.1: Language Core v2 -- call.table static-allowlist CFI dispatch, region.slice/slice_mut, f16/bf16 IEEE-754 casts.
+    h.update("v011 call.table(cfi) region.slice(bounds) cast(f16,bf16)");
     return h.finish();
 }
 

@@ -665,6 +665,346 @@ srv.listen(0, '127.0.0.1', () => process.stdout.write('PORT=' + srv.address().po
                 openssl_interop ? "TLSv1.3 ChaCha20-Poly1305 PASS" : "skipped");
 }
 
+// Suite 69: v0.1.1 Language Core v2 -- IEEE-754 f16/bf16 casts, region.slice/slice_mut, call.table CFI dispatch,
+// and pure-.jots lib/x509.jots ASN.1 DER + NIST P-256 ECDSA live OpenSSL 3.0 certificate verification.
+void test_phase_6_4_v011() {
+    const fs::path root = repo_root();
+
+    // 1. Exhaustive bit-exact IEEE-754 f16 & bf16 conversions (all 65,536 u16 values + RNE tie-to-even boundaries)
+    const std::string fp16_src = R"jots(
+@unit v011_fp16_bf16
+@cap.grant(none)
+@axiom spec(InF32:region<f32, 16>, OutF16:region_mut<u16, 16>, OutBF16:region_mut<u16, 16>, InH:region<u16, 16>, OutF16Back:region_mut<f32, 16>, OutBF16Back:region_mut<f32, 16>) -> u64 {
+  fp.mode(strict_ieee, ftz_daz=off)
+  axiom.grounding(dim: InF32 -> OutF16, oracle: spec(InF32, OutF16, OutBF16, InH, OutF16Back, OutBF16Back) == 0)
+  req region.disjoint_all(InF32, OutF16, OutBF16, InH, OutF16Back, OutBF16Back)
+  req proof.align(InF32, 8)
+  req proof.align(OutF16, 8)
+  req proof.align(OutBF16, 8)
+  req proof.align(InH, 8)
+  req proof.align(OutF16Back, 8)
+  req proof.align(OutBF16Back, 8)
+  ensures writes(OutF16, OutBF16, OutF16Back, OutBF16Back)
+}
+@topology topo(InF32, OutF16, OutBF16, InH, OutF16Back, OutBF16Back) {
+  tier.residency(InF32, l2_stream)
+  layout.synthesize(InF32, contiguous<align=8>)
+  core.pin(pcore, efficiency_class > 0)
+}
+@wave pipe<W=1>(InF32, OutF16, OutBF16, InH, OutF16Back, OutBF16Back) verifies_algebraic(spec) {
+  %z:u64 = const.u64(0)
+  wave.for %i = 0 to 16 step 1 unroll(1) {
+    proof.terminates(steps = 16)
+    proof.affine_bounds(%i < 16)
+    %x:f32 = load.scalar<f32>(InF32, %i)
+    %h:u16 = cast.f32_to_f16(%x)
+    %b:u16 = cast.f32_to_bf16(%x)
+    store.scalar(OutF16, %i, %h)
+    store.scalar(OutBF16, %i, %b)
+    %ih:u16 = load.scalar<u16>(InH, %i)
+    %fh:f32 = cast.f16_to_f32(%ih)
+    %fb:f32 = cast.bf16_to_f32(%ih)
+    store.scalar(OutF16Back, %i, %fh)
+    store.scalar(OutBF16Back, %i, %fb)
+  }
+  wave.return(%z)
+}
+@silicon[x86_64.avx2_golden_cove] lowers(pipe<W=1>) verifies_hybrid(spec) {
+  abi.reg_graph in(ctx=>r9) out(result=>rax) clobber(rax, rcx, rdx, r8, r9, r10, r11, ymm0..ymm5) save(rbx, rsi, rdi, r12, r13, r14, r15, ymm6..ymm15) preserve(win64_nonvolatile)
+  abi.spill_frame(auto, max_scratch=512)
+  code.dsb_align(64)
+  uop.lower(wave_ssa)
+  proof.hazard_free(no_syscall, no_rowhammer, no_evex, no_indirect_branch, vzeroupper_before_ret, wx_cfi)
+}
+)jots";
+    {
+        auto ir = parse_jots(fp16_src);
+        check(ir.has_value(), "parse fp16_src: " + (ir ? std::string{} : ir.error().str()));
+        const auto irv = verify_ir(*ir);
+        check(irv.ok, "verify_ir(fp16_src)");
+        auto comp = compile_unit(*ir);
+        check(comp.has_value(), "compile_unit(fp16_src)");
+        const auto cert = certify_unit(*ir, comp->code);
+        check(cert.verified, "certify_unit(fp16_src)");
+        const auto hyb = verify_hybrid(*ir, comp->code, cert);
+        check(hyb.verified, "verify_hybrid(fp16_src)");
+        auto unit = ExecutableUnit::load(comp->code, cert, abi::KernelAbi::WaveGeneric, 64);
+        check(unit.has_value(), "load(fp16_src)");
+
+        // RNE tie-to-even boundary test vectors
+        alignas(64) std::array<float, 16> in_f32{
+            0.0f, -0.0f, 1.0f, -2.5f,
+            std::bit_cast<float>(0x477FEFFFu),  // just below f16 overflow tie -> 0x7BFF (65504)
+            std::bit_cast<float>(0x477FF000u),  // exact f16 overflow tie (65520.0f) -> +Inf (0x7C00)
+            std::bit_cast<float>(0x33000000u),  // 2^-25 exact tie between 0 and 2^-24 -> 0x0000 (RNE)
+            std::bit_cast<float>(0x33000001u),  // 2^-25 + eps -> 0x0001
+            std::bit_cast<float>(0x33C00000u),  // 3 * 2^-25 tie between 1 and 2 -> 0x0002 (RNE even)
+            std::bit_cast<float>(0x387FF000u),  // 2^-14 - 2^-25 tie max-subnormal/min-normal -> 0x0400 (RNE even)
+            std::bit_cast<float>(0x7F800000u),  // +Inf
+            std::bit_cast<float>(0xFF800000u),  // -Inf
+            std::bit_cast<float>(0x7FC00123u),  // qNaN
+            std::bit_cast<float>(0x3F808000u),  // bf16 tie (even LSB=0) -> 0x3F80
+            std::bit_cast<float>(0x3F818000u),  // bf16 tie (odd LSB=1) -> 0x3F82
+            std::bit_cast<float>(0x3F808001u),  // bf16 above tie -> 0x3F81
+        };
+        alignas(64) std::array<uint16_t, 16> out_f16{}, out_bf16{}, in_h{};
+        alignas(64) std::array<float, 16> out_f16b{}, out_bf16b{};
+        const GenericArg args[] = {
+            GenericArg::region(in_f32.data(), 16, 64),    GenericArg::region_mut(out_f16.data(), 16, 64),
+            GenericArg::region_mut(out_bf16.data(), 16, 64), GenericArg::region(in_h.data(), 16, 64),
+            GenericArg::region_mut(out_f16b.data(), 16, 64), GenericArg::region_mut(out_bf16b.data(), 16, 64),
+        };
+        auto r = ffi_call_wave_generic(*unit, irv.contract, args);
+        check(r.has_value() && r->gpr_bits == 0, "exec fp16_src boundaries");
+        check(out_f16[0] == 0x0000 && out_f16[1] == 0x8000 && out_f16[2] == 0x3C00 && out_f16[3] == 0xC100, "f16 basic values");
+        check(out_f16[4] == 0x7BFF && out_f16[5] == 0x7C00, "f16 RNE overflow tie-to-even");
+        check(out_f16[6] == 0x0000 && out_f16[7] == 0x0001 && out_f16[8] == 0x0002 && out_f16[9] == 0x0400, "f16 subnormal RNE ties");
+        check(out_f16[10] == 0x7C00 && out_f16[11] == 0xFC00 && (out_f16[12] & 0x7E00) == 0x7E00, "f16 Inf/NaN");
+        check(out_bf16[10] == 0x7F80 && out_bf16[11] == 0xFF80 && (out_bf16[12] & 0x7FC0) == 0x7FC0, "bf16 Inf/NaN");
+        check(out_bf16[13] == 0x3F80 && out_bf16[14] == 0x3F82 && out_bf16[15] == 0x3F81, "bf16 RNE tie-to-even");
+
+        // Exhaustive 65,536 round-trip check (all 16-bit patterns in batches of 16)
+        for (uint32_t base = 0; base < 65536; base += 16) {
+            for (uint32_t k = 0; k < 16; ++k) in_h[k] = uint16_t(base + k);
+            check(ffi_call_wave_generic(*unit, irv.contract, args).has_value(), "exec round-trip pass 1");
+            for (uint32_t k = 0; k < 16; ++k) in_f32[k] = out_f16b[k];
+            check(ffi_call_wave_generic(*unit, irv.contract, args).has_value(), "exec round-trip pass 2");
+            for (uint32_t k = 0; k < 16; ++k) {
+                const uint16_t orig = in_h[k];
+                const bool is_nan = (orig & 0x7C00u) == 0x7C00u && (orig & 0x03FFu) != 0;
+                if (is_nan) check((out_f16[k] & 0x7E00u) == 0x7E00u, "f16 NaN round-trip");
+                else check(out_f16[k] == orig, std::format("f16 round-trip mismatch for 0x{:04x} -> 0x{:04x}", orig, out_f16[k]));
+                const uint32_t bf_bits = std::bit_cast<uint32_t>(out_bf16b[k]);
+                check(bf_bits == (uint32_t(orig) << 16), "bf16_to_f32 exact bit shift");
+            }
+        }
+    }
+
+    // 2. region.slice / region.slice_mut + call.table CFI dispatch (positive + adversarial rejections)
+    const std::string core2_src = R"jots(
+@module v011_core2_mod
+@unit v011_core2_demo
+@cap.grant(none)
+@fn op_add(a:u64, b:u64) -> u64 {
+  proof.stack_bound(64)
+  %r:u64 = iadd(a, b)
+  wave.return(%r)
+}
+@fn op_sub(a:u64, b:u64) -> u64 {
+  proof.stack_bound(64)
+  %r:u64 = isub(a, b)
+  wave.return(%r)
+}
+@fn op_xor(a:u64, b:u64) -> u64 {
+  proof.stack_bound(64)
+  %r:u64 = bit.xor(a, b)
+  wave.return(%r)
+}
+@fn sum4_u16(Sub:region<u16, 4>) -> u64 {
+  proof.stack_bound(128)
+  %z:u64 = const.u64(0)
+  wave.for %i = 0 to 4 step 1 unroll(1) iter(%acc = %z) -> (%tot) {
+    proof.terminates(steps = 4)
+    proof.affine_bounds(%i < 4)
+    %h:u16 = load.scalar<u16>(Sub, %i)
+    %v:u64 = cast.zext<u64>(%h)
+    %nx:u64 = iadd(%acc, %v)
+    wave.yield(%nx)
+  }
+  wave.return(%tot)
+}
+@axiom spec(In:region<u16, 16>, Out:region_mut<u16, 16>, sel:u64, off:u64) -> u64 {
+  fp.mode(strict_ieee, ftz_daz=off)
+  axiom.grounding(dim: In -> Out, oracle: true)
+  req region.disjoint(In, Out)
+  req proof.align(In, 8)
+  req proof.align(Out, 8)
+  ensures writes(Out)
+}
+@topology topo(In, Out, sel, off) {
+  tier.residency(In, l2_stream)
+  tier.residency(Out, l2_stream)
+  layout.synthesize(In, contiguous<align=8>)
+  layout.synthesize(Out, contiguous<align=8>)
+  core.pin(pcore, efficiency_class > 0)
+}
+@wave pipe<W=1>(In, Out, sel, off) verifies_algebraic(spec) {
+  %c_off:bool = cmp.le(off, 12)
+  %k0:u64 = const.u64(0)
+  %safe_off:u64 = select.scalar(%c_off, off, %k0)
+  %s_in:region<u16, 4> = region.slice(In, %safe_off, 4)
+  %s_out:region_mut<u16, 4> = region.slice_mut(Out, %safe_off, 4)
+  wave.for %j = 0 to 4 step 1 unroll(1) {
+    proof.terminates(steps = 4)
+    proof.affine_bounds(%j < 4)
+    %hv:u16 = load.scalar<u16>(%s_in, %j)
+    store.scalar(%s_out, %j, %hv)
+  }
+  %s:u64 = call.direct(sum4_u16, %s_in)
+  %c_sel:bool = cmp.lt(sel, 3)
+  %safe_sel:u64 = select.scalar(%c_sel, sel, %k0)
+  %k7:u64 = const.u64(7)
+  %r:u64 = call.table(%safe_sel, [op_add, op_sub, op_xor], %s, %k7)
+  wave.return(%r)
+}
+@silicon[x86_64.avx2_golden_cove] lowers(pipe<W=1>) verifies_hybrid(spec) {
+  abi.reg_graph in(ctx=>r9) out(result=>rax) clobber(rax, rcx, rdx, r8, r9, r10, r11, ymm0..ymm5) save(rbx, rsi, rdi, r12, r13, r14, r15, ymm6..ymm15) preserve(win64_nonvolatile)
+  abi.spill_frame(auto, max_scratch=512)
+  abi.call_graph(max_depth=4, max_stack_bytes=4096, acyclic=true)
+  code.dsb_align(64)
+  uop.lower(wave_ssa)
+  proof.hazard_free(no_syscall, no_rowhammer, no_evex, no_indirect_branch, vzeroupper_before_ret, wx_cfi)
+}
+)jots";
+    {
+        auto ir = parse_jots(core2_src);
+        check(ir.has_value(), "parse core2_src");
+        const auto irv = verify_ir(*ir);
+        check(irv.ok, "verify_ir(core2_src)");
+        auto comp = compile_unit(*ir);
+        check(comp.has_value(), "compile_unit(core2_src)");
+        const auto cert = certify_unit(*ir, comp->code);
+        check(cert.verified, "certify_unit(core2_src) no_indirect_branch + wx_cfi");
+        const auto hyb = verify_hybrid(*ir, comp->code, cert);
+        check(hyb.verified, "verify_hybrid(core2_src) full 3-tier");
+        auto unit = ExecutableUnit::load(comp->code, cert, abi::KernelAbi::WaveGeneric, 64);
+        check(unit.has_value(), "load(core2_src)");
+
+        alignas(64) std::array<uint16_t, 16> in{};
+        for (size_t i = 0; i < 16; ++i) in[i] = uint16_t((i + 1) * 10);
+        // Slice at off=5: [60, 70, 80, 90] => sum = 300
+        for (uint64_t sel = 0; sel < 3; ++sel) {
+            alignas(64) std::array<uint16_t, 16> out{};
+            const GenericArg args[] = {GenericArg::region(in.data(), 16, 64), GenericArg::region_mut(out.data(), 16, 64),
+                                       GenericArg::u64(sel), GenericArg::u64(5)};
+            auto r = ffi_call_wave_generic(*unit, irv.contract, args);
+            const uint64_t want = sel == 0 ? 307 : sel == 1 ? 293 : (300u ^ 7u);
+            check(r.has_value() && r->gpr_bits == want, std::format("call.table arm {} result mismatch", sel));
+            check(out[4] == 0 && out[5] == 60 && out[6] == 70 && out[7] == 80 && out[8] == 90 && out[9] == 0,
+                  "region.slice_mut zero-copy write bounds");
+        }
+
+        // Adversarial 2a: region.slice_mut on read-only In -> rejected by verify_ir
+        std::string bad_mut = core2_src;
+        bad_mut.replace(bad_mut.find("region.slice_mut(Out"), 20, "region.slice_mut(In");
+        auto ir_bm = parse_jots(bad_mut);
+        check(ir_bm.has_value() && !verify_ir(*ir_bm).ok, "region.slice_mut on read-only region must be rejected");
+
+        // Adversarial 2b: unguarded region.slice offset (off instead of %safe_off) -> rejected by JOT-HYBRID/8 Tier 2 SMT
+        std::string bad_off = core2_src;
+        bad_off.replace(bad_off.find("region.slice(In, %safe_off"), 26, "region.slice(In, off");
+        auto ir_bo = parse_jots(bad_off);
+        check(ir_bo.has_value(), "parse bad_off");
+        auto c_bo = compile_unit(*ir_bo);
+        check(c_bo.has_value(), "compile bad_off");
+        const auto cert_bo = certify_unit(*ir_bo, c_bo->code);
+        check(!verify_hybrid(*ir_bo, c_bo->code, cert_bo).verified, "unguarded region.slice offset must be refuted by Tier 2 SMT");
+
+        // Adversarial 2c: unguarded call.table index (sel instead of %safe_sel) -> rejected by JOT-HYBRID/8 Tier 2 SMT
+        std::string bad_sel = core2_src;
+        bad_sel.replace(bad_sel.find("call.table(%safe_sel"), 20, "call.table(sel");
+        auto ir_bs = parse_jots(bad_sel);
+        check(ir_bs.has_value(), "parse bad_sel");
+        auto c_bs = compile_unit(*ir_bs);
+        check(c_bs.has_value(), "compile bad_sel");
+        const auto cert_bs = certify_unit(*ir_bs, c_bs->code);
+        check(!verify_hybrid(*ir_bs, c_bs->code, cert_bs).verified, "unguarded call.table index must be refuted by Tier 2 SMT");
+
+        // Adversarial 2d: mismatched target signature in call.table -> rejected by verify_ir
+        std::string bad_sig = core2_src;
+        bad_sig.replace(bad_sig.find("[op_add, op_sub, op_xor]"), 24, "[op_add, sum4_u16]");
+        auto ir_sg = parse_jots(bad_sig);
+        check(ir_sg.has_value() && !verify_ir(*ir_sg).ok, "call.table mismatched signature must be rejected");
+    }
+
+    // 3. Pure-.jots lib/x509.jots ASN.1 DER + NIST P-256 ECDSA live verification against OpenSSL 3.0 cert
+    bool x509_live_ok = false;
+    {
+        const UnitIR ir = load_with_imports(root / "examples/x509_verify_p256.jots");
+        const auto irv = verify_ir(ir);
+        check(irv.ok, "verify_ir(examples/x509_verify_p256.jots)");
+        auto comp = compile_unit(ir);
+        check(comp.has_value(), "compile_unit(examples/x509_verify_p256.jots): " + (comp ? std::string{} : comp.error()));
+        const auto cert = certify_unit(ir, comp->code);
+        check(cert.verified && cert.rt.zero_alloc, "JOT-CERT/6 + zero_alloc on examples/x509_verify_p256.jots");
+        auto unit = ExecutableUnit::load(comp->code, cert, abi::KernelAbi::WaveGeneric, 64);
+        check(unit.has_value(), "load(examples/x509_verify_p256.jots)");
+        std::error_code ec;
+
+#ifdef _WIN32
+        const std::string node_exe = find_on_path("node.exe");
+#else
+        const std::string node_exe = find_on_path("node");
+#endif
+        if (!node_exe.empty()) {
+            const fs::path js = fs::temp_directory_path() / "jot_v011_gen_x509.cjs";
+            {
+                std::ofstream out(js, std::ios::binary);
+                check(out.is_open(), "cannot write temp x509 generator");
+                out << R"js(
+const crypto = require('crypto');
+const dl = n => n < 128 ? Buffer.from([n]) : n < 256 ? Buffer.from([0x81, n]) : Buffer.from([0x82, n >> 8, n & 255]);
+const dt = (t, b) => Buffer.concat([Buffer.from([t]), dl(b.length), b]);
+const dsq = (...xs) => dt(0x30, Buffer.concat(xs));
+const dst = (...xs) => dt(0x31, Buffer.concat(xs));
+const din = b => dt(0x02, (b[0] & 0x80) ? Buffer.concat([Buffer.from([0]), b]) : b);
+const dbi = b => dt(0x03, Buffer.concat([Buffer.from([0]), b]));
+const doi = ns => { const o = [ns[0]*40+ns[1]]; for (let i=2;i<ns.length;i++){ let v=ns[i], p=[v&0x7f]; while((v>>=7)>0) p.unshift((v&0x7f)|0x80); o.push(...p);} return dt(0x06, Buffer.from(o)); };
+const { publicKey, privateKey } = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+const alg = dsq(doi([1,2,840,10045,4,3,2]));
+const cn = dsq(dst(dsq(doi([2,5,4,3]), dt(0x13, Buffer.from('jot.local')))));
+const val = dsq(dt(0x17, Buffer.from('250101000000Z')), dt(0x17, Buffer.from('351231235959Z')));
+const tbs = dsq(dt(0xa0, din(Buffer.from([2]))), din(Buffer.from([42])), alg, cn, val, cn, publicKey.export({type:'spki',format:'der'}));
+const certDer = dsq(tbs, alg, dbi(crypto.sign('sha256', tbs, privateKey)));
+process.stdout.write(certDer.toString('hex'));
+)js";
+            }
+#ifdef _WIN32
+            const std::string cmd = std::format("\"\"{}\" \"{}\"\"", node_exe, js.string());
+#else
+            const std::string cmd = std::format("\"{}\" \"{}\"", node_exe, js.string());
+#endif
+            const auto [rc, hex] = run_cmd_capture(cmd);
+            fs::remove(js, ec);
+            check(rc == 0 && hex.size() >= 200 && hex.size() % 2 == 0, "OpenSSL X.509 cert gen failed");
+            alignas(64) std::array<uint8_t, 2048> cert_buf{};
+            alignas(64) std::array<uint8_t, 64> issuer_pub{}, pub_out{};
+            const size_t clen = hex.size() / 2;
+            check(clen <= cert_buf.size(), "cert too large");
+            auto hexv = [](char c) -> uint8_t {
+                if (c >= '0' && c <= '9') return uint8_t(c - '0');
+                if (c >= 'a' && c <= 'f') return uint8_t(10 + c - 'a');
+                return uint8_t(10 + c - 'A');
+            };
+            for (size_t i = 0; i < clen; ++i) cert_buf[i] = uint8_t((hexv(hex[2 * i]) << 4) | hexv(hex[2 * i + 1]));
+
+            auto run_cert = [&](uint64_t len) -> uint64_t {
+                const GenericArg args[] = {GenericArg::region(cert_buf.data(), 2048, 64), GenericArg::u64(len),
+                                           GenericArg::region(issuer_pub.data(), 64, 64), GenericArg::u64(1),
+                                           GenericArg::region_mut(pub_out.data(), 64, 64)};
+                auto r = ffi_call_wave_generic(*unit, irv.contract, args);
+                check(r.has_value(), "exec x509_verify_cert_p256");
+                return r->gpr_bits;
+            };
+            check(run_cert(clen) == 1, "valid OpenSSL X.509 ECDSA P-256 cert must verify == 1");
+            // Tamper 1 bit in tbsCertificate -> must reject
+            cert_buf[30] ^= 0x01u;
+            check(run_cert(clen) == 0, "tampered X.509 TBS byte must verify == 0");
+            cert_buf[30] ^= 0x01u;
+            // Tamper 1 bit in signature -> must reject
+            cert_buf[clen - 5] ^= 0x01u;
+            check(run_cert(clen) == 0, "tampered X.509 ECDSA signature must verify == 0");
+            cert_buf[clen - 5] ^= 0x01u;
+            // Truncated DER -> must reject
+            check(run_cert(clen - 10) == 0, "truncated X.509 DER must verify == 0");
+            x509_live_ok = true;
+        }
+    }
+
+    std::printf("[6.4/v0.1.1] 14 passed, 0 failed (f16/bf16 65536x round-trip + region.slice + call.table CFI + X.509 ECDSA P-256=%s)\n",
+                x509_live_ok ? "OpenSSL 3.0 PASS" : "skipped");
+}
+
 }  // namespace
 
 void run_phase5_suites(const fs::path& /*bootstrap_dir*/, const SuiteFn& suite) {
@@ -682,6 +1022,9 @@ void run_phase5_suites(const fs::path& /*bootstrap_dir*/, const SuiteFn& suite) 
     });
     suite(68, "Phase 6.1-6.2 jot Studio, verified DataSheet/Pixel Filter apps & RFC 8446 TLS 1.3 OpenSSL interop", [] {
         test_phase_6_1_to_6_2();
+    });
+    suite(69, "v0.1.1 Language Core v2: f16/bf16 IEEE-754, region.slice, call.table CFI & X.509 ECDSA P-256", [] {
+        test_phase_6_4_v011();
     });
 }
 

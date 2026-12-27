@@ -353,6 +353,9 @@ enum class Op : uint8_t {
     MulHi,         // imul.hi_u64 / imul.hi_i64 (kind 1: signed): the high 64 bits of the 128-bit product
     Rot,           // bit.rol / bit.ror (kind 1: ror) of u64 / u32, the count taken modulo the width
     MaskLtF64,     // mask.lt_f64(x, y): vcmppd LT_OQ (ordered: a NaN lane compares false)
+    // v0.1.1: Language Core v2
+    CallTable,     // call.table(%idx, [fn0, ...], args...): zero-indirect-branch static-allowlist CFI dispatch
+    RegionSlice,   // region.slice[_mut](Parent, %off, Len): zero-copy bounds-proved sub-region view
 };
 
 // fexp.fast(x), bit for bit the same on every back end (max / min return their second operand when one side is NaN):
@@ -377,6 +380,8 @@ enum class CastK : uint8_t {
     Zext, Sext, Trunc, I32F32, I64F64, I32F64, F32F64, F64F32, F32I32, F64I64, BitF32U32, BitU32F32, BitF64U64, BitU64F64,
     // Phase 4.3: unsigned conversions (exact / correctly rounded; saturating truncation) and lane-wise v<8,i32> <-> v<8,f32>
     U64F64, U32F32, U64F32, U32F64, F64U64, F32U32, V8I32F32, V8F32I32,
+    // v0.1.1: IEEE-754 binary16 (f16) and bfloat16 (bf16) bit-exact conversions (zero F16C dependency)
+    F32BF16, BF16F32, F32F16, F16F32,
 };
 
 struct Operand {
@@ -429,8 +434,9 @@ struct SStmt {
     uint8_t steps_kind = 0;                                   // max_steps: 0 const, 1 param, 2 param + c, 3 param * c
     int steps_param = -1;
     uint64_t steps_const = 0;
-    int callee = -1;                                          // call.direct: module function index (>= 1)
-    std::vector<char> arg_region;                             // call.direct: argument i is a region base pointer
+    int callee = -1;                                          // call.direct / call.table: first module function index (>= 1)
+    std::vector<int> call_targets;                            // call.table: 1-based module function indices [fn0, ...]
+    std::vector<char> arg_region;                             // call.direct / call.table: argument i is a region base pointer
 };
 
 struct WParam {
@@ -460,6 +466,9 @@ struct WParam {
     // `lea r, [rsp + 16X + local_off]`, its local area bytes local_size (sizeof(T) * N rounded up to 32)
     bool local = false;
     uint32_t local_off = 0, local_size = 0;
+    // v0.1.1 region.slice[_mut](Parent, %off, Len): zero-copy sub-region view computed via lea
+    bool slice = false;
+    int slice_parent = -1;
 };
 
 // Signature of one @fn of a @module (call.direct type checking).
@@ -1189,6 +1198,75 @@ private:
                                    P.params[size_t(pi)].local_size, P.params[size_t(pi)].local_off);
     }
 
+    // v0.1.1: %name:region[_mut]<T, Len> = region.slice[_mut](Parent, %off, Len) -- zero-copy sub-region view
+    void parse_region_slice(int id, std::string_view name, std::string_view ty, std::string_view rhs) {
+        auto squash = [](std::string_view x) {
+            std::string o;
+            for (char ch : x) {
+                if (ch != ' ') o.push_back(ch);
+            }
+            return o;
+        };
+        const bool is_mut = rhs.starts_with("region.slice_mut(");
+        const bool is_ro = rhs.starts_with("region.slice(");
+        if (!is_mut && !is_ro) fail(std::format("'{} = {}': expected region.slice or region.slice_mut", name, rhs));
+        const std::string lt = squash(ty);
+        const size_t open = lt.find('<'), comma = lt.rfind(',');
+        if (open == std::string::npos || comma == std::string::npos || !lt.ends_with(">") ||
+            (is_mut && !lt.starts_with("region_mut<")) || (is_ro && !lt.starts_with("region<"))) {
+            fail(std::format("'{} = {}': expected %name:region[_mut]<T, Len> = region.slice[_mut](Parent, %off, Len)", name, rhs));
+        }
+        if (name.size() < 2 || name[0] != '%' || !is_ident(name.substr(1))) fail(std::format("bad region.slice name '{}'", name));
+        if (P.param_index(name) >= 0 || names_.count(std::string(name))) fail(std::format("'{}' is declared twice", name));
+        auto c = split_call(rhs, false);
+        if (!c || c->second.size() != 3) fail(std::format("malformed '{}'", rhs));
+        const std::string elem = lt.substr(open + 1, comma - open - 1);
+        const std::string len_s = lt.substr(comma + 1, lt.size() - comma - 2);
+        const auto n = parse_int(len_s);
+        const auto arg_n = parse_int(trim(c->second[2]));
+        if (!n || !arg_n || *n < 1 || *n != *arg_n || *n > (int64_t(1) << 32)) {
+            fail(std::format("{}: slice length must be a matching literal in [1, 2^32]", c->first));
+        }
+        const int parent_pi = region(c->second[0]);
+        const WParam& parent = P.params[size_t(parent_pi)];
+        if (is_mut && !parent.mut) {
+            fail(std::format("region.slice_mut: parent '{}' is read-only (ir.slice_mutable)", parent.name));
+        }
+        if (squash(parent.elem_text) != squash(elem)) {
+            fail(std::format("{}: element type '{}' != parent '{}' element '{}'", c->first, elem, parent.name, parent.elem_text));
+        }
+        const Operand off = typed(c->second[1], Ty::U64, c->first);
+        WParam wp;
+        wp.name = std::string(name);
+        wp.k = WParam::K::Region;
+        wp.mut = is_mut;
+        wp.elem_f32 = parent.elem_f32;
+        wp.es = parent.es;
+        wp.elem = parent.elem;
+        wp.sdecl = parent.sdecl;
+        wp.edecl = parent.edecl;
+        wp.is_index = parent.is_index;
+        wp.index_domain = parent.index_domain;
+        wp.aligned32 = false;
+        wp.req_align = 1;
+        wp.type_text = std::format("{}<{}, {}>", is_mut ? "region_mut" : "region", elem, *n);
+        wp.elem_text = parent.elem_text;
+        wp.len_text = std::to_string(*n);
+        wp.local = parent.local;
+        wp.slice = true;
+        wp.slice_parent = parent_pi;
+        wp.slot = -1;
+        wp.used = true;
+        const int pi = int(P.params.size());
+        P.params.push_back(std::move(wp));
+        SStmt& s = P.stmts[size_t(id)];
+        s.op = Op::RegionSlice;
+        s.region = pi;
+        s.args.push_back(off);
+        s.uimm = uint64_t(*n);
+        s.obligation = std::format("region.slice {}: [{} .. {} + {}) inside {}", name, trim(c->second[1]), trim(c->second[1]), *n, P.params[size_t(parent_pi)].name);
+    }
+
     // Phase 4.3: a scalar addressed by a field path (nested struct fields `a.b`, literal array elements `a[2]`)
     StructField struct_field(const WParam& r, std::string_view f, std::string_view op) const {
         if (!r.sdecl) fail(std::format("{}: region '{}' is not a region of a @type struct", op, r.name));
@@ -1711,6 +1789,12 @@ private:
             parse_call_direct(st(), c->second, std::nullopt);
             return;
         }
+        if (h.starts_with("call.table(")) {  // v0.1.1 void form
+            auto c = split_call(h, true);
+            if (!c || c->first != "call.table") fail(std::format("malformed '{}'", h));
+            parse_call_table(st(), c->second, std::nullopt);
+            return;
+        }
         if (h.starts_with("cap.")) {  // Phase 2.4 statement form (the u64 result is discarded)
             auto c = split_call(h, false);
             if (!c) fail(std::format("malformed '{}'", h));
@@ -1848,6 +1932,10 @@ private:
         if (colon == std::string_view::npos) fail(std::format("'{}': SSA definitions need a type (%name:type)", lhs));
         if (h.substr(eq + 3).starts_with("local.buf<")) {
             parse_local_buf(id, lhs.substr(0, colon), lhs.substr(colon + 1), h.substr(eq + 3));
+            return;
+        }
+        if (h.substr(eq + 3).starts_with("region.slice(") || h.substr(eq + 3).starts_with("region.slice_mut(")) {
+            parse_region_slice(id, lhs.substr(0, colon), lhs.substr(colon + 1), h.substr(eq + 3));
             return;
         }
         const auto ty = parse_ty(lhs.substr(colon + 1));
@@ -2290,6 +2378,8 @@ private:
                               : "#DE-free: divisor == 0 -> fallback (test; jz guard, xor edx, edx)";
         } else if (op == "call.direct") {
             parse_call_direct(s, a, *ty);
+        } else if (op == "call.table") {
+            parse_call_table(s, a, *ty);
         } else if (op.starts_with("cap.")) {
             parse_cap(s, op, a, *ty);
         } else if (op.starts_with("cast.zext<") || op.starts_with("cast.sext<") || op.starts_with("cast.trunc<")) {
@@ -2329,6 +2419,9 @@ private:
                 {"cast.bitcast_f32_to_u32", CastK::BitF32U32, Ty::F32, Ty::U32}, {"cast.bitcast_u32_to_f32", CastK::BitU32F32, Ty::U32, Ty::F32},
                 {"cast.bitcast_f64_to_u64", CastK::BitF64U64, Ty::F64, Ty::U64}, {"cast.bitcast_u64_to_f64", CastK::BitU64F64, Ty::U64, Ty::F64},
                 {"cast.v8i32_to_v8f32", CastK::V8I32F32, Ty::V8I32, Ty::VF32}, {"cast.v8f32_to_v8i32_trunc", CastK::V8F32I32, Ty::VF32, Ty::V8I32},
+                // v0.1.1: IEEE-754 binary16 (f16) & bfloat16 (bf16) scalar conversions
+                {"cast.f32_to_bf16", CastK::F32BF16, Ty::F32, Ty::U16},     {"cast.bf16_to_f32", CastK::BF16F32, Ty::U16, Ty::F32},
+                {"cast.f32_to_f16", CastK::F32F16, Ty::F32, Ty::U16},       {"cast.f16_to_f32", CastK::F16F32, Ty::U16, Ty::F32},
             };
             const C* cv = nullptr;
             for (const C& x : kCasts) {
@@ -2533,6 +2626,57 @@ private:
         P.has_calls = true;
         s.obligation = std::format("call.direct {} (abi.call_graph: acyclic, depth / stack bounded; @fn proof.stack_bound({}))", f.name,
                                    f.stack_bound);
+    }
+
+    // v0.1.1: call.table(%idx, [fn0, fn1, ...], args...): zero-indirect-branch static-allowlist CFI dispatch.
+    // All targets in [fn0, ...] must be @fns of this @module with identical signatures; %idx must be u64 < K (proven by Tier 2).
+    void parse_call_table(SStmt& s, const std::vector<std::string>& a, std::optional<Ty> result) {
+        if (a.size() < 2) fail("call.table(%idx, [fn0, ...], args...) expected");
+        const Operand idx_op = typed(a[0], Ty::U64, "call.table");
+        const std::string_view tbl = trim(a[1]);
+        if (tbl.size() < 2 || tbl.front() != '[' || tbl.back() != ']') {
+            fail(std::format("call.table: target list '{}' must be [fn0, ...]", tbl));
+        }
+        const auto tnames = split_top(tbl.substr(1, tbl.size() - 2), false);
+        if (tnames.empty() || tnames.size() > 64) fail("call.table: target list must contain 1..64 @fn names");
+        auto squash = [](std::string_view x) {
+            std::string o;
+            for (char ch : x) {
+                if (ch != ' ') o.push_back(ch);
+            }
+            return o;
+        };
+        std::vector<int> targets;
+        const FnSig* first = nullptr;
+        for (const std::string& tn : tnames) {
+            int fi = -1;
+            for (size_t i = 0; i < P.fns.size(); ++i) {
+                if (P.fns[i].name == tn) fi = int(i);
+            }
+            if (fi < 0) fail(std::format("call.table: '{}' is not a @fn of this @module", tn));
+            const FnSig& f = P.fns[size_t(fi)];
+            if (!first) {
+                first = &f;
+            } else {
+                bool same = f.void_ret == first->void_ret && (f.void_ret || f.ret_ty == first->ret_ty) && f.params.size() == first->params.size();
+                for (size_t pi = 0; same && pi < first->params.size(); ++pi) {
+                    const auto& p0 = first->params[pi];
+                    const auto& p1 = f.params[pi];
+                    same = p0.region == p1.region && p0.mut == p1.mut &&
+                           (p0.region ? (squash(p0.elem) == squash(p1.elem) && squash(p0.len) == squash(p1.len)) : p0.ty == p1.ty);
+                }
+                if (!same) fail(std::format("call.table: target '{}' signature differs from '{}'", f.name, first->name));
+            }
+            targets.push_back(fi + 1);
+        }
+        std::vector<std::string> synth;
+        synth.push_back(first->name);
+        for (size_t i = 2; i < a.size(); ++i) synth.push_back(a[i]);
+        parse_call_direct(s, synth, result);
+        s.op = Op::CallTable;
+        s.call_targets = std::move(targets);
+        s.args.insert(s.args.begin(), idx_op);  // s.args[0] = idx; s.args[1..] = call arguments matching s.arg_region[0..]
+        s.obligation = std::format("call.table[{}] (static CFI allowlist, 0 indirect branches, idx < {})", s.call_targets.size(), s.call_targets.size());
     }
 
     // wave.for %iv = LB to UB step S [unroll(U)] [iter(%a = %x, ...) -> (%r, ...)]
@@ -2838,7 +2982,7 @@ public:
         }
         for (size_t i = 0; i < P.params.size(); ++i) {
             const WParam& wp = P.params[i];
-            if (!wp.used) continue;
+            if (!wp.used || wp.slice) continue;
             if (wp.local) {  // Phase 4.3: lea r, [rsp + 16X + off] (the TCB admits it only inside the local area)
                 cur_prov_ = add_prov(std::format("local.buf {} : {}", wp.name, wp.type_text), "abi.spill_frame(auto): frame local area");
                 const int v = new_vreg(false);
@@ -3547,7 +3691,7 @@ private:
                 return;
             }
             switch (us.op) {
-                case Op::For: case Op::While: case Op::If: case Op::Switch: case Op::Call: case Op::CapCall: case Op::StoreScalar:
+                case Op::For: case Op::While: case Op::If: case Op::Switch: case Op::Call: case Op::CallTable: case Op::CapCall: case Op::StoreScalar:
                 case Op::StoreVec: case Op::StoreMasked: case Op::EnumStore: return;
                 default: break;
             }
@@ -3861,7 +4005,7 @@ private:
         }
         for (size_t j = i + 1; j < block.size() && block[j] != at; ++j) {
             switch (P.stmts[size_t(block[j])].op) {
-                case Op::For: case Op::While: case Op::If: case Op::Switch: case Op::Call: case Op::CapCall: case Op::DivChk:
+                case Op::For: case Op::While: case Op::If: case Op::Switch: case Op::Call: case Op::CallTable: case Op::CapCall: case Op::DivChk:
                 case Op::StoreScalar: case Op::StoreVec: case Op::StoreMasked: case Op::EnumStore: return;
                 default: break;
             }
@@ -4854,6 +4998,174 @@ private:
                         def_g(d);
                         return;
                     }
+                    // ---- v0.1.1: branchless bit-exact IEEE-754 bf16 & f16 conversions (no F16C required) ----
+                    case CastK::BF16F32: {
+                        const int x = mov_from(gpr_of(s.args[0]));
+                        ext(x, ExtK::ZX16);
+                        emit(MInst{.op = MOp::ShiftI, .def = x, .rmw = true, .imm = 16, .sub = 4});  // shl x, 16
+                        def_g(vmov_from_gpr(x, false));
+                        return;
+                    }
+                    case CastK::F32BF16: {
+                        const int u = new_vreg(false);
+                        {
+                            MInst m{.op = MOp::VMovToGp, .def = u, .sub = 4};
+                            m.u[0] = vec_of(s.args[0]);
+                            emit(std::move(m));
+                        }
+                        const int qnan = mov_from(u);
+                        shr(qnan, 16);
+                        alu_i(1, qnan, 0x0040);  // quiet NaN: (u >> 16) | 0x0040
+                        const int lsb = mov_from(u);
+                        shr(lsb, 16);
+                        alu_i(4, lsb, 1);
+                        const int res = mov_from(u);
+                        alu_i(0, res, 0x7FFF);
+                        alu_r(0, res, lsb);
+                        shr(res, 16);
+                        const int ax = mov_from(u);
+                        alu_r(4, ax, mov_imm(0x7FFFFFFF));
+                        cmp(ax, mov_imm(0x7F800000));
+                        {
+                            MInst cm{.op = MOp::Cmov, .def = res, .rmw = true, .sub = uint8_t(Cond::A)};
+                            cm.u[0] = qnan;
+                            emit(std::move(cm));
+                        }
+                        ext(res, ExtK::ZX16);
+                        def_g(res);
+                        return;
+                    }
+                    case CastK::F16F32: {
+                        const int h = mov_from(gpr_of(s.args[0]));
+                        ext(h, ExtK::ZX16);
+                        const int sign = mov_from(h);
+                        alu_i(4, sign, 0x8000);
+                        emit(MInst{.op = MOp::ShiftI, .def = sign, .rmw = true, .imm = 16, .sub = 4});
+                        const int exp = mov_from(h);
+                        shr(exp, 10);
+                        alu_i(4, exp, 0x1F);
+                        const int mant = mov_from(h);
+                        alu_i(4, mant, 0x03FF);
+                        const int msh = mov_from(mant);
+                        emit(MInst{.op = MOp::ShiftI, .def = msh, .rmw = true, .imm = 13, .sub = 4});
+                        // normal: ((exp + 112) << 23) | (mant << 13)
+                        const int res = mov_from(exp);
+                        alu_i(0, res, 112);
+                        emit(MInst{.op = MOp::ShiftI, .def = res, .rmw = true, .imm = 23, .sub = 4});
+                        alu_r(1, res, msh);
+                        // exp == 31: Inf (mant == 0) or quiet NaN (0x7FC00000 | (mant << 13))
+                        const int qn = mov_from(msh);
+                        alu_r(1, qn, mov_imm(0x7FC00000));
+                        const int inf = mov_imm(0x7F800000);
+                        test(mant);
+                        {
+                            MInst cm{.op = MOp::Cmov, .def = qn, .rmw = true, .sub = uint8_t(Cond::Z)};
+                            cm.u[0] = inf;
+                            emit(std::move(cm));
+                        }
+                        cmp(exp, mov_imm(31));
+                        {
+                            MInst cm{.op = MOp::Cmov, .def = res, .rmw = true, .sub = uint8_t(Cond::Z)};
+                            cm.u[0] = qn;
+                            emit(std::move(cm));
+                        }
+                        // exp == 0: exact float(mant) * 2^-24 (handles both +/-0 and all 1023 subnormals)
+                        const int fm = new_vreg(true);
+                        {
+                            MInst cv{.op = MOp::VCvtSI, .def = fm, .sub = 0, .l = true};
+                            cv.u[0] = mant;
+                            emit(std::move(cv));
+                        }
+                        const int fsub = new_vreg(true);
+                        {
+                            MInst mul{.op = MOp::VBinSS, .def = fsub, .sub = 0x59, .dbl = false};
+                            mul.u[0] = fm;
+                            mul.u[1] = vmov_from_gpr(mov_imm(0x33800000), false);
+                            emit(std::move(mul));
+                        }
+                        const int sub_u = new_vreg(false);
+                        {
+                            MInst mv{.op = MOp::VMovToGp, .def = sub_u, .sub = 4};
+                            mv.u[0] = fsub;
+                            emit(std::move(mv));
+                        }
+                        test(exp);
+                        {
+                            MInst cm{.op = MOp::Cmov, .def = res, .rmw = true, .sub = uint8_t(Cond::Z)};
+                            cm.u[0] = sub_u;
+                            emit(std::move(cm));
+                        }
+                        alu_r(1, res, sign);
+                        def_g(vmov_from_gpr(res, false));
+                        return;
+                    }
+                    case CastK::F32F16: {
+                        const int u = new_vreg(false);
+                        {
+                            MInst m{.op = MOp::VMovToGp, .def = u, .sub = 4};
+                            m.u[0] = vec_of(s.args[0]);
+                            emit(std::move(m));
+                        }
+                        const int sign = mov_from(u);
+                        shr(sign, 16);
+                        alu_i(4, sign, 0x8000);
+                        const int ax = mov_from(u);
+                        alu_r(4, ax, mov_imm(0x7FFFFFFF));
+                        // normal RNE: t = ax - 0x38000000; body = (t + 0xFFF + ((t >> 13) & 1)) >> 13
+                        const int t = mov_from(ax);
+                        alu_r(5, t, mov_imm(0x38000000));
+                        const int lsb = mov_from(t);
+                        shr(lsb, 13);
+                        alu_i(4, lsb, 1);
+                        const int body = mov_from(t);
+                        alu_i(0, body, 0x0FFF);
+                        alu_r(0, body, lsb);
+                        shr(body, 13);
+                        // subnormal / underflow RNE (ax < 0x38800000): bitcast(|x| + 0.5f) - 0x3F000000
+                        const int fsum = new_vreg(true);
+                        {
+                            MInst add{.op = MOp::VBinSS, .def = fsum, .sub = 0x58, .dbl = false};
+                            add.u[0] = vmov_from_gpr(ax, false);
+                            add.u[1] = vmov_from_gpr(mov_imm(0x3F000000), false);
+                            emit(std::move(add));
+                        }
+                        const int sub_b = new_vreg(false);
+                        {
+                            MInst mv{.op = MOp::VMovToGp, .def = sub_b, .sub = 4};
+                            mv.u[0] = fsum;
+                            emit(std::move(mv));
+                        }
+                        alu_r(5, sub_b, mov_imm(0x3F000000));
+                        cmp(ax, mov_imm(0x38800000));
+                        {
+                            MInst cm{.op = MOp::Cmov, .def = body, .rmw = true, .sub = uint8_t(Cond::B)};
+                            cm.u[0] = sub_b;
+                            emit(std::move(cm));
+                        }
+                        // overflow / Inf (ax >= 0x47800000) -> 0x7C00
+                        const int inf_b = mov_imm(0x7C00);
+                        cmp(ax, mov_imm(0x47800000));
+                        {
+                            MInst cm{.op = MOp::Cmov, .def = body, .rmw = true, .sub = uint8_t(Cond::AE)};
+                            cm.u[0] = inf_b;
+                            emit(std::move(cm));
+                        }
+                        // NaN (ax > 0x7F800000) -> 0x7E00 | ((ax >> 13) & 0x01FF)
+                        const int nan_b = mov_from(ax);
+                        shr(nan_b, 13);
+                        alu_i(4, nan_b, 0x01FF);
+                        alu_i(1, nan_b, 0x7E00);
+                        cmp(ax, mov_imm(0x7F800000));
+                        {
+                            MInst cm{.op = MOp::Cmov, .def = body, .rmw = true, .sub = uint8_t(Cond::A)};
+                            cm.u[0] = nan_b;
+                            emit(std::move(cm));
+                        }
+                        alu_r(1, body, sign);
+                        ext(body, ExtK::ZX16);
+                        def_g(body);
+                        return;
+                    }
                 }
                 return;
             }
@@ -4934,6 +5246,94 @@ private:
                 }
                 emit(std::move(m));
                 if (s.dst >= 0) def_g(mov_from(res));
+                return;
+            }
+            case Op::CallTable: {
+                // v0.1.1: zero-indirect-branch direct-call cascade (preserves no_indirect_branch & wx_cfi in JOT-CERT/6)
+                static constexpr const int* kArgG = kFnArgGpr;
+                const FnSig& f = P.fns[size_t(s.callee - 1)];
+                const int idx_v = gpr_of(s.args[0]);
+                std::vector<std::pair<int, int>> arg_moves;
+                int ng = 0, nf = 0;
+                for (size_t i = 0; i < f.params.size(); ++i) {
+                    const Operand& o = s.args[i + 1];
+                    if (s.arg_region[i]) arg_moves.emplace_back(region_arg(o), -1 - kArgG[ng++]);
+                    else if (is_fscalar(f.params[i].ty)) arg_moves.emplace_back(vec_of(o), nf++);
+                    else arg_moves.emplace_back(gpr_of(o), -1 - kArgG[ng++]);
+                }
+                if (P.hidden_ctx) {
+                    if (cap_ctx_ < 0) fail("internal: hidden KernelCtx argument without a KernelCtx");
+                    arg_moves.emplace_back(cap_ctx_, -1 - int(x64::R10));
+                }
+                int res_v = -1;
+                if (!f.void_ret) {
+                    res_v = new_vreg(is_fscalar(f.ret_ty));
+                    if (is_fscalar(f.ret_ty)) vregs[size_t(res_v)].narrow = true;
+                }
+                const int end_lbl = new_label();
+                const size_t K = s.call_targets.size();
+                for (size_t k = 0; k < K; ++k) {
+                    int next_lbl = -1;
+                    if (k + 1 < K) {
+                        next_lbl = new_label();
+                        cmp(idx_v, mov_imm(int64_t(k)));
+                        jcc(Cond::NZ, next_lbl);
+                    }
+                    MInst m{.op = MOp::Call, .imm = s.call_targets[k]};
+                    for (const auto& [src, reg] : arg_moves) {
+                        const bool vec = reg >= 0;
+                        const int fv = new_vreg(vec);
+                        vregs[size_t(fv)].fixed = vec ? reg : -1 - reg;
+                        vregs[size_t(fv)].narrow = vec;
+                        copy_into(fv, src);
+                        m.ex.push_back(fv);
+                    }
+                    int cres = -1;
+                    if (!f.void_ret) {
+                        cres = new_vreg(is_fscalar(f.ret_ty));
+                        vregs[size_t(cres)].fixed = 0;
+                        vregs[size_t(cres)].narrow = is_fscalar(f.ret_ty);
+                        m.def = cres;
+                    }
+                    emit(std::move(m));
+                    if (!f.void_ret) copy_into(res_v, cres);
+                    if (k + 1 < K) {
+                        jmp(end_lbl);
+                        label(next_lbl);
+                    }
+                }
+                label(end_lbl);
+                if (s.dst >= 0) def_g(res_v);
+                return;
+            }
+            case Op::RegionSlice: {
+                // v0.1.1: zero-copy sub-region view base = base(parent) + off * sizeof(T)
+                const WParam& wp = P.params[size_t(s.region)];
+                const int base = region_base(wp.slice_parent);
+                const Operand& off = s.args[0];
+                int d = -1;
+                if (off.k == Operand::K::Imm) {
+                    const int64_t boff = off.imm * int64_t(wp.es);
+                    if (boff == 0) {
+                        d = mov_from(base);
+                    } else if (boff >= INT32_MIN && boff <= INT32_MAX) {
+                        d = new_vreg(false);
+                        MInst l{.op = MOp::Lea, .def = d};
+                        l.has_mem = true;
+                        l.m = MMem{base, -1, 1, int32_t(boff)};
+                        emit(std::move(l));
+                    } else {
+                        d = mov_from(base);
+                        alu_r(0, d, mov_imm(boff));
+                    }
+                } else {
+                    d = new_vreg(false);
+                    MInst l{.op = MOp::Lea, .def = d};
+                    l.has_mem = true;
+                    l.m = scaled(base, gpr_of(off), int64_t(wp.es), 0);
+                    emit(std::move(l));
+                }
+                param_vreg_[size_t(s.region)] = d;
                 return;
             }
             case Op::CapCall: {

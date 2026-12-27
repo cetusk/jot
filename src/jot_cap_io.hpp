@@ -167,7 +167,7 @@ struct FfiSlot {
     std::string name;
 };
 inline constexpr size_t kFfiSlots = 64;
-inline constexpr size_t kCapHandleSlots = 64;  // slots of the fd, arena and socket tables
+inline constexpr size_t kCapHandleSlots = 256;  // slots of the fd, arena and socket tables (v0.1.1: raised from 64)
 
 // ---- Phase 4.7C (PHASE_4_7_SPEC section C6): deterministic capability record-and-replay (JOT-TRACE/1) ----------------------
 // One gate call as the unit saw it: its sequence number, operation, u64 arguments (a pointer argument is recorded as 0: region
