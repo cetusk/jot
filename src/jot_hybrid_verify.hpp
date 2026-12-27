@@ -12172,9 +12172,21 @@ private:
         std::deque<int> pending;                                 // kind 1: server ends not yet accepted
         std::deque<std::pair<uint64_t, std::string>> dgrams;     // kind 3: (source port, payload)
     };
+    struct ModelWin {
+        bool used = false;
+        uint64_t gen = 1;
+        uint64_t w = 0, h = 0, frames = 0, audio = 0;
+    };
+    struct ModelMmap {
+        bool used = false;
+        uint64_t gen = 1;
+        std::vector<uint8_t> bytes;
+    };
     std::array<ModelFd, 64> fds_{};
     std::array<ModelArena, 64> arenas_{};
     std::array<ModelSock, 64> socks_{};
+    std::array<ModelWin, kWinSlots> wins_{};
+    std::array<ModelMmap, kMmapSlots> mmaps_{};
     std::vector<ModelStream> streams_;
     std::set<std::string> removed_;
     uint64_t arena_bytes_ = 0;
@@ -12826,6 +12838,99 @@ private:
                 if (!x) return fail("cap.bad_handle");
                 *x = ModelExec{false, x->gen + 1, 0};
                 return 0;
+            }
+            // ---- v0.1.2 deterministic reference model for win / mmap / atomic ----
+            case kOpWinOpen: {
+                if (!in_bounds(b[0], w[1], false)) return fail("cap.buffer_bounds");
+                if (w[1] > kWinTitleMax || w[2] == 0 || w[3] == 0 || w[2] > kWinMaxDim || w[3] > kWinMaxDim ||
+                    w[2] * w[3] > kWinMaxPixels) {
+                    return fail("cap.win_args");
+                }
+                const size_t slot = claim(wins_);
+                if (slot == wins_.size()) return fail("cap.handles_exhausted");
+                wins_[slot] = ModelWin{true, wins_[slot].gen, w[2], w[3], 0, 0};
+                return cap_handle(wins_[slot].gen, slot + 1);
+            }
+            case kOpWinPresent: {
+                ModelWin* x = live(wins_, w[0]);
+                if (!x) return fail("cap.bad_handle");
+                if (w[2] > kWinMaxPixels || w[2] > (UINT64_MAX >> 2)) return fail("cap.win_args");
+                const uint64_t nb = w[2] << 2;
+                if (!in_bounds(b[1], nb, false)) return fail("cap.buffer_bounds");
+                if (!bytes_ok(nb)) return fail("cap.quota_exceeded");
+                io_bytes += nb;
+                return ++x->frames;
+            }
+            case kOpWinPollEvent: {
+                if (!in_bounds(b[1], 32, true)) return fail("cap.buffer_bounds");
+                const ModelWin* x = live(wins_, w[0]);
+                if (!x) return fail("cap.bad_handle");
+                const uint64_t ev[4] = {0, 0, 0, 0};
+                std::memcpy(data(b[1]), ev, 32);
+                return 0;
+            }
+            case kOpWinClose: {
+                ModelWin* x = live(wins_, w[0]);
+                if (!x) return fail("cap.bad_handle");
+                *x = ModelWin{false, x->gen + 1, 0, 0, 0, 0};
+                return 0;
+            }
+            case kOpWinAudioWrite: {
+                ModelWin* x = live(wins_, w[0]);
+                if (!x) return fail("cap.bad_handle");
+                if (w[2] > (UINT64_MAX >> 1)) return fail("cap.win_args");
+                const uint64_t nb = w[2] << 1;
+                if (!in_bounds(b[1], nb, false)) return fail("cap.buffer_bounds");
+                if (!bytes_ok(nb)) return fail("cap.quota_exceeded");
+                io_bytes += nb;
+                x->audio += w[2];
+                return w[2];
+            }
+            case kOpMmapOpenRo: {
+                if (!in_bounds(b[0], w[1], false)) return fail("cap.buffer_bounds");
+                if (w[1] == 0 || w[1] > 4096) return fail("cap.bad_path");
+                const std::string path(reinterpret_cast<const char*>(data(b[0])), size_t(w[1]));
+                if (!path_denied(path).empty()) return fail("cap.sandbox_denied");
+                auto f = model_file(path);
+                if (!f) return fail("cap.io_error");
+                const size_t slot = claim(mmaps_);
+                if (slot == mmaps_.size()) return fail("cap.handles_exhausted");
+                mmaps_[slot] = ModelMmap{true, mmaps_[slot].gen, std::move(*f)};
+                return cap_handle(mmaps_[slot].gen, slot + 1);
+            }
+            case kOpMmapSize: {
+                const ModelMmap* m = live(mmaps_, w[0]);
+                if (!m) return fail("cap.bad_handle");
+                return m->bytes.size();
+            }
+            case kOpMmapRead: {
+                if (!in_bounds(b[2], w[3], true)) return fail("cap.buffer_bounds");
+                const ModelMmap* m = live(mmaps_, w[0]);
+                if (!m) return fail("cap.bad_handle");
+                if (w[1] >= m->bytes.size() || w[3] == 0) return 0;
+                const uint64_t take = std::min<uint64_t>(w[3], uint64_t(m->bytes.size()) - w[1]);
+                if (!bytes_ok(take)) return fail("cap.quota_exceeded");
+                if (take) std::memcpy(data(b[2]), m->bytes.data() + w[1], size_t(take));
+                io_bytes += take;
+                return take;
+            }
+            case kOpMmapClose: {
+                ModelMmap* m = live(mmaps_, w[0]);
+                if (!m) return fail("cap.bad_handle");
+                *m = ModelMmap{false, m->gen + 1, {}};
+                return 0;
+            }
+            case kOpAtomicAdd:
+            case kOpAtomicCas: {
+                if ((w[1] & 7u) != 0) return fail("cap.atomic_align");
+                CapBuf slice = b[0];
+                if (w[1] > UINT64_MAX - 8 || !in_bounds(b[0], w[1] + 8, true)) return fail("cap.buffer_bounds");
+                slice.off += w[1];
+                uint64_t cur = 0;
+                std::memcpy(&cur, data(slice), 8);
+                uint64_t next_v = (op == kOpAtomicAdd) ? (cur + w[2]) : (cur == w[2] ? w[3] : cur);
+                std::memcpy(data(slice), &next_v, 8);
+                return cur;
             }
             default: return fail("cap.permission_denied");
         }

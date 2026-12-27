@@ -444,7 +444,7 @@ struct ExeConstHi {
 static_assert(sizeof(ExeConstHi) == 16);
 inline constexpr uint64_t allowed_hi_ops(uint32_t granted_caps) noexcept {
     uint64_t m = 0;
-    for (uint32_t op = kCapOpHiMin; op <= kCapOpLast; ++op) {
+    for (uint32_t op = kCapOpHiMin; op <= kCapOpAotHiLast; ++op) {
         if ((required_cap_bit(op) & granted_caps) != 0) m |= uint64_t(1) << (op - kCapOpHiMin);
     }
     return m;
@@ -6726,7 +6726,7 @@ inline void emit_dispatch_hi(Asm& a, Os os, const ExeConfig& cfg, Asm::Label bas
     // ---- entry: ecx = op id, rdx = &KernelCtx -----------------------------------------------------------------------------
     a.lea(rax, M{rcx, -int32_t(kCapOpHiMin)});
     a.mov32(rax, rax);
-    cmp_j(rax, int32_t(kCapOpLast - kCapOpHiMin), CC::A, base);
+    cmp_j(rax, int32_t(kCapOpAotHiLast - kCapOpHiMin), CC::A, base);
     for (Reg r : kSaved) a.push(r);
     a.alu(Alu::Sub, rsp, kFrame);
     a.lea(rbx, Sym::Data, kCtxAt);
@@ -6769,8 +6769,8 @@ inline void emit_dispatch_hi(Asm& a, Os os, const ExeConfig& cfg, Asm::Label bas
     a.store(hs(offsetof(H, arg4)), rax);
     a.load(rax, M{rbx, abi::cap_arg_offset(5)});
     a.store(hs(offsetof(H, arg5)), rax);
-    std::array<Asm::Label, kCapOpLast - kCapOpHiMin + 1> op{};
-    for (uint32_t k = kCapOpHiMin; k <= kCapOpLast; ++k) {
+    std::array<Asm::Label, kCapOpAotHiLast - kCapOpHiMin + 1> op{};
+    for (uint32_t k = kCapOpHiMin; k <= kCapOpAotHiLast; ++k) {
         op[k - kCapOpHiMin] = a.label();
         if (has(k)) cmp_j(rbp, int32_t(k - kCapOpHiMin), CC::E, op[k - kCapOpHiMin]);
     }

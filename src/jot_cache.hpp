@@ -139,6 +139,8 @@ inline Digest verifier_build_digest() {
     h.update("p410c cap-ops(64..71) cap-op-set(128) hosted(proc,exec)");
     // v0.1.1: Language Core v2 -- call.table static-allowlist CFI dispatch, region.slice/slice_mut, f16/bf16 IEEE-754 casts.
     h.update("v011 call.table(cfi) region.slice(bounds) cast(f16,bf16)");
+    // v0.1.2: native graphics window/audio, sandbox-confined zero-copy read-only mmap & lock-free atomics (ops 72..82).
+    h.update("v012 cap-ops(72..82) hosted(win,mmap,atomic)");
     return h.finish();
 }
 

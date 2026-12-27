@@ -2174,6 +2174,10 @@ inline std::expected<ProjectionReport, std::string> project_unit(const UnitIR& i
         req(kCapExec, "exec: cap.exec_load maps a complete .dll / .so of a pure unit read+execute (never writable) only after sha256(code) == "
                       "the JOT-AOT/1 record == the caller's 64 expected bytes; cap.exec_call checks the bounds, writability and disjointness of "
                       "every slice; no address reaches the unit; refused with an ExePolicy");
+        req(kCapWin, "win: native OS framebuffer window (Win32 GDI / Linux X11 / headless offscreen), input event queue, and PCM audio output; "
+                     "dimensions bounded <= 4096x4096 (<= 16M pixels), generation-tagged handles, buffer bounds re-checked on every call");
+        req(kCapMmap, "mmap: zero-copy read-only OS file mapping (CreateFileMapping/MapViewOfFile or mmap PROT_READ) for multi-GB models/assets; "
+                      "strictly sandbox-confined via SandboxFs (no '..', symlinks, or device names), read-only, bounds-checked slices");
         if (m.granted & kFreestandingCapsMask) {  // Phase 4.9B
             m.sandbox.push_back("freestanding: jot build --format elf-kernel only; __jot_cap_gate reaches the image's own Ring-0 __jot_hal_dispatch "
                                 "(grant bit, buffer bounds, port / MMIO allowlist re-checked on every call); pe-exe, elf-exe and jot run refuse the unit");

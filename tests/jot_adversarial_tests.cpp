@@ -19988,8 +19988,8 @@ std::string hal_program(const Op& op) {
 }
 
 void contracts() {
-    check(kHostedCapsMask==0x31fff && kCapOpHostedLast==54 && kCapSerial==8192 && kCapIrq==16384 &&
-          kCapMmio==32768 && kFreestandingCapsMask==0xe000 && kKnownCapsMask==0x3ffff,"4.9B capability ABI");
+    check(kHostedCapsMask==0xf1fff && kCapOpHostedLast==54 && kCapSerial==8192 && kCapIrq==16384 &&
+          kCapMmio==32768 && kFreestandingCapsMask==0xe000 && kKnownCapsMask==0xfffff,"4.9B/v0.1.2 capability ABI");
     for (uint32_t i=0; i<std::size(ops); ++i) {
         const auto& [grant,call,bounded] = ops[i];
         const std::string label = std::string("4.9B cap.")+call;
@@ -21143,8 +21143,8 @@ void bootstrap(const Run& q) {
 }
 
 void contracts(const Run& q) {
-    q.test(kCapProc==(1u<<16) && kCapExec==(1u<<17) && kHostedCapsMask==0x31fff &&
-           kKnownCapsMask==0x3ffff && kCapOpLast==71,"capability ABI");
+    q.test(kCapProc==(1u<<16) && kCapExec==(1u<<17) && kCapWin==(1u<<18) && kCapMmap==(1u<<19) && kHostedCapsMask==0xf1fff &&
+           kKnownCapsMask==0xfffff && kCapOpAotHiLast==71 && kCapOpLast==82,"capability ABI");
     constexpr std::string_view calls[]{"proc_spawn(V, 1, B, 0, B, 0)","proc_io(1, 1, B, 8, 0)",
         "proc_wait(1, 0, M)","proc_kill(1)","proc_close(1)","exec_load(V, 64, B, 64)",
         "exec_call(1, M, 512)","exec_free(1)"};

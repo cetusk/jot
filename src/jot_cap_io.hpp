@@ -88,6 +88,7 @@
 #include "jot_cap_fs.hpp"  // after winsock2.h
 #include "jot_cap_sys.hpp"
 #include "jot_cap_proc.hpp"
+#include "jot_cap_native.hpp"
 
 #include <immintrin.h>  // Phase 4.4B: _mm_getcsr / _mm_setcsr (a worker runs under the caller's MXCSR)
 
@@ -138,7 +139,8 @@ static_assert(kCapEnv == 64u && kCapAlloc == 128u && kCapNet == 256u && kCapPara
                   kIoCapsMask == (kKnownCapsMask & ~uint32_t(kCapWatchdog)),
               "PHASE_4_4_SPEC section 1 capability bit assignment");
 static_assert(kCapRandom == 2048u && kCapTty == 4096u, "PHASE_4_7_SPEC section A1 capability bit assignment");
-static_assert(kCapProc == 65536u && kCapExec == 131072u && kHostedCapsMask == 0x31FFFu, "PHASE_4_10C_SPEC section 2.1 capability bit assignment");
+static_assert(kCapProc == 65536u && kCapExec == 131072u && kCapWin == 262144u && kCapMmap == 524288u && kHostedCapsMask == 0xF1FFFu,
+              "PHASE_4_10C_SPEC / v0.1.2 capability bit assignment");
 static_assert(kOpStdioWrite == 1 && kOpStdioRead == 2 && kOpFsRead == 3 && kOpFsWrite == 4 && kOpClockNs == 5 && kOpArgsCopy == 6 &&
                   kOpArgsCount == 7 && kOpFsWriteExec == 8,
               "PHASE_2_4_SPEC / PHASE_S2_SPEC capability operation ids");
@@ -360,6 +362,9 @@ struct CapPolicy {
     // count, so a lower limit is visible to a unit that adds something per worker. 0 counts as 1.
     uint64_t max_parallel_threads = kParallelMaxThreads;
     CapTrace* trace = nullptr;  // Phase 4.7C: record or replay every gate call (jot run --record / --replay); nullptr: neither
+    // ---- v0.1.2: native window policy ----
+    bool win_force_headless = false;                      // force headless/offscreen mode even when flags == 0
+    std::vector<std::array<uint64_t, 4>> win_seed_events; // deterministic injected input events [type, code, x, y]
 };
 
 struct CapTelemetry {
@@ -372,6 +377,10 @@ struct CapTelemetry {
     uint64_t last_error_code = 0;
     uint64_t failures = 0;   // failed operations (the dispatcher compares it around a call)
     bool timed_out = false;  // Phase 4.10C: the operation succeeded with 0 because its timeout passed (cap.proc_io): last_error reads Timeout
+    // v0.1.2: native graphics/audio telemetry
+    uint64_t win_frames = 0;
+    uint64_t win_last_frame_hash = 0;
+    uint64_t win_audio_samples = 0;
 };
 
 // =====================================================================================
@@ -427,6 +436,9 @@ struct CapResources {
     // Phase 4.10C: child processes (killed and reaped with the context) and loaded pure-unit libraries
     std::array<cap_detail::ChildProc, kProcSlots> procs{};
     std::array<cap_detail::ExecModule, kExecSlots> execs{};
+    // v0.1.2: native framebuffer windows and zero-copy read-only mmaps
+    std::array<cap_detail::NativeWindow, kWinSlots> wins{};
+    std::array<cap_detail::MmapView, kMmapSlots> mmaps{};
     uint64_t alloc_bytes = 0;  // committed bytes (whole pages) over every live arena
     CapResources() {
         for (File& f : files) f.h = kNoFile;
@@ -470,6 +482,8 @@ struct CapResources {
         }
         for (cap_detail::ChildProc& p : procs) p.close();
         for (cap_detail::ExecModule& m : execs) m.unload();
+        for (cap_detail::NativeWindow& w : wins) w.close();
+        for (cap_detail::MmapView& mm : mmaps) mm.close();
         alloc_bytes = 0;
     }
 };
@@ -2088,6 +2102,123 @@ inline uint64_t dispatch_hi(CapContext& c, uint32_t op_id, const std::array<uint
                 m->unload();
                 return 0;
             }
+            // ---- v0.1.2: native graphics window, PCM audio, zero-copy mmap & lock-free atomics ----
+            case kOpWinOpen: {  // (title, title_len, width, height, flags) -> handle
+                if (!in_bounds(c, a[0], a[1], false)) return fail(c, "cap.buffer_bounds");
+                if (a[1] > kWinTitleMax) return fail(c, "cap.win_args");
+                auto& T = res().wins;
+                const auto it = std::ranges::find_if(T, [](const NativeWindow& w) { return !w.used; });
+                if (it == T.end()) return fail(c, "cap.handles_exhausted");
+                const std::string_view title(a[1] ? reinterpret_cast<const char*>(ptr(a[0])) : "", size_t(a[1]));
+                const uint64_t flags = a[4] | (P.win_force_headless ? 1ull : 0ull);
+                if (a[2] == 0 || a[3] == 0 || a[2] > kWinMaxDim || a[3] > kWinMaxDim) return fail(c, "cap.win_args");
+                if (const char* e = it->open(title, uint32_t(a[2]), uint32_t(a[3]), flags,
+                                             P.win_seed_events.empty() ? nullptr : &P.win_seed_events)) {
+                    return fail(c, e);
+                }
+                return cap_handle(it->gen, uint64_t(it - T.begin()) + 1);
+            }
+            case kOpWinPresent: {  // (handle, pixels:u32[], pixel_count) -> frame_count
+                const uint64_t slot = cap_handle_slot(a[0]);
+                NativeWindow* w = c.res && slot >= 1 && slot <= kWinSlots ? &c.res->wins[size_t(slot - 1)] : nullptr;
+                if (w == nullptr || !w->used || a[0] != cap_handle(w->gen, slot)) return fail(c, "cap.bad_handle");
+                if (a[2] > kWinMaxPixels || a[2] > (std::numeric_limits<uint64_t>::max() >> 2)) return fail(c, "cap.win_args");
+                const uint64_t nbytes = a[2] << 2;
+                if (!in_bounds(c, a[1], nbytes, false)) return fail(c, "cap.buffer_bounds");
+                if (!bytes_ok(nbytes)) return fail(c, "cap.quota_exceeded");
+                const uint64_t fc = w->present(reinterpret_cast<const uint32_t*>(uintptr_t(a[1])), a[2]);
+                c.telemetry.io_bytes += nbytes;
+                ++c.telemetry.win_frames;
+                c.telemetry.win_last_frame_hash = w->last_frame_hash;
+                return fc;
+            }
+            case kOpWinPollEvent: {  // (handle, out u64[4]) -> 0 none | 1 event | 2 closed
+                if (!in_bounds(c, a[1], 32, true)) return fail(c, "cap.buffer_bounds");
+                const uint64_t slot = cap_handle_slot(a[0]);
+                NativeWindow* w = c.res && slot >= 1 && slot <= kWinSlots ? &c.res->wins[size_t(slot - 1)] : nullptr;
+                if (w == nullptr || !w->used || a[0] != cap_handle(w->gen, slot)) return fail(c, "cap.bad_handle");
+                uint64_t ev[4]{};
+                const uint64_t st = w->poll_event(ev);
+                std::memcpy(ptr(a[1]), ev, sizeof(ev));
+                return st;
+            }
+            case kOpWinClose: {  // (handle) -> 0
+                const uint64_t slot = cap_handle_slot(a[0]);
+                NativeWindow* w = c.res && slot >= 1 && slot <= kWinSlots ? &c.res->wins[size_t(slot - 1)] : nullptr;
+                if (w == nullptr || !w->used || a[0] != cap_handle(w->gen, slot)) return fail(c, "cap.bad_handle");
+                w->close();
+                return 0;
+            }
+            case kOpWinAudioWrite: {  // (handle, samples:i16[], sample_count) -> samples_written
+                const uint64_t slot = cap_handle_slot(a[0]);
+                NativeWindow* w = c.res && slot >= 1 && slot <= kWinSlots ? &c.res->wins[size_t(slot - 1)] : nullptr;
+                if (w == nullptr || !w->used || a[0] != cap_handle(w->gen, slot)) return fail(c, "cap.bad_handle");
+                if (a[2] > (std::numeric_limits<uint64_t>::max() >> 1)) return fail(c, "cap.win_args");
+                const uint64_t nbytes = a[2] << 1;
+                if (!in_bounds(c, a[1], nbytes, false)) return fail(c, "cap.buffer_bounds");
+                if (!bytes_ok(nbytes)) return fail(c, "cap.quota_exceeded");
+                const uint64_t written = w->write_audio(reinterpret_cast<const int16_t*>(uintptr_t(a[1])), a[2]);
+                c.telemetry.io_bytes += nbytes;
+                c.telemetry.win_audio_samples += written;
+                return written;
+            }
+            case kOpMmapOpenRo: {  // (path, path_len) -> handle (sandbox-confined read-only mmap)
+                if (!in_bounds(c, a[0], a[1], false)) return fail(c, "cap.buffer_bounds");
+                if (a[1] == 0 || a[1] > 4096) return fail(c, "cap.bad_path");
+                if (P.fs_sandbox_root.empty()) return fail(c, "cap.sandbox_denied: no sandbox root");
+                const std::string_view rel(reinterpret_cast<const char*>(ptr(a[0])), size_t(a[1]));
+                SandboxFs sf(P.fs_sandbox_root, rel);
+                auto fd = sf.open(SandboxFs::Open{.read = true});  // read-only regular file inside sandbox root
+                if (!fd) return fail(c, fd.error());
+                auto& T = res().mmaps;
+                const auto it = std::ranges::find_if(T, [](const MmapView& m) { return !m.used; });
+                if (it == T.end()) return fail(c, "cap.handles_exhausted");
+                if (const char* e = it->open_from_fd(std::move(*fd))) return fail(c, e);
+                return cap_handle(it->gen, uint64_t(it - T.begin()) + 1);
+            }
+            case kOpMmapSize: {  // (handle) -> file_size_bytes
+                const uint64_t slot = cap_handle_slot(a[0]);
+                const MmapView* m = c.res && slot >= 1 && slot <= kMmapSlots ? &c.res->mmaps[size_t(slot - 1)] : nullptr;
+                if (m == nullptr || !m->used || a[0] != cap_handle(m->gen, slot)) return fail(c, "cap.bad_handle");
+                return m->size;
+            }
+            case kOpMmapRead: {  // (handle, offset, out, len) -> bytes_read
+                if (!in_bounds(c, a[2], a[3], true)) return fail(c, "cap.buffer_bounds");
+                const uint64_t slot = cap_handle_slot(a[0]);
+                const MmapView* m = c.res && slot >= 1 && slot <= kMmapSlots ? &c.res->mmaps[size_t(slot - 1)] : nullptr;
+                if (m == nullptr || !m->used || a[0] != cap_handle(m->gen, slot)) return fail(c, "cap.bad_handle");
+                const uint64_t off = a[1], len = a[3];
+                if (off >= m->size || len == 0) return 0;
+                const uint64_t avail = m->size - off;
+                const uint64_t take = std::min(len, avail);
+                if (!bytes_ok(take)) return fail(c, "cap.quota_exceeded");
+                if (take != 0 && m->base != nullptr) std::memcpy(ptr(a[2]), m->base + off, size_t(take));
+                c.telemetry.io_bytes += take;
+                return take;
+            }
+            case kOpMmapClose: {  // (handle) -> 0
+                const uint64_t slot = cap_handle_slot(a[0]);
+                MmapView* m = c.res && slot >= 1 && slot <= kMmapSlots ? &c.res->mmaps[size_t(slot - 1)] : nullptr;
+                if (m == nullptr || !m->used || a[0] != cap_handle(m->gen, slot)) return fail(c, "cap.bad_handle");
+                m->close();
+                return 0;
+            }
+            case kOpAtomicAdd: {  // (buf, off_bytes, delta) -> prev_u64
+                if ((a[1] & 7u) != 0) return fail(c, "cap.atomic_align");
+                if (!slice_in_bounds(c, a[0], a[1], 8, true)) return fail(c, "cap.buffer_bounds");
+                if (((a[0] + a[1]) & 7u) != 0) return fail(c, "cap.atomic_align");
+                std::atomic_ref<uint64_t> cell(*reinterpret_cast<uint64_t*>(uintptr_t(a[0] + a[1])));
+                return cell.fetch_add(a[2], std::memory_order_seq_cst);
+            }
+            case kOpAtomicCas: {  // (buf, off_bytes, expected, desired) -> prev_u64
+                if ((a[1] & 7u) != 0) return fail(c, "cap.atomic_align");
+                if (!slice_in_bounds(c, a[0], a[1], 8, true)) return fail(c, "cap.buffer_bounds");
+                if (((a[0] + a[1]) & 7u) != 0) return fail(c, "cap.atomic_align");
+                std::atomic_ref<uint64_t> cell(*reinterpret_cast<uint64_t*>(uintptr_t(a[0] + a[1])));
+                uint64_t exp = a[2];
+                (void)cell.compare_exchange_strong(exp, a[3], std::memory_order_seq_cst);
+                return exp;
+            }
             default: return fail(c, "cap.permission_denied");
         }
     } catch (...) {
@@ -2105,7 +2236,7 @@ inline bool trace_counted(uint32_t op, size_t k) noexcept {
     switch (op) {
         case kOpStdioRead: return k == 0;
         case kOpArgsCopy: case kOpFsFdRead: case kOpFsFdReadAt: case kOpNetRecv: case kOpNetRecvAt: case kOpNetUdpRecvFrom: return k == 1;
-        case kOpFsRead: case kOpEnvGet: case kOpFsReaddir: case kOpNetResolve: case kOpProcIo: return k == 2;
+        case kOpFsRead: case kOpEnvGet: case kOpFsReaddir: case kOpNetResolve: case kOpProcIo: case kOpMmapRead: return k == 2;
         default: return false;
     }
 }

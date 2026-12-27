@@ -610,17 +610,25 @@ inline std::expected<ExePlan, std::string> make_exe_plan(const EmitInput& in, bo
     // Phase 4.4A: the operations 9..54 and (Phase 4.10C) 64..71 the unit uses (each one's capability is granted: verify_ir / the
     // TCB checked it)
     if (needs_gate && in.ir != nullptr) {
+        std::string host_only_op;
         const auto walk = [&](auto&& self, const std::vector<Stmt>& body) -> void {
             for (const Stmt& stmt : body) {
                 for (const tcb_detail::CapOpUse& u : tcb_detail::find_cap_ops(stmt.head)) {
                     const CapOpInfo* o = cap_op_info(u.name);
                     if (o == nullptr || !cap_op_needs_ext_ctx(o->id) || (o->bits & c.granted_caps) == 0) continue;
+                    if (o->id > kCapOpAotHiLast) {
+                        if (host_only_op.empty()) host_only_op = std::string(o->name);
+                        continue;
+                    }
                     (o->id < kCapOpHiMin ? cfg.ext_ops : cfg.ext_ops_hi) |= uint64_t(1) << (o->id & 63);
                 }
                 self(self, stmt.body);
             }
         };
         for (const Directive& d : in.ir->directives) walk(walk, d.body);
+        if (!host_only_op.empty()) {
+            return err("aot.host_only_cap", "'{}' uses cap.{} (hosted-only v0.1.2 capability; run via 'jot run')", in.unit_name, host_only_op);
+        }
         // the dispatcher of 64..71 works on the state of an extended image and records its failures for cap.last_error
         if (cfg.ext_ops_hi != 0) cfg.ext_ops |= uint64_t(1) << kOpLastError;
     }

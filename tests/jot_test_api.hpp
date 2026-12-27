@@ -12,7 +12,7 @@
 
 namespace jot_tests {
 
-inline constexpr unsigned kTotalSuites = 69;
+inline constexpr unsigned kTotalSuites = 70;
 
 inline void check(bool ok, std::string_view what, std::source_location site = std::source_location::current()) {
     if (!ok) throw std::runtime_error(std::format("{}:{}: {}", site.file_name(), site.line(), what));

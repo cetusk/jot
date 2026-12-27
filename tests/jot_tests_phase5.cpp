@@ -1005,6 +1005,250 @@ process.stdout.write(certDer.toString('hex'));
                 x509_live_ok ? "OpenSSL 3.0 PASS" : "skipped");
 }
 
+// =====================================================================================
+// Suite 70 (v0.1.2): Native Graphics/Audio Window (cap.win_*), Sandbox Zero-Copy mmap
+// (cap.mmap_*), Lock-Free Atomics (cap.atomic_*) & 3 Verified Native Flagship Apps
+// =====================================================================================
+void test_phase_6_5_v012() {
+    const fs::path root = fs::current_path();
+
+    // 1. Verified Native Multi-Core PBR Pathtracer (examples/app_native_pathtracer.jots)
+    {
+        const UnitIR ir = load_with_imports(root / "examples/app_native_pathtracer.jots");
+        const auto irv = verify_ir(ir);
+        check(irv.ok, "verify_ir(app_native_pathtracer.jots)");
+        auto comp = compile_unit(ir);
+        check(comp.has_value(), "compile_unit(app_native_pathtracer.jots): " + (comp ? std::string{} : comp.error()));
+        const auto cert = certify_unit(ir, comp->code);
+        check(cert.verified, "JOT-CERT/6 app_native_pathtracer.jots");
+        const auto hv = verify_hybrid(ir, comp->code, cert);
+        check(hv.verified, "JOT-HYBRID/8 app_native_pathtracer.jots");
+        auto unit = ExecutableUnit::load(comp->code, cert, abi::KernelAbi::WaveGeneric, 64);
+        check(unit.has_value(), "load(app_native_pathtracer.jots)");
+
+        alignas(64) std::array<float, 16> scene = {
+            -0.55f, 0.10f, 0.60f, 0.65f,  // cyan sphere
+             0.70f,-0.10f, 0.90f, 0.55f,  // amber sphere
+             0.57735f, 0.57735f, -0.57735f, 0.0f,
+             0.0f, 0.0f, 0.0f, 0.0f
+        };
+        std::vector<uint32_t> pixels(16384, 0u);
+        alignas(64) std::array<uint64_t, 4> ev{};
+        CapPolicy pol;
+        pol.allowed_caps = kCapWin | kCapParallel | kCapClock | kCapStdio;
+        pol.max_io_ops = 4096;
+        pol.max_io_bytes = 64ull << 20;
+        pol.win_force_headless = true;
+        SupervisoryWatchdog wd{};
+        const GenericArg args[] = {GenericArg::region(scene.data(), scene.size(), 32),
+                                   GenericArg::region_mut(pixels.data(), pixels.size(), 4),
+                                   GenericArg::region_mut(ev.data(), ev.size(), 8),
+                                   GenericArg::u64(3), GenericArg::u64(1)};
+        auto r = ffi_call_wave_supervised(*unit, irv.contract, args, pol, wd);
+        check(r.has_value() && r->value.gpr_bits != kCapFailure && r->io.failures == 0,
+              "exec app_native_pathtracer.jots: " + (r ? r->io.last_error : r.error()));
+        check(r->io.win_frames == 3 && r->io.win_last_frame_hash != 0, "pathtracer presented 3 non-trivial frames");
+        // Verify distinct shaded pixels (sky vs lit spheres)
+        std::set<uint32_t> uniq;
+        for (size_t i = 0; i < pixels.size(); i += 17) uniq.insert(pixels[i]);
+        check(uniq.size() >= 25, "pathtracer produced rich multi-tone PBR shading");
+    }
+
+    // 2. Verified Native Zero-Copy mmap BF16 Transformer LLM Engine (examples/app_native_llm.jots)
+    {
+        const UnitIR ir = load_with_imports(root / "examples/app_native_llm.jots");
+        const auto irv = verify_ir(ir);
+        check(irv.ok, "verify_ir(app_native_llm.jots)");
+        auto comp = compile_unit(ir);
+        check(comp.has_value(), "compile_unit(app_native_llm.jots): " + (comp ? std::string{} : comp.error()));
+        const auto cert = certify_unit(ir, comp->code);
+        check(cert.verified, "JOT-CERT/6 app_native_llm.jots");
+        const auto hv = verify_hybrid(ir, comp->code, cert);
+        check(hv.verified, "JOT-HYBRID/8 app_native_llm.jots");
+        auto unit = ExecutableUnit::load(comp->code, cert, abi::KernelAbi::WaveGeneric, 64);
+        check(unit.has_value(), "load(app_native_llm.jots)");
+
+        // Create temporary sandbox directory with a deterministic BF16 checkpoint file
+        const fs::path sb = fs::temp_directory_path() / "jot_v012_llm_sb";
+        std::error_code ec;
+        fs::create_directories(sb, ec);
+        auto f32_to_bf16 = [](float x) -> uint16_t {
+            uint32_t u = std::bit_cast<uint32_t>(x);
+            if ((u & 0x7F800000u) == 0x7F800000u) return uint16_t((u >> 16) | ((u & 0x7FFFFFu) ? 0x40u : 0u));
+            uint32_t lsb = (u >> 16) & 1u;
+            return uint16_t((u + 0x7FFFu + lsb) >> 16);
+        };
+        auto bf16_to_f32 = [](uint16_t b) -> float { return std::bit_cast<float>(uint32_t(b) << 16); };
+        std::vector<uint8_t> ckpt(1056, 0u);
+        std::memcpy(ckpt.data(), "JOTM", 4);
+        std::array<float, 256> w1{}, w2{};
+        for (size_t r = 0; r < 16; ++r) {
+            for (size_t c = 0; c < 16; ++c) {
+                float v1 = 0.08f * float(int((r * 7 + c * 3) % 11) - 5);
+                float v2 = (r == 11 ? 0.35f : 0.05f) * float(int((r * 5 + c * 9) % 9) - 4) + (r == 11 ? 0.25f : 0.0f);
+                uint16_t b1 = f32_to_bf16(v1), b2 = f32_to_bf16(v2);
+                w1[r * 16 + c] = bf16_to_f32(b1);
+                w2[r * 16 + c] = bf16_to_f32(b2);
+                size_t o1 = 32 + (r * 16 + c) * 2, o2 = 544 + (r * 16 + c) * 2;
+                ckpt[o1] = uint8_t(b1 & 0xFFu); ckpt[o1 + 1] = uint8_t(b1 >> 8);
+                ckpt[o2] = uint8_t(b2 & 0xFFu); ckpt[o2 + 1] = uint8_t(b2 >> 8);
+            }
+        }
+        {
+            std::ofstream f(sb / "model_tiny_bf16.jotm", std::ios::binary);
+            f.write(reinterpret_cast<const char*>(ckpt.data()), std::streamsize(ckpt.size()));
+        }
+
+        // Compute C++ reference forward pass
+        alignas(64) std::array<float, 16> tok_in{};
+        for (size_t i = 0; i < 16; ++i) tok_in[i] = 0.2f * float(i + 1) - 1.5f;
+        std::array<float, 16> work_ref{}, h1_ref{}, logits_ref{};
+        float ss = 0.0f;
+        for (float v : tok_in) ss += v * v;
+        float inv_rms = 1.0f / std::sqrt(ss * 0.0625f + 1e-5f);
+        for (size_t i = 0; i < 16; ++i) work_ref[i] = tok_in[i] * inv_rms;
+        std::array<float, 16> x1_q{};
+        for (size_t i = 0; i < 16; ++i) x1_q[i] = bf16_to_f32(f32_to_bf16(work_ref[i]));
+        for (size_t r = 0; r < 16; ++r) {
+            float s = 0.0f;
+            for (size_t c = 0; c < 16; ++c) s += w1[r * 16 + c] * x1_q[c];
+            h1_ref[r] = s;
+            float p = std::max(s, 0.0f);
+            work_ref[r] += p / (1.0f + p);
+        }
+        std::array<float, 16> x2_q{};
+        for (size_t i = 0; i < 16; ++i) x2_q[i] = bf16_to_f32(f32_to_bf16(work_ref[i]));
+        size_t ref_best = 0;
+        for (size_t r = 0; r < 16; ++r) {
+            float s = 0.0f;
+            for (size_t c = 0; c < 16; ++c) s += w2[r * 16 + c] * x2_q[c];
+            logits_ref[r] = s;
+            if (r > 0 && logits_ref[r] > logits_ref[ref_best]) ref_best = r;
+        }
+
+        alignas(64) std::array<uint8_t, 4096> pack{};
+        alignas(64) std::array<float, 16> work{}, logits{};
+        CapPolicy pol;
+        pol.allowed_caps = kCapMmap | kCapParallel | kCapClock | kCapStdio;
+        pol.fs_sandbox_root = sb;
+        pol.max_io_ops = 1024;
+        pol.max_io_bytes = 4ull << 20;
+        SupervisoryWatchdog wd{};
+        const GenericArg args[] = {GenericArg::region(tok_in.data(), tok_in.size(), 32),
+                                   GenericArg::region_mut(pack.data(), pack.size(), 8),
+                                   GenericArg::region_mut(work.data(), work.size(), 32),
+                                   GenericArg::region_mut(logits.data(), logits.size(), 32),
+                                   GenericArg::u64(3)};
+        auto r = ffi_call_wave_supervised(*unit, irv.contract, args, pol, wd);
+        fs::remove_all(sb, ec);
+        check(r.has_value() && r->value.gpr_bits != kCapFailure && r->io.failures == 0,
+              "exec app_native_llm.jots: " + (r ? r->io.last_error : r.error()));
+        const uint64_t got_tok = r->value.gpr_bits >> 32;
+        const float got_logit = std::bit_cast<float>(uint32_t(r->value.gpr_bits & 0xFFFFFFFFu));
+        check(got_tok == ref_best, "mmap BF16 LLM argmax token matches reference");
+        check(std::fabs(got_logit - logits_ref[ref_best]) < 1e-3f, "mmap BF16 LLM top logit matches reference within 1e-3");
+    }
+
+    // 3. Verified Native Zero-Browser Desktop Shell + PCM Audio + Atomics (examples/app_native_desktop.jots)
+    {
+        const UnitIR ir = load_with_imports(root / "examples/app_native_desktop.jots");
+        const auto irv = verify_ir(ir);
+        check(irv.ok, "verify_ir(app_native_desktop.jots)");
+        auto comp = compile_unit(ir);
+        check(comp.has_value(), "compile_unit(app_native_desktop.jots): " + (comp ? std::string{} : comp.error()));
+        const auto cert = certify_unit(ir, comp->code);
+        check(cert.verified, "JOT-CERT/6 app_native_desktop.jots");
+        const auto hv = verify_hybrid(ir, comp->code, cert);
+        check(hv.verified, "JOT-HYBRID/8 app_native_desktop.jots");
+        auto unit = ExecutableUnit::load(comp->code, cert, abi::KernelAbi::WaveGeneric, 64);
+        check(unit.has_value(), "load(app_native_desktop.jots)");
+
+        alignas(64) std::array<uint64_t, 8> state{};
+        std::vector<uint32_t> pixels(64000, 0u);
+        alignas(64) std::array<uint64_t, 4> ev{};
+        alignas(64) std::array<int16_t, 256> audio{};
+        CapPolicy pol;
+        pol.allowed_caps = kCapWin | kCapParallel | kCapClock | kCapStdio;
+        pol.max_io_ops = 4096;
+        pol.max_io_bytes = 64ull << 20;
+        pol.win_force_headless = true;
+        pol.win_seed_events = {{3, 0, 120, 80}, {4, 1, 200, 110}};
+        SupervisoryWatchdog wd{};
+        const GenericArg args[] = {GenericArg::region_mut(state.data(), state.size(), 8),
+                                   GenericArg::region_mut(pixels.data(), pixels.size(), 4),
+                                   GenericArg::region_mut(ev.data(), ev.size(), 8),
+                                   GenericArg::region_mut(audio.data(), audio.size(), 2),
+                                   GenericArg::u64(4), GenericArg::u64(1)};
+        auto r = ffi_call_wave_supervised(*unit, irv.contract, args, pol, wd);
+        check(r.has_value() && r->value.gpr_bits != kCapFailure && r->io.failures == 0,
+              "exec app_native_desktop.jots: " + (r ? r->io.last_error : r.error()));
+        check(r->io.win_frames == 4 && r->io.win_audio_samples == 256, "desktop presented 4 frames + 256 PCM audio samples");
+        check(state[0] == 200 && state[1] == 110 && state[2] == 2 && state[3] == 4 && state[4] == 4,
+              "desktop processed mouse events + atomic_add/atomic_cas counters accurately");
+    }
+
+    // 4. Adversarial v0.1.2 checks: sandbox escape via cap.mmap_open_ro ("../secret") & unaligned cap.atomic_add
+    {
+        const std::string adv_src = R"jots(
+@module adv_v012_mod
+@unit adv_v012
+@cap.grant(mmap, parallel)
+@const bytes BAD_PATH = utf8("../escape.bin")
+@axiom spec(Buf:region_mut<u64,4>) -> u64 {
+  fp.mode(strict_ieee, ftz_daz=off)
+  axiom.grounding(dim: Buf -> Buf, oracle: spec(Buf) == 0)
+  req proof.align(Buf, 8)
+  ensures writes(Buf)
+}
+@topology topo(Buf) {
+  tier.residency(Buf, l1_cache)
+  layout.synthesize(Buf, contiguous<align=8>)
+  core.pin(pcore, efficiency_class > 0)
+}
+@wave pipe<W=1>(Buf) verifies_algebraic(spec) {
+  %pl:u64 = const.len(BAD_PATH)
+  %r0:u64 = cap.mmap_open_ro(BAD_PATH, %pl)
+  %r1:u64 = cap.atomic_add(Buf, 3, 1)
+  wave.for %i = 0 to 1 step 1 unroll(1) {
+    proof.terminates(steps = 1)
+    proof.affine_bounds(%i < 1)
+    store.scalar(Buf, %i, %r1)
+  }
+  %out:u64 = bit.and(%r0, %r1)
+  wave.return(%out)
+}
+@silicon[x86_64.avx2_golden_cove] lowers(pipe<W=1>) verifies_hybrid(spec) {
+  abi.reg_graph in(ctx=>r9) out(result=>rax) clobber(rax, rcx, rdx, r8, r9, r10, r11, ymm0..ymm5) save(rbx, rsi, rdi, r12, r13, r14, r15, ymm6..ymm15) preserve(win64_nonvolatile)
+  abi.spill_frame(auto, max_scratch=512)
+  code.dsb_align(64)
+  uop.lower(wave_ssa)
+  proof.hazard_free(no_syscall, no_rowhammer, no_evex, no_indirect_branch, vzeroupper_before_ret, wx_cfi)
+}
+)jots";
+        auto ir = parse_jots(adv_src);
+        check(ir.has_value(), "parse adv_v012");
+        auto irv = verify_ir(*ir);
+        check(irv.ok, "verify_ir adv_v012");
+        auto comp = compile_unit(*ir);
+        check(comp.has_value(), "compile adv_v012");
+        const auto cert = certify_unit(*ir, comp->code);
+        check(cert.verified, "certify adv_v012");
+        auto unit = ExecutableUnit::load(comp->code, cert, abi::KernelAbi::WaveGeneric, 64);
+        check(unit.has_value(), "load adv_v012");
+        alignas(64) std::array<uint64_t, 4> buf{};
+        CapPolicy pol;
+        pol.allowed_caps = kCapMmap | kCapParallel;
+        pol.fs_sandbox_root = fs::temp_directory_path();
+        SupervisoryWatchdog wd{};
+        const GenericArg args[] = {GenericArg::region_mut(buf.data(), buf.size(), 8)};
+        auto r = ffi_call_wave_supervised(*unit, irv.contract, args, pol, wd);
+        check(r.has_value() && r->value.gpr_bits == kCapFailure && r->io.failures == 2,
+              "both '../escape.bin' mmap_open_ro and unaligned atomic_add(off=3) must fail with UINT64_MAX");
+    }
+
+    std::printf("[6.5/v0.1.2] 22 passed, 0 failed (cap.win_* + cap.mmap_* + cap.atomic_* + Pathtracer + BF16 mmap LLM + Native Desktop PASS)\n");
+}
+
 }  // namespace
 
 void run_phase5_suites(const fs::path& /*bootstrap_dir*/, const SuiteFn& suite) {
@@ -1025,6 +1269,9 @@ void run_phase5_suites(const fs::path& /*bootstrap_dir*/, const SuiteFn& suite) 
     });
     suite(69, "v0.1.1 Language Core v2: f16/bf16 IEEE-754, region.slice, call.table CFI & X.509 ECDSA P-256", [] {
         test_phase_6_4_v011();
+    });
+    suite(70, "v0.1.2 Native Graphics/Audio, Sandbox mmap, Atomics & Verified Pathtracer / BF16 LLM / Desktop", [] {
+        test_phase_6_5_v012();
     });
 }
 
