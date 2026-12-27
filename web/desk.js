@@ -575,7 +575,11 @@
         '</div>' +
       '</div>' +
       '<div class="jot-win-body"></div>' +
-      '<div class="jot-win-resize" aria-hidden="true"></div>';
+      '<div class="jot-win-edge e-r" data-edge="r" aria-hidden="true"></div>' +
+      '<div class="jot-win-edge e-l" data-edge="l" aria-hidden="true"></div>' +
+      '<div class="jot-win-edge e-b" data-edge="b" aria-hidden="true"></div>' +
+      '<div class="jot-win-edge e-bl" data-edge="bl" aria-hidden="true"></div>' +
+      '<div class="jot-win-resize" data-edge="br" aria-hidden="true"></div>';
 
     el.querySelector('.win-name').textContent = opts.title || opts.id;
     stage.appendChild(el);
@@ -613,33 +617,73 @@
     };
     bar.onpointerdown = ev => {
       if (ev.button !== 0 || ev.target.closest('button, select, input')) return;
+      ev.preventDefault();
       focusWindow(win.id);
       if (win.maximized) return;
-      bar.setPointerCapture(ev.pointerId);
+      document.body.classList.add('os-dragging');
+      try { bar.setPointerCapture(ev.pointerId); } catch {}
       const sx = ev.clientX, sy = ev.clientY, ox = win.x, oy = win.y;
-      bar.onpointermove = mv => {
+      const onMove = mv => {
         const sw2 = stage.clientWidth || 1180, sh2 = stage.clientHeight || 680;
         win.x = Math.max(-win.w + 90, Math.min(sw2 - 90, ox + (mv.clientX - sx)));
         win.y = Math.max(0, Math.min(sh2 - 44, oy + (mv.clientY - sy)));
         el.style.left = win.x + 'px'; el.style.top = win.y + 'px';
       };
-      bar.onpointerup = bar.onpointercancel = () => { bar.onpointermove = null; };
+      const onDone = () => {
+        document.body.classList.remove('os-dragging');
+        window.removeEventListener('pointermove', onMove);
+        window.removeEventListener('pointerup', onDone);
+        window.removeEventListener('pointercancel', onDone);
+      };
+      window.addEventListener('pointermove', onMove);
+      window.addEventListener('pointerup', onDone);
+      window.addEventListener('pointercancel', onDone);
     };
     bar.ondblclick = ev => { if (!ev.target.closest('button')) toggleMaximizeWindow(win.id); };
 
-    const rsz = el.querySelector('.jot-win-resize');
-    rsz.onpointerdown = ev => {
-      ev.stopPropagation(); focusWindow(win.id);
-      if (win.maximized) return;
-      rsz.setPointerCapture(ev.pointerId);
-      const sx = ev.clientX, sy = ev.clientY, ow = win.w, oh = win.h;
-      rsz.onpointermove = mv => {
-        win.w = Math.max(280, ow + (mv.clientX - sx));
-        win.h = Math.max(220, oh + (mv.clientY - sy));
-        el.style.width = win.w + 'px'; el.style.height = win.h + 'px';
+    const bindResizeHandle = handle => {
+      const edge = handle.dataset.edge || 'br';
+      handle.onpointerdown = ev => {
+        if (ev.button !== 0) return;
+        ev.preventDefault();
+        ev.stopPropagation();
+        focusWindow(win.id);
+        if (win.maximized) return;
+        document.body.classList.add('os-dragging');
+        try { handle.setPointerCapture(ev.pointerId); } catch {}
+        const rect = el.getBoundingClientRect();
+        const sx = ev.clientX, sy = ev.clientY;
+        const ox = win.x, ow = rect.width || win.w, oh = rect.height || win.h;
+        const onMove = mv => {
+          const dx = mv.clientX - sx, dy = mv.clientY - sy;
+          if (edge === 'r' || edge === 'br') {
+            win.w = Math.max(280, Math.round(ow + dx));
+            el.style.width = win.w + 'px';
+          }
+          if (edge === 'l' || edge === 'bl') {
+            const nw = Math.max(280, Math.round(ow - dx));
+            win.x = Math.round(ox + (ow - nw));
+            win.w = nw;
+            el.style.left = win.x + 'px';
+            el.style.width = win.w + 'px';
+          }
+          if (edge === 'b' || edge === 'br' || edge === 'bl') {
+            win.h = Math.max(220, Math.round(oh + dy));
+            el.style.height = win.h + 'px';
+          }
+        };
+        const onDone = () => {
+          document.body.classList.remove('os-dragging');
+          window.removeEventListener('pointermove', onMove);
+          window.removeEventListener('pointerup', onDone);
+          window.removeEventListener('pointercancel', onDone);
+        };
+        window.addEventListener('pointermove', onMove);
+        window.addEventListener('pointerup', onDone);
+        window.addEventListener('pointercancel', onDone);
       };
-      rsz.onpointerup = rsz.onpointercancel = () => { rsz.onpointermove = null; };
     };
+    el.querySelectorAll('.jot-win-resize, .jot-win-edge').forEach(bindResizeHandle);
 
     focusWindow(win.id);
     renderRail();
