@@ -4417,6 +4417,10 @@
       panel.appendChild(grp);
     } else {
       panel.appendChild(mkHead(tr('secAbout'), tr('secAboutSub')));
+      const brandHero = document.createElement('div');
+      brandHero.className = 'set-brand-hero';
+      brandHero.innerHTML = '<img src="jot-os-logo.svg" alt="jot OS" class="set-brand-logo"><span class="dim xs-note">Zero-LLVM · Formally Verified Silicon Synthesis OS</span>';
+      panel.appendChild(brandHero);
       const hw = lastHwProbe;
       const kvs = [
         ['OS Edition', 'jot OS 4.16 · Pure-.jots Desktop'],

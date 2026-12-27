@@ -5,12 +5,13 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; style-src 'self'; connect-src 'self' http://127.0.0.1:* http://localhost:* https:; frame-src https:; img-src 'self' data: https:; base-uri 'none'; form-action 'none'">
 <title>jot OS — Autonomous Cognitive Desktop</title>
-<link rel="icon" href="data:,">
+<link rel="icon" type="image/svg+xml" href="favicon.svg">
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
 <header class="bar">
   <div class="brand">
+    <img src="favicon.svg" width="22" height="22" alt="" class="jot-ic">
     <span id="led" class="led"></span>
     <b>jot OS</b>
     <span id="status">booting</span>
@@ -290,12 +291,8 @@
 <section id="view-desk" class="jot-desktop" data-theme="obsidian" hidden aria-label="jot OS Desktop Environment">
   <div class="jot-main-area">
     <aside class="jot-rail-wrap" aria-label="Command rail">
-      <div class="rail-brand" id="rail-brand" title="jot OS">
-        <svg width="24" height="24" viewBox="0 0 32 32" aria-hidden="true">
-          <rect x="2" y="2" width="28" height="28" rx="8" fill="#1b1510" stroke="#f0a848" stroke-opacity=".75" stroke-width="1.4"/>
-          <polygon points="16 6.5 24.5 16 16 25.5 7.5 16" fill="#f0a848" fill-opacity=".22" stroke="#f0a848" stroke-width="1.5"/>
-          <polygon points="16 11.2 20.5 16 16 20.8 11.5 16" fill="#48d4ba"/>
-        </svg>
+      <div class="rail-brand" id="rail-brand" title="jot OS · Quick Launch (Ctrl+K)">
+        <img src="favicon.svg" width="32" height="32" alt="jot OS" class="rail-brand-img">
       </div>
       <nav id="os-rail" class="jot-rail"></nav>
       <div class="rail-foot" id="os-rail-foot" aria-label="System utilities">
@@ -315,7 +312,7 @@
   <footer class="jot-strip" aria-label="OS Status and Control Strip">
     <div class="strip-left">
       <div class="os-menu-wrap">
-        <button id="os-menu-btn" type="button" class="strip-brand"><svg class="jot-ic" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polygon points="12 2.5 21 12 12 21.5 3 12 12 2.5" fill="rgba(240,168,72,0.22)"/><polygon points="12 7.5 16 12 12 16.5 8 12" fill="currentColor" stroke="none"/></svg><span>JOT</span></button>
+        <button id="os-menu-btn" type="button" class="strip-brand"><img src="favicon.svg" width="16" height="16" alt="" class="jot-ic"><span>jot</span></button>
         <div id="os-menu-pop" class="os-menu-pop" hidden>
           <button id="os-menu-settings" type="button"><svg class="jot-ic" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3.2"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.08a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.08a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg><span>Settings</span></button>
           <button id="os-menu-monitor" type="button"><svg class="jot-ic" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><polyline points="2.5 12 6.5 12 9.5 4.5 14.5 19.5 17.5 12 21.5 12"/></svg><span>Resource Monitor &amp; Shield</span></button>
