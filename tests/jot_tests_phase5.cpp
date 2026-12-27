@@ -1852,6 +1852,88 @@ void test_phase_7_1_v015() {
                 passed);
 }
 
+// =====================================================================================
+// Suite 74 (v0.1.6): Standalone Zero-Linker AOT (pe-exe + static PIE elf-exe) with
+//                    cap.mmap_* (77..80), cap.atomic_* (81..82), parallel_for & BF16
+// =====================================================================================
+void test_phase_7_2_v016() {
+    const fs::path root = fs::current_path();
+    int passed = 0;
+
+    // 1. Full 3-tier verification of examples/app_standalone_bf16_mmap.jots
+    const UnitIR ir = load_with_imports(root / "examples/app_standalone_bf16_mmap.jots");
+    const auto irv = verify_ir(ir);
+    check(irv.ok, "verify_ir(examples/app_standalone_bf16_mmap.jots)");
+    auto cu = compile_wave_unit(ir);
+    check(cu.has_value(), "compile_wave_unit(app_standalone_bf16_mmap): " + (cu ? std::string{} : cu.error()));
+    const auto cert = certify_unit(ir, cu->kernel.code, cu->fn_spans);
+    check(cert.verified && cert.granted_caps == (kCapMmap | kCapParallel | kCapStdio),
+          "app_standalone_bf16_mmap JOT-CERT/6 + granted caps");
+    const auto hv = verify_hybrid(ir, cu->kernel.code, cert);
+    check(hv.verified, "app_standalone_bf16_mmap JOT-HYBRID/8 3-tier verification");
+    ++passed;
+
+    // 2. Emit BOTH standalone zero-libc Windows PE (pe-exe) AND Linux static PIE ELF (elf-exe)!
+    auto ei = make_emit(ir, irv.contract, cert, cu->kernel.code);
+    for (const ParallelSlot& w : cert.parallel_workers) {
+        const uint64_t off = w.span < cert.fn_spans.size() ? cert.fn_spans[w.span].offset : 0;
+        ei.parallel.push_back(aot::exe::ParallelRow{off, w.in_bytes, w.out_bytes});
+    }
+    const auto pe = aot::emit_binary(ei, aot::Format::PeExe);
+    check(pe.has_value() && pe->bytes.size() > 2048 && pe->bytes[0] == 'M' && pe->bytes[1] == 'Z',
+          "emit_binary(PeExe, app_standalone_bf16_mmap): " + (pe ? std::string{} : pe.error()));
+    const auto elf = aot::emit_binary(ei, aot::Format::ElfExe);
+    check(elf.has_value() && elf->bytes.size() > 4096 && elf->bytes[0] == 0x7F && elf->bytes[1] == 'E' &&
+              elf->bytes[2] == 'L' && elf->bytes[3] == 'F',
+          "emit_binary(ElfExe, app_standalone_bf16_mmap): " + (elf ? std::string{} : elf.error()));
+    ++passed;
+
+    // 3. LIVE NATIVE EXECUTION of the standalone zero-libc binary (ZERO C++ host, ZERO libc)!
+    const fs::path work_dir = fs::temp_directory_path() / "jot_v016_standalone_run";
+    std::error_code ec;
+    fs::remove_all(work_dir, ec);
+    fs::create_directories(work_dir, ec);
+    struct DirCleanup {
+        fs::path d;
+        ~DirCleanup() { std::error_code e; fs::remove_all(d, e); }
+    } cleanup{work_dir};
+
+    // Write 32 BF16 values of 1.0f (0x3F80 each) -> sum of squares = 32.0f
+    {
+        std::ofstream wf(work_dir / "bf16_weights.bin", std::ios::binary);
+        check(wf.is_open(), "create bf16_weights.bin");
+        std::array<uint16_t, 32> w{};
+        w.fill(0x3F80u);
+        wf.write(reinterpret_cast<const char*>(w.data()), std::streamsize(w.size() * sizeof(uint16_t)));
+    }
+#ifdef _WIN32
+    const fs::path exe_path = work_dir / "app_standalone_bf16_mmap.exe";
+    {
+        std::ofstream ef(exe_path, std::ios::binary);
+        check(ef.is_open(), "write standalone pe-exe");
+        ef.write(reinterpret_cast<const char*>(pe->bytes.data()), std::streamsize(pe->bytes.size()));
+    }
+    const std::string cmd = std::format("cd /d \"{}\" && \"{}\"", work_dir.string(), exe_path.string());
+#else
+    const fs::path exe_path = work_dir / "app_standalone_bf16_mmap";
+    {
+        std::ofstream ef(exe_path, std::ios::binary);
+        check(ef.is_open(), "write standalone elf-exe");
+        ef.write(reinterpret_cast<const char*>(elf->bytes.data()), std::streamsize(elf->bytes.size()));
+    }
+    fs::permissions(exe_path, fs::perms::owner_exec | fs::perms::owner_read | fs::perms::owner_write, ec);
+    const std::string cmd = std::format("cd \"{}\" && \"{}\"", work_dir.string(), exe_path.string());
+#endif
+    const auto [rc, out] = run_cmd_capture(cmd);
+    check(rc == 0, std::format("standalone zero-libc binary exit rc={} (out='{}')", rc, out));
+    check(out.find("PASS mmap=64 atomic=42 cas=99 bf16_ok=1 sb_denied=1") != std::string::npos,
+          "standalone zero-libc binary output mismatch: '" + out + "'");
+    ++passed;
+
+    std::printf("[7.2/v0.1.6] %d passed, 0 failed (Standalone Zero-Libc pe-exe=%zu B + elf-exe=%zu B with mmap + lock-free atomics + parallel BF16 LIVE PASS)\n",
+                passed, pe->bytes.size(), elf->bytes.size());
+}
+
 }  // namespace
 
 void run_phase5_suites(const fs::path& /*bootstrap_dir*/, const SuiteFn& suite) {
@@ -1884,6 +1966,9 @@ void run_phase5_suites(const fs::path& /*bootstrap_dir*/, const SuiteFn& suite) 
     });
     suite(73, "v0.1.5 Compositional Merkle Proof Linking (JOT-COMP-CERT/1) & O(delta) Incremental Multi-Unit Verification", [] {
         test_phase_7_1_v015();
+    });
+    suite(74, "v0.1.6 Standalone Zero-Libc AOT (pe-exe + elf-exe): Native mmap, Lock-Free Atomics & Parallel BF16", [] {
+        test_phase_7_2_v016();
     });
 }
 

@@ -6,6 +6,22 @@ All notable changes to **jot** are documented in this file. Each release summary
 
 ---
 
+## [v0.1.6] - 2026-12-28 — Standalone Zero-Libc AOT Parity (`mmap`, Lock-Free Atomics & Parallel BF16)
+
+`v0.1.6` brings read-only memory-mapped file I/O (`cap.mmap_*`) and hardware lock-free atomics (`cap.atomic_*`) directly into `jot`'s zero-linker, zero-libc standalone executables (`--format pe-exe` on Windows and static PIE `--format elf-exe` on Linux). Certified pure-`.jots` AI and systems applications can now map large read-only weight or asset files, decode BF16 tensors across OS worker threads via `cap.parallel_for`, and coordinate shared counters with hardware `lock xadd`/`lock cmpxchg` inside self-contained ~12–13 KiB binaries with no C++ host, no `libc`, and zero byte perturbation to existing Stage 1 fixed-point binaries.
+
+### Highlights
+
+- **Zero-Libc Standalone `cap.mmap_*` Runtime (ops `77..80`)** (`src/jot_aot_exe_runtime.hpp`, `src/jot_aot_emit.hpp`):
+  Added an isolated, opt-in x86-64 machine-code dispatcher (`emit_dispatch_v016`, emitted only when a unit grants `mmap` or uses `cap.atomic_*`, keeping all existing `DISPATCH_HI` / Stage 1 images byte-identical). Implements `cap.mmap_open_ro`, `cap.mmap_size`, `cap.mmap_read`, and `cap.mmap_close` natively on both Windows (`CreateFileA`, `GetFileSizeEx`, `CreateFileMappingA`, `MapViewOfFile`, `UnmapViewOfFile`, `CloseHandle`) and Linux (raw `openat(AT_FDCWD, O_RDONLY|O_NOFOLLOW)`, `fstat`, `mmap(PROT_READ)`, `munmap`, `close`), enforcing relative-path sandbox validation (rejecting `..`, drive letters, absolute paths, and NUL bytes) and generation-tagged handle slots.
+- **Zero-Libc Hardware Lock-Free Atomics (`cap.atomic_add` / `cap.atomic_cas`, ops `81..82`)** (`src/jot_aot_exe_runtime.hpp`):
+  Added `Asm::lock_cmpxchg` and zero-syscall `lock xadd` / `lock cmpxchg` dispatch inside `emit_dispatch_v016` with strict 8-byte alignment and region-bounds validation (unaligned or out-of-bounds offsets fail closed with `UINT64_MAX`).
+- **Flagship Standalone Parallel BF16 + `mmap` + Atomics App** (`examples/app_standalone_bf16_mmap.jots`):
+  Added a pure-`.jots` standalone application (`@cap.grant(mmap, parallel, stdio)`) that maps a binary BF16 weight file, rejects a `../escape.bin` sandbox traversal attempt, decodes BF16 values across 4 parallel OS worker threads (`cast.bf16_to_f32`), exercises `cap.atomic_add` and `cap.atomic_cas` alongside an adversarial unaligned access check, and prints `PASS mmap=64 atomic=42 cas=99 bf16_ok=1 sb_denied=1`.
+- **Verification**: Added adversarial **Suite 74** (`PASS` on both Windows MSVC `/W4 /WX` and Linux GCC `-Wall -Wextra -Werror`), verifying `app_standalone_bf16_mmap.jots` end-to-end through `JOT-CERT/6` + `JOT-HYBRID/8`, emitting both `pe-exe` (`13,312 B`) and static PIE `elf-exe` (`12,232 B`), executing the standalone zero-libc binary live on each host OS, and preserving the cross-OS Stage 1 fixed point (`SHA-256(jotc2) == SHA-256(jotc3)`) and Linux Peak RSS budgets (`fft_radix4_f32 = 512 KiB`, `jotc = 1,408 KiB`).
+
+---
+
 ## [v0.1.5] - 2026-12-28 — Compositional Merkle Proof Linking (`JOT-COMP-CERT/1`) & $O(\Delta)$ Incremental Verification
 
 `v0.1.5` breaks the monolithic single-unit verification and 2,048-span scale ceiling without weakening any Minimal TCB. Instead of re-verifying an entire multi-unit program on every edit, `jot` now separates each unit's pure `L0 @axiom` contract summary from its replaceable `L1..L3` implementation, verifies units in parallel behind HMAC-authenticated Merkle proof certificates, and links arbitrary DAGs of certified units in microseconds.

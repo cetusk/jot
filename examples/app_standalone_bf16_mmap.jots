@@ -1,0 +1,172 @@
+@module app_standalone_bf16_mmap_mod
+@unit app_standalone_bf16_mmap
+@cap.grant(mmap, parallel, stdio)
+@const bytes WEIGHT_PATH = utf8("bf16_weights.bin")
+@const bytes ESCAPE_PATH = utf8("../escape.bin")
+@const bytes MSG_PASS = utf8("PASS mmap=64 atomic=42 cas=99 bf16_ok=1 sb_denied=1\n")
+@const bytes MSG_FAIL = utf8("FAIL\n")
+
+@fn bf16_decode_worker(begin:u64, end:u64, Raw:region<u8,64>, Out:region_mut<f32,32>, extra:u64) -> u64 {
+  proof.stack_bound(128)
+  %z:u64 = const.u64(0)
+  %keep_e:u64 = bit.and(extra, 0)
+  wave.while iter(%i = begin, %cnt = %z) -> (%i_done, %done) {
+    proof.terminates(max_steps = 32)
+    %go:bool = cmp.lt(%i, end)
+    wave.cond(%go)
+    %ok:bool = cmp.lt(%i, 32)
+    wave.if (%ok) -> (%nc:u64) {
+      %o0:u64 = bit.shl(%i, 1)
+      %o1:u64 = iadd(%o0, 1)
+      proof.bounds(%o0 < 64)
+      proof.bounds(%o1 < 64)
+      %lo:u8 = load.scalar<u8>(Raw, %o0)
+      %hi:u8 = load.scalar<u8>(Raw, %o1)
+      %lo64:u64 = cast.zext<u64>(%lo)
+      %hi64:u64 = cast.zext<u64>(%hi)
+      %his:u64 = bit.shl(%hi64, 8)
+      %b64:u64 = bit.or(%lo64, %his)
+      %bits:u16 = cast.trunc<u16>(%b64)
+      %val:f32 = cast.bf16_to_f32(%bits)
+      %sq:f32 = fmul(%val, %val)
+      store.scalar(Out, %i, %sq)
+      %nc1:u64 = iadd(%cnt, 1)
+      wave.yield(%nc1)
+    }
+    wave.else {
+      wave.yield(%cnt)
+    }
+    %inext:u64 = iadd(%i, 1)
+    wave.yield(%inext, %nc)
+  }
+  %d0:u64 = bit.and(%i_done, 0)
+  %r0:u64 = iadd(%done, %d0)
+  %r1:u64 = iadd(%r0, %keep_e)
+  wave.return(%r1)
+}
+
+@fn test_mmap_load(Raw:region_mut<u8,64>) -> u64 {
+  proof.stack_bound(256)
+  %bad:u64 = const.u64(18446744073709551615)
+  %c0:u64 = const.u64(0)
+  %c1:u64 = const.u64(1)
+  %wlen:u64 = const.len(WEIGHT_PATH)
+  %elen:u64 = const.len(ESCAPE_PATH)
+  %sb_h:u64 = cap.mmap_open_ro(ESCAPE_PATH, %elen)
+  %e_sb:u64 = bit.xor(%sb_h, %bad)
+  %h:u64 = cap.mmap_open_ro(WEIGHT_PATH, %wlen)
+  %h_bad:bool = cmp.eq(%h, %bad)
+  %e_h:u64 = select.scalar(%h_bad, %c1, %c0)
+  %e_open:u64 = bit.or(%e_sb, %e_h)
+  %open_ok:bool = cmp.eq(%e_open, 0)
+  wave.if (%open_ok) -> (%err:u64) {
+    %sz:u64 = cap.mmap_size(%h)
+    %rd:u64 = cap.mmap_read(%h, 0, Raw, 64)
+    %cl:u64 = cap.mmap_close(%h)
+    %e_sz:u64 = bit.xor(%sz, 64)
+    %e_rd:u64 = bit.xor(%rd, 64)
+    %e_cl:u64 = bit.and(%cl, 0)
+    %m0:u64 = bit.or(%e_sz, %e_rd)
+    %m1:u64 = bit.or(%m0, %e_cl)
+    wave.yield(%m1)
+  }
+  wave.else {
+    wave.yield(%c1)
+  }
+  wave.return(%err)
+}
+
+@fn test_atomics(Atom:region_mut<u64,8>) -> u64 {
+  proof.stack_bound(256)
+  %bad:u64 = const.u64(18446744073709551615)
+  %c0:u64 = const.u64(0)
+  store.scalar(Atom, 0, %c0)
+  %a0:u64 = cap.atomic_add(Atom, 0, 10)
+  %a1:u64 = cap.atomic_add(Atom, 0, 32)
+  %a_cur:u64 = load.scalar<u64>(Atom, 0)
+  %cas0:u64 = cap.atomic_cas(Atom, 0, 42, 99)
+  %a_fin:u64 = load.scalar<u64>(Atom, 0)
+  %unaligned:u64 = cap.atomic_add(Atom, 3, 1)
+  %e_a1:u64 = bit.xor(%a1, 10)
+  %e_ac:u64 = bit.xor(%a_cur, 42)
+  %e_c0:u64 = bit.xor(%cas0, 42)
+  %e_af:u64 = bit.xor(%a_fin, 99)
+  %e_un:u64 = bit.xor(%unaligned, %bad)
+  %m0:u64 = bit.or(%a0, %e_a1)
+  %m1:u64 = bit.or(%m0, %e_ac)
+  %m2:u64 = bit.or(%m1, %e_c0)
+  %m3:u64 = bit.or(%m2, %e_af)
+  %m4:u64 = bit.or(%m3, %e_un)
+  wave.return(%m4)
+}
+
+@axiom spec(Raw:region_mut<u8,64>, Out:region_mut<f32,32>, Atom:region_mut<u64,8>) -> u64 {
+  fp.mode(strict_ieee, ftz_daz=off)
+  axiom.grounding(dim: Raw -> Out, oracle: spec(Raw, Out, Atom) >= 0)
+  req region.disjoint_all(Raw, Out, Atom)
+  req proof.align(Raw, 8)
+  req proof.align(Out, 32)
+  req proof.align(Atom, 8)
+  ensures writes(Raw, Out, Atom)
+}
+
+@topology topo(Raw, Out, Atom) {
+  tier.residency(Raw, l1_cache)
+  tier.residency(Out, l1_cache)
+  tier.residency(Atom, l1_cache)
+  layout.synthesize(Raw, contiguous<align=8>)
+  layout.synthesize(Out, contiguous<align=32>)
+  layout.synthesize(Atom, contiguous<align=8>)
+  core.pin(pcore, efficiency_class > 0)
+}
+
+@wave pipe<W=1>(Raw, Out, Atom) verifies_algebraic(spec) {
+  %c0:u64 = const.u64(0)
+  %c1:u64 = const.u64(1)
+  %err_mm:u64 = call.direct(test_mmap_load, Raw)
+  %pcount:u64 = cap.parallel_for(bf16_decode_worker, 32, 4, Raw, Out, 0)
+  %z0:f32 = const.f32(0.0)
+  wave.for %i = 0 to 32 step 1 unroll(1) iter(%acc = %z0) -> (%sum_sq) {
+    proof.terminates(steps = 32)
+    proof.affine_bounds(%i < 32)
+    %v:f32 = load.scalar<f32>(Out, %i)
+    %na:f32 = fadd(%acc, %v)
+    wave.yield(%na)
+  }
+  %err_at:u64 = call.direct(test_atomics, Atom)
+  %e_pc:u64 = bit.xor(%pcount, 32)
+  %lo_exp:f32 = const.f32(31.5)
+  %hi_exp:f32 = const.f32(32.5)
+  %ok_f0:bool = cmp.gt(%sum_sq, %lo_exp)
+  %ok_f1:bool = cmp.lt(%sum_sq, %hi_exp)
+  %e_f0:u64 = select.scalar(%ok_f0, %c0, %c1)
+  %e_f1:u64 = select.scalar(%ok_f1, %c0, %c1)
+  %m0:u64 = bit.or(%err_mm, %err_at)
+  %m1:u64 = bit.or(%m0, %e_pc)
+  %m2:u64 = bit.or(%m1, %e_f0)
+  %m3:u64 = bit.or(%m2, %e_f1)
+  %all_ok:bool = cmp.eq(%m3, 0)
+  wave.if (%all_ok) -> (%rc:u64) {
+    %plen:u64 = const.len(MSG_PASS)
+    %w0:u64 = cap.stdio_write(MSG_PASS, %plen)
+    %k0:u64 = bit.and(%w0, 0)
+    wave.yield(%k0)
+  }
+  wave.else {
+    %flen:u64 = const.len(MSG_FAIL)
+    %w1:u64 = cap.stdio_write(MSG_FAIL, %flen)
+    %k1:u64 = bit.and(%w1, 0)
+    %e1:u64 = iadd(%c1, %k1)
+    wave.yield(%e1)
+  }
+  wave.return(%rc)
+}
+
+@silicon[x86_64.avx2_golden_cove] lowers(pipe<W=1>) verifies_hybrid(spec) {
+  abi.reg_graph in(ctx=>r9) out(result=>rax) clobber(rax, rcx, rdx, r8, r9, r10, r11, ymm0..ymm5) save(rbx, rsi, rdi, r12, r13, r14, r15, ymm6..ymm15) preserve(win64_nonvolatile)
+  abi.spill_frame(auto, max_scratch=512)
+  abi.call_graph(max_depth=4, max_stack_bytes=4096, acyclic=true)
+  code.dsb_align(64)
+  uop.lower(wave_ssa)
+  proof.hazard_free(no_syscall, no_rowhammer, no_evex, no_indirect_branch, vzeroupper_before_ret, wx_cfi)
+}

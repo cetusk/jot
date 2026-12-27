@@ -147,6 +147,7 @@ struct ExeConfig {
     uint32_t granted_caps = 0;
     uint64_t ext_ops = 0;                    // Phase 4.4: bit k set: the unit uses CapOpId k (9..53); 0: the Phase S1 image
     uint64_t ext_ops_hi = 0;                 // Phase 4.10C: bit k - 64 set: the unit uses CapOpId k (64..71)
+    uint64_t ext_ops_v016 = 0;               // v0.1.6: bit k - 77 set: the unit uses CapOpId k (77..82: mmap + atomic)
     uint64_t max_io_ops = kMaxIoOps;         // ExeConst quotas (jot build --max-io-ops / --max-io-mb; UINT64_MAX: unlimited)
     uint64_t max_io_bytes = kMaxIoBytes;
     uint64_t max_alloc_bytes = kMaxAllocBytes;
@@ -169,6 +170,7 @@ struct ExeConfig {
     uint32_t ro_parallel = 0;              // its .rodata offset
     uint32_t ro_alloc = 0;                 // Phase 4.4.5B: .rodata offset of the max_alloc_bytes qword (extended images)
     uint32_t ro_hi = 0;                    // Phase 4.10C: .rodata offset of its ExeConstHi (ext_ops_hi != 0)
+    uint32_t ro_v016 = 0;                  // v0.1.6: .rodata offset of its ExeConstV016 (ext_ops_v016 != 0)
     // Phase 4.5 §3: cap.parallel_for runs on a persistent worker pool (PoolState after ExtState, kWinImportsPool). Phase 4.5B:
     // the Stage 1 DISPATCH_EXT_* blobs carry the same pool (stage1_ext_config), so every extended Stage 1 image has it too.
     bool persistent_pool = true;
@@ -451,6 +453,39 @@ inline constexpr uint64_t allowed_hi_ops(uint32_t granted_caps) noexcept {
 }
 static_assert(allowed_hi_ops(kCapProc) == 0x1F && allowed_hi_ops(kCapExec) == 0xE0 && allowed_hi_ops(kAllCapsMask) == 0);
 
+// ---- v0.1.6: standalone zero-libc cap.mmap_* (77..80) + cap.atomic_* (81..82), see emit_dispatch_v016 ----------------------
+struct V016Mmap {
+    uint64_t live, closes;  // live != 0: occupied; handle generation = closes + 1
+    uint64_t base, size;    // mapped read-only view (0 if 0-byte file) & file length in bytes
+    uint64_t hmap;          // Windows: file-mapping HANDLE (0 on Linux or 0-byte file)
+    uint64_t pad[3];
+};
+static_assert(sizeof(V016Mmap) == 64);
+enum V016Fn : uint32_t { kV16GetFileSizeEx, kV16CreateFileMappingA, kV16MapViewOfFile, kV16UnmapViewOfFile, kV16FnCount };
+inline constexpr std::array<std::string_view, kV16FnCount> kV016FnNames = {
+    "GetFileSizeEx", "CreateFileMappingA", "MapViewOfFile", "UnmapViewOfFile"};
+struct V016State {
+    V016Mmap mmaps[kMmapSlots];
+    uint64_t fn[kV16FnCount];
+    uint64_t ready, slot, tmp[4];
+    uint8_t stat[256];
+    uint8_t path[4104];
+};
+static_assert(std::is_standard_layout_v<V016State> && sizeof(V016State) % 8 == 0);
+struct ExeConstV016 {
+    uint64_t allowed_ops = 0;   // bit k - 77 set: image uses CapOpId k (77..82) and capability granted
+    uint64_t reserved = 0;
+};
+static_assert(sizeof(ExeConstV016) == 16);
+inline constexpr uint64_t allowed_v016_ops(uint32_t granted_caps) noexcept {
+    uint64_t m = 0;
+    for (uint32_t op = kOpMmapOpenRo; op <= kOpAtomicCas; ++op) {
+        if ((required_cap_bit(op) & granted_caps) != 0) m |= uint64_t(1) << (op - kOpMmapOpenRo);
+    }
+    return m;
+}
+static_assert(allowed_v016_ops(kCapMmap) == 0x0Fu && allowed_v016_ops(kCapParallel) == 0x30u);
+
 // ---- Phase 4.5 §3: the persistent cap.parallel_for pool (an extended image with cfg.persistent_pool) ----------------------
 // PoolState follows ExtState (64-byte aligned). The workspace (kParallelMaxThreads blocks of kParallelBlockBytes, mapped once)
 // keeps one block per worker: the Phase 4.4B fields {entry, begin, end, In, Out, extra, &ctx, result, tid, mxcsr} plus
@@ -483,7 +518,7 @@ inline constexpr uint32_t kFutexWaitPrivate = 128, kFutexWakePrivate = 129;
 // Data block layout: KernelCtx | CapRuntimeState | (Windows) argument bytes | (extended) ExtState | (pool) PoolState |
 // (Windows --sandbox) NtState | (Phase 4.10C: operations 64..71) HiState
 struct Layout {
-    uint32_t state_at = kStateAt, tokens_at = kTokensAt, ext_at = 0, bytes = 0, pool_at = 0, nt_at = 0, hi_at = 0;
+    uint32_t state_at = kStateAt, tokens_at = kTokensAt, ext_at = 0, bytes = 0, pool_at = 0, nt_at = 0, hi_at = 0, v016_at = 0;
 };
 // `wide` (Phase 4.4.5): a parameter index >= 7 lives in the KernelCtxExt tail (ctx + 320 + 8k), so CapRuntimeState moves past
 // it exactly as in an extended image; a non-extended unit with <= 7 parameters keeps the 320-byte layout byte for byte.
@@ -525,6 +560,10 @@ inline Layout exe_layout(Os os, const ExeConfig& cfg) noexcept {
     if (cfg.ext_ops_hi != 0) {
         L.hi_at = (L.bytes + 63u) & ~63u;
         L.bytes = L.hi_at + uint32_t(sizeof(HiState));
+    }
+    if (cfg.ext_ops_v016 != 0) {
+        L.v016_at = (L.bytes + 63u) & ~63u;
+        L.bytes = L.v016_at + uint32_t(sizeof(V016State));
     }
     return L;
 }
@@ -844,6 +883,10 @@ public:
     void lock_xadd(const M& m, Reg r) {                               // lock xadd [m], r
         u8(0xF0);
         rm(true, {0x0F, 0xC1}, r, m);
+    }
+    void lock_cmpxchg(const M& m, Reg r) {                            // lock cmpxchg [m], r (compares rax, writes r)
+        u8(0xF0);
+        rm(true, {0x0F, 0xB1}, r, m);
     }
     void dec(Reg d) {
         rex(true, 0, 0, d);
@@ -8930,6 +8973,551 @@ inline void emit_dispatch_hi(Asm& a, Os os, const ExeConfig& cfg, Asm::Label bas
         a.bytes(t);
     }
 }
+
+// =====================================================================================================================
+// v0.1.6: standalone zero-libc dispatcher for cap.mmap_* (77..80) + cap.atomic_* (81..82)
+// =====================================================================================================================
+// Placed in front of emit_dispatch_hi / emit_dispatch ONLY when cfg.ext_ops_v016 != 0 (zero byte impact on all
+// existing Stage 0 / Stage 1 / DISPATCH_HI images!).
+inline void emit_dispatch_v016(Asm& a, Os os, const ExeConfig& cfg, Asm::Label next_disp) {
+    static constexpr Reg kSaved[8] = {rbx, rbp, rsi, rdi, r12, r13, r14, r15};
+    static constexpr int32_t kFrame = 136;
+    const Layout L = exe_layout(os, cfg);
+    const LayoutScope scope(L);
+    const bool win = os == Os::Windows;
+    const auto has = [&](uint32_t op) { return ((cfg.ext_ops_v016 >> (op - kOpMmapOpenRo)) & 1u) != 0; };
+    const auto vs = [&](size_t field, int index = -1, int scale = 8) { return M{rbx, int32_t(L.v016_at + field), index, scale}; };
+    const auto xs = [&](size_t field) { return M{rbx, int32_t(L.ext_at + field)}; };
+    const auto at = [](Reg r, size_t field) { return M{r, int32_t(field)}; };
+    using V = V016State;
+    const auto sys = [&](uint32_t nr) {
+        a.imm(rax, nr);
+        a.syscall();
+    };
+    const auto fn = [&](V016Fn k) { a.call_mem(vs(offsetof(V, fn) + 8 * size_t(k))); };
+    const auto cmp_j = [&](Reg r, int32_t v, CC c, Asm::Label to) {
+        a.alu(Alu::Cmp, r, v);
+        a.jcc(c, to);
+    };
+    const auto zero_j = [&](Reg r, Asm::Label to) {
+        a.test(r, r);
+        a.jcc(CC::E, to);
+    };
+    const auto set_j = [&](Reg r, Asm::Label to) {
+        a.test(r, r);
+        a.jcc(CC::NE, to);
+    };
+    const auto false_j = [&](Asm::Label to) {
+        a.test32(rax, rax);
+        a.jcc(CC::E, to);
+    };
+
+    std::array<Asm::Label, kCapErrKindCount> fail_k{};
+    std::array<bool, kCapErrKindCount> fail_used{};
+    const auto fail_as = [&](uint32_t kind) {
+        if (!fail_used[kind]) fail_k[kind] = a.label();
+        fail_used[kind] = true;
+        return fail_k[kind];
+    };
+    const Asm::Label fail_os = a.label(), done = a.label(), leave = a.label(), record = a.label(), out = a.label(),
+                     bounds = a.label(), find = a.label(), vacant = a.label(), need_fn = a.label();
+    const Asm::Label invalid = fail_as(kErrInvalidArg);
+
+    // ---- entry: ecx = op id, rdx = &KernelCtx -----------------------------------------------------------------------
+    a.lea(rax, M{rcx, -int32_t(kOpMmapOpenRo)});
+    a.mov32(rax, rax);
+    cmp_j(rax, int32_t(kOpAtomicCas - kOpMmapOpenRo), CC::A, next_disp);
+    for (Reg r : kSaved) a.push(r);
+    a.alu(Alu::Sub, rsp, kFrame);
+    a.lea(rbx, Sym::Data, kCtxAt);
+    a.mov32(rbp, rax);
+
+    // 1. Validate KernelCtx & shadow region bounds
+    const Asm::Label bad_context = fail_as(kErrBadContext);
+    a.alu(Alu::Cmp, rdx, rbx);
+    a.jcc(CC::NE, bad_context);
+    a.lea(rax, st(0));
+    a.alu(Alu::Cmp, rax, M{rbx, kCapCtxAt});
+    a.jcc(CC::NE, bad_context);
+    a.load32(rax, M{rbx, kCountAt});
+    a.alu(Alu::Cmp, rax, st(offsetof(CapRuntimeState, region_count)));
+    a.jcc(CC::NE, bad_context);
+    {
+        a.imm(rcx, 0);
+        const Asm::Label loop = a.here();
+        a.load(rax, M{rbx, kBoundsAt, rcx, 8});
+        a.alu(Alu::Cmp, rax, st(offsetof(CapRuntimeState, shadow), rcx));
+        a.jcc(CC::NE, bad_context);
+        a.inc(rcx);
+        cmp_j(rcx, int32_t(3 * abi::kKernelCtxMaxRegions), CC::B, loop);
+    }
+
+    // 2. Permission check (ExeConstV016::allowed_ops)
+    a.lea(r11, Sym::Ro, cfg.ro_v016);
+    a.bt(at(r11, offsetof(ExeConstV016, allowed_ops)), rbp);
+    a.jcc(CC::AE, fail_as(kErrPermissionDenied));
+
+    // 3. Operation quota
+    a.lea(r11, Sym::Ro, cfg.ro_const);
+    a.load(rax, st(offsetof(CapRuntimeState, io_ops)));
+    a.alu(Alu::Cmp, rax, at(r11, offsetof(ExeConst, max_io_ops)));
+    a.jcc(CC::AE, fail_as(kErrQuotaExceeded));
+    a.inc(rax);
+    a.store(st(offsetof(CapRuntimeState, io_ops)), rax);
+    if (win) a.clear_teb_last_error();
+
+    for (size_t k = 0; k < 4; ++k) a.load(kSaved[4 + k], M{rbx, abi::cap_arg_offset(k)});  // r12..r15
+
+    std::array<Asm::Label, kOpAtomicCas - kOpMmapOpenRo + 1> op{};
+    for (uint32_t k = kOpMmapOpenRo; k <= kOpAtomicCas; ++k) {
+        op[k - kOpMmapOpenRo] = a.label();
+        if (has(k)) cmp_j(rbp, int32_t(k - kOpMmapOpenRo), CC::E, op[k - kOpMmapOpenRo]);
+    }
+    a.jmp(fail_as(kErrPermissionDenied));
+
+    const auto check_buf = [&](Reg p, Reg n, bool writable) {
+        a.mov(rdi, p);
+        a.mov(rsi, n);
+        a.imm(rdx, writable ? 1 : 0);
+        a.call(bounds);
+        false_j(fail_as(kErrBufferBounds));
+    };
+
+    // ========================================================================= cap.atomic_add / cap.atomic_cas (81..82)
+    if (has(kOpAtomicAdd) || has(kOpAtomicCas)) {
+        const auto emit_atomic = [&](bool is_cas) {
+            a.bind(op[(is_cas ? kOpAtomicCas : kOpAtomicAdd) - kOpMmapOpenRo]);
+            // r12 = buf, r13 = off_bytes, r14 = delta/expected, r15 = desired
+            a.mov(rax, r13);
+            a.alu(Alu::And, rax, 7);
+            set_j(rax, invalid);
+            a.imm(rax, UINT64_MAX - 8);
+            a.alu(Alu::Cmp, r13, rax);
+            a.jcc(CC::A, fail_as(kErrBufferBounds));
+            a.lea(rsi, M{r13, 8});
+            a.mov(rdi, r12);
+            a.imm(rdx, 1);
+            a.call(bounds);
+            false_j(fail_as(kErrBufferBounds));
+            a.lea(rdi, M{r12, 0, r13, 1});
+            a.mov(rax, rdi);
+            a.alu(Alu::And, rax, 7);
+            set_j(rax, invalid);
+            a.mov(rax, r14);
+            if (is_cas) a.lock_cmpxchg(M{rdi, 0}, r15);
+            else a.lock_xadd(M{rdi, 0}, rax);
+            a.jmp(leave);
+        };
+        if (has(kOpAtomicAdd)) emit_atomic(false);
+        if (has(kOpAtomicCas)) emit_atomic(true);
+    }
+
+    // ========================================================================= cap.mmap_open_ro (77)
+    if (has(kOpMmapOpenRo)) {
+        a.bind(op[kOpMmapOpenRo - kOpMmapOpenRo]);
+        // r12 = path_ptr, r13 = path_len
+        zero_j(r13, invalid);
+        cmp_j(r13, 4096, CC::A, invalid);
+        check_buf(r12, r13, false);
+
+        // Validate relative path (no NUL, no ':', no leading '/' or '\\', no "..") and copy to V016State::path
+        const Asm::Label sb_denied = fail_as(kErrSandboxDenied);
+        const Asm::Label cp_loop = a.label(), cp_done = a.label(), dot_ok = a.label();
+        a.load8(rax, M{r12, 0});
+        cmp_j(rax, '/', CC::E, sb_denied);
+        cmp_j(rax, '\\', CC::E, sb_denied);
+        a.imm(rcx, 0);
+        a.lea(rdi, vs(offsetof(V, path)));
+        a.bind(cp_loop);
+        a.alu(Alu::Cmp, rcx, r13);
+        a.jcc(CC::AE, cp_done);
+        a.load8(rax, M{r12, 0, rcx, 1});
+        zero_j(rax, sb_denied);
+        cmp_j(rax, ':', CC::E, sb_denied);
+        cmp_j(rax, '.', CC::NE, dot_ok);
+        a.lea(rdx, M{rcx, 1});
+        a.alu(Alu::Cmp, rdx, r13);
+        a.jcc(CC::AE, dot_ok);
+        a.load8(rdx, M{r12, 1, rcx, 1});
+        cmp_j(rdx, '.', CC::E, sb_denied);
+        a.bind(dot_ok);
+        a.store8(M{rdi, 0, rcx, 1}, rax);
+        a.inc(rcx);
+        a.jmp(cp_loop);
+        a.bind(cp_done);
+        a.imm(rax, 0);
+        a.store8(M{rdi, 0, rcx, 1}, rax);
+
+        // Claim vacant slot
+        a.lea(rsi, vs(offsetof(V, mmaps)));
+        a.imm(rdx, kMmapSlots);
+        a.call(vacant);
+        zero_j(rax, fail_as(kErrQuotaExceeded));
+        a.mov(rbp, rax);  // rbp = &V016Mmap
+
+        if (win) {
+            const Asm::Label close_fail = a.label(), unmap_close_fail = a.label(), zero_sz = a.label(), map_ok = a.label();
+            a.call(need_fn);
+            false_j(fail_os);
+            // CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, 0, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, 0)
+            a.lea(rcx, vs(offsetof(V, path)));
+            a.imm(rdx, 0x80000000u);
+            a.imm(r8, 1);
+            a.imm(r9, 0);
+            a.imm(rax, 3);
+            a.store(M{rsp, 32}, rax);
+            a.imm(rax, 0x80);
+            a.store(M{rsp, 40}, rax);
+            a.imm(rax, 0);
+            a.store(M{rsp, 48}, rax);
+            a.call_iat(kCreateFileA);
+            a.alu(Alu::Cmp, rax, -1);
+            a.jcc(CC::E, fail_os);
+            a.mov(r14, rax);  // r14 = hFile
+
+            // GetFileSizeEx(hFile, &tmp[0])
+            a.mov(rcx, r14);
+            a.lea(rdx, vs(offsetof(V, tmp)));
+            fn(kV16GetFileSizeEx);
+            false_j(close_fail);
+            a.load(r15, vs(offsetof(V, tmp)));  // r15 = file_size
+            zero_j(r15, zero_sz);
+
+            // CreateFileMappingA(hFile, 0, PAGE_READONLY=2, 0, 0, 0)
+            a.mov(rcx, r14);
+            a.imm(rdx, 0);
+            a.imm(r8, 2);
+            a.imm(r9, 0);
+            a.imm(rax, 0);
+            a.store(M{rsp, 32}, rax);
+            a.store(M{rsp, 40}, rax);
+            fn(kV16CreateFileMappingA);
+            zero_j(rax, close_fail);
+            a.mov(r12, rax);  // r12 = hMap
+
+            // CloseHandle(hFile)
+            a.mov(rcx, r14);
+            a.call_iat(kCloseHandle);
+
+            // MapViewOfFile(hMap, FILE_MAP_READ=4, 0, 0, 0)
+            a.mov(rcx, r12);
+            a.imm(rdx, 4);
+            a.imm(r8, 0);
+            a.imm(r9, 0);
+            a.imm(rax, 0);
+            a.store(M{rsp, 32}, rax);
+            fn(kV16MapViewOfFile);
+            zero_j(rax, unmap_close_fail);
+            a.store_imm(at(rbp, offsetof(V016Mmap, live)), 1);
+            a.store(at(rbp, offsetof(V016Mmap, base)), rax);
+            a.store(at(rbp, offsetof(V016Mmap, size)), r15);
+            a.store(at(rbp, offsetof(V016Mmap, hmap)), r12);
+            a.jmp(map_ok);
+
+            a.bind(zero_sz);
+            a.mov(rcx, r14);
+            a.call_iat(kCloseHandle);
+            a.store_imm(at(rbp, offsetof(V016Mmap, live)), 1);
+            a.store_imm(at(rbp, offsetof(V016Mmap, base)), 0);
+            a.store_imm(at(rbp, offsetof(V016Mmap, size)), 0);
+            a.store_imm(at(rbp, offsetof(V016Mmap, hmap)), 0);
+            a.jmp(map_ok);
+
+            a.bind(close_fail);
+            a.load_teb_last_error(r12);
+            a.mov(rcx, r14);
+            a.call_iat(kCloseHandle);
+            a.store_teb_last_error(r12);
+            a.jmp(fail_os);
+
+            a.bind(unmap_close_fail);
+            a.load_teb_last_error(r13);
+            a.mov(rcx, r12);
+            a.call_iat(kCloseHandle);
+            a.store_teb_last_error(r13);
+            a.jmp(fail_os);
+
+            a.bind(map_ok);
+        } else {
+            const Asm::Label close_fail = a.label(), zero_sz = a.label(), map_ok = a.label();
+            // openat(AT_FDCWD=-100, path, O_RDONLY|O_NOFOLLOW=0x20000, 0)
+            a.imm(rdi, uint64_t(-100));
+            a.lea(rsi, vs(offsetof(V, path)));
+            a.imm(rdx, 0x20000);
+            a.imm(r10, 0);
+            sys(257);
+            a.alu(Alu::Cmp, rax, -4096);
+            a.jcc(CC::A, fail_os);
+            a.mov(r14, rax);  // r14 = fd
+
+            // fstat(fd, &stat)
+            a.mov(rdi, r14);
+            a.lea(rsi, vs(offsetof(V, stat)));
+            sys(5);
+            a.alu(Alu::Cmp, rax, -4096);
+            a.jcc(CC::A, close_fail);
+            a.load(r15, vs(offsetof(V, stat) + 48));  // st_size on x86-64 Linux
+            zero_j(r15, zero_sz);
+
+            // mmap(0, size, PROT_READ=1, MAP_PRIVATE=2, fd, 0)
+            a.imm(rdi, 0);
+            a.mov(rsi, r15);
+            a.imm(rdx, 1);
+            a.imm(r10, 2);
+            a.mov(r8, r14);
+            a.imm(r9, 0);
+            sys(9);
+            a.alu(Alu::Cmp, rax, -4096);
+            a.jcc(CC::A, close_fail);
+            a.mov(r12, rax);
+            a.mov(rdi, r14);
+            sys(3);  // close(fd)
+            a.store_imm(at(rbp, offsetof(V016Mmap, live)), 1);
+            a.store(at(rbp, offsetof(V016Mmap, base)), r12);
+            a.store(at(rbp, offsetof(V016Mmap, size)), r15);
+            a.store_imm(at(rbp, offsetof(V016Mmap, hmap)), 0);
+            a.jmp(map_ok);
+
+            a.bind(zero_sz);
+            a.mov(rdi, r14);
+            sys(3);
+            a.store_imm(at(rbp, offsetof(V016Mmap, live)), 1);
+            a.store_imm(at(rbp, offsetof(V016Mmap, base)), 0);
+            a.store_imm(at(rbp, offsetof(V016Mmap, size)), 0);
+            a.store_imm(at(rbp, offsetof(V016Mmap, hmap)), 0);
+            a.jmp(map_ok);
+
+            a.bind(close_fail);
+            a.mov(r12, rax);
+            a.mov(rdi, r14);
+            sys(3);
+            a.mov(rax, r12);
+            a.jmp(fail_os);
+
+            a.bind(map_ok);
+        }
+        // Return cap_handle(closes + 1, slot)
+        a.load(rax, at(rbp, offsetof(V016Mmap, closes)));
+        a.inc(rax);
+        a.shl(rax, 16);
+        a.alu(Alu::Or, rax, vs(offsetof(V, slot)));
+        a.jmp(leave);
+    }
+
+    // ========================================================================= cap.mmap_size (78)
+    if (has(kOpMmapSize)) {
+        a.bind(op[kOpMmapSize - kOpMmapOpenRo]);
+        a.mov(rdi, r12);
+        a.lea(rsi, vs(offsetof(V, mmaps)));
+        a.imm(rdx, kMmapSlots);
+        a.call(find);
+        zero_j(rax, fail_as(kErrBadHandle));
+        a.load(rax, at(rax, offsetof(V016Mmap, size)));
+        a.jmp(leave);
+    }
+
+    // ========================================================================= cap.mmap_read (79)
+    if (has(kOpMmapRead)) {
+        a.bind(op[kOpMmapRead - kOpMmapOpenRo]);
+        // r12 = handle, r13 = off, r14 = out_ptr, r15 = len
+        check_buf(r14, r15, true);
+        a.mov(rdi, r12);
+        a.lea(rsi, vs(offsetof(V, mmaps)));
+        a.imm(rdx, kMmapSlots);
+        a.call(find);
+        zero_j(rax, fail_as(kErrBadHandle));
+        a.mov(rbp, rax);
+        zero_j(r15, done);
+        a.load(rcx, at(rbp, offsetof(V016Mmap, size)));
+        a.alu(Alu::Cmp, r13, rcx);
+        a.jcc(CC::AE, done);
+        a.alu(Alu::Sub, rcx, r13);  // avail = size - off
+        a.alu(Alu::Cmp, rcx, r15);
+        a.cmov(CC::A, rcx, r15);    // rcx = take = min(len, avail)
+        // Quota check: io_bytes + take <= max_io_bytes
+        a.lea(r11, Sym::Ro, cfg.ro_const);
+        a.load(rax, st(offsetof(CapRuntimeState, io_bytes)));
+        a.load(rdx, at(r11, offsetof(ExeConst, max_io_bytes)));
+        a.alu(Alu::Sub, rdx, rax);
+        a.alu(Alu::Cmp, rcx, rdx);
+        a.jcc(CC::A, fail_as(kErrQuotaExceeded));
+        a.alu(Alu::Add, rax, rcx);
+        a.store(st(offsetof(CapRuntimeState, io_bytes)), rax);
+        a.mov(rax, rcx);
+        a.load(rsi, at(rbp, offsetof(V016Mmap, base)));
+        a.alu(Alu::Add, rsi, r13);
+        a.mov(rdi, r14);
+        a.rep_movsb();
+        a.jmp(leave);
+    }
+
+    // ========================================================================= cap.mmap_close (80)
+    if (has(kOpMmapClose)) {
+        a.bind(op[kOpMmapClose - kOpMmapOpenRo]);
+        a.mov(rdi, r12);
+        a.lea(rsi, vs(offsetof(V, mmaps)));
+        a.imm(rdx, kMmapSlots);
+        a.call(find);
+        zero_j(rax, fail_as(kErrBadHandle));
+        a.mov(rbp, rax);
+        const Asm::Label no_base = a.label(), no_hmap = a.label();
+        if (win) {
+            a.load(rcx, at(rbp, offsetof(V016Mmap, base)));
+            zero_j(rcx, no_base);
+            fn(kV16UnmapViewOfFile);
+            a.bind(no_base);
+            a.load(rcx, at(rbp, offsetof(V016Mmap, hmap)));
+            zero_j(rcx, no_hmap);
+            a.call_iat(kCloseHandle);
+            a.bind(no_hmap);
+        } else {
+            a.load(rdi, at(rbp, offsetof(V016Mmap, base)));
+            zero_j(rdi, no_base);
+            a.load(rsi, at(rbp, offsetof(V016Mmap, size)));
+            sys(11);  // munmap
+            a.bind(no_base);
+        }
+        a.store_imm(at(rbp, offsetof(V016Mmap, live)), 0);
+        a.store_imm(at(rbp, offsetof(V016Mmap, base)), 0);
+        a.store_imm(at(rbp, offsetof(V016Mmap, size)), 0);
+        a.store_imm(at(rbp, offsetof(V016Mmap, hmap)), 0);
+        a.load(rax, at(rbp, offsetof(V016Mmap, closes)));
+        a.inc(rax);
+        a.store(at(rbp, offsetof(V016Mmap, closes)), rax);
+        a.jmp(done);
+    }
+
+    // ---- exit paths & helpers ---------------------------------------------------------------------------------------
+    a.bind(done);
+    a.imm(rax, 0);
+    a.bind(leave);
+    a.imm(rcx, 0);
+    a.jmp(out);
+    for (uint32_t k = 0; k < kCapErrKindCount; ++k) {
+        if (!fail_used[k]) continue;
+        a.bind(fail_k[k]);
+        a.imm(rcx, cap_err_pack(k, 0));
+        a.jmp(record);
+    }
+    a.bind(fail_os);
+    {
+        if (win) {
+            a.load_teb_last_error(rcx);
+        } else {
+            a.imm(rcx, 0);
+            a.alu(Alu::Sub, rcx, rax);
+        }
+        a.imm(r8, kErrIoError);
+        for (const uint32_t e : kCapErrOsNumbers) {
+            const uint32_t k = cap_err_kind_of_os(e, win);
+            if (k == kErrIoError) continue;
+            a.imm(r9, k);
+            a.alu(Alu::Cmp, rcx, int32_t(e));
+            a.cmov(CC::E, r8, r9);
+        }
+        a.shl(r8, 32);
+        a.alu(Alu::Or, rcx, r8);
+    }
+    a.bind(record);
+    a.imm(rax, UINT64_MAX);
+    a.bind(out);
+    a.store(xs(offsetof(ExtState, last_error)), rcx);
+    a.alu(Alu::Add, rsp, kFrame);
+    for (size_t i = std::size(kSaved); i-- > 0;) a.pop(kSaved[i]);
+    a.ret();
+
+    emit_bounds(a, cfg, bounds, kFrame);
+
+    a.bind(find);
+    {
+        const Asm::Label none = a.label();
+        a.mov(rax, rdi);
+        a.alu(Alu::And, rax, 0xFFFF);
+        a.lea(rcx, M{rax, -1});
+        a.alu(Alu::Cmp, rcx, rdx);
+        a.jcc(CC::AE, none);
+        a.shl(rcx, 6);
+        a.alu(Alu::Add, rsi, rcx);
+        a.load(rcx, M{rsi, 0});
+        zero_j(rcx, none);
+        a.load(rcx, M{rsi, 8});
+        a.inc(rcx);
+        a.shl(rcx, 16);
+        a.alu(Alu::Or, rcx, rax);
+        a.alu(Alu::Cmp, rcx, rdi);
+        a.jcc(CC::NE, none);
+        a.mov(rax, rsi);
+        a.ret();
+        a.bind(none);
+        a.imm(rax, 0);
+        a.ret();
+    }
+    a.bind(vacant);
+    {
+        const Asm::Label found = a.label(), next = a.label();
+        a.imm(rcx, 0);
+        a.bind(next);
+        a.inc(rcx);
+        a.load(rax, M{rsi, 0});
+        zero_j(rax, found);
+        a.alu(Alu::Add, rsi, 64);
+        a.alu(Alu::Cmp, rcx, rdx);
+        a.jcc(CC::B, next);
+        a.imm(rax, 0);
+        a.ret();
+        a.bind(found);
+        a.store(vs(offsetof(V, slot)), rcx);
+        a.mov(rax, rsi);
+        a.ret();
+    }
+    a.bind(need_fn);
+    if (win) {
+        const Asm::Label next = a.label(), end = a.label(), names = a.label(), dll = a.label(), ch = a.label(), over = a.label();
+        a.alu(Alu::Sub, rsp, 40);
+        a.imm(rax, 1);
+        a.load(rcx, vs(offsetof(V, ready)));
+        set_j(rcx, end);
+        a.push(r12);
+        a.push(r13);
+        a.push(r14);
+        a.alu(Alu::Sub, rsp, 40);
+        a.lea(rcx, dll);
+        a.call_iat(kLoadLibraryA);
+        zero_j(rax, over);
+        a.mov(r12, rax);
+        a.lea(r13, names);
+        a.imm(r14, 0);
+        a.bind(next);
+        a.mov(rcx, r12);
+        a.mov(rdx, r13);
+        a.call_iat(kGetProcAddress);
+        zero_j(rax, over);
+        a.store(vs(offsetof(V, fn), r14), rax);
+        a.bind(ch);
+        a.load8(rax, M{r13, 0});
+        a.inc(r13);
+        set_j(rax, ch);
+        a.inc(r14);
+        cmp_j(r14, kV16FnCount, CC::B, next);
+        a.store_imm(vs(offsetof(V, ready)), 1);
+        a.imm(rax, 1);
+        a.bind(over);
+        a.alu(Alu::Add, rsp, 40);
+        a.pop(r14);
+        a.pop(r13);
+        a.pop(r12);
+        a.bind(end);
+        a.alu(Alu::Add, rsp, 40);
+        a.ret();
+        a.bind(dll);
+        a.bytes(std::string_view("kernel32.dll\0", 13));
+        a.bind(names);
+        for (const std::string_view s : kV016FnNames) {
+            a.bytes(s);
+            a.bytes(std::string_view("\0", 1));
+        }
+    }
+}
 #endif  // JOT_GENESIS_ONLY: operations 64..71
 
 // ---- the whole .text: _start | __jot_cap_dispatch | 64-byte aligned verified body -------------------------------------------
@@ -8955,6 +9543,12 @@ inline ExeText build_text(Os os, const ExeConfig& cfg, std::span<const uint8_t> 
         a.bind(dispatch);
         T.dispatch_off = a.b.size();
 #ifndef JOT_GENESIS_ONLY
+        if (cfg.ext_ops_v016 != 0) {  // v0.1.6: standalone zero-libc cap.mmap_* (77..80) + cap.atomic_* (81..82)
+            const Asm::Label next = a.label();
+            emit_dispatch_v016(a, os, cfg, next);
+            a.align(16);
+            a.bind(next);
+        }
         if (cfg.ext_ops_hi != 0) {  // Phase 4.10C: the gate enters the dispatcher of the operations 64..71 in front of it
             const Asm::Label base = a.label();
             emit_dispatch_hi(a, os, cfg, base);

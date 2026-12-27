@@ -6,6 +6,22 @@
 
 ---
 
+## [v0.1.6] - 2026-12-28 — スタンドアロン・ゼロ libc AOT 機能拡張（`mmap`・ロックフリー原子命令・並列 BF16）
+
+`v0.1.6` では、読み取り専用メモリマップ I/O（`cap.mmap_*`）およびハードウェア・ロックフリー原子演算（`cap.atomic_*`）を、`jot` のリンカ不要・ゼロ libc スタンドアロン実行ファイル（Windows `pe-exe` / Linux 静的 PIE `elf-exe`）へネイティブ統合しました。これにより、形式検証済みの純粋 `.jots` AI・システムアプリが C++ ホストも `libc` も一切使わない約 12〜13 KiB の単一バイナリとして動作し、大容量重みファイルの `mmap` 読み込み・OS ワーカースレッド並列 BF16 展開（`cap.parallel_for`）・`lock xadd`/`lock cmpxchg` 同期を完結できます。既存の Stage 1 不動点バイナリには 1 バイトの影響も与えません。
+
+### 主な変更点
+
+- **ゼロ libc スタンドアロン `cap.mmap_*` ランタイム（ops `77..80`）**（`src/jot_aot_exe_runtime.hpp`, `src/jot_aot_emit.hpp`）:
+  `mmap` 権限または `cap.atomic_*` を使うユニットにのみ有効化される独立 x86-64 機械語ディスパッチャ `emit_dispatch_v016` を追加し、既存の `DISPATCH_HI` / Stage 1 イメージとの完全なバイト一致を維持しました。Windows（`CreateFileA`・`GetFileSizeEx`・`CreateFileMappingA`・`MapViewOfFile`・`UnmapViewOfFile`・`CloseHandle`）および Linux（生システムコール `openat(AT_FDCWD, O_RDONLY|O_NOFOLLOW)`・`fstat`・`mmap(PROT_READ)`・`munmap`・`close`）の両方で `cap.mmap_open_ro` / `mmap_size` / `mmap_read` / `mmap_close` を実装し、相対パス検証（`..`・絶対パス・ドライブ文字・NUL バイトの拒否）と世代タグ付きハンドル管理を強制します。
+- **ゼロ libc ハードウェア・ロックフリー原子演算（`cap.atomic_add` / `cap.atomic_cas`, ops `81..82`）**（`src/jot_aot_exe_runtime.hpp`）:
+  `Asm::lock_cmpxchg` を追加し、システムコールを介さない `lock xadd` / `lock cmpxchg` ディスパッチを実装しました。8 バイト境界アラインメントとリージョン境界を毎回厳格に検証し、非アラインまたは範囲外アクセスは `UINT64_MAX` でフェイルクローズします。
+- **スタンドアロン並列 BF16 + `mmap` + 原子演算実証アプリ**（`examples/app_standalone_bf16_mmap.jots`）:
+  `@cap.grant(mmap, parallel, stdio)` を持つ純粋 `.jots` アプリを追加しました。バイナリ BF16 重みファイルのマップ読み込み、`../escape.bin` 脱出試行の拒否、4 スレッド `cap.parallel_for` での `cast.bf16_to_f32` 並列展開、`cap.atomic_add` / `cap.atomic_cas` および非アライン拒否を検証し、`PASS mmap=64 atomic=42 cas=99 bf16_ok=1 sb_denied=1` を出力します。
+- **検証**: 敵対的テスト **Suite 74**（Windows MSVC `/W4 /WX` & Linux GCC `-Wall -Wextra -Werror` 警告 0 で PASS）を追加し、`app_standalone_bf16_mmap.jots` の `JOT-CERT/6` + `JOT-HYBRID/8` 完全検証、`pe-exe`（13,312 B）および静的 PIE `elf-exe`（12,232 B）の出力と各ホスト OS での実機単独実行、ならびにクロス OS Stage 1 不動点（`SHA-256(jotc2) == SHA-256(jotc3)`）と Linux Peak RSS 予算（`fft_radix4_f32 = 512 KiB`, `jotc = 1,408 KiB`）の維持を確認しました。
+
+---
+
 ## [v0.1.5] - 2026-12-28 — 構成的 Merkle 証明リンク (`JOT-COMP-CERT/1`) & $O(\Delta)$ 差分検証
 
 `v0.1.5` では、いかなる Minimal TCB も緩めることなく、モノリシックな単一ユニット検証および 2,048 関数スパン上限というスケールの壁を突破しました。プログラム全体を毎回再検証する代わりに、各ユニットの純粋な `L0 @axiom` 契約要約と使い捨て可能な `L1..L3` 実装を分離し、HMAC 認証済み Merkle 証明キャッシュの上で複数ユニットを並列検証・マイクロ秒オーダーで構成リンクします。
