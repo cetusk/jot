@@ -6,6 +6,27 @@
 
 ---
 
+## [v0.2.0] - 2026-12-28 — 実機ゼロトラスト GPU 実行（Ada Tensor Core BF16 GEMM 35.5 TFLOP/s・ゼロ SDK Vulkan 1.3 コンピュートランタイム）
+
+`v0.2.0` では、`jot` のゼロ LLVM GPU スタックを CPU エミュレーション中心の検証から、**実機 NVIDIA CUDA（`sm_89` Ada Lovelace Tensor Core）および実機 Khronos Vulkan 1.3 Compute（`vulkan-1.dll` / `libvulkan.so.1`）の双方でのライブ実行**へ引き上げました。同時に、GPU 非搭載の CI ランナーや `CUDA_VISIBLE_DEVICES=-1` 指定時には 100% 決定論的な CPU エミュレータへ自動フォールバックする設計を維持しています。なお、以下の実機 GPU 計測値はすべてローカル PC の **NVIDIA GeForce RTX 4070 Ti SUPER**（`sm_89`, 66 SMs, 16 GB GDDR6X, ドライバ 610.88 / CUDA 13.3, Vulkan 1.4.341）での実測であり、共有クラウド環境である Google Colab（Tesla T4）での計測値とは明確に区別して記載しています。
+
+### 主な変更点
+
+- **ゼロ SDK Vulkan 1.3 コンピュート・ドライバランタイム**（`src/jot_vulkan_runtime.hpp`）:
+  Vulkan SDK のヘッダやリンクライブラリを一切使わず、`vulkan-1.dll`（Windows）または `libvulkan.so.1`（Linux）を動的解決するスタンドアロン Vulkan コンピュートランタイム（`jot::vk::VulkanCompute`）を実装しました。`dispatch_verified_spirv()` は `vkCreateShaderModule` を呼ぶ**前**に必ず独立 Minimal TCB `JOT-SPIRV-CERT/1`（`spirv::verify_spirv_kernel`）で生 SPIR-V バイナリを検証し、未認証・改ざんバイナリを GPU ドライバへ渡すことなくフェイルクローズで拒否します（`JOT_VULKAN_DISABLE=1` / `CUDA_VISIBLE_DEVICES=-1` に対応）。
+- **`@cap.grant(gpu)` デュアル ISA ブリッジの実機ハードウェア高速化**（`src/jot_cap_gpu.hpp`）:
+  `cap.gpu_dispatch_ptx` が認証済みバイナリ SPIR-V 1.3 を実機 Vulkan 1.3 GPU へ直接ディスパッチし、GPU 非搭載時や無効化時はロックステップ CPU SPIR-V エミュレータへ透過的にフォールバックするよう拡張しました。世代タグ付き `GpuBuffer` 管理・書き込みエイリアス禁止・改ざん時 `cap.gpu_cert_denied` 拒否はそのまま維持されます。
+- **レジスタ転送最適化 Ada Tensor Core BF16 GEMM（実測 `35.54 TFLOP/s`・誤差 `0`）**（`src/jot_ptx_compiler.hpp`, `kernels/gpu_tensorcore_gemm_bf16.jots`, `kernels/gpu_tensorcore_gemm_bf16_tiled.jots`）:
+  PTX コンパイラに安全な破棄可能 L3 最適化パス（`detect_mma_reg_tiles` / `try_mma_reg_forward`）を追加し、`gpu.mma_m16n8k16_{bf16,f16}` のプライベート累積出力を共有メモリ経由せずワープのレジスタへ直接転送するようにしました。`L0 @axiom`・`L2 @wave`・`JOT-PTX-CERT/1` を一切変更・緩和せずに K ステップあたり 32 命令の `st.shared.f32`/`ld.shared.f32` と 4-way バンク衝突を除去しています。あわせて、4 ワープ `64×32` CTA タイル＋2×2 レジスタフラグメント再利用を行う `kernels/gpu_tensorcore_gemm_bf16_tiled.jots` を追加しました。
+- **実機 RTX 4070 Ti SUPER（`sm_89` / Vulkan `1.4.341`）計測結果**（`src/jot_bench.cpp` `jot bench --gpu`）:
+  - `gpu_tensorcore_gemm_bf16_tiled`（ゼロ LLVM PTX `sm_89`, `mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32`）: `1024³` で **`29.96 TFLOP/s`**（`71.7 µs`）、`2048³` で **`35.54 TFLOP/s`**（`483.3 µs`）、`4096³` で **`33.05 TFLOP/s`**（`4.16 ms`）、いずれも **`max|gpu-ref| = 0`（ビット完全一致）**（レジスタ転送前の `16.4–18.2 TFLOP/s` から約 `1.8×` 高速化、FP32 `gpu_gemm_f32` の `8.46 TFLOP/s` 比で `4.2×` 高速）。
+  - `gpu_pathtracer_4k`: 実機 Vulkan 1.3 で **`0.295 ms`**（CPU エミュレータ比・実機 CUDA `sm_89` 比ともにチャネル差分 `0`）。
+  - `gpu_shared_reduce_f32`（`Workgroup` 共有メモリ＋`OpControlBarrier`＋`PushConstant`＋`wave.if`/`wave.for`）: 実機 Vulkan 1.3 で **`0.116 ms`**（参照値比誤差 `0`・実機 CUDA `sm_89` と完全一致）。
+  - `jot bench --gpu` 全 55 ケース CUDA 実機パリティ PASS（`gpu_gemm_f32` `8,456 GFLOP/s`、`gpu_flash_attn_f32` `1,440 GFLOP/s`、`gpu_rigid_step_f32` `1,725 GB/s`、`gpu_physics_broadphase_f32` `295–330 Gpair/s`、`GpuRtBridge` 300/300 & 60/60 フレーム ビット完全一致）。
+- **検証**: 敵対的テスト **Suite 78**（全 78 スイート）を追加し、Windows MSVC `/W4 /WX`（RTX 4070 Ti SUPER 実機 CUDA＋Vulkan モードおよび `CUDA_VISIBLE_DEVICES=-1` CPU フォールバックモードの双方）および Linux GCC `-Wall -Wextra -Werror`（警告 0・CPU フォールバックモード）で PASS を確認しました。
+
+---
+
 ## [v0.1.9] - 2026-12-28 — 実機 QEMU ゼロトラスト・ベアメタル `jot OS v4`（マルチプロセス Ring-3 IPC・Merkle ブロックストア・VirtIO-blk/gpu/net）
 
 `v0.1.9` は純粋 `jot` 次世代ロードマップ 5 段階の総仕上げとして、リンカ不要のベアメタル x86-64 カーネル（`--format elf-kernel`）を単一 Ring-3 テストからマルチプロセス・ケイパビリティ隔離マイクロカーネルへ進化させました。実機 `qemu-system-x86_64` 上でプリエンプティブ PIT IRQ0 タイマ割り込み・ハードウェアガード隔離された 2 本の Ring-3 タスク間 `syscall`/`sysretq` IPC・ゼロアロケーション RFC 6234 SHA-256 Merkle ブロックストア（改ざん検知付き）・VirtIO-blk / VirtIO-gpu / VirtIO-net 3 デバイス列挙を完全実証しています。

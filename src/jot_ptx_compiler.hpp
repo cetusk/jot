@@ -362,6 +362,8 @@ private:
     std::vector<PInst> prologue_;  // parameter / tile-base loads, placed before the body
     std::string cur_src_;          // the @wave statement being lowered (provenance)
     std::vector<PtxProvenance> prov_;
+    std::set<std::string, std::less<>> mma_reg_tiles_;
+    std::map<std::string, std::pair<std::string, uint64_t>, std::less<>> add_const_;
 
     // ---------------------------------------------------------------- contract
     void parse_signature(PtxBuildResult& R) {
@@ -750,8 +752,128 @@ private:
                 continue;
             }
             if (s.has_block) fail(std::format("unknown block statement '{}'", h));
+            if (try_mma_reg_forward(body, i)) continue;
             simple(h);
         }
+    }
+
+    bool idx_matches_offset(const std::string& idx, const std::string& base, uint64_t off) const {
+        if (off == 0) return idx == base;
+        auto it = add_const_.find(idx);
+        return it != add_const_.end() && it->second.first == base && it->second.second == off;
+    }
+
+    bool match_mma_tuple(const std::vector<Stmt>& body, size_t i, std::string& out_tile, std::string& out_base,
+                         std::string& out_op, std::vector<std::string>& out_args, std::array<std::string, 4>& out_defs) const {
+        if (i + 4 >= body.size() || body[i].has_block) return false;
+        const auto [mlhs, mrhs] = split_def(body[i].head);
+        if (!mlhs.empty()) return false;
+        const auto mc = parse_call(mrhs, false);
+        if (!mc || (mc->name != "gpu.mma_m16n8k16_bf16" && mc->name != "gpu.mma_m16n8k16_f16") || mc->args.size() != 12) return false;
+        const std::string& tile = mc->args[0];
+        const std::string& base = mc->args[1];
+        if (!tiles_.contains(tile)) return false;
+        for (size_t k = 0; k < 4; ++k) {
+            if (body[i + 1 + k].has_block) return false;
+            const auto [lhs, rhs] = split_def(body[i + 1 + k].head);
+            const size_t colon = lhs.find(':');
+            if (colon == std::string::npos || trim(std::string_view(lhs).substr(colon + 1)) != "f32") return false;
+            const auto lc = parse_call(rhs, false);
+            if (!lc || lc->name != "shared.load<f32>" || lc->args.size() != 2) return false;
+            if (lc->args[0] != tile || !idx_matches_offset(lc->args[1], base, k)) return false;
+            out_defs[k] = lhs.substr(0, colon);
+        }
+        out_tile = tile;
+        out_base = base;
+        out_op = mc->name;
+        out_args = mc->args;
+        return true;
+    }
+
+    void collect_add_const(const std::vector<Stmt>& body) {
+        for (const Stmt& s : body) {
+            const auto [lhs, rhs] = split_def(s.head);
+            const size_t colon = lhs.find(':');
+            if (colon != std::string::npos) {
+                const auto c = parse_call(rhs, false);
+                if (c && c->name == "iadd" && c->args.size() == 2) {
+                    if (auto k = tcb_detail::parse_uint(c->args[1]); k && *k <= 3) {
+                        add_const_[lhs.substr(0, colon)] = {c->args[0], *k};
+                    }
+                }
+            }
+            if (s.has_block) collect_add_const(s.body);
+        }
+    }
+
+    void scan_mma_tiles_rec(const std::vector<Stmt>& body, std::set<std::string, std::less<>>& candidates,
+                            std::set<std::string, std::less<>>& used) const {
+        for (size_t i = 0; i < body.size(); ++i) {
+            std::string tile, base, op;
+            std::vector<std::string> args;
+            std::array<std::string, 4> defs;
+            if (match_mma_tuple(body, i, tile, base, op, args, defs)) {
+                used.insert(tile);
+                i += 4;
+                continue;
+            }
+            const auto [lhs, rhs] = split_def(body[i].head);
+            const auto c = parse_call(rhs, false);
+            if (c && !c->args.empty() && tiles_.contains(c->args[0])) {
+                candidates.erase(c->args[0]);
+            }
+            if (body[i].has_block) scan_mma_tiles_rec(body[i].body, candidates, used);
+        }
+    }
+
+    void detect_mma_reg_tiles(const std::vector<Stmt>& body) {
+        mma_reg_tiles_.clear();
+        add_const_.clear();
+        collect_add_const(body);
+        std::set<std::string, std::less<>> candidates, used;
+        for (const auto& [name, t] : tiles_) {
+            if (t.ty == VT::F32) candidates.insert(name);
+        }
+        scan_mma_tiles_rec(body, candidates, used);
+        for (const std::string& t : candidates) {
+            if (used.contains(t)) mma_reg_tiles_.insert(t);
+        }
+    }
+
+    bool try_mma_reg_forward(const std::vector<Stmt>& body, size_t& i) {
+        std::string tile, base, op_name;
+        std::vector<std::string> a;
+        std::array<std::string, 4> defs;
+        if (!match_mma_tuple(body, i, tile, base, op_name, a, defs)) return false;
+        if (!mma_reg_tiles_.contains(tile)) return false;
+        if (cross_) fail(std::format("{} in a cross-ISA lowering", op_name));
+        if (sm_ == "sm_75") fail(std::format("{} requires sm_80 or newer", op_name));
+        const uint64_t threads = uint64_t(block_[0]) * block_[1] * block_[2];
+        if (threads % 32 != 0) fail(std::format("{} needs whole warps (gpu.block threads {} is not a multiple of 32)", op_name, threads));
+        const Tile& t = tiles_.at(tile);
+        const Value iv = get(a[1], VT::U64);
+        if (!iv.r.known || iv.r.hi + 3 >= t.count) {
+            fail(std::format("gpu.shared_bounds: {}({}, {}): base_idx + 3 is not provably < {}", op_name, tile, a[1], t.count));
+        }
+        const int a0 = reg(get(a[2], VT::U32)), a1 = reg(get(a[3], VT::U32));
+        const int a2 = reg(get(a[4], VT::U32)), a3 = reg(get(a[5], VT::U32));
+        const int b0 = reg(get(a[6], VT::U32)), b1 = reg(get(a[7], VT::U32));
+        const int c0 = reg(get(a[8], VT::F32)), c1 = reg(get(a[9], VT::F32));
+        const int c2 = reg(get(a[10], VT::F32)), c3 = reg(get(a[11], VT::F32));
+        const int d0 = newv(RC::F), d1 = newv(RC::F), d2 = newv(RC::F), d3 = newv(RC::F);
+        const char* mma_opc = op_name == "gpu.mma_m16n8k16_bf16"
+                                  ? "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32"
+                                  : "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32";
+        ins(mma_opc, {V(d0), V(d1), V(d2), V(d3), V(a0), V(a1), V(a2), V(a3), V(b0), V(b1), V(c0), V(c1), V(c2), V(c3)}, false);
+        const int ds[4] = {d0, d1, d2, d3};
+        for (size_t k = 0; k < 4; ++k) {
+            Value out;
+            out.ty = VT::F32;
+            out.vreg = ds[k];
+            bind(defs[k], out);
+        }
+        i += 4;
+        return true;
     }
 
     void yield(std::string_view h, Loop& ctx) {
@@ -1459,6 +1581,7 @@ private:
     // ---------------------------------------------------------------- kernels
     void body_native() {
         const Directive* w = ir_.find("wave");
+        detect_mma_reg_tiles(w->body);
         push_scope();
         stmts(w->body, nullptr);
         pop_scope();

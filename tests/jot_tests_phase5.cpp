@@ -13,6 +13,7 @@
 #include "jot_runtime_win64.hpp"
 #include "jot_spirv_emit.hpp"
 #include "jot_tcb.hpp"
+#include "jot_vulkan_runtime.hpp"
 #include "jot_x64_encoder.hpp"
 
 #include <array>
@@ -2491,6 +2492,203 @@ void test_phase_7_5_v019() {
                 passed, size_t(elf->bytes.size()), qemu_ran ? "LIVE BOOT PASS" : "build-only (no qemu)");
 }
 
+void test_phase_7_6_v020() {
+    int passed = 0;
+    const auto repo = fs::current_path();
+    auto load_jots = [&](const char* rel) -> UnitIR {
+        std::ifstream f(repo / rel, std::ios::binary);
+        check(f.is_open(), std::string("cannot open ") + rel);
+        std::string src((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+        auto ir = parse_jots(src);
+        check(ir.has_value(), std::string("parse failed: ") + rel);
+        return std::move(*ir);
+    };
+    auto f32_to_bf16 = [](float v) { return uint16_t(std::bit_cast<uint32_t>(v) >> 16); };
+    auto bf16_round = [&](float v) { return std::bit_cast<float>(uint32_t(f32_to_bf16(v)) << 16); };
+
+    // 1. Register-forwarded Tensor Core BF16 GEMM (single tile + tiled 64x64x64 / 1024x1024x1024)
+    const UnitIR tc_single_ir = load_jots("kernels/gpu_tensorcore_gemm_bf16.jots");
+    const UnitIR tc_tiled_ir = load_jots("kernels/gpu_tensorcore_gemm_bf16_tiled.jots");
+    PtxBuildOptions sm89_opts;
+    sm89_opts.sm = "sm_89";
+    auto tc_single = compile_ptx_unit(tc_single_ir, sm89_opts);
+    auto tc_tiled = compile_ptx_unit(tc_tiled_ir, sm89_opts);
+    check(tc_single.has_value() && tc_single->cert.verified, "gpu_tensorcore_gemm_bf16 JOT-PTX-CERT/1");
+    check(tc_tiled.has_value() && tc_tiled->cert.verified, "gpu_tensorcore_gemm_bf16_tiled JOT-PTX-CERT/1");
+    // Verify register forwarding eliminated st.shared.f32 / ld.shared.f32 on TileD!
+    check(tc_single->ptx.find("st.shared.f32") == std::string::npos &&
+              tc_single->ptx.find("ld.shared.f32") == std::string::npos,
+          "register forwarding must eliminate TileD shared memory bounce on gpu_tensorcore_gemm_bf16");
+    check(tc_tiled->ptx.find("st.shared.f32") == std::string::npos &&
+              tc_tiled->ptx.find("ld.shared.f32") == std::string::npos,
+          "register forwarding must eliminate TileD shared memory bounce on gpu_tensorcore_gemm_bf16_tiled");
+    ++passed;
+
+    // 2. Emulator verification of tiled Tensor Core BF16 GEMM (32x16x16)
+    {
+        constexpr uint64_t M = 32, N = 16, K = 16, K2 = K / 2;
+        std::vector<uint32_t> Ap(M * K2), Bp(N * K2);
+        std::vector<float> C_emu(M * N, 0.0f);
+        for (uint64_t r = 0; r < M; ++r) {
+            for (uint64_t j = 0; j < K2; ++j) {
+                const float v0 = bf16_round(0.25f * float(int((r + 2 * j) % 5) - 2));
+                const float v1 = bf16_round(0.25f * float(int((r + 2 * j + 1) % 5) - 2));
+                Ap[r * K2 + j] = uint32_t(f32_to_bf16(v0)) | (uint32_t(f32_to_bf16(v1)) << 16);
+            }
+        }
+        for (uint64_t c = 0; c < N; ++c) {
+            for (uint64_t j = 0; j < K2; ++j) {
+                const float v0 = bf16_round(0.5f * float(int((c + 2 * j) % 3) - 1));
+                const float v1 = bf16_round(0.5f * float(int((c + 2 * j + 1) % 3) - 1));
+                Bp[c * K2 + j] = uint32_t(f32_to_bf16(v0)) | (uint32_t(f32_to_bf16(v1)) << 16);
+            }
+        }
+        const std::array<PtxEmuArg, 6> eargs = {
+            PtxEmuArg::u64(M), PtxEmuArg::u64(N), PtxEmuArg::u64(K2),
+            PtxEmuArg::region(std::span<const uint32_t>(Ap)),
+            PtxEmuArg::region(std::span<const uint32_t>(Bp)),
+            PtxEmuArg::region(std::span<float>(C_emu))};
+        const auto er = emulate_ptx_grid(tc_tiled->cert, tc_tiled->ptx, {{1, 1, 1}, {128, 1, 1}}, eargs);
+        check(er.ok, "emulate_ptx_grid(gpu_tensorcore_gemm_bf16_tiled) 32x16x16");
+        for (uint64_t r = 0; r < M; ++r) {
+            for (uint64_t c = 0; c < N; ++c) {
+                double ref = 0.0;
+                for (uint64_t j = 0; j < K2; ++j) {
+                    const uint32_t ap = Ap[r * K2 + j], bp = Bp[c * K2 + j];
+                    ref += double(std::bit_cast<float>((ap & 0xFFFFu) << 16)) * double(std::bit_cast<float>((bp & 0xFFFFu) << 16)) +
+                           double(std::bit_cast<float>(ap & 0xFFFF0000u)) * double(std::bit_cast<float>(bp & 0xFFFF0000u));
+                }
+                check(std::fabs(C_emu[r * N + c] - float(ref)) < 1e-4f, "tiled BF16 GEMM emulator mismatch");
+            }
+        }
+        ++passed;
+    }
+
+    // 3. SPIR-V 1.3 compilation + adversarial sabotage rejection in VulkanCompute runtime
+    const UnitIR pt_ir = load_jots("kernels/gpu_pathtracer_4k.jots");
+    const UnitIR sr_ir = load_jots("kernels/gpu_shared_reduce_f32.jots");
+    auto pt_spv = spirv::compile_spirv_unit(pt_ir);
+    auto sr_spv = spirv::compile_spirv_unit(sr_ir);
+    check(pt_spv.has_value() && sr_spv.has_value(), "compile_spirv_unit for pathtracer + shared_reduce");
+
+    auto& vk_drv = vk::VulkanCompute::instance();
+    {
+        // Adversarial: sabotaged SPIR-V magic/opcode MUST be rejected BEFORE driver even when Vulkan is live!
+        std::vector<uint32_t> bad_words = sr_spv->words;
+        bad_words[0] = 0xDEADBEEFu;
+        std::vector<std::vector<uint32_t>> dummy_b(2);
+        dummy_b[0].assign(1024, 0u);
+        dummy_b[1].assign(32, 0u);
+        const auto bad_vr = vk_drv.dispatch_verified_spirv(bad_words, {4, 1, 1}, dummy_b);
+        check(!bad_vr.ok, "sabotaged SPIR-V must be refused by VulkanCompute::dispatch_verified_spirv");
+        ++passed;
+    }
+
+    // 4. @cap.grant(gpu) Dual-ISA bridge dispatch (live Vulkan 1.3 when available, else CPU emulator)
+    {
+        std::array<cap_detail::GpuBuffer, kGpuBufSlots> slots{};
+        slots[0].used = true;
+        slots[0].gen = 1;
+        slots[0].bytes.resize(1024 * 4);
+        std::array<float, 4> want{};
+        for (uint32_t i = 0; i < 1024; ++i) {
+            const float v = i < 100 ? float(i + 1) * 0.25f : 999.0f;
+            if (i < 100) want[i / 32] += v;
+            std::memcpy(slots[0].bytes.data() + i * 4, &v, 4);
+        }
+        slots[1].used = true;
+        slots[1].gen = 1;
+        slots[1].bytes.assign(32 * 4, 0);
+        const uint64_t h_in = cap_handle(1, 1);
+        const uint64_t h_out = cap_handle(1, 2);
+        const std::array<uint64_t, 6> recs = {0u, 100u, 1u, h_in, 2u, h_out};
+        const std::string_view spv_bytes(reinterpret_cast<const char*>(sr_spv->words.data()), sr_spv->words.size() * 4);
+        const auto dr = cap_detail::gpu_dispatch_certified_ptx(
+            spv_bytes, reinterpret_cast<const uint8_t*>(recs.data()), 3, 4u, 32u, slots);
+        check(dr.ok && dr.threads == 128u, "cap.gpu SPIR-V dispatch failed");
+        for (size_t b = 0; b < 4; ++b) {
+            float got = 0.0f;
+            std::memcpy(&got, slots[1].bytes.data() + b * 4, 4);
+            check(std::fabs(got - want[b]) < 1e-4f, "cap.gpu SPIR-V shared_reduce result mismatch");
+        }
+        ++passed;
+    }
+
+    // 5. LIVE Physical GPU Hardware Verification (when CUDA sm_80+ and/or Vulkan 1.3 GPU present!)
+    bool cuda_live = false, vk_live = false;
+    auto& cu_drv = CudaDriver::instance();
+    if (cu_drv.available() && cu_drv.device().cc_major >= 8) {
+        auto kern = CudaKernel::load_verified_ptx(*tc_tiled);
+        check(kern.has_value(), "live CUDA load_verified_ptx(gpu_tensorcore_gemm_bf16_tiled)");
+        constexpr uint64_t M = 64, N = 64, K = 64, K2 = K / 2;
+        std::vector<uint32_t> Ap(M * K2), Bp(N * K2);
+        std::vector<float> C(M * N, 0.0f);
+        for (uint64_t r = 0; r < M; ++r) {
+            for (uint64_t j = 0; j < K2; ++j) {
+                const float v0 = bf16_round(0.0625f * float(int((r + 2 * j) % 7) - 3));
+                const float v1 = bf16_round(0.0625f * float(int((r + 2 * j + 1) % 7) - 3));
+                Ap[r * K2 + j] = uint32_t(f32_to_bf16(v0)) | (uint32_t(f32_to_bf16(v1)) << 16);
+            }
+        }
+        for (uint64_t c = 0; c < N; ++c) {
+            for (uint64_t j = 0; j < K2; ++j) {
+                const float v0 = bf16_round(0.0625f * float(int((c * 3 + 2 * j) % 5) - 2));
+                const float v1 = bf16_round(0.0625f * float(int((c * 3 + 2 * j + 1) % 5) - 2));
+                Bp[c * K2 + j] = uint32_t(f32_to_bf16(v0)) | (uint32_t(f32_to_bf16(v1)) << 16);
+            }
+        }
+        auto dA = CudaBuffer<uint32_t>::from(std::span<const uint32_t>(Ap));
+        auto dB = CudaBuffer<uint32_t>::from(std::span<const uint32_t>(Bp));
+        auto dC = CudaBuffer<float>::create(M * N);
+        check(dA && dB && dC, "live CUDA buffer alloc");
+        (void)dC->fill_bytes(0);
+        const std::array<CudaArg, 6> kargs = {
+            CudaArg::u64(M), CudaArg::u64(N), CudaArg::u64(K2),
+            CudaArg::buffer(*dA), CudaArg::buffer(*dB), CudaArg::buffer(*dC)};
+        check(kern->launch({{2, 1, 1}, {128, 1, 1}}, kargs).has_value(), "live CUDA Tensor Core GEMM launch");
+        cu_drv.api().cuCtxSynchronize();
+        check(dC->download(C).has_value(), "live CUDA download");
+        for (uint64_t r = 0; r < M; ++r) {
+            for (uint64_t c = 0; c < N; ++c) {
+                double acc = 0.0;
+                for (uint64_t j = 0; j < K2; ++j) {
+                    const uint32_t ap = Ap[r * K2 + j], bp = Bp[c * K2 + j];
+                    acc += double(std::bit_cast<float>((ap & 0xFFFFu) << 16)) * double(std::bit_cast<float>((bp & 0xFFFFu) << 16)) +
+                           double(std::bit_cast<float>(ap & 0xFFFF0000u)) * double(std::bit_cast<float>(bp & 0xFFFF0000u));
+                }
+                check(std::fabs(C[r * N + c] - float(acc)) < 1e-4f, "live CUDA Tensor Core 64x64x64 mismatch");
+            }
+        }
+        cuda_live = true;
+        ++passed;
+    }
+    if (vk_drv.available()) {
+        std::vector<std::vector<uint32_t>> pt_emu(2), pt_vk(2);
+        std::array<float, 16> scene{};
+        scene[0] = 32.0f; scene[1] = 32.0f; scene[4] = -3.0f; scene[5] = 1.0f;
+        scene[6] = 0.57735f; scene[7] = 0.57735f; scene[8] = 0.57735f;
+        pt_emu[0].resize(16);
+        for (size_t i = 0; i < 16; ++i) pt_emu[0][i] = std::bit_cast<uint32_t>(scene[i]);
+        pt_emu[1].assign(4096, 0u);
+        pt_vk = pt_emu;
+        check(spirv::emulate_spirv_compute(pt_spv->words, {4, 4, 1}, pt_emu).ok, "pathtracer CPU emu");
+        const auto vr = vk_drv.dispatch_verified_spirv(pt_spv->words, {4, 4, 1}, pt_vk);
+        check(vr.ok, "live Vulkan 1.3 pathtracer dispatch: " + vr.error);
+        for (size_t i = 0; i < 1024; ++i) {
+            for (int sh = 0; sh < 32; sh += 8) {
+                check(std::abs(int((pt_emu[1][i] >> sh) & 0xFFu) - int((pt_vk[1][i] >> sh) & 0xFFu)) <= 1,
+                      "live Vulkan 1.3 pathtracer pixel mismatch");
+            }
+        }
+        vk_live = true;
+        ++passed;
+    }
+
+    std::printf("[7.6/v0.2.0] %d passed, 0 failed (Register-Fwd Tensor Core BF16 + Vulkan 1.3 Runtime: CUDA=%s Vulkan=%s)\n",
+                passed, cuda_live ? cu_drv.device().name.c_str() : "cpu-fallback",
+                vk_live ? vk_drv.device_info().name.c_str() : "cpu-fallback");
+}
+
 }  // namespace
 
 void run_phase5_suites(const fs::path& /*bootstrap_dir*/, const SuiteFn& suite) {
@@ -2535,6 +2733,9 @@ void run_phase5_suites(const fs::path& /*bootstrap_dir*/, const SuiteFn& suite) 
     });
     suite(77, "v0.1.9 Real Zero-Trust Bare-Metal jot OS v4 on QEMU: Multi-Proc Ring-3 IPC, Merkle FS & VirtIO-blk/gpu/net", [] {
         test_phase_7_5_v019();
+    });
+    suite(78, "v0.2.0 Live Zero-Trust GPU Execution: Ada Tensor Core BF16 MMA & Vulkan 1.3 SPIR-V Compute Runtime", [] {
+        test_phase_7_6_v020();
     });
 }
 

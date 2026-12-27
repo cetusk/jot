@@ -41,7 +41,7 @@
 
 > **計測環境について（重要）**
 > 本リポジトリのベンチマークは、以下の **2 つの異なる環境** で計測しています。
-> 1. **ローカル PC（ベアメタル実機）**：**Intel Core i7-12700K**（物理 8 Golden Cove P-core / 20 スレッド, AVX2+FMA3）＋ **NVIDIA GeForce RTX 3070 Ti**（`sm_86`, 608 GB/s GDDR6X）［Windows 11 / WSL2 Linux］
+> 1. **ローカル PC（ベアメタル実機）**：**Intel Core i7-12700K**（物理 8 Golden Cove P-core / 20 スレッド, AVX2+FMA3）、**NVIDIA GeForce RTX 4070 Ti SUPER**（`sm_89`, 66 SMs, 16 GB GDDR6X, CUDA 13.3, Vulkan 1.4.341）、および旧計測の **NVIDIA GeForce RTX 3070 Ti**（`sm_86`, 608 GB/s GDDR6X）［Windows 11 / WSL2 Linux］
 > 2. **Google Colab（共有クラウド仮想環境）**：**AMD EPYC 7B12**（8 vCPU, Ubuntu 24.04）、**Intel Xeon @ 2.20 GHz**、**NVIDIA Tesla T4**（`sm_75`, 70W, 320 GB/s）
 >
 > **Google Colab は共有の仮想化クラウド vCPU および 70W 版 T4 上で動作するため、絶対的な処理速度は専用ベアメタル環境より大きく低下します。** そのため、他コンパイラ・参照ライブラリ（GCC 13 / Clang 18 / Rust 1.75 / OpenBLAS / FFTW3 / PyTorch）との比較は必ず**同一の Colab インスタンス上で相対比較**し、ベアメタル実機での絶対性能はローカル PC 実測として分けて記載しています。
@@ -50,14 +50,15 @@
   <img src="docs/assets/readme-metrics.svg" alt="jot measured engineering snapshot" width="100%">
 </p>
 
-### 1. ローカル PC 実測（ベアメタル実機：Core i7-12700K ＋ RTX 3070 Ti）
+### 1. ローカル PC 実測（ベアメタル実機：Core i7-12700K ＋ RTX 4070 Ti SUPER / RTX 3070 Ti）
 
 | ワークロード / 実アプリ | 条件 | `jot` 実測値 | 補足 |
 | :--- | :--- | ---: | :--- |
 | **SGEMM `512³` / `1024³` / `2048³`** | i7-12700K（物理 8 P-core 並列） | **950.4 / 937.4 / 847.4 GF/s** | 1 P-core: `133–134 GF/s`・6,144 B 検証済み DLL（`7.50–7.68×`） |
-| **GPU Reduce `16M`（PTX）** | RTX 3070 Ti（`sm_86`） | **556 GB/s**（`120.8 µs`） | GDDR6X 理論帯域 608 GB/s の **91.4%**・CUDA SDK / `nvcc` なし |
-| **GPU GEMM `1024³` / FlashAttn `1024²×64`** | RTX 3070 Ti（`sm_86`） | **4,145 GF/s** / **620 GF/s** | `64×64×16` レジスタタイル・1-way バンク衝突なし（`JOT-PTX-CERT/1`） |
-| **GPU 広域物理衝突** | RTX 3070 Ti（`GpuRtBridge`） | **182.6 Gpair/s**（`p50 251.9 µs`） | 60 / 60 フレーム・CPU エミュレータとビット一致 |
+| **GPU Tensor Core BF16 GEMM `2048³` / `1024³`（PTX）** | RTX 4070 Ti SUPER（`sm_89`） | **35.54 / 29.96 TFLOP/s**（`483.3 / 71.7 µs`） | ゼロ LLVM `mma.sync.aligned.m16n8k16`・レジスタ転送・`max\|gpu-ref\|=0`（`JOT-PTX-CERT/1`） |
+| **GPU FP32 GEMM `1024³` / FlashAttn `1024²×64`** | RTX 4070 Ti SUPER（`sm_89`） | **8,456 GF/s** / **1,440 GF/s** | RTX 3070 Ti（`sm_86`）: `4,145 GF/s` / `620 GF/s`・1-way バンク衝突なし |
+| **GPU Reduce `16M` / 広域物理衝突（PTX）** | RTX 4070 Ti SUPER（`sm_89`） | **601 GB/s** / **330.0 Gpair/s** | RTX 3070 Ti（`sm_86`）: `556 GB/s` / `182.6 Gpair/s`・`GpuRtBridge` ビット一致 |
+| **Vulkan 1.3 SPIR-V コンピュート（`vulkan-1.dll`）** | RTX 4070 Ti SUPER（Vulkan `1.4.341`） | **0.295 ms**（パストレーサ）/ **0.116 ms**（共有リダクション） | ゼロ Vulkan SDK・`JOT-SPIRV-CERT/1` ゲート・CUDA `sm_89` ＆ CPU エミュ比差分 `0` |
 | **リアルタイム 3D 物理（`app_realtime_physics_sim`）** | i7-12700K・4,096 体（35 KB） | **298.9 µs/frame**（**3,345 FPS**） | ゼロ libc・全スレッド数＆Win/Linux ビット一致 |
 | **HTTP/1.1＋JSON サーバ（`cli_http_json_server`）** | ローカル Linux / Win（48 KB） | **21,660 req/s** (Linux) / **4,270** (Win) | ゼロ libc・同一バイナリの Colab 8-vCPU 実測は `6,901 req/s` |
 | **DEFLATE 展開（`cli_zpack`）** | ローカル Win / Linux・1 MiB | **360 MB/s** (Win) / **353 MB/s** (Linux) | C `zlib` と同等水準・ゼロ libc（Stage 0 / Stage 1 両認証） |

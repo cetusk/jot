@@ -6,6 +6,27 @@ All notable changes to **jot** are documented in this file. Each release summary
 
 ---
 
+## [v0.2.0] - 2026-12-28 — Live Zero-Trust GPU Execution (Ada Tensor Core BF16 GEMM 35.5 TFLOP/s & Zero-SDK Vulkan 1.3 Compute Runtime)
+
+`v0.2.0` brings `jot`'s zero-LLVM GPU stack from CPU-emulated certification onto **real physical silicon across both NVIDIA CUDA (`sm_89` Ada Lovelace Tensor Cores) and Khronos Vulkan 1.3 Compute (`vulkan-1.dll` / `libvulkan.so.1`)**, while preserving 100% deterministic CPU-only fallback for CI runners and `CUDA_VISIBLE_DEVICES=-1` sessions. All live hardware measurements below were collected on a dedicated local **NVIDIA GeForce RTX 4070 Ti SUPER** (`sm_89`, 66 SMs, 16 GB GDDR6X, Driver 610.88 / CUDA 13.3, Vulkan 1.4.341), reported separately from Google Colab Tesla T4 shared-cloud benchmarks.
+
+### Highlights
+
+- **Zero-SDK Vulkan 1.3 Compute Driver Runtime** (`src/jot_vulkan_runtime.hpp`):
+  Added a standalone, header-free Khronos Vulkan Compute runtime (`jot::vk::VulkanCompute`) that dynamically resolves `vulkan-1.dll` (Windows) or `libvulkan.so.1` (Linux) with zero Vulkan SDK build dependencies. Every call to `dispatch_verified_spirv()` independently re-verifies raw SPIR-V 1.3 words with the Minimal TCB `JOT-SPIRV-CERT/1` (`spirv::verify_spirv_kernel`) **before** `vkCreateShaderModule`, failing closed on any uncertified or sabotaged binary without ever touching the GPU driver. Honors `JOT_VULKAN_DISABLE=1` and `CUDA_VISIBLE_DEVICES=-1`.
+- **Live Hardware Acceleration for `@cap.grant(gpu)` Dual-ISA Bridge** (`src/jot_cap_gpu.hpp`):
+  Upgraded `cap.gpu_dispatch_ptx` so certified binary SPIR-V 1.3 kernels dispatch directly on live Vulkan 1.3 hardware when available and seamlessly fall back to the lockstep CPU SPIR-V emulator when no GPU is present or GPU probing is disabled—preserving generation-tagged `GpuBuffer` safety, strict write non-aliasing, and zero-trust `cap.gpu_cert_denied` enforcement.
+- **Register-Forwarded Ada Lovelace Tensor Core BF16 GEMM (`35.54 TFLOP/s` Bit-Exact)** (`src/jot_ptx_compiler.hpp`, `kernels/gpu_tensorcore_gemm_bf16.jots`, `kernels/gpu_tensorcore_gemm_bf16_tiled.jots`):
+  Added a sound, disposable L3 compiler optimization (`detect_mma_reg_tiles` / `try_mma_reg_forward`) in `jot_ptx_compiler.hpp` that forwards private `gpu.mma_m16n8k16_{bf16,f16}` accumulator outputs directly into warp registers—eliminating 32 `st.shared.f32`/`ld.shared.f32` instructions and 4-way bank conflicts per K-step without altering `L0 @axiom`, `L2 @wave`, or `JOT-PTX-CERT/1`. Authored a multi-CTA 4-warp `64×32` tiled BF16 Tensor Core GEMM (`kernels/gpu_tensorcore_gemm_bf16_tiled.jots`) with 2×2 register-level fragment reuse.
+- **Live RTX 4070 Ti SUPER (`sm_89` / Vulkan `1.4.341`) Measurements** (`src/jot_bench.cpp` `jot bench --gpu`):
+  - `gpu_tensorcore_gemm_bf16_tiled` (zero-LLVM PTX `sm_89`, `mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32`): **`29.96 TFLOP/s`** (`71.7 µs`) at `1024³`, **`35.54 TFLOP/s`** (`483.3 µs`) at `2048³`, **`33.05 TFLOP/s`** (`4.16 ms`) at `4096³` — **`max|gpu-ref| = 0` (bit-exact)** (up from `16.4–18.2 TFLOP/s` before register forwarding, and `4.2×` faster than FP32 `gpu_gemm_f32`'s `8.46 TFLOP/s`).
+  - `gpu_pathtracer_4k`: **`0.295 ms`** on live Vulkan 1.3 (`max_ch_diff = 0` vs CPU emulator AND `0` vs live CUDA `sm_89`).
+  - `gpu_shared_reduce_f32` (`Workgroup` shared memory + `OpControlBarrier` + `PushConstant` + `wave.if`/`wave.for`): **`0.116 ms`** on live Vulkan 1.3 (`max|vk-ref| = 0`, matching live CUDA `sm_89` with `0` error).
+  - Full `jot bench --gpu` suite: **55/55** CUDA parity cases PASS (`gpu_gemm_f32` `8,456 GFLOP/s`, `gpu_flash_attn_f32` `1,440 GFLOP/s`, `gpu_rigid_step_f32` `1,725 GB/s`, `gpu_physics_broadphase_f32` `295–330 Gpair/s`, `GpuRtBridge` 300/300 & 60/60 frames BIT-EXACT).
+- **Verification**: Added adversarial **Suite 78** (`kTotalSuites = 78`), verified `PASS` on Windows MSVC `/W4 /WX` (both live RTX 4070 Ti SUPER CUDA+Vulkan AND `CUDA_VISIBLE_DEVICES=-1` CPU-fallback modes) and Linux GCC `-Wall -Wextra -Werror` (0 warnings, CPU-fallback mode).
+
+---
+
 ## [v0.1.9] - 2026-12-28 — Real Zero-Trust Bare-Metal `jot OS v4` on QEMU (Multi-Process Ring-3 IPC, Merkle Block Store & VirtIO-blk/gpu/net)
 
 `v0.1.9` completes the 5-stage pure-`jot` breakthrough roadmap by upgrading `jot`'s zero-linker bare-metal x86-64 OS kernel (`--format elf-kernel`) from a single Ring-3 test stub into a multi-process, capability-isolated microkernel booting live in `qemu-system-x86_64` with preemptive PIT IRQ0 timer ticks, two hardware-guarded Ring-3 task stacks communicating over a Ring-0 `syscall`/`sysretq` IPC gate, a zero-alloc RFC 6234 SHA-256 Merkle content-addressed block store with constant-time tamper detection, and full PCIe VirtIO-blk / VirtIO-gpu / VirtIO-net device discovery.

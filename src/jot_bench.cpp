@@ -51,6 +51,7 @@
 //                            (jotc2 == jotc3 byte for byte, the other system's format included), then the four CLI examples
 //                            compiled by jotc2 and compared with the executables Stage 0 emits for them.
 #include "jot_cli.hpp"
+#include "jot_vulkan_runtime.hpp"
 
 // Baseline floating-point regimes. MSVC: the #pragma float_control / fp_contract regions below.
 // GCC: per-function optimize attributes with the same meaning -- precise = strict IEEE evaluation
@@ -7299,6 +7300,191 @@ int cmd_bench_gpu(const std::filesystem::path& examples, bool json) {
                                    .str();
         }
     }
+    // ---- v0.2.0: Live Ada Tensor Core BF16 GEMM (sm_89) + Live Vulkan 1.3 SPIR-V Compute --------------------
+    auto& vk_drv = vk::VulkanCompute::instance();
+    double tc_tflops_1024 = 0.0, tc_tflops_2048 = 0.0;
+    bool v020_ok = true;
+    std::string vk_summary = "unavailable (CPU-emulated)";
+    {
+        auto f32_to_bf16 = [](float v) { return uint16_t(std::bit_cast<uint32_t>(v) >> 16); };
+        auto bf16_round = [&](float v) { return std::bit_cast<float>(uint32_t(f32_to_bf16(v)) << 16); };
+        auto load_unit_ir = [&](const std::string& rel) -> std::optional<UnitIR> {
+            const auto p = root / rel;
+            std::ifstream f(p, std::ios::binary);
+            if (!f) return std::nullopt;
+            std::ostringstream ss;
+            ss << f.rdbuf();
+            auto parsed = parse_jots(ss.str());
+            if (!parsed) return std::nullopt;
+            return std::move(*parsed);
+        };
+
+        say("");
+        say("v0.2.0 Live Tensor Core BF16 MMA & Vulkan 1.3 SPIR-V Compute:");
+        say("  vulkan: {} ({})", vk_drv.available() ? vk_drv.device_info().name : "not active",
+            vk_drv.available() ? std::format("Vulkan {}.{}.{}", vk_drv.device_info().api_major,
+                                             vk_drv.device_info().api_minor, vk_drv.device_info().api_patch)
+                               : vk_drv.status());
+
+        // 1. Tiled Tensor Core BF16 GEMM (kernels/gpu_tensorcore_gemm_bf16_tiled.jots)
+        if (auto tc_ir = load_unit_ir("kernels/gpu_tensorcore_gemm_bf16_tiled.jots")) {
+            PtxBuildOptions topts;
+            topts.sm = "sm_89";
+            auto built = compile_ptx_unit(*tc_ir, topts);
+            bool tc_unit_ok = built.has_value() && built->cert.verified;
+            if (tc_unit_ok && drv.available() && drv.device().cc_major >= 8) {
+                auto kern = CudaKernel::load_verified_ptx(*built);
+                if (!kern) {
+                    say("  [tc] FAIL load gpu_tensorcore_gemm_bf16_tiled: {}", kern.error());
+                    tc_unit_ok = false;
+                } else {
+                    auto bench_tc = [&](uint64_t M, uint64_t N, uint64_t K, int iters, bool check_all) -> double {
+                        const uint64_t K2 = K / 2;
+                        std::vector<uint32_t> Ap(M * K2), Bp(N * K2);
+                        std::vector<float> C(M * N, 0.0f);
+                        for (uint64_t r = 0; r < M; ++r) {
+                            for (uint64_t j = 0; j < K2; ++j) {
+                                const float v0 = bf16_round(0.0625f * float(int((r + 2 * j) % 7) - 3));
+                                const float v1 = bf16_round(0.0625f * float(int((r + 2 * j + 1) % 7) - 3));
+                                Ap[r * K2 + j] = uint32_t(f32_to_bf16(v0)) | (uint32_t(f32_to_bf16(v1)) << 16);
+                            }
+                        }
+                        for (uint64_t c = 0; c < N; ++c) {
+                            for (uint64_t j = 0; j < K2; ++j) {
+                                const float v0 = bf16_round(0.0625f * float(int((c * 3 + 2 * j) % 5) - 2));
+                                const float v1 = bf16_round(0.0625f * float(int((c * 3 + 2 * j + 1) % 5) - 2));
+                                Bp[c * K2 + j] = uint32_t(f32_to_bf16(v0)) | (uint32_t(f32_to_bf16(v1)) << 16);
+                            }
+                        }
+                        auto dA = CudaBuffer<uint32_t>::from(std::span<const uint32_t>(Ap));
+                        auto dB = CudaBuffer<uint32_t>::from(std::span<const uint32_t>(Bp));
+                        auto dC = CudaBuffer<float>::create(M * N);
+                        if (!dA || !dB || !dC) { tc_unit_ok = false; return 0.0; }
+                        (void)dC->fill_bytes(0);
+                        const std::array<CudaArg, 6> kargs = {
+                            CudaArg::u64(M), CudaArg::u64(N), CudaArg::u64(K2),
+                            CudaArg::buffer(*dA), CudaArg::buffer(*dB), CudaArg::buffer(*dC)};
+                        const PtxLaunchDims dims{{uint32_t((N + 31) / 32), uint32_t((M + 63) / 64), 1}, {128, 1, 1}};
+                        for (int w = 0; w < 3; ++w) {
+                            if (!kern->launch(dims, kargs)) { tc_unit_ok = false; return 0.0; }
+                        }
+                        drv.api().cuCtxSynchronize();
+                        cu::CUevent ev0 = nullptr, ev1 = nullptr;
+                        drv.api().cuEventCreate(&ev0, 0);
+                        drv.api().cuEventCreate(&ev1, 0);
+                        std::vector<float> ms;
+                        for (int it = 0; it < iters; ++it) {
+                            drv.api().cuEventRecord(ev0, nullptr);
+                            (void)kern->launch(dims, kargs);
+                            drv.api().cuEventRecord(ev1, nullptr);
+                            drv.api().cuEventSynchronize(ev1);
+                            float dt = 0.0f;
+                            drv.api().cuEventElapsedTime(&dt, ev0, ev1);
+                            ms.push_back(dt);
+                        }
+                        drv.api().cuEventDestroy(ev0);
+                        drv.api().cuEventDestroy(ev1);
+                        std::sort(ms.begin(), ms.end());
+                        const double med_ms = ms[ms.size() / 2];
+                        const double tflops = (2.0 * double(M) * double(N) * double(K)) / (med_ms * 1e9);
+                        (void)dC->download(C);
+                        float max_err = 0.0f;
+                        const uint64_t rs = check_all ? 1 : std::max<uint64_t>(1, M / 8);
+                        const uint64_t cs = check_all ? 1 : std::max<uint64_t>(1, N / 8);
+                        for (uint64_t r = 0; r < M; r += rs) {
+                            for (uint64_t c = 0; c < N; c += cs) {
+                                double acc = 0.0;
+                                for (uint64_t j = 0; j < K2; ++j) {
+                                    const uint32_t ap = Ap[r * K2 + j], bp = Bp[c * K2 + j];
+                                    const float a0 = std::bit_cast<float>((ap & 0xFFFFu) << 16);
+                                    const float a1 = std::bit_cast<float>(ap & 0xFFFF0000u);
+                                    const float b0 = std::bit_cast<float>((bp & 0xFFFFu) << 16);
+                                    const float b1 = std::bit_cast<float>(bp & 0xFFFF0000u);
+                                    acc += double(a0) * double(b0) + double(a1) * double(b1);
+                                }
+                                max_err = std::max(max_err, std::fabs(C[r * N + c] - float(acc)));
+                            }
+                        }
+                        say("  [tc]   gpu_tensorcore_gemm_bf16_tiled {}x{}x{}: {:7.1f} us  ({:5.2f} TFLOP/s)  max|gpu-ref|={:.3g}",
+                            M, N, K, med_ms * 1e3, tflops, max_err);
+                        if (max_err >= 1e-2f) tc_unit_ok = false;
+                        return tflops;
+                    };
+                    (void)bench_tc(64, 64, 64, 15, true);
+                    tc_tflops_1024 = bench_tc(1024, 1024, 1024, 20, false);
+                    tc_tflops_2048 = bench_tc(2048, 2048, 2048, 15, false);
+                }
+            } else if (tc_unit_ok) {
+                say("  [tc]   gpu_tensorcore_gemm_bf16_tiled: JOT-PTX-CERT/1 VERIFIED (live sm_80+ Tensor Core skipped)");
+            }
+            v020_ok &= tc_unit_ok;
+        }
+
+        // 2. Vulkan 1.3 SPIR-V Compute (gpu_pathtracer_4k + gpu_shared_reduce_f32)
+        auto pt_ir = load_unit_ir("kernels/gpu_pathtracer_4k.jots");
+        auto sr_ir = load_unit_ir("kernels/gpu_shared_reduce_f32.jots");
+        if (pt_ir && sr_ir) {
+            auto pt_spv = spirv::compile_spirv_unit(*pt_ir);
+            auto sr_spv = spirv::compile_spirv_unit(*sr_ir);
+            bool vk_ok = pt_spv.has_value() && sr_spv.has_value();
+            if (vk_ok) {
+                std::vector<std::vector<uint32_t>> pt_emu(2), pt_vk(2);
+                std::array<float, 16> scene{};
+                scene[0] = 32.0f; scene[1] = 32.0f; scene[4] = -3.0f; scene[5] = 1.0f;
+                scene[6] = 0.57735f; scene[7] = 0.57735f; scene[8] = 0.57735f;
+                pt_emu[0].resize(16);
+                for (size_t i = 0; i < 16; ++i) pt_emu[0][i] = std::bit_cast<uint32_t>(scene[i]);
+                pt_emu[1].assign(4096, 0u);
+                pt_vk = pt_emu;
+                auto er_pt = spirv::emulate_spirv_compute(pt_spv->words, {4, 4, 1}, pt_emu);
+                vk_ok &= er_pt.ok;
+
+                std::vector<std::vector<uint32_t>> sr_emu(2), sr_vk(2);
+                sr_emu[0].resize(1024);
+                std::array<float, 4> want_sr{};
+                for (uint32_t i = 0; i < 1024; ++i) {
+                    const float v = i < 100 ? float(i + 1) * 0.25f : 999.0f;
+                    sr_emu[0][i] = std::bit_cast<uint32_t>(v);
+                    if (i < 100) want_sr[i / 32] += v;
+                }
+                sr_emu[1].assign(32, 0u);
+                sr_vk = sr_emu;
+                const std::array<uint32_t, 1> push{100u};
+                auto er_sr = spirv::emulate_spirv_compute(sr_spv->words, {4, 1, 1}, sr_emu, push);
+                vk_ok &= er_sr.ok;
+
+                if (vk_drv.available()) {
+                    auto vr_pt = vk_drv.dispatch_verified_spirv(pt_spv->words, {4, 4, 1}, pt_vk);
+                    auto vr_sr = vk_drv.dispatch_verified_spirv(sr_spv->words, {4, 1, 1}, sr_vk, push);
+                    int max_ch = 0;
+                    if (vr_pt.ok) {
+                        for (size_t i = 0; i < 1024; ++i) {
+                            for (int sh = 0; sh < 32; sh += 8) {
+                                max_ch = std::max(max_ch, std::abs(int((pt_emu[1][i] >> sh) & 0xFFu) - int((pt_vk[1][i] >> sh) & 0xFFu)));
+                            }
+                        }
+                    }
+                    float max_sr = 0.0f;
+                    if (vr_sr.ok) {
+                        for (size_t b = 0; b < 4; ++b) max_sr = std::max(max_sr, std::fabs(std::bit_cast<float>(sr_vk[1][b]) - want_sr[b]));
+                    }
+                    vk_ok &= vr_pt.ok && vr_sr.ok && max_ch <= 1 && max_sr < 1e-3f;
+                    vk_summary = std::format("LIVE PASS (pathtracer {:.3f} ms max_ch={}, shared_reduce {:.3f} ms max_err={:.3g})",
+                                             vr_pt.gpu_ms, max_ch, vr_sr.gpu_ms, max_sr);
+                    say("  [vk]   gpu_pathtracer_4k:   {:.3f} ms  max_ch_diff vs CPU emu = {}  [{}]",
+                        vr_pt.gpu_ms, max_ch, (vr_pt.ok && max_ch <= 1) ? "PASS" : "FAIL");
+                    say("  [vk]   gpu_shared_reduce:   {:.3f} ms  max|vk-ref| = {:.3g}  [{}]",
+                        vr_sr.gpu_ms, max_sr, (vr_sr.ok && max_sr < 1e-3f) ? "PASS" : "FAIL");
+                } else {
+                    vk_summary = "JOT-SPIRV-CERT/1 + CPU emulator PASS (no live Vulkan GPU)";
+                    say("  [vk]   gpu_pathtracer_4k + gpu_shared_reduce: {}", vk_summary);
+                }
+            }
+            v020_ok &= vk_ok;
+        }
+        all_ok &= v020_ok;
+    }
+
     say("");
     say("RESULT: {}", all_ok ? "PASS" : "FAIL");
     if (json) {
@@ -7310,6 +7496,11 @@ int cmd_bench_gpu(const std::filesystem::path& examples, bool json) {
                                   .add("cuda_status", jstr(drv.status()))
                                   .add("device", drv.available() ? jstr(d.name) : std::string("null"))
                                   .add("device_sm", drv.available() ? jstr(d.sm()) : std::string("null"))
+                                  .add("vulkan_available", jbool(vk_drv.available()))
+                                  .add("vulkan_device", vk_drv.available() ? jstr(vk_drv.device_info().name) : std::string("null"))
+                                  .add("vulkan_summary", jstr(vk_summary))
+                                  .add("tensorcore_tflops_1024", jnum(tc_tflops_1024))
+                                  .add("tensorcore_tflops_2048", jnum(tc_tflops_2048))
                                   .add("units", units_j.str())
                                   .add("parity", cases_j.str())
                                   .add("emulator_bit_exact", jnum(uint64_t(emu_pass)))

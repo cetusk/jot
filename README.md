@@ -41,7 +41,7 @@ Without relying on LLVM or external linkers, `jot` emits directly to **x86-64 AV
 
 > **Measurement Environments (Important Context)**
 > Benchmarks in this repository were measured across **two distinct environments**:
-> 1. **Local PC (Bare-Metal)**: **Intel Core i7-12700K** (8 physical Golden Cove P-cores / 20 threads, AVX2+FMA3) + **NVIDIA GeForce RTX 3070 Ti** (`sm_86`, 608 GB/s GDDR6X) on Windows 11 & WSL2 Linux.
+> 1. **Local PC (Bare-Metal)**: **Intel Core i7-12700K** (8 physical Golden Cove P-cores / 20 threads, AVX2+FMA3), **NVIDIA GeForce RTX 4070 Ti SUPER** (`sm_89`, 66 SMs, 16 GB GDDR6X, CUDA 13.3, Vulkan 1.4.341), and earlier **NVIDIA GeForce RTX 3070 Ti** (`sm_86`, 608 GB/s GDDR6X) on Windows 11 & WSL2 Linux.
 > 2. **Google Colab (Shared Cloud VMs)**: **AMD EPYC 7B12** (8 vCPU, Ubuntu 24.04), **Intel Xeon @ 2.20 GHz**, and **NVIDIA Tesla T4** (`sm_75`, 70 W, 320 GB/s).
 >
 > Because **Google Colab runs on shared, virtualized cloud vCPUs and a 70 W T4**, its absolute throughput and latency are substantially lower than dedicated bare-metal hardware. Cross-compiler and reference-library comparisons (GCC 13, Clang 18, Rust 1.75, OpenBLAS, FFTW3, PyTorch) are always executed on the **exact same Colab instance** for reproducible relative comparison, while bare-metal ceilings are reported separately under Local PC below.
@@ -50,14 +50,15 @@ Without relying on LLVM or external linkers, `jot` emits directly to **x86-64 AV
   <img src="docs/assets/readme-metrics.svg" alt="jot measured engineering snapshot" width="100%">
 </p>
 
-### 1. Local PC Benchmarks (Bare-Metal: Core i7-12700K + RTX 3070 Ti)
+### 1. Local PC Benchmarks (Bare-Metal: Core i7-12700K + RTX 4070 Ti SUPER / RTX 3070 Ti)
 
 | Workload / App | Conditions | `jot` Measured | Notes |
 | :--- | :--- | ---: | :--- |
 | **SGEMM `512³` / `1024³` / `2048³`** | i7-12700K (8 physical P-cores) | **950.4 / 937.4 / 847.4 GF/s** | 1 P-core: `133–134 GF/s` · 6,144 B verified DLL (`7.50–7.68×` scaling) |
-| **GPU Reduce `16M` (PTX)** | RTX 3070 Ti (`sm_86`) | **556 GB/s** (`120.8 µs`) | **91.4%** of 608 GB/s GDDR6X peak · zero CUDA SDK / `nvcc` |
-| **GPU GEMM `1024³` / FlashAttn `1024²×64`** | RTX 3070 Ti (`sm_86`) | **4,145 GF/s** / **620 GF/s** | `64×64×16` register tile · 1-way bank-conflict-free (`JOT-PTX-CERT/1`) |
-| **GPU Broad-Phase Physics** | RTX 3070 Ti (`GpuRtBridge`) | **182.6 Gpair/s** (`p50 251.9 µs`) | 60 / 60 frames · bit-identical with CPU emulator |
+| **GPU Tensor Core BF16 GEMM `2048³` / `1024³` (PTX)** | RTX 4070 Ti SUPER (`sm_89`) | **35.54 / 29.96 TFLOP/s** (`483.3 / 71.7 µs`) | Zero-LLVM `mma.sync.aligned.m16n8k16` · register-forwarded · `max\|gpu-ref\|=0` (`JOT-PTX-CERT/1`) |
+| **GPU FP32 GEMM `1024³` / FlashAttn `1024²×64`** | RTX 4070 Ti SUPER (`sm_89`) | **8,456 GF/s** / **1,440 GF/s** | RTX 3070 Ti (`sm_86`): `4,145 GF/s` / `620 GF/s` · 1-way bank-conflict-free |
+| **GPU Reduce `16M` / Broad-Phase Physics (PTX)** | RTX 4070 Ti SUPER (`sm_89`) | **601 GB/s** / **330.0 Gpair/s** | RTX 3070 Ti (`sm_86`): `556 GB/s` / `182.6 Gpair/s` · `GpuRtBridge` bit-exact |
+| **Vulkan 1.3 SPIR-V Compute (`vulkan-1.dll`)** | RTX 4070 Ti SUPER (Vulkan `1.4.341`) | **0.295 ms** (pathtracer) / **0.116 ms** (shared reduce) | Zero Vulkan SDK · `JOT-SPIRV-CERT/1` gated · `0` diff vs CUDA `sm_89` & CPU emu |
 | **3D Real-Time Physics (`app_realtime_physics_sim`)** | i7-12700K · 4,096 bodies (35 KB) | **298.9 µs/frame** (**3,345 FPS**) | Zero-libc · bit-identical across thread counts & Win/Linux |
 | **HTTP/1.1 + JSON Server (`cli_http_json_server`)** | Local Linux / Win (48 KB `elf-exe`) | **21,660 req/s** (Linux) / **4,270** (Win) | Zero-libc · same binary measures `6,901 req/s` on Colab 8-vCPU |
 | **DEFLATE Inflate (`cli_zpack`)** | Local Win / Linux · 1 MiB | **360 MB/s** (Win) / **353 MB/s** (Linux) | Comparable to C `zlib` · zero-libc (Stage 0 & Stage 1 verified) |

@@ -10,13 +10,18 @@
 //   2. Generation-tagged device buffer handles (kGpuBufSlots = 32) prevent use-after-free and stale handle reuse.
 //      No raw host or device pointers are ever exposed to verified .jots code.
 //   3. Strict aliasing check on dispatch: no writable GPU buffer handle may alias any other argument handle.
-//   4. CPU-Verified Deterministic Execution: strictly honors CUDA_VISIBLE_DEVICES=-1 and runs deterministically
-//      without touching physical GPU hardware during CI or busy-GPU workstation sessions.
+//   4. Live Hardware Vulkan 1.3 + Deterministic CPU Fallback (v0.2.0):
+//      - When a Vulkan 1.3 compute GPU is available and not disabled via CUDA_VISIBLE_DEVICES=-1 or
+//        JOT_VULKAN_DISABLE=1, certified SPIR-V 1.3 kernels dispatch directly on physical GPU hardware via
+//        `jot::vk::VulkanCompute` (re-verified by JOT-SPIRV-CERT/1 before vkCreateShaderModule).
+//      - When no GPU is available or disabled (e.g., CPU-only CI), execution transparently falls back to
+//        the deterministic CPU SPIR-V / PTX lockstep emulator with bit-identical semantics.
 #pragma once
 
 #include "jot_ir.hpp"
 #include "jot_ptx_tcb.hpp"
 #include "jot_spirv_emit.hpp"
+#include "jot_vulkan_runtime.hpp"
 
 #include <algorithm>
 #include <array>
@@ -149,13 +154,22 @@ inline GpuDispatchResult gpu_dispatch_certified_ptx(
             if (spv_bufs.size() != scert.binding_count || push_consts.size() < scert.push_constant_count) {
                 return {false, "cap.gpu_args", 0};
             }
-            const spirv::SpirvEmuResult er = spirv::emulate_spirv_compute(words, grid.dim, spv_bufs, push_consts);
-            if (!er.ok) return {false, "cap.gpu_trap", 0};
+            uint64_t inv = 0;
+            auto& vk_drv = vk::VulkanCompute::instance();
+            if (vk_drv.available()) {
+                const auto vr = vk_drv.dispatch_verified_spirv(words, grid.dim, spv_bufs, push_consts);
+                if (!vr.ok) return {false, "cap.gpu_trap", 0};
+                inv = vr.invocations;
+            } else {
+                const spirv::SpirvEmuResult er = spirv::emulate_spirv_compute(words, grid.dim, spv_bufs, push_consts);
+                if (!er.ok) return {false, "cap.gpu_trap", 0};
+                inv = er.invocations;
+            }
             for (const auto& [bi, sidx] : writeback) {
                 GpuBuffer& dst = bufs[sidx];
                 if (!dst.bytes.empty()) std::memcpy(dst.bytes.data(), spv_bufs[bi].data(), dst.bytes.size());
             }
-            return {true, nullptr, er.invocations};
+            return {true, nullptr, inv};
         }
 
         // Step 1: Independent Zero-Trust Minimal TCB Verification (JOT-PTX-CERT/1).
