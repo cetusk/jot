@@ -520,8 +520,14 @@
     }
 
     // Sync host.js Ollama state without firing a duplicate HTTP request
-    if (window.jotAiBridge && window.jotAiBridge.syncOllamaModels) {
-      window.jotAiBridge.syncOllamaModels(relayOk, localModels);
+    try {
+      if (window.jotAiBridge && window.jotAiBridge.syncOllamaModels) {
+        window.jotAiBridge.syncOllamaModels(relayOk, localModels);
+      }
+    } catch {}
+    // On static HTTPS web (GitHub Pages), surface BYOK Cloud APIs first so users see instant connect options
+    if (!isLoopback) {
+      discovered.sort((a, b) => Number(b.available) - Number(a.available) || Number(b.cost === 'BYOK') - Number(a.cost === 'BYOK'));
     }
     return { relayOk, latencyMs, discovered };
   }

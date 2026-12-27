@@ -2633,7 +2633,7 @@
         maxRounds: 5,
       };
     }
-    return window.jotAiBridge ? window.jotAiBridge.readAiConfig() : { provider: 'ollama', model: '', submodel: '', effort: '', maxRounds: 5 };
+    return { provider: 'none', model: '', submodel: '', effort: '', apiKey: '', maxRounds: 5 };
   }
 
   function formatAiLabel(cfg = getActiveAiConfig()) {

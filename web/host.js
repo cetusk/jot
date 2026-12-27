@@ -1695,7 +1695,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       ollamaSynced = true;
       ollamaAvailable = !!ok;
       ollamaModels = Array.isArray(models) ? models.slice() : [];
-      if ($('ai-provider') && $('ai-provider').value === 'ollama') populateModels('ollama');
+      if ($('ai-provider') && $('ai-provider').value === 'ollama') populateModelSelect('ollama');
       updateAiBadge();
     },
     runAiRepairLoop,
