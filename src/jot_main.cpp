@@ -45,6 +45,7 @@
 //                            dashboard on 127.0.0.1 (default port 8765, 0: any free one) until POST /api/shutdown or N seconds.
 #include "jot_cli.hpp"
 #include "jot_morph.hpp"
+#include "jot_rv64_emit.hpp"
 
 namespace {
 
@@ -328,9 +329,84 @@ int cmd_verify_arm64(const std::filesystem::path& path, bool json) {
     return 0;
 }
 
+// v0.2.1: jot verify <unit> --arch rv64 -- verify_ir, untrusted RV64GC+RVV compiler, independent JOT-RV64-CERT/1 TCB
+int cmd_verify_rv64(const std::filesystem::path& path, bool json) {
+    auto first_diag = [](const std::vector<Diagnostic>& d) {
+        return d.empty() ? std::string("no diagnostic") : std::format("{} {}: {}", d.front().code, d.front().where, d.front().message);
+    };
+    auto reject = [&](const std::string& why, const std::vector<Diagnostic>& diags = {}) {
+        if (json) {
+            jot_io::println("{}", JObj()
+                                      .add("schema", jstr("jot.verify.rv64/1"))
+                                      .add("file", jstr(path.string()))
+                                      .add("verdict", jstr("REJECTED"))
+                                      .add("error", jstr(why))
+                                      .add("diagnostics", diagnostics_json(diags))
+                                      .str());
+        } else {
+            for (const Diagnostic& d0 : diags) jot_io::println("  [diag]        {} {}: {}", d0.code, d0.where, d0.message);
+            jot_io::println("  REJECTED: {}", why);
+            jot_io::println("");
+            jot_io::println("RESULT: REJECTED  ({})", path.string());
+        }
+        return 2;
+    };
+    if (!json) jot_io::println("jot verify {}  --arch rv64", path.string());
+    auto ir = load_jots_with_imports(path);
+    if (!ir) return reject(std::format("parse error: {}", ir.error().str()));
+    if (is_gpu_native_unit(*ir)) return reject("a gpu.block(...) unit has no CPU lowering: verify it with --arch ptx");
+    const IrCheckResult irc = verify_ir(*ir);
+    if (!irc.ok) return reject("verify_ir rejected the IR: " + first_diag(irc.diagnostics), irc.diagnostics);
+    if (!json) jot_io::println("  [verify_ir]   VERIFIED  unit '{}'", irc.contract.unit);
+    const auto t0 = std::chrono::steady_clock::now();
+    auto u = rv64::compile_rv64_unit(*ir);
+    const double compile_us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+    if (!u) return reject(u.error());
+    const Digest root = merkle_root(*ir);
+    const rv64::Rv64Certificate again = rv64::verify_rv64_machine_code(u->code, root, u->policy);
+    const rv64::Rv64Certificate& c = u->cert;
+    if (!c.verified || !again.verified || again.cert_digest != c.cert_digest) {
+        return reject("RV64 Minimal TCB rejected the machine code: " + first_diag(c.diagnostics), c.diagnostics);
+    }
+    if (json) {
+        jot_io::println("{}", JObj()
+                                  .add("schema", jstr("jot.verify.rv64/1"))
+                                  .add("file", jstr(path.string()))
+                                  .add("unit", jstr(u->unit))
+                                  .add("lowering", jstr(u->lowering))
+                                  .add("cert_schema", jstr(c.schema))
+                                  .add("cert_verified", jbool(c.verified))
+                                  .add("code_bytes", jnum(uint64_t(u->code.size())))
+                                  .add("insts", jnum(c.inst_count))
+                                  .add("rvv_insts", jnum(c.rvv_inst_count))
+                                  .add("frame_bytes", jnum(uint64_t(c.frame_bytes)))
+                                  .add("zero_alloc", jbool(c.rt.zero_alloc))
+                                  .add("wcet_upper_cycles", jnum(c.wcet_upper_cycles))
+                                  .add("wcet_budget_cycles", jnum(c.rt.wcet_budget))
+                                  .add("ir_root", jstr(to_hex(root)))
+                                  .add("sha256_code", jstr(to_hex(c.sha256_code)))
+                                  .add("cert_digest", jstr(to_hex(c.cert_digest)))
+                                  .add("compile_us", jnum(compile_us))
+                                  .add("verdict", jstr("VERIFIED"))
+                                  .str());
+        return 0;
+    }
+    jot_io::println("  [compile]     rv64 {} ({} B, {:.0f} us)", u->lowering, u->code.size(), compile_us);
+    jot_io::println("  [tcb]         {} VERIFIED  insts={} rvv_insts={} frame={} B", c.schema, c.inst_count, c.rvv_inst_count, c.frame_bytes);
+    if (c.rt.zero_alloc) jot_io::println("  [tcb.rt]      zero_alloc: PASS  (no allocator, no syscall)");
+    if (c.rt.wcet_budget != 0) jot_io::println("  [tcb.wcet]    wcet_upper={} / {} cycles (PASS)", c.wcet_upper_cycles, c.rt.wcet_budget);
+    jot_io::println("  [re-verify]   independent verify_rv64_machine_code(IR policy, code bytes): identical cert_digest");
+    jot_io::println("  [sha256]      code = {}", to_hex(c.sha256_code));
+    jot_io::println("  [cert]        {}", to_hex(c.cert_digest));
+    jot_io::println("");
+    jot_io::println("RESULT: VERIFIED  ({})", u->unit);
+    return 0;
+}
+
 int cmd_verify(const std::filesystem::path& path, bool json, const CacheOptions& copt, std::string_view arch = {}) {
     if (arch == "ptx") return cmd_verify_ptx(path, json, true);
     if (arch == "arm64") return cmd_verify_arm64(path, json);
+    if (arch == "rv64") return cmd_verify_rv64(path, json);
     if (arch.empty()) {
         // Phase 4.2: a GPU-native unit (gpu.block in @topology) has no CPU lowering: verify its PTX
         if (auto ir = load_jots_with_imports(path); ir && is_gpu_native_unit(*ir)) return cmd_verify_ptx(path, json, false);
@@ -1191,6 +1267,65 @@ int cmd_build_ptx(const std::string& file, const std::string& out, const std::st
     return 0;
 }
 
+// v0.2.1: jot build <unit> --arch rv64 --format elf-obj|elf-so|elf-exe -o <out>
+int cmd_build_rv64(const std::string& file, const std::string& out, const std::string& fmt_s, bool json) {
+    auto fail = [&](const std::string& why) {
+        if (json) {
+            jot_io::println("{}", JObj()
+                                      .add("schema", jstr("jot.build/1"))
+                                      .add("file", jstr(file))
+                                      .add("arch", jstr("rv64"))
+                                      .add("format", jstr(fmt_s))
+                                      .add("result", jstr("REJECTED"))
+                                      .add("error", jstr(why))
+                                      .str());
+        } else {
+            jot_io::println("  REJECTED: {}", why);
+            jot_io::println("");
+            jot_io::println("RESULT: REJECTED  (no artifact written)");
+        }
+        return 2;
+    };
+    if (!json) jot_io::println("jot build {}  --format {} --arch rv64", file, fmt_s);
+    auto ir = load_jots_with_imports(file);
+    if (!ir) return fail(std::format("parse error: {}", ir.error().str()));
+    const IrCheckResult irc = verify_ir(*ir);
+    if (!irc.ok) return fail("verify_ir rejected the IR");
+    auto u = rv64::compile_rv64_unit(*ir);
+    if (!u) return fail(u.error());
+    std::expected<std::vector<uint8_t>, std::string> img =
+        (fmt_s == "elf-obj") ? rv64::emit_rv64_elf_obj(*u)
+        : (fmt_s == "elf-so") ? rv64::emit_rv64_elf_so(*u)
+                              : rv64::emit_rv64_elf_exe(*u);
+    if (!img) return fail(img.error());
+    const std::string raw(reinterpret_cast<const char*>(img->data()), img->size());
+    if (auto w = write_files_atomically({{out, raw}}); !w) return fail(w.error());
+    if (json) {
+        jot_io::println("{}", JObj()
+                                  .add("schema", jstr("jot.build/1"))
+                                  .add("file", jstr(file))
+                                  .add("unit", jstr(u->unit))
+                                  .add("arch", jstr("rv64"))
+                                  .add("format", jstr(fmt_s))
+                                  .add("output", jstr(out))
+                                  .add("bytes", jnum(uint64_t(img->size())))
+                                  .add("code_bytes", jnum(uint64_t(u->code.size())))
+                                  .add("insts", jnum(u->cert.inst_count))
+                                  .add("rvv_insts", jnum(u->cert.rvv_inst_count))
+                                  .add("cert_schema", jstr(u->cert.schema))
+                                  .add("cert_digest", jstr(to_hex(u->cert.cert_digest)))
+                                  .add("result", jstr("BUILT"))
+                                  .str());
+        return 0;
+    }
+    jot_io::println("  [verify]    {} VERIFIED  insts={} rvv_insts={} frame={} B", u->cert.schema, u->cert.inst_count, u->cert.rvv_inst_count, u->cert.frame_bytes);
+    jot_io::println("  [emit]      EM_RISCV {} -> {}  ({} B, entry {})", fmt_s, out, img->size(), u->symbol);
+    jot_io::println("  [cert]      {}", to_hex(u->cert.cert_digest));
+    jot_io::println("");
+    jot_io::println("RESULT: BUILT  {} ({})", out, u->symbol);
+    return 0;
+}
+
 int cmd_build(const std::vector<std::string>& args, bool json, const CacheOptions& copt) {
     std::string file, out, c_header, rs, fmt_s, arch_s, sm_s;
     bool fmt_given = false, arch_given = false, out_given = false, h_given = false, rs_given = false, sm_given = false;
@@ -1280,6 +1415,16 @@ int cmd_build(const std::vector<std::string>& args, bool json, const CacheOption
             bad = std::format("output '{}' would overwrite the source", out);
         }
         if (bad.empty()) return cmd_build_ptx(file, out, sm_s, json);
+    }
+    if (bad.empty() && arch_given && arch_s == "rv64") {
+        if (file.empty()) bad = "missing <file.jots>";
+        else if (!fmt_given || (fmt_s != "elf-obj" && fmt_s != "elf-so" && fmt_s != "elf-exe")) {
+            bad = std::format("--arch rv64 emits --format elf-obj, elf-so or elf-exe (got '{}')", fmt_s);
+        } else if (!out_given) bad = "missing -o <out>";
+        else if (paths_alias(std::filesystem::absolute(out).lexically_normal(), std::filesystem::absolute(file).lexically_normal())) {
+            bad = std::format("output '{}' would overwrite the source", out);
+        }
+        if (bad.empty()) return cmd_build_rv64(file, out, fmt_s, json);
     }
     if (bad.empty() && sm_given) bad = "--sm applies to --format ptx only";
     if (bad.empty() && (max_io_mb || max_io_ops || max_alloc_mb) && fmt_given && fmt_s != "pe-exe" && fmt_s != "elf-exe") {
@@ -2522,6 +2667,7 @@ int main(int argc, char** argv) {
             const bool tail = args[2] == "--arch", head = args[1] == "--arch";
             if ((tail || head) && args[tail ? 3 : 2] == "ptx") return cmd_verify(args[tail ? 1 : 3], json, copt, "ptx");
             if ((tail || head) && args[tail ? 3 : 2] == "arm64") return cmd_verify(args[tail ? 1 : 3], json, copt, "arm64");
+            if ((tail || head) && args[tail ? 3 : 2] == "rv64") return cmd_verify(args[tail ? 1 : 3], json, copt, "rv64");
         }
         if (!bad_opt && args.size() == 2 && args[0] == "fmt") return cmd_fmt(args[1], json);
         if (!bad_opt && args.size() == 2 && args[0] == "link") return cmd_link(args[1], json, copt);

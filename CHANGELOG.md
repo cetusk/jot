@@ -6,6 +6,22 @@ All notable changes to **jot** are documented in this file. Each release summary
 
 ---
 
+## [v0.2.1] - 2026-12-28 — Zero-LLVM RISC-V 64 (`RV64GC` + `RVV 1.0`) Backend, `JOT-RV64-CERT/1` Minimal TCB & Zero-Linker `EM_RISCV` ELF64
+
+`v0.2.1` expands `jot` into a **6-target zero-LLVM compiler** (**x86-64 AVX2**, **ARM64 NEON**, **RISC-V 64 `RV64GC + RVV 1.0`**, **NVIDIA PTX**, **Vulkan SPIR-V 1.3**, and **WebAssembly 1.0**), closing the RISC-V / RVV architecture frontier without adding any external assembler, linker, or LLVM dependency. Pure `L0 @axiom / L2 @wave` units—including SIMD vector kernels, scalar control-flow algorithms, and hard real-time `proof.wcet_cycles` / `proof.zero_alloc()` kernels—now compile directly into 32-bit `RV64IMFD + RVV 1.0` (`VLEN=256`) machine code, receive independent zero-trust verification via `JOT-RV64-CERT/1`, execute deterministically in an architectural RV64+RVV emulator with bit-exact parity, and emit standalone W^X `EM_RISCV` ELF64 binaries.
+
+### Highlights
+
+- **Independent RISC-V 64 Minimal TCB & Deterministic RV64GC+RVV Emulator** (`src/jot_rv64_tcb.hpp`):
+  Implemented `verify_rv64_machine_code()` (`JOT-RV64-CERT/1`) strictly decoupled from the encoder: decodes fixed 32-bit little-endian RV64IMFD + RVV 1.0 words, enforces a strict opcode whitelist, rejects `ecall` (`hazard.syscall`), `ebreak`/CSR (`hazard.trap`/`hazard.privileged`), indirect `jalr` (`hazard.indirect_branch`), platform register clobbers (`gp`/`tp`), unsaved LP64D callee-saved `s0..s11`/`fs0..fs11` writes (`abi.nonvolatile_reg`), unverified stack accesses (`abi.stack_oob`/`abi.stack_escape`), out-of-bounds branches (`cfi.branch_out_of_bounds`), missing `ret`, and static `proof.wcet_cycles` / `proof.zero_alloc()` violations, binding everything into a SHA-256 `Rv64Certificate`. Paired with `emulate_rv64()` featuring bounds-checked memory regions, guard-checked stack, LP64D callee-saved return canaries, exact IEEE-754 FMA, and `VLEN=256` RVV 1.0 state.
+- **Untrusted Generic `@wave` → RV64GC + RVV 1.0 Compiler & Zero-Linker `EM_RISCV` ELF64 Emitter** (`src/jot_rv64_emit.hpp`):
+  Lowers generic `@wave` SSA directly to LP64D RV64IMFD + RVV 1.0 (`vsetivli`, hardware strip-mined `vsetvli` masked tails, `vle32.v`/`vse32.v`/`vle64.v`/`vse64.v`, `vfmacc.vv`, `vfmin`/`vfmax`, `vfredosum.vs`/`vfredmax.vs`, `vmflt.vv`, `vmerge.vvm`) with scope-aware liveness reclamation and verified canonical callee-saved stack frames. Emits deterministic, zero-linker `EM_RISCV` (`243`, `EF_RISCV_FLOAT_ABI_DOUBLE`) ELF64 artifacts (`elf-obj` `.o`, W^X `elf-so` `.so` with `PT_DYNAMIC`, and W^X static PIE `elf-exe`) carrying `.note.jot.cert` provenance records.
+- **CLI Integration** (`src/jot_main.cpp`):
+  Added `jot verify <file.jots> --arch rv64 [--json]` (`schema: jot.verify.rv64/1`) and `jot build <file.jots> --arch rv64 --format elf-obj|elf-so|elf-exe -o <out> [--json]`.
+- **Verification**: Added adversarial **Suite 79** (`7/7 PASS`, `kTotalSuites = 79`), verifying 7 existing pure `.jots` kernels (`axpy_f32`, `clamp_sum_f32`, `dot_f64`, `fnv1a_hash_u8`, `binary_search_u64`, `rt_pid_control_f32`, `rt_rigid_step_f32` — bit-exact across edge sizes), **6/6** `JOT-RV64-CERT/1` sabotage rejections, and deterministic `EM_RISCV` ELF64 emission on both Windows MSVC `/W4 /WX` and Linux GCC 13 `-Wall -Wextra -Werror` (0 warnings, cross-OS bit-identical `cert_digest`).
+
+---
+
 ## [v0.2.0] - 2026-12-28 — Live Zero-Trust GPU Execution (Ada Tensor Core BF16 GEMM 35.5 TFLOP/s & Zero-SDK Vulkan 1.3 Compute Runtime)
 
 `v0.2.0` brings `jot`'s zero-LLVM GPU stack from CPU-emulated certification onto **real physical silicon across both NVIDIA CUDA (`sm_89` Ada Lovelace Tensor Cores) and Khronos Vulkan 1.3 Compute (`vulkan-1.dll` / `libvulkan.so.1`)**, while preserving 100% deterministic CPU-only fallback for CI runners and `CUDA_VISIBLE_DEVICES=-1` sessions. All live hardware measurements below were collected on a dedicated local **NVIDIA GeForce RTX 4070 Ti SUPER** (`sm_89`, 66 SMs, 16 GB GDDR6X, Driver 610.88 / CUDA 13.3, Vulkan 1.4.341), reported separately from Google Colab Tesla T4 shared-cloud benchmarks.

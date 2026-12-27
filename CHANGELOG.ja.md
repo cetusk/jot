@@ -6,6 +6,22 @@
 
 ---
 
+## [v0.2.1] - 2026-12-28 — ゼロ LLVM RISC-V 64（`RV64GC` + `RVV 1.0`）バックエンド・`JOT-RV64-CERT/1` Minimal TCB・ゼロリンカ `EM_RISCV` ELF64
+
+`v0.2.1` では、外部アセンブラ・リンカ・LLVM を一切使わない **RISC-V 64（`RV64GC` + `RVV 1.0` ベクトル拡張）ネイティブバックエンド**を新設し、`jot` を **6 ターゲット・ゼロ LLVM コンパイラ**（**x86-64 AVX2** / **ARM64 NEON** / **RISC-V 64 RVV** / **NVIDIA PTX** / **Vulkan SPIR-V 1.3** / **WebAssembly 1.0**）へ拡張しました。既存の純粋 `L0 @axiom / L2 @wave` ユニット（SIMD ベクトル計算・スカラ制御フロー・ハードリアルタイム `proof.wcet_cycles` / `proof.zero_alloc()` カーネル）をそのまま RV64IMFD + RVV 1.0（`VLEN=256`）機械語へ直接コンパイルし、独立 Minimal TCB `JOT-RV64-CERT/1` でゼロトラスト認証したうえで、決定論エミュレータによるビット一致検証および W^X `EM_RISCV` ELF64 バイナリ出力を実現しています。
+
+### 主な変更点
+
+- **独立 RISC-V 64 Minimal TCB ＆ 決定論 RV64GC+RVV エミュレータ**（`src/jot_rv64_tcb.hpp`）:
+  エンコーダと完全分離された独立検証器 `verify_rv64_machine_code()`（`JOT-RV64-CERT/1`）を実装しました。固定長 32-bit リトルエンディアン RV64IMFD + RVV 1.0 命令を厳格ホワイトリストで復号し、`ecall`（`hazard.syscall`）・`ebreak`/CSR（`hazard.trap`/`hazard.privileged`）・間接 `jalr`（`hazard.indirect_branch`）・プラットフォームレジスタ（`gp`/`tp`）書換・未退避の LP64D callee-saved（`s0..s11`/`fs0..fs11`）書換（`abi.nonvolatile_reg`）・未検証スタック操作（`abi.stack_oob`/`abi.stack_escape`）・範囲外分岐（`cfi.branch_out_of_bounds`）・末尾 `ret` 欠落・静的 `proof.wcet_cycles`/`proof.zero_alloc()` 違反をフェイルクローズで遮断して SHA-256 証明書 `Rv64Certificate` を発行します。あわせて境界検証・LP64D カナリア監視・厳密 IEEE-754 FMA・`VLEN=256` RVV 1.0 状態を持つ決定論エミュレータ `emulate_rv64()` を実装しました。
+- **汎用 `@wave` → RV64GC + RVV 1.0 コンパイラ ＆ ゼロリンカ `EM_RISCV` ELF64 エミッタ**（`src/jot_rv64_emit.hpp`）:
+  汎用 `@wave` SSA を LP64D RV64IMFD + RVV 1.0（`vsetivli`・ハードウェア長指定 `vsetvli` による分岐なしマスクテール・`vle32.v`/`vse32.v`/`vle64.v`/`vse64.v`・`vfmacc.vv`・`vfmin`/`vfmax`・`vfredosum.vs`/`vfredmax.vs`・`vmflt.vv`・`vmerge.vvm`）へ直接下げ、スコープ連動の生存区間解放と正規プロローグ／エピローグ付きスタックフレームを合成します。ゼロリンカで決定論的な `EM_RISCV`（`243`, `EF_RISCV_FLOAT_ABI_DOUBLE`）ELF64（`elf-obj` `.o`・W^X `elf-so` `.so`・W^X 静的 PIE `elf-exe`、`.note.jot.cert` 出自ノート付き）を直接生成します。
+- **CLI 統合**（`src/jot_main.cpp`）:
+  `jot verify <file.jots> --arch rv64 [--json]`（`schema: jot.verify.rv64/1`）および `jot build <file.jots> --arch rv64 --format elf-obj|elf-so|elf-exe -o <out> [--json]` を追加しました。
+- **検証**: 敵対的テスト **Suite 79**（`7/7 PASS`・全 79 スイート）を追加し、既存 7 カーネル（`axpy_f32`, `clamp_sum_f32`, `dot_f64`, `fnv1a_hash_u8`, `binary_search_u64`, `rt_pid_control_f32`, `rt_rigid_step_f32`）のビット完全一致、**6/6** 改ざん拒否、`EM_RISCV` ELF64 決定論出力を Windows MSVC `/W4 /WX`・Linux GCC 13 `-Wall -Wextra -Werror` 双方（警告 0・クロス OS `cert_digest` ビット完全一致）で実証しました。
+
+---
+
 ## [v0.2.0] - 2026-12-28 — 実機ゼロトラスト GPU 実行（Ada Tensor Core BF16 GEMM 35.5 TFLOP/s・ゼロ SDK Vulkan 1.3 コンピュートランタイム）
 
 `v0.2.0` では、`jot` のゼロ LLVM GPU スタックを CPU エミュレーション中心の検証から、**実機 NVIDIA CUDA（`sm_89` Ada Lovelace Tensor Core）および実機 Khronos Vulkan 1.3 Compute（`vulkan-1.dll` / `libvulkan.so.1`）の双方でのライブ実行**へ引き上げました。同時に、GPU 非搭載の CI ランナーや `CUDA_VISIBLE_DEVICES=-1` 指定時には 100% 決定論的な CPU エミュレータへ自動フォールバックする設計を維持しています。なお、以下の実機 GPU 計測値はすべてローカル PC の **NVIDIA GeForce RTX 4070 Ti SUPER**（`sm_89`, 66 SMs, 16 GB GDDR6X, ドライバ 610.88 / CUDA 13.3, Vulkan 1.4.341）での実測であり、共有クラウド環境である Google Colab（Tesla T4）での計測値とは明確に区別して記載しています。

@@ -11,6 +11,7 @@
 #include "jot_ptx_compiler.hpp"
 #include "jot_ptx_tcb.hpp"
 #include "jot_runtime_win64.hpp"
+#include "jot_rv64_emit.hpp"
 #include "jot_spirv_emit.hpp"
 #include "jot_tcb.hpp"
 #include "jot_vulkan_runtime.hpp"
@@ -2689,6 +2690,243 @@ void test_phase_7_6_v020() {
                 vk_live ? vk_drv.device_info().name.c_str() : "cpu-fallback");
 }
 
+void test_phase_7_7_v021() {
+    int passed = 0;
+    const auto repo = fs::current_path();
+    auto load_ir = [&](const char* rel) -> UnitIR {
+        std::ifstream f(repo / rel, std::ios::binary);
+        check(f.is_open(), std::string("cannot open ") + rel);
+        std::string src((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+        auto ir = parse_jots(src);
+        check(ir.has_value(), std::string("parse failed: ") + rel);
+        return std::move(*ir);
+    };
+
+    // 1. axpy_f32 -> RV64GC + RVV 1.0 (vfmacc.vv + strip-mined tail) across edge sizes 0, 1, 7, 8, 9, 17, 63
+    {
+        const UnitIR ir = load_ir("examples/axpy_f32.jots");
+        auto u = rv64::compile_rv64_unit(ir);
+        check(u.has_value() && u->cert.verified && u->cert.rvv_inst_count > 0, "compile_rv64_unit(axpy_f32)");
+        const auto re = rv64::verify_rv64_machine_code(u->code, merkle_root(ir), u->policy);
+        check(re.verified && re.cert_digest == u->cert.cert_digest, "independent JOT-RV64-CERT/1 re-verify axpy_f32");
+        for (uint64_t n : {0ULL, 1ULL, 7ULL, 8ULL, 9ULL, 17ULL, 63ULL}) {
+            std::vector<float> X(size_t(std::max<uint64_t>(n, 1)), 0.0f), Y(size_t(std::max<uint64_t>(n, 1)), 0.0f);
+            std::vector<float> Y_ref = Y;
+            const float alpha = 2.25f;
+            for (uint64_t i = 0; i < n; ++i) {
+                X[size_t(i)] = float(i) * 0.5f - 3.0f;
+                Y[size_t(i)] = Y_ref[size_t(i)] = float(i % 7) * 0.25f + 1.0f;
+                Y_ref[size_t(i)] = std::fmaf(alpha, X[size_t(i)], Y_ref[size_t(i)]);
+            }
+            const std::array<rv64::Rv64EmuRegion, 2> regs = {{
+                {0x100000ULL, reinterpret_cast<uint8_t*>(X.data()), X.size() * 4, false},
+                {0x200000ULL, reinterpret_cast<uint8_t*>(Y.data()), Y.size() * 4, true},
+            }};
+            std::array<uint64_t, 8> gargs = {n, 0x100000ULL, 0x200000ULL, 0, 0, 0, 0, 0};
+            std::array<uint64_t, 8> fargs = {0xFFFFFFFF00000000ULL | uint64_t(std::bit_cast<uint32_t>(alpha)), 0, 0, 0, 0, 0, 0, 0};
+            auto er = rv64::emulate_rv64(u->cert, u->code, gargs, fargs, regs);
+            check(er.has_value() && er->ok, std::format("emulate_rv64(axpy_f32 N={}) failed: {}", n, er ? er->error : er.error()));
+            for (uint64_t i = 0; i < n; ++i) {
+                check(std::bit_cast<uint32_t>(Y[size_t(i)]) == std::bit_cast<uint32_t>(Y_ref[size_t(i)]),
+                      std::format("axpy_f32 RVV bit-exact mismatch at N={} i={}", n, i));
+            }
+        }
+        ++passed;
+    }
+
+    // 2. clamp_sum_f32 -> RV64GC + RVV 1.0 (vfmax/vfmin/vmerge/vfredosum)
+    {
+        const UnitIR ir = load_ir("examples/clamp_sum_f32.jots");
+        auto u = rv64::compile_rv64_unit(ir);
+        check(u.has_value() && u->cert.verified && u->cert.rvv_inst_count > 0, "compile_rv64_unit(clamp_sum_f32)");
+        for (uint64_t n : {0ULL, 1ULL, 5ULL, 8ULL, 19ULL}) {
+            std::vector<float> A(size_t(std::max<uint64_t>(n, 1)), 0.0f);
+            const float lo = -1.5f, hi = 2.5f;
+            double ref = 0.0;
+            for (uint64_t i = 0; i < n; ++i) {
+                A[size_t(i)] = float(int(i) - 6) * 0.75f;
+                ref += double(std::fminf(hi, std::fmaxf(lo, A[size_t(i)])));
+            }
+            const std::array<rv64::Rv64EmuRegion, 1> regs = {{
+                {0x100000ULL, reinterpret_cast<uint8_t*>(A.data()), A.size() * 4, false},
+            }};
+            std::array<uint64_t, 8> gargs = {n, 0x100000ULL, 0, 0, 0, 0, 0, 0};
+            std::array<uint64_t, 8> fargs = {
+                0xFFFFFFFF00000000ULL | uint64_t(std::bit_cast<uint32_t>(lo)),
+                0xFFFFFFFF00000000ULL | uint64_t(std::bit_cast<uint32_t>(hi)), 0, 0, 0, 0, 0, 0};
+            auto er = rv64::emulate_rv64(u->cert, u->code, gargs, fargs, regs);
+            check(er.has_value() && er->ok, "emulate_rv64(clamp_sum_f32)");
+            const float got = std::bit_cast<float>(uint32_t(er->fa0_bits & 0xFFFFFFFFu));
+            check(std::fabs(got - float(ref)) < 1e-4f, std::format("clamp_sum_f32 N={} got={} ref={}", n, got, ref));
+        }
+        ++passed;
+    }
+
+    // 3. dot_f64 -> RV64D + RVV e64 (v<4,f64> vfmacc.vv + vfredosum.vs + strip-mined tail)
+    {
+        const UnitIR ir = load_ir("examples/dot_f64.jots");
+        auto u = rv64::compile_rv64_unit(ir);
+        check(u.has_value() && u->cert.verified && u->cert.rvv_inst_count > 0, "compile_rv64_unit(dot_f64)");
+        for (uint64_t n : {0ULL, 1ULL, 3ULL, 4ULL, 11ULL, 32ULL}) {
+            std::vector<double> A(size_t(std::max<uint64_t>(n, 1)), 0.0), B(size_t(std::max<uint64_t>(n, 1)), 0.0);
+            double ref = 0.0;
+            for (uint64_t i = 0; i < n; ++i) {
+                A[size_t(i)] = double(i + 1) * 0.25;
+                B[size_t(i)] = double(int(i % 5) - 2) * 0.5;
+                ref += A[size_t(i)] * B[size_t(i)];
+            }
+            const std::array<rv64::Rv64EmuRegion, 2> regs = {{
+                {0x100000ULL, reinterpret_cast<uint8_t*>(A.data()), A.size() * 8, false},
+                {0x200000ULL, reinterpret_cast<uint8_t*>(B.data()), B.size() * 8, false},
+            }};
+            std::array<uint64_t, 8> gargs = {n, 0x100000ULL, 0x200000ULL, 0, 0, 0, 0, 0};
+            std::array<uint64_t, 8> fargs{};
+            auto er = rv64::emulate_rv64(u->cert, u->code, gargs, fargs, regs);
+            check(er.has_value() && er->ok, "emulate_rv64(dot_f64)");
+            const double got = std::bit_cast<double>(er->fa0_bits);
+            check(std::fabs(got - ref) < 1e-12, std::format("dot_f64 N={} got={} ref={}", n, got, ref));
+        }
+        ++passed;
+    }
+
+    // 4. fnv1a_hash_u8 + binary_search_u64 -> RV64IM scalar loops, 64-bit constants, wave.while + wave.if/else
+    {
+        const UnitIR h_ir = load_ir("examples/fnv1a_hash_u8.jots");
+        auto hu = rv64::compile_rv64_unit(h_ir);
+        check(hu.has_value() && hu->cert.verified, "compile_rv64_unit(fnv1a_hash_u8)");
+        std::string msg = "jot-riscv64-rvv-zero-trust";
+        uint64_t ref_h = 14695981039346656037ULL;
+        for (unsigned char ch : msg) ref_h = (ref_h ^ uint64_t(ch)) * 1099511628211ULL;
+        const std::array<rv64::Rv64EmuRegion, 1> regs = {{
+            {0x100000ULL, reinterpret_cast<uint8_t*>(msg.data()), msg.size(), false},
+        }};
+        auto er = rv64::emulate_rv64(hu->cert, hu->code, {msg.size(), 0x100000ULL, 0, 0, 0, 0, 0, 0}, {}, regs);
+        check(er.has_value() && er->ok && er->a0 == ref_h, "emulate_rv64(fnv1a_hash_u8) exact 64-bit hash");
+
+        const UnitIR bs_ir = load_ir("examples/binary_search_u64.jots");
+        auto bsu = rv64::compile_rv64_unit(bs_ir);
+        check(bsu.has_value() && bsu->cert.verified, "compile_rv64_unit(binary_search_u64)");
+        std::array<uint64_t, 8> arr = {10, 20, 30, 42, 55, 88, 99, 123};
+        const std::array<rv64::Rv64EmuRegion, 1> bregs = {{
+            {0x100000ULL, reinterpret_cast<uint8_t*>(arr.data()), arr.size() * 8, false},
+        }};
+        auto r_hit = rv64::emulate_rv64(bsu->cert, bsu->code, {8, 0x100000ULL, 42, 0, 0, 0, 0, 0}, {}, bregs);
+        auto r_miss = rv64::emulate_rv64(bsu->cert, bsu->code, {8, 0x100000ULL, 43, 0, 0, 0, 0, 0}, {}, bregs);
+        check(r_hit.has_value() && r_hit->a0 == 3u, "binary_search_u64 RV64 hit index 3");
+        check(r_miss.has_value() && r_miss->a0 == UINT64_MAX, "binary_search_u64 RV64 miss sentinel");
+        ++passed;
+    }
+
+    // 5. Hard Real-Time kernels (rt_pid_control_f32 + rt_rigid_step_f32) -> RVV 1.0 + WCET + zero_alloc!
+    {
+        const UnitIR pid_ir = load_ir("kernels/rt_pid_control_f32.jots");
+        auto pid = rv64::compile_rv64_unit(pid_ir);
+        check(pid.has_value() && pid->cert.verified && pid->cert.rt.zero_alloc && pid->cert.rt.wcet_budget == 60000u &&
+                  pid->cert.wcet_upper_cycles <= 60000u && pid->cert.rvv_inst_count > 0,
+              "compile_rv64_unit(rt_pid_control_f32) WCET + zero_alloc + RVV");
+
+        const UnitIR rig_ir = load_ir("kernels/rt_rigid_step_f32.jots");
+        auto rig = rv64::compile_rv64_unit(rig_ir);
+        check(rig.has_value() && rig->cert.verified && rig->cert.rt.zero_alloc && rig->cert.rt.wcet_budget == 1500000u &&
+                  rig->cert.wcet_upper_cycles <= 1500000u && rig->cert.rvv_inst_count > 0,
+              "compile_rv64_unit(rt_rigid_step_f32) WCET + zero_alloc + RVV");
+
+        // Execute rt_rigid_step_f32 N=13 (8 vector + 5 masked tail) in RV64+RVV emulator and compare against exact math!
+        constexpr uint64_t N = 13;
+        std::vector<float> px(N), py(N), vx(N), vy(N);
+        std::array<float, 8> params = {0.016f, 0.0f, -9.81f, 0.99f, -10.0f, 10.0f, 0.0f, 20.0f};
+        for (uint64_t i = 0; i < N; ++i) {
+            px[size_t(i)] = float(i) - 6.0f;
+            py[size_t(i)] = float(i) * 0.1f;  // several near floor y=0 to trigger bounce mask.lt_f32 + select!
+            vx[size_t(i)] = 2.0f;
+            vy[size_t(i)] = -5.0f;
+        }
+        auto px_ref = px, py_ref = py, vx_ref = vx, vy_ref = vy;
+        for (uint64_t i = 0; i < N; ++i) {
+            const float gxd = params[1] * params[0], gyd = params[2] * params[0];
+            const float xw = (vx_ref[size_t(i)] + gxd) * params[3];
+            const float xq = std::fmaf(xw, params[0], px_ref[size_t(i)]);
+            const float xb = xw * -0.8f;
+            vx_ref[size_t(i)] = (params[5] < xq) ? xb : (xq < params[4] ? xb : xw);
+            px_ref[size_t(i)] = std::fminf(std::fmaxf(xq, params[4]), params[5]);
+            const float yw = (vy_ref[size_t(i)] + gyd) * params[3];
+            const float yq = std::fmaf(yw, params[0], py_ref[size_t(i)]);
+            const float yb = yw * -0.8f;
+            vy_ref[size_t(i)] = (params[7] < yq) ? yb : (yq < params[6] ? yb : yw);
+            py_ref[size_t(i)] = std::fminf(std::fmaxf(yq, params[6]), params[7]);
+        }
+        const std::array<rv64::Rv64EmuRegion, 5> rregs = {{
+            {0x100000ULL, reinterpret_cast<uint8_t*>(px.data()), px.size() * 4, true},
+            {0x200000ULL, reinterpret_cast<uint8_t*>(py.data()), py.size() * 4, true},
+            {0x300000ULL, reinterpret_cast<uint8_t*>(vx.data()), vx.size() * 4, true},
+            {0x400000ULL, reinterpret_cast<uint8_t*>(vy.data()), vy.size() * 4, true},
+            {0x500000ULL, reinterpret_cast<uint8_t*>(params.data()), params.size() * 4, false},
+        }};
+        auto rres = rv64::emulate_rv64(rig->cert, rig->code, {N, 0x100000ULL, 0x200000ULL, 0x300000ULL, 0x400000ULL, 0x500000ULL, 0, 0}, {}, rregs);
+        check(rres.has_value() && rres->ok && rres->rvv_steps > 0, "emulate_rv64(rt_rigid_step_f32 N=13)");
+        for (uint64_t i = 0; i < N; ++i) {
+            check(std::bit_cast<uint32_t>(px[size_t(i)]) == std::bit_cast<uint32_t>(px_ref[size_t(i)]) &&
+                      std::bit_cast<uint32_t>(py[size_t(i)]) == std::bit_cast<uint32_t>(py_ref[size_t(i)]) &&
+                      std::bit_cast<uint32_t>(vx[size_t(i)]) == std::bit_cast<uint32_t>(vx_ref[size_t(i)]) &&
+                      std::bit_cast<uint32_t>(vy[size_t(i)]) == std::bit_cast<uint32_t>(vy_ref[size_t(i)]),
+                  std::format("rt_rigid_step_f32 RVV bit-exact mismatch at i={}", i));
+        }
+        ++passed;
+    }
+
+    // 6. 6/6 Adversarial Sabotage Rejections in Independent JOT-RV64-CERT/1 Minimal TCB
+    {
+        auto words_to_bytes = [](std::initializer_list<uint32_t> ws) {
+            std::vector<uint8_t> b;
+            for (uint32_t w : ws) {
+                for (int k = 0; k < 4; ++k) b.push_back(uint8_t((w >> (8 * k)) & 0xFFu));
+            }
+            return b;
+        };
+        const Digest zero_d{};
+        const auto c1 = rv64::verify_rv64_machine_code(words_to_bytes({0x00000073u, 0x00008067u}), zero_d);  // ecall
+        check(!c1.verified && !c1.diagnostics.empty() && c1.diagnostics[0].code == "hazard.syscall", "reject ecall");
+        const auto c2 = rv64::verify_rv64_machine_code(words_to_bytes({0x00100073u, 0x00008067u}), zero_d);  // ebreak
+        check(!c2.verified && !c2.diagnostics.empty() && c2.diagnostics[0].code == "hazard.trap", "reject ebreak");
+        const auto c3 = rv64::verify_rv64_machine_code(words_to_bytes({0x00050067u, 0x00008067u}), zero_d);  // jalr x0, a0, 0
+        check(!c3.verified && !c3.diagnostics.empty() && c3.diagnostics[0].code == "hazard.indirect_branch", "reject indirect jalr");
+        const auto c4 = rv64::verify_rv64_machine_code(words_to_bytes({0x00100413u, 0x00008067u}), zero_d);  // addi s0, x0, 1
+        check(!c4.verified && !c4.diagnostics.empty() && c4.diagnostics[0].code == "abi.nonvolatile_reg", "reject unsaved s0 write");
+        const auto c5 = rv64::verify_rv64_machine_code(words_to_bytes({0x4000006Fu, 0x00008067u}), zero_d);  // j +0x400 (OOB)
+        check(!c5.verified && !c5.diagnostics.empty() && c5.diagnostics[0].code == "cfi.branch_out_of_bounds", "reject OOB branch");
+        const auto c6 = rv64::verify_rv64_machine_code(words_to_bytes({0x00000013u}), zero_d);               // nop without ret
+        check(!c6.verified && !c6.diagnostics.empty() && c6.diagnostics[0].code == "abi.no_ret", "reject missing ret");
+        ++passed;
+    }
+
+    // 7. Zero-Linker EM_RISCV (243) ELF64 Emission (elf-obj / elf-so / elf-exe) & Determinism
+    {
+        const UnitIR ir = load_ir("examples/axpy_f32.jots");
+        auto u = rv64::compile_rv64_unit(ir);
+        check(u.has_value(), "compile axpy_f32 for EM_RISCV ELF");
+        auto obj1 = rv64::emit_rv64_elf_obj(*u);
+        auto obj2 = rv64::emit_rv64_elf_obj(*u);
+        auto so = rv64::emit_rv64_elf_so(*u);
+        auto exe = rv64::emit_rv64_elf_exe(*u);
+        check(obj1.has_value() && obj2.has_value() && *obj1 == *obj2, "EM_RISCV elf-obj deterministic");
+        check(so.has_value() && exe.has_value(), "EM_RISCV elf-so + elf-exe emitted");
+        auto check_elf = [&](const std::vector<uint8_t>& b, uint16_t want_type) {
+            check(b.size() >= 64 && b[0] == 0x7Fu && b[1] == 'E' && b[2] == 'L' && b[3] == 'F' && b[4] == 2u, "ELF64 magic");
+            const uint16_t et = uint16_t(b[16]) | (uint16_t(b[17]) << 8);
+            const uint16_t em = uint16_t(b[18]) | (uint16_t(b[19]) << 8);
+            check(et == want_type && em == 243u, std::format("ELF type={} machine={} (want EM_RISCV=243)", et, em));
+            const std::string_view sv(reinterpret_cast<const char*>(b.data()), b.size());
+            check(sv.find("JOT-RV64-CERT/1") != std::string_view::npos, "ELF missing JOT-RV64-CERT/1 provenance note");
+        };
+        check_elf(*obj1, 1u);
+        check_elf(*so, 3u);
+        check_elf(*exe, 3u);
+        ++passed;
+    }
+
+    std::printf("[7.7/v0.2.1] %d passed, 0 failed (RV64GC+RVV 1.0 Backend + JOT-RV64-CERT/1 + 6/6 Sabotage + EM_RISCV ELF64)\n", passed);
+}
+
 }  // namespace
 
 void run_phase5_suites(const fs::path& /*bootstrap_dir*/, const SuiteFn& suite) {
@@ -2736,6 +2974,9 @@ void run_phase5_suites(const fs::path& /*bootstrap_dir*/, const SuiteFn& suite) 
     });
     suite(78, "v0.2.0 Live Zero-Trust GPU Execution: Ada Tensor Core BF16 MMA & Vulkan 1.3 SPIR-V Compute Runtime", [] {
         test_phase_7_6_v020();
+    });
+    suite(79, "v0.2.1 Zero-LLVM RISC-V 64 (RV64GC + RVV 1.0) Backend, JOT-RV64-CERT/1 TCB & EM_RISCV ELF64", [] {
+        test_phase_7_7_v021();
     });
 }
 
