@@ -1560,10 +1560,7 @@ async function boot() {
   if ($('tab-desk')) $('tab-desk').onclick = () => switchTab('desk');
   if ($('tab-brain')) $('tab-brain').onclick = () => switchTab('brain');
   if ($('tab-opt')) $('tab-opt').onclick = () => switchTab('opt');
-  const initialMode = typeof location !== 'undefined'
-    ? (location.hash === '#opt' || location.search.includes('view=opt') ? 'opt'
-      : (location.hash === '#brain' || location.search.includes('view=brain') ? 'brain' : 'desk'))
-    : 'desk';
+  const initialMode = 'desk';
   const gate = op => {
     if (op !== 56) throw new Error('capability op ' + op + ' is not provided');   // hal_ticks
     return pit;

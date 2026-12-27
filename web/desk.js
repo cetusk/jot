@@ -883,8 +883,6 @@
     setMenuLabel('os-menu-devices', 'menuDevices');
     setMenuLabel('os-menu-grid', 'menuGrid');
     setMenuLabel('os-menu-save', 'menuSave');
-    setMenuLabel('os-menu-brain', 'menuBrain');
-    setMenuLabel('os-menu-opt', 'menuOpt');
     setMenuLabel('os-menu-shutdown', 'menuShutdown');
     const spotBtn = $('os-bar-spot');
     if (spotBtn) {
@@ -3878,7 +3876,7 @@
               '<h3>Capability IPC &amp; Isolation Audit</h3>' +
               '<div class="ipc-row"><b>ep0</b> <select id="desk-ipc-src-0"><option value="0">Slot 0</option><option value="1">Slot 1</option><option value="2">Slot 2</option><option value="3">Slot 3</option></select> → <select id="desk-ipc-dst-0"><option value="0">Slot 0</option><option value="1" selected>Slot 1</option><option value="2">Slot 2</option><option value="3">Slot 3</option></select> <button id="desk-ipc-toggle-0" type="button" class="xs">Grant</button></div>' +
               '<p id="desk-ipc-st-0" class="dim xs-note">Disconnected</p>' +
-              '<div class="mcp-row"><button id="desk-ipc-forge" type="button" class="warn-btn xs">Test Forged IPC Attack</button><button id="mon-open-opt" type="button" class="xs">Self-Optimizer Lab</button></div>' +
+              '<div class="mcp-row"><button id="desk-ipc-forge" type="button" class="warn-btn xs">Test Forged IPC Attack</button></div>' +
             '</div>' +
             '<div class="mon-sec">' +
               '<h3>Signed Persistent Vault (SHA-256)</h3>' +
@@ -3913,7 +3911,6 @@
         notify('Vault cleared', ''); renderMonitorWindow(true);
       };
       win.bodyEl.querySelector('#desk-esc-go').onclick = () => optimizeSlotWithAi(dk ? dk.num(DW.escSlot) : focusedSlot);
-      win.bodyEl.querySelector('#mon-open-opt').onclick = () => window.__jotSwitchTab && window.__jotSwitchTab('opt');
 
       // Pre-build 64 PMM cells once so we never recreate 64 DOM elements every 133ms
       const pmmEl = $('mon-pmm-grid');
@@ -6731,9 +6728,12 @@
     if ($('os-menu-devices')) $('os-menu-devices').onclick = () => openApp('devices');
     if ($('os-menu-grid')) $('os-menu-grid').onclick = () => arrangeWindows('grid');
     if ($('os-menu-save')) $('os-menu-save').onclick = () => saveVault(false);
-    if ($('os-menu-brain')) $('os-menu-brain').onclick = () => window.__jotSwitchTab && window.__jotSwitchTab('brain');
-    if ($('os-menu-opt')) $('os-menu-opt').onclick = () => window.__jotSwitchTab && window.__jotSwitchTab('opt');
-    if ($('os-menu-shutdown')) $('os-menu-shutdown').onclick = () => { const b = $('shutdown'); if (b) b.click(); };
+    const isLocalHost = typeof location !== 'undefined' && /^(localhost|127\.0\.0\.1|\[::1\])$/i.test(location.hostname);
+    if ($('os-menu-shutdown')) {
+      $('os-menu-shutdown').hidden = !isLocalHost;
+      if ($('os-menu-shutdown-sep')) $('os-menu-shutdown-sep').hidden = !isLocalHost;
+      $('os-menu-shutdown').onclick = () => { const b = $('shutdown'); if (b) b.click(); };
+    }
     if ($('os-bar-clock')) $('os-bar-clock').onclick = () => openApp('settings', { tab: 'datetime' });
 
     if ($('os-bar-spot')) $('os-bar-spot').onclick = () => toggleSpotlight(true);

@@ -4,11 +4,11 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; style-src 'self'; connect-src 'self' http://127.0.0.1:* http://localhost:* https:; frame-src https:; img-src 'self' data: https:; base-uri 'none'; form-action 'none'">
-<title>jot OS — Autonomous Cognitive Desktop</title>
+<title>jot OS</title>
 <link rel="icon" href="data:,">
 <link rel="stylesheet" href="style.css">
 </head>
-<body>
+<body class="os-desktop-mode">
 <header class="bar">
   <div class="brand">
     <span id="top-brand-ic" aria-hidden="true"></span>
@@ -35,7 +35,7 @@
   <button id="shutdown" class="ghost">Shut down server</button>
 </header>
 
-<main id="view-brain">
+<main id="view-brain" hidden>
   <div class="col">
     <section class="panel window" id="window" aria-label="Running application">
       <h2><span id="app-title">no application yet</span><span id="app-sub" class="dim"></span></h2>
@@ -288,7 +288,7 @@
   </div>
 </section>
 
-<section id="view-desk" class="jot-desktop" data-theme="obsidian" hidden aria-label="jot OS Desktop Environment">
+<section id="view-desk" class="jot-desktop" data-theme="obsidian" aria-label="jot OS Desktop Environment">
   <div class="jot-main-area">
     <aside class="jot-rail-wrap" aria-label="Command rail">
       <div class="rail-brand" id="rail-brand" title="jot OS · Quick Launch (Ctrl+K)"></div>
@@ -317,10 +317,7 @@
           <button id="os-menu-devices" type="button"><svg class="jot-ic" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="6" width="12" height="12" rx="2"/><rect x="9.5" y="9.5" width="5" height="5" rx="0.6"/></svg><span>Devices &amp; Interfaces</span></button>
           <button id="os-menu-grid" type="button"><svg class="jot-ic" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85"><rect x="3.5" y="3.5" width="7" height="7" rx="1.5"/><rect x="13.5" y="3.5" width="7" height="7" rx="1.5"/><rect x="3.5" y="13.5" width="7" height="7" rx="1.5"/><rect x="13.5" y="13.5" width="7" height="7" rx="1.5"/></svg><span>Arrange Windows (Grid)</span></button>
           <button id="os-menu-save" type="button"><svg class="jot-ic" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85"><rect x="4.5" y="10.5" width="15" height="10" rx="2"/><path d="M8 10.5V7.5a4 4 0 0 1 8 0v3"/></svg><span>Seal &amp; Save Workspace</span></button>
-          <hr>
-          <button id="os-menu-brain" type="button"><svg class="jot-ic" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85"><polygon points="12 3 21 7.8 12 12.6 3 7.8 12 3"/><polyline points="3 12.4 12 17.2 21 12.4"/></svg><span>Switch to Creative Brain Lab</span></button>
-          <button id="os-menu-opt" type="button"><svg class="jot-ic" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85"><polygon points="13 2 4 14 11.5 14 10.5 22 20 10 12.5 10 13 2"/></svg><span>Switch to Self-Optimizer Lab</span></button>
-          <hr>
+          <hr id="os-menu-shutdown-sep">
           <button id="os-menu-shutdown" type="button" class="danger-item"><svg class="jot-ic" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round"><path d="M12 3v9"/><path d="M17.6 6.4a8 8 0 1 1-11.2 0"/></svg><span>Shut down local server</span></button>
         </div>
       </div>
