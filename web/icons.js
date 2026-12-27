@@ -191,5 +191,111 @@
     return uiIconHtml('file', size, 'ic-txt');
   }
 
-  window.jotIcons = { app: appIconHtml, ui: uiIconHtml, file: fileIconHtml };
+  let brandUid = 0;
+  function buildPlasmaLens(width, power, steps) {
+    const top = [], bot = [];
+    for (let i = 0; i <= steps; i++) {
+      const t = i / steps, s = 1 - t;
+      const x = s * s * s * 5.05 + 3 * s * s * t * 9 + 3 * s * t * t * 23 + t * t * t * 26.95;
+      const y = s * s * s * 19.5 + 3 * s * s * t * 19.5 + 3 * s * t * t * 12.5 + t * t * t * 12.5;
+      const h = (i === 0 || i === steps) ? 0 : width * 0.5 * Math.pow(Math.sin(Math.PI * t), power);
+      top.push(x.toFixed(2) + ' ' + (y - h).toFixed(2));
+      bot.push(x.toFixed(2) + ' ' + (y + h).toFixed(2));
+    }
+    return 'M' + top.concat(bot.reverse()).join('L') + 'Z';
+  }
+  const BRAND_BLADE = buildPlasmaLens(3.1, 2.4, 48);
+  const BRAND_CORE = buildPlasmaLens(1.15, 2.6, 36);
+  const BRAND_PLATE = 'M5.4 3H12V5.05H6.05L5.05 6.05V25.95L6.05 26.95H12V29H5.4L3 26.6V5.4Z';
+
+  function brandIconInner(p, withTile) {
+    const defs =
+      '<linearGradient id="' + p + 'm" x1="0" y1="0" x2=".8" y2="1">' +
+        '<stop offset="0" stop-color="#edf3f8"/><stop offset=".46" stop-color="#9baebf"/>' +
+        '<stop offset=".53" stop-color="#e9f1f7"/><stop offset="1" stop-color="#bcc8d4"/>' +
+      '</linearGradient>' +
+      '<linearGradient id="' + p + 'g" gradientUnits="userSpaceOnUse" x1="5.05" x2="26.95" y1="16" y2="16" color-interpolation="sRGB">' +
+        '<stop offset="0" stop-color="#ffffff"/><stop offset=".16" stop-color="#ecfeff"/>' +
+        '<stop offset=".36" stop-color="#5ce8ef"/><stop offset=".5" stop-color="#52f0f7"/>' +
+        '<stop offset=".64" stop-color="#5ce8ef"/><stop offset=".84" stop-color="#ecfeff"/><stop offset="1" stop-color="#ffffff"/>' +
+      '</linearGradient>' +
+      '<linearGradient id="' + p + 'c" gradientUnits="userSpaceOnUse" x1="5.05" x2="26.95" y1="16" y2="16" color-interpolation="sRGB">' +
+        '<stop offset="0" stop-color="#ffffff" stop-opacity=".15"/><stop offset=".32" stop-color="#c8fdff" stop-opacity=".55"/>' +
+        '<stop offset=".5" stop-color="#ffffff" stop-opacity=".82"/><stop offset=".68" stop-color="#c8fdff" stop-opacity=".55"/>' +
+        '<stop offset="1" stop-color="#ffffff" stop-opacity=".15"/>' +
+      '</linearGradient>' +
+      '<filter id="' + p + 'b1" filterUnits="userSpaceOnUse" x="3.5" y="4" width="25" height="24" color-interpolation-filters="sRGB"><feGaussianBlur stdDeviation="2.6 1.15"/></filter>' +
+      '<filter id="' + p + 'b2" filterUnits="userSpaceOnUse" x="4.5" y="5" width="23" height="22" color-interpolation-filters="sRGB"><feGaussianBlur stdDeviation="1.15 .42"/></filter>' +
+      '<clipPath id="' + p + 'k"><rect x="4.8" y="4.8" width="22.4" height="22.4"/></clipPath>' +
+      '<path id="' + p + 'd" d="' + BRAND_BLADE + '"/>' +
+      '<g id="' + p + 'p"><path d="' + BRAND_PLATE + '" fill="url(#' + p + 'm)"/><path d="M5.6 3.35H11.7M3.35 5.6V26.4" fill="none" stroke="#edf3f8" stroke-width=".26" opacity=".62"/></g>';
+    const body =
+      (withTile ? '<rect x=".5" y=".5" width="31" height="31" rx="6.5" fill="#090f16" stroke="#22303e" stroke-width="1"/>' : '') +
+      '<g clip-path="url(#' + p + 'k)">' +
+        '<use href="#' + p + 'd" fill="url(#' + p + 'g)" opacity=".54" filter="url(#' + p + 'b1)"/>' +
+        '<use href="#' + p + 'd" fill="url(#' + p + 'g)" opacity=".68" filter="url(#' + p + 'b2)"/>' +
+        '<use href="#' + p + 'd" fill="url(#' + p + 'g)"/>' +
+        '<path d="' + BRAND_CORE + '" fill="url(#' + p + 'c)"/>' +
+      '</g>' +
+      '<g><use href="#' + p + 'p"/><use href="#' + p + 'p" transform="translate(32 0) scale(-1 1)"/></g>';
+    return { defs, body };
+  }
+
+  function brandIconHtml(size = 28, withTile = true, cls = 'rail-brand-img') {
+    const p = 'jb' + (++brandUid) + '_';
+    const { defs, body } = brandIconInner(p, withTile);
+    return '<svg class="' + cls + '" width="' + size + '" height="' + size + '" viewBox="0 0 32 32" aria-hidden="true"><defs>' + defs + '</defs>' + body + '</svg>';
+  }
+
+  function brandOsLogoHtml(cls = 'set-brand-logo') {
+    const p = 'jo' + (++brandUid) + '_';
+    const { defs, body } = brandIconInner(p, false);
+    const widths = [1.4, 1.25, 1.1, 0.95, 0.8];
+    const opacities = [0.94, 0.79, 0.61, 0.40, 0.22];
+    const colors = ['#e6fbff', '#c0f4fa', '#8fecf5', '#5ce8ef', '#2ec4d0'];
+    let edge = 14.75, slices = '';
+    for (let i = 0; i < widths.length; i++) {
+      edge -= 0.25 + widths[i];
+      slices += '<rect x="' + edge.toFixed(2) + '" y="3" width="' + widths[i] + '" height="2.5" fill="' + colors[i] + '" opacity="' + opacities[i] + '"/>';
+    }
+    return '<svg class="' + cls + '" viewBox="0 0 218 52" role="img" aria-label="jot OS">' +
+      '<defs>' + defs + '<symbol id="' + p + 'mk" viewBox="0 0 32 32">' + body + '</symbol></defs>' +
+      '<use href="#' + p + 'mk" x="4" y="4" width="44" height="44"/>' +
+      '<g transform="translate(60 5)" color="#edf3f8">' +
+        '<g fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="butt" stroke-linejoin="round">' +
+          '<path d="M16 12V31.8C16 37.8 13.4 40.2 7.4 40.2H1.4"/>' +
+          '<path d="M35.75 13.25 C44.25 13.25 44.25 17.15 44.25 23.0 C44.25 28.85 44.25 32.75 35.75 32.75 C27.25 32.75 27.25 28.85 27.25 23.0 C27.25 17.15 27.25 13.25 35.75 13.25Z"/>' +
+          '<path d="M56.5 4V26.4C56.5 31.6 58.2 32.65 62.5 32.65H68.5 M51.0 13.3H68.5"/>' +
+        '</g>' +
+        '<g><rect x="14.75" y="3" width="2.5" height="2.5" fill="#ffffff"/>' + slices + '</g>' +
+        '<g transform="translate(90 0)" fill="none" stroke="currentColor" stroke-width="2.55" stroke-linecap="butt">' +
+          '<path d="M11.0 4.5 C20.75 4.5 20.75 10.2 20.75 18.625 C20.75 27.05 20.75 32.75 11.0 32.75 C1.25 32.75 1.25 27.05 1.25 18.625 C1.25 10.2 1.25 4.5 11.0 4.5Z"/>' +
+          '<path d="M30.5 29.8 C34.8 33.4 49.0 33.8 49.5 25.4 C50.1 15.8 30.2 21.8 30.2 12.1 C30.2 3.4 44.5 2.9 49.0 6.8"/>' +
+        '</g>' +
+      '</g>' +
+    '</svg>';
+  }
+
+  function mountBrandChrome() {
+    if (typeof document === 'undefined') return;
+    const top = document.getElementById('top-brand-ic');
+    if (top) top.innerHTML = brandIconHtml(22, true, 'jot-ic');
+    const rail = document.getElementById('rail-brand');
+    if (rail) rail.innerHTML = brandIconHtml(34, true, 'rail-brand-img');
+    const menu = document.getElementById('menu-brand-ic');
+    if (menu) menu.innerHTML = brandIconHtml(17, false, 'jot-ic');
+    const fav = document.querySelector('link[rel="icon"]');
+    if (fav) {
+      const { defs, body } = brandIconInner('jfav_', true);
+      const raw = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><defs>' + defs + '</defs>' + body + '</svg>';
+      fav.type = 'image/svg+xml';
+      fav.href = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(raw);
+    }
+  }
+
+  window.jotIcons = { app: appIconHtml, ui: uiIconHtml, file: fileIconHtml, brandIcon: brandIconHtml, brandOsLogo: brandOsLogoHtml, mountBrandChrome };
+  if (typeof document !== 'undefined') {
+    if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', mountBrandChrome, { once: true });
+    else mountBrandChrome();
+  }
 })();
