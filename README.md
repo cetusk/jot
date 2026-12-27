@@ -2,95 +2,99 @@
   <img src="docs/assets/jot-banner.svg" alt="jot" width="100%">
 </p>
 
+<p align="center">
+  <strong>English</strong> · <a href="README.ja.md">日本語</a> · <a href="https://cetusk.github.io/jot/">Live jot OS (GitHub Pages)</a>
+</p>
+
 # jot
 
-**jot** は、**AI（LLM・プログラム合成エージェント）による生成・最適化・自動修復に適した設計**を採る **4 層合成言語および自己ホスト・ネイティブツールチェーン** です。仕様契約（`L0 @axiom`）と低レベル最適化（`L1 @topology` → `L2 @wave` → `L3 @silicon`）を明確に分離し、生成された機械語を独立した極小検証器（Minimal TCB）で監査します。
+**jot** is a **4-layer synthesis language and self-hosted native toolchain designed for AI (LLMs and program-synthesis agents)** to generate, optimize, and repair low-level code safely. It separates hardware-agnostic contracts (`L0 @axiom`) from replaceable lowering layers (`L1 @topology` → `L2 @wave` → `L3 @silicon`), and audits emitted machine code with independent Minimal Trusted Computing Bases (TCBs).
 
-外部のコンパイラ基盤（LLVM など）や外部リンカに依存せず、**x86-64 AVX2**・**ARM64 NEON**・**NVIDIA PTX**・**WebAssembly 1.0** へ直接出力します。C / C++ / Rust / Fortran や GCC / Clang といった成熟した汎用エコシステムを置き換えるのではなく、**表現範囲と IR を意図的に絞ることで「AI にとって生成・修正しやすい正規化表現」「機械語レベルの独立検証」「軽量な自己ホスト」を両立させる**という別の設計点を探求しています。
+Without relying on LLVM or external linkers, `jot` emits directly to **x86-64 AVX2**, **ARM64 NEON**, **NVIDIA PTX**, and **WebAssembly 1.0**. Rather than replacing mature general-purpose ecosystems such as C, C++, Rust, Fortran, GCC, or Clang, `jot` explores a different point in the design space: intentionally narrowing language syntax and IR to combine **AI-friendly canonical representation**, **independent raw machine-code verification**, and a **lightweight self-hosted toolchain**.
 
 ---
 
-## 設計思想
+## Design Philosophy
 
 <p align="center">
   <img src="docs/assets/readme-architecture.svg" alt="jot 4-layer synthesis pipeline and independent Minimal TCB architecture" width="100%">
 </p>
 
-1. **AI による生成・反例駆動修復に適した言語構造**
-   - 糖衣構文・暗黙型変換・演算子優先順位を持たない正規化 3 番地 SSA（`.jots` と 1 対 1 対応するバイナリグラフ `.jotb`）を採用し、型・メモリ境界（`proof.bounds`）・ループ停止性（`proof.terminates`）を局所的に明示します。記述の自由度と暗黙の文脈を減らすことで、AI が生成時の解釈ブレや意図しない副作用を起こしにくい構造にしています。
-   - 単体ユニットの検証・ビルドが数十ミリ秒で完結し、違反箇所・行番号・SMT 反例を JSON で返すため、AI の「生成 → 検証 → 反例に基づく自動修復」ループを短時間で反復できます。
-   - 人間による監査や確認には、本体セマンティクスに影響を与えない片方向プロジェクタ（`jot view` / `jot view --explain`）を使用します。
-2. **純粋な契約層と使い捨て可能な最適化層（`L0 @axiom` vs `L1..L3`）**
-   - `L0 @axiom` にハードウェア非依存の数理仕様・浮動小数点モード（`strict_ieee` / `bounded_reassoc`）・メモリ非重複・ゼロアロケーション・WCET 上限・Capability 権限を記述します。
-   - メモリ配置（`L1 @topology`）、3 番地 SSA 計算グラフ（`L2 @wave`）、ISA 固有ローワリング（`L3 @silicon`）は交換・再合成可能な層として分離しています。
-3. **非信頼生成器と独立 Minimal TCB（Zero-Trust Verification）**
-   - コンパイラ本体も AI 合成器も「誤りうる候補生成器（Untrusted Generator）」として扱います。AI のハルシネーションやバグを含む出力であっても、IR・境界・CDCL SAT/SMT 検証器（`jotverify`）、3 段階ハイブリッド検証器（`jothybrid` / `JOT-HYBRID/8`）、および各ターゲット専用の極小バイナリ検証器（`JOT-CERT/6`, `JOT-S1-CERT/1`, `JOT-ARM64-CERT/2`, `JOT-PTX-CERT/1`, `JOT-WASM-CERT/1`）を生バイト列レベルで通過しない限り実行を許可しません。
-4. **明示的 Capability とメモリ・実行時間の静的制約**
-   - I/O・OS 機能は `@cap.grant(...)` で宣言された権限のみを正規ゲート経由で許可し、純粋計算ユニット（`@cap.grant(none)`）からはシステムコールや任意間接分岐を禁止します。
-   - ハードリアルタイム用途では `proof.zero_alloc()` および `proof.wcet_cycles(N)` をマシン語レベルで静的検証します。
-5. **軽量な自己ホストとクロス OS 決定論**
-   - 最小限の C++ ジェネシス種（`src/jot_genesis_main.cpp`）から純粋 `.jots` の自己ホストコンパイラ（`stage1/jotc.jots`）を立ち上げ、`jotc1 → jotc2 → jotc3` の 3 段不動点（`SHA-256(jotc2) == SHA-256(jotc3)`）を Windows / Linux 間でバイト単位に一致させています。
+1. **Structured for AI Generation and Counterexample-Guided Repair**
+   - `jot` uses a canonical 3-address SSA syntax (`.jots`, bijective with its binary graph IR `.jotb`) with no syntactic sugar, implicit conversions, or operator precedence ambiguity. Types, memory bounds (`proof.bounds`), and loop termination (`proof.terminates`) are stated locally, reducing implicit context and syntactic drift when LLMs synthesize or edit code.
+   - Single-unit verification and compilation finish in tens of milliseconds and emit structured JSON diagnostics (line numbers, violated contracts, and SMT counterexamples), enabling tight generate → verify → repair loops.
+   - Human auditing uses a read-only one-way projector (`jot view` / `jot view --explain`) that never alters source semantics.
+2. **Pure Contracts vs. Disposable Lowering (`L0 @axiom` vs. `L1..L3`)**
+   - `L0 @axiom` specifies hardware-independent mathematical contracts, floating-point mode (`strict_ieee` or `bounded_reassoc`), region disjointness, zero-allocation (`proof.zero_alloc`), static WCET bounds (`proof.wcet_cycles`), and capability grants (`@cap.grant`).
+   - Memory layout (`L1 @topology`), SSA execution graphs (`L2 @wave`), and ISA lowering (`L3 @silicon`) are isolated as replaceable layers that can be stripped and re-synthesized as hardware evolves.
+3. **Untrusted Generators Behind Independent Minimal TCBs**
+   - Both the compiler and any AI synthesizer are treated as untrusted candidate generators. Output is rejected unless it independently passes IR/bounds/CDCL SAT-SMT verification (`jotverify`), 3-tier hybrid machine-code verification (`jothybrid` / `JOT-HYBRID/8`), and per-target raw binary verifiers (`JOT-CERT/6`, `JOT-S1-CERT/1`, `JOT-ARM64-CERT/2`, `JOT-PTX-CERT/1`, `JOT-WASM-CERT/1`).
+4. **Explicit Capabilities and Static Resource Bounds**
+   - OS and I/O authority is granted explicitly via `@cap.grant(...)` through sealed gates. Pure units (`@cap.grant(none)`) cannot execute syscalls or arbitrary indirect branches.
+   - Hard real-time kernels statically prove `proof.zero_alloc()` and `proof.wcet_cycles(N)` directly on emitted machine code.
+5. **Lightweight Self-Hosting and Cross-OS Determinism**
+   - Starting from a minimal C++ genesis seed (`src/jot_genesis_main.cpp`), the pure-`.jots` self-hosted compiler (`stage1/jotc.jots`) reaches a 3-stage fixed point (`SHA-256(jotc2) == SHA-256(jotc3)`) that is bit-identical between Windows and Linux.
 
 ---
 
-## 主な成果と実測値
+## Measured Results
 
 <p align="center">
   <img src="docs/assets/readme-metrics.svg" alt="jot measured engineering snapshot" width="100%">
 </p>
 
-### 1. コンパイラ・自己ホスト・品質ゲート
+### 1. Compiler, Self-Hosting, and Quality Gate
 
-| 項目 | 実測・現状 | 備考・条件 |
+| Metric | Measured Result | Scope & Conditions |
 | :--- | :--- | :--- |
-| **3 段自己ホスト不動点** | `SHA-256(jotc2) == SHA-256(jotc3)` | Windows (`pe-exe`)・Linux (`elf-exe` 静的 PIE) クロス OS バイト一致 |
-| **純粋 `.jots` ツールチェーン** | **15 プログラム**（`stage1/jotc` + `tools/` 14 本） | 外部 libc / リンカなし、`scripts/bootstrap_pure` で C++ 破棄後に全構築 |
-| **Linux コンパイル Peak RSS** | 単体カーネル **384–616 KiB** / 自己ホスト **1,608 KiB** | `/usr/bin/time -f '%M'`（`JOT-S1-CERT/1` 検証込み） |
-| **ビルド時間（AMD EPYC 7B12）** | 12 カーネル `.so` **21 ms** / 自己ホスト **~80 ms** | 同一条件の参考値: Clang 18 `144 ms` / GCC 13 `206 ms` / Rust 1.75 `697 ms` |
-| **標準ライブラリ (`lib/`)** | **18 モジュール**（`@import` 純粋 `.jots`） | 数学 (`1 ULP`)・暗号 (SHA-256/ChaCha20-Poly1305)・DEFLATE・PNG・JSON・HTTP・ECS・2D/Audio/UI |
-| **自動検証スイート** | **63 / 63 スイート**・**0 警告** | Win MSVC (`/W4 /WX`)・Linux GCC 13 (`-Wall -Wextra -Werror`)、`--review` 3,607 / 3,604 検査 |
+| **3-Stage Self-Hosting Fixed Point** | `SHA-256(jotc2) == SHA-256(jotc3)` | Bit-identical across Windows (`pe-exe`) and Linux (`elf-exe` static PIE) |
+| **Pure-`.jots` Toolchain** | **15 programs** (`stage1/jotc` + 14 `tools/`) | Zero libc / external linker; built after discarding C++ via `scripts/bootstrap_pure` |
+| **Linux Compiler Peak RSS** | Single kernel **384–616 KiB** / Self-host **1,608 KiB** | `/usr/bin/time -f '%M'` (including `JOT-S1-CERT/1` proof) |
+| **Build Time (AMD EPYC 7B12)** | 12 kernels `.so` **21 ms** / Self-host **~80 ms** | Reference on same host: Clang 18 `144 ms`, GCC 13 `206 ms`, Rust 1.75 `697 ms` |
+| **Standard Library (`lib/`)** | **18 modules** (`@import` pure `.jots`) | Math (`1 ULP`), Crypto (SHA-256/ChaCha20-Poly1305), DEFLATE, PNG, JSON, HTTP, ECS, 2D/Audio/UI |
+| **Verification Suites** | **63 / 63 suites** · **0 warnings** | MSVC (`/W4 /WX`) & GCC 13 (`-Wall -Wextra -Werror`); `--review` 3,607 Win / 3,604 Linux checks |
 
-> **比較の前提について**
-> GCC / Clang / Rust は完全な ISO 言語仕様・汎用最適化パイプライン・デバッグ情報・リンク機能を備えた汎用コンパイラです。`jot` は言語仕様と IR を狭い範囲に限定することで、ビルド時間とメモリフットプリント（および TCB の監査コスト）を小さく抑えています。
+> **On Toolchain Comparisons**
+> GCC, Clang, and Rust are full-featured general-purpose compilers supporting complete ISO language ecosystems, rich diagnostics, debug info, and full linking. `jot` intentionally restricts its language and IR scope to keep compilation latency, memory footprint, and TCB audit surface small.
 
-### 2. カーネル実行性能・リアルタイム・GPU PTX
+### 2. Kernel Execution, Hard Real-Time, and GPU PTX
 
-すべての `jot` 側数値は独立 Minimal TCB の検証を通過した純粋 `.jots` 出力の実測値です。浮動小数点カーネルの結合則緩和（`bounded_reassoc`）には Higham 誤差上界解析を適用し、参照実装は strict IEEE-754 と `-ffast-math` 双方を [ベンチマーク総括レポート](docs/SELF_HOSTING_BENCHMARK_REPORT.md) に記載しています。
+All `jot` numbers below are measured from pure-`.jots` outputs certified by independent Minimal TCBs. Floating-point kernels using `bounded_reassoc` carry Higham error-bound proofs; full methodology and both strict IEEE-754 and `-ffast-math` reference runs are documented in [docs/SELF_HOSTING_BENCHMARK_REPORT.md](docs/SELF_HOSTING_BENCHMARK_REPORT.md).
 
-| 分野 / カーネル | 環境・条件 | `jot` 実測値 | 参照実装（参考） | 補足 |
+| Workload / Kernel | Hardware & Conditions | `jot` Measured | Reference (for context) | Notes |
 | :--- | :--- | ---: | ---: | :--- |
-| **SGEMM `256³` / `512³`** | AMD EPYC 7B12 (1T) | **88.4 / 87.0 GF/s** | OpenBLAS 1T: `86.3 / 87.7 GF/s` | `512³` で手書き ASM の OpenBLAS の 99.2% |
-| **SGEMM `512³` (並列)** | Core i7-12700K (8 P-core) | **950.4 GF/s** | — | 6,144 B 検証済み DLL・7.50× スケーリング |
-| **FFT Radix-4 (`N=65536`)** | AMD EPYC 7B12 (1T) | **229.0 µs** | FFTW3f: `200.5 µs` / Clang `-Ofast`: `664 µs` | 専用コードレットを持つ FFTW3f の 87.6% |
-| **FlashAttention (`64×512×64`)** | AMD EPYC 7B12 (1T) | **237.2 µs** | Clang `-Ofast`: `571.7 µs` / PyTorch SDPA: `134.1 µs` | 追加ヒープ 0 B・4 クエリ K/V 再利用 |
-| **Q8_0 GEMV (`2048²`)** | AMD EPYC 7B12 (1T) | **222.1 µs** | Clang: `244.5 µs` / Rust: `280.8 µs` | 量子化推論カーネル（純粋 `.jots`） |
-| **ハードリアルタイム 4 kHz** | Intel Xeon (250 µs 周期) | **0 / 1,000 逸脱** (`p50 8.73 µs`) | — | PID + 剛体 + 音声 Biquad を静的 WCET 証明付き実行 |
-| **GPU Reduce `16M` (PTX)** | RTX 3070 Ti / Tesla T4 | **556 / 288 GB/s** | 理論帯域の **91.4% / 90.0%** | CUDA SDK / `nvcc` なし・`JOT-PTX-CERT/1` 検証済 |
-| **GPU GEMM FP32 (PTX)** | RTX 3070 Ti (`1024³`) / T4 (`2048³`) | **4,145 / 2,095 GF/s** | cuBLAS は Tensor Core 経路が別途高速 | `64×64×16` レジスタタイリング・1-way バンク衝突なし |
-| **DEFLATE 展開 (`cli_zpack`)** | Win / Linux (1 MiB) | **353–360 MB/s** | C `zlib` と同等水準 | ゼロ libc 実行体（Stage 0 / Stage 1 両認証） |
+| **SGEMM `256³` / `512³`** | AMD EPYC 7B12 (1T) | **88.4 / 87.0 GF/s** | OpenBLAS 1T: `86.3 / 87.7 GF/s` | 99.2% of hand-tuned OpenBLAS ASM at `512³` |
+| **SGEMM `512³` (Parallel)** | Core i7-12700K (8 P-core) | **950.4 GF/s** | — | 6,144 B verified DLL · 7.50× scaling |
+| **FFT Radix-4 (`N=65536`)** | AMD EPYC 7B12 (1T) | **229.0 µs** | FFTW3f: `200.5 µs` / Clang `-Ofast`: `664 µs` | 87.6% of specialized codelet-based FFTW3f |
+| **FlashAttention (`64×512×64`)** | AMD EPYC 7B12 (1T) | **237.2 µs** | Clang `-Ofast`: `571.7 µs` / PyTorch SDPA: `134.1 µs` | 0 B extra heap · 4-query K/V reuse |
+| **Q8_0 GEMV (`2048²`)** | AMD EPYC 7B12 (1T) | **222.1 µs** | Clang: `244.5 µs` / Rust: `280.8 µs` | Quantized inference kernel in pure `.jots` |
+| **Hard Real-Time 4 kHz** | Intel Xeon (`250 µs` period) | **0 / 1,000 misses** (`p50 8.73 µs`) | — | PID + Rigid Body + Audio Biquad with static WCET |
+| **GPU Reduce `16M` (PTX)** | RTX 3070 Ti / Tesla T4 | **556 / 288 GB/s** | **91.4% / 90.0%** of peak bandwidth | Zero CUDA SDK / `nvcc` · `JOT-PTX-CERT/1` |
+| **GPU GEMM FP32 (PTX)** | RTX 3070 Ti (`1024³`) / T4 (`2048³`) | **4,145 / 2,095 GF/s** | cuBLAS Tensor Core paths are faster | `64×64×16` register tiling · 1-way bank-conflict-free |
+| **DEFLATE Inflate (`cli_zpack`)** | Win / Linux (1 MiB) | **353–360 MB/s** | Comparable to C `zlib` | Zero-libc standalone binary (Stage 0 & Stage 1) |
 
-詳細な計測手順・全カーネルの比較表・グラフは **[docs/SELF_HOSTING_BENCHMARK_REPORT.md](docs/SELF_HOSTING_BENCHMARK_REPORT.md)** を参照してください。
+### 3. Verified System Components
 
-### 3. 検証済みシステムコンポーネント
-
-- **サンドボックス実行・説明性・記録再生**：`jot run --sandbox <dir>`、`jot run --record / --replay`（`JOT-TRACE/1`）、`jot view --explain [--json]`、`.jotmap`（PC → `file:line` 帰属）を備えています。
-- **検証済み動的再構成（`jot morph`）**：固定 `L0 @axiom` のもとでワークロード特性に応じて特化 AVX2 カーネルをバックグラウンド再合成 → 独立検証 → `RW→RX` 封印 → 原子ホットスワップを行います（不正候補 5/5 をライブ拒否）。
-- **ベアメタル ELF64 マイクロカーネル（`examples/jot_os_kernel.jots`）**：外部リンカ・GRUB なしで QEMU x86-64 上で起動する 31 KB の検証済みマイクロカーネル（厳格 W^X ページング、PIT 割込、Capability IPC、Ring-0 AVX2、W^X `#PF` 捕捉を実機確認済み）。
-- **ARM64 クロス AOT（`tools/jotc_arm64.jots`）**：同一 IR から AArch64 NEON の `elf-obj` / `elf-so` / `elf-exe` を直接生成し、`JOT-ARM64-CERT/2` 静的 WCET 解析と `qemu-aarch64-static` 上での実行を確認済みです。
+- **Sandboxing, Explainability, and Deterministic Replay**: `jot run --sandbox <dir>`, `jot run --record / --replay` (`JOT-TRACE/1`), `jot view --explain [--json]`, and `.jotmap` (PC → `file:line` fault attribution).
+- **Verified Live Binary Reconfiguration (`jot morph`)**: Re-synthesizes specialized AVX2 kernels in the background under a fixed `L0 @axiom`, runs full independent verification, seals `RW→RX`, and performs lock-free atomic hot-swaps (rejecting 5/5 injected sabotage cases live).
+- **Bare-Metal ELF64 Microkernel (`examples/jot_os_kernel.jots`)**: Zero-linker, zero-GRUB 31 KB verified ELF64 microkernel booting on QEMU x86-64 with strict 4 KiB W^X paging, PIT interrupts, capability IPC, Ring-0 AVX2, and verified W^X `#PF` trapping.
+- **Zero-Linker ARM64 AOT (`tools/jotc_arm64.jots`)**: Emits `EM_AARCH64` `elf-obj`, `elf-so`, and `elf-exe` from the same IR, verified by `JOT-ARM64-CERT/2` static WCET and executed on `qemu-aarch64-static`.
 
 ---
 
-## ブラウザ版 `jot OS`（WebAssembly 1.0）
+## Browser `jot OS` (WebAssembly 1.0)
 
-純粋 `.jots` 製 WebAssembly コンパイラ（`tools/jotc_wasm.jots`）と `JOT-WASM-CERT/1` を用いて、ゼロ CDN・厳格 CSP のブラウザデスクトップ環境を構築しています。起動時に **6 つの `.wasm` モジュール**（`jotc_wasm`, `jotverify`, `jot_os_browser`, `jot_os_opt`, `jot_os_desk`, `jot_browser_shield`）と 9 つの標準ライブラリ（SHA-256 マニフェスト付き）をクライアント側で自己検証した上で起動します。
+- **Live Demo (GitHub Pages)**: **[https://cetusk.github.io/jot/](https://cetusk.github.io/jot/)**
 
-- **デスクトップ環境**：ウィンドウ管理、3 ペイン Files、マルチタブ Editor（`.jots` 検証・実行対応）、Terminal、Resource Monitor、Devices & I/O、System Settings（EN / 日本語・タイムゾーン・テーマ・音量）、SHA-256 永続 Vault。
-- **Wasm サンドボックスアプリ＆ゲーム**：**Starfighter HD**（WebGL2 3D / CPU ゼロコピー切替）、**Breakout**、**Music Player**、**Wave Synth**、**Calculator**（全アプリに操作方法バーと詳細キー一覧を常設、キーボード・マウス・ゲームパッド対応）。
-- **Wasm Web Shield 搭載 Browser**：純粋 `.jots` 製 HTML サニタイザ＆URL 検問（`jot_browser_shield.wasm`）を通したマルチタブブラウザ。
-- **ローカル AI 連携（任意）**：ループバック限定の `tools/jotbridge.jots` 経由で、既存のサブスクリプション CLI（`claude` / `codex` / `gemini`）やローカル Ollama と API キーなしで連携でき、AI が生成した `.jots` コードも同一の 4 段ゼロトラストゲートを通過します。
+Built with the pure-`.jots` WebAssembly backend (`tools/jotc_wasm.jots`) and `JOT-WASM-CERT/1`, `jot OS` is a zero-CDN, strict-CSP browser desktop environment. On startup, the client verifies all **6 `.wasm` modules** (`jotc_wasm`, `jotverify`, `jot_os_browser`, `jot_os_opt`, `jot_os_desk`, `jot_browser_shield`) and 9 stdlib `.jots` modules (via SHA-256 manifest) before execution.
+
+- **Desktop & Utilities**: Window manager, 3-pane Files Explorer, multi-tab Editor (with in-browser `.jots` Verify & Run), Terminal, Resource Monitor, Devices & I/O, System Settings (EN / JA, timezone, themes, audio), and SHA-256 sealed persistent Vault.
+- **Sandboxed Wasm Apps & Games**: **Starfighter HD** (WebGL2 3D / zero-copy CPU toggle), **Breakout**, **Music Player**, **Wave Synth**, and **Calculator** — with always-visible in-window control bars and full Keyboard / Mouse / Gamepad support.
+- **Wasm-Shielded Browser**: Multi-tab browser backed by `jot_browser_shield.wasm` for pure-Wasm HTML sanitization and URL policy checks.
+- **Optional Local AI Bridge**: Connects via loopback-only `tools/jotbridge.jots` to existing subscription CLIs (`claude` / `codex` / `gemini`) or local Ollama without API keys; all AI-generated `.jots` code passes the same 4-stage zero-trust verification pipeline.
 
 ```powershell
-# Windows: 純粋 .jots ツールチェーンとブラウザ OS をビルドしてローカル起動
+# Windows: build the pure-.jots toolchain and launch jot OS locally
 powershell -ExecutionPolicy Bypass -File scripts\bootstrap_pure.ps1 -OutDir bin\pure
 powershell -ExecutionPolicy Bypass -File scripts\build_os_web.ps1 -ToolsDir bin\pure -OutDir bin\web
 .\bin\pure\jot.exe os --demo --port 8780 --web-dir bin\web
@@ -103,25 +107,25 @@ bash scripts/build_os_web.sh --tools-dir bin/pure --out-dir bin/web
 ./bin/pure/jot os --demo --port 8780 --web-dir bin/web
 ```
 
-ワンコマンド起動スクリプト（`scripts/run_os_demo.ps1` / `scripts/run_os_demo.sh`）および GitHub Pages 向け静的デプロイワークフロー（`.github/workflows/pages.yml`）も同梱しています。
+One-command launchers (`scripts/run_os_demo.ps1` / `scripts/run_os_demo.sh`) and a static GitHub Pages workflow (`.github/workflows/pages.yml`) are also included.
 
 ---
 
-## クイックスタート
+## Quick Start
 
-### Windows（x86-64 / MSVC）
+### Windows (x86-64 / MSVC)
 
 ```powershell
-# 1. Stage 0 リファレンスビルド（/W4 /WX・警告 0）
+# 1. Stage 0 reference build (/W4 /WX, 0 warnings)
 powershell -ExecutionPolicy Bypass -File scripts\build.ps1
 
-# 2. 敵対的テストスイート（63 スイート、--suite <N> で個別実行可）
+# 2. Adversarial test suite (63 suites; use --suite <N> for a single suite)
 .\bin\jot_tests.exe
 
-# 3. 最小 C++ ジェネシス種からの完全脱 C++ ブートストラップ（15 純粋 .jots ツール + 11 自走テスト）
+# 3. Zero-C++ bootstrap from minimal genesis seed (15 pure-.jots tools + 11 self-tests)
 powershell -ExecutionPolicy Bypass -File scripts\bootstrap_pure.ps1 -OutDir bin\pure
 
-# 4. 検証・監査ビュー・サンドボックス実行・ゼロリンカ AOT ビルドの例
+# 4. Verify, explain, sandboxed record/replay, zero-linker AOT & live-morphing examples
 .\bin\jot.exe verify stage1\jotc.jots
 .\bin\jot.exe view kernels\rt_pid_control_f32.jots --explain
 .\bin\jot.exe run examples\cap_stdio_clock_report.jots --allow stdio,clock --sandbox .\work --record run.jotlog
@@ -131,7 +135,7 @@ powershell -ExecutionPolicy Bypass -File scripts\bootstrap_pure.ps1 -OutDir bin\
 .\bin\jot.exe morph --bench
 ```
 
-### Linux（x86-64 / GCC 13+）
+### Linux (x86-64 / GCC 13+)
 
 ```bash
 CXX=g++-13 bash scripts/build_linux.sh
@@ -141,55 +145,55 @@ CXX=g++-13 bash scripts/bootstrap_pure.sh --out-dir bin/pure
 
 ---
 
-## リポジトリ構成
+## Repository Layout
 
-| ディレクトリ | 内容 |
+| Directory | Contents |
 | :--- | :--- |
-| `src/` | 最小 C++ ジェネシス種（`jot_genesis_main.cpp`）および Stage 0 C++23 リファレンス処理系・TCB・ランタイム |
-| `stage1/` | 純粋 `.jots` 自己ホスト最適化コンパイラ `jotc`（9 モジュール）および独立検証器 `JOT-S1-CERT/1` |
-| `tools/` | 純粋 `.jots` ツール群 14 本（`jotfmt`, `jotview`, `jotbuild`, `jotverify`, `jothybrid`, `jotc_arm64`, `jotc_ptx`, `jotc_wasm`, `jotrun`, `jotmorph`, `jotos`, `jotbridge`, `jottest`, `jot`） |
-| `lib/` | 純粋 `.jots` `@import` 標準ライブラリ 18 モジュール |
-| `kernels/` | 検証済み HPC・AI・ハードリアルタイム・GPU PTX・動的再構成・マイクロカーネル用カーネル群（31 本） |
-| `os/` & `web/` | ブラウザ版 `jot OS` の純粋 `.jots` カーネル・自律最適化器・Web Shield およびゼロ CDN フロントエンド |
-| `examples/` | ゼロ libc 実行アプリ・ブラウザ OS アプリ・マイクロカーネル例（46 本） |
-| `stdlib/` | C++ ホスト連携向け検証済みコンテナ・アルゴリズム（`Vec`, `RingBuf`, `HashMap`, Sort, UTF-8） |
-| `tests/` | 敵対的検証スイート（`tests/jot_adversarial_tests.cpp`, 63 スイート + `--review` 全検査） |
-| `scripts/` | Windows / Linux ビルド、3 段ブートストラップ、脱 C++ ブートストラップ、Wasm OS ビルド、衛生検査 |
-| `docs/` | 設計書・ベンチマーク総括レポート・フェーズ別仕様・図版アセット |
+| `src/` | Minimal C++ genesis seed (`jot_genesis_main.cpp`) and Stage 0 C++23 reference compiler, TCBs, and runtimes |
+| `stage1/` | Pure-`.jots` self-hosted optimizing compiler `jotc` (9 modules) and independent verifier `JOT-S1-CERT/1` |
+| `tools/` | 14 pure-`.jots` tools (`jotfmt`, `jotview`, `jotbuild`, `jotverify`, `jothybrid`, `jotc_arm64`, `jotc_ptx`, `jotc_wasm`, `jotrun`, `jotmorph`, `jotos`, `jotbridge`, `jottest`, `jot`) |
+| `lib/` | 18 pure-`.jots` `@import` standard library modules |
+| `kernels/` | 31 verified HPC, AI, hard real-time, GPU PTX, live-morphing, and microkernel kernels |
+| `os/` & `web/` | Pure-`.jots` browser `jot OS` kernels, self-optimizer, Web Shield, and zero-CDN desktop frontend |
+| `examples/` | 46 standalone zero-libc CLI apps, browser OS apps, and microkernel units |
+| `stdlib/` | Verified containers & algorithms for C++ hosts (`Vec`, `RingBuf`, `HashMap`, Sort, UTF-8) |
+| `tests/` | Adversarial verification suite (`tests/jot_adversarial_tests.cpp`, 63 suites + `--review`) |
+| `scripts/` | Dual-OS builds, 3-stage bootstrap, pure zero-C++ bootstrap, Wasm OS build, and hygiene checks |
+| `docs/` | Architecture notes, benchmark report, phase specifications, and visual assets |
 
 ---
 
-## 適用範囲と現在の制約
+## Scope & Current Limitations
 
-`jot` は研究・実証を兼ねた特化型システムであり、以下の領域には明確な制約や今後の拡張余地があります。
+`jot` is a specialized, research-oriented system with clear boundaries and open areas:
 
-- **汎用アプリケーション開発**：人間向けの表現力・エコシステム・パッケージ管理・IDE 統合の面では、C / C++ / Rust などの既存汎用言語が適しています。`jot` は検証可能な計算核、サンドボックス実行、AI 合成の受け皿としての明確な契約境界を重視しています。
-- **GPU 混合精度・Tensor Core**：現在の PTX バックエンドは FP32 CUDA Core を対象としており、Tensor Core（`mma.sync`）・FP16/BF16・`cp.async` は未実装です。
-- **ネットワーク・非同期 I/O**：ゼロ libc のブロッキング TCP/UDP と HTTP/1.1 実装は備えていますが、TLS 終端や高同時接続向けイベント多重化（`epoll` / `IOCP`）は未実装です。
-- **未対応アーキテクチャ**：現時点のネイティブ出力は x86-64・ARM64・NVIDIA PTX・WebAssembly 1.0 です。RISC-V（RVV）などは未実装です。
+- **General-purpose application development**: Established general-purpose languages (C, C++, Rust, etc.) remain better suited for broad human-written ecosystems, libraries, and IDE tooling. `jot` focuses on verifiable compute kernels, sandboxed execution, and explicit contract boundaries for AI-assisted synthesis.
+- **GPU mixed precision & Tensor Cores**: The current PTX backend targets FP32 CUDA Cores; Tensor Core (`mma.sync`), FP16/BF16, and `cp.async` are not yet implemented.
+- **Networking & async I/O**: Zero-libc blocking TCP/UDP and HTTP/1.1 are implemented; TLS termination and high-concurrency event loops (`epoll` / `IOCP`) are not yet implemented.
+- **Target coverage**: Native emission currently covers x86-64, ARM64, NVIDIA PTX, and WebAssembly 1.0 (RISC-V / RVV is not yet implemented).
 
 ---
 
-## ドキュメント
+## Documentation
 
-- **[docs/SELF_HOSTING_BENCHMARK_REPORT.md](docs/SELF_HOSTING_BENCHMARK_REPORT.md)** — 自己ホスト結果・全ベンチマーク実測表・比較条件
-- **[skills/jot/SKILL.md](skills/jot/SKILL.md)** — `.jots` 記述仕様・`@import`・リアルタイム／GPU カーネル執筆ガイド
-- **[AGENTS.md](AGENTS.md)** — リポジトリ構成・ビルドコマンド・不変条件
-- **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** / **[docs/PROTOCOL_SPEC.md](docs/PROTOCOL_SPEC.md)** / **[docs/ROADMAP.md](docs/ROADMAP.md)** — 初期全体設計・プロトコル仕様・ロードマップ（v0.3 スナップショット）
+- **[docs/SELF_HOSTING_BENCHMARK_REPORT.md](docs/SELF_HOSTING_BENCHMARK_REPORT.md)** — Self-hosting fixed point, full benchmark tables, and methodology (Japanese)
+- **[skills/jot/SKILL.md](skills/jot/SKILL.md)** — `.jots` authoring reference, `@import` modules, and real-time / GPU kernel guide
+- **[AGENTS.md](AGENTS.md)** — Repository guide, build commands, and engineering invariants
+- **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** / **[docs/PROTOCOL_SPEC.md](docs/PROTOCOL_SPEC.md)** / **[docs/ROADMAP.md](docs/ROADMAP.md)** — Early v0.3 architecture, protocol, and roadmap snapshots
 
 <details>
-<summary>フェーズ別実装仕様一覧（Milestone 0.1 〜 Phase 4.15C）</summary>
+<summary>Phase Implementation Specifications (Milestone 0.1 – Phase 4.15C)</summary>
 
-- 基礎・型・制御フロー・コンテナ：[MILESTONE_0_1](docs/MILESTONE_0_1_SPEC.md) / [PHASE_1](docs/PHASE_1_SPEC.md) / [PHASE_1_2](docs/PHASE_1_2_SPEC.md) / [PHASE_2](docs/PHASE_2_SPEC.md) / [PHASE_2_1](docs/PHASE_2_1_SPEC.md) / [PHASE_2_2](docs/PHASE_2_2_SPEC.md) / [PHASE_2_3](docs/PHASE_2_3_SPEC.md) / [PHASE_2_4](docs/PHASE_2_4_SPEC.md) / [PHASE_2_5](docs/PHASE_2_5_SPEC.md)
-- Stage 1 自己ホスト：[PHASE_S1](docs/PHASE_S1_SPEC.md) / [PHASE_S2](docs/PHASE_S2_SPEC.md) / [PHASE_S3](docs/PHASE_S3_SPEC.md) / [PHASE_S4](docs/PHASE_S4_SPEC.md) / [PHASE_S5](docs/PHASE_S5_SPEC.md)
-- HPC / AI カーネル・省メモリ・RT・GPU・ARM64：[PHASE_3](docs/PHASE_3_SPEC.md) / [PHASE_3_5](docs/PHASE_3_5_SPEC.md) / [PHASE_4_1](docs/PHASE_4_1_SPEC.md) / [PHASE_4_2](docs/PHASE_4_2_SPEC.md) / [PHASE_4_2_5](docs/PHASE_4_2_5_SPEC.md) / [PHASE_4_3](docs/PHASE_4_3_SPEC.md) / [PHASE_4_4](docs/PHASE_4_4_SPEC.md) / [PHASE_4_4_5](docs/PHASE_4_4_5_SPEC.md) / [PHASE_4_5](docs/PHASE_4_5_SPEC.md)
-- セキュリティ・標準ライブラリ・完全脱 C++・動的再構成・マイクロカーネル：[PHASE_4_6](docs/PHASE_4_6_SPEC.md) / [PHASE_4_7](docs/PHASE_4_7_SPEC.md) / [PHASE_4_7_5](docs/PHASE_4_7_5_SPEC.md) / [PHASE_4_8](docs/PHASE_4_8_SPEC.md) / [PHASE_4_8_5](docs/PHASE_4_8_5_SPEC.md) / [PHASE_4_9A](docs/PHASE_4_9A_SPEC.md) / [PHASE_4_9B](docs/PHASE_4_9B_SPEC.md) / [PHASE_4_10A](docs/PHASE_4_10A_SPEC.md) / [PHASE_4_10B](docs/PHASE_4_10B_SPEC.md) / [PHASE_4_10C](docs/PHASE_4_10C_SPEC.md) / [PHASE_4_10D](docs/PHASE_4_10D_SPEC.md)
-- WebAssembly 1.0・ブラウザ `jot OS`・自律最適化・AI ブリッジ：[PHASE_4_11](docs/PHASE_4_11_SPEC.md) / [PHASE_4_12](docs/PHASE_4_12_SPEC.md) / [PHASE_4_13](docs/PHASE_4_13_SPEC.md) / [PHASE_4_14](docs/PHASE_4_14_SPEC.md) / [PHASE_4_15](docs/PHASE_4_15_SPEC.md) / [PHASE_4_15B](docs/PHASE_4_15B_SPEC.md) / [PHASE_4_15C](docs/PHASE_4_15C_SPEC.md)
+- Foundations, Types, Control Flow & Containers: [MILESTONE_0_1](docs/MILESTONE_0_1_SPEC.md) / [PHASE_1](docs/PHASE_1_SPEC.md) / [PHASE_1_2](docs/PHASE_1_2_SPEC.md) / [PHASE_2](docs/PHASE_2_SPEC.md) / [PHASE_2_1](docs/PHASE_2_1_SPEC.md) / [PHASE_2_2](docs/PHASE_2_2_SPEC.md) / [PHASE_2_3](docs/PHASE_2_3_SPEC.md) / [PHASE_2_4](docs/PHASE_2_4_SPEC.md) / [PHASE_2_5](docs/PHASE_2_5_SPEC.md)
+- Stage 1 Self-Hosting: [PHASE_S1](docs/PHASE_S1_SPEC.md) / [PHASE_S2](docs/PHASE_S2_SPEC.md) / [PHASE_S3](docs/PHASE_S3_SPEC.md) / [PHASE_S4](docs/PHASE_S4_SPEC.md) / [PHASE_S5](docs/PHASE_S5_SPEC.md)
+- HPC / AI Kernels, Memory Footprint, Hard RT, GPU PTX & ARM64: [PHASE_3](docs/PHASE_3_SPEC.md) / [PHASE_3_5](docs/PHASE_3_5_SPEC.md) / [PHASE_4_1](docs/PHASE_4_1_SPEC.md) / [PHASE_4_2](docs/PHASE_4_2_SPEC.md) / [PHASE_4_2_5](docs/PHASE_4_2_5_SPEC.md) / [PHASE_4_3](docs/PHASE_4_3_SPEC.md) / [PHASE_4_4](docs/PHASE_4_4_SPEC.md) / [PHASE_4_4_5](docs/PHASE_4_4_5_SPEC.md) / [PHASE_4_5](docs/PHASE_4_5_SPEC.md)
+- Security, Stdlib, Zero-C++ Bootstrap, Live Morphing & Microkernel: [PHASE_4_6](docs/PHASE_4_6_SPEC.md) / [PHASE_4_7](docs/PHASE_4_7_SPEC.md) / [PHASE_4_7_5](docs/PHASE_4_7_5_SPEC.md) / [PHASE_4_8](docs/PHASE_4_8_SPEC.md) / [PHASE_4_8_5](docs/PHASE_4_8_5_SPEC.md) / [PHASE_4_9A](docs/PHASE_4_9A_SPEC.md) / [PHASE_4_9B](docs/PHASE_4_9B_SPEC.md) / [PHASE_4_10A](docs/PHASE_4_10A_SPEC.md) / [PHASE_4_10B](docs/PHASE_4_10B_SPEC.md) / [PHASE_4_10C](docs/PHASE_4_10C_SPEC.md) / [PHASE_4_10D](docs/PHASE_4_10D_SPEC.md)
+- WebAssembly 1.0, Browser `jot OS`, Self-Optimizer & AI Bridge: [PHASE_4_11](docs/PHASE_4_11_SPEC.md) / [PHASE_4_12](docs/PHASE_4_12_SPEC.md) / [PHASE_4_13](docs/PHASE_4_13_SPEC.md) / [PHASE_4_14](docs/PHASE_4_14_SPEC.md) / [PHASE_4_15](docs/PHASE_4_15_SPEC.md) / [PHASE_4_15B](docs/PHASE_4_15B_SPEC.md) / [PHASE_4_15C](docs/PHASE_4_15C_SPEC.md)
 
 </details>
 
 ---
 
-## ライセンス
+## License
 
 [MIT License](LICENSE)
