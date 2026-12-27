@@ -39,41 +39,59 @@ Without relying on LLVM or external linkers, `jot` emits directly to **x86-64 AV
 
 ## Measured Results
 
+> **Measurement Environments (Important Context)**
+> Benchmarks in this repository were measured across **two distinct environments**:
+> 1. **Local PC (Bare-Metal)**: **Intel Core i7-12700K** (8 physical Golden Cove P-cores / 20 threads, AVX2+FMA3) + **NVIDIA GeForce RTX 3070 Ti** (`sm_86`, 608 GB/s GDDR6X) on Windows 11 & WSL2 Linux.
+> 2. **Google Colab (Shared Cloud VMs)**: **AMD EPYC 7B12** (8 vCPU, Ubuntu 24.04), **Intel Xeon @ 2.20 GHz**, and **NVIDIA Tesla T4** (`sm_75`, 70 W, 320 GB/s).
+>
+> Because **Google Colab runs on shared, virtualized cloud vCPUs and a 70 W T4**, its absolute throughput and latency are substantially lower than dedicated bare-metal hardware. Cross-compiler and reference-library comparisons (GCC 13, Clang 18, Rust 1.75, OpenBLAS, FFTW3, PyTorch) are always executed on the **exact same Colab instance** for reproducible relative comparison, while bare-metal ceilings are reported separately under Local PC below.
+
 <p align="center">
   <img src="docs/assets/readme-metrics.svg" alt="jot measured engineering snapshot" width="100%">
 </p>
 
-### 1. Compiler, Self-Hosting, and Quality Gate
+### 1. Local PC Benchmarks (Bare-Metal: Core i7-12700K + RTX 3070 Ti)
 
-| Metric | Measured Result | Scope & Conditions |
-| :--- | :--- | :--- |
-| **3-Stage Self-Hosting Fixed Point** | `SHA-256(jotc2) == SHA-256(jotc3)` | Bit-identical across Windows (`pe-exe`) and Linux (`elf-exe` static PIE) |
-| **Pure-`.jots` Toolchain** | **15 programs** (`stage1/jotc` + 14 `tools/`) | Zero libc / external linker; built after discarding C++ via `scripts/bootstrap_pure` |
-| **Linux Compiler Peak RSS** | Single kernel **384–616 KiB** / Self-host **1,608 KiB** | `/usr/bin/time -f '%M'` (including `JOT-S1-CERT/1` proof) |
-| **Build Time (AMD EPYC 7B12)** | 12 kernels `.so` **21 ms** / Self-host **~80 ms** | Reference on same host: Clang 18 `144 ms`, GCC 13 `206 ms`, Rust 1.75 `697 ms` |
-| **Standard Library (`lib/`)** | **18 modules** (`@import` pure `.jots`) | Math (`1 ULP`), Crypto (SHA-256/ChaCha20-Poly1305), DEFLATE, PNG, JSON, HTTP, ECS, 2D/Audio/UI |
-| **Verification Suites** | **63 / 63 suites** · **0 warnings** | MSVC (`/W4 /WX`) & GCC 13 (`-Wall -Wextra -Werror`); `--review` 3,607 Win / 3,604 Linux checks |
+| Workload / App | Conditions | `jot` Measured | Notes |
+| :--- | :--- | ---: | :--- |
+| **SGEMM `512³` / `1024³` / `2048³`** | i7-12700K (8 physical P-cores) | **950.4 / 937.4 / 847.4 GF/s** | 1 P-core: `133–134 GF/s` · 6,144 B verified DLL (`7.50–7.68×` scaling) |
+| **GPU Reduce `16M` (PTX)** | RTX 3070 Ti (`sm_86`) | **556 GB/s** (`120.8 µs`) | **91.4%** of 608 GB/s GDDR6X peak · zero CUDA SDK / `nvcc` |
+| **GPU GEMM `1024³` / FlashAttn `1024²×64`** | RTX 3070 Ti (`sm_86`) | **4,145 GF/s** / **620 GF/s** | `64×64×16` register tile · 1-way bank-conflict-free (`JOT-PTX-CERT/1`) |
+| **GPU Broad-Phase Physics** | RTX 3070 Ti (`GpuRtBridge`) | **182.6 Gpair/s** (`p50 251.9 µs`) | 60 / 60 frames · bit-identical with CPU emulator |
+| **3D Real-Time Physics (`app_realtime_physics_sim`)** | i7-12700K · 4,096 bodies (35 KB) | **298.9 µs/frame** (**3,345 FPS**) | Zero-libc · bit-identical across thread counts & Win/Linux |
+| **HTTP/1.1 + JSON Server (`cli_http_json_server`)** | Local Linux / Win (48 KB `elf-exe`) | **21,660 req/s** (Linux) / **4,270** (Win) | Zero-libc · same binary measures `6,901 req/s` on Colab 8-vCPU |
+| **DEFLATE Inflate (`cli_zpack`)** | Local Win / Linux · 1 MiB | **360 MB/s** (Win) / **353 MB/s** (Linux) | Comparable to C `zlib` · zero-libc (Stage 0 & Stage 1 verified) |
+| **3D Rasterizer (`app_3d_viewer`)** | Local · Z-Buffer + Blinn-Phong (63 KB) | **493 FPS** (`scene`) / **1,006 FPS** (`torus`) | Built-in HTTP interactive viewer: `142 FPS` |
+| **Multi-Core Monte Carlo (`cli_parallel_mc`)** | i7-12700K 20T · 20M samples (38 KB) | **14.38×** (Win) / **13.74×** (Linux) | Bit-identical digest across all thread counts |
+| **Live Binary Morphing (`jot morph`)** | Local · `StreamFilter` 1% selectivity | **21.8 GB/s** (`1.84×` vs static) | Background re-synthesis + TCB + atomic hot-swap (`5.9–11.3 ms`) |
+
+### 2. Google Colab Benchmarks (Shared Cloud: EPYC 7B12 / Xeon 2.20 GHz / Tesla T4)
+
+All `jot` numbers below come from pure-`.jots` outputs verified by independent Minimal TCBs, compared against reference toolchains/libraries on the **same Colab instance**. Floating-point kernels using `bounded_reassoc` carry Higham error-bound proofs; full methodology and both strict IEEE-754 and `-ffast-math` reference runs are documented in [docs/SELF_HOSTING_BENCHMARK_REPORT.md](docs/SELF_HOSTING_BENCHMARK_REPORT.md).
+
+| Workload / Kernel | Colab Instance | `jot` Measured | Reference (Same Colab Host) | Notes |
+| :--- | :--- | ---: | ---: | :--- |
+| **SGEMM `256³` / `512³` (1T)** | Colab AMD EPYC 7B12 | **88.4 / 87.0 GF/s** | OpenBLAS 1T: `86.3 / 87.7 GF/s` | 99.2% of hand-tuned OpenBLAS ASM at `512³` |
+| **FFT Radix-4 `N=65536` (1T)** | Colab AMD EPYC 7B12 | **229.0 µs** | FFTW3f: `200.5 µs` / Clang `-Ofast`: `664 µs` | 87.6% of specialized codelet-based FFTW3f |
+| **FlashAttention `64×512×64` (1T)** | Colab AMD EPYC 7B12 | **237.2 µs** | Clang `-Ofast`: `571.7 µs` / PyTorch SDPA: `134.1 µs` | 0 B extra heap · 4-query K/V reuse |
+| **Q8_0 GEMV `2048²` (1T)** | Colab AMD EPYC 7B12 | **222.1 µs** | Clang: `244.5 µs` / Rust: `280.8 µs` | Quantized inference kernel in pure `.jots` |
+| **Hard Real-Time 4 kHz (`250 µs`)** | Colab Intel Xeon 2.20 GHz | **0 / 1,000 misses** (`p50 8.73 µs`) | — | PID + Rigid Body + Audio Biquad with static WCET |
+| **GPU Reduce `16M` (PTX)** | Colab NVIDIA Tesla T4 (70 W) | **288 GB/s** (`233.3 µs`) | **90.0%** of 320 GB/s peak bandwidth | Zero CUDA SDK / `nvcc` · `JOT-PTX-CERT/1` |
+| **GPU GEMM `2048³` FP32 (PTX)** | Colab NVIDIA Tesla T4 (70 W) | **2,095 GF/s** (`8.20 ms`) | cuBLAS Tensor Core paths are faster | `64×64×16` register tile · 1-way bank-conflict-free |
+| **12 Kernels `.so` Build** | Colab AMD EPYC 7B12 | **21 ms** (incl. TCB proof) | Clang 18: `144 ms` / GCC 13: `206 ms` / Rust: `697 ms` | Self-host (`stage1/jotc`, 9 mods): `~80–160 ms` |
+| **Compiler Peak RSS (Linux)** | Colab Ubuntu 24.04 | **384–616 KiB** (1 kernel) / **1,608 KiB** (self-host) | GCC: `40.1 MiB` / Clang: `100.6 MiB` / Rust: `133.3 MiB` | `/usr/bin/time -f '%M'` (incl. `JOT-S1-CERT/1`) |
 
 > **On Toolchain Comparisons**
 > GCC, Clang, and Rust are full-featured general-purpose compilers supporting complete ISO language ecosystems, rich diagnostics, debug info, and full linking. `jot` intentionally restricts its language and IR scope to keep compilation latency, memory footprint, and TCB audit surface small.
 
-### 2. Kernel Execution, Hard Real-Time, and GPU PTX
+### 3. Self-Hosting, Quality Gate, and Verified System Components
 
-All `jot` numbers below are measured from pure-`.jots` outputs certified by independent Minimal TCBs. Floating-point kernels using `bounded_reassoc` carry Higham error-bound proofs; full methodology and both strict IEEE-754 and `-ffast-math` reference runs are documented in [docs/SELF_HOSTING_BENCHMARK_REPORT.md](docs/SELF_HOSTING_BENCHMARK_REPORT.md).
-
-| Workload / Kernel | Hardware & Conditions | `jot` Measured | Reference (for context) | Notes |
-| :--- | :--- | ---: | ---: | :--- |
-| **SGEMM `256³` / `512³`** | AMD EPYC 7B12 (1T) | **88.4 / 87.0 GF/s** | OpenBLAS 1T: `86.3 / 87.7 GF/s` | 99.2% of hand-tuned OpenBLAS ASM at `512³` |
-| **SGEMM `512³` (Parallel)** | Core i7-12700K (8 P-core) | **950.4 GF/s** | — | 6,144 B verified DLL · 7.50× scaling |
-| **FFT Radix-4 (`N=65536`)** | AMD EPYC 7B12 (1T) | **229.0 µs** | FFTW3f: `200.5 µs` / Clang `-Ofast`: `664 µs` | 87.6% of specialized codelet-based FFTW3f |
-| **FlashAttention (`64×512×64`)** | AMD EPYC 7B12 (1T) | **237.2 µs** | Clang `-Ofast`: `571.7 µs` / PyTorch SDPA: `134.1 µs` | 0 B extra heap · 4-query K/V reuse |
-| **Q8_0 GEMV (`2048²`)** | AMD EPYC 7B12 (1T) | **222.1 µs** | Clang: `244.5 µs` / Rust: `280.8 µs` | Quantized inference kernel in pure `.jots` |
-| **Hard Real-Time 4 kHz** | Intel Xeon (`250 µs` period) | **0 / 1,000 misses** (`p50 8.73 µs`) | — | PID + Rigid Body + Audio Biquad with static WCET |
-| **GPU Reduce `16M` (PTX)** | RTX 3070 Ti / Tesla T4 | **556 / 288 GB/s** | **91.4% / 90.0%** of peak bandwidth | Zero CUDA SDK / `nvcc` · `JOT-PTX-CERT/1` |
-| **GPU GEMM FP32 (PTX)** | RTX 3070 Ti (`1024³`) / T4 (`2048³`) | **4,145 / 2,095 GF/s** | cuBLAS Tensor Core paths are faster | `64×64×16` register tiling · 1-way bank-conflict-free |
-| **DEFLATE Inflate (`cli_zpack`)** | Win / Linux (1 MiB) | **353–360 MB/s** | Comparable to C `zlib` | Zero-libc standalone binary (Stage 0 & Stage 1) |
-
-### 3. Verified System Components
+| Item | Status | Notes |
+| :--- | :--- | :--- |
+| **3-Stage Self-Hosting Fixed Point** | `SHA-256(jotc2) == SHA-256(jotc3)` | Bit-identical across Windows (`pe-exe`) and Linux (`elf-exe` static PIE) |
+| **Pure-`.jots` Toolchain** | **15 programs** (`stage1/jotc` + 14 `tools/`) | Zero libc / external linker; built after discarding C++ via `scripts/bootstrap_pure` |
+| **Standard Library (`lib/`)** | **18 modules** (`@import` pure `.jots`) | Math (`1 ULP`), Crypto (SHA-256/ChaCha20-Poly1305), DEFLATE, PNG, JSON, HTTP, ECS, 2D/Audio/UI |
+| **Verification Suites** | **63 / 63 suites** · **0 warnings** | MSVC (`/W4 /WX`) & GCC 13 (`-Wall -Wextra -Werror`); `--review` 3,607 Win / 3,604 Linux checks |
 
 - **Sandboxing, Explainability, and Deterministic Replay**: `jot run --sandbox <dir>`, `jot run --record / --replay` (`JOT-TRACE/1`), `jot view --explain [--json]`, and `.jotmap` (PC → `file:line` fault attribution).
 - **Verified Live Binary Reconfiguration (`jot morph`)**: Re-synthesizes specialized AVX2 kernels in the background under a fixed `L0 @axiom`, runs full independent verification, seals `RW→RX`, and performs lock-free atomic hot-swaps (rejecting 5/5 injected sabotage cases live).

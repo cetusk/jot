@@ -39,43 +39,59 @@
 
 ## 主な成果と実測値
 
+> **計測環境について（重要）**
+> 本リポジトリのベンチマークは、以下の **2 つの異なる環境** で計測しています。
+> 1. **ローカル PC（ベアメタル実機）**：**Intel Core i7-12700K**（物理 8 Golden Cove P-core / 20 スレッド, AVX2+FMA3）＋ **NVIDIA GeForce RTX 3070 Ti**（`sm_86`, 608 GB/s GDDR6X）［Windows 11 / WSL2 Linux］
+> 2. **Google Colab（共有クラウド仮想環境）**：**AMD EPYC 7B12**（8 vCPU, Ubuntu 24.04）、**Intel Xeon @ 2.20 GHz**、**NVIDIA Tesla T4**（`sm_75`, 70W, 320 GB/s）
+>
+> **Google Colab は共有の仮想化クラウド vCPU および 70W 版 T4 上で動作するため、絶対的な処理速度は専用ベアメタル環境より大きく低下します。** そのため、他コンパイラ・参照ライブラリ（GCC 13 / Clang 18 / Rust 1.75 / OpenBLAS / FFTW3 / PyTorch）との比較は必ず**同一の Colab インスタンス上で相対比較**し、ベアメタル実機での絶対性能はローカル PC 実測として分けて記載しています。
+
 <p align="center">
   <img src="docs/assets/readme-metrics.svg" alt="jot measured engineering snapshot" width="100%">
 </p>
 
-### 1. コンパイラ・自己ホスト・品質ゲート
+### 1. ローカル PC 実測（ベアメタル実機：Core i7-12700K ＋ RTX 3070 Ti）
 
-| 項目 | 実測・現状 | 備考・条件 |
-| :--- | :--- | :--- |
-| **3 段自己ホスト不動点** | `SHA-256(jotc2) == SHA-256(jotc3)` | Windows (`pe-exe`)・Linux (`elf-exe` 静的 PIE) クロス OS バイト一致 |
-| **純粋 `.jots` ツールチェーン** | **15 プログラム**（`stage1/jotc` + `tools/` 14 本） | 外部 libc / リンカなし、`scripts/bootstrap_pure` で C++ 破棄後に全構築 |
-| **Linux コンパイル Peak RSS** | 単体カーネル **384–616 KiB** / 自己ホスト **1,608 KiB** | `/usr/bin/time -f '%M'`（`JOT-S1-CERT/1` 検証込み） |
-| **ビルド時間（AMD EPYC 7B12）** | 12 カーネル `.so` **21 ms** / 自己ホスト **~80 ms** | 同一条件の参考値: Clang 18 `144 ms` / GCC 13 `206 ms` / Rust 1.75 `697 ms` |
-| **標準ライブラリ (`lib/`)** | **18 モジュール**（`@import` 純粋 `.jots`） | 数学 (`1 ULP`)・暗号 (SHA-256/ChaCha20-Poly1305)・DEFLATE・PNG・JSON・HTTP・ECS・2D/Audio/UI |
-| **自動検証スイート** | **63 / 63 スイート**・**0 警告** | Win MSVC (`/W4 /WX`)・Linux GCC 13 (`-Wall -Wextra -Werror`)、`--review` 3,607 / 3,604 検査 |
+| ワークロード / 実アプリ | 条件 | `jot` 実測値 | 補足 |
+| :--- | :--- | ---: | :--- |
+| **SGEMM `512³` / `1024³` / `2048³`** | i7-12700K（物理 8 P-core 並列） | **950.4 / 937.4 / 847.4 GF/s** | 1 P-core: `133–134 GF/s`・6,144 B 検証済み DLL（`7.50–7.68×`） |
+| **GPU Reduce `16M`（PTX）** | RTX 3070 Ti（`sm_86`） | **556 GB/s**（`120.8 µs`） | GDDR6X 理論帯域 608 GB/s の **91.4%**・CUDA SDK / `nvcc` なし |
+| **GPU GEMM `1024³` / FlashAttn `1024²×64`** | RTX 3070 Ti（`sm_86`） | **4,145 GF/s** / **620 GF/s** | `64×64×16` レジスタタイル・1-way バンク衝突なし（`JOT-PTX-CERT/1`） |
+| **GPU 広域物理衝突** | RTX 3070 Ti（`GpuRtBridge`） | **182.6 Gpair/s**（`p50 251.9 µs`） | 60 / 60 フレーム・CPU エミュレータとビット一致 |
+| **リアルタイム 3D 物理（`app_realtime_physics_sim`）** | i7-12700K・4,096 体（35 KB） | **298.9 µs/frame**（**3,345 FPS**） | ゼロ libc・全スレッド数＆Win/Linux ビット一致 |
+| **HTTP/1.1＋JSON サーバ（`cli_http_json_server`）** | ローカル Linux / Win（48 KB） | **21,660 req/s** (Linux) / **4,270** (Win) | ゼロ libc・同一バイナリの Colab 8-vCPU 実測は `6,901 req/s` |
+| **DEFLATE 展開（`cli_zpack`）** | ローカル Win / Linux・1 MiB | **360 MB/s** (Win) / **353 MB/s** (Linux) | C `zlib` と同等水準・ゼロ libc（Stage 0 / Stage 1 両認証） |
+| **3D ラスタライザ（`app_3d_viewer`）** | ローカル・Z-Buffer＋陰影（63 KB） | **493 FPS** (`scene`) / **1,006 FPS** (`torus`) | 内蔵 HTTP ビューア配信：`142 FPS` |
+| **並列モンテカルロ（`cli_parallel_mc`）** | i7-12700K 20T・2,000 万回（38 KB） | **14.38×** (Win) / **13.74×** (Linux) | 全スレッド数でダイジェスト完全一致 |
+| **ライブ換装（`jot morph`）** | ローカル・`StreamFilter` 選択率 1% | **21.8 GB/s**（静的比 `1.84×`） | 裏再合成＋TCB 検証＋原子ホットスワップ（`5.9–11.3 ms`） |
+
+### 2. Google Colab 実測（共有クラウド：AMD EPYC 7B12 / Xeon 2.20 GHz / Tesla T4）
+
+すべての `jot` 側数値は独立 Minimal TCB を通過した純粋 `.jots` 出力の実測値であり、**同一の Colab インスタンス上で**参照コンパイラ・ライブラリと並走計測しています。浮動小数点カーネルの結合則緩和（`bounded_reassoc`）には Higham 誤差上界解析を適用し、strict IEEE-754 と `-ffast-math` の双方を [ベンチマーク総括レポート](docs/SELF_HOSTING_BENCHMARK_REPORT.md) に記載しています。
+
+| 分野 / カーネル | Colab 環境 | `jot` 実測値 | 参照実装（同一 Colab 上） | 補足 |
+| :--- | :--- | ---: | ---: | :--- |
+| **SGEMM `256³` / `512³` (1T)** | Colab AMD EPYC 7B12 | **88.4 / 87.0 GF/s** | OpenBLAS 1T: `86.3 / 87.7 GF/s` | `512³` で手書き ASM の OpenBLAS の 99.2% |
+| **FFT Radix-4 `N=65536` (1T)** | Colab AMD EPYC 7B12 | **229.0 µs** | FFTW3f: `200.5 µs` / Clang `-Ofast`: `664 µs` | 専用コードレットを持つ FFTW3f の 87.6% |
+| **FlashAttention `64×512×64` (1T)** | Colab AMD EPYC 7B12 | **237.2 µs** | Clang `-Ofast`: `571.7 µs` / PyTorch SDPA: `134.1 µs` | 追加ヒープ 0 B・4 クエリ K/V 再利用 |
+| **Q8_0 GEMV `2048²` (1T)** | Colab AMD EPYC 7B12 | **222.1 µs** | Clang: `244.5 µs` / Rust: `280.8 µs` | 量子化推論カーネル（純粋 `.jots`） |
+| **ハードリアルタイム 4 kHz (`250 µs`)** | Colab Intel Xeon 2.20 GHz | **0 / 1,000 逸脱** (`p50 8.73 µs`) | — | PID + 剛体 + 音声 Biquad を静的 WCET 証明付き実行 |
+| **GPU Reduce `16M`（PTX）** | Colab NVIDIA Tesla T4 (70W) | **288 GB/s**（`233.3 µs`） | 理論帯域 320 GB/s の **90.0%** | CUDA SDK / `nvcc` なし・`JOT-PTX-CERT/1` |
+| **GPU GEMM `2048³` FP32（PTX）** | Colab NVIDIA Tesla T4 (70W) | **2,095 GF/s**（`8.20 ms`） | cuBLAS は Tensor Core 経路が別途高速 | `64×64×16` レジスタタイル・1-way バンク衝突なし |
+| **12 カーネル `.so` ビルド時間** | Colab AMD EPYC 7B12 | **21 ms**（TCB 証明込み） | Clang 18: `144 ms` / GCC 13: `206 ms` / Rust: `697 ms` | 自己ホスト（`stage1/jotc` 9 モジュール）：`~80–160 ms` |
+| **コンパイラ Peak RSS（Linux）** | Colab Ubuntu 24.04 | **384–616 KiB** (単体) / **1,608 KiB** (自己ホスト) | GCC: `40.1 MiB` / Clang: `100.6 MiB` / Rust: `133.3 MiB` | `/usr/bin/time -f '%M'`（`JOT-S1-CERT/1` 検証込み） |
 
 > **比較の前提について**
 > GCC / Clang / Rust は完全な ISO 言語仕様・汎用最適化パイプライン・デバッグ情報・リンク機能を備えた汎用コンパイラです。`jot` は言語仕様と IR を狭い範囲に限定することで、ビルド時間とメモリフットプリント（および TCB の監査コスト）を小さく抑えています。
 
-### 2. カーネル実行性能・リアルタイム・GPU PTX
+### 3. 自己ホスト・品質ゲート・検証済みシステムコンポーネント
 
-すべての `jot` 側数値は独立 Minimal TCB の検証を通過した純粋 `.jots` 出力の実測値です。浮動小数点カーネルの結合則緩和（`bounded_reassoc`）には Higham 誤差上界解析を適用し、参照実装は strict IEEE-754 と `-ffast-math` 双方を [ベンチマーク総括レポート](docs/SELF_HOSTING_BENCHMARK_REPORT.md) に記載しています。
-
-| 分野 / カーネル | 環境・条件 | `jot` 実測値 | 参照実装（参考） | 補足 |
-| :--- | :--- | ---: | ---: | :--- |
-| **SGEMM `256³` / `512³`** | AMD EPYC 7B12 (1T) | **88.4 / 87.0 GF/s** | OpenBLAS 1T: `86.3 / 87.7 GF/s` | `512³` で手書き ASM の OpenBLAS の 99.2% |
-| **SGEMM `512³` (並列)** | Core i7-12700K (8 P-core) | **950.4 GF/s** | — | 6,144 B 検証済み DLL・7.50× スケーリング |
-| **FFT Radix-4 (`N=65536`)** | AMD EPYC 7B12 (1T) | **229.0 µs** | FFTW3f: `200.5 µs` / Clang `-Ofast`: `664 µs` | 専用コードレットを持つ FFTW3f の 87.6% |
-| **FlashAttention (`64×512×64`)** | AMD EPYC 7B12 (1T) | **237.2 µs** | Clang `-Ofast`: `571.7 µs` / PyTorch SDPA: `134.1 µs` | 追加ヒープ 0 B・4 クエリ K/V 再利用 |
-| **Q8_0 GEMV (`2048²`)** | AMD EPYC 7B12 (1T) | **222.1 µs** | Clang: `244.5 µs` / Rust: `280.8 µs` | 量子化推論カーネル（純粋 `.jots`） |
-| **ハードリアルタイム 4 kHz** | Intel Xeon (250 µs 周期) | **0 / 1,000 逸脱** (`p50 8.73 µs`) | — | PID + 剛体 + 音声 Biquad を静的 WCET 証明付き実行 |
-| **GPU Reduce `16M` (PTX)** | RTX 3070 Ti / Tesla T4 | **556 / 288 GB/s** | 理論帯域の **91.4% / 90.0%** | CUDA SDK / `nvcc` なし・`JOT-PTX-CERT/1` 検証済 |
-| **GPU GEMM FP32 (PTX)** | RTX 3070 Ti (`1024³`) / T4 (`2048³`) | **4,145 / 2,095 GF/s** | cuBLAS は Tensor Core 経路が別途高速 | `64×64×16` レジスタタイリング・1-way バンク衝突なし |
-| **DEFLATE 展開 (`cli_zpack`)** | Win / Linux (1 MiB) | **353–360 MB/s** | C `zlib` と同等水準 | ゼロ libc 実行体（Stage 0 / Stage 1 両認証） |
-
-詳細な計測手順・全カーネルの比較表・グラフは **[docs/SELF_HOSTING_BENCHMARK_REPORT.md](docs/SELF_HOSTING_BENCHMARK_REPORT.md)** を参照してください。
-
-### 3. 検証済みシステムコンポーネント
+| 項目 | 到達状況 | 備考・条件 |
+| :--- | :--- | :--- |
+| **3 段自己ホスト不動点** | `SHA-256(jotc2) == SHA-256(jotc3)` | Windows (`pe-exe`)・Linux (`elf-exe` 静的 PIE) クロス OS バイト一致 |
+| **純粋 `.jots` ツールチェーン** | **15 プログラム**（`stage1/jotc` + `tools/` 14 本） | 外部 libc / リンカなし、`scripts/bootstrap_pure` で C++ 破棄後に全構築 |
+| **標準ライブラリ (`lib/`)** | **18 モジュール**（`@import` 純粋 `.jots`） | 数学 (`1 ULP`)・暗号 (SHA-256/ChaCha20-Poly1305)・DEFLATE・PNG・JSON・HTTP・ECS・2D/Audio/UI |
+| **自動検証スイート** | **63 / 63 スイート**・**0 警告** | Win MSVC (`/W4 /WX`)・Linux GCC 13 (`-Wall -Wextra -Werror`)、`--review` 3,607 / 3,604 検査 |
 
 - **サンドボックス実行・説明性・記録再生**：`jot run --sandbox <dir>`、`jot run --record / --replay`（`JOT-TRACE/1`）、`jot view --explain [--json]`、`.jotmap`（PC → `file:line` 帰属）を備えています。
 - **検証済み動的再構成（`jot morph`）**：固定 `L0 @axiom` のもとでワークロード特性に応じて特化 AVX2 カーネルをバックグラウンド再合成 → 独立検証 → `RW→RX` 封印 → 原子ホットスワップを行います（不正候補 5/5 をライブ拒否）。

@@ -26,18 +26,18 @@
   <rect x="0.5" y="0.5" width="1199" height="469" rx="10" fill="none" stroke="#1e2a3a"/>
 
   <!-- Top Header -->
-  <text x="28" y="32" fill="#e8f1fa" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif" font-size="14" font-weight="700">Measured Engineering Snapshot</text>
-  <text x="278" y="32" fill="#7f95ad" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="10.5">AMD EPYC 7B12 · Intel Xeon / i7-12700K · NVIDIA Tesla T4 &amp; RTX 3070 Ti</text>
+  <text x="28" y="30" fill="#e8f1fa" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif" font-size="14" font-weight="700">Measured Engineering Snapshot</text>
+  <text x="268" y="30" fill="#89a0b8" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="10">Local PC (i7-12700K + RTX 3070 Ti) &amp; Google Colab (Virtualized EPYC / Xeon / T4)</text>
   <g font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="10">
-    <rect x="944" y="21" width="10" height="10" rx="2" fill="url(#barJot)"/>
-    <text x="960" y="30" fill="#c7e6ec">jot (certified)</text>
-    <rect x="1062" y="21" width="10" height="10" rx="2" fill="url(#barRef)"/>
-    <text x="1078" y="30" fill="#9eb0c4">Reference</text>
+    <rect x="954" y="19" width="10" height="10" rx="2" fill="url(#barJot)"/>
+    <text x="970" y="28" fill="#c7e6ec">jot (certified)</text>
+    <rect x="1072" y="19" width="10" height="10" rx="2" fill="url(#barRef)"/>
+    <text x="1088" y="28" fill="#9eb0c4">Reference</text>
   </g>
 
   <!-- PANEL 1 (Top-Left): CPU Compute Kernels -->
   <rect x="24" y="48" width="568" height="200" rx="8" fill="#0c121c" stroke="#1f2c3d"/>
-  <text x="40" y="70" fill="#5ce8ef" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11" font-weight="700" letter-spacing="0.8">1. CPU KERNELS · AMD EPYC 7B12 (1 THREAD, VERIFIED .SO)</text>
+  <text x="40" y="70" fill="#5ce8ef" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="10.5" font-weight="700" letter-spacing="0.6">1. CPU KERNELS · GOOGLE COLAB AMD EPYC 7B12 (1 vCPU, VIRTUALIZED)</text>
 
   <!-- Row 1: SGEMM 256^3 (higher is better) -->
   <g font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="10">
@@ -75,7 +75,7 @@
 
   <!-- PANEL 2 (Top-Right): Compiler Footprint & Peak RSS -->
   <rect x="608" y="48" width="568" height="200" rx="8" fill="#0c121c" stroke="#1f2c3d"/>
-  <text x="624" y="70" fill="#5ce8ef" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11" font-weight="700" letter-spacing="0.8">2. COMPILER PEAK RSS · LINUX X86-64 (LOG SCALE, LOWER = SMALLER)</text>
+  <text x="624" y="70" fill="#5ce8ef" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="10.5" font-weight="700" letter-spacing="0.6">2. COMPILER PEAK RSS · COLAB LINUX X86-64 (LOG SCALE, LOWER = SMALLER)</text>
 
   <g font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="10">
     <!-- Log10 scale: 250 KiB .. 250,000 KiB mapped to 30..270 px -->
@@ -103,32 +103,32 @@
     <text x="624" y="234" fill="#7c91a8" font-size="9">jot narrows its IR scope intentionally to keep compilation and TCB verification lightweight.</text>
   </g>
 
-  <!-- PANEL 3 (Bottom-Left): GPU PTX & Hard Real-Time -->
+  <!-- PANEL 3 (Bottom-Left): Local PC Bare-Metal & Colab GPU/RT -->
   <rect x="24" y="264" width="568" height="164" rx="8" fill="#0c121c" stroke="#1f2c3d"/>
-  <text x="40" y="286" fill="#5ce8ef" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11" font-weight="700" letter-spacing="0.8">3. ZERO-SDK GPU PTX &amp; HARD REAL-TIME GUARANTEES</text>
+  <text x="40" y="286" fill="#5ce8ef" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="10.5" font-weight="700" letter-spacing="0.6">3. LOCAL PC (BARE-METAL) &amp; COLAB GPU PTX / REAL-TIME</text>
 
   <g font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="10">
     <!-- Bandwidth bars (percent of hardware peak) -->
-    <text x="40" y="313" fill="#dce7f4" font-weight="600">RTX 3070 Ti Reduce</text>
-    <rect x="180" y="302" width="190" height="13" rx="2" fill="#142030"/>
-    <rect x="180" y="302" width="174" height="13" rx="2" fill="url(#barJot)"/>
-    <text x="378" y="313" fill="#9bf2f7">556 GB/s (91.4% peak)</text>
+    <text x="40" y="313" fill="#dce7f4" font-weight="600">Local RTX 3070 Ti</text>
+    <rect x="180" y="302" width="186" height="13" rx="2" fill="#142030"/>
+    <rect x="180" y="302" width="170" height="13" rx="2" fill="url(#barJot)"/>
+    <text x="374" y="313" fill="#9bf2f7">556 GB/s (91.4%) · 4.15 TF/s</text>
 
-    <text x="40" y="336" fill="#dce7f4" font-weight="600">Tesla T4 Reduce</text>
-    <rect x="180" y="325" width="190" height="13" rx="2" fill="#142030"/>
-    <rect x="180" y="325" width="171" height="13" rx="2" fill="url(#barJot)"/>
-    <text x="378" y="336" fill="#9bf2f7">288 GB/s (90.0% peak)</text>
+    <text x="40" y="336" fill="#dce7f4" font-weight="600">Colab Tesla T4 (70W)</text>
+    <rect x="180" y="325" width="186" height="13" rx="2" fill="#142030"/>
+    <rect x="180" y="325" width="167" height="13" rx="2" fill="url(#barJot)"/>
+    <text x="374" y="336" fill="#9bf2f7">288 GB/s (90.0%) · 2.09 TF/s</text>
 
-    <text x="40" y="359" fill="#dce7f4" font-weight="600">GPU GEMM (FP32)</text>
-    <rect x="180" y="348" width="190" height="13" rx="2" fill="#142030"/>
-    <rect x="180" y="348" width="152" height="13" rx="2" fill="url(#barWarm)"/>
-    <text x="378" y="359" fill="#f3cb84">4.15 TF/s (3070 Ti) · 2.09 (T4)</text>
+    <text x="40" y="359" fill="#dce7f4" font-weight="600">Local i7-12700K (8P)</text>
+    <rect x="180" y="348" width="186" height="13" rx="2" fill="#142030"/>
+    <rect x="180" y="348" width="175" height="13" rx="2" fill="url(#barWarm)"/>
+    <text x="374" y="359" fill="#f3cb84">SGEMM 950.4 GF/s (6.1 KB DLL)</text>
 
     <line x1="40" y1="376" x2="576" y2="376" stroke="#1d2a3a"/>
-    <text x="40" y="395" fill="#dce7f4" font-weight="600">Hard RT (4 kHz / 250 µs)</text>
-    <text x="208" y="395" fill="#9bf2f7">0 / 1,000 missed · p50 8.73 µs · static WCET proved</text>
-    <text x="40" y="414" fill="#dce7f4" font-weight="600">Multi-Core SGEMM (8P)</text>
-    <text x="208" y="414" fill="#9bf2f7">950.4 GF/s on Core i7-12700K (6.1 KB verified DLL)</text>
+    <text x="40" y="395" fill="#dce7f4" font-weight="600">Local Zero-Libc Apps</text>
+    <text x="190" y="395" fill="#9bf2f7">HTTP 21,660 req/s · Physics 3,345 FPS · DEFLATE 360 MB/s</text>
+    <text x="40" y="414" fill="#dce7f4" font-weight="600">Colab Hard RT (4 kHz)</text>
+    <text x="190" y="414" fill="#9bf2f7">0 / 1,000 missed · p50 8.73 µs (250 µs budget, Xeon)</text>
   </g>
 
   <!-- PANEL 4 (Bottom-Right): Verification & Self-Hosting Scorecard -->
@@ -158,5 +158,5 @@
   </g>
 
   <!-- Bottom Attribution / Reproducibility Footer -->
-  <text x="600" y="452" text-anchor="middle" fill="#7c91a8" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="9.5">Full benchmark methodology, per-kernel conditions (strict IEEE-754 vs bounded_reassoc), and raw tables: docs/SELF_HOSTING_BENCHMARK_REPORT.md</text>
+  <text x="600" y="452" text-anchor="middle" fill="#7c91a8" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="9.5">Note: Colab runs on shared virtualized vCPUs (lower absolute speed than bare-metal); reference toolchains ran on the same Colab host. Details: docs/SELF_HOSTING_BENCHMARK_REPORT.md</text>
 </svg>
