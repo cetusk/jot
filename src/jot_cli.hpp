@@ -12,6 +12,7 @@
 #include "jot_arm64_encoder.hpp"
 #include "jot_arm64_wave_compiler.hpp"
 #include "jot_cache.hpp"
+#include "jot_compositional.hpp"
 #include "jot_cuda_runtime.hpp"
 #include "jot_hybrid_verify.hpp"
 #include "jot_ir.hpp"

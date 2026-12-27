@@ -2241,6 +2241,64 @@ int cmd_morph(const std::vector<std::string>& args, bool json) {
     return bench ? run_morph_bench(json, root) : run_morph_demo(port, duration, root);
 }
 
+// v0.1.5: jot link <manifest.jotg> [--json] [--cache-dir <dir>] [--no-cache]
+int cmd_link(const std::string& manifest_path, bool json, const CacheOptions& copt) {
+    const auto text = read_file(manifest_path);
+    if (!text) {
+        if (json) jot_io::println("{}", JObj().add("result", jstr("ERROR")).add("error", jstr(text.error())).str());
+        else jot_io::println(stderr, "jot link: {}", text.error());
+        return 1;
+    }
+    const std::filesystem::path base_dir = std::filesystem::path(manifest_path).parent_path();
+    const auto manifest = comp::parse_graph_manifest(*text, base_dir);
+    if (!manifest) {
+        if (json) jot_io::println("{}", JObj().add("result", jstr("ERROR")).add("error", jstr(manifest.error())).str());
+        else jot_io::println(stderr, "jot link: {}", manifest.error());
+        return 1;
+    }
+    std::unique_ptr<ProofCache> cache;
+    if (copt.enabled) cache = std::make_unique<ProofCache>(copt.dir, copt.max_bytes);
+    const comp::CompBuildResult built = comp::verify_and_link_graph(*manifest, cache.get());
+    const comp::CompLinkCertificate& c = built.cert;
+    if (json) {
+        JArr diags;
+        for (const Diagnostic& d : c.diagnostics) {
+            diags.add(JObj().add("code", jstr(d.code)).add("where", jstr(d.where)).add("message", jstr(d.message)).str());
+        }
+        jot_io::println("{}", JObj()
+                                  .add("schema", jstr(c.schema))
+                                  .add("graph", jstr(c.graph_name))
+                                  .add("verdict", jstr(c.verified ? "VERIFIED" : "REJECTED"))
+                                  .add("nodes", std::to_string(c.node_count))
+                                  .add("edges", std::to_string(c.edge_count))
+                                  .add("cached_nodes", std::to_string(c.cached_nodes))
+                                  .add("reverified_nodes", std::to_string(c.reverified_nodes))
+                                  .add("total_fn_spans", std::to_string(c.total_fn_spans))
+                                  .add("aggregate_caps", jstr(cap_mask_text(c.aggregate_caps)))
+                                  .add("aggregate_zero_alloc", c.aggregate_zero_alloc ? "true" : "false")
+                                  .add("aggregate_max_wcet", std::to_string(c.aggregate_max_wcet))
+                                  .add("aggregate_max_stack", std::to_string(c.aggregate_max_stack))
+                                  .add("graph_merkle_root", jstr(to_hex(c.graph_merkle_root)))
+                                  .add("cert_digest", jstr(to_hex(c.cert_digest)))
+                                  .add("elapsed_ms", std::format("{:.2f}", built.total_ms))
+                                  .add("diagnostics", diags.str())
+                                  .str());
+        return c.verified ? 0 : 2;
+    }
+    jot_io::println("jot link {}  ({})", manifest_path, c.schema);
+    jot_io::println("  graph={}  nodes={} (cached={} reverified={})  edges={}  spans={}  elapsed={:.2f} ms",
+                    c.graph_name, c.node_count, c.cached_nodes, c.reverified_nodes, c.edge_count, c.total_fn_spans, built.total_ms);
+    jot_io::println("  caps={}  zero_alloc={}  max_wcet={} cycles  max_stack={} B",
+                    cap_mask_text(c.aggregate_caps), c.aggregate_zero_alloc ? "yes" : "no", c.aggregate_max_wcet, c.aggregate_max_stack);
+    jot_io::println("  graph_merkle_root={}", to_hex(c.graph_merkle_root));
+    jot_io::println("  cert_digest={}", to_hex(c.cert_digest));
+    for (const Diagnostic& d : c.diagnostics) {
+        jot_io::println("  ! {:26} {:18} {}", d.code, d.where, d.message);
+    }
+    jot_io::println("RESULT: {}  ({})", c.verified ? "VERIFIED" : "REJECTED", c.graph_name);
+    return c.verified ? 0 : 2;
+}
+
 std::filesystem::path find_examples() {
     namespace fs = std::filesystem;
     if (fs::exists(fs::path("examples") / "dot_f32.jots")) return "examples";
@@ -2341,6 +2399,7 @@ int main(int argc, char** argv) {
             if ((tail || head) && args[tail ? 3 : 2] == "arm64") return cmd_verify(args[tail ? 1 : 3], json, copt, "arm64");
         }
         if (!bad_opt && args.size() == 2 && args[0] == "fmt") return cmd_fmt(args[1], json);
+        if (!bad_opt && args.size() == 2 && args[0] == "link") return cmd_link(args[1], json, copt);
         if (!bad_opt && !args.empty() && args[0] == "view") return cmd_view(args, json);
         if (!bad_opt && !args.empty() && args[0] == "run") return cmd_run(args, json, copt);
         if (!bad_opt && !args.empty() && args[0] == "build") return cmd_build(args, json, copt);

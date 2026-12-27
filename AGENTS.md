@@ -1,6 +1,6 @@
 # jot — Repository Guide for Coding Agents
 
-`jot` is an AI-native 4-layer synthesis language (`L0 @axiom` → `L1 @topology` → `L2 @wave` → `L3 @silicon`) and zero-LLVM / zero-linker native compiler toolchain targeting **x86-64 AVX2**, **ARM64 NEON**, **NVIDIA PTX**, **Vulkan SPIR-V 1.3**, and **WebAssembly 1.0**, verified by independent zero-trust Minimal TCBs (`JOT-CERT/6`, `JOT-HYBRID/8`, `JOT-S1-CERT/1`, `JOT-ARM64-CERT/2`, `JOT-PTX-CERT/1`, `JOT-SPIRV-CERT/1`, `JOT-WASM-CERT/1`) and a self-hosted Stage 1 compiler (`stage1/jotc.jots`).
+`jot` is an AI-native 4-layer synthesis language (`L0 @axiom` → `L1 @topology` → `L2 @wave` → `L3 @silicon`) and zero-LLVM / zero-linker native compiler toolchain targeting **x86-64 AVX2**, **ARM64 NEON**, **NVIDIA PTX**, **Vulkan SPIR-V 1.3**, and **WebAssembly 1.0**, verified by independent zero-trust Minimal TCBs (`JOT-CERT/6`, `JOT-HYBRID/8`, `JOT-COMP-CERT/1`, `JOT-S1-CERT/1`, `JOT-ARM64-CERT/2`, `JOT-PTX-CERT/1`, `JOT-SPIRV-CERT/1`, `JOT-WASM-CERT/1`) and a self-hosted Stage 1 compiler (`stage1/jotc.jots`).
 
 ## Skill Reference
 
@@ -18,7 +18,7 @@ Read [skills/jot/SKILL.md](skills/jot/SKILL.md) before authoring `.jots` units, 
 | `lib/` | Pure-`.jots` `@import` standard library (20 modules: `math`, `prng`, `strconv`, `bytes`, `sort`, `dynvec`, `json`, `ecs`, `spatial`, `crypto`, `x509`, `tls13`, `deflate`, `png`, `http`, `kv`, `cli`, `gfx2d`, `audio`, `ui`; 9 bundled in SHA-256-verified browser VFS) |
 | `kernels/` | Certified HPC, AI, hard real-time (`proof.wcet_cycles` / `proof.zero_alloc`), GPU PTX/SPIR-V (`gpu_tensorcore_gemm_bf16`, `gpu_pathtracer_4k`), live-morphing (`kernels/morph/`), and microkernel scheduler/IPC/Ring-3 W^X/VirtIO (`os_sched_ipc.jots`, `os_ring3_virtio.jots`) kernels |
 | `examples/` | Standalone zero-libc CLI applications (`pe-exe` / `elf-exe`), TLS 1.3 & X.509 P-256 demos, native verified apps (`app_native_pathtracer`, `app_native_llm`, `app_native_desktop`, `app_gpu_ai_bridge`), bare-metal QEMU Ring-3/VirtIO microkernels (`jot_os_kernel{,_v2,_v3}.jots`), and language units |
-| `tests/` | Modular adversarial verification suite (`tests/jot_adversarial_tests.cpp` + `tests/jot_tests_phase5.cpp`, 72 suites + 3,607 Win / 3,604 Linux `--review` checks; supports `--suite <N>`) |
+| `tests/` | Modular adversarial verification suite (`tests/jot_adversarial_tests.cpp` + `tests/jot_tests_phase5.cpp`, 73 suites + 3,607 Win / 3,604 Linux `--review` checks; supports `--suite <N>`) |
 | `scripts/` | Dual-OS builds (`build.ps1`, `build_linux.sh`), 3-stage bootstrap (`bootstrap_stage1.{ps1,sh}`), zero-C++ genesis pure bootstrap (`bootstrap_pure.{ps1,sh}`), browser OS Wasm build (`build_os_web.{ps1,sh}`) & one-command launcher (`run_os_demo.{ps1,sh}`), hygiene & WSL wrappers (`check_hygiene.ps1`, `safe_wsl.ps1`) |
 | `docs/` | Architecture, protocol specification, roadmap, phase specs, and benchmark report |
 
@@ -29,6 +29,7 @@ Read [skills/jot/SKILL.md](skills/jot/SKILL.md) before authoring `.jots` units, 
 powershell -ExecutionPolicy Bypass -File scripts\build.ps1
 .\bin\jot.exe verify path\to\unit.jots                  # IR + JOT-CERT/6 + JOT-HYBRID/8
 .\bin\jot.exe verify path\to\unit.jots --only helper    # focused single-span check (jot.verify.only/1)
+.\bin\jot.exe link examples\comp_rt_pipeline.jotg [--json]  # JOT-COMP-CERT/1 compositional Merkle DAG proof linker (O(delta) incremental)
 .\bin\jot.exe view path\to\unit.jots --explain [--json]  # why each tier passed: proof provenance, WCET path, inliner trace
 .\bin\jot.exe run app.jots --sandbox .\work --allow stdio,fs_read --record run.jotlog   # sandboxed run + JOT-TRACE/1 capability log
 .\bin\jot.exe run --replay run.jotlog                  # deterministic replay of the recorded run
@@ -36,7 +37,7 @@ powershell -ExecutionPolicy Bypass -File scripts\build.ps1
 .\bin\jot.exe build examples\jot_os_kernel.jots --format elf-kernel -o jot_os.elf --emit-map   # zero-linker QEMU x86-64 verified microkernel
 .\bin\jot.exe morph --bench                              # certified live-morphing benchmark + 5/5 sabotage rejection
 .\bin\jot.exe morph --demo --port 0                     # interactive zero-CDN live-morphing browser dashboard
-.\bin\jot_tests.exe                                     # 72 adversarial suites (--suite <N> for one, --review for full sweep)
+.\bin\jot_tests.exe                                     # 73 adversarial suites (--suite <N> for one, --review for full sweep)
 powershell -ExecutionPolicy Bypass -File scripts\bootstrap_stage1.ps1
 powershell -ExecutionPolicy Bypass -File scripts\bootstrap_pure.ps1   # minimal C++ genesis -> delete C++ -> 15 pure-.jots programs + 11-suite jot test
 ```

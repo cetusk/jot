@@ -6,6 +6,24 @@ All notable changes to **jot** are documented in this file. Each release summary
 
 ---
 
+## [v0.1.5] - 2026-12-28 — Compositional Merkle Proof Linking (`JOT-COMP-CERT/1`) & $O(\Delta)$ Incremental Verification
+
+`v0.1.5` breaks the monolithic single-unit verification and 2,048-span scale ceiling without weakening any Minimal TCB. Instead of re-verifying an entire multi-unit program on every edit, `jot` now separates each unit's pure `L0 @axiom` contract summary from its replaceable `L1..L3` implementation, verifies units in parallel behind HMAC-authenticated Merkle proof certificates, and links arbitrary DAGs of certified units in microseconds.
+
+### Highlights
+
+- **Compositional Merkle Proof Linker (`JOT-COMP-CERT/1`)** (`src/jot_compositional.hpp`):
+  Added `compute_axiom_digest(ir)` (canonical SHA-256 of `@axiom` + `@cap.grant`, strictly invariant under `L1 @topology` / `L2 @wave` / `L3 @silicon` rewrites), parallel multi-core node verification (`verify_and_link_graph`), and an independent compositional graph TCB (`link_verified_graph`). The linker verifies every node's `JOT-CERT/6` + `JOT-HYBRID/8` cryptographic binding, pinned edge contract digests (`comp.axiom_mismatch`), DAG acyclicity (`comp.cycle_detected`), transitive capability attenuation (`comp.cap_escalation`), transitive `proof.zero_alloc()` propagation (`comp.zero_alloc_violation`), compositional worst-case WCET sum (`comp.wcet_exceeded`), and max call-path stack depth (`comp.stack_exceeded`).
+- **$O(\Delta)$ Incremental Proof Scaling**:
+  When an AI agent rewrites `L1..L3` optimizations inside one unit of a multi-unit graph while preserving its `L0 @axiom` contract, only the modified unit is re-compiled and re-verified (`reverified_nodes == 1`); all unchanged units hit their HMAC-authenticated Merkle proof certificates (`cached_nodes == N - 1`, 0 ms SMT re-run) and the graph linker re-certifies the updated `graph_merkle_root` in microseconds.
+- **Zero-Trust Multi-Unit Native Runtime (`CompositionalRuntime`)**:
+  Loads every certified unit in a `JOT-COMP-CERT/1` graph into W^X RX memory only after validating certificate integrity and SHA-256 code binding, enabling native execution across arbitrarily many independently verified x86-64 AVX2 units.
+- **`jot link` CLI & Real-Time Compositional Manifest** (`src/jot_main.cpp`, `examples/comp_rt_pipeline.jotg`):
+  Added `jot link <manifest.jotg> [--json] [--cache-dir <dir>] [--no-cache]` and a real-time 3-kernel DAG manifest linking `rt_pid_control_f32`, `rt_rigid_step_f32`, and `rt_audio_biquad_f32` under strict compositional WCET, stack, and zero-alloc budgets.
+- **Verification**: Added adversarial **Suite 73** (`9/9 PASS` on Windows MSVC `/W4 /WX` and Linux GCC `-Wall -Wextra -Werror`), proving 12-unit parallel verification, 1/12 $O(\Delta)$ incremental re-verification, native 12-stage W^X pipeline execution, and 6/6 adversarial rejections (contract drift, cycle, capability escalation, zero-alloc violation, WCET overflow, and 1-byte code tampering).
+
+---
+
 ## [v0.1.4] - 2026-12-28 — Zero-Trust GPU Rendering & High-Perf AI (CPU-Verified Edition)
 
 `v0.1.4` completes the zero-trust GPU and AI compute stack in `jot`, adding direct pure-`.jots` Tensor Core lowering, a zero-LLVM Vulkan SPIR-V 1.3 compute backend with its own independent Minimal TCB, a capability-gated host-to-GPU dispatch bridge, and compile-time reverse-mode automatic differentiation. Every GPU and AI feature in this release is deterministically verified on CPU without requiring physical GPU hardware during CI.

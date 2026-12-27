@@ -1,0 +1,7 @@
+@graph rt_sensor_control_pipeline
+@node pid ../kernels/rt_pid_control_f32.jots
+@node physics ../kernels/rt_rigid_step_f32.jots
+@node audio ../kernels/rt_audio_biquad_f32.jots
+@edge physics -> pid calls 2
+@edge audio -> pid calls 1
+@budget wcet=3000000 stack=4096 zero_alloc=1 allow_caps=none

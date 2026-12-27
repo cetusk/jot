@@ -2,6 +2,7 @@
 #include "jot_test_api.hpp"
 #include "jot_aot_emit.hpp"
 #include "jot_autodiff.hpp"
+#include "jot_compositional.hpp"
 #include "jot_cuda_runtime.hpp"
 #include "jot_hybrid_verify.hpp"
 #include "jot_ir.hpp"
@@ -1633,6 +1634,224 @@ void test_phase_6_7_v014() {
     std::printf("[6.7/v0.1.4] %d passed, 0 failed (PTX Tensor Core BF16 MMA + SPIR-V 1.3 TCB + @cap.grant(gpu) + Verified Reverse Autodiff)\n", passed);
 }
 
+// =====================================================================================
+// Suite 73 (v0.1.5): Compositional Merkle Proof Linking (JOT-COMP-CERT/1),
+//                    O(delta) Incremental Proof Verification & Multi-Unit W^X Execution
+// =====================================================================================
+void test_phase_7_1_v015() {
+    const fs::path root = fs::current_path();
+    const fs::path cache_dir = fs::temp_directory_path() / "jot_v015_comp_cache_test";
+    std::error_code ec;
+    fs::remove_all(cache_dir, ec);
+    struct Cleanup {
+        fs::path d;
+        ~Cleanup() { std::error_code e; fs::remove_all(d, e); }
+    } cleanup{cache_dir};
+
+    int passed = 0;
+
+    // 1. Real-Time Compositional Manifest (examples/comp_rt_pipeline.jotg): cold vs warm cache + WCET propagation
+    {
+        std::ifstream mf(root / "examples/comp_rt_pipeline.jotg", std::ios::binary);
+        check(mf.is_open(), "open examples/comp_rt_pipeline.jotg");
+        const std::string mtext((std::istreambuf_iterator<char>(mf)), std::istreambuf_iterator<char>());
+        auto manifest = comp::parse_graph_manifest(mtext, root / "examples");
+        check(manifest.has_value(), "parse_graph_manifest(comp_rt_pipeline.jotg): " + (manifest ? std::string{} : manifest.error()));
+
+        ProofCache cache(cache_dir);
+        const comp::CompBuildResult cold = comp::verify_and_link_graph(*manifest, &cache);
+        check(comp::comp_cert_intact(cold.cert), "comp_rt_pipeline cold JOT-COMP-CERT/1 verified & intact");
+        check(cold.cert.node_count == 3 && cold.cert.reverified_nodes == 3 && cold.cert.cached_nodes == 0,
+              "comp_rt_pipeline cold verified all 3 RT kernels");
+        check(cold.cert.aggregate_zero_alloc && cold.cert.aggregate_caps == 0 && cold.cert.aggregate_max_wcet <= 3000000,
+              "comp_rt_pipeline compositional zero_alloc + pure caps + WCET budget");
+
+        // Verify exact compositional WCET formula: physics.trans_wcet == physics.self_wcet + 2 * pid.self_wcet
+        uint64_t pid_self = 0, phys_self = 0, phys_trans = 0;
+        for (const auto& s : cold.cert.summaries) {
+            if (s.id == "pid") pid_self = s.self_wcet;
+            if (s.id == "physics") { phys_self = s.self_wcet; phys_trans = s.trans_wcet; }
+        }
+        check(pid_self > 0 && phys_trans == phys_self + 2 * pid_self, "exact compositional WCET DAG sum");
+        ++passed;
+
+        const comp::CompBuildResult warm = comp::verify_and_link_graph(*manifest, &cache);
+        check(comp::comp_cert_intact(warm.cert), "comp_rt_pipeline warm JOT-COMP-CERT/1 intact");
+        check(warm.cert.cached_nodes == 3 && warm.cert.reverified_nodes == 0, "comp_rt_pipeline warm 3/3 Merkle cache hits");
+        check(warm.cert.graph_merkle_root == cold.cert.graph_merkle_root, "cold and warm graph_merkle_root bit-identical");
+        ++passed;
+
+        // Adversarial WCET budget exceeded
+        comp::GraphManifest tight = *manifest;
+        tight.budget.max_wcet_cycles = 10;
+        const comp::CompLinkCertificate rej = comp::link_verified_graph(tight, cold.bundles);
+        check(!rej.verified && !rej.diagnostics.empty() && rej.diagnostics[0].code == "comp.wcet_exceeded",
+              "JOT-COMP-CERT/1 rejects compositional WCET budget overflow");
+        ++passed;
+    }
+
+    // 2. O(delta) Incremental Proof Scaling (12-unit DAG + L2 rewrite of node u5 -> 1 reverified, 11 cached + native execution)
+    {
+        auto make_stage_src = [](int k, bool alt_l2, bool weaken_axiom = false) -> std::string {
+            const int max_n = weaken_axiom ? 32768 : 65536;
+            const std::string body_op = alt_l2
+                ? std::format(
+                      "    %c_a:f32 = const.f32({}.5)\n"
+                      "    %c_b:f32 = const.f32(0.5)\n"
+                      "    %t0:f32 = fadd(%x, %c_a)\n"
+                      "    %y:f32 = fadd(%t0, %c_b)\n",
+                      k)
+                : std::format(
+                      "    %c_k:f32 = const.f32({}.0)\n"
+                      "    %y:f32 = fadd(%x, %c_k)\n",
+                      k + 1);
+            return std::format(
+                "@module comp_s{0}_mod\n"
+                "@unit comp_s{0}\n"
+                "@cap.grant(none)\n"
+                "@axiom spec(N:u64, X:region<f32,N>, Y:region_mut<f32,N>) -> u64 {{\n"
+                "  fp.mode(strict_ieee, ftz_daz=off)\n"
+                "  axiom.grounding(dim: X -> Y, oracle: spec(0,X,Y) == 0)\n"
+                "  req region.disjoint(X, Y)\n"
+                "  req proof.align(X, 32)\n"
+                "  req proof.align(Y, 32)\n"
+                "  req proof.size(N <= {1})\n"
+                "  req proof.zero_alloc()\n"
+                "  ensures writes(Y)\n"
+                "}}\n"
+                "@topology topo(N, X, Y) {{\n"
+                "  tier.residency(X, l2_stream)\n"
+                "  tier.residency(Y, l2_stream)\n"
+                "  layout.synthesize(X, contiguous<align=32>)\n"
+                "  layout.synthesize(Y, contiguous<align=32>)\n"
+                "  core.pin(pcore, efficiency_class > 0)\n"
+                "}}\n"
+                "@wave pipe<W=1>(N, X, Y) verifies_algebraic(spec) {{\n"
+                "  %ret:u64 = const.u64(0)\n"
+                "  wave.for %i = 0 to N step 1 unroll(1) {{\n"
+                "    proof.terminates(steps = N)\n"
+                "    proof.affine_bounds(%i < N)\n"
+                "    %x:f32 = load.scalar<f32>(X, %i)\n"
+                "{2}"
+                "    store.scalar(Y, %i, %y)\n"
+                "  }}\n"
+                "  wave.return(%ret)\n"
+                "}}\n"
+                "@silicon[x86_64.avx2_golden_cove] lowers(pipe<W=1>) verifies_hybrid(spec) {{\n"
+                "  abi.reg_graph in(ctx=>r9) out(result=>rax) clobber(rax, rcx, rdx, r8, r9, r10, r11, ymm0..ymm5) save(rbx, rsi, rdi, r12, r13, r14, r15, ymm6..ymm15) preserve(win64_nonvolatile)\n"
+                "  abi.spill_frame(auto, max_scratch=512)\n"
+                "  code.dsb_align(64)\n"
+                "  uop.lower(wave_ssa)\n"
+                "  proof.hazard_free(no_syscall, no_rowhammer, no_evex, no_indirect_branch, vzeroupper_before_ret, wx_cfi)\n"
+                "}}\n",
+                k, max_n, body_op);
+        };
+
+        comp::GraphManifest gm;
+        gm.name = "comp_12stage_ai_pipeline";
+        gm.budget.allowed_caps = kCapNone;
+        gm.budget.require_zero_alloc = true;
+        gm.budget.max_stack_bytes = 65536;
+        for (int k = 0; k < 12; ++k) {
+            gm.nodes.push_back(comp::NodeSpec{std::format("u{}", k), {}, make_stage_src(k, false)});
+        }
+        // Pin u5's exact L0 @axiom digest on edge u6 -> u5
+        auto u5_ir = parse_jots(gm.nodes[5].source);
+        check(u5_ir.has_value(), "parse u5");
+        const Digest u5_axiom = comp::compute_axiom_digest(*u5_ir);
+        for (int k = 1; k < 12; ++k) {
+            comp::EdgeSpec e{std::format("u{}", k), std::format("u{}", k - 1), 1, std::nullopt};
+            if (k == 6) e.expect_axiom = u5_axiom;
+            gm.edges.push_back(e);
+        }
+
+        ProofCache cache(cache_dir);
+        const comp::CompBuildResult pass1 = comp::verify_and_link_graph(gm, &cache);
+        check(comp::comp_cert_intact(pass1.cert), "12-unit DAG pass1 JOT-COMP-CERT/1 verified");
+        check(pass1.cert.node_count == 12 && pass1.cert.reverified_nodes == 12 && pass1.cert.cached_nodes == 0,
+              "12-unit DAG pass1 verified all 12 nodes in parallel");
+        ++passed;
+
+        // O(delta) incremental rewrite: optimize u5's L2 @wave ONLY (L0 @axiom digest unchanged!)
+        comp::GraphManifest gm_delta = gm;
+        gm_delta.nodes[5].source = make_stage_src(5, true, false);
+        const comp::CompBuildResult pass2 = comp::verify_and_link_graph(gm_delta, &cache);
+        check(comp::comp_cert_intact(pass2.cert), "12-unit DAG O(delta) pass2 JOT-COMP-CERT/1 verified");
+        check(pass2.cert.reverified_nodes == 1 && pass2.cert.cached_nodes == 11,
+              std::format("O(delta) expected 1 reverified + 11 cached, got {} + {}", pass2.cert.reverified_nodes, pass2.cert.cached_nodes));
+        check(pass2.bundles[5].axiom_digest == u5_axiom, "L2 rewrite preserved L0 axiom_digest");
+        check(pass2.bundles[5].ir_root != pass1.bundles[5].ir_root && pass2.cert.graph_merkle_root != pass1.cert.graph_merkle_root,
+              "L2 rewrite updated node ir_root and graph_merkle_root");
+        ++passed;
+
+        // End-to-end native execution of all 12 independently verified units in W^X RX memory!
+        auto rt = comp::CompositionalRuntime::load(pass2);
+        check(rt.has_value() && rt->size() == 12, "CompositionalRuntime::load(12 units)");
+        alignas(32) std::array<float, 16> buf_a{}, buf_b{};
+        for (size_t i = 0; i < 16; ++i) buf_a[i] = float(i);
+        for (int k = 0; k < 12; ++k) {
+            auto& src_v = (k % 2 == 0) ? buf_a : buf_b;
+            auto& dst_v = (k % 2 == 0) ? buf_b : buf_a;
+            const GenericArg args[] = {
+                GenericArg::u64(16),
+                GenericArg::region(src_v.data(), 16, 32),
+                GenericArg::region_mut(dst_v.data(), 16, 32),
+            };
+            auto r = rt->call_pure(std::format("u{}", k), args);
+            check(r.has_value() && r->gpr_bits == 0, std::format("CompositionalRuntime::call_pure(u{})", k));
+        }
+        // Sum of (k+1) for k=0..11 is 1+2+...+12 = 78.0f
+        for (size_t i = 0; i < 16; ++i) {
+            check(std::fabs(buf_a[i] - (float(i) + 78.0f)) < 1e-4f,
+                  std::format("12-unit pipeline output[{}]={} != {}", i, buf_a[i], float(i) + 78.0f));
+        }
+        ++passed;
+
+        // Adversarial 1: Contract drift (u5 weakens L0 @axiom -> expect_axiom rejects!)
+        comp::GraphManifest gm_drift = gm;
+        gm_drift.nodes[5].source = make_stage_src(5, false, true);
+        const comp::CompBuildResult drift_res = comp::verify_and_link_graph(gm_drift, &cache);
+        check(!drift_res.cert.verified && !drift_res.cert.diagnostics.empty() &&
+                  drift_res.cert.diagnostics[0].code == "comp.axiom_mismatch",
+              "JOT-COMP-CERT/1 rejects L0 @axiom contract drift");
+        ++passed;
+
+        // Adversarial 2: Cyclic dependency (u0 -> u11)
+        comp::GraphManifest gm_cyc = gm;
+        gm_cyc.edges.push_back(comp::EdgeSpec{"u0", "u11", 1, std::nullopt});
+        const comp::CompLinkCertificate cyc_cert = comp::link_verified_graph(gm_cyc, pass1.bundles);
+        check(!cyc_cert.verified && !cyc_cert.diagnostics.empty() && cyc_cert.diagnostics[0].code == "comp.cycle_detected",
+              "JOT-COMP-CERT/1 rejects cyclic unit dependencies");
+        ++passed;
+
+        // Adversarial 3: Capability escalation + zero_alloc violation + code tampering
+        auto tampered = pass2;
+        tampered.bundles[0].code[0] ^= 0xFFu;
+        const comp::CompLinkCertificate tamp_cert = comp::link_verified_graph(gm_delta, tampered.bundles);
+        check(!tamp_cert.verified && !tamp_cert.diagnostics.empty() && tamp_cert.diagnostics[0].code == "comp.code_binding_mismatch",
+              "JOT-COMP-CERT/1 rejects 1-byte machine-code tampering");
+        check(!comp::CompositionalRuntime::load(tampered).has_value(),
+              "CompositionalRuntime refuses to load tampered machine code");
+
+        comp::GraphManifest gm_cap = gm;
+        gm_cap.budget.allowed_caps = kCapNone;
+        auto esc_bundles = pass1.bundles;
+        esc_bundles[0].used_caps = kCapNet;
+        esc_bundles[0].zero_alloc = false;
+        const comp::CompLinkCertificate esc_cert = comp::link_verified_graph(gm_cap, esc_bundles);
+        bool saw_cap = false, saw_za = false;
+        for (const auto& d : esc_cert.diagnostics) {
+            if (d.code == "comp.cap_escalation") saw_cap = true;
+            if (d.code == "comp.zero_alloc_violation") saw_za = true;
+        }
+        check(!esc_cert.verified && saw_cap && saw_za, "JOT-COMP-CERT/1 rejects capability escalation and zero_alloc violation");
+        ++passed;
+    }
+
+    std::printf("[7.1/v0.1.5] %d passed, 0 failed (JOT-COMP-CERT/1 Compositional Merkle Linking + O(delta) 1/12 Incremental Proof + 6/6 Adversarial Rejections)\n",
+                passed);
+}
+
 }  // namespace
 
 void run_phase5_suites(const fs::path& /*bootstrap_dir*/, const SuiteFn& suite) {
@@ -1662,6 +1881,9 @@ void run_phase5_suites(const fs::path& /*bootstrap_dir*/, const SuiteFn& suite) 
     });
     suite(72, "v0.1.4 Zero-Trust GPU Rendering & AI: PTX Tensor Core, SPIR-V 1.3 TCB, @cap.grant(gpu) & Reverse Autodiff", [] {
         test_phase_6_7_v014();
+    });
+    suite(73, "v0.1.5 Compositional Merkle Proof Linking (JOT-COMP-CERT/1) & O(delta) Incremental Multi-Unit Verification", [] {
+        test_phase_7_1_v015();
     });
 }
 

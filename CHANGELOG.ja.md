@@ -6,6 +6,24 @@
 
 ---
 
+## [v0.1.5] - 2026-12-28 — 構成的 Merkle 証明リンク (`JOT-COMP-CERT/1`) & $O(\Delta)$ 差分検証
+
+`v0.1.5` では、いかなる Minimal TCB も緩めることなく、モノリシックな単一ユニット検証および 2,048 関数スパン上限というスケールの壁を突破しました。プログラム全体を毎回再検証する代わりに、各ユニットの純粋な `L0 @axiom` 契約要約と使い捨て可能な `L1..L3` 実装を分離し、HMAC 認証済み Merkle 証明キャッシュの上で複数ユニットを並列検証・マイクロ秒オーダーで構成リンクします。
+
+### 主な変更点
+
+- **構成的 Merkle 証明リンカ (`JOT-COMP-CERT/1`)**（`src/jot_compositional.hpp`）:
+  `L1 @topology`・`L2 @wave`・`L3 @silicon` の書き換えに対して不変な `L0` 契約ダイジェスト `compute_axiom_digest(ir)`、マルチコア並列ノード検証 `verify_and_link_graph`、および独立した構成グラフ TCB `link_verified_graph` を実装しました。全ノードの `JOT-CERT/6` + `JOT-HYBRID/8` 暗号バインディング、エッジ契約固定照合（`comp.axiom_mismatch`）、DAG 非巡回性（`comp.cycle_detected`）、推移的ケイパビリティ減衰（`comp.cap_escalation`）、`proof.zero_alloc()` 推移伝播（`comp.zero_alloc_violation`）、構成的 WCET 合計上限（`comp.wcet_exceeded`）、最大スタック深さ上限（`comp.stack_exceeded`）を厳格に証明します。
+- **$O(\Delta)$ インクリメンタル証明スケーリング**:
+  AI エージェントがマルチユニット構成の 1 ユニットの `L1..L3` 最適化だけを書き換えた場合、`L0 @axiom` 契約が保たれていれば変更ユニット 1 件のみが再コンパイル・再検証され（`reverified_nodes == 1`）、残り $N - 1$ ユニットは HMAC 認証済み Merkle 証明キャッシュにヒット（SMT 再実行 0 ms）し、グラフ全体の `graph_merkle_root` を即座に再認証します。
+- **ゼロトラスト・マルチユニットネイティブ実行基盤 (`CompositionalRuntime`)**:
+  `JOT-COMP-CERT/1` 証明書の完全性と全ノードの SHA-256 コードバインディングを再検証した上で全ユニットを W^X RX メモリへロードし、独立検証済み x86-64 AVX2 ユニット群を連結実行します。
+- **`jot link` CLI & ハードリアルタイム構成マニフェスト**（`src/jot_main.cpp`, `examples/comp_rt_pipeline.jotg`）:
+  `jot link <manifest.jotg> [--json] [--cache-dir <dir>] [--no-cache]` を追加し、`rt_pid_control_f32`・`rt_rigid_step_f32`・`rt_audio_biquad_f32` の 3 カーネルを厳格な WCET / スタック / zero-alloc 予算の下で構成リンクする実例を整備しました。
+- **検証**: 敵対的テスト **Suite 73**（`9/9 PASS`、Windows MSVC `/W4 /WX` & Linux GCC `-Wall -Wextra -Werror` 警告 0）を追加し、12 ユニット並列検証・1/12 の $O(\Delta)$ 差分再検証・12 段ネイティブ W^X パイプライン実行・6 種の敵対的攻撃（契約ドリフト、循環依存、権限昇格、zero-alloc 違反、WCET 超過、1 バイト機械語改ざん）の完全拒否を実証しました。
+
+---
+
 ## [v0.1.4] - 2026-12-28 — ゼロトラスト GPU レンダリング & 高性能 AI（CPU 完全検証版）
 
 `v0.1.4` では、純粋 `.jots` からの Tensor Core 命令直接ローワリング、LLVM 非依存の Vulkan SPIR-V 1.3 コンピュートバックエンドと独立 Minimal TCB、ケイパビリティ制御下のホスト–GPU ブリッジ、そしてコンパイル時リバースモード自動微分を統合しました。すべての GPU・AI 機能は物理 GPU に依存せず、CI 上でも CPU 上の Minimal TCB と決定論的エミュレータによって再現可能に検証されます。
