@@ -80,7 +80,8 @@ try {
     Invoke-Build @((Join-Path $Root 'src\jot_main.cpp'), (Join-Path $Root 'src\jot_bench.cpp')) (Join-Path $Bin 'jot.exe')
     $Tests = Join-Path $Root 'tests\jot_adversarial_tests.cpp'
     if (Test-Path $Tests) {
-        Invoke-Build @($Tests) (Join-Path $Bin 'jot_tests.exe')
+        $TestSources = @($Tests) + @(Get-ChildItem (Join-Path $Root 'tests') -File -Filter 'jot_tests_*.cpp' | Sort-Object Name | ForEach-Object { $_.FullName })
+        Invoke-Build $TestSources (Join-Path $Bin 'jot_tests.exe')
     } else {
         Write-Host '[build] tests\jot_adversarial_tests.cpp not present: skipping bin\jot_tests.exe'
     }

@@ -24,7 +24,16 @@ $FixedPe  = '701a62002ce61f52f789ed64af45790a88d89603f3b0d5caa02d83958c120949'
 $FixedElf = '71589d1c147d36e98f4b2564ba6c47ddb96f3c039847b2ab279aa27c9a8e3fea'
 if ($OutDir) { $OutDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutDir) }
 
-function Get-Sha([string]$Path) { (Get-FileHash -Algorithm SHA256 -LiteralPath $Path).Hash.ToLowerInvariant() }
+function Get-Sha([string]$Path) {
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $fs = [System.IO.File]::OpenRead($Path)
+        try { [System.BitConverter]::ToString($sha.ComputeHash($fs)).Replace('-', '').ToLowerInvariant() }
+        finally { $fs.Dispose() }
+    } finally {
+        $sha.Dispose()
+    }
+}
 
 # Runs a program with exact arguments (none contains a quote) in the repository, with an empty stdin: exit code and stdout.
 function Invoke-Exe([string]$Exe, [string[]]$Arguments) {

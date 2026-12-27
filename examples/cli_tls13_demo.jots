@@ -1,0 +1,200 @@
+@import "lib/tls13.jots"
+@module cli_tls13_demo_mod
+@unit cli_tls13_demo
+@cap.grant(stdio, args)
+@const bytes RFC7748_ALICE_PRIV = hex(77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a)
+@const bytes RFC7748_ALICE_PUB = hex(8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a)
+@const bytes RFC7748_BOB_PRIV = hex(5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb)
+@const bytes RFC7748_BOB_PUB = hex(de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f)
+@const bytes RFC7748_SHARED = hex(4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742)
+@const bytes RFC7748_BASE9 = hex(0900000000000000000000000000000000000000000000000000000000000000)
+@const bytes TLS_MSG = utf8("GET /verified HTTP/1.1\r\nHost: jot.local\r\n\r\n")
+@const bytes TLS_OK = utf8("TLS13 PASS x25519=rfc7748_kat record_aead=ok tamper=rejected\n")
+@const bytes TLS_FAST = utf8("TLS13 PASS record_aead=ok tamper=rejected\n")
+@const bytes TLS_FAIL = utf8("TLS13 FAIL\n")
+@fn copy_const32(Dst:region_mut<u8,32>, which:u64) -> void {
+  proof.stack_bound(256)
+  %z0:u64 = const.u64(0)
+  wave.while iter(%i = %z0) -> (%iE) {
+    proof.terminates(max_steps = 32)
+    %go:bool = cmp.lt(%i, 32)
+    wave.cond(%go)
+    proof.bounds(%i < 32)
+    %b0:u8 = const.load<u8>(RFC7748_ALICE_PRIV, %i)
+    %b1:u8 = const.load<u8>(RFC7748_ALICE_PUB, %i)
+    %b2:u8 = const.load<u8>(RFC7748_BOB_PRIV, %i)
+    %b3:u8 = const.load<u8>(RFC7748_BOB_PUB, %i)
+    %b4:u8 = const.load<u8>(RFC7748_SHARED, %i)
+    %b5:u8 = const.load<u8>(RFC7748_BASE9, %i)
+    %w1:bool = cmp.eq(which, 1)
+    %w2:bool = cmp.eq(which, 2)
+    %w3:bool = cmp.eq(which, 3)
+    %w4:bool = cmp.eq(which, 4)
+    %w5:bool = cmp.eq(which, 5)
+    %s1:u8 = select.scalar(%w1, %b1, %b0)
+    %s2:u8 = select.scalar(%w2, %b2, %s1)
+    %s3:u8 = select.scalar(%w3, %b3, %s2)
+    %s4:u8 = select.scalar(%w4, %b4, %s3)
+    %s5:u8 = select.scalar(%w5, %b5, %s4)
+    store.scalar(Dst, %i, %s5)
+    %i1:u64 = iadd(%i, 1)
+    wave.yield(%i1)
+  }
+  wave.return_void
+}
+@fn test_x25519_kat(SharedOut:region_mut<u8,32>) -> u64 {
+  proof.stack_bound(4096)
+  %K:local_mut<u8,32> = local.buf<u8,32>()
+  %U:local_mut<u8,32> = local.buf<u8,32>()
+  %Out:local_mut<u8,32> = local.buf<u8,32>()
+  %Exp:local_mut<u8,32> = local.buf<u8,32>()
+  call.direct(copy_const32, %K, 0)
+  call.direct(copy_const32, %U, 5)
+  call.direct(copy_const32, %Exp, 1)
+  call.direct(tls13_x25519, %Out, %K, %U)
+  %ok1:u64 = call.direct(crypto_ct_eq, %Out, 32, %Exp, 32, 32)
+  call.direct(copy_const32, %K, 2)
+  call.direct(copy_const32, %Exp, 3)
+  call.direct(tls13_x25519, %Out, %K, %U)
+  %ok2:u64 = call.direct(crypto_ct_eq, %Out, 32, %Exp, 32, 32)
+  call.direct(copy_const32, %K, 0)
+  call.direct(copy_const32, %U, 3)
+  call.direct(copy_const32, %Exp, 4)
+  call.direct(tls13_x25519, SharedOut, %K, %U)
+  %ok3:u64 = call.direct(crypto_ct_eq, SharedOut, 32, %Exp, 32, 32)
+  call.direct(copy_const32, %K, 2)
+  call.direct(copy_const32, %U, 1)
+  call.direct(tls13_x25519, %Out, %K, %U)
+  %ok4:u64 = call.direct(crypto_ct_eq, %Out, 32, %Exp, 32, 32)
+  %a0:u64 = bit.and(%ok1, %ok2)
+  %a1:u64 = bit.and(%ok3, %ok4)
+  %all:u64 = bit.and(%a0, %a1)
+  wave.return(%all)
+}
+@fn test_record_roundtrip(Key32:region<u8,32>, Iv12:region<u8,12>) -> u64 {
+  proof.stack_bound(4096)
+  %Plain:local_mut<u8,64> = local.buf<u8,64>()
+  %Dec:local_mut<u8,64> = local.buf<u8,64>()
+  %Rec:local_mut<u8,128> = local.buf<u8,128>()
+  %OutTy:local_mut<u8,1> = local.buf<u8,1>()
+  %z0:u64 = const.u64(0)
+  wave.while iter(%i = %z0) -> (%iE) {
+    proof.terminates(max_steps = 43)
+    %go:bool = cmp.lt(%i, 43)
+    wave.cond(%go)
+    proof.bounds(%i < 43)
+    proof.bounds(%i < 64)
+    %mb:u8 = const.load<u8>(TLS_MSG, %i)
+    store.scalar(%Plain, %i, %mb)
+    %i1:u64 = iadd(%i, 1)
+    wave.yield(%i1)
+  }
+  %rlen:u64 = call.direct(tls13_record_seal, Key32, Iv12, 0, 23, %Plain, 64, 43, %Rec, 128)
+  %dlen:u64 = call.direct(tls13_record_open, Key32, Iv12, 0, %Rec, 128, %rlen, %Dec, 64, %OutTy)
+  %eq_plain:u64 = call.direct(crypto_ct_eq, %Plain, 64, %Dec, 64, 43)
+  %tyb:u8 = load.scalar<u8>(%OutTy, 0)
+  %tyu:u64 = cast.zext<u64>(%tyb)
+  %c_len:bool = cmp.eq(%dlen, 43)
+  %c_ty:bool = cmp.eq(%tyu, 23)
+  %c_pl:bool = cmp.eq(%eq_plain, 1)
+  %rb:u8 = load.scalar<u8>(%Rec, 12)
+  %rbu:u64 = cast.zext<u64>(%rb)
+  %rbt:u64 = bit.xor(%rbu, 1)
+  %rbt8:u8 = cast.trunc<u8>(%rbt)
+  store.scalar(%Rec, 12, %rbt8)
+  %tamp:u64 = call.direct(tls13_record_open, Key32, Iv12, 0, %Rec, 128, %rlen, %Dec, 64, %OutTy)
+  %u64_max:u64 = const.u64(18446744073709551615)
+  %c_tamp:bool = cmp.eq(%tamp, %u64_max)
+  %p0:bool = bit.and(%c_len, %c_ty)
+  %p1:bool = bit.and(%c_pl, %c_tamp)
+  %ok:bool = bit.and(%p0, %p1)
+  %res:u64 = select.scalar(%ok, 1, 0)
+  wave.return(%res)
+}
+@fn test_key_schedule(Shared32:region<u8,32>, KeyOut:region_mut<u8,32>, IvOut:region_mut<u8,12>) -> void {
+  proof.stack_bound(6144)
+  %Thash:local_mut<u8,32> = local.buf<u8,32>()
+  %Chs:local_mut<u8,32> = local.buf<u8,32>()
+  %Shs:local_mut<u8,32> = local.buf<u8,32>()
+  %Hss:local_mut<u8,32> = local.buf<u8,32>()
+  call.direct(crypto_sha256, Shared32, 32, 32, %Thash)
+  call.direct(tls13_handshake_secrets, Shared32, %Thash, %Chs, %Shs, %Hss)
+  call.direct(tls13_traffic_keys, %Chs, KeyOut, IvOut)
+  wave.return_void
+}
+@fn run_tls13_selftest(Work:region_mut<u8,64>) -> u64 {
+  proof.stack_bound(8192)
+  %Shared:local_mut<u8,32> = local.buf<u8,32>()
+  %Key:local_mut<u8,32> = local.buf<u8,32>()
+  %Iv:local_mut<u8,12> = local.buf<u8,12>()
+  %Arg:local_mut<u8,8> = local.buf<u8,8>()
+  %z0:u8 = const.u8(0)
+  store.scalar(%Arg, 0, %z0)
+  %alen:u64 = cap.args_copy(0, %Arg, 8)
+  %a0:u8 = load.scalar<u8>(%Arg, 0)
+  %a0u:u64 = cast.zext<u64>(%a0)
+  %has_arg:bool = cmp.gt(%alen, 0)
+  %is_dash:bool = cmp.eq(%a0u, 45)
+  %run_dh:bool = bit.and(%has_arg, %is_dash)
+  wave.if (%run_dh) -> (%ok_dh:u64) {
+    %dh:u64 = call.direct(test_x25519_kat, %Shared)
+    wave.yield(%dh)
+  }
+  wave.else {
+    call.direct(copy_const32, %Shared, 4)
+    %one_dh:u64 = const.u64(1)
+    wave.yield(%one_dh)
+  }
+  call.direct(test_key_schedule, %Shared, %Key, %Iv)
+  %ok_rec:u64 = call.direct(test_record_roundtrip, %Key, %Iv)
+  %both:u64 = bit.and(%ok_dh, %ok_rec)
+  %all_ok:bool = cmp.eq(%both, 1)
+  wave.if (%all_ok) -> (%rc:u64) {
+    wave.if (%run_dh) {
+      %w1:u64 = cap.stdio_write(TLS_OK, 61)
+    }
+    wave.else {
+      %w1b:u64 = cap.stdio_write(TLS_FAST, 42)
+    }
+    %z_ok:u64 = const.u64(0)
+    wave.yield(%z_ok)
+  }
+  wave.else {
+    %w2:u64 = cap.stdio_write(TLS_FAIL, 11)
+    %z_err:u64 = const.u64(1)
+    wave.yield(%z_err)
+  }
+  %z8:u8 = const.u8(0)
+  store.scalar(Work, 0, %z8)
+  wave.return(%rc)
+}
+@axiom spec(Work:region_mut<u8,64>) -> u64 {
+  fp.mode(strict_ieee, ftz_daz=off)
+  axiom.grounding(dim: Work -> status, map: cli_tls13_demo(), oracle: spec(Work) == 0)
+  req proof.align(Work, 64)
+  req proof.borrow(Work, exclusive)
+  ensures writes(Work)
+}
+@topology topo(Work) {
+  tier.residency(Work, l1_hot)
+  layout.synthesize(Work, contiguous<align=64>)
+  core.pin(pcore, efficiency_class > 0)
+}
+@wave pipe<W=1>(Work) verifies_algebraic(spec) {
+  %z8:u8 = const.u8(0)
+  wave.for %i = 0 to 1 step 1 unroll(1) {
+    proof.terminates(steps = 1)
+    proof.affine_bounds(%i < 1)
+    store.scalar(Work, %i, %z8)
+  }
+  %rc:u64 = call.direct(run_tls13_selftest, Work)
+  wave.return(%rc)
+}
+@silicon[x86_64.avx2_golden_cove] lowers(pipe<W=1>) verifies_hybrid(spec) {
+  abi.reg_graph in(Work=>rcx, ctx=>r9) out(result=>rax) clobber(rax, rcx, rdx, r8, r9, r10, r11, ymm0..ymm5) save(rbx, rsi, rdi, r12, r13, r14, r15, ymm6..ymm15) preserve(win64_nonvolatile)
+  abi.spill_frame(auto, max_scratch=2048)
+  abi.call_graph(max_depth=16, max_stack_bytes=16384, acyclic=true)
+  code.dsb_align(64)
+  uop.lower(wave_ssa)
+  proof.hazard_free(no_syscall, no_rowhammer, no_evex, no_indirect_branch, vzeroupper_before_ret, wx_cfi)
+}

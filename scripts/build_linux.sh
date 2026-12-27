@@ -13,28 +13,59 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 CXX="${CXX:-g++}"
-FLAGS=(-std=c++23 -O3 -mavx2 -mfma -pthread -Wall -Wextra -Werror -pipe "-I${ROOT}/src")
+FLAGS_OPT=(-std=c++23 -O3 -mavx2 -mfma -pthread -Wall -Wextra -Werror -pipe "-I${ROOT}/src")
+FLAGS_TEST=(-std=c++23 -O2 -mavx2 -mfma -pthread -Wall -Wextra -Werror -pipe "-I${ROOT}/src")
 
 command -v "${CXX}" >/dev/null 2>&1 || { echo "[build] compiler not found: ${CXX}" >&2; exit 1; }
 echo "[build] $("${CXX}" --version | head -n 1)"
 mkdir -p "${ROOT}/bin"
 
-build() {  # build <exe> <source>...  (absolute source paths: __FILE__-relative lookups work from any cwd)
-    local exe="$1"
-    shift
-    local names=()
-    for s in "$@"; do names+=("${s#"${ROOT}/"}"); done
-    echo "[build] ${names[*]} -> ${exe#"${ROOT}/"}"
-    "${CXX}" "${FLAGS[@]}" "$@" -o "${exe}" -ldl
+TMP="$(mktemp -d "${TMPDIR:-/tmp}/jot_build.XXXXXX")"
+trap 'rm -rf "${TMP}"' EXIT
+
+compile_obj() {  # compile_obj <opt|test> <src> <obj>
+    local mode="$1" src="$2" obj="$3"
+    if [[ "${mode}" == opt ]]; then
+        "${CXX}" "${FLAGS_OPT[@]}" -c "${src}" -o "${obj}"
+    else
+        "${CXX}" "${FLAGS_TEST[@]}" -c "${src}" -o "${obj}"
+    fi
 }
 
 cd "${ROOT}"
-# Phase 4.7.5B: the CLI is two translation units (jot bench and its C++ baselines in jot_bench.cpp)
-build "${ROOT}/bin/jot" "${ROOT}/src/jot_main.cpp" "${ROOT}/src/jot_bench.cpp"
+# Phase 4.7.5B + 5.2: compile jot (src/jot_main.cpp + src/jot_bench.cpp) and modular test TUs in parallel
+# into a private /tmp directory deleted on exit so zero .o files ever enter the repository.
+PIDS=()
+JOT_OBJS=("${TMP}/jot_main.o" "${TMP}/jot_bench.o")
+echo "[build] src/jot_main.cpp src/jot_bench.cpp -> bin/jot (parallel)"
+compile_obj opt "${ROOT}/src/jot_main.cpp" "${JOT_OBJS[0]}" & PIDS+=($!)
+compile_obj opt "${ROOT}/src/jot_bench.cpp" "${JOT_OBJS[1]}" & PIDS+=($!)
+
+TEST_OBJS=()
 if [[ -f "${ROOT}/tests/jot_adversarial_tests.cpp" ]]; then
-    build "${ROOT}/bin/jot_tests" "${ROOT}/tests/jot_adversarial_tests.cpp"
+    TEST_SRCS=("${ROOT}/tests/jot_adversarial_tests.cpp")
+    for extra in "${ROOT}"/tests/jot_tests_*.cpp; do
+        [[ -f "${extra}" ]] && TEST_SRCS+=("${extra}")
+    done
+    names=()
+    for s in "${TEST_SRCS[@]}"; do
+        names+=("${s#"${ROOT}/"}")
+        obj="${TMP}/$(basename "${s}" .cpp).o"
+        TEST_OBJS+=("${obj}")
+        compile_obj test "${s}" "${obj}" & PIDS+=($!)
+    done
+    echo "[build] ${names[*]} -> bin/jot_tests (parallel)"
 else
     echo "[build] tests/jot_adversarial_tests.cpp not present: skipping bin/jot_tests"
+fi
+
+rc=0
+for pid in "${PIDS[@]}"; do wait "${pid}" || rc=$?; done
+(( rc == 0 )) || exit "${rc}"
+
+"${CXX}" "${FLAGS_OPT[@]}" "${JOT_OBJS[@]}" -o "${ROOT}/bin/jot" -ldl
+if (( ${#TEST_OBJS[@]} > 0 )); then
+    "${CXX}" "${FLAGS_TEST[@]}" "${TEST_OBJS[@]}" -o "${ROOT}/bin/jot_tests" -ldl
 fi
 
 # Zero-bloat audit: nothing but the bin/ executables may be produced inside the repository.

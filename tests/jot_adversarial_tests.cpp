@@ -10,6 +10,7 @@
 #include "jot_morph.hpp"
 #include "jot_projector.hpp"
 #include "jot_stdlib.hpp"
+#include "jot_test_api.hpp"
 #include <ranges>
 
 #include <algorithm>
@@ -24023,10 +24024,10 @@ int main(int argc, char** argv) {
     if (argc == 3 && std::string_view(argv[1]) == "--suite") {
         const std::string_view n(argv[2]);
         const auto [end, ec] = std::from_chars(n.data(), n.data() + n.size(), selected);
-        if (ec != std::errc{} || end != n.data() + n.size() || selected > 63) selected = 0;
+        if (ec != std::errc{} || end != n.data() + n.size() || selected > jot_tests::kTotalSuites) selected = 0;
     }
     if (argc != 1 && !review && !selected) {
-        std::fputs("usage: jot_tests [--review | --suite N (1..63)]\n", stderr);
+        std::fprintf(stderr, "usage: jot_tests [--review | --suite N (1..%u)]\n", jot_tests::kTotalSuites);
         return 2;
     }
     const MxcsrGuard restore;
@@ -24072,7 +24073,7 @@ int main(int argc, char** argv) {
         const auto suite = [&](unsigned n, const char* name, auto test) {
             if (selected && selected != n) return;
             test();
-            std::printf("[%u/63] PASS  %s\n", n, name);
+            std::printf("[%u/%u] PASS  %s\n", n, jot_tests::kTotalSuites, name);
         };
         suite(1, "IR codec, Merkle roots, SHA-256 and 4096 guarded decoder inputs", [&] {
             test_codec(dot);
@@ -24390,6 +24391,9 @@ int main(int argc, char** argv) {
             });
             std::printf("[4.15] %u passed, %u failed\n",checks-failures,failures);
             check(!failures,"Phase 4.15A unified intelligent desktop OS audit");
+        });
+        jot_tests::run_phase5_suites(bootstrap.path, [&](unsigned n, const char* name, const std::function<void()>& fn) {
+            suite(n, name, fn);
         });
         if (review && !review_checks(dot, filter, filters, wave(), gemm(), profile(), nt(), p(), q(), lib(), caps(), standalone(), table(), bench(), bootstrap.path)) return 1;
         return 0;

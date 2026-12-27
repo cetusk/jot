@@ -281,10 +281,13 @@ inline float ptx_ex2_approx_model(float x) {
 // =====================================================================================
 // Types, operands, instructions
 // =====================================================================================
-enum class Ty : uint8_t { None, Pred, B32, U32, S32, F32, B64, U64, S64, F64 };
+enum class Ty : uint8_t { None, Pred, B16, F16, BF16, B32, U32, S32, F32, B64, U64, S64, F64 };
 
 inline std::optional<Ty> parse_ty(std::string_view s) {
     if (s == "pred") return Ty::Pred;
+    if (s == "b16") return Ty::B16;
+    if (s == "f16") return Ty::F16;
+    if (s == "bf16") return Ty::BF16;
     if (s == "b32") return Ty::B32;
     if (s == "u32") return Ty::U32;
     if (s == "s32") return Ty::S32;
@@ -298,6 +301,9 @@ inline std::optional<Ty> parse_ty(std::string_view s) {
 inline const char* ty_name(Ty t) {
     switch (t) {
         case Ty::Pred: return "pred";
+        case Ty::B16: return "b16";
+        case Ty::F16: return "f16";
+        case Ty::BF16: return "bf16";
         case Ty::B32: return "b32";
         case Ty::U32: return "u32";
         case Ty::S32: return "s32";
@@ -312,14 +318,61 @@ inline const char* ty_name(Ty t) {
 }
 inline unsigned ty_bytes(Ty t) {
     switch (t) {
+        case Ty::B16: case Ty::F16: case Ty::BF16: return 2;
         case Ty::B32: case Ty::U32: case Ty::S32: case Ty::F32: return 4;
         case Ty::B64: case Ty::U64: case Ty::S64: case Ty::F64: return 8;
         default: return 0;
     }
 }
-inline bool ty_float(Ty t) { return t == Ty::F32 || t == Ty::F64; }
+inline bool ty_half(Ty t) { return t == Ty::F16 || t == Ty::BF16; }
+inline bool ty_float(Ty t) { return t == Ty::F32 || t == Ty::F64 || t == Ty::F16 || t == Ty::BF16; }
 inline bool ty_signed(Ty t) { return t == Ty::S32 || t == Ty::S64; }
 inline bool ty_int(Ty t) { return t != Ty::None && t != Ty::Pred && !ty_float(t); }
+
+inline float f16_to_f32(uint16_t h) noexcept {
+    const uint32_t s = uint32_t(h >> 15) << 31;
+    const uint32_t e = (h >> 10) & 0x1Fu;
+    const uint32_t m = h & 0x3FFu;
+    if (e == 0) {
+        if (m == 0) return std::bit_cast<float>(s);
+        float v = std::ldexp(float(m), -24);
+        return s ? -v : v;
+    }
+    if (e == 31) return std::bit_cast<float>(s | 0x7F800000u | (m << 13));
+    return std::bit_cast<float>(s | ((e + 112u) << 23) | (m << 13));
+}
+inline uint16_t f32_to_f16_rn(float v) noexcept {
+    const uint32_t u = std::bit_cast<uint32_t>(v);
+    const uint16_t s = uint16_t((u >> 16) & 0x8000u);
+    const uint32_t e = (u >> 23) & 0xFFu;
+    const uint32_t m = u & 0x7FFFFFu;
+    if (e == 255) return uint16_t(s | 0x7C00u | (m ? uint16_t(0x0200u | (m >> 13)) : 0u));
+    const int exp = int(e) - 127;
+    if (exp > 15) return uint16_t(s | 0x7C00u);
+    if (exp < -24) return s;
+    if (exp < -14) {
+        const uint32_t sig = m | 0x800000u;
+        const unsigned shift = unsigned(-14 - exp + 13);
+        const uint32_t half = uint32_t(1) << (shift - 1);
+        const uint32_t rem = sig & ((uint32_t(1) << shift) - 1);
+        uint32_t frac = sig >> shift;
+        if (rem > half || (rem == half && (frac & 1u))) ++frac;
+        return uint16_t(s | frac);
+    }
+    const uint32_t rem = m & 0x1FFFu;
+    uint32_t frac = m >> 13;
+    if (rem > 0x1000u || (rem == 0x1000u && (frac & 1u))) ++frac;
+    uint32_t he = uint32_t(exp + 15);
+    if (frac == 0x400u) { frac = 0; ++he; if (he >= 31) return uint16_t(s | 0x7C00u); }
+    return uint16_t(s | (he << 10) | frac);
+}
+inline float bf16_to_f32(uint16_t h) noexcept { return std::bit_cast<float>(uint32_t(h) << 16); }
+inline uint16_t f32_to_bf16_rn(float v) noexcept {
+    const uint32_t u = std::bit_cast<uint32_t>(v);
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) return uint16_t((u >> 16) | 0x0040u);
+    const uint32_t round_bias = 0x7FFFu + ((u >> 16) & 1u);
+    return uint16_t((u + round_bias) >> 16);
+}
 
 enum class Sp : uint8_t { TidX, TidY, TidZ, NtidX, NtidY, NtidZ, CtaidX, CtaidY, CtaidZ, NctaidX, NctaidY, NctaidZ, LaneId };
 
@@ -348,7 +401,8 @@ struct Opnd {
 
 enum class Op : uint8_t {
     Mov, LdParam, LdGlobal, StGlobal, LdShared, StShared, Add, Sub, MulLo, MulWide, MulF, MadLo, MadWide, Fma, Div, Rem, Sqrt,
-    Ex2, Min, Max, Neg, Abs, And, Or, Xor, Not, Shl, Shr, Setp, Selp, Cvt, Cvta, Bra, Bar, ShflBfly, ShflDown, Membar, Ret
+    Ex2, Min, Max, Neg, Abs, And, Or, Xor, Not, Shl, Shr, Setp, Selp, Cvt, Cvta, Bra, Bar, ShflBfly, ShflDown, Membar, Ret,
+    CpAsync, CpAsyncCommit, CpAsyncWait, MmaSync
 };
 
 enum class Cmp : uint8_t { Eq, Ne, Lt, Le, Gt, Ge, Lo, Ls, Hi, Hs, Equ, Neu, Ltu, Leu, Gtu, Geu, Num, Nan };
@@ -365,6 +419,9 @@ struct Inst {
     int target = -1;  // Bra: instruction index of the label
     uint8_t n = 0;
     std::array<Opnd, 5> o{};
+    std::array<int, 14> mma_regs{-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};  // MmaSync: D[0..3], A[4..7], B[8..9], C[10..13]
+    bool mma_bf16 = false;
+    uint32_t async_bytes = 0;  // CpAsync: 4 / 8 / 16
     uint32_t line = 0;
     std::string text;  // opcode as written (diagnostics, projector)
 };
@@ -998,6 +1055,42 @@ private:
         }
         in.text = opc;
         ++i_;
+        if (opc.starts_with("mma.")) {
+            const bool is_f16 = opc == "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32";
+            const bool is_bf16 = opc == "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32";
+            if (!is_f16 && !is_bf16) return illegal(opc, "only mma.sync.aligned.m16n8k16.row.col.f32.{f16.f16,bf16.bf16}.f32 is accepted");
+            if (P.target == "sm_75") return illegal(opc, "m16n8k16 Tensor Core MMA requires sm_80 or newer");
+            if (!P.have_maxntid || (P.maxntid[0] * P.maxntid[1] * P.maxntid[2]) % 32 != 0) {
+                return illegal(opc, "mma.sync requires a CTA size that is a multiple of 32");
+            }
+            auto read_tuple = [&](size_t offset, size_t count, Ty want) -> bool {
+                if (!expect("{")) return false;
+                for (size_t k = 0; k < count; ++k) {
+                    const std::string rn = cur();
+                    const auto it = regs_.find(rn);
+                    if (it == regs_.end()) {
+                        bad("gpu.undeclared_register", std::format("mma register '{}' is not declared", rn));
+                        return false;
+                    }
+                    if (!reg_fits(want, P.reg_ty[size_t(it->second)])) {
+                        return illegal(opc, std::format("mma register '{}' (.{}) does not fit .{}", rn, ty_name(P.reg_ty[size_t(it->second)]), ty_name(want)));
+                    }
+                    in.mma_regs[offset + k] = it->second;
+                    ++i_;
+                    if (k + 1 < count && !expect(",")) return false;
+                }
+                return expect("}");
+            };
+            if (!read_tuple(0, 4, Ty::F32) || !expect(",") || !read_tuple(4, 4, Ty::B32) || !expect(",") ||
+                !read_tuple(8, 2, Ty::B32) || !expect(",") || !read_tuple(10, 4, Ty::F32) || !expect(";")) {
+                return false;
+            }
+            in.op = Op::MmaSync;
+            in.ty = Ty::F32;
+            in.mma_bf16 = is_bf16;
+            P.insts.push_back(std::move(in));
+            return true;
+        }
         std::vector<Opnd> ops;
         bool vec = false;
         if (cur() != ";") {
@@ -1058,6 +1151,7 @@ private:
     static bool reg_fits(Ty T, Ty R) {
         if (T == Ty::Pred || R == Ty::Pred) return T == R;
         if (ty_bytes(T) != ty_bytes(R)) return false;
+        if (ty_bytes(T) == 2) return true;  // .b16 / .f16 / .bf16 share 16-bit registers
         if (ty_float(T)) return ty_float(R) || R == Ty::B32 || R == Ty::B64;
         if (ty_int(T) && T != Ty::B32 && T != Ty::B64) return !ty_float(R);
         return true;
@@ -1119,6 +1213,8 @@ private:
             case Op::ShflBfly: case Op::ShflDown:
                 return val(0, Ty::B32) && val(1, Ty::B32) && int_reg(2, 4, "a 32-bit lane operand") && int_reg(3, 4, "a 32-bit clamp operand") &&
                        int_reg(4, 4, "a 32-bit member mask");
+            case Op::CpAsync: return addr(0, false) && addr(1, true);
+            case Op::CpAsyncCommit: case Op::CpAsyncWait: case Op::MmaSync:
             case Op::Bra: case Op::Bar: case Op::Membar: case Op::Ret: return true;
             default: return all(in.ty);
         }
@@ -1358,9 +1454,15 @@ private:
                 return illegal(opc);
             }
             const bool fd = ty_float(*d), fs = ty_float(*s);
-            // exact rounding contract: int<-int none; float<-int .rn; int<-float .rni/.rzi/.rmi/.rpi; f64<-f32 none; f32<-f64 .rn
+            // exact rounding contract: int<-int none; float<-int .rn; int<-float .rni/.rzi/.rmi/.rpi; f64<-f32 none; f32<-f64 .rn;
+            // f16/bf16 mixed-precision: f16<-f32 .rn, f32<-f16 none, bf16<-f32 .rn (sm_80+), f32<-bf16 none (sm_80+)
             bool ok;
-            if (!fd && !fs) ok = in.rnd == Rnd::None;
+            if (*d == Ty::F16 && *s == Ty::F32) ok = in.rnd == Rnd::Rn;
+            else if (*d == Ty::F32 && *s == Ty::F16) ok = in.rnd == Rnd::None;
+            else if (*d == Ty::BF16 && *s == Ty::F32) ok = in.rnd == Rnd::Rn && P.target != "sm_75";
+            else if (*d == Ty::F32 && *s == Ty::BF16) ok = in.rnd == Rnd::None && P.target != "sm_75";
+            else if (ty_half(*d) || ty_half(*s) || *d == Ty::B16 || *s == Ty::B16) ok = false;
+            else if (!fd && !fs) ok = in.rnd == Rnd::None;
             else if (fd && !fs) ok = in.rnd == Rnd::Rn;
             else if (!fd && fs) ok = in.rnd == Rnd::Rni || in.rnd == Rnd::Rzi || in.rnd == Rnd::Rmi || in.rnd == Rnd::Rpi;
             else if (*d == Ty::F64 && *s == Ty::F32) ok = in.rnd == Rnd::None;
@@ -1371,6 +1473,39 @@ private:
             in.ty = *d;
             in.ty2 = *s;
             return dst_src(2);
+        }
+        if (b == "cp") {
+            if (P.target == "sm_75") return illegal(opc, "cp.async requires sm_80 or newer");
+            if (opc == "cp.async.commit_group") {
+                if (!ops.empty()) return illegal(opc, "cp.async.commit_group takes no operands");
+                in.op = Op::CpAsyncCommit;
+                return true;
+            }
+            if (opc == "cp.async.wait_group") {
+                if (ops.size() != 1 || ops[0].k != Opnd::K::Imm || ops[0].fimm != 0 || ops[0].imm > 8) {
+                    return illegal(opc, "cp.async.wait_group requires an immediate count in [0, 8]");
+                }
+                in.op = Op::CpAsyncWait;
+                in.n = 1;
+                in.o[0] = ops[0];
+                return true;
+            }
+            if (opc == "cp.async.ca.shared.global" || opc == "cp.async.cg.shared.global") {
+                if (!nops(3)) return false;
+                if (in.o[0].k != Opnd::K::Mem || in.o[1].k != Opnd::K::Mem) {
+                    return illegal(opc, "cp.async requires [shared], [global], size");
+                }
+                if (in.o[2].k != Opnd::K::Imm || in.o[2].fimm != 0) return illegal(opc, "cp.async size must be a constant");
+                const uint64_t sz = in.o[2].imm;
+                const bool cg = opc == "cp.async.cg.shared.global";
+                if (cg ? (sz != 16) : (sz != 4 && sz != 8 && sz != 16)) {
+                    return illegal(opc, cg ? "cp.async.cg requires 16-byte transfers" : "cp.async.ca requires 4, 8, or 16 bytes");
+                }
+                in.op = Op::CpAsync;
+                in.async_bytes = uint32_t(sz);
+                return true;
+            }
+            return illegal(opc);
         }
         if (b == "cvta") {
             if (opc != "cvta.to.global.u64") return illegal(opc);
@@ -1616,7 +1751,13 @@ inline std::vector<std::vector<int>> control_dependence(const Cfg& G, const std:
 // Registers read by an instruction (guard excluded), and the register it defines (-1: none).
 inline void inst_uses(const Inst& in, std::vector<int>& out) {
     out.clear();
-    const size_t first = (in.op == Op::StGlobal || in.op == Op::StShared || in.op == Op::Bra || in.op == Op::Bar) ? 0 : 1;
+    if (in.op == Op::MmaSync) {
+        for (size_t k = 4; k < 14; ++k) {
+            if (in.mma_regs[k] >= 0) out.push_back(in.mma_regs[k]);
+        }
+        return;
+    }
+    const size_t first = (in.op == Op::StGlobal || in.op == Op::StShared || in.op == Op::CpAsync || in.op == Op::Bra || in.op == Op::Bar) ? 0 : 1;
     for (size_t k = first; k < in.n; ++k) {
         const Opnd& o = in.o[k];
         if ((o.k == Opnd::K::Reg || o.k == Opnd::K::Mem) && o.reg >= 0) out.push_back(o.reg);
@@ -1624,7 +1765,8 @@ inline void inst_uses(const Inst& in, std::vector<int>& out) {
 }
 inline int inst_def(const Inst& in) {
     switch (in.op) {
-        case Op::StGlobal: case Op::StShared: case Op::Bra: case Op::Bar: case Op::Membar: case Op::Ret: return -1;
+        case Op::StGlobal: case Op::StShared: case Op::CpAsync: case Op::CpAsyncCommit: case Op::CpAsyncWait:
+        case Op::MmaSync: case Op::Bra: case Op::Bar: case Op::Membar: case Op::Ret: return -1;
         default: return in.n > 0 && in.o[0].k == Opnd::K::Reg ? in.o[0].reg : -1;
     }
 }
@@ -1660,6 +1802,12 @@ inline UniformityResult uniformity(const Program& P, const Cfg& G, const std::ve
                 const Inst& x = P.insts[size_t(i)];
                 const bool gv = x.guard >= 0 && s[size_t(x.guard)] != 0;
                 if ((x.op == Op::Bra || x.op == Op::Ret) && x.guard >= 0 && record_branch) branch_var = gv || region;
+                if (x.op == Op::MmaSync) {
+                    for (size_t mk = 0; mk < 4; ++mk) {
+                        if (x.mma_regs[mk] >= 0) s[size_t(x.mma_regs[mk])] = 1;
+                    }
+                    continue;
+                }
                 const int d = inst_def(x);
                 if (d < 0) continue;
                 bool v = region || gv;
@@ -2188,11 +2336,12 @@ private:
 // =====================================================================================
 inline uint64_t ptx_inst_cost(const Inst& x) {
     switch (x.op) {
-        case Op::LdGlobal: case Op::StGlobal: return 600;
+        case Op::LdGlobal: case Op::StGlobal: case Op::CpAsync: return 600;
         case Op::LdShared: case Op::StShared: return 40;
         case Op::LdParam: return 8;
         case Op::Bar: case Op::Membar: return 64;
-        case Op::ShflBfly: case Op::ShflDown: return 32;
+        case Op::CpAsyncCommit: case Op::CpAsyncWait: return 16;
+        case Op::ShflBfly: case Op::ShflDown: case Op::MmaSync: return 32;
         case Op::Div: case Op::Rem: return ty_float(x.ty) ? 80 : 160;
         case Op::Sqrt: case Op::Ex2: return 80;
         default: return 4;
@@ -2608,13 +2757,19 @@ inline PtxCertificate verify_impl(std::string_view ptx, const PtxPolicy& pol) {
         std::vector<int> uses;
         for (int i = G.range[size_t(b)].first; i <= G.range[size_t(b)].second; ++i) {
             const Inst& x = P.insts[size_t(i)];
-            if (x.op == Op::Bar) {
+            if (x.op == Op::Bar || x.op == Op::MmaSync) {
                 const bool gv = x.guard >= 0 && s[size_t(x.guard)] != 0;
                 if (U.block_varying[size_t(b)] || gv) {
                     divergent = true;
+                    const char* what = x.op == Op::MmaSync ? "mma.sync" : "bar.sync";
                     D.push_back({"gpu.hazard_barrier_divergence", where_line(x.line),
-                                 gv ? "bar.sync under a thread_varying guard predicate"
-                                    : "bar.sync inside the control-dependent region of a thread_varying branch (some threads of the CTA may never arrive)"});
+                                 gv ? std::format("{} under a thread_varying guard predicate", what)
+                                    : std::format("{} inside the control-dependent region of a thread_varying branch (some threads may never arrive)", what)});
+                }
+                if (x.op == Op::MmaSync) {
+                    for (size_t mk = 0; mk < 4; ++mk) {
+                        if (x.mma_regs[mk] >= 0) s[size_t(x.mma_regs[mk])] = 1;
+                    }
                 }
             }
             // advance the taint state exactly as the analysis did
@@ -3003,6 +3158,7 @@ private:
     static uint64_t norm(uint64_t v, Ty t) {
         switch (t) {
             case Ty::Pred: return v & 1;
+            case Ty::B16: case Ty::F16: case Ty::BF16: return v & 0xFFFFull;
             case Ty::B32: case Ty::U32: case Ty::S32: case Ty::F32: return v & 0xFFFFFFFFull;
             default: return v;
         }
@@ -3296,12 +3452,32 @@ private:
                     else r = ty_signed(s) ? bd(double(sx(v, s))) : bd(double(v));
                 } else if (!ty_float(t) && ty_float(s)) {
                     r = uint64_t(s == Ty::F32 ? f2i(f(v), x.rnd, t) : f2i(d(v), x.rnd, t));
+                } else if (t == Ty::F16 && s == Ty::F32) {
+                    r = f32_to_f16_rn(f(v));
+                } else if (t == Ty::F32 && s == Ty::F16) {
+                    r = bf(f16_to_f32(uint16_t(v)));
+                } else if (t == Ty::BF16 && s == Ty::F32) {
+                    r = f32_to_bf16_rn(f(v));
+                } else if (t == Ty::F32 && s == Ty::BF16) {
+                    r = bf(bf16_to_f32(uint16_t(v)));
                 } else {
                     r = t == Ty::F64 ? bd(double(f(v))) : bf(float(d(v)));
                 }
                 wr(ti, dreg, r, t);
                 break;
             }
+            case Op::CpAsync: {
+                const uint64_t dst_ad = mem_addr(x.o[0], ti);
+                const uint64_t src_ad = mem_addr(x.o[1], ti);
+                uint8_t* dst_p = saddr(dst_ad, x.async_bytes, x);
+                const uint8_t* src_p = gaddr(src_ad, x.async_bytes, false, x);
+                if (!dst_p || !src_p) return false;
+                std::memcpy(dst_p, src_p, x.async_bytes);
+                ++R.global_loads;
+                ++R.shared_stores;
+                break;
+            }
+            case Op::CpAsyncCommit: case Op::CpAsyncWait:
             case Op::Membar: break;
             default: break;
         }
@@ -3333,7 +3509,7 @@ private:
                 case Op::Bra: T.pc = x.target; break;
                 case Op::Ret: T.st = 3; break;
                 case Op::Bar: T.st = 2; break;
-                case Op::ShflBfly: case Op::ShflDown: T.st = 1; break;
+                case Op::ShflBfly: case Op::ShflDown: case Op::MmaSync: T.st = 1; break;
                 default:
                     if (!exec(x, ti)) return;
                     ++T.pc;
@@ -3374,7 +3550,8 @@ private:
                                                                 at_shfl, w, cta_[0], cta_[1], cta_[2], mixed ? " at different shuffles" : ""));
                         return;
                     }
-                    shuffle(x, lo);
+                    if (x.op == Op::MmaSync) mma_sync(x, lo);
+                    else shuffle(x, lo);
                     if (!ok()) return;
                 }
             }
@@ -3439,6 +3616,57 @@ private:
             wr(lo + l, x.o[0].reg, out[l], Ty::B32);
             th_[lo + l].st = 0;
             ++th_[lo + l].pc;
+        }
+        ++R.shuffles;
+    }
+
+    // Exact NVIDIA PTX ISA 9.7.13.4.9 warp-level mma.sync.aligned.m16n8k16.row.col.f32.{f16.f16,bf16.bf16}.f32
+    void mma_sync(const Inst& x, size_t lo) {
+        auto decode16 = [&](uint16_t bits) -> float { return x.mma_bf16 ? bf16_to_f32(bits) : f16_to_f32(bits); };
+        float A[16][16]{};
+        float B[16][8]{};
+        for (size_t lane = 0; lane < 32; ++lane) {
+            const size_t ti = lo + lane;
+            const size_t g = lane >> 2;
+            const size_t t = lane & 3;
+            const uint32_t a0 = uint32_t(regs_[ti * nreg_ + size_t(x.mma_regs[4])]);
+            const uint32_t a1 = uint32_t(regs_[ti * nreg_ + size_t(x.mma_regs[5])]);
+            const uint32_t a2 = uint32_t(regs_[ti * nreg_ + size_t(x.mma_regs[6])]);
+            const uint32_t a3 = uint32_t(regs_[ti * nreg_ + size_t(x.mma_regs[7])]);
+            A[g][t * 2]         = decode16(uint16_t(a0 & 0xFFFFu));
+            A[g][t * 2 + 1]     = decode16(uint16_t(a0 >> 16));
+            A[g + 8][t * 2]     = decode16(uint16_t(a1 & 0xFFFFu));
+            A[g + 8][t * 2 + 1] = decode16(uint16_t(a1 >> 16));
+            A[g][t * 2 + 8]     = decode16(uint16_t(a2 & 0xFFFFu));
+            A[g][t * 2 + 9]     = decode16(uint16_t(a2 >> 16));
+            A[g + 8][t * 2 + 8] = decode16(uint16_t(a3 & 0xFFFFu));
+            A[g + 8][t * 2 + 9] = decode16(uint16_t(a3 >> 16));
+            const uint32_t b0 = uint32_t(regs_[ti * nreg_ + size_t(x.mma_regs[8])]);
+            const uint32_t b1 = uint32_t(regs_[ti * nreg_ + size_t(x.mma_regs[9])]);
+            B[t * 2][g]         = decode16(uint16_t(b0 & 0xFFFFu));
+            B[t * 2 + 1][g]     = decode16(uint16_t(b0 >> 16));
+            B[t * 2 + 8][g]     = decode16(uint16_t(b1 & 0xFFFFu));
+            B[t * 2 + 9][g]     = decode16(uint16_t(b1 >> 16));
+        }
+        auto dot16 = [&](size_t r, size_t c, float acc) -> float {
+            float sum = acc;
+            for (size_t k = 0; k < 16; ++k) sum += A[r][k] * B[k][c];
+            return sum;
+        };
+        for (size_t lane = 0; lane < 32; ++lane) {
+            const size_t ti = lo + lane;
+            const size_t g = lane >> 2;
+            const size_t t = lane & 3;
+            const float c0 = f(regs_[ti * nreg_ + size_t(x.mma_regs[10])]);
+            const float c1 = f(regs_[ti * nreg_ + size_t(x.mma_regs[11])]);
+            const float c2 = f(regs_[ti * nreg_ + size_t(x.mma_regs[12])]);
+            const float c3 = f(regs_[ti * nreg_ + size_t(x.mma_regs[13])]);
+            wr(ti, x.mma_regs[0], bf(dot16(g, t * 2, c0)), Ty::F32);
+            wr(ti, x.mma_regs[1], bf(dot16(g, t * 2 + 1, c1)), Ty::F32);
+            wr(ti, x.mma_regs[2], bf(dot16(g + 8, t * 2, c2)), Ty::F32);
+            wr(ti, x.mma_regs[3], bf(dot16(g + 8, t * 2 + 1, c3)), Ty::F32);
+            th_[ti].st = 0;
+            ++th_[ti].pc;
         }
         ++R.shuffles;
     }

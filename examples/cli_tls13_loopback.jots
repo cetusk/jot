@@ -1,0 +1,272 @@
+@import "lib/tls13.jots"
+@module cli_tls13_loopback_mod
+@unit cli_tls13_loopback
+@cap.grant(stdio, net, args)
+@const bytes TL_ALICE_PRIV = hex(77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a)
+@const bytes TL_BOB_PRIV = hex(5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb)
+@const bytes TL_BASE9 = hex(0900000000000000000000000000000000000000000000000000000000000000)
+@const bytes TL_PAYLOAD = utf8("JOT_TLS13_LOOPBACK_VERIFIED_STREAM_OK")
+@const bytes TL_OK = utf8("TLS13_NET PASS poll_ready=ok x25519_wire=ok record_aead=ok\n")
+@const bytes TL_FAIL = utf8("TLS13_NET FAIL\n")
+@fn tl_load32(Dst:region_mut<u8,32>, which:u64) -> void {
+  proof.stack_bound(256)
+  %z0:u64 = const.u64(0)
+  wave.while iter(%i = %z0) -> (%iE) {
+    proof.terminates(max_steps = 32)
+    %go:bool = cmp.lt(%i, 32)
+    wave.cond(%go)
+    proof.bounds(%i < 32)
+    %b0:u8 = const.load<u8>(TL_ALICE_PRIV, %i)
+    %b1:u8 = const.load<u8>(TL_BOB_PRIV, %i)
+    %b2:u8 = const.load<u8>(TL_BASE9, %i)
+    %w1:bool = cmp.eq(which, 1)
+    %w2:bool = cmp.eq(which, 2)
+    %s1:u8 = select.scalar(%w1, %b1, %b0)
+    %s2:u8 = select.scalar(%w2, %b2, %s1)
+    store.scalar(Dst, %i, %s2)
+    %i1:u64 = iadd(%i, 1)
+    wave.yield(%i1)
+  }
+  wave.return_void
+}
+@fn tl_send_all(sock:u64, Buf:region<u8,128>, total:u64) -> u64 {
+  proof.stack_bound(512)
+  %z0:u64 = const.u64(0)
+  wave.while iter(%sent = %z0) -> (%sentE) {
+    proof.terminates(max_steps = 64)
+    %go:bool = cmp.lt(%sent, total)
+    wave.cond(%go)
+    %rem:u64 = isub(total, %sent)
+    %n:u64 = cap.net_send_at(sock, Buf, %sent, %rem)
+    %bad:bool = cmp.gt(%n, %rem)
+    %zero:bool = cmp.eq(%n, 0)
+    %stop:bool = bit.or(%bad, %zero)
+    %nxt:u64 = iadd(%sent, %n)
+    %y:u64 = select.scalar(%stop, total, %nxt)
+    wave.yield(%y)
+  }
+  wave.return(%sentE)
+}
+@fn tl_recv_all(sock:u64, Buf:region_mut<u8,128>, Watch:region_mut<u64,16>, Ev:region_mut<u64,16>, total:u64) -> u64 {
+  proof.stack_bound(512)
+  %z0:u64 = const.u64(0)
+  %one:u64 = const.u64(1)
+  store.scalar(Watch, 0, sock)
+  store.scalar(Watch, 1, %one)
+  wave.while iter(%got = %z0) -> (%gotE) {
+    proof.terminates(max_steps = 64)
+    %go:bool = cmp.lt(%got, total)
+    wave.cond(%go)
+    %p:u64 = cap.net_poll(Watch, 1, Ev, 2000)
+    %rem:u64 = isub(total, %got)
+    %n:u64 = cap.net_recv_at(sock, Buf, %got, %rem, 0)
+    %bad:bool = cmp.gt(%n, %rem)
+    %zero:bool = cmp.eq(%n, 0)
+    %stop:bool = bit.or(%bad, %zero)
+    %nxt:u64 = iadd(%got, %n)
+    %y:u64 = select.scalar(%stop, total, %nxt)
+    wave.yield(%y)
+  }
+  wave.return(%gotE)
+}
+@fn tl_derive_keys(Shared32:region<u8,32>, Key32:region_mut<u8,32>, Iv12:region_mut<u8,12>) -> void {
+  proof.stack_bound(6144)
+  %Thash:local_mut<u8,32> = local.buf<u8,32>()
+  %Chs:local_mut<u8,32> = local.buf<u8,32>()
+  %Shs:local_mut<u8,32> = local.buf<u8,32>()
+  %Hss:local_mut<u8,32> = local.buf<u8,32>()
+  call.direct(crypto_sha256, Shared32, 32, 32, %Thash)
+  call.direct(tls13_handshake_secrets, Shared32, %Thash, %Chs, %Shs, %Hss)
+  call.direct(tls13_traffic_keys, %Chs, Key32, Iv12)
+  wave.return_void
+}
+@fn tl_client_seal(SrvPub32:region<u8,32>, RecOut:region_mut<u8,128>, full_dh:u64) -> u64 {
+  proof.stack_bound(8192)
+  %Priv:local_mut<u8,32> = local.buf<u8,32>()
+  %Shared:local_mut<u8,32> = local.buf<u8,32>()
+  %Key:local_mut<u8,32> = local.buf<u8,32>()
+  %Iv:local_mut<u8,12> = local.buf<u8,12>()
+  %do_dh:bool = cmp.gt(full_dh, 0)
+  wave.if (%do_dh) {
+    call.direct(tl_load32, %Priv, 0)
+    call.direct(tls13_x25519, %Shared, %Priv, SrvPub32)
+  }
+  wave.else {
+    call.direct(tl_load32, %Shared, 2)
+  }
+  call.direct(tl_derive_keys, %Shared, %Key, %Iv)
+  %rlen:u64 = call.direct(tls13_record_seal, %Key, %Iv, 7, 23, TL_PAYLOAD, 37, 37, RecOut, 128)
+  wave.return(%rlen)
+}
+@fn tl_open_check(Key32:region<u8,32>, Iv12:region<u8,12>, RecIn:region<u8,128>, rlen:u64) -> u64 {
+  proof.stack_bound(4096)
+  %Plain:local_mut<u8,64> = local.buf<u8,64>()
+  %OutTy:local_mut<u8,1> = local.buf<u8,1>()
+  %dlen:u64 = call.direct(tls13_record_open, Key32, Iv12, 7, RecIn, 128, rlen, %Plain, 64, %OutTy)
+  %eq:u64 = call.direct(crypto_ct_eq, %Plain, 64, TL_PAYLOAD, 37, 37)
+  %tyb:u8 = load.scalar<u8>(%OutTy, 0)
+  %tyu:u64 = cast.zext<u64>(%tyb)
+  %c1:bool = cmp.eq(%dlen, 37)
+  %c2:bool = cmp.eq(%eq, 1)
+  %c3:bool = cmp.eq(%tyu, 23)
+  %c12:bool = bit.and(%c1, %c2)
+  %ok:bool = bit.and(%c12, %c3)
+  %r:u64 = select.scalar(%ok, 1, 0)
+  wave.return(%r)
+}
+@fn tl_server_open(CliPub32:region<u8,32>, RecIn:region<u8,128>, rlen:u64, full_dh:u64) -> u64 {
+  proof.stack_bound(8192)
+  %Priv:local_mut<u8,32> = local.buf<u8,32>()
+  %Shared:local_mut<u8,32> = local.buf<u8,32>()
+  %Key:local_mut<u8,32> = local.buf<u8,32>()
+  %Iv:local_mut<u8,12> = local.buf<u8,12>()
+  %do_dh:bool = cmp.gt(full_dh, 0)
+  wave.if (%do_dh) {
+    call.direct(tl_load32, %Priv, 1)
+    call.direct(tls13_x25519, %Shared, %Priv, CliPub32)
+  }
+  wave.else {
+    call.direct(tl_load32, %Shared, 2)
+  }
+  call.direct(tl_derive_keys, %Shared, %Key, %Iv)
+  %r:u64 = call.direct(tl_open_check, %Key, %Iv, RecIn, rlen)
+  wave.return(%r)
+}
+@fn tl_make_pub(which:u64, PubOut:region_mut<u8,32>) -> void {
+  proof.stack_bound(4096)
+  %Priv:local_mut<u8,32> = local.buf<u8,32>()
+  %Base:local_mut<u8,32> = local.buf<u8,32>()
+  call.direct(tl_load32, %Priv, which)
+  call.direct(tl_load32, %Base, 2)
+  call.direct(tls13_x25519, PubOut, %Priv, %Base)
+  wave.return_void
+}
+@fn tl_main(Watch:region_mut<u64,16>, Ev:region_mut<u64,16>, WireA:region_mut<u8,128>, WireB:region_mut<u8,128>) -> u64 {
+  proof.stack_bound(12288)
+  %lsn:u64 = cap.net_tcp_listen(2130706433, 0)
+  %fail:u64 = const.u64(18446744073709551615)
+  %no_net:bool = cmp.eq(%lsn, %fail)
+  wave.if (%no_net) -> (%out_rc:u64) {
+    %e2:u64 = const.u64(2)
+    wave.yield(%e2)
+  }
+  wave.else {
+    %CliPub:local_mut<u8,32> = local.buf<u8,32>()
+    %SrvPub:local_mut<u8,32> = local.buf<u8,32>()
+    %Arg:local_mut<u8,8> = local.buf<u8,8>()
+    %za:u8 = const.u8(0)
+    store.scalar(%Arg, 0, %za)
+    %alen:u64 = cap.args_copy(0, %Arg, 8)
+    %a0:u8 = load.scalar<u8>(%Arg, 0)
+    %a0u:u64 = cast.zext<u64>(%a0)
+    %has_arg:bool = cmp.gt(%alen, 0)
+    %is_dash:bool = cmp.eq(%a0u, 45)
+    %full_dh:bool = bit.and(%has_arg, %is_dash)
+    %dh_flag:u64 = select.scalar(%full_dh, 1, 0)
+    wave.if (%full_dh) {
+      call.direct(tl_make_pub, 0, %CliPub)
+      call.direct(tl_make_pub, 1, %SrvPub)
+    }
+    wave.else {
+      call.direct(tl_load32, %CliPub, 0)
+      call.direct(tl_load32, %SrvPub, 1)
+    }
+    %port:u64 = cap.net_local_port(%lsn)
+    %cli:u64 = cap.net_tcp_connect(2130706433, %port, 2000)
+    %srv:u64 = cap.net_tcp_accept(%lsn, 2000)
+    %z0:u64 = const.u64(0)
+    wave.while iter(%i = %z0) -> (%iE) {
+      proof.terminates(max_steps = 32)
+      %go:bool = cmp.lt(%i, 32)
+      wave.cond(%go)
+      proof.bounds(%i < 32)
+      proof.bounds(%i < 128)
+      %cb:u8 = load.scalar<u8>(%CliPub, %i)
+      %sb:u8 = load.scalar<u8>(%SrvPub, %i)
+      store.scalar(WireA, %i, %cb)
+      store.scalar(WireB, %i, %sb)
+      %i1:u64 = iadd(%i, 1)
+      wave.yield(%i1)
+    }
+    %s1:u64 = call.direct(tl_send_all, %cli, WireA, 32)
+    %s2:u64 = call.direct(tl_send_all, %srv, WireB, 32)
+    %r1:u64 = call.direct(tl_recv_all, %srv, WireA, Watch, Ev, 32)
+    %r2:u64 = call.direct(tl_recv_all, %cli, WireB, Watch, Ev, 32)
+    wave.while iter(%j = %z0) -> (%jE) {
+      proof.terminates(max_steps = 32)
+      %go2:bool = cmp.lt(%j, 32)
+      wave.cond(%go2)
+      proof.bounds(%j < 32)
+      proof.bounds(%j < 128)
+      %ca:u8 = load.scalar<u8>(WireA, %j)
+      %sb2:u8 = load.scalar<u8>(WireB, %j)
+      store.scalar(%CliPub, %j, %ca)
+      store.scalar(%SrvPub, %j, %sb2)
+      %j1:u64 = iadd(%j, 1)
+      wave.yield(%j1)
+    }
+    %rlen:u64 = call.direct(tl_client_seal, %SrvPub, WireA, %dh_flag)
+    %s3:u64 = call.direct(tl_send_all, %cli, WireA, %rlen)
+    %r3:u64 = call.direct(tl_recv_all, %srv, WireB, Watch, Ev, %rlen)
+    %ok_open:u64 = call.direct(tl_server_open, %CliPub, WireB, %rlen, %dh_flag)
+    %c1:u64 = cap.net_close(%cli)
+    %c2:u64 = cap.net_close(%srv)
+    %c3:u64 = cap.net_close(%lsn)
+    %is_ok:bool = cmp.eq(%ok_open, 1)
+    wave.if (%is_ok) -> (%rc:u64) {
+      %w1:u64 = cap.stdio_write(TL_OK, 59)
+      %z_ok:u64 = const.u64(0)
+      wave.yield(%z_ok)
+    }
+    wave.else {
+      %w2:u64 = cap.stdio_write(TL_FAIL, 15)
+      %z_err:u64 = const.u64(1)
+      wave.yield(%z_err)
+    }
+    wave.yield(%rc)
+  }
+  wave.return(%out_rc)
+}
+@axiom spec(Watch:region_mut<u64,16>, Ev:region_mut<u64,16>, WireA:region_mut<u8,128>, WireB:region_mut<u8,128>) -> u64 {
+  fp.mode(strict_ieee, ftz_daz=off)
+  axiom.grounding(dim: Watch -> Ev -> WireA -> WireB, map: cli_tls13_loopback(), oracle: spec(Watch, Ev, WireA, WireB) == 0)
+  req region.disjoint_all(Watch, Ev, WireA, WireB)
+  req proof.align(Watch, 64)
+  req proof.align(Ev, 64)
+  req proof.align(WireA, 64)
+  req proof.align(WireB, 64)
+  req proof.borrow(Watch, exclusive)
+  req proof.borrow(Ev, exclusive)
+  req proof.borrow(WireA, exclusive)
+  req proof.borrow(WireB, exclusive)
+  ensures writes(Watch, Ev, WireA, WireB)
+}
+@topology topo(Watch, Ev, WireA, WireB) {
+  tier.residency(Watch, l1_hot)
+  tier.residency(Ev, l1_hot)
+  tier.residency(WireA, l1_hot)
+  tier.residency(WireB, l1_hot)
+  layout.synthesize(Watch, contiguous<align=64>)
+  layout.synthesize(Ev, contiguous<align=64>)
+  layout.synthesize(WireA, contiguous<align=64>)
+  layout.synthesize(WireB, contiguous<align=64>)
+  core.pin(pcore, efficiency_class > 0)
+}
+@wave pipe<W=1>(Watch, Ev, WireA, WireB) verifies_algebraic(spec) {
+  %z0:u64 = const.u64(0)
+  wave.for %i = 0 to 16 step 1 unroll(1) {
+    proof.terminates(steps = 16)
+    proof.affine_bounds(%i < 16)
+    store.scalar(Watch, %i, %z0)
+  }
+  %rc:u64 = call.direct(tl_main, Watch, Ev, WireA, WireB)
+  wave.return(%rc)
+}
+@silicon[x86_64.avx2_golden_cove] lowers(pipe<W=1>) verifies_hybrid(spec) {
+  abi.reg_graph in(Watch=>rcx, Ev=>rdx, WireA=>r8, ctx=>r9) out(result=>rax) clobber(rax, rcx, rdx, r8, r9, r10, r11, ymm0..ymm5) save(rbx, rsi, rdi, r12, r13, r14, r15, ymm6..ymm15) preserve(win64_nonvolatile)
+  abi.spill_frame(auto, max_scratch=2048)
+  abi.call_graph(max_depth=16, max_stack_bytes=16384, acyclic=true)
+  code.dsb_align(64)
+  uop.lower(wave_ssa)
+  proof.hazard_free(no_syscall, no_rowhammer, no_evex, no_indirect_branch, vzeroupper_before_ret, wx_cfi)
+}

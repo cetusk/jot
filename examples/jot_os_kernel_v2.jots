@@ -1,0 +1,91 @@
+@import "kernels/os_ring3_virtio.jots"
+@import "lib/strconv.jots"
+@module jot_os_kernel_v2_mod
+@unit jot_os_kernel_v2
+@cap.grant(serial, irq, mmio)
+@const bytes MsgV2Boot = utf8("[JOT-OS-V2] BOOT cr3=0x")
+@const bytes MsgV2Wx = utf8(" wx=")
+@const bytes MsgV2R3 = utf8(" ring3_virtio=0x")
+@const bytes MsgV2Pass = utf8(" PASS\r\n")
+@const bytes MsgV2Fail = utf8(" FAIL\r\n")
+@fn v2_hex(Txt:region_mut<u8,64>, v:u64) -> u64 {
+  proof.stack_bound(1024)
+  %n:u64 = call.direct(strconv_fmt_hex_u64, Txt, 64, 0, v)
+  %w:u64 = cap.hal_serial_write(Txt, %n)
+  wave.return(%w)
+}
+@fn v2_dec(Txt:region_mut<u8,64>, v:u64) -> u64 {
+  proof.stack_bound(1024)
+  %n:u64 = call.direct(strconv_fmt_u64, Txt, 64, 0, v)
+  %w:u64 = cap.hal_serial_write(Txt, %n)
+  wave.return(%w)
+}
+@fn v2_main(Pt:region_mut<u64,64>, Vq:region_mut<u64,256>, Txt:region_mut<u8,64>) -> u64 {
+  proof.stack_bound(2048)
+  %st:local_mut<u64,8> = local.buf<u64,8>()
+  %n:u64 = cap.hal_irq_stats(%st, 8)
+  %cr3:u64 = load.scalar<u64>(%st, 3)
+  %wx:u64 = load.scalar<u64>(%st, 4)
+  %dig:u64 = call.direct(os_ring3_virtio_selftest, Pt, Vq)
+  %w0:u64 = cap.hal_serial_write(MsgV2Boot, 23)
+  %x0:u64 = call.direct(v2_hex, Txt, %cr3)
+  %w1:u64 = cap.hal_serial_write(MsgV2Wx, 4)
+  %x1:u64 = call.direct(v2_dec, Txt, %wx)
+  %w2:u64 = cap.hal_serial_write(MsgV2R3, 16)
+  %x2:u64 = call.direct(v2_hex, Txt, %dig)
+  %want:u64 = const.u64(5945759555377438774)
+  %ok0:bool = cmp.eq(%wx, 1)
+  %ok1:bool = cmp.eq(%dig, %want)
+  %ok:bool = bit.and(%ok0, %ok1)
+  wave.if (%ok) -> (%rc:u64) {
+    %wp:u64 = cap.hal_serial_write(MsgV2Pass, 7)
+    %z:u64 = const.u64(0)
+    wave.yield(%z)
+  }
+  wave.else {
+    %wf:u64 = cap.hal_serial_write(MsgV2Fail, 7)
+    %e:u64 = const.u64(1)
+    wave.yield(%e)
+  }
+  wave.return(%rc)
+}
+@axiom spec(Pt:region_mut<u64,64>, Vq:region_mut<u64,256>, Txt:region_mut<u8,64>) -> u64 {
+  fp.mode(strict_ieee, ftz_daz=off)
+  axiom.grounding(dim: Pt -> Vq -> Txt -> status, map: jot_os_kernel_v2(), oracle: spec(Pt, Vq, Txt) == 0)
+  req region.disjoint_all(Pt, Vq, Txt)
+  req proof.align(Pt, 64)
+  req proof.align(Vq, 64)
+  req proof.align(Txt, 64)
+  req proof.borrow(Pt, exclusive)
+  req proof.borrow(Vq, exclusive)
+  req proof.borrow(Txt, exclusive)
+  req proof.zero_alloc()
+  ensures writes(Pt, Vq, Txt)
+}
+@topology topo(Pt, Vq, Txt) {
+  tier.residency(Pt, l1_hot)
+  tier.residency(Vq, l1_hot)
+  tier.residency(Txt, l1_hot)
+  layout.synthesize(Pt, contiguous<align=64>)
+  layout.synthesize(Vq, contiguous<align=64>)
+  layout.synthesize(Txt, contiguous<align=64>)
+  core.pin(pcore, efficiency_class > 0)
+}
+@wave pipe<W=1>(Pt, Vq, Txt) verifies_algebraic(spec) {
+  %z0:u64 = const.u64(0)
+  wave.for %i = 0 to 64 step 1 unroll(1) {
+    proof.terminates(steps = 64)
+    proof.affine_bounds(%i < 64)
+    store.scalar(Pt, %i, %z0)
+  }
+  %rc:u64 = call.direct(v2_main, Pt, Vq, Txt)
+  wave.return(%rc)
+}
+@silicon[x86_64.avx2_golden_cove] lowers(pipe<W=1>) verifies_hybrid(spec) {
+  abi.reg_graph in(Pt=>rcx, Vq=>rdx, Txt=>r8, ctx=>r9) out(result=>rax) clobber(rax, rcx, rdx, r8, r9, r10, r11, ymm0..ymm5) save(rbx, rsi, rdi, r12, r13, r14, r15, ymm6..ymm15) preserve(win64_nonvolatile)
+  abi.spill_frame(auto, max_scratch=2048)
+  abi.call_graph(max_depth=12, max_stack_bytes=8192, acyclic=true)
+  code.dsb_align(64)
+  uop.lower(wave_ssa)
+  proof.hazard_free(no_syscall, no_rowhammer, no_evex, no_indirect_branch, vzeroupper_before_ret, wx_cfi)
+}
