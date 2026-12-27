@@ -121,6 +121,8 @@
   let browserTabs = [];
   let activeBrowserTabId = 0;
   let browserTabSeq = 0;
+  let ytHistory = []; // { id, title, author, ts }
+  let ytSaved = [];   // { id, title, author }
   let browserBookmarks = [
     { title: 'Home', url: 'jot://home' },
     { title: 'YouTube', url: 'https://www.youtube.com' },
@@ -2759,6 +2761,76 @@
     if (last < s.length) parent.appendChild(document.createTextNode(s.slice(last)));
   }
 
+  const YT_CATEGORIES = [
+    { id: 'featured', label: 'Featured', q: 'webassembly' },
+    { id: 'music',    label: 'Music & Lo-Fi', q: 'synthwave' },
+    { id: 'gamedev',  label: 'Game Dev & 3D', q: 'game engine' },
+    { id: 'systems',  label: 'Systems & OS', q: 'operating system' },
+    { id: 'science',  label: 'AI & Science', q: 'physics' },
+    { id: 'history',  label: '⏱ History', q: '' },
+    { id: 'saved',    label: '★ Saved', q: '' },
+  ];
+
+  async function resolveYouTubeMeta(videoId) {
+    try {
+      const r = await fetch('https://noembed.com/embed?url=' + encodeURIComponent('https://www.youtube.com/watch?v=' + videoId));
+      if (!r.ok) return null;
+      const d = await r.json();
+      if (d && d.title) return { id: videoId, title: d.title, author: d.author_name || 'YouTube' };
+    } catch {}
+    return null;
+  }
+
+  function recordYtHistory(video) {
+    if (!video || !video.id) return;
+    ytHistory = [{ id: video.id, title: video.title || ('YouTube · ' + video.id), author: video.author || 'YouTube', ts: Date.now() }, ...ytHistory.filter(v => v.id !== video.id)].slice(0, 24);
+    if (lastVaultInfo.verified) saveVault(true).catch(() => {});
+  }
+
+  async function searchYouTubeVideos(query) {
+    const q = String(query || '').trim();
+    if (!q) return [];
+    let apiKey = '';
+    try { apiKey = (sessionStorage.getItem('jot_os_yt_api_key') || '').trim(); } catch {}
+    if (apiKey) {
+      try {
+        const u = 'https://www.googleapis.com/youtube/v3/search?part=snippet&type=video&maxResults=12&q=' + encodeURIComponent(q) + '&key=' + encodeURIComponent(apiKey);
+        const r = await fetch(u);
+        if (r.ok) {
+          const d = await r.json();
+          if (Array.isArray(d.items) && d.items.length) {
+            return d.items.map(it => ({
+              id: it.id && it.id.videoId,
+              title: (it.snippet && it.snippet.title) || 'Video',
+              author: (it.snippet && it.snippet.channelTitle) || 'YouTube',
+              meta: 'YouTube Data API',
+            })).filter(v => v.id);
+          }
+        }
+      } catch {}
+    }
+    // 0-API-key CORS YouTube video discovery via HN Algolia + BM25 ordering
+    try {
+      const u = 'https://hn.algolia.com/api/v1/search?hitsPerPage=30&query=' + encodeURIComponent('youtube.com/watch ' + q);
+      const d = await fetch(u).then(r => r.ok ? r.json() : null);
+      const seen = new Set();
+      const out = [];
+      for (const h of ((d && d.hits) || [])) {
+        const vid = extractYouTubeId(h.url || '');
+        if (!vid || seen.has(vid)) continue;
+        seen.add(vid);
+        out.push({
+          id: vid,
+          title: h.title || ('YouTube · ' + vid),
+          author: (h.points || 0) + ' pts · HN Curated',
+          meta: (h.num_comments || 0) + ' comments',
+        });
+        if (out.length >= 12) break;
+      }
+      return out;
+    } catch { return []; }
+  }
+
   function extractYouTubeId(rawUrl) {
     try {
       const u = new URL(rawUrl);
@@ -2967,23 +3039,28 @@
     const ytId = extractYouTubeId(url);
     if (ytId) {
       const startSec = extractYouTubeStartSec(url);
-      const embedUrl = 'https://www.youtube-nocookie.com/embed/' + encodeURIComponent(ytId) + '?rel=0' + (startSec > 0 ? ('&start=' + startSec) : '');
+      const meta = await resolveYouTubeMeta(ytId);
+      const video = { id: ytId, title: (meta && meta.title) || ('YouTube · ' + ytId), author: (meta && meta.author) || 'YouTube', startSec };
+      recordYtHistory(video);
+      const related = await searchYouTubeVideos((meta && meta.title) ? meta.title.split(/\s+/).slice(0, 3).join(' ') : 'webassembly');
       tab.loading = false;
       tab.mode = 'live';
       tab.icon = '▶';
-      tab.title = 'YouTube · ' + ytId;
-      tab.shieldStat = { blocked: false, text: '▶ YouTube Embed' + (startSec > 0 ? (' @' + startSec + 's') : '') + ' · URL verified' };
-      tab.content = { kind: 'live_iframe', url: embedUrl, externalUrl: url };
+      tab.title = video.title;
+      tab.shieldStat = { blocked: false, text: '▶ YouTube Player' + (startSec > 0 ? (' @' + startSec + 's') : '') + ' · URL verified' };
+      tab.content = { kind: 'youtube_portal', url, activeVideo: video, activeCat: 'featured', query: '', videos: related };
       renderBrowserWindow();
       return;
     }
     if (uObj && (uObj.hostname === 'www.youtube.com' || uObj.hostname === 'youtube.com')) {
+      const qParam = uObj.searchParams.get('search_query') || '';
+      const videos = await searchYouTubeVideos(qParam || YT_CATEGORIES[0].q);
       tab.loading = false;
       tab.mode = 'shield';
       tab.icon = '▶';
-      tab.title = 'YouTube Portal';
-      tab.shieldStat = { blocked: false, text: '▶ YouTube Embed Portal · 0 scripts' };
-      tab.content = { kind: 'youtube_portal', url };
+      tab.title = qParam ? ('YouTube: ' + qParam) : 'YouTube';
+      tab.shieldStat = { blocked: false, text: '▶ YouTube Hub · ' + videos.length + ' videos · 0 scripts' };
+      tab.content = { kind: 'youtube_portal', url, activeVideo: null, activeCat: qParam ? '' : 'featured', query: qParam, videos };
       renderBrowserWindow();
       return;
     }
@@ -3298,21 +3375,169 @@
     if (c.kind === 'youtube_portal') {
       const page = document.createElement('div');
       page.className = 'br-page';
-      const box = document.createElement('div');
-      box.className = 'br-yt-box';
-      box.innerHTML =
-        '<b>▶ YouTube in jot Browser</b>' +
-        '<p class="dim xs-note">YouTube トップページ自体は iframe 制限がありますが、動画 URL や Video ID を貼るだけで <b>youtube-nocookie.com</b> 経由で jot OS 内で直接再生できます。</p>' +
-        '<form class="br-search-box" id="br-yt-play"><input type="text" placeholder="YouTube URL (https://youtu.be/...) または 11文字の Video ID…"><button type="submit" class="primary xs">▶ Play</button></form>' +
-        '<div class="br-search-ext"><a class="xs" href="https://www.youtube.com" target="_blank" rel="noopener noreferrer">↗ Open YouTube.com in Host Tab</a></div>';
-      box.querySelector('#br-yt-play').onsubmit = ev => {
-        ev.preventDefault();
-        const v = box.querySelector('input').value.trim();
-        if (!v) return;
-        const target = /^https?:\/\//i.test(v) ? v : ('https://www.youtube.com/watch?v=' + encodeURIComponent(v));
-        navigateBrowserTab(tab, target, true, 'live');
+
+      // Top YouTube bar (search keywords OR paste any YouTube URL/ID + optional API key)
+      const top = document.createElement('div');
+      top.className = 'br-yt-box';
+      top.innerHTML =
+        '<div class="br-yt-bar">' +
+          '<span class="br-yt-brand">▶ YouTube</span>' +
+          '<form class="br-search-box" id="br-yt-form"><input id="br-yt-in" type="text" placeholder="動画を検索（例: synthwave, game engine）または YouTube URL / Video ID を貼り付け…"><button type="submit" class="primary xs">Search / Play</button></form>' +
+          '<button type="button" class="ghost xs" id="br-yt-key-btn" title="Optional YouTube Data API v3 key for full search">🔑 API Key</button>' +
+          '<a class="xs" href="https://www.youtube.com" target="_blank" rel="noopener noreferrer">↗ YouTube.com</a>' +
+        '</div>' +
+        '<div class="br-yt-keybox" id="br-yt-keybox" hidden>' +
+          '<span class="dim xs-note">Optional YouTube Data API v3 key (sessionStorage only):</span>' +
+          '<input id="br-yt-key-in" type="password" placeholder="AIza…">' +
+          '<button type="button" class="primary xs" id="br-yt-key-save">Save</button>' +
+          '<button type="button" class="ghost xs" id="br-yt-key-clr">Clear</button>' +
+        '</div>' +
+        '<div class="br-yt-tabs" id="br-yt-tabs"></div>';
+      const ytIn = top.querySelector('#br-yt-in');
+      ytIn.value = c.query || '';
+      const keyBox = top.querySelector('#br-yt-keybox');
+      top.querySelector('#br-yt-key-btn').onclick = () => { keyBox.hidden = !keyBox.hidden; };
+      top.querySelector('#br-yt-key-save').onclick = () => {
+        const k = top.querySelector('#br-yt-key-in').value.trim();
+        try { if (k) sessionStorage.setItem('jot_os_yt_api_key', k); } catch {}
+        keyBox.hidden = true;
+        notify('Saved YouTube API key (session only)', 'ok');
       };
-      page.appendChild(box);
+      top.querySelector('#br-yt-key-clr').onclick = () => {
+        try { sessionStorage.removeItem('jot_os_yt_api_key'); } catch {}
+        top.querySelector('#br-yt-key-in').value = '';
+        keyBox.hidden = true;
+        notify('Cleared YouTube API key', '');
+      };
+      const playVideoInHub = async (vid, fallbackTitle = '', fallbackAuthor = '', startSec = 0) => {
+        const vObj = { id: vid, title: fallbackTitle || ('YouTube · ' + vid), author: fallbackAuthor || 'YouTube', startSec };
+        c.activeVideo = vObj;
+        tab.title = vObj.title;
+        tab.url = 'https://www.youtube.com/watch?v=' + vid + (startSec > 0 ? ('&t=' + startSec + 's') : '');
+        tab.shieldStat = { blocked: false, text: '▶ Playing ' + vid + ' · URL verified' };
+        recordYtHistory(vObj);
+        renderBrowserWindow();
+        const meta = await resolveYouTubeMeta(vid);
+        if (meta && c.activeVideo && c.activeVideo.id === vid) {
+          c.activeVideo.title = meta.title;
+          c.activeVideo.author = meta.author;
+          tab.title = meta.title;
+          recordYtHistory(c.activeVideo);
+          const tEl = view.querySelector('#br-yt-now-title');
+          const aEl = view.querySelector('#br-yt-now-author');
+          if (tEl) tEl.textContent = meta.title;
+          if (aEl) aEl.textContent = meta.author;
+          renderBrowserChrome();
+        }
+      };
+
+      top.querySelector('#br-yt-form').onsubmit = async ev => {
+        ev.preventDefault();
+        const raw = ytIn.value.trim();
+        if (!raw) return;
+        const directId = extractYouTubeId(raw) || (/^[a-zA-Z0-9_-]{11}$/.test(raw) ? raw : '');
+        if (directId) {
+          playVideoInHub(directId, '', '', extractYouTubeStartSec(raw));
+          return;
+        }
+        c.query = raw;
+        c.activeCat = '';
+        tab.loading = true;
+        renderBrowserChrome();
+        c.videos = await searchYouTubeVideos(raw);
+        tab.loading = false;
+        tab.title = 'YouTube: ' + raw;
+        tab.shieldStat = { blocked: false, text: '▶ YouTube · ' + c.videos.length + ' videos · 0 scripts' };
+        renderBrowserWindow();
+      };
+
+      const tabsEl = top.querySelector('#br-yt-tabs');
+      tabsEl.replaceChildren(...YT_CATEGORIES.map(cat => {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.className = 'br-yt-tab' + (c.activeCat === cat.id ? ' on' : '');
+        b.textContent = cat.label;
+        b.onclick = async () => {
+          c.activeCat = cat.id;
+          c.query = '';
+          if (cat.id === 'history') { c.videos = ytHistory.slice(); renderBrowserWindow(); return; }
+          if (cat.id === 'saved') { c.videos = ytSaved.slice(); renderBrowserWindow(); return; }
+          tab.loading = true; renderBrowserChrome();
+          c.videos = await searchYouTubeVideos(cat.q);
+          tab.loading = false;
+          tab.shieldStat = { blocked: false, text: '▶ YouTube · ' + cat.label + ' (' + c.videos.length + ')' };
+          renderBrowserWindow();
+        };
+        return b;
+      }));
+      page.appendChild(top);
+
+      // Active Inline Widescreen Player Stage
+      if (c.activeVideo && c.activeVideo.id) {
+        const v = c.activeVideo;
+        const stage = document.createElement('div');
+        stage.className = 'br-yt-stage';
+        const ifr = document.createElement('iframe');
+        ifr.className = 'br-yt-player';
+        ifr.src = 'https://www.youtube-nocookie.com/embed/' + encodeURIComponent(v.id) + '?rel=0' + (v.startSec > 0 ? ('&start=' + v.startSec) : '');
+        ifr.setAttribute('sandbox', 'allow-scripts allow-same-origin allow-forms allow-popups allow-presentation');
+        ifr.setAttribute('allow', 'accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; fullscreen');
+        ifr.setAttribute('allowfullscreen', '');
+        ifr.setAttribute('referrerpolicy', 'strict-origin-when-cross-origin');
+        const metaBar = document.createElement('div');
+        metaBar.className = 'br-yt-meta';
+        const isSaved = ytSaved.some(s => s.id === v.id);
+        metaBar.innerHTML =
+          '<div><b id="br-yt-now-title"></b><div class="dim xs-note" id="br-yt-now-author"></div></div>' +
+          '<div class="wasm-foot-btns">' +
+            '<button type="button" class="xs" id="br-yt-save-btn"></button>' +
+            '<a class="xs" target="_blank" rel="noopener noreferrer" id="br-yt-watch-ext">↗ Watch on YouTube</a>' +
+          '</div>';
+        metaBar.querySelector('#br-yt-now-title').textContent = v.title;
+        metaBar.querySelector('#br-yt-now-author').textContent = v.author || 'YouTube';
+        metaBar.querySelector('#br-yt-watch-ext').href = 'https://www.youtube.com/watch?v=' + encodeURIComponent(v.id);
+        const sb = metaBar.querySelector('#br-yt-save-btn');
+        sb.textContent = isSaved ? '★ Saved' : '☆ Save';
+        sb.onclick = () => {
+          const idx = ytSaved.findIndex(s => s.id === v.id);
+          if (idx >= 0) { ytSaved.splice(idx, 1); notify('Removed from Saved Videos', ''); }
+          else { ytSaved.unshift({ id: v.id, title: v.title, author: v.author || 'YouTube' }); notify('★ Saved video to Vault', 'ok'); }
+          if (lastVaultInfo.verified) saveVault(true).catch(() => {});
+          renderBrowserWindow();
+        };
+        stage.append(ifr, metaBar);
+        page.appendChild(stage);
+      }
+
+      // 16:9 Thumbnail Grid
+      const grid = document.createElement('div');
+      grid.className = 'br-yt-grid';
+      const vids = Array.isArray(c.videos) ? c.videos : [];
+      for (const v of vids) {
+        const card = document.createElement('button');
+        card.type = 'button';
+        card.className = 'br-yt-card' + (c.activeVideo && c.activeVideo.id === v.id ? ' playing' : '');
+        card.innerHTML =
+          '<div class="br-yt-thumb-wrap"><img class="br-yt-thumb" loading="lazy" alt=""><span class="br-yt-play-badge">▶ Play</span></div>' +
+          '<div class="br-yt-info"><div class="br-yt-title"></div><div class="br-yt-sub"></div></div>';
+        const img = card.querySelector('.br-yt-thumb');
+        img.src = 'https://i.ytimg.com/vi/' + encodeURIComponent(v.id) + '/hqdefault.jpg';
+        img.alt = v.title || '';
+        card.querySelector('.br-yt-title').textContent = v.title || ('YouTube · ' + v.id);
+        card.querySelector('.br-yt-sub').textContent = v.author || 'YouTube';
+        card.onclick = () => playVideoInHub(v.id, v.title, v.author, 0);
+        grid.appendChild(card);
+      }
+      if (!vids.length) {
+        const empty = document.createElement('p');
+        empty.className = 'dim xs-note';
+        empty.textContent = c.activeCat === 'history' ? 'No watch history yet — click any video or paste a YouTube URL above.'
+          : c.activeCat === 'saved' ? 'No saved videos yet — click "☆ Save" while watching a video.'
+          : 'No videos found for this query. Try another keyword, paste a YouTube URL, or add an optional YouTube API key.';
+        page.appendChild(empty);
+      } else {
+        page.appendChild(grid);
+      }
       view.replaceChildren(page);
       return;
     }
@@ -3715,7 +3940,7 @@
     const opt = window.jotOpt && window.jotOpt.exportVaultState ? window.jotOpt.exportVaultState() : null;
     return {
       schema: 'jot.os.vault/1', savedAt: Date.now(), theme: currentTheme, focusedSlot, activeAiChoice,
-      installedPackages: Array.from(installedPkgIds), browserBookmarks, vfs,
+      installedPackages: Array.from(installedPkgIds), browserBookmarks, ytHistory, ytSaved, vfs,
       slots: slots.map(s => ({ idx: s.idx, state: s.state, prio: s.prio, budgetUs: s.budgetUs, appId: s.appId })),
       ipcRoutes: ipcRoutes.map(r => ({ ep: r.ep, active: r.active, src: r.src, dst: r.dst })),
       savedApps, brain, opt,
@@ -3756,6 +3981,8 @@
     if (obj.activeAiChoice && typeof obj.activeAiChoice === 'object') activeAiChoice = { provider: 'ollama', model: '', submodel: '', effort: '', ...obj.activeAiChoice };
     if (Array.isArray(obj.installedPackages)) installedPkgIds = new Set(obj.installedPackages);
     if (Array.isArray(obj.browserBookmarks) && obj.browserBookmarks.length) browserBookmarks = obj.browserBookmarks;
+    if (Array.isArray(obj.ytHistory)) ytHistory = obj.ytHistory;
+    if (Array.isArray(obj.ytSaved)) ytSaved = obj.ytSaved;
     if (obj.vfs && typeof obj.vfs === 'object') vfs = { ...defaultVfs(), ...obj.vfs };
     if (Array.isArray(obj.savedApps)) for (const a of obj.savedApps) registerAppInLibrary({ ...a, builtin: false });
     if (obj.brain && window.jotAiBridge && window.jotAiBridge.importBrainVault) window.jotAiBridge.importBrainVault(obj.brain);

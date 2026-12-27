@@ -1149,6 +1149,11 @@ function syncProviderFields() {
 }
 
 async function detectOllama(quiet = false) {
+  if (typeof location !== 'undefined' && !/^(localhost|127\.0\.0\.1|\[::1\])$/i.test(location.hostname)) {
+    ollamaAvailable = false;
+    ollamaModels = [];
+    return false;
+  }
   try {
     const r = await fetch('api/ollama/tags');
     if (!r.ok) throw new Error('HTTP ' + r.status);
@@ -1518,8 +1523,9 @@ async function boot() {
   if ($('tab-brain')) $('tab-brain').onclick = () => switchTab('brain');
   if ($('tab-opt')) $('tab-opt').onclick = () => switchTab('opt');
   if (typeof location !== 'undefined') {
-    if (location.hash === '#desk' || location.search.includes('view=desk')) switchTab('desk');
-    else if (location.hash === '#opt' || location.search.includes('view=opt')) switchTab('opt');
+    if (location.hash === '#opt' || location.search.includes('view=opt')) switchTab('opt');
+    else if (location.hash === '#brain' || location.search.includes('view=brain')) switchTab('brain');
+    else switchTab('desk');
   }
   const gate = op => {
     if (op !== 56) throw new Error('capability op ' + op + ' is not provided');   // hal_ticks

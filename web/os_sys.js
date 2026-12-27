@@ -218,17 +218,20 @@
       }
     } catch { /* ignore */ }
 
+    const isLoopback = /^(localhost|127\.0\.0\.1|\[::1\])$/i.test(location.hostname);
     let bridgePingMs = -1;
     let bridgeModels = [];
-    try {
-      const t0 = performance.now();
-      const r = await fetch('api/ollama/tags', { method: 'GET' });
-      if (r.ok) {
-        bridgePingMs = Math.max(1, Math.round(performance.now() - t0));
-        const j = await r.json().catch(() => ({}));
-        if (Array.isArray(j.models)) bridgeModels = j.models.map(m => m.name || m.model).filter(Boolean);
-      }
-    } catch { /* offline */ }
+    if (isLoopback) {
+      try {
+        const t0 = performance.now();
+        const r = await fetch('api/ollama/tags', { method: 'GET' });
+        if (r.ok) {
+          bridgePingMs = Math.max(1, Math.round(performance.now() - t0));
+          const j = await r.json().catch(() => ({}));
+          if (Array.isArray(j.models)) bridgeModels = j.models.map(m => m.name || m.model).filter(Boolean);
+        }
+      } catch { /* offline */ }
+    }
 
     await listAudioOutputs();
     const audio = getAudioState();
@@ -276,19 +279,22 @@
   async function scanAvailableAis() {
     const discovered = [];
     // 1. Probe loopback jotbridge / Ollama relay (/api/ollama/tags)
+    const isLoopback = /^(localhost|127\.0\.0\.1|\[::1\])$/i.test(location.hostname);
     let localModels = [];
     let relayOk = false;
     let latencyMs = 0;
-    try {
-      const t0 = performance.now();
-      const r = await fetch('api/ollama/tags');
-      if (r.ok) {
-        relayOk = true;
-        latencyMs = Math.max(1, Math.round(performance.now() - t0));
-        const data = await r.json().catch(() => ({}));
-        if (Array.isArray(data.models)) localModels = data.models.map(m => m.name || m.model).filter(Boolean);
-      }
-    } catch { /* relay offline */ }
+    if (isLoopback) {
+      try {
+        const t0 = performance.now();
+        const r = await fetch('api/ollama/tags');
+        if (r.ok) {
+          relayOk = true;
+          latencyMs = Math.max(1, Math.round(performance.now() - t0));
+          const data = await r.json().catch(() => ({}));
+          if (Array.isArray(data.models)) localModels = data.models.map(m => m.name || m.model).filter(Boolean);
+        }
+      } catch { /* relay offline */ }
+    }
 
     const cliCatalog = [
       { id: 'cli:claude', name: 'Claude Code CLI', kind: 'Subscription CLI', cost: '0 API Key' },
@@ -306,7 +312,9 @@
         cost: c.cost,
         available: found,
         latencyMs: found ? latencyMs : 0,
-        note: found ? 'Detected on local PC via jotbridge (127.0.0.1)' : (relayOk ? 'CLI not detected on PATH' : 'Start via scripts/run_os_demo.ps1'),
+        note: found ? 'Detected on local PC via jotbridge (127.0.0.1)'
+          : (!isLoopback ? 'Static Web Mode — use BYOK below or run locally via scripts/run_os_demo.ps1'
+            : (relayOk ? 'CLI not detected on PATH' : 'Start via scripts/run_os_demo.ps1')),
       });
     }
     // Also surface any extra local models (e.g., cli:mock or Ollama models like qwen2.5-coder:7b)

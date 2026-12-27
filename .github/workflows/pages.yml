@@ -1,0 +1,64 @@
+# GitHub Pages deployment for jot OS (zero-CDN, pure-.jots verified Wasm desktop OS)
+# Builds the entire 6-module Wasm OS from pure .jots sources via the minimal genesis bootstrap,
+# verifies every .wasm against JOT-WASM-CERT/1, and deploys bin/web to GitHub Pages.
+name: Deploy jot OS to GitHub Pages
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'web/**'
+      - 'os/**'
+      - 'lib/**'
+      - 'examples/app_os_*.jots'
+      - 'scripts/build_os_web.sh'
+      - '.github/workflows/pages.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build Verified Wasm jot OS
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install GCC 13
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y g++-13
+          g++-13 --version
+      - name: Pure .jots bootstrap (minimal genesis -> Stage 1 fixed point -> pure tools)
+        run: CXX=g++-13 bash scripts/bootstrap_pure.sh --out-dir bin/pure --skip-tests
+      - name: Build & JOT-WASM-CERT/1 verify all 6 Wasm OS modules
+        run: |
+          bash scripts/build_os_web.sh --tools-dir bin/pure --out-dir bin/web
+          touch bin/web/.nojekyll
+          du -sh bin/web
+          ls -lh bin/web bin/web/apps bin/web/lib
+      - name: Setup Pages
+        uses: actions/configure-pages@v5
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: bin/web
+
+  deploy:
+    name: Deploy to GitHub Pages
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-24.04
+    needs: build
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
