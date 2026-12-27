@@ -463,7 +463,7 @@
         available: found,
         latencyMs: found ? latencyMs : 0,
         note: found ? 'Detected on local PC via jotbridge (127.0.0.1)'
-          : (!isLoopback ? 'Static Web Mode — use BYOK below or run locally via scripts/run_os_demo.ps1'
+          : (!isLoopback ? 'GitHub Pages (static HTTPS) cannot run local PC CLIs for security — run scripts/run_os_demo.ps1 and open http://127.0.0.1:8780/ to use your local CLIs, or connect BYOK below'
             : (relayOk ? 'CLI not detected on PATH' : 'Start via scripts/run_os_demo.ps1')),
       });
     }
@@ -484,7 +484,29 @@
     }
 
     // 2. Check Browser-Native Built-in AI (Chrome/Edge Prompt API)
-    const hasNativeAi = typeof window.LanguageModel !== 'undefined' || (typeof window.ai !== 'undefined' && !!window.ai.languageModel);
+    let nativeAiAvail = false;
+    let nativeAiNote = 'Not exposed in this browser session';
+    try {
+      const lm = typeof window.LanguageModel !== 'undefined' ? window.LanguageModel
+        : (typeof window.ai !== 'undefined' && window.ai.languageModel ? window.ai.languageModel : null);
+      if (lm) {
+        if (typeof lm.availability === 'function') {
+          const st = await lm.availability();
+          nativeAiAvail = (st === 'available' || st === 'readily');
+          nativeAiNote = nativeAiAvail ? 'On-device Prompt API ready (no API key needed)'
+            : (st === 'downloadable' || st === 'after-download' ? 'Prompt API detected (on-device model downloadable — click Use or enable in browser flags)'
+              : (st === 'downloading' ? 'On-device model downloading in browser…' : 'Prompt API present but unavailable (' + st + ')'));
+        } else if (typeof lm.capabilities === 'function') {
+          const cap = await lm.capabilities();
+          const st = cap && cap.available ? cap.available : 'no';
+          nativeAiAvail = (st === 'readily' || st === 'available');
+          nativeAiNote = nativeAiAvail ? 'On-device Prompt API ready (no API key needed)' : ('Prompt API status: ' + st);
+        } else {
+          nativeAiAvail = true;
+          nativeAiNote = 'Prompt API detected in browser';
+        }
+      }
+    } catch { /* ignore */ }
     discovered.push({
       id: 'browser:native',
       provider: 'browser',
@@ -492,9 +514,9 @@
       name: 'Browser Built-in AI',
       kind: 'On-Device Browser API',
       cost: 'Built-in',
-      available: hasNativeAi,
+      available: nativeAiAvail,
       latencyMs: 0,
-      note: hasNativeAi ? 'Prompt API detected in browser' : 'Not exposed in this browser session',
+      note: nativeAiNote,
     });
 
     // 3. Check configured BYOK cloud keys in sessionStorage

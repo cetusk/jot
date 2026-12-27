@@ -2610,7 +2610,8 @@
     if (!sys()) return lastAiScan;
     if (aiCallInFlight) { renderAiHub(); return lastAiScan; }
     lastAiScan = await sys().scanAvailableAis();
-    const firstAvail = lastAiScan.discovered.find(d => d.available && d.provider !== 'browser');
+    const firstAvail = lastAiScan.discovered.find(d => d.available && d.provider !== 'browser')
+      || lastAiScan.discovered.find(d => d.available);
     if (firstAvail && (!activeAiChoice.model || !lastAiScan.discovered.some(d => d.model === activeAiChoice.model && d.available))) {
       activeAiChoice = defaultChoiceForAi(firstAvail);
     }
@@ -3295,7 +3296,7 @@
         '<div class="ai-card-top"><b>' + d.name + '</b><span class="ai-chip-st">' + chip + '</span></div>' +
         '<div class="dim xs-note">' + d.kind + ' · ' + d.cost + (d.latencyMs ? ' · ' + d.latencyMs + ' ms' : '') + '</div>' +
         '<div class="dim xs-note">' + d.note + '</div>';
-      if (d.available && d.provider !== 'browser') {
+      if (d.available) {
         const btn = document.createElement('button');
         btn.type = 'button';
         btn.className = isSelected ? 'good xs' : 'xs';

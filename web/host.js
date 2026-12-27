@@ -262,6 +262,28 @@ async function callAiProvider(config, messages, fetchImpl = fetch) {
   const apiKey = (config.apiKey || '').trim();
   if (!model) throw new Error('Select or enter a model name first.');
 
+  if (provider === 'browser') {
+    const api = (typeof window !== 'undefined' && window.LanguageModel)
+      ? window.LanguageModel
+      : (typeof window !== 'undefined' && window.ai && window.ai.languageModel ? window.ai.languageModel : null);
+    if (!api || typeof api.create !== 'function') {
+      throw new Error('Browser Built-in AI (Prompt API) is not available in this browser.');
+    }
+    const sysMsg = messages.filter(m => m.role === 'system').map(m => m.content).join('\n');
+    const convo = messages.filter(m => m.role !== 'system').map(m => (m.role === 'assistant' ? 'Assistant: ' : 'User: ') + m.content).join('\n\n');
+    const opts = {};
+    if (sysMsg) opts.systemPrompt = sysMsg;
+    if (config.signal) opts.signal = config.signal;
+    const session = await api.create(opts);
+    try {
+      const reply = await session.prompt(convo || 'Hello', config.signal ? { signal: config.signal } : undefined);
+      if (!reply) throw new Error('Browser Built-in AI returned an empty response');
+      return String(reply);
+    } finally {
+      try { if (session && typeof session.destroy === 'function') session.destroy(); } catch {}
+    }
+  }
+
   if (provider === 'ollama') {
     const url = config.endpoint || DEFAULT_ENDPOINTS.ollama;
     const bodyObj = { model, messages, stream: false, options: { temperature: 0.25 } };
