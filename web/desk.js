@@ -466,7 +466,7 @@
     return '/' + parts.join('/');
   }
 
-  const customDirs = new Set(['/home', '/home/Documents', '/home/Downloads', '/home/Apps']);
+  const customDirs = new Set(['/home', '/home/Desktop', '/home/Documents', '/home/Downloads', '/home/Apps']);
 
   function vfsDirs() {
     const set = new Set(customDirs);
@@ -482,6 +482,7 @@
     const np = normPath(dir, '/home');
     customDirs.add(np);
     renderFilesWindow();
+    renderDesktopIcons();
     return np;
   }
 
@@ -514,6 +515,7 @@
     const np = normPath(p, '/home');
     vfs[np] = String(content ?? '');
     renderFilesWindow();
+    renderDesktopIcons();
     return np;
   }
 
@@ -522,6 +524,7 @@
     if (Object.prototype.hasOwnProperty.call(vfs, np)) {
       delete vfs[np];
       renderFilesWindow();
+      renderDesktopIcons();
       return true;
     }
     return false;
@@ -578,9 +581,10 @@
 
   function desktopContextItems() {
     return [
-      { uiIcon: 'file-md', label: 'New Note', action: () => { const p = vfsWrite('/home/Documents/Note_' + (Object.keys(vfs).length + 1) + '.md', '# New Note\n\n'); openNotesWindow(p); } },
-      { uiIcon: 'folder-plus', label: 'New Folder', action: () => { vfsMkdir(vfsCwd + '/Folder_' + (vfsDirs().length + 1)); openFilesWindow(); } },
-      { uiIcon: 'download', label: 'Import File from Local PC…', action: () => importLocalFilesToVfs(vfsCwd) },
+      { uiIcon: 'file-md', label: 'New Note on Desktop', action: () => { const p = vfsWrite('/home/Desktop/Note_' + (Object.keys(vfs).length + 1) + '.md', '# New Note\n\n'); openNotesWindow(p); } },
+      { uiIcon: 'zap', label: 'New .jots App on Desktop', action: () => { const n = Object.keys(vfs).filter(k => k.endsWith('.jots')).length + 1; const p = vfsWrite('/home/Desktop/MyApp_' + n + '.jots', JOTS_STARTER_TEMPLATE.replace(/hello_wave/g, 'my_app_' + n)); openNotesWindow(p); } },
+      { uiIcon: 'folder-plus', label: 'New Folder on Desktop', action: () => { vfsMkdir('/home/Desktop/Folder_' + (vfsDirs().length + 1)); } },
+      { uiIcon: 'download', label: 'Import File to Desktop…', action: () => importLocalFilesToVfs('/home/Desktop') },
       { sep: true },
       { uiIcon: 'terminal', label: 'Open Terminal', hint: 'Shell', action: () => openApp('terminal') },
       { uiIcon: 'sparkles', label: 'AI Assistant · Chat & Build', action: () => openApp('ai') },
@@ -3213,31 +3217,38 @@
     }));
   }
 
-  // ---- 5. Graphical Resource Monitor (Live Charts + 64-Frame PMM Grid + Security Audits) -----------------------
+  // ---- 5. Rich Resource Monitor & Security Telemetry Dashboard -------------------------------------------------
   function openMonitorWindow() {
-    const win = createOrFocusWindow({ id: 'monitor', appId: 'monitor', kind: 'native', title: 'Resource Monitor & Shield', icon: '◈', w: 740, h: 530, x: 180, y: 36 });
+    const win = createOrFocusWindow({ id: 'monitor', appId: 'monitor', kind: 'native', title: 'Resource Monitor & Shield', icon: '◈', w: 820, h: 580, x: 160, y: 28 });
     if (!win.bodyEl.dataset.wired) {
       win.bodyEl.dataset.wired = '1';
       win.bodyEl.innerHTML =
         '<div class="mon-wrap">' +
           '<div class="desk-kpis">' +
-            '<div><dt>ACTIVE APPS</dt><dd id="desk-kpi-active">0 / 4</dd></div>' +
-            '<div><dt>FRAME RATE</dt><dd id="desk-kpi-fps">60 FPS</dd></div>' +
-            '<div><dt>SCHEDULER</dt><dd id="desk-kpi-sched">0</dd></div>' +
-            '<div><dt>IPC SHIELD</dt><dd id="desk-kpi-ipc">0 / 0</dd></div>' +
-            '<div><dt>EXEC TIME</dt><dd id="desk-kpi-exec">0 us</dd></div>' +
-            '<div><dt>PMM FRAMES</dt><dd id="desk-kpi-pmm">0 / 64</dd></div>' +
+            '<div class="kpi-c k-fps"><dt>' + icUi('activity', 11) + ' FRAME RATE</dt><dd id="desk-kpi-fps">60 FPS</dd><small id="desk-kpi-fps-sub">0 dropped · 16.7 ms</small></div>' +
+            '<div class="kpi-c k-cpu"><dt>' + icUi('zap', 11) + ' WASM COMPUTE</dt><dd id="desk-kpi-exec">0 us</dd><small id="desk-kpi-exec-sub">0.0% of 16.6 ms budget</small></div>' +
+            '<div class="kpi-c k-app"><dt>' + icUi('grid', 11) + ' ACTIVE SANDBOXES</dt><dd id="desk-kpi-active">0 / 4</dd><small id="desk-kpi-sched">0 ctx switches</small></div>' +
+            '<div class="kpi-c k-ipc"><dt>' + icUi('shield-ok', 11) + ' IPC SHIELD</dt><dd id="desk-kpi-ipc">0 ok</dd><small id="desk-kpi-ipc-sub">0 attacks blocked</small></div>' +
+            '<div class="kpi-c k-mem"><dt>' + icUi('layers', 11) + ' KERNEL MEMORY</dt><dd id="desk-kpi-pmm">0 / 64</dd><small>IPC frames · 0 leaks</small></div>' +
+            '<div class="kpi-c k-vlt"><dt>' + icUi('lock', 11) + ' VAULT SHA-256</dt><dd id="desk-kpi-vlt">Ready</dd><small id="desk-kpi-vlt-sub">0 files</small></div>' +
           '</div>' +
           '<div class="mon-charts">' +
-            '<div class="mon-sec"><h3>Real-Time Frame Pacing (amber ms) &amp; Wasm Compute (teal us)</h3><canvas id="mon-graph" width="420" height="96"></canvas></div>' +
-            '<div class="mon-sec"><h3>Kernel Memory Map (4 Task Arenas + 64 IPC Frames)</h3><div id="mon-pmm-grid" class="pmm-grid"></div></div>' +
+            '<div class="mon-sec">' +
+              '<div class="mon-sec-hd"><h3>Real-Time Performance Telemetry</h3><div class="mon-legend"><span class="lg-amb">● Frame ms</span><span class="lg-tea">● Wasm us</span><span class="dim">--- 60 Hz target</span></div></div>' +
+              '<canvas id="mon-graph" width="520" height="132"></canvas>' +
+            '</div>' +
+            '<div class="mon-sec">' +
+              '<div class="mon-sec-hd"><h3>Kernel Memory Map</h3><div class="mon-legend"><span class="lg-tea">■ Arena</span><span class="lg-amb">■ IPC</span><span class="dim">■ Free</span></div></div>' +
+              '<div id="mon-pmm-grid" class="pmm-grid"></div>' +
+              '<div id="mon-mem-summary" class="dim xs-note mon-mem-sub">64 zero-alloc kernel page frames</div>' +
+            '</div>' +
           '</div>' +
-          '<p id="desk-status" class="desk-banner-msg">All apps mathematically proven safe.</p>' +
+          '<p id="desk-status" class="desk-banner-msg">All running apps are formally verified (JOT-WASM-CERT/1 · zero_alloc).</p>' +
           '<div id="desk-esc-alert" class="desk-esc-alert" hidden><span id="desk-esc-msg"></span><button id="desk-esc-go" type="button" class="primary xs">Auto-Optimize with AI</button></div>' +
-          '<div class="mon-sec"><h3>Running Sandboxed Processes</h3><div id="mon-procs" class="mon-procs"></div></div>' +
+          '<div class="mon-sec"><div class="mon-sec-hd"><h3>Running Sandboxed Processes (4 Isolated Wasm Slots)</h3><span class="dim xs-note">Click Focus / Pause / Tune / Stop</span></div><div id="mon-procs" class="mon-procs"></div></div>' +
           '<div class="mon-split">' +
             '<div class="mon-sec">' +
-              '<h3>Capability IPC &amp; Isolation Test</h3>' +
+              '<h3>Capability IPC &amp; Isolation Audit</h3>' +
               '<div class="ipc-row"><b>ep0</b> <select id="desk-ipc-src-0"><option value="0">Slot 0</option><option value="1">Slot 1</option><option value="2">Slot 2</option><option value="3">Slot 3</option></select> → <select id="desk-ipc-dst-0"><option value="0">Slot 0</option><option value="1" selected>Slot 1</option><option value="2">Slot 2</option><option value="3">Slot 3</option></select> <button id="desk-ipc-toggle-0" type="button" class="xs">Grant</button></div>' +
               '<p id="desk-ipc-st-0" class="dim xs-note">Disconnected</p>' +
               '<div class="mcp-row"><button id="desk-ipc-forge" type="button" class="warn-btn xs">Test Forged IPC Attack</button><button id="mon-open-opt" type="button" class="xs">Self-Optimizer Lab</button></div>' +
@@ -3272,12 +3283,42 @@
       win.bodyEl.querySelector('#desk-vault-clear').onclick = async () => {
         await storageClearVault();
         lastVaultInfo = { verified: false, sha256: '', savedAt: 0, apps: 0, elites: 0 };
-        notify('Vault cleared', ''); renderMonitorWindow();
+        notify('Vault cleared', ''); renderMonitorWindow(true);
       };
       win.bodyEl.querySelector('#desk-esc-go').onclick = () => optimizeSlotWithAi(dk ? dk.num(DW.escSlot) : focusedSlot);
       win.bodyEl.querySelector('#mon-open-opt').onclick = () => window.__jotSwitchTab && window.__jotSwitchTab('opt');
+
+      // Pre-build 64 PMM cells once so we never recreate 64 DOM elements every 133ms
+      const pmmEl = $('mon-pmm-grid');
+      if (pmmEl) {
+        pmmEl.replaceChildren(...Array.from({ length: 64 }, (_, i) => Object.assign(document.createElement('i'), { className: 'pmm-c', title: 'Frame #' + i })));
+      }
+      // Pre-build 4 stable process rows so clicking buttons inside Monitor NEVER misses!
+      const procs = $('mon-procs');
+      if (procs) {
+        procs.replaceChildren(...slots.map(s => {
+          const row = document.createElement('div');
+          row.className = 'mon-proc-row';
+          row.id = 'mon-proc-' + s.idx;
+          row.innerHTML =
+            '<div class="mon-proc-id"><span class="mon-slot-num">#' + s.idx + '</span><span class="mon-proc-ic"></span><b class="mon-proc-name">Empty</b><span class="mon-proc-st">IDLE</span></div>' +
+            '<div class="proc-bar"><span class="proc-fill"></span></div>' +
+            '<span class="mon-proc-us dim">idle</span>' +
+            '<div class="mon-proc-acts">' +
+              '<button type="button" class="ghost xs" data-act="focus" hidden>Focus</button>' +
+              '<button type="button" class="ghost xs" data-act="pause" hidden>Pause</button>' +
+              '<button type="button" class="xs" data-act="tune" hidden>Tune</button>' +
+              '<button type="button" class="ghost xs" data-act="stop" hidden>×</button>' +
+            '</div>';
+          row.querySelector('[data-act="focus"]').onclick = () => { const w = windows.get('wasm-' + s.idx); if (w) { w.minimized = false; w.el.hidden = false; focusWindow(w.id); } };
+          row.querySelector('[data-act="pause"]').onclick = () => togglePauseSlot(s.idx);
+          row.querySelector('[data-act="tune"]').onclick = () => optimizeSlotWithAi(s.idx);
+          row.querySelector('[data-act="stop"]').onclick = () => closeSlot(s.idx);
+          return row;
+        }));
+      }
     }
-    renderMonitorWindow();
+    renderMonitorWindow(true);
     return win;
   }
 
@@ -3286,98 +3327,131 @@
     if (!cv) return;
     const ctx = cv.getContext('2d');
     const w = cv.width, h = cv.height;
-    ctx.fillStyle = '#070a10';
+    ctx.fillStyle = '#06090f';
     ctx.fillRect(0, 0, w, h);
-    ctx.strokeStyle = 'rgba(255,255,255,0.06)';
+    ctx.strokeStyle = 'rgba(255,255,255,0.05)';
     ctx.lineWidth = 1;
-    for (let y = 24; y < h; y += 24) { ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(w, y); ctx.stroke(); }
-    // 16.6 ms reference dashed line
-    const y16 = h - 8 - (16.67 / 33.33) * (h - 22);
-    ctx.strokeStyle = 'rgba(240,168,72,0.22)';
+    for (let y = 26; y < h; y += 26) { ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(w, y); ctx.stroke(); }
+    for (let x = 65; x < w; x += 65) { ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, h); ctx.stroke(); }
+
+    // 16.67 ms (60 Hz) dashed target reference line
+    const y16 = h - 10 - (16.67 / 33.33) * (h - 28);
+    ctx.save();
+    ctx.setLineDash([4, 4]);
+    ctx.strokeStyle = 'rgba(240,168,72,0.34)';
     ctx.beginPath(); ctx.moveTo(0, y16); ctx.lineTo(w, y16); ctx.stroke();
+    ctx.restore();
+
     if (resHistory.length >= 2) {
-      // Amber trace: real-time frame pacing (ms, 0..33.3 ms) — always visibly alive at 60 Hz!
-      ctx.strokeStyle = '#f0a848'; ctx.lineWidth = 1.6; ctx.beginPath();
+      const n = resHistory.length - 1;
+      // Amber area + stroke: Frame pacing (ms)
+      ctx.beginPath();
       resHistory.forEach((pt, i) => {
-        const x = (i / Math.max(1, resHistory.length - 1)) * w;
-        const clampedMs = Math.max(0, Math.min(33.33, pt.frameMs || 16.67));
-        const y = h - 8 - (clampedMs / 33.33) * (h - 22);
+        const x = (i / n) * w;
+        const y = h - 10 - (Math.max(0, Math.min(33.33, pt.frameMs || 16.67)) / 33.33) * (h - 28);
         if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
       });
-      ctx.stroke();
-      // Teal trace: sandboxed Wasm compute time (us)
+      const gAmb = ctx.createLinearGradient(0, 16, 0, h);
+      gAmb.addColorStop(0, 'rgba(240, 168, 72, 0.24)'); gAmb.addColorStop(1, 'rgba(240, 168, 72, 0.01)');
+      ctx.strokeStyle = '#f0a848'; ctx.lineWidth = 1.8; ctx.stroke();
+      ctx.lineTo(w, h); ctx.lineTo(0, h); ctx.closePath();
+      ctx.fillStyle = gAmb; ctx.fill();
+
+      // Teal area + stroke: Wasm Compute (us)
       const maxUs = Math.max(500, ...resHistory.map(r => r.totalUs));
-      ctx.strokeStyle = '#48d4ba'; ctx.lineWidth = 1.8; ctx.beginPath();
+      ctx.beginPath();
       resHistory.forEach((pt, i) => {
-        const x = (i / Math.max(1, resHistory.length - 1)) * w;
-        const y = h - 8 - (pt.totalUs / maxUs) * (h - 22);
+        const x = (i / n) * w;
+        const y = h - 10 - (pt.totalUs / maxUs) * (h - 28);
         if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
       });
-      ctx.stroke();
+      const gTea = ctx.createLinearGradient(0, 16, 0, h);
+      gTea.addColorStop(0, 'rgba(72, 212, 186, 0.32)'); gTea.addColorStop(1, 'rgba(72, 212, 186, 0.01)');
+      ctx.strokeStyle = '#48d4ba'; ctx.lineWidth = 2.0; ctx.stroke();
+      ctx.lineTo(w, h); ctx.lineTo(0, h); ctx.closePath();
+      ctx.fillStyle = gTea; ctx.fill();
     }
     const last = resHistory[resHistory.length - 1];
-    ctx.font = '10px ui-monospace, Consolas, monospace';
+    ctx.font = '600 10.5px ui-monospace, Consolas, monospace';
     ctx.fillStyle = '#f0a848';
-    ctx.fillText('Frame ' + (last ? last.frameMs.toFixed(1) : '16.7') + 'ms', 6, 12);
+    ctx.fillText('Frame ' + (last ? last.frameMs.toFixed(1) : '16.7') + ' ms', 8, 14);
     ctx.fillStyle = '#48d4ba';
-    ctx.fillText('Wasm ' + (last ? last.totalUs : 0) + 'us', 105, 12);
+    ctx.fillText('Wasm ' + (last ? last.totalUs : 0) + ' us', 118, 14);
     ctx.fillStyle = '#8fa3bd';
-    ctx.fillText('Tick #' + (dk ? dk.num(DW.ticks) : 0), w - 92, 12);
+    ctx.fillText('Tick #' + (dk ? dk.num(DW.ticks) : 0), w - 96, 14);
   }
 
-  function renderMonitorWindow() {
+  function renderMonitorWindow(force = false) {
     if (!dk) return;
-    if ($('desk-kpi-active')) $('desk-kpi-active').textContent = dk.num(DW.activeSlots) + ' / 4';
-    if ($('desk-kpi-fps')) $('desk-kpi-fps').textContent = deskFps + ' FPS · ' + deskDropped + ' drop';
-    if ($('desk-kpi-sched')) $('desk-kpi-sched').textContent = dk.num(DW.switches).toLocaleString('en');
-    if ($('desk-kpi-ipc')) $('desk-kpi-ipc').textContent = dk.num(DW.ipcDelivered) + ' ok / ' + dk.num(DW.ipcRefused) + ' blk';
+    renderStatusBarPills();
+    const monWin = windows.get('monitor');
+    if (!force && (!monWin || monWin.minimized)) return;
+
+    const totalUs = dk.num(DW.totalExecUs);
+    const budgetPct = Math.min(100, (totalUs / 16667) * 100);
+    const activeCnt = dk.num(DW.activeSlots);
+    const lastPt = resHistory[resHistory.length - 1];
+
+    if ($('desk-kpi-fps')) $('desk-kpi-fps').textContent = deskFps + ' FPS';
+    if ($('desk-kpi-fps-sub')) $('desk-kpi-fps-sub').textContent = deskDropped + ' dropped · ' + (lastPt ? lastPt.frameMs.toFixed(1) : '16.7') + ' ms';
+    if ($('desk-kpi-exec')) $('desk-kpi-exec').textContent = totalUs + ' us';
+    if ($('desk-kpi-exec-sub')) $('desk-kpi-exec-sub').textContent = budgetPct.toFixed(1) + '% of 16.6 ms budget';
+    if ($('desk-kpi-active')) $('desk-kpi-active').textContent = activeCnt + ' / 4';
+    if ($('desk-kpi-sched')) $('desk-kpi-sched').textContent = dk.num(DW.switches).toLocaleString('en') + ' switches';
+    if ($('desk-kpi-ipc')) $('desk-kpi-ipc').textContent = dk.num(DW.ipcDelivered) + ' ok';
+    if ($('desk-kpi-ipc-sub')) $('desk-kpi-ipc-sub').textContent = dk.num(DW.ipcRefused) + ' attacks blocked';
     if ($('desk-kpi-pmm')) $('desk-kpi-pmm').textContent = dk.num(DW.pmmInUse) + ' / 64';
-    if ($('desk-kpi-exec')) $('desk-kpi-exec').textContent = dk.num(DW.totalExecUs) + ' us';
+    if ($('desk-kpi-vlt')) $('desk-kpi-vlt').textContent = lastVaultInfo.verified ? 'VERIFIED' : 'Unsaved';
+    if ($('desk-kpi-vlt-sub')) $('desk-kpi-vlt-sub').textContent = Object.keys(vfs).length + ' workspace files';
 
     drawResourceGraph();
     const pmmEl = $('mon-pmm-grid');
-    if (pmmEl) {
+    if (pmmEl && pmmEl.children.length === 64) {
       const bm = dk.pmmBitmap();
-      const cells = [];
+      let arenaCnt = 0, ipcCnt = 0;
       for (let i = 0; i < 64; i++) {
-        const d = document.createElement('i');
+        const d = pmmEl.children[i];
         const ipcUsed = ((bm >> BigInt(i)) & 1n) === 1n;
         const slotIdx = Math.floor(i / 4);
         const arenaActive = i < 16 && slots[slotIdx] && slots[slotIdx].state > 0;
-        d.className = 'pmm-c' + (ipcUsed ? ' used' : arenaActive ? ' slot-arena' : '');
-        d.title = ipcUsed ? 'IPC Frame #' + i + ' (in use)' : arenaActive ? 'Task Slot #' + slotIdx + ' Wasm Arena' : 'Free Kernel Frame #' + i;
-        cells.push(d);
+        if (ipcUsed) ipcCnt++; else if (arenaActive) arenaCnt++;
+        const cls = 'pmm-c' + (ipcUsed ? ' used' : arenaActive ? ' slot-arena' : '');
+        if (d.className !== cls) d.className = cls;
       }
-      pmmEl.replaceChildren(...cells);
+      if ($('mon-mem-summary')) $('mon-mem-summary').textContent = arenaCnt + ' arena · ' + ipcCnt + ' IPC · ' + (64 - arenaCnt - ipcCnt) + ' free frames';
     }
 
-    const procs = $('mon-procs');
-    if (procs) {
-      procs.replaceChildren(...slots.map(s => {
-        const row = document.createElement('div');
-        row.className = 'mon-proc-row';
-        const pct = s.state === 1 ? Math.min(100, Math.max(5, Math.round(s.execUs / 12))) : 0;
-        const nameEl = document.createElement('span');
-        nameEl.innerHTML = '<b>#' + s.idx + '</b> ' + (s.state > 0 ? s.icon : '◇') + ' ' + (s.state > 0 ? s.label : 'Empty');
-        const barEl = document.createElement('div');
-        barEl.className = 'proc-bar';
-        const fillEl = document.createElement('span');
-        fillEl.className = 'proc-fill';
-        fillEl.style.width = pct + '%'; // CSSOM assignment (CSP style-src 'self' compliant!)
-        barEl.appendChild(fillEl);
-        const statEl = document.createElement('span');
-        statEl.className = 'dim';
-        statEl.textContent = s.state === 1 ? s.execUs + ' us' : (s.state === 2 && s.source ? 'paused' : 'idle');
-        row.append(nameEl, barEl, statEl);
-        if (s.state > 0 && s.source) {
-          const b = document.createElement('button');
-          b.type = 'button'; b.className = 'xs'; b.textContent = '⚡ Tune';
-          b.onclick = () => optimizeSlotWithAi(s.idx);
-          row.appendChild(b);
-        }
-        return row;
-      }));
+    for (const s of slots) {
+      const row = $('mon-proc-' + s.idx);
+      if (!row) continue;
+      const active = s.state > 0;
+      const pct = s.state === 1 ? Math.min(100, Math.max(6, Math.round((s.execUs / 1600) * 100))) : 0;
+      const icEl = row.querySelector('.mon-proc-ic');
+      const icKey = active ? (s.appId || 'custom') : 'empty';
+      if (icEl && icEl.dataset.k !== icKey) {
+        icEl.dataset.k = icKey;
+        icEl.innerHTML = active ? icApp(s.appId || 'custom', 18) : icUi('package', 15);
+      }
+      const nm = row.querySelector('.mon-proc-name');
+      if (nm) nm.textContent = active ? s.label : 'Empty Slot';
+      const st = row.querySelector('.mon-proc-st');
+      if (st) {
+        const modeTag = (s.gpuEnabled && s.gpuRenderer) ? s.gpuModeLabel : 'CPU';
+        st.textContent = s.state === 1 ? ('RUN · ' + modeTag) : s.state === 2 ? 'PAUSED' : 'IDLE';
+        st.className = 'mon-proc-st ' + (s.state === 1 ? 'st-run' : s.state === 2 ? 'st-pau' : 'st-idl');
+      }
+      const fill = row.querySelector('.proc-fill');
+      if (fill) fill.style.width = pct + '%';
+      const usEl = row.querySelector('.mon-proc-us');
+      if (usEl) usEl.textContent = s.state === 1 ? (s.execUs + ' us') : s.state === 2 ? 'paused' : 'idle';
+      row.querySelector('[data-act="focus"]').hidden = !active;
+      const pb = row.querySelector('[data-act="pause"]');
+      pb.hidden = !active;
+      if (active) pb.textContent = s.state === 2 ? 'Resume' : 'Pause';
+      row.querySelector('[data-act="tune"]').hidden = !(active && s.source);
+      row.querySelector('[data-act="stop"]').hidden = !active;
     }
+
     const r0 = ipcRoutes[0];
     if ($('desk-ipc-st-0')) $('desk-ipc-st-0').textContent = r0.active ? 'GRANTED (Slot ' + r0.src + ' → Slot ' + r0.dst + ' · ' + dk.num(DW.ipcBase + 7) + ' msgs)' : 'Revoked';
     if ($('desk-ipc-toggle-0')) $('desk-ipc-toggle-0').textContent = r0.active ? 'Revoke' : 'Grant';
@@ -3391,7 +3465,6 @@
       $('desk-esc-alert').hidden = !esc;
       if (esc) $('desk-esc-msg').textContent = 'Slot #' + dk.num(DW.escSlot) + ' (' + slots[dk.num(DW.escSlot)].label + ') needs tuning';
     }
-    renderStatusBarPills();
     drainDeskLog();
   }
 
@@ -3413,7 +3486,13 @@
     ul.scrollTop = ul.scrollHeight;
   }
 
-  // ---- 6. Devices & Interfaces Window (Live Hardware & Local Link Recognition) ---------------------------------
+  // ---- 6. Visual Devices & Interfaces Hardware Cockpit ---------------------------------------------------------
+  function cleanGpuName(raw) {
+    const s = String(raw || 'GPU');
+    const m = s.match(/ANGLE\s*\([^,]+,\s*([^(]+?)(?:\s*\(0x[0-9a-f]+\))?(?:\s+Direct3D|\s+Vulkan|\s+OpenGL|\))/i);
+    return m ? m[1].trim() : s.slice(0, 48);
+  }
+
   async function refreshDevices() {
     if (!sys()) return null;
     lastHwProbe = await sys().probeInterfaces(deskFps);
@@ -3422,12 +3501,13 @@
   }
 
   function openDevicesWindow() {
-    const win = createOrFocusWindow({ id: 'devices', appId: 'devices', kind: 'native', title: 'Devices & Interfaces', icon: '⏣', w: 610, h: 460, x: 240, y: 64 });
+    const win = createOrFocusWindow({ id: 'devices', appId: 'devices', kind: 'native', title: 'Devices & Interfaces', icon: '⏣', w: 760, h: 520, x: 200, y: 44 });
     if (!win.bodyEl.dataset.wired) {
       win.bodyEl.dataset.wired = '1';
       win.bodyEl.innerHTML =
         '<div class="hub-wrap">' +
-          '<div class="hub-head"><div><b>Detected Hardware &amp; Browser Interfaces</b><p class="dim xs-note">Live capabilities probed from your machine &amp; loopback local bridge.</p></div><button type="button" class="primary xs" id="dev-scan">↻ Re-probe</button></div>' +
+          '<div class="hub-head"><div><b>Hardware &amp; System Interfaces</b><p class="dim xs-note">Live GPU, CPU, Studio Audio, Gamepad HID, Local Bridge &amp; Storage telemetry.</p></div><button type="button" class="primary xs ic-btn" id="dev-scan">' + icUi('refresh', 12) + '<span>Re-probe</span></button></div>' +
+          '<div id="dev-summary" class="dev-summary"></div>' +
           '<div id="dev-grid" class="dev-grid"></div>' +
         '</div>';
       win.bodyEl.querySelector('#dev-scan').onclick = () => refreshDevices();
@@ -3438,26 +3518,121 @@
   }
 
   function renderDevicesWindow() {
-    const grid = $('dev-grid');
+    const grid = $('dev-grid'), sum = $('dev-summary');
     if (!grid || !lastHwProbe) return;
     const h = lastHwProbe;
     const padLive = sys() ? sys().pollGamepads() : { connected: false, pads: [] };
     const sinkCount = (h.audio.outputs && h.audio.outputs.length) || 1;
+    const gpuShort = cleanGpuName(h.display.gpu.renderer);
+    const storPct = h.localLink.storage.quotaMB > 0 ? Math.min(100, (h.localLink.storage.usageMB / h.localLink.storage.quotaMB) * 100) : 0;
+
+    if (sum) {
+      const pills = [
+        { ok: true, ic: 'zap', txt: gpuShort + ' (' + h.display.gpu.api + ')' },
+        { ok: true, ic: 'cpu', txt: h.cpu.cores + ' Cores' + (h.cpu.memoryGB ? (' · ' + h.cpu.memoryGB + ' GB') : '') + (h.cpu.wasmSimd ? ' · SIMD128' : '') },
+        { ok: !h.audio.muted, ic: h.audio.muted ? 'volume-mute' : 'volume-on', txt: h.audio.muted ? 'Audio Muted' : ('Audio ' + h.audio.volume + '% · 44.1 kHz') },
+        { ok: h.localLink.bridgeConnected, ic: 'globe', txt: h.localLink.bridgeConnected ? ('Bridge ONLINE · ' + h.localLink.bridgePingMs + ' ms') : 'Static Web Mode' },
+      ];
+      sum.replaceChildren(...pills.map(p => {
+        const el = document.createElement('div');
+        el.className = 'dev-sum-pill' + (p.ok ? ' ok' : '');
+        el.innerHTML = icUi(p.ic, 13) + '<span></span>';
+        el.querySelector('span').textContent = p.txt;
+        return el;
+      }));
+    }
+
     const cards = [
-      ['CPU & Compute', h.cpu.cores + ' logical cores · ' + (h.cpu.memoryGB ? h.cpu.memoryGB + ' GB RAM' : 'RAM hidden'), 'Platform: ' + h.cpu.platform + ' · Wasm SIMD: ' + (h.cpu.wasmSimd ? 'Supported' : 'No')],
-      ['Graphics / GPU', h.display.gpu.api + ' · ' + h.display.gpu.vendor, h.display.gpu.renderer],
-      ['Display & HD ABI', h.display.viewport + ' viewport (screen ' + h.display.screen + ')', 'DPR ' + h.display.dpr + 'x · Live ' + h.display.fps + ' FPS · ABI v3 640×360 HD ready'],
-      ['Audio Output (Speakers / Earphones)', h.audio.sampleRate + ' Hz WebAudio · ' + sinkCount + ' output device(s)', 'Volume: ' + h.audio.volume + '% · ' + (h.audio.muted ? 'Muted' : 'Active') + ' · Switchable: ' + (h.audio.sinkSupported ? 'Yes (in 🔊 Volume)' : 'Browser default')],
-      ['Gamepad & HID Input', padLive.connected ? '🎮 ' + padLive.pads[0].id : 'Keyboard · Pointer' + (h.input.touch ? ' · Touch' : ''), padLive.connected ? ('Stick (' + padLive.pads[0].ax + ', ' + padLive.pads[0].ay + ') · Buttons: ' + (padLive.pads[0].pressed.join(', ') || 'idle')) : 'Plug in Xbox / PlayStation / Switch / USB pad & press any button'],
-      ['Local PC Bridge', h.localLink.bridgeConnected ? 'ONLINE (' + h.localLink.bridgePingMs + ' ms loopback)' : 'Offline (start run_os_demo.ps1)', 'Host: ' + h.localLink.hostOrigin + ' · AIs: ' + (h.localLink.bridgeModels.join(', ') || 'none')],
-      ['Local Storage & Sync', 'Storage: ' + h.localLink.storage.usageMB + ' / ' + h.localLink.storage.quotaMB + ' MB', 'Drag-Drop: Yes · Clipboard API: ' + (h.localLink.clipboardApi ? 'Ready' : 'No') + ' · FS Access: ' + (h.localLink.fileSystemAccess ? 'Yes' : 'Fallback')],
+      {
+        ic: 'zap', accent: 'teal', title: 'Graphics & Display',
+        badge: h.display.gpu.api === 'WebGL 2.0' ? 'HDR 3D READY' : h.display.gpu.api, badgeOk: h.display.gpu.api === 'WebGL 2.0',
+        main: gpuShort,
+        specs: [
+          ['Display', h.display.screen + ' · DPR ' + h.display.dpr + 'x'],
+          ['Viewport', h.display.viewport + ' @ ' + h.display.fps + ' FPS'],
+        ],
+        note: h.display.gpu.renderer,
+      },
+      {
+        ic: 'cpu', accent: 'amber', title: 'CPU & Wasm Compute',
+        badge: h.cpu.wasmSimd ? 'SIMD128 ON' : 'SCALAR', badgeOk: h.cpu.wasmSimd,
+        main: h.cpu.cores + ' Logical Cores' + (h.cpu.memoryGB ? (' · ' + h.cpu.memoryGB + ' GB RAM') : ''),
+        specs: [
+          ['Platform', h.cpu.platform],
+          ['Isolation', '4 Zero-Alloc Wasm Arenas'],
+        ],
+        note: 'Verified pure-.jots kernels + deterministic 60 Hz scheduler',
+      },
+      {
+        ic: h.audio.muted ? 'volume-mute' : 'volume-on', accent: 'violet', title: 'Studio Audio Engine',
+        badge: h.audio.muted ? 'MUTED' : ('ACTIVE ' + h.audio.volume + '%'), badgeOk: !h.audio.muted,
+        main: (h.audio.sampleRate / 1000).toFixed(1) + ' kHz Mastering Bus · ' + sinkCount + ' Output',
+        bar: { pct: h.audio.muted ? 0 : h.audio.volume, label: 'Master Level' },
+        specs: [
+          ['DSP Chain', 'EQ + Haas Stereo + Hall Reverb + Limiter'],
+          ['Output Switch', h.audio.sinkSupported ? 'Supported (in Volume menu)' : 'Browser default'],
+        ],
+      },
+      {
+        ic: 'gamepad', accent: 'blue', title: 'Gamepad & HID Input',
+        badge: padLive.connected ? 'PAD CONNECTED' : 'STANDBY', badgeOk: padLive.connected,
+        main: padLive.connected ? padLive.pads[0].id.slice(0, 38) : ('Keyboard · Pointer' + (h.input.touch ? ' · Touch' : '')),
+        specs: padLive.connected
+          ? [['Analog Stick', '(' + padLive.pads[0].ax + ', ' + padLive.pads[0].ay + ')'], ['Buttons', padLive.pads[0].pressed.join(', ') || 'idle']]
+          : [['Controllers', 'Xbox / PlayStation / Switch / USB HID'], ['Tip', 'Connect pad & press any button to activate']],
+      },
+      {
+        ic: 'globe', accent: 'teal', title: 'Local PC Bridge & AI',
+        badge: h.localLink.bridgeConnected ? ('ONLINE · ' + h.localLink.bridgePingMs + ' ms') : 'STATIC MODE', badgeOk: h.localLink.bridgeConnected,
+        main: h.localLink.bridgeConnected ? (h.localLink.bridgeModels.length + ' Local AI Engine(s) Linked') : 'Running Standalone in Browser',
+        specs: [
+          ['Origin', h.localLink.hostOrigin],
+          ['Engines', h.localLink.bridgeModels.length ? h.localLink.bridgeModels.join(', ') : 'Use BYOK in AI Hub or run locally'],
+        ],
+      },
+      {
+        ic: 'lock', accent: 'amber', title: 'Storage & Vault Sync',
+        badge: lastVaultInfo.verified ? 'SHA-256 SEALED' : 'READY', badgeOk: lastVaultInfo.verified,
+        main: h.localLink.storage.usageMB + ' MB / ' + h.localLink.storage.quotaMB.toLocaleString('en') + ' MB',
+        bar: { pct: Math.max(2, storPct), label: 'Browser Quota Used' },
+        specs: [
+          ['Local Sync', 'Drag-Drop · Clipboard: ' + (h.localLink.clipboardApi ? 'Ready' : 'No') + ' · FS API: ' + (h.localLink.fileSystemAccess ? 'Yes' : 'Fallback')],
+          ['Workspace', Object.keys(vfs).length + ' files in /home Vault'],
+        ],
+      },
     ];
-    grid.replaceChildren(...cards.map(([title, main, sub]) => {
+
+    grid.replaceChildren(...cards.map(c => {
       const el = document.createElement('div');
-      el.className = 'dev-card';
-      el.innerHTML = '<b>' + title + '</b><div class="dev-main"></div><div class="dim xs-note"></div>';
-      el.querySelector('.dev-main').textContent = main;
-      el.querySelector('.xs-note').textContent = sub;
+      el.className = 'dev-card dev-acc-' + c.accent;
+      el.innerHTML =
+        '<div class="dev-card-hd">' +
+          '<div class="dev-card-ttl"><span class="dev-ic-box">' + icUi(c.ic, 15) + '</span><b></b></div>' +
+          '<span class="dev-badge' + (c.badgeOk ? ' ok' : '') + '"></span>' +
+        '</div>' +
+        '<div class="dev-main"></div>' +
+        '<div class="dev-bar-slot"></div>' +
+        '<div class="dev-specs"></div>' +
+        '<div class="dim xs-note dev-sub-note"></div>';
+      el.querySelector('b').textContent = c.title;
+      el.querySelector('.dev-badge').textContent = c.badge;
+      el.querySelector('.dev-main').textContent = c.main;
+      if (c.bar) {
+        const bs = el.querySelector('.dev-bar-slot');
+        bs.innerHTML = '<div class="dev-meter"><i class="dev-meter-fill"></i></div>';
+        bs.querySelector('.dev-meter-fill').style.width = Math.max(0, Math.min(100, c.bar.pct)) + '%';
+      }
+      const sp = el.querySelector('.dev-specs');
+      for (const [k, v] of (c.specs || [])) {
+        const row = document.createElement('div');
+        row.className = 'dev-spec-row';
+        row.innerHTML = '<span class="dim"></span><b></b>';
+        row.querySelector('span').textContent = k;
+        row.querySelector('b').textContent = v;
+        sp.appendChild(row);
+      }
+      const nt = el.querySelector('.dev-sub-note');
+      if (c.note) nt.textContent = c.note; else nt.hidden = true;
       return el;
     }));
   }
@@ -3651,15 +3826,18 @@
     return docs.slice(0, 14);
   }
 
+  const webSearchCache = new Map(); // q -> { ts, items }
+  const ytSearchCache = new Map();  // q -> { ts, videos }
+
   async function fetchWikidataOfficialSites(q, lang) {
     try {
       const sUrl = 'https://www.wikidata.org/w/api.php?action=wbsearchentities&origin=*&format=json&limit=3&language=' + lang + '&uselang=' + lang + '&search=' + encodeURIComponent(q);
-      const sData = await fetch(sUrl).then(r => r.ok ? r.json() : null);
+      const sData = await fetchWithTimeout(sUrl, 1600).then(r => r.ok ? r.json() : null);
       const hits = (sData && Array.isArray(sData.search)) ? sData.search : [];
       if (!hits.length) return [];
       const ids = hits.map(h => h.id).join('|');
       const eUrl = 'https://www.wikidata.org/w/api.php?action=wbgetentities&origin=*&format=json&props=claims|labels|descriptions&languages=' + lang + '|en&ids=' + encodeURIComponent(ids);
-      const eData = await fetch(eUrl).then(r => r.ok ? r.json() : null);
+      const eData = await fetchWithTimeout(eUrl, 1600).then(r => r.ok ? r.json() : null);
       const ents = (eData && eData.entities) || {};
       const out = [];
       for (const h of hits) {
@@ -3771,109 +3949,101 @@
   async function searchYouTubeVideos(query) {
     const q = String(query || '').trim();
     if (!q) return [];
+    const cacheKey = q.toLowerCase();
+    const cached = ytSearchCache.get(cacheKey);
+    if (cached && (Date.now() - cached.ts) < 300000) return cached.videos;
+
     let apiKey = '';
     try { apiKey = (sessionStorage.getItem('jot_os_yt_api_key') || '').trim(); } catch {}
     // 1. Optional BYOK YouTube Data API v3
     if (apiKey) {
       try {
         const u = 'https://www.googleapis.com/youtube/v3/search?part=snippet&type=video&maxResults=20&q=' + encodeURIComponent(q) + '&key=' + encodeURIComponent(apiKey);
-        const r = await fetchWithTimeout(u, 6000);
+        const r = await fetchWithTimeout(u, 4500);
         if (r.ok) {
           const d = await r.json();
           if (Array.isArray(d.items) && d.items.length) {
-            return d.items.map(it => ({
+            const vids = d.items.map(it => ({
               id: it.id && it.id.videoId,
               title: (it.snippet && it.snippet.title) || 'Video',
               author: (it.snippet && it.snippet.channelTitle) || 'YouTube',
               duration: '',
               meta: 'YouTube Data API',
             })).filter(v => v.id);
+            ytSearchCache.set(cacheKey, { ts: Date.now(), videos: vids });
+            return vids;
           }
         }
       } catch {}
     }
 
-    // 2. Primary 0-API-key Real YouTube Search via CORS-enabled Piped API (full JP & EN YouTube catalog)
-    const pipedBases = ['https://api.piped.private.coffee'];
-    for (const base of pipedBases) {
-      try {
-        const r = await fetchWithTimeout(base + '/search?q=' + encodeURIComponent(q) + '&filter=videos', 5500);
-        if (r.ok) {
-          const d = await r.json();
-          const items = Array.isArray(d && d.items) ? d.items : [];
-          const seen = new Set();
-          const out = [];
-          for (const it of items) {
-            const rawUrl = String(it.url || '');
-            const m = rawUrl.match(/[?&]v=([a-zA-Z0-9_-]{11})/) || rawUrl.match(/\/([a-zA-Z0-9_-]{11})(?:$|[/?])/);
-            const vid = m ? m[1] : '';
-            if (!vid || seen.has(vid)) continue;
-            seen.add(vid);
-            const viewsStr = formatYtViews(it.views);
-            const subParts = [it.uploaderName || 'YouTube', viewsStr, it.uploadedDate || ''].filter(Boolean);
-            out.push({
-              id: vid,
-              title: it.title || ('YouTube · ' + vid),
-              author: subParts.join(' · '),
-              duration: formatYtDuration(it.duration),
-              meta: 'YouTube Live',
-            });
-            if (out.length >= 20) break;
-          }
-          if (out.length >= 1) return out;
-        }
-      } catch {}
-    }
+    // 2. Parallel Race: Piped CORS + Invidious CORS (whichever responds first with real videos wins!)
+    const fetchPiped = async () => {
+      const r = await fetchWithTimeout('https://api.piped.private.coffee/search?q=' + encodeURIComponent(q) + '&filter=videos', 3800);
+      if (!r.ok) throw new Error('piped ' + r.status);
+      const d = await r.json();
+      const items = Array.isArray(d && d.items) ? d.items : [];
+      const seen = new Set(), out = [];
+      for (const it of items) {
+        const rawUrl = String(it.url || '');
+        const m = rawUrl.match(/[?&]v=([a-zA-Z0-9_-]{11})/) || rawUrl.match(/\/([a-zA-Z0-9_-]{11})(?:$|[/?])/);
+        const vid = m ? m[1] : '';
+        if (!vid || seen.has(vid)) continue;
+        seen.add(vid);
+        out.push({
+          id: vid, title: it.title || ('YouTube · ' + vid),
+          author: [it.uploaderName || 'YouTube', formatYtViews(it.views), it.uploadedDate || ''].filter(Boolean).join(' · '),
+          duration: formatYtDuration(it.duration), meta: 'YouTube Live',
+        });
+        if (out.length >= 20) break;
+      }
+      if (!out.length) throw new Error('piped empty');
+      return out;
+    };
 
-    // 3. Secondary 0-API-key Real YouTube Search via live CORS Invidious nodes (auto-discovered via api.invidious.io)
-    const invBases = await discoverInvidiousCorsInstances();
-    for (const base of invBases) {
-      try {
-        const r = await fetchWithTimeout(base + '/api/v1/search?q=' + encodeURIComponent(q) + '&type=video', 5500);
-        if (r.ok) {
-          const items = await r.json();
-          if (Array.isArray(items) && items.length) {
-            const seen = new Set();
-            const out = [];
-            for (const it of items) {
-              const vid = it && typeof it.videoId === 'string' ? it.videoId : '';
-              if (!vid || seen.has(vid)) continue;
-              seen.add(vid);
-              const subParts = [it.author || 'YouTube', formatYtViews(it.viewCount), it.publishedText || ''].filter(Boolean);
-              out.push({
-                id: vid,
-                title: it.title || ('YouTube · ' + vid),
-                author: subParts.join(' · '),
-                duration: formatYtDuration(it.lengthSeconds),
-                meta: 'YouTube Live',
-              });
-              if (out.length >= 20) break;
-            }
-            if (out.length >= 1) return out;
-          }
-        }
-      } catch {}
-    }
+    const fetchInvidious = async base => {
+      const r = await fetchWithTimeout(base + '/api/v1/search?q=' + encodeURIComponent(q) + '&type=video', 3800);
+      if (!r.ok) throw new Error('inv ' + r.status);
+      const items = await r.json();
+      if (!Array.isArray(items) || !items.length) throw new Error('inv empty');
+      const seen = new Set(), out = [];
+      for (const it of items) {
+        const vid = it && typeof it.videoId === 'string' ? it.videoId : '';
+        if (!vid || seen.has(vid)) continue;
+        seen.add(vid);
+        out.push({
+          id: vid, title: it.title || ('YouTube · ' + vid),
+          author: [it.author || 'YouTube', formatYtViews(it.viewCount), it.publishedText || ''].filter(Boolean).join(' · '),
+          duration: formatYtDuration(it.lengthSeconds), meta: 'YouTube Live',
+        });
+        if (out.length >= 20) break;
+      }
+      if (!out.length) throw new Error('inv empty');
+      return out;
+    };
 
-    // 4. Resilient fallback via HN Algolia curated YouTube links
+    try {
+      const winner = await Promise.any([fetchPiped(), fetchInvidious('https://yt.chocolatemoo53.com')]);
+      ytSearchCache.set(cacheKey, { ts: Date.now(), videos: winner });
+      return winner;
+    } catch {}
+
+    // 3. Resilient fallback via HN Algolia curated YouTube links
     try {
       const u = 'https://hn.algolia.com/api/v1/search?hitsPerPage=30&query=' + encodeURIComponent('youtube.com/watch ' + q);
-      const d = await fetchWithTimeout(u, 5000).then(r => r.ok ? r.json() : null);
-      const seen = new Set();
-      const out = [];
+      const d = await fetchWithTimeout(u, 3000).then(r => r.ok ? r.json() : null);
+      const seen = new Set(), out = [];
       for (const h of ((d && d.hits) || [])) {
         const vid = extractYouTubeId(h.url || '');
         if (!vid || seen.has(vid)) continue;
         seen.add(vid);
         out.push({
-          id: vid,
-          title: h.title || ('YouTube · ' + vid),
-          author: (h.points || 0) + ' pts · HN Curated',
-          duration: '',
-          meta: (h.num_comments || 0) + ' comments',
+          id: vid, title: h.title || ('YouTube · ' + vid),
+          author: (h.points || 0) + ' pts · HN Curated', duration: '', meta: (h.num_comments || 0) + ' comments',
         });
         if (out.length >= 16) break;
       }
+      if (out.length) ytSearchCache.set(cacheKey, { ts: Date.now(), videos: out });
       return out;
     } catch { return []; }
   }
@@ -4017,66 +4187,99 @@
       tab.icon = '🔍';
       tab.title = 'Search: ' + q;
       const lang = /[\u3040-\u30ff\u4e00-\u9faf]/.test(q) ? 'ja' : 'en';
+      const cKey = lang + ':' + ql;
+      const hitCache = webSearchCache.get(cKey);
+      if (hitCache && (Date.now() - hitCache.ts) < 300000) {
+        tab.loading = false;
+        tab.shieldStat = { blocked: false, text: '🛡 BM25 Instant Cache · ' + hitCache.items.length + ' ranked · 0 scripts' };
+        tab.content = { kind: 'search', query: q, lang, items: hitCache.items };
+        renderBrowserWindow();
+        return;
+      }
+
+      const tStart = performance.now();
       const rawDocs = [];
       for (const s of SITE_DIRECTORY) {
         if (s.keys.some(k => ql.includes(k) || k.includes(ql))) {
           rawDocs.push({ source: 'dir', badge: s.badge, tag: s.tag, title: s.title, desc: s.desc, url: s.url, mode: s.mode || '', extOnly: !!s.extOnly, authority: 6.0 });
         }
       }
-      const [wdOfficial, ddgRes, hnRes, ghRes, wikiRes] = await Promise.all([
+      let remaining = 5;
+      const pushAndRender = () => {
+        if (tab.url !== url) return;
+        const ranked = rankSearchResults(q, rawDocs);
+        const ms = Math.round(performance.now() - tStart);
+        tab.loading = remaining > 0;
+        tab.shieldStat = { blocked: false, text: (remaining > 0 ? '⏳ ' : '🛡 ') + 'BM25 · ' + ranked.length + ' results · ' + ms + ' ms · 0 scripts' };
+        tab.content = { kind: 'search', query: q, lang, items: ranked };
+        if (remaining === 0 && ranked.length) webSearchCache.set(cKey, { ts: Date.now(), items: ranked });
+        if (activeBrowserTabId === tab.id) renderBrowserWindow();
+      };
+      // Render directory / instant frame at 0 ms so user never sees a blank wait!
+      pushAndRender();
+
+      const runSrc = (promise, onData) => promise.then(d => { if (d) onData(d); }).catch(() => {}).finally(() => { remaining--; pushAndRender(); });
+
+      // Stream each source progressively with tight AbortController timeouts (2.0-2.4s max!)
+      runSrc(
+        fetchWithTimeout('https://' + lang + '.wikipedia.org/w/api.php?action=query&list=search&srlimit=6&format=json&origin=*&srsearch=' + encodeURIComponent(q), 2200).then(r => r.ok ? r.json() : null),
+        wikiRes => {
+          if (wikiRes && wikiRes.query && Array.isArray(wikiRes.query.search)) {
+            for (const w of wikiRes.query.search) {
+              const snip = String(w.snippet || '').replace(/<[^>]+>/g, '').replace(/&quot;/g, '"').replace(/&amp;/g, '&');
+              rawDocs.push({
+                source: 'wiki', badge: 'wiki', tag: 'WIKIPEDIA', title: w.title,
+                desc: snip ? (snip + '…') : 'Wikipedia article',
+                url: 'https://' + lang + '.wikipedia.org/wiki/' + encodeURIComponent(w.title.replace(/ /g, '_')),
+                mode: 'live', authority: 1.4,
+              });
+            }
+          }
+        }
+      );
+      runSrc(
+        fetchWithTimeout('https://hn.algolia.com/api/v1/search?hitsPerPage=6&query=' + encodeURIComponent(q), 2000).then(r => r.ok ? r.json() : null),
+        hnRes => {
+          if (hnRes && Array.isArray(hnRes.hits)) {
+            for (const h of hnRes.hits) {
+              if (!h.url || !h.title) continue;
+              const pts = h.points || 0;
+              rawDocs.push({
+                source: 'hn', badge: '', tag: 'WEB · ' + pts + ' PTS', title: h.title,
+                desc: 'Web article · ' + pts + ' points · ' + (h.num_comments || 0) + ' comments',
+                url: h.url, authority: Math.min(3.5, Math.log1p(pts) * 0.45),
+              });
+            }
+          }
+        }
+      );
+      runSrc(
         fetchWikidataOfficialSites(q, lang),
-        fetch('https://api.duckduckgo.com/?q=' + encodeURIComponent(q) + '&format=json&no_html=1&skip_disambig=1').then(r => r.ok ? r.json() : null).catch(() => null),
-        fetch('https://hn.algolia.com/api/v1/search?hitsPerPage=6&query=' + encodeURIComponent(q)).then(r => r.ok ? r.json() : null).catch(() => null),
-        fetch('https://api.github.com/search/repositories?q=' + encodeURIComponent(q) + '&per_page=5').then(r => r.ok ? r.json() : null).catch(() => null),
-        fetch('https://' + lang + '.wikipedia.org/w/api.php?action=query&list=search&srlimit=6&format=json&origin=*&srsearch=' + encodeURIComponent(q)).then(r => r.ok ? r.json() : null).catch(() => null),
-      ]);
-      for (const o of wdOfficial) rawDocs.push(o);
-      if (ddgRes && ddgRes.AbstractURL && ddgRes.AbstractText) {
-        rawDocs.push({ source: 'ddg', badge: '', tag: 'INSTANT', title: ddgRes.Heading || q, desc: ddgRes.AbstractText.slice(0, 240), url: ddgRes.AbstractURL, authority: 2.5 });
-      }
-      if (hnRes && Array.isArray(hnRes.hits)) {
-        for (const h of hnRes.hits) {
-          if (!h.url || !h.title) continue;
-          const pts = h.points || 0;
-          rawDocs.push({
-            source: 'hn', badge: '', tag: 'WEB · ' + pts + ' PTS',
-            title: h.title,
-            desc: 'Web article · ' + pts + ' points · ' + (h.num_comments || 0) + ' comments',
-            url: h.url,
-            authority: Math.min(3.5, Math.log1p(pts) * 0.45),
-          });
+        wdOfficial => { for (const o of wdOfficial) rawDocs.push(o); }
+      );
+      runSrc(
+        fetchWithTimeout('https://api.github.com/search/repositories?q=' + encodeURIComponent(q) + '&per_page=5', 2400).then(r => r.ok ? r.json() : null),
+        ghRes => {
+          if (ghRes && Array.isArray(ghRes.items)) {
+            for (const repo of ghRes.items) {
+              const stars = repo.stargazers_count || 0;
+              rawDocs.push({
+                source: 'github', badge: 'gh', tag: 'GITHUB ★' + stars, title: repo.full_name,
+                desc: (repo.description || 'GitHub Repository') + (repo.language ? ' · ' + repo.language : ''),
+                url: repo.html_url, mode: 'shield', authority: Math.min(4.2, Math.log1p(stars) * 0.35),
+              });
+            }
+          }
         }
-      }
-      if (ghRes && Array.isArray(ghRes.items)) {
-        for (const repo of ghRes.items) {
-          const stars = repo.stargazers_count || 0;
-          rawDocs.push({
-            source: 'github', badge: 'gh', tag: 'GITHUB ★' + stars,
-            title: repo.full_name,
-            desc: (repo.description || 'GitHub Repository') + (repo.language ? ' · ' + repo.language : ''),
-            url: repo.html_url, mode: 'shield',
-            authority: Math.min(4.2, Math.log1p(stars) * 0.35),
-          });
+      );
+      runSrc(
+        fetchWithTimeout('https://api.duckduckgo.com/?q=' + encodeURIComponent(q) + '&format=json&no_html=1&skip_disambig=1', 1800).then(r => r.ok ? r.json() : null),
+        ddgRes => {
+          if (ddgRes && ddgRes.AbstractURL && ddgRes.AbstractText) {
+            rawDocs.push({ source: 'ddg', badge: '', tag: 'INSTANT', title: ddgRes.Heading || q, desc: ddgRes.AbstractText.slice(0, 240), url: ddgRes.AbstractURL, authority: 2.5 });
+          }
         }
-      }
-      if (wikiRes && wikiRes.query && Array.isArray(wikiRes.query.search)) {
-        for (const w of wikiRes.query.search) {
-          const snip = String(w.snippet || '').replace(/<[^>]+>/g, '').replace(/&quot;/g, '"').replace(/&amp;/g, '&');
-          rawDocs.push({
-            source: 'wiki', badge: 'wiki', tag: 'WIKIPEDIA',
-            title: w.title,
-            desc: snip ? (snip + '…') : 'Wikipedia article',
-            url: 'https://' + lang + '.wikipedia.org/wiki/' + encodeURIComponent(w.title.replace(/ /g, '_')),
-            mode: 'live',
-            authority: 1.4,
-          });
-        }
-      }
-      const items = rankSearchResults(q, rawDocs);
-      tab.loading = false;
-      tab.shieldStat = { blocked: false, text: '🛡 BM25 Search · ' + items.length + ' ranked · 0 scripts · ' + policy.execUs + ' us' };
-      tab.content = { kind: 'search', query: q, lang, items };
-      renderBrowserWindow();
+      );
       return;
     }
 
@@ -4851,37 +5054,67 @@
     return items;
   }
 
+  // Desktop Wallpaper shows ONLY user-created folders & files (/home/Desktop + top-level user folders)
   function renderDesktopIcons() {
     const el = $('os-desk-icons');
     if (!el) return;
-    const pinned = ['browser', 'files', 'notes', 'terminal', 'ai', 'starfighter', 'breakout', 'music'];
-    const all = railItems();
-    const list = pinned.map(id => all.find(x => x.id === id)).filter(Boolean);
-    for (const a of all) {
-      if (!pinned.includes(a.id) && !NATIVE_APPS.some(n => n.id === a.id)) list.push(a);
+    const entries = [];
+    // User workspace folders in /home (excluding /home/Desktop itself)
+    const homeListed = vfsList('/home');
+    for (const d of homeListed.dirs) {
+      if (d === 'Desktop') continue;
+      entries.push({ kind: 'dir', name: d, path: '/home/' + d });
     }
-    el.replaceChildren(...list.map(item => {
+    // User folders & files placed directly on /home/Desktop
+    const deskListed = vfsList('/home/Desktop');
+    for (const d of deskListed.dirs) entries.push({ kind: 'dir', name: d, path: '/home/Desktop/' + d });
+    for (const f of deskListed.files) entries.push({ kind: 'file', name: f.name, path: f.path, bytes: f.bytes });
+    // Also any files placed directly in /home root
+    for (const f of homeListed.files) entries.push({ kind: 'file', name: f.name, path: f.path, bytes: f.bytes });
+
+    el.replaceChildren(...entries.map(item => {
       const b = document.createElement('button');
       b.type = 'button';
       b.className = 'desk-icon';
-      b.title = item.label + ' — ' + item.desc + ' (Double-click to open)';
-      b.innerHTML = icApp(item.id, 38) + '<span class="desk-icon-lbl"></span>';
-      b.querySelector('.desk-icon-lbl').textContent = item.label;
+      b.title = item.path + (item.kind === 'dir' ? ' (Double-click to open folder)' : ' (' + item.bytes + ' B · Double-click to open)');
+      const ic = item.kind === 'dir'
+        ? icApp('files', 36)
+        : '<div class="desk-file-tile">' + icFile(item.name, 22) + '</div>';
+      b.innerHTML = ic + '<span class="desk-icon-lbl"></span>';
+      b.querySelector('.desk-icon-lbl').textContent = item.name;
       b.onclick = ev => {
         ev.stopPropagation();
         el.querySelectorAll('.desk-icon.sel').forEach(n => n.classList.remove('sel'));
         b.classList.add('sel');
       };
-      b.ondblclick = ev => { ev.stopPropagation(); openApp(item.id); };
+      b.ondblclick = ev => {
+        ev.stopPropagation();
+        if (item.kind === 'dir') { vfsCwd = item.path; filesSelectedPath = ''; openFilesWindow(); }
+        else openNotesWindow(item.path);
+      };
       b.oncontextmenu = ev => {
         ev.preventDefault(); ev.stopPropagation();
-        showContextMenu(ev.clientX, ev.clientY, [
-          { uiIcon: 'play', label: 'Open ' + item.label, action: () => openApp(item.id) },
-        ]);
+        if (item.kind === 'dir') {
+          showContextMenu(ev.clientX, ev.clientY, [
+            { uiIcon: 'folder', label: 'Open in Files', action: () => { vfsCwd = item.path; openFilesWindow(); } },
+          ]);
+        } else {
+          const items = [{ uiIcon: 'edit', label: 'Open in Editor', action: () => openNotesWindow(item.path) }];
+          if (item.name.toLowerCase().endsWith('.jots')) items.push({ uiIcon: 'play', label: 'Verify & Run', action: () => runJotsFromPath(item.path) });
+          items.push({ uiIcon: 'upload', label: 'Download to PC', action: () => { if (sys()) sys().downloadLocalFile(item.name, vfsRead(item.path) || ''); } });
+          items.push({ sep: true }, { uiIcon: 'trash', label: 'Delete', danger: true, action: () => { vfsDelete(item.path); saveVault(true); } });
+          showContextMenu(ev.clientX, ev.clientY, items);
+        }
       };
       return b;
     }));
   }
+
+  const RAIL_SHORT = {
+    browser: 'Browser', files: 'Files', notes: 'Editor', terminal: 'Terminal', ai: 'AI',
+    packages: 'Apps', monitor: 'Monitor', devices: 'Devices',
+    starfighter: 'Starfight', music: 'Music', breakout: 'Breakout', synth: 'Synth', calc: 'Calc',
+  };
 
   function renderRail() {
     const el = $('os-rail');
@@ -4893,7 +5126,7 @@
       b.className = 'rail-btn' + (runningIds.has(item.id) ? ' running' : '') + (recentlyInstalledId === item.id ? ' just-installed' : '');
       b.title = item.label + ' — ' + item.desc;
       b.innerHTML = '<span class="rail-glyph">' + icApp(item.id, 26) + '</span><span class="rail-lbl"></span>';
-      b.querySelector('.rail-lbl').textContent = item.label.split(' ')[0];
+      b.querySelector('.rail-lbl').textContent = RAIL_SHORT[item.id] || item.label.split(' ')[0];
       b.onclick = () => openApp(item.id);
       return b;
     }));
@@ -4931,32 +5164,48 @@
     const a = sys().getAudioState();
     const btn = $('os-bar-sound');
     if (btn) {
-      btn.innerHTML = icUi(a.muted ? 'volume-mute' : 'volume-on', 13) + '<span>' + (a.muted ? 'Muted' : a.volume + '%') + '</span>';
-      btn.classList.toggle('active-pill', !a.muted);
+      const key = (a.muted ? 'M' : 'U') + ':' + a.volume;
+      if (btn.dataset.lastKey !== key) {
+        btn.dataset.lastKey = key;
+        btn.innerHTML = icUi(a.muted ? 'volume-mute' : 'volume-on', 13) + '<span>' + (a.muted ? 'Muted' : a.volume + '%') + '</span>';
+        btn.classList.toggle('active-pill', !a.muted);
+      }
     }
-    if ($('vol-range')) $('vol-range').value = String(a.volume);
-    if ($('vol-pct')) $('vol-pct').textContent = a.muted ? 'Muted' : a.volume + '%';
-    if ($('vol-mute-btn')) $('vol-mute-btn').textContent = a.muted ? 'Unmute' : 'Mute';
-    if ($('vol-vu-fill')) $('vol-vu-fill').style.width = a.peak + '%';
-    const sinkSel = $('vol-sink');
-    if (sinkSel && Array.isArray(a.outputs) && a.outputs.length && sinkSel.options.length !== a.outputs.length) {
-      sinkSel.replaceChildren(...a.outputs.map(o => Object.assign(document.createElement('option'), { value: o.deviceId, textContent: o.label })));
-      sinkSel.value = a.sinkId || '';
-      sinkSel.disabled = !a.sinkSupported;
+    const vp = $('os-vol-pop');
+    if (vp && !vp.hidden) {
+      if ($('vol-range') && $('vol-range').value !== String(a.volume)) $('vol-range').value = String(a.volume);
+      if ($('vol-pct')) $('vol-pct').textContent = a.muted ? 'Muted' : a.volume + '%';
+      if ($('vol-mute-btn')) $('vol-mute-btn').textContent = a.muted ? 'Unmute' : 'Mute';
+      if ($('vol-vu-fill')) $('vol-vu-fill').style.width = a.peak + '%';
+      const sinkSel = $('vol-sink');
+      if (sinkSel && Array.isArray(a.outputs) && a.outputs.length && sinkSel.options.length !== a.outputs.length) {
+        sinkSel.replaceChildren(...a.outputs.map(o => Object.assign(document.createElement('option'), { value: o.deviceId, textContent: o.label })));
+        sinkSel.value = a.sinkId || '';
+        sinkSel.disabled = !a.sinkSupported;
+      }
     }
   }
 
   function renderStatusBarPills() {
-    if ($('os-bar-vault')) {
-      $('os-bar-vault').innerHTML = icUi('lock', 12) + '<span>' + (lastVaultInfo.verified ? lastVaultInfo.sha256.slice(0, 8) : 'Save') + '</span>';
-      $('os-bar-vault').classList.toggle('active-pill', lastVaultInfo.verified);
+    const vb = $('os-bar-vault');
+    if (vb) {
+      const vKey = (lastVaultInfo.verified ? 'V:' + lastVaultInfo.sha256.slice(0, 8) : 'S');
+      if (vb.dataset.lastKey !== vKey) {
+        vb.dataset.lastKey = vKey;
+        vb.innerHTML = icUi('lock', 12) + '<span>' + (lastVaultInfo.verified ? lastVaultInfo.sha256.slice(0, 8) : 'Save') + '</span>';
+        vb.classList.toggle('active-pill', lastVaultInfo.verified);
+      }
     }
     const aiPill = $('os-bar-ai');
     if (aiPill) {
       const avail = lastAiScan.discovered.filter(d => d.available && d.provider !== 'browser').length;
       const lbl = activeAiChoice.model ? activeAiChoice.model.replace(/^cli:/, '') : (avail ? (avail + ' AI') : 'AI Hub');
-      aiPill.innerHTML = icUi('sparkles', 12) + '<span>' + lbl + '</span>';
-      aiPill.classList.toggle('active-pill', !!activeAiChoice.model);
+      const aKey = (activeAiChoice.model ? '1:' : '0:') + lbl;
+      if (aiPill.dataset.lastKey !== aKey) {
+        aiPill.dataset.lastKey = aKey;
+        aiPill.innerHTML = icUi('sparkles', 12) + '<span>' + lbl + '</span>';
+        aiPill.classList.toggle('active-pill', !!activeAiChoice.model);
+      }
     }
   }
 
@@ -5291,7 +5540,13 @@
       const rep = window.jotOpt.feedLiveWorkload(tel);
       if (rep && rep.speedup) extra = ' · ' + (rep.speedup / 100).toFixed(2) + 'x';
     }
-    if (pill) pill.innerHTML = icUi('activity', 12) + '<span>' + (REGIME_NAMES[tel.regime] || 'Balanced') + extra + '</span>';
+    if (pill) {
+      const txt = (REGIME_NAMES[tel.regime] || 'Balanced') + extra;
+      if (pill.dataset.lastKey !== txt) {
+        pill.dataset.lastKey = txt;
+        pill.innerHTML = icUi('activity', 12) + '<span>' + txt + '</span>';
+      }
+    }
   }
 
   function updateClock() {
@@ -5355,10 +5610,10 @@
         let count = 0;
         for (const f of files) {
           if (f.size > 65536) continue;
-          vfsWrite(normPath(f.name, '/home/Documents'), await f.text());
+          vfsWrite(normPath(f.name, '/home/Desktop'), await f.text());
           count++;
         }
-        if (count) { await saveVault(true); openFilesWindow(); notify('Dropped ' + count + ' local file(s) into /home/Documents', 'ok'); }
+        if (count) { await saveVault(true); notify('Dropped ' + count + ' file(s) onto Desktop (/home/Desktop)', 'ok'); }
       };
     }
 

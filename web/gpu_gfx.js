@@ -589,6 +589,14 @@
     }
 
     const emptyVao = gl.createVertexArray();
+    const uCache = new WeakMap();
+    const uLoc = (prog, name) => {
+      let m = uCache.get(prog);
+      if (!m) { m = new Map(); uCache.set(prog, m); }
+      let loc = m.get(name);
+      if (loc === undefined) { loc = gl.getUniformLocation(prog, name); m.set(name, loc); }
+      return loc;
+    };
     const meshes = {
       ship: uploadMesh(gl, buildPlayerShipMesh()),
       flame: uploadMesh(gl, buildFlameMesh()),
@@ -644,8 +652,8 @@
       gl.useProgram(progBright);
       gl.activeTexture(gl.TEXTURE0);
       gl.bindTexture(gl.TEXTURE_2D, sceneFbo.tex);
-      gl.uniform1i(gl.getUniformLocation(progBright, 'uTex'), 0);
-      gl.uniform1f(gl.getUniformLocation(progBright, 'uThreshold'), threshold);
+      gl.uniform1i(uLoc(progBright, 'uTex'), 0);
+      gl.uniform1f(uLoc(progBright, 'uThreshold'), threshold);
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
 
       // 2. Horizontal Gaussian blur -> bloomB
@@ -653,15 +661,15 @@
       gl.viewport(0, 0, bloomB.w, bloomB.h);
       gl.useProgram(progBlur);
       gl.bindTexture(gl.TEXTURE_2D, bloomA.tex);
-      gl.uniform1i(gl.getUniformLocation(progBlur, 'uTex'), 0);
-      gl.uniform2f(gl.getUniformLocation(progBlur, 'uDir'), 1.8 / bloomA.w, 0);
+      gl.uniform1i(uLoc(progBlur, 'uTex'), 0);
+      gl.uniform2f(uLoc(progBlur, 'uDir'), 1.8 / bloomA.w, 0);
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
 
       // 3. Vertical Gaussian blur -> bloomA
       gl.bindFramebuffer(gl.FRAMEBUFFER, bloomA.fbo);
       gl.viewport(0, 0, bloomA.w, bloomA.h);
       gl.bindTexture(gl.TEXTURE_2D, bloomB.tex);
-      gl.uniform2f(gl.getUniformLocation(progBlur, 'uDir'), 0, 1.8 / bloomA.h);
+      gl.uniform2f(uLoc(progBlur, 'uDir'), 0, 1.8 / bloomA.h);
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
 
       // 4. Final ACES Filmic Composite to screen
@@ -669,22 +677,22 @@
       gl.viewport(0, 0, curW, curH);
       gl.useProgram(progComp);
       gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, sceneFbo.tex);
-      gl.uniform1i(gl.getUniformLocation(progComp, 'uScene'), 0);
+      gl.uniform1i(uLoc(progComp, 'uScene'), 0);
       gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, bloomA.tex);
-      gl.uniform1i(gl.getUniformLocation(progComp, 'uBloom'), 1);
-      gl.uniform1f(gl.getUniformLocation(progComp, 'uBloomAmt'), bloomAmt);
-      gl.uniform1f(gl.getUniformLocation(progComp, 'uVignette'), vignette);
-      gl.uniform1f(gl.getUniformLocation(progComp, 'uAudioPulse'), audioPulse);
+      gl.uniform1i(uLoc(progComp, 'uBloom'), 1);
+      gl.uniform1f(uLoc(progComp, 'uBloomAmt'), bloomAmt);
+      gl.uniform1f(uLoc(progComp, 'uVignette'), vignette);
+      gl.uniform1f(uLoc(progComp, 'uAudioPulse'), audioPulse);
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
     }
 
     function drawMesh(mesh, mMat, tint, emBoost, lightPos, lightCol) {
       gl.bindVertexArray(mesh.vao);
-      gl.uniformMatrix4fv(gl.getUniformLocation(progMesh, 'uModel'), false, mMat);
-      gl.uniform3fv(gl.getUniformLocation(progMesh, 'uTint'), tint);
-      gl.uniform1f(gl.getUniformLocation(progMesh, 'uEmBoost'), emBoost);
-      gl.uniform3fv(gl.getUniformLocation(progMesh, 'uLightPos'), lightPos);
-      gl.uniform3fv(gl.getUniformLocation(progMesh, 'uLightCol'), lightCol);
+      gl.uniformMatrix4fv(uLoc(progMesh, 'uModel'), false, mMat);
+      gl.uniform3fv(uLoc(progMesh, 'uTint'), tint);
+      gl.uniform1f(uLoc(progMesh, 'uEmBoost'), emBoost);
+      gl.uniform3fv(uLoc(progMesh, 'uLightPos'), lightPos);
+      gl.uniform3fv(uLoc(progMesh, 'uLightCol'), lightCol);
       gl.drawArrays(gl.TRIANGLES, 0, mesh.count);
     }
 
@@ -720,12 +728,12 @@
       gl.disable(gl.BLEND);
       gl.useProgram(progSky);
       gl.bindVertexArray(emptyVao);
-      gl.uniform1f(gl.getUniformLocation(progSky, 'uTime'), nowSec);
-      gl.uniform1f(gl.getUniformLocation(progSky, 'uBoost'), boosting);
-      gl.uniform1f(gl.getUniformLocation(progSky, 'uDmg'), Math.min(1, dmg / 10));
-      gl.uniform1f(gl.getUniformLocation(progSky, 'uCamX'), camX);
-      gl.uniform1f(gl.getUniformLocation(progSky, 'uCamY'), camY);
-      gl.uniform2f(gl.getUniformLocation(progSky, 'uRes'), curW, curH);
+      gl.uniform1f(uLoc(progSky, 'uTime'), nowSec);
+      gl.uniform1f(uLoc(progSky, 'uBoost'), boosting);
+      gl.uniform1f(uLoc(progSky, 'uDmg'), Math.min(1, dmg / 10));
+      gl.uniform1f(uLoc(progSky, 'uCamX'), camX);
+      gl.uniform1f(uLoc(progSky, 'uCamY'), camY);
+      gl.uniform2f(uLoc(progSky, 'uRes'), curW, curH);
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
 
       // Pass 1: Real 3D Lit Vertex Meshes (Depth-buffered Blinn-Phong + Fresnel)
@@ -733,7 +741,7 @@
       gl.depthFunc(gl.LEQUAL);
       gl.useProgram(progMesh);
       mat4Perspective(proj, (52 + boosting * 9) * Math.PI / 180, curW / curH, 0.2, 120.0);
-      gl.uniformMatrix4fv(gl.getUniformLocation(progMesh, 'uProj'), false, proj);
+      gl.uniformMatrix4fv(uLoc(progMesh, 'uProj'), false, proj);
 
       // Compute dynamic point light from active lasers/explosions
       let lPos = [0, 1.5, -6.0], lCol = [0.3, 0.95, 1.0];
@@ -936,13 +944,13 @@
       gl.disable(gl.BLEND);
       gl.useProgram(progBreakout);
       gl.bindVertexArray(emptyVao);
-      gl.uniform1f(gl.getUniformLocation(progBreakout, 'uTime'), nowSec);
-      gl.uniform2f(gl.getUniformLocation(progBreakout, 'uBall'), bx, by);
-      gl.uniform1f(gl.getUniformLocation(progBreakout, 'uPadX'), padX);
-      gl.uniform1f(gl.getUniformLocation(progBreakout, 'uPadW'), 42 / 256);
-      gl.uniform1f(gl.getUniformLocation(progBreakout, 'uImpact'), fx.boImpact);
-      gl.uniform4fv(gl.getUniformLocation(progBreakout, 'uBricks[0]'), brickArr);
-      gl.uniform4fv(gl.getUniformLocation(progBreakout, 'uTrail[0]'), trailArr);
+      gl.uniform1f(uLoc(progBreakout, 'uTime'), nowSec);
+      gl.uniform2f(uLoc(progBreakout, 'uBall'), bx, by);
+      gl.uniform1f(uLoc(progBreakout, 'uPadX'), padX);
+      gl.uniform1f(uLoc(progBreakout, 'uPadW'), 42 / 256);
+      gl.uniform1f(uLoc(progBreakout, 'uImpact'), fx.boImpact);
+      gl.uniform4fv(uLoc(progBreakout, 'uBricks[0]'), brickArr);
+      gl.uniform4fv(uLoc(progBreakout, 'uTrail[0]'), trailArr);
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
 
       runPostBloomComposite(0.55, 0.72, 0.28, 0);
@@ -1037,7 +1045,7 @@
       gl.bindVertexArray(emptyVao);
       gl.activeTexture(gl.TEXTURE0);
       gl.bindTexture(gl.TEXTURE_2D, fbTex);
-      gl.uniform1i(gl.getUniformLocation(progFb, 'uTex'), 0);
+      gl.uniform1i(uLoc(progFb, 'uTex'), 0);
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
 
       runPostBloomComposite(0.62, 0.42, 0.18, audioPulse);
