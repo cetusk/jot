@@ -3,15 +3,34 @@
 'use strict';
 
 (() => {
-  // ---- Master Audio Engine (GainNode + Live Peak Meter + Multi-Stream Mixing) ----------------------------------
+  // ---- Studio Audio Mastering Bus (EQ + Stereo Haas + Procedural Hall Reverb + Limiter + Polyphonic SFX) ------
   let audioCtx = null;
   let masterGain = null;
+  let audioInputBus = null;
+  let audioNoiseBuf = null;
   let audioNextTime = 0;
-  let audioMuted = true;     // Starts muted until user enables audio (browser autoplay policy)
-  let masterVolume = 0.75;   // 0.0 .. 1.0
+  let audioMuted = true;     // Starts muted until user interacts or unmutes (browser autoplay policy)
+  let masterVolume = 0.78;   // 0.0 .. 1.0
   let lastAudioPeak = 0;     // 0 .. 100
   let activeSinkId = '';     // '' = system default speakers/headphones
   let audioOutputs = [];     // { deviceId, label }
+
+  function buildProceduralHallIr(ctx, seconds = 1.15, decay = 2.6) {
+    const len = Math.floor(ctx.sampleRate * seconds);
+    const ir = ctx.createBuffer(2, len, ctx.sampleRate);
+    for (let ch = 0; ch < 2; ch++) {
+      const data = ir.getChannelData(ch);
+      let lp = 0;
+      for (let i = 0; i < len; i++) {
+        const t = i / len;
+        const env = Math.pow(1 - t, decay) * (i < 480 ? i / 480 : 1);
+        const raw = (Math.random() * 2 - 1) * env;
+        lp = lp * 0.58 + raw * 0.42; // warm damped reflections
+        data[i] = lp * 0.55;
+      }
+    }
+    return ir;
+  }
 
   function ensureAudio() {
     if (audioMuted) return null;
@@ -19,9 +38,62 @@
     if (!AC) return null;
     if (!audioCtx) {
       audioCtx = new AC({ sampleRate: 44100 });
+      // Input bus -> Warm Low-Shelf + Anti-Aliasing Low-Pass -> Stereo Widener + Reverb -> Compressor -> Master
+      audioInputBus = audioCtx.createGain();
+      audioInputBus.gain.value = 0.92;
+
+      const lowShelf = audioCtx.createBiquadFilter();
+      lowShelf.type = 'lowshelf';
+      lowShelf.frequency.value = 115;
+      lowShelf.gain.value = 3.5;
+
+      const smoothLp = audioCtx.createBiquadFilter();
+      smoothLp.type = 'lowpass';
+      smoothLp.frequency.value = 8800;
+      smoothLp.Q.value = 0.7;
+
+      const comp = audioCtx.createDynamicsCompressor();
+      comp.threshold.value = -14;
+      comp.knee.value = 18;
+      comp.ratio.value = 4.2;
+      comp.attack.value = 0.003;
+      comp.release.value = 0.14;
+
       masterGain = audioCtx.createGain();
       masterGain.gain.value = masterVolume;
+
+      // Dry stereo Haas widener (5.5ms R micro-delay)
+      const dryGain = audioCtx.createGain();
+      dryGain.gain.value = 0.84;
+      const merger = audioCtx.createChannelMerger(2);
+      const rDelay = audioCtx.createDelay(0.05);
+      rDelay.delayTime.value = 0.0055;
+      dryGain.connect(merger, 0, 0);
+      dryGain.connect(rDelay);
+      rDelay.connect(merger, 0, 1);
+      merger.connect(comp);
+
+      // Wet procedural stereo hall reverb
+      const wetGain = audioCtx.createGain();
+      wetGain.gain.value = 0.24;
+      const conv = audioCtx.createConvolver();
+      conv.buffer = buildProceduralHallIr(audioCtx, 1.1, 2.7);
+      smoothLp.connect(dryGain);
+      smoothLp.connect(conv);
+      conv.connect(wetGain);
+      wetGain.connect(comp);
+
+      audioInputBus.connect(lowShelf);
+      lowShelf.connect(smoothLp);
+      comp.connect(masterGain);
       masterGain.connect(audioCtx.destination);
+
+      // Shared white-noise buffer for procedural explosions & impacts
+      const nLen = Math.floor(audioCtx.sampleRate * 0.6);
+      audioNoiseBuf = audioCtx.createBuffer(1, nLen, audioCtx.sampleRate);
+      const nd = audioNoiseBuf.getChannelData(0);
+      for (let i = 0; i < nLen; i++) nd[i] = Math.random() * 2 - 1;
+
       audioNextTime = 0;
       if (activeSinkId && typeof audioCtx.setSinkId === 'function') {
         audioCtx.setSinkId(activeSinkId).catch(() => {});
@@ -29,6 +101,63 @@
     }
     if (audioCtx.state === 'suspended') audioCtx.resume().catch(() => {});
     return audioCtx;
+  }
+
+  function playStudioSfx(kind, midi = 69, intensity = 0.7) {
+    if (audioMuted) return;
+    const ctx = ensureAudio();
+    if (!ctx || !audioInputBus) return;
+    const t = ctx.currentTime;
+    const vol = Math.max(0.05, Math.min(1.0, intensity));
+    const freq = 440 * Math.pow(2, ((midi || 69) - 69) / 12);
+
+    if (kind === 'laser') {
+      const o1 = ctx.createOscillator(), o2 = ctx.createOscillator(), g = ctx.createGain(), f = ctx.createBiquadFilter();
+      o1.type = 'sawtooth'; o2.type = 'triangle';
+      o1.frequency.setValueAtTime(1420, t); o1.frequency.exponentialRampToValueAtTime(210, t + 0.13);
+      o2.frequency.setValueAtTime(715, t);  o2.frequency.exponentialRampToValueAtTime(140, t + 0.13);
+      f.type = 'bandpass'; f.frequency.setValueAtTime(2200, t); f.frequency.exponentialRampToValueAtTime(480, t + 0.13); f.Q.value = 1.6;
+      g.gain.setValueAtTime(0.20 * vol, t); g.gain.exponentialRampToValueAtTime(0.001, t + 0.14);
+      o1.connect(f); o2.connect(f); f.connect(g); g.connect(audioInputBus);
+      o1.start(t); o2.start(t); o1.stop(t + 0.15); o2.stop(t + 0.15);
+    } else if (kind === 'explode') {
+      const sub = ctx.createOscillator(), sg = ctx.createGain();
+      sub.type = 'sine';
+      sub.frequency.setValueAtTime(125, t); sub.frequency.exponentialRampToValueAtTime(28, t + 0.34);
+      sg.gain.setValueAtTime(0.38 * vol, t); sg.gain.exponentialRampToValueAtTime(0.001, t + 0.36);
+      sub.connect(sg); sg.connect(audioInputBus);
+      sub.start(t); sub.stop(t + 0.37);
+      if (audioNoiseBuf) {
+        const ns = ctx.createBufferSource(), nf = ctx.createBiquadFilter(), ng = ctx.createGain();
+        ns.buffer = audioNoiseBuf;
+        nf.type = 'lowpass'; nf.frequency.setValueAtTime(1600, t); nf.frequency.exponentialRampToValueAtTime(140, t + 0.42);
+        ng.gain.setValueAtTime(0.28 * vol, t); ng.gain.exponentialRampToValueAtTime(0.001, t + 0.44);
+        ns.connect(nf); nf.connect(ng); ng.connect(audioInputBus);
+        ns.start(t); ns.stop(t + 0.45);
+      }
+    } else if (kind === 'brick') {
+      const o1 = ctx.createOscillator(), o2 = ctx.createOscillator(), g = ctx.createGain();
+      o1.type = 'triangle'; o2.type = 'sine';
+      o1.frequency.setValueAtTime(freq, t);
+      o2.frequency.setValueAtTime(freq * 2.003, t);
+      g.gain.setValueAtTime(0.24 * vol, t); g.gain.exponentialRampToValueAtTime(0.001, t + 0.24);
+      o1.connect(g); o2.connect(g); g.connect(audioInputBus);
+      o1.start(t); o2.start(t); o1.stop(t + 0.25); o2.stop(t + 0.25);
+    } else if (kind === 'paddle') {
+      const o = ctx.createOscillator(), g = ctx.createGain();
+      o.type = 'sine';
+      o.frequency.setValueAtTime(280, t); o.frequency.exponentialRampToValueAtTime(540, t + 0.06);
+      g.gain.setValueAtTime(0.22 * vol, t); g.gain.exponentialRampToValueAtTime(0.001, t + 0.08);
+      o.connect(g); g.connect(audioInputBus);
+      o.start(t); o.stop(t + 0.09);
+    } else if (kind === 'hit') {
+      const o = ctx.createOscillator(), g = ctx.createGain();
+      o.type = 'sawtooth';
+      o.frequency.setValueAtTime(190, t); o.frequency.exponentialRampToValueAtTime(52, t + 0.25);
+      g.gain.setValueAtTime(0.26 * vol, t); g.gain.exponentialRampToValueAtTime(0.001, t + 0.27);
+      o.connect(g); g.connect(audioInputBus);
+      o.start(t); o.stop(t + 0.28);
+    }
   }
 
   async function listAudioOutputs() {
@@ -100,7 +229,7 @@
     for (let i = 0; i < count; i++) ch[i] = Math.max(-1, Math.min(1, mix[i]));
     const src = ctx.createBufferSource();
     src.buffer = buf;
-    src.connect(masterGain);
+    src.connect(audioInputBus || masterGain);
     const now = ctx.currentTime;
     if (audioNextTime < now + 0.015 || audioNextTime > now + 0.18) audioNextTime = now + 0.025;
     src.start(audioNextTime);
@@ -425,6 +554,7 @@
     setVolume,
     setMuted,
     playMixedPcm,
+    playStudioSfx,
     getAudioState,
     listAudioOutputs,
     setAudioOutput,

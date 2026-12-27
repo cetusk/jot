@@ -28,11 +28,11 @@
   const VAULT_IDB_STORE = 'snapshots';
 
   const WASM_BUILTIN = [
-    { id: 'starfighter', label: 'Starfighter HD', icon: '▲', path: 'apps/app_os_starfighter.jots', w: 668, h: 438, bgAudio: false, desc: '640×360 16:9 3D space shooter (Keyboard / Mouse / Gamepad + 44.1 kHz SFX)' },
-    { id: 'music',       label: 'Music Player',   icon: '♫', path: 'apps/app_os_music.jots',       w: 344, h: 404, bgAudio: true,  desc: '3-track synthesizer music player with live visualizer' },
-    { id: 'breakout',    label: 'Breakout',       icon: '▣', path: 'apps/app_os_breakout.jots',    w: 344, h: 404, bgAudio: false, desc: 'Retro arcade game (Arrow keys / A-D / Mouse / Gamepad)' },
-    { id: 'synth',       label: 'Wave Synth',     icon: '∿', path: 'apps/app_os_synth.jots',       w: 344, h: 404, bgAudio: false, desc: 'Live keyboard instrument (Keys 1-8 / Mouse)' },
-    { id: 'calc',        label: 'Calculator',     icon: '⊞', path: 'apps/app_os_calc.jots',        w: 320, h: 384, bgAudio: false, desc: 'Fast verified calculator (Keys 0-9 / Mouse)' },
+    { id: 'starfighter', label: 'Starfighter HD', icon: '▲', path: 'apps/app_os_starfighter.jots', w: 780, h: 472, bgAudio: false, desc: 'Hardware WebGL2 3D lit space shooter + HDR Bloom & Studio SFX (Keys / Mouse / Gamepad)' },
+    { id: 'music',       label: 'Music Player',   icon: '♫', path: 'apps/app_os_music.jots',       w: 380, h: 420, bgAudio: true,  desc: '3-track synthesizer music player with HDR GPU visualizer & studio reverb' },
+    { id: 'breakout',    label: 'Breakout',       icon: '▣', path: 'apps/app_os_breakout.jots',    w: 420, h: 454, bgAudio: false, desc: 'HiDPI 2.5D PBR/SDF neon arcade with shatter physics & harmonic chime SFX' },
+    { id: 'synth',       label: 'Wave Synth',     icon: '∿', path: 'apps/app_os_synth.jots',       w: 380, h: 420, bgAudio: false, desc: 'Live keyboard instrument with studio reverb mastering (Keys 1-8 / Mouse)' },
+    { id: 'calc',        label: 'Calculator',     icon: '⊞', path: 'apps/app_os_calc.jots',        w: 356, h: 400, bgAudio: false, desc: 'Fast formally verified calculator (Keys 0-9 / Mouse)' },
   ];
 
   // Everyday human-facing OS apps (Linux-style minimal core; games & extras are installed via Packages / AI)
@@ -332,7 +332,9 @@
     source: '', abiVer: 2, w: 256, h: 256,
     mod: null, inst: null, fn: null,
     stPtr: 0, fbPtr: 0, auPtr: 0,
-    fbU8: null, stU8: null, auI32: null, img: null, ctx: null,
+    fbU8: null, stU8: null, stU64: null, auI32: null, img: null, ctx: null,
+    gpuEnabled: true, gpuRenderer: null, gpuModeLabel: 'GPU',
+    sfxPrev: { score: 0, lives: 3, dmg: 0, sfx: 0, lasers: 0, rem: 40 },
     tick: 0n, execUs: 0, wcet: 0, certDigest: '', lastRet: 0n,
     paramA: 96n, paramB: 128n,
     mouse: { x: 128, y: 128, down: 0 },
@@ -896,7 +898,9 @@
       win.bodyEl.innerHTML =
         '<div class="wasm-win-wrap">' +
           '<div class="wasm-stage-box">' +
-            '<canvas id="desk-cv-' + slotIdx + '" width="' + s.w + '" height="' + s.h + '"></canvas>' +
+            '<canvas id="desk-gl-' + slotIdx + '" class="wasm-gl-cv"></canvas>' +
+            '<canvas id="desk-hud-' + slotIdx + '" class="wasm-hud-cv"></canvas>' +
+            '<canvas id="desk-cv-' + slotIdx + '" width="' + s.w + '" height="' + s.h + '" hidden></canvas>' +
             '<div class="wasm-paused-ov" id="desk-pause-ov-' + slotIdx + '" hidden>⏸ PAUSED — Click Resume</div>' +
             '<div class="wasm-ctrl-ov" id="desk-ctrl-ov-' + slotIdx + '" hidden>' +
               '<div class="wasm-ctrl-card">' +
@@ -907,29 +911,62 @@
             '</div>' +
           '</div>' +
           '<div class="wasm-win-foot">' +
-            '<span id="desk-win-meta-' + slotIdx + '" class="dim">running</span>' +
+            '<span id="desk-win-meta-' + slotIdx + '" class="dim wasm-win-meta">60 FPS · 1 us</span>' +
             '<div class="wasm-foot-btns">' +
+              '<button type="button" class="xs wasm-gpu-pill" data-act="gpu" title="Toggle Hardware WebGL2 GPU HDR Renderer vs Raw CPU Software Framebuffer">⚡ GPU</button>' +
               '<button type="button" class="ghost xs" data-act="controls" title="Show Keyboard / Mouse / Gamepad controls">🎮</button>' +
               '<button type="button" class="ghost xs" data-act="source" title="Inspect & edit verified .jots source in Editor">&lt;/&gt;</button>' +
               '<button type="button" class="ghost xs" data-act="restart" title="Restart app from initial state">↺</button>' +
               '<button type="button" class="ghost xs" data-act="pause">Pause</button>' +
-              '<button type="button" class="xs" data-act="opt" title="Ask connected AI to optimize this running app">⚡ Tune</button>' +
+              '<button type="button" class="xs" data-act="opt" title="Ask connected AI to optimize this running app">⚡</button>' +
             '</div>' +
           '</div>' +
         '</div>';
-      const cv = win.bodyEl.querySelector('canvas');
-      const track = ev => {
-        const r = cv.getBoundingClientRect();
-        s.mouse.x = Math.max(0, Math.min(s.w - 1, Math.floor((ev.clientX - r.left) * s.w / Math.max(1, r.width))));
-        s.mouse.y = Math.max(0, Math.min(s.h - 1, Math.floor((ev.clientY - r.top) * s.h / Math.max(1, r.height))));
-        s.mouse.down = (ev.buttons & 1) ? 1 : 0;
+      const glCv = win.bodyEl.querySelector('#desk-gl-' + slotIdx);
+      const hudCv = win.bodyEl.querySelector('#desk-hud-' + slotIdx);
+      const cv = win.bodyEl.querySelector('#desk-cv-' + slotIdx);
+      const gpuBtn = win.bodyEl.querySelector('[data-act="gpu"]');
+
+      if (window.jotGpuGfx && window.jotGpuGfx.createGpuRenderer) {
+        s.gpuRenderer = window.jotGpuGfx.createGpuRenderer(glCv, hudCv);
+      }
+      const syncGpuVis = () => {
+        const useGpu = !!(s.gpuEnabled && s.gpuRenderer);
+        glCv.hidden = !useGpu;
+        hudCv.hidden = !useGpu;
+        cv.hidden = useGpu;
+        if (gpuBtn) {
+          gpuBtn.textContent = useGpu ? '⚡ GPU' : 'CPU';
+          gpuBtn.classList.toggle('cpu-mode', !useGpu);
+        }
       };
-      cv.onpointermove = track;
-      cv.onpointerdown = ev => {
-        focusWindow(winId); cv.setPointerCapture(ev.pointerId); track(ev);
-        if (s.bgAudio && sys() && sys().getAudioState().muted) { sys().setMuted(false); renderVolumeUi(); }
+      syncGpuVis();
+      gpuBtn.onclick = () => {
+        if (!s.gpuRenderer) { notify('WebGL2 unavailable — using CPU framebuffer', ''); return; }
+        s.gpuEnabled = !s.gpuEnabled;
+        syncGpuVis();
+        notify(s.gpuEnabled ? '⚡ Switched to WebGL2 GPU HDR Engine' : 'Switched to Raw Verified CPU Framebuffer', 'ok');
       };
-      cv.onpointerup = cv.onpointercancel = track;
+
+      const bindPointer = targetCv => {
+        const track = ev => {
+          const r = targetCv.getBoundingClientRect();
+          s.mouse.x = Math.max(0, Math.min(s.w - 1, Math.floor((ev.clientX - r.left) * s.w / Math.max(1, r.width))));
+          s.mouse.y = Math.max(0, Math.min(s.h - 1, Math.floor((ev.clientY - r.top) * s.h / Math.max(1, r.height))));
+          s.mouse.down = (ev.buttons & 1) ? 1 : 0;
+        };
+        targetCv.onpointermove = track;
+        targetCv.onpointerdown = ev => {
+          focusWindow(winId);
+          try { targetCv.setPointerCapture(ev.pointerId); } catch {}
+          track(ev);
+          if (sys() && sys().getAudioState().muted) { sys().setMuted(false); renderVolumeUi(); }
+        };
+        targetCv.onpointerup = targetCv.onpointercancel = track;
+      };
+      bindPointer(glCv);
+      bindPointer(cv);
+
       const toggleCtrls = () => {
         const ov = $('desk-ctrl-ov-' + slotIdx), bd = $('desk-ctrl-body-' + slotIdx);
         if (!ov || !bd) return;
@@ -939,7 +976,8 @@
           bd.innerHTML =
             '<div><b>Input:</b> ' + keys + '</div>' +
             '<div><b>Gamepad:</b> D-Pad / Left Stick + A/B/X/Y/Start auto-mapped</div>' +
-            '<div><b>Resolution:</b> ' + s.w + '×' + s.h + ' (ABI v' + s.abiVer + ') · 44.1 kHz Audio</div>' +
+            '<div><b>Renderer:</b> ' + (s.gpuEnabled && s.gpuRenderer ? ('Hardware WebGL2 (' + s.gpuModeLabel + ' + ACES HDR Bloom)') : ('CPU Verified ' + s.w + '×' + s.h)) + '</div>' +
+            '<div><b>Audio:</b> Studio Mastering Bus (44.1 kHz + Reverb + Limiter)</div>' +
             '<div><b>Cert:</b> JOT-WASM-CERT/1 · WCET ' + (s.wcet ? s.wcet.toLocaleString('en') + ' cyc' : 'verified') + '</div>';
         }
       };
@@ -1003,6 +1041,8 @@
       slot.fbPtr = fbPtr; slot.stPtr = stPtr; slot.auPtr = auPtr;
       slot.fbU8 = new Uint8Array(x.memory.buffer, fbPtr, w * h * 4);
       slot.stU8 = stU8;
+      slot.stU64 = new BigUint64Array(x.memory.buffer, stPtr, 8192);
+      slot.sfxPrev = { score: 0, lives: 3, dmg: 0, sfx: 0, lasers: 0, rem: 40 };
       slot.auI32 = isV2 ? new Int32Array(x.memory.buffer, auPtr, 1024) : null;
       slot.source = source;
       slot.unit = (adm.cert && adm.cert.json && adm.cert.json.unit) || meta.unit || 'app';
@@ -1050,7 +1090,9 @@
 
   function closeSlot(slotIdx) {
     const slot = slots[slotIdx];
+    if (slot.gpuRenderer) { try { slot.gpuRenderer.destroy(); } catch {} slot.gpuRenderer = null; }
     slot.state = 0; slot.mod = null; slot.inst = null; slot.fn = null;
+    slot.stU64 = null;
     slot.appId = ''; slot.unit = ''; slot.label = 'Empty'; slot.icon = '◇'; slot.source = '';
     slot.execUs = 0; slot.wcet = 0; slot.certDigest = '';
     if (dk) dk.call(DCMD.SLOT_SET, slotIdx, 0 | ((slot.prio & 3) << 2), slot.budgetUs);
@@ -2828,7 +2870,7 @@
             '<form id="ai-win-form" class="ai-composer">' +
               '<div class="ai-resize-grip" id="ai-composer-grip" title="Drag to resize chat input"></div>' +
               '<div class="ai-composer-row">' +
-                '<textarea id="ai-win-prompt" rows="2" placeholder="話しかけるだけで会話・アプリ作成・パッケージ導入ができます（Enter で送信 / Shift+Enter で改行）…"></textarea>' +
+                '<textarea id="ai-win-prompt" rows="4" placeholder="話しかけるだけで会話・アプリ作成・パッケージ導入ができます（Enter で送信 / Shift+Enter で改行）…"></textarea>' +
                 '<button type="submit" class="primary ai-send-btn" id="ai-send-go" title="Send (Enter)"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2.01 21 23 12 2.01 3 2 10l15 2-15 2z"/></svg><span>Send</span></button>' +
               '</div>' +
             '</form>' +
@@ -2898,13 +2940,13 @@
         b.innerHTML = busy ? STOP_HTML : SEND_HTML;
       };
 
-      // Drag splitter bar between chat feed and input (1:1 cursor follow) + auto-grow on multiline typing
+      // Drag splitter bar between chat feed and input (1:1 cursor follow) + generous default height (96px)
       let manualComposerH = 0;
       const taInput = win.bodyEl.querySelector('#ai-win-prompt');
       const syncTextareaAutoHeight = () => {
         if (!taInput || manualComposerH > 0) return;
         taInput.style.height = 'auto';
-        const h = Math.max(46, Math.min(180, taInput.scrollHeight + 2));
+        const h = Math.max(96, Math.min(220, taInput.scrollHeight + 2));
         taInput.style.height = h + 'px';
       };
       if (taInput) taInput.addEventListener('input', syncTextareaAutoHeight);
@@ -2915,7 +2957,7 @@
           if (!taInput) return;
           const startY = ev.clientY, startH = taInput.getBoundingClientRect().height;
           const onMove = me => {
-            const nh = Math.max(46, Math.min(260, Math.round(startH + (startY - me.clientY))));
+            const nh = Math.max(64, Math.min(340, Math.round(startH + (startY - me.clientY))));
             manualComposerH = nh;
             taInput.style.height = nh + 'px';
           };
@@ -5125,7 +5167,36 @@
       const us = Math.max(1, Math.min(65535, Math.round((performance.now() - t0) * 1000)));
       s.execUs = us; s.lastRet = ret;
       execPacked |= BigInt(us) << BigInt(i * 16);
-      if (s.ctx && s.img && s.fbU8 && (!win || !win.minimized)) { s.img.data.set(s.fbU8); s.ctx.putImageData(s.img, 0, 0); }
+
+      // Studio SFX layer synchronized to verified Wasm game state transitions
+      if (!audioMuted && isFocusedWasm && s.stU64 && sys() && sys().playStudioSfx) {
+        const magic = Number(s.stU64[0]);
+        if (magic === 41602) {
+          const sc = Number(s.stU64[5]), dm = Number(s.stU64[7]);
+          let activeLasers = 0;
+          for (let l = 0; l < 6; l++) if (Number(s.stU64[128 + l * 4]) !== 0) activeLasers++;
+          if (activeLasers > s.sfxPrev.lasers) sys().playStudioSfx('laser', 72, 0.72);
+          if (sc > s.sfxPrev.score) sys().playStudioSfx('explode', 48, 0.85);
+          if (dm > s.sfxPrev.dmg) sys().playStudioSfx('hit', 42, 0.82);
+          s.sfxPrev.lasers = activeLasers; s.sfxPrev.score = sc; s.sfxPrev.dmg = dm;
+        } else if (magic === 41401) {
+          const sc = Number(s.stU64[6]), lv = Number(s.stU64[7]), sfx = Number(s.stU64[9]), note = Number(s.stU64[10]);
+          if (sc > s.sfxPrev.score) sys().playStudioSfx('brick', note || 72, 0.78);
+          else if (sfx > s.sfxPrev.sfx && note === 64) sys().playStudioSfx('paddle', 64, 0.65);
+          if (lv < s.sfxPrev.lives) sys().playStudioSfx('hit', 45, 0.75);
+          s.sfxPrev.score = sc; s.sfxPrev.lives = lv; s.sfxPrev.sfx = sfx;
+        }
+      }
+
+      if (!win || !win.minimized) {
+        if (s.gpuEnabled && s.gpuRenderer) {
+          const modeLbl = s.gpuRenderer.render(s, now, sys() ? sys().getAudioState().peak : 0);
+          if (modeLbl) s.gpuModeLabel = modeLbl;
+        } else if (s.ctx && s.img && s.fbU8) {
+          s.img.data.set(s.fbU8);
+          s.ctx.putImageData(s.img, 0, 0);
+        }
+      }
 
       for (const r of ipcRoutes) {
         if (r.active && r.src === i) {
@@ -5146,7 +5217,10 @@
       if (resHistory.length > 90) resHistory.shift();
       for (let i = 0; i < 4; i++) {
         const meta = $('desk-win-meta-' + i);
-        if (meta && slots[i].state > 0) meta.textContent = (slots[i].state === 2 ? 'PAUSED · ' : '') + deskFps + ' FPS · ' + slots[i].execUs + ' us';
+        if (meta && slots[i].state > 0) {
+          const mode = (slots[i].gpuEnabled && slots[i].gpuRenderer) ? slots[i].gpuModeLabel : 'CPU';
+          meta.textContent = (slots[i].state === 2 ? 'PAUSED · ' : '') + deskFps + ' FPS · ' + slots[i].execUs + ' us · ' + mode;
+        }
       }
       renderVolumeUi();
       renderMonitorWindow();
