@@ -37,15 +37,114 @@
 
   // Everyday human-facing OS apps (Linux-style minimal core; games & extras are installed via Packages / AI)
   const NATIVE_APPS = [
-    { id: 'browser',  label: 'Browser',          icon: '🌐', w: 920, h: 610, desc: 'Fast Wasm-shielded web browser (zero-script reader + sandboxed live web)' },
-    { id: 'files',    label: 'Files',            icon: '◫', w: 600, h: 420, desc: 'Manage workspace files & sync with your local PC' },
-    { id: 'notes',    label: 'Notes',            icon: '▤', w: 540, h: 410, desc: 'Write notes & copy/paste with local clipboard' },
-    { id: 'terminal', label: 'Terminal',         icon: '>_', w: 640, h: 410, desc: 'Rich OS shell (30+ commands, Tab complete, pipes, AI)' },
-    { id: 'ai',       label: 'AI Assistant',     icon: '✦', w: 700, h: 570, desc: 'Natural AI chat, verified app builder & AI engine hub' },
-    { id: 'packages', label: 'Apps',             icon: '⊞', w: 700, h: 570, desc: 'Install, launch, upgrade & remove verified apps' },
-    { id: 'monitor',  label: 'Resource Monitor', icon: '◈', w: 720, h: 520, desc: 'Live CPU/frame charts, memory blocks, security & tuning' },
-    { id: 'devices',  label: 'Devices & I/O',    icon: '⏣', w: 600, h: 460, desc: 'Live CPU, GPU, audio, input, gamepad & local PC link' },
+    { id: 'browser',  label: 'Browser',          icon: '🌐', w: 940, h: 620, desc: 'Fast Wasm-shielded web browser (YouTube Hub, GitHub viewer, BM25 search, zero-script reader)' },
+    { id: 'files',    label: 'Files',            icon: '◫', w: 820, h: 490, desc: '3-pane Vault & system Explorer (/home, /apps, /lib) with preview & local PC sync' },
+    { id: 'notes',    label: 'Editor',           icon: '▤', w: 760, h: 500, desc: 'Multi-tab code & Markdown editor with line numbers, live preview & .jots Verify/Run' },
+    { id: 'terminal', label: 'Terminal',         icon: '>_', w: 680, h: 430, desc: 'Rich OS shell (copy/paste, Tab path completion, pipes, .jots verify/run, AI)' },
+    { id: 'ai',       label: 'AI Assistant',     icon: '✦', w: 720, h: 590, desc: 'Natural AI chat with code actions, context attach, verified app builder & AI hub' },
+    { id: 'packages', label: 'Apps & Games',     icon: '⊞', w: 720, h: 590, desc: 'Launch, install, inspect & upgrade verified 60 FPS games and apps' },
+    { id: 'monitor',  label: 'Resource Monitor', icon: '◈', w: 740, h: 530, desc: 'Live CPU/frame charts, memory blocks, security & tuning' },
+    { id: 'devices',  label: 'Devices & I/O',    icon: '⏣', w: 610, h: 460, desc: 'Live CPU, GPU, audio, input, gamepad & local PC link' },
   ];
+
+  const JOTS_STARTER_TEMPLATE = [
+    '@import "lib/gfx2d.jots"',
+    '@import "lib/ui.jots"',
+    '@module hello_wave_mod',
+    '@unit hello_wave',
+    '@cap.grant(none)',
+    '',
+    '@fn hw_step(Fb:region_mut<u32,65536>, State:region_mut<u64,8192>, Audio:region_mut<i32,1024>, Tick:u64, Ptr:u64, Keys:u64, ParamA:u64, ParamB:u64) -> u64 {',
+    '  proof.stack_bound(1024)',
+    '  %bg:u32 = call.direct(gfx_rgb, 10, 14, 24)',
+    '  call.direct(gfx_clear, Fb, 65536, %bg)',
+    '  %px:u64 = call.direct(ui_ptr_x, Ptr)',
+    '  %py:u64 = call.direct(ui_ptr_y, Ptr)',
+    '  %pd:u64 = call.direct(ui_ptr_down, Ptr)',
+    '  %t:u64 = iadd(Tick, ParamA)',
+    '  %z:u64 = const.u64(0)',
+    '  wave.while iter(%i = %z) -> (%iE) {',
+    '    proof.terminates(max_steps = 16)',
+    '    %go:bool = cmp.lt(%i, 16)',
+    '    wave.cond(%go)',
+    '    %x:u64 = imul(%i, 16)',
+    '    %p0:u64 = imul(%i, 11)',
+    '    %p1:u64 = iadd(%p0, %t)',
+    '    %ang:u64 = bit.and(%p1, 127)',
+    '    %tri:u64 = isub(127, %ang)',
+    '    %hi:bool = cmp.gt(%ang, 63)',
+    '    %w0:u64 = select.scalar(%hi, %tri, %ang)',
+    '    %w2:u64 = imul(%w0, 2)',
+    '    %h:u64 = iadd(28, %w2)',
+    '    %y:u64 = isub(220, %h)',
+    '    %r1:u64 = imul(%i, 11)',
+    '    %r0:u64 = iadd(60, %r1)',
+    '    %g1:u64 = imul(%i, 8)',
+    '    %g0:u64 = isub(220, %g1)',
+    '    %b0:u64 = iadd(140, %w0)',
+    '    %col:u32 = call.direct(gfx_rgb, %r0, %g0, %b0)',
+    '    call.direct(gfx_rect, Fb, 65536, 256, 256, %x, %y, 13, %h, %col)',
+    '    %i1:u64 = iadd(%i, 1)',
+    '    wave.yield(%i1)',
+    '  }',
+    '  %c_cur:u32 = call.direct(gfx_rgb, 240, 168, 72)',
+    '  %c_hit:u32 = call.direct(gfx_rgb, 72, 212, 186)',
+    '  %is_dn:bool = cmp.ne(%pd, 0)',
+    '  %dot_c:u32 = select.scalar(%is_dn, %c_hit, %c_cur)',
+    '  %sz:u64 = select.scalar(%is_dn, 18, 10)',
+    '  call.direct(gfx_rect, Fb, 65536, 256, 256, %px, %py, %sz, %sz, %dot_c)',
+    '  store.scalar(State, 0, Tick)',
+    '  wave.return(Tick)',
+    '}',
+    '',
+    '@axiom spec(Fb:region_mut<u32,65536>, State:region_mut<u64,8192>, Audio:region_mut<i32,1024>, Tick:u64, Ptr:u64, Keys:u64, ParamA:u64, ParamB:u64) -> u64 {',
+    '  fp.mode(strict_ieee, ftz_daz=off)',
+    '  axiom.grounding(dim: Fb -> State -> Audio, map: hello_wave(Tick, Ptr), oracle: spec(Fb, State, Audio, 0, 0, 0, 0, 0) == 0)',
+    '  req region.disjoint_all(Fb, State, Audio)',
+    '  req proof.align(Fb, 64)',
+    '  req proof.align(State, 64)',
+    '  req proof.align(Audio, 64)',
+    '  req proof.borrow(Fb, exclusive)',
+    '  req proof.borrow(State, exclusive)',
+    '  req proof.borrow(Audio, exclusive)',
+    '  req proof.zero_alloc()',
+    '  ensures writes(Fb, State, Audio)',
+    '}',
+    '@topology topo(Fb, State, Audio, Tick, Ptr, Keys, ParamA, ParamB) {',
+    '  tier.residency(Fb, l2_stream)',
+    '  tier.residency(State, l1_hot)',
+    '  tier.residency(Audio, l1_hot)',
+    '  layout.synthesize(Fb, contiguous<align=64>)',
+    '  layout.synthesize(State, contiguous<align=64>)',
+    '  layout.synthesize(Audio, contiguous<align=64>)',
+    '  core.pin(pcore, efficiency_class > 0)',
+    '}',
+    '@wave pipe<W=1>(Fb, State, Audio, Tick, Ptr, Keys, ParamA, ParamB) verifies_algebraic(spec) {',
+    '  %z:u64 = const.u64(0)',
+    '  wave.for %i = 0 to 1 step 1 unroll(1) {',
+    '    proof.terminates(steps = 1)',
+    '    proof.affine_bounds(%i < 1)',
+    '    %t0:u64 = iadd(%z, %i)',
+    '  }',
+    '  %run:bool = cmp.ne(Tick, 0)',
+    '  wave.if (%run) -> (%r:u64) {',
+    '    %r1:u64 = call.direct(hw_step, Fb, State, Audio, Tick, Ptr, Keys, ParamA, ParamB)',
+    '    wave.yield(%r1)',
+    '  }',
+    '  wave.else {',
+    '    wave.yield(%z)',
+    '  }',
+    '  wave.return(%r)',
+    '}',
+    '@silicon[x86_64.avx2_golden_cove] lowers(pipe<W=1>) verifies_hybrid(spec) {',
+    '  abi.reg_graph in(Fb=>rcx, State=>rdx, Audio=>r8, ctx=>r9) out(result=>rax) clobber(rax, rcx, rdx, r8, r9, r10, r11, ymm0..ymm5) save(rbx, rsi, rdi, r12, r13, r14, r15, ymm6..ymm15) preserve(win64_nonvolatile)',
+    '  abi.spill_frame(auto, max_scratch=2048)',
+    '  abi.call_graph(max_depth=8, max_stack_bytes=8192, acyclic=true)',
+    '  code.dsb_align(64)',
+    '  uop.lower(wave_ssa)',
+    '  proof.hazard_free(no_syscall, no_rowhammer, no_evex, no_indirect_branch, vzeroupper_before_ret, wx_cfi)',
+    '}',
+  ].join('\n');
 
   function defaultVfs() {
     return {
@@ -55,20 +154,19 @@
         'ブラウザ上で動作する、自律最適化・ゼロトラスト安全保証付きデスクトップ OS です。',
         '',
         '主な操作ヒント:',
-        '  • デスクトップやファイルのどこでも「右クリック」でメニューを開けます',
-        '  • 画面右下のスピーカーから音量スライダー＆ミュート調整ができます',
-        '  • 実際の PC からファイルをデスクトップへドラッグ＆ドロップして取り込めます',
-        '  • AI Hub (✦) でこの PC にある既存 AI（Claude / Codex / Gemini / Ollama）を自動認識＆連携できます',
-        '  • Resource Monitor (◈) でリアルタイム負荷グラフ・メモリ・改ざん防御テストを確認できます',
-        '  • Devices & I/O (⏣) で GPU・CPU・オーディオ・ゲームパッド・ローカル連携状態を認識できます',
-        '  • Terminal (>_) で help / ls / ps / top / devices / ai scan / ai ask / vol / theme / neofetch 等が使えます',
+        '  • Browser (🌐): YouTube Hub 検索＆再生・GitHub リポジトリ閲覧・BM25 検索・Wasm Shield',
+        '  • Editor (▤): マルチタブ・行番号・Markdown 分割プレビュー・.jots 直接 Verify & Run',
+        '  • Files (◫): 3ペイン構成（/home ワークスペース + システム /apps, /lib ソース閲覧）',
+        '  • Terminal (>_): テキスト選択コピー/Ctrl+C・タブパス補完・verify / run / edit コマンド',
+        '  • AI Assistant (✦): 会話・コードブロック即時コピー/実行・エディタ/ターミナル文脈添付',
+        '  • Games (▲ ▣): 60 FPS 検証済み Wasm ゲーム（キーボード / マウス / ゲームパッド対応）',
       ].join('\n'),
       '/home/Documents/Memo.md': [
         '# 作業メモ',
         '- [x] Music Player (♫) を流しながら作業する（右下で音量調整）',
-        '- [ ] Browser (🌐) で Wasm Shield ブラウジングを試す',
-        '- [ ] AI Hub (✦) で利用可能な AI をスキャンして連携する',
-        '- [ ] デスクトップ右クリックでテーマ切替やウィンドウ整列を試す',
+        '- [ ] Browser (🌐) で YouTube Hub 検索や Wasm Shield を試す',
+        '- [ ] Editor (▤) で `/home/Apps/HelloWave.jots` を編集して **Build & Run** を押す',
+        '- [ ] Terminal (>_) で `verify /home/Apps/HelloWave.jots` や `neofetch` を実行してコピーする',
       ].join('\n'),
       '/home/Documents/demo.html': [
         '<!doctype html><html><head><title>Local jot OS Page</title></head><body>',
@@ -78,6 +176,7 @@
         '<ul><li>Zero-alloc O(N) Wasm sanitization</li><li>Runs 100% offline &amp; on GitHub Pages</li></ul>',
         '</body></html>',
       ].join('\n'),
+      '/home/Apps/HelloWave.jots': JOTS_STARTER_TEMPLATE,
     };
   }
 
@@ -114,7 +213,17 @@
   let aiActiveTab = 'chat'; // 'chat' | 'packages' | 'engines'
   let chatHistory = []; // { id, role: 'user'|'assistant'|'build', text, ts, typing?, label?, action? }
   let chatMsgSeq = 0;
-  let installedPkgIds = new Set(['music', 'starfighter']); // Minimal base + Music & HD 3D Starfighter showcase; users install more via Packages / AI
+  let installedPkgIds = new Set(['music', 'starfighter', 'breakout']); // Showcase HD 3D Starfighter, Breakout & Music; users install more via Packages / AI
+  let filesFilter = '';
+  let filesSelectedPath = '';
+  let sysLibCache = null; // Map<path, { bytes, sha256, content }>
+  let editorTabs = []; // { path, content, savedContent, readOnly }
+  let editorSplitMd = false;
+  let editorFindOpen = false;
+  let editorConsoleText = '';
+  let aiAttachEditor = false;
+  let aiAttachTerminal = false;
+  let ytCorsInvCache = null;
   let recentlyInstalledId = '';
   let lastHwProbe = null;
   let webShield = null;
@@ -701,7 +810,6 @@
     win.el.style.zIndex = String(win.z);
     for (const w of windows.values()) w.el.classList.toggle('focused', w.id === winId);
     if (win.kind === 'wasm' && win.slotIdx >= 0) focusSlot(win.slotIdx);
-    if (winId === 'terminal') setTimeout(() => { const inp = $('tm-in'); if (inp) inp.focus(); }, 0);
     renderTaskStrip();
   }
 
@@ -787,11 +895,23 @@
     if (!win.bodyEl.querySelector('canvas')) {
       win.bodyEl.innerHTML =
         '<div class="wasm-win-wrap">' +
-          '<canvas id="desk-cv-' + slotIdx + '" width="' + s.w + '" height="' + s.h + '"></canvas>' +
+          '<div class="wasm-stage-box">' +
+            '<canvas id="desk-cv-' + slotIdx + '" width="' + s.w + '" height="' + s.h + '"></canvas>' +
+            '<div class="wasm-paused-ov" id="desk-pause-ov-' + slotIdx + '" hidden>⏸ PAUSED — Click Resume</div>' +
+            '<div class="wasm-ctrl-ov" id="desk-ctrl-ov-' + slotIdx + '" hidden>' +
+              '<div class="wasm-ctrl-card">' +
+                '<b>🎮 Controls &amp; Verification</b>' +
+                '<div id="desk-ctrl-body-' + slotIdx + '" class="xs-note"></div>' +
+                '<button type="button" class="primary xs" data-act="ctrl-close">Close</button>' +
+              '</div>' +
+            '</div>' +
+          '</div>' +
           '<div class="wasm-win-foot">' +
             '<span id="desk-win-meta-' + slotIdx + '" class="dim">running</span>' +
             '<div class="wasm-foot-btns">' +
-              '<button type="button" class="ghost xs" data-act="restart" title="Restart app from initial state">↺ Restart</button>' +
+              '<button type="button" class="ghost xs" data-act="controls" title="Show Keyboard / Mouse / Gamepad controls">🎮</button>' +
+              '<button type="button" class="ghost xs" data-act="source" title="Inspect & edit verified .jots source in Editor">&lt;/&gt;</button>' +
+              '<button type="button" class="ghost xs" data-act="restart" title="Restart app from initial state">↺</button>' +
               '<button type="button" class="ghost xs" data-act="pause">Pause</button>' +
               '<button type="button" class="xs" data-act="opt" title="Ask connected AI to optimize this running app">⚡ Tune</button>' +
             '</div>' +
@@ -810,6 +930,31 @@
         if (s.bgAudio && sys() && sys().getAudioState().muted) { sys().setMuted(false); renderVolumeUi(); }
       };
       cv.onpointerup = cv.onpointercancel = track;
+      const toggleCtrls = () => {
+        const ov = $('desk-ctrl-ov-' + slotIdx), bd = $('desk-ctrl-body-' + slotIdx);
+        if (!ov || !bd) return;
+        ov.hidden = !ov.hidden;
+        if (!ov.hidden) {
+          const keys = inferAppControls(s.source, meta ? meta.desc : '');
+          bd.innerHTML =
+            '<div><b>Input:</b> ' + keys + '</div>' +
+            '<div><b>Gamepad:</b> D-Pad / Left Stick + A/B/X/Y/Start auto-mapped</div>' +
+            '<div><b>Resolution:</b> ' + s.w + '×' + s.h + ' (ABI v' + s.abiVer + ') · 44.1 kHz Audio</div>' +
+            '<div><b>Cert:</b> JOT-WASM-CERT/1 · WCET ' + (s.wcet ? s.wcet.toLocaleString('en') + ' cyc' : 'verified') + '</div>';
+        }
+      };
+      win.bodyEl.querySelector('[data-act="controls"]').onclick = toggleCtrls;
+      win.bodyEl.querySelector('[data-act="ctrl-close"]').onclick = toggleCtrls;
+      win.bodyEl.querySelector('[data-act="source"]').onclick = () => {
+        if (!s.source) return;
+        const isBuiltin = WASM_BUILTIN.some(a => a.id === s.appId);
+        if (isBuiltin) {
+          openNotesWindow('/apps/app_os_' + s.appId + '.jots', s.source);
+        } else {
+          const fp = vfsWrite('/home/Apps/' + (s.unit || s.appId || 'app').replace(/[^a-zA-Z0-9_-]/g, '_') + '.jots', s.source);
+          openNotesWindow(fp, s.source);
+        }
+      };
       win.bodyEl.querySelector('[data-act="restart"]').onclick = () => restartSlot(slotIdx);
       win.bodyEl.querySelector('[data-act="pause"]').onclick = () => togglePauseSlot(slotIdx);
       win.bodyEl.querySelector('[data-act="opt"]').onclick = () => optimizeSlotWithAi(slotIdx);
@@ -935,6 +1080,8 @@
       w.el.classList.toggle('paused-win', s.state === 2);
       const b = w.bodyEl.querySelector('[data-act="pause"]');
       if (b) b.textContent = s.state === 2 ? 'Resume' : 'Pause';
+      const ov = $('desk-pause-ov-' + slotIdx);
+      if (ov) ov.hidden = s.state !== 2;
     }
     renderMonitorWindow();
   }
@@ -964,157 +1111,653 @@
     return launchAppInSlot(empty ? empty.idx : 3, appId, opts);
   }
 
-  // ---- 1. Files App (Right-click menu + Drag-and-Drop / Import / Download Local PC) ----------------------------
+  // ---- 1. 3-Pane Files & System Explorer (/home Vault + /apps + /lib Read-Only Inspector) ----------------------
+  async function loadSysLibManifest() {
+    if (sysLibCache) return sysLibCache;
+    const map = new Map();
+    try {
+      const r = await fetch('lib/manifest.json');
+      if (r.ok) {
+        const j = await r.json();
+        for (const f of ((j && j.files) || [])) {
+          const p = '/' + String(f.path || '').replace(/^\/+/, '');
+          map.set(p, { bytes: Number(f.bytes) || 0, sha256: f.sha256 || '', fetchPath: f.path, content: null });
+        }
+      }
+    } catch {}
+    sysLibCache = map;
+    return map;
+  }
+
+  function fileIconForName(name) {
+    const n = String(name || '').toLowerCase();
+    if (n.endsWith('.jots')) return '⚡';
+    if (n.endsWith('.md')) return '📝';
+    if (n.endsWith('.html') || n.endsWith('.htm')) return '🌐';
+    if (n.endsWith('.json')) return '{}';
+    return '▤';
+  }
+
+  function isReadOnlyPath(p) {
+    return p.startsWith('/apps/') || p.startsWith('/lib/');
+  }
+
+  async function readAnyVfs(p) {
+    const np = normPath(p, '/home');
+    if (np.startsWith('/apps/')) {
+      const base = np.slice('/apps/'.length);
+      const meta = WASM_BUILTIN.find(a => ('app_os_' + a.id + '.jots') === base || a.id === base);
+      if (!meta) return null;
+      try { return await fetchBuiltinSource(meta.id); } catch { return null; }
+    }
+    if (np.startsWith('/lib/')) {
+      const lm = await loadSysLibManifest();
+      const entry = lm.get(np);
+      if (!entry) return null;
+      if (entry.content === null) {
+        try {
+          const r = await fetch(entry.fetchPath);
+          if (r.ok) entry.content = await r.text();
+        } catch {}
+      }
+      return entry.content;
+    }
+    return vfsRead(np);
+  }
+
+  async function runJotsFromPath(filePath, overrideSrc = null) {
+    const src = overrideSrc !== null ? overrideSrc : await readAnyVfs(filePath);
+    if (src === null) { notify('File not found: ' + filePath, 'bad'); return { ok: false, reason: 'not found' }; }
+    const base = filePath.split('/').pop().replace(/\.jots$/i, '');
+    const empty = slots.find(s => s.state === 0);
+    const dst = empty ? empty.idx : 3;
+    notify('🛡 Verifying & launching ' + base + '…', 'active');
+    const r = await loadSourceIntoSlot(dst, src, { id: 'vfs:' + base, label: base, icon: '⚡', unit: base, builtin: false }, false);
+    if (r.ok) notify('🔒 ' + r.unit + ' verified & running (ABI v' + r.abiVer + ')', 'ok');
+    else notify('Blocked: ' + r.reason, 'bad');
+    return r;
+  }
+
   function openFilesWindow() {
-    const win = createOrFocusWindow({ id: 'files', appId: 'files', kind: 'native', title: 'Files', icon: '◫', w: 600, h: 420, x: 40, y: 24 });
+    const win = createOrFocusWindow({ id: 'files', appId: 'files', kind: 'native', title: 'Files Explorer', icon: '◫', w: 820, h: 490, x: 36, y: 22 });
     if (!win.bodyEl.dataset.wired) {
       win.bodyEl.dataset.wired = '1';
       win.bodyEl.innerHTML =
         '<div class="app-toolbar">' +
           '<button type="button" class="ghost xs" id="fl-up">↑ Up</button>' +
-          '<code id="fl-cwd" class="fl-cwd">/home/Documents</code>' +
-          '<span class="spacer"></span>' +
+          '<div id="fl-cwd" class="fl-crumbs"></div>' +
+          '<input id="fl-filter" class="os-sel fl-filter" type="search" placeholder="Filter files…">' +
           '<button type="button" class="xs" id="fl-new-txt">+ Note</button>' +
+          '<button type="button" class="xs" id="fl-new-jots">+ .jots App</button>' +
           '<button type="button" class="xs" id="fl-new-dir">+ Folder</button>' +
-          '<button type="button" class="primary xs" id="fl-import">↓ Import from PC</button>' +
+          '<button type="button" class="primary xs" id="fl-import">↓ Import PC</button>' +
         '</div>' +
         '<div class="fl-split">' +
           '<aside class="fl-side" id="fl-dirs"></aside>' +
           '<div class="fl-list" id="fl-items"></div>' +
+          '<aside class="fl-preview" id="fl-preview"></aside>' +
         '</div>' +
-        '<div class="fl-foot dim">Tip: Right-click any file to Download/Rename/Delete, or drag files from your PC right onto this window.</div>';
+        '<div class="fl-foot dim" id="fl-foot">Click to preview · Double-click to open · Right-click for actions · Drop files from PC to import</div>';
       win.bodyEl.querySelector('#fl-up').onclick = () => {
-        vfsCwd = normPath(vfsCwd + '/..', '/home') || '/home';
-        if (vfsCwd === '/') vfsCwd = '/home';
+        if (vfsCwd === '/apps' || vfsCwd === '/lib') vfsCwd = '/home';
+        else {
+          vfsCwd = normPath(vfsCwd + '/..', '/home') || '/home';
+          if (vfsCwd === '/') vfsCwd = '/home';
+        }
+        filesSelectedPath = '';
         renderFilesWindow();
       };
+      win.bodyEl.querySelector('#fl-filter').oninput = e => { filesFilter = e.target.value.trim().toLowerCase(); renderFilesWindow(); };
       win.bodyEl.querySelector('#fl-new-txt').onclick = () => {
-        const p = vfsWrite(vfsCwd + '/Note_' + (Object.keys(vfs).length + 1) + '.txt', '');
+        const dir = vfsCwd.startsWith('/home') ? vfsCwd : '/home/Documents';
+        const p = vfsWrite(dir + '/Note_' + (Object.keys(vfs).length + 1) + '.md', '# New Note\n\n');
+        filesSelectedPath = p;
         openNotesWindow(p);
       };
-      win.bodyEl.querySelector('#fl-new-dir').onclick = () => { vfsMkdir(vfsCwd + '/Folder_' + (vfsDirs().length + 1)); };
-      win.bodyEl.querySelector('#fl-import').onclick = () => importLocalFilesToVfs(vfsCwd);
+      win.bodyEl.querySelector('#fl-new-jots').onclick = () => {
+        const dir = vfsCwd.startsWith('/home') ? vfsCwd : '/home/Apps';
+        const idx = Object.keys(vfs).filter(k => k.endsWith('.jots')).length + 1;
+        const unit = 'my_app_' + idx;
+        const p = vfsWrite(dir + '/MyApp_' + idx + '.jots', JOTS_STARTER_TEMPLATE.replace(/hello_wave/g, unit));
+        filesSelectedPath = p;
+        openNotesWindow(p);
+      };
+      win.bodyEl.querySelector('#fl-new-dir').onclick = () => {
+        const dir = vfsCwd.startsWith('/home') ? vfsCwd : '/home';
+        vfsMkdir(dir + '/Folder_' + (vfsDirs().length + 1));
+      };
+      win.bodyEl.querySelector('#fl-import').onclick = () => importLocalFilesToVfs(vfsCwd.startsWith('/home') ? vfsCwd : '/home/Documents');
     }
     renderFilesWindow();
     return win;
   }
 
-  function renderFilesWindow() {
+  async function renderFilesPreview(filePath) {
+    const pv = $('fl-preview');
+    if (!pv) return;
+    if (!filePath) {
+      pv.innerHTML = '<div class="fl-pv-empty"><div class="fl-pv-glyph">◫</div><b>No file selected</b><p class="dim xs-note">Click any file to inspect its contents, verify .jots code, rename, or download to your PC.</p></div>';
+      return;
+    }
+    const ro = isReadOnlyPath(filePath);
+    const name = filePath.split('/').pop();
+    const txt = await readAnyVfs(filePath);
+    if (txt === null) {
+      pv.innerHTML = '<div class="fl-pv-empty"><p class="dim xs-note">Unable to read ' + filePath + '</p></div>';
+      return;
+    }
+    const lines = txt.split('\n').length;
+    pv.innerHTML =
+      '<div class="fl-pv-head">' +
+        '<div class="fl-pv-title"><span class="fl-pv-ic"></span><b id="fl-pv-name"></b></div>' +
+        '<div class="dim xs-note" id="fl-pv-meta"></div>' +
+      '</div>' +
+      '<div class="fl-pv-actions" id="fl-pv-acts"></div>' +
+      '<div class="fl-pv-rename" id="fl-pv-ren" hidden><input id="fl-pv-ren-in" class="os-sel" type="text"><button type="button" class="primary xs" id="fl-pv-ren-ok">Save</button><button type="button" class="ghost xs" id="fl-pv-ren-no">Cancel</button></div>' +
+      '<pre class="fl-pv-code" id="fl-pv-code"></pre>';
+    pv.querySelector('.fl-pv-ic').textContent = fileIconForName(name);
+    pv.querySelector('#fl-pv-name').textContent = name;
+    pv.querySelector('#fl-pv-meta').textContent = filePath + ' · ' + txt.length + ' B · ' + lines + ' lines' + (ro ? ' · Read-Only System' : ' · SHA-256 Vault');
+    pv.querySelector('#fl-pv-code').textContent = txt.slice(0, 3200) + (txt.length > 3200 ? '\n… (' + (txt.length - 3200) + ' more chars)' : '');
+
+    const acts = pv.querySelector('#fl-pv-acts');
+    const addBtn = (label, cls, fn) => {
+      const b = document.createElement('button');
+      b.type = 'button'; b.className = cls; b.textContent = label;
+      b.onclick = fn;
+      acts.appendChild(b);
+    };
+    addBtn('▤ Open in Editor', 'primary xs', () => openNotesWindow(filePath));
+    if (name.toLowerCase().endsWith('.jots')) {
+      addBtn('▶ Verify & Run', 'good xs', () => runJotsFromPath(filePath, txt));
+    }
+    if (/\.(html?|md)$/i.test(name) && !ro) {
+      addBtn('🌐 Browser', 'xs', () => openBrowserWindow('jot://vfs' + filePath));
+    }
+    if (!ro) {
+      addBtn('✎ Rename', 'ghost xs', () => {
+        const box = pv.querySelector('#fl-pv-ren'), inp = pv.querySelector('#fl-pv-ren-in');
+        box.hidden = false; inp.value = name; inp.focus(); inp.select();
+      });
+    }
+    addBtn('↑ Download', 'ghost xs', () => { if (sys()) sys().downloadLocalFile(name, txt); notify('Downloaded ' + name, 'ok'); });
+    if (!ro) {
+      addBtn('× Delete', 'ghost xs', () => {
+        vfsDelete(filePath);
+        filesSelectedPath = '';
+        saveVault(true);
+        renderFilesWindow();
+      });
+    }
+    const renBox = pv.querySelector('#fl-pv-ren'), renIn = pv.querySelector('#fl-pv-ren-in');
+    pv.querySelector('#fl-pv-ren-no').onclick = () => { renBox.hidden = true; };
+    pv.querySelector('#fl-pv-ren-ok').onclick = () => {
+      const nn = renIn.value.trim().replace(/[\\/]/g, '');
+      if (!nn || nn === name) { renBox.hidden = true; return; }
+      const dir = filePath.slice(0, filePath.lastIndexOf('/')) || '/home';
+      const np = normPath(dir + '/' + nn, '/home');
+      vfsWrite(np, txt);
+      vfsDelete(filePath);
+      filesSelectedPath = np;
+      saveVault(true);
+      renBox.hidden = true;
+      renderFilesWindow();
+      notify('Renamed -> ' + nn, 'ok');
+    };
+  }
+
+  async function renderFilesWindow() {
     const dirsEl = $('fl-dirs'), itemsEl = $('fl-items'), cwdEl = $('fl-cwd');
     if (!dirsEl || !itemsEl) return;
-    if (cwdEl) cwdEl.textContent = vfsCwd;
-    dirsEl.replaceChildren(...vfsDirs().map(d => {
+    if (cwdEl) {
+      const segs = vfsCwd.split('/').filter(Boolean);
+      let acc = '';
+      cwdEl.replaceChildren(...segs.map((seg, i) => {
+        acc += '/' + seg;
+        const target = acc;
+        const b = document.createElement('button');
+        b.type = 'button'; b.className = 'fl-crumb' + (i === segs.length - 1 ? ' on' : '');
+        b.textContent = (i > 0 ? '/ ' : '') + seg;
+        b.onclick = () => { vfsCwd = target; filesSelectedPath = ''; renderFilesWindow(); };
+        return b;
+      }));
+    }
+    const sideNodes = [];
+    const mkHdr = txt => Object.assign(document.createElement('div'), { className: 'fl-side-hdr', textContent: txt });
+    sideNodes.push(mkHdr('WORKSPACE (VAULT)'));
+    for (const d of vfsDirs()) {
       const b = document.createElement('button');
       b.type = 'button';
       b.className = 'fl-dir-btn' + (d === vfsCwd ? ' on' : '');
-      b.textContent = '◫ ' + d.replace(/^\/home\/?/, 'home/');
-      b.onclick = () => { vfsCwd = d; renderFilesWindow(); };
-      return b;
-    }));
-    const listed = vfsList(vfsCwd);
+      b.textContent = '📁 ' + d.replace(/^\/home\/?/, 'home/');
+      b.onclick = () => { vfsCwd = d; filesSelectedPath = ''; renderFilesWindow(); };
+      sideNodes.push(b);
+    }
+    sideNodes.push(mkHdr('SYSTEM (READ-ONLY)'));
+    for (const [d, lbl] of [['/apps', '📦 /apps (Built-in .jots)'], ['/lib', '📚 /lib (Verified Stdlib)']]) {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'fl-dir-btn' + (d === vfsCwd ? ' on' : '');
+      b.textContent = lbl;
+      b.onclick = () => { vfsCwd = d; filesSelectedPath = ''; renderFilesWindow(); };
+      sideNodes.push(b);
+    }
+    dirsEl.replaceChildren(...sideNodes);
+
     const rows = [];
-    for (const d of listed.dirs) {
+    const q = filesFilter;
+    let fileList = [];
+    let dirList = [];
+    if (vfsCwd === '/apps') {
+      fileList = WASM_BUILTIN.map(a => ({ name: 'app_os_' + a.id + '.jots', path: '/apps/app_os_' + a.id + '.jots', bytes: 0, tag: a.label }));
+    } else if (vfsCwd === '/lib') {
+      const lm = await loadSysLibManifest();
+      fileList = Array.from(lm.entries()).sort((a, b) => a[0].localeCompare(b[0])).map(([p, m]) => ({ name: p.split('/').pop(), path: p, bytes: m.bytes, tag: 'stdlib' }));
+    } else {
+      const listed = vfsList(vfsCwd);
+      dirList = listed.dirs;
+      fileList = listed.files;
+    }
+
+    for (const d of dirList) {
+      if (q && !d.toLowerCase().includes(q)) continue;
       const row = document.createElement('div');
       row.className = 'fl-row';
-      row.innerHTML = '<span>◫ <b>' + d + '</b></span><span class="dim">folder</span>';
-      row.onclick = () => { vfsCwd = normPath(vfsCwd + '/' + d, '/home'); renderFilesWindow(); };
+      row.innerHTML = '<span>📁 <b></b></span><span class="dim">folder</span>';
+      row.querySelector('b').textContent = d;
+      row.onclick = () => { vfsCwd = normPath(vfsCwd + '/' + d, '/home'); filesSelectedPath = ''; renderFilesWindow(); };
       rows.push(row);
     }
-    for (const f of listed.files) {
+    for (const f of fileList) {
+      if (q && !f.name.toLowerCase().includes(q)) continue;
       const row = document.createElement('div');
-      row.className = 'fl-row';
-      row.innerHTML = '<span>▤ <b>' + f.name + '</b></span><span class="dim">' + f.bytes + ' B</span>';
-      row.onclick = () => openNotesWindow(f.path);
+      row.className = 'fl-row' + (filesSelectedPath === f.path ? ' sel' : '');
+      const left = document.createElement('span');
+      left.textContent = fileIconForName(f.name) + ' ' + f.name;
+      const right = document.createElement('span');
+      right.className = 'dim';
+      right.textContent = f.bytes ? (f.bytes + ' B') : (f.tag || 'jots');
+      row.append(left, right);
+      row.onclick = () => { filesSelectedPath = f.path; renderFilesWindow(); };
+      row.ondblclick = () => openNotesWindow(f.path);
       row.oncontextmenu = ev => {
         ev.preventDefault(); ev.stopPropagation();
-        showContextMenu(ev.clientX, ev.clientY, [
-          { icon: '▤', label: 'Open in Notes', action: () => openNotesWindow(f.path) },
-          { icon: '↑', label: 'Download to Local PC', action: () => { if (sys()) sys().downloadLocalFile(f.name, vfsRead(f.path) || ''); notify('Downloaded ' + f.name, 'ok'); } },
-          { icon: '⧉', label: 'Duplicate', action: () => { vfsWrite(normPath('copy_' + f.name, vfsCwd), vfsRead(f.path) || ''); saveVault(true); } },
-          { icon: '✎', label: 'Copy to Local Clipboard', action: async () => { if (sys()) { const ok = await sys().copyToLocalClipboard(vfsRead(f.path) || ''); notify(ok ? 'Copied to PC clipboard' : 'Clipboard unavailable', ok ? 'ok' : ''); } } },
-          { sep: true },
-          { icon: '×', label: 'Delete', danger: true, action: () => { vfsDelete(f.path); saveVault(true); } },
-        ]);
+        const ro = isReadOnlyPath(f.path);
+        const items = [
+          { icon: '▤', label: 'Open in Editor', action: () => openNotesWindow(f.path) },
+        ];
+        if (f.name.toLowerCase().endsWith('.jots')) {
+          items.push({ icon: '▶', label: 'Verify & Run (.jots)', action: () => runJotsFromPath(f.path) });
+        }
+        items.push({ icon: '↑', label: 'Download to Local PC', action: async () => { const t = await readAnyVfs(f.path); if (t !== null && sys()) { sys().downloadLocalFile(f.name, t); notify('Downloaded ' + f.name, 'ok'); } } });
+        if (!ro) {
+          items.push(
+            { icon: '⧉', label: 'Duplicate', action: () => { vfsWrite(normPath('copy_' + f.name, vfsCwd), vfsRead(f.path) || ''); saveVault(true); } },
+            { sep: true },
+            { icon: '×', label: 'Delete', danger: true, action: () => { vfsDelete(f.path); if (filesSelectedPath === f.path) filesSelectedPath = ''; saveVault(true); } },
+          );
+        }
+        showContextMenu(ev.clientX, ev.clientY, items);
       };
       rows.push(row);
     }
     if (!rows.length) {
       const empty = document.createElement('p');
       empty.className = 'dim'; empty.style.padding = '12px';
-      empty.textContent = 'Empty folder. Right-click or drop files from your PC here.';
+      empty.textContent = q ? ('No files matching "' + q + '"') : 'Empty folder. Create a file or drop files from your PC here.';
       rows.push(empty);
     }
     itemsEl.replaceChildren(...rows);
+    const ft = $('fl-foot');
+    if (ft) ft.textContent = dirList.length + ' folder(s) · ' + fileList.length + ' file(s) in ' + vfsCwd + (vfsCwd.startsWith('/home') ? ' · SHA-256 Vault' : ' · Verified Read-Only System VFS');
+    if (filesSelectedPath && !fileList.some(f => f.path === filesSelectedPath)) filesSelectedPath = '';
+    renderFilesPreview(filesSelectedPath);
   }
 
-  // ---- 2. Notes App (with Local Clipboard Sync & Download to PC) -----------------------------------------------
-  function openNotesWindow(path) {
-    if (path) activeNotePath = path;
-    const win = createOrFocusWindow({ id: 'notes', appId: 'notes', kind: 'native', title: 'Notes', icon: '▤', w: 540, h: 400, x: 90, y: 50 });
+  // ---- 2. Multi-Tab Code & Markdown Editor (Line Numbers, Find/Replace, MD Split Preview, Live .jots Verify/Run)
+  function activeEditorTab() {
+    return editorTabs.find(t => t.path === activeNotePath) || editorTabs[0] || null;
+  }
+
+  function updateEditorGutterAndStatus() {
+    const ta = $('nt-text'), gut = $('nt-gutter'), st = $('nt-status');
+    const tab = activeEditorTab();
+    if (!ta) return;
+    const val = ta.value;
+    const lineCount = val ? val.split('\n').length : 1;
+    if (gut) {
+      const nums = [];
+      for (let i = 1; i <= lineCount; i++) nums.push(i);
+      gut.textContent = nums.join('\n');
+      gut.scrollTop = ta.scrollTop;
+    }
+    if (st && tab) {
+      const pos = ta.selectionStart || 0;
+      const before = val.slice(0, pos);
+      const ln = before.split('\n').length;
+      const col = pos - before.lastIndexOf('\n');
+      const ext = (tab.path.split('.').pop() || 'txt').toLowerCase();
+      const mode = ext === 'jots' ? 'jot IR (.jots)' : ext === 'md' ? 'Markdown' : ext === 'html' ? 'HTML' : 'Plain Text';
+      const dirty = !tab.readOnly && tab.content !== tab.savedContent;
+      st.textContent = 'Ln ' + ln + ', Col ' + col + ' · ' + lineCount + ' lines · ' + val.length + ' B · ' + mode + (tab.readOnly ? ' · Read-Only' : dirty ? ' · ● Modified' : ' · Saved');
+    }
+    const mdPane = $('nt-md-preview');
+    if (mdPane && !mdPane.hidden) {
+      mdPane.replaceChildren(renderSafeMarkdown(val));
+    }
+  }
+
+  function renderEditorChrome() {
+    const tabBar = $('nt-tabs'), ta = $('nt-text');
+    const tab = activeEditorTab();
+    if (tabBar) {
+      const nodes = editorTabs.map(t => {
+        const dirty = !t.readOnly && t.content !== t.savedContent;
+        const b = document.createElement('div');
+        b.className = 'nt-tab' + (t.path === activeNotePath ? ' on' : '');
+        const lbl = document.createElement('span');
+        lbl.className = 'nt-tab-lbl';
+        lbl.textContent = fileIconForName(t.path) + ' ' + t.path.split('/').pop() + (dirty ? ' ●' : '');
+        const xb = document.createElement('button');
+        xb.type = 'button'; xb.className = 'nt-tab-x'; xb.textContent = '×';
+        xb.title = 'Close tab';
+        xb.onclick = ev => {
+          ev.stopPropagation();
+          const idx = editorTabs.findIndex(x => x.path === t.path);
+          if (idx >= 0) editorTabs.splice(idx, 1);
+          if (activeNotePath === t.path) activeNotePath = editorTabs[Math.max(0, idx - 1)]?.path || '';
+          renderEditorChrome();
+        };
+        b.onclick = () => { activeNotePath = t.path; renderEditorChrome(); };
+        b.append(lbl, xb);
+        return b;
+      });
+      tabBar.replaceChildren(...nodes);
+    }
+    const isJots = !!(tab && /\.jots$/i.test(tab.path));
+    const isMd = !!(tab && /\.md$/i.test(tab.path));
+    const isHtml = !!(tab && /\.html?$/i.test(tab.path));
+    const isRo = !!(tab && tab.readOnly);
+    if ($('nt-verify')) $('nt-verify').hidden = !isJots;
+    if ($('nt-run')) $('nt-run').hidden = !isJots;
+    if ($('nt-md-btn')) { $('nt-md-btn').hidden = !isMd; $('nt-md-btn').classList.toggle('on', editorSplitMd && isMd); }
+    if ($('nt-br-btn')) $('nt-br-btn').hidden = !isHtml || isRo;
+    if ($('nt-fork')) $('nt-fork').hidden = !isRo;
+    if ($('nt-save')) $('nt-save').hidden = isRo;
+    if ($('nt-md-preview')) $('nt-md-preview').hidden = !(editorSplitMd && isMd);
+    if ($('nt-findbar')) $('nt-findbar').hidden = !editorFindOpen;
+    const cons = $('nt-console');
+    if (cons) {
+      cons.hidden = !editorConsoleText;
+      const body = $('nt-console-body');
+      if (body) body.textContent = editorConsoleText;
+    }
+    if (ta) {
+      ta.classList.toggle('code-mode', isJots || isHtml || !!(tab && /\.(json|js|css)$/i.test(tab.path)));
+      ta.readOnly = isRo;
+      if (tab && ta.value !== tab.content) ta.value = tab.content;
+      else if (!tab) ta.value = '';
+    }
+    updateEditorGutterAndStatus();
+  }
+
+  async function openNotesWindow(path, explicitContent = null) {
+    const win = createOrFocusWindow({ id: 'notes', appId: 'notes', kind: 'native', title: 'Editor & Notes', icon: '▤', w: 760, h: 500, x: 84, y: 42 });
     if (!win.bodyEl.dataset.wired) {
       win.bodyEl.dataset.wired = '1';
       win.bodyEl.innerHTML =
-        '<div class="app-toolbar">' +
-          '<select id="nt-file" class="os-sel"></select>' +
-          '<button type="button" class="primary xs" id="nt-save">Save</button>' +
+        '<div class="nt-tabstrip">' +
+          '<div id="nt-tabs" class="nt-tabs"></div>' +
+          '<select id="nt-new-tpl" class="os-sel nt-new-sel" title="Create new file from template">' +
+            '<option value="">+ New…</option>' +
+            '<option value="txt">▤ Blank Note (.txt)</option>' +
+            '<option value="md">📝 Markdown Doc (.md)</option>' +
+            '<option value="jots">⚡ Verified App (.jots)</option>' +
+          '</select>' +
+        '</div>' +
+        '<div class="app-toolbar nt-toolbar">' +
+          '<button type="button" class="primary xs" id="nt-save" title="Save to SHA-256 Vault (Ctrl+S)">💾 Save</button>' +
+          '<button type="button" class="primary xs" id="nt-fork" hidden title="Copy read-only system file into /home/Apps to edit">⧉ Fork to /home</button>' +
+          '<button type="button" class="xs" id="nt-verify" hidden title="Run jotverify + jotc_wasm + JOT-WASM-CERT/1">🛡 Verify</button>' +
+          '<button type="button" class="good xs" id="nt-run" hidden title="Compile, prove safe & launch as a live Wasm window">▶ Build &amp; Run</button>' +
+          '<button type="button" class="xs" id="nt-md-btn" hidden title="Toggle side-by-side Markdown preview">👁 Preview</button>' +
+          '<button type="button" class="xs" id="nt-br-btn" hidden title="Open in jot Browser">🌐 Browser</button>' +
+          '<span class="spacer"></span>' +
+          '<button type="button" class="ghost xs" id="nt-find-btn" title="Find & Replace (Ctrl+F)">🔍 Find</button>' +
           '<button type="button" class="ghost xs" id="nt-copy" title="Copy to Local PC Clipboard">Copy</button>' +
           '<button type="button" class="ghost xs" id="nt-paste" title="Paste from Local PC Clipboard">Paste</button>' +
           '<button type="button" class="ghost xs" id="nt-dl" title="Download file to Local PC">Export</button>' +
-          '<span id="nt-meta" class="dim xs-note"></span>' +
         '</div>' +
-        '<textarea id="nt-text" class="nt-area" spellcheck="false"></textarea>';
-      win.bodyEl.querySelector('#nt-file').onchange = e => {
-        activeNotePath = e.target.value;
-        const txt = vfsRead(activeNotePath) || '';
-        $('nt-text').value = txt;
-        $('nt-meta').textContent = txt.length + ' chars';
-      };
+        '<div id="nt-findbar" class="nt-findbar" hidden>' +
+          '<input id="nt-find-q" class="os-sel" type="text" placeholder="Find…">' +
+          '<input id="nt-repl-q" class="os-sel" type="text" placeholder="Replace…">' +
+          '<button type="button" class="xs" id="nt-find-next">Next</button>' +
+          '<button type="button" class="xs" id="nt-repl-all">Replace All</button>' +
+          '<span id="nt-find-cnt" class="dim xs-note"></span>' +
+          '<button type="button" class="ghost xs" id="nt-find-x">×</button>' +
+        '</div>' +
+        '<div class="nt-workspace">' +
+          '<div class="nt-editor-pane">' +
+            '<pre id="nt-gutter" class="nt-gutter" aria-hidden="true">1</pre>' +
+            '<textarea id="nt-text" class="nt-area" spellcheck="false"></textarea>' +
+          '</div>' +
+          '<div id="nt-md-preview" class="nt-md-preview br-article" hidden></div>' +
+        '</div>' +
+        '<div id="nt-console" class="nt-console" hidden>' +
+          '<div class="nt-console-head"><b>Build &amp; Formal Verification Output</b><button type="button" class="ghost xs" id="nt-console-x">×</button></div>' +
+          '<pre id="nt-console-body" class="nt-console-body"></pre>' +
+        '</div>' +
+        '<div class="nt-status" id="nt-status">Ready</div>';
+
+      const ta = win.bodyEl.querySelector('#nt-text');
       const doSave = async () => {
-        vfsWrite(activeNotePath, $('nt-text').value);
-        const r = await saveVault(true);
-        $('nt-meta').textContent = r.ok ? 'Saved (Vault)' : 'Saved';
-        notify('Saved ' + activeNotePath, 'ok');
+        const tab = activeEditorTab();
+        if (!tab || tab.readOnly) return;
+        tab.content = ta.value;
+        tab.savedContent = tab.content;
+        vfsWrite(tab.path, tab.content);
+        await saveVault(true);
+        renderEditorChrome();
+        notify('💾 Saved ' + tab.path + ' (Vault)', 'ok');
       };
+
       win.bodyEl.querySelector('#nt-save').onclick = doSave;
+      win.bodyEl.querySelector('#nt-fork').onclick = async () => {
+        const tab = activeEditorTab();
+        if (!tab) return;
+        const base = tab.path.split('/').pop();
+        const dst = vfsWrite('/home/Apps/fork_' + base, tab.content);
+        await saveVault(true);
+        openNotesWindow(dst);
+        notify('⧉ Forked to ' + dst, 'ok');
+      };
+      win.bodyEl.querySelector('#nt-verify').onclick = async () => {
+        const tab = activeEditorTab();
+        if (!tab) return;
+        if (!tab.readOnly) { tab.content = ta.value; vfsWrite(tab.path, tab.content); }
+        editorConsoleText = '⏳ Running jotverify.wasm + jotc_wasm.wasm + JOT-WASM-CERT/1 on ' + tab.path + '…';
+        renderEditorChrome();
+        const r = await verifyJotsSource(ta.value);
+        if (r.ok) {
+          editorConsoleText = '✅ VERIFIED [JOT-WASM-CERT/1] ' + r.unit + '\n   Wasm size: ' + r.wasmBytes + ' B · WCET: ' + r.wcet + ' cycles · Time: ' + r.ms + ' ms\n   Digest: ' + (r.digest || 'ok') + '\n   OS ABI: ' + (r.abiOk ? 'PASS (ready to launch)' : r.abiReason);
+          notify('🛡 VERIFIED ' + r.unit + ' (' + r.ms + ' ms)', 'ok');
+        } else {
+          const lines = ['✖ REJECTED [' + r.stage + '] (' + r.ms + ' ms): ' + r.reason];
+          for (const d of (r.diagnostics || []).slice(0, 6)) {
+            lines.push('  • ' + (d.line ? ('L' + d.line + ' ') : '') + (d.code ? ('[' + d.code + '] ') : '') + d.message + (d.counterexample ? (' (' + d.counterexample + ')') : ''));
+          }
+          editorConsoleText = lines.join('\n');
+          notify('✖ Verification rejected (' + r.stage + ')', 'bad');
+        }
+        renderEditorChrome();
+      };
+      win.bodyEl.querySelector('#nt-run').onclick = async () => {
+        const tab = activeEditorTab();
+        if (!tab) return;
+        if (!tab.readOnly) { tab.content = ta.value; tab.savedContent = tab.content; vfsWrite(tab.path, tab.content); await saveVault(true); }
+        editorConsoleText = '⏳ Verifying, compiling & mounting ' + tab.path + '…';
+        renderEditorChrome();
+        const r = await runJotsFromPath(tab.path, ta.value);
+        if (r.ok) {
+          editorConsoleText = '🚀 RUNNING ' + r.unit + ' (ABI v' + r.abiVer + ' · WCET ' + r.wcet + ' cycles · JOT-WASM-CERT/1)';
+        } else {
+          const lines = ['✖ LAUNCH BLOCKED (Gate ' + (r.gate || '?') + '): ' + r.reason];
+          for (const d of (r.diagnostics || []).slice(0, 6)) lines.push('  • ' + (d.line ? ('L' + d.line + ' ') : '') + d.message);
+          editorConsoleText = lines.join('\n');
+        }
+        renderEditorChrome();
+      };
+      win.bodyEl.querySelector('#nt-md-btn').onclick = () => { editorSplitMd = !editorSplitMd; renderEditorChrome(); };
+      win.bodyEl.querySelector('#nt-br-btn').onclick = async () => {
+        await doSave();
+        const tab = activeEditorTab();
+        if (tab) openBrowserWindow('jot://vfs' + tab.path);
+      };
+      win.bodyEl.querySelector('#nt-find-btn').onclick = () => {
+        editorFindOpen = !editorFindOpen;
+        renderEditorChrome();
+        if (editorFindOpen) setTimeout(() => { const q = $('nt-find-q'); if (q) q.focus(); }, 10);
+      };
+      win.bodyEl.querySelector('#nt-find-x').onclick = () => { editorFindOpen = false; renderEditorChrome(); };
+      win.bodyEl.querySelector('#nt-find-next').onclick = () => {
+        const needle = ($('nt-find-q') && $('nt-find-q').value) || '';
+        if (!needle) return;
+        const txt = ta.value, low = txt.toLowerCase(), nLow = needle.toLowerCase();
+        const start = (ta.selectionEnd || 0);
+        let idx = low.indexOf(nLow, start);
+        if (idx < 0) idx = low.indexOf(nLow, 0);
+        const total = Math.max(0, low.split(nLow).length - 1);
+        if ($('nt-find-cnt')) $('nt-find-cnt').textContent = total ? (total + ' match(es)') : '0 matches';
+        if (idx >= 0) { ta.focus(); ta.setSelectionRange(idx, idx + needle.length); updateEditorGutterAndStatus(); }
+      };
+      win.bodyEl.querySelector('#nt-repl-all').onclick = () => {
+        const tab = activeEditorTab();
+        if (!tab || tab.readOnly) return;
+        const needle = ($('nt-find-q') && $('nt-find-q').value) || '';
+        const repl = ($('nt-repl-q') && $('nt-repl-q').value) || '';
+        if (!needle) return;
+        const parts = ta.value.split(needle);
+        const count = parts.length - 1;
+        if (count > 0) {
+          ta.value = parts.join(repl);
+          tab.content = ta.value;
+          updateEditorGutterAndStatus();
+          renderEditorChrome();
+        }
+        if ($('nt-find-cnt')) $('nt-find-cnt').textContent = 'Replaced ' + count;
+      };
+      win.bodyEl.querySelector('#nt-console-x').onclick = () => { editorConsoleText = ''; renderEditorChrome(); };
+      win.bodyEl.querySelector('#nt-new-tpl').onchange = e => {
+        const kind = e.target.value;
+        e.target.value = '';
+        if (!kind) return;
+        const n = Object.keys(vfs).length + 1;
+        if (kind === 'txt') { const p = vfsWrite('/home/Documents/Note_' + n + '.txt', ''); openNotesWindow(p); }
+        else if (kind === 'md') { const p = vfsWrite('/home/Documents/Doc_' + n + '.md', '# Title\n\nWrite Markdown here…\n'); editorSplitMd = true; openNotesWindow(p); }
+        else if (kind === 'jots') {
+          const unit = 'custom_app_' + n;
+          const p = vfsWrite('/home/Apps/App_' + n + '.jots', JOTS_STARTER_TEMPLATE.replace(/hello_wave/g, unit));
+          openNotesWindow(p);
+        }
+      };
       win.bodyEl.querySelector('#nt-copy').onclick = async () => {
-        const ok = sys() && await sys().copyToLocalClipboard($('nt-text').value);
+        const ok = sys() && await sys().copyToLocalClipboard(ta.value);
         notify(ok ? 'Copied to local PC clipboard' : 'Clipboard access blocked', ok ? 'ok' : '');
       };
       win.bodyEl.querySelector('#nt-paste').onclick = async () => {
+        const tab = activeEditorTab();
+        if (!tab || tab.readOnly) return;
         const txt = sys() && await sys().readFromLocalClipboard();
-        if (txt !== null) { $('nt-text').value += txt; notify('Pasted from local PC clipboard', 'ok'); }
-        else notify('Clipboard read denied by browser', '');
+        if (txt !== null) {
+          const pos = ta.selectionStart ?? ta.value.length;
+          ta.value = ta.value.slice(0, pos) + txt + ta.value.slice(ta.selectionEnd ?? pos);
+          tab.content = ta.value;
+          updateEditorGutterAndStatus();
+          notify('Pasted from local PC clipboard', 'ok');
+        } else notify('Clipboard read denied by browser', '');
       };
       win.bodyEl.querySelector('#nt-dl').onclick = () => {
-        const base = activeNotePath.split('/').pop() || 'note.txt';
-        if (sys()) sys().downloadLocalFile(base, $('nt-text').value);
+        const tab = activeEditorTab();
+        const base = (tab ? tab.path.split('/').pop() : 'note.txt') || 'note.txt';
+        if (sys()) sys().downloadLocalFile(base, ta.value);
         notify('Exported ' + base + ' to local PC', 'ok');
       };
-      win.bodyEl.querySelector('#nt-text').onkeydown = e => {
-        if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') { e.preventDefault(); doSave(); }
+      ta.onscroll = () => { const g = $('nt-gutter'); if (g) g.scrollTop = ta.scrollTop; };
+      ta.oninput = () => {
+        const tab = activeEditorTab();
+        if (tab && !tab.readOnly) tab.content = ta.value;
+        updateEditorGutterAndStatus();
+        renderEditorChrome();
+      };
+      ta.onkeyup = ta.onclick = () => updateEditorGutterAndStatus();
+      ta.onkeydown = e => {
+        if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') { e.preventDefault(); doSave(); return; }
+        if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f') { e.preventDefault(); editorFindOpen = true; renderEditorChrome(); setTimeout(() => { const q = $('nt-find-q'); if (q) q.focus(); }, 10); return; }
+        if (e.key === 'Tab' && !ta.readOnly) {
+          e.preventDefault();
+          const s = ta.selectionStart, end = ta.selectionEnd;
+          ta.value = ta.value.slice(0, s) + '  ' + ta.value.slice(end);
+          ta.selectionStart = ta.selectionEnd = s + 2;
+          const tab = activeEditorTab();
+          if (tab) tab.content = ta.value;
+          updateEditorGutterAndStatus();
+        }
       };
     }
-    const sel = $('nt-file');
-    const docs = Object.keys(vfs).sort();
-    if (sel) {
-      sel.replaceChildren(...docs.map(p => Object.assign(document.createElement('option'), { value: p, textContent: p })));
-      if (!docs.includes(activeNotePath) && docs.length) activeNotePath = docs[0];
-      sel.value = activeNotePath;
+
+    const targetPath = path || activeNotePath || Object.keys(vfs).sort()[0] || '/home/Documents/Welcome.txt';
+    activeNotePath = targetPath;
+    let existing = editorTabs.find(t => t.path === targetPath);
+    if (!existing) {
+      const ro = isReadOnlyPath(targetPath);
+      const content = explicitContent !== null ? explicitContent : ((await readAnyVfs(targetPath)) ?? '');
+      existing = { path: targetPath, content, savedContent: content, readOnly: ro };
+      editorTabs.push(existing);
+    } else if (explicitContent !== null) {
+      existing.content = explicitContent;
+      existing.savedContent = explicitContent;
     }
-    if ($('nt-text')) {
-      const txt = vfsRead(activeNotePath) || '';
-      $('nt-text').value = txt;
-      if ($('nt-meta')) $('nt-meta').textContent = txt.length + ' chars';
-    }
+    if (/\.md$/i.test(targetPath) && editorTabs.length === 1) editorSplitMd = false;
+    renderEditorChrome();
     return win;
   }
 
-  // ---- 3. Rich Interactive Terminal (30+ Commands, History, Tab Autocomplete, > Redir, | grep) -----------------
+  // ---- 3. Rich Interactive Terminal (35+ Commands, Copy/Paste, Path Tab-Complete, Verify/Run, Pipes) -----------
   const TERM_CMDS = [
     'help', 'ls', 'cd', 'pwd', 'cat', 'head', 'tail', 'grep', 'wc', 'cp', 'mv', 'mkdir', 'touch', 'rm',
-    'tree', 'find', 'echo', 'ps', 'top', 'kill', 'open', 'run', 'close', 'browser', 'pkg', 'vol', 'theme', 'arrange',
-    'ai', 'devices', 'hw', 'local', 'ipc', 'vault', 'neofetch', 'uname', 'date', 'uptime', 'history', 'clear',
+    'tree', 'find', 'echo', 'edit', 'verify', 'sha256', 'ps', 'top', 'kill', 'open', 'run', 'close',
+    'browser', 'pkg', 'vol', 'theme', 'arrange', 'ai', 'devices', 'hw', 'local', 'ipc', 'vault',
+    'neofetch', 'uname', 'date', 'uptime', 'history', 'clear',
   ];
+
+  async function verifyJotsSource(source) {
+    if (!askFn) return { ok: false, reason: 'compiler worker unavailable' };
+    const t0 = performance.now();
+    const built = await askFn('build', { source }, 60000);
+    if (!built.verify.ok) return { ok: false, stage: 'jotverify', reason: built.verify.reason, diagnostics: built.diagnostics || [], ms: Math.round(performance.now() - t0) };
+    if (!built.compile.ok || !built.wasm) return { ok: false, stage: 'jotc_wasm', reason: built.compile.reason, diagnostics: built.diagnostics || [], ms: Math.round(performance.now() - t0) };
+    const adm = await askFn('admit', { bytes: built.wasm, wcet: 0 }, 60000);
+    if (!adm.cert || !adm.cert.ok) return { ok: false, stage: 'JOT-WASM-CERT/1', reason: adm.cert ? adm.cert.reason : 'cert failed', diagnostics: (adm.cert && adm.cert.diagnostics) || [], ms: Math.round(performance.now() - t0) };
+    return {
+      ok: true,
+      wasmBytes: built.wasm.byteLength || built.wasm.length || 0,
+      unit: (adm.cert.json && adm.cert.json.unit) || 'unit',
+      wcet: (adm.cert.json && Number(adm.cert.json.wcet_cycles)) || 0,
+      digest: (adm.cert.json && adm.cert.json.cert_digest) || '',
+      abiOk: !!(adm.abi && adm.abi.ok),
+      abiReason: (adm.abi && adm.abi.reason) || '',
+      ms: Math.round(performance.now() - t0),
+    };
+  }
+
+  async function sha256TextLocal(text) {
+    const bytes = enc.encode(String(text || ''));
+    if (typeof crypto !== 'undefined' && crypto.subtle) {
+      const buf = await crypto.subtle.digest('SHA-256', bytes);
+      return Array.from(new Uint8Array(buf), b => b.toString(16).padStart(2, '0')).join('');
+    }
+    return '';
+  }
 
   async function execSingleTermCmd(cmdLine) {
     const parts = cmdLine.match(/(?:[^\s"]+|"[^"]*")+/g) || [];
@@ -1123,9 +1766,10 @@
 
     if (cmd === 'help') {
       return [
-        'jot OS Shell — 30+ commands (Up/Down history, Tab complete, > redir, | grep):',
-        '  Files:   ls [-l]  cd  pwd  cat  head  tail  grep  wc  cp  mv  mkdir  touch  rm  tree  find  echo',
-        '  Apps:    ps  top  kill <slot>  open <app>  close <id>  arrange [grid|cascade]',
+        'jot OS Shell — 35+ commands (Select text + Ctrl+C to copy, Tab completes cmds & paths, ↑↓ history, >, | grep):',
+        '  Files:   ls [-l]  cd  pwd  cat  head  tail  grep  wc  cp  mv  mkdir  touch  rm  tree  find  echo  sha256',
+        '  Dev:     edit <file>  verify <file.jots>  run <file.jots|app>',
+        '  Apps:    ps  top  kill <slot>  open <app>  browser [url|query]  pkg [list|install|remove]  close <id>  arrange',
         '  System:  vol [0-100|mute|unmute]  theme [obsidian|ember|slate|deepsea]  uptime  date  uname  neofetch',
         '  AI/HW:   ai [scan|status|ask "<msg>"]   devices / hw   local',
         '  Shield:  ipc [status|grant|revoke|forge]   vault [status|save|verify|tamper]   history   clear',
@@ -1134,7 +1778,7 @@
     if (cmd === 'pwd') return termCwd;
     if (cmd === 'echo') return args.join(' ');
     if (cmd === 'date') return new Date().toLocaleString();
-    if (cmd === 'uname') return 'jot-os 4.15C wasm32-microkernel (zero-LLVM, zero-trust)';
+    if (cmd === 'uname') return 'jot-os 4.16E wasm32-microkernel (zero-LLVM, zero-trust)';
     if (cmd === 'uptime') {
       const s = Math.floor((Date.now() - bootTimeMs) / 1000);
       return 'up ' + Math.floor(s / 60) + 'm ' + (s % 60) + 's · ' + dk.num(DW.activeSlots) + ' active tasks · ' + deskFps + ' FPS (' + deskDropped + ' dropped)';
@@ -1143,16 +1787,52 @@
     if (cmd === 'ls') {
       const longFmt = args.includes('-l');
       const target = args.find(a => !a.startsWith('-'));
-      const l = vfsList(target ? normPath(target, termCwd) : termCwd);
+      const dir = target ? normPath(target, termCwd) : termCwd;
+      if (dir === '/apps') {
+        return WASM_BUILTIN.map(a => (longFmt ? '-r--r--r--  builtin  ' : '') + 'app_os_' + a.id + '.jots').join('\n');
+      }
+      if (dir === '/lib') {
+        const lm = await loadSysLibManifest();
+        return Array.from(lm.keys()).sort().map(p => (longFmt ? '-r--r--r--  ' + String(lm.get(p).bytes).padStart(6) + '  ' : '') + p.split('/').pop()).join('\n') || '(empty)';
+      }
+      const l = vfsList(dir);
       const out = [];
       for (const d of l.dirs) out.push(longFmt ? 'drwxr-xr-x       -  ' + d + '/' : d + '/');
       for (const f of l.files) out.push(longFmt ? '-rw-r--r--  ' + String(f.bytes).padStart(6) + '  ' + f.name : f.name);
       return out.join('\n') || '(empty)';
     }
     if (cmd === 'cd') {
-      const t = normPath(args[0] || '/home', termCwd);
+      const raw = args[0] || '/home';
+      const t = normPath(raw, termCwd);
       termCwd = t === '/' ? '/home' : t;
       return termCwd;
+    }
+    if (cmd === 'edit') {
+      if (!args[0]) { openNotesWindow(); return 'opened Editor'; }
+      const fp = normPath(args[0], termCwd);
+      if (!fp.startsWith('/apps/') && !fp.startsWith('/lib/') && vfsRead(fp) === null) vfsWrite(fp, '');
+      await openNotesWindow(fp);
+      return 'opened ' + fp + ' in Editor';
+    }
+    if (cmd === 'sha256') {
+      if (!args[0]) return 'usage: sha256 <file>';
+      const fp = normPath(args[0], termCwd);
+      const txt = await readAnyVfs(fp);
+      if (txt === null) return 'sha256: not found: ' + args[0];
+      const h = await sha256TextLocal(txt);
+      return h + '  ' + fp + ' (' + txt.length + ' B)';
+    }
+    if (cmd === 'verify') {
+      if (!args[0]) return 'usage: verify <file.jots>';
+      const fp = normPath(args[0], termCwd);
+      const src = await readAnyVfs(fp);
+      if (src === null) return 'verify: not found: ' + args[0];
+      const r = await verifyJotsSource(src);
+      if (!r.ok) {
+        const d = r.diagnostics && r.diagnostics[0];
+        return 'REJECTED [' + r.stage + '] (' + r.ms + ' ms): ' + (d ? (d.code + (d.line ? ' L' + d.line : '') + ': ' + d.message) : r.reason);
+      }
+      return 'VERIFIED [JOT-WASM-CERT/1] ' + r.unit + ' · ' + r.wasmBytes + ' B wasm · WCET=' + r.wcet + ' cyc · ' + r.ms + ' ms\n  digest=' + (r.digest || 'ok') + ' · abi=' + (r.abiOk ? 'OS-APP READY' : r.abiReason);
     }
     if (cmd === 'mkdir') { if (!args[0]) return 'usage: mkdir <dir>'; return 'created ' + vfsMkdir(normPath(args[0], termCwd)); }
     if (cmd === 'touch') { if (!args[0]) return 'usage: touch <file>'; return 'created ' + vfsWrite(normPath(args[0], termCwd), vfsRead(normPath(args[0], termCwd)) || ''); }
@@ -1173,7 +1853,7 @@
     }
     if (cmd === 'cat') {
       if (!args[0]) return 'usage: cat <file>';
-      const t = vfsRead(normPath(args[0], termCwd));
+      const t = await readAnyVfs(normPath(args[0], termCwd));
       return t === null ? 'cat: not found: ' + args[0] : t;
     }
     if (cmd === 'head' || cmd === 'tail') {
@@ -1229,7 +1909,16 @@
       return 'opened jot Browser -> ' + target;
     }
     if (cmd === 'open' || cmd === 'run') {
-      if (!args[0]) return 'usage: open <browser|files|notes|terminal|ai|monitor|devices|music|starfighter|breakout|synth|calc>';
+      if (!args[0]) return 'usage: open <browser|files|notes|terminal|ai|monitor|devices|music|starfighter|breakout|synth|calc|file.jots>';
+      if (args[0].endsWith('.jots')) {
+        const fp = normPath(args[0], termCwd);
+        const src = await readAnyVfs(fp);
+        if (src === null) return 'run: not found: ' + args[0];
+        const base = fp.split('/').pop().replace(/\.jots$/i, '');
+        const empty = slots.find(s => s.state === 0);
+        const r = await loadSourceIntoSlot(empty ? empty.idx : 3, src, { id: 'vfs:' + base, label: base, icon: '⚡', unit: base, builtin: false }, false);
+        return r.ok ? ('VERIFIED & RUNNING ' + r.unit + ' (ABI v' + r.abiVer + ', WCET ' + r.wcet + ')') : ('BLOCKED: ' + r.reason);
+      }
       await openApp(args[0]);
       return 'opened ' + args[0];
     }
@@ -1354,18 +2043,119 @@
   }
 
   function openTerminalWindow() {
-    const win = createOrFocusWindow({ id: 'terminal', appId: 'terminal', kind: 'native', title: 'Terminal', icon: '>_', w: 640, h: 410, x: 140, y: 100 });
+    const win = createOrFocusWindow({ id: 'terminal', appId: 'terminal', kind: 'native', title: 'Terminal', icon: '>_', w: 680, h: 430, x: 140, y: 92 });
     if (!win.bodyEl.dataset.wired) {
       win.bodyEl.dataset.wired = '1';
+      let tmFontPx = 12.5;
       win.bodyEl.innerHTML =
-        '<pre id="tm-out" class="tm-out">jot OS Shell 4.15C — type "help", "neofetch", "devices", "ai scan", "top", or "vol 80".\n</pre>' +
-        '<form id="tm-form" class="tm-form"><span id="tm-prompt" class="tm-prompt">jot:/home$</span><input id="tm-in" type="text" autocomplete="off" spellcheck="false" placeholder="Command (Tab completes, ↑↓ history)…"></form>';
+        '<div class="app-toolbar tm-toolbar">' +
+          '<button type="button" class="ghost xs" id="tm-copy" title="Copy selected text (or full output if nothing selected)">📋 Copy</button>' +
+          '<button type="button" class="ghost xs" id="tm-paste" title="Paste clipboard into command line">📥 Paste</button>' +
+          '<button type="button" class="ghost xs" id="tm-save" title="Save terminal log to /home/Documents">💾 Save Log</button>' +
+          '<button type="button" class="ghost xs" id="tm-clear" title="Clear terminal (Ctrl+L)">🧹 Clear</button>' +
+          '<span class="spacer"></span>' +
+          '<span class="dim xs-note" id="tm-hint">Select + Ctrl+C to copy</span>' +
+          '<button type="button" class="ghost xs" id="tm-fm" title="Smaller font">A−</button>' +
+          '<button type="button" class="ghost xs" id="tm-fp" title="Larger font">A+</button>' +
+        '</div>' +
+        '<pre id="tm-out" class="tm-out" tabindex="0">jot OS Shell 4.16E — type "help", "neofetch", "verify /home/Apps/HelloWave.jots", "ls /apps", or "ai scan".\nTip: Drag to select any text &amp; press Ctrl+C (or right-click) to copy.\n</pre>' +
+        '<form id="tm-form" class="tm-form"><span id="tm-prompt" class="tm-prompt">jot:/home$</span><input id="tm-in" type="text" autocomplete="off" spellcheck="false" placeholder="Command (Tab completes cmds & paths, ↑↓ history, Ctrl+L clear)…"></form>';
       const out = win.bodyEl.querySelector('#tm-out'), inp = win.bodyEl.querySelector('#tm-in'), prm = win.bodyEl.querySelector('#tm-prompt');
-      win.bodyEl.addEventListener('click', () => {
-        const sel = window.getSelection ? window.getSelection().toString() : '';
-        if (!sel) inp.focus();
+
+      const copyText = async (txt, label) => {
+        if (!txt) return false;
+        let ok = false;
+        if (sys() && sys().copyToLocalClipboard) ok = await sys().copyToLocalClipboard(txt);
+        if (!ok && navigator.clipboard && navigator.clipboard.writeText) {
+          try { await navigator.clipboard.writeText(txt); ok = true; } catch {}
+        }
+        notify(ok ? ('📋 Copied ' + label + ' (' + txt.length + ' chars)') : 'Clipboard unavailable', ok ? 'ok' : '');
+        return ok;
+      };
+      const getTermSelection = () => {
+        const sel = window.getSelection ? window.getSelection() : null;
+        if (!sel || sel.isCollapsed) return '';
+        if (out.contains(sel.anchorNode) || out.contains(sel.focusNode)) return sel.toString();
+        return '';
+      };
+
+      win.bodyEl.querySelector('#tm-copy').onclick = () => {
+        const sel = getTermSelection();
+        copyText(sel || out.textContent, sel ? 'selection' : 'terminal output');
+      };
+      win.bodyEl.querySelector('#tm-paste').onclick = async () => {
+        const txt = sys() ? await sys().readFromLocalClipboard() : null;
+        if (txt !== null) {
+          const clean = txt.replace(/\r?\n/g, ' ');
+          const pos = inp.selectionStart ?? inp.value.length;
+          inp.value = inp.value.slice(0, pos) + clean + inp.value.slice(inp.selectionEnd ?? pos);
+          inp.focus();
+          notify('📥 Pasted into command line', 'ok');
+        } else notify('Clipboard read denied — press Ctrl+V directly in the prompt', '');
+      };
+      win.bodyEl.querySelector('#tm-save').onclick = async () => {
+        const p = vfsWrite('/home/Documents/terminal_' + new Date().toTimeString().slice(0, 5).replace(':', '') + '.txt', out.textContent);
+        await saveVault(true);
+        notify('💾 Saved log -> ' + p, 'ok');
+      };
+      win.bodyEl.querySelector('#tm-clear').onclick = () => { out.textContent = ''; inp.focus(); };
+      win.bodyEl.querySelector('#tm-fm').onclick = () => { tmFontPx = Math.max(10, tmFontPx - 1); out.style.fontSize = tmFontPx + 'px'; };
+      win.bodyEl.querySelector('#tm-fp').onclick = () => { tmFontPx = Math.min(18, tmFontPx + 1); out.style.fontSize = tmFontPx + 'px'; };
+
+      // Right-click menu inside terminal output
+      out.oncontextmenu = ev => {
+        ev.preventDefault(); ev.stopPropagation();
+        const sel = getTermSelection();
+        showContextMenu(ev.clientX, ev.clientY, [
+          { icon: '📋', label: sel ? 'Copy Selection' : 'Copy All Output', hint: 'Ctrl+C', action: () => copyText(sel || out.textContent, sel ? 'selection' : 'terminal output') },
+          { icon: '⧉', label: 'Copy All Output', action: () => copyText(out.textContent, 'all output') },
+          { icon: '📥', label: 'Paste to Command Line', hint: 'Ctrl+V', action: () => win.bodyEl.querySelector('#tm-paste').click() },
+          { sep: true },
+          { icon: '🧹', label: 'Clear Terminal', hint: 'Ctrl+L', action: () => { out.textContent = ''; inp.focus(); } },
+        ]);
+      };
+
+      // Allow Ctrl+C / Ctrl+Shift+C to copy when text is selected in #tm-out (without losing selection!)
+      win.el.addEventListener('keydown', e => {
+        if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'c') {
+          const sel = getTermSelection();
+          if (sel) {
+            // Let native copy execute AND mirror via Clipboard API for reliability
+            setTimeout(() => copyText(sel, 'selection'), 0);
+            return;
+          }
+        }
+        if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'l') {
+          e.preventDefault();
+          out.textContent = '';
+          inp.focus();
+        }
       });
+
+      // Only focus #tm-in on clicking the prompt bar, or clicking #tm-out without selecting text
+      win.bodyEl.querySelector('#tm-form').addEventListener('click', () => inp.focus());
+      out.addEventListener('mouseup', () => {
+        const sel = window.getSelection ? window.getSelection().toString() : '';
+        const hint = $('tm-hint');
+        if (hint) hint.textContent = sel ? ('Selected ' + sel.length + ' chars · Ctrl+C to copy') : 'Select + Ctrl+C to copy';
+      });
+      out.addEventListener('dblclick', () => {
+        const hint = $('tm-hint');
+        const sel = window.getSelection ? window.getSelection().toString() : '';
+        if (hint && sel) hint.textContent = 'Selected ' + sel.length + ' chars · Ctrl+C to copy';
+      });
+
       inp.onkeydown = e => {
+        if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'c') {
+          const sel = getTermSelection() || (inp.selectionEnd > inp.selectionStart ? inp.value.slice(inp.selectionStart, inp.selectionEnd) : '');
+          if (!sel) {
+            e.preventDefault();
+            out.textContent += '\n' + prm.textContent + ' ' + inp.value + '^C\n';
+            inp.value = '';
+            out.scrollTop = out.scrollHeight;
+          }
+          return;
+        }
         if (e.key === 'ArrowUp' && termHistory.length) {
           e.preventDefault();
           termHistIdx = Math.max(0, termHistIdx - 1);
@@ -1376,9 +2166,34 @@
           inp.value = termHistory[termHistIdx] || '';
         } else if (e.key === 'Tab') {
           e.preventDefault();
-          const cur = inp.value.trim();
-          const m = TERM_CMDS.find(c => c.startsWith(cur));
-          if (m) inp.value = m + ' ';
+          const rawVal = inp.value;
+          const mTok = rawVal.match(/^(.*\s)?(\S*)$/);
+          const prefix = (mTok && mTok[1]) || '';
+          const tok = (mTok && mTok[2]) || '';
+          if (!prefix.trim()) {
+            const matches = TERM_CMDS.filter(c => c.startsWith(tok.toLowerCase()));
+            if (matches.length === 1) inp.value = matches[0] + ' ';
+            else if (matches.length > 1) { out.textContent += '\n' + matches.join('  ') + '\n'; out.scrollTop = out.scrollHeight; }
+          } else {
+            const firstCmd = prefix.trim().split(/\s+/)[0].toLowerCase();
+            if (firstCmd === 'open' || firstCmd === 'pkg') {
+              const appIds = [...NATIVE_APPS.map(a => a.id), ...WASM_BUILTIN.map(a => a.id)];
+              const hit = appIds.find(a => a.startsWith(tok.toLowerCase()));
+              if (hit) inp.value = prefix + hit;
+            } else {
+              // Complete VFS file/dir path
+              const slashIdx = tok.lastIndexOf('/');
+              const dirPart = slashIdx >= 0 ? tok.slice(0, slashIdx + 1) : '';
+              const basePart = slashIdx >= 0 ? tok.slice(slashIdx + 1) : tok;
+              const lookupDir = dirPart ? normPath(dirPart, termCwd) : termCwd;
+              const listed = vfsList(lookupDir);
+              const cands = [...listed.dirs.map(d => d + '/'), ...listed.files.map(f => f.name)];
+              if (lookupDir === '/home' || dirPart === '/') cands.push('apps/', 'lib/');
+              const hits = cands.filter(c => c.toLowerCase().startsWith(basePart.toLowerCase()));
+              if (hits.length === 1) inp.value = prefix + dirPart + hits[0];
+              else if (hits.length > 1) { out.textContent += '\n' + hits.join('  ') + '\n'; out.scrollTop = out.scrollHeight; }
+            }
+          }
         }
       };
       win.bodyEl.querySelector('#tm-form').onsubmit = async ev => {
@@ -1541,13 +2356,50 @@
     while (i < lines.length) {
       const line = lines[i];
       if (line.trim().startsWith('```')) {
+        const lang = line.trim().slice(3).trim();
         const codeLines = [];
         i++;
         while (i < lines.length && !lines[i].trim().startsWith('```')) { codeLines.push(lines[i]); i++; }
         i++;
-        const pre = document.createElement('pre'); pre.className = 'chat-code';
-        pre.textContent = codeLines.join('\n');
-        frag.appendChild(pre);
+        const codeTxt = codeLines.join('\n');
+        if (opts.codeActions) {
+          const wrap = document.createElement('div'); wrap.className = 'chat-code-wrap';
+          const bar = document.createElement('div'); bar.className = 'chat-code-bar';
+          const lSpan = document.createElement('span'); lSpan.className = 'dim'; lSpan.textContent = lang || 'code';
+          const acts = document.createElement('div'); acts.className = 'wasm-foot-btns';
+          const cpB = document.createElement('button'); cpB.type = 'button'; cpB.className = 'ghost xs'; cpB.textContent = '📋 Copy';
+          cpB.onclick = async () => {
+            const ok = sys() && await sys().copyToLocalClipboard(codeTxt);
+            notify(ok ? 'Copied code block' : 'Clipboard unavailable', ok ? 'ok' : '');
+          };
+          const edB = document.createElement('button'); edB.type = 'button'; edB.className = 'ghost xs'; edB.textContent = '▤ Editor';
+          edB.onclick = () => {
+            const isJots = lang.toLowerCase() === 'jots' || /^@unit\s+/m.test(codeTxt);
+            const ext = isJots ? '.jots' : (lang.toLowerCase() === 'html' ? '.html' : (lang.toLowerCase() === 'md' ? '.md' : '.txt'));
+            const dir = isJots ? '/home/Apps' : '/home/Documents';
+            const fp = vfsWrite(dir + '/Snippet_' + (Object.keys(vfs).length + 1) + ext, codeTxt);
+            openNotesWindow(fp);
+          };
+          acts.append(cpB, edB);
+          if (/^@unit\s+/m.test(codeTxt)) {
+            const rnB = document.createElement('button'); rnB.type = 'button'; rnB.className = 'good xs'; rnB.textContent = '▶ Verify & Run';
+            rnB.onclick = () => {
+              const unit = (/^@unit\s+(\S+)/m.exec(codeTxt) || ['', 'ai_snippet'])[1];
+              const fp = vfsWrite('/home/Apps/' + unit + '.jots', codeTxt);
+              runJotsFromPath(fp, codeTxt);
+            };
+            acts.appendChild(rnB);
+          }
+          bar.append(lSpan, acts);
+          const pre = document.createElement('pre'); pre.className = 'chat-code';
+          pre.textContent = codeTxt;
+          wrap.append(bar, pre);
+          frag.appendChild(wrap);
+        } else {
+          const pre = document.createElement('pre'); pre.className = 'chat-code';
+          pre.textContent = codeTxt;
+          frag.appendChild(pre);
+        }
         continue;
       }
       if (/^\s*([-*_])\1{2,}\s*$/.test(line)) {
@@ -1667,7 +2519,18 @@
         }
         for (const m of recent.slice(-8)) msgs.push({ role: m.role, content: m.text });
       }
-      msgs.push({ role: 'user', content: question });
+      let promptWithCtx = question;
+      if (aiAttachEditor) {
+        const et = activeEditorTab();
+        if (et && et.content) {
+          promptWithCtx += '\n\n[Attached open Editor file: ' + et.path + ']\n```\n' + et.content.slice(0, 6000) + '\n```';
+        }
+      }
+      if (aiAttachTerminal) {
+        const tout = $('tm-out') && $('tm-out').textContent;
+        if (tout) promptWithCtx += '\n\n[Attached recent Terminal output]\n```\n' + tout.slice(-2400) + '\n```';
+      }
+      msgs.push({ role: 'user', content: promptWithCtx });
       const reply = await bridge.callAiProvider(cfg, msgs);
       return reply.trim();
     } catch (e) {
@@ -1803,7 +2666,7 @@
       if (!pre) { pre = document.createElement('pre'); pre.className = 'chat-build-log'; body.replaceChildren(pre); }
       pre.textContent = m.text;
     } else {
-      body.replaceChildren(renderSafeMarkdown(m.text));
+      body.replaceChildren(renderSafeMarkdown(m.text, { codeActions: m.role === 'assistant' }));
     }
     const existingBtn = wrap.querySelector('.chat-act-btn');
     if (m.action && m.action.appId) {
@@ -1950,6 +2813,9 @@
               '<input id="ai-hub-model-custom" class="os-sel" type="text" placeholder="Custom model ID…" hidden>' +
               '<label>Effort <select id="ai-hub-effort" class="os-sel"></select></label>' +
               '<span class="spacer"></span>' +
+              '<button type="button" class="ghost xs" id="ai-ctx-ed" title="Attach active Editor file to your next message">+ ▤ Editor</button>' +
+              '<button type="button" class="ghost xs" id="ai-ctx-tm" title="Attach recent Terminal output to your next message">+ &gt;_ Term</button>' +
+              '<button type="button" class="ghost xs" id="ai-chat-save" title="Save chat transcript as Markdown in /home/Documents">💾 Save</button>' +
               '<button type="button" class="ghost xs" id="ai-chat-clear">New Chat</button>' +
             '</div>' +
             '<div id="ai-chat-feed" class="ai-chat-feed"></div>' +
@@ -1996,6 +2862,23 @@
       win.bodyEl.querySelector('#pkg-go-ai').onclick = () => switchAiHubTab('chat');
       win.bodyEl.querySelector('#ai-rescan').onclick = () => refreshAiDiscovery();
       win.bodyEl.querySelector('#ai-chat-clear').onclick = () => { chatHistory = []; renderChatFeed(); };
+      win.bodyEl.querySelector('#ai-ctx-ed').onclick = e => {
+        aiAttachEditor = !aiAttachEditor;
+        e.currentTarget.classList.toggle('on', aiAttachEditor);
+        notify(aiAttachEditor ? 'Attached open Editor file to AI context' : 'Detached Editor context', aiAttachEditor ? 'ok' : '');
+      };
+      win.bodyEl.querySelector('#ai-ctx-tm').onclick = e => {
+        aiAttachTerminal = !aiAttachTerminal;
+        e.currentTarget.classList.toggle('on', aiAttachTerminal);
+        notify(aiAttachTerminal ? 'Attached Terminal output to AI context' : 'Detached Terminal context', aiAttachTerminal ? 'ok' : '');
+      };
+      win.bodyEl.querySelector('#ai-chat-save').onclick = async () => {
+        if (!chatHistory.length) { notify('No messages to save yet', ''); return; }
+        const md = ['# jot OS AI Chat Log', ''].concat(chatHistory.filter(m => !m.typing).map(m => '## ' + (m.role === 'user' ? 'You' : (m.label || 'AI Assistant')) + '\n\n' + m.text + '\n')).join('\n');
+        const p = vfsWrite('/home/Documents/AI_Chat_' + new Date().toTimeString().slice(0, 5).replace(':', '') + '.md', md);
+        await saveVault(true);
+        notify('💾 Saved chat -> ' + p, 'ok');
+      };
       win.bodyEl.querySelector('#byok-save').onclick = () => {
         const p = $('byok-prov').value, k = $('byok-key').value.trim();
         if (!k) return;
@@ -2762,14 +3645,58 @@
   }
 
   const YT_CATEGORIES = [
-    { id: 'featured', label: 'Featured', q: 'webassembly' },
-    { id: 'music',    label: 'Music & Lo-Fi', q: 'synthwave' },
-    { id: 'gamedev',  label: 'Game Dev & 3D', q: 'game engine' },
-    { id: 'systems',  label: 'Systems & OS', q: 'operating system' },
-    { id: 'science',  label: 'AI & Science', q: 'physics' },
+    { id: 'featured', label: 'Featured', q: 'WebAssembly demo' },
+    { id: 'music',    label: 'Music & Lo-Fi', q: 'lofi hip hop beats' },
+    { id: 'jp',       label: '日本語 / JP', q: 'ゲーム開発 プログラミング' },
+    { id: 'gamedev',  label: 'Game Dev & 3D', q: 'indie game engine 3d' },
+    { id: 'systems',  label: 'Systems & OS', q: 'operating system from scratch' },
     { id: 'history',  label: '⏱ History', q: '' },
     { id: 'saved',    label: '★ Saved', q: '' },
   ];
+
+  function formatYtDuration(sec) {
+    const n = Number(sec);
+    if (!Number.isFinite(n) || n <= 0) return '';
+    const h = Math.floor(n / 3600), m = Math.floor((n % 3600) / 60), s = Math.floor(n % 60);
+    return h > 0 ? (h + ':' + String(m).padStart(2, '0') + ':' + String(s).padStart(2, '0')) : (m + ':' + String(s).padStart(2, '0'));
+  }
+
+  function formatYtViews(views) {
+    const n = Number(views);
+    if (!Number.isFinite(n) || n <= 0) return '';
+    if (n >= 1000000) return (n / 1000000).toFixed(1).replace(/\.0$/, '') + 'M views';
+    if (n >= 1000) return Math.round(n / 1000) + 'K views';
+    return n + ' views';
+  }
+
+  async function fetchWithTimeout(url, ms = 5500) {
+    const ac = new AbortController();
+    const timer = setTimeout(() => ac.abort(), ms);
+    try { return await fetch(url, { signal: ac.signal }); }
+    finally { clearTimeout(timer); }
+  }
+
+  async function discoverInvidiousCorsInstances() {
+    if (Array.isArray(ytCorsInvCache)) return ytCorsInvCache;
+    const seeds = ['https://yt.chocolatemoo53.com'];
+    try {
+      const r = await fetchWithTimeout('https://api.invidious.io/instances.json?sort_by=health', 4000);
+      if (r.ok) {
+        const list = await r.json();
+        if (Array.isArray(list)) {
+          for (const row of list) {
+            const meta = row && row[1];
+            if (meta && meta.api && meta.cors && typeof meta.uri === 'string' && meta.uri.startsWith('https://')) {
+              const uri = meta.uri.replace(/\/+$/, '');
+              if (!seeds.includes(uri)) seeds.push(uri);
+            }
+          }
+        }
+      }
+    } catch {}
+    ytCorsInvCache = seeds.slice(0, 4);
+    return ytCorsInvCache;
+  }
 
   async function resolveYouTubeMeta(videoId) {
     try {
@@ -2783,7 +3710,7 @@
 
   function recordYtHistory(video) {
     if (!video || !video.id) return;
-    ytHistory = [{ id: video.id, title: video.title || ('YouTube · ' + video.id), author: video.author || 'YouTube', ts: Date.now() }, ...ytHistory.filter(v => v.id !== video.id)].slice(0, 24);
+    ytHistory = [{ id: video.id, title: video.title || ('YouTube · ' + video.id), author: video.author || 'YouTube', duration: video.duration || '', ts: Date.now() }, ...ytHistory.filter(v => v.id !== video.id)].slice(0, 24);
     if (lastVaultInfo.verified) saveVault(true).catch(() => {});
   }
 
@@ -2792,10 +3719,11 @@
     if (!q) return [];
     let apiKey = '';
     try { apiKey = (sessionStorage.getItem('jot_os_yt_api_key') || '').trim(); } catch {}
+    // 1. Optional BYOK YouTube Data API v3
     if (apiKey) {
       try {
-        const u = 'https://www.googleapis.com/youtube/v3/search?part=snippet&type=video&maxResults=12&q=' + encodeURIComponent(q) + '&key=' + encodeURIComponent(apiKey);
-        const r = await fetch(u);
+        const u = 'https://www.googleapis.com/youtube/v3/search?part=snippet&type=video&maxResults=20&q=' + encodeURIComponent(q) + '&key=' + encodeURIComponent(apiKey);
+        const r = await fetchWithTimeout(u, 6000);
         if (r.ok) {
           const d = await r.json();
           if (Array.isArray(d.items) && d.items.length) {
@@ -2803,16 +3731,80 @@
               id: it.id && it.id.videoId,
               title: (it.snippet && it.snippet.title) || 'Video',
               author: (it.snippet && it.snippet.channelTitle) || 'YouTube',
+              duration: '',
               meta: 'YouTube Data API',
             })).filter(v => v.id);
           }
         }
       } catch {}
     }
-    // 0-API-key CORS YouTube video discovery via HN Algolia + BM25 ordering
+
+    // 2. Primary 0-API-key Real YouTube Search via CORS-enabled Piped API (full JP & EN YouTube catalog)
+    const pipedBases = ['https://api.piped.private.coffee'];
+    for (const base of pipedBases) {
+      try {
+        const r = await fetchWithTimeout(base + '/search?q=' + encodeURIComponent(q) + '&filter=videos', 5500);
+        if (r.ok) {
+          const d = await r.json();
+          const items = Array.isArray(d && d.items) ? d.items : [];
+          const seen = new Set();
+          const out = [];
+          for (const it of items) {
+            const rawUrl = String(it.url || '');
+            const m = rawUrl.match(/[?&]v=([a-zA-Z0-9_-]{11})/) || rawUrl.match(/\/([a-zA-Z0-9_-]{11})(?:$|[/?])/);
+            const vid = m ? m[1] : '';
+            if (!vid || seen.has(vid)) continue;
+            seen.add(vid);
+            const viewsStr = formatYtViews(it.views);
+            const subParts = [it.uploaderName || 'YouTube', viewsStr, it.uploadedDate || ''].filter(Boolean);
+            out.push({
+              id: vid,
+              title: it.title || ('YouTube · ' + vid),
+              author: subParts.join(' · '),
+              duration: formatYtDuration(it.duration),
+              meta: 'YouTube Live',
+            });
+            if (out.length >= 20) break;
+          }
+          if (out.length >= 1) return out;
+        }
+      } catch {}
+    }
+
+    // 3. Secondary 0-API-key Real YouTube Search via live CORS Invidious nodes (auto-discovered via api.invidious.io)
+    const invBases = await discoverInvidiousCorsInstances();
+    for (const base of invBases) {
+      try {
+        const r = await fetchWithTimeout(base + '/api/v1/search?q=' + encodeURIComponent(q) + '&type=video', 5500);
+        if (r.ok) {
+          const items = await r.json();
+          if (Array.isArray(items) && items.length) {
+            const seen = new Set();
+            const out = [];
+            for (const it of items) {
+              const vid = it && typeof it.videoId === 'string' ? it.videoId : '';
+              if (!vid || seen.has(vid)) continue;
+              seen.add(vid);
+              const subParts = [it.author || 'YouTube', formatYtViews(it.viewCount), it.publishedText || ''].filter(Boolean);
+              out.push({
+                id: vid,
+                title: it.title || ('YouTube · ' + vid),
+                author: subParts.join(' · '),
+                duration: formatYtDuration(it.lengthSeconds),
+                meta: 'YouTube Live',
+              });
+              if (out.length >= 20) break;
+            }
+            if (out.length >= 1) return out;
+          }
+        }
+      } catch {}
+    }
+
+    // 4. Resilient fallback via HN Algolia curated YouTube links
     try {
       const u = 'https://hn.algolia.com/api/v1/search?hitsPerPage=30&query=' + encodeURIComponent('youtube.com/watch ' + q);
-      const d = await fetch(u).then(r => r.ok ? r.json() : null);
+      const d = await fetchWithTimeout(u, 5000).then(r => r.ok ? r.json() : null);
       const seen = new Set();
       const out = [];
       for (const h of ((d && d.hits) || [])) {
@@ -2823,9 +3815,10 @@
           id: vid,
           title: h.title || ('YouTube · ' + vid),
           author: (h.points || 0) + ' pts · HN Curated',
+          duration: '',
           meta: (h.num_comments || 0) + ' comments',
         });
-        if (out.length >= 12) break;
+        if (out.length >= 16) break;
       }
       return out;
     } catch { return []; }
@@ -3382,7 +4375,7 @@
       top.innerHTML =
         '<div class="br-yt-bar">' +
           '<span class="br-yt-brand">▶ YouTube</span>' +
-          '<form class="br-search-box" id="br-yt-form"><input id="br-yt-in" type="text" placeholder="動画を検索（例: synthwave, game engine）または YouTube URL / Video ID を貼り付け…"><button type="submit" class="primary xs">Search / Play</button></form>' +
+          '<form class="br-search-box" id="br-yt-form"><input id="br-yt-in" type="text" placeholder="日本語・英語で動画を検索（例: マリオ, ピアノ, game engine）または URL / Video ID…"><button type="submit" class="primary xs">Search / Play</button></form>' +
           '<button type="button" class="ghost xs" id="br-yt-key-btn" title="Optional YouTube Data API v3 key for full search">🔑 API Key</button>' +
           '<a class="xs" href="https://www.youtube.com" target="_blank" rel="noopener noreferrer">↗ YouTube.com</a>' +
         '</div>' +
@@ -3518,11 +4511,12 @@
         card.type = 'button';
         card.className = 'br-yt-card' + (c.activeVideo && c.activeVideo.id === v.id ? ' playing' : '');
         card.innerHTML =
-          '<div class="br-yt-thumb-wrap"><img class="br-yt-thumb" loading="lazy" alt=""><span class="br-yt-play-badge">▶ Play</span></div>' +
+          '<div class="br-yt-thumb-wrap"><img class="br-yt-thumb" loading="lazy" alt=""><span class="br-yt-play-badge"></span></div>' +
           '<div class="br-yt-info"><div class="br-yt-title"></div><div class="br-yt-sub"></div></div>';
         const img = card.querySelector('.br-yt-thumb');
         img.src = 'https://i.ytimg.com/vi/' + encodeURIComponent(v.id) + '/hqdefault.jpg';
         img.alt = v.title || '';
+        card.querySelector('.br-yt-play-badge').textContent = v.duration ? ('▶ ' + v.duration) : '▶ Play';
         card.querySelector('.br-yt-title').textContent = v.title || ('YouTube · ' + v.id);
         card.querySelector('.br-yt-sub').textContent = v.author || 'YouTube';
         card.onclick = () => playVideoInHub(v.id, v.title, v.author, 0);
@@ -3623,9 +4617,9 @@
       const head = document.createElement('div');
       head.className = 'br-meta-strip';
       if (c.kind === 'search') {
-        head.innerHTML = '<span></span><div class="br-search-ext"><a class="xs" id="br-ext-yt" target="_blank" rel="noopener noreferrer">▶ YouTube ↗</a><a class="xs" id="br-ext-gg" target="_blank" rel="noopener noreferrer">🔍 Google ↗</a><a class="xs" id="br-ext-ddg" target="_blank" rel="noopener noreferrer">🦆 DuckDuckGo ↗</a></div>';
+        head.innerHTML = '<span></span><div class="br-search-ext"><button type="button" class="primary xs" id="br-in-yt">▶ Search in YouTube Hub</button><a class="xs" id="br-ext-gg" target="_blank" rel="noopener noreferrer">🔍 Google ↗</a><a class="xs" id="br-ext-ddg" target="_blank" rel="noopener noreferrer">🦆 DuckDuckGo ↗</a></div>';
         head.querySelector('span').textContent = '🔍 "' + c.query + '" · ' + c.items.length + ' results · 0 scripts';
-        head.querySelector('#br-ext-yt').href = 'https://www.youtube.com/results?search_query=' + encodeURIComponent(c.query);
+        head.querySelector('#br-in-yt').onclick = () => navigateBrowserTab(tab, 'https://www.youtube.com/results?search_query=' + encodeURIComponent(c.query), true, 'shield');
         head.querySelector('#br-ext-gg').href = 'https://www.google.com/search?q=' + encodeURIComponent(c.query);
         head.querySelector('#br-ext-ddg').href = 'https://duckduckgo.com/?q=' + encodeURIComponent(c.query);
       } else {
@@ -4152,7 +5146,7 @@
       if (resHistory.length > 90) resHistory.shift();
       for (let i = 0; i < 4; i++) {
         const meta = $('desk-win-meta-' + i);
-        if (meta && slots[i].state > 0) meta.textContent = slots[i].execUs + ' us · 60 Hz';
+        if (meta && slots[i].state > 0) meta.textContent = (slots[i].state === 2 ? 'PAUSED · ' : '') + deskFps + ' FPS · ' + slots[i].execUs + ' us';
       }
       renderVolumeUi();
       renderMonitorWindow();
