@@ -1576,12 +1576,18 @@ public:
 
     static std::expected<std::unique_ptr<MorphDemo>, std::string> create(KernelTexts texts, uint16_t port) {
         auto d = std::unique_ptr<MorphDemo>(new MorphDemo(std::move(texts), port));
-        std::array<std::future<std::expected<std::unique_ptr<MorphEngine>, std::string>>, 3> made;
-        for (size_t f = 0; f < made.size(); ++f) made[f] = std::async(std::launch::async, [&t = d->texts_, f] { return t.engine(Family(f)); });
-        for (size_t f = 0; f < made.size(); ++f) {
-            auto e = made[f].get();
-            if (!e) return std::unexpected(e.error());
-            d->engine_[f] = std::move(*e);
+        std::array<std::string, 3> errs;
+        std::array<std::thread, 3> workers;
+        for (size_t f = 0; f < workers.size(); ++f) {
+            workers[f] = std::thread([&t = d->texts_, &eng = d->engine_[f], &err = errs[f], f] {
+                auto r = t.engine(Family(f));
+                if (r) eng = std::move(*r);
+                else err = std::move(r.error());
+            });
+        }
+        for (std::thread& th : workers) th.join();
+        for (size_t f = 0; f < errs.size(); ++f) {
+            if (!errs[f].empty()) return std::unexpected(std::move(errs[f]));
         }
         return d;
     }
