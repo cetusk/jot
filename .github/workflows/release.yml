@@ -1,0 +1,91 @@
+# Automated cross-OS GitHub Release for jot (zero-libc pure-.jots toolchain)
+# Triggered on v* tags or manually via workflow_dispatch.
+# Builds pure-.jots toolchains on Ubuntu 24.04 (static PIE ELF) and Windows (PE),
+# plus the verified Wasm jot OS bundle, and publishes SHA256SUMS.txt.
+name: Release jot Toolchain
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag name (e.g. v0.5.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-linux:
+    name: Build Linux x86-64 (static PIE ELF)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install GCC 13
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y g++-13
+      - name: Pure .jots bootstrap + jot test
+        run: CXX=g++-13 bash scripts/bootstrap_pure.sh --out-dir dist/jot-linux-x86_64
+      - name: Build verified Wasm jot OS bundle
+        run: bash scripts/build_os_web.sh --tools-dir dist/jot-linux-x86_64 --out-dir dist/jot-os-web
+      - name: Package artifacts
+        run: |
+          mkdir -p artifacts
+          tar -C dist -czf artifacts/jot-linux-x86_64.tar.gz jot-linux-x86_64
+          tar -C dist -czf artifacts/jot-os-web.tar.gz jot-os-web
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-linux
+          path: artifacts/*
+
+  build-windows:
+    name: Build Windows x86-64 (zero-libc PE)
+    runs-on: windows-2022
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Pure .jots bootstrap + jot test
+        shell: pwsh
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts\bootstrap_pure.ps1 -OutDir dist\jot-windows-x86_64
+      - name: Package Windows bundle
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force artifacts | Out-Null
+          Compress-Archive -Path dist\jot-windows-x86_64 -DestinationPath artifacts\jot-windows-x86_64.zip -Force
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-windows
+          path: artifacts/*
+
+  publish:
+    name: Publish GitHub Release
+    runs-on: ubuntu-24.04
+    needs: [build-linux, build-windows]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-files
+          merge-multiple: true
+      - name: Compute SHA256SUMS.txt
+        run: |
+          cd release-files
+          sha256sum jot-linux-x86_64.tar.gz jot-windows-x86_64.zip jot-os-web.tar.gz > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" release-files/* --clobber
+          else
+            gh release create "${TAG}" release-files/* \
+              --title "jot ${TAG}" \
+              --generate-notes
+          fi

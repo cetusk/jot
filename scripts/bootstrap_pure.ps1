@@ -86,13 +86,15 @@ function Build-Genesis([string]$Exe) {
 }
 
 try {
+    $Tmp = (New-Item -ItemType Directory -Force $Tmp).FullName
     $Pure = Join-Path $Tmp 'pure'
     New-Item -ItemType Directory -Force $Pure | Out-Null
 
     Write-Host '[pure] src/jot_genesis_main.cpp -> jot_genesis.exe (/W4 /WX)'
     $Genesis = Join-Path $Tmp 'jot_genesis.exe'
     Build-Genesis $Genesis
-    Get-ChildItem $Tmp -File | Where-Object { $_.FullName -ne $Genesis } | Remove-Item -Force
+    Get-ChildItem -LiteralPath $Tmp -File | Where-Object { $_.Name -ine 'jot_genesis.exe' } | Remove-Item -Force
+    if (-not (Test-Path -LiteralPath $Genesis)) { throw "[pure] jot_genesis.exe missing after Build-Genesis: $Genesis" }
 
     Write-Host '[pure] jot_genesis -> jotc1 -> jotc2 -> jotc3'
     $Jotc1 = Join-Path $Tmp 'jotc1.exe'

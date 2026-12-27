@@ -5,7 +5,7 @@
 @module jotos_mod
 @unit jotos
 @cap.grant(stdio, fs_read, args, net, clock)
-@const bytes JO_TEXT = utf8("usage: jotos --demo [--port <0..65535>] [--web-dir <dir>] [--ollama-port <0..65535>]\n  serves the jot OS web shell (default: port 8780, bin/web) on 127.0.0.1 until POST /api/shutdown\n  GET /api/ollama/tags and POST /api/ollama/chat reach Ollama on 127.0.0.1 only (default: port 11434; 0: off)\n--helpCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n\r\napplication/json.html.js.css.wasm.jots.jsonindex.htmllocalhosthttp://{\"ok\":false,\"error\":\"not found\"}chunkedHTTP/1.{\"ok\":false,\"error\":\"ollama unreachable\"}{\"ok\":false,\"error\":\"ollama response too large\"}POST /api/chat HTTP/1.1\r\nHost: 127.0.0.1:GET /api/tags HTTP/1.1\r\nHost: 127.0.0.1:\r\nContent-Type: application/json\r\nContent-Length: \r\nConnection: close\r\n\r\n{\"ok\":false,\"error\":\"relay busy\"}{\"ok\":false,\"error\":\"forbidden\"}{\"ok\":true,\"shutting_down\":true}{\"ok\":false,\"error\":\"method not allowed\"}{\"ok\":false,\"error\":\"bad request\"}{\"ok\":false,\"error\":\"request header too large\"}jotos: cannot listen on 127.0.0.1 (is the port in use?)\nJOT OS DEMO LISTENING http://127.0.0.1:/\nJOT OS DEMO STOPPED\njotos: the listener failed\ntext/html; charset=utf-8text/javascript; charset=utf-8text/css; charset=utf-8application/wasmtext/plain; charset=utf-8{\"ok\":false,\"error\":\"payload too large\"}")
+@const bytes JO_TEXT = utf8("usage: jotos --demo [--port <0..65535>] [--web-dir <dir>] [--ollama-port <0..65535>]\n  serves the jot OS web shell (default: port 8780, bin/web) on 127.0.0.1 until POST /api/shutdown\n  GET /api/ollama/tags and POST /api/ollama/chat reach Ollama on 127.0.0.1 only (default: port 11434; 0: off)\n--helpCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n\r\napplication/json.html.js.css.wasm.jots.jsonindex.htmllocalhosthttp://{\"ok\":false,\"error\":\"not found\"}chunkedHTTP/1.{\"ok\":false,\"error\":\"ollama unreachable\"}{\"ok\":false,\"error\":\"ollama response too large\"}POST /api/chat HTTP/1.1\r\nHost: 127.0.0.1:GET /api/tags HTTP/1.1\r\nHost: 127.0.0.1:\r\nContent-Type: application/json\r\nContent-Length: \r\nConnection: close\r\n\r\n{\"ok\":false,\"error\":\"relay busy\"}{\"ok\":false,\"error\":\"forbidden\"}{\"ok\":true,\"shutting_down\":true}{\"ok\":false,\"error\":\"method not allowed\"}{\"ok\":false,\"error\":\"bad request\"}{\"ok\":false,\"error\":\"request header too large\"}jotos: cannot listen on 127.0.0.1 (is the port in use?)\nJOT OS DEMO LISTENING http://127.0.0.1:/\nJOT OS DEMO STOPPED\njotos: the listener failed\ntext/html; charset=utf-8text/javascript; charset=utf-8text/css; charset=utf-8application/wasmtext/plain; charset=utf-8{\"ok\":false,\"error\":\"payload too large\"}.svg.png.webp.icoimage/svg+xmlimage/pngimage/webpimage/x-icon")
 @const bytes JO_HOST = utf8("host")
 @const bytes JO_ORIGIN = utf8("origin")
 @const bytes JO_LENGTH = utf8("content-length")
@@ -362,7 +362,19 @@
   %r6_1:u64 = call.direct(jo_is, Path, 4096, %s, %m, 427, 5)
   %r6_2:bool = cmp.eq(%r6_1, 1)
   %r6:u64 = select.scalar(%r6_2, 1670742278160, %r5)
-  %r_1:u64 = select.scalar(%dot, %r6, 0)
+  %r7_1:u64 = call.direct(jo_is, Path, 4096, %s, %m, 1268, 4)
+  %r7_2:bool = cmp.eq(%r7_1, 1)
+  %r7:u64 = select.scalar(%r7_2, 5519032975373, %r6)
+  %r8_1:u64 = call.direct(jo_is, Path, 4096, %s, %m, 1272, 4)
+  %r8_2:bool = cmp.eq(%r8_1, 1)
+  %r8:u64 = select.scalar(%r8_2, 5574867550217, %r7)
+  %r9_1:u64 = call.direct(jo_is, Path, 4096, %s, %m, 1276, 5)
+  %r9_2:bool = cmp.eq(%r9_1, 1)
+  %r9:u64 = select.scalar(%r9_2, 5613522255882, %r8)
+  %r10_1:u64 = call.direct(jo_is, Path, 4096, %s, %m, 1281, 4)
+  %r10_2:bool = cmp.eq(%r10_1, 1)
+  %r10:u64 = select.scalar(%r10_2, 5656471928844, %r9)
+  %r_1:u64 = select.scalar(%dot, %r10, 0)
   wave.return(%r_1)
 }
 @fn jo_path(Cur:region_mut<u8,8192>, Dir:region_mut<u8,4096>, Path:region_mut<u8,4096>, W:region_mut<u64,256>, at:u64, n:u64) -> u64 {
@@ -1858,7 +1870,7 @@
   ensures without --demo, or with a wrong option, nothing is opened: usage on stderr and result == 1 (--help: usage on stdout, result == 0)
   ensures --demo listens on 127.0.0.1 only, prints JOT OS DEMO LISTENING with the bound port, serves files below --web-dir, POST /api/shutdown ends it with JOT OS DEMO STOPPED and result == 0; 2 cannot listen, 3 the listener failed
   ensures Host is 127.0.0.1 or localhost and Origin, when sent, is this server, else 403 before anything else is looked at
-  ensures a path is made of [A-Za-z0-9._/-] and no segment is empty or starts with a dot, else 403; only .html .js .css .wasm .jots .json regular files are served, else 404
+  ensures a path is made of [A-Za-z0-9._/-] and no segment is empty or starts with a dot, else 403; only .html .js .css .wasm .jots .json .svg .png .webp .ico regular files are served, else 404
   ensures one waiting connection never holds up the others: at most 15 are polled, each for at most 15 s, a silent one for 250 ms when all places are taken
   ensures GET /api/ollama/tags and POST /api/ollama/chat connect to 127.0.0.1 at --ollama-port and nowhere else, always with the fixed paths /api/tags and /api/chat; the reply has the status and the de-chunked body of Ollama
   ensures the relay answers 400 without Content-Length, 413 above 49152 body bytes, 503 when its 4 lanes are taken, 502 when Ollama is off, unreachable, malformed, larger than 128 KiB or silent for 5 s (tags) or 120 s (chat); it never holds up the other connections while it waits

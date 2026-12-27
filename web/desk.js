@@ -271,24 +271,25 @@
   function defaultVfs() {
     return {
       '/home/Documents/Welcome.txt': [
-        'jot OS へようこそ',
+        'Welcome to jot OS',
         '=================',
-        'ブラウザ上で動作する、自律最適化・ゼロトラスト安全保証付きデスクトップ OS です。',
+        'A zero-LLVM, zero-trust formally verified WebAssembly desktop OS running natively in your browser.',
         '',
-        '主な操作ヒント:',
-        '  • Browser (🌐): YouTube Hub 検索＆再生・GitHub リポジトリ閲覧・BM25 検索・Wasm Shield',
-        '  • Editor (▤): マルチタブ・行番号・Markdown 分割プレビュー・.jots 直接 Verify & Run',
-        '  • Files (◫): 3ペイン構成（/home ワークスペース + システム /apps, /lib ソース閲覧）',
-        '  • Terminal (>_): テキスト選択コピー/Ctrl+C・タブパス補完・verify / run / edit コマンド',
-        '  • AI Assistant (✦): 会話・コードブロック即時コピー/実行・エディタ/ターミナル文脈添付',
-        '  • Games (▲ ▣): 60 FPS 検証済み Wasm ゲーム（キーボード / マウス / ゲームパッド対応）',
+        'Quick Tips:',
+        '  • Browser (🌐): YouTube Hub search & playback, GitHub repo viewer, BM25 search & Wasm Shield',
+        '  • Editor (▤): Multi-tab code/Markdown editor with live preview & direct .jots Verify + Run',
+        '  • Files (◫): 3-pane explorer (/home workspace + read-only /apps and /lib system sources)',
+        '  • Terminal (>_): Type anywhere, Tab completion, pipes, verify / run / edit / neofetch commands',
+        '  • AI Assistant (✦): Chat, code actions, Editor/Terminal context attach & verified app synthesis',
+        '  • Games (▲ ▣): 60 FPS formally proven Wasm games (Keyboard / Mouse / Gamepad ready)',
+        '  • Settings (⚙): Switch display language (English / 日本語), theme, wallpaper, GPU & SHA-256 Vault',
       ].join('\n'),
       '/home/Documents/Memo.md': [
-        '# 作業メモ',
-        '- [x] Music Player (♫) を流しながら作業する（右下で音量調整）',
-        '- [ ] Browser (🌐) で YouTube Hub 検索や Wasm Shield を試す',
-        '- [ ] Editor (▤) で `/home/Apps/HelloWave.jots` を編集して **Build & Run** を押す',
-        '- [ ] Terminal (>_) で `verify /home/Apps/HelloWave.jots` や `neofetch` を実行してコピーする',
+        '# Workspace Notes',
+        '- [x] Play background chiptune synth in Music Player (♫) and adjust volume in the taskbar',
+        '- [ ] Try the Wasm Web Shield Lab or YouTube Hub inside Browser (🌐)',
+        '- [ ] Open `/home/Apps/HelloWave.jots` in Editor (▤) and click **Verify & Run**',
+        '- [ ] Run `verify /home/Apps/HelloWave.jots` or `neofetch` in Terminal (>_)',
       ].join('\n'),
       '/home/Documents/demo.html': [
         '<!doctype html><html><head><title>Local jot OS Page</title></head><body>',
@@ -310,7 +311,7 @@
   let deskActive = false;
   let currentTheme = 'obsidian';
   const DEFAULT_OS_SETTINGS = () => ({
-    lang: (typeof navigator !== 'undefined' && /^ja/i.test(navigator.language || '')) ? 'ja' : 'en',
+    lang: 'en',
     theme: 'obsidian',
     wallpaper: 'grid',
     uiScale: 100,
@@ -552,7 +553,7 @@
   let browserBookmarks = [
     { title: 'Home', url: 'jot://home' },
     { title: 'YouTube', url: 'https://www.youtube.com' },
-    { title: 'Wikipedia', url: 'https://ja.wikipedia.org/wiki/WebAssembly' },
+    { title: 'Wikipedia', url: 'https://en.wikipedia.org/wiki/WebAssembly' },
     { title: 'GitHub', url: 'https://github.com/WebAssembly/spec' },
     { title: 'Hacker News', url: 'https://news.ycombinator.com' },
     { title: 'OpenStreetMap', url: 'https://www.openstreetmap.org/export/embed.html?bbox=139.68%2C35.65%2C139.79%2C35.72&layer=mapnik', mode: 'live' },
@@ -3380,7 +3381,9 @@
         '<div class="chat-empty">' +
           '<div class="chat-empty-glyph">' + icApp('ai', 44) + '</div>' +
           '<b>jot OS AI Assistant</b>' +
-          '<p class="dim xs-note">普段の会話や操作相談から、「テトリスを作って」「電卓を入れて」といったアプリの作成・インストールまで、このままチャットで完結できます。</p>' +
+          '<p class="dim xs-note">' + (osSettings.lang === 'ja'
+            ? '普段の会話や操作相談から、「テトリスを作って」「電卓を入れて」といったアプリの作成・インストールまで、このままチャットで完結できます。'
+            : 'Chat naturally, ask for help, install verified packages ("install calculator"), or synthesize brand-new formally verified Wasm apps right here.') + '</p>' +
         '</div>';
       return;
     }
@@ -3503,15 +3506,15 @@
             '</div>' +
             '<div id="ai-chat-feed" class="ai-chat-feed"></div>' +
             '<div class="ai-chips">' +
-              '<button type="button" class="xs" data-send="今入っているアプリの操作方法を教えて">操作方法を聞く</button>' +
-              '<button type="button" class="xs" data-build="Pomodoro 25-minute countdown timer with Start Pause Reset" data-label="ポモドーロタイマーを作って">ポモドーロタイマーを作る</button>' +
-              '<button type="button" class="xs" data-build="Pixel drawing pad with 4 color buttons and Clear" data-label="お絵描きパッドを作って">お絵描きパッドを作る</button>' +
-              '<button type="button" class="xs" data-build="Retro falling blocks puzzle game with arrow keys and score" data-label="落ち物パズルゲームを作って">落ち物パズルを作る</button>' +
+              '<button type="button" class="xs" data-send="Explain how to use the built-in apps and controls in jot OS">Ask Controls &amp; Tips</button>' +
+              '<button type="button" class="xs" data-build="Pomodoro 25-minute countdown timer with Start Pause Reset" data-label="Build a Pomodoro timer app">Build Pomodoro Timer</button>' +
+              '<button type="button" class="xs" data-build="Pixel drawing pad with 4 color buttons and Clear" data-label="Build a pixel drawing pad app">Build Pixel Draw Pad</button>' +
+              '<button type="button" class="xs" data-build="Retro falling blocks puzzle game with arrow keys and score" data-label="Build a falling blocks puzzle game">Build Puzzle Game</button>' +
             '</div>' +
             '<form id="ai-win-form" class="ai-composer">' +
               '<div class="ai-resize-grip" id="ai-composer-grip" title="Drag to resize chat input"></div>' +
               '<div class="ai-composer-row">' +
-                '<textarea id="ai-win-prompt" rows="4" placeholder="話しかけるだけで会話・アプリ作成・パッケージ導入ができます（Enter で送信 / Shift+Enter で改行）…"></textarea>' +
+                '<textarea id="ai-win-prompt" rows="4" placeholder="Chat naturally, ask for help, install packages, or build a verified Wasm app (Enter to send · Shift+Enter for newline)…"></textarea>' +
                 '<button type="submit" class="primary ai-send-btn" id="ai-send-go" title="Send (Enter)"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2.01 21 23 12 2.01 3 2 10l15 2-15 2z"/></svg><span>Send</span></button>' +
               '</div>' +
             '</form>' +
@@ -3709,7 +3712,9 @@
           await installPackage(direct.pkgId, true);
           chatHistory.push({
             id: ++chatMsgSeq, role: 'assistant', label: 'jot OS Package Manager',
-            text: '**' + direct.label + '** をインストールして起動しました！',
+            text: osSettings.lang === 'ja'
+              ? ('**' + direct.label + '** をインストールして起動しました！')
+              : ('Installed and launched **' + direct.label + '**!'),
             action: { label: '▶ Focus ' + direct.label, appId: direct.pkgId },
             ts: Date.now(),
           });
@@ -3745,7 +3750,9 @@
           const pMatch = cleanAns.match(/\[\[INSTALL_PKG:\s*([a-z0-9_-]+)\]\]/i);
           if (pMatch) { followPkg = pMatch[1].trim().toLowerCase(); cleanAns = cleanAns.replace(pMatch[0], '').trim(); }
           pendingMsg.typing = false;
-          pendingMsg.text = cleanAns || (followBuild ? 'わかりました！検証済みアプリとしてビルド＆インストールを開始します。' : (followPkg ? 'インストールを開始します。' : rawAns));
+          pendingMsg.text = cleanAns || (followBuild
+            ? (osSettings.lang === 'ja' ? 'わかりました！検証済みアプリとしてビルド＆インストールを開始します。' : 'Got it — compiling & formally verifying your custom Wasm app now.')
+            : (followPkg ? (osSettings.lang === 'ja' ? 'インストールを開始します。' : 'Starting package install…') : rawAns));
           updateChatMsgInPlace(pendingMsg);
         } catch (e) {
           if (e && e.name === 'AbortError') aborted = true;
@@ -5476,13 +5483,13 @@
         '<div class="br-hero-sub">Every URL and reader page is screened by a formally verified pure-Wasm shield (<code>jot_browser_shield.wasm</code> · 0 scripts · 0 alloc · O(N) WCET).</div>';
       const sf = document.createElement('form');
       sf.className = 'br-search-box';
-      sf.innerHTML = '<input type="text" placeholder="URL を入力、またはキーワード検索（日本語 / English）…"><button type="submit" class="primary xs">Go</button>';
+      sf.innerHTML = '<input type="text" placeholder="' + (osSettings.lang === 'ja' ? 'URL を入力、またはキーワード検索（日本語 / English）…' : 'Enter a URL or search keywords (English / 日本語)…') + '"><button type="submit" class="primary xs">Go</button>';
       sf.onsubmit = ev => { ev.preventDefault(); const v = sf.querySelector('input').value.trim(); if (v) navigateBrowserTab(tab, v, true); };
       hero.appendChild(sf);
       page.appendChild(hero);
 
       const dials = [
-        ['📖 Wikipedia (WebAssembly)', 'Live Interactive View', 'https://ja.wikipedia.org/wiki/WebAssembly', 'live'],
+        ['📖 Wikipedia (WebAssembly)', 'Live Interactive View', osSettings.lang === 'ja' ? 'https://ja.wikipedia.org/wiki/WebAssembly' : 'https://en.wikipedia.org/wiki/WebAssembly', 'live'],
         ['▶ YouTube Player', 'Watch YouTube inside jot OS', 'https://www.youtube.com', 'shield'],
         ['🐙 GitHub: WebAssembly/spec', 'Native Repo, Files & README', 'https://github.com/WebAssembly/spec', 'shield'],
         ['📰 Hacker News Live', 'Zero-Script Top Stories', 'https://news.ycombinator.com', 'shield'],
@@ -5594,7 +5601,7 @@
       top.innerHTML =
         '<div class="br-yt-bar">' +
           '<span class="br-yt-brand">▶ YouTube</span>' +
-          '<form class="br-search-box" id="br-yt-form"><input id="br-yt-in" type="text" placeholder="日本語・英語で動画を検索（例: マリオ, ピアノ, game engine）または URL / Video ID…"><button type="submit" class="primary xs">Search / Play</button></form>' +
+          '<form class="br-search-box" id="br-yt-form"><input id="br-yt-in" type="text" placeholder="' + (osSettings.lang === 'ja' ? '日本語・英語で動画を検索（例: マリオ, ピアノ, game engine）または URL / Video ID…' : 'Search YouTube videos (e.g. synthwave, game engine, wasm) or paste a URL / Video ID…') + '"><button type="submit" class="primary xs">Search / Play</button></form>' +
           '<button type="button" class="ghost xs" id="br-yt-key-btn" title="Optional YouTube Data API v3 key for full search">🔑 API Key</button>' +
           '<a class="xs" href="https://www.youtube.com" target="_blank" rel="noopener noreferrer">↗ YouTube.com</a>' +
         '</div>' +
