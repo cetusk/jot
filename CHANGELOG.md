@@ -6,6 +6,22 @@ All notable changes to **jot** are documented in this file. Each release summary
 
 ---
 
+## [v0.1.9] - 2026-12-28 — Real Zero-Trust Bare-Metal `jot OS v4` on QEMU (Multi-Process Ring-3 IPC, Merkle Block Store & VirtIO-blk/gpu/net)
+
+`v0.1.9` completes the 5-stage pure-`jot` breakthrough roadmap by upgrading `jot`'s zero-linker bare-metal x86-64 OS kernel (`--format elf-kernel`) from a single Ring-3 test stub into a multi-process, capability-isolated microkernel booting live in `qemu-system-x86_64` with preemptive PIT IRQ0 timer ticks, two hardware-guarded Ring-3 task stacks communicating over a Ring-0 `syscall`/`sysretq` IPC gate, a zero-alloc RFC 6234 SHA-256 Merkle content-addressed block store with constant-time tamper detection, and full PCIe VirtIO-blk / VirtIO-gpu / VirtIO-net device discovery.
+
+### Highlights
+
+- **Multi-Process Isolated Ring-3 (`CPL=3`) Stacks & Hardware IPC Gate** (`src/jot_kernel_emit.hpp`, `src/jot_hybrid_verify.hpp`):
+  Expanded the bare-metal ELF64 page table layout to provision two separate Ring-3 user stacks (`guard | user_stack | guard | user_stack1 | guard`, both `P|RW|U|NX`, audited by the boot-time W^X self-check) alongside a 96-byte, 3-entry W^X `P|U` RX user code page (`task_id=0` `v3` legacy, `task_id=1` Ring-3 producer on `user_stack`, `task_id=2` Ring-3 consumer on `user_stack1`). Added `HalState::ipc_msg` and hardware `IA32_LSTAR` syscalls `SYS_IPC_SEND` (`eax=2`, printing `[P1]`) and `SYS_IPC_RECV` (`eax=3`, printing `[P2]`), with exact parity in the `JOT-HYBRID/8` freestanding reference host model.
+- **Zero-Alloc Verified SHA-256 Merkle Content-Addressed Block Store & VirtIO-net Frame Kernel** (`kernels/os_merkle_blkfs.jots`):
+  Added a standalone pure-`.jots` `proof.zero_alloc()` kernel importing `lib/crypto.jots` (`crypto_sha256`, `crypto_ct_eq`) that hashes 64-byte storage blocks into a SHA-256 Merkle root, verifies authentic reads, flips 1 bit adversarially to prove immediate constant-time tamper rejection (`mfs_tamper=1`), and builds/verifies an RFC 1071 IPv4/UDP header checksum (`net_csum=1`).
+- **Live QEMU Bare-Metal `jot OS v4` Microkernel** (`examples/jot_os_kernel_v4.jots`):
+  Verified `jot_os_kernel_v4.jots` end-to-end through `verify_ir`, `JOT-CERT/6` (`proof.zero_alloc()`), and `JOT-HYBRID/8`, emitted a standalone **37,416 B** zero-linker ELF64 kernel image, and booted it live in `qemu-system-x86_64` with `-device virtio-blk-pci`, `-device virtio-gpu-pci`, and `-device virtio-net-pci`, confirming preemptive PIT IRQ0 timer ticks (`ticks>=2`), W^X CR3 paging (`wx=1`), all three VirtIO PCIe devices (`vblk=1 vgpu=1 vnet=1`), cross-task Ring-3 IPC (`[P1][P2]`, `p1_exit=1017 p2_ipc=439`), Merkle block-store authentication & tamper rejection (`mfs_ok=1 mfs_tamper=1`), and IPv4 checksum validation (`net_csum=1 PASS`).
+- **Verification**: Added adversarial **Suite 77** (`PASS` on both Windows MSVC `/W4 /WX` and Linux GCC `-Wall -Wextra -Werror` with LIVE QEMU boot of both `jot_os_kernel_v4` and backward-compatible `jot_os_kernel_v3` Suite 71).
+
+---
+
 ## [v0.1.8] - 2026-12-28 — Full-Feature SPIR-V 1.3 Compute, Dual-ISA GPU Bridge & Tensor/Graph Autodiff
 
 `v0.1.8` elevates `jot`'s zero-LLVM GPU and differentiable AI stack from straight-line elementwise shaders to full structured compute kernels and multi-kernel reverse-mode tensor graphs. Pure `.jots` GPU kernels can now combine structured conditionals, loops, `Workgroup` shared memory, workgroup barriers, and `PushConstant` scalars across both Vulkan SPIR-V 1.3 and NVIDIA PTX `sm_89`, dispatch either ISA through the zero-trust `@cap.grant(gpu)` bridge, and synthesize multi-unit matrix/reduction backward graphs linked by `JOT-COMP-CERT/1`—all deterministically verified on CPU without requiring physical GPU hardware.

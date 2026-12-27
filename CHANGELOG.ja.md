@@ -6,6 +6,22 @@
 
 ---
 
+## [v0.1.9] - 2026-12-28 — 実機 QEMU ゼロトラスト・ベアメタル `jot OS v4`（マルチプロセス Ring-3 IPC・Merkle ブロックストア・VirtIO-blk/gpu/net）
+
+`v0.1.9` は純粋 `jot` 次世代ロードマップ 5 段階の総仕上げとして、リンカ不要のベアメタル x86-64 カーネル（`--format elf-kernel`）を単一 Ring-3 テストからマルチプロセス・ケイパビリティ隔離マイクロカーネルへ進化させました。実機 `qemu-system-x86_64` 上でプリエンプティブ PIT IRQ0 タイマ割り込み・ハードウェアガード隔離された 2 本の Ring-3 タスク間 `syscall`/`sysretq` IPC・ゼロアロケーション RFC 6234 SHA-256 Merkle ブロックストア（改ざん検知付き）・VirtIO-blk / VirtIO-gpu / VirtIO-net 3 デバイス列挙を完全実証しています。
+
+### 主な変更点
+
+- **マルチプロセス隔離 Ring-3 (`CPL=3`) スタック & ハードウェア IPC ゲート**（`src/jot_kernel_emit.hpp`, `src/jot_hybrid_verify.hpp`）:
+  ベアメタル ELF64 ページテーブルを拡張し、未マップ・ガードページで隔てられた 2 本の Ring-3 ユーザースタック（`guard | user_stack | guard | user_stack1 | guard`、いずれも `P|RW|U|NX`・起動時 W^X 自己監査対象）と 96B の 3 スロット W^X RX ユーザーコードページ（`v3` 互換・Producer タスク・Consumer タスク）を配置しました。`HalState::ipc_msg` と `IA32_LSTAR` ハードウェア `syscall`（`SYS_IPC_SEND` `[P1]` / `SYS_IPC_RECV` `[P2]`）を追加し、`JOT-HYBRID/8` フリースタンディング参照ホストモデルも厳密同期させています。
+- **ゼロアロケーション SHA-256 Merkle コンテンツアドレス・ブロックストア & VirtIO-net フレームカーネル**（`kernels/os_merkle_blkfs.jots`）:
+  `lib/crypto.jots`（`crypto_sha256`・`crypto_ct_eq`）を用いた純粋 `.jots` `proof.zero_alloc()` カーネルを追加しました。64 バイトブロックから SHA-256 Merkle ルートを構築・検証し、1 ビット改ざんを定数時間比較で確実に拒否（`mfs_tamper=1`）するほか、RFC 1071 IPv4/UDP ヘッダチェックサムの構築・検証（`net_csum=1`）を行います。
+- **実機 QEMU ベアメタル `jot OS v4` マイクロカーネル**（`examples/jot_os_kernel_v4.jots`）:
+  `jot_os_kernel_v4.jots` を `verify_ir`・`JOT-CERT/6`（`proof.zero_alloc()`）・`JOT-HYBRID/8` で完全検証し、単独 **37,416 B** のゼロリンカ ELF64 イメージを生成して `-device virtio-blk-pci`・`-device virtio-gpu-pci`・`-device virtio-net-pci` 構成の `qemu-system-x86_64` で実機ブートしました。プリエンプティブ PIT IRQ0 タイマ（`ticks>=2`）、W^X ページング（`wx=1`）、3 種 VirtIO デバイス検出（`vblk=1 vgpu=1 vnet=1`）、隔離 Ring-3 タスク間 IPC（`[P1][P2]`、`p1_exit=1017 p2_ipc=439`）、Merkle ブロック検証・改ざん拒否（`mfs_ok=1 mfs_tamper=1`）、IPv4 チェックサム（`net_csum=1 PASS`）を実証しています。
+- **検証**: 敵対的テスト **Suite 77**（Windows MSVC `/W4 /WX` & Linux GCC `-Wall -Wextra -Werror` 警告 0、Linux 上での `jot_os_kernel_v4`・`v3` 両カーネルの QEMU 実機ブート PASS）を追加しました。
+
+---
+
 ## [v0.1.8] - 2026-12-28 — フル機能 SPIR-V 1.3 コンピュート・デュアル ISA GPU ブリッジ・テンソル／グラフ自動微分
 
 `v0.1.8` では、`jot` のゼロ LLVM GPU・微分可能 AI スタックを単一要素シェーダから、構造化制御フロー・共有メモリ・マルチカーネル逆伝播グラフへ拡張しました。純粋 `.jots` GPU カーネルが条件分岐・ループ・`Workgroup` 共有メモリ・バリア同期・`PushConstant` スカラーを Vulkan SPIR-V 1.3 と NVIDIA PTX `sm_89` の両方で共通記述でき、`@cap.grant(gpu)` ブリッジから両 ISA をゼロトラスト実行できるほか、行列積・結合リダクションの逆伝播グラフを `JOT-COMP-CERT/1` で構成リンクしてネイティブ検証できます。すべて物理 GPU 不要で CPU 上で決定論的に検証可能です。

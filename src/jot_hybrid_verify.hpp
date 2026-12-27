@@ -12139,7 +12139,7 @@ private:
     uint64_t random_ = 0;  // Phase 4.7A: the position in the deterministic stream behind cap.random_bytes
     uint64_t last_err_ = 0;  // Phase 4.7C: cap.last_error()
     // Phase 4.9B: the model machine behind the freestanding HAL (virtual COM1 = `out`)
-    uint64_t hal_seed_ = 0, hal_ticks_ = 0, hal_denied_ = 0;
+    uint64_t hal_seed_ = 0, hal_ticks_ = 0, hal_denied_ = 0, hal_ipc_msg_ = 0;
     std::map<uint64_t, uint32_t> hal_ports_, hal_mmio_;  // the last value written to a byte port / an MMIO dword
     std::map<std::string, std::vector<uint8_t>> written_;
     // ---- Phase 4.4 model state: 64-slot fd / arena / socket tables, removed paths ----
@@ -13080,8 +13080,18 @@ private:
                 return 0;
             case kOpHalHalt: return 0;  // recorded in the trace; a run of the model continues, the machine stops here
             case kOpHalRing3Exec: {
-                // v0.1.3: deterministic model of real hardware Ring-3 iretq + syscall/sysret execution
-                const uint64_t exit_code = (w[0] * 100ull + 7ull) & 0xFFFFFFFFull;
+                // v0.1.3 / v0.1.9: deterministic model of real hardware Ring-3 multi-process iretq + syscall/sysret IPC
+                const uint64_t task_id = w[0] >> 32;
+                const uint64_t payload = w[0] & 0xFFFFFFFFull;
+                uint64_t exit_code = 0;
+                if (task_id == 1) {
+                    hal_ipc_msg_ = payload * 3ull + 11ull;
+                    exit_code = (payload + 1000ull) & 0xFFFFFFFFull;
+                } else if (task_id == 2) {
+                    exit_code = (payload + hal_ipc_msg_ * 7ull) & 0xFFFFFFFFull;
+                } else {
+                    exit_code = (payload * 100ull + 7ull) & 0xFFFFFFFFull;
+                }
                 return (uint64_t(2) << 32) | exit_code;
             }
             default: return fail("cap.permission_denied");

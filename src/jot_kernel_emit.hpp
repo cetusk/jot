@@ -74,16 +74,38 @@ inline constexpr uint32_t kCr4 = 0x00040620;                // OSXSAVE OSXMMEXCP
 inline constexpr uint32_t kEfer = 0x901;                    // NXE LME SCE (v0.1.3: enable hardware syscall/sysret)
 inline constexpr uint32_t kPteP = 1, kPteRw = 2, kPteU = 4, kPteUncached = 0x18, kPteNxHi = 0x80000000u;
 inline constexpr uint16_t kSelCode = 0x08, kSelData = 0x10, kSelUserData = 0x1B, kSelUserCode = 0x23, kSelTss = 0x28;
-inline constexpr uint32_t kUserStubBytes = 32;              // Ring-3 user code stub copied into W^X user_code before CR0.WP
+inline constexpr uint32_t kUserStubBytes = 96;              // v0.1.9: 3 x 32B Ring-3 stubs (legacy v3, IPC producer, IPC consumer)
 inline constexpr std::array<uint8_t, kUserStubBytes> kUserStub = {{
-    0x57,                                   // push rdi            (writes to Ring-3 P|RW|U|NX stack)
-    0xB8, 0x01, 0x00, 0x00, 0x00,           // mov eax, 1          (SYS_RING3_PING)
-    0x0F, 0x05,                             // syscall             (traps to IA32_LSTAR -> Ring 0 -> sysretq -> Ring 3)
-    0x5F,                                   // pop rdi             (restores arg0 from Ring-3 stack)
-    0x48, 0x6B, 0xFF, 0x64,                 // imul rdi, rdi, 100  (Ring-3 computation)
+    // +0 (task_id=0, v3 legacy): push rdi; SYS_RING3_PING; pop rdi; rdi = rdi*100 + 7; SYS_RING3_EXIT
+    0x57,                                   // push rdi            (writes to Ring-3 P|RW|U|NX user_stack)
+    0xB8, 0x01, 0x00, 0x00, 0x00,           // mov eax, 1          (SYS_RING3_PING -> "[R3]")
+    0x0F, 0x05,                             // syscall
+    0x5F,                                   // pop rdi
+    0x48, 0x6B, 0xFF, 0x64,                 // imul rdi, rdi, 100
     0x48, 0x83, 0xC7, 0x07,                 // add rdi, 7
     0xB8, 0x3C, 0x00, 0x00, 0x00,           // mov eax, 60         (SYS_RING3_EXIT)
-    0x0F, 0x05,                             // syscall             (exits Ring 3 -> Ring 0)
+    0x0F, 0x05,                             // syscall
+    0xF4, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC,
+    // +32 (task_id=1, Ring-3 IPC Producer on user_stack): send (arg*3+11) via SYS_IPC_SEND(2), exit (arg+1000)
+    0x57,                                   // push rdi
+    0x48, 0x6B, 0xFF, 0x03,                 // imul rdi, rdi, 3
+    0x48, 0x83, 0xC7, 0x0B,                 // add rdi, 11
+    0xB8, 0x02, 0x00, 0x00, 0x00,           // mov eax, 2          (SYS_IPC_SEND -> HalState::ipc_msg + "[P1]")
+    0x0F, 0x05,                             // syscall
+    0x5F,                                   // pop rdi
+    0x48, 0x81, 0xC7, 0xE8, 0x03, 0x00, 0x00,  // add rdi, 1000
+    0xB8, 0x3C, 0x00, 0x00, 0x00,           // mov eax, 60         (SYS_RING3_EXIT)
+    0x0F, 0x05,                             // syscall
+    0xF4,
+    // +64 (task_id=2, Ring-3 IPC Consumer on isolated user_stack1): recv ipc_msg via SYS_IPC_RECV(3), exit (salt + msg*7)
+    0x57,                                   // push rdi            (writes to separate guarded user_stack1)
+    0xB8, 0x03, 0x00, 0x00, 0x00,           // mov eax, 3          (SYS_IPC_RECV -> rax=HalState::ipc_msg + "[P2]")
+    0x0F, 0x05,                             // syscall
+    0x5F,                                   // pop rdi
+    0x48, 0x6B, 0xC0, 0x07,                 // imul rax, rax, 7
+    0x48, 0x01, 0xC7,                       // add rdi, rax
+    0xB8, 0x3C, 0x00, 0x00, 0x00,           // mov eax, 60         (SYS_RING3_EXIT)
+    0x0F, 0x05,                             // syscall
     0xF4, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC
 }};
 inline constexpr uint32_t kMb2Magic = 0xE85250D6;
@@ -95,7 +117,7 @@ struct HalState {
     uint64_t region_count;
     uint64_t stack_min, stack_hi;                   // the verified code's stack (units with local.buf only, else empty)
     uint64_t stats[kHalStatsSlots];                 // cap.hal_irq_stats, in slot order
-    uint64_t k_rsp, user_rsp, ring3_syscalls;       // v0.1.3: Ring-0/Ring-3 syscall bridge state
+    uint64_t k_rsp, user_rsp, ring3_syscalls, ipc_msg;  // v0.1.3/v0.1.9: Ring-0/Ring-3 syscall & IPC mailbox state
 };
 enum Stat : size_t { kTicks, kSpurious, kFaults, kCr3, kWxOk, kAvxOk, kDenied, kMagic };
 inline constexpr int32_t kStateAt = int32_t(sizeof(abi::KernelCtxExt));
@@ -117,7 +139,8 @@ struct Layout {
     uint32_t ro_end = 0, boot = 0, text = 0, text_end = 0, bss = 0;
     uint32_t pml4 = 0, pdpt = 0, pd_low = 0, pd_high = 0, pt_ioapic = 0, pt_lapic = 0, pt = 0, npt = 0;
     uint32_t gdt = 0, tss = 0, idt = 0, ctx = 0, state = 0;
-    uint32_t stack = 0, stack_top = 0, fault_top = 0, user_code = 0, user_stack = 0, user_stack_top = 0, end = 0;
+    uint32_t stack = 0, stack_top = 0, fault_top = 0, user_code = 0, user_stack = 0, user_stack_top = 0;
+    uint32_t user_stack1 = 0, user_stack1_top = 0, end = 0;
     std::vector<Region> regions;
     std::vector<uint32_t> guards;  // pages that stay not present
     bool ok = false;
@@ -167,6 +190,9 @@ inline Layout lay_out(uint32_t ro_end, size_t text_size, const exe::ExeConfig& c
         L.user_stack = pages(1);
         L.user_stack_top = uint32_t(at);
         guard();
+        L.user_stack1 = pages(1);
+        L.user_stack1_top = uint32_t(at);
+        guard();
         for (const exe::RegionProvision& r : cfg.regions) {
             const uint64_t n = (r.bytes + kPage - 1) / kPage;
             if (at + n * kPage > kMaxImageEnd) return L;
@@ -207,7 +233,7 @@ inline std::vector<MapRow> map_rows(const Layout& L) {
     uint32_t at = L.bss;
     for (const uint32_t g : L.guards) {
         if (at == L.user_code) leaf(at, g, kPteP | kPteU, 0);
-        else if (at == L.user_stack) leaf(at, g, kPteP | kPteRw | kPteU, kPteNxHi);
+        else if (at == L.user_stack || at == L.user_stack1) leaf(at, g, kPteP | kPteRw | kPteU, kPteNxHi);
         else leaf(at, g, kPteP | kPteRw, kPteNxHi);
         leaf(g, g + kPage, 0, 0);
         at = g + kPage;
@@ -987,53 +1013,85 @@ private:
             a.mov(exe::rcx, exe::r12);
             a.jmp(halt_);
         }
-        // v0.1.3: hardware Ring-3 execution via iretq + IA32_LSTAR syscall/sysret capability gate
+        // v0.1.3 / v0.1.9: multi-process hardware Ring-3 execution via iretq + IA32_LSTAR syscall/sysret IPC gate
+        // r12 = (task_id << 32) | payload32: task_id 0 (legacy v3) -> stack0+0, 1 (producer) -> stack0+32, 2 (consumer) -> stack1+64
         if (granted(kOpHalRing3Exec)) {
+            const Asm::Label t1 = a.label(), t2 = a.label(), go = a.label();
             a.align(16);
             a.bind(ring3_exec);
             a.store(M{exe::rbx, int32_t(offsetof(HalState, k_rsp))}, exe::rsp);
             a.store_imm(M{exe::rbx, int32_t(offsetof(HalState, ring3_syscalls))}, 0);
+            a.mov(exe::rcx, exe::r12);
+            a.shr(exe::rcx, 32);                    // task_id
+            a.mov32(exe::rdi, exe::r12);            // zero-extended payload32 -> Ring-3 rdi
+            a.imm(exe::rsi, L_.user_stack_top - 16);
+            a.imm(exe::rdx, L_.user_code);
+            a.alu(Alu::Cmp, exe::rcx, 1);
+            a.jcc(CC::E, t1);
+            a.alu(Alu::Cmp, exe::rcx, 2);
+            a.jcc(CC::E, t2);
+            a.jmp(go);
+            a.bind(t1);
+            a.imm(exe::rdx, L_.user_code + 32);     // Producer task on guarded user_stack
+            a.jmp(go);
+            a.bind(t2);
+            a.imm(exe::rsi, L_.user_stack1_top - 16);  // Consumer task on separate hardware-guarded user_stack1
+            a.imm(exe::rdx, L_.user_code + 64);
+            a.bind(go);
             a.imm(exe::rax, kSelUserData);          // SS = 0x1B (Ring 3)
             a.push(exe::rax);
-            a.imm(exe::rax, L_.user_stack_top - 16);
-            a.push(exe::rax);                       // RSP (P|RW|U|NX user stack)
+            a.push(exe::rsi);                       // RSP (P|RW|U|NX isolated task stack)
             a.imm(exe::rax, 0x0002u);               // RFLAGS (IF=0 deterministic)
             a.push(exe::rax);
             a.imm(exe::rax, kSelUserCode);          // CS = 0x23 (Ring 3 64-bit code)
             a.push(exe::rax);
-            a.imm(exe::rax, L_.user_code);          // RIP (P|U RX W^X user code)
-            a.push(exe::rax);
-            a.mov(exe::rdi, exe::r12);              // arg0 -> Ring-3 rdi
+            a.push(exe::rdx);                       // RIP (P|U RX W^X user code entry)
             raw({0x48, 0xCF});                      // iretq -> hardware Ring 3 (CPL=3)
         }
         // Hardware IA32_LSTAR entry point (always bound so _boot64 wrmsr resolves)
         a.align(16);
         a.bind(syscall_entry_);
         {
-            const Asm::Label do_exit = a.label();
+            const Asm::Label chk_send = a.label(), chk_recv = a.label(), do_exit = a.label(), ret_user = a.label();
             load_state(exe::r8);
             a.store(M{exe::r8, int32_t(offsetof(HalState, user_rsp))}, exe::rsp);
             a.load(exe::rsp, M{exe::r8, int32_t(offsetof(HalState, k_rsp))});
             a.load(exe::r9, M{exe::r8, int32_t(offsetof(HalState, ring3_syscalls))});
             a.inc(exe::r9);
             a.store(M{exe::r8, int32_t(offsetof(HalState, ring3_syscalls))}, exe::r9);
-            a.alu(Alu::Cmp, exe::rax, 1);           // SYS_RING3_PING == 1 -> print "[R3]" and sysretq back to Ring 3
-            a.jcc(CC::NE, do_exit);
-            a.push(exe::rcx);                       // user RIP
-            a.push(exe::r11);                       // user RFLAGS
-            a.push(exe::r8);
-            a.push(exe::rdi);
-            for (const uint8_t ch : {'[', 'R', '3', ']'}) {
-                a.imm(exe::rax, ch);
-                a.call(putc_);
-            }
-            a.pop(exe::rdi);
-            a.pop(exe::r8);
-            a.pop(exe::r11);
-            a.pop(exe::rcx);
-            a.load(exe::rsp, M{exe::r8, int32_t(offsetof(HalState, user_rsp))});
+
+            // SYS_RING3_PING (1): print "[R3]" and return 1
+            a.alu(Alu::Cmp, exe::rax, 1);
+            a.jcc(CC::NE, chk_send);
+            a.push(exe::rcx); a.push(exe::r11); a.push(exe::r8); a.push(exe::rdi);
+            for (const uint8_t ch : {'[', 'R', '3', ']'}) { a.imm(exe::rax, ch); a.call(putc_); }
+            a.pop(exe::rdi); a.pop(exe::r8); a.pop(exe::r11); a.pop(exe::rcx);
             a.imm(exe::rax, 1);
+            a.jmp(ret_user);
+
+            // SYS_IPC_SEND (2): store rdi -> HalState::ipc_msg, print "[P1]", return 1
+            a.bind(chk_send);
+            a.alu(Alu::Cmp, exe::rax, 2);
+            a.jcc(CC::NE, chk_recv);
+            a.store(M{exe::r8, int32_t(offsetof(HalState, ipc_msg))}, exe::rdi);
+            a.push(exe::rcx); a.push(exe::r11); a.push(exe::r8); a.push(exe::rdi);
+            for (const uint8_t ch : {'[', 'P', '1', ']'}) { a.imm(exe::rax, ch); a.call(putc_); }
+            a.pop(exe::rdi); a.pop(exe::r8); a.pop(exe::r11); a.pop(exe::rcx);
+            a.imm(exe::rax, 1);
+            a.jmp(ret_user);
+
+            // SYS_IPC_RECV (3): print "[P2]", return HalState::ipc_msg in rax
+            a.bind(chk_recv);
+            a.alu(Alu::Cmp, exe::rax, 3);
+            a.jcc(CC::NE, do_exit);
+            a.push(exe::rcx); a.push(exe::r11); a.push(exe::r8); a.push(exe::rdi);
+            for (const uint8_t ch : {'[', 'P', '2', ']'}) { a.imm(exe::rax, ch); a.call(putc_); }
+            a.pop(exe::rdi); a.pop(exe::r8); a.pop(exe::r11); a.pop(exe::rcx);
+            a.load(exe::rax, M{exe::r8, int32_t(offsetof(HalState, ipc_msg))});
+            a.bind(ret_user);
+            a.load(exe::rsp, M{exe::r8, int32_t(offsetof(HalState, user_rsp))});
             raw({0x48, 0x0F, 0x07});                // sysretq -> back to Ring 3 (CS=0x23, SS=0x1B)
+
             a.bind(do_exit);
             a.load(exe::rax, M{exe::r8, int32_t(offsetof(HalState, ring3_syscalls))});
             a.shl(exe::rax, 32);

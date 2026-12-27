@@ -2383,6 +2383,114 @@ void test_phase_7_4_v018() {
                 passed);
 }
 
+// =====================================================================================
+// Suite 77 (v0.1.9): Real Zero-Trust Bare-Metal jot OS v4 on QEMU -- Multi-Process
+//                    Hardware Ring-3 IPC (Isolated Guarded Stacks), PIT Preemptive Ticks,
+//                    SHA-256 Merkle Block Store + Tamper Reject, VirtIO-blk/gpu/net
+// =====================================================================================
+void test_phase_7_5_v019() {
+    const fs::path root = fs::current_path();
+    int passed = 0;
+
+    // 1. Standalone verification & W^X native execution of kernels/os_merkle_blkfs.jots
+    {
+        const UnitIR m_ir = load_with_imports(root / "kernels/os_merkle_blkfs.jots");
+        const auto m_v = verify_ir(m_ir);
+        check(m_v.ok, "verify_ir(kernels/os_merkle_blkfs.jots)");
+        auto m_cu = compile_wave_unit(m_ir);
+        check(m_cu.has_value(), "compile_wave_unit(os_merkle_blkfs): " + (m_cu ? std::string{} : m_cu.error()));
+        const auto m_cert = certify_unit(m_ir, m_cu->kernel.code, m_cu->fn_spans);
+        check(m_cert.verified && m_cert.rt.zero_alloc, "os_merkle_blkfs JOT-CERT/6 + zero_alloc");
+        check(verify_hybrid(m_ir, m_cu->kernel.code, m_cert).verified, "os_merkle_blkfs JOT-HYBRID/8 3-tier verified");
+        auto m_ex = ExecutableUnit::load(m_cu->kernel.code, m_cert, abi::KernelAbi::WaveGeneric, 64);
+        check(m_ex.has_value(), "ExecutableUnit::load(os_merkle_blkfs)");
+        alignas(64) std::array<uint8_t, 64> blkA{}, blkB{};
+        const std::array<GenericArg, 3> args = {
+            GenericArg::u64(1),
+            GenericArg::region_mut(blkA.data(), blkA.size(), 64),
+            GenericArg::region_mut(blkB.data(), blkB.size(), 64),
+        };
+        const auto res = ffi_call_wave_generic(*m_ex, m_v.contract, args);
+        // merkle_fs_selftest returns (1<<32)|1, net_ipv4_csum_selftest returns 1 -> sum = (1<<32)|2
+        check(res.has_value() && res->gpr_bits == ((uint64_t(1) << 32) | 2ull),
+              std::format("os_merkle_blkfs native execution expected 0x100000002, got 0x{:x}",
+                          res ? res->gpr_bits : 0ull));
+        ++passed;
+    }
+
+    // 2. Full 3-tier verification & zero-linker ELF64 emission of examples/jot_os_kernel_v4.jots
+    const UnitIR ir = load_with_imports(root / "examples/jot_os_kernel_v4.jots");
+    const auto irv = verify_ir(ir);
+    check(irv.ok, "verify_ir(examples/jot_os_kernel_v4.jots)");
+    auto cu = compile_wave_unit(ir);
+    check(cu.has_value(), "compile_wave_unit(jot_os_kernel_v4): " + (cu ? std::string{} : cu.error()));
+    const auto cert = certify_unit(ir, cu->kernel.code, cu->fn_spans);
+    check(cert.verified && cert.rt.zero_alloc && cert.granted_caps == kFreestandingCapsMask,
+          "jot_os_kernel_v4 JOT-CERT/6 + zero_alloc + freestanding caps");
+    const auto hv = verify_hybrid(ir, cu->kernel.code, cert);
+    check(hv.verified, "jot_os_kernel_v4 JOT-HYBRID/8 3-tier verification");
+    ++passed;
+
+    const auto ei = make_emit(ir, irv.contract, cert, cu->kernel.code);
+    const auto elf = aot::emit_binary(ei, aot::Format::ElfKernel);
+    check(elf.has_value() && elf->bytes.size() > 8192,
+          "emit_binary(ElfKernel, jot_os_kernel_v4): " + (elf ? std::string{} : elf.error()));
+    check(elf->bytes[0] == 0x7F && elf->bytes[1] == 'E' && elf->bytes[2] == 'L' && elf->bytes[3] == 'F',
+          "jot_os_kernel_v4 valid ELF64 magic");
+    ++passed;
+
+    // 3. Live QEMU bare-metal boot with VirtIO-blk + VirtIO-gpu + VirtIO-net + Multi-Process Ring-3 IPC!
+    bool qemu_ran = false;
+#ifndef _WIN32
+    std::string qemu_exe = get_env_str("JOT_QEMU");
+    if (qemu_exe.empty()) qemu_exe = find_on_path("qemu-system-x86_64");
+    if (!qemu_exe.empty()) {
+        const fs::path tmp_elf = fs::temp_directory_path() / "jot_os_kernel_v4_test.elf";
+        const fs::path tmp_disk = fs::temp_directory_path() / "jot_os_v4_disk.img";
+        {
+            std::ofstream out(tmp_elf, std::ios::binary);
+            check(out.is_open(), "cannot write temp jot_os_kernel_v4.elf");
+            out.write(reinterpret_cast<const char*>(elf->bytes.data()), std::streamsize(elf->bytes.size()));
+        }
+        {
+            std::ofstream dout(tmp_disk, std::ios::binary);
+            check(dout.is_open(), "cannot write temp virtio-blk v4 disk image");
+            std::vector<char> zeros(65536, 0);
+            dout.write(zeros.data(), std::streamsize(zeros.size()));
+        }
+        const std::string cmd = std::format(
+            "timeout 12 \"{}\" -kernel \"{}\" -cpu max -m 128M -nographic -monitor none -serial stdio -no-reboot "
+            "-device isa-debug-exit,iobase=0xf4,iosize=0x04 "
+            "-drive file=\"{}\",if=none,format=raw,id=hd0 -device virtio-blk-pci,drive=hd0 "
+            "-device virtio-gpu-pci "
+            "-netdev user,id=n0 -device virtio-net-pci,netdev=n0 2>&1",
+            qemu_exe, tmp_elf.string(), tmp_disk.string());
+        const auto [rc, log] = run_cmd_capture(cmd);
+        std::error_code ec;
+        fs::remove(tmp_elf, ec);
+        fs::remove(tmp_disk, ec);
+        check(rc == 1, std::format("QEMU jot_os_kernel_v4 expected isa-debug-exit rc=1, got {}: {}", rc, log));
+        check(log.find("[P1][P2]") != std::string::npos,
+              "QEMU jot_os_kernel_v4 missing multi-process Ring-3 IPC markers [P1][P2]: " + log);
+        check(log.find("[JOT-OS-V4] BOOT cr3=0x") != std::string::npos &&
+                  log.find("wx=1") != std::string::npos &&
+                  log.find("vblk=1") != std::string::npos &&
+                  log.find("vgpu=1") != std::string::npos &&
+                  log.find("vnet=1") != std::string::npos &&
+                  log.find("p1_exit=1017") != std::string::npos &&
+                  log.find("p2_ipc=439") != std::string::npos &&
+                  log.find("mfs_ok=1") != std::string::npos &&
+                  log.find("mfs_tamper=1") != std::string::npos &&
+                  log.find("net_csum=1 PASS") != std::string::npos,
+              "QEMU jot_os_kernel_v4 serial output mismatch: " + log);
+        qemu_ran = true;
+        ++passed;
+    }
+#endif
+    std::printf("[7.5/v0.1.9] %d passed, 0 failed (ElfKernel=%zu B + Multi-Proc Ring-3 IPC [P1][P2] + Merkle FS + VirtIO-blk/gpu/net QEMU=%s)\n",
+                passed, size_t(elf->bytes.size()), qemu_ran ? "LIVE BOOT PASS" : "build-only (no qemu)");
+}
+
 }  // namespace
 
 void run_phase5_suites(const fs::path& /*bootstrap_dir*/, const SuiteFn& suite) {
@@ -2424,6 +2532,9 @@ void run_phase5_suites(const fs::path& /*bootstrap_dir*/, const SuiteFn& suite) 
     });
     suite(76, "v0.1.8 SPIR-V 1.3 ControlFlow/Shared/PushConst, Dual-ISA GPU Bridge & Tensor/Graph Autodiff", [] {
         test_phase_7_4_v018();
+    });
+    suite(77, "v0.1.9 Real Zero-Trust Bare-Metal jot OS v4 on QEMU: Multi-Proc Ring-3 IPC, Merkle FS & VirtIO-blk/gpu/net", [] {
+        test_phase_7_5_v019();
     });
 }
 
